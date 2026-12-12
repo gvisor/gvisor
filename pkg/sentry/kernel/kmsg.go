@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -30,7 +31,23 @@ import (
 // KmsgRecordSize bounds an encoded /dev/kmsg record.
 const KmsgRecordSize = kernelLogFormattedMax
 
-func ReadKmsgSegments(ctx context.Context, dst usermem.IOSequence, read func(context.Context, usermem.IOSequence) (int64, error)) (int64, error) {
+func CheckLogIterFlags(flags uint32) error {
+	if flags&^linux.RWF_SUPPORTED != 0 {
+		return linuxerr.EOPNOTSUPP
+	}
+	if flags&linux.RWF_APPEND != 0 && flags&linux.RWF_NOAPPEND != 0 {
+		return linuxerr.EINVAL
+	}
+	if flags&(linux.RWF_NOWAIT|linux.RWF_ATOMIC) != 0 {
+		return linuxerr.EOPNOTSUPP
+	}
+	return nil
+}
+
+func ReadKmsgSegments(ctx context.Context, dst usermem.IOSequence, flags uint32, read func(context.Context, usermem.IOSequence) (int64, error)) (int64, error) {
+	if flags&^linux.RWF_HIPRI != 0 {
+		return 0, linuxerr.EOPNOTSUPP
+	}
 	if dst.Addrs.NumRanges() <= 1 {
 		return read(ctx, dst)
 	}

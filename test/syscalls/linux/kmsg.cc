@@ -162,6 +162,37 @@ TEST_F(KmsgTest, PositionedVectorOverflowPreservesDeviceLogAndCursor) {
   EXPECT_THAT(std::string(buf, n), ::testing::EndsWith(";v\n"));
 }
 
+TEST_F(KmsgTest, DeviceVectorFlagsProtectRecordsAndCursors) {
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  char marker[] = "vector";
+  struct iovec src[] = {{marker, 3}, {marker + 3, 3}};
+  struct iovec empty = {};
+  EXPECT_THAT(syscall(SYS_pwritev2, writer_.get(), &empty, 1, kMaxOffset, 0,
+                      RWF_NOWAIT),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(syscall(SYS_pwritev2, writer_.get(), src, 2, kMaxOffset, 0,
+                      RWF_NOWAIT),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_pwritev2, writer_.get(), src, 2, -1L, 0, RWF_NOWAIT),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  char buf[4096];
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+
+  ASSERT_THAT(syscall(SYS_pwritev2, writer_.get(), src, 2, 37, 0, RWF_DSYNC),
+              SyscallSucceedsWithValue(6));
+  struct iovec dst = {buf, sizeof(buf)};
+  EXPECT_THAT(syscall(SYS_preadv2, reader_.get(), &dst, 1, 37, 0, RWF_DSYNC),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(syscall(SYS_preadv2, reader_.get(), &dst, 1, -1L, 0, RWF_NOWAIT),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  const long n = syscall(SYS_preadv2, reader_.get(), &dst, 1, 37, 0, RWF_HIPRI);
+  ASSERT_GT(n, 0);
+  EXPECT_THAT(std::string(buf, n), ::testing::EndsWith(";vector\n"));
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
 TEST_F(KmsgTest, EscapedRecordFitsTheLinuxReadBuffer) {
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   const std::string payload =
@@ -225,6 +256,16 @@ TEST_F(KmsgTest, ProcKmsgSharesTheConsumptiveSyslogCursor) {
   struct iovec dst = {buf, 1};
   EXPECT_THAT(preadv(stream.get(), &dst, 1, kMaxOffset),
               SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_preadv2, stream.get(), empty, 2, kMaxOffset, 0,
+                      RWF_NOWAIT),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(syscall(SYS_preadv2, stream.get(), &dst, 1, kMaxOffset, 0,
+                      RWF_NOWAIT),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_preadv2, stream.get(), &dst, 1, 37, 0, RWF_NOWAIT),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(syscall(SYS_preadv2, stream.get(), &dst, 1, -1L, 0, RWF_SYNC),
+              SyscallFailsWithErrno(EOPNOTSUPP));
   EXPECT_THAT(syscall(SYS_syslog, kSizeUnread, nullptr, 0),
               SyscallSucceedsWithValue(unread));
   ASSERT_THAT(read(stream.get(), buf, 4), SyscallSucceedsWithValue(4));
@@ -295,6 +336,12 @@ TEST_F(KmsgTest, ProcKmsgEmptyWriteVectorsBypassScalarHandler) {
   struct iovec src = {&byte, 1};
   EXPECT_THAT(pwritev(stream.get(), &src, 1, kMaxOffset),
               SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_pwritev2, stream.get(), &src, 1, 37, 0, RWF_DSYNC),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(syscall(SYS_pwritev2, stream.get(), &src, 1, -1L, 0, RWF_NOWAIT),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(syscall(SYS_pwritev2, stream.get(), &src, 1, 37, 0, RWF_HIPRI),
+              SyscallFailsWithErrno(EIO));
   EXPECT_THAT(write(stream.get(), "", 0), SyscallFailsWithErrno(EIO));
   EXPECT_THAT(writev(stream.get(), nullptr, 0), SyscallSucceedsWithValue(0));
   EXPECT_THAT(pwritev(stream.get(), empty, 2, 37), SyscallSucceedsWithValue(0));
