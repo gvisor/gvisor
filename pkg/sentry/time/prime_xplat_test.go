@@ -529,6 +529,62 @@ func TestPrimeClockRejectsRealtimeStep(t *testing.T) {
 	}
 }
 
+func TestPrimeRejectsStalledCounter(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, tc := range []struct {
+		name    string
+		elapsed stdtime.Duration
+		regress TSCValue
+	}{
+		{"stationary", stdtime.Second, 0},
+		{"regressing", stdtime.Second, 1},
+		{"stationary_short", 10 * stdtime.Millisecond, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakePrimedRefClocks{}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+			fake.advance(stdtime.Millisecond, freq)
+			if res := p.Update(true); res.MonotonicOk || !p.PrimingPending() {
+				t.Fatalf("first sample did not leave priming pending: %+v", res)
+			}
+			fake.advance(tc.elapsed, 0)
+			fake.cycles -= tc.regress
+			if res := p.Update(false); res.MonotonicOk || res.RealtimeOk || res.MonotonicRawOk || p.PrimingPending() {
+				t.Errorf("rejected counter left priming active or published parameters: %+v", res)
+			}
+			if snap, ok := p.TSCSnapshot(); ok {
+				t.Errorf("rejected counter yielded a snapshot: %+v", snap)
+			}
+			before, err := p.GetTime(Monotonic)
+			if err != nil || before != int64(fake.monoNS) {
+				t.Fatalf("monotonic during stall = (%d, %v), want %d", before, err, fake.monoNS)
+			}
+			fake.advance(stdtime.Second, freq)
+			want := before + stdtime.Second.Nanoseconds()
+			if now, err := p.GetTime(Monotonic); err != nil || now != want {
+				t.Errorf("monotonic after counter resumed = (%d, %v), want %d", now, err, want)
+			}
+			p.Update(false)
+			if now, err := p.GetTime(Monotonic); err != nil || now != want {
+				t.Errorf("monotonic after update = (%d, %v), want %d", now, err, want)
+			}
+		})
+	}
+}
+
+func TestPrimeRejectsRealtimeStepWithMonotonicSeed(t *testing.T) {
+	const freq = 3_000_000_000
+	fake := &fakePrimedRefClocks{}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+	fake.advance(stdtime.Millisecond, freq)
+	p.Update(true)
+	fake.advance(15*stdtime.Millisecond, freq)
+	fake.stepRealtime(stdtime.Second)
+	if res := p.Update(false); !res.MonotonicOk || res.RealtimeOk {
+		t.Fatalf("monotonic seed masked a realtime step: %+v", res)
+	}
+}
+
 func TestClockRejectsZeroMeasuredFrequency(t *testing.T) {
 	fake := &fakePrimedRefClocks{}
 	c := newFakeCalibratedClocks(fake, true)

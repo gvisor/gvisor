@@ -267,8 +267,8 @@ func keepSingleSample(c *CalibratedClock) {
 // +checklocks:c.mu
 func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, parked bool) (Parameters, bool) {
 	c.ref.samples = append(c.ref.samples, newest)
-	if params, ok := c.calibrate(parked); ok {
-		return params, true
+	if canSeed := c.calibrate(parked); !canSeed {
+		return c.params, c.ready
 	}
 	if newest.before <= boot.after || newest.ref <= boot.ref {
 		return Parameters{}, false
@@ -308,9 +308,9 @@ func primeSecondaryClock(c *CalibratedClock, seedFreq uint64, parked bool) (Para
 	if err != nil {
 		return Parameters{}, false
 	}
-	if seedFreq == 0 {
-		c.ref.samples = append(c.ref.samples, newest)
-		return c.calibrate(parked)
+	c.ref.samples = append(c.ref.samples, newest)
+	if canSeed := c.calibrate(parked); !canSeed || seedFreq == 0 {
+		return c.params, c.ready
 	}
 	setSingleSample(c, newest)
 	c.publish(Parameters{
@@ -329,9 +329,8 @@ func primeSecondaryClock(c *CalibratedClock, seedFreq uint64, parked bool) (Para
 func (p *PrimedCalibratedClocks) updateClockWithSeed(c *CalibratedClock, parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	params, ok := c.updateLocked(parked)
-	if ok || len(c.ref.samples) != 1 {
-		return params, ok
+	if canSeed := c.updateLocked(parked); !canSeed {
+		return c.params, c.ready
 	}
 	newest := c.ref.samples[0]
 	c.publish(Parameters{

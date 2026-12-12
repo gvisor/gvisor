@@ -119,6 +119,7 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 		}
 	}
 	c.measuredFrequency = 0
+	c.params = Parameters{}
 	c.ready = false
 	c.ref.Reset()
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
@@ -208,24 +209,25 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.updateLocked(parked)
+	c.updateLocked(parked)
+	return c.params, c.ready
 }
 
 // +checklocks:c.mu
-func (c *CalibratedClock) updateLocked(parked bool) (Parameters, bool) {
+func (c *CalibratedClock) updateLocked(parked bool) (canSeed bool) {
 	if err := c.ref.Sample(); err != nil {
 		c.resetLocked("Unable to update calibrated clock: %v.", err)
-		return Parameters{}, false
+		return false
 	}
 
 	return c.calibrate(parked)
 }
 
 // +checklocks:c.mu
-func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
+func (c *CalibratedClock) calibrate(parked bool) (canSeed bool) {
 	oldest, newest, ok := c.ref.Range()
 	if !ok {
-		return c.params, c.ready
+		return !c.ready
 	}
 	elapsed := newest.ref - oldest.ref
 	if c.ref.clockID == Realtime {
@@ -233,29 +235,34 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 		if elapsed < 0 || monoElapsed < 0 || (elapsed-monoElapsed).Magnitude() > ReferenceNS(time.Millisecond) {
 			c.resetLocked("Realtime clock stepped during calibration.")
 			c.ref.samples = append(c.ref.samples, newest)
-			return Parameters{}, false
+			return false
 		}
 		elapsed = monoElapsed
 	}
 	if elapsed < 0 || newest.before < oldest.after {
 		c.resetLocked("Reference clock or counter went backwards.")
-		return Parameters{}, false
+		return false
+	}
+	if elapsed > 0 && newest.before == oldest.after {
+		c.resetLocked("Counter did not advance.")
+		return false
 	}
 	if elapsed < ReferenceNS(ApproxUpdateInterval) {
 		c.ref.samples = c.ref.samples[:len(c.ref.samples)-1]
-		if c.ready {
-			now, ok := c.params.ComputeTime(newest.after)
-			if !ok {
-				c.resetLocked("Unable to project the current calibration.")
-				return Parameters{}, false
-			}
-			c.publish(Parameters{
-				BaseCycles: newest.after,
-				BaseRef:    ReferenceNS(now),
-				Frequency:  c.params.Frequency,
-			}, c.errorNS)
+		if !c.ready {
+			return true
 		}
-		return c.params, c.ready
+		now, ok := c.params.ComputeTime(newest.after)
+		if !ok {
+			c.resetLocked("Unable to project the current calibration.")
+			return false
+		}
+		c.publish(Parameters{
+			BaseCycles: newest.after,
+			BaseRef:    ReferenceNS(now),
+			Frequency:  c.params.Frequency,
+		}, c.errorNS)
+		return false
 	}
 
 	minCount := uint64(newest.before - oldest.after)
@@ -268,18 +275,18 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 	minHz, ok := muldiv64(minCount, nsPerS, refInterval)
 	if !ok {
 		c.resetLocked("Unable to update calibrated clock: (%v - %v) * %v / %v overflows.", newest.before, oldest.after, nsPerS, refInterval)
-		return Parameters{}, false
+		return false
 	}
 
 	maxHz, ok := muldiv64(maxCount, nsPerS, refInterval)
 	if !ok {
 		c.resetLocked("Unable to update calibrated clock: (%v - %v) * %v / %v overflows.", newest.after, oldest.before, nsPerS, refInterval)
-		return Parameters{}, false
+		return false
 	}
 
 	if minHz == 0 || maxHz < minHz {
 		c.resetLocked("Invalid frequency range: %d to %d Hz.", minHz, maxHz)
-		return Parameters{}, false
+		return false
 	}
 
 	c.updateParams(Parameters{
@@ -288,7 +295,7 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 		BaseCycles: newest.after,
 	}, parked)
 
-	return c.params, c.ready
+	return false
 }
 
 func (c *CalibratedClock) referenceTime() (int64, error) {
