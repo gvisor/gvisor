@@ -840,9 +840,7 @@ func (fs *filesystem) Release(ctx context.Context) {
 			// TODO(jamieliu): Do we need to flushf/fsync d?
 		}
 		// Discard cached pages.
-		if !d.inode.cache.IsEmpty() {
-			mf.MarkAllUnevictable(d.inode)
-		}
+		mf.MarkAllUnevictable(d.inode)
 		d.inode.cache.DropAll(mf)
 		d.inode.dirty.RemoveAllAndAccount()
 		d.inode.dataMu.Unlock()
@@ -1173,8 +1171,8 @@ func (i *inode) destroy(ctx context.Context, d *dentry) {
 		}
 	}
 	// Discard cached data.
+	mf.MarkAllUnevictable(i)
 	if !i.cache.IsEmpty() {
-		mf.MarkAllUnevictable(i)
 		i.cache.DropAll(mf)
 		i.dirty.RemoveAllAndAccount()
 	}
