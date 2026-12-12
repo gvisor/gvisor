@@ -566,10 +566,15 @@ func (p *Pipe) SetFifoSize(size int64) (int64, error) {
 	}
 	size = roundPipeSize(size)
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if int(size>>hostarch.PageShift) < p.usedBuffers {
+		p.mu.Unlock()
 		return 0, linuxerr.EBUSY
 	}
+	grew := size > p.max
 	p.max = size
+	p.mu.Unlock()
+	if grew {
+		p.queue.Notify(waiter.WritableEvents)
+	}
 	return size, nil
 }

@@ -341,14 +341,43 @@ func TestSpliceAtEOFDoesNotGrowPipeCheckpoint(t *testing.T) {
 	}
 }
 
-type drainOnBlockContext struct {
+type spliceWaitContext struct {
 	context.Context
-	drain func()
+	block func(<-chan struct{}) error
 }
 
-func (c drainOnBlockContext) Block(ch <-chan struct{}) error {
-	c.drain()
-	return c.Context.Block(ch)
+// Block implements context.Blocker.Block.
+func (c spliceWaitContext) Block(ch <-chan struct{}) error {
+	return c.block(ch)
+}
+
+func TestSpliceAtEOFWakesOnPipeGrowth(t *testing.T) {
+	fd := &openTestFile(t, newTestImage(0, erofs.InodeCompact{})).vfsfd
+	_, w := newSplicePipe(t, fd, pipe.MinimumPipeSize)
+	bg := context.Background()
+	if n, err := w.Write(bg, usermem.BytesIOSequence([]byte{1}), vfs.WriteOptions{}); n != 1 || err != nil {
+		t.Fatalf("Write = (%d, %v), want (1, nil)", n, err)
+	}
+	writer := w.Impl().(*pipe.VFSPipeFD)
+	ctx := spliceWaitContext{Context: bg, block: func(ch <-chan struct{}) error {
+		size := 2 * pipe.MinimumPipeSize
+		if got, err := writer.SetPipeSize(size); got != size || err != nil {
+			t.Errorf("SetPipeSize = (%d, %v), want (%d, nil)", got, err, size)
+			return linuxerr.ErrInterrupted
+		}
+		select {
+		case <-ch:
+			return nil
+		default:
+			return linuxerr.ErrInterrupted
+		}
+	}}
+	if n, err := writer.SpliceFromNonPipe(ctx, fd, -1, 1, 0); n != 0 || err != io.EOF {
+		t.Errorf("splice after pipe growth = (%d, %v), want (0, EOF)", n, err)
+	}
+	if got := writer.PipeSize(); got != 2*pipe.MinimumPipeSize {
+		t.Errorf("splice did not wait for pipe growth: size = %d", got)
+	}
 }
 
 func TestSpliceAtEOFWaitsOnlyForBlockingPipe(t *testing.T) {
@@ -378,9 +407,10 @@ func TestSpliceAtEOFWaitsOnlyForBlockingPipe(t *testing.T) {
 				t.Fatalf("writing one byte = (%d, %v), want (1, nil)", n, err)
 			}
 			drained := false
-			ctx := drainOnBlockContext{Context: bg, drain: func() {
+			ctx := spliceWaitContext{Context: bg, block: func(ch <-chan struct{}) error {
 				n, err := r.Read(bg, usermem.BytesIOSequence(make([]byte, 1)), vfs.ReadOptions{})
 				drained = n == 1 && err == nil
+				return bg.Block(ch)
 			}}
 			n, err := w.Impl().(*pipe.VFSPipeFD).SpliceFromNonPipe(ctx, fd, -1, 1, tc.flags)
 			if n != 0 || !errors.Is(err, tc.want) {
