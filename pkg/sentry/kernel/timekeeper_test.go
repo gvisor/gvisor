@@ -1044,7 +1044,7 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 
 	clocks := sentrytime.NewCalibratedClocks(false)
 	clocks.Update(false)
-	time.Sleep(sentrytime.ApproxUpdateInterval)
+	time.Sleep(20 * time.Millisecond)
 	var restoredFile *os.File
 	synctest.Test(t, func(t *testing.T) {
 		restoredFile = checkRestoredTimekeeper(t, tk, clocks)
@@ -1085,6 +1085,9 @@ func checkRestoredTimekeeper(t *testing.T, tk *Timekeeper, clocks *sentrytime.Ca
 	last := restored.updates[len(restored.updates)-1]
 	if !first.MonotonicOk || !first.RealtimeOk {
 		t.Fatalf("first post-load sample did not complete calibration: %+v", first)
+	}
+	if snap, ok := tk2.TSCSnapshot(); ok {
+		t.Errorf("short restore exposed provisional snapshot: %+v", snap)
 	}
 	p := readVDSOParams(t, params2)
 	if p.monotonicReady != 1 || p.realtimeReady != 1 ||

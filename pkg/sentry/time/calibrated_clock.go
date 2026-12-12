@@ -50,6 +50,12 @@ type CalibratedClock struct {
 	// +checklocks:mu
 	ready bool
 
+	// An ordinary first sample, unlike a boot retry, can seed a short
+	// restore interval before the first full calibration.
+	//
+	// +checklocks:mu
+	ordinaryAnchor bool
+
 	// params are the current timekeeping parameters.
 	//
 	// +checklocks:mu
@@ -115,6 +121,7 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 	c.Warningf(str+" Resetting clock.", v...)
 	c.retireParams()
 	c.ref.Reset()
+	c.ordinaryAnchor = false
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
 }
 
@@ -202,20 +209,28 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(c.ref.samples) == 0 {
+		c.ordinaryAnchor = true
+	}
+	c.updateLocked(parked)
+	return c.params, c.ready
+}
 
+// +checklocks:c.mu
+func (c *CalibratedClock) updateLocked(parked bool) (canSeed bool) {
 	if err := c.ref.Sample(); err != nil {
 		c.resetLocked("Unable to update calibrated clock: %v.", err)
-		return Parameters{}, false
+		return false
 	}
 
 	return c.calibrate(parked)
 }
 
 // +checklocks:c.mu
-func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
+func (c *CalibratedClock) calibrate(parked bool) (canSeed bool) {
 	oldest, newest, ok := c.ref.Range()
 	if !ok {
-		return c.params, c.ready
+		return !c.ready
 	}
 	elapsed := newest.ref - oldest.ref
 	if c.ref.clockID == Realtime {
@@ -223,41 +238,45 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 		if elapsed < 0 || monoElapsed < 0 || (elapsed-monoElapsed).Magnitude() > ReferenceNS(time.Millisecond) {
 			c.resetLocked("Realtime clock stepped during calibration.")
 			c.ref.samples = append(c.ref.samples, newest)
-			return Parameters{}, false
+			return false
 		}
 		elapsed = monoElapsed
 	}
 	if elapsed < 0 || newest.before < oldest.after {
 		c.resetLocked("Reference clock or counter went backwards.")
-		return Parameters{}, false
+		return false
 	}
 	if elapsed > 0 && newest.before == oldest.after {
 		c.resetLocked("Counter did not advance.")
-		return Parameters{}, false
+		return false
 	}
 	if elapsed < ReferenceNS(ApproxUpdateInterval) {
 		c.ref.samples = c.ref.samples[:len(c.ref.samples)-1]
-		if c.ready {
-			if parked && c.ref.clockID == Realtime {
-				c.publish(Parameters{
-					BaseCycles: newest.after,
-					BaseRef:    newest.ref,
-					Frequency:  c.params.Frequency,
-				}, 0)
-			} else {
-				now, ok := c.params.ComputeTime(newest.after)
-				if !ok {
-					c.resetLocked("Unable to project the current calibration.")
-					return Parameters{}, false
-				}
-				c.publish(Parameters{
-					BaseCycles: newest.after,
-					BaseRef:    ReferenceNS(now),
-					Frequency:  c.params.Frequency,
-				}, c.errorNS)
+		if !c.ready {
+			if c.ordinaryAnchor && elapsed > 0 {
+				c.seedFromPair(oldest, newest, uint64(elapsed))
 			}
+			return !c.ready
 		}
-		return c.params, c.ready
+		if parked && c.ref.clockID == Realtime {
+			c.publish(Parameters{
+				BaseCycles: newest.after,
+				BaseRef:    newest.ref,
+				Frequency:  c.params.Frequency,
+			}, 0)
+		} else {
+			now, ok := c.params.ComputeTime(newest.after)
+			if !ok {
+				c.resetLocked("Unable to project the current calibration.")
+				return false
+			}
+			c.publish(Parameters{
+				BaseCycles: newest.after,
+				BaseRef:    ReferenceNS(now),
+				Frequency:  c.params.Frequency,
+			}, c.errorNS)
+		}
+		return false
 	}
 
 	minCount := uint64(newest.before - oldest.after)
@@ -270,18 +289,18 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 	minHz, ok := muldiv64(minCount, nsPerS, refInterval)
 	if !ok {
 		c.resetLocked("Unable to update calibrated clock: (%v - %v) * %v / %v overflows.", newest.before, oldest.after, nsPerS, refInterval)
-		return Parameters{}, false
+		return false
 	}
 
 	maxHz, ok := muldiv64(maxCount, nsPerS, refInterval)
 	if !ok {
 		c.resetLocked("Unable to update calibrated clock: (%v - %v) * %v / %v overflows.", newest.after, oldest.before, nsPerS, refInterval)
-		return Parameters{}, false
+		return false
 	}
 
 	if minHz == 0 || maxHz < minHz {
 		c.resetLocked("Invalid frequency range: %d to %d Hz.", minHz, maxHz)
-		return Parameters{}, false
+		return false
 	}
 
 	c.updateParams(Parameters{
@@ -290,6 +309,27 @@ func (c *CalibratedClock) calibrate(parked bool) (Parameters, bool) {
 		BaseCycles: newest.after,
 	}, parked)
 
+	return false
+}
+
+// +checklocks:c.mu
+func (c *CalibratedClock) seedFromPair(oldest, newest sample, refInterval uint64) (Parameters, bool) {
+	nsPerS := uint64(time.Second.Nanoseconds())
+	minCount := uint64(newest.before - oldest.after)
+	maxCount := uint64(newest.after - oldest.before)
+	minHz, ok := muldiv64(minCount, nsPerS, refInterval)
+	if !ok || minHz == 0 {
+		return Parameters{}, false
+	}
+	maxHz, ok := muldiv64(maxCount, nsPerS, refInterval)
+	if !ok || maxHz < minHz || maxHz-minHz > minHz/maxBootRelSpreadDiv {
+		return Parameters{}, false
+	}
+	c.publish(Parameters{
+		Frequency:  minHz + (maxHz-minHz)/2,
+		BaseRef:    newest.ref,
+		BaseCycles: newest.after,
+	}, 0)
 	return c.params, c.ready
 }
 

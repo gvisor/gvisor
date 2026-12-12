@@ -279,8 +279,8 @@ func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, pa
 		return c.params, true
 	}
 	c.ref.samples = append(c.ref.samples, newest)
-	if params, ok := c.calibrate(parked); ok {
-		return params, true
+	if canSeed := c.calibrate(parked); !canSeed {
+		return c.params, c.ready
 	}
 	if newest.before <= boot.after || newest.ref <= boot.ref {
 		return Parameters{}, false
@@ -289,24 +289,11 @@ func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, pa
 	if refInterval < uint64(minBootSampleInterval.Nanoseconds()) || refInterval > uint64(maxBootSampleAge.Nanoseconds()) {
 		return Parameters{}, false
 	}
-	nsPerS := uint64(stdtime.Second.Nanoseconds())
-	minCount := uint64(newest.before - boot.after)
-	maxCount := uint64(newest.after - boot.before)
-	minHz, ok := muldiv64(minCount, nsPerS, refInterval)
-	if !ok || minHz == 0 {
-		return Parameters{}, false
+	params, ok := c.seedFromPair(boot, newest, refInterval)
+	if ok {
+		setSingleSample(c, newest)
 	}
-	maxHz, ok := muldiv64(maxCount, nsPerS, refInterval)
-	if !ok || maxHz < minHz || maxHz-minHz > minHz/maxBootRelSpreadDiv {
-		return Parameters{}, false
-	}
-	setSingleSample(c, newest)
-	c.publish(Parameters{
-		Frequency:  minHz + (maxHz-minHz)/2,
-		BaseRef:    newest.ref,
-		BaseCycles: newest.after,
-	}, 0)
-	return c.params, c.ready
+	return params, ok
 }
 
 // +checklocksexclude:c.mu
@@ -322,7 +309,8 @@ func primeSecondaryClock(c *CalibratedClock, seedFreq uint64, parked bool) (Para
 	}
 	if seedFreq == 0 {
 		c.ref.samples = append(c.ref.samples, newest)
-		return c.calibrate(parked)
+		c.calibrate(parked)
+		return c.params, c.ready
 	}
 	setSingleSample(c, newest)
 	c.publish(Parameters{
