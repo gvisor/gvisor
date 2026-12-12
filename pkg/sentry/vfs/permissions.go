@@ -102,18 +102,66 @@ func GenericCheckPermissions(creds *auth.Credentials, ats AccessTypes, mode linu
 	return linuxerr.EACCES
 }
 
+// CheckSuperblockAccess rejects writes to regular files, directories, and
+// symlinks on a read-only superblock. Mount-local flags do not affect it.
+func (fs *Filesystem) CheckSuperblockAccess(ats AccessTypes, mode linux.FileMode) error {
+	if ats.MayWrite() && fs.SuperblockReadOnly() {
+		switch mode.FileType() {
+		case linux.ModeRegular, linux.ModeDirectory, linux.ModeSymlink:
+			return linuxerr.EROFS
+		}
+	}
+	return nil
+}
+
+// CheckResolvedInodePermissions checks superblock writability and generic
+// DAC for an already-resolved inode. It uses the exact referenced dentry,
+// without crossing mounts, consulting mount promises, or applying mount-local
+// flags. Callers must hold a reference on vd.
+// Use the native permission check for filesystems with delegated DAC.
+func CheckResolvedInodePermissions(ctx context.Context, creds *auth.Credentials, vd VirtualDentry, ats AccessTypes) error {
+	fs := vd.mount.fs
+	rp := fs.vfs.getResolvingPath(creds, &PathOperation{Root: vd, Start: vd})
+	defer rp.Release(ctx)
+	const mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID
+	stat, err := fs.impl.StatAt(ctx, rp, StatOptions{Mask: mask, Sync: linux.AT_STATX_DONT_SYNC})
+	if err != nil {
+		return err
+	}
+	if stat.Mask&linux.STATX_TYPE == 0 {
+		return linuxerr.EREMOTE
+	}
+	mode := linux.FileMode(stat.Mode)
+	if err := fs.CheckSuperblockAccess(ats, mode); err != nil {
+		return err
+	}
+	if stat.Mask&mask != mask {
+		return linuxerr.EREMOTE
+	}
+	acl, err := fs.impl.GetPosixACLAt(ctx, rp, AccessACL)
+	if err != nil {
+		return err
+	}
+	return GenericCheckPermissions(creds, ats, mode, acl, auth.KUID(stat.UID), auth.KGID(stat.GID))
+}
+
 // CheckMountAccess checks access restrictions imposed by the mount on which an
 // access check resolves, given the resolved file's mode. It denies execute
 // access to a regular file when the mount does not allow execution, and denies
-// write access when the mount is read-only.
+// write access when either the mount or the filesystem is read-only.
 //
 // FilesystemImpl.AccessAt implementations should call CheckMountAccess after
 // checking the file's own permission bits.
 func CheckMountAccess(rp *ResolvingPath, ats AccessTypes, mode linux.FileMode) error {
-	if ats.MayExec() && mode.FileType() == linux.ModeRegular && rp.Mount().Options().Flags.NoExec {
+	checkExec := ats.MayExec() && mode.FileType() == linux.ModeRegular
+	if !checkExec && !ats.MayWrite() {
+		return nil
+	}
+	opts := rp.Mount().effectiveOptions()
+	if checkExec && opts.Flags.NoExec {
 		return linuxerr.EACCES
 	}
-	if ats.MayWrite() && rp.Mount().ReadOnly() {
+	if ats.MayWrite() && opts.ReadOnly {
 		return linuxerr.EROFS
 	}
 	return nil

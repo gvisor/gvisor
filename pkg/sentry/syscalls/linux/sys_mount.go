@@ -103,7 +103,11 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		// except for those parameters that are being changed.
 		//
 		// The src and filesystem type are ignored for MS_REMOUNT.
-		return 0, nil, t.Kernel().VFS().RemountAt(t, creds, &target.pop, &opts)
+		scope := vfs.FilesystemAndMount
+		if flags&linux.MS_BIND != 0 {
+			scope = vfs.MountOnly
+		}
+		return 0, nil, t.Kernel().VFS().RemountAt(t, creds, &target.pop, &opts, scope)
 	case flags&linux.MS_BIND != 0:
 		sourcePath, err := copyInPath(t, sourceAddr)
 		if err != nil {
@@ -144,6 +148,7 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	if err != nil {
 		return 0, nil, err
 	}
+	opts.GetFilesystemOptions.ReadOnly = opts.ReadOnly
 	_, err = t.Kernel().VFS().MountAt(t, creds, source, &target.pop, fsType, &opts)
 	return 0, nil, err
 }

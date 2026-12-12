@@ -237,6 +237,7 @@ go_test(
         "mount_test.go",
         "posix_acl_test.go",
         "save_restore_test.go",
+        "superblock_test.go",
     ],
     embed = [":vfs"],
     deps = [
@@ -248,6 +249,7 @@ go_test(
         "//pkg/fspath",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/kernel/auth",
+        "//pkg/state",
         "//pkg/sync",
         "//pkg/usermem",
         "//pkg/waiter",

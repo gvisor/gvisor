@@ -15,11 +15,14 @@
 package vfs
 
 import (
+	"math"
 	"os"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -44,6 +47,25 @@ type Filesystem struct {
 	// fsType is the FilesystemType of this Filesystem.
 	fsType FilesystemType
 
+	// superblockOwner is immutable and is non-nil only for filesystems that
+	// support superblock reconfiguration.
+	superblockOwner *auth.UserNamespace
+
+	// superblockOwnerInode holds the owner's nsfs lifetime reference when
+	// present.
+	superblockOwnerInode refs.TryRefCounter
+
+	// superblockWriters is math.MinInt64 when the superblock is read-only.
+	// For a reconfigurable superblock it otherwise counts active write
+	// references across all mounts. Filesystems initialized with Init keep
+	// it at zero.
+	superblockWriters atomicbitops.Int64
+
+	// superblockRootNamespaces contains namespaces whose root mount uses this
+	// filesystem. These mounts have no entry in the VFS mount table.
+	// Membership holds no references and is protected by vfs.mountMu.
+	superblockRootNamespaces map[*MountNamespace]struct{}
+
 	// landlockMu serializes creating, releasing and detaching the
 	// LandlockObjects of files on this filesystem. Dentry.mu may be locked
 	// with landlockMu locked.
@@ -62,8 +84,46 @@ type Filesystem struct {
 	impl FilesystemImpl
 }
 
-// Init must be called before first use of fs.
+// SuperblockOptions contains the owner and initial readonly state of a
+// filesystem.
+type SuperblockOptions struct {
+	// Owner is non-nil and is the controlling authority over superblock
+	// remounts.
+	Owner *auth.UserNamespace
+
+	// ReadOnly indicates whether the superblock is initially read-only.
+	ReadOnly bool
+}
+
+// Init initializes a filesystem with mount-local readonly semantics.
+// It must be called before first use of fs.
 func (fs *Filesystem) Init(vfsObj *VirtualFilesystem, fsType FilesystemType, impl FilesystemImpl) {
+	fs.init(vfsObj, fsType, impl)
+}
+
+// InitWithSuperblock initializes a filesystem with a superblock owner and
+// filesystem-wide readonly state. It must be called before first use of fs.
+// Filesystem mutations must use VFS write admission.
+func (fs *Filesystem) InitWithSuperblock(vfsObj *VirtualFilesystem, fsType FilesystemType, impl FilesystemImpl, opts SuperblockOptions) {
+	if opts.Owner == nil {
+		panic("vfs: superblock requires an owner")
+	}
+	fs.superblockOwner = opts.Owner
+	fs.superblockOwnerInode = opts.Owner.TryGetInode()
+	if opts.ReadOnly {
+		fs.superblockWriters.Store(math.MinInt64)
+	}
+	fs.init(vfsObj, fsType, impl)
+}
+
+// InitWithReadOnlySuperblock initializes a filesystem that is permanently
+// read-only, independent of its mount flags. Call it before first use of fs.
+func (fs *Filesystem) InitWithReadOnlySuperblock(vfsObj *VirtualFilesystem, fsType FilesystemType, impl FilesystemImpl) {
+	fs.superblockWriters.Store(math.MinInt64)
+	fs.init(vfsObj, fsType, impl)
+}
+
+func (fs *Filesystem) init(vfsObj *VirtualFilesystem, fsType FilesystemType, impl FilesystemImpl) {
 	fs.InitRefs()
 	fs.vfs = vfsObj
 	fs.fsType = fsType
@@ -71,6 +131,12 @@ func (fs *Filesystem) Init(vfsObj *VirtualFilesystem, fsType FilesystemType, imp
 	vfsObj.filesystemsMu.Lock()
 	vfsObj.filesystems[fs] = struct{}{}
 	vfsObj.filesystemsMu.Unlock()
+}
+
+// SuperblockReadOnly reports filesystem-wide readonly state, independent
+// of any mount's options.
+func (fs *Filesystem) SuperblockReadOnly() bool {
+	return fs.superblockWriters.Load() < 0
 }
 
 // FilesystemType returns the FilesystemType for this Filesystem.
@@ -96,6 +162,9 @@ func (fs *Filesystem) DecRef(ctx context.Context) {
 		fs.vfs.filesystemsMu.Unlock()
 		fs.detachLandlockObjects(ctx)
 		fs.impl.Release(ctx)
+		if fs.superblockOwnerInode != nil {
+			fs.superblockOwnerInode.DecRef(ctx)
+		}
 	})
 }
 
