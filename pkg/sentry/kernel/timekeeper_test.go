@@ -929,7 +929,11 @@ func TestTimekeeperParkOnIdleAndPause(t *testing.T) {
 
 type failedPrimeClocks struct {
 	driftingClocks
-	pending bool
+	pending       bool
+	prime         sentrytime.UpdateResult
+	initialDelay  time.Duration
+	tickDelay     time.Duration
+	firstRealtime time.Time
 }
 
 func (c *failedPrimeClocks) PrimingPending() bool {
@@ -940,10 +944,21 @@ func (c *failedPrimeClocks) Update(parked bool) sentrytime.UpdateResult {
 	if c.pending {
 		if !parked {
 			c.pending = false
+			return c.prime
 		}
+		time.Sleep(c.initialDelay)
+		c.firstRealtime = time.Now()
 		return sentrytime.UpdateResult{}
 	}
-	return c.driftingClocks.Update(parked)
+	res := c.driftingClocks.Update(parked)
+	time.Sleep(c.tickDelay)
+	elapsed := time.Since(c.firstRealtime)
+	res.RealtimeOk = elapsed >= sentrytime.ApproxUpdateInterval
+	res.Realtime.BaseRef = sentrytime.ReferenceNS(elapsed)
+	if c.monotonicRawEnabled {
+		res.MonotonicRaw, res.MonotonicRawOk = res.Monotonic, true
+	}
+	return res
 }
 
 func TestTimekeeperFailedPrimeKeepsUpdateDeadline(t *testing.T) {
@@ -963,6 +978,47 @@ func TestTimekeeperFailedPrimeKeepsUpdateDeadline(t *testing.T) {
 			t.Errorf("vDSO not ready at the original update deadline: %+v", p)
 		}
 	})
+}
+
+func TestTimekeeperPartialPrimeKeepsUpdateDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		realtimeReady uint64
+		rawEnabled    bool
+	}{
+		{name: "realtime_failure"},
+		{name: "raw_failure", realtimeReady: 1, rawEnabled: true},
+		{name: "provisional", realtimeReady: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tk, params := stateTestClocklessTimekeeper(t)
+			synctest.Test(t, func(t *testing.T) {
+				c := &failedPrimeClocks{
+					pending:      true,
+					initialDelay: 700 * time.Microsecond,
+					tickDelay:    100 * time.Microsecond,
+				}
+				c.monotonicRawEnabled = tc.rawEnabled
+				c.prime = c.driftingClocks.Update(false)
+				c.prime.RealtimeOk = tc.realtimeReady == 1
+				tk.SetClocks(c, params)
+				defer tk.Destroy()
+				time.Sleep(sentrytime.ApproxUpdateInterval - time.Millisecond - c.initialDelay)
+				tk.Prime()
+				before := readVDSOParams(t, params)
+				if before.monotonicReady != 1 || before.realtimeReady != tc.realtimeReady || before.monotonicRawReady != 0 {
+					t.Fatalf("unexpected provisional parameters: %+v", before)
+				}
+				wantElapsed := sentrytime.ApproxUpdateInterval + c.tickDelay
+				time.Sleep(time.Until(c.firstRealtime.Add(wantElapsed)))
+				synctest.Wait()
+				after := readVDSOParams(t, params)
+				if after.realtimeReady != 1 || after.realtimeBaseRef != wantElapsed.Nanoseconds() || (tc.rawEnabled && after.monotonicRawReady != 1) {
+					t.Fatalf("vDSO at first full interval = %+v, want realtime sample at %v", after, wantElapsed)
+				}
+			})
+		})
+	}
 }
 
 type restoreClockSamples struct {

@@ -150,10 +150,10 @@ func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
 			return p.inner.Update(parked)
 		}
 		var res UpdateResult
-		res.Monotonic, res.MonotonicOk = p.updateClockWithSeed(p.inner.monotonic, parked, p.knownFreq)
-		res.Realtime, res.RealtimeOk = p.updateClockWithSeed(p.inner.realtime, parked, p.knownFreq)
+		res.Monotonic, res.MonotonicOk = p.updateClockWithSeed(p.inner.monotonic, parked)
+		res.Realtime, res.RealtimeOk = p.updateClockWithSeed(p.inner.realtime, parked)
 		if p.inner.monotonicRaw != nil {
-			res.MonotonicRaw, res.MonotonicRawOk = p.updateClockWithSeed(p.inner.monotonicRaw, parked, p.knownFreq)
+			res.MonotonicRaw, res.MonotonicRawOk = p.updateClockWithSeed(p.inner.monotonicRaw, parked)
 		}
 		return res
 	}
@@ -178,12 +178,8 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	}
 	newest, err := c.ref.lowOverheadSample()
 	if err != nil {
-		haveSample := len(c.ref.samples) != 0
 		c.mu.Unlock()
 		p.takeFirstPriming()
-		if haveSample {
-			return UpdateResult{}
-		}
 		return p.updateNonMonotonic(parked, 0)
 	}
 	// If this early Update ran before minBootSampleInterval elapsed since boot
@@ -191,7 +187,9 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	// keep primingPending armed for a follow-up Prime call at kernel start,
 	// and do not publish unvalidated parameters.
 	if newest.ref >= boot.samp.ref && uint64(newest.ref-boot.samp.ref) < uint64(minBootSampleInterval.Nanoseconds()) {
-		setSingleSample(c, newest)
+		if len(c.ref.samples) == 0 {
+			c.ref.samples = append(c.ref.samples, newest)
+		}
 		c.mu.Unlock()
 		keepSingleSample(p.inner.realtime)
 		if p.inner.monotonicRaw != nil {
@@ -199,15 +197,15 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 		}
 		return UpdateResult{}
 	}
-	c.mu.Unlock()
-
 	first, claimedBoot := p.takeFirstPriming()
 	if !first {
+		c.mu.Unlock()
 		return p.inner.Update(parked)
 	}
 
 	var res UpdateResult
 	res.Monotonic, res.MonotonicOk = primeMonotonicFromSample(c, claimedBoot.samp, newest, parked)
+	c.mu.Unlock()
 	if !res.MonotonicOk {
 		// Boot sample rejected (stale >10s, excessive spread, or backward cycles).
 		// Still allow non-monotonic clocks to collect their single initial sample.
@@ -240,28 +238,18 @@ func (p *PrimedCalibratedClocks) updateNonMonotonic(parked bool, seedFreq uint64
 	return res
 }
 
-// +checklocks:c.mu
-func setSingleSample(c *CalibratedClock, s sample) {
-	if len(c.ref.samples) == 0 {
-		c.ref.samples = append(c.ref.samples, s)
-	} else {
-		c.ref.samples[0] = s
-		c.ref.samples = c.ref.samples[:1]
-	}
-}
-
 // +checklocksexclude:c.mu
 func keepSingleSample(c *CalibratedClock) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ready {
+	if c.ready || len(c.ref.samples) != 0 {
 		return
 	}
 	s, err := c.ref.lowOverheadSample()
 	if err != nil {
 		return
 	}
-	setSingleSample(c, s)
+	c.ref.samples = append(c.ref.samples, s)
 }
 
 // primeMonotonicFromSample validates newest against boot. If an entire
@@ -271,13 +259,8 @@ func keepSingleSample(c *CalibratedClock) {
 // stay inside strict bounds, it seeds provisional parameters with a single
 // stored sample so TSCSnapshot remains gated until the next regular Update.
 //
-// +checklocksexclude:c.mu
+// +checklocks:c.mu
 func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, parked bool) (Parameters, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.ready {
-		return c.params, true
-	}
 	c.ref.samples = append(c.ref.samples, newest)
 	if canSeed := c.calibrate(parked); !canSeed {
 		return c.params, c.ready
@@ -289,11 +272,7 @@ func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, pa
 	if refInterval < uint64(minBootSampleInterval.Nanoseconds()) || refInterval > uint64(maxBootSampleAge.Nanoseconds()) {
 		return Parameters{}, false
 	}
-	params, ok := c.seedFromPair(boot, newest, refInterval)
-	if ok {
-		setSingleSample(c, newest)
-	}
-	return params, ok
+	return c.seedFromPair(boot, newest, refInterval)
 }
 
 // +checklocksexclude:c.mu
@@ -307,12 +286,10 @@ func primeSecondaryClock(c *CalibratedClock, seedFreq uint64, parked bool) (Para
 	if err != nil {
 		return Parameters{}, false
 	}
-	if seedFreq == 0 {
-		c.ref.samples = append(c.ref.samples, newest)
-		c.calibrate(parked)
+	c.ref.samples = append(c.ref.samples, newest)
+	if canSeed := c.calibrate(parked); !canSeed || seedFreq == 0 {
 		return c.params, c.ready
 	}
-	setSingleSample(c, newest)
 	c.publish(Parameters{
 		Frequency:  seedFreq,
 		BaseRef:    newest.ref,
@@ -322,40 +299,19 @@ func primeSecondaryClock(c *CalibratedClock, seedFreq uint64, parked bool) (Para
 }
 
 // updateClockWithSeed runs the inner update for a clock when a fixed hardware
-// counter frequency is known, and if still uncalibrated installs seedFreq on
+// counter frequency is known, and if still uncalibrated installs that rate on
 // its single sample.
 //
 // +checklocksexclude:c.mu
-func (p *PrimedCalibratedClocks) updateClockWithSeed(c *CalibratedClock, parked bool, seedFreq uint64) (Parameters, bool) {
-	params, ok := c.Update(parked)
-	if ok {
-		return params, true
-	}
-	if seedFreq == 0 {
-		return Parameters{}, false
-	}
-	return primeFirstSampleWithKnownFreq(c, seedFreq)
-}
-
-// primeFirstSampleWithKnownFreq seeds c from its single newest sample and a
-// known hardware counter frequency (CNTFRQ_EL0 on arm64).
-//
-// +checklocksexclude:c.mu
-func primeFirstSampleWithKnownFreq(c *CalibratedClock, freq uint64) (Parameters, bool) {
-	if freq == 0 {
-		return Parameters{}, false
-	}
+func (p *PrimedCalibratedClocks) updateClockWithSeed(c *CalibratedClock, parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.ready {
-		return c.params, true
-	}
-	if len(c.ref.samples) != 1 {
-		return Parameters{}, false
+	if canSeed := c.updateLocked(parked); !canSeed {
+		return c.params, c.ready
 	}
 	newest := c.ref.samples[0]
 	c.publish(Parameters{
-		Frequency:  freq,
+		Frequency:  p.knownFreq,
 		BaseRef:    newest.ref,
 		BaseCycles: newest.after,
 	}, 0)
