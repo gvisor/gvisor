@@ -15,6 +15,7 @@
 package genetlink
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -190,6 +191,53 @@ func TestControllerFamilySelectors(t *testing.T) {
 			}
 			if got := reply[linux.NetlinkMessageHeaderSize]; got != ctrlCmdNewFamily {
 				t.Errorf("reply command = %#x, want %#x (CTRL_CMD_NEWFAMILY)", got, ctrlCmdNewFamily)
+			}
+		})
+	}
+}
+
+func TestControllerLiberalAttributePolicy(t *testing.T) {
+	type attr struct {
+		typ   uint16
+		value []byte
+	}
+	id := attr{ctrlAttrFamilyID, binary.NativeEndian.AppendUint16(nil, ControllerID)}
+	wideID := attr{ctrlAttrFamilyID, binary.NativeEndian.AppendUint16(id.value, 0xffff)}
+	shortID := attr{ctrlAttrFamilyID, []byte{0x10}}
+	name := attr{ctrlAttrFamilyName, []byte("nlctrl\x00")}
+	unknown := attr{ctrlAttrFamilyName, []byte("unknown\x00")}
+	unterminated := attr{ctrlAttrFamilyName, []byte("nlctrl")}
+	for _, tc := range []struct {
+		name  string
+		attrs []attr
+		tail  []byte
+		want  *syserr.Error
+	}{
+		{"wide ID", []attr{wideID}, nil, nil},
+		{"short ID", []attr{shortID}, nil, syserr.ErrRange},
+		{"short ID shadowed by ID", []attr{shortID, id}, nil, syserr.ErrRange},
+		{"short ID overridden by name", []attr{shortID, name}, nil, syserr.ErrRange},
+		{"unterminated name shadowed by name", []attr{unterminated, name}, nil, syserr.ErrInvalidArgument},
+		{"overlong terminated name", []attr{{ctrlAttrFamilyName, []byte("nlctrl\x00more bytes")}}, nil, syserr.ErrRange},
+		{"last name wins", []attr{unknown, name}, nil, nil},
+		{"last name not found", []attr{name, unknown}, nil, syserr.ErrNoFileOrDir},
+		{"name overrides later ID", []attr{unknown, id}, nil, syserr.ErrNoFileOrDir},
+		{"trailing bytes", []attr{name}, []byte{1, 2, 3}, nil},
+		{"trailing invalid attribute", []attr{id}, []byte{0, 0, 0, 0}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: ControllerID, Flags: linux.NLM_F_REQUEST})
+			m.Put(primitive.AsByteSlice([]byte{ctrlCmdGetFamily, 2, 0, 0}))
+			for _, a := range tc.attrs {
+				m.PutAttr(a.typ, primitive.AsByteSlice(a.value))
+			}
+			m.Put(primitive.AsByteSlice(tc.tail))
+			ms := nlmsg.NewMessageSet(1, 2)
+			if err := (&Protocol{}).ProcessMessage(context.Background(), nil, m, ms); err != tc.want {
+				t.Fatalf("GETFAMILY = %v, want %v", err, tc.want)
+			}
+			if tc.want == nil && (len(ms.Messages) != 1 || ms.Messages[0].Buffer()[linux.NetlinkMessageHeaderSize] != ctrlCmdNewFamily) {
+				t.Error("GETFAMILY did not return a NEWFAMILY reply")
 			}
 		})
 	}
