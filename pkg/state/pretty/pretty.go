@@ -263,7 +263,6 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 			continue
 		}
 		const maxGraphBytes = 4 << 30
-		objectGraphs++
 		if hdr.Graph {
 			if hdr.Length > maxGraphBytes {
 				return fmt.Errorf("invalid object graph length %d", hdr.Length)
@@ -279,6 +278,7 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 			if err := state.PrintGraph(w, data, graph, p.html); err != nil {
 				return err
 			}
+			objectGraphs++
 			graph++
 			continue
 		}
@@ -295,6 +295,7 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 		var (
 			tid     uint64 = 1
 			objects []objectAndID
+			hasRoot bool
 		)
 		decoder := wire.NewInspectionDecoder(io.LimitReader(r, maxGraphBytes))
 		for i := uint64(0); i < hdr.Length; {
@@ -323,12 +324,16 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 					return err
 				}
 				objects = append(objects, objectAndID{id: uint64(we), obj: obj})
+				hasRoot = hasRoot || we == 1
 				i++
 			default:
 				return fmt.Errorf("wanted type or object ID, got %#v", encoded)
 			}
 		}
 
+		if p.graphLimit != 0 && !hasRoot {
+			return fmt.Errorf("state graph %d has no root object", objectGraphs+1)
+		}
 		for _, objAndID := range objects {
 			// Format the node.
 			str, _ := p.format(graph, 0, objAndID.obj)
@@ -341,6 +346,7 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 				return err
 			}
 		}
+		objectGraphs++
 	}
 
 	return nil
