@@ -1214,6 +1214,24 @@ TEST(NetlinkNetfilterTest, DeleteAllTablesInetFamily) {
   ASSERT_NO_ERRNO(NetfilterFlushRuleset(fd));
 }
 
+TEST(NetlinkNetfilterTest, BatchErrorUsesMemberSequence) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+
+  std::vector<char> batch =
+      NlBatchReq()
+          .SeqStart(kSeq)
+          .Req(NlReq("newchain req ack inet").Seq(kSeq + 1).Build())
+          .SeqEnd(kSeq + 2)
+          .Build();
+  auto* begin = reinterpret_cast<struct nlmsghdr*>(batch.data());
+  begin->nlmsg_flags &= ~NLM_F_ACK;
+
+  ASSERT_THAT(
+      NetlinkRequestAckOrError(fd, kSeq + 1, batch.data(), batch.size()),
+      PosixErrorIs(EINVAL, _));
+}
+
 TEST(NetlinkNetfilterTest, ErrNewChainWithNoSpecifiedTableName) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCaps()));
   std::string test_table_name = GetUniqueTestTableName();
