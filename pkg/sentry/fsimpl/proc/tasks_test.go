@@ -41,6 +41,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -1106,6 +1107,45 @@ func TestShmLimitAfterNamespaceDestroyed(t *testing.T) {
 	defer fd.DecRef(s.Ctx)
 	if _, err := fd.Stat(s.Ctx, vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
 		t.Errorf("Stat of O_PATH file: got %v, want ENOENT", err)
+	}
+}
+
+func TestShmLimitIgnoresFileSizeLimit(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ns := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ns.SetInode(k.GetNamespaceInode(s.Ctx, ns).(*nsfs.Inode))
+	ls := limits.NewLimitSet()
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ns, MountNamespace: s.MntNs, Limits: ls}
+	fd, err := s.VFS.OpenAt(args.NewContext(k), s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmall"), &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		ns.DecRef(s.Ctx)
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+
+	ctx := context.WithValue(s.Ctx, limits.CtxLimits, ls)
+	user := auth.NewUserCredentials(1000, 1000, nil, nil, s.Creds.UserNamespace)
+	unprivileged := auth.ContextWithCredentials(ctx, user)
+	src := usermem.BytesIOSequence([]byte("512\n"))
+	for _, size := range []uint64{1, 0} {
+		ls.SetUnchecked(limits.FileSize, limits.Limit{Cur: size, Max: size})
+		ns.ShmRegistry().MaxPages.Store(123)
+		if n, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{}); n != src.NumBytes() || err != nil {
+			t.Errorf("RLIMIT_FSIZE=%d: write = (%d, %v), want (4, nil)", size, n, err)
+		}
+		if got := ns.ShmRegistry().MaxPages.Load(); got != 512 {
+			t.Errorf("RLIMIT_FSIZE=%d: shmall = %d, want 512", size, got)
+		}
+		if n, err := fd.PWrite(unprivileged, src, 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+			t.Errorf("RLIMIT_FSIZE=%d: unprivileged write = (%d, %v), want (0, EPERM)", size, n, err)
+		}
+	}
+	ns.DecRef(s.Ctx)
+	if n, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("write after retirement with RLIMIT_FSIZE=0 = (%d, %v), want (0, ENOENT)", n, err)
 	}
 }
 

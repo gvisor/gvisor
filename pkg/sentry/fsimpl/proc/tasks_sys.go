@@ -638,11 +638,6 @@ func (fd *shmLimitFD) PWrite(ctx context.Context, src usermem.IOSequence, offset
 	if opts.Flags&^linux.RWF_VALID != 0 {
 		return 0, linuxerr.EOPNOTSUPP
 	}
-	size, err := vfs.CheckLimit(ctx, offset, src.NumBytes())
-	if err != nil {
-		return 0, err
-	}
-	src = src.TakeFirst64(size)
 	if err := fd.file.CheckPermissions(ctx, auth.CredentialsFromContext(ctx), vfs.MayWrite); err != nil {
 		if err == linuxerr.EACCES {
 			return 0, linuxerr.EPERM
