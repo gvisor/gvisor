@@ -346,6 +346,44 @@ func TestShmRemapMemlockCharge(t *testing.T) {
 	}
 }
 
+// TestShmGetAfterOwnershipTransfer checks the creator's access to an existing key.
+func TestShmGetAfterOwnershipTransfer(t *testing.T) {
+	ctx := context.WithValue(contexttest.Context(t), shm.CtxDeviceID, uint32(1))
+	t.Cleanup(pgalloc.MemoryFileFromContext(ctx).Destroy)
+	r := shm.NewRegistry(auth.CredentialsFromContext(ctx).UserNamespace)
+	t.Cleanup(func() { r.Release(ctx) })
+	creator := &Task{}
+	const key = 42
+	seg, err := r.FindOrCreate(ctx, r, creator, 1, key, 1, 0600, false, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seg.DecRef(ctx)
+
+	for _, test := range []struct {
+		mode    uint16
+		request linux.FileMode
+		want    error
+	}{
+		{mode: 0400, request: 0444},
+		{mode: 0400, request: 0204, want: linuxerr.EACCES},
+		{mode: 0400, request: 0024, want: linuxerr.EACCES},
+		{mode: 0400, request: 0402, want: linuxerr.EACCES},
+	} {
+		ds := linux.ShmidDS{ShmPerm: linux.IPCPerm{UID: 1001, GID: 1001, Mode: test.mode}}
+		if err := seg.Set(ctx, &ds); err != nil {
+			t.Fatal(err)
+		}
+		got, err := r.FindOrCreate(ctx, r, creator, 1, key, 1, test.request, false, false, false)
+		if got != nil {
+			got.DecRef(ctx)
+		}
+		if !errors.Is(err, test.want) {
+			t.Errorf("shmget with mode %#o, request %#o: got %v, want %v", test.mode, test.request, err, test.want)
+		}
+	}
+}
+
 // TestShmAttachAfterOwnershipTransfer checks creator classes after IPC_SET.
 func TestShmAttachAfterOwnershipTransfer(t *testing.T) {
 	s := newShmAttachmentTest(t, uint64(hostarch.PageSize))

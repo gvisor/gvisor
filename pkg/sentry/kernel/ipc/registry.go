@@ -75,7 +75,8 @@ func (r *Registry) Find(ctx context.Context, key Key, mode linux.FileMode, creat
 
 		obj := mech.Object()
 		creds := auth.CredentialsFromContext(ctx)
-		if !obj.CheckPermissions(creds, vfs.AccessTypes(mode&linux.ModeOtherAll)) {
+		requested := (mode>>6 | mode>>3 | mode) & linux.ModeOtherAll
+		if !obj.CheckPermissions(creds, vfs.AccessTypes(requested)) {
 			// The [calling process / user] does not have permission to access
 			// the set, and does not have the CAP_IPC_OWNER capability in the
 			// user namespace that governs its IPC namespace.
