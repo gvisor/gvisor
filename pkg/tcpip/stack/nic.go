@@ -131,6 +131,7 @@ type nic struct {
 type localNICStats struct {
 	local       tcpip.NICStats
 	rxUnclaimed tcpip.StatCounter
+	txDropped   tcpip.StatCounter
 
 	// Packet updates may run concurrently under a shared lock. An exclusive
 	// snapshot waits for every packet to be counted in both counters.
@@ -547,7 +548,7 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 		pkt.queuedFrameSize = frameSize
 		err := n.qDisc.WritePacket(pkt)
 		if _, full := err.(*tcpip.ErrNoBufferSpace); full {
-			n.accountTx(0, 0, 1)
+			n.stats.txPacketsDroppedNoBufferSpace.Increment()
 		}
 		return err
 	}
@@ -600,6 +601,7 @@ func (n *nic) accountTx(packets, bytes, dropped int) {
 		n.stats.tx.recordPackets(uint64(packets), uint64(bytes))
 	}
 	if dropped != 0 {
+		n.stats.txDropped.IncrementBy(uint64(dropped))
 		n.stats.txPacketsDroppedNoBufferSpace.IncrementBy(uint64(dropped))
 	}
 	n.stats.packetStatsMu.RUnlock()
