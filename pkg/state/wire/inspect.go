@@ -22,14 +22,12 @@ import (
 )
 
 const (
-	maxInspectionDepth  = 256
-	maxInspectionValues = 16 << 20
-	maxImplicitValues   = 1 << 16
+	maxInspectionDepth = 256
+	maxImplicitValues  = 1 << 16
 )
 
 type InspectionDecoder struct {
 	r        Reader
-	values   Uint
 	implicit Uint
 }
 
@@ -47,18 +45,10 @@ func (d *InspectionDecoder) Load() (obj Object, err error) {
 			err = fmt.Errorf("invalid wire object: %v", v)
 		}
 	}()
-	d.reserve(1, 1)
 	return d.payload(loadUint(&d.r), maxInspectionDepth), nil
 }
 
 var errInspectionDepth = errors.New("wire nesting exceeds inspection limit")
-
-func (d *InspectionDecoder) reserve(count, width Uint) {
-	if count > (maxInspectionValues-d.values)/width {
-		panic(fmt.Errorf("wire collection length %d exceeds inspection limit", count))
-	}
-	d.values += count * width
-}
 
 func (d *InspectionDecoder) repeatedTag(count Uint) Uint {
 	tag := loadUint(&d.r)
@@ -83,7 +73,6 @@ func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
 	case typeType:
 		t := &Type{Name: r.inspectString(loadUint(r))}
 		count := loadUint(r)
-		d.reserve(count, 1)
 		for range count {
 			t.Fields = append(t.Fields, r.inspectString(loadUint(r)))
 		}
@@ -94,7 +83,6 @@ func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
 		if count == 0 {
 			return a
 		}
-		d.reserve(count, 1)
 		elem := d.repeatedTag(count)
 		for range count {
 			a.Contents = append(a.Contents, d.payload(elem, depth-1))
@@ -106,7 +94,6 @@ func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
 		if count == 0 {
 			return m
 		}
-		d.reserve(count, 2)
 		key := d.repeatedTag(count)
 		m.Keys = append(m.Keys, d.payload(key, depth-1))
 		value := d.repeatedTag(count)
@@ -118,7 +105,6 @@ func (d *InspectionDecoder) payload(tag Uint, depth int) Object {
 		return m
 	case typeMultipleObjects:
 		count := loadUint(r)
-		d.reserve(count, 1)
 		var fields multipleObjects
 		for range count {
 			fields = append(fields, d.payload(loadUint(r), depth-1))
@@ -148,7 +134,6 @@ func (d *InspectionDecoder) reference(depth int) Ref {
 	if count == 0 {
 		return ref
 	}
-	d.reserve(count, 1)
 	for range count {
 		dot := loadInt(r)
 		if dot >= 0 {
