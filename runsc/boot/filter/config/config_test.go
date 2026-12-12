@@ -611,3 +611,61 @@ func TestNetstackLinkBatches(t *testing.T) {
 		}
 	}
 }
+
+// TestKVMRules verifies KVM-specific seccomp rules.
+func TestKVMRules(t *testing.T) {
+	if isInstrumentationEnabled() {
+		t.Skip("instrumentation filters allow more")
+	}
+	const (
+		fd               = 10
+		ptr              = 0x1000
+		returnToHost     = ^uintptr(0)
+		kvmNMI           = 0xae9a
+		kvmGetRegs       = 0x8090ae81
+		kvmSetRegs       = 0x4090ae82
+		kvmGetOneReg     = 0x4010aeab
+		kvmSetOneReg     = 0x4010aeac
+		kvmSetVCPUEvents = 0x4040aea0
+	)
+	type testCase struct {
+		name    string
+		sysno   uintptr
+		args    [6]uint64
+		allowed bool
+	}
+	compiled := compileFilter(t, Options{Platform: (&kvm.KVM{}).SeccompInfo()})
+	cases := []testCase{
+		{"rt_sigtimedwait valid", unix.SYS_RT_SIGTIMEDWAIT, [6]uint64{ptr, 0, ptr, linux.SignalSetSize}, true},
+		{"rt_sigtimedwait null sigset", unix.SYS_RT_SIGTIMEDWAIT, [6]uint64{0, 0, ptr, linux.SignalSetSize}, false},
+		{"rt_sigtimedwait non-null siginfo", unix.SYS_RT_SIGTIMEDWAIT, [6]uint64{ptr, ptr, ptr, linux.SignalSetSize}, false},
+		{"rt_sigtimedwait null timeout", unix.SYS_RT_SIGTIMEDWAIT, [6]uint64{ptr, 0, 0, linux.SignalSetSize}, false},
+		{"rt_sigtimedwait wrong sigset size", unix.SYS_RT_SIGTIMEDWAIT, [6]uint64{ptr, 0, ptr, linux.SignalSetSize + 8}, false},
+		{"return_to_host all zero", returnToHost, [6]uint64{}, true},
+		{"return_to_host non-zero arg0", returnToHost, [6]uint64{1}, false},
+		{"return_to_host non-zero arg5", returnToHost, [6]uint64{0, 0, 0, 0, 0, 1}, false},
+		{"ioctl KVM_SET_VCPU_EVENTS", unix.SYS_IOCTL, [6]uint64{fd, kvmSetVCPUEvents, ptr}, true},
+	}
+	switch runtime.GOARCH {
+	case "amd64":
+		cases = append(cases,
+			testCase{"amd64 ioctl KVM_NMI zero arg", unix.SYS_IOCTL, [6]uint64{fd, kvmNMI, 0}, true},
+			testCase{"amd64 ioctl KVM_NMI non-zero arg", unix.SYS_IOCTL, [6]uint64{fd, kvmNMI, 1}, false},
+			testCase{"amd64 ioctl KVM_GET_REGS", unix.SYS_IOCTL, [6]uint64{fd, kvmGetRegs, ptr}, true},
+			testCase{"amd64 ioctl KVM_SET_REGS", unix.SYS_IOCTL, [6]uint64{fd, kvmSetRegs, ptr}, true},
+			testCase{"amd64 ioctl KVM_GET_ONE_REG disallowed", unix.SYS_IOCTL, [6]uint64{fd, kvmGetOneReg, ptr}, false},
+		)
+	case "arm64":
+		cases = append(cases,
+			testCase{"arm64 ioctl KVM_GET_ONE_REG", unix.SYS_IOCTL, [6]uint64{fd, kvmGetOneReg, ptr}, true},
+			testCase{"arm64 ioctl KVM_SET_ONE_REG disallowed", unix.SYS_IOCTL, [6]uint64{fd, kvmSetOneReg, ptr}, false},
+			testCase{"arm64 ioctl KVM_GET_REGS disallowed", unix.SYS_IOCTL, [6]uint64{fd, kvmGetRegs, ptr}, false},
+			testCase{"arm64 ioctl KVM_SET_REGS disallowed", unix.SYS_IOCTL, [6]uint64{fd, kvmSetRegs, ptr}, false},
+		)
+	}
+	for _, tc := range cases {
+		if allowed := filterAllows(t, compiled, tc.sysno, tc.args); allowed != tc.allowed {
+			t.Errorf("%s: allowed=%t, want %t", tc.name, allowed, tc.allowed)
+		}
+	}
+}

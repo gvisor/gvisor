@@ -23,13 +23,17 @@ import (
 	"reflect"
 	"runtime"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
+	"gvisor.dev/gvisor/pkg/hosttid"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
@@ -37,6 +41,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/platform/kvm/testutil"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 func TestGetCS(t *testing.T) {
@@ -488,15 +493,6 @@ func TestApplicationSigbus(t *testing.T) {
 	})
 }
 
-type testMemoryManager struct {
-	platform.MemoryManager
-	as platform.AddressSpace
-}
-
-func (m *testMemoryManager) AddressSpace() platform.AddressSpace {
-	return m.as
-}
-
 func TestNonCanonicalSwitchPreservesTLBFlush(t *testing.T) {
 	kvmTest(t, func(k *KVM) {
 		rawAS, err := k.NewAddressSpace(platform.AddressSpaceOptions{})
@@ -519,5 +515,447 @@ func TestNonCanonicalSwitchPreservesTLBFlush(t *testing.T) {
 				t.Errorf("vCPU %d: pending TLB flush consumed by rejected Switch", c.id)
 			}
 		}
+	}, func(*vCPU) bool { return false })
+}
+
+func setTestSwitchingToUser(*vCPU) {}
+
+// spinGuestUntil enters guest ring 0 under entersyscall/exitsyscall so the Go
+// runtime can schedule peer goroutines (even under GOMAXPROCS=1) and run GC
+// while c remains in guest ring 0 waiting for done.
+//
+//go:nosplit
+func spinGuestUntil(c *vCPU, entered, done *atomicbitops.Bool) (exitsBefore, exitsAfter uint64, stateBefore, stateAfter uint32, gotWindow uint8) {
+	entersyscall()
+	bluepill(c)
+	exitsBefore = c.guestExits.Load()
+	stateBefore = c.state.Load()
+	if stateBefore != vCPUUser|vCPUGuest {
+		redpill()
+		exitsyscall()
+		return
+	}
+	entered.Store(true)
+	for !done.Load() {
+	}
+	stateAfter = c.state.Load()
+	exitsAfter = c.guestExits.Load()
+	gotWindow = c.runData.requestInterruptWindow
+	redpill()
+	exitsyscall()
+	return
+}
+
+// TestBluepillAsyncKickAndMovSS verifies that bluepillGuestExit clears any
+// pending requestInterruptWindow, that asynchronous preemption kicks delivered
+// in guest ring 0 (both with active == nil and active != nil) are dropped
+// without arming requestInterruptWindow, that bluepillShouldArmInterruptWindow
+// handles each flag and RFLAGS combination, and that a sustained multi-page
+// ring 3 MOV SS sled is interrupted cleanly by both synchronous bounces and
+// asynchronous preemption kicks.
+func TestBluepillAsyncKickAndMovSS(t *testing.T) {
+	// Part 1: bluepillGuestExit clears requestInterruptWindow.
+	kvmTest(t, nil, func(c *vCPU) bool {
+		for {
+			bluepill(c)
+			c.runData.requestInterruptWindow = 1
+			if c.state.Load() == vCPUUser|vCPUGuest {
+				break
+			}
+			c.runData.requestInterruptWindow = 0
+		}
+		exitsBefore := c.guestExits.Load()
+		redpill()
+		if got := c.guestExits.Load(); got <= exitsBefore {
+			t.Fatalf("redpill did not trigger guest exit: exits %d -> %d", exitsBefore, got)
+		}
+		if got := c.runData.requestInterruptWindow; got != 0 {
+			t.Fatalf("requestInterruptWindow after redpill = %d, want 0", got)
+		}
+		return false
+	})
+
+	// Part 2: async bounceSignal delivered while genuinely staying in guest
+	// ring 0 (verified via state and guestExits) is dropped without arming
+	// requestInterruptWindow, both with active == nil and active != nil.
+	for _, withActive := range []bool{false, true} {
+		kvmTest(t, func(k *KVM) {
+			var dummyAS addressSpace
+			var (
+				entered    atomicbitops.Bool
+				done       atomicbitops.Bool
+				targetTID  atomicbitops.Uint64
+				kicksSent  atomicbitops.Int32
+				guestError atomicbitops.Int32
+			)
+
+			// Launch the kicker goroutine before entering guest mode so the
+			// guest thread executes zero syscalls while kicks are delivered.
+			kickerDone := make(chan struct{})
+			c := k.machine.Get()
+			defer k.machine.Put(c)
+			if withActive {
+				c.active.set(&dummyAS)
+				defer c.active.set(nil)
+			}
+			targetTID.Store(hosttid.Current())
+
+			go func() {
+				defer close(kickerDone)
+				for !entered.Load() && !done.Load() {
+					runtime.Gosched()
+				}
+				if done.Load() {
+					return
+				}
+				tid := int(targetTID.Load())
+				for i := 0; i < 5; i++ {
+					if c.state.Load() != vCPUUser|vCPUGuest {
+						guestError.Store(1)
+					}
+					if err := unix.Tgkill(os.Getpid(), tid, bounceSignal); err == nil {
+						kicksSent.Add(1)
+					}
+					time.Sleep(time.Millisecond)
+				}
+				done.Store(true)
+			}()
+
+			exitsBefore, exitsAfter, stateBefore, stateAfter, gotWindow := spinGuestUntil(c, &entered, &done)
+			done.Store(true)
+			<-kickerDone
+
+			if stateBefore != vCPUUser|vCPUGuest {
+				t.Fatalf("withActive=%t: after bluepill state=%d, want %d", withActive, stateBefore, vCPUUser|vCPUGuest)
+			}
+			if guestError.Load() != 0 || stateAfter != vCPUUser|vCPUGuest || exitsAfter != exitsBefore {
+				t.Fatalf("withActive=%t: thread did not stay in guest ring 0 during kicks: guestError=%d stateAfter=%d exits=%d->%d",
+					withActive, guestError.Load(), stateAfter, exitsBefore, exitsAfter)
+			}
+			if kicksSent.Load() != 5 {
+				t.Fatalf("withActive=%t: kicksSent=%d, want 5", withActive, kicksSent.Load())
+			}
+			if gotWindow != 0 {
+				t.Fatalf("withActive=%t: async kick in ring 0 armed requestInterruptWindow=%d, want 0", withActive, gotWindow)
+			}
+
+			// Verify bluepillShouldArmInterruptWindow across flag combinations
+			// and kernel-mode RFLAGS (saved by redpill above).
+			origIfFlag := c.runData.ifFlag
+			origReady := c.runData.readyForInterruptInjection
+			defer func() {
+				c.runData.ifFlag = origIfFlag
+				c.runData.readyForInterruptInjection = origReady
+			}()
+			c.runData.ifFlag = 0
+			c.runData.readyForInterruptInjection = 0
+			if bluepillShouldArmInterruptWindow(c) {
+				t.Errorf("bluepillShouldArmInterruptWindow(ifFlag=0) = true, want false")
+			}
+			c.runData.ifFlag = 1
+			c.runData.readyForInterruptInjection = 1
+			if bluepillShouldArmInterruptWindow(c) {
+				t.Errorf("bluepillShouldArmInterruptWindow(ready=1) = true, want false")
+			}
+			c.runData.ifFlag = 1
+			c.runData.readyForInterruptInjection = 0
+			if bluepillShouldArmInterruptWindow(c) {
+				t.Errorf("bluepillShouldArmInterruptWindow(ifFlag=1, ready=0, kernel RFLAGS) = true, want false")
+			}
+		}, func(*vCPU) bool { return false })
+	}
+
+	// Part 3: Multi-page (4 MiB, ~2M consecutive MOV SS instructions per pass)
+	// ring 3 MOV SS sled is interrupted cleanly by both synchronous Interrupt
+	// (BounceToKernel) and asynchronous preemption kicks.
+	kvmTest(t, func(k *KVM) {
+		m := k.machine
+		as := newMappedAddressSpace(t, k)
+		defer as.Release()
+		mm := &testMemoryManager{as: as}
+
+		const sledSize = 1024 * hostarch.PageSize // 4 MiB
+		addr, _, errno := unix.RawSyscall6(
+			unix.SYS_MMAP,
+			0,
+			sledSize,
+			unix.PROT_READ|unix.PROT_WRITE,
+			unix.MAP_PRIVATE|unix.MAP_ANONYMOUS,
+			^uintptr(0),
+			0)
+		if errno != 0 {
+			t.Fatalf("mmap failed: %v", errno)
+		}
+		defer unix.RawSyscall(unix.SYS_MUNMAP, addr, sledSize, 0)
+
+		// Prologue: movl $0x2b, %eax (5 bytes), followed by ~2M copies of
+		// movl %eax, %ss (2 bytes each), followed by jmp rel32 back to the
+		// first movl %eax, %ss so consecutive MOV SS instructions keep the
+		// interrupt shadow armed across multiple preemptWaiterInterval ticks.
+		sled := unsafe.Slice((*byte)(unsafe.Pointer(addr)), sledSize)
+		copy(sled[0:5], []byte{0xb8, 0x2b, 0x00, 0x00, 0x00})
+		off := 5
+		for off+7 <= len(sled) {
+			sled[off] = 0x8e
+			sled[off+1] = 0xd0
+			off += 2
+		}
+		rel := int32(5 - (off + 5))
+		sled[off] = 0xe9
+		sled[off+1] = byte(rel)
+		sled[off+2] = byte(rel >> 8)
+		sled[off+3] = byte(rel >> 16)
+		sled[off+4] = byte(rel >> 24)
+
+		_, _, releaseAll := holdHostUserVCPUs(m, m.userVCPUs-1)
+		defer releaseAll()
+
+		pc := k.NewContext(nil).(*platformContext)
+		ac := arch.New(arch.AMD64)
+
+		// First verify synchronous Interrupt (BounceToKernel) breaks the
+		// sustained MOV SS sled immediately via bluepillClearInterruptShadow.
+		func() {
+			pc.PrepareSleep()
+			testutil.SetTestRegs(&ac.StateData().Regs)
+			ac.StateData().Regs.Rip = uint64(addr)
+
+			switchErr := make(chan error, 1)
+			switchRunning := true
+			go func() {
+				_, _, err := pc.Switch(nil, mm, ac, -1)
+				switchErr <- err
+			}()
+			defer func() {
+				if switchRunning {
+					pc.Interrupt()
+					<-switchErr
+				}
+			}()
+			waitForCondition(t, 5*time.Second, "MOV SS sled to enter guest user mode for sync interrupt", func() bool {
+				cpu := pc.cpu.Load()
+				return cpu != nil && cpu.active.get() != nil && cpu.state.Load() == vCPUUser|vCPUGuest
+			})
+			pc.Interrupt()
+			select {
+			case err := <-switchErr:
+				switchRunning = false
+				if err != platform.ErrContextInterrupt {
+					t.Fatalf("sync Interrupt on MOV SS sled got %v, want %v", err, platform.ErrContextInterrupt)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("timed out interrupting 4 MiB ring 3 MOV SS sled")
+			}
+		}()
+
+		// Then verify asynchronous runPreemptor kicks break the sustained sled
+		// cleanly across multiple iterations.
+		for iter := 0; iter < 3; iter++ {
+			func() {
+				pc.PrepareSleep()
+				testutil.SetTestRegs(&ac.StateData().Regs)
+				ac.StateData().Regs.Rip = uint64(addr)
+
+				switchErr := make(chan error, 1)
+				switchRunning := true
+				waiterDone := make(chan struct{})
+				waiterStarted := false
+				waiterFinished := false
+				defer func() {
+					// Stop the spinning Switch first so waiterDone cannot block
+					// when m.userVCPUs == 1 (where releaseAll frees 0 vCPUs).
+					if switchRunning {
+						pc.Interrupt()
+						<-switchErr
+					}
+					if waiterStarted && !waiterFinished {
+						releaseAll()
+						<-waiterDone
+					}
+				}()
+
+				go func() {
+					_, _, err := pc.Switch(nil, mm, ac, -1)
+					switchErr <- err
+				}()
+				waitForCondition(t, 5*time.Second, "MOV SS sled to enter guest user mode", func() bool {
+					cpu := pc.cpu.Load()
+					return cpu != nil && cpu.active.get() != nil && cpu.state.Load() == vCPUUser|vCPUGuest
+				})
+
+				waiterStarted = true
+				go func() {
+					defer close(waiterDone)
+					c := m.Get()
+					m.Put(c)
+				}()
+
+				select {
+				case err := <-switchErr:
+					switchRunning = false
+					if err != platform.ErrContextInterrupt {
+						t.Fatalf("iter %d: MOV SS Switch got %v, want %v", iter, err, platform.ErrContextInterrupt)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("iter %d: timed out preempting 4 MiB ring 3 MOV SS sled", iter)
+				}
+				<-waiterDone
+				waiterFinished = true
+				if pc.nonPreemptedRuns != maxNonPreemptedBurst {
+					t.Errorf("iter %d: nonPreemptedRuns=%d, want %d", iter, pc.nonPreemptedRuns, maxNonPreemptedBurst)
+				}
+			}()
+		}
+		releaseAll()
+		assertMachineQueuesClean(t, m)
+	}, func(*vCPU) bool { return false })
+}
+
+type cpuidTestMemoryManager struct {
+	testMemoryManager
+	copyIn func(addr hostarch.Addr, dst []byte) (int, error)
+}
+
+func (m *cpuidTestMemoryManager) CopyIn(_ context.Context, addr hostarch.Addr, dst []byte, _ usermem.IOOpts) (int, error) {
+	return m.copyIn(addr, dst)
+}
+
+// TestCPUIDLoopBurstCap verifies that tryCPUIDError exits under contention
+// count toward nonPreemptedRuns both when CPUID emulation rejects a #GP and
+// when emulated CPUID instructions restart inside Switch.
+func TestCPUIDLoopBurstCap(t *testing.T) {
+	kvmTest(t, func(k *KVM) {
+		m := k.machine
+		if m.userVCPUs < 2 {
+			t.Skipf("need at least 2 user vCPUs, got %d", m.userVCPUs)
+		}
+		as := newMappedAddressSpace(t, k)
+		defer as.Release()
+
+		addr, _, errno := unix.RawSyscall6(
+			unix.SYS_MMAP,
+			0,
+			hostarch.PageSize,
+			unix.PROT_READ|unix.PROT_WRITE,
+			unix.MAP_PRIVATE|unix.MAP_ANONYMOUS,
+			^uintptr(0),
+			0)
+		if errno != 0 {
+			t.Fatalf("mmap failed: %v", errno)
+		}
+		defer unix.RawSyscall(unix.SYS_MUNMAP, addr, hostarch.PageSize, 0)
+
+		// Place maxNonPreemptedBurst 2-byte (hlt; nop) pairs followed by
+		// syscall (0x0f 0x05). Ring 3 hlt raises #GP(0), which switchToUser
+		// returns as tryCPUIDError.
+		page := unsafe.Slice((*byte)(unsafe.Pointer(addr)), hostarch.PageSize)
+		for i := 0; i < maxNonPreemptedBurst; i++ {
+			page[2*i] = 0xf4   // hlt
+			page[2*i+1] = 0x90 // nop
+		}
+		syscallOffset := 2 * maxNonPreemptedBurst
+		page[syscallOffset] = 0x0f
+		page[syscallOffset+1] = 0x05 // syscall
+
+		heldCPUs, _, releaseAll := holdHostUserVCPUs(m, m.userVCPUs-1)
+		defer releaseAll()
+
+		// Create steady contention via a pinned waiter on a held vCPU so
+		// hasPreemptDemand() is true while 1 vCPU remains free for pc.
+		pinnedWaiter := newTestWaiter()
+		pinnedDone := make(chan struct{})
+		go func() {
+			defer close(pinnedDone)
+			if c := m.getForUser(pinnedWaiter, false /* preempted */, heldCPUs[0].id); c != nil {
+				m.Put(c)
+			}
+		}()
+		defer func() {
+			pinnedWaiter.interrupted.Store(true)
+			pinnedWaiter.wake()
+			<-pinnedDone
+		}()
+		waitForCondition(t, 5*time.Second, "pinned waiter to create contention", func() bool {
+			return m.hasPreemptDemand()
+		})
+
+		ctx := context.WithValue(context.Background(), cpuid.CtxFeatureSet, cpuid.HostFeatureSet())
+		pc := k.NewContext(nil).(*platformContext)
+		ac := arch.New(arch.AMD64)
+
+		// Part 1: non-CPUID #GP returns ErrContextSignal and still increments
+		// nonPreemptedRuns up to maxNonPreemptedBurst.
+		rawMM := &cpuidTestMemoryManager{
+			testMemoryManager: testMemoryManager{as: as},
+			copyIn: func(readAddr hostarch.Addr, dst []byte) (int, error) {
+				off := int(uintptr(readAddr) - addr)
+				return copy(dst, page[off:]), nil
+			},
+		}
+		for i := 1; i <= maxNonPreemptedBurst; i++ {
+			testutil.SetTestRegs(&ac.StateData().Regs)
+			ac.StateData().Regs.Rip = uint64(addr)
+			_, _, err := pc.Switch(ctx, rawMM, ac, -1)
+			if err != platform.ErrContextSignal {
+				t.Fatalf("iter %d: Switch on ring 3 hlt got %v, want %v", i, err, platform.ErrContextSignal)
+			}
+			if int(pc.nonPreemptedRuns) != i {
+				t.Fatalf("iter %d: nonPreemptedRuns=%d, want %d", i, pc.nonPreemptedRuns, i)
+			}
+		}
+
+		// Part 2: emulated CPUID restarts inside Switch count toward
+		// nonPreemptedRuns and trigger demotion once maxNonPreemptedBurst is
+		// reached.
+		emulatedCalls := 0
+		emulateMM := &cpuidTestMemoryManager{
+			testMemoryManager: testMemoryManager{as: as},
+			copyIn: func(_ hostarch.Addr, dst []byte) (int, error) {
+				emulatedCalls++
+				return copy(dst, arch.CPUIDInstruction[:]), nil
+			},
+		}
+
+		// Sub-burst (maxNonPreemptedBurst-1 emulated CPUIDs + 1 syscall): the
+		// final syscall executes with preempted=false, reaching the burst cap.
+		pc.nonPreemptedRuns = 0
+		emulatedCalls = 0
+		testutil.SetTestRegs(&ac.StateData().Regs)
+		ac.StateData().Regs.Rip = uint64(addr) + 2
+		if _, _, err := pc.Switch(ctx, emulateMM, ac, -1); err != nil {
+			t.Fatalf("sub-burst emulated CPUID Switch got %v, want nil", err)
+		}
+		if emulatedCalls != maxNonPreemptedBurst-1 {
+			t.Fatalf("sub-burst emulatedCalls=%d, want %d", emulatedCalls, maxNonPreemptedBurst-1)
+		}
+		if pc.nonPreemptedRuns != maxNonPreemptedBurst {
+			t.Fatalf("sub-burst nonPreemptedRuns=%d, want %d", pc.nonPreemptedRuns, maxNonPreemptedBurst)
+		}
+
+		// Full burst (maxNonPreemptedBurst emulated CPUIDs + 1 syscall): the
+		// maxNonPreemptedBurst-th CPUID reaches the cap, so the final syscall
+		// restart runs with preempted=true and resets nonPreemptedRuns to 0.
+		pc.nonPreemptedRuns = 0
+		emulatedCalls = 0
+		testutil.SetTestRegs(&ac.StateData().Regs)
+		ac.StateData().Regs.Rip = uint64(addr)
+		if _, _, err := pc.Switch(ctx, emulateMM, ac, -1); err != nil {
+			t.Fatalf("full-burst emulated CPUID Switch got %v, want nil", err)
+		}
+		if emulatedCalls != maxNonPreemptedBurst {
+			t.Fatalf("full-burst emulatedCalls=%d, want %d", emulatedCalls, maxNonPreemptedBurst)
+		}
+		if wantRip := uint64(addr) + uint64(syscallOffset) + 2; ac.StateData().Regs.Rip != wantRip {
+			t.Fatalf("full-burst Rip=%#x, want %#x", ac.StateData().Regs.Rip, wantRip)
+		}
+		if pc.nonPreemptedRuns != 0 {
+			t.Fatalf("full-burst nonPreemptedRuns=%d, want 0 after preempted demotion", pc.nonPreemptedRuns)
+		}
+
+		pinnedWaiter.interrupted.Store(true)
+		pinnedWaiter.wake()
+		<-pinnedDone
+		releaseAll()
+		assertMachineQueuesClean(t, m)
 	}, func(*vCPU) bool { return false })
 }

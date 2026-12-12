@@ -275,6 +275,9 @@ func (*platformContext) PrepareExecve() {}
 // PrepareExit implements platform.Context.PrepareExit.
 func (*platformContext) PrepareExit() {}
 
+// PrepareYield implements platform.Context.PrepareYield.
+func (*platformContext) PrepareYield() {}
+
 // Systrap represents a collection of seccomp subprocesses.
 type Systrap struct {
 	platform.NoCPUPreemptionDetection

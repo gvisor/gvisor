@@ -301,6 +301,8 @@ func (c *vCPU) setSystemTime() error {
 // nonCanonical fills info for a fault on non-canonical address addr.
 //
 // +checkescape:hard
+//
+//go:noinline
 func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) {
 	*info = linux.SignalInfo{
 		Signo: signal,

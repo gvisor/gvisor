@@ -36,6 +36,11 @@ func rdgsbase() uint64
 //
 //go:nosplit
 func (c *vCPU) loadSegments(tid uint64) {
+	// Sentry KVM pairs LockOSThread/UnlockOSThread so Go Ms do not exit and
+	// recycle host TIDs; a matching tid means c's segments are still current.
+	if c.tid.Load() == tid {
+		return
+	}
 	if errno := hostsyscall.RawSyscallErrno(unix.SYS_SIGALTSTACK, 0, uintptr(unsafe.Pointer(&c.signalStack)), 0); errno != 0 {
 		throw("sigaltstack")
 	}
