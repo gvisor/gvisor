@@ -426,8 +426,5 @@ func (p *PrimedCalibratedClocks) MonotonicRawEnabled() bool {
 // realtime frequency is a bounded estimate and must not be saved as checkpoint
 // metadata, where restore multiplies the entire elapsed wall time by it.
 func (p *PrimedCalibratedClocks) TSCSnapshot() (TSCSnapshot, bool) {
-	if p.inner.realtime.provisional() {
-		return TSCSnapshot{}, false
-	}
 	return p.inner.TSCSnapshot()
 }

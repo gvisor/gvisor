@@ -342,11 +342,16 @@ func (c *CalibratedClocks) GetTime(id ClockID) (int64, error) {
 }
 
 // TSCSnapshot implements Clocks.TSCSnapshot.
+//
+// +checklocksexclude:c.realtime.mu
 func (c *CalibratedClocks) TSCSnapshot() (TSCSnapshot, bool) {
-	p, ok := c.realtime.Params()
-	if !ok {
+	rt := c.realtime
+	rt.mu.RLock()
+	defer rt.mu.RUnlock()
+	if !rt.ready || len(rt.ref.samples) < 2 {
 		return TSCSnapshot{}, false
 	}
+	p := rt.params
 
 	// p.BaseCycles comes from tscCycleClock, which reports the guest TSC,
 	// so it is already in the snapshot's domain.
