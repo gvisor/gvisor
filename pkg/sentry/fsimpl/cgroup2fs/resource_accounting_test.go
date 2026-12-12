@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -142,8 +143,31 @@ func TestRootMemoryControlScopeAndReclaimableCache(t *testing.T) {
 	}
 }
 
+// accountedContext returns a test context whose MemoryFile charges pages to
+// memory cgroups, which the MemoryFile of contexttest.Context does not.
+func accountedContext(t *testing.T) context.Context {
+	t.Helper()
+	if err := usage.Init(); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := memutil.CreateMemFD("cgroup-accounted-memory", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(fd), "cgroup-accounted-memory")
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{})
+	if err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	ctx := contexttest.Context(t)
+	pgalloc.MemoryFileFromContext(ctx).Destroy()
+	return context.WithValue(ctx, pgalloc.CtxMemoryFile, mf)
+}
+
 func chargedTask(t *testing.T, ctx context.Context, id uint32, data []byte) (*kernel.Task, *mm.MemoryManager) {
 	t.Helper()
+	cpuid.Initialize()
 	ctx = context.WithValue(ctx, pgalloc.CtxMemoryCgroupID, id)
 	mgr, err := mm.NewMemoryManager(platform.FromContext(ctx), pgalloc.MemoryFileFromContext(ctx))
 	if err != nil {
@@ -172,7 +196,7 @@ func chargedTask(t *testing.T, ctx context.Context, id uint32, data []byte) (*ke
 }
 
 func TestIncompressibleReclaimIsNotSwapExhaustion(t *testing.T) {
-	ctx := contexttest.Context(t)
+	ctx := accountedContext(t)
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	t.Cleanup(mf.Destroy)
 	m := &memory{parent: &memory{}, id: 7}
@@ -201,7 +225,7 @@ func TestIncompressibleReclaimIsNotSwapExhaustion(t *testing.T) {
 }
 
 func TestOOMVictimIncludesSwappedPages(t *testing.T) {
-	ctx := contexttest.Context(t)
+	ctx := accountedContext(t)
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	t.Cleanup(mf.Destroy)
 	page := uint64(hostarch.PageSize)
@@ -223,7 +247,7 @@ func TestOOMVictimIncludesSwappedPages(t *testing.T) {
 }
 
 func TestReclaimFollowsChargesAfterMigration(t *testing.T) {
-	ctx := contexttest.Context(t)
+	ctx := accountedContext(t)
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	t.Cleanup(mf.Destroy)
 	k := &kernel.Kernel{}
@@ -300,7 +324,7 @@ func reclaimTestGroup(t *testing.T, ctx context.Context, data []byte) (*memory, 
 }
 
 func TestReclaimProgressAfterLoweringMax(t *testing.T) {
-	ctx := contexttest.Context(t)
+	ctx := accountedContext(t)
 	page := uint64(hostarch.PageSize)
 	m, mgr := reclaimTestGroup(t, ctx, make([]byte, 5*page))
 
@@ -332,7 +356,7 @@ func (s *swapQuotaAfterBatch) SwapFull() bool {
 }
 
 func TestUnmapDuringFailedReclaimAvoidsOOM(t *testing.T) {
-	ctx := contexttest.Context(t)
+	ctx := accountedContext(t)
 	data := make([]byte, 257*hostarch.PageSize)
 	if _, err := rand.NewChaCha8([32]byte{}).Read(data); err != nil {
 		t.Fatal(err)
@@ -385,7 +409,7 @@ func TestRefaultsCannotDeferOOMIndefinitely(t *testing.T) {
 }
 
 func TestHighThrottleRequiresChargeAndFault(t *testing.T) {
-	ctx := contexttest.Context(t)
+	ctx := accountedContext(t)
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	t.Cleanup(mf.Destroy)
 	k := &kernel.Kernel{}
@@ -440,7 +464,7 @@ func TestHighThrottleAfterReclaim(t *testing.T) {
 		{"retry hits quota", 7, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := contexttest.Context(t)
+			ctx := accountedContext(t)
 			m, mgr := reclaimTestGroup(t, ctx, make([]byte, tc.pages*page))
 			m.maxBytes.Store(math.MaxInt64)
 			m.highBytes.Store(int64(4 * page))
