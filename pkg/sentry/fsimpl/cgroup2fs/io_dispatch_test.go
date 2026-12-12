@@ -25,7 +25,6 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
-	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -136,20 +135,18 @@ func TestIOPolicyPinsUnchargedBackingDevice(t *testing.T) {
 	write("io.max", "rbps=1", linuxerr.ENODEV)
 }
 
-func TestIORateUsesCompletedWork(t *testing.T) {
-	now := time.Now()
+func TestIORateRoundsUp(t *testing.T) {
 	for _, tc := range []struct {
-		bytes, ops, bps, iops uint64
-		want                  time.Duration
+		n, rate uint64
+		want    time.Duration
 	}{
-		{128, 1, 512, 10, time.Second / 4},
-		{128, 1, 1024, 2, time.Second / 2},
-		{0, 0, 1, 1, 0},
-		{1, 1, math.MaxUint64, 0, time.Nanosecond},
-		{math.MaxUint64, 1, 1, 0, math.MaxInt64},
+		{128, 512, time.Second / 4},
+		{1, 3, 333333334 * time.Nanosecond},
+		{0, 1, 0},
+		{1, math.MaxUint64, time.Nanosecond},
+		{math.MaxUint64, 1, math.MaxInt64},
 	} {
-		got := nextIOTime(now, now, tc.bytes, tc.ops, tc.bps, tc.iops).Sub(now)
-		if got != tc.want {
+		if got := ioDuration(tc.n, tc.rate); got != tc.want {
 			t.Errorf("%+v: charged %v", tc, got)
 		}
 	}
@@ -163,21 +160,22 @@ func TestIOWeightedSiblingService(t *testing.T) {
 	heavy := &ioController{parent: root, scheduler: s, depth: 1}
 	leaf := &ioController{parent: heavy, scheduler: s, depth: 2}
 	s.setPolicy(heavy, 7, ioPolicy{weight: 300})
-	a := &ioRequest{group: light, minor: 7}
-	b := &ioRequest{group: leaf, minor: 7}
+	a := &ioRequest{group: light, minor: 7, bytes: 512}
+	b := &ioRequest{group: leaf, minor: 7, bytes: 256}
 	d := &ioDevice{queue: []*ioRequest{a, b}}
 	s.devices = map[uint32]*ioDevice{7: d}
 	var lightBytes, heavyBytes int
 	for range 700 {
 		req, _ := d.selectNext(time.Now())
-		d.busy++
+		req.staged = true
+		req.Dispatch(ctx, req.bytes, 1)
 		if req == a {
 			lightBytes += 512
-			req.complete(ctx, kernel.BackingIOStats{Reads: 1, ReadBytes: 512})
 		} else {
 			heavyBytes += 256
-			req.complete(ctx, kernel.BackingIOStats{Reads: 1, ReadBytes: 256})
 		}
+		req.Complete(kernel.BackingIOStats{Reads: 1, ReadBytes: req.bytes})
+		d.queue = append(d.queue, req)
 	}
 	if delta := heavyBytes - 3*lightBytes; delta < -1536 || delta > 1536 {
 		t.Errorf("300:100 subtree weights delivered %d:%d bytes", heavyBytes, lightBytes)
@@ -193,24 +191,44 @@ type dispatchContext struct {
 	dispatchContextBase
 }
 
-func TestIOAsyncDrainAtAncestorRate(t *testing.T) {
+func issueIO(ctx context.Context, group *ioController, op kernel.BackingIOOperation, bytes uint64) error {
+	grant, err := group.AcquireIO(ctx, 7, op, bytes)
+	if err != nil {
+		return err
+	}
+	defer grant.Release()
+	grant.Dispatch(ctx, bytes, 1)
+	if op == kernel.BackingRead {
+		grant.Complete(kernel.BackingIOStats{Reads: 1, ReadBytes: bytes})
+	} else {
+		grant.Complete(kernel.BackingIOStats{Writes: 1, WriteBytes: bytes})
+	}
+	return nil
+}
+
+func TestIOPrechargesAncestorBeforeDispatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &ioScheduler{}
 		parent := &ioController{scheduler: s}
 		child := &ioController{parent: parent, scheduler: s, depth: 1}
 		s.setPolicy(parent, 7, ioPolicy{limits: ioLimits{wbps: 1024}})
 		s.setPolicy(child, 7, ioPolicy{limits: ioLimits{wiops: 2}})
-		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
+		ctx := context.Background()
 		start := time.Now()
-		for range 2 {
-			complete, err := child.AcquireIO(ctx, 7, kernel.BackingWrite)
-			if err != nil {
-				t.Fatal(err)
+		grant, err := child.AcquireIO(ctx, 7, kernel.BackingWrite, 768)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer grant.Release()
+		for i := range 2 {
+			grant.Dispatch(ctx, 768, 1)
+			if got, want := time.Since(start), time.Duration(i+1)*750*time.Millisecond; got != want {
+				t.Fatalf("write %d reached the device at %v, want %v", i, got, want)
 			}
-			complete(ctx, kernel.BackingIOStats{Writes: 1, WriteBytes: 768})
+			grant.Complete(kernel.BackingIOStats{Writes: 1, WriteBytes: 768})
 		}
 		if elapsed := time.Since(start); elapsed != 1500*time.Millisecond {
-			t.Fatalf("finished two accepted writes in %v, want 1.5s including the final transfer", elapsed)
+			t.Fatalf("finished two accepted writes in %v, want 1.5s", elapsed)
 		}
 	})
 }
@@ -221,16 +239,12 @@ func TestIOPauseDrainsAcceptedWritesAndPreservesDebt(t *testing.T) {
 		group := &ioController{scheduler: s}
 		s.setPolicy(group, 7, ioPolicy{limits: ioLimits{wbps: 1}})
 		drain := make(chan struct{})
-		ctx := context.WithValue(&dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}, kernel.CtxAIODrain, (<-chan struct{})(drain))
+		ctx := context.WithValue(context.Background(), kernel.CtxAIODrain, (<-chan struct{})(drain))
 		start := time.Now()
 		done := make(chan error, 2)
 		for range 2 {
 			go func() {
-				complete, err := group.AcquireIO(ctx, 7, kernel.BackingWrite)
-				if err == nil {
-					complete(ctx, kernel.BackingIOStats{Writes: 1, WriteBytes: 4096})
-				}
-				done <- err
+				done <- issueIO(ctx, group, kernel.BackingWrite, 4096)
 			}()
 			synctest.Wait()
 		}
@@ -260,25 +274,18 @@ func TestIOReadPolicyChangePreservesWriteService(t *testing.T) {
 		root := &ioController{scheduler: s}
 		group := &ioController{parent: root, scheduler: s, depth: 1}
 		leaf := &ioController{parent: group, scheduler: s, depth: 2}
-		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
+		ctx := context.Background()
 		policy := ioPolicy{limits: ioLimits{wbps: 1}}
 		s.setPolicy(group, 7, policy)
 		for range 2 {
-			complete, err := leaf.AcquireIO(ctx, 7, kernel.BackingRead)
-			if err != nil {
+			if err := issueIO(ctx, leaf, kernel.BackingRead, 8); err != nil {
 				t.Fatal(err)
 			}
-			complete(ctx, kernel.BackingIOStats{Reads: 1, ReadBytes: 8})
 		}
 		start := time.Now()
-		complete, err := leaf.AcquireIO(ctx, 7, kernel.BackingWrite)
-		if err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan struct{})
+		done := make(chan error, 1)
 		go func() {
-			complete(ctx, kernel.BackingIOStats{Writes: 1, WriteBytes: 4096})
-			close(done)
+			done <- issueIO(ctx, leaf, kernel.BackingWrite, 4096)
 		}()
 		synctest.Wait()
 		s.mu.Lock()
@@ -287,7 +294,9 @@ func TestIOReadPolicyChangePreservesWriteService(t *testing.T) {
 		s.setPolicy(group, 7, policy)
 		after := group.service[7]
 		s.mu.Unlock()
-		<-done
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 		if elapsed := time.Since(start); elapsed != 4096*time.Second {
 			t.Errorf("read policy changed write wait to %v, want 4096s", elapsed)
 		}
@@ -302,15 +311,10 @@ func TestIOCappingChangeWakesPendingTransfers(t *testing.T) {
 		s := &ioScheduler{}
 		group := &ioController{scheduler: s}
 		s.setPolicy(group, 7, ioPolicy{limits: ioLimits{rbps: 1}})
-		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
-		complete, err := group.AcquireIO(ctx, 7, kernel.BackingRead)
-		if err != nil {
-			t.Fatal(err)
-		}
-		done := make(chan struct{})
+		ctx := context.Background()
+		done := make(chan error, 1)
 		go func() {
-			complete(ctx, kernel.BackingIOStats{Reads: 1, ReadBytes: 4096})
-			close(done)
+			done <- issueIO(ctx, group, kernel.BackingRead, 4096)
 		}()
 		synctest.Wait()
 		select {
@@ -322,7 +326,9 @@ func TestIOCappingChangeWakesPendingTransfers(t *testing.T) {
 		s.mu.Lock()
 		s.setPolicy(group, 7, ioPolicy{})
 		s.mu.Unlock()
-		<-done
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 		if elapsed := time.Since(start); elapsed != 0 {
 			t.Fatalf("removing the cap left the read waiting for %v", elapsed)
 		}
@@ -339,55 +345,41 @@ func (*ioInterrupt) BlockWithTimeout(_ chan struct{}, _ bool, delay time.Duratio
 	return delay, linuxerr.EINTR
 }
 
-func TestMaintenanceDebtSurvivesRestore(t *testing.T) {
+func TestIOStagedRetryDoesNotBlockWriteback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
+		ctx := context.Background()
 		s := &ioScheduler{}
 		parent := &ioController{scheduler: s}
 		group := &ioController{parent: parent, depth: 1, scheduler: s}
 		s.setPolicy(parent, 7, ioPolicy{limits: ioLimits{wbps: 1024}})
 		s.setPolicy(group, 7, ioPolicy{limits: ioLimits{wiops: 1}})
-		start := time.Now()
-		group.ChargeIO(7, kernel.BackingIOStats{WriteBytes: 2048, Writes: 1})
-		if time.Since(start) != 0 || s.devices[7] != nil {
-			t.Fatal("writeback waited or occupied a dispatch slot")
-		}
-		var saved bytes.Buffer
-		if _, err := state.Save(ctx, &saved, &group); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(time.Hour)
-		var restored *ioController
-		if _, err := state.Load(ctx, &saved, &restored); err != nil {
-			t.Fatal(err)
-		}
-		start = time.Now()
-		release, err := restored.AcquireIO(ctx, 7, kernel.BackingWrite)
+		staged, err := group.AcquireIO(ctx, 7, kernel.BackingRead, 4096)
 		if err != nil {
 			t.Fatal(err)
 		}
-		release(ctx, kernel.BackingIOStats{})
+		defer staged.Release()
+		start := time.Now()
+		if err := issueIO(ctx, group, kernel.BackingWrite, 2048); err != nil {
+			t.Fatal(err)
+		}
 		if got := time.Since(start); got != 2*time.Second {
-			t.Fatalf("restored write delayed %v, want 2s", got)
+			t.Fatalf("writeback took %v, want 2s at the ancestor rate", got)
 		}
 	})
 }
 
 func TestIORestoreRebasesUnpaidService(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
+		ctx := context.Background()
 		group := &ioController{scheduler: &ioScheduler{}}
 		group.scheduler.setPolicy(group, 7, ioPolicy{limits: ioLimits{rbps: 2, wbps: 1}})
+		drain := make(chan struct{})
+		close(drain)
+		paused := context.WithValue(ctx, kernel.CtxAIODrain, (<-chan struct{})(drain))
 		for _, op := range []kernel.BackingIOOperation{kernel.BackingRead, kernel.BackingWrite} {
-			complete, err := group.AcquireIO(ctx, 7, op)
-			if err != nil {
+			if err := issueIO(paused, group, op, 8); err != nil {
 				t.Fatal(err)
 			}
-			stats := kernel.BackingIOStats{Reads: 1, ReadBytes: 8}
-			if op == kernel.BackingWrite {
-				stats = kernel.BackingIOStats{Writes: 1, WriteBytes: 8}
-			}
-			complete(&ioInterrupt{ctx}, stats)
 		}
 		time.Sleep(time.Second)
 		var saved bytes.Buffer
@@ -401,17 +393,16 @@ func TestIORestoreRebasesUnpaidService(t *testing.T) {
 		}
 		start := time.Now()
 		for _, tc := range []struct {
-			op   kernel.BackingIOOperation
-			want time.Duration
+			op    kernel.BackingIOOperation
+			bytes uint64
+			want  time.Duration
 		}{
-			{kernel.BackingRead, 3 * time.Second},
-			{kernel.BackingWrite, 7 * time.Second},
+			{kernel.BackingRead, 2, 4 * time.Second},
+			{kernel.BackingWrite, 1, 8 * time.Second},
 		} {
-			complete, err := restored.AcquireIO(ctx, 7, tc.op)
-			if err != nil {
+			if err := issueIO(ctx, restored, tc.op, tc.bytes); err != nil {
 				t.Fatal(err)
 			}
-			complete(ctx, kernel.BackingIOStats{})
 			if got := time.Since(start); got != tc.want {
 				t.Fatalf("operation %v admitted after %v, want %v", tc.op, got, tc.want)
 			}
@@ -419,70 +410,62 @@ func TestIORestoreRebasesUnpaidService(t *testing.T) {
 	})
 }
 
-func TestUserCopyFaultDefersReadService(t *testing.T) {
+func TestIORevalidatesSharedBudgetBeforeIssue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
-		group := &ioController{scheduler: &ioScheduler{}}
-		group.scheduler.setPolicy(group, 7, ioPolicy{limits: ioLimits{rbps: 1, wbps: 1}})
-		busy, err := group.AcquireIO(ctx, 7, kernel.BackingRead)
-		if err != nil {
-			t.Fatal(err)
-		}
-		fault := context.WithValue(&ioInterrupt{ctx}, memmap.UserCopyIOKey{}, true)
+		ctx := context.Background()
+		s := &ioScheduler{}
+		parent := &ioController{scheduler: s}
+		group := &ioController{parent: parent, scheduler: s, depth: 1}
+		s.setPolicy(parent, 7, ioPolicy{limits: ioLimits{rbps: 4096}})
 		start := time.Now()
-		complete, err := group.AcquireIO(fault, 7, kernel.BackingRead)
-		if err != nil {
-			t.Fatalf("fault waited for a busy device: %v", err)
-		}
-		complete(fault, kernel.BackingIOStats{Reads: 1, ReadBytes: 4096})
-		write, err := group.AcquireIO(fault, 7, kernel.BackingWrite)
-		if err != nil {
-			t.Fatalf("locked copy waited for a busy device: %v", err)
-		}
-		write(fault, kernel.BackingIOStats{Writes: 1, WriteBytes: 8192})
-		busy(ctx, kernel.BackingIOStats{})
-		if time.Since(start) != 0 {
-			t.Fatal("fault paid service under the caller's lock")
-		}
-		next, err := group.AcquireIO(ctx, 7, kernel.BackingRead)
+		grant, err := group.AcquireIO(ctx, 7, kernel.BackingRead, 4096)
 		if err != nil {
 			t.Fatal(err)
 		}
-		next(ctx, kernel.BackingIOStats{})
-		if got := time.Since(start); got != 4096*time.Second {
-			t.Fatalf("read after fault waited %v, want 4096s", got)
-		}
-		next, err = group.AcquireIO(ctx, 7, kernel.BackingWrite)
-		if err != nil {
+		defer grant.Release()
+		if err := issueIO(ctx, parent, kernel.BackingRead, 4096); err != nil {
 			t.Fatal(err)
 		}
-		next(ctx, kernel.BackingIOStats{})
-		if got := time.Since(start); got != 8192*time.Second {
-			t.Fatalf("write after locked copy waited until %v, want 8192s", got)
+		grant.Dispatch(ctx, 8192, 1)
+		if got := time.Since(start); got != 4*time.Second {
+			t.Fatalf("revalidated read issued after %v, want 4s including shared service", got)
 		}
+		grant.Complete(kernel.BackingIOStats{Reads: 1, ReadBytes: 8192})
 	})
 }
 
-func TestIOAdmissionBoundAndCancellation(t *testing.T) {
-	ctx := context.Background()
-	root := &ioController{scheduler: &ioScheduler{}}
-	root.scheduler.setDefaultWeight(root, 1)
-	for range maxOutstandingIO {
-		release, err := root.AcquireIO(ctx, 7, kernel.BackingRead)
+func TestIOSignalDoesNotInterruptAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := &ioInterrupt{&dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}}
+		root := &ioController{scheduler: &ioScheduler{}}
+		root.scheduler.setPolicy(root, 7, ioPolicy{limits: ioLimits{wbps: 1024}})
+		read, err := root.AcquireIO(ctx, 7, kernel.BackingRead, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer release(ctx, kernel.BackingIOStats{})
-	}
-	if _, err := root.AcquireIO(&ioInterrupt{ctx}, 7, kernel.BackingWrite); err != linuxerr.EINTR {
-		t.Fatalf("additional transfer on saturated device returned %v, want interruption", err)
-	}
-	if len(root.scheduler.devices[7].queue) != 0 {
-		t.Fatal("interrupted transfer remains queued")
-	}
-	release, err := root.AcquireIO(&ioInterrupt{ctx}, 8, kernel.BackingWrite)
-	if err != nil {
-		t.Fatalf("other device blocked by saturated device: %v", err)
-	}
-	release(ctx, kernel.BackingIOStats{})
+		defer read.Release()
+		read.Dispatch(ctx, 1, 1)
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			done <- issueIO(ctx, root, kernel.BackingWrite, 1024)
+		}()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("write returned while the device was busy: %v", err)
+		default:
+		}
+		other, err := root.AcquireIO(ctx, 8, kernel.BackingWrite, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other.Dispatch(ctx, 1, 1)
+		other.Complete(kernel.BackingIOStats{Writes: 1, WriteBytes: 1})
+		other.Release()
+		read.Complete(kernel.BackingIOStats{Reads: 1, ReadBytes: 1})
+		if err := <-done; err != nil || time.Since(start) != time.Second {
+			t.Fatalf("write with a pending signal = %v after %v, want success after 1s", err, time.Since(start))
+		}
+	})
 }

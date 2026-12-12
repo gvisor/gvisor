@@ -37,26 +37,101 @@ import (
 type admissionProbe struct {
 	testIOAccountant
 	acquire  func(uint32, kernel.BackingIOOperation) error
+	dispatch func(uint64)
 	complete func(kernel.BackingIOStats)
 	charged  []kernel.BackingIOStats
 }
 
 func (*admissionProbe) ControlsIO(uint32) bool { return true }
 
-func (p *admissionProbe) ChargeIO(_ uint32, stats kernel.BackingIOStats) {
-	p.charged = append(p.charged, stats)
+func TestBackingDispatchBoundsHostTransfers(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "backing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	in := &inode{devMinor: 42}
+	in.mode.Store(linux.S_IFREG)
+	h := handle{fd: int32(file.Fd()), storage: in}
+	const size = 2*maxBackingIOBytes + 17
+	data := make([]byte, size)
+	for i := range data {
+		data[i] = 1
+	}
+	blocks := safemem.BlockSeqOf(safemem.BlockFromSafeSlice(data))
+	for _, op := range []kernel.BackingIOOperation{kernel.BackingWrite, kernel.BackingRead} {
+		call := h.writeFromBlocksAt
+		if op == kernel.BackingRead {
+			clear(data)
+			call = h.readToBlocksAt
+		}
+		issued := uint64(0)
+		probe := &admissionProbe{acquire: func(minor uint32, got kernel.BackingIOOperation) error {
+			if got != op || minor != in.devMinor {
+				t.Fatalf("admission = (%d, %v), want (%d, %v)", minor, got, in.devMinor, op)
+			}
+			return nil
+		}}
+		probe.dispatch = func(n uint64) {
+			if n == 0 || n > maxBackingIOBytes || issued+n > size {
+				t.Fatalf("operation %v: dispatch of %d bytes at %d", op, n, issued)
+			}
+			if op == kernel.BackingWrite {
+				stat, err := file.Stat()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if stat.Size() != int64(issued) {
+					t.Fatalf("host file has %d bytes before dispatch, admitted %d", stat.Size(), issued)
+				}
+			} else if data[issued] != 0 || (issued != 0 && data[issued-1] != 1) {
+				t.Fatalf("host read crossed the dispatch boundary at %d", issued)
+			}
+			issued += n
+		}
+		ctx := context.WithValue(context.Background(), kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: probe})
+		var n uint64
+		err := memmap.WithBackingIO(ctx, func(ctx context.Context) error {
+			var err error
+			n, err = call(ctx, blocks, 0)
+			return err
+		})
+		if err != nil || n != size || issued != size || data[size-1] != 1 {
+			t.Fatalf("operation %v: transferred %d of %d, admitted %d, last byte %d, err %v", op, n, size, issued, data[size-1], err)
+		}
+	}
 }
 
-func (p *admissionProbe) AcquireIO(_ context.Context, minor uint32, op kernel.BackingIOOperation) (kernel.BackingIOCompletion, error) {
+type probeGrant struct {
+	p     *admissionProbe
+	stats kernel.BackingIOStats
+}
+
+func (g *probeGrant) Dispatch(_ context.Context, bytes, _ uint64) {
+	if g.p.dispatch != nil {
+		g.p.dispatch(bytes)
+	}
+}
+
+func (g *probeGrant) Complete(stats kernel.BackingIOStats) {
+	g.stats.ReadBytes += stats.ReadBytes
+	g.stats.WriteBytes += stats.WriteBytes
+	g.stats.Reads += stats.Reads
+	g.stats.Writes += stats.Writes
+}
+
+func (g *probeGrant) Release() {
+	g.p.charged = append(g.p.charged, g.stats)
+	if g.p.complete != nil {
+		g.p.complete(g.stats)
+	}
+}
+
+func (p *admissionProbe) AcquireIO(_ context.Context, minor uint32, op kernel.BackingIOOperation, bytes uint64) (kernel.BackingIOGrant, error) {
 	if err := p.acquire(minor, op); err != nil {
 		return nil, err
 	}
-	return func(_ context.Context, stats kernel.BackingIOStats) {
-		p.charged = append(p.charged, stats)
-		if p.complete != nil {
-			p.complete(stats)
-		}
-	}, nil
+	return &probeGrant{p: p}, nil
 }
 
 func openCachedGofer(t *testing.T, dev uint32) (context.Context, *vfs.FileDescription) {
@@ -310,10 +385,19 @@ func TestMaintenanceWritebackChargesDirtyOwner(t *testing.T) {
 			if _, err := d.Translate(ctx, mr, mr, hostarch.Read); err != nil {
 				t.Fatal(err)
 			}
-			owner := &admissionProbe{acquire: func(uint32, kernel.BackingIOOperation) error {
-				t.Fatal("maintenance waited for admission")
-				return linuxerr.EINTR
+			owner := &admissionProbe{acquire: func(minor uint32, op kernel.BackingIOOperation) error {
+				if minor != d.inode.devMinor || op != kernel.BackingWrite {
+					t.Fatalf("writeback admission = (%d, %v)", minor, op)
+				}
+				return nil
 			}}
+			var admitted uint64
+			owner.dispatch = func(bytes uint64) {
+				if owner.writeBytes != 0 {
+					t.Fatalf("dispatched after writing %d bytes", owner.writeBytes)
+				}
+				admitted += bytes
+			}
 			task := context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: owner})
 			if _, err := d.Translate(task, mr, mr, hostarch.ReadWrite); err != nil {
 				t.Fatal(err)
@@ -324,8 +408,8 @@ func TestMaintenanceWritebackChargesDirtyOwner(t *testing.T) {
 				t.Fatal(err)
 			}
 			want := kernel.BackingIOStats{WriteBytes: page, Writes: 1}
-			if len(owner.charged) != 1 || owner.charged[0] != want || owner.writeBytes != page {
-				t.Fatalf("maintenance charged %v, accounted %d, want %+v", owner.charged, owner.writeBytes, want)
+			if admitted != page || len(owner.charged) != 1 || owner.charged[0] != want || owner.writeBytes != page {
+				t.Fatalf("maintenance admitted %d, charged %v, accounted %d, want %+v", admitted, owner.charged, owner.writeBytes, want)
 			}
 		})
 	}

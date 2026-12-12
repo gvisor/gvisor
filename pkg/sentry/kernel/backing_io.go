@@ -25,21 +25,24 @@ const (
 )
 
 // BackingIOStats is the actual work performed while holding one admission.
-// For example, a direct read can first require dirty-page writeback.
 type BackingIOStats struct {
 	ReadBytes, WriteBytes uint64
 	Reads, Writes         uint64
 }
 
-// BackingIOCompletion releases a device slot and pays for completed work.
-// It must run exactly once, outside inode and memory manager locks.
-type BackingIOCompletion func(context.Context, BackingIOStats)
+// BackingIOGrant stages a retry without holding a device slot across lock
+// acquisition. Each Dispatch must be paired with Complete around one backing
+// transfer. Release ends the attempt even if it needed no transfers.
+type BackingIOGrant interface {
+	Dispatch(ctx context.Context, bytes, ops uint64)
+	Complete(transfer BackingIOStats)
+	Release()
+}
 
 // BackingIOController schedules transfers against the same guest device
 // identity and group as CgroupIOAccountant.
 type BackingIOController interface {
 	CgroupIOAccountant
 	ControlsIO(minor uint32) bool
-	AcquireIO(ctx context.Context, minor uint32, op BackingIOOperation) (BackingIOCompletion, error)
-	ChargeIO(minor uint32, transfer BackingIOStats)
+	AcquireIO(ctx context.Context, minor uint32, op BackingIOOperation, bytes uint64) (BackingIOGrant, error)
 }

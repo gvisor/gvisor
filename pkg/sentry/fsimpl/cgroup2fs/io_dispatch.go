@@ -22,14 +22,15 @@ import (
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
-	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // BenchmarkGoferBackingDispatch measured the highest average throughput
-// for both directfs and LISAFS at depth one. A slot covers one issuing
-// operation and is released before its rate-limit delay.
+// for both directfs and LISAFS at depth one.
 const maxOutstandingIO = 1
+
+// Linux block/blk-throttle.c:DFL_THROTL_SLICE_SSD.
+const ioSlice = time.Second / 50
 
 // ioScheduler is shared by the entire hierarchy. Its lock protects policy,
 // reservations and service clocks, but is never held over I/O or a wait.
@@ -56,10 +57,14 @@ type ioService struct {
 }
 
 type ioRequest struct {
-	group *ioController
-	minor uint32
-	op    kernel.BackingIOOperation
-	drain <-chan struct{}
+	group     *ioController
+	minor     uint32
+	op        kernel.BackingIOOperation
+	drain     <-chan struct{}
+	submitted time.Time
+	bytes     uint64
+	ops       uint64
+	staged    bool
 }
 
 func (r *ioRequest) draining() bool {
@@ -158,15 +163,30 @@ func (ic *ioController) ControlsIO(minor uint32) bool {
 	return s.defaults != 0 || s.rules[minor] != 0
 }
 
-func (r *ioRequest) readyAt(op kernel.BackingIOOperation) time.Time {
+func (r *ioRequest) nextService(g *ioController, now time.Time) time.Time {
+	state, limits := g.service[r.minor], g.policies[r.minor].limits
+	last, bps, iops := state.nextRead, limits.rbps, limits.riops
+	if r.op == kernel.BackingWrite {
+		last, bps, iops = state.nextWrite, limits.wbps, limits.wiops
+	}
+	cost := max(ioDuration(r.bytes, bps), ioDuration(r.ops, iops))
+	if cost == 0 {
+		return last
+	}
+	start := r.submitted
+	if cost <= ioSlice {
+		start = now.Add(-ioSlice)
+	}
+	if last.After(start) {
+		start = last
+	}
+	return start.Add(cost)
+}
+
+func (r *ioRequest) readyAt(now time.Time) time.Time {
 	var deadline time.Time
 	for g := r.group; g != nil; g = g.parent {
-		state := g.service[r.minor]
-		next := state.nextRead
-		if op == kernel.BackingWrite {
-			next = state.nextWrite
-		}
-		if next.After(deadline) {
+		if next := r.nextService(g, now); next.After(deadline) {
 			deadline = next
 		}
 	}
@@ -209,7 +229,10 @@ func (d *ioDevice) selectNext(now time.Time) (*ioRequest, time.Time) {
 	var best *ioRequest
 	var earliest time.Time
 	for _, r := range d.queue {
-		if when := r.readyAt(r.op); when.After(now) && !r.draining() {
+		if r.staged {
+			continue
+		}
+		if when := r.readyAt(now); when.After(now) && !r.draining() {
 			if earliest.IsZero() || when.Before(earliest) {
 				earliest = when
 			}
@@ -222,77 +245,51 @@ func (d *ioDevice) selectNext(now time.Time) (*ioRequest, time.Time) {
 	return best, earliest
 }
 
-func (r *ioRequest) waitForDispatch(ctx context.Context, changed chan struct{}, at time.Time) error {
+func (r *ioRequest) waitForDispatch(ctx context.Context, changed chan struct{}, at time.Time) {
+	ctx.UninterruptibleSleepStart()
+	defer ctx.UninterruptibleSleepFinish()
 	if at.IsZero() {
-		return ctx.Block(changed)
-	}
-	if delay := time.Until(at); delay > 0 {
-		if r.drain != nil {
-			timer := time.NewTimer(delay)
-			defer timer.Stop()
-			select {
-			case <-r.drain:
-			case <-changed:
-			case <-timer.C:
-			}
-			return nil
-		}
-		left, err := ctx.BlockWithTimeout(changed, true, delay)
-		if left > 0 {
-			return err
-		}
-	}
-	return nil
-}
-
-func (ic *ioController) ChargeIO(minor uint32, transfer kernel.BackingIOStats) {
-	s := ic.scheduler
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.defaults == 0 && s.rules[minor] == 0 {
+		<-changed
 		return
 	}
-	r := ioRequest{group: ic, minor: minor}
-	r.chargeLocked(transfer)
-	if d := s.devices[minor]; d != nil {
-		d.notify()
+	if delay := time.Until(at); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-r.drain:
+		case <-changed:
+		case <-timer.C:
+		}
 	}
 }
 
-// +stateify savable
-type copyIOService struct {
-	group *ioController
-	minor uint32
-	op    kernel.BackingIOOperation
-}
-
-func (r *copyIOService) TaskWork(t *kernel.Task) {
-	release, err := r.group.AcquireIO(t, r.minor, r.op)
-	if err == nil {
-		release(t, kernel.BackingIOStats{})
-	}
-}
-
-// AcquireIO runs only after the caller has dropped inode and memory locks.
-func (ic *ioController) AcquireIO(ctx context.Context, minor uint32, op kernel.BackingIOOperation) (kernel.BackingIOCompletion, error) {
-	if copyIO := ctx.Value(memmap.UserCopyIOKey{}); copyIO != nil {
-		return func(ctx context.Context, transfer kernel.BackingIOStats) {
-			if transfer.ReadBytes == 0 && transfer.WriteBytes == 0 {
-				return
+func (r *ioRequest) waitLocked(ctx context.Context, d *ioDevice) time.Time {
+	s := r.group.scheduler
+	for {
+		var wake time.Time
+		if d.busy < maxOutstandingIO {
+			now := time.Now()
+			best, next := d.selectNext(now)
+			if best == r {
+				return now
 			}
-			ic.ChargeIO(minor, transfer)
-			if t := kernel.TaskFromContext(ctx); t != nil {
-				register := func() {
-					t.RegisterWork(&copyIOService{group: ic, minor: minor, op: op})
-				}
-				if once, ok := copyIO.(*sync.Once); ok {
-					once.Do(register)
-				} else {
-					register()
-				}
+			if best == nil {
+				wake = next
 			}
-		}, nil
+		}
+		ch := d.wakeup()
+		s.mu.Unlock()
+		r.waitForDispatch(ctx, ch, wake)
+		s.mu.Lock()
 	}
+}
+
+// AcquireIO waits before revalidating the file and user mappings. A staged
+// request keeps its queue position, but cannot block a fault or writeback
+// that already holds a lock needed by the retry.
+func (ic *ioController) AcquireIO(ctx context.Context, minor uint32, op kernel.BackingIOOperation, bytes uint64) (kernel.BackingIOGrant, error) {
+	drain, _ := ctx.Value(kernel.CtxAIODrain).(<-chan struct{})
+	r := &ioRequest{group: ic, minor: minor, op: op, drain: drain, submitted: time.Now(), bytes: bytes, ops: 1}
 	s := ic.scheduler
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -304,32 +301,63 @@ func (ic *ioController) AcquireIO(ctx context.Context, minor uint32, op kernel.B
 		d = &ioDevice{}
 		s.devices[minor] = d
 	}
-	drain, _ := ctx.Value(kernel.CtxAIODrain).(<-chan struct{})
-	r := &ioRequest{group: ic, minor: minor, op: op, drain: drain}
 	d.queue = append(d.queue, r)
-	defer func() {
-		i := slices.Index(d.queue, r)
-		d.queue = slices.Delete(d.queue, i, i+1)
-		d.notify()
-	}()
-	for {
-		var wake time.Time
-		if d.busy < maxOutstandingIO {
-			best, next := d.selectNext(time.Now())
-			if best == r {
-				r.advanceFloor()
-				d.busy++
-				return r.complete, nil
-			}
-			wake = next
+	r.waitLocked(ctx, d)
+	r.staged = true
+	d.notify()
+	return r, nil
+}
+
+func (d *ioDevice) dequeue(r *ioRequest) {
+	i := slices.Index(d.queue, r)
+	d.queue = slices.Delete(d.queue, i, i+1)
+}
+
+func (r *ioRequest) Release() {
+	s := r.group.scheduler
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.staged {
+		s.devices[r.minor].dequeue(r)
+	}
+}
+
+// Dispatch rechecks the actual transfer size and any service consumed during
+// revalidation. No caller may acquire file or memory locks while in the slot.
+func (r *ioRequest) Dispatch(ctx context.Context, bytes, ops uint64) {
+	s := r.group.scheduler
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d := s.devices[r.minor]
+	if r.staged {
+		r.staged = false
+	} else {
+		r.submitted = time.Now()
+		d.queue = append(d.queue, r)
+	}
+	r.bytes, r.ops = bytes, ops
+	now := r.waitLocked(ctx, d)
+	d.dequeue(r)
+	d.busy++
+	r.advanceFloor()
+	for g := r.group; g != nil; g = g.parent {
+		if g.detached.Load() {
+			continue
 		}
-		ch := d.wakeup()
-		s.mu.Unlock()
-		err := r.waitForDispatch(ctx, ch, wake)
-		s.mu.Lock()
-		if err != nil {
-			return nil, err
+		if g.service == nil {
+			g.service = make(map[uint32]ioService)
 		}
+		state := g.service[r.minor]
+		next := r.nextService(g, now)
+		if !next.IsZero() && next.Before(now.Add(-ioSlice)) {
+			next = now
+		}
+		if r.op == kernel.BackingWrite {
+			state.nextWrite = next
+		} else {
+			state.nextRead = next
+		}
+		g.service[r.minor] = state
 	}
 }
 
@@ -351,79 +379,27 @@ func ioDuration(n, rate uint64) time.Duration {
 	return time.Duration(ns)
 }
 
-func nextIOTime(now, last time.Time, bytes, ops, bps, iops uint64) time.Time {
-	cost := max(ioDuration(bytes, bps), ioDuration(ops, iops))
-	if cost == 0 {
-		return last
-	}
-	if last.After(now) {
-		now = last
-	}
-	return now.Add(cost)
-}
-
-func (r *ioRequest) chargeLocked(transfer kernel.BackingIOStats) time.Time {
-	now := time.Now()
-	var deadline time.Time
-	for g := r.group; g != nil; g = g.parent {
-		if g.detached.Load() {
-			continue
-		}
-		if g.service == nil {
-			g.service = make(map[uint32]ioService)
-		}
-		state, policy := g.service[r.minor], g.policies[r.minor]
-		weight := policy.weight
-		if weight == 0 {
-			weight = g.weight()
-		}
-		if g.parent != nil {
-			state.pass = max(state.pass, g.parent.service[r.minor].floor) + (transfer.ReadBytes+transfer.WriteBytes)*10000/weight
-		}
-		l := policy.limits
-		state.nextRead = nextIOTime(now, state.nextRead, transfer.ReadBytes, transfer.Reads, l.rbps, l.riops)
-		state.nextWrite = nextIOTime(now, state.nextWrite, transfer.WriteBytes, transfer.Writes, l.wbps, l.wiops)
-		g.service[r.minor] = state
-		if transfer.ReadBytes != 0 && state.nextRead.After(deadline) {
-			deadline = state.nextRead
-		}
-		if transfer.WriteBytes != 0 && state.nextWrite.After(deadline) {
-			deadline = state.nextWrite
-		}
-	}
-	return deadline
-}
-
-func (r *ioRequest) complete(ctx context.Context, transfer kernel.BackingIOStats) {
+func (r *ioRequest) Complete(transfer kernel.BackingIOStats) {
 	s := r.group.scheduler
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.devices[r.minor]
 	d.busy--
 	d.notify()
-	if transfer.ReadBytes == 0 && transfer.WriteBytes == 0 {
+	bytes := transfer.ReadBytes + transfer.WriteBytes
+	if bytes == 0 {
 		return
 	}
-	deadline := r.chargeLocked(transfer)
-	// Charge completed bytes, not the size requested by the guest. The
-	// issuing goroutine pays the debt even for the final accepted AIO.
-	for deadline.After(time.Now()) && !r.draining() {
-		ch := d.wakeup()
-		s.mu.Unlock()
-		err := r.waitForDispatch(ctx, ch, deadline)
-		s.mu.Lock()
-		if err != nil {
-			return
+	for g := r.group; g.parent != nil; g = g.parent {
+		if g.detached.Load() {
+			continue
 		}
-		var next time.Time
-		if transfer.ReadBytes != 0 {
-			next = r.readyAt(kernel.BackingRead)
+		state := g.service[r.minor]
+		weight := g.policies[r.minor].weight
+		if weight == 0 {
+			weight = g.weight()
 		}
-		if write := r.readyAt(kernel.BackingWrite); transfer.WriteBytes != 0 && write.After(next) {
-			next = write
-		}
-		if next.Before(deadline) {
-			deadline = next
-		}
+		state.pass = max(state.pass, g.parent.service[r.minor].floor) + bytes*10000/weight
+		g.service[r.minor] = state
 	}
 }

@@ -1085,20 +1085,18 @@ var copyRegularFileDataBufPool = sync.Pool{
 // CopyRegularFileData copies data from srcFD to dstFD until reading from srcFD
 // returns EOF or an error. It returns the number of bytes copied.
 func CopyRegularFileData(ctx context.Context, dstFD, srcFD *FileDescription) (int64, error) {
-	readCtx := context.WithValue(ctx, memmap.UserCopyIOKey{}, new(sync.Once))
-	writeCtx := context.WithValue(ctx, memmap.UserCopyIOKey{}, new(sync.Once))
 	done := int64(0)
 	bufPtr := copyRegularFileDataBufPool.Get().(*[copyRegularFileDataBufSize]byte)
 	defer copyRegularFileDataBufPool.Put(bufPtr)
 	buf := usermem.BytesIOSequence(bufPtr[:])
 	for {
-		readN, readErr := srcFD.Read(readCtx, buf, ReadOptions{})
+		readN, readErr := srcFD.Read(ctx, buf, ReadOptions{})
 		if readErr != nil && readErr != io.EOF {
 			return done, readErr
 		}
 		src := buf.TakeFirst64(readN)
 		for src.NumBytes() != 0 {
-			writeN, writeErr := dstFD.Write(writeCtx, src, WriteOptions{})
+			writeN, writeErr := dstFD.Write(ctx, src, WriteOptions{})
 			done += writeN
 			src = src.DropFirst64(writeN)
 			if writeErr != nil {

@@ -28,7 +28,6 @@ type BackingIOWait interface {
 }
 
 type ioBoundaryKey struct{}
-type UserCopyIOKey struct{}
 
 type BackingIOProgress struct {
 	Mapped  uint64

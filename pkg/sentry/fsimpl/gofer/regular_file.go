@@ -502,7 +502,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 	var owner writebackOwner
 	writeAt := h.writeFromBlocksAt
 	if flush {
-		write, err := h.admitWrite(rw.ctx)
+		write, err := h.admitWrite(rw.ctx, srcs.NumBytes())
 		if err != nil {
 			return 0, err
 		}

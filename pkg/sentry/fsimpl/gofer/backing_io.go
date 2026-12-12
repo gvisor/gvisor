@@ -15,11 +15,13 @@
 package gofer
 
 import (
-	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
+
+// Bound a device turn to the data in 256 4 KiB bio vectors.
+const maxBackingIOBytes = 1 << 20
 
 type backingIOKey struct{}
 
@@ -27,12 +29,13 @@ type backingIO struct {
 	account kernel.TaskIOAccounting
 	minor   uint32
 	op      kernel.BackingIOOperation
-	stats   kernel.BackingIOStats
+	bytes   uint64
+	grant   kernel.BackingIOGrant
 	cursor  writebackCursor
 }
 
-// maintenanceIO marks background eviction and supervisor save/restore. They
-// are not guest transfers, even if the context has a task attached.
+// Maintenance itself has no guest identity. Dirty segments supply their own
+// owner and must still obtain service before writeback.
 func maintenanceIO(ctx context.Context) context.Context {
 	ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{})
 	return context.WithValue(ctx, backingIOKey{}, (*backingIO)(nil))
@@ -42,58 +45,27 @@ func (b *backingIO) Error() string { return "backing I/O requires admission" }
 
 func (b *backingIO) WaitForBackingIO(ctx context.Context) (context.Context, func(), error) {
 	ctrl := b.account.Cgroup.(kernel.BackingIOController)
-	complete, err := ctrl.AcquireIO(ctx, b.minor, b.op)
+	grant, err := ctrl.AcquireIO(ctx, b.minor, b.op, b.bytes)
 	if err != nil {
 		return nil, nil, err
 	}
-	return context.WithValue(ctx, backingIOKey{}, b), func() { complete(ctx, b.stats) }, nil
+	b.grant = grant
+	return context.WithValue(ctx, backingIOKey{}, b), grant.Release, nil
 }
 
-// beginBackingIO must not block: callers may have pinned a user-memory
-// mapping or selected a dirty segment. A missing permit unwinds both before
-// waiting and running the original operation against fresh state.
-func (i *inode) beginBackingIO(ctx context.Context, op kernel.BackingIOOperation) (kernel.TaskIOAccounting, *backingIO, error) {
+func (i *inode) beginBackingIO(ctx context.Context, op kernel.BackingIOOperation, bytes uint64) (kernel.TaskIOAccounting, kernel.BackingIOGrant, error) {
 	if i == nil || !i.isRegularFile() {
 		return kernel.TaskIOAccounting{}, nil, nil
 	}
 	account := kernel.TaskIOAccountingFromContext(ctx)
 	minor := i.devMinor
-	if grant, ok := ctx.Value(backingIOKey{}).(*backingIO); ok {
-		if grant == nil {
-			return account, nil, nil
-		}
-		if grant.minor == minor && grant.op == op && grant.account.Cgroup == account.Cgroup {
-			return account, grant, nil
-		}
+	if retry, _ := ctx.Value(backingIOKey{}).(*backingIO); retry != nil && retry.minor == minor && retry.op == op && retry.account.Cgroup == account.Cgroup {
+		return account, retry.grant, nil
 	}
 	if ctrl, ok := account.Cgroup.(kernel.BackingIOController); ok && ctrl.ControlsIO(minor) {
-		return kernel.TaskIOAccounting{}, nil, &backingIO{account: account, minor: minor, op: op}
+		return kernel.TaskIOAccounting{}, nil, &backingIO{account: account, minor: minor, op: op, bytes: min(bytes, maxBackingIOBytes)}
 	}
 	return account, nil, nil
-}
-
-func (h *handle) finishBackingRead(account kernel.TaskIOAccounting, grant *backingIO, n uint64) {
-	if n == 0 || h.storage == nil {
-		return
-	}
-	account.AccountRead(linux.UNNAMED_MAJOR, h.storage.devMinor, n)
-	if grant != nil {
-		grant.stats.ReadBytes += n
-		grant.stats.Reads++
-	}
-}
-
-func (h *handle) finishBackingWrite(account kernel.TaskIOAccounting, grant *backingIO, n uint64) {
-	if n == 0 || h.storage == nil {
-		return
-	}
-	account.AccountWrite(linux.UNNAMED_MAJOR, h.storage.devMinor, n)
-	if grant != nil {
-		grant.stats.WriteBytes += n
-		grant.stats.Writes++
-	} else if ctrl, ok := account.Cgroup.(kernel.BackingIOController); ok {
-		ctrl.ChargeIO(h.storage.devMinor, kernel.BackingIOStats{WriteBytes: n, Writes: 1})
-	}
 }
 
 func withRegularFileIO(ctx context.Context, attempt func(context.Context, *writebackCursor) (int64, error)) (int64, error) {

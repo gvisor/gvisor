@@ -351,15 +351,16 @@ func TestQueueAIODrainFollowsExternalStops(t *testing.T) {
 		}
 		return drain
 	}
+	syncDrain := task.contextValue(CtxAIODrain, true).(<-chan struct{})
 	before := submit()
 	ts.BeginExternalStop()
 	ts.BeginExternalStop()
 	ts.EndExternalStop()
-	for _, ch := range []<-chan struct{}{before, submit()} {
+	for _, ch := range []<-chan struct{}{syncDrain, before, submit()} {
 		select {
 		case <-ch:
 		default:
-			t.Fatal("paused AIO is still waiting for service")
+			t.Fatal("paused I/O is still waiting for service")
 		}
 	}
 	ts.EndExternalStop()

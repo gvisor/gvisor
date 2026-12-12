@@ -22,18 +22,19 @@ import (
 // AIOCallback is an function that does asynchronous I/O on behalf of a task.
 type AIOCallback func(context.Context)
 
+func (ts *TaskSet) ioDrain() chan struct{} {
+	if p := ts.aioDrain.Load(); p != nil {
+		return *p
+	}
+	ch := make(chan struct{})
+	ts.aioDrain.CompareAndSwap(nil, &ch)
+	return *ts.aioDrain.Load()
+}
+
 // QueueAIO queues an AIOCallback which will be run asynchronously.
 func (t *Task) QueueAIO(cb AIOCallback) {
 	ts := t.TaskSet()
-	ts.mu.Lock()
-	if ts.aioDrain == nil {
-		ts.aioDrain = make(chan struct{})
-		if ts.stopCount != 0 {
-			close(ts.aioDrain)
-		}
-	}
-	drain := ts.aioDrain
-	ts.mu.Unlock()
+	drain := ts.ioDrain()
 	ctx := &taskAsyncContext{
 		fallbackTask:    fallbackTask{t},
 		ioAccounting:    t.ioAccountingSnapshot(),
