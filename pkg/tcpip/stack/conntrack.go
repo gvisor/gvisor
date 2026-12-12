@@ -215,6 +215,10 @@ type conn struct {
 	created tcpip.MonotonicTime
 	// +checklocks:stateMu
 	assured bool
+	// +checklocks:stateMu
+	tcpState uint8
+	// +checklocks:stateMu
+	firstFinReply bool
 }
 
 // timedOut returns whether the connection timed out based on its state.
@@ -235,8 +239,15 @@ func (cn *conn) remainingLocked(now tcpip.MonotonicTime) time.Duration {
 	case header.ICMPv4ProtocolNumber, header.ICMPv6ProtocolNumber:
 		timeout = datagramTimeout
 	case header.TCPProtocolNumber:
-		if cn.tcb.State() == tcpconntrack.ResultAlive {
+		switch cn.tcpState {
+		case conntrackTCPSynRecv, conntrackTCPCloseWait:
+			timeout = 60 * time.Second
+		case conntrackTCPEstablished:
 			timeout = establishedTimeout
+		case conntrackTCPLastAck:
+			timeout = 30 * time.Second
+		case conntrackTCPClose:
+			timeout = 10 * time.Second
 		}
 	}
 	return timeout - now.Sub(cn.lastUsed)
@@ -284,6 +295,7 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	// established or not, so the client/server distinction isn't important.
 	if cn.tcb.IsEmpty() {
 		cn.tcb.Init(tcpHeader, pkt.Data().Size())
+		cn.tcpState = conntrackTCPSynSent
 		return
 	}
 
@@ -291,6 +303,57 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 		cn.tcb.UpdateStateReply(tcpHeader, pkt.Data().Size())
 	} else {
 		cn.tcb.UpdateStateOriginal(tcpHeader, pkt.Data().Size())
+	}
+	cn.updateTCPStateLocked(tcpHeader, reply)
+}
+
+// +checklocks:cn.stateMu
+func (cn *conn) updateTCPStateLocked(tcp header.TCP, reply bool) {
+	switch cn.tcb.State() {
+	case tcpconntrack.ResultReset:
+		cn.tcpState = conntrackTCPClose
+		return
+	case tcpconntrack.ResultClosedByOriginator, tcpconntrack.ResultClosedByResponder:
+		cn.tcpState = conntrackTCPTimeWait
+		return
+	case tcpconntrack.ResultAlive:
+	default:
+		return
+	}
+	if cn.tcpState == conntrackTCPSynSent {
+		cn.tcpState = conntrackTCPSynRecv
+		return
+	}
+	if tcp.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) != header.TCPFlagAck {
+		return
+	}
+	if tcp.Flags()&header.TCPFlagFin != 0 {
+		switch cn.tcpState {
+		case conntrackTCPSynRecv, conntrackTCPEstablished:
+			cn.tcpState, cn.firstFinReply = conntrackTCPFinWait, reply
+		case conntrackTCPFinWait, conntrackTCPCloseWait:
+			if reply != cn.firstFinReply {
+				cn.tcpState = conntrackTCPLastAck
+			}
+		}
+		return
+	}
+	ack := cn.tcb.ReplySendSequenceNumber()
+	if reply {
+		ack = cn.tcb.OriginalSendSequenceNumber()
+	}
+	if tcp.AckNumber() != uint32(ack) {
+		return
+	}
+	switch cn.tcpState {
+	case conntrackTCPSynRecv:
+		if !reply {
+			cn.tcpState, cn.assured = conntrackTCPEstablished, true
+		}
+	case conntrackTCPFinWait:
+		if reply != cn.firstFinReply {
+			cn.tcpState = conntrackTCPCloseWait
+		}
 	}
 }
 

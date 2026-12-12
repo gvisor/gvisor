@@ -19,8 +19,6 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcpconntrack"
 )
 
 const (
@@ -38,9 +36,9 @@ const (
 	conntrackTCPSynSent
 	conntrackTCPSynRecv
 	conntrackTCPEstablished
-	_
-	_
-	_
+	conntrackTCPFinWait
+	conntrackTCPCloseWait
+	conntrackTCPLastAck
 	conntrackTCPTimeWait
 	conntrackTCPClose
 )
@@ -102,7 +100,7 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 		cn.stateMu.RUnlock()
 		return ConntrackEntry{}, false
 	}
-	tcpState, replySeen, assured := cn.tcb.State(), cn.replySeen, cn.assured
+	tcpState, replySeen, assured := cn.tcpState, cn.replySeen, cn.assured
 	mark, counters := cn.mark, cn.counters
 	cn.stateMu.RUnlock()
 
@@ -131,26 +129,9 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 	if destinationManip.rewritesTuple() || destinationManip == manipPerformedNoop {
 		e.Status |= conntrackStatusDstNATDone
 	}
-	switch e.Original.TransProto {
-	case header.UDPProtocolNumber:
-		if assured {
-			e.Status |= conntrackStatusAssured
-		}
-	case header.TCPProtocolNumber:
-		switch tcpState {
-		case tcpconntrack.ResultConnecting:
-			e.TCPState = conntrackTCPSynSent
-			if replySeen {
-				e.TCPState = conntrackTCPSynRecv
-			}
-		case tcpconntrack.ResultAlive:
-			e.TCPState = conntrackTCPEstablished
-			e.Status |= conntrackStatusAssured
-		case tcpconntrack.ResultReset:
-			e.TCPState = conntrackTCPClose
-		case tcpconntrack.ResultClosedByOriginator, tcpconntrack.ResultClosedByResponder:
-			e.TCPState = conntrackTCPTimeWait
-		}
+	e.TCPState = tcpState
+	if assured {
+		e.Status |= conntrackStatusAssured
 	}
 	return e, true
 }
