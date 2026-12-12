@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/link/qdisc/fifo"
+	"gvisor.dev/gvisor/pkg/tcpip/link/qdisc/tbf"
 	"gvisor.dev/gvisor/pkg/tcpip/link/veth"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -158,6 +159,77 @@ func TestLinkStatsReportTransmitDrops(t *testing.T) {
 	}
 }
 
+type partialBatchEndpoint struct {
+	*channel.Endpoint
+	entered chan int
+	resume  chan struct{}
+}
+
+func (e *partialBatchEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	e.entered <- pkts.Len()
+	<-e.resume
+	if pkts.Len() == 1 {
+		return 1, nil
+	}
+	return 1, &tcpip.ErrWouldBlock{}
+}
+
+func TestLinkStatsOnQDiscCompletion(t *testing.T) {
+	for _, name := range []string{"fifo", "tbf"} {
+		t.Run(name, func(t *testing.T) {
+			s := netstack.NewStack(stack.New(stack.Options{}), 1)
+			defer s.Stack.Destroy()
+			ep := &partialBatchEndpoint{
+				Endpoint: channel.New(1, 1500, ""),
+				entered:  make(chan int, 2),
+				resume:   make(chan struct{}),
+			}
+			var q stack.QueueingDiscipline
+			if name == "fifo" {
+				q = fifo.New(ep, 1, 4)
+			} else {
+				var err error
+				q, err = tbf.New(ep, s.Stack.Clock(), 1<<20, 4096, 4)
+				if err != nil {
+					t.Fatalf("tbf.New: %v", err)
+				}
+			}
+			if err := s.Stack.CreateNICWithOptions(1, ep, stack.NICOptions{Name: "eth0", QDisc: q}); err != nil {
+				q.Close()
+				t.Fatalf("CreateNICWithOptions: %v", err)
+			}
+			defer close(ep.resume)
+			write := func(size int) {
+				if err := s.Stack.WriteRawPacket(1, 0, buffer.MakeWithData(make([]byte, size))); err != nil {
+					t.Fatalf("WriteRawPacket(%d): %v", size, err)
+				}
+			}
+			write(64)
+			if n := <-ep.entered; n != 1 {
+				t.Fatalf("initial batch size = %d, want 1", n)
+			}
+			write(80)
+			write(96)
+			write(112)
+			if got := *s.Interfaces()[1].Stats; got != (inet.LinkStats{}) {
+				t.Errorf("in-flight link counters = %v, want zero", got)
+			}
+			ep.resume <- struct{}{}
+			if n := <-ep.entered; n != 3 {
+				t.Fatalf("second batch size = %d, want 3", n)
+			}
+			if got, want := *s.Interfaces()[1].Stats, (inet.LinkStats{1: 1, 3: 64}); got != want {
+				t.Errorf("first completion = %v, want %v", got, want)
+			}
+			ep.resume <- struct{}{}
+			q.Close()
+			if got, want := *s.Interfaces()[1].Stats, (inet.LinkStats{1: 2, 3: 144, 7: 2}); got != want {
+				t.Errorf("partial batch completion = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestLinkStatsDuringTraffic(t *testing.T) {
 	s := netstack.NewStack(stack.New(stack.Options{}), 1)
 	defer s.Stack.Destroy()
@@ -166,7 +238,7 @@ func TestLinkStatsDuringTraffic(t *testing.T) {
 	}
 
 	const (
-		size = 64
+		size  = 64
 		count = 4096
 	)
 	start := make(chan struct{})

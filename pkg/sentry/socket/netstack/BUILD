@@ -98,6 +98,7 @@ go_test(
         "//pkg/tcpip/link/ethernet",
         "//pkg/tcpip/link/loopback",
         "//pkg/tcpip/link/qdisc/fifo",
+        "//pkg/tcpip/link/qdisc/tbf",
         "//pkg/tcpip/link/veth",
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",

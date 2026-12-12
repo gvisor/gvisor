@@ -144,6 +144,9 @@ type PacketBuffer struct {
 	EgressRoute RouteInfo
 	GSOOptions  GSO
 
+	queuedNIC       *nic
+	queuedFrameSize int
+
 	// snatDone indicates if the packet's source has been manipulated as per
 	// iptables NAT table.
 	snatDone bool
@@ -219,6 +222,7 @@ func (pk *PacketBuffer) DecRef() {
 		}
 
 		pk.buf.Release()
+		pk.queuedNIC = nil
 		pkPool.Put(pk)
 	})
 }
