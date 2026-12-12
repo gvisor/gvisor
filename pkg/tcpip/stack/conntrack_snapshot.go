@@ -128,7 +128,7 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 		e.Status |= conntrackStatusDstNATDone
 	}
 	e.TCPState = tcpState
-	
+
 	return e, true
 }
 

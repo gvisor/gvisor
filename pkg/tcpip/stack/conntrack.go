@@ -212,7 +212,7 @@ type conn struct {
 	mark uint32
 	// +checklocks:stateMu
 	counters [2]ConntrackCounters
-	created tcpip.MonotonicTime
+	created  tcpip.MonotonicTime
 	// +checklocks:stateMu
 	assured bool
 	// +checklocks:stateMu
