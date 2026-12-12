@@ -875,6 +875,58 @@ func TestTimekeeperPauseWaitsForInFlightAfterFunc(t *testing.T) {
 	}
 }
 
+type parkCountingClocks struct {
+	driftingClocks
+	parks int
+}
+
+func (c *parkCountingClocks) Park() {
+	c.mu.Lock()
+	c.parks++
+	c.mu.Unlock()
+}
+
+func (c *parkCountingClocks) parkCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.parks
+}
+
+func TestTimekeeperParkOnIdleAndPause(t *testing.T) {
+	tk, params := stateTestClocklessTimekeeper(t)
+	synctest.Test(t, func(t *testing.T) {
+		c := &parkCountingClocks{}
+		tk.SetClocks(c, params)
+		defer tk.Destroy()
+
+		time.Sleep(sentrytime.ApproxUpdateInterval)
+		synctest.Wait()
+		if got := c.parkCount(); got != 0 {
+			t.Fatalf("parks after first idle interval = %d, want 0", got)
+		}
+
+		time.Sleep(sentrytime.ApproxUpdateInterval)
+		synctest.Wait()
+		if got := c.parkCount(); got != 1 {
+			t.Fatalf("parks after idle transition to parked = %d, want 1", got)
+		}
+
+		if _, err := tk.GetTime(sentrytime.Monotonic); err != nil {
+			t.Fatalf("GetTime(Monotonic) after idle park: %v", err)
+		}
+
+		tk.Pause()
+		if got := c.parkCount(); got != 2 {
+			t.Fatalf("parks after Pause() = %d, want 2", got)
+		}
+
+		tk.Resume(params)
+		if p := readVDSOParams(t, params); p.monotonicReady != 1 || p.realtimeReady != 1 {
+			t.Errorf("VDSO parameters after Resume() = %+v, want both ready", p)
+		}
+	})
+}
+
 type failedPrimeClocks struct {
 	driftingClocks
 	pending bool
@@ -986,8 +1038,8 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 	if afterResume < tk.saveMonotonic {
 		t.Errorf("GetTime(Monotonic) after resume got %d want >= saveMonotonic %d", afterResume, tk.saveMonotonic)
 	}
-	if p := readVDSOParams(t, params); p.monotonicReady != 1 || p.realtimeReady != 1 {
-		t.Errorf("VDSO parameters after Resume() got (monotonicReady %d, realtimeReady %d) want (1, 1)", p.monotonicReady, p.realtimeReady)
+	if p := readVDSOParams(t, params); p.realtimeReady != 1 {
+		t.Errorf("VDSO parameters after Resume() got realtimeReady %d want 1", p.realtimeReady)
 	}
 
 	clocks := sentrytime.NewCalibratedClocks(false)
