@@ -301,6 +301,47 @@ TEST_F(ShmRmidForcedTest, MappingFailureReleasesAttachment) {
   EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
 }
 
+TEST_F(ShmRmidForcedTest, RemapReplacesOccupiedPage) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  char* const page = static_cast<char*>(
+      mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(page, MAP_FAILED) << errno;
+  Cleanup unmap([&] {
+    EXPECT_THAT(munmap(page, kPageSize), SyscallSucceeds());
+  });
+  page[0] = 'x';
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
+  ASSERT_THAT(Shmat(id, page, SHM_REMAP), IsPosixErrorOkAndHolds(page));
+  EXPECT_EQ(page[0], 0);
+  page[0] = 'y';
+  ASSERT_THAT(Shmat(id, page + 1, SHM_RND | SHM_REMAP),
+              IsPosixErrorOkAndHolds(page));
+  EXPECT_EQ(page[0], 'y');
+  struct shmid_ds attr;
+  ASSERT_NO_ERRNO(Shmctl(id, IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 1);
+  ASSERT_NO_ERRNO(Shmdt(page));
+  unmap.Release();
+  EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+}
+
+TEST_F(ShmRmidForcedTest, OverlapWithoutRemapReleasesAttachment) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
+  void* const page =
+      mmap(nullptr, kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(page, MAP_FAILED) << errno;
+  Cleanup unmap([&] {
+    EXPECT_THAT(munmap(page, kPageSize), SyscallSucceeds());
+  });
+  const int id =
+      ASSERT_NO_ERRNO_AND_VALUE(ShmgetRaw(IPC_PRIVATE, kPageSize, 0600));
+  EXPECT_THAT(Shmat(id, page, 0), PosixErrorIs(EINVAL));
+  struct shmid_ds attr;
+  EXPECT_THAT(Shmctl(id, IPC_STAT, &attr), PosixErrorIs(EINVAL));
+}
+
 TEST_F(ShmRmidForcedTest, LastDetachAfterForkSplitAndRemap) {
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "1\n"));
   const size_t size = 3 * kPageSize;

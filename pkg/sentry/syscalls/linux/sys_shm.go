@@ -62,6 +62,10 @@ func Shmat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	id := ipc.ID(args[0].Int())
 	addr := args[1].Pointer()
 	flag := args[2].Int()
+	if id < 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	fixed := addr != 0
 	remap := flag&linux.SHM_REMAP != 0
 	if flag&linux.SHM_RND != 0 {
 		addr = addr.RoundDown()
@@ -82,13 +86,22 @@ func Shmat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	opts, err := segment.BeginAttach(t, ipcns, addr, shm.AttachOpts{
 		Execute:  flag&linux.SHM_EXEC == linux.SHM_EXEC,
 		Readonly: flag&linux.SHM_RDONLY == linux.SHM_RDONLY,
+		Fixed:    fixed,
 		Remap:    remap,
 	})
 	if err != nil {
 		return 0, nil, err
 	}
 	defer segment.EndAttach(t)
+	if opts.NoReplace {
+		if _, ok := addr.ToRange(opts.Length); !ok {
+			return 0, nil, linuxerr.EINVAL
+		}
+	}
 	addr, err = t.MemoryManager().MMap(t, opts)
+	if opts.NoReplace && linuxerr.Equals(linuxerr.EEXIST, err) {
+		return 0, nil, linuxerr.EINVAL
+	}
 	return uintptr(addr), nil, err
 }
 
