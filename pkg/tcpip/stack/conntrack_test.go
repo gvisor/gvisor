@@ -59,16 +59,16 @@ func TestConntrackSnapshotCountersAndDelete(t *testing.T) {
 	if !got.SetMark(0xabc, 0xfff) {
 		t.Fatal("SetMark(0xabc, 0xfff) = false, want true")
 	}
-	if !got.SetMark(0x10, 0xf0) {
-		t.Fatal("SetMark(0x10, 0xf0) = false, want true")
+	if !got.SetMark(0x310, 0xf0) {
+		t.Fatal("SetMark(0x310, 0xf0) = false, want true")
 	}
 
 	got, ok = ct.Lookup(key)
 	if !ok {
 		t.Fatalf("Lookup(%v) after SetMark = not found, want found", key)
 	}
-	if got.Mark != 0xa1c {
-		t.Fatalf("Lookup(%v) after SetMark: Mark = %#x, want 0xa1c", key, got.Mark)
+	if got.Mark != 0x91c {
+		t.Fatalf("Lookup(%v) after SetMark: Mark = %#x, want 0x91c", key, got.Mark)
 	}
 
 	wantCounters := [2]ConntrackCounters{
