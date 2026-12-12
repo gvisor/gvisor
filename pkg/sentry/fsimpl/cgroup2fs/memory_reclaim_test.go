@@ -170,6 +170,29 @@ func TestEvictionWaitersStayWithTheirFlight(t *testing.T) {
 	<-woke
 }
 
+func TestPressureRetriesAfterProtectionChangesDuringWalk(t *testing.T) {
+	root, mf := newReclaimHierarchy(t)
+	leaf := newMemoryGroup(root, 2)
+	other := newMemoryGroup(root, 3)
+	protected := cacheForGroup(t, leaf)
+	unprotected := cacheForGroup(t, other)
+	walking := make(chan struct{})
+	resume := make(chan struct{})
+	mf.SetReclaimPolicy(func(r *pgalloc.Reclaim) {
+		close(walking)
+		<-resume
+		r.Evict(nil, nil)
+	})
+	flight := mf.StartReclaim(pgalloc.ReclaimPressure)
+	<-walking
+	writeMemoryThreshold(t, leaf, thresholdMin, 1)
+	close(resume)
+	flight.Wait()
+	if protected.fr.Length() == 0 || unprotected.fr.Length() != 0 {
+		t.Fatalf("after policy change: protected %v, unprotected %v, want only the protected page retained", protected.fr, unprotected.fr)
+	}
+}
+
 func TestMemoryPressureAfterFailedWriteback(t *testing.T) {
 	root, mf := newReclaimHierarchy(t)
 	soft := newMemoryGroup(root, 2)
