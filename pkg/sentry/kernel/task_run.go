@@ -303,12 +303,13 @@ func (app *runApp) execute(t *Task) taskRunState {
 		// Was it a fault that we should handle internally? If so, this wasn't
 		// an application-generated signal and we should continue execution
 		// normally.
+		var fault faultAccess
 		if at.Any() {
 			faultCounter.Increment()
 
 			region := trace.StartRegion(t.traceContext, faultRegion)
 			addr := hostarch.Addr(info.Addr())
-			err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
+			present, err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
 			region.End()
 			if err == nil {
 				// The fault was handled appropriately.
@@ -356,6 +357,11 @@ func (app *runApp) execute(t *Task) taskRunState {
 			// Faults are common, log only at debug level.
 			t.Debugf("Unhandled user fault: addr=%x ip=%x access=%v sig=%v err=%v", addr, t.Arch().IP(), at, sig, err)
 			t.DebugDumpState()
+			// Describe the fault for the signal frame, with whether a PMA
+			// already covered the page so PF_PROT matches Linux. It is
+			// queued with the signal and reported only if that signal is
+			// delivered.
+			fault = faultAccess{access: at, present: present}
 
 			// Continue to signal handling.
 			//
@@ -374,7 +380,7 @@ func (app *runApp) execute(t *Task) taskRunState {
 			// blocked) like Linux does. Conveniently, this is even the correct
 			// behavior for SIGTRAP from single-stepping.
 			t.forceSignal(linux.Signal(sig), false /* unconditional */)
-			t.SendSignal(info)
+			t.sendFaultSignal(info, fault)
 
 		case platform.SignalInterrupt:
 			// Assume that a call to platform.Context.Interrupt() misfired.
