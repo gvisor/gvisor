@@ -62,7 +62,10 @@ func TestRegistryRestoreRetainsRemainingLifetime(t *testing.T) {
 
 func TestRestoreDumpAfterSlotReuse(t *testing.T) {
 	r, _ := newTestRegistry(t)
-	create(t, r, "s", "hash:ip", FamilyIPv4, nil)
+	const maxElem = 4
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.MaxElem = GivenMaxElem, maxElem
+	})
 	if got := uadt(r, "s", AdtAdd, netElem("192.0.2.0", 30), 0); got != 0 {
 		t.Fatalf("seed = %d", got)
 	}
@@ -82,8 +85,8 @@ func TestRestoreDumpAfterSlotReuse(t *testing.T) {
 	if e, ok := c.Peek(); !ok || e.IP != ip4("192.0.2.1") {
 		t.Fatalf("second element = %v, %t", e.IP, ok)
 	}
-	if got := uadt(r, "s", AdtDel, hostElem("192.0.2.1"), 0); got != 0 {
-		t.Fatalf("delete pending element = %d", got)
+	if got := uadt(r, "s", AdtDel, hostElem("192.0.2.0"), 0); got != 0 {
+		t.Fatalf("delete consumed element = %d", got)
 	}
 	if got := uadt(r, "s", AdtAdd, hostElem("192.0.2.4"), 0); got != 0 {
 		t.Fatalf("add replacement = %d", got)
@@ -99,6 +102,29 @@ func TestRestoreDumpAfterSlotReuse(t *testing.T) {
 	}
 	defer restored.Close()
 	c = restored.Cursor()
+	replace := func(from, to byte) {
+		t.Helper()
+		old := Element{Has: HasIP, IP: Addr{192, 0, 2, from}}
+		next := Element{Has: HasIP, IP: Addr{192, 0, 2, to}}
+		if got := uadt(restored.reg, "s", AdtDel, old, 0); got != 0 {
+			t.Fatalf("delete restored %v = %d", old.IP, got)
+		}
+		if got := uadt(restored.reg, "s", AdtAdd, next, 0); got != 0 {
+			t.Fatalf("insert restored %v = %d", next.IP, got)
+		}
+		s := restored.cur
+		s.mu.Lock()
+		slots, capacity := len(s.store.entries), cap(s.store.entries)
+		s.mu.Unlock()
+		if slots != maxElem || capacity > 2*maxElem {
+			t.Fatalf("replacement %v retained %d slots (capacity %d) for maxelem %d", next.IP, slots, capacity, maxElem)
+		}
+	}
+	replace(1, 5)
+	for range 16 {
+		replace(4, 6)
+		replace(6, 4)
+	}
 	for _, want := range []string{"192.0.2.2", "192.0.2.3"} {
 		if e, ok := c.Peek(); !ok || e.IP != ip4(want) {
 			t.Fatalf("restored dump returned %v, %t; want %s", e.IP, ok, want)
@@ -107,6 +133,16 @@ func TestRestoreDumpAfterSlotReuse(t *testing.T) {
 	}
 	if e, ok := c.Peek(); ok {
 		t.Fatalf("restored dump returned replacement %v", e.IP)
+	}
+	got := listAll(t, restored.reg, "s")
+	want := []string{"192.0.2.2", "192.0.2.3", "192.0.2.5", "192.0.2.4"}
+	if len(got) != len(want) {
+		t.Fatalf("fresh dump = %v, want %v", got, want)
+	}
+	for i, ip := range want {
+		if got[i].IP != ip4(ip) {
+			t.Errorf("fresh dump entry %d = %v, want %s", i, got[i].IP, ip)
+		}
 	}
 }
 
