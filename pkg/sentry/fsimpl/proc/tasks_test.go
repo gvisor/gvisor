@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -388,6 +389,28 @@ func TestNumericLogSysctlPosition(t *testing.T) {
 				t.Errorf("pread at 1 = %d, %v, want EOF", n, err)
 			}
 		})
+	}
+}
+
+func TestPrintkIgnoresFileSizeLimit(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	log := kernel.KernelFromContext(s.Ctx).KernelLog()
+	ls := limits.NewLimitSet()
+	ctx := context.WithValue(s.Ctx, limits.CtxLimits, ls)
+	for _, limit := range []uint64{1, 0} {
+		ls.SetUnchecked(limits.FileSize, limits.Limit{Cur: limit, Max: limit})
+		fd := openLogSysctl(t, s, "printk")
+		log.SetPrintkLevel(0, 7)
+		n, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("12\n")), vfs.WriteOptions{})
+		pos, seekErr := fd.Seek(ctx, 0, linux.SEEK_CUR)
+		fd.DecRef(s.Ctx)
+		if n != 3 || err != nil || log.PrintkLevels()[0] != 12 {
+			t.Errorf("write with RLIMIT_FSIZE=%d = %d, %v, level %d, want 3, nil, level 12", limit, n, err, log.PrintkLevels()[0])
+		}
+		if seekErr != nil || pos != 3 {
+			t.Errorf("position with RLIMIT_FSIZE=%d = %d, %v, want 3", limit, pos, seekErr)
+		}
 	}
 }
 
