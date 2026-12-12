@@ -149,7 +149,7 @@ var _ inet.NetlinkSocket = (*Socket)(nil)
 // +checklocksignore: we don't have to hold locks during initialization.
 func New(t *kernel.Task, skType linux.SockType, protocol Protocol) (*Socket, *syserr.Error) {
 	// Datagram endpoint used to buffer kernel -> user messages.
-	ep := transport.NewConnectionless(t)
+	ep := transport.NewNetlinkConnectionless()
 
 	// Bind the endpoint for good measure so we can connect to it. The
 	// bound address will never be exposed.

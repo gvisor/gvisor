@@ -36,12 +36,13 @@ type queue struct {
 	readerWaiters *waiter.Queue
 	writerWaiters *waiter.Queue
 
-	mu       queueMutex `state:"nosave"`
-	closed   atomicbitops.Bool
-	unread   bool
-	used     int64
-	limit    int64
-	dataList messageList
+	mu                  queueMutex `state:"nosave"`
+	closed              atomicbitops.Bool
+	unread              bool
+	allowOversizedFirst bool
+	used                int64
+	limit               int64
+	dataList            messageList
 }
 
 // Close closes q for reading and writing. It is immediately not writable and
@@ -160,13 +161,13 @@ func (q *queue) Enqueue(ctx context.Context, data [][]byte, c ControlMessages, f
 		err = syserr.ErrWouldBlock
 	}
 
-	if l > q.limit {
+	if l > q.limit && !q.allowOversizedFirst {
 		// Message is too big to ever fit.
 		q.mu.Unlock()
 		return 0, false, syserr.ErrMessageTooLong
 	}
 
-	if l > free {
+	if l > free && !(q.allowOversizedFirst && q.dataList.Front() == nil) {
 		// Message can't fit right now, and could not be truncated.
 		q.mu.Unlock()
 		return 0, false, syserr.ErrWouldBlock

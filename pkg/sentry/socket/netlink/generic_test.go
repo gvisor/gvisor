@@ -138,3 +138,41 @@ func TestGetFamilyErrorPayload(t *testing.T) {
 		})
 	}
 }
+
+func TestOversizedErrorEcho(t *testing.T) {
+	ctx := context.Background()
+	s := netlink.NewTestSocket(t, &genetlink.Protocol{})
+	addr := linux.SockAddrNetlink{Family: linux.AF_NETLINK, PortID: 123}
+	var sa [linux.SockAddrNetlinkSize]byte
+	addr.MarshalBytes(sa[:])
+	if err := s.Bind(nil, sa[:]); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	if err := s.SetSockOpt(nil, linux.SOL_SOCKET, linux.SO_SNDBUF, binary.NativeEndian.AppendUint32(nil, 256<<10)); err != nil {
+		t.Fatalf("set SO_SNDBUF: %v", err)
+	}
+	req := bytes.Repeat([]byte{0xa5}, 208<<10)
+	hdr := linux.NetlinkMessageHeader{Length: uint32(len(req)), Type: 0xffff, Flags: linux.NLM_F_REQUEST, Seq: 42}
+	hdr.MarshalBytes(req)
+	for range 2 {
+		if n, err := s.Write(ctx, usermem.BytesIOSequence(req), vfs.WriteOptions{}); err != nil || n != int64(len(req)) {
+			t.Fatalf("write = (%d, %v), want (%d, nil)", n, err, len(req))
+		}
+	}
+	buf := make([]byte, linux.NetlinkMessageHeaderSize+4+len(req))
+	n, err := s.Read(ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+	if err != nil || n != int64(len(buf)) {
+		t.Fatalf("read = (%d, %v), want (%d, nil)", n, err, len(buf))
+	}
+	msg, rest, ok := nlmsg.ParseMessage(buf)
+	if !ok || len(rest) != 0 || msg.Header().Type != linux.NLMSG_ERROR || msg.Header().Flags != 0 {
+		t.Fatal("expected one uncapped NLMSG_ERROR")
+	}
+	payload := msg.Buffer()[linux.NetlinkMessageHeaderSize:]
+	if int32(binary.NativeEndian.Uint32(payload)) != -int32(syserr.ErrNoFileOrDir.ToLinux()) || !bytes.Equal(payload[4:], req) {
+		t.Error("expected -ENOENT and the entire original request")
+	}
+	if s.Readiness(waiter.EventIn) != 0 {
+		t.Error("queued a second oversized echo on a full socket")
+	}
+}
