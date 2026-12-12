@@ -83,6 +83,26 @@ func TestWriteSplitHeaders(t *testing.T) {
 	}
 }
 
+// TestInvalidTUNVersion checks driver drops before normal network ingress.
+func TestInvalidTUNVersion(t *testing.T) {
+	ctx := context.Background()
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	var d Device
+	if err := d.SetIff(ctx, s, "tun0", Flags{TUN: true, NoPacketInfo: true}); err != nil {
+		t.Fatalf("SetIff: %v", err)
+	}
+	defer d.Release(ctx)
+	for i, first := range []byte{0x10, 0x50, 0xf0} {
+		if n, err := d.Write(buffer.MakeWithData([]byte{first})); n != 0 || err != linuxerr.EINVAL {
+			t.Errorf("Write(%#x) = (%d, %v), want (0, EINVAL)", first, n, err)
+		}
+		if got := s.NICInfo()[1]; got.RxPackets != 0 || got.RxBytes != 0 || got.RxDropped != uint64(i+1) {
+			t.Errorf("RX after %#x = %d packets/%d bytes/%d drops, want 0/0/%d", first, got.RxPackets, got.RxBytes, got.RxDropped, i+1)
+		}
+	}
+}
+
 type packetTap struct {
 	packets int
 }

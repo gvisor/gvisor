@@ -285,6 +285,9 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 			protocol = header.IPv4ProtocolNumber
 		case 6:
 			protocol = header.IPv6ProtocolNumber
+		default:
+			endpoint.driverRxDropped.Increment()
+			return 0, linuxerr.EINVAL
 		}
 	}
 
@@ -439,6 +442,8 @@ type tunEndpoint struct {
 	isTap bool
 	tx    stack.DeferredTX
 
+	driverRxDropped tcpip.StatCounter
+
 	mu endpointMutex `state:"nosave"`
 	// +checklocks:mu
 	onCloseAction func() `state:"nosave"`
@@ -448,6 +453,11 @@ type tunEndpoint struct {
 	persistent bool
 	// +checklocks:mu
 	closed bool
+}
+
+// DriverRxDropped returns the number of frames rejected before network ingress.
+func (e *tunEndpoint) DriverRxDropped() uint64 {
+	return e.driverRxDropped.Value()
 }
 
 // +checklocksexclude:e.mu
