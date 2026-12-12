@@ -1109,6 +1109,52 @@ func TestShmLimitAfterNamespaceDestroyed(t *testing.T) {
 	}
 }
 
+func TestShmLimitNumericOffsets(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ns := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ns.SetInode(k.GetNamespaceInode(s.Ctx, ns).(*nsfs.Inode))
+	defer ns.DecRef(s.Ctx)
+	ns.ShmRegistry().MaxPages.Store(123)
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ns, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	fd, err := s.VFS.OpenAt(args.NewContext(k), s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmall"), &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+
+	var buf [16]byte
+	dst := usermem.BytesIOSequence(buf[:])
+	if n, err := fd.Read(s.Ctx, dst.TakeFirst64(1), vfs.ReadOptions{}); n != 1 || err != nil || buf[0] != '1' {
+		t.Fatalf("first byte = (%q, %v), want (1, nil)", buf[:n], err)
+	}
+	if n, err := fd.Read(s.Ctx, dst, vfs.ReadOptions{}); n != 0 || err != io.EOF {
+		t.Errorf("read remainder = (%d, %v), want (0, EOF)", n, err)
+	}
+	if n, err := fd.PRead(s.Ctx, dst, 1, vfs.ReadOptions{}); n != 0 || err != io.EOF {
+		t.Errorf("pread at 1 = (%d, %v), want (0, EOF)", n, err)
+	}
+	for _, whence := range []int32{linux.SEEK_DATA, linux.SEEK_HOLE} {
+		if _, err := fd.Seek(s.Ctx, 0, whence); !linuxerr.Equals(linuxerr.ENXIO, err) {
+			t.Errorf("seek(0, %d) = %v, want ENXIO", whence, err)
+		}
+	}
+	if off, err := fd.Seek(s.Ctx, 0, linux.SEEK_CUR); err != nil || off != 1 {
+		t.Errorf("position after failed seek = (%d, %v), want (1, nil)", off, err)
+	}
+	if n, err := fd.Write(s.Ctx, usermem.BytesIOSequence([]byte("456")), vfs.WriteOptions{}); n != 3 || err != nil {
+		t.Errorf("write at positive offset = (%d, %v), want (3, nil)", n, err)
+	}
+	if off, err := fd.Seek(s.Ctx, 0, linux.SEEK_END); err != nil || off != 0 {
+		t.Errorf("SEEK_END = (%d, %v), want (0, nil)", off, err)
+	}
+	if n, err := fd.Read(s.Ctx, dst, vfs.ReadOptions{}); err != nil || string(buf[:n]) != "123\n" {
+		t.Errorf("read after SEEK_END = (%q, %v), want (123\\n, nil)", buf[:n], err)
+	}
+}
+
 func TestShmLimitFDAfterNamespaceDestroyed(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
@@ -1137,6 +1183,9 @@ func TestShmLimitFDAfterNamespaceDestroyed(t *testing.T) {
 
 	if _, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
 		t.Errorf("Read of the buffered remainder: got %v, want ENOENT", err)
+	}
+	if off, err := fd.Seek(s.Ctx, 0, linux.SEEK_SET); err != nil || off != 0 {
+		t.Errorf("rewind retired file = (%d, %v), want (0, nil)", off, err)
 	}
 	if _, err := fd.PRead(s.Ctx, usermem.BytesIOSequence(buf), 0, vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
 		t.Errorf("PRead: got %v, want ENOENT", err)

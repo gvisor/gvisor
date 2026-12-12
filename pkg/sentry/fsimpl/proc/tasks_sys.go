@@ -17,6 +17,7 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 
@@ -426,7 +427,7 @@ func (e *shmLimitEntry) lookup(ctx context.Context, ns *kernel.IPCNamespace) *sh
 	}
 	uid, gid := sysctls.Owner()
 	f := &shmLimitFile{name: e.name, sysctls: sysctls}
-	f.InitWithIDs(ctx, uid, gid, e.DevMajor(), e.DevMinor(), e.fs.NextIno(), f, 0644)
+	f.InitWithIDs(ctx, uid, gid, e.DevMajor(), e.DevMinor(), e.fs.NextIno(), nil, 0644)
 	if e.files == nil {
 		e.files = make(map[*kernel.IPCSysctls]*shmLimitFile)
 	}
@@ -502,10 +503,11 @@ func (f *shmLimitFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernf
 		return nil, linuxerr.ENOENT
 	}
 	fd := &shmLimitFD{file: f}
-	if err := fd.InitWithImpl(fd, rp.Mount(), d, f, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
+	fd.LockFD.Init(f.Locks())
+	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{DenySpliceIn: true}); err != nil {
 		return nil, err
 	}
-	return fd.VFSFileDescription(), nil
+	return &fd.vfsfd, nil
 }
 
 func (f *shmLimitFile) limit() (*atomicbitops.Uint64, uint64, error) {
@@ -524,29 +526,119 @@ func (f *shmLimitFile) limit() (*atomicbitops.Uint64, uint64, error) {
 	panic("unexpected shared memory control " + f.name)
 }
 
-// Generate implements vfs.DynamicBytesSource.Generate.
-func (f *shmLimitFile) Generate(_ context.Context, buf *bytes.Buffer) error {
-	limit, _, err := f.limit()
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(buf, "%d\n", limit.Load())
-	return err
+// +stateify savable
+type shmLimitFD struct {
+	vfs.FileDescriptionDefaultImpl
+	vfs.LockFD
+	vfsfd vfs.FileDescription
+	file  *shmLimitFile
+	mu    sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
+	offset int64
 }
 
-// Write implements vfs.WritableDynamicBytesSource.Write.
-func (f *shmLimitFile) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
-	if err := f.CheckPermissions(ctx, auth.CredentialsFromContext(ctx), vfs.MayWrite); err != nil {
+// Release implements vfs.FileDescriptionImpl.Release.
+func (*shmLimitFD) Release(context.Context) {}
+
+// Stat implements vfs.FileDescriptionImpl.Stat.
+func (fd *shmLimitFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
+	return fd.file.Stat(ctx, fd.vfsfd.Mount().Filesystem(), opts)
+}
+
+// SetStat implements vfs.FileDescriptionImpl.SetStat.
+func (*shmLimitFD) SetStat(context.Context, vfs.SetStatOptions) error {
+	return linuxerr.EPERM
+}
+
+// Seek implements vfs.FileDescriptionImpl.Seek.
+//
+// +checklocksexclude:fd.mu
+func (fd *shmLimitFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	switch whence {
+	case linux.SEEK_SET, linux.SEEK_END:
+	case linux.SEEK_CUR:
+		offset += fd.offset
+	case linux.SEEK_DATA, linux.SEEK_HOLE:
+		if offset >= 0 {
+			return 0, linuxerr.ENXIO
+		}
+		if whence == linux.SEEK_HOLE {
+			offset = 0
+		}
+	default:
+		return 0, linuxerr.EINVAL
+	}
+	if offset < 0 {
+		return 0, linuxerr.EINVAL
+	}
+	fd.offset = offset
+	return offset, nil
+}
+
+// Read implements vfs.FileDescriptionImpl.Read.
+//
+// +checklocksexclude:fd.mu
+func (fd *shmLimitFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	n, err := fd.PRead(ctx, dst, fd.offset, opts)
+	fd.offset += n
+	return n, err
+}
+
+// PRead implements vfs.FileDescriptionImpl.PRead.
+func (fd *shmLimitFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, _ vfs.ReadOptions) (int64, error) {
+	limit, _, err := fd.file.limit()
+	if err != nil {
+		return 0, err
+	}
+	if offset < 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if offset != 0 {
+		return 0, io.EOF
+	}
+	var buf [21]byte
+	value := strconv.AppendUint(buf[:0], limit.Load(), 10)
+	n, err := dst.CopyOut(ctx, append(value, '\n'))
+	return int64(n), err
+}
+
+// Write implements vfs.FileDescriptionImpl.Write.
+//
+// +checklocksexclude:fd.mu
+func (fd *shmLimitFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	n, err := fd.PWrite(ctx, src, fd.offset, opts)
+	fd.offset += n
+	return n, err
+}
+
+// PWrite implements vfs.FileDescriptionImpl.PWrite.
+func (fd *shmLimitFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
+	if opts.Flags&^linux.RWF_VALID != 0 {
+		return 0, linuxerr.EOPNOTSUPP
+	}
+	size, err := vfs.CheckLimit(ctx, offset, src.NumBytes())
+	if err != nil {
+		return 0, err
+	}
+	src = src.TakeFirst64(size)
+	if err := fd.file.CheckPermissions(ctx, auth.CredentialsFromContext(ctx), vfs.MayWrite); err != nil {
 		if err == linuxerr.EACCES {
 			return 0, linuxerr.EPERM
 		}
 		return 0, err
 	}
-	limit, maxValue, err := f.limit()
+	limit, maxValue, err := fd.file.limit()
 	if err != nil {
 		return 0, err
 	}
-	if offset != 0 || src.NumBytes() >= int64(hostarch.PageSize) {
+	if offset < 0 || src.NumBytes() >= int64(hostarch.PageSize) {
 		return 0, linuxerr.EINVAL
 	}
 	if src.NumBytes() == 0 {
@@ -555,6 +647,9 @@ func (f *shmLimitFile) Write(ctx context.Context, _ *vfs.FileDescription, src us
 	buf := make([]byte, src.NumBytes())
 	if _, err := src.CopyIn(ctx, buf); err != nil {
 		return 0, err
+	}
+	if offset != 0 {
+		return src.NumBytes(), nil
 	}
 	buf = bytes.TrimSpace(buf)
 	base := 10
@@ -573,34 +668,12 @@ func (f *shmLimitFile) Write(ctx context.Context, _ *vfs.FileDescription, src us
 	return src.NumBytes(), nil
 }
 
-// +stateify savable
-type shmLimitFD struct {
-	kernfs.DynamicBytesFD
-	file *shmLimitFile
-}
-
-// Read implements vfs.FileDescriptionImpl.Read.
-func (fd *shmLimitFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
-	if fd.file.sysctls.ShmRegistry() == nil {
-		return 0, linuxerr.ENOENT
-	}
-	return fd.DynamicBytesFD.Read(ctx, dst, opts)
-}
-
-// PRead implements vfs.FileDescriptionImpl.PRead.
-func (fd *shmLimitFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
-	if fd.file.sysctls.ShmRegistry() == nil {
-		return 0, linuxerr.ENOENT
-	}
-	return fd.DynamicBytesFD.PRead(ctx, dst, offset, opts)
-}
-
 // Readiness implements waiter.Waitable.Readiness.
 func (fd *shmLimitFD) Readiness(mask waiter.EventMask) waiter.EventMask {
 	if fd.file.sysctls.ShmRegistry() == nil {
 		return waiter.EventErr | waiter.EventHUp
 	}
-	return fd.DynamicBytesFD.Readiness(mask)
+	return fd.FileDescriptionDefaultImpl.Readiness(mask)
 }
 
 // mmapMinAddrData implements vfs.DynamicBytesSource for
