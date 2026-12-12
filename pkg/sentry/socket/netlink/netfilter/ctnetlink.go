@@ -195,7 +195,7 @@ func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, m
 		reply.Flags = linux.NLM_F_MULTI
 	}
 	m := ms.AddMessage(reply)
-	putConntrackEntry(m, e)
+	putConntrackEntry(m, e, 2)
 	if cmd == ipctnlMsgCtGetCtrZero {
 		e.Counters = e.TakeCounters()
 	}
@@ -661,7 +661,7 @@ func (d *conntrackDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, li
 				continue
 			}
 			m := chunk.AddMessage(hdr)
-			putConntrackEntry(m, e)
+			putConntrackEntry(m, e, 1)
 			const countersSize = 2 * (linux.NetlinkAttrHeaderSize + 2*(linux.NetlinkAttrHeaderSize+8))
 			size += netlink.MessageSize(m) + countersSize
 			if size > limit && len(chunk.Messages) > 1 {
@@ -694,7 +694,7 @@ func (d *conntrackDump) DumpDone() {
 	d.scan = nil
 }
 
-func putConntrackEntry(m *nlmsg.Message, e stack.ConntrackEntry) {
+func putConntrackEntry(m *nlmsg.Message, e stack.ConntrackEntry, references uint32) {
 	m.Put(&linux.NetFilterGenMsg{Family: familyOf(e.Original.NetProto), Version: linux.NFNETLINK_V0})
 	m.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(e.Original, false))
 	m.PutNestedAttr(ctaTupleReply|linux.NLA_F_NESTED, tupleAttrs(e.Reply, true))
@@ -709,7 +709,7 @@ func putConntrackEntry(m *nlmsg.Message, e stack.ConntrackEntry) {
 	}
 	m.PutAttr(ctaMark, nlmsg.PutU32(e.Mark))
 	m.PutAttr(ctaID, nlmsg.PutU32(e.ID))
-	m.PutAttr(ctaUse, nlmsg.PutU32(1))
+	m.PutAttr(ctaUse, nlmsg.PutU32(references))
 }
 
 func putConntrackCounters(m *nlmsg.Message, counters [2]stack.ConntrackCounters) {

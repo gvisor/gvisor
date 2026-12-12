@@ -157,8 +157,9 @@ func TestConntrackPointKeyAndCounterReset(t *testing.T) {
 			t.Errorf("command %d: live = %t, packets = %d", cmd, live, got.Counters[0].Packets)
 		}
 		if len(ms.Messages) != 1 || ms.Messages[0].Header().Flags != linux.NLM_F_MULTI || ms.Multi {
-			t.Errorf("command %d: want one MULTI row without a multipart terminator", cmd)
+			t.Fatalf("command %d: want one MULTI row without a multipart terminator", cmd)
 		}
+		checkConntrackUse(t, ms.Messages[0], 2)
 	}
 }
 
@@ -294,6 +295,9 @@ func TestConntrackDumpSelectors(t *testing.T) {
 			if tc.wantRows != 0 && (ms.Messages[0].Header().Flags&0x20 != 0) == tc.unfiltered {
 				t.Error("incorrect NLM_F_DUMP_FILTERED bit")
 			}
+			if tc.wantRows != 0 {
+				checkConntrackUse(t, ms.Messages[0], 1)
+			}
 			if got, ok := ct.Lookup(entry.Original); !ok || got.Counters[0].Packets != uint64(1-tc.wantRows) {
 				t.Errorf("after dump: live = %t, packets = %d, want %d", ok, got.Counters[0].Packets, 1-tc.wantRows)
 			}
@@ -363,6 +367,24 @@ func TestConntrackFilterValidationOrder(t *testing.T) {
 	}
 }
 
+func checkConntrackUse(t *testing.T, msg *nlmsg.Message, want uint32) {
+	t.Helper()
+	var gen linux.NetFilterGenMsg
+	view, ok := msg.GetData(&gen)
+	if !ok {
+		t.Fatal("missing nfgenmsg")
+	}
+	attrs, ok := view.Parse()
+	if !ok {
+		t.Fatal("malformed conntrack reply")
+	}
+	use := attrs[ctaUse]
+	wire, ok := use.Uint32()
+	if got := nlmsg.NetToHostU32(wire); !ok || got != want {
+		t.Errorf("CTA_USE = %d, valid = %t, want %d", got, ok, want)
+	}
+}
+
 func TestConntrackRequestHeader(t *testing.T) {
 	msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: ctnetlinkNewMsgType, Flags: linux.NLM_F_REQUEST})
 	if err := processConntrack(context.Background(), nil, nil, msg, nil); err != nil {
@@ -371,4 +393,5 @@ func TestConntrackRequestHeader(t *testing.T) {
 	if err := processConntrack(context.Background(), nil, nil, conntrackRequest(255, 0, linux.AF_INET), nil); err != syserr.ErrInvalidArgument {
 		t.Errorf("unknown command: got %v, want EINVAL", err)
 	}
+
 }
