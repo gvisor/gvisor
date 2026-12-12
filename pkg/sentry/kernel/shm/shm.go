@@ -363,6 +363,8 @@ func (r *Registry) Release(ctx context.Context) {
 	}
 }
 
+// BeginRmidForced registers an active reader of the shm_rmid_forced sysctl.
+//
 // +checklocksexclude:r.reg.Mu
 func (r *Registry) BeginRmidForced() error {
 	r.reg.Mu.Lock()
@@ -374,6 +376,8 @@ func (r *Registry) BeginRmidForced() error {
 	return nil
 }
 
+// EndRmidForced ends a shm_rmid_forced sysctl read.
+//
 // +checklocksexclude:r.reg.Mu
 func (r *Registry) EndRmidForced(ctx context.Context) {
 	r.reg.Mu.Lock()
@@ -693,6 +697,8 @@ func (s *Shm) AddMapping(ctx context.Context, _ memmap.MappingSpace, _ hostarch.
 	return nil
 }
 
+// OpenMapping records one mapping attachment on Shm.
+//
 // +checklocksexclude:s.mu
 func (s *Shm) OpenMapping(ctx context.Context) {
 	s.mu.Lock()
