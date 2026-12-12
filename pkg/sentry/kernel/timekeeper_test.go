@@ -868,3 +868,77 @@ func TestTimekeeperPauseWaitsForInFlightAfterFunc(t *testing.T) {
 		t.Fatal("Pause() returned while AfterFunc was still running")
 	}
 }
+
+// TestTimekeeperPrimeAndSaveRestore tests that priming the clocks makes the
+// VDSO monotonic and realtime parameters ready while the boot frequency
+// remains provisional, and that save/restore continues monotonic time from
+// its value at save time.
+func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
+	c := sentrytime.NewPrimedCalibratedClocks(false)
+	tk, params := stateTestClocklessTimekeeper(t)
+	tk.SetClocks(c, params)
+	defer tk.Destroy()
+
+	// Sleep well above the 2 ms minimum boot interval before priming.
+	time.Sleep(10 * time.Millisecond)
+	tk.Prime()
+
+	if p := readVDSOParams(t, params); p.monotonicReady != 1 || p.realtimeReady != 1 {
+		t.Errorf("VDSO parameters after Prime() got (monotonicReady %d, realtimeReady %d) want (1, 1)", p.monotonicReady, p.realtimeReady)
+	}
+
+	// While provisional, TSCSnapshot must report no snapshot so early
+	// checkpoint saves fall back to platform TSC sampling instead of
+	// saving a provisional boot frequency.
+	if _, ok := tk.TSCSnapshot(); ok {
+		t.Errorf("TSCSnapshot() after Prime() got ok=true want false while provisional")
+	}
+
+	beforePause, err := tk.GetTime(sentrytime.Monotonic)
+	if err != nil {
+		t.Fatalf("GetTime(Monotonic) before pause failed: %v", err)
+	}
+	tk.Pause()
+	tk.beforeSave()
+	if tk.saveMonotonic < beforePause {
+		t.Errorf("saveMonotonic got %d want >= %d (beforePause)", tk.saveMonotonic, beforePause)
+	}
+
+	// Save-resume path: resume after beforeSave.
+	tk.Resume(params)
+	afterResume, err := tk.GetTime(sentrytime.Monotonic)
+	if err != nil {
+		t.Fatalf("GetTime(Monotonic) after resume failed: %v", err)
+	}
+	if afterResume < tk.saveMonotonic {
+		t.Errorf("GetTime(Monotonic) after resume got %d want >= saveMonotonic %d", afterResume, tk.saveMonotonic)
+	}
+	if p := readVDSOParams(t, params); p.monotonicReady != 1 || p.realtimeReady != 1 {
+		t.Errorf("VDSO parameters after Resume() got (monotonicReady %d, realtimeReady %d) want (1, 1)", p.monotonicReady, p.realtimeReady)
+	}
+
+	// Restore path: a new Timekeeper carrying the saved times, with
+	// regular calibrated clocks (matching runsc/boot/restore.go).
+	tk2, params2 := stateTestClocklessTimekeeper(t)
+	tk2.restored = make(chan struct{})
+	tk2.saveMonotonic = tk.saveMonotonic
+	tk2.saveRealtime = tk.saveRealtime
+	tk2.SetClocks(sentrytime.NewCalibratedClocks(false), params2)
+	defer tk2.Destroy()
+
+	// Prime must be a no-op while restoring.
+	tk2.Prime()
+
+	if now, err := tk2.GetTime(sentrytime.Monotonic); err != nil || now != tk.saveMonotonic {
+		t.Errorf("GetTime(Monotonic) before resume got (%d, %v) want (%d, nil)", now, err, tk.saveMonotonic)
+	}
+
+	tk2.Resume(params2)
+
+	if now, err := tk2.GetTime(sentrytime.Monotonic); err != nil || now < tk.saveMonotonic {
+		t.Errorf("GetTime(Monotonic) after resume got (%d, %v) want >= (%d, nil)", now, err, tk.saveMonotonic)
+	}
+	if now, err := tk2.GetTime(sentrytime.Boottime); err != nil || now < tk.saveMonotonic {
+		t.Errorf("GetTime(Boottime) after resume got (%d, %v) want >= (%d, nil)", now, err, tk.saveMonotonic)
+	}
+}

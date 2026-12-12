@@ -288,6 +288,23 @@ func (t *Timekeeper) update(parked bool) {
 	}
 }
 
+// Prime refreshes VDSO parameters before guest tasks start if the clock source
+// still has a pending boot-time priming sample.
+func (t *Timekeeper) Prime() {
+	p, ok := t.clocks.(*sentrytime.PrimedCalibratedClocks)
+	if !ok || !p.PrimingPending() {
+		return
+	}
+	t.updateMu.Lock()
+	defer t.updateMu.Unlock()
+	if t.updaterState.Load() == updaterStopped || t.restoring.Load() || !p.PrimingPending() {
+		return
+	}
+	t.timer.Reset(sentrytime.ApproxUpdateInterval)
+	t.update(t.updaterState.Load() == updaterParked)
+	t.updaterState.Store(updaterActive)
+}
+
 // vdsoParamsLocked returns the VDSO parameters for the clock parameters in res.
 //
 // Preconditions: updateMu must be held
