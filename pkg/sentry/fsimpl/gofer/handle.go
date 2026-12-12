@@ -73,15 +73,31 @@ func (h *handle) readToBlocksAt(ctx context.Context, dsts safemem.BlockSeq, offs
 	return n, err
 }
 
+type admittedWrite struct {
+	h       *handle
+	account kernel.TaskIOAccounting
+	grant   *backingIO
+}
+
+func (h *handle) admitWrite(ctx context.Context) (admittedWrite, error) {
+	account, grant, err := h.storage.beginBackingIO(ctx, kernel.BackingWrite)
+	return admittedWrite{h: h, account: account, grant: grant}, err
+}
+
 func (h *handle) writeFromBlocksAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (n uint64, err error) {
 	if srcs.IsEmpty() {
 		return 0, nil
 	}
-	account, grant, err := h.storage.beginBackingIO(ctx, kernel.BackingWrite)
+	write, err := h.admitWrite(ctx)
 	if err != nil {
 		return 0, err
 	}
-	defer func() { h.finishBackingWrite(account, grant, n) }()
+	return write.writeAt(ctx, srcs, offset)
+}
+
+func (w admittedWrite) writeAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (n uint64, err error) {
+	h := w.h
+	defer func() { h.finishBackingWrite(w.account, w.grant, n) }()
 	if h.fd >= 0 {
 		ctx.UninterruptibleSleepStart()
 		n, err = hostfd.Pwritev2(h.fd, srcs, int64(offset), 0 /* flags */)
