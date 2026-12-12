@@ -1001,6 +1001,52 @@ func TestShmLimitNamespaceOwner(t *testing.T) {
 	}
 }
 
+func TestShmLimitOwnerMappedAfterOpen(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	userNS, err := s.Creds.NewChildUserNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	userNS.SetInode(k.GetNamespaceInode(s.Ctx, userNS))
+	defer userNS.DecRef(s.Ctx)
+	ns := kernel.NewIPCNamespace(userNS)
+	ns.SetInode(k.GetNamespaceInode(s.Ctx, ns).(*nsfs.Inode))
+	defer ns.DecRef(s.Ctx)
+	args := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ns, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	ctx := args.NewContext(k)
+	pop := s.PathOpAtRoot("/proc/sys/kernel/shmall")
+	fd, err := s.VFS.OpenAt(ctx, s.Creds, pop, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+
+	mapping := []auth.IDMapEntry{{FirstParentID: 1000, Length: 1}}
+	if err := userNS.SetUIDMap(s.Ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	if err := userNS.SetGIDMap(s.Ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	owner := auth.NewUserCredentials(1000, 1000, nil, nil, userNS)
+	if err := s.VFS.AccessAt(ctx, owner, vfs.MayWrite, pop); err != nil {
+		t.Errorf("mapped root lost write access: %v", err)
+	}
+	if err := s.VFS.AccessAt(ctx, s.Creds, vfs.MayWrite, pop); !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Errorf("fallback root access = %v, want EACCES", err)
+	}
+	src := usermem.BytesIOSequence([]byte("512"))
+	if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Errorf("old owner write = (%d, %v), want (0, EPERM)", n, err)
+	}
+	if n, err := fd.PWrite(auth.ContextWithCredentials(s.Ctx, owner), src, 0, vfs.WriteOptions{}); n != src.NumBytes() || err != nil {
+		t.Errorf("mapped owner write = (%d, %v), want (%d, nil)", n, err, src.NumBytes())
+	}
+}
+
 func TestShmLimitAfterNamespaceDestroyed(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()

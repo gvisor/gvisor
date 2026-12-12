@@ -424,13 +424,9 @@ func (e *shmLimitEntry) lookup(ctx context.Context, ns *kernel.IPCNamespace) *sh
 			delete(e.files, s)
 		}
 	}
-	userNS := ns.UserNamespace()
-	gid := userNS.MapToKGID(auth.RootGID)
-	if !gid.Ok() {
-		gid = auth.RootKGID
-	}
+	uid, gid := sysctls.Owner()
 	f := &shmLimitFile{name: e.name, sysctls: sysctls}
-	f.InitWithIDs(ctx, ipcRootKUID(userNS), gid, e.DevMajor(), e.DevMinor(), e.fs.NextIno(), f, 0644)
+	f.InitWithIDs(ctx, uid, gid, e.DevMajor(), e.DevMinor(), e.fs.NextIno(), f, 0644)
 	if e.files == nil {
 		e.files = make(map[*kernel.IPCSysctls]*shmLimitFile)
 	}
@@ -457,22 +453,16 @@ type shmLimitFile struct {
 	sysctls *kernel.IPCSysctls
 }
 
-func ipcRootKUID(userNS *auth.UserNamespace) auth.KUID {
-	if uid := userNS.MapToKUID(auth.RootUID); uid.Ok() {
-		return uid
-	}
-	return auth.RootKUID
-}
-
 // CheckPermissions implements kernfs.Inode.CheckPermissions.
 func (f *shmLimitFile) CheckPermissions(_ context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
 	if ats.MayExec() {
 		return linuxerr.EACCES
 	}
-	if f.sysctls.ShmRegistry() == nil {
+	uid, _ := f.sysctls.Owner()
+	if !uid.Ok() {
 		return linuxerr.ENOENT
 	}
-	if ats.MayWrite() && creds.EffectiveKUID != f.UID() {
+	if ats.MayWrite() && creds.EffectiveKUID != uid {
 		return linuxerr.EACCES
 	}
 	return nil
@@ -526,12 +516,15 @@ func (f *shmLimitFile) Generate(_ context.Context, buf *bytes.Buffer) error {
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
 func (f *shmLimitFile) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if err := f.CheckPermissions(ctx, auth.CredentialsFromContext(ctx), vfs.MayWrite); err != nil {
+		if err == linuxerr.EACCES {
+			return 0, linuxerr.EPERM
+		}
+		return 0, err
+	}
 	limit, maxValue, err := f.limit()
 	if err != nil {
 		return 0, err
-	}
-	if auth.CredentialsFromContext(ctx).EffectiveKUID != f.UID() {
-		return 0, linuxerr.EPERM
 	}
 	if offset != 0 || src.NumBytes() >= int64(hostarch.PageSize) {
 		return 0, linuxerr.EINVAL

@@ -61,7 +61,7 @@ func NewIPCNamespace(userNS *auth.UserNamespace) *IPCNamespace {
 		queues:     msgqueue.NewRegistry(userNS),
 		semaphores: semaphore.NewRegistry(userNS),
 		shms:       shms,
-		sysctls:    &IPCSysctls{shms: shms},
+		sysctls:    &IPCSysctls{shms: shms, userNS: userNS},
 	}
 }
 
@@ -74,6 +74,7 @@ func (i *IPCNamespace) Type() string {
 func (i *IPCNamespace) Destroy(ctx context.Context) {
 	i.sysctls.mu.Lock()
 	i.sysctls.shms = nil
+	i.sysctls.userNS = nil
 	i.sysctls.mu.Unlock()
 	i.shms.Release(ctx)
 	if i.posixQueues != nil {
@@ -176,6 +177,28 @@ type IPCSysctls struct {
 
 	// +checklocks:mu
 	shms *shm.Registry
+
+	// +checklocks:mu
+	userNS *auth.UserNamespace
+}
+
+// Owner returns the current mapped root IDs, or NoID after namespace teardown.
+func (s *IPCSysctls) Owner() (auth.KUID, auth.KGID) {
+	s.mu.Lock()
+	userNS := s.userNS
+	s.mu.Unlock()
+	if userNS == nil {
+		return auth.NoID, auth.NoID
+	}
+	uid := userNS.MapToKUID(auth.RootUID)
+	if !uid.Ok() {
+		uid = auth.RootKUID
+	}
+	gid := userNS.MapToKGID(auth.RootGID)
+	if !gid.Ok() {
+		gid = auth.RootKGID
+	}
+	return uid, gid
 }
 
 // ShmRegistry returns the shm segment registry of the namespace, or nil if the
