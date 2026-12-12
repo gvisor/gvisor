@@ -78,8 +78,8 @@ func keyctlDescribe(t *kernel.Task, args arch.SyscallArguments) (uintptr, *kerne
 	if err != nil {
 		return 0, nil, err
 	}
-	uid := t.UserNamespace().MapFromKUID(key.KUID())
-	gid := t.UserNamespace().MapFromKGID(key.KGID())
+	uid := t.UserNamespace().MapFromKUID(key.KUID()).OrOverflow()
+	gid := t.UserNamespace().MapFromKGID(key.KGID()).OrOverflow()
 	keyDesc := fmt.Sprintf("%s;%d;%d;%08x;%s\x00", key.Type(), uid, gid, uint64(key.Permissions()), key.Description)
 	key.DecRef()
 	if bufSize > 0 {

@@ -282,6 +282,25 @@ TEST(KeysTest, GetKeyringThatDoesNotExist) {
   EXPECT_TRUE(found_non_existent_key) << "Did not find any non-existent key ID";
 }
 
+TEST(KeysTest, DescribeUserSessionWithUnmappedIds) {
+  SKIP_IF(!IsRunningOnGvisor());
+  const auto fallback =
+      ASSERT_NO_ERRNO_AND_VALUE(DescribeKey(KEY_SPEC_SESSION_KEYRING));
+  EXPECT_EQ(fallback.uid, getuid());
+  EXPECT_EQ(fallback.gid, 65534);
+
+  EXPECT_THAT(InForkedProcess([id = fallback.key_id] {
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWUSER));
+    char description[128];
+    constexpr char expected[] = "keyring;65534;65534;";
+    const auto size = syscall(SYS_keyctl, KEYCTL_DESCRIBE, id, description,
+                              sizeof(description), 0);
+    TEST_PCHECK(size > static_cast<long>(sizeof(expected)));
+    TEST_CHECK(std::memcmp(description, expected, sizeof(expected) - 1) == 0);
+    _exit(0);
+  }), IsPosixErrorOkAndHolds(0));
+}
+
 TEST(KeysTest, DescribeKeyWithNullBuffer) {
   DescribedKey session_key =
       ASSERT_NO_ERRNO_AND_VALUE(DescribeKey(KEY_SPEC_SESSION_KEYRING));
