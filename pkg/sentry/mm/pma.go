@@ -790,7 +790,7 @@ func (mm *MemoryManager) Pin(ctx context.Context, ar hostarch.AddrRange, at host
 	if wait, ok := perr.(memmap.BackingIOWait); ok {
 		mm.activeMu.Unlock()
 		var pinned []PinnedRange
-		err := memmap.RetryBackingIO(ctx, wait, func(ctx context.Context) error {
+		err := memmap.RetryBackingIO(context.WithValue(ctx, memmap.UserCopyIOKey{}, true), wait, func(ctx context.Context) error {
 			var err error
 			pinned, err = mm.Pin(ctx, original, at, ignorePermissions)
 			return err

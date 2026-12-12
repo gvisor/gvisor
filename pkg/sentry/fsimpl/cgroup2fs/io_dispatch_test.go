@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -380,6 +381,37 @@ func TestIORestoreRebasesUnpaidService(t *testing.T) {
 			if got := time.Since(start); got != tc.want {
 				t.Fatalf("operation %v admitted after %v, want %v", tc.op, got, tc.want)
 			}
+		}
+	})
+}
+
+func TestUserCopyFaultDefersReadService(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
+		group := &ioController{scheduler: &ioScheduler{}}
+		group.scheduler.setPolicy(group, 7, ioPolicy{limits: ioLimits{rbps: 1}})
+		busy, err := group.AcquireIO(ctx, 7, kernel.BackingRead)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fault := context.WithValue(&ioInterrupt{ctx}, memmap.UserCopyIOKey{}, true)
+		start := time.Now()
+		complete, err := group.AcquireIO(fault, 7, kernel.BackingRead)
+		if err != nil {
+			t.Fatalf("fault waited for a busy device: %v", err)
+		}
+		complete(fault, kernel.BackingIOStats{Reads: 1, ReadBytes: 4096})
+		busy(ctx, kernel.BackingIOStats{})
+		if time.Since(start) != 0 {
+			t.Fatal("fault paid service under the caller's lock")
+		}
+		next, err := group.AcquireIO(ctx, 7, kernel.BackingRead)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next(ctx, kernel.BackingIOStats{})
+		if got := time.Since(start); got != 4096*time.Second {
+			t.Fatalf("read after fault waited %v, want 4096s", got)
 		}
 	})
 }
