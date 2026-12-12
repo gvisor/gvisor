@@ -122,7 +122,14 @@ func (d *lazySysDir) populate(ctx context.Context) {
 // Lookup implements kernfs.Inode.Lookup.
 func (d *lazySysDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
 	d.populate(ctx)
-	return d.StaticDirectory.Lookup(ctx, name)
+	inode, err := d.StaticDirectory.Lookup(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if e, ok := inode.(*shmLimitEntry); ok {
+		return e.lookup(ctx)
+	}
+	return inode, nil
 }
 
 // Open implements kernfs.Inode.Open.
@@ -215,9 +222,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"pid_max":            fs.newInode(ctx, root, 0644, newStaticFile(fmt.Sprintf("%d\n", kernel.TasksLimit))),
 			"randomize_va_space": fs.newInode(ctx, root, 0644, newStaticFile("2\n")),
 			"sem":                fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\t%d\t%d\t%d\n", linux.SEMMSL, linux.SEMMNS, linux.SEMOPM, linux.SEMMNI))),
-			"shmall":             fs.newShmLimitFile(ctx, root, "shmall"),
-			"shmmax":             fs.newShmLimitFile(ctx, root, "shmmax"),
-			"shmmni":             fs.newShmLimitFile(ctx, root, "shmmni"),
+			"shmall":             fs.newShmLimitEntry(ctx, root, "shmall"),
+			"shmmax":             fs.newShmLimitEntry(ctx, root, "shmmax"),
+			"shmmni":             fs.newShmLimitEntry(ctx, root, "shmmni"),
 			"msgmni":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNI)),
 			"msgmax":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMAX)),
 			"msgmnb":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNB)),
@@ -349,16 +356,39 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 	panic(fmt.Sprintf("unknown /proc/sys directory %q", path))
 }
 
-func (fs *filesystem) newShmLimitFile(ctx context.Context, root *auth.Credentials, name string) kernfs.Inode {
-	f := &shmLimitFile{name: name}
-	f.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
-	return f
+func (fs *filesystem) newShmLimitEntry(ctx context.Context, root *auth.Credentials, name string) kernfs.Inode {
+	e := &shmLimitEntry{name: name}
+	e.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
+	return e
+}
+
+// +stateify savable
+type shmLimitEntry struct {
+	kernfs.DynamicBytesFile
+	name string
+}
+
+func (e *shmLimitEntry) lookup(ctx context.Context) (kernfs.Inode, error) {
+	ns := kernel.IPCNamespaceFromContext(ctx)
+	if ns == nil {
+		return nil, linuxerr.ENOENT
+	}
+	defer ns.DecRef(ctx)
+	userNS := ns.UserNamespace()
+	gid := userNS.MapToKGID(auth.RootGID)
+	if !gid.Ok() {
+		gid = auth.RootKGID
+	}
+	f := &shmLimitFile{name: e.name, ns: ns}
+	f.InitWithIDs(ctx, ipcRootKUID(userNS), gid, e.DevMajor(), e.DevMinor(), e.Ino(), nil, 0644)
+	return f, nil
 }
 
 // +stateify savable
 type shmLimitFile struct {
 	kernfs.DynamicBytesFile
 	name string
+	ns   *kernel.IPCNamespace
 }
 
 func ipcRootKUID(userNS *auth.UserNamespace) auth.KUID {
@@ -368,57 +398,33 @@ func ipcRootKUID(userNS *auth.UserNamespace) auth.KUID {
 	return auth.RootKUID
 }
 
-func (*shmLimitFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+func (f *shmLimitFile) Valid(ctx context.Context, _ *kernfs.Dentry, _ string) bool {
+	ns := kernel.IPCNamespaceFromContext(ctx)
+	if ns == nil {
+		return false
+	}
+	defer ns.DecRef(ctx)
+	return ns == f.ns
+}
+
+func (f *shmLimitFile) CheckPermissions(_ context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
 	if ats.MayExec() {
 		return linuxerr.EACCES
 	}
-	if !ats.MayWrite() {
-		return nil
-	}
-	ns := kernel.IPCNamespaceFromContext(ctx)
-	if ns == nil {
-		return linuxerr.ENOENT
-	}
-	defer ns.DecRef(ctx)
-	if creds.EffectiveKUID != ipcRootKUID(ns.UserNamespace()) {
+	if ats.MayWrite() && creds.EffectiveKUID != ipcRootKUID(f.ns.UserNamespace()) {
 		return linuxerr.EACCES
 	}
 	return nil
 }
 
-func (f *shmLimitFile) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
-	ns := kernel.IPCNamespaceFromContext(ctx)
-	if ns == nil {
-		return linux.Statx{}, linuxerr.ENOENT
-	}
-	defer ns.DecRef(ctx)
-	return f.stat(ctx, fs, opts, ns.UserNamespace())
-}
-
-func (f *shmLimitFile) stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions, userNS *auth.UserNamespace) (linux.Statx, error) {
-	stat, err := f.InodeAttrs.Stat(ctx, fs, opts)
-	if err != nil {
-		return linux.Statx{}, err
-	}
-	stat.UID = uint32(ipcRootKUID(userNS))
-	gid := userNS.MapToKGID(auth.RootGID)
-	if !gid.Ok() {
-		gid = auth.RootKGID
-	}
-	stat.GID = uint32(gid)
-	return stat, nil
-}
-
 func (f *shmLimitFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
-	ns := kernel.IPCNamespaceFromContext(ctx)
-	if ns == nil {
+	if !f.ns.TryIncRef() {
 		return nil, linuxerr.ENOENT
 	}
-	defer ns.DecRef(ctx)
-	r := ns.ShmRegistry()
+	r := f.ns.ShmRegistry()
 	fd := &shmLimitFD{
-		file: f,
-		data: shmLimitData{userNS: ns.UserNamespace(), max: math.MaxUint64},
+		ns:   f.ns,
+		data: shmLimitData{userNS: f.ns.UserNamespace(), max: math.MaxUint64},
 	}
 	switch f.name {
 	case "shmmax":
@@ -432,6 +438,7 @@ func (f *shmLimitFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernf
 		panic("unexpected shared memory control " + f.name)
 	}
 	if err := fd.InitWithImpl(fd, rp.Mount(), d, &fd.data, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
+		f.ns.DecRef(ctx)
 		return nil, err
 	}
 	return fd.VFSFileDescription(), nil
@@ -440,12 +447,12 @@ func (f *shmLimitFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernf
 // +stateify savable
 type shmLimitFD struct {
 	kernfs.DynamicBytesFD
-	file *shmLimitFile
+	ns   *kernel.IPCNamespace
 	data shmLimitData
 }
 
-func (fd *shmLimitFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
-	return fd.file.stat(ctx, fd.VFSFileDescription().Mount().Filesystem(), opts, fd.data.userNS)
+func (fd *shmLimitFD) Release(ctx context.Context) {
+	fd.ns.DecRef(ctx)
 }
 
 // +stateify savable

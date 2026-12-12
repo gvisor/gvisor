@@ -131,6 +131,12 @@ func (i *IPCNamespace) IncRef() {
 	i.inode.IncRef()
 }
 
+// TryIncRef increments the namespace's refcount and returns true, unless the
+// namespace has already been destroyed.
+func (i *IPCNamespace) TryIncRef() bool {
+	return i.inode.TryIncRef()
+}
+
 // DecRef decrements the namespace's refcount.
 func (i *IPCNamespace) DecRef(ctx context.Context) {
 	i.inode.DecRef(ctx)

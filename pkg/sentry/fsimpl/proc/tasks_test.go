@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
@@ -984,6 +985,57 @@ func TestShmLimitNumericPrefixes(t *testing.T) {
 		if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINVAL, err) {
 			t.Errorf("PWrite(%q) = (%d, %v), want (0, EINVAL)", input, n, err)
 		}
+	}
+}
+
+func TestShmLimitBindMountKeepsNamespace(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	ipcA := kernel.IPCNamespaceFromContext(s.Ctx)
+	defer ipcA.DecRef(s.Ctx)
+	ipcB := kernel.NewIPCNamespace(s.Creds.UserNamespace)
+	ipcB.SetInode(k.GetNamespaceInode(s.Ctx, ipcB).(*nsfs.Inode))
+	defer ipcB.DecRef(s.Ctx)
+	argsA := kernel.CreateProcessArgs{Credentials: s.Creds, IPCNamespace: ipcA, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	argsB := argsA
+	argsB.IPCNamespace = ipcB
+	ctxA, ctxB := argsA.NewContext(k), argsB.NewContext(k)
+
+	const pinned = "/pinned"
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, s.PathOpAtRoot(pinned), &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatalf("MknodAt(%s): %v", pinned, err)
+	}
+	if err := s.VFS.BindAt(ctxA, s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmall"), s.PathOpAtRoot(pinned), false); err != nil {
+		t.Fatalf("BindAt(%s): %v", pinned, err)
+	}
+	for _, tc := range []struct {
+		path  string
+		value string
+	}{
+		{"/proc/sys/kernel/shmall", "1"},
+		{pinned, "1000"},
+	} {
+		fd, err := s.VFS.OpenAt(ctxB, s.Creds, s.PathOpAtRoot(tc.path), &vfs.OpenOptions{Flags: linux.O_WRONLY})
+		if err != nil {
+			t.Fatalf("OpenAt(%s) in namespace B: %v", tc.path, err)
+		}
+		src := usermem.BytesIOSequence([]byte(tc.value))
+		n, err := fd.Write(ctxB, src, vfs.WriteOptions{})
+		fd.DecRef(ctxB)
+		if n != src.NumBytes() || err != nil {
+			t.Fatalf("Write(%s, %q) in namespace B: got (%d, %v), want (%d, nil)", tc.path, tc.value, n, err, src.NumBytes())
+		}
+	}
+	if got := ipcA.ShmRegistry().IPCInfo().ShmAll; got != 1000 {
+		t.Fatalf("namespace A shmall = %d, want 1000", got)
+	}
+	if got := ipcB.ShmRegistry().IPCInfo().ShmAll; got != 1 {
+		t.Fatalf("namespace B shmall = %d, want 1", got)
+	}
+	if _, err := ipcB.ShmRegistry().FindOrCreate(ctxB, 1, 0, uint64(2*hostarch.PageSize), 0600, true, true, false); !linuxerr.Equals(linuxerr.ENOSPC, err) {
+		t.Errorf("allocating 2 pages in namespace B: got %v, want ENOSPC", err)
 	}
 }
 
