@@ -211,7 +211,8 @@ func (s *subprocess) retainFailedSysmsgWorker(t *thread, stackRange memmap.FileR
 // destroyIdle destroys an unpublished or unreferenced stub. It must not be
 // called on the source.
 // After the foreground deadline, the same worker still owns cleanup.
-func (s *subprocess) destroyIdle() {
+// The returned channel closes after all retirement cleanup completes.
+func (s *subprocess) destroyIdle() <-chan struct{} {
 	if s == globalPool.source {
 		panic("systrap: destroyIdle called on the source stub")
 	}
@@ -228,6 +229,7 @@ func (s *subprocess) destroyIdle() {
 	case <-timer.C:
 		s.syscallThread.thread.Warningf("stub cleanup is still waiting for its participants")
 	}
+	return done
 }
 
 func (s *subprocess) destroyStub() {

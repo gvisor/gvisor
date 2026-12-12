@@ -273,6 +273,17 @@ func (s *subprocess) initSyscallThread(ptraceThread *thread, seccompNotify bool)
 	return s.syscallThread.detach()
 }
 
+func (s *subprocess) runPtraceRequests() {
+	for req := range s.requests {
+		if stop, ok := req.(requestStop); ok {
+			close(stop.done)
+			return
+		}
+		s.handlePtraceSyscallRequest(req)
+	}
+	panic("unreachable")
+}
+
 // handlePtraceSyscallRequest executes system calls that can't be run via
 // syscallThread without using ptrace. Look at the description of syscallThread
 // to get more details about its limitations.
@@ -439,16 +450,7 @@ func newUnpublishedSubprocess(ctx context.Context, create func() (*thread, error
 		return nil, err
 	}
 	sp.sysmsgInitRegs = ptraceThread.initRegs
-	go func() { // S/R-SAFE: Platform-related.
-		for req := range requests {
-			if stop, ok := req.(requestStop); ok {
-				close(stop.done)
-				return
-			}
-			sp.handlePtraceSyscallRequest(req)
-		}
-		panic("unreachable")
-	}()
+	go sp.runPtraceRequests() // S/R-SAFE: Platform-related.
 	watchDone := make(chan struct{})
 	stopWatch := context.AfterFunc(ctx, func() { // S/R-SAFE: Platform-related.
 		sp.dead.Store(true)
