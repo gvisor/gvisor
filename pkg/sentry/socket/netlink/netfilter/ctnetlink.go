@@ -419,7 +419,7 @@ func parseConntrackFilter(cmd, family uint8, v nlmsg.AttrsView) (conntrackFilter
 func (f conntrackFilter) matches(e stack.ConntrackEntry) bool {
 	return (f.family == linux.AF_UNSPEC || f.family == familyOf(e.Original.NetProto)) &&
 		f.orig.matches(e.Original) && f.reply.matches(e.Reply) &&
-		(!f.hasMark || f.mark&f.markMask == e.Mark&f.markMask) &&
+		(!f.hasMark || e.Mark&f.markMask == f.mark) &&
 		(!f.hasID || f.id == e.ID)
 }
 
