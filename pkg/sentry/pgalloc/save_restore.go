@@ -119,6 +119,14 @@ func (f *MemoryFile) exportMetadataProto() *pgallocpb.MemoryFileMetadataProto {
 	return pb
 }
 
+func memAcctInfoFromProto(s *pgallocpb.MemAcctRangeProto) memAcctInfo {
+	return memAcctInfo{
+		kind:           usage.MemoryKind(s.Kind),
+		memCgID:        s.MemCgId,
+		knownCommitted: s.KnownCommitted,
+	}
+}
+
 func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) {
 	f.subreleased = make(map[uint64]uint64, len(pb.Subreleased))
 	for k, v := range pb.Subreleased {
@@ -134,11 +142,7 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 
 	f.memAcct.RemoveAll()
 	for _, s := range pb.MemAcct {
-		f.memAcct.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, memAcctInfo{
-			kind:           usage.MemoryKind(s.Kind),
-			memCgID:        s.MemCgId,
-			knownCommitted: s.KnownCommitted,
-		})
+		f.memAcct.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, memAcctInfoFromProto(s))
 	}
 	f.unfreeSmall.RemoveAll()
 	for _, s := range pb.UnfreeSmall {
@@ -1210,11 +1214,18 @@ func SkipInlineMemoryFile(r io.Reader) error {
 	}
 
 	wr := wire.Reader{Reader: r}
-	for _, seg := range pb.MemAcct {
+	var amount uint64
+	for i, seg := range pb.MemAcct {
 		if !seg.KnownCommitted {
 			continue
 		}
-		amount := seg.End - seg.Start
+		amount += seg.End - seg.Start
+		if i+1 < len(pb.MemAcct) {
+			next := pb.MemAcct[i+1]
+			if seg.End == next.Start && memAcctInfoFromProto(seg) == memAcctInfoFromProto(next) {
+				continue
+			}
+		}
 		hdr, err := state.ReadHeaderMode(&wr)
 		if err != nil {
 			return fmt.Errorf("failed to read header: %w", err)
@@ -1228,6 +1239,7 @@ func SkipInlineMemoryFile(r io.Reader) error {
 		if _, err := io.CopyN(io.Discard, r, int64(amount)); err != nil {
 			return fmt.Errorf("failed to read pages: %w", err)
 		}
+		amount = 0
 	}
 	return nil
 }
