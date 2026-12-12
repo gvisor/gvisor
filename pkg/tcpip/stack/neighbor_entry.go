@@ -215,13 +215,18 @@ func (e *neighborEntry) notifyCompletionLocked(err tcpip.Error) {
 	e.mu.onResolve = nil
 	e.mu.done = nil
 	e.mu.notifications = append(e.mu.notifications, func() {
+		if err == nil {
+			e.cache.nic.linkResQueue.dequeue(ch, res.LinkAddress, nil)
+		}
 		for _, callback := range callbacks {
 			callback(res)
 		}
 		close(ch)
-		e.cache.nic.stack.clock.AfterFunc(0, func() {
-			e.cache.nic.linkResQueue.dequeue(ch, res.LinkAddress, err)
-		})
+		if err != nil {
+			e.cache.nic.stack.clock.AfterFunc(0, func() {
+				e.cache.nic.linkResQueue.dequeue(ch, res.LinkAddress, err)
+			})
+		}
 	})
 }
 
