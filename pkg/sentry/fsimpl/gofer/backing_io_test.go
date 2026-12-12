@@ -157,6 +157,36 @@ func TestDirectReadStagesDirtyWritebackBeforeDestinationFault(t *testing.T) {
 	}
 }
 
+func TestInterruptedAppendKeepsPosition(t *testing.T) {
+	for _, opts := range []string{"", moptDisableFileHandleSharing} {
+		t.Run(opts, func(t *testing.T) {
+			ctx, creds, _, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+				Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+				Mode: linux.S_IFREG | 0666, Ino: 50, DevMinor: 1, Size: 23,
+			}, opts)
+			pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+			fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_APPEND})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer fd.DecRef(ctx)
+			if off, err := fd.Seek(ctx, 0, linux.SEEK_SET); off != 0 || err != nil {
+				t.Fatalf("seek to start = (%d, %v)", off, err)
+			}
+			probe := &admissionProbe{acquire: func(uint32, kernel.BackingIOOperation) error {
+				return linuxerr.EINTR
+			}}
+			ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: probe})
+			if n, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("x")), vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EINTR, err) {
+				t.Fatalf("interrupted append = (%d, %v), want (0, EINTR)", n, err)
+			}
+			if off, err := fd.Seek(ctx, 0, linux.SEEK_CUR); off != 0 || err != nil {
+				t.Fatalf("position after interrupted append = (%d, %v), want (0, nil)", off, err)
+			}
+		})
+	}
+}
+
 func TestGoferBackingAdmission(t *testing.T) {
 	for _, opts := range []string{"", moptDisableFileHandleSharing} {
 		t.Run(opts, func(t *testing.T) {
