@@ -648,19 +648,7 @@ func (d DirectIO) String() string {
 
 // Restore sends the restore call for a container in the sandbox.
 func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, imagePath string, directIO DirectIO, background bool, networkArgs *sentryapi.CreateLinksAndRoutesArgs) error {
-	waitRegisteredMetrics := s.fetchRegisteredMetrics()
-	if err := hostsettings.Handle(conf); err != nil {
-		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
-	}
-
 	log.Debugf("Restore sandbox %q from path %q", s.ID, imagePath)
-
-	s.Creating = false
-	// TODO(fvoznika): Once `runsc create --for-restore` exists, this should
-	// become a no-op and no longer be needed:
-	if err := s.switchCPULimit(cpuPhaseCreation, cpuPhaseLifecycle); err != nil {
-		log.Warningf("PERF: [Lifecycle CPU] Restore will run under the creation CPU limit: %v. This affects gVisor restore speed.", err)
-	}
 
 	if !s.FSRestore && HasFSCheckpointManifest(imagePath) {
 		return fmt.Errorf("cannot restore split filesystem checkpoint: sandbox was created without filesystem restore support")
@@ -682,6 +670,28 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 		return err
 	}
 
+	conn, err := s.sandboxConnect()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if err := conn.Call(sentryapi.ContMgrCheckRestore, &opt, nil); err != nil {
+		return fmt.Errorf("checking restore compatibility: %w", err)
+	}
+
+	waitRegisteredMetrics := s.fetchRegisteredMetrics()
+	if err := hostsettings.Handle(conf); err != nil {
+		return fmt.Errorf("host settings: %w (use --host-settings=ignore to bypass)", err)
+	}
+
+	s.Creating = false
+	// TODO(fvoznika): Once `runsc create --for-restore` exists, this should
+	// become a no-op and no longer be needed:
+	if err := s.switchCPULimit(cpuPhaseCreation, cpuPhaseLifecycle); err != nil {
+		log.Warningf("PERF: [Lifecycle CPU] Restore will run under the creation CPU limit: %v. This affects gVisor restore speed.", err)
+	}
+
 	// If the platform needs a device FD we must pass it in.
 	if deviceFile, err := deviceFileForPlatform(conf.Platform, conf.PlatformDeviceFor(conf.Platform)); err != nil {
 		return err
@@ -690,12 +700,6 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 		opt.HaveDeviceFile = true
 		opt.FilePayload.Files = append(opt.FilePayload.Files, deviceFile.ReleaseToFile("device file"))
 	}
-
-	conn, err := s.sandboxConnect()
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
 
 	if networkArgs == nil {
 		var disableIPv6 bool

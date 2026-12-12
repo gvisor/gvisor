@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path"
 	"strconv"
 	"strings"
@@ -44,6 +45,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateipc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -360,6 +362,38 @@ func (cm *containerManager) PortForward(opts *sentryapi.PortForwardOpts, _ *stru
 	return nil
 }
 
+func (cm *containerManager) CheckRestore(o *sentryapi.RestoreOpts, _ *struct{}) error {
+	cm.l.mu.Lock()
+	defer cm.l.mu.Unlock()
+	if cm.l.state != created {
+		return fmt.Errorf("cannot restore a container in state=%s", cm.l.state)
+	}
+	if len(o.Files) == 0 {
+		return fmt.Errorf("at least one file must be passed to CheckRestore")
+	}
+	var source io.Reader
+	if o.UseCheckpointGofer {
+		afc, err := newCheckpointGoferClient(o)
+		if err != nil {
+			return err
+		}
+		defer afc.DecRefWithoutShutdown()
+		r, err := openGoferStateFile(afc, 64<<10)
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		source = r
+	} else {
+		source = io.NewSectionReader(o.Files[0], 0, math.MaxInt64)
+	}
+	metadata, err := statefile.Metadata(source, nil)
+	if err != nil {
+		return fmt.Errorf("reading checkpoint metadata: %w", err)
+	}
+	return state.CheckRestoreMetadata(metadata)
+}
+
 // Restore loads a container from a statefile.
 // The container's current kernel is destroyed, a restore environment is
 // created, and the kernel is recreated with the restore state file. The
@@ -376,13 +410,6 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	if cm.l.state != created {
 		return fmt.Errorf("cannot restore a container in state=%s", cm.l.state)
 	}
-	defer func() {
-		if retErr != nil {
-			cu.Clean() // Release `cm.l.mu` as onRestoreFailed will acquire it.
-			cm.onRestoreFailed(fmt.Errorf("Restore failed: %w", retErr))
-		}
-	}()
-	cm.l.lifecycleCPUs.holdForRestore()
 
 	// If filesystem restore files were donated to the loader during sandbox
 	// creation, we must perform a split filesystem restore. Restoring a split
@@ -421,18 +448,27 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	}()
 	timer.Reached("got restore readers")
 
-	cm.restorer = &restorer{
-		cm:         cm,
-		background: o.Background,
-		timer:      timer,
-	}
-
-	cm.restorer.stateFile, cm.restorer.metadata, err = state.NewStatefileReader(stateFile, nil)
+	reader, metadata, err := state.NewStatefileReader(stateFile, nil)
 	stateFile = nil
 	if err != nil {
 		return fmt.Errorf("creating statefile reader: %w", err)
 	}
 	timer.Reached("created statefile reader")
+
+	defer func() {
+		if retErr != nil {
+			cu.Clean()
+			cm.onRestoreFailed(fmt.Errorf("Restore failed: %w", retErr))
+		}
+	}()
+	cm.l.lifecycleCPUs.holdForRestore()
+	cm.restorer = &restorer{
+		cm:         cm,
+		background: o.Background,
+		timer:      timer,
+		stateFile:  reader,
+		metadata:   metadata,
+	}
 
 	// Create the main MemoryFile.
 	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
@@ -552,29 +588,36 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 		nil
 }
 
-func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
+func newCheckpointGoferClient(o *sentryapi.RestoreOpts) (*stateipc.AsyncFileClient, error) {
 	clientFD, err := unix.Dup(int(o.Files[0].Fd()))
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to dup checkpoint gofer client FD: %w", err)
+		return nil, fmt.Errorf("failed to dup checkpoint gofer client FD: %w", err)
 	}
 	clientSock, err := unet.NewSocket(clientFD)
 	if err != nil {
 		unix.Close(clientFD)
-		return nil, nil, nil, fmt.Errorf("failed to create unet.Socket for checkpoint gofer client FD: %w", err)
+		return nil, fmt.Errorf("failed to create unet.Socket for checkpoint gofer client FD: %w", err)
 	}
-	afc, err := stateipc.NewAsyncFileClient(urpc.NewClient(clientSock) /* transfers ownership */)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to create stateipc client: %w", err)
-	}
-	defer afc.DecRef()
+	return stateipc.NewAsyncFileClient(urpc.NewClient(clientSock))
+}
 
+func openGoferStateFile(afc *stateipc.AsyncFileClient, bufferSize int) (io.ReadCloser, error) {
 	stateFileAsync, err := afc.OpenRead(checkpointfiles.StateFileName)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to open state file: %w", err)
+		return nil, fmt.Errorf("failed to open state file: %w", err)
 	}
-	stateFile, err := stateio.NewBufReader(stateFileAsync /* transfers ownership */, 8<<20 /* size = 8 MiB */)
+	return stateio.NewBufReader(stateFileAsync, bufferSize)
+}
+
+func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
+	afc, err := newCheckpointGoferClient(o)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to buffer state file: %w", err)
+		return nil, nil, nil, err
+	}
+	defer afc.DecRef()
+	stateFile, err := openGoferStateFile(afc, 8<<20)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	pagesMetadataAsync, err := afc.OpenRead(checkpointfiles.PagesMetadataFileName)

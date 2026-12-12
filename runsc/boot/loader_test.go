@@ -48,6 +48,7 @@ import (
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
 	"gvisor.dev/gvisor/pkg/unet"
@@ -294,6 +295,45 @@ func TestStartSignal(t *testing.T) {
 		// OK.
 	case <-time.After(50 * time.Millisecond):
 		t.Errorf("WaitForStartSignal did not complete but it should have")
+	}
+}
+
+func TestRestoreRejectsIncompatiblePageSize(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	path := filepath.Join(t.TempDir(), "checkpoint.img")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata := statefile.CompressionLevelNone.ToMetadata()
+	metadata["guest_page_size"] = "8192"
+	w, err := statefile.NewWriter(f, nil, metadata)
+	if err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts := &sentryapi.RestoreOpts{FilePayload: urpc.FilePayload{Files: []*os.File{f}}}
+		err = l.ctrl.manager.Restore(opts, nil)
+		opts.Close()
+		if err == nil || !strings.Contains(err.Error(), "page size") {
+			t.Fatalf("Restore = %v, want page size error", err)
+		}
+		if got := l.containerRuntimeState("foo"); got != sentryapi.RuntimeStateCreating {
+			t.Fatalf("container state = %v, want creating", got)
+		}
 	}
 }
 
