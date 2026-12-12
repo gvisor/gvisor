@@ -371,6 +371,37 @@ TEST_F(ShmRmidForcedTest, ValidatesValueAndFilePosition) {
   EXPECT_THAT(pread(fd.get(), &byte, 1, 1), SyscallSucceedsWithValue(0));
 }
 
+TEST_F(ShmRmidForcedTest, SpliceRejectsAppendWithoutConsumingInput) {
+  ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  ASSERT_THAT(write(wfd.get(), "1\n", 2), SyscallSucceedsWithValue(2));
+
+  const FileDescriptor append =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY | O_APPEND));
+  EXPECT_THAT(splice(rfd.get(), nullptr, append.get(), nullptr, 2, 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(lseek(append.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(kShmRmidForced, O_WRONLY));
+  ASSERT_THAT(fcntl(fd.get(), F_SETFL, O_APPEND), SyscallSucceeds());
+  loff_t offset = 0;
+  EXPECT_THAT(splice(rfd.get(), nullptr, fd.get(), &offset, 2, 0),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_EQ(offset, 0);
+  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("0\n"));
+
+  ASSERT_THAT(fcntl(fd.get(), F_SETFL, 0), SyscallSucceeds());
+  ASSERT_THAT(splice(rfd.get(), nullptr, fd.get(), &offset, 2, 0),
+              SyscallSucceedsWithValue(2));
+  EXPECT_EQ(offset, 2);
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(GetContents(kShmRmidForced), IsPosixErrorOkAndHolds("1\n"));
+}
+
 TEST_F(ShmRmidForcedTest, SpliceFromPipeUsesSysctlWriteHandler) {
   ASSERT_NO_ERRNO(SetContents(kShmRmidForced, "0\n"));
   const FileDescriptor fd =

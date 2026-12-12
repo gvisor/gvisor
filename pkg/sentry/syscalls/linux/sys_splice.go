@@ -120,6 +120,10 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		}
 	}
 
+	if inIsPipe && !outIsPipe && outFile.StatusFlags()&linux.O_APPEND != 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+
 	// Move data.
 	var (
 		n   int64
