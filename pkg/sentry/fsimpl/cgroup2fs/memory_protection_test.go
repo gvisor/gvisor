@@ -38,6 +38,7 @@ func newMemoryGroup(parent *memory, id uint32) *memory {
 	}
 	m := c.newController(kernel.Cgroup2Memory).(*memory)
 	c.ctrls[kernel.Cgroup2Memory] = m
+	c.closestCtrls.Store(c.ctrls.fork())
 	return m
 }
 

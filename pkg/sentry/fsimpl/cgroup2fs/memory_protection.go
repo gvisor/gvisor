@@ -91,7 +91,7 @@ type memoryReclaim struct {
 
 func (root *cgroup) reclaimMemory(r *pgalloc.Reclaim) {
 	var target *memory
-	if r.Reason == pgalloc.ReclaimHigh {
+	if r.Reason == pgalloc.ReclaimHigh || r.Reason == pgalloc.ReclaimMax {
 		e := &root.fs.memoryEnforcer
 		e.mu.Lock()
 		target = e.limited[r.Target]
@@ -110,11 +110,14 @@ func (root *cgroup) reclaimMemory(r *pgalloc.Reclaim) {
 		for id := range groups {
 			used += r.Charged[id]
 		}
-		high := uint64(target.highBytes.Load())
-		if !target.isActive() || used <= high {
+		limit := uint64(target.highBytes.Load())
+		if r.Reason == pgalloc.ReclaimMax {
+			limit = uint64(target.maxBytes.Load())
+		}
+		if !target.isActive() || used <= limit {
 			return
 		}
-		budget.remaining = used - high
+		budget.remaining = used - limit
 	}
 	r.Evict(budget.allow, budget.debit)
 	if budget.lowSkipped && (budget.remaining != 0 || (r.Reason == pgalloc.ReclaimPressure && budget.reclaimed == 0)) {
@@ -122,7 +125,7 @@ func (root *cgroup) reclaimMemory(r *pgalloc.Reclaim) {
 		r.Evict(budget.allow, budget.debit)
 	}
 	ctx := root.fs.kernel.SupervisorContext()
-	if target != nil && budget.reclaimed != 0 {
+	if r.Reason == pgalloc.ReclaimHigh && budget.reclaimed != 0 {
 		target.recordMemoryEvent(ctx, memoryHitHigh)
 	}
 	for _, p := range budget.groups {
