@@ -169,7 +169,9 @@ func (s *Stack) SourceAddressValid(nicID tcpip.NICID, src, dst netip.Addr, flow 
 	}
 	rpMode := ReversePathStrict
 	if mode == 2 {
-		rpMode = ReversePathLoose
+		if addr, err := nic.PrimaryAddress(header.IPv4ProtocolNumber); err == nil && addr.Addr().IsValid() {
+			rpMode = ReversePathLoose
+		}
 	}
 	return s.ReversePathValid(nicID, src, dst, flow, header.IPv4ProtocolNumber, rpMode, false /* acceptLocal */)
 }
