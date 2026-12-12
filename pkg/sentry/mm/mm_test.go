@@ -182,7 +182,13 @@ func TestSysVShmCommitment(t *testing.T) {
 	}
 
 	mm.policy.OvercommitMemory.Store(1)
-	if s, err := r.FindOrCreate(ctx, 1, 0, 1<<63, 0600, true, false, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+	if s, err := r.FindOrCreate(ctx, 1, 0, 1<<63, 0600, true, false, false); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		if s != nil {
+			s.DecRef(ctx)
+		}
+		t.Fatalf("shmget with negative backing file size: got %v, want EINVAL", err)
+	}
+	if s, err := r.FindOrCreate(ctx, 1, 0, (1<<63)-pageSize, 0600, true, false, false); !linuxerr.Equals(linuxerr.ENOMEM, err) {
 		if s != nil {
 			s.DecRef(ctx)
 		}
