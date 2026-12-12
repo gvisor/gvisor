@@ -355,6 +355,8 @@ func (*ErrMessageTooLong) IgnoreStats() bool {
 }
 func (*ErrMessageTooLong) String() string { return "message too long" }
 
+// ErrNetworkDown indicates that the network interface is down.
+//
 // +stateify savable
 type ErrNetworkDown struct{}
 
