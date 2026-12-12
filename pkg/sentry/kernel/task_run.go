@@ -300,6 +300,13 @@ func (app *runApp) execute(t *Task) taskRunState {
 		// thread that received it.
 		sig := linux.Signal(info.Signo)
 
+		// fault describes the user memory fault that caused this signal,
+		// if any. It is bound to the exact signal being queued below, so
+		// only that signal's frame reports it: an intervening signal
+		// dequeued first carries no fault, and an already-pending signal
+		// cannot inherit this fault.
+		fault := arch.FaultInfo{}
+
 		// Was it a fault that we should handle internally? If so, this wasn't
 		// an application-generated signal and we should continue execution
 		// normally.
@@ -308,7 +315,7 @@ func (app *runApp) execute(t *Task) taskRunState {
 
 			region := trace.StartRegion(t.traceContext, faultRegion)
 			addr := hostarch.Addr(info.Addr())
-			err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
+			permissionFault, err := t.MemoryManager().HandleUserFault(t, addr, at, hostarch.Addr(t.Arch().Stack()))
 			region.End()
 			if err == nil {
 				// The fault was handled appropriately.
@@ -357,6 +364,9 @@ func (app *runApp) execute(t *Task) taskRunState {
 			t.Debugf("Unhandled user fault: addr=%x ip=%x access=%v sig=%v err=%v", addr, t.Arch().IP(), at, sig, err)
 			t.DebugDumpState()
 
+			// Classify the fault for the signal frame: a present mapping that denies the access is a permission fault, while an unmapped or PROT_NONE address is a translation fault, as on Linux's do_user_addr_fault(), even though si_code is SEGV_ACCERR.
+			fault = arch.FaultInfo{Access: at, PermissionFault: sig == linux.SIGSEGV && permissionFault}
+
 			// Continue to signal handling.
 			//
 			// Convert a BusError error to a SIGBUS from a SIGSEGV. All
@@ -374,7 +384,11 @@ func (app *runApp) execute(t *Task) taskRunState {
 			// blocked) like Linux does. Conveniently, this is even the correct
 			// behavior for SIGTRAP from single-stepping.
 			t.forceSignal(linux.Signal(sig), false /* unconditional */)
-			t.SendSignal(info)
+			if fault.Access.Any() {
+				t.sendFaultSignal(info, fault)
+			} else {
+				t.SendSignal(info)
+			}
 
 		case platform.SignalInterrupt:
 			// Assume that a call to platform.Context.Interrupt() misfired.
