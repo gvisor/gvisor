@@ -195,8 +195,8 @@ func (f conntrackFilter) flushTable(scan stack.ConntrackScan) {
 	for more := true; more; {
 		entries, more = scan(entries[:0])
 		for _, e := range entries {
-			if f.matches(e) {
-				e.Delete()
+			if f.matchesTuples(e) {
+				e.DeleteIfMark(f.mark, f.markMask)
 			}
 		}
 	}
@@ -604,10 +604,13 @@ func (a *conntrackAttrs) parseFilter(cmd uint8, gen linux.NetFilterGenMsg) (conn
 	return f, nil
 }
 
-func (f conntrackFilter) matches(e stack.ConntrackEntry) bool {
+func (f conntrackFilter) matchesTuples(e stack.ConntrackEntry) bool {
 	return (f.family == linux.AF_UNSPEC || f.family == familyOf(e.Original.NetProto)) &&
-		f.orig.matches(e.Original) && f.reply.matches(e.Reply) &&
-		(!f.hasMark || e.Mark&f.markMask == f.mark) &&
+		f.orig.matches(e.Original) && f.reply.matches(e.Reply)
+}
+
+func (f conntrackFilter) matches(e stack.ConntrackEntry) bool {
+	return f.matchesTuples(e) && (!f.hasMark || e.Mark&f.markMask == f.mark) &&
 		(!f.hasID || f.id == e.ID)
 }
 
