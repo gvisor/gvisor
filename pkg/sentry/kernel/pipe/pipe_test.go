@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
@@ -52,6 +53,17 @@ func runTest(t *testing.T, sizeBytes int64, tester func(ctx context.Context, r, 
 	tester(ctx, r, w)
 }
 
+type interruptOnBlockContext struct {
+	context.Context
+	blocked bool
+}
+
+// Block records an unexpected wait and interrupts it.
+func (c *interruptOnBlockContext) Block(<-chan struct{}) error {
+	c.blocked = true
+	return linuxerr.ErrInterrupted
+}
+
 func TestLastReaderCloseWakesWriterRegisteringOnFullPipe(t *testing.T) {
 	ctx, r, w := newTestPipe(t, MinimumPipeSize)
 	defer w.DecRef(ctx)
@@ -60,13 +72,26 @@ func TestLastReaderCloseWakesWriterRegisteringOnFullPipe(t *testing.T) {
 		t.Fatalf("Write = (%d, %v), want (1, nil)", n, err)
 	}
 
-	p := w.Impl().(*VFSPipeFD).Pipe()
 	e, ch := waiter.NewChannelEntry(waiter.WritableEvents)
-	p.queue.EventRegister(&e)
-	defer p.queue.EventUnregister(&e)
-	p.mu.Lock()
+	if err := w.EventRegister(&e); err != nil {
+		r.DecRef(ctx)
+		t.Fatal(err)
+	}
+	defer w.EventUnregister(&e)
+
+	writer := w.Impl().(*VFSPipeFD)
+	waitCtx := &interruptOnBlockContext{Context: ctx}
+	writer.pipe.mu.Lock()
+	before := writer.waitWritableLocked(waitCtx, linux.SPLICE_F_NONBLOCK)
 	r.DecRef(ctx)
-	p.mu.Unlock()
+	after := writer.pipe.waitForSpaceLocked(waitCtx)
+	writer.pipe.mu.Unlock()
+	if before != linuxerr.ErrWouldBlock {
+		t.Errorf("full pipe with reader: got %v, want ErrWouldBlock", before)
+	}
+	if !linuxerr.Equals(linuxerr.EPIPE, after) || waitCtx.blocked {
+		t.Errorf("wait after close = %v, blocked = %t, want EPIPE without blocking", after, waitCtx.blocked)
+	}
 	select {
 	case <-ch:
 	default:
