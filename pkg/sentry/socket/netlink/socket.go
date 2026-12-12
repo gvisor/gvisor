@@ -970,6 +970,11 @@ func DumpErrorMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet, err 
 	ms.ContainsError = true
 }
 
+func dumpRequestError(req *nlmsg.Message, ms *nlmsg.MessageSet, err *syserr.Error) {
+	DumpErrorMessage(req.Header(), ms, err)
+	ms.Messages[len(ms.Messages)-1].Put(primitive.AsByteSlice(req.Buffer()[linux.NetlinkMessageHeaderSize:]))
+}
+
 // DumpAckMessage adds an ack message to the message set.
 func DumpAckMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet) {
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
@@ -1002,7 +1007,7 @@ func (s *Socket) ProcessMessages(ctx context.Context, buf []byte) *syserr.Error 
 		ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
 		processErr := s.protocol.ProcessMessage(ctx, s, msg, ms)
 		if processErr != nil {
-			DumpErrorMessage(hdr, ms, processErr)
+			dumpRequestError(msg, ms, processErr)
 		} else if ms.DumpStarted {
 			continue
 		} else if hdr.Flags&linux.NLM_F_ACK == linux.NLM_F_ACK && !ms.Multi && !ms.ContainsError {
@@ -1020,7 +1025,7 @@ func (s *Socket) ProcessMessages(ctx context.Context, buf []byte) *syserr.Error 
 			if processErr == nil {
 				processErr = err
 			}
-			DumpErrorMessage(hdr, ms, processErr)
+			dumpRequestError(msg, ms, processErr)
 			if err := s.SendResponse(ctx, ms); err != nil {
 				return err
 			}

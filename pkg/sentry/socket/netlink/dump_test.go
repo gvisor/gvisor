@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
+	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/syserr"
@@ -62,6 +63,14 @@ func dumpTestSocket(t *testing.T) *Socket {
 	s := &Socket{ep: ep, connection: sender}
 	t.Cleanup(s.cancelDump)
 	return s
+}
+
+func NewDumpTestSocket(t *testing.T, protocol Protocol, stack inet.Stack) (*Socket, int64) {
+	t.Helper()
+	s := dumpTestSocket(t)
+	s.protocol = protocol
+	s.netns = inet.NewRootNamespace(stack, nil, nil)
+	return s, s.connection.SendMaxQueueSize()
 }
 
 func receiveDumpMessage(t *testing.T, s *Socket, peek bool, header linux.NetlinkMessageHeader, want int32) {
@@ -142,12 +151,26 @@ func TestDumpRestoreTerminatesInterruptedSequence(t *testing.T) {
 	}
 }
 
+type resumableReplyProtocol struct {
+	eagerReplyProtocol
+	dump *numberedDump
+}
+
+func (p resumableReplyProtocol) ProcessMessage(ctx context.Context, s *Socket, _ *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
+	return s.StartDump(ctx, ms, p.dump)
+}
+
 func TestDumpContinuationReportsErrorInTerminator(t *testing.T) {
 	s := dumpTestSocket(t)
 	ctx := context.Background()
 	d := &numberedDump{next: 1, end: 4, failAt: 2}
-	if err := s.StartDump(ctx, nlmsg.NewMessageSet(11, 21), d); err != nil {
-		t.Fatalf("start dump: %v", err)
+	s.protocol = resumableReplyProtocol{dump: d}
+	s.mu.Lock()
+	s.portID = 11
+	s.mu.Unlock()
+	req := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_REQUEST | linux.NLM_F_DUMP | linux.NLM_F_ACK, Seq: 21})
+	if err := s.ProcessMessages(ctx, req.Finalize()); err != nil {
+		t.Fatalf("process dump request: %v", err)
 	}
 	want := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: 21, PortID: 11}
 	receiveDumpMessage(t, s, false, want, 1)
@@ -156,5 +179,8 @@ func TestDumpContinuationReportsErrorInTerminator(t *testing.T) {
 	receiveDumpMessage(t, s, false, want, -int32(syserr.ErrInvalidArgument.ToLinux()))
 	if d.closed != 1 {
 		t.Errorf("failed dump cursor closed %d times, want 1", d.closed)
+	}
+	if n := s.connection.SendQueuedSize(); n != 0 {
+		t.Errorf("receive queue has %d extra bytes after failed dump", n)
 	}
 }

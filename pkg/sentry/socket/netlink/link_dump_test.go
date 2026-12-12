@@ -1,0 +1,125 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package netlink_test
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/marshal/primitive"
+	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netlink"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/route"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
+)
+
+func linkDumpRequest(seq uint32) []byte {
+	m := nlmsg.NewMessage(linux.NetlinkMessageHeader{
+		Type:  linux.RTM_GETLINK,
+		Flags: linux.NLM_F_REQUEST | linux.NLM_F_DUMP | linux.NLM_F_ACK,
+		Seq:   seq,
+	})
+	m.Put(&linux.InterfaceInfoMessage{Family: linux.AF_UNSPEC, Index: 7})
+	return m.Finalize()
+}
+
+func TestLinkDumpLargerThanReceiveQueue(t *testing.T) {
+	ctx := context.Background()
+	stack := inet.NewTestStack()
+	s, capacity := netlink.NewDumpTestSocket(t, &route.Protocol{}, stack)
+	const seq = 41
+	links := int32(capacity/200) + 1
+	for i := int32(1); i <= links; i++ {
+		stack.InterfacesMap[i] = inet.Interface{Stats: &inet.LinkStats{0: uint64(i)}}
+	}
+	if err := s.ProcessMessages(ctx, linkDumpRequest(seq)); err != nil {
+		t.Fatalf("RTM_GETLINK: %v", err)
+	}
+	var buf [8192]byte
+	var received int32
+	for {
+		n, err := s.Read(ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+		if err != nil || n == 0 {
+			t.Fatalf("read after %d links = (%d, %v)", received, n, err)
+		}
+		for data := buf[:n]; len(data) > 0; {
+			m, rest, ok := nlmsg.ParseMessage(data)
+			if !ok || m.Header().Seq != seq || m.Header().Flags != linux.NLM_F_MULTI {
+				t.Fatalf("invalid multipart message after %d links: %x", received, data)
+			}
+			data = rest
+			if m.Header().Type == linux.NLMSG_DONE {
+				var status primitive.Int32
+				if _, ok := m.GetData(&status); !ok || status != 0 || received != links || len(rest) != 0 || s.Readiness(waiter.ReadableEvents) != 0 {
+					t.Fatalf("terminal after %d/%d links, status %d, valid %t, trailing bytes %d", received, links, status, ok, len(rest))
+				}
+				return
+			}
+			var info linux.InterfaceInfoMessage
+			attrs, ok := m.GetData(&info)
+			if !ok || m.Header().Type != linux.RTM_NEWLINK || info.Index != received+1 {
+				t.Fatalf("got type %d index %d, want RTM_NEWLINK index %d", m.Header().Type, info.Index, received+1)
+			}
+			values, ok := attrs.Parse()
+			stats := values[linux.IFLA_STATS64]
+			if !ok || len(stats) != 200 || binary.NativeEndian.Uint64(stats) != uint64(info.Index) {
+				t.Fatalf("link %d: invalid statistics %x", info.Index, stats)
+			}
+			received++
+		}
+	}
+}
+
+func TestLinkDumpBusyIncludesRequestBeforeSplitDone(t *testing.T) {
+	ctx := context.Background()
+	stack := inet.NewTestStack()
+	stack.InterfacesMap[1] = inet.Interface{Name: "lo", Stats: &inet.LinkStats{}}
+	s, _ := netlink.NewDumpTestSocket(t, &route.Protocol{}, stack)
+	second := linkDumpRequest(42)
+	if err := s.ProcessMessages(ctx, append(linkDumpRequest(41), second...)); err != nil {
+		t.Fatalf("RTM_GETLINK: %v", err)
+	}
+	for _, want := range []struct {
+		typ uint16
+		seq uint32
+	}{{linux.RTM_NEWLINK, 41}, {linux.NLMSG_ERROR, 42}, {linux.NLMSG_DONE, 41}} {
+		var buf [1024]byte
+		n, err := s.Read(ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+		if err != nil {
+			t.Fatalf("read type %d: %v", want.typ, err)
+		}
+		m, rest, ok := nlmsg.ParseMessage(buf[:n])
+		if !ok || len(rest) != 0 || m.Header().Type != want.typ || m.Header().Seq != want.seq {
+			t.Fatalf("received %x, want type %d sequence %d", buf[:n], want.typ, want.seq)
+		}
+		if want.typ == linux.NLMSG_ERROR {
+			var errno primitive.Int32
+			request, ok := m.GetData(&errno)
+			if !ok || int32(errno) != -int32(syserr.ErrBusy.ToLinux()) || !bytes.Equal(request, second) {
+				t.Fatalf("received error %d request %x, want -EBUSY and %x", errno, request, second)
+			}
+		}
+	}
+	if s.Readiness(waiter.ReadableEvents) != 0 {
+		t.Fatal("extra response after NLMSG_DONE")
+	}
+}

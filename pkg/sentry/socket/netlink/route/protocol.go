@@ -93,21 +93,38 @@ func (p *Protocol) dumpLinks(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	// The RTM_GETLINK dump response is a set of messages each containing
 	// an InterfaceInfoMessage followed by a set of netlink attributes.
 
-	// We always send back an NLMSG_DONE.
-	ms.Multi = true
+	return s.StartDump(ctx, ms, &linkDump{protocol: p, stack: s.Stack()})
+}
 
-	stack := s.Stack()
-	if stack == nil {
-		// No network devices.
-		return nil
+type linkDump struct {
+	protocol *Protocol
+	stack    inet.Stack
+	after    int32
+}
+
+func (d *linkDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit int) (bool, *syserr.Error) {
+	if d.stack == nil {
+		return false, nil
 	}
-
-	ifaces := stack.Interfaces()
+	ifaces := d.stack.Interfaces()
 	for _, idx := range slices.Sorted(maps.Keys(ifaces)) {
-		p.addNewLinkMessageWithStats(ms, idx, ifaces[idx])
+		if idx <= d.after {
+			continue
+		}
+		n := len(chunk.Messages)
+		d.protocol.addNewLinkMessageWithStats(chunk, idx, ifaces[idx])
+		limit -= netlink.MessageSize(chunk.Messages[n])
+		if limit < 0 && n != 0 {
+			chunk.Messages = chunk.Messages[:n]
+			return true, nil
+		}
+		d.after = idx
 	}
+	return false, nil
+}
 
-	return nil
+func (d *linkDump) DumpDone() {
+	d.stack = nil
 }
 
 // getLinks handles RTM_GETLINK requests.
