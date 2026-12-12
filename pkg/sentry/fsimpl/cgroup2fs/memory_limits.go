@@ -151,15 +151,15 @@ func (fs *filesystem) CompleteRestore(context.Context, vfs.CompleteRestoreOption
 	return nil
 }
 
-func (root *cgroup) checkMemoryLimits(ctx context.Context, limited []*memory) bool {
+func (c *cgroup) checkMemoryLimits(ctx context.Context, limited []*memory) bool {
 	charged := make(map[uint32]pgalloc.CgroupMemoryStats)
-	root.fs.treeMu.RLock()
-	generation := root.fs.memoryGeneration
+	c.fs.treeMu.RLock()
+	generation := c.fs.memoryGeneration
 	for _, m := range limited {
-		collectMemCgIDs(m.c, charged) // +checklocksforce: m.c.fs is root.fs.
+		collectMemCgIDs(m.c, charged) // +checklocksforce: m.c.fs is c.fs.
 	}
-	root.fs.treeMu.RUnlock()
-	mf := root.fs.kernel.MemoryFile()
+	c.fs.treeMu.RUnlock()
+	mf := c.fs.kernel.MemoryFile()
 	reclaim := make(map[uint32]struct{})
 	var attempted map[uint32]struct{}
 	for {
@@ -167,21 +167,21 @@ func (root *cgroup) checkMemoryLimits(ctx context.Context, limited []*memory) bo
 			log.Debugf("cgroup2: scanning memory limits: %v", err)
 			return false
 		}
-		root.fs.treeMu.RLock()
-		if generation != root.fs.memoryGeneration {
-			root.fs.treeMu.RUnlock()
+		c.fs.treeMu.RLock()
+		if generation != c.fs.memoryGeneration {
+			c.fs.treeMu.RUnlock()
 			return true
 		}
-		root.collectCachePressureLocked(charged, reclaim)
+		c.collectCachePressureLocked(charged, reclaim)
 		for id := range attempted {
 			delete(reclaim, id)
 		}
 		if len(reclaim) == 0 {
-			pressure := checkMemorySubtree(ctx, root, charged)
-			root.fs.treeMu.RUnlock()
+			pressure := checkMemorySubtree(ctx, c, charged)
+			c.fs.treeMu.RUnlock()
 			return pressure.nearLimit
 		}
-		root.fs.treeMu.RUnlock()
+		c.fs.treeMu.RUnlock()
 		mf.ReclaimCgroupCache(ctx, reclaim)
 		if attempted == nil {
 			attempted = make(map[uint32]struct{}, len(reclaim))

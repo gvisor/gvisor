@@ -150,7 +150,7 @@ func (f *MmapCachedFile) ReleaseRetainedCharges(mr memmap.MappableRange) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	fr := memmap.FileRange{Start: mr.Start, End: mr.End}
+	fr := memmap.FileRange(mr)
 	s := &a.frames
 	for seg := s.LowerBoundSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; {
 		if !seg.ValuePtr().retained {
