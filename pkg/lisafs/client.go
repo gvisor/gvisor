@@ -59,6 +59,10 @@ type Client struct {
 	// watchdogWg only holds the watchdog goroutine.
 	watchdogWg sync.WaitGroup
 
+	// disconnected is closed when the watchdog observes the socket stop.
+	// It is initialized on NewClient and is immutable.
+	disconnected chan struct{}
+
 	// supported caches information about which messages are supported. It is
 	// indexed by MID. An MID is supported if supported[MID] is true.
 	supported []bool
@@ -86,6 +90,7 @@ func NewClient(sock *unet.Socket) (*Client, Inode, int, error) {
 		sockComm:       newSockComm(sock),
 		maxMessageSize: 1 << 20, // 1 MB for now.
 		fdsToClose:     make([]FDID, 0, fdsToCloseBatchSize),
+		disconnected:   make(chan struct{}),
 	}
 
 	// Start a goroutine to check socket health. This goroutine is also
@@ -188,6 +193,7 @@ func (c *Client) watchdog() {
 		}
 		break
 	}
+	close(c.disconnected)
 
 	// Shutdown all active channels and wait for them to complete.
 	c.shutdownActiveChans()
@@ -223,6 +229,12 @@ func (c *Client) shutdownActiveChans() {
 
 	// Prevent channels from becoming available and serving new requests.
 	c.availableChannels = nil
+}
+
+// Disconnected closes when the watchdog observes the socket stop, including
+// local shutdown. Channel and socket cleanup may still be in progress.
+func (c *Client) Disconnected() <-chan struct{} {
+	return c.disconnected
 }
 
 // Close shuts down the main socket and waits for the watchdog to clean up.

@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
@@ -892,39 +893,41 @@ func (r *PReadReq) String() string {
 	return fmt.Sprintf("PReadReq{Offset: %d, FD: %d, Count: %d}", r.Offset, r.FD, r.Count)
 }
 
-// PReadResp is used to return the result of pread(2).
+// PReadResp returns the result of pread(2). The eight-byte I/O reply word
+// is followed by exactly NumBytes bytes of file data.
 type PReadResp struct {
 	NumBytes primitive.Uint64
 	Buf      []byte
+	errno    unix.Errno
 }
 
 // String implements fmt.Stringer.String.
 func (r *PReadResp) String() string {
-	return fmt.Sprintf("PReadResp{NumBytes: %d, Buf: [...%d bytes...]}", r.NumBytes, len(r.Buf))
+	return fmt.Sprintf("PReadResp{NumBytes: %d, Buf: [...%d bytes...], Errno: %d}", r.NumBytes, len(r.Buf), r.errno)
 }
 
 // SizeBytes implements marshal.Marshallable.SizeBytes.
 func (r *PReadResp) SizeBytes() int {
-	return r.NumBytes.SizeBytes() + int(r.NumBytes)
+	return ioReplyHeaderSize + int(r.NumBytes)
 }
 
 // MarshalBytes implements marshal.Marshallable.MarshalBytes.
 func (r *PReadResp) MarshalBytes(dst []byte) []byte {
-	dst = r.NumBytes.MarshalUnsafe(dst)
+	dst = marshalIOReplyCount(dst, r.NumBytes, r.errno)
 	return dst[copy(dst[:r.NumBytes], r.Buf[:r.NumBytes]):]
 }
 
 // CheckedUnmarshal implements marshal.CheckedMarshallable.CheckedUnmarshal.
 func (r *PReadResp) CheckedUnmarshal(src []byte) ([]byte, bool) {
-	srcRemain, ok := r.NumBytes.CheckedUnmarshal(src)
-	if !ok || uint64(r.NumBytes) > uint64(len(srcRemain)) || uint64(r.NumBytes) > uint64(len(r.Buf)) {
+	remain, count, errno, ok := unmarshalIOReplyCount(src)
+	if !ok || uint64(count) != uint64(len(remain)) || uint64(count) > uint64(len(r.Buf)) {
 		return src, false
 	}
-
-	// We expect the client to have already allocated r.Buf. r.Buf probably
-	// (optimally) points to usermem. Directly copy into that.
-	r.Buf = r.Buf[:r.NumBytes]
-	return srcRemain[copy(r.Buf, srcRemain[:r.NumBytes]):], true
+	r.NumBytes = count
+	r.errno = errno
+	r.Buf = r.Buf[:count]
+	copy(r.Buf, remain)
+	return remain[count:], true
 }
 
 // PWriteReq is used to pwrite(2) on an FD.
@@ -972,16 +975,72 @@ func (w *PWriteReq) CheckedUnmarshal(src []byte) ([]byte, bool) {
 	return srcRemain[w.NumBytes:], true
 }
 
-// PWriteResp is used to return the result of pwrite(2).
-//
-// +marshal boundCheck
+// PWriteResp returns the result of pwrite(2) as an eight-byte I/O reply word.
 type PWriteResp struct {
-	Count uint64
+	Count primitive.Uint64
+	errno unix.Errno
+	// Exact fragment size for response decoding; not a wire field.
+	requestCount uint64
 }
 
-// String implements fmt.Stringer.String.
 func (w *PWriteResp) String() string {
-	return fmt.Sprintf("PWriteResp{Count: %d}", w.Count)
+	return fmt.Sprintf("PWriteResp{Count: %d, Errno: %d}", w.Count, w.errno)
+}
+
+func (w *PWriteResp) SizeBytes() int {
+	return ioReplyHeaderSize
+}
+
+func (w *PWriteResp) MarshalBytes(dst []byte) []byte {
+	return marshalIOReplyCount(dst, w.Count, w.errno)
+}
+
+func (w *PWriteResp) CheckedUnmarshal(src []byte) ([]byte, bool) {
+	remain, count, errno, ok := unmarshalIOReplyCount(src)
+	if !ok || len(remain) != 0 || uint64(count) > w.requestCount {
+		return src, false
+	}
+	w.Count = count
+	w.errno = errno
+	return remain, true
+}
+
+// Mount advertises a uint32 payload limit, and PRead and PWrite bound their
+// transfer counts by the payload. The low 32 bits therefore hold the full
+// count. Bit 63 marks a positive-progress error, bits 32–43 hold its Linux
+// errno, and bits 44–62 are reserved. Successful replies carry only the count.
+const (
+	ioReplyHeaderSize                  = 8
+	ioReplyCountMask  primitive.Uint64 = math.MaxUint32
+	ioReplyErrnoShift                  = 32
+	ioReplyMaxErrno                    = 4095
+	ioReplyErrnoMask  primitive.Uint64 = ioReplyMaxErrno << ioReplyErrnoShift
+	ioReplyErrorBit   primitive.Uint64 = 1 << 63
+)
+
+func marshalIOReplyCount(dst []byte, count primitive.Uint64, errno unix.Errno) []byte {
+	if errno != 0 {
+		count |= ioReplyErrorBit | primitive.Uint64(errno)<<ioReplyErrnoShift
+	}
+	return count.MarshalUnsafe(dst)
+}
+
+func unmarshalIOReplyCount(src []byte) ([]byte, primitive.Uint64, unix.Errno, bool) {
+	var word primitive.Uint64
+	remain, ok := word.CheckedUnmarshal(src)
+	if !ok {
+		return src, 0, 0, false
+	}
+	if word <= ioReplyCountMask {
+		return remain, word, 0, true
+	}
+	if word&ioReplyErrorBit == 0 || word&^(ioReplyErrorBit|ioReplyErrnoMask|ioReplyCountMask) != 0 {
+		return src, 0, 0, false
+	}
+
+	count := word & ioReplyCountMask
+	errno := unix.Errno((word & ioReplyErrnoMask) >> ioReplyErrnoShift)
+	return remain, count, errno, count != 0 && errno != 0
 }
 
 // MkdirAtReq is used to make MkdirAt requests.
