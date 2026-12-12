@@ -515,6 +515,50 @@ TEST_F(MMapTest, FixedAlignment) {
               SyscallFailsWithErrno(EINVAL));
 }
 
+// Linux checks the address range before the page alignment for MAP_FIXED,
+// so an unaligned MAP_FIXED address above TASK_SIZE fails with ENOMEM
+// rather than EINVAL.
+#if defined(__x86_64__) || defined(__aarch64__)
+TEST_F(MMapTest, MapFixedUnalignedAboveTaskSize) {
+#if defined(__x86_64__)
+  // 5-level paging raises the user VA limit to 2^56; probe above it.
+  const uintptr_t candidate = (1ULL << 56) + 1;
+#else
+  // aarch64 user address spaces are at most 2^52.
+  const uintptr_t candidate = (1ULL << 52) + 1;
+#endif
+  EXPECT_THAT(reinterpret_cast<uintptr_t>(
+                  mmap(reinterpret_cast<void*>(candidate), 512, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)),
+              SyscallFailsWithErrno(ENOMEM));
+}
+
+// MAP_FIXED with an unaligned address whose range overflows uintptr_t fails
+// with ENOMEM.
+TEST_F(MMapTest, MapFixedLengthOverflow) {
+  EXPECT_THAT(reinterpret_cast<uintptr_t>(mmap(
+                  reinterpret_cast<void*>(~uintptr_t{0} - 2 * kPageSize + 2),
+                  2 * kPageSize, PROT_NONE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)),
+              SyscallFailsWithErrno(ENOMEM));
+}
+#endif
+
+#if defined(__x86_64__)
+// An unaligned MAP_FIXED address whose page-rounded range ends within
+// TASK_SIZE fails with EINVAL, whether or not the platform can map that high.
+// pkg/abi/linux's TaskSize probe depends on this errno.
+TEST_F(MMapTest, MapFixedUnalignedBelowTaskSize) {
+  // TASK_SIZE is (1 << 47) - kPageSize with 4-level paging. This is the
+  // address that pkg/abi/linux probes for that TASK_SIZE.
+  const uintptr_t candidate = (1ULL << 47) - 2 * kPageSize - 1;
+  EXPECT_THAT(reinterpret_cast<uintptr_t>(
+                  mmap(reinterpret_cast<void*>(candidate), 512, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0)),
+              SyscallFailsWithErrno(EINVAL));
+}
+#endif
+
 // Non-MAP_FIXED address does not need to be page aligned
 TEST_F(MMapTest, NonFixedAlignment) {
   EXPECT_THAT(
