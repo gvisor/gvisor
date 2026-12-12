@@ -420,14 +420,26 @@ func ipcRootKUID(userNS *auth.UserNamespace) auth.KUID {
 	return auth.RootKUID
 }
 
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
 func (f *shmLimitFile) CheckPermissions(_ context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
 	if ats.MayExec() {
 		return linuxerr.EACCES
 	}
-	if ats.MayWrite() && creds.EffectiveKUID != ipcRootKUID(f.ns.UserNamespace()) {
+	if f.ns.Destroyed() {
+		return linuxerr.ENOENT
+	}
+	if ats.MayWrite() && creds.EffectiveKUID != f.UID() {
 		return linuxerr.EACCES
 	}
 	return nil
+}
+
+// Stat implements kernfs.Inode.Stat.
+func (f *shmLimitFile) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
+	if f.ns.Destroyed() {
+		return linux.Statx{}, linuxerr.ENOENT
+	}
+	return f.DynamicBytesFile.Stat(ctx, fs, opts)
 }
 
 func (f *shmLimitFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {

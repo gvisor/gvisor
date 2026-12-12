@@ -27,6 +27,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	linuxerrors "gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -947,6 +948,68 @@ func TestShmLimitNamespaceOwner(t *testing.T) {
 	}
 	if got := ipcNS.ShmRegistry().IPCInfo().ShmAll; got != 512 {
 		t.Errorf("shmall = %d, want 512", got)
+	}
+}
+
+func TestShmLimitAfterNamespaceDestroyed(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	userNS, err := s.Creds.NewChildUserNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	userNS.SetInode(k.GetNamespaceInode(s.Ctx, userNS))
+	defer userNS.DecRef(s.Ctx)
+	mapping := []auth.IDMapEntry{{FirstParentID: 1000, Length: 1}}
+	if err := userNS.SetUIDMap(s.Ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	if err := userNS.SetGIDMap(s.Ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	ipcNS := kernel.NewIPCNamespace(userNS)
+	ipcNS.SetInode(k.GetNamespaceInode(s.Ctx, ipcNS).(*nsfs.Inode))
+	owner := auth.NewUserCredentials(1000, 1000, nil, nil, userNS)
+	args := kernel.CreateProcessArgs{Credentials: owner, IPCNamespace: ipcNS, MountNamespace: s.MntNs, Limits: k.GlobalInit().Limits()}
+	pop := s.PathOpAtRoot("/pinned")
+	if err := s.VFS.MknodAt(s.Ctx, s.Creds, pop, &vfs.MknodOptions{Mode: linux.ModeRegular | 0644}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VFS.BindAt(args.NewContext(k), s.Creds, s.PathOpAtRoot("/proc/sys/kernel/shmall"), pop, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VFS.AccessAt(s.Ctx, owner, vfs.MayRead|vfs.MayWrite, pop); err != nil {
+		t.Fatalf("AccessAt(R_OK|W_OK) as owner before the namespace is destroyed: %v", err)
+	}
+	ipcNS.DecRef(s.Ctx)
+
+	for _, tc := range []struct {
+		ats  vfs.AccessTypes
+		want *linuxerrors.Error
+	}{
+		{vfs.MayRead, linuxerr.ENOENT},
+		{vfs.MayWrite, linuxerr.ENOENT},
+		{vfs.MayExec, linuxerr.EACCES},
+	} {
+		if err := s.VFS.AccessAt(s.Ctx, owner, tc.ats, pop); !linuxerr.Equals(tc.want, err) {
+			t.Errorf("AccessAt(%v) as owner: got %v, want %v", tc.ats, err, tc.want)
+		}
+	}
+	if _, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{Flags: linux.O_WRONLY}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("OpenAt(O_WRONLY) as nonowner: got %v, want ENOENT", err)
+	}
+	if _, err := s.VFS.StatAt(s.Ctx, s.Creds, pop, &vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("StatAt: got %v, want ENOENT", err)
+	}
+	fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, pop, &vfs.OpenOptions{Flags: linux.O_PATH})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(s.Ctx)
+	if _, err := fd.Stat(s.Ctx, vfs.StatOptions{}); !linuxerr.Equals(linuxerr.ENOENT, err) {
+		t.Errorf("Stat of O_PATH file: got %v, want ENOENT", err)
 	}
 }
 

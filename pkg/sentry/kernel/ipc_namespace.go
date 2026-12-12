@@ -17,6 +17,7 @@ package kernel
 import (
 	"fmt"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/mqfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
@@ -48,6 +49,8 @@ type IPCNamespace struct {
 	// Unlike SysV utilities, mq.Registry is not map-based, but is backed by
 	// a virtual filesystem.
 	posixQueues *mq.Registry
+
+	destroyed atomicbitops.Bool
 }
 
 // NewIPCNamespace creates a new IPC namespace.
@@ -68,6 +71,7 @@ func (i *IPCNamespace) Type() string {
 
 // Destroy implements nsfs.Namespace.Destroy.
 func (i *IPCNamespace) Destroy(ctx context.Context) {
+	i.destroyed.Store(true)
 	i.shms.Release(ctx)
 	if i.posixQueues != nil {
 		i.posixQueues.Destroy(ctx)
@@ -135,6 +139,11 @@ func (i *IPCNamespace) IncRef() {
 // namespace has already been destroyed.
 func (i *IPCNamespace) TryIncRef() bool {
 	return i.inode.TryIncRef()
+}
+
+// Destroyed returns true if the namespace has been destroyed.
+func (i *IPCNamespace) Destroyed() bool {
+	return i.destroyed.Load()
 }
 
 // DecRef decrements the namespace's refcount.
