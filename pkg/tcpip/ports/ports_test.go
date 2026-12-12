@@ -447,6 +447,40 @@ func TestUnprivilegedPortBoundary(t *testing.T) {
 	}
 }
 
+func TestSetPortPolicyValidatesPairAsWhole(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		threshold  uint16
+		start, end uint16
+		wantErr    bool
+	}{
+		{name: "ThresholdBelowRange", threshold: 20000, start: 40000, end: 49999},
+		{name: "ThresholdAtRangeStart", threshold: 40000, start: 40000, end: 49999},
+		{name: "ThresholdAboveRangeStart", threshold: 40001, start: 40000, end: 49999, wantErr: true},
+		{name: "NoPrivilegedPorts", threshold: 0, start: 1, end: 1023},
+		{name: "RangeAtZero", threshold: 0, start: 0, end: 1023, wantErr: true},
+		{name: "ReversedRange", threshold: 0, start: 2000, end: 1000, wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pm := NewPortManager()
+			wantLow, wantHigh := pm.PortRange()
+			err := pm.SetPortPolicy(test.threshold, test.start, test.end)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("SetPortPolicy(%d, %d, %d) = %v, wantErr %t", test.threshold, test.start, test.end, err, test.wantErr)
+			}
+			if test.wantErr {
+				if low, high := pm.PortRange(); low != wantLow || high != wantHigh || pm.UnprivilegedPortStart() != 1024 {
+					t.Errorf("rejected policy changed state: range = [%d, %d], boundary = %d", low, high, pm.UnprivilegedPortStart())
+				}
+				return
+			}
+			if low, high := pm.PortRange(); low != test.start || high != test.end || pm.UnprivilegedPortStart() != test.threshold {
+				t.Errorf("range = [%d, %d], boundary = %d, want [%d, %d] and %d", low, high, pm.UnprivilegedPortStart(), test.start, test.end, test.threshold)
+			}
+		})
+	}
+}
+
 func TestPickEphemeralPort(t *testing.T) {
 	const (
 		firstEphemeral    = 32000

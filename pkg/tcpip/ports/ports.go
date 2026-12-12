@@ -546,3 +546,22 @@ func (pm *PortManager) SetUnprivilegedPortStart(port uint16) tcpip.Error {
 	pm.unprivilegedPortStart = port
 	return nil
 }
+
+// SetPortPolicy sets the unprivileged port start and the ephemeral range
+// together. The pair is validated as a whole, so a spec's two settings succeed
+// in either order.
+// +checklocksexclude:pm.ephemeralMu
+func (pm *PortManager) SetPortPolicy(unprivilegedPortStart, start, end uint16) tcpip.Error {
+	if start > end {
+		return &tcpip.ErrInvalidPortRange{}
+	}
+	pm.ephemeralMu.Lock()
+	defer pm.ephemeralMu.Unlock()
+	if start < max(uint16(1), unprivilegedPortStart) {
+		return &tcpip.ErrInvalidPortRange{}
+	}
+	pm.unprivilegedPortStart = unprivilegedPortStart
+	pm.firstEphemeral = start
+	pm.numEphemeral = end - start + 1
+	return nil
+}
