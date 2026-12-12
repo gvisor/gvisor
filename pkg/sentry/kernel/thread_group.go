@@ -535,10 +535,13 @@ func (tg *ThreadGroup) SetControllingTTY(ctx context.Context, tty *TTY, steal bo
 	// "The calling process must be a session leader and not have a
 	// controlling terminal already." - tty_ioctl(4)
 	if tg.processGroup.session.leader != tg {
-		return linuxerr.EINVAL
+		return linuxerr.EPERM
 	}
 	if tg.tty == tty {
 		return nil
+	}
+	if tg.tty != nil {
+		return linuxerr.EPERM
 	}
 
 	creds := auth.CredentialsFromContext(ctx)
@@ -579,9 +582,6 @@ func (tg *ThreadGroup) SetControllingTTY(ctx context.Context, tty *TTY, steal bo
 	}
 
 	// Set the controlling terminal and foreground process group.
-	if tg.tty != nil {
-		toDecRef = append(toDecRef, tg.tty)
-	}
 	tty.IncRef()
 	tg.tty = tty
 	tg.processGroup.session.foreground = tg.processGroup
@@ -668,8 +668,8 @@ func (tg *ThreadGroup) ReleaseControllingTTY(ctx context.Context, tty *TTY) erro
 	return lastErr
 }
 
-// ForegroundProcessGroup returns the foreground process group of the thread
-// group.
+// ForegroundProcessGroup returns the foreground process group of tty. It
+// returns ENOTTY if tty is not the controlling terminal of tg.
 //
 // +checklocksexclude:tty.mu
 // +checklocksexclude:tg.pidns.owner.mu
@@ -692,18 +692,34 @@ func (tg *ThreadGroup) ForegroundProcessGroup(tty *TTY) (*ProcessGroup, error) {
 	return tg.processGroup.session.foreground, nil
 }
 
-// ForegroundProcessGroupID returns the foreground process group ID of the
-// thread group.
+// ForegroundProcessGroupID returns the ID of the foreground process group of
+// tty.
+//
+// requireCtty indicates whether tty must be the controlling terminal of tg. If
+// it is false, the ID is 0 if tty has no session.
 //
 // +checklocksexclude:tty.mu
 // +checklocksexclude:tg.pidns.owner.mu
 // +checklocksexclude:tg.signalHandlers.mu
-func (tg *ThreadGroup) ForegroundProcessGroupID(tty *TTY) (ProcessGroupID, error) {
-	pg, err := tg.ForegroundProcessGroup(tty)
-	if err != nil {
-		return 0, err
+func (tg *ThreadGroup) ForegroundProcessGroupID(tty *TTY, requireCtty bool) (ProcessGroupID, error) {
+	if requireCtty {
+		pg, err := tg.ForegroundProcessGroup(tty)
+		if err != nil {
+			return 0, err
+		}
+		return pg.id, nil
 	}
-	return pg.id, nil
+
+	tty.mu.Lock()
+	defer tty.mu.Unlock()
+
+	tg.pidns.owner.mu.RLock()
+	defer tg.pidns.owner.mu.RUnlock()
+
+	if tty.tg == nil {
+		return 0, nil
+	}
+	return tty.tg.processGroup.session.foreground.id, nil
 }
 
 // SessionID returns the ID of the session that tty is associated with, as seen
