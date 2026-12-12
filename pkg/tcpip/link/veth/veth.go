@@ -241,7 +241,8 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 	e.peer.mu.RLock()
 	d := e.peer.dispatcher
 	e.peer.mu.RUnlock()
-	if !stack.AdmitInboundPackets(d, pkts) {
+	rx, admitted := stack.PrepareVethRX(d, pkts)
+	if !admitted {
 		return 0, nil
 	}
 
@@ -259,12 +260,14 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 			Payload: payload.DeepClone(),
 		})
 		payload.Release()
+		newPkt.RXAlreadyAccounted = rx != (stack.VethRX{})
 		select {
 		case (e.veth.backlogQueue) <- vethPacket{
 			e:        e.peer,
 			protocol: pkt.NetworkProtocolNumber,
 			pkt:      newPkt,
 		}:
+			rx.Complete(uint64(pkt.Size()))
 			n++
 		default:
 			newPkt.DecRef()
