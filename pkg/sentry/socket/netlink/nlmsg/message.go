@@ -256,6 +256,9 @@ type MessageSet struct {
 	// Messages contains the messages in the set.
 	Messages []*Message
 
+	// DumpStarted indicates that the socket is sending a resumable reply instead of this set.
+	DumpStarted bool
+
 	// ContainsError indicates that the message set contains at least one error.
 	ContainsError bool
 }
