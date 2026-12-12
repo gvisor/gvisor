@@ -27,10 +27,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-func TestConntrackDeleteRequiresCompleteTupleOrFlushRequest(t *testing.T) {
-	st := stack.New(stack.Options{})
-	t.Cleanup(st.Destroy)
-	ct := st.IPTables().EnableConnTrack()
+func addUDPFlow(t *testing.T, ct *stack.ConnTrack) stack.ConntrackEntry {
+	t.Helper()
 	key := stack.ConntrackTuple{
 		NetProto:   header.IPv4ProtocolNumber,
 		TransProto: header.UDPProtocolNumber,
@@ -56,28 +54,47 @@ func TestConntrackDeleteRequiresCompleteTupleOrFlushRequest(t *testing.T) {
 	if !ok {
 		t.Fatal("missing confirmed UDP connection")
 	}
-	deleteMessage := func(flags uint16) *nlmsg.Message {
-		msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.NFNL_SUBSYS_CTNETLINK<<8 | ipctnlMsgCtDelete, Flags: flags})
-		msg.Put(&linux.NetFilterGenMsg{Family: linux.AF_INET, Version: linux.NFNETLINK_V0})
-		return msg
-	}
+	return entry
+}
+
+func conntrackDeleteMessage(flags uint16) *nlmsg.Message {
+	msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.NFNL_SUBSYS_CTNETLINK<<8 | ipctnlMsgCtDelete, Flags: flags})
+	msg.Put(&linux.NetFilterGenMsg{Family: linux.AF_INET, Version: linux.NFNETLINK_V0})
+	return msg
+}
+
+func udpTupleWithoutPorts(flow stack.ConntrackTuple) nlmsg.NestedAttr {
+	var ip, proto, tuple nlmsg.NestedAttr
+	ip.PutAttr(ctaIPv4Src, primitive.AsByteSlice(flow.Src.AsSlice()))
+	ip.PutAttr(ctaIPv4Dst, primitive.AsByteSlice(flow.Dst.AsSlice()))
+	proto.PutAttr(ctaProtoNum, nlmsg.PutU8(uint8(flow.TransProto)))
+	tuple.PutAttr(ctaTupleIP|linux.NLA_F_NESTED, primitive.AsByteSlice(ip))
+	tuple.PutAttr(ctaTupleProto|linux.NLA_F_NESTED, primitive.AsByteSlice(proto))
+	return tuple
+}
+
+func TestConntrackDeleteRequiresCompleteTupleOrFlushRequest(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	entry := addUDPFlow(t, ct)
+	key := entry.Original
 	for _, tc := range []struct {
-		name string
-		attr uint16
-		flow stack.ConntrackTuple
+		name        string
+		orig, reply nlmsg.NestedAttr
 	}{
-		{"original", ctaTupleOrig, entry.Original},
-		{"reply", ctaTupleReply, entry.Reply},
+		{"original", udpTupleWithoutPorts(entry.Original), nil},
+		{"reply", nil, udpTupleWithoutPorts(entry.Reply)},
+		{"incomplete original with complete reply", udpTupleWithoutPorts(entry.Original), tupleAttrs(entry.Reply, true)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var ip, proto, tuple nlmsg.NestedAttr
-			ip.PutAttr(ctaIPv4Src, primitive.AsByteSlice(tc.flow.Src.AsSlice()))
-			ip.PutAttr(ctaIPv4Dst, primitive.AsByteSlice(tc.flow.Dst.AsSlice()))
-			proto.PutAttr(ctaProtoNum, nlmsg.PutU8(uint8(tc.flow.TransProto)))
-			tuple.PutAttr(ctaTupleIP|linux.NLA_F_NESTED, primitive.AsByteSlice(ip))
-			tuple.PutAttr(ctaTupleProto|linux.NLA_F_NESTED, primitive.AsByteSlice(proto))
-			msg := deleteMessage(linux.NLM_F_REQUEST)
-			msg.PutNestedAttr(tc.attr|linux.NLA_F_NESTED, tuple)
+			msg := conntrackDeleteMessage(linux.NLM_F_REQUEST)
+			if tc.reply != nil {
+				msg.PutNestedAttr(ctaTupleReply|linux.NLA_F_NESTED, tc.reply)
+			}
+			if tc.orig != nil {
+				msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tc.orig)
+			}
 			if err := processConntrack(context.Background(), nil, st, msg, nil); err != syserr.ErrInvalidArgument {
 				t.Errorf("delete without ports: got %v, want EINVAL", err)
 			}
@@ -86,17 +103,47 @@ func TestConntrackDeleteRequiresCompleteTupleOrFlushRequest(t *testing.T) {
 			}
 		})
 	}
-	if err := processConntrack(context.Background(), nil, st, deleteMessage(0), nil); err != nil {
+	if err := processConntrack(context.Background(), nil, st, conntrackDeleteMessage(0), nil); err != nil {
 		t.Fatalf("non-request delete: %v", err)
 	}
 	if _, ok := ct.Lookup(key); !ok {
 		t.Fatal("delete without NLM_F_REQUEST flushed the UDP connection")
 	}
-	if err := processConntrack(context.Background(), nil, st, deleteMessage(linux.NLM_F_REQUEST), nil); err != nil {
+	if err := processConntrack(context.Background(), nil, st, conntrackDeleteMessage(linux.NLM_F_REQUEST), nil); err != nil {
 		t.Fatalf("flush: %v", err)
 	}
 	if _, ok := ct.Lookup(key); ok {
 		t.Error("tuple-free flush left the UDP connection in the table")
+	}
+}
+
+func TestConntrackDeletePrefersOriginal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply func(stack.ConntrackTuple) nlmsg.NestedAttr
+	}{
+		{"missing reply ports", udpTupleWithoutPorts},
+		{"mismatched reply", func(reply stack.ConntrackTuple) nlmsg.NestedAttr {
+			reply.SrcPort++
+			return tupleAttrs(reply, true)
+		}},
+		{"empty reply", func(stack.ConntrackTuple) nlmsg.NestedAttr { return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := stack.New(stack.Options{})
+			t.Cleanup(st.Destroy)
+			ct := st.IPTables().EnableConnTrack()
+			entry := addUDPFlow(t, ct)
+			msg := conntrackDeleteMessage(linux.NLM_F_REQUEST)
+			msg.PutNestedAttr(ctaTupleReply|linux.NLA_F_NESTED, tc.reply(entry.Reply))
+			msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(entry.Original, false))
+			if err := processConntrack(context.Background(), nil, st, msg, nil); err != nil {
+				t.Fatalf("delete preferring original: %v", err)
+			}
+			if _, ok := ct.Lookup(entry.Original); ok {
+				t.Error("delete preferring original left the UDP connection in the table")
+			}
+		})
 	}
 }
 
