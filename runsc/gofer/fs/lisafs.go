@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -1255,8 +1256,25 @@ func (fd *controlFDLisa) Renamed() {
 	// controlFDLisa does not have any state to update on rename.
 }
 
+// xattrsUnsupported returns true if fd is a socket or a symlink. These files
+// have O_PATH host FDs, for which f*xattr(2) syscalls fail with EBADF.
+func (fd *controlFDLisa) xattrsUnsupported() bool {
+	return fd.IsSocket() || fd.IsSymlink()
+}
+
 // GetXattr implements lisafs.ControlFDImpl.GetXattr.
 func (fd *controlFDLisa) GetXattr(name string, size uint32, getValueBuf func(uint32) []byte) (uint16, error) {
+	if fd.xattrsUnsupported() {
+		// Match Linux errnos for security.* reads on files with no xattrs.
+		switch {
+		case name == linux.XATTR_SECURITY_PREFIX:
+			return 0, unix.EINVAL
+		case strings.HasPrefix(name, linux.XATTR_SECURITY_PREFIX):
+			return 0, unix.ENODATA
+		default:
+			return 0, unix.EOPNOTSUPP
+		}
+	}
 	// getxattr(2) called with size 0 should return the attribute size. As a
 	// result, we need to return the entire attribute here so that the sentry
 	// can return the correct value.
@@ -1264,33 +1282,22 @@ func (fd *controlFDLisa) GetXattr(name string, size uint32, getValueBuf func(uin
 		size = linux.XATTR_SIZE_MAX
 	}
 	data := getValueBuf(size)
-	if fd.IsSocket() || fd.IsSymlink() {
-		// Sockets and symlinks use O_PATH host FDs. However, fgetxattr(2) fails
-		// with EBADF for O_PATH FDs. Use lgetxattr(2) instead.
-		xattrSize, err := unix.Lgetxattr(fd.Node().FilePath(), name, data)
-		return uint16(xattrSize), err
-	}
 	xattrSize, err := unix.Fgetxattr(fd.hostFD, name, data)
 	return uint16(xattrSize), err
 }
 
 // SetXattr implements lisafs.ControlFDImpl.SetXattr.
 func (fd *controlFDLisa) SetXattr(name string, value string, flags uint32) error {
-	if fd.IsSocket() || fd.IsSymlink() {
-		// Sockets and symlinks use O_PATH host FDs. However, fsetxattr(2) fails
-		// with EBADF for O_PATH FDs. Use lsetxattr(2) instead.
-		return unix.Lsetxattr(fd.Node().FilePath(), name, []byte(value), int(flags))
+	if fd.xattrsUnsupported() {
+		return unix.EOPNOTSUPP
+	}
+	if len(value) > linux.XATTR_SIZE_MAX {
+		return unix.E2BIG
+	}
+	if flags&^(unix.XATTR_CREATE|unix.XATTR_REPLACE) != 0 {
+		return unix.EINVAL
 	}
 	return unix.Fsetxattr(fd.hostFD, name, []byte(value), int(flags))
-}
-
-func (fd *controlFDLisa) listXattr(data []byte) (int, error) {
-	if fd.IsSocket() || fd.IsSymlink() {
-		// Sockets and symlinks use O_PATH host FDs. However, flistxattr(2) fails
-		// with EBADF for O_PATH FDs. Use llistxattr(2) instead.
-		return unix.Llistxattr(fd.Node().FilePath(), data)
-	}
-	return unix.Flistxattr(fd.hostFD, data)
 }
 
 var listXattrBufPool = sync.Pool{
@@ -1302,6 +1309,9 @@ var listXattrBufPool = sync.Pool{
 
 // ListXattr implements lisafs.ControlFDImpl.ListXattr.
 func (fd *controlFDLisa) ListXattr(size uint64) (lisafs.StringArray, error) {
+	if fd.xattrsUnsupported() {
+		return nil, nil
+	}
 	// listxattr(2) called with size 0 should return the list size. As a result,
 	// we need to return the entire list here so that the sentry can return the
 	// correct value.
@@ -1311,7 +1321,7 @@ func (fd *controlFDLisa) ListXattr(size uint64) (lisafs.StringArray, error) {
 	bPtr := listXattrBufPool.Get().(*[]byte)
 	defer listXattrBufPool.Put(bPtr)
 	data := (*bPtr)[:size]
-	sz, err := fd.listXattr(data)
+	sz, err := unix.Flistxattr(fd.hostFD, data)
 	if err != nil {
 		return nil, err
 	}
@@ -1330,10 +1340,8 @@ func (fd *controlFDLisa) ListXattr(size uint64) (lisafs.StringArray, error) {
 
 // RemoveXattr implements lisafs.ControlFDImpl.RemoveXattr.
 func (fd *controlFDLisa) RemoveXattr(name string) error {
-	if fd.IsSocket() || fd.IsSymlink() {
-		// Sockets and symlinks use O_PATH host FDs. However, fremovexattr(2) fails
-		// with EBADF for O_PATH FDs. Use lremovexattr(2) instead.
-		return unix.Lremovexattr(fd.Node().FilePath(), name)
+	if fd.xattrsUnsupported() {
+		return unix.EOPNOTSUPP
 	}
 	return unix.Fremovexattr(fd.hostFD, name)
 }
