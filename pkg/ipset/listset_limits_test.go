@@ -20,9 +20,9 @@ import (
 	"testing"
 )
 
-// newFullListSet returns a list:set of size 4 that holds the hash:ip sets
+// newListWithFourMembers creates a list:set of size 4 that holds the hash:ip sets
 // m0 to m3, and a fifth hash:ip set named "extra".
-func newFullListSet(t *testing.T, r *Registry, forceadd bool) {
+func newListWithFourMembers(t *testing.T, r *Registry, forceadd bool) {
 	t.Helper()
 	for i := range 4 {
 		create(t, r, fmt.Sprintf("m%d", i), "hash:ip", FamilyIPv4, nil)
@@ -54,7 +54,7 @@ func memberNames(t *testing.T, r *Registry, name string) []string {
 
 func TestListSetDumpKeepsOriginalMembersInOrder(t *testing.T) {
 	r, _ := newTestRegistry(t)
-	newFullListSet(t, r, false)
+	newListWithFourMembers(t, r, false)
 	d, err := r.NewDump("list", true)
 	if err != nil {
 		t.Fatal(err)
@@ -92,58 +92,64 @@ func TestListSetDumpKeepsOriginalMembersInOrder(t *testing.T) {
 	}
 }
 
-func TestListSetRejectsAddToFullListAndReleasesReference(t *testing.T) {
-	r, _ := newTestRegistry(t)
-	newFullListSet(t, r, false)
-
-	if got := uadt(r, "list", AdtAdd, Element{Has: HasName, Name: "extra"}, 0); got != -ErrListFull {
-		t.Fatalf("add to a full list = %d, want -ErrListFull", got)
-	}
-	if got, want := memberNames(t, r, "list"), []string{"m0", "m1", "m2", "m3"}; !slices.Equal(got, want) {
-		t.Errorf("members after the failed add = %v, want %v", got, want)
-	}
-	if err := r.Destroy("extra", false, false); err != nil {
-		t.Errorf("destroy of the set that the failed add named: %v", err)
-	}
-	// A member that is already in the list can still be refreshed.
-	if got := uadt(r, "list", AdtAdd, Element{Has: HasName, Name: "m2"}, FlagExist); got != 0 {
-		t.Errorf("re-add of a member to a full list = %d, want 0", got)
-	}
-}
-
-func TestListSetForceaddPushesOutLastMember(t *testing.T) {
-	r, _ := newTestRegistry(t)
-	newFullListSet(t, r, true)
-
-	if got := uadt(r, "list", AdtAdd, Element{Has: HasName, Name: "extra"}, 0); got != 0 {
-		t.Fatalf("forceadd to a full list = %d, want 0", got)
-	}
-	if got, want := memberNames(t, r, "list"), []string{"m0", "m1", "m2", "extra"}; !slices.Equal(got, want) {
-		t.Errorf("members after forceadd = %v, want %v", got, want)
-	}
-	if err := r.Destroy("m3", false, false); err != nil {
-		t.Errorf("destroy of the member that forceadd pushed out: %v", err)
-	}
-	if got := code(r.Destroy("extra", false, false)); got != ErrBusy {
-		t.Errorf("destroy of the new member = %d, want ErrBusy", got)
+func TestListSetSizeDoesNotLimitMembership(t *testing.T) {
+	for _, forceadd := range []bool{false, true} {
+		t.Run(fmt.Sprintf("forceadd=%t", forceadd), func(t *testing.T) {
+			r, _ := newTestRegistry(t)
+			newListWithFourMembers(t, r, forceadd)
+			e := Element{Has: HasName | HasNameRef, Name: "extra", NameRef: "m1"}
+			if got := uadt(r, "list", AdtAdd, e, 0); got != 0 {
+				t.Fatalf("insert fifth member = %d", got)
+			}
+			want := []string{"m0", "m1", "extra", "m2", "m3"}
+			if got := memberNames(t, r, "list"); !slices.Equal(got, want) {
+				t.Errorf("members = %v, want %v", got, want)
+			}
+			for _, name := range want {
+				if got := code(r.Destroy(name, false, false)); got != ErrBusy {
+					t.Errorf("destroy %s = %d, want ErrBusy", name, got)
+				}
+			}
+		})
 	}
 }
 
-func TestListSetForceaddKeepsReferenceMember(t *testing.T) {
+func TestListSetRefreshPreservesOmittedCounters(t *testing.T) {
 	r, _ := newTestRegistry(t)
-	newFullListSet(t, r, true)
-
-	// The last member is the reference of the new position, so no room opens.
-	e := Element{Has: HasName | HasNameRef, Name: "extra", NameRef: "m3"}
-	if got := uadt(r, "list", AdtAdd, e, 0); got != -ErrListFull {
-		t.Fatalf("forceadd after the last member = %d, want -ErrListFull", got)
+	create(t, r, "member", "hash:ip", FamilyIPv4, nil)
+	create(t, r, "list", "list:set", FamilyUnspec, func(p *CreateParams) {
+		p.Given, p.CadtFlags = GivenCadtFlags, CadtWithCounters|CadtWithComment
+	})
+	e := Element{Has: HasName | HasPackets | HasBytes, Name: "member", Packets: 5, Bytes: 70}
+	if got := uadt(r, "list", AdtAdd, e, 0); got != 0 {
+		t.Fatalf("initial add = %d", got)
 	}
-	if got, want := memberNames(t, r, "list"), []string{"m0", "m1", "m2", "m3"}; !slices.Equal(got, want) {
-		t.Errorf("members after the refused add = %v, want %v", got, want)
+	for _, tc := range []struct {
+		fields         Present
+		packets, bytes uint64
+	}{
+		{HasComment, 5, 70},
+		{HasPackets, 9, 70},
+		{HasBytes, 9, 120},
+	} {
+		e := Element{Has: HasName | tc.fields, Name: "member", Comment: "new", Packets: 9, Bytes: 120}
+		if got := uadt(r, "list", AdtAdd, e, FlagExist); got != 0 {
+			t.Fatalf("refresh with fields %x = %d", tc.fields, got)
+		}
+		got := listAll(t, r, "list")
+		if len(got) != 1 || got[0].Packets != tc.packets || got[0].Bytes != tc.bytes {
+			t.Errorf("refresh with fields %x: got %+v, want %d packets, %d bytes", tc.fields, got, tc.packets, tc.bytes)
+		}
+	}
+	if err := r.Destroy("list", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Destroy("member", false, false); err != nil {
+		t.Errorf("refresh leaked a member reference: %v", err)
 	}
 }
 
-func TestListSetSizeStaysInRange(t *testing.T) {
+func TestListSetSizeHasOnlyAMinimum(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	for _, tc := range []struct {
 		name string
@@ -152,7 +158,7 @@ func TestListSetSizeStaysInRange(t *testing.T) {
 	}{
 		{"small", 1, listMinSize},
 		{"exact", 100, 100},
-		{"huge", 1 << 30, listMaxSize},
+		{"huge", 1 << 30, 1 << 30},
 	} {
 		create(t, r, tc.name, "list:set", FamilyUnspec, func(p *CreateParams) {
 			p.Given |= GivenSize
