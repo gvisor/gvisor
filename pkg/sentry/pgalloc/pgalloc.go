@@ -340,7 +340,7 @@ type evictableMemoryUserInfo struct {
 
 	// If evicting is true, there is a goroutine currently evicting all
 	// evictable ranges for this user.
-	evicting bool
+	evicting  bool
 	hostOwner uint32
 	hostRange EvictableRange
 }

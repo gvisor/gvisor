@@ -883,7 +883,7 @@ func TestIndependentOpensShareHostPageCharges(t *testing.T) {
 		}
 		return ts[0]
 	}
-	first, second := open(page), open(2 * page)
+	first, second := open(page), open(2*page)
 	const owner, other = uint32(87), uint32(88)
 	check := func(wantFirst, wantSecond uint64) {
 		t.Helper()

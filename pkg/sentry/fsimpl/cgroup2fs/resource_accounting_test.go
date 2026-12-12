@@ -320,7 +320,7 @@ func TestMemoryMaxReclaimsNewSiblingPressure(t *testing.T) {
 	second.maxBytes.Store(int64(page))
 	root.fs.treeMu.Lock()
 	root.children = map[*cgroup]struct{}{a: {}, b: {}}
-	a.ctrls[kernel.Cgroup2Memory] = first   // +checklocksforce: a.fs is root.fs.
+	a.ctrls[kernel.Cgroup2Memory] = first  // +checklocksforce: a.fs is root.fs.
 	b.ctrls[kernel.Cgroup2Memory] = second // +checklocksforce: b.fs is root.fs.
 	root.fs.treeMu.Unlock()
 
@@ -393,9 +393,9 @@ func TestMemoryMaxReclaimsOnlyOverLimitSubtreeBeforeOOM(t *testing.T) {
 	root.fs.treeMu.Lock()
 	root.children = map[*cgroup]struct{}{child: {}, sibling: {}}
 	child.children = map[*cgroup]struct{}{leaf: {}} // +checklocksforce: child.fs is root.fs.
-	child.ctrls[kernel.Cgroup2Memory] = limited // +checklocksforce: child.fs is root.fs.
-	leaf.ctrls[kernel.Cgroup2Memory] = descendant // +checklocksforce: leaf.fs is root.fs.
-	sibling.ctrls[kernel.Cgroup2Memory] = other // +checklocksforce: sibling.fs is root.fs.
+	child.ctrls[kernel.Cgroup2Memory] = limited     // +checklocksforce: child.fs is root.fs.
+	leaf.ctrls[kernel.Cgroup2Memory] = descendant   // +checklocksforce: leaf.fs is root.fs.
+	sibling.ctrls[kernel.Cgroup2Memory] = other     // +checklocksforce: sibling.fs is root.fs.
 	root.fs.treeMu.Unlock()
 	child.closestCtrls.Store(&ctrlSet{kernel.Cgroup2Memory: limited})
 	leaf.closestCtrls.Store(&ctrlSet{kernel.Cgroup2Memory: descendant})
