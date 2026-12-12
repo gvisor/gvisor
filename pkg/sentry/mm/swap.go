@@ -21,6 +21,44 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
 
+type swapFaultWindow struct {
+	ip       hostarch.Addr
+	pageEnds [4]hostarch.Addr
+	waiting  bool
+	scanned  bool
+}
+
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) recordSwapFaultLocked(task int64, ip, end hostarch.Addr) {
+	if mm.swapFaults == nil {
+		mm.swapFaults = make(map[int64]*swapFaultWindow)
+	}
+	w := mm.swapFaults[task]
+	if w == nil || w.ip != ip {
+		w = &swapFaultWindow{ip: ip}
+		mm.swapFaults[task] = w
+	}
+	copy(w.pageEnds[1:], w.pageEnds[:])
+	w.pageEnds[0] = end
+	w.scanned = false
+}
+
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) protectSwapFaultsLocked(pages map[hostarch.Addr]struct{}) {
+	for task, w := range mm.swapFaults {
+		if w.scanned && !w.waiting {
+			delete(mm.swapFaults, task)
+			continue
+		}
+		w.scanned = true
+		for _, end := range w.pageEnds {
+			if end != 0 {
+				pages[end] = struct{}{}
+			}
+		}
+	}
+}
+
 // SwapOut reclaims up to target bytes of private anonymous memory charged to
 // id. The caller must hold a user reference. A bounded pass limits the time
 // for which page faults and sentry I/O are excluded.
@@ -39,6 +77,9 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 	if !last.Ok() {
 		return 0, nil
 	}
+	protected := make(map[hostarch.Addr]struct{})
+	mm.protectSwapFaultsLocked(protected)
+	var deferred bool
 	endScan := last.End()
 	start := mm.swapCursor
 	if start >= endScan {
@@ -52,6 +93,7 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 			mm.mappingMu.RUnlock()
 			mm.mappingMu.RLock()
 			mm.activeMu.Lock()
+			mm.protectSwapFaultsLocked(protected)
 			budget -= attempts
 			attempts = 0
 		}
@@ -85,6 +127,10 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 		addr += hostarch.Addr(off - fr.Start)
 		ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(hostarch.PageSize)}
 		addr = ar.End
+		if _, ok := protected[ar.End]; ok {
+			deferred = true
+			continue
+		}
 		if shared, ok := mm.mf.FirstSharedRange(memmap.FileRange{Start: off, End: fr.End}); ok && shared.Start == off {
 			addr = ar.Start + hostarch.Addr(shared.Length())
 			continue
@@ -108,6 +154,9 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 	mm.swapCursor = addr
 	if reclaimed >= target {
 		return reclaimed, nil
+	}
+	if deferred && (lastErr == nil || lastErr == linuxerr.E2BIG) {
+		return reclaimed, linuxerr.EBUSY
 	}
 	return reclaimed, lastErr
 }

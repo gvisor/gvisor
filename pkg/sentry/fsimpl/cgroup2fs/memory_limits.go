@@ -197,6 +197,7 @@ func (fs *filesystem) checkMemoryLimits(ctx context.Context, limited []*memory) 
 type oomGate struct {
 	pending    []*kernel.ThreadGroup
 	checks     uint8
+	faultScans uint8
 	bestExcess uint64
 }
 
@@ -228,6 +229,7 @@ type memoryPressure struct {
 	used      uint64
 	nearLimit bool
 	reclaimed bool
+	deferred  bool
 	killed    bool
 }
 
@@ -239,6 +241,7 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 		pressure.used += p.used
 		pressure.nearLimit = pressure.nearLimit || p.nearLimit
 		pressure.reclaimed = pressure.reclaimed || p.reclaimed
+		pressure.deferred = pressure.deferred || p.deferred
 		pressure.killed = pressure.killed || p.killed
 	}
 	m, ok := c.ctrls[kernel.Cgroup2Memory].(*memory)
@@ -251,7 +254,9 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 	if pressure.used <= uint64(m.highBytes.Load()) {
 		m.pendingHigh.Store(0)
 	}
-	pressure.reclaimed = pressure.reclaimed || progress[m.id]
+	reclaimed, attempted := progress[m.id]
+	pressure.reclaimed = pressure.reclaimed || reclaimed
+	pressure.deferred = pressure.deferred || (attempted && !reclaimed)
 	limit := uint64(m.maxBytes.Load())
 	pressure.nearLimit = pressure.nearLimit || pressure.used >= uint64(m.highBytes.Load())/2
 	m.overMax = pressure.used > limit
@@ -266,6 +271,11 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 	excess := pressure.used - limit
 	if pressure.reclaimed && (m.oomGate.bestExcess == 0 || excess < m.oomGate.bestExcess) {
 		m.oomGate.bestExcess = excess
+		m.oomGate.faultScans = 0
+		return pressure
+	}
+	if pressure.deferred && m.oomGate.faultScans < uint8(250*time.Millisecond/memoryPollInterval) {
+		m.oomGate.faultScans++
 		return pressure
 	}
 	if !pressure.killed && c.populated() {
