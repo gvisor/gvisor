@@ -16,11 +16,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/prctl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdio.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -66,6 +69,8 @@ constexpr const char kIpForward[] = "/proc/sys/net/ipv4/ip_forward";
 constexpr const char kIPv6KeepAddrOnDown[] =
     "/proc/sys/net/ipv6/conf/all/keep_addr_on_down";
 constexpr const char kRangeFile[] = "/proc/sys/net/ipv4/ip_local_port_range";
+constexpr const char kReserved[] =
+    "/proc/sys/net/ipv4/ip_local_reserved_ports";
 constexpr const char kProcSysNetIpv6[] = "/proc/sys/net/ipv6";
 
 TEST(ProcNetSymlinkTarget, FileMode) {
@@ -760,6 +765,172 @@ TEST(ProcSysNetIpv4IpForward, CanReadAndWrite) {
   EXPECT_THAT(PreadFd(fd.get(), &buf, sizeof(buf), 0),
               SyscallSucceedsWithValue(sizeof(buf)));
   EXPECT_EQ(buf, to_write);
+}
+
+TEST(ProcSysNetPortRange, ReservedPortsWriteCredentials) {
+  SKIP_IF(IsRunningWithHostinet() || geteuid() != 0 ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_DAC_OVERRIDE)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", 65534)));
+  const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
+  const Cleanup restore(
+      [&] { EXPECT_NO_ERRNO(SetContents(kReserved, reserved)); });
+  const auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kReserved, O_WRONLY));
+  const pid_t child = fork();
+  ASSERT_THAT(child, SyscallSucceeds());
+  if (child == 0) {
+    TEST_CHECK_SUCCESS(syscall(SYS_setresuid, -1, 65534, -1));
+    TEST_CHECK_ERRNO(pwrite(fd.get(), "48001\n", 6, 0), EPERM);
+    TEST_CHECK(SetCapability(CAP_DAC_OVERRIDE, true).ok());
+    TEST_CHECK_ERRNO(open(kReserved, O_WRONLY), EACCES);
+    TEST_CHECK(SetCapability(CAP_DAC_OVERRIDE, false).ok());
+    TEST_CHECK(SetCapability(CAP_NET_ADMIN, true).ok());
+    int delegated = open(kReserved, O_WRONLY);
+    TEST_PCHECK(delegated >= 0);
+    TEST_PCHECK(write(delegated, "48000\n", 6) == 6);
+    TEST_CHECK(SetCapability(CAP_NET_ADMIN, false).ok());
+    TEST_CHECK_ERRNO(write(delegated, "48002\n", 6), EPERM);
+    TEST_CHECK_SUCCESS(close(delegated));
+    _exit(0);
+  }
+  int status;
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  ASSERT_EQ(status, 0);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "48000\n");
+}
+
+TEST(ProcSysNetPortRange, ReservedPortsNetworkNamespaceOwner) {
+  SKIP_IF(IsRunningWithHostinet() ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", 65534)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/gid_map", 65534)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+  const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
+  const Cleanup restore(
+      [&] { EXPECT_NO_ERRNO(SetContents(kReserved, reserved)); });
+  const auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kReserved, O_WRONLY));
+  const pid_t child = fork();
+  ASSERT_THAT(child, SyscallSucceeds());
+  if (child == 0) {
+    TEST_CHECK_SUCCESS(syscall(SYS_setgid, 65534));
+    TEST_CHECK_SUCCESS(syscall(SYS_setuid, 65534));
+    TEST_CHECK_SUCCESS(prctl(PR_SET_DUMPABLE, 1, 0, 0, 0));
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWUSER | CLONE_NEWNET));
+    auto write_map = [](const char* path, const char* value) {
+      int map = open(path, O_WRONLY);
+      TEST_PCHECK(map >= 0);
+      const ssize_t len = strlen(value);
+      TEST_PCHECK(write(map, value, len) == len);
+      TEST_CHECK_SUCCESS(close(map));
+    };
+    write_map("/proc/self/uid_map", "0 65534 1");
+    write_map("/proc/self/setgroups", "deny");
+    write_map("/proc/self/gid_map", "0 65534 1");
+    struct stat st;
+    TEST_CHECK_SUCCESS(stat(kReserved, &st));
+    TEST_CHECK(st.st_uid == 0 && st.st_gid == 0);
+    TEST_CHECK_SUCCESS(fstat(fd.get(), &st));
+    TEST_CHECK(st.st_uid != 0 && st.st_gid != 0);
+    TEST_CHECK_ERRNO(pwrite(fd.get(), "48001\n", 6, 0), EPERM);
+    int local = open(kReserved, O_WRONLY);
+    TEST_PCHECK(local >= 0);
+    TEST_PCHECK(write(local, "48000\n", 6) == 6);
+    TEST_CHECK_SUCCESS(close(local));
+    TEST_CHECK(SetCapability(CAP_NET_ADMIN, false).ok());
+    TEST_CHECK_ERRNO(open(kReserved, O_WRONLY), EACCES);
+    _exit(0);
+  }
+  int status;
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  ASSERT_EQ(status, 0);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), reserved);
+}
+
+TEST(ProcSysNetPortRange, ReservedPortsContinuation) {
+  SKIP_IF(IsRunningWithHostinet() ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
+  const Cleanup restore(
+      [&] { EXPECT_NO_ERRNO(SetContents(kReserved, reserved)); });
+  const auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kReserved, O_WRONLY));
+  ASSERT_THAT(write(fd.get(), "48000\n", 6), SyscallSucceedsWithValue(6));
+  ASSERT_THAT(write(fd.get(), "48002\n", 6), SyscallSucceedsWithValue(6));
+  EXPECT_THAT(write(fd.get(), "48001,08", 8), SyscallFailsWithErrno(EINVAL));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "48000,48002\n");
+
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  const std::string prefix = "010," + std::string(getpagesize() - 12, '\n');
+  const std::string range = "48004-48006\n";
+  const std::string list = prefix + range;
+  ASSERT_THAT(write(fd.get(), list.data(), list.size()),
+              SyscallSucceedsWithValue(prefix.size()));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "8\n");
+  ASSERT_THAT(write(fd.get(), range.data(), range.size()),
+              SyscallSucceedsWithValue(range.size()));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "8,48004-48006\n");
+}
+
+TEST(ProcSysNetPortRange, ReservedPortsOnlyExcludeAutomaticBinds) {
+  SKIP_IF(IsRunningWithHostinet() ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const auto range = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kRangeFile));
+  const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
+  ASSERT_NO_ERRNO(SetContents(kRangeFile, "48000 48003\n"));
+  const Cleanup restore_range(
+      [&] { EXPECT_NO_ERRNO(SetContents(kRangeFile, range)); });
+  ASSERT_NO_ERRNO(SetContents(kReserved, "48003,48000-48001\n"));
+  const Cleanup restore_reserved(
+      [&] { EXPECT_NO_ERRNO(SetContents(kReserved, reserved)); });
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)),
+            "48000-48001,48003\n");
+  EXPECT_FALSE(SetContents(kReserved, "48002,65536\n").ok());
+
+  for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+    FileDescriptor automatic =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, type, 0));
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    auto* sa = reinterpret_cast<sockaddr*>(&addr);
+    ASSERT_THAT(bind(automatic.get(), sa, sizeof(addr)), SyscallSucceeds());
+    socklen_t size = sizeof(addr);
+    ASSERT_THAT(getsockname(automatic.get(), sa, &size), SyscallSucceeds());
+    EXPECT_EQ(ntohs(addr.sin_port), 48002);
+    FileDescriptor second = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, type, 0));
+    addr.sin_port = 0;
+    EXPECT_THAT(bind(second.get(), sa, sizeof(addr)),
+                SyscallFailsWithErrno(EADDRINUSE));
+    addr.sin_port = htons(48001);
+    EXPECT_THAT(bind(second.get(), sa, sizeof(addr)), SyscallSucceeds());
+  }
+  ASSERT_NO_ERRNO(SetContents(kReserved, "48000-48003\n"));
+  sockaddr_in peer = {};
+  peer.sin_family = AF_INET;
+  peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  peer.sin_port = htons(12345);
+  for (int flags : {0, static_cast<int>(SOCK_NONBLOCK)}) {
+    const auto tcp =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM | flags, 0));
+    EXPECT_THAT(connect(tcp.get(), AsSockAddr(&peer), sizeof(peer)),
+                SyscallFailsWithErrno(EADDRNOTAVAIL));
+  }
+  const auto listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  EXPECT_THAT(listen(listener.get(), 1), SyscallFailsWithErrno(EADDRINUSE));
+  const auto udp = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  EXPECT_THAT(connect(udp.get(), AsSockAddr(&peer), sizeof(peer)),
+              SyscallFailsWithErrno(EAGAIN));
+  FileDescriptor cleared =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  sockaddr_in6 addr6 = {};
+  addr6.sin6_family = AF_INET6;
+  auto* sa6 = reinterpret_cast<sockaddr*>(&addr6);
+  ASSERT_THAT(bind(cleared.get(), sa6, sizeof(addr6)),
+              SyscallFailsWithErrno(EADDRINUSE));
+  ASSERT_NO_ERRNO(SetContents(kReserved, "\n"));
+  EXPECT_THAT(bind(cleared.get(), sa6, sizeof(addr6)), SyscallSucceeds());
 }
 
 TEST(ProcSysNetPortRange, CanReadAndWrite) {

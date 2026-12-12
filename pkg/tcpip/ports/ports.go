@@ -19,6 +19,8 @@ package ports
 import (
 	"math"
 	"net/netip"
+	"strconv"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -221,6 +223,12 @@ type PortManager struct {
 	// +checklocks:mu
 	allocatedPorts map[portDescriptor]addrToDevice
 
+	// +checklocks:mu
+	echoIDs map[uint16]FlagCounter
+
+	// +checklocks:mu
+	nextEchoID uint16
+
 	ephemeralMu sync.RWMutex `state:"nosave"`
 
 	// +checklocks:ephemeralMu
@@ -228,6 +236,11 @@ type PortManager struct {
 
 	// +checklocks:ephemeralMu
 	numEphemeral uint16
+
+	// Published masks are immutable. A search can finish on its snapshot
+	// without holding ephemeralMu across a caller's port tester.
+	// +checklocks:ephemeralMu
+	reserved *[1024]uint64
 }
 
 // NewPortManager creates new PortManager.
@@ -257,9 +270,100 @@ func (pm *PortManager) PickEphemeralPort(rng rand.RNG, testPort PortTester) (por
 	pm.ephemeralMu.RLock()
 	firstEphemeral := pm.firstEphemeral
 	numEphemeral := pm.numEphemeral
+	reserved := pm.reserved
 	pm.ephemeralMu.RUnlock()
+	if reserved != nil {
+		test := testPort
+		testPort = func(port uint16) (bool, tcpip.Error) {
+			if reserved[port/64]&(uint64(1)<<(port%64)) != 0 {
+				return false, nil
+			}
+			return test(port)
+		}
+	}
 
 	return pickEphemeralPort(rng.Uint32(), firstEphemeral, numEphemeral, testPort)
+}
+
+// ReserveICMPEchoID reserves an ICMP echo ID across IPv4 and IPv6 if
+// register succeeds. If id is zero, it tries unused IDs until register
+// succeeds or returns an error other than tcpip.ErrPortInUse.
+//
+// register runs with pm.mu held and must not reacquire it.
+//
+// +checklocksexclude:pm.mu
+func (pm *PortManager) ReserveICMPEchoID(rng rand.RNG, id uint16, flags Flags, register func(uint16) tcpip.Error) (uint16, tcpip.Error) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	if id == 0 {
+		ids := pm.echoIDs
+		if pm.nextEchoID == 0 {
+			pm.nextEchoID = uint16(rng.Uint32()%math.MaxUint16) + 1
+		}
+		offset := uint32(pm.nextEchoID - 1)
+		var err tcpip.Error
+		id, err = pickEphemeralPort(offset, 1, math.MaxUint16, func(candidate uint16) (bool, tcpip.Error) {
+			if _, used := ids[candidate]; used {
+				return false, nil
+			}
+			err := register(candidate)
+			if _, busy := err.(*tcpip.ErrPortInUse); busy {
+				return false, nil
+			}
+			return err == nil, err
+		})
+		if err != nil {
+			return 0, err
+		}
+		pm.nextEchoID = id%math.MaxUint16 + 1
+	} else {
+		if counter, used := pm.echoIDs[id]; used && counter.SharedFlags()&flags.Bits() == 0 {
+			return 0, &tcpip.ErrPortInUse{}
+		}
+		if err := register(id); err != nil {
+			return 0, err
+		}
+	}
+
+	if pm.echoIDs == nil {
+		pm.echoIDs = make(map[uint16]FlagCounter)
+	}
+	counter := pm.echoIDs[id]
+	counter.AddRef(flags.Bits())
+	pm.echoIDs[id] = counter
+	return id, nil
+}
+
+// UpdateICMPEchoID changes one reservation's reuse flags and updates the
+// demultiplexer under the same lock. updateDemux must not reacquire pm.mu.
+//
+// +checklocksexclude:pm.mu
+func (pm *PortManager) UpdateICMPEchoID(id uint16, from, to Flags, updateDemux func()) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	updateDemux()
+	counter := pm.echoIDs[id]
+	counter.DropRef(from.Bits())
+	counter.AddRef(to.Bits())
+	pm.echoIDs[id] = counter
+}
+
+// ReleaseICMPEchoID releases one reservation for id with the given flags.
+//
+// +checklocksexclude:pm.mu
+func (pm *PortManager) ReleaseICMPEchoID(id uint16, flags Flags) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	counter := pm.echoIDs[id]
+	counter.DropRef(flags.Bits())
+	if counter.TotalRefs() == 0 {
+		delete(pm.echoIDs, id)
+	} else {
+		pm.echoIDs[id] = counter
+	}
 }
 
 // pickEphemeralPort starts at the offset specified from the FirstEphemeral port
@@ -493,6 +597,132 @@ func (pm *PortManager) releasePortLocked(res Reservation) {
 		}
 		delete(pm.allocatedPorts, desc)
 	}
+}
+
+// SetReservedPorts replaces the port exclusions for automatic bindings.
+// The input uses Linux's ip_local_reserved_ports list syntax.
+//
+// +checklocksexclude:pm.ephemeralMu
+func (pm *PortManager) SetReservedPorts(text string) tcpip.Error {
+	_, err := pm.WriteReservedPorts(text, 0, int64(len(text)))
+	return err
+}
+
+// parseReservedPort follows proc_get_long's base detection and 20-byte limit.
+// Only a leading zero or 0x selects a non-decimal base, not Go's 0b, 0o or
+// underscore syntax. Range checks follow the page-boundary checks below.
+func parseReservedPort(text, trailers string) (uint64, string, bool) {
+	end := strings.IndexAny(text, trailers)
+	if end < 0 {
+		end = len(text)
+	}
+	if end > 20 {
+		return 0, "", false
+	}
+	number := text[:end]
+	base := 10
+	switch {
+	case strings.HasPrefix(number, "0x"), strings.HasPrefix(number, "0X"):
+		base = 16
+		number = number[2:]
+	case strings.HasPrefix(number, "0"):
+		base = 8
+	}
+	port, err := strconv.ParseUint(number, base, 64)
+	return port, text[end:], err == nil
+}
+
+// WriteReservedPorts applies a prefix of a count-byte ip_local_reserved_ports
+// write. Offset zero replaces the bitmap; continuations add to it. As in
+// Linux's proc_do_large_bitmap, a truncated entry is left for the next write.
+//
+// +checklocksexclude:pm.ephemeralMu
+func (pm *PortManager) WriteReservedPorts(text string, offset, count int64) (int64, tcpip.Error) {
+	truncated := int64(len(text)) < count
+	var next *[1024]uint64
+	rest := strings.TrimLeft(text, "\n")
+	for rest != "" {
+		lo, tail, ok := parseReservedPort(rest, "-,\n")
+		if !ok {
+			return 0, &tcpip.ErrInvalidPortRange{}
+		}
+		if truncated && len(tail) <= 1 {
+			break
+		}
+		if lo > math.MaxUint16 {
+			return 0, &tcpip.ErrInvalidPortRange{}
+		}
+		hi := lo
+		if strings.HasPrefix(tail, "-") {
+			hi, tail, ok = parseReservedPort(tail[1:], ",\n\x00")
+			if !ok {
+				return 0, &tcpip.ErrInvalidPortRange{}
+			}
+			if truncated && len(tail) == 0 {
+				break
+			}
+			if hi < lo || hi > math.MaxUint16 {
+				return 0, &tcpip.ErrInvalidPortRange{}
+			}
+		}
+		if next == nil {
+			next = new([1024]uint64)
+		}
+		for word := lo / 64; word <= hi/64; word++ {
+			first := max(lo, word*64) % 64
+			last := min(hi, word*64+63) % 64
+			next[word] |= (^uint64(0) << first) & (^uint64(0) >> (63 - last))
+		}
+		rest = tail
+		if len(tail) != 0 {
+			rest = strings.TrimLeft(tail[1:], "\n")
+		}
+	}
+
+	consumed := int64(len(text) - len(rest))
+	if offset != 0 && next == nil {
+		return consumed, nil
+	}
+	pm.ephemeralMu.Lock()
+	if offset != 0 && pm.reserved != nil {
+		for i, word := range pm.reserved {
+			next[i] |= word
+		}
+	}
+	pm.reserved = next
+	pm.ephemeralMu.Unlock()
+	return consumed, nil
+}
+
+// ReservedPorts returns the normalized ip_local_reserved_ports list.
+//
+// +checklocksexclude:pm.ephemeralMu
+func (pm *PortManager) ReservedPorts() string {
+	pm.ephemeralMu.RLock()
+	mask := pm.reserved
+	pm.ephemeralMu.RUnlock()
+	if mask == nil {
+		return ""
+	}
+	var result []byte
+	for p := 0; p <= math.MaxUint16; p++ {
+		if mask[p/64]&(uint64(1)<<(p%64)) == 0 {
+			continue
+		}
+		if len(result) != 0 {
+			result = append(result, ',')
+		}
+		start := p
+		result = strconv.AppendInt(result, int64(start), 10)
+		for p < math.MaxUint16 && mask[(p+1)/64]&(uint64(1)<<((p+1)%64)) != 0 {
+			p++
+		}
+		if p != start {
+			result = append(result, '-')
+			result = strconv.AppendInt(result, int64(p), 10)
+		}
+	}
+	return string(result)
 }
 
 // PortRange returns the UDP and TCP inclusive range of ephemeral ports used in

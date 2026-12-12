@@ -419,6 +419,103 @@ func TestReservePortWithoutPortSkipsReusablePorts(t *testing.T) {
 	}
 }
 
+func TestReservedPortsSyntax(t *testing.T) {
+	pm := NewPortManager()
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"48000\n48002\n", "48000,48002"},
+		{"\n\n48000,\n\n48002,\n", "48000,48002"},
+		{"010-0xA\n0XBEEF,017-020,", "8-10,15-16,48879"},
+		{"00000000000000000001-00000000000000000002", "1-2"},
+		{"\n\n", ""},
+	} {
+		if err := pm.SetReservedPorts(tc.input); err != nil {
+			t.Fatalf("SetReservedPorts(%q): %v", tc.input, err)
+		}
+		if got := pm.ReservedPorts(); got != tc.want {
+			t.Errorf("after %q got %q, want %q", tc.input, got, tc.want)
+		}
+	}
+
+	if err := pm.SetReservedPorts("48000"); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{
+		" ", " 48002\n", "48002\t\n", "48002 \n", "48002,\n 48003", "1\r\n",
+		",1", "1\n,2", "08", "1-08", "0b11", "0o10", "0x", "0x1_0",
+		"000000000000000000001", "1-000000000000000000002", "1-0x10000",
+	} {
+		if err := pm.SetReservedPorts(input); err == nil {
+			t.Errorf("accepted invalid reservation %q", input)
+		}
+		if got := pm.ReservedPorts(); got != "48000" {
+			t.Fatalf("after invalid write %q got %q, want 48000", input, got)
+		}
+	}
+}
+
+func TestReservedPortsShortWrite(t *testing.T) {
+	for _, tc := range []struct {
+		prefix string
+		n      int64
+		want   string
+	}{
+		{"1,48", 2, "1"},
+		{"1,48,", 2, "1"},
+		{"1,48-", 2, "1"},
+		{"1,48-50", 2, "1"},
+		{"1,48-50,", 8, "1,48-50"},
+	} {
+		pm := NewPortManager()
+		n, err := pm.WriteReservedPorts(tc.prefix, 0, int64(len(tc.prefix)+1))
+		if n != tc.n || err != nil || pm.ReservedPorts() != tc.want {
+			t.Errorf("truncated %q: got (%d, %v, %q), want (%d, nil, %q)", tc.prefix, n, err, pm.ReservedPorts(), tc.n, tc.want)
+		}
+	}
+}
+
+func TestReservedPorts(t *testing.T) {
+	pm := NewPortManager()
+	if err := pm.SetPortRange(62, 66); err != nil {
+		t.Fatal(err)
+	}
+	if err := pm.SetReservedPorts("66,62-64,0,63,65535\n"); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"0-65536", "65,1-0", "-1", "0-", "1,,2"} {
+		if err := pm.SetReservedPorts(invalid); err == nil {
+			t.Errorf("accepted invalid reservation %q", invalid)
+		}
+	}
+	if got := pm.ReservedPorts(); got != "0,62-64,66,65535" {
+		t.Fatalf("reservation after invalid writes: %q", got)
+	}
+	rng := cryptorand.RNGFrom(cryptorand.Reader)
+	port, err := pm.PickEphemeralPort(rng, func(p uint16) (bool, tcpip.Error) {
+		if p != 65 {
+			t.Fatalf("offered reserved port %d", p)
+		}
+		return true, nil
+	})
+	if err != nil || port != 65 {
+		t.Fatalf("automatic port = (%d, %v), want (65, nil)", port, err)
+	}
+	if err := pm.SetReservedPorts("0-65535"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.PickEphemeralPort(rng, func(uint16) (bool, tcpip.Error) { return true, nil }); err == nil {
+		t.Fatal("automatic reservation succeeded with no available port")
+	}
+	if err := pm.SetReservedPorts("\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.PickEphemeralPort(rng, func(p uint16) (bool, tcpip.Error) { return p == 64, nil }); err != nil {
+		t.Errorf("port 64 still reserved after clearing the list: %v", err)
+	}
+}
+
 func TestPickEphemeralPort(t *testing.T) {
 	const (
 		firstEphemeral    = 32000
