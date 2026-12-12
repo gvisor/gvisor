@@ -15,6 +15,7 @@
 package ipset
 
 import (
+	"container/heap"
 	"math/bits"
 	"slices"
 	"time"
@@ -56,10 +57,11 @@ type hashKey struct {
 //
 // +stateify savable
 type entry struct {
-	key        hashKey
-	sequence   uint64
-	prev, next int
-	nomatch    bool
+	key         hashKey
+	sequence    uint64
+	prev, next  int
+	expiryIndex int
+	nomatch     bool
 	extensionData
 }
 
@@ -101,29 +103,82 @@ type store struct {
 	first, last int
 	sequence    uint64
 	prefix      [2]prefixSet
-	// purgeAt is the entry count at which the next add looks for expired
-	// elements.
-	purgeAt int
+	expiring    []int
 }
 
 func (st *store) init() {
 	st.index = make(map[hashKey]int)
 	st.first, st.last = -1, -1
-	st.purgeAt = 1024
 }
 
-// liveCount counts the elements that have not timed out.
+type expiryHeap struct{ *store }
+
+func (h expiryHeap) Len() int { return len(h.expiring) }
+
+func (h expiryHeap) Less(i, j int) bool {
+	return h.entries[h.expiring[i]].expires < h.entries[h.expiring[j]].expires
+}
+
+func (h expiryHeap) Swap(i, j int) {
+	h.expiring[i], h.expiring[j] = h.expiring[j], h.expiring[i]
+	h.entries[h.expiring[i]].expiryIndex = i
+	h.entries[h.expiring[j]].expiryIndex = j
+}
+
+func (h expiryHeap) Push(x any) {
+	i := x.(int)
+	h.entries[i].expiryIndex = len(h.expiring)
+	h.expiring = append(h.expiring, i)
+}
+
+func (h expiryHeap) Pop() any {
+	last := len(h.expiring) - 1
+	i := h.expiring[last]
+	h.expiring = h.expiring[:last]
+	return i
+}
+
+func (st *store) setExtensions(s *Set, i int, x *ext) {
+	e := &st.entries[i]
+	timed := e.expires != 0
+	var now time.Duration
+	if s.withTimeout && x.timeout != 0 {
+		now = s.now()
+	}
+	s.initExtensions(&e.extensionData, x, now)
+	switch {
+	case timed && e.expires != 0:
+		heap.Fix(expiryHeap{st}, e.expiryIndex)
+	case timed:
+		heap.Remove(expiryHeap{st}, e.expiryIndex)
+	case e.expires != 0:
+		heap.Push(expiryHeap{st}, i)
+	}
+}
+
+// +checklocks:s.mu
 func (st *store) liveCount(s *Set, now time.Duration) int {
-	if !s.withTimeout {
+	if len(st.expiring) == 0 || st.entries[st.expiring[0]].expires > now {
 		return len(st.entries)
 	}
+	c := Cursor{set: s, slot: st.first, end: st.sequence}
+	c.attach()
+	defer delete(st.cursors, &c)
 	n := 0
-	for i := range st.entries {
-		if !s.expired(&st.entries[i].extensionData, now) {
-			n++
+	for {
+		for range 64 {
+			if c.slot < 0 || st.entries[c.slot].sequence > c.end {
+				return n
+			}
+			e := &st.entries[c.slot]
+			if !expiredAt(e.expires, now) {
+				n++
+			}
+			c.slot = e.next
 		}
+		s.mu.Unlock()
+		s.mu.Lock()
 	}
-	return n
 }
 
 func (st *store) link(prev, next int) {
@@ -139,7 +194,7 @@ func (st *store) link(prev, next int) {
 	}
 }
 
-func (st *store) insert(s *Set, e entry) {
+func (st *store) insert(s *Set, e entry, x *ext) {
 	i := len(st.entries)
 	st.sequence++
 	e.sequence = st.sequence
@@ -148,10 +203,14 @@ func (st *store) insert(s *Set, e entry) {
 	st.link(i, -1)
 	st.index[e.key] = i
 	st.track(s, &e.key, true)
+	st.setExtensions(s, i, x)
 }
 
 func (st *store) remove(s *Set, i int) {
 	e := &st.entries[i]
+	if e.expires != 0 {
+		heap.Remove(expiryHeap{st}, e.expiryIndex)
+	}
 	delete(st.index, e.key)
 	st.track(s, &e.key, false)
 	st.link(e.prev, e.next)
@@ -166,6 +225,9 @@ func (st *store) remove(s *Set, i int) {
 	}
 	if i != last {
 		*e = st.entries[last]
+		if e.expires != 0 {
+			st.expiring[e.expiryIndex] = i
+		}
 		st.index[e.key] = i
 		st.link(e.prev, i)
 		st.link(i, e.next)
@@ -201,18 +263,9 @@ func (st *store) flush() {
 	clear(st.index)
 	clear(st.entries)
 	st.entries = st.entries[:0]
+	st.expiring = st.expiring[:0]
 	st.first, st.last = -1, -1
 	st.prefix = [2]prefixSet{}
-}
-
-// purgeExpired removes the elements that have timed out.
-func (st *store) purgeExpired(s *Set, now time.Duration) {
-	for i := len(st.entries) - 1; i >= 0; i-- {
-		if s.expired(&st.entries[i].extensionData, now) {
-			st.remove(s, i)
-		}
-	}
-	st.purgeAt = max(1024, 2*len(st.entries))
 }
 
 // createHash fills the hash part of a set from a create request. It is the
@@ -278,13 +331,12 @@ func (st *store) hashAdd(s *Set, k hashKey, nomatch bool, x *ext, flags uint32, 
 				return -ErrExist
 			}
 			e.nomatch = nomatch
-			s.initExtensions(&e.extensionData, x, now)
+			st.setExtensions(s, i, x)
 			return 0
 		}
 		st.remove(s, i)
-	}
-	if s.withTimeout && (len(st.entries) >= st.purgeAt || len(st.entries) >= int(s.maxElem)) {
-		st.purgeExpired(s, now)
+	} else if len(st.expiring) != 0 && st.entries[st.expiring[0]].expires <= now {
+		st.remove(s, st.expiring[0])
 	}
 	if len(st.entries) >= int(s.maxElem) {
 		if !s.forceadd || len(st.entries) == 0 {
@@ -292,9 +344,7 @@ func (st *store) hashAdd(s *Set, k hashKey, nomatch bool, x *ext, flags uint32, 
 		}
 		st.remove(s, st.first)
 	}
-	e := entry{key: k, nomatch: nomatch}
-	s.initExtensions(&e.extensionData, x, now)
-	st.insert(s, e)
+	st.insert(s, entry{key: k, nomatch: nomatch}, x)
 	return 0
 }
 
