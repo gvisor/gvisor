@@ -840,3 +840,12 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 		})
 	}
 }
+
+func TestNewHandlesHostSettings(t *testing.T) {
+	conf := &config.Config{
+		HostSettings: config.HostSettingsPolicy(-1),
+	}
+	if _, err := New(conf, &Args{}); err == nil || !strings.Contains(err.Error(), "host settings:") {
+		t.Errorf("New() with invalid HostSettingsPolicy error = %v, want error containing %q", err, "host settings:")
+	}
+}
