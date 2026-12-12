@@ -52,6 +52,9 @@ type CalibratedClock struct {
 	// +checklocks:mu
 	params Parameters
 
+	// +checklocks:mu
+	measuredFrequency uint64
+
 	// errorNS is the estimated clock error in nanoseconds.
 	//
 	// +checklocks:mu
@@ -120,6 +123,7 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 //
 // +checklocks:c.mu
 func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
+	c.measuredFrequency = actual.Frequency
 	if !c.ready || parked {
 		// when parked nothing has read the time for a whole interval, so
 		// assume errors have been compensated and recalibrate from scratch
@@ -348,16 +352,13 @@ func (c *CalibratedClocks) TSCSnapshot() (TSCSnapshot, bool) {
 	rt := c.realtime
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
-	if !rt.ready || len(rt.ref.samples) < 2 {
+	if !rt.ready || len(rt.ref.samples) < 2 || rt.measuredFrequency == 0 {
 		return TSCSnapshot{}, false
 	}
-	p := rt.params
-
-	// p.BaseCycles comes from tscCycleClock, which reports the guest TSC,
-	// so it is already in the snapshot's domain.
+	newest := rt.ref.samples[len(rt.ref.samples)-1]
 	return TSCSnapshot{
-		Cycle:        uint64(p.BaseCycles),
-		RealtimeNsec: uint64(p.BaseRef),
-		Frequency:    p.Frequency,
+		Cycle:        uint64(newest.after),
+		RealtimeNsec: uint64(newest.ref),
+		Frequency:    rt.measuredFrequency,
 	}, true
 }
