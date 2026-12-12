@@ -300,6 +300,42 @@ func openLogSysctl(t *testing.T, s *testutil.System, name string) *vfs.FileDescr
 	return fd
 }
 
+func TestLogSysctlPermissionsUseEffectiveUID(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	withOverride := auth.NewUserCredentials(1000, 1000, nil, nil, s.Creds.UserNamespace)
+	withOverride.EffectiveCaps = auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	fsRoot := withOverride.Fork()
+	fsRoot.FilesystemKUID = auth.RootKUID
+	fsRoot.EffectiveCaps = 0
+	effectiveRoot := s.Creds.Fork()
+	effectiveRoot.FilesystemKUID = 1000
+	effectiveRoot.EffectiveCaps = 0
+	for _, name := range []string{"printk", "printk_devkmsg", "dmesg_restrict"} {
+		t.Run(name, func(t *testing.T) {
+			path := s.PathOpAtRoot("/proc/sys/kernel/" + name)
+			for _, creds := range []*auth.Credentials{withOverride, fsRoot} {
+				fd, err := s.VFS.OpenAt(s.Ctx, creds, path, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+				if err == nil {
+					fd.DecRef(s.Ctx)
+				}
+				if !linuxerr.Equals(linuxerr.EACCES, err) {
+					t.Errorf("open for write with fsuid %d: got %v, want EACCES", creds.FilesystemKUID, err)
+				}
+			}
+			fd, err := s.VFS.OpenAt(s.Ctx, effectiveRoot, path, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+			if err != nil {
+				t.Fatalf("open as effective root: %v", err)
+			}
+			defer fd.DecRef(s.Ctx)
+			ctx := auth.ContextWithCredentials(s.Ctx, withOverride)
+			if _, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("1\n")), vfs.WriteOptions{}); !linuxerr.Equals(linuxerr.EPERM, err) {
+				t.Errorf("write as non-root through root's fd: got %v, want EPERM", err)
+			}
+		})
+	}
+}
+
 func TestNumericLogSysctlPosition(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
