@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 func TestOOMScoreUsesLimitWithoutOverflow(t *testing.T) {
@@ -316,6 +317,42 @@ func TestReclaimProgressAfterLoweringMax(t *testing.T) {
 		if got, ooms := mgr.ResidentSetSize(), m.events[memoryOOM].Load(); got != scan.want || ooms != 0 {
 			t.Fatalf("scan %d: RSS %d, OOMs %d, want RSS %d and no OOM", i, got, ooms, scan.want)
 		}
+	}
+}
+
+type swapQuotaAfterBatch struct {
+	*memory
+	attempts int
+}
+
+func (s *swapQuotaAfterBatch) SwapFull() bool {
+	s.attempts++
+	return s.attempts > 256
+}
+
+func TestUnmapDuringFailedReclaimAvoidsOOM(t *testing.T) {
+	ctx := contexttest.Context(t)
+	data := make([]byte, 257*hostarch.PageSize)
+	if _, err := rand.NewChaCha8([32]byte{}).Read(data); err != nil {
+		t.Fatal(err)
+	}
+	m, mgr := reclaimTestGroup(t, ctx, data)
+	account := &swapQuotaAfterBatch{memory: m}
+	pgalloc.MemoryFileFromContext(ctx).SetSwapAccount(m.id, account)
+	m.swap.eventsFile = &eventFile{c: m.c}
+	entry := waiter.NewFunctionEntry(waiter.EventPri, func(waiter.EventMask) {
+		if err := mgr.MUnmap(ctx, 0, uint64(platform.FromContext(ctx).MaxUserAddress().RoundDown())); err != nil {
+			t.Errorf("unmap after failed reclaim: %v", err)
+		}
+	})
+	m.swap.eventsFile.notifyQueue.EventRegister(&entry)
+	defer m.swap.eventsFile.notifyQueue.EventUnregister(&entry)
+	m.c.fs.checkMemoryLimits(ctx, []*memory{m})
+	if got := mgr.ResidentSetSize(); got != 0 || mgr.SwappedBytes() != 0 {
+		t.Fatalf("after failed reclaim and unmap: RSS %d, swapped %d, want both zero", got, mgr.SwappedBytes())
+	}
+	if got := m.events[memoryOOM].Load(); got != 0 {
+		t.Fatalf("recorded %d OOMs after the charge was released", got)
 	}
 }
 
