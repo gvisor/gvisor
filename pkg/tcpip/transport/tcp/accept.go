@@ -213,6 +213,11 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 	}
 
 	n = newEndpoint(l.stack, l.protocol, netProto, queue)
+	if err := n.ops.SetBindToDevice(int32(flow.BoundNIC)); err != nil {
+		route.Release()
+		n.Close()
+		return nil, err // +checklocksignore
+	}
 	n.mu.Lock()
 	n.ops.SetV6Only(l.v6Only)
 	n.TransportEndpointInfo.ID = s.id
