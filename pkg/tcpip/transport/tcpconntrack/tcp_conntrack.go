@@ -67,14 +67,15 @@ type TCB struct {
 	handlerReply    func(tcb *TCB, hdr header.TCP, dataLen int) Result `state:"nosave"`
 	handlerOriginal func(tcb *TCB, hdr header.TCP, dataLen int) Result `state:"nosave"`
 
-	// firstFin holds a pointer to the first stream to send a FIN.
+	// firstFin identifies the stream that started the close. Once set,
+	// the old sequence and ACK windows no longer constrain resets.
 	firstFin *stream
 
-	// A sender may abort immediately after sending data or a FIN, before
-	// the peer acknowledges the segment ending at lastEnd.
-	lastEnd           seqnum.Value
-	lastSentDataOrFIN bool
-	lastDirReply      bool
+	// A sender can abort at the end of its last ACK-bearing segment,
+	// even if that segment carried no data.
+	lastEnd      seqnum.Value
+	lastACK      bool
+	lastDirReply bool
 
 	// lastRST is true if the last segment that set the reset state, or that was
 	// accepted in the reset state, had the RST flag set.
@@ -423,13 +424,18 @@ func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Resu
 	s := seqnum.Value(tcp.SequenceNumber())
 	flags := tcp.Flags()
 	if flags&header.TCPFlagRst != 0 {
-		aborting := t.lastSentDataOrFIN && t.lastDirReply == (sender == &t.reply) && s == t.lastEnd
-		if aborting && flags&header.TCPFlagAck != 0 && !receiver.ackAcceptable(seqnum.Value(tcp.AckNumber()), sender.maxWin) {
-			return ResultAlive
-		}
-		t.lastSentDataOrFIN = false
-		if (s != sender.una && !aborting) || !sender.acceptable(s, 0) {
-			return ResultAlive
+		if t.firstFin == nil {
+			if !sender.acceptable(s, 0) {
+				return ResultAlive
+			}
+			aborting := t.lastACK && t.lastDirReply == (sender == &t.reply) && s == t.lastEnd
+			if aborting && flags&header.TCPFlagAck != 0 && !receiver.ackAcceptable(seqnum.Value(tcp.AckNumber()), sender.maxWin) {
+				return ResultAlive
+			}
+			t.lastACK = false
+			if s != sender.una && !aborting {
+				return ResultAlive
+			}
 		}
 		sender.rstSeen = true
 		return ResultReset
@@ -467,10 +473,9 @@ func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Resu
 		receiver.end = end
 	}
 
-	length := logicalLen(flags, dataLen)
 	t.lastDirReply = sender == &t.reply
-	t.lastEnd = s.Add(length)
-	t.lastSentDataOrFIN = length != 0
+	t.lastEnd = s.Add(logicalLen(flags, dataLen))
+	t.lastACK = true
 
 	// Only send progress is limited by the receive window. An abort
 	// follows the full segment, even if it retransmitted acknowledged bytes.

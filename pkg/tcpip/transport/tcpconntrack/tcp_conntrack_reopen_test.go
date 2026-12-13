@@ -108,9 +108,9 @@ func TestResetImmediatelyAfterOverlappingRetransmission(t *testing.T) {
 	}{
 		{"inside retransmitted data", header.TCPFlagAck, 6, 1007, tcpconntrack.ResultAlive},
 		{"at retransmitted data end", header.TCPFlagAck, 6, 1009, tcpconntrack.ResultReset},
-		{"before FIN", header.TCPFlagAck | header.TCPFlagFin, 6, 1009, tcpconntrack.ResultAlive},
+		{"at FIN sequence", header.TCPFlagAck | header.TCPFlagFin, 6, 1009, tcpconntrack.ResultReset},
 		{"after FIN", header.TCPFlagAck | header.TCPFlagFin, 6, 1010, tcpconntrack.ResultReset},
-		{"after FIN outside window", header.TCPFlagAck | header.TCPFlagFin, 4, 1010, tcpconntrack.ResultAlive},
+		{"after FIN outside window", header.TCPFlagAck | header.TCPFlagFin, 4, 1010, tcpconntrack.ResultReset},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tcb := connected(t, 1000, 5000, 8, 8)

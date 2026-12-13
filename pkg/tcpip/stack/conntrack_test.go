@@ -595,6 +595,18 @@ func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
 	unacknowledgedFinResetHistory := append(append([]ctSegment{}, ctHandshake...),
 		ctSegment{flags: header.TCPFlagFin | header.TCPFlagAck, seq: 5001, ack: 1001},
 		ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, seq: 5002, ack: 1001})
+	clientData := ctSegment{fromClient: true, flags: header.TCPFlagAck, seq: 1001, ack: 5001, data: []byte("request")}
+	pureACKHistory := append(append([]ctSegment{}, ctHandshake...), clientData,
+		ctSegment{flags: header.TCPFlagAck, seq: 5001, ack: 1001, data: []byte("reply")},
+		ctSegment{fromClient: true, flags: header.TCPFlagAck, seq: 1008, ack: 5006})
+	clientAbort := ctSegment{fromClient: true, flags: header.TCPFlagRst | header.TCPFlagAck, seq: 1008, ack: 5006}
+	resetAfterPureACK := append(pureACKHistory, clientAbort)
+	resetAfterOldRST := append(append([]ctSegment{}, pureACKHistory...),
+		ctSegment{fromClient: true, flags: header.TCPFlagRst, seq: 1000}, clientAbort)
+	resetAfterCrossedFIN := append(append([]ctSegment{}, ctHandshake...),
+		ctSegment{flags: header.TCPFlagFin | header.TCPFlagAck, seq: 5001, ack: 1001, data: []byte("reply")},
+		clientData,
+		ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, seq: 5007, ack: 1008})
 	closedHistory := append(append([]ctSegment{}, ctHandshake...), ctClose...)
 	tests := []struct {
 		name     string
@@ -612,6 +624,9 @@ func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
 		{"after a reset from the client and a stale ACK", resetClientStaleAckHistory, tcpconntrack.ResultReset, syn, true},
 		{"after a FIN and a reset from the responder", finResetReplyHistory, tcpconntrack.ResultReset, syn, true},
 		{"after an unacknowledged FIN and a reset from the responder", unacknowledgedFinResetHistory, tcpconntrack.ResultReset, syn, true},
+		{"after a client reset following a pure ACK with data in flight", resetAfterPureACK, tcpconntrack.ResultReset, syn, true},
+		{"after a client reset following a pure ACK and a stale RST", resetAfterOldRST, tcpconntrack.ResultReset, syn, true},
+		{"after a responder reset when its FIN crossed client data", resetAfterCrossedFIN, tcpconntrack.ResultReset, syn, true},
 		{"during the handshake", ctHandshake[:1], tcpconntrack.ResultConnecting, syn, false},
 		{"after a refused handshake", refusedHistory, tcpconntrack.ResultReset, syn, true},
 		{"in the reply direction after a refused handshake", refusedHistory, tcpconntrack.ResultReset, ctSegment{flags: header.TCPFlagSyn, seq: 7000}, true},
