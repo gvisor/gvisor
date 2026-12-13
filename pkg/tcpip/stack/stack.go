@@ -1358,7 +1358,7 @@ func (s *Stack) SetNICName(id tcpip.NICID, name string) tcpip.Error {
 }
 
 // MTUChange describes the IPv6 state that SetNICMTU removed from a NIC when
-// the new MTU stopped IPv6 on it. Only bounded non-loopback NICs can be affected.
+// the new MTU stopped IPv6 on it.
 type MTUChange struct {
 	// RemovedAddresses are the IPv6 addresses removed from the NIC when IPv6 was stopped.
 	RemovedAddresses []tcpip.ProtocolAddress

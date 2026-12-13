@@ -304,6 +304,9 @@ func addLinkEndpointToStackWithMTU(t *testing.T, s *stack.Stack, mtu uint32) *ch
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}) = %s", nicID, v4Addr, err)
 	}
 
+	if mtu < header.IPv6MinimumMTU {
+		return e
+	}
 	v6Addr := tcpip.ProtocolAddress{Protocol: header.IPv6ProtocolNumber, AddressWithPrefix: localIPv6AddrWithPrefix}
 	if err := s.AddProtocolAddress(nicID, v6Addr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}) = %s", nicID, v6Addr, err)

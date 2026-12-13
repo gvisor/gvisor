@@ -39,9 +39,7 @@ var (
 	}
 )
 
-// newMTUTestStack returns a stack with one NIC that has MTU bounds, as a link
-// that the guest can resize has. The NIC has an IPv4 address and an IPv6
-// address, and it generates an IPv6 link-local address.
+// newMTUTestStack returns a stack with one MTU-bounded NIC that generates an IPv6 link-local address.
 func newMTUTestStack(t *testing.T, mtu uint32, minMTU uint32) *stack.Stack {
 	t.Helper()
 	return newMTUTestStackWithBounds(t, mtu, minMTU, 65535)
@@ -83,7 +81,16 @@ func hasLinkLocal(addrs []netip.Addr) bool {
 }
 
 func TestSetNICMTUBelow1280StopsIPv6UntilTheMTUReturns(t *testing.T) {
-	s := newMTUTestStack(t, 1500, header.IPv4MinimumMTU)
+	t.Run("bounded", func(t *testing.T) {
+		testIPv6MTUChange(t, newMTUTestStack(t, 1500, header.IPv4MinimumMTU))
+	})
+	t.Run("unbounded", func(t *testing.T) {
+		testIPv6MTUChange(t, newMTUTestStackWithBounds(t, 1500, 0, 0))
+	})
+}
+
+func testIPv6MTUChange(t *testing.T, s *stack.Stack) {
+	t.Helper()
 	if err := s.AddProtocolAddress(mtuTestNIC, mtuTestIPv6, stack.AddressProperties{}); err != nil {
 		t.Fatalf("add the IPv6 address: %v", err)
 	}
@@ -161,19 +168,6 @@ func TestNICCreatedBelow1280HasNoIPv6(t *testing.T) {
 	}
 	if got := ipv6Addresses(s); !hasLinkLocal(got) {
 		t.Errorf("IPv6 addresses after the MTU rises to 1500 = %v, want a link-local address", got)
-	}
-}
-
-func TestNICWithoutMTUBoundsKeepsIPv6AtALowMTU(t *testing.T) {
-	s := newMTUTestStackWithBounds(t, 1500, 0, 0)
-	if err := s.EnableNIC(mtuTestNIC); err != nil {
-		t.Fatalf("EnableNIC: %v", err)
-	}
-	if _, err := s.SetNICMTU(mtuTestNIC, 1000); err != nil {
-		t.Fatal(err)
-	}
-	if got := ipv6Addresses(s); !hasLinkLocal(got) {
-		t.Errorf("IPv6 addresses at MTU 1000 without bounds = %v, want the link-local address to stay", got)
 	}
 }
 

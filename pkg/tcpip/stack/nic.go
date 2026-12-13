@@ -207,9 +207,6 @@ func newNIC(stack *Stack, id tcpip.NICID, ep LinkEndpoint, opts NICOptions) *nic
 		qDisc = &delegatingQueueingDiscipline{LinkWriter: ep}
 	}
 
-	// TODO(b/143357959): RFC 8200 section 5 requires that IPv6 endpoints
-	// observe an MTU of at least 1280 bytes. Ensure that this requirement
-	// of IPv6 is supported on this endpoint's LinkEndpoint.
 	nic := &nic{
 		NetworkLinkEndpoint:              ep,
 		stack:                            stack,
@@ -354,14 +351,9 @@ func (n *nic) enableLocked() tcpip.Error {
 	return nil
 }
 
-// ipv6Blocked reports whether n's MTU stops the network protocol proto. Only
-// IPv6 can be stopped. A NIC without MTU bounds, and a loopback NIC, keep
-// IPv6 at every MTU.
+// ipv6Blocked reports whether the link MTU prevents use of proto.
 func (n *nic) ipv6Blocked(proto tcpip.NetworkProtocolNumber) bool {
-	if proto != header.IPv6ProtocolNumber || (n.minMTU == 0 && n.maxMTU == 0) || n.IsLoopback() {
-		return false
-	}
-	return n.MTU() < header.IPv6MinimumMTU
+	return proto == header.IPv6ProtocolNumber && n.MTU() < header.IPv6MinimumMTU && !n.IsLoopback()
 }
 
 // ipv6MTUChanged applies a change of n's MTU from oldMTU to the current MTU.
@@ -372,7 +364,7 @@ func (n *nic) ipv6Blocked(proto tcpip.NetworkProtocolNumber) bool {
 // AutoGenLinkLocal. It returns the addresses and routes it removed. The
 // caller holds Stack.mu.
 func (n *nic) ipv6MTUChanged(oldMTU uint32) (removedAddresses []tcpip.ProtocolAddress, removedRoutes []tcpip.Route) {
-	if (n.minMTU == 0 && n.maxMTU == 0) || n.IsLoopback() {
+	if n.IsLoopback() {
 		return nil, nil
 	}
 	wasBlocked := oldMTU < header.IPv6MinimumMTU

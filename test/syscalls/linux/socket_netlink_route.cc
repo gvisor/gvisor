@@ -5779,6 +5779,46 @@ PosixErrorOr<std::pair<int, int>> UpVethPair() {
   return std::make_pair(veth1, veth2);
 }
 
+TEST(NetlinkRouteTest, VethIPv6MinimumMTU) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  const DisableSave ds;
+
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  const int peer = ASSERT_NO_ERRNO_AND_VALUE(UpVethPair()).second;
+  const Link link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName("veth1"));
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const std::string addr = AddrBytes(AF_INET6, "fd00::1");
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(),
+                                   addr.size()));
+  ASSERT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, AF_INET6, link.index, 64, addr)));
+
+  MtuRequest req = GetMtuRequest(link, RTM_SETLINK, 1279);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, AF_INET6, link.index, 64, addr)));
+  EXPECT_THAT(LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(),
+                               addr.size()),
+              PosixErrorIs(EINVAL, _));
+  const std::string peer_addr = AddrBytes(AF_INET6, "fd00::2");
+  EXPECT_NO_ERRNO(LinkAddLocalAddr(fd, peer, AF_INET6, 64, peer_addr.data(),
+                                   peer_addr.size()));
+
+  req = GetMtuRequest(link, RTM_SETLINK, 1280);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  EXPECT_NO_ERRNO(LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(),
+                                   addr.size()));
+}
+
 // A new route to a destination that already has a route through another
 // interface is announced without NLM_F_EXCL (fib_table_insert,
 // fib6_add_rt2node).
