@@ -985,6 +985,32 @@ TEST(SigactionTest, ProtectionPreservesWarmPagesButNotColdNeighbors) {
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
+TEST(SigactionTest, Arm64AbortsOutsideUserspaceReportLevelZeroTranslation) {
+  const auto rest = [] {
+    struct sigaction sa = {};
+    sa.sa_sigaction = RecordFault;
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
+
+    void* addr = reinterpret_cast<void*>(0xffffffffffff0000ULL);
+    for (FaultAccess access : {FaultAccess::kRead, FaultAccess::kWrite,
+                               FaultAccess::kExecute}) {
+      ResetFaultObservation();
+      TriggerFault(addr, access);
+      TEST_CHECK(fault_signo == SIGSEGV);
+      TEST_CHECK(fault_code == SEGV_MAPERR);
+      TEST_CHECK(fault_saw_esr);
+      const uint64_t ec = access == FaultAccess::kExecute
+                              ? kEsrECInstructionAbort
+                              : kEsrECDataAbort;
+      const uint64_t wnr = access == FaultAccess::kWrite ? kEsrWnR : 0;
+      TEST_CHECK(fault_esr == ((ec << kEsrECShift) | kEsrIL | wnr |
+                               kEsrDFSCTranslation));
+    }
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
 TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
   const auto platform = GvisorPlatform();
   SKIP_IF(platform != Platform::kNative && platform != Platform::kKVM);
@@ -1039,7 +1065,7 @@ TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
-TEST(SigactionTest, Arm64DebugPreservesFaultLatchAndAlignmentReplacesIt) {
+TEST(SigactionTest, Arm64FaultLatchAcrossSynchronousExceptions) {
   const auto rest = [] {
     struct sigaction sa = {};
     sa.sa_sigaction = RecordFault;
@@ -1047,6 +1073,8 @@ TEST(SigactionTest, Arm64DebugPreservesFaultLatchAndAlignmentReplacesIt) {
     TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
     TEST_PCHECK(sigaction(SIGTRAP, &sa, nullptr) == 0);
     TEST_PCHECK(sigaction(SIGBUS, &sa, nullptr) == 0);
+    TEST_PCHECK(sigaction(SIGILL, &sa, nullptr) == 0);
+    TEST_PCHECK(sigaction(SIGUSR1, &sa, nullptr) == 0);
 
     void* page =
         mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1087,6 +1115,25 @@ TEST(SigactionTest, Arm64DebugPreservesFaultLatchAndAlignmentReplacesIt) {
     TEST_CHECK(fault_saw_fpsimd);
     TEST_CHECK(fault_saw_esr);
     TEST_CHECK((fault_esr >> kEsrECShift) == 0x22);
+
+    // UDF clears the latch for both SIGILL and subsequent signals.
+    ResetFaultObservation();
+    if (sigsetjmp(fault_jmp, 1) == 0) {
+      asm volatile("udf #0" ::: "memory");
+      TEST_CHECK(false);
+    }
+    TEST_CHECK(fault_signo == SIGILL);
+    TEST_CHECK(fault_frame_addr == 0);
+    TEST_CHECK(!fault_saw_esr);
+
+    ResetFaultObservation();
+    if (sigsetjmp(fault_jmp, 1) == 0) {
+      TEST_PCHECK(raise(SIGUSR1) == 0);
+      TEST_CHECK(false);
+    }
+    TEST_CHECK(fault_signo == SIGUSR1);
+    TEST_CHECK(fault_frame_addr == 0);
+    TEST_CHECK(!fault_saw_esr);
     TEST_PCHECK(munmap(page, kPageSize) == 0);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));

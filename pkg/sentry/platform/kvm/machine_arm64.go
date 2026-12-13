@@ -228,8 +228,21 @@ func (c *vCPU) fault(vector ring0.Vector, signal int32, info *linux.SignalInfo) 
 	*info = linux.SignalInfo{Signo: signal}
 	info.SetAddr(uint64(faultAddr))
 	accessType := hostarch.AccessType{}
-	if signal == int32(unix.SIGSEGV) {
+	switch vector {
+	case ring0.PageFault:
 		accessType = hostarch.ESRAccessType(uint64(code))
+		if hostarch.UntaggedUserAddr(hostarch.Addr(faultAddr)) >= hostarch.Addr(ring0.MaximumUserAddress) {
+			// Report a level-0 translation fault so the ESR cannot reveal
+			// which privileged TTBR1 mappings are present.
+			mask := uintptr(_ESR_ELx_EC_MASK | _ESR_ELx_IL)
+			if !accessType.Execute {
+				mask |= _ESR_ELx_CM | _ESR_ELx_WNR
+			}
+			code = code&mask | _ESR_SEGV_MAPERR_L0
+		}
+	case ring0.El0SyncUndef:
+		// An undefined instruction clears the saved ESR, including IL.
+		code = 0
 	}
 
 	ret := code & _ESR_ELx_FSC
