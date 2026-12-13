@@ -158,8 +158,6 @@ go_test(
         "//pkg/sentry/socket/netstack",
         "//pkg/sentry/vfs",
         "//pkg/tcpip",
-        "//pkg/tcpip/network/ipv4",
-        "//pkg/tcpip/network/ipv6",
         "//pkg/tcpip/stack",
         "//pkg/usermem",
     ],
