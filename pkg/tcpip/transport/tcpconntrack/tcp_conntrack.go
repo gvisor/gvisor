@@ -424,6 +424,9 @@ func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Resu
 	flags := tcp.Flags()
 	if flags&header.TCPFlagRst != 0 {
 		aborting := t.lastSentDataOrFIN && t.lastDirReply == (sender == &t.reply) && s == t.lastEnd
+		if aborting && flags&header.TCPFlagAck != 0 && !receiver.ackAcceptable(seqnum.Value(tcp.AckNumber()), sender.maxWin) {
+			return ResultAlive
+		}
 		t.lastSentDataOrFIN = false
 		if (s != sender.una && !aborting) || !sender.acceptable(s, 0) {
 			return ResultAlive
