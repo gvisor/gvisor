@@ -861,6 +861,38 @@ func TestParkEndsBootCorrection(t *testing.T) {
 	}
 }
 
+func TestMonotonicFloorAcrossCounterRegression(t *testing.T) {
+	const freq = 3_000_000_000
+	fake := &fakePrimedRefClocks{}
+	c := newFakeCalibratedClocks(fake, false)
+	c.Update(true)
+	fake.advance(ApproxUpdateInterval, freq)
+	if res := c.Update(false); !res.MonotonicOk {
+		t.Fatal("initial calibration failed")
+	}
+
+	fake.cycles += freq / 1000
+	want := int64(ApproxUpdateInterval + stdtime.Millisecond)
+	if got, err := c.GetTime(Monotonic); err != nil || got != want {
+		t.Fatalf("advanced counter read = (%d, %v), want %d", got, err, want)
+	}
+	fake.cycles -= freq / 1000
+	if got, err := c.GetTime(Monotonic); err != nil || got != want {
+		t.Errorf("regressed counter read = (%d, %v), want %d", got, err, want)
+	}
+	c.Park()
+	if res := c.Update(true); res.MonotonicOk {
+		t.Errorf("published parameters below the last read: %+v", res.Monotonic)
+	}
+	if got, err := c.GetTime(Monotonic); err != nil || got != want {
+		t.Errorf("fallback read = (%d, %v), want %d", got, err, want)
+	}
+	fake.advance(ApproxUpdateInterval, freq)
+	if res := c.Update(false); !res.MonotonicOk || res.Monotonic.BaseRef != fake.monoNS {
+		t.Errorf("calibration after catch-up = %+v, want %d ns", res, fake.monoNS)
+	}
+}
+
 func TestParkKeepsLastVDSORead(t *testing.T) {
 	const freq = 24_000_000
 	fake := &fakePrimedRefClocks{}

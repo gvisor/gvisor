@@ -42,6 +42,8 @@ type CalibratedClock struct {
 	// the owning mutex for the sampler's fields and methods.
 	ref *sampler
 
+	// The guest and host TSCs may not be perfectly synchronized. Keep one
+	// floor for Sentry reads, fallback, and new vDSO parameters.
 	monotonicFloor atomicbitops.Int64
 
 	// ready indicates that the fields below are ready for use calculating

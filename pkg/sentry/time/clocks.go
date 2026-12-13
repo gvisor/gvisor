@@ -62,7 +62,8 @@ type Clocks interface {
 	// GetTime returns the current time in nanoseconds for the given clock.
 	//
 	// Clocks implementations must support at least Monotonic and
-	// Realtime.
+	// Realtime. Monotonic reads must not go backwards, including across
+	// calibration changes and reference clock fallback.
 	GetTime(c ClockID) (int64, error)
 
 	// MonotonicRawEnabled reports whether this clock source tracks a distinct

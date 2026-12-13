@@ -98,9 +98,6 @@ type Timekeeper struct {
 	// only valid while restoring is true.
 	saveBoottime int64 `state:"nosave"`
 
-	// monotonicLowerBound is the lowerBound for monotonic time.
-	monotonicLowerBound atomicbitops.Int64 `state:"nosave"`
-
 	// restored, if non-nil, indicates that this Timekeeper was restored
 	// from a state file. The clocks are not set until restored is closed.
 	restored chan struct{} `state:"nosave"`
@@ -222,11 +219,9 @@ func (t *Timekeeper) SetClocks(c sentrytime.Clocks, params *VDSOParamPage) {
 	}
 
 	// In a restored sentry, monotonic and boot time stay at their values at
-	// save time until the kernel resumes; see Resume. Monotonic time then
-	// continues from there, so it must not go below this value either.
+	// save time until the kernel resumes; see Resume.
 	if t.restored != nil {
 		t.saveBoottime = t.saveMonotonic + t.boottimeOffset
-		t.monotonicLowerBound.Store(t.saveMonotonic)
 		t.restoring.Store(true)
 	}
 
@@ -609,21 +604,6 @@ func (t *Timekeeper) GetTime(c sentrytime.ClockID) (int64, error) {
 	now, err := t.clocks.GetTime(c)
 	if err == nil && c == sentrytime.Monotonic {
 		now += t.monotonicOffset
-		for {
-			// It's possible that the clock is shaky. This may be due to
-			// platform issues, e.g. the KVM platform relies on the guest
-			// TSC and host TSC, which may not be perfectly in sync. To
-			// work around this issue, ensure that the monotonic time is
-			// always bounded by the last time read.
-			oldLowerBound := t.monotonicLowerBound.Load()
-			if now < oldLowerBound {
-				now = oldLowerBound
-				break
-			}
-			if t.monotonicLowerBound.CompareAndSwap(oldLowerBound, now) {
-				break
-			}
-		}
 		if boottime {
 			now += t.boottimeOffset
 		}
