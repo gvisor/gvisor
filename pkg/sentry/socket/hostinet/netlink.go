@@ -170,6 +170,11 @@ func extractRoutes(routeMsgs []syscall.NetlinkMessage) ([]inet.Route, error) {
 				inetRoute.SrcAddr = attr.Value
 			case unix.RTA_GATEWAY:
 				inetRoute.GatewayAddr = attr.Value
+			case unix.RTA_TABLE:
+				if len(attr.Value) != 4 {
+					return nil, fmt.Errorf("RTM_GETROUTE returned RTA_TABLE with invalid length %d, want 4", len(attr.Value))
+				}
+				inetRoute.TableID = hostarch.ByteOrder.Uint32(attr.Value)
 			case unix.RTA_OIF:
 				expected := int(binary.Size(inetRoute.OutputInterface))
 				if len(attr.Value) != expected {

@@ -1228,7 +1228,7 @@ TEST(NetlinkRouteTest, GetRouteDump) {
         // If the test is running in a new network namespace, it will have only
         // the local route table.
         if (msg->rtm_table == RT_TABLE_MAIN ||
-            (!IsRunningOnGvisor() && msg->rtm_table == RT_TABLE_LOCAL)) {
+            msg->rtm_table == RT_TABLE_LOCAL) {
           routeFound = true;
           if (msg->rtm_dst_len) {
             dstFound = rtDstFound && dstFound;
@@ -1238,9 +1238,9 @@ TEST(NetlinkRouteTest, GetRouteDump) {
         }
       },
       false));
-  // At least one route found in main route table.
+  // At least one route found in the main or local table.
   EXPECT_TRUE(routeFound);
-  // Found RTA_DST for each route in main table.
+  // Found RTA_DST for each non-default route in either table.
   EXPECT_TRUE(dstFound);
   // RTA_DST should not be present for default routes.
   EXPECT_FALSE(defaultRouteDstFound);
