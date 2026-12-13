@@ -3326,11 +3326,16 @@ TEST_F(Cgroup2Test, MemorySwapPreservesAnonymousPages) {
   EXPECT_LE(peak, 4 * 1024 * 1024);
 
   ASSERT_NO_ERRNO(child.WriteControlFile("memory.swap.high", "0"));
-  void* fresh = mmap(nullptr, page, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  ASSERT_NE(fresh, MAP_FAILED);
-  *static_cast<volatile char*>(fresh) = 1;
-  ASSERT_THAT(munmap(fresh, page), SyscallSucceeds());
+  {
+    void* fresh =
+        mmap(nullptr, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(fresh, MAP_FAILED);
+    auto unmap_fresh =
+        Cleanup([&] { EXPECT_THAT(munmap(fresh, page), SyscallSucceeds()); });
+    ASSERT_THAT(mprotect(fresh, page, PROT_READ | PROT_WRITE),
+                SyscallSucceeds());
+    *static_cast<volatile char*>(fresh) = 1;
+  }
   ASSERT_NO_ERRNO(child.WriteControlFile("memory.swap.high", "max"));
   events = ASSERT_NO_ERRNO_AND_VALUE(
       child.ReadControlFile("memory.swap.events"));
