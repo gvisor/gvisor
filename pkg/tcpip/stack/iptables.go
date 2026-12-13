@@ -427,7 +427,7 @@ type IPTablesHook struct {
 }
 
 // +checkescape
-func (it *IPTables) checkHook(h IPTablesHook, nft NFTablesInterface) bool {
+func (it *IPTables) checkHook(h *IPTablesHook, nft NFTablesInterface) bool {
 	switch h.Packet.NetworkProtocolNumber {
 	case header.IPv4ProtocolNumber:
 		h.Family = IP
@@ -451,7 +451,7 @@ func (it *IPTables) checkHook(h IPTablesHook, nft NFTablesInterface) bool {
 	it.mu.RUnlock()
 	var accepted bool
 	if nft != nil {
-		accepted = nft.CheckIPHook(h)
+		accepted = nft.CheckIPHook(*h)
 	} else {
 		accepted = h.CheckLegacy()
 	}
@@ -471,7 +471,7 @@ func (it *IPTables) checkHook(h IPTablesHook, nft NFTablesInterface) bool {
 // getConnAndUpdate) can allocate.
 // +checkescape
 func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndpoint, inNicName string, nft NFTablesInterface) bool {
-	return it.checkHook(IPTablesHook{Packet: pkt, Hook: Prerouting, addressEP: addressEP, inName: inNicName}, nft)
+	return it.checkHook(&IPTablesHook{Packet: pkt, Hook: Prerouting, addressEP: addressEP, inName: inNicName}, nft)
 }
 
 // CheckInput performs the input hook on the packet.
@@ -486,7 +486,7 @@ func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndp
 // getConnAndUpdate) can allocate.
 // +checkescape
 func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string, nft NFTablesInterface) bool {
-	return it.checkHook(IPTablesHook{Packet: pkt, Hook: Input, inName: inNicName}, nft)
+	return it.checkHook(&IPTablesHook{Packet: pkt, Hook: Input, inName: inNicName}, nft)
 }
 
 // CheckForward performs the forward hook on the packet.
@@ -501,7 +501,7 @@ func (it *IPTables) CheckInput(pkt *PacketBuffer, inNicName string, nft NFTables
 // getConnAndUpdate) can allocate.
 // +checkescape
 func (it *IPTables) CheckForward(pkt *PacketBuffer, r *Route, inNicName, outNicName string, nft NFTablesInterface) bool {
-	return it.checkHook(IPTablesHook{Packet: pkt, Hook: Forward, Route: r, inName: inNicName, outName: outNicName}, nft)
+	return it.checkHook(&IPTablesHook{Packet: pkt, Hook: Forward, Route: r, inName: inNicName, outName: outNicName}, nft)
 }
 
 // CheckOutput performs the output hook on the packet.
@@ -516,7 +516,7 @@ func (it *IPTables) CheckForward(pkt *PacketBuffer, r *Route, inNicName, outNicN
 // getConnAndUpdate) can allocate.
 // +checkescape
 func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string, nft NFTablesInterface) bool {
-	return it.checkHook(IPTablesHook{Packet: pkt, Hook: Output, Route: r, outName: outNicName}, nft)
+	return it.checkHook(&IPTablesHook{Packet: pkt, Hook: Output, Route: r, outName: outNicName}, nft)
 }
 
 // CheckPostrouting performs the postrouting hook on the packet.
@@ -531,7 +531,7 @@ func (it *IPTables) CheckOutput(pkt *PacketBuffer, r *Route, outNicName string, 
 // getConnAndUpdate) can allocate.
 // +checkescape
 func (it *IPTables) CheckPostrouting(pkt *PacketBuffer, r *Route, addressEP AddressableEndpoint, outNicName string, nft NFTablesInterface) bool {
-	return it.checkHook(IPTablesHook{Packet: pkt, Hook: Postrouting, Route: r, addressEP: addressEP, outName: outNicName}, nft)
+	return it.checkHook(&IPTablesHook{Packet: pkt, Hook: Postrouting, Route: r, addressEP: addressEP, outName: outNicName}, nft)
 }
 
 // SharedHookOrders merges the packet's nftables snapshot with the legacy hooks.
