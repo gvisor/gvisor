@@ -584,11 +584,11 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32, yield func()) int {
 	if !e.has(HasIP) || (spec.hasIP2 && !e.has(HasIP2)) || (spec.hasPort && !e.has(HasPort)) {
 		return -ErrProtocol
 	}
-	if spec.name == "hash:ip" && s.family == FamilyIPv6 {
+	if !spec.ipNet && s.family == FamilyIPv6 {
 		if e.has(HasIPTo) {
 			return -ErrHashRangeUnsupported
 		}
-		if e.has(HasCIDR) && e.CIDR != 128 {
+		if e.has(HasCIDR) && !s.isHost(e.CIDR) {
 			return -ErrInvalidCIDR
 		}
 	}
@@ -626,7 +626,7 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32, yield func()) int {
 	nomatch := e.has(HasCadtFlags) && spec.features&featureNomatch != 0 && e.CadtFlags&CadtNomatch != 0
 
 	hasCIDR := e.has(HasCIDR)
-	if spec.name == "hash:ip" && s.family == FamilyIPv4 && (adt == AdtTest || e.has(HasIPTo)) {
+	if !spec.ipNet && s.family == FamilyIPv4 && (adt == AdtTest || e.has(HasIPTo)) {
 		hasCIDR = false
 	}
 	first, ret := s.newDimension(adt, e.IP, e.IPTo, e.has(HasIPTo), e.CIDR, hasCIDR, spec.ipNet)

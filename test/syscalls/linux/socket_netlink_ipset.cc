@@ -339,6 +339,70 @@ TEST(IPSetNetlinkTest, BitmapPortRejectsInapplicableIPAddress) {
       PosixErrorIs(IPSET_ERR_EXIST, _));
 }
 
+TEST(IPSetNetlinkTest, HashIPPortCIDRDependsOnAddressFamily) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+
+  uint32_t seq = 0;
+  for (int family : {AF_INET, AF_INET6}) {
+    SCOPED_TRACE(family);
+    const bool v4 = family == AF_INET;
+    NlNestedAttr attrs;
+    attrs.U8Attr(IPSET_ATTR_PROTOCOL, IPSET_PROTOCOL)
+        .StrAttr(IPSET_ATTR_SETNAME, v4 ? "ports4" : "ports6");
+    auto create = IPSetRequest(IPSET_CMD_CREATE, ++seq, NLM_F_ACK | NLM_F_EXCL,
+                               NlNestedAttr(attrs)
+                                   .StrAttr(IPSET_ATTR_TYPENAME, "hash:ip,port")
+                                   .U8Attr(IPSET_ATTR_FAMILY, family)
+                                   .U8Attr(IPSET_ATTR_REVISION, 0));
+    ASSERT_NO_ERRNO(
+        NetlinkRequestAckOrError(fd, seq, create.data(), create.size()));
+
+    auto submit = [&](uint8_t cmd, NlNestedAttr& element) {
+      const auto data = element.Build();
+      auto request = IPSetRequest(
+          cmd, ++seq, NLM_F_ACK | NLM_F_EXCL,
+          NlNestedAttr(attrs).RawAttr(IPSET_ATTR_DATA | NLA_F_NESTED,
+                                      data.data(), data.size()));
+      return NetlinkRequestAckOrError(fd, seq, request.data(), request.size());
+    };
+    constexpr uint8_t kIP[16] = {192, 0, 2, 1};
+    const uint16_t type = v4 ? IPSET_ATTR_IPADDR_IPV4 : IPSET_ATTR_IPADDR_IPV6;
+    const auto addr = NlNestedAttr()
+                          .RawAttr(type | NLA_F_NET_BYTEORDER, kIP, v4 ? 4 : 16)
+                          .Build();
+    NlNestedAttr host;
+    host.RawAttr(IPSET_ATTR_IP | NLA_F_NESTED, addr.data(), addr.size())
+        .U16Attr(IPSET_ATTR_PORT | NLA_F_NET_BYTEORDER, 80)
+        .U8Attr(IPSET_ATTR_PROTO, IPPROTO_TCP);
+    if (v4) {
+      host.U8Attr(IPSET_ATTR_CIDR, 0);
+      EXPECT_THAT(submit(IPSET_CMD_ADD, host),
+                  PosixErrorIs(IPSET_ERR_INVALID_CIDR, _));
+      constexpr uint8_t kEnd[] = {192, 0, 2, 2};
+      const auto end = NlNestedAttr()
+                           .RawAttr(type | NLA_F_NET_BYTEORDER, kEnd, sizeof(kEnd))
+                           .Build();
+      NlNestedAttr range(host);
+      range.RawAttr(IPSET_ATTR_IP_TO | NLA_F_NESTED, end.data(), end.size());
+      ASSERT_NO_ERRNO(submit(IPSET_CMD_ADD, range));
+      ASSERT_NO_ERRNO(submit(IPSET_CMD_TEST, host));
+      host.RawAttr(IPSET_ATTR_IP | NLA_F_NESTED, end.data(), end.size());
+      ASSERT_NO_ERRNO(submit(IPSET_CMD_TEST, host));
+    } else {
+      host.U8Attr(IPSET_ATTR_CIDR, 128);
+      ASSERT_NO_ERRNO(submit(IPSET_CMD_ADD, host));
+      ASSERT_NO_ERRNO(submit(IPSET_CMD_TEST, host));
+      host.U8Attr(IPSET_ATTR_CIDR, 64);
+      EXPECT_THAT(submit(IPSET_CMD_TEST, host), PosixErrorIs(IPSET_ERR_EXIST, _));
+      EXPECT_THAT(submit(IPSET_CMD_ADD, host),
+                  PosixErrorIs(IPSET_ERR_INVALID_CIDR, _));
+    }
+  }
+}
+
 TEST(IPSetNetlinkTest, HashNetNetRangesPreserveBothAddresses) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
   ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
