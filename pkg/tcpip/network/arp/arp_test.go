@@ -277,6 +277,20 @@ func TestDirectRequest(t *testing.T) {
 			isValid:        true,
 		},
 		{
+			name:           "AddressOnOtherNIC",
+			senderAddr:     remoteAddr,
+			senderLinkAddr: remoteLinkAddr,
+			targetAddr:     testutil.MustParse4("192.168.1.5"),
+			isValid:        true,
+		},
+		{
+			name:           "BroadcastOnOtherNIC",
+			senderAddr:     remoteAddr,
+			senderLinkAddr: remoteLinkAddr,
+			targetAddr:     testutil.MustParse4("192.168.1.255"),
+			isValid:        false,
+		},
+		{
 			name:           "RemoteInvalidTarget",
 			senderAddr:     remoteAddr,
 			senderLinkAddr: remoteLinkAddr,
@@ -289,6 +303,17 @@ func TestDirectRequest(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			c := makeTestContext(t, 1, 1)
 			defer c.cleanup()
+
+			const otherNIC = 2
+			other := channel.New(1, header.IPv4MinimumMTU, "\x02\x10\x20\x30\x40\x50")
+			defer other.Close()
+			if err := c.s.CreateNIC(otherNIC, other); err != nil {
+				t.Fatalf("CreateNIC(%d): %s", otherNIC, err)
+			}
+			pa := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.MustParsePrefix("192.168.1.5/24")}
+			if err := c.s.AddProtocolAddress(otherNIC, pa, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(%d, %v): %s", otherNIC, pa, err)
+			}
 
 			packetsRecv := c.s.Stats().ARP.PacketsReceived.Value()
 			requestsRecv := c.s.Stats().ARP.RequestsReceived.Value()

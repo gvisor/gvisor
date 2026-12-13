@@ -596,11 +596,13 @@ func TestProxyARPSkipsProbesMulticastAndLoopback(t *testing.T) {
 		{"gateway of a pod", pod, fibAddr(169, 254, 1, 1), true},
 		{"host behind another NIC", pod, fibAddr(10, 0, 0, 77), true},
 		{"duplicate address probe", fibAddr(0, 0, 0, 0), fibAddr(169, 254, 1, 1), false},
+		{"probe for host address", header.IPv4Any, fibAddr(10, 0, 0, 2), true},
+		{"directed broadcast", pod, fibAddr(10, 0, 0, 255), false},
 		{"multicast target", pod, fibAddr(224, 0, 0, 251), false},
 		{"loopback target", pod, fibAddr(127, 0, 0, 1), false},
 	} {
-		if got := s.ProxyARPReply(cali, tc.sender, tc.target); got != tc.want {
-			t.Errorf("%s: ProxyARPReply = %v, want %v", tc.name, got, tc.want)
+		if got := s.ShouldReplyToARP(cali, tc.sender, tc.target); got != tc.want {
+			t.Errorf("%s: ShouldReplyToARP = %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }
