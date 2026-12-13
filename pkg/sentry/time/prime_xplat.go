@@ -33,8 +33,9 @@ const (
 )
 
 type bootClockSample struct {
-	samp  sample
-	valid bool
+	samp     sample
+	boottime ReferenceNS
+	valid    bool
 }
 
 // PrimedCalibratedClocks wraps CalibratedClocks so VDSO timekeeping parameters
@@ -87,12 +88,16 @@ func newPrimedCalibratedClocks(inner *CalibratedClocks, knownFreq uint64) *Prime
 // +checklocksexclude:c.mu
 func captureBootSample(c *CalibratedClock) bootClockSample {
 	c.mu.Lock()
-	samp, err := c.ref.lowOverheadSample()
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	start, err := c.ref.clocks.Sample(Boottime)
 	if err != nil {
 		return bootClockSample{}
 	}
-	return bootClockSample{samp: samp, valid: true}
+	samp, err := c.ref.lowOverheadSample()
+	if err != nil {
+		return bootClockSample{}
+	}
+	return bootClockSample{samp: samp, boottime: start.ref, valid: true}
 }
 
 // PrimingPending reports whether boot-time priming has not yet completed or
@@ -147,7 +152,8 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	// creation, retain a single sample so normal 1s recovery remains intact,
 	// keep primingPending armed for a follow-up Prime call at kernel start,
 	// and do not publish unvalidated parameters.
-	if newest.ref >= boot.samp.ref && uint64(newest.ref-boot.samp.ref) < uint64(minBootSampleInterval.Nanoseconds()) {
+	elapsed := newest.ref - boot.samp.ref
+	if elapsed >= 0 && elapsed < ReferenceNS(minBootSampleInterval) {
 		p.primingPending = true
 		if len(c.ref.samples) == 0 {
 			c.ref.samples = append(c.ref.samples, newest)
@@ -158,6 +164,24 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 			keepSingleSample(p.inner.monotonicRaw)
 		}
 		return UpdateResult{}
+	}
+
+	// Host boottime brackets both monotonic samples and includes suspend,
+	// during which the counter may keep running. Limit the uncertainty to
+	// the allowed spread at the shortest accepted boot interval.
+	end, err := c.ref.clocks.Sample(Boottime)
+	if err != nil || (end.ref-boot.boottime-elapsed).Magnitude() > ReferenceNS(minBootSampleInterval/maxBootRelSpreadDiv) {
+		// An early update may also have saved pre-suspend anchors.
+		c.ref.samples = append(c.ref.samples[:0], newest)
+		c.mu.Unlock()
+		for _, secondary := range [...]*CalibratedClock{p.inner.realtime, p.inner.monotonicRaw} {
+			if secondary != nil {
+				secondary.mu.Lock()
+				secondary.ref.samples = secondary.ref.samples[:0]
+				secondary.mu.Unlock()
+			}
+		}
+		return p.updateNonMonotonic(parked, 0)
 	}
 	var res UpdateResult
 	res.Monotonic, res.MonotonicOk = primeMonotonicFromSample(c, boot.samp, newest, parked)

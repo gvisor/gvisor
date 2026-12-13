@@ -23,8 +23,8 @@ type ClockID int32
 
 // These are the supported Linux clock identifiers.
 //
-// Boottime is not read from the host; kernel.Timekeeper derives it from
-// Monotonic.
+// Timekeeper derives guest Boottime from Monotonic. Host Boottime is used
+// only to detect suspend during boot calibration.
 const (
 	Realtime     ClockID = 0
 	Monotonic    ClockID = 1

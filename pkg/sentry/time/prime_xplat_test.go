@@ -28,6 +28,7 @@ type fakePrimedRefClocks struct {
 	mu       sync.Mutex
 	cycles   TSCValue
 	monoNS   ReferenceNS
+	sleepNS  ReferenceNS
 	realNS   ReferenceNS
 	rawNS    ReferenceNS
 	overhead TSCValue
@@ -67,6 +68,8 @@ func (f *fakePrimedRefClocks) Sample(c ClockID) (sample, error) {
 		ref = f.realNS
 	case MonotonicRaw:
 		ref = f.rawNS
+	case Boottime:
+		ref = f.monoNS + f.sleepNS
 	default:
 		ref = f.monoNS
 	}
@@ -383,6 +386,36 @@ func TestPrimeClockFromBootSampleRejectsInvalidIntervalsAndRecoversAtOneSecond(t
 			t.Fatalf("expected 1 s fallback update to succeed, got mono=%v real=%v", res2.MonotonicOk, res2.RealtimeOk)
 		}
 	})
+}
+
+func TestBootCalibrationRejectsHostSuspend(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, active := range []stdtime.Duration{20 * stdtime.Millisecond, ApproxUpdateInterval} {
+		t.Run(active.String(), func(t *testing.T) {
+			fake := &fakePrimedRefClocks{}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+			if active == ApproxUpdateInterval {
+				fake.advance(stdtime.Millisecond, freq)
+				p.Update(true)
+			}
+			fake.advance(active, freq)
+			fake.sleepNS = ReferenceNS(10 * stdtime.Second)
+			fake.realNS += fake.sleepNS
+			fake.cycles += 10 * freq
+			if res := p.Update(false); res.MonotonicOk || res.RealtimeOk || res.MonotonicRawOk || p.PrimingPending() {
+				t.Fatalf("boot interval spanning suspend produced parameters or stayed pending: %+v", res)
+			}
+			fake.advance(500*stdtime.Millisecond, freq)
+			if now, err := p.GetTime(Monotonic); err != nil || now != int64(fake.monoNS) {
+				t.Fatalf("monotonic after suspend = (%d, %v), want %d", now, err, fake.monoNS)
+			}
+			fake.advance(500*stdtime.Millisecond, freq)
+			res := p.Update(false)
+			if !res.MonotonicOk || !res.RealtimeOk || !res.MonotonicRawOk || res.Monotonic.Frequency != freq || res.Realtime.Frequency != freq || res.MonotonicRaw.Frequency != freq {
+				t.Fatalf("calibration after suspend = %+v, want all clocks at %d Hz", res, freq)
+			}
+		})
+	}
 }
 
 func TestEarlyPrimeRetryKeepsFirstOrdinarySample(t *testing.T) {
