@@ -34,10 +34,6 @@ const (
 	// StateFileName is the file in an image-path directory which contains the
 	// sentry object graph.
 	StateFileName = "checkpoint.img"
-
-	// SentryGraphCount is the number of state graphs before any inline
-	// memory files: CPU features and the kernel.
-	SentryGraphCount = 2
 )
 
 // Files specific to filesystem checkpoints (see fscheckpoint package for
