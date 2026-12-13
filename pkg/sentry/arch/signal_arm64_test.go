@@ -31,11 +31,10 @@ import (
 
 // signalFrameFixture holds the context and the signal frame of one delivery.
 type signalFrameFixture struct {
-	ctx      *Context64
-	st       *Stack
-	buf      []byte
-	ucAddr   hostarch.Addr
-	infoAddr hostarch.Addr
+	ctx    *Context64
+	st     *Stack
+	buf    []byte
+	ucAddr hostarch.Addr
 }
 
 func deliverSignalWithFPRegs(t *testing.T) *signalFrameFixture {
@@ -58,18 +57,17 @@ func deliverFaultWithFPRegs(t *testing.T, sig linux.Signal, fault FaultInfo) *si
 
 	buf := make([]byte, 1<<14)
 	st := &Stack{Arch: ctx, IO: &usermem.BytesIO{Bytes: buf}, Bottom: hostarch.Addr(len(buf))}
-	act := &linux.SigAction{Handler: 0x1000, Restorer: 0x2000}
+	act := &linux.SigAction{Handler: 0x1000, Restorer: 0x2000, Flags: linux.SA_SIGINFO}
 	info := &linux.SignalInfo{Signo: int32(sig), Code: 1}
 	info.SetAddr(0x7fff00001234)
 	if err := ctx.SignalSetup(st, act, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}, fault); err != nil {
 		t.Fatalf("SignalSetup: %v", err)
 	}
 	return &signalFrameFixture{
-		ctx:      ctx,
-		st:       st,
-		buf:      buf,
-		ucAddr:   st.Bottom,
-		infoAddr: hostarch.Addr(ctx.Regs.Regs[1]),
+		ctx:    ctx,
+		st:     st,
+		buf:    buf,
+		ucAddr: hostarch.Addr(ctx.Regs.Regs[2]),
 	}
 }
 
@@ -153,7 +151,7 @@ func TestSignalSetupBuildsLinuxABIFrameAndRegisters(t *testing.T) {
 
 	buf := make([]byte, 1<<14)
 	st := &Stack{Arch: ctx, IO: &usermem.BytesIO{Bytes: buf}, Bottom: hostarch.Addr(len(buf))}
-	act := &linux.SigAction{Handler: 0x550000, Restorer: 0x660000}
+	act := &linux.SigAction{Handler: 0x550000, Restorer: 0x660000, Flags: linux.SA_SIGINFO}
 	info := &linux.SignalInfo{Signo: int32(linux.SIGSEGV), Code: linux.SEGV_ACCERR}
 	const faultAddr = 0x7fff12345678
 	info.SetAddr(faultAddr)
@@ -173,8 +171,14 @@ func TestSignalSetupBuildsLinuxABIFrameAndRegisters(t *testing.T) {
 	if ctx.Regs.Regs[0] != uint64(linux.SIGSEGV) {
 		t.Errorf("handler X0 (signo) = %d, want %d", ctx.Regs.Regs[0], linux.SIGSEGV)
 	}
-	if ctx.Regs.Regs[2] != uint64(st.Bottom) {
-		t.Errorf("handler X2 (ucontext) = %#x, want %#x", ctx.Regs.Regs[2], st.Bottom)
+	var uc UContext64
+	ucAddr := ctx.Regs.Regs[2]
+	if ucAddr%16 != 0 || ucAddr < ctx.Regs.Sp || ucAddr > uint64(len(buf)-uc.SizeBytes()) {
+		t.Fatalf("handler X2 = %#x, want an aligned ucontext in the signal frame", ucAddr)
+	}
+	uc.UnmarshalBytes(buf[ucAddr:])
+	if uc.MContext.Pc != wantRegs.Pc || uc.MContext.Sp != wantRegs.Sp || uc.Sigset != wantSigset {
+		t.Errorf("ucontext at X2: PC = %#x, SP = %#x, mask = %#x, want %#x, %#x, %#x", uc.MContext.Pc, uc.MContext.Sp, uc.Sigset, wantRegs.Pc, wantRegs.Sp, wantSigset)
 	}
 	if ctx.Regs.Regs[30] != act.Restorer {
 		t.Errorf("handler X30 (restorer) = %#x, want %#x", ctx.Regs.Regs[30], act.Restorer)
@@ -212,7 +216,6 @@ func TestSignalSetupBuildsLinuxABIFrameAndRegisters(t *testing.T) {
 // the divide-by-zero trap, and FPSR to the magic number.
 func TestSignalRoundTripKeepsTheFloatingPointState(t *testing.T) {
 	f := deliverSignalWithFPRegs(t)
-	f.st.Bottom = f.ucAddr
 	if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err != nil {
 		t.Fatalf("SignalRestore: %v", err)
 	}
@@ -233,14 +236,12 @@ func (f *signalFrameFixture) frame() UContext64 {
 	return uc
 }
 
-// walkReservedRecords walks the Linux arm64 __reserved context records in the
-// raw stack frame starting at the fpsimd_context offset inside ucontext up to
-// the siginfo boundary.
+// walkReservedRecords walks the reserved records in the ucontext passed in X2.
 func (f *signalFrameFixture) walkReservedRecords(t *testing.T) []aarch64Ctx {
 	t.Helper()
 	var uc UContext64
-	reservedOff := int(unsafe.Offsetof(uc.MContext) + unsafe.Offsetof(uc.MContext.Fpsimd64))
-	raw := f.buf[int(f.ucAddr)+reservedOff : f.infoAddr]
+	start := f.ucAddr + hostarch.Addr(unsafe.Offsetof(uc.MContext)+unsafe.Offsetof(uc.MContext.Fpsimd64))
+	raw := f.buf[start : start+fpsimdContextSize+sigFrameTrailerSize]
 	var records []aarch64Ctx
 	for off := 0; off+8 <= len(raw); {
 		var hdr aarch64Ctx
@@ -257,7 +258,7 @@ func (f *signalFrameFixture) walkReservedRecords(t *testing.T) []aarch64Ctx {
 		records = append(records, hdr)
 		off += int(hdr.Size)
 	}
-	t.Fatalf("reserved area [%#x, %#x) lacks a zero terminator record", int(f.ucAddr)+reservedOff, f.infoAddr)
+	t.Fatalf("reserved area [%#x, %#x) lacks a zero terminator record", start, start+hostarch.Addr(len(raw)))
 	return nil
 }
 
@@ -289,7 +290,6 @@ func TestSigreturnLoadsTheFloatingPointRecordOfTheFrame(t *testing.T) {
 	uc.MContext.Fpsimd64.Fpcr = 0x33
 	uc.MarshalBytes(f.buf[f.ucAddr:])
 
-	f.st.Bottom = f.ucAddr
 	if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err != nil {
 		t.Fatalf("SignalRestore: %v", err)
 	}
@@ -322,7 +322,6 @@ func TestSigreturnRejectsFrameWithoutARecord(t *testing.T) {
 			tc.mutate(&bad.MContext.Fpsimd64)
 			bad.MarshalBytes(f.buf[f.ucAddr:])
 
-			f.st.Bottom = f.ucAddr
 			if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err == nil {
 				t.Fatalf("SignalRestore accepted a frame with a %s fpsimd record, want rejection", tc.name)
 			}
@@ -337,7 +336,7 @@ func TestSigreturnRejectsFrameWithoutARecord(t *testing.T) {
 
 			// The valid frame still restores the interrupted registers.
 			good.MarshalBytes(f.buf[f.ucAddr:])
-			f.st.Bottom = f.ucAddr
+			f.st.Bottom = hostarch.Addr(f.ctx.Regs.Sp)
 			if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err != nil {
 				t.Fatalf("SignalRestore of the valid frame: %v", err)
 			}
@@ -415,11 +414,10 @@ func TestSignalFrameForgetsTheFaultAccess(t *testing.T) {
 	f := deliverFaultWithFPRegs(t, linux.SIGSEGV, FaultInfo{Access: hostarch.Write, PermissionFault: true})
 	st := &Stack{Arch: f.ctx, IO: &usermem.BytesIO{Bytes: f.buf}, Bottom: hostarch.Addr(len(f.buf))}
 	info := &linux.SignalInfo{Signo: int32(linux.SIGSEGV)}
-	if err := f.ctx.SignalSetup(st, &linux.SigAction{Handler: 0x1000}, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}, FaultInfo{}); err != nil {
+	if err := f.ctx.SignalSetup(st, &linux.SigAction{Handler: 0x1000, Flags: linux.SA_SIGINFO}, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}, FaultInfo{}); err != nil {
 		t.Fatalf("SignalSetup: %v", err)
 	}
-	f.ucAddr = st.Bottom
-	f.infoAddr = hostarch.Addr(f.ctx.Regs.Regs[1])
+	f.ucAddr = hostarch.Addr(f.ctx.Regs.Regs[2])
 	if records := f.walkReservedRecords(t); len(records) != 1 {
 		t.Fatalf("reserved records on second signal = %+v, want only fpsimd_context", records)
 	}
@@ -484,7 +482,6 @@ func TestSigreturnRejectionKeepsTheContext(t *testing.T) {
 
 			before := f.ctx.Regs
 			fpBefore := getFPState(f.ctx.fpState)
-			f.st.Bottom = f.ucAddr
 			if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err == nil {
 				t.Fatalf("SignalRestore accepted a malformed frame, want rejection")
 			}
