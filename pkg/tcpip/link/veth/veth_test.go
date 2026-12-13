@@ -259,7 +259,7 @@ func TestVethConcurrentClose(t *testing.T) {
 func TestVethPauseKeepsQueuedPackets(t *testing.T) {
 	const backlogSize = 4
 	a, b := veth.NewPair(1500, backlogSize)
-	defer a.Close()
+	defer closeAndWait(a)
 	d := newGatedDispatcher()
 	d.openGate()
 	b.Attach(d)
@@ -296,7 +296,7 @@ func TestVethPauseKeepsQueuedPackets(t *testing.T) {
 // stay in the queue until Resume.
 func TestVethPauseWaitsForDelivery(t *testing.T) {
 	a, b := veth.NewPair(1500, veth.DefaultBacklogSize)
-	defer a.Close()
+	defer closeAndWait(a)
 	d := newGatedDispatcher()
 	defer d.openGate()
 	b.Attach(d)
@@ -387,11 +387,11 @@ func TestVethCloseWhileDelivering(t *testing.T) {
 }
 
 // TestVethPauseSaveResume checks that a pair paused for save delivers its
-// queued packets after Resume, and that a loaded pair drops packets and can be
-// paused, resumed, and closed.
+// queued packets after Resume, and that a loaded pair drops packets, does not
+// start a worker on Resume, and can be paused, resumed, and closed.
 func TestVethPauseSaveResume(t *testing.T) {
 	a, b := veth.NewPair(1500, veth.DefaultBacklogSize)
-	defer a.Close()
+	defer closeAndWait(a)
 	a.Pause()
 	for i := byte(1); i <= 3; i++ {
 		if err := writeByte(a, i); err != nil {
@@ -419,6 +419,9 @@ func TestVethPauseSaveResume(t *testing.T) {
 			loaded[1].Pause()
 			if resume {
 				loaded[0].Resume()
+				// No worker runs on a loaded pair, so Wait returns
+				// before Close.
+				loaded[0].Wait()
 			}
 			if _, ok := writeByte(loaded[0], 4).(*tcpip.ErrNoBufferSpace); !ok {
 				t.Errorf("resume=%t: writeByte on the loaded pair succeeded, want ErrNoBufferSpace", resume)
@@ -592,6 +595,13 @@ func waitForPauseToWait(t *testing.T) {
 	t.Fatal("timed out waiting for Pause to wait for the worker")
 }
 
+// closeAndWait closes ep and waits for its worker to exit, so that the worker
+// releases its last packet before the leak check in TestMain.
+func closeAndWait(ep *veth.Endpoint) {
+	ep.Close()
+	ep.Wait()
+}
+
 func waitDone(t *testing.T, done <-chan struct{}, what string) {
 	t.Helper()
 	select {
@@ -624,7 +634,7 @@ func BenchmarkVethWritePackets(b *testing.B) {
 	for _, batch := range []int{1, 64} {
 		b.Run(fmt.Sprintf("batch%d", batch), func(b *testing.B) {
 			a, peer := veth.NewPair(1500, veth.DefaultBacklogSize)
-			defer a.Close()
+			defer closeAndWait(a)
 			d := &countingDispatcher{want: b.N * batch, done: make(chan struct{})}
 			peer.Attach(d)
 			payload := make([]byte, 1000)
@@ -653,6 +663,7 @@ func BenchmarkVethWritePackets(b *testing.B) {
 				pkts.DecRef()
 			}
 			<-d.done
+			b.StopTimer()
 		})
 	}
 }

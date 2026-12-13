@@ -109,6 +109,9 @@ func (v *veth) startWorkerLocked() {
 // +checklocksexclude:v.mu
 func (v *veth) pause() {
 	v.mu.Lock()
+	// stop is open only while a worker runs, that is, while closed and
+	// paused are both false. Otherwise an earlier pause or close already
+	// closed stop, or stop is nil after load.
 	if !v.closed && !v.paused {
 		close(v.stop)
 	}
@@ -118,13 +121,14 @@ func (v *veth) pause() {
 	<-done
 }
 
-// resume starts a new worker if pause stopped the worker.
+// resume starts a new worker if pause stopped the worker. It does not start a
+// worker on a loaded veth, which has no backlog queue.
 //
 // +checklocksexclude:v.mu
 func (v *veth) resume() {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed || !v.paused {
+	if v.closed || !v.paused || v.backlogQueue == nil {
 		return
 	}
 	v.paused = false
@@ -181,7 +185,7 @@ func (v *veth) discardQueue() {
 }
 
 // afterLoad is invoked by stateify. A loaded veth has no backlog queue, so
-// WritePackets fails with ErrNoBufferSpace.
+// WritePackets fails with ErrNoBufferSpace and resume does not start a worker.
 //
 // +checklocksexclude:v.mu
 func (v *veth) afterLoad(context.Context) {
@@ -397,11 +401,15 @@ func (e *Endpoint) Wait() {
 }
 
 // Pause implements stack.PausableLinkEndpoint.Pause.
+//
+// +checklocksexclude:e.veth.mu
 func (e *Endpoint) Pause() {
 	e.veth.pause()
 }
 
 // Resume implements stack.PausableLinkEndpoint.Resume.
+//
+// +checklocksexclude:e.veth.mu
 func (e *Endpoint) Resume() {
 	e.veth.resume()
 }
