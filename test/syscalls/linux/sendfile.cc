@@ -14,6 +14,7 @@
 
 #include <fcntl.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/sendfile.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -506,6 +507,43 @@ TEST(SendFileTest, SendPipeWouldBlock) {
 
   EXPECT_THAT(sendfile(wfd.get(), inf.get(), nullptr, kDataSize),
               SyscallFailsWithErrno(EWOULDBLOCK));
+}
+
+TEST(SendFileTest, RejectedTransferDoesNotAccessInput) {
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      GetAbsoluteTestTmpdir(), "x", TempPath::kDefaultFileMode));
+  const FileDescriptor in =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  const FileDescriptor out(eventfd(0, 0));
+  ASSERT_THAT(out.get(), SyscallSucceeds());
+  const FileDescriptor watch(inotify_init1(IN_NONBLOCK));
+  ASSERT_THAT(watch.get(), SyscallSucceeds());
+  ASSERT_THAT(inotify_add_watch(watch.get(), file.path().c_str(), IN_ACCESS),
+              SyscallSucceeds());
+
+  EXPECT_THAT(sendfile(out.get(), in.get(), nullptr, 1),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(lseek(in.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+  struct inotify_event event;
+  EXPECT_THAT(read(watch.get(), &event, sizeof(event)),
+              SyscallFailsWithErrno(EAGAIN));
+
+  off_t offset = 2;
+  EXPECT_THAT(sendfile(out.get(), in.get(), &offset, 1),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(offset, 2);
+}
+
+TEST(SendFileTest, ProcCmdlinePastEndStillRejectsTransfer) {
+  const FileDescriptor in =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/cmdline", O_RDONLY));
+  const FileDescriptor out(eventfd(0, 0));
+  ASSERT_THAT(out.get(), SyscallSucceeds());
+  constexpr off_t kPastEnd = 1 << 30;
+  ASSERT_THAT(lseek(in.get(), kPastEnd, SEEK_SET),
+              SyscallSucceedsWithValue(kPastEnd));
+  EXPECT_THAT(sendfile(out.get(), in.get(), nullptr, 1),
+              SyscallFailsWithErrno(EINVAL));
 }
 
 TEST(SendFileTest, SendPipeEOF) {

@@ -309,12 +309,16 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 		return 0, nil, linuxerr.EINVAL
 	}
 
-	// Verify that inFile is a regular file or block device. This is a
-	// requirement; the same check appears in Linux
-	// (fs/splice.c:splice_direct_to_actor).
-	if stat, err := inFile.Stat(t, vfs.StatOptions{Mask: linux.STATX_TYPE}); err != nil {
+	denySpliceIn := outFile.Options().DenySpliceIn
+	statOpts := vfs.StatOptions{Mask: linux.STATX_TYPE}
+	if denySpliceIn {
+		statOpts.Mask |= linux.STATX_SIZE
+	}
+	stat, err := inFile.Stat(t, statOpts)
+	if err != nil {
 		return 0, nil, err
-	} else if stat.Mask&linux.STATX_TYPE == 0 ||
+	}
+	if stat.Mask&linux.STATX_TYPE == 0 ||
 		(stat.Mode&linux.S_IFMT != linux.S_IFREG && stat.Mode&linux.S_IFMT != linux.S_IFBLK) {
 		return 0, nil, linuxerr.EINVAL
 	}
@@ -351,10 +355,7 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	}
 
 	// Copy data.
-	var (
-		total int64
-		err   error
-	)
+	var total int64
 	dw := dualWaiter{
 		inFile:  inFile,
 		outFile: outFile,
@@ -389,18 +390,17 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 				break
 			}
 		}
-	} else if outFile.Options().DenySpliceIn {
-		// Check for EOF without advancing the shared file offset.
-		if offset == -1 {
+	} else if denySpliceIn {
+		// A read would generate IN_ACCESS even though no bytes are sent.
+		// Files such as /proc/self/cmdline don't report a size.
+		sizeKnown := stat.Mode&linux.S_IFMT == linux.S_IFREG && stat.Mask&linux.STATX_SIZE != 0
+		if sizeKnown && offset == -1 {
 			offset, err = inFile.Seek(t, 0, linux.SEEK_CUR)
 			if err != nil {
 				return 0, nil, err
 			}
 		}
-		var buf [1]byte
-		var n int64
-		n, err = inFile.PRead(t, usermem.BytesIOSequence(buf[:]), offset, vfs.ReadOptions{})
-		if n != 0 {
+		if !sizeKnown || uint64(offset) < stat.Size {
 			err = linuxerr.EINVAL
 		}
 	} else {
