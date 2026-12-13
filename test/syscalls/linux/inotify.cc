@@ -14,6 +14,7 @@
 
 #include <fcntl.h>
 #include <libgen.h>
+#include <linux/capability.h>
 #include <sched.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,6 +58,7 @@
 #include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
@@ -2267,6 +2269,46 @@ TEST(Inotify, IncludeUnlinkedFile) {
                           Event(IN_DELETE_SELF, file_wd),
                           Event(IN_IGNORED, file_wd),
                       }));
+}
+
+TEST(Inotify, ExcludeRetiredIPCSysctl) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const FileDescriptor all =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK));
+  const FileDescriptor filtered =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK));
+  constexpr char kPath[] = "/proc/sys/kernel/shmall";
+  FileDescriptor fd;
+  int file_wd = -1;
+  int dir_wd = -1;
+  ScopedThread([&] {
+    ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kPath, O_RDONLY));
+    file_wd = ASSERT_NO_ERRNO_AND_VALUE(
+        InotifyAddWatch(all.get(), kPath, IN_CLOSE_NOWRITE));
+    constexpr uint32_t kMask = IN_CLOSE_NOWRITE | IN_EXCL_UNLINK;
+    ASSERT_NO_ERRNO(InotifyAddWatch(filtered.get(), kPath, kMask));
+    dir_wd = ASSERT_NO_ERRNO_AND_VALUE(
+        InotifyAddWatch(filtered.get(), "/proc/sys/kernel", kMask));
+  }).Join();
+  ASSERT_FALSE(HasFatalFailure());
+
+  const std::string link = absl::StrCat("/proc/self/fd/", fd.get());
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  while (ASSERT_NO_ERRNO_AND_VALUE(ReadLink(link)) == kPath &&
+         absl::Now() < deadline) {
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  ASSERT_EQ(ASSERT_NO_ERRNO_AND_VALUE(ReadLink(link)),
+            absl::StrCat(kPath, " (deleted)"));
+  fd.reset();
+  EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(DrainEvents(all.get())),
+              Are({Event(IN_CLOSE_NOWRITE, file_wd)}));
+  const auto events = ASSERT_NO_ERRNO_AND_VALUE(DrainEvents(filtered.get()));
+  for (const auto& event : events) {
+    EXPECT_EQ(event.wd, dir_wd);
+    EXPECT_NE(event.name, "shmall");
+  }
 }
 
 // Watches created with IN_EXCL_UNLINK will stop emitting events on fds for

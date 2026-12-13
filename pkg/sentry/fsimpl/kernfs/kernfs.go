@@ -631,6 +631,8 @@ func (d *Dentry) InotifyWithParent(ctx context.Context, events, cookie uint32, e
 	if d.isDir() {
 		events |= linux.IN_ISDIR
 	}
+	// Invalidation detaches the path without deleting the watched inode.
+	unlinked := d.vfsd.IsDead()
 
 	// Linux always notifies the parent first.
 
@@ -639,12 +641,12 @@ func (d *Dentry) InotifyWithParent(ctx context.Context, events, cookie uint32, e
 	if !d.inode.Anonymous() {
 		d.fs.ancestryMu.RLock()
 		if parent := d.parent.Load(); parent != nil {
-			parent.inode.Watches().Notify(ctx, d.name, events, cookie, et, d.isDeleted())
+			parent.inode.Watches().Notify(ctx, d.name, events, cookie, et, unlinked)
 		}
 		d.fs.ancestryMu.RUnlock()
 	}
 
-	d.inode.Watches().Notify(ctx, "", events, cookie, et, d.isDeleted())
+	d.inode.Watches().Notify(ctx, "", events, cookie, et, unlinked)
 }
 
 // Watches implements vfs.DentryImpl.Watches.
