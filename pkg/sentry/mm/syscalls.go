@@ -1118,10 +1118,10 @@ func (mm *MemoryManager) SetNumaPolicy(ctx context.Context, addr hostarch.Addr, 
 			return linuxerr.EFAULT
 		}
 		if v := vseg.ValuePtr(); v.numaPolicy != policy || v.numaNodemask != nodemask {
-			vseg = mm.vmas.isolate(ctx, vseg, ar)
-			vma := vseg.ValuePtr()
-			vma.numaPolicy = policy
-			vma.numaNodemask = nodemask
+			vseg = mm.vmas.modify(ctx, vseg, ar, func(v *vma) {
+				v.numaPolicy = policy
+				v.numaNodemask = nodemask
+			})
 		}
 		lastEnd = vseg.End()
 		if ar.End <= lastEnd {
