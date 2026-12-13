@@ -1080,6 +1080,7 @@ PosixError NetlinkNetfilterBatchRequestAckOrError(const FileDescriptor& fd,
   bool err_set = false;
   int msg_count = 0;
   while (msg_count < expected_msg_count && !err_set) {
+    const int previous_count = msg_count;
     RETURN_IF_ERRNO(NetlinkResponse(
         fd,
         [&](const struct nlmsghdr* hdr) {
@@ -1098,6 +1099,8 @@ PosixError NetlinkNetfilterBatchRequestAckOrError(const FileDescriptor& fd,
           }
         },
         true));
+    EXPECT_EQ(msg_count, previous_count + 1)
+        << "Each batch ACK or error must occupy its own datagram";
   }
 
   // If an error occurred, the kernel may have queued additional messages

@@ -87,9 +87,14 @@ func (p *Protocol) Receive(ctx context.Context, s *netlink.Socket, buf []byte) *
 			s.DumpAckMessage(msg, ms, err.GetError())
 		}
 
-		// At this point, the message set contains all the errors and acks that
-		// occurred during batch message processing.
-		return s.SendResponse(ctx, ms)
+		acks := ms.Messages
+		for i := range acks {
+			ms.Messages = acks[i : i+1]
+			if err := s.SendResponse(ctx, ms); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	return s.ProcessMessages(ctx, buf)
