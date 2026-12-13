@@ -889,8 +889,19 @@ type vmInt32File struct {
 
 var _ vfs.WritableDynamicBytesSource = (*vmInt32File)(nil)
 
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+func (*vmInt32File) CheckPermissions(_ context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayExec() || (ats.MayWrite() && creds.EffectiveKUID != auth.RootKUID) {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
 // Write implements vfs.WritableDynamicBytesSource.Write.
 func (f *vmInt32File) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if auth.CredentialsFromContext(ctx).EffectiveKUID != auth.RootKUID {
+		return 0, linuxerr.EPERM
+	}
 	count := src.NumBytes()
 	if count == 0 {
 		return 0, nil

@@ -928,6 +928,37 @@ func openVMSysctl(t *testing.T, s *testutil.System, name string) *vfs.FileDescri
 	return fd
 }
 
+func TestSysVMWriterCredentials(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	dac := auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	creds := auth.NewUserCredentials(343, 2401, nil, &auth.TaskCapabilities{EffectiveCaps: dac, PermittedCaps: dac}, s.Creds.UserNamespace)
+	ctx := auth.ContextWithCredentials(s.Ctx, creds)
+	for _, name := range []string{"max_map_count", "overcommit_memory", "overcommit_ratio"} {
+		t.Run(name, func(t *testing.T) {
+			path := "/proc/sys/vm/" + name
+			if fd, err := s.VFS.OpenAt(ctx, creds, s.PathOpAtRoot(path), &vfs.OpenOptions{Flags: linux.O_WRONLY}); !linuxerr.Equals(linuxerr.EACCES, err) {
+				if fd != nil {
+					fd.DecRef(ctx)
+				}
+				t.Errorf("open for write with CAP_DAC_OVERRIDE: got %v, want EACCES", err)
+			}
+			fd := openVMSysctl(t, s, name)
+			defer fd.DecRef(s.Ctx)
+			if n, err := fd.PWrite(s.Ctx, usermem.BytesIOSequence([]byte("1")), 0, vfs.WriteOptions{}); n != 1 || err != nil {
+				t.Fatalf("root PWrite = (%d, %v), want (1, nil)", n, err)
+			}
+			if n, err := fd.PWrite(ctx, usermem.BytesIOSequence([]byte("2")), 0, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+				t.Errorf("non-root PWrite on root descriptor = (%d, %v), want (0, EPERM)", n, err)
+			}
+			if got, err := s.ReadToEnd(fd); err != nil || got != "1\n" {
+				t.Errorf("read after denied write = (%q, %v), want (1\\n, nil)", got, err)
+			}
+		})
+	}
+}
+
 // TestSysVMEmptyWrite checks that empty writes at any offset preserve the policy.
 func TestSysVMEmptyWrite(t *testing.T) {
 	s := setup(t)
