@@ -96,9 +96,7 @@ func (*SlimVM) CooperativelySchedulesAddressSpace() bool {
 
 // MapUnit implements platform.Platform.MapUnit.
 func (*SlimVM) MapUnit() uint64 {
-	// MapFile installs PTEs eagerly. Mapping adjacent pages would turn
-	// their first translation faults into permission faults after mprotect.
-	return uint64(hostarch.PageSize)
+	return 16 << 20
 }
 
 // MinUserAddress returns the lowest available address.

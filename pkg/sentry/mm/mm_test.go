@@ -79,6 +79,61 @@ func (mm *MemoryManager) realUsageAS() uint64 {
 	return uint64(mm.vmas.Span())
 }
 
+type guestPageTablePlatform struct {
+	platform.Platform
+}
+
+func (guestPageTablePlatform) MapUnit() uint64 {
+	return uint64(hostarch.HugePageSize)
+}
+
+type faultRangeRecorder struct {
+	platform.AddressSpace
+	mapped hostarch.AddrRange
+}
+
+func (as *faultRangeRecorder) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	as.mapped = addr.MustToRange(fr.Length())
+	return as.AddressSpace.MapFile(addr, f, fr, at, precommit)
+}
+
+func TestGuestPrivateFaultMappingRange(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	mm.p = guestPageTablePlatform{mm.p}
+	as := &faultRangeRecorder{AddressSpace: mm.as}
+	mm.as = as
+
+	huge := hostarch.Addr(hostarch.HugePageSize)
+	length := uint64(huge + 3*pageSizeAddr)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Addr:     mm.layout.MinAddr.MustHugeRoundUp(),
+		Fixed:    true,
+		Length:   length,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap: %v", err)
+	}
+	for _, tc := range []struct {
+		fault hostarch.Addr
+		want  hostarch.AddrRange
+	}{
+		{addr + pageSizeAddr, addr.MustToRange(uint64(huge))},
+		{addr + huge + pageSizeAddr, (addr + huge + pageSizeAddr).MustToRange(pageSize)},
+	} {
+		if err := mm.HandleUserFault(ctx, tc.fault, hostarch.Write, 0); err != nil {
+			t.Fatalf("HandleUserFault(%#x): %v", tc.fault, err)
+		}
+		if as.mapped != tc.want {
+			t.Errorf("fault at %#x mapped %v, want %v", tc.fault, as.mapped, tc.want)
+		}
+	}
+}
+
 func TestUsageASUpdates(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
