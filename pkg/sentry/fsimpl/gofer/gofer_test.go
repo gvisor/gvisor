@@ -223,7 +223,6 @@ type recycledInoConnImpl struct {
 	writeCalls             atomicbitops.Uint64
 	partialIO              atomic.Pointer[os.File]
 	backingFile            *os.File
-	donateRootPath         string
 }
 
 func (s *recycledInoConnImpl) getTargetStat() lisafs.Statx {
@@ -241,18 +240,10 @@ func (s *recycledInoConnImpl) setTargetStat(st lisafs.Statx) {
 // +checklocksread:c.server.renameMu
 // +checklocksexclude:c.fdsMu
 func (s *recycledInoConnImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
-	hostFD := -1
-	if s.donateRootPath != "" {
-		var err error
-		hostFD, err = unix.Open(s.donateRootPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return nil, lisafs.Statx{}, -1, err
-		}
-	}
 	mountNode.IncRef()
 	fd := &recycledInoControlFD{connImpl: s, isRoot: true, stat: s.rootStat}
 	fd.Init(c, mountNode, linux.ModeDirectory, fd)
-	return fd.FD(), s.rootStat, hostFD, nil
+	return fd.FD(), s.rootStat, -1, nil
 }
 
 func (s *recycledInoConnImpl) MaxMessageSize() uint32 {

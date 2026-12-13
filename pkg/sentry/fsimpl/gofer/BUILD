@@ -141,7 +141,6 @@ go_test(
     srcs = [
         "gofer_test.go",
         "io_accounting_test.go",
-        "io_dispatch_bench_test.go",
         "mount_transport_test.go",
     ],
     embed = [":gofer"],
