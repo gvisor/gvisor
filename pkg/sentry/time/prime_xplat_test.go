@@ -414,6 +414,54 @@ func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 	}
 }
 
+func TestTSCSnapshotUsesMeasuredRateDuringBootCorrection(t *testing.T) {
+	const freq = 3_000_000_000
+	fake := &fakePrimedRefClocks{realNS: 1_700_000_000_000_000_000}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+	fake.advance(15*stdtime.Millisecond, freq-freq/500)
+	if res := p.Update(true); !res.RealtimeOk {
+		t.Fatal("boot sample did not prime realtime")
+	}
+	fake.advance(ApproxUpdateInterval, freq)
+	res := p.Update(false)
+	if !res.RealtimeOk || res.Realtime.Frequency == freq || res.Realtime.BaseRef == fake.realNS {
+		t.Fatalf("expected realtime to be correcting boot drift, got %+v", res)
+	}
+	want := TSCSnapshot{
+		Cycle:        uint64(fake.Cycles()),
+		RealtimeNsec: uint64(fake.realNS),
+		Frequency:    freq,
+	}
+	if got, ok := p.TSCSnapshot(); !ok || got != want {
+		t.Fatalf("snapshot during correction = (%+v, %v), want (%+v, true)", got, ok, want)
+	}
+}
+
+func TestTSCSnapshotRejectsSingleSampleAtCapture(t *testing.T) {
+	const freq = 24_000_000
+	fake := &fakePrimedRefClocks{}
+	inner := newFakeCalibratedClocks(fake, false)
+	p := newPrimedCalibratedClocks(inner, freq)
+	if _, ok := p.TSCSnapshot(); ok {
+		t.Fatal("unready realtime clock yielded a snapshot")
+	}
+	if res := p.Update(true); !res.RealtimeOk {
+		t.Fatal("first update did not seed realtime")
+	}
+	if snap, ok := inner.TSCSnapshot(); ok {
+		t.Fatalf("snapshot capture accepted a single realtime sample: %+v", snap)
+	}
+	fake.advance(ApproxUpdateInterval, freq)
+	p.Update(false)
+	if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
+		t.Fatalf("calibrated snapshot = (%+v, %v), want %d Hz", snap, ok, freq)
+	}
+	inner.realtime.reset("synthetic reset")
+	if snap, ok := p.TSCSnapshot(); ok {
+		t.Fatalf("reset realtime clock yielded a stale snapshot: %+v", snap)
+	}
+}
+
 // TestPrimingTokenConsumedOnReadyFirstUpdate verifies that the priming token
 // is consumed even when the inner clocks are already calibrated on the first
 // Update, so a later reset is never re-primed.
