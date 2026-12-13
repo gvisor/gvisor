@@ -60,11 +60,11 @@ type CalibratedClock struct {
 	// +checklocks:mu
 	errorNS ReferenceNS
 
-	// bootCorrection stays set until a seeded monotonic clock has converged
-	// to the reference clock, even after its first measured frequency.
+	// bootCorrectionUntil is the earliest host monotonic time at which a
+	// parked clock can discard a boot correction. Zero means no correction.
 	//
 	// +checklocks:mu
-	bootCorrection bool
+	bootCorrectionUntil ReferenceNS
 
 	// realtimeAnchor brackets the first fallback realtime sample in
 	// CLOCK_MONOTONIC time until ordinary calibration is possible.
@@ -123,7 +123,7 @@ func (c *CalibratedClock) reset(str string, v ...any) {
 func (c *CalibratedClock) resetLocked(str string, v ...any) {
 	c.Warningf(str+" Resetting clock; time may jump.", v...)
 	c.ready = false
-	c.bootCorrection = false
+	c.bootCorrectionUntil = 0
 	c.ref.Reset()
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
 }
@@ -137,9 +137,10 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 // +checklocks:c.mu
 func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 	c.measuredFrequency = actual.Frequency
-	// Resume can report a park even if the guest read the VDSO just
-	// before the pause. Keep adjusting until the boot error is gone.
-	if !c.ready || (parked && !c.bootCorrection) {
+	// A full unobserved interval lets a parked clock rebase without
+	// extrapolating a one-interval correction across the idle period.
+	if !c.ready || (parked && (c.bootCorrectionUntil == 0 || actual.BaseRef >= c.bootCorrectionUntil)) {
+		c.bootCorrectionUntil = 0
 		c.params = actual
 		c.errorNS = 0
 		if !c.ready {
@@ -170,7 +171,11 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 
 	c.params = newParams
 	c.errorNS = errorNS
-	c.bootCorrection = c.bootCorrection && errorNS != 0
+	if errorNS == 0 {
+		c.bootCorrectionUntil = 0
+	} else if c.bootCorrectionUntil != 0 {
+		c.bootCorrectionUntil = actual.BaseRef + ReferenceNS(ApproxUpdateInterval)
+	}
 }
 
 // Update runs the update step of the clock, updating its synchronization with

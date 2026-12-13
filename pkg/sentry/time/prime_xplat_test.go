@@ -492,7 +492,6 @@ func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 			}
 		})
 	}
-
 }
 
 func TestResumeDuringBootCorrection(t *testing.T) {
@@ -509,11 +508,14 @@ func TestResumeDuringBootCorrection(t *testing.T) {
 		if !res.MonotonicOk || res.Monotonic.BaseRef == fake.monoNS {
 			t.Fatalf("expected active boot correction, got %+v", res)
 		}
-		for _, delay := range []stdtime.Duration{10 * stdtime.Millisecond, 10 * stdtime.Millisecond, 2 * ApproxUpdateInterval} {
+		for i, delay := range []stdtime.Duration{10 * stdtime.Millisecond, 10 * stdtime.Millisecond, 2 * ApproxUpdateInterval} {
 			fake.advance(delay, freq)
 			before, ok := res.Monotonic.ComputeTime(fake.Cycles())
 			if !ok {
 				t.Fatal("monotonic read overflowed before pause")
+			}
+			if i != 0 {
+				p.RecordPause()
 			}
 			fake.advance(stdtime.Millisecond, freq)
 			want, ok := res.Monotonic.ComputeTime(fake.Cycles())
@@ -522,6 +524,35 @@ func TestResumeDuringBootCorrection(t *testing.T) {
 				t.Fatalf("resume with seed %d Hz: before=%d, got %+v, want continuous time %d", seed, before, res.Monotonic, want)
 			}
 		}
+	}
+}
+
+func TestIdleWakeRebasesBootCorrection(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, idle := range []stdtime.Duration{ApproxUpdateInterval, 60 * stdtime.Second, 180 * stdtime.Second} {
+		t.Run(idle.String(), func(t *testing.T) {
+			fake := &fakePrimedRefClocks{}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+			fake.advance(15*stdtime.Millisecond, freq-freq/500)
+			if res := p.Update(true); !res.MonotonicOk {
+				t.Fatal("failed to prime monotonic")
+			}
+			fake.advance(ApproxUpdateInterval, freq)
+			if res := p.Update(false); !res.MonotonicOk || res.Monotonic.BaseRef == fake.monoNS {
+				t.Fatalf("expected active boot correction, got %+v", res)
+			}
+			for range idle / stdtime.Second {
+				fake.advance(stdtime.Second, freq)
+			}
+			res := p.Update(true)
+			if !res.MonotonicOk || res.Monotonic.BaseRef != fake.monoNS || res.Monotonic.Frequency != freq {
+				t.Fatalf("idle wake = %+v, want ready at %d ns and %d Hz", res, fake.monoNS, freq)
+			}
+			fake.advance(500*stdtime.Millisecond, freq)
+			if got, ok := res.Monotonic.ComputeTime(fake.Cycles()); !ok || got != int64(fake.monoNS) {
+				t.Fatalf("monotonic after wake = (%d, %v), want %d ns", got, ok, fake.monoNS)
+			}
+		})
 	}
 }
 

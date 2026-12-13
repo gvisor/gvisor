@@ -456,6 +456,9 @@ func (t *Timekeeper) stopUpdater() {
 
 	// lock to ensure it can't be taken out of stopped by non-startUpdater code
 	t.updateMu.Lock()
+	if p, ok := t.clocks.(*sentrytime.PrimedCalibratedClocks); ok && t.updaterState.Load() != updaterParked {
+		p.RecordPause()
+	}
 	t.updaterState.Store(updaterStopped)
 	t.updateMu.Unlock()
 
