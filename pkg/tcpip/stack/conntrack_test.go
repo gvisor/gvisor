@@ -216,6 +216,7 @@ func testPacketConntrackAttachment(t *testing.T, options header.IPv4OptionsSeria
 	if !original.FinalizeConnTrack() {
 		t.Fatal("original.FinalizeConnTrack() failed")
 	}
+	checkICMPErrorDestination(t, it, icmpError, first.ID, testutil.MustParse4("192.0.2.3"))
 	icmp := icmpError()
 	defer icmp.DecRef()
 	icmp.AttachICMPErrorConntrack(original, ICMPErrorFromTransport)
@@ -277,6 +278,62 @@ func testPacketConntrackAttachment(t *testing.T, options header.IPv4OptionsSeria
 	stale, info, ok := original.PacketConntrack(FilterID)
 	if !ok || stale.ID != first.ID || info != conntrackInfoNew || stale.Status&conntrackStatusDying == 0 {
 		t.Fatalf("original association after Delete = %+v, info=%d, present=%t; want retained new flow %d", stale, info, ok, first.ID)
+	}
+}
+
+func TestICMPv6ErrorDestination(t *testing.T) {
+	it := DefaultTables(faketime.NewManualClock(), rand.New(rand.NewSource(0)))
+	it.ForceReplaceTable(FilterID, it.GetTable(FilterID, true), true)
+	original := v6PacketBuffer()
+	defer original.DecRef()
+	if !it.CheckPrerouting(original, TargetContext{}, nil) || !it.CheckInput(original, TargetContext{}, nil) {
+		t.Fatal("input dropped the UDP datagram")
+	}
+	flow, _, ok := original.PacketConntrack(FilterID)
+	if !ok {
+		t.Fatal("UDP datagram has no conntrack association")
+	}
+	icmpError := func() *PacketBuffer {
+		pkt := NewPacketBuffer(PacketBufferOptions{
+			ReserveHeaderBytes: header.IPv6MinimumSize + header.ICMPv6MinimumSize,
+			Payload:            BufferSince(original.NetworkHeader()),
+		})
+		pkt.NetworkProtocolNumber = header.IPv6ProtocolNumber
+		pkt.TransportProtocolNumber = header.ICMPv6ProtocolNumber
+		icmp := header.ICMPv6(pkt.TransportHeader().Push(header.ICMPv6MinimumSize))
+		icmp.SetType(header.ICMPv6DstUnreachable)
+		icmp.SetCode(header.ICMPv6PortUnreachable)
+		ip := header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize))
+		ip.Encode(&header.IPv6Fields{
+			PayloadLength:     uint16(pkt.Size() - header.IPv6MinimumSize),
+			TransportProtocol: header.ICMPv6ProtocolNumber,
+			SrcAddr:           dstAddr,
+			DstAddr:           srcAddr,
+		})
+		return pkt
+	}
+	checkICMPErrorDestination(t, it, icmpError, flow.ID, testutil.MustParse6("d::4"))
+}
+
+func checkICMPErrorDestination(t *testing.T, it *IPTables, icmpError func() *PacketBuffer, flowID uint32, other netip.Addr) {
+	t.Helper()
+	addressed := icmpError()
+	defer addressed.DecRef()
+	if !it.CheckPrerouting(addressed, TargetContext{}, nil) || !addressed.IsReplyPacket() {
+		t.Fatal("PREROUTING did not associate the ICMP error with the quoted flow")
+	}
+	if got, info, ok := addressed.PacketConntrack(FilterID); !ok || got.ID != flowID || info != conntrackInfoRelatedReply {
+		t.Fatalf("ICMP association = %+v, info=%d, present=%t; want related reply for %d", got, info, ok, flowID)
+	}
+
+	misaddressed := icmpError()
+	defer misaddressed.DecRef()
+	misaddressed.Network().SetDestinationAddress(other)
+	if !it.CheckPrerouting(misaddressed, TargetContext{}, nil) {
+		t.Fatal("PREROUTING dropped the misaddressed ICMP error")
+	}
+	if _, _, ok := misaddressed.PacketConntrack(FilterID); ok || misaddressed.IsConnTrackConfigured() {
+		t.Fatal("PREROUTING associated a misaddressed ICMP error with the quoted flow")
 	}
 }
 

@@ -392,10 +392,14 @@ func getTupleIDForRegularPacket(netHdr header.Network, netProto tcpip.NetworkPro
 
 func getTupleIDForPacketInICMPError(pkt *PacketBuffer, getNetAndTransHdr netAndTransHeadersFunc, netProto tcpip.NetworkProtocolNumber, netLen int, transProto tcpip.TransportProtocolNumber) (tupleID, bool) {
 	if netHdr, transHdr, ok := pkt.GetEmbeddedNetAndTransHeaders(netLen, getNetAndTransHdr, transProto); ok {
+		quotedSrc := netHdr.SourceAddress()
+		if pkt.Network().DestinationAddress() != quotedSrc {
+			return tupleID{}, false
+		}
 		return tupleID{
 			srcAddr:                   netHdr.DestinationAddress(),
 			srcPortOrEchoRequestIdent: transHdr.DestinationPort(),
-			dstAddr:                   netHdr.SourceAddress(),
+			dstAddr:                   quotedSrc,
 			dstPortOrEchoReplyIdent:   transHdr.SourcePort(),
 			transProto:                transProto,
 			netProto:                  netProto,
