@@ -42,7 +42,7 @@ func ip4(s string) Addr {
 func ip6(s string) Addr { return Addr(netip.MustParseAddr(s).As16()) }
 
 // create makes a set of the type, and it fails the test on an error.
-func create(t *testing.T, r *Registry, name, typ string, family uint8, mutate func(*CreateParams)) {
+func create(t testing.TB, r *Registry, name, typ string, family uint8, mutate func(*CreateParams)) {
 	t.Helper()
 	_, hi, err := FindType(typ, family)
 	if err != nil {
@@ -513,6 +513,83 @@ func TestBitmapPort(t *testing.T) {
 	pkt := &Packet{Family: FamilyIPv4, DstPort: 1601, Proto: protoTCP, PortsOK: true}
 	if r.Test(id, pkt, &KOpt{Dim: 1, Timeout: NoTimeout}) <= 0 {
 		t.Error("a packet to a port in the set does not match")
+	}
+}
+
+func BenchmarkNamedDumpWithUnrelatedTimedLists(b *testing.B) {
+	const count = 128
+	for _, members := range []int{0, count} {
+		b.Run(fmt.Sprintf("members=%d", members), func(b *testing.B) {
+			clock := &fakeClock{}
+			r := NewRegistry(2*count+1, clock.read)
+			create(b, r, "target", "hash:ip", FamilyIPv4, nil)
+			for i := range count {
+				create(b, r, fmt.Sprintf("m%d", i), "hash:ip", FamilyIPv4, nil)
+			}
+			for i := range count {
+				name := fmt.Sprintf("list%d", i)
+				create(b, r, name, "list:set", FamilyUnspec, func(p *CreateParams) {
+					p.Given, p.Timeout = GivenTimeout, 60
+				})
+				for j := range members {
+					e := Element{Has: HasName, Name: fmt.Sprintf("m%d", j)}
+					if got := uadt(r, name, AdtAdd, e, 0); got != 0 {
+						b.Fatalf("add %s to %s = %d", e.Name, name, got)
+					}
+				}
+			}
+			for b.Loop() {
+				d, err := r.NewDump("target", true)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_, head, ok, err := d.Next()
+				d.Close()
+				if err != nil || !ok || head.References != 0 {
+					b.Fatalf("dump: references=%d ok=%t err=%v", head.References, ok, err)
+				}
+			}
+		})
+	}
+}
+
+func TestListMemberDeadlinesFollowRefreshAndRemoval(t *testing.T) {
+	r, clock := newTestRegistry(t)
+	create(t, r, "list", "list:set", FamilyUnspec, func(p *CreateParams) {
+		p.Given = GivenTimeout
+	})
+	for _, name := range []string{"a", "b", "c"} {
+		create(t, r, name, "hash:ip", FamilyIPv4, nil)
+	}
+	add := func(name string, timeout uint32) {
+		t.Helper()
+		e := Element{Has: HasName | HasTimeout, Name: name, Timeout: timeout}
+		if got := uadt(r, "list", AdtAdd, e, FlagExist); got != 0 {
+			t.Fatalf("add %s = %d", name, got)
+		}
+	}
+	add("a", 5)
+	add("b", 8)
+	add("c", 1)
+	if got := uadt(r, "list", AdtDel, Element{Has: HasName, Name: "c"}, 0); got != 0 {
+		t.Fatalf("delete c = %d", got)
+	}
+	add("a", 0)
+	add("c", 12)
+	add("c", 2)
+	clock.now += 2 * time.Second
+	if err := r.Destroy("c", false, false); err != nil {
+		t.Fatalf("shortened deadline did not release c: %v", err)
+	}
+	if got := code(r.Destroy("b", false, false)); got != ErrBusy {
+		t.Fatalf("destroy b before expiry = %d, want ErrBusy", got)
+	}
+	clock.now += 6 * time.Second
+	if err := r.Destroy("b", false, false); err != nil {
+		t.Fatalf("next deadline did not release b: %v", err)
+	}
+	if got := code(r.Destroy("a", false, false)); got != ErrBusy {
+		t.Fatalf("destroy permanent member a = %d, want ErrBusy", got)
 	}
 }
 

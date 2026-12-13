@@ -141,16 +141,40 @@ func (r *Registry) reapExpiredMembers() {
 	}
 }
 
+func (s *Set) noteMemberExpiry(expires time.Duration) {
+	if expires != 0 && (s.nextMemberExpiry == 0 || expires < s.nextMemberExpiry) {
+		s.nextMemberExpiry = expires
+	}
+}
+
+// changeMemberExpiry runs after a member is refreshed or removed. Only
+// extending or removing the earliest deadline requires another search.
+func (s *Set) changeMemberExpiry(old, expires time.Duration) {
+	if old == 0 || old != s.nextMemberExpiry || (expires != 0 && expires <= old) {
+		s.noteMemberExpiry(expires)
+		return
+	}
+	s.nextMemberExpiry = 0
+	for _, m := range s.list {
+		s.noteMemberExpiry(m.ext.expires)
+	}
+}
+
 // cleanupMembers removes the members that have timed out.
 //
 // Preconditions: s.mu is held.
 func (s *Set) cleanupMembers(now time.Duration) {
+	if !expiredAt(s.nextMemberExpiry, now) {
+		return
+	}
+	s.nextMemberExpiry = 0
 	kept := s.list[:0]
 	for _, m := range s.list {
 		if expiredAt(m.ext.expires, now) {
 			s.releaseMember(m)
 			continue
 		}
+		s.noteMemberExpiry(m.ext.expires)
 		kept = append(kept, m)
 	}
 	clear(s.list[len(kept):])
@@ -217,14 +241,17 @@ func (s *Set) listAdd(op *listSetOp, x *ext, flags uint32, now time.Duration) in
 		if flags&FlagExist == 0 {
 			return -ErrExist
 		}
+		old := s.list[existing].ext.expires
 		s.list[existing].ext = extensionData{}
 		s.initExtensions(&s.list[existing].ext, x, now)
+		s.changeMemberExpiry(old, s.list[existing].ext.expires)
 		// The set is already in the list: drop the extra reference.
 		s.reg.put(op.id)
 		return 0
 	}
 	m := &member{id: op.id}
 	s.initExtensions(&m.ext, x, now)
+	s.noteMemberExpiry(m.ext.expires)
 	switch {
 	case op.before == 0:
 		s.list = append(s.list, m)
@@ -260,6 +287,7 @@ func (s *Set) listDel(op *listSetOp, now time.Duration) int {
 		}
 		s.releaseMember(m)
 		s.list = slices.Delete(s.list, i, i+1)
+		s.changeMemberExpiry(m.ext.expires, 0)
 		return 0
 	}
 	if op.before != 0 {
@@ -353,4 +381,5 @@ func (s *Set) flushMembers() {
 		s.releaseMember(m)
 	}
 	s.list = nil
+	s.nextMemberExpiry = 0
 }

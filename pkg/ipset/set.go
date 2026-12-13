@@ -120,6 +120,9 @@ type Set struct {
 	// The fields below are guarded by mu.
 	store store
 	list  []*member
+	// nextMemberExpiry is the earliest nonzero deadline in list, or zero
+	// when no member can expire.
+	nextMemberExpiry time.Duration `state:"nosave"`
 }
 
 func (s *Set) saveSpec() string {
@@ -141,6 +144,7 @@ func (s *Set) afterLoad(context.Context) {
 	}
 	for _, m := range s.list {
 		s.reg.GetRef(m.id)
+		s.noteMemberExpiry(m.ext.expires)
 	}
 }
 
