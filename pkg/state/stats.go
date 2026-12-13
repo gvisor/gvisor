@@ -127,8 +127,7 @@ func (s *graphStats) String() string {
 //
 // All exported receivers accept nil.
 type Stats struct {
-	graph         graphStats
-	legacyObjects uint64
+	graph graphStats
 
 	// byType contains a breakdown of time spent by type.
 	//
@@ -147,17 +146,6 @@ type Stats struct {
 
 	// last is the monotonic time of the last sample.
 	last int64
-}
-
-// ObjectCount reports the number of object records in a successfully saved or loaded graph.
-func (s *Stats) ObjectCount() uint64 {
-	if s == nil {
-		return 0
-	}
-	if s.graph.used {
-		return uint64(s.graph.objects)
-	}
-	return s.legacyObjects
 }
 
 // init initializes statistics.

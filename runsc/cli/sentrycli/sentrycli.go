@@ -17,7 +17,6 @@ package sentrycli
 
 import (
 	"github.com/google/subcommands"
-	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/runsc/cli"
 	"gvisor.dev/gvisor/runsc/cmd/nvproxy"
 	"gvisor.dev/gvisor/runsc/cmd/sentry/forwardcmd"
@@ -31,8 +30,8 @@ func Main(sentry *gvisorbinaries.Binary) {
 	cli.Run(sentry, map[util.SubCommand]string{
 		new(sentrycmd.Boot):            "internal use only",
 		new(forwardcmd.MetricMetadata): "internal use only",
-		&forwardcmd.Statefile{ValidateMemoryFileTail: kernel.ValidateInlineMemoryFiles}: "internal use only",
-		new(forwardcmd.Symbolize): "internal use only",
+		new(forwardcmd.Statefile):      "internal use only",
+		new(forwardcmd.Symbolize):      "internal use only",
 		&nvproxy.Nvproxy{SupportedDrivers: sentrycmd.NvproxySupportedDrivers}: "internal use only",
 	}, []subcommands.Command{
 		new(sentrycmd.Syscalls),
