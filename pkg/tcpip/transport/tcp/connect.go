@@ -1190,7 +1190,7 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
 	}
 	if ep == nil {
 		if !s.flags.Contains(header.TCPFlagRst) {
-			replyWithReset(e.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
+			replyWithReset(e.stack, s, nil)
 		}
 		return
 	}

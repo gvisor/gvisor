@@ -48,6 +48,7 @@ var (
 // sandbox has.
 type node struct {
 	s                 *stack.Stack
+	listener          tcpip.Endpoint
 	eth, bridge, eth1 *channel.Endpoint
 }
 
@@ -111,6 +112,7 @@ func newNode(t *testing.T, forwarding, withEth1 bool) *node {
 	if err := ep.Listen(256); err != nil {
 		t.Fatalf("Listen: %v", err)
 	}
+	n.listener = ep
 	return n
 }
 
@@ -159,7 +161,7 @@ func TestForwardedSynAnswerLeavesThroughTheRouteOfThePeer(t *testing.T) {
 			// Each SYN uses its own source port, as each probe of a pod does.
 			const syns = 64
 			for i := 0; i < syns; i++ {
-				injectSyn(n.bridge, nodePodAddr, nodeEthAddr, uint16(40000+i))
+				injectTCP(n.bridge, nodePodAddr, nodeEthAddr, uint16(40000+i), header.TCPFlagSyn)
 			}
 			for i := 0; i < syns; i++ {
 				pkt := readWithin(n.bridge, 5*time.Second)
@@ -183,7 +185,7 @@ func TestForwardedBroadcastIsNotAnswered(t *testing.T) {
 	n.holdLoopbackCopy(t)
 	broadcast := netip.AddrFrom4([4]byte{10, 0, 2, 255})
 	for i := 0; i < 8; i++ {
-		injectSyn(n.bridge, nodePodAddr, broadcast, uint16(40000+i))
+		injectTCP(n.bridge, nodePodAddr, broadcast, uint16(40000+i), header.TCPFlagSyn)
 	}
 	if pkt := readWithin(n.bridge, 500*time.Millisecond); pkt != nil {
 		pkt.DecRef()
@@ -201,7 +203,7 @@ func TestForwardedBroadcastIsNotAnswered(t *testing.T) {
 func TestSynOnSecondNICAnswersThroughTheRouteTable(t *testing.T) {
 	n := newNode(t, true, true)
 	sender := netip.AddrFrom4([4]byte{8, 8, 8, 8})
-	injectSyn(n.eth1, sender, nodeEthAddr, 40000)
+	injectTCP(n.eth1, sender, nodeEthAddr, 40000, header.TCPFlagSyn)
 	pkt := readWithin(n.eth, 5*time.Second)
 	if pkt == nil {
 		t.Fatalf("the SYN-ACK did not leave through eth0; eth1 sent %d packets", n.eth1.Drain())
@@ -217,7 +219,7 @@ func TestSynOnSecondNICAnswersThroughTheRouteTable(t *testing.T) {
 // answers it also when forwarding is off.
 func TestSynForAnotherNICIsAnsweredWithoutForwarding(t *testing.T) {
 	n := newNode(t, false, false)
-	injectSyn(n.bridge, nodePodAddr, nodeEthAddr, 40000)
+	injectTCP(n.bridge, nodePodAddr, nodeEthAddr, 40000, header.TCPFlagSyn)
 	pkt := readWithin(n.bridge, 5*time.Second)
 	if pkt == nil {
 		t.Fatalf("the stack did not answer through the bridge without forwarding; eth0 sent %d packets", n.eth.Drain())
@@ -228,7 +230,44 @@ func TestSynForAnotherNICIsAnsweredWithoutForwarding(t *testing.T) {
 	}
 }
 
-func injectSyn(ep *channel.Endpoint, src, dst netip.Addr, srcPort uint16) {
+func TestSynAckUsesListenerTOS(t *testing.T) {
+	n := newNode(t, false, true)
+	sender := netip.AddrFrom4([4]byte{8, 8, 8, 8})
+	const tos = 0x10
+	n.s.AddRoute(tcpip.Route{Destination: tcpip.FullPrefix(sender), NIC: nodeEth1ID, RouteAttrs: tcpip.RouteAttrs{TOS: tos}})
+	if err := n.listener.SetSockOptInt(tcpip.IPv4TOSOption, tos); err != nil {
+		t.Fatalf("SetSockOptInt(IPv4TOSOption): %v", err)
+	}
+	injectTCP(n.eth1, sender, nodeEth1Addr, 40000, header.TCPFlagSyn)
+	pkt := readWithin(n.eth1, 5*time.Second)
+	if pkt == nil {
+		t.Fatalf("no SYN-ACK on the TOS route; eth0 sent %d packets", n.eth.Drain())
+	}
+	defer pkt.DecRef()
+	if got := header.TCP(pkt.TransportHeader().Slice()).Flags(); got != header.TCPFlagSyn|header.TCPFlagAck {
+		t.Errorf("got TCP flags %s, want SYN-ACK", got)
+	}
+}
+
+func TestListenerResetUsesBoundDevice(t *testing.T) {
+	n := newNode(t, false, true)
+	n.s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: nodeEth1ID, RouteAttrs: tcpip.RouteAttrs{Metric: 100}})
+	if err := n.listener.SocketOptions().SetBindToDevice(nodeEth1ID); err != nil {
+		t.Fatalf("SetBindToDevice: %v", err)
+	}
+	sender := netip.AddrFrom4([4]byte{8, 8, 8, 8})
+	injectTCP(n.eth1, sender, nodeEth1Addr, 40000, header.TCPFlagSyn|header.TCPFlagAck)
+	pkt := readWithin(n.eth1, 5*time.Second)
+	if pkt == nil {
+		t.Fatalf("no reset on the bound device; eth0 sent %d packets", n.eth.Drain())
+	}
+	defer pkt.DecRef()
+	if got := header.TCP(pkt.TransportHeader().Slice()).Flags(); got != header.TCPFlagRst {
+		t.Errorf("got TCP flags %s, want RST", got)
+	}
+}
+
+func injectTCP(ep *channel.Endpoint, src, dst netip.Addr, srcPort uint16, flags header.TCPFlags) {
 	b := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize)
 	ip := header.IPv4(b)
 	ip.Encode(&header.IPv4Fields{
@@ -245,7 +284,7 @@ func injectSyn(ep *channel.Endpoint, src, dst netip.Addr, srcPort uint16) {
 		DstPort:    nodePort,
 		SeqNum:     1000,
 		DataOffset: header.TCPMinimumSize,
-		Flags:      header.TCPFlagSyn,
+		Flags:      flags,
 		WindowSize: 65535,
 	})
 	xsum := header.PseudoHeaderChecksum(tcp.ProtocolNumber, src, dst, header.TCPMinimumSize)
@@ -275,7 +314,7 @@ func TestPacketForAddressOfDisabledNICIsNotLocal(t *testing.T) {
 	if err := n.s.DisableNIC(nodeEthID); err != nil {
 		t.Fatalf("DisableNIC: %v", err)
 	}
-	injectSyn(n.bridge, nodePodAddr, nodeEthAddr, 40000)
+	injectTCP(n.bridge, nodePodAddr, nodeEthAddr, 40000, header.TCPFlagSyn)
 	if pkt := readWithin(n.bridge, 500*time.Millisecond); pkt != nil {
 		pkt.DecRef()
 		t.Fatalf("the stack answered a SYN for the address of a disabled NIC")

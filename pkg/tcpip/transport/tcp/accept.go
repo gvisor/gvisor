@@ -201,13 +201,14 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 		netProto = s.pkt.NetworkProtocolNumber
 	}
 
-	var mark uint32
+	var flow stack.RouteFlow
 	if l.listenEP != nil {
-		mark = l.listenEP.ops.GetMark()
+		flow.Mark = l.listenEP.ops.GetMark()
+		flow.TOS = l.listenEP.sendTOS
 	}
 
 	nicID := s.replyNIC(l.listenEP)
-	route, err := l.stack.FindRouteFlow(stack.RouteFlow{Mark: mark}, nicID, s.pkt.Network().DestinationAddress(), s.pkt.Network().SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
+	route, err := l.stack.FindRouteFlow(flow, nicID, s.pkt.Network().DestinationAddress(), s.pkt.Network().SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		return nil, err // +checklocksignore
 	}
@@ -495,7 +496,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 		// RFC 793 section 3.4 page 35 (figure 12) outlines that a RST
 		// must be sent in response to a SYN-ACK while in the listen
 		// state to prevent completing a handshake from an old SYN.
-		return replyWithReset(e.stack, s, e.sendTOS, e.ipv4TTL, e.ipv6HopLimit)
+		return replyWithReset(e.stack, s, e)
 	}
 
 	switch {
@@ -635,7 +636,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			// The only time we should reach here when a connection
 			// was opened and closed really quickly and a delayed
 			// ACK was received from the sender.
-			return replyWithReset(e.stack, s, e.sendTOS, e.ipv4TTL, e.ipv6HopLimit)
+			return replyWithReset(e.stack, s, e)
 		}
 
 		// Keep hold of acceptMu until the new endpoint is in the accept queue (or

@@ -191,7 +191,7 @@ func (p *protocol) HandleUnknownDestinationPacket(id stack.TransportEndpointID, 
 	}
 
 	if !s.flags.Contains(header.TCPFlagRst) {
-		replyWithReset(p.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
+		replyWithReset(p.stack, s, nil)
 	}
 
 	return stack.UnknownDestinationPacketHandled
@@ -216,17 +216,23 @@ func (p *protocol) tsOffset(src, dst netip.Addr) tcp.TSOffset {
 
 // replyWithReset replies to the given segment with a reset segment.
 //
-// If the relevant TTL has its reset value (0 for ipv4TTL, -1 for ipv6HopLimit),
-// then the route's default TTL will be used.
-func replyWithReset(st *stack.Stack, s *segment, tos, ipv4TTL uint8, ipv6HopLimit int16) tcpip.Error {
+// If listener is non-nil, its lock must be held.
+func replyWithReset(st *stack.Stack, s *segment, listener *Endpoint) tcpip.Error {
 	net := s.pkt.Network()
-	route, err := st.FindRoute(s.replyNIC(nil), net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
+	route, err := st.FindRoute(s.replyNIC(listener), net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}
 	defer route.Release()
 
-	ttl := calculateTTL(route, ipv4TTL, ipv6HopLimit)
+	var tos, ttl uint8
+	if listener != nil {
+		tos = listener.sendTOS
+		ttl = calculateTTL(route, listener.ipv4TTL, listener.ipv6HopLimit)
+	} else {
+		tos = stack.DefaultTOS
+		ttl = route.DefaultTTL()
+	}
 
 	// Get the seqnum from the packet if the ack flag is set.
 	seq := seqnum.Value(0)
