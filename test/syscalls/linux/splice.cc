@@ -437,6 +437,7 @@ TEST(SpliceTest, ToPipeEOFWithNonBlockingInputWaitsForBlockingOutput) {
 }
 
 TEST(SpliceTest, MemoryDevicesFillFreshPagesWithoutAdvancingOffsets) {
+  const bool native = GvisorPlatform() == Platform::kNative;
   for (const char* path : {"/dev/zero", "/dev/full", "/dev/urandom"}) {
     SCOPED_TRACE(path);
     const FileDescriptor in = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
@@ -446,6 +447,14 @@ TEST(SpliceTest, MemoryDevicesFillFreshPagesWithoutAdvancingOffsets) {
     const FileDescriptor writer(fds[1]);
     ASSERT_THAT(fcntl(writer.get(), F_SETPIPE_SZ, kPageSize),
                 SyscallSucceedsWithValue(kPageSize));
+    const ssize_t n = splice(in.get(), nullptr, writer.get(), nullptr, 1, 0);
+    if (native && n == -1 && errno == EINVAL) {
+      continue;
+    }
+    ASSERT_THAT(n, SyscallSucceedsWithValue(1));
+    EXPECT_THAT(lseek(in.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+    char byte;
+    ASSERT_THAT(read(reader.get(), &byte, 1), SyscallSucceedsWithValue(1));
 
     loff_t offset = kPageSize - 1;
     ASSERT_THAT(splice(in.get(), &offset, writer.get(), nullptr, kPageSize, 0),
@@ -454,10 +463,6 @@ TEST(SpliceTest, MemoryDevicesFillFreshPagesWithoutAdvancingOffsets) {
     std::vector<char> buf(kPageSize);
     ASSERT_THAT(read(reader.get(), buf.data(), buf.size()),
                 SyscallSucceedsWithValue(kPageSize));
-
-    ASSERT_THAT(lseek(in.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
-    ASSERT_THAT(splice(in.get(), nullptr, writer.get(), nullptr, 1, 0),
-                SyscallSucceedsWithValue(1));
     EXPECT_THAT(lseek(in.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
   }
 }
