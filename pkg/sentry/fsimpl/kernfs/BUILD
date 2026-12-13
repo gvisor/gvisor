@@ -171,6 +171,7 @@ go_test(
         "//pkg/log",
         "//pkg/refs",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/nsfs",
         "//pkg/sentry/fsimpl/testutil",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/vfs",

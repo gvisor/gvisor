@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -570,6 +571,63 @@ func TestRmdirInotifyWithOpenFDDefersDeleteSelf(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantTail, got[len(got)-2:]); diff != "" {
 		t.Fatalf("unexpected trailing inotify events after close (-want +got):\n%s\nall events: %+v", diff, got)
+	}
+}
+
+type namespaceLink struct {
+	kernfs.StaticSymlink
+	mnt *vfs.Mount
+	ns  vfs.Namespace
+}
+
+func (l *namespaceLink) Getlink(ctx context.Context, _ *vfs.Mount) (vfs.VirtualDentry, string, error) {
+	inode := nsfs.NewInode(ctx, l.mnt, l.ns)
+	defer inode.DecRef(ctx)
+	return inode.VirtualDentry(), "", nil
+}
+
+type invalidatingNamespace struct {
+	vfs.Namespace
+	sysctl *kernfs.Dentry
+}
+
+func (ns *invalidatingNamespace) Destroy(ctx context.Context) {
+	ns.sysctl.Invalidate(ctx)
+}
+
+func TestRejectedMagicLinkReleasesNamespaceAfterUnlock(t *testing.T) {
+	var link namespaceLink
+	sys := newTestSystem(t, func(ctx context.Context, creds *auth.Credentials, fs *filesystem) kernfs.Inode {
+		link.Init(ctx, creds, 0, 0, fs.NextIno(), "")
+		return fs.newReadonlyDir(ctx, creds, 0755, map[string]kernfs.Inode{
+			"ns":     &link,
+			"sysctl": fs.newFile(ctx, creds, staticFileContent),
+		})
+	})
+	defer sys.Destroy()
+	nsFS, err := nsfs.NewFilesystem(sys.VFS)
+	if err != nil {
+		t.Fatalf("nsfs.NewFilesystem: %v", err)
+	}
+	defer nsFS.DecRef(sys.Ctx)
+	link.mnt = sys.VFS.NewDisconnectedMount(nsFS, nil, &vfs.MountOptions{Internal: true})
+	defer link.mnt.DecRef(sys.Ctx)
+	sysctl := sys.GetDentryOrDie(sys.PathOpAtRoot("sysctl"))
+	defer sysctl.DecRef(sys.Ctx)
+	link.ns = &invalidatingNamespace{Namespace: sys.Creds.UserNamespace, sysctl: sysctl.Dentry().Impl().(*kernfs.Dentry)}
+
+	pop := sys.PathOpAtRoot("ns")
+	pop.FollowFinalSymlink = true
+	pop.ResolveFlags = linux.RESOLVE_NO_MAGICLINKS
+	fd, err := sys.VFS.OpenAt(sys.Ctx, sys.Creds, pop, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDONLY})
+	if fd != nil {
+		fd.DecRef(sys.Ctx)
+	}
+	if !linuxerr.Equals(linuxerr.ELOOP, err) {
+		t.Fatalf("OpenAt: got %v, want ELOOP", err)
+	}
+	if !sysctl.Dentry().IsDead() {
+		t.Error("releasing the rejected link target did not invalidate the sysctl")
 	}
 }
 

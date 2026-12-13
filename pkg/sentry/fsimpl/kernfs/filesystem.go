@@ -85,7 +85,14 @@ func (fs *Filesystem) stepExistingLocked(ctx context.Context, rp *vfs.ResolvingP
 		}
 		if targetVD.Ok() {
 			followedTarget, err := rp.HandleJump(targetVD)
-			fs.deferDecRefVD(ctx, targetVD)
+			if followedTarget {
+				// HandleJump holds another reference, so this cannot be the last.
+				targetVD.DecRef(ctx)
+			} else {
+				// Even a target on another filesystem may reenter this one on
+				// destruction, e.g. when an nsfs inode invalidates proc sysctls.
+				fs.deferDecRef(targetVD)
+			}
 			return d, followedTarget, err
 		}
 		followedSymlink, err := rp.HandleSymlink(targetPathname)
@@ -1545,17 +1552,4 @@ func (fs *Filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
 		return nil
 	}
 	return &child.vfsd
-}
-
-func (fs *Filesystem) deferDecRefVD(ctx context.Context, vd vfs.VirtualDentry) {
-	if d, ok := vd.Dentry().Impl().(*Dentry); ok && d.fs == fs {
-		// The following is equivalent to vd.DecRef(ctx). This is needed
-		// because if d belongs to this filesystem, we can not DecRef it right
-		// away as we may be holding fs.mu. d.DecRef may acquire fs.mu. So we
-		// defer the DecRef to when locks are dropped.
-		vd.Mount().DecRef(ctx)
-		fs.deferDecRef(d)
-	} else {
-		vd.DecRef(ctx)
-	}
 }
