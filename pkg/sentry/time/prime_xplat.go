@@ -136,7 +136,7 @@ func (p *PrimedCalibratedClocks) takeFirstPriming() (first bool, boot bootClockS
 	return true, boot
 }
 
-// Park retires the inner clocks' monotonic projections until the next Update.
+// Park retires the inner clocks' projections until the next Update.
 func (p *PrimedCalibratedClocks) Park() {
 	p.inner.Park()
 }

@@ -62,6 +62,9 @@ type CalibratedClock struct {
 	// +checklocks:mu
 	params Parameters
 
+	// measuredFrequency belongs to the retained samples, not the temporary
+	// correction in params. It remains valid for TSCSnapshot while parked.
+	//
 	// +checklocks:mu
 	measuredFrequency uint64
 
@@ -122,6 +125,7 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 	c.Warningf(str+" Resetting clock.", v...)
 	c.retireParams()
 	c.ref.Reset()
+	c.measuredFrequency = 0
 	c.allowShortCalibration = false
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
 }
@@ -133,7 +137,6 @@ func (c *CalibratedClock) retireParams() {
 			c.monotonicFloor = now
 		}
 	}
-	c.measuredFrequency = 0
 	c.params = Parameters{}
 	c.ready = false
 }
@@ -443,9 +446,10 @@ func NewCalibratedClocks(monotonicRawEnabled bool) *CalibratedClocks {
 // correction through an unbounded period without updates.
 //
 // +checklocksexclude:c.monotonic.mu
+// +checklocksexclude:c.realtime.mu
 // +checklocksexclude:c.monotonicRaw.mu
 func (c *CalibratedClocks) Park() {
-	for _, clock := range [...]*CalibratedClock{c.monotonic, c.monotonicRaw} {
+	for _, clock := range [...]*CalibratedClock{c.monotonic, c.realtime, c.monotonicRaw} {
 		if clock != nil {
 			clock.mu.Lock()
 			clock.allowShortCalibration = clock.allowShortCalibration || clock.ready
@@ -504,7 +508,7 @@ func (c *CalibratedClocks) TSCSnapshot() (TSCSnapshot, bool) {
 	rt := c.realtime
 	rt.mu.RLock()
 	defer rt.mu.RUnlock()
-	if !rt.ready || len(rt.ref.samples) < 2 || rt.measuredFrequency == 0 {
+	if len(rt.ref.samples) < 2 || rt.measuredFrequency == 0 {
 		return TSCSnapshot{}, false
 	}
 	newest := rt.ref.samples[len(rt.ref.samples)-1]

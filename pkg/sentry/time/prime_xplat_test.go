@@ -857,6 +857,9 @@ func TestShortParkRecalibratesPrimedClocks(t *testing.T) {
 			if !res.MonotonicOk || res.Monotonic.BaseRef != fake.monoNS || res.Monotonic.Frequency != freq {
 				t.Errorf("monotonic after short park = %+v, want %d ns at %d Hz", res, fake.monoNS, freq)
 			}
+			if !res.RealtimeOk || res.Realtime.BaseRef != fake.realNS {
+				t.Errorf("realtime after short park = %+v, want %d ns", res.Realtime, fake.realNS)
+			}
 			if res.MonotonicRawOk != seed.MonotonicRawOk || res.MonotonicRawOk && res.MonotonicRaw.Frequency != freq {
 				t.Errorf("raw after short park = %+v, want ready=%v at %d Hz", res, seed.MonotonicRawOk, freq)
 			}
@@ -896,10 +899,18 @@ func TestParkEndsBootCorrection(t *testing.T) {
 			if !refined.MonotonicOk || refined.Monotonic.Frequency >= freq {
 				t.Fatalf("first refinement did not stay ready: %+v", refined)
 			}
+			wantSnapshot := TSCSnapshot{Cycle: uint64(fake.Cycles()), RealtimeNsec: uint64(fake.realNS), Frequency: freq}
 			fake.advance(ApproxUpdateInterval, freq)
 			p.Park()
 			for range tc.waitSecs {
 				fake.advance(stdtime.Second, freq)
+			}
+			p.Park()
+			if saved, err := p.GetTime(Realtime); err != nil || saved != int64(fake.realNS) {
+				t.Errorf("realtime at save after %d s parked = (%d, %v), want %d", tc.waitSecs, saved, err, fake.realNS)
+			}
+			if snap, ok := p.TSCSnapshot(); !ok || snap != wantSnapshot {
+				t.Errorf("parked snapshot = (%+v, %v), want (%+v, true)", snap, ok, wantSnapshot)
 			}
 			fake.fail = tc.fail
 			res := p.Update(true)
