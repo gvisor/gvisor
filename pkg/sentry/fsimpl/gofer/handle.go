@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
@@ -75,19 +76,33 @@ func (h *handle) readToBlocksAt(ctx context.Context, dsts safemem.BlockSeq, offs
 	return n, err
 }
 
-func (h *handle) writeFromBlocksAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (n uint64, err error) {
+func (h *handle) writeFromBlocksAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error) {
 	if srcs.IsEmpty() {
 		return 0, nil
 	}
-	if h.storage != nil && h.storage.isRegularFile() {
-		account := kernel.TaskIOAccountingFromContext(ctx)
-		defer func() {
-			account.AccountWrite(linux.UNNAMED_MAJOR, h.storage.devMinor, n)
-		}()
+	if h.storage == nil || !h.storage.isRegularFile() {
+		return h.writeAt(ctx, srcs, offset)
 	}
+	account := kernel.TaskIOAccountingFromContext(ctx)
+	n, err := h.writeAt(ctx, srcs, offset)
+	account.AccountWrite(linux.UNNAMED_MAJOR, h.storage.devMinor, n)
+	return n, err
+}
+
+// writebackAt charges the dirtying accounts instead of the flusher.
+// The caller holds h.storage.dataMu until the completed range is cleaned.
+func (h *handle) writebackAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error) {
+	n, err := h.writeAt(ctx, srcs, offset)
+	if n != 0 {
+		h.storage.dirty.AccountWriteback(memmap.MappableRange{Start: offset, End: offset + n}, linux.UNNAMED_MAJOR, h.storage.devMinor)
+	}
+	return n, err
+}
+
+func (h *handle) writeAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error) {
 	if h.fd >= 0 {
 		ctx.UninterruptibleSleepStart()
-		n, err = hostfd.Pwritev2(h.fd, srcs, int64(offset), 0 /* flags */)
+		n, err := hostfd.Pwritev2(h.fd, srcs, int64(offset), 0 /* flags */)
 		ctx.UninterruptibleSleepFinish()
 		return n, err
 	}

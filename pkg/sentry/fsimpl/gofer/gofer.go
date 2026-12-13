@@ -859,7 +859,7 @@ func (fs *filesystem) Release(ctx context.Context) {
 		if d.inode.isWriteHandleOk() {
 			// Write dirty cached data to the remote file.
 			h := d.inode.writeHandle()
-			if err := fsutil.SyncDirtyAll(ctx, &d.inode.cache, &d.inode.dirty, d.inode.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+			if err := fsutil.SyncDirtyAll(ctx, &d.inode.cache, &d.inode.dirty, d.inode.size.Load(), mf, h.writebackAt); err != nil {
 				log.Warningf("gofer.filesystem.Release: failed to flush dentry: %v", err)
 			}
 			// TODO(jamieliu): Do we need to flushf/fsync d?
@@ -1185,7 +1185,7 @@ func (i *inode) destroy(ctx context.Context, d *dentry) {
 	if i.isWriteHandleOk() {
 		// Write dirty pages back to the remote filesystem.
 		h := i.writeHandle()
-		if err := fsutil.SyncDirtyAll(ctx, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+		if err := fsutil.SyncDirtyAll(ctx, &i.cache, &i.dirty, i.size.Load(), mf, h.writebackAt); err != nil {
 			log.Warningf("gofer.dentry.destroyLocked: failed to write dirty data back: %v", err)
 		}
 	}
@@ -2626,7 +2626,7 @@ func (d *dentry) syncCachedFile(ctx context.Context, forFilesystemSync bool, dat
 		// Write back dirty pages to the remote file.
 		d.inode.dataMu.Lock()
 		h := d.inode.writeHandle()
-		err := fsutil.SyncDirtyAll(ctx, &d.inode.cache, &d.inode.dirty, d.inode.size.Load(), d.inode.fs.mf, h.writeFromBlocksAt)
+		err := fsutil.SyncDirtyAll(ctx, &d.inode.cache, &d.inode.dirty, d.inode.size.Load(), d.inode.fs.mf, h.writebackAt)
 		d.inode.dataMu.Unlock()
 		if err != nil {
 			return err

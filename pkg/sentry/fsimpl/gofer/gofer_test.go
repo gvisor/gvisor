@@ -220,6 +220,7 @@ type recycledInoConnImpl struct {
 	rootStat               lisafs.Statx
 	targetStat             lisafs.Statx
 	cancelWriteAt, written atomicbitops.Uint64
+	writeCalls             atomicbitops.Uint64
 	partialIO              atomic.Pointer[os.File]
 	backingFile            *os.File
 	donateRootPath         string
@@ -420,6 +421,7 @@ func (fd *recycledInoOpenFD) Read(buf []byte, off uint64) (uint64, error) {
 }
 
 func (fd *recycledInoOpenFD) Write(buf []byte, off uint64) (uint64, error) {
+	fd.connImpl.writeCalls.Add(1)
 	if file := fd.connImpl.backingFile; file != nil {
 		n, err := file.WriteAt(buf, int64(off))
 		return uint64(n), err

@@ -38,12 +38,11 @@ import (
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
-type writebackOwner struct {
-	kernel.TaskIOAccounting
-}
-
-func (o writebackOwner) WritebackContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, kernel.CtxTaskIOAccounting, &o.TaskIOAccounting)
+func writebackOwner(ctx context.Context) fsutil.WritebackOwner {
+	task := kernel.TaskIOAccountingFromContext(ctx)
+	group := task.Cgroup
+	task.Cgroup = nil
+	return fsutil.WritebackOwner{Task: task, Cgroup: group}
 }
 
 func (i *inode) isRegularFile() bool {
@@ -544,7 +543,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 			done += n
 			rw.off += n
 			srcs = srcs.DropFirst64(n)
-			rw.d.inode.dirty.MarkDirty(segMR, writebackOwner{kernel.TaskIOAccountingFromContext(rw.ctx)})
+			rw.d.inode.dirty.MarkDirty(segMR, writebackOwner(rw.ctx))
 			if err != nil {
 				retErr = err
 				goto exitLoop
@@ -586,7 +585,7 @@ exitLoop:
 		if err := fsutil.SyncDirty(rw.ctx, memmap.MappableRange{
 			Start: start,
 			End:   rw.off,
-		}, &rw.d.inode.cache, &rw.d.inode.dirty, rw.d.inode.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+		}, &rw.d.inode.cache, &rw.d.inode.dirty, rw.d.inode.size.Load(), mf, h.writebackAt); err != nil {
 			// We have no idea how many bytes were actually flushed.
 			rw.off = start
 			done = 0
@@ -617,7 +616,7 @@ func (d *dentry) writeback(ctx context.Context, offset, size int64) error {
 	return fsutil.SyncDirty(ctx, memmap.MappableRange{
 		Start: uint64(offset),
 		End:   uint64(end),
-	}, &d.inode.cache, &d.inode.dirty, dentrySize, d.inode.fs.mf, h.writeFromBlocksAt)
+	}, &d.inode.cache, &d.inode.dirty, dentrySize, d.inode.fs.mf, h.writebackAt)
 }
 
 // Seek implements vfs.FileDescriptionImpl.Seek.
@@ -813,7 +812,7 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 		if at.Write {
 			// From this point forward, this memory can be dirtied through the
 			// mapping at any time.
-			d.inode.dirty.KeepDirty(segMR, writebackOwner{kernel.TaskIOAccountingFromContext(ctx)})
+			d.inode.dirty.KeepDirty(segMR, writebackOwner(ctx))
 			perms.Write = true
 		}
 		ts = append(ts, memmap.Translation{
@@ -869,7 +868,7 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 	h := d.inode.writeHandle()
 	d.inode.dataMu.Lock()
 	defer d.inode.dataMu.Unlock()
-	if err := fsutil.SyncDirtyAll(ctx, &d.inode.cache, &d.inode.dirty, d.inode.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+	if err := fsutil.SyncDirtyAll(ctx, &d.inode.cache, &d.inode.dirty, d.inode.size.Load(), mf, h.writebackAt); err != nil {
 		return err
 	}
 
@@ -900,7 +899,7 @@ func (i *inode) Evict(ctx context.Context, er pgalloc.EvictableRange) {
 		if mgapMR.Length() == 0 {
 			continue
 		}
-		if err := fsutil.SyncDirty(ctx, mgapMR, &i.cache, &i.dirty, i.size.Load(), mf, h.writeFromBlocksAt); err != nil {
+		if err := fsutil.SyncDirty(ctx, mgapMR, &i.cache, &i.dirty, i.size.Load(), mf, h.writebackAt); err != nil {
 			log.Warningf("Failed to writeback cached data %v: %v", mgapMR, err)
 		}
 		i.cache.Drop(mgapMR, mf)

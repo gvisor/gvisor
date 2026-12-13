@@ -18,6 +18,7 @@ import (
 	"math"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -43,15 +44,48 @@ type DirtyInfo struct {
 	Owner WritebackOwner `state:"nosave"`
 }
 
-type WritebackOwner interface {
-	WritebackContext(context.Context) context.Context
+// WritebackAccount records one completed backing write. Its dynamic type must
+// be comparable so that a write can be charged once per account.
+type WritebackAccount interface {
+	AccountWrite(major, minor uint32, n uint64)
 }
 
-func (info DirtyInfo) writebackContext(ctx context.Context) context.Context {
-	if info.Owner == nil {
-		return ctx
+// WritebackOwner identifies the task and cgroup that dirtied a range. A task
+// account must not also charge its cgroup.
+type WritebackOwner struct {
+	Task   WritebackAccount
+	Cgroup WritebackAccount
+}
+
+// AccountWriteback charges each account once for its share of a backing write.
+// written must be non-empty and entirely dirty.
+func (s *DirtySet) AccountWriteback(written memmap.MappableRange, major, minor uint32) {
+	seg := s.FindSegment(written.Start)
+	if written.End <= seg.End() {
+		owner := seg.Value().Owner
+		if owner.Task != nil {
+			owner.Task.AccountWrite(major, minor, written.Length())
+		}
+		if owner.Cgroup != nil {
+			owner.Cgroup.AccountWrite(major, minor, written.Length())
+		}
+		return
 	}
-	return info.Owner.WritebackContext(ctx)
+
+	charges := make(map[WritebackAccount]uint64)
+	for ; seg.Ok() && seg.Start() < written.End; seg = seg.NextSegment() {
+		n := seg.Range().Intersect(written).Length()
+		owner := seg.Value().Owner
+		if owner.Task != nil {
+			charges[owner.Task] += n
+		}
+		if owner.Cgroup != nil {
+			charges[owner.Cgroup] += n
+		}
+	}
+	for account, n := range charges {
+		account.AccountWrite(major, minor, n)
+	}
 }
 
 // dirtySetFunctions implements segment.Functions for DirtySet.
@@ -180,100 +214,68 @@ func (s *DirtySet) AllowClean(mr memmap.MappableRange) {
 	}
 }
 
-// SyncDirty passes pages in the range mr that are stored in cache and
-// identified as dirty to writeAt, updating dirty to reflect successful writes.
-// If writeAt returns a successful partial write, SyncDirty will call it
-// repeatedly until all bytes have been written. max is the true size of the
-// cached object; offsets beyond max will not be passed to writeAt, even if
-// they are marked dirty.
+// SyncDirty passes contiguous dirty ranges in mr to writeAt, regardless of
+// ownership. It retries short writes and cleans only the completed prefix on
+// error. max is the true size of the cached object; offsets beyond max are
+// not passed to writeAt, even if they are marked dirty.
 func SyncDirty(ctx context.Context, mr memmap.MappableRange, cache *FileRangeSet, dirty *DirtySet, max uint64, mem memmap.File, writeAt func(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error)) error {
-	var changedDirty bool
-	defer func() {
-		if changedDirty {
-			// Merge segments split by Isolate to reduce cost of iteration.
-			dirty.MergeInsideRange(mr)
-		}
-	}()
-	dseg := dirty.LowerBoundSegment(mr.Start)
-	for dseg.Ok() && dseg.Start() < mr.End {
-		var dr memmap.MappableRange
-		if dseg.Value().Keep {
-			dr = dseg.Range().Intersect(mr)
-		} else {
-			changedDirty = true
-			dseg = dirty.Isolate(dseg, mr)
-			dr = dseg.Range()
-		}
-		// Track writeback: these bytes are now being written to storage.
-		drLen := dr.Length()
-		usage.DirtyMemoryAccounting.IncWriteback(drLen)
-		err := syncDirtyRange(dseg.Value().writebackContext(ctx), dr, cache, max, mem, writeAt)
-		usage.DirtyMemoryAccounting.DecWriteback(drLen)
-		if err != nil {
-			return err
-		}
-		if dseg.Value().Keep {
-			dseg = dseg.NextSegment()
-		} else {
-			// Segment is being removed, decrement dirty bytes.
-			usage.DirtyMemoryAccounting.DecDirty(dseg.Range().Length())
-			dseg = dirty.Remove(dseg).NextSegment()
-		}
-	}
-	return nil
-}
-
-// SyncDirtyAll passes all pages stored in cache identified as dirty to
-// writeAt, updating dirty to reflect successful writes. If writeAt returns a
-// successful partial write, SyncDirtyAll will call it repeatedly until all
-// bytes have been written. max is the true size of the cached object; offsets
-// beyond max will not be passed to writeAt, even if they are marked dirty.
-func SyncDirtyAll(ctx context.Context, cache *FileRangeSet, dirty *DirtySet, max uint64, mem memmap.File, writeAt func(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error)) error {
-	dseg := dirty.FirstSegment()
-	for dseg.Ok() {
-		dr := dseg.Range()
-		// Track writeback: these bytes are now being written to storage.
-		drLen := dr.Length()
-		usage.DirtyMemoryAccounting.IncWriteback(drLen)
-		err := syncDirtyRange(dseg.Value().writebackContext(ctx), dr, cache, max, mem, writeAt)
-		usage.DirtyMemoryAccounting.DecWriteback(drLen)
-		if err != nil {
-			return err
-		}
-		if dseg.Value().Keep {
-			dseg = dseg.NextSegment()
-		} else {
-			// Segment is being removed, decrement dirty bytes.
-			usage.DirtyMemoryAccounting.DecDirty(dseg.Range().Length())
-			dseg = dirty.Remove(dseg).NextSegment()
-		}
-	}
-	return nil
-}
-
-// Preconditions: mr must be page-aligned.
-func syncDirtyRange(ctx context.Context, mr memmap.MappableRange, cache *FileRangeSet, max uint64, mem memmap.File, writeAt func(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error)) error {
-	for cseg := cache.LowerBoundSegment(mr.Start); cseg.Ok() && cseg.Start() < mr.End; cseg = cseg.NextSegment() {
-		wbr := cseg.Range().Intersect(mr)
-		if max < wbr.Start {
+	for mr.Start < mr.End {
+		seg := dirty.LowerBoundSegment(mr.Start)
+		if !seg.Ok() || seg.Start() >= mr.End {
 			break
 		}
-		ims, err := mem.MapInternal(cseg.FileRangeOf(wbr), hostarch.Read)
+		run := seg.Range().Intersect(mr)
+		for run.End < mr.End {
+			seg, _ = seg.NextNonEmpty()
+			if !seg.Ok() {
+				break
+			}
+			run.End = min(seg.End(), mr.End)
+		}
+
+		usage.DirtyMemoryAccounting.IncWriteback(run.Length())
+		end, err := syncDirtyRange(ctx, run, cache, max, mem, writeAt)
+		usage.DirtyMemoryAccounting.DecWriteback(run.Length())
+		if end > run.Start {
+			dirty.MarkClean(memmap.MappableRange{Start: run.Start, End: end})
+		}
 		if err != nil {
 			return err
 		}
-		if max < wbr.End {
-			ims = ims.TakeFirst64(max - wbr.Start)
+		mr.Start = run.End
+	}
+	return nil
+}
+
+// SyncDirtyAll is equivalent to SyncDirty over the entire cached object.
+func SyncDirtyAll(ctx context.Context, cache *FileRangeSet, dirty *DirtySet, max uint64, mem memmap.File, writeAt func(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error)) error {
+	return SyncDirty(ctx, memmap.MappableRange{End: math.MaxUint64}, cache, dirty, max, mem, writeAt)
+}
+
+// syncDirtyRange returns the first offset that still needs writeback.
+func syncDirtyRange(ctx context.Context, mr memmap.MappableRange, cache *FileRangeSet, max uint64, mem memmap.File, writeAt func(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (uint64, error)) (uint64, error) {
+	for cseg := cache.LowerBoundSegment(mr.Start); cseg.Ok() && cseg.Start() < mr.End; cseg = cseg.NextSegment() {
+		wbr := cseg.Range().Intersect(mr)
+		if max <= wbr.Start {
+			break
+		}
+		wbr.End = min(wbr.End, max)
+		ims, err := mem.MapInternal(cseg.FileRangeOf(wbr), hostarch.Read)
+		if err != nil {
+			return wbr.Start, err
 		}
 		offset := wbr.Start
 		for !ims.IsEmpty() {
 			n, err := writeAt(ctx, ims, offset)
-			if err != nil {
-				return err
-			}
 			offset += n
+			if err != nil {
+				return offset, err
+			}
+			if n == 0 {
+				return offset, linuxerr.EIO
+			}
 			ims = ims.DropFirst64(n)
 		}
 	}
-	return nil
+	return mr.End, nil
 }

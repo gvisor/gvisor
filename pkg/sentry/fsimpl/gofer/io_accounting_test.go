@@ -97,6 +97,64 @@ func TestGoferWritebackChargesDirtyingGroup(t *testing.T) {
 	}
 }
 
+func TestGoferWritebackCoalescesDirtyingTasks(t *testing.T) {
+	size := uint64(hostarch.PageSize)
+	ctx, creds, server, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+		Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode: linux.S_IFREG | 0666, Ino: 50, DevMinor: 1, Size: size,
+	}, "cache=fscache")
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(ctx)
+	d := fd.Dentry().Impl().(*dentry)
+	mr := memmap.MappableRange{End: size}
+	if _, err := d.Translate(ctx, mr, mr, hostarch.Read); err != nil {
+		t.Fatal(err)
+	}
+	group, flusher := &testIOAccountant{}, &testIOAccountant{}
+	var writers [2]usage.IO
+	var tasks [2]context.Context
+	for i := range tasks {
+		tasks[i] = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Usage: &writers[i], Cgroup: group})
+	}
+	const data = "abcdefgh"
+	for i := range len(data) {
+		if n, err := fd.PWrite(tasks[i%2], usermem.BytesIOSequence([]byte(data[i:i+1])), int64(i), vfs.WriteOptions{}); n != 1 || err != nil {
+			t.Fatalf("pwrite at %d = (%d, %v), want (1, nil)", i, n, err)
+		}
+	}
+	file, err := os.CreateTemp(t.TempDir(), "partial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	server.partialIO.Store(file)
+	flush := context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: flusher})
+	if err := d.writeback(flush, 0, int64(len(data))); !linuxerr.Equals(linuxerr.ECANCELED, err) {
+		t.Fatalf("partial writeback: got %v, want ECANCELED", err)
+	}
+	if calls := server.writeCalls.Load(); calls != 1 || group.writes != 1 || group.writeBytes != partialIOSize || flusher.writes != 0 {
+		t.Fatalf("partial writeback: %d backing calls, group %+v, flusher %+v; want one %d-byte write charged to group", calls, group, flusher, partialIOSize)
+	}
+	if a, b := writers[0].BytesWritten.Load(), writers[1].BytesWritten.Load(); a != 3 || b != 2 {
+		t.Fatalf("partial writeback charged tasks %d and %d bytes, want 3 and 2", a, b)
+	}
+
+	server.partialIO.Store(nil)
+	if err := d.writeback(flush, 0, int64(len(data))); err != nil {
+		t.Fatal(err)
+	}
+	if calls := server.writeCalls.Load(); calls != 2 || group.writes != 2 || group.writeBytes != uint64(len(data)) || flusher.writes != 0 {
+		t.Fatalf("retry: %d backing calls, group %+v, flusher %+v; want only the unwritten suffix charged to group", calls, group, flusher)
+	}
+	if a, b := writers[0].BytesWritten.Load(), writers[1].BytesWritten.Load(); a != 4 || b != 4 {
+		t.Errorf("final writeback charged tasks %d and %d bytes, want 4 each", a, b)
+	}
+}
+
 func TestGoferAccountsOnlyTransferredBytes(t *testing.T) {
 	f, err := os.CreateTemp(t.TempDir(), "data")
 	if err != nil {
