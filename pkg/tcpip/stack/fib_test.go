@@ -432,6 +432,77 @@ func TestTCPRestoreKeepsTrafficClassRoute(t *testing.T) {
 	}
 }
 
+func TestRoutePreferredSource(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		proto     tcpip.NetworkProtocolNumber
+		owner     tcpip.NICID
+		primary   netip.Addr
+		preferred netip.Addr
+		dst       netip.Addr
+	}{
+		{"IPv4 other NIC", ipv4.ProtocolNumber, fibWG0, fibAddr(10, 0, 0, 2), fibAddr(10, 9, 0, 2), fibAddr(10, 0, 0, 3)},
+		{"IPv6 secondary", ipv6.ProtocolNumber, fibEth0, netip.MustParseAddr("2001:db8:1::2"), netip.MustParseAddr("2001:db8:2::2"), netip.MustParseAddr("2001:db8:1::3")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+			out := channel.New(4, 1500, "")
+			if err := s.CreateNIC(fibEth0, out); err != nil {
+				t.Fatalf("CreateNIC(eth0): %v", err)
+			}
+			if tc.owner != fibEth0 {
+				if err := s.CreateNIC(tc.owner, channel.New(4, 1500, "")); err != nil {
+					t.Fatalf("CreateNIC(wg0): %v", err)
+				}
+			}
+			add := func(id tcpip.NICID, addr netip.Addr) {
+				t.Helper()
+				if err := s.AddProtocolAddress(id, tcpip.ProtocolAddress{Protocol: tc.proto, AddressWithPrefix: tcpip.FullPrefix(addr)}, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%s): %v", addr, err)
+				}
+			}
+			add(fibEth0, tc.primary)
+			route := tcpip.Route{Destination: tcpip.FullPrefix(tc.dst), NIC: fibEth0, SourceHint: tc.preferred}
+			if _, err := s.InsertRoute(route, stack.RouteInsert{Create: true}); err == nil {
+				t.Fatal("InsertRoute accepted an unassigned preferred source")
+			}
+			add(tc.owner, tc.preferred)
+			if _, err := s.InsertRoute(route, stack.RouteInsert{Create: true}); err != nil {
+				t.Fatalf("InsertRoute: %v", err)
+			}
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, tc.proto, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("NewEndpoint: %v", err)
+			}
+			defer ep.Close()
+			dst := tcpip.FullAddress{Addr: tc.dst, Port: 8080}
+			if _, err := ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{To: &dst}); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			pkt := out.Read()
+			if pkt == nil {
+				t.Fatal("no packet on eth0")
+			}
+			defer pkt.DecRef()
+			if got := pkt.Network().SourceAddress(); got != tc.preferred {
+				t.Errorf("source = %s, want %s", got, tc.preferred)
+			}
+			r, err := s.FindRoute(0, tc.primary, tc.dst, tc.proto, false)
+			if err != nil {
+				t.Fatalf("FindRoute with explicit source: %v", err)
+			}
+			defer r.Release()
+			if got := r.LocalAddress(); got != tc.primary {
+				t.Errorf("explicit source = %s, want %s", got, tc.primary)
+			}
+		})
+	}
+}
+
 func TestLocalDeliveryFollowsPolicy(t *testing.T) {
 	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, HandleLocal: true})
 	defer s.Destroy()

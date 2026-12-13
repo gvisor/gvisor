@@ -107,7 +107,8 @@ var (
 	// ErrRouteExists reports a route that the table already holds.
 	ErrRouteExists = errors.New("route exists")
 	// ErrRouteNotFound reports a replace request without a route to replace.
-	ErrRouteNotFound = errors.New("route not found")
+	ErrRouteNotFound      = errors.New("route not found")
+	errInvalidRouteSource = errors.New("preferred route source is not assigned")
 )
 
 // fibRules holds the routing rules of a stack. The custom4 and custom6
@@ -573,10 +574,62 @@ func sameRouteKey(a, b *tcpip.Route) bool {
 	return a.TableID() == b.TableID() && a.Destination == b.Destination && a.TOS == b.TOS && a.Metric == b.Metric
 }
 
+// acquireRouteSourceRLocked returns the configured owner of a preferred
+// source. A temporary address or a subnet broadcast match is not ownership.
+//
+// +checklocksread:s.mu
+func (s *Stack) acquireRouteSourceRLocked(route *tcpip.Route) (*nic, AddressEndpoint) {
+	src := route.SourceHint
+	if src.BitLen() != route.Destination.Addr().BitLen() || src.IsMulticast() || src.IsUnspecified() || src == header.IPv4Broadcast {
+		return nil, nil
+	}
+	proto := header.IPv4ProtocolNumber
+	if src.Is6() {
+		proto = header.IPv6ProtocolNumber
+	}
+	acquire := func(n *nic) AddressEndpoint {
+		if !n.Enabled() {
+			return nil
+		}
+		ep := n.getAddressOrCreateTempInner(proto, src, false /* createTemp */, NeverPrimaryEndpoint)
+		if ep != nil && (ep.GetKind() != Permanent || ep.AddressWithPrefix().Addr() != src) {
+			ep.DecRef()
+			return nil
+		}
+		return ep
+	}
+	if n := s.nics[route.NIC]; n != nil {
+		if ep := acquire(n); ep != nil {
+			return n, ep
+		}
+	}
+	if header.IsV6LinkLocalUnicastAddress(src) {
+		return nil, nil
+	}
+	for id, n := range s.nics {
+		if id == route.NIC {
+			continue
+		}
+		if ep := acquire(n); ep != nil {
+			return n, ep
+		}
+	}
+	return nil, nil
+}
+
 // InsertRoute adds the route like fib_table_insert() of Linux. It returns
 // ErrRouteExists for a route that mode.Excl rejects, and ErrRouteNotFound when
 // the route is new and mode.Create is not set.
 func (s *Stack) InsertRoute(route tcpip.Route, mode RouteInsert) (RouteInsertResult, error) {
+	if route.SourceHint.IsValid() {
+		s.mu.RLock()
+		_, ep := s.acquireRouteSourceRLocked(&route)
+		s.mu.RUnlock()
+		if ep == nil {
+			return RouteInsertResult{}, errInvalidRouteSource
+		}
+		ep.DecRef()
+	}
 	route.Destination = route.Destination.Masked()
 	s.routeMu.Lock()
 	defer s.routeMu.Unlock()

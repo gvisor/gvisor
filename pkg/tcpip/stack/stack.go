@@ -1891,11 +1891,21 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 			}
 
 			if id == 0 || id == route.NIC {
-				if addressEndpoint := s.getAddressEP(nic, localAddr, remoteAddr, route.SourceHint, netProto); addressEndpoint != nil {
-					r := constructAndValidateRoute(netProto, addressEndpoint, nic /* outgoingNIC */, nic /* outgoingNIC */, gateway, localAddr, remoteAddr, s.handleLocal, multicastLoop, route.MTU)
+				owner := nic
+				var addressEndpoint AssignableAddressEndpoint
+				if route.SourceHint.IsValid() && (!localAddr.IsValid() || localAddr == route.SourceHint) {
+					owner, addressEndpoint = s.acquireRouteSourceRLocked(route) // +checklocksforce: the outer lookup holds s.mu
+				}
+				if addressEndpoint == nil {
+					owner = nic
+					addressEndpoint = s.getAddressEP(nic, localAddr, remoteAddr, netip.Addr{} /* srcHint */, netProto)
+				}
+				if addressEndpoint != nil {
+					r := constructAndValidateRoute(netProto, addressEndpoint, owner, nic, gateway, localAddr, remoteAddr, s.handleLocal, multicastLoop, route.MTU)
 					if r == nil {
-						panic(fmt.Sprintf("non-forwarding route validation failed with route table entry = %#v, id = %d, localAddr = %s, remoteAddr = %s", route, id, localAddr, remoteAddr))
+						panic(fmt.Sprintf("invalid source for route table entry = %#v, id = %d, localAddr = %s, remoteAddr = %s", route, id, localAddr, remoteAddr))
 					}
+					r.preferredSource = owner != nic
 					return r
 				}
 			}
