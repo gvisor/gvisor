@@ -102,6 +102,7 @@ func newEndpoint(s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProt
 	ep.ops.SetSendBufferSize(32*1024, false /* notify */)
 	ep.ops.SetReceiveBufferSize(32*1024, false /* notify */)
 	ep.net.Init(s, netProto, transProto, &ep.ops, waiterQueue)
+	ep.ops.SetReuseAddress(true)
 
 	// Override with stack defaults.
 	var ss tcpip.SendBufferSizeOption

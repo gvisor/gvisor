@@ -142,6 +142,7 @@ func TestEchoIDAcrossLocalAddresses(t *testing.T) {
 	}
 	local.Close()
 	replacement := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	replacement.SocketOptions().SetReuseAddress(false)
 	if err := replacement.Bind(addr); err != nil {
 		t.Fatalf("reusing echo ID after close: %v", err)
 	}
@@ -207,11 +208,13 @@ func TestEchoIDRegistrationRollback(t *testing.T) {
 		t.Fatalf("automatic bind after collision: got %+v, %v, want ID 2", addr, err)
 	}
 	v6 := newEchoEndpoint(t, s, ipv6.ProtocolNumber)
+	v6.SocketOptions().SetReuseAddress(false)
 	err = v6.Bind(tcpip.FullAddress{Port: 2})
 	if _, ok := err.(*tcpip.ErrPortInUse); !ok {
 		t.Fatalf("binding the successful ID from IPv6: got %v, want ErrPortInUse", err)
 	}
 	retry := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	retry.SocketOptions().SetReuseAddress(false)
 	if err := retry.Bind(tcpip.FullAddress{Port: 1}); err != nil {
 		t.Fatalf("failed registration leaked echo ID 1: %v", err)
 	}
@@ -228,7 +231,6 @@ func TestBoundEchoIDReuseAddress(t *testing.T) {
 	})
 	t.Cleanup(s.Destroy)
 	first := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
-	first.SocketOptions().SetReuseAddress(true)
 	if err := first.Bind(tcpip.FullAddress{}); err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +240,6 @@ func TestBoundEchoIDReuseAddress(t *testing.T) {
 	}
 	first.SocketOptions().SetReuseAddress(false)
 	v6 := newEchoEndpoint(t, s, ipv6.ProtocolNumber)
-	v6.SocketOptions().SetReuseAddress(true)
 	err = v6.Bind(addr)
 	if _, ok := err.(*tcpip.ErrPortInUse); !ok {
 		t.Fatalf("binding IPv6 after disabling reuse: got %v, want ErrPortInUse", err)
@@ -248,6 +249,7 @@ func TestBoundEchoIDReuseAddress(t *testing.T) {
 		t.Fatalf("binding IPv6 after enabling reuse: %v", err)
 	}
 	second := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
+	second.SocketOptions().SetReuseAddress(false)
 	if err := second.Bind(tcpip.FullAddress{}); err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +259,6 @@ func TestBoundEchoIDReuseAddress(t *testing.T) {
 	}
 	second.SocketOptions().SetReuseAddress(true)
 	shared := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
-	shared.SocketOptions().SetReuseAddress(true)
 	if err := shared.Bind(secondAddr); err != nil {
 		t.Fatalf("sharing IPv4 demux key after enabling reuse: %v", err)
 	}
@@ -269,7 +270,6 @@ func TestBoundEchoIDReuseAddress(t *testing.T) {
 	}
 	shared.Close()
 	replacement := newEchoEndpoint(t, s, ipv4.ProtocolNumber)
-	replacement.SocketOptions().SetReuseAddress(true)
 	if err := replacement.Bind(secondAddr); err != nil {
 		t.Fatalf("reusing ID after closing the non-reusable socket: %v", err)
 	}
@@ -318,7 +318,6 @@ func TestEchoIDAcrossFamiliesAfterRestore(t *testing.T) {
 	t.Cleanup(s.Destroy)
 	for i, proto := range []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber, ipv6.ProtocolNumber} {
 		ep := newEchoEndpoint(t, s, proto)
-		ep.SocketOptions().SetReuseAddress(true)
 		if err := ep.Bind(tcpip.FullAddress{}); err != nil {
 			t.Fatal(err)
 		}
@@ -345,6 +344,7 @@ func TestEchoIDAcrossFamiliesAfterRestore(t *testing.T) {
 		t.Fatal("missing restored IPv4 echo ID 1")
 	}
 	v6 := newEchoEndpoint(t, restored, ipv6.ProtocolNumber)
+	v6.SocketOptions().SetReuseAddress(false)
 	err := v6.Bind(tcpip.FullAddress{Port: 1})
 	if _, ok := err.(*tcpip.ErrPortInUse); !ok {
 		t.Fatalf("binding restored IPv4 echo ID from IPv6: got %v, want ErrPortInUse", err)
