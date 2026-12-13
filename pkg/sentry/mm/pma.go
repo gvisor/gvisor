@@ -428,8 +428,12 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						if err := mm.swapInLocked(pseg); err != nil {
 							return pstart, pseg.PrevGap(), err
 						}
+					} else {
+						pseg = mm.pmas.Isolate(pseg, ar)
+						pstart = pmaIterator{}
+						p = pseg.ValuePtr()
+						p.swapRefused = false
 					}
-					p.swapRefused = false
 					if !p.needCOW {
 						pseg = mm.pmas.Unisolate(pseg)
 						pstart = pmaIterator{}

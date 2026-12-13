@@ -73,11 +73,13 @@ func checkSwapData(t *testing.T, ctx context.Context, mm *MemoryManager, addr ho
 }
 
 type testSwapAccount struct {
-	pages int
-	limit int
+	pages    int
+	limit    int
+	attempts int
 }
 
 func (a *testSwapAccount) SwapFull() bool {
+	a.attempts++
 	return a.pages >= a.limit
 }
 
@@ -260,6 +262,44 @@ func TestSwapSkipsRefusedPagesUntilAccessed(t *testing.T) {
 		t.Fatalf("after a fault = %d, %v, want the page compressed again", n, err)
 	}
 	checkSwapData(t, ctx, mm, addr, data)
+}
+
+func TestSwapRetriesOnlyAccessedRefusedPages(t *testing.T) {
+	const pages = 512
+	ctx := contexttest.Context(t)
+	mm, addr, data := swapTestMapping(t, ctx, pages)
+	if _, err := rand.NewChaCha8([32]byte{}).Read(data); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, data, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each uncached page passes the quota check just before compression.
+	account := &testSwapAccount{limit: pages}
+	mm.mf.SetSwapAccount(0, account)
+	checkPass := func(wantAttempts int, wantErr error) {
+		t.Helper()
+		account.attempts = 0
+		n, err := mm.SwapOut(0, pageSize)
+		if n != 0 || err != wantErr || account.attempts != wantAttempts {
+			t.Fatalf("SwapOut = %d, %v after %d attempts, want 0, %v after %d attempts", n, err, account.attempts, wantErr, wantAttempts)
+		}
+	}
+	checkPass(pages, linuxerr.E2BIG)
+	checkPass(0, nil)
+	mid := pages / 2 * pageSizeInt
+	checkSwapData(t, ctx, mm, addr+hostarch.Addr(mid+1), data[mid+1:mid+2])
+	checkPass(1, linuxerr.E2BIG)
+
+	// Leave the parent with a copy-on-write PMA and read across a boundary.
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.DecUsers(ctx)
+	checkSwapData(t, ctx, mm, addr+hostarch.Addr(mid-1), data[mid-1:mid+1])
+	checkPass(2, linuxerr.E2BIG)
 }
 
 func TestSwapSkipsPinnedAndSharedPages(t *testing.T) {
