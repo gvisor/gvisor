@@ -53,18 +53,19 @@ begin:
 	MOVD	c+0(FP), R8
 	MOVD	$VCPU_CPU(R8), R9
 	ORR	$0xffff000000000000, R9, R9
-	// Trigger sigill.
-	// In ring0.Start(), the value of R8 will be stored into tpidr_el1.
-	// When the context was loaded into vcpu successfully,
-	// we will check if the value of R10 and R9 are the same.
-	WORD	$0xd538d08a // MRS TPIDR_EL1, R10
-check_vcpu:
+	CALL	bluepillTrap<>(SB)
 	CMP	R10, R9
 	BEQ	right_vCPU
 wrong_vcpu:
 	CALL	·redpill(SB)
 	B	begin
 right_vCPU:
+	RET
+
+// The MRS must be the first instruction: sighandler matches its PC against
+// bluepillTrap. It traps at host EL0 and reads the active vCPU at guest EL1.
+TEXT bluepillTrap<>(SB),NOSPLIT|NOFRAME,$0-0
+	MRS	TPIDR_EL1, R10
 	RET
 
 // sighandler: see bluepill.go for documentation.
@@ -86,19 +87,15 @@ TEXT ·sighandler(SB),NOSPLIT|NOFRAME,$0
 	// carry SI_USER=0 or SI_TKILL=-6, and forwards them unchanged.
 	MOVD	SIGINFO_CODE(R1), R7
 	CMPW	$0, R7
-	BGT	bluepill
-	B	fallback
+	BLE	fallback
 
-bluepill:
-	// Only intercept the MRS TPIDR_EL1,R10 instruction inside bluepill;
-	// forward all other SIGILLs to the previous signal handler with RSP,
-	// R29, R30, R0-R2, and callee-saved registers intact.
+	// Match the exact trap site before reading its opcode. Keep RSP, R29,
+	// R30, R0-R2 and the callee-saved registers intact for forwarding.
 	MOVD	CONTEXT_PC(R2), R7
-	MOVD	$·bluepill(SB), R6
-	SUB	R6, R7, R6
-	CMP	$64, R6
-	BHS	fallback
-	MOVWU	(R7), R6
+	MOVD	$bluepillTrap<>(SB), R6
+	CMP	R6, R7
+	BNE	fallback
+	MOVWU	(R6), R6
 	MOVW	$0xd538d08a, R5
 	CMPW	R5, R6
 	BNE	fallback
