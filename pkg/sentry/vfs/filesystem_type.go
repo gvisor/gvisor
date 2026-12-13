@@ -39,6 +39,35 @@ type FilesystemType interface {
 	Release(ctx context.Context)
 }
 
+// FilesystemConfigurer is implemented by filesystem types that parse
+// filesystem-specific parameters at fsconfig(2) time.
+type FilesystemConfigurer interface {
+	// NewFilesystemConfig returns a fresh configuration with defaults from
+	// the credentials of the task that called fsopen(2).
+	NewFilesystemConfig(creds *auth.Credentials) FilesystemConfig
+}
+
+// FilesystemConfig holds parsed parameters for one filesystem context.
+type FilesystemConfig interface {
+	// SetParam applies a parameter in the caller's user namespace. The
+	// value is empty for flags. Errors must leave the configuration intact.
+	SetParam(caller *auth.UserNamespace, key, value string) error
+}
+
+// NewFilesystemConfig returns nil for filesystems that parse mount data at
+// creation time.
+func (vfs *VirtualFilesystem) NewFilesystemConfig(name string, creds *auth.Credentials) FilesystemConfig {
+	rft := vfs.getFilesystemType(name)
+	if rft == nil || !rft.opts.AllowUserMount {
+		return nil
+	}
+	ft, ok := rft.fsType.(FilesystemConfigurer)
+	if !ok {
+		return nil
+	}
+	return ft.NewFilesystemConfig(creds)
+}
+
 // GetFilesystemOptions contains options to FilesystemType.GetFilesystem.
 type GetFilesystemOptions struct {
 	// ReadOnly requests a read-only superblock when creating a filesystem. It
@@ -54,6 +83,10 @@ type GetFilesystemOptions struct {
 	// Data is the string passed as the 5th argument to mount(2), which is
 	// usually a comma-separated list of filesystem-specific mount options.
 	Data string
+
+	// Config holds parameters parsed by the filesystem during fsconfig(2),
+	// in place of Data.
+	Config FilesystemConfig
 
 	// InternalData holds opaque FilesystemType-specific data. There is
 	// intentionally no way for applications to specify InternalData; if it is

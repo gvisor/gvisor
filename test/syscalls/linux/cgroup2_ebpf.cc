@@ -18,6 +18,8 @@
 #include <linux/bpf_common.h>
 #include <linux/capability.h>
 #include <linux/magic.h>
+#include <sched.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,6 +32,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/vfs.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -718,6 +721,7 @@ PosixErrorOr<FileDescriptor> GetPinnedProgramAt(int path_fd,
 #endif
 #ifndef FSCONFIG_SET_FLAG
 #define FSCONFIG_SET_FLAG 0x0
+#define FSCONFIG_SET_STRING 0x1
 #define FSCONFIG_CMD_CREATE 0x6
 #endif
 #ifndef BPF_F_PATH_FD
@@ -1942,6 +1946,82 @@ TEST_F(BpfFsTest, InheritedFsopenRequiresCreatorPrivilege) {
   EXPECT_THAT(syscall(SYS_fsconfig, fs_fd.get(), FSCONFIG_CMD_CREATE, nullptr,
                       nullptr, 0),
               SyscallSucceeds());
+}
+
+TEST_F(BpfFsTest, FsconfigResolvesOwnersInSettersUserNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(SupportsBpfMountOwnerOptions()));
+  SKIP_IF(!IsRunningOnGvisor() &&
+          (!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()) ||
+           !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)) ||
+           !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID))));
+  const int fd = syscall(SYS_fsopen, "bpf", 0);
+  SKIP_IF(!IsRunningOnGvisor() && fd < 0 &&
+          (errno == ENOSYS || errno == EPERM));
+  ASSERT_THAT(fd, SyscallSucceeds());
+  const FileDescriptor parent_fs(fd);
+
+  // Share the descriptor table so the child can replace the read end of the
+  // synchronization pipe with its own filesystem context.
+  int pipe_fds[2];
+  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
+  const FileDescriptor child_fs(pipe_fds[0]);
+  const FileDescriptor maps_ready(pipe_fds[1]);
+  const pid_t child = syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWNS |
+                                         CLONE_FILES | SIGCHLD,
+                              nullptr, nullptr, nullptr, nullptr);
+  if (child == 0) {
+    char byte;
+    TEST_PCHECK(read(child_fs.get(), &byte, 1) == 1);
+    TEST_CHECK_SUCCESS(syscall(SYS_setgid, 1));
+    TEST_CHECK_SUCCESS(syscall(SYS_setuid, 0));
+    const int fs = syscall(SYS_fsopen, "bpf", 0);
+    TEST_CHECK_SUCCESS(fs);
+    TEST_CHECK_SUCCESS(dup2(fs, child_fs.get()));
+    TEST_CHECK_SUCCESS(close(fs));
+
+    // Only the setter is in the child namespace for this context.
+    TEST_CHECK_ERRNO(syscall(SYS_fsconfig, parent_fs.get(), FSCONFIG_SET_STRING,
+                             "uid", "1000", 0),
+                     EINVAL);
+    TEST_CHECK_SUCCESS(syscall(SYS_fsconfig, parent_fs.get(),
+                               FSCONFIG_SET_STRING, "uid", "1", 0));
+    TEST_CHECK_SUCCESS(syscall(SYS_fsconfig, parent_fs.get(),
+                               FSCONFIG_SET_STRING, "gid", "0", 0));
+    _exit(0);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  const std::string proc = "/proc/" + std::to_string(child);
+  EXPECT_NO_ERRNO(SetContents(proc + "/uid_map", "0 1000 2"));
+  EXPECT_NO_ERRNO(SetContents(proc + "/gid_map", "0 2000 2"));
+  ASSERT_THAT(write(maps_ready.get(), "x", 1), SyscallSucceedsWithValue(1));
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  ASSERT_EQ(status, 0);
+
+  for (const char* key : {"uid", "gid"}) {
+    SCOPED_TRACE(key);
+    EXPECT_THAT(syscall(SYS_fsconfig, child_fs.get(), FSCONFIG_SET_STRING, key,
+                        "0", 0),
+                SyscallFailsWithErrno(EINVAL));
+  }
+  ASSERT_THAT(syscall(SYS_fsconfig, child_fs.get(), FSCONFIG_SET_STRING, "uid",
+                      "1000", 0),
+              SyscallSucceeds());
+
+  const auto check_owner = [](int fs, uid_t uid, gid_t gid) {
+    ASSERT_THAT(syscall(SYS_fsconfig, fs, FSCONFIG_CMD_CREATE, nullptr, nullptr,
+                        0),
+                SyscallSucceeds());
+    const int mount = syscall(SYS_fsmount, fs, 0, 0);
+    ASSERT_THAT(mount, SyscallSucceeds());
+    const FileDescriptor mount_fd(mount);
+    const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(mount_fd.get()));
+    EXPECT_EQ(st.st_uid, uid);
+    EXPECT_EQ(st.st_gid, gid);
+  };
+  check_owner(child_fs.get(), 1000, 2001);  // gid defaults to the opener's.
+  check_owner(parent_fs.get(), 1001, 2000);
 }
 
 TEST_F(BpfFsTest, FsopenReadOnlyCreatesReadOnlySuperblock) {

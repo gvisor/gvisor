@@ -79,49 +79,75 @@ func parseMountUint(s string, base int) (uint64, error) {
 	return strconv.ParseUint(s, base, 32)
 }
 
+// +stateify savable
+type mountOptions struct {
+	userns *auth.UserNamespace
+	uid    auth.KUID
+	gid    auth.KGID
+	mode   linux.FileMode
+}
+
+// NewFilesystemConfig implements vfs.FilesystemConfigurer.NewFilesystemConfig.
+func (FilesystemType) NewFilesystemConfig(creds *auth.Credentials) vfs.FilesystemConfig {
+	return &mountOptions{
+		userns: creds.UserNamespace,
+		uid:    creds.FilesystemKUID,
+		gid:    creds.FilesystemKGID,
+		mode:   0777,
+	}
+}
+
+// SetParam implements vfs.FilesystemConfig.SetParam.
+func (o *mountOptions) SetParam(caller *auth.UserNamespace, key, value string) error {
+	switch key {
+	case "uid":
+		n, err := parseMountUint(value, 0)
+		if err != nil {
+			return linuxerr.EINVAL
+		}
+		uid := caller.MapToKUID(auth.UID(n))
+		if !uid.Ok() || (caller != o.userns && !uid.In(o.userns).Ok()) {
+			return linuxerr.EINVAL
+		}
+		o.uid = uid
+	case "gid":
+		n, err := parseMountUint(value, 0)
+		if err != nil {
+			return linuxerr.EINVAL
+		}
+		gid := caller.MapToKGID(auth.GID(n))
+		if !gid.Ok() || (caller != o.userns && !gid.In(o.userns).Ok()) {
+			return linuxerr.EINVAL
+		}
+		o.gid = gid
+	case "mode":
+		n, err := parseMountUint(value, 8)
+		if err != nil {
+			return linuxerr.EINVAL
+		}
+		o.mode = linux.FileMode(n) & sIALLUGO
+	}
+	// bpffs ignores unrecognized mount options.
+	return nil
+}
+
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
 func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
-	// fsopen fixes the owner and user namespace, but the task that creates
-	// the filesystem must have CAP_SYS_ADMIN in the initial user namespace.
+	// fsopen fixes the default owner and user namespace, but the task that
+	// creates the filesystem must have CAP_SYS_ADMIN in the initial namespace.
 	if !opts.InternalMount && !auth.CredentialsFromContext(ctx).HasCapabilityIn(linux.CAP_SYS_ADMIN, creds.UserNamespace.Root()) {
 		return nil, nil, linuxerr.EPERM
 	}
-	// bpffs mount options are uid=, gid= and mode= (octal). Unknown options
-	// are ignored, matching Linux's bpf_parse_param(). Parse before allocating
-	// the anonymous block device minor, so a malformed option does not leak one.
-	uid := creds.FilesystemKUID
-	gid := creds.FilesystemKGID
-	mode := linux.FileMode(0777)
-	for k, v := range vfs.GenericParseMountOptions(opts.Data) {
-		switch k {
-		case "uid":
-			n, err := parseMountUint(v, 0)
-			if err != nil {
-				return nil, nil, linuxerr.EINVAL
+	config := opts.Config
+	if config == nil {
+		config = ft.NewFilesystemConfig(creds)
+		for key, value := range vfs.GenericParseMountOptions(opts.Data) {
+			if err := config.SetParam(creds.UserNamespace, key, value); err != nil {
+				return nil, nil, err
 			}
-			uid = creds.UserNamespace.MapToKUID(auth.UID(n))
-			if !uid.Ok() {
-				return nil, nil, linuxerr.EINVAL
-			}
-		case "gid":
-			n, err := parseMountUint(v, 0)
-			if err != nil {
-				return nil, nil, linuxerr.EINVAL
-			}
-			gid = creds.UserNamespace.MapToKGID(auth.GID(n))
-			if !gid.Ok() {
-				return nil, nil, linuxerr.EINVAL
-			}
-		case "mode":
-			n, err := parseMountUint(v, 8)
-			if err != nil {
-				return nil, nil, linuxerr.EINVAL
-			}
-			mode = linux.FileMode(n) & sIALLUGO
-		default:
-			// bpffs ignores unrecognized mount options.
 		}
 	}
+	options := config.(*mountOptions)
 
 	devMinor, err := vfsObj.GetAnonBlockDevMinor()
 	if err != nil {
@@ -138,7 +164,7 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 
 	// The root directory is sticky and its permission bits come from the
 	// mode= mount option (default 0777), matching Linux's bpf_fill_super().
-	rootInode := fs.newDir(ctx, linux.ModeDirectory|linux.S_ISVTX|mode, uid, gid)
+	rootInode := fs.newDir(ctx, linux.ModeDirectory|linux.S_ISVTX|options.mode, options.uid, options.gid)
 	rootD := &kernfs.Dentry{}
 	rootD.InitRoot(&fs.Filesystem, rootInode)
 

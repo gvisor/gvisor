@@ -21,8 +21,7 @@
 //
 // The implementation is currently a work-in-progress. Currently, the primary differences
 // to the Linux implementation are:
-//   - Filesystem parameters are parsed (and errors handled) at FSCONFIG_CMD_CREATE time rather
-//     than when parameters are set
+//   - Filesystems without a vfs.FilesystemConfigurer parse parameters at FSCONFIG_CMD_CREATE.
 //   - FSCONFIG_CMD_CREATE_EXL and FSCONFIG_CMD_RECONFIGURE are not supported (see sys_mount_fd.go)
 //   - Only FLAG and STRING arguments are supported
 package fsconfigfd
@@ -125,25 +124,24 @@ type createParamsContext struct {
 	// The mount source
 	source *string
 
-	// A mutable list of parameters to be passed to the filesystem.
+	// Filesystem-specific parameters are either parsed as they are set or
+	// collected for conversion to mount(2) data at creation.
+	config vfs.FilesystemConfig
 	params map[string]FSParameter
 
-	// The credentials of the process mounting the filesystem.
+	readOnly bool
+
+	// The credentials of the task that called fsopen(2).
 	creds *auth.Credentials
 }
 
 func (c *createParamsContext) parseMountOptions() (*vfs.MountOptions, error) {
-	params := c.params
-
 	var opts vfs.MountOptions
-
-	_, opts.GetFilesystemOptions.ReadOnly = params["ro"]
+	opts.GetFilesystemOptions.ReadOnly = c.readOnly
+	opts.GetFilesystemOptions.Config = c.config
 
 	var data []string
-	for key, param := range params {
-		if key == "ro" {
-			continue
-		}
+	for key, param := range c.params {
 		value := param.Value
 		switch v := value.(type) {
 		case FSValueFlag:
@@ -213,7 +211,7 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsname string, file
 		context: &createParamsContext{
 			fsName: fsname,
 			creds:  creds,
-			params: make(map[string]FSParameter),
+			config: vfsObj.NewFilesystemConfig(fsname, creds),
 		},
 	}
 
@@ -232,41 +230,46 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsname string, file
 	return &fd.vfsfd, nil
 }
 
-// clearFlags defines flags that, rather than themselves being flags, clear another flag.
-// clearFlags is immutable.
-var clearFlags = map[string]string{
-	"rw": "ro",
+func (c *createParamsContext) setParam(caller *auth.UserNamespace, key string, param FSParameter) error {
+	switch key {
+	case "source":
+		source, ok := param.Value.(FSValueString)
+		if !ok || c.source != nil {
+			return linuxerr.EINVAL
+		}
+		src := string(source)
+		c.source = &src
+		return nil
+	case "ro", "rw":
+		c.readOnly = key == "ro"
+		return nil
+	}
+
+	if c.config == nil {
+		if c.params == nil {
+			c.params = make(map[string]FSParameter)
+		}
+		c.params[key] = param
+		return nil
+	}
+	switch value := param.Value.(type) {
+	case FSValueFlag:
+		return c.config.SetParam(caller, key, "")
+	case FSValueString:
+		return c.config.SetParam(caller, key, string(value))
+	default:
+		return linuxerr.EINVAL
+	}
 }
 
-// SetParam sets the parameter named key to param.
-func (fd *Fd) SetParam(key string, param FSParameter) error {
+// SetParam sets the parameter named key in the caller's user namespace.
+func (fd *Fd) SetParam(caller *auth.UserNamespace, key string, param FSParameter) error {
 	fd.contextMu.Lock()
 	defer fd.contextMu.Unlock()
 
 	switch fdContext := fd.context.(type) {
 	case *createParamsContext:
-		// Filesystem has not been created yet
-
-		if key == "source" {
-			// source= is handled separately
-			source, ok := param.Value.(FSValueString)
-			if !ok {
-				// source= must be a string
-				return linuxerr.EINVAL
-			}
-			if fdContext.source != nil {
-				// source= can only be set once
-				return linuxerr.EINVAL
-			}
-			src := string(source)
-			fdContext.source = &src
-		} else if clearFlag, ok := clearFlags[key]; ok {
-			delete(fdContext.params, clearFlag)
-		} else {
-			// TODO(b/513024543): refactor filesystems to parse options at fsconfig() time
-			// rather than at mount time
-			fdContext.params[key] = param
-		}
+		return fdContext.setParam(caller, key, param)
 	case *reconfParamsContext:
 		// Filesystem has already been created: reconfiguration mode
 		if key == "source" {

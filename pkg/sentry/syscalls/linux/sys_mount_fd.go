@@ -140,7 +140,7 @@ func FSConfig(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 		if err != nil {
 			return 0, nil, err
 		}
-		err = fsfd.SetParam(key, *param)
+		err = fsfd.SetParam(t.UserNamespace(), key, *param)
 		return 0, nil, err
 	}
 
