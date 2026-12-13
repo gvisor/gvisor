@@ -723,30 +723,28 @@ func (mm *MemoryManager) MProtect(ctx context.Context, addr hostarch.Addr, lengt
 		if !vseg.ValuePtr().maxPerms.SupersetOf(effectivePerms) {
 			return linuxerr.EACCES
 		}
-		if vseg.ValuePtr().realPerms != realPerms {
+		vsegAR := vseg.Range().Intersect(ar)
+		if v := vseg.ValuePtr(); v.realPerms != realPerms {
+			length := uint64(vsegAR.Length())
+			if v.isPrivateDataLocked() {
+				mm.dataAS -= length
+			}
 			vseg = mm.vmas.isolate(ctx, vseg, ar)
-		}
-
-		// Update vma permissions.
-		vma := vseg.ValuePtr()
-		vmaLength := vseg.Range().Length()
-		if vma.isPrivateDataLocked() {
-			mm.dataAS -= uint64(vmaLength)
-		}
-
-		vma.realPerms = realPerms
-		vma.effectivePerms = effectivePerms
-		if vma.isPrivateDataLocked() {
-			mm.dataAS += uint64(vmaLength)
+			v = vseg.ValuePtr()
+			v.realPerms = realPerms
+			v.effectivePerms = effectivePerms
+			if v.isPrivateDataLocked() {
+				mm.dataAS += length
+			}
 		}
 
 		// Propagate vma permission changes to pmas.
-		for pseg.Ok() && pseg.Start() < vseg.End() {
-			if pseg.Range().Overlaps(vseg.Range()) {
-				pseg = mm.pmas.Isolate(pseg, vseg.Range())
+		for pseg.Ok() && pseg.Start() < vsegAR.End {
+			if pseg.Range().Overlaps(vsegAR) {
+				pseg = mm.pmas.Isolate(pseg, vsegAR)
 				pma := pseg.ValuePtr()
 				if !effectivePerms.SupersetOf(pma.effectivePerms) && !didUnmapAS {
-					// Unmap all of ar, not just vseg.Range(), to minimize host
+					// Unmap all of ar, not just vsegAR, to minimize host
 					// syscalls.
 					mm.unmapASLocked(ar)
 					didUnmapAS = true
