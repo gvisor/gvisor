@@ -527,7 +527,14 @@ func (ts *TaskSet) assignTIDsLocked(t *Task) error {
 		return err
 	}
 	if t.tg.leader == nil {
-		t.tg.pids = &threadGroupPIDs{ids: t.tg.pidNamespacedIDsLocked()}
+		pids := &t.tg.pids
+		pids.local = namespacedPID{nsIno: t.tg.pidns.inode.Ino(), id: allocatedTIDs[0].tid}
+		if len(allocatedTIDs) > 1 {
+			pids.ancestors = make([]namespacedPID, len(allocatedTIDs)-1)
+			for i, a := range allocatedTIDs[1:] {
+				pids.ancestors[i] = namespacedPID{nsIno: a.ns.inode.Ino(), id: a.tid}
+			}
+		}
 	}
 	t.tg.pidWithinNS.Store(int32(t.tg.pidns.tgids[t.tg]))
 	return nil

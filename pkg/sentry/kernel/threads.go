@@ -550,7 +550,7 @@ type threadGroupNode struct {
 
 	// pids is the thread group's ID in pidns and every ancestor. It is set
 	// when the leader is assigned TIDs and is immutable thereafter.
-	pids *threadGroupPIDs
+	pids threadGroupPIDs
 
 	// eventQueue is notified whenever a event of interest to Task.Wait occurs
 	// in a child of this thread group, or a ptrace tracee of a task in this
@@ -683,21 +683,43 @@ func (tg *ThreadGroup) ID() ThreadID {
 	return ThreadID(tg.pidWithinNS.Load())
 }
 
-// threadGroupPIDs records a thread group's ID in every PID namespace in which
-// it is visible, like Linux's struct pid. The IDs remain valid after the
-// thread group is reaped. ids must not be modified, and its keys must not be
-// dereferenced.
+// namespacedPID uses the checkpointed nsfs inode number so a saved PID
+// doesn't keep the namespace or its task maps alive.
+//
+// +stateify savable
+type namespacedPID struct {
+	nsIno uint64
+	id    ThreadID
+}
+
+// threadGroupPIDs is immutable and passed by value to shm so it outlives
+// the thread group without retaining it. Keep the local ID inline so the
+// single-namespace case needs no allocation at process creation.
 //
 // +stateify savable
 type threadGroupPIDs struct {
-	ids map[*PIDNamespace]ThreadID
+	local     namespacedPID
+	ancestors []namespacedPID
 }
 
-var _ shm.PID = (*threadGroupPIDs)(nil)
+var _ shm.PID = threadGroupPIDs{}
 
 // IDIn implements shm.PID.IDIn.
-func (p *threadGroupPIDs) IDIn(ctx context.Context) int32 {
-	return int32(p.ids[PIDNamespaceFromContext(ctx)])
+func (p threadGroupPIDs) IDIn(ctx context.Context) int32 {
+	ns := PIDNamespaceFromContext(ctx)
+	if ns == nil {
+		return 0
+	}
+	ino := ns.inode.Ino()
+	if p.local.nsIno == ino {
+		return int32(p.local.id)
+	}
+	for _, ancestor := range p.ancestors {
+		if ancestor.nsIno == ino {
+			return int32(ancestor.id)
+		}
+	}
+	return 0
 }
 
 // A taskNode defines the relationship between a task and the rest of the

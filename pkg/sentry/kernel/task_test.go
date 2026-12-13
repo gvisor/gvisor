@@ -143,10 +143,11 @@ func (p testShmPID) IDIn(context.Context) int32 {
 }
 
 type shmAttachmentTest struct {
-	ctx context.Context
-	ns  *IPCNamespace
-	mm  *mm.MemoryManager
-	seg *shm.Shm
+	ctx       context.Context
+	ns        *IPCNamespace
+	nsfsMount *vfs.Mount
+	mm        *mm.MemoryManager
+	seg       *shm.Shm
 }
 
 func newShmAttachmentTest(t *testing.T, size uint64) *shmAttachmentTest {
@@ -187,7 +188,7 @@ func newShmAttachmentTest(t *testing.T, size uint64) *shmAttachmentTest {
 	if _, err := memory.SetMmapLayout(&arch.Context64{}, limits.FromContext(ctx)); err != nil {
 		t.Fatal(err)
 	}
-	return &shmAttachmentTest{ctx: ctx, ns: ns, mm: memory, seg: seg}
+	return &shmAttachmentTest{ctx: ctx, ns: ns, nsfsMount: mnt, mm: memory, seg: seg}
 }
 
 func (s *shmAttachmentTest) attach(ctx context.Context, addr hostarch.Addr, opts shm.AttachOpts) (hostarch.Addr, error) {
@@ -202,10 +203,16 @@ func (s *shmAttachmentTest) attach(ctx context.Context, addr hostarch.Addr, opts
 // TestShmLastPIDInCallerPIDNamespace checks that IPC_STAT names the process
 // that split an attachment by its ID in the caller's PID namespace.
 func TestShmLastPIDInCallerPIDNamespace(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	s := newShmAttachmentTest(t, 2*page)
 	ts := newTaskSet(NewRootPIDNamespace(nil))
 	childNS := newPIDNamespace(ts, ts.Root, nil)
 	siblingNS := newPIDNamespace(ts, ts.Root, nil)
-	newProcess := func(pidns *PIDNamespace) *ThreadGroup {
+	for _, ns := range []*PIDNamespace{ts.Root, childNS, siblingNS} {
+		ns.inode = nsfs.NewInode(s.ctx, s.nsfsMount, ns)
+		t.Cleanup(func() { ns.DecRef(s.ctx) })
+	}
+	newProcess := func(pidns *PIDNamespace) *Task {
 		task := &Task{}
 		task.tg = &ThreadGroup{threadGroupNode: threadGroupNode{pidns: pidns}}
 		ts.mu.Lock()
@@ -213,20 +220,22 @@ func TestShmLastPIDInCallerPIDNamespace(t *testing.T) {
 		if err := ts.assignTIDsLocked(task); err != nil {
 			t.Fatal(err)
 		}
-		return task.tg
+		return task
 	}
 	parent := newProcess(ts.Root)
 	child := newProcess(childNS)
 
-	page := uint64(hostarch.PageSize)
-	s := newShmAttachmentTest(t, 2*page)
-	addr, err := s.attach(context.WithValue(s.ctx, shm.CtxPID, parent.pids), 0, shm.AttachOpts{})
+	addr, err := s.attach(context.WithValue(s.ctx, shm.CtxPID, parent.tg.pids), 0, shm.AttachOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.mm.MProtect(context.WithValue(s.ctx, shm.CtxPID, child.pids), addr, page, hostarch.Read, false); err != nil {
+	if err := s.mm.MProtect(context.WithValue(s.ctx, shm.CtxPID, child.tg.pids), addr, page, hostarch.Read, false); err != nil {
 		t.Fatal(err)
 	}
+	ts.mu.Lock()
+	childNS.deleteTask(child)
+	ts.Root.deleteTask(child)
+	ts.mu.Unlock()
 	for _, test := range []struct {
 		name  string
 		pidns *PIDNamespace
