@@ -527,6 +527,7 @@ constexpr uint64_t kEsrIL = uint64_t{1} << 25;
 constexpr uint64_t kEsrWnR = uint64_t{1} << 6;
 constexpr uint64_t kEsrDFSCTypeMask = 0x3c;
 constexpr uint64_t kEsrDFSCPermission = 0x0c;
+constexpr uint64_t kEsrDFSCAccessFlag = 0x08;
 constexpr uint64_t kEsrDFSCTranslation = 0x04;
 
 // Header of one record in the reserved area.
@@ -1048,7 +1049,7 @@ TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
   const auto platform = GvisorPlatform();
   SKIP_IF(platform != Platform::kNative && platform != Platform::kKVM);
 
-  const auto rest = [] {
+  const auto rest = [platform] {
     struct sigaction sa = {};
     sa.sa_sigaction = RecordFault;
     sa.sa_flags = SA_SIGINFO;
@@ -1063,7 +1064,7 @@ TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
     *static_cast<volatile unsigned char*>(pages + 2 * kPageSize) = 0xa5;
     TEST_PCHECK(mprotect(pages + 2 * kPageSize, kPageSize, PROT_NONE) == 0);
 
-    PosixErrorOr<int> result = InForkedProcess([pages] {
+    PosixErrorOr<int> result = InForkedProcess([pages, platform] {
       // Do not read the cold middle page before this mprotect, so it
       // remains without an installed translation.
       ResetFaultObservation();
@@ -1081,10 +1082,16 @@ TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
         TEST_CHECK(fault_code == SEGV_ACCERR);
         TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(addr));
         TEST_CHECK(fault_frame_addr == fault_addr);
-        // i == 1 is the middle page, which was never written and so has
-        // no installed translation; the written first and third pages do.
-        CheckFaultEsr(kEsrECDataAbort, true, true,
-                      i == 1 ? kEsrDFSCTranslation : kEsrDFSCPermission);
+        CheckFaultEsr(kEsrECDataAbort, true, false, 0);
+        const uint64_t dfsc = fault_esr & kEsrDFSCTypeMask;
+        if (i == 1) {
+          TEST_CHECK(dfsc == kEsrDFSCTranslation);
+        } else {
+          // Linux can clear the access flag when copying a PTE at fork.
+          TEST_CHECK(
+              dfsc == kEsrDFSCPermission ||
+              (platform == Platform::kNative && dfsc == kEsrDFSCAccessFlag));
+        }
       }
       TEST_CHECK(*static_cast<volatile unsigned char*>(pages) == 0x5a);
       TEST_CHECK(*static_cast<volatile unsigned char*>(pages + 2 * kPageSize) ==
