@@ -277,28 +277,34 @@ func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 	}
 	defer mntns.DecRef(ctx)
 
-	creds := auth.NewRootCredentials(f.Kernel.RootUserNamespace())
-	root := mntns.Root(ctx)
-	defer root.DecRef(ctx)
-
 	data := o.Data
 	var internalData any
 	fsBase, _, _ := strings.Cut(fsType, ".")
-	// Keep ownership of the duplicated transport until Gofer accepts it.
-	if fsBase == gofer.Name && len(o.FilePayload.Files) > 0 {
-		if _, hasTrans := vfs.GenericParseMountOptions(data)["trans"]; !hasTrans {
-			transportFD, err := fd.NewFromFile(o.FilePayload.Files[0])
-			if err != nil {
-				return fmt.Errorf("failed to dup gofer FD: %w", err)
-			}
-			defer transportFD.Close()
-			if len(data) > 0 {
-				data += ","
-			}
-			data += fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d", transportFD.FD(), transportFD.FD())
-			internalData = gofer.InternalFilesystemOptions{TransportFD: transportFD}
+	if fsBase == gofer.Name || fsBase == "gofer" {
+		if len(o.FilePayload.Files) != 1 {
+			return ErrInvalidFiles
 		}
+		for key := range vfs.GenericParseMountOptions(data) {
+			switch key {
+			case "trans", "rfdno", "wfdno":
+				return unix.EINVAL
+			}
+		}
+		transportFD, err := fd.NewFromFile(o.FilePayload.Files[0])
+		if err != nil {
+			return fmt.Errorf("failed to dup gofer FD: %w", err)
+		}
+		defer transportFD.Close()
+		if data != "" {
+			data += ","
+		}
+		data += fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d", transportFD.FD(), transportFD.FD())
+		internalData = gofer.InternalFilesystemOptions{TransportFD: transportFD}
 	}
+
+	creds := auth.NewRootCredentials(f.Kernel.RootUserNamespace())
+	root := mntns.Root(ctx)
+	defer root.DecRef(ctx)
 
 	// Ensure the parent directory exists. We do not automatically create
 	// parent directories to match standard Linux mount behavior where the
