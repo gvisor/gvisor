@@ -368,11 +368,11 @@ TEST(SigactionTest, OtherExceptionReplacesFaultContext) {
 }
 
 TEST(SigactionTest, ProtectionPreservesWarmPagesButNotColdNeighbors) {
-  const auto rest = [] {
+  const auto rest = [](int sharing) {
     // Bracket the three test pages with PROT_NONE guard pages so adjacent
     // VMAs cannot merge into a THP-eligible region on native.
-    void* mapping = mmap(nullptr, 5 * kPageSize, PROT_NONE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* mapping =
+        mmap(nullptr, 5 * kPageSize, PROT_NONE, sharing | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(mapping != MAP_FAILED);
     auto* pages = static_cast<char*>(mapping) + kPageSize;
     TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ | PROT_WRITE) == 0);
@@ -396,7 +396,11 @@ TEST(SigactionTest, ProtectionPreservesWarmPagesButNotColdNeighbors) {
     TEST_CHECK(warm.cr2 == reinterpret_cast<greg_t>(pages));
     TEST_PCHECK(munmap(mapping, 5 * kPageSize) == 0);
   };
-  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+  for (int sharing : {MAP_PRIVATE, MAP_SHARED}) {
+    SCOPED_TRACE(sharing);
+    EXPECT_THAT(InForkedProcess([=] { rest(sharing); }),
+                IsPosixErrorOkAndHolds(0));
+  }
 }
 
 TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {

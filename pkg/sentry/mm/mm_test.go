@@ -134,6 +134,40 @@ func TestGuestPrivateFaultMappingRange(t *testing.T) {
 	}
 }
 
+func TestGuestSharedPartialFaultMapsOnePage(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	mm.p = guestPageTablePlatform{mm.p}
+	as := &faultRangeRecorder{AddressSpace: mm.as}
+	mm.as = as
+
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	fr, err := mf.Allocate(3*pageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	mappable := NewSpecialMappable("shared", mf, fr)
+	defer mappable.DecRef(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          3 * pageSize,
+		MappingIdentity: mappable,
+		Mappable:        mappable,
+		Perms:           hostarch.ReadWrite,
+		MaxPerms:        hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap: %v", err)
+	}
+	fault := addr + pageSizeAddr
+	if err := mm.HandleUserFault(ctx, fault, hostarch.Write, 0); err != nil {
+		t.Fatalf("HandleUserFault(%#x): %v", fault, err)
+	}
+	if want := fault.MustToRange(pageSize); as.mapped != want {
+		t.Errorf("fault at %#x mapped %v, want %v", fault, as.mapped, want)
+	}
+}
+
 func TestUsageASUpdates(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)

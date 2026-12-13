@@ -100,17 +100,14 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		// range.
 		mapAR = ar
 	} else if mapUnit := mm.p.MapUnit(); mapUnit != 0 {
-		// Guest page tables install translations eagerly. Batch private
-		// faults by complete huge pages, but don't make the untouched
-		// neighbors of a partial page range present across mprotect.
+		// Guest page tables install translations eagerly. Batch faults by
+		// complete huge pages, but don't make the untouched neighbors of a
+		// partial page range present across mprotect.
 		setMapUnit(mapUnit)
-		if pseg.ValuePtr().private {
-			batch := hugepageAligned(ar)
-			if pseg.Range().IsSupersetOf(batch) {
-				mapAR = mapAR.Intersect(batch)
-			} else {
-				mapAR = ar
-			}
+		if batch := hugepageAligned(ar); pseg.Range().IsSupersetOf(batch) {
+			mapAR = mapAR.Intersect(batch)
+		} else {
+			mapAR = ar
 		}
 	} else if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok && mf.IsAsyncLoading() {
 		setMapUnit(asyncLoadMapUnit)
