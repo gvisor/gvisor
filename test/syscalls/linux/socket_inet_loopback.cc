@@ -14,6 +14,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <linux/capability.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -43,6 +44,7 @@
 #include "test/syscalls/linux/ip_socket_test_util.h"
 #include "test/syscalls/linux/socket_inet_loopback_test_params.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
@@ -2865,6 +2867,44 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
       SyscallSucceeds());
 }
 
+TEST(TcpListenerTest, ReusePortRequiresSameSocketOwner) {
+  SKIP_IF(geteuid() != 0);
+  // Hostinet creates both sockets with the host credentials of the sentry,
+  // so a guest credential change cannot reach the owner check.
+  SKIP_IF(IsRunningWithHostinet());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  constexpr uid_t kNobody = 65534;
+  SKIP_IF(
+      !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", kNobody)));
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  const TestAddress loopback = V4Loopback().WithPort(0);
+  sockaddr_storage addr = loopback.addr;
+  socklen_t len = loopback.addr_len;
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), len), SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &len),
+              SyscallSucceeds());
+
+  ASSERT_THAT(seteuid(kNobody), SyscallSucceeds());
+  auto created = Socket(AF_INET, SOCK_STREAM, 0);
+  ASSERT_THAT(seteuid(0), SyscallSucceeds());
+  FileDescriptor second = ASSERT_NO_ERRNO_AND_VALUE(std::move(created));
+  for (int option : {SO_REUSEADDR, SO_REUSEPORT}) {
+    ASSERT_THAT(setsockopt(second.get(), SOL_SOCKET, option, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceeds());
+  }
+  EXPECT_THAT(bind(second.get(), AsSockAddr(&addr), len),
+              SyscallFailsWithErrno(EADDRINUSE));
+}
+
 // SO_REUSEPORT set after bind and before listen applies to the listener's
 // demuxer registration. SO_REUSEADDR set before bind reserves the port with
 // TupleOnly, so a second listener that sets SO_REUSEADDR and SO_REUSEPORT may
@@ -2909,6 +2949,40 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
       bind(second_fd.get(), AsSockAddr(&wildcard), wildcard_addr.addr_len),
       SyscallSucceeds());
   EXPECT_THAT(listen(second_fd.get(), 1), SyscallSucceeds());
+}
+
+TEST(TcpListenerTest, ReusePortEnabledAfterListenAllowsOverlappingListeners) {
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  const TestAddress wildcard = V4Any().WithPort(0);
+  sockaddr_storage addr = wildcard.addr;
+  socklen_t len = wildcard.addr_len;
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), len), SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &len),
+              SyscallSucceeds());
+
+  const uint16_t port = ASSERT_NO_ERRNO_AND_VALUE(AddrPort(AF_INET, addr));
+  for (const TestAddress& candidate : {V4Loopback(), V4Any()}) {
+    FileDescriptor second =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+    for (int option : {SO_REUSEADDR, SO_REUSEPORT}) {
+      ASSERT_THAT(setsockopt(second.get(), SOL_SOCKET, option, &kSockOptOn,
+                             sizeof(kSockOptOn)),
+                  SyscallSucceeds());
+    }
+    sockaddr_storage bind_addr = candidate.addr;
+    ASSERT_NO_ERRNO(SetAddrPort(AF_INET, &bind_addr, port));
+    ASSERT_THAT(bind(second.get(), AsSockAddr(&bind_addr), candidate.addr_len),
+                SyscallSucceeds());
+    EXPECT_THAT(listen(second.get(), 1), SyscallSucceeds());
+  }
 }
 
 // When a listener sets SO_REUSEPORT after bind, its port reservation and
