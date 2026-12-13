@@ -341,11 +341,10 @@ func mapSegment(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescriptio
 		}
 
 		if _, err := m.MMap(ctx, memmap.MMapOpts{
-			Length: uint64(anonSize),
-			Addr:   anonAddr,
-			// Fixed without Unmap will fail the mmap if something is
-			// already at addr.
+			Length:   uint64(anonSize),
+			Addr:     anonAddr,
 			Fixed:    true,
+			Unmap:    phdr.Filesz == 0,
 			Private:  true,
 			Perms:    prot,
 			MaxPerms: hostarch.AnyAccess,

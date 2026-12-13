@@ -656,11 +656,27 @@ TEST(ElfTest, PureBssAtSubpageAddress) {
   }
   constexpr uint64_t base = 0x500000;
   const size_t offset = kPageSize == 4096 ? 256 : 4096;
-  for (size_t size : {offset, static_cast<size_t>(kPageSize)}) {
-    SCOPED_TRACE(size);
+  const struct {
+    size_t size;
+    bool shared_page;
+  } cases[] = {
+      {offset, false}, {kPageSize, false}, {offset, true}, {kPageSize, true}};
+  for (const auto& [size, shared_page] : cases) {
+    SCOPED_TRACE(absl::StrCat("size=", size, ", shared_page=", shared_page));
     ElfBinary<64> elf = StandardElf();
-    elf.phdrs.emplace_back();
+    const size_t data_index = elf.phdrs.size();
+    elf.phdrs.resize(data_index + (shared_page ? 2 : 1));
     elf.UpdateOffsets();
+    if (shared_page) {
+      auto& data = elf.phdrs[data_index];
+      data.p_type = PT_LOAD;
+      data.p_flags = PF_R | PF_W;
+      data.p_offset = 0;
+      data.p_vaddr = base;
+      data.p_filesz = offset;
+      data.p_memsz = offset;
+      elf.data.resize(offset);
+    }
     auto& bss = elf.phdrs.back();
     bss.p_type = PT_LOAD;
     bss.p_flags = PF_R | PF_W;
@@ -676,6 +692,8 @@ TEST(ElfTest, PureBssAtSubpageAddress) {
         ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
     ASSERT_EQ(execve_errno, 0);
     ASSERT_NO_ERRNO(WaitStopped(child));
+    EXPECT_THAT(ptrace(PTRACE_PEEKDATA, child, base, 0),
+                SyscallSucceedsWithValue(0));
     const uint64_t end = base + (size == offset ? 1 : 2) * kPageSize;
     EXPECT_THAT(child, ContainsMappings(std::vector<ProcMapsEntry>({
                            {base, end, true, true, false, true, 0, 0, 0, 0, ""},
