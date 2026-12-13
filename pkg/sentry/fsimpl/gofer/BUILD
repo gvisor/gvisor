@@ -156,6 +156,7 @@ go_test(
         "//pkg/safemem",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/overlay",
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/ktime",

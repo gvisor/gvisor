@@ -189,7 +189,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 				d.fs.renameMu.NestedRUnlock(d.fs.renameLockIndex())
 				renameMuUnlocked = true
 			}
-			if _, err := vfs.CopyRegularFileData(ctx, newFD, oldFD); err != nil {
+			if _, err := vfs.CopyRegularFileData(d.readContext(ctx, oldFD.Dentry()), newFD, oldFD); err != nil {
 				cleanupUndoCopyUp()
 				return err
 			}

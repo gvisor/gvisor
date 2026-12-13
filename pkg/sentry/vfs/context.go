@@ -39,7 +39,38 @@ const (
 	// map[checkpoint.ResourceID]int mapping filesystem unique IDs (cf.
 	// gofer.InternalFilesystemOptions.UniqueID) to host FDs.
 	CtxRestoreFilesystemFDMap
+
+	ctxReadDevice
 )
+
+type readDeviceContext struct {
+	context.Context
+	file  *Dentry
+	minor uint32
+}
+
+// Value implements context.Context.Value.
+func (c *readDeviceContext) Value(key any) any {
+	if key == ctxReadDevice {
+		return c
+	}
+	return c.Context.Value(key)
+}
+
+// WithReadDevice associates backing reads of file with the anonymous device
+// visible to the caller. The caller must keep file alive during the read.
+func WithReadDevice(ctx context.Context, file *Dentry, minor uint32) context.Context {
+	return &readDeviceContext{Context: ctx, file: file, minor: minor}
+}
+
+// ReadDeviceFromContext returns the file and anonymous device minor supplied
+// by WithReadDevice, or nil and 0 if no filesystem remapped the device.
+func ReadDeviceFromContext(ctx context.Context) (DentryImpl, uint32) {
+	if c, ok := ctx.Value(ctxReadDevice).(*readDeviceContext); ok {
+		return c.file.Impl(), c.minor
+	}
+	return nil, 0
+}
 
 // MountNamespaceFromContext returns the MountNamespace used by ctx. If ctx is
 // not associated with a MountNamespace, MountNamespaceFromContext returns nil.

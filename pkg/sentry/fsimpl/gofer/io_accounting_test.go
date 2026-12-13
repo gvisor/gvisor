@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/overlay"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -223,6 +224,62 @@ func TestGoferAccountsOnlyTransferredBytes(t *testing.T) {
 	r, w := taskStats.BytesRead.Load(), taskStats.BytesWritten.Load()
 	if r != 5 || w != 5 {
 		t.Errorf("task storage read/write bytes = %d/%d, want 5/5", r, w)
+	}
+}
+
+func TestGoferOverlayReadsUseVisibleDevice(t *testing.T) {
+	size := uint64(hostarch.PageSize)
+	ctx, creds, _, vfsObj, lower := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+		Mask: linux.STATX_BASIC_STATS,
+		Mode: linux.S_IFREG | 0644, Ino: 50, DevMinor: 1, Size: size,
+	}, moptForcePageCache)
+	fs, root, err := overlay.FilesystemType{}.GetFilesystem(ctx, vfsObj, creds, "", vfs.GetFilesystemOptions{
+		InternalData: overlay.FilesystemOptions{LowerRoots: []vfs.VirtualDentry{lower, lower}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.DecRef(ctx)
+	mnt := vfsObj.NewDisconnectedMount(fs, root, &vfs.MountOptions{})
+	vd := vfs.MakeVirtualDentry(mnt, root)
+	defer vd.DecRef(ctx)
+	pop := vfs.PathOperation{Root: vd, Start: vd, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(ctx)
+	stat, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_INO})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [2]uint32{stat.DevMajor, stat.DevMinor}
+	group := &testIOAccountant{}
+	task := context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: group})
+	buf := usermem.BytesIOSequence(make([]byte, 1))
+	if n, err := fd.Read(task, buf, vfs.ReadOptions{}); n != 1 || err != nil || group.reads != 1 || group.readDevice != want {
+		t.Fatalf("read = (%d, %v), account = %+v, want device %v", n, err, group, want)
+	}
+	if n, err := fd.PRead(task, buf, 0, vfs.ReadOptions{}); n != 1 || err != nil || group.reads != 2 || group.readDevice != want {
+		t.Fatalf("pread = (%d, %v), account = %+v, want device %v", n, err, group, want)
+	}
+	opts := memmap.MMapOpts{Perms: hostarch.Read, MaxPerms: hostarch.Read}
+	if err := fd.ConfigureMMap(task, &opts); err != nil {
+		t.Fatal(err)
+	}
+	defer opts.MappingIdentity.DecRef(ctx)
+	ms := &recordingMappingSpace{}
+	ar := hostarch.AddrRange{End: hostarch.Addr(size)}
+	if err := opts.Mappable.AddMapping(task, ms, ar, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	defer opts.Mappable.RemoveMapping(task, ms, ar, 0, false)
+	mr := memmap.MappableRange{End: size}
+	if _, err := opts.Mappable.Translate(task, mr, mr, hostarch.Read); err != nil {
+		t.Fatal(err)
+	}
+	if group.reads != 3 || group.readDevice != want {
+		t.Fatalf("mapped read: account = %+v, want device %v", group, want)
 	}
 }
 
