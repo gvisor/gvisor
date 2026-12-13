@@ -88,10 +88,35 @@ func highDelay(current, high uint64) time.Duration {
 	return time.Millisecond + time.Duration(ratio*ratio)*time.Millisecond/10
 }
 
+// Linux throttles the task that charges each batch of MEMCG_CHARGE_BATCH
+// pages while swap usage exceeds swap.high. It clamps the batch penalty to two
+// seconds and skips penalties of 10ms or less. A fault stands for one page of
+// such a batch and sleeps for that page's share of the batch penalty.
+const (
+	swapChargeBatch    = 64
+	minSwapHighPenalty = 10 * time.Millisecond
+	maxSwapHighPenalty = 2 * time.Second
+)
+
+// swapOverage returns the excess of usage over high in pages as a fraction of
+// high with 20 fractional bits, treating a limit below one page as one page.
+// It saturates at 1, where the penalty already exceeds maxSwapHighPenalty.
+func swapOverage(usage, high uint64) uint64 {
+	page := uint64(hostarch.PageSize)
+	usage, high = usage/page, max(high/page, 1)
+	if usage <= high {
+		return 0
+	}
+	if excess := usage - high; excess < high {
+		return excess << 20 / high
+	}
+	return 1 << 20
+}
+
 // SwapDelay implements pgalloc.SwapAccount.SwapDelay.
 func (m *memory) SwapDelay(ctx context.Context) time.Duration {
 	var delay time.Duration
-	var highEvents uint64
+	var overage, highEvents uint64
 	for p := m; p.parent != nil; p = p.parent {
 		if !p.isActive() {
 			continue
@@ -102,9 +127,9 @@ func (m *memory) SwapDelay(ctx context.Context) time.Duration {
 				delay = max(delay, d)
 			}
 		}
-		if d := highDelay(uint64(p.swap.current.Load()), uint64(p.swap.highBytes.Load())); d != 0 {
+		if o := swapOverage(uint64(p.swap.current.Load()), uint64(p.swap.highBytes.Load())); o != 0 {
 			highEvents++
-			delay = max(delay, d)
+			overage = max(overage, o)
 		}
 		if highEvents != 0 {
 			p.swap.high.Add(highEvents)
@@ -112,6 +137,12 @@ func (m *memory) SwapDelay(ctx context.Context) time.Duration {
 				f.Notify(ctx)
 			}
 		}
+	}
+	// The batch penalty grows with the square of the overage, reaching one
+	// second at 1/8 over the limit.
+	penalty := min(time.Duration(overage*overage>>14)*time.Second>>20, maxSwapHighPenalty)
+	if penalty > minSwapHighPenalty {
+		delay = max(delay, penalty/swapChargeBatch)
 	}
 	return delay
 }

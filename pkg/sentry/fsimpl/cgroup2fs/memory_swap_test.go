@@ -20,6 +20,7 @@ import (
 	"math"
 	"os"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -88,8 +89,8 @@ func TestSwapLimitAndReparent(t *testing.T) {
 	if _, err := file.ReadAt(value[:], int64(fr.Start+page)); err != nil || value[0] != 42 {
 		t.Fatalf("refused page changed: %v, %v", value, err)
 	}
-	if delay := mf.SwapDelay(ctx, child.id); delay <= 0 || parent.swap.high.Load() != 1 {
-		t.Fatalf("fault exceeding ancestor swap.high: delay %v, events %d", delay, parent.swap.high.Load())
+	if delay := mf.SwapDelay(ctx, child.id); delay != 0 || parent.swap.high.Load() != 0 {
+		t.Fatalf("one page over a zero swap.high: delay %v, events %d, want no overage", delay, parent.swap.high.Load())
 	}
 	for _, m := range []*memory{child, parent} {
 		if got := m.swap.current.Load(); got != int64(page) {
@@ -174,6 +175,36 @@ func TestSwapHighCountsEachExceededThreshold(t *testing.T) {
 	}
 	for range 4 {
 		child.UnchargeSwap()
+	}
+}
+
+func TestSwapHighPenalty(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name               string
+		highPages, pages   int64
+		events             uint64
+		minDelay, maxDelay time.Duration
+	}{
+		{"at the limit", 4, 4, 0, 0, 0},
+		// One page over 1024 is a 61us batch penalty, within the skip threshold.
+		{"small overage", 1024, 1025, 1, 0, 0},
+		// 5% over is a 160ms batch penalty, one 64th of it per fault.
+		{"moderate overage", 100, 105, 1, 2490 * time.Microsecond, 2510 * time.Microsecond},
+		// 25% over is a 4s batch penalty, clamped to 2s.
+		{"clamped overage", 4, 5, 1, 31250 * time.Microsecond, 31250 * time.Microsecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &memory{parent: &memory{}}
+			m.swap.highBytes.Store(tc.highPages * int64(hostarch.PageSize))
+			for range tc.pages {
+				m.ChargeSwap()
+			}
+			d := m.SwapDelay(ctx)
+			if d < tc.minDelay || d > tc.maxDelay || m.swap.high.Load() != tc.events {
+				t.Errorf("delay %v, events %d, want [%v, %v] and %d", d, m.swap.high.Load(), tc.minDelay, tc.maxDelay, tc.events)
+			}
+		})
 	}
 }
 
