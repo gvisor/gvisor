@@ -2342,12 +2342,15 @@ TEST(NetlinkRouteTest, NewRouteFamilyMismatch) {
   shortReq.rtm.rtm_scope = RT_SCOPE_UNIVERSE;
   shortReq.rtm.rtm_type = RTN_UNICAST;
 
-  shortReq.nla.nla_len = sizeof(shortReq.nla) + sizeof(shortReq.gateway);
   shortReq.nla.nla_type = RTA_GATEWAY;
   shortReq.gateway = gateway;
 
-  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &shortReq, sizeof(shortReq)),
-              PosixErrorIs(ERANGE, _));
+  for (uint16_t len = 1; len <= sizeof(shortReq.gateway); ++len) {
+    SCOPED_TRACE(len);
+    shortReq.nla.nla_len = sizeof(shortReq.nla) + len;
+    EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &shortReq, sizeof(shortReq)),
+                PosixErrorIs(ERANGE, _));
+  }
 
   Link loopback_link = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
   ASSERT_NO_ERRNO(LinkChangeFlags(loopback_link.index, IFF_UP, IFF_UP));
@@ -2814,6 +2817,29 @@ TEST(NetlinkRouteTest, NewRouteDestinationShorterThanPrefix) {
   req.hdr.nlmsg_seq = kSeq + 1;
 
   EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq + 1, &req, sizeof(req)));
+
+  req.dst.s_addr = htonl(0x20010d00);
+  for (uint16_t len = 1; len <= 3; ++len) {
+    SCOPED_TRACE(len);
+    req.dst_nla.nla_len = sizeof(req.dst_nla) + len;
+    req.rtm.rtm_dst_len = 8 * len;
+    ++req.hdr.nlmsg_seq;
+    EXPECT_NO_ERRNO(
+        NetlinkRequestAckOrError(fd, req.hdr.nlmsg_seq, &req, sizeof(req)));
+  }
+
+  req.rtm.rtm_dst_len = 25;
+  ++req.hdr.nlmsg_seq;
+  EXPECT_THAT(
+      NetlinkRequestAckOrError(fd, req.hdr.nlmsg_seq, &req, sizeof(req)),
+      PosixErrorIs(EINVAL, _));
+
+  req.rtm.rtm_family = AF_INET;
+  req.rtm.rtm_dst_len = 24;
+  ++req.hdr.nlmsg_seq;
+  EXPECT_THAT(
+      NetlinkRequestAckOrError(fd, req.hdr.nlmsg_seq, &req, sizeof(req)),
+      PosixErrorIs(EINVAL, _));
 }
 
 TEST(NetlinkRouteTest, NewRouteRejectTypeWithNexthop) {

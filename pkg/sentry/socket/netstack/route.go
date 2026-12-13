@@ -88,7 +88,7 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 		attrs = rest
 		switch ahdr.Type {
 		case linux.RTA_DST:
-			if len(value) < header.IPv4AddressSize || len(value)*8 < int(rtMsg.DstLen) {
+			if (!req.v6 && len(value) < header.IPv4AddressSize) || len(value)*8 < int(rtMsg.DstLen) {
 				return routeRequest{}, syserr.ErrInvalidArgument
 			}
 			if len(value) < len(zero) {
@@ -111,11 +111,11 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 			}
 			oif = v
 		case linux.RTA_GATEWAY:
-			if len(value) < header.IPv4AddressSize {
-				return routeRequest{}, syserr.ErrInvalidArgument
-			}
 			if len(value) < len(zero) {
-				return routeRequest{}, syserr.ErrRange
+				if req.v6 {
+					return routeRequest{}, syserr.ErrRange
+				}
+				return routeRequest{}, syserr.ErrInvalidArgument
 			}
 			gateway = value[:len(zero)]
 		case linux.RTA_PRIORITY:
