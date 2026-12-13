@@ -234,8 +234,11 @@ func (c *CalibratedClock) calibrate(parked bool) (canSeed bool) {
 		return !c.ready
 	}
 	elapsed := newest.ref - oldest.ref
+	monoElapsed := elapsed
+	if c.ref.clockID == Realtime || c.ref.clockID == MonotonicRaw {
+		monoElapsed = newest.mono - oldest.mono
+	}
 	if c.ref.clockID == Realtime {
-		monoElapsed := newest.mono - oldest.mono
 		if elapsed < 0 || monoElapsed < 0 || (elapsed-monoElapsed).Magnitude() > ReferenceNS(time.Millisecond) {
 			c.resetLocked("Realtime clock stepped during calibration.")
 			c.ref.samples = append(c.ref.samples, newest)
@@ -243,7 +246,7 @@ func (c *CalibratedClock) calibrate(parked bool) (canSeed bool) {
 		}
 		elapsed = monoElapsed
 	}
-	if elapsed < 0 || newest.before < oldest.after {
+	if elapsed < 0 || monoElapsed < 0 || newest.before < oldest.after {
 		c.resetLocked("Reference clock or counter went backwards.")
 		return false
 	}
@@ -251,7 +254,8 @@ func (c *CalibratedClock) calibrate(parked bool) (canSeed bool) {
 		c.resetLocked("Counter did not advance.")
 		return false
 	}
-	if elapsed < ReferenceNS(ApproxUpdateInterval) {
+	// The updater runs on CLOCK_MONOTONIC even when measuring the raw rate.
+	if monoElapsed < ReferenceNS(ApproxUpdateInterval) {
 		c.ref.samples = c.ref.samples[:len(c.ref.samples)-1]
 		if !c.ready {
 			if c.allowShortCalibration && elapsed > 0 {

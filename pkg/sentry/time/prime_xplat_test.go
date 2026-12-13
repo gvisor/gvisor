@@ -405,6 +405,23 @@ func TestEarlyPrimeRetryKeepsFirstOrdinarySample(t *testing.T) {
 	}
 }
 
+func TestRawCalibrationAtMonotonicDeadline(t *testing.T) {
+	const freq = 3_000_000_000
+	const slew = 400 * stdtime.Microsecond
+	fake := &fakePrimedRefClocks{}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), 0)
+	fake.advance(15*stdtime.Millisecond, freq)
+	if res := p.Update(true); res.MonotonicRawOk {
+		t.Fatalf("raw clock was seeded from monotonic time: %+v", res)
+	}
+	fake.advance(ApproxUpdateInterval-slew, freq)
+	fake.monoNS += ReferenceNS(slew)
+	fake.realNS += ReferenceNS(slew)
+	if res := p.Update(false); !res.MonotonicRawOk || res.MonotonicRaw.Frequency != freq || res.MonotonicRaw.BaseRef != fake.rawNS {
+		t.Fatalf("raw clock at first tick = %+v, want %d ns at %d Hz", res, fake.rawNS, freq)
+	}
+}
+
 func TestScheduledTickCalibratesDespiteMonotonicFailure(t *testing.T) {
 	const freq = 3_000_000_000
 	fake := &fakePrimedRefClocks{}
