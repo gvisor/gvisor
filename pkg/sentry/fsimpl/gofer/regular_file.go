@@ -757,6 +757,11 @@ func (d *dentry) CopyMapping(ctx context.Context, ms memmap.MappingSpace, srcAR,
 }
 
 // Translate implements memmap.Mappable.Translate.
+//
+// Only shared mappings backed by the Sentry page cache contribute writeback
+// to io.stat. For host FD mappings, the host tracks dirty pages and writes
+// them back without a gofer transfer. A writable translation does not tell
+// the Sentry which bytes, if any, the application will modify.
 func (d *dentry) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
 	d.inode.handleMu.RLock()
 	defer d.inode.handleMu.RUnlock()

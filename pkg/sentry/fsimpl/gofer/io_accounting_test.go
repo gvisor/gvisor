@@ -52,7 +52,7 @@ func (a *testIOAccountant) AccountWrite(major, minor uint32, n uint64) {
 	a.writeDevice = [2]uint32{major, minor}
 }
 
-func TestGoferWritebackChargesDirtyingGroup(t *testing.T) {
+func TestGoferCachedMappingWritebackChargesDirtyingGroup(t *testing.T) {
 	file, err := os.CreateTemp(t.TempDir(), "data")
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +69,7 @@ func TestGoferWritebackChargesDirtyingGroup(t *testing.T) {
 			Mode: linux.S_IFREG | 0666, Ino: 50, DevMinor: 1, Size: size,
 		},
 	}
-	ctx, creds, vfsObj, root := mountTestGoferFS(t, server, "cache=fscache")
+	ctx, creds, vfsObj, root := mountTestGoferFS(t, server, "cache=fscache,"+moptForcePageCache)
 	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
 	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
 	if err != nil {
