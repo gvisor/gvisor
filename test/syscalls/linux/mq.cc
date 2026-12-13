@@ -19,6 +19,7 @@
 #include <sys/poll.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -395,6 +396,16 @@ TEST(MqTest, UnlinkAsFile) {
   // Trying to unlink again should fail.
   EXPECT_THAT(MqUnlink(queue.name()), PosixErrorIs(ENOENT));
   queue.release();
+}
+
+TEST(MqTest, RejectsWritevBeforeImportingIovecs) {
+  PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+      MqOpen(O_RDWR | O_CREAT | O_EXCL, 0600, nullptr));
+
+  EXPECT_THAT(readv(queue.fd(), nullptr, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(writev(queue.fd(), nullptr, 0), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_writev, queue.fd(), nullptr, 1),
+              SyscallFailsWithErrno(EINVAL));
 }
 
 // Test read(2) from an empty queue.

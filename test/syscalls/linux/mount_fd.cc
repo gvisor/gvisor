@@ -23,6 +23,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/uio.h>
 #include <sys/vfs.h>
 #include <unistd.h>
 
@@ -164,6 +165,19 @@ TEST(FsOpenTest, FsOpenSuccess) {
   int fd2 = fsopen(kTmpfs, FSOPEN_CLOEXEC);
   ASSERT_THAT(fd2, SyscallSucceeds());
   EXPECT_THAT(close(fd2), SyscallSucceeds());
+}
+
+TEST(FsOpenTest, ImportsReadvButNotWritevIovecs) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const FileDescriptor fd(fsopen(kTmpfs, 0));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+  EXPECT_THAT(readv(fd.get(), nullptr, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(writev(fd.get(), nullptr, 0), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_readv, fd.get(), nullptr, 1),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(syscall(SYS_writev, fd.get(), nullptr, 1),
+              SyscallFailsWithErrno(EINVAL));
 }
 
 TEST(FsOpenTest, FsOpenInvalidFlags) {

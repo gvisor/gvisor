@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -238,6 +239,17 @@ TEST_F(EbpfTest, LoadSucceeds) {
   int flags = fcntl(prog.get(), F_GETFD);
   ASSERT_THAT(flags, SyscallSucceeds());
   EXPECT_TRUE(flags & FD_CLOEXEC);
+}
+
+TEST_F(EbpfTest, ProgramImportsReadvAndWritevIovecs) {
+  const FileDescriptor prog = ASSERT_NO_ERRNO_AND_VALUE(LoadProgram());
+
+  EXPECT_THAT(readv(prog.get(), nullptr, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(writev(prog.get(), nullptr, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(syscall(SYS_readv, prog.get(), nullptr, 1),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(syscall(SYS_writev, prog.get(), nullptr, 1),
+              SyscallFailsWithErrno(EFAULT));
 }
 
 TEST_F(EbpfTest, LoadInvalidProgramTypeFails) {

@@ -113,9 +113,9 @@ type FileDescriptionOptions struct {
 	// If AllowDirectIO is true, allow O_DIRECT to be set on the file.
 	AllowDirectIO bool
 
-	// NoRead and NoWrite indicate missing file operations, independent of
-	// the access mode. Set them for directions that use the EINVAL defaults
-	// in FileDescriptionDefaultImpl.
+	// NoRead and NoWrite indicate that Linux has no file operation for the
+	// corresponding direction, independent of the access mode. An operation
+	// that always returns EINVAL still counts as present.
 	NoRead  bool
 	NoWrite bool
 

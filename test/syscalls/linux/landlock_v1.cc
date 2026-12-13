@@ -86,6 +86,21 @@ TEST(LandlockV1Test, CreateRulesetEmptyFsWithUnknownNetBitsIsNotEnomsg) {
   }
 }
 
+TEST(LandlockV1Test, RulesetImportsReadvAndWritevIovecs) {
+  SKIP_IF(LandlockAbiVersion() < 1);
+  landlock_ruleset_attr attr = {};
+  attr.handled_access_fs = LANDLOCK_ACCESS_FS_READ_FILE;
+  const FileDescriptor fd(landlock_create_ruleset(&attr, sizeof(attr), 0));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+  EXPECT_THAT(readv(fd.get(), nullptr, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(writev(fd.get(), nullptr, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(syscall(SYS_readv, fd.get(), nullptr, 1),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(syscall(SYS_writev, fd.get(), nullptr, 1),
+              SyscallFailsWithErrno(EFAULT));
+}
+
 TEST(LandlockV1Test, HostFdsAreInternal) {
   SKIP_IF(!IsRunningOnGvisor());
   SKIP_IF(LandlockAbiVersion() < 1);
