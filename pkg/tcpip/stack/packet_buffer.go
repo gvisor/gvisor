@@ -588,7 +588,16 @@ func (pk *PacketBuffer) FinalizeConnTrack() bool {
 	if pk.tuple == nil || pk.tuple.conn == nil {
 		return true
 	}
-	return pk.tuple.conn.finalize()
+	cn := pk.tuple.conn
+	confirmed := cn.finalize()
+	if confirmed == nil {
+		return false
+	}
+	if confirmed != cn {
+		pk.tuple = &confirmed.original
+		confirmed.update(pk, false /* reply */)
+	}
+	return true
 }
 
 // headerInfo stores metadata about a header in a packet.

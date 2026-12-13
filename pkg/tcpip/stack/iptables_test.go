@@ -546,6 +546,46 @@ func natTableWithRule(hook Hook, target Target) Table {
 	return table
 }
 
+func TestCompetingUDPConfirmations(t *testing.T) {
+	it := DefaultTables(faketime.NewManualClock(), rand.New(rand.NewSource(0)))
+	it.ForceReplaceTable(FilterID, it.GetTable(FilterID, ipv6), ipv6)
+	first := v6PacketBuffer()
+	defer first.DecRef()
+	second := v6PacketBuffer()
+	defer second.DecRef()
+	conflict := v6PacketBuffer()
+	defer conflict.DecRef()
+
+	if !it.CheckOutput(first, nil, "lo", nil) || !it.CheckOutput(second, nil, "lo", nil) {
+		t.Fatal("OUTPUT dropped an untranslated datagram")
+	}
+	it.ReplaceTable(NATID, natTableWithRule(Output, &DNATTarget{
+		NetworkProtocol: netProto,
+		Addr:            nattedAddr,
+		ChangeAddress:   true,
+	}), ipv6)
+	if !it.CheckOutput(conflict, nil, "lo", nil) || !conflict.IsNATApplied(DNAT) {
+		t.Fatal("OUTPUT did not install the competing translation")
+	}
+
+	if !it.CheckPostrouting(first, nil, nil, "lo", nil) {
+		t.Fatal("first confirmation failed")
+	}
+	if !it.CheckPostrouting(second, nil, nil, "lo", nil) {
+		t.Fatal("compatible UDP confirmation failed")
+	}
+	if first.tuple == nil || second.tuple != first.tuple {
+		t.Fatal("compatible datagrams did not share the confirmed tuple")
+	}
+	if got := header.UDP(second.TransportHeader().Slice()).SourcePort(); got != srcPort {
+		t.Errorf("second datagram source port = %d, want %d", got, srcPort)
+	}
+	if it.CheckPostrouting(conflict, nil, nil, "lo", nil) {
+		t.Error("accepted a conflicting translation of the same UDP flow")
+	}
+	it.connections.checkNumTuples(t, 2)
+}
+
 func TestNATConflict(t *testing.T) {
 	otherSrcAddr := testutil.MustParse6("d::4")
 

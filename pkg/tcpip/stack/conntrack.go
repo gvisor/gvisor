@@ -149,17 +149,6 @@ func (m manipType) rewritesTuple() bool {
 	return m == manipIPTables || m == manipNFTables
 }
 
-type finalizeResult uint32
-
-const (
-	// A finalizeResult must be explicitly set so we don't make use of the zero
-	// value.
-	_ finalizeResult = iota
-
-	finalizeResultSuccess
-	finalizeResultConflict
-)
-
 // conn is a tracked connection.
 //
 // +stateify savable
@@ -177,8 +166,9 @@ type conn struct {
 
 	// TODO(b/341946753): Restore when netstack is savable.
 	finalizeOnce sync.Once `state:"nosave"`
-	// Holds a finalizeResult.
-	finalizeResult atomicbitops.Uint32
+	// After finalizeOnce, confirmed is this connection, the winner of a
+	// compatible UDP clash, or nil for a conflicting mapping.
+	confirmed *conn
 
 	mu connRWMutex `state:"nosave"`
 	// sourceManip indicates the source manipulation type.
@@ -704,6 +694,14 @@ func (bkt *bucket) connForTIDRLocked(tid tupleID, now tcpip.MonotonicTime) *tupl
 	return nil
 }
 
+// sameUDPFlow compares a candidate binding with an indexed connection.
+// The candidate's reply tuple must be frozen or protected by cn.mu.
+func (cn *conn) sameUDPFlow(other *conn) bool {
+	return cn.original.tupleID.transProto == header.UDPProtocolNumber &&
+		cn.original.tupleID == other.original.tupleID &&
+		cn.reply.tupleID == other.reply.tupleID
+}
+
 func (ct *ConnTrack) finalize(cn *conn) {
 	ct.mu.RLock()
 	defer ct.mu.RUnlock()
@@ -718,8 +716,10 @@ func (ct *ConnTrack) finalize(cn *conn) {
 	bkt.mu.Lock()
 	defer bkt.mu.Unlock()
 	now := ct.clock.NowMonotonic()
-	if bkt.connForTIDRLocked(first.tupleID, now) != nil {
-		cn.finalizeResult.Store(uint32(finalizeResultConflict))
+	if t := bkt.connForTIDRLocked(first.tupleID, now); t != nil {
+		if cn.sameUDPFlow(t.conn) {
+			cn.confirmed = t.conn
+		}
 		return
 	}
 	if i != j {
@@ -727,37 +727,24 @@ func (ct *ConnTrack) finalize(cn *conn) {
 		other.mu.NestedLock(bucketLockOthertuple)
 		defer other.mu.NestedUnlock(bucketLockOthertuple)
 		if other.connForTIDRLocked(second.tupleID, now) != nil {
-			cn.finalizeResult.Store(uint32(finalizeResultConflict))
 			return
 		}
 		other.tuples.PushFront(second)
 	} else if first.tupleID != second.tupleID {
 		if bkt.connForTIDRLocked(second.tupleID, now) != nil {
-			cn.finalizeResult.Store(uint32(finalizeResultConflict))
 			return
 		}
 		bkt.tuples.PushFront(second)
 	}
 	bkt.tuples.PushFront(first)
-	cn.finalizeResult.Store(uint32(finalizeResultSuccess))
+	cn.confirmed = cn
 }
 
-func (cn *conn) getFinalizeResult() finalizeResult {
-	return finalizeResult(cn.finalizeResult.Load())
-}
-
-// finalize attempts to finalize the connection and returns true iff the
-// connection was successfully finalized.
-//
-// If the connection failed to finalize, the caller should drop the packet
-// associated with the connection.
-//
-// If multiple goroutines attempt to finalize at the same time, only one
-// goroutine will perform the work to finalize the connection, but all
-// goroutines will block until the finalizing goroutine finishes finalizing.
-func (cn *conn) finalize() bool {
+// finalize freezes NAT and returns the confirmed connection, or nil if the
+// packet must be dropped. Packet clones share the same confirmation result.
+func (cn *conn) finalize() *conn {
 	cn.finalizeOnce.Do(func() {
-		if cn.getFinalizeResult() != 0 {
+		if cn.confirmed != nil {
 			return
 		}
 		cn.mu.Lock()
@@ -770,15 +757,7 @@ func (cn *conn) finalize() bool {
 		cn.mu.Unlock()
 		cn.ct.finalize(cn)
 	})
-
-	switch res := cn.getFinalizeResult(); res {
-	case finalizeResultSuccess:
-		return true
-	case finalizeResultConflict:
-		return false
-	default:
-		panic(fmt.Sprintf("unhandled result = %d", res))
-	}
+	return cn.confirmed
 }
 
 // bucket gets the conntrack bucket for a tupleID.
