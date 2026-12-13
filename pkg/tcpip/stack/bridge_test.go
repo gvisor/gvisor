@@ -532,6 +532,43 @@ func TestNICInfoIncludesDriverRxDrops(t *testing.T) {
 	}
 }
 
+func TestNICInfoDriverRxDropSnapshot(t *testing.T) {
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	ep := &rxDropEndpoint{Endpoint: channel.New(0, 1500, dispatchPort1Addr)}
+	if err := s.CreateNIC(1, ep); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+
+	// Each write to the zero-capacity channel drops one TX frame before
+	// the driver rejects one RX frame. RX drops can never lead TX drops.
+	const pairs = 4096
+	next := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range next {
+			if err := s.WriteRawPacket(1, 0, buffer.Buffer{}); err != nil {
+				t.Errorf("WriteRawPacket: %v", err)
+			}
+			ep.drops.Increment()
+		}
+	}()
+	for range pairs {
+		next <- struct{}{}
+		got, _ := s.SingleNICInfo(1)
+		if got.RxDropped > got.TxDropped || got.TxDropped > got.RxDropped+1 {
+			t.Errorf("inconsistent snapshot: %d RX drops, %d TX drops", got.RxDropped, got.TxDropped)
+			break
+		}
+	}
+	close(next)
+	<-done
+	if got, _ := s.SingleNICInfo(1); got.RxDropped != pairs || got.TxDropped != pairs {
+		t.Errorf("final drops = %d RX/%d TX, want %d each", got.RxDropped, got.TxDropped, pairs)
+	}
+}
+
 func TestVethReceiveCreditStopsAtBridgePort(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := stack.New(stack.Options{})

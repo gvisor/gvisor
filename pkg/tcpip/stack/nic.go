@@ -129,15 +129,16 @@ type nic struct {
 
 // +stateify savable
 type localNICStats struct {
+	// Core link counters are updated under a shared lock. An exclusive
+	// snapshot keeps them stable while it samples the driver's atomic drop
+	// counter.
+	packetStatsMu sync.RWMutex `state:"nosave"`
+
 	local              tcpip.NICStats
 	rxUnclaimed        tcpip.StatCounter
 	rxMulticast        tcpip.StatCounter
 	rxOtherHostDropped tcpip.StatCounter
 	txDropped          tcpip.StatCounter
-
-	// Packet updates may run concurrently under a shared lock. An exclusive
-	// snapshot waits for every packet to be counted in both counters.
-	packetStatsMu sync.RWMutex `state:"nosave"`
 }
 
 // makeNICStats initializes the NIC statistics and associates them to the global
@@ -265,7 +266,9 @@ func (n *nic) Enabled() bool {
 
 // IncrementRxOtherHostDropped implements NetworkInterface.
 func (n *nic) IncrementRxOtherHostDropped() {
+	n.stats.packetStatsMu.RLock()
 	n.stats.rxOtherHostDropped.Increment()
+	n.stats.packetStatsMu.RUnlock()
 }
 
 // setEnabled sets the enabled status for the NIC.
@@ -1028,7 +1031,9 @@ func (n *nic) accountRxPacket(pkt *PacketBuffer) (LinkEndpointCapabilities, bool
 		pkt.groStrippedBytes = 0
 	}
 	if !n.Enabled() {
+		n.stats.packetStatsMu.RLock()
 		n.stats.disabledRx.recordPackets(packets, size)
+		n.stats.packetStatsMu.RUnlock()
 		return 0, false
 	}
 
@@ -1070,7 +1075,9 @@ func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Pa
 	if networkEndpoint == nil {
 		n.stats.unknownL3ProtocolRcvdPacketCounts.Increment(uint64(protocol))
 		if !delivered {
+			n.stats.packetStatsMu.RLock()
 			n.stats.rxUnclaimed.Increment()
+			n.stats.packetStatsMu.RUnlock()
 		}
 		return
 	}
