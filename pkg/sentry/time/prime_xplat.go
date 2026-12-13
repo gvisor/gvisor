@@ -171,7 +171,7 @@ func (p *PrimedCalibratedClocks) updateDelegated(parked bool) UpdateResult {
 func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootClockSample) UpdateResult {
 	if !boot.valid {
 		p.takeFirstPriming()
-		return p.inner.Update(parked)
+		return p.updateDelegated(parked)
 	}
 
 	c := p.inner.monotonic
@@ -179,7 +179,7 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	if c.ready {
 		c.mu.Unlock()
 		p.takeFirstPriming()
-		return p.inner.Update(parked)
+		return p.updateDelegated(parked)
 	}
 	newest, err := c.ref.lowOverheadSample()
 	if err != nil {
@@ -239,7 +239,7 @@ func (p *PrimedCalibratedClocks) updateNonMonotonic(parked bool, seedFreq uint64
 	if seedFreq > 0 {
 		res.Realtime, res.RealtimeOk = primeRealtimeWithSeed(p.inner.realtime, seedFreq)
 	} else {
-		res.Realtime, res.RealtimeOk = p.inner.realtime.Update(parked)
+		res.Realtime, res.RealtimeOk = p.inner.realtime.update(parked, ReferenceNS(ApproxUpdateInterval))
 	}
 	if p.inner.monotonicRaw != nil {
 		// A monotonic-derived frequency may include NTP frequency adjustment
@@ -266,12 +266,57 @@ func keepSingleSample(c *CalibratedClock) {
 	if c.ready {
 		return
 	}
-	s, err := c.ref.lowOverheadSample()
+	c.ref.samples = c.ref.samples[:0]
+	var err error
+	if c.ref.clockID == Realtime {
+		err = c.sampleRealtimeLocked(ReferenceNS(ApproxUpdateInterval))
+	} else {
+		err = c.ref.Sample()
+	}
 	if err != nil {
 		c.ref.Reset()
-		return
 	}
-	setSingleSample(c, s)
+}
+
+type realtimeBracket struct {
+	before, after ReferenceNS
+}
+
+// sampleRealtimeLocked brackets realtime with monotonic reads. Both clocks
+// advance at the same rate, so a wall interval outside the monotonic bounds
+// crosses a step. Start over at the new sample instead of retaining the old
+// anchor until wall time catches up.
+//
+// +checklocks:c.mu
+func (c *CalibratedClock) sampleRealtimeLocked(minInterval ReferenceNS) error {
+	before, err := c.ref.clocks.Sample(Monotonic)
+	if err != nil {
+		return err
+	}
+	newest, err := c.ref.lowOverheadSample()
+	if err != nil {
+		return err
+	}
+	after, err := c.ref.clocks.Sample(Monotonic)
+	if err != nil {
+		return err
+	}
+	if after.ref-before.ref > minInterval/maxBootRelSpreadDiv {
+		return errOverheadTooHigh
+	}
+	if len(c.ref.samples) != 0 {
+		elapsed := before.ref - c.realtimeAnchor.after
+		wall := newest.ref - c.ref.samples[0].ref
+		if wall >= elapsed && wall <= after.ref-c.realtimeAnchor.before {
+			if elapsed >= minInterval {
+				c.ref.samples = append(c.ref.samples, newest)
+			}
+			return nil
+		}
+	}
+	setSingleSample(c, newest)
+	c.realtimeAnchor = realtimeBracket{before: before.ref, after: after.ref}
+	return nil
 }
 
 // primeMonotonicFromSample validates newest against boot. If an entire

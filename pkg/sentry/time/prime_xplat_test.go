@@ -385,6 +385,49 @@ func TestRejectedBootSampleKeepsRealtimeOnReference(t *testing.T) {
 	}
 }
 
+func TestRealtimeStepAfterBootRejectionRestartsCalibration(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, tc := range []struct {
+		name  string
+		delay stdtime.Duration
+		step  stdtime.Duration
+	}{
+		{"backward", ApproxUpdateInterval, -2 * stdtime.Second},
+		{"forward", ApproxUpdateInterval, 20 * stdtime.Millisecond},
+		{"short_resume", 4 * stdtime.Millisecond, 2 * stdtime.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakePrimedRefClocks{cycles: 20_000_000, realNS: 1_700_000_000_000_000_000}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+			fake.cycles = 0
+			fake.advance(4*stdtime.Millisecond, freq)
+			if res := p.Update(true); res.MonotonicOk || res.RealtimeOk || p.PrimingPending() {
+				t.Fatalf("boot seed was not rejected: %+v", res)
+			}
+			fake.stepRealtime(tc.step)
+			fake.advance(tc.delay, freq)
+			if res := p.Update(tc.delay < ApproxUpdateInterval); res.RealtimeOk {
+				t.Fatalf("published a rate spanning a wall-clock step: %+v", res.Realtime)
+			}
+			if snap, ok := p.TSCSnapshot(); ok {
+				t.Fatalf("snapshot spanned a wall-clock step: %+v", snap)
+			}
+			if got, err := p.GetTime(Realtime); err != nil || got != int64(fake.realNS) {
+				t.Fatalf("realtime fallback = (%d, %v), want (%d, nil)", got, err, fake.realNS)
+			}
+			for range 2 {
+				fake.advance(ApproxUpdateInterval, freq)
+				if res := p.Update(false); !res.RealtimeOk || res.Realtime.Frequency != freq {
+					t.Fatalf("expected a clean post-step calibration, got %+v", res)
+				}
+				if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq || snap.RealtimeNsec != uint64(fake.realNS) {
+					t.Fatalf("post-step snapshot = (%+v, %v), want %d Hz at %d", snap, ok, freq, fake.realNS)
+				}
+			}
+		})
+	}
+}
+
 func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 	const trueFreq = 3_000_000_000
 	tests := []struct {
@@ -449,6 +492,7 @@ func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 			}
 		})
 	}
+
 }
 
 func TestResumeDuringBootCorrection(t *testing.T) {

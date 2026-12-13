@@ -65,6 +65,12 @@ type CalibratedClock struct {
 	//
 	// +checklocks:mu
 	bootCorrection bool
+
+	// realtimeAnchor brackets the first fallback realtime sample in
+	// CLOCK_MONOTONIC time until ordinary calibration is possible.
+	//
+	// +checklocks:mu
+	realtimeAnchor realtimeBracket
 }
 
 // NewCalibratedClock creates a CalibratedClock that tracks the given ClockID.
@@ -190,19 +196,19 @@ func (c *CalibratedClock) update(parked bool, minInterval ReferenceNS) (Paramete
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if err := c.ref.Sample(); err != nil {
+	var err error
+	if !c.ready && minInterval > 0 {
+		err = c.sampleRealtimeLocked(minInterval)
+	} else {
+		err = c.ref.Sample()
+	}
+	if err != nil {
 		c.resetLocked("Unable to update calibrated clock: %v.", err)
 		return Parameters{}, false
 	}
 
 	oldest, newest, ok := c.ref.Range()
 	if !ok {
-		// Not ready yet.
-		return Parameters{}, false
-	}
-
-	if !c.ready && minInterval > 0 && newest.ref-oldest.ref < minInterval {
-		c.ref.samples = c.ref.samples[:1]
 		return Parameters{}, false
 	}
 
