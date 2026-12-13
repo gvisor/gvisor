@@ -186,6 +186,8 @@ func Preadv2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 }
 
 func readv(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.ReadOptions, op string) (uintptr, *kernel.SyscallControl, error) {
+	var n int64
+	defer func() { t.IOUsage().AccountReadSyscall(n) }()
 	file := t.GetFile(args[0].Int())
 	if file == nil {
 		return 0, nil, linuxerr.EBADF
@@ -204,7 +206,6 @@ func readv(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.Re
 	if err != nil {
 		return 0, nil, err
 	}
-	var n int64
 	if size := dst.NumBytes(); size != 0 {
 		switch {
 		case offset != -1 && offset+size < 0 && !file.Options().UnsignedOffset:
@@ -224,7 +225,6 @@ func readv(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.Re
 			n, err = pread(t, file, dst, offset, opts)
 		}
 	}
-	t.IOUsage().AccountReadSyscall(n)
 	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, op, file)
 }
 
@@ -400,6 +400,8 @@ func Pwritev2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 }
 
 func writev(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.WriteOptions, op string) (uintptr, *kernel.SyscallControl, error) {
+	var n int64
+	defer func() { t.IOUsage().AccountWriteSyscall(n) }()
 	file := t.GetFile(args[0].Int())
 	if file == nil {
 		return 0, nil, linuxerr.EBADF
@@ -418,7 +420,6 @@ func writev(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.W
 	if err != nil {
 		return 0, nil, err
 	}
-	var n int64
 	if size := src.NumBytes(); size != 0 {
 		if offset == -1 {
 			n, err = write(t, file, src, opts)
@@ -428,7 +429,6 @@ func writev(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.W
 			n, err = pwrite(t, file, src, offset, opts)
 		}
 	}
-	t.IOUsage().AccountWriteSyscall(n)
 	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, op, file)
 }
 

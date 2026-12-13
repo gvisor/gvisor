@@ -4566,6 +4566,37 @@ TEST(Proc, PidTidIOAccounting) {
   noop.Join();
 }
 
+TEST(Proc, FailedVectorIOCountsAsSyscallsButNotBytes) {
+  const DisableSave disable_save;
+  ScopedThread([] {
+    int fds[2];
+    ASSERT_THAT(pipe(fds), SyscallSucceeds());
+    const FileDescriptor r(fds[0]);
+    const FileDescriptor w(fds[1]);
+    char byte = 'x';
+    struct iovec iov = {&byte, 1};
+    ASSERT_THAT(readv(-1, &iov, 1), SyscallFailsWithErrno(EBADF));
+    ASSERT_THAT(writev(-1, &iov, 1), SyscallFailsWithErrno(EBADF));
+    ASSERT_THAT(readv(w.get(), &iov, 1), SyscallFailsWithErrno(EBADF));
+    ASSERT_THAT(writev(r.get(), &iov, 1), SyscallFailsWithErrno(EBADF));
+    ASSERT_THAT(preadv(r.get(), &iov, 1, 0), SyscallFailsWithErrno(ESPIPE));
+    ASSERT_THAT(pwritev(w.get(), &iov, 1, 0), SyscallFailsWithErrno(ESPIPE));
+    ASSERT_THAT(syscall(SYS_readv, r.get(), nullptr, 1),
+                SyscallFailsWithErrno(EFAULT));
+    ASSERT_THAT(syscall(SYS_writev, w.get(), nullptr, 1),
+                SyscallFailsWithErrno(EFAULT));
+    ASSERT_THAT(writev(w.get(), &iov, 1), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(readv(r.get(), &iov, 1), SyscallSucceedsWithValue(1));
+
+    const std::string io =
+        ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/thread-self/io"));
+    EXPECT_THAT(io, HasSubstr("rchar: 1\n"));
+    EXPECT_THAT(io, HasSubstr("wchar: 1\n"));
+    EXPECT_THAT(io, HasSubstr("syscr: 5\n"));
+    EXPECT_THAT(io, HasSubstr("syscw: 5\n"));
+  });
+}
+
 TEST(Proc, Statfs) {
   struct statfs st;
   EXPECT_THAT(statfs("/proc", &st), SyscallSucceeds());
