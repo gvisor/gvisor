@@ -24,7 +24,7 @@ import (
 
 // cuInit on Pascal GPUs issues the control and UVM calls; without them it
 // fails with CUDA_ERROR_INVALID_VALUE. cuCtxCreate then allocates the Pascal
-// channel, copy and compute classes.
+// channel, copy and compute classes, which are kept through the R580 branch.
 func TestPreVoltaInitCalls(t *testing.T) {
 	Init()
 	n := 0
@@ -47,12 +47,13 @@ func TestPreVoltaInitCalls(t *testing.T) {
 				t.Errorf("%v: UVM ioctl %d: handler %v, info %v, want %v", v, ioc, hasHandler, hasInfo, wantAtomics)
 			}
 		}
-		for _, c := range []nvgpu.ClassID{nvgpu.PASCAL_CHANNEL_GPFIFO_A, nvgpu.PASCAL_DMA_COPY_A, nvgpu.PASCAL_DMA_COPY_B, nvgpu.PASCAL_COMPUTE_A, nvgpu.PASCAL_COMPUTE_B} {
-			if _, ok := alloc[uint32(c)]; !ok {
-				t.Errorf("%v: class %#x has no handler", v, c)
-			}
-			if _, ok := info.AllocationInfos[c]; !ok {
-				t.Errorf("%v: class %#x has no info", v, c)
+		// R580 is the last driver branch that supports Pascal GPUs.
+		wantPascal := nvconf.NewDriverVersion(590, 44, 1).IsGreaterThan(v)
+		for _, c := range pascalClasses {
+			_, hasHandler := alloc[uint32(c)]
+			_, hasInfo := info.AllocationInfos[c]
+			if hasHandler != wantPascal || hasInfo != wantPascal {
+				t.Errorf("%v: class %#x: handler %v, info %v, want %v", v, c, hasHandler, hasInfo, wantPascal)
 			}
 		}
 		cmd := uint32(nvgpu.NV90E6_CTRL_CMD_MASTER_GET_ERROR_INTR_OFFSET_MASK)
@@ -78,18 +79,28 @@ func TestSystemWideAtomicsParamsSize(t *testing.T) {
 	}
 }
 
+// The atomics calls are allowed only with the compute capability.
 func TestSystemWideAtomicsSeccomp(t *testing.T) {
-	allowed := map[uint32]bool{}
-	for _, r := range uvmIoctlFilters(compUtil) {
-		if pa, ok := r.(seccomp.PerArg); ok {
-			if eq, ok := pa[1].(seccomp.EqualTo); ok {
-				allowed[uint32(eq)] = true
+	for _, tc := range []struct {
+		caps nvconf.DriverCaps
+		want bool
+	}{
+		{compUtil, true},
+		{nvconf.CapCompute, true},
+		{nvconf.CapUtility, false},
+	} {
+		allowed := map[uint32]bool{}
+		for _, r := range uvmIoctlFilters(tc.caps) {
+			if pa, ok := r.(seccomp.PerArg); ok {
+				if eq, ok := pa[1].(seccomp.EqualTo); ok {
+					allowed[uint32(eq)] = true
+				}
 			}
 		}
-	}
-	for _, ioc := range []uint32{nvgpu.UVM_ENABLE_SYSTEM_WIDE_ATOMICS, nvgpu.UVM_DISABLE_SYSTEM_WIDE_ATOMICS} {
-		if !allowed[ioc] {
-			t.Errorf("UVM ioctl %d not allowed by seccomp", ioc)
+		for _, ioc := range []uint32{nvgpu.UVM_ENABLE_SYSTEM_WIDE_ATOMICS, nvgpu.UVM_DISABLE_SYSTEM_WIDE_ATOMICS} {
+			if allowed[ioc] != tc.want {
+				t.Errorf("caps %v: UVM ioctl %d allowed %v, want %v", tc.caps, ioc, allowed[ioc], tc.want)
+			}
 		}
 	}
 }
