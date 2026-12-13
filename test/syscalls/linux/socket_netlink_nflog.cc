@@ -509,6 +509,14 @@ TEST_F(NfLogTest, IPv6CopyModesRuleRangeAndDatagramDone) {
   SetCopy(bind, NFULNL_COPY_PACKET, 48);
   ASSERT_NO_ERRNO(Request(collector_, kGroup, bind));
   const auto src = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  if (!IsRunningOnGvisor()) {
+    ipt_getinfo info = {.name = "filter"};
+    socklen_t len = sizeof(info);
+    const int result =
+        getsockopt(src.get(), SOL_IPV6, IP6T_SO_GET_INFO, &info, &len);
+    SKIP_IF(result < 0 && (errno == ENOPROTOOPT || errno == ENOENT));
+    ASSERT_THAT(result, SyscallSucceeds());
+  }
   const auto dst = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
   ASSERT_NO_FATAL_FAILURE(ConnectPair(src, dst, AF_INET6));
   auto target = MakeLogTarget(kGroup, 2);
@@ -830,14 +838,18 @@ TEST_F(NfLogTest, ExplicitDestinationUsesCallerAndCollectorFileUserNamespace) {
 TEST_F(NfLogTest, SocketFileCredentialsOutliveSetfsuid) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)));
+  constexpr uid_t kUID = 12345;
+  constexpr gid_t kGID = 23456;
+  if (!IsRunningOnGvisor()) {
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", kUID)));
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/gid_map", kGID)));
+  }
   const uid_t old_uid = setfsuid(-1);
   const gid_t old_gid = setfsgid(-1);
   Cleanup restore_ids([&] {
     setfsuid(old_uid);
     setfsgid(old_gid);
   });
-  constexpr uid_t kUID = 12345;
-  constexpr gid_t kGID = 23456;
   setfsuid(kUID);
   setfsgid(kGID);
   ASSERT_EQ(setfsuid(-1), kUID);
@@ -864,14 +876,20 @@ TEST_F(NfLogTest, SocketFileCredentialsOutliveSetfsuid) {
 TEST_F(NfLogTest, AcceptedSocketUsesItsOwnFileCredentials) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)));
+  constexpr uid_t kAcceptUID = 12346;
+  constexpr gid_t kAcceptGID = 23457;
+  if (!IsRunningOnGvisor()) {
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+        IsIDMapped("/proc/self/uid_map", kAcceptUID)));
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+        IsIDMapped("/proc/self/gid_map", kAcceptGID)));
+  }
   const uid_t old_uid = setfsuid(-1);
   const gid_t old_gid = setfsgid(-1);
   Cleanup restore_ids([&] {
     setfsuid(old_uid);
     setfsgid(old_gid);
   });
-  constexpr uid_t kAcceptUID = 12346;
-  constexpr gid_t kAcceptGID = 23457;
   ASSERT_NE(old_uid, kAcceptUID);
   ASSERT_NE(old_gid, kAcceptGID);
   const auto listener =
