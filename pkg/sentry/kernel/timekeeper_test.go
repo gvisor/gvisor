@@ -91,8 +91,9 @@ func (c *driftingClocks) Update(parked bool) sentrytime.UpdateResult {
 	}
 	return sentrytime.UpdateResult{
 		Monotonic: sentrytime.Parameters{
-			BaseRef:   sentrytime.ReferenceNS(c.monotonic + c.drift),
-			Frequency: 1000000000,
+			BaseRef:    sentrytime.ReferenceNS(c.monotonic + c.drift),
+			BaseCycles: sentrytime.TSCValue(3 * c.monotonic),
+			Frequency:  3_000_000_000,
 		},
 		MonotonicOk: true,
 		Realtime: sentrytime.Parameters{
@@ -353,6 +354,55 @@ func TestTimekeeperRestoreClockError(t *testing.T) {
 				t.Errorf("VDSO monotonic parameters got (ready %d, base ref %d) want (ready 1, base ref %d)", p.monotonicReady, p.monotonicBaseRef, saveMonotonic)
 			}
 		})
+	}
+}
+
+func TestTimekeeperCheckpointMonotonicFloor(t *testing.T) {
+	const hostStart = int64(5 * time.Second)
+	c := &driftingClocks{mockClocks: mockClocks{monotonic: hostStart}}
+	tk, params := stateTestClocklessTimekeeper(t)
+	tk.SetClocks(c, params)
+	defer tk.Destroy()
+
+	tk.Pause()
+	// A 2,993,250,000 Hz boot estimate on a 3 GHz counter runs this
+	// far ahead while the checkpoint waits for 10 seconds.
+	c.mu.Lock()
+	c.monotonic += int64(10 * time.Second)
+	c.drift = 22_550_739
+	c.mu.Unlock()
+	tk.beforeSave()
+	const resume = int64(10*time.Second + 10*time.Millisecond)
+	c.mu.Lock()
+	c.monotonic = hostStart + resume
+	c.mu.Unlock()
+	tk.Resume(params)
+	tk.Pause()
+
+	p := readVDSOParams(t, params)
+	if p.monotonicReady != 1 {
+		t.Fatalf("VDSO monotonic clock not ready after resume")
+	}
+	// Like GetTime, the VDSO must wait at the saved value until the
+	// reference clock catches up, then follow the fresh calibration.
+	for _, elapsed := range []int64{resume, resume + int64(time.Millisecond), resume + int64(20*time.Millisecond)} {
+		c.mu.Lock()
+		c.monotonic = hostStart + elapsed
+		c.mu.Unlock()
+		now, err := tk.GetTime(sentrytime.Monotonic)
+		want := max(elapsed, int64(10_022_550_739))
+		if err != nil || now != want {
+			t.Fatalf("at %d ns, GetTime(Monotonic) got (%d, %v), want (%d, nil)", elapsed, now, err, want)
+		}
+		cycles := 3 * (hostStart + elapsed)
+		delta := uint64(max(cycles-p.monotonicBaseCycles, 0))
+		// The VDSO's fixed-point conversion can round down by 1 ns
+		// after catch-up, but it must never go below the floor.
+		mult := (uint64(time.Second) << 32) / p.monotonicFrequency
+		vdso := p.monotonicBaseRef + int64(delta*mult>>32)
+		if vdso < tk.saveMonotonic || vdso > now || now-vdso > 1 {
+			t.Errorf("at %d ns, VDSO monotonic time got %d, syscall returned %d", elapsed, vdso, now)
+		}
 	}
 }
 
