@@ -288,6 +288,18 @@ func TestObjdumpTestArchives(t *testing.T) {
 				flags.ArchiveMap["p"], *externalTestArchive = empty, flags.ArchiveMap["p"]
 			}
 			checkHeapFact(t, i, src)
+
+			t.Run("missing_external_archive", func(t *testing.T) {
+				*externalTestArchive = filepath.Join(dir, "missing.a")
+				if pkg == "p" {
+					checkHeapFact(t, i, src)
+					return
+				}
+				_, findings, _, err := i.checkPackage("p", []string{src})
+				if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), *externalTestArchive) || len(findings) != 0 {
+					t.Fatalf("checkPackage() error = %v, findings = %v, want missing archive error for %q and no findings", err, findings, *externalTestArchive)
+				}
+			})
 		})
 	}
 }

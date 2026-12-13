@@ -278,10 +278,16 @@ func (i *importer) fastFacts(pkg *types.Package) *facts.Package {
 	return facts
 }
 
+var errExternalTestArchive = errors.New("cannot open external test archive")
+
 // findArchive finds the archive for the given package.
 func (i *importer) findArchive(pkg *types.Package) (io.ReadCloser, error) {
 	if *externalTestArchive != "" && strings.HasSuffix(pkg.Name(), "_test") {
-		return os.Open(*externalTestArchive)
+		f, err := os.Open(*externalTestArchive)
+		if err != nil {
+			return nil, fmt.Errorf("%w for %q: %w", errExternalTestArchive, pkg.Path(), err)
+		}
+		return f, nil
 	}
 	realPath, ok := flags.ArchiveMap[pkg.Path()]
 	if !ok {
@@ -755,13 +761,11 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 		return astPackage, findings, astFacts, factsErr
 	}
 	for a := range ready {
-		// Check the error. If we generate an error here, we report
-		// this as a finding that can be suppressed. Some analyzers
-		// will fail on some packages.
 		if err := errs[a]; err != nil {
-			if errors.Is(err, checkescape.ErrObjdump) {
+			if errors.Is(err, checkescape.ErrObjdump) || errors.Is(err, errExternalTestArchive) {
 				return astPackage, findings, astFacts, err
 			}
+			// Other analyzer failures are suppressible findings.
 			filename := ""
 			if len(srcs) > 0 {
 				filename = srcs[0]
