@@ -209,19 +209,21 @@ func TestSwapCheckpointSharedSlot(t *testing.T) {
 func TestSwapCacheReleaseDuringAsyncRestore(t *testing.T) {
 	page := uint64(hostarch.PageSize)
 	src := newSaveTestMemoryFile(t, "", false)
-	fr, err := src.Allocate(4*page, AllocOpts{Kind: usage.Anonymous})
+	fr, err := src.Allocate(5*page, AllocOpts{Kind: usage.Anonymous})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer src.DecRef(fr)
-	for i := range 4 {
+	for i := range 5 {
 		writeMappedPage(src, fr, i, byte(73+i))
 	}
 	if _, err := src.CgroupUsage(nil); err != nil {
 		t.Fatal(err)
 	}
-	cached := memmap.FileRange{Start: fr.Start, End: fr.End - page}
-	for off := cached.Start; off < cached.End; off += page {
+	ordinary := memmap.FileRange{Start: fr.End - 2*page, End: fr.End - page}
+	last := memmap.FileRange{Start: ordinary.End, End: fr.End}
+	cachedOffsets := []uint64{fr.Start, fr.Start + page, fr.Start + 2*page, last.Start}
+	for _, off := range cachedOffsets {
 		if err := src.SwapOut(off, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -250,15 +252,21 @@ func TestSwapCacheReleaseDuringAsyncRestore(t *testing.T) {
 		<-reader.started
 		reader.release <- struct{}{}
 		<-reader.started
-		dst.DecRef(cached)
+		dst.DecRef(memmap.FileRange{Start: fr.Start, End: ordinary.Start})
 		reader.release <- struct{}{}
 		<-reader.started
 		dst.mu.Lock()
-		resident, slots := dst.knownCommittedBytes, dst.swap.pages
-		dst.mu.Unlock()
-		if resident != page || slots != 3 {
-			t.Errorf("while unrelated load pending: %d resident bytes, %d slots, want %d and 3", resident, slots, page)
+		if resident, slots := dst.knownCommittedBytes, dst.swap.pages; resident != 2*page || slots != 4 {
+			t.Errorf("while unrelated load pending: %d resident bytes, %d slots, want %d and 4", resident, slots, 2*page)
 		}
+		// Hold mu across completion so the loader cannot start the last read
+		// before we drop its sole resident reference.
+		reader.release <- struct{}{}
+		if err := dst.asyncPageLoad.Load().awaitLoad(ordinary); err != nil {
+			t.Error(err)
+		}
+		dst.decRefLocked(last)
+		dst.mu.Unlock()
 	}
 	close(reader.release)
 	if loadErr := <-done; loadErr != nil {
@@ -268,13 +276,19 @@ func TestSwapCacheReleaseDuringAsyncRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dst.DecRef(fr)
-	for off := cached.Start; off < cached.End; off += page {
+	if dst.IsAsyncLoading() {
+		t.Error("last cancelled read left the memory file loading")
+	}
+	if off, ok := dst.NextSwapCandidate(ordinary, 0, SwapAny); !ok || off != ordinary.Start {
+		t.Errorf("resident page ineligible after cancellation: got (%d, %t), want (%d, true)", off, ok, ordinary.Start)
+	}
+	for _, off := range cachedOffsets {
 		if err := dst.SwapIn(off); err != nil {
 			t.Fatal(err)
 		}
 	}
 	dst.forEachMappingSlice(fr, func(bs []byte) {
-		for i := range 4 {
+		for i := range 5 {
 			if got := bs[uint64(i)*page+17]; got != byte(73+i) {
 				t.Errorf("page %d: got %d, want %d", i, got, 73+i)
 			}

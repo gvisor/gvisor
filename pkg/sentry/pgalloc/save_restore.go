@@ -1302,20 +1302,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 			defer amfl.pf.mu.Unlock()
 			amfl.lfDone = true
 			if amfl.unloaded.IsEmpty() {
-				// The async page loader goroutine does this when it
-				// transitions amfl.unloaded from non-empty to empty with
-				// amfl.lfDone == true, but since amfl.unloaded is already
-				// empty (async page loading for this MemoryFile finished
-				// before we got here, possibly because the MemoryFile was
-				// empty), we have to do so instead.
-				amfl.minUnloaded.Store(math.MaxUint64)
-				amfl.pf.amfls.Remove(amfl)
-				amfl.f.asyncPageLoad.Store(nil)
-				amfl.timeline.End()
-				if amfl.doneCallback != nil {
-					amfl.doneCallback(nil)
-					amfl.doneCallback = nil
-				}
+				amfl.finishLocked()
 			}
 		}()
 	}
@@ -1527,6 +1514,19 @@ type asyncMemoryFileLoad struct {
 	// minUnstarted is the lowest offset that may map to a segment in unloaded
 	// for which aplUnloadedInfo.started == false.
 	minUnstarted uint64
+}
+
+// finishLocked completes a file once LoadFrom is done and no reads remain.
+// The caller holds pf.amflsMu and pf.mu.
+func (amfl *asyncMemoryFileLoad) finishLocked() {
+	amfl.minUnloaded.Store(math.MaxUint64)
+	amfl.pf.amfls.Remove(amfl)
+	amfl.f.asyncPageLoad.Store(nil)
+	amfl.timeline.End()
+	if amfl.doneCallback != nil {
+		amfl.doneCallback(nil)
+		amfl.doneCallback = nil
+	}
 }
 
 // aplUnloadedInfo is the value type of asyncMemoryFileLoad.unloaded.
@@ -2067,10 +2067,20 @@ func (apfl *AsyncPagesFileLoad) main() {
 			// significantly lower than disk latency, so applications are
 			// likely to be more sensitive to elevated memory latency due to
 			// awaited loads vs. elevated disk latency.
+			var next *asyncMemoryFileLoad
 		amflsLoop:
-			for amfl := apfl.amfls.Front(); amfl != nil; amfl = amfl.Next() {
+			for amfl := apfl.amfls.Front(); amfl != nil; amfl = next {
+				next = amfl.Next()
 				amfl.f.mu.Lock()
 				apfl.mu.Lock()
+				// Cancellation can remove the last unstarted range. It runs
+				// under MemoryFile.mu, so it cannot acquire amflsMu itself.
+				if amfl.lfDone && amfl.unloaded.IsEmpty() {
+					amfl.f.mu.Unlock()
+					amfl.finishLocked()
+					apfl.mu.Unlock()
+					continue
+				}
 				ulseg := amfl.unloaded.LowerBoundSegment(amfl.minUnstarted)
 				for ulseg.Ok() {
 					ul := ulseg.ValuePtr()
@@ -2208,14 +2218,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 			// accurately if insertions into amfl.unloaded are complete.
 			if amfl.lfDone {
 				if amfl.unloaded.IsEmpty() {
-					amfl.minUnloaded.Store(math.MaxUint64)
-					apfl.amfls.Remove(amfl)
-					amfl.f.asyncPageLoad.Store(nil)
-					amfl.timeline.End()
-					if amfl.doneCallback != nil {
-						amfl.doneCallback(nil)
-						amfl.doneCallback = nil
-					}
+					amfl.finishLocked()
 				} else {
 					amfl.minUnloaded.Store(amfl.unloaded.FirstSegment().Start())
 				}
