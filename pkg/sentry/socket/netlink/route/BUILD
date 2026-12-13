@@ -29,15 +29,22 @@ go_test(
     name = "route_test",
     size = "small",
     srcs = [
+        "dump_protocol_test.go",
         "protocol_test.go",
     ],
     embed = [":route"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/marshal/primitive",
         "//pkg/sentry/inet",
+        "//pkg/sentry/socket/netlink",
         "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/sentry/socket/unix/transport",
+        "//pkg/sentry/vfs",
         "//pkg/syserr",
         "//pkg/tcpip/header",
+        "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )

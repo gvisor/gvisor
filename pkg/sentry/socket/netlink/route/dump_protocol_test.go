@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package netlink_test
+package route
 
 import (
 	"bytes"
@@ -25,13 +25,31 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
-	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/route"
+	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 const dumpSeq = 101
+
+func newDumpSocket(t *testing.T, stack *inet.TestStack) (*netlink.Socket, transport.Sender) {
+	t.Helper()
+	ctx := context.Background()
+	ep := transport.NewConnectionless(ctx)
+	t.Cleanup(func() { ep.Close(ctx) })
+	if err := ep.Bind(transport.Address{Addr: "test"}); err != nil {
+		t.Fatalf("bind transport: %v", err)
+	}
+	sender, err := ep.(transport.BoundEndpoint).UnidirectionalConnect(ctx)
+	if err != nil {
+		t.Fatalf("connect transport: %v", err)
+	}
+	t.Cleanup(func() { sender.Release(ctx) })
+	s, cleanup := netlink.NewTestSocket(&Protocol{}, stack, ep, sender)
+	t.Cleanup(cleanup)
+	return s, sender
+}
 
 func requestDump(t *testing.T, s *netlink.Socket, typ uint16) {
 	t.Helper()
@@ -88,8 +106,15 @@ func TestLinkDumpUnderQueuePressure(t *testing.T) {
 		t.Run(fmt.Sprintf("free=%d", free), func(t *testing.T) {
 			stack := inet.NewTestStack()
 			stack.InterfacesMap[1] = inet.Interface{Name: "lo", Flags: linux.IFF_LOOPBACK}
-			s := netlink.NewProtocolDumpTestSocket(t, &route.Protocol{}, stack)
-			netlink.FillDumpReceiveQueue(t, s, free)
+			s, sender := newDumpSocket(t, stack)
+			buf := make([]byte, sender.SendMaxQueueSize()-free)
+			_, notify, err := sender.Send(context.Background(), [][]byte{buf}, transport.ControlMessages{}, transport.Address{Addr: "0"})
+			if err != nil {
+				t.Fatalf("fill receive queue: %v", err)
+			}
+			if notify {
+				sender.NotifyDataReady()
+			}
 			requestDump(t, s, linux.RTM_GETLINK)
 			var discard [1]byte
 			if _, err := s.Read(context.Background(), usermem.BytesIOSequence(discard[:]), vfs.ReadOptions{}); err != nil {
@@ -121,7 +146,7 @@ func TestRouteDumpLargerThanReceiveQueue(t *testing.T) {
 			OutputInterface: 1,
 		})
 	}
-	s := netlink.NewProtocolDumpTestSocket(t, &route.Protocol{}, stack)
+	s, _ := newDumpSocket(t, stack)
 	requestDump(t, s, linux.RTM_GETROUTE)
 	next := 0
 	readDump(t, s, linux.RTM_NEWROUTE, func(msg *nlmsg.Message) {
