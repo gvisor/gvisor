@@ -291,13 +291,14 @@ func (l *KernelLog) SetConsoleLevel(level int32) bool {
 	return true
 }
 
-// ConsoleOff selects the minimum console level, saving the previous setting.
+// ConsoleOff selects the minimum console level. A previous level of -1
+// means there is no level to restore.
 func (l *KernelLog) ConsoleOff() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if !l.hasSavedConsole {
 		l.savedConsole = l.levels[0]
-		l.hasSavedConsole = true
+		l.hasSavedConsole = l.savedConsole != -1
 	}
 	l.levels[0] = l.levels[2]
 }

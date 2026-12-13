@@ -52,6 +52,8 @@ constexpr int kRead = 2;
 constexpr int kReadAll = 3;
 constexpr int kReadClear = 4;
 constexpr int kClear = 5;
+constexpr int kConsoleOff = 6;
+constexpr int kConsoleOn = 7;
 constexpr int kSizeUnread = 9;
 constexpr int kSizeBuffer = 10;
 constexpr off_t kMaxOffset = std::numeric_limits<off_t>::max();
@@ -680,6 +682,19 @@ TEST_F(KmsgTest, OverrunReportsEpipeOnceAndContinuesAtOldestRecord) {
   ASSERT_THAT(n, SyscallSucceeds());
   ASSERT_GT(n, 0);
   EXPECT_THAT(std::string(buf, n), ::testing::HasSubstr(payload));
+}
+
+TEST_F(KmsgTest, ConsoleOnDoesNotRestoreMinusOne) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG)));
+  const std::string original = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kPrintk));
+  const Cleanup restore([&] { EXPECT_NO_ERRNO(SetContents(kPrintk, original)); });
+  for (int level : {-1, 0}) {
+    ASSERT_NO_ERRNO(SetContents(kPrintk, std::to_string(level) + " 4 1 7\n"));
+    ASSERT_THAT(syscall(SYS_syslog, kConsoleOff, nullptr, 0), SyscallSucceeds());
+    ASSERT_THAT(syscall(SYS_syslog, kConsoleOn, nullptr, 0), SyscallSucceeds());
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kPrintk)),
+              level == -1 ? "1\t4\t1\t7\n" : "0\t4\t1\t7\n");
+  }
 }
 
 TEST_F(KmsgTest, PrintkSetsDefaultMessagePriority) {
