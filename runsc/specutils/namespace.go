@@ -15,6 +15,7 @@
 package specutils
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -143,12 +144,80 @@ func ApplyNS(ns specs.LinuxNamespace) (func() error, error) {
 // StartInNS joins or creates the given namespaces and calls cmd.Start before
 // restoring the namespaces to the original values.
 func StartInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace) error {
+	return startInNSWithMountSetup(cmd, nss, nil)
+}
+
+// StartInNSWithMountSetup isolates the caller in an intermediate mount
+// namespace, calls setup, then starts cmd in the requested namespaces. A new
+// mount namespace in nss is copied from the intermediate namespace. The
+// launcher thread exits with cmd because unsharing CLONE_FS cannot be undone.
+func StartInNSWithMountSetup(cmd *exec.Cmd, nss []specs.LinuxNamespace, setup func() error) error {
+	return startInNSWithMountSetup(cmd, nss, setup)
+}
+
+func startInNSWithMountSetup(cmd *exec.Cmd, nss []specs.LinuxNamespace, setup func() error) error {
 	errChan := make(chan error)
 	go func() {
 		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
+		if setup == nil {
+			defer runtime.UnlockOSThread()
+		}
+
+		var restoreMountNS func() error
+		if setup != nil {
+			oldNS, err := os.Open(nsPath(specs.MountNamespace))
+			if err != nil {
+				errChan <- fmt.Errorf("opening current mount namespace: %w", err)
+				return
+			}
+			restoreMountNS = func() error {
+				defer oldNS.Close()
+				return setNS(oldNS.Fd(), unix.CLONE_NEWNS)
+			}
+			if err := unix.Unshare(unix.CLONE_FS | unix.CLONE_NEWNS); err != nil {
+				oldNS.Close()
+				errChan <- fmt.Errorf("creating intermediate mount namespace: %w", err)
+				return
+			}
+			if err := unix.Mount("", "/", "", unix.MS_SLAVE|unix.MS_REC, ""); err != nil {
+				restoreErr := restoreMountNS()
+				errChan <- errors.Join(fmt.Errorf("making intermediate mount namespace recursively slave: %w", err), restoreErr)
+				if restoreErr != nil {
+					select {}
+				}
+				return
+			}
+			if err := setup(); err != nil {
+				restoreErr := restoreMountNS()
+				errChan <- errors.Join(err, restoreErr)
+				if restoreErr != nil {
+					select {}
+				}
+				return
+			}
+		}
 
 		rstFuncs, err := startInNS(cmd, nss)
+		if restoreMountNS != nil {
+			rstFuncs = append(rstFuncs, restoreMountNS)
+		}
+		pidfd := -1
+		var pidfdErr error
+		if setup != nil && err == nil {
+			cmd.Process.WithHandle(func(handle uintptr) {
+				pidfd, pidfdErr = unix.FcntlInt(handle, unix.F_DUPFD_CLOEXEC, 0)
+			})
+			if pidfd < 0 && pidfdErr == nil {
+				pidfdErr = fmt.Errorf("process has no pidfd handle")
+			}
+			if pidfdErr != nil {
+				killErr := cmd.Process.Kill()
+				if errors.Is(killErr, os.ErrProcessDone) {
+					killErr = nil
+				}
+				err = errors.Join(fmt.Errorf("obtaining pidfd for process %d: %w", cmd.Process.Pid, pidfdErr), killErr)
+			}
+		}
 		errChan <- err
 		for _, rstFunc := range rstFuncs {
 			err := rstFunc()
@@ -162,6 +231,29 @@ func StartInNS(cmd *exec.Cmd, nss []specs.LinuxNamespace) error {
 			log.Debugf("Block the current system thread due to: %s", err)
 			c := make(chan any)
 			<-c
+		}
+		if pidfdErr != nil {
+			// The failed start owns the child and must reap it before this thread exits.
+			cmd.Wait()
+			return
+		}
+		if setup != nil && err == nil {
+			defer unix.Close(pidfd)
+			pollFDs := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+			for {
+				if _, err := unix.Poll(pollFDs, -1); errors.Is(err, unix.EINTR) {
+					continue
+				} else if err != nil {
+					log.Warningf("Keeping launcher thread pinned for process %d after polling pidfd: %v", cmd.Process.Pid, err)
+					select {}
+				}
+				revents := pollFDs[0].Revents
+				if revents&unix.POLLIN == 0 {
+					log.Warningf("Keeping launcher thread pinned for process %d after unexpected pidfd poll events: %#x", cmd.Process.Pid, revents)
+					select {}
+				}
+				return
+			}
 		}
 	}()
 	return <-errChan

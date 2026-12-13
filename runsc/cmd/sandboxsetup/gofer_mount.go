@@ -340,37 +340,6 @@ func lockedMountFlags(flags uint32, statfsFlags int64) uint32 {
 	return lockedFlags
 }
 
-func msFlagsToMountAttr(flags uint32) (attrSet uint64, attrClr uint64) {
-	if flags&unix.MS_RDONLY != 0 {
-		attrSet |= unix.MOUNT_ATTR_RDONLY
-	}
-	if flags&unix.MS_NOSUID != 0 {
-		attrSet |= unix.MOUNT_ATTR_NOSUID
-	}
-	if flags&unix.MS_NODEV != 0 {
-		attrSet |= unix.MOUNT_ATTR_NODEV
-	}
-	if flags&unix.MS_NOEXEC != 0 {
-		attrSet |= unix.MOUNT_ATTR_NOEXEC
-	}
-	if flags&unix.MS_NODIRATIME != 0 {
-		attrSet |= unix.MOUNT_ATTR_NODIRATIME
-	}
-
-	if flags&unix.MS_NOATIME != 0 {
-		attrSet |= unix.MOUNT_ATTR_NOATIME
-		attrClr |= unix.MOUNT_ATTR__ATIME
-	} else if flags&unix.MS_RELATIME != 0 {
-		attrSet |= unix.MOUNT_ATTR_RELATIME
-		attrClr |= unix.MOUNT_ATTR__ATIME
-	} else if flags&unix.MS_STRICTATIME != 0 {
-		attrSet |= unix.MOUNT_ATTR_STRICTATIME
-		attrClr |= unix.MOUNT_ATTR__ATIME
-	}
-
-	return attrSet, attrClr
-}
-
 // setGoferTreeAttrs applies host restrictions to the inherited mount tree
 // before later OCI mounts and device proxy mounts are attached beneath it.
 func setGoferTreeAttrs(dirFD int, target string, policy config.CharacterDevicePolicy, recursiveReadOnly bool) error {
@@ -510,7 +479,11 @@ func SetupMounts(conf *config.Config, mounts []specs.Mount, root, procPath strin
 			lockedFlags := lockedMountFlags(flags, statfs.Flags)
 
 			if isIDMapped {
-				attrSet, attrClr := msFlagsToMountAttr(flags | lockedFlags)
+				// The opener sets atime attributes before moving the tree into
+				// this user namespace. Reapplying them recursively here would
+				// also change later mounts attached below it.
+				attrs := (flags | lockedFlags) &^ uint32(unix.MS_NOATIME|unix.MS_NODIRATIME|unix.MS_RELATIME|unix.MS_STRICTATIME)
+				attrSet, attrClr := specutils.MountAttrsFromFlags(attrs)
 				setattrFlags := uint(unix.AT_EMPTY_PATH)
 				if flags&unix.MS_REC != 0 || recursiveReadOnly {
 					setattrFlags |= unix.AT_RECURSIVE
