@@ -3264,6 +3264,14 @@ TEST_F(Cgroup2Test, MemorySwapControls) {
     EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("1048576\n"));
     EXPECT_THAT(c().WriteControlFile(name, "-1"), PosixErrorIs(EINVAL));
     EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("1048576\n"));
+    EXPECT_THAT(c().WriteControlFile(name, "18446744073709551616!"),
+                PosixErrorIs(EINVAL));
+    EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("1048576\n"));
+    for (const char* value :
+         {"18446744073709551616", "0x10000000000000000", "16E"}) {
+      ASSERT_NO_ERRNO(c().WriteControlFile(name, value));
+      EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("max\n"));
+    }
     ASSERT_NO_ERRNO(c().WriteControlFile(name, "max"));
   }
 }

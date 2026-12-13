@@ -193,7 +193,11 @@ func parseSwapLimit(text string) (int64, error) {
 		if digit >= base {
 			break
 		}
-		value = value*base + digit
+		if value > (math.MaxUint64-digit)/base {
+			value = math.MaxUint64
+		} else {
+			value = value*base + digit
+		}
 		i++
 	}
 	if base == 16 && i == 0 {
@@ -204,7 +208,11 @@ func parseSwapLimit(text string) (int64, error) {
 		if i+1 != len(text) || suffix < 0 {
 			return 0, linuxerr.EINVAL
 		}
-		value <<= 10 * (suffix + 1)
+		shift := 10 * (suffix + 1)
+		if value > math.MaxUint64>>shift {
+			return math.MaxInt64, nil
+		}
+		value <<= shift
 	}
 	page := uint64(hostarch.PageSize)
 	if value/page >= math.MaxInt64/page {
