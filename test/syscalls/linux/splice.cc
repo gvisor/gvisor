@@ -299,6 +299,28 @@ TEST(SpliceTest, UnixStreamReleasesLastPipeReader) {
   EXPECT_EQ(pfd.revents, POLLERR);
 }
 
+template <typename F>
+void WithSpliceInterrupt(F fn) {
+  DisableSave ds;
+  struct sigaction sa = {};
+  sa.sa_handler = [](int) {};
+  const auto restore_handler =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  const auto restore_mask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, SIGUSR1));
+  struct sigevent sev = {};
+  sev.sigev_notify = SIGEV_THREAD_ID;
+  sev.sigev_signo = SIGUSR1;
+  sev.sigev_notify_thread_id = gettid();
+  auto timer = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+  struct itimerspec its = {};
+  its.it_value = absl::ToTimespec(absl::Milliseconds(100));
+  its.it_interval = its.it_value;
+  ASSERT_NO_ERRNO(timer.Set(0, its));
+
+  fn();
+}
+
 TEST(SpliceTest, ReaderlessPipeSignalsBeforeEOF) {
   const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
   const FileDescriptor in =
@@ -318,8 +340,15 @@ TEST(SpliceTest, ReaderlessPipeSignalsBeforeEOF) {
               SyscallFailsWithErrno(EPIPE));
   EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
               SyscallSucceedsWithValue(SIGPIPE));
-  EXPECT_THAT(sendfile(out.get(), in.get(), nullptr, 1),
-              SyscallFailsWithErrno(EPIPE));
+  // Some native kernels return EOF before checking the output pipe.
+  const bool native = GvisorPlatform() == Platform::kNative;
+  const ssize_t sent = sendfile(out.get(), in.get(), nullptr, 1);
+  if (native && sent == 0) {
+    EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
+                SyscallFailsWithErrno(EAGAIN));
+    return;
+  }
+  EXPECT_THAT(sent, SyscallFailsWithErrno(EPIPE));
   EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
               SyscallSucceedsWithValue(SIGPIPE));
 }
@@ -339,6 +368,16 @@ TEST(SpliceTest, ToPipeEOFWithOccupiedRingFailsNonBlocking) {
 
   EXPECT_THAT(splice(in.get(), nullptr, wfd.get(), nullptr, 1, 0),
               SyscallFailsWithErrno(EAGAIN));
+  if (GvisorPlatform() == Platform::kNative) {
+    // Native sendfile may return EOF first or wait despite O_NONBLOCK.
+    WithSpliceInterrupt([&] {
+      EXPECT_THAT(sendfile(wfd.get(), in.get(), nullptr, 1),
+                  ::testing::AnyOf(
+                      SyscallSucceedsWithValue(0),
+                      SyscallFailsWithErrno(::testing::AnyOf(EAGAIN, EINTR))));
+    });
+    return;
+  }
   EXPECT_THAT(sendfile(wfd.get(), in.get(), nullptr, 1),
               SyscallFailsWithErrno(EAGAIN));
 }
@@ -392,28 +431,6 @@ TEST(SpliceTest, SendfileReturnsAfterFillingOnePipeSlot) {
               SyscallSucceedsWithValue(kPageSize));
   EXPECT_EQ(offset, kPageSize);
   wfd.reset();
-}
-
-template <typename F>
-void WithSpliceInterrupt(F fn) {
-  DisableSave ds;
-  struct sigaction sa = {};
-  sa.sa_handler = [](int) {};
-  const auto restore_handler =
-      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
-  const auto restore_mask =
-      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, SIGUSR1));
-  struct sigevent sev = {};
-  sev.sigev_notify = SIGEV_THREAD_ID;
-  sev.sigev_signo = SIGUSR1;
-  sev.sigev_notify_thread_id = gettid();
-  auto timer = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
-  struct itimerspec its = {};
-  its.it_value = absl::ToTimespec(absl::Milliseconds(100));
-  its.it_interval = its.it_value;
-  ASSERT_NO_ERRNO(timer.Set(0, its));
-
-  fn();
 }
 
 TEST(SpliceTest, ToPipeEOFWithNonBlockingInputWaitsForBlockingOutput) {
