@@ -365,25 +365,16 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	nonBlock := outFile.StatusFlags()&linux.O_NONBLOCK != 0
 	if outIsPipe {
 		for {
-			var n int64
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count-total)
-			if offset != -1 {
-				offset += n
-			}
-			total += n
-			if total == count {
+			total, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count)
+			if total != 0 || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) || nonBlock {
 				break
 			}
-			if err == nil && t.Interrupted() {
-				err = linuxerr.ErrInterrupted
+			if err = dw.waitForBoth(t); err != nil {
 				break
 			}
-			if linuxerr.Equals(linuxerr.ErrWouldBlock, err) && !nonBlock {
-				err = dw.waitForBoth(t)
-			}
-			if err != nil {
-				break
-			}
+		}
+		if offset != -1 {
+			offset += total
 		}
 	} else {
 		// Read inFile to buffer, then write the contents to outFile.

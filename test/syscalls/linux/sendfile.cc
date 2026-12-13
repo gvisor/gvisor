@@ -584,6 +584,30 @@ TEST(SendFileTest, SendPipeBlocks) {
               SyscallSucceedsWithValue(kDataSize));
 }
 
+TEST(SendFileTest, SendPipeReturnsShortCountWhenFull) {
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor inf =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+  int pipe_size = -1;
+  ASSERT_THAT(pipe_size = fcntl(wfd.get(), F_GETPIPE_SZ), SyscallSucceeds());
+  ASSERT_THAT(ftruncate(inf.get(), pipe_size + 1), SyscallSucceeds());
+
+  ScopedThread reader([&] {
+    std::vector<char> buf(pipe_size);
+    EXPECT_THAT(read(rfd.get(), buf.data(), buf.size()),
+                SyscallSucceedsWithValue(pipe_size));
+  });
+  off_t offset = 0;
+  EXPECT_THAT(sendfile(wfd.get(), inf.get(), &offset, pipe_size + 1),
+              SyscallSucceedsWithValue(pipe_size));
+  wfd.reset();
+  EXPECT_EQ(offset, pipe_size);
+}
+
 TEST(SendFileTest, SendFileToPipe) {
   // Create temp file.
   constexpr char kData[] = "<insert-quote-here>";
