@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -754,9 +755,13 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	var t *ioBufTracker
 	var imerr, perr error
 	mm.activeMu.Lock()
-	if at.Write && mm.hasDeferredShmLocked(vars) {
-		imbs, t, imerr = mm.prepareShmCopyOutLocked(ctx, vars)
-		mm.mappingMu.RUnlock()
+	if at.Write && mm.hasDeferredWritesLocked(vars) {
+		imbs, t, imerr = mm.prepareDeferredWritesLocked(ctx, vars)
+		if len(t.anonWrites) != 0 {
+			defer mm.mappingMu.RUnlock()
+		} else {
+			mm.mappingMu.RUnlock()
+		}
 	} else {
 		var pars hostarch.AddrRangeSeq
 		pars, perr = mm.getVecPMAsLocked(ctx, vars, at, true /* callerIndirectCommit */)
@@ -961,9 +966,10 @@ type ioBuf struct {
 }
 
 type ioBufTracker struct {
-	write     bool
-	bufs      []ioBuf
-	shmWrites []shmWrite
+	write      bool
+	bufs       []ioBuf
+	shmWrites  []shmWrite
+	anonWrites []anonWrite
 }
 
 var ioBufTrackerPool = sync.Pool{
@@ -987,6 +993,8 @@ func putIOBufTracker(t *ioBufTracker) {
 	t.bufs = t.bufs[:0]
 	clear(t.shmWrites)
 	t.shmWrites = t.shmWrites[:0]
+	clear(t.anonWrites)
+	t.anonWrites = t.anonWrites[:0]
 	ioBufTrackerPool.Put(t)
 }
 
@@ -1001,6 +1009,11 @@ func (t *ioBufTracker) flushSlow(prevN uint64, prevErr error) (uint64, error) {
 	defer putIOBufTracker(t)
 	if !t.write {
 		return prevN, prevErr
+	}
+	for _, w := range t.anonWrites {
+		if prevN > w.offset {
+			atomic.StoreUintptr(&w.v.hasAnonVMA, 1)
+		}
 	}
 	for _, w := range t.shmWrites {
 		w.mappable.FinishWrite(w.mr, min(w.mr.Length(), max(prevN, w.offset)-w.offset))

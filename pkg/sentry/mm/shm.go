@@ -99,16 +99,44 @@ func (v *vma) deferredShm() deferredMappable {
 }
 
 // +checklocksread:mm.mappingMu
-func (mm *MemoryManager) hasDeferredShmLocked(ars hostarch.AddrRangeSeq) bool {
+func (mm *MemoryManager) hasDeferredWritesLocked(ars hostarch.AddrRangeSeq) bool {
 	for ; ars.NumBytes() != 0; ars = ars.Tail() {
 		ar := ars.Head()
 		for vseg := mm.vmas.FindSegment(ar.Start); vseg.Ok() && vseg.Start() < ar.End; vseg = vseg.NextSegment() {
-			if vseg.ValuePtr().deferredShm() != nil {
+			if v := vseg.ValuePtr(); v.needsAnonWriteFault() || v.deferredShm() != nil {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+type anonWrite struct {
+	v      *vma
+	offset uint64
+}
+
+// prepareAnonWriteLocked breaks COW but keeps the application's PMAs
+// read-only. Only the sentry may write until the reader reports progress.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) prepareAnonWriteLocked(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, ims []safemem.Block) ([]safemem.Block, error) {
+	pseg, pend, err := mm.getPMAsLocked(ctx, vseg, ar, hostarch.Read, false /* callerIndirectCommit */, true /* forPin */)
+	ar.End = min(ar.End, pend.Start())
+	for ar.Start < ar.End {
+		part := pseg.Range().Intersect(ar)
+		blocks, mapErr := mm.mf.MapInternal(pseg.fileRangeOf(part), hostarch.Write)
+		if mapErr != nil {
+			return ims, mapErr
+		}
+		for ; !blocks.IsEmpty(); blocks = blocks.Tail() {
+			ims = append(ims, blocks.Head())
+		}
+		ar.Start = part.End
+		pseg = pseg.NextSegment()
+	}
+	return ims, err
 }
 
 type shmWrite struct {
@@ -117,13 +145,13 @@ type shmWrite struct {
 	offset   uint64
 }
 
-// prepareShmCopyOutLocked prepares the writable prefix in iovec order. Deferred
+// prepareDeferredWritesLocked prepares the writable prefix in iovec order. Deferred
 // SHM reservations must not become cached pmas before the reader reports
 // which bytes it wrote. activeMu keeps the mappings alive through flush.
 //
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
-func (mm *MemoryManager) prepareShmCopyOutLocked(ctx context.Context, ars hostarch.AddrRangeSeq) (safemem.BlockSeq, *ioBufTracker, error) {
+func (mm *MemoryManager) prepareDeferredWritesLocked(ctx context.Context, ars hostarch.AddrRangeSeq) (safemem.BlockSeq, *ioBufTracker, error) {
 	var ims []safemem.Block
 	var unbufBytes uint64
 	var err error
@@ -150,6 +178,10 @@ func (mm *MemoryManager) prepareShmCopyOutLocked(ctx context.Context, ars hostar
 			for ; !blocks.IsEmpty(); blocks = blocks.Tail() {
 				ims = append(ims, blocks.Head())
 			}
+		} else if v := vseg.ValuePtr(); v.needsAnonWriteFault() {
+			t.anonWrites = append(t.anonWrites, anonWrite{v, uint64(total - ars.NumBytes())})
+			ims, err = mm.prepareAnonWriteLocked(ctx, vseg, ar, ims)
+			unbufBytes += uint64(ar.Length())
 		} else {
 			pseg, pend, perr := mm.getPMAsLocked(ctx, vseg, ar, hostarch.Write, true /* callerIndirectCommit */, false /* forPin */)
 			if pend.Start() <= ar.Start {

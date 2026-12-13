@@ -99,9 +99,9 @@ func (mm *MemoryManager) existingVecPMAsLocked(ars hostarch.AddrRangeSeq, at hos
 // commit all pages in ar without using the caller's page tables, in the same
 // sense as pgalloc.AllocateCallerIndirectCommit.
 //
-// If forPin is true, the caller is Pin, and copy-on-write pmas will be broken
-// even if at.Write is false, so that pinned pages remain coherent with the
-// application's mappings; compare Linux's
+// If forPin is true, break copy-on-write even if at.Write is false.
+// Pin requires this for coherence, and CopyOutFrom needs exclusive pages
+// before the reader can write without granting user write access. Compare
 // mm/internal.h:gup_must_unshare(FOLL_PIN|FOLL_LONGTERM).
 //
 // Preconditions:
@@ -616,10 +616,14 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 	}
 }
 
+func (v *vma) needsAnonWriteFault() bool {
+	return v.private && v.mappable == nil && atomic.LoadUintptr(&v.hasAnonVMA) == 0
+}
+
 func (p *pma) setPrivatePerms(v *vma, at hostarch.AccessType) {
 	p.effectivePerms = v.effectivePerms
 	p.maxPerms = v.maxPerms
-	if v.mappable != nil || !v.private || atomic.LoadUintptr(&v.hasAnonVMA) != 0 {
+	if !v.needsAnonWriteFault() {
 		return
 	}
 	if at.Write {

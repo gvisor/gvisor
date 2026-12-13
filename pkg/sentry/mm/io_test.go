@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -122,6 +123,49 @@ func TestCopyOutFromUnixStreamCommitLimit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCopyOutFromAnonymousCommitment(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   2 * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ars := hostarch.AddrRangeSeqOf(hostarch.AddrRange{Start: addr, End: addr + 2*pageSizeAddr})
+	empty := safemem.ReaderFunc(func(safemem.BlockSeq) (uint64, error) {
+		return 0, linuxerr.EAGAIN
+	})
+	if n, err := mm.CopyOutFrom(ctx, ars, empty, usermem.IOOpts{}); n != 0 || err != linuxerr.EAGAIN {
+		t.Fatalf("empty receive: got %d, %v, want 0, EAGAIN", n, err)
+	}
+	if err := mm.MProtect(ctx, addr, 2*pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Errorf("read-only after empty receive: got %d committed bytes, want 0", got)
+	}
+	if err := mm.MProtect(ctx, addr, 2*pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatal(err)
+	}
+	short := safemem.ReaderFunc(func(dsts safemem.BlockSeq) (uint64, error) {
+		return safemem.ZeroSeq(dsts.TakeFirst64(1))
+	})
+	if n, err := mm.CopyOutFrom(ctx, ars, short, usermem.IOOpts{}); n != 1 || err != nil {
+		t.Fatalf("short receive: got %d, %v, want 1, nil", n, err)
+	}
+	if err := mm.MProtect(ctx, addr, 2*pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 2*pageSize {
+		t.Errorf("read-only after short receive: got %d committed bytes, want %d", got, 2*pageSize)
 	}
 }
 
