@@ -392,26 +392,41 @@ func NewSpliceSource(ctx context.Context, in *vfs.FileDescription, off int64) Sp
 	return src
 }
 
-func (src *SpliceSource) pageOffset() int64 {
+// prepareSpliceLocked waits for a writable pipe and returns the offset into
+// the first source page.
+//
+// +checklocks:fd.pipe.mu
+func (fd *VFSPipeFD) prepareSpliceLocked(ctx context.Context, src *SpliceSource, flags int32) (int64, error) {
+	if err := fd.waitWritableLocked(ctx, flags); err != nil {
+		return 0, err
+	}
 	if src.Offset < 0 || !src.file.Options().SpliceFromPageCache {
-		return 0
+		return 0, nil
 	}
 	off := src.Offset & int64(hostarch.PageMask)
 	if off == 0 {
-		return 0
+		return 0, nil
 	}
-	if r, ok := src.file.Impl().(pageOffsetSpliceReader); ok && !r.SplicePreservesPageOffset() {
-		return 0
+	r, ok := src.file.Impl().(pageOffsetSpliceReader)
+	if !ok {
+		return off, nil
 	}
-	return off
+
+	// The lookup can block. Another writer may fill the pipe or the last
+	// reader may close while the lock is dropped.
+	fd.pipe.mu.Unlock()
+	if !r.SplicePreservesPageOffset() {
+		off = 0
+	}
+	fd.pipe.mu.Lock()
+	return off, fd.waitWritableLocked(ctx, flags)
 }
 
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
 func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, src *SpliceSource, count int64, flags int32) (int64, error) {
-	// A source may need a blocking filesystem lookup to determine its layout.
-	pageOff := src.pageOffset()
 	fd.pipe.mu.Lock()
-	if err := fd.waitWritableLocked(ctx, flags); err != nil {
+	pageOff, err := fd.prepareSpliceLocked(ctx, src, flags)
+	if err != nil {
 		fd.pipe.mu.Unlock()
 		if err == unix.EPIPE {
 			sendSIGPIPE(ctx)
@@ -430,10 +445,7 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, src *SpliceSource, c
 		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(count)}),
 	}
 
-	var (
-		n   int64
-		err error
-	)
+	var n int64
 	fd.lastAddr = 0
 	if src.Offset == -1 {
 		n, err = in.Read(ctx, dst, vfs.ReadOptions{})

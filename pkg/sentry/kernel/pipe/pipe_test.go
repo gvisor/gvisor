@@ -99,6 +99,60 @@ func TestLastReaderCloseWakesWriterRegisteringOnFullPipe(t *testing.T) {
 	}
 }
 
+type spliceLookupFile struct {
+	vfs.FileDescriptionDefaultImpl
+	vfs.DentryMetadataFileDescriptionImpl
+	vfs.NoLockFD
+
+	onLookup func()
+}
+
+func (f *spliceLookupFile) Release(context.Context) {}
+
+func (f *spliceLookupFile) SplicePreservesPageOffset() bool {
+	f.onLookup()
+	return true
+}
+
+func TestSpliceChecksPipeBeforeAndAfterSourceLookup(t *testing.T) {
+	for _, change := range []string{"fill", "close"} {
+		t.Run(change, func(t *testing.T) {
+			ctx, r, w := newTestPipe(t, MinimumPipeSize)
+			defer w.DecRef(ctx)
+			file := &spliceLookupFile{}
+			var in vfs.FileDescription
+			if err := in.Init(file, linux.O_RDONLY, w.Credentials(), w.Mount(), w.Dentry(), &vfs.FileDescriptionOptions{SpliceFromPageCache: true}); err != nil {
+				r.DecRef(ctx)
+				t.Fatal(err)
+			}
+			defer in.DecRef(ctx)
+
+			want := linuxerr.ErrWouldBlock
+			if change == "close" {
+				want = linuxerr.EPIPE
+				file.onLookup = func() { r.DecRef(ctx) }
+			} else {
+				defer r.DecRef(ctx)
+				file.onLookup = func() {
+					if n, err := w.Write(ctx, usermem.BytesIOSequence([]byte{1}), vfs.WriteOptions{}); n != 1 || err != nil {
+						t.Fatalf("Write during lookup = (%d, %v), want (1, nil)", n, err)
+					}
+				}
+			}
+
+			writer := w.Impl().(*VFSPipeFD)
+			for attempt := range 2 {
+				src := NewSpliceSource(ctx, &in, MinimumPipeSize-1)
+				n, err := writer.SpliceFromNonPipe(ctx, &src, 2, linux.SPLICE_F_NONBLOCK)
+				if n != 0 || !linuxerr.Equals(want, err) || src.Offset != MinimumPipeSize-1 {
+					t.Fatalf("splice %d = (%d, %v), offset %d; want (0, %v), offset %d", attempt, n, err, src.Offset, want, MinimumPipeSize-1)
+				}
+				file.onLookup = func() { t.Fatal("source lookup on an unwritable pipe") }
+			}
+		})
+	}
+}
+
 func TestPipeTransferPreservesBufferBoundaries(t *testing.T) {
 	for _, op := range []struct {
 		name     string
