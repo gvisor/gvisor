@@ -572,7 +572,7 @@ func (d *lazyDir) children(ctx context.Context) map[string]kernfs.Inode {
 			if d.cpu == cpuRootDir {
 				children[name] = d.fs.newLazyCPUDir(ctx, d.creds, d.cores, i)
 			} else {
-				children[name] = kernfs.NewStaticSymlink(ctx, d.creds, linux.UNNAMED_MAJOR, d.fs.devMinor, d.fs.NextIno(), "../../cpu/"+name)
+				children[name] = d.fs.newCPUSymlink(ctx, d.creds, name)
 			}
 		}
 		return children
@@ -675,6 +675,18 @@ func (d *cgroupDir) StatFS(ctx context.Context, fs *vfs.Filesystem) (linux.Statf
 // IsEmptyDir implements kernfs.emptyDirInode.IsEmptyDir.
 func (*cgroupDir) IsEmptyDir() bool {
 	return true
+}
+
+// +stateify savable
+type cpuSymlink struct {
+	implStatFS
+	kernfs.StaticSymlink
+}
+
+func (fs *filesystem) newCPUSymlink(ctx context.Context, creds *auth.Credentials, name string) kernfs.Inode {
+	s := &cpuSymlink{}
+	s.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), "../../cpu/"+name)
+	return s
 }
 
 // cpuFile implements kernfs.Inode.

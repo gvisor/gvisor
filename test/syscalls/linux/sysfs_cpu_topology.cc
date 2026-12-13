@@ -13,6 +13,10 @@
 // limitations under the License.
 
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/magic.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -33,6 +37,7 @@
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -304,6 +309,15 @@ TEST(SysfsCPUTopologyTest, NodeCPUEntriesLinkToCPUTopology) {
         ASSERT_NO_ERRNO_AND_VALUE(ReadLink(absl::StrCat(kNode, "/cpu", cpu)));
     EXPECT_EQ(target, absl::StrCat("../../cpu/cpu", cpu));
   }
+
+  const std::string link = absl::StrCat(kNode, "/cpu", *cpus.begin());
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(link, O_PATH | O_NOFOLLOW));
+  const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(fd.get()));
+  ASSERT_TRUE(S_ISLNK(st.st_mode));
+  struct statfs fs;
+  ASSERT_THAT(fstatfs(fd.get(), &fs), SyscallSucceeds());
+  EXPECT_EQ(fs.f_type, SYSFS_MAGIC);
 }
 
 TEST(SysfsCPUTopologyTest, StableAcrossSaveRestore) {
