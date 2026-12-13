@@ -354,10 +354,10 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 
 	s, err := New(platform.Options{DisableSyscallPatching: true, DisableFastPath: true})
 	if err != nil {
-		t.Skipf("systrap engine unavailable: %v", err)
+		t.Fatalf("failed to create Systrap platform: %v", err)
 	}
 	if !seccompNotifyIsSupported {
-		t.Skip("host kernel does not advertise seccomp-notify support")
+		t.Fatal("seccompNotifyIsSupported = false, want true: the filter chain returned EBUSY for a seccomp listener")
 	}
 	if seccompNotifyBusyLogged.Load() {
 		t.Fatal("seccompNotifyBusyLogged is set before any subprocess is created")
