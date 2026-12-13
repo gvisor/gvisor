@@ -199,6 +199,59 @@ TEST(IPSetNetlinkTest, RejectsBytesAfterAlignedCreateData) {
       NetlinkRequestAckOrError(fd, 2, create.data(), create.size()));
 }
 
+TEST(IPSetNetlinkTest, InvalidRequestsLeaveTupleMembershipUnchanged) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+
+  NlNestedAttr attrs;
+  attrs.U8Attr(IPSET_ATTR_PROTOCOL, IPSET_PROTOCOL)
+      .StrAttr(IPSET_ATTR_SETNAME, "host_tuples");
+  auto create =
+      IPSetRequest(IPSET_CMD_CREATE, 1, NLM_F_ACK | NLM_F_EXCL,
+                   NlNestedAttr(attrs)
+                       .StrAttr(IPSET_ATTR_TYPENAME, "hash:ip,port,ip")
+                       .U8Attr(IPSET_ATTR_FAMILY, AF_INET)
+                       .U8Attr(IPSET_ATTR_REVISION, 0));
+  ASSERT_NO_ERRNO(
+      NetlinkRequestAckOrError(fd, 1, create.data(), create.size()));
+
+  const auto address = [](uint32_t ip) {
+    return NlNestedAttr()
+        .U32Attr(IPSET_ATTR_IPADDR_IPV4 | NLA_F_NET_BYTEORDER, ip)
+        .Build();
+  };
+  const auto first = address(0xc0000201);
+  const auto second = address(0xc6336401);
+  const auto end = address(0xc6336402);
+  NlNestedAttr tuple;
+  tuple.RawAttr(IPSET_ATTR_IP | NLA_F_NESTED, first.data(), first.size())
+      .U8Attr(IPSET_ATTR_PROTO, IPPROTO_TCP)
+      .U16Attr(IPSET_ATTR_PORT | NLA_F_NET_BYTEORDER, 80)
+      .RawAttr(IPSET_ATTR_IP2 | NLA_F_NESTED, second.data(), second.size());
+  const auto send_element = [&](uint8_t cmd, uint32_t seq, NlNestedAttr data) {
+    const auto payload = data.Build();
+    auto request = IPSetRequest(
+        cmd, seq, NLM_F_ACK | NLM_F_EXCL,
+        NlNestedAttr(attrs).RawAttr(IPSET_ATTR_DATA | NLA_F_NESTED,
+                                    payload.data(), payload.size()));
+    return NetlinkRequestAckOrError(fd, seq, request.data(), request.size());
+  };
+  NlNestedAttr range(tuple);
+  range.RawAttr(IPSET_ATTR_IP2_TO | NLA_F_NESTED, end.data(), end.size());
+  EXPECT_THAT(send_element(IPSET_CMD_ADD, 2, range),
+              PosixErrorIs(IPSET_ERR_PROTOCOL, _));
+  EXPECT_THAT(send_element(IPSET_CMD_TEST, 3, tuple),
+              PosixErrorIs(IPSET_ERR_EXIST, _));
+
+  ASSERT_NO_ERRNO(send_element(IPSET_CMD_ADD, 4, tuple));
+  auto flush = IPSetRequest(IPSET_CMD_FLUSH, 5, NLM_F_ACK, attrs);
+  reinterpret_cast<nlmsghdr*>(flush.data())->nlmsg_flags = NLM_F_ACK;
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, 5, flush.data(), flush.size()));
+  EXPECT_NO_ERRNO(send_element(IPSET_CMD_TEST, 6, tuple));
+}
+
 TEST(IPSetNetlinkTest, BitmapPortRejectsInapplicableIPAddress) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
   ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());

@@ -410,6 +410,9 @@ func (op *UserOperation) Close() {
 
 func (op *UserOperation) Family() uint8 { return op.set.family }
 
+// TypeName identifies the element policy of the pinned set.
+func (op *UserOperation) TypeName() string { return op.set.spec.name }
+
 func (op *UserOperation) Apply(e *Element) int {
 	s := op.set
 	switch s.spec.kind {
