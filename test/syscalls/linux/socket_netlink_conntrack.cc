@@ -191,16 +191,19 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
           .RawAttr(CTA_IP_V4_SRC, &src_addr.sin_addr.s_addr, sizeof(uint32_t))
           .RawAttr(CTA_IP_V4_DST, &dst_addr.sin_addr.s_addr, sizeof(uint32_t))
           .Build();
-  const auto ports = NlNestedAttr()
-                         .U8Attr(CTA_PROTO_NUM, IPPROTO_UDP)
-                         .U16Attr(CTA_PROTO_SRC_PORT, ntohs(src_addr.sin_port))
-                         .U16Attr(CTA_PROTO_DST_PORT, ntohs(dst_addr.sin_port))
-                         .Build();
-  const auto tuple =
-      NlNestedAttr()
-          .RawAttr(CTA_TUPLE_IP | NLA_F_NESTED, ip.data(), ip.size())
-          .RawAttr(CTA_TUPLE_PROTO | NLA_F_NESTED, ports.data(), ports.size())
-          .Build();
+  const auto make_tuple = [&](uint16_t src_port, uint16_t dst_port) {
+    const auto ports = NlNestedAttr()
+                           .U8Attr(CTA_PROTO_NUM, IPPROTO_UDP)
+                           .U16Attr(CTA_PROTO_SRC_PORT, ntohs(src_port))
+                           .U16Attr(CTA_PROTO_DST_PORT, ntohs(dst_port))
+                           .Build();
+    return NlNestedAttr()
+        .RawAttr(CTA_TUPLE_IP | NLA_F_NESTED, ip.data(), ip.size())
+        .RawAttr(CTA_TUPLE_PROTO | NLA_F_NESTED, ports.data(), ports.size())
+        .Build();
+  };
+  const auto tuple = make_tuple(src_addr.sin_port, dst_addr.sin_port);
+  const auto reply = make_tuple(dst_addr.sin_port, src_addr.sin_port);
   const auto tuple_attr = NlNestedAttr().RawAttr(CTA_TUPLE_ORIG | NLA_F_NESTED,
                                                  tuple.data(), tuple.size());
   constexpr uint32_t kMark = 0x2a40;
@@ -210,10 +213,26 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
   ASSERT_NO_ERRNO(
       NetlinkRequestAckOrError(fd, seq, set_mark.data(), set_mark.size()));
 
+  const auto incomplete =
+      NlNestedAttr()
+          .RawAttr(CTA_TUPLE_IP | NLA_F_NESTED, ip.data(), ip.size())
+          .Build();
+  auto invalid_get = ConntrackRequest(
+      NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_GET, ++seq, NLM_F_ACK,
+      NlNestedAttr()
+          .RawAttr(CTA_TUPLE_REPLY | NLA_F_NESTED, reply.data(), reply.size())
+          .RawAttr(CTA_TUPLE_ORIG | NLA_F_NESTED, incomplete.data(),
+                   incomplete.size()));
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, seq, invalid_get.data(),
+                                       invalid_get.size()),
+              PosixErrorIs(EINVAL, _));
+
   std::optional<uint32_t> original_id;
   for (uint8_t cmd : {IPCTNL_MSG_CT_GET_CTRZERO, IPCTNL_MSG_CT_GET}) {
     NlNestedAttr selectors(tuple_attr);
     selectors.U32Attr(CTA_MARK, kMark ^ 1);
+    selectors.RawAttr(CTA_TUPLE_REPLY | NLA_F_NESTED, incomplete.data(),
+                      incomplete.size());
     if (original_id.has_value()) {
       selectors.U32Attr(CTA_ID, *original_id ^ 1);
     }
