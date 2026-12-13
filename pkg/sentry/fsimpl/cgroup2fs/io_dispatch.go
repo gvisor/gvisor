@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/goid"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -223,6 +225,19 @@ func (d *ioDevice) selectNext(now time.Time) (*ioRequest, time.Time) {
 }
 
 func (r *ioRequest) waitForDispatch(ctx context.Context, changed chan struct{}, at time.Time) error {
+	// Task.AsyncContext also carries a Task, but only the task goroutine
+	// can consume its interrupts or use its blocking timer.
+	if t := kernel.TaskFromContext(ctx); t != nil && t.GoroutineID() == goid.Get() {
+		if at.IsZero() {
+			return t.BlockKillable(changed)
+		}
+		if delay := time.Until(at); delay > 0 {
+			if err := t.BlockKillableWithTimeout(changed, delay); err != linuxerr.ETIMEDOUT {
+				return err
+			}
+		}
+		return nil
+	}
 	if at.IsZero() {
 		return ctx.Block(changed)
 	}

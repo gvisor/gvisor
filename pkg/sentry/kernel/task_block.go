@@ -126,7 +126,11 @@ func (t *Task) blockWithDeadlineFromSampledClock(C <-chan struct{}, clock ktime.
 	})
 
 	err := t.block(C, t.blockingTimerChan)
+	t.stopBlockingTimer()
+	return err
+}
 
+func (t *Task) stopBlockingTimer() {
 	// Stop the timeout timer and drain the channel. If s.Enabled is true, the
 	// timer didn't fire yet, so t.blockingTimerChan must be empty.
 	if _, s := t.blockingTimer.Set(ktime.Setting{}, nil); !s.Enabled {
@@ -135,8 +139,6 @@ func (t *Task) blockWithDeadlineFromSampledClock(C <-chan struct{}, clock ktime.
 		default:
 		}
 	}
-
-	return err
 }
 
 // Block implements context.Context.Block
@@ -165,6 +167,25 @@ func (t *Task) BlockOn(w waiter.Waitable, mask waiter.EventMask) bool {
 //
 // Preconditions: The caller must be running on the task goroutine.
 func (t *Task) BlockKillable(C <-chan struct{}) error {
+	return t.blockKillable(C, nil)
+}
+
+// BlockKillableWithTimeout is like BlockKillable, but returns
+// linuxerr.ETIMEDOUT when timeout elapses on the application monotonic clock.
+//
+// Preconditions: The caller must be running on the task goroutine.
+func (t *Task) BlockKillableWithTimeout(C <-chan struct{}, timeout time.Duration) error {
+	clock := t.Kernel().MonotonicClock()
+	t.blockingTimer.SetClock(clock, ktime.Setting{
+		Enabled: true,
+		Next:    clock.Now().Add(timeout),
+	})
+	err := t.blockKillable(C, t.blockingTimerChan)
+	t.stopBlockingTimer()
+	return err
+}
+
+func (t *Task) blockKillable(C, timerChan <-chan struct{}) error {
 	consumed := false
 	for {
 		if t.interrupted() {
@@ -175,11 +196,11 @@ func (t *Task) BlockKillable(C <-chan struct{}) error {
 			t.interruptSelf()
 			return linuxerr.ErrInterrupted
 		}
-		if err := t.block(C, nil); err == nil {
+		if err := t.block(C, timerChan); err != linuxerr.ErrInterrupted {
 			if consumed {
 				t.interruptSelf()
 			}
-			return nil
+			return err
 		}
 	}
 }

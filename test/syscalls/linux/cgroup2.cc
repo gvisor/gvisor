@@ -70,6 +70,7 @@
 #include "test/util/mount_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -3356,10 +3357,39 @@ TEST_F(Cgroup2Test, IOMaxPacesGoferAndAsyncCompletion) {
                   device, " rbps=16384 wbps=max riops=max wiops=4\n")));
   ASSERT_THAT(ftruncate(fd.get(), sizeof(data)), SyscallSucceeds());
   ASSERT_NO_ERRNO(child.Enter(getpid()));
-  const auto start = absl::Now();
-  ASSERT_THAT(pread(fd.get(), data, sizeof(data), 0),
-              SyscallSucceedsWithValue(sizeof(data)));
-  EXPECT_GE(absl::Now() - start, absl::Milliseconds(200));
+  {
+    static volatile sig_atomic_t handled;
+    handled = 0;
+    struct sigaction sa = {};
+    sa.sa_handler = [](int) { handled = 1; };
+    sigemptyset(&sa.sa_mask);
+    auto restore = ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+    auto mask = ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, SIGUSR1));
+
+    // Signal the reader once the transfer is charged. A handler without
+    // SA_RESTART must not cut short the wait for read service.
+    const pid_t reader = gettid();
+    ScopedThread sender([&] {
+      const auto deadline = absl::Now() + absl::Seconds(5);
+      const auto charged = absl::StrCat(device, " rbytes=4096 ");
+      while (absl::Now() < deadline) {
+        const auto stats =
+            ASSERT_NO_ERRNO_AND_VALUE(child.ReadControlFile("io.stat"));
+        if (absl::StrContains(stats, charged)) {
+          ASSERT_THAT(tgkill(getpid(), reader, SIGUSR1), SyscallSucceeds());
+          return;
+        }
+        sched_yield();
+      }
+      FAIL() << "Read did not reach io.stat";
+    });
+    const auto start = absl::Now();
+    ASSERT_THAT(pread(fd.get(), data, sizeof(data), 0),
+                SyscallSucceedsWithValue(sizeof(data)));
+    EXPECT_GE(absl::Now() - start, absl::Milliseconds(200));
+    sender.Join();
+    EXPECT_EQ(handled, 1);
+  }
 
   aio_context_t aio = 0;
   ASSERT_THAT(syscall(__NR_io_setup, 1, &aio), SyscallSucceeds());

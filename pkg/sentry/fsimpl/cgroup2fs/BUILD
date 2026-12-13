@@ -36,6 +36,7 @@ go_library(
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/fspath",
+        "//pkg/goid",
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/sentry/fsimpl/kernfs",

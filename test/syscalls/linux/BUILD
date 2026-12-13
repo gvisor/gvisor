@@ -5743,6 +5743,7 @@ cc_binary(
         "//test/util:mount_util",
         "//test/util:posix_error",
         "//test/util:save_util",
+        "//test/util:signal_util",
         "//test/util:temp_path",
         "//test/util:test_main",
         "//test/util:test_util",
