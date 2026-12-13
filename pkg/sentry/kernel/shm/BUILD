@@ -36,6 +36,7 @@ go_library(
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/refs",
+        "//pkg/safemem",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/kernel/ipc",
         "//pkg/sentry/ktime",

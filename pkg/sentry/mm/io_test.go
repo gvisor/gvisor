@@ -53,14 +53,16 @@ func mapDeferredPages(t *testing.T, ctx *contexttest.TestContext, mm *MemoryMana
 // TestCopyOutFromUnixStreamCommitLimit checks that faults leave unread bytes queued.
 func TestCopyOutFromUnixStreamCommitLimit(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		offset int
-		sent   int
-		want   int
+		name      string
+		offset    int
+		sent      int
+		want      int
+		available uint64
 	}{
-		{"SecondPageFault", pageSizeInt, pageSizeInt, 0},
-		{"OnePageAvailable", 0, 2 * pageSizeInt, pageSizeInt},
-		{"ShortRead", 0, 1, 1},
+		{"SecondPageFault", pageSizeInt, pageSizeInt, 0, 1},
+		{"OnePageAvailable", 0, 2 * pageSizeInt, pageSizeInt, 1},
+		{"ShortReadBeforeFault", 0, 1, 1, 1},
+		{"ShortRead", 0, 1, 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := contexttest.Context(t).(*contexttest.TestContext)
@@ -70,9 +72,9 @@ func TestCopyOutFromUnixStreamCommitLimit(t *testing.T) {
 			root := auth.ContextWithCredentials(ctx, auth.NewRootCredentials(auth.CredentialsFromContext(ctx).UserNamespace))
 			mm.policy.OvercommitMemory.Store(2)
 			limit := mm.policy.CommitLimit(usage.TotalMemory(mm.mf.TotalSize(), 0))
-			reserved := limit - 2*pageSize
+			reserved := limit - (tc.available+1)*pageSize
 			if !mm.policy.Reserve(root, mm.mf, reserved) {
-				t.Fatal("failed to leave one chargeable page")
+				t.Fatalf("failed to leave %d chargeable pages", tc.available)
 			}
 			defer mm.policy.Unreserve(reserved)
 			if tc.offset != 0 {
@@ -104,6 +106,9 @@ func TestCopyOutFromUnixStreamCommitLimit(t *testing.T) {
 			} else if tc.want == tc.sent && err != nil {
 				t.Errorf("CopyOutFrom short read: got %v, want nil", err)
 			}
+			if got := mm.policy.CommittedBytes(); got != reserved+pageSize {
+				t.Errorf("commitment after receive: got %d, want %d", got, reserved+pageSize)
+			}
 			if tc.want != 0 {
 				got := make([]byte, tc.want)
 				if n, err := mm.CopyIn(root, dst.Start, got, usermem.IOOpts{}); n != tc.want || err != nil || !bytes.Equal(got, data[:tc.want]) {
@@ -117,6 +122,42 @@ func TestCopyOutFromUnixStreamCommitLimit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCopyOutFromDeferredIOVec(t *testing.T) {
+	ctx := contexttest.Context(t).(*contexttest.TestContext)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr := mapDeferredPages(t, ctx, mm)
+	second := addr + pageSizeAddr
+	ars := hostarch.AddrRangeSeqFromSlice([]hostarch.AddrRange{
+		{Start: second - 1, End: second},
+		{Start: second + 1, End: second + 2},
+		{Start: addr, End: second},
+	})
+	empty := safemem.ReaderFunc(func(safemem.BlockSeq) (uint64, error) {
+		return 0, linuxerr.EAGAIN
+	})
+	if n, err := mm.CopyOutFrom(ctx, ars, empty, usermem.IOOpts{}); n != 0 || !linuxerr.Equals(linuxerr.EAGAIN, err) {
+		t.Fatalf("empty receive: got %d, %v, want 0, EAGAIN", n, err)
+	}
+	if got := mm.policy.CommittedBytes(); got != 0 {
+		t.Fatalf("empty receive charged %d bytes", got)
+	}
+	short := safemem.ReaderFunc(func(dsts safemem.BlockSeq) (uint64, error) {
+		return safemem.ZeroSeq(dsts.TakeFirst64(1))
+	})
+	if n, err := mm.CopyOutFrom(ctx, ars, short, usermem.IOOpts{}); n != 1 || err != nil {
+		t.Fatalf("short receive: got %d, %v, want 1, nil", n, err)
+	}
+	if got := mm.policy.CommittedBytes(); got != pageSize {
+		t.Fatalf("short receive charged %d bytes, want %d", got, pageSize)
+	}
+	mm.policy.OvercommitMemory.Store(2)
+	mm.policy.OvercommitRatio.Store(0)
+	if _, err := mm.CopyOut(ctx, second, []byte{42}, usermem.IOOpts{}); !linuxerr.Equals(linuxerr.EFAULT, err) {
+		t.Errorf("write to untouched page at zero limit: got %v, want EFAULT", err)
 	}
 }
 

@@ -718,19 +718,27 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 	// withInternalMappings is faster than withVecInternalMappings because of
 	// iterator plumbing (this isn't generally practical in the vector case due
 	// to iterator invalidation between AddrRanges). Use it if possible.
-	if ars.NumRanges() == 1 {
+	if !at.Write && ars.NumRanges() == 1 {
 		return mm.withInternalMappings(ctx, ars.Head(), at, ignorePermissions, f)
 	}
 
 	// If pmas are already available, we can do IO without touching mm.vmas or
 	// mm.mappingMu.
 	mm.activeMu.RLock()
-	if mm.existingVecPMAsLocked(ars, at, ignorePermissions, true) {
-		if ims, err := mm.vecInternalMappingsLocked(ars); err == nil {
-			defer mm.activeMu.RUnlock()
-			n, err := f(ims)
-			return int64(n), err
+	var ims safemem.BlockSeq
+	var err error
+	if ars.NumRanges() == 1 {
+		ar := ars.Head()
+		if pseg := mm.existingPMAsLocked(ar, at, ignorePermissions, true); pseg.Ok() {
+			ims, err = mm.internalMappingsLocked(pseg, ar)
 		}
+	} else if mm.existingVecPMAsLocked(ars, at, ignorePermissions, true) {
+		ims, err = mm.vecInternalMappingsLocked(ars)
+	}
+	if err == nil && !ims.IsEmpty() {
+		defer mm.activeMu.RUnlock()
+		n, err := f(ims)
+		return int64(n), err
 	}
 	mm.activeMu.RUnlock()
 
@@ -742,15 +750,23 @@ func (mm *MemoryManager) withVecInternalMappings(ctx context.Context, ars hostar
 		return 0, translateIOError(ctx, verr)
 	}
 
-	// Ensure that we have usable pmas.
+	var imbs safemem.BlockSeq
+	var t *ioBufTracker
+	var imerr, perr error
 	mm.activeMu.Lock()
-	pars, perr := mm.getVecPMAsLocked(ctx, vars, at, true /* callerIndirectCommit */)
-	mm.mappingMu.RUnlock()
-	if pars.NumBytes() == 0 {
-		mm.activeMu.Unlock()
-		return 0, translateIOError(ctx, perr)
+	if at.Write && mm.hasDeferredShmLocked(vars) {
+		imbs, t, imerr = mm.prepareShmCopyOutLocked(ctx, vars)
+		mm.mappingMu.RUnlock()
+	} else {
+		var pars hostarch.AddrRangeSeq
+		pars, perr = mm.getVecPMAsLocked(ctx, vars, at, true /* callerIndirectCommit */)
+		mm.mappingMu.RUnlock()
+		if pars.NumBytes() == 0 {
+			mm.activeMu.Unlock()
+			return 0, translateIOError(ctx, perr)
+		}
+		imbs, t, imerr = mm.getVecIOMappingsLocked(pars, at)
 	}
-	imbs, t, imerr := mm.getVecIOMappingsLocked(pars, at)
 	mm.activeMu.DowngradeLock()
 	defer mm.activeMu.RUnlock()
 	if imbs.NumBytes() == 0 {
@@ -945,8 +961,9 @@ type ioBuf struct {
 }
 
 type ioBufTracker struct {
-	write bool
-	bufs  []ioBuf
+	write     bool
+	bufs      []ioBuf
+	shmWrites []shmWrite
 }
 
 var ioBufTrackerPool = sync.Pool{
@@ -968,6 +985,8 @@ func putIOBufTracker(t *ioBufTracker) {
 		t.bufs[i].buf = nil
 	}
 	t.bufs = t.bufs[:0]
+	clear(t.shmWrites)
+	t.shmWrites = t.shmWrites[:0]
 	ioBufTrackerPool.Put(t)
 }
 
@@ -982,6 +1001,9 @@ func (t *ioBufTracker) flushSlow(prevN uint64, prevErr error) (uint64, error) {
 	defer putIOBufTracker(t)
 	if !t.write {
 		return prevN, prevErr
+	}
+	for _, w := range t.shmWrites {
+		w.reservation.Finish(max(prevN, w.offset) - w.offset)
 	}
 	// Flush dirty buffers to underlying memmap.Files.
 	rem := prevN

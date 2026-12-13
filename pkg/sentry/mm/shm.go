@@ -18,6 +18,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/shm"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
@@ -79,4 +80,81 @@ func (mm *MemoryManager) DetachShm(ctx context.Context, addr hostarch.Addr) erro
 	}
 
 	return nil
+}
+
+func (v *vma) deferredShm() *shm.Shm {
+	if s, ok := v.mappable.(*shm.Shm); ok && !v.private && s.HasDeferredCommit() {
+		return s
+	}
+	return nil
+}
+
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) hasDeferredShmLocked(ars hostarch.AddrRangeSeq) bool {
+	for ; ars.NumBytes() != 0; ars = ars.Tail() {
+		ar := ars.Head()
+		for vseg := mm.vmas.FindSegment(ar.Start); vseg.Ok() && vseg.Start() < ar.End; vseg = vseg.NextSegment() {
+			if vseg.ValuePtr().deferredShm() != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type shmWrite struct {
+	reservation shm.WriteReservation
+	offset      uint64
+}
+
+// prepareShmCopyOutLocked prepares the writable prefix in iovec order. Deferred
+// SHM reservations must not become cached pmas before the reader reports
+// which bytes it wrote. activeMu keeps the mappings alive through flush.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) prepareShmCopyOutLocked(ctx context.Context, ars hostarch.AddrRangeSeq) (safemem.BlockSeq, *ioBufTracker, error) {
+	var ims []safemem.Block
+	var unbufBytes uint64
+	var err error
+	t := getIOBufTracker(true)
+	total := ars.NumBytes()
+	for ars.NumBytes() != 0 {
+		ar := ars.Head()
+		if ar.Length() == 0 {
+			ars = ars.Tail()
+			continue
+		}
+		vseg := mm.vmas.FindSegment(ar.Start)
+		ar.End = min(ar.End, vseg.End())
+		if s := vseg.ValuePtr().deferredShm(); s != nil {
+			var blocks safemem.BlockSeq
+			var r shm.WriteReservation
+			blocks, r, err = s.PrepareWrite(ctx, vseg.mappableRangeOf(ar))
+			if blocks.IsEmpty() {
+				break
+			}
+			t.shmWrites = append(t.shmWrites, shmWrite{r, uint64(total - ars.NumBytes())})
+			unbufBytes += blocks.NumBytes()
+			for ; !blocks.IsEmpty(); blocks = blocks.Tail() {
+				ims = append(ims, blocks.Head())
+			}
+		} else {
+			pseg, pend, perr := mm.getPMAsLocked(ctx, vseg, ar, hostarch.Write, true /* callerIndirectCommit */, false /* forPin */)
+			if pend.Start() <= ar.Start {
+				err = perr
+				break
+			}
+			ar.End = min(ar.End, pend.Start())
+			ims, t, unbufBytes, err = mm.getIOMappingsTrackedLocked(pseg, ar, hostarch.Write, ims, t, unbufBytes)
+			if err == nil {
+				err = perr
+			}
+		}
+		if err != nil {
+			break
+		}
+		ars = ars.DropFirst64(int64(ar.Length()))
+	}
+	return safemem.BlockSeqFromSlice(ims), t, err
 }

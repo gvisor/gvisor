@@ -40,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
@@ -354,6 +355,11 @@ type pageCharges struct {
 	words map[uint64]uint64
 	// +checklocks:mu
 	bytes uint64
+
+	// pending counts overlapping writes to pages that have a reservation
+	// but have not yet been touched. A fault makes the reservation permanent.
+	// +checklocks:mu
+	pending map[uint64]uint64 `state:"nosave"`
 }
 
 // Shm represents a single shared memory segment.
@@ -599,23 +605,11 @@ func (s *Shm) Translate(ctx context.Context, required, optional memmap.MappableR
 		err = &memmap.BusError{linuxerr.EFAULT}
 	}
 	source := optional.Intersect(memmap.MappableRange{0, s.effectiveSize})
-	if c := s.deferred; c != nil {
+	if s.deferred != nil {
 		source = source.Intersect(required)
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		for off := source.Start; off < source.End; off += uint64(hostarch.PageSize) {
-			page := off >> hostarch.PageShift
-			word, mask := page/64, uint64(1)<<(page%64)
-			if c.words[word]&mask != 0 {
-				continue
-			}
-			if !s.commitPolicy.Reserve(ctx, s.mf, uint64(hostarch.PageSize)) {
-				source.End = off
-				err = &memmap.BusError{linuxerr.ENOSPC}
-				break
-			}
-			c.words[word] |= mask
-			c.bytes += uint64(hostarch.PageSize)
+		if end := s.reservePages(ctx, source, chargeFault); end < source.End {
+			source.End = end
+			err = &memmap.BusError{linuxerr.ENOSPC}
 		}
 	}
 	if source.Length() == 0 {
@@ -627,6 +621,109 @@ func (s *Shm) Translate(ctx context.Context, required, optional memmap.MappableR
 		Offset: s.fr.Start + source.Start,
 		Perms:  hostarch.AnyAccess,
 	}}, err
+}
+
+type chargeMode int
+
+const (
+	chargeFault chargeMode = iota
+	reserveWrite
+)
+
+func (s *Shm) reservePages(ctx context.Context, mr memmap.MappableRange, mode chargeMode) uint64 {
+	c := s.deferred
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for off := hostarch.PageRoundDown(mr.Start); off < mr.End; off += uint64(hostarch.PageSize) {
+		page := off >> hostarch.PageShift
+		word, mask := page/64, uint64(1)<<(page%64)
+		if c.words[word]&mask != 0 {
+			continue
+		}
+		if c.pending[page] == 0 && !s.commitPolicy.Reserve(ctx, s.mf, uint64(hostarch.PageSize)) {
+			return max(off, mr.Start)
+		}
+		if mode == reserveWrite {
+			if c.pending == nil {
+				c.pending = make(map[uint64]uint64)
+			}
+			c.pending[page]++
+			continue
+		}
+		delete(c.pending, page)
+		c.words[word] |= mask
+		c.bytes += uint64(hostarch.PageSize)
+	}
+	return mr.End
+}
+
+// HasDeferredCommit reports whether faults charge the segment's pages.
+func (s *Shm) HasDeferredCommit() bool {
+	return s.deferred != nil
+}
+
+// WriteReservation holds the charge for a possible write into shared memory.
+type WriteReservation struct {
+	s  *Shm
+	mr memmap.MappableRange
+}
+
+// PrepareWrite maps the writable prefix without publishing speculative pages
+// as translations. The caller must hold a reference to s until it calls
+// Finish on each nonempty result. Requires HasDeferredCommit().
+func (s *Shm) PrepareWrite(ctx context.Context, mr memmap.MappableRange) (safemem.BlockSeq, WriteReservation, error) {
+	if mr.Start >= s.effectiveSize {
+		return safemem.BlockSeq{}, WriteReservation{}, linuxerr.EFAULT
+	}
+	requestedEnd := mr.End
+	mr.End = min(mr.End, s.effectiveSize)
+	mr.End = s.reservePages(ctx, mr, reserveWrite)
+	if mr.End == mr.Start {
+		return safemem.BlockSeq{}, WriteReservation{}, linuxerr.EFAULT
+	}
+	r := WriteReservation{s, mr}
+	blocks, err := s.mf.MapInternal(memmap.FileRange{Start: s.fr.Start + mr.Start, End: s.fr.Start + mr.End}, hostarch.Write)
+	if err != nil {
+		r.Finish(0)
+		return safemem.BlockSeq{}, WriteReservation{}, err
+	}
+	if mr.End < requestedEnd {
+		err = linuxerr.EFAULT
+	}
+	return blocks, r, err
+}
+
+// Finish retains only pages reached by the first n bytes of this write or
+// by another access to the same segment.
+func (r WriteReservation) Finish(n uint64) {
+	n = min(n, r.mr.Length())
+	c := r.s.deferred
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var release uint64
+	for off := hostarch.PageRoundDown(r.mr.Start); off < r.mr.End; off += uint64(hostarch.PageSize) {
+		page := off >> hostarch.PageShift
+		refs := c.pending[page]
+		if refs == 0 {
+			continue
+		}
+		if n != 0 && off < r.mr.Start+n {
+			c.words[page/64] |= uint64(1) << (page % 64)
+			c.bytes += uint64(hostarch.PageSize)
+		} else if refs > 1 {
+			c.pending[page]--
+			continue
+		} else {
+			release += uint64(hostarch.PageSize)
+		}
+		delete(c.pending, page)
+	}
+	if len(c.pending) == 0 {
+		c.pending = nil
+	}
+	if release != 0 {
+		r.s.commitPolicy.Unreserve(release)
+	}
 }
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
