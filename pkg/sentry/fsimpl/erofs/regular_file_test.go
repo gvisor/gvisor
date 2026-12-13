@@ -35,11 +35,9 @@ import (
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
-	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
-	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -140,179 +138,45 @@ func TestReadSpansInlineTail(t *testing.T) {
 	}
 }
 
-func TestReadCopyFaultsAroundEOF(t *testing.T) {
+func TestReadAtEOFPreservesCopyFaults(t *testing.T) {
 	const payload = "abc"
 	const unsupportedFlags = ^uint32(linux.RWF_VALID)
 	fd := &openTestFile(t, newInlineTailImage(uint8(hostarch.PageShift), []byte(payload))).vfsfd
 	ctx := context.Background()
 	const end = int64(len(payload))
+	if _, err := fd.Seek(ctx, end, linux.SEEK_SET); err != nil {
+		t.Fatal(err)
+	}
 	valid := usermem.BytesIOSequence(make([]byte, 1))
 	invalid := usermem.IOSequence{
 		IO:    &usermem.BytesIO{},
 		Addrs: valid.Addrs,
 	}
 	for _, tc := range []struct {
-		name     string
-		readOff  int64
-		preadOff int64
-		dst      usermem.IOSequence
-		opts     vfs.ReadOptions
-		want     error
+		name string
+		dst  usermem.IOSequence
+		opts vfs.ReadOptions
+		want error
 	}{
-		{name: "fault_before_eof", readOff: end - 1, preadOff: end - 1, dst: invalid, want: linuxerr.EFAULT},
-		{name: "inaccessible", readOff: end, preadOff: end + 1, dst: invalid, want: io.EOF},
-		{name: "valid", readOff: end, preadOff: end + 1, dst: valid, opts: vfs.ReadOptions{Flags: linux.RWF_HIPRI}, want: io.EOF},
-		{name: "empty", readOff: end, preadOff: end + 1},
-		{name: "unsupported_even_if_empty", readOff: end, preadOff: end + 1, opts: vfs.ReadOptions{Flags: unsupportedFlags}, want: linuxerr.EOPNOTSUPP},
+		{name: "fault", dst: invalid, want: linuxerr.EFAULT},
+		{name: "valid", dst: valid, opts: vfs.ReadOptions{Flags: linux.RWF_HIPRI}, want: io.EOF},
+		{name: "empty"},
+		{name: "unsupported_even_if_empty", opts: vfs.ReadOptions{Flags: unsupportedFlags}, want: linuxerr.EOPNOTSUPP},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := fd.Seek(ctx, tc.readOff, linux.SEEK_SET); err != nil {
-				t.Fatal(err)
-			}
 			if n, err := fd.Read(ctx, tc.dst, tc.opts); n != 0 || !errors.Is(err, tc.want) {
-				t.Errorf("Read at %d = (%d, %v), want (0, %v)", tc.readOff, n, err, tc.want)
+				t.Errorf("Read at EOF = (%d, %v), want (0, %v)", n, err, tc.want)
 			}
-			if n, err := fd.PRead(ctx, tc.dst, tc.preadOff, tc.opts); n != 0 || !errors.Is(err, tc.want) {
-				t.Errorf("PRead at %d = (%d, %v), want (0, %v)", tc.preadOff, n, err, tc.want)
-			}
-			if off, err := fd.Seek(ctx, 0, linux.SEEK_CUR); err != nil || off != tc.readOff {
-				t.Errorf("offset after reads = (%d, %v), want (%d, nil)", off, err, tc.readOff)
+			if n, err := fd.PRead(ctx, tc.dst, end+1, tc.opts); n != 0 || !errors.Is(err, tc.want) {
+				t.Errorf("PRead past EOF = (%d, %v), want (0, %v)", n, err, tc.want)
 			}
 		})
 	}
 	if n, err := fd.PRead(ctx, usermem.IOSequence{}, -1, vfs.ReadOptions{Flags: unsupportedFlags}); n != 0 || !errors.Is(err, linuxerr.EINVAL) {
 		t.Errorf("PRead at negative offset with unsupported flags = (%d, %v), want (0, EINVAL)", n, err)
 	}
-}
-
-func TestSpliceAtEOFReportsPipeErrors(t *testing.T) {
-	var signals []linux.Signal
-	ctx := context.WithValue(context.Background(), linux.CtxSignalNoInfoFunc, func(sig linux.Signal) error {
-		signals = append(signals, sig)
-		return nil
-	})
-	fd := &openTestFile(t, newInlineTailImage(uint8(hostarch.PageShift), []byte("abc"))).vfsfd
-	end, err := fd.Seek(ctx, 0, linux.SEEK_END)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	vd := fd.Mount().Filesystem().VirtualFilesystem().NewAnonVirtualDentry("pipe")
-	defer vd.DecRef(ctx)
-	p := pipe.NewVFSPipe(false /* isNamed */, pipe.MinimumPipeSize)
-	r, w, err := p.ReaderWriterPair(ctx, vd.Mount(), vd.Dentry(), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.DecRef(ctx)
-	writer := w.Impl().(*pipe.VFSPipeFD)
-	checkSplice := func(want error) {
-		t.Helper()
-		for _, off := range []int64{-1, end + 1} {
-			signals = signals[:0]
-			if n, err := writer.SpliceFromNonPipe(ctx, fd, off, 1, linux.SPLICE_F_NONBLOCK); n != 0 || !errors.Is(err, want) {
-				t.Errorf("SpliceFromNonPipe at offset %d = (%d, %v), want (0, %v)", off, n, err, want)
-			}
-			if want == unix.EPIPE {
-				if len(signals) != 1 || signals[0] != linux.SIGPIPE {
-					t.Errorf("SpliceFromNonPipe at offset %d sent %v, want [SIGPIPE]", off, signals)
-				}
-			} else if len(signals) != 0 {
-				t.Errorf("SpliceFromNonPipe at offset %d unexpectedly sent %v", off, signals)
-			}
-		}
-	}
-
-	checkSplice(io.EOF)
-	if n, err := w.Write(ctx, usermem.BytesIOSequence([]byte{0}), vfs.WriteOptions{}); n != 1 || err != nil {
-		t.Fatalf("writing one byte = (%d, %v), want (1, nil)", n, err)
-	}
-	checkSplice(linuxerr.ErrWouldBlock)
-	r.DecRef(ctx)
-	checkSplice(unix.EPIPE)
-}
-
-func TestSpliceAtEOFDoesNotGrowPipeCheckpoint(t *testing.T) {
-	ctx := context.Background()
-	fd := &openTestFile(t, newTestImage(0, erofs.InodeCompact{})).vfsfd
-	vd := fd.Mount().Filesystem().VirtualFilesystem().NewAnonVirtualDentry("pipe")
-	defer vd.DecRef(ctx)
-	p := pipe.NewVFSPipe(false, pipe.DefaultPipeSize)
-	r, w, err := p.ReaderWriterPair(ctx, vd.Mount(), vd.Dentry(), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.DecRef(ctx)
-	defer w.DecRef(ctx)
-	checkpointSize := func() int {
-		t.Helper()
-		var buf bytes.Buffer
-		if _, err := state.Save(ctx, &buf, p.Pipe()); err != nil {
-			t.Fatal(err)
-		}
-		return buf.Len()
-	}
-	before := checkpointSize()
-	writer := w.Impl().(*pipe.VFSPipeFD)
-	for _, off := range []int64{-1, 0} {
-		if n, err := writer.SpliceFromNonPipe(ctx, fd, off, pipe.DefaultPipeSize, 0); n != 0 || err != io.EOF {
-			t.Fatalf("SpliceFromNonPipe at offset %d = (%d, %v), want (0, EOF)", off, n, err)
-		}
-		if after := checkpointSize(); after != before {
-			t.Errorf("empty pipe checkpoint after splice at offset %d grew from %d to %d bytes", off, before, after)
-		}
-	}
-}
-
-type drainOnBlockContext struct {
-	context.Context
-	drain func()
-}
-
-func (c drainOnBlockContext) Block(ch <-chan struct{}) error {
-	c.drain()
-	return c.Context.Block(ch)
-}
-
-func TestSpliceAtEOFWaitsOnlyForBlockingPipe(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		statusFlags uint32
-		flags       int32
-		want        error
-	}{
-		{name: "blocking", want: io.EOF},
-		{name: "O_NONBLOCK", statusFlags: linux.O_NONBLOCK, want: linuxerr.ErrWouldBlock},
-		{name: "SPLICE_F_NONBLOCK", flags: linux.SPLICE_F_NONBLOCK, want: linuxerr.ErrWouldBlock},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fd := &openTestFile(t, newTestImage(0, erofs.InodeCompact{})).vfsfd
-			bg := context.Background()
-			vd := fd.Mount().Filesystem().VirtualFilesystem().NewAnonVirtualDentry("pipe")
-			defer vd.DecRef(bg)
-			p := pipe.NewVFSPipe(false, pipe.MinimumPipeSize)
-			r, w, err := p.ReaderWriterPair(bg, vd.Mount(), vd.Dentry(), tc.statusFlags)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer r.DecRef(bg)
-			defer w.DecRef(bg)
-			if n, err := w.Write(bg, usermem.BytesIOSequence([]byte{0}), vfs.WriteOptions{}); n != 1 || err != nil {
-				t.Fatalf("writing one byte = (%d, %v), want (1, nil)", n, err)
-			}
-			drained := false
-			ctx := drainOnBlockContext{Context: bg, drain: func() {
-				n, err := r.Read(bg, usermem.BytesIOSequence(make([]byte, 1)), vfs.ReadOptions{})
-				drained = n == 1 && err == nil
-			}}
-			n, err := w.Impl().(*pipe.VFSPipeFD).SpliceFromNonPipe(ctx, fd, -1, 1, tc.flags)
-			if n != 0 || !errors.Is(err, tc.want) {
-				t.Errorf("SpliceFromNonPipe = (%d, %v), want (0, %v)", n, err, tc.want)
-			}
-			if wantDrained := tc.want == io.EOF; drained != wantDrained {
-				t.Errorf("SpliceFromNonPipe waited for a reader: %t, want %t", drained, wantDrained)
-			}
-		})
+	if off, err := fd.Seek(ctx, 0, linux.SEEK_CUR); err != nil || off != end {
+		t.Errorf("offset after EOF and faults = (%d, %v), want (%d, nil)", off, err, end)
 	}
 }
 

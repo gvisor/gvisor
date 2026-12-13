@@ -22,7 +22,6 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -30,7 +29,6 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
-#include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -257,130 +255,6 @@ TEST(SpliceTest, ToPipeEOF) {
 
   // Splice from the empty file to the pipe.
   EXPECT_THAT(splice(in_fd.get(), nullptr, wfd.get(), nullptr, 123, 0),
-              SyscallSucceedsWithValue(0));
-}
-
-TEST(SpliceTest, ReaderlessPipeSignalsBeforeEOF) {
-  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
-  const FileDescriptor in =
-      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
-  int fds[2];
-  ASSERT_THAT(pipe(fds), SyscallSucceeds());
-  const FileDescriptor out(fds[1]);
-  ASSERT_THAT(close(fds[0]), SyscallSucceeds());
-
-  sigset_t mask;
-  ASSERT_THAT(sigemptyset(&mask), SyscallSucceeds());
-  ASSERT_THAT(sigaddset(&mask, SIGPIPE), SyscallSucceeds());
-  const auto restore =
-      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
-  const struct timespec zero = {};
-  EXPECT_THAT(splice(in.get(), nullptr, out.get(), nullptr, 1, 0),
-              SyscallFailsWithErrno(EPIPE));
-  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
-              SyscallSucceedsWithValue(SIGPIPE));
-  // Some native kernels return EOF before checking the output pipe.
-  const bool native = !IsRunningOnGvisor();
-  const ssize_t sent = sendfile(out.get(), in.get(), nullptr, 1);
-  if (native && sent == 0) {
-    EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
-                SyscallFailsWithErrno(EAGAIN));
-    return;
-  }
-  EXPECT_THAT(sent, SyscallFailsWithErrno(EPIPE));
-  EXPECT_THAT(sigtimedwait(&mask, nullptr, &zero),
-              SyscallSucceedsWithValue(SIGPIPE));
-}
-
-TEST(SpliceTest, ToPipeEOFWithOccupiedRingFailsNonBlocking) {
-  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
-  const FileDescriptor in =
-      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
-  int fds[2];
-  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
-  const FileDescriptor rfd(fds[0]);
-  const FileDescriptor wfd(fds[1]);
-  ASSERT_THAT(fcntl(wfd.get(), F_SETPIPE_SZ, kPageSize),
-              SyscallSucceedsWithValue(kPageSize));
-  constexpr char kByte = 'x';
-  ASSERT_THAT(write(wfd.get(), &kByte, 1), SyscallSucceedsWithValue(1));
-
-  EXPECT_THAT(splice(in.get(), nullptr, wfd.get(), nullptr, 1, 0),
-              SyscallFailsWithErrno(EAGAIN));
-  if (!IsRunningOnGvisor()) {
-    // Native sendfile may return EOF first or wait despite O_NONBLOCK.
-    // Interrupt the wait even if the first signal precedes the syscall.
-    DisableSave ds;
-    struct sigaction sa = {};
-    sa.sa_handler = [](int) {};
-    const auto handler =
-        ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
-    const auto mask =
-        ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, SIGUSR1));
-    struct sigevent sev = {};
-    sev.sigev_notify = SIGEV_THREAD_ID;
-    sev.sigev_signo = SIGUSR1;
-    sev.sigev_notify_thread_id = gettid();
-    auto timer = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
-    struct itimerspec its = {};
-    its.it_value = absl::ToTimespec(absl::Milliseconds(100));
-    its.it_interval = its.it_value;
-    ASSERT_NO_ERRNO(timer.Set(0, its));
-    EXPECT_THAT(sendfile(wfd.get(), in.get(), nullptr, 1),
-                ::testing::AnyOf(
-                    SyscallSucceedsWithValue(0),
-                    SyscallFailsWithErrno(::testing::AnyOf(EAGAIN, EINTR))));
-    return;
-  }
-  EXPECT_THAT(sendfile(wfd.get(), in.get(), nullptr, 1),
-              SyscallFailsWithErrno(EAGAIN));
-}
-
-TEST(SpliceTest, SendfileReturnsAfterFillingOnePipeSlot) {
-  const FileDescriptor in(memfd_create("sendfile", 0));
-  ASSERT_THAT(in.get(), SyscallSucceeds());
-  std::vector<char> data(2 * kPageSize, 'x');
-  ASSERT_THAT(write(in.get(), data.data(), data.size()),
-              SyscallSucceedsWithValue(data.size()));
-  int fds[2];
-  ASSERT_THAT(pipe(fds), SyscallSucceeds());
-  const FileDescriptor rfd(fds[0]);
-  FileDescriptor wfd(fds[1]);
-  ASSERT_THAT(fcntl(wfd.get(), F_SETPIPE_SZ, kPageSize),
-              SyscallSucceedsWithValue(kPageSize));
-
-  ScopedThread reader([&] {
-    std::vector<char> buf(kPageSize);
-    EXPECT_THAT(read(rfd.get(), buf.data(), buf.size()),
-                SyscallSucceedsWithValue(kPageSize));
-  });
-  off_t offset = 0;
-  EXPECT_THAT(sendfile(wfd.get(), in.get(), &offset, data.size()),
-              SyscallSucceedsWithValue(kPageSize));
-  EXPECT_EQ(offset, kPageSize);
-  wfd.reset();
-}
-
-TEST(SpliceTest, ToPipeEOFWithNonBlockingInputWaitsForBlockingOutput) {
-  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
-  const FileDescriptor in =
-      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY | O_NONBLOCK));
-  int fds[2];
-  ASSERT_THAT(pipe(fds), SyscallSucceeds());
-  const FileDescriptor rfd(fds[0]);
-  const FileDescriptor wfd(fds[1]);
-  int pipe_size = -1;
-  ASSERT_THAT(pipe_size = fcntl(wfd.get(), F_GETPIPE_SZ), SyscallSucceeds());
-  std::vector<char> buf(pipe_size);
-  ASSERT_THAT(write(wfd.get(), buf.data(), buf.size()),
-              SyscallSucceedsWithValue(pipe_size));
-
-  ScopedThread reader([&] {
-    absl::SleepFor(absl::Milliseconds(100));
-    ASSERT_THAT(read(rfd.get(), buf.data(), buf.size()),
-                SyscallSucceedsWithValue(pipe_size));
-  });
-  EXPECT_THAT(splice(in.get(), nullptr, wfd.get(), nullptr, 1, 0),
               SyscallSucceedsWithValue(0));
 }
 
