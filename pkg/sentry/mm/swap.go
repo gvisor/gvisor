@@ -62,8 +62,9 @@ func (mm *MemoryManager) protectSwapFaultsLocked(pages map[hostarch.Addr]struct{
 
 // SwapOut reclaims up to target bytes of private anonymous memory charged to
 // id. The caller must hold a user reference. The scan releases its locks
-// every 256 steps, including steps that find no candidate, so that page
-// faults and sentry I/O are excluded only briefly.
+// every 256 steps, including steps that find no candidate. Each step
+// examines at most one accounting and one reference-count segment, even
+// when a single PMA spans many of each.
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
@@ -121,11 +122,10 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 		}
 		fr := pseg.fileRangeOf(hostarch.AddrRange{Start: addr, End: end})
 		off, ok := mm.mf.NextSwapCandidate(fr, id, selection)
+		addr += hostarch.Addr(off - fr.Start)
 		if !ok {
-			addr = end
 			continue
 		}
-		addr += hostarch.Addr(off - fr.Start)
 		ar := hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(hostarch.PageSize)}
 		addr = ar.End
 		if _, ok := protected[ar.End]; ok {

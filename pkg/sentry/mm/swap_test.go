@@ -323,6 +323,52 @@ func TestSwapSkipsPinnedAndSharedPages(t *testing.T) {
 	checkSwapData(t, ctx, child, addr, data)
 }
 
+func TestSwapContinuesThroughFragmentedReferences(t *testing.T) {
+	const pages = 257
+	ctx := contexttest.Context(t)
+	mm, addr, data := swapTestMapping(t, ctx, pages)
+	first, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.DecUsers(ctx)
+	second, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.DecUsers(ctx)
+	for i := 0; i < pages; i += 2 {
+		if err := first.MUnmap(ctx, addr+hostarch.Addr(i)*pageSizeAddr, pageSize); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The parent's PMA spans pages with alternating reference counts of 2
+	// and 3. One lookup must stop at the first reference-count boundary.
+	mm.activeMu.RLock()
+	fr := mm.pmas.FindSegment(addr).fileRange()
+	off, ok := mm.mf.NextSwapCandidate(fr, 0, pgalloc.SwapAny)
+	mm.activeMu.RUnlock()
+	if ok || off != fr.Start+pageSize {
+		t.Fatalf("shared pages: got (%d, %t), want (%d, false)", off, ok, fr.Start+pageSize)
+	}
+	if n, err := mm.SwapOut(0, pageSize); n != 0 || err != nil {
+		t.Fatalf("reclaimed shared pages: %d, %v", n, err)
+	}
+
+	last := addr + (pages-1)*pageSizeAddr
+	if err := second.MUnmap(ctx, last, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := mm.SwapOut(0, pageSize); n != pageSize || err != nil {
+		t.Fatalf("reclaim past shared pages = %d, %v, want the last page", n, err)
+	}
+	checkSwapData(t, ctx, mm, last, data[(pages-1)*pageSizeInt:])
+	if n := mm.SwappedBytes(); n != 0 {
+		t.Fatalf("%d bytes still swapped after reading the last page", n)
+	}
+}
+
 func TestSmapsSeparatesSwapAndResidentSharers(t *testing.T) {
 	ctx := contexttest.Context(t)
 	parent, addr, data := swapTestMapping(t, ctx, 1)

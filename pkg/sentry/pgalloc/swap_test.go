@@ -106,6 +106,40 @@ func TestSwapStoreRejectsCorruption(t *testing.T) {
 	}
 }
 
+func TestSwapCandidateStopsAtAccountingBoundaries(t *testing.T) {
+	f := newSaveTestMemoryFile(t, "", false)
+	page := uint64(hostarch.PageSize)
+	fr, err := f.Allocate(3*page, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.DecRef(fr)
+	for i := range 3 {
+		writeMappedPage(f, fr, i, 1)
+	}
+	if _, err := f.CgroupUsage(nil); err != nil {
+		t.Fatal(err)
+	}
+	middle := memmap.FileRange{Start: fr.Start + page, End: fr.Start + 2*page}
+	f.Decommit(middle)
+	shared := memmap.FileRange{Start: fr.Start, End: middle.End}
+	f.IncRef(shared, 0)
+	defer f.DecRef(shared)
+
+	// The shared reference spans two accounting segments.
+	if off, ok := f.NextSwapCandidate(fr, 0, SwapAny); ok || off != middle.Start {
+		t.Fatalf("shared page: got (%d, %t), want (%d, false)", off, ok, middle.Start)
+	}
+	fr.Start = middle.Start
+	if off, ok := f.NextSwapCandidate(fr, 0, SwapAny); ok || off != middle.End {
+		t.Fatalf("uncommitted page: got (%d, %t), want (%d, false)", off, ok, middle.End)
+	}
+	fr.Start = middle.End
+	if off, ok := f.NextSwapCandidate(fr, 0, SwapAny); !ok || off != fr.Start {
+		t.Fatalf("private page: got (%d, %t), want (%d, true)", off, ok, fr.Start)
+	}
+}
+
 func TestSwapCheckpointMixedPages(t *testing.T) {
 	f := newSaveTestMemoryFile(t, "", false)
 	page := uint64(hostarch.PageSize)

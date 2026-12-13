@@ -273,8 +273,13 @@ const (
 	SwapCacheOnly
 )
 
-// NextSwapCandidate returns the first committed anonymous page in fr charged
-// to id with one resident reference. The caller must hold a reference on fr.
+// NextSwapCandidate reports whether the first page of fr is committed
+// anonymous memory charged to id with one resident reference and eligible
+// under selection. On success it returns fr.Start, true. On a miss it returns
+// the first unchecked offset (or fr.End), false. Each call examines at most
+// one accounting segment and one reference-count segment.
+//
+// Preconditions: The caller must hold a reference on all pages in fr.
 func (f *MemoryFile) NextSwapCandidate(fr memmap.FileRange, id uint32, selection SwapSelection) (uint64, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -284,34 +289,30 @@ func (f *MemoryFile) NextSwapCandidate(fr memmap.FileRange, id uint32, selection
 
 // +checklocks:f.mu
 func (f *MemoryFile) nextSwapCandidateLocked(fr memmap.FileRange, id uint32, selection SwapSelection) (memAcctIterator, uint64) {
-	if f.opts.DiskBackedFile || f.isSaving || f.asyncPageLoad.Load() != nil {
-		return memAcctIterator{}, 0
+	if f.opts.DiskBackedFile || f.isSaving || f.asyncPageLoad.Load() != nil || fr.Length() == 0 {
+		return memAcctIterator{}, fr.End
 	}
-	for seg := f.memAcct.FindSegment(fr.Start); seg.Ok() && seg.Start() < fr.End; seg = seg.NextSegment() {
-		ma := seg.ValuePtr()
-		if !ma.knownCommitted || ma.memCgID != id || ma.kind != usage.Anonymous {
-			continue
-		}
-		wantRefs := uint64(1)
-		if ma.swap != nil {
-			wantRefs += ma.swap.refs
-		} else if selection == SwapCacheOnly {
-			continue
-		}
-		end := min(fr.End, seg.End())
-		for off := max(fr.Start, seg.Start()); off < end; {
-			unfree := &f.unfreeSmall
-			if f.chunksLoad()[off/chunkSize].huge {
-				unfree = &f.unfreeHuge
-			}
-			ufseg := unfree.FindSegment(off)
-			if ufseg.ValuePtr().refs == wantRefs {
-				return seg, off
-			}
-			off = ufseg.End()
-		}
+	seg := f.memAcct.FindSegment(fr.Start)
+	end := min(fr.End, seg.End())
+	ma := seg.ValuePtr()
+	if !ma.knownCommitted || ma.memCgID != id || ma.kind != usage.Anonymous {
+		return memAcctIterator{}, end
 	}
-	return memAcctIterator{}, 0
+	wantRefs := uint64(1)
+	if ma.swap != nil {
+		wantRefs += ma.swap.refs
+	} else if selection == SwapCacheOnly {
+		return memAcctIterator{}, end
+	}
+	unfree := &f.unfreeSmall
+	if f.chunksLoad()[fr.Start/chunkSize].huge {
+		unfree = &f.unfreeHuge
+	}
+	ufseg := unfree.FindSegment(fr.Start)
+	if ufseg.ValuePtr().refs != wantRefs {
+		return memAcctIterator{}, min(end, ufseg.End())
+	}
+	return seg, fr.Start
 }
 
 // SwapOut replaces one resident reference with a swap reference. The caller
