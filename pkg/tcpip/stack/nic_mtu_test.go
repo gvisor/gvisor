@@ -155,6 +155,37 @@ func testIPv6MTUChange(t *testing.T, s *stack.Stack) {
 	}
 }
 
+func TestIPv6PrivacyAddressStaysExpiredAfterMTURestored(t *testing.T) {
+	s := newMTUTestStack(t, 1500, header.IPv4MinimumMTU)
+	ep, err := s.GetNetworkEndpoint(mtuTestNIC, ipv6.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep a reference across both MTU changes, as an existing route would.
+	addr := mtuTestIPv6.AddressWithPrefix
+	held, err := ep.(stack.AddressableEndpoint).AddAndAcquirePermanentAddress(addr, stack.AddressProperties{Temporary: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.DecRef()
+	if got := s.CheckLocalAddress(mtuTestNIC, ipv6.ProtocolNumber, addr.Addr()); got != mtuTestNIC {
+		t.Fatalf("CheckLocalAddress(%s) before MTU change = %d, want %d", addr, got, mtuTestNIC)
+	}
+
+	if _, err := s.SetNICMTU(mtuTestNIC, header.IPv6MinimumMTU-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetNICMTU(mtuTestNIC, header.IPv6MinimumMTU); err != nil {
+		t.Fatal(err)
+	}
+	if held.IsAssigned(false) {
+		t.Errorf("held address %s became usable again after MTU restoration", addr)
+	}
+	if got := s.CheckLocalAddress(mtuTestNIC, ipv6.ProtocolNumber, addr.Addr()); got != 0 {
+		t.Errorf("CheckLocalAddress(%s) after MTU restoration = %d, want 0", addr, got)
+	}
+}
+
 func TestNICCreatedBelow1280HasNoIPv6(t *testing.T) {
 	s := newMTUTestStack(t, 1000, header.IPv4MinimumMTU)
 	if err := s.EnableNIC(mtuTestNIC); err != nil {
