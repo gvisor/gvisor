@@ -59,8 +59,7 @@ import (
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/test/dockerutil"
 	"gvisor.dev/gvisor/pkg/test/testutil"
-	// Make sure that the kernel's state types are registered.
-	_ "gvisor.dev/gvisor/runsc/boot"
+	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/test/benchmarks/harness"
 )
 
@@ -728,6 +727,9 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 	w.n += int64(len(p))
 	return len(p), nil
 }
+
+// Make sure that the kernel's state types are registered.
+var _ = boot.VersionKey
 
 func TestMain(m *testing.M) {
 	harness.ParseFlags()

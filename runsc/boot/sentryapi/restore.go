@@ -24,15 +24,6 @@ import (
 )
 
 const (
-	// VersionKey is the checkpoint's runsc version metadata key.
-	VersionKey = "runsc_version"
-
-	// ContainerCountKey is the checkpoint's container count metadata key.
-	ContainerCountKey = "container_count"
-
-	// ContainerSpecsKey is the checkpoint's container specs metadata key.
-	ContainerSpecsKey = "container_specs"
-
 	// CPUFeaturesKey is the key used to save the sandbox's CPU features in the
 	// save metadata. The value is a comma-separated list of feature names, in
 	// the same format as the output of `runsc cpu-features`.

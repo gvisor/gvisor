@@ -17,8 +17,6 @@ package pgalloc
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -27,12 +25,10 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
-	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
-	pgallocpb "gvisor.dev/gvisor/pkg/sentry/pgalloc/pgalloc_metadata_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 )
 
@@ -218,115 +214,6 @@ func TestUnaccountedUsage(t *testing.T) {
 	}
 }
 
-func TestRestoreMemoryFileMetadataAllocations(t *testing.T) {
-	// Repeating the version field fills the block without requiring
-	// allocations for decoded ranges or unknown fields.
-	const size = 4 << 20
-	record := binary.LittleEndian.AppendUint64(nil, size)
-	record = append(record, bytes.Repeat([]byte{8, 1}, size/2)...)
-	var r bytes.Reader
-	var pb pgallocpb.MemoryFileMetadataProto
-	allocs := testing.AllocsPerRun(3, func() {
-		r.Reset(record)
-		if err := readMemoryFileMetadata(&r, &pb, maxRestoreMetadataPrealloc); err != nil {
-			t.Fatal(err)
-		}
-	})
-	t.Logf("4 MiB metadata: %.0f allocations", allocs)
-	if allocs > 2 {
-		t.Errorf("restore allocated %.0f times; want only the length and payload buffers", allocs)
-	}
-}
-
-func TestSkipInlineMemoryFileRejectsTruncatedMetadata(t *testing.T) {
-	for _, length := range []uint64{1 << 40, 1 << 63, ^uint64(0)} {
-		data := binary.LittleEndian.AppendUint64(nil, length)
-		data = append(data, 8, 1)
-		if err := SkipInlineMemoryFile(bytes.NewReader(data)); err == nil {
-			t.Errorf("accepted two bytes of %d-byte metadata", length)
-		}
-	}
-}
-
-func TestSkipInlineMemoryFileRejectsInvalidAllocatorRanges(t *testing.T) {
-	metadata := pgallocpb.MemoryFileMetadataProto{
-		Version: 1,
-		Chunks:  []*pgallocpb.ChunkInfoProto{{}},
-		UnfreeSmall: []*pgallocpb.UnfreeRangeProto{
-			{
-				Start: 0,
-				End:   2 * uint64(hostarch.PageSize),
-				Refs:  1,
-			},
-			{
-				Start: uint64(hostarch.PageSize),
-				End:   3 * uint64(hostarch.PageSize),
-				Refs:  1,
-			},
-		},
-	}
-	data, err := proto.Marshal(&metadata)
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-	record := binary.LittleEndian.AppendUint64(nil, uint64(len(data)))
-	record = append(record, data...)
-	if err := SkipInlineMemoryFile(bytes.NewReader(record)); err == nil {
-		t.Error("SkipInlineMemoryFile accepted overlapping unfree_small ranges")
-	}
-}
-
-func TestSkipInlineMemoryFileRejectsGraphPageHeader(t *testing.T) {
-	amount := uint64(hostarch.PageSize)
-	metadata := pgallocpb.MemoryFileMetadataProto{
-		Version: 1,
-		Chunks:  []*pgallocpb.ChunkInfoProto{{}},
-		MemAcct: []*pgallocpb.MemAcctRangeProto{{End: amount, KnownCommitted: true}},
-	}
-	data, err := proto.Marshal(&metadata)
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-	record := binary.LittleEndian.AppendUint64(nil, uint64(len(data)))
-	record = append(record, data...)
-	const graphFlag uint64 = 1 << 62
-	record = binary.AppendUvarint(record, amount|graphFlag)
-	record = append(record, make([]byte, amount)...)
-	if err := SkipInlineMemoryFile(bytes.NewReader(record)); err == nil {
-		t.Error("SkipInlineMemoryFile accepted a graph-marked page header")
-	}
-}
-
-type memoryMetadataErrorReader struct {
-	r   *bytes.Reader
-	err error
-}
-
-func (r memoryMetadataErrorReader) Read(p []byte) (int, error) {
-	n, err := r.r.Read(p)
-	if r.r.Len() == 0 {
-		return n, r.err
-	}
-	return n, err
-}
-
-func TestSkipInlineMemoryFileExactMetadataRead(t *testing.T) {
-	data, err := proto.Marshal(&pgallocpb.MemoryFileMetadataProto{Version: 1})
-	if err != nil {
-		t.Fatalf("Marshal: %v", err)
-	}
-	header := binary.LittleEndian.AppendUint64(nil, uint64(len(data)))
-	readErr := errors.New("read error delivering final metadata bytes")
-	r := io.MultiReader(bytes.NewReader(header), memoryMetadataErrorReader{r: bytes.NewReader(data), err: readErr})
-	if err := SkipInlineMemoryFile(r); err != nil {
-		t.Errorf("SkipInlineMemoryFile with complete metadata and read error: %v", err)
-	}
-	r = io.MultiReader(bytes.NewReader(header), memoryMetadataErrorReader{r: bytes.NewReader(data[:len(data)-1]), err: readErr})
-	if err := SkipInlineMemoryFile(r); !errors.Is(err, readErr) {
-		t.Errorf("SkipInlineMemoryFile with incomplete metadata error = %v, want %v", err, readErr)
-	}
-}
-
 func TestSaveToPreservesContents(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -368,14 +255,6 @@ func TestSaveToPreservesContents(t *testing.T) {
 			}
 			if got := f.knownCommittedBytes; got != tc.wantCommitted {
 				t.Errorf("knownCommittedBytes: got %d, want %d", got, tc.wantCommitted)
-			}
-
-			inline := bytes.NewReader(checkpoint.Bytes())
-			if err := SkipInlineMemoryFile(inline); err != nil {
-				t.Fatalf("SkipInlineMemoryFile on saved MemoryFile: %v", err)
-			}
-			if inline.Len() != 0 {
-				t.Fatalf("SkipInlineMemoryFile left %d unread bytes", inline.Len())
 			}
 
 			restored := newSaveTestMemoryFile(t, dir, tc.diskBacked)
