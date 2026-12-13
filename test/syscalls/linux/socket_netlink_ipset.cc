@@ -89,7 +89,8 @@ TEST(IPSetNetlinkTest, QueryReplyPrecedesSeparateCappedAck) {
 
 TEST(IPSetNetlinkTest, PermissionDeniedIsQueuedWithoutAckFlag) {
   AutoCapability drop(CAP_NET_ADMIN, false);
-  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_NETFILTER));
   auto request =
       IPSetRequest(IPSET_CMD_PROTOCOL, 1, 0,
                    NlNestedAttr().U8Attr(IPSET_ATTR_PROTOCOL, IPSET_PROTOCOL));
