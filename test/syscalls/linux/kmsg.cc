@@ -136,6 +136,30 @@ TEST_F(KmsgTest, RejectsInvalidSeeksAndSmallReadBuffer) {
   EXPECT_THAT(read(reader_.get(), &byte, 1), SyscallFailsWithErrno(EAGAIN));
 }
 
+TEST_F(KmsgTest, SpliceChecksPipeBeforeConsumingRecord) {
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  FileDescriptor r(fds[0]);
+  const FileDescriptor w(fds[1]);
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  constexpr char marker[] = "gvisor-kmsg-pipe\n";
+  ASSERT_THAT(write(writer_.get(), marker, sizeof(marker) - 1),
+              SyscallSucceedsWithValue(sizeof(marker) - 1));
+  const int size = fcntl(w.get(), F_GETPIPE_SZ);
+  ASSERT_GT(size, 0);
+  std::string data(size, 'x');
+  ASSERT_THAT(write(w.get(), data.data(), data.size()),
+              SyscallSucceedsWithValue(size));
+  EXPECT_THAT(splice(reader_.get(), nullptr, w.get(), nullptr, 4096, 0),
+              SyscallFailsWithErrno(EAGAIN));
+  ASSERT_THAT(read(r.get(), data.data(), data.size()),
+              SyscallSucceedsWithValue(size));
+  r.reset();
+  EXPECT_THAT(splice(reader_.get(), nullptr, w.get(), nullptr, 4096, 0),
+              SyscallFailsWithErrno(EPIPE));
+  ASSERT_NO_ERRNO(ReadMarker(reader_.get(), marker));
+}
+
 TEST_F(KmsgTest, SpliceAndSendfileLeaveLogCursorsAndSourcesIntact) {
   int fds[2];
   ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
@@ -170,7 +194,16 @@ TEST_F(KmsgTest, SpliceAndSendfileLeaveLogCursorsAndSourcesIntact) {
   EXPECT_THAT(read(r.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(2));
   const FileDescriptor file(syscall(SYS_memfd_create, "kmsg", 0));
   ASSERT_THAT(file.get(), SyscallSucceeds());
-  ASSERT_THAT(pwrite(file.get(), "y\n", 2, 0), SyscallSucceedsWithValue(2));
+  ASSERT_THAT(write(file.get(), "y\n", 2), SyscallSucceedsWithValue(2));
+  EXPECT_THAT(sendfile(writer_.get(), file.get(), nullptr, 1),
+              SyscallSucceedsWithValue(0));
+  ASSERT_THAT(lseek(file.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(sendfile(writer_.get(), file.get(), nullptr, 0),
+              SyscallSucceedsWithValue(0));
+  off_t offset = 2;
+  EXPECT_THAT(sendfile(writer_.get(), file.get(), &offset, 1),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(offset, 2);
   EXPECT_THAT(sendfile(writer_.get(), file.get(), nullptr, 2),
               SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(lseek(file.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));

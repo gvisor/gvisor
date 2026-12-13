@@ -70,9 +70,6 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	if !inFile.IsReadable() || !outFile.IsWritable() {
 		return 0, nil, linuxerr.EBADF
 	}
-	if inFile.Options().DenySpliceOut || outFile.Options().DenySpliceIn {
-		return 0, nil, linuxerr.EINVAL
-	}
 
 	// The operation is non-blocking if anything is non-blocking.
 	//
@@ -120,6 +117,10 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		}
 	}
 
+	if outFile.Options().DenySpliceIn {
+		return 0, nil, linuxerr.EINVAL
+	}
+
 	// Move data.
 	var (
 		n   int64
@@ -145,6 +146,10 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 				outOffset += n
 			}
 		case outIsPipe:
+			if inFile.Options().DenySpliceOut {
+				err = dw.rejectSpliceSource(t, outPipeFD, flags)
+				break
+			}
 			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, inOffset, count)
 			if inOffset != -1 {
 				inOffset += n
@@ -298,9 +303,6 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	if !outFile.IsWritable() {
 		return 0, nil, linuxerr.EBADF
 	}
-	if inFile.Options().DenySpliceOut || outFile.Options().DenySpliceIn {
-		return 0, nil, linuxerr.EINVAL
-	}
 
 	// Verify that the outFile Append flag is not set.
 	if outFile.StatusFlags()&linux.O_APPEND != 0 {
@@ -363,7 +365,9 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	// block device. We only need to check if writing to the output file
 	// can block.
 	nonBlock := outFile.StatusFlags()&linux.O_NONBLOCK != 0
-	if outIsPipe {
+	if inFile.Options().DenySpliceOut {
+		err = dw.rejectSpliceSource(t, outPipeFD, 0)
+	} else if outIsPipe {
 		for {
 			var n int64
 			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count-total)
@@ -384,6 +388,20 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 			if err != nil {
 				break
 			}
+		}
+	} else if outFile.Options().DenySpliceIn {
+		// Check for EOF without advancing the shared file offset.
+		if offset == -1 {
+			offset, err = inFile.Seek(t, 0, linux.SEEK_CUR)
+			if err != nil {
+				return 0, nil, err
+			}
+		}
+		var buf [1]byte
+		var n int64
+		n, err = inFile.PRead(t, usermem.BytesIOSequence(buf[:]), offset, vfs.ReadOptions{})
+		if n != 0 {
+			err = linuxerr.EINVAL
 		}
 	} else {
 		// Read inFile to buffer, then write the contents to outFile.
@@ -720,6 +738,29 @@ type dualWaiter struct {
 	inCh  chan struct{}
 	outW  waiter.Entry
 	outCh chan struct{}
+}
+
+// An output pipe must have space before splice checks the source operation.
+func (dw *dualWaiter) rejectSpliceSource(t *kernel.Task, out *pipe.VFSPipeFD, flags int32) error {
+	if out == nil {
+		return linuxerr.EINVAL
+	}
+	for {
+		ready := out.Readiness(eventMaskWrite)
+		if ready&waiter.EventErr != 0 {
+			t.SendSignal(kernel.SignalInfoNoInfo(linux.SIGPIPE, t, t))
+			return linuxerr.EPIPE
+		}
+		if ready&waiter.WritableEvents != 0 {
+			return linuxerr.EINVAL
+		}
+		if flags&linux.SPLICE_F_NONBLOCK != 0 || dw.outFile.StatusFlags()&linux.O_NONBLOCK != 0 {
+			return linuxerr.ErrWouldBlock
+		}
+		if err := dw.waitForOut(t); err != nil {
+			return err
+		}
+	}
 }
 
 // waitForBoth waits for both dw.inFile and dw.outFile to be ready.
