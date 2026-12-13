@@ -498,6 +498,8 @@ func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
 		ctSegment{flags: header.TCPFlagFin | header.TCPFlagAck, seq: 5001, ack: 1001},
 		ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, seq: 5002, ack: 1001})
 	closedHistory := append(append([]ctSegment{}, ctHandshake...), ctClose...)
+	resetThenReplySYN := append(append([]ctSegment{}, resetHistory...),
+		ctSegment{flags: header.TCPFlagSyn, seq: 5001})
 	tests := []struct {
 		name     string
 		segments []ctSegment
@@ -508,6 +510,7 @@ func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
 	}{
 		{"after the graceful close", closedHistory, tcpconntrack.ResultClosedByOriginator, syn, true},
 		{"after a reset from the client", resetHistory, tcpconntrack.ResultReset, syn, true},
+		{"after a client reset and a reply SYN", resetThenReplySYN, tcpconntrack.ResultReset, syn, true},
 		{"after a reset from the responder", resetReplyHistory, tcpconntrack.ResultReset, syn, false},
 		{"after a reset from the responder and a late ACK", resetReplyAckHistory, tcpconntrack.ResultReset, syn, false},
 		{"after a FIN and a reset from the responder", finResetReplyHistory, tcpconntrack.ResultReset, syn, true},
