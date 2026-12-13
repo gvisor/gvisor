@@ -65,10 +65,11 @@ func (f *MemoryFile) SetSwapAccount(id uint32, account SwapAccount) {
 		f.swap.accounts = make(map[uint32]SwapAccount)
 	}
 	f.swap.accounts[id] = account
+	f.swap.hasAccounts.Store(true)
 }
 
 func (f *MemoryFile) SwapDelay(ctx context.Context, id uint32) time.Duration {
-	if id == 0 && !f.swap.active.Load() {
+	if !f.swap.hasAccounts.Load() || (id == 0 && !f.swap.active.Load()) {
 		return 0
 	}
 	f.mu.Lock()
@@ -83,14 +84,15 @@ func (f *MemoryFile) SwapDelay(ctx context.Context, id uint32) time.Duration {
 // swapStore belongs to one MemoryFile. Its mutex also serializes reuse of the
 // codec workspace. Slots live with the corresponding memory accounting entries.
 type swapStore struct {
-	accounts map[uint32]SwapAccount
-	active   atomicbitops.Bool
-	bytes    int
-	pages    int
-	out      bytes.Buffer
-	in       bytes.Reader
-	enc      *zlib.Writer
-	dec      io.ReadCloser
+	accounts    map[uint32]SwapAccount
+	hasAccounts atomicbitops.Bool
+	active      atomicbitops.Bool
+	bytes       int
+	pages       int
+	out         bytes.Buffer
+	in          bytes.Reader
+	enc         *zlib.Writer
+	dec         io.ReadCloser
 }
 
 // Each slot has its own identity so that equal adjacent pages remain distinct.

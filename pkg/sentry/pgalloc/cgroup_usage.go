@@ -78,6 +78,7 @@ func (f *MemoryFile) ReparentCgroupCharges(retired, ancestor uint32) {
 	// The ancestor already includes every swapped page in this subtree.
 	// Future page-ins and frees now uncharge it via the new owner ID.
 	delete(f.swap.accounts, retired)
+	f.swap.hasAccounts.Store(len(f.swap.accounts) != 0)
 	for s := f.memAcct.FirstSegment(); s.Ok(); s = s.NextSegment() {
 		ma := s.ValuePtr()
 		if ma.memCgID != retired {
