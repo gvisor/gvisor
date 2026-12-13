@@ -612,6 +612,73 @@ TEST(FuseTest, FlushUnsupported) {
   EXPECT_EQ(flush_requests.load(), 1);
 }
 
+TEST(FuseTest, SpliceWithDirectIOPreservesPageOffset) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithSaveRestore());
+
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+  auto mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mount_opts =
+      absl::StrFormat("fd=%d,user_id=0,group_id=0,rootmode=40000", fd.get());
+  auto mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("fuse", mount_point.path(), "fuse", MS_NODEV | MS_NOSUID,
+            mount_opts, 0 /* umountflags */));
+  ASSERT_NO_FATAL_FAILURE(FuseInit(fd.get()));
+  const FileDescriptor stop_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_CLOEXEC));
+
+  const std::string data(kPageSize + 1, 'x');
+  const fuse_attr attr = {
+      .ino = 2, .size = data.size(), .mode = S_IFREG | 0644, .nlink = 1};
+  ScopedThread fuse_server([&, server_fd = fd.release()] {
+    RunFuseServer(
+        server_fd, stop_fd.get(), [&](int fd, const fuse_in_header& in) {
+          if (in.opcode == FUSE_LOOKUP) {
+            fuse_entry_out out = {.nodeid = 2, .generation = 1, .attr = attr};
+            FuseRespond(fd, in.unique, &out, sizeof(out));
+          } else if (in.opcode == FUSE_GETATTR) {
+            fuse_attr_out out = {.attr = attr};
+            if (in.nodeid == 1) {
+              out.attr = {.ino = 1, .mode = S_IFDIR | 0755, .nlink = 1};
+            }
+            FuseRespond(fd, in.unique, &out, sizeof(out));
+          } else if (in.opcode == FUSE_OPEN) {
+            fuse_open_out out = {.fh = 1, .open_flags = FOPEN_DIRECT_IO};
+            FuseRespond(fd, in.unique, &out, sizeof(out));
+          } else if (in.opcode == FUSE_READ) {
+            const auto& req = *reinterpret_cast<const fuse_read_in*>(&in + 1);
+            const size_t off = std::min<uint64_t>(req.offset, data.size());
+            const size_t len = std::min<size_t>(req.size, data.size() - off);
+            FuseRespond(fd, in.unique, data.data() + off, len);
+          } else if (in.opcode == FUSE_FLUSH || in.opcode == FUSE_RELEASE) {
+            FuseRespond(fd, in.unique);
+          } else {
+            FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+          }
+          return in.opcode != FUSE_RELEASE;
+        });
+  });
+  Cleanup stop_server([&] {
+    const uint64_t stop = 1;
+    EXPECT_THAT(RetryEINTR(write)(stop_fd.get(), &stop, sizeof(stop)),
+                SyscallSucceedsWithValue(sizeof(stop)));
+  });
+
+  const FileDescriptor in = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(JoinPath(mount_point.path(), "testfile"), O_RDONLY));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor reader(fds[0]);
+  const FileDescriptor writer(fds[1]);
+  ASSERT_THAT(fcntl(writer.get(), F_SETPIPE_SZ, kPageSize),
+              SyscallSucceedsWithValue(kPageSize));
+  loff_t offset = kPageSize - 1;
+  EXPECT_THAT(
+      splice(in.get(), &offset, writer.get(), nullptr, 2, SPLICE_F_NONBLOCK),
+      SyscallSucceedsWithValue(1));
+  EXPECT_EQ(offset, kPageSize);
+}
+
 // The parts of <linux/aio_abi.h> used below. The header isn't included since
 // it includes <linux/fs.h>, which conflicts with glibc's <sys/mount.h>.
 constexpr uint16_t kIocbCmdPread = 0;

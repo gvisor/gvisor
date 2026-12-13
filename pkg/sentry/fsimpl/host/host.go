@@ -758,13 +758,31 @@ func (i *inode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentr
 	return i.open(ctx, d, rp.Mount(), fileType, opts.Flags)
 }
 
+func (i *inode) spliceFromPageCache(flags uint32) bool {
+	if !vfs.MayReadFileWithOpenFlags(flags) || flags&unix.O_DIRECT != 0 {
+		return false
+	}
+	var statFS unix.Statfs_t
+	if err := unix.Fstatfs(i.hostFD, &statFS); err != nil {
+		// Don't fail an import if we can't identify the backing filesystem.
+		return false
+	}
+	// Procfs and kernfs generate data in fresh pipe pages even for S_IFREG.
+	switch statFS.Type {
+	case linux.PROC_SUPER_MAGIC, linux.SYSFS_MAGIC, linux.CGROUP_SUPER_MAGIC, linux.CGROUP2_SUPER_MAGIC:
+		return false
+	default:
+		return true
+	}
+}
+
 // Supported flags for Open.
 //
 // TODO(gvisor.dev/issue/2601): Support O_NONBLOCK by adding RWF_NOWAIT to pread/pwrite calls.
 const supportedOpenFlags = unix.O_ACCMODE | unix.O_NONBLOCK | unix.O_DSYNC | unix.O_SYNC | unix.O_APPEND
 
-func (i *inode) open(ctx context.Context, d *kernfs.Dentry, mnt *vfs.Mount, fileType linux.FileMode, flags uint32) (*vfs.FileDescription, error) {
-	flags &= supportedOpenFlags
+func (i *inode) open(ctx context.Context, d *kernfs.Dentry, mnt *vfs.Mount, fileType linux.FileMode, openFlags uint32) (*vfs.FileDescription, error) {
+	flags := openFlags & supportedOpenFlags
 	switch fileType {
 	case unix.S_IFSOCK:
 		if i.tty != nil {
@@ -789,7 +807,7 @@ func (i *inode) open(ctx context.Context, d *kernfs.Dentry, mnt *vfs.Mount, file
 		vfsfd := &fd.vfsfd
 		if err := vfsfd.Init(fd, flags, auth.CredentialsFromContext(ctx), mnt, d.VFSDentry(), &vfs.FileDescriptionOptions{
 			SpecialFile:         linux.FileMode(fileType).IsSpecialFile(),
-			SpliceFromPageCache: fileType == unix.S_IFREG,
+			SpliceFromPageCache: fileType == unix.S_IFREG && i.spliceFromPageCache(openFlags),
 		}); err != nil {
 			return nil, err
 		}
