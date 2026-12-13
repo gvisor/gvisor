@@ -512,7 +512,7 @@ func (e *Endpoint) send(frame *buffer.Buffer, r Remote, sport uint16) {
 		return
 	}
 	stk := e.stack.Value()
-	if stk == nil {
+	if stk == nil || !stk.CheckNIC(e.cfg.ID) {
 		return
 	}
 	var local netip.Addr

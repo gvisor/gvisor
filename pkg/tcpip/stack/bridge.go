@@ -35,7 +35,7 @@ type bridgePort struct {
 func (p *bridgePort) beginWrite() bool {
 	p.bridge.mu.RLock()
 	defer p.bridge.mu.RUnlock()
-	return p.bridge.ports[p.nic.id] == p && p.nic.bridgeWrites.Enter()
+	return p.bridge.ports[p.nic.id] == p && p.nic.Enabled() && p.nic.bridgeWrites.Enter()
 }
 
 // BridgeFDBKey is the MAC address of a device which a bridge port is associated with.

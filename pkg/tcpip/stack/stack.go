@@ -2544,6 +2544,10 @@ func (s *Stack) WritePacketToRemoteWithMark(nicID tcpip.NICID, remote tcpip.Link
 	if !ok {
 		return &tcpip.ErrUnknownDevice{}
 	}
+	if !nic.Enabled() {
+		payload.Release()
+		return &tcpip.ErrNetworkDown{}
+	}
 	pkt := NewPacketBuffer(PacketBufferOptions{
 		ReserveHeaderBytes: int(nic.MaxHeaderLength()),
 		Payload:            payload,
@@ -2568,6 +2572,10 @@ func (s *Stack) WriteRawPacketWithMark(nicID tcpip.NICID, proto tcpip.NetworkPro
 	s.mu.RUnlock()
 	if !ok {
 		return &tcpip.ErrUnknownNICID{}
+	}
+	if !nic.Enabled() {
+		payload.Release()
+		return &tcpip.ErrNetworkDown{}
 	}
 
 	pkt := NewPacketBuffer(PacketBufferOptions{

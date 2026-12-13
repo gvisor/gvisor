@@ -248,7 +248,10 @@ func TestTransmitsOfManyGoroutinesAreNotNested(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ep.Close()
+	if err := s.CreateNIC(overlayNIC, ep); err != nil {
+		ep.Close()
+		t.Fatal(err)
+	}
 	gate := &transmitGate{arrived: make(chan struct{}, senders), release: make(chan struct{})}
 	ch.AddNotify(gate)
 	var wg sync.WaitGroup
@@ -679,7 +682,7 @@ func TestDisabledVXLANPortDoesNotLearnOrForward(t *testing.T) {
 	check("\x02\x00\x00\x00\x00\x13", 0)
 }
 
-func newTransmitTunnel(t *testing.T, cfg Config) (*stack.Stack, *channel.Endpoint) {
+func newTransmitTunnel(t *testing.T, cfg Config) (*stack.Stack, *channel.Endpoint, *Endpoint) {
 	t.Helper()
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
@@ -703,7 +706,45 @@ func newTransmitTunnel(t *testing.T, cfg Config) (*stack.Stack, *channel.Endpoin
 		ep.Close()
 		t.Fatal(err)
 	}
-	return s, out
+	return s, out, ep
+}
+
+func TestDisabledVXLANTransmit(t *testing.T) {
+	s, out, ep := newTransmitTunnel(t, Config{})
+	frame := make([]byte, 60)
+	header.Ethernet(frame).Encode(&header.EthernetFields{
+		SrcAddr: ep.LinkAddress(),
+		DstAddr: header.EthernetBroadcastAddress,
+		Type:    ipv4.ProtocolNumber,
+	})
+	if err := s.DisableNIC(overlayNIC); err != nil {
+		t.Fatal(err)
+	}
+	err := s.WriteRawPacket(overlayNIC, ipv4.ProtocolNumber, buffer.MakeWithData(frame))
+	if _, ok := err.(*tcpip.ErrNetworkDown); !ok {
+		t.Errorf("disabled raw write: got %v, want ErrNetworkDown", err)
+	}
+	err = s.WritePacketToRemote(overlayNIC, header.EthernetBroadcastAddress, ipv4.ProtocolNumber, buffer.Buffer{})
+	if _, ok := err.(*tcpip.ErrNetworkDown); !ok {
+		t.Errorf("disabled cooked write: got %v, want ErrNetworkDown", err)
+	}
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
+	defer pkt.DecRef()
+	var pkts stack.PacketBufferList
+	pkts.PushBack(pkt)
+	ep.WritePackets(pkts)
+	if got := out.Drain(); got != 0 {
+		t.Errorf("disabled VXLAN emitted %d outer packets", got)
+	}
+	if err := s.EnableNIC(overlayNIC); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteRawPacket(overlayNIC, ipv4.ProtocolNumber, buffer.MakeWithData(frame)); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.Drain(); got != 1 {
+		t.Errorf("re-enabled VXLAN emitted %d outer packets, want 1", got)
+	}
 }
 
 func TestOuterIPv4DFRespectsRouteMTU(t *testing.T) {
@@ -724,7 +765,7 @@ func TestOuterIPv4DFRespectsRouteMTU(t *testing.T) {
 		{"exceeds route", 1, 1200, 1151, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			s, out := newTransmitTunnel(t, Config{DF: test.df, MTU: 1500})
+			s, out, _ := newTransmitTunnel(t, Config{DF: test.df, MTU: 1500})
 			if test.routeMTU != 0 {
 				route := subnetRoute(ip4(10, 0, 0, 1), underlayNIC)
 				route.MTU = test.routeMTU
@@ -754,7 +795,7 @@ func TestRawAndBridgedFramesRespectMTU(t *testing.T) {
 		bridgeNIC  = 3
 		ingressNIC = 4
 	)
-	s, out := newTransmitTunnel(t, Config{MTU: mtu, DF: 1})
+	s, out, _ := newTransmitTunnel(t, Config{MTU: mtu, DF: 1})
 	in := channel.New(1, 1514, "\x02\x00\x00\x00\x00\x04")
 	if err := s.CreateNIC(ingressNIC, ethernet.New(in)); err != nil {
 		t.Fatal(err)
@@ -830,7 +871,10 @@ func outerPacket(t *testing.T, cfg Config) (header.UDP, []byte) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ep.Close()
+	if err := s.CreateNIC(overlayNIC, ep); err != nil {
+		ep.Close()
+		t.Fatal(err)
+	}
 	mac := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x0a")
 	if err := ep.FDBUpdate(mac, NUDPermanent, NTFSelf, Remote{IP: ip4(10, 0, 0, 2), Port: 4789, VNI: 7}, UpdateMode{Create: true}); err != nil {
 		t.Fatal(err)

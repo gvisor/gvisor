@@ -498,6 +498,36 @@ func (c *dispatchTestContext) injectFromPort1(src, dst tcpip.LinkAddress, proto 
 	c.ch1.InjectInbound(proto, pkt)
 }
 
+func TestBridgeSkipsDisabledDestination(t *testing.T) {
+	c := newDispatchTestContext(t, true)
+	check := func(want int) {
+		t.Helper()
+		for _, dst := range []tcpip.LinkAddress{dispatchUnknownAddr, dispatchRemoteAddr} {
+			c.injectFromPort1(dispatchSrcAddr, dst, header.IPv4ProtocolNumber, nil)
+			if got := c.ch2.Drain(); got != want {
+				t.Errorf("forward to %s: port 2 got %d frames, want %d", dst, got, want)
+			}
+		}
+		if err := c.s.WritePacketToRemote(dispatchBridgeID, dispatchRemoteAddr, header.IPv4ProtocolNumber, buffer.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.ch2.Drain(); got != want {
+			t.Errorf("local write: port 2 got %d frames, want %d", got, want)
+		}
+		if got := c.ch1.Drain(); got != 1 {
+			t.Errorf("local write: enabled port 1 got %d frames, want 1", got)
+		}
+	}
+	if err := c.s.DisableNIC(dispatchPort2ID); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	if err := c.s.EnableNIC(dispatchPort2ID); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+}
+
 type bridgeWriteGate struct {
 	entered chan struct{}
 	release chan struct{}
