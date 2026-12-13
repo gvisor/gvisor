@@ -993,8 +993,8 @@ TEST(SigactionTest, Arm64AbortsOutsideUserspaceReportLevelZeroTranslation) {
     TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
 
     void* addr = reinterpret_cast<void*>(0xffffffffffff0000ULL);
-    for (FaultAccess access : {FaultAccess::kRead, FaultAccess::kWrite,
-                               FaultAccess::kExecute}) {
+    for (FaultAccess access :
+         {FaultAccess::kRead, FaultAccess::kWrite, FaultAccess::kExecute}) {
       ResetFaultObservation();
       TriggerFault(addr, access);
       TEST_CHECK(fault_signo == SIGSEGV);
@@ -1004,8 +1004,8 @@ TEST(SigactionTest, Arm64AbortsOutsideUserspaceReportLevelZeroTranslation) {
                               ? kEsrECInstructionAbort
                               : kEsrECDataAbort;
       const uint64_t wnr = access == FaultAccess::kWrite ? kEsrWnR : 0;
-      TEST_CHECK(fault_esr == ((ec << kEsrECShift) | kEsrIL | wnr |
-                               kEsrDFSCTranslation));
+      TEST_CHECK(fault_esr ==
+                 ((ec << kEsrECShift) | kEsrIL | wnr | kEsrDFSCTranslation));
     }
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
@@ -1024,7 +1024,7 @@ TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
     void* mapping = mmap(nullptr, 5 * kPageSize, PROT_NONE,
                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(mapping != MAP_FAILED);
-    auto* pages = static_cast<char*>(mapping) + kPageSize;
+    auto* pages = static_cast<unsigned char*>(mapping) + kPageSize;
     TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ | PROT_WRITE) == 0);
     *static_cast<volatile unsigned char*>(pages) = 0x5a;
     *static_cast<volatile unsigned char*>(pages + 2 * kPageSize) = 0xa5;
@@ -1041,7 +1041,7 @@ TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
                  reinterpret_cast<uint64_t>(pages + 2 * kPageSize));
       TEST_PCHECK(mprotect(pages, 3 * kPageSize, PROT_READ) == 0);
       for (size_t i = 0; i < 3; ++i) {
-        char* addr = pages + i * kPageSize;
+        auto* addr = pages + i * kPageSize;
         ResetFaultObservation();
         TriggerFault(addr, FaultAccess::kWrite);
         TEST_CHECK(fault_signo == SIGSEGV);
