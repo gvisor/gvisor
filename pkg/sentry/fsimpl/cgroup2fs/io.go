@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -91,28 +92,44 @@ func (ic *ioController) AccountWrite(major, minor uint32, bytes uint64) {
 	ic.account(major, minor, ioDeviceStats{wbytes: bytes, wios: 1})
 }
 
-func (ic *ioController) account(major, minor uint32, delta ioDeviceStats) {
-	key := uint64(major)<<32 | uint64(minor)
-	for curr := ic; curr != nil; curr = curr.parent {
-		curr.mu.Lock()
-		if curr.detached.Load() {
-			curr.mu.Unlock()
-			continue
-		}
-		if curr.stats == nil {
-			curr.stats = make(map[uint64]ioDeviceStats)
-		}
-		s, ok := curr.stats[key]
-		if !ok && major == linux.UNNAMED_MAJOR {
-			curr.vfs.IncAnonBlockDevMinor(minor)
-		}
-		s.rbytes += delta.rbytes
-		s.wbytes += delta.wbytes
-		s.rios += delta.rios
-		s.wios += delta.wios
-		curr.stats[key] = s
-		curr.mu.Unlock()
+// WritebackParent implements fsutil.WritebackGroup.
+func (ic *ioController) WritebackParent() fsutil.WritebackGroup {
+	if ic.parent == nil {
+		return nil
 	}
+	return ic.parent
+}
+
+// AccountWriteLocal implements fsutil.WritebackGroup.
+func (ic *ioController) AccountWriteLocal(major, minor uint32, bytes uint64) {
+	ic.accountLocal(major, minor, ioDeviceStats{wbytes: bytes, wios: 1})
+}
+
+func (ic *ioController) account(major, minor uint32, delta ioDeviceStats) {
+	for curr := ic; curr != nil; curr = curr.parent {
+		curr.accountLocal(major, minor, delta)
+	}
+}
+
+func (ic *ioController) accountLocal(major, minor uint32, delta ioDeviceStats) {
+	key := uint64(major)<<32 | uint64(minor)
+	ic.mu.Lock()
+	defer ic.mu.Unlock()
+	if ic.detached.Load() {
+		return
+	}
+	if ic.stats == nil {
+		ic.stats = make(map[uint64]ioDeviceStats)
+	}
+	s, ok := ic.stats[key]
+	if !ok && major == linux.UNNAMED_MAJOR {
+		ic.vfs.IncAnonBlockDevMinor(minor)
+	}
+	s.rbytes += delta.rbytes
+	s.wbytes += delta.wbytes
+	s.rios += delta.rios
+	s.wios += delta.wios
+	ic.stats[key] = s
 }
 
 // +stateify savable

@@ -22,6 +22,8 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/sentry/fsutil"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/state"
 )
@@ -48,6 +50,39 @@ func TestIOChargesRemainInAncestorsAfterDetach(t *testing.T) {
 	if want := (ioDeviceStats{wbytes: 4096, wios: 1}); got != want {
 		t.Fatalf("sibling stats after child completed I/O = %+v, want %+v", got, want)
 	}
+}
+
+func TestCoalescedWritebackCountsOncePerController(t *testing.T) {
+	root := &ioController{}
+	parent := &ioController{parent: root}
+	left := &ioController{parent: parent}
+	right := &ioController{parent: parent}
+	var dirty fsutil.DirtySet
+	defer dirty.RemoveAllAndAccount()
+	dirty.MarkDirty(memmap.MappableRange{End: 2048}, fsutil.WritebackOwner{Cgroup: left})
+	dirty.MarkDirty(memmap.MappableRange{Start: 2048, End: 6144}, fsutil.WritebackOwner{Cgroup: right})
+	dirty.MarkDirty(memmap.MappableRange{Start: 6144, End: 8192}, fsutil.WritebackOwner{Cgroup: parent})
+
+	check := func(name string, ic *ioController, want ioDeviceStats) {
+		t.Helper()
+		ic.mu.Lock()
+		got := ic.stats[8<<32|2]
+		ic.mu.Unlock()
+		if got != want {
+			t.Errorf("%s writeback stats = %+v, want %+v", name, got, want)
+		}
+	}
+	dirty.AccountWriteback(memmap.MappableRange{End: 4096}, 8, 2)
+	check("left", left, ioDeviceStats{wbytes: 2048, wios: 1})
+	check("right", right, ioDeviceStats{wbytes: 2048, wios: 1})
+	check("parent", parent, ioDeviceStats{wbytes: 4096, wios: 1})
+	check("root", root, ioDeviceStats{wbytes: 4096, wios: 1})
+
+	right.detach()
+	dirty.AccountWriteback(memmap.MappableRange{Start: 4096, End: 8192}, 8, 2)
+	check("detached right", right, ioDeviceStats{})
+	check("parent", parent, ioDeviceStats{wbytes: 8192, wios: 2})
+	check("root", root, ioDeviceStats{wbytes: 8192, wios: 2})
 }
 
 func TestIOStatRetainsDeviceIdentityAcrossRestore(t *testing.T) {

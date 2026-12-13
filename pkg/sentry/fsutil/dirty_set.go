@@ -50,6 +50,14 @@ type WritebackAccount interface {
 	AccountWrite(major, minor uint32, n uint64)
 }
 
+// WritebackGroup is a WritebackAccount whose AccountWrite also charges its
+// ancestors. AccountWriteLocal charges only the receiver.
+type WritebackGroup interface {
+	WritebackAccount
+	WritebackParent() WritebackGroup // nil at the root
+	AccountWriteLocal(major, minor uint32, n uint64)
+}
+
 // WritebackOwner identifies the task and cgroup that dirtied a range. A task
 // account must not also charge its cgroup.
 type WritebackOwner struct {
@@ -83,8 +91,22 @@ func (s *DirtySet) AccountWriteback(written memmap.MappableRange, major, minor u
 			charges[owner.Cgroup] += n
 		}
 	}
+	// Expand each distinct group's share only once, even if many tasks
+	// dirtied ranges in that group. A group that owns the whole write
+	// cannot share an ancestor with another owner.
+	groups := make(map[WritebackGroup]uint64)
 	for account, n := range charges {
-		account.AccountWrite(major, minor, n)
+		group, ok := account.(WritebackGroup)
+		if !ok || n == written.Length() {
+			account.AccountWrite(major, minor, n)
+			continue
+		}
+		for ; group != nil; group = group.WritebackParent() {
+			groups[group] += n
+		}
+	}
+	for group, n := range groups {
+		group.AccountWriteLocal(major, minor, n)
 	}
 }
 
