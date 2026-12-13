@@ -65,11 +65,13 @@ type fdTracker struct {
 
 // DonateFD implements Communicator.DonateFD.
 func (d *fdTracker) DonateFD(fd int) {
-	// Try to make the FD non-blocking.
-	if err := unix.SetNonblock(fd, true); err != nil && err != unix.EBADF {
-		// This may fail if fd was opened with O_PATH, because fcntl(F_SETFL) fails
-		// with EBADF on O_PATH FDs.
-		log.Warningf("DonateFD: unix.SetNonblock() failed on FD %d: %v", fd, err)
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	// O_PATH FDs cannot perform I/O or accept F_SETFL.
+	if err == nil && flags&(unix.O_PATH|unix.O_NONBLOCK) == 0 {
+		_, err = unix.FcntlInt(uintptr(fd), unix.F_SETFL, flags|unix.O_NONBLOCK)
+	}
+	if err != nil && err != unix.EBADF {
+		log.Warningf("DonateFD: failed to make FD %d non-blocking: %v", fd, err)
 	}
 	d.TrackFD(fd)
 }

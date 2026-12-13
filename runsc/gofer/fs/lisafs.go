@@ -101,9 +101,20 @@ type Config struct {
 	// this connection's mount root is neither a directory nor a symlink, to
 	// guard against the path changing type before Mount opens it.
 	RejectDirOrSymlinkRoot bool
+
+	// NoHostFSAccess is set when the gofer's seccomp filter was narrowed to
+	// HostFSNone (for directfs-only gofers), disallowing fstatfs(2), f*xattr(2),
+	// and *xattrat(2).
+	NoHostFSAccess bool
 }
 
 var procSelfFD *rwfd.FD
+var usePathControlFD bool
+
+// UsesPathControlFDs reports whether startup enabled O_PATH control FDs.
+func UsesPathControlFDs() bool {
+	return usePathControlFD
+}
 
 // OpenProcSelfFD opens the /proc/self/fd directory, which will be used to
 // reopen file descriptors.
@@ -113,6 +124,7 @@ func OpenProcSelfFD(path string) error {
 		return fmt.Errorf("error opening /proc/self/fd: %v", err)
 	}
 	procSelfFD = rwfd.New(d)
+	usePathControlFD = fsutil.SupportsProcXattrs(d)
 	return nil
 }
 
@@ -131,6 +143,7 @@ func ConnectionOpts(readonly bool) lisafs.ConnectionOpts {
 		Readonly:          readonly,
 		WalkStatSupported: true,
 		SetAttrOnDeleted:  true,
+		XattrOnDeleted:    usePathControlFD,
 		AllocateOnDeleted: true,
 		OpenOnDeleted:     true,
 	}
@@ -156,9 +169,14 @@ var _ lisafs.ConnectionImpl = (*connectionImpl)(nil)
 // +checklocksexclude:mountNode.controlFDsMu
 func (i *connectionImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
 	mountPath := mountNode.FilePath()
-	rootHostFD, err := tryOpen(func(flags int) (int, error) {
-		return unix.Open(mountPath, flags, 0)
-	})
+	var hostStat unix.Statx_t
+	hint := fsutil.ControlFDHint{
+		UsePath:    usePathControlFD,
+		CanFstatfs: !i.config.NoHostFSAccess,
+	}
+	rootHostFD, isAutofs, err := fsutil.OpenControlFD(ProcSelfFD(), hint, func(flags int) (int, error) {
+		return unix.Open(mountPath, flags|openFlags, 0)
+	}, &hostStat)
 	if err != nil {
 		return nil, lisafs.Statx{}, -1, err
 	}
@@ -167,10 +185,7 @@ func (i *connectionImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*l
 	})
 	defer cu.Clean()
 
-	stat, err := fstatTo(rootHostFD)
-	if err != nil {
-		return nil, lisafs.Statx{}, -1, err
-	}
+	stat := statTo(&hostStat)
 
 	if err := checkSupportedFileType(uint32(stat.Mode)); err != nil {
 		log.Warningf("Mount: checkSupportedFileType() failed for file %q with mode %#o: %v", mountPath, stat.Mode, err)
@@ -197,6 +212,7 @@ func (i *connectionImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*l
 	rootFD := &controlFDLisa{
 		hostFD:         rootHostFD,
 		writableHostFD: atomicbitops.FromInt32(-1),
+		isAutofs:       isAutofs,
 		isMountPoint:   true,
 	}
 	mountNode.IncRef() // Ref is transferred to ControlFD.
@@ -264,6 +280,9 @@ type controlFDLisa struct {
 	// exactly once.
 	writableHostFD atomicbitops.Int32
 
+	// isAutofs reports whether this directory resides on an autofs mount.
+	isAutofs bool
+
 	// isMountpoint indicates whether this FD represents the mount point for its
 	// owning connection. isMountPoint is immutable.
 	isMountPoint bool
@@ -276,7 +295,7 @@ var _ lisafs.ControlFDImpl = (*controlFDLisa)(nil)
 // +checklocksread:parent.ControlFD.conn.server.renameMu
 // +checklocksexclude:parent.ControlFD.conn.fdsMu
 // +checklocksexclude:parent.ControlFD.node.childrenMu
-func newControlFDLisa(hostFD int, parent *controlFDLisa, name string, mode linux.FileMode) *controlFDLisa {
+func newControlFDLisa(hostFD int, parent *controlFDLisa, name string, mode linux.FileMode, isAutofs bool) *controlFDLisa {
 	var (
 		childFD    *controlFDLisa
 		childNode  *lisafs.Node
@@ -306,6 +325,7 @@ func newControlFDLisa(hostFD int, parent *controlFDLisa, name string, mode linux
 	})
 	childFD.hostFD = hostFD
 	childFD.writableHostFD = atomicbitops.FromInt32(-1)
+	childFD.isAutofs = isAutofs
 	// Conn returns parent.ControlFD.conn, whose server rename lock is required
 	// on entry. checklocks does not retain that identity across the accessor.
 	childFD.ControlFD.Init(parent.Conn(), childNode, mode, childFD) // +checklocksignore
@@ -381,17 +401,16 @@ func (fd *controlFDLisa) Stat() (lisafs.Statx, error) {
 // +checklocksread:fd.ControlFD.conn.server.renameMu
 func (fd *controlFDLisa) SetStat(stat lisafs.SetStatReq) (failureMask uint32, failureErr error) {
 	if stat.Mask&unix.STATX_MODE != 0 {
-		switch fd.FileType() {
-		case unix.S_IFLNK:
+		switch {
+		case fd.IsSymlink():
 			// Linux does not support changing the mode of symlinks. See
 			// fs/attr.c:notify_change().
 			failureMask |= unix.STATX_MODE
 			failureErr = unix.EOPNOTSUPP
-		case unix.S_IFSOCK:
-			// Sockets use O_PATH host FDs. However, fchmod(2) fails with EBADF for
-			// O_PATH FDs. Try to fchmodat(2) it from /proc/self/fd.
+		case fd.IsSocket() || usePathControlFD && (fd.IsRegular() || fd.IsDir()):
+			// fchmod(2) fails with EBADF for O_PATH control FDs.
 			if err := unix.Fchmodat(int(procSelfFD.FD()), strconv.Itoa(fd.hostFD), stat.Mode&^unix.S_IFMT, 0 /* flags */); err != nil {
-				log.Warningf("SetStat fchmod failed on socket %q, err: %v", fd.Node().FilePath(), err)
+				log.Warningf("SetStat fchmodat failed %q, err: %v", fd.Node().FilePath(), err)
 				failureMask |= unix.STATX_MODE
 				failureErr = err
 			}
@@ -445,19 +464,22 @@ func (fd *controlFDLisa) SetStat(stat lisafs.SetStatReq) (failureMask uint32, fa
 				failureErr = err
 			}
 		} else {
-			hostFD := fd.hostFD
-			if fd.IsRegular() {
-				// For regular files, utimensat(2) requires the FD to be open for
-				// writing, see BUGS section.
-				if writableFD, err := fd.getWritableFD(); err == nil {
-					hostFD = writableFD
-				} else {
-					log.Warningf("SetStat getWritableFD failed %q, err: %v", fd.Node().FilePath(), err)
+			var err error
+			if usePathControlFD && (fd.IsRegular() || fd.IsDir()) {
+				err = fsutil.Utimensat(int(procSelfFD.FD()), strconv.Itoa(fd.hostFD), utimes, 0)
+			} else {
+				hostFD := fd.hostFD
+				if fd.IsRegular() {
+					// Prefer a writable FD for the FD-only form on hosts
+					// where regular control FDs can be opened for reading.
+					if writableFD, err := fd.getWritableFD(); err == nil {
+						hostFD = writableFD
+					} else {
+						log.Warningf("SetStat getWritableFD failed %q, err: %v", fd.Node().FilePath(), err)
+					}
 				}
+				err = fsutil.Utimensat(hostFD, "", utimes, 0)
 			}
-			// Directories and regular files can operate directly on the fd
-			// using empty name.
-			err := fsutil.Utimensat(hostFD, "", utimes, 0)
 			if err != nil {
 				log.Warningf("SetStat utimens failed %q, err: %v", fd.Node().FilePath(), err)
 				failureMask |= (stat.Mask & (unix.STATX_ATIME | unix.STATX_MTIME))
@@ -490,13 +512,33 @@ func (fd *controlFDLisa) SetStat(stat lisafs.SetStatReq) (failureMask uint32, fa
 // walkHostFD obtains a control FD without opening a device for I/O on the
 // device gofer. An exclusive device such as a VFIO group must remain
 // available for the client's subsequent open.
-func (fd *controlFDLisa) walkHostFD(name string) (int, error) {
+func (fd *controlFDLisa) walkHostFD(name string, stat *unix.Statx_t) (int, bool, error) {
 	if fd.Conn().Impl().(*connectionImpl).config.DeviceGofer {
-		return unix.Openat(fd.hostFD, name, openFlags|unix.O_PATH, 0)
+		childFD, err := unix.Openat(fd.hostFD, name, openFlags|unix.O_PATH, 0)
+		if err != nil {
+			return -1, false, err
+		}
+		if err := fsutil.Fstatx(childFD, stat); err != nil {
+			unix.Close(childFD)
+			return -1, false, err
+		}
+		return childFD, false, nil
 	}
-	return tryOpen(func(flags int) (int, error) {
-		return unix.Openat(fd.hostFD, name, flags, 0)
-	})
+	return fd.openChildControlFD(name, 0, stat)
+}
+
+func (fd *controlFDLisa) openChildControlFD(name string, extraFlags int, stat *unix.Statx_t) (int, bool, error) {
+	impl := fd.Conn().Impl().(*connectionImpl)
+	hint := fsutil.ControlFDHint{
+		UsePath:          usePathControlFD,
+		HasParent:        true,
+		RequireDirectory: extraFlags&unix.O_DIRECTORY != 0,
+		ParentIsAutofs:   fd.isAutofs,
+		CanFstatfs:       !impl.config.NoHostFSAccess,
+	}
+	return fsutil.OpenControlFD(ProcSelfFD(), hint, func(flags int) (int, error) {
+		return unix.Openat(fd.hostFD, name, flags|openFlags|extraFlags, 0)
+	}, stat)
 }
 
 // Walk implements lisafs.ControlFDImpl.Walk.
@@ -505,24 +547,20 @@ func (fd *controlFDLisa) walkHostFD(name string) (int, error) {
 // +checklocksexclude:fd.ControlFD.conn.fdsMu
 // +checklocksexclude:fd.ControlFD.node.childrenMu
 func (fd *controlFDLisa) Walk(name string) (*lisafs.ControlFD, lisafs.Statx, error) {
-	childHostFD, err := fd.walkHostFD(name)
+	var hostStat unix.Statx_t
+	childHostFD, isAutofs, err := fd.walkHostFD(name, &hostStat)
 	if err != nil {
 		return nil, lisafs.Statx{}, err
 	}
 
-	stat, err := fstatTo(childHostFD)
-	if err != nil {
-		_ = unix.Close(childHostFD)
-		return nil, lisafs.Statx{}, err
-	}
-
+	stat := statTo(&hostStat)
 	if err := checkSupportedFileType(uint32(stat.Mode)); err != nil {
 		_ = unix.Close(childHostFD)
 		log.Warningf("Walk: checkSupportedFileType() failed for %q with mode %#o: %v", name, stat.Mode, err)
 		return nil, lisafs.Statx{}, err
 	}
 
-	return newControlFDLisa(childHostFD, fd, name, linux.FileMode(stat.Mode)).FD(), stat, nil
+	return newControlFDLisa(childHostFD, fd, name, linux.FileMode(stat.Mode), isAutofs).FD(), stat, nil
 }
 
 // WalkStat implements lisafs.ControlFDImpl.WalkStat.
@@ -681,8 +719,14 @@ func (fd *controlFDLisa) Open(flags uint32) (*lisafs.OpenFD, int, error) {
 // +checklocksexclude:fd.ControlFD.conn.fdsMu
 // +checklocksexclude:fd.ControlFD.node.childrenMu
 func (fd *controlFDLisa) OpenCreate(mode linux.FileMode, uid lisafs.UID, gid lisafs.GID, name string, flags uint32) (*lisafs.ControlFD, lisafs.Statx, *lisafs.OpenFD, int, error) {
-	createFlags := unix.O_CREAT | unix.O_EXCL | unix.O_RDONLY | unix.O_NONBLOCK | openFlags
-	childHostFD, err := unix.Openat(fd.hostFD, name, createFlags, uint32(mode&^linux.FileTypeMask))
+	flags |= openFlags
+	createFlags := unix.O_CREAT | unix.O_EXCL | openFlags
+	if usePathControlFD {
+		createFlags |= int(flags)
+	} else {
+		createFlags |= unix.O_RDONLY | unix.O_NONBLOCK
+	}
+	createdFD, err := unix.Openat(fd.hostFD, name, createFlags, uint32(mode&^linux.FileTypeMask))
 	if err != nil {
 		return nil, lisafs.Statx{}, nil, -1, err
 	}
@@ -692,30 +736,37 @@ func (fd *controlFDLisa) OpenCreate(mode linux.FileMode, uid lisafs.UID, gid lis
 		if err := unix.Unlinkat(fd.hostFD, name, 0); err != nil {
 			log.Warningf("error unlinking file %q after failure: %v", path.Join(fd.Node().FilePath(), name), err)
 		}
-		unix.Close(childHostFD)
+		unix.Close(createdFD)
 	})
 	defer cu.Clean()
 
 	// Set the owners as requested by the client.
-	if err := fchown(childHostFD, uid, gid); err != nil {
+	if err := fchown(createdFD, uid, gid); err != nil {
 		return nil, lisafs.Statx{}, nil, -1, err
 	}
 
 	// Get stat results.
-	childStat, err := fstatTo(childHostFD)
+	childStat, err := fstatTo(createdFD)
 	if err != nil {
 		return nil, lisafs.Statx{}, nil, -1, err
 	}
 
-	// Now open an FD to the newly created file with the flags requested by the client.
-	flags |= openFlags
-	newHostFD, err := unix.Openat(int(procSelfFD.FD()), strconv.Itoa(childHostFD), int(flags)&^unix.O_NOFOLLOW, 0)
+	var childHostFD, newHostFD int
+	if usePathControlFD {
+		// Take a control FD on the same file as the I/O FD returned by
+		// creation. Opening the name again could pick up a different file.
+		newHostFD = createdFD
+		childHostFD, err = unix.Openat(int(procSelfFD.FD()), strconv.Itoa(createdFD), unix.O_PATH|unix.O_CLOEXEC, 0)
+	} else {
+		childHostFD = createdFD
+		newHostFD, err = unix.Openat(int(procSelfFD.FD()), strconv.Itoa(createdFD), int(flags)&^unix.O_NOFOLLOW, 0)
+	}
 	if err != nil {
 		return nil, lisafs.Statx{}, nil, -1, err
 	}
 	cu.Release()
 
-	childFD := newControlFDLisa(childHostFD, fd, name, linux.ModeRegular)
+	childFD := newControlFDLisa(childHostFD, fd, name, linux.ModeRegular, false)
 	newFD := childFD.newOpenFDLisa(newHostFD, uint32(flags))
 
 	// Donate FD because open(O_CREAT|O_EXCL) always creates a regular file.
@@ -748,9 +799,7 @@ func (fd *controlFDLisa) Mkdir(mode linux.FileMode, uid lisafs.UID, gid lisafs.G
 	defer cu.Clean()
 
 	// Open directory to change ownership.
-	childDirFd, err := tryOpen(func(flags int) (int, error) {
-		return unix.Openat(fd.hostFD, name, flags|unix.O_DIRECTORY, 0)
-	})
+	childDirFd, isAutofs, err := fd.openChildControlFD(name, unix.O_DIRECTORY, nil)
 	if err != nil {
 		return nil, lisafs.Statx{}, err
 	}
@@ -767,7 +816,7 @@ func (fd *controlFDLisa) Mkdir(mode linux.FileMode, uid lisafs.UID, gid lisafs.G
 	}
 
 	cu.Release()
-	return newControlFDLisa(childDirFd, fd, name, linux.ModeDirectory).FD(), childDirStat, nil
+	return newControlFDLisa(childDirFd, fd, name, linux.ModeDirectory, isAutofs).FD(), childDirStat, nil
 }
 
 // Mknod implements lisafs.ControlFDImpl.Mknod.
@@ -805,9 +854,7 @@ func (fd *controlFDLisa) Mknod(mode linux.FileMode, uid lisafs.UID, gid lisafs.G
 	defer cu.Clean()
 
 	// Open file to change ownership.
-	childFD, err := tryOpen(func(flags int) (int, error) {
-		return unix.Openat(fd.hostFD, name, flags, 0)
-	})
+	childFD, _, err := fd.openChildControlFD(name, 0, nil)
 	if err != nil {
 		return nil, lisafs.Statx{}, err
 	}
@@ -824,7 +871,7 @@ func (fd *controlFDLisa) Mknod(mode linux.FileMode, uid lisafs.UID, gid lisafs.G
 	}
 	cu.Release()
 
-	return newControlFDLisa(childFD, fd, name, mode).FD(), childStat, nil
+	return newControlFDLisa(childFD, fd, name, mode, false).FD(), childStat, nil
 }
 
 // Symlink implements lisafs.ControlFDImpl.Symlink.
@@ -860,7 +907,7 @@ func (fd *controlFDLisa) Symlink(name string, target string, uid lisafs.UID, gid
 		return nil, lisafs.Statx{}, err
 	}
 	cu.Release()
-	return newControlFDLisa(symlinkFD, fd, name, linux.ModeSymlink).FD(), symlinkStat, nil
+	return newControlFDLisa(symlinkFD, fd, name, linux.ModeSymlink, false).FD(), symlinkStat, nil
 }
 
 // Link implements lisafs.ControlFDImpl.Link.
@@ -894,22 +941,18 @@ func (fd *controlFDLisa) Link(dir lisafs.ControlFDImpl, name string) (*lisafs.Co
 	})
 	defer cu.Clean()
 
-	linkFD, err := tryOpen(func(flags int) (int, error) {
-		return unix.Openat(dirFD.hostFD, name, flags, 0)
-	})
+	var hostStat unix.Statx_t
+	linkFD, _, err := dirFD.openChildControlFD(name, 0, &hostStat)
 	if err != nil {
 		return nil, lisafs.Statx{}, err
 	}
 
-	linkStat, err := fstatTo(linkFD)
-	if err != nil {
-		return nil, lisafs.Statx{}, err
-	}
+	linkStat := statTo(&hostStat)
 	cu.Release()
 	// LinkAtHandler obtains source and destination from the same connection.
 	// Its rename lock is held; checklocks loses the destination owner through
 	// the ControlFDImpl interface and this type assertion.
-	return newControlFDLisa(linkFD, dirFD, name, linux.FileMode(linkStat.Mode)).FD(), linkStat, nil // +checklocksignore
+	return newControlFDLisa(linkFD, dirFD, name, linux.FileMode(linkStat.Mode), false).FD(), linkStat, nil // +checklocksignore
 }
 
 // StatFS implements lisafs.ControlFDImpl.StatFS.
@@ -1199,9 +1242,7 @@ func (fd *controlFDLisa) BindAt(name string, sockType uint32, mode linux.FileMod
 		_ = unix.Unlinkat(fd.hostFD, name, 0)
 	})
 
-	sockFileFD, err := tryOpen(func(flags int) (int, error) {
-		return unix.Openat(fd.hostFD, name, flags, 0)
-	})
+	sockFileFD, _, err := fd.openChildControlFD(name, 0, nil)
 	if err != nil {
 		return nil, lisafs.Statx{}, nil, -1, err
 	}
@@ -1226,7 +1267,7 @@ func (fd *controlFDLisa) BindAt(name string, sockType uint32, mode linux.FileMod
 	}
 	cu.Release()
 
-	socketControlFD := newControlFDLisa(sockFileFD, fd, name, linux.ModeSocket)
+	socketControlFD := newControlFDLisa(sockFileFD, fd, name, linux.ModeSocket, false)
 	boundSocketFD := &boundSocketFDLisa{
 		sock: os.NewFile(uintptr(sockFD), socketPath),
 	}
@@ -1270,6 +1311,10 @@ func (fd *controlFDLisa) GetXattr(name string, size uint32, getValueBuf func(uin
 		xattrSize, err := unix.Lgetxattr(fd.Node().FilePath(), name, data)
 		return uint16(xattrSize), err
 	}
+	if usePathControlFD && (fd.IsRegular() || fd.IsDir()) {
+		xattrSize, err := fsutil.GetProcXattr(int(procSelfFD.FD()), fd.hostFD, name, data)
+		return uint16(xattrSize), err
+	}
 	xattrSize, err := unix.Fgetxattr(fd.hostFD, name, data)
 	return uint16(xattrSize), err
 }
@@ -1281,6 +1326,9 @@ func (fd *controlFDLisa) SetXattr(name string, value string, flags uint32) error
 		// with EBADF for O_PATH FDs. Use lsetxattr(2) instead.
 		return unix.Lsetxattr(fd.Node().FilePath(), name, []byte(value), int(flags))
 	}
+	if usePathControlFD && (fd.IsRegular() || fd.IsDir()) {
+		return fsutil.SetProcXattr(int(procSelfFD.FD()), fd.hostFD, name, []byte(value), flags)
+	}
 	return unix.Fsetxattr(fd.hostFD, name, []byte(value), int(flags))
 }
 
@@ -1289,6 +1337,9 @@ func (fd *controlFDLisa) listXattr(data []byte) (int, error) {
 		// Sockets and symlinks use O_PATH host FDs. However, flistxattr(2) fails
 		// with EBADF for O_PATH FDs. Use llistxattr(2) instead.
 		return unix.Llistxattr(fd.Node().FilePath(), data)
+	}
+	if usePathControlFD && (fd.IsRegular() || fd.IsDir()) {
+		return fsutil.ListProcXattr(int(procSelfFD.FD()), fd.hostFD, data)
 	}
 	return unix.Flistxattr(fd.hostFD, data)
 }
@@ -1334,6 +1385,9 @@ func (fd *controlFDLisa) RemoveXattr(name string) error {
 		// Sockets and symlinks use O_PATH host FDs. However, fremovexattr(2) fails
 		// with EBADF for O_PATH FDs. Use lremovexattr(2) instead.
 		return unix.Lremovexattr(fd.Node().FilePath(), name)
+	}
+	if usePathControlFD && (fd.IsRegular() || fd.IsDir()) {
+		return fsutil.RemoveProcXattr(int(procSelfFD.FD()), fd.hostFD, name)
 	}
 	return unix.Fremovexattr(fd.hostFD, name)
 }
@@ -1511,32 +1565,6 @@ func (fd *boundSocketFDLisa) Accept() (int, string, error) {
 	return nfd, "", err
 }
 
-// tryOpen tries to open() with different modes as documented.
-func tryOpen(open func(int) (int, error)) (hostFD int, err error) {
-	// Attempt to open file in the following in order:
-	//   1. RDONLY | NONBLOCK: for all files, directories, ro mounts, FIFOs.
-	//      Use non-blocking to prevent getting stuck inside open(2) for
-	//      FIFOs. This option has no effect on regular files.
-	//   2. PATH: for symlinks, sockets.
-	flags := []int{
-		unix.O_RDONLY | unix.O_NONBLOCK,
-		unix.O_PATH,
-	}
-
-	for _, flag := range flags {
-		hostFD, err = open(flag | openFlags)
-		if err == nil {
-			return
-		}
-
-		if e := lisafs.ExtractErrno(err); e == unix.ENOENT {
-			// File doesn't exist, no point in retrying.
-			return -1, e
-		}
-	}
-	return
-}
-
 func fchown(hostFD int, uid lisafs.UID, gid lisafs.GID) error {
 	// "If the owner or group is specified as -1, then that ID is not changed"
 	// - chown(2). Only bother making the syscall if the owner is changing.
@@ -1556,9 +1584,13 @@ func fchown(hostFD int, uid lisafs.UID, gid lisafs.GID) error {
 
 func fstatTo(hostFD int) (lisafs.Statx, error) {
 	var stat unix.Statx_t
-	if err := unix.Statx(hostFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
+	if err := fsutil.Fstatx(hostFD, &stat); err != nil {
 		return lisafs.Statx{}, err
 	}
+	return statTo(&stat), nil
+}
+
+func statTo(stat *unix.Statx_t) lisafs.Statx {
 	return lisafs.Statx{
 		Mask:      stat.Mask,
 		Mode:      stat.Mode,
@@ -1589,7 +1621,7 @@ func fstatTo(hostFD int) (lisafs.Statx, error) {
 			Sec:  stat.Ctime.Sec,
 			Nsec: stat.Ctime.Nsec,
 		},
-	}, nil
+	}
 }
 
 func checkSupportedFileType(mode uint32) error {

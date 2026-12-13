@@ -19,6 +19,7 @@ go_binary(
     ],
     visibility = ["//:sandbox"],
     deps = [
+        "//pkg/fsutil",
         "//pkg/hostos",
         "//pkg/log",
         "//pkg/sentry/seccheck",
@@ -46,6 +47,7 @@ go_test(
     ],
     data = ["//:release"],
     deps = [
+        "//pkg/fsutil",
         "//pkg/hostos",
         "//pkg/log",
         "//pkg/sentry/limits",

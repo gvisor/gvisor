@@ -543,7 +543,7 @@ func (fs *filesystem) restoreRoot(ctx context.Context, opts *vfs.CompleteRestore
 		return it.restoreInode(ctx, &rootInode, opts, fs.root)
 	case *directfsInode:
 		it.controlFDLisa = fs.client.NewFD(rootInode.ControlFD)
-		return it.restoreFile(ctx, rootHostFD, opts, fs.root)
+		return it.restoreFile(ctx, rootHostFD, nil, false, opts, fs.root)
 	default:
 		panic("unknown inode implementation")
 	}
@@ -586,12 +586,10 @@ func (d *dentry) restoreFile(ctx context.Context, opts *vfs.CompleteRestoreOptio
 		if it.controlFD >= 0 {
 			return nil
 		}
-		controlFD := d.parent.Load().inode.impl.(*directfsInode).controlFD
+		parent := d.parent.Load().inode.impl.(*directfsInode)
 		name := d.name
-		childFD, err := tryOpen(func(flags int) (int, error) {
-			n, err := unix.Openat(controlFD, name, flags, 0)
-			return n, err
-		})
+		var stat unix.Statx_t
+		childFD, isAutofs, err := parent.openChildControlFD(name, 0, &stat)
 		if err != nil {
 			if !d.isDir() || !d.forMountpoint {
 				return fmt.Errorf("failed to walk %q of type %#o in mount %q: %w", genericDebugPathname(it.fs, d), linux.FileMode(it.inode.fileType()), it.fs.iopts.UniqueID, err)
@@ -599,19 +597,17 @@ func (d *dentry) restoreFile(ctx context.Context, opts *vfs.CompleteRestoreOptio
 
 			// Recreate directories that were created during volume mounting, since
 			// during restore we don't attempt to remount them.
-			if err := unix.Mkdirat(controlFD, name, it.mode.Load()); err != nil {
+			if err := unix.Mkdirat(parent.controlFD, name, it.mode.Load()); err != nil {
 				return fmt.Errorf("failed to create mountpoint directory at %q in mount %q: %w", genericDebugPathname(it.fs, d), it.fs.iopts.UniqueID, err)
 			}
 
 			// Try again...
-			childFD, err = tryOpen(func(flags int) (int, error) {
-				return unix.Openat(controlFD, name, flags, 0)
-			})
+			childFD, isAutofs, err = parent.openChildControlFD(name, 0, &stat)
 			if err != nil {
 				return fmt.Errorf("failed to open %q in mount %q: %w", genericDebugPathname(it.fs, d), it.fs.iopts.UniqueID, err)
 			}
 		}
-		return it.restoreFile(ctx, childFD, opts, d)
+		return it.restoreFile(ctx, childFD, &stat, isAutofs, opts, d)
 
 	default:
 		panic("unknown inode implementation")

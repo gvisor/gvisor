@@ -31,6 +31,7 @@ go_test(
     srcs = ["lisafs_test.go"],
     deps = [
         ":fs",
+        "//pkg/context",
         "//pkg/lisafs",
         "//pkg/lisafs/testsuite",
         "//pkg/log",
@@ -47,6 +48,9 @@ go_test(
     embed = [":fs"],
     deps = [
         "//pkg/lisafs",
+        "//pkg/unet",
+        "//runsc/config",
+        "//runsc/gofer/fs/filter",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

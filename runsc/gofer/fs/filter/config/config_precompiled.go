@@ -70,7 +70,12 @@ func optionsToPrecompile() []Options {
 			readOnly.HostFS = HostFSReadOnly
 			none := opt
 			none.HostFS = HostFSNone
-			return []Options{readWrite, readWriteExistingFiles, readOnly, none}
+			opts := []Options{readWrite, readWriteExistingFiles, readOnly, none}
+			for _, pathOpt := range []Options{readWrite, readWriteExistingFiles, readOnly} {
+				pathOpt.UsePathControlFDs = true
+				opts = append(opts, pathOpt)
+			}
+			return opts
 		},
 
 		// Expand the sets of vendor syscalls that may be available.

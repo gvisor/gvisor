@@ -100,6 +100,9 @@ type Options struct {
 	CgoEnabled            bool
 	PluginNetwork         bool
 	VendorSyscalls        precompiledseccomp.VarSyscallNumbers
+
+	// UsePathControlFDs adds the pathname syscalls needed by O_PATH control FDs.
+	UsePathControlFDs bool
 }
 
 // vendorSyscalls is the set of vendor-specific syscalls that the Sentry may
@@ -151,6 +154,7 @@ func (opt Options) ConfigKey() string {
 	fmt.Fprintf(&sb, "HostNetwork=%t ", opt.HostNetwork)
 	fmt.Fprintf(&sb, "HostNetworkRawSockets=%t ", opt.HostNetworkRawSockets)
 	fmt.Fprintf(&sb, "HostFS=%v ", opt.HostFS)
+	fmt.Fprintf(&sb, "UsePathControlFDs=%t ", opt.HostFS != HostFSNone && opt.UsePathControlFDs)
 	fmt.Fprintf(&sb, "NoMadvFree=%t ", opt.NoMadvFree)
 	fmt.Fprintf(&sb, "ProfileEnable=%t ", opt.ProfileEnable)
 	fmt.Fprintf(&sb, "Instrumentation=%t ", isInstrumentationEnabled())
@@ -244,7 +248,7 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 		s.Merge(cpuProfilerFilters())
 	}
 	if opt.HostFS != HostFSNone {
-		s.Merge(hostFilesystemFilters(opt.HostFS, vars))
+		s.Merge(hostFilesystemFilters(opt.HostFS, opt.UsePathControlFDs, vars))
 	}
 	if opt.HostFS == HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
 		s.Merge(devGoferFilters())
