@@ -523,30 +523,40 @@ func (fd *VFSPipeFD) ZeroOut(ctx context.Context, addr hostarch.Addr, toZero int
 	return n, err
 }
 
+// sequentialBytesLocked coalesces adjacent pipe ranges so usermem.IO can
+// pass the entire valid prefix to a Reader or Writer in one call.
+//
+// +checklocks:fd.pipe.mu
+func (fd *VFSPipeFD) sequentialBytesLocked(ars hostarch.AddrRangeSeq) (int64, error) {
+	next := fd.lastAddr
+	for !ars.IsEmpty() {
+		ar := ars.Head()
+		if ar.Start != next {
+			log.Traceback("Non-sequential VFSPipeFD I/O: expected=%#x addr=%#x", next, ar.Start)
+			return int64(next - fd.lastAddr), linuxerr.EINVAL
+		}
+		next = ar.End
+		ars = ars.Tail()
+	}
+	return int64(next - fd.lastAddr), nil
+}
+
 // CopyInTo implements usermem.IO.CopyInTo. Note that it is the caller's
 // responsibility to call fd.pipe.consumeLocked() and
 // fd.pipe.queue.Notify(waiter.WritableEvents) after the read is completed.
 //
 // +checklocks:fd.pipe.mu
 func (fd *VFSPipeFD) CopyInTo(ctx context.Context, ars hostarch.AddrRangeSeq, dst safemem.Writer, opts usermem.IOOpts) (int64, error) {
-	total := int64(0)
-	for !ars.IsEmpty() {
-		ar := ars.Head()
-		if ar.Start != fd.lastAddr {
-			log.Traceback("Non-sequential VFSPipeFD.CopyInTo: lastAddr=%#x addr=%#x", fd.lastAddr, ar.Start)
-			return total, linuxerr.EINVAL
-		}
-		n, err := fd.pipe.peekLocked(int64(ar.Start), int64(ar.Length()), func(srcs safemem.BlockSeq) (uint64, error) {
-			return dst.WriteFromBlocks(srcs)
-		})
-		fd.lastAddr = ar.Start + hostarch.Addr(n)
-		total += n
-		if err != nil {
-			return total, err
-		}
-		ars = ars.Tail()
+	count, rangeErr := fd.sequentialBytesLocked(ars)
+	if count == 0 {
+		return 0, rangeErr
 	}
-	return total, nil
+	n, err := fd.pipe.peekLocked(int64(fd.lastAddr), count, dst.WriteFromBlocks)
+	fd.lastAddr += hostarch.Addr(n)
+	if n == count && err == nil {
+		err = rangeErr
+	}
+	return n, err
 }
 
 // CopyOutFrom implements usermem.IO.CopyOutFrom. Note that it is the caller's
@@ -555,24 +565,16 @@ func (fd *VFSPipeFD) CopyInTo(ctx context.Context, ars hostarch.AddrRangeSeq, ds
 //
 // +checklocks:fd.pipe.mu
 func (fd *VFSPipeFD) CopyOutFrom(ctx context.Context, ars hostarch.AddrRangeSeq, src safemem.Reader, opts usermem.IOOpts) (int64, error) {
-	total := int64(0)
-	for !ars.IsEmpty() {
-		ar := ars.Head()
-		if ar.Start != fd.lastAddr {
-			log.Traceback("Non-sequential VFSPipeFD.CopyOutFrom: lastAddr=%#x addr=%#x", fd.lastAddr, ar.Start)
-			return total, linuxerr.EINVAL
-		}
-		n, err := fd.pipe.appendLocked(int64(ar.Length()), func(dsts safemem.BlockSeq) (uint64, error) {
-			return src.ReadToBlocks(dsts)
-		})
-		fd.lastAddr = ar.Start + hostarch.Addr(n)
-		total += n
-		if err != nil {
-			return total, err
-		}
-		ars = ars.Tail()
+	count, rangeErr := fd.sequentialBytesLocked(ars)
+	if count == 0 {
+		return 0, rangeErr
 	}
-	return total, nil
+	n, err := fd.pipe.appendLocked(count, src.ReadToBlocks)
+	fd.lastAddr += hostarch.Addr(n)
+	if n == count && err == nil {
+		err = rangeErr
+	}
+	return n, err
 }
 
 // SwapUint32 implements usermem.IO.SwapUint32.

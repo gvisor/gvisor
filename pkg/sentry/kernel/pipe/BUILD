@@ -72,6 +72,8 @@ go_test(
         "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/errors/linuxerr",
+        "//pkg/hostarch",
+        "//pkg/safemem",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/vfs",
         "//pkg/usermem",

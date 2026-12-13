@@ -21,6 +21,8 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -188,6 +190,51 @@ func TestPipeTransferPreservesBufferBoundaries(t *testing.T) {
 				t.Errorf("write after %s: got %v, want %v", op.name, err, op.wantErr)
 			}
 		})
+	}
+}
+
+func TestPipeVectoredCopyCallsOnce(t *testing.T) {
+	ctx, r, w := newTestPipe(t, MinimumPipeSize)
+	defer r.DecRef(ctx)
+	defer w.DecRef(ctx)
+	ars := hostarch.AddrRangeSeqFromSlice([]hostarch.AddrRange{
+		{Start: 0, End: 1},
+		{Start: 1, End: 1},
+		{Start: 1, End: 4},
+	})
+
+	var reads int
+	src := safemem.ReaderFunc(func(dsts safemem.BlockSeq) (uint64, error) {
+		reads++
+		return safemem.CopySeq(dsts, safemem.BlockSeqOf(safemem.BlockFromSafeSlice([]byte("abc"))))
+	})
+	writer := w.Impl().(*VFSPipeFD)
+	writer.pipe.mu.Lock()
+	n, err := writer.CopyOutFrom(ctx, ars, src, usermem.IOOpts{})
+	if n > 0 {
+		writer.pipe.pushBufferLocked(pipeBuffer{length: n})
+	}
+	writer.pipe.mu.Unlock()
+	if n != 3 || err != nil || reads != 1 {
+		t.Fatalf("CopyOutFrom = (%d, %v), %d reads; want (3, nil), 1 read", n, err, reads)
+	}
+
+	var got [3]byte
+	var writes int
+	dst := safemem.WriterFunc(func(srcs safemem.BlockSeq) (uint64, error) {
+		writes++
+		return safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(got[:2])), srcs)
+	})
+	reader := r.Impl().(*VFSPipeFD)
+	reader.pipe.mu.Lock()
+	n, err = reader.CopyInTo(ctx, ars.TakeFirst64(3), dst, usermem.IOOpts{})
+	m, tailErr := reader.CopyIn(ctx, 2, got[2:], usermem.IOOpts{})
+	reader.pipe.mu.Unlock()
+	if n != 2 || err != nil || writes != 1 {
+		t.Fatalf("CopyInTo = (%d, %v), %d writes; want (2, nil), 1 write", n, err, writes)
+	}
+	if m != 1 || tailErr != nil || string(got[:]) != "abc" {
+		t.Errorf("CopyIn after short copy = (%d, %v), data %q; want (1, nil), data abc", m, tailErr, got)
 	}
 }
 
