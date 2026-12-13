@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"slices"
+	"time"
 )
 
 func jhash2(key []byte, seed uint32) uint32 {
@@ -115,8 +116,17 @@ func (st *store) bucket(hash, mask uint32) []int {
 	return nil
 }
 
-func (st *store) reserveBucket(s *Set, e *entry) int {
+func (st *store) reserveBucket(s *Set, e *entry, now time.Duration) int {
 	e.hash = s.keyHash(&e.key)
+	if st.hasExpired(now) {
+		for _, i := range st.bucket(e.hash, s.hashSize-1) {
+			if expiredAt(st.entries[i].expires, now) {
+				e.bucket = st.entries[i].bucket
+				return i
+			}
+		}
+		st.remove(s, st.expiring[0])
+	}
 	for {
 		mask := s.hashSize - 1
 		slots := st.bucket(e.hash, mask)

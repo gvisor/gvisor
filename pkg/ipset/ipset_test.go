@@ -485,6 +485,34 @@ func TestMaxElemAndForceadd(t *testing.T) {
 	}
 }
 
+func TestForceaddReusesExpiredBucketSlot(t *testing.T) {
+	r, clock := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given = GivenMaxElem | GivenCadtFlags | GivenHashSize | GivenInitVal | GivenBucketSize | GivenTimeout
+		p.MaxElem, p.CadtFlags = 3, CadtWithForceadd
+		p.HashSize, p.InitVal, p.BucketSize = 64, 0, 2
+	})
+	add := func(host byte, timeout uint32) {
+		t.Helper()
+		e := Element{Has: HasIP | HasTimeout, IP: Addr{192, 0, 2, host}, Timeout: timeout}
+		if got := uadt(r, "s", AdtAdd, e, 0); got != 0 {
+			t.Fatalf("add %v timeout %d = %d", e.IP, timeout, got)
+		}
+	}
+	add(2, 1)
+	add(1, 2)
+	add(32, 0)
+	clock.now += 2 * time.Second
+	add(76, 0)
+	add(2, 0)
+	add(173, 0)
+	id, _, _ := r.Lookup("s")
+	h := r.setByID(id).head(0)
+	if h.HashSize != 64 || h.Elements != 3 {
+		t.Errorf("hash size = %d, elements = %d, want 64 and 3", h.HashSize, h.Elements)
+	}
+}
+
 func TestForceaddAfterBucketGrowth(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {

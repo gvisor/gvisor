@@ -190,16 +190,7 @@ func (st *store) link(prev, next int) {
 	}
 }
 
-func (st *store) insert(s *Set, e entry, x *ext) int {
-	i := len(st.entries)
-	if st.buckets != nil {
-		i = st.reserveBucket(s, &e)
-		if i < 0 {
-			return i
-		}
-	} else if i >= int(s.maxElem) {
-		return -ErrHashFull
-	}
+func (st *store) insert(s *Set, i int, e entry, x *ext) {
 	st.sequence++
 	e.sequence = st.sequence
 	if i == len(st.entries) {
@@ -213,7 +204,6 @@ func (st *store) insert(s *Set, e entry, x *ext) int {
 	st.index[e.key] = i
 	st.track(s, &e.key, true)
 	st.setExtensions(s, i, x)
-	return 0
 }
 
 func (st *store) unlink(s *Set, i int) {
@@ -349,21 +339,34 @@ func (s *Set) createHash(p *CreateParams) int {
 func (s *Set) isHost(cidr uint8) bool { return cidr == hostBits(s.family) }
 
 func (st *store) hashAdd(s *Set, k hashKey, nomatch bool, x *ext, flags uint32, now time.Duration) int {
-	if i, ok := st.index[k]; ok {
-		e := &st.entries[i]
-		if !s.expired(&e.extensionData, now) {
-			if flags&FlagExist == 0 {
-				return -ErrExist
-			}
-			e.nomatch = nomatch
-			st.setExtensions(s, i, x)
-			return 0
+	i, exists := st.index[k]
+	if exists && !s.expired(&st.entries[i].extensionData, now) {
+		if flags&FlagExist == 0 {
+			return -ErrExist
 		}
-		st.remove(s, i)
-	} else if st.hasExpired(now) {
-		st.remove(s, st.expiring[0])
+		st.entries[i].nomatch = nomatch
+		st.setExtensions(s, i, x)
+		return 0
 	}
-	return st.insert(s, entry{key: k, nomatch: nomatch}, x)
+
+	e := entry{key: k, nomatch: nomatch}
+	switch {
+	case exists:
+		e.hash, e.bucket = st.entries[i].hash, st.entries[i].bucket
+	case st.buckets != nil:
+		i = st.reserveBucket(s, &e, now)
+		if i < 0 {
+			return i
+		}
+	case st.hasExpired(now):
+		i = st.expiring[0]
+	case len(st.entries) >= int(s.maxElem):
+		return -ErrHashFull
+	default:
+		i = len(st.entries)
+	}
+	st.insert(s, i, e, x)
+	return 0
 }
 
 func (st *store) hashDel(s *Set, k hashKey, now time.Duration) int {
