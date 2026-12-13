@@ -1704,6 +1704,15 @@ func (mm *MemoryManager) FindVMAByName(ar hostarch.AddrRange, name string) (host
 	return 0, 0, fmt.Errorf("could not find %q in %s", name, ar)
 }
 
+// HasVMAAtOrAbove reports whether a VMA contains addr or starts above it.
+//
+// +checklocksexclude:mm.mappingMu
+func (mm *MemoryManager) HasVMAAtOrAbove(addr hostarch.Addr) bool {
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	return mm.vmas.LowerBoundSegment(addr).Ok()
+}
+
 // FindVMARange returns the address range of the vma containing addr, or an
 // error if addr is not mapped. The RDMA proxy uses it to bound a
 // driver-private DMA buffer (work queue / doorbell) whose backing region the

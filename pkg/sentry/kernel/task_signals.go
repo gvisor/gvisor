@@ -374,11 +374,11 @@ func (t *Task) SignalReturn(rt bool) (*SyscallControl, error) {
 		t.Debugf("failed to restore from a signal frame: %v", err)
 		t.forceSignal(linux.SIGSEGV, false /* unconditional */)
 		if t.Arch().Arch() == arch.ARM64 {
-			// arm64_notify_segfault reports the current SP, which may
-			// already have been restored from the rejected frame.
+			// A bad frame reports the current SP, not a hardware fault.
+			t.Arch().SetFaultInfo(arch.HardwareFault{})
 			sp := hostarch.UntaggedUserAddr(hostarch.Addr(t.Arch().Stack()))
 			info := &linux.SignalInfo{Signo: int32(linux.SIGSEGV), Code: linux.SEGV_MAPERR}
-			if _, err := t.MemoryManager().FindVMARange(sp); err == nil {
+			if t.MemoryManager().HasVMAAtOrAbove(sp) {
 				info.Code = linux.SEGV_ACCERR
 			}
 			info.SetAddr(uint64(sp))

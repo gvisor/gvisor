@@ -1273,6 +1273,50 @@ TEST(SigactionTest, SigreturnRejectsMalformedEndRecord) {
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
+TEST(SigactionTest, BadSigreturnInGapClearsHardwareFault) {
+  const auto rest = [] {
+    const size_t kStackSize = 16 * kPageSize;
+    void* gap = mmap(nullptr, kPageSize + kStackSize, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(gap != MAP_FAILED);
+    stack_t stack = {};
+    stack.ss_sp = static_cast<char*>(gap) + kPageSize;
+    stack.ss_size = kStackSize;
+    TEST_PCHECK(sigaltstack(&stack, nullptr) == 0);
+    TEST_PCHECK(munmap(gap, kPageSize) == 0);
+
+    struct sigaction segv = {};
+    segv.sa_sigaction = RecordFault;
+    segv.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    TEST_PCHECK(sigaction(SIGSEGV, &segv, nullptr) == 0);
+
+    ResetFaultObservation();
+    TriggerFault(gap, FaultAccess::kRead);
+    TEST_CHECK(fault_frame_addr == reinterpret_cast<uintptr_t>(gap));
+    TEST_CHECK(fault_saw_esr);
+
+    struct sigaction usr1 = {};
+    usr1.sa_sigaction = [](int, siginfo_t*, void* ctx) {
+      auto* uc = static_cast<ucontext_t*>(ctx);
+      uc->uc_mcontext.sp = reinterpret_cast<uintptr_t>(uc->uc_stack.ss_sp) - 16;
+      const_cast<Aarch64Ctx*>(ReservedBegin(uc))->magic = 0xdeadbeef;
+    };
+    usr1.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGUSR1, &usr1, nullptr) == 0);
+
+    ResetFaultObservation();
+    if (sigsetjmp(fault_jmp, 1) == 0) {
+      TEST_PCHECK(raise(SIGUSR1) == 0);
+      TEST_CHECK(false);
+    }
+    TEST_CHECK(fault_signo == SIGSEGV && fault_code == SEGV_ACCERR);
+    TEST_CHECK(fault_addr == reinterpret_cast<uintptr_t>(stack.ss_sp) - 16);
+    TEST_CHECK(fault_frame_addr == 0);
+    TEST_CHECK(fault_saw_fpsimd && !fault_saw_esr);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
 #endif  // defined(__aarch64__)
 
 }  // namespace
