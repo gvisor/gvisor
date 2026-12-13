@@ -20,6 +20,8 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/sendfile.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -132,6 +134,48 @@ TEST_F(KmsgTest, RejectsInvalidSeeksAndSmallReadBuffer) {
               SyscallSucceedsWithValue(16));
   EXPECT_THAT(read(reader_.get(), &byte, 1), SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(read(reader_.get(), &byte, 1), SyscallFailsWithErrno(EAGAIN));
+}
+
+TEST_F(KmsgTest, SpliceAndSendfileLeaveLogCursorsAndSourcesIntact) {
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, O_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor r(fds[0]);
+  const FileDescriptor w(fds[1]);
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  constexpr char marker[] = "gvisor-kmsg-splice\n";
+  ASSERT_THAT(write(writer_.get(), marker, sizeof(marker) - 1),
+              SyscallSucceedsWithValue(sizeof(marker) - 1));
+  auto check_source = [&](int fd) {
+    EXPECT_THAT(splice(fd, nullptr, w.get(), nullptr, 4096, 0),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(sendfile(w.get(), fd, nullptr, 1),
+                SyscallFailsWithErrno(EINVAL));
+  };
+  check_source(reader_.get());
+  if (ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYSLOG))) {
+    const FileDescriptor stream =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(kProcKmsg, O_RDONLY | O_NONBLOCK));
+    const long unread = syscall(SYS_syslog, kSizeUnread, nullptr, 0);
+    ASSERT_GT(unread, 0);
+    check_source(stream.get());
+    EXPECT_THAT(syscall(SYS_syslog, kSizeUnread, nullptr, 0),
+                SyscallSucceedsWithValue(unread));
+  }
+  ASSERT_NO_ERRNO(ReadMarker(reader_.get(), marker));
+
+  ASSERT_THAT(write(w.get(), "x\n", 2), SyscallSucceedsWithValue(2));
+  EXPECT_THAT(splice(r.get(), nullptr, writer_.get(), nullptr, 2, 0),
+              SyscallFailsWithErrno(EINVAL));
+  char buf[4096];
+  EXPECT_THAT(read(r.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(2));
+  const FileDescriptor file(syscall(SYS_memfd_create, "kmsg", 0));
+  ASSERT_THAT(file.get(), SyscallSucceeds());
+  ASSERT_THAT(pwrite(file.get(), "y\n", 2, 0), SyscallSucceedsWithValue(2));
+  EXPECT_THAT(sendfile(writer_.get(), file.get(), nullptr, 2),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(lseek(file.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)),
+              SyscallFailsWithErrno(EAGAIN));
 }
 
 TEST_F(KmsgTest, PositionedIOUsesTheOpenCursorRegardlessOfOffset) {

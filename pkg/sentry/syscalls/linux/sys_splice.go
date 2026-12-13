@@ -70,7 +70,7 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	if !inFile.IsReadable() || !outFile.IsWritable() {
 		return 0, nil, linuxerr.EBADF
 	}
-	if outFile.Options().DenySpliceIn {
+	if inFile.Options().DenySpliceOut || outFile.Options().DenySpliceIn {
 		return 0, nil, linuxerr.EINVAL
 	}
 
@@ -298,7 +298,7 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	if !outFile.IsWritable() {
 		return 0, nil, linuxerr.EBADF
 	}
-	if outFile.Options().DenySpliceIn {
+	if inFile.Options().DenySpliceOut || outFile.Options().DenySpliceIn {
 		return 0, nil, linuxerr.EINVAL
 	}
 

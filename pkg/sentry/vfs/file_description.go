@@ -148,6 +148,9 @@ type FileDescriptionOptions struct {
 	// If DenySpliceIn is true, splice into descriptor isn't allowed.
 	DenySpliceIn bool
 
+	// DenySpliceOut disallows using this file as a splice or sendfile source.
+	DenySpliceOut bool
+
 	// If SpecialFile is true, this file description is for a special file.
 	// Currently, the only difference for special files is that they can be
 	// opened for writing through read-only mounts.
