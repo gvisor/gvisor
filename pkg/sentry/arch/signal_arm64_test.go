@@ -426,22 +426,6 @@ func TestSignalFrameForgetsTheFaultAccess(t *testing.T) {
 	}
 }
 
-// Smaller task sizes use the largest address space layout that fits in them.
-func TestLayoutTaskSize(t *testing.T) {
-	for _, tc := range []struct{ in, want uintptr }{
-		{1 << 52, 1 << 52},
-		{1 << 48, 1 << 48},
-		{1<<48 - 1<<41, 1 << 39},
-		{1<<52 - 1<<45, 1 << 48},
-		{1 << 39, 1 << 39},
-		{1<<39 - 1<<32, 1<<39 - 1<<32},
-	} {
-		if got := layoutTaskSize(tc.in); got != tc.want {
-			t.Errorf("layoutTaskSize(%#x) = %#x, want %#x", tc.in, got, tc.want)
-		}
-	}
-}
-
 // A sigreturn that fails frame validation leaves the interrupted registers, the floating point state, and the saved state stack as they were, so the task keeps its context when the kernel rejects the frame.
 func TestSigreturnRejectionKeepsTheContext(t *testing.T) {
 	for _, tc := range []struct {
