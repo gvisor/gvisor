@@ -16,6 +16,7 @@ package systrap
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -45,11 +46,7 @@ func TestVerifySeccompNotifyFDListener(t *testing.T) {
 	if !seccompNotifyIsSupported {
 		t.Skip("seccomp user notification is not supported")
 	}
-	notify := as.(*subprocess).syscallThread.seccompNotify.Load()
-	if notify < 0 {
-		t.Skip("no seccomp listener: the host filter chain already has one")
-	}
-	fd := uintptr(notify)
+	fd := uintptr(as.(*subprocess).syscallThread.seccompNotify.Load())
 	if err := verifySeccompNotifyFD(fd); err != nil {
 		t.Errorf("verifySeccompNotifyFD(listener) = %v, want nil", err)
 	}
@@ -123,11 +120,7 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 	if !seccompNotifyIsSupported {
 		t.Skip("seccomp user notification is not supported")
 	}
-	notify := as.(*subprocess).syscallThread.seccompNotify.Load()
-	if notify < 0 {
-		t.Skip("no seccomp listener: the host filter chain already has one")
-	}
-	owned := uintptr(notify)
+	owned := uintptr(as.(*subprocess).syscallThread.seccompNotify.Load())
 	if fd, err := ownSeccompNotifyFD(owned); err == nil {
 		t.Fatalf("ownSeccompNotifyFD(%d) = %d for an FD that has an owner, want error", owned, fd)
 	}
@@ -294,10 +287,10 @@ func switchToUserCode(s *Systrap, as platform.AddressSpace) error {
 	return nil
 }
 
-// TestSeccompNotifyEBUSYFallsBackToFutexLoop runs
+// TestSeccompNotifyEBUSYRejectsAddressSpace runs
 // TestSeccompNotifyEBUSYChild in a separate process, because seccomp filters
 // can't be removed from a process once installed.
-func TestSeccompNotifyEBUSYFallsBackToFutexLoop(t *testing.T) {
+func TestSeccompNotifyEBUSYRejectsAddressSpace(t *testing.T) {
 	if os.Getenv(seccompNotifyBusyChildEnv) != "" {
 		t.Skip("running inside the seccomp-notify busy child process")
 	}
@@ -316,15 +309,12 @@ func TestSeccompNotifyEBUSYFallsBackToFutexLoop(t *testing.T) {
 	}
 }
 
-// TestSeccompNotifyEBUSYChild verifies that systrap falls back to the futex
-// loop of the stub threads when the filter chain of the host process already
-// has a seccomp listener, so that the kernel refuses the listener of a stub
-// thread with EBUSY. It also verifies that a stub process created after the
-// last listener FD of the chain closes installs a seccomp-notify listener
-// again.
+// TestSeccompNotifyEBUSYChild verifies that address space creation fails with
+// EBUSY while the host filter chain has a listener and succeeds after the
+// last listener FD closes.
 func TestSeccompNotifyEBUSYChild(t *testing.T) {
 	if os.Getenv(seccompNotifyBusyChildEnv) == "" {
-		t.Skip("runs only as a child of TestSeccompNotifyEBUSYFallsBackToFutexLoop")
+		t.Skip("runs only as a child of TestSeccompNotifyEBUSYRejectsAddressSpace")
 	}
 	// A seccomp filter belongs to the thread that installs it, and the stub
 	// processes are created on the thread of this goroutine.
@@ -359,39 +349,13 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 	if !seccompNotifyIsSupported {
 		t.Fatal("seccompNotifyIsSupported = false, want true: the filter chain returned EBUSY for a seccomp listener")
 	}
-	if seccompNotifyBusyLogged.Load() {
-		t.Fatal("seccompNotifyBusyLogged is set before any subprocess is created")
+	for i := range 2 {
+		if _, err := s.NewAddressSpace(platform.AddressSpaceOptions{}); !errors.Is(err, unix.EBUSY) {
+			t.Fatalf("NewAddressSpace attempt %d with a busy listener: got %v, want %v", i+1, err, unix.EBUSY)
+		}
 	}
 
-	var spaces [2]*subprocess
-	for i := range spaces {
-		as, err := s.NewAddressSpace(platform.AddressSpaceOptions{})
-		if err != nil {
-			t.Fatalf("address space %d: NewAddressSpace: %v", i, err)
-		}
-		sp := as.(*subprocess)
-		spaces[i] = sp
-		if got := sp.syscallThread.seccompNotify.Load(); got != -1 {
-			t.Fatalf("address space %d: syscallThread.seccompNotify = %d, want -1", i, got)
-		}
-		if err := mapAndUnmapPage(s, as); err != nil {
-			t.Fatalf("address space %d: map and unmap a page: %v", i, err)
-		}
-		if err := switchToUserCode(s, as); err != nil {
-			t.Fatalf("address space %d: guest syscall: %v", i, err)
-		}
-	}
-	if !seccompNotifyBusyLogged.Load() {
-		t.Fatal("seccompNotifyBusyLogged = false, want true: no stub thread hit EBUSY")
-	}
-	if tgid := spaces[0].syscallThread.thread.tgid; tgid == spaces[1].syscallThread.thread.tgid {
-		t.Errorf("both address spaces use the stub process of TGID %d, want a new stub process per address space", tgid)
-	}
-
-	// Closing the last reference to the listener FD detaches the notifier,
-	// so the kernel accepts a listener again and a fresh stub process
-	// installs one instead of falling back to the futex loop.
-	var recovered *subprocess
+	wantOwned := 0
 	if ownListener {
 		if err := unix.Close(int(listener)); err != nil {
 			t.Fatalf("close the seccomp listener: %v", err)
@@ -400,14 +364,8 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		if err != nil {
 			t.Fatalf("address space after the listener release: NewAddressSpace: %v", err)
 		}
-		recovered = as.(*subprocess)
-		if got := recovered.syscallThread.seccompNotify.Load(); got < 0 {
+		if got := as.(*subprocess).syscallThread.seccompNotify.Load(); got < 0 {
 			t.Fatalf("address space after the listener release: syscallThread.seccompNotify = %d, want >= 0", got)
-		}
-		for _, sp := range spaces {
-			if tgid := recovered.syscallThread.thread.tgid; tgid == sp.syscallThread.thread.tgid {
-				t.Errorf("address space after the listener release reuses the stub process of TGID %d, want a new stub process", tgid)
-			}
 		}
 		if err := mapAndUnmapPage(s, as); err != nil {
 			t.Fatalf("address space after the listener release: map and unmap a page: %v", err)
@@ -415,23 +373,11 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		if err := switchToUserCode(s, as); err != nil {
 			t.Fatalf("address space after the listener release: guest syscall: %v", err)
 		}
+		as.Release()
+		// The pool retains the recovered address space and its listener.
+		wantOwned = 1
 	} else {
 		t.Log("the filter chain listener is not owned by this process; listener recovery is not verified")
-	}
-	wantOwned := 0
-	for _, sp := range spaces {
-		if sp.syscallThread.seccompNotify.Load() >= 0 {
-			wantOwned++
-		}
-	}
-	if recovered != nil && recovered.syscallThread.seccompNotify.Load() >= 0 {
-		wantOwned++
-	}
-	for _, sp := range spaces {
-		sp.Release()
-	}
-	if recovered != nil {
-		recovered.Release()
 	}
 
 	seccompNotifyFDs.mu.Lock()
