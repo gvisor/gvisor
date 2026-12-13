@@ -31,6 +31,7 @@ type numberedDump struct {
 	closed    int
 	limits    []int
 	failAt    int
+	failAfter int
 }
 
 func (d *numberedDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit int) (bool, *syserr.Error) {
@@ -40,6 +41,9 @@ func (d *numberedDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, lim
 	}
 	m := chunk.AddMessage(linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE})
 	m.Put(primitive.AllocateInt32(int32(d.next)))
+	if d.next == d.failAfter {
+		return false, syserr.ErrInvalidArgument
+	}
 	d.next++
 	return d.next < d.end, nil
 }
@@ -140,19 +144,36 @@ func TestDumpRestoreTerminatesInterruptedSequence(t *testing.T) {
 	}
 }
 
-func TestDumpContinuationReportsErrorInTerminator(t *testing.T) {
-	s := dumpTestSocket(t)
-	ctx := context.Background()
-	d := &numberedDump{next: 1, end: 4, failAt: 2}
-	if err := s.StartDump(ctx, nlmsg.NewMessageSet(11, 21), d); err != nil {
-		t.Fatalf("start dump: %v", err)
-	}
-	want := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: 21, PortID: 11}
-	receiveDumpMessage(t, s, false, want, 1)
-	s.dumpAfterRecv(ctx, 512, false)
-	want.Type = linux.NLMSG_DONE
-	receiveDumpMessage(t, s, false, want, -int32(syserr.ErrInvalidArgument.ToLinux()))
-	if d.closed != 1 {
-		t.Errorf("failed dump cursor closed %d times, want 1", d.closed)
+func TestDumpErrorFollowsProducedRecords(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failAt    int
+		failAfter int
+		records   int
+	}{
+		{name: "empty first chunk", failAt: 1, records: 0},
+		{name: "partial first chunk", failAfter: 1, records: 1},
+		{name: "empty continuation", failAt: 2, records: 1},
+		{name: "partial continuation", failAfter: 2, records: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := dumpTestSocket(t)
+			ctx := context.Background()
+			d := &numberedDump{next: 1, end: 4, failAt: tc.failAt, failAfter: tc.failAfter}
+			ms := nlmsg.NewMessageSet(11, 21)
+			if err := s.StartDump(ctx, ms, d); err != nil || !ms.DumpStarted {
+				t.Fatalf("start dump = %v, started = %t; want nil, true", err, ms.DumpStarted)
+			}
+			want := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: 21, PortID: 11}
+			for i := range tc.records {
+				receiveDumpMessage(t, s, false, want, int32(i+1))
+				s.dumpAfterRecv(ctx, 512, false)
+			}
+			want.Type = linux.NLMSG_DONE
+			receiveDumpMessage(t, s, false, want, -int32(syserr.ErrInvalidArgument.ToLinux()))
+			if d.closed != 1 {
+				t.Errorf("failed dump cursor closed %d times, want 1", d.closed)
+			}
+		})
 	}
 }

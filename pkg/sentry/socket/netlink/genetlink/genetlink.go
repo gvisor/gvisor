@@ -163,8 +163,7 @@ type Dumper interface {
 	// left, so that the dump makes progress. It reports true when a later
 	// call can add more messages. It reports false after the last message,
 	// and a call that adds nothing and reports false ends the dump. An error
-	// ends the dump too: the socket answers the request with it when the first
-	// chunk fails, and it sends the error in NLMSG_DONE otherwise.
+	// ends the dump with NLMSG_DONE after any messages added to the chunk.
 	DumpChunk(ctx context.Context, chunk *Chunk) (more bool, err *syserr.Error)
 
 	// DumpDone releases the state of the dump. The socket calls it once,

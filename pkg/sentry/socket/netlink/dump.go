@@ -36,6 +36,7 @@ type Dumper interface {
 	// DumpChunk appends complete messages whose combined aligned size is at
 	// most limit. One message may exceed the limit if it cannot be split.
 	// Reporting more requires appending at least one message.
+	// An error ends the dump with NLMSG_DONE after any appended messages.
 	DumpChunk(ctx context.Context, chunk *nlmsg.MessageSet, limit int) (more bool, err *syserr.Error)
 
 	// DumpDone releases resources on completion or cancellation.
@@ -91,17 +92,8 @@ func (s *Socket) StartDump(ctx context.Context, ms *nlmsg.MessageSet, dumper Dum
 		return syserr.ErrBusy
 	}
 	d.seq, d.portID = ms.Seq, ms.PortID
-	chunk := nlmsg.NewMessageSet(ms.PortID, ms.Seq)
-	chunk.Multi = true
-	more, err := dumper.DumpChunk(ctx, chunk, min(max(d.maxRecvLen, minDumpChunkBytes), maxDumpChunkBytes))
-	if err != nil {
-		return err
-	}
-	if more && len(chunk.Messages) == 0 {
-		return syserr.ErrInvalidArgument
-	}
 	d.dumper = dumper
-	d.setChunk(chunk, more, nil)
+	d.nextChunk(ctx)
 	d.flush(ctx, s.connection)
 	ms.DumpStarted = true
 	return nil
@@ -116,22 +108,23 @@ func (s *Socket) dumpAfterRecv(ctx context.Context, recvLen int64, peek bool) {
 		return
 	}
 	if len(d.pending) == 0 && d.dumper != nil {
-		chunk := nlmsg.NewMessageSet(d.portID, d.seq)
-		chunk.Multi = true
-		more, err := d.dumper.DumpChunk(ctx, chunk, min(max(d.maxRecvLen, minDumpChunkBytes), maxDumpChunkBytes))
-		d.setChunk(chunk, more, err)
+		d.nextChunk(ctx)
 	}
 	d.flush(ctx, s.connection)
 }
 
 // +checklocks:d.mu
-func (d *dumpState) setChunk(chunk *nlmsg.MessageSet, more bool, err *syserr.Error) {
+func (d *dumpState) nextChunk(ctx context.Context) {
+	chunk := nlmsg.NewMessageSet(d.portID, d.seq)
+	chunk.Multi = true
+	more, err := d.dumper.DumpChunk(ctx, chunk, min(max(d.maxRecvLen, minDumpChunkBytes), maxDumpChunkBytes))
 	if more && err == nil && len(chunk.Messages) == 0 {
 		err = syserr.ErrInvalidArgument
 	}
 	if err != nil {
 		d.result = -int32(err.ToLinux())
-	} else if len(chunk.Messages) != 0 {
+	}
+	if len(chunk.Messages) != 0 {
 		d.pending = finalizeMessages(chunk.Messages)
 	}
 	if !more || err != nil {
