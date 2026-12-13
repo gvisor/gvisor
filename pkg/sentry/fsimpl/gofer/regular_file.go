@@ -261,7 +261,7 @@ func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence,
 	n, err := src.CopyInTo(ctx, rw)
 	if rw.direct && n > 0 {
 		end, _ := hostarch.PageRoundUp(uint64(offset) + uint64(n))
-		d.invalidateWrittenPages(memmap.MappableRange{Start: hostarch.PageRoundDown(uint64(offset)), End: end})
+		rw.invalidateWrittenPages(memmap.MappableRange{Start: hostarch.PageRoundDown(uint64(offset)), End: end})
 	}
 	if err != nil {
 		return n, offset + n, err
@@ -297,20 +297,13 @@ func (fd *regularFileFD) pwriteOnce(ctx context.Context, src usermem.IOSequence,
 	return n, offset + n, nil
 }
 
-func (d *dentry) invalidateWrittenPages(mr memmap.MappableRange) {
-	var freed []memmap.FileRange
-	d.inode.dataMu.Lock()
-	d.inode.dirty.KeepClean(mr)
-	d.inode.cache.RemoveRangeWith(mr, func(cseg fsutil.FileRangeIterator) {
-		freed = append(freed, cseg.FileRange())
-	})
-	d.inode.dataMu.Unlock()
-
-	d.inode.mapsMu.Lock()
-	d.inode.mappings.Invalidate(mr, memmap.InvalidateOpts{})
-	d.inode.mapsMu.Unlock()
-	for _, fr := range freed {
-		d.inode.fs.mf.DecRef(fr)
+func (rw *dentryReadWriter) invalidateWrittenPages(mr memmap.MappableRange) {
+	i := rw.d.inode
+	i.mapsMu.Lock()
+	i.mappings.Invalidate(mr, memmap.InvalidateOpts{})
+	i.mapsMu.Unlock()
+	for _, fr := range rw.freed {
+		i.fs.mf.DecRef(fr)
 	}
 }
 
@@ -329,6 +322,7 @@ type dentryReadWriter struct {
 	off       uint64
 	direct    bool
 	syncWrite bool
+	freed     []memmap.FileRange
 }
 
 var dentryReadWriterPool = sync.Pool{
@@ -349,6 +343,7 @@ func getDentryReadWriter(ctx context.Context, d *dentry, offset int64) *dentryRe
 func putDentryReadWriter(rw *dentryReadWriter) {
 	rw.ctx = nil
 	rw.d = nil
+	rw.freed = rw.freed[:0]
 	dentryReadWriterPool.Put(rw)
 }
 
@@ -472,15 +467,15 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 		return 0, nil
 	}
 
-	// If we have a mmappable host FD (which must be used here to ensure
-	// coherence with memory-mapped I/O), or if InteropModeShared is in effect
-	// (which prevents us from caching file contents), or if the file was
-	// opened with O_DIRECT, write directly to dentry.writeHandle()
-	// without locking dentry.dataMu.
+	// Host mappings and shared files bypass the sentry cache.
 	rw.d.inode.handleMu.RLock()
 	defer rw.d.inode.handleMu.RUnlock()
 	h := rw.d.inode.writeHandle()
-	if (rw.d.inode.mmapFD.RacyLoad() >= 0 && !rw.d.inode.fs.opts.forcePageCache) || rw.d.inode.fs.opts.interop == InteropModeShared || rw.direct {
+	hostMapped := rw.d.inode.mmapFD.RacyLoad() >= 0 && !rw.d.inode.fs.opts.forcePageCache
+	if rw.direct && !hostMapped && rw.d.inode.fs.mayCachePagesInMemoryFile() {
+		return rw.writeDirectCached(&h, srcs)
+	}
+	if hostMapped || rw.d.inode.fs.opts.interop == InteropModeShared {
 		n, err := h.writeFromBlocksAt(rw.ctx, srcs, rw.off)
 		if n == 0 {
 			return 0, err
@@ -596,6 +591,86 @@ exitLoop:
 		}
 	}
 	return done, retErr
+}
+
+// writeDirectCached serializes the backing write with cache fills and writeback.
+// Detached pages remain referenced until CopyInTo releases the source mappings
+// and invalidateWrittenPages can invalidate translations without holding MM locks.
+func (rw *dentryReadWriter) writeDirectCached(h *handle, srcs safemem.BlockSeq) (uint64, error) {
+	i := rw.d.inode
+	i.dataMu.Lock()
+	defer i.dataMu.Unlock()
+	start := rw.off
+	var buf []byte
+	var err error
+	for !srcs.IsEmpty() {
+		page := hostarch.PageRoundDown(rw.off)
+		dirty := i.dirty.LowerBoundSegment(page)
+		blocks := srcs
+		var cached safemem.BlockSeq
+		var copyErr error
+		if dirty.Ok() && hostarch.PageRoundDown(dirty.Start()) <= page {
+			// A writable translation can dirty any byte after the preflush.
+			// Stage a bounded span so even a short write can merge its exact
+			// payload without rereading mutable or aliased user memory.
+			if buf == nil {
+				buf = make([]byte, min(srcs.NumBytes(), 64<<10))
+			}
+			seg := i.cache.FindSegment(rw.off)
+			end := min(seg.End(), rw.off+srcs.NumBytes(), rw.off+uint64(len(buf)))
+			if rw.off != page {
+				end = min(end, page+uint64(hostarch.PageSize))
+			}
+			cached, err = i.fs.mf.MapInternal(seg.FileRangeOf(memmap.MappableRange{Start: rw.off, End: end}), hostarch.Write)
+			if err != nil {
+				break
+			}
+			blocks = safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf[:end-rw.off]))
+			var copied uint64
+			copied, copyErr = safemem.CopySeq(blocks, srcs)
+			if copied == 0 {
+				err = copyErr
+				break
+			}
+			blocks = blocks.TakeFirst64(copied)
+		} else if dirty.Ok() {
+			blocks = blocks.TakeFirst64(hostarch.PageRoundDown(dirty.Start()) - rw.off)
+		}
+
+		var n uint64
+		n, err = h.writeFromBlocksAt(rw.ctx, blocks, rw.off)
+		if n == 0 {
+			break
+		}
+		end := rw.off + n
+		dropEnd, _ := hostarch.PageRoundUp(end)
+		if !cached.IsEmpty() && (rw.off != page || end != dropEnd) {
+			dropEnd = hostarch.PageRoundDown(end - 1)
+			skip := max(dropEnd, rw.off) - rw.off
+			// Both the MemoryFile and the snapshot are safe blocks.
+			safemem.CopySeq(cached.DropFirst64(skip), blocks.TakeFirst64(n).DropFirst64(skip))
+		}
+		if page < dropEnd {
+			mr := memmap.MappableRange{Start: page, End: dropEnd}
+			i.dirty.KeepClean(mr)
+			i.cache.RemoveRangeWith(mr, func(seg fsutil.FileRangeIterator) {
+				rw.freed = append(rw.freed, seg.FileRange())
+			})
+		}
+		rw.off = end
+		if err != nil || n != blocks.NumBytes() {
+			break
+		}
+		if copyErr != nil {
+			err = copyErr
+			break
+		}
+		srcs = srcs.DropFirst64(n)
+	}
+	if rw.off != start && rw.off > i.size.Load() {
+		i.size.Store(rw.off)
+	}
+	return rw.off - start, err
 }
 
 type writebackCursor struct {

@@ -15,6 +15,7 @@
 package gofer
 
 import (
+	"bytes"
 	"os"
 	"testing"
 
@@ -170,6 +171,67 @@ func TestDirectWriteFromOverlappingMapping(t *testing.T) {
 	d.inode.dataMu.RUnlock()
 	if cached {
 		t.Fatal("direct write left its source page cached")
+	}
+}
+
+type dirtyingSource struct {
+	mappedIO
+	value byte
+}
+
+func (s dirtyingSource) CopyInTo(ctx context.Context, ars hostarch.AddrRangeSeq, dst safemem.Writer, opts usermem.IOOpts) (int64, error) {
+	page, err := s.blocks(ctx, hostarch.ReadWrite)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := safemem.CopySeq(page.DropFirst64(1024), safemem.BlockSeqOf(safemem.BlockFromSafeSlice([]byte{s.value}))); err != nil {
+		return 0, err
+	}
+	return s.IO.CopyInTo(ctx, ars, dst, opts)
+}
+
+func TestDirectWritePreservesMappedStoreAfterPreflush(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "mapped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { file.Close() })
+	if err := file.Truncate(int64(hostarch.PageSize)); err != nil {
+		t.Fatal(err)
+	}
+	server := &recycledInoConnImpl{
+		backingFile: file,
+		targetStat: lisafs.Statx{
+			Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+			Mode: linux.S_IFREG | 0666, Ino: 50, DevMinor: 1, Size: uint64(hostarch.PageSize),
+		},
+	}
+	ctx, creds, vfsObj, root := mountTestGoferFS(t, server, "cache=fscache")
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_DIRECT})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(ctx)
+	d := fd.Dentry().Impl().(*dentry)
+	want := make([]byte, hostarch.PageSize)
+	for j, off := range []int64{0, int64(hostarch.PageSize) - 512} {
+		value := byte(0x7e + j)
+		data := bytes.Repeat([]byte{0x5a}, 512)
+		src := usermem.BytesIOSequence(data)
+		src.IO = dirtyingSource{mappedIO: mappedIO{IO: src.IO, d: d}, value: value}
+		if n, err := fd.PWrite(ctx, src, off, vfs.WriteOptions{}); n != int64(len(data)) || err != nil {
+			t.Fatalf("direct write at %d = (%d, %v), want (512, nil)", off, n, err)
+		}
+		if err := fd.Sync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		copy(want[off:], data)
+		want[1024] = value
+		got, err := os.ReadFile(file.Name())
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("file after direct write at %d and sync lost direct or mapped data: %v", off, err)
+		}
 	}
 }
 
