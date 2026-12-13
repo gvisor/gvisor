@@ -807,6 +807,12 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 		Mode:    pgalloc.AllocateAndWritePopulate,
 	}, h.readToBlocksAt)
 
+	if at.Write {
+		// Keep read-ahead, but require a separate write fault to dirty it.
+		optional = required
+		d.inode.writeFaults++
+	}
+
 	var ts []memmap.Translation
 	var translatedEnd uint64
 	for seg := d.inode.cache.FindSegment(required.Start); seg.Ok() && seg.Start() < required.End; seg, _ = seg.NextNonEmpty() {
@@ -838,6 +844,43 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 		return ts, &memmap.BusError{io.EOF}
 	}
 	return ts, nil
+}
+
+// invalidateWritableTranslations makes the next mapped write fault again.
+// Invalidate takes mm.activeMu, which precedes handleMu and dataMu.
+func (i *inode) invalidateWritableTranslations() {
+	i.mapsMu.Lock()
+	defer i.mapsMu.Unlock()
+	if i.mappings.IsEmpty() {
+		return
+	}
+	i.dataMu.Lock()
+	defer i.dataMu.Unlock()
+	for seg := i.dirty.FirstSegment(); seg.Ok(); {
+		if !seg.Value().Keep {
+			seg = seg.NextSegment()
+			continue
+		}
+		mr := memmap.MappableRange{
+			Start: hostarch.PageRoundDown(seg.Start()),
+			End:   hostarch.MustPageRoundUp(seg.End()),
+		}
+		faults := i.writeFaults
+		i.dataMu.Unlock()
+		i.mappings.Invalidate(mr, memmap.InvalidateOpts{})
+		i.dataMu.Lock()
+		if faults == i.writeFaults {
+			// Pins can outlive invalidation. Only the cache may still hold
+			// a reference; a new writable translation would change writeFaults.
+			for cseg := i.cache.LowerBoundSegment(mr.Start); cseg.Ok() && cseg.Start() < mr.End; cseg = cseg.NextSegment() {
+				r := cseg.Range().Intersect(mr)
+				if i.fs.mf.HasUniqueRef(cseg.FileRangeOf(r)) {
+					i.dirty.AllowClean(r)
+				}
+			}
+		}
+		seg = i.dirty.LowerBoundSegment(mr.End)
+	}
 }
 
 func maxFillRange(required, optional memmap.MappableRange) memmap.MappableRange {

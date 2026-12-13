@@ -58,7 +58,8 @@ func TestGoferCachedMappingWritebackChargesDirtyingGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { file.Close() })
-	size := uint64(hostarch.PageSize)
+	page := uint64(hostarch.PageSize)
+	size := 2 * page
 	if err := file.Truncate(int64(size)); err != nil {
 		t.Fatal(err)
 	}
@@ -80,20 +81,37 @@ func TestGoferCachedMappingWritebackChargesDirtyingGroup(t *testing.T) {
 	writer, flusher := &testIOAccountant{}, &testIOAccountant{}
 	account := &kernel.TaskIOAccounting{Cgroup: writer}
 	task := context.WithValue(ctx, kernel.CtxTaskIOAccounting, account)
-	mr := memmap.MappableRange{End: size}
-	if _, err := d.Translate(task, mr, mr, hostarch.ReadWrite); err != nil {
+	ms := &recordingMappingSpace{}
+	ar := hostarch.AddrRange{End: hostarch.Addr(size)}
+	if err := d.AddMapping(ctx, ms, ar, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	required := memmap.MappableRange{End: page}
+	optional := memmap.MappableRange{End: size}
+	if _, err := d.Translate(task, required, optional, hostarch.ReadWrite); err != nil {
 		t.Fatal(err)
 	}
 	account.Cgroup = flusher
-	if err := fd.Sync(task); err != nil {
+	for range 2 {
+		if err := fd.Sync(task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(ms.inv) != 1 || ms.inv[0] != (hostarch.AddrRange{End: hostarch.Addr(page)}) {
+		t.Fatalf("fsync invalidations = %v, want only the faulted page", ms.inv)
+	}
+	if server.writeCalls.Load() != 1 || writer.writeBytes != page || writer.writes != 1 || flusher.writes != 0 {
+		t.Fatalf("two fsyncs: writes = %d, writer = %+v, flusher = %+v, want one page charged to writer", server.writeCalls.Load(), writer, flusher)
+	}
+	account.Cgroup = writer
+	if _, err := d.Translate(task, required, optional, hostarch.ReadWrite); err != nil {
 		t.Fatal(err)
 	}
-	if writer.writeBytes != size || writer.writes != 1 || flusher.writes != 0 {
-		t.Fatalf("fsync: writer = %+v, flusher = %+v, want one page charged to writer", writer, flusher)
-	}
-	d.inode.Evict(ctx, pgalloc.EvictableRange{End: size})
-	if writer.writeBytes != 2*size || writer.writes != 2 || flusher.writes != 0 {
-		t.Fatalf("eviction: writer = %+v, flusher = %+v, want both pages charged to writer", writer, flusher)
+	account.Cgroup = flusher
+	d.RemoveMapping(ctx, ms, ar, 0, true)
+	d.inode.Evict(task, pgalloc.EvictableRange{End: size})
+	if writer.writeBytes != 2*page || writer.writes != 2 || flusher.writes != 0 {
+		t.Fatalf("eviction after a second write fault: writer = %+v, flusher = %+v, want two pages charged to writer", writer, flusher)
 	}
 }
 

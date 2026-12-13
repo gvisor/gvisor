@@ -1070,6 +1070,10 @@ type inode struct {
 	// tracks dirty segments in cache. dirty is protected by dataMu.
 	dirty fsutil.DirtySet
 
+	// writeFaults counts writable cache translations under dataMu so that
+	// sync can detect new writers while invalidating old translations.
+	writeFaults uint64 `state:"nosave"`
+
 	// If this inode represents a deleted regular file, savedDeletedData is used
 	// to store file data for save/restore.
 	savedDeletedData []byte
@@ -2620,6 +2624,7 @@ func (d *dentry) syncRemoteFileLocked(ctx context.Context, dataOnly bool) error 
 }
 
 func (d *dentry) syncCachedFile(ctx context.Context, forFilesystemSync bool, dataOnly bool) error {
+	d.inode.invalidateWritableTranslations()
 	d.inode.handleMu.RLock()
 	defer d.inode.handleMu.RUnlock()
 	if d.inode.isWriteHandleOk() {
