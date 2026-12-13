@@ -553,6 +553,24 @@ func TestRejectedAckKeepsInitiatorResetForReopen(t *testing.T) {
 // connection ignores and the SYN-ACK that answers it restart the handshake, and
 // the reconnected flow reaches the established state.
 func TestResetConnectionResynchronizesOnSYNACK(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		synDataLen int
+		ack        uint32
+		want       tcpconntrack.Result
+	}{
+		{"SYN without data", 0, 9001, tcpconntrack.ResultAlive},
+		{"SYN data acknowledged", 10, 9011, tcpconntrack.ResultAlive},
+		{"SYN data not acknowledged", 10, 9001, tcpconntrack.ResultReset},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkResetHandshake(t, tc.synDataLen, tc.ack, tc.want)
+		})
+	}
+}
+
+func checkResetHandshake(t *testing.T, synDataLen int, ack uint32, want tcpconntrack.Result) {
+	t.Helper()
 	tcb := connected(t, 1000, 5000, 30000, 30000)
 
 	// Send a RST from the responder, inside its window.
@@ -575,25 +593,28 @@ func TestResetConnectionResynchronizesOnSYNACK(t *testing.T) {
 		Flags:      header.TCPFlagSyn,
 		WindowSize: 30000,
 	})
-	if r := tcb.UpdateStateOriginal(tcp, dataLen(tcp)); r != tcpconntrack.ResultReset {
+	if r := tcb.UpdateStateOriginal(tcp, synDataLen); r != tcpconntrack.ResultReset {
 		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultReset)
 	}
 
-	// The responder answers the ignored SYN, which restarts the handshake.
+	// The SYN-ACK must acknowledge the entire SYN to restart the handshake.
 	tcp.Encode(&header.TCPFields{
 		SeqNum:     7000,
-		AckNum:     9001,
+		AckNum:     ack,
 		DataOffset: header.TCPMinimumSize,
 		Flags:      header.TCPFlagSyn | header.TCPFlagAck,
 		WindowSize: 30000,
 	})
-	if r := tcb.UpdateStateReply(tcp, dataLen(tcp)); r != tcpconntrack.ResultAlive {
-		t.Fatalf("Bad result: got %v, want %v", r, tcpconntrack.ResultAlive)
+	if got := tcb.UpdateStateReply(tcp, dataLen(tcp)); got != want {
+		t.Fatalf("SYN-ACK with ACK %d after %d bytes of SYN data: got %v, want %v", ack, synDataLen, got, want)
+	}
+	if want == tcpconntrack.ResultReset {
+		return
 	}
 
 	// The client completes the handshake.
 	tcp.Encode(&header.TCPFields{
-		SeqNum:     9001,
+		SeqNum:     ack,
 		AckNum:     7001,
 		DataOffset: header.TCPMinimumSize,
 		Flags:      header.TCPFlagAck,

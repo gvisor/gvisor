@@ -150,12 +150,12 @@ func (t *TCB) noteSegment(tcp header.TCP, dataLen int, replyDir bool) {
 	}
 }
 
-// answersIgnoredSYN reports whether tcp is a SYN-ACK that acknowledges the SYN
-// the connection ignored last.
+// answersIgnoredSYN reports whether tcp is a SYN-ACK that acknowledges the
+// entire ignored SYN, including any payload.
 func (t *TCB) answersIgnoredSYN(tcp header.TCP) bool {
 	const synAck = header.TCPFlagSyn | header.TCPFlagAck
 	return t.lastSYN && tcp.Flags()&synAck == synAck &&
-		seqnum.Value(tcp.AckNumber()) == t.ignoredSyn.iss.Add(1)
+		seqnum.Value(tcp.AckNumber()) == t.ignoredSyn.iss.Add(t.ignoredSyn.length)
 }
 
 // updateReset records a segment without leaving CLOSE. The old window may
