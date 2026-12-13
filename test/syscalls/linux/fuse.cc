@@ -673,11 +673,18 @@ TEST(FuseTest, SpliceWithDirectIOPreservesPageOffset) {
   const FileDescriptor writer(fds[1]);
   ASSERT_THAT(fcntl(writer.get(), F_SETPIPE_SZ, kPageSize),
               SyscallSucceedsWithValue(kPageSize));
-  loff_t offset = kPageSize - 1;
-  EXPECT_THAT(
-      splice(in.get(), &offset, writer.get(), nullptr, 2, SPLICE_F_NONBLOCK),
-      SyscallSucceedsWithValue(1));
-  EXPECT_EQ(offset, kPageSize);
+  const bool native = GvisorPlatform() == Platform::kNative;
+  const loff_t start = kPageSize - 1;
+  loff_t offset = start;
+  const ssize_t n =
+      splice(in.get(), &offset, writer.get(), nullptr, 2, SPLICE_F_NONBLOCK);
+  if (native) {
+    // Some native kernels copy both bytes into a fresh pipe page.
+    ASSERT_THAT(n, SyscallSucceedsWithValue(AnyOf(1, 2)));
+  } else {
+    ASSERT_THAT(n, SyscallSucceedsWithValue(1));
+  }
+  EXPECT_EQ(offset, start + n);
 }
 
 // A LOOKUP reply with a zero node ID is a negative entry; a zero node ID on a
