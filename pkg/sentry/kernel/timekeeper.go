@@ -17,6 +17,7 @@ package kernel
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -305,6 +306,33 @@ func (t *Timekeeper) Prime() {
 	t.updaterState.Store(updaterActive)
 }
 
+// clampMonotonic applies the same floor as GetTime. In particular, beforeSave
+// can read the old calibration long after Pause, just before Resume rebases it.
+// The VDSO treats cycles before the base as zero elapsed time, so move the
+// base to the first cycle at which the new calibration reaches the floor.
+func (p *vdsoParams) clampMonotonic(floor int64) {
+	if p.monotonicBaseRef >= floor {
+		return
+	}
+
+	const nsPerSecond = uint64(time.Second)
+	deltaNS := uint64(floor) - uint64(p.monotonicBaseRef)
+	hi, lo := bits.Mul64(deltaNS, p.monotonicFrequency)
+	lo, carry := bits.Add64(lo, nsPerSecond-1, 0)
+	hi += carry
+	if hi >= nsPerSecond {
+		p.monotonicReady = 0
+		return
+	}
+	cycles, _ := bits.Div64(hi, lo, nsPerSecond)
+	if cycles > math.MaxInt64 || p.monotonicBaseCycles > math.MaxInt64-int64(cycles) {
+		p.monotonicReady = 0
+		return
+	}
+	p.monotonicBaseRef = floor
+	p.monotonicBaseCycles += int64(cycles)
+}
+
 // vdsoParamsLocked returns the VDSO parameters for the clock parameters in res.
 //
 // Preconditions: updateMu must be held
@@ -315,6 +343,7 @@ func (t *Timekeeper) vdsoParamsLocked(res sentrytime.UpdateResult) vdsoParams {
 		p.monotonicBaseCycles = int64(res.Monotonic.BaseCycles)
 		p.monotonicBaseRef = int64(res.Monotonic.BaseRef) + t.monotonicOffset
 		p.monotonicFrequency = res.Monotonic.Frequency
+		p.clampMonotonic(t.monotonicLowerBound.Load())
 		p.boottimeOffset = t.boottimeOffset
 	}
 	if res.RealtimeOk {
