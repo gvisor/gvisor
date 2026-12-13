@@ -35,6 +35,25 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform/kvm/testutil"
 )
 
+func TestBluepillSIGILLEntry(t *testing.T) {
+	kvmTest(t, nil, func(c *vCPU) bool {
+		// Get can return in guest mode. Start at host EL0 so the read of
+		// TPIDR_EL1 must raise SIGILL instead of succeeding in the guest.
+		redpill()
+		before := c.guestExits.Load()
+		bluepill(c)
+		el := currentEL()
+		redpill()
+		if el != 1 {
+			t.Errorf("bluepill resumed at EL%d, want guest EL1", el)
+		}
+		if exits := c.guestExits.Load() - before; exits != 1 {
+			t.Errorf("bluepill/redpill caused %d guest exits, want 1", exits)
+		}
+		return false
+	})
+}
+
 func TestKernelTLS(t *testing.T) {
 	bluepillTest(t, func(c *vCPU) {
 		if !testutil.TLSWorks() {
