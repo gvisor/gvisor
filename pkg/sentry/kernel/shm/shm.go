@@ -662,52 +662,44 @@ func (s *Shm) HasDeferredCommit() bool {
 	return s.deferred != nil
 }
 
-// WriteReservation holds the charge for a possible write into shared memory.
-type WriteReservation struct {
-	s  *Shm
-	mr memmap.MappableRange
-}
-
 // PrepareWrite maps the writable prefix without publishing speculative pages
 // as translations. The caller must hold a reference to s until it calls
-// Finish on each nonempty result. Requires HasDeferredCommit().
-func (s *Shm) PrepareWrite(ctx context.Context, mr memmap.MappableRange) (safemem.BlockSeq, WriteReservation, error) {
+// FinishWrite on each nonempty result. Requires HasDeferredCommit().
+func (s *Shm) PrepareWrite(ctx context.Context, mr memmap.MappableRange) (safemem.BlockSeq, error) {
 	if mr.Start >= s.effectiveSize {
-		return safemem.BlockSeq{}, WriteReservation{}, linuxerr.EFAULT
+		return safemem.BlockSeq{}, linuxerr.EFAULT
 	}
 	requestedEnd := mr.End
 	mr.End = min(mr.End, s.effectiveSize)
 	mr.End = s.reservePages(ctx, mr, reserveWrite)
 	if mr.End == mr.Start {
-		return safemem.BlockSeq{}, WriteReservation{}, linuxerr.EFAULT
+		return safemem.BlockSeq{}, linuxerr.EFAULT
 	}
-	r := WriteReservation{s, mr}
 	blocks, err := s.mf.MapInternal(memmap.FileRange{Start: s.fr.Start + mr.Start, End: s.fr.Start + mr.End}, hostarch.Write)
 	if err != nil {
-		r.Finish(0)
-		return safemem.BlockSeq{}, WriteReservation{}, err
+		s.FinishWrite(mr, 0)
+		return safemem.BlockSeq{}, err
 	}
 	if mr.End < requestedEnd {
 		err = linuxerr.EFAULT
 	}
-	return blocks, r, err
+	return blocks, err
 }
 
-// Finish retains only pages reached by the first n bytes of this write or
+// FinishWrite retains only pages reached by the first n bytes of this write or
 // by another access to the same segment.
-func (r WriteReservation) Finish(n uint64) {
-	n = min(n, r.mr.Length())
-	c := r.s.deferred
+func (s *Shm) FinishWrite(mr memmap.MappableRange, n uint64) {
+	c := s.deferred
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var release uint64
-	for off := hostarch.PageRoundDown(r.mr.Start); off < r.mr.End; off += uint64(hostarch.PageSize) {
+	for off := hostarch.PageRoundDown(mr.Start); off < mr.End; off += uint64(hostarch.PageSize) {
 		page := off >> hostarch.PageShift
 		refs := c.pending[page]
 		if refs == 0 {
 			continue
 		}
-		if n != 0 && off < r.mr.Start+n {
+		if n != 0 && off < mr.Start+n {
 			c.words[page/64] |= uint64(1) << (page % 64)
 			c.bytes += uint64(hostarch.PageSize)
 		} else if refs > 1 {
@@ -722,7 +714,7 @@ func (r WriteReservation) Finish(n uint64) {
 		c.pending = nil
 	}
 	if release != 0 {
-		r.s.commitPolicy.Unreserve(release)
+		s.commitPolicy.Unreserve(release)
 	}
 }
 

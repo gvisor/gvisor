@@ -1003,7 +1003,7 @@ func (t *ioBufTracker) flushSlow(prevN uint64, prevErr error) (uint64, error) {
 		return prevN, prevErr
 	}
 	for _, w := range t.shmWrites {
-		w.reservation.Finish(max(prevN, w.offset) - w.offset)
+		w.mappable.FinishWrite(w.mr, min(w.mr.Length(), max(prevN, w.offset)-w.offset))
 	}
 	// Flush dirty buffers to underlying memmap.Files.
 	rem := prevN

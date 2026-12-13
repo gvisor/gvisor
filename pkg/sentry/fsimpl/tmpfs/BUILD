@@ -93,6 +93,7 @@ go_library(
         "named_pipe.go",
         "pages_used_mutex.go",
         "regular_file.go",
+        "regular_file_commit.go",
         "save_restore.go",
         "socket_file.go",
         "symlink.go",

@@ -80,6 +80,11 @@ type regularFile struct {
 	// Protected by dataMu.
 	data fsutil.FileRangeSet
 
+	// pendingWrites counts speculative writers by page offset.
+	//
+	// Protected by dataMu.
+	pendingWrites map[uint64]uint64 `state:"nosave"`
+
 	// seals represents file seals on this inode.
 	//
 	// Protected by dataMu.
@@ -392,6 +397,22 @@ func (rf *regularFile) accountFaultPrefix(ctx context.Context, required memmap.M
 
 // Translate implements memmap.Mappable.Translate.
 func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	rf.dataMu.Lock()
+	defer rf.dataMu.Unlock()
+	if len(rf.pendingWrites) != 0 {
+		optional = required
+	}
+	ts, err := rf.translateLocked(ctx, required, optional)
+	if len(rf.pendingWrites) != 0 {
+		for _, tr := range ts {
+			rf.retainPagesLocked(tr.Source)
+		}
+	}
+	return ts, err
+}
+
+// +checklocks:rf.dataMu
+func (rf *regularFile) translateLocked(ctx context.Context, required, optional memmap.MappableRange) ([]memmap.Translation, error) {
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
 	mayHuge := rf.huge && rf.inode.fs.mf.HugepagesEnabled()
 
@@ -409,9 +430,6 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	if fillEnd := (required.End + faultAroundMask) &^ faultAroundMask; fillRange.End < fillEnd { // no overflow
 		fillRange.End = fillEnd
 	}
-
-	rf.dataMu.Lock()
-	defer rf.dataMu.Unlock()
 
 	// Constrain both allocation and translation to f.attr.Size (rounded up) to
 	// avoid pages that may be concurrently truncated.
@@ -459,7 +477,7 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	// application commits every page of the fill as soon as it touches it.
 	// Existing pages in the range make Fill() allocate small pages instead.
 	allocMode := pgalloc.AllocateUncommitted
-	if mayHuge && hostarch.IsHugePageAligned(fillRange.Start) && hostarch.IsHugePageAligned(fillRange.End) && pagesToFill<<hostarch.PageShift == fillRange.Length() {
+	if !rf.deferredCommit && mayHuge && hostarch.IsHugePageAligned(fillRange.Start) && hostarch.IsHugePageAligned(fillRange.End) && pagesToFill<<hostarch.PageShift == fillRange.Length() {
 		allocMode = pgalloc.AllocateCallerIndirectCommit
 	}
 	pagesAlloced, cerr := rf.data.Fill(ctx, required, fillRange, rf.size.RacyLoad(), rf.inode.fs.mf, pgalloc.AllocOpts{
@@ -644,6 +662,7 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize, end ui
 		return err
 	}
 
+	rf.retainPagesLocked(required)
 	oldSize := rf.size.Load()
 	if oldSize >= newSize {
 		return nil
@@ -987,6 +1006,9 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 		case seg.Ok():
 			fr := seg.FileRangeOf(seg.Range().Intersect(mr))
 			n, err := rw.writeToMF(fr, srcs)
+			if n != 0 {
+				rw.file.retainPagesLocked(memmap.MappableRange{Start: rw.off, End: rw.off + n})
+			}
 			done += n
 			rw.off += uint64(n)
 			srcs = srcs.DropFirst64(n)

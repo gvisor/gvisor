@@ -82,8 +82,17 @@ func (mm *MemoryManager) DetachShm(ctx context.Context, addr hostarch.Addr) erro
 	return nil
 }
 
-func (v *vma) deferredShm() *shm.Shm {
-	if s, ok := v.mappable.(*shm.Shm); ok && !v.private && s.HasDeferredCommit() {
+// A deferredMappable charges pages on first use. PrepareWrite reserves a
+// writable prefix without publishing translations. For every nonempty result,
+// FinishWrite must be called with that prefix and the number of bytes written.
+type deferredMappable interface {
+	HasDeferredCommit() bool
+	PrepareWrite(context.Context, memmap.MappableRange) (safemem.BlockSeq, error)
+	FinishWrite(memmap.MappableRange, uint64)
+}
+
+func (v *vma) deferredShm() deferredMappable {
+	if s, ok := v.mappable.(deferredMappable); ok && !v.private && s.HasDeferredCommit() {
 		return s
 	}
 	return nil
@@ -103,8 +112,9 @@ func (mm *MemoryManager) hasDeferredShmLocked(ars hostarch.AddrRangeSeq) bool {
 }
 
 type shmWrite struct {
-	reservation shm.WriteReservation
-	offset      uint64
+	mappable deferredMappable
+	mr       memmap.MappableRange
+	offset   uint64
 }
 
 // prepareShmCopyOutLocked prepares the writable prefix in iovec order. Deferred
@@ -129,12 +139,13 @@ func (mm *MemoryManager) prepareShmCopyOutLocked(ctx context.Context, ars hostar
 		ar.End = min(ar.End, vseg.End())
 		if s := vseg.ValuePtr().deferredShm(); s != nil {
 			var blocks safemem.BlockSeq
-			var r shm.WriteReservation
-			blocks, r, err = s.PrepareWrite(ctx, vseg.mappableRangeOf(ar))
+			mr := vseg.mappableRangeOf(ar)
+			blocks, err = s.PrepareWrite(ctx, mr)
 			if blocks.IsEmpty() {
 				break
 			}
-			t.shmWrites = append(t.shmWrites, shmWrite{r, uint64(total - ars.NumBytes())})
+			mr.End = mr.Start + blocks.NumBytes()
+			t.shmWrites = append(t.shmWrites, shmWrite{s, mr, uint64(total - ars.NumBytes())})
 			unbufBytes += blocks.NumBytes()
 			for ; !blocks.IsEmpty(); blocks = blocks.Tail() {
 				ims = append(ims, blocks.Head())

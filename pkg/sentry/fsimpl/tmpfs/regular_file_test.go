@@ -397,6 +397,24 @@ func checkShortSharedRead(t *testing.T, ctx context.Context, policy *mm.VMPolicy
 		t.Errorf("empty read at zero commit limit: got %d, %v, want 0, EOF", n, err)
 	}
 	policy.OvercommitRatio.Store(50)
+	empty := safemem.ReaderFunc(func(safemem.BlockSeq) (uint64, error) {
+		return 0, linuxerr.EAGAIN
+	})
+	if n, err := dst.CopyOutFrom(ctx, empty); n != 0 || err != linuxerr.EAGAIN {
+		t.Fatalf("empty receive: got %d, %v, want 0, EAGAIN", n, err)
+	}
+	if got := policy.CommittedBytes(); got != 0 {
+		t.Fatalf("empty receive charged %d bytes", got)
+	}
+	short := safemem.ReaderFunc(func(dsts safemem.BlockSeq) (uint64, error) {
+		return safemem.ZeroSeq(dsts.TakeFirst64(1))
+	})
+	if n, err := dst.CopyOutFrom(ctx, short); n != 1 || err != nil {
+		t.Fatalf("short receive: got %d, %v, want 1, nil", n, err)
+	}
+	if got := policy.CommittedBytes(); got != page {
+		t.Fatalf("short receive charged %d bytes, want %d", got, page)
+	}
 	if n, err := dst.CopyOutFrom(ctx, safemem.FromIOReader{Reader: bytes.NewReader([]byte{1})}); n != 1 || err != nil {
 		t.Fatalf("short read: got %d, %v, want 1, nil", n, err)
 	}
