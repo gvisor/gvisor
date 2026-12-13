@@ -172,6 +172,13 @@ func (m *Message) Put(v marshal.Marshallable) {
 	m.buf = append(m.buf, marshal.Marshal(v)...)
 }
 
+// PutAlignedBytes appends b and zero-pads the message to the next netlink
+// alignment boundary. The padding counts toward the message length.
+func (m *Message) PutAlignedBytes(b []byte) {
+	m.buf = append(m.buf, b...)
+	m.putZeros(alignPad(len(m.buf), linux.NLMSG_ALIGNTO))
+}
+
 // PutAttr adds v to the message as a netlink attribute.
 //
 // Preconditions: The serialized attribute (linux.NetlinkAttrHeaderSize +

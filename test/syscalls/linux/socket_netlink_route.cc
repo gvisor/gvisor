@@ -335,6 +335,78 @@ TEST(NetlinkRouteTest, GetLinkDumpWithAck) {
               SyscallFailsWithErrno(EAGAIN));
 }
 
+TEST(NetlinkRouteTest, GetLinkDumpAfterPeek) {
+  SKIP_IF(IsRunningWithHostinet());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  // A dump with only loopback has one data datagram before NLMSG_DONE.
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct {
+    struct nlmsghdr hdr;
+    struct ifinfomsg ifm;
+  } req = {};
+  InitNetlinkHdr(&req.hdr, sizeof(req), RTM_GETLINK, kSeq,
+                 NLM_F_REQUEST | NLM_F_DUMP);
+  ASSERT_NO_ERRNO(NetlinkRequest(fd, &req, sizeof(req)));
+
+  struct nlmsghdr reply;
+  ASSERT_THAT(recv(fd.get(), &reply, sizeof(reply), MSG_PEEK | MSG_DONTWAIT),
+              SyscallSucceedsWithValue(sizeof(reply)));
+  ASSERT_EQ(reply.nlmsg_type, RTM_NEWLINK);
+  ASSERT_EQ(reply.nlmsg_seq, kSeq);
+  ++req.hdr.nlmsg_seq;
+  ASSERT_NO_ERRNO(NetlinkRequest(fd, &req, sizeof(req)));
+
+  constexpr uint16_t kTypes[] = {RTM_NEWLINK, NLMSG_DONE};
+  for (uint32_t seq : {kSeq, kSeq + 1}) {
+    for (uint16_t type : kTypes) {
+      ASSERT_THAT(recv(fd.get(), &reply, sizeof(reply), MSG_DONTWAIT),
+                  SyscallSucceedsWithValue(sizeof(reply)));
+      EXPECT_EQ(reply.nlmsg_seq, seq);
+      EXPECT_EQ(reply.nlmsg_type, type);
+    }
+  }
+}
+
+TEST(NetlinkRouteTest, GetLinkErrorIncludesRequestPadding) {
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct {
+    struct nlmsghdr hdr;
+    uint8_t payload[NLMSG_ALIGNTO];
+  } req = {};
+  req.hdr.nlmsg_type = RTM_GETLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST;
+  req.hdr.nlmsg_seq = kSeq;
+  struct {
+    struct nlmsghdr hdr;
+    struct nlmsgerr err;
+    uint8_t payload[NLMSG_ALIGNTO];
+  } reply;
+
+  for (size_t len = 1; len <= sizeof(req.payload); ++len) {
+    SCOPED_TRACE(len);
+    req.hdr.nlmsg_len = NLMSG_LENGTH(len);
+    req.payload[len - 1] = len - 1;
+    ASSERT_NO_ERRNO(NetlinkRequest(fd, &req, req.hdr.nlmsg_len));
+    ASSERT_THAT(recv(fd.get(), &reply, sizeof(reply), MSG_TRUNC | MSG_DONTWAIT),
+                SyscallSucceedsWithValue(sizeof(reply)));
+    EXPECT_EQ(reply.hdr.nlmsg_type, NLMSG_ERROR);
+    EXPECT_EQ(reply.hdr.nlmsg_len, sizeof(reply));
+    EXPECT_EQ(reply.err.error, -EINVAL);
+    EXPECT_EQ(reply.err.msg.nlmsg_len, req.hdr.nlmsg_len);
+    EXPECT_EQ(memcmp(reply.payload, req.payload, sizeof(req.payload)), 0);
+  }
+}
+
 // CheckLinkMsg checks a netlink message against an expected link.
 void CheckLinkMsg(const struct nlmsghdr* hdr, const Link& link) {
   ASSERT_THAT(hdr->nlmsg_type, Eq(RTM_NEWLINK));

@@ -107,14 +107,11 @@ func (s *Socket) StartDump(ctx context.Context, ms *nlmsg.MessageSet, dumper Dum
 	return nil
 }
 
-func (s *Socket) dumpAfterRecv(ctx context.Context, recvLen int64, peek bool) {
+func (s *Socket) dumpAfterRecv(ctx context.Context, recvLen int64) {
 	d := &s.dump
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.maxRecvLen = max(d.maxRecvLen, int(min(recvLen, maxDumpChunkBytes)))
-	if peek {
-		return
-	}
 	if len(d.pending) == 0 && d.dumper != nil {
 		chunk := nlmsg.NewMessageSet(d.portID, d.seq)
 		chunk.Multi = true

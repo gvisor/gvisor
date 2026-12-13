@@ -269,7 +269,7 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
 		r.Notify()
 	}
 	if r.MsgSize > 0 {
-		s.dumpAfterRecv(ctx, dst.NumBytes(), false)
+		s.dumpAfterRecv(ctx, dst.NumBytes())
 	}
 	return n, err
 }
@@ -837,7 +837,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 
 	defer func() {
 		if r.MsgSize > 0 {
-			s.dumpAfterRecv(t, dst.NumBytes(), r.Peek)
+			s.dumpAfterRecv(t, dst.NumBytes())
 		}
 	}()
 	doRead := func() (int64, error) {
@@ -998,7 +998,7 @@ func DumpErrorMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet, err 
 
 func dumpRequestError(req *nlmsg.Message, ms *nlmsg.MessageSet, err *syserr.Error) {
 	DumpErrorMessage(req.Header(), ms, err)
-	ms.Messages[len(ms.Messages)-1].Put(primitive.AsByteSlice(req.Buffer()[linux.NetlinkMessageHeaderSize:]))
+	ms.Messages[len(ms.Messages)-1].PutAlignedBytes(req.Buffer()[linux.NetlinkMessageHeaderSize:])
 }
 
 // DumpAckMessage adds an ack message to the message set.

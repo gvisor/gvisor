@@ -86,7 +86,7 @@ func TestDumpRestorePreservesBlockedTerminalError(t *testing.T) {
 	want := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: seq, PortID: portID}
 	receiveDumpMessage(t, s, false, want, 1)
 	fillDumpReceiveQueue(t, s)
-	s.dumpAfterRecv(ctx, 512, false)
+	s.dumpAfterRecv(ctx, 512)
 
 	restored := restoreDumpTestSocket(t, s)
 	var discard [1]byte

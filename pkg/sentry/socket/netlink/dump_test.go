@@ -88,7 +88,7 @@ func receiveDumpMessage(t *testing.T, s *Socket, peek bool, header linux.Netlink
 	}
 }
 
-func TestDumpContinuesOnlyAfterConsuming(t *testing.T) {
+func TestDumpContinuesAfterPeek(t *testing.T) {
 	s := dumpTestSocket(t)
 	ctx := context.Background()
 	ms := nlmsg.NewMessageSet(11, 21)
@@ -97,21 +97,18 @@ func TestDumpContinuesOnlyAfterConsuming(t *testing.T) {
 		t.Fatalf("start dump: %v", err)
 	}
 	data := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: 21, PortID: 11}
-	receiveDumpMessage(t, s, true, data, 1)
-	s.dumpAfterRecv(ctx, int64(maxDumpChunkBytes)*2, true)
-	if len(d.limits) != 1 {
-		t.Fatalf("peek produced another chunk: limits = %v", d.limits)
-	}
 	if err := s.StartDump(ctx, nlmsg.NewMessageSet(11, 22), &numberedDump{next: 1, end: 2}); err != syserr.ErrBusy {
 		t.Fatalf("start second dump = %v, want EBUSY", err)
 	}
-	receiveDumpMessage(t, s, false, data, 1)
-	s.dumpAfterRecv(ctx, 512, false)
+	receiveDumpMessage(t, s, true, data, 1)
+	s.dumpAfterRecv(ctx, int64(maxDumpChunkBytes)*2)
 	if len(d.limits) != 2 || d.limits[0] != minDumpChunkBytes || d.limits[1] != maxDumpChunkBytes {
 		t.Fatalf("dump limits = %v, want [%d %d]", d.limits, minDumpChunkBytes, maxDumpChunkBytes)
 	}
+	receiveDumpMessage(t, s, false, data, 1)
+	s.dumpAfterRecv(ctx, 512)
 	receiveDumpMessage(t, s, false, data, 2)
-	s.dumpAfterRecv(ctx, 512, false)
+	s.dumpAfterRecv(ctx, 512)
 	data.Type = linux.NLMSG_DONE
 	receiveDumpMessage(t, s, false, data, 0)
 	if d.closed != 1 {
@@ -165,7 +162,7 @@ func TestDumpContinuationReportsErrorInTerminator(t *testing.T) {
 	}
 	want := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: 21, PortID: 11}
 	receiveDumpMessage(t, s, false, want, 1)
-	s.dumpAfterRecv(ctx, 512, false)
+	s.dumpAfterRecv(ctx, 512)
 	want.Type = linux.NLMSG_DONE
 	receiveDumpMessage(t, s, false, want, -int32(syserr.ErrInvalidArgument.ToLinux()))
 	if d.closed != 1 {
