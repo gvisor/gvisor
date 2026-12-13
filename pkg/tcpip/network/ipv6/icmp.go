@@ -1019,9 +1019,10 @@ func (*icmpReasonAdministrativelyProhibited) respondsToMulticast() bool {
 	return false
 }
 
-// icmpReasonPortUnreachable is an error where the transport protocol has no
-// listener and no alternative means to inform the sender.
-type icmpReasonPortUnreachable struct{}
+// icmpReasonPortUnreachable reports a closed port or a firewall rejection.
+type icmpReasonPortUnreachable struct {
+	origin stack.ICMPErrorOrigin
+}
 
 func (*icmpReasonPortUnreachable) isICMPReason() {}
 
@@ -1155,6 +1156,7 @@ func (p *protocol) returnError(reason icmpReason, pkt *stack.PacketBuffer, deliv
 	}
 
 	sent := netEP.stats.icmp.packetsSent
+	origin := stack.ICMPErrorFromNetwork
 	icmpType, icmpCode, counter, typeSpecific := func() (header.ICMPv6Type, header.ICMPv6Code, tcpip.MultiCounterStat, uint32) {
 		switch reason := reason.(type) {
 		case *icmpReasonParameterProblem:
@@ -1162,6 +1164,7 @@ func (p *protocol) returnError(reason icmpReason, pkt *stack.PacketBuffer, deliv
 		case *icmpReasonAdministrativelyProhibited:
 			return header.ICMPv6DstUnreachable, header.ICMPv6Prohibited, sent.dstUnreachable, 0
 		case *icmpReasonPortUnreachable:
+			origin = reason.origin
 			return header.ICMPv6DstUnreachable, header.ICMPv6PortUnreachable, sent.dstUnreachable, 0
 		case *icmpReasonNetUnreachable:
 			return header.ICMPv6DstUnreachable, header.ICMPv6NetworkUnreachable, sent.dstUnreachable, 0
@@ -1217,7 +1220,7 @@ func (p *protocol) returnError(reason icmpReason, pkt *stack.PacketBuffer, deliv
 	})
 	defer newPkt.DecRef()
 	newPkt.TransportProtocolNumber = header.ICMPv6ProtocolNumber
-	newPkt.AttachICMPErrorConntrack(pkt)
+	newPkt.AttachICMPErrorConntrack(pkt, origin)
 
 	icmpHdr := header.ICMPv6(newPkt.TransportHeader().Push(header.ICMPv6DstUnreachableMinimumSize))
 	icmpHdr.SetType(icmpType)

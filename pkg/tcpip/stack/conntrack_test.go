@@ -194,22 +194,28 @@ func TestPacketConntrackAttachmentOutlivesTableEntry(t *testing.T) {
 		})
 		return pkt
 	}
-	icmp := icmpError()
-	defer icmp.DecRef()
-	icmp.AttachICMPErrorConntrack(original)
-	raw, info, ok := icmp.PacketConntrack(RawID)
+	reject := icmpError()
+	defer reject.DecRef()
+	reject.AttachICMPErrorConntrack(original, ICMPErrorFromNetwork)
+	raw, info, ok := reject.PacketConntrack(RawID)
 	if !ok || raw.ID != first.ID || info != conntrackInfoRelatedReply || raw.Status&conntrackStatusConfirmed != 0 {
-		t.Fatalf("ICMP association at raw = %+v, info=%d, present=%t; want unconfirmed related reply for %d", raw, info, ok, first.ID)
+		t.Fatalf("REJECT association at raw = %+v, info=%d, present=%t; want unconfirmed related reply for %d", raw, info, ok, first.ID)
 	}
 	if !original.FinalizeConnTrack() {
 		t.Fatal("original.FinalizeConnTrack() failed")
 	}
+	icmp := icmpError()
+	defer icmp.DecRef()
+	icmp.AttachICMPErrorConntrack(original, ICMPErrorFromTransport)
 	clock.Advance(3 * time.Second)
 	quoted := icmpError()
 	defer quoted.DecRef()
 	for _, errPkt := range []*PacketBuffer{icmp, quoted} {
 		if !it.CheckOutput(errPkt, TargetContext{}, nil) || !errPkt.IsReplyPacket() {
 			t.Fatal("OUTPUT lost the reverse association of a related ICMP error")
+		}
+		if _, _, present := errPkt.PacketConntrack(RawID); present {
+			t.Fatal("raw OUTPUT exposed the UDP connection for a port unreachable error")
 		}
 		got, info, ok := errPkt.PacketConntrack(FilterID)
 		if !ok || got.ID != first.ID || info != conntrackInfoRelatedReply {
@@ -240,12 +246,21 @@ func TestPacketConntrackAttachmentOutlivesTableEntry(t *testing.T) {
 	if !ok || delayedReply.ID != first.ID || info != conntrackInfoEstablishedReply || delayedReply.Status&conntrackStatusAssured == 0 {
 		t.Fatalf("delayed reply association = %+v, info=%d, present=%t; want original reply classification with live assured status", delayedReply, info, ok)
 	}
+	pending := icmpError()
+	defer pending.DecRef()
+	pending.AttachICMPErrorConntrack(original, ICMPErrorFromTransport)
 	entry, ok := ct.Lookup(first.Original)
 	if !ok || !entry.Delete() {
 		t.Fatalf("could not delete flow %d", first.ID)
 	}
 	if _, ok := ct.Lookup(first.Original); ok {
 		t.Fatalf("flow %d is still in the table after Delete", first.ID)
+	}
+	if !it.CheckOutput(pending, TargetContext{}, nil) {
+		t.Fatal("OUTPUT dropped a pending ICMP error after flow deletion")
+	}
+	if got, info, ok := pending.PacketConntrack(FilterID); !ok || got.ID != first.ID || info != conntrackInfoRelatedReply {
+		t.Fatalf("pending ICMP association after Delete = %+v, info=%d, present=%t; want related reply for %d", got, info, ok, first.ID)
 	}
 	stale, info, ok := original.PacketConntrack(FilterID)
 	if !ok || stale.ID != first.ID || info != conntrackInfoNew || stale.Status&conntrackStatusDying == 0 {

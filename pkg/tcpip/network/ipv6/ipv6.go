@@ -1763,7 +1763,7 @@ func (e *endpoint) processIPv6RawPayloadHeader(extHdr *header.IPv6RawPayloadHead
 		//   message with Code 4 in response to a packet for which the
 		//   transport protocol (e.g., UDP) has no listener, if that transport
 		//   protocol has no alternative means to inform the sender.
-		_ = e.protocol.returnError(&icmpReasonPortUnreachable{}, pkt, true /* deliveredLocally */)
+		_ = e.protocol.returnError(&icmpReasonPortUnreachable{origin: stack.ICMPErrorFromTransport}, pkt, true /* deliveredLocally */)
 		return fmt.Errorf("destination port unreachable")
 	case stack.TransportPacketProtocolUnreachable:
 		// As per RFC 8200 section 4. (page 7):
