@@ -474,7 +474,10 @@ func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Resu
 
 	// Only send progress is limited by the receive window. An abort
 	// follows the full segment, even if it retransmitted acknowledged bytes.
-	end := s.Add(min(length, sender.rwndSize()))
+	end := t.lastEnd
+	if sender.end.LessThan(end) {
+		end = sender.end
+	}
 	if sender.nxt.LessThan(end) {
 		sender.nxt = end
 	}
@@ -571,11 +574,6 @@ func (s *stream) ackAcceptable(ack seqnum.Value, senderMaxWin seqnum.Size) bool 
 // a FIN has been set by the sender and acknowledged by the receiver.
 func (s *stream) closed() bool {
 	return s.finSeen && s.fin.LessThan(s.una)
-}
-
-// rwndSize returns the stream's receive window size.
-func (s *stream) rwndSize() seqnum.Size {
-	return s.una.Size(s.end)
 }
 
 // windowSize returns the stream's window size accounting for scale.

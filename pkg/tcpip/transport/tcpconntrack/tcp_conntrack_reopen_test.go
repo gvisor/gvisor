@@ -144,6 +144,56 @@ func TestResetImmediatelyAfterOverlappingRetransmission(t *testing.T) {
 	}
 }
 
+func TestAcknowledgedProgressAfterOverlappingRetransmission(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		seq      uint32
+		length   int
+		wantNext uint32
+	}{
+		{"at window edge", 1001, 9, 1010},
+		{"window wraps", 0xfffffff7, 8, 0xffffffff},
+		{"segment wraps past window", 0xfffffff6, 10, 0xffffffff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tcb := connected(t, tc.seq-1, 5000, 4, 4)
+			data := make(header.TCP, header.TCPMinimumSize)
+			data.Encode(&header.TCPFields{
+				SeqNum: tc.seq, AckNum: 5001, DataOffset: header.TCPMinimumSize,
+				Flags: header.TCPFlagAck, WindowSize: 4,
+			})
+			if got := tcb.UpdateStateOriginal(data, 4); got != tcpconntrack.ResultAlive {
+				t.Fatalf("initial data = %v, want established", got)
+			}
+			ack := make(header.TCP, header.TCPMinimumSize)
+			ack.Encode(&header.TCPFields{
+				SeqNum: 5001, AckNum: tc.seq + 4, DataOffset: header.TCPMinimumSize,
+				Flags: header.TCPFlagAck, WindowSize: 5,
+			})
+			if got := tcb.UpdateStateReply(ack, 0); got != tcpconntrack.ResultAlive {
+				t.Fatalf("initial ACK = %v, want established", got)
+			}
+			if got := tcb.UpdateStateOriginal(data, tc.length); got != tcpconntrack.ResultAlive {
+				t.Fatalf("overlapping data = %v, want established", got)
+			}
+			if got := uint32(tcb.OriginalSendSequenceNumber()); got != tc.wantNext {
+				t.Errorf("send sequence = %d, want %d", got, tc.wantNext)
+			}
+
+			ack.SetAckNumber(tc.seq + 7)
+			if got := tcb.UpdateStateReply(ack, 0); got != tcpconntrack.ResultAlive {
+				t.Fatalf("partial ACK = %v, want established", got)
+			}
+			data.Encode(&header.TCPFields{
+				SeqNum: tc.seq + uint32(tc.length), DataOffset: header.TCPMinimumSize, Flags: header.TCPFlagRst,
+			})
+			if got := tcb.UpdateStateOriginal(data, 0); got != tcpconntrack.ResultAlive {
+				t.Errorf("RST at segment end after partial ACK = %v, want established", got)
+			}
+		})
+	}
+}
+
 func TestResetUsesAcknowledgedProgressWithDataInFlight(t *testing.T) {
 	tcb := connected(t, 1000, 5000, 30000, 30000)
 
