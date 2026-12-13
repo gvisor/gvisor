@@ -348,6 +348,43 @@ func TestPrimeClockFromBootSampleRejectsInvalidIntervalsAndRecoversAtOneSecond(t
 	})
 }
 
+func TestRejectedBootSampleKeepsRealtimeOnReference(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, step := range []stdtime.Duration{20 * stdtime.Millisecond, 2 * stdtime.Second} {
+		t.Run(step.String(), func(t *testing.T) {
+			fake := &fakePrimedRefClocks{cycles: 20_000_000}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+			fake.cycles = 0
+			fake.advance(stdtime.Millisecond, freq)
+			if res := p.Update(true); res.MonotonicOk || res.RealtimeOk || !p.PrimingPending() {
+				t.Fatalf("early update did not leave priming pending: %+v", res)
+			}
+			fake.advance(4*stdtime.Millisecond, freq)
+			fake.stepRealtime(step)
+			if res := p.Update(false); res.MonotonicOk || res.RealtimeOk || p.PrimingPending() {
+				t.Fatalf("rejected boot sample published a clock or left priming pending: %+v", res)
+			}
+			if snap, ok := p.TSCSnapshot(); ok {
+				t.Fatalf("snapshot accepted a short realtime pair: %+v", snap)
+			}
+			fake.advance(stdtime.Millisecond, freq)
+			if res := p.Update(true); res.RealtimeOk {
+				t.Fatalf("short resume published realtime: %+v", res.Realtime)
+			}
+			if now, err := p.GetTime(Realtime); err != nil || now != int64(fake.realNS) {
+				t.Fatalf("realtime fallback = (%d, %v), want (%d, nil)", now, err, fake.realNS)
+			}
+			fake.advance(ApproxUpdateInterval-stdtime.Millisecond, freq)
+			if res := p.Update(false); !res.RealtimeOk || res.Realtime.Frequency != freq {
+				t.Fatalf("realtime did not recover after a full interval: %+v", res)
+			}
+			if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
+				t.Fatalf("recovered snapshot = (%+v, %v), want %d Hz", snap, ok, freq)
+			}
+		})
+	}
+}
+
 func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 	const trueFreq = 3_000_000_000
 	tests := []struct {

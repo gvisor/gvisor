@@ -157,12 +157,9 @@ func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
 }
 
 func (p *PrimedCalibratedClocks) updateDelegated(parked bool) UpdateResult {
-	if !parked || !p.inner.monotonic.provisional() {
-		return p.inner.Update(parked)
-	}
 	var res UpdateResult
-	res.Monotonic, res.MonotonicOk = p.inner.monotonic.Update(false)
-	res.Realtime, res.RealtimeOk = p.inner.realtime.Update(parked)
+	res.Monotonic, res.MonotonicOk = p.inner.monotonic.Update(parked && !p.inner.monotonic.provisional())
+	res.Realtime, res.RealtimeOk = p.inner.realtime.update(parked, ReferenceNS(ApproxUpdateInterval))
 	if p.inner.monotonicRaw != nil {
 		res.MonotonicRaw, res.MonotonicRawOk = p.inner.monotonicRaw.Update(parked)
 	}
@@ -189,7 +186,8 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 		c.resetLocked("Unable to update calibrated clock: %v.", err)
 		c.mu.Unlock()
 		p.takeFirstPriming()
-		return p.updateNonMonotonic(parked, 0)
+		p.keepSecondarySamples()
+		return UpdateResult{}
 	}
 	// If this early Update ran before minBootSampleInterval elapsed since boot
 	// creation, retain a single sample so normal 1s recovery remains intact,
@@ -198,10 +196,7 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	if newest.ref > boot.samp.ref && uint64(newest.ref-boot.samp.ref) < uint64(minBootSampleInterval.Nanoseconds()) {
 		setSingleSample(c, newest)
 		c.mu.Unlock()
-		keepSingleSample(p.inner.realtime)
-		if p.inner.monotonicRaw != nil {
-			keepSingleSample(p.inner.monotonicRaw)
-		}
+		p.keepSecondarySamples()
 		return UpdateResult{}
 	}
 	c.mu.Unlock()
@@ -214,11 +209,7 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	var res UpdateResult
 	res.Monotonic, res.MonotonicOk = primeMonotonicFromSample(c, claimedBoot.samp, newest, parked)
 	if !res.MonotonicOk {
-		// Boot sample rejected (stale >10s, excessive spread, or backward cycles).
-		// Still allow non-monotonic clocks to collect their single initial sample.
-		nonMono := p.updateNonMonotonic(parked, 0)
-		res.Realtime, res.RealtimeOk = nonMono.Realtime, nonMono.RealtimeOk
-		res.MonotonicRaw, res.MonotonicRawOk = nonMono.MonotonicRaw, nonMono.MonotonicRawOk
+		p.keepSecondarySamples()
 		return res
 	}
 
@@ -230,6 +221,15 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	res.Realtime, res.RealtimeOk = nonMono.Realtime, nonMono.RealtimeOk
 	res.MonotonicRaw, res.MonotonicRawOk = nonMono.MonotonicRaw, nonMono.MonotonicRawOk
 	return res
+}
+
+// keepSecondarySamples starts a fresh calibration interval. An early realtime
+// sample and a rejected priming attempt may be separated by a wall-clock step.
+func (p *PrimedCalibratedClocks) keepSecondarySamples() {
+	keepSingleSample(p.inner.realtime)
+	if p.inner.monotonicRaw != nil {
+		keepSingleSample(p.inner.monotonicRaw)
+	}
 }
 
 // updateNonMonotonic updates realtime (seeding with seedFreq when non-zero and
@@ -268,6 +268,7 @@ func keepSingleSample(c *CalibratedClock) {
 	}
 	s, err := c.ref.lowOverheadSample()
 	if err != nil {
+		c.ref.Reset()
 		return
 	}
 	setSingleSample(c, s)
