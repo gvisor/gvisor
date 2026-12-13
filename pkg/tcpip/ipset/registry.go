@@ -31,6 +31,10 @@ type Registry struct {
 	clockSource tcpip.Clock          `state:"wait"`
 	savedNow    time.Duration
 
+	// commandMu serializes userspace mutations from set lookup through
+	// completion. It precedes mu and Set.mu and is not taken by packets.
+	commandMu sync.Mutex `state:"nosave"`
+
 	// mu guards the table and the reference counts and names of the sets.
 	// A method never holds mu while it calls into a Set that takes the
 	// lock of the Set, except where a comment says so.
@@ -110,6 +114,9 @@ func (r *Registry) find(name string) (ID, *Set) {
 
 // Create creates a set. It is ip_set_create.
 func (r *Registry) Create(p *CreateParams) error {
+	r.commandMu.Lock()
+	defer r.commandMu.Unlock()
+
 	s, ret := newSet(r, p)
 	if ret != 0 {
 		return errCode(ret)
@@ -159,6 +166,9 @@ func (r *Registry) Create(p *CreateParams) error {
 // that a rule, a list:set set, or a listing references fails with the busy
 // error. With exist, a missing set is no error.
 func (r *Registry) Destroy(name string, all, exist bool) error {
+	r.commandMu.Lock()
+	defer r.commandMu.Unlock()
+
 	r.mu.Lock()
 	var doomed []*Set
 	if all {
@@ -200,6 +210,9 @@ func (r *Registry) Destroy(name string, all, exist bool) error {
 // Flush removes the elements of the set with the name, or of every set when
 // all is true.
 func (r *Registry) Flush(name string, all bool) error {
+	r.commandMu.Lock()
+	defer r.commandMu.Unlock()
+
 	r.mu.RLock()
 	var targets []*Set
 	if all {
@@ -225,6 +238,9 @@ func (r *Registry) Flush(name string, all bool) error {
 
 // Rename gives a set a new name.
 func (r *Registry) Rename(from, to string) error {
+	r.commandMu.Lock()
+	defer r.commandMu.Unlock()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	_, s := r.find(from)
@@ -245,6 +261,9 @@ func (r *Registry) Rename(from, to string) error {
 // set. The reference counts and the names swap too, so that the rules that
 // name an index see the other data.
 func (r *Registry) Swap(a, b string) error {
+	r.commandMu.Lock()
+	defer r.commandMu.Unlock()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	fromID, from := r.find(a)
@@ -370,6 +389,9 @@ func (r *Registry) PutRef(id ID) { r.put(id) }
 // the code of uadt: negative for an error, and for TEST positive when the
 // element is in the set.
 func (r *Registry) Uadt(name string, adt Adt, e *Element, flags uint32) int {
+	r.commandMu.Lock()
+	defer r.commandMu.Unlock()
+
 	r.mu.RLock()
 	_, s := r.find(name)
 	r.mu.RUnlock()

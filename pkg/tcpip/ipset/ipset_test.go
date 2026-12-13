@@ -567,6 +567,44 @@ func TestListSetOrderReferencesAndLoops(t *testing.T) {
 	}
 }
 
+func TestDestroyDuringListAddReleasesMember(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "member", "hash:ip", FamilyIPv4, nil)
+	create(t, r, "list", "list:set", FamilyUnspec, nil)
+
+	// listUadt reads the clock after it acquires the member reference but
+	// before it locks the list and inserts the member.
+	acquired := make(chan struct{})
+	resume := make(chan struct{})
+	r.clock = func() time.Duration {
+		close(acquired)
+		<-resume
+		return time.Second
+	}
+	added := make(chan int, 1)
+	go func() {
+		added <- uadt(r, "list", AdtAdd, Element{Has: HasName, Name: "member"}, 0)
+	}()
+	<-acquired
+	started := make(chan struct{})
+	destroyed := make(chan error, 1)
+	go func() {
+		close(started)
+		destroyed <- r.Destroy("list", false, false)
+	}()
+	<-started
+	close(resume)
+	if got := <-added; got != 0 {
+		t.Errorf("add member = %d, want 0", got)
+	}
+	if err := <-destroyed; err != nil {
+		t.Fatalf("destroy list: %v", err)
+	}
+	if err := r.Destroy("member", false, false); err != nil {
+		t.Errorf("destroy member after list removal: %v", err)
+	}
+}
+
 func TestRegistryCreateExistRenameSwapDestroy(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "one", "hash:ip", FamilyIPv4, nil)
