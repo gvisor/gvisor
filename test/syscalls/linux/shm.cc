@@ -646,7 +646,7 @@ TEST_F(ShmRmidForcedTest, SpliceToPipeReadsOnlyPipeSpace) {
   // A direct read of KMALLOC_MAX_SIZE bytes fails with ENOMEM, but splice
   // reads no more than the pipe has room for.
   const int max_order = kPageSize == 65536 ? 13 : kPageSize == 16384 ? 11 : 10;
-  EXPECT_THAT(
+  ASSERT_THAT(
       splice(fd.get(), nullptr, wfd.get(), nullptr, kPageSize << max_order, 0),
       SyscallSucceedsWithValue(2));
   char buf[2];
