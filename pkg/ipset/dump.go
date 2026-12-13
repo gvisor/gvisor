@@ -94,7 +94,7 @@ func (c *Cursor) Peek() (Element, bool) {
 				return Element{}, false
 			}
 			if s.expired(&e.extensionData, now) {
-				c.slot = e.next
+				s.store.remove(s, c.slot)
 				continue
 			}
 			c.next = e.sequence

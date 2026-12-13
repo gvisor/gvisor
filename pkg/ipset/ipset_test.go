@@ -1137,6 +1137,12 @@ func TestDumpResamplesTimeWhileSkippingExpiredKeys(t *testing.T) {
 	if e, ok := d.Cursor().Peek(); ok {
 		t.Fatalf("dump returned %v after its deadline during the skipped range", e.IP)
 	}
+	d.cur.mu.Lock()
+	remaining := len(d.cur.store.entries)
+	d.cur.mu.Unlock()
+	if remaining != 0 {
+		t.Errorf("%d expired slots retained by the cursor, want 0", remaining)
+	}
 }
 
 func TestDumpSurvivesDeletesAndSkipsNewElements(t *testing.T) {
@@ -1229,6 +1235,17 @@ func TestPurgeOfExpiredElementsKeepsTheStoreIntact(t *testing.T) {
 	clock.now += 5 * time.Second
 	if got := uadt(r, "ttl", AdtAdd, hostElem("10.9.9.9"), 0); got != 0 {
 		t.Fatalf("add after the expiry = %d, want 0", got)
+	}
+	id, _, _ := r.Lookup("ttl")
+	s := r.setByID(id)
+	if n := s.head(0).Elements; n != 1 {
+		t.Errorf("header reports %d elements, want 1", n)
+	}
+	s.mu.Lock()
+	indexed := len(s.store.index)
+	s.mu.Unlock()
+	if indexed != 1 {
+		t.Errorf("header count left %d indexed entries, want only the live entry", indexed)
 	}
 	if n := len(listAll(t, r, "ttl")); n != 1 {
 		t.Errorf("listing holds %d elements, want 1", n)

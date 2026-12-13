@@ -159,25 +159,18 @@ func (st *store) setExtensions(s *Set, i int, x *ext) {
 	}
 }
 
+func (st *store) hasExpired(now time.Duration) bool {
+	return len(st.expiring) != 0 && st.entries[st.expiring[0]].expires <= now
+}
+
 // +checklocks:s.mu
 func (st *store) liveCount(s *Set, now time.Duration) int {
-	if len(st.expiring) == 0 || st.entries[st.expiring[0]].expires > now {
-		return len(st.entries)
-	}
-	c := Cursor{set: s, slot: st.first, end: st.sequence}
-	c.attach()
-	defer delete(st.cursors, &c)
-	n := 0
 	for {
 		for range 64 {
-			if c.slot < 0 || st.entries[c.slot].sequence > c.end {
-				return n
+			if !st.hasExpired(now) {
+				return len(st.entries)
 			}
-			e := &st.entries[c.slot]
-			if !expiredAt(e.expires, now) {
-				n++
-			}
-			c.slot = e.next
+			st.remove(s, st.expiring[0])
 		}
 		s.mu.Unlock()
 		s.mu.Lock()
@@ -367,7 +360,7 @@ func (st *store) hashAdd(s *Set, k hashKey, nomatch bool, x *ext, flags uint32, 
 			return 0
 		}
 		st.remove(s, i)
-	} else if len(st.expiring) != 0 && st.entries[st.expiring[0]].expires <= now {
+	} else if st.hasExpired(now) {
 		st.remove(s, st.expiring[0])
 	}
 	return st.insert(s, entry{key: k, nomatch: nomatch}, x)
