@@ -173,6 +173,11 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 //
 // +checklocksexclude:c.mu
 func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
+	return c.update(parked, 0)
+}
+
+// +checklocksexclude:c.mu
+func (c *CalibratedClock) update(parked bool, minInterval ReferenceNS) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -184,6 +189,11 @@ func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
 	oldest, newest, ok := c.ref.Range()
 	if !ok {
 		// Not ready yet.
+		return Parameters{}, false
+	}
+
+	if !c.ready && minInterval > 0 && newest.ref-oldest.ref < minInterval {
+		c.ref.samples = c.ref.samples[:1]
 		return Parameters{}, false
 	}
 
