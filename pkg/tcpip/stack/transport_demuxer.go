@@ -128,6 +128,7 @@ type endpointRegistration struct {
 	ep           TransportEndpoint
 	flags        ports.Flags
 	bindToDevice tcpip.NICID
+	exactAddress bool
 }
 
 // checkEndpointLocked checks the exact registration key for connections
@@ -149,11 +150,13 @@ func (eps *transportEndpoints) checkEndpointLocked(protocol tcpip.TransportProto
 			}
 		}
 		if epsByNIC, ok := eps.endpoints[id]; ok {
+			reg.exactAddress = true
 			return epsByNIC.checkOverlappingDevice(reg)
 		}
 		return nil
 	}
-	for _, epsByNIC := range eps.boundByPort[id.Local.Port()] {
+	for otherID, epsByNIC := range eps.boundByPort[id.Local.Port()] {
+		reg.exactAddress = otherID == id
 		if err := epsByNIC.checkOverlappingDevice(reg); err != nil {
 			return err
 		}
@@ -546,11 +549,20 @@ func (ep *multiPortEndpoint) singleCheckEndpoint(reg endpointRegistration) tcpip
 	defer ep.mu.RUnlock()
 	if ep.transProto == header.TCPProtocolNumber && reg.flags.LoadBalanced {
 		type listener interface {
-			CanSharePortWith(TransportEndpoint) bool
+			SocketUID() uint32
+			SocketOptions() *tcpip.SocketOptions
 		}
+		candidate, ok := reg.ep.(listener)
+		if !ok {
+			return &tcpip.ErrPortInUse{}
+		}
+		uid := candidate.SocketUID()
+		// An exact bind can join an existing reuseport group even after
+		// SO_REUSEPORT is cleared. Wildcard overlaps require live consent.
+		registeredReuse := reg.exactAddress && ep.flags.FlagRefs(ports.LoadBalancedFlag) != 0
 		for _, endpoint := range ep.endpoints {
 			l, ok := endpoint.(listener)
-			if !ok || !l.CanSharePortWith(reg.ep) {
+			if !ok || l.SocketUID() != uid || (!registeredReuse && !l.SocketOptions().GetReusePort()) {
 				return &tcpip.ErrPortInUse{}
 			}
 		}

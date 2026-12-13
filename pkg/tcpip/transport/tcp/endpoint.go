@@ -1450,19 +1450,12 @@ func (e *Endpoint) SetSocketOwner(owner SocketOwner) {
 	e.socketOwner = owner
 }
 
-func (e *Endpoint) socketUID() uint32 {
+// SocketUID returns the socket owner UID without taking the endpoint lock.
+func (e *Endpoint) SocketUID() uint32 {
 	if e.socketOwner != nil {
 		return e.socketOwner.SocketUID()
 	}
 	return e.ownerUID
-}
-
-// CanSharePortWith reports whether this listener allows another endpoint
-// with SO_REUSEPORT to share its port. The demuxer calls it with its lock
-// held, so it must not take an endpoint lock.
-func (e *Endpoint) CanSharePortWith(other stack.TransportEndpoint) bool {
-	candidate, ok := other.(*Endpoint)
-	return ok && e.socketUID() == candidate.socketUID() && e.ops.GetReusePort()
 }
 
 // +checklocks:e.mu
