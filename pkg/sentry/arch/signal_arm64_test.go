@@ -183,10 +183,8 @@ func TestSignalSetupBuildsLinuxABIFrameAndRegisters(t *testing.T) {
 	if ctx.Regs.Regs[30] != act.Restorer {
 		t.Errorf("handler X30 (restorer) = %#x, want %#x", ctx.Regs.Regs[30], act.Restorer)
 	}
-	for i, b := range ctx.fpState[:fpsimdBodySize] {
-		if b != 0 {
-			t.Fatalf("handler fpState[%d] = %#x, want 0", i, b)
-		}
+	if got := getFPState(ctx.fpState); got != fp {
+		t.Errorf("handler floating point state = %+v, want %+v", got, fp)
 	}
 
 	var gotInfo linux.SignalInfo
@@ -216,6 +214,7 @@ func TestSignalSetupBuildsLinuxABIFrameAndRegisters(t *testing.T) {
 // the divide-by-zero trap, and FPSR to the magic number.
 func TestSignalRoundTripKeepsTheFloatingPointState(t *testing.T) {
 	f := deliverSignalWithFPRegs(t)
+	clear(f.ctx.fpState)
 	if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err != nil {
 		t.Fatalf("SignalRestore: %v", err)
 	}
@@ -302,10 +301,8 @@ func TestSigreturnLoadsTheFloatingPointRecordOfTheFrame(t *testing.T) {
 	}
 }
 
-// A frame without a valid fpsimd record is rejected, as on Linux, instead
-// of silently falling back to the saved registers. The rejected sigreturn pops
-// nothing and mutates nothing, so restoring the valid frame afterwards still
-// recovers the interrupted state.
+// A rejected sigreturn must preserve the handler's registers and allow a
+// subsequent restore from a valid frame.
 func TestSigreturnRejectsFrameWithoutARecord(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -318,6 +315,10 @@ func TestSigreturnRejectsFrameWithoutARecord(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := deliverSignalWithFPRegs(t)
 			good := f.frame()
+			handlerFP := good.MContext.Fpsimd64
+			handlerFP.Fpcr = 0x00800000
+			handlerFP.Vregs[3] = 0xdeadbeef
+			putFPState(f.ctx.fpState, handlerFP)
 			bad := good
 			tc.mutate(&bad.MContext.Fpsimd64)
 			bad.MarshalBytes(f.buf[f.ucAddr:])
@@ -325,13 +326,8 @@ func TestSigreturnRejectsFrameWithoutARecord(t *testing.T) {
 			if _, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{}); err == nil {
 				t.Fatalf("SignalRestore accepted a frame with a %s fpsimd record, want rejection", tc.name)
 			}
-			// The rejected restore leaves the handler state and the saved
-			// state stack untouched.
-			if got := getFPState(f.ctx.fpState); got.Fpsr != 0 || got.Fpcr != 0 || got.Vregs[3] != 0 {
-				t.Errorf("rejected sigreturn mutated fpstate: fpsr, fpcr, vregs[3] = %#x, %#x, %#x", got.Fpsr, got.Fpcr, got.Vregs[3])
-			}
-			if got := len(f.ctx.sigFPState); got != 1 {
-				t.Errorf("rejected sigreturn popped the saved state: %d entries left, want 1", got)
+			if got := getFPState(f.ctx.fpState); got != handlerFP {
+				t.Errorf("rejected sigreturn changed floating point state: got %+v, want %+v", got, handlerFP)
 			}
 
 			// The valid frame still restores the interrupted registers.
@@ -426,7 +422,7 @@ func TestSignalFrameForgetsTheFaultAccess(t *testing.T) {
 	}
 }
 
-// A sigreturn that fails frame validation leaves the interrupted registers, the floating point state, and the saved state stack as they were, so the task keeps its context when the kernel rejects the frame.
+// A malformed record must not cause a partial register restore.
 func TestSigreturnRejectionKeepsTheContext(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -461,6 +457,7 @@ func TestSigreturnRejectionKeepsTheContext(t *testing.T) {
 			uc.MContext.Regs[5] = 0xbad
 			uc.MContext.Sp = 0xbad5
 			uc.MContext.Pc = 0xbad0
+			uc.MContext.Fpsimd64.Fpsr ^= 1
 			tc.mutate(&uc, f.trailer())
 			uc.MarshalBytes(f.buf[f.ucAddr:])
 
@@ -474,9 +471,6 @@ func TestSigreturnRejectionKeepsTheContext(t *testing.T) {
 			}
 			if got := getFPState(f.ctx.fpState); got != fpBefore {
 				t.Errorf("rejected sigreturn changed floating point state: got %+v, want %+v", got, fpBefore)
-			}
-			if got := len(f.ctx.sigFPState); got != 1 {
-				t.Errorf("rejected sigreturn popped the saved state: len(sigFPState) = %d, want 1", got)
 			}
 		})
 	}

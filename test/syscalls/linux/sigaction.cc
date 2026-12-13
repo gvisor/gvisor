@@ -171,11 +171,13 @@ volatile bool saw_fpsimd = false;
 volatile uint64_t frame_v0[2] = {};
 volatile uint32_t frame_fpsr = 0;
 volatile uint32_t frame_fpcr = 0;
+volatile uint32_t handler_fpcr = 0;
 volatile bool have_terminator = false;
 volatile bool edit_frame_fp = false;
 volatile FpRegs edited_frame_fp = {};
 
 void CheckOrEditFpsimd(int sig, siginfo_t* info, void* ctx) {
+  __asm__ volatile("mrs %x0, fpcr" : "=r"(handler_fpcr));
   auto* uc = static_cast<ucontext_t*>(ctx);
   const Aarch64Ctx* first = ReservedBegin(uc);
   if (first + 1 > ReservedEnd(uc) || first->magic != kFpsimdMagic ||
@@ -263,6 +265,7 @@ TEST(SigactionTest, FpsimdRecordInFrame) {
     TEST_CHECK(frame_v0[1] == set.v0[1]);
     TEST_CHECK(frame_fpsr == set.fpsr);
     TEST_CHECK(frame_fpcr == set.fpcr);
+    TEST_CHECK(handler_fpcr == set.fpcr);
     TEST_CHECK(got.v0[0] == set.v0[0]);
     TEST_CHECK(got.v0[1] == set.v0[1]);
     TEST_CHECK(got.fpsr == set.fpsr);

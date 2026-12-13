@@ -23,7 +23,6 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
-	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
 )
 
@@ -259,11 +258,6 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 	c.Regs.Regs[1] = uint64(infoAddr)
 	c.Regs.Regs[2] = uint64(ucAddr)
 	c.Regs.Regs[30] = act.Restorer
-
-	// Save the thread's floating point state.
-	c.sigFPState = append(c.sigFPState, c.fpState)
-	// Signal handler gets a clean floating point state.
-	c.fpState = fpu.NewState()
 	return nil
 }
 
@@ -310,7 +304,8 @@ func validSigFrameRecords(fpsimd *FpsimdContext, trailer []byte) bool {
 	}
 }
 
-// SignalRestore implements Context.SignalRestore. The frame is validated in full before the context changes: a rejected sigreturn returns EFAULT and leaves the registers, the floating point state, and the saved state stack untouched.
+// SignalRestore implements Context.SignalRestore. A rejected sigreturn leaves
+// both the general purpose and floating point registers untouched.
 func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet) (linux.SignalSet, linux.SignalStack, error) {
 	var uc UContext64
 	if _, err := uc.CopyIn(st, StackBottomMagic); err != nil {
@@ -340,27 +335,8 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 		return 0, linux.SignalStack{}, unix.EFAULT
 	}
 
-	l := len(c.sigFPState)
-	if l == 0 {
-		// This might happen if sigreturn(2) calls are unbalanced with
-		// respect to signal handler entries. This is not expected so
-		// don't bother to do anything fancy with the floating point
-		// state.
-		log.Warningf("sigreturn unable to restore application fpstate")
-		return 0, linux.SignalStack{}, unix.EFAULT
-	}
-
-	// Every check has passed; commit the context from here on.
 	c.Regs = regs
-	// Restore floating point state. The registers come from the frame, so a
-	// handler that edits the frame changes them after sigreturn.
-	fp := c.sigFPState[l-1]
-	fpStateFromSignalFrame(fp, &uc.MContext.Fpsimd64)
-	c.fpState = fp
-	// NOTE(cl/133042258): State save requires that any slice
-	// elements from '[len:cap]' to be zero value.
-	c.sigFPState[l-1] = nil
-	c.sigFPState = c.sigFPState[0 : l-1]
+	fpStateFromSignalFrame(c.fpState, &uc.MContext.Fpsimd64)
 
 	return uc.Sigset, uc.Stack, nil
 }
