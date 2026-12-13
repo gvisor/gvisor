@@ -63,6 +63,9 @@ func TestClockGetTimeEINVAL(t *testing.T) {
 	if ret := vdsoClockGettime(-1, &ts); ret != -int(syscall.EINVAL) {
 		t.Fatalf("Unexpected error code: %v", ret)
 	}
+	if _, err := NewCalibratedClock(-1).GetTime(); err != errClockRead {
+		t.Errorf("GetTime with invalid clock ID returned %v, want %v", err, errClockRead)
+	}
 }
 
 // TestClockGetTimeSignal verifies that asynchronous signals delivered while a

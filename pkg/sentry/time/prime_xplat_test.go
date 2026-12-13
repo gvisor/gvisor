@@ -41,6 +41,23 @@ func (f *fakePrimedRefClocks) Cycles() TSCValue {
 	return f.cycles
 }
 
+func (f *fakePrimedRefClocks) clockGettime(c ClockID) (ReferenceNS, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.referenceLocked(c), nil
+}
+
+func (f *fakePrimedRefClocks) referenceLocked(c ClockID) ReferenceNS {
+	switch c {
+	case Realtime:
+		return f.realNS
+	case MonotonicRaw:
+		return f.rawNS
+	default:
+		return f.monoNS
+	}
+}
+
 // Sample implements referenceClocks.Sample.
 func (f *fakePrimedRefClocks) Sample(c ClockID) (sample, error) {
 	if c == MonotonicRaw && f.onRawSample != nil {
@@ -53,19 +70,7 @@ func (f *fakePrimedRefClocks) Sample(c ClockID) (sample, error) {
 	}
 	before := f.cycles
 	f.cycles += f.overhead
-	after := f.cycles
-	var ref ReferenceNS
-	switch c {
-	case Monotonic:
-		ref = f.monoNS
-	case Realtime:
-		ref = f.realNS
-	case MonotonicRaw:
-		ref = f.rawNS
-	default:
-		ref = f.monoNS
-	}
-	return sample{before: before, after: after, ref: ref, mono: f.monoNS}, nil
+	return sample{before: before, after: f.cycles, ref: f.referenceLocked(c), mono: f.monoNS}, nil
 }
 
 // advance moves all reference domains forward by dt at freq Hz.
@@ -501,6 +506,14 @@ func TestPrimeClockRejectsShortSecondarySamplePair(t *testing.T) {
 				t.Fatalf("recovered snapshot = (%+v, %v), want %d Hz", snap, ok, freq)
 			}
 		})
+	}
+}
+
+func TestRealtimeFallbackWithoutCalibrationSample(t *testing.T) {
+	fake := &fakePrimedRefClocks{realNS: 1_700_000_000_000_000_000, fail: new(Realtime)}
+	c := newFakeCalibratedClocks(fake, false)
+	if got, err := c.GetTime(Realtime); err != nil || got != int64(fake.realNS) {
+		t.Fatalf("GetTime(Realtime) without a usable calibration sample = (%d, %v), want (%d, nil)", got, err, fake.realNS)
 	}
 }
 

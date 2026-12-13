@@ -28,6 +28,11 @@ type testReferenceClocks struct {
 	cycles  []TSCValue
 }
 
+func (t *testReferenceClocks) clockGettime(c ClockID) (ReferenceNS, error) {
+	s, err := t.Sample(c)
+	return s.ref, err
+}
+
 // Sample implements referenceClocks.Sample, returning the next sample in the list.
 func (t *testReferenceClocks) Sample(_ ClockID) (sample, error) {
 	if len(t.samples) == 0 {
