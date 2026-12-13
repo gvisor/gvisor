@@ -421,6 +421,7 @@ func (o *busyStubOwner) checkProcessGroupRetired(t *testing.T) {
 		default:
 			t.Fatalf("test stub group %d member %d has nonterminal wait code %d", pgid, pid, info.Code)
 		}
+		t.Errorf("retirement left a waitable worker %d in stub group %d (code %d)", pid, pgid, info.Code)
 		if err := waitOwnedBusyStub(pid, deadline); err != nil {
 			t.Fatalf("reap terminal test stub group %d member %d: %v", pgid, pid, err)
 		}
