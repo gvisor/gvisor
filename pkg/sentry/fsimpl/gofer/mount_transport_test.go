@@ -240,6 +240,14 @@ func TestGoferRestoreTransportUsesMappedServer(t *testing.T) {
 }
 
 func TestRestorePinnedDeviceWithoutLiveInodes(t *testing.T) {
+	for _, restoredMinor := range []uint32{1, 2, 3} {
+		t.Run(fmt.Sprintf("hostMinor%d", restoredMinor), func(t *testing.T) {
+			testRestorePinnedDevice(t, restoredMinor)
+		})
+	}
+}
+
+func testRestorePinnedDevice(t *testing.T, restoredMinor uint32) {
 	server := mountTransportServer(0644)
 	server.targetStat.DevMinor = 2
 	ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, server.targetStat)
@@ -263,11 +271,21 @@ func TestRestorePinnedDeviceWithoutLiveInodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	peer, mapped := newMountTransportPair(t)
+	server.targetStat.DevMinor = restoredMinor
 	serverDone := startMountTransportPeer(t, peer, server)
 	fs.client.Close()
 	fs.client = nil
 	restoreCtx := context.WithValue(ctx, vfs.CtxRestoreFilesystemFDMap, map[checkpoint.ResourceID]int{fs.iopts.UniqueID: mapped.Release()})
-	if err := fs.CompleteRestore(restoreCtx, vfs.CompleteRestoreOptions{}); err != nil {
+	err := fs.CompleteRestore(restoreCtx, vfs.CompleteRestoreOptions{})
+	if restoredMinor == server.rootStat.DevMinor {
+		if err == nil {
+			t.Fatal("restore merged the pinned device with the root device")
+		}
+		fs.client.Close()
+		waitMountTransportPeer(t, serverDone)
+		return
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	if got := statMinor(); got != minor {

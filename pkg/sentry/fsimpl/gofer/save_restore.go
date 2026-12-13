@@ -19,6 +19,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -53,6 +54,7 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	// Purge cached dentries, which may not be reopenable after restore due to
 	// permission changes.
 	fs.renameMu.Lock()
+	fs.savePinnedDevPaths()
 	fs.evictAllCachedDentriesLocked(ctx, false /* keepRenameMu */)
 	fs.renameMu.Unlock()
 	fs.savedDentryRW = make(map[*dentry]savedDentryRW)
@@ -86,6 +88,33 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	}
 
 	return fs.root.prepareSaveRecursive(ctx, opts)
+}
+
+// +checklocks:fs.renameMu
+func (fs *filesystem) savePinnedDevPaths() {
+	if fs.opts.virtualInodeNumbers {
+		return
+	}
+	vfsObj := fs.vfsfs.VirtualFilesystem()
+	fs.syncMu.Lock()
+	defer fs.syncMu.Unlock()
+	for sd := fs.syncableDentries.Front(); sd != nil; sd = sd.Next() {
+		d := sd.d
+		parent := d.parent.Load()
+		minor := d.inode.devMinor
+		if parent == nil || parent.inode.devMinor == minor || d.vfsd.IsDead() || fs.savedDevPaths[minor] != nil || !vfsObj.BackingDevMinorPinned(minor) {
+			continue
+		}
+		var names []string
+		for ; d != fs.root; d = d.parent.Load() {
+			names = append(names, d.loadName())
+		}
+		slices.Reverse(names)
+		if fs.savedDevPaths == nil {
+			fs.savedDevPaths = make(map[uint32][]string)
+		}
+		fs.savedDevPaths[minor] = names
+	}
 }
 
 // Preconditions:
@@ -224,6 +253,7 @@ func (fs *filesystem) BeforeResume(ctx context.Context) {
 	}
 	fs.savedDeletedOpenDentries = nil
 	fs.savedDentryRW = nil
+	fs.savedDevPaths = nil
 }
 
 // afterLoad is invoked by stateify.
@@ -358,13 +388,14 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 		}
 	}
 
-	if err := fs.reconcileDevMinors(prevDevMinors); err != nil {
+	if err := fs.reconcileDevMinors(ctx, prevDevMinors); err != nil {
 		return err
 	}
 
 	// Discard state only required during restore.
 	fs.savedDeletedOpenDentries = nil
 	fs.savedDentryRW = nil
+	fs.savedDevPaths = nil
 
 	return nil
 }

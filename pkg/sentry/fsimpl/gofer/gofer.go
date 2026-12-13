@@ -284,6 +284,10 @@ type filesystem struct {
 	// savedDentryRW records open read/write handles during save/restore.
 	savedDentryRW map[*dentry]savedDentryRW
 
+	// savedDevPaths records a path on each pinned secondary device before the
+	// dentry cache is purged.
+	savedDevPaths map[uint32][]string
+
 	// savedDeletedOpenDentries records deleted dentries that are saved during
 	// save/restore. These are still accessible via open application FDs.
 	savedDeletedOpenDentries map[*dentry]struct{}
@@ -1427,20 +1431,26 @@ func (fs *filesystem) restoreDevMinor(key inoKey, saved uint32) (uint32, error) 
 	fs.devMu.Lock()
 	defer fs.devMu.Unlock()
 	if devMinor, ok := fs.devMinorByHostDev[dev]; ok {
+		if devMinor != saved && fs.vfsfs.VirtualFilesystem().BackingDevMinorPinned(saved) {
+			return 0, fmt.Errorf("host device %d:%d restored as minor %d conflicts with pinned minor %d", key.devMajor, key.devMinor, devMinor, saved)
+		}
 		return devMinor, nil
 	}
 	if hasDevMinor(fs.devMinorByHostDev, saved) {
+		if fs.vfsfs.VirtualFilesystem().BackingDevMinorPinned(saved) {
+			return 0, fmt.Errorf("pinned minor %d restored on multiple host devices", saved)
+		}
 		return fs.newDevMinorLocked(dev)
 	}
 	fs.devMinorByHostDev[dev] = saved
 	return saved, nil
 }
 
-func (fs *filesystem) reconcileDevMinors(prevDevMinors map[uint64]uint32) error {
+func (fs *filesystem) reconcileDevMinors(ctx context.Context, prevDevMinors map[uint64]uint32) error {
 	vfsObj := fs.vfsfs.VirtualFilesystem()
 	fs.devMu.Lock()
 	defer fs.devMu.Unlock()
-	for dev, minor := range prevDevMinors {
+	for _, minor := range prevDevMinors {
 		if hasDevMinor(fs.devMinorByHostDev, minor) {
 			continue
 		}
@@ -1448,8 +1458,30 @@ func (fs *filesystem) reconcileDevMinors(prevDevMinors map[uint64]uint32) error 
 			vfsObj.PutBackingDevMinor(minor)
 			continue
 		}
+		names := fs.savedDevPaths[minor]
+		if len(names) == 0 {
+			return fmt.Errorf("no saved path for pinned minor %d", minor)
+		}
+		var root *lisafs.ClientFD
+		switch it := fs.root.inode.impl.(type) {
+		case *lisafsInode:
+			root = &it.controlFD
+		case *directfsInode:
+			root = &it.controlFDLisa
+		default:
+			panic("unknown inode implementation")
+		}
+		stats, err := root.WalkStat(ctx, names)
+		if err != nil {
+			return fmt.Errorf("restoring pinned minor %d at %q: %w", minor, names, err)
+		}
+		if len(stats) != len(names) {
+			return fmt.Errorf("incomplete walk of %q for pinned minor %d", names, minor)
+		}
+		stat := &stats[len(stats)-1]
+		dev := unix.Mkdev(stat.DevMajor, stat.DevMinor)
 		if other, ok := fs.devMinorByHostDev[dev]; ok {
-			return fmt.Errorf("host device %d:%d restored as minor %d conflicts with pinned minor %d", unix.Major(dev), unix.Minor(dev), other, minor)
+			return fmt.Errorf("host device %d:%d restored as minor %d conflicts with pinned minor %d", stat.DevMajor, stat.DevMinor, other, minor)
 		}
 		fs.devMinorByHostDev[dev] = minor
 	}
