@@ -216,8 +216,10 @@ type Stack struct {
 	allowLiveTCPMigration bool `state:"nosave"`
 
 	// externalNetworkingDisabled indicates whether external networking is
-	// disabled. This means all non-loopback NICs are disabled.
-	externalNetworkingDisabled bool
+	// disabled. This means all non-loopback NICs are disabled. It is not
+	// saved: the restore configuration decides whether external networking
+	// is paused after restore.
+	externalNetworkingDisabled bool `state:"nosave"`
 
 	// allowConnectedOnSave indicates whether connections should be
 	// allowed to remain connected during save.
@@ -1166,7 +1168,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 	ep.SetOnCloseAction(func() {
 		s.RemoveNIC(id)
 	})
-	if !opts.Disabled {
+	if !opts.Disabled && (n.IsLoopback() || !s.externalNetworkingDisabled) {
 		return n.enable()
 	}
 
@@ -2394,6 +2396,15 @@ func (s *Stack) Restore() {
 				r.Restore()
 			}
 		}
+		// Enable a NIC that the pause of the saved stack disabled, so that
+		// the endpoints restored below find their routes. If the restore
+		// configuration pauses external networking, the NIC runs only until
+		// the endpoints are restored.
+		if !nic.IsLoopback() && !nic.adminDown.Load() {
+			if err := nic.enable(); err != nil {
+				log.Warningf("Failed to enable restored NIC %d (%q): %s", id, nic.Name(), err)
+			}
+		}
 	}
 	preservedRoutes := s.preservedRoutes
 	s.preservedRoutes = nil
@@ -2437,6 +2448,16 @@ func (s *Stack) Restore() {
 	// Make sure all the endpoints are loaded correctly before resuming the
 	// protocol level background workers.
 	tcpip.AsyncLoading.Wait()
+
+	// An endpoint that finds no route when it is restored closes, so pause
+	// external networking only after the endpoints are restored. Like a
+	// pause while the sandbox runs, this keeps the endpoints and drops their
+	// packets.
+	s.mu.Lock()
+	if s.externalNetworkingDisabled {
+		s.disableNonLoopbackNICsLocked()
+	}
+	s.mu.Unlock()
 
 	// Now restore any protocol level background workers.
 	for _, p := range s.transportProtocols {
@@ -2911,6 +2932,15 @@ func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Err
 	return id, peer.CreateNICWithOptions(id, linkEp, opts)
 }
 
+// IsNICPreserved reports whether s preserves the NIC with ID id across save
+// and restore.
+func (s *Stack) IsNICPreserved(id tcpip.NICID) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.preservedNICs[id]
+	return ok
+}
+
 // SetRemoveConf sets the removeConf in stack to the given value.
 func (s *Stack) SetRemoveConf(removeConf bool) {
 	s.mu.Lock()
@@ -2960,6 +2990,11 @@ func (s *Stack) DisableAllNonLoopbackNICs() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.externalNetworkingDisabled = true
+	s.disableNonLoopbackNICsLocked()
+}
+
+// +checklocks:s.mu
+func (s *Stack) disableNonLoopbackNICsLocked() {
 	for _, nic := range s.nics {
 		if !nic.IsLoopback() {
 			nic.disable()
