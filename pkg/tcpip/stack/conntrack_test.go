@@ -280,6 +280,53 @@ func TestConntrackTCPHandshakeAndClose(t *testing.T) {
 	})
 }
 
+func TestConntrackTCPLoosePickup(t *testing.T) {
+	t.Run("teardown", func(t *testing.T) {
+		checkConntrackTCP(t, []conntrackTCPStep{
+			{false, 1000, 5000, header.TCPFlagAck, 3, 5 * time.Minute, false},
+			{true, 5000, 1000, header.TCPFlagAck, 3, 5 * time.Minute, false},
+			{false, 1000, 5000, header.TCPFlagAck, 3, 5 * 24 * time.Hour, true},
+			{false, 1000, 5000, header.TCPFlagFin | header.TCPFlagAck, 4, 120 * time.Second, true},
+			{true, 5000, 1001, header.TCPFlagAck, 5, 60 * time.Second, true},
+			{true, 5000, 1001, header.TCPFlagFin | header.TCPFlagAck, 6, 30 * time.Second, true},
+			{false, 1001, 5001, header.TCPFlagAck, 7, 120 * time.Second, true},
+		})
+	})
+	t.Run("packet state", func(t *testing.T) {
+		ct := ConnTrack{clock: faketime.NewManualClock()}
+		ct.init()
+		var key ConntrackTuple
+		for i, step := range []struct {
+			reply    bool
+			seq, ack uint32
+			want     ConnTrackState
+		}{
+			{false, 1000, 5000, ConnTrackStateNew},
+			{true, 5000, 1000, ConnTrackStateEstablishedReply},
+			{false, 1000, 5000, ConnTrackStateEstablished},
+		} {
+			flags := header.TCPFlagAck
+			opts := genTCPOpts{seqNum: &step.seq, ackNum: &step.ack, flags: &flags}
+			if step.reply {
+				opts.srcAddr, opts.dstAddr = &key.Dst, &key.Src
+				opts.srcPort, opts.dstPort = &key.DstPort, &key.SrcPort
+			}
+			pkt := genTCPPacket(opts)
+			tuple := ct.getConnAndUpdate(pkt, true)
+			pkt.DecRef()
+			if tuple == nil || !tuple.conn.finalize() {
+				t.Fatalf("segment %d: failed to confirm", i)
+			}
+			if !key.Src.IsValid() {
+				key = tupleOfID(tuple.tupleID)
+			}
+			if got := tuple.conn.getConnTrackState(tuple.reply); got != step.want {
+				t.Errorf("segment %d: state = %d, want %d", i, got, step.want)
+			}
+		}
+	})
+}
+
 func checkConntrackTCP(t *testing.T, steps []conntrackTCPStep) {
 	ct := ConnTrack{clock: faketime.NewManualClock()}
 	ct.init()

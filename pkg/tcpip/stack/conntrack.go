@@ -240,6 +240,11 @@ func (cn *conn) packetTimeoutLocked() time.Duration {
 		case conntrackTCPSynRecv, conntrackTCPCloseWait:
 			return 60 * time.Second
 		case conntrackTCPEstablished:
+			if cn.status&conntrackStatusSeenReply == 0 {
+				// Linux limits a picked up connection to the
+				// unacknowledged timeout until it sees a reply.
+				return 5 * time.Minute
+			}
 			return establishedTimeout
 		case conntrackTCPLastAck:
 			return 30 * time.Second
@@ -272,7 +277,6 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	dir := ConnTrackDirectionOriginal
 	if reply {
 		dir = ConnTrackDirectionReply
-		cn.status |= conntrackStatusSeenReply
 	}
 	cn.counters[dir].Packets++
 	cn.counters[dir].Bytes += uint64(len(pkt.NetworkHeader().Slice()) + len(pkt.TransportHeader().Slice()) + pkt.Data().Size())
@@ -282,6 +286,10 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	}
 	if cn.status&conntrackStatusFixedTimeout == 0 {
 		cn.expiresAt = now.Add(cn.packetTimeoutLocked())
+	}
+	// As in Linux, the protocol state above reflects only earlier replies.
+	if reply {
+		cn.status |= conntrackStatusSeenReply
 	}
 }
 
@@ -307,6 +315,11 @@ func (cn *conn) updateTCPLocked(pkt *PacketBuffer, reply bool) {
 	switch {
 	case cn.tcb.IsEmpty():
 		result = cn.tcb.Init(tcp, pkt.Data().Size())
+		if result == tcpconntrack.ResultAlive {
+			// The connection was picked up after its handshake.
+			cn.tcpInfo.State = conntrackTCPEstablished
+			return
+		}
 	case reply:
 		result = cn.tcb.UpdateStateReply(tcp, pkt.Data().Size())
 	default:
@@ -356,6 +369,11 @@ func (cn *conn) updateTCPStateLocked(tcp header.TCP, reply bool, result tcpconnt
 			cn.tcpInfo.State = conntrackTCPLastAck
 		}
 		return
+	}
+	if cn.tcpInfo.State == conntrackTCPEstablished && cn.status&conntrackStatusSeenReply != 0 {
+		// An answered connection that stays established is assured, even
+		// if it was picked up without its handshake.
+		cn.status |= conntrackStatusAssured
 	}
 	ack := cn.tcb.ReplySendSequenceNumber()
 	if reply {
@@ -748,6 +766,7 @@ func (cn *conn) getTCPConnTrackState(useReplyDir bool) ConnTrackState {
 	state := ConnTrackStateInvalid
 	cn.stateMu.RLock()
 	tcbState := cn.tcb.State()
+	replySeen := cn.status&conntrackStatusSeenReply != 0
 	cn.stateMu.RUnlock()
 	switch tcbState {
 	case tcpconntrack.ResultConnecting:
@@ -758,8 +777,12 @@ func (cn *conn) getTCPConnTrackState(useReplyDir bool) ConnTrackState {
 
 		if useReplyDir {
 			state = ConnTrackStateEstablishedReply
-		} else {
+		} else if replySeen {
 			state = ConnTrackStateEstablished
+		} else {
+			// As in Linux, an original packet is new until a reply is seen,
+			// even on a connection picked up as established.
+			state = ConnTrackStateNew
 		}
 	case tcpconntrack.ResultDrop:
 		state = ConnTrackStateInvalid

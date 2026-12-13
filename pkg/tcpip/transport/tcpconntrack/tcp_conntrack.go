@@ -74,8 +74,14 @@ type TCB struct {
 	state Result
 }
 
-// Init initializes the state of the TCB according to the initial SYN.
+// Init initializes the state of the TCB according to the first segment seen.
+// A bare ACK picks up a connection whose handshake was not seen, as Linux does
+// by default (nf_conntrack_tcp_loose); any other segment is taken as the
+// initial SYN.
 func (t *TCB) Init(initialSyn header.TCP, dataLen int) Result {
+	if initialSyn.Flags()&(header.TCPFlagSyn|header.TCPFlagFin|header.TCPFlagRst|header.TCPFlagAck) == header.TCPFlagAck {
+		return t.pickUp(initialSyn, dataLen)
+	}
 	t.handlerReply = synSentStateReply
 	t.handlerOriginal = synSentStateOriginal
 
@@ -96,6 +102,22 @@ func (t *TCB) Init(initialSyn header.TCP, dataLen int) Result {
 	t.reply.nxt = 0
 	t.reply.end = seqnum.Value(initialSyn.WindowSize())
 	t.state = ResultConnecting
+	return t.state
+}
+
+// pickUp initializes the TCB from an acknowledgment in the middle of a
+// connection. Without the handshake the window scaling is unknown, so neither
+// stream checks windows, like IP_CT_TCP_FLAG_BE_LIBERAL in Linux.
+func (t *TCB) pickUp(seg header.TCP, dataLen int) Result {
+	seq := seqnum.Value(seg.SequenceNumber())
+	t.original = stream{una: seq, nxt: seq.Add(seqnum.Size(dataLen)), liberal: true}
+	t.original.end = t.original.nxt
+	// The acknowledgment number is the next sequence number of the reply.
+	rcvNxt := seqnum.Value(seg.AckNumber())
+	t.reply = stream{una: rcvNxt, nxt: rcvNxt, end: rcvNxt, liberal: true}
+	t.handlerReply = allOtherReply
+	t.handlerOriginal = allOtherOriginal
+	t.state = ResultAlive
 	return t.state
 }
 
@@ -314,7 +336,7 @@ func synSentStateOriginal(t *TCB, tcp header.TCP, _ int) Result {
 func update(tcp header.TCP, reply, original *stream, firstFin **stream, dataLen int) Result {
 	// Ignore segments out of the window.
 	s := seqnum.Value(tcp.SequenceNumber())
-	if !reply.acceptable(s, seqnum.Size(dataLen)) {
+	if !reply.liberal && !reply.acceptable(s, seqnum.Size(dataLen)) {
 		return ResultDrop
 	}
 
@@ -330,10 +352,14 @@ func update(tcp header.TCP, reply, original *stream, firstFin **stream, dataLen 
 		return ResultAlive
 	}
 
-	// Ignore segments that acknowledge not yet sent data.
+	// Ignore segments that acknowledge not yet sent data, unless the data
+	// may have been sent before the connection was picked up.
 	ack := seqnum.Value(tcp.AckNumber())
 	if original.nxt.LessThan(ack) {
-		return ResultDrop
+		if !original.liberal {
+			return ResultDrop
+		}
+		original.nxt = ack
 	}
 
 	// Advance the "una" and "end" indices of the original stream.
@@ -345,8 +371,13 @@ func update(tcp header.TCP, reply, original *stream, firstFin **stream, dataLen 
 		original.end = end
 	}
 
-	// Advance the "nxt" index of the reply stream.
-	end := s.Add(logicalLen(tcp, dataLen, reply.rwndSize()))
+	// Advance the "nxt" index of the reply stream. A segment is trimmed to
+	// the receive window only when the window is known.
+	length := logicalLenSyn(tcp, dataLen)
+	if !reply.liberal {
+		length = logicalLen(tcp, dataLen, reply.rwndSize())
+	}
+	end := s.Add(length)
 	if reply.nxt.LessThan(end) {
 		reply.nxt = end
 	}
@@ -409,6 +440,11 @@ type stream struct {
 	// i.e. in a stream from A to B it is B's receive window scale. It cannot be
 	// greater than maxWindowScale.
 	shiftCnt int
+
+	// liberal skips the window checks on the segments of this stream and on
+	// the acknowledgments it receives, for connections picked up without
+	// their handshake.
+	liberal bool
 }
 
 // acceptable determines if the segment with the given sequence number and data
