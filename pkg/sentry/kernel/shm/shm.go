@@ -753,7 +753,6 @@ func (s *Shm) InvalidateUnsavable(ctx context.Context) error {
 type AttachOpts struct {
 	Execute  bool
 	Readonly bool
-	Remap    bool
 }
 
 // BeginAttach reserves an attachment to the segment and creates an mmap
@@ -766,7 +765,7 @@ type AttachOpts struct {
 // continues to be held on s.
 //
 // +checklocksexclude:s.mu
-func (s *Shm) BeginAttach(ctx context.Context, ipcns refs.RefCounter, addr hostarch.Addr, opts AttachOpts) (memmap.MMapOpts, error) {
+func (s *Shm) BeginAttach(ctx context.Context, ipcns refs.RefCounter, opts AttachOpts) (memmap.MMapOpts, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.removed {
@@ -799,8 +798,6 @@ func (s *Shm) BeginAttach(ctx context.Context, ipcns refs.RefCounter, addr hosta
 	return memmap.MMapOpts{
 		Length: s.size,
 		Offset: 0,
-		Addr:   addr,
-		Fixed:  opts.Remap,
 		Perms: hostarch.AccessType{
 			Read:    true,
 			Write:   !opts.Readonly,

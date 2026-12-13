@@ -687,6 +687,50 @@ TEST(ShmTest, AttachDetach) {
   EXPECT_EQ(attr.shm_nattch, 0);
 }
 
+TEST(ShmTest, AttachAtOccupiedAddress) {
+  const ShmSegment original =
+      ASSERT_NO_ERRNO_AND_VALUE(Shmget(IPC_PRIVATE, kPageSize, 0600));
+  const ShmSegment replacement =
+      ASSERT_NO_ERRNO_AND_VALUE(Shmget(IPC_PRIVATE, kPageSize, 0600));
+  char* const addr =
+      ASSERT_NO_ERRNO_AND_VALUE(Shmat(original.id(), nullptr, 0));
+  Cleanup detach([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
+  addr[0] = 'x';
+
+  EXPECT_THAT(Shmat(replacement.id(), addr, 0), PosixErrorIs(EINVAL));
+  EXPECT_THAT(Shmat(replacement.id(), addr + 1, SHM_RND), PosixErrorIs(EINVAL));
+  EXPECT_EQ(addr[0], 'x');
+  char* const mapped = ASSERT_NO_ERRNO_AND_VALUE(
+      Shmat(replacement.id(), addr + 1, SHM_RND | SHM_REMAP));
+  ASSERT_EQ(mapped, addr);
+  EXPECT_EQ(mapped[0], '\0');
+  struct shmid_ds attr;
+  ASSERT_NO_ERRNO(Shmctl(original.id(), IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 0);
+  ASSERT_NO_ERRNO(Shmctl(replacement.id(), IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_nattch, 1);
+}
+
+TEST(ShmTest, AttachRoundedToZero) {
+  const ShmSegment shm =
+      ASSERT_NO_ERRNO_AND_VALUE(Shmget(IPC_PRIVATE, kPageSize, 0600));
+  const auto addr = Shmat(shm.id(), reinterpret_cast<void*>(1), SHM_RND);
+  if (!addr.ok()) {
+    EXPECT_THAT(addr, PosixErrorIs(EPERM));
+    return;
+  }
+  EXPECT_EQ(addr.ValueOrDie(), nullptr);
+  EXPECT_NO_ERRNO(Shmdt(addr.ValueOrDie()));
+}
+
+TEST(ShmTest, AttachRangeOverflow) {
+  const ShmSegment shm =
+      ASSERT_NO_ERRNO_AND_VALUE(Shmget(IPC_PRIVATE, kPageSize, 0600));
+  void* const last_page = reinterpret_cast<void*>(-kPageSize);
+  EXPECT_THAT(Shmat(shm.id(), last_page, 0), PosixErrorIs(EINVAL));
+  EXPECT_THAT(Shmat(shm.id(), last_page, SHM_REMAP), PosixErrorIs(ENOMEM));
+}
+
 TEST(ShmTest, LookupByKey) {
   const TempPath keyfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
   const key_t key = ftok(keyfile.path().c_str(), 1);

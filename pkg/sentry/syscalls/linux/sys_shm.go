@@ -60,12 +60,11 @@ func findSegment(r *shm.Registry, id ipc.ID) (*shm.Shm, error) {
 // Shmat implements shmat(2).
 func Shmat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	id := ipc.ID(args[0].Int())
-	addr := args[1].Pointer()
+	requested := args[1].Pointer()
+	addr := requested.RoundDown()
 	flag := args[2].Int()
 	remap := flag&linux.SHM_REMAP != 0
-	if flag&linux.SHM_RND != 0 {
-		addr = addr.RoundDown()
-	} else if addr != addr.RoundDown() {
+	if requested != addr && flag&linux.SHM_RND == 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
 	if remap && addr == 0 {
@@ -79,16 +78,30 @@ func Shmat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	}
 	defer segment.DecRef(t)
 
-	opts, err := segment.BeginAttach(t, ipcns, addr, shm.AttachOpts{
+	opts, err := segment.BeginAttach(t, ipcns, shm.AttachOpts{
 		Execute:  flag&linux.SHM_EXEC == linux.SHM_EXEC,
 		Readonly: flag&linux.SHM_RDONLY == linux.SHM_RDONLY,
-		Remap:    remap,
 	})
 	if err != nil {
 		return 0, nil, err
 	}
 	defer segment.EndAttach(t)
+	if requested != 0 {
+		if addr < t.Kernel().Platform.MinUserAddress() {
+			return 0, nil, linuxerr.EPERM
+		}
+		if _, ok := addr.AddLength(segment.EffectiveSize()); !ok && !remap {
+			return 0, nil, linuxerr.EINVAL
+		}
+		opts.Addr = addr
+		opts.Fixed = true
+		opts.Unmap = remap
+		opts.NoReplace = !remap
+	}
 	addr, err = t.MemoryManager().MMap(t, opts)
+	if linuxerr.Equals(linuxerr.EEXIST, err) {
+		return 0, nil, linuxerr.EINVAL
+	}
 	return uintptr(addr), nil, err
 }
 
