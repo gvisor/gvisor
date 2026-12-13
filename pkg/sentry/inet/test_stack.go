@@ -41,10 +41,11 @@ type TestStack struct {
 	TCPSendBufSize               TCPBufferSize
 	TCPSACKFlag                  bool
 	Recovery                     TCPLossRecovery
-	forwardingMu                 sync.Mutex
-	forwarding                   map[tcpip.NetworkProtocolNumber]bool
 	AllowExternalLoopbackTraffic bool
 	IPv6KeepAddrOnDownFlag       bool
+
+	// forwarding contains the protocols for which forwarding is enabled.
+	forwarding sync.Map
 }
 
 // NewTestStack returns a TestStack with no network interfaces. The value of
@@ -224,19 +225,17 @@ func (s *TestStack) RestoreCleanupEndpoints([]stack.TransportEndpoint) {}
 
 // Forwarding implements Stack.
 func (s *TestStack) Forwarding(protocol tcpip.NetworkProtocolNumber) bool {
-	s.forwardingMu.Lock()
-	defer s.forwardingMu.Unlock()
-	return s.forwarding[protocol]
+	_, enabled := s.forwarding.Load(protocol)
+	return enabled
 }
 
 // SetForwarding implements Stack.
 func (s *TestStack) SetForwarding(protocol tcpip.NetworkProtocolNumber, enable bool) error {
-	s.forwardingMu.Lock()
-	defer s.forwardingMu.Unlock()
-	if s.forwarding == nil {
-		s.forwarding = make(map[tcpip.NetworkProtocolNumber]bool)
+	if enable {
+		s.forwarding.Store(protocol, struct{}{})
+	} else {
+		s.forwarding.Delete(protocol)
 	}
-	s.forwarding[protocol] = enable
 	return nil
 }
 

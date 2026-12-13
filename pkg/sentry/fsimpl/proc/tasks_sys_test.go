@@ -144,6 +144,22 @@ func TestRejectedTCPSACKWrite(t *testing.T) {
 	}
 }
 
+func TestRejectedForwardingWrite(t *testing.T) {
+	userNS := auth.NewRootUserNamespace()
+	ctx := auth.ContextWithCredentials(context.Background(), auth.NewRootCredentials(userNS))
+	ipf := &ipForwarding{ns: inet.NewRootNamespace(&readOnlySysctlTestStack{TestStack: inet.NewTestStack()}, nil, userNS)}
+	if n, err := ipf.Write(ctx, nil, usermem.BytesIOSequence([]byte("1\n")), 0); n != 0 || err != linuxerr.EACCES {
+		t.Fatalf("Write() = (%d, %v), want (0, %v)", n, err, linuxerr.EACCES)
+	}
+	var buf bytes.Buffer
+	if err := ipf.Generate(ctx, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.String(); got != "0\n" {
+		t.Errorf("Generate() = %q, want %q", got, "0\n")
+	}
+}
+
 // TestConfigureIPForwarding tests the implementation of
 // /proc/sys/net/ipv4/ip_forward and /proc/sys/net/ipv6/conf/all/forwarding.
 func TestConfigureIPForwarding(t *testing.T) {
@@ -237,20 +253,6 @@ func TestConfigureIPForwarding(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("rejected write", func(t *testing.T) {
-		ipf := &ipForwarding{ns: inet.NewRootNamespace(&readOnlySysctlTestStack{TestStack: inet.NewTestStack()}, nil, userNS)}
-		if n, err := ipf.Write(ctx, nil, usermem.BytesIOSequence([]byte("1\n")), 0); n != 0 || err != linuxerr.EACCES {
-			t.Fatalf("Write() = (%d, %v), want (0, %v)", n, err, linuxerr.EACCES)
-		}
-		var buf bytes.Buffer
-		if err := ipf.Generate(ctx, &buf); err != nil {
-			t.Fatal(err)
-		}
-		if got := buf.String(); got != "0\n" {
-			t.Errorf("Generate() = %q, want %q", got, "0\n")
-		}
-	})
 
 	t.Run("concurrent readback", func(t *testing.T) {
 		ipf := &ipForwarding{ns: inet.NewRootNamespace(inet.NewTestStack(), nil, userNS)}

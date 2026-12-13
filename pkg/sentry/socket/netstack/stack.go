@@ -1636,7 +1636,7 @@ func (s *Stack) RestoreCleanupEndpoints(es []stack.TransportEndpoint) {
 
 // Forwarding implements inet.Stack.Forwarding.
 func (s *Stack) Forwarding(protocol tcpip.NetworkProtocolNumber) bool {
-	return s.Stack.DefaultForwarding(protocol)
+	return s.Stack.ForwardingDefault(protocol)
 }
 
 // NFLogSelectedFamilies implements inet.NFLogInventory.

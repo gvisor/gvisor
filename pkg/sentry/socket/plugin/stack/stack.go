@@ -81,7 +81,9 @@ func (s *Stack) RemoveInterfaceAddr(context.Context, int32, inet.InterfaceAddr) 
 }
 
 // Forwarding implements inet.Stack.Forwarding.
-func (*Stack) Forwarding(tcpip.NetworkProtocolNumber) bool { return false }
+func (*Stack) Forwarding(tcpip.NetworkProtocolNumber) bool {
+	return false
+}
 
 // SetForwarding implements inet.Stack.SetForwarding.
 func (*Stack) SetForwarding(tcpip.NetworkProtocolNumber, bool) error { return linuxerr.EACCES }

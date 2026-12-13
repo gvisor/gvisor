@@ -662,8 +662,8 @@ func (s *Stack) NICForwarding(id tcpip.NICID, protocol tcpip.NetworkProtocolNumb
 	return nic.forwarding(protocol)
 }
 
-// DefaultForwarding reports whether forwarding is enabled by default for new NICs.
-func (s *Stack) DefaultForwarding(protocol tcpip.NetworkProtocolNumber) bool {
+// ForwardingDefault returns whether newly added NICs forward protocol.
+func (s *Stack) ForwardingDefault(protocol tcpip.NetworkProtocolNumber) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	_, enabled := s.defaultForwardingEnabled[protocol]
