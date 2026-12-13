@@ -323,10 +323,9 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
 		return 0, nil
 	}
 	r := &EndpointReader{
-		Ctx:       ctx,
-		Endpoint:  s.ep,
-		NumRights: 0,
-		Peek:      false,
+		Ctx:                 ctx,
+		Endpoint:            s.ep,
+		nonBlockingDatagram: s.stype == linux.SOCK_DGRAM && (s.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0 || s.RecvTimeout() < 0),
 	}
 	n, err := dst.CopyOutFrom(ctx, r)
 	if r.Notify != nil {
@@ -779,10 +778,8 @@ func (s *Socket) Shutdown(t *kernel.Task, how int) *syserr.Error {
 	return s.ep.Shutdown(f)
 }
 
-// RecvMsg implements recvmsg(2) for sockets backed by a transport.Endpoint,
-// reporting whether the endpoint's peer has hung up via EOF in the returned
-// ControlMessages. Packet sockets distinguish a peer hangup from a
-// zero-length packet; only the former reports EOF.
+// RecvMsg implements recvmsg(2). On packet sockets, EOF in the returned
+// ControlMessages distinguishes receive shutdown from a zero-length packet.
 func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDeadline bool, deadline ktime.Time, senderRequested bool, controlDataLen uint64) (n int, msgFlags int, senderAddr linux.SockAddr, senderAddrLen uint32, controlMessages socket.ControlMessages, err *syserr.Error) {
 	trunc := flags&linux.MSG_TRUNC != 0
 	peek := flags&linux.MSG_PEEK != 0
@@ -810,20 +807,12 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 	}
 
 	r := EndpointReader{
-		Ctx:       t,
-		Endpoint:  s.ep,
-		Creds:     wantCreds,
-		NumRights: numRights,
-		Peek:      peek,
-	}
-
-	// peerClosed reports whether the endpoint's peer has hung up. Only
-	// EOF from the reader signals a hangup; a zero-length packet is not EOF.
-	// Host-backed endpoints only report ErrClosedForReceive when the host
-	// fd is severed; a peer write-shutdown there is indistinguishable from
-	// a queued empty packet, so it does not surface as EOF here.
-	peerClosed := func() bool {
-		return isPacket && r.EOF
+		Ctx:                 t,
+		Endpoint:            s.ep,
+		Creds:               wantCreds,
+		NumRights:           numRights,
+		Peek:                peek,
+		nonBlockingDatagram: s.stype == linux.SOCK_DGRAM && dontWait,
 	}
 
 	doRead := func() (int64, error) {
@@ -862,7 +851,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 
 	var total int64
 	if n, err := doRead(); err != linuxerr.ErrWouldBlock || dontWait {
-		if err == nil && peerClosed() {
+		if err == nil && isPacket && r.EOF {
 			r.Control.Release(t)
 			return 0, 0, nil, 0, socket.ControlMessages{EOF: true}, nil
 		}
@@ -901,7 +890,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 
 	for {
 		if n, err := doRead(); err != linuxerr.ErrWouldBlock {
-			if err == nil && peerClosed() {
+			if err == nil && isPacket && r.EOF {
 				r.Control.Release(t)
 				return 0, 0, nil, 0, socket.ControlMessages{EOF: true}, nil
 			}

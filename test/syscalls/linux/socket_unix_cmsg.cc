@@ -2018,6 +2018,62 @@ TEST_P(UnixSocketPairCmsgTest, PasscredEOFNoCreds) {
   EXPECT_EQ(msg.msg_namelen, 0);
 }
 
+TEST_P(UnixSocketPairCmsgTest, PasscredNonblockingDgramReadShutdown) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) != SOCK_DGRAM);
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  const int fd = sockets->first_fd();
+  SetSoPassCred(fd);
+  ASSERT_THAT(RetryEINTR(send)(sockets->second_fd(), "", 0, 0),
+              SyscallSucceedsWithValue(0));
+  ASSERT_THAT(shutdown(fd, SHUT_RD), SyscallSucceeds());
+
+  const int flags = (GetParam().type & SOCK_NONBLOCK) ? 0 : MSG_DONTWAIT;
+  char data;
+  struct iovec iov = {&data, sizeof(data)};
+  char control[CMSG_SPACE(sizeof(struct ucred))];
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+
+  ASSERT_THAT(RetryEINTR(recvmsg)(fd, &msg, flags),
+              SyscallSucceedsWithValue(0));
+  ASSERT_NE(CMSG_FIRSTHDR(&msg), nullptr);
+  EXPECT_EQ(CMSG_FIRSTHDR(&msg)->cmsg_type, SCM_CREDENTIALS);
+
+  EXPECT_THAT(RetryEINTR(recvmsg)(fd, &msg, flags),
+              SyscallFailsWithErrno(EAGAIN));
+  msg.msg_iovlen = 0;
+  EXPECT_THAT(RetryEINTR(recvmsg)(fd, &msg, flags | MSG_PEEK),
+              SyscallFailsWithErrno(EAGAIN));
+  if (GetParam().type & SOCK_NONBLOCK) {
+    EXPECT_THAT(RetryEINTR(read)(fd, &data, sizeof(data)),
+                SyscallFailsWithErrno(EAGAIN));
+  }
+}
+
+TEST_P(UnixSocketPairCmsgTest, PasscredDgramPeerCloseIsNotEOF) {
+  SKIP_IF((GetParam().type & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) != SOCK_DGRAM);
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  const int fd = sockets->first_fd();
+  SetSoPassCred(fd);
+  struct timeval tv = {.tv_sec = 0, .tv_usec = 50000};
+  ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+              SyscallSucceeds());
+  ASSERT_THAT(close(sockets->release_second_fd()), SyscallSucceeds());
+
+  char data;
+  struct iovec iov = {&data, sizeof(data)};
+  char control[CMSG_SPACE(sizeof(struct ucred))];
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  EXPECT_THAT(RetryEINTR(recvmsg)(fd, &msg, 0), SyscallFailsWithErrno(EAGAIN));
+}
+
 // A receive at peer EOF with SO_PASSCRED and no control buffer must not
 // report MSG_CTRUNC.
 TEST_P(UnixSocketPairCmsgTest, PasscredEOFNoControlBuffer) {

@@ -149,6 +149,10 @@ type RecvArgs struct {
 	// all data returned from a peek should be available in the next call to
 	// Recv or RecvMsg.
 	Peek bool
+
+	// NonBlockingDatagram requests ErrWouldBlock instead of EOF when a
+	// datagram receive queue is shut down and empty.
+	NonBlockingDatagram bool
 }
 
 // RecvOutput is the output from Endpoint.RecvMsg and Receiver.Recv.
@@ -477,6 +481,9 @@ func (q *queueReceiver) Recv(ctx context.Context, data [][]byte, args RecvArgs) 
 		m, err = q.readQueue.Peek()
 	} else {
 		m, notify, err = q.readQueue.Dequeue()
+	}
+	if err == syserr.ErrClosedForReceive && args.NonBlockingDatagram {
+		err = syserr.ErrWouldBlock
 	}
 	if err != nil {
 		return RecvOutput{}, false, err
