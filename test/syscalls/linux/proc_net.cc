@@ -787,6 +787,43 @@ TEST(ProcSysNetPortRange, ReservedPortsWriteCredentials) {
   EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "48000\n");
 }
 
+TEST(ProcSysNetPortRange, ReservedPortsInChildNetworkNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const auto parent = ASSERT_NO_ERRNO_AND_VALUE(Open(kReserved, O_RDONLY));
+  const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
+  struct stat st;
+  ASSERT_THAT(fstat(parent.get(), &st), SyscallSucceeds());
+  const auto parent_mode = st.st_mode;
+  if (IsRunningWithHostinet()) {
+    EXPECT_EQ(parent_mode & 0777, 0444);
+    EXPECT_EQ(reserved, "\n");
+    EXPECT_THAT(open(kReserved, O_WRONLY), SyscallFailsWithErrno(EACCES));
+  }
+
+  const pid_t child = fork();
+  ASSERT_THAT(child, SyscallSucceeds());
+  if (child == 0) {
+    TEST_CHECK_SUCCESS(unshare(CLONE_NEWNET));
+    TEST_CHECK_SUCCESS(stat(kReserved, &st));
+    TEST_CHECK((st.st_mode & 0777) == 0644);
+    TEST_CHECK_SUCCESS(fstat(parent.get(), &st));
+    TEST_CHECK(st.st_mode == parent_mode);
+    int local = open(kReserved, O_RDWR);
+    TEST_PCHECK(local >= 0);
+    TEST_PCHECK(write(local, "48000\n", 6) == 6);
+    char buf[16];
+    TEST_PCHECK(pread(local, buf, sizeof(buf), 0) == 6);
+    TEST_CHECK(memcmp(buf, "48000\n", 6) == 0);
+    TEST_CHECK_SUCCESS(close(local));
+    _exit(0);
+  }
+  int status;
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  ASSERT_EQ(status, 0);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), reserved);
+}
+
 TEST(ProcSysNetPortRange, ReservedPortsNetworkNamespaceOwner) {
   SKIP_IF(IsRunningWithHostinet() ||
           !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)) ||

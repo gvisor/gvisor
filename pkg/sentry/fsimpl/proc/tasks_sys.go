@@ -309,13 +309,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"tcp_syn_retries":           fs.newInode(ctx, root, 0444, newStaticFile("3")),
 			"tcp_timestamps":            fs.newInode(ctx, root, 0444, newStaticFile("1")),
 		}
-		if _, ok := stack.(*netstack.Stack); ok {
-			f := &reservedPortsFile{root: k.RootNetworkNamespace()}
-			f.InitWithIDs(ctx, auth.RootKUID, auth.RootKGID, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
-			files["ip_local_reserved_ports"] = f
-		} else {
-			files["ip_local_reserved_ports"] = fs.newInode(ctx, root, 0444, newStaticFile("\n"))
-		}
+		f := &reservedPortsFile{root: k.RootNetworkNamespace()}
+		f.InitWithIDs(ctx, auth.RootKUID, auth.RootKGID, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
+		files["ip_local_reserved_ports"] = f
 		return files
 	case "net/ipv4/conf/all", "net/ipv4/conf/default":
 		// route_localnet toggles acceptance of martian loopback packets on
@@ -808,23 +804,35 @@ type reservedPortsFile struct {
 	root *inet.Namespace
 }
 
-func (f *reservedPortsFile) networkNamespace(ctx context.Context) *inet.Namespace {
+// +stateify savable
+type reservedPortsData struct {
+	// A host-backed namespace has no port manager and exposes an empty, read-only list.
+	manager *ports.PortManager
+	userNS  *auth.UserNamespace
+}
+
+func (f *reservedPortsFile) dataFor(ctx context.Context) reservedPortsData {
+	ns := f.root
 	if t := kernel.TaskFromContext(ctx); t != nil {
-		return t.NetworkNamespace()
+		ns = t.NetworkNamespace()
 	}
-	return f.root
+	data := reservedPortsData{userNS: ns.UserNamespace()}
+	if stack, ok := ns.Stack().(*netstack.Stack); ok {
+		data.manager = stack.Stack.PortManager
+	}
+	return data
 }
 
 // Linux's sysctl_perm tests the global effective UID, not the inode's
 // mapped owner or the filesystem UID. net_ctl_permissions also grants the
 // owner bits to network administrators in the network's user namespace.
-func canWriteReservedPorts(creds *auth.Credentials, userNS *auth.UserNamespace) bool {
-	return creds.EffectiveKUID == auth.RootKUID || creds.HasCapabilityIn(linux.CAP_NET_ADMIN, userNS)
+func (d reservedPortsData) canWrite(creds *auth.Credentials) bool {
+	return d.manager != nil && (creds.EffectiveKUID == auth.RootKUID || creds.HasCapabilityIn(linux.CAP_NET_ADMIN, d.userNS))
 }
 
 // CheckPermissions implements kernfs.Inode.CheckPermissions.
 func (f *reservedPortsFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
-	if ats.MayExec() || (ats.MayWrite() && !canWriteReservedPorts(creds, f.networkNamespace(ctx).UserNamespace())) {
+	if ats.MayExec() || (ats.MayWrite() && !f.dataFor(ctx).canWrite(creds)) {
 		return linuxerr.EACCES
 	}
 	return nil
@@ -832,18 +840,21 @@ func (f *reservedPortsFile) CheckPermissions(ctx context.Context, creds *auth.Cr
 
 // Stat implements kernfs.Inode.Stat.
 func (f *reservedPortsFile) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
-	return f.stat(ctx, fs, opts, f.networkNamespace(ctx).UserNamespace())
+	return f.stat(ctx, fs, opts, f.dataFor(ctx))
 }
 
-func (f *reservedPortsFile) stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions, userNS *auth.UserNamespace) (linux.Statx, error) {
+func (f *reservedPortsFile) stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions, data reservedPortsData) (linux.Statx, error) {
 	stat, err := f.DynamicBytesFile.Stat(ctx, fs, opts)
 	if err != nil {
 		return linux.Statx{}, err
 	}
-	if uid := userNS.MapToKUID(auth.RootUID); uid.Ok() {
+	if data.manager == nil {
+		stat.Mode &^= 0222
+	}
+	if uid := data.userNS.MapToKUID(auth.RootUID); uid.Ok() {
 		stat.UID = uint32(uid)
 	}
-	if gid := userNS.MapToKGID(auth.RootGID); gid.Ok() {
+	if gid := data.userNS.MapToKGID(auth.RootGID); gid.Ok() {
 		stat.GID = uint32(gid)
 	}
 	return stat, nil
@@ -852,15 +863,7 @@ func (f *reservedPortsFile) stat(ctx context.Context, fs *vfs.Filesystem, opts v
 // Open binds both the bitmap and its authority to the opener's network
 // namespace, even if the descriptor is passed to another task.
 func (f *reservedPortsFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
-	ns := f.networkNamespace(ctx)
-	stack, ok := ns.Stack().(*netstack.Stack)
-	if !ok {
-		return nil, linuxerr.ENODEV
-	}
-	fd := &reservedPortsFD{
-		inode: f,
-		data:  reservedPortsData{manager: stack.Stack.PortManager, userNS: ns.UserNamespace()},
-	}
+	fd := &reservedPortsFD{inode: f, data: f.dataFor(ctx)}
 	if err := fd.InitWithImpl(fd, rp.Mount(), d, &fd.data, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
 		return nil, err
 	}
@@ -877,23 +880,19 @@ type reservedPortsFD struct {
 // Stat implements vfs.FileDescriptionImpl.Stat.
 func (fd *reservedPortsFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
 	fs := fd.VFSFileDescription().VirtualDentry().Mount().Filesystem()
-	return fd.inode.stat(ctx, fs, opts, fd.data.userNS)
-}
-
-// +stateify savable
-type reservedPortsData struct {
-	manager *ports.PortManager
-	userNS  *auth.UserNamespace
+	return fd.inode.stat(ctx, fs, opts, fd.data)
 }
 
 func (d *reservedPortsData) Generate(_ context.Context, buf *bytes.Buffer) error {
-	buf.WriteString(d.manager.ReservedPorts())
+	if d.manager != nil {
+		buf.WriteString(d.manager.ReservedPorts())
+	}
 	buf.WriteByte('\n')
 	return nil
 }
 
 func (d *reservedPortsData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
-	if !canWriteReservedPorts(auth.CredentialsFromContext(ctx), d.userNS) {
+	if !d.canWrite(auth.CredentialsFromContext(ctx)) {
 		return 0, linuxerr.EPERM
 	}
 	if src.NumBytes() == 0 {
