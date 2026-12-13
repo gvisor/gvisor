@@ -202,6 +202,45 @@ func TestWGQuickFullTunnelRules(t *testing.T) {
 	}
 }
 
+func TestIPv4SourceRuleAfterAddressSelection(t *testing.T) {
+	s := newFibStack(t)
+	src := fibAddr(10, 0, 0, 2)
+	dst := fibAddr(8, 8, 8, 8)
+	gw := fibAddr(10, 9, 0, 1)
+	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, Gateway: gw, NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{Table: 100}})
+	rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionToTable, Table: 100, Src: src, SrcLen: 32, SuppressPrefixLen: -1}
+	if err := s.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bound := range []netip.Addr{{}, src} {
+		r, err := s.FindRoute(0, bound, dst, ipv4.ProtocolNumber, false)
+		if err != nil {
+			t.Fatalf("FindRoute bound to %s: %v", bound, err)
+		}
+		if r.NICID() != fibWG0 || r.NextHop() != gw || r.LocalAddress() != src {
+			t.Errorf("bound to %s: got %+v, want route from %s via %s dev wg0", bound, r.Fields(), src, gw)
+		}
+		r.Release()
+	}
+}
+
+func TestIPv4LegacyTOS(t *testing.T) {
+	s := newFibStack(t)
+	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{Table: 100, TOS: 0x08}})
+	rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionToTable, Table: 100, TOS: 0x08, SuppressPrefixLen: -1}
+	if err := s.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		tos  uint8
+		want tcpip.NICID
+	}{{0x28, fibWG0}, {0x2b, fibWG0}, {0x30, fibEth0}} {
+		if got, err := outgoingNIC(t, s, stack.RouteFlow{TOS: tc.tos}, fibAddr(8, 8, 8, 8)); err != nil || got != tc.want {
+			t.Errorf("TOS %#x: got (%d, %v), want NIC %d", tc.tos, got, err, tc.want)
+		}
+	}
+}
+
 func TestRuleSourceAndInterfaceMatches(t *testing.T) {
 	s := newFibStack(t)
 	s.AddRoute(tcpip.Route{Destination: fibSubnet(t, 0, 0, 0, 0, 0), NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{Table: 100}})
@@ -451,6 +490,14 @@ func TestLookupRouteAnswersLikeRouteGet(t *testing.T) {
 	if err != nil || rt.NIC != fibEth0 || rt.TableID() != tcpip.RouteTableMain {
 		t.Errorf("unmarked LookupRoute = (%+v, %v), want NIC %d in the table main", rt, err, fibEth0)
 	}
+	dst := fibAddr(8, 8, 8, 8)
+	rt, err = s.LookupRoute(stack.RouteFlow{}, fibWG0, netip.Addr{}, dst, ipv4.ProtocolNumber)
+	if err != nil || rt.NIC != fibWG0 || rt.Gateway.IsValid() || rt.Destination != tcpip.FullPrefix(dst) {
+		t.Errorf("pinned LookupRoute = (%+v, %v), want an on-link host route through wg0", rt, err)
+	}
+	if _, err := s.LookupRoute(stack.RouteFlow{InputNIC: fibEth0}, fibWG0, netip.Addr{}, dst, ipv4.ProtocolNumber); err == nil {
+		t.Error("forwarded lookup used a local on-link fallback")
+	}
 }
 
 // TestReplyToAPodUsesItsHostRouteBesideTheBlockBlackhole checks the lookup of a
@@ -509,10 +556,8 @@ func TestRouteOfNamedSourceFollowsTheMostSpecificRoute(t *testing.T) {
 	}
 }
 
-// TestSourceAddressOfARouteWithoutAddressIsStable checks the source address of
-// a packet that leaves through a link without an address. Linux takes the first
-// address in the order of the interface index and skips the loopback link, so
-// the answer is the same for each call.
+// Unnumbered IPv4 links prefer a global address on loopback, then the
+// configured addresses in device order.
 func TestSourceAddressOfARouteWithoutAddressIsStable(t *testing.T) {
 	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
 	t.Cleanup(func() { s.Close() })
@@ -569,6 +614,19 @@ func TestSourceAddressOfARouteWithoutAddressIsStable(t *testing.T) {
 	defer r.Release()
 	if got := r.LocalAddress(); got != fibAddr(10, 6, 0, 1) {
 		t.Errorf("the source address after eth0 left is %s, want 10.6.0.1", got)
+	}
+
+	nodeIP := fibAddr(203, 0, 113, 1)
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(nodeIP)}, stack.AddressProperties{}); err != nil {
+		t.Fatal(err)
+	}
+	r, err = s.FindRoute(0, netip.Addr{}, fibAddr(10, 5, 0, 2), ipv4.ProtocolNumber, false)
+	if err != nil {
+		t.Fatalf("FindRoute with global loopback address: %v", err)
+	}
+	defer r.Release()
+	if got := r.LocalAddress(); got != nodeIP {
+		t.Errorf("source = %s, want loopback address %s", got, nodeIP)
 	}
 }
 
@@ -766,8 +824,11 @@ func TestFIBUnspecifiedAddrsAndInvalidPrefix(t *testing.T) {
 	if err := s.AddRule(ipv4.ProtocolNumber, srcRule, stack.RuleInsert{Excl: true}); err != nil {
 		t.Fatalf("AddRule src 0.0.0.0/1: %v", err)
 	}
-	if got, err := outgoingNIC(t, s, stack.RouteFlow{}, fibAddr(8, 8, 8, 8)); err != nil || got != fibEth0 {
-		t.Errorf("empty localAddr matched 0.0.0.0/1 rule: (%d, %v), want (%d, nil)", got, err, fibEth0)
+	if rt, err := s.LookupRoute(stack.RouteFlow{}, 0, netip.Addr{}, fibAddr(8, 8, 8, 8), ipv4.ProtocolNumber); err != nil || rt.NIC != fibEth0 {
+		t.Errorf("lookup without source selection = (%+v, %v), want NIC %d", rt, err, fibEth0)
+	}
+	if _, err := outgoingNIC(t, s, stack.RouteFlow{}, fibAddr(8, 8, 8, 8)); err == nil {
+		t.Error("selected local address missed 0.0.0.0/1 blackhole rule")
 	}
 	if _, err := s.FindRouteFlow(stack.RouteFlow{Source: netip.MustParseAddr("0.0.0.0")}, 0, netip.Addr{}, fibAddr(8, 8, 8, 8), ipv4.ProtocolNumber, false); err == nil {
 		t.Error("explicit 0.0.0.0 source missed 0.0.0.0/1 blackhole rule")

@@ -1774,7 +1774,20 @@ func isNICForwarding(nic *nic, proto tcpip.NetworkProtocolNumber) bool {
 //
 // +checklocksread:s.mu
 func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, localAddr, remoteAddr, srcHint, gateway netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool, mtu uint32) *Route {
+	borrowIPv4 := netProto == header.IPv4ProtocolNumber && !localAddr.IsValid() && remoteAddr.IsGlobalUnicast()
+	if lo := s.loopbackNIC; borrowIPv4 && lo != nil && lo.Enabled() {
+		if ep, ok := lo.getNetworkEndpoint(netProto).(interface{ AcquireGlobalAddress() AddressEndpoint }); ok {
+			if addr := ep.AcquireGlobalAddress(); addr != nil {
+				r := makeRoute(netProto, gateway, localAddr, remoteAddr, outgoingNIC, lo, addr, s.handleLocal, multicastLoop, mtu)
+				r.weakHost = true
+				return r
+			}
+		}
+	}
 	for _, aNIC := range s.sourceNICOrderRLocked() {
+		if borrowIPv4 && aNIC.IsLoopback() {
+			continue
+		}
 		addressEndpoint := s.getAddressEP(aNIC, localAddr, remoteAddr, srcHint, netProto)
 		if addressEndpoint == nil {
 			continue
@@ -1805,6 +1818,24 @@ func (s *Stack) FindRouteFlow(flow RouteFlow, id tcpip.NICID, localAddr, remoteA
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	lookup := newRouteLookup(flow, id, localAddr, remoteAddr, netProto)
+	r, err := s.findRouteFlowRLocked(&lookup, localAddr, netProto, multicastLoop)
+	if err != nil || !lookup.needsSource || netProto != header.IPv4ProtocolNumber || flow.InputNIC != 0 || !remoteAddr.IsGlobalUnicast() {
+		return r, err
+	}
+
+	// As in ip_route_connect, keep the source selected by the first lookup
+	// even if a source rule sends the packet through a different device.
+	localAddr = r.LocalAddress()
+	r.Release()
+	lookup.src = localAddr
+	lookup.err = nil
+	return s.findRouteFlowRLocked(&lookup, localAddr, netProto, multicastLoop)
+}
+
+// +checklocksread:s.mu
+func (s *Stack) findRouteFlowRLocked(lookup *routeLookup, localAddr netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool) (*Route, tcpip.Error) {
+	id, remoteAddr := lookup.outputID, lookup.dst
 	// Reject attempts to use unsupported protocols.
 	if !s.CheckNetworkProtocol(netProto) {
 		return nil, &tcpip.ErrUnknownProtocol{}
@@ -1853,12 +1884,11 @@ func (s *Stack) FindRouteFlow(flow RouteFlow, id tcpip.NICID, localAddr, remoteA
 
 	// Find a route to the remote with the route table.
 	var chosenRoute tcpip.Route
-	lookup := newRouteLookup(flow, id, localAddr, remoteAddr, netProto)
 	if r := func() *Route {
 		s.routeMu.RLock()
 		defer s.routeMu.RUnlock()
 
-		for route := range s.fibRoutes(&lookup) {
+		for route := range s.fibRoutes(lookup) {
 			nic, ok := s.nics[route.NIC] // +checklocksforce: the outer lookup holds s.mu
 			if !ok || !nic.Enabled() {
 				continue

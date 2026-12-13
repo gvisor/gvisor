@@ -1616,6 +1616,26 @@ func (e *endpoint) AcquireAssignedAddress(localAddr netip.Addr, allowTemp bool, 
 	}, allowTemp, tempPEB, readOnly)
 }
 
+// AcquireGlobalAddress returns the first configured global unicast primary
+// address. An unnumbered link can borrow such an address from loopback.
+func (e *endpoint) AcquireGlobalAddress() stack.AddressEndpoint {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if !e.Enabled() {
+		return nil
+	}
+
+	var addr stack.AddressEndpoint
+	e.addressableEndpointState.ForEachPrimaryEndpoint(func(a stack.AddressEndpoint) bool {
+		if a.GetKind() == stack.Permanent && a.AddressWithPrefix().Addr().IsGlobalUnicast() && a.TryIncRef() {
+			addr = a
+			return false
+		}
+		return true
+	})
+	return addr
+}
+
 // AcquireOutgoingPrimaryAddress implements stack.AddressableEndpoint.
 func (e *endpoint) AcquireOutgoingPrimaryAddress(remoteAddr, srcHint netip.Addr, allowExpired bool) stack.AddressEndpoint {
 	e.mu.RLock()

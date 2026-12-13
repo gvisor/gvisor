@@ -315,16 +315,18 @@ func injectTCP(ep *channel.Endpoint, src, dst netip.Addr, srcPort uint16, flags 
 	ep.InjectInbound(ipv4.ProtocolNumber, pkt)
 }
 
-// TestPinnedRouteDoesNotLeaveThroughAnotherNICWithoutForwarding checks the
-// SO_BINDTODEVICE case: a lookup pinned to eth1 with the address of eth0 and a
-// remote that only eth0 reaches fails without forwarding, as in Linux.
-func TestPinnedRouteDoesNotLeaveThroughAnotherNICWithoutForwarding(t *testing.T) {
-	n := newNode(t, false, true)
-	sender := netip.AddrFrom4([4]byte{8, 8, 8, 8})
-	r, err := n.s.FindRoute(nodeEth1ID, nodeEthAddr, sender, ipv4.ProtocolNumber, false)
-	if err == nil {
-		defer r.Release()
-		t.Fatalf("FindRoute(eth1, %s, %s) = route through NIC %d, want an error", nodeEthAddr, sender, r.OutgoingNIC())
+func TestPinnedRouteFallsBackToOnLink(t *testing.T) {
+	for _, forwarding := range []bool{false, true} {
+		n := newNode(t, forwarding, true)
+		sender := netip.AddrFrom4([4]byte{8, 8, 8, 8})
+		r, err := n.s.FindRoute(nodeEth1ID, nodeEthAddr, sender, ipv4.ProtocolNumber, false)
+		if err != nil {
+			t.Fatalf("FindRoute with forwarding=%t: %v", forwarding, err)
+		}
+		if r.OutgoingNIC() != nodeEth1ID || r.NextHop().IsValid() || r.LocalAddress() != nodeEthAddr {
+			t.Errorf("forwarding=%t: got %+v, want on-link through eth1 from %s", forwarding, r.Fields(), nodeEthAddr)
+		}
+		r.Release()
 	}
 }
 

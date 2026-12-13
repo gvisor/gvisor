@@ -297,11 +297,17 @@ func (m *RuleMatch) matches(r *PolicyRule) bool {
 	return true
 }
 
+// IPv4 TOS selectors match the legacy delay, throughput and reliability
+// bits, not the precedence or ECN bits.
+const ipv4TOSMask = 0x1c
+
 // prepare validates the rule and fills the fields that the lookup uses.
 func (r *PolicyRule) prepare(v6 bool) error {
 	bits := uint8(header.IPv4AddressSizeBits)
 	if v6 {
 		bits = header.IPv6AddressSizeBits
+	} else if r.TOS&^ipv4TOSMask != 0 {
+		return ErrRuleInvalid
 	}
 	if r.SrcLen > bits || r.DstLen > bits {
 		return ErrRuleInvalid
@@ -359,6 +365,11 @@ type routeLookup struct {
 	outputID tcpip.NICID
 	src, dst netip.Addr
 	v6       bool
+	// needsSource records that a rule depended on an as yet unselected source.
+	needsSource bool
+	// onLinkFallback permits a locally bound IPv4 device to reach the
+	// destination directly when no route uses that device.
+	onLinkFallback bool
 	// err is set when a reject route or rule ends the lookup.
 	err tcpip.Error
 }
@@ -367,9 +378,15 @@ func newRouteLookup(flow RouteFlow, outputID tcpip.NICID, src, dst netip.Addr, p
 	if src.BitLen() == 0 {
 		src = flow.Source
 	}
-	// Exclude the ECN bits from the type of service.
-	flow.TOS &= 0xfc
-	return routeLookup{flow: flow, outputID: outputID, src: src, dst: dst, v6: isV6Protocol(proto)}
+	if proto == header.IPv4ProtocolNumber {
+		flow.TOS &= ipv4TOSMask
+	} else {
+		flow.TOS &= 0xfc
+	}
+	return routeLookup{
+		flow: flow, outputID: outputID, src: src, dst: dst, v6: isV6Protocol(proto),
+		onLinkFallback: outputID != 0 && proto == header.IPv4ProtocolNumber && flow.InputNIC == 0 && !flow.Source.IsValid() && dst.IsGlobalUnicast(),
+	}
 }
 
 // ruleMatches reports whether the rule applies to the lookup.
@@ -401,11 +418,15 @@ func (s *Stack) ruleConditionsHold(r *PolicyRule, l *routeLookup) bool {
 	if r.TOS != 0 && r.TOS != l.flow.TOS {
 		return false
 	}
-	if r.SrcLen != 0 && (l.src.BitLen() == 0 || !r.src.Contains(l.src)) {
-		return false
-	}
 	if r.DstLen != 0 && (l.dst.BitLen() == 0 || !r.dst.Contains(l.dst)) {
 		return false
+	}
+	if r.SrcLen != 0 {
+		if !l.src.IsValid() {
+			l.needsSource = true
+			return false
+		}
+		return r.src.Contains(l.src)
 	}
 	return true
 }
@@ -469,6 +490,9 @@ func (s *Stack) fibRoutes(l *routeLookup) iter.Seq[*tcpip.Route] {
 				return
 			}
 		}
+		if l.onLinkFallback {
+			yield(&tcpip.Route{Destination: tcpip.FullPrefix(l.dst), NIC: l.outputID})
+		}
 	}
 }
 
@@ -499,6 +523,9 @@ func (s *Stack) walkTable(table uint32, suppress int32, l *routeLookup, yield fu
 			}
 			l.err = rejectError(t)
 			return false
+		}
+		if l.onLinkFallback && route.NIC != l.outputID {
+			continue
 		}
 		if suppress >= 0 && int32(route.Destination.Bits()) <= suppress {
 			return true
@@ -664,9 +691,10 @@ func (m *RouteMatch) matches(r *tcpip.Route) bool {
 }
 
 // LookupRoute returns the route that the rules and the tables select for the
-// flow, without a NIC or an address check. It returns the error of a reject
+// flow, without selecting a source address. It returns the error of a reject
 // route or rule when one ends the lookup, and a network unreachable error when
 // no route matches. outputNIC and src stay unset when the caller has no values.
+// A local IPv4 lookup pinned to a device may fall back to an on-link route.
 func (s *Stack) LookupRoute(flow RouteFlow, outputNIC tcpip.NICID, src, dst netip.Addr, proto tcpip.NetworkProtocolNumber) (tcpip.Route, tcpip.Error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
