@@ -1401,19 +1401,19 @@ func (*runInterruptAfterSignalDeliveryStop) execute(t *Task) taskRunState {
 	// Can't defer unlock: deliverSignal must be called without holding TaskSet
 	// mutex.
 	sig := linux.Signal(t.ptraceCode)
-	defer func() {
-		t.ptraceSiginfo = nil
-		t.ptraceFault = arch.FaultInfo{}
-	}()
+	info := t.ptraceSiginfo
+	var fault arch.FaultInfo
+	if sig == linux.Signal(t.ptraceFaultSigno) {
+		fault = t.ptraceFault
+	}
+	t.ptraceSiginfo = nil
+	t.ptraceFault = arch.FaultInfo{}
+	t.ptraceFaultSigno = 0
 	if !sig.IsValid() {
 		t.tg.pidns.owner.mu.Unlock()
 		return (*runInterrupt)(nil)
 	}
-	info := t.ptraceSiginfo
-	fault := t.ptraceFault
 	if sig != linux.Signal(info.Signo) {
-		// The replacement signal is not the fault signal, so it must not carry the fault's ESR.
-		fault = arch.FaultInfo{}
 		info.Signo = int32(sig)
 		info.Errno = 0
 		info.Code = linux.SI_USER

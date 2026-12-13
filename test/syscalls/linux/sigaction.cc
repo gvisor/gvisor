@@ -15,8 +15,10 @@
 #include <setjmp.h>  // IWYU pragma: keep
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/ucontext.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -25,6 +27,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "test/util/cleanup.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/test_util.h"
 
@@ -361,6 +364,50 @@ void CheckFaultEsr(uint64_t ec, bool wnr, bool check_dfsc_type,
   if (check_dfsc_type) {
     TEST_CHECK((fault_esr & kEsrDFSCTypeMask) == dfsc_type);
   }
+}
+
+TEST(SigactionTest, PtraceRestoringSiginfoPreservesFaultEsr) {
+  const pid_t child = fork();
+  if (child == 0) {
+    struct sigaction sa = {};
+    sa.sa_sigaction = RecordFault;
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
+    void* page =
+        mmap(nullptr, kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(page != MAP_FAILED);
+    TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+    ResetFaultObservation();
+    TriggerFault(page, FaultAccess::kWrite);
+    TEST_CHECK(fault_signo == SIGSEGV);
+    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(page));
+    CheckFaultEsr(kEsrECDataAbort, true, false, 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  ASSERT_TRUE(WIFSTOPPED(status)) << status;
+  Cleanup cleanup([child] {
+    EXPECT_THAT(kill(child, SIGKILL), SyscallSucceeds());
+    EXPECT_THAT(waitpid(child, nullptr, 0), SyscallSucceedsWithValue(child));
+  });
+  ASSERT_EQ(WSTOPSIG(status), SIGSEGV);
+  siginfo_t original = {};
+  ASSERT_THAT(ptrace(PTRACE_GETSIGINFO, child, 0, &original),
+              SyscallSucceeds());
+  ASSERT_EQ(original.si_signo, SIGSEGV);
+  siginfo_t edited = original;
+  edited.si_signo = SIGBUS;
+  ASSERT_THAT(ptrace(PTRACE_SETSIGINFO, child, 0, &edited), SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_SETSIGINFO, child, 0, &original),
+              SyscallSucceeds());
+  ASSERT_THAT(ptrace(PTRACE_CONT, child, 0, SIGSEGV), SyscallSucceeds());
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  ASSERT_FALSE(WIFSTOPPED(status)) << status;
+  cleanup.Release();
+  ASSERT_TRUE(WIFEXITED(status)) << status;
+  EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
 TEST(SigactionTest, FaultEsrRecord) {

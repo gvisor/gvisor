@@ -482,13 +482,12 @@ type Task struct {
 	// ptraceSiginfo is protected by the TaskSet mutex.
 	ptraceSiginfo *linux.SignalInfo
 
-	// ptraceFault is the fault bound to the signal described by ptraceSiginfo,
-	// if any (see arch.FaultInfo and pendingSignal.fault). It is set when a
-	// dequeued signal enters a ptrace signal-delivery-stop and consumed when
-	// delivery resumes or the signal is re-queued, so the stop does not drop
-	// the signal's fault description. Like ptraceSiginfo, it is protected by
+	// ptraceFault and ptraceFaultSigno describe the fault and original signal
+	// at a signal-delivery-stop. The tracer can edit ptraceSiginfo repeatedly
+	// before choosing which signal to deliver. Both fields are protected by
 	// the TaskSet mutex.
-	ptraceFault arch.FaultInfo
+	ptraceFault      arch.FaultInfo
+	ptraceFaultSigno int32
 
 	// ptraceEventMsg is the value set by PTRACE_EVENT stops and returned to
 	// the tracer by ptrace(PTRACE_GETEVENTMSG).

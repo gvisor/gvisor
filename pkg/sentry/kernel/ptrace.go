@@ -883,6 +883,7 @@ func (t *Task) ptraceSignalLocked(info *linux.SignalInfo, fault arch.FaultInfo) 
 	t.ptraceCode = info.Signo
 	t.ptraceSiginfo = info
 	t.ptraceFault = fault
+	t.ptraceFaultSigno = info.Signo
 	t.Debugf("Entering signal-delivery-stop for signal %d", info.Signo)
 	if t.beginPtraceStopLocked() {
 		tracer.signalStop(t, linux.CLD_TRAPPED, info.Signo)
@@ -1511,10 +1512,6 @@ func (t *Task) Ptrace(req int64, pid ThreadID, addr, data hostarch.Addr) error {
 		defer t.tg.pidns.owner.mu.RUnlock()
 		if target.ptraceSiginfo == nil {
 			return linuxerr.EINVAL
-		}
-		// The fault is bound to the signal number it was queued with, so a replacement signal must not carry it.
-		if info.Signo != target.ptraceSiginfo.Signo {
-			target.ptraceFault = arch.FaultInfo{}
 		}
 		target.ptraceSiginfo = &info
 		return nil
