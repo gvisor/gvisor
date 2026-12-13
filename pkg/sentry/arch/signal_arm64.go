@@ -49,6 +49,16 @@ type aarch64Ctx struct {
 	Size  uint32
 }
 
+// extraContext is struct extra_context in the arm64 signal ABI.
+//
+// +marshal
+type extraContext struct {
+	Head aarch64Ctx
+	Data uint64
+	Size uint32
+	_    [3]uint32
+}
+
 // FpsimdContext is equivalent to struct fpsimd_context on arm64
 // (arch/arm64/include/uapi/asm/sigcontext.h).
 //
@@ -89,6 +99,12 @@ const (
 
 	// esrContextSize is the size of the ESR record.
 	esrContextSize = 16
+
+	// extraMagic identifies the extension descriptor (EXTRA_MAGIC).
+	extraMagic = 0x45585401
+
+	// Linux's SIGFRAME_MAXSZ includes the fixed frame and any extra records.
+	sigFrameMaxSize = 256 << 10
 
 	// sigFrameTrailerSize is the size of the records after the fpsimd
 	// record: a slot for an esr_context, or the end marker with padding in
@@ -275,11 +291,12 @@ func (regs *Registers) validRegs() bool {
 
 // readFPSIMDRecords reads only the populated records within the ABI bound.
 // st.Bottom starts just after the prefix already read into fpsimd.
-func readFPSIMDRecords(st *Stack, fpsimd *FpsimdContext) error {
+func readFPSIMDRecords(st *Stack, frame hostarch.Addr, fpsimd *FpsimdContext) error {
 	start := st.Bottom - fpsimdContextSize
 	first := fpsimd.Head
-	var seenFPSIMD, seenESR bool
-	for off := 0; off <= sigFrameReservedSize-first.SizeBytes(); {
+	limit := sigFrameReservedSize
+	var seenFPSIMD, seenExtra bool
+	for off := 0; off <= limit-first.SizeBytes(); {
 		hdr := first
 		addr := start + hostarch.Addr(off)
 		if off != 0 {
@@ -288,7 +305,8 @@ func readFPSIMDRecords(st *Stack, fpsimd *FpsimdContext) error {
 				return err
 			}
 		}
-		if hdr.Size > uint32(sigFrameReservedSize-off) {
+		size := int(hdr.Size)
+		if size > limit-off || size%16 != 0 {
 			return unix.EFAULT
 		}
 		switch hdr.Magic {
@@ -310,14 +328,41 @@ func readFPSIMDRecords(st *Stack, fpsimd *FpsimdContext) error {
 				return err
 			}
 		case esrMagic:
-			if seenESR || hdr.Size != esrContextSize {
+			// Linux ignores ESR payloads, including repeated records.
+			if size == 0 {
 				return unix.EFAULT
 			}
-			seenESR = true
+		case extraMagic:
+			var extra extraContext
+			if seenExtra || size < extra.SizeBytes() || size+16 > limit-off {
+				return unix.EFAULT
+			}
+			seenExtra = true
+			st.Bottom = addr
+			if _, err := extra.CopyIn(st, StackBottomMagic); err != nil {
+				return err
+			}
+			// Extra records immediately follow a padded end marker in
+			// __reserved. Never follow a user-chosen pointer.
+			st.Bottom = addr + hostarch.Addr(size)
+			var end aarch64Ctx
+			if _, err := end.CopyIn(st, StackBottomMagic); err != nil {
+				return err
+			}
+			off += size + 16
+			data := start + hostarch.Addr(off)
+			if end != (aarch64Ctx{}) || extra.Data != uint64(data) || extra.Size%16 != 0 {
+				return unix.EFAULT
+			}
+			limit = off + int(extra.Size)
+			if int(start-frame)+limit > sigFrameMaxSize || hostarch.UntaggedUserAddr(start)+hostarch.Addr(limit) > maxAddr64 {
+				return unix.EFAULT
+			}
+			continue
 		default:
 			return unix.EFAULT
 		}
-		off += int(hdr.Size)
+		off += size
 	}
 	return unix.EFAULT
 }
@@ -329,6 +374,7 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 	if st.Bottom&15 != 0 {
 		return 0, linux.SignalStack{}, unix.EFAULT
 	}
+	frame := st.Bottom
 	var info linux.SignalInfo
 	if _, err := info.CopyIn(st, StackBottomMagic); err != nil {
 		return 0, linux.SignalStack{}, err
@@ -350,7 +396,7 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 	// The records of the reserved area are read from the frame bytes, so a
 	// handler may reorder them; validation happens before any register
 	// state is committed.
-	if err := readFPSIMDRecords(st, &uc.MContext.Fpsimd64); err != nil {
+	if err := readFPSIMDRecords(st, frame, &uc.MContext.Fpsimd64); err != nil {
 		return 0, linux.SignalStack{}, err
 	}
 

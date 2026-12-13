@@ -610,7 +610,7 @@ func TestSigreturnRejectionKeepsTheContext(t *testing.T) {
 		{"end record with size", false, func(_ *UContext64, trailer []byte) {
 			binary.LittleEndian.PutUint32(trailer[4:], 16)
 		}},
-		{"esr record with wrong size", true, func(_ *UContext64, trailer []byte) {
+		{"misaligned esr record", true, func(_ *UContext64, trailer []byte) {
 			binary.LittleEndian.PutUint32(trailer[4:], 8)
 		}},
 		{"unknown record", false, func(_ *UContext64, trailer []byte) {
@@ -619,7 +619,7 @@ func TestSigreturnRejectionKeepsTheContext(t *testing.T) {
 		}},
 		{"missing end record", true, func(_ *UContext64, trailer []byte) {
 			binary.LittleEndian.PutUint32(trailer[16:], esrMagic)
-			binary.LittleEndian.PutUint32(trailer[20:], esrContextSize)
+			binary.LittleEndian.PutUint32(trailer[20:], sigFrameReservedSize-fpsimdContextSize-esrContextSize)
 		}},
 		{"bad fpsimd magic", false, func(uc *UContext64, _ []byte) {
 			uc.MContext.Fpsimd64.Head.Magic = 0xdeadbeef
@@ -731,6 +731,23 @@ func TestSignalRestoreAcceptsRecordsInAnyBoundedOrder(t *testing.T) {
 				copy(area[esrContextSize:], esr)
 				copy(area[2*esrContextSize:], rec)
 			},
+			ok: true,
+		},
+		{
+			name: "larger esr",
+			place: func(area, rec, esr []byte) {
+				copy(area, esr)
+				binary.LittleEndian.PutUint32(area[4:], 32)
+				copy(area[32:], rec)
+			},
+			ok: true,
+		},
+		{
+			name: "zero sized esr",
+			place: func(area, rec, esr []byte) {
+				copy(area, rec)
+				binary.LittleEndian.PutUint32(area[fpsimdContextSize:], esrMagic)
+			},
 			ok: false,
 		},
 	} {
@@ -756,6 +773,50 @@ func TestSignalRestoreAcceptsRecordsInAnyBoundedOrder(t *testing.T) {
 				}
 			} else if err == nil {
 				t.Errorf("SignalRestore accepted a malformed frame, want rejection")
+			}
+		})
+	}
+}
+
+func TestSigreturnExtraContext(t *testing.T) {
+	const extraOff = sigFrameReservedSize - 32 - 16
+	for _, tc := range []struct {
+		name    string
+		dataGap uint64
+		size    uint32
+		marker  uint32
+		magic   uint32
+		ok      bool
+	}{
+		{"contiguous extension", 0, 32, 0, esrMagic, true},
+		{"displaced extension", 16, 32, 0, esrMagic, false},
+		{"missing inner terminator", 0, 16, 0, esrMagic, false},
+		{"misaligned size", 0, 33, 0, esrMagic, false},
+		{"oversized frame", 0, sigFrameMaxSize, 0, esrMagic, false},
+		{"missing outer terminator", 0, 32, esrMagic, esrMagic, false},
+		{"unknown extra record", 0, 32, 0, 0xabcd, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := deliverSignalWithFPRegs(t)
+			f.buf = append(f.buf, make([]byte, 16)...)
+			f.st.IO = &usermem.BytesIO{Bytes: f.buf}
+			area := f.reservedArea()
+			binary.LittleEndian.PutUint32(area[fpsimdContextSize:], esrMagic)
+			binary.LittleEndian.PutUint32(area[fpsimdContextSize+4:], extraOff-fpsimdContextSize)
+			data := int(f.ucAddr) + 464 + sigFrameReservedSize
+			extra := extraContext{
+				Head: aarch64Ctx{Magic: extraMagic, Size: 32},
+				Data: uint64(data) + tc.dataGap,
+				Size: tc.size,
+			}
+			extra.MarshalBytes(area[extraOff:])
+			binary.LittleEndian.PutUint32(area[extraOff+32:], tc.marker)
+			binary.LittleEndian.PutUint32(f.buf[data:], tc.magic)
+			binary.LittleEndian.PutUint32(f.buf[data+4:], 16)
+			f.st.Bottom = f.infoAddr
+			_, _, err := f.ctx.SignalRestore(f.st, true, cpuid.FeatureSet{})
+			if (err == nil) != tc.ok {
+				t.Fatalf("SignalRestore error = %v, want ok = %v", err, tc.ok)
 			}
 		})
 	}
