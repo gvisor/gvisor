@@ -788,7 +788,8 @@ func (i *inode) open(ctx context.Context, d *kernfs.Dentry, mnt *vfs.Mount, file
 		fd.LockFD.Init(&i.locks)
 		vfsfd := &fd.vfsfd
 		if err := vfsfd.Init(fd, flags, auth.CredentialsFromContext(ctx), mnt, d.VFSDentry(), &vfs.FileDescriptionOptions{
-			SpecialFile: linux.FileMode(fileType).IsSpecialFile(),
+			SpecialFile:         linux.FileMode(fileType).IsSpecialFile(),
+			SpliceFromPageCache: fileType == unix.S_IFREG,
 		}); err != nil {
 			return nil, err
 		}

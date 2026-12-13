@@ -401,7 +401,7 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, src *SpliceSource, c
 
 	in := src.file
 	var pageOff int64
-	if src.Offset >= 0 && !in.Options().SpecialFile && in.StatusFlags()&linux.O_DIRECT == 0 {
+	if src.Offset >= 0 && in.Options().SpliceFromPageCache && in.StatusFlags()&linux.O_DIRECT == 0 {
 		pageOff = src.Offset & int64(hostarch.PageMask)
 	}
 	count = min(count, int64(fd.pipe.freeSlotsLocked())*int64(hostarch.PageSize)-pageOff)

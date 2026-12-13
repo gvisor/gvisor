@@ -467,6 +467,50 @@ TEST(SpliceTest, MemoryDevicesFillFreshPagesWithoutAdvancingOffsets) {
   }
 }
 
+TEST(SpliceTest, ProcfsSpliceUsesOneSlotAcrossFilePages) {
+  const FileDescriptor in =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/cpuinfo", O_RDONLY));
+  char byte;
+  ssize_t n;
+  ASSERT_THAT(n = pread(in.get(), &byte, 1, kPageSize), SyscallSucceeds());
+  SKIP_IF(n == 0);
+
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor reader(fds[0]);
+  const FileDescriptor writer(fds[1]);
+  ASSERT_THAT(fcntl(writer.get(), F_SETPIPE_SZ, 2 * kPageSize),
+              SyscallSucceedsWithValue(2 * kPageSize));
+
+  loff_t offset = kPageSize - 1;
+  n = splice(in.get(), &offset, writer.get(), nullptr, 2, SPLICE_F_NONBLOCK);
+  SKIP_IF(n == -1 && errno == EINVAL && GvisorPlatform() == Platform::kNative);
+  ASSERT_THAT(n, SyscallSucceedsWithValue(2));
+  EXPECT_EQ(offset, kPageSize + 1);
+  offset = 0;
+  EXPECT_THAT(
+      splice(in.get(), &offset, writer.get(), nullptr, 1, SPLICE_F_NONBLOCK),
+      SyscallSucceedsWithValue(1));
+}
+
+TEST(SpliceTest, MemfdSpliceStopsAtPageBoundaryWithOneSlot) {
+  const FileDescriptor in(memfd_create("splice", 0));
+  ASSERT_THAT(in.get(), SyscallSucceeds());
+  loff_t offset = kPageSize - 1;
+  ASSERT_THAT(pwrite(in.get(), "ab", 2, offset), SyscallSucceedsWithValue(2));
+
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor reader(fds[0]);
+  const FileDescriptor writer(fds[1]);
+  ASSERT_THAT(fcntl(writer.get(), F_SETPIPE_SZ, kPageSize),
+              SyscallSucceedsWithValue(kPageSize));
+  EXPECT_THAT(
+      splice(in.get(), &offset, writer.get(), nullptr, 2, SPLICE_F_NONBLOCK),
+      SyscallSucceedsWithValue(1));
+  EXPECT_EQ(offset, kPageSize);
+}
+
 TEST(SpliceTest, ToPipeOffset) {
   // Open the input file.
   const TempPath in_file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());

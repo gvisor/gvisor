@@ -102,10 +102,11 @@ func newSpecialFileFD(h handle, mnt *vfs.Mount, d *dentry, flags uint32, creds *
 		return nil, err
 	}
 	if err := fd.vfsfd.Init(fd, flags, creds, mnt, &d.vfsd, &vfs.FileDescriptionOptions{
-		AllowDirectIO: true,
-		DenyPRead:     !seekable,
-		DenyPWrite:    !seekable,
-		SpecialFile:   linux.FileMode(ftype).IsSpecialFile(),
+		AllowDirectIO:       true,
+		DenyPRead:           !seekable,
+		DenyPWrite:          !seekable,
+		SpecialFile:         linux.FileMode(ftype).IsSpecialFile(),
+		SpliceFromPageCache: fd.isRegularFile,
 	}); err != nil {
 		if fd.haveQueue {
 			fdnotifier.RemoveFD(h.fd)
