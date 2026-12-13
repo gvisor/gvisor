@@ -85,35 +85,13 @@ func (mm *MemoryManager) isolatePMAToVMALocked(pseg pmaIterator, vseg vmaIterato
 	return mm.pmas.Isolate(pseg, vseg.Range()), vseg
 }
 
-// abortForkLocked releases the references and mappings established for a
-// MemoryManager under construction by Fork, when Fork fails while copying
-// pmas, similar to Linux's copy_page_range() fail. It returns the updated
-// aborted mappings via droppedIDs.
-//
-// Preconditions:
-//   - mm must not yet be visible outside of Fork.
-//
-// +checklocks:mm.activeMu
-func (mm *MemoryManager) abortForkLocked(ctx context.Context, droppedIDs []memmap.MappingIdentity) []memmap.MappingIdentity {
-	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
-		pseg.ValuePtr().file.DecRef(pseg.fileRange())
-	}
-	mm.pmas.RemoveAll()
-	// Fork still exclusively owns mm2's VMA and mapping-accounting
-	// state. AddMapping only exposes its activeMu-protected
-	// invalidation state.
-	_, droppedIDs = mm.removeVMAsLocked(ctx, mm.applicationAddrRange(), droppedIDs) // +checklocksignore
-	mm.as.Release()
-	return droppedIDs
-}
-
 // Fork creates a copy of mm with 1 user, as for Linux syscalls fork() or
 // clone() (without CLONE_VM).
 //
 // +checklocksexclude:mm.metadataMu
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
+func (mm *MemoryManager) Fork(ctx context.Context) (_ *MemoryManager, retErr error) {
 	// Systrap syscall patching state is address-space state, but the platform
 	// address space is recreated by Fork.
 	mm.activeMu.RLock()
@@ -132,16 +110,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	mm.metadataMu.Lock()
 	defer mm.metadataMu.Unlock()
 
-	var droppedIDs []memmap.MappingIdentity
-	// This must run after {mm,mm2}.mappingMu.Unlock().
-	defer func() {
-		for _, id := range droppedIDs {
-			id.DecRef(ctx)
-		}
-	}()
-
 	mm.mappingMu.RLock()
-	defer mm.mappingMu.RUnlock()
 	mm2 := &MemoryManager{
 		p:        mm.p,
 		mf:       mm.mf,
@@ -168,6 +137,22 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		vdsoSigReturnAddr: mm.vdsoSigReturnAddr,
 	}
 
+	// RemoveMapping may wait for a Mappable that is invalidating either
+	// address space. Release both activeMu locks before removing child VMAs.
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		mm2.mappingMu.Lock()
+		_, droppedIDs := mm2.removeVMAsLocked(ctx, mm2.applicationAddrRange(), nil)
+		mm2.mappingMu.Unlock()
+		as.Release()
+		for _, id := range droppedIDs {
+			id.DecRef(ctx)
+		}
+	}()
+	defer mm.mappingMu.RUnlock()
+
 	// Copy vmas.
 	dontforks := false
 	var eagerForkARs []hostarch.AddrRange
@@ -192,11 +177,6 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		// Inform the Mappable, if any, of the new mapping.
 		if vma.mappable != nil {
 			if err := vma.mappable.AddMapping(ctx, mm2, vmaAR, vma.off, vma.canWriteMappableLocked()); err != nil {
-				// Fork still exclusively owns mm2's VMA and mapping-accounting
-				// state. AddMapping only exposes its activeMu-protected
-				// invalidation state.
-				_, droppedIDs = mm2.removeVMAsLocked(ctx, mm2.applicationAddrRange(), droppedIDs) // +checklocksignore
-				as.Release()
 				return nil, err
 			}
 		}
@@ -220,7 +200,15 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	mm.activeMu.Lock()
 	defer mm.activeMu.Unlock()
 	mm2.activeMu.NestedLock(activeLockForked)
-	defer mm2.activeMu.NestedUnlock(activeLockForked)
+	defer func() {
+		if retErr != nil {
+			for pseg := mm2.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
+				pseg.ValuePtr().file.DecRef(pseg.fileRange())
+			}
+			mm2.pmas.RemoveAll()
+		}
+		mm2.activeMu.NestedUnlock(activeLockForked)
+	}()
 	mm2.syscallPatchingDisabled = syscallPatchingDisabled
 	if dontforks || mm.hasPinned {
 		defer mm.pmas.MergeInsideRange(mm.applicationAddrRange())
@@ -258,9 +246,6 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 			if srcvma.eagerForkCopy {
 				var err error
 				if dstpgap, err = mm.forkCopyPMALocked(mm2, srcpseg, dstpgap, memCgID); err != nil {
-					// Dropped IDs need to be updated so that deferred
-					// ref decrements are done correctly.
-					droppedIDs = mm2.abortForkLocked(ctx, droppedIDs)
 					return nil, err
 				}
 				continue
@@ -300,7 +285,6 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 					var err error
 					dstpgap, err = mm.forkCopyPMALocked(mm2, srcpseg, dstpgap, memCgID)
 					if err != nil {
-						droppedIDs = mm2.abortForkLocked(ctx, droppedIDs)
 						return nil, err
 					}
 					continue

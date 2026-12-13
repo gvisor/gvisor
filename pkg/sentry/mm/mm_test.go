@@ -775,6 +775,27 @@ func testMemoryManagerWithExhaustibleMemory(ctx context.Context, t *testing.T) (
 	return mm, exhaust
 }
 
+type forkCleanupMappable struct {
+	*SpecialMappable
+	parent               *MemoryManager
+	childRemovedUnlocked bool
+}
+
+func (m *forkCleanupMappable) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
+	m.SpecialMappable.RemoveMapping(ctx, ms, ar, offset, writable)
+	if ms == m.parent {
+		return
+	}
+	// Invalidation may need either lock while holding the Mappable's lock.
+	for _, mm := range [...]*MemoryManager{m.parent, ms.(*MemoryManager)} {
+		if !mm.activeMu.mu.TryLock() {
+			return
+		}
+		mm.activeMu.mu.Unlock()
+	}
+	m.childRemovedUnlocked = true
+}
+
 // TestForkCopyFailure tests that if Fork fails to copy pages for the child, it
 // releases the references that it took for the child, leaving the parent's
 // memory unchanged and usable.
@@ -847,13 +868,13 @@ func TestForkCopyFailure(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Allocate got err %v want nil", err)
 			}
-			mappable := NewSpecialMappable("test_mappable", mf, fr)
+			mappable := &forkCleanupMappable{SpecialMappable: NewSpecialMappable("test_mappable", mf, fr), parent: mm}
 			defer mappable.DecRef(ctx)
 			if _, err := mm.MMap(ctx, memmap.MMapOpts{
 				Length:          pageSize,
 				MappingIdentity: mappable,
 				Mappable:        mappable,
-				Private:         true,
+				Private:         false,
 				MaxPerms:        hostarch.AnyAccess,
 			}); err != nil {
 				t.Fatalf("MMap got err %v want nil", err)
@@ -867,6 +888,9 @@ func TestForkCopyFailure(t *testing.T) {
 				t.Fatalf("Fork got err nil want non-nil")
 			}
 
+			if !mappable.childRemovedUnlocked {
+				t.Error("failed fork did not remove the child's shared mapping with both activeMu locks released")
+			}
 			if got := mappable.ReadRefs(); got != wantRefs {
 				t.Errorf("MappingIdentity has %d references after failed fork, want %d", got, wantRefs)
 			}
