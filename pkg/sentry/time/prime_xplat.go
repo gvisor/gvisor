@@ -15,6 +15,7 @@
 package time
 
 import (
+	"math"
 	"sync"
 	stdtime "time"
 )
@@ -130,6 +131,27 @@ func (p *PrimedCalibratedClocks) takeFirstPriming() (first bool, boot bootClockS
 	boot = p.bootMonotonic
 	p.bootMonotonic = bootClockSample{}
 	return true, boot
+}
+
+// RecordPause marks the last possible VDSO read before the updater stops.
+// A delayed periodic update need not coincide with the start of a pause.
+//
+// +checklocksexclude:p.inner.monotonic.mu
+func (p *PrimedCalibratedClocks) RecordPause() {
+	c := p.inner.monotonic
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.bootCorrectionUntil == 0 {
+		return
+	}
+	now, err := c.ref.Syscall()
+	if err != nil {
+		// Without a pause timestamp, the next update must preserve continuity.
+		c.bootCorrectionUntil = math.MaxInt64
+		c.Warningf("Unable to sample monotonic clock at pause: %v.", err)
+		return
+	}
+	c.bootCorrectionUntil = now + ReferenceNS(ApproxUpdateInterval)
 }
 
 // Update implements Clocks.Update.
@@ -384,7 +406,7 @@ func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, pa
 		BaseCycles: newest.after,
 	}
 	c.errorNS = 0
-	c.bootCorrection = true
+	c.bootCorrectionUntil = newest.ref + ReferenceNS(ApproxUpdateInterval)
 	c.ready = true
 	return c.params, true
 }
@@ -454,7 +476,9 @@ func primeFirstSampleWithKnownFreq(c *CalibratedClock, freq uint64) (Parameters,
 		BaseCycles: newest.after,
 	}
 	c.errorNS = 0
-	c.bootCorrection = c.ref.clockID == Monotonic
+	if c.ref.clockID == Monotonic {
+		c.bootCorrectionUntil = newest.ref + ReferenceNS(ApproxUpdateInterval)
+	}
 	c.ready = true
 	return c.params, true
 }
