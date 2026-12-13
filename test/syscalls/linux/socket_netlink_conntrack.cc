@@ -212,8 +212,13 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
 
   std::optional<uint32_t> original_id;
   for (uint8_t cmd : {IPCTNL_MSG_CT_GET_CTRZERO, IPCTNL_MSG_CT_GET}) {
+    NlNestedAttr selectors(tuple_attr);
+    selectors.U32Attr(CTA_MARK, kMark ^ 1);
+    if (original_id.has_value()) {
+      selectors.U32Attr(CTA_ID, *original_id ^ 1);
+    }
     auto req =
-        ConntrackRequest(NFNL_SUBSYS_CTNETLINK, cmd, ++seq, 0, tuple_attr);
+        ConntrackRequest(NFNL_SUBSYS_CTNETLINK, cmd, ++seq, 0, selectors);
     bool received = false;
     ASSERT_NO_ERRNO(NetlinkRequestResponseSingle(
         fd, req.data(), req.size(), [&](const nlmsghdr* hdr) {
