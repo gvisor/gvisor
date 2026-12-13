@@ -235,7 +235,9 @@ func (nf *NFTables) EvaluateHook(family stack.AddressFamily, hook stack.NFHook, 
 	}
 
 	ctx := opEvalCtx{pkt: pkt, route: route, outNICID: outNICID, hook: hook, nftState: nf}
-	return nf.evaluateHook(family, ctx, nil)
+	v, err := nf.evaluateHook(family, ctx, nil)
+	pkt.FinishIPHook(hook, route, err == nil && v.Code == VC(linux.NF_ACCEPT))
+	return v, err
 }
 
 func (nf *NFTables) evaluateHook(family stack.AddressFamily, ctx opEvalCtx, legacy *stack.IPTablesHook) (Verdict, *syserr.AnnotatedError) {
@@ -253,9 +255,6 @@ func (nf *NFTables) evaluateHook(family stack.AddressFamily, ctx opEvalCtx, lega
 		if legacy.HookOrder == [stack.NumTables]uint64{} {
 			legacy = nil
 		}
-	}
-	if (ctx.hook == stack.NFInput || ctx.hook == stack.NFPostrouting) && ctx.pkt.IsConnTrackConfigured() {
-		defer ctx.pkt.ReleaseConnTrack()
 	}
 	if legacy == nil && ctOrder == 0 && natOrder == 0 && len(chains) == 0 {
 		return Verdict{Code: VC(linux.NF_ACCEPT)}, nil

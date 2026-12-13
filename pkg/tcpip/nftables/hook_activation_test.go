@@ -15,15 +15,21 @@
 package nftables
 
 import (
+	"encoding/binary"
 	"math"
 	"net/netip"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/rand"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
 func newHookStack(t *testing.T) *stack.Stack {
@@ -288,6 +294,91 @@ func TestUntrackedEchoReplyBypassesNAT(t *testing.T) {
 		if !st.IPTables().CheckOutput(pkt, nil, "eth0", st.NFTablesForPacket()) || pkt.IsConnTrackConfigured() || pkt.NATDone(stack.DNAT) {
 			t.Fatalf("mixed=%t: unsolicited echo reply did not bypass NAT", mixed)
 		}
+	}
+}
+
+func TestLoopbackInputConnTrack(t *testing.T) {
+	enabled := IsNFTablesEnabled()
+	EnableNFTables()
+	t.Cleanup(func() { enableNFTables.Store(enabled) })
+	st := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+		Clock:              faketime.NewManualClock(),
+	})
+	t.Cleanup(st.Destroy)
+	var received header.TCPFlags
+	st.SetTransportProtocolHandler(header.TCPProtocolNumber, func(_ stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+		if pkt.IsConnTrackConfigured() {
+			t.Error("INPUT delivered a packet still attached to conntrack")
+		}
+		received = header.TCP(pkt.TransportHeader().Slice()).Flags()
+		return true
+	})
+	const nicID = 1
+	if err := st.CreateNIC(nicID, loopback.New()); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	nf := NewNFTables(st, st.Clock(), rand.RNGFrom(&fixedReader{}))
+	input := addHookChain(t, nf, stack.Inet, "input", &BaseChainInfo{BcType: BaseChainTypeFilter, Hook: stack.NFInput})
+	if err := input.SetPolicy(linux.NF_DROP); err != nil {
+		t.Fatalf("SetPolicy: %v", err)
+	}
+	for _, rule := range []*Rule{
+		{ops: []operation{
+			mustCreatePayloadLoad(t, linux.NFT_PAYLOAD_TRANSPORT_HEADER, header.TCPFlagsOffset, 1, linux.NFT_REG_1),
+			mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, []byte{byte(header.TCPFlagSyn)}),
+			mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+		}},
+		{ops: []operation{
+			&ctGet{key: linux.NFT_CT_STATE, dir: linux.IP_CT_DIR_MAX, len: 4},
+			mustCreateComparison(t, linux.NFT_REG_1, linux.NFT_CMP_EQ, binary.NativeEndian.AppendUint32(nil, 1<<(linux.IP_CT_ESTABLISHED+1))),
+			mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+		}},
+	} {
+		if err := input.RegisterRule(rule, -1); err != nil {
+			t.Fatalf("RegisterRule: %v", err)
+		}
+	}
+	st.SetNFTables(nf)
+
+	for _, addr := range []tcpip.ProtocolAddress{
+		{Protocol: header.IPv4ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(header.IPv4Loopback)},
+		{Protocol: header.IPv6ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(header.IPv6Loopback)},
+	} {
+		ip := addr.AddressWithPrefix.Addr()
+		t.Run(ip.String(), func(t *testing.T) {
+			if err := st.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %v", err)
+			}
+			r, err := st.FindRoute(nicID, ip, ip, addr.Protocol, false)
+			if err != nil {
+				t.Fatalf("FindRoute: %v", err)
+			}
+			defer r.Release()
+			for _, seg := range []header.TCPFields{
+				{SrcPort: arbitraryPort, DstPort: arbitraryPort2, Flags: header.TCPFlagSyn},
+				{SrcPort: arbitraryPort2, DstPort: arbitraryPort, Flags: header.TCPFlagSyn | header.TCPFlagAck, AckNum: 1},
+				{SrcPort: arbitraryPort, DstPort: arbitraryPort2, Flags: header.TCPFlagAck, SeqNum: 1, AckNum: 1},
+			} {
+				received = 0
+				seg.DataOffset = header.TCPMinimumSize
+				seg.WindowSize = tcpWinSize
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: int(r.MaxHeaderLength()) + header.TCPMinimumSize})
+				addTCPHeader(pkt, &seg)
+				err := r.WritePacket(stack.NetworkHeaderParams{Protocol: header.TCPProtocolNumber, TTL: 64}, pkt)
+				if pkt.IsConnTrackConfigured() {
+					t.Errorf("loopback retained conntrack on outbound %v", seg.Flags)
+				}
+				pkt.DecRef()
+				if err != nil {
+					t.Fatalf("WritePacket(%v): %v", seg.Flags, err)
+				}
+				if received != seg.Flags {
+					t.Fatalf("received TCP flags %v, want %v; INPUT drops = %d", received, seg.Flags, st.Stats().IP.IPTablesInputDropped.Value())
+				}
+			}
+		})
 	}
 }
 

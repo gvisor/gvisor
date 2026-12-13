@@ -449,10 +449,14 @@ func (it *IPTables) checkHook(h IPTablesHook, nft NFTablesInterface) bool {
 		}
 	}
 	it.mu.RUnlock()
+	var accepted bool
 	if nft != nil {
-		return nft.CheckIPHook(h)
+		accepted = nft.CheckIPHook(h)
+	} else {
+		accepted = h.CheckLegacy()
 	}
-	return h.CheckLegacy()
+	h.Packet.FinishIPHook(NFHook(h.Hook), h.Route, accepted)
+	return accepted
 }
 
 // CheckPrerouting performs the prerouting hook on the packet.
@@ -550,9 +554,6 @@ func (h *IPTablesHook) CheckTable(id TableID) bool {
 }
 
 func (h *IPTablesHook) CheckLegacy() bool {
-	if (h.Hook == Input || h.Hook == Postrouting) && h.Packet.IsConnTrackConfigured() {
-		defer h.Packet.ReleaseConnTrack()
-	}
 	if h.it == nil {
 		return true
 	}

@@ -115,6 +115,7 @@ func (e *endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 	e.mu.RUnlock()
 	for _, pkt := range pkts.AsSlice() {
 		newPkt := pkt.CloneToInbound()
+		pkt.ReleaseConnTrack()
 		if d != nil {
 			d.DeliverNetworkPacket(pkt.NetworkProtocolNumber, newPkt)
 		}

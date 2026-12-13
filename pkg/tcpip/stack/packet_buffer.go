@@ -603,8 +603,19 @@ func (pk *PacketBuffer) FinalizeConnTrack() bool {
 	return pk.tuple.conn.finalize()
 }
 
-// ReleaseConnTrack detaches the packet after all hooks have run, including
-// chains that follow confirmation.
+// FinishIPHook detaches conntrack after the last IP hook. Loopback packets
+// skip prerouting, so their input hook needs the tuple from output.
+func (pk *PacketBuffer) FinishIPHook(hook NFHook, route *Route, accepted bool) {
+	if (hook != NFInput && hook != NFPostrouting) || !pk.IsConnTrackConfigured() {
+		return
+	}
+	if hook == NFPostrouting && accepted && route != nil && route.Loop()&PacketOut != 0 && route.outgoingNIC.IsLoopback() {
+		return
+	}
+	pk.ReleaseConnTrack()
+}
+
+// ReleaseConnTrack detaches the packet from its tracked connection.
 func (pk *PacketBuffer) ReleaseConnTrack() {
 	pk.tuple = nil
 }
