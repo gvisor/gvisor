@@ -122,6 +122,30 @@ func TestTransmitStatsOnRead(t *testing.T) {
 	}
 }
 
+func TestZeroLengthReadRequiresAttachment(t *testing.T) {
+	var d Device
+	if n, err := d.ReadToWriter(io.Discard, 0); n != 0 || err != linuxerr.EBADFD {
+		t.Errorf("unattached zero-length read = (%d, %v), want (0, EBADFD)", n, err)
+	}
+	ctx := context.Background()
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	if err := d.SetIff(ctx, s, "tun0", Flags{TUN: true, NoPacketInfo: true}); err != nil {
+		t.Fatalf("SetIff: %v", err)
+	}
+	defer d.Release(ctx)
+	if err := s.WriteRawPacket(1, header.IPv4ProtocolNumber, buffer.MakeWithData([]byte{0x45, 1})); err != nil {
+		t.Fatalf("WriteRawPacket: %v", err)
+	}
+	if n, err := d.ReadToWriter(io.Discard, 0); n != 0 || err != nil {
+		t.Fatalf("attached zero-length read = (%d, %v), want (0, nil)", n, err)
+	}
+	var dst bytes.Buffer
+	if n, err := d.ReadToWriter(&dst, 2); n != 2 || err != nil || !bytes.Equal(dst.Bytes(), []byte{0x45, 1}) {
+		t.Errorf("read after zero-length read = (%d, %v, %x), want (2, nil, 4501)", n, err, dst.Bytes())
+	}
+}
+
 func TestTransmitStatsOnShortReadsAndFullQueue(t *testing.T) {
 	ctx := context.Background()
 	s := stack.New(stack.Options{})
