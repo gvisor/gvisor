@@ -521,9 +521,14 @@ func (h *IPTablesHook) CheckLegacy() bool {
 	return true
 }
 
+// Confirm publishes the connection. A loopback link clones the packet after
+// POSTROUTING, and its inbound path skips PREROUTING, so INPUT still needs
+// the outgoing connection.
 func (h *IPTablesHook) Confirm() bool {
 	ok := h.Packet.FinalizeConnTrack()
-	h.Packet.tuple = nil
+	if !ok || h.Hook == Input || (h.Route != nil && !h.Route.local()) {
+		h.Packet.tuple = nil
+	}
 	return ok
 }
 

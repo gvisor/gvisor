@@ -4913,6 +4913,56 @@ func installOutputDNAT(t *testing.T, st *stack.Stack, priority int, port uint16)
 	st.SetNFTables(nf)
 }
 
+func TestMixedLoopbackInputSeesNewConnection(t *testing.T) {
+	enabled := IsNFTablesEnabled()
+	EnableNFTables()
+	t.Cleanup(func() { enableNFTables.Store(enabled) })
+	st := stack.New(stack.Options{Clock: faketime.NewManualClock()})
+	t.Cleanup(st.Destroy)
+	it := st.IPTables()
+	it.ForceReplaceTable(stack.FilterID, it.GetTable(stack.FilterID, false), false)
+	nf := NewNFTables(st, st.Clock(), rand.RNGFrom(&fixedReader{}))
+	nf.InitConnTrackOnce()
+	tab, err := nf.AddTable(stack.IP, "test", false)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+	info := &BaseChainInfo{BcType: BaseChainTypeFilter, Hook: stack.NFInput, Priority: NewIntPriority(0)}
+	input, err := nf.AddChainToTable(tab, "input", info, "", false, 0, nil, linux.NF_DROP)
+	if err != nil {
+		t.Fatalf("adding INPUT: %v", err)
+	}
+	rule := &Rule{ops: []operation{
+		&compatCTMatch{info: ctMatchInfo{checkState: true, stateMask: linux.XT_CONNTRACK_STATE_NEW}},
+		mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil, Verdict{Code: VC(linux.NF_ACCEPT)}),
+	}}
+	if err := input.RegisterRule(rule, -1); err != nil {
+		t.Fatalf("adding NEW rule: %v", err)
+	}
+
+	pkt := makeUDPv4Packet(header.IPv4Loopback, header.IPv4Loopback, arbitraryPort, oifRemotePort)
+	defer pkt.DecRef()
+	if !it.CheckOutput(pkt, nil, "lo", nf) || !it.CheckPostrouting(pkt, nil, nil, "lo", nf) {
+		t.Fatal("outgoing loopback packet dropped")
+	}
+	in := pkt.CloneToInbound()
+	defer in.DecRef()
+	in.NetworkProtocolNumber = pkt.NetworkProtocolNumber
+	in.TransportProtocolNumber = pkt.TransportProtocolNumber
+	if _, ok := in.NetworkHeader().Consume(header.IPv4MinimumSize); !ok {
+		t.Fatal("missing IPv4 header")
+	}
+	if _, ok := in.TransportHeader().Consume(header.UDPMinimumSize); !ok {
+		t.Fatal("missing UDP header")
+	}
+	if !it.CheckInput(in, "lo", nf) {
+		t.Fatal("loopback INPUT did not match NEW")
+	}
+	if in.IsConnTrackConfigured() {
+		t.Error("INPUT retained the connection for socket delivery")
+	}
+}
+
 func TestMixedOutputNATPriority(t *testing.T) {
 	enabled := IsNFTablesEnabled()
 	EnableNFTables()
