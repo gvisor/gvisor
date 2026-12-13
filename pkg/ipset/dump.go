@@ -27,32 +27,41 @@ import (
 //
 // +stateify savable
 type Cursor struct {
-	set     *Set
+	set     *Set `state:"wait"`
 	members []*member
-	pos     int
-	end     int
-	next    int
-	open    bool
-}
-
-func (c *Cursor) afterLoad(context.Context) {
-	if c.open && c.set != nil && c.set.listSize == 0 {
-		c.set.store.listings++
-	}
+	end     uint64
+	next    uint64
+	slot    int
 }
 
 // newCursor starts a listing of the elements of the set.
 func (s *Set) newCursor() *Cursor {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	c := &Cursor{set: s, open: true}
+	c := &Cursor{set: s}
 	if s.spec.kind == kindListSet {
 		c.members = slices.Clone(s.list)
 	} else {
-		c.end = len(s.store.entries)
-		s.store.listings++
+		c.end = s.store.sequence
+		c.slot = s.store.first
+		c.attach()
 	}
 	return c
+}
+
+func (c *Cursor) attach() {
+	if c.end == 0 || c.slot < 0 {
+		return
+	}
+	st := &c.set.store
+	if st.cursors == nil {
+		st.cursors = make(map[*Cursor]struct{})
+	}
+	st.cursors[c] = struct{}{}
+}
+
+func (c *Cursor) afterLoad(context.Context) {
+	c.attach()
 }
 
 // Peek returns the element at the position of the Cursor. It reports false at
@@ -61,52 +70,65 @@ func (c *Cursor) Peek() (Element, bool) {
 	s := c.set
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
-	if s.spec.kind == kindListSet {
-		for i := c.pos; i < len(c.members); i++ {
-			m := c.members[i]
-			if m.removed || s.expired(&m.ext, now) {
+	for {
+		now := s.now()
+		for range 64 {
+			if c.slot < 0 {
+				return Element{}, false
+			}
+			if s.spec.kind == kindListSet {
+				if c.slot >= len(c.members) {
+					return Element{}, false
+				}
+				m := c.members[c.slot]
+				if m.removed || s.expired(&m.ext, now) {
+					c.slot++
+					continue
+				}
+				c.next = uint64(c.slot + 1)
+				return s.listElement(m, now), true
+			}
+			e := &s.store.entries[c.slot]
+			if e.sequence > c.end {
+				c.slot = -1
+				return Element{}, false
+			}
+			if s.expired(&e.extensionData, now) {
+				c.slot = e.next
 				continue
 			}
-			c.next = i + 1
-			return s.listElement(m, now), true
+			c.next = e.sequence
+			if s.spec.kind == kindBitmapPort {
+				return s.bitmapElement(e, now), true
+			}
+			return s.hashElement(e, now), true
 		}
-		return Element{}, false
+		s.mu.Unlock()
+		s.mu.Lock()
 	}
-	for i := c.pos; i < min(c.end, len(s.store.entries)); i++ {
-		e := &s.store.entries[i]
-		if !e.live || s.expired(&e.extensionData, now) {
-			continue
-		}
-		c.next = i + 1
-		if s.spec.kind == kindBitmapPort {
-			return s.bitmapElement(e, now), true
-		}
-		return s.hashElement(e, now), true
-	}
-	return Element{}, false
 }
 
 // Advance moves the Cursor past the element that Peek returned.
-func (c *Cursor) Advance() { c.pos = c.next }
+func (c *Cursor) Advance() {
+	s := c.set
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.spec.kind == kindListSet {
+		c.slot = int(c.next)
+	} else if c.slot >= 0 && s.store.entries[c.slot].sequence == c.next {
+		c.slot = s.store.entries[c.slot].next
+	}
+}
 
 // Close ends the listing.
 func (c *Cursor) Close() {
-	if !c.open {
-		return
-	}
-	c.open = false
 	s := c.set
-	if s.spec.kind == kindListSet {
-		c.members = nil
-		return
-	}
 	s.mu.Lock()
-	s.store.listings--
-	if s.store.listings == 0 {
-		s.store.compact()
-	}
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	delete(s.store.cursors, c)
+	c.slot = -1
+	c.members = nil
+	c.end = 0
 }
 
 // Dump lists the sets of a registry in the order of Linux: every set in the

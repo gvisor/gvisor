@@ -839,6 +839,48 @@ func TestDumpOrderPutsListSetsLastAndPinsTheSet(t *testing.T) {
 	}
 }
 
+func TestPausedDumpDoesNotRetainDeletedSlots(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.MaxElem = GivenMaxElem, 1
+	})
+	e := hostElem("192.0.2.1")
+	if got := uadt(r, "s", AdtAdd, e, 0); got != 0 {
+		t.Fatalf("seed = %d", got)
+	}
+	d, err := r.NewDump("s", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, _, ok, err := d.Next(); err != nil || !ok {
+		t.Fatalf("start dump: ok=%t err=%v", ok, err)
+	}
+	s := d.cur
+	capacity := func() int {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return cap(s.store.entries)
+	}
+	initialCapacity := capacity()
+	for range 256 {
+		for _, op := range []Adt{AdtDel, AdtAdd} {
+			if got := uadt(r, "s", op, e, 0); got != 0 {
+				t.Fatalf("operation %d = %d", op, got)
+			}
+		}
+	}
+	if got := capacity(); got != initialCapacity {
+		t.Errorf("capacity after replacements = %d, want %d", got, initialCapacity)
+	}
+	if got, ok := d.Cursor().Peek(); ok {
+		t.Errorf("paused dump returned replacement %v", got.IP)
+	}
+	if got := listAll(t, r, "s"); len(got) != 1 || got[0].IP != e.IP {
+		t.Errorf("fresh dump = %v, want only %v", got, e.IP)
+	}
+}
+
 func TestDumpSurvivesDeletesAndSkipsNewElements(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, nil)
