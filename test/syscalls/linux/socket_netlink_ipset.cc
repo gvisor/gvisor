@@ -333,6 +333,61 @@ TEST(IPSetNetlinkTest, BitmapPortRejectsInapplicableIPAddress) {
       PosixErrorIs(IPSET_ERR_EXIST, _));
 }
 
+TEST(IPSetNetlinkTest, HashNetNetRangesPreserveBothAddresses) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+
+  NlNestedAttr attrs;
+  attrs.U8Attr(IPSET_ATTR_PROTOCOL, IPSET_PROTOCOL)
+      .StrAttr(IPSET_ATTR_SETNAME, "net_pairs");
+  const auto mask = NlNestedAttr().U8Attr(IPSET_ATTR_NETMASK, 24).Build();
+  uint32_t seq = 1;
+  auto create = IPSetRequest(
+      IPSET_CMD_CREATE, seq, NLM_F_ACK | NLM_F_EXCL,
+      NlNestedAttr(attrs)
+          .StrAttr(IPSET_ATTR_TYPENAME, "hash:net,net")
+          .U8Attr(IPSET_ATTR_FAMILY, AF_INET)
+          .U8Attr(IPSET_ATTR_REVISION, 4)
+          .RawAttr(IPSET_ATTR_DATA | NLA_F_NESTED, mask.data(), mask.size()));
+  const auto result =
+      NetlinkRequestAckOrError(fd, seq, create.data(), create.size());
+  SKIP_IF(!IsRunningOnGvisor() && result.errno_value() == IPSET_ERR_FIND_TYPE);
+  ASSERT_NO_ERRNO(result);
+
+  auto add_ip = [](NlNestedAttr& data, uint16_t type, const uint8_t (&ip)[4]) {
+    const auto addr = NlNestedAttr()
+                          .RawAttr(IPSET_ATTR_IPADDR_IPV4 | NLA_F_NET_BYTEORDER,
+                                   ip, sizeof(ip))
+                          .Build();
+    data.RawAttr(type | NLA_F_NESTED, addr.data(), addr.size());
+  };
+  NlNestedAttr pair;
+  add_ip(pair, IPSET_ATTR_IP, {192, 0, 2, 1});
+  add_ip(pair, IPSET_ATTR_IP2, {198, 51, 100, 1});
+  NlNestedAttr first(pair);
+  add_ip(first, IPSET_ATTR_IP_TO, {192, 0, 2, 2});
+  NlNestedAttr second(pair);
+  add_ip(second, IPSET_ATTR_IP2_TO, {198, 51, 100, 2});
+
+  auto update = [&](uint8_t cmd, NlNestedAttr& element) {
+    const auto data = element.Build();
+    auto request =
+        IPSetRequest(cmd, ++seq, NLM_F_ACK | NLM_F_EXCL,
+                     NlNestedAttr(attrs).RawAttr(IPSET_ATTR_DATA | NLA_F_NESTED,
+                                                 data.data(), data.size()));
+    return NetlinkRequestAckOrError(fd, seq, request.data(), request.size());
+  };
+  ASSERT_NO_ERRNO(update(IPSET_CMD_ADD, pair));
+  ASSERT_NO_ERRNO(update(IPSET_CMD_ADD, first));
+  EXPECT_THAT(update(IPSET_CMD_ADD, second), PosixErrorIs(IPSET_ERR_EXIST, _));
+  ASSERT_NO_ERRNO(update(IPSET_CMD_DEL, first));
+  ASSERT_NO_ERRNO(update(IPSET_CMD_ADD, second));
+  ASSERT_NO_ERRNO(update(IPSET_CMD_DEL, second));
+  ASSERT_NO_ERRNO(update(IPSET_CMD_DEL, pair));
+}
+
 TEST(IPSetNetlinkTest, ListUsesIPv6AttributeForIPv6Bitmask) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
   ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());

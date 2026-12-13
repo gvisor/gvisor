@@ -640,7 +640,7 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32, yield func()) int {
 			return ret
 		}
 	}
-	bitmask := spec.bitmask && spec.ipNet
+	bitmask := spec.bitmask && spec.ipNet && !first.ranged && !second.ranged
 	if bitmask && s.family == FamilyIPv6 && s.isHost(first.one.cidr) && first.one.addr.and(s.bitmask) == (Addr{}) {
 		return -ErrHashElem
 	}
