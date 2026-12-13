@@ -293,7 +293,7 @@ func TestGoferAccountsOnlyTransferredBytes(t *testing.T) {
 	}
 }
 
-func TestGoferOverlayReadsUseVisibleDevice(t *testing.T) {
+func TestGoferOverlayReadsUseBackingDevice(t *testing.T) {
 	size := uint64(hostarch.PageSize)
 	ctx, creds, _, vfsObj, lower := mountTestLisafsFSWithOpts(t, lisafs.Statx{
 		Mask: linux.STATX_BASIC_STATS,
@@ -315,7 +315,8 @@ func TestGoferOverlayReadsUseVisibleDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fd.DecRef(ctx)
-	stat, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_INO})
+	backing := vfs.PathOperation{Root: lower, Start: lower, Path: fspath.Parse("target")}
+	stat, err := vfsObj.StatAt(ctx, creds, &backing, &vfs.StatOptions{Mask: linux.STATX_INO})
 	if err != nil {
 		t.Fatal(err)
 	}

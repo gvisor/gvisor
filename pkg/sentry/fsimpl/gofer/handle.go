@@ -23,7 +23,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
-	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
@@ -59,15 +58,8 @@ func (h *handle) readToBlocksAt(ctx context.Context, dsts safemem.BlockSeq, offs
 	var backingBytes uint64
 	if h.storage != nil && h.storage.isRegularFile() {
 		account := kernel.TaskIOAccountingFromContext(ctx)
-		minor := h.storage.devMinor
-		if account.Cgroup != nil {
-			file, visibleMinor := vfs.ReadDeviceFromContext(ctx)
-			if d, ok := file.(*dentry); ok && d.inode == h.storage {
-				minor = visibleMinor
-			}
-		}
 		defer func() {
-			account.AccountRead(linux.UNNAMED_MAJOR, minor, backingBytes)
+			account.AccountRead(linux.UNNAMED_MAJOR, h.storage.devMinor, backingBytes)
 		}()
 	}
 	if h.fd >= 0 {

@@ -310,20 +310,6 @@ func (fd *regularFileFD) Epollable() bool {
 	return wrappedFD.Epollable()
 }
 
-// readContext preserves the outermost overlay's st_dev across layer reads.
-// Upper files already expose their backing device. Lower files cannot be
-// written without first being copied up.
-func (d *dentry) readContext(ctx context.Context, layer *vfs.Dentry) context.Context {
-	file, minor := vfs.ReadDeviceFromContext(ctx)
-	if file != d {
-		if len(d.lowerVDs) == 0 || layer != d.lowerVDs[0].Dentry() {
-			return ctx
-		}
-		minor = d.devMinor.Load()
-	}
-	return vfs.WithReadDevice(ctx, layer, minor)
-}
-
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
 	wrappedFD, err := fd.getCurrentFD(ctx)
@@ -331,7 +317,7 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 		return 0, err
 	}
 	defer wrappedFD.DecRef(ctx)
-	return wrappedFD.PRead(fd.dentry().readContext(ctx, wrappedFD.Dentry()), dst, offset, opts)
+	return wrappedFD.PRead(ctx, dst, offset, opts)
 }
 
 // Read implements vfs.FileDescriptionImpl.Read.
@@ -344,7 +330,7 @@ func (fd *regularFileFD) Read(ctx context.Context, dst usermem.IOSequence, opts 
 	if err != nil {
 		return 0, err
 	}
-	return wrappedFD.Read(fd.dentry().readContext(ctx, wrappedFD.Dentry()), dst, opts)
+	return wrappedFD.Read(ctx, dst, opts)
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
@@ -552,7 +538,7 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 	dataIdx := d.dataLockIndex()
 	d.dataMu.NestedRLock(dataIdx)
 	defer d.dataMu.NestedRUnlock(dataIdx)
-	return d.wrappedMappable.Translate(d.readContext(ctx, d.topLayer().Dentry()), required, optional, at)
+	return d.wrappedMappable.Translate(ctx, required, optional, at)
 }
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
