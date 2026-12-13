@@ -15,6 +15,7 @@
 package netfilter
 
 import (
+	"net/netip"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -229,6 +230,79 @@ func TestConntrackPointICMPFields(t *testing.T) {
 	}
 }
 
+func TestConntrackPointCrossFamilyICMP(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	for _, tc := range []struct {
+		family uint8
+		key    stack.ConntrackTuple
+	}{
+		{linux.AF_INET6, stack.ConntrackTuple{
+			NetProto:   header.IPv6ProtocolNumber,
+			TransProto: header.ICMPv4ProtocolNumber,
+			Src:        netip.MustParseAddr("2001:db8::1"),
+			Dst:        netip.MustParseAddr("2001:db8::2"),
+			SrcPort:    1,
+		}},
+		{linux.AF_INET, stack.ConntrackTuple{
+			NetProto:   header.IPv4ProtocolNumber,
+			TransProto: header.ICMPv6ProtocolNumber,
+			Src:        netip.MustParseAddr("192.0.2.1"),
+			Dst:        netip.MustParseAddr("192.0.2.2"),
+			SrcPort:    1,
+		}},
+	} {
+		msg := conntrackRequest(ipctnlMsgCtGet, 0, tc.family)
+		msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(tc.key, false))
+		if err := processConntrack(context.Background(), nil, st, msg, nil); err != syserr.ErrNoFileOrDir {
+			t.Errorf("family %d, protocol %d: got %v, want ENOENT", tc.family, tc.key.TransProto, err)
+		}
+	}
+}
+
+func TestConntrackProtoAttrsFollowProtocolPolicy(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	udp := addUDPFlow(t, ct, linux.AF_INET).Original
+	icmp := stack.ConntrackTuple{NetProto: udp.NetProto, TransProto: header.ICMPv4ProtocolNumber, Src: udp.Src, Dst: udp.Dst, SrcPort: 1}
+	for _, tc := range []struct {
+		name  string
+		key   stack.ConntrackTuple
+		attr  uint16
+		value []byte
+		want  *syserr.Error
+	}{
+		{"empty ICMP ID with UDP", udp, ctaProtoICMPID, []byte{}, nil},
+		{"short earlier port with UDP", udp, ctaProtoSrcPort, []byte{1}, syserr.ErrRange},
+		{"short port with ICMP", icmp, ctaProtoSrcPort, []byte{1}, syserr.ErrNoFileOrDir},
+		{"short earlier ID with ICMP", icmp, ctaProtoICMPID, []byte{1}, syserr.ErrRange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ip, proto, tuple nlmsg.NestedAttr
+			ip.PutAttr(ctaIPv4Src, primitive.AsByteSlice(tc.key.Src.AsSlice()))
+			ip.PutAttr(ctaIPv4Dst, primitive.AsByteSlice(tc.key.Dst.AsSlice()))
+			proto.PutAttr(ctaProtoNum, nlmsg.PutU8(uint8(tc.key.TransProto)))
+			proto.PutAttr(tc.attr, primitive.AsByteSlice(tc.value))
+			if tc.key.TransProto == header.UDPProtocolNumber {
+				proto.PutAttr(ctaProtoSrcPort, nlmsg.PutU16(tc.key.SrcPort))
+				proto.PutAttr(ctaProtoDstPort, nlmsg.PutU16(tc.key.DstPort))
+			} else {
+				proto.PutAttr(ctaProtoICMPID, nlmsg.PutU16(tc.key.SrcPort))
+				proto.PutAttr(ctaProtoICMPType, nlmsg.PutU8(uint8(header.ICMPv4Echo)))
+				proto.PutAttr(ctaProtoICMPCode, nlmsg.PutU8(0))
+			}
+			tuple.PutAttr(ctaTupleIP|linux.NLA_F_NESTED, primitive.AsByteSlice(ip))
+			tuple.PutAttr(ctaTupleProto|linux.NLA_F_NESTED, primitive.AsByteSlice(proto))
+			msg := conntrackRequest(ipctnlMsgCtGet, 0, linux.AF_INET)
+			msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tuple)
+			if err := processConntrack(context.Background(), nil, st, msg, nlmsg.NewMessageSet(0, 0)); err != tc.want {
+				t.Errorf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestConntrackDumpSelectors(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -291,6 +365,9 @@ func TestConntrackDumpSelectors(t *testing.T) {
 			}
 			if len(ms.Messages) != tc.wantRows {
 				t.Fatalf("got %d rows, want %d", len(ms.Messages), tc.wantRows)
+			}
+			if (d.AnswerFlags() == 0) != tc.unfiltered {
+				t.Errorf("answer flags = %#x, want filtered = %t", d.AnswerFlags(), !tc.unfiltered)
 			}
 			if tc.wantRows != 0 && (ms.Messages[0].Header().Flags&0x20 != 0) == tc.unfiltered {
 				t.Error("incorrect NLM_F_DUMP_FILTERED bit")

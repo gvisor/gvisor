@@ -158,3 +158,40 @@ func TestDumpContinuationReportsErrorInTerminator(t *testing.T) {
 		t.Errorf("failed dump cursor closed %d times, want 1", d.closed)
 	}
 }
+
+// nlmFDumpFiltered is NLM_F_DUMP_FILTERED.
+const nlmFDumpFiltered = 0x20
+
+type filteredDump struct {
+	numberedDump
+}
+
+func (*filteredDump) AnswerFlags() uint16 { return nlmFDumpFiltered }
+
+func TestDumpTerminatorCarriesAnswerFlags(t *testing.T) {
+	ctx := context.Background()
+	t.Run("complete", func(t *testing.T) {
+		s := dumpTestSocket(t)
+		if err := s.StartDump(ctx, nlmsg.NewMessageSet(11, 21), &filteredDump{numberedDump{next: 1, end: 3}}); err != nil {
+			t.Fatalf("start dump: %v", err)
+		}
+		want := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: 21, PortID: 11}
+		receiveDumpMessage(t, s, false, want, 1)
+		s.dumpAfterRecv(ctx, 512, false)
+		receiveDumpMessage(t, s, false, want, 2)
+		s.dumpAfterRecv(ctx, 512, false)
+		want.Type, want.Flags = linux.NLMSG_DONE, linux.NLM_F_MULTI|nlmFDumpFiltered
+		receiveDumpMessage(t, s, false, want, 0)
+	})
+	t.Run("interrupted by checkpoint", func(t *testing.T) {
+		s := dumpTestSocket(t)
+		if err := s.StartDump(ctx, nlmsg.NewMessageSet(72, 44), &filteredDump{numberedDump{next: 1, end: 4}}); err != nil {
+			t.Fatalf("start dump: %v", err)
+		}
+		restored := restoreDumpTestSocket(t, s)
+		want := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: 44, PortID: 72}
+		receiveDumpMessage(t, restored, false, want, 1)
+		want.Type, want.Flags = linux.NLMSG_DONE, linux.NLM_F_MULTI|linux.NLM_F_DUMP_INTR|nlmFDumpFiltered
+		receiveDumpMessage(t, restored, false, want, 0)
+	})
+}

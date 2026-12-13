@@ -42,6 +42,18 @@ type Dumper interface {
 	DumpDone()
 }
 
+// AnswerFlagsDumper is a Dumper whose replies carry flags besides
+// NLM_F_MULTI, such as NLM_F_DUMP_FILTERED. The dumper sets them on the
+// messages it appends and the socket sets them on the terminator, like
+// netlink_callback.answer_flags in Linux.
+type AnswerFlagsDumper interface {
+	Dumper
+
+	// AnswerFlags returns the flags. The socket reads them when the dump
+	// starts.
+	AnswerFlags() uint16
+}
+
 // MessageSize returns the size of a message including its alignment padding.
 func MessageSize(m *nlmsg.Message) int {
 	return (len(m.Buffer()) + linux.NLMSG_ALIGNTO - 1) &^ (linux.NLMSG_ALIGNTO - 1)
@@ -55,6 +67,8 @@ type dumpState struct {
 	pending [][]byte
 	// +checklocks:mu
 	terminalFlags uint16
+	// +checklocks:mu
+	answerFlags uint16
 	// +checklocks:mu
 	result int32
 	// +checklocks:mu
@@ -101,6 +115,10 @@ func (s *Socket) StartDump(ctx context.Context, ms *nlmsg.MessageSet, dumper Dum
 		return syserr.ErrInvalidArgument
 	}
 	d.dumper = dumper
+	d.answerFlags = 0
+	if f, ok := dumper.(AnswerFlagsDumper); ok {
+		d.answerFlags = f.AnswerFlags()
+	}
 	d.setChunk(chunk, more, nil)
 	d.flush(ctx, s.connection)
 	ms.DumpStarted = true
@@ -140,7 +158,7 @@ func (d *dumpState) setChunk(chunk *nlmsg.MessageSet, more bool, err *syserr.Err
 	if !more || err != nil {
 		d.dumper.DumpDone()
 		d.dumper = nil
-		d.terminalFlags = linux.NLM_F_MULTI
+		d.terminalFlags = linux.NLM_F_MULTI | d.answerFlags
 	}
 }
 
@@ -163,7 +181,7 @@ func (d *dumpState) flush(ctx context.Context, sender transport.Sender) {
 		if err != syserr.ErrMessageTooLong {
 			return
 		}
-		d.terminalFlags = linux.NLM_F_MULTI
+		d.terminalFlags = linux.NLM_F_MULTI | d.answerFlags
 		d.result = -int32(err.ToLinux())
 	}
 	if d.terminalFlags == 0 {
@@ -219,7 +237,7 @@ func (s *Socket) beforeSave() {
 	defer d.mu.Unlock()
 	flags := d.terminalFlags
 	if d.dumper != nil || len(d.pending) != 0 {
-		flags = linux.NLM_F_MULTI | linux.NLM_F_DUMP_INTR
+		flags = linux.NLM_F_MULTI | linux.NLM_F_DUMP_INTR | d.answerFlags
 	}
 	s.dumpResume = dumpResume{
 		flags:  flags,

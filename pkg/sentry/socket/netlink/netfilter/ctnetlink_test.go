@@ -684,3 +684,55 @@ func TestExpectationDumpRequiresRequest(t *testing.T) {
 		}
 	}
 }
+
+func TestExpectationRequests(t *testing.T) {
+	key := stack.ConntrackTuple{
+		NetProto:   header.IPv4ProtocolNumber,
+		TransProto: header.TCPProtocolNumber,
+		Src:        netip.MustParseAddr("192.0.2.1"),
+		Dst:        netip.MustParseAddr("192.0.2.2"),
+		SrcPort:    1234,
+		DstPort:    21,
+	}
+	tuple := tupleAttrs(key, false)
+	zoned := tupleAttrs(key, false)
+	zoned.PutAttr(ctaTupleZone, nlmsg.PutU16(0))
+	for _, tc := range []struct {
+		name      string
+		cmd       uint16
+		tupleAttr uint16
+		tuple     nlmsg.NestedAttr
+		attr      uint16
+		value     []byte
+		want      *syserr.Error
+	}{
+		{"flush", ipctnlMsgExpDelete, 0, nil, 0, nil, nil},
+		{"flush by helper", ipctnlMsgExpDelete, 0, nil, ctaExpectHelpName, []byte("ftp\x00"), nil},
+		{"unterminated helper", ipctnlMsgExpDelete, 0, nil, ctaExpectHelpName, []byte("ftp"), syserr.ErrInvalidArgument},
+		{"reserved flag", ipctnlMsgExpDelete, 0, nil, ctaExpectFlags, []byte{0, 0, 0, 8}, syserr.ErrInvalidArgument},
+		{"delete by tuple", ipctnlMsgExpDelete, ctaExpectTuple, tuple, 0, nil, syserr.ErrNoFileOrDir},
+		{"tuple with zone", ipctnlMsgExpDelete, ctaExpectTuple, zoned, 0, nil, syserr.ErrInvalidArgument},
+		{"get by tuple", ipctnlMsgExpGet, ctaExpectTuple, tuple, 0, nil, syserr.ErrNoFileOrDir},
+		{"get by master", ipctnlMsgExpGet, ctaExpectMaster, tuple, 0, nil, syserr.ErrNoFileOrDir},
+		{"get without tuple", ipctnlMsgExpGet, 0, nil, 0, nil, syserr.ErrInvalidArgument},
+		{"short zone", ipctnlMsgExpGet, ctaExpectTuple, tuple, ctaExpectZone, []byte{0}, syserr.ErrRange},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.NFNL_SUBSYS_CTNETLINK_EXP<<8 | tc.cmd, Flags: linux.NLM_F_REQUEST | linux.NLM_F_ACK})
+			msg.Put(&linux.NetFilterGenMsg{Family: linux.AF_INET, Version: linux.NFNETLINK_V0})
+			if tc.tupleAttr != 0 {
+				msg.PutNestedAttr(tc.tupleAttr|linux.NLA_F_NESTED, tc.tuple)
+			}
+			if tc.value != nil {
+				msg.PutAttr(tc.attr, primitive.AsByteSlice(tc.value))
+			}
+			ms := nlmsg.NewMessageSet(0, 0)
+			if err := processExpect(msg, ms); err != tc.want {
+				t.Errorf("got %v, want %v", err, tc.want)
+			}
+			if ms.Multi {
+				t.Error("a non-dump expectation request started a multipart reply")
+			}
+		})
+	}
+}
