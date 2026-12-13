@@ -435,8 +435,8 @@ func TestCreateSysmsgThreadDeadClone(t *testing.T) {
 	}
 	s.kickSysmsgMu.Lock()
 	defer s.kickSysmsgMu.Unlock()
-	if len(s.strandedSysmsgStacks) != 0 {
-		t.Errorf("stranded sysmsg stacks: got %d, want 0", len(s.strandedSysmsgStacks))
+	if s.numStrandedSysmsgStacks != 0 {
+		t.Errorf("stranded sysmsg stacks: got %d, want 0", s.numStrandedSysmsgStacks)
 	}
 }
 
