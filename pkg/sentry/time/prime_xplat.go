@@ -25,9 +25,8 @@ const (
 	// initial frequency on architectures without a fixed counter register.
 	minBootSampleInterval = 2 * stdtime.Millisecond
 
-	// maxBootSampleAge caps the elapsed span between sandbox creation and
-	// priming accepted for boot-time frequency seeding so long image pulls or
-	// host suspends fall back to normal calibration.
+	// maxBootSampleAge caps the monotonic span used to seed the frequency
+	// after long delays such as image pulls.
 	maxBootSampleAge = 10 * stdtime.Second
 
 	// maxBootRelSpreadDiv caps the allowed relative spread (maxHz-minHz)/minHz
@@ -37,8 +36,9 @@ const (
 )
 
 type bootClockSample struct {
-	samp  sample
-	valid bool
+	samp     sample
+	boottime ReferenceNS
+	valid    bool
 }
 
 // PrimedCalibratedClocks wraps CalibratedClocks so VDSO timekeeping parameters
@@ -96,12 +96,16 @@ func newPrimedCalibratedClocks(inner *CalibratedClocks, knownFreq uint64) *Prime
 // +checklocksexclude:c.mu
 func captureBootSample(c *CalibratedClock) bootClockSample {
 	c.mu.Lock()
-	samp, err := c.ref.lowOverheadSample()
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	start, err := c.ref.clocks.Sample(Boottime)
 	if err != nil {
 		return bootClockSample{}
 	}
-	return bootClockSample{samp: samp, valid: true}
+	samp, err := c.ref.lowOverheadSample()
+	if err != nil {
+		return bootClockSample{}
+	}
+	return bootClockSample{samp: samp, boottime: start.ref, valid: true}
 }
 
 // PrimingPending reports whether boot-time priming has not yet completed or
@@ -229,7 +233,7 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	}
 
 	var res UpdateResult
-	res.Monotonic, res.MonotonicOk = primeMonotonicFromSample(c, claimedBoot.samp, newest, parked)
+	res.Monotonic, res.MonotonicOk = primeMonotonicFromSample(c, claimedBoot, newest, parked)
 	if !res.MonotonicOk {
 		p.keepSecondarySamples()
 		return res
@@ -349,11 +353,21 @@ func (c *CalibratedClock) sampleRealtimeLocked(minInterval ReferenceNS) error {
 // stored sample so TSCSnapshot remains gated until the next regular Update.
 //
 // +checklocksexclude:c.mu
-func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, parked bool) (Parameters, bool) {
+func primeMonotonicFromSample(c *CalibratedClock, boot bootClockSample, newest sample, parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ready {
 		return c.params, true
+	}
+
+	// Host boottime brackets both monotonic samples and includes suspend,
+	// during which the counter may keep running. Limit the uncertainty to
+	// the allowed spread at the shortest accepted boot interval.
+	end, err := c.ref.clocks.Sample(Boottime)
+	elapsed := newest.ref - boot.samp.ref
+	if err != nil || (end.ref-boot.boottime-elapsed).Magnitude() > ReferenceNS(minBootSampleInterval/maxBootRelSpreadDiv) {
+		setSingleSample(c, newest)
+		return Parameters{}, false
 	}
 
 	// If a prior early sample already sits at least one full update interval
@@ -382,16 +396,16 @@ func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, pa
 	}
 
 	setSingleSample(c, newest)
-	if newest.before <= boot.after || newest.ref <= boot.ref {
+	if newest.before <= boot.samp.after || elapsed <= 0 {
 		return Parameters{}, false
 	}
-	refInterval := uint64(newest.ref - boot.ref)
+	refInterval := uint64(elapsed)
 	if refInterval < uint64(minBootSampleInterval.Nanoseconds()) || refInterval > uint64(maxBootSampleAge.Nanoseconds()) {
 		return Parameters{}, false
 	}
 	nsPerS := uint64(stdtime.Second.Nanoseconds())
-	minCount := uint64(newest.before - boot.after)
-	maxCount := uint64(newest.after - boot.before)
+	minCount := uint64(newest.before - boot.samp.after)
+	maxCount := uint64(newest.after - boot.samp.before)
 	minHz, ok := muldiv64(minCount, nsPerS, refInterval)
 	if !ok || minHz == 0 {
 		return Parameters{}, false
