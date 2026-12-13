@@ -102,7 +102,7 @@ type store struct {
 	index       map[hashKey]int
 	buckets     map[uint32]hashBucket
 	entries     []entry
-	cursors     map[*Cursor]struct{} `state:"nosave"`
+	cursors     map[int]*Cursor `state:"nosave"`
 	first, last int
 	sequence    uint64
 	prefix      [2]prefixSet
@@ -214,11 +214,7 @@ func (st *store) unlink(s *Set, i int) {
 	delete(st.index, e.key)
 	st.track(s, &e.key, false)
 	st.link(e.prev, e.next)
-	for c := range st.cursors {
-		if c.slot == i {
-			c.slot = e.next
-		}
-	}
+	st.moveCursors(i, e.next)
 }
 
 func (st *store) remove(s *Set, i int) {
@@ -237,11 +233,7 @@ func (st *store) remove(s *Set, i int) {
 			slots := st.buckets[e.bucket].slots
 			slots[slices.Index(slots, last)] = i
 		}
-		for c := range st.cursors {
-			if c.slot == last {
-				c.slot = i
-			}
-		}
+		st.moveCursors(last, i)
 		st.index[e.key] = i
 		st.link(e.prev, i)
 		st.link(i, e.next)
@@ -270,10 +262,9 @@ func (st *store) track(s *Set, k *hashKey, add bool) {
 
 // flush removes every element.
 func (st *store) flush() {
-	for c := range st.cursors {
-		c.slot = -1
+	for i := range st.cursors {
+		st.moveCursors(i, -1)
 	}
-	clear(st.cursors)
 	clear(st.index)
 	clear(st.buckets)
 	clear(st.entries)

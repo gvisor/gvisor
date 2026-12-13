@@ -1090,6 +1090,60 @@ func TestDumpOrderPutsListSetsLastAndPinsTheSet(t *testing.T) {
 	}
 }
 
+func TestDumpWaitersFollowSlotCompaction(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, nil)
+	id, _, _ := r.Lookup("s")
+	s := r.setByID(id)
+	update := func(adt Adt, host byte) {
+		t.Helper()
+		e := Element{Has: HasIP, IP: Addr{192, 0, 2, host}}
+		if got := uadt(r, "s", adt, e, 0); got != 0 {
+			t.Fatalf("operation %d on %v = %d", adt, e.IP, got)
+		}
+	}
+	check := func(c *Cursor, host byte) {
+		t.Helper()
+		want := Addr{192, 0, 2, host}
+		if e, ok := c.Peek(); !ok || e.IP != want {
+			t.Fatalf("pending entry = %v, %t; want %v", e.IP, ok, want)
+		}
+	}
+	update(AdtAdd, 1)
+	update(AdtAdd, 2)
+	update(AdtAdd, 3)
+	first, second, last := s.newCursor(), s.newCursor(), s.newCursor()
+	defer second.Close()
+	defer last.Close()
+	check(second, 1)
+	second.Advance()
+	check(last, 1)
+	last.Advance()
+	check(last, 2)
+	last.Advance()
+
+	update(AdtDel, 1)
+	check(first, 2)
+	check(second, 2)
+	check(last, 3)
+	first.Close()
+	update(AdtDel, 2)
+	check(second, 3)
+	check(last, 3)
+
+	update(AdtAdd, 4)
+	fresh := s.newCursor()
+	defer fresh.Close()
+	update(AdtDel, 3)
+	s.mu.Lock()
+	a, b := second.slot, last.slot
+	s.mu.Unlock()
+	if a != -1 || b != -1 {
+		t.Errorf("older dumps still wait on slots %d and %d past their cutoff", a, b)
+	}
+	check(fresh, 4)
+}
+
 func TestDumpContinuesAfterPendingSlotDeletion(t *testing.T) {
 	r, _ := newTestRegistry(t)
 	create(t, r, "s", "hash:ip", FamilyIPv4, nil)

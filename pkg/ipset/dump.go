@@ -32,6 +32,9 @@ type Cursor struct {
 	end     uint64
 	next    uint64
 	slot    int
+
+	prevWaiter *Cursor `state:"nosave"`
+	nextWaiter *Cursor `state:"nosave"`
 }
 
 // newCursor starts a listing of the elements of the set.
@@ -54,10 +57,42 @@ func (c *Cursor) attach() {
 		return
 	}
 	st := &c.set.store
-	if st.cursors == nil {
-		st.cursors = make(map[*Cursor]struct{})
+	if st.entries[c.slot].sequence > c.end {
+		c.slot = -1
+		return
 	}
-	st.cursors[c] = struct{}{}
+	if st.cursors == nil {
+		st.cursors = make(map[int]*Cursor)
+	}
+	c.nextWaiter = st.cursors[c.slot]
+	if c.nextWaiter != nil {
+		c.nextWaiter.prevWaiter = c
+	}
+	st.cursors[c.slot] = c
+}
+
+func (c *Cursor) moveTo(slot int) {
+	st := &c.set.store
+	switch {
+	case c.prevWaiter != nil:
+		c.prevWaiter.nextWaiter = c.nextWaiter
+	case c.nextWaiter != nil:
+		st.cursors[c.slot] = c.nextWaiter
+	case c.end != 0 && c.slot >= 0:
+		delete(st.cursors, c.slot)
+	}
+	if c.nextWaiter != nil {
+		c.nextWaiter.prevWaiter = c.prevWaiter
+	}
+	c.prevWaiter, c.nextWaiter = nil, nil
+	c.slot = slot
+	c.attach()
+}
+
+func (st *store) moveCursors(from, to int) {
+	for c := st.cursors[from]; c != nil; c = st.cursors[from] {
+		c.moveTo(to)
+	}
 }
 
 func (c *Cursor) afterLoad(context.Context) {
@@ -89,10 +124,6 @@ func (c *Cursor) Peek() (Element, bool) {
 				return s.listElement(m, now), true
 			}
 			e := &s.store.entries[c.slot]
-			if e.sequence > c.end {
-				c.slot = -1
-				return Element{}, false
-			}
 			if s.expired(&e.extensionData, now) {
 				s.store.remove(s, c.slot)
 				continue
@@ -116,7 +147,7 @@ func (c *Cursor) Advance() {
 	if s.spec.kind == kindListSet {
 		c.slot = int(c.next)
 	} else if c.slot >= 0 && s.store.entries[c.slot].sequence == c.next {
-		c.slot = s.store.entries[c.slot].next
+		c.moveTo(s.store.entries[c.slot].next)
 	}
 }
 
@@ -125,8 +156,7 @@ func (c *Cursor) Close() {
 	s := c.set
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.store.cursors, c)
-	c.slot = -1
+	c.moveTo(-1)
 	c.members = nil
 	c.end = 0
 }
