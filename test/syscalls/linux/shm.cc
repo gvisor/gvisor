@@ -1378,6 +1378,51 @@ TEST(ShmTest, NoDestructionOfAttachedSegmentWithMultipleRmid) {
   ASSERT_NO_ERRNO(Shmdt(addr2));
 }
 
+TEST(ShmTest, MprotectMovesAttachmentBoundary) {
+  for (bool from_end : {false, true}) {
+    const ShmSegment shm =
+        ASSERT_NO_ERRNO_AND_VALUE(Shmget(IPC_PRIVATE, 8 * kPageSize, 0600));
+    char* const addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(shm.id(), nullptr, 0));
+    Cleanup detach([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
+    for (int i = 0; i < 5; ++i) {
+      const int page = from_end ? 7 - i : i;
+      ASSERT_THAT(mprotect(addr + page * kPageSize, kPageSize, PROT_READ),
+                  SyscallSucceeds());
+      struct shmid_ds attr;
+      ASSERT_NO_ERRNO(Shmctl(shm.id(), IPC_STAT, &attr));
+      EXPECT_EQ(attr.shm_nattch, 2) << "page=" << page;
+    }
+  }
+}
+
+TEST(ShmTest, MremapCopyExtendsAttachmentWithoutOpening) {
+  const size_t size = 2 * kPageSize;
+  const ShmSegment shm =
+      ASSERT_NO_ERRNO_AND_VALUE(Shmget(IPC_PRIVATE, size, 0600));
+  char* const addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(shm.id(), nullptr, 0));
+  Cleanup detach([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
+  addr[0] = 'x';
+  char* const copy = static_cast<char*>(mremap(addr, 0, size, MREMAP_MAYMOVE));
+  ASSERT_NE(copy, MAP_FAILED) << errno;
+  Cleanup unmap([&] { EXPECT_THAT(munmap(copy, size), SyscallSucceeds()); });
+  ASSERT_EQ(mmap(copy, kPageSize, PROT_NONE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0),
+            copy)
+      << errno;
+  const pid_t parent = getpid();
+  ASSERT_THAT(
+      InForkedProcess([&] {
+        TEST_PCHECK(mremap(addr, 0, kPageSize, MREMAP_FIXED | MREMAP_MAYMOVE,
+                           copy) == copy);
+        struct shmid_ds attr;
+        TEST_CHECK_NO_ERRNO(Shmctl(shm.id(), IPC_STAT, &attr));
+        TEST_CHECK(attr.shm_nattch == 4);
+        TEST_CHECK(attr.shm_lpid == parent);
+        TEST_CHECK(copy[0] == 'x');
+      }),
+      IsPosixErrorOkAndHolds(0));
+}
+
 TEST(ShmTest, MprotectWriteOnReadonlySegmentFails) {
   const ShmSegment shm = ASSERT_NO_ERRNO_AND_VALUE(
       Shmget(IPC_PRIVATE, kAllocSize, IPC_CREAT | 0777));
