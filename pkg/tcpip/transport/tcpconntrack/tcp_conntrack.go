@@ -70,17 +70,17 @@ type TCB struct {
 	// firstFin holds a pointer to the first stream to send a FIN.
 	firstFin *stream
 
-	// lastDirReply is true if the last segment that set the reset state, or that
-	// was accepted in the reset state, was in the reply direction.
+	// lastDirReply and lastRST identify the last accepted segment.
 	lastDirReply bool
-
-	// lastRST is true if the last segment that set the reset state, or that was
-	// accepted in the reset state, had the RST flag set.
-	lastRST bool
+	lastRST      bool
 
 	// lastSYN is true if the last segment accepted in the reset state was a bare
 	// SYN in the original direction. That SYN is recorded in ignoredSyn.
 	lastSYN bool
+
+	// lastAckEnd is the end of the last ACK segment, not the stream's
+	// high-water mark. A reset may immediately follow a retransmission.
+	lastAckEnd seqnum.Value
 
 	// ignoredSyn holds the fields of the SYN that lastSYN refers to.
 	ignoredSyn synInfo
@@ -169,8 +169,8 @@ func (t *TCB) answersIgnoredSYN(tcp header.TCP) bool {
 // updateReset records a segment seen by a connection in the ResultReset state.
 // Like Linux, the connection stays in CLOSE: the segment neither revives it nor
 // changes the recorded close. A SYN starts a new handshake with a new sequence
-// number, so it is not checked against the old window. Any other segment must
-// be acceptable to be recorded.
+// number, so neither it nor a subsequent RST is checked against the old
+// window. Other segments must be acceptable to be recorded.
 func (t *TCB) updateReset(tcp header.TCP, dataLen int, replyDir bool) {
 	flags := tcp.Flags()
 	// Like Linux, a RST seen in CLOSE confirms the close and is recorded
@@ -251,6 +251,12 @@ func (t *TCB) UpdateStateOriginal(tcp header.TCP, dataLen int) Result {
 // State returns the current state of the TCB.
 func (t *TCB) State() Result {
 	return t.state
+}
+
+// ResetPending reports whether an established connection is awaiting a
+// possible challenge ACK after an in-window reset.
+func (t *TCB) ResetPending() bool {
+	return t.state == ResultAlive && t.lastRST
 }
 
 // ReopensOnSYN reports whether a bare SYN in direction replyDir expires this
@@ -411,10 +417,25 @@ func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Resu
 	s := seqnum.Value(tcp.SequenceNumber())
 	flags := tcp.Flags()
 	if flags&header.TCPFlagRst != 0 {
-		// Match the latest known receiver progress. The send high-water
-		// mark can include in-flight data that the receiver has not seen.
-		if s != sender.una || !sender.acceptable(s, 0) {
-			return ResultAlive
+		// Once closing starts, Linux no longer trusts the old window.
+		if t.firstFin == nil {
+			if !sender.acceptable(s, 0) {
+				return ResultAlive
+			}
+			ack := seqnum.Value(tcp.AckNumber())
+			if flags&header.TCPFlagAck != 0 && ack != 0 && !receiver.ackAcceptable(ack, sender.maxWin) {
+				return ResultAlive
+			}
+
+			// Linux accepts a reset at the last ACK or immediately after
+			// a segment from the same sender. Other in-window resets
+			// leave time for the peer to send a challenge ACK.
+			replyDir := sender == &t.reply
+			inTrain := !t.lastRST && t.lastDirReply == replyDir && s == t.lastAckEnd
+			if t.established && s != sender.una && !inTrain {
+				t.noteSegment(tcp, dataLen, replyDir)
+				return ResultAlive
+			}
 		}
 		sender.rstSeen = true
 		return ResultReset
@@ -467,6 +488,9 @@ func (t *TCB) update(tcp header.TCP, sender, receiver *stream, dataLen int) Resu
 
 	// Advance the "nxt" index of the sender stream.
 	end := s.Add(logicalLen(tcp, dataLen, sender.rwndSize()))
+	t.lastDirReply = sender == &t.reply
+	t.lastRST = false
+	t.lastAckEnd = end
 	if sender.nxt.LessThan(end) {
 		sender.nxt = end
 	}

@@ -17,6 +17,7 @@ package stack
 import (
 	"net/netip"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
@@ -543,6 +544,9 @@ func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
 	unacknowledgedFinResetHistory := append(append([]ctSegment{}, ctHandshake...),
 		ctSegment{flags: header.TCPFlagFin | header.TCPFlagAck, seq: 5001, ack: 1001},
 		ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, seq: 5002, ack: 1001})
+	replyTrain := append(append([]ctSegment{}, ctHandshake...),
+		ctSegment{flags: header.TCPFlagAck, seq: 5001, ack: 1001, data: []byte("abc")},
+		ctSegment{flags: header.TCPFlagRst | header.TCPFlagAck, seq: 5004, ack: 1001})
 	closedHistory := append(append([]ctSegment{}, ctHandshake...), ctClose...)
 	tests := []struct {
 		name     string
@@ -556,10 +560,11 @@ func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
 		{"in the reply direction after the graceful close", closedHistory, tcpconntrack.ResultClosedByOriginator, ctSegment{flags: header.TCPFlagSyn, seq: 9000}, true},
 		{"after a reset from the client", resetHistory, tcpconntrack.ResultReset, syn, true},
 		{"after a reset from the responder", resetReplyHistory, tcpconntrack.ResultReset, syn, false},
+		{"after a responder data segment and immediate reset", replyTrain, tcpconntrack.ResultReset, syn, false},
 		{"after a reset from the responder and a late ACK", resetReplyAckHistory, tcpconntrack.ResultReset, syn, false},
 		{"after a reset from the client and a stale ACK", resetClientStaleAckHistory, tcpconntrack.ResultReset, syn, true},
 		{"after a FIN and a reset from the responder", finResetReplyHistory, tcpconntrack.ResultReset, syn, true},
-		{"after an unacknowledged FIN and a reset from the responder", unacknowledgedFinResetHistory, tcpconntrack.ResultAlive, syn, false},
+		{"after an unacknowledged FIN and a reset from the responder", unacknowledgedFinResetHistory, tcpconntrack.ResultReset, syn, true},
 		{"during the handshake", ctHandshake[:1], tcpconntrack.ResultConnecting, syn, false},
 		{"after a refused handshake", refusedHistory, tcpconntrack.ResultReset, syn, true},
 		{"after a refusal following SYN-ACK but before the final ACK", refusedAfterSYNACK, tcpconntrack.ResultReset, syn, true},
@@ -609,6 +614,31 @@ func TestConnTrackSYNReopensClosedTCP(t *testing.T) {
 				ct.checkNumTuples(t, 2)
 			}
 		})
+	}
+}
+
+// TestConnTrackResetAfterPartialACK checks that a reset of a connection whose
+// data has only partially been acknowledged gets a 10 second timeout, and that
+// an ignored SYN before that timeout does not refresh it.
+func TestConnTrackResetAfterPartialACK(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ct := ConnTrack{clock: clock}
+	ct.init()
+	first := ctRun(t, &ct, ctHandshake)
+	ctSend(t, &ct, ctSegment{fromClient: true, flags: header.TCPFlagAck, seq: 1001, ack: 5001, data: []byte("12345678")})
+	ctSend(t, &ct, ctSegment{flags: header.TCPFlagAck, seq: 5001, ack: 1004})
+	ctSend(t, &ct, ctSegment{fromClient: true, flags: header.TCPFlagRst, seq: 1009})
+	if got := first.expiresIn(); got != 10*time.Second {
+		t.Fatalf("connection expires in %v after the reset, want %v", got, 10*time.Second)
+	}
+	syn := ctSegment{fromClient: true, flags: header.TCPFlagSyn, seq: 9000}
+	clock.Advance(6 * time.Second)
+	if got := ctSend(t, &ct, syn); got != first {
+		t.Errorf("SYN before the reset timeout started a new connection, want the retained one")
+	}
+	clock.Advance(5 * time.Second)
+	if got := ctSend(t, &ct, syn); got == first {
+		t.Errorf("SYN after the reset timeout did not start a new connection, want a new one")
 	}
 }
 

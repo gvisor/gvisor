@@ -43,6 +43,7 @@ const numBuckets = 1 << 14
 const (
 	establishedTimeout   time.Duration = 5 * 24 * time.Hour
 	unestablishedTimeout time.Duration = 120 * time.Second
+	resetTimeout         time.Duration = 10 * time.Second
 )
 
 // ConnTrackState represents the state of a connection.
@@ -218,40 +219,34 @@ func (cn *conn) timedOut(now tcpip.MonotonicTime) bool {
 }
 
 // +checklocksread:cn.stateMu
-func (cn *conn) timedOutLocked(now tcpip.MonotonicTime) bool {
-	if cn.dying {
-		return true
+func (cn *conn) timeoutLocked() time.Duration {
+	// Linux uses the CLOSE timeout even when an in-window RST leaves
+	// the connection established to allow for a challenge ACK.
+	if cn.tcb.State() == tcpconntrack.ResultReset || cn.tcb.ResetPending() {
+		return resetTimeout
 	}
 	if cn.tcb.State() == tcpconntrack.ResultAlive {
-		// Use the same default as Linux, which doesn't delete
-		// established connections for 5(!) days.
-		return now.Sub(cn.lastUsed) > establishedTimeout
+		return establishedTimeout
 	}
-	// Use the same default as Linux, which lets connections in most states
-	// other than established remain for <= 120 seconds.
-	return now.Sub(cn.lastUsed) > unestablishedTimeout
+	return unestablishedTimeout
+}
+
+// +checklocksread:cn.stateMu
+func (cn *conn) timedOutLocked(now tcpip.MonotonicTime) bool {
+	return cn.dying || now.Sub(cn.lastUsed) > cn.timeoutLocked()
 }
 
 // expiresIn returns the duration from now until the connection times out.
 func (cn *conn) expiresIn() time.Duration {
-	var timeout time.Duration
-	var lastUsed tcpip.MonotonicTime
 	cn.stateMu.RLock()
-	state := cn.tcb.State()
-	lastUsed = cn.lastUsed
+	timeout := cn.timeoutLocked()
+	lastUsed := cn.lastUsed
 	dying := cn.dying
 	cn.stateMu.RUnlock()
-	if state == tcpconntrack.ResultAlive {
-		timeout = establishedTimeout
-	} else {
-		timeout = unestablishedTimeout
-	}
-	now := cn.ct.clock.NowMonotonic()
-	expires := timeout - now.Sub(lastUsed)
-	if dying || expires < 0 {
+	if dying {
 		return 0
 	}
-	return expires
+	return max(0, timeout-cn.ct.clock.NowMonotonic().Sub(lastUsed))
 }
 
 // update the connection tracking state.
@@ -262,31 +257,26 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 		return
 	}
 
-	// Mark the connection as having been used recently so it isn't reaped.
-	cn.lastUsed = cn.ct.clock.NowMonotonic()
 	if reply {
 		cn.replySeen = true
 	}
 
-	if pkt.TransportProtocolNumber != header.TCPProtocolNumber {
-		return
+	if pkt.TransportProtocolNumber == header.TCPProtocolNumber {
+		tcpHeader := header.TCP(pkt.TransportHeader().Slice())
+		switch {
+		case cn.tcb.IsEmpty():
+			cn.tcb.Init(tcpHeader, pkt.Data().Size())
+		case reply:
+			cn.tcb.UpdateStateReply(tcpHeader, pkt.Data().Size())
+		default:
+			cn.tcb.UpdateStateOriginal(tcpHeader, pkt.Data().Size())
+		}
+		// An ignored SYN must not extend the wait for a challenge ACK.
+		if cn.tcb.ResetPending() && tcpHeader.Flags()&header.TCPFlagRst == 0 {
+			return
+		}
 	}
-
-	tcpHeader := header.TCP(pkt.TransportHeader().Slice())
-
-	// Update the state of tcb. tcb assumes it's always initialized on the
-	// client. However, we only need to know whether the connection is
-	// established or not, so the client/server distinction isn't important.
-	if cn.tcb.IsEmpty() {
-		cn.tcb.Init(tcpHeader, pkt.Data().Size())
-		return
-	}
-
-	if reply {
-		cn.tcb.UpdateStateReply(tcpHeader, pkt.Data().Size())
-	} else {
-		cn.tcb.UpdateStateOriginal(tcpHeader, pkt.Data().Size())
-	}
+	cn.lastUsed = cn.ct.clock.NowMonotonic()
 }
 
 // reopensOnSYN reports whether a bare SYN in direction replyDir expires

@@ -80,9 +80,8 @@ func TestRefusedHandshakeReopensOnSYN(t *testing.T) {
 	}
 }
 
-// TestOutOfSequenceResetKeepsConnectionAlive checks that an in-window RST
-// with the wrong sequence draws a challenge ACK, leaving the NAT binding
-// intact. A RST at the receiver's next expected sequence closes the flow.
+// An in-window RST ahead of the last ACK may elicit a challenge ACK.
+// Conntrack keeps the binding until the reset is confirmed or times out.
 func TestOutOfSequenceResetKeepsConnectionAlive(t *testing.T) {
 	tcb := connected(t, 1000, 5000, 30000, 30000)
 
@@ -100,8 +99,22 @@ func TestOutOfSequenceResetKeepsConnectionAlive(t *testing.T) {
 	if got := tcb.State(); got != tcpconntrack.ResultAlive {
 		t.Fatalf("State() = %v, want %v", got, tcpconntrack.ResultAlive)
 	}
+	if !tcb.ResetPending() {
+		t.Fatal("in-window RST ahead of the last ACK did not shorten the connection lifetime")
+	}
 	if tcb.ReopensOnSYN(false /* replyDir */) {
 		t.Error("ReopensOnSYN(original) = true while the connection is live, want false")
+	}
+
+	tcp.Encode(&header.TCPFields{
+		SeqNum:     5001,
+		AckNum:     1001,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagAck,
+		WindowSize: 30000,
+	})
+	if got := tcb.UpdateStateReply(tcp, 0); got != tcpconntrack.ResultAlive || tcb.ResetPending() {
+		t.Fatalf("challenge ACK: state = %v, reset pending = %t, want alive without pending reset", got, tcb.ResetPending())
 	}
 
 	// A RST at the receiver's next expected sequence still closes the flow.
@@ -116,6 +129,61 @@ func TestOutOfSequenceResetKeepsConnectionAlive(t *testing.T) {
 	}
 }
 
+// An immediate RST may follow the last segment even before its ACK arrives.
+func TestResetAtEndOfSegmentTrain(t *testing.T) {
+	tests := []struct {
+		name       string
+		retransmit int
+		seq        uint32
+		want       tcpconntrack.Result
+	}{
+		{"end of last segment", 0, 1009, tcpconntrack.ResultReset},
+		{"inside last segment", 0, 1008, tcpconntrack.ResultAlive},
+		{"beyond last segment", 0, 1010, tcpconntrack.ResultAlive},
+		{"end of retransmission", 3, 1004, tcpconntrack.ResultReset},
+		{"old send end after retransmission", 3, 1009, tcpconntrack.ResultAlive},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tcb := connected(t, 1000, 5000, 30000, 30000)
+
+			tcp := make(header.TCP, header.TCPMinimumSize)
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     1001,
+				AckNum:     5001,
+				DataOffset: header.TCPMinimumSize,
+				Flags:      header.TCPFlagAck | header.TCPFlagPsh,
+				WindowSize: 30000,
+			})
+			if got := tcb.UpdateStateOriginal(tcp, 8); got != tcpconntrack.ResultAlive {
+				t.Fatalf("data segment update = %v, want %v", got, tcpconntrack.ResultAlive)
+			}
+
+			if tc.retransmit != 0 {
+				if got := tcb.UpdateStateOriginal(tcp, tc.retransmit); got != tcpconntrack.ResultAlive {
+					t.Fatalf("retransmission = %v, want established", got)
+				}
+			}
+
+			tcp.Encode(&header.TCPFields{
+				SeqNum:     tc.seq,
+				DataOffset: header.TCPMinimumSize,
+				Flags:      header.TCPFlagRst,
+			})
+			if got := tcb.UpdateStateOriginal(tcp, 0); got != tc.want {
+				t.Fatalf("RST at sequence %d: got %v, want %v", tc.seq, got, tc.want)
+			}
+			if got, want := tcb.ReopensOnSYN(false /* replyDir */), tc.want == tcpconntrack.ResultReset; got != want {
+				t.Errorf("ReopensOnSYN(original) after RST at %d = %v, want %v", tc.seq, got, want)
+			}
+		})
+	}
+}
+
+// TestResetUsesAcknowledgedProgressWithDataInFlight checks that a RST is
+// accepted at the receiver's acknowledged progress with data in flight. The
+// intervening reply ACK breaks the segment train even though 1009 remains
+// the send high-water mark.
 func TestResetUsesAcknowledgedProgressWithDataInFlight(t *testing.T) {
 	tcb := connected(t, 1000, 5000, 30000, 30000)
 
