@@ -131,11 +131,20 @@ func (systrapSeccomp) SyscallFilters(vars precompiledseccomp.Values) seccomp.Sys
 				seccomp.EqualTo(linux.SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP),
 			},
 		},
-		unix.SYS_WAITID: seccomp.PerArg{
-			seccomp.EqualTo(unix.P_PID),
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.EqualTo(unix.WEXITED | unix.WNOHANG | unix.WNOWAIT),
+		unix.SYS_WAITID: seccomp.Or{
+			seccomp.PerArg{
+				seccomp.EqualTo(unix.P_PID),
+				seccomp.AnyValue{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(unix.WEXITED | unix.WNOHANG | unix.WNOWAIT),
+			},
+			seccomp.PerArg{
+				seccomp.EqualTo(linux.P_PIDFD),
+				seccomp.NonNegativeFD{},
+				seccomp.AnyValue{},
+				seccomp.EqualTo(fallbackWorkerWaitOptions),
+				seccomp.EqualTo(0),
+			},
 		},
 		unix.SYS_SETPRIORITY: seccomp.PerArg{
 			seccomp.EqualTo(unix.PRIO_PROCESS),

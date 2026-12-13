@@ -332,7 +332,10 @@ func (o *busyStubOwner) retire(t *testing.T) bool {
 	sp := o.sp
 	if sp.syscallThread.ptraceRequests {
 		sp.quiesceInactiveFallback()
-	} else if !o.leaderRetired {
+		o.retired = true
+		return true
+	}
+	if !o.leaderRetired {
 		if !o.retireOrdinaryLeader(t, deadline) {
 			return false
 		}
@@ -350,10 +353,8 @@ func (o *busyStubOwner) retire(t *testing.T) bool {
 		if _, done := o.reapedWorker[tid]; done {
 			continue
 		}
-		if !sp.syscallThread.ptraceRequests {
-			if err := unix.Tgkill(tid, tid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
-				t.Errorf("kill test sysmsg worker %d: %v", tid, err)
-			}
+		if err := unix.Tgkill(tid, tid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
+			t.Errorf("kill test sysmsg worker %d: %v", tid, err)
 		}
 		if err := waitOwnedBusyStub(tid, deadline); err != nil {
 			t.Errorf("reap test sysmsg worker %d: %v", tid, err)
@@ -385,10 +386,6 @@ func (o *busyStubOwner) retireOrdinaryLeader(t *testing.T, deadline time.Time) b
 	}
 	if err := waitFallbackWorkerExit(o.leaderFD, deadline); err != nil {
 		t.Errorf("wait for test syscall leader %d: %v", leader.tid, err)
-		return false
-	}
-	if err := waitBusyStubPidfd(o.leaderFD, unix.WEXITED|unix.WNOHANG); err != nil && !errors.Is(err, unix.ECHILD) {
-		t.Errorf("reap test syscall leader %d: %v", leader.tid, err)
 		return false
 	}
 	return true
@@ -1101,6 +1098,11 @@ func checkFallbackProcessesExited(t *testing.T, leaderFD int, workers []int) {
 	for _, fd := range fds {
 		if fd.Revents&(unix.POLLIN|unix.POLLHUP) == 0 {
 			t.Errorf("stub process with pidfd %d can still use the VM: poll events %#x", fd.Fd, fd.Revents)
+		}
+	}
+	for _, fd := range workers {
+		if err := waitBusyStubPidfd(fd, unix.WALL|unix.WEXITED|unix.WNOHANG|unix.WNOWAIT); err != unix.ECHILD {
+			t.Errorf("waitid on sysmsg worker pidfd %d: got %v, want ECHILD", fd, err)
 		}
 	}
 }
