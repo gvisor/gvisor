@@ -86,7 +86,10 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 		attrs = rest
 		switch ahdr.Type {
 		case linux.RTA_DST:
-			if len(value) < header.IPv4AddressSize || len(value)*8 < int(rtMsg.DstLen) {
+			if !req.v6 && len(value) < header.IPv4AddressSize {
+				return routeRequest{}, syserr.ErrRange
+			}
+			if req.v6 && len(value)*8 < int(rtMsg.DstLen) {
 				return routeRequest{}, syserr.ErrInvalidArgument
 			}
 			if len(value) < len(zero) {
@@ -109,9 +112,6 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 			}
 			oif = v
 		case linux.RTA_GATEWAY:
-			if len(value) < header.IPv4AddressSize {
-				return routeRequest{}, syserr.ErrInvalidArgument
-			}
 			if len(value) < len(zero) {
 				return routeRequest{}, syserr.ErrRange
 			}
@@ -149,7 +149,10 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 		case linux.RTA_SRC:
 			// IPv4 requires a u32 even for a /0. IPv6 requires only the
 			// bytes covered by the source prefix.
-			if (!req.v6 && len(value) < header.IPv4AddressSize) || (req.v6 && len(value)*8 < int(rtMsg.SrcLen)) {
+			if !req.v6 && len(value) < header.IPv4AddressSize {
+				return routeRequest{}, syserr.ErrRange
+			}
+			if req.v6 && len(value)*8 < int(rtMsg.SrcLen) {
 				return routeRequest{}, syserr.ErrInvalidArgument
 			}
 		default:

@@ -88,28 +88,42 @@ func TestNewRouteGatewayRequiresPolicyPath(t *testing.T) {
 	}
 }
 
-func TestRouteSourceAttributeLength(t *testing.T) {
+func TestRouteAttributeLength(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		family uint8
+		attr   uint16
 		bits   uint8
 		size   int
 		want   *syserr.Error
 	}{
-		{"IPv4 empty", linux.AF_INET, 0, 0, syserr.ErrInvalidArgument},
-		{"IPv4 short", linux.AF_INET, 0, 3, syserr.ErrInvalidArgument},
-		{"IPv4 complete", linux.AF_INET, 0, 4, nil},
-		{"IPv6 empty prefix", linux.AF_INET6, 0, 0, nil},
-		{"IPv6 short prefix", linux.AF_INET6, 65, 8, syserr.ErrInvalidArgument},
-		{"IPv6 complete prefix", linux.AF_INET6, 65, 9, syserr.ErrNotSupported},
+		{"IPv4 empty", linux.AF_INET, linux.RTA_SRC, 0, 0, syserr.ErrRange},
+		{"IPv4 short", linux.AF_INET, linux.RTA_SRC, 0, 3, syserr.ErrRange},
+		{"IPv4 complete", linux.AF_INET, linux.RTA_SRC, 0, 4, nil},
+		{"IPv6 empty prefix", linux.AF_INET6, linux.RTA_SRC, 0, 0, nil},
+		{"IPv6 short prefix", linux.AF_INET6, linux.RTA_SRC, 65, 8, syserr.ErrInvalidArgument},
+		{"IPv6 complete prefix", linux.AF_INET6, linux.RTA_SRC, 65, 9, syserr.ErrNotSupported},
+		{"IPv4 short destination", linux.AF_INET, linux.RTA_DST, 24, 3, syserr.ErrRange},
+		{"IPv4 short gateway", linux.AF_INET, linux.RTA_GATEWAY, 0, 3, syserr.ErrRange},
+		{"IPv6 short gateway", linux.AF_INET6, linux.RTA_GATEWAY, 0, 3, syserr.ErrRange},
+		{"IPv6 /16 destination", linux.AF_INET6, linux.RTA_DST, 16, 2, nil},
+		{"IPv6 /24 destination", linux.AF_INET6, linux.RTA_DST, 24, 3, nil},
+		{"IPv6 short destination", linux.AF_INET6, linux.RTA_DST, 64, 2, syserr.ErrInvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &netstack.Stack{Stack: stack.New(stack.Options{})}
 			defer s.Stack.Destroy()
 			request := func(typ uint16) *nlmsg.Message {
 				msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: typ, Flags: linux.NLM_F_CREATE})
-				msg.Put(&linux.RouteMessage{Family: tc.family, SrcLen: tc.bits, Type: linux.RTN_BLACKHOLE})
-				msg.PutAttr(linux.RTA_SRC, primitive.AsByteSlice(make([]byte, tc.size)))
+				rt := linux.RouteMessage{Family: tc.family, Type: linux.RTN_BLACKHOLE}
+				switch tc.attr {
+				case linux.RTA_DST:
+					rt.DstLen = tc.bits
+				case linux.RTA_SRC:
+					rt.SrcLen = tc.bits
+				}
+				msg.Put(&rt)
+				msg.PutAttr(tc.attr, primitive.AsByteSlice(make([]byte, tc.size)))
 				return msg
 			}
 			ctx := context.Background()
