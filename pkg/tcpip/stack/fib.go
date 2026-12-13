@@ -749,10 +749,9 @@ func (s *Stack) LookupGateway(route *tcpip.Route) (tcpip.NICID, tcpip.Error) {
 	}
 }
 
-// LookupRoute returns the route that the rules and the tables select for the
-// flow, without a NIC or an address check. It returns the error of a reject
-// route or rule when one ends the lookup, and a network unreachable error when
-// no route matches. outputNIC and src stay unset when the caller has no values.
+// LookupRoute selects a route according to the routing rules. For local IPv4
+// output with an explicit interface, a failed lookup can still reach the
+// destination on-link, using the same source selection as a bound socket.
 func (s *Stack) LookupRoute(flow RouteFlow, outputNIC tcpip.NICID, src, dst netip.Addr, proto tcpip.NetworkProtocolNumber) (tcpip.Route, tcpip.Error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -777,6 +776,22 @@ func (s *Stack) lookupRouteRLocked(flow RouteFlow, outputNIC tcpip.NICID, src, d
 			continue
 		}
 		return *route, nil
+	}
+	if proto == header.IPv4ProtocolNumber && outputNIC != 0 && flow.InputNIC == 0 && dst.Is4() && s.CheckNetworkProtocol(proto) {
+		nic := s.nics[outputNIC]
+		if nic == nil || !nic.Enabled() {
+			return tcpip.Route{}, &tcpip.ErrNetworkUnreachable{}
+		}
+		if _, ep := s.onLinkIPv4SourceRLocked(nic, &l); ep != nil {
+			src := ep.AddressWithPrefix().Addr()
+			ep.DecRef()
+			return tcpip.Route{
+				Destination: tcpip.FullPrefix(dst),
+				NIC:         outputNIC,
+				SourceHint:  src,
+				RouteAttrs:  tcpip.RouteAttrs{ScopeSet: true},
+			}, nil
+		}
 	}
 	if l.err != nil {
 		return tcpip.Route{}, l.err

@@ -1341,6 +1341,29 @@ func TestDeleteRouteMatchesGivenFieldsOnly(t *testing.T) {
 	}
 }
 
+func TestLookupRouteIPv4OutputFallback(t *testing.T) {
+	s := newFibStack(t)
+	dst := fibAddr(198, 51, 100, 10)
+	rt, err := s.LookupRoute(stack.RouteFlow{}, fibWG0, netip.Addr{}, dst, ipv4.ProtocolNumber)
+	if err != nil || rt.NIC != fibWG0 || rt.Gateway.IsValid() || rt.SourceHint != fibAddr(10, 9, 0, 2) || rt.Destination != tcpip.FullPrefix(dst) {
+		t.Fatalf("output lookup = (%+v, %v), want %s on-link on wg0 from 10.9.0.2", rt, err, dst)
+	}
+
+	s.SetRouteTable(nil)
+	_, err = s.LookupRoute(stack.RouteFlow{InputNIC: fibEth0}, fibWG0, netip.Addr{}, dst, ipv4.ProtocolNumber)
+	if _, ok := err.(*tcpip.ErrNetworkUnreachable); !ok {
+		t.Errorf("input lookup = %v, want network unreachable", err)
+	}
+
+	if err := s.RemoveAddress(fibWG0, fibAddr(10, 9, 0, 2)); err != nil {
+		t.Fatalf("RemoveAddress: %v", err)
+	}
+	rt, err = s.LookupRoute(stack.RouteFlow{}, fibWG0, netip.Addr{}, dst, ipv4.ProtocolNumber)
+	if err != nil || rt.NIC != fibWG0 || rt.Gateway.IsValid() || rt.SourceHint != fibAddr(10, 0, 0, 2) {
+		t.Errorf("unnumbered output lookup = (%+v, %v), want %s on-link on wg0 from 10.0.0.2", rt, err, dst)
+	}
+}
+
 func TestLookupRouteAnswersLikeRouteGet(t *testing.T) {
 	s := newFibStack(t)
 	s.AddRoute(tcpip.Route{Destination: fibSubnet(t, 0, 0, 0, 0, 0), NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{Table: 100}})
