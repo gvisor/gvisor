@@ -261,7 +261,7 @@ func update(tcp header.TCP, reply, original *stream, firstFin **stream, dataLen 
 	// Ignore segments out of the window.
 	s := seqnum.Value(tcp.SequenceNumber())
 	if !reply.acceptable(s, seqnum.Size(dataLen)) {
-		return ResultAlive
+		return ResultDrop
 	}
 
 	flags := tcp.Flags()
@@ -279,7 +279,7 @@ func update(tcp header.TCP, reply, original *stream, firstFin **stream, dataLen 
 	// Ignore segments that acknowledge not yet sent data.
 	ack := seqnum.Value(tcp.AckNumber())
 	if original.nxt.LessThan(ack) {
-		return ResultAlive
+		return ResultDrop
 	}
 
 	// Advance the "una" and "end" indices of the original stream.

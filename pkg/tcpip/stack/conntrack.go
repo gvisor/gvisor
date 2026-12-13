@@ -289,27 +289,24 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 	}
 
 	tcpHeader := header.TCP(pkt.TransportHeader().Slice())
-
-	// Update the state of tcb. tcb assumes it's always initialized on the
-	// client. However, we only need to know whether the connection is
-	// established or not, so the client/server distinction isn't important.
 	if cn.tcb.IsEmpty() {
 		cn.tcb.Init(tcpHeader, pkt.Data().Size())
 		cn.tcpState = conntrackTCPSynSent
 		return
 	}
 
+	var result tcpconntrack.Result
 	if reply {
-		cn.tcb.UpdateStateReply(tcpHeader, pkt.Data().Size())
+		result = cn.tcb.UpdateStateReply(tcpHeader, pkt.Data().Size())
 	} else {
-		cn.tcb.UpdateStateOriginal(tcpHeader, pkt.Data().Size())
+		result = cn.tcb.UpdateStateOriginal(tcpHeader, pkt.Data().Size())
 	}
-	cn.updateTCPStateLocked(tcpHeader, reply)
+	cn.updateTCPStateLocked(tcpHeader, reply, result)
 }
 
 // +checklocks:cn.stateMu
-func (cn *conn) updateTCPStateLocked(tcp header.TCP, reply bool) {
-	switch cn.tcb.State() {
+func (cn *conn) updateTCPStateLocked(tcp header.TCP, reply bool, result tcpconntrack.Result) {
+	switch result {
 	case tcpconntrack.ResultReset:
 		cn.tcpState = conntrackTCPClose
 		return
@@ -332,9 +329,7 @@ func (cn *conn) updateTCPStateLocked(tcp header.TCP, reply bool) {
 		case conntrackTCPSynRecv, conntrackTCPEstablished:
 			cn.tcpState, cn.firstFinReply = conntrackTCPFinWait, reply
 		case conntrackTCPFinWait, conntrackTCPCloseWait:
-			if reply != cn.firstFinReply {
-				cn.tcpState = conntrackTCPLastAck
-			}
+			cn.tcpState = conntrackTCPLastAck
 		}
 		return
 	}

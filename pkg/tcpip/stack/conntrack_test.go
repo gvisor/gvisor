@@ -245,27 +245,45 @@ func TestConntrackEchoTimeout(t *testing.T) {
 	}
 }
 
+type conntrackTCPStep struct {
+	reply   bool
+	seq     uint32
+	ack     uint32
+	flags   header.TCPFlags
+	state   uint8
+	timeout time.Duration
+	assured bool
+}
+
 func TestConntrackTCPHandshakeAndClose(t *testing.T) {
-	ct := ConnTrack{clock: faketime.NewManualClock()}
-	ct.init()
-	var key ConntrackTuple
-	for _, step := range []struct {
-		reply   bool
-		seq     uint32
-		ack     uint32
-		flags   header.TCPFlags
-		state   uint8
-		timeout time.Duration
-		assured bool
-	}{
+	firstFin := []conntrackTCPStep{
 		{false, 10, 0, header.TCPFlagSyn, 1, 120 * time.Second, false},
 		{true, 20, 11, header.TCPFlagSyn | header.TCPFlagAck, 2, 60 * time.Second, false},
 		{false, 11, 21, header.TCPFlagAck, 3, 5 * 24 * time.Hour, true},
+		{false, 1000011, 21, header.TCPFlagFin | header.TCPFlagAck, 3, 5 * 24 * time.Hour, true},
+		{true, 21, 12, header.TCPFlagFin | header.TCPFlagAck, 3, 5 * 24 * time.Hour, true},
 		{false, 11, 21, header.TCPFlagFin | header.TCPFlagAck, 4, 120 * time.Second, true},
-		{true, 21, 12, header.TCPFlagAck, 5, 60 * time.Second, true},
-		{true, 21, 12, header.TCPFlagFin | header.TCPFlagAck, 6, 30 * time.Second, true},
-		{false, 12, 22, header.TCPFlagAck, 7, 120 * time.Second, true},
-	} {
+	}
+	t.Run("acknowledged FIN", func(t *testing.T) {
+		checkConntrackTCP(t, append(firstFin,
+			conntrackTCPStep{true, 21, 12, header.TCPFlagAck, 5, 60 * time.Second, true},
+			conntrackTCPStep{true, 21, 12, header.TCPFlagFin | header.TCPFlagAck, 6, 30 * time.Second, true},
+			conntrackTCPStep{false, 12, 22, header.TCPFlagAck, 7, 120 * time.Second, true},
+		))
+	})
+	t.Run("retransmitted FIN", func(t *testing.T) {
+		checkConntrackTCP(t, append(firstFin,
+			conntrackTCPStep{true, 1000021, 12, header.TCPFlagFin | header.TCPFlagAck, 4, 120 * time.Second, true},
+			conntrackTCPStep{false, 11, 21, header.TCPFlagFin | header.TCPFlagAck, 6, 30 * time.Second, true},
+		))
+	})
+}
+
+func checkConntrackTCP(t *testing.T, steps []conntrackTCPStep) {
+	ct := ConnTrack{clock: faketime.NewManualClock()}
+	ct.init()
+	var key ConntrackTuple
+	for _, step := range steps {
 		opts := genTCPOpts{seqNum: &step.seq, ackNum: &step.ack, flags: &step.flags}
 		if step.reply {
 			opts.srcAddr, opts.dstAddr = &key.Dst, &key.Src
