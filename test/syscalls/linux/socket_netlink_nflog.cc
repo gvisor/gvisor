@@ -36,6 +36,7 @@
 #include <linux/if_link.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_conntrack_common.h>
+#include <linux/netfilter/nf_nat.h>
 #include <linux/netfilter/nfnetlink.h>
 #include <linux/netfilter/nfnetlink_compat.h>
 #include <linux/netfilter/nfnetlink_conntrack.h>
@@ -101,7 +102,7 @@ LogTarget MakeLogTarget(uint16_t group, uint16_t threshold = 0) {
 
 template <typename Entry, typename Entries, typename Replace, typename Target>
 void InsertRule(int fd, int level, const char* table, uint8_t hook,
-                const Target& target) {
+                const Target& target, const Entry& match = Entry()) {
   ipt_getinfo info{};
   std::snprintf(info.name, sizeof(info.name), "%s", table);
   socklen_t info_size = sizeof(info);
@@ -144,6 +145,7 @@ void InsertRule(int fd, int level, const char* table, uint8_t hook,
   std::memcpy(rules + offset + kNewRuleSize, old_rules + offset,
               info.size - offset);
   auto* entry = reinterpret_cast<Entry*>(rules + offset);
+  *entry = match;
   entry->target_offset = sizeof(Entry);
   entry->next_offset = kNewRuleSize;
   std::memcpy(entry->elems, &target, sizeof(target));
@@ -296,6 +298,9 @@ void ExpectIPv4Link(const nlmsghdr* record, uint16_t type, const char* source) {
   ASSERT_NE(link, nullptr);
   ASSERT_EQ(NFA_PAYLOAD(link), ETH_HLEN);
   const auto* bytes = static_cast<const uint8_t*>(NFA_DATA(link));
+  if (type == ARPHRD_LOOPBACK) {
+    EXPECT_EQ(std::memcmp(bytes, source, ETH_ALEN), 0);
+  }
   EXPECT_EQ(std::memcmp(bytes + ETH_ALEN, source, ETH_ALEN), 0);
   EXPECT_EQ((bytes[12] << 8) | bytes[13], ETH_P_IP);
   const auto* hwaddr = Attribute(record, NFULA_HWADDR);
@@ -417,6 +422,17 @@ class NfLogTest : public ::testing::Test {
                      uint16_t flags = NLM_F_REQUEST | NLM_F_ACK) {
     auto req = UlogRequest(++seq_, group, attrs, family, type, flags);
     return NetlinkRequestAckOrError(fd, seq_, req.data(), req.size());
+  }
+
+  void ExpectLoopbackIngress(const char* mac) {
+    std::vector<char> data;
+    ASSERT_NO_FATAL_FAILURE(ReadDatagram(collector_, data));
+    const auto records = Records(data);
+    ASSERT_EQ(records.size(), 1);
+    ASSERT_NO_FATAL_FAILURE(
+        ExpectPacketHeader(records[0], AF_INET, kGroup, NF_INET_LOCAL_IN));
+    ExpectU32(records[0], NFULA_IFINDEX_INDEV, loopback_);
+    ExpectIPv4Link(records[0], ARPHRD_LOOPBACK, mac);
   }
 
   DisableSave disable_save_;
@@ -552,15 +568,55 @@ TEST_F(NfLogTest, LoopbackIngressHasAnEthernetHeader) {
   ASSERT_NO_FATAL_FAILURE(
       InstallLog(dst, AF_INET, NF_INET_LOCAL_IN, MakeLogTarget(kGroup)));
   ASSERT_NO_FATAL_FAILURE(SendUDP(src, dst, 'l'));
-  std::vector<char> data;
-  ASSERT_NO_FATAL_FAILURE(ReadDatagram(collector_, data));
-  const auto records = Records(data);
-  ASSERT_EQ(records.size(), 1);
-  ASSERT_NO_FATAL_FAILURE(
-      ExpectPacketHeader(records[0], AF_INET, kGroup, NF_INET_LOCAL_IN));
-  ExpectU32(records[0], NFULA_IFINDEX_INDEV, loopback_);
   constexpr char kLoopbackMAC[ETH_ALEN] = {};
-  ExpectIPv4Link(records[0], ARPHRD_LOOPBACK, kLoopbackMAC);
+  ExpectLoopbackIngress(kLoopbackMAC);
+}
+
+TEST_F(NfLogTest, OutputDNATToLocalUsesLoopbackMACAtInput) {
+  constexpr char kLoopbackMAC[ETH_ALEN] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+  ASSERT_NO_ERRNO(LinkSetMacAddr(loopback_, kLoopbackMAC, sizeof(kLoopbackMAC)));
+  ASSERT_NO_ERRNO(
+      Request(collector_, kGroup,
+              Config(NFULNL_CFG_CMD_BIND).U32Attr(NFULA_CFG_QTHRESH, 1)));
+  const auto src = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  const auto dst = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  sockaddr_in listener = {.sin_family = AF_INET,
+                          .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}};
+  socklen_t len = sizeof(listener);
+  ASSERT_THAT(bind(dst.get(), reinterpret_cast<sockaddr*>(&listener), len),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      getsockname(dst.get(), reinterpret_cast<sockaddr*>(&listener), &len),
+      SyscallSucceeds());
+  const timeval timeout = {.tv_sec = 2, .tv_usec = 0};
+  ASSERT_THAT(
+      setsockopt(dst.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)),
+      SyscallSucceeds());
+
+  struct DestinationNAT {
+    xt_entry_target target;
+    nf_nat_ipv4_multi_range_compat ranges;
+  } dnat{};
+  dnat.target.u.user.target_size = sizeof(dnat);
+  std::memcpy(dnat.target.u.user.name, "DNAT", sizeof("DNAT"));
+  dnat.ranges.rangesize = 1;
+  auto& range = dnat.ranges.range[0];
+  range.flags = NF_NAT_RANGE_MAP_IPS | NF_NAT_RANGE_PROTO_SPECIFIED;
+  range.min_ip = range.max_ip = listener.sin_addr.s_addr;
+  range.min.all = range.max.all = listener.sin_port;
+  ipt_entry udp{};
+  udp.ip.proto = IPPROTO_UDP;
+  ASSERT_NO_FATAL_FAILURE((InsertRule<ipt_entry, ipt_get_entries, ipt_replace>(
+      src.get(), SOL_IP, "nat", NF_INET_LOCAL_OUT, dnat, udp)));
+  ASSERT_NO_FATAL_FAILURE(
+      InstallLog(dst, AF_INET, NF_INET_LOCAL_IN, MakeLogTarget(kGroup)));
+
+  sockaddr_in original = listener;
+  ASSERT_EQ(inet_pton(AF_INET, "127.0.0.2", &original.sin_addr), 1);
+  ASSERT_THAT(connect(src.get(), reinterpret_cast<sockaddr*>(&original), len),
+              SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(SendUDP(src, dst, 'd'));
+  ExpectLoopbackIngress(kLoopbackMAC);
 }
 
 TEST_F(NfLogTest, IPv6CopyModesRuleRangeAndDatagramDone) {

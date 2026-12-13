@@ -106,7 +106,12 @@ func putIncomingLink(m *nlmsg.Message, pkt *stack.PacketBuffer, ctx stack.Target
 		}
 		if len(link) == 0 && ctx.InNIC.ARPHardwareType() == header.ARPHardwareLoopback {
 			var lo [header.EthernetMinimumSize]byte
-			header.Ethernet(lo[:]).Encode(&header.EthernetFields{Type: pkt.NetworkProtocolNumber})
+			addr := ctx.InNIC.LinkAddress()
+			header.Ethernet(lo[:]).Encode(&header.EthernetFields{
+				SrcAddr: addr,
+				DstAddr: addr,
+				Type:    pkt.NetworkProtocolNumber,
+			})
 			link = lo[:]
 		}
 		if len(link) >= header.EthernetMinimumSize {
