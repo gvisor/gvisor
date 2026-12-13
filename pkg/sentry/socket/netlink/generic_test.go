@@ -233,11 +233,13 @@ func TestControllerNotifyMembership(t *testing.T) {
 		}
 		check(mask)
 	}
-	other := binary.NativeEndian.AppendUint32(nil, linux.RTNLGRP_LINK)
-	if err := s.SetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_ADD_MEMBERSHIP, other); err != syserr.ErrNoFileOrDir {
-		t.Fatalf("join unregistered group = %v, want ENOENT", err)
+	for _, id := range []uint32{0, 65} {
+		opt := binary.NativeEndian.AppendUint32(nil, id)
+		if err := s.SetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_ADD_MEMBERSHIP, opt); err != syserr.ErrInvalidArgument {
+			t.Fatalf("join group %d = %v, want EINVAL", id, err)
+		}
+		check(mask)
 	}
-	check(mask)
 	for range 2 {
 		if err := s.SetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_DROP_MEMBERSHIP, group); err != nil {
 			t.Fatalf("drop notify: %v", err)
@@ -245,24 +247,39 @@ func TestControllerNotifyMembership(t *testing.T) {
 		check(0)
 	}
 
-	addr := linux.SockAddrNetlink{Family: linux.AF_NETLINK, PortID: 123, Groups: mask}
+	const high = 1<<32 | 1<<63
+	for _, id := range []uint32{2, 32, 33, 64} {
+		opt := binary.NativeEndian.AppendUint32(nil, id)
+		if err := s.SetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_ADD_MEMBERSHIP, opt); err != nil {
+			t.Fatalf("join group %d: %v", id, err)
+		}
+	}
+	check(high | 1<<31 | 1<<1)
+	addr := linux.SockAddrNetlink{Family: linux.AF_NETLINK, PortID: 123, Groups: mask | 1<<31}
 	var sa [linux.SockAddrNetlinkSize]byte
 	addr.MarshalBytes(sa[:])
 	if err := s.Bind(nil, sa[:]); err != nil {
 		t.Fatalf("bind notify: %v", err)
 	}
-	check(mask)
+	check(high | mask | 1<<31)
 	addr.Groups = 0
 	addr.PortID++
 	addr.MarshalBytes(sa[:])
 	if err := s.Bind(nil, sa[:]); err != syserr.ErrInvalidArgument {
 		t.Fatalf("rebind with a different port = %v, want EINVAL", err)
 	}
-	check(mask)
+	check(high | mask | 1<<31)
 	addr.PortID--
 	addr.MarshalBytes(sa[:])
 	if err := s.Bind(nil, sa[:]); err != nil {
 		t.Fatalf("unbind notify: %v", err)
+	}
+	check(high)
+	for _, id := range []uint32{33, 64} {
+		opt := binary.NativeEndian.AppendUint32(nil, id)
+		if err := s.SetSockOpt(nil, linux.SOL_NETLINK, linux.NETLINK_DROP_MEMBERSHIP, opt); err != nil {
+			t.Fatalf("drop group %d: %v", id, err)
+		}
 	}
 	check(0)
 }

@@ -97,6 +97,30 @@ TEST(GenericNetlinkTest, LookupControllerByName) {
               PosixErrorIs(EINVAL, ::testing::_));
 }
 
+TEST(GenericNetlinkTest, BindReplacesOnlyLowMembershipWord) {
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_GENERIC));
+  const int group = 64;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group,
+                         sizeof(group)),
+              SyscallSucceeds());
+  sockaddr_nl addr = {};
+  addr.nl_family = AF_NETLINK;
+  addr.nl_pid = ASSERT_NO_ERRNO_AND_VALUE(NetlinkPortID(fd.get()));
+  addr.nl_groups = 1u << 31;
+  ASSERT_THAT(bind(fd.get(), AsSockAddr(&addr), sizeof(addr)),
+              SyscallSucceeds());
+
+  uint32_t groups[2] = {};
+  socklen_t len = sizeof(groups);
+  ASSERT_THAT(getsockopt(fd.get(), SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS,
+                         groups, &len),
+              SyscallSucceeds());
+  ASSERT_GE(len, sizeof(groups));
+  EXPECT_EQ(groups[0], addr.nl_groups);
+  EXPECT_EQ(groups[1], 1u << 31);
+}
+
 TEST(GenericNetlinkTest, ControllerInFamilyDump) {
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_GENERIC));
   FamilyRequest req = {};

@@ -345,7 +345,7 @@ func (s *Socket) bindPortLocked(t *kernel.Task, port int32) *syserr.Error {
 func (s *Socket) multicastGroups() uint64 {
 	switch s.Protocol() {
 	case linux.NETLINK_GENERIC:
-		return 1 << (linux.GENL_ID_CTRL - 1)
+		return math.MaxUint64
 	case linux.NETLINK_ROUTE:
 		if _, ok := s.Stack().(inet.InterfaceEventPublisher); ok {
 			return 1<<(linux.RTNLGRP_LINK-1) |
@@ -379,13 +379,7 @@ func (s *Socket) setMembership(option int, group uint32) *syserr.Error {
 	}
 	bit := uint64(1) << (group - 1)
 	if supported&bit == 0 {
-		if s.Protocol() != linux.NETLINK_GENERIC {
-			return syserr.ErrNotSupported
-		}
-		if option == linux.NETLINK_ADD_MEMBERSHIP {
-			return syserr.ErrNoFileOrDir
-		}
-		return nil
+		return syserr.ErrNotSupported
 	}
 	s.netns.NetlinkMcastTable().WithTableLocked(func() {
 		if option == linux.NETLINK_ADD_MEMBERSHIP {
@@ -486,9 +480,7 @@ func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 			return syserr.ErrNotSupported
 		}
 		s.groupsAllocated.Store(true)
-		if s.Protocol() == linux.NETLINK_GENERIC {
-			groups &= supported
-		} else if groups&^supported != 0 {
+		if groups&^supported != 0 {
 			return syserr.ErrNotSupported
 		}
 	}
@@ -497,7 +489,7 @@ func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if err = s.bindPortLocked(t, int32(a.PortID)); err == nil {
-			s.setGroupsLocked(groups)
+			s.setGroupsLocked(s.groups.Load()&^math.MaxUint32 | groups)
 		}
 	})
 	return err
