@@ -379,6 +379,9 @@ type routeLookup struct {
 	outputID tcpip.NICID
 	src, dst netip.Addr
 	v6       bool
+	// localProto enables implicit host routes for a packet lookup.
+	localProto tcpip.NetworkProtocolNumber
+	localRoute *Route
 	// minScope is the minimum IPv4 scope for a gateway lookup.
 	minScope uint8
 	// err is set when a reject route or rule ends the lookup.
@@ -386,8 +389,8 @@ type routeLookup struct {
 }
 
 func newRouteLookup(flow RouteFlow, outputID tcpip.NICID, src, dst netip.Addr, proto tcpip.NetworkProtocolNumber) routeLookup {
-	if src.BitLen() == 0 {
-		src = flow.Source
+	if src.IsValid() {
+		flow.Source = src
 	}
 	// Exclude the ECN bits from the type of service.
 	flow.TOS &= 0xfc
@@ -423,7 +426,7 @@ func (s *Stack) ruleConditionsHold(r *PolicyRule, l *routeLookup) bool {
 	if r.TOS != 0 && r.TOS != l.flow.TOS {
 		return false
 	}
-	if r.SrcLen != 0 && (l.src.BitLen() == 0 || !r.src.Contains(l.src)) {
+	if r.SrcLen != 0 && !r.src.Contains(l.flow.Source) {
 		return false
 	}
 	if r.DstLen != 0 && (l.dst.BitLen() == 0 || !r.dst.Contains(l.dst)) {
@@ -465,10 +468,13 @@ func (s *Stack) fibRoutes(l *routeLookup) iter.Seq[*tcpip.Route] {
 			}
 			switch r.Action {
 			case RuleActionToTable:
-				// A rule for a table without routes changes nothing. The
-				// table local, which the default rule 0 names, has none, and
-				// the scan of the list for it would cost as much as the
-				// whole list.
+				if r.Table == tcpip.RouteTableLocal && l.localProto != 0 && int32(l.dst.BitLen()) > r.SuppressPrefixLen {
+					l.localRoute = s.findLocalRouteRLocked(l) // +checklocksforce: the caller of fibRoutes holds s.mu
+					if l.localRoute != nil {
+						return
+					}
+				}
+				// Skip the list scan for tables without explicit routes.
 				if !s.tableHasRoutes(r.Table) { // +checklocksforce: the caller of fibRoutes holds s.routeMu
 					continue
 				}

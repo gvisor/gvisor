@@ -1706,7 +1706,9 @@ func (s *Stack) loopbackLocalRoute(localAddressNIC *nic, localAddr, remoteAddr n
 // is, a local route is a route where packets never have to leave the stack.
 //
 // +checklocksread:s.mu
-func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber) *Route {
+func (s *Stack) findLocalRouteRLocked(l *routeLookup) *Route {
+	localAddressNICID, localAddr, remoteAddr, netProto := l.outputID, l.src, l.dst, l.localProto
+
 	if !localAddr.IsValid() {
 		localAddr = remoteAddr
 	}
@@ -1738,7 +1740,12 @@ func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, 
 	}
 
 	if localAddressNIC, ok := s.nics[localAddressNICID]; ok {
-		return s.findLocalRouteFromNICRLocked(localAddressNIC, localAddr, remoteAddr, netProto)
+		r := s.findLocalRouteFromNICRLocked(localAddressNIC, localAddr, remoteAddr, netProto)
+		if r != nil && l.flow.BoundNIC != 0 && r.OutgoingNIC() != l.flow.BoundNIC {
+			r.Release()
+			return nil
+		}
+		return r
 	}
 
 	return nil
@@ -1828,15 +1835,19 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 	isLoopback := header.IsV4LoopbackAddress(remoteAddr) || header.IsV6LoopbackAddress(remoteAddr)
 	needRoute := !(isLocalBroadcast || isMulticast || isLinkLocal || isLoopback)
 
-	if s.handleLocal && !isMulticast && !isLocalBroadcast {
-		if r := s.findLocalRouteRLocked(id, localAddr, remoteAddr, netProto); r != nil {
-			return r, nil
-		}
+	lookup := newRouteLookup(flow, id, localAddr, remoteAddr, netProto)
+	if s.handleLocal && !isMulticast && !isLocalBroadcast && remoteAddr.IsValid() {
+		lookup.localProto = netProto
 	}
 
-	// If the interface is specified and we do not need a route, return a route
-	// through the interface if the interface is valid and enabled.
-	if id != 0 && !needRoute {
+	// An assigned scoped destination still needs the local-table rule.
+	direct := id != 0 && !needRoute
+	if direct && lookup.localProto != 0 {
+		if nic := s.nics[id]; nic != nil && nic.hasAddress(netProto, remoteAddr) {
+			direct = false
+		}
+	}
+	if direct {
 		if nic, ok := s.nics[id]; ok && nic.Enabled() {
 			if addressEndpoint := s.getAddressEP(nic, localAddr, remoteAddr, netip.Addr{} /* srcHint */, netProto); addressEndpoint != nil {
 				return makeRoute(
@@ -1847,7 +1858,7 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 					nic, /* outgoingNIC */
 					nic, /* localAddressNIC*/
 					addressEndpoint,
-					s.handleLocal,
+					false, /* handleLocal */
 					multicastLoop,
 					0, /* mtu */
 				), nil
@@ -1864,7 +1875,6 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 
 	// Find a route to the remote with the route table.
 	var chosenRoute tcpip.Route
-	lookup := newRouteLookup(flow, id, localAddr, remoteAddr, netProto)
 	if r := func() *Route {
 		s.routeMu.RLock()
 		defer s.routeMu.RUnlock()
@@ -1908,7 +1918,7 @@ func (s *Stack) findRoute(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr 
 			}
 		}
 
-		return nil
+		return lookup.localRoute
 	}(); r != nil {
 		return r, nil
 	}

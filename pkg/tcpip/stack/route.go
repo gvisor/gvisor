@@ -162,8 +162,11 @@ func constructAndValidateRoute(netProto tcpip.NetworkProtocolNumber, addressEndp
 		return nil
 	}
 
-	// If no remote address is provided, use the local address.
-	if !remoteAddr.IsValid() {
+	// For an explicit destination, only the local table can select
+	// local delivery. An omitted destination defaults to the source.
+	if remoteAddr.IsValid() {
+		handleLocal = false
+	} else {
 		remoteAddr = localAddr
 	}
 

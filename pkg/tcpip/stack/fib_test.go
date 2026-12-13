@@ -432,6 +432,58 @@ func TestTCPRestoreKeepsTrafficClassRoute(t *testing.T) {
 	}
 }
 
+func TestLocalDeliveryFollowsPolicy(t *testing.T) {
+	s := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}, HandleLocal: true})
+	defer s.Destroy()
+	src, dst := fibAddr(10, 0, 0, 2), fibAddr(10, 9, 0, 2)
+	for id, addr := range map[tcpip.NICID]netip.Addr{fibEth0: src, fibWG0: dst} {
+		if err := s.CreateNIC(id, channel.New(4, 1500, "")); err != nil {
+			t.Fatalf("CreateNIC(%d): %v", id, err)
+		}
+		if err := s.AddProtocolAddress(id, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(addr)}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%d): %v", id, err)
+		}
+	}
+	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: fibEth0})
+	check := func(flow stack.RouteFlow, remote netip.Addr, wantNIC tcpip.NICID, wantLoop stack.PacketLooping) {
+		t.Helper()
+		r, err := s.FindRouteFlow(flow, 0, src, remote, ipv4.ProtocolNumber, false)
+		if err != nil {
+			t.Fatalf("FindRouteFlow(%+v, %s): %v", flow, remote, err)
+		}
+		defer r.Release()
+		if r.OutgoingNIC() != wantNIC || r.Loop() != wantLoop {
+			t.Errorf("route to %s = (NIC %d, loop %d), want (NIC %d, loop %d)", remote, r.OutgoingNIC(), r.Loop(), wantNIC, wantLoop)
+		}
+	}
+	check(stack.RouteFlow{}, dst, fibWG0, stack.PacketLoop)
+	check(stack.RouteFlow{BoundNIC: fibEth0}, dst, fibEth0, stack.PacketOut)
+
+	local, err := s.DeleteRule(ipv4.ProtocolNumber, stack.RuleMatch{HasPrio: true, Priority: 0})
+	if err != nil {
+		t.Fatalf("DeleteRule(local): %v", err)
+	}
+	check(stack.RouteFlow{}, dst, fibEth0, stack.PacketOut)
+	check(stack.RouteFlow{}, src, fibEth0, stack.PacketOut)
+
+	local.Priority = 200
+	if err := s.AddRule(ipv4.ProtocolNumber, local, stack.RuleInsert{}); err != nil {
+		t.Fatalf("AddRule(local): %v", err)
+	}
+	rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionProhibit, Mark: 1, MarkMask: 1}
+	if err := s.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+		t.Fatalf("AddRule(prohibit): %v", err)
+	}
+	check(stack.RouteFlow{}, dst, fibWG0, stack.PacketLoop)
+	r, routeErr := s.FindRouteFlow(stack.RouteFlow{Mark: 1}, 0, src, dst, ipv4.ProtocolNumber, false)
+	if r != nil {
+		r.Release()
+	}
+	if _, ok := routeErr.(*tcpip.ErrRouteProhibited); !ok {
+		t.Errorf("marked route to %s: got %v, want prohibited", dst, routeErr)
+	}
+}
+
 func TestConnectHonorsBoundDevicePolicy(t *testing.T) {
 	for _, proto := range []tcpip.TransportProtocolNumber{tcp.ProtocolNumber, udp.ProtocolNumber} {
 		s := newFibStack(t, tcp.NewProtocol, udp.NewProtocol)
