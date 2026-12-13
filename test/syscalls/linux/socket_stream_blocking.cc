@@ -172,5 +172,63 @@ TEST_P(BlockingStreamSocketPairTest, SendTimeout) {
   }
 }
 
+// write(2) on a socket is bounded by SO_SNDTIMEO, as send(2) is.
+TEST_P(BlockingStreamSocketPairTest, SendTimeoutWrite) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  struct timeval tv{.tv_sec = 0, .tv_usec = 10};
+  EXPECT_THAT(
+      setsockopt(sockets->first_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+
+  std::vector<char> buf(kPageSize);
+  // See SendTimeout.
+  const DisableSave ds;
+  for (;;) {
+    int ret;
+    ASSERT_THAT(
+        ret = RetryEINTR(write)(sockets->first_fd(), buf.data(), buf.size()),
+        ::testing::AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EAGAIN)));
+    if (ret == -1) {
+      break;
+    }
+  }
+}
+
+// SO_RCVTIMEO does not bound write(2): with only a receive timeout set, a write
+// to a full socket waits until the peer reads.
+TEST_P(BlockingStreamSocketPairTest, RecvTimeoutDoesNotLimitWrite) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  struct timeval tv{.tv_sec = 0, .tv_usec = 10000};
+  EXPECT_THAT(
+      setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+
+  std::vector<char> buf(kPageSize);
+  // See SendTimeout.
+  const DisableSave ds;
+  int ret;
+  do {
+    ASSERT_THAT(ret = RetryEINTR(send)(sockets->first_fd(), buf.data(),
+                                       buf.size(), MSG_DONTWAIT),
+                ::testing::AnyOf(SyscallSucceeds(),
+                                 SyscallFailsWithErrno(EAGAIN)));
+  } while (ret != -1);
+
+  // Drain the peer well after the receive timeout has passed.
+  ScopedThread reader([&] {
+    absl::SleepFor(absl::Milliseconds(200));
+    std::vector<char> rbuf(kPageSize);
+    while (RetryEINTR(recv)(sockets->second_fd(), rbuf.data(), rbuf.size(),
+                            MSG_DONTWAIT) > 0) {
+    }
+  });
+
+  char c = 'x';
+  EXPECT_THAT(RetryEINTR(write)(sockets->first_fd(), &c, 1),
+              SyscallSucceedsWithValue(1));
+}
+
 }  // namespace testing
 }  // namespace gvisor
