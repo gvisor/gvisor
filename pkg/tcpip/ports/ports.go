@@ -694,18 +694,22 @@ func (pm *PortManager) WriteReservedPorts(text string, offset, count int64) (int
 	return consumed, nil
 }
 
-// ReservedPorts returns the normalized ip_local_reserved_ports list.
+// ReservedPorts returns up to limit bytes of the normalized
+// ip_local_reserved_ports list, without a trailing newline.
 //
 // +checklocksexclude:pm.ephemeralMu
-func (pm *PortManager) ReservedPorts() string {
+func (pm *PortManager) ReservedPorts(limit int64) []byte {
+	if limit <= 0 {
+		return nil
+	}
 	pm.ephemeralMu.RLock()
 	mask := pm.reserved
 	pm.ephemeralMu.RUnlock()
 	if mask == nil {
-		return ""
+		return nil
 	}
 	var result []byte
-	for p := 0; p <= math.MaxUint16; p++ {
+	for p := 0; p <= math.MaxUint16 && int64(len(result)) < limit; p++ {
 		if mask[p/64]&(uint64(1)<<(p%64)) == 0 {
 			continue
 		}
@@ -714,6 +718,9 @@ func (pm *PortManager) ReservedPorts() string {
 		}
 		start := p
 		result = strconv.AppendInt(result, int64(start), 10)
+		if int64(len(result)) >= limit {
+			return result[:limit]
+		}
 		for p < math.MaxUint16 && mask[(p+1)/64]&(uint64(1)<<((p+1)%64)) != 0 {
 			p++
 		}
@@ -722,7 +729,7 @@ func (pm *PortManager) ReservedPorts() string {
 			result = strconv.AppendInt(result, int64(p), 10)
 		}
 	}
-	return string(result)
+	return result[:min(int64(len(result)), limit)]
 }
 
 // PortRange returns the UDP and TCP inclusive range of ephemeral ports used in

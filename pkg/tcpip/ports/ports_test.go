@@ -434,7 +434,7 @@ func TestReservedPortsSyntax(t *testing.T) {
 		if err := pm.SetReservedPorts(tc.input); err != nil {
 			t.Fatalf("SetReservedPorts(%q): %v", tc.input, err)
 		}
-		if got := pm.ReservedPorts(); got != tc.want {
+		if got := string(pm.ReservedPorts(math.MaxInt64)); got != tc.want {
 			t.Errorf("after %q got %q, want %q", tc.input, got, tc.want)
 		}
 	}
@@ -450,8 +450,22 @@ func TestReservedPortsSyntax(t *testing.T) {
 		if err := pm.SetReservedPorts(input); err == nil {
 			t.Errorf("accepted invalid reservation %q", input)
 		}
-		if got := pm.ReservedPorts(); got != "48000" {
+		if got := string(pm.ReservedPorts(math.MaxInt64)); got != "48000" {
 			t.Fatalf("after invalid write %q got %q, want 48000", input, got)
+		}
+	}
+}
+
+func TestReservedPortsPrefix(t *testing.T) {
+	pm := NewPortManager()
+	const list = "0,62-64,48000,65534-65535"
+	if err := pm.SetReservedPorts(list); err != nil {
+		t.Fatal(err)
+	}
+	for n := 0; n <= len(list)+1; n++ {
+		want := list[:min(n, len(list))]
+		if got := string(pm.ReservedPorts(int64(n))); got != want {
+			t.Errorf("ReservedPorts(%d) = %q, want %q", n, got, want)
 		}
 	}
 }
@@ -470,8 +484,9 @@ func TestReservedPortsShortWrite(t *testing.T) {
 	} {
 		pm := NewPortManager()
 		n, err := pm.WriteReservedPorts(tc.prefix, 0, int64(len(tc.prefix)+1))
-		if n != tc.n || err != nil || pm.ReservedPorts() != tc.want {
-			t.Errorf("truncated %q: got (%d, %v, %q), want (%d, nil, %q)", tc.prefix, n, err, pm.ReservedPorts(), tc.n, tc.want)
+		got := string(pm.ReservedPorts(math.MaxInt64))
+		if n != tc.n || err != nil || got != tc.want {
+			t.Errorf("truncated %q: got (%d, %v, %q), want (%d, nil, %q)", tc.prefix, n, err, got, tc.n, tc.want)
 		}
 	}
 }
@@ -489,7 +504,7 @@ func TestReservedPorts(t *testing.T) {
 			t.Errorf("accepted invalid reservation %q", invalid)
 		}
 	}
-	if got := pm.ReservedPorts(); got != "0,62-64,66,65535" {
+	if got := string(pm.ReservedPorts(math.MaxInt64)); got != "0,62-64,66,65535" {
 		t.Fatalf("reservation after invalid writes: %q", got)
 	}
 	rng := cryptorand.RNGFrom(cryptorand.Reader)

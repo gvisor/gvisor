@@ -17,6 +17,7 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -806,7 +807,8 @@ type reservedPortsFile struct {
 
 // +stateify savable
 type reservedPortsData struct {
-	// A host-backed namespace has no port manager and exposes an empty, read-only list.
+	// A host-backed namespace has no port manager and exposes an
+	// empty, read-only list.
 	manager *ports.PortManager
 	userNS  *auth.UserNamespace
 }
@@ -864,45 +866,123 @@ func (f *reservedPortsFile) stat(ctx context.Context, fs *vfs.Filesystem, opts v
 // namespace, even if the descriptor is passed to another task.
 func (f *reservedPortsFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
 	fd := &reservedPortsFD{inode: f, data: f.dataFor(ctx)}
-	if err := fd.InitWithImpl(fd, rp.Mount(), d, &fd.data, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
+	fd.LockFD.Init(f.Locks())
+	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{DenySpliceIn: true}); err != nil {
 		return nil, err
 	}
-	return fd.VFSFileDescription(), nil
+	return &fd.vfsfd, nil
 }
 
+// reservedPortsFD implements a bitmap sysctl, not a seq_file. Reads at
+// offset zero return a single prefix and writes never grow a regular file.
+//
 // +stateify savable
 type reservedPortsFD struct {
-	kernfs.DynamicBytesFD
+	vfsfd vfs.FileDescription
+	vfs.FileDescriptionDefaultImpl
+	vfs.LockFD
+
 	inode *reservedPortsFile
 	data  reservedPortsData
+	mu    sync.Mutex `state:"nosave"`
+	// +checklocks:mu
+	offset int64
 }
 
 // Stat implements vfs.FileDescriptionImpl.Stat.
 func (fd *reservedPortsFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
-	fs := fd.VFSFileDescription().VirtualDentry().Mount().Filesystem()
+	fs := fd.vfsfd.VirtualDentry().Mount().Filesystem()
 	return fd.inode.stat(ctx, fs, opts, fd.data)
 }
 
-func (d *reservedPortsData) Generate(_ context.Context, buf *bytes.Buffer) error {
-	if d.manager != nil {
-		buf.WriteString(d.manager.ReservedPorts())
-	}
-	buf.WriteByte('\n')
-	return nil
+// SetStat implements vfs.FileDescriptionImpl.SetStat.
+func (*reservedPortsFD) SetStat(context.Context, vfs.SetStatOptions) error {
+	return linuxerr.EPERM
 }
 
-func (d *reservedPortsData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
-	if !d.canWrite(auth.CredentialsFromContext(ctx)) {
+// Release implements vfs.FileDescriptionImpl.Release.
+func (*reservedPortsFD) Release(context.Context) {}
+
+// Seek implements vfs.FileDescriptionImpl.Seek.
+//
+// +checklocksexclude:fd.mu
+func (fd *reservedPortsFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	switch whence {
+	case linux.SEEK_SET:
+	case linux.SEEK_CUR:
+		offset += fd.offset
+	default:
+		return 0, linuxerr.EINVAL
+	}
+	if offset < 0 {
+		return 0, linuxerr.EINVAL
+	}
+	fd.offset = offset
+	return offset, nil
+}
+
+// Read implements vfs.FileDescriptionImpl.Read.
+//
+// +checklocksexclude:fd.mu
+func (fd *reservedPortsFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	n, err := fd.PRead(ctx, dst, fd.offset, opts)
+	fd.offset += n
+	return n, err
+}
+
+// PRead implements vfs.FileDescriptionImpl.PRead.
+func (fd *reservedPortsFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, _ vfs.ReadOptions) (int64, error) {
+	if dst.NumBytes() == 0 {
+		return 0, nil
+	}
+	if offset != 0 {
+		return 0, io.EOF
+	}
+	var buf []byte
+	if fd.data.manager != nil {
+		buf = fd.data.manager.ReservedPorts(dst.NumBytes())
+	}
+	if int64(len(buf)) < dst.NumBytes() {
+		buf = append(buf, '\n')
+	}
+	n, err := dst.CopyOut(ctx, buf)
+	return int64(n), err
+}
+
+// Write implements vfs.FileDescriptionImpl.Write.
+//
+// +checklocksexclude:fd.mu
+func (fd *reservedPortsFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	n, err := fd.PWrite(ctx, src, fd.offset, opts)
+	fd.offset += n
+	return n, err
+}
+
+// PWrite implements vfs.FileDescriptionImpl.PWrite.
+func (fd *reservedPortsFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
+	if opts.Flags&^(linux.RWF_HIPRI|linux.RWF_DSYNC|linux.RWF_SYNC) != 0 {
+		return 0, linuxerr.EOPNOTSUPP
+	}
+	if !fd.data.canWrite(auth.CredentialsFromContext(ctx)) {
 		return 0, linuxerr.EPERM
 	}
 	if src.NumBytes() == 0 {
 		return 0, nil
 	}
+	if offset > math.MaxInt64-src.NumBytes() {
+		return 0, linuxerr.EINVAL
+	}
 	buf := make([]byte, min(src.NumBytes(), int64(hostarch.PageSize-1)))
 	if _, err := src.CopyIn(ctx, buf); err != nil {
 		return 0, err
 	}
-	n, err := d.manager.WriteReservedPorts(string(buf), offset, src.NumBytes())
+	n, err := fd.data.manager.WriteReservedPorts(string(buf), offset, src.NumBytes())
 	if err != nil {
 		return 0, linuxerr.EINVAL
 	}

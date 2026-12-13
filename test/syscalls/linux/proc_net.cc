@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -871,6 +872,51 @@ TEST(ProcSysNetPortRange, ReservedPortsNetworkNamespaceOwner) {
   ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
   ASSERT_EQ(status, 0);
   EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), reserved);
+}
+
+TEST(ProcSysNetPortRange, ReservedPortsIgnoreFileSizeLimit) {
+  SKIP_IF(IsRunningWithHostinet() ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
+  const Cleanup restore(
+      [&] { EXPECT_NO_ERRNO(SetContents(kReserved, reserved)); });
+  const auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kReserved, O_RDWR));
+  const pid_t child = fork();
+  ASSERT_THAT(child, SyscallSucceeds());
+  if (child == 0) {
+    const struct rlimit limit = {2, 2};
+    TEST_CHECK_SUCCESS(setrlimit(RLIMIT_FSIZE, &limit));
+    TEST_PCHECK(pwrite(fd.get(), "48000\n", 6, 0) == 6);
+    char buf[16];
+    TEST_PCHECK(pread(fd.get(), buf, sizeof(buf), 0) == 6);
+    TEST_CHECK(memcmp(buf, "48000\n", 6) == 0);
+    TEST_PCHECK(write(fd.get(), "48002\n", 6) == 6);
+    TEST_PCHECK(write(fd.get(), "48004\n", 6) == 6);
+    _exit(0);
+  }
+  int status;
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  ASSERT_EQ(status, 0);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "48002,48004\n");
+}
+
+TEST(ProcSysNetPortRange, ReservedPortsShortRead) {
+  SKIP_IF(IsRunningWithHostinet() ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const auto reserved = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved));
+  const Cleanup restore(
+      [&] { EXPECT_NO_ERRNO(SetContents(kReserved, reserved)); });
+  ASSERT_NO_ERRNO(SetContents(kReserved, "48000-48001,48003\n"));
+  const auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kReserved, O_RDONLY));
+  char buf[32];
+  ASSERT_THAT(read(fd.get(), buf, 1), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(buf[0], '4');
+  EXPECT_THAT(pread(fd.get(), buf, sizeof(buf), 1), SyscallSucceedsWithValue(0));
+  ASSERT_NO_ERRNO(SetContents(kReserved, "\n"));
+  EXPECT_THAT(read(fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(read(fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(buf[0], '\n');
 }
 
 TEST(ProcSysNetPortRange, ReservedPortsContinuation) {
