@@ -951,21 +951,23 @@ TEST(SigactionTest, Arm64SignalFrameOmitsFaultAddressTag) {
     void* page =
         mmap(nullptr, kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(page != MAP_FAILED);
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(page);
-    ResetFaultObservation();
-    TriggerFault(reinterpret_cast<void*>(addr | (1ULL << 57)),
-                 FaultAccess::kRead);
-    TEST_CHECK(fault_signo == SIGSEGV);
-    TEST_CHECK(fault_frame_addr == addr);
-    CheckFaultEsr(kEsrECDataAbort, false, true, kEsrDFSCTranslation);
+    constexpr uintptr_t kTaskSize48 = uintptr_t{1} << 48;
+    for (uintptr_t addr : {reinterpret_cast<uintptr_t>(page), kTaskSize48}) {
+      ResetFaultObservation();
+      TriggerFault(reinterpret_cast<void*>(addr | (1ULL << 57)),
+                   FaultAccess::kRead);
+      TEST_CHECK(fault_signo == SIGSEGV);
+      TEST_CHECK(fault_frame_addr == addr);
+      CheckFaultEsr(kEsrECDataAbort, false, true, kEsrDFSCTranslation);
 
-    ResetFaultObservation();
-    if (sigsetjmp(fault_jmp, 1) == 0) {
-      TEST_PCHECK(raise(SIGUSR1) == 0);
-      TEST_CHECK(false);
+      ResetFaultObservation();
+      if (sigsetjmp(fault_jmp, 1) == 0) {
+        TEST_PCHECK(raise(SIGUSR1) == 0);
+        TEST_CHECK(false);
+      }
+      TEST_CHECK(fault_signo == SIGUSR1);
+      TEST_CHECK(fault_frame_addr == addr);
     }
-    TEST_CHECK(fault_signo == SIGUSR1);
-    TEST_CHECK(fault_frame_addr == addr);
     TEST_PCHECK(munmap(page, kPageSize) == 0);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));

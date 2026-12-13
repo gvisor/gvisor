@@ -201,9 +201,11 @@ func (c *Context64) Fork() *Context64 {
 // SetFaultInfo implements Context.SetFaultInfo.
 func (c *Context64) SetFaultInfo(fault HardwareFault) {
 	addr := hostarch.UntaggedUserAddr(hostarch.Addr(fault.Address))
-	if addr < maxAddr64 {
+	// Bit 55 determines whether the top byte is a tag, even beyond TASK_SIZE.
+	if fault.Address&(1<<55) == 0 {
 		fault.Address = uint64(addr)
-	} else {
+	}
+	if addr >= maxAddr64 {
 		// The signal frame must not reveal which privileged mappings exist.
 		fault.Syndrome = hostarch.ESRLevel0TranslationFault(fault.Syndrome)
 	}
