@@ -150,7 +150,6 @@ func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, m
 		if !filter.hasMark || hdr.Flags&(linux.NLM_F_CREATE|linux.NLM_F_EXCL) != 0 {
 			return syserr.ErrNotSupported
 		}
-		filter.hasMark = false
 	case ipctnlMsgCtGet, ipctnlMsgCtGetCtrZero:
 	default:
 		return syserr.ErrNotSupported
@@ -160,7 +159,7 @@ func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, m
 		return syserr.ErrInvalidArgument
 	}
 	e, ok := table.Lookup(tuple)
-	if !ok || !filter.matches(e) {
+	if !ok || !filter.matchesTuples(e) {
 		return syserr.ErrNoFileOrDir
 	}
 	if cmd == ipctnlMsgCtNew {
