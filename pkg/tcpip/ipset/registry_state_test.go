@@ -146,6 +146,54 @@ func TestRestoreDumpAfterSlotReuse(t *testing.T) {
 	}
 }
 
+func TestRestoredBitmapCursorSurvivesCompaction(t *testing.T) {
+	r := NewRegistry(1, nil)
+	create(t, r, "ports", "bitmap:port", FamilyUnspec, func(p *CreateParams) {
+		p.Given, p.PortTo = GivenPortFrom|GivenPortTo, 3
+	})
+	for _, port := range []uint16{0, 2, 3, 1} {
+		if got := uadt(r, "ports", AdtAdd, Element{Has: HasPort, Port: port}, 0); got != 0 {
+			t.Fatalf("add port %d: %d", port, got)
+		}
+	}
+	d, err := r.NewDump("ports", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, _, ok, err := d.Next(); err != nil || !ok {
+		t.Fatalf("start dump: ok=%t err=%v", ok, err)
+	}
+	if e, ok := d.Cursor().Peek(); !ok || e.Port != 0 {
+		t.Fatalf("first port = %d, %t; want 0", e.Port, ok)
+	}
+	d.Cursor().Advance()
+	var image bytes.Buffer
+	if _, err := state.Save(t.Context(), &image, &d); err != nil {
+		t.Fatal(err)
+	}
+	var restored *Dump
+	if _, err := state.Load(t.Context(), &image, &restored); err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	for _, op := range []Adt{AdtDel, AdtAdd} {
+		if got := uadt(restored.reg, "ports", op, Element{Has: HasPort, Port: 2}, 0); got != 0 {
+			t.Fatalf("operation %d on port 2: %d", op, got)
+		}
+	}
+	c := restored.Cursor()
+	for _, want := range []uint16{1, 3} {
+		if e, ok := c.Peek(); !ok || e.Port != want {
+			t.Fatalf("resumed port = %d, %t; want %d", e.Port, ok, want)
+		}
+		c.Advance()
+	}
+	if e, ok := c.Peek(); ok {
+		t.Fatalf("unexpected port %d after dump", e.Port)
+	}
+}
+
 func TestNamedDumpRejectsReusedSlot(t *testing.T) {
 	reg := NewRegistry(1, nil)
 	create(t, reg, "original", "hash:ip", FamilyIPv4, nil)

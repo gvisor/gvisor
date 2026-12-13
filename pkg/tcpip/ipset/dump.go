@@ -31,7 +31,8 @@ type Cursor struct {
 	members []*member
 	end     uint64
 	next    uint64
-	slot    int
+	// slot is a store index for hashes, a port for bitmaps, or a list index.
+	slot int
 }
 
 // newCursor starts a listing of the elements of the set.
@@ -39,9 +40,13 @@ func (s *Set) newCursor() *Cursor {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	c := &Cursor{set: s}
-	if s.spec.kind == kindListSet {
+	switch s.spec.kind {
+	case kindListSet:
 		c.members = slices.Clone(s.list)
-	} else {
+	case kindBitmapPort:
+		c.slot = int(s.portFrom)
+		c.end = s.store.sequence
+	case kindHash:
 		c.end = s.store.sequence
 		c.slot = s.store.first
 		c.attach()
@@ -61,7 +66,9 @@ func (c *Cursor) attach() {
 }
 
 func (c *Cursor) afterLoad(context.Context) {
-	c.attach()
+	if c.set.spec.kind == kindHash {
+		c.attach()
+	}
 }
 
 // Peek returns the element at the position of the Cursor. It reports false at
@@ -76,7 +83,8 @@ func (c *Cursor) Peek() (Element, bool) {
 			if c.slot < 0 {
 				return Element{}, false
 			}
-			if s.spec.kind == kindListSet {
+			switch s.spec.kind {
+			case kindListSet:
 				if c.slot >= len(c.members) {
 					return Element{}, false
 				}
@@ -87,6 +95,22 @@ func (c *Cursor) Peek() (Element, bool) {
 				}
 				c.next = uint64(c.slot + 1)
 				return s.listElement(m, now), true
+			case kindBitmapPort:
+				if c.slot > int(s.portTo) || len(s.store.entries) == 0 {
+					return Element{}, false
+				}
+				i, ok := s.store.index[hashKey{port: uint16(c.slot)}]
+				if !ok {
+					c.slot++
+					continue
+				}
+				e := &s.store.entries[i]
+				if e.sequence > c.end || s.expired(&e.extensionData, now) {
+					c.slot++
+					continue
+				}
+				c.next = uint64(c.slot + 1)
+				return s.bitmapElement(e, now), true
 			}
 			e := &s.store.entries[c.slot]
 			if e.sequence > c.end {
@@ -98,9 +122,6 @@ func (c *Cursor) Peek() (Element, bool) {
 				continue
 			}
 			c.next = e.sequence
-			if s.spec.kind == kindBitmapPort {
-				return s.bitmapElement(e, now), true
-			}
 			return s.hashElement(e, now), true
 		}
 		s.mu.Unlock()
@@ -113,7 +134,7 @@ func (c *Cursor) Advance() {
 	s := c.set
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.spec.kind == kindListSet {
+	if s.spec.kind != kindHash {
 		c.slot = int(c.next)
 	} else if c.slot >= 0 && s.store.entries[c.slot].sequence == c.next {
 		c.slot = s.store.entries[c.slot].next

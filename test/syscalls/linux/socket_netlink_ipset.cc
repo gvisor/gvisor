@@ -27,7 +27,6 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
-#include <set>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -142,8 +141,9 @@ TEST(IPSetNetlinkTest, ListLargeBitmapWithoutLosingPorts) {
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
 
   constexpr char kName[] = "dump_bitmap_ports";
-  constexpr uint16_t kFirst = 1000;
-  constexpr uint16_t kLast = 1511;
+  constexpr uint16_t kFirst = 65024;
+  constexpr uint16_t kMiddle = 65280;
+  constexpr uint16_t kLast = 65535;
   uint32_t seq = 1;
   NlNestedAttr attrs;
   attrs.U8Attr(IPSET_ATTR_PROTOCOL, IPSET_PROTOCOL)
@@ -163,16 +163,23 @@ TEST(IPSetNetlinkTest, ListLargeBitmapWithoutLosingPorts) {
   ASSERT_NO_ERRNO(
       NetlinkRequestAckOrError(fd, seq, create.data(), create.size()));
 
-  ++seq;
-  auto add =
-      IPSetRequest(IPSET_CMD_ADD, seq, NLM_F_ACK,
-                   NlNestedAttr(attrs).RawAttr(IPSET_ATTR_DATA | NLA_F_NESTED,
-                                               range.data(), range.size()));
-  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, seq, add.data(), add.size()));
+  for (uint16_t first : {kMiddle, kFirst}) {
+    const auto ports =
+        NlNestedAttr()
+            .U16Attr(IPSET_ATTR_PORT | NLA_F_NET_BYTEORDER, first)
+            .U16Attr(IPSET_ATTR_PORT_TO | NLA_F_NET_BYTEORDER,
+                     first == kMiddle ? kLast : kMiddle - 1)
+            .Build();
+    auto add = IPSetRequest(
+        IPSET_CMD_ADD, ++seq, NLM_F_ACK | NLM_F_EXCL,
+        NlNestedAttr(attrs).RawAttr(IPSET_ATTR_DATA | NLA_F_NESTED,
+                                    ports.data(), ports.size()));
+    ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, seq, add.data(), add.size()));
+  }
 
   ++seq;
   auto list = IPSetRequest(IPSET_CMD_LIST, seq, NLM_F_DUMP, attrs);
-  std::set<uint16_t> ports;
+  uint32_t next_port = kFirst;
   bool done = false;
   int messages = 0;
   ASSERT_NO_ERRNO(NetlinkRequestResponse(
@@ -204,17 +211,15 @@ TEST(IPSetNetlinkTest, ListLargeBitmapWithoutLosingPorts) {
             ASSERT_EQ(NFA_PAYLOAD(a), sizeof(uint16_t));
             uint16_t port;
             std::memcpy(&port, NFA_DATA(a), sizeof(port));
-            EXPECT_TRUE(ports.insert(ntohs(port)).second) << ntohs(port);
+            EXPECT_EQ(ntohs(port), next_port);
+            ++next_port;
           }
         }
       },
       false));
   EXPECT_TRUE(done);
   EXPECT_GT(messages, 1);
-  EXPECT_EQ(ports.size(), kLast - kFirst + 1);
-  for (uint16_t port = kFirst; port <= kLast; ++port) {
-    EXPECT_EQ(ports.count(port), 1) << port;
-  }
+  EXPECT_EQ(next_port, kLast + 1u);
 
   ++seq;
   auto destroy = IPSetRequest(IPSET_CMD_DESTROY, seq, NLM_F_ACK, attrs);
