@@ -80,7 +80,7 @@ func Readv(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		return 0, nil, err
 	}
 
-	n, err := read(t, file, dst, vfs.ReadOptions{})
+	n, err := read(t, file, dst, vfs.ReadOptions{Vectored: true})
 	t.IOUsage().AccountReadSyscall(n)
 	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "readv", file)
 }
@@ -187,7 +187,7 @@ func Preadv(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		return 0, nil, err
 	}
 
-	n, err := pread(t, file, dst, offset, vfs.ReadOptions{})
+	n, err := pread(t, file, dst, offset, vfs.ReadOptions{Vectored: true})
 	t.IOUsage().AccountReadSyscall(n)
 	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "preadv", file)
 }
@@ -223,9 +223,7 @@ func Preadv2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 		return 0, nil, err
 	}
 
-	opts := vfs.ReadOptions{
-		Flags: uint32(flags),
-	}
+	opts := vfs.ReadOptions{Flags: uint32(flags), Vectored: true}
 	var n int64
 	if offset == -1 {
 		n, err = read(t, file, dst, opts)
@@ -324,7 +322,7 @@ func Writev(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		return 0, nil, err
 	}
 
-	n, err := write(t, file, src, vfs.WriteOptions{})
+	n, err := write(t, file, src, vfs.WriteOptions{Vectored: true})
 	t.IOUsage().AccountWriteSyscall(n)
 	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "writev", file)
 }
@@ -430,7 +428,7 @@ func Pwritev(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 		return 0, nil, err
 	}
 
-	n, err := pwrite(t, file, src, offset, vfs.WriteOptions{})
+	n, err := pwrite(t, file, src, offset, vfs.WriteOptions{Vectored: true})
 	t.IOUsage().AccountReadSyscall(n)
 	return uintptr(n), nil, HandleIOError(t, n != 0, err, linuxerr.ERESTARTSYS, "pwritev", file)
 }
@@ -466,9 +464,7 @@ func Pwritev2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 		return 0, nil, err
 	}
 
-	opts := vfs.WriteOptions{
-		Flags: uint32(flags),
-	}
+	opts := vfs.WriteOptions{Flags: uint32(flags), Vectored: true}
 	var n int64
 	if offset == -1 {
 		n, err = write(t, file, src, opts)

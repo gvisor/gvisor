@@ -657,6 +657,9 @@ func (fd *shmLimitFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs
 func checkShmLimitIO(flags uint32, offset, count int64) error {
 	const appendFlags = linux.RWF_APPEND | linux.RWF_NOAPPEND
 	const unsupported = linux.RWF_NOWAIT | linux.RWF_ATOMIC
+	if offset < 0 || count > math.MaxInt64-offset {
+		return linuxerr.EINVAL
+	}
 	if flags&^(linux.RWF_VALID|appendFlags|unsupported) != 0 {
 		return linuxerr.EOPNOTSUPP
 	}
@@ -666,15 +669,16 @@ func checkShmLimitIO(flags uint32, offset, count int64) error {
 	if flags&unsupported != 0 {
 		return linuxerr.EOPNOTSUPP
 	}
-	if offset < 0 || count > math.MaxInt64-offset {
-		return linuxerr.EINVAL
-	}
 	return nil
 }
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
 func (fd *shmLimitFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, opts vfs.ReadOptions) (int64, error) {
-	if err := checkShmLimitIO(opts.Flags, offset, dst.NumBytes()); err != nil {
+	count := dst.NumBytes()
+	if count == 0 && opts.Vectored {
+		return 0, nil
+	}
+	if err := checkShmLimitIO(opts.Flags, offset, count); err != nil {
 		return 0, err
 	}
 	limit, _, err := fd.file.limit()
@@ -706,7 +710,11 @@ func (fd *shmLimitFD) Write(ctx context.Context, src usermem.IOSequence, opts vf
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
 func (fd *shmLimitFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
-	if err := checkShmLimitIO(opts.Flags, offset, src.NumBytes()); err != nil {
+	count := src.NumBytes()
+	if count == 0 && opts.Vectored {
+		return 0, nil
+	}
+	if err := checkShmLimitIO(opts.Flags, offset, count); err != nil {
 		return 0, err
 	}
 	if err := fd.file.CheckPermissions(ctx, auth.CredentialsFromContext(ctx), vfs.MayWrite); err != nil {
@@ -719,7 +727,6 @@ func (fd *shmLimitFD) PWrite(ctx context.Context, src usermem.IOSequence, offset
 	if err != nil {
 		return 0, err
 	}
-	count := src.NumBytes()
 	if count == 0 {
 		return 0, nil
 	}

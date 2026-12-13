@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/capability.h>
 #include <sched.h>
 #include <stdio.h>
@@ -21,12 +22,14 @@
 #include <sys/shm.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <csignal>
 #include <cstdint>
 #include <ctime>
+#include <limits>
 #include <string>
 
 #include "gmock/gmock.h"
@@ -34,6 +37,7 @@
 #include "absl/flags/flag.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -298,6 +302,55 @@ TEST(ShmTest, NamespaceLimits) {
     EXPECT_TRUE(Shmget(IPC_PRIVATE, 1, 0600).ok());
   }).Join();
   EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kMax)), original);
+}
+
+TEST(ShmTest, LimitVectoredIO) {
+  SKIP_IF(syscall(SYS_preadv2, -1, nullptr, 0, 0, 0, 0) < 0 && errno == ENOSYS);
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/sys/kernel/shmall", O_RDONLY));
+  char byte;
+  struct iovec iov = {&byte, 1};
+  constexpr off_t kEnd = std::numeric_limits<off_t>::max();
+  EXPECT_THAT(syscall(SYS_preadv2, fd.get(), &iov, 1, 0, 0, RWF_NOWAIT),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(syscall(SYS_preadv2, fd.get(), &iov, 1, kEnd, 0, RWF_NOWAIT),
+              SyscallFailsWithErrno(EINVAL));
+  iov.iov_len = 0;
+  EXPECT_THAT(syscall(SYS_preadv2, fd.get(), &iov, 1, kEnd, 0, RWF_NOWAIT),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(writev(fd.get(), &iov, 1), SyscallFailsWithErrno(EBADF));
+}
+
+TEST(ShmTest, RetiredLimitVectoredIO) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  FileDescriptor fd;
+  ScopedThread([&] {
+    ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    fd = ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/sys/kernel/shmall", O_RDWR));
+  }).Join();
+  ASSERT_FALSE(HasFatalFailure());
+
+  char byte = '1';
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  while (pread(fd.get(), &byte, 1, 0) == 1 && absl::Now() < deadline) {
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  ASSERT_THAT(pread(fd.get(), &byte, 1, 0), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(pread(fd.get(), &byte, 0, 0), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(pwrite(fd.get(), &byte, 0, 0), SyscallFailsWithErrno(ENOENT));
+
+  struct iovec empty = {};
+  EXPECT_THAT(readv(fd.get(), &empty, 1), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(preadv(fd.get(), &empty, 1, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(writev(fd.get(), &empty, 1), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pwritev(fd.get(), &empty, 1, 0), SyscallSucceedsWithValue(0));
+  SKIP_IF(syscall(SYS_pwritev2, -1, nullptr, 0, 0, 0, 0) < 0 && errno == ENOSYS);
+  struct iovec iov = {&byte, 1};
+  constexpr off_t kEnd = std::numeric_limits<off_t>::max();
+  EXPECT_THAT(syscall(SYS_pwritev2, fd.get(), &iov, 1, kEnd, 0, RWF_NOWAIT),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_pwritev2, fd.get(), &empty, 1, -1L, 0, RWF_NOWAIT),
+              SyscallSucceedsWithValue(0));
 }
 
 TEST(ShmTest, IpcInfo) {

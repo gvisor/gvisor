@@ -170,6 +170,10 @@ type OpenOptions struct {
 type ReadOptions struct {
 	// Flags contains flags as specified for preadv2(2).
 	Flags uint32
+
+	// Vectored distinguishes readv, preadv and preadv2 from scalar reads,
+	// even when there is only one iovec.
+	Vectored bool
 }
 
 // RenameOptions contains options to VirtualFilesystem.RenameAt() and
@@ -305,4 +309,8 @@ type UmountOptions struct {
 type WriteOptions struct {
 	// Flags contains flags as specified for pwritev2(2).
 	Flags uint32
+
+	// Vectored distinguishes writev, pwritev and pwritev2 from scalar writes,
+	// even when there is only one iovec.
+	Vectored bool
 }
