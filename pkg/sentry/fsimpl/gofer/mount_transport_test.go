@@ -240,17 +240,26 @@ func TestGoferRestoreTransportUsesMappedServer(t *testing.T) {
 }
 
 func TestRestorePinnedDeviceWithoutLiveInodes(t *testing.T) {
-	for _, restoredMinor := range []uint32{1, 2, 3} {
-		t.Run(fmt.Sprintf("hostMinor%d", restoredMinor), func(t *testing.T) {
-			testRestorePinnedDevice(t, restoredMinor)
+	for _, tc := range []struct {
+		name         string
+		resumeMinor  uint32
+		restoreMinor uint32
+	}{
+		{"unchanged", 2, 2},
+		{"renumbered", 2, 3},
+		{"mergedWithRoot", 2, 1},
+		{"replacedBeforeSecondSave", 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRestorePinnedDevice(t, tc.resumeMinor, tc.restoreMinor)
 		})
 	}
 }
 
-func testRestorePinnedDevice(t *testing.T, restoredMinor uint32) {
+func testRestorePinnedDevice(t *testing.T, resumeMinor, restoredMinor uint32) {
 	server := mountTransportServer(0644)
 	server.targetStat.DevMinor = 2
-	ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, server.targetStat)
+	ctx, creds, source, vfsObj, root := mountTestLisafsFS(t, server.targetStat)
 	fs := root.Mount().Filesystem().Impl().(*filesystem)
 	fs.iopts.UniqueID = checkpoint.ResourceID{ContainerName: "pinned-device", Path: "/"}
 	statMinor := func() uint32 {
@@ -269,6 +278,20 @@ func testRestorePinnedDevice(t *testing.T, restoredMinor uint32) {
 	defer vfsObj.PutAnonBlockDevMinor(minor)
 	if err := fs.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
 		t.Fatal(err)
+	}
+	fs.BeforeResume(ctx)
+	st := source.getTargetStat()
+	st.DevMinor = resumeMinor
+	source.setTargetStat(st)
+	saveErr := fs.PrepareSave(ctx, vfs.PrepareSaveOptions{})
+	if resumeMinor != server.targetStat.DevMinor {
+		if saveErr == nil {
+			t.Fatal("second checkpoint accepted a path on a different device")
+		}
+		return
+	}
+	if saveErr != nil {
+		t.Fatalf("second checkpoint without another lookup: %v", saveErr)
 	}
 	peer, mapped := newMountTransportPair(t)
 	server.targetStat.DevMinor = restoredMinor

@@ -54,7 +54,7 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	// Purge cached dentries, which may not be reopenable after restore due to
 	// permission changes.
 	fs.renameMu.Lock()
-	fs.savePinnedDevPaths()
+	missing := fs.savePinnedDevPaths()
 	fs.evictAllCachedDentriesLocked(ctx, false /* keepRenameMu */)
 	fs.renameMu.Unlock()
 	fs.savedDentryRW = make(map[*dentry]savedDentryRW)
@@ -73,6 +73,7 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	// Save file data for deleted regular files which are still accessible via
 	// open application FDs.
 	for sd := fs.syncableDentries.Front(); sd != nil; sd = sd.Next() {
+		delete(missing, sd.d.inode.devMinor)
 		if sd.d.vfsd.IsDead() {
 			if err := sd.d.prepareSaveDead(ctx); err != nil {
 				fs.syncMu.Unlock()
@@ -82,6 +83,18 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	}
 	fs.syncMu.Unlock()
 
+	// With no saved inode or fresh path, the previous checkpoint's path
+	// must still identify the pinned device on this host.
+	for minor, dev := range missing {
+		got, err := fs.pinnedDevFromPath(ctx, minor)
+		if err != nil {
+			return err
+		}
+		if got != dev {
+			return fmt.Errorf("saved path %q no longer identifies pinned minor %d", fs.savedDevPaths[minor], minor)
+		}
+	}
+
 	// Flush local state to the remote filesystem.
 	if err := fs.Sync(ctx); err != nil {
 		return err
@@ -90,19 +103,38 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	return fs.root.prepareSaveRecursive(ctx, opts)
 }
 
+// savePinnedDevPaths returns the pinned secondary devices for which we
+// couldn't record a fresh path before cache eviction.
+//
 // +checklocks:fs.renameMu
-func (fs *filesystem) savePinnedDevPaths() {
+func (fs *filesystem) savePinnedDevPaths() map[uint32]uint64 {
 	if fs.opts.virtualInodeNumbers {
-		return
+		return nil
 	}
 	vfsObj := fs.vfsfs.VirtualFilesystem()
+	var missing map[uint32]uint64
+	fs.devMu.RLock()
+	for dev, minor := range fs.devMinorByHostDev {
+		if minor == fs.root.inode.devMinor || !vfsObj.BackingDevMinorPinned(minor) {
+			delete(fs.savedDevPaths, minor)
+			continue
+		}
+		if missing == nil {
+			missing = make(map[uint32]uint64)
+		}
+		missing[minor] = dev
+	}
+	fs.devMu.RUnlock()
+	if len(missing) == 0 {
+		return nil
+	}
 	fs.syncMu.Lock()
 	defer fs.syncMu.Unlock()
 	for sd := fs.syncableDentries.Front(); sd != nil; sd = sd.Next() {
 		d := sd.d
 		parent := d.parent.Load()
 		minor := d.inode.devMinor
-		if parent == nil || parent.inode.devMinor == minor || d.vfsd.IsDead() || fs.savedDevPaths[minor] != nil || !vfsObj.BackingDevMinorPinned(minor) {
+		if _, ok := missing[minor]; !ok || parent == nil || parent.inode.devMinor == minor || d.vfsd.IsDead() {
 			continue
 		}
 		var names []string
@@ -114,7 +146,9 @@ func (fs *filesystem) savePinnedDevPaths() {
 			fs.savedDevPaths = make(map[uint32][]string)
 		}
 		fs.savedDevPaths[minor] = names
+		delete(missing, minor)
 	}
+	return missing
 }
 
 // Preconditions:
@@ -253,7 +287,6 @@ func (fs *filesystem) BeforeResume(ctx context.Context) {
 	}
 	fs.savedDeletedOpenDentries = nil
 	fs.savedDentryRW = nil
-	fs.savedDevPaths = nil
 }
 
 // afterLoad is invoked by stateify.
@@ -395,7 +428,6 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	// Discard state only required during restore.
 	fs.savedDeletedOpenDentries = nil
 	fs.savedDentryRW = nil
-	fs.savedDevPaths = nil
 
 	return nil
 }

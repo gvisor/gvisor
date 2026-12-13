@@ -284,8 +284,8 @@ type filesystem struct {
 	// savedDentryRW records open read/write handles during save/restore.
 	savedDentryRW map[*dentry]savedDentryRW
 
-	// savedDevPaths records a path on each pinned secondary device before the
-	// dentry cache is purged.
+	// savedDevPaths retains paths to pinned secondary devices across checkpoints.
+	// A later save may have no dentries left on a device after cache eviction.
 	savedDevPaths map[uint32][]string
 
 	// savedDeletedOpenDentries records deleted dentries that are saved during
@@ -1458,34 +1458,41 @@ func (fs *filesystem) reconcileDevMinors(ctx context.Context, prevDevMinors map[
 			vfsObj.PutBackingDevMinor(minor)
 			continue
 		}
-		names := fs.savedDevPaths[minor]
-		if len(names) == 0 {
-			return fmt.Errorf("no saved path for pinned minor %d", minor)
-		}
-		var root *lisafs.ClientFD
-		switch it := fs.root.inode.impl.(type) {
-		case *lisafsInode:
-			root = &it.controlFD
-		case *directfsInode:
-			root = &it.controlFDLisa
-		default:
-			panic("unknown inode implementation")
-		}
-		stats, err := root.WalkStat(ctx, names)
+		dev, err := fs.pinnedDevFromPath(ctx, minor)
 		if err != nil {
-			return fmt.Errorf("restoring pinned minor %d at %q: %w", minor, names, err)
+			return err
 		}
-		if len(stats) != len(names) {
-			return fmt.Errorf("incomplete walk of %q for pinned minor %d", names, minor)
-		}
-		stat := &stats[len(stats)-1]
-		dev := unix.Mkdev(stat.DevMajor, stat.DevMinor)
 		if other, ok := fs.devMinorByHostDev[dev]; ok {
-			return fmt.Errorf("host device %d:%d restored as minor %d conflicts with pinned minor %d", stat.DevMajor, stat.DevMinor, other, minor)
+			return fmt.Errorf("host device %d:%d restored as minor %d conflicts with pinned minor %d", unix.Major(dev), unix.Minor(dev), other, minor)
 		}
 		fs.devMinorByHostDev[dev] = minor
 	}
 	return nil
+}
+
+func (fs *filesystem) pinnedDevFromPath(ctx context.Context, minor uint32) (uint64, error) {
+	names := fs.savedDevPaths[minor]
+	if len(names) == 0 {
+		return 0, fmt.Errorf("no saved path for pinned minor %d", minor)
+	}
+	var root *lisafs.ClientFD
+	switch it := fs.root.inode.impl.(type) {
+	case *lisafsInode:
+		root = &it.controlFD
+	case *directfsInode:
+		root = &it.controlFDLisa
+	default:
+		panic("unknown inode implementation")
+	}
+	stats, err := root.WalkStat(ctx, names)
+	if err != nil {
+		return 0, fmt.Errorf("walking pinned minor %d at %q: %w", minor, names, err)
+	}
+	if len(stats) != len(names) {
+		return 0, fmt.Errorf("incomplete walk of %q for pinned minor %d", names, minor)
+	}
+	stat := &stats[len(stats)-1]
+	return unix.Mkdev(stat.DevMajor, stat.DevMinor), nil
 }
 
 // restoreInoKey records the host identity of a restored inode, and updates
