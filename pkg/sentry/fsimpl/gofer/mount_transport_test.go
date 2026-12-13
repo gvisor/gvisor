@@ -239,24 +239,30 @@ func TestGoferRestoreTransportUsesMappedServer(t *testing.T) {
 	requireMountTransportReleased(t, raw, identity)
 }
 
+type pinnedDeviceTestCase struct {
+	name              string
+	resumeMinor       uint32
+	restoreMinor      uint32
+	lookupAfterResume bool
+}
+
 func TestRestorePinnedDeviceWithoutLiveInodes(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		resumeMinor  uint32
-		restoreMinor uint32
-	}{
-		{"unchanged", 2, 2},
-		{"renumbered", 2, 3},
-		{"mergedWithRoot", 2, 1},
-		{"replacedBeforeSecondSave", 3, 3},
+	for _, tc := range []pinnedDeviceTestCase{
+		{name: "unchanged", resumeMinor: 2, restoreMinor: 2},
+		{name: "renumbered", resumeMinor: 2, restoreMinor: 3},
+		{name: "mergedWithRoot", resumeMinor: 2, restoreMinor: 1},
+		{name: "replacedBeforeSecondSave", resumeMinor: 3, restoreMinor: 3},
+		{name: "lookupThenUnchanged", resumeMinor: 2, restoreMinor: 2, lookupAfterResume: true},
+		{name: "lookupThenMergedWithRoot", resumeMinor: 1, restoreMinor: 1, lookupAfterResume: true},
+		{name: "lookupThenReplaced", resumeMinor: 3, restoreMinor: 3, lookupAfterResume: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			testRestorePinnedDevice(t, tc.resumeMinor, tc.restoreMinor)
+			testRestorePinnedDevice(t, tc)
 		})
 	}
 }
 
-func testRestorePinnedDevice(t *testing.T, resumeMinor, restoredMinor uint32) {
+func testRestorePinnedDevice(t *testing.T, tc pinnedDeviceTestCase) {
 	server := mountTransportServer(0644)
 	server.targetStat.DevMinor = 2
 	ctx, creds, source, vfsObj, root := mountTestLisafsFS(t, server.targetStat)
@@ -280,27 +286,32 @@ func testRestorePinnedDevice(t *testing.T, resumeMinor, restoredMinor uint32) {
 		t.Fatal(err)
 	}
 	fs.BeforeResume(ctx)
+	if tc.lookupAfterResume {
+		if got := statMinor(); got != minor {
+			t.Fatalf("lookup after resume returned minor %d, want %d", got, minor)
+		}
+	}
 	st := source.getTargetStat()
-	st.DevMinor = resumeMinor
+	st.DevMinor = tc.resumeMinor
 	source.setTargetStat(st)
 	saveErr := fs.PrepareSave(ctx, vfs.PrepareSaveOptions{})
-	if resumeMinor != server.targetStat.DevMinor {
+	if tc.resumeMinor != server.targetStat.DevMinor {
 		if saveErr == nil {
 			t.Fatal("second checkpoint accepted a path on a different device")
 		}
 		return
 	}
 	if saveErr != nil {
-		t.Fatalf("second checkpoint without another lookup: %v", saveErr)
+		t.Fatalf("second checkpoint: %v", saveErr)
 	}
 	peer, mapped := newMountTransportPair(t)
-	server.targetStat.DevMinor = restoredMinor
+	server.targetStat.DevMinor = tc.restoreMinor
 	serverDone := startMountTransportPeer(t, peer, server)
 	fs.client.Close()
 	fs.client = nil
 	restoreCtx := context.WithValue(ctx, vfs.CtxRestoreFilesystemFDMap, map[checkpoint.ResourceID]int{fs.iopts.UniqueID: mapped.Release()})
 	err := fs.CompleteRestore(restoreCtx, vfs.CompleteRestoreOptions{})
-	if restoredMinor == server.rootStat.DevMinor {
+	if tc.restoreMinor == server.rootStat.DevMinor {
 		if err == nil {
 			t.Fatal("restore merged the pinned device with the root device")
 		}
