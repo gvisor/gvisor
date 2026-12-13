@@ -783,6 +783,45 @@ func TestPrimeClockParkDuringCorrection(t *testing.T) {
 	}
 }
 
+func TestShortParkRecalibratesPrimedClocks(t *testing.T) {
+	const freq = 3_000_000_000
+	const bootFreq = freq - freq/500
+	for _, tc := range []struct {
+		name      string
+		knownFreq uint64
+	}{
+		{name: "measured"},
+		{name: "known", knownFreq: bootFreq},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakePrimedRefClocks{}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, true), tc.knownFreq)
+			fake.advance(15*stdtime.Millisecond, bootFreq)
+			seed := p.Update(true)
+			if !seed.MonotonicOk || seed.MonotonicRawOk != (tc.knownFreq != 0) {
+				t.Fatalf("unexpected boot seed: %+v", seed)
+			}
+			p.Park()
+			fake.advance(20*stdtime.Millisecond, freq)
+			res := p.Update(true)
+			if !res.MonotonicOk || res.Monotonic.BaseRef != fake.monoNS || res.Monotonic.Frequency != freq {
+				t.Errorf("monotonic after short park = %+v, want %d ns at %d Hz", res, fake.monoNS, freq)
+			}
+			if res.MonotonicRawOk != seed.MonotonicRawOk || res.MonotonicRawOk && res.MonotonicRaw.Frequency != freq {
+				t.Errorf("raw after short park = %+v, want ready=%v at %d Hz", res, seed.MonotonicRawOk, freq)
+			}
+			if snap, ok := p.TSCSnapshot(); ok {
+				t.Errorf("short park produced a snapshot: %+v", snap)
+			}
+			fake.advance(ApproxUpdateInterval-20*stdtime.Millisecond, freq)
+			p.Update(false)
+			if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
+				t.Errorf("snapshot at first full interval = (%+v, %v), want %d Hz", snap, ok, freq)
+			}
+		})
+	}
+}
+
 func TestParkEndsBootCorrection(t *testing.T) {
 	const freq = 3_000_000_000
 	for _, tc := range []struct {

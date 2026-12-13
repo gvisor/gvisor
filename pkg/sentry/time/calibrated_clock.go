@@ -50,11 +50,12 @@ type CalibratedClock struct {
 	// +checklocks:mu
 	ready bool
 
-	// An ordinary first sample, unlike a boot retry, can seed a short
-	// restore interval before the first full calibration.
+	// A short interval can seed provisional parameters from an ordinary
+	// first sample or a sample retained from a ready clock at Park.
+	// An unvalidated boot retry is not a suitable anchor.
 	//
 	// +checklocks:mu
-	ordinaryAnchor bool
+	allowShortCalibration bool
 
 	// params are the current timekeeping parameters.
 	//
@@ -121,7 +122,7 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 	c.Warningf(str+" Resetting clock.", v...)
 	c.retireParams()
 	c.ref.Reset()
-	c.ordinaryAnchor = false
+	c.allowShortCalibration = false
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
 }
 
@@ -210,7 +211,7 @@ func (c *CalibratedClock) Update(parked bool) (Parameters, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.ref.samples) == 0 {
-		c.ordinaryAnchor = true
+		c.allowShortCalibration = true
 	}
 	c.updateLocked(parked)
 	return c.params, c.ready
@@ -253,7 +254,7 @@ func (c *CalibratedClock) calibrate(parked bool) (canSeed bool) {
 	if elapsed < ReferenceNS(ApproxUpdateInterval) {
 		c.ref.samples = c.ref.samples[:len(c.ref.samples)-1]
 		if !c.ready {
-			if c.ordinaryAnchor && elapsed > 0 {
+			if c.allowShortCalibration && elapsed > 0 {
 				c.seedFromPair(oldest, newest, uint64(elapsed))
 			}
 			return !c.ready
@@ -443,6 +444,7 @@ func (c *CalibratedClocks) Park() {
 	for _, clock := range [...]*CalibratedClock{c.monotonic, c.monotonicRaw} {
 		if clock != nil {
 			clock.mu.Lock()
+			clock.allowShortCalibration = clock.allowShortCalibration || clock.ready
 			clock.retireParams()
 			clock.mu.Unlock()
 		}
