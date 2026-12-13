@@ -158,16 +158,21 @@ func (t *TCB) answersIgnoredSYN(tcp header.TCP) bool {
 		seqnum.Value(tcp.AckNumber()) == t.ignoredSyn.iss.Add(1)
 }
 
-// updateReset records a segment seen by a connection in the ResultReset state.
-// Like Linux, the connection stays in CLOSE: the segment neither revives it nor
-// changes the recorded close. Only an original-direction SYN can start a new
-// handshake, and its sequence number need not be in the old window.
+// updateReset records a segment without leaving CLOSE. The old window may
+// be stale after tuple reuse, so it does not apply to a RST or to a SYN
+// that starts a new handshake in the original direction.
 func (t *TCB) updateReset(tcp header.TCP, dataLen int, replyDir bool) {
-	bareSYN := tcp.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn
-	if bareSYN && replyDir {
-		return
-	}
-	if !bareSYN {
+	flags := tcp.Flags()
+	switch {
+	case flags&header.TCPFlagRst != 0:
+		if flags&(header.TCPFlagSyn|header.TCPFlagFin|header.TCPFlagUrg) != 0 {
+			return
+		}
+	case flags&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn:
+		if replyDir {
+			return
+		}
+	default:
 		sender := &t.original
 		if replyDir {
 			sender = &t.reply
