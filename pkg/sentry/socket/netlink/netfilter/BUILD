@@ -18,7 +18,6 @@ go_library(
         "//pkg/atomicbitops",
         "//pkg/bits",
         "//pkg/context",
-        "//pkg/ipset",
         "//pkg/log",
         "//pkg/marshal/primitive",
         "//pkg/sentry/inet",
@@ -27,6 +26,7 @@ go_library(
         "//pkg/sentry/socket/netlink/nlmsg",
         "//pkg/sentry/socket/netstack",
         "//pkg/syserr",
+        "//pkg/tcpip/ipset",
         "//pkg/tcpip/nftables",
         "//pkg/tcpip/stack",
     ],
@@ -40,10 +40,10 @@ go_test(
     deps = [
         "//pkg/abi/linux",
         "//pkg/context",
-        "//pkg/ipset",
         "//pkg/marshal/primitive",
         "//pkg/sentry/socket/netlink",
         "//pkg/sentry/socket/netlink/nlmsg",
         "//pkg/syserr",
+        "//pkg/tcpip/ipset",
     ],
 )
