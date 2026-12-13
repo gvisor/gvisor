@@ -81,10 +81,11 @@ func (mm *MemoryManager) realUsageAS() uint64 {
 
 type guestPageTablePlatform struct {
 	platform.Platform
+	mapUnit uint64
 }
 
-func (guestPageTablePlatform) MapUnit() uint64 {
-	return uint64(hostarch.HugePageSize)
+func (p guestPageTablePlatform) MapUnit() uint64 {
+	return p.mapUnit
 }
 
 type faultRangeRecorder struct {
@@ -101,7 +102,7 @@ func TestGuestPrivateFaultMappingRange(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
 	defer mm.DecUsers(ctx)
-	mm.p = guestPageTablePlatform{mm.p}
+	mm.p = guestPageTablePlatform{mm.p, uint64(hostarch.HugePageSize)}
 	as := &faultRangeRecorder{AddressSpace: mm.as}
 	mm.as = as
 
@@ -138,7 +139,7 @@ func TestGuestSharedPartialFaultMapsOnePage(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
 	defer mm.DecUsers(ctx)
-	mm.p = guestPageTablePlatform{mm.p}
+	mm.p = guestPageTablePlatform{mm.p, uint64(hostarch.HugePageSize)}
 	as := &faultRangeRecorder{AddressSpace: mm.as}
 	mm.as = as
 
@@ -173,11 +174,13 @@ func TestGuestSharedPartialFaultMapsOnePage(t *testing.T) {
 // page boundaries of its file.
 type chunkedFile struct {
 	*pgalloc.MemoryFile
-	base uint64
+	base     uint64
+	maxProbe uint64
 }
 
 // MapInternal implements memmap.File.MapInternal.
 func (f *chunkedFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+	f.maxProbe = max(f.maxProbe, fr.Length())
 	var blocks []safemem.Block
 	for fr.Length() != 0 {
 		chunk := fr
@@ -207,24 +210,25 @@ func (m *chunkedMappable) Translate(ctx context.Context, required, optional memm
 	return ts, err
 }
 
-// A fault batches its huge page only if one internal mapping backs all of the
-// huge page, since no huge leaf can map a huge page split between internal
-// mappings.
+// A fault can batch at most one platform map unit, and only when a
+// single internal mapping backs the batch.
 func TestGuestFaultBatchesOnlyHugePagesOfOneInternalMapping(t *testing.T) {
 	huge := uint64(hostarch.HugePageSize)
 	for _, tc := range []struct {
-		name   string
-		offset uint64
-		mapped uint64
+		name    string
+		offset  uint64
+		mapUnit uint64
+		mapped  uint64
 	}{
-		{"one internal mapping", 0, huge},
-		{"split between internal mappings", pageSize, pageSize},
+		{"one internal mapping", 0, huge, huge},
+		{"split between internal mappings", pageSize, huge, pageSize},
+		{"map unit smaller than a huge page", 0, huge / 32, huge / 32},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := contexttest.Context(t)
 			mm := testMemoryManager(ctx, t)
 			defer mm.DecUsers(ctx)
-			mm.p = guestPageTablePlatform{mm.p}
+			mm.p = guestPageTablePlatform{mm.p, tc.mapUnit}
 			as := &faultRangeRecorder{AddressSpace: mm.as}
 			mm.as = as
 
@@ -253,6 +257,9 @@ func TestGuestFaultBatchesOnlyHugePagesOfOneInternalMapping(t *testing.T) {
 			}
 			if err := mm.HandleUserFault(ctx, addr, hostarch.Write, 0); err != nil {
 				t.Fatalf("HandleUserFault(%#x): %v", addr, err)
+			}
+			if got := mappable.file.maxProbe; got > tc.mapUnit {
+				t.Errorf("MapInternal requested %d bytes, exceeding map unit %d", got, tc.mapUnit)
 			}
 			if want := addr.MustToRange(tc.mapped); as.mapped != want {
 				t.Errorf("fault at %#x mapped %v, want %v", addr, as.mapped, want)

@@ -99,18 +99,20 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		// since an underlying device file may be sensitive to the mapped
 		// range.
 		mapAR = ar
-	} else if mm.p.MapUnit() != 0 {
-		// Guest page tables install translations eagerly, so a batch makes
-		// untouched pages present, and they stay present across mprotect.
-		// Batch a fault over its huge page only where a huge leaf could map
-		// it: the pma must cover the huge page, and one block of its
-		// internal mapping must back it, since the platform maps each block
-		// separately. Whether that block is aligned for a huge leaf depends
-		// on the host's huge page support, so don't require it: base pages
-		// are the only batching a host without huge pages has.
-		mapAR = ar
-		if batch := hugepageAligned(ar); pseg.Range().IsSupersetOf(batch) && pseg.hasOneInternalMapping(batch) {
-			mapAR = batch
+	} else if mapUnit := mm.p.MapUnit(); mapUnit != 0 {
+		// Guest page tables retain eager translations across mprotect. Only
+		// batch faults if the pma covers the huge page and the batch fits
+		// in one internal mapping. Don't require host huge page alignment:
+		// hosts without huge pages can only batch base pages.
+		//
+		// Limit the batch before MapInternal, which can wait for the entire
+		// range to load during background restore. On arm64 with 64 KiB
+		// pages, a 512 MiB huge page spans 32 KVM map units.
+		setMapUnit(mapUnit)
+		huge := hugepageAligned(ar)
+		mapAR = mapAR.Intersect(huge)
+		if uint64(mapAR.Length()) > mapUnit || !pseg.Range().IsSupersetOf(huge) || !pseg.hasOneInternalMapping(mapAR) {
+			mapAR = ar
 		}
 	} else if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok && mf.IsAsyncLoading() {
 		setMapUnit(asyncLoadMapUnit)
