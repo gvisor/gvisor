@@ -199,20 +199,49 @@ func (p *protocol) NewEndpoint(nic stack.NetworkInterface, dispatcher stack.Tran
 	return e
 }
 
-func (p *protocol) findEndpointWithAddress(addr netip.Addr) *endpoint {
+type localAddressMatch struct {
+	owner       *endpoint
+	broadcast   bool
+	localSource bool
+}
+
+// matchLocalAddresses checks both packet addresses in one traversal. An
+// unnumbered NIC has only the implicit limited broadcast address.
+func (p *protocol) matchLocalAddresses(dst, src netip.Addr) localAddressMatch {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
+	var match localAddressMatch
 	for _, e := range p.eps {
 		if !e.Enabled() {
 			continue
 		}
-		if addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil && addressEndpoint.GetKind() == stack.Permanent {
-			return e
+		e.mu.RLock()
+		e.addressableEndpointState.ForEachEndpoint(func(a stack.AddressEndpoint) bool {
+			prefix := a.AddressWithPrefix()
+			if prefix.Addr() == header.IPv4Broadcast && dst != header.IPv4Broadcast {
+				return true
+			}
+			if a.GetKind() != stack.Permanent {
+				return true
+			}
+			loopback := e.nic.IsLoopback()
+			broadcast := header.IsIPv4SubnetBroadcast(prefix, dst)
+			if broadcast || prefix.Addr() == dst || loopback && prefix.Contains(dst) {
+				match.owner = e
+				match.broadcast = match.broadcast || broadcast
+			}
+			if src.IsValid() && (prefix.Addr() == src || loopback && prefix.Contains(src) || header.IsIPv4SubnetBroadcast(prefix, src)) {
+				match.localSource = true
+			}
+			return true
+		})
+		e.mu.RUnlock()
+		if match.owner != nil && !src.IsValid() {
+			break
 		}
 	}
-
-	return nil
+	return match
 }
 
 func (p *protocol) getEndpointForNIC(id tcpip.NICID) (*endpoint, bool) {
@@ -619,7 +648,7 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer) tcpip.Er
 	// removing this check short circuits broadcasts before they are sent out to
 	// other hosts.
 	if newDstAddr := netHeader.DestinationAddress(); dstAddr != newDstAddr {
-		if ep := e.protocol.findEndpointWithAddress(newDstAddr); ep != nil {
+		if ep := e.protocol.matchLocalAddresses(newDstAddr, netip.Addr{}).owner; ep != nil {
 			// Since we rewrote the packet but it is being routed back to us, we
 			// can safely assume the checksum is valid.
 			ep.handleLocalPacket(pkt, true /* canSkipRXChecksum */)
@@ -1296,16 +1325,16 @@ func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer,
 		subnet := addressEndpoint.AddressWithPrefix().Masked()
 		pkt.NetworkPacketInfo.LocalAddressBroadcast = header.IsIPv4SubnetBroadcast(subnet, dstAddr) || dstAddr == header.IPv4Broadcast
 		e.deliverPacketLocally(h, pkt, inNICName)
-	} else if owner := e.protocol.findEndpointWithAddress(dstAddr); owner != nil && !header.IsV4LoopbackAddress(dstAddr) {
-		if pkt.InputNICID != 0 && e.protocol.stack.HandleLocal() && e.protocol.findEndpointWithAddress(srcAddr) != nil {
+	} else if match := e.protocol.matchLocalAddresses(dstAddr, srcAddr); match.owner != nil && !header.IsV4LoopbackAddress(dstAddr) {
+		if pkt.InputNICID != 0 && e.protocol.stack.HandleLocal() && match.localSource {
 			stats.ip.InvalidSourceAddressesReceived.Increment()
 			return
 		}
-		if src := owner.AcquireAssignedAddress(srcAddr, false, stack.NeverPrimaryEndpoint, true); src != nil && header.IsIPv4SubnetBroadcast(src.Subnet(), srcAddr) {
+		if src := match.owner.AcquireAssignedAddress(srcAddr, false, stack.NeverPrimaryEndpoint, true); src != nil && header.IsIPv4SubnetBroadcast(src.Subnet(), srcAddr) {
 			stats.ip.InvalidSourceAddressesReceived.Increment()
 			return
 		}
-		pkt.NetworkPacketInfo.LocalAddressBroadcast = e.protocol.isSubnetLocalBroadcastAddress(dstAddr)
+		pkt.NetworkPacketInfo.LocalAddressBroadcast = match.broadcast
 		e.deliverPacketLocally(h, pkt, inNICName)
 	} else if e.Forwarding() {
 		e.handleForwardingError(e.forwardUnicastPacket(pkt))
