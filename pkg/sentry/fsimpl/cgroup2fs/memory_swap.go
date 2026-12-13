@@ -214,6 +214,9 @@ func parseSwapLimit(text string) (int64, error) {
 }
 
 func (s *memorySwapLimit) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, _ int64) (int64, error) {
+	if src.NumBytes() == 0 {
+		return 0, nil
+	}
 	if src.NumBytes() > int64(hostarch.PageSize) {
 		return 0, linuxerr.EINVAL
 	}

@@ -3258,6 +3258,10 @@ TEST_F(Cgroup2Test, MemorySwapControls) {
     EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("max\n"));
     ASSERT_NO_ERRNO(c().WriteControlFile(name, "1M"));
     EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("1048576\n"));
+    FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(c().Relpath(name), O_WRONLY));
+    ASSERT_THAT(write(fd.get(), "", 0), SyscallSucceedsWithValue(0));
+    EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("1048576\n"));
     EXPECT_THAT(c().WriteControlFile(name, "-1"), PosixErrorIs(EINVAL));
     EXPECT_THAT(c().ReadControlFile(name), IsPosixErrorOkAndHolds("1048576\n"));
     ASSERT_NO_ERRNO(c().WriteControlFile(name, "max"));
