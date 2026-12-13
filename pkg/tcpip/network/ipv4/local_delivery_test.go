@@ -339,8 +339,8 @@ func TestCrossNICDeliveryRejectsLocalSource(t *testing.T) {
 	}
 }
 
-// TestPacketForAddressOfDisabledNICIsNotLocal checks that an address of a NIC
-// that is down is not local, as Linux removes its local route.
+// Cross-interface delivery requires a live configured owner, even when a
+// local connection holds a temporary copy of the address on loopback.
 func TestPacketForAddressOfDisabledNICIsNotLocal(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

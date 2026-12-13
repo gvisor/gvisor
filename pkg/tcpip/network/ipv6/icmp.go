@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/network/internal/ip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -882,7 +883,8 @@ func (e *endpoint) sendICMPEchoReply(replyPayload buffer.Buffer, replyHeader []b
 		localAddr = netip.Addr{}
 	}
 
-	r, err := e.protocol.stack.FindRoute(e.nic.ID(), localAddr, srcAddr, ProtocolNumber, false /* multicastLoop */)
+	nicID := ip.ICMPReplyNIC(e.nic.ID(), localAddr, srcAddr)
+	r, err := e.protocol.stack.FindRoute(nicID, localAddr, srcAddr, ProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		// If we cannot find a route to the destination, silently drop the packet.
 		replyPayload.Release()
@@ -1130,7 +1132,8 @@ func (p *protocol) returnError(reason icmpReason, pkt *stack.PacketBuffer, deliv
 	// a route to it - the remote may be blocked via routing rules. We must always
 	// consult our routing table and find a route to the remote before sending any
 	// packet.
-	route, err := p.stack.FindRoute(pkt.NICID, localAddr, origIPHdrSrc, ProtocolNumber, false /* multicastLoop */)
+	nicID := ip.ICMPReplyNIC(pkt.NICID, localAddr, origIPHdrSrc)
+	route, err := p.stack.FindRoute(nicID, localAddr, origIPHdrSrc, ProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}

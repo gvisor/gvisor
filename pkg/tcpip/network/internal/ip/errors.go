@@ -16,9 +16,19 @@ package ip
 
 import (
 	"fmt"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 )
+
+// ICMPReplyNIC keeps scoped replies on the receiving link. For a global
+// unicast pair the route to the peer determines the outgoing link.
+func ICMPReplyNIC(ingress tcpip.NICID, local, remote netip.Addr) tcpip.NICID {
+	if local.IsGlobalUnicast() && remote.IsGlobalUnicast() {
+		return 0
+	}
+	return ingress
+}
 
 // ForwardingError represents an error that occurred while trying to forward
 // a packet.

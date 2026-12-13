@@ -938,7 +938,7 @@ func (e *endpoint) WritePacket(r *stack.Route, params stack.NetworkHeaderParams,
 	// other hosts.
 	if netHeader := header.IPv6(pkt.NetworkHeader().Slice()); dstAddr != netHeader.DestinationAddress() {
 		newDstAddr := netHeader.DestinationAddress()
-		if ep := e.protocol.findEndpointWithAddress(newDstAddr); ep != nil {
+		if ep, _ := e.protocol.matchLocalAddresses(newDstAddr, netip.Addr{}); ep != nil {
 			// Since we rewrote the packet but it is being routed back to us, we
 			// can safely assume the checksum is valid.
 			ep.handleLocalPacket(pkt, true /* canSkipRXChecksum */)
@@ -1543,9 +1543,23 @@ func (e *endpoint) handleValidatedPacket(h header.IPv6, pkt *stack.PacketBuffer,
 	// packet. Otherwise, attempt to forward the packet.
 	if addressEndpoint := e.AcquireAssignedAddress(dstAddr, e.nic.Promiscuous(), stack.CanBePrimaryEndpoint, true /* readOnly */); addressEndpoint != nil {
 		e.deliverPacketLocally(h, pkt, inNICName)
-	} else if !header.IsV6LinkLocalUnicastAddress(dstAddr) && !header.IsV6LoopbackAddress(dstAddr) && e.protocol.findEndpointWithAddress(dstAddr) != nil {
-		e.deliverPacketLocally(h, pkt, inNICName)
-	} else if e.Forwarding() {
+		return
+	}
+	if !header.IsV6LinkLocalUnicastAddress(dstAddr) && !header.IsV6LoopbackAddress(dstAddr) {
+		var checkSrc netip.Addr
+		if pkt.InputNICID != 0 && e.protocol.stack.HandleLocal() && srcAddr.IsGlobalUnicast() {
+			checkSrc = srcAddr
+		}
+		if owner, localSource := e.protocol.matchLocalAddresses(dstAddr, checkSrc); owner != nil {
+			if localSource {
+				stats.InvalidSourceAddressesReceived.Increment()
+				return
+			}
+			e.deliverPacketLocally(h, pkt, inNICName)
+			return
+		}
+	}
+	if e.Forwarding() {
 		e.handleForwardingError(e.forwardUnicastPacket(pkt))
 	} else {
 		stats.InvalidDestinationAddressesReceived.Increment()
@@ -2598,7 +2612,9 @@ func (p *protocol) NewEndpoint(nic stack.NetworkInterface, dispatcher stack.Tran
 	return e
 }
 
-func (p *protocol) findEndpointWithAddress(addr netip.Addr) *endpoint {
+// matchLocalAddresses checks the destination and optional source in one
+// walk. Temporary addresses held for loopback delivery are not owners.
+func (p *protocol) matchLocalAddresses(dst, src netip.Addr) (owner *endpoint, localSource bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
@@ -2606,12 +2622,20 @@ func (p *protocol) findEndpointWithAddress(addr netip.Addr) *endpoint {
 		if !e.Enabled() {
 			continue
 		}
-		if addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil && addressEndpoint.GetKind() == stack.Permanent {
-			return e
+		e.mu.RLock()
+		if a := e.getAddressRLocked(dst); a != nil && a.GetKind() == stack.Permanent {
+			owner = e
+		}
+		if src.IsValid() && !localSource {
+			a := e.getAddressRLocked(src)
+			localSource = a != nil && a.GetKind() == stack.Permanent
+		}
+		e.mu.RUnlock()
+		if owner != nil && (!src.IsValid() || localSource) {
+			break
 		}
 	}
-
-	return nil
+	return owner, localSource
 }
 
 func (p *protocol) getEndpointForNIC(id tcpip.NICID) (*endpoint, bool) {

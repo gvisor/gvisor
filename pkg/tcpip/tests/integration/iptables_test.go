@@ -965,6 +965,57 @@ func TestForwardingHook(t *testing.T) {
 	}
 }
 
+func TestCrossNICICMPReplies(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocolWithOptions(ipv6.Options{})},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		HandleLocal:        true,
+	})
+	t.Cleanup(s.Destroy)
+	ingress := channel.New(1, header.IPv6MinimumMTU, "")
+	egress := channel.New(1, header.IPv6MinimumMTU, "")
+	utils.SetupRouterStack(t, s, ingress, egress)
+
+	src4 := utils.Host2IPv4Addr.AddressWithPrefix.Addr()
+	dst4 := utils.RouterNIC2IPv4Addr.AddressWithPrefix.Addr()
+	src6 := utils.Host2IPv6Addr.AddressWithPrefix.Addr()
+	dst6 := utils.RouterNIC2IPv6Addr.AddressWithPrefix.Addr()
+	for _, tc := range []struct {
+		name     string
+		proto    tcpip.NetworkProtocolNumber
+		request  []byte
+		wantType uint8
+		wantCode uint8
+	}{
+		{"IPv4 closed port", ipv4.ProtocolNumber, udpv4Packet(src4, dst4, 5000, 9, 0), uint8(header.ICMPv4DstUnreachable), uint8(header.ICMPv4PortUnreachable)},
+		{"IPv6 closed port", ipv6.ProtocolNumber, udpv6Packet(src6, dst6, 5000, 9, 0), uint8(header.ICMPv6DstUnreachable), uint8(header.ICMPv6PortUnreachable)},
+		{"IPv6 echo", ipv6.ProtocolNumber, utils.ICMPv6Echo(src6, dst6, ttl, header.ICMPv6EchoRequest), uint8(header.ICMPv6EchoReply), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(tc.request)})
+			defer pkt.DecRef()
+			ingress.InjectInbound(tc.proto, pkt)
+			reply := egress.Read()
+			if reply == nil {
+				t.Fatalf("no reply on peer route; ingress sent %d packets", ingress.Drain())
+			}
+			defer reply.DecRef()
+			h := reply.TransportHeader().Slice()
+			if len(h) < 2 || h[0] != tc.wantType || h[1] != tc.wantCode {
+				t.Errorf("got transport header %x, want ICMP type %d code %d", h, tc.wantType, tc.wantCode)
+			}
+		})
+	}
+
+	if err := s.SetForwardingDefaultAndAllNICs(ipv6.ProtocolNumber, false); err != nil {
+		t.Fatal(err)
+	}
+	utils.RxICMPv6EchoRequest(ingress, dst6, dst6, ttl)
+	if got := s.Stats().IP.InvalidSourceAddressesReceived.Value(); got != 1 {
+		t.Errorf("got %d invalid sources after a packet claiming the other NIC's address, want 1", got)
+	}
+}
+
 func TestFilteringEchoPacketsWithLocalForwarding(t *testing.T) {
 	const (
 		nicID1 = 1
