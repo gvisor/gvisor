@@ -307,16 +307,43 @@ func TestPinnedRouteDoesNotLeaveThroughAnotherNICWithoutForwarding(t *testing.T)
 	}
 }
 
+func TestCrossNICDeliveryRejectsLocalSource(t *testing.T) {
+	n := newNode(t, false, true)
+	injectTCP(n.bridge, nodeEth1Addr, nodeEthAddr, 40000, header.TCPFlagSyn)
+	if got := n.s.Stats().IP.InvalidSourceAddressesReceived.Value(); got != 1 {
+		t.Errorf("got %d invalid sources, want 1", got)
+	}
+	if got := n.s.Stats().IP.PacketsDelivered.Value(); got != 0 {
+		t.Errorf("delivered %d packets with a local source, want 0", got)
+	}
+}
+
 // TestPacketForAddressOfDisabledNICIsNotLocal checks that an address of a NIC
 // that is down is not local, as Linux removes its local route.
 func TestPacketForAddressOfDisabledNICIsNotLocal(t *testing.T) {
-	n := newNode(t, false, false)
-	if err := n.s.DisableNIC(nodeEthID); err != nil {
-		t.Fatalf("DisableNIC: %v", err)
-	}
-	injectTCP(n.bridge, nodePodAddr, nodeEthAddr, 40000, header.TCPFlagSyn)
-	if pkt := readWithin(n.bridge, 500*time.Millisecond); pkt != nil {
-		pkt.DecRef()
-		t.Fatalf("the stack answered a SYN for the address of a disabled NIC")
+	for _, tc := range []struct {
+		name     string
+		loopback bool
+	}{
+		{"no copy", false},
+		{"temporary loopback copy", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := newNode(t, false, false)
+			if tc.loopback {
+				n.holdLoopbackCopy(t)
+			}
+			if err := n.s.DisableNIC(nodeEthID); err != nil {
+				t.Fatalf("DisableNIC: %v", err)
+			}
+			injectTCP(n.bridge, nodePodAddr, nodeEthAddr, 40000, header.TCPFlagSyn)
+			if got := n.s.Stats().IP.InvalidDestinationAddressesReceived.Value(); got != 1 {
+				t.Errorf("got %d invalid destinations, want 1", got)
+			}
+			if pkt := readWithin(n.bridge, 500*time.Millisecond); pkt != nil {
+				pkt.DecRef()
+				t.Fatal("the stack answered a SYN for the address of a disabled NIC")
+			}
+		})
 	}
 }

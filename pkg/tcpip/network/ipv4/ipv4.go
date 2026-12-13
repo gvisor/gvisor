@@ -207,7 +207,7 @@ func (p *protocol) findEndpointWithAddress(addr netip.Addr) *endpoint {
 		if !e.Enabled() {
 			continue
 		}
-		if addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil {
+		if addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); addressEndpoint != nil && addressEndpoint.GetKind() == stack.Permanent {
 			return e
 		}
 	}
@@ -1297,7 +1297,11 @@ func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer,
 		pkt.NetworkPacketInfo.LocalAddressBroadcast = header.IsIPv4SubnetBroadcast(subnet, dstAddr) || dstAddr == header.IPv4Broadcast
 		e.deliverPacketLocally(h, pkt, inNICName)
 	} else if owner := e.protocol.findEndpointWithAddress(dstAddr); owner != nil && !header.IsV4LoopbackAddress(dstAddr) {
-		if src := owner.AcquireAssignedAddress(h.SourceAddress(), false, stack.NeverPrimaryEndpoint, true); src != nil && header.IsIPv4SubnetBroadcast(src.Subnet(), h.SourceAddress()) {
+		if pkt.InputNICID != 0 && e.protocol.stack.HandleLocal() && e.protocol.findEndpointWithAddress(srcAddr) != nil {
+			stats.ip.InvalidSourceAddressesReceived.Increment()
+			return
+		}
+		if src := owner.AcquireAssignedAddress(srcAddr, false, stack.NeverPrimaryEndpoint, true); src != nil && header.IsIPv4SubnetBroadcast(src.Subnet(), srcAddr) {
 			stats.ip.InvalidSourceAddressesReceived.Increment()
 			return
 		}
