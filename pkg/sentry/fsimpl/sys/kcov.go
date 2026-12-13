@@ -58,6 +58,8 @@ func (i *kcovInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.D
 	}
 
 	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{
+		NoRead:     true,
+		NoWrite:    true,
 		DenyPRead:  true,
 		DenyPWrite: true,
 	}); err != nil {

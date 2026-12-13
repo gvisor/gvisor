@@ -277,6 +277,7 @@ TEST_F(ReadvTest, ReadvWithOpath) {
   FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(tmpfile.path().c_str(), O_PATH));
 
+  EXPECT_THAT(readv(fd.get(), nullptr, 0), SyscallFailsWithErrno(EBADF));
   ASSERT_THAT(readv(fd.get(), iov, 1), SyscallFailsWithErrno(EBADF));
 }
 

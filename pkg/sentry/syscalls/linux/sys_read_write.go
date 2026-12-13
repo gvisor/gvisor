@@ -194,8 +194,11 @@ func readv(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.Re
 	if offset != -1 && file.Options().DenyPRead {
 		return 0, nil, linuxerr.ESPIPE
 	}
-	if !file.IsReadable() {
+	if !file.IsReadable() || file.StatusFlags()&linux.O_PATH != 0 {
 		return 0, nil, linuxerr.EBADF
+	}
+	if file.Options().NoRead {
+		return 0, nil, linuxerr.EINVAL
 	}
 	dst, err := t.IovecsIOSequence(args[1].Pointer(), int(args[2].Int()), usermem.IOOpts{})
 	if err != nil {
@@ -407,6 +410,9 @@ func writev(t *kernel.Task, args arch.SyscallArguments, offset int64, opts vfs.W
 	}
 	if !file.IsWritable() {
 		return 0, nil, linuxerr.EBADF
+	}
+	if file.Options().NoWrite {
+		return 0, nil, linuxerr.EINVAL
 	}
 	src, err := t.IovecsIOSequence(args[1].Pointer(), int(args[2].Int()), usermem.IOOpts{})
 	if err != nil {

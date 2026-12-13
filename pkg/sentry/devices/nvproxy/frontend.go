@@ -75,6 +75,8 @@ func (dev *frontendDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.D
 	}
 	if err := fd.vfsfd.Init(fd, opts.Flags, auth.CredentialsFromContext(ctx), mnt, vfsd, &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		NoRead:            true,
+		NoWrite:           true,
 		SpecialFile:       true,
 	}); err != nil {
 		fdnotifier.RemoveFD(fd.hostFD)
@@ -542,6 +544,8 @@ func newDMABufFDWrapper(t *kernel.Task, hostFD int32) (int32, error) {
 	w := &dmaBufFDWrapper{hostFD: hostFD}
 	if err := w.vfsfd.Init(w, linux.O_RDWR, t.Credentials(), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		NoRead:            true,
+		NoWrite:           true,
 	}); err != nil {
 		unix.Close(int(hostFD))
 		return -1, err

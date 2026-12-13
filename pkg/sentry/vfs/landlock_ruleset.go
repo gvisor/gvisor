@@ -108,6 +108,8 @@ func (vfs *VirtualFilesystem) NewLandlockRulesetFD(ctx context.Context, creds *a
 	}
 	if err := fd.vfsfd.Init(fd, linux.O_RDWR, creds, vd.Mount(), vd.Dentry(), &FileDescriptionOptions{
 		UseDentryMetadata: true,
+		NoRead:            true,
+		NoWrite:           true,
 		DenyPRead:         true,
 		DenyPWrite:        true,
 		DenySpliceIn:      true,

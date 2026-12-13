@@ -69,6 +69,7 @@ func New(vfsObj *vfs.VirtualFilesystem, target *kernel.Task, mask linux.SignalSe
 	sfd.target.SignalRegister(&sfd.entry)
 	if err := sfd.vfsfd.Init(sfd, flags, target.Credentials(), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		NoWrite:           true,
 		DenyPRead:         true,
 		DenyPWrite:        true,
 	}); err != nil {

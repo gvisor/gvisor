@@ -113,6 +113,12 @@ type FileDescriptionOptions struct {
 	// If AllowDirectIO is true, allow O_DIRECT to be set on the file.
 	AllowDirectIO bool
 
+	// NoRead and NoWrite indicate missing file operations, independent of
+	// the access mode. Set them for directions that use the EINVAL defaults
+	// in FileDescriptionDefaultImpl.
+	NoRead  bool
+	NoWrite bool
+
 	// If DenyPRead is true, calls to FileDescription.PRead() return ESPIPE.
 	DenyPRead bool
 

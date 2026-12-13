@@ -24,7 +24,9 @@
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -59,6 +61,23 @@ constexpr uint64_t kMagicConstant = 0x0102030405060708;
 int test_epoll_pwait2(int fd, struct epoll_event* events, int maxevents,
                       const struct timespec* timeout, const sigset_t* sigset) {
   return syscall(SYS_epoll_pwait2, fd, events, maxevents, timeout, sigset);
+}
+
+TEST(EpollTest, RejectsVectoredIOBeforeImportingIovecs) {
+  const FileDescriptor epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  struct iovec empty[2] = {};
+  EXPECT_THAT(readv(epollfd.get(), nullptr, 0), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(writev(epollfd.get(), nullptr, 0), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(readv(epollfd.get(), empty, 2), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(writev(epollfd.get(), empty, 2), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_readv, epollfd.get(), nullptr, 1),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_writev, epollfd.get(), nullptr, 1),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(preadv(epollfd.get(), empty, 2, 0),
+              SyscallFailsWithErrno(ESPIPE));
+  EXPECT_THAT(pwritev(epollfd.get(), empty, 2, 0),
+              SyscallFailsWithErrno(ESPIPE));
 }
 
 TEST(EpollTest, AllWritable) {

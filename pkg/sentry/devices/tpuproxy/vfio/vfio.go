@@ -118,6 +118,8 @@ func (dev *tpuDevice) Open(ctx context.Context, mnt *vfs.Mount, d *vfs.Dentry, o
 	}
 	if err := fd.vfsfd.Init(fd, opts.Flags, auth.CredentialsFromContext(ctx), mnt, d, &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		NoRead:            true,
+		NoWrite:           true,
 		SpecialFile:       true,
 	}); err != nil {
 		fdnotifier.RemoveFD(int32(hostFD))
@@ -157,6 +159,8 @@ func (dev *vfioDevice) Open(ctx context.Context, mnt *vfs.Mount, d *vfs.Dentry, 
 	}
 	if err := fd.vfsfd.Init(fd, opts.Flags, auth.CredentialsFromContext(ctx), mnt, d, &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		NoRead:            true,
+		NoWrite:           true,
 		SpecialFile:       true,
 	}); err != nil {
 		fdnotifier.RemoveFD(int32(hostFD))

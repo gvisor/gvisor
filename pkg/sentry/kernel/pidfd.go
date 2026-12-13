@@ -121,6 +121,8 @@ func (t *Task) pidFDOpen(pid *pid, isThread bool, nonBlock bool) (*vfs.FileDescr
 
 	err := f.vfsFD.Init(f, flags, t.Credentials(), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		NoRead:            true,
+		NoWrite:           true,
 	})
 	if err != nil {
 		return nil, err

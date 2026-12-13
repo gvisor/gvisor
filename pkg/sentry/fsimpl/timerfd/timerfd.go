@@ -62,6 +62,7 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, clock ktime.Sampled
 	tfd.timer = ktime.NewSampledTimer(clock, tfd)
 	if err := tfd.vfsfd.Init(tfd, flags, auth.CredentialsFromContext(ctx), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		NoWrite:           true,
 		DenyPRead:         true,
 		DenyPWrite:        true,
 	}); err != nil {

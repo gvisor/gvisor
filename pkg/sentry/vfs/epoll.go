@@ -127,6 +127,8 @@ func (vfs *VirtualFilesystem) NewEpollInstanceFD(ctx context.Context) (*FileDesc
 		interest: make(map[epollInterestKey]*epollInterest),
 	}
 	if err := ep.vfsfd.Init(ep, linux.O_RDWR, auth.CredentialsFromContext(ctx), vd.Mount(), vd.Dentry(), &FileDescriptionOptions{
+		NoRead:            true,
+		NoWrite:           true,
 		DenyPRead:         true,
 		DenyPWrite:        true,
 		UseDentryMetadata: true,

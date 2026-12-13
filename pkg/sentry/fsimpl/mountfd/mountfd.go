@@ -56,6 +56,8 @@ func New(ctx context.Context, anonNS *vfs.MountNamespace, fileFlags uint32) (*vf
 
 	err := fd.vfsfd.Init(fd, fileFlags, auth.CredentialsFromContext(ctx), root.Mount(), root.Dentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		NoRead:            true,
+		NoWrite:           true,
 		DenyPRead:         true,
 		DenyPWrite:        true,
 	})

@@ -155,6 +155,8 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 	// See io_uring/io_uring.c:io_uring_install_fd().
 	if err := iouringfd.vfsfd.Init(iouringfd, uint32(linux.O_RDWR), auth.CredentialsFromContext(ctx), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		NoRead:            true,
+		NoWrite:           true,
 		DenyPRead:         true,
 		DenyPWrite:        true,
 		DenySpliceIn:      true,

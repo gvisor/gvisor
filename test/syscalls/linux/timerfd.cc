@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <poll.h>
 #include <sys/timerfd.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -57,6 +58,13 @@ PosixErrorOr<FileDescriptor> TimerfdCreate(int clockid, int flags) {
 absl::Duration TimerSlack() { return absl::Milliseconds(500); }
 
 class TimerfdTest : public ::testing::TestWithParam<int> {};
+
+TEST_P(TimerfdTest, EmptyVectorsRequireOperationSupport) {
+  const FileDescriptor tfd =
+      ASSERT_NO_ERRNO_AND_VALUE(TimerfdCreate(GetParam(), TFD_NONBLOCK));
+  EXPECT_THAT(readv(tfd.get(), nullptr, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(writev(tfd.get(), nullptr, 0), SyscallFailsWithErrno(EINVAL));
+}
 
 TEST_P(TimerfdTest, IsInitiallyStopped) {
   auto const tfd = ASSERT_NO_ERRNO_AND_VALUE(TimerfdCreate(GetParam(), 0));

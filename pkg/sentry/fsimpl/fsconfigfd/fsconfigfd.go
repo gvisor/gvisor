@@ -226,6 +226,8 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsname string, file
 
 	err := fd.vfsfd.Init(fd, fileFlags, creds, vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
+		NoRead:            true,
+		NoWrite:           true,
 		DenyPRead:         true,
 		DenyPWrite:        true,
 	})
