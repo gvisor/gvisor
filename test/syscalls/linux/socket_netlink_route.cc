@@ -1229,7 +1229,8 @@ TEST(NetlinkRouteTest, GetRouteDump) {
         // If the test is running in a new network namespace, it will have only
         // the local route table.
         if (msg->rtm_table == RT_TABLE_MAIN ||
-            (!IsRunningOnGvisor() && msg->rtm_table == RT_TABLE_LOCAL)) {
+            (msg->rtm_table == RT_TABLE_LOCAL &&
+             (!IsRunningOnGvisor() || IsRunningWithHostinet()))) {
           routeFound = true;
           if (msg->rtm_dst_len) {
             dstFound = rtDstFound && dstFound;
@@ -1239,9 +1240,9 @@ TEST(NetlinkRouteTest, GetRouteDump) {
         }
       },
       false));
-  // At least one route found in main route table.
+  // Netstack must report a main-table route.
   EXPECT_TRUE(routeFound);
-  // Found RTA_DST for each route in main table.
+  // Each non-default route must have RTA_DST.
   EXPECT_TRUE(dstFound);
   // RTA_DST should not be present for default routes.
   EXPECT_FALSE(defaultRouteDstFound);
