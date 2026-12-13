@@ -300,12 +300,12 @@ func (s *Stack) newVxlan(ctx context.Context, msg *nlmsg.Message, attrs, info ma
 		return VxlanSyserr(verr)
 	}
 	if terr := s.Stack.CreateNICWithOptions(id, packetsocket.New(ep), stack.NICOptions{
-		Name: ifname,
-		Kind: "vxlan",
+		Name:      ifname,
+		Kind:      "vxlan",
 		Multicast: true,
-		Disabled: true,
-		MinMTU: vxlan.MinMTU,
-		MaxMTU: cfg.MaxMTU(),
+		Disabled:  true,
+		MinMTU:    vxlan.MinMTU,
+		MaxMTU:    cfg.MaxMTU(),
 	}); terr != nil {
 		ep.Close()
 		return syserr.TranslateNetstackError(terr)
