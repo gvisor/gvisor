@@ -418,7 +418,7 @@ PosixError LinkSetMacAddr(int index, const void* addr, int addrlen) {
       reinterpret_cast<int8_t*>(&req) + NLMSG_ALIGN(req.hdr.nlmsg_len));
   rta->rta_type = IFLA_ADDRESS;
   rta->rta_len = RTA_LENGTH(addrlen);
-  req.hdr.nlmsg_len = NLMSG_ALIGN(req.hdr.nlmsg_len) + RTA_LENGTH(addrlen);
+  req.hdr.nlmsg_len = NLMSG_ALIGN(req.hdr.nlmsg_len) + RTA_SPACE(addrlen);
   memcpy(RTA_DATA(rta), addr, addrlen);
 
   return NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len);
