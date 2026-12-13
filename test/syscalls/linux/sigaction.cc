@@ -203,24 +203,24 @@ void RaiseWithFpRegs(const FpRegs& set, FpRegs* got, int signo) {
   FpRegs after = {};
   uint32_t orig_fpsr = 0;
   uint32_t orig_fpcr = 0;
-  __asm__ volatile("mrs %w0, fpsr\n"
-                   "mrs %w1, fpcr\n"
+  __asm__ volatile("mrs %x0, fpsr\n"
+                   "mrs %x1, fpcr\n"
                    : "=r"(orig_fpsr), "=r"(orig_fpcr)
                    : :);
   __asm__ volatile(
       "str q0, %[saved]\n"
       "ldr q0, %[set_v0]\n"
-      "msr fpsr, %w[set_fpsr]\n"
-      "msr fpcr, %w[set_fpcr]\n"
+      "msr fpsr, %x[set_fpsr]\n"
+      "msr fpcr, %x[set_fpcr]\n"
       "svc 0\n"
       "str q0, %[got_v0]\n"
-      "mrs %w[got_fpsr], fpsr\n"
-      "mrs %w[got_fpcr], fpcr\n"
-      "msr fpsr, %w[orig_fpsr]\n"
-      "msr fpcr, %w[orig_fpcr]\n"
+      "mrs %x[got_fpsr], fpsr\n"
+      "mrs %x[got_fpcr], fpcr\n"
+      "msr fpsr, %x[orig_fpsr]\n"
+      "msr fpcr, %x[orig_fpcr]\n"
       "ldr q0, %[saved]\n"
       : "=r"(x0), [saved] "+m"(saved_v0), [got_v0] "=m"(after.v0),
-        [got_fpsr] "=r"(after.fpsr), [got_fpcr] "=r"(after.fpcr)
+        [got_fpsr] "=&r"(after.fpsr), [got_fpcr] "=&r"(after.fpcr)
       : "r"(x0), "r"(x1), "r"(x2), "r"(x8), [set_v0] "m"(set.v0),
         [set_fpsr] "r"(set.fpsr), [set_fpcr] "r"(set.fpcr),
         [orig_fpsr] "r"(orig_fpsr), [orig_fpcr] "r"(orig_fpcr)
