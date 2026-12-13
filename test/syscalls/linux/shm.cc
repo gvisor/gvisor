@@ -26,6 +26,7 @@
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1379,7 +1380,8 @@ TEST(ShmTest, NoDestructionOfAttachedSegmentWithMultipleRmid) {
   ASSERT_NO_ERRNO(Shmdt(addr2));
 }
 
-TEST(ShmTest, MprotectMovesAttachmentBoundary) {
+template <typename Change>
+void CheckAttachmentBoundary(Change change) {
   for (bool from_end : {false, true}) {
     const ShmSegment shm =
         ASSERT_NO_ERRNO_AND_VALUE(Shmget(IPC_PRIVATE, 8 * kPageSize, 0600));
@@ -1388,8 +1390,7 @@ TEST(ShmTest, MprotectMovesAttachmentBoundary) {
     bool splits_each_page = false;
     for (int i = 0; i < 5; ++i) {
       const int page = from_end ? 7 - i : i;
-      ASSERT_THAT(mprotect(addr + page * kPageSize, kPageSize, PROT_READ),
-                  SyscallSucceeds());
+      ASSERT_THAT(change(addr + page * kPageSize), SyscallSucceeds());
       struct shmid_ds attr;
       ASSERT_NO_ERRNO(Shmctl(shm.id(), IPC_STAT, &attr));
       // Older native kernels cannot extend a following VMA with a close hook.
@@ -1400,6 +1401,27 @@ TEST(ShmTest, MprotectMovesAttachmentBoundary) {
           << "page=" << page;
     }
   }
+}
+
+TEST(ShmTest, MprotectMovesAttachmentBoundary) {
+  CheckAttachmentBoundary(
+      [](char* page) { return mprotect(page, kPageSize, PROT_READ); });
+}
+
+TEST(ShmTest, MadviseMovesAttachmentBoundary) {
+  for (int advice : {MADV_DONTFORK, MADV_DONTDUMP}) {
+    SCOPED_TRACE(advice);
+    CheckAttachmentBoundary(
+        [advice](char* page) { return madvise(page, kPageSize, advice); });
+  }
+}
+
+TEST(ShmTest, MlockMovesAttachmentBoundary) {
+  struct rlimit limit;
+  ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &limit), SyscallSucceeds());
+  SKIP_IF(limit.rlim_cur < 5 * kPageSize &&
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_IPC_LOCK)));
+  CheckAttachmentBoundary([](char* page) { return mlock(page, kPageSize); });
 }
 
 TEST(ShmTest, MremapCopyExtendsAttachmentWithoutOpening) {
