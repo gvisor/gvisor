@@ -17,7 +17,6 @@
 
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/aio_abi.h>
 #include <linux/capability.h>
 #include <poll.h>
 #include <sched.h>
@@ -34,6 +33,9 @@
 #include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
+
+// Older glibc must parse <sys/mount.h> before <linux/fs.h> defines MS_*.
+#include <linux/aio_abi.h>
 
 #include <algorithm>
 #include <cerrno>
