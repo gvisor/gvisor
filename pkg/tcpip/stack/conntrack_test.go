@@ -259,8 +259,8 @@ func TestPacketConntrackAttachmentOutlivesTableEntry(t *testing.T) {
 	if !it.CheckOutput(pending, TargetContext{}, nil) {
 		t.Fatal("OUTPUT dropped a pending ICMP error after flow deletion")
 	}
-	if got, info, ok := pending.PacketConntrack(FilterID); !ok || got.ID != first.ID || info != conntrackInfoRelatedReply {
-		t.Fatalf("pending ICMP association after Delete = %+v, info=%d, present=%t; want related reply for %d", got, info, ok, first.ID)
+	if got, info, ok := pending.PacketConntrack(FilterID); ok {
+		t.Fatalf("pending ICMP error after Delete has flow %d, info=%d; want no association", got.ID, info)
 	}
 	stale, info, ok := original.PacketConntrack(FilterID)
 	if !ok || stale.ID != first.ID || info != conntrackInfoNew || stale.Status&conntrackStatusDying == 0 {

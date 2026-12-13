@@ -177,13 +177,12 @@ type packetConntrack struct {
 	tuple       *tuple
 	info        uint32
 	preAttached bool
-	rawVisible  bool
 }
 
 // PacketConntrack returns the connection and classification visible to the table.
 func (pk *PacketBuffer) PacketConntrack(table TableID) (ConntrackSnapshot, uint32, bool) {
 	a := pk.logConntrack
-	if a.tuple == nil || (table == RawID && !a.rawVisible) {
+	if a.tuple == nil || (table == RawID && !a.preAttached) {
 		return ConntrackSnapshot{}, 0, false
 	}
 	cn := a.tuple.conn
@@ -200,8 +199,12 @@ const (
 	ICMPErrorFromTransport
 )
 
-// AttachICMPErrorConntrack attaches the reverse of the triggering packet's connection before OUTPUT.
+// AttachICMPErrorConntrack associates network-generated errors with the reverse
+// flow before OUTPUT. Transport errors rely on OUTPUT to look up the quoted tuple.
 func (pk *PacketBuffer) AttachICMPErrorConntrack(trigger *PacketBuffer, origin ICMPErrorOrigin) {
+	if origin != ICMPErrorFromNetwork {
+		return
+	}
 	t := trigger.logConntrack.tuple
 	if t == nil {
 		return
@@ -211,12 +214,7 @@ func (pk *PacketBuffer) AttachICMPErrorConntrack(trigger *PacketBuffer, origin I
 		info = conntrackInfoRelatedReply
 		tuple = &t.conn.reply
 	}
-	pk.logConntrack = packetConntrack{
-		tuple:       tuple,
-		info:        info,
-		preAttached: true,
-		rawVisible:  origin == ICMPErrorFromNetwork,
-	}
+	pk.logConntrack = packetConntrack{tuple: tuple, info: info, preAttached: true}
 }
 
 func (pk *PacketBuffer) conntrackInfo(reply, seenReply bool) uint32 {
