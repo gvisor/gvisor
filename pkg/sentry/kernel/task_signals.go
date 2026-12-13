@@ -371,6 +371,19 @@ func (t *Task) SignalReturn(rt bool) (*SyscallControl, error) {
 		// sigreturn syscalls never return errors.
 		t.Debugf("failed to restore from a signal frame: %v", err)
 		t.forceSignal(linux.SIGSEGV, false /* unconditional */)
+		if t.Arch().Arch() == arch.ARM64 {
+			// arm64_notify_segfault reports the current SP, which may
+			// already have been restored from the rejected frame.
+			sp := hostarch.UntaggedUserAddr(hostarch.Addr(t.Arch().Stack()))
+			info := &linux.SignalInfo{Signo: int32(linux.SIGSEGV), Code: linux.SEGV_MAPERR}
+			if _, err := t.MemoryManager().FindVMARange(sp); err == nil {
+				info.Code = linux.SEGV_ACCERR
+			}
+			info.SetAddr(uint64(sp))
+			t.SendSignal(info)
+			// Linux returns zero to the syscall exit path on badframe.
+			return nil, nil
+		}
 		t.SendSignal(SignalInfoPriv(linux.SIGSEGV))
 		return nil, err
 	}

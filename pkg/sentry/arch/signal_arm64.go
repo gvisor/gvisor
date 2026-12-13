@@ -367,9 +367,7 @@ func readFPSIMDRecords(st *Stack, frame hostarch.Addr, fpsimd *FpsimdContext) er
 	return unix.EFAULT
 }
 
-// SignalRestore implements Context.SignalRestore. The frame is validated in
-// full before the context changes: a rejected sigreturn returns EFAULT and
-// leaves the registers and the floating point state untouched.
+// SignalRestore implements Context.SignalRestore.
 func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet) (linux.SignalSet, linux.SignalStack, error) {
 	if st.Bottom&15 != 0 {
 		return 0, linux.SignalStack{}, unix.EFAULT
@@ -384,26 +382,19 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 		return 0, linux.SignalStack{}, err
 	}
 
-	regs := c.Regs
-	regs.Regs = uc.MContext.Regs
-	regs.Pc = uc.MContext.Pc
-	regs.Sp = uc.MContext.Sp
-	regs.Pstate = uc.MContext.Pstate
-	if !regs.validRegs() {
+	// Linux's restore_sigframe installs the general registers first. A
+	// forced SIGSEGV for a bad PSTATE or record uses this SP and PC.
+	c.Regs.Regs = uc.MContext.Regs
+	c.Regs.Pc = uc.MContext.Pc
+	c.Regs.Sp = uc.MContext.Sp
+	c.Regs.Pstate = uc.MContext.Pstate
+	if !c.Regs.validRegs() {
 		return 0, linux.SignalStack{}, unix.EFAULT
 	}
 
-	// The records of the reserved area are read from the frame bytes, so a
-	// handler may reorder them; validation happens before any register
-	// state is committed.
 	if err := readFPSIMDRecords(st, frame, &uc.MContext.Fpsimd64); err != nil {
 		return 0, linux.SignalStack{}, err
 	}
-
-	// Every check has passed; commit the context from here on.
-	c.Regs = regs
-	// Restore floating point state. The registers come from the frame, so a
-	// handler that edits the frame changes them after sigreturn.
 	fpStateFromSignalFrame(c.fpState, &uc.MContext.Fpsimd64)
 
 	return uc.Sigset, uc.Stack, nil
