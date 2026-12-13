@@ -355,20 +355,39 @@ func (p *PageTables) PrefaultRootTable() PTE {
 // Protect. It does not include unpopulated addresses and does not own backing
 // references. Callers serialize it with the associated page tables, and forget
 // an address before replacing its backing or releasing the backing reference.
+// ParkedTranslations must not be copied after first use.
 type ParkedTranslations struct {
-	entries []parkedTranslation
+	entries parkedSet
 }
 
 type parkedTranslation struct {
-	ar       hostarch.AddrRange
 	physical uintptr
 	opts     MapOpts
+}
+
+type parkedSetFunctions struct{}
+
+func (parkedSetFunctions) MinKey() hostarch.Addr         { return 0 }
+func (parkedSetFunctions) MaxKey() hostarch.Addr         { return ^hostarch.Addr(0) }
+func (parkedSetFunctions) ClearValue(*parkedTranslation) {}
+
+func (parkedSetFunctions) Merge(a hostarch.AddrRange, x parkedTranslation, _ hostarch.AddrRange, y parkedTranslation) (parkedTranslation, bool) {
+	return x, x.opts == y.opts && x.physical+uintptr(a.Length()) == y.physical
+}
+
+func (parkedSetFunctions) Split(ar hostarch.AddrRange, e parkedTranslation, split hostarch.Addr) (parkedTranslation, parkedTranslation) {
+	tail := e
+	tail.physical += uintptr(split - ar.Start)
+	return e, tail
 }
 
 // VisitForkTranslations visits only current valid leaves and parked leaves,
 // clipped to ar. Callers serialize it with page table edits, and parked
 // ranges may be visited out of order.
 func (p *ParkedTranslations) VisitForkTranslations(pt *PageTables, ar hostarch.AddrRange, visit func(hostarch.AddrRange) error) error {
+	if ar.Start >= ar.End {
+		return nil
+	}
 	var run hostarch.AddrRange
 	for cursor := ar.Start; cursor < ar.End; {
 		base, _, size, _ := pt.lookup(cursor&^hostarch.Addr(pteSize-1), ar.End)
@@ -393,12 +412,8 @@ func (p *ParkedTranslations) VisitForkTranslations(pt *PageTables, ar hostarch.A
 			return err
 		}
 	}
-	for _, e := range p.entries {
-		mapped := ar.Intersect(e.ar)
-		if mapped.Length() == 0 {
-			continue
-		}
-		if err := visit(mapped); err != nil {
+	for seg := p.entries.LowerBoundSegment(ar.Start); seg.Ok() && seg.Start() < ar.End; seg = seg.NextSegment() {
+		if err := visit(ar.Intersect(seg.Range())); err != nil {
 			return err
 		}
 	}
@@ -407,37 +422,8 @@ func (p *ParkedTranslations) VisitForkTranslations(pt *PageTables, ar hostarch.A
 
 // Forget discards parked PTEs whose backing is unmapped or replaced.
 func (p *ParkedTranslations) Forget(ar hostarch.AddrRange) {
-	for i := 0; i < len(p.entries); {
-		e := &p.entries[i]
-		overlap := e.ar.Intersect(ar)
-		if overlap.Length() == 0 {
-			i++
-			continue
-		}
-		if e.ar.Start < overlap.Start {
-			if overlap.End < e.ar.End {
-				tail := parkedTranslation{
-					ar:       hostarch.AddrRange{Start: overlap.End, End: e.ar.End},
-					physical: e.physical + uintptr(overlap.End-e.ar.Start),
-					opts:     e.opts,
-				}
-				e.ar.End = overlap.Start
-				p.entries = append(p.entries, tail)
-				return
-			}
-			e.ar.End = overlap.Start
-			i++
-			continue
-		}
-		if overlap.End < e.ar.End {
-			e.physical += uintptr(overlap.End - e.ar.Start)
-			e.ar.Start = overlap.End
-			i++
-			continue
-		}
-		last := len(p.entries) - 1
-		p.entries[i] = p.entries[last]
-		p.entries = p.entries[:last]
+	if ar.Start < ar.End && !p.entries.IsEmpty() {
+		p.entries.RemoveRange(ar)
 	}
 }
 
@@ -445,6 +431,9 @@ func (p *ParkedTranslations) Forget(ar hostarch.AddrRange) {
 // the execution mode required to edit a page table, if the backend needs it.
 // The caller must invalidate active TLBs before recycling freed page tables.
 func (p *ParkedTranslations) Protect(pt *PageTables, ar hostarch.AddrRange, at hostarch.AccessType, prepare func()) bool {
+	if ar.Start >= ar.End {
+		return false
+	}
 	at = at.Effective()
 	changed := false
 	for cursor := ar.Start; cursor < ar.End; {
@@ -456,19 +445,8 @@ func (p *ParkedTranslations) Protect(pt *PageTables, ar hostarch.AddrRange, at h
 		phys += uintptr(mapped.Start - base)
 		cursor = mapped.End
 		if !at.Any() {
+			p.entries.InsertRange(mapped, parkedTranslation{physical: phys, opts: opts})
 			changed = true
-			if n := len(p.entries); n > 0 {
-				last := &p.entries[n-1]
-				if last.ar.End == mapped.Start && last.opts == opts && last.physical+uintptr(last.ar.Length()) == phys {
-					last.ar.End = mapped.End
-					continue
-				}
-			}
-			p.entries = append(p.entries, parkedTranslation{
-				ar:       mapped,
-				physical: phys,
-				opts:     opts,
-			})
 			continue
 		}
 		perms := at
@@ -493,20 +471,16 @@ func (p *ParkedTranslations) Protect(pt *PageTables, ar hostarch.AddrRange, at h
 		}
 		return changed
 	}
-	for _, e := range p.entries {
-		mapped := ar.Intersect(e.ar)
-		if mapped.Length() == 0 {
-			continue
-		}
+	p.entries.RemoveRangeWith(ar, func(seg parkedIterator) {
+		e := seg.Value()
 		opts := e.opts
 		opts.AccessType = at
 		opts.AccessType.Write = at.Write && e.opts.AccessType.Write
 		if prepare != nil {
 			prepare()
 		}
-		pt.Map(mapped.Start, uintptr(mapped.Length()), opts, e.physical+uintptr(mapped.Start-e.ar.Start))
+		pt.Map(seg.Start(), uintptr(seg.Range().Length()), opts, e.physical)
 		changed = true
-	}
-	p.Forget(ar)
+	})
 	return changed
 }

@@ -143,6 +143,53 @@ func TestProtectKeepsOnlyInstalledTranslations(t *testing.T) {
 	}
 }
 
+func TestForgetMiddleOfParkedTranslation(t *testing.T) {
+	use4KPagesForTest(t)
+	pt := New(NewRuntimeAllocator())
+	var parked ParkedTranslations
+	page := hostarch.Addr(pteSize)
+	const base = 0x400000
+	whole := hostarch.AddrRange{Start: base, End: base + 5*page}
+	opts := MapOpts{AccessType: hostarch.Read}
+	pt.Map(base, 5*pteSize, opts, 42*pteSize)
+	parked.Protect(pt, whole, hostarch.NoAccess, nil)
+
+	parked.Forget(hostarch.AddrRange{Start: base + 2*page, End: base + 3*page})
+	parked.Protect(pt, hostarch.AddrRange{Start: base + 3*page, End: base + 4*page}, hostarch.Read, nil)
+	checkMappings(t, pt, []mapping{
+		{base + 3*pteSize, pteSize, 45 * pteSize, opts},
+	})
+
+	parked.Protect(pt, whole, hostarch.Read, nil)
+	checkMappings(t, pt, []mapping{
+		{base, pteSize, 42 * pteSize, opts},
+		{base + pteSize, pteSize, 43 * pteSize, opts},
+		{base + 3*pteSize, pteSize, 45 * pteSize, opts},
+		{base + 4*pteSize, pteSize, 46 * pteSize, opts},
+	})
+}
+
+func BenchmarkForgetDisjointParkedTranslations(b *testing.B) {
+	pt := New(NewRuntimeAllocator())
+	var parked ParkedTranslations
+	page := hostarch.Addr(pteSize)
+	end := 32768 * page
+	for addr := hostarch.Addr(0); addr < end; addr += 2 * page {
+		pt.Map(addr, pteSize, MapOpts{AccessType: hostarch.Read}, uintptr(addr))
+	}
+	if !parked.Protect(pt, hostarch.AddrRange{Start: 0, End: end}, hostarch.NoAccess, nil) {
+		b.Fatal("no translations parked")
+	}
+
+	// Simulate MapFile calls in the gaps between parked pages.
+	addr := page
+	b.ReportAllocs()
+	for b.Loop() {
+		parked.Forget(hostarch.AddrRange{Start: addr, End: addr + page})
+		addr = (addr + 2*page) & (end - 1)
+	}
+}
+
 func TestVisitForkTranslationsSkipsColdHoles(t *testing.T) {
 	use4KPagesForTest(t)
 

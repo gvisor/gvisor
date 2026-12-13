@@ -52,6 +52,21 @@ package(
     for arch in ("amd64", "arm64")
 ]
 
+go_template_instance(
+    name = "parked_set",
+    out = "parked_set.go",
+    imports = {"hostarch": "gvisor.dev/gvisor/pkg/hostarch"},
+    package = "pagetables",
+    prefix = "parked",
+    template = "//pkg/segment:generic_set",
+    types = {
+        "Key": "hostarch.Addr",
+        "Range": "hostarch.AddrRange",
+        "Value": "parkedTranslation",
+        "Functions": "parkedSetFunctions",
+    },
+)
+
 go_library(
     name = "pagetables",
     srcs = [
@@ -73,6 +88,7 @@ go_library(
         "walker_arm64.go",
         "walker_arm64_64k.go",
         "walker_generic.go",
+        ":parked_set",
         ":walker_empty_amd64",
         ":walker_empty_arm64",
         ":walker_lookup_amd64",
