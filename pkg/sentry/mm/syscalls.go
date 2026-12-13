@@ -57,7 +57,7 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 		return err
 	}
 	mm.activeMu.DowngradeLock()
-	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectPopulate)
+	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
 	mm.activeMu.RUnlock()
 	return err
 }
