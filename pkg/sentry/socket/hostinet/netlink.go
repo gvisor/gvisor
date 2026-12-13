@@ -170,14 +170,20 @@ func extractRoutes(routeMsgs []syscall.NetlinkMessage) ([]inet.Route, error) {
 				inetRoute.SrcAddr = attr.Value
 			case unix.RTA_GATEWAY:
 				inetRoute.GatewayAddr = attr.Value
-			case unix.RTA_OIF:
-				expected := int(binary.Size(inetRoute.OutputInterface))
-				if len(attr.Value) != expected {
-					return nil, fmt.Errorf("RTM_GETROUTE returned RTM_NEWROUTE message with invalid attribute data length (%d bytes, expected %d bytes)", len(attr.Value), expected)
+			case unix.RTA_OIF, unix.RTA_PRIORITY, unix.RTA_TABLE:
+				view := nlmsg.BytesView(attr.Value)
+				v, ok := view.Uint32()
+				if !ok {
+					return nil, fmt.Errorf("RTM_NEWROUTE attribute %d: got %d bytes, want 4", attr.Attr.Type, len(attr.Value))
 				}
-				var outputIF primitive.Int32
-				outputIF.UnmarshalUnsafe(attr.Value)
-				inetRoute.OutputInterface = int32(outputIF)
+				switch attr.Attr.Type {
+				case unix.RTA_OIF:
+					inetRoute.OutputInterface = int32(v)
+				case unix.RTA_PRIORITY:
+					inetRoute.Priority = v
+				case unix.RTA_TABLE:
+					inetRoute.TableID = v
+				}
 			}
 		}
 

@@ -2337,20 +2337,28 @@ TEST(NetlinkRouteTest, NewRouteFamilyMismatch) {
   shortReq.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
   shortReq.hdr.nlmsg_seq = kSeq;
 
-  shortReq.rtm.rtm_family = AF_INET6;
   shortReq.rtm.rtm_table = RT_TABLE_MAIN;
   shortReq.rtm.rtm_protocol = RTPROT_BOOT;
   shortReq.rtm.rtm_scope = RT_SCOPE_UNIVERSE;
   shortReq.rtm.rtm_type = RTN_UNICAST;
 
-  shortReq.nla.nla_type = RTA_GATEWAY;
   shortReq.gateway = gateway;
 
-  for (uint16_t len = 1; len <= sizeof(shortReq.gateway); ++len) {
-    SCOPED_TRACE(len);
-    shortReq.nla.nla_len = sizeof(shortReq.nla) + len;
-    EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &shortReq, sizeof(shortReq)),
-                PosixErrorIs(ERANGE, _));
+  for (int family : {AF_INET, AF_INET6}) {
+    SCOPED_TRACE(family);
+    shortReq.rtm.rtm_family = family;
+    for (int attr : {RTA_GATEWAY, RTA_PREFSRC}) {
+      SCOPED_TRACE(attr);
+      shortReq.nla.nla_type = attr;
+      const int max_len = family == AF_INET ? 3 : 4;
+      for (int len = 1; len <= max_len; ++len) {
+        SCOPED_TRACE(len);
+        shortReq.nla.nla_len = sizeof(shortReq.nla) + len;
+        EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &shortReq,
+                                             sizeof(shortReq)),
+                    PosixErrorIs(ERANGE, _));
+      }
+    }
   }
 
   Link loopback_link = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
@@ -2840,7 +2848,7 @@ TEST(NetlinkRouteTest, NewRouteDestinationShorterThanPrefix) {
   ++req.hdr.nlmsg_seq;
   EXPECT_THAT(
       NetlinkRequestAckOrError(fd, req.hdr.nlmsg_seq, &req, sizeof(req)),
-      PosixErrorIs(EINVAL, _));
+      PosixErrorIs(ERANGE, _));
 }
 
 TEST(NetlinkRouteTest, NewRouteRejectTypeWithNexthop) {
@@ -3217,7 +3225,7 @@ TEST(NetlinkRouteTest, NewRouteTypeOutOfRange) {
               PosixErrorIs(EINVAL, _));
 }
 
-TEST(NetlinkRouteTest, DeleteIpv6RouteIgnoresType) {
+TEST(NetlinkRouteTest, DeleteIpv6RouteIgnoresTypeAndScope) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   SKIP_IF(IsRunningWithHostinet());
 
@@ -3254,7 +3262,7 @@ TEST(NetlinkRouteTest, DeleteIpv6RouteIgnoresType) {
   req.rtm.rtm_dst_len = 48;
   req.rtm.rtm_table = RT_TABLE_MAIN;
   req.rtm.rtm_protocol = RTPROT_BOOT;
-  req.rtm.rtm_scope = RT_SCOPE_UNIVERSE;
+  req.rtm.rtm_scope = RT_SCOPE_LINK;
   req.rtm.rtm_type = RTN_UNICAST;
 
   req.dst_nla.nla_len = sizeof(req.dst_nla) + sizeof(req.dst);
@@ -3265,12 +3273,17 @@ TEST(NetlinkRouteTest, DeleteIpv6RouteIgnoresType) {
   req.oif_nla.nla_type = RTA_OIF;
   req.oif = loopback_link.index;
 
+  req.rtm.rtm_tos = 0x08;
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)),
+              PosixErrorIs(EINVAL, _));
+  req.rtm.rtm_tos = 0;
   ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
 
   req.hdr.nlmsg_type = RTM_DELROUTE;
   req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
   req.hdr.nlmsg_seq = kSeq + 1;
   req.rtm.rtm_type = RTN_UNREACHABLE;
+  req.rtm.rtm_scope = RT_SCOPE_UNIVERSE;
 
   EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq + 1, &req, sizeof(req)));
 }
@@ -3323,6 +3336,18 @@ TEST(NetlinkRouteTest, GetRuleDump) {
                   << ", action=" << static_cast<int>(rule->action) << std::endl;
         // All rules should have a non-zero action.
         EXPECT_NE(rule->action, 0);
+        if (rule->family == AF_INET || rule->family == AF_INET6) {
+          int len = NLMSG_PAYLOAD(hdr, sizeof(*rule));
+          bool found_suppress = false;
+          for (auto* attr = reinterpret_cast<const struct rtattr*>(rule + 1);
+               RTA_OK(attr, len); attr = RTA_NEXT(attr, len)) {
+            if (attr->rta_type == FRA_SUPPRESS_PREFIXLEN) {
+              EXPECT_EQ(RTA_PAYLOAD(attr), sizeof(uint32_t));
+              found_suppress = true;
+            }
+          }
+          EXPECT_TRUE(found_suppress);
+        }
         ruleFound = true;
       },
       false));
@@ -3383,6 +3408,59 @@ TEST_P(NetlinkRouteIpInvariantTest, AddAndRemoveRule) {
   EXPECT_THAT(
       DelLookupInTableRule(family, kTable, kPriority, prefixlen, dst, dst_len),
       PosixErrorIs(ENOENT, _));
+}
+
+TEST(NetlinkRouteTest, RuleMarkAndSuppression) {
+  SKIP_IF(IsRunningWithHostinet());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const DisableSave ds;
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  struct Request {
+    struct nlmsghdr hdr;
+    struct fib_rule_hdr rule;
+    struct nlattr suppress_attr;
+    uint32_t suppress;
+    struct nlattr mark_attr;
+    uint32_t mark;
+    struct nlattr mask_attr;
+    uint32_t mask;
+  } req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = RTM_NEWRULE;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+  req.hdr.nlmsg_seq = kSeq;
+  req.rule.family = AF_INET;
+  req.rule.action = FR_ACT_TO_TBL;
+  req.rule.table = 100;
+  InitNetlinkAttr(&req.suppress_attr, sizeof(req.suppress),
+                  FRA_SUPPRESS_PREFIXLEN);
+  req.suppress = UINT32_MAX;
+  InitNetlinkAttr(&req.mark_attr, sizeof(req.mark), FRA_FWMARK);
+  req.mark = 1;
+  InitNetlinkAttr(&req.mask_attr, sizeof(req.mask), FRA_FWMASK);
+  req.mask = 0xff;
+
+  req.rule.tos = 0x28;
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)),
+              PosixErrorIs(EINVAL, _));
+  req.rule.tos = 0;
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+
+  req.hdr.nlmsg_type = RTM_DELRULE;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  req.hdr.nlmsg_len -= NLA_ALIGN(req.mask_attr.nla_len);
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
+              PosixErrorIs(ENOENT, _));
+  req.mark = 0;
+  EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
 }
 
 // RecvmsgTrunc tests the recvmsg MSG_TRUNC flag with zero length output
@@ -5664,6 +5742,10 @@ TEST_P(NetlinkRouteIpInvariantTest, AddressPrefixRouteMulticastGroup) {
     const struct nlmsghdr* hdr = FindRouteMessage(msgs, RTM_NEWROUTE, family,
                                                   lo.index, prefixlen, prefix);
     ASSERT_NE(hdr, nullptr) << "no RTM_NEWROUTE for the prefix route";
+    if (!v4) {
+      const auto* route = static_cast<const struct rtmsg*>(NLMSG_DATA(hdr));
+      EXPECT_EQ(route->rtm_scope, RT_SCOPE_UNIVERSE);
+    }
     EXPECT_EQ(hdr->nlmsg_pid, 0u);
     EXPECT_EQ(hdr->nlmsg_seq, 0u);
     EXPECT_EQ(hdr->nlmsg_flags, NLM_F_EXCL | NLM_F_CREATE);

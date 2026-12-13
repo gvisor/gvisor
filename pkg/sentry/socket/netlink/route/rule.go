@@ -252,17 +252,21 @@ func readRuleAttrs(h fibRuleHdr, attrs map[uint16]nlmsg.BytesView) (ruleAttrs, *
 			case fraTable:
 				ra.table = n
 			case fraFwmark:
-				ra.mark = &n
+				if n != 0 {
+					ra.mark = &n
+				}
 			case fraFwmask:
 				ra.markMask = &n
 			case fraGoto:
 				ra.gotoPrio = &n
 			case fraSuppressPrefixlen:
-				if int32(n) < 0 {
+				sup := int32(n)
+				if sup < -1 {
 					return ruleAttrs{}, syserr.ErrInvalidArgument
 				}
-				sup := int32(n)
-				ra.suppress = &sup
+				if sup != -1 {
+					ra.suppress = &sup
+				}
 			}
 		case fraProtocol:
 			n, ok := v.Uint8()
@@ -294,6 +298,10 @@ func readRuleAttrs(h fibRuleHdr, attrs map[uint16]nlmsg.BytesView) (ruleAttrs, *
 		default:
 			return ruleAttrs{}, syserr.ErrNotSupported
 		}
+	}
+	if ra.mark != nil && ra.markMask == nil {
+		mask := ^uint32(0)
+		ra.markMask = &mask
 	}
 	return ra, nil
 }
@@ -337,10 +345,6 @@ func newRule(ns *netstack.Stack, flags uint16, h fibRuleHdr, attrs map[uint16]nl
 	}
 	if ra.mark != nil {
 		r.Mark = *ra.mark
-		if r.Mark != 0 {
-			// A non-zero mark compares every bit unless a mask says otherwise.
-			r.MarkMask = 0xffffffff
-		}
 	}
 	if ra.markMask != nil {
 		r.MarkMask = *ra.markMask
@@ -387,7 +391,6 @@ func ruleMatchOf(h fibRuleHdr, ra ruleAttrs) stack.RuleMatch {
 		InputName: ra.iif,
 		OutName:   ra.oif,
 		Mark:      ra.mark,
-		MarkMask:  ra.markMask,
 		Goto:      ra.gotoPrio,
 		Protocol:  ra.protocol,
 		Suppress:  ra.suppress,
@@ -396,6 +399,9 @@ func ruleMatchOf(h fibRuleHdr, ra ruleAttrs) stack.RuleMatch {
 		SrcLen:    h.srcLen,
 		DstLen:    h.dstLen,
 		TOS:       h.tos,
+	}
+	if ra.markMask != nil && *ra.markMask != 0 {
+		m.MarkMask = ra.markMask
 	}
 	if ra.priority != nil {
 		m.Priority, m.HasPrio = *ra.priority, true
@@ -451,9 +457,7 @@ func putRule(ms *nlmsg.MessageSet, family uint8, r stack.PolicyRule, nics map[st
 	}
 	m.Put(primitive.AsByteSlice(h.bytes()))
 	m.PutAttr(fraTable, primitive.AllocateUint32(r.Table))
-	if r.SuppressPrefixLen >= 0 {
-		m.PutAttr(fraSuppressPrefixlen, primitive.AllocateUint32(uint32(r.SuppressPrefixLen)))
-	}
+	m.PutAttr(fraSuppressPrefixlen, primitive.AllocateUint32(uint32(r.SuppressPrefixLen)))
 	if r.InputName != "" {
 		m.PutAttrString(fraIifname, r.InputName)
 	}

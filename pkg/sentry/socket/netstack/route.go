@@ -67,6 +67,9 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 	case linux.AF_INET:
 		zero = tcpip.IPv4Zero
 	case linux.AF_INET6:
+		if rtMsg.TOS != 0 {
+			return routeRequest{}, syserr.ErrInvalidArgument
+		}
 		zero = tcpip.IPv6Zero
 	default:
 		return routeRequest{}, syserr.ErrNotSupported
@@ -88,7 +91,10 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 		attrs = rest
 		switch ahdr.Type {
 		case linux.RTA_DST:
-			if (!req.v6 && len(value) < header.IPv4AddressSize) || len(value)*8 < int(rtMsg.DstLen) {
+			if !req.v6 && len(value) < header.IPv4AddressSize {
+				return routeRequest{}, syserr.ErrRange
+			}
+			if len(value)*8 < int(rtMsg.DstLen) {
 				return routeRequest{}, syserr.ErrInvalidArgument
 			}
 			if len(value) < len(zero) {
@@ -112,10 +118,7 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 			oif = v
 		case linux.RTA_GATEWAY:
 			if len(value) < len(zero) {
-				if req.v6 {
-					return routeRequest{}, syserr.ErrRange
-				}
-				return routeRequest{}, syserr.ErrInvalidArgument
+				return routeRequest{}, syserr.ErrRange
 			}
 			gateway = value[:len(zero)]
 		case linux.RTA_PRIORITY:
@@ -127,7 +130,7 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 			req.priority = v
 		case linux.RTA_PREFSRC:
 			if len(value) < len(zero) {
-				return routeRequest{}, syserr.ErrInvalidArgument
+				return routeRequest{}, syserr.ErrRange
 			}
 			prefSrc = value[:len(zero)]
 		case linux.RTA_TABLE:
@@ -288,12 +291,14 @@ func (s *Stack) loopbackID() tcpip.NICID {
 // RTM_GETROUTE reports.
 func makeInetRoute(rt tcpip.Route) (inet.Route, bool) {
 	dstAddr := rt.Destination.Masked().Addr()
-	var family uint8
+	var family, scope uint8
 	switch dstAddr.BitLen() {
 	case header.IPv4AddressSizeBits:
 		family = linux.AF_INET
+		scope = rt.EffectiveScope(rt.Gateway.BitLen() != 0)
 	case header.IPv6AddressSizeBits:
 		family = linux.AF_INET6
+		scope = linux.RT_SCOPE_UNIVERSE
 	default:
 		log.Warningf("Unknown network protocol in route %+v", rt)
 		return inet.Route{}, false
@@ -305,7 +310,7 @@ func makeInetRoute(rt tcpip.Route) (inet.Route, bool) {
 		TOS:             rt.TOS,
 		TableID:         rt.TableID(),
 		Protocol:        rt.Protocol,
-		Scope:           rt.EffectiveScope(rt.Gateway.BitLen() != 0),
+		Scope:           scope,
 		Type:            uint8(rt.RouteType()),
 		Flags:           rt.Flags,
 		DstAddr:         dstAddr.AsSlice(),
@@ -334,7 +339,7 @@ func (s *Stack) RemoveRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Err
 		Metric:      req.priority,
 		Type:        tcpip.RouteType(req.msgType),
 		Scope:       req.msgScope,
-		HasScope:    req.msgScope != linux.RT_SCOPE_NOWHERE,
+		HasScope:    !req.v6 && req.msgScope != linux.RT_SCOPE_NOWHERE,
 		Protocol:    req.route.Protocol,
 		Gateway:     req.route.Gateway,
 		NIC:         req.route.NIC,
