@@ -175,6 +175,7 @@ type subprocess struct {
 	syscallThread   *syscallThread
 
 	// The constructor owns the leader's terminal wait until publication.
+	// Guest contexts can only be acquired after publication.
 	published bool
 
 	ordinaryLeaderWait sync.Once
@@ -707,7 +708,9 @@ func (s *subprocess) markDead() bool {
 	if !s.dead.CompareAndSwap(false, true) {
 		return false
 	}
-	s.wakeAllContexts()
+	if s.published {
+		s.wakeAllContexts()
+	}
 	return true
 }
 

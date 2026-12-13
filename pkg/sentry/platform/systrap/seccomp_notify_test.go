@@ -959,6 +959,9 @@ func checkBusyWorkerStackRollback(t *testing.T, start func(*testing.T, *subproce
 	if c == nil {
 		return
 	}
+	if got := c.sharedContext.Load().state(); got != sysmsg.ContextStateUnexpectedDeath {
+		t.Errorf("context state after published subprocess died: got %v, want %v", got, sysmsg.ContextStateUnexpectedDeath)
+	}
 	sp.Release()
 	owner.released = true
 	checkBusySentryRegions(t, mf, held, true)
