@@ -156,41 +156,17 @@ func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
 	return p.updateWithBootSample(parked, boot)
 }
 
-// updateDelegated runs ordinary calibration after priming has been retired.
-// If monotonic is still provisional (seeded from a single boot sample) and a
-// parked update arrives within ApproxUpdateInterval (for example during
-// save-resume), it passes parked=false to monotonic so errorAdjust preserves
-// VDSO continuity instead of stepping backwards to actual.BaseRef.
 func (p *PrimedCalibratedClocks) updateDelegated(parked bool) UpdateResult {
 	if !parked || !p.inner.monotonic.provisional() {
 		return p.inner.Update(parked)
 	}
 	var res UpdateResult
-	monoParked := !p.withinProvisionalInterval(p.inner.monotonic)
-	res.Monotonic, res.MonotonicOk = p.inner.monotonic.Update(monoParked)
+	res.Monotonic, res.MonotonicOk = p.inner.monotonic.Update(false)
 	res.Realtime, res.RealtimeOk = p.inner.realtime.Update(parked)
 	if p.inner.monotonicRaw != nil {
 		res.MonotonicRaw, res.MonotonicRawOk = p.inner.monotonicRaw.Update(parked)
 	}
 	return res
-}
-
-// +checklocksexclude:c.mu
-func (p *PrimedCalibratedClocks) withinProvisionalInterval(c *CalibratedClock) bool {
-	c.mu.RLock()
-	if !c.ready || len(c.ref.samples) >= 2 {
-		c.mu.RUnlock()
-		return false
-	}
-	baseCycles := c.params.BaseCycles
-	freq := c.params.Frequency
-	nowCycles := c.ref.Cycles()
-	c.mu.RUnlock()
-	if freq == 0 || nowCycles < baseCycles {
-		return false
-	}
-	elapsedNS, ok := muldiv64(uint64(nowCycles-baseCycles), uint64(stdtime.Second.Nanoseconds()), freq)
-	return ok && elapsedNS < uint64(ApproxUpdateInterval.Nanoseconds())
 }
 
 // updateWithBootSample handles the amd64 startup path where counter frequency
