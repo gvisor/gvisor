@@ -32,6 +32,8 @@ type fakePrimedRefClocks struct {
 	rawNS       ReferenceNS
 	overhead    TSCValue
 	fail        *ClockID
+	beforeMono  func()
+	afterMono   func()
 	onRawSample func()
 }
 
@@ -63,6 +65,12 @@ func (f *fakePrimedRefClocks) referenceLocked(c ClockID) ReferenceNS {
 
 // Sample implements referenceClocks.Sample.
 func (f *fakePrimedRefClocks) Sample(c ClockID) (sample, error) {
+	if c == Monotonic && f.beforeMono != nil {
+		f.beforeMono()
+	}
+	if c == Monotonic && f.afterMono != nil {
+		defer f.afterMono()
+	}
 	if c == MonotonicRaw && f.onRawSample != nil {
 		f.onRawSample()
 	}
@@ -386,6 +394,40 @@ func TestPrimeClockFromBootSampleRejectsInvalidIntervalsAndRecoversAtOneSecond(t
 			t.Fatalf("expected 1 s fallback update to succeed, got mono=%v real=%v", res2.MonotonicOk, res2.RealtimeOk)
 		}
 	})
+}
+
+func TestBootCalibrationRetriesDelayedSamples(t *testing.T) {
+	const freq = 3_000_000_000
+	fake := &fakePrimedRefClocks{}
+	delay := func() { fake.advance(20*stdtime.Microsecond, freq) }
+	fake.beforeMono = sync.OnceFunc(delay)
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+	fake.advance(stdtime.Millisecond, freq)
+	p.Update(true)
+
+	fake.advance(10*stdtime.Millisecond, freq)
+	fake.afterMono = sync.OnceFunc(delay)
+	res := p.Update(false)
+	if !res.MonotonicOk || !res.RealtimeOk || res.Monotonic.Frequency != freq || res.Realtime.Frequency != freq || res.Monotonic.BaseRef != fake.monoNS {
+		t.Fatalf("prime after sampling delays = %+v, want both clocks at %d Hz with monotonic base %d", res, freq, fake.monoNS)
+	}
+}
+
+func TestBootCalibrationRejectsPersistentlySlowSamples(t *testing.T) {
+	const freq = 3_000_000_000
+	fake := &fakePrimedRefClocks{}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+	fake.advance(10*stdtime.Millisecond, freq)
+	fake.afterMono = func() { fake.advance(20*stdtime.Microsecond, freq) }
+	if res := p.Update(true); res.MonotonicOk || res.RealtimeOk || p.PrimingPending() {
+		t.Fatalf("unbounded boot sample produced parameters or stayed pending: %+v", res)
+	}
+
+	fake.afterMono = nil
+	fake.advance(ApproxUpdateInterval, freq)
+	if res := p.Update(false); !res.MonotonicOk || !res.RealtimeOk || res.Monotonic.Frequency != freq || res.Realtime.Frequency != freq {
+		t.Fatalf("calibration after sampling delays = %+v, want both clocks at %d Hz", res, freq)
+	}
 }
 
 func TestBootCalibrationRejectsHostSuspend(t *testing.T) {

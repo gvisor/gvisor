@@ -32,12 +32,17 @@ const (
 	// for boot-time frequency seeding at 0.5% (at most ~5 ms drift over the
 	// first 1 s interval, well inside MaxClockError = 250 ms).
 	maxBootRelSpreadDiv = 200
+
+	// Split the allowed uncertainty at the shortest boot interval equally
+	// between the two CLOCK_BOOTTIME brackets.
+	maxBootSkew = ReferenceNS(minBootSampleInterval / maxBootRelSpreadDiv)
 )
 
 type bootClockSample struct {
-	samp     sample
-	boottime ReferenceNS
-	valid    bool
+	samp       sample
+	bootBefore ReferenceNS
+	bootAfter  ReferenceNS
+	valid      bool
 }
 
 // PrimedCalibratedClocks wraps CalibratedClocks so VDSO timekeeping parameters
@@ -84,7 +89,13 @@ func newPrimedCalibratedClocks(inner *CalibratedClocks, knownFreq uint64) *Prime
 		primingPending: true,
 	}
 	if knownFreq == 0 {
-		samp := captureBootSample(inner.monotonic)
+		c := inner.monotonic
+		c.mu.Lock()
+		samp, err := captureBootSample(c)
+		c.mu.Unlock()
+		if err != nil {
+			return p
+		}
 		p.bootMu.Lock()
 		p.bootMonotonic = samp
 		p.bootMu.Unlock()
@@ -92,19 +103,33 @@ func newPrimedCalibratedClocks(inner *CalibratedClocks, knownFreq uint64) *Prime
 	return p
 }
 
-// +checklocksexclude:c.mu
-func captureBootSample(c *CalibratedClock) bootClockSample {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	start, err := c.ref.clocks.clockGettime(Boottime)
-	if err != nil {
-		return bootClockSample{}
+// captureBootSample bounds the delay between the monotonic sample and
+// either boottime read, including retries in lowOverheadSample. If only
+// the bracket fails, the monotonic sample can still anchor calibration.
+//
+// +checklocks:c.mu
+func captureBootSample(c *CalibratedClock) (bootClockSample, error) {
+	var b bootClockSample
+	for range maxSampleLoops {
+		before, beforeErr := c.ref.clocks.clockGettime(Boottime)
+		samp, err := c.ref.lowOverheadSample()
+		if err != nil {
+			return bootClockSample{}, err
+		}
+		b.samp = samp
+		if beforeErr != nil {
+			break
+		}
+		after, err := c.ref.clocks.clockGettime(Boottime)
+		if err != nil {
+			break
+		}
+		if after >= before && after-before <= maxBootSkew/2 {
+			b.bootBefore, b.bootAfter, b.valid = before, after, true
+			break
+		}
 	}
-	samp, err := c.ref.lowOverheadSample()
-	if err != nil {
-		return bootClockSample{}
-	}
-	return bootClockSample{samp: samp, boottime: start, valid: true}
+	return b, nil
 }
 
 // PrimingPending reports whether boot-time priming has not yet completed or
@@ -180,7 +205,7 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 		p.takeFirstPriming()
 		return p.inner.Update(parked)
 	}
-	newest, err := c.ref.lowOverheadSample()
+	latest, err := captureBootSample(c)
 	if err != nil {
 		c.mu.Unlock()
 		p.takeFirstPriming()
@@ -190,6 +215,7 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	// creation, retain a single sample so normal 1s recovery remains intact,
 	// keep primingPending armed for a follow-up Prime call at kernel start,
 	// and do not publish unvalidated parameters.
+	newest := latest.samp
 	elapsed := newest.ref - boot.samp.ref
 	if elapsed >= 0 && elapsed < ReferenceNS(minBootSampleInterval) {
 		if len(c.ref.samples) == 0 {
@@ -208,11 +234,9 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 		return p.inner.Update(parked)
 	}
 
-	// Host boottime brackets both monotonic samples and includes suspend,
-	// during which the counter may keep running. Limit the uncertainty to
-	// the allowed spread at the shortest accepted boot interval.
-	end, err := c.ref.clocks.clockGettime(Boottime)
-	if err != nil || (end-claimedBoot.boottime-elapsed).Magnitude() > ReferenceNS(minBootSampleInterval/maxBootRelSpreadDiv) {
+	// The outer boottime interval includes any suspend between samples,
+	// during which the counter may keep running but monotonic time stops.
+	if !latest.valid || (latest.bootAfter-claimedBoot.bootBefore-elapsed).Magnitude() > maxBootSkew {
 		// An early update may also have saved pre-suspend anchors.
 		c.ref.samples = append(c.ref.samples[:0], newest)
 		c.mu.Unlock()
