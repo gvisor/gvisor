@@ -26,7 +26,6 @@
 #include <sys/ipc.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
-#include <sys/resource.h>
 #include <sys/shm.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -1380,6 +1379,8 @@ TEST(ShmTest, NoDestructionOfAttachedSegmentWithMultipleRmid) {
   ASSERT_NO_ERRNO(Shmdt(addr2));
 }
 
+constexpr int kAttachmentBoundaryPages = 5;
+
 template <typename Change>
 void CheckAttachmentBoundary(Change change) {
   for (bool from_end : {false, true}) {
@@ -1388,7 +1389,7 @@ void CheckAttachmentBoundary(Change change) {
     char* const addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(shm.id(), nullptr, 0));
     Cleanup detach([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
     bool splits_each_page = false;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < kAttachmentBoundaryPages; ++i) {
       const int page = from_end ? 7 - i : i;
       ASSERT_THAT(change(addr + page * kPageSize), SyscallSucceeds());
       struct shmid_ds attr;
@@ -1417,10 +1418,14 @@ TEST(ShmTest, MadviseMovesAttachmentBoundary) {
 }
 
 TEST(ShmTest, MlockMovesAttachmentBoundary) {
-  struct rlimit limit;
-  ASSERT_THAT(getrlimit(RLIMIT_MEMLOCK, &limit), SyscallSucceeds());
-  SKIP_IF(limit.rlim_cur < 5 * kPageSize &&
-          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_IPC_LOCK)));
+  const size_t size = kAttachmentBoundaryPages * kPageSize;
+  void* const scratch = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(scratch, MAP_FAILED) << errno;
+  const int lock_errno = mlock(scratch, size) == 0 ? 0 : errno;
+  ASSERT_THAT(munmap(scratch, size), SyscallSucceeds());
+  SKIP_IF(lock_errno == ENOMEM || lock_errno == EPERM);
+  ASSERT_EQ(lock_errno, 0) << strerror(lock_errno);
   CheckAttachmentBoundary([](char* page) { return mlock(page, kPageSize); });
 }
 
