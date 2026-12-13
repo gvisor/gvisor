@@ -717,8 +717,9 @@ func TestOuterIPv4DFRespectsRouteMTU(t *testing.T) {
 		{"fits link", 1, 0, 1450, 1},
 		{"exceeds link", 1, 0, 1451, 0},
 		{"fits link below route MTU", 1, 1600, 1450, 1},
-		{"exceeds link below route MTU", 1, 1600, 1451, 0},
+		{"exceeds link below route MTU", 1, 1600, 1451, 1},
 		{"fragmentation allowed", 0, 0, 1451, 2},
+		{"fragmentation at route MTU", 0, 1200, 1151, 2},
 		{"fits route", 1, 1200, 1150, 1},
 		{"exceeds route", 1, 1200, 1151, 0},
 	} {

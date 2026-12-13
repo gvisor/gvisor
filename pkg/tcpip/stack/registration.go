@@ -58,6 +58,9 @@ type NetworkPacketInfo struct {
 
 	// IsForwardedPacket is true if the packet is being forwarded.
 	IsForwardedPacket bool
+
+	// IsPMTUProbe requests the outgoing link MTU instead of the route MTU.
+	IsPMTUProbe bool
 }
 
 // TransportErrorKind enumerates error types that are handled by the transport

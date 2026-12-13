@@ -171,7 +171,7 @@ type PacketBuffer struct {
 	// coalesced into an incoming packet, or zero.
 	GROSegmentSize uint16
 
-	// NetworkPacketInfo holds an incoming packet's network-layer information.
+	// NetworkPacketInfo holds the packet's network-layer information.
 	NetworkPacketInfo NetworkPacketInfo
 
 	// Mark is the mark value of this packet.

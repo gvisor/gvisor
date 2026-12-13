@@ -490,7 +490,6 @@ func (e *endpoint) addIPHeader(srcAddr, dstAddr netip.Addr, pkt *stack.PacketBuf
 		Options:     options,
 	}
 	if params.DF {
-		// Treat want and do the same.
 		fields.Flags = header.IPv4FlagDontFragment
 	} else {
 		// RFC 6864 section 4.3 mandates uniqueness of ID values for
@@ -690,7 +689,13 @@ func (e *endpoint) writePacketPostRouting(r *stack.Route, pkt *stack.PacketBuffe
 
 	stats := e.stats.ip
 
-	networkMTU, err := calculateNetworkMTU(e.nic.MTU(), uint32(len(pkt.NetworkHeader().Slice())))
+	var mtu uint32
+	if pkt.NetworkPacketInfo.IsPMTUProbe {
+		mtu = e.nic.MTU()
+	} else {
+		mtu = r.MTU() + header.IPv4MinimumSize
+	}
+	networkMTU, err := calculateNetworkMTU(mtu, uint32(len(pkt.NetworkHeader().Slice())))
 	if err != nil {
 		stats.OutgoingPacketErrors.Increment()
 		return err
@@ -856,7 +861,7 @@ func (e *endpoint) forwardPacketWithRoute(route *stack.Route, pkt *stack.PacketB
 		// while sending the packet and returns this error iff fragmentation is
 		// necessary and the bit is also set.
 		_ = e.protocol.returnError(&icmpReasonFragmentationNeeded{
-			mtu: forwardToEp.nic.MTU(),
+			mtu: route.MTU() + header.IPv4MinimumSize,
 		}, pkt, false /* deliveredLocally */)
 		return &ip.ErrMessageTooLong{}
 	case *tcpip.ErrNoBufferSpace:
