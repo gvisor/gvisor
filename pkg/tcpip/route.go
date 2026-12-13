@@ -28,10 +28,14 @@ const (
 // Linux. Type 0 stands for a unicast route.
 type RouteType uint8
 
-// Route types that the stack can route.
+// Route types recognized by the stack.
 const (
 	// RouteTypeUnicast is a route to a gateway or a link.
 	RouteTypeUnicast RouteType = 1
+	// RouteTypeLocal identifies a destination on the host.
+	RouteTypeLocal RouteType = 2
+	// RouteTypeBroadcast identifies a broadcast destination.
+	RouteTypeBroadcast RouteType = 3
 	// RouteTypeBlackhole drops a packet without a reply. A local sender gets
 	// EINVAL.
 	RouteTypeBlackhole RouteType = 6

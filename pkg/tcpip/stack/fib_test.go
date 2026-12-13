@@ -605,6 +605,47 @@ func TestProxyARPSkipsProbesMulticastAndLoopback(t *testing.T) {
 	}
 }
 
+func TestReversePathRequiresUnicastSource(t *testing.T) {
+	s := newFibStack(t)
+	dst := fibAddr(10, 0, 0, 2)
+	local := fibAddr(198, 51, 100, 9)
+	broadcast := fibAddr(198, 51, 100, 10)
+	unicast := fibAddr(198, 51, 100, 11)
+	for _, tc := range []struct {
+		src netip.Addr
+		typ tcpip.RouteType
+	}{
+		{local, tcpip.RouteTypeLocal},
+		{broadcast, tcpip.RouteTypeBroadcast},
+		{unicast, tcpip.RouteTypeUnicast},
+	} {
+		s.AddRoute(tcpip.Route{
+			Destination: tcpip.FullPrefix(tc.src),
+			NIC:         fibEth0,
+			RouteAttrs:  tcpip.RouteAttrs{Table: tcpip.RouteTableLocal, Type: tc.typ},
+		})
+	}
+	for _, tc := range []struct {
+		src         netip.Addr
+		acceptLocal bool
+		want        bool
+	}{
+		{local, false, false},
+		{local, true, true},
+		{broadcast, false, false},
+		{broadcast, true, false},
+		{unicast, false, true},
+		{dst, true, true},
+		{fibAddr(10, 0, 0, 255), true, false},
+	} {
+		for _, mode := range []stack.ReversePathMode{stack.ReversePathStrict, stack.ReversePathLoose} {
+			if got := s.ReversePathValid(fibEth0, tc.src, dst, 0, ipv4.ProtocolNumber, mode, tc.acceptLocal); got != tc.want {
+				t.Errorf("source=%s mode=%d acceptLocal=%t: got %t, want %t", tc.src, mode, tc.acceptLocal, got, tc.want)
+			}
+		}
+	}
+}
+
 // TestReversePathSeesAddressChanges checks that the reverse path check follows
 // the addresses of the NICs. An address of the host is not a valid source, and
 // the stack remembers the addresses between packets, so a change must reach the

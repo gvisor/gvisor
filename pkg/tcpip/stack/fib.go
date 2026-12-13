@@ -717,8 +717,13 @@ func (s *Stack) ReversePathValid(inNIC tcpip.NICID, src, dst netip.Addr, mark ui
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, n := range s.nics {
-		if n.Enabled() && n.hasAddress(proto, src) {
-			return acceptLocal
+		if !n.Enabled() {
+			continue
+		}
+		if ep := n.getAddressOrCreateTempInner(proto, src, false, NeverPrimaryEndpoint); ep != nil {
+			local := acceptLocal && src != header.IPv4Broadcast && !header.IsIPv4SubnetBroadcast(ep.Subnet(), src)
+			ep.DecRef()
+			return local
 		}
 	}
 	s.routeMu.RLock()
@@ -735,6 +740,13 @@ func (s *Stack) ReversePathValid(inNIC tcpip.NICID, src, dst netip.Addr, mark ui
 	for route := range s.fibRoutes(&l) {
 		if nic, ok := s.nics[route.NIC]; !ok || !nic.Enabled() { // +checklocksforce: the loop body runs with s.mu held
 			continue
+		}
+		switch route.RouteType() {
+		case tcpip.RouteTypeLocal:
+			return acceptLocal
+		case tcpip.RouteTypeUnicast:
+		default:
+			return false
 		}
 		if linkLocal && route.NIC != inNIC {
 			continue
