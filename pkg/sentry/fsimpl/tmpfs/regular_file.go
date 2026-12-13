@@ -117,6 +117,13 @@ type regularFile struct {
 	// Readers that do not require consistency (like Stat) may read the
 	// value atomically without holding either lock.
 	size atomicbitops.Uint64
+
+	// pages is the number of pages allocated in data. It must be equal to the
+	// number of pages reported by data.Span().
+	//
+	// +checkatomic
+	// +checklocks:dataMu
+	pages atomicbitops.Uint64
 }
 
 // newRegularFile creates a new regular file.
@@ -284,6 +291,7 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 	// and can remove them.
 	rf.dataMu.Lock()
 	decPages := rf.data.Truncate(newSize, rf.inode.fs.mf)
+	rf.subPagesLocked(decPages)
 	rf.unaccountPages(decPages)
 	rf.dataMu.Unlock()
 	return nil
@@ -463,6 +471,7 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	// rf.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.
 	rf.adjustPageAcct(pagesToFill, pagesAlloced)
+	rf.addPagesLocked(pagesAlloced)
 
 	// translateRange bounds how far Translate extends the returned translation
 	// over pages that are *already* present, beyond the allocation-bounded
@@ -571,7 +580,7 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 			newSize = curPgEnd
 		}
 		required := memmap.MappableRange{Start: curPgStart, End: curPgEnd}
-		if err := f.allocateLocked(ctx, mode, newSize, required, memCgID); err != nil {
+		if err := f.allocateLocked(ctx, mode, newSize, end, required, memCgID); err != nil {
 			return err
 		}
 		// This loop can take a long time to process, so periodically check for
@@ -590,9 +599,14 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 // - rf.inode.mu is locked.
 // - required must be page-aligned.
 // - required.Start < newSize <= required.End.
-func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64, required memmap.MappableRange, memCgID uint32) error {
+// - newSize <= end.
+func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize, end uint64, required memmap.MappableRange, memCgID uint32) error {
 	rf.dataMu.Lock()
 	defer rf.dataMu.Unlock()
+
+	if end > rf.size.RacyLoad() && rf.seals&linux.F_SEAL_GROW != 0 {
+		return linuxerr.EPERM
+	}
 
 	// We must allocate pages in the range specified by offset and length.
 	// Even if newSize <= oldSize, there might not be actual memory backing this
@@ -625,6 +639,7 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize uint64,
 	// f.data.Fill() may fail mid-way. We still want to account any pages that
 	// were allocated, irrespective of an error.
 	rf.adjustPageAcct(pagesToFill, pagesAlloced)
+	rf.addPagesLocked(pagesAlloced)
 	if err != nil && err != io.EOF {
 		return err
 	}
@@ -775,6 +790,24 @@ func (fd *regularFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 	}
 	fd.off = offset
 	return offset, nil
+}
+
+// +checklocks:rf.dataMu
+func (rf *regularFile) addPagesLocked(n uint64) {
+	if n > 0 {
+		rf.pages.Store(rf.pages.RacyLoad() + n)
+	}
+}
+
+// +checklocks:rf.dataMu
+func (rf *regularFile) subPagesLocked(n uint64) {
+	if n > 0 {
+		cur := rf.pages.RacyLoad()
+		if cur < n {
+			panic(fmt.Sprintf("deallocating more pages than allocated: rf.pages = %d, n = %d", cur, n))
+		}
+		rf.pages.Store(cur - n)
+	}
 }
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
@@ -1021,6 +1054,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 
 			// Write to that memory as usual.
 			seg, gap = rw.file.data.Insert(gap, gapMR, fr.Start), fsutil.FileRangeGapIterator{}
+			rw.file.addPagesLocked(pagesReserved)
 		default:
 			panic("unreachable")
 		}
