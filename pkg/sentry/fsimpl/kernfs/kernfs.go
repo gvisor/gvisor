@@ -658,7 +658,13 @@ func (d *Dentry) LandlockSlot() vfs.LandlockSlot {
 }
 
 // OnZeroWatches implements vfs.Dentry.OnZeroWatches.
-func (d *Dentry) OnZeroWatches(context.Context) {}
+//
+// Inodes that retain state for watches can release it even after dentry eviction.
+func (d *Dentry) OnZeroWatches(ctx context.Context) {
+	if inode, ok := d.inode.(interface{ OnZeroWatches(context.Context) }); ok {
+		inode.OnZeroWatches(ctx)
+	}
+}
 
 // insertChild inserts child into the vfs dentry cache with the given name under
 // this dentry. This does not update the directory inode, so calling this on its

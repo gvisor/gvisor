@@ -1668,6 +1668,92 @@ func TestShmLimitRetiredInodeMetadata(t *testing.T) {
 	}
 }
 
+func TestShmLimitListingDoesNotCacheInodes(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	const dirPath = "/proc/sys/kernel"
+	dir := sysDirAt(t, s, dirPath)
+	dirents := s.ListDirents(s.PathOpAtRoot(dirPath)).Dirents()
+
+	for _, name := range []string{"shmall", "shmmax", "shmmni"} {
+		inode, err := dir.StaticDirectory.Lookup(s.Ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inode.DecRef(s.Ctx)
+		entry := inode.(*shmLimitEntry)
+
+		entry.mu.Lock()
+		cached := len(entry.files)
+		entry.mu.Unlock()
+		if cached != 0 {
+			t.Errorf("listing %s cached %d %s inodes", dirPath, cached, name)
+		}
+
+		file, err := dir.Lookup(s.Ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := file.(*shmLimitFile).Ino(), dirents[name].Ino; got != want {
+			t.Errorf("%s lookup inode = %d, directory inode = %d", name, got, want)
+		}
+		file.DecRef(s.Ctx)
+
+		entry.mu.Lock()
+		cached = len(entry.files)
+		entry.mu.Unlock()
+		if cached != 0 {
+			t.Errorf("last DecRef left %d %s inodes cached", cached, name)
+		}
+	}
+}
+
+func TestShmLimitWatchOutlivesDentry(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	dir := sysDirAt(t, s, "/proc/sys/kernel")
+	dir.fs.MaxCachedDentries = 0
+	dir.fs.EvictCachedDentries(s.Ctx)
+	ctx := vfs.WithMountNamespace(s.Ctx, s.MntNs)
+	inotifyFD, err := vfs.NewInotifyFD(ctx, s.VFS, linux.O_NONBLOCK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inotifyFD.DecRef(ctx)
+	ino := inotifyFD.Impl().(*vfs.Inotify)
+	pop := s.PathOpAtRoot("/proc/sys/kernel/shmall")
+
+	watched := s.GetDentryOrDie(pop)
+	wd := ino.AddWatch(watched.Dentry(), linux.IN_OPEN)
+	watched.DecRef(s.Ctx)
+	if !watched.Dentry().IsDead() {
+		t.Fatal("watched dentry was not evicted")
+	}
+
+	again := s.GetDentryOrDie(pop)
+	got := ino.AddWatch(again.Dentry(), linux.IN_OPEN)
+	again.DecRef(s.Ctx)
+	if got != wd {
+		t.Fatalf("watch after dentry eviction = %d, want %d", got, wd)
+	}
+
+	inode, err := dir.Lookup(s.Ctx, "shmall")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inode.DecRef(s.Ctx)
+
+	if err := ino.RmWatch(ctx, wd); err != nil {
+		t.Fatal(err)
+	}
+	if inode.TryIncRef() {
+		inode.DecRef(s.Ctx)
+		t.Error("last watch removal kept the idle shmall inode alive")
+	}
+}
+
 func TestShmLimitReleasesRetiredInode(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()

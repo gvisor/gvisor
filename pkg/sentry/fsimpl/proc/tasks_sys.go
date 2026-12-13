@@ -255,9 +255,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"pid_max":            fs.newInode(ctx, root, 0644, newStaticFile(fmt.Sprintf("%d\n", kernel.TasksLimit))),
 			"randomize_va_space": fs.newInode(ctx, root, 0644, newStaticFile("2\n")),
 			"sem":                fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\t%d\t%d\t%d\n", linux.SEMMSL, linux.SEMMNS, linux.SEMOPM, linux.SEMMNI))),
-			"shmall":             fs.newShmLimitEntry(ctx, root, "shmall"),
-			"shmmax":             fs.newShmLimitEntry(ctx, root, "shmmax"),
-			"shmmni":             fs.newShmLimitEntry(ctx, root, "shmmni"),
+			"shmall":             fs.newShmLimitEntry(ctx, root, shmAll),
+			"shmmax":             fs.newShmLimitEntry(ctx, root, shmMax),
+			"shmmni":             fs.newShmLimitEntry(ctx, root, shmMni),
 			"msgmni":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNI)),
 			"msgmax":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMAX)),
 			"msgmnb":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNB)),
@@ -389,9 +389,17 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 	panic(fmt.Sprintf("unknown /proc/sys directory %q", path))
 }
 
-func (fs *filesystem) newShmLimitEntry(ctx context.Context, root *auth.Credentials, name string) kernfs.Inode {
-	e := &shmLimitEntry{fs: fs, name: name}
-	e.InitRefs()
+// +stateify savable
+type shmLimit uint64
+
+const (
+	shmAll shmLimit = iota
+	shmMax
+	shmMni
+)
+
+func (fs *filesystem) newShmLimitEntry(ctx context.Context, root *auth.Credentials, limit shmLimit) kernfs.Inode {
+	e := &shmLimitEntry{limit: limit}
 	e.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
 	return e
 }
@@ -399,74 +407,110 @@ func (fs *filesystem) newShmLimitEntry(ctx context.Context, root *auth.Credentia
 // +stateify savable
 type shmLimitEntry struct {
 	kernfs.DynamicBytesFile
-	shmLimitEntryRefs
-	fs   *filesystem
-	name string
+	limit shmLimit
 
 	mu sync.Mutex `state:"nosave"`
 
+	// files holds one reference per inode until its last lookup reference
+	// and its last inotify watch are both gone.
+	//
 	// +checklocks:mu
 	files map[*kernel.IPCSysctls]*shmLimitFile
 }
 
-// DecRef implements kernfs.Inode.DecRef.
-//
-// +checklocksexclude:e.mu
-func (e *shmLimitEntry) DecRef(context.Context) {
-	e.shmLimitEntryRefs.DecRef(func() {
-		e.mu.Lock()
-		defer e.mu.Unlock()
-		for sysctls, f := range e.files {
-			sysctls.Unregister(f)
-		}
-		e.files = nil
-	})
+// inodeNumber uses the upper half of the inode number space, separate from
+// the sequential numbers allocated by kernfs. The two low bits identify
+// the limit, so directory iteration needs no per-namespace cache.
+func (e *shmLimitEntry) inodeNumber(ns *kernel.IPCNamespace) uint64 {
+	return 1<<63 | ns.GetInode().Ino()<<2 | uint64(e.limit)
 }
 
+// +checklocksexclude:e.mu
 func (e *shmLimitEntry) lookup(ctx context.Context, ns *kernel.IPCNamespace) *shmLimitFile {
 	sysctls := ns.Sysctls()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if f, ok := e.files[sysctls]; ok {
+		f.IncRef()
 		return f
 	}
 	uid, gid := sysctls.Owner()
 	f := &shmLimitFile{entry: e, sysctls: sysctls}
-	f.InitWithIDs(ctx, uid, gid, e.DevMajor(), e.DevMinor(), e.fs.NextIno(), nil, 0644)
+	f.InitWithIDs(ctx, uid, gid, e.DevMajor(), e.DevMinor(), e.inodeNumber(ns), nil, 0644)
+	f.InitRefs()
 	if e.files == nil {
 		e.files = make(map[*kernel.IPCSysctls]*shmLimitFile)
 	}
 	e.files[sysctls] = f
-	sysctls.Register(f)
+	f.IncRef()
 	return f
 }
 
-// Stat implements kernfs.Inode.Stat. It reports the inode of the IPC
-// namespace of ctx, so that getdents(2) and stat(2) agree on its number, as
-// in Linux's fs/proc/proc_sysctl.c:proc_sys_fill_cache().
+// Stat implements kernfs.Inode.Stat. Directory iteration needs only the
+// type and inode number of the calling IPC namespace's file.
 func (e *shmLimitEntry) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
 	ns := kernel.IPCNamespaceFromContext(ctx)
 	if ns == nil {
 		return linux.Statx{}, linuxerr.ENOENT
 	}
 	defer ns.DecRef(ctx)
-	return e.lookup(ctx, ns).Stat(ctx, fs, opts)
+	if opts.Mask&^(linux.STATX_TYPE|linux.STATX_INO) == 0 {
+		return linux.Statx{
+			Mask: linux.STATX_TYPE | linux.STATX_INO,
+			Mode: uint16(e.Mode()),
+			Ino:  e.inodeNumber(ns),
+		}, nil
+	}
+	f := e.lookup(ctx, ns)
+	defer f.DecRef(ctx)
+	return f.Stat(ctx, fs, opts)
 }
 
 // +stateify savable
 type shmLimitFile struct {
 	kernfs.DynamicBytesFile
+	shmLimitFileRefs
 	entry   *shmLimitEntry
 	sysctls *kernel.IPCSysctls
 }
 
-// Invalidate implements kernel.IPCSysctlEntry.Invalidate.
+// TryIncRef implements kernfs.Inode.TryIncRef.
 //
 // +checklocksexclude:f.entry.mu
-func (f *shmLimitFile) Invalidate(context.Context) {
+func (f *shmLimitFile) TryIncRef() bool {
 	f.entry.mu.Lock()
-	delete(f.entry.files, f.sysctls)
-	f.entry.mu.Unlock()
+	defer f.entry.mu.Unlock()
+	return f.shmLimitFileRefs.TryIncRef()
+}
+
+// DecRef implements kernfs.Inode.DecRef.
+//
+// +checklocksexclude:f.entry.mu
+func (f *shmLimitFile) DecRef(context.Context) {
+	f.entry.mu.Lock()
+	defer f.entry.mu.Unlock()
+	f.shmLimitFileRefs.DecRef(nil)
+	f.dropIfUnusedLocked()
+}
+
+// OnZeroWatches releases an inode retained only by an inotify watch.
+//
+// +checklocksexclude:f.entry.mu
+func (f *shmLimitFile) OnZeroWatches(context.Context) {
+	f.entry.mu.Lock()
+	defer f.entry.mu.Unlock()
+	f.dropIfUnusedLocked()
+}
+
+// +checklocks:f.entry.mu
+func (f *shmLimitFile) dropIfUnusedLocked() {
+	if f.ReadRefs() == 1 && f.Watches().Size() == 0 {
+		delete(f.entry.files, f.sysctls)
+		if len(f.entry.files) == 0 {
+			f.entry.files = nil
+		}
+		f.shmLimitFileRefs.DecRef(nil)
+	}
 }
 
 // RegisterDentry implements kernfs.Inode.RegisterDentry.
@@ -536,15 +580,15 @@ func (f *shmLimitFile) limit() (*atomicbitops.Uint64, uint64, error) {
 	if r == nil {
 		return nil, 0, linuxerr.ENOENT
 	}
-	switch f.entry.name {
-	case "shmmax":
+	switch f.entry.limit {
+	case shmMax:
 		return &r.MaxSegmentBytes, math.MaxUint64, nil
-	case "shmall":
+	case shmAll:
 		return &r.MaxPages, math.MaxUint64, nil
-	case "shmmni":
+	case shmMni:
 		return &r.MaxSegments, 32768, nil
 	}
-	panic("unexpected shared memory control " + f.entry.name)
+	panic(fmt.Sprintf("unexpected shared memory control %d", f.entry.limit))
 }
 
 // +stateify savable
