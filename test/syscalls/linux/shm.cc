@@ -729,6 +729,10 @@ TEST(ShmTest, AttachRangeOverflow) {
   void* const last_page = reinterpret_cast<void*>(-kPageSize);
   EXPECT_THAT(Shmat(shm.id(), last_page, 0), PosixErrorIs(EINVAL));
   EXPECT_THAT(Shmat(shm.id(), last_page, SHM_REMAP), PosixErrorIs(ENOMEM));
+
+  const ShmSegment one_byte =
+      ASSERT_NO_ERRNO_AND_VALUE(Shmget(IPC_PRIVATE, 1, 0600));
+  EXPECT_THAT(Shmat(one_byte.id(), last_page, 0), PosixErrorIs(ENOMEM));
 }
 
 TEST(ShmTest, LookupByKey) {

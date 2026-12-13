@@ -90,7 +90,7 @@ func Shmat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		if addr < t.Kernel().Platform.MinUserAddress() {
 			return 0, nil, linuxerr.EPERM
 		}
-		if _, ok := addr.AddLength(segment.EffectiveSize()); !ok && !remap {
+		if _, ok := addr.AddLength(opts.Length); !ok && !remap {
 			return 0, nil, linuxerr.EINVAL
 		}
 		opts.Addr = addr
