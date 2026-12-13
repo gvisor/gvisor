@@ -279,6 +279,12 @@ type PortOrIdentRange struct {
 	Size  uint32
 }
 
+// +checklocks:cn.mu
+func (cn *conn) canUseReplyTuple() bool {
+	t := cn.ct.connForTID(cn.reply.tupleID)
+	return t == nil || cn.sameUDPFlow(t.conn)
+}
+
 // configureNAT selects a binding only for an open, unconfigured NAT
 // direction. It has no effect when a binding already exists or confirmation
 // has frozen that direction. It returns whether NAT can proceed with the
@@ -307,7 +313,7 @@ func (cn *conn) configureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Ad
 		portOrIdent = &cn.reply.tupleID.dstPortOrEchoReplyIdent
 	}
 
-	if *manip != manipNotPerformed || cn.getFinalizeResult() != 0 {
+	if *manip != manipNotPerformed || cn.natFrozen {
 		return true
 	}
 	// Like nf_nat_setup_info, only count the NAT as performed if it changed
@@ -333,7 +339,7 @@ func (cn *conn) configureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Ad
 
 	// Does the current port/ident fit in the range?
 	if portsOrIdents.Start <= *portOrIdent && *portOrIdent <= lastPortOrIdent {
-		if cn.ct.connForTID(cn.reply.tupleID) == nil {
+		if cn.canUseReplyTuple() {
 			return true
 		}
 	}
@@ -366,8 +372,7 @@ func (cn *conn) configureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Ad
 
 			*portOrIdent = uint16(newPortOrIdentU32)
 
-			if other := cn.ct.connForTID(cn.reply.tupleID); other == nil {
-				// We found a unique tuple!
+			if cn.canUseReplyTuple() {
 				return true
 			}
 		}
@@ -424,7 +429,7 @@ func IPTMaybePerformNoopNAT(pkt *PacketBuffer, hook Hook, r *Route, dnat bool) {
 	} else {
 		manip = &cn.sourceManip
 	}
-	if *manip != manipNotPerformed || cn.getFinalizeResult() != 0 {
+	if *manip != manipNotPerformed || cn.natFrozen {
 		cn.mu.Unlock()
 		_ = IPTHandlePacket(pkt, hook, r)
 		return
@@ -523,7 +528,7 @@ func (cn *conn) ConfigureNoopNAT(pkt *PacketBuffer, natType NATType) bool {
 		manip = &cn.sourceManip
 	}
 
-	if *manip != manipNotPerformed || cn.getFinalizeResult() != 0 {
+	if *manip != manipNotPerformed || cn.natFrozen {
 		cn.mu.Unlock()
 		return true
 	}

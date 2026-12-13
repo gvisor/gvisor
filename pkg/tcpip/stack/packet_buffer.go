@@ -597,10 +597,19 @@ func (pk *PacketBuffer) ConfigureMasquerade(portsOrIdents PortOrIdentRange, rout
 
 // FinalizeConnTrack finalizes the connection tracking state for the packet.
 func (pk *PacketBuffer) FinalizeConnTrack() bool {
-	if pk.tuple == nil || pk.tuple.conn == nil {
+	if !pk.IsConnTrackConfigured() {
 		return true
 	}
-	return pk.tuple.conn.finalize()
+	cn := pk.tuple.conn
+	confirmed := cn.finalize()
+	if confirmed == nil {
+		return false
+	}
+	if confirmed != cn {
+		pk.tuple = &confirmed.original
+		confirmed.update(pk, false /* reply */)
+	}
+	return true
 }
 
 // FinishIPHook detaches conntrack after the last IP hook. Loopback packets
