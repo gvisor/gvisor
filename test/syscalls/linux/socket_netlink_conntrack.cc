@@ -355,6 +355,20 @@ void AddLegacyOutputRuleToDefaultTable(int sock, const char (&table)[N],
       SyscallSucceeds());
 }
 
+void AddLegacyDNAT(int sock, uint16_t protocol, uint16_t port) {
+  struct DestinationNAT {
+    xt_entry_target target;
+    nf_nat_ipv4_multi_range_compat ranges;
+  } dnat{};
+  dnat.target.u.user.target_size = sizeof(dnat);
+  std::memcpy(dnat.target.u.user.name, "DNAT", sizeof("DNAT"));
+  dnat.ranges.rangesize = 1;
+  dnat.ranges.range[0].flags = NF_NAT_RANGE_PROTO_SPECIFIED;
+  dnat.ranges.range[0].min.all = port;
+  dnat.ranges.range[0].max.all = port;
+  AddLegacyOutputRuleToDefaultTable(sock, "nat", protocol, dnat);
+}
+
 void BindLoopback(const FileDescriptor& sock, sockaddr_in& addr) {
   addr = {.sin_family = AF_INET,
           .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)}};
@@ -373,7 +387,7 @@ void ExpectDatagram(const FileDescriptor& src, const FileDescriptor& dst,
   EXPECT_EQ(payload, value);
 }
 
-enum class LegacyRules { kAbsent, kOutputAccept };
+enum class LegacyRules { kAbsent, kOutputAccept, kTcpDNAT };
 using ConntrackDNATTest = ::testing::TestWithParam<LegacyRules>;
 
 TEST_P(ConntrackDNATTest, ExistingBindingSurvivesRulesetRemoval) {
@@ -407,6 +421,9 @@ TEST_P(ConntrackDNATTest, ExistingBindingSurvivesRulesetRemoval) {
     accept.verdict = -NF_ACCEPT - 1;
     ASSERT_NO_FATAL_FAILURE(
         AddLegacyOutputRuleToDefaultTable(src.get(), "filter", 0, accept));
+  } else if (GetParam() == LegacyRules::kTcpDNAT) {
+    ASSERT_NO_FATAL_FAILURE(
+        AddLegacyDNAT(src.get(), IPPROTO_TCP, orig_addr.sin_port));
   }
 
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
@@ -492,7 +509,6 @@ TEST_P(ConntrackDNATTest, ExistingBindingSurvivesRulesetRemoval) {
 
   ASSERT_NO_FATAL_FAILURE(ExpectDatagram(src, translated, 'a'));
   ASSERT_NO_FATAL_FAILURE(ExpectDatagram(src, translated, 'b'));
-  // Linux unregisters the NAT hook when the last NAT chain goes away.
   constexpr char kOtherTable[] = "ctnetlink_other";
   ASSERT_NO_FATAL_FAILURE(
       AddDefaultTable({.fd = fd, .table_name = kOtherTable, .seq = 16}));
@@ -507,13 +523,18 @@ TEST_P(ConntrackDNATTest, ExistingBindingSurvivesRulesetRemoval) {
   ASSERT_NO_ERRNO(DestroyNetfilterTable(fd, kTable, 22));
   ASSERT_NO_FATAL_FAILURE(ExpectDatagram(src, translated, 'c'));
   ASSERT_NO_ERRNO(DestroyNetfilterTable(fd, kOtherTable, 25));
-  ExpectDatagram(src, original, 'd');
+  ExpectDatagram(
+      src, GetParam() == LegacyRules::kTcpDNAT ? translated : original, 'd');
 }
 
 INSTANTIATE_TEST_SUITE_P(LegacyModes, ConntrackDNATTest,
                          ::testing::Values(LegacyRules::kAbsent,
-                                           LegacyRules::kOutputAccept),
+                                           LegacyRules::kOutputAccept,
+                                           LegacyRules::kTcpDNAT),
                          [](const ::testing::TestParamInfo<LegacyRules>& info) {
+                           if (info.param == LegacyRules::kTcpDNAT) {
+                             return "LegacyNAT";
+                           }
                            return info.param == LegacyRules::kAbsent ? "NftOnly"
                                                                      : "Mixed";
                          });
@@ -558,18 +579,8 @@ TEST(ConntrackNetlinkTest, LateLegacyDNATLeavesExistingFlowUnchanged) {
   ASSERT_NO_FATAL_FAILURE(connect_original(src));
   ASSERT_NO_FATAL_FAILURE(ExpectDatagram(src, original, 'a'));
 
-  struct DestinationNAT {
-    xt_entry_target target;
-    nf_nat_ipv4_multi_range_compat ranges;
-  } dnat{};
-  dnat.target.u.user.target_size = sizeof(dnat);
-  std::memcpy(dnat.target.u.user.name, "DNAT", sizeof("DNAT"));
-  dnat.ranges.rangesize = 1;
-  dnat.ranges.range[0].flags = NF_NAT_RANGE_PROTO_SPECIFIED;
-  dnat.ranges.range[0].min.all = translated_addr.sin_port;
-  dnat.ranges.range[0].max.all = translated_addr.sin_port;
   ASSERT_NO_FATAL_FAILURE(
-      AddLegacyOutputRuleToDefaultTable(src.get(), "nat", IPPROTO_UDP, dnat));
+      AddLegacyDNAT(src.get(), IPPROTO_UDP, translated_addr.sin_port));
   ASSERT_NO_FATAL_FAILURE(ExpectDatagram(src, original, 'b'));
 
   const FileDescriptor fresh =

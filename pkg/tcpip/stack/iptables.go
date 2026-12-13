@@ -654,6 +654,14 @@ func (it *IPTables) checkNAT(table Table, hook Hook, pkt *PacketBuffer, r *Route
 		panic(fmt.Sprintf("unexpected NAT hook = %d", hook))
 	}
 	if pkt.tuple != nil && (pkt.NATDone(nt) || IPTHandlePacket(pkt, hook, r)) {
+		// A built-in chain with rules before its policy keeps legacy NAT
+		// active for the family. Apply existing nftables bindings here
+		// only when no nftables NAT hook remains to apply them.
+		if !pkt.NATDone(nt) && table.BuiltinChains != table.Underflows {
+			if _, nat := nftFlowHooks(nft, pkt); !nat {
+				NFTApplyNAT(pkt, NFHook(hook), r)
+			}
+		}
 		return true
 	}
 	if !it.check(table, hook, pkt, r, addressEP, inNicName, outNicName) {
