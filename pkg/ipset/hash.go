@@ -571,13 +571,14 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32) int {
 		}
 		return k
 	}
+	s.updateMu.Lock()
 	if adt == AdtTest {
+		defer s.updateMu.Unlock()
 		now := s.now()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		return s.testResult(s.hashTest(makeKey(first.one, second.one, port), &x, nil, flags, now), nomatch)
 	}
-	s.updateMu.Lock()
 	now := s.now()
 	remaining := rangeChunk
 	for a, ok := first.next(); ok; a, ok = first.next() {

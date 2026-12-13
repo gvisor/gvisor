@@ -113,6 +113,8 @@ type Set struct {
 	portTo      uint16
 	listSize    uint32
 
+	// updateMu serializes userspace reads and writes with each hash range
+	// chunk. Take it before mu. Packet operations take only mu.
 	updateMu sync.Mutex `state:"nosave"`
 	mu       sync.Mutex `state:"nosave"`
 	// The fields below are guarded by mu.

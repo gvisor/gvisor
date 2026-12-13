@@ -1320,6 +1320,34 @@ func TestFailedHashRangeKeepsCompletedKeys(t *testing.T) {
 	}
 }
 
+func TestHashUserspaceReadsExcludeRangeUpdates(t *testing.T) {
+	r, clock := newTestRegistry(t)
+	create(t, r, "s", "hash:ip", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.Timeout = GivenTimeout, 60
+	})
+	e := hostElem("192.0.2.1")
+	if got := uadt(r, "s", AdtAdd, e, 0); got != 0 {
+		t.Fatalf("seed = %d", got)
+	}
+	id, _, _ := r.Lookup("s")
+	s := r.setByID(id)
+	operation := "TEST"
+	r.clock = func() time.Duration {
+		if s.updateMu.TryLock() {
+			s.updateMu.Unlock() // +checklocksforce: TryLock.
+			t.Errorf("%s sampled membership outside the update lock", operation)
+		}
+		return clock.read()
+	}
+	if got := uadt(r, "s", AdtTest, e, 0); got != 1 {
+		t.Fatalf("test = %d, want 1", got)
+	}
+	operation = "LIST"
+	if got := listAll(t, r, "s"); len(got) != 1 || got[0].IP != e.IP {
+		t.Errorf("listing = %v, want only %v", got, e.IP)
+	}
+}
+
 func TestHashRangeExposesCompletedKeys(t *testing.T) {
 	var probe func()
 	calls := 0

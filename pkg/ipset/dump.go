@@ -68,6 +68,10 @@ func (c *Cursor) afterLoad(context.Context) {
 // the end. The position stays until Advance.
 func (c *Cursor) Peek() (Element, bool) {
 	s := c.set
+	if s.spec.kind == kindHash {
+		s.updateMu.Lock()
+		defer s.updateMu.Unlock()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for {
@@ -236,6 +240,10 @@ func (d *Dump) pin(s *Set, id ID) (SetInfo, Head, bool, error) {
 	info := s.info(id)
 	d.reg.mu.Unlock()
 	d.cur, d.curID = s, id
+	if s.spec.kind == kindHash {
+		s.updateMu.Lock()
+		defer s.updateMu.Unlock()
+	}
 	head := s.head(references)
 	d.cursor = s.newCursor()
 	return info, head, true, nil
