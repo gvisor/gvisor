@@ -143,6 +143,23 @@ const Aarch64Ctx* NextRecord(const Aarch64Ctx* rec) {
       reinterpret_cast<const uint8_t*>(rec) + rec->size);
 }
 
+// Optional records such as SVE can precede the zero header.
+Aarch64Ctx* FindEndRecord(ucontext_t* uc) {
+  auto& reserved = uc->uc_mcontext.__reserved;
+  for (size_t off = 0; off + sizeof(Aarch64Ctx) <= sizeof(reserved);) {
+    auto* rec = reinterpret_cast<Aarch64Ctx*>(reserved + off);
+    if (rec->magic == 0) {
+      return rec->size == 0 ? rec : nullptr;
+    }
+    if (rec->size < 16 || rec->size % 16 != 0 ||
+        rec->size > sizeof(reserved) - off) {
+      return nullptr;
+    }
+    off += rec->size;
+  }
+  return nullptr;
+}
+
 // V0, FPSR, and FPCR around a signal.
 struct alignas(16) FpRegs {
   uint64_t v0[2];
@@ -154,14 +171,12 @@ volatile bool saw_fpsimd = false;
 volatile uint64_t frame_v0[2] = {};
 volatile uint32_t frame_fpsr = 0;
 volatile uint32_t frame_fpcr = 0;
-volatile bool have_next_record = false;
-volatile uint32_t next_magic = 0;
-volatile uint32_t next_size = 0;
+volatile bool have_terminator = false;
 volatile bool edit_frame_fp = false;
 volatile FpRegs edited_frame_fp = {};
 
 void CheckOrEditFpsimd(int sig, siginfo_t* info, void* ctx) {
-  const ucontext_t* uc = reinterpret_cast<const ucontext_t*>(ctx);
+  auto* uc = static_cast<ucontext_t*>(ctx);
   const Aarch64Ctx* first = ReservedBegin(uc);
   if (first + 1 > ReservedEnd(uc) || first->magic != kFpsimdMagic ||
       first->size != kFpsimdRecordSize) {
@@ -173,12 +188,7 @@ void CheckOrEditFpsimd(int sig, siginfo_t* info, void* ctx) {
   frame_fpsr = rec->fpsr;
   frame_fpcr = rec->fpcr;
   saw_fpsimd = true;
-  const Aarch64Ctx* next = NextRecord(first);
-  if (next + 1 <= ReservedEnd(uc)) {
-    next_magic = next->magic;
-    next_size = next->size;
-    have_next_record = true;
-  }
+  have_terminator = FindEndRecord(uc) != nullptr;
   if (edit_frame_fp) {
     FpsimdRecord* mut =
         reinterpret_cast<FpsimdRecord*>(const_cast<Aarch64Ctx*>(first));
@@ -244,7 +254,7 @@ TEST(SigactionTest, FpsimdRecordInFrame) {
     set.fpcr = 0x03400000;
     FpRegs got = {};
     saw_fpsimd = false;
-    have_next_record = false;
+    have_terminator = false;
     edit_frame_fp = false;
     RaiseWithFpRegs(set, &got, SIGUSR1);
 
@@ -257,9 +267,7 @@ TEST(SigactionTest, FpsimdRecordInFrame) {
     TEST_CHECK(got.v0[1] == set.v0[1]);
     TEST_CHECK(got.fpsr == set.fpsr);
     TEST_CHECK(got.fpcr == set.fpcr);
-    TEST_CHECK(have_next_record);
-    TEST_CHECK(next_magic == 0);
-    TEST_CHECK(next_size == 0);
+    TEST_CHECK(have_terminator);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
@@ -279,7 +287,7 @@ TEST(SigactionTest, SigreturnUsesEditedFP) {
     set.fpcr = 0x03400000;
     edited_frame_fp.v0[0] = 0xdeadbeefcafebabeULL;
     edited_frame_fp.v0[1] = 0x0f1e2d3c4b5a6978ULL;
-    edited_frame_fp.fpsr = 0x2a;
+    edited_frame_fp.fpsr = 0x0a;
     edited_frame_fp.fpcr = 0x00800000;
     edit_frame_fp = true;
     saw_fpsimd = false;
@@ -449,13 +457,13 @@ TEST(SigactionTest, FaultEsrRecord) {
 
 namespace {
 
-// Rewrites the end record that follows the fpsimd record in the frame to a
-// header with a nonzero size. The kernel rejects that frame on sigreturn.
+// The zero-magic end record must have size zero on sigreturn.
 void CorruptTrailerEndRecord(int, siginfo_t*, void* ctx) {
-  auto* uc = reinterpret_cast<ucontext_t*>(ctx);
-  auto* trailer =
-      reinterpret_cast<uint8_t*>(&uc->uc_mcontext.__reserved) + kFpsimdRecordSize;
-  *reinterpret_cast<uint32_t*>(trailer + 4) = 16;
+  Aarch64Ctx* end = FindEndRecord(static_cast<ucontext_t*>(ctx));
+  if (end == nullptr) {
+    _exit(1);
+  }
+  end->size = 16;
 }
 
 // Exits 0 when the kernel forces SIGSEGV after a rejected sigreturn.
