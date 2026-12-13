@@ -200,7 +200,10 @@ func (c *Context64) Fork() *Context64 {
 
 // SetFaultInfo implements Context.SetFaultInfo.
 func (c *Context64) SetFaultInfo(fault HardwareFault) {
-	if hostarch.UntaggedUserAddr(hostarch.Addr(fault.Address)) >= maxAddr64 {
+	addr := hostarch.UntaggedUserAddr(hostarch.Addr(fault.Address))
+	if addr < maxAddr64 {
+		fault.Address = uint64(addr)
+	} else {
 		// The signal frame must not reveal which privileged mappings exist.
 		fault.Syndrome = hostarch.ESRLevel0TranslationFault(fault.Syndrome)
 	}
