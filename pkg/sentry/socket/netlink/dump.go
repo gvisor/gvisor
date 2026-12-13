@@ -141,6 +141,9 @@ func (d *dumpState) setChunk(chunk *nlmsg.MessageSet, more bool, err *syserr.Err
 		d.dumper.DumpDone()
 		d.dumper = nil
 		d.terminalFlags = linux.NLM_F_MULTI
+		if chunk.DumpInterrupted {
+			d.terminalFlags |= linux.NLM_F_DUMP_INTR
+		}
 	}
 }
 

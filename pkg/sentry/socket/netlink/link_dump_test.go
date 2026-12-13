@@ -26,8 +26,12 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/route"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -63,19 +67,24 @@ func TestLinkDumpLargerThanReceiveQueue(t *testing.T) {
 	if err := s.ProcessMessages(ctx, linkDumpRequest(seq)); err != nil {
 		t.Fatalf("RTM_GETLINK: %v", err)
 	}
-	delete(stack.InterfacesMap, 1)
+	delete(stack.InterfacesMap, links)
+	stack.InterfacesMap[links-1] = inet.Interface{Stats: &inet.LinkStats{0: 9, 2: 576}}
 	stack.InterfacesMap[links+1] = inet.Interface{Stats: &inet.LinkStats{0: uint64(links + 1)}}
 	var buf [8192]byte
 	var received int32
-	for {
+	for chunk := 0; ; chunk++ {
 		n, err := s.Read(ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
 		if err != nil || n == 0 {
 			t.Fatalf("read after %d links = (%d, %v)", received, n, err)
 		}
 		for data := buf[:n]; len(data) > 0; {
 			m, rest, ok := nlmsg.ParseMessage(data)
-			if !ok || m.Header().Seq != seq || m.Header().Flags != linux.NLM_F_MULTI {
-				t.Fatalf("invalid multipart message after %d links: %x", received, data)
+			wantFlags := uint16(linux.NLM_F_MULTI)
+			if chunk == 1 && len(data) == int(n) {
+				wantFlags |= linux.NLM_F_DUMP_INTR
+			}
+			if !ok || m.Header().Seq != seq || m.Header().Flags != wantFlags {
+				t.Fatalf("invalid multipart message after %d links, want flags %#x: %x", received, wantFlags, data)
 			}
 			data = rest
 			if m.Header().Type == linux.NLMSG_DONE {
@@ -85,19 +94,71 @@ func TestLinkDumpLargerThanReceiveQueue(t *testing.T) {
 				}
 				return
 			}
+			wantIndex := received + 1
+			if wantIndex == links {
+				wantIndex++
+			}
 			var info linux.InterfaceInfoMessage
 			attrs, ok := m.GetData(&info)
-			if !ok || m.Header().Type != linux.RTM_NEWLINK || info.Index != received+1 {
-				t.Fatalf("got type %d index %d, want RTM_NEWLINK index %d", m.Header().Type, info.Index, received+1)
+			if !ok || m.Header().Type != linux.RTM_NEWLINK || info.Index != wantIndex {
+				t.Fatalf("got type %d index %d, want RTM_NEWLINK index %d", m.Header().Type, info.Index, wantIndex)
 			}
 			values, ok := attrs.Parse()
 			stats := values[linux.IFLA_STATS64]
-			if !ok || len(stats) != 200 || binary.NativeEndian.Uint64(stats) != uint64(info.Index) {
-				t.Fatalf("link %d: invalid statistics %x", info.Index, stats)
+			wantPackets, wantBytes := uint64(info.Index), uint64(0)
+			if info.Index == links-1 {
+				wantPackets, wantBytes = 9, 576
+			}
+			if !ok || len(stats) != 200 || binary.NativeEndian.Uint64(stats) != wantPackets || binary.NativeEndian.Uint64(stats[16:]) != wantBytes {
+				t.Fatalf("link %d: want %d packets/%d bytes, got statistics %x", info.Index, wantPackets, wantBytes, stats)
 			}
 			received++
 		}
 	}
+}
+
+func TestLinkDumpMembershipChanges(t *testing.T) {
+	ctx := context.Background()
+	ns := netstack.NewStack(stack.New(stack.Options{}), 1)
+	defer ns.Stack.Destroy()
+	const links = 32
+	for id := tcpip.NICID(links); id > 0; id-- {
+		if err := ns.Stack.CreateNIC(id, channel.New(1, 1500, "")); err != nil {
+			t.Fatalf("CreateNIC(%d): %v", id, err)
+		}
+	}
+	s, _ := linkDumpTestSocket(t, ns)
+	if err := s.ProcessMessages(ctx, linkDumpRequest(41)); err != nil {
+		t.Fatalf("RTM_GETLINK: %v", err)
+	}
+	readChunk := func(typ, flags uint16) {
+		t.Helper()
+		var buf [4096]byte
+		n, err := s.Read(ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+		if err != nil {
+			t.Fatalf("read chunk: %v", err)
+		}
+		m, _, ok := nlmsg.ParseMessage(buf[:n])
+		if !ok || m.Header().Type != typ || m.Header().Flags != flags {
+			t.Fatalf("want type %d flags %#x, got %x", typ, flags, buf[:n])
+		}
+	}
+
+	if err := ns.Stack.RemoveNIC(1); err != nil {
+		t.Fatalf("RemoveNIC(1): %v", err)
+	}
+	if err := ns.Stack.CreateNIC(1, channel.New(1, 1500, "")); err != nil {
+		t.Fatalf("recreate NIC 1: %v", err)
+	}
+	readChunk(linux.RTM_NEWLINK, linux.NLM_F_MULTI)
+
+	for id := tcpip.NICID(1); id <= links; id++ {
+		if err := ns.Stack.RemoveNIC(id); err != nil {
+			t.Fatalf("RemoveNIC(%d): %v", id, err)
+		}
+	}
+	readChunk(linux.RTM_NEWLINK, linux.NLM_F_MULTI|linux.NLM_F_DUMP_INTR)
+	readChunk(linux.NLMSG_DONE, linux.NLM_F_MULTI|linux.NLM_F_DUMP_INTR)
 }
 
 func TestLinkDumpBusyIncludesRequestBeforeSplitDone(t *testing.T) {

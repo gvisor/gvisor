@@ -259,6 +259,10 @@ type MessageSet struct {
 	// DumpStarted indicates that the socket is sending a resumable reply instead of this set.
 	DumpStarted bool
 
+	// DumpInterrupted marks the next message, or NLMSG_DONE if no messages
+	// remain, when the source of a multipart dump changes.
+	DumpInterrupted bool
+
 	// ContainsError indicates that the message set contains at least one error.
 	ContainsError bool
 }
@@ -285,6 +289,10 @@ func (ms *MessageSet) AddMessage(hdr linux.NetlinkMessageHeader) *Message {
 	hdr.PortID = uint32(ms.PortID)
 	if ms.Multi {
 		hdr.Flags |= linux.NLM_F_MULTI
+	}
+	if ms.DumpInterrupted {
+		hdr.Flags |= linux.NLM_F_DUMP_INTR
+		ms.DumpInterrupted = false
 	}
 
 	m := NewMessage(hdr)

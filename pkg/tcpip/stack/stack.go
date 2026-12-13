@@ -23,8 +23,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -98,6 +100,11 @@ type Stack struct {
 	mu stackRWMutex `state:"nosave"`
 	// +checklocks:mu
 	nics map[tcpip.NICID]*nic `state:"nosave"`
+	// sortedNICIDs is shared by all readers and invalidated on membership changes.
+	// +checklocks:mu
+	sortedNICIDs []tcpip.NICID `state:"nosave"`
+	// +checklocks:mu
+	nicGeneration uint64 `state:"nosave"`
 	// +checklocks:mu
 	loopbackNIC *nic `state:"nosave"`
 	// +checklocks:mu
@@ -1106,6 +1113,12 @@ func (s *Stack) GetNICByID(id tcpip.NICID) (*nic, tcpip.Error) {
 	return n, nil
 }
 
+// +checklocks:s.mu
+func (s *Stack) nicMembershipChangedLocked() {
+	s.sortedNICIDs = nil
+	s.nicGeneration++
+}
+
 // CreateNICWithOptions creates a NIC with the provided id, LinkEndpoint, and
 // NICOptions. See the documentation on type NICOptions for details on how
 // NICs can be configured.
@@ -1152,6 +1165,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 		}
 	}
 	s.nics[id] = n
+	s.nicMembershipChangedLocked()
 	if n.kind == "tun" {
 		s.preservedNICs[id] = n
 	}
@@ -1256,6 +1270,7 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 		return nil, &tcpip.ErrUnknownNICID{}
 	}
 	delete(s.nics, id)
+	s.nicMembershipChangedLocked()
 	delete(s.preservedNICs, id)
 
 	if nic.Primary != nil {
@@ -1513,6 +1528,32 @@ func (s *Stack) SingleNICInfo(id tcpip.NICID) (*NICInfo, bool) {
 	} else {
 		return s.nicInfo(nic, id), true
 	}
+}
+
+// NextNICInfo returns the first NIC with ID greater than after and the
+// generation of the NIC set. If none remains, it returns zero and nil with
+// the current generation. Reusing a removed ID changes the generation.
+func (s *Stack) NextNICInfo(after tcpip.NICID) (tcpip.NICID, *NICInfo, uint64) {
+	s.mu.RLock()
+	if s.sortedNICIDs == nil && len(s.nics) != 0 {
+		s.mu.RUnlock()
+		s.mu.Lock()
+		if s.sortedNICIDs == nil {
+			s.sortedNICIDs = slices.Sorted(maps.Keys(s.nics))
+		}
+		s.mu.DowngradeLock()
+	}
+	defer s.mu.RUnlock()
+
+	i, found := slices.BinarySearch(s.sortedNICIDs, after)
+	if found {
+		i++
+	}
+	if i == len(s.sortedNICIDs) {
+		return 0, nil, s.nicGeneration
+	}
+	id := s.sortedNICIDs[i]
+	return id, s.nicInfo(s.nics[id], id), s.nicGeneration
 }
 
 // NICInfo returns a map of NICIDs to their associated information.
@@ -2350,6 +2391,9 @@ func (s *Stack) ResetConfig() {
 	nics := make(map[tcpip.NICID]*nic)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.nics) != 0 {
+		s.nicMembershipChangedLocked()
+	}
 	s.nics = nics
 	s.loopbackNIC = nil
 	s.nicIDGen.Store(0)
@@ -2374,7 +2418,10 @@ func (s *Stack) ReplaceConfig(st *Stack) {
 	s.SetNFTables(st.NFTables())
 	for id, nic := range nics {
 		nic.stack = s
-		s.nics[id] = nic
+		if s.nics[id] != nic {
+			s.nics[id] = nic
+			s.nicMembershipChangedLocked()
+		}
 		if nic.IsLoopback() {
 			s.loopbackNIC = nic
 		} else if s.externalNetworkingDisabled {
@@ -2392,7 +2439,10 @@ func (s *Stack) Restore() {
 	s.mu.Lock()
 	for id, nic := range s.preservedNICs {
 		nic.stack = s
-		s.nics[id] = nic
+		if s.nics[id] != nic {
+			s.nics[id] = nic
+			s.nicMembershipChangedLocked()
+		}
 		nic.NetworkLinkEndpoint.SetOnCloseAction(func() {
 			s.RemoveNIC(id)
 		})

@@ -156,21 +156,35 @@ func toLinuxARPHardwareType(t header.ARPHardwareType) uint16 {
 	}
 }
 
+func makeInterfaceInfoWithStats(ni *stack.NICInfo) inet.Interface {
+	iface := makeInterfaceInfo(ni)
+	iface.Stats = &inet.LinkStats{
+		0: ni.RxPackets,
+		1: ni.TxPackets,
+		2: ni.RxBytes,
+		3: ni.TxBytes,
+		6: ni.RxDropped,
+		7: ni.TxDropped,
+	}
+	return iface
+}
+
+// NextInterface returns the next interface in index order and the generation
+// of the interface set. A zero index indicates the end of the set.
+func (s *Stack) NextInterface(after int32) (int32, inet.Interface, uint64) {
+	id, ni, generation := s.Stack.NextNICInfo(tcpip.NICID(after))
+	if ni == nil {
+		return 0, inet.Interface{}, generation
+	}
+	return int32(id), makeInterfaceInfoWithStats(ni), generation
+}
+
 // Interfaces implements inet.Stack.Interfaces.
 func (s *Stack) Interfaces() map[int32]inet.Interface {
 	nics := s.Stack.NICInfo()
 	is := make(map[int32]inet.Interface, len(nics))
 	for id, ni := range nics {
-		iface := makeInterfaceInfo(&ni)
-		iface.Stats = &inet.LinkStats{
-			0: ni.RxPackets,
-			1: ni.TxPackets,
-			2: ni.RxBytes,
-			3: ni.TxBytes,
-			6: ni.RxDropped,
-			7: ni.TxDropped,
-		}
-		is[int32(id)] = iface
+		is[int32(id)] = makeInterfaceInfoWithStats(&ni)
 	}
 	return is
 }

@@ -17,7 +17,8 @@ package route
 
 import (
 	"bytes"
-	"cmp"
+	"hash/maphash"
+	"maps"
 	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -96,45 +97,72 @@ func (p *Protocol) dumpLinks(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	return s.StartDump(ctx, ms, &linkDump{protocol: p, stack: s.Stack()})
 }
 
-type dumpLink struct {
-	index int32
-	iface inet.Interface
-}
-
 type linkDump struct {
-	protocol *Protocol
-	stack    inet.Stack
-	links    []dumpLink
+	protocol   *Protocol
+	stack      inet.Stack
+	after      int32
+	generation uint64
+	seed       maphash.Seed
 }
 
+// DumpChunk implements netlink.Dumper.DumpChunk.
 func (d *linkDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit int) (bool, *syserr.Error) {
-	if d.stack != nil {
-		ifaces := d.stack.Interfaces()
-		d.stack = nil
-		d.links = make([]dumpLink, 0, len(ifaces))
-		for idx, iface := range ifaces {
-			d.links = append(d.links, dumpLink{index: idx, iface: iface})
-		}
-		slices.SortFunc(d.links, func(a, b dumpLink) int {
-			return cmp.Compare(a.index, b.index)
-		})
+	if d.stack == nil {
+		return false, nil
 	}
-	for len(d.links) != 0 {
-		link := d.links[0]
+	add := func(idx int32, iface inet.Interface) bool {
 		n := len(chunk.Messages)
-		d.protocol.addNewLinkMessageWithStats(chunk, link.index, link.iface)
+		d.protocol.addNewLinkMessageWithStats(chunk, idx, iface)
 		limit -= netlink.MessageSize(chunk.Messages[n])
 		if limit < 0 && n != 0 {
 			chunk.Messages = chunk.Messages[:n]
+			return false
+		}
+		d.after = idx
+		return true
+	}
+	if s, ok := d.stack.(interface {
+		NextInterface(after int32) (int32, inet.Interface, uint64)
+	}); ok {
+		for {
+			idx, iface, generation := s.NextInterface(d.after)
+			chunk.DumpInterrupted = d.after != 0 && generation != d.generation
+			if idx == 0 {
+				return false, nil
+			}
+			if !add(idx, iface) {
+				return true, nil
+			}
+			d.generation = generation
+		}
+	}
+
+	// Stacks without a membership generation expose only a snapshot. Compare
+	// its indices across chunks without retaining the snapshot or the indices.
+	ifaces := d.stack.Interfaces()
+	indices := slices.Sorted(maps.Keys(ifaces))
+	if d.after == 0 {
+		d.seed = maphash.MakeSeed()
+	}
+	var h maphash.Hash
+	h.SetSeed(d.seed)
+	for _, idx := range indices {
+		maphash.WriteComparable(&h, idx)
+	}
+	generation := h.Sum64()
+	chunk.DumpInterrupted = d.after != 0 && generation != d.generation
+	d.generation = generation
+	for _, idx := range indices {
+		if idx > d.after && !add(idx, ifaces[idx]) {
 			return true, nil
 		}
-		d.links = d.links[1:]
 	}
 	return false, nil
 }
 
+// DumpDone implements netlink.Dumper.DumpDone.
 func (d *linkDump) DumpDone() {
-	d.links = nil
+	d.stack = nil
 }
 
 // getLinks handles RTM_GETLINK requests.
