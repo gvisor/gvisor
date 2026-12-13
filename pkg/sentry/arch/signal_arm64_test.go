@@ -556,6 +556,15 @@ func TestSignalRestoreAcceptsRecordsInAnyBoundedOrder(t *testing.T) {
 			ok: true,
 		},
 		{
+			name: "esr then fpsimd with a nonzero terminator size",
+			place: func(area, rec, esr []byte) {
+				copy(area, esr)
+				copy(area[esrContextSize:], rec)
+				binary.LittleEndian.PutUint32(area[esrContextSize+fpsimdContextSize+4:], 16)
+			},
+			ok: false,
+		},
+		{
 			name: "end before fpsimd",
 			place: func(area, rec, esr []byte) {
 				copy(area[esrContextSize:], rec)

@@ -188,7 +188,7 @@ func (c *Context64) fpStateToSignalFrame(frame *FpsimdContext) {
 
 // fpStateFromSignalFrame reads the floating point registers from the fpsimd
 // record of a signal frame into state. The caller has validated the record
-// with fpsimdRecordOffset; the check here only defends against a short state.
+// with decodeSignalFrameRecords; the check here only defends against a short state.
 // FPSR and FPCR are written as full slots so the padding bytes of the
 // canonical layout stay zero.
 func fpStateFromSignalFrame(state fpu.State, frame *FpsimdContext) {
@@ -296,41 +296,33 @@ func (regs *Registers) validRegs() bool {
 	return false
 }
 
-// fpsimdRecordOffset parses the records of the reserved area of a signal
-// frame. Records may appear in any order inside the area; the walk ends at
-// the zero end record, which must have size 0. It returns the offset of the
-// single fpsimd record, or false on any malformed record.
-func fpsimdRecordOffset(reserved []byte) (int, bool) {
-	fpsimdOff := -1
-	seenESR := false
-	off := 0
-	for {
-		if len(reserved)-off < 8 {
-			return 0, false
+// decodeSignalFrameRecords validates the optional ESR, the required FPSIMD
+// record and the zero terminator. On success, fp holds the FPSIMD record
+// regardless of the order in which the handler arranged the records.
+func decodeSignalFrameRecords(fp *FpsimdContext, trailer *[sigFrameTrailerSize]byte) bool {
+	fpsimd := aarch64Ctx{Magic: fpsimdMagic, Size: fpsimdContextSize}
+	esr := aarch64Ctx{Magic: esrMagic, Size: esrContextSize}
+	var next aarch64Ctx
+	switch fp.Head {
+	case fpsimd:
+		next.UnmarshalBytes(trailer[:])
+		if next != esr {
+			return next == (aarch64Ctx{})
 		}
-		magic := binary.LittleEndian.Uint32(reserved[off:])
-		size := binary.LittleEndian.Uint32(reserved[off+4:])
-		switch magic {
-		case 0:
-			if size != 0 || fpsimdOff < 0 {
-				return 0, false
-			}
-			return fpsimdOff, true
-		case fpsimdMagic:
-			if fpsimdOff >= 0 || size != fpsimdContextSize || len(reserved)-off < fpsimdContextSize {
-				return 0, false
-			}
-			fpsimdOff = off
-		case esrMagic:
-			if seenESR || size != esrContextSize || len(reserved)-off < esrContextSize {
-				return 0, false
-			}
-			seenESR = true
-		default:
-			return 0, false
+	case esr:
+		// The FPSIMD record straddles the ucontext and the trailer.
+		var reserved [sigFrameReservedSize]byte
+		fp.MarshalBytes(reserved[:])
+		copy(reserved[fpsimdContextSize:], trailer[:esrContextSize])
+		fp.UnmarshalBytes(reserved[esrContextSize:])
+		if fp.Head != fpsimd {
+			return false
 		}
-		off += int(size)
+	default:
+		return false
 	}
+	next.UnmarshalBytes(trailer[esrContextSize:])
+	return next == (aarch64Ctx{})
 }
 
 // SignalRestore implements Context.SignalRestore. The frame is validated in full before the context changes: a rejected sigreturn returns EFAULT and leaves the registers, the floating point state, and the saved state stack untouched.
@@ -339,9 +331,8 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 	if _, err := uc.CopyIn(st, StackBottomMagic); err != nil {
 		return 0, linux.SignalStack{}, err
 	}
-	var reserved [sigFrameReservedSize]byte
-	uc.MContext.Fpsimd64.MarshalBytes(reserved[:fpsimdContextSize])
-	if _, err := st.CopyInBytes(StackBottomMagic, reserved[fpsimdContextSize:]); err != nil {
+	var trailer [sigFrameTrailerSize]byte
+	if _, err := st.CopyInBytes(StackBottomMagic, trailer[:]); err != nil {
 		return 0, linux.SignalStack{}, err
 	}
 	var info linux.SignalInfo
@@ -358,15 +349,10 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 		return 0, linux.SignalStack{}, unix.EFAULT
 	}
 
-	// The records of the reserved area are read from the frame bytes, so a
-	// handler may reorder them; validation happens before any register
-	// state is committed.
-	fpsimdOff, ok := fpsimdRecordOffset(reserved[:])
-	if !ok {
+	fpsimd := &uc.MContext.Fpsimd64
+	if !decodeSignalFrameRecords(fpsimd, &trailer) {
 		return 0, linux.SignalStack{}, unix.EFAULT
 	}
-	var fpsimd FpsimdContext
-	fpsimd.UnmarshalBytes(reserved[fpsimdOff:])
 
 	l := len(c.sigFPState)
 	if l == 0 {
@@ -383,7 +369,7 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 	// Restore floating point state. The registers come from the frame, so a
 	// handler that edits the frame changes them after sigreturn.
 	fp := c.sigFPState[l-1]
-	fpStateFromSignalFrame(fp, &fpsimd)
+	fpStateFromSignalFrame(fp, fpsimd)
 	c.fpState = fp
 	// NOTE(cl/133042258): State save requires that any slice
 	// elements from '[len:cap]' to be zero value.
