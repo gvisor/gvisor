@@ -50,6 +50,7 @@ go_test(
     embed = [":arch"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/cpuid",
         "//pkg/hostarch",
         "//pkg/sentry/arch/fpu",

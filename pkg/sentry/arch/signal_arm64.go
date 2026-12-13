@@ -384,9 +384,19 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 		restoreMask(uc.Sigset)
 	}
 
-	st.Bottom = ucAddr + hostarch.Addr(uc.SizeBytes()-uc.MContext.SizeBytes())
-	if _, err := uc.MContext.CopyInN(st, StackBottomMagic, uc.MContext.SizeBytes()-fpsimdContextSize); err != nil {
-		return linux.SignalStack{}, err
+	mcontext := ucAddr + hostarch.Addr(uc.SizeBytes()-uc.MContext.SizeBytes())
+	st.Bottom = mcontext
+	_, regsErr := uc.MContext.CopyInN(st, StackBottomMagic, uc.MContext.SizeBytes()-fpsimdContextSize)
+	if regsErr != nil {
+		// Restore each register that is readable on its own, so that an
+		// inaccessible page in the frame loses only the registers on it.
+		addr := mcontext + 8 // The registers follow FaultAddr.
+		for i := range uc.MContext.Regs {
+			uc.MContext.Regs[i] = copyInRegister(st, &addr)
+		}
+		uc.MContext.Sp = copyInRegister(st, &addr)
+		uc.MContext.Pc = copyInRegister(st, &addr)
+		uc.MContext.Pstate = copyInRegister(st, &addr)
 	}
 	c.Regs.Regs = uc.MContext.Regs
 	c.Regs.Pc = uc.MContext.Pc
@@ -394,6 +404,9 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 	c.Regs.Pstate = uc.MContext.Pstate
 	if !c.Regs.validRegs() {
 		return linux.SignalStack{}, unix.EFAULT
+	}
+	if regsErr != nil {
+		return linux.SignalStack{}, regsErr
 	}
 	if maskErr != nil {
 		return linux.SignalStack{}, maskErr
@@ -409,4 +422,16 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 		return linux.SignalStack{}, err
 	}
 	return uc.Stack, nil
+}
+
+// copyInRegister returns the register saved at *addr and advances *addr past
+// it. As on Linux, an unreadable register is restored as zero.
+func copyInRegister(st *Stack, addr *hostarch.Addr) uint64 {
+	var reg [8]byte
+	st.Bottom = *addr
+	*addr += hostarch.Addr(len(reg))
+	if _, err := st.CopyInBytes(StackBottomMagic, reg[:]); err != nil {
+		return 0
+	}
+	return binary.LittleEndian.Uint64(reg[:])
 }

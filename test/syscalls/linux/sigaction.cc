@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -1317,6 +1318,85 @@ TEST(SigactionTest, BadSigreturnInGapClearsHardwareFault) {
     TEST_CHECK(fault_addr == reinterpret_cast<uintptr_t>(stack.ss_sp) - 16);
     TEST_CHECK(fault_frame_addr == 0);
     TEST_CHECK(fault_saw_fpsimd && !fault_saw_esr);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// The page whose end holds x0 to x8 of the frame that
+// SigreturnAfterInaccessibleRegisters builds, and the SP that frame saves.
+char* inaccessible_page = nullptr;
+uint64_t recovery_sp = 0;
+
+// The SP that the SIGSEGV handler runs on, and the SP that its frame saves.
+volatile uint64_t fault_handler_sp = 0;
+volatile uint64_t fault_interrupted_sp = 0;
+
+void RecordFaultStack(int sig, siginfo_t* info, void* ctx) {
+  uint64_t sp;
+  __asm__ volatile("mov %0, sp" : "=r"(sp));
+  fault_handler_sp = sp;
+  fault_interrupted_sp = static_cast<ucontext_t*>(ctx)->uc_mcontext.sp;
+  RecordFault(sig, info, ctx);
+}
+
+// Copies the signal frame so that x0 to x8 end inaccessible_page and x9
+// starts the next page, saves recovery_sp in it, makes inaccessible_page
+// inaccessible, and returns through the copy.
+void SigreturnAfterInaccessibleRegisters(int, siginfo_t* info, void* ctx) {
+  constexpr size_t kX9Offset =
+      sizeof(siginfo_t) + offsetof(ucontext_t, uc_mcontext) +
+      offsetof(mcontext_t, regs) + 9 * sizeof(uint64_t);
+  char* const frame = inaccessible_page + kPageSize - kX9Offset;
+  memcpy(frame, info, sizeof(siginfo_t));
+  memcpy(frame + sizeof(siginfo_t), ctx, sizeof(ucontext_t));
+  reinterpret_cast<ucontext_t*>(frame + sizeof(siginfo_t))->uc_mcontext.sp =
+      recovery_sp;
+  TEST_PCHECK(mprotect(inaccessible_page, kPageSize, PROT_NONE) == 0);
+  register uint64_t x8 __asm__("x8") = __NR_rt_sigreturn;
+  __asm__ volatile(
+      "mov sp, %0\n"
+      "svc 0\n"
+      :
+      : "r"(frame), "r"(x8)
+      : "memory");
+  __builtin_unreachable();
+}
+
+// A sigreturn frame whose x0 to x8 end an inaccessible page restores the
+// registers on the next page before it is rejected, so the SIGSEGV for the
+// bad frame is handled on the stack that the frame saves.
+TEST(SigactionTest, BadSigreturnRestoresRegistersAfterInaccessiblePage) {
+  const auto rest = [] {
+    const size_t kStackSize = 16 * kPageSize;
+    void* stack = mmap(nullptr, kStackSize, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(stack != MAP_FAILED);
+    recovery_sp = reinterpret_cast<uint64_t>(stack) + kStackSize;
+    // The copied frame extends past the page after inaccessible_page.
+    void* frame_pages = mmap(nullptr, 3 * kPageSize, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(frame_pages != MAP_FAILED);
+    inaccessible_page = static_cast<char*>(frame_pages);
+
+    struct sigaction segv = {};
+    segv.sa_sigaction = RecordFaultStack;
+    segv.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGSEGV, &segv, nullptr) == 0);
+    struct sigaction usr1 = {};
+    usr1.sa_sigaction = SigreturnAfterInaccessibleRegisters;
+    usr1.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGUSR1, &usr1, nullptr) == 0);
+
+    ResetFaultObservation();
+    if (sigsetjmp(fault_jmp, 1) == 0) {
+      TEST_PCHECK(raise(SIGUSR1) == 0);
+      TEST_CHECK(false);
+    }
+    TEST_CHECK(fault_signo == SIGSEGV);
+    TEST_CHECK(fault_addr == recovery_sp);
+    TEST_CHECK(fault_interrupted_sp == recovery_sp);
+    TEST_CHECK(fault_handler_sp >= reinterpret_cast<uint64_t>(stack) &&
+               fault_handler_sp < recovery_sp);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }

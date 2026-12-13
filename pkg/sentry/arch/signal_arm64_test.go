@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
@@ -637,6 +638,45 @@ func TestSigreturnRestoresReadablePrefix(t *testing.T) {
 				t.Errorf("restored SP = %#x, want %#x", f.ctx.Regs.Sp, tc.wantSP)
 			}
 		})
+	}
+}
+
+// readableFromIO is a BytesIO that cannot read the bytes below start.
+type readableFromIO struct {
+	usermem.BytesIO
+	start hostarch.Addr
+}
+
+// CopyIn implements usermem.IO.CopyIn.
+func (r *readableFromIO) CopyIn(ctx context.Context, addr hostarch.Addr, dst []byte, opts usermem.IOOpts) (int, error) {
+	if addr < r.start {
+		return 0, unix.EFAULT
+	}
+	return r.BytesIO.CopyIn(ctx, addr, dst, opts)
+}
+
+// A frame whose x0 to x8 end an inaccessible page still restores the
+// registers on the next page, so that the SIGSEGV for the bad frame is
+// delivered on the saved stack. The unreadable registers are restored as
+// zero.
+func TestSigreturnRestoresRegistersAfterAnInaccessiblePage(t *testing.T) {
+	f := deliverSignalWithFPRegs(t)
+	uc := f.frame()
+	for i := range uc.MContext.Regs {
+		uc.MContext.Regs[i] = 0x100 + uint64(i)
+	}
+	uc.MContext.Sp = 0x1230
+	uc.MContext.Pc = 0x4560
+	uc.MarshalBytes(f.buf[f.ucAddr:])
+	x9 := f.ucAddr + hostarch.Addr(unsafe.Offsetof(uc.MContext)+unsafe.Offsetof(uc.MContext.Regs)+9*8)
+	f.st.IO = &readableFromIO{BytesIO: usermem.BytesIO{Bytes: f.buf}, start: x9}
+	if err := f.restore(); err == nil {
+		t.Fatal("SignalRestore accepted a frame with unreadable registers")
+	}
+	want := uc.MContext.Regs
+	clear(want[:9])
+	if f.ctx.Regs.Regs != want || f.ctx.Regs.Sp != uc.MContext.Sp || f.ctx.Regs.Pc != uc.MContext.Pc {
+		t.Errorf("restored registers = %+v, want zero x0 to x8, and x9 to x30, SP and PC of the frame", f.ctx.Regs)
 	}
 }
 
