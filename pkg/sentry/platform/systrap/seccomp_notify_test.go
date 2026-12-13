@@ -616,6 +616,49 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		t.Fatal("seccompNotifyBusyLogged is set before any subprocess is created")
 	}
 
+	checkPidfdWaitRejection := func(st *testing.T) {
+		st.Helper()
+		var leader *thread
+		sp, err := newSubprocess(func() (*thread, error) {
+			var err error
+			leader, err = globalPool.source.createStub()
+			return leader, err
+		}, s.memoryFile, true, true)
+		if sp != nil {
+			// Keep cleanup off the thread with the injected wait failure.
+			ownBusyStub(t, sp)
+		}
+		if leader == nil || sp != nil || !errors.Is(err, unix.EINVAL) {
+			st.Fatalf("fallback without waitid(P_PIDFD): leader %p, got (%p, %v), want a reaped leader and (nil, EINVAL)", leader, sp, err)
+		}
+		if !seccompNotifyBusyLogged.Load() {
+			st.Fatal("stub did not encounter a busy listener")
+		}
+		var info unix.Siginfo
+		if err := unix.Waitid(unix.P_PID, int(leader.tid), &info, unix.WALL|unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil); err != unix.ECHILD {
+			st.Fatalf("waitid on rejected fallback leader %d: got %v, want ECHILD", leader.tid, err)
+		}
+	}
+
+	// Probe independently of the constructor. A wait on self returns ECHILD
+	// if the host recognizes P_PIDFD, and EINVAL on Linux 5.3.
+	fd, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		t.Fatalf("pidfd_open(self): %v", err)
+	}
+	waitErr := waitBusyStubPidfd(fd, unix.WALL|unix.WEXITED|unix.WNOHANG)
+	if err := unix.Close(fd); err != nil {
+		t.Fatalf("close self pidfd: %v", err)
+	}
+	switch waitErr {
+	case unix.ECHILD:
+	case unix.EINVAL:
+		checkPidfdWaitRejection(t)
+		return
+	default:
+		t.Fatalf("waitid(P_PIDFD) on self: got %v, want ECHILD or EINVAL", waitErr)
+	}
+
 	var spaces [2]*subprocess
 	var owners [2]*busyStubOwner
 	for i := range spaces {
@@ -660,23 +703,7 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 			{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ALLOW)},
 		}
 		installBusyFaultFilter(st, "waitid(P_PIDFD)", prog[:])
-		var leader *thread
-		sp, err := newSubprocess(func() (*thread, error) {
-			var err error
-			leader, err = globalPool.source.createStub()
-			return leader, err
-		}, s.memoryFile, true, true)
-		if sp != nil {
-			// Only the parent test's thread can still reap workers by pidfd.
-			ownBusyStub(t, sp)
-		}
-		if leader == nil || sp != nil || !errors.Is(err, unix.EINVAL) {
-			st.Fatalf("fallback without waitid(P_PIDFD): leader %p, got (%p, %v), want a reaped leader and (nil, EINVAL)", leader, sp, err)
-		}
-		var info unix.Siginfo
-		if err := unix.Waitid(unix.P_PID, int(leader.tid), &info, unix.WALL|unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil); err != unix.ECHILD {
-			st.Fatalf("waitid on rejected fallback leader %d: got %v, want ECHILD", leader.tid, err)
-		}
+		checkPidfdWaitRejection(st)
 	})
 
 	t.Run("FailedInitialResumeReapsUnpublishedLeader", func(t *testing.T) {
