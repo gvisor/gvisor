@@ -302,6 +302,24 @@ func TestMaxGapRemoveHalfRandomWithMerge(t *testing.T) {
 	}
 }
 
+func TestSetEndUpdatesFollowingGap(t *testing.T) {
+	var s gapSet
+	for i := range 32 {
+		if i != 16 {
+			s.InsertRange(Range{2 * i, 2*i + 1}, i)
+		}
+	}
+	seg := s.FindSegment(30)
+	seg.SetEnd(33)
+	if gap := s.LowerBoundGap(0).NextLargeEnoughGap(3); !gap.Ok() || gap.Start() != 63 {
+		t.Fatalf("first gap of length 3 after extending segment: got %v, want trailing gap at 63", gap)
+	}
+	seg.SetEnd(31)
+	if gap := s.LowerBoundGap(0).NextLargeEnoughGap(3); !gap.Ok() || gap.Range() != (Range{31, 34}) {
+		t.Fatalf("first gap of length 3 after shrinking segment: got %v, want [31,34)", gap)
+	}
+}
+
 func TestNextLargeEnoughGap(t *testing.T) {
 	var s gapSet
 	order := randIntervalPermutation(testSize * 2)

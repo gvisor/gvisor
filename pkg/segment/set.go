@@ -1688,6 +1688,9 @@ func (seg Iterator) SetEnd(end Key) {
 		panic(fmt.Sprintf("new end %v would cause segment range %v to overlap segment range %v", end, seg.Range(), next.Range()))
 	}
 	seg.SetEndUnchecked(end)
+	if trackGaps != 0 {
+		seg.NextGap().node.updateMaxGapLeaf()
+	}
 }
 
 // Value returns a copy of the iterated segment's value.
