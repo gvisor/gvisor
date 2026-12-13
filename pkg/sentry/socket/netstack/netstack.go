@@ -480,6 +480,9 @@ func New(t *kernel.Task, family int, skType linux.SockType, protocol int, queue 
 	mnt := t.Kernel().SocketMount()
 	d := sockfs.NewDentry(t, mnt)
 	defer d.DecRef(t)
+	if ep, ok := endpoint.(*tcp.Endpoint); ok {
+		ep.SetSocketOwner(sockfs.Owner(d))
+	}
 
 	namespace := t.NetworkNamespace()
 	s := &sock{

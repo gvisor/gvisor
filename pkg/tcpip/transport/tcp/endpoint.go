@@ -624,9 +624,10 @@ type Endpoint struct {
 	// owner is used to get uid and gid of the packet.
 	owner tcpip.PacketOwner
 
-	// ownerUID is the socket's filesystem UID at creation. The task in owner
-	// can change credentials before bind or listen.
-	ownerUID uint32
+	// socketOwner tracks the socket inode independently of the packet owner.
+	// Endpoints without an inode use the UID captured by SetOwner.
+	socketOwner SocketOwner
+	ownerUID    uint32
 
 	// ops is used to get socket level options.
 	ops tcpip.SocketOptions
@@ -1438,12 +1439,30 @@ func (e *Endpoint) SetOwner(owner tcpip.PacketOwner) {
 	}
 }
 
+// SocketOwner provides the current kernel UID of a socket. SocketUID must
+// be safe to call concurrently under the transport demuxer lock.
+type SocketOwner interface {
+	SocketUID() uint32
+}
+
+// SetSocketOwner associates the socket inode with e before bind or listen.
+func (e *Endpoint) SetSocketOwner(owner SocketOwner) {
+	e.socketOwner = owner
+}
+
+func (e *Endpoint) socketUID() uint32 {
+	if e.socketOwner != nil {
+		return e.socketOwner.SocketUID()
+	}
+	return e.ownerUID
+}
+
 // CanSharePortWith reports whether this listener allows another endpoint
 // with SO_REUSEPORT to share its port. The demuxer calls it with its lock
 // held, so it must not take an endpoint lock.
 func (e *Endpoint) CanSharePortWith(other stack.TransportEndpoint) bool {
 	candidate, ok := other.(*Endpoint)
-	return ok && e.ownerUID == candidate.ownerUID && e.ops.GetReusePort()
+	return ok && e.socketUID() == candidate.socketUID() && e.ops.GetReusePort()
 }
 
 // +checklocks:e.mu

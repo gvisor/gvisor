@@ -2905,6 +2905,45 @@ TEST(TcpListenerTest, ReusePortRequiresSameSocketOwner) {
               SyscallFailsWithErrno(EADDRINUSE));
 }
 
+TEST(TcpListenerTest, ReusePortFollowsSocketOwnershipChanges) {
+  SKIP_IF(IsRunningWithHostinet());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_CHOWN)));
+  constexpr uid_t kNobody = 65534;
+  SKIP_IF(geteuid() == kNobody);
+  SKIP_IF(
+      !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", kNobody)));
+
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  ASSERT_THAT(fchown(listener.get(), kNobody, -1), SyscallSucceeds());
+  const TestAddress loopback = V4Loopback().WithPort(0);
+  sockaddr_storage addr = loopback.addr;
+  socklen_t len = loopback.addr_len;
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), len), SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &len),
+              SyscallSucceeds());
+
+  FileDescriptor second =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  for (int option : {SO_REUSEADDR, SO_REUSEPORT}) {
+    ASSERT_THAT(setsockopt(second.get(), SOL_SOCKET, option, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceeds());
+  }
+  ASSERT_THAT(bind(second.get(), AsSockAddr(&addr), len),
+              SyscallFailsWithErrno(EADDRINUSE));
+  ASSERT_THAT(fchown(second.get(), kNobody, -1), SyscallSucceeds());
+  ASSERT_THAT(bind(second.get(), AsSockAddr(&addr), len), SyscallSucceeds());
+  EXPECT_THAT(listen(second.get(), 1), SyscallSucceeds());
+}
+
 // SO_REUSEPORT set after bind and before listen applies to the listener's
 // demuxer registration. SO_REUSEADDR set before bind reserves the port with
 // TupleOnly, so a second listener that sets SO_REUSEADDR and SO_REUSEPORT may

@@ -103,6 +103,16 @@ type inode struct {
 	kernfs.InodeFSOwned
 }
 
+// Owner returns the live owner of a socket created by NewDentry.
+func Owner(d *vfs.Dentry) interface{ SocketUID() uint32 } {
+	return d.Impl().(*kernfs.Dentry).Inode().(*inode)
+}
+
+// SocketUID returns the kernel UID of the socket without taking inode locks.
+func (i *inode) SocketUID() uint32 {
+	return uint32(i.UID())
+}
+
 // Open implements kernfs.Inode.Open.
 func (i *inode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
 	return nil, linuxerr.ENXIO
