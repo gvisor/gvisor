@@ -61,6 +61,16 @@ func namedIPSet(name string) attrBuilder {
 	return a
 }
 
+func (a *attrBuilder) requestIP(family uint8, addr ipset.Addr) {
+	a.nest(ipsetAttrIP, func() {
+		if family == ipset.FamilyIPv6 {
+			a.put(ipsetAttrIPAddrV6|nlaFNetByteorder, addr[:])
+			return
+		}
+		a.put(ipsetAttrIPAddrV4|nlaFNetByteorder, addr[:4])
+	})
+}
+
 func TestIPSetCommandPolicies(t *testing.T) {
 	reg := ipset.NewRegistry(2, nil)
 	var a attrBuilder
@@ -97,13 +107,13 @@ func TestIPSetBatchStopsAtMalformedTail(t *testing.T) {
 	a := namedIPSet("hosts")
 	a.net32(ipsetAttrLineno, 1)
 	a.nest(ipsetAttrADT, func() {
-		a.nest(ipsetAttrData, func() { a.ipaddr(ipsetAttrIP, ipset.FamilyIPv4, addr) })
+		a.nest(ipsetAttrData, func() { a.requestIP(ipset.FamilyIPv4, addr) })
 		a.b = append(a.b, 0, 0, 0, 0)
 	})
 	ipsetCommand(t, reg, ipsetCmdAdd, a, 0)
 	a = namedIPSet("hosts")
 	a.nest(ipsetAttrData, func() {
-		a.ipaddr(ipsetAttrIP, ipset.FamilyIPv4, addr)
+		a.requestIP(ipset.FamilyIPv4, addr)
 		a.put(ipsetAttrIPTo|nlaFNested, nil)
 	})
 	ipsetCommand(t, reg, ipsetCmdTest, a, 0)
@@ -156,7 +166,7 @@ func TestIPSetADTPolicyPrecedesMutation(t *testing.T) {
 		addr := ipset.Addr{192, 0, 2, 1}
 		a := namedIPSet("hosts")
 		a.nest(ipsetAttrData, func() {
-			a.ipaddr(ipsetAttrIP, family, addr)
+			a.requestIP(family, addr)
 			a.net16(ipsetAttrPort, 80)
 		})
 		ipsetCommand(t, reg, ipsetCmdAdd, a, ipset.ErrProtocol)

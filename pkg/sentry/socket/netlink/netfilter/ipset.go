@@ -406,14 +406,15 @@ func (a *attrBuilder) nest(typ uint16, fn func()) {
 	binary.NativeEndian.PutUint16(a.b[start:], uint16(len(a.b)-start))
 }
 
-// ipaddr adds an address as the nested attribute typ.
+// ipaddr adds a nested address. Only requests mark the inner address with
+// NLA_F_NET_BYTEORDER.
 func (a *attrBuilder) ipaddr(typ uint16, family uint8, addr ipset.Addr) {
 	a.nest(typ, func() {
 		if family == ipset.FamilyIPv6 {
-			a.put(ipsetAttrIPAddrV6|nlaFNetByteorder, addr[:])
+			a.put(ipsetAttrIPAddrV6, addr[:])
 			return
 		}
-		a.put(ipsetAttrIPAddrV4|nlaFNetByteorder, addr[:4])
+		a.put(ipsetAttrIPAddrV4, addr[:4])
 	})
 }
 

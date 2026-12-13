@@ -381,6 +381,43 @@ TEST(IPSetNetlinkTest, HashNetNetRangesPreserveBothAddresses) {
     return NetlinkRequestAckOrError(fd, seq, request.data(), request.size());
   };
   ASSERT_NO_ERRNO(update(IPSET_CMD_ADD, pair));
+
+  auto list = IPSetRequest(IPSET_CMD_LIST, ++seq, NLM_F_DUMP, attrs);
+  bool saw_ip = false;
+  bool saw_ip2 = false;
+  ASSERT_NO_ERRNO(NetlinkRequestResponse(
+      fd, list.data(), list.size(),
+      [&](const nlmsghdr* hdr) {
+        if (hdr->nlmsg_type == NLMSG_DONE) {
+          return;
+        }
+        const auto* adt =
+            FindNfAttr(hdr, nullptr, IPSET_ATTR_ADT | NLA_F_NESTED);
+        ASSERT_NE(adt, nullptr);
+        int bytes = NFA_PAYLOAD(adt);
+        const auto* entry = static_cast<const nfattr*>(NFA_DATA(adt));
+        ASSERT_TRUE(NFA_OK(entry, bytes));
+        ASSERT_EQ(NFA_TYPE(entry), IPSET_ATTR_DATA);
+        int fields = NFA_PAYLOAD(entry);
+        for (auto* a = static_cast<const nfattr*>(NFA_DATA(entry));
+             NFA_OK(a, fields); a = NFA_NEXT(a, fields)) {
+          if (a->nfa_type == (IPSET_ATTR_IP | NLA_F_NESTED)) {
+            saw_ip = true;
+          } else if (a->nfa_type == (IPSET_ATTR_IP2 | NLA_F_NESTED)) {
+            saw_ip2 = true;
+          } else {
+            continue;
+          }
+          int addr_bytes = NFA_PAYLOAD(a);
+          const auto* addr = static_cast<const nfattr*>(NFA_DATA(a));
+          ASSERT_TRUE(NFA_OK(addr, addr_bytes));
+          EXPECT_EQ(addr->nfa_type, IPSET_ATTR_IPADDR_IPV4);
+        }
+      },
+      false));
+  EXPECT_TRUE(saw_ip);
+  EXPECT_TRUE(saw_ip2);
+
   ASSERT_NO_ERRNO(update(IPSET_CMD_ADD, first));
   EXPECT_THAT(update(IPSET_CMD_ADD, second), PosixErrorIs(IPSET_ERR_EXIST, _));
   ASSERT_NO_ERRNO(update(IPSET_CMD_DEL, first));
@@ -461,7 +498,7 @@ TEST(IPSetNetlinkTest, ListUsesIPv6AttributeForIPv6Bitmask) {
         int addr_bytes = NFA_PAYLOAD(bitmask);
         const auto* addr = static_cast<const nfattr*>(NFA_DATA(bitmask));
         ASSERT_TRUE(NFA_OK(addr, addr_bytes));
-        EXPECT_EQ(addr->nfa_type & NLA_TYPE_MASK, IPSET_ATTR_IPADDR_IPV6);
+        EXPECT_EQ(addr->nfa_type, IPSET_ATTR_IPADDR_IPV6);
         ASSERT_EQ(NFA_PAYLOAD(addr), sizeof(kMask));
         EXPECT_EQ(std::memcmp(NFA_DATA(addr), kMask, sizeof(kMask)), 0);
         saw_bitmask = true;
