@@ -618,6 +618,24 @@ TEST(ConntrackNetlinkTest, LateLegacyDNATLeavesExistingFlowUnchanged) {
   ExpectDatagram(fresh, translated, 'c');
 }
 
+TEST(ConntrackNetlinkTest, RejectsReservedTupleFilterBits) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());
+  constexpr uint32_t kReserved = 1U << 31;
+  const auto filter = NlNestedAttr()
+                          .RawAttr(CTA_FILTER_ORIG_FLAGS, &kReserved,
+                                   sizeof(kReserved))
+                          .Build();
+  auto req = ConntrackRequest(
+      NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_GET, 1, NLM_F_DUMP | NLM_F_ACK,
+      NlNestedAttr().RawAttr(CTA_FILTER | NLA_F_NESTED, filter.data(),
+                             filter.size()));
+  const PosixError err = NetlinkRequestAckOrError(fd, 1, req.data(), req.size());
+  // Older kernels reject these bits with EOPNOTSUPP instead of EINVAL.
+  SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
+  EXPECT_THAT(err, PosixErrorIs(EINVAL, _));
+}
+
 TEST(ConntrackNetlinkTest, RejectsTruncatedMarkFilter) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());

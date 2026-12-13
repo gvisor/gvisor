@@ -506,17 +506,18 @@ func (a *conntrackAttrs) parseFlags(v nlmsg.AttrsView) *syserr.Error {
 			return syserr.ErrInvalidArgument
 		}
 		v = rest
+		flags := binary.NativeEndian.Uint32(data)
+		if flags&^ctFilterAll != 0 {
+			return syserr.ErrInvalidArgument
+		}
 		switch hdr.Type & linux.NLA_TYPE_MASK {
 		case ctaFilterOrigFlags:
-			a.flags[ctaTupleOrig] = binary.NativeEndian.Uint32(data)
+			a.flags[ctaTupleOrig] = flags
 		case ctaFilterReplyFlags:
-			a.flags[ctaTupleReply] = binary.NativeEndian.Uint32(data)
+			a.flags[ctaTupleReply] = flags
 		default:
 			return syserr.ErrInvalidArgument
 		}
-	}
-	if (a.flags[ctaTupleOrig]|a.flags[ctaTupleReply])&^ctFilterAll != 0 {
-		return syserr.ErrNotSupported
 	}
 	return nil
 }
