@@ -375,15 +375,14 @@ func (s *subprocess) abortSysmsgSetup(p *thread, cause error) {
 }
 
 // retireVMWithUnpublishedWorker requires syscallThreadMu and the worker's
-// original tracer. The worker and leader share the stack mapping.
+// original tracer. Retire the leader while ptrace still pins the worker's
+// identity. If the Sentry adopts the worker, its terminal wait then reaps
+// the worker rather than leaving a second wait for the real parent.
 func (t *syscallThread) retireVMWithUnpublishedWorker(p *thread) error {
-	if p.fallbackTrace.leaderState != fallbackReaped {
-		t.subproc.closeWorkerInterruptAdmission()
-		if err := p.fallbackTrace.retireUnpublishedWorker(); err != nil {
-			return err
-		}
+	if err := t.quiesceFallbackSubprocess(); err != nil {
+		return err
 	}
-	return t.quiesceFallbackSubprocess()
+	return p.fallbackTrace.retireUnpublishedWorker()
 }
 
 // retireUnpublishedWorker requires the original tracer. Without a pidfd, it
