@@ -2193,13 +2193,15 @@ func TestTrafficClassV6(t *testing.T) {
 
 func TestConnectBindToDevice(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		device tcpip.NICID
-		want   tcp.EndpointState
+		name       string
+		device     tcpip.NICID
+		want       tcp.EndpointState
+		bindSource bool
 	}{
-		{"RightDevice", 1, tcp.StateEstablished},
-		{"WrongDevice", 2, tcp.StateSynSent},
-		{"AnyDevice", 0, tcp.StateEstablished},
+		{"RightDevice", 1, tcp.StateEstablished, false},
+		{"WrongDevice", 2, tcp.StateSynSent, false},
+		{"ForwardedSource", 2, tcp.StateSynSent, true},
+		{"AnyDevice", 0, tcp.StateEstablished, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			c := context.New(t, e2e.DefaultMTU)
@@ -2208,6 +2210,29 @@ func TestConnectBindToDevice(t *testing.T) {
 			c.Create(-1)
 			if err := c.EP.SocketOptions().SetBindToDevice(int32(test.device)); err != nil {
 				t.Fatalf("c.EP.SetSockOpt(&%T(%d)): %s", test.device, test.device, err)
+			}
+			getSYN := c.GetPacket
+			if test.device == 2 {
+				addr := context.StackAddrWithPrefix
+				if test.bindSource {
+					addr = tcpip.FullPrefix(netip.MustParseAddr("192.0.2.1"))
+					if err := c.Stack().SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+						t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+					}
+				}
+				if err := c.Stack().AddProtocolAddress(2, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: addr}, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(2): %v", err)
+				}
+				c.Stack().AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: 2})
+				getSYN = c.GetPacketOnNIC2
+			}
+			if test.bindSource {
+				if err := c.EP.Bind(tcpip.FullAddress{Addr: context.StackAddr}); err != nil {
+					t.Fatalf("Bind: %v", err)
+				}
+				if local, err := c.EP.GetLocalAddress(); err != nil || local.NIC != 1 {
+					t.Fatalf("GetLocalAddress = (%+v, %v), want source on NIC 1", local, err)
+				}
 			}
 			// Start connection attempt.
 			waitEntry, _ := waiter.NewChannelEntry(waiter.WritableEvents)
@@ -2220,7 +2245,7 @@ func TestConnectBindToDevice(t *testing.T) {
 			}
 
 			// Receive SYN packet.
-			v := c.GetPacket()
+			v := getSYN()
 			defer v.Release()
 			checker.IPv4(t, v,
 				checker.TCP(
@@ -2236,6 +2261,7 @@ func TestConnectBindToDevice(t *testing.T) {
 
 			iss := seqnum.Value(context.TestInitialSequenceNumber)
 			rcvWnd := seqnum.Size(30000)
+			// The reply always arrives on NIC 1, even when the SYN left on NIC 2.
 			c.SendPacket(nil, &context.Headers{
 				SrcPort: tcpHdr.DestinationPort(),
 				DstPort: tcpHdr.SourcePort(),

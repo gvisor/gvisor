@@ -2548,6 +2548,15 @@ func (e *Endpoint) routeFlowLocked() stack.RouteFlow {
 	}
 }
 
+func sourceRouteNIC(flow stack.RouteFlow, netProto tcpip.NetworkProtocolNumber, sourceNIC tcpip.NICID) tcpip.NICID {
+	// For IPv4, bind records the address owner, which can differ from
+	// the required output device when forwarding is enabled.
+	if netProto == header.IPv4ProtocolNumber && flow.BoundNIC != 0 {
+		return flow.BoundNIC
+	}
+	return sourceNIC
+}
+
 // connect connects the endpoint to its peer.
 // +checklocks:e.mu
 // +checklocksexclude:e.segmentQueue.mu
@@ -2570,20 +2579,20 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		return &tcpip.ErrAlreadyConnected{}
 	}
 
+	flow := e.routeFlowLocked()
 	nicID := addr.NIC
 	switch e.EndpointState() {
 	case StateBound:
-		// If we're already bound to a NIC but the caller is requesting
-		// that we use a different one now, we cannot proceed.
-		if e.boundNICID == 0 {
+		boundNIC := sourceRouteNIC(flow, netProto, e.boundNICID)
+		if boundNIC == 0 {
 			break
 		}
 
-		if nicID != 0 && nicID != e.boundNICID {
+		if nicID != 0 && nicID != boundNIC {
 			return &tcpip.ErrHostUnreachable{}
 		}
 
-		nicID = e.boundNICID
+		nicID = boundNIC
 
 	case StateInitial:
 		// Nothing to do. We'll eventually fill-in the gaps in the ID (if any)
@@ -2605,7 +2614,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	}
 
 	// Find a route to the desired destination.
-	r, err := e.stack.FindRouteFlow(e.routeFlowLocked(), nicID, e.TransportEndpointInfo.ID.Local.Addr(), addr.Addr, netProto, false /* multicastLoop */)
+	r, err := e.stack.FindRouteFlow(flow, nicID, e.TransportEndpointInfo.ID.Local.Addr(), addr.Addr, netProto, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}
@@ -2627,7 +2636,9 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	e.isRegistered = true
 	r.Acquire()
 	e.route = r
-	e.boundNICID = nicID
+	if e.boundNICID == 0 && addr.NIC != 0 {
+		e.boundNICID = addr.NIC
+	}
 	e.effectiveNetProtos = []tcpip.NetworkProtocolNumber{netProto}
 	e.connectingAddress = connectingAddr
 
@@ -3006,7 +3017,6 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	e.boundPortFlags = e.portFlags
 	e.boundAddr = addr.Addr
 	e.boundNetProtos = netProtos
-	// TODO(gvisor.dev/issue/3691): Add test to verify boundNICID is correct.
 	e.boundNICID = nic
 	e.isPortReserved = true
 	e.effectiveNetProtos = netProtos
