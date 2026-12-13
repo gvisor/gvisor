@@ -548,6 +548,8 @@ type Args struct {
 	// TotalMem is the initial amount of total memory to report back to the
 	// container.
 	TotalMem uint64
+	// OvercommitHeuristicBytes is host RAM plus swap, before cgroup limits.
+	OvercommitHeuristicBytes uint64
 	// UserLogFD is the file descriptor to write user logs to.
 	UserLogFD int
 	// ProductName is the value to show in
@@ -910,6 +912,7 @@ func New(args Args) (*Loader, error) {
 	}
 	args.StartupTimer.Reached("network stack created")
 
+	usage.OvercommitHeuristicBytes = args.OvercommitHeuristicBytes
 	if args.TotalMem > 0 {
 		// Adjust the total memory returned by the Sentry so that applications that
 		// use /proc/meminfo can make allocations based on this limit.

@@ -82,6 +82,36 @@ func (mm *MemoryManager) realUsageAS() uint64 {
 	return uint64(mm.vmas.Span())
 }
 
+func TestHeuristicCommitmentWithCgroupLimit(t *testing.T) {
+	const sandboxRAM = 256 << 20
+	const hostSupply = 8 << 30
+	oldMin, oldMax := usage.MinimumTotalMemoryBytes, usage.MaximumTotalMemoryBytes
+	oldHeuristic := usage.OvercommitHeuristicBytes
+	t.Cleanup(func() {
+		usage.MinimumTotalMemoryBytes, usage.MaximumTotalMemoryBytes = oldMin, oldMax
+		usage.OvercommitHeuristicBytes = oldHeuristic
+	})
+	usage.MinimumTotalMemoryBytes, usage.MaximumTotalMemoryBytes = sandboxRAM, sandboxRAM
+	usage.OvercommitHeuristicBytes = hostSupply
+	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	p := NewVMPolicy()
+	if !p.Reserve(ctx, mf, hostSupply) {
+		t.Fatal("heuristic rejected a request equal to host RAM plus swap")
+	}
+	if p.Reserve(ctx, mf, hostSupply+pageSize) {
+		t.Fatal("heuristic accepted more than host RAM plus swap")
+	}
+	if !p.Reserve(ctx, mf, pageSize) {
+		t.Fatal("heuristic applied the single-request limit to aggregate commitments")
+	}
+	p.Unreserve(hostSupply + pageSize)
+	p.OvercommitMemory.Store(2)
+	if p.Reserve(ctx, mf, sandboxRAM) {
+		t.Fatal("strict mode used host supply instead of the sandbox budget")
+	}
+}
+
 func TestUsageASUpdates(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)

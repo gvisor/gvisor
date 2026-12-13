@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
@@ -90,48 +91,59 @@ func KernelVersion() (Version, error) {
 	return semVersion, unameErr
 }
 
-// TotalSystemMemory extracts "MemTotal" from "/proc/meminfo".
-func TotalSystemMemory() (uint64, error) {
+// TotalSystemMemory returns host RAM and swap in bytes from /proc/meminfo.
+func TotalSystemMemory() (ram, swap uint64, err error) {
 	f, err := os.Open("/proc/meminfo")
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer f.Close()
 	return parseTotalSystemMemory(f)
 }
 
-func parseTotalSystemMemory(r io.Reader) (uint64, error) {
-	for scanner := bufio.NewScanner(r); scanner.Scan(); {
+func parseTotalSystemMemory(r io.Reader) (ram, swap uint64, err error) {
+	var foundRAM, foundSwap bool
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
 		line := scanner.Text()
-		totalStr := strings.TrimPrefix(line, "MemTotal:")
-		if len(totalStr) < len(line) {
-			fields := strings.Fields(totalStr)
-			if len(fields) == 0 || len(fields) > 2 {
-				return 0, fmt.Errorf(`malformed "MemTotal": %q`, line)
+		key, value, ok := strings.Cut(line, ":")
+		if !ok || (key != "MemTotal" && key != "SwapTotal") {
+			continue
+		}
+		fields := strings.Fields(value)
+		if len(fields) == 0 || len(fields) > 2 {
+			return 0, 0, fmt.Errorf("malformed %q: %q", key, line)
+		}
+		size, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil {
+			return 0, 0, err
+		}
+		if len(fields) == 2 {
+			if fields[1] != "kB" {
+				return 0, 0, fmt.Errorf("unknown unit %q: %q", fields[1], line)
 			}
-			totalStr = fields[0]
-			unit := ""
-			if len(fields) == 2 {
-				unit = fields[1]
+			if size > math.MaxUint64/1024 {
+				return 0, 0, fmt.Errorf("%q too large: %d", key, size)
 			}
-			mem, err := strconv.ParseUint(totalStr, 10, 64)
-			if err != nil {
-				return 0, err
-			}
-			switch unit {
-			case "":
-				// do nothing.
-			case "kB":
-				memKb := mem
-				mem = memKb * 1024
-				if mem < memKb {
-					return 0, fmt.Errorf(`"MemTotal" too large: %d`, memKb)
-				}
-			default:
-				return 0, fmt.Errorf("unknown unit %q: %q", unit, line)
-			}
-			return mem, nil
+			size *= 1024
+		}
+		if key == "MemTotal" {
+			ram, foundRAM = size, true
+		} else {
+			swap, foundSwap = size, true
+		}
+		if foundRAM && foundSwap {
+			break
 		}
 	}
-	return 0, fmt.Errorf(`malformed "/proc/meminfo": "MemTotal" not found`)
+	if err := scanner.Err(); err != nil {
+		return 0, 0, err
+	}
+	if !foundRAM {
+		return 0, 0, fmt.Errorf(`malformed "/proc/meminfo": "MemTotal" not found`)
+	}
+	if swap > math.MaxUint64-ram {
+		return 0, 0, fmt.Errorf("total RAM plus swap too large: %d + %d", ram, swap)
+	}
+	return ram, swap, nil
 }

@@ -458,6 +458,10 @@ var (
 	// MaximumTotalMemoryBytes is the maximum reported total system memory.
 	// The 0 value indicates no maximum.
 	MaximumTotalMemoryBytes uint64
+
+	// OvercommitHeuristicBytes is the host RAM plus swap available to the
+	// overcommit heuristic. Zero uses the reported total memory instead.
+	OvercommitHeuristicBytes uint64
 )
 
 // TotalMemory returns the "total usable memory" available.

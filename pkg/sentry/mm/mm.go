@@ -104,9 +104,10 @@ func (p *VMPolicy) CommittedBytes() uint64 {
 	return p.committed.Load()
 }
 
-// Reserve accounts for a potential allocation. In heuristic mode Linux
-// rejects individual requests larger than RAM plus swap. Strict mode
-// limits the sum of commitments across all address spaces.
+// Reserve accounts for a potential allocation. In heuristic mode, Linux
+// uses host RAM plus swap to reject requests larger than that total.
+// Strict mode limits aggregate commitments to a share of the sandbox's
+// reported memory.
 func (p *VMPolicy) Reserve(ctx context.Context, mf *pgalloc.MemoryFile, size uint64) bool {
 	return p.reserve(ctx, mf, size, nil)
 }
@@ -114,7 +115,11 @@ func (p *VMPolicy) Reserve(ctx context.Context, mf *pgalloc.MemoryFile, size uin
 func (p *VMPolicy) reserve(ctx context.Context, mf *pgalloc.MemoryFile, size uint64, caller *MemoryManager) bool {
 	var limit uint64
 	mode := p.OvercommitMemory.Load()
-	if mode == 2 || (mode == 0 && size > usage.TotalMemory(0, 0)) {
+	if mode == 0 && usage.OvercommitHeuristicBytes != 0 {
+		if size > usage.OvercommitHeuristicBytes {
+			return false
+		}
+	} else if mode == 2 || (mode == 0 && size > usage.TotalMemory(0, 0)) {
 		total := usage.MaximumTotalMemoryBytes
 		if total == 0 || total > usage.MinimumTotalMemoryBytes {
 			var used uint64

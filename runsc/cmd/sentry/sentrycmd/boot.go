@@ -152,7 +152,8 @@ type Boot struct {
 
 	// totalMem sets the initial amount of total memory to report back to the
 	// container.
-	totalMem uint64
+	totalMem                 uint64
+	overcommitHeuristicBytes uint64
 
 	// userLogFD is the file descriptor to write user logs to.
 	userLogFD int
@@ -283,6 +284,7 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&b.procUmounterFD, "proc-umounter-fd", -1, "file descriptor of the /proc unmounter binary")
 	f.IntVar(&b.syncUsernsFD, "sync-userns-fd", -1, "file descriptor used to synchronize rootless user namespace initialization.")
 	f.Uint64Var(&b.totalMem, "total-memory", 0, "sets the initial amount of total memory to report back to the container")
+	f.Uint64Var(&b.overcommitHeuristicBytes, "overcommit-heuristic-bytes", 0, "sets the maximum individual commitment in heuristic overcommit mode")
 	f.BoolVar(&b.attached, "attached", false, "if attached is true, kills the sandbox process when the parent process terminates")
 	f.StringVar(&b.productName, "product-name", "", "value to show in /sys/devices/virtual/dmi/id/product_name")
 	f.StringVar(&b.hostTHP.ShmemEnabled, "host-thp-shmem-enabled", "", "value of /sys/kernel/mm/transparent_hugepage/shmem_enabled on the host")
@@ -761,6 +763,8 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		RootfsUpperTarFD:         b.rootfsUpperTarFD,
 		NoRootContainer:          b.noRootContainer,
 		StartupTimer:             timer,
+
+		OvercommitHeuristicBytes: b.overcommitHeuristicBytes,
 	}
 	// LINT.IfChange
 	timer.Reached("creating loader")

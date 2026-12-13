@@ -27,6 +27,7 @@ func TestTotalSystemMemory(t *testing.T) {
 		name    string
 		content string
 		want    uint64
+		swap    uint64
 		err     string
 	}{
 		{
@@ -43,6 +44,17 @@ func TestTotalSystemMemory(t *testing.T) {
 			name:    "multi-line",
 			content: "Something: 123\nMemTotal: 456\nAnotherThing: 789\n",
 			want:    456,
+		},
+		{
+			name:    "ram-and-swap",
+			content: "MemTotal: 456 kB\nMemFree: 12 kB\nSwapTotal: 789 kB\n",
+			want:    456 * 1024,
+			swap:    789 * 1024,
+		},
+		{
+			name:    "sum-overflow",
+			content: fmt.Sprintf("SwapTotal: 1\nMemTotal: %d\n", uint64(math.MaxUint64)),
+			err:     "too large",
 		},
 		{
 			name:    "not-found",
@@ -76,14 +88,17 @@ func TestTotalSystemMemory(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			mem, err := parseTotalSystemMemory(bytes.NewReader([]byte(tc.content)))
+			mem, swap, err := parseTotalSystemMemory(bytes.NewReader([]byte(tc.content)))
 			if len(tc.err) > 0 {
 				if err == nil || !strings.Contains(err.Error(), tc.err) {
 					t.Errorf("parseTotalSystemMemory(%q) invalid error: %v, want: %v", tc.content, err, tc.err)
 				}
 			} else {
-				if tc.want != mem {
-					t.Errorf("parseTotalSystemMemory(%q) got: %v, want: %v", tc.content, mem, tc.want)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.want != mem || tc.swap != swap {
+					t.Errorf("parseTotalSystemMemory(%q) got RAM %d, swap %d, want RAM %d, swap %d", tc.content, mem, swap, tc.want, tc.swap)
 				}
 			}
 		})

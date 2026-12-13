@@ -1673,10 +1673,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		cmd.Args = append(cmd.Args, "--profiling-metrics-fd-lossy=false")
 	}
 
-	mem, err := hostos.TotalSystemMemory()
+	mem, swap, err := hostos.TotalSystemMemory()
 	if err != nil {
 		return err
 	}
+	cmd.Args = append(cmd.Args, "--overcommit-heuristic-bytes", strconv.FormatUint(mem+swap, 10))
 
 	cpuCgroup := s.CgroupJSON.Cgroup
 	if cpuCgroup == nil && conf.IgnoreCgroups {
