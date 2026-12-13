@@ -146,7 +146,7 @@ func processULog(s *netlink.Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet) *s
 	st := s.Stack().(*netstack.Stack).Stack
 	r, ok := st.PacketLogger().(*ulogRegistry)
 	if !ok {
-		r = st.InstallPacketLogger(newULogRegistry(st.Clock())).(*ulogRegistry)
+		r = st.InstallPacketLogger(newULogRegistry(st.Clock(), s.NetworkNamespace())).(*ulogRegistry)
 	}
 	return r.configure(s, file.UserNamespace, hdr, ms, gen, attrs)
 }
@@ -157,6 +157,7 @@ func processULog(s *netlink.Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet) *s
 type ulogRegistry struct {
 	mu                    sync.Mutex
 	clock                 tcpip.Clock
+	netns                 *inet.Namespace
 	send                  func(*netlink.Socket, []byte)
 	groups                map[uint16]*ulogGroup
 	owners                map[*netlink.Socket]map[uint16]*ulogGroup
@@ -185,9 +186,10 @@ type ulogGroup struct {
 	remaining time.Duration
 }
 
-func newULogRegistry(clock tcpip.Clock) *ulogRegistry {
+func newULogRegistry(clock tcpip.Clock, netns *inet.Namespace) *ulogRegistry {
 	return &ulogRegistry{
 		clock:  clock,
+		netns:  netns,
 		send:   (*netlink.Socket).SendKernelDatagram,
 		groups: make(map[uint16]*ulogGroup),
 		owners: make(map[*netlink.Socket]map[uint16]*ulogGroup),
@@ -435,7 +437,7 @@ func (r *ulogRegistry) LogPacket(pkt *stack.PacketBuffer, ctx stack.TargetContex
 	if cap(g.batch)-len(g.batch) < need {
 		r.flush(g)
 		capacity := max(g.bufferSize, need)
-		if capacity > nfulnlMaxPending-r.pendingCapacity {
+		if int64(r.pendingCapacity+capacity) > nfulnlMaxPending-r.netns.RestoredNetlinkBytes.Load() {
 			return
 		}
 		g.batch = make([]byte, 0, capacity)

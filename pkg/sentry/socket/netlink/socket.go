@@ -234,6 +234,9 @@ func (s *Socket) Release(ctx context.Context) {
 		p.ReleaseSocket(s)
 	}
 	s.cancelDump()
+	for len(s.restoreDatagrams) != 0 {
+		s.popRestoredDatagram()
+	}
 	if s.groups.Load() != 0 {
 		s.netns.NetlinkMcastTable().WithTableLocked(func() {
 			s.netns.NetlinkMcastTable().RemoveSocket(s)

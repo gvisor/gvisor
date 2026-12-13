@@ -22,6 +22,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
@@ -53,7 +54,7 @@ func TestULogConfigAttributes(t *testing.T) {
 
 func TestULogConfigIgnoresInvalidSettingsAndKeepsPFSelectionSeparate(t *testing.T) {
 	clock := faketime.NewManualClock()
-	r := newULogRegistry(clock)
+	r := newULogRegistry(clock, &inet.Namespace{})
 	var datagrams [][]byte
 	r.send = func(_ *netlink.Socket, b []byte) { datagrams = append(datagrams, b) }
 	owner, other := &netlink.Socket{}, &netlink.Socket{}
@@ -150,7 +151,7 @@ func expectULogDatagram(t *testing.T, data []byte, group uint16, payloadSize, re
 
 func TestULogBatchFirstDeadlineAndThreshold(t *testing.T) {
 	clock := faketime.NewManualClock()
-	r := newULogRegistry(clock)
+	r := newULogRegistry(clock, &inet.Namespace{})
 	var datagrams [][]byte
 	r.send = func(_ *netlink.Socket, b []byte) { datagrams = append(datagrams, b) }
 	const group = 0x1234
@@ -194,7 +195,7 @@ func (c queuedULogClock) AfterFunc(d time.Duration, f func()) tcpip.Timer {
 
 func TestULogExpiredTimerDoesNotFlushReplacementOrClosedGroup(t *testing.T) {
 	clock := queuedULogClock{faketime.NewManualClock(), make(chan func(), 1)}
-	r := newULogRegistry(clock)
+	r := newULogRegistry(clock, &inet.Namespace{})
 	var datagrams [][]byte
 	r.send = func(_ *netlink.Socket, b []byte) { datagrams = append(datagrams, b) }
 	const group = 9
@@ -232,7 +233,7 @@ func TestULogExpiredTimerDoesNotFlushReplacementOrClosedGroup(t *testing.T) {
 
 func TestULogSavePausePreservesRemainingTime(t *testing.T) {
 	clock := faketime.NewManualClock()
-	r := newULogRegistry(clock)
+	r := newULogRegistry(clock, &inet.Namespace{})
 	var datagrams [][]byte
 	r.send = func(_ *netlink.Socket, b []byte) { datagrams = append(datagrams, b) }
 	owner := &netlink.Socket{}
@@ -262,9 +263,39 @@ func TestULogSavePausePreservesRemainingTime(t *testing.T) {
 	expectULogDatagram(t, datagrams[0], group, 28, 1)
 }
 
+func TestULogRestoredBatchesSharePendingCapacity(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ns := &inet.Namespace{}
+	ns.RestoredNetlinkBytes.Add(nfulnlMaxPending - nfulnlDefaultBuffer)
+	r := newULogRegistry(clock, ns)
+	var datagrams [][]byte
+	r.send = func(_ *netlink.Socket, b []byte) { datagrams = append(datagrams, b) }
+	bindULogGroup(t, r, &netlink.Socket{}, 1, ulogConfig{})
+	bindULogGroup(t, r, &netlink.Socket{}, 2, ulogConfig{})
+	pkt := ulogTestPacket(t, 8)
+	ctx := stack.TargetContext{Hook: stack.Output}
+	r.LogPacket(pkt, ctx, &stack.PacketLogRule{Group: 1})
+	rule := stack.PacketLogRule{Group: 2, Threshold: 1}
+	r.LogPacket(pkt, ctx, &rule)
+	if len(datagrams) != 0 {
+		t.Fatal("admitted a second batch while restored and live data filled the namespace budget")
+	}
+	ns.RestoredNetlinkBytes.Add(-nfulnlDefaultBuffer)
+	r.LogPacket(pkt, ctx, &rule)
+	if len(datagrams) != 1 {
+		t.Fatalf("got %d datagrams after releasing restored space, want 1", len(datagrams))
+	}
+	expectULogDatagram(t, datagrams[0], 2, 28, 1)
+	clock.Advance(time.Second)
+	if len(datagrams) != 2 {
+		t.Fatalf("got %d datagrams after timeout, want 2", len(datagrams))
+	}
+	expectULogDatagram(t, datagrams[1], 1, 28, 1)
+}
+
 func TestULogPendingCapacityAndLargeDefaultPacket(t *testing.T) {
 	clock := faketime.NewManualClock()
-	r := newULogRegistry(clock)
+	r := newULogRegistry(clock, &inet.Namespace{})
 	var datagrams [][]byte
 	r.send = func(_ *netlink.Socket, b []byte) { datagrams = append(datagrams, b) }
 	owner := &netlink.Socket{}

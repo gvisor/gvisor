@@ -18,6 +18,7 @@ import (
 	goContext "context"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -49,6 +50,10 @@ type Namespace struct {
 
 	// netlinkMcastTable manages multicast group membership for netlink sockets.
 	netlinkMcastTable *McastTable
+
+	// RestoredNetlinkBytes counts bytes waiting for receive queue space on
+	// restored sockets. Sockets rebuild the charge before traffic resumes.
+	RestoredNetlinkBytes atomicbitops.Int64 `state:"nosave"`
 }
 
 // NewRootNamespace creates the root network namespace, with creator

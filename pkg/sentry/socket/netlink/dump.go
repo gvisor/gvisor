@@ -231,15 +231,23 @@ func (s *Socket) beforeSave() {
 }
 
 // +checklocks:s.dump.mu
+func (s *Socket) popRestoredDatagram() {
+	s.netns.RestoredNetlinkBytes.Add(-int64(cap(s.restoreDatagrams[0])))
+	s.restoreDatagrams[0] = nil
+	s.restoreDatagrams = s.restoreDatagrams[1:]
+	if len(s.restoreDatagrams) == 0 {
+		s.restoreDatagrams = nil
+	}
+}
+
+// +checklocks:s.dump.mu
 func (s *Socket) drainRestoredDatagrams(ctx context.Context) {
 	for len(s.restoreDatagrams) != 0 {
 		if sendDumpDatagram(ctx, s.connection, s.restoreDatagrams[:1]) == syserr.ErrWouldBlock {
 			return
 		}
-		s.restoreDatagrams[0] = nil
-		s.restoreDatagrams = s.restoreDatagrams[1:]
+		s.popRestoredDatagram()
 	}
-	s.restoreDatagrams = nil
 }
 
 func (s *Socket) afterLoad(_ stdcontext.Context) {
@@ -248,6 +256,9 @@ func (s *Socket) afterLoad(_ stdcontext.Context) {
 	d := &s.dump
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	for _, data := range s.restoreDatagrams {
+		s.netns.RestoredNetlinkBytes.Add(int64(cap(data)))
+	}
 	s.drainRestoredDatagrams(context.Background())
 	if resume.flags != 0 {
 		d.seq, d.portID = resume.seq, resume.portID

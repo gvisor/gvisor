@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
+	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -93,20 +94,29 @@ func TestKernelDatagramDropsOnPressureAndIgnoresActiveDump(t *testing.T) {
 
 func TestRestoredKernelBatchWaitsForReceiveSpace(t *testing.T) {
 	s := dumpTestSocket(t)
+	s.netns = inet.NewRootNamespace(nil, nil, nil)
 	fillDumpReceiveQueue(t, s)
 	hdr := linux.NetlinkMessageHeader{Type: linux.NFNL_SUBSYS_ULOG << 8}
 	m := nlmsg.NewMessage(hdr)
 	m.Put(primitive.AllocateInt32(17))
+	data := m.Finalize()
 	s.dump.mu.Lock()
-	s.restoreDatagrams = [][]byte{m.Finalize()}
+	s.restoreDatagrams = [][]byte{data[:len(data):len(data)]}
 	s.dump.mu.Unlock()
 	restored := restoreDumpTestSocket(t, s)
+	restored = restoreDumpTestSocket(t, restored)
+	if got := restored.netns.RestoredNetlinkBytes.Load(); got != int64(len(data)) {
+		t.Fatalf("backlog after two restores = %d bytes, want %d", got, len(data))
+	}
 	ctx := context.Background()
 	var discard [1]byte
 	if _, _, err := restored.ep.RecvMsg(ctx, [][]byte{discard[:]}, transport.RecvArgs{}); err != nil {
 		t.Fatalf("drain queue filler: %v", err)
 	}
 	restored.dumpAfterRecv(ctx, 1, false)
+	if got := restored.netns.RestoredNetlinkBytes.Load(); got != 0 {
+		t.Fatalf("backlog after enqueue = %d bytes, want 0", got)
+	}
 	receiveDumpMessage(t, restored, false, hdr, 17)
 	if _, _, err := restored.ep.RecvMsg(ctx, [][]byte{discard[:]}, transport.RecvArgs{}); err != syserr.ErrWouldBlock {
 		t.Fatalf("receive after draining restored batch: %v, want EAGAIN", err)

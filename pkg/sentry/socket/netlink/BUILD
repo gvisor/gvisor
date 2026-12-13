@@ -55,6 +55,7 @@ go_test(
         "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/marshal/primitive",
+        "//pkg/sentry/inet",
         "//pkg/sentry/socket/netlink/nlmsg",
         "//pkg/sentry/socket/unix/transport",
         "//pkg/sentry/vfs",
