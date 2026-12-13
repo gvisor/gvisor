@@ -114,12 +114,15 @@ func (p *VMPolicy) Reserve(ctx context.Context, mf *pgalloc.MemoryFile, size uin
 func (p *VMPolicy) reserve(ctx context.Context, mf *pgalloc.MemoryFile, size uint64, caller *MemoryManager) bool {
 	var limit uint64
 	mode := p.OvercommitMemory.Load()
-	if mode == 2 || (mode == 0 && (size > usage.MinimumTotalMemoryBytes || usage.MaximumTotalMemoryBytes != 0)) {
-		var used uint64
-		if usage.MemoryAccounting != nil {
-			used = usage.MemoryAccounting.Total()
+	if mode == 2 || (mode == 0 && size > usage.TotalMemory(0, 0)) {
+		total := usage.MaximumTotalMemoryBytes
+		if total == 0 || total > usage.MinimumTotalMemoryBytes {
+			var used uint64
+			if usage.MemoryAccounting != nil {
+				used = usage.MemoryAccounting.Total()
+			}
+			total = usage.TotalMemory(mf.TotalSize(), used)
 		}
-		total := usage.TotalMemory(mf.TotalSize(), used)
 		if mode == 0 && size > total {
 			return false
 		}
