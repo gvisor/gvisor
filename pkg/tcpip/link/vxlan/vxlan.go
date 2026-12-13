@@ -483,16 +483,26 @@ func (e *Endpoint) FDBDelete(mac tcpip.LinkAddress, r Remote) error {
 // transmit encapsulates one frame for each remote of its FDB entry and sends
 // it. Linux does the same in vxlan_xmit: a failed send drops that copy.
 func (e *Endpoint) transmit(pkt *stack.PacketBuffer) {
-	size, mtu := pkt.Size(), int(e.MTU())
-	if size < header.EthernetMinimumSize || size > mtu+header.EthernetMaximumSize {
+	const vlanHeaderSize = header.EthernetMaximumSize - header.EthernetMinimumSize
+	size := pkt.Size()
+	frameLimit := int(e.MTU()) + header.EthernetMinimumSize
+	bridged := pkt.NetworkPacketInfo.IsForwardedPacket
+	if bridged {
+		// Linux is_skb_forwardable allows VLAN_HLEN even for untagged frames.
+		frameLimit += vlanHeaderSize
+	}
+	if size < header.EthernetMinimumSize || size > frameLimit+vlanHeaderSize {
 		return
 	}
 	frame := pkt.ToBuffer()
 	defer frame.Release()
 	var hdr [64]byte
 	n, _ := frame.ReadAt(hdr[:], 0)
-	if size > mtu+header.EthernetMinimumSize && header.Ethernet(hdr[:n]).Type() != header.EthernetProtocol8021Q {
-		return
+	if size > frameLimit {
+		proto := header.Ethernet(hdr[:n]).Type()
+		if proto != header.EthernetProtocol8021Q && !(bridged && proto == header.EthernetProtocol8021AD) {
+			return
+		}
 	}
 	var scratch [4]Remote
 	remotes := e.table.lookup(tcpip.LinkAddress(hdr[:6]), time.Now(), e.ageing(), scratch[:0])

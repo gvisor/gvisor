@@ -90,6 +90,9 @@ const (
 	EthernetProtocolPUP tcpip.NetworkProtocolNumber = 0x0200
 
 	EthernetProtocol8021Q tcpip.NetworkProtocolNumber = 0x8100
+
+	// EthernetProtocol8021AD is the EtherType for a service VLAN tag.
+	EthernetProtocol8021AD tcpip.NetworkProtocolNumber = 0x88a8
 )
 
 // Ethertypes holds the protocol numbers describing the payload of an ethernet

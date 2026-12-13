@@ -790,12 +790,17 @@ func TestOuterIPv4DFRespectsRouteMTU(t *testing.T) {
 }
 
 func TestRawAndBridgedFramesRespectMTU(t *testing.T) {
+	t.Run("outer fragmentation allowed", func(t *testing.T) { testFrameMTU(t, 0) })
+	t.Run("outer DF", func(t *testing.T) { testFrameMTU(t, 1) })
+}
+
+func testFrameMTU(t *testing.T, df uint8) {
 	const (
 		mtu        = 128
 		bridgeNIC  = 3
 		ingressNIC = 4
 	)
-	s, out, _ := newTransmitTunnel(t, Config{MTU: mtu, DF: 1})
+	s, out, ep := newTransmitTunnel(t, Config{MTU: mtu, DF: df})
 	in := channel.New(1, 1514, "\x02\x00\x00\x00\x00\x04")
 	if err := s.CreateNIC(ingressNIC, ethernet.New(in)); err != nil {
 		t.Fatal(err)
@@ -808,44 +813,55 @@ func TestRawAndBridgedFramesRespectMTU(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	wantFragments := 0
+	if df == 0 {
+		wantFragments = 2
+	}
 	for _, test := range []struct {
-		payload int
-		tagged  bool
-		linkMTU uint32
-		want    int
+		payload     int
+		proto       tcpip.NetworkProtocolNumber
+		overlayMTU  uint32
+		wantRaw     int
+		wantBridged int
 	}{
-		{mtu, false, 1500, 1},
-		{mtu + 1, false, 1500, 0},
-		{mtu, true, 1500, 1},
-		{mtu + 1, true, 1500, 0},
-		{mtu, true, mtu + Overhead4, 0},
+		{mtu, ipv4.ProtocolNumber, mtu, 1, 1},
+		{mtu + 1, ipv4.ProtocolNumber, mtu, 0, 1},
+		{mtu + 4, ipv4.ProtocolNumber, mtu, 0, 1},
+		{mtu + 5, ipv4.ProtocolNumber, mtu, 0, 0},
+		{200 - header.EthernetMinimumSize, ipv4.ProtocolNumber, mtu, 0, 0},
+		{mtu, header.EthernetProtocol8021Q, mtu, 1, 1},
+		{mtu + 1, header.EthernetProtocol8021Q, mtu, 0, 1},
+		{mtu + 4, header.EthernetProtocol8021Q, mtu, 0, 1},
+		{mtu + 5, header.EthernetProtocol8021Q, mtu, 0, 0},
+		{mtu, header.EthernetProtocol8021AD, mtu, 0, 1},
+		{mtu + 4, header.EthernetProtocol8021AD, mtu, 0, 1},
+		{mtu + 5, header.EthernetProtocol8021AD, mtu, 0, 0},
+		{1450, header.EthernetProtocol8021Q, 1450, wantFragments, wantFragments},
 	} {
-		out.SetMTU(test.linkMTU)
+		ep.SetMTU(test.overlayMTU)
 		hdrLen := header.EthernetMinimumSize
-		proto := ipv4.ProtocolNumber
-		if test.tagged {
+		if test.proto != ipv4.ProtocolNumber {
 			hdrLen = header.EthernetMaximumSize
-			proto = header.EthernetProtocol8021Q
 		}
 		frame := make([]byte, hdrLen+test.payload)
 		header.Ethernet(frame).Encode(&header.EthernetFields{
 			SrcAddr: "\x02\x00\x00\x00\x00\x05",
 			DstAddr: header.EthernetBroadcastAddress,
-			Type:    proto,
+			Type:    test.proto,
 		})
-		if test.tagged {
+		if test.proto != ipv4.ProtocolNumber {
 			binary.BigEndian.PutUint16(frame[hdrLen-2:], uint16(ipv4.ProtocolNumber))
 		}
 		if err := s.WriteRawPacket(overlayNIC, ipv4.ProtocolNumber, buffer.MakeWithData(frame)); err != nil {
 			t.Fatal(err)
 		}
-		if got := out.Drain(); got != test.want {
+		if got := out.Drain(); got != test.wantRaw {
 			t.Errorf("raw %+v: got %d outer packets", test, got)
 		}
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
 		in.InjectInbound(ipv4.ProtocolNumber, pkt)
 		pkt.DecRef()
-		if got := out.Drain(); got != test.want {
+		if got := out.Drain(); got != test.wantBridged {
 			t.Errorf("bridged %+v: got %d outer packets", test, got)
 		}
 	}

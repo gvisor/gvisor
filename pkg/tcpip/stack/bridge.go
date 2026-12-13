@@ -112,6 +112,7 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 		newPkt := NewPacketBuffer(PacketBufferOptions{
 			ReserveHeaderBytes: int(dst.MaxHeaderLength()),
 			Payload:            pkt.ToBuffer(),
+			IsForwardedPacket:  true,
 		})
 		dst.writeRawPacket(newPkt)
 		newPkt.DecRef()
