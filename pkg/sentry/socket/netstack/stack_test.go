@@ -154,6 +154,10 @@ func TestVethDropsToDisabledPeer(t *testing.T) {
 			t.Errorf("disabled peer counters = %v, want zero", got)
 		}
 
+		if got := s.Stack.Stats().NICs.TxPacketsDroppedNoBufferSpace.Value(); got != 0 {
+			t.Errorf("no-buffer drops with a disabled peer = %d, want 0", got)
+		}
+
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(make([]byte, 64))})
 		defer pkt.DecRef()
 		rx.InjectInbound(0, pkt)
@@ -163,7 +167,7 @@ func TestVethDropsToDisabledPeer(t *testing.T) {
 	})
 }
 
-func TestLinkStatsReportTransmitDrops(t *testing.T) {
+func TestLinkStatsExcludeQDiscRejections(t *testing.T) {
 	s := netstack.NewStack(stack.New(stack.Options{}), 1)
 	defer s.Stack.Destroy()
 	ep := channel.New(1, 1500, "")
@@ -181,8 +185,11 @@ func TestLinkStatsReportTransmitDrops(t *testing.T) {
 		t.Fatalf("WriteRawPacket = %v, want ErrNoBufferSpace", err)
 	}
 	ifaces := s.Interfaces()
-	if got, want := *ifaces[1].Stats, (inet.LinkStats{7: 1}); got != want {
-		t.Errorf("link counters = %v, want %v", got, want)
+	if got := *ifaces[1].Stats; got != (inet.LinkStats{}) {
+		t.Errorf("link counters after qdisc rejection = %v, want zero", got)
+	}
+	if got := s.Stack.Stats().NICs.TxPacketsDroppedNoBufferSpace.Value(); got != 1 {
+		t.Errorf("no-buffer drops after qdisc rejection = %d, want 1", got)
 	}
 	if before[7] != 0 || ifaces[2].Stats[7] != 0 {
 		t.Errorf("unexpected drops: earlier snapshot = %d, other NIC = %d", before[7], ifaces[2].Stats[7])
@@ -191,8 +198,8 @@ func TestLinkStatsReportTransmitDrops(t *testing.T) {
 	if err := s.Statistics(&dev, "eth0"); err != nil {
 		t.Fatalf("Statistics: %v", err)
 	}
-	if dev[11] != 1 {
-		t.Errorf("/proc/net/dev tx_dropped = %d, want 1", dev[11])
+	if dev[11] != 0 {
+		t.Errorf("/proc/net/dev tx_dropped = %d, want 0", dev[11])
 	}
 }
 
@@ -262,6 +269,9 @@ func TestLinkStatsOnQDiscCompletion(t *testing.T) {
 			q.Close()
 			if got, want := *s.Interfaces()[1].Stats, (inet.LinkStats{1: 2, 3: 144, 7: 2}); got != want {
 				t.Errorf("partial batch completion = %v, want %v", got, want)
+			}
+			if got := s.Stack.Stats().NICs.TxPacketsDroppedNoBufferSpace.Value(); got != 2 {
+				t.Errorf("no-buffer drops after partial batch = %d, want 2", got)
 			}
 		})
 	}

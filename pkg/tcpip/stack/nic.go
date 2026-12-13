@@ -62,6 +62,7 @@ type nic struct {
 	multicast bool
 
 	stats      sharedStats
+	txDropped  tcpip.StatCounter
 	deferredTX *DeferredTX
 
 	// Packet updates may run concurrently under a shared lock. An exclusive
@@ -540,7 +541,7 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 		pkt.queuedFrameSize = frameSize
 		err := n.qDisc.WritePacket(pkt)
 		if _, full := err.(*tcpip.ErrNoBufferSpace); full {
-			n.accountTx(0, 0, 1)
+			n.stats.txPacketsDroppedNoBufferSpace.Increment()
 		}
 		return err
 	}
@@ -549,11 +550,11 @@ func (n *nic) writeRawPacket(pkt *PacketBuffer, frameSize int) tcpip.Error {
 	pkts.PushBack(pkt)
 	written, err := n.NetworkLinkEndpoint.(LinkWriter).WritePackets(pkts)
 	if written != 0 {
-		n.accountTx(1, frameSize, 0)
+		n.accountTx(1, frameSize, 0, nil)
 	} else {
 		switch err.(type) {
 		case nil, *tcpip.ErrNoBufferSpace, *tcpip.ErrWouldBlock:
-			n.accountTx(0, 0, 1)
+			n.accountTx(0, 0, 1, err)
 		}
 	}
 	return err
@@ -587,7 +588,7 @@ func (tx *DeferredTX) Complete(size uint64) {
 	}
 }
 
-func (n *nic) accountTx(packets, bytes, dropped int) {
+func (n *nic) accountTx(packets, bytes, dropped int, err tcpip.Error) {
 	countPackets := packets != 0 && n.deferredTX == nil && !n.IsLoopback()
 	if !countPackets && dropped == 0 {
 		return
@@ -598,7 +599,11 @@ func (n *nic) accountTx(packets, bytes, dropped int) {
 		n.stats.tx.bytes.IncrementBy(uint64(bytes))
 	}
 	if dropped != 0 {
-		n.stats.txPacketsDroppedNoBufferSpace.IncrementBy(uint64(dropped))
+		n.txDropped.IncrementBy(uint64(dropped))
+		switch err.(type) {
+		case *tcpip.ErrNoBufferSpace, *tcpip.ErrWouldBlock:
+			n.stats.txPacketsDroppedNoBufferSpace.IncrementBy(uint64(dropped))
+		}
 	}
 	n.packetStatsMu.RUnlock()
 }
@@ -623,12 +628,12 @@ func (b *QueuedPacketBatch) Dispatch(lower LinkWriter) {
 		b.frameSizes[i] = pkt.queuedFrameSize
 		pkt.queuedNIC = nil
 	}
-	written, _ := lower.WritePackets(b.PacketBufferList)
+	written, err := lower.WritePackets(b.PacketBufferList)
 	bytes := 0
 	for _, size := range b.frameSizes[:written] {
 		bytes += size
 	}
-	n.accountTx(written, bytes, len(b.frameSizes)-written)
+	n.accountTx(written, bytes, len(b.frameSizes)-written, err)
 	b.Reset()
 }
 
