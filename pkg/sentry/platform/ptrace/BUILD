@@ -64,10 +64,15 @@ go_library(
 go_test(
     name = "ptrace_test",
     size = "small",
-    srcs = ["stubfilter_test.go"],
+    srcs = [
+        "stubfilter_test.go",
+        "subprocess_test.go",
+    ],
     embed = [":ptrace"],
     deps = [
+        "//pkg/context",
         "//pkg/seccomp",
         "//pkg/sentry/platform/ptrace/stubfilter",
+        "//pkg/sync",
     ],
 )

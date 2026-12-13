@@ -229,10 +229,7 @@ func (t *thread) faultSignalMask(req uintptr, mask *linux.SignalSet) error {
 // of the guest instruction. All guest threads that share this mm must be
 // stopped from before the stack is mapped until after it is unmapped.
 func (s *subprocess) captureFault(ctx pkgcontext.Context, t *thread, regs *arch.Registers, info *linux.SignalInfo) (platform.Fault, error) {
-	if accounting, ok := ctx.(interface {
-		PlatformFaultStart()
-		PlatformFaultFinish()
-	}); ok {
+	if accounting, ok := ctx.(faultAccounting); ok {
 		accounting.PlatformFaultStart()
 		defer accounting.PlatformFaultFinish()
 	}

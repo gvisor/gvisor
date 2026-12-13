@@ -296,11 +296,22 @@ func (s *subprocess) newThread() *thread {
 	return t
 }
 
-func (s *subprocess) enterGuest(t *thread) {
+type faultAccounting interface {
+	PlatformFaultStart()
+	PlatformFaultFinish()
+}
+
+func (s *subprocess) enterGuest(ctx pkgcontext.Context, t *thread) {
 	s.faultMu.Lock()
 	defer s.faultMu.Unlock()
-	for s.faultWaiters != 0 {
-		s.faultCond.Wait()
+	if s.faultWaiters != 0 {
+		if accounting, ok := ctx.(faultAccounting); ok {
+			accounting.PlatformFaultStart()
+			defer accounting.PlatformFaultFinish()
+		}
+		for s.faultWaiters != 0 {
+			s.faultCond.Wait()
+		}
 	}
 	s.running[t] = struct{}{}
 }
@@ -603,7 +614,7 @@ func (s *subprocess) switchToApp(ctx pkgcontext.Context, c *context, ac *arch.Co
 		return false, fmt.Errorf("ptrace set tls (%+v) failed: %w", tls, err)
 	}
 
-	s.enterGuest(t)
+	s.enterGuest(ctx, t)
 	defer s.leaveGuest(t)
 
 	for {
