@@ -562,6 +562,7 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 					if info.BindNICID != 0 && info.BindNICID != pktInfoNICID {
 						return WriteContext{}, &tcpip.ErrHostUnreachable{}
 					}
+					localAddr = info.ID.Local.Addr()
 					if localAddr.IsValid() && e.stack.CheckLocalAddress(pktInfoNICID, header.IPv6ProtocolNumber, localAddr) == 0 {
 						return WriteContext{}, &tcpip.ErrBadLocalAddress{}
 					}
