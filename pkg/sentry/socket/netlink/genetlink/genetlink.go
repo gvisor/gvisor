@@ -258,16 +258,22 @@ var (
 // is stable for the life of the process, but it depends on the order of the
 // registrations, as it does on Linux.
 //
-// Preconditions: The name is unique and has 1 to 15 bytes. Each command has a
-// Do function or a Dump function.
+// Preconditions: The name is unique and has 1 to 15 bytes. Command numbers
+// are unique. Each command has a Do function, a Dump function, or both.
 func RegisterFamily(f *Family) {
 	if f.Name == "" || len(f.Name) >= maxNameLen {
 		panic(fmt.Sprintf("genetlink: invalid family name %q", f.Name))
 	}
+	var seen [1 << 8]bool
 	for i := range f.Ops {
-		if f.Ops[i].Do == nil && f.Ops[i].Dump == nil {
-			panic(fmt.Sprintf("genetlink: command %d of %q has no handler", f.Ops[i].Cmd, f.Name))
+		op := &f.Ops[i]
+		if op.Do == nil && op.Dump == nil {
+			panic(fmt.Sprintf("genetlink: command %d of %q has no handler", op.Cmd, f.Name))
 		}
+		if seen[op.Cmd] {
+			panic(fmt.Sprintf("genetlink: duplicate command %d in %q", op.Cmd, f.Name))
+		}
+		seen[op.Cmd] = true
 	}
 	registryMu.Lock()
 	defer registryMu.Unlock()

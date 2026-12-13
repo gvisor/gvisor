@@ -91,6 +91,13 @@ func TestRegisterFamilyRejectsInvalidFamilies(t *testing.T) {
 		"empty name":      {},
 		"name too long":   {Name: strings.Repeat("x", maxNameLen)},
 		"command no code": {Name: uniqueName("test-nocode"), Ops: []Op{{Cmd: 1}}},
+		"duplicate command": {
+			Name: uniqueName("t-dup"),
+			Ops: []Op{
+				{Cmd: 1, Do: noop},
+				{Cmd: 1, Dump: ctrlDumpFamilies},
+			},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			defer func() {
