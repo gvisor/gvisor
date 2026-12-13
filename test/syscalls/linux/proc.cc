@@ -3712,6 +3712,18 @@ TEST(ProcTaskNs, AccessOnNsNodeSucceeds) {
   EXPECT_THAT(access("/proc/self/ns/pid", F_OK), SyscallSucceeds());
 }
 
+TEST(ProcSysKernelPrintk, SeekDataAndHole) {
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/sys/kernel/printk", O_RDONLY));
+  ASSERT_THAT(lseek(fd.get(), 7, SEEK_SET), SyscallSucceedsWithValue(7));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_DATA), SyscallFailsWithErrno(ENXIO));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_HOLE), SyscallFailsWithErrno(ENXIO));
+  EXPECT_THAT(lseek(fd.get(), -1, SEEK_DATA), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(7));
+  EXPECT_THAT(lseek(fd.get(), -1, SEEK_HOLE), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(lseek(fd.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(0));
+}
+
 TEST(ProcSysKernelHostname, Exists) {
   EXPECT_THAT(open("/proc/sys/kernel/hostname", O_RDONLY), SyscallSucceeds());
 }

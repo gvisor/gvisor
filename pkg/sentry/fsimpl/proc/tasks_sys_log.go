@@ -95,6 +95,18 @@ type logSysctlFD struct {
 	src *logSysctl
 }
 
+func (fd *logSysctlFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
+	if offset < 0 {
+		switch whence {
+		case linux.SEEK_DATA:
+			return 0, linuxerr.EINVAL
+		case linux.SEEK_HOLE:
+			offset, whence = 0, linux.SEEK_END
+		}
+	}
+	return fd.seek(offset, whence, math.MaxInt64)
+}
+
 func (fd *logSysctlFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
