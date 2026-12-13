@@ -532,6 +532,16 @@ func (r *Route) DefaultTTL() uint8 {
 	return r.outgoingNIC.getNetworkEndpoint(r.NetProto()).DefaultTTL()
 }
 
+// PacketMTU returns the maximum packet size including network headers,
+// limited by both the route and the outgoing link.
+func (r *Route) PacketMTU() uint32 {
+	mtu := r.outgoingNIC.MTU()
+	if r.mtu != 0 {
+		mtu = min(mtu, r.mtu+r.outgoingNIC.getNetworkEndpoint(r.NetProto()).EndpointHeaderSize())
+	}
+	return mtu
+}
+
 // MTU returns the MTU of the route if present, otherwise the MTU of the underlying network endpoint.
 func (r *Route) MTU() uint32 {
 	if r.mtu > 0 {

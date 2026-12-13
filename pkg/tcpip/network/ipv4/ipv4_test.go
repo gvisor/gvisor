@@ -2099,6 +2099,7 @@ type fragmentInfo struct {
 var fragmentationTests = []struct {
 	description           string
 	mtu                   uint32
+	routeMTU              uint32
 	transportHeaderLength int
 	payloadSize           int
 	wantFragments         []fragmentInfo
@@ -2110,6 +2111,16 @@ var fragmentationTests = []struct {
 		payloadSize:           1000,
 		wantFragments: []fragmentInfo{
 			{offset: 0, payloadSize: 1000, more: false},
+		},
+	},
+	{
+		description: "Fragmented at route MTU",
+		mtu:         1500,
+		routeMTU:    1280,
+		payloadSize: 1400,
+		wantFragments: []fragmentInfo{
+			{offset: 0, payloadSize: 1256, more: true},
+			{offset: 1256, payloadSize: 144, more: false},
 		},
 	},
 	{
@@ -2189,7 +2200,7 @@ func TestFragmentationWritePacket(t *testing.T) {
 
 			ep := iptestutil.NewMockLinkEndpoint(ft.mtu, nil, math.MaxInt32)
 			defer ep.Close()
-			r := buildRoute(t, ctx, ep)
+			r := buildRoute(t, ctx, ep, ft.routeMTU)
 			defer r.Release()
 			pkt := iptestutil.MakeRandPkt(ft.transportHeaderLength, extraHeaderReserve+header.IPv4MinimumSize, []int{ft.payloadSize}, header.IPv4ProtocolNumber)
 			defer pkt.DecRef()
@@ -2293,7 +2304,7 @@ func TestFragmentationErrors(t *testing.T) {
 
 			ep := iptestutil.NewMockLinkEndpoint(ft.mtu, ft.mockError, ft.allowPackets)
 			defer ep.Close()
-			r := buildRoute(t, ctx, ep)
+			r := buildRoute(t, ctx, ep, 0 /* routeMTU */)
 			defer r.Release()
 			pkt := iptestutil.MakeRandPkt(ft.transportHeaderLength, extraHeaderReserve+header.IPv4MinimumSize, []int{ft.payloadSize}, header.IPv4ProtocolNumber)
 			defer pkt.DecRef()
@@ -3511,7 +3522,7 @@ func TestWriteStats(t *testing.T) {
 
 			ep := iptestutil.NewMockLinkEndpoint(header.IPv4MinimumMTU, &tcpip.ErrInvalidEndpointState{}, test.allowPackets)
 			defer ep.Close()
-			rt := buildRoute(t, ctx, ep)
+			rt := buildRoute(t, ctx, ep, 0 /* routeMTU */)
 			defer rt.Release()
 
 			test.setup(t, rt.Stack())
@@ -3545,7 +3556,7 @@ func TestWriteStats(t *testing.T) {
 	}
 }
 
-func buildRoute(t *testing.T, c testContext, ep stack.LinkEndpoint) *stack.Route {
+func buildRoute(t *testing.T, c testContext, ep stack.LinkEndpoint, routeMTU uint32) *stack.Route {
 	s := c.s
 	if err := s.CreateNIC(1, ep); err != nil {
 		t.Fatalf("CreateNIC(1, _) failed: %s", err)
@@ -3566,6 +3577,7 @@ func buildRoute(t *testing.T, c testContext, ep stack.LinkEndpoint) *stack.Route
 		s.SetRouteTable([]tcpip.Route{{
 			Destination: subnet,
 			NIC:         1,
+			MTU:         routeMTU,
 		}})
 	}
 	rt, err := s.FindRoute(1, src, dst, ipv4.ProtocolNumber, false /* multicastLoop */)

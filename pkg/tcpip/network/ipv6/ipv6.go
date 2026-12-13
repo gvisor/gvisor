@@ -811,8 +811,7 @@ func (e *endpoint) handleFragments(r *stack.Route, networkMTU uint32, pkt *stack
 	// TODO(gvisor.dev/issue/3912): Once the Authentication or ESP Headers are
 	// supported for outbound packets, their length should not affect the fragment
 	// maximum payload length because they should only be transmitted once.
-	fragmentPayloadLen := (networkMTU - header.IPv6FragmentHeaderSize) &^ 7
-	if fragmentPayloadLen < header.IPv6FragmentExtHdrFragmentOffsetBytesPerUnit {
+	if networkMTU < header.IPv6FragmentHeaderSize+header.IPv6FragmentExtHdrFragmentOffsetBytesPerUnit {
 		// We need at least 8 bytes of space left for the fragmentable part because
 		// the fragment payload must obviously be non-zero and must be a multiple
 		// of 8 as per RFC 8200 section 4.5:
@@ -821,6 +820,7 @@ func (e *endpoint) handleFragments(r *stack.Route, networkMTU uint32, pkt *stack
 		return 0, 1, &tcpip.ErrMessageTooLong{}
 	}
 
+	fragmentPayloadLen := (networkMTU - header.IPv6FragmentHeaderSize) &^ 7
 	if fragmentPayloadLen < uint32(len(pkt.TransportHeader().Slice())) {
 		// As per RFC 8200 Section 4.5, the Transport Header is expected to be small
 		// enough to fit in the first fragment.
@@ -1012,7 +1012,7 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer, protocol
 	}
 
 	stats := e.stats.ip
-	networkMTU, err := calculateNetworkMTU(e.nic.MTU(), uint32(len(pkt.NetworkHeader().Slice())))
+	networkMTU, err := calculateNetworkMTU(r.PacketMTU(), uint32(len(pkt.NetworkHeader().Slice())))
 	if err != nil {
 		stats.OutgoingPacketErrors.Increment()
 		return err
@@ -1246,7 +1246,7 @@ func (e *endpoint) forwardPacketWithRoute(route *stack.Route, pkt *stack.PacketB
 		//   A Packet Too Big MUST be sent by a router in response to a packet that
 		//   it cannot forward because the packet is larger than the MTU of the
 		//   outgoing link.
-		_ = e.protocol.returnError(&icmpReasonPacketTooBig{}, pkt, false /* deliveredLocally */)
+		_ = e.protocol.returnError(&icmpReasonPacketTooBig{mtu: route.PacketMTU()}, pkt, false /* deliveredLocally */)
 		return &ip.ErrMessageTooLong{}
 	case *tcpip.ErrNoBufferSpace:
 		return &ip.ErrOutgoingDeviceNoBufferSpace{}
