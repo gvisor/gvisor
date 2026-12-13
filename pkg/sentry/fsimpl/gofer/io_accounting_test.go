@@ -53,14 +53,13 @@ func (a *testIOAccountant) AccountWrite(major, minor uint32, n uint64) {
 	a.writeDevice = [2]uint32{major, minor}
 }
 
-func TestGoferCachedMappingWritebackChargesDirtyingGroup(t *testing.T) {
+func openCachedMappingFile(t *testing.T, size uint64) (context.Context, *vfs.FileDescription, *recycledInoConnImpl) {
+	t.Helper()
 	file, err := os.CreateTemp(t.TempDir(), "data")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { file.Close() })
-	page := uint64(hostarch.PageSize)
-	size := 2 * page
 	if err := file.Truncate(int64(size)); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +76,14 @@ func TestGoferCachedMappingWritebackChargesDirtyingGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fd.DecRef(ctx)
+	t.Cleanup(func() { fd.DecRef(ctx) })
+	return ctx, fd, server
+}
+
+func TestGoferCachedMappingWritebackChargesDirtyingGroup(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	size := 2 * page
+	ctx, fd, server := openCachedMappingFile(t, size)
 	d := fd.Dentry().Impl().(*dentry)
 	writer, flusher := &testIOAccountant{}, &testIOAccountant{}
 	account := &kernel.TaskIOAccounting{Cgroup: writer}
@@ -113,6 +119,66 @@ func TestGoferCachedMappingWritebackChargesDirtyingGroup(t *testing.T) {
 	d.inode.Evict(task, pgalloc.EvictableRange{End: size})
 	if writer.writeBytes != 2*page || writer.writes != 2 || flusher.writes != 0 {
 		t.Fatalf("eviction after a second write fault: writer = %+v, flusher = %+v, want two pages charged to writer", writer, flusher)
+	}
+}
+
+func TestGoferSyncRewritesOnlyPinnedPages(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		pinned []uint64
+	}{
+		{"middle", []uint64{7}},
+		{"separated", []uint64{0, 7, 15}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page := uint64(hostarch.PageSize)
+			size := 16 * page
+			ctx, fd, server := openCachedMappingFile(t, page+size)
+			d := fd.Dentry().Impl().(*dentry)
+			ms := &recordingMappingSpace{}
+			ar := hostarch.AddrRange{End: hostarch.Addr(size)}
+			if err := d.AddMapping(ctx, ms, ar, page, true); err != nil {
+				t.Fatal(err)
+			}
+			defer d.RemoveMapping(ctx, ms, ar, page, true)
+			writer := &testIOAccountant{}
+			task := context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: writer})
+			mr := memmap.MappableRange{Start: page, End: page + size}
+			ts, err := d.Translate(task, mr, mr, hostarch.ReadWrite)
+			if err != nil || len(ts) != 1 {
+				t.Fatalf("Translate = (%v, %v), want one contiguous extent", ts, err)
+			}
+			for _, index := range tc.pinned {
+				start := ts[0].Offset + index*page
+				pin := memmap.FileRange{Start: start, End: start + page}
+				ts[0].File.IncRef(pin, 0)
+				defer ts[0].File.DecRef(pin)
+			}
+			if err := fd.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if writer.writeBytes != size {
+				t.Fatalf("first sync charged %d bytes, want %d", writer.writeBytes, size)
+			}
+			calls := server.writeCalls.Load()
+			ms.inv = nil
+			if err := fd.Sync(ctx); err != nil {
+				t.Fatal(err)
+			}
+			n := uint64(len(tc.pinned))
+			if got := server.writeCalls.Load() - calls; got != n || writer.writeBytes-size != n*page {
+				t.Fatalf("second sync: %d writes, %d bytes charged, want %d writes and %d bytes", got, writer.writeBytes-size, n, n*page)
+			}
+			if len(ms.inv) != len(tc.pinned) {
+				t.Fatalf("second sync invalidated %v, want pages %v", ms.inv, tc.pinned)
+			}
+			for j, index := range tc.pinned {
+				want := hostarch.AddrRange{Start: hostarch.Addr(index * page), End: hostarch.Addr((index + 1) * page)}
+				if ms.inv[j] != want {
+					t.Errorf("invalidation %d = %v, want %v", j, ms.inv[j], want)
+				}
+			}
+		})
 	}
 }
 

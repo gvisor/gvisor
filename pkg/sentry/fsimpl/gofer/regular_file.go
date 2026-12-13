@@ -870,16 +870,34 @@ func (i *inode) invalidateWritableTranslations() {
 		i.mappings.Invalidate(mr, memmap.InvalidateOpts{})
 		i.dataMu.Lock()
 		if faults == i.writeFaults {
-			// Pins can outlive invalidation. Only the cache may still hold
-			// a reference; a new writable translation would change writeFaults.
-			for cseg := i.cache.LowerBoundSegment(mr.Start); cseg.Ok() && cseg.Start() < mr.End; cseg = cseg.NextSegment() {
-				r := cseg.Range().Intersect(mr)
-				if i.fs.mf.HasUniqueRef(cseg.FileRangeOf(r)) {
-					i.dirty.AllowClean(r)
-				}
-			}
+			i.allowCleanUnpinned(mr)
 		}
 		seg = i.dirty.LowerBoundSegment(mr.End)
+	}
+}
+
+// Pins can outlive invalidation. Keep only the shared portions of each
+// cache extent dirty so writes through those pins will be flushed again.
+//
+// +checklocks:i.dataMu
+func (i *inode) allowCleanUnpinned(mr memmap.MappableRange) {
+	for seg := i.cache.LowerBoundSegment(mr.Start); seg.Ok() && seg.Start() < mr.End; seg = seg.NextSegment() {
+		r := seg.Range().Intersect(mr)
+		for r.Start < r.End {
+			fr := seg.FileRangeOf(r)
+			shared, ok := i.fs.mf.FirstSharedRange(fr)
+			if !ok {
+				i.dirty.AllowClean(r)
+				break
+			}
+			if shared.Start > fr.Start {
+				i.dirty.AllowClean(memmap.MappableRange{
+					Start: r.Start,
+					End:   r.Start + (shared.Start - fr.Start),
+				})
+			}
+			r.Start += shared.End - fr.Start
+		}
 	}
 }
 
