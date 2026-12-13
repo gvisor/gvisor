@@ -145,8 +145,8 @@ type StackHandler interface {
 type SocketOptions struct {
 	handler SocketOptionsHandler
 
-	// fileCredentials is the immutable sending-file identity for this
-	// socket. It stores uid+1 in the high 32 bits and gid in the low
+	// fileCredentials identifies the sending file until its final release.
+	// It stores uid+1 in the high 32 bits and gid in the low
 	// 32 bits. The zero value denotes absence: the invalid UID is
 	// never a file owner, so uid+1 == 0 for an invalid UID cannot
 	// collide with a real sending file's credentials.
@@ -864,8 +864,13 @@ func (so *SocketOptions) InitFileCredentials(uid, gid uint32) {
 	so.fileCredentials.Store((uint64(uid)+1)<<32 | uint64(gid))
 }
 
+// ClearFileCredentials detaches the sending file from the socket.
+func (so *SocketOptions) ClearFileCredentials() {
+	so.fileCredentials.Store(0)
+}
+
 // FileCredentials returns the sending-file credentials recorded for the
-// socket, or the zero value if none were recorded.
+// socket, or the zero value if it has no file.
 func (so *SocketOptions) FileCredentials() SocketFileCredentials {
 	return SocketFileCredentials(so.fileCredentials.Load())
 }

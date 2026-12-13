@@ -50,6 +50,11 @@ func TestULogConfigAttributes(t *testing.T) {
 	if _, err := parseULogConfig(m.Buffer()[linux.NetlinkMessageHeaderSize:]); err != syserr.ErrRange {
 		t.Fatalf("short threshold: got %v, want ERANGE", err)
 	}
+	m = nlmsg.NewMessageIn(storage[:], linux.NetlinkMessageHeader{})
+	m.PutAttr(nfulaConfigFlags, nlmsg.PutU16(nfulnlSeq|0x0008))
+	if _, err := parseULogConfig(m.Buffer()[linux.NetlinkMessageHeaderSize:]); err != syserr.ErrInvalidArgument {
+		t.Fatalf("reserved flag: got %v, want EINVAL", err)
+	}
 }
 
 func TestULogConfigIgnoresInvalidSettingsAndKeepsPFSelectionSeparate(t *testing.T) {
@@ -141,6 +146,10 @@ func expectULogDatagram(t *testing.T, data []byte, group uint16, payloadSize, re
 		m, rest, ok := nlmsg.ParseMessage(data)
 		if !ok || m.Header() != (linux.NetlinkMessageHeader{Type: linux.NLMSG_DONE, Length: nfulnlDoneSize}) {
 			t.Fatal("multiple records lack in-datagram unflagged NLMSG_DONE")
+		}
+		var gen linux.NetFilterGenMsg
+		if _, ok := m.GetData(&gen); !ok || gen != (linux.NetFilterGenMsg{ResourceID: nlmsg.HostToNetU16(group)}) {
+			t.Fatalf("NLMSG_DONE genmsg = %+v, want group %d", gen, group)
 		}
 		data = rest
 	}

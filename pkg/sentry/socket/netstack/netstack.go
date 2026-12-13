@@ -520,7 +520,8 @@ func (s *sock) Release(ctx context.Context) {
 	// SO_LINGER option is valid only for TCP. For other socket types
 	// return after endpoint close.
 	if family, skType, _ := s.Type(); skType == linux.SOCK_STREAM && (family == linux.AF_INET || family == linux.AF_INET6) {
-		v := s.Endpoint.SocketOptions().GetLinger()
+		opts := s.Endpoint.SocketOptions()
+		v := opts.GetLinger()
 		// The case for zero timeout is handled in tcp endpoint close function.
 		// As in Linux, close does not linger if the task is exiting.
 		// Otherwise, close is blocked until one of these happens:
@@ -539,6 +540,9 @@ func (s *sock) Release(ctx context.Context) {
 				}
 			}
 		}
+		// The FIN sent by Close still belongs to the file, but later
+		// retransmissions and replies from the orphaned endpoint do not.
+		opts.ClearFileCredentials()
 	}
 	s.namespace.DecRef(ctx)
 }

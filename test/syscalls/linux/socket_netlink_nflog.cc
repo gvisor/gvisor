@@ -19,6 +19,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/ip_icmp.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sched.h>
 #include <sys/ioctl.h>
@@ -30,6 +31,8 @@
 #include <unistd.h>
 #include <linux/capability.h>
 #include <linux/if.h>
+#include <linux/if_arp.h>
+#include <linux/if_ether.h>
 #include <linux/if_link.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_conntrack_common.h>
@@ -278,6 +281,31 @@ void ExpectPacketHeader(const nlmsghdr* hdr, int family, uint16_t group,
   EXPECT_EQ(std::memcmp(NFA_DATA(prefix), kPrefix, sizeof(kPrefix)), 0);
 }
 
+void ExpectIPv4Link(const nlmsghdr* record, uint16_t type, const char* source) {
+  const auto expect_u16 = [&](uint16_t attr_type, uint16_t value) {
+    const auto* attr = Attribute(record, attr_type);
+    ASSERT_NE(attr, nullptr) << "missing NFLOG attribute " << attr_type;
+    uint16_t actual;
+    ASSERT_EQ(NFA_PAYLOAD(attr), sizeof(actual));
+    std::memcpy(&actual, NFA_DATA(attr), sizeof(actual));
+    EXPECT_EQ(ntohs(actual), value);
+  };
+  expect_u16(NFULA_HWTYPE, type);
+  expect_u16(NFULA_HWLEN, ETH_HLEN);
+  const auto* link = Attribute(record, NFULA_HWHEADER);
+  ASSERT_NE(link, nullptr);
+  ASSERT_EQ(NFA_PAYLOAD(link), ETH_HLEN);
+  const auto* bytes = static_cast<const uint8_t*>(NFA_DATA(link));
+  EXPECT_EQ(std::memcmp(bytes + ETH_ALEN, source, ETH_ALEN), 0);
+  EXPECT_EQ((bytes[12] << 8) | bytes[13], ETH_P_IP);
+  const auto* hwaddr = Attribute(record, NFULA_HWADDR);
+  ASSERT_NE(hwaddr, nullptr);
+  ASSERT_EQ(NFA_PAYLOAD(hwaddr), sizeof(nfulnl_msg_packet_hw));
+  const auto* hw = static_cast<const nfulnl_msg_packet_hw*>(NFA_DATA(hwaddr));
+  EXPECT_EQ(ntohs(hw->hw_addrlen), ETH_ALEN);
+  EXPECT_EQ(std::memcmp(hw->hw_addr, source, ETH_ALEN), 0);
+}
+
 void ConnectPair(const FileDescriptor& src, const FileDescriptor& dst,
                  int family) {
   sockaddr_storage storage{};
@@ -398,6 +426,18 @@ class NfLogTest : public ::testing::Test {
   uint32_t loopback_ = 0;
 };
 
+TEST_F(NfLogTest, ReservedFlagsRejectTheEntireBind) {
+  if (!IsRunningOnGvisor()) {
+    const auto version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    SKIP_IF(version.major < 7 || (version.major == 7 && version.minor < 1));
+  }
+  auto bind = Config(NFULNL_CFG_CMD_BIND);
+  bind.U16Attr(NFULA_CFG_FLAGS, NFULNL_CFG_F_SEQ | 0x0008);
+  EXPECT_THAT(Request(collector_, kGroup, bind), PosixErrorIs(EINVAL, _));
+  const auto other = NewCollector();
+  ASSERT_NO_ERRNO(Request(other, kGroup, Config(NFULNL_CFG_CMD_BIND)));
+}
+
 TEST_F(NfLogTest, ConfigErrorsAndSocketOwnership) {
   const auto other = NewCollector();
   ASSERT_NO_ERRNO(Request(collector_, kGroup, Config(NFULNL_CFG_CMD_BIND)));
@@ -502,6 +542,27 @@ TEST_F(NfLogTest, PacketMetadataAndUnicastSurvivePFUnbind) {
   }
 }
 
+TEST_F(NfLogTest, LoopbackIngressHasAnEthernetHeader) {
+  ASSERT_NO_ERRNO(
+      Request(collector_, kGroup,
+              Config(NFULNL_CFG_CMD_BIND).U32Attr(NFULA_CFG_QTHRESH, 1)));
+  const auto src = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  const auto dst = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_NO_FATAL_FAILURE(ConnectPair(src, dst, AF_INET));
+  ASSERT_NO_FATAL_FAILURE(
+      InstallLog(dst, AF_INET, NF_INET_LOCAL_IN, MakeLogTarget(kGroup)));
+  ASSERT_NO_FATAL_FAILURE(SendUDP(src, dst, 'l'));
+  std::vector<char> data;
+  ASSERT_NO_FATAL_FAILURE(ReadDatagram(collector_, data));
+  const auto records = Records(data);
+  ASSERT_EQ(records.size(), 1);
+  ASSERT_NO_FATAL_FAILURE(
+      ExpectPacketHeader(records[0], AF_INET, kGroup, NF_INET_LOCAL_IN));
+  ExpectU32(records[0], NFULA_IFINDEX_INDEV, loopback_);
+  constexpr char kLoopbackMAC[ETH_ALEN] = {};
+  ExpectIPv4Link(records[0], ARPHRD_LOOPBACK, kLoopbackMAC);
+}
+
 TEST_F(NfLogTest, IPv6CopyModesRuleRangeAndDatagramDone) {
   NlNestedAttr bind = Config(NFULNL_CFG_CMD_BIND);
   bind.U32Attr(NFULA_CFG_QTHRESH, 6)
@@ -523,6 +584,7 @@ TEST_F(NfLogTest, IPv6CopyModesRuleRangeAndDatagramDone) {
   target.info.flags = XT_NFLOG_F_COPY_LEN;
   target.info.len = 44;
   ASSERT_NO_FATAL_FAILURE(InstallLog(src, AF_INET6, NF_INET_LOCAL_OUT, target));
+  const auto version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
   for (uint8_t mode :
        {NFULNL_COPY_PACKET, NFULNL_COPY_META, NFULNL_COPY_NONE}) {
     NlNestedAttr update;
@@ -536,8 +598,14 @@ TEST_F(NfLogTest, IPv6CopyModesRuleRangeAndDatagramDone) {
     const auto records = Records(data);
     ASSERT_EQ(records.size(), 3);
     EXPECT_EQ(records[2]->nlmsg_type, NLMSG_DONE);
-    EXPECT_EQ(records[2]->nlmsg_len, NLMSG_LENGTH(sizeof(nfgenmsg)));
+    ASSERT_EQ(records[2]->nlmsg_len, NLMSG_LENGTH(sizeof(nfgenmsg)));
     EXPECT_EQ(records[2]->nlmsg_flags, 0);
+    if (IsRunningOnGvisor() || version.major >= 7) {
+      const auto* done = static_cast<const nfgenmsg*>(NLMSG_DATA(records[2]));
+      EXPECT_EQ(done->nfgen_family, AF_UNSPEC);
+      EXPECT_EQ(done->version, NFNETLINK_V0);
+      EXPECT_EQ(ntohs(done->res_id), kGroup);
+    }
     for (const auto* record : {records[0], records[1]}) {
       ASSERT_NO_FATAL_FAILURE(
           ExpectPacketHeader(record, AF_INET6, kGroup, NF_INET_LOCAL_OUT));
@@ -872,6 +940,61 @@ TEST_F(NfLogTest, SocketFileCredentialsOutliveSetfsuid) {
   ExpectU32(records[0], NFULA_GID, kGID);
 }
 
+TEST_F(NfLogTest, OrphanedTCPAckHasNoFileCredentials) {
+  const auto pair = ASSERT_NO_ERRNO_AND_VALUE(
+      TCPAcceptBindSocketPairCreator(AF_INET, SOCK_STREAM, 0, false)());
+  const FileDescriptor peer(pair->release_second_fd());
+  sockaddr_in peer_addr = {};
+  socklen_t peer_len = sizeof(peer_addr);
+  ASSERT_THAT(getsockname(peer.get(), reinterpret_cast<sockaddr*>(&peer_addr),
+                          &peer_len),
+              SyscallSucceeds());
+  ASSERT_THAT(close(pair->release_first_fd()), SyscallSucceeds());
+  const timeval timeout = {.tv_sec = 2, .tv_usec = 0};
+  ASSERT_THAT(setsockopt(peer.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         sizeof(timeout)),
+              SyscallSucceeds());
+  char byte;
+  ASSERT_THAT(recv(peer.get(), &byte, 1, 0), SyscallSucceedsWithValue(0));
+  ASSERT_NO_ERRNO(
+      Request(collector_, kGroup,
+              Config(NFULNL_CFG_CMD_BIND).U32Attr(NFULA_CFG_QTHRESH, 1)));
+  ASSERT_NO_FATAL_FAILURE(
+      InstallLog(peer, AF_INET, NF_INET_LOCAL_OUT, MakeLogTarget(kGroup)));
+  ASSERT_THAT(shutdown(peer.get(), SHUT_WR), SyscallSucceeds());
+  bool peer_fin = false;
+  for (int i = 0; i < 8; ++i) {
+    std::vector<char> data;
+    ASSERT_NO_FATAL_FAILURE(ReadDatagram(collector_, data));
+    const auto records = Records(data);
+    ASSERT_EQ(records.size(), 1);
+    const auto* payload = Attribute(records[0], NFULA_PAYLOAD);
+    ASSERT_NE(payload, nullptr);
+    const auto* packet = static_cast<const uint8_t*>(NFA_DATA(payload));
+    const size_t size = NFA_PAYLOAD(payload);
+    ASSERT_GE(size, 20);
+    if (packet[9] != IPPROTO_TCP) {
+      continue;
+    }
+    const size_t tcp = 4 * (packet[0] & 0xf);
+    ASSERT_GE(size, tcp + 20);
+    const uint8_t flags = packet[tcp + 13];
+    if (std::memcmp(packet + tcp, &peer_addr.sin_port, 2) == 0) {
+      if (flags & TH_FIN) {
+        peer_fin = true;
+        EXPECT_NE(Attribute(records[0], NFULA_UID), nullptr);
+        EXPECT_NE(Attribute(records[0], NFULA_GID), nullptr);
+      }
+    } else if (peer_fin && flags == TH_ACK &&
+               std::memcmp(packet + tcp + 2, &peer_addr.sin_port, 2) == 0) {
+      EXPECT_EQ(Attribute(records[0], NFULA_UID), nullptr);
+      EXPECT_EQ(Attribute(records[0], NFULA_GID), nullptr);
+      return;
+    }
+  }
+  FAIL() << "The closed socket did not acknowledge the peer's FIN";
+}
+
 TEST_F(NfLogTest, AcceptedSocketUsesItsOwnFileCredentials) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)));
@@ -981,8 +1104,6 @@ TEST_F(NfLogTest, VethIngressMetadataAndSameGroupInSeparateNamespaces) {
   struct ifreq link_info = {};
   std::memcpy(link_info.ifr_name, "nflog_tx", sizeof("nflog_tx"));
   ASSERT_THAT(ioctl(src.get(), SIOCGIFHWADDR, &link_info), SyscallSucceeds());
-  uint8_t mac[6];
-  std::memcpy(mac, link_info.ifr_hwaddr.sa_data, sizeof(mac));
   ASSERT_NO_ERRNO(LinkChangeFlags(tx, IFF_UP, IFF_UP));
   const in_addr src_ip = {.s_addr = htonl(0xc0000201)};
   const in_addr dst_ip = {.s_addr = htonl(0xc0000202)};
@@ -1041,18 +1162,7 @@ TEST_F(NfLogTest, VethIngressMetadataAndSameGroupInSeparateNamespaces) {
     const auto* timestamp = Attribute(record, NFULA_TIMESTAMP);
     ASSERT_NE(timestamp, nullptr);
     ASSERT_EQ(NFA_PAYLOAD(timestamp), sizeof(nfulnl_msg_packet_timestamp));
-    const auto* link = Attribute(record, NFULA_HWHEADER);
-    ASSERT_NE(link, nullptr);
-    ASSERT_EQ(NFA_PAYLOAD(link), 14);
-    EXPECT_EQ(std::memcmp(static_cast<const char*>(NFA_DATA(link)) + 6, mac,
-                          sizeof(mac)),
-              0);
-    const auto* hwaddr = Attribute(record, NFULA_HWADDR);
-    ASSERT_NE(hwaddr, nullptr);
-    ASSERT_EQ(NFA_PAYLOAD(hwaddr), sizeof(nfulnl_msg_packet_hw));
-    const auto* hw = static_cast<const nfulnl_msg_packet_hw*>(NFA_DATA(hwaddr));
-    EXPECT_EQ(ntohs(hw->hw_addrlen), sizeof(mac));
-    EXPECT_EQ(std::memcmp(hw->hw_addr, mac, sizeof(mac)), 0);
+    ExpectIPv4Link(record, ARPHRD_ETHER, link_info.ifr_hwaddr.sa_data);
   }
 }
 
@@ -1156,6 +1266,9 @@ TEST_F(NfLogTest, ForwardAndPostroutingUseActualDevices) {
   ASSERT_THAT(connect(src.get(), reinterpret_cast<sockaddr*>(&addr), len),
               SyscallSucceeds());
   ASSERT_NO_FATAL_FAILURE(SendUDP(src, dst, 'f'));
+  struct ifreq link_info = {};
+  std::memcpy(link_info.ifr_name, "nflog_src", sizeof("nflog_src"));
+  ASSERT_THAT(ioctl(src.get(), SIOCGIFHWADDR, &link_info), SyscallSucceeds());
   std::vector<char> data;
   ASSERT_NO_FATAL_FAILURE(ReadDatagram(router, data));
   auto records = Records(data);
@@ -1164,6 +1277,7 @@ TEST_F(NfLogTest, ForwardAndPostroutingUseActualDevices) {
       ExpectPacketHeader(records[0], AF_INET, kGroup, NF_INET_FORWARD));
   ExpectU32(records[0], NFULA_IFINDEX_INDEV, in);
   ExpectU32(records[0], NFULA_IFINDEX_OUTDEV, out);
+  ExpectIPv4Link(records[0], ARPHRD_ETHER, link_info.ifr_hwaddr.sa_data);
   EXPECT_NE(Attribute(records[0], NFULA_TIMESTAMP), nullptr);
   ASSERT_NO_FATAL_FAILURE(ReadDatagram(router, data));
   records = Records(data);
@@ -1172,6 +1286,7 @@ TEST_F(NfLogTest, ForwardAndPostroutingUseActualDevices) {
                                              NF_INET_POST_ROUTING));
   ExpectU32(records[0], NFULA_IFINDEX_INDEV, in);
   ExpectU32(records[0], NFULA_IFINDEX_OUTDEV, out);
+  ExpectIPv4Link(records[0], ARPHRD_ETHER, link_info.ifr_hwaddr.sa_data);
   EXPECT_EQ(Attribute(records[0], NFULA_TIMESTAMP), nullptr);
 }
 
@@ -1199,6 +1314,10 @@ TEST_F(NfLogTest, CheckpointLiveOnlySubscription) {
     ASSERT_EQ(records.size(), values.size() + (values.size() > 1));
     if (values.size() > 1) {
       ASSERT_EQ(records.back()->nlmsg_type, NLMSG_DONE);
+      ASSERT_EQ(records.back()->nlmsg_len, NLMSG_LENGTH(sizeof(nfgenmsg)));
+      const auto* done =
+          static_cast<const nfgenmsg*>(NLMSG_DATA(records.back()));
+      EXPECT_EQ(ntohs(done->res_id), kGroup);
     }
     for (size_t i = 0; i < values.size(); ++i) {
       ASSERT_NO_FATAL_FAILURE(

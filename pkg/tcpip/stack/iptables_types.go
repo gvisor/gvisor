@@ -398,6 +398,19 @@ type TargetContext struct {
 	InNIC           NetworkInterface
 	OutNIC          tcpip.NICID
 	InName, OutName string
+
+	// ForwardedFrom borrows the ingress packet during postrouting. Its link
+	// header is absent from the copy being sent on the outgoing interface.
+	ForwardedFrom *PacketBuffer
+}
+
+// PacketLogLink returns the received link header and the device type at
+// this hook. At postrouting the device has switched to the outgoing NIC.
+func (ctx TargetContext) PacketLogLink(pkt *PacketBuffer) ([]byte, header.ARPHardwareType) {
+	if ctx.ForwardedFrom != nil {
+		return ctx.ForwardedFrom.LinkHeader().Slice(), ctx.Route.outgoingNIC.ARPHardwareType()
+	}
+	return pkt.LinkHeader().Slice(), ctx.InNIC.ARPHardwareType()
 }
 
 // A Target is the interface for taking an action for a packet.

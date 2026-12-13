@@ -67,6 +67,7 @@ const (
 )
 
 const (
+	nfulnlFlagMask      = nfulnlSeq | nfulnlSeqGlobal | nfulnlConntrack
 	nfulnlPacketType    = linux.NFNL_SUBSYS_ULOG << 8
 	nfulnlDoneSize      = linux.NetlinkMessageHeaderSize + linux.SizeOfNetfilterGenMsg
 	nfulnlMaxRange      = 1<<16 - 1 - linux.NetlinkAttrHeaderSize
@@ -93,6 +94,9 @@ func parseULogConfig(view nlmsg.AttrsView) (ulogConfig, *syserr.Error) {
 			value := view[linux.NetlinkAttrHeaderSize:length]
 			if len(value) < minimum[typ] {
 				return attrs, syserr.ErrRange
+			}
+			if typ == nfulaConfigFlags && binary.BigEndian.Uint16(value)&^nfulnlFlagMask != 0 {
+				return attrs, syserr.ErrInvalidArgument
 			}
 			attrs[typ] = value
 		}
@@ -170,6 +174,7 @@ type ulogGroup struct {
 	owner      *netlink.Socket
 	userNS     *auth.UserNamespace
 	mode       byte
+	number     uint16
 	copyRange  uint32
 	threshold  uint32
 	timeout    time.Duration
@@ -236,7 +241,7 @@ func (r *ulogRegistry) configure(owner *netlink.Socket, userNS *auth.UserNamespa
 				return syserr.ErrBusy
 			}
 			g = &ulogGroup{
-				owner: owner, userNS: userNS, mode: nfulnlCopyPacket,
+				owner: owner, userNS: userNS, mode: nfulnlCopyPacket, number: group,
 				copyRange: nfulnlMaxRange, threshold: 100, timeout: time.Second,
 				bufferSize: nfulnlDefaultBuffer,
 			}
@@ -393,7 +398,8 @@ func (g *ulogGroup) datagram() []byte {
 		data = data[:start+nfulnlDoneSize]
 		done := linux.NetlinkMessageHeader{Length: nfulnlDoneSize, Type: linux.NLMSG_DONE}
 		done.MarshalUnsafe(data[start:])
-		clear(data[start+linux.NetlinkMessageHeaderSize:])
+		gen := linux.NetFilterGenMsg{ResourceID: nlmsg.HostToNetU16(g.number)}
+		gen.MarshalUnsafe(data[start+linux.NetlinkMessageHeaderSize:])
 	}
 	return data[:len(data):len(data)]
 }

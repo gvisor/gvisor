@@ -62,7 +62,7 @@ func (r *ulogRegistry) putPacketMetadata(m *nlmsg.Message, g *ulogGroup, pkt *st
 	m.PutAttr(nfulaPrefix, primitive.AsByteSlice(rule.Prefix[:end]))
 	if ctx.InNIC != nil {
 		m.PutAttr(nfulaInDev, nlmsg.PutU32(uint32(ctx.InNIC.ID())))
-		putIncomingLink(m, pkt.LinkHeader().Slice(), ctx.InNIC.ARPHardwareType())
+		putIncomingLink(m, pkt, ctx)
 	}
 	if ctx.OutNIC != 0 {
 		m.PutAttr(nfulaOutDev, nlmsg.PutU32(uint32(ctx.OutNIC)))
@@ -92,15 +92,39 @@ func (r *ulogRegistry) putPacketMetadata(m *nlmsg.Message, g *ulogGroup, pkt *st
 	}
 }
 
-func putIncomingLink(m *nlmsg.Message, link []byte, hwType header.ARPHardwareType) {
-	if hwType != header.ARPHardwareEther || len(link) < header.EthernetMinimumSize {
+func putIncomingLink(m *nlmsg.Message, pkt *stack.PacketBuffer, ctx stack.TargetContext) {
+	link, kind := ctx.PacketLogLink(pkt)
+	var hwType uint16
+	switch kind {
+	case header.ARPHardwareNone:
+		hwType = linux.ARPHRD_NONE
+		link = nil
+	case header.ARPHardwareEther, header.ARPHardwareLoopback:
+		hwType = linux.ARPHRD_ETHER
+		if kind == header.ARPHardwareLoopback {
+			hwType = linux.ARPHRD_LOOPBACK
+		}
+		if len(link) == 0 && ctx.InNIC.ARPHardwareType() == header.ARPHardwareLoopback {
+			var lo [header.EthernetMinimumSize]byte
+			header.Ethernet(lo[:]).Encode(&header.EthernetFields{Type: pkt.NetworkProtocolNumber})
+			link = lo[:]
+		}
+		if len(link) >= header.EthernetMinimumSize {
+			link = link[:header.EthernetMinimumSize]
+			var addr [12]byte
+			binary.BigEndian.PutUint16(addr[:2], header.EthernetAddressSize)
+			copy(addr[4:], header.Ethernet(link).SourceAddress())
+			m.PutAttr(nfulaHWAddr, primitive.AsByteSlice(addr[:]))
+		} else if ctx.InNIC.ARPHardwareType() == header.ARPHardwareNone {
+			// A TUN packet's MAC and network headers start at the same offset.
+			link = pkt.NetworkHeader().Slice()[:header.EthernetMinimumSize]
+		} else {
+			return
+		}
+	default:
 		return
 	}
-	var addr [12]byte
-	binary.BigEndian.PutUint16(addr[:2], header.EthernetAddressSize)
-	copy(addr[4:], header.Ethernet(link).SourceAddress())
-	m.PutAttr(nfulaHWAddr, primitive.AsByteSlice(addr[:]))
-	m.PutAttr(nfulaHWType, nlmsg.PutU16(linux.ARPHRD_ETHER))
+	m.PutAttr(nfulaHWType, nlmsg.PutU16(hwType))
 	m.PutAttr(nfulaHWLength, nlmsg.PutU16(uint16(len(link))))
 	m.PutAttr(nfulaHWHeader, primitive.AsByteSlice(link))
 }
