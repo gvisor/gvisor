@@ -882,7 +882,8 @@ func (e *endpoint) sendICMPEchoReply(replyPayload buffer.Buffer, replyHeader []b
 		localAddr = netip.Addr{}
 	}
 
-	r, err := e.protocol.stack.FindRoute(e.nic.ID(), localAddr, srcAddr, ProtocolNumber, false /* multicastLoop */)
+	nic := stack.ReplyNIC(e.nic.ID(), localAddr, srcAddr)
+	r, err := e.protocol.stack.FindRoute(nic, localAddr, srcAddr, ProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		// If we cannot find a route to the destination, silently drop the packet.
 		replyPayload.Release()
@@ -1130,7 +1131,8 @@ func (p *protocol) returnError(reason icmpReason, pkt *stack.PacketBuffer, deliv
 	// a route to it - the remote may be blocked via routing rules. We must always
 	// consult our routing table and find a route to the remote before sending any
 	// packet.
-	route, err := p.stack.FindRoute(pkt.NICID, localAddr, origIPHdrSrc, ProtocolNumber, false /* multicastLoop */)
+	nic := stack.ReplyNIC(pkt.NICID, localAddr, origIPHdrSrc)
+	route, err := p.stack.FindRoute(nic, localAddr, origIPHdrSrc, ProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}

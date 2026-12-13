@@ -609,6 +609,17 @@ func (r *Route) ConfirmReachable() {
 	}
 }
 
+// ReplyNIC returns the interface constraint for a reply to a local packet.
+// For global unicast addresses the route to the sender determines the egress
+// NIC, even if the request arrived through a different interface. Keep the
+// ingress interface for scoped traffic and replies without a local address.
+func ReplyNIC(ingress tcpip.NICID, local, remote netip.Addr) tcpip.NICID {
+	if local.IsGlobalUnicast() && remote.IsGlobalUnicast() {
+		return 0
+	}
+	return ingress
+}
+
 type nicOrderSnapshot struct {
 	nics []*nic
 }

@@ -95,12 +95,17 @@ func (r *ForwarderRequest) CreateEndpoint(queue *waiter.Queue) (tcpip.Endpoint, 
 	defer ep.mu.Unlock()
 
 	netHdr := r.pkt.Network()
-	if err := ep.net.Bind(tcpip.FullAddress{NIC: r.pkt.NICID, Addr: netHdr.DestinationAddress(), Port: r.id.Local.Port()}); err != nil {
+	local, remote := netHdr.DestinationAddress(), netHdr.SourceAddress()
+	nic := r.pkt.NICID
+	if !r.pkt.NetworkPacketInfo.LocalAddressBroadcast {
+		nic = stack.ReplyNIC(nic, local, remote)
+	}
+	if err := ep.net.Bind(tcpip.FullAddress{NIC: nic, Addr: local, Port: r.id.Local.Port()}); err != nil {
 		ep.closeLocked()
 		return nil, err
 	}
 
-	if err := ep.net.Connect(tcpip.FullAddress{NIC: r.pkt.NICID, Addr: netHdr.SourceAddress(), Port: r.id.Remote.Port()}); err != nil {
+	if err := ep.net.Connect(tcpip.FullAddress{NIC: nic, Addr: remote, Port: r.id.Remote.Port()}); err != nil {
 		ep.closeLocked()
 		return nil, err
 	}

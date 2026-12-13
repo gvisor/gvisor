@@ -2414,6 +2414,72 @@ func TestSetExperimentOptionIPv6(t *testing.T) {
 	checker.IPv6WithExtHdr(t, v, checker.IPv6ExtHdr(checker.IPv6ExperimentHeader(expval)))
 }
 
+func TestRepliesUseRouteToSender(t *testing.T) {
+	for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV6} {
+		t.Run(flow.String(), func(t *testing.T) {
+			c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
+			defer c.Cleanup()
+			ingress := channel.New(1, context.DefaultMTU, "")
+			defer ingress.Close()
+			if err := c.Stack.CreateNIC(context.NICID+1, ingress); err != nil {
+				t.Fatalf("CreateNIC for ingress: %s", err)
+			}
+			if err := c.Stack.SetForwardingDefaultAndAllNICs(flow.NetProto(), true); err != nil {
+				t.Fatalf("SetForwardingDefaultAndAllNICs: %s", err)
+			}
+
+			inject := func() {
+				data := context.BuildUDPPacket([]byte("request"), flow, context.Incoming, testTOS, testTTL, false)
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(data)})
+				defer pkt.DecRef()
+				ingress.InjectInbound(flow.NetProto(), pkt)
+			}
+			h := flow.MakeHeader4Tuple(context.Outgoing)
+			checkReply := func(check checker.NetworkChecker) {
+				t.Helper()
+				reply := c.LinkEP.Read()
+				if reply == nil {
+					t.Fatal("no reply on the interface with the route to the sender")
+				}
+				defer reply.DecRef()
+				v := reply.ToView()
+				defer v.Release()
+				flow.CheckerFn()(t, v, checker.SrcAddr(h.Src.Addr), checker.DstAddr(h.Dst.Addr), check)
+			}
+
+			accept := false
+			fwd := udp.NewForwarder(c.Stack, func(r *udp.ForwarderRequest) bool {
+				if !accept {
+					return false
+				}
+				ep, err := r.CreateEndpoint(&c.WQ)
+				if err != nil {
+					t.Fatalf("CreateEndpoint: %s", err)
+				}
+				c.EP = ep
+				return true
+			})
+			c.Stack.SetTransportProtocolHandler(udp.ProtocolNumber, fwd.HandlePacket)
+			inject()
+			if flow.IsV4() {
+				checkReply(checker.ICMPv4(checker.ICMPv4Type(header.ICMPv4DstUnreachable), checker.ICMPv4Code(header.ICMPv4PortUnreachable)))
+			} else {
+				checkReply(checker.ICMPv6(checker.ICMPv6Type(header.ICMPv6DstUnreachable), checker.ICMPv6Code(header.ICMPv6PortUnreachable)))
+			}
+
+			accept = true
+			inject()
+			if c.EP == nil {
+				t.Fatal("forwarder did not receive the request")
+			}
+			if _, err := c.EP.Write(bytes.NewReader([]byte("reply")), tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write: %s", err)
+			}
+			checkReply(checker.UDP(checker.SrcPort(h.Src.Port), checker.DstPort(h.Dst.Port)))
+		})
+	}
+}
+
 func TestForwarder(t *testing.T) {
 	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
 	defer c.Cleanup()

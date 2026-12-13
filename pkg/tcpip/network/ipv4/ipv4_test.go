@@ -3940,6 +3940,7 @@ func TestICMPEchoDefaultHandlerControlsReply(t *testing.T) {
 
 	tests := []struct {
 		name              string
+		otherIngress      bool
 		installHandler    bool
 		handled           bool
 		wantHandlerCalled bool
@@ -3948,6 +3949,11 @@ func TestICMPEchoDefaultHandlerControlsReply(t *testing.T) {
 		{
 			name:      "no default handler",
 			wantReply: true,
+		},
+		{
+			name:         "received on another interface",
+			otherIngress: true,
+			wantReply:    true,
 		},
 		{
 			name:              "default handler handled",
@@ -4021,10 +4027,18 @@ func TestICMPEchoDefaultHandlerControlsReply(t *testing.T) {
 				DstAddr:     localAddr.AddressWithPrefix.Addr(),
 			})
 			ip.SetChecksum(^ip.CalculateChecksum())
+			ingress := e
+			if test.otherIngress {
+				ingress = channel.New(1, defaultMTU, "")
+				defer ingress.Close()
+				if err := s.CreateNIC(nicID+1, ingress); err != nil {
+					t.Fatalf("CreateNIC for ingress: %s", err)
+				}
+			}
 			echoPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 				Payload: buffer.MakeWithData(hdr.View()),
 			})
-			e.InjectInbound(header.IPv4ProtocolNumber, echoPkt)
+			ingress.InjectInbound(header.IPv4ProtocolNumber, echoPkt)
 			echoPkt.DecRef()
 			clock.RunImmediatelyScheduledJobs()
 
