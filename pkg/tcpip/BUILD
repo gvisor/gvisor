@@ -75,6 +75,7 @@ deps_test(
         "//pkg/goid",
         "//pkg/gomaxprocs",
         "//pkg/ilist",
+        "//pkg/ipset",
         "//pkg/linewriter",
         "//pkg/log",
         "//pkg/pool",

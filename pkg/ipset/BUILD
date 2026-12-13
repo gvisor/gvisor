@@ -21,6 +21,7 @@ go_library(
     ],
     visibility = [
         "//pkg/sentry/socket/netlink/netfilter:__pkg__",
+        "//pkg/tcpip:__pkg__",
         "//pkg/tcpip/stack:__pkg__",
     ],
     deps = ["//pkg/tcpip"],
