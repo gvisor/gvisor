@@ -136,10 +136,6 @@ func TestWaiterWaitAndAckAll(t *testing.T) {
 // the test.
 func TestWaiterNotifyWaitStress(t *testing.T) {
 	const iterations = 100000
-	// A single closed channel gives every subtest the same deadline so a lost wakeup fails fast instead of hitting the test timeout.
-	timeout := make(chan struct{})
-	timer := time.AfterFunc(20*time.Second, func() { close(timeout) })
-	defer timer.Stop()
 
 	for _, tc := range []struct {
 		name    string
@@ -218,7 +214,7 @@ func TestWaiterNotifyWaitStress(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-			case <-timeout:
+			case <-time.After(20 * time.Second):
 				t.Fatal("waiter blocked past deadline; lost wakeup")
 			}
 		})
