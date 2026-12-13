@@ -273,6 +273,8 @@ func (t *syscallThread) retireFallbackWorker(p *thread, deadline time.Time) erro
 	return nil
 }
 
+const fallbackWorkerWaitOptions = unix.WALL | unix.WEXITED | unix.WNOHANG
+
 func waitFallbackWorkerExit(fd int, deadline time.Time) error {
 	poll := [...]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	for {
@@ -290,7 +292,18 @@ func waitFallbackWorkerExit(fd int, deadline time.Time) error {
 		if poll[0].Revents&(unix.POLLIN|unix.POLLHUP) == 0 {
 			return fmt.Errorf("unexpected pidfd poll events: %#x", poll[0].Revents)
 		}
-		return nil
+		// A readable pidfd can still refer to a zombie, and the Sentry may
+		// adopt the worker when its leader dies.
+		var info unix.Siginfo
+		err = unix.Waitid(linux.P_PIDFD, fd, &info, fallbackWorkerWaitOptions, nil)
+		switch {
+		case err == unix.ECHILD || (err == nil && info.Signo != 0):
+			return nil
+		case err != nil && err != unix.EINTR:
+			return err
+		case !time.Now().Before(deadline):
+			return unix.ETIMEDOUT
+		}
 	}
 }
 

@@ -334,6 +334,7 @@ func TestSystrapWorkerPidfdConfinement(t *testing.T) {
 		t.Fatal(err)
 	}
 	stub := compileStubFilters(t, testLayout(testMaxUserAddr, testStubStart))
+	const waitOptions = unix.WALL | unix.WEXITED | unix.WNOHANG
 	for _, tc := range []struct {
 		name string
 		nr   uintptr
@@ -350,6 +351,13 @@ func TestSystrapWorkerPidfdConfinement(t *testing.T) {
 		{"kill_other_signal", unix.SYS_PIDFD_SEND_SIGNAL, [6]uint64{42, uint64(unix.SIGCONT)}, trap},
 		{"kill_siginfo", unix.SYS_PIDFD_SEND_SIGNAL, [6]uint64{42, uint64(unix.SIGKILL), 1}, trap},
 		{"kill_flags", unix.SYS_PIDFD_SEND_SIGNAL, [6]uint64{42, uint64(unix.SIGKILL), 0, 1}, trap},
+		{"wait_worker", unix.SYS_WAITID, [6]uint64{linux.P_PIDFD, 42, testStubData, waitOptions}, allow},
+		{"wait_negative_fd", unix.SYS_WAITID, [6]uint64{linux.P_PIDFD, 0xffffffff, testStubData, waitOptions}, trap},
+		{"wait_high_fd_bits", unix.SYS_WAITID, [6]uint64{linux.P_PIDFD, test4GiB + 42, testStubData, waitOptions}, trap},
+		{"wait_by_pid", unix.SYS_WAITID, [6]uint64{unix.P_PID, 42, testStubData, waitOptions}, trap},
+		{"wait_blocking", unix.SYS_WAITID, [6]uint64{linux.P_PIDFD, 42, testStubData, unix.WALL | unix.WEXITED}, trap},
+		{"wait_rusage", unix.SYS_WAITID, [6]uint64{linux.P_PIDFD, 42, testStubData, waitOptions, testStubData}, trap},
+		{"observe_leader", unix.SYS_WAITID, [6]uint64{unix.P_PID, 42, testStubData, unix.WEXITED | unix.WNOHANG | unix.WNOWAIT}, allow},
 	} {
 		if got := runProgram(t, compiled, seccomp.LINUX_AUDIT_ARCH, tc.nr, testInitIP, tc.args); got != tc.want {
 			t.Errorf("%s: Sentry action = %#x, want %#x", tc.name, got, tc.want)
