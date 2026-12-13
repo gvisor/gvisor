@@ -840,6 +840,9 @@ func (t *Task) exitNotifyLocked(fromPtraceDetach bool) {
 		t.tg.tasks.Remove(t)
 		t.tg.tasksCount--
 		tc := t.tg.tasksCount
+		if tc == 0 {
+			t.tg.signalHandlers.threadGroups--
+		}
 		t.tg.signalHandlers.mu.Unlock()
 		t.tg.ioUsage.Accumulate(t.ioUsage)
 		if t != t.tg.leader {

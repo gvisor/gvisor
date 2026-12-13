@@ -416,6 +416,12 @@ func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterat
 	return mm2.pmas.Insert(dstpgap, copyAR, newpma).NextGap(), nil
 }
 
+// HasSingleUser reports whether the caller holds the only user reference to mm.
+// Temporary references count as users even when no other task shares mm.
+func (mm *MemoryManager) HasSingleUser() bool {
+	return mm.users.Load() == 1
+}
+
 // IncUsers increments mm's user count and returns true. If the user count is
 // already 0, IncUsers does nothing and returns false.
 func (mm *MemoryManager) IncUsers() bool {

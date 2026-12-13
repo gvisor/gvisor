@@ -904,28 +904,34 @@ func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 	return nil
 }
 
+// +checklocksexclude:t.tg.signalHandlers.mu
+// +checklocksexclude:t.tg.pidns.owner.mu
 func (t *Task) canUnshareThreadResources(flags uint64) bool {
+	sh := t.tg.signalHandlers
+	sh.mu.Lock()
+	singleThread := t.tg.tasksCount == 1
+	privateHandlers := sh.threadGroups == 1
+	sh.mu.Unlock()
+	if !singleThread || (!privateHandlers && flags&(linux.CLONE_VM|linux.CLONE_SIGHAND) != 0) {
+		return false
+	}
+	if flags&linux.CLONE_VM == 0 {
+		return true
+	}
+	taskMM := t.MemoryManager()
+	if taskMM != nil && taskMM.HasSingleUser() {
+		return true
+	}
+
 	ts := t.tg.pidns.owner
 	ts.mu.RLock()
 	defer ts.mu.RUnlock()
-	if t.tg.tasksCount != 1 {
-		return false
-	}
-	if flags&(linux.CLONE_VM|linux.CLONE_SIGHAND) == 0 {
-		return true
-	}
 	for other := range ts.Root.tids {
 		if other == t {
 			continue
 		}
-		if other.tg.signalHandlers == t.tg.signalHandlers {
-			return false
-		}
-		if flags&linux.CLONE_VM == 0 {
-			continue
-		}
 		other.mu.Lock()
-		shared := other.MemoryManager() == t.MemoryManager()
+		shared := other.MemoryManager() == taskMM
 		other.mu.Unlock()
 		if shared {
 			return false

@@ -29,6 +29,11 @@ type SignalHandlers struct {
 	// ThreadGroup.signalHandlers.)
 	mu signalHandlersMutex `state:"nosave"`
 
+	// threadGroups counts thread groups with at least one unreaped task using these handlers.
+	//
+	// +checklocks:mu
+	threadGroups int
+
 	// actions is the action to be taken upon receiving each signal.
 	//
 	// +checklocks:mu
@@ -75,7 +80,7 @@ func (sh *SignalHandlers) Reset() *SignalHandlers {
 	return &SignalHandlers{actions: actions}
 }
 
-// copyForExecLocked returns a copy of sh for a thread group undergoing execve.
+// copyForExecLocked transfers the execing thread group to a private copy of sh.
 // Only ignored signals are retained, with all other action fields cleared.
 //
 // +checklocks:sh.mu
@@ -88,7 +93,8 @@ func (sh *SignalHandlers) copyForExecLocked() *SignalHandlers {
 			}
 		}
 	}
-	return &SignalHandlers{actions: actions}
+	sh.threadGroups--
+	return &SignalHandlers{threadGroups: 1, actions: actions}
 }
 
 // IsIgnored returns true if the signal is ignored.

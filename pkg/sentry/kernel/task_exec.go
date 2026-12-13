@@ -316,9 +316,8 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	// Details:
 	//
 	//	- If the thread group is sharing its signal handlers with another thread
-	//		group via CLONE_SIGHAND, execve forces the signal handlers to be copied
-	//		(see Linux's fs/exec.c:de_thread). We're not reference-counting signal
-	//		handlers, so we always make a copy.
+	//		group via CLONE_SIGHAND, execve must not reset the other group's
+	//		handlers. Always install a private copy.
 	//
 	//	- "Disposition" only means sigaction::sa_handler/sa_sigaction; flags,
 	//		restorer (if present), and mask are always reset. (See Linux's

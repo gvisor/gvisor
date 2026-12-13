@@ -440,6 +440,7 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	if isFirstTask = tg.leader == nil; isFirstTask {
 		// New thread group.
 		tg.leader = t
+		tg.signalHandlers.threadGroups++
 		// The init process of a PID namespace ignores signals it does not
 		// handle, analogous to Linux's SIGNAL_UNKILLABLE.
 		tg.signalUnkillable.Store(tg.isInitInLocked(tg.pidns))

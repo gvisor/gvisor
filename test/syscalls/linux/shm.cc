@@ -255,6 +255,7 @@ TEST_F(ShmRmidForcedTest, SharedVmDoesNotImplySharedSignalHandlers) {
     ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
                 SyscallSucceedsWithValue(pid));
     EXPECT_EQ(status, 0);
+    ASSERT_THAT(unshare(CLONE_VM), SyscallSucceeds());
   }
 }
 

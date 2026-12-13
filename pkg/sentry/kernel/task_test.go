@@ -233,6 +233,38 @@ func TestShmGrowInPlace(t *testing.T) {
 	}
 }
 
+func TestUnshareWithTransientMMReference(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	defer mf.Destroy()
+	memory, err := mm.NewMemoryManager(platform.FromContext(ctx), mf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer memory.DecUsers(ctx)
+	creds := auth.CredentialsFromContext(ctx)
+	ts := newTaskSet(NewRootPIDNamespace(creds.UserNamespace))
+	task := &Task{
+		k:     &Kernel{tasks: ts, cgroupRegistry: sharedFakeRegistry},
+		image: TaskImage{MemoryManager: memory},
+	}
+	task.goid.Store(goid.Get())
+	task.creds.Store(creds)
+	task.tg = &ThreadGroup{
+		threadGroupNode: threadGroupNode{pidns: ts.Root, tasksCount: 1},
+		signalHandlers:  &SignalHandlers{threadGroups: 1},
+	}
+	ts.Root.tids[task] = 1
+
+	if !memory.IncUsers() {
+		t.Fatal("failed to take a temporary MM reference")
+	}
+	defer memory.DecUsers(ctx)
+	if err := task.Unshare(linux.CLONE_VM); err != nil {
+		t.Errorf("unshare with no other task sharing the MM: %v", err)
+	}
+}
+
 func TestUnshareIPCQueueInitFailurePreservesSegment(t *testing.T) {
 	testFailedUnsharePreservesSegment(t, func(task *Task) {
 		for {
