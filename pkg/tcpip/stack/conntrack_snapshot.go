@@ -19,30 +19,33 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcpconntrack"
 )
 
 const (
-	conntrackStatusSeenReply  = 1 << 1
-	conntrackStatusAssured    = 1 << 2
-	conntrackStatusConfirmed  = 1 << 3
-	conntrackStatusSrcNAT     = 1 << 4
-	conntrackStatusDstNAT     = 1 << 5
-	conntrackStatusSrcNATDone = 1 << 7
-	conntrackStatusDstNATDone = 1 << 8
+	conntrackStatusExpected     = 1 << 0
+	conntrackStatusSeenReply    = 1 << 1
+	conntrackStatusAssured      = 1 << 2
+	conntrackStatusConfirmed    = 1 << 3
+	conntrackStatusSrcNAT       = 1 << 4
+	conntrackStatusDstNAT       = 1 << 5
+	conntrackStatusSrcNATDone   = 1 << 7
+	conntrackStatusDstNATDone   = 1 << 8
+	conntrackStatusDying        = 1 << 9
+	conntrackStatusFixedTimeout = 1 << 10
+	conntrackStatusHelper       = 1 << 13
 )
 
 const (
-	_ = iota
+	conntrackTCPNone = iota
 	conntrackTCPSynSent
 	conntrackTCPSynRecv
 	conntrackTCPEstablished
-	_
-	_
-	_
+	conntrackTCPFinWait
+	conntrackTCPCloseWait
+	conntrackTCPLastAck
 	conntrackTCPTimeWait
 	conntrackTCPClose
+	conntrackTCPSynSent2
 )
 
 // ConntrackTuple is one direction of a tracked connection. For ICMP echo,
@@ -64,6 +67,17 @@ type ConntrackCounters struct {
 	Bytes   uint64
 }
 
+const conntrackTCPWindowScale = 1
+
+// ConntrackTCPInfo records TCP protocol state by conntrack direction.
+//
+// +stateify savable
+type ConntrackTCPInfo struct {
+	State       uint8
+	WindowScale [2]uint8
+	Flags       [2]uint8
+}
+
 // ConntrackEntry is a snapshot of one confirmed connection. Its operations
 // act on the connection it came from, not on a later reuse of the tuple.
 type ConntrackEntry struct {
@@ -72,7 +86,7 @@ type ConntrackEntry struct {
 	Reply    ConntrackTuple
 	Status   uint32
 	Timeout  time.Duration
-	TCPState uint8
+	TCP      ConntrackTCPInfo
 	Mark     uint32
 	Counters [2]ConntrackCounters
 
@@ -102,7 +116,7 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 		cn.stateMu.RUnlock()
 		return ConntrackEntry{}, false
 	}
-	tcpState, replySeen := cn.tcb.State(), cn.replySeen
+	info, status := cn.tcpInfo, cn.status
 	mark, counters := cn.mark, cn.counters
 	cn.stateMu.RUnlock()
 
@@ -110,14 +124,12 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 		ID:       cn.id,
 		Original: tupleOfID(cn.original.tupleID),
 		Reply:    tupleOfID(reply),
-		Status:   conntrackStatusConfirmed,
+		Status:   conntrackStatusConfirmed | status,
 		Timeout:  left,
+		TCP:      info,
 		Mark:     mark,
 		Counters: counters,
 		conn:     cn,
-	}
-	if replySeen {
-		e.Status |= conntrackStatusSeenReply
 	}
 	if sourceManip.rewritesTuple() {
 		e.Status |= conntrackStatusSrcNAT
@@ -130,27 +142,6 @@ func (cn *conn) snapshot(now tcpip.MonotonicTime) (ConntrackEntry, bool) {
 	}
 	if destinationManip.rewritesTuple() || destinationManip == manipPerformedNoop {
 		e.Status |= conntrackStatusDstNATDone
-	}
-	switch e.Original.TransProto {
-	case header.UDPProtocolNumber:
-		if replySeen {
-			e.Status |= conntrackStatusAssured
-		}
-	case header.TCPProtocolNumber:
-		switch tcpState {
-		case tcpconntrack.ResultConnecting:
-			e.TCPState = conntrackTCPSynSent
-			if replySeen {
-				e.TCPState = conntrackTCPSynRecv
-			}
-		case tcpconntrack.ResultAlive:
-			e.TCPState = conntrackTCPEstablished
-			e.Status |= conntrackStatusAssured
-		case tcpconntrack.ResultReset:
-			e.TCPState = conntrackTCPClose
-		case tcpconntrack.ResultClosedByOriginator, tcpconntrack.ResultClosedByResponder:
-			e.TCPState = conntrackTCPTimeWait
-		}
 	}
 	return e, true
 }
@@ -165,28 +156,96 @@ func (e ConntrackEntry) TakeCounters() [2]ConntrackCounters {
 	return counters
 }
 
-// SetMark clears the masked bits, then XORs the supplied mark into the result.
-func (e ConntrackEntry) SetMark(mark, mask uint32) bool {
+// ConntrackUpdate describes changes to an existing connection. A nil
+// pointer leaves its field unchanged. Mark and mask are applied as in
+// ctnetlink_change_mark: clear the masked bits, then XOR the value.
+type ConntrackUpdate struct {
+	Timeout  *time.Duration
+	Status   *uint32
+	TCP      *ConntrackTCPUpdate
+	Mark     uint32
+	MarkMask uint32
+}
+
+// ConntrackTCPUpdate describes the TCP fields supplied by userspace.
+type ConntrackTCPUpdate struct {
+	State       *uint8
+	WindowScale [2]*uint8
+	Flags       [2]uint8
+	FlagsMask   [2]uint8
+}
+
+// Update applies changes in ctnetlink order. A failure changing status
+// does not roll back a successful timeout change.
+func (e ConntrackEntry) Update(u ConntrackUpdate) tcpip.Error {
 	cn := e.conn
 	cn.stateMu.Lock()
 	defer cn.stateMu.Unlock()
-	if cn.dying || cn.remainingLocked(cn.ct.clock.NowMonotonic()) < 0 {
-		return false
+	now := cn.ct.clock.NowMonotonic()
+	if cn.dying || cn.remainingLocked(now) < 0 {
+		return &tcpip.ErrNoSuchFile{}
 	}
-	cn.mark = cn.mark&^mask ^ mark
-	return true
+	if u.Timeout != nil {
+		if cn.status&conntrackStatusFixedTimeout != 0 {
+			return &tcpip.ErrNotPermitted{}
+		}
+		cn.expiresAt = now.Add(*u.Timeout)
+		if *u.Timeout == 0 {
+			cn.dying = true
+		}
+	}
+	if u.Status != nil {
+		const immutable = conntrackStatusExpected | conntrackStatusConfirmed | conntrackStatusDying
+		const sticky = conntrackStatusSeenReply | conntrackStatusAssured
+		if *u.Status&immutable != conntrackStatusConfirmed || cn.status&sticky&^*u.Status != 0 {
+			return &tcpip.ErrEndpointBusy{}
+		}
+		cn.status |= *u.Status & (sticky | conntrackStatusFixedTimeout | conntrackStatusHelper)
+	}
+	if u.TCP != nil {
+		cn.updateTCPInfoLocked(u.TCP)
+	}
+	cn.mark = cn.mark&^u.MarkMask ^ u.Mark
+	return nil
+}
+
+// +checklocks:cn.stateMu
+func (cn *conn) updateTCPInfoLocked(u *ConntrackTCPUpdate) {
+	info := &cn.tcpInfo
+	if u.State != nil && info.State != *u.State {
+		cn.setTCPStateLocked(*u.State)
+	}
+	for i, mask := range u.FlagsMask {
+		info.Flags[i] = info.Flags[i]&^mask | u.Flags[i]&mask
+	}
+	if u.WindowScale[0] != nil && u.WindowScale[1] != nil && info.Flags[0]&info.Flags[1]&conntrackTCPWindowScale != 0 {
+		info.WindowScale = [2]uint8{*u.WindowScale[0], *u.WindowScale[1]}
+		cn.tcb.SetWindowScale(info.WindowScale[0], info.WindowScale[1])
+	}
 }
 
 // Delete expires a live connection. Its tuples are collected by the reaper.
 func (e ConntrackEntry) Delete() bool {
-	return e.DeleteIfMark(0, 0)
+	return e.DeleteIfMatch(ConntrackMatch{})
 }
 
-func (e ConntrackEntry) DeleteIfMark(mark, mask uint32) bool {
+// ConntrackMatch selects mutable connection metadata using masked equality.
+type ConntrackMatch struct {
+	Mark, MarkMask     uint32
+	Status, StatusMask uint32
+}
+
+// Matches reports whether the specified connection metadata matches.
+func (m ConntrackMatch) Matches(mark, status uint32) bool {
+	return mark&m.MarkMask == m.Mark && status&m.StatusMask == m.Status
+}
+
+// DeleteIfMatch rechecks the mutable fields at deletion time.
+func (e ConntrackEntry) DeleteIfMatch(m ConntrackMatch) bool {
 	cn := e.conn
 	cn.stateMu.Lock()
 	defer cn.stateMu.Unlock()
-	if cn.dying || cn.mark&mask != mark || cn.remainingLocked(cn.ct.clock.NowMonotonic()) < 0 {
+	if cn.dying || !m.Matches(cn.mark, e.Status|cn.status) || cn.remainingLocked(cn.ct.clock.NowMonotonic()) < 0 {
 		return false
 	}
 	cn.dying = true
