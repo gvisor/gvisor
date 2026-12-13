@@ -1976,6 +1976,14 @@ func (mnt *Mount) IsInternal() bool {
 	return mnt.internal
 }
 
+func (mnt *Mount) filesystemOptions() string {
+	impl := mnt.fs.Impl()
+	if fs, ok := impl.(interface{ MountOptionsAt(*Dentry) string }); ok {
+		return fs.MountOptionsAt(mnt.root)
+	}
+	return impl.MountOptions()
+}
+
 // GenerateProcMounts emits the contents of /proc/[pid]/mounts for vfs to buf.
 //
 // Preconditions: taskRootDir.Ok().
@@ -2040,7 +2048,7 @@ func (vfs *VirtualFilesystem) GenerateProcMounts(ctx context.Context, taskRootDi
 		if mntOpts.Flags.NoATime {
 			opts += ",noatime"
 		}
-		if mopts := mnt.fs.Impl().MountOptions(); mopts != "" {
+		if mopts := mnt.filesystemOptions(); mopts != "" {
 			opts += "," + mopts
 		}
 
@@ -2218,7 +2226,7 @@ func superBlockOpts(mountPath string, mnt *Mount) string {
 		opts = "ro"
 	}
 
-	if mopts := mnt.fs.Impl().MountOptions(); mopts != "" {
+	if mopts := mnt.filesystemOptions(); mopts != "" {
 		opts += "," + mopts
 	}
 

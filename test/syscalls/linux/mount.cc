@@ -3482,8 +3482,12 @@ TEST(MountTest, UserNamespaceSysfsMountOverEmptyDir) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(Exists("/sys/fs/cgroup")));
 
   const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  const std::function<void()> setup = [] {
+  const bool has_bpf = ASSERT_NO_ERRNO_AND_VALUE(Exists("/sys/fs/bpf"));
+  const std::function<void()> setup = [has_bpf] {
     TEST_CHECK_SUCCESS(mount("tmpfs", "/sys/fs/cgroup", "tmpfs", 0, nullptr));
+    if (has_bpf) {
+      TEST_CHECK_SUCCESS(mount("tmpfs", "/sys/fs/bpf", "tmpfs", 0, nullptr));
+    }
   };
   const std::function<void()> fn = [&dir] {
     TEST_CHECK_SUCCESS(mount("sysfs", dir.path().c_str(), "sysfs",

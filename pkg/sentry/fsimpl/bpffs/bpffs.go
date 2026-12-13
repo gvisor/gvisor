@@ -61,9 +61,29 @@ func (FilesystemType) Name() string {
 // Release implements vfs.FilesystemType.Release.
 func (FilesystemType) Release(ctx context.Context) {}
 
+// parseMountUint accepts decimal, octal and hexadecimal IDs, but not Go's
+// binary literals, 0o prefix or digit separators. Modes are always octal.
+func parseMountUint(s string, base int) (uint64, error) {
+	s = strings.TrimPrefix(s, "+")
+	s = strings.TrimSuffix(s, "\n")
+	if base == 0 {
+		switch {
+		case strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X"):
+			s, base = s[2:], 16
+		case strings.HasPrefix(s, "0"):
+			base = 8
+		default:
+			base = 10
+		}
+	}
+	return strconv.ParseUint(s, base, 32)
+}
+
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
 func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
-	if !opts.InternalMount && !creds.HasRootCapability(linux.CAP_SYS_ADMIN) {
+	// fsopen fixes the owner and user namespace, but the task that creates
+	// the filesystem must have CAP_SYS_ADMIN in the initial user namespace.
+	if !opts.InternalMount && !auth.CredentialsFromContext(ctx).HasCapabilityIn(linux.CAP_SYS_ADMIN, creds.UserNamespace.Root()) {
 		return nil, nil, linuxerr.EPERM
 	}
 	// bpffs mount options are uid=, gid= and mode= (octal). Unknown options
@@ -75,7 +95,7 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 	for k, v := range vfs.GenericParseMountOptions(opts.Data) {
 		switch k {
 		case "uid":
-			n, err := strconv.ParseUint(v, 10, 32)
+			n, err := parseMountUint(v, 0)
 			if err != nil {
 				return nil, nil, linuxerr.EINVAL
 			}
@@ -84,7 +104,7 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 				return nil, nil, linuxerr.EINVAL
 			}
 		case "gid":
-			n, err := strconv.ParseUint(v, 10, 32)
+			n, err := parseMountUint(v, 0)
 			if err != nil {
 				return nil, nil, linuxerr.EINVAL
 			}
@@ -93,7 +113,7 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 				return nil, nil, linuxerr.EINVAL
 			}
 		case "mode":
-			n, err := strconv.ParseUint(v, 8, 32)
+			n, err := parseMountUint(v, 8)
 			if err != nil {
 				return nil, nil, linuxerr.EINVAL
 			}
@@ -146,7 +166,12 @@ func (fs *filesystem) Release(ctx context.Context) {
 
 // MountOptions implements vfs.FilesystemImpl.MountOptions.
 func (fs *filesystem) MountOptions() string {
-	root := fs.RootDentry().Inode()
+	return fs.MountOptionsAt(fs.RootDentry().VFSDentry())
+}
+
+// MountOptionsAt reports ownership and permissions at this mount's root.
+func (fs *filesystem) MountOptionsAt(d *vfs.Dentry) string {
+	root := d.Impl().(*kernfs.Dentry).Inode()
 	var opts []string
 	if uid := root.UID(); uid != auth.RootKUID {
 		opts = append(opts, "uid="+strconv.FormatUint(uint64(uid), 10))
@@ -356,7 +381,8 @@ func (d *dir) NewLink(ctx context.Context, name string, target kernfs.Inode) (ke
 		return nil, err
 	}
 	links.IncLinks(1)
-	d.InodeAttrs.TouchCMtime(ctx)
+	now := d.InodeAttrs.TouchCMtime(ctx)
+	links.SetCtime(now)
 	return target, nil
 }
 
@@ -410,8 +436,8 @@ func (d *dir) Unlink(ctx context.Context, name string, child kernfs.Inode) error
 	if err := d.OrderedChildren.Unlink(ctx, name, child); err != nil {
 		return err
 	}
-	d.dropLinks(child)
-	d.InodeAttrs.TouchCMtime(ctx)
+	now := d.InodeAttrs.TouchCMtime(ctx)
+	d.dropLinks(child, now)
 	return nil
 }
 
@@ -420,9 +446,9 @@ func (d *dir) RmDir(ctx context.Context, name string, child kernfs.Inode) error 
 	if err := d.OrderedChildren.RmDir(ctx, name, child); err != nil {
 		return err
 	}
-	d.dropLinks(child)
 	d.InodeAttrs.DecLinks()
-	d.InodeAttrs.TouchCMtime(ctx)
+	now := d.InodeAttrs.TouchCMtime(ctx)
+	d.dropLinks(child, now)
 	return nil
 }
 
@@ -440,9 +466,6 @@ func (d *dir) RenameReplace(ctx context.Context, oldName, newName string, child,
 	if err := d.OrderedChildren.RenameReplacing(oldName, newName, child, dst, replaced); err != nil {
 		return err
 	}
-	if replaced != nil {
-		d.dropLinks(replaced)
-	}
 	if child.Mode().IsDir() {
 		switch {
 		case replaced != nil:
@@ -452,9 +475,15 @@ func (d *dir) RenameReplace(ctx context.Context, oldName, newName string, child,
 			dst.InodeAttrs.IncLinks(1)
 		}
 	}
-	d.InodeAttrs.TouchCMtime(ctx)
+	now := d.InodeAttrs.TouchCMtime(ctx)
 	if d != dst {
-		dst.InodeAttrs.TouchCMtime(ctx)
+		now = dst.InodeAttrs.TouchCMtime(ctx)
+	}
+	if moved, ok := child.(linkCounter); ok {
+		moved.SetCtime(now)
+	}
+	if replaced != nil {
+		d.dropLinks(replaced, now)
 	}
 	return nil
 }
@@ -531,14 +560,16 @@ type linkCounter interface {
 	IncLinks(uint32)
 	DecLinks()
 	Links() uint32
+	SetCtime(int64)
 	markUnlinked(*vfs.Filesystem)
 }
 
-func (d *dir) dropLinks(inode kernfs.Inode) {
+func (d *dir) dropLinks(inode kernfs.Inode, now int64) {
 	links, ok := inode.(linkCounter)
 	if !ok {
 		return
 	}
+	links.SetCtime(now)
 	links.DecLinks()
 	if inode.Mode().IsDir() {
 		links.DecLinks()

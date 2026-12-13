@@ -1112,6 +1112,23 @@ TEST_F(BpfFsTest, MountRejectsUnrepresentableOwner) {
               PosixErrorIs(EINVAL));
 }
 
+TEST_F(BpfFsTest, MountParsesOwnerRadicesAndOctalMode) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(SupportsBpfMountOwnerOptions()));
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  for (const char* option : {"uid=08", "uid=0o7", "gid=0b1", "gid=1_0"}) {
+    SCOPED_TRACE(option);
+    EXPECT_THAT(Mount("none", dir.path(), "bpf", 0, option, 0),
+                PosixErrorIs(EINVAL));
+  }
+
+  const Cleanup custom_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("none", dir.path(), "bpf", 0, "uid=+0x64,gid=0310,mode=+750", 0));
+  const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path()));
+  EXPECT_EQ(st.st_uid, 100);
+  EXPECT_EQ(st.st_gid, 200);
+  EXPECT_EQ(st.st_mode & 07777, 01750);
+}
+
 TEST(BpfMountTest, MountRequiresInitialNamespacePrivilege) {
   SKIP_IF(!IsRunningOnGvisor() &&
           !ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
@@ -1167,6 +1184,22 @@ TEST_F(BpfPinTest, PinInheritsSetgidDirectoryGroup) {
   EXPECT_NE(st.st_mode & S_ISGID, 0);
 }
 
+TEST_F(BpfFsTest, ChangingParentRequiresWriteOnMovedDirectory) {
+  const std::string parent = JoinPath(mountpoint_.path(), "parent");
+  const std::string child = JoinPath(mountpoint_.path(), "child");
+  const std::string renamed = JoinPath(mountpoint_.path(), "renamed");
+  const std::string moved = JoinPath(parent, "moved");
+  ASSERT_THAT(mkdir(parent.c_str(), 0700), SyscallSucceeds());
+  ASSERT_THAT(mkdir(child.c_str(), 0500), SyscallSucceeds());
+
+  const AutoCapability no_dac_override(CAP_DAC_OVERRIDE, false);
+  ASSERT_THAT(rename(child.c_str(), renamed.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rename(renamed.c_str(), moved.c_str()),
+              SyscallFailsWithErrno(EACCES));
+  ASSERT_THAT(chmod(renamed.c_str(), 0700), SyscallSucceeds());
+  EXPECT_THAT(rename(renamed.c_str(), moved.c_str()), SyscallSucceeds());
+}
+
 TEST_F(BpfPinTest, DirectoryMoveTransfersParentLink) {
   const std::string from = JoinPath(mountpoint_.path(), "from");
   const std::string to = JoinPath(mountpoint_.path(), "to");
@@ -1191,6 +1224,35 @@ TEST_F(BpfPinTest, DirectoryMoveTransfersParentLink) {
   ASSERT_THAT(rmdir(moved.c_str()), SyscallSucceeds());
   ASSERT_THAT(stat(to.c_str(), &to_after), SyscallSucceeds());
   EXPECT_EQ(to_after.st_nlink, to_before.st_nlink);
+}
+
+TEST_F(BpfPinTest, LinkChangesUpdateInodeCtimeWithoutChangingMtime) {
+  const std::string pin = JoinPath(mountpoint_.path(), "pin");
+  const std::string other = JoinPath(mountpoint_.path(), "other");
+  ASSERT_THAT(PinProgram(program_.get(), pin), SyscallSucceedsWithValue(0));
+  const struct timespec times[] = {{1, 0}, {100, 0}};
+  ASSERT_THAT(utimensat(AT_FDCWD, pin.c_str(), times, 0), SyscallSucceeds());
+  const FileDescriptor held = ASSERT_NO_ERRNO_AND_VALUE(Open(pin, O_PATH));
+
+  const auto check_ctime = [this](int fd) {
+    const struct stat parent =
+        ASSERT_NO_ERRNO_AND_VALUE(Stat(mountpoint_.path()));
+    const struct stat inode = ASSERT_NO_ERRNO_AND_VALUE(Fstat(fd));
+    EXPECT_GE(std::pair(inode.st_ctim.tv_sec, inode.st_ctim.tv_nsec),
+              std::pair(parent.st_mtim.tv_sec, parent.st_mtim.tv_nsec));
+  };
+
+  ASSERT_THAT(link(pin.c_str(), other.c_str()), SyscallSucceeds());
+  check_ctime(held.get());
+  ASSERT_THAT(unlink(other.c_str()), SyscallSucceeds());
+  check_ctime(held.get());
+  ASSERT_THAT(PinProgram(program_.get(), other), SyscallSucceedsWithValue(0));
+  const FileDescriptor replaced =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(other, O_PATH));
+  ASSERT_THAT(rename(pin.c_str(), other.c_str()), SyscallSucceeds());
+  check_ctime(held.get());
+  check_ctime(replaced.get());
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Fstat(held.get())).st_mtime, 100);
 }
 
 TEST_F(BpfPinTest, RenamePinOverPinKeepsPreviouslyRetrievedProgram) {
@@ -1837,6 +1899,29 @@ TEST_F(BpfFsTest, MountInfoReflectsCurrentRootMode) {
       EXPECT_FALSE(opts.contains("mode"));
     }
   }
+}
+
+TEST_F(BpfFsTest, BindMountReportsSubdirectoryOptions) {
+  const std::string sub = JoinPath(mountpoint_.path(), "sub");
+  ASSERT_THAT(mkdir(sub.c_str(), 0700), SyscallSucceeds());
+  const TempPath alias = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const Cleanup bind = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(sub, alias.path(), "", MS_BIND, "", 0));
+
+  ASSERT_THAT(chmod(sub.c_str(), 0755), SyscallSucceeds());
+  const auto info = ASSERT_NO_ERRNO_AND_VALUE(ProcSelfMountInfoEntries());
+  const auto mounts = ASSERT_NO_ERRNO_AND_VALUE(ProcSelfMountsEntries());
+  const auto is_alias = [&alias](const auto& entry) {
+    return entry.mount_point == alias.path();
+  };
+  const auto i = std::find_if(info.begin(), info.end(), is_alias);
+  const auto m = std::find_if(mounts.begin(), mounts.end(), is_alias);
+  ASSERT_NE(i, info.end());
+  ASSERT_NE(m, mounts.end());
+  EXPECT_THAT(ParseMountOptions(i->super_opts),
+              ::testing::Contains(::testing::Pair("mode", "755")));
+  EXPECT_THAT(ParseMountOptions(m->mount_opts),
+              ::testing::Contains(::testing::Pair("mode", "755")));
 }
 
 TEST_F(BpfFsTest, InheritedFsopenRequiresCreatorPrivilege) {

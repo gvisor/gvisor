@@ -1135,9 +1135,15 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 			return linuxerr.ENOTDIR
 		case !src.isDir() && dst.isDir():
 			return linuxerr.EISDIR
-		case dst.isDir() && dst.inode.HasChildren():
-			return linuxerr.ENOTEMPTY
 		}
+	}
+	if srcDir != dstDir && src.isDir() {
+		if err := src.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite); err != nil {
+			return err
+		}
+	}
+	if dst != nil && canReplace && dst.isDir() && dst.inode.HasChildren() {
+		return linuxerr.ENOTEMPTY
 	}
 
 	if srcDir == dstDir && oldName == newName {

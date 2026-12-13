@@ -394,13 +394,21 @@ func TestMountOptionsAndRestrictions(t *testing.T) {
 		t.Fatalf("NewChildUserNamespace: %v", err)
 	}
 	defer childNS.Destroy(ctx)
-	if fs, d, err := vfsObj.NewFilesystem(ctx, creds.ForkIntoUserNamespace(childNS), "", bpffs.Name, &vfs.MountOptions{}); err != linuxerr.EPERM {
+	childCreds := creds.ForkIntoUserNamespace(childNS)
+	childCtx := auth.ContextWithCredentials(ctx, childCreds)
+	if fs, d, err := vfsObj.NewFilesystem(childCtx, childCreds, "", bpffs.Name, &vfs.MountOptions{}); err != linuxerr.EPERM {
 		if err == nil {
 			d.DecRef(ctx)
 			fs.DecRef(ctx)
 		}
 		t.Fatalf("non-root userns mount = %v, want EPERM", err)
 	}
+	fs, d, err := vfsObj.NewFilesystem(ctx, childCreds, "", bpffs.Name, &vfs.MountOptions{})
+	if err != nil {
+		t.Fatalf("privileged creation of child userns filesystem: %v", err)
+	}
+	d.DecRef(ctx)
+	fs.DecRef(ctx)
 
 	for _, bad := range []string{"uid=bad", "uid=4294967295", "gid=bad", "gid=4294967295", "mode=0788"} {
 		if fs, d, err := vfsObj.NewFilesystem(ctx, creds, "", bpffs.Name, &vfs.MountOptions{

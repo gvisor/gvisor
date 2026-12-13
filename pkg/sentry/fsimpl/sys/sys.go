@@ -128,11 +128,9 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	// cgroupfs, but the kernel creates the mountpoint. For the sentry, the
 	// launcher mounts cgroupfs.
 	if k.CgroupRegistry() != nil {
-		fsDirChildren["cgroup"] = fs.newCgroupDir(ctx, creds, defaultSysDirMode, nil)
+		fsDirChildren["cgroup"] = fs.newMountPointDir(ctx, creds, linux.TMPFS_MAGIC)
 	}
-	// /sys/fs/bpf is the conventional mountpoint for bpffs; it is an
-	// ordinary empty directory until userspace mounts bpffs on it.
-	fsDirChildren["bpf"] = fs.newDir(ctx, creds, defaultSysDirMode, nil)
+	fsDirChildren["bpf"] = fs.newMountPointDir(ctx, creds, linux.SYSFS_MAGIC)
 
 	classSub := map[string]kernfs.Inode{ // /sys/class
 		"power_supply": fs.newDir(ctx, creds, defaultSysDirMode, nil),
@@ -451,12 +449,11 @@ func (fs *filesystem) newDir(ctx context.Context, creds *auth.Credentials, mode 
 	return d
 }
 
-func (fs *filesystem) newCgroupDir(ctx context.Context, creds *auth.Credentials, mode linux.FileMode, contents map[string]kernfs.Inode) kernfs.Inode {
-	d := &cgroupDir{}
-	d.InodeAttrs.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0755)
+func (fs *filesystem) newMountPointDir(ctx context.Context, creds *auth.Credentials, magic uint64) kernfs.Inode {
+	d := &mountPointDir{magic: magic}
+	d.InodeAttrs.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|defaultSysDirMode)
 	d.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})
 	d.InitRefs()
-	d.IncLinks(d.OrderedChildren.Populate(contents))
 	return d
 }
 
@@ -660,20 +657,21 @@ func (d *lazyDir) HasChildren() bool {
 	return !d.populated.Load() || d.dir.HasChildren()
 }
 
-// cgroupDir implements kernfs.Inode.
+// mountPointDir is a permanently empty directory reserved for a mount.
 //
 // +stateify savable
-type cgroupDir struct {
+type mountPointDir struct {
 	dir
+	magic uint64
 }
 
 // StatFS implements kernfs.Inode.StatFS.
-func (d *cgroupDir) StatFS(ctx context.Context, fs *vfs.Filesystem) (linux.Statfs, error) {
-	return vfs.GenericStatFS(linux.TMPFS_MAGIC), nil
+func (d *mountPointDir) StatFS(context.Context, *vfs.Filesystem) (linux.Statfs, error) {
+	return vfs.GenericStatFS(d.magic), nil
 }
 
 // IsEmptyDir implements kernfs.emptyDirInode.IsEmptyDir.
-func (*cgroupDir) IsEmptyDir() bool {
+func (*mountPointDir) IsEmptyDir() bool {
 	return true
 }
 

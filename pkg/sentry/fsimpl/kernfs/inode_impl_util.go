@@ -265,13 +265,19 @@ func (a *InodeAttrs) TouchAtime(ctx context.Context, mnt *vfs.Mount) {
 	mnt.EndWrite()
 }
 
-// TouchCMtime updates a.{c/m}time to the current time. The caller should
-// synchronize calls to this so that ctime and mtime are updated to the same
-// value.
-func (a *InodeAttrs) TouchCMtime(ctx context.Context) {
+// SetCtime sets the inode change time in nanoseconds since the Unix epoch.
+func (a *InodeAttrs) SetCtime(ns int64) {
+	a.ctime.Store(ns)
+}
+
+// TouchCMtime sets ctime and mtime to the current time and returns it in
+// nanoseconds since the Unix epoch. Callers must synchronize updates to
+// keep both timestamps equal.
+func (a *InodeAttrs) TouchCMtime(ctx context.Context) int64 {
 	now := ktime.NowFromContext(ctx).Nanoseconds()
 	a.mtime.Store(now)
-	a.ctime.Store(now)
+	a.SetCtime(now)
+	return now
 }
 
 // Stat partially implements Inode.Stat. Note that this function doesn't provide
