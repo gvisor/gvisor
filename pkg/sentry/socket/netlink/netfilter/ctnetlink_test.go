@@ -187,16 +187,39 @@ func TestConntrackPointDeleteUsesEitherTupleHash(t *testing.T) {
 	}
 }
 
-func TestConntrackPointDeleteEchoReplyAsOriginal(t *testing.T) {
+func TestConntrackZeroIDEchoLookup(t *testing.T) {
 	st := stack.New(stack.Options{})
 	t.Cleanup(st.Destroy)
 	ct := st.IPTables().EnableConnTrack()
+	entry := addEchoFlow(t, ct, 0)
+	hdr := linux.NetlinkMessageHeader{Type: linux.NFNL_SUBSYS_CTNETLINK<<8 | ipctnlMsgCtGetCtrZero}
+	for _, tc := range []struct {
+		key   stack.ConntrackTuple
+		reply bool
+		want  *syserr.Error
+	}{
+		{entry.Original, false, nil},
+		{entry.Original, true, syserr.ErrNoFileOrDir},
+		{entry.Reply, false, syserr.ErrNoFileOrDir},
+		{entry.Reply, true, nil},
+	} {
+		var attrs conntrackAttrs
+		attrs.tuples[ctaTupleOrig] = nlmsg.AttrsView(tupleAttrs(tc.key, tc.reply))
+		got, err := attrs.lookup(ct, linux.AF_INET, hdr)
+		if err != tc.want || (err == nil && got.ID != entry.ID) {
+			t.Errorf("lookup %v, echo reply = %t: got ID %d, error %v, want error %v", tc.key, tc.reply, got.ID, err, tc.want)
+		}
+	}
+}
+
+func addEchoFlow(t *testing.T, ct *stack.ConnTrack, ident uint16) stack.ConntrackEntry {
+	t.Helper()
 	key := stack.ConntrackTuple{
 		NetProto:   header.IPv4ProtocolNumber,
 		TransProto: header.ICMPv4ProtocolNumber,
 		Src:        netip.MustParseAddr("192.0.2.1"),
 		Dst:        netip.MustParseAddr("192.0.2.2"),
-		SrcPort:    1234,
+		SrcPort:    ident,
 	}
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: header.IPv4MinimumSize + header.ICMPv4MinimumSize})
 	defer pkt.DecRef()
@@ -218,12 +241,20 @@ func TestConntrackPointDeleteEchoReplyAsOriginal(t *testing.T) {
 	if !ok {
 		t.Fatal("missing ICMP connection")
 	}
+	return entry
+}
+
+func TestConntrackPointDeleteEchoReplyAsOriginal(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	entry := addEchoFlow(t, ct, 1234)
 	msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
 	msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(entry.Reply, true))
 	if err := processConntrack(context.Background(), nil, st, msg, nil); err != nil {
 		t.Fatalf("delete by echo reply: %v", err)
 	}
-	if _, ok := ct.Lookup(key); ok {
+	if _, ok := ct.Lookup(entry.Original); ok {
 		t.Error("delete by echo reply left the connection in the table")
 	}
 }

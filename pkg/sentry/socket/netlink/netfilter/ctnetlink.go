@@ -232,7 +232,9 @@ func (a *conntrackAttrs) lookup(table *stack.ConnTrack, family uint8, hdr linux.
 	}
 	if key.hasProto && !key.noMatch && a.zone == 0 {
 		if e, ok := table.Lookup(key.tuple); ok {
-			if zoneDirection == 0 || (zoneDirection == ctaTupleOrig && key.tuple == e.Reply) || (zoneDirection == ctaTupleReply && key.tuple == e.Original) {
+			if (zoneDirection == 0 && key.echoDirection == 0) ||
+				(zoneDirection != ctaTupleOrig && key.echoDirection != ctaTupleReply && key.tuple == e.Original) ||
+				(zoneDirection != ctaTupleReply && key.echoDirection != ctaTupleOrig && key.tuple == e.Reply) {
 				return e, nil
 			}
 		}
@@ -267,6 +269,7 @@ type conntrackTupleSelector struct {
 
 type conntrackTupleFilter struct {
 	tuple                  stack.ConntrackTuple
+	echoDirection          uint8
 	noMatch                bool
 	hasProto               bool
 	hasSrcPort, hasDstPort bool
@@ -424,9 +427,15 @@ func (t *conntrackTupleFilter) parseL4(v nlmsg.AttrsView, sel conntrackTupleSele
 	reply := sel.direction == ctaTupleReply
 	id, typ, code, expected := echoFields(t.tuple.TransProto, reply)
 	if id != 0 {
-		if sel.direction == 0 && data[typ][0] != expected {
-			reply = true
-			_, _, _, expected = echoFields(t.tuple.TransProto, reply)
+		if sel.direction == 0 {
+			// A zero identifier occupies neither port, so the point key
+			// must retain the direction implied by the echo type.
+			t.echoDirection = ctaTupleOrig
+			if data[typ][0] != expected {
+				reply = true
+				t.echoDirection = ctaTupleReply
+				_, _, _, expected = echoFields(t.tuple.TransProto, reply)
+			}
 		}
 		if p := data[id]; p != nil {
 			if reply {
