@@ -129,6 +129,16 @@ func TestConntrackSnapshotCountersAndDelete(t *testing.T) {
 }
 
 func TestPacketConntrackAttachmentOutlivesTableEntry(t *testing.T) {
+	t.Run("NoOptions", func(t *testing.T) {
+		testPacketConntrackAttachment(t, nil)
+	})
+	t.Run("FourNOPs", func(t *testing.T) {
+		nop := &header.IPv4SerializableNOPOption{}
+		testPacketConntrackAttachment(t, header.IPv4OptionsSerializer{nop, nop, nop, nop})
+	})
+}
+
+func testPacketConntrackAttachment(t *testing.T, options header.IPv4OptionsSerializer) {
 	clock := faketime.NewManualClock()
 	it := DefaultTables(clock, rand.New(rand.NewSource(0)))
 	it.ForceReplaceTable(FilterID, it.GetTable(FilterID, false), false)
@@ -139,9 +149,10 @@ func TestPacketConntrackAttachmentOutlivesTableEntry(t *testing.T) {
 	srcPort := uint16(5000)
 	dstPort := uint16(5001)
 
+	ipHeaderLen := header.IPv4MinimumSize + int(options.Length())
 	udp := func(src, dst netip.Addr, sport, dport uint16) *PacketBuffer {
 		pkt := NewPacketBuffer(PacketBufferOptions{
-			ReserveHeaderBytes: int(header.IPv4MinimumSize + header.UDPMinimumSize),
+			ReserveHeaderBytes: ipHeaderLen + header.UDPMinimumSize,
 		})
 		pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
 		pkt.TransportProtocolNumber = header.UDPProtocolNumber
@@ -153,12 +164,13 @@ func TestPacketConntrackAttachmentOutlivesTableEntry(t *testing.T) {
 			Length:  header.UDPMinimumSize,
 		})
 
-		ipHdr := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
+		ipHdr := header.IPv4(pkt.NetworkHeader().Push(ipHeaderLen))
 		ipHdr.Encode(&header.IPv4Fields{
-			TotalLength: header.IPv4MinimumSize + header.UDPMinimumSize,
+			TotalLength: uint16(pkt.Size()),
 			Protocol:    uint8(header.UDPProtocolNumber),
 			SrcAddr:     src,
 			DstAddr:     dst,
+			Options:     options,
 		})
 
 		return pkt
