@@ -94,45 +94,6 @@ std::optional<uint64_t> OriginalPacketCount(const nlmsghdr* hdr) {
   return std::nullopt;
 }
 
-void AddOutputRule(const FileDescriptor& fd, const char* table,
-                   const char* chain, const std::vector<char>& expressions,
-                   uint32_t seq) {
-  auto rule = NlBatchReq()
-                  .SeqStart(seq)
-                  .Req(NlReq("newrule req ack create inet")
-                           .Seq(seq + 1)
-                           .StrAttr(NFTA_RULE_TABLE, table)
-                           .StrAttr(NFTA_RULE_CHAIN, chain)
-                           .RawAttr(NFTA_RULE_EXPRESSIONS, expressions.data(),
-                                    expressions.size())
-                           .Build())
-                  .SeqEnd(seq + 2)
-                  .Build();
-  ASSERT_NO_ERRNO(NetlinkNetfilterBatchRequestAckOrError(
-      fd, seq, seq + 2, rule.data(), rule.size()));
-}
-
-void EnableOutputTracking(const FileDescriptor& fd, const char* table,
-                          uint32_t seq) {
-  constexpr char kChain[] = "track_output";
-  ASSERT_NO_FATAL_FAILURE(AddDefaultBaseChain({.fd = fd,
-                                               .table_name = table,
-                                               .chain_name = kChain,
-                                               .seq = seq,
-                                               .chain_type = "filter",
-                                               .hook_num = NF_INET_LOCAL_OUT}));
-  const auto state = NlNestedAttr()
-                         .U32Attr(NFTA_CT_DREG, NFT_REG_1)
-                         .U32Attr(NFTA_CT_KEY, NFT_CT_STATE)
-                         .Build();
-  const auto expr = NlNestedAttr()
-                        .StrAttr(NFTA_EXPR_NAME, "ct")
-                        .RawAttr(NFTA_EXPR_DATA, state.data(), state.size())
-                        .Build();
-  ASSERT_NO_FATAL_FAILURE(
-      AddOutputRule(fd, table, kChain, NlListAttr().Add(expr).Build(), seq + 3));
-}
-
 TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetfilterBoundSocket());

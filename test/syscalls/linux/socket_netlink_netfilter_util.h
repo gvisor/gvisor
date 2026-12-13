@@ -168,6 +168,16 @@ void AddDefaultBaseChain(const AddDefaultBaseChainOptions& options);
 // Helper function to add a default regular chain.
 void AddDefaultRegularChain(const AddDefaultRegularChainOptions& options);
 
+// Helper function to add a rule to an OUTPUT chain.
+void AddOutputRule(const FileDescriptor& fd, const char* table,
+                   const char* chain, const std::vector<char>& expressions,
+                   uint32_t seq);
+
+// Helper function to enable output tracking. It installs a ct state
+// expression in a filter OUTPUT chain.
+void EnableOutputTracking(const FileDescriptor& fd, const char* table,
+                          uint32_t seq);
+
 // Helper function to get chain handle.
 PosixErrorOr<uint64_t> GetChainHandle(const FileDescriptor& fd,
                                       absl::string_view table_name,

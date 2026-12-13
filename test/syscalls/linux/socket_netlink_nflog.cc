@@ -609,13 +609,7 @@ TEST_F(NfLogTest, ConntrackAssociatesActualTupleWithoutClearingCounters) {
     const auto nft = NewCollector();
     ASSERT_NO_FATAL_FAILURE(
         AddDefaultTable({.fd = nft, .table_name = "nflog_ct", .seq = 1}));
-    ASSERT_NO_FATAL_FAILURE(
-        AddDefaultBaseChain({.fd = nft,
-                             .table_name = "nflog_ct",
-                             .seq = 4,
-                             .chain_type = "nat",
-                             .hook_num = NF_INET_POST_ROUTING,
-                             .hook_priority = 100}));
+    ASSERT_NO_FATAL_FAILURE(EnableOutputTracking(nft, "nflog_ct", 4));
     auto acct = Open("/proc/sys/net/netfilter/nf_conntrack_acct", O_WRONLY);
     if (acct.ok()) {
       ASSERT_THAT(write(acct.ValueOrDie().get(), "1", 1),
@@ -722,6 +716,11 @@ TEST_F(NfLogTest, ConntrackAssociatesActualTupleWithoutClearingCounters) {
     EXPECT_EQ(ip[9], IPPROTO_ICMP);
     EXPECT_EQ(ip[20], ICMP_DEST_UNREACH);
     EXPECT_EQ(ip[21], ICMP_PORT_UNREACH);
+    if (group == kRawGroup) {
+      EXPECT_EQ(Attribute(records[0], NFULA_CT), nullptr);
+      EXPECT_EQ(Attribute(records[0], NFULA_CT_INFO), nullptr);
+      continue;
+    }
     ExpectU32(records[0], NFULA_CT_INFO, IP_CT_RELATED_REPLY);
     const auto* id = Nested(Attribute(records[0], NFULA_CT), CTA_ID);
     ASSERT_NE(id, nullptr);
