@@ -919,7 +919,10 @@ func TestForwardingHook(t *testing.T) {
 					if got := ip1Stats.ValidPacketsReceived.Value(); got != 1 {
 						t.Errorf("got ip1Stats.ValidPacketsReceived.Value() = %d, want = 1", got)
 					}
-					if got, want := ip1Stats.IPTablesForwardDropped.Value(), boolToInt(!subTest.expectForward); got != want {
+					if got, want := ip1Stats.PacketsDelivered.Value(), boolToInt(test.local); got != want {
+						t.Errorf("got ip1Stats.PacketsDelivered.Value() = %d, want = %d", got, want)
+					}
+					if got, want := ip1Stats.IPTablesForwardDropped.Value(), boolToInt(!test.local && !subTest.expectForward); got != want {
 						t.Errorf("got ip1Stats.IPTablesForwardDropped.Value() = %d, want = %d", got, want)
 					}
 					if got := ip1Stats.PacketsSent.Value(); got != 0 {
@@ -939,8 +942,8 @@ func TestForwardingHook(t *testing.T) {
 					if got := ip2Stats.PacketsReceived.Value(); got != 0 {
 						t.Errorf("got ip2Stats.PacketsReceived.Value() = %d, want = 0", got)
 					}
-					if got, want := ip2Stats.ValidPacketsReceived.Value(), boolToInt(subTest.expectForward && test.local); got != want {
-						t.Errorf("got ip2Stats.ValidPacketsReceived.Value() = %d, want = %d", got, want)
+					if got := ip2Stats.ValidPacketsReceived.Value(); got != 0 {
+						t.Errorf("got ip2Stats.ValidPacketsReceived.Value() = %d, want = 0", got)
 					}
 					if got, want := ip2Stats.PacketsSent.Value(), boolToInt(expectTransmitPacket); got != want {
 						t.Errorf("got ip2Stats.PacketsSent.Value() = %d, want = %d", got, want)
@@ -1014,7 +1017,6 @@ func TestFilteringEchoPacketsWithLocalForwarding(t *testing.T) {
 		_ droppedEcho = iota
 		noneDropped
 		echoRequestDroppedAtInput
-		echoRequestDroppedAtForward
 		echoReplyDropped
 	)
 
@@ -1040,7 +1042,7 @@ func TestFilteringEchoPacketsWithLocalForwarding(t *testing.T) {
 			expectResult: echoRequestDroppedAtInput,
 		},
 		{
-			name:         "Input Drop with input NIC filtering on delivered NIC",
+			name:         "Input Drop with input NIC filtering on address-owning NIC",
 			setupFilter:  setupDropFilter(stack.Input, stack.IPHeaderFilter{InputInterface: nic2Name}),
 			expectResult: noneDropped,
 		},
@@ -1054,7 +1056,7 @@ func TestFilteringEchoPacketsWithLocalForwarding(t *testing.T) {
 		{
 			name:         "Forward Drop",
 			setupFilter:  setupDropFilter(stack.Forward, stack.IPHeaderFilter{}),
-			expectResult: echoRequestDroppedAtForward,
+			expectResult: noneDropped,
 		},
 
 		{
@@ -1135,33 +1137,20 @@ func TestFilteringEchoPacketsWithLocalForwarding(t *testing.T) {
 						t.Errorf("got ip1Stats.ValidPacketsReceived.Value() = %d, want = 1", got)
 					}
 
-					expectedIP1StatIPTablesForawrdDropped := uint64(0)
-					expectedIP1StatIPTablesOutputDropped := uint64(0)
-					expectedIP1StatPacketsSent := uint64(0)
-					expectedIP2StatValidPacketsReceived := uint64(1)
-					expectedIP2StatIPTablesInputDropped := uint64(0)
-					switch subTest.expectResult {
-					case noneDropped:
-						expectedIP1StatPacketsSent = 1
-					case echoRequestDroppedAtInput:
-						expectedIP2StatIPTablesInputDropped = 1
-					case echoRequestDroppedAtForward:
-						expectedIP1StatIPTablesForawrdDropped = 1
-						expectedIP2StatValidPacketsReceived = 0
-					case echoReplyDropped:
-						expectedIP1StatIPTablesOutputDropped = 1
-					default:
-						t.Fatalf("unhandled expectResult = %d", subTest.expectResult)
+					if got := ip1Stats.IPTablesForwardDropped.Value(); got != 0 {
+						t.Errorf("got ip1Stats.IPTablesForwardDropped.Value() = %d, want = 0", got)
 					}
-
-					if got := ip1Stats.IPTablesForwardDropped.Value(); got != expectedIP1StatIPTablesForawrdDropped {
-						t.Errorf("got ip1Stats.IPTablesForwardDropped.Value() = %d, want = %d", got, expectedIP1StatIPTablesForawrdDropped)
+					if got, want := ip1Stats.IPTablesInputDropped.Value(), boolToInt(subTest.expectResult == echoRequestDroppedAtInput); got != want {
+						t.Errorf("got ip1Stats.IPTablesInputDropped.Value() = %d, want = %d", got, want)
 					}
-					if got := ip1Stats.IPTablesOutputDropped.Value(); got != expectedIP1StatIPTablesOutputDropped {
-						t.Errorf("got ip1Stats.IPTablesOutputDropped.Value() = %d, want = %d", got, expectedIP1StatIPTablesOutputDropped)
+					if got, want := ip1Stats.PacketsDelivered.Value(), boolToInt(subTest.expectResult != echoRequestDroppedAtInput); got != want {
+						t.Errorf("got ip1Stats.PacketsDelivered.Value() = %d, want = %d", got, want)
 					}
-					if got := ip1Stats.PacketsSent.Value(); got != expectedIP1StatPacketsSent {
-						t.Errorf("got ip1Stats.PacketsSent.Value() = %d, want = %d", got, expectedIP1StatPacketsSent)
+					if got, want := ip1Stats.IPTablesOutputDropped.Value(), boolToInt(subTest.expectResult == echoReplyDropped); got != want {
+						t.Errorf("got ip1Stats.IPTablesOutputDropped.Value() = %d, want = %d", got, want)
+					}
+					if got, want := ip1Stats.PacketsSent.Value(), boolToInt(subTest.expectResult == noneDropped); got != want {
+						t.Errorf("got ip1Stats.PacketsSent.Value() = %d, want = %d", got, want)
 					}
 
 					ep2, err := s.GetNetworkEndpoint(nicID2, test.netProto)
@@ -1177,11 +1166,11 @@ func TestFilteringEchoPacketsWithLocalForwarding(t *testing.T) {
 					if got := ip2Stats.PacketsReceived.Value(); got != 0 {
 						t.Errorf("got ip2Stats.PacketsReceived.Value() = %d, want = 0", got)
 					}
-					if got := ip2Stats.ValidPacketsReceived.Value(); got != expectedIP2StatValidPacketsReceived {
-						t.Errorf("got ip2Stats.ValidPacketsReceived.Value() = %d, want = %d", got, expectedIP2StatValidPacketsReceived)
+					if got := ip2Stats.ValidPacketsReceived.Value(); got != 0 {
+						t.Errorf("got ip2Stats.ValidPacketsReceived.Value() = %d, want = 0", got)
 					}
-					if got := ip2Stats.IPTablesInputDropped.Value(); got != expectedIP2StatIPTablesInputDropped {
-						t.Errorf("got ip2Stats.IPTablesInputDropped.Value() = %d, want = %d", got, expectedIP2StatIPTablesInputDropped)
+					if got := ip2Stats.IPTablesInputDropped.Value(); got != 0 {
+						t.Errorf("got ip2Stats.IPTablesInputDropped.Value() = %d, want = 0", got)
 					}
 					if got := ip2Stats.PacketsSent.Value(); got != 0 {
 						t.Errorf("got ip2Stats.PacketsSent.Value() = %d, want = 0", got)
