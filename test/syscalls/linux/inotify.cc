@@ -2278,20 +2278,29 @@ TEST(Inotify, ExcludeRetiredIPCSysctl) {
   const FileDescriptor filtered =
       ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK));
   constexpr char kPath[] = "/proc/sys/kernel/shmall";
+  bool shared_shmall = false;
   FileDescriptor fd;
   int file_wd = -1;
-  int dir_wd = -1;
   ScopedThread([&] {
+    const FileDescriptor parent =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(kPath, O_PATH));
     ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    if (!IsRunningOnGvisor()) {
+      const auto parent_stat = ASSERT_NO_ERRNO_AND_VALUE(Fstat(parent.get()));
+      const auto child_stat = ASSERT_NO_ERRNO_AND_VALUE(Stat(kPath));
+      if (parent_stat.st_ino == child_stat.st_ino) {
+        shared_shmall = true;
+        return;
+      }
+    }
     fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kPath, O_RDONLY));
     file_wd = ASSERT_NO_ERRNO_AND_VALUE(
         InotifyAddWatch(all.get(), kPath, IN_CLOSE_NOWRITE));
     constexpr uint32_t kMask = IN_CLOSE_NOWRITE | IN_EXCL_UNLINK;
     ASSERT_NO_ERRNO(InotifyAddWatch(filtered.get(), kPath, kMask));
-    dir_wd = ASSERT_NO_ERRNO_AND_VALUE(
-        InotifyAddWatch(filtered.get(), "/proc/sys/kernel", kMask));
   }).Join();
   ASSERT_FALSE(HasFatalFailure());
+  SKIP_IF(shared_shmall);
 
   const std::string link = absl::StrCat("/proc/self/fd/", fd.get());
   const absl::Time deadline = absl::Now() + absl::Seconds(10);
@@ -2304,11 +2313,7 @@ TEST(Inotify, ExcludeRetiredIPCSysctl) {
   fd.reset();
   EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(DrainEvents(all.get())),
               Are({Event(IN_CLOSE_NOWRITE, file_wd)}));
-  const auto events = ASSERT_NO_ERRNO_AND_VALUE(DrainEvents(filtered.get()));
-  for (const auto& event : events) {
-    EXPECT_EQ(event.wd, dir_wd);
-    EXPECT_NE(event.name, "shmall");
-  }
+  EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(DrainEvents(filtered.get())), Are({}));
 }
 
 // Watches created with IN_EXCL_UNLINK will stop emitting events on fds for

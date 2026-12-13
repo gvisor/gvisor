@@ -323,12 +323,25 @@ TEST(ShmTest, LimitVectoredIO) {
 
 TEST(ShmTest, RetiredLimitVectoredIO) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  constexpr char kPath[] = "/proc/sys/kernel/shmall";
+  bool shared_shmall = false;
   FileDescriptor fd;
   ScopedThread([&] {
+    const FileDescriptor parent =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(kPath, O_PATH));
     ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
-    fd = ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/sys/kernel/shmall", O_RDWR));
+    if (!IsRunningOnGvisor()) {
+      const auto parent_stat = ASSERT_NO_ERRNO_AND_VALUE(Fstat(parent.get()));
+      const auto child_stat = ASSERT_NO_ERRNO_AND_VALUE(Stat(kPath));
+      if (parent_stat.st_ino == child_stat.st_ino) {
+        shared_shmall = true;
+        return;
+      }
+    }
+    fd = ASSERT_NO_ERRNO_AND_VALUE(Open(kPath, O_RDWR));
   }).Join();
   ASSERT_FALSE(HasFatalFailure());
+  SKIP_IF(shared_shmall);
 
   char byte = '1';
   const absl::Time deadline = absl::Now() + absl::Seconds(10);
