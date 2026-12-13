@@ -252,15 +252,15 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 
 // SignalRestore implements Context.SignalRestore. (Compare to Linux's
 // arch/x86/kernel/signal.c:sys_rt_sigreturn().)
-func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet) (linux.SignalSet, linux.SignalStack, error) {
+func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet, restoreMask func(linux.SignalSet)) (linux.SignalStack, error) {
 	// Copy out the stack frame.
 	var uc UContext64
 	if _, err := uc.CopyIn(st, StackBottomMagic); err != nil {
-		return 0, linux.SignalStack{}, err
+		return linux.SignalStack{}, err
 	}
 	var info linux.SignalInfo
 	if _, err := info.CopyIn(st, StackBottomMagic); err != nil {
-		return 0, linux.SignalStack{}, err
+		return linux.SignalStack{}, err
 	}
 
 	// Restore registers.
@@ -295,13 +295,13 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 		st.Bottom = hostarch.Addr(uc.MContext.Fpstate + fpu.FP_SW_FRAME_OFFSET)
 		if _, err := fpsw.CopyIn(st, StackBottomMagic); err != nil {
 			c.fpState.Reset()
-			return 0, linux.SignalStack{}, err
+			return linux.SignalStack{}, err
 		}
 		if fpsw.Magic1 != fpu.FP_XSTATE_MAGIC1 ||
 			fpsw.XstateSize < fpu.FXSAVE_AREA_SIZE ||
 			fpsw.XstateSize > fpsw.ExtendedSize {
 			c.fpState.Reset()
-			return 0, linux.SignalStack{}, linuxerr.EFAULT
+			return linux.SignalStack{}, linuxerr.EFAULT
 		}
 
 		fpState := c.fpState.Slice()
@@ -314,14 +314,15 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 
 		if _, err := st.IO.CopyIn(context.Background(), hostarch.Addr(uc.MContext.Fpstate), fpState, usermem.IOOpts{}); err != nil {
 			c.fpState.Reset()
-			return 0, linux.SignalStack{}, err
+			return linux.SignalStack{}, err
 		}
 		if err := c.fpState.SanitizeUser(featureSet); err != nil {
 			log.Warningf("fpu.State.SanitizeUser returned error: %v", err)
 			c.fpState.Reset()
-			return 0, linux.SignalStack{}, linuxerr.EFAULT
+			return linux.SignalStack{}, linuxerr.EFAULT
 		}
 	}
 
-	return uc.Sigset, uc.Stack, nil
+	restoreMask(uc.Sigset)
+	return uc.Stack, nil
 }

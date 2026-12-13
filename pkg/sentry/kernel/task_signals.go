@@ -366,7 +366,9 @@ var ctrlResume = &SyscallControl{ignoreReturn: true}
 // rt is true).
 func (t *Task) SignalReturn(rt bool) (*SyscallControl, error) {
 	st := t.Stack()
-	sigset, alt, err := t.Arch().SignalRestore(st, rt, t.k.featureSet)
+	alt, err := t.Arch().SignalRestore(st, rt, t.k.featureSet, func(mask linux.SignalSet) {
+		t.SetSignalMask(mask &^ UnblockableSignals)
+	})
 	if err != nil {
 		// sigreturn syscalls never return errors.
 		t.Debugf("failed to restore from a signal frame: %v", err)
@@ -393,9 +395,6 @@ func (t *Task) SignalReturn(rt bool) (*SyscallControl, error) {
 	// generated, but SignalRestore has already deserialized the entire
 	// frame successfully.
 	t.SetSignalStack(alt)
-
-	// Restore our signal mask. SIGKILL and SIGSTOP should not be blocked.
-	t.SetSignalMask(sigset &^ UnblockableSignals)
 	t.p.FullStateChanged()
 
 	return ctrlResume, nil

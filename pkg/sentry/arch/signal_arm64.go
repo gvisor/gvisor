@@ -114,6 +114,10 @@ const (
 	// sigFrameReservedSize is sizeof(sigcontext.__reserved) in the Linux ABI.
 	sigFrameReservedSize = 4096
 
+	// ucStackOffset is the offset of uc_stack in struct ucontext, after
+	// uc_flags and uc_link.
+	ucStackOffset = 16
+
 	// Offsets of FPSR, FPCR, and V0..V31 in fpu.State.
 	//
 	// fpu.State uses the ring0 in-memory layout (pkg/ring0/lib_arm64.s
@@ -290,20 +294,17 @@ func (regs *Registers) validRegs() bool {
 }
 
 // readFPSIMDRecords reads only the populated records within the ABI bound.
-// st.Bottom starts just after the prefix already read into fpsimd.
+// st.Bottom points to the start of sigcontext.__reserved.
 func readFPSIMDRecords(st *Stack, frame hostarch.Addr, fpsimd *FpsimdContext) error {
-	start := st.Bottom - fpsimdContextSize
-	first := fpsimd.Head
+	start := st.Bottom
+	var hdr aarch64Ctx
 	limit := sigFrameReservedSize
 	var seenFPSIMD, seenExtra bool
-	for off := 0; off <= limit-first.SizeBytes(); {
-		hdr := first
+	for off := 0; off <= limit-hdr.SizeBytes(); {
 		addr := start + hostarch.Addr(off)
-		if off != 0 {
-			st.Bottom = addr
-			if _, err := hdr.CopyIn(st, StackBottomMagic); err != nil {
-				return err
-			}
+		st.Bottom = addr
+		if _, err := hdr.CopyIn(st, StackBottomMagic); err != nil {
+			return err
 		}
 		size := int(hdr.Size)
 		if size > limit-off || size%16 != 0 {
@@ -320,9 +321,6 @@ func readFPSIMDRecords(st *Stack, frame hostarch.Addr, fpsimd *FpsimdContext) er
 				return unix.EFAULT
 			}
 			seenFPSIMD = true
-			if off == 0 {
-				break
-			}
 			st.Bottom = addr
 			if _, err := fpsimd.CopyIn(st, StackBottomMagic); err != nil {
 				return err
@@ -368,34 +366,47 @@ func readFPSIMDRecords(st *Stack, frame hostarch.Addr, fpsimd *FpsimdContext) er
 }
 
 // SignalRestore implements Context.SignalRestore.
-func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet) (linux.SignalSet, linux.SignalStack, error) {
-	if st.Bottom&15 != 0 {
-		return 0, linux.SignalStack{}, unix.EFAULT
-	}
+func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet, restoreMask func(linux.SignalSet)) (linux.SignalStack, error) {
 	frame := st.Bottom
-	var info linux.SignalInfo
-	if _, err := info.CopyIn(st, StackBottomMagic); err != nil {
-		return 0, linux.SignalStack{}, err
-	}
-	var uc UContext64
-	if _, err := uc.CopyIn(st, StackBottomMagic); err != nil {
-		return 0, linux.SignalStack{}, err
+	if frame&15 != 0 || hostarch.UntaggedUserAddr(frame) >= maxAddr64 {
+		return linux.SignalStack{}, unix.EFAULT
 	}
 
-	// Linux's restore_sigframe installs the general registers first. A
-	// forced SIGSEGV for a bad PSTATE or record uses this SP and PC.
+	// Restore the signal mask and the general registers before the
+	// records, each if it is readable. A bad record raises SIGSEGV with
+	// them.
+	var uc UContext64
+	ucAddr := frame + hostarch.Addr((*linux.SignalInfo)(nil).SizeBytes())
+	stackAddr := ucAddr + ucStackOffset
+	st.Bottom = stackAddr + hostarch.Addr(uc.Stack.SizeBytes())
+	_, maskErr := uc.Sigset.CopyIn(st, StackBottomMagic)
+	if maskErr == nil {
+		restoreMask(uc.Sigset)
+	}
+
+	st.Bottom = ucAddr + hostarch.Addr(uc.SizeBytes()-uc.MContext.SizeBytes())
+	if _, err := uc.MContext.CopyInN(st, StackBottomMagic, uc.MContext.SizeBytes()-fpsimdContextSize); err != nil {
+		return linux.SignalStack{}, err
+	}
 	c.Regs.Regs = uc.MContext.Regs
 	c.Regs.Pc = uc.MContext.Pc
 	c.Regs.Sp = uc.MContext.Sp
 	c.Regs.Pstate = uc.MContext.Pstate
 	if !c.Regs.validRegs() {
-		return 0, linux.SignalStack{}, unix.EFAULT
+		return linux.SignalStack{}, unix.EFAULT
+	}
+	if maskErr != nil {
+		return linux.SignalStack{}, maskErr
 	}
 
 	if err := readFPSIMDRecords(st, frame, &uc.MContext.Fpsimd64); err != nil {
-		return 0, linux.SignalStack{}, err
+		return linux.SignalStack{}, err
 	}
 	fpStateFromSignalFrame(c.fpState, &uc.MContext.Fpsimd64)
 
-	return uc.Sigset, uc.Stack, nil
+	st.Bottom = stackAddr
+	if _, err := uc.Stack.CopyIn(st, StackBottomMagic); err != nil {
+		return linux.SignalStack{}, err
+	}
+	return uc.Stack, nil
 }

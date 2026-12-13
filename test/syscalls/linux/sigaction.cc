@@ -1259,6 +1259,7 @@ TEST(SigactionTest, SigreturnRejectsMalformedEndRecord) {
     struct sigaction usr1 = {};
     usr1.sa_sigaction = CorruptTrailerEndRecord;
     usr1.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaddset(&usr1.sa_mask, SIGSEGV) == 0);
     TEST_PCHECK(sigaction(SIGUSR1, &usr1, nullptr) == 0);
 
     struct sigaction segv = {};

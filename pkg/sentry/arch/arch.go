@@ -209,8 +209,9 @@ type contextInterface interface {
 	//
 	// featureSet is the application CPU feature set.
 	//
-	// SignalRestore returns the thread's new signal mask.
-	SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet) (linux.SignalSet, linux.SignalStack, error)
+	// restoreMask installs the signal mask at the architecture-specific
+	// point in the restore. It may run even if a later step fails.
+	SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet, restoreMask func(linux.SignalSet)) (linux.SignalStack, error)
 
 	// SingleStep returns true if single stepping is enabled.
 	SingleStep() bool
