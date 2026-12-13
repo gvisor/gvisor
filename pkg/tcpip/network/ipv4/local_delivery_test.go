@@ -230,6 +230,27 @@ func TestSynForAnotherNICIsAnsweredWithoutForwarding(t *testing.T) {
 	}
 }
 
+func TestEchoReplyUsesRouteToPeer(t *testing.T) {
+	n := newNode(t, true, true)
+	sender := netip.AddrFrom4([4]byte{8, 8, 8, 8})
+	request, _ := newICMPEchoPacket(t, sender, nodeEthAddr, 64, packetOptions{})
+	defer request.DecRef()
+	n.eth1.InjectInbound(ipv4.ProtocolNumber, request)
+
+	reply := n.eth.Read()
+	if reply == nil {
+		t.Fatalf("no echo reply on eth0; eth1 sent %d packets", n.eth1.Drain())
+	}
+	defer reply.DecRef()
+	ip := header.IPv4(reply.NetworkHeader().Slice())
+	if ip.SourceAddress() != nodeEthAddr || ip.DestinationAddress() != sender {
+		t.Errorf("got echo reply from %s to %s, want %s to %s", ip.SourceAddress(), ip.DestinationAddress(), nodeEthAddr, sender)
+	}
+	if got := header.ICMPv4(reply.TransportHeader().Slice()).Type(); got != header.ICMPv4EchoReply {
+		t.Errorf("got ICMP type %d, want Echo Reply", got)
+	}
+}
+
 func TestSynAckUsesListenerTOS(t *testing.T) {
 	n := newNode(t, false, true)
 	sender := netip.AddrFrom4([4]byte{8, 8, 8, 8})

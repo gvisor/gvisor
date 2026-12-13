@@ -469,7 +469,11 @@ func (e *endpoint) sendICMPEchoReply(replyData *buffer.View, ipHdr header.IPv4, 
 		localAddr = netip.Addr{}
 	}
 
-	r, err := e.protocol.stack.FindRoute(e.nic.ID(), localAddr, ipHdr.SourceAddress(), ProtocolNumber, false /* multicastLoop */)
+	nicID := e.nic.ID()
+	if localAddr.IsGlobalUnicast() && ipHdr.SourceAddress().IsGlobalUnicast() {
+		nicID = 0
+	}
+	r, err := e.protocol.stack.FindRoute(nicID, localAddr, ipHdr.SourceAddress(), ProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		// If we cannot find a route to the destination, silently drop the packet.
 		return
