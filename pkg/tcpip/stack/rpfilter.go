@@ -54,7 +54,7 @@ func (s *Stack) IPv4DeviceSetting(name string, setting IPv4DeviceSetting) (int32
 // SetIPv4DeviceSetting sets a device value. The default is copied into new
 // devices; changing it does not affect existing devices.
 func (s *Stack) SetIPv4DeviceSetting(name string, setting IPv4DeviceSetting, value int32) tcpip.Error {
-	if setting >= ipv4DeviceSettingCount || value < 0 || (setting == IPv4RPFilter && value > 2) {
+	if setting >= ipv4DeviceSettingCount {
 		return &tcpip.ErrInvalidOptionValue{}
 	}
 	s.mu.Lock()
@@ -113,9 +113,9 @@ func (s *Stack) SourceAddressValid(nicID tcpip.NICID, src, dst netip.Addr, mark 
 	if !useMark {
 		mark = 0
 	}
-	rpMode := ReversePathStrict
-	if mode == 2 {
-		rpMode = ReversePathLoose
+	rpMode := ReversePathLoose
+	if mode == 1 {
+		rpMode = ReversePathStrict
 	}
 	return s.ReversePathValid(nicID, src, dst, mark, header.IPv4ProtocolNumber, rpMode, false /* acceptLocal */)
 }

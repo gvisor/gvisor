@@ -725,14 +725,17 @@ TEST(ProcSysNetIpv4DevicePolicy, SettingsBelongToNetworkNamespace) {
   constexpr char kFilter[] = "/proc/sys/net/ipv4/conf/lo/rp_filter";
   const auto before = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kFilter));
   ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  for (const char* path :
+       {kFilter, "/proc/sys/net/ipv4/conf/all/src_valid_mark",
+        "/proc/sys/net/ipv4/conf/lo/proxy_arp"}) {
+    for (const char* value : {"1\n", "-1\n", "-2147483648\n", "2147483647\n"}) {
+      ASSERT_NO_ERRNO(SetContents(path, value));
+      EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(path)), value) << path;
+    }
+  }
   ASSERT_NO_ERRNO(SetContents(kFilter, "2\n"));
   ASSERT_NO_ERRNO(SetContents("/proc/sys/net/ipv4/conf/default/rp_filter", "1\n"));
   EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kFilter)), "2\n");
-  for (const char* path : {"/proc/sys/net/ipv4/conf/all/src_valid_mark",
-                           "/proc/sys/net/ipv4/conf/lo/proxy_arp"}) {
-    ASSERT_NO_ERRNO(SetContents(path, "1\n"));
-    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(path)), "1\n");
-  }
   const auto child = ASSERT_NO_ERRNO_AND_VALUE(Open(kFilter, O_RDONLY));
   ASSERT_THAT(setns(parent.get(), CLONE_NEWNET), SyscallSucceeds());
   EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kFilter)), before);

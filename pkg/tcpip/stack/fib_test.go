@@ -584,7 +584,7 @@ func TestProxyARPSkipsProbesMulticastAndLoopback(t *testing.T) {
 	if _, err := s.SetNICForwarding(cali, ipv4.ProtocolNumber, true); err != nil {
 		t.Fatalf("SetNICForwarding: %v", err)
 	}
-	if err := s.SetIPv4DeviceSetting("cali0", stack.IPv4ProxyARP, 1); err != nil {
+	if err := s.SetIPv4DeviceSetting("cali0", stack.IPv4ProxyARP, -1); err != nil {
 		t.Fatalf("enable proxy ARP: %s", err)
 	}
 	pod := fibAddr(10, 5, 0, 2)
@@ -876,7 +876,7 @@ func TestReversePathWithSourceValidMark(t *testing.T) {
 	if s.SourceAddressValid(fibWG0, peer, local, 1, header.UDPProtocolNumber) {
 		t.Fatal("packet was accepted when its mark was not valid for source validation")
 	}
-	if err := s.SetIPv4DeviceSetting("wg0", stack.IPv4SourceValidMark, 1); err != nil {
+	if err := s.SetIPv4DeviceSetting("wg0", stack.IPv4SourceValidMark, -1); err != nil {
 		t.Fatal(err)
 	}
 	if !s.SourceAddressValid(fibWG0, peer, local, 1, header.UDPProtocolNumber) {
@@ -884,6 +884,25 @@ func TestReversePathWithSourceValidMark(t *testing.T) {
 	}
 	if s.SourceAddressValid(fibWG0, peer, local, 0, header.UDPProtocolNumber) {
 		t.Fatal("unmarked packet incorrectly used the marked reverse route")
+	}
+}
+
+func TestOtherNonzeroRPFilterModesUseLooseValidation(t *testing.T) {
+	s := newFibStack(t)
+	peer := fibAddr(198, 51, 100, 2)
+	local := fibAddr(10, 9, 0, 2)
+	for _, mode := range []int32{-1, 3} {
+		for _, name := range []string{"all", "wg0"} {
+			if err := s.SetIPv4DeviceSetting(name, stack.IPv4RPFilter, mode); err != nil {
+				t.Fatalf("rp_filter(%s) = %d: %v", name, mode, err)
+			}
+		}
+		if !s.SourceAddressValid(fibWG0, peer, local, 0, header.UDPProtocolNumber) {
+			t.Errorf("rp_filter=%d rejected a source reachable via eth0", mode)
+		}
+		if s.SourceAddressValid(fibWG0, local, peer, 0, header.UDPProtocolNumber) {
+			t.Errorf("rp_filter=%d allowed a local source", mode)
+		}
 	}
 }
 
