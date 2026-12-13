@@ -356,11 +356,18 @@ func TestObjdumpIncomplete(t *testing.T) {
 	if !ok || len(lines) != 3 || !strings.Contains(lines[2], "runtime.newobject") {
 		t.Fatalf("expected two functions and an allocation after the prologue:\n%s", dump)
 	}
-	var withoutCall strings.Builder
+	var withoutCall, withoutOperand strings.Builder
 	for line := range strings.SplitAfterSeq(dump, "\n") {
-		if !strings.Contains(line, "runtime.newobject") {
-			withoutCall.WriteString(line)
+		if strings.Contains(line, "runtime.newobject") {
+			prefix, _, ok := strings.Cut(line, "CALL ")
+			if !ok {
+				t.Fatalf("expected a CALL instruction, got %q", line)
+			}
+			withoutOperand.WriteString(prefix + "CALL\n")
+			continue
 		}
+		withoutCall.WriteString(line)
+		withoutOperand.WriteString(line)
 	}
 	for _, tc := range []struct {
 		name   string
@@ -369,6 +376,7 @@ func TestObjdumpIncomplete(t *testing.T) {
 		{"prologue_only", first + "\nTEXT " + lines[0] + "\n" + lines[1] + "\n"},
 		{"missing_function", first + "\n"},
 		{"missing_call", withoutCall.String()},
+		{"missing_call_operand", withoutOperand.String()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("NOGO_TEST_OBJDUMP_OUTPUT", tc.output)

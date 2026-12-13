@@ -825,7 +825,13 @@ func parseObjdump(output io.Reader, path string) (*compiledCode, error) {
 				code.lines[site] = nil
 			}
 		}
-		if len(fields) < 5 || !strings.Contains(fields[3], "CALL") {
+		if len(fields) < 5 {
+			if fields[3] == "CALL" {
+				return nil, fmt.Errorf("missing CALL operand in %q", line)
+			}
+			continue
+		}
+		if !strings.Contains(fields[3], "CALL") {
 			continue
 		}
 		call := parseCallTarget(fields)
