@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <fcntl.h>
 #include <setjmp.h>  // IWYU pragma: keep
 #include <signal.h>
 #include <sys/mman.h>
@@ -28,9 +29,11 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -1020,6 +1023,47 @@ TEST(SigactionTest, ProtectionPreservesWarmPagesButNotColdNeighbors) {
     TEST_CHECK(fault_frame_addr == fault_addr);
     CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCPermission);
     TEST_PCHECK(munmap(mapping, 5 * kPageSize) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// A write fault in a file mapping makes only its own page present when the
+// file offset keeps any huge page from translating the mapping, so a write to
+// an untouched page after mprotect is a translation fault.
+TEST(SigactionTest, ProtectionKeepsColdPagesOfUnalignedFileMappingAbsent) {
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR));
+  ASSERT_THAT(ftruncate(fd.get(), kHugePageSize + kPageSize),
+              SyscallSucceeds());
+
+  const auto rest = [file_fd = fd.get()] {
+    struct sigaction sa = {};
+    sa.sa_sigaction = RecordFault;
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
+
+    // Map kHugePageSize bytes of the file from offset kPageSize at a
+    // kHugePageSize-aligned address.
+    void* reserve = mmap(nullptr, 2 * kHugePageSize, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(reserve != MAP_FAILED);
+    char* const pages = reinterpret_cast<char*>(
+        (reinterpret_cast<uintptr_t>(reserve) + kHugePageSize - 1) &
+        ~(kHugePageSize - 1));
+    TEST_PCHECK(mmap(pages, kHugePageSize, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_FIXED, file_fd, kPageSize) == pages);
+    *static_cast<volatile char*>(pages) = 1;
+    TEST_PCHECK(mprotect(pages, kHugePageSize, PROT_READ) == 0);
+
+    char* const cold = pages + kHugePageSize / 2;
+    ResetFaultObservation();
+    TriggerFault(cold, FaultAccess::kWrite);
+    TEST_CHECK(fault_signo == SIGSEGV && fault_code == SEGV_ACCERR);
+    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(cold));
+    TEST_CHECK(fault_frame_addr == fault_addr);
+    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+    TEST_PCHECK(munmap(reserve, 2 * kHugePageSize) == 0);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }

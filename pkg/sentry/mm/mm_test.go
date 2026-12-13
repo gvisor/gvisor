@@ -168,6 +168,99 @@ func TestGuestSharedPartialFaultMapsOnePage(t *testing.T) {
 	}
 }
 
+// chunkedFile is a MemoryFile whose internal mappings end at each multiple of
+// HugePageSize from base, as those of fsutil.MmapCachedFile end at the huge
+// page boundaries of its file.
+type chunkedFile struct {
+	*pgalloc.MemoryFile
+	base uint64
+}
+
+// MapInternal implements memmap.File.MapInternal.
+func (f *chunkedFile) MapInternal(fr memmap.FileRange, at hostarch.AccessType) (safemem.BlockSeq, error) {
+	var blocks []safemem.Block
+	for fr.Length() != 0 {
+		chunk := fr
+		chunk.End = min(fr.End, f.base+hostarch.HugePageRoundDown(fr.Start-f.base)+uint64(hostarch.HugePageSize))
+		ims, err := f.MemoryFile.MapInternal(chunk, at)
+		if err != nil {
+			return safemem.BlockSeq{}, err
+		}
+		for ; !ims.IsEmpty(); ims = ims.Tail() {
+			blocks = append(blocks, ims.Head())
+		}
+		fr.Start = chunk.End
+	}
+	return safemem.BlockSeqFromSlice(blocks), nil
+}
+
+type chunkedMappable struct {
+	*SpecialMappable
+	file *chunkedFile
+}
+
+func (m *chunkedMappable) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	ts, err := m.SpecialMappable.Translate(ctx, required, optional, at)
+	for i := range ts {
+		ts[i].File = m.file
+	}
+	return ts, err
+}
+
+// A fault batches its huge page only if one internal mapping backs all of the
+// huge page, since no huge leaf can map a huge page split between internal
+// mappings.
+func TestGuestFaultBatchesOnlyHugePagesOfOneInternalMapping(t *testing.T) {
+	huge := uint64(hostarch.HugePageSize)
+	for _, tc := range []struct {
+		name   string
+		offset uint64
+		mapped uint64
+	}{
+		{"one internal mapping", 0, huge},
+		{"split between internal mappings", pageSize, pageSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			mm.p = guestPageTablePlatform{mm.p}
+			as := &faultRangeRecorder{AddressSpace: mm.as}
+			mm.as = as
+
+			mf := pgalloc.MemoryFileFromContext(ctx)
+			fr, err := mf.Allocate(huge+pageSize, pgalloc.AllocOpts{})
+			if err != nil {
+				t.Fatalf("Allocate: %v", err)
+			}
+			mappable := &chunkedMappable{
+				SpecialMappable: NewSpecialMappable("chunked", mf, fr),
+				file:            &chunkedFile{MemoryFile: mf, base: fr.Start},
+			}
+			defer mappable.DecRef(ctx)
+			addr, err := mm.MMap(ctx, memmap.MMapOpts{
+				Addr:            mm.layout.MinAddr.MustHugeRoundUp(),
+				Fixed:           true,
+				Length:          huge,
+				Offset:          tc.offset,
+				MappingIdentity: mappable,
+				Mappable:        mappable,
+				Perms:           hostarch.ReadWrite,
+				MaxPerms:        hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatalf("MMap: %v", err)
+			}
+			if err := mm.HandleUserFault(ctx, addr, hostarch.Write, 0); err != nil {
+				t.Fatalf("HandleUserFault(%#x): %v", addr, err)
+			}
+			if want := addr.MustToRange(tc.mapped); as.mapped != want {
+				t.Errorf("fault at %#x mapped %v, want %v", addr, as.mapped, want)
+			}
+		})
+	}
+}
+
 func TestUsageASUpdates(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)

@@ -99,15 +99,18 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		// since an underlying device file may be sensitive to the mapped
 		// range.
 		mapAR = ar
-	} else if mapUnit := mm.p.MapUnit(); mapUnit != 0 {
-		// Guest page tables install translations eagerly. Batch faults by
-		// complete huge pages, but don't make the untouched neighbors of a
-		// partial page range present across mprotect.
-		setMapUnit(mapUnit)
-		if batch := hugepageAligned(ar); pseg.Range().IsSupersetOf(batch) {
-			mapAR = mapAR.Intersect(batch)
-		} else {
-			mapAR = ar
+	} else if mm.p.MapUnit() != 0 {
+		// Guest page tables install translations eagerly, so a batch makes
+		// untouched pages present, and they stay present across mprotect.
+		// Batch a fault over its huge page only where a huge leaf could map
+		// it: the pma must cover the huge page, and one block of its
+		// internal mapping must back it, since the platform maps each block
+		// separately. Whether that block is aligned for a huge leaf depends
+		// on the host's huge page support, so don't require it: base pages
+		// are the only batching a host without huge pages has.
+		mapAR = ar
+		if batch := hugepageAligned(ar); pseg.Range().IsSupersetOf(batch) && pseg.hasOneInternalMapping(batch) {
+			mapAR = batch
 		}
 	} else if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok && mf.IsAsyncLoading() {
 		setMapUnit(asyncLoadMapUnit)
@@ -160,6 +163,20 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		pseg = pseg.NextSegment()
 	}
 	return nil
+}
+
+// hasOneInternalMapping returns true if one block of the internal mapping of
+// pseg's file backs all of ar.
+//
+// Preconditions: pseg.Range().IsSupersetOf(ar).
+func (pseg pmaIterator) hasOneInternalMapping(ar hostarch.AddrRange) bool {
+	pma := pseg.ValuePtr()
+	// Request the access that mapping ar into the AddressSpace needs, so
+	// that the file isn't asked for the internal mapping twice with
+	// different access.
+	at := hostarch.AccessType{Read: true, Write: pma.effectivePerms.Write && !pma.needCOW}
+	ims, err := pma.file.MapInternal(pseg.fileRangeOf(ar), at)
+	return err == nil && ims.NumBlocks() == 1
 }
 
 // protectASLocked updates installed translations, leaving holes unpopulated.
