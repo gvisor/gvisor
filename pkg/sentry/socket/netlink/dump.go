@@ -132,10 +132,7 @@ func (d *dumpState) setChunk(chunk *nlmsg.MessageSet, more bool, err *syserr.Err
 	if err != nil {
 		d.result = -int32(err.ToLinux())
 	} else if len(chunk.Messages) != 0 {
-		d.pending = make([][]byte, 0, len(chunk.Messages))
-		for _, m := range chunk.Messages {
-			d.pending = append(d.pending, m.Finalize())
-		}
+		d.pending = finalizeMessages(chunk.Messages)
 	}
 	if !more || err != nil {
 		d.dumper.DumpDone()
@@ -148,30 +145,33 @@ func (d *dumpState) setChunk(chunk *nlmsg.MessageSet, more bool, err *syserr.Err
 // separate datagram. A full receive queue leaves unsent datagrams pending.
 //
 // +checklocks:d.mu
-func (d *dumpState) flush(ctx context.Context, sender transport.Sender) {
+func (d *dumpState) flush(ctx context.Context, sender transport.Sender) *syserr.Error {
 	if len(d.pending) != 0 {
 		switch err := sendDumpDatagram(ctx, sender, d.pending); err {
 		case nil:
 			d.pending = nil
 		case syserr.ErrWouldBlock:
-			return
+			return nil
 		case syserr.ErrMessageTooLong:
 			d.cancel()
 			d.terminalFlags = linux.NLM_F_MULTI
 			d.result = -int32(err.ToLinux())
 		default:
 			d.cancel()
-			return
+			return err
 		}
 	}
 	if d.terminalFlags == 0 {
-		return
+		return nil
 	}
 	done := newDoneMessage(d.portID, d.seq, d.terminalFlags, d.result)
-	if err := sendDumpDatagram(ctx, sender, [][]byte{done}); err != syserr.ErrWouldBlock {
-		d.terminalFlags = 0
-		d.result = 0
+	err := sendDumpDatagram(ctx, sender, [][]byte{done})
+	if err == syserr.ErrWouldBlock {
+		return nil
 	}
+	d.terminalFlags = 0
+	d.result = 0
+	return err
 }
 
 func sendDumpDatagram(ctx context.Context, sender transport.Sender, bufs [][]byte) *syserr.Error {

@@ -902,7 +902,10 @@ func (s *Socket) sendBufs(ctx context.Context, bufs [][]byte, cms transport.Cont
 // A multipart message set fails with EBUSY if a dump is active.
 func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr.Error {
 	if !ms.Multi {
-		return s.sendResponse(ctx, ms)
+		if len(ms.Messages) == 0 {
+			return nil
+		}
+		return s.sendBufs(ctx, finalizeMessages(ms.Messages), transport.ControlMessages{Credentials: kernelCreds}, 0 /* srcPort */)
 	}
 	d := &s.dump
 	d.mu.Lock()
@@ -910,38 +913,18 @@ func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr
 	if d.busy() {
 		return syserr.ErrBusy
 	}
-	return s.sendResponse(ctx, ms)
+	d.seq, d.portID = ms.Seq, ms.PortID
+	d.pending = finalizeMessages(ms.Messages)
+	d.terminalFlags = linux.NLM_F_MULTI
+	return d.flush(ctx, s.connection)
 }
 
-func (s *Socket) sendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr.Error {
-	// Linux combines multiple netlink messages into a single datagram.
-	bufs := make([][]byte, 0, len(ms.Messages))
-	for _, m := range ms.Messages {
-		bufs = append(bufs, m.Finalize())
+func finalizeMessages(messages []*nlmsg.Message) [][]byte {
+	bufs := make([][]byte, len(messages))
+	for i, m := range messages {
+		bufs[i] = m.Finalize()
 	}
-	cms := transport.ControlMessages{
-		Credentials: kernelCreds,
-	}
-
-	if len(bufs) > 0 {
-		if err := s.sendBufs(ctx, bufs, cms, 0 /* srcPort */); err != nil {
-			return err
-		}
-	}
-
-	// N.B. multi-part messages should still send NLMSG_DONE even if
-	// nlmsg.MessageSet contains no messages.
-	//
-	// N.B. NLMSG_DONE is always sent in a different datagram. See
-	// net/netlink/af_netlink.c:netlink_dump.
-	if ms.Multi {
-		done := newDoneMessage(ms.PortID, ms.Seq, linux.NLM_F_MULTI, 0)
-		if err := s.sendBufs(ctx, [][]byte{done}, cms, 0 /* srcPort */); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return bufs
 }
 
 // DumpAckMessage adds an ack message to the message set.

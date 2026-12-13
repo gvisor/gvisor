@@ -132,6 +132,52 @@ func (p eagerReplyProtocol) ProcessMessage(_ context.Context, _ *Socket, req *nl
 	return p.replyErr
 }
 
+func TestEagerDumpRetriesBlockedTerminator(t *testing.T) {
+	s := dumpTestSocket(t)
+	ctx := context.Background()
+	ms := nlmsg.NewMessageSet(72, 44)
+	ms.Multi = true
+	m := ms.AddMessage(linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE})
+	m.Put(primitive.AsByteSlice(make([]byte, s.connection.SendMaxQueueSize())))
+	if err := s.SendResponse(ctx, ms); err != nil {
+		t.Fatalf("send oversized dump: %v", err)
+	}
+	if err := s.SendResponse(ctx, ms); err != syserr.ErrBusy {
+		t.Fatalf("send while terminator blocked = %v, want EBUSY", err)
+	}
+	var buf [linux.NetlinkMessageHeaderSize]byte
+	n, err := s.Read(ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+	if err != nil {
+		t.Fatalf("read oversized datagram: %v", err)
+	}
+	hdr, ok := nlmsg.PeekHeader(buf[:n])
+	if !ok || hdr.Type != linux.NLMSG_MIN_TYPE || hdr.Seq != ms.Seq || hdr.Flags != linux.NLM_F_MULTI || int(hdr.Length) != len(m.Buffer()) {
+		t.Fatalf("oversized dump header = %+v, want multipart data for sequence %d", hdr, ms.Seq)
+	}
+	want := linux.NetlinkMessageHeader{Type: linux.NLMSG_DONE, Flags: linux.NLM_F_MULTI, Seq: ms.Seq, PortID: uint32(ms.PortID)}
+	receiveDumpMessage(t, s, false, want, 0)
+}
+
+func TestEagerDumpRetriesBlockedDataBeforeTerminator(t *testing.T) {
+	s := dumpTestSocket(t)
+	ctx := context.Background()
+	fillDumpReceiveQueue(t, s)
+	ms := nlmsg.NewMessageSet(72, 44)
+	ms.Multi = true
+	ms.AddMessage(linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE}).Put(primitive.AllocateInt32(55))
+	if err := s.SendResponse(ctx, ms); err != nil {
+		t.Fatalf("send dump to full queue: %v", err)
+	}
+	var discard [1]byte
+	if _, err := s.Read(ctx, usermem.BytesIOSequence(discard[:]), vfs.ReadOptions{}); err != nil {
+		t.Fatalf("drain receive queue: %v", err)
+	}
+	want := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: ms.Seq, PortID: uint32(ms.PortID)}
+	receiveDumpMessage(t, s, false, want, 55)
+	want.Type = linux.NLMSG_DONE
+	receiveDumpMessage(t, s, false, want, 0)
+}
+
 func TestActiveDumpRejectsEagerMultipartButNotSingleReply(t *testing.T) {
 	s := dumpTestSocket(t)
 	ctx := context.Background()
