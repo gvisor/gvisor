@@ -2813,9 +2813,18 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
   ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
                          sizeof(kSockOptOn)),
               SyscallSucceeds());
-  EXPECT_THAT(
+  ASSERT_THAT(
       bind(second_fd.get(), AsSockAddr(&specific), specific_addr.addr_len),
       SyscallFailsWithErrno(EADDRINUSE));
+
+  sockaddr_storage retry = listener_addr.addr;
+  ASSERT_THAT(bind(second_fd.get(), AsSockAddr(&retry), addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(second_fd.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(getsockname(second_fd.get(), AsSockAddr(&retry), &addr_len),
+              SyscallSucceeds());
+  EXPECT_EQ(reinterpret_cast<const sockaddr_in*>(&retry)->sin_addr.s_addr,
+            htonl(INADDR_ANY));
 }
 
 // Two TCP sockets that both set SO_REUSEPORT may bind overlapping addresses
