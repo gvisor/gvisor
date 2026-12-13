@@ -269,6 +269,23 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
     EXPECT_TRUE(received);
   }
 
+  ASSERT_TRUE(original_id.has_value());
+  auto dump = ConntrackRequest(
+      NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_GET, ++seq, NLM_F_DUMP,
+      NlNestedAttr()
+          .RawAttr(CTA_TUPLE_ORIG | NLA_F_NESTED, reply.data(), reply.size())
+          .U32Attr(CTA_ID, *original_id ^ 1));
+  bool found = false;
+  ASSERT_NO_ERRNO(NetlinkDumpRequest(
+      fd, dump.data(), dump.size(), seq, [&](const nlmsghdr* hdr) {
+        const auto* id = FindNfAttr(hdr, nullptr, CTA_ID);
+        if (id != nullptr && GetNfAttrU32(id) == *original_id) {
+          found = true;
+        }
+        return NoError();
+      }));
+  EXPECT_TRUE(found);
+
   NlNestedAttr mark_filter;
   mark_filter.U32Attr(CTA_MARK, kMark & 0xff00).U32Attr(CTA_MARK_MASK, 0xff00);
   auto remove = ConntrackRequest(NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE,
@@ -279,7 +296,6 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
                                  ++seq, NLM_F_ACK, tuple_attr);
   EXPECT_THAT(NetlinkRequestAckOrError(fd, seq, lookup.data(), lookup.size()),
               PosixErrorIs(ENOENT, _));
-  ASSERT_TRUE(original_id.has_value());
   ASSERT_THAT(sendto(src.get(), "ct", 2, 0,
                      reinterpret_cast<const sockaddr*>(&dst_addr), addrlen),
               SyscallSucceedsWithValue(2));
