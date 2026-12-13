@@ -275,6 +275,34 @@ func (t *syscallThread) retireFallbackWorker(p *thread, deadline time.Time) erro
 
 const fallbackWorkerWaitOptions = unix.WALL | unix.WEXITED | unix.WNOHANG
 
+// Linux 5.3 supports pidfd_open but not waitid(P_PIDFD). Probe the worker
+// wait on the Sentry itself: it must return ECHILD and cannot consume a
+// status that belongs to the leader's tracer.
+func checkFallbackPidfdSupport() (retErr error) {
+	fd, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		return fmt.Errorf("fallback requires pidfd_open: %w", err)
+	}
+	defer func() {
+		if err := unix.Close(fd); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close fallback pidfd probe: %w", err))
+		}
+	}()
+	for {
+		var info unix.Siginfo
+		switch err := unix.Waitid(linux.P_PIDFD, fd, &info, fallbackWorkerWaitOptions, nil); err {
+		case unix.EINTR:
+			continue
+		case unix.ECHILD:
+			return nil
+		case nil:
+			return fmt.Errorf("waitid(P_PIDFD) on self unexpectedly succeeded")
+		default:
+			return fmt.Errorf("fallback requires waitid(P_PIDFD): %w", err)
+		}
+	}
+}
+
 func waitFallbackWorkerExit(fd int, deadline time.Time) error {
 	poll := [...]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 	for {

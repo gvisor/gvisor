@@ -253,12 +253,8 @@ func (s *subprocess) initSyscallThread(ptraceThread *thread, seccompNotify bool)
 		return fmt.Errorf("failed to create a syscall thread: %w", err)
 	}
 	if t.ptraceRequests {
-		fd, err := unix.PidfdOpen(int(t.thread.tid), 0)
-		if err != nil {
-			return fmt.Errorf("fallback requires pidfd support: %w", err)
-		}
-		if err := unix.Close(fd); err != nil {
-			return fmt.Errorf("close leader pidfd probe: %w", err)
+		if err := checkFallbackPidfdSupport(); err != nil {
+			return err
 		}
 	}
 	if err := t.rearmLeader(); err != nil {

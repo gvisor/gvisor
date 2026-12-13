@@ -644,6 +644,40 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		t.Errorf("both address spaces use the stub process of TGID %d, want a new stub process per address space", tgid)
 	}
 
+	t.Run("UnsupportedPidfdWaitRejectsFallback", func(st *testing.T) {
+		runtime.LockOSThread()
+		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+			st.Fatalf("prctl(PR_SET_NO_NEW_PRIVS): %v", err)
+		}
+		var sd linux.SeccompData
+		prog := [...]linux.BPFInstruction{
+			{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: uint32(unsafe.Offsetof(sd.Nr))},
+			{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: unix.SYS_WAITID, JumpIfFalse: 3},
+			{OpCode: bpf.Ld | bpf.Abs | bpf.W, K: uint32(unsafe.Offsetof(sd.Args))},
+			{OpCode: bpf.Jmp | bpf.Jeq | bpf.K, K: linux.P_PIDFD, JumpIfFalse: 1},
+			{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ERRNO) | uint32(unix.EINVAL)},
+			{OpCode: bpf.Ret | bpf.K, K: uint32(linux.SECCOMP_RET_ALLOW)},
+		}
+		installBusyFaultFilter(st, "waitid(P_PIDFD)", prog[:])
+		var leader *thread
+		sp, err := newSubprocess(func() (*thread, error) {
+			var err error
+			leader, err = globalPool.source.createStub()
+			return leader, err
+		}, s.memoryFile, true, true)
+		if sp != nil {
+			// Only the parent test's thread can still reap workers by pidfd.
+			ownBusyStub(t, sp)
+		}
+		if leader == nil || sp != nil || !errors.Is(err, unix.EINVAL) {
+			st.Fatalf("fallback without waitid(P_PIDFD): leader %p, got (%p, %v), want a reaped leader and (nil, EINVAL)", leader, sp, err)
+		}
+		var info unix.Siginfo
+		if err := unix.Waitid(unix.P_PID, int(leader.tid), &info, unix.WALL|unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil); err != unix.ECHILD {
+			st.Fatalf("waitid on rejected fallback leader %d: got %v, want ECHILD", leader.tid, err)
+		}
+	})
+
 	t.Run("FailedInitialResumeReapsUnpublishedLeader", func(t *testing.T) {
 		runtime.LockOSThread()
 		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
