@@ -562,7 +562,7 @@ func (t *thread) NotifyInterrupt() {
 // switchToApp is called from the main SwitchToApp entrypoint.
 //
 // This function returns true on a system call, false on a signal.
-func (s *subprocess) switchToApp(c *context, ac *arch.Context64) (bool, error) {
+func (s *subprocess) switchToApp(ctx pkgcontext.Context, c *context, ac *arch.Context64) (bool, error) {
 	// Lock the thread for ptrace operations.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -667,7 +667,7 @@ func (s *subprocess) switchToApp(c *context, ac *arch.Context64) (bool, error) {
 		if c.signalInfo.Code > 0 {
 			if capturesFault(linux.Signal(c.signalInfo.Signo)) {
 				var err error
-				c.fault, err = s.captureFault(t, regs, &c.signalInfo)
+				c.fault, err = s.captureFault(ctx, t, regs, &c.signalInfo)
 				if err != nil {
 					return false, err
 				}

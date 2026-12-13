@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	pkgcontext "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
@@ -227,7 +228,14 @@ func (t *thread) faultSignalMask(req uintptr, mask *linux.SignalSet) error {
 // captureFault consumes the original host signal-delivery stop, not a replay
 // of the guest instruction. All guest threads that share this mm must be
 // stopped from before the stack is mapped until after it is unmapped.
-func (s *subprocess) captureFault(t *thread, regs *arch.Registers, info *linux.SignalInfo) (platform.Fault, error) {
+func (s *subprocess) captureFault(ctx pkgcontext.Context, t *thread, regs *arch.Registers, info *linux.SignalInfo) (platform.Fault, error) {
+	if accounting, ok := ctx.(interface {
+		PlatformFaultStart()
+		PlatformFaultFinish()
+	}); ok {
+		accounting.PlatformFaultStart()
+		defer accounting.PlatformFaultFinish()
+	}
 	s.beginFaultCapture(t)
 	defer s.finishFaultCapture()
 	base := faultStackBase()
