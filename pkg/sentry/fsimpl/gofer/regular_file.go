@@ -347,6 +347,16 @@ func putDentryReadWriter(rw *dentryReadWriter) {
 	dentryReadWriterPool.Put(rw)
 }
 
+// cacheHasGap reports whether a transfer starting in seg needs backing I/O.
+// Hold dataMu across this check and the copy so that an admission wait
+// cannot split a transfer after its cached prefix.
+func cacheHasGap(seg fsutil.FileRangeIterator, end uint64) bool {
+	for seg.Ok() && seg.End() < end {
+		seg, _ = seg.NextNonEmpty()
+	}
+	return !seg.Ok()
+}
+
 // ReadToBlocks implements safemem.Reader.ReadToBlocks.
 func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
 	if dsts.IsEmpty() {
@@ -392,6 +402,14 @@ func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 
 	var done uint64
 	seg, gap := rw.d.inode.cache.Find(rw.off)
+	var read admittedHandle
+	if cacheHasGap(seg, end) {
+		var err error
+		read, err = h.admitIO(rw.ctx, kernel.BackingRead)
+		if err != nil {
+			return 0, err
+		}
+	}
 	for rw.off < end {
 		mr := memmap.MappableRange{rw.off, end}
 		switch {
@@ -429,7 +447,7 @@ func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 					Kind:    usage.PageCache,
 					MemCgID: memCgID,
 					Mode:    pgalloc.AllocateAndWritePopulate,
-				}, h.readToBlocksAt)
+				}, read.readAt)
 				mf.MarkEvictable(rw.d.inode, pgalloc.EvictableRange{Start: optMR.Start, End: optMR.End})
 				seg, gap = rw.d.inode.cache.Find(rw.off)
 				if !seg.Ok() {
@@ -442,7 +460,7 @@ func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 			} else {
 				// Read directly from the file.
 				gapDsts := dsts.TakeFirst64(gapMR.Length())
-				n, err := h.readToBlocksAt(rw.ctx, gapDsts, gapMR.Start)
+				n, err := read.readAt(rw.ctx, gapDsts, gapMR.Start)
 				done += n
 				rw.off += n
 				dsts = dsts.DropFirst64(n)
@@ -491,21 +509,6 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 		return n, err
 	}
 
-	// Admit synchronous writes after faulting the source, but before
-	// dirtying the cache. Retrying after writeback could duplicate an append.
-	flush := rw.syncWrite || rw.d.inode.fs.opts.interop == InteropModeWritethrough
-	var owner writebackOwner
-	writeAt := h.writeFromBlocksAt
-	if flush {
-		write, err := h.admitWrite(rw.ctx)
-		if err != nil {
-			return 0, err
-		}
-		owner = writebackOwner{write.account}
-		writeAt = write.writeAt
-	} else {
-		owner = writebackOwner{kernel.TaskIOAccountingFromContext(rw.ctx)}
-	}
 	// Otherwise write to/through the cache.
 	mf := rw.d.inode.fs.mf
 	rw.d.inode.dataMu.Lock()
@@ -523,6 +526,18 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 		retErr error
 	)
 	seg, gap := rw.d.inode.cache.Find(rw.off)
+	flush := rw.syncWrite || rw.d.inode.fs.opts.interop == InteropModeWritethrough
+	var write admittedHandle
+	if flush || cacheHasGap(seg, end) {
+		var err error
+		write, err = h.admitIO(rw.ctx, kernel.BackingWrite)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		write.account = kernel.TaskIOAccountingFromContext(rw.ctx)
+	}
+	owner := writebackOwner{write.account}
 	for rw.off < end {
 		mr := memmap.MappableRange{rw.off, end}
 		switch {
@@ -559,7 +574,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 			// for detecting or avoiding this.
 			gapMR := gap.Range().Intersect(mr)
 			gapSrcs := srcs.TakeFirst64(gapMR.Length())
-			n, err := writeAt(rw.ctx, gapSrcs, gapMR.Start)
+			n, err := write.writeAt(rw.ctx, gapSrcs, gapMR.Start)
 			done += n
 			rw.off += n
 			srcs = srcs.DropFirst64(n)
@@ -583,7 +598,7 @@ exitLoop:
 		if err := fsutil.SyncDirty(rw.ctx, memmap.MappableRange{
 			Start: start,
 			End:   rw.off,
-		}, &rw.d.inode.cache, &rw.d.inode.dirty, rw.d.inode.size.Load(), mf, writeAt); err != nil {
+		}, &rw.d.inode.cache, &rw.d.inode.dirty, rw.d.inode.size.Load(), mf, write.writeAt); err != nil {
 			// We have no idea how many bytes were actually flushed.
 			rw.off = start
 			done = 0
@@ -597,12 +612,15 @@ exitLoop:
 // Detached pages remain referenced until CopyInTo releases the source mappings
 // and invalidateWrittenPages can invalidate translations without holding MM locks.
 func (rw *dentryReadWriter) writeDirectCached(h *handle, srcs safemem.BlockSeq) (uint64, error) {
+	write, err := h.admitIO(rw.ctx, kernel.BackingWrite)
+	if err != nil {
+		return 0, err
+	}
 	i := rw.d.inode
 	i.dataMu.Lock()
 	defer i.dataMu.Unlock()
 	start := rw.off
 	var buf []byte
-	var err error
 	for !srcs.IsEmpty() {
 		page := hostarch.PageRoundDown(rw.off)
 		dirty := i.dirty.LowerBoundSegment(page)
@@ -638,7 +656,7 @@ func (rw *dentryReadWriter) writeDirectCached(h *handle, srcs safemem.BlockSeq) 
 		}
 
 		var n uint64
-		n, err = h.writeFromBlocksAt(rw.ctx, blocks, rw.off)
+		n, err = write.writeAt(rw.ctx, blocks, rw.off)
 		if n == 0 {
 			break
 		}

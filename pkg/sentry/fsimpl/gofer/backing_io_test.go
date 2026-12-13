@@ -362,6 +362,59 @@ func TestSyncAppendRetainsAdmittedWriter(t *testing.T) {
 	}
 }
 
+func TestCachedPrefixAdmission(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { file.Close() })
+	size := uint64(hostarch.PageSize) - 2
+	if err := file.Truncate(int64(size)); err != nil {
+		t.Fatal(err)
+	}
+	server := &recycledInoConnImpl{
+		backingFile: file,
+		targetStat: lisafs.Statx{
+			Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+			Mode: linux.S_IFREG | 0666, Ino: 50, DevMinor: 1, Size: size,
+		},
+	}
+	ctx, creds, vfsObj, root := mountTestGoferFS(t, server, "cache=fscache")
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+	fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_APPEND})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.DecRef(ctx)
+	d := fd.Dentry().Impl().(*dentry)
+	mr := memmap.MappableRange{End: uint64(hostarch.PageSize)}
+	if _, err := d.Translate(ctx, mr, mr, hostarch.Read); err != nil {
+		t.Fatal(err)
+	}
+
+	probe := &admissionProbe{acquire: func(_ uint32, op kernel.BackingIOOperation) error {
+		if op == kernel.BackingWrite && d.inode.size.Load() != size+1 {
+			t.Fatal("append changed file size before admission")
+		}
+		return nil
+	}}
+	ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: probe})
+	for _, data := range []string{"a", "bc"} {
+		n, err := fd.Write(ctx, usermem.BytesIOSequence([]byte(data)), vfs.WriteOptions{})
+		if n != int64(len(data)) || err != nil {
+			t.Fatalf("append %q = (%d, %v)", data, n, err)
+		}
+	}
+	buf := make([]byte, 3)
+	n, err := fd.PRead(ctx, usermem.BytesIOSequence(buf), int64(size), vfs.ReadOptions{})
+	if n != 3 || err != nil || string(buf) != "abc" {
+		t.Fatalf("read across cache gap = (%d, %v, %q), want (3, nil, abc)", n, err, buf)
+	}
+	if len(probe.charged) != 2 || probe.charged[0] != (kernel.BackingIOStats{Writes: 1, WriteBytes: 1}) || probe.charged[1] != (kernel.BackingIOStats{Reads: 1, ReadBytes: 1}) {
+		t.Fatalf("charges = %+v, want one byte written and one read", probe.charged)
+	}
+}
+
 func TestInterruptedAppendKeepsPosition(t *testing.T) {
 	for _, opts := range []string{"", moptDisableFileHandleSharing} {
 		t.Run(opts, func(t *testing.T) {

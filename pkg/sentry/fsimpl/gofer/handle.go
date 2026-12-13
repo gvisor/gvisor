@@ -53,12 +53,17 @@ func (h *handle) readToBlocksAt(ctx context.Context, dsts safemem.BlockSeq, offs
 	if dsts.IsEmpty() {
 		return 0, nil
 	}
-	var backingBytes uint64
-	account, grant, err := h.storage.beginBackingIO(ctx, kernel.BackingRead)
+	read, err := h.admitIO(ctx, kernel.BackingRead)
 	if err != nil {
 		return 0, err
 	}
-	defer func() { h.finishBackingRead(account, grant, backingBytes) }()
+	return read.readAt(ctx, dsts, offset)
+}
+
+func (r admittedHandle) readAt(ctx context.Context, dsts safemem.BlockSeq, offset uint64) (n uint64, err error) {
+	h := r.h
+	var backingBytes uint64
+	defer func() { h.finishBackingRead(r.account, r.grant, backingBytes) }()
 	if h.fd >= 0 {
 		ctx.UninterruptibleSleepStart()
 		n, err = hostfd.Preadv2(h.fd, dsts, int64(offset), 0 /* flags */)
@@ -73,29 +78,29 @@ func (h *handle) readToBlocksAt(ctx context.Context, dsts safemem.BlockSeq, offs
 	return n, err
 }
 
-type admittedWrite struct {
+type admittedHandle struct {
 	h       *handle
 	account kernel.TaskIOAccounting
 	grant   *backingIO
 }
 
-func (h *handle) admitWrite(ctx context.Context) (admittedWrite, error) {
-	account, grant, err := h.storage.beginBackingIO(ctx, kernel.BackingWrite)
-	return admittedWrite{h: h, account: account, grant: grant}, err
+func (h *handle) admitIO(ctx context.Context, op kernel.BackingIOOperation) (admittedHandle, error) {
+	account, grant, err := h.storage.beginBackingIO(ctx, op)
+	return admittedHandle{h: h, account: account, grant: grant}, err
 }
 
 func (h *handle) writeFromBlocksAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (n uint64, err error) {
 	if srcs.IsEmpty() {
 		return 0, nil
 	}
-	write, err := h.admitWrite(ctx)
+	write, err := h.admitIO(ctx, kernel.BackingWrite)
 	if err != nil {
 		return 0, err
 	}
 	return write.writeAt(ctx, srcs, offset)
 }
 
-func (w admittedWrite) writeAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (n uint64, err error) {
+func (w admittedHandle) writeAt(ctx context.Context, srcs safemem.BlockSeq, offset uint64) (n uint64, err error) {
 	h := w.h
 	defer func() { h.finishBackingWrite(w.account, w.grant, n) }()
 	if h.fd >= 0 {
