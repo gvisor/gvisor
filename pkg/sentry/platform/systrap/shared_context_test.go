@@ -440,6 +440,30 @@ func TestCreateSysmsgThreadDeadClone(t *testing.T) {
 	}
 }
 
+func TestUnpublishedSubprocessDeathLeavesContextsUntouched(t *testing.T) {
+	const size = maxGuestContexts * sysmsg.AllocatedSizeofThreadContextStruct
+	addr, errno := hostsyscall.RawSyscall6(
+		unix.SYS_MMAP,
+		0,
+		size,
+		unix.PROT_READ|unix.PROT_WRITE,
+		unix.MAP_PRIVATE|unix.MAP_ANONYMOUS,
+		0, 0)
+	if errno != 0 {
+		t.Fatalf("mmap context region: %v", errno)
+	}
+	defer hostsyscall.RawSyscallErrno(unix.SYS_MUNMAP, addr, size, 0)
+
+	s := &subprocess{threadContextRegion: addr}
+	s.markDead()
+	if !s.dead.Load() {
+		t.Fatalf("expected subprocess to be marked dead after markDead()")
+	}
+	if got := s.getThreadContextFromID(0).State.Get(); got != sysmsg.ContextStateNone {
+		t.Fatalf("thread context state: got %v, want %v", got, sysmsg.ContextStateNone)
+	}
+}
+
 func TestSyscallThreadKillMarksSubprocessDead(t *testing.T) {
 	sc := newTestSharedContext(t)
 	s := sc.subprocess
