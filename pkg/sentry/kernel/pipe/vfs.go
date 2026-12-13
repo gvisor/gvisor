@@ -359,6 +359,10 @@ type fixedOffsetSpliceReader interface {
 	FixedSpliceOffset() int64
 }
 
+type pageOffsetSpliceReader interface {
+	SplicePreservesPageOffset() bool
+}
+
 // SpliceSource holds the input position for one splice, including waits.
 type SpliceSource struct {
 	file       *vfs.FileDescription
@@ -388,8 +392,24 @@ func NewSpliceSource(ctx context.Context, in *vfs.FileDescription, off int64) Sp
 	return src
 }
 
+func (src *SpliceSource) pageOffset() int64 {
+	if src.Offset < 0 || !src.file.Options().SpliceFromPageCache {
+		return 0
+	}
+	off := src.Offset & int64(hostarch.PageMask)
+	if off == 0 {
+		return 0
+	}
+	if r, ok := src.file.Impl().(pageOffsetSpliceReader); ok && !r.SplicePreservesPageOffset() {
+		return 0
+	}
+	return off
+}
+
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
 func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, src *SpliceSource, count int64, flags int32) (int64, error) {
+	// A source may need a blocking filesystem lookup to determine its layout.
+	pageOff := src.pageOffset()
 	fd.pipe.mu.Lock()
 	if err := fd.waitWritableLocked(ctx, flags); err != nil {
 		fd.pipe.mu.Unlock()
@@ -400,9 +420,8 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, src *SpliceSource, c
 	}
 
 	in := src.file
-	var pageOff int64
-	if src.Offset >= 0 && in.Options().SpliceFromPageCache && in.StatusFlags()&linux.O_DIRECT == 0 {
-		pageOff = src.Offset & int64(hostarch.PageMask)
+	if pageOff != 0 && in.StatusFlags()&linux.O_DIRECT != 0 {
+		pageOff = 0
 	}
 	count = min(count, int64(fd.pipe.freeSlotsLocked())*int64(hostarch.PageSize)-pageOff)
 

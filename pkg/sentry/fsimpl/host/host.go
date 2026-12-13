@@ -152,6 +152,11 @@ type inode struct {
 	// negative FD, so code that makes these syscalls must check for -1 first.
 	hostFD int `state:"nosave"`
 
+	// Recompute the backing filesystem's splice behavior if hostFD is
+	// remapped on restore.
+	spliceOnce                sync.Once `state:"nosave"`
+	splicePreservesPageOffset bool      `state:"nosave"`
+
 	// restoreKey is used to identify the `hostFD` after a restore is performed.
 	restoreKey checkpoint.ResourceID
 
@@ -781,24 +786,6 @@ func (i *inode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentr
 	return i.open(ctx, d, rp.Mount(), fileType, opts.Flags)
 }
 
-func (i *inode) spliceFromPageCache(flags uint32) bool {
-	if !vfs.MayReadFileWithOpenFlags(flags) || flags&unix.O_DIRECT != 0 {
-		return false
-	}
-	var statFS unix.Statfs_t
-	if err := unix.Fstatfs(i.hostFD, &statFS); err != nil {
-		// Don't fail an import if we can't identify the backing filesystem.
-		return false
-	}
-	// Procfs and kernfs generate data in fresh pipe pages even for S_IFREG.
-	switch statFS.Type {
-	case linux.PROC_SUPER_MAGIC, linux.SYSFS_MAGIC, linux.CGROUP_SUPER_MAGIC, linux.CGROUP2_SUPER_MAGIC:
-		return false
-	default:
-		return true
-	}
-}
-
 // Supported flags for Open.
 //
 // TODO(gvisor.dev/issue/2601): Support O_NONBLOCK by adding RWF_NOWAIT to pread/pwrite calls.
@@ -831,7 +818,7 @@ func (i *inode) open(ctx context.Context, d *kernfs.Dentry, mnt *vfs.Mount, file
 		vfsfd := &fd.vfsfd
 		if err := vfsfd.Init(fd, flags, auth.CredentialsFromContext(ctx), mnt, d.VFSDentry(), &vfs.FileDescriptionOptions{
 			SpecialFile:         linux.FileMode(fileType).IsSpecialFile(),
-			SpliceFromPageCache: fileType == unix.S_IFREG && i.spliceFromPageCache(openFlags),
+			SpliceFromPageCache: fileType == unix.S_IFREG && vfs.MayReadFileWithOpenFlags(openFlags) && openFlags&unix.O_DIRECT == 0,
 		}); err != nil {
 			return nil, err
 		}
@@ -952,6 +939,25 @@ func (f *fileDescription) Allocate(ctx context.Context, mode, offset, length uin
 		return linuxerr.EPERM
 	}
 	return unix.Fallocate(f.inode.hostFD, uint32(mode), int64(offset), int64(length))
+}
+
+// SplicePreservesPageOffset checks the backing filesystem lazily since
+// fstatfs on a donated FD can block on a userspace filesystem.
+func (f *fileDescription) SplicePreservesPageOffset() bool {
+	i := f.inode
+	i.spliceOnce.Do(func() {
+		var statFS unix.Statfs_t
+		if i.hostFD < 0 || unix.Fstatfs(i.hostFD, &statFS) != nil {
+			return
+		}
+		// Procfs and kernfs generate data in fresh pipe pages even for S_IFREG.
+		switch statFS.Type {
+		case linux.PROC_SUPER_MAGIC, linux.SYSFS_MAGIC, linux.CGROUP_SUPER_MAGIC, linux.CGROUP2_SUPER_MAGIC:
+			return
+		}
+		i.splicePreservesPageOffset = true
+	})
+	return i.splicePreservesPageOffset
 }
 
 // PRead implements vfs.FileDescriptionImpl.PRead.

@@ -137,9 +137,9 @@ type FileDescriptionOptions struct {
 	// If DenySpliceIn is true, splice into descriptor isn't allowed.
 	DenySpliceIn bool
 
-	// SpliceFromPageCache indicates that buffered splice reads preserve the
-	// offset within the source page. Other reads fill fresh pipe pages from
-	// offset zero.
+	// SpliceFromPageCache indicates that buffered splice reads may preserve
+	// the offset within the source page. Implementations that need a lookup
+	// to decide can refine this at splice time with SplicePreservesPageOffset() bool.
 	SpliceFromPageCache bool
 
 	// If SpecialFile is true, this file description is for a special file.
