@@ -935,6 +935,41 @@ func TestPurgeOfExpiredElementsKeepsTheStoreIntact(t *testing.T) {
 	}
 }
 
+func TestHashNetNetRangeKeysKeepBothAddresses(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	create(t, r, "pairs", "hash:net,net", FamilyIPv4, func(p *CreateParams) {
+		p.Given, p.Bitmask = GivenBitmask, ip4("255.255.255.0")
+	})
+	pair := Element{Has: HasIP | HasIP2, IP: ip4("192.0.2.1"), IP2: ip4("198.51.100.1")}
+	for _, dimension := range []Present{HasIPTo, HasIP2To} {
+		e := pair
+		e.Has |= dimension
+		e.IPTo, e.IP2To = ip4("192.0.2.2"), ip4("198.51.100.2")
+		if got := uadt(r, "pairs", AdtAdd, e, 0); got != 0 {
+			t.Fatalf("add range %x = %d", dimension, got)
+		}
+		last := pair
+		if dimension == HasIPTo {
+			last.IP = e.IPTo
+		} else {
+			last.IP2 = e.IP2To
+		}
+		got := listAll(t, r, "pairs")
+		if len(got) != 2 || got[0].IP != pair.IP || got[0].IP2 != pair.IP2 || got[1].IP != last.IP || got[1].IP2 != last.IP2 {
+			t.Fatalf("range %x listed %v, want %v and %v", dimension, got, pair, last)
+		}
+		if got := uadt(r, "pairs", AdtDel, e, 0); got != 0 {
+			t.Fatalf("delete range %x = %d", dimension, got)
+		}
+	}
+	if got := uadt(r, "pairs", AdtAdd, pair, 0); got != 0 {
+		t.Fatalf("add single pair = %d", got)
+	}
+	if got := listAll(t, r, "pairs"); len(got) != 1 || got[0].IP != ip4("192.0.2.0") || got[0].IP2 != ip4("198.51.100.0") {
+		t.Errorf("single pair = %v, want both addresses masked", got)
+	}
+}
+
 func TestHashIPRangeMasksOnlyTheStartingAddress(t *testing.T) {
 	for _, tc := range []struct {
 		mask        string

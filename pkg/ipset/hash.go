@@ -566,11 +566,11 @@ func (s *Set) hashUadt(adt Adt, e *Element, flags uint32) int {
 			return ret
 		}
 	}
-	bitmask := spec.bitmask && spec.ipNet
+	singleBitmask := spec.bitmask && spec.ipNet && !first.ranged && !second.ranged
 
 	makeKey := func(a, b component, p uint16) hashKey {
 		k := hashKey{ip: a.addr, ip2: b.addr, port: p, proto: proto}
-		if bitmask {
+		if singleBitmask {
 			k.ip, k.ip2 = k.ip.and(s.bitmask), k.ip2.and(s.bitmask)
 		}
 		if spec.ipNet {
