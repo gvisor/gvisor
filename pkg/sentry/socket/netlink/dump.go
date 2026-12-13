@@ -144,27 +144,25 @@ func (d *dumpState) setChunk(chunk *nlmsg.MessageSet, more bool, err *syserr.Err
 	}
 }
 
-// flush sends at most one datagram, retaining it when the receive queue is
-// full. If it is the final data chunk, the terminator follows on the next
-// read. A permanently oversized chunk ends the dump with EMSGSIZE.
+// flush queues the data and, if the dump is complete, its terminator in a
+// separate datagram. A full receive queue leaves unsent datagrams pending.
 //
 // +checklocks:d.mu
 func (d *dumpState) flush(ctx context.Context, sender transport.Sender) {
 	if len(d.pending) != 0 {
-		err := sendDumpDatagram(ctx, sender, d.pending)
-		if err == syserr.ErrWouldBlock {
+		switch err := sendDumpDatagram(ctx, sender, d.pending); err {
+		case nil:
+			d.pending = nil
+		case syserr.ErrWouldBlock:
+			return
+		case syserr.ErrMessageTooLong:
+			d.cancel()
+			d.terminalFlags = linux.NLM_F_MULTI
+			d.result = -int32(err.ToLinux())
+		default:
+			d.cancel()
 			return
 		}
-		d.pending = nil
-		if err == nil {
-			return
-		}
-		d.cancel()
-		if err != syserr.ErrMessageTooLong {
-			return
-		}
-		d.terminalFlags = linux.NLM_F_MULTI
-		d.result = -int32(err.ToLinux())
 	}
 	if d.terminalFlags == 0 {
 		return

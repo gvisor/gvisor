@@ -101,6 +101,22 @@ func TestDumpContinuesOnlyAfterConsuming(t *testing.T) {
 	}
 }
 
+func TestCompletedDumpAllowsNextDumpBeforeRead(t *testing.T) {
+	s := dumpTestSocket(t)
+	ctx := context.Background()
+	for _, seq := range []uint32{21, 22} {
+		if err := s.StartDump(ctx, nlmsg.NewMessageSet(11, seq), &numberedDump{next: 1, end: 2}); err != nil {
+			t.Fatalf("start dump %d before reading replies: %v", seq, err)
+		}
+	}
+	for _, seq := range []uint32{21, 22} {
+		want := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: seq, PortID: 11}
+		receiveDumpMessage(t, s, false, want, 1)
+		want.Type = linux.NLMSG_DONE
+		receiveDumpMessage(t, s, false, want, 0)
+	}
+}
+
 func TestDumpRestoreTerminatesInterruptedSequence(t *testing.T) {
 	s := dumpTestSocket(t)
 	ctx := context.Background()
