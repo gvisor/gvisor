@@ -970,25 +970,18 @@ func (n *nic) isInGroup(addr netip.Addr) bool {
 	return false
 }
 
+// AdmitInboundPackets reports whether the peer can accept a batch for delivery.
 func AdmitInboundPackets(d NetworkDispatcher, pkts PacketBufferList) bool {
-	var n *nic
 	switch v := d.(type) {
 	case *nic:
-		n = v
+		return v.Enabled()
 	case *bridgePort:
-		n = v.nic
+		return v.nic.Enabled()
 	case interface{ AdmitInboundPackets(PacketBufferList) bool }:
 		return v.AdmitInboundPackets(pkts)
 	default:
 		return d != nil
 	}
-	if n.Enabled() {
-		return true
-	}
-	for _, pkt := range pkts.AsSlice() {
-		n.stats.disabledRx.recordPacket(uint64(pkt.Size()))
-	}
-	return false
 }
 
 func (n *nic) accountRxPacket(pkt *PacketBuffer) (LinkEndpointCapabilities, bool) {

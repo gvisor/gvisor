@@ -150,8 +150,15 @@ func TestVethDropsToDisabledPeer(t *testing.T) {
 		if got, want := *ifaces[1].Stats, (inet.LinkStats{7: 1}); got != want {
 			t.Errorf("sender counters = %v, want only one TX drop", got)
 		}
-		if got, want := *ifaces[2].Stats, (inet.LinkStats{6: 1}); got != want {
-			t.Errorf("peer counters = %v, want only one RX drop", got)
+		if got := *ifaces[2].Stats; got != (inet.LinkStats{}) {
+			t.Errorf("disabled peer counters = %v, want zero", got)
+		}
+
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(make([]byte, 64))})
+		defer pkt.DecRef()
+		rx.InjectInbound(0, pkt)
+		if got := *s.Interfaces()[2].Stats; got != (inet.LinkStats{6: 1}) {
+			t.Errorf("peer counters after delivery while disabled = %v, want one RX drop", got)
 		}
 	})
 }
