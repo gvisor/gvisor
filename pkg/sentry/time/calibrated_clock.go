@@ -50,8 +50,8 @@ type CalibratedClock struct {
 	// +checklocks:mu
 	ready bool
 
-	// An ordinary first sample, unlike a boot retry, can seed a short
-	// restore interval before the first full calibration.
+	// An ordinary sample or a sample from a previously ready clock can
+	// seed a short restore interval. Unvalidated boot retries cannot.
 	//
 	// +checklocks:mu
 	ordinaryAnchor bool
@@ -427,6 +427,7 @@ func (c *CalibratedClocks) Park() {
 	for _, clock := range [...]*CalibratedClock{c.monotonic, c.monotonicRaw} {
 		if clock != nil {
 			clock.mu.Lock()
+			clock.ordinaryAnchor = clock.ordinaryAnchor || clock.ready
 			clock.retireParams()
 			clock.mu.Unlock()
 		}

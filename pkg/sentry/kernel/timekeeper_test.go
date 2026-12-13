@@ -106,6 +106,12 @@ func (c *driftingClocks) Update(parked bool) sentrytime.UpdateResult {
 	}
 }
 
+func (c *driftingClocks) Park() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.drift = 0
+}
+
 // GetTime implements sentrytime.Clocks.GetTime.
 func (c *driftingClocks) GetTime(id sentrytime.ClockID) (int64, error) {
 	now, err := c.mockClocks.GetTime(id)
@@ -834,6 +840,25 @@ func TestTimekeeperTimerLifecycle(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTimekeeperPauseRetiresCorrectionBeforeSave(t *testing.T) {
+	tk, params := stateTestClocklessTimekeeper(t)
+	synctest.Test(t, func(t *testing.T) {
+		c := &driftingClocks{}
+		tk.SetClocks(c, params)
+		defer tk.Destroy()
+
+		c.mu.Lock()
+		c.monotonic = time.Second.Nanoseconds()
+		c.drift = -100_000
+		c.mu.Unlock()
+		tk.Pause()
+		tk.beforeSave()
+		if got, want := tk.saveMonotonic, time.Second.Nanoseconds(); got != want {
+			t.Errorf("saved monotonic time = %d, want reference time %d", got, want)
+		}
+	})
 }
 
 // TestTimekeeperPauseWaitsForInFlightAfterFunc tests that Pause() blocks until

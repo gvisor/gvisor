@@ -399,9 +399,7 @@ func (t *Timekeeper) startUpdater(params *VDSOParamPage) {
 				if t.refs.Load() != 0 {
 					t.updaterState.Store(updaterActive)
 				} else {
-					if c, ok := t.clocks.(interface{ Park() }); ok {
-						c.Park()
-					}
+					t.parkClocks()
 					t.updateMu.Unlock()
 					continue
 				}
@@ -480,11 +478,19 @@ func (t *Timekeeper) Destroy() {
 	t.activeAfterFuncs.Wait()
 }
 
+// parkClocks retires short-lived corrections while the updater is inactive.
+func (t *Timekeeper) parkClocks() {
+	if c, ok := t.clocks.(interface{ Park() }); ok {
+		c.Park()
+	}
+}
+
 // Pause stops both clock updates and the AfterFunc scheduler, and waits for any
 // active AfterFunc callbacks to finish.
 func (t *Timekeeper) Pause() {
 	t.mu.Lock()
 	t.stopUpdater()
+	t.parkClocks()
 	t.stopAfterFuncSchedulerLocked()
 	t.mu.Unlock()
 
