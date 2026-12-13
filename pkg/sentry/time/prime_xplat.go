@@ -158,7 +158,7 @@ func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
 
 func (p *PrimedCalibratedClocks) updateDelegated(parked bool) UpdateResult {
 	var res UpdateResult
-	res.Monotonic, res.MonotonicOk = p.inner.monotonic.Update(parked && !p.inner.monotonic.provisional())
+	res.Monotonic, res.MonotonicOk = p.inner.monotonic.Update(parked)
 	res.Realtime, res.RealtimeOk = p.inner.realtime.update(parked, ReferenceNS(ApproxUpdateInterval))
 	if p.inner.monotonicRaw != nil {
 		res.MonotonicRaw, res.MonotonicRawOk = p.inner.monotonicRaw.Update(parked)
@@ -339,6 +339,7 @@ func primeMonotonicFromSample(c *CalibratedClock, boot sample, newest sample, pa
 		BaseCycles: newest.after,
 	}
 	c.errorNS = 0
+	c.bootCorrection = true
 	c.ready = true
 	return c.params, true
 }
@@ -408,6 +409,7 @@ func primeFirstSampleWithKnownFreq(c *CalibratedClock, freq uint64) (Parameters,
 		BaseCycles: newest.after,
 	}
 	c.errorNS = 0
+	c.bootCorrection = c.ref.clockID == Monotonic
 	c.ready = true
 	return c.params, true
 }
