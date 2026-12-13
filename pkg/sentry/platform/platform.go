@@ -239,6 +239,8 @@ const (
 	FaultLatchPreserve
 	// FaultLatchClearAddress records the syndrome with the guest saved address cleared.
 	FaultLatchClearAddress
+	// FaultLatchClear replaces the saved address and syndrome with zero.
+	FaultLatchClear
 )
 
 // SignalFrameRecord returns the hardware fault record to write to a signal
@@ -247,6 +249,9 @@ func (f Fault) SignalFrameRecord() arch.HardwareFault {
 	switch f.LatchPolicy {
 	case FaultLatchPreserve:
 		return arch.HardwareFault{}
+	case FaultLatchClear:
+		f.Hardware.Syndrome = 0
+		fallthrough
 	case FaultLatchClearAddress:
 		f.Hardware.Address = 0
 	}

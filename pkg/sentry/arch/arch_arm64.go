@@ -199,7 +199,13 @@ func (c *Context64) Fork() *Context64 {
 }
 
 // SetFaultInfo implements Context.SetFaultInfo.
-func (c *Context64) SetFaultInfo(fault HardwareFault) { c.fault = fault }
+func (c *Context64) SetFaultInfo(fault HardwareFault) {
+	if hostarch.UntaggedUserAddr(hostarch.Addr(fault.Address)) >= maxAddr64 {
+		// The signal frame must not reveal which privileged mappings exist.
+		fault.Syndrome = hostarch.ESRLevel0TranslationFault(fault.Syndrome)
+	}
+	c.fault = fault
+}
 
 // General purpose registers usage on Arm64:
 // R0...R7: parameter/result registers.
