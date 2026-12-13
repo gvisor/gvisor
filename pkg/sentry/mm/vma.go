@@ -188,8 +188,14 @@ func (mm *MemoryManager) findAvailableLocked(length uint64, opts findAvailableOp
 	allowedAR := mm.applicationAddrRange()
 	if opts.Map32Bit {
 		allowedAR = allowedAR.Intersect(hostarch.AddrRange{map32Start, map32End})
-	} else if window := mm.layout.DefaultMapWindow(); !opts.Fixed && opts.Addr <= window {
-		allowedAR.End = window
+	} else if window := mm.layout.DefaultMapWindow(); opts.Addr <= window {
+		// Fixed mappings can cross the window, but their length must fit in it.
+		if length > uint64(window-allowedAR.Start) {
+			return 0, linuxerr.ENOMEM
+		}
+		if !opts.Fixed {
+			allowedAR.End = window
+		}
 	}
 
 	// Does the provided suggestion work?

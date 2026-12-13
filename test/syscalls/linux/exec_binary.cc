@@ -701,6 +701,67 @@ TEST(ElfTest, PureBssAtSubpageAddress) {
   }
 }
 
+ElfBinary<64> ElfWithLeadingEmptyLoad() {
+  ElfBinary<64> elf = StandardElf();
+  Elf64_Phdr empty = {};
+  empty.p_type = PT_LOAD;
+  empty.p_vaddr = elf.header.e_entry;
+  elf.phdrs.insert(elf.phdrs.begin(), empty);
+  elf.header.e_phnum = elf.phdrs.size();
+
+  // The file-backed segment starts at the program header table.
+  auto& text = elf.phdrs.back();
+  const size_t table_size = elf.phdrs.size() * sizeof(text);
+  text.p_offset = elf.header.e_phoff;
+  text.p_vaddr += text.p_offset;
+  text.p_filesz += table_size;
+  text.p_memsz = text.p_filesz;
+  elf.header.e_entry = text.p_vaddr + table_size;
+  return elf;
+}
+
+TEST(ElfTest, ProgramHeadersAfterEmptyLoad) {
+  const auto elf = ElfWithLeadingEmptyLoad();
+  TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
+  pid_t child;
+  int execve_errno;
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
+      ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
+  ASSERT_EQ(execve_errno, 0);
+  ASSERT_NO_ERRNO(WaitStopped(child));
+
+  auto auxv = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(absl::StrCat("/proc/", child, "/auxv"), O_RDONLY));
+  Elf64_auxv_t entry;
+  do {
+    ASSERT_THAT(ReadFd(auxv.get(), &entry, sizeof(entry)),
+                SyscallSucceedsWithValue(sizeof(entry)));
+    ASSERT_NE(entry.a_type, AT_NULL);
+  } while (entry.a_type != AT_PHDR);
+  EXPECT_EQ(entry.a_un.a_val, elf.phdrs.back().p_vaddr);
+}
+
+TEST(ElfTest, EmptyLoadOutsideAddressSpace) {
+  auto elf = ElfWithLeadingEmptyLoad();
+  elf.phdrs.front().p_vaddr = 1ULL << 60;
+  TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
+  pid_t child;
+  int execve_errno;
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
+      ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
+  if (IsRunningOnGvisor()) {
+    EXPECT_EQ(execve_errno, EINVAL);
+    return;
+  }
+  // As in UnalignedOffset, Linux has already committed the new mm.
+  ASSERT_EQ(execve_errno, 0);
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  ASSERT_TRUE(WIFSIGNALED(status)) << status;
+  EXPECT_EQ(WTERMSIG(status), SIGSEGV);
+}
+
 TEST(ElfTest, ZeroMemoryLoadSegment) {
   const size_t empty_offset = IsRunningOnGvisor() ? 4096 : kPageSize;
   const struct {

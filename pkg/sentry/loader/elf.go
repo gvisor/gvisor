@@ -404,7 +404,7 @@ type loadedELF struct {
 // Preconditions: f is an ELF file.
 func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescription, info elfInfo, sharedLoadOffset hostarch.Addr) (loadedELF, error) {
 	first := true
-	var start, end, mappedEnd hostarch.Addr
+	var start, end, mappedEnd, phdrAddr hostarch.Addr
 	var interpreter string
 	for _, phdr := range info.phdrs {
 		switch phdr.Type {
@@ -434,6 +434,9 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 				return loadedELF{}, linuxerr.ENOEXEC
 			}
 			mappedEnd = segmentEnd
+			if phdr.Off <= info.phdrOff && info.phdrOff-phdr.Off < phdr.Filesz {
+				phdrAddr = vaddr + hostarch.Addr(info.phdrOff-phdr.Off)
+			}
 
 		case elf.PT_INTERP:
 			if phdr.Filesz < 2 {
@@ -542,8 +545,13 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 		switch phdr.Type {
 		case elf.PT_LOAD:
 			if phdr.Memsz == 0 {
-				// No need to load segments with size 0, but
-				// they exist in some binaries.
+				// Empty loads can set brk without going through MMap. The
+				// ELF address must be in range without stripping pointer tags.
+				addr := offset + hostarch.Addr(phdr.Vaddr)
+				if ar, ok := m.CheckIORange(addr, 1); !ok || ar.Start != addr {
+					ctx.Infof("Empty PT_LOAD address %#x outside guest address space", addr)
+					return loadedELF{}, linuxerr.EINVAL
+				}
 				continue
 			}
 
@@ -554,15 +562,6 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 		}
 	}
 
-	// This assumes that the first segment contains the ELF headers. This
-	// may not be true in a malformed ELF, but Linux makes the same
-	// assumption.
-	phdrAddr, ok := start.AddLength(info.phdrOff)
-	if !ok {
-		ctx.Warningf("ELF start address %#x + phdr offset %#x overflows", start, info.phdrOff)
-		phdrAddr = 0
-	}
-
 	return loadedELF{
 		os:          info.os,
 		arch:        info.arch,
@@ -570,7 +569,7 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 		start:       start,
 		end:         end,
 		interpreter: interpreter,
-		phdrAddr:    phdrAddr,
+		phdrAddr:    offset + phdrAddr,
 		phdrSize:    info.phdrSize,
 		phdrNum:     len(info.phdrs),
 	}, nil

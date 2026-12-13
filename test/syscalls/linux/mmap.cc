@@ -407,6 +407,32 @@ TEST_F(MMapTest, MapFixed64) {
     }                                                               \
   } while (0)
 
+#if defined(__aarch64__)
+TEST_F(MMapTest, VA52DefaultMapWindow) {
+  SKIP_IF_NO_MAP_FIXED_NOREPLACE();
+  constexpr int kFlags = MAP_PRIVATE | MAP_ANONYMOUS;
+  constexpr uintptr_t kHigh = 1UL << 49;
+  const uintptr_t hint = Map(kHigh, kPageSize, PROT_NONE, kFlags, -1, 0);
+  ASSERT_THAT(hint, SyscallSucceeds());
+  SKIP_IF(hint != kHigh);
+  ASSERT_THAT(Unmap(), SyscallSucceeds());
+
+  const uintptr_t window = 1UL << (kPageSize == 16384 ? 47 : 48);
+  const uintptr_t stack = reinterpret_cast<uintptr_t>(&window);
+  // Native kernels can force 52-bit addresses even without a high hint.
+  SKIP_IF(!IsRunningOnGvisor() && stack >= window);
+  EXPECT_LT(stack, window);
+  const uintptr_t addr = Map(0, kPageSize, PROT_NONE, kFlags, -1, 0);
+  ASSERT_THAT(addr, SyscallSucceeds());
+  EXPECT_LT(addr, window);
+  ASSERT_THAT(Unmap(), SyscallSucceeds());
+
+  EXPECT_THAT(Map(window, window + kPageSize, PROT_NONE,
+                  kFlags | MAP_FIXED_NOREPLACE, -1, 0),
+              SyscallFailsWithErrno(ENOMEM));
+}
+#endif
+
 // MAP_FIXED_NOREPLACE gives us exactly the requested address when the range
 // is free.
 TEST_F(MMapTest, MapFixedNoReplaceEmpty) {
