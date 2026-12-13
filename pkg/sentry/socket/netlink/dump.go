@@ -35,7 +35,8 @@ const (
 type Dumper interface {
 	// DumpChunk appends complete messages whose combined aligned size is at
 	// most limit. One message may exceed the limit if it cannot be split.
-	// Reporting more requires appending at least one message.
+	// Reporting more requires appending at least one message. The socket
+	// takes ownership of chunk.Messages on success.
 	DumpChunk(ctx context.Context, chunk *nlmsg.MessageSet, limit int) (more bool, err *syserr.Error)
 
 	// DumpDone releases resources on completion or cancellation.
@@ -45,6 +46,31 @@ type Dumper interface {
 // MessageSize returns the size of a message including its alignment padding.
 func MessageSize(m *nlmsg.Message) int {
 	return (len(m.Buffer()) + linux.NLMSG_ALIGNTO - 1) &^ (linux.NLMSG_ALIGNTO - 1)
+}
+
+// messageSetDump drains a protocol's snapshot without splitting a record or
+// keeping already delivered messages alive.
+type messageSetDump struct {
+	messages []*nlmsg.Message
+}
+
+func (d *messageSetDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit int) (bool, *syserr.Error) {
+	n := 0
+	for _, m := range d.messages {
+		size := MessageSize(m)
+		if n != 0 && size > limit {
+			break
+		}
+		limit -= size
+		n++
+	}
+	chunk.Messages = d.messages[:n:n]
+	d.messages = d.messages[n:]
+	return len(d.messages) != 0, nil
+}
+
+func (d *messageSetDump) DumpDone() {
+	d.messages = nil
 }
 
 type dumpState struct {
@@ -107,12 +133,14 @@ func (s *Socket) StartDump(ctx context.Context, ms *nlmsg.MessageSet, dumper Dum
 	return nil
 }
 
-func (s *Socket) dumpAfterRecv(ctx context.Context, recvLen int64, peek bool) {
+func (s *Socket) dumpAfterRecv(ctx context.Context, recvLen int64) {
 	d := &s.dump
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.maxRecvLen = max(d.maxRecvLen, int(min(recvLen, maxDumpChunkBytes)))
-	if peek {
+	// Linux refills at the low watermark even when MSG_PEEK left the
+	// datagram in the queue (net/netlink/af_netlink.c:netlink_recvmsg).
+	if !d.busy() || s.connection.SendQueuedSize() > s.connection.SendMaxQueueSize()/2 {
 		return
 	}
 	if len(d.pending) == 0 && d.dumper != nil {
@@ -132,9 +160,10 @@ func (d *dumpState) setChunk(chunk *nlmsg.MessageSet, more bool, err *syserr.Err
 	if err != nil {
 		d.result = -int32(err.ToLinux())
 	} else if len(chunk.Messages) != 0 {
-		d.pending = make([][]byte, 0, len(chunk.Messages))
-		for _, m := range chunk.Messages {
-			d.pending = append(d.pending, m.Finalize())
+		d.pending = make([][]byte, len(chunk.Messages))
+		for i, m := range chunk.Messages {
+			d.pending[i] = m.Finalize()
+			chunk.Messages[i] = nil
 		}
 	}
 	if !more || err != nil {

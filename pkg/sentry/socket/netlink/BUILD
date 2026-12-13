@@ -48,6 +48,7 @@ go_test(
     size = "small",
     srcs = [
         "dump_lifecycle_test.go",
+        "dump_protocol_test.go",
         "dump_test.go",
     ],
     embed = [":netlink"],
@@ -55,11 +56,14 @@ go_test(
         "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/marshal/primitive",
+        "//pkg/sentry/inet",
         "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/sentry/socket/netlink/route",
         "//pkg/sentry/socket/unix/transport",
         "//pkg/sentry/vfs",
         "//pkg/state",
         "//pkg/syserr",
         "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )

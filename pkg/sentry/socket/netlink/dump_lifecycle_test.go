@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
+	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -49,10 +50,20 @@ func restoreDumpTestSocket(t *testing.T, s *Socket) *Socket {
 	return restored
 }
 
-func fillDumpReceiveQueue(t *testing.T, s *Socket) {
+// NewProtocolDumpTestSocket connects a netlink protocol to a test network.
+func NewProtocolDumpTestSocket(t *testing.T, protocol Protocol, stack inet.Stack) *Socket {
+	t.Helper()
+	s := dumpTestSocket(t)
+	s.protocol = protocol
+	s.netns = inet.NewRootNamespace(stack, nil, nil)
+	return s
+}
+
+// FillDumpReceiveQueue leaves free bytes available after a single datagram.
+func FillDumpReceiveQueue(t *testing.T, s *Socket, free int64) {
 	t.Helper()
 	ctx := context.Background()
-	buf := make([]byte, s.connection.SendMaxQueueSize())
+	buf := make([]byte, s.connection.SendMaxQueueSize()-free)
 	_, notify, err := s.connection.Send(ctx, [][]byte{buf}, transport.ControlMessages{}, transport.Address{Addr: "0"})
 	if err != nil {
 		t.Fatalf("fill receive queue: %v", err)
@@ -85,8 +96,10 @@ func TestDumpRestorePreservesBlockedTerminalError(t *testing.T) {
 	}
 	want := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: seq, PortID: portID}
 	receiveDumpMessage(t, s, false, want, 1)
-	fillDumpReceiveQueue(t, s)
-	s.dumpAfterRecv(ctx, 512, false)
+	// At the low watermark, leave too little space for the 20-byte DONE.
+	s.connection.SetSendBufferSize(24)
+	FillDumpReceiveQueue(t, s, 12)
+	s.dumpAfterRecv(ctx, 512)
 
 	restored := restoreDumpTestSocket(t, s)
 	var discard [1]byte
@@ -101,7 +114,7 @@ func TestDumpRestoreMarksUnqueuedFinalDataInterrupted(t *testing.T) {
 	s := dumpTestSocket(t)
 	ctx := context.Background()
 	const portID, seq = 72, 44
-	fillDumpReceiveQueue(t, s)
+	FillDumpReceiveQueue(t, s, 0)
 	if err := s.StartDump(ctx, nlmsg.NewMessageSet(portID, seq), &numberedDump{next: 1, end: 2}); err != nil {
 		t.Fatalf("start dump: %v", err)
 	}
@@ -190,6 +203,7 @@ func TestActiveDumpRejectsEagerMultipartButNotSingleReply(t *testing.T) {
 	}
 	wantFollowup := linux.NetlinkMessageHeader{Type: linux.NLMSG_MIN_TYPE, Flags: linux.NLM_F_MULTI, Seq: followup.Seq, PortID: 0}
 	receiveDumpMessage(t, s, false, wantFollowup, 55)
+	s.dumpAfterRecv(ctx, 512)
 	wantFollowup.Type = linux.NLMSG_DONE
 	receiveDumpMessage(t, s, false, wantFollowup, 0)
 }
