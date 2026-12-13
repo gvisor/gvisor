@@ -1181,6 +1181,9 @@ TEST(NetlinkRouteTest, GetRouteDump) {
   req.hdr.nlmsg_seq = kSeq;
   req.rtm.rtm_family = AF_UNSPEC;
 
+  // A fresh Linux network namespace may have only local routes. Hostinet
+  // reports the routes from that namespace, too.
+  const bool host_routes = !IsRunningOnGvisor() || IsRunningWithHostinet();
   bool routeFound = false;
   bool dstFound = true;
   bool defaultRouteDstFound = false;
@@ -1226,10 +1229,8 @@ TEST(NetlinkRouteTest, GetRouteDump) {
 
         std::cout << std::endl;
 
-        // If the test is running in a new network namespace, it will have only
-        // the local route table.
         if (msg->rtm_table == RT_TABLE_MAIN ||
-            (!IsRunningOnGvisor() && msg->rtm_table == RT_TABLE_LOCAL)) {
+            (host_routes && msg->rtm_table == RT_TABLE_LOCAL)) {
           routeFound = true;
           if (msg->rtm_dst_len) {
             dstFound = rtDstFound && dstFound;
@@ -1239,9 +1240,7 @@ TEST(NetlinkRouteTest, GetRouteDump) {
         }
       },
       false));
-  // At least one route found in main route table.
   EXPECT_TRUE(routeFound);
-  // Found RTA_DST for each route in main table.
   EXPECT_TRUE(dstFound);
   // RTA_DST should not be present for default routes.
   EXPECT_FALSE(defaultRouteDstFound);
