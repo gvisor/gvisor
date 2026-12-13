@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -540,18 +541,78 @@ func TestSeccompNotifyEBUSYFallsBackToPtrace(t *testing.T) {
 		t.Skip("running inside the seccomp-notify busy child process")
 	}
 
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSeccompNotifyEBUSYChild$", "-test.v", "-test.timeout=30s")
-	cmd.Env = append(os.Environ(), seccompNotifyBusyChildEnv+"=1")
-	out, err := cmd.CombinedOutput()
-	if bytes.Contains(out, []byte("--- SKIP: TestSeccompNotifyEBUSYChild")) {
+	out, exitErr := runSeccompNotifyBusyChild("1")
+	skipped, err := seccompNotifyBusyChildResult(out, exitErr)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if skipped {
 		t.Skipf("child skipped:\n%s", out)
 	}
-	if err != nil {
-		t.Fatalf("seccomp-notify busy child failed: %v\n%s", err, out)
+}
+
+func runSeccompNotifyBusyChild(mode string) ([]byte, error) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSeccompNotifyEBUSYChild$", "-test.v", "-test.timeout=30s")
+	cmd.Env = append(os.Environ(), seccompNotifyBusyChildEnv+"="+mode)
+	return cmd.CombinedOutput()
+}
+
+var seccompNotifyBusyChildStatus = regexp.MustCompile(`(?m)^--- (PASS|SKIP): TestSeccompNotifyEBUSYChild \([0-9]+\.[0-9]+s\)$`)
+
+func seccompNotifyBusyChildResult(out []byte, exitErr error) (bool, error) {
+	if exitErr != nil {
+		return false, fmt.Errorf("seccomp-notify busy child failed: %w", exitErr)
 	}
-	if !bytes.Contains(out, []byte("--- PASS: TestSeccompNotifyEBUSYChild")) {
-		t.Fatalf("seccomp-notify busy child did not complete:\n%s", out)
+	status := seccompNotifyBusyChildStatus.FindSubmatch(out)
+	if status == nil {
+		return false, errors.New("seccomp-notify busy child did not complete")
 	}
+	return string(status[1]) == "SKIP", nil
+}
+
+func TestSeccompNotifyBusyChildResult(t *testing.T) {
+	const (
+		subtestSkip  = "    --- SKIP: TestSeccompNotifyEBUSYChild/WorkerStackRollback (0.00s)\n"
+		topLevelPass = "--- PASS: TestSeccompNotifyEBUSYChild (0.01s)\n"
+		topLevelSkip = "--- SKIP: TestSeccompNotifyEBUSYChild (0.01s)\n"
+	)
+	for _, tc := range []struct {
+		name        string
+		out         string
+		exitErr     error
+		wantSkipped bool
+		wantErr     bool
+	}{
+		{name: "FailedSibling", out: subtestSkip + "    --- FAIL: TestSeccompNotifyEBUSYChild/ExitEventIsReaped (0.00s)\n--- FAIL: TestSeccompNotifyEBUSYChild (0.01s)\nFAIL\n", exitErr: unix.EINVAL, wantErr: true},
+		{name: "PassedParent", out: subtestSkip + topLevelPass + "PASS\n"},
+		{name: "SkippedParent", out: topLevelSkip + "PASS\n", wantSkipped: true},
+		{name: "FailedExit", out: topLevelSkip + "FAIL\n", exitErr: unix.EINVAL, wantErr: true},
+		{name: "MissingTopLevelResult", out: subtestSkip + "PASS\n", wantErr: true},
+		{name: "SubtestPassOnly", out: "    --- PASS: TestSeccompNotifyEBUSYChild/WorkerStackRollback (0.00s)\nPASS\n", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			skipped, err := seccompNotifyBusyChildResult([]byte(tc.out), tc.exitErr)
+			if skipped != tc.wantSkipped || (err != nil) != tc.wantErr || (tc.exitErr != nil && !errors.Is(err, tc.exitErr)) {
+				t.Errorf("child result = (skipped: %t, err: %v), want (skipped: %t, error present: %t, exit error: %v)\n%s", skipped, err, tc.wantSkipped, tc.wantErr, tc.exitErr, tc.out)
+			}
+		})
+	}
+}
+
+func TestSeccompNotifyBusyChildPidfdProbe(t *testing.T) {
+	t.Run("Unavailable", func(t *testing.T) {
+		out, exitErr := runSeccompNotifyBusyChild("pidfd-open-enosys")
+		if skipped, err := seccompNotifyBusyChildResult(out, exitErr); err != nil || !skipped {
+			t.Fatalf("missing pidfd_open: got (skipped: %t, err: %v), want top-level skip\n%s", skipped, err, out)
+		}
+	})
+	t.Run("UnexpectedError", func(t *testing.T) {
+		out, exitErr := runSeccompNotifyBusyChild("pidfd-open-einval")
+		skipped, err := seccompNotifyBusyChildResult(out, exitErr)
+		if _, failed := errors.AsType[*exec.ExitError](err); skipped || !failed || !bytes.Contains(out, []byte("pidfd_open(self): "+unix.EINVAL.Error())) {
+			t.Fatalf("unexpected pidfd_open error: got (skipped: %t, err: %v), want failed child reporting EINVAL\n%s", skipped, err, out)
+		}
+	})
 }
 
 // TestSeccompNotifyEBUSYChild verifies that the stub threads of guest address
@@ -561,9 +622,30 @@ func TestSeccompNotifyEBUSYFallsBackToPtrace(t *testing.T) {
 // process created after the last listener FD of the chain closes installs a
 // seccomp-notify listener again.
 func TestSeccompNotifyEBUSYChild(t *testing.T) {
-	if os.Getenv(seccompNotifyBusyChildEnv) == "" {
-		t.Skip("runs only as a child of TestSeccompNotifyEBUSYFallsBackToPtrace")
+	pidfdOpen := unix.PidfdOpen
+	switch os.Getenv(seccompNotifyBusyChildEnv) {
+	case "":
+		t.Skip("runs only in a seccomp-notify busy child process")
+	case "pidfd-open-enosys":
+		pidfdOpen = func(int, int) (int, error) { return -1, unix.ENOSYS }
+	case "pidfd-open-einval":
+		pidfdOpen = func(int, int) (int, error) { return -1, unix.EINVAL }
 	}
+
+	// Probe independently of the constructor. A wait on self returns ECHILD
+	// if the host recognizes P_PIDFD, and EINVAL on Linux 5.3.
+	fd, err := pidfdOpen(os.Getpid(), 0)
+	if errors.Is(err, unix.ENOSYS) {
+		t.Skipf("host cannot open a pidfd: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("pidfd_open(self): %v", err)
+	}
+	waitErr := waitBusyStubPidfd(fd, unix.WALL|unix.WEXITED|unix.WNOHANG)
+	if err := unix.Close(fd); err != nil {
+		t.Fatalf("close self pidfd: %v", err)
+	}
+
 	// A seccomp filter belongs to the thread that installs it, and the stub
 	// processes are created on the thread of this goroutine.
 	runtime.LockOSThread()
@@ -640,16 +722,6 @@ func TestSeccompNotifyEBUSYChild(t *testing.T) {
 		}
 	}
 
-	// Probe independently of the constructor. A wait on self returns ECHILD
-	// if the host recognizes P_PIDFD, and EINVAL on Linux 5.3.
-	fd, err := unix.PidfdOpen(os.Getpid(), 0)
-	if err != nil {
-		t.Fatalf("pidfd_open(self): %v", err)
-	}
-	waitErr := waitBusyStubPidfd(fd, unix.WALL|unix.WEXITED|unix.WNOHANG)
-	if err := unix.Close(fd); err != nil {
-		t.Fatalf("close self pidfd: %v", err)
-	}
 	switch waitErr {
 	case unix.ECHILD:
 	case unix.EINVAL:
