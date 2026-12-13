@@ -61,8 +61,9 @@ func (mm *MemoryManager) protectSwapFaultsLocked(pages map[hostarch.Addr]struct{
 }
 
 // SwapOut reclaims up to target bytes of private anonymous memory charged to
-// id. The caller must hold a user reference. A bounded pass limits the time
-// for which page faults and sentry I/O are excluded.
+// id. The caller must hold a user reference. The scan releases its locks
+// every 256 steps, including steps that find no candidate, so that page
+// faults and sentry I/O are excluded only briefly.
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
@@ -89,15 +90,13 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 	}
 	addr := start
 	budget := mm.curRSS / uint64(hostarch.PageSize)
-	for attempts := uint64(0); attempts < budget && reclaimed < target; {
-		if attempts == 256 {
+	for steps := 1; budget != 0 && reclaimed < target; steps++ {
+		if steps%256 == 0 {
 			mm.activeMu.Unlock()
 			mm.mappingMu.RUnlock()
 			mm.mappingMu.RLock()
 			mm.activeMu.Lock()
 			mm.protectSwapFaultsLocked(protected)
-			budget -= attempts
-			attempts = 0
 		}
 		pseg := mm.pmas.LowerBoundSegment(addr)
 		if !pseg.Ok() || pseg.Start() >= endScan || addr >= endScan {
@@ -133,7 +132,7 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 			deferred = true
 			continue
 		}
-		attempts++
+		budget--
 		mm.unmapASLocked(ar)
 		if err := mm.mf.SwapOut(off, id); err != nil {
 			lastErr = err
