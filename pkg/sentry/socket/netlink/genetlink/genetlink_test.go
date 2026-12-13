@@ -315,6 +315,72 @@ func TestControllerDumpAttributePolicy(t *testing.T) {
 	}
 }
 
+func TestFamilyHeaderInRequest(t *testing.T) {
+	var attrs nlmsg.NestedAttr
+	attrs.PutAttr(7, nlmsg.PutU8(42))
+	for _, tc := range []struct {
+		name      string
+		flags     uint16
+		payload   []byte
+		wantAttrs []byte
+		wantErr   *syserr.Error
+	}{
+		{name: "truncated", payload: []byte{1}, wantErr: syserr.ErrInvalidArgument},
+		{name: "unpadded", payload: []byte{1, 2}},
+		{name: "dump with attributes", flags: linux.NLM_F_DUMP, payload: append([]byte{1, 2, 3, 4}, attrs...), wantAttrs: attrs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			check := func(req *Request) {
+				t.Helper()
+				called = true
+				if !slices.Equal(req.FamilyHeader, []byte{1, 2}) || !slices.Equal(req.Attrs, tc.wantAttrs) {
+					t.Errorf("family header = %x, attrs = %x; want 0102, %x", req.FamilyHeader, req.Attrs, tc.wantAttrs)
+				}
+			}
+			f := &Family{Name: uniqueName("t-hdr"), HdrSize: 2, Ops: []Op{{
+				Cmd: 1,
+				Do: func(_ context.Context, req *Request, _ *Reply) *syserr.Error {
+					check(req)
+					return nil
+				},
+				Dump: func(_ context.Context, req *Request) (Dumper, *syserr.Error) {
+					check(req)
+					return &countDump{}, nil
+				},
+			}}}
+			registerTestFamily(t, f)
+			m := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: f.ID(), Flags: linux.NLM_F_REQUEST | tc.flags})
+			m.Put(primitive.AsByteSlice([]byte{1, 0, 0, 0}))
+			m.Put(primitive.AsByteSlice(tc.payload))
+			p := &Protocol{}
+			s := netlink.NewTestSocket(t, p)
+			err := p.ProcessMessage(context.Background(), s, m, nlmsg.NewMessageSet(1, 2))
+			if err != tc.wantErr || called != (tc.wantErr == nil) {
+				t.Fatalf("ProcessMessage = %v, handler called = %t; want %v, %t", err, called, tc.wantErr, tc.wantErr == nil)
+			}
+		})
+	}
+}
+
+func TestFamilyHeaderInReplies(t *testing.T) {
+	f := &Family{id: 0x42, Version: 3, HdrSize: 2}
+	ms := nlmsg.NewMessageSet(1, 2)
+	reply := &Reply{family: f, ms: ms}
+	chunk := NewChunk(f, ms, 512)
+	for _, m := range []*nlmsg.Message{reply.Message(1), chunk.Message(1)} {
+		m.PutAttr(7, nlmsg.PutU8(42))
+		body := m.Buffer()[linux.NetlinkMessageHeaderSize:]
+		if len(body) < 8 || !slices.Equal(body[:8], []byte{1, 3, 0, 0, 0, 0, 0, 0}) {
+			t.Fatalf("missing aligned family header: %x", body)
+		}
+		attrs, ok := ParseAttrs(body[8:])
+		if !ok || !slices.Equal(attrs[7], []byte{42}) {
+			t.Errorf("attributes after family header = %x, want type 7 with value 42", body[8:])
+		}
+	}
+}
+
 func TestControllerFinalAttributeLength(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

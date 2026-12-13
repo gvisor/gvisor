@@ -81,6 +81,9 @@ type Request struct {
 	Cmd     uint8
 	Version uint8
 
+	// FamilyHeader holds the HdrSize bytes after struct genlmsghdr, without padding.
+	FamilyHeader []byte
+
 	// Attrs holds the attributes after the generic and the family header.
 	Attrs nlmsg.AttrsView
 }
@@ -190,11 +193,12 @@ func (a *dumpAdapter) DumpDone() {
 	a.dumper.DumpDone()
 }
 
-// newMessage adds a message with the generic netlink header to ms.
+// newMessage adds the generic header and reserves the aligned family header.
 func newMessage(ms *nlmsg.MessageSet, f *Family, cmd uint8) *nlmsg.Message {
 	m := ms.AddMessage(linux.NetlinkMessageHeader{Type: f.id})
-	hdr := primitive.ByteSlice{cmd, f.Version, 0, 0}
-	m.Put(&hdr)
+	hdr := make([]byte, headerSize+int(f.HdrSize))
+	hdr[0], hdr[1] = cmd, f.Version
+	m.PutAlignedBytes(hdr)
 	return m
 }
 
@@ -213,8 +217,7 @@ type Op struct {
 	// Dump starts the answer to a request with the NLM_F_DUMP flag. It
 	// returns the Dumper that produces the messages. It is nil when the
 	// command has no such form. Dump MUST NOT keep req after it returns,
-	// because the attributes of the request point into the buffer of the
-	// socket.
+	// because the family header and attributes point into the socket buffer.
 	Dump func(ctx context.Context, req *Request) (Dumper, *syserr.Error)
 }
 
@@ -350,14 +353,18 @@ func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *n
 	if !ok {
 		return syserr.ErrInvalidArgument
 	}
-	// The family header follows the generic header, padded to 4 bytes.
-	if skip := int((f.HdrSize + 3) &^ 3); skip > 0 {
-		if len(attrs) < skip {
-			return syserr.ErrInvalidArgument
-		}
-		attrs = attrs[skip:]
+	size := int(f.HdrSize)
+	if len(attrs) < size {
+		return syserr.ErrInvalidArgument
 	}
-	req := &Request{Socket: s, Header: hdr, Cmd: gh[0], Version: gh[1], Attrs: attrs}
+	req := &Request{
+		Socket:       s,
+		Header:       hdr,
+		Cmd:          gh[0],
+		Version:      gh[1],
+		FamilyHeader: attrs[:size:size],
+		Attrs:        attrs[min((size+3)&^3, len(attrs)):],
+	}
 
 	var op *Op
 	for i := range f.Ops {
