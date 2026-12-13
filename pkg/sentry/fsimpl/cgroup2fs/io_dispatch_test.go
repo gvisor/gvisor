@@ -450,6 +450,34 @@ func TestUserCopyFaultDefersReadService(t *testing.T) {
 	})
 }
 
+func TestAIOUserCopyCompetesAndPaysReadService(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base := &dispatchContext{dispatchContextBase: dispatchContextBase{context.Background()}}
+		ctx := context.WithValue(base, kernel.CtxAIODrain, (<-chan struct{})(make(chan struct{})))
+		fault := context.WithValue(ctx, memmap.UserCopyIOKey{}, true)
+		group := &ioController{scheduler: &ioScheduler{}}
+		group.scheduler.setPolicy(group, 7, ioPolicy{limits: ioLimits{rbps: 1024}})
+		busy, err := group.AcquireIO(ctx, 7, kernel.BackingRead)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := group.AcquireIO(&ioInterrupt{fault}, 7, kernel.BackingRead); err != linuxerr.EINTR {
+			t.Fatalf("AIO fault on busy device returned %v, want interruption", err)
+		}
+		busy(ctx, kernel.BackingIOStats{})
+
+		start := time.Now()
+		complete, err := group.AcquireIO(fault, 7, kernel.BackingRead)
+		if err != nil {
+			t.Fatal(err)
+		}
+		complete(fault, kernel.BackingIOStats{Reads: 1, ReadBytes: 4096})
+		if elapsed := time.Since(start); elapsed != 4*time.Second {
+			t.Fatalf("AIO fault completed after %v, want 4s", elapsed)
+		}
+	})
+}
+
 func TestIOAdmissionBoundAndCancellation(t *testing.T) {
 	ctx := context.Background()
 	root := &ioController{scheduler: &ioScheduler{}}

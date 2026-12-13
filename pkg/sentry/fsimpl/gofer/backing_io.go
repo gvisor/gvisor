@@ -40,6 +40,11 @@ func maintenanceIO(ctx context.Context) context.Context {
 func (b *backingIO) Error() string { return "backing I/O requires admission" }
 
 func (b *backingIO) WaitForBackingIO(ctx context.Context) (context.Context, func(), error) {
+	// An AIO copy may still hold the destination inode lock. Unwind to
+	// the worker, which retries the transfer before publishing completion.
+	if ctx.Value(memmap.UserCopyIOKey{}) != nil && ctx.Value(kernel.CtxAIODrain) != nil {
+		return nil, nil, b
+	}
 	ctrl := b.account.Cgroup.(kernel.BackingIOController)
 	complete, err := ctrl.AcquireIO(ctx, b.minor, b.op)
 	if err != nil {

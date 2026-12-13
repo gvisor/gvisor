@@ -274,7 +274,8 @@ func (r *userCopyRead) TaskWork(t *kernel.Task) {
 
 // AcquireIO runs only after the caller has dropped inode and memory locks.
 func (ic *ioController) AcquireIO(ctx context.Context, minor uint32, op kernel.BackingIOOperation) (kernel.BackingIOCompletion, error) {
-	if op == kernel.BackingRead && ctx.Value(memmap.UserCopyIOKey{}) != nil {
+	drain, _ := ctx.Value(kernel.CtxAIODrain).(<-chan struct{})
+	if drain == nil && op == kernel.BackingRead && ctx.Value(memmap.UserCopyIOKey{}) != nil {
 		return func(ctx context.Context, transfer kernel.BackingIOStats) {
 			if transfer.ReadBytes == 0 {
 				return
@@ -296,7 +297,6 @@ func (ic *ioController) AcquireIO(ctx context.Context, minor uint32, op kernel.B
 		d = &ioDevice{}
 		s.devices[minor] = d
 	}
-	drain, _ := ctx.Value(kernel.CtxAIODrain).(<-chan struct{})
 	r := &ioRequest{group: ic, minor: minor, op: op, drain: drain}
 	d.queue = append(d.queue, r)
 	defer func() {

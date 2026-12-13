@@ -130,6 +130,42 @@ func TestColdSourceDoesNotAdmitBackingWrite(t *testing.T) {
 	}
 }
 
+func TestAIOCopyFaultUnwindsBeforeAdmission(t *testing.T) {
+	ctx, fd := openCachedGofer(t, 1)
+	d := fd.Dentry().Impl().(*dentry)
+	copying := true
+	probe := &admissionProbe{acquire: func(minor uint32, op kernel.BackingIOOperation) error {
+		if copying || minor != d.inode.devMinor || op != kernel.BackingRead {
+			t.Fatalf("admission during copy=%t on minor %d for %v", copying, minor, op)
+		}
+		return nil
+	}}
+	ctx = context.WithValue(ctx, kernel.CtxTaskIOAccounting, &kernel.TaskIOAccounting{Cgroup: probe})
+	ctx = context.WithValue(ctx, kernel.CtxAIODrain, (<-chan struct{})(make(chan struct{})))
+	page := memmap.MappableRange{End: uint64(hostarch.PageSize)}
+	fault := func(ctx context.Context) error {
+		_, err := d.Translate(ctx, page, page, hostarch.Read)
+		return err
+	}
+	err := fault(ctx)
+	wait, ok := err.(memmap.BackingIOWait)
+	if !ok {
+		t.Fatalf("cold page returned %v, want admission wait", err)
+	}
+	err = memmap.RetryBackingIO(context.WithValue(ctx, memmap.UserCopyIOKey{}, true), wait, fault)
+	copying = false
+	wait, ok = err.(memmap.BackingIOWait)
+	if !ok {
+		t.Fatalf("copy returned %v, want the worker to handle admission", err)
+	}
+	if err := memmap.RetryBackingIO(ctx, wait, fault); err != nil {
+		t.Fatal(err)
+	}
+	if len(probe.charged) != 1 || probe.charged[0].ReadBytes != page.Length() {
+		t.Fatalf("worker completed with charges %+v, want one page read", probe.charged)
+	}
+}
+
 func TestBackingAdmissionWithoutProgress(t *testing.T) {
 	var attempts int
 	probe := &admissionProbe{acquire: func(uint32, kernel.BackingIOOperation) error {

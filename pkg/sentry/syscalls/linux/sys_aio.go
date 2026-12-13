@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/eventfd"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -348,14 +349,24 @@ func getAIOCallback(t *kernel.Task, fd, eventFD *vfs.FileDescription, cbAddr hos
 			Obj:  uint64(cbAddr),
 		}
 
-		var err error
-		switch cb.OpCode {
-		case linux.IOCB_CMD_PREAD, linux.IOCB_CMD_PREADV:
-			ev.Result, err = fd.PRead(ctx, ioseq, cb.Offset, vfs.ReadOptions{})
-		case linux.IOCB_CMD_PWRITE, linux.IOCB_CMD_PWRITEV:
-			ev.Result, err = fd.PWrite(ctx, ioseq, cb.Offset, vfs.WriteOptions{})
-		case linux.IOCB_CMD_FSYNC, linux.IOCB_CMD_FDSYNC:
-			err = fd.Sync(ctx)
+		transfer := func(ctx context.Context) error {
+			var err error
+			switch cb.OpCode {
+			case linux.IOCB_CMD_PREAD, linux.IOCB_CMD_PREADV:
+				ev.Result, err = fd.PRead(ctx, ioseq, cb.Offset, vfs.ReadOptions{})
+			case linux.IOCB_CMD_PWRITE, linux.IOCB_CMD_PWRITEV:
+				ev.Result, err = fd.PWrite(ctx, ioseq, cb.Offset, vfs.WriteOptions{})
+			case linux.IOCB_CMD_FSYNC, linux.IOCB_CMD_FDSYNC:
+				err = fd.Sync(ctx)
+			}
+			if _, wait := err.(memmap.BackingIOWait); wait && ev.Result != 0 {
+				return nil
+			}
+			return err
+		}
+		err := transfer(ctx)
+		if wait, ok := err.(memmap.BackingIOWait); ok {
+			err = memmap.RetryBackingIO(ctx, wait, transfer)
 		}
 
 		// Update the result.
