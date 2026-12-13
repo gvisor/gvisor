@@ -624,8 +624,8 @@ type Endpoint struct {
 	// owner is used to get uid and gid of the packet.
 	owner tcpip.PacketOwner
 
-	// socketOwner tracks the socket inode independently of the packet owner.
-	// Endpoints without an inode use the UID captured by SetOwner.
+	// socketOwner tracks the live socket inode for bind and listen.
+	// Drop it before publishing a connection that can outlive the socket.
 	socketOwner SocketOwner
 	ownerUID    uint32
 
@@ -2641,8 +2641,11 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	e.TransportEndpointInfo.ID.Remote = netip.AddrPortFrom(r.RemoteAddress(), addr.Port)
 
 	oldState := e.EndpointState()
+	oldSocketOwner := e.socketOwner
+	e.socketOwner = nil
 	e.setEndpointState(StateConnecting)
 	if err := e.registerEndpoint(addr, netProto, r.NICID()); err != nil {
+		e.socketOwner = oldSocketOwner
 		e.setEndpointState(oldState)
 		if _, ok := err.(*tcpip.ErrPortInUse); ok {
 			return &tcpip.ErrBadLocalAddress{}

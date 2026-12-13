@@ -2985,6 +2985,34 @@ TEST(TcpListenerTest, ReusePortDisabledAfterListenKeepsExactAddressGroup) {
   EXPECT_THAT(listen(second.get(), 1), SyscallSucceeds());
 }
 
+TEST(TcpListenerTest, WildcardReusePortGroupCoversSpecificBind) {
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  FileDescriptor second =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  for (int fd : {listener.get(), second.get()}) {
+    ASSERT_THAT(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceeds());
+  }
+
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  socklen_t len = sizeof(addr);
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), len), SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOff,
+                         sizeof(kSockOptOff)),
+              SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &len),
+              SyscallSucceeds());
+
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_THAT(bind(second.get(), AsSockAddr(&addr), len), SyscallSucceeds());
+  EXPECT_THAT(listen(second.get(), 1), SyscallSucceeds());
+}
+
 // SO_REUSEPORT set after bind and before listen applies to the listener's
 // demuxer registration. SO_REUSEADDR set before bind reserves the port with
 // TupleOnly, so a second listener that sets SO_REUSEADDR and SO_REUSEPORT may

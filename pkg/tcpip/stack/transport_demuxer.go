@@ -128,7 +128,7 @@ type endpointRegistration struct {
 	ep           TransportEndpoint
 	flags        ports.Flags
 	bindToDevice tcpip.NICID
-	exactAddress bool
+	addrCovered  bool
 }
 
 // checkEndpointLocked checks the exact registration key for connections
@@ -144,19 +144,19 @@ func (eps *transportEndpoints) checkEndpointLocked(protocol tcpip.TransportProto
 		return nil
 	}
 	if id.Local.Addr().IsValid() {
+		reg.addrCovered = true
 		if epsByNIC, ok := eps.endpoints[TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, id.Local.Port())}]; ok {
 			if err := epsByNIC.checkOverlappingDevice(reg); err != nil {
 				return err
 			}
 		}
 		if epsByNIC, ok := eps.endpoints[id]; ok {
-			reg.exactAddress = true
 			return epsByNIC.checkOverlappingDevice(reg)
 		}
 		return nil
 	}
 	for otherID, epsByNIC := range eps.boundByPort[id.Local.Port()] {
-		reg.exactAddress = otherID == id
+		reg.addrCovered = otherID == id
 		if err := epsByNIC.checkOverlappingDevice(reg); err != nil {
 			return err
 		}
@@ -557,9 +557,9 @@ func (ep *multiPortEndpoint) singleCheckEndpoint(reg endpointRegistration) tcpip
 			return &tcpip.ErrPortInUse{}
 		}
 		uid := candidate.SocketUID()
-		// An exact bind can join an existing reuseport group even after
-		// SO_REUSEPORT is cleared. Wildcard overlaps require live consent.
-		registeredReuse := reg.exactAddress && ep.flags.FlagRefs(ports.LoadBalancedFlag) != 0
+		// A wildcard listener covers specific binds, but a wildcard bind
+		// requires live SO_REUSEPORT on every specific listener.
+		registeredReuse := reg.addrCovered && ep.flags.FlagRefs(ports.LoadBalancedFlag) != 0
 		for _, endpoint := range ep.endpoints {
 			l, ok := endpoint.(listener)
 			if !ok || l.SocketUID() != uid || (!registeredReuse && !l.SocketOptions().GetReusePort()) {
