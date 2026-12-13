@@ -327,6 +327,8 @@ func (s *subprocess) runPtraceSyscallRequest(req any) (_ *thread, retErr error) 
 	if err != nil {
 		_, cloneErrno := err.(unix.Errno)
 		if ownedSetup && !cloneErrno && !errors.Is(err, errStubSeccompRejected) {
+			// A clone that may have run can leave a worker that shares
+			// the stub VM and whose PID the Sentry does not know.
 			if cloneMayHaveRun {
 				terminateUnsafeFallback(fmt.Errorf("sysmsg clone outcome is unknown: %w", err))
 			}

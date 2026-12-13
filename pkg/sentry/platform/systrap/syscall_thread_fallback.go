@@ -236,6 +236,12 @@ func (t *syscallThread) advanceFallbackStop() error {
 	return nil
 }
 
+// terminateUnsafeFallback stops the Sentry when it cannot establish that every
+// process that shares a stub VM is terminal. Such a process keeps the stub
+// mappings of the memory file. The memory manager releases guest ranges
+// without waiting for the stub, and the memory file can then give these
+// ranges to other address spaces. Retiring only the address space does not
+// remove these mappings.
 func terminateUnsafeFallback(err error) {
 	log.Warningf("Systrap cannot establish that a failed stub no longer uses its mappings: %v", err)
 	os.Exit(1)
