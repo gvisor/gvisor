@@ -1385,13 +1385,19 @@ TEST(ShmTest, MprotectMovesAttachmentBoundary) {
         ASSERT_NO_ERRNO_AND_VALUE(Shmget(IPC_PRIVATE, 8 * kPageSize, 0600));
     char* const addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(shm.id(), nullptr, 0));
     Cleanup detach([&] { EXPECT_NO_ERRNO(Shmdt(addr)); });
+    bool splits_each_page = false;
     for (int i = 0; i < 5; ++i) {
       const int page = from_end ? 7 - i : i;
       ASSERT_THAT(mprotect(addr + page * kPageSize, kPageSize, PROT_READ),
                   SyscallSucceeds());
       struct shmid_ds attr;
       ASSERT_NO_ERRNO(Shmctl(shm.id(), IPC_STAT, &attr));
-      EXPECT_EQ(attr.shm_nattch, 2) << "page=" << page;
+      // Older native kernels cannot extend a following VMA with a close hook.
+      if (from_end && i == 1 && !IsRunningOnGvisor()) {
+        splits_each_page = attr.shm_nattch == 3;
+      }
+      EXPECT_EQ(attr.shm_nattch, splits_each_page ? i + 2 : 2)
+          << "page=" << page;
     }
   }
 }
@@ -1411,14 +1417,20 @@ TEST(ShmTest, MremapCopyExtendsAttachmentWithoutOpening) {
             copy)
       << errno;
   const pid_t parent = getpid();
+  const bool on_gvisor = IsRunningOnGvisor();
   ASSERT_THAT(
       InForkedProcess([&] {
         TEST_PCHECK(mremap(addr, 0, kPageSize, MREMAP_FIXED | MREMAP_MAYMOVE,
                            copy) == copy);
         struct shmid_ds attr;
         TEST_CHECK_NO_ERRNO(Shmctl(shm.id(), IPC_STAT, &attr));
-        TEST_CHECK(attr.shm_nattch == 4);
-        TEST_CHECK(attr.shm_lpid == parent);
+        if (!on_gvisor && attr.shm_nattch == 5) {
+          // Older kernels open a VMA instead of extending the following one.
+          TEST_CHECK(attr.shm_lpid == getpid());
+        } else {
+          TEST_CHECK(attr.shm_nattch == 4);
+          TEST_CHECK(attr.shm_lpid == parent);
+        }
         TEST_CHECK(copy[0] == 'x');
       }),
       IsPosixErrorOkAndHolds(0));
