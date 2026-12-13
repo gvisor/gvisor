@@ -14,10 +14,7 @@
 
 package time
 
-import (
-	"sync"
-	stdtime "time"
-)
+import stdtime "time"
 
 const (
 	// minBootSampleInterval is the shortest span accepted when seeding an
@@ -56,17 +53,15 @@ type bootClockSample struct {
 // is retired permanently and all later Update calls delegate to
 // CalibratedClocks.Update.
 //
-// Update callers are serialized by the Timekeeper's updateMu; bootMu keeps the
-// one-shot priming handoff safe regardless.
+// The caller must serialize Update and PrimingPending with each other.
+// Timekeeper holds updateMu for both. GetTime and TSCSnapshot may run
+// concurrently with an update.
 type PrimedCalibratedClocks struct {
 	inner     *CalibratedClocks
 	knownFreq uint64
 
-	bootMu sync.Mutex
-	// +checklocks:bootMu
 	primingPending bool
-	// +checklocks:bootMu
-	bootMonotonic bootClockSample
+	bootMonotonic  bootClockSample
 }
 
 // NewPrimedCalibratedClocks constructs a PrimedCalibratedClocks backed by
@@ -84,10 +79,7 @@ func newPrimedCalibratedClocks(inner *CalibratedClocks, knownFreq uint64) *Prime
 		primingPending: true,
 	}
 	if knownFreq == 0 {
-		samp := captureBootSample(inner.monotonic)
-		p.bootMu.Lock()
-		p.bootMonotonic = samp
-		p.bootMu.Unlock()
+		p.bootMonotonic = captureBootSample(inner.monotonic)
 	}
 	return p
 }
@@ -106,30 +98,7 @@ func captureBootSample(c *CalibratedClock) bootClockSample {
 // PrimingPending reports whether boot-time priming has not yet completed or
 // been retired.
 func (p *PrimedCalibratedClocks) PrimingPending() bool {
-	p.bootMu.Lock()
-	defer p.bootMu.Unlock()
 	return p.primingPending
-}
-
-func (p *PrimedCalibratedClocks) peekPriming() (pending bool, boot bootClockSample) {
-	p.bootMu.Lock()
-	defer p.bootMu.Unlock()
-	return p.primingPending, p.bootMonotonic
-}
-
-// takeFirstPriming consumes the one-shot priming token and returns the saved
-// boot sample in a single bootMu section, so concurrent Update calls consume
-// the token exactly once and exactly one caller sees the boot sample.
-func (p *PrimedCalibratedClocks) takeFirstPriming() (first bool, boot bootClockSample) {
-	p.bootMu.Lock()
-	defer p.bootMu.Unlock()
-	if !p.primingPending {
-		return false, bootClockSample{}
-	}
-	p.primingPending = false
-	boot = p.bootMonotonic
-	p.bootMonotonic = bootClockSample{}
-	return true, boot
 }
 
 // Park retires the inner clocks' monotonic projections until the next Update.
@@ -139,16 +108,11 @@ func (p *PrimedCalibratedClocks) Park() {
 
 // Update implements Clocks.Update.
 func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
-	pending, boot := p.peekPriming()
-	if !pending {
+	if !p.primingPending {
 		return p.inner.Update(parked)
 	}
-
+	p.primingPending = false
 	if p.knownFreq > 0 {
-		first, _ := p.takeFirstPriming()
-		if !first {
-			return p.inner.Update(parked)
-		}
 		var res UpdateResult
 		res.Monotonic, res.MonotonicOk = p.updateClockWithSeed(p.inner.monotonic, parked)
 		res.Realtime, res.RealtimeOk = p.updateClockWithSeed(p.inner.realtime, parked)
@@ -158,14 +122,13 @@ func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
 		return res
 	}
 
-	return p.updateWithBootSample(parked, boot)
+	return p.updateWithBootSample(parked, p.bootMonotonic)
 }
 
 // updateWithBootSample handles the amd64 startup path where counter frequency
 // is measured across the boot interval from boot.samp to a fresh sample.
 func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootClockSample) UpdateResult {
 	if !boot.valid {
-		p.takeFirstPriming()
 		return p.inner.Update(parked)
 	}
 
@@ -173,13 +136,11 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	c.mu.Lock()
 	if c.ready {
 		c.mu.Unlock()
-		p.takeFirstPriming()
 		return p.inner.Update(parked)
 	}
 	newest, err := c.ref.lowOverheadSample()
 	if err != nil {
 		c.mu.Unlock()
-		p.takeFirstPriming()
 		return p.updateNonMonotonic(parked, 0)
 	}
 	// If this early Update ran before minBootSampleInterval elapsed since boot
@@ -187,6 +148,7 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 	// keep primingPending armed for a follow-up Prime call at kernel start,
 	// and do not publish unvalidated parameters.
 	if newest.ref >= boot.samp.ref && uint64(newest.ref-boot.samp.ref) < uint64(minBootSampleInterval.Nanoseconds()) {
+		p.primingPending = true
 		if len(c.ref.samples) == 0 {
 			c.ref.samples = append(c.ref.samples, newest)
 		}
@@ -197,14 +159,8 @@ func (p *PrimedCalibratedClocks) updateWithBootSample(parked bool, boot bootCloc
 		}
 		return UpdateResult{}
 	}
-	first, claimedBoot := p.takeFirstPriming()
-	if !first {
-		c.mu.Unlock()
-		return p.inner.Update(parked)
-	}
-
 	var res UpdateResult
-	res.Monotonic, res.MonotonicOk = primeMonotonicFromSample(c, claimedBoot.samp, newest, parked)
+	res.Monotonic, res.MonotonicOk = primeMonotonicFromSample(c, boot.samp, newest, parked)
 	c.mu.Unlock()
 	if !res.MonotonicOk {
 		// Boot sample rejected (stale >10s, excessive spread, or backward cycles).

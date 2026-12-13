@@ -291,13 +291,10 @@ func (t *Timekeeper) update(parked bool) {
 // Prime refreshes VDSO parameters before guest tasks start if the clock source
 // still has a pending boot-time priming sample.
 func (t *Timekeeper) Prime() {
-	p, ok := t.clocks.(interface{ PrimingPending() bool })
-	if !ok || !p.PrimingPending() {
-		return
-	}
 	t.updateMu.Lock()
 	defer t.updateMu.Unlock()
-	if t.updaterState.Load() == updaterStopped || t.restoring.Load() || !p.PrimingPending() {
+	p, ok := t.clocks.(interface{ PrimingPending() bool })
+	if !ok || t.updaterState.Load() == updaterStopped || t.restoring.Load() || !p.PrimingPending() {
 		return
 	}
 	parked := t.updaterState.Load() == updaterParked
