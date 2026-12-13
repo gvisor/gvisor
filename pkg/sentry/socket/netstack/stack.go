@@ -423,6 +423,14 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 			if err != nil {
 				return syserr.TranslateNetstackError(err)
 			}
+			if nicInfo.Flags.Loopback && mtu < header.IPv6MinimumMTU {
+				// Loopback keeps its IPv6 endpoint for explicit address
+				// assignments, but each MTU change below the minimum
+				// applies the same address policy as link down.
+				src.removeIPv6Addrs(ctx, id, src.Stack.AllAddressInfo()[id])
+				changed = true
+				continue
+			}
 			// The kernel, not the request, removes these routes and
 			// addresses, so their notifications carry port ID 0 and
 			// sequence number 0.
@@ -572,7 +580,7 @@ func (s *Stack) addrconfInitAutoAddrs(ctx context.Context, id tcpip.NICID) *syse
 		return syserr.ErrUnknownNICID
 	}
 	if nicInfo.Flags.Loopback {
-		return s.addLoopbackAddrs(ctx, id)
+		return s.addLoopbackAddrs(ctx, id, nicInfo.MTU)
 	}
 	return s.addLinkLocalAddr(ctx, id, nicInfo.LinkAddress)
 }
@@ -600,9 +608,12 @@ var loopbackAddrs = []tcpip.ProtocolAddress{
 // just as for any other address.
 //
 // An address that is already assigned (ErrDuplicateAddress) is left as it is.
-func (s *Stack) addLoopbackAddrs(ctx context.Context, id tcpip.NICID) *syserr.Error {
+func (s *Stack) addLoopbackAddrs(ctx context.Context, id tcpip.NICID, mtu uint32) *syserr.Error {
+	if mtu < header.IPv6MinimumMTU {
+		s.removeIPv6Addrs(ctx, id, s.Stack.AllAddressInfo()[id])
+	}
 	for _, pa := range loopbackAddrs {
-		if pa.Protocol == ipv6.ProtocolNumber && !s.SupportsIPv6() {
+		if pa.Protocol == ipv6.ProtocolNumber && (mtu < header.IPv6MinimumMTU || !s.SupportsIPv6()) {
 			continue
 		}
 		if err := s.addInterfaceAddr(ctx, id, pa); err != nil && err != syserr.ErrDuplicateAddress {

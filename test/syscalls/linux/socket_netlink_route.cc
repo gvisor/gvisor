@@ -5711,6 +5711,56 @@ TEST(NetlinkRouteTest, LinkDownIPv6MulticastGroups) {
   EXPECT_EQ(addr->nlmsg_seq, 0u);
 }
 
+TEST(NetlinkRouteTest, LoopbackIPv6BelowMinimumMTU) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  const DisableSave ds;
+
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const std::string addr = AddrBytes(AF_INET6, "::1");
+  ASSERT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+
+  MtuRequest req = GetMtuRequest(lo, RTM_SETLINK, 1279);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+
+  // Linux permits an explicit address on loopback even below 1280. A
+  // further MTU change below the minimum removes that address again.
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(fd, lo.index, AF_INET6, 128, addr.data(),
+                                   addr.size()));
+  ASSERT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  req = GetMtuRequest(lo, RTM_SETLINK, 1278);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, 0, IFF_UP));
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  req = GetMtuRequest(lo, RTM_SETLINK, 1280);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, 0, IFF_UP));
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+}
+
 // Setting an interface's MTU below the IPv6 minimum MTU (1280) removes its
 // IPv6 addresses and routes, like Linux's addrconf_ifdown. The kernel removes
 // them rather than the request, so the notifications carry port ID 0 and

@@ -1369,7 +1369,7 @@ type MTUChange struct {
 
 // SetNICMTU sets a NIC's MTU.
 //
-// If the new MTU is below the IPv6 minimum MTU, IPv6 is stopped on the NIC:
+// If a non-loopback NIC's MTU falls below the IPv6 minimum, IPv6 is stopped:
 // its IPv6 addresses and routes are removed and the IPv6 endpoint is
 // disabled. The removed addresses and routes are returned so the caller can
 // report the removal.
