@@ -340,17 +340,20 @@ func TestConntrackFilterValidationOrder(t *testing.T) {
 		value            uint32
 		want             *syserr.Error
 	}{
-		{ipctnlMsgCtGet, linux.NLM_F_ROOT, ctaMark, 0, syserr.ErrNotSupported},
-		{ipctnlMsgCtGetCtrZero, linux.NLM_F_MATCH, ctaMark, 0, syserr.ErrNotSupported},
+		{ipctnlMsgCtGet, linux.NLM_F_ROOT, ctaMark, 0, syserr.ErrInvalidArgument},
+		{ipctnlMsgCtGetCtrZero, linux.NLM_F_MATCH, ctaMark, 0, syserr.ErrInvalidArgument},
 		{ipctnlMsgCtDelete, 0, ctaMarkMask, 1, syserr.ErrInvalidArgument},
 		{ipctnlMsgCtDelete, 0, ctaStatusMask, 1, syserr.ErrInvalidArgument},
 		{ipctnlMsgCtDelete, 0, ctaStatus, 0, syserr.ErrInvalidArgument},
 	} {
 		msg := conntrackRequest(tc.cmd, tc.flags, linux.AF_INET)
 		msg.PutAttr(tc.attr, nlmsg.PutU32(tc.value))
-		var filter nlmsg.NestedAttr
-		filter.PutAttr(ctaFilterOrigFlags, primitive.AllocateUint32(1<<12))
-		msg.PutNestedAttr(ctaFilter|linux.NLA_F_NESTED, filter)
+		if tc.cmd != ipctnlMsgCtDelete {
+			var filter nlmsg.NestedAttr
+			filter.PutAttr(ctaFilterOrigFlags, primitive.AllocateUint32(1<<12))
+			filter.PutAttr(ctaFilterOrigFlags, primitive.AllocateUint32(0))
+			msg.PutNestedAttr(ctaFilter|linux.NLA_F_NESTED, filter)
+		}
 		if err := processConntrack(context.Background(), nil, st, msg, nil); err != tc.want {
 			t.Errorf("request %+v: got %v, want %v", tc, err, tc.want)
 		}

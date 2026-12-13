@@ -465,7 +465,8 @@ func TestConntrackFilteredFlushValidation(t *testing.T) {
 	}{
 		{"unknown attribute", linux.AF_INET, 3, 0, syserr.ErrInvalidArgument},
 		{"nested scalar", linux.AF_INET, 1 | linux.NLA_F_NESTED, 1, syserr.ErrInvalidArgument},
-		{"unknown flags", linux.AF_INET, 1, 1 << 12, syserr.ErrNotSupported},
+		{"unknown original flags", linux.AF_INET, 1, 1 << 12, syserr.ErrInvalidArgument},
+		{"unknown reply flags", linux.AF_INET, 2, 1 << 31, syserr.ErrInvalidArgument},
 		{"missing reply", linux.AF_INET, 2, 1, syserr.ErrInvalidArgument},
 		{"missing selected port", linux.AF_INET, 1, 1<<3 | 1<<4, syserr.ErrInvalidArgument},
 		{"port without protocol flag", linux.AF_INET, 1, 1 << 4, syserr.ErrInvalidArgument},

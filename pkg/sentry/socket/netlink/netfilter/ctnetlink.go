@@ -565,17 +565,18 @@ func parseFlags(v nlmsg.AttrsView) ([ctaTupleReply + 1]uint32, *syserr.Error) {
 			return flags, syserr.ErrInvalidArgument
 		}
 		v = rest
+		bits := binary.NativeEndian.Uint32(data)
+		if bits&^ctFilterAll != 0 {
+			return flags, syserr.ErrInvalidArgument
+		}
 		switch hdr.Type & linux.NLA_TYPE_MASK {
 		case ctaFilterOrigFlags:
-			flags[ctaTupleOrig] = binary.NativeEndian.Uint32(data)
+			flags[ctaTupleOrig] = bits
 		case ctaFilterReplyFlags:
-			flags[ctaTupleReply] = binary.NativeEndian.Uint32(data)
+			flags[ctaTupleReply] = bits
 		default:
 			return flags, syserr.ErrInvalidArgument
 		}
-	}
-	if (flags[ctaTupleOrig]|flags[ctaTupleReply])&^ctFilterAll != 0 {
-		return flags, syserr.ErrNotSupported
 	}
 	return flags, nil
 }
