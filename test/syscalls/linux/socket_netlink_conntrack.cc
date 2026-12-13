@@ -60,14 +60,15 @@ using ::testing::_;
 
 std::vector<char> ConntrackRequest(uint8_t subsystem, uint8_t command,
                                    uint32_t seq, uint16_t flags,
-                                   NlNestedAttr attrs) {
+                                   NlNestedAttr attrs,
+                                   uint8_t version = NFNETLINK_V0) {
   const auto data = attrs.Build();
   std::vector<char> msg(NLMSG_LENGTH(sizeof(nfgenmsg)) + data.size());
   auto* hdr = reinterpret_cast<nlmsghdr*>(msg.data());
   InitNetlinkHdr(hdr, msg.size(), MakeNetlinkMsgType(subsystem, command), seq,
                  flags | NLM_F_REQUEST);
   auto* gen = static_cast<nfgenmsg*>(NLMSG_DATA(hdr));
-  InitNetfilterGenmsg(gen, AF_INET, NFNETLINK_V0, 0);
+  InitNetfilterGenmsg(gen, AF_INET, version, 0);
   if (!data.empty()) {
     std::memcpy(reinterpret_cast<char*>(gen) + sizeof(*gen), data.data(),
                 data.size());
@@ -186,10 +187,12 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
   ASSERT_THAT(recv(dst.get(), payload, sizeof(payload), 0),
               SyscallSucceedsWithValue(2));
 
+  constexpr in6_addr kV6Loopback = IN6ADDR_LOOPBACK_INIT;
   const auto ip =
       NlNestedAttr()
           .RawAttr(CTA_IP_V4_SRC, &src_addr.sin_addr.s_addr, sizeof(uint32_t))
           .RawAttr(CTA_IP_V4_DST, &dst_addr.sin_addr.s_addr, sizeof(uint32_t))
+          .RawAttr(CTA_IP_V6_SRC, &kV6Loopback, sizeof(kV6Loopback))
           .Build();
   const auto make_tuple = [&](uint16_t src_port, uint16_t dst_port) {
     const auto ports = NlNestedAttr()
@@ -227,17 +230,27 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
                                        invalid_get.size()),
               PosixErrorIs(EINVAL, _));
 
+  const auto filter = NlNestedAttr().U32Attr(CTA_FILTER_ORIG_FLAGS, 0).Build();
+  auto invalid_dump = ConntrackRequest(
+      NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_GET, ++seq, NLM_F_DUMP | NLM_F_ACK,
+      NlNestedAttr().RawAttr(CTA_FILTER, filter.data(), filter.size()));
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, seq, invalid_dump.data(),
+                                       invalid_dump.size()),
+              PosixErrorIs(EINVAL, _));
+
   std::optional<uint32_t> original_id;
   for (uint8_t cmd : {IPCTNL_MSG_CT_GET_CTRZERO, IPCTNL_MSG_CT_GET}) {
     NlNestedAttr selectors(tuple_attr);
     selectors.U32Attr(CTA_MARK, kMark ^ 1);
+    selectors.RawAttr(CTA_FILTER, filter.data(), filter.size());
     selectors.RawAttr(CTA_TUPLE_REPLY | NLA_F_NESTED, incomplete.data(),
                       incomplete.size());
     if (original_id.has_value()) {
       selectors.U32Attr(CTA_ID, *original_id ^ 1);
+      selectors.RawAttr(CTA_TUPLE_ORIG, incomplete.data(), incomplete.size());
     }
     auto req =
-        ConntrackRequest(NFNL_SUBSYS_CTNETLINK, cmd, ++seq, 0, selectors);
+        ConntrackRequest(NFNL_SUBSYS_CTNETLINK, cmd, ++seq, 0, selectors, 1);
     bool received = false;
     ASSERT_NO_ERRNO(NetlinkRequestResponseSingle(
         fd, req.data(), req.size(), [&](const nlmsghdr* hdr) {
@@ -274,7 +287,8 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
       NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_GET, ++seq, NLM_F_DUMP,
       NlNestedAttr()
           .RawAttr(CTA_TUPLE_ORIG | NLA_F_NESTED, reply.data(), reply.size())
-          .U32Attr(CTA_ID, *original_id ^ 1));
+          .U32Attr(CTA_ID, *original_id ^ 1),
+      1);
   bool found = false;
   ASSERT_NO_ERRNO(NetlinkDumpRequest(
       fd, dump.data(), dump.size(), seq, [&](const nlmsghdr* hdr) {

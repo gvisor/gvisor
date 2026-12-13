@@ -494,7 +494,7 @@ func TestConntrackFlushRechecksMarkAfterScan(t *testing.T) {
 	if !ok {
 		t.Fatal("missing flush header")
 	}
-	attrs, err := parseConntrackAttrs(ipctnlMsgCtDelete, view)
+	attrs, err := parseConntrackAttrs(view)
 	if err != nil {
 		t.Fatalf("flush attributes: %v", err)
 	}

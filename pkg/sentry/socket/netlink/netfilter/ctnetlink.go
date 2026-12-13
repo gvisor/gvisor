@@ -126,10 +126,10 @@ func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, m
 	var gen linux.NetFilterGenMsg
 	view, ok := msg.GetData(&gen)
 	cmd := uint8(hdr.NetFilterMsgType())
-	if !ok || (cmd != ipctnlMsgCtDelete && gen.Version != linux.NFNETLINK_V0) {
+	if !ok {
 		return syserr.ErrInvalidArgument
 	}
-	attrs, err := parseConntrackAttrs(cmd, view)
+	attrs, err := parseConntrackAttrs(view)
 	if err != nil {
 		return err
 	}
@@ -452,9 +452,8 @@ type conntrackAttrs struct {
 	mark, mask, id []byte
 }
 
-func parseConntrackAttrs(cmd uint8, v nlmsg.AttrsView) (conntrackAttrs, *syserr.Error) {
+func parseConntrackAttrs(v nlmsg.AttrsView) (conntrackAttrs, *syserr.Error) {
 	var a conntrackAttrs
-	var present uint32
 	for !v.Empty() {
 		hdr, data, rest, ok := v.ParseFirst()
 		if !ok {
@@ -462,11 +461,6 @@ func parseConntrackAttrs(cmd uint8, v nlmsg.AttrsView) (conntrackAttrs, *syserr.
 		}
 		v = rest
 		typ := hdr.Type & linux.NLA_TYPE_MASK
-		bit := uint32(1) << typ
-		if cmd != ipctnlMsgCtDelete && present&bit != 0 {
-			return a, syserr.ErrInvalidArgument
-		}
-		present |= bit
 		switch typ {
 		case ctaTupleOrig, ctaTupleReply, ctaFilter:
 			if len(data) != 0 && len(data) < linux.NetlinkAttrHeaderSize {
@@ -480,9 +474,6 @@ func parseConntrackAttrs(cmd uint8, v nlmsg.AttrsView) (conntrackAttrs, *syserr.
 		case ctaMark, ctaMarkMask, ctaID:
 			if len(data) < 4 {
 				return a, syserr.ErrRange
-			}
-			if cmd != ipctnlMsgCtDelete && len(data) > 4 {
-				return a, syserr.ErrInvalidArgument
 			}
 			switch typ {
 			case ctaMark:
