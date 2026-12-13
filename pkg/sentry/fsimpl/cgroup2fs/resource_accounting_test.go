@@ -381,6 +381,78 @@ func TestUnmapDuringFailedReclaimAvoidsOOM(t *testing.T) {
 	}
 }
 
+func TestLimitWriteDuringReclaim(t *testing.T) {
+	for _, name := range []string{"sibling max", "own high", "own max"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := accountedContext(t)
+			page := uint64(hostarch.PageSize)
+			m, _ := reclaimTestGroup(t, ctx, make([]byte, 2*page))
+			fs := m.c.fs
+			sibling := &cgroup{fs: fs, parent: m.c.parent}
+			other := &memory{c: sibling, parent: m.parent, id: 9}
+			other.highBytes.Store(math.MaxInt64)
+			fs.treeMu.Lock()
+			sibling.parent.children[sibling] = struct{}{} // +checklocksforce: sibling.parent.fs is fs.
+			sibling.ctrls[kernel.Cgroup2Memory] = other   // +checklocksforce: sibling.fs is fs.
+			fs.treeMu.Unlock()
+			fs.kernel.MemoryFile().SetSwapAccount(m.id, m)
+			m.swap.eventsFile = &eventFile{c: m.c}
+			entry := waiter.NewFunctionEntry(waiter.EventPri, func(waiter.EventMask) {
+				var err error
+				switch name {
+				case "sibling max":
+					err = (&memoryMax{m: other}).storeLimit(int64(page))
+				case "own high":
+					_, err = (&memoryHigh{m: m}).Write(ctx, nil, usermem.BytesIOSequence([]byte("0")), 0)
+				case "own max":
+					err = (&memoryMax{m: m}).storeLimit(int64(page))
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			})
+			m.swap.eventsFile.notifyQueue.EventRegister(&entry)
+			defer m.swap.eventsFile.notifyQueue.EventUnregister(&entry)
+			fs.checkMemoryLimits(ctx, []*memory{m, other})
+			if got := m.swap.max.Load(); got != 1 {
+				t.Fatalf("swap quota refusals = %d, want one interleaved limit write", got)
+			}
+			want := uint64(1)
+			if name == "own max" {
+				want = 0
+			}
+			if got := m.events[memoryOOM].Load(); got != want {
+				t.Errorf("OOM events = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestNewExcessWaitsForReclaim(t *testing.T) {
+	ctx := accountedContext(t)
+	page := uint64(hostarch.PageSize)
+	m, mgr := reclaimTestGroup(t, ctx, make([]byte, 2*page))
+	m.maxBytes.Store(int64(page))
+	m.highBytes.Store(int64(page))
+	charged := map[uint32]pgalloc.CgroupMemoryStats{m.id: {}}
+	m.c.fs.treeMu.RLock()
+	m.planReclaim(ctx, charged)
+	m.c.fs.treeMu.RUnlock()
+	if _, err := m.c.fs.kernel.MemoryFile().CgroupUsage(charged); err != nil {
+		t.Fatal(err)
+	}
+	m.c.fs.treeMu.RLock()
+	p := checkMemorySubtree(ctx, m.c, charged, nil)
+	m.c.fs.treeMu.RUnlock()
+	if !p.nearLimit || m.events[memoryOOM].Load() != 0 || m.SwapDelay(ctx) != 0 {
+		t.Fatal("new excess must trigger a rescan without an OOM or throttle")
+	}
+	m.c.fs.checkMemoryLimits(ctx, []*memory{m})
+	if got := mgr.SwappedBytes(); got != page || m.events[memoryHitMax].Load() != 1 || m.events[memoryOOM].Load() != 0 {
+		t.Fatalf("after rescan: swapped %d, max %d, OOM %d; want one page, one max event and no OOM", got, m.events[memoryHitMax].Load(), m.events[memoryOOM].Load())
+	}
+}
+
 func TestRefaultsCannotDeferOOMIndefinitely(t *testing.T) {
 	ctx := context.Background()
 	page := uint64(hostarch.PageSize)
@@ -401,6 +473,7 @@ func TestRefaultsCannotDeferOOMIndefinitely(t *testing.T) {
 		s.Tmpfs = 2 * page
 		s.Anonymous = (pages - 2) * page
 		charged[m.id] = s
+		m.planReclaim(ctx, charged) // +checklocksforce: m.c is c.
 		checkMemorySubtree(ctx, c, charged, progress)
 		if got := m.events[memoryOOM].Load(); (got != 0) != (i == 3) {
 			t.Fatalf("scan %d with %d pages after reclaim: got %d OOM events, want OOM only on stalled scan", i, pages, got)

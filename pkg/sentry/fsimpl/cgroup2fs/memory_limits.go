@@ -51,7 +51,6 @@ func (fs *filesystem) setMemoryLimitLocked(m *memory, limit int64) {
 		m.oomGate.bestExcess = 0
 		m.oomGate.faultScans = 0
 		m.overMax = false
-		fs.memoryGeneration++
 	}
 	fs.updateMemoryEnforcer(m)
 }
@@ -261,7 +260,7 @@ func (m *memory) finishHighReclaim(p memoryPressure, high uint64) {
 		m.pendingHighDelay.Store(0)
 		return
 	}
-	if !m.highOwed && p.used <= m.lastPressure {
+	if !m.highOwed {
 		return
 	}
 	if (p.reclaimed || p.deferred) && m.highRetries < memoryReclaimRetries {
@@ -296,16 +295,21 @@ func checkMemorySubtree(ctx context.Context, c *cgroup, charged map[uint32]pgall
 	pressure.deferred = pressure.deferred || (attempted && !reclaimed)
 	high := uint64(m.highBytes.Load())
 	m.finishHighReclaim(pressure, high) // +checklocksforce: m.c is c.
-	m.lastPressure = pressure.used
+	// The second scan can cancel pressure, but any increase must still
+	// be seen by planReclaim before it can trigger a delay or an OOM.
+	m.lastPressure = min(m.lastPressure, pressure.used)
 	limit := uint64(m.maxBytes.Load())
 	pressure.nearLimit = pressure.nearLimit || pressure.used >= high/2
-	m.overMax = pressure.used > limit
 	if limit == math.MaxInt64 {
 		return pressure
 	}
 	pressure.nearLimit = pressure.nearLimit || pressure.used >= limit/2
 	if pressure.used <= limit {
+		m.overMax = false
 		m.oomGate = oomGate{}
+		return pressure
+	}
+	if !m.overMax {
 		return pressure
 	}
 	excess := pressure.used - limit

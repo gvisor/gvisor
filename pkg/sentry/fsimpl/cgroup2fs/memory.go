@@ -211,7 +211,6 @@ func (mh *memoryHigh) Write(ctx context.Context, _ *vfs.FileDescription, src use
 		mh.m.highOwed = false
 		mh.m.highRetries = 0
 		mh.m.highBytes.Store(val)
-		fs.memoryGeneration++
 	}
 	fs.updateMemoryEnforcer(mh.m)
 	return int64(len(buf)), nil
