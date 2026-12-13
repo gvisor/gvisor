@@ -2080,7 +2080,7 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	}
 
 	info.goferDisconnected = mntr.rootGoferDisconnected
-	if !info.goferMountConfs[0].ShouldUseLisafs() {
+	if !info.goferMountConfs[0].ShouldUseLisafs() && info.devGoferFD != nil {
 		if devGofer := l.k.GetDevGoferClient(info.containerName); devGofer != nil {
 			info.goferDisconnected = devGofer.Disconnected()
 		}
