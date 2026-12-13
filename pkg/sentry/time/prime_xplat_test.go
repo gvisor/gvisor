@@ -451,6 +451,36 @@ func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 	}
 }
 
+func TestResumeDuringBootCorrection(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, seed := range []uint64{freq - freq/500, freq + freq/500} {
+		fake := &fakePrimedRefClocks{}
+		p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+		fake.advance(15*stdtime.Millisecond, seed)
+		if res := p.Update(true); !res.MonotonicOk {
+			t.Fatalf("failed to prime monotonic with %d Hz", seed)
+		}
+		fake.advance(ApproxUpdateInterval, freq)
+		res := p.Update(false)
+		if !res.MonotonicOk || res.Monotonic.BaseRef == fake.monoNS {
+			t.Fatalf("expected active boot correction, got %+v", res)
+		}
+		for _, delay := range []stdtime.Duration{10 * stdtime.Millisecond, 10 * stdtime.Millisecond, 2 * ApproxUpdateInterval} {
+			fake.advance(delay, freq)
+			before, ok := res.Monotonic.ComputeTime(fake.Cycles())
+			if !ok {
+				t.Fatal("monotonic read overflowed before pause")
+			}
+			fake.advance(stdtime.Millisecond, freq)
+			want, ok := res.Monotonic.ComputeTime(fake.Cycles())
+			res = p.Update(true)
+			if !ok || !res.MonotonicOk || int64(res.Monotonic.BaseRef) != want || want < before {
+				t.Fatalf("resume with seed %d Hz: before=%d, got %+v, want continuous time %d", seed, before, res.Monotonic, want)
+			}
+		}
+	}
+}
+
 func TestTSCSnapshotUsesMeasuredRateDuringBootCorrection(t *testing.T) {
 	const freq = 3_000_000_000
 	fake := &fakePrimedRefClocks{realNS: 1_700_000_000_000_000_000}

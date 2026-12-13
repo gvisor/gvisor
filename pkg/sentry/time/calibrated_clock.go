@@ -59,6 +59,12 @@ type CalibratedClock struct {
 	//
 	// +checklocks:mu
 	errorNS ReferenceNS
+
+	// bootCorrection stays set until a seeded monotonic clock has converged
+	// to the reference clock, even after its first measured frequency.
+	//
+	// +checklocks:mu
+	bootCorrection bool
 }
 
 // NewCalibratedClock creates a CalibratedClock that tracks the given ClockID.
@@ -111,6 +117,7 @@ func (c *CalibratedClock) reset(str string, v ...any) {
 func (c *CalibratedClock) resetLocked(str string, v ...any) {
 	c.Warningf(str+" Resetting clock; time may jump.", v...)
 	c.ready = false
+	c.bootCorrection = false
 	c.ref.Reset()
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeTimeFallback)
 }
@@ -124,10 +131,11 @@ func (c *CalibratedClock) resetLocked(str string, v ...any) {
 // +checklocks:c.mu
 func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 	c.measuredFrequency = actual.Frequency
-	if !c.ready || parked {
-		// when parked nothing has read the time for a whole interval, so
-		// assume errors have been compensated and recalibrate from scratch
+	// Resume can report a park even if the guest read the VDSO just
+	// before the pause. Keep adjusting until the boot error is gone.
+	if !c.ready || (parked && !c.bootCorrection) {
 		c.params = actual
+		c.errorNS = 0
 		if !c.ready {
 			c.ready = true
 			c.Infof("ready")
@@ -156,6 +164,7 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 
 	c.params = newParams
 	c.errorNS = errorNS
+	c.bootCorrection = c.bootCorrection && errorNS != 0
 }
 
 // Update runs the update step of the clock, updating its synchronization with
