@@ -219,6 +219,15 @@ func TestIncompressibleReclaimIsNotSwapExhaustion(t *testing.T) {
 	}
 	m.swap.maxBytes.Store(0)
 	req.reclaim(ctx, charged, make(map[uint32]bool))
+	if m.swap.fail.Load() != 0 {
+		t.Fatalf("unchanged refused page was retried: %d failures", m.swap.fail.Load())
+	}
+	quota, _ := chargedTask(t, ctx, m.id, make([]byte, page))
+	if _, err := mf.CgroupUsage(nil); err != nil {
+		t.Fatal(err)
+	}
+	req.tasks = append(req.tasks, quota)
+	req.reclaim(ctx, charged, make(map[uint32]bool))
 	if m.swap.fail.Load() != 1 || m.swap.max.Load() != 1 {
 		t.Fatalf("quota refusal: failures %d, max %d, want 1 each", m.swap.fail.Load(), m.swap.max.Load())
 	}

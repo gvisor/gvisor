@@ -227,6 +227,41 @@ func TestSwapContinuesPastIncompressibleBatch(t *testing.T) {
 	checkSwapData(t, ctx, mm, addr, data)
 }
 
+func TestSwapSkipsRefusedPagesUntilAccessed(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, addr, data := swapTestMapping(t, ctx, 3)
+	random := rand.NewChaCha8([32]byte{})
+	for _, page := range []int{0, 2} {
+		chunk := data[page*pageSizeInt : (page+1)*pageSizeInt]
+		if _, err := random.Read(chunk); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mm.CopyOut(ctx, addr+hostarch.Addr(page)*pageSizeAddr, chunk, usermem.IOOpts{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := mm.SwapOut(0, 3*pageSize); n != pageSize || err != linuxerr.E2BIG {
+		t.Fatalf("first pass = %d, %v, want one compressible page and two refusals", n, err)
+	}
+	if n, err := mm.SwapOut(0, 3*pageSize); n != 0 || err != nil {
+		t.Fatalf("unchanged refused pages were compressed again: %d, %v", n, err)
+	}
+	clear(data[:pageSizeInt])
+	if _, err := mm.CopyOut(ctx, addr, data[:pageSizeInt], usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := mm.SwapOut(0, 3*pageSize); n != pageSize || err != nil {
+		t.Fatalf("after a sentry write = %d, %v, want the rewritten page", n, err)
+	}
+	if err := mm.HandleUserFault(ctx, addr+2*pageSizeAddr, hostarch.Read, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := mm.SwapOut(0, 3*pageSize); n != 0 || err != linuxerr.E2BIG {
+		t.Fatalf("after a fault = %d, %v, want the page compressed again", n, err)
+	}
+	checkSwapData(t, ctx, mm, addr, data)
+}
+
 func TestSwapSkipsPinnedAndSharedPages(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm, addr, data := swapTestMapping(t, ctx, 2)

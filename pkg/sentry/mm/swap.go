@@ -107,7 +107,7 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 			endScan = start
 			continue
 		}
-		if p := pseg.ValuePtr(); !p.private || p.nonresident {
+		if p := pseg.ValuePtr(); !p.private || p.nonresident || p.swapRefused {
 			addr = pseg.End()
 			continue
 		}
@@ -136,8 +136,13 @@ func (mm *MemoryManager) SwapOut(id uint32, target uint64) (uint64, error) {
 		mm.unmapASLocked(ar)
 		if err := mm.mf.SwapOut(off, id); err != nil {
 			lastErr = err
-			if err == linuxerr.ENOSPC || err == linuxerr.EDQUOT {
+			switch err {
+			case linuxerr.ENOSPC, linuxerr.EDQUOT:
 				selection = pgalloc.SwapCacheOnly
+			case linuxerr.E2BIG:
+				refused := mm.pmas.Isolate(pseg, ar)
+				refused.ValuePtr().swapRefused = true
+				mm.pmas.Unisolate(refused)
 			}
 			continue
 		}

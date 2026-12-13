@@ -444,6 +444,13 @@ type pma struct {
 	// before the file can be accessed through this mapping.
 	nonresident bool
 
+	// swapRefused is true if the swap codec refused these pages and they have
+	// not been accessed through this MemoryManager since. The refused pages
+	// were unmapped from the AddressSpace, so their contents are unchanged
+	// and reclaim skips them. getPMAsLocked clears swapRefused before the
+	// pages are used again.
+	swapRefused bool `state:"nosave"`
+
 	// If huge is true, this pma was returned by a call to MemoryFile.Allocate()
 	// with AllocOpts.Hugepage = true. Note that due to pma splitting, pma may
 	// no longer be hugepage-aligned.
