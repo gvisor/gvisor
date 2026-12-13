@@ -630,10 +630,49 @@ func buildEchoReplyPacket(payload []byte, flow context.TestFlow) ([]byte, []byte
 	return buildV6EchoReplyPacket(payload, h)
 }
 
+func TestBroadcastEchoReply(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{icmp.NewProtocol4})
+	t.Cleanup(c.Cleanup)
+	addr := tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.MustParsePrefix("192.0.2.1/24"),
+	}
+	if err := c.Stack.AddProtocolAddress(context.NICID, addr, stack.AddressProperties{}); err != nil {
+		t.Fatal(err)
+	}
+	first := newEchoEndpoint(t, c.Stack, ipv4.ProtocolNumber)
+	c.CreateEndpointForFlow(context.Broadcast, icmp.ProtocolNumber4)
+	for _, ep := range []tcpip.Endpoint{first, c.EP} {
+		if err := ep.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h := context.Broadcast.MakeHeader4Tuple(context.Incoming)
+	for _, dst := range []netip.Addr{header.IPv4Broadcast, testutil.MustParse4("192.0.2.255")} {
+		h.Dst.Addr = dst
+		buf, _ := buildV4EchoReplyPacket(nil, h)
+		c.InjectPacket(ipv4.ProtocolNumber, buf)
+		if first.Readiness(waiter.ReadableEvents) != 0 || c.EP.Readiness(waiter.ReadableEvents) != 0 {
+			t.Fatalf("ping socket received an echo reply to %s", dst)
+		}
+	}
+	if got := c.Stack.Stats().ICMP.V4.PacketsReceived.EchoReply.Value(); got != 2 {
+		t.Fatalf("ICMPv4 received %d echo replies, want both broadcasts", got)
+	}
+
+	buf, reply := buildEchoReplyPacket(nil, context.UnicastV4)
+	c.InjectPacket(ipv4.ProtocolNumber, buf)
+	c.ReadFromEndpointExpectSuccess(reply, context.UnicastV4)
+	if first.Readiness(waiter.ReadableEvents) != 0 {
+		t.Fatal("unicast echo reply also reached the older binding")
+	}
+}
+
 func TestReceiveControlMessages(t *testing.T) {
 	var payload = [...]byte{0, 1, 2, 3, 4, 5}
 
-	for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV6, context.UnicastV6Only, context.MulticastV4, context.MulticastV6, context.MulticastV6Only, context.Broadcast} {
+	for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV6, context.UnicastV6Only, context.MulticastV4, context.MulticastV6, context.MulticastV6Only} {
 		t.Run(flow.String(), func(t *testing.T) {
 			for _, test := range []struct {
 				name             string
