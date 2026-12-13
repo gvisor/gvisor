@@ -50,6 +50,7 @@ const (
 	ctaTupleReply     = 2
 	ctaStatus         = 3
 	ctaProtoInfo      = 4
+	ctaHelp           = 5
 	ctaNATSrc         = 6
 	ctaTimeout        = 7
 	ctaMark           = 8
@@ -58,14 +59,20 @@ const (
 	ctaUse            = 11
 	ctaID             = 12
 	ctaNATDst         = 13
+	ctaTupleMaster    = 14
+	ctaSeqAdjOrig     = 15
+	ctaSeqAdjReply    = 16
 	ctaZone           = 18
 	ctaMarkMask       = 21
+	ctaLabels         = 22
+	ctaLabelsMask     = 23
 	ctaFilter         = 25
 	ctaStatusMask     = 26
 	ctaTimestampEvent = 27
 
 	ctaFilterOrigFlags  = 1
 	ctaFilterReplyFlags = 2
+	ctaFilterZone       = 3
 
 	ctaCountersPackets = 1
 	ctaCountersBytes   = 2
@@ -89,8 +96,13 @@ const (
 	ctaProtoICMPv6Type = 8
 	ctaProtoICMPv6Code = 9
 
-	ctaProtoInfoTCP      = 1
-	ctaProtoInfoTCPState = 1
+	ctaProtoInfoTCP           = 1
+	ctaProtoInfoSCTP          = 3
+	ctaProtoInfoTCPState      = 1
+	ctaProtoInfoTCPWScaleOrig = 2
+	ctaProtoInfoTCPWScaleResp = 3
+	ctaProtoInfoTCPFlagsOrig  = 4
+	ctaProtoInfoTCPFlagsResp  = 5
 )
 
 const (
@@ -182,13 +194,7 @@ func processConntrack(ctx context.Context, s *netlink.Socket, st *stack.Stack, m
 		if hdr.Flags&linux.NLM_F_EXCL != 0 {
 			return syserr.ErrExists
 		}
-		if attrs.hasNAT || attrs.hasProtoInfo || attrs.timeout != nil || attrs.status != nil {
-			return syserr.ErrNotSupported
-		}
-		if attrs.mark != nil && !e.SetMark(binary.BigEndian.Uint32(attrs.mark), attrs.markMask()) {
-			return syserr.ErrNoFileOrDir
-		}
-		return nil
+		return attrs.update(e)
 	}
 	reply := linux.NetlinkMessageHeader{Type: ctnetlinkNewMsgType}
 	if ms.PortID != 0 {
@@ -246,6 +252,90 @@ func (a *conntrackAttrs) lookup(table *stack.ConnTrack, family uint8, hdr linux.
 		return stack.ConntrackEntry{}, syserr.ErrNotSupported
 	}
 	return stack.ConntrackEntry{}, syserr.ErrNoFileOrDir
+}
+
+func (a *conntrackAttrs) update(e stack.ConntrackEntry) *syserr.Error {
+	if a.unsupportedUpdate {
+		return syserr.ErrNotSupported
+	}
+	var u stack.ConntrackUpdate
+	if a.timeout != nil {
+		// Linux caps conntrack timeouts at INT_MAX ticks. Use a 1 ms tick.
+		const maxTimeout = (1<<31 - 1) * time.Millisecond
+		timeout := time.Duration(binary.BigEndian.Uint32(a.timeout)) * time.Second
+		u.Timeout = new(min(timeout, maxTimeout))
+	}
+	if a.status != nil {
+		u.Status = new(binary.BigEndian.Uint32(a.status))
+	}
+	var protoErr *syserr.Error
+	if a.protoInfo != nil {
+		u.TCP, protoErr = parseConntrackProtoInfo(a.protoInfo, e.Original.TransProto)
+	}
+	if a.mark != nil && protoErr == nil {
+		u.Mark, u.MarkMask = binary.BigEndian.Uint32(a.mark), a.markMask()
+	}
+	if err := e.Update(u); err != nil {
+		return syserr.TranslateNetstackError(err)
+	}
+	if protoErr == nil && a.hasLabels {
+		return syserr.ErrNotSupported
+	}
+	return protoErr
+}
+
+func parseConntrackProtoInfo(v nlmsg.AttrsView, proto tcpip.TransportProtocolNumber) (*stack.ConntrackTCPUpdate, *syserr.Error) {
+	var tcp nlmsg.AttrsView
+	for !v.Empty() {
+		hdr, data, rest, ok := v.ParseFirst()
+		if !ok {
+			return nil, syserr.ErrInvalidArgument
+		}
+		v = rest
+		typ := hdr.Type & linux.NLA_TYPE_MASK
+		if typ != ctaProtoInfoTCP && typ != ctaProtoInfoSCTP {
+			continue
+		}
+		if len(data) != 0 && len(data) < linux.NetlinkAttrHeaderSize {
+			return nil, syserr.ErrRange
+		}
+		if typ == ctaProtoInfoTCP {
+			tcp = data
+		}
+	}
+	if proto != header.TCPProtocolNumber || tcp == nil {
+		return nil, nil
+	}
+	var u stack.ConntrackTCPUpdate
+	const tcpSynSent2 = 9
+	const maxWindowScale = 14
+	for !tcp.Empty() {
+		hdr, data, rest, ok := tcp.ParseFirst()
+		if !ok {
+			return nil, syserr.ErrInvalidArgument
+		}
+		tcp = rest
+		typ := hdr.Type & linux.NLA_TYPE_MASK
+		switch typ {
+		case ctaProtoInfoTCPState:
+			if len(data) == 0 || data[0] > tcpSynSent2 {
+				return nil, syserr.ErrRange
+			}
+			u.State = &data[0]
+		case ctaProtoInfoTCPWScaleOrig, ctaProtoInfoTCPWScaleResp:
+			if len(data) == 0 || data[0] > maxWindowScale {
+				return nil, syserr.ErrRange
+			}
+			u.WindowScale[typ-ctaProtoInfoTCPWScaleOrig] = &data[0]
+		case ctaProtoInfoTCPFlagsOrig, ctaProtoInfoTCPFlagsResp:
+			if len(data) < 2 {
+				return nil, syserr.ErrRange
+			}
+			i := typ - ctaProtoInfoTCPFlagsOrig
+			u.Flags[i], u.FlagsMask[i] = data[0], data[1]
+		}
+	}
+	return &u, nil
 }
 
 func (f conntrackFilter) flushTable(scan stack.ConntrackScan) {
@@ -483,15 +573,18 @@ type conntrackAttrs struct {
 	tuples             [ctaTupleReply + 1]nlmsg.AttrsView
 	filter             nlmsg.AttrsView
 	filterNested       bool
-	zone               uint16
-	hasZone            bool
 	mark, mask, id     []byte
 	status, statusMask []byte
 	timeout            []byte
-	hasNAT             bool
-	hasProtoInfo       bool
+	protoInfo          nlmsg.AttrsView
+	zone               uint16
+	hasZone            bool
+	unsupportedUpdate  bool
+	hasLabels          bool
 }
 
+// nfnetlink applies ct_nla_policy to each occurrence before dispatch. Attributes
+// without a policy, including use and counter fields, do not constrain requests.
 func parseConntrackAttrs(v nlmsg.AttrsView) (conntrackAttrs, *syserr.Error) {
 	var a conntrackAttrs
 	for !v.Empty() {
@@ -502,7 +595,7 @@ func parseConntrackAttrs(v nlmsg.AttrsView) (conntrackAttrs, *syserr.Error) {
 		v = rest
 		typ := hdr.Type & linux.NLA_TYPE_MASK
 		switch typ {
-		case ctaTupleOrig, ctaTupleReply, ctaFilter, ctaNATSrc, ctaNATDst, ctaProtoInfo:
+		case ctaTupleOrig, ctaTupleReply, ctaFilter, ctaProtoInfo, ctaHelp, ctaNATSrc, ctaNATDst, ctaTupleMaster, ctaSeqAdjOrig, ctaSeqAdjReply:
 			if len(data) != 0 && len(data) < linux.NetlinkAttrHeaderSize {
 				return a, syserr.ErrRange
 			}
@@ -511,16 +604,14 @@ func parseConntrackAttrs(v nlmsg.AttrsView) (conntrackAttrs, *syserr.Error) {
 				a.tuples[typ] = data
 			case ctaFilter:
 				a.filter, a.filterNested = data, hdr.Type&linux.NLA_F_NESTED != 0
-			case ctaNATSrc, ctaNATDst:
-				a.hasNAT = true
 			case ctaProtoInfo:
-				a.hasProtoInfo = true
+				a.protoInfo = data
+			case ctaSeqAdjOrig, ctaSeqAdjReply:
+				// Linux ignores sequence adjustments on flows without the extension.
+				continue
+			default:
+				a.unsupportedUpdate = true
 			}
-		case ctaZone:
-			if len(data) < 2 {
-				return a, syserr.ErrRange
-			}
-			a.zone, a.hasZone = binary.BigEndian.Uint16(data), true
 		case ctaMark, ctaMarkMask, ctaID, ctaStatus, ctaStatusMask, ctaTimeout:
 			if len(data) < 4 {
 				return a, syserr.ErrRange
@@ -539,12 +630,20 @@ func parseConntrackAttrs(v nlmsg.AttrsView) (conntrackAttrs, *syserr.Error) {
 			case ctaTimeout:
 				a.timeout = data
 			}
+		case ctaZone:
+			if len(data) < 2 {
+				return a, syserr.ErrRange
+			}
+			a.zone, a.hasZone = binary.BigEndian.Uint16(data), true
+		case ctaLabels, ctaLabelsMask:
+			if len(data) > 16 {
+				return a, syserr.ErrRange
+			}
+			if typ == ctaLabels {
+				a.hasLabels = true
+			}
 		case ctaTimestampEvent:
 			return a, syserr.ErrInvalidArgument
-		default:
-			if typ != 0 && typ < ctaTimestampEvent {
-				return a, syserr.ErrNotSupported
-			}
 		}
 	}
 	return a, nil
@@ -557,14 +656,26 @@ func (a *conntrackAttrs) markMask() uint32 {
 	return binary.BigEndian.Uint32(a.mask)
 }
 
-func parseFlags(v nlmsg.AttrsView) ([ctaTupleReply + 1]uint32, *syserr.Error) {
+func (a *conntrackAttrs) parseFlags() ([ctaTupleReply + 1]uint32, *syserr.Error) {
 	var flags [ctaTupleReply + 1]uint32
-	for !v.Empty() {
+	for v := a.filter; !v.Empty(); {
 		hdr, data, rest, ok := v.ParseFirst()
-		if !ok || len(data) != 4 || hdr.Type&linux.NLA_F_NESTED != 0 {
+		if !ok || hdr.Type&linux.NLA_F_NESTED != 0 {
 			return flags, syserr.ErrInvalidArgument
 		}
 		v = rest
+		if hdr.Type&linux.NLA_TYPE_MASK == ctaFilterZone {
+			if len(data) != 0 {
+				return flags, syserr.ErrRange
+			}
+			if !a.hasZone {
+				return flags, syserr.ErrInvalidArgument
+			}
+			continue
+		}
+		if len(data) != 4 {
+			return flags, syserr.ErrInvalidArgument
+		}
 		bits := binary.NativeEndian.Uint32(data)
 		if bits&^ctFilterAll != 0 {
 			return flags, syserr.ErrInvalidArgument
@@ -610,7 +721,7 @@ func (a *conntrackAttrs) parseFilter(family uint8) (conntrackFilter, *syserr.Err
 	if !a.filterNested {
 		return f, syserr.ErrInvalidArgument
 	}
-	flags, err := parseFlags(a.filter)
+	flags, err := a.parseFlags()
 	if err != nil {
 		return f, err
 	}
@@ -712,7 +823,13 @@ func putConntrackEntry(m *nlmsg.Message, e stack.ConntrackEntry, references uint
 	m.PutAttr(ctaTimeout, nlmsg.PutU32(uint32(e.Timeout/time.Second)))
 	if e.Original.TransProto == header.TCPProtocolNumber {
 		var tcp nlmsg.NestedAttr
-		tcp.PutAttr(ctaProtoInfoTCPState, nlmsg.PutU8(e.TCPState))
+		tcp.PutAttr(ctaProtoInfoTCPState, nlmsg.PutU8(e.TCP.State))
+		for i, scale := range e.TCP.WindowScale {
+			tcp.PutAttr(ctaProtoInfoTCPWScaleOrig+uint16(i), nlmsg.PutU8(scale))
+		}
+		for i, flags := range e.TCP.Flags {
+			tcp.PutAttr(ctaProtoInfoTCPFlagsOrig+uint16(i), primitive.AsByteSlice([]byte{flags, 0}))
+		}
 		var info nlmsg.NestedAttr
 		info.PutAttr(ctaProtoInfoTCP|linux.NLA_F_NESTED, primitive.AsByteSlice(tcp))
 		m.PutNestedAttr(ctaProtoInfo|linux.NLA_F_NESTED, info)

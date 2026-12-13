@@ -197,15 +197,12 @@ type conn struct {
 	//
 	// +checklocks:stateMu
 	tcb tcpconntrack.TCB
-	// lastUsed is the last time the connection saw a relevant packet, and
-	// is updated by each packet on the connection.
-	//
 	// +checklocks:stateMu
-	lastUsed tcpip.MonotonicTime
-	// replySeen indicates whether a packet in the reply direction has been seen.
-	//
+	expiresAt tcpip.MonotonicTime
 	// +checklocks:stateMu
-	replySeen bool
+	status uint32
+	// +checklocks:stateMu
+	tcpInfo ConntrackTCPInfo
 	// +checklocks:stateMu
 	dying bool
 	// +checklocks:stateMu
@@ -213,10 +210,6 @@ type conn struct {
 	// +checklocks:stateMu
 	counters [2]ConntrackCounters
 	created  tcpip.MonotonicTime
-	// +checklocks:stateMu
-	assured bool
-	// +checklocks:stateMu
-	tcpState uint8
 	// +checklocks:stateMu
 	firstFinReply bool
 }
@@ -230,27 +223,31 @@ func (cn *conn) timedOut(now tcpip.MonotonicTime) bool {
 
 // +checklocksread:cn.stateMu
 func (cn *conn) remainingLocked(now tcpip.MonotonicTime) time.Duration {
-	timeout := unestablishedTimeout
+	return cn.expiresAt.Sub(now)
+}
+
+// +checklocksread:cn.stateMu
+func (cn *conn) packetTimeoutLocked() time.Duration {
 	switch cn.original.tupleID.transProto {
 	case header.UDPProtocolNumber:
-		if !cn.assured {
-			timeout = datagramTimeout
+		if cn.status&conntrackStatusAssured == 0 {
+			return datagramTimeout
 		}
 	case header.ICMPv4ProtocolNumber, header.ICMPv6ProtocolNumber:
-		timeout = datagramTimeout
+		return datagramTimeout
 	case header.TCPProtocolNumber:
-		switch cn.tcpState {
+		switch cn.tcpInfo.State {
 		case conntrackTCPSynRecv, conntrackTCPCloseWait:
-			timeout = 60 * time.Second
+			return 60 * time.Second
 		case conntrackTCPEstablished:
-			timeout = establishedTimeout
+			return establishedTimeout
 		case conntrackTCPLastAck:
-			timeout = 30 * time.Second
+			return 30 * time.Second
 		case conntrackTCPClose:
-			timeout = 10 * time.Second
+			return 10 * time.Second
 		}
 	}
-	return timeout - now.Sub(cn.lastUsed)
+	return unestablishedTimeout
 }
 
 // expiresIn returns the duration from now until the connection times out.
@@ -268,68 +265,95 @@ func (cn *conn) update(pkt *PacketBuffer, reply bool) {
 		return
 	}
 
-	// Mark the connection as having been used recently so it isn't reaped.
-	cn.lastUsed = cn.ct.clock.NowMonotonic()
-	if pkt.TransportProtocolNumber == header.UDPProtocolNumber && cn.replySeen && cn.lastUsed.Sub(cn.created) > 2*time.Second {
-		cn.assured = true
+	now := cn.ct.clock.NowMonotonic()
+	if pkt.TransportProtocolNumber == header.UDPProtocolNumber && cn.status&conntrackStatusSeenReply != 0 && now.Sub(cn.created) > 2*time.Second {
+		cn.status |= conntrackStatusAssured
 	}
-	if reply {
-		cn.replySeen = true
-	}
-
 	dir := ConnTrackDirectionOriginal
 	if reply {
 		dir = ConnTrackDirectionReply
+		cn.status |= conntrackStatusSeenReply
 	}
 	cn.counters[dir].Packets++
 	cn.counters[dir].Bytes += uint64(len(pkt.NetworkHeader().Slice()) + len(pkt.TransportHeader().Slice()) + pkt.Data().Size())
 
-	if pkt.TransportProtocolNumber != header.TCPProtocolNumber {
-		return
+	if pkt.TransportProtocolNumber == header.TCPProtocolNumber {
+		cn.updateTCPLocked(pkt, reply)
 	}
-
-	tcpHeader := header.TCP(pkt.TransportHeader().Slice())
-	if cn.tcb.IsEmpty() {
-		cn.tcb.Init(tcpHeader, pkt.Data().Size())
-		cn.tcpState = conntrackTCPSynSent
-		return
+	if cn.status&conntrackStatusFixedTimeout == 0 {
+		cn.expiresAt = now.Add(cn.packetTimeoutLocked())
 	}
+}
 
+// +checklocks:cn.stateMu
+func (cn *conn) setTCPStateLocked(state uint8) {
+	cn.tcpInfo.State = state
+	switch state {
+	case conntrackTCPNone, conntrackTCPSynSent, conntrackTCPSynSent2:
+		cn.tcb.SetState(tcpconntrack.ResultConnecting)
+	case conntrackTCPTimeWait:
+		cn.tcb.SetState(tcpconntrack.ResultClosedByOriginator)
+	case conntrackTCPClose:
+		cn.tcb.SetState(tcpconntrack.ResultReset)
+	default:
+		cn.tcb.SetState(tcpconntrack.ResultAlive)
+	}
+}
+
+// +checklocks:cn.stateMu
+func (cn *conn) updateTCPLocked(pkt *PacketBuffer, reply bool) {
+	tcp := header.TCP(pkt.TransportHeader().Slice())
 	var result tcpconntrack.Result
-	if reply {
-		result = cn.tcb.UpdateStateReply(tcpHeader, pkt.Data().Size())
-	} else {
-		result = cn.tcb.UpdateStateOriginal(tcpHeader, pkt.Data().Size())
+	switch {
+	case cn.tcb.IsEmpty():
+		result = cn.tcb.Init(tcp, pkt.Data().Size())
+	case reply:
+		result = cn.tcb.UpdateStateReply(tcp, pkt.Data().Size())
+	default:
+		result = cn.tcb.UpdateStateOriginal(tcp, pkt.Data().Size())
 	}
-	cn.updateTCPStateLocked(tcpHeader, reply, result)
+	if tcp.Flags()&header.TCPFlagSyn != 0 && result != tcpconntrack.ResultDrop {
+		orig, resp := cn.tcb.WindowScale()
+		cn.tcpInfo.WindowScale = [2]uint8{uint8(max(0, orig)), uint8(max(0, resp))}
+		if orig >= 0 {
+			cn.tcpInfo.Flags[0] |= conntrackTCPWindowScale
+		}
+		if resp >= 0 {
+			cn.tcpInfo.Flags[1] |= conntrackTCPWindowScale
+		}
+	}
+	cn.updateTCPStateLocked(tcp, reply, result)
 }
 
 // +checklocks:cn.stateMu
 func (cn *conn) updateTCPStateLocked(tcp header.TCP, reply bool, result tcpconntrack.Result) {
 	switch result {
+	case tcpconntrack.ResultConnecting:
+		cn.tcpInfo.State = conntrackTCPSynSent
+		return
 	case tcpconntrack.ResultReset:
-		cn.tcpState = conntrackTCPClose
+		cn.tcpInfo.State = conntrackTCPClose
 		return
 	case tcpconntrack.ResultClosedByOriginator, tcpconntrack.ResultClosedByResponder:
-		cn.tcpState = conntrackTCPTimeWait
+		cn.tcpInfo.State = conntrackTCPTimeWait
 		return
 	case tcpconntrack.ResultAlive:
 	default:
 		return
 	}
-	if cn.tcpState == conntrackTCPSynSent {
-		cn.tcpState = conntrackTCPSynRecv
+	if cn.tcpInfo.State == conntrackTCPSynSent || cn.tcpInfo.State == conntrackTCPSynSent2 {
+		cn.tcpInfo.State = conntrackTCPSynRecv
 		return
 	}
 	if tcp.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) != header.TCPFlagAck {
 		return
 	}
 	if tcp.Flags()&header.TCPFlagFin != 0 {
-		switch cn.tcpState {
+		switch cn.tcpInfo.State {
 		case conntrackTCPSynRecv, conntrackTCPEstablished:
-			cn.tcpState, cn.firstFinReply = conntrackTCPFinWait, reply
+			cn.tcpInfo.State, cn.firstFinReply = conntrackTCPFinWait, reply
 		case conntrackTCPFinWait, conntrackTCPCloseWait:
-			cn.tcpState = conntrackTCPLastAck
+			cn.tcpInfo.State = conntrackTCPLastAck
 		}
 		return
 	}
@@ -340,15 +364,18 @@ func (cn *conn) updateTCPStateLocked(tcp header.TCP, reply bool, result tcpconnt
 	if tcp.AckNumber() != uint32(ack) {
 		return
 	}
-	switch cn.tcpState {
+	switch cn.tcpInfo.State {
 	case conntrackTCPSynRecv:
 		if !reply {
-			cn.tcpState, cn.assured = conntrackTCPEstablished, true
+			cn.tcpInfo.State = conntrackTCPEstablished
+			cn.status |= conntrackStatusAssured
 		}
 	case conntrackTCPFinWait:
 		if reply != cn.firstFinReply {
-			cn.tcpState = conntrackTCPCloseWait
+			cn.tcpInfo.State = conntrackTCPCloseWait
 		}
+	case conntrackTCPLastAck:
+		cn.setTCPStateLocked(conntrackTCPTimeWait)
 	}
 }
 
@@ -650,12 +677,12 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 		// This is the first packet we're seeing for the connection. Create an entry
 		// for this new connection.
 		conn := &conn{
-			ct:       ct,
-			id:       ct.lastID.Add(1),
-			original: tuple{tupleID: tid},
-			reply:    tuple{tupleID: tid.reply(), reply: true},
-			lastUsed: now,
-			created:  now,
+			ct:        ct,
+			id:        ct.lastID.Add(1),
+			original:  tuple{tupleID: tid},
+			reply:     tuple{tupleID: tid.reply(), reply: true},
+			created:   now,
+			expiresAt: now.Add(unestablishedTimeout),
 		}
 		conn.original.conn = conn
 		conn.reply.conn = conn
@@ -749,7 +776,7 @@ func (cn *conn) getConnTrackState(useReplyDir bool) ConnTrackState {
 	}
 	// For non-TCP connections, fill the info based on the reply.
 	cn.stateMu.RLock()
-	replySeen := cn.replySeen
+	replySeen := cn.status&conntrackStatusSeenReply != 0
 	cn.stateMu.RUnlock()
 	if useReplyDir {
 		state = ConnTrackStateEstablishedReply

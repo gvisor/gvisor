@@ -46,9 +46,9 @@ func TestConntrackNewLooksUpBeforeChanging(t *testing.T) {
 		{"exclusive create", linux.NLM_F_CREATE | linux.NLM_F_EXCL, ctaTimeout, syserr.ErrExists, false},
 		{"NAT source change", 0, ctaNATSrc, syserr.ErrNotSupported, false},
 		{"NAT destination change", 0, ctaNATDst, syserr.ErrNotSupported, false},
-		{"timeout change", 0, ctaTimeout, syserr.ErrNotSupported, false},
-		{"status change", 0, ctaStatus, syserr.ErrNotSupported, false},
-		{"protoinfo change", 0, ctaProtoInfo, syserr.ErrNotSupported, false},
+		{"timeout change", 0, ctaTimeout, nil, false},
+		{"status change", 0, ctaStatus, nil, false},
+		{"protoinfo change", 0, ctaProtoInfo, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := stack.New(stack.Options{})

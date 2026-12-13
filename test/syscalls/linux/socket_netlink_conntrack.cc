@@ -23,6 +23,7 @@
 #include <unistd.h>
 #include <linux/capability.h>
 #include <linux/netfilter.h>
+#include <linux/netfilter/nf_conntrack_common.h>
 #include <linux/netfilter/nf_nat.h>
 #include <linux/netfilter/nf_tables.h>
 #include <linux/netfilter/nfnetlink.h>
@@ -210,11 +211,50 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
   const auto tuple_attr = NlNestedAttr().RawAttr(CTA_TUPLE_ORIG | NLA_F_NESTED,
                                                  tuple.data(), tuple.size());
   constexpr uint32_t kMark = 0x2a40;
-  auto set_mark =
-      ConntrackRequest(NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_NEW, seq, NLM_F_ACK,
-                       NlNestedAttr(tuple_attr).U32Attr(CTA_MARK, kMark));
+  constexpr uint32_t kStatus = IPS_CONFIRMED | IPS_ASSURED;
+  constexpr uint32_t kTimeout = 3600;
+  const auto tcp_info =
+      NlNestedAttr().U8Attr(CTA_PROTOINFO_TCP_STATE, 3).Build();
+  const auto proto_info =
+      NlNestedAttr()
+          .RawAttr(CTA_PROTOINFO_TCP | NLA_F_NESTED, tcp_info.data(),
+                   tcp_info.size())
+          .Build();
+  auto update = ConntrackRequest(
+      NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_NEW, seq, NLM_F_ACK,
+      NlNestedAttr(tuple_attr)
+          .U32Attr(CTA_MARK, kMark)
+          .U32Attr(CTA_TIMEOUT, kTimeout)
+          .U32Attr(CTA_STATUS, kStatus)
+          .RawAttr(CTA_PROTOINFO | NLA_F_NESTED, proto_info.data(),
+                   proto_info.size()));
   ASSERT_NO_ERRNO(
-      NetlinkRequestAckOrError(fd, seq, set_mark.data(), set_mark.size()));
+      NetlinkRequestAckOrError(fd, seq, update.data(), update.size()));
+
+  auto clear_assured = ConntrackRequest(
+      NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_NEW, ++seq, NLM_F_ACK,
+      NlNestedAttr(tuple_attr).U32Attr(CTA_STATUS, IPS_CONFIRMED));
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, seq, clear_assured.data(),
+                                       clear_assured.size()),
+              PosixErrorIs(EBUSY, _));
+
+  auto wrong_zone = ConntrackRequest(
+      NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE, ++seq, NLM_F_ACK,
+      NlNestedAttr(tuple_attr).U16Attr(CTA_ZONE, 1));
+  const PosixError zone_error =
+      NetlinkRequestAckOrError(fd, seq, wrong_zone.data(), wrong_zone.size());
+  if (IsRunningOnGvisor() || zone_error.errno_value() != EOPNOTSUPP) {
+    EXPECT_THAT(zone_error, PosixErrorIs(ENOENT, _));
+  }
+
+  auto unassured = ConntrackRequest(
+      NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE, ++seq, NLM_F_ACK,
+      NlNestedAttr()
+          .U32Attr(CTA_MARK, kMark)
+          .U32Attr(CTA_STATUS, 0)
+          .U32Attr(CTA_STATUS_MASK, IPS_ASSURED));
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, seq, unassured.data(),
+                                           unassured.size()));
 
   const auto incomplete =
       NlNestedAttr()
@@ -241,7 +281,12 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
   std::optional<uint32_t> original_id;
   for (uint8_t cmd : {IPCTNL_MSG_CT_GET_CTRZERO, IPCTNL_MSG_CT_GET}) {
     NlNestedAttr selectors(tuple_attr);
-    selectors.U32Attr(CTA_MARK, kMark ^ 1);
+    selectors.U32Attr(CTA_MARK, kMark ^ 1)
+        .U32Attr(CTA_STATUS, 0)
+        .U32Attr(CTA_TIMEOUT, 0)
+        .U32Attr(CTA_USE, 42)
+        .U32Attr(CTA_COUNTERS_ORIG, 1)
+        .U32Attr(CTA_COUNTERS_REPLY, 1);
     selectors.RawAttr(CTA_FILTER, filter.data(), filter.size());
     selectors.RawAttr(CTA_TUPLE_REPLY | NLA_F_NESTED, incomplete.data(),
                       incomplete.size());
@@ -260,6 +305,13 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
           const auto* mark = FindNfAttr(hdr, nullptr, CTA_MARK);
           ASSERT_NE(mark, nullptr);
           EXPECT_EQ(GetNfAttrU32(mark), kMark);
+          const auto* status = FindNfAttr(hdr, nullptr, CTA_STATUS);
+          ASSERT_NE(status, nullptr);
+          EXPECT_EQ(GetNfAttrU32(status) & kStatus, kStatus);
+          const auto* timeout = FindNfAttr(hdr, nullptr, CTA_TIMEOUT);
+          ASSERT_NE(timeout, nullptr);
+          EXPECT_GT(GetNfAttrU32(timeout), kTimeout / 2);
+          EXPECT_LE(GetNfAttrU32(timeout), kTimeout);
           const auto* id = FindNfAttr(hdr, nullptr, CTA_ID);
           ASSERT_NE(id, nullptr);
           ASSERT_EQ(NFA_PAYLOAD(id), sizeof(uint32_t));
@@ -301,7 +353,9 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
   EXPECT_TRUE(found);
 
   NlNestedAttr mark_filter;
-  mark_filter.U32Attr(CTA_MARK, kMark & 0xff00).U32Attr(CTA_MARK_MASK, 0xff00);
+  mark_filter.U32Attr(CTA_MARK, kMark & 0xff00)
+      .U32Attr(CTA_MARK_MASK, 0xff00)
+      .U32Attr(CTA_STATUS, IPS_ASSURED);
   auto remove = ConntrackRequest(NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE,
                                  ++seq, NLM_F_ACK, mark_filter);
   ASSERT_NO_ERRNO(
@@ -341,7 +395,11 @@ TEST(ConntrackNetlinkTest, TupleGetMarkCounterZeroAndDelete) {
       *replacement_id == *original_id ? *original_id ^ 1 : *original_id;
   auto stale_delete = ConntrackRequest(
       NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE, ++seq, NLM_F_ACK,
-      NlNestedAttr(tuple_attr).U32Attr(CTA_ID, stale_id));
+      NlNestedAttr(tuple_attr)
+          .U32Attr(CTA_ID, stale_id)
+          .U32Attr(CTA_STATUS, 0)
+          .U32Attr(CTA_TIMEOUT, 0)
+          .U32Attr(CTA_USE, 42));
   EXPECT_THAT(NetlinkRequestAckOrError(fd, seq, stale_delete.data(),
                                        stale_delete.size()),
               PosixErrorIs(ENOENT, _));

@@ -463,7 +463,8 @@ func TestConntrackFilteredFlushValidation(t *testing.T) {
 		flags  uint32
 		want   *syserr.Error
 	}{
-		{"unknown attribute", linux.AF_INET, 3, 0, syserr.ErrInvalidArgument},
+		{"unknown attribute", linux.AF_INET, 4, 0, syserr.ErrInvalidArgument},
+		{"nonempty zone flag", linux.AF_INET, 3, 0, syserr.ErrRange},
 		{"nested scalar", linux.AF_INET, 1 | linux.NLA_F_NESTED, 1, syserr.ErrInvalidArgument},
 		{"unknown original flags", linux.AF_INET, 1, 1 << 12, syserr.ErrInvalidArgument},
 		{"unknown reply flags", linux.AF_INET, 2, 1 << 31, syserr.ErrInvalidArgument},
@@ -488,14 +489,105 @@ func TestConntrackFilteredFlushValidation(t *testing.T) {
 	}
 }
 
+func TestConntrackUpdateFieldOrder(t *testing.T) {
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	flow := addUDPFlow(t, ct, linux.AF_INET)
+	for _, tc := range []struct {
+		attr     uint16
+		mark     uint32
+		wantMark uint32
+		wantErr  *syserr.Error
+	}{
+		{ctaNATSrc, 41, 0, syserr.ErrNotSupported},
+		{ctaLabels, 42, 42, syserr.ErrNotSupported},
+		{ctaSeqAdjOrig, 43, 43, nil},
+	} {
+		msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: ctnetlinkNewMsgType, Flags: linux.NLM_F_REQUEST})
+		msg.Put(&linux.NetFilterGenMsg{Family: linux.AF_INET})
+		msg.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(flow.Original, false))
+		msg.PutNestedAttr(tc.attr|linux.NLA_F_NESTED, nil)
+		msg.PutAttr(ctaMark, nlmsg.PutU32(tc.mark))
+		if err := processConntrack(context.Background(), nil, st, msg, nil); err != tc.wantErr {
+			t.Fatalf("attribute %d: got %v, want %v", tc.attr, err, tc.wantErr)
+		}
+		if got, ok := ct.Lookup(flow.Original); !ok || got.Mark != tc.wantMark {
+			t.Fatalf("attribute %d: mark = %d, found = %t, want %d", tc.attr, got.Mark, ok, tc.wantMark)
+		}
+	}
+}
+
+func TestConntrackFlushStatusAndZone(t *testing.T) {
+	const assured = 1 << 2
+	const confirmed = 1 << 3
+	st := stack.New(stack.Options{})
+	t.Cleanup(st.Destroy)
+	ct := st.IPTables().EnableConnTrack()
+	v4 := addUDPFlow(t, ct, linux.AF_INET)
+	v6 := addUDPFlow(t, ct, linux.AF_INET6)
+	update := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: ctnetlinkNewMsgType, Flags: linux.NLM_F_REQUEST})
+	update.Put(&linux.NetFilterGenMsg{Family: linux.AF_INET})
+	update.PutNestedAttr(ctaTupleOrig|linux.NLA_F_NESTED, tupleAttrs(v4.Original, false))
+	update.PutAttr(ctaStatus, nlmsg.PutU32(confirmed|assured))
+	if err := processConntrack(context.Background(), nil, st, update, nil); err != nil {
+		t.Fatalf("setting assured status: %v", err)
+	}
+	for _, tc := range []struct {
+		zone uint16
+		mask uint32
+		want *syserr.Error
+	}{
+		{0, 0, syserr.ErrInvalidArgument},
+		{1, assured, nil},
+		{0, assured, nil},
+	} {
+		msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
+		msg.PutAttr(ctaZone, nlmsg.PutU16(tc.zone))
+		msg.PutAttr(ctaStatus, nlmsg.PutU32(0))
+		msg.PutAttr(ctaStatusMask, nlmsg.PutU32(tc.mask))
+		if err := processConntrack(context.Background(), nil, st, msg, nil); err != tc.want {
+			t.Fatalf("flush in zone %d with mask %#x: %v, want %v", tc.zone, tc.mask, err, tc.want)
+		}
+		if _, ok := ct.Lookup(v4.Original); !ok {
+			t.Fatal("status-filtered flush removed the assured flow")
+		}
+		if _, ok := ct.Lookup(v6.Original); ok != (tc.zone != 0 || tc.want != nil) {
+			t.Fatalf("unassured flow present = %t after flush in zone %d with mask %#x", ok, tc.zone, tc.mask)
+		}
+	}
+}
+
+func TestConntrackTCPInfoPolicy(t *testing.T) {
+	var tcp, info nlmsg.NestedAttr
+	tcp.PutAttr(ctaProtoInfoTCPState, nlmsg.PutU8(3))
+	tcp.PutAttr(ctaProtoInfoTCPWScaleOrig, nlmsg.PutU8(14))
+	tcp.PutAttr(ctaProtoInfoTCPFlagsResp, primitive.AsByteSlice([]byte{0x12, 0x17}))
+	info.PutAttr(ctaProtoInfoTCP|linux.NLA_F_NESTED, primitive.AsByteSlice(tcp))
+	u, err := parseConntrackProtoInfo(nlmsg.AttrsView(info), header.TCPProtocolNumber)
+	if err != nil || u == nil || u.State == nil || *u.State != 3 ||
+		u.WindowScale[0] == nil || *u.WindowScale[0] != 14 ||
+		u.Flags[1] != 0x12 || u.FlagsMask[1] != 0x17 {
+		t.Fatalf("TCP update = %+v, error = %v", u, err)
+	}
+	tcp.PutAttr(ctaProtoInfoTCPState, nlmsg.PutU8(10))
+	info.PutAttr(ctaProtoInfoTCP|linux.NLA_F_NESTED, primitive.AsByteSlice(tcp))
+	if _, err := parseConntrackProtoInfo(nlmsg.AttrsView(info), header.TCPProtocolNumber); err != syserr.ErrRange {
+		t.Errorf("TCP state past SYN_SENT2: %v, want ERANGE", err)
+	}
+	if _, err := parseConntrackProtoInfo(nlmsg.AttrsView(info), header.UDPProtocolNumber); err != nil {
+		t.Errorf("irrelevant TCP state prevented UDP update: %v", err)
+	}
+}
+
 func TestConntrackFlushMarkOutsideMask(t *testing.T) {
 	st := stack.New(stack.Options{})
 	t.Cleanup(st.Destroy)
 	ct := st.IPTables().EnableConnTrack()
 	v4 := addUDPFlow(t, ct, linux.AF_INET)
 	v6 := addUDPFlow(t, ct, linux.AF_INET6)
-	if !v6.SetMark(1, ^uint32(0)) {
-		t.Fatal("failed to mark the IPv6 flow")
+	if err := v6.Update(stack.ConntrackUpdate{Mark: 1, MarkMask: ^uint32(0)}); err != nil {
+		t.Fatalf("failed to mark the IPv6 flow: %v", err)
 	}
 	msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
 	msg.PutAttr(ctaMark, nlmsg.PutU32(1))
@@ -515,8 +607,8 @@ func TestConntrackFlushRechecksMarkAfterScan(t *testing.T) {
 	t.Cleanup(st.Destroy)
 	ct := st.IPTables().EnableConnTrack()
 	entry := addUDPFlow(t, ct, linux.AF_INET6)
-	if !entry.SetMark(1, ^uint32(0)) {
-		t.Fatal("failed to mark the IPv6 flow")
+	if err := entry.Update(stack.ConntrackUpdate{Mark: 1, MarkMask: ^uint32(0)}); err != nil {
+		t.Fatalf("failed to mark the IPv6 flow: %v", err)
 	}
 	msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
 	msg.PutAttr(ctaMark, nlmsg.PutU32(1))
@@ -562,8 +654,8 @@ func TestConntrackVersionZeroFlushPreservesMarkFilter(t *testing.T) {
 	ct := st.IPTables().EnableConnTrack()
 	v4 := addUDPFlow(t, ct, linux.AF_INET)
 	v6 := addUDPFlow(t, ct, linux.AF_INET6)
-	if !v6.SetMark(1, ^uint32(0)) {
-		t.Fatal("failed to mark the IPv6 flow")
+	if err := v6.Update(stack.ConntrackUpdate{Mark: 1, MarkMask: ^uint32(0)}); err != nil {
+		t.Fatalf("failed to mark the IPv6 flow: %v", err)
 	}
 	msg := conntrackDeleteMessage(linux.AF_INET, linux.NLM_F_REQUEST)
 	msg.PutAttr(ctaID, nlmsg.PutU32(v4.ID))

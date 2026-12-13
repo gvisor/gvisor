@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
@@ -57,11 +58,11 @@ func TestConntrackSnapshotCountersAndDelete(t *testing.T) {
 		t.Fatalf("Lookup(reply).Original = %v, want %v", got.Original, key)
 	}
 
-	if !got.SetMark(0xabc, 0xfff) {
-		t.Fatal("SetMark(0xabc, 0xfff) = false, want true")
+	if err := got.Update(ConntrackUpdate{Mark: 0xabc, MarkMask: 0xfff}); err != nil {
+		t.Fatalf("setting initial mark: %v", err)
 	}
-	if !got.SetMark(0x310, 0xf0) {
-		t.Fatal("SetMark(0x310, 0xf0) = false, want true")
+	if err := got.Update(ConntrackUpdate{Mark: 0x310, MarkMask: 0xf0}); err != nil {
+		t.Fatalf("changing masked mark: %v", err)
 	}
 
 	got, ok = ct.Lookup(key)
@@ -299,9 +300,69 @@ func checkConntrackTCP(t *testing.T, steps []conntrackTCPStep) {
 			key = tupleOfID(tuple.tupleID)
 		}
 		entry, live := ct.Lookup(key)
-		if !live || entry.TCPState != step.state || entry.Timeout != step.timeout || (entry.Status&conntrackStatusAssured != 0) != step.assured {
-			t.Fatalf("after %+v: live = %t, TCP state = %d, timeout = %v, status = %#x", step, live, entry.TCPState, entry.Timeout, entry.Status)
+		if !live || entry.TCP.State != step.state || entry.Timeout != step.timeout || (entry.Status&conntrackStatusAssured != 0) != step.assured {
+			t.Fatalf("after %+v: live = %t, TCP state = %d, timeout = %v, status = %#x", step, live, entry.TCP.State, entry.Timeout, entry.Status)
 		}
+	}
+}
+
+func TestConntrackUpdateLifetimeAndStatus(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ct := ConnTrack{clock: clock}
+	ct.init()
+	pkt := genTCPPacket(genTCPOpts{})
+	defer pkt.DecRef()
+	tu := ct.getConnAndUpdate(pkt, true)
+	if tu == nil || !tu.conn.finalize() {
+		t.Fatal("failed to confirm SYN")
+	}
+	key := tupleOfID(tu.tupleID)
+	entry, ok := ct.Lookup(key)
+	if !ok {
+		t.Fatal("confirmed SYN not found")
+	}
+	tcp := ConntrackTCPUpdate{
+		State:       new(uint8(conntrackTCPEstablished)),
+		WindowScale: [2]*uint8{new(uint8(4)), new(uint8(7))},
+		Flags:       [2]uint8{0xff, 1},
+		FlagsMask:   [2]uint8{3, 1},
+	}
+	const timeout = 10 * time.Second
+	const status = uint32(conntrackStatusConfirmed | conntrackStatusAssured | conntrackStatusFixedTimeout)
+	if err := entry.Update(ConntrackUpdate{TCP: &tcp, Timeout: new(timeout), Status: new(status)}); err != nil {
+		t.Fatalf("changing conntrack metadata: %v", err)
+	}
+	if entry.DeleteIfMatch(ConntrackMatch{StatusMask: conntrackStatusAssured}) {
+		t.Fatal("deleted an assured flow based on stale status")
+	}
+	changed, ok := ct.Lookup(key)
+	if !ok || changed.Status&status != status || changed.Timeout != timeout {
+		t.Fatalf("updated entry = %+v, found = %t", changed, ok)
+	}
+	want := ConntrackTCPInfo{State: conntrackTCPEstablished, WindowScale: [2]uint8{4, 7}, Flags: [2]uint8{3, 1}}
+	if changed.TCP != want {
+		t.Errorf("TCP metadata = %+v, want %+v", changed.TCP, want)
+	}
+	tu.conn.stateMu.RLock()
+	orig, reply := tu.conn.tcb.WindowScale()
+	tu.conn.stateMu.RUnlock()
+	if orig != 4 || reply != 7 {
+		t.Errorf("TCP window shifts = (%d, %d), want (4, 7)", orig, reply)
+	}
+	err := entry.Update(ConntrackUpdate{Timeout: new(time.Hour)})
+	if _, ok := err.(*tcpip.ErrNotPermitted); !ok {
+		t.Errorf("changing a fixed timeout: got %v, want EPERM", err)
+	}
+	clock.Advance(timeout / 2)
+	if got := ct.getConnAndUpdate(pkt, true); got != tu {
+		t.Fatalf("SYN retransmission used a different tuple: %p, want %p", got, tu)
+	}
+	if got, ok := ct.Lookup(key); !ok || got.TCP.State != conntrackTCPEstablished {
+		t.Fatalf("SYN retransmission reverted the updated TCP state: %+v, found = %t", got.TCP, ok)
+	}
+	clock.Advance(timeout/2 + time.Nanosecond)
+	if _, ok := ct.Lookup(key); ok {
+		t.Error("SYN retransmission extended a fixed timeout")
 	}
 }
 
@@ -331,7 +392,7 @@ func TestReap(t *testing.T) {
 	ct.checkNumTuples(t, 1)
 
 	// Travel a little into the future and send the same SYN. This should update
-	// lastUsed, but per #6748 didn't.
+	// the expiration time, but per #6748 didn't.
 	clock.Advance(unestablishedTimeout / 2)
 	pkt2 := genTCPPacket(genTCPOpts{})
 	pkt2.tuple = ct.getConnAndUpdate(pkt2, true /* skipChecksumValidation */)
@@ -341,9 +402,9 @@ func TestReap(t *testing.T) {
 	}
 	ct.checkNumTuples(t, 1)
 
-	// Travel farther into the future - enough that failing to update lastUsed
-	// would cause a reaping - and reap the whole table. Make sure the connection
-	// hasn't been reaped.
+	// Travel farther into the future - enough that failing to update the
+	// expiration time would cause a reaping - and reap the whole table. Make
+	// sure the connection hasn't been reaped.
 	clock.Advance(unestablishedTimeout * 3 / 4)
 	ct.reapEverything()
 	ct.checkNumTuples(t, 1)
@@ -503,7 +564,14 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 	if got, want := conn.tcb.State(), tcpconntrack.ResultAlive; got != want {
 		t.Fatalf("connection in state %v, but wanted %v", got, want)
 	}
+	info := conn.tcpInfo
 	conn.stateMu.Unlock()
+	for dir, scale := range [2]uint8{synScale, synAckScale} {
+		offered := info.Flags[dir]&conntrackTCPWindowScale != 0
+		if offered != (scale != 0) || info.WindowScale[dir] != scale {
+			t.Errorf("direction %d: window scale = %d, offered = %t, SYN option = %d", dir, info.WindowScale[dir], offered, scale)
+		}
+	}
 	conn.checkReplySeq(t, seqRepl+1)
 
 	// Send ACK with a payload, simulating the Output hook.

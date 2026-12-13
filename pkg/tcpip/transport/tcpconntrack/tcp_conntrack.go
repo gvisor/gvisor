@@ -87,6 +87,7 @@ func (t *TCB) Init(initialSyn header.TCP, dataLen int) Result {
 	// Because original and reply are streams, scale applies to the reply; it is
 	// the receive window in the reply direction.
 	t.reply.shiftCnt = header.ParseSynOptions(initialSyn.Options(), false /* isAck */).WS
+	t.reply.scaleOffered = t.reply.shiftCnt >= 0
 
 	// Even though "end" is a sequence number, we don't know the initial
 	// receive sequence number yet, so we store the window size until we get
@@ -123,10 +124,62 @@ func (t *TCB) State() Result {
 	return t.state
 }
 
+// SetState restores the packet handlers for an externally supplied state
+// without throwing away the sequence numbers learned from traffic.
+func (t *TCB) SetState(state Result) {
+	t.state = state
+	t.original.rstSeen, t.reply.rstSeen = false, false
+	t.original.finSeen, t.reply.finSeen = false, false
+	t.firstFin = nil
+	switch state {
+	case ResultConnecting:
+		t.handlerReply, t.handlerOriginal = synSentStateReply, synSentStateOriginal
+	case ResultAlive:
+		t.original.shiftCnt = max(0, t.original.shiftCnt)
+		t.reply.shiftCnt = max(0, t.reply.shiftCnt)
+		t.handlerReply, t.handlerOriginal = allOtherReply, allOtherOriginal
+	case ResultReset, ResultClosedByOriginator, ResultClosedByResponder:
+		t.handlerReply, t.handlerOriginal = closedState, closedState
+	default:
+		panic("invalid TCP connection state")
+	}
+}
+
+func closedState(t *TCB, tcp header.TCP, dataLen int) Result {
+	if tcp.Flags()&(header.TCPFlagSyn|header.TCPFlagAck) == header.TCPFlagSyn {
+		*t = TCB{}
+		return t.Init(tcp, dataLen)
+	}
+	return t.state
+}
+
 // IsAlive returns true as long as the connection is established(Alive)
 // or connecting state.
 func (t *TCB) IsAlive() bool {
+	if t.state == ResultReset || t.state == ResultClosedByOriginator || t.state == ResultClosedByResponder {
+		return false
+	}
 	return !t.reply.rstSeen && !t.original.rstSeen && (!t.reply.closed() || !t.original.closed())
+}
+
+// WindowScale returns the shifts advertised by the original sender and
+// responder. A negative shift denotes the absence of a scale option.
+func (t *TCB) WindowScale() (original, reply int) {
+	original, reply = -1, -1
+	if t.reply.scaleOffered {
+		original = t.reply.shiftCnt
+	}
+	if t.original.scaleOffered {
+		reply = t.original.shiftCnt
+	}
+	return original, reply
+}
+
+// SetWindowScale changes the shifts used for future window advertisements.
+func (t *TCB) SetWindowScale(original, reply uint8) {
+	t.reply.scaleOffered, t.original.scaleOffered = true, true
+	t.reply.shiftCnt = min(int(original), maxWindowShift)
+	t.original.shiftCnt = min(int(reply), maxWindowShift)
 }
 
 // OriginalSendSequenceNumber returns the snd.NXT for the original stream.
@@ -190,6 +243,7 @@ func synSentStateReply(t *TCB, tcp header.TCP, dataLen int) Result {
 	// Because original and reply are streams, scale applies to the reply; it is
 	// the receive window in the original direction.
 	t.original.shiftCnt = header.ParseSynOptions(tcp.Options(), ackPresent).WS
+	t.original.scaleOffered = t.original.shiftCnt >= 0
 
 	// Window scaling works only when both ends use the scale option.
 	if t.original.shiftCnt != -1 && t.reply.shiftCnt != -1 {
@@ -347,6 +401,9 @@ type stream struct {
 
 	// rstSeen indicates if a RST has already been sent on this stream.
 	rstSeen bool
+
+	// scaleOffered distinguishes an absent option from an explicit zero shift.
+	scaleOffered bool
 
 	// shiftCnt is the shift of the window scale of the receiver of the stream,
 	// i.e. in a stream from A to B it is B's receive window scale. It cannot be
