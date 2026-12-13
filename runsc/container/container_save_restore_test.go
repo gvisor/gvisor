@@ -23,6 +23,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -40,7 +41,6 @@ import (
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
-	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/state"
@@ -220,18 +220,39 @@ func TestSignalUnkillablePolicyRestore(t *testing.T) {
 	}
 }
 
+// skipUnlessDirectIO skips the test if files in dir can't be opened with
+// O_DIRECT.
+func skipUnlessDirectIO(t *testing.T, dir string) {
+	t.Helper()
+	path := filepath.Join(dir, "direct-io-probe")
+	fd, err := unix.Open(path, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_DIRECT|unix.O_CLOEXEC, 0600)
+	if errors.Is(err, unix.EINVAL) {
+		t.Skipf("%q does not support O_DIRECT", dir)
+	}
+	if err != nil {
+		t.Fatalf("open(%q) failed: %v", path, err)
+	}
+	unix.Close(fd)
+	if err := os.Remove(path); err != nil {
+		t.Fatalf("os.Remove(%q) failed: %v", path, err)
+	}
+}
+
 // testCheckpointRestore creates a container that continuously writes successive
 // integers to a file. To test checkpoint and restore functionality, the
 // container is checkpointed and the last number printed to the file is
 // recorded. Then, it is restored in two new containers and the first number
 // printed from these containers is checked. Both should be the next consecutive
 // number after the last number from the checkpointed container.
-func testCheckpointRestore(t *testing.T, conf *config.Config, compression statefile.CompressionLevel, newSpecWithScript func(string) *specs.Spec, afterRestore ...func(*Container)) {
+func testCheckpointRestore(t *testing.T, conf *config.Config, opts sandbox.CheckpointOpts, newSpecWithScript func(string) *specs.Spec, afterRestore ...func(*Container)) {
 	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
 	if err != nil {
 		t.Fatalf("os.MkdirTemp failed: %v", err)
 	}
 	defer os.RemoveAll(dir)
+	if opts.Direct {
+		skipUnlessDirectIO(t, dir)
+	}
 	if err := os.Chmod(dir, 0777); err != nil {
 		t.Fatalf("error chmoding file: %q, %v", dir, err)
 	}
@@ -272,7 +293,7 @@ func testCheckpointRestore(t *testing.T, conf *config.Config, compression statef
 	}
 
 	// Checkpoint running container; save state into new file.
-	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: compression}); err != nil {
+	if err := cont.Checkpoint(conf, dir, opts); err != nil {
 		t.Fatalf("error checkpointing container to empty file: %v", err)
 	}
 
@@ -385,81 +406,20 @@ func TestCheckpointRestore(t *testing.T) {
 	// Skip overlay because test requires writing to host file.
 	for name, conf := range configs(t, true /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
-			compressionLevels := []statefile.CompressionLevel{
-				statefile.CompressionLevelNone,
-				statefile.CompressionLevelFlateBestSpeed,
-			}
-			for _, compression := range compressionLevels {
-				t.Run(string(compression), func(t *testing.T) {
-					testCheckpointRestore(t, conf, compression, func(script string) *specs.Spec {
+			for _, opts := range []sandbox.CheckpointOpts{
+				{Compression: statefile.CompressionLevelNone},
+				{Compression: statefile.CompressionLevelFlateBestSpeed},
+				{Compression: statefile.CompressionLevelNone, Direct: true},
+			} {
+				name := string(opts.Compression)
+				if opts.Direct {
+					name += "-direct"
+				}
+				t.Run(name, func(t *testing.T) {
+					testCheckpointRestore(t, conf, opts, func(script string) *specs.Spec {
 						return testutil.NewSpecWithArgs("bash", "-c", script)
 					})
 				})
-			}
-		})
-	}
-}
-
-// TestDirectCheckpoint verifies that a checkpoint with `O_DIRECT` works only
-// in a sandbox that started with `--checkpointable=directio`.
-// Otherwise the checkpoint fails and the sandbox keeps running.
-// A sandbox with the `direct` checkpoint annotation starts only with the flag.
-func TestDirectCheckpoint(t *testing.T) {
-	for _, annotations := range []map[string]string{
-		{sentryapi.AnnotationCheckpointPath: makeTempDir(t, "image"), sentryapi.AnnotationCheckpointDirect: "true"},
-		{sentryapi.AnnotationFSCheckpointPath: makeTempDir(t, "image"), sentryapi.AnnotationFSCheckpointDirect: "true"},
-	} {
-		conf := testutil.TestConfig(t)
-		spec := testutil.NewSpecWithArgs("sleep", "1000")
-		spec.Annotations = annotations
-		cont, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: setupBundle(t, conf, spec)})
-		if err == nil {
-			cont.Destroy()
-		}
-		if err == nil || !strings.Contains(err.Error(), "--checkpointable") {
-			t.Errorf("container creation with %v got error %v, want an error with --checkpointable", annotations, err)
-		}
-	}
-
-	probe, err := os.CreateTemp(testutil.TmpDir(), "direct")
-	if err != nil {
-		t.Fatalf("os.CreateTemp failed: %v", err)
-	}
-	probe.Close()
-	defer os.Remove(probe.Name())
-	probeFD, err := unix.Open(probe.Name(), unix.O_WRONLY|unix.O_DIRECT, 0)
-	if err != nil {
-		t.Skipf("no O_DIRECT in %q: %v", testutil.TmpDir(), err)
-	}
-	unix.Close(probeFD)
-
-	for _, checkpointable := range []config.Checkpointable{config.CheckpointableDefault, config.CheckpointableDirectIO} {
-		t.Run(checkpointable.String(), func(t *testing.T) {
-			conf := overlayTestConfig(t)
-			conf.Checkpointable = checkpointable
-			wantErr := checkpointable != config.CheckpointableDirectIO
-			spec := testutil.NewSpecWithArgs("sleep", "1000")
-			spec.Root.Readonly = false
-			cont := startContainer(t, conf, spec, setupBundle(t, conf, spec), nil /* mutateArgs */)
-			for _, tc := range []struct {
-				name       string
-				checkpoint func(imagePath string) error
-			}{
-				{"checkpoint", func(imagePath string) error {
-					return cont.Checkpoint(conf, imagePath, sandbox.CheckpointOpts{Direct: true, Resume: true, Compression: statefile.CompressionLevelNone})
-				}},
-				{"fscheckpoint", func(imagePath string) error {
-					return cont.FSSave(conf, imagePath, sandbox.FSSaveOpts{Direct: true, Paths: []string{fscheckpoint.AllTmpfsPath}})
-				}},
-			} {
-				if err := tc.checkpoint(makeTempDir(t, "image")); (err != nil) != wantErr {
-					t.Errorf("%s got error %v, want error: %t", tc.name, err, wantErr)
-				} else if err != nil && !strings.Contains(err.Error(), "--checkpointable") {
-					t.Errorf("%s got error %v, want an error with --checkpointable", tc.name, err)
-				}
-				if ws, err := execute(conf, cont, "/bin/true"); err != nil || ws.ExitStatus() != 0 {
-					t.Fatalf("sandbox does not run after %s: status %v, error %v", tc.name, ws, err)
-				}
 			}
 		})
 	}
@@ -1864,7 +1824,7 @@ func TestCheckpointRestoreEROFS(t *testing.T) {
 			// Skip overlay because test requires writing to host file.
 			for name, conf := range configs(t, true /* noOverlay */) {
 				t.Run(name, func(t *testing.T) {
-					testCheckpointRestore(t, conf, statefile.CompressionLevelDefault, func(script string) *specs.Spec {
+					testCheckpointRestore(t, conf, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}, func(script string) *specs.Spec {
 						spec := testutil.NewSpecWithArgs("/busybox", "sh", "-c", script)
 						spec.Root = &specs.Root{
 							Path:     rootfsDir,
@@ -2903,13 +2863,15 @@ func TestMultiBundleSplitFSCheckpointRestore(t *testing.T) {
 		t.Skip("Checkpoint not supported")
 	}
 	for _, noRootContainer := range []bool{false, true} {
-		t.Run(fmt.Sprintf("noRootContainer=%t", noRootContainer), func(t *testing.T) {
-			testMultiBundleSplitFSCheckpointRestore(t, noRootContainer)
-		})
+		for _, direct := range []bool{false, true} {
+			t.Run(fmt.Sprintf("noRootContainer=%t/direct=%t", noRootContainer, direct), func(t *testing.T) {
+				testMultiBundleSplitFSCheckpointRestore(t, noRootContainer, direct)
+			})
+		}
 	}
 }
 
-func testMultiBundleSplitFSCheckpointRestore(t *testing.T, noRootContainer bool) {
+func testMultiBundleSplitFSCheckpointRestore(t *testing.T, noRootContainer, direct bool) {
 	const (
 		rootfsPrefix = "rootfs/"
 		fsPrefix     = "bundles/fs"
@@ -2921,6 +2883,10 @@ func testMultiBundleSplitFSCheckpointRestore(t *testing.T, noRootContainer bool)
 	setupTestRootDir(t, conf)
 	fsSaveDir := makeTempDir(t, "multi-bundle-fssave")
 	checkpointDir := makeTempDir(t, "multi-bundle-checkpoint")
+	if direct {
+		skipUnlessDirectIO(t, fsSaveDir)
+		skipUnlessDirectIO(t, checkpointDir)
+	}
 
 	tmpfsSourceDir := makeTempDir(t, "dur-source")
 	durFile := filepath.Join(durMount, "dur_marker")
@@ -2943,7 +2909,7 @@ func testMultiBundleSplitFSCheckpointRestore(t *testing.T, noRootContainer bool)
 
 	// Save an initial multi-bundle filesystem checkpoint while keeping the
 	// container running.
-	if err := sb.FSSave(conf, fsSaveDir, sandbox.FSSaveOpts{Paths: bundleSpecs}); err != nil {
+	if err := sb.FSSave(conf, fsSaveDir, sandbox.FSSaveOpts{Direct: direct, Paths: bundleSpecs}); err != nil {
 		t.Fatalf("error saving filesystem checkpoint: %v", err)
 	}
 	checkFSCheckpointFiles(t, fsSaveDir, rootfsPrefix)
@@ -2957,9 +2923,22 @@ func testMultiBundleSplitFSCheckpointRestore(t *testing.T, noRootContainer bool)
 	}
 
 	// Checkpoint with two bundles: rootfs and fs.
-	env.checkpoint(t, sb, checkpointDir, sandbox.CheckpointOpts{SplitFSCheckpointPaths: bundleSpecs})
+	opts := sandbox.CheckpointOpts{
+		Direct:                 direct,
+		SplitFSCheckpointPaths: bundleSpecs,
+	}
+	if direct {
+		// Have the Sentry write its own pages file too.
+		opts.Compression = statefile.CompressionLevelNone
+	}
+	env.checkpoint(t, sb, checkpointDir, opts)
 	checkFSCheckpointFiles(t, checkpointDir, rootfsPrefix)
 	checkFSCheckpointFiles(t, checkpointDir, fsPrefix)
+	if _, err := os.Stat(filepath.Join(checkpointDir, checkpointfiles.PagesFileName)); direct && err != nil {
+		t.Fatalf("checkpoint has no Sentry pages file: %v", err)
+	} else if !direct && !os.IsNotExist(err) {
+		t.Fatalf("checkpoint has a Sentry pages file (stat error: %v), want none", err)
+	}
 
 	rootfsDir := copyCheckpointFiles(t, checkpointDir, "isolated-rootfs", prefixedFSCheckpointFiles(rootfsPrefix))
 	durDir := copyCheckpointFiles(t, checkpointDir, "isolated-fs", append(prefixedFSCheckpointFiles(fsPrefix), sentryCheckpointFiles...))
