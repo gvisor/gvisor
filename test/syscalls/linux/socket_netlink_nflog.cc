@@ -1118,6 +1118,10 @@ TEST_F(NfLogTest, ForwardAndPostroutingUseActualDevices) {
                                    sizeof(dst_ip)));
   ASSERT_NO_ERRNO(
       AddUnicastRoute(dst_link, AF_INET, 32, &dst_gw, sizeof(dst_gw)));
+  ASSERT_NO_ERRNO(
+      AddUnicastRoute(dst_link, AF_INET, 32, &src_ip, sizeof(src_ip)));
+  ASSERT_NO_ERRNO(ReplaceUnicastRouteViaGateway(dst_link, AF_INET, 32, &src_ip,
+                                                &dst_gw, sizeof(dst_gw)));
   const auto dst = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
   sockaddr_in addr = {.sin_family = AF_INET, .sin_addr = dst_ip};
   socklen_t len = sizeof(addr);
@@ -1144,6 +1148,8 @@ TEST_F(NfLogTest, ForwardAndPostroutingUseActualDevices) {
                                    sizeof(src_ip)));
   ASSERT_NO_ERRNO(
       AddUnicastRoute(src_link, AF_INET, 32, &src_gw, sizeof(src_gw)));
+  ASSERT_NO_ERRNO(
+      AddUnicastRoute(src_link, AF_INET, 32, &dst_ip, sizeof(dst_ip)));
   ASSERT_NO_ERRNO(ReplaceUnicastRouteViaGateway(src_link, AF_INET, 32, &dst_ip,
                                                 &src_gw, sizeof(src_gw)));
   const auto src = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
@@ -1164,8 +1170,8 @@ TEST_F(NfLogTest, ForwardAndPostroutingUseActualDevices) {
   ASSERT_EQ(records.size(), 1);
   ASSERT_NO_FATAL_FAILURE(ExpectPacketHeader(records[0], AF_INET, kPostGroup,
                                              NF_INET_POST_ROUTING));
+  ExpectU32(records[0], NFULA_IFINDEX_INDEV, in);
   ExpectU32(records[0], NFULA_IFINDEX_OUTDEV, out);
-  EXPECT_EQ(Attribute(records[0], NFULA_IFINDEX_INDEV), nullptr);
   EXPECT_EQ(Attribute(records[0], NFULA_TIMESTAMP), nullptr);
 }
 
