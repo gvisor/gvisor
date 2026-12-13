@@ -49,7 +49,7 @@ func (e *Endpoint) Resume(s *stack.Stack) error {
 		}
 	case transport.DatagramEndpointStateConnected:
 		key := e.routeKeyRLocked(e.effectiveNetProto)
-		r, err := e.stack.FindRouteFlow(key.flow, info.RegisterNICID, info.ID.Local.Addr(), info.ID.Remote.Addr(), e.effectiveNetProto, key.multicastLoop)
+		r, err := e.stack.FindRouteForConnect(key.flow, info.RegisterNICID, info.ID.Local.Addr(), info.ID.Remote.Addr(), e.effectiveNetProto, key.multicastLoop)
 		if err != nil {
 			return fmt.Errorf("restoring route to %s: %s", info.ID.Remote, err)
 		}

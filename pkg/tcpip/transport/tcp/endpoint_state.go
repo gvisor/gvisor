@@ -235,7 +235,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 					return
 				}
 			}
-			r, err := e.stack.FindRouteFlow(flow, sourceRouteNIC(flow, netProto, boundNICID), id.Local.Addr(), id.Remote.Addr(), netProto, false /* multicastLoop */)
+			r, err := e.stack.FindRouteFlow(flow, sourceRouteNIC(flow, id.Local.Addr(), boundNICID), id.Local.Addr(), id.Remote.Addr(), netProto, false /* multicastLoop */)
 			if err != nil {
 				e.closeEndpointAtRestore()
 				log.Infof("Cannot find the route %+v", e.TransportEndpointInfo.ID)
@@ -336,7 +336,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			e.mu.Lock()
 			e.setEndpointState(epState)
 			netProto := e.effectiveNetProtos[0]
-			r, err := e.stack.FindRouteFlow(flow, sourceRouteNIC(flow, netProto, e.boundNICID), id.Local.Addr(), id.Remote.Addr(), netProto, false /* multicastLoop */)
+			r, err := e.stack.FindRouteFlow(flow, sourceRouteNIC(flow, id.Local.Addr(), e.boundNICID), id.Local.Addr(), id.Remote.Addr(), netProto, false /* multicastLoop */)
 			if err != nil {
 				e.mu.Unlock()
 				log.Warningf("FindRoute failed when restoring endpoint w/ ID: %+v err: %v", id, err)

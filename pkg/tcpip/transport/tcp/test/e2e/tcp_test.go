@@ -1503,6 +1503,33 @@ func listenAndAccept(t *testing.T, c *context.Context, cookieEnabled bool) tcpip
 	return ep
 }
 
+func TestAcceptedInheritsTOSRoute(t *testing.T) {
+	for _, cookies := range []tcpip.TCPAlwaysUseSynCookies{false, true} {
+		t.Run(fmt.Sprintf("cookies=%t", cookies), func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &cookies); err != nil {
+				t.Fatalf("SetTransportProtocolOption(TCPAlwaysUseSynCookies): %v", err)
+			}
+			c.Stack().SetRouteTable([]tcpip.Route{{
+				Destination: header.IPv4EmptySubnet,
+				NIC:         1,
+				RouteAttrs:  tcpip.RouteAttrs{TOS: 0x10},
+			}})
+			c.Create(-1)
+			const tos = 0xb0
+			if err := c.EP.SetSockOptInt(tcpip.IPv4TOSOption, tos); err != nil {
+				t.Fatalf("SetSockOptInt(IPv4TOSOption): %v", err)
+			}
+			ep := listenAndAccept(t, c, bool(cookies))
+			defer ep.Close()
+			if got, err := ep.GetSockOptInt(tcpip.IPv4TOSOption); err != nil || got != tos {
+				t.Errorf("accepted TOS = (%#x, %v), want %#x", got, err, tos)
+			}
+		})
+	}
+}
+
 // TestAcceptedInheritsDelayOption tests that an accepted endpoint inherits the
 // delay option (the inverse of TCP_NODELAY) from the listening endpoint.
 func TestAcceptedInheritsDelayOption(t *testing.T) {
@@ -2188,6 +2215,26 @@ func TestTrafficClassV6(t *testing.T) {
 
 	if p := b.AsSlice()[header.IPv6MinimumSize+header.TCPMinimumSize:]; !bytes.Equal(data, p) {
 		t.Errorf("got data = %x, want = %x", p, data)
+	}
+}
+
+func TestConnectIPv6SourceOnAnotherDevice(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	if err := c.Stack().SetForwardingDefaultAndAllNICs(ipv6.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+	}
+	c.Stack().AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: 2})
+	c.CreateV6Endpoint(true)
+	if err := c.EP.Bind(tcpip.FullAddress{Addr: context.StackV6Addr}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if err := c.EP.SocketOptions().SetBindToDevice(2); err != nil {
+		t.Fatalf("SetBindToDevice: %v", err)
+	}
+	err := c.EP.Connect(tcpip.FullAddress{Addr: context.TestV6Addr, Port: context.TestPort})
+	if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+		t.Fatalf("Connect with IPv6 source on NIC 1 and output NIC 2 = %v, want connection started", err)
 	}
 }
 

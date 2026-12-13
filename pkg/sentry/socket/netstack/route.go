@@ -74,6 +74,10 @@ func (s *Stack) parseRouteRequest(msg *nlmsg.Message) (routeRequest, *syserr.Err
 		msgType:  rtMsg.Type,
 		v6:       rtMsg.Family == linux.AF_INET6,
 	}
+	// IPv4 routes may carry DSCP but not ECN. IPv6 has no TOS aliases.
+	if rtMsg.TOS&0x03 != 0 || (req.v6 && rtMsg.TOS != 0) {
+		return routeRequest{}, syserr.ErrInvalidArgument
+	}
 	var dst, gateway, prefSrc []byte
 	table := uint32(rtMsg.Table)
 	var mtu uint32

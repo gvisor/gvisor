@@ -2548,10 +2548,10 @@ func (e *Endpoint) routeFlowLocked() stack.RouteFlow {
 	}
 }
 
-func sourceRouteNIC(flow stack.RouteFlow, netProto tcpip.NetworkProtocolNumber, sourceNIC tcpip.NICID) tcpip.NICID {
-	// For IPv4, bind records the address owner, which can differ from
-	// the required output device when forwarding is enabled.
-	if netProto == header.IPv4ProtocolNumber && flow.BoundNIC != 0 {
+func sourceRouteNIC(flow stack.RouteFlow, src netip.Addr, sourceNIC tcpip.NICID) tcpip.NICID {
+	// A global source's owner need not be the output device. A scoped
+	// IPv6 bind, however, must keep its interface.
+	if flow.BoundNIC != 0 && (src.Is4() || src.IsGlobalUnicast()) {
 		return flow.BoundNIC
 	}
 	return sourceNIC
@@ -2580,10 +2580,11 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	}
 
 	flow := e.routeFlowLocked()
+	localAddr := e.TransportEndpointInfo.ID.Local.Addr()
 	nicID := addr.NIC
 	switch e.EndpointState() {
 	case StateBound:
-		boundNIC := sourceRouteNIC(flow, netProto, e.boundNICID)
+		boundNIC := sourceRouteNIC(flow, localAddr, e.boundNICID)
 		if boundNIC == 0 {
 			break
 		}
@@ -2614,7 +2615,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	}
 
 	// Find a route to the desired destination.
-	r, err := e.stack.FindRouteFlow(flow, nicID, e.TransportEndpointInfo.ID.Local.Addr(), addr.Addr, netProto, false /* multicastLoop */)
+	r, err := e.stack.FindRouteForConnect(flow, nicID, localAddr, addr.Addr, netProto, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}

@@ -1007,14 +1007,14 @@ func (s *Stack) RemoveInterfaceAddr(ctx context.Context, idx int32, addr inet.In
 // connected route for its subnet.
 func (s *Stack) removeInterfaceAddr(ctx context.Context, nicID tcpip.NICID, protocolAddress tcpip.ProtocolAddress) *syserr.Error {
 	// Remove addresses matching the address and prefix.
-	if err := s.Stack.RemoveAddress(nicID, protocolAddress.AddressWithPrefix.Addr()); err != nil {
+	removed, err := s.Stack.RemoveAddressAndRoutes(nicID, protocolAddress.AddressWithPrefix.Addr())
+	if err != nil {
 		return syserr.TranslateNetstackError(err)
 	}
 	s.sendAddressEvent(ctx, nicID, makeInterfaceAddr(protocolAddress), false /* added */)
 
 	// Remove the corresponding local network route if it exists.
 	localRoute := prefixRoute(protocolAddress.AddressWithPrefix.Masked(), nicID)
-	var removed []tcpip.Route
 	s.Stack.RemoveRoutes(func(rt tcpip.Route) bool {
 		if !isPrefixRoute(rt, localRoute) {
 			return false

@@ -89,7 +89,7 @@ type PolicyRule struct {
 
 	// Protocol is the origin of the rule, as RTPROT_* of Linux.
 	Protocol uint8
-	// TOS is the type of service that a lookup must have. A lookup has 0.
+	// TOS matches the IPv4 legacy TOS or IPv6 DSCP. Zero matches any flow.
 	TOS uint8
 	// Flags keeps the FIB_RULE_* flags that the stack does not interpret.
 	Flags uint32
@@ -305,13 +305,21 @@ func (m *RuleMatch) matches(r *PolicyRule) bool {
 	return true
 }
 
+// routingTOSMask excludes ECN for both families and precedence for IPv4.
+func routingTOSMask(v6 bool) uint8 {
+	if v6 {
+		return 0xfc
+	}
+	return 0x1c
+}
+
 // prepare validates the rule and fills the fields that the lookup uses.
 func (r *PolicyRule) prepare(v6 bool) error {
 	bits := uint8(header.IPv4AddressSizeBits)
 	if v6 {
 		bits = header.IPv6AddressSizeBits
 	}
-	if r.SrcLen > bits || r.DstLen > bits {
+	if r.SrcLen > bits || r.DstLen > bits || r.TOS&^routingTOSMask(v6) != 0 {
 		return ErrRuleInvalid
 	}
 	switch r.Action {
@@ -393,9 +401,9 @@ func newRouteLookup(flow RouteFlow, outputID tcpip.NICID, src, dst netip.Addr, p
 	if src.IsValid() {
 		flow.Source = src
 	}
-	// Exclude the ECN bits from the type of service.
-	flow.TOS &= 0xfc
-	return routeLookup{flow: flow, outputID: outputID, src: src, dst: dst, v6: isV6Protocol(proto)}
+	v6 := isV6Protocol(proto)
+	flow.TOS &= routingTOSMask(v6)
+	return routeLookup{flow: flow, outputID: outputID, src: src, dst: dst, v6: v6}
 }
 
 // ruleMatches reports whether the rule applies to the lookup.
@@ -621,18 +629,19 @@ func (s *Stack) acquireRouteSourceRLocked(route *tcpip.Route) (*nic, AddressEndp
 // ErrRouteExists for a route that mode.Excl rejects, and ErrRouteNotFound when
 // the route is new and mode.Create is not set.
 func (s *Stack) InsertRoute(route tcpip.Route, mode RouteInsert) (RouteInsertResult, error) {
+	// Keep source validation and insertion together with respect to address removal.
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	route.Destination = route.Destination.Masked()
+	s.routeMu.Lock()
+	defer s.routeMu.Unlock()
 	if route.SourceHint.IsValid() {
-		s.mu.RLock()
 		_, ep := s.acquireRouteSourceRLocked(&route)
-		s.mu.RUnlock()
 		if ep == nil {
 			return RouteInsertResult{}, errInvalidRouteSource
 		}
 		ep.DecRef()
 	}
-	route.Destination = route.Destination.Masked()
-	s.routeMu.Lock()
-	defer s.routeMu.Unlock()
 
 	var res RouteInsertResult
 	var first *tcpip.Route
@@ -759,6 +768,27 @@ func (m *RouteMatch) matches(r *tcpip.Route) bool {
 		return false
 	}
 	return true
+}
+
+// FindRouteForConnect selects a route for an active connection. An unbound
+// IPv4 socket first selects its source, then applies policy to that source.
+func (s *Stack) FindRouteForConnect(flow RouteFlow, id tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool) (*Route, tcpip.Error) {
+	r, err := s.FindRouteFlow(flow, id, localAddr, remoteAddr, netProto, multicastLoop)
+	if err != nil || netProto != header.IPv4ProtocolNumber || localAddr.IsValid() {
+		return r, err
+	}
+
+	// The default rules and rules without a source prefix cannot change
+	// their decision when the selected source becomes known.
+	s.routeMu.RLock()
+	hasSourceRule := slices.ContainsFunc(s.fibRules.rules4, func(rule PolicyRule) bool { return rule.SrcLen != 0 })
+	s.routeMu.RUnlock()
+	if !hasSourceRule {
+		return r, nil
+	}
+	localAddr = r.LocalAddress()
+	r.Release()
+	return s.FindRouteFlow(flow, id, localAddr, remoteAddr, netProto, multicastLoop)
 }
 
 // LookupGateway finds the output device for a route's next hop. IPv4

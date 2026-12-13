@@ -3302,6 +3302,61 @@ TEST(NetlinkRouteTest, GetRuleDump) {
   EXPECT_TRUE(ruleFound);
 }
 
+TEST_P(NetlinkRouteIpInvariantTest, RejectInvalidRoutingTOS) {
+  SKIP_IF(IsRunningWithHostinet());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  const DisableSave ds;
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  const int family = GetParam();
+  struct {
+    struct nlmsghdr hdr;
+    struct fib_rule_hdr rule;
+  } rule_req = {};
+  rule_req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(rule_req.rule));
+  rule_req.hdr.nlmsg_type = RTM_NEWRULE;
+  rule_req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+  rule_req.hdr.nlmsg_seq = kSeq;
+  rule_req.rule.family = family;
+  rule_req.rule.table = RT_TABLE_MAIN;
+  rule_req.rule.action = FR_ACT_TO_TBL;
+  rule_req.rule.tos = 0x03;
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &rule_req,
+                                      rule_req.hdr.nlmsg_len),
+              PosixErrorIs(EINVAL, _));
+  if (family == AF_INET) {
+    rule_req.hdr.nlmsg_seq = kSeq + 1;
+    rule_req.rule.tos = 0xb8;
+    EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq + 1, &rule_req,
+                                        rule_req.hdr.nlmsg_len),
+                PosixErrorIs(EINVAL, _));
+  }
+
+  struct {
+    struct nlmsghdr hdr;
+    struct rtmsg route;
+  } route_req = {};
+  route_req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(route_req.route));
+  route_req.hdr.nlmsg_type = RTM_NEWROUTE;
+  route_req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+  route_req.hdr.nlmsg_seq = kSeq + 2;
+  route_req.route.rtm_family = family;
+  route_req.route.rtm_table = RT_TABLE_MAIN;
+  route_req.route.rtm_type = RTN_BLACKHOLE;
+  route_req.route.rtm_tos = family == AF_INET ? 0x03 : 0x10;
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq + 2, &route_req,
+                                      route_req.hdr.nlmsg_len),
+              PosixErrorIs(EINVAL, _));
+}
+
 TEST_P(NetlinkRouteIpInvariantTest, AddAndRemoveRule) {
   SKIP_IF(IsRunningWithHostinet());
   // CAP_NET_ADMIN is required to modify the rule table.

@@ -1536,14 +1536,54 @@ func (s *Stack) AddProtocolAddress(id tcpip.NICID, protocolAddress tcpip.Protoco
 // RemoveAddress removes an existing network-layer address from the specified
 // NIC.
 func (s *Stack) RemoveAddress(id tcpip.NICID, addr netip.Addr) tcpip.Error {
+	_, err := s.RemoveAddressAndRoutes(id, addr)
+	return err
+}
+
+// RemoveAddressAndRoutes removes addr and returns the IPv4 routes removed
+// with their preferred source. IPv6 routes lose only the source preference.
+func (s *Stack) RemoveAddressAndRoutes(id tcpip.NICID, addr netip.Addr) ([]tcpip.Route, tcpip.Error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if nic, ok := s.nics[id]; ok {
-		return nic.removeAddress(addr)
+	nic, ok := s.nics[id]
+	if !ok {
+		return nil, &tcpip.ErrUnknownNICID{}
+	}
+	if err := nic.removeAddress(addr); err != nil {
+		return nil, err
 	}
 
-	return &tcpip.ErrUnknownNICID{}
+	s.routeMu.Lock()
+	defer s.routeMu.Unlock()
+	var removed []tcpip.Route
+	changed := false
+	for r := s.routeTable.Front(); r != nil; {
+		rt := r
+		r = rt.Next()
+		if rt.SourceHint != addr || (rt.NIC != id && header.IsV6LinkLocalUnicastAddress(addr)) {
+			continue
+		}
+		// A global preferred source can still be assigned on another NIC.
+		// All matching routes have the same set of eligible owners.
+		if !changed {
+			if _, ep := s.acquireRouteSourceRLocked(rt); ep != nil {
+				ep.DecRef()
+				return nil, nil
+			}
+			changed = true
+		}
+		if addr.Is4() {
+			removed = append(removed, *rt)
+			s.routeTable.Remove(rt)
+		} else {
+			rt.SourceHint = netip.Addr{}
+		}
+	}
+	if changed {
+		s.fib.routesChanged()
+	}
+	return removed, nil
 }
 
 // SetAddressLifetimes sets informational preferred and valid lifetimes, and

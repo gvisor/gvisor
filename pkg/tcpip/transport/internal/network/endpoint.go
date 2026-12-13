@@ -575,7 +575,10 @@ func (e *Endpoint) writeToRLocked(opts tcpip.WriteOptions, to tcpip.FullAddress)
 		}
 	}
 
-	route, _, err := e.connectRouteRLocked(nicID, localAddr, dst, netProto, key)
+	if !localAddr.IsValid() {
+		nicID, localAddr = e.routeSourceRLocked(nicID, info.ID.Local.Addr(), dst.Addr, netProto)
+	}
+	route, err := e.stack.FindRouteFlow(key.flow, nicID, localAddr, dst.Addr, netProto, key.multicastLoop)
 	if err != nil {
 		return WriteContext{}, err
 	}
@@ -657,37 +660,26 @@ func (e *Endpoint) Disconnect() {
 	e.connectedRoute = nil
 }
 
-// connectRouteRLocked establishes a route to the specified interface or the
-// configured multicast interface if no interface is specified and the
-// specified address is a multicast address.
+// routeSourceRLocked resolves the source and interface for a datagram
+// without an explicit per-packet source.
 //
 // +checklocksread:e.mu
-func (e *Endpoint) connectRouteRLocked(nicID tcpip.NICID, localAddr netip.Addr, addr tcpip.FullAddress, netProto tcpip.NetworkProtocolNumber, key routeCacheKey) (*stack.Route, tcpip.NICID, tcpip.Error) {
-	if !localAddr.IsValid() {
-		localAddr = e.Info().ID.Local.Addr()
-		if e.isBroadcastOrMulticast(nicID, netProto, localAddr) {
-			// A packet can only originate from a unicast address (i.e., an interface).
-			localAddr = netip.Addr{}
+func (e *Endpoint) routeSourceRLocked(nicID tcpip.NICID, localAddr, dst netip.Addr, netProto tcpip.NetworkProtocolNumber) (tcpip.NICID, netip.Addr) {
+	if e.isBroadcastOrMulticast(nicID, netProto, localAddr) {
+		localAddr = netip.Addr{}
+	}
+	if header.IsV4MulticastAddress(dst) {
+		if nicID == 0 {
+			nicID = e.multicastNICID
 		}
-
-		if header.IsV4MulticastAddress(addr.Addr) {
-			if nicID == 0 {
-				nicID = e.multicastNICID
-			}
-			if localAddr == (netip.Addr{}) && nicID == 0 {
-				localAddr = e.multicastAddr
-			}
-		}
-		if header.IsV6MulticastAddress(addr.Addr) && nicID == 0 {
-			nicID = e.ipv6MulticastNICID
+		if !localAddr.IsValid() && nicID == 0 {
+			localAddr = e.multicastAddr
 		}
 	}
-
-	r, err := e.stack.FindRouteFlow(key.flow, nicID, localAddr, addr.Addr, netProto, key.multicastLoop)
-	if err != nil {
-		return nil, 0, err
+	if header.IsV6MulticastAddress(dst) && nicID == 0 {
+		nicID = e.ipv6MulticastNICID
 	}
-	return r, nicID, nil
+	return nicID, localAddr
 }
 
 // Connect connects the endpoint to the address.
@@ -734,7 +726,8 @@ func (e *Endpoint) ConnectAndThen(addr tcpip.FullAddress, f func(netProto tcpip.
 	}
 
 	key := e.routeKeyRLocked(netProto)
-	r, nicID, err := e.connectRouteRLocked(nicID, netip.Addr{}, addr, netProto, key)
+	nicID, localAddr := e.routeSourceRLocked(nicID, info.ID.Local.Addr(), addr.Addr, netProto)
+	r, err := e.stack.FindRouteForConnect(key.flow, nicID, localAddr, addr.Addr, netProto, key.multicastLoop)
 	if err != nil {
 		return err
 	}

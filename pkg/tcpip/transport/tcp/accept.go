@@ -193,6 +193,9 @@ func (l *listenContext) isCookieValid(id stack.TransportEndpointID, cookie seqnu
 // createConnectingEndpoint creates a new endpoint in a connecting state, with
 // the connection parameters given by the arguments. The newly created endpoint
 // will be locked.
+//
+// Precondition: if l.listenEP != nil, l.listenEP.mu must be locked.
+//
 // +checklocksacquire:n.mu
 func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.TCPSynOptions, queue *waiter.Queue) (n *Endpoint, _ tcpip.Error) {
 	// Create a new endpoint.
@@ -204,6 +207,7 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 	var flow stack.RouteFlow
 	if l.listenEP != nil {
 		flow.Mark = l.listenEP.ops.GetMark()
+		flow.TOS = l.listenEP.sendTOS
 		flow.BoundNIC = tcpip.NICID(l.listenEP.ops.GetBindToDevice())
 	}
 
@@ -384,6 +388,7 @@ func (e *Endpoint) propagateInheritableOptionsLocked(n *Endpoint) {
 	n.boundBindToDevice = e.boundBindToDevice
 	n.boundPortFlags = e.boundPortFlags
 	n.userMSS = e.userMSS
+	n.sendTOS = e.sendTOS
 	n.ops.SetMark(e.ops.GetMark())
 	// n is not yet connected, so there is no delayed data for the handler to
 	// flush. The handler also acquires n.mu, which is already held.

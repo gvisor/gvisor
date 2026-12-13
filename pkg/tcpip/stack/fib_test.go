@@ -499,6 +499,17 @@ func TestRoutePreferredSource(t *testing.T) {
 			if got := r.LocalAddress(); got != tc.primary {
 				t.Errorf("explicit source = %s, want %s", got, tc.primary)
 			}
+			if err := s.RemoveAddress(tc.owner, tc.preferred); err != nil {
+				t.Fatalf("RemoveAddress(%s): %v", tc.preferred, err)
+			}
+			routes := s.GetRouteTable()
+			if tc.preferred.Is4() {
+				if len(routes) != 0 {
+					t.Errorf("routes after removing IPv4 preferred source = %v, want none", routes)
+				}
+			} else if len(routes) != 1 || routes[0].Destination != route.Destination || routes[0].SourceHint.IsValid() {
+				t.Errorf("routes after removing IPv6 preferred source = %v, want %s without a preferred source", routes, route.Destination)
+			}
 		})
 	}
 }
@@ -552,6 +563,25 @@ func TestLocalDeliveryFollowsPolicy(t *testing.T) {
 	}
 	if _, ok := routeErr.(*tcpip.ErrRouteProhibited); !ok {
 		t.Errorf("marked route to %s: got %v, want prohibited", dst, routeErr)
+	}
+}
+
+func TestConnectChecksSelectedSource(t *testing.T) {
+	s := newFibStack(t, tcp.NewProtocol, udp.NewProtocol)
+	rule := stack.PolicyRule{Priority: 100, Action: stack.RuleActionProhibit, Src: fibAddr(10, 0, 0, 2), SrcLen: 32}
+	if err := s.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{}); err != nil {
+		t.Fatalf("AddRule: %v", err)
+	}
+	for _, proto := range []tcpip.TransportProtocolNumber{tcp.ProtocolNumber, udp.ProtocolNumber} {
+		ep, err := s.NewEndpoint(proto, ipv4.ProtocolNumber, &waiter.Queue{})
+		if err != nil {
+			t.Fatalf("NewEndpoint(%d): %v", proto, err)
+		}
+		err = ep.Connect(tcpip.FullAddress{Addr: fibAddr(192, 0, 2, 1), Port: 8080})
+		ep.Close()
+		if _, ok := err.(*tcpip.ErrRouteProhibited); !ok {
+			t.Errorf("protocol %d: unbound Connect = %v, want prohibited", proto, err)
+		}
 	}
 }
 
@@ -702,7 +732,7 @@ func TestConnectedUDPRevalidatesPolicy(t *testing.T) {
 			name: "traffic class",
 			rule: stack.PolicyRule{Action: stack.RuleActionProhibit, TOS: 0x10},
 			change: func(t *testing.T, _ *stack.Stack, ep tcpip.Endpoint) {
-				if err := ep.SetSockOptInt(tcpip.IPv4TOSOption, 0x10); err != nil {
+				if err := ep.SetSockOptInt(tcpip.IPv4TOSOption, 0xb0); err != nil {
 					t.Fatalf("SetSockOptInt: %v", err)
 				}
 			},
@@ -915,6 +945,7 @@ func TestIPv4RouteTOSPrecedesMetric(t *testing.T) {
 		{Destination: prefix, NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{TOS: 0x10, Metric: 20}},
 		{Destination: prefix, NIC: fibEth0, RouteAttrs: tcpip.RouteAttrs{TOS: 0x10, Metric: 20}},
 		{Destination: prefix, NIC: fibEth0, RouteAttrs: tcpip.RouteAttrs{TOS: 0x10, Metric: 30}},
+		{Destination: prefix, NIC: fibWG0, RouteAttrs: tcpip.RouteAttrs{TOS: 0xb8, Metric: 20}},
 	} {
 		if _, err := s.InsertRoute(rt, stack.RouteInsert{Create: true, Append: true}); err != nil {
 			t.Fatalf("InsertRoute(%+v): %v", rt, err)
@@ -926,6 +957,8 @@ func TestIPv4RouteTOSPrecedesMetric(t *testing.T) {
 	}{
 		{0x10, fibWG0},
 		{0x13, fibWG0},
+		{0xb0, fibWG0},
+		{0xb8, fibEth0},
 		{0x08, fibEth0},
 		{0, fibEth0},
 	} {
