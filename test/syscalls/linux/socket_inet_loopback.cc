@@ -2952,19 +2952,16 @@ TEST(TcpListenerTest, ReusePortFollowsSocketOwnershipChanges) {
 TEST(TcpListenerTest, ReusePortDisabledAfterListenKeepsExactAddressGroup) {
   FileDescriptor listener =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
-  FileDescriptor second =
-      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
-  for (int fd : {listener.get(), second.get()}) {
-    for (int option : {SO_REUSEADDR, SO_REUSEPORT}) {
-      ASSERT_THAT(
-          setsockopt(fd, SOL_SOCKET, option, &kSockOptOn, sizeof(kSockOptOn)),
-          SyscallSucceeds());
-    }
-  }
   const TestAddress loopback = V4Loopback().WithPort(0);
   sockaddr_storage addr = loopback.addr;
   socklen_t len = loopback.addr_len;
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
   ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), len), SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
   ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
   ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOff,
                          sizeof(kSockOptOff)),
@@ -2972,6 +2969,13 @@ TEST(TcpListenerTest, ReusePortDisabledAfterListenKeepsExactAddressGroup) {
   ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &len),
               SyscallSucceeds());
 
+  FileDescriptor second =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  for (int option : {SO_REUSEADDR, SO_REUSEPORT}) {
+    ASSERT_THAT(setsockopt(second.get(), SOL_SOCKET, option, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceeds());
+  }
   sockaddr_storage wildcard = V4Any().addr;
   const uint16_t port = ASSERT_NO_ERRNO_AND_VALUE(AddrPort(AF_INET, addr));
   ASSERT_NO_ERRNO(SetAddrPort(AF_INET, &wildcard, port));
