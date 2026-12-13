@@ -241,7 +241,7 @@ func (sc syscallTSCReferenceClocks) Sample(c ClockID) (sample, error) {
 	if vdsoClockGettime(c, &ts) != 0 {
 		return sample{}, errClockRead
 	}
-	if c == Realtime {
+	if c == Realtime || c == MonotonicRaw {
 		var mono unix.Timespec
 		if vdsoClockGettime(Monotonic, &mono) != 0 {
 			return sample{}, errClockRead
