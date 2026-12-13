@@ -2938,8 +2938,8 @@ func TestSNATLocallyGeneratedTrafficPorts(t *testing.T) {
 	})
 	defer s.Destroy()
 
-	ep1 := channel.New(1, header.IPv4MinimumMTU, "")
-	ep2 := channel.New(1, header.IPv4MinimumMTU, "")
+	ep1 := channel.New(1, header.IPv6MinimumMTU, "")
+	ep2 := channel.New(1, header.IPv6MinimumMTU, "")
 	utils.SetupRouterStack(t, s, ep1, ep2)
 
 	// Configure Masquerade NAT on the router stack.
