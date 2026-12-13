@@ -816,6 +816,29 @@ func TestPrimeClockParkDuringCorrection(t *testing.T) {
 	}
 }
 
+func TestShortParkRecalibratesPrimedRealtime(t *testing.T) {
+	const freq = 3_000_000_000
+	fake := &fakePrimedRefClocks{}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+	fake.advance(15*stdtime.Millisecond, freq-freq/500)
+	if seed := p.Update(true); !seed.RealtimeOk || seed.Realtime.Frequency == freq {
+		t.Fatalf("expected a provisional realtime rate, got %+v", seed)
+	}
+	p.Park()
+	fake.advance(20*stdtime.Millisecond, freq)
+	if res := p.Update(true); !res.RealtimeOk || res.Realtime.BaseRef != fake.realNS || res.Realtime.Frequency != freq {
+		t.Errorf("realtime after short park = %+v, want %d ns at %d Hz", res.Realtime, fake.realNS, freq)
+	}
+	if snap, ok := p.TSCSnapshot(); ok {
+		t.Errorf("short park produced a snapshot: %+v", snap)
+	}
+	fake.advance(ApproxUpdateInterval-20*stdtime.Millisecond, freq)
+	p.Update(false)
+	if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
+		t.Errorf("snapshot at first full interval = (%+v, %v), want %d Hz", snap, ok, freq)
+	}
+}
+
 func TestParkEndsBootCorrection(t *testing.T) {
 	const freq = 3_000_000_000
 	for _, tc := range []struct {
@@ -834,13 +857,21 @@ func TestParkEndsBootCorrection(t *testing.T) {
 			}
 			fake.advance(ApproxUpdateInterval, freq)
 			refined := p.Update(false)
-			if !refined.MonotonicOk || refined.Monotonic.Frequency >= freq {
+			if !refined.MonotonicOk || refined.Monotonic.Frequency >= freq || !refined.RealtimeOk || refined.Realtime.Frequency >= freq {
 				t.Fatalf("expected a temporary speedup, got %+v", refined)
 			}
+			wantSnapshot := TSCSnapshot{Cycle: uint64(fake.Cycles()), RealtimeNsec: uint64(fake.realNS), Frequency: freq}
 			fake.advance(ApproxUpdateInterval, freq)
 			p.Park()
 			for range 3600 {
 				fake.advance(stdtime.Second, freq)
+			}
+			p.Park()
+			if saved, err := p.GetTime(Realtime); err != nil || saved != int64(fake.realNS) {
+				t.Errorf("realtime at save after an hour parked = (%d, %v), want %d", saved, err, fake.realNS)
+			}
+			if snap, ok := p.TSCSnapshot(); !ok || snap != wantSnapshot {
+				t.Errorf("parked snapshot = (%+v, %v), want (%+v, true)", snap, ok, wantSnapshot)
 			}
 			fake.fail = tc.fail
 			res := p.Update(true)

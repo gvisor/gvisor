@@ -106,7 +106,7 @@ func (p *PrimedCalibratedClocks) PrimingPending() bool {
 	return p.primingPending
 }
 
-// Park retires the inner clocks' monotonic projections until the next Update.
+// Park retires the inner clocks' projections until the next Update.
 func (p *PrimedCalibratedClocks) Park() {
 	p.inner.Park()
 }
