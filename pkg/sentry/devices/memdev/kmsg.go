@@ -68,8 +68,8 @@ type kmsgFD struct {
 	seq uint64
 }
 
-func (fd *kmsgFD) Release(context.Context) {
-	fd.log.CloseDevkmsg(&fd.limit)
+func (fd *kmsgFD) Release(ctx context.Context) {
+	fd.log.CloseDevkmsg(ctx, &fd.limit)
 }
 
 func (*kmsgFD) Epollable() bool {

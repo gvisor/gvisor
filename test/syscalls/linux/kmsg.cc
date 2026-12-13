@@ -654,6 +654,27 @@ TEST_F(KmsgTest, OffDeniesNewOpensAndSuppressesExistingWrites) {
   EXPECT_THAT(read(reader_.get(), buf, sizeof(buf)), SyscallFailsWithErrno(EAGAIN));
 }
 
+TEST_F(KmsgTest, RateLimitSummaryNamesTheClosingTask) {
+  const DisableSave disable_save;
+  ASSERT_NO_ERRNO(SetContents(kDevkmsgMode, "ratelimit\n"));
+  for (int i = 0; i < 11; ++i) {
+    ASSERT_THAT(write(writer_.get(), "x\n", 2), SyscallSucceedsWithValue(2));
+  }
+  ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
+  char old_name[16];
+  ASSERT_THAT(prctl(PR_GET_NAME, old_name), SyscallSucceeds());
+  const Cleanup restore(
+      [&] { EXPECT_THAT(prctl(PR_SET_NAME, old_name), SyscallSucceeds()); });
+  ASSERT_THAT(prctl(PR_SET_NAME, "kmsg\ncloser"), SyscallSucceeds());
+  writer_.reset();
+  const std::string record = ASSERT_NO_ERRNO_AND_VALUE(
+      ReadMarker(reader_.get(), "suppressed due to ratelimiting"));
+  EXPECT_THAT(record, ::testing::StartsWith("4,"));
+  EXPECT_THAT(record, ::testing::EndsWith(
+                          ";kmsg\\x0acloser: 1 output lines suppressed due to "
+                          "ratelimiting\n"));
+}
+
 TEST_F(KmsgTest, OnlyFinalizedRecordsReachReadersAndSeekEnd) {
   ASSERT_THAT(lseek(reader_.get(), 0, SEEK_END), SyscallSucceedsWithValue(0));
   const FileDescriptor epoll(epoll_create1(EPOLL_CLOEXEC));

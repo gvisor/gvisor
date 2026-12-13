@@ -233,6 +233,11 @@ func (l *KernelLog) WriteDevkmsg(limit *KmsgRateLimit, size int, copyPayload fun
 			text = rest[i+1:]
 		}
 	}
+	l.appendKmsg(facility, level, text)
+	return size, nil
+}
+
+func (l *KernelLog) appendKmsg(facility, level int, text string) {
 	text, newline := strings.CutSuffix(text[:min(len(text), KernelLogRecordMax-1)], "\n")
 	l.mu.Lock()
 	record := l.newRecordLocked(facility, level)
@@ -245,17 +250,21 @@ func (l *KernelLog) WriteDevkmsg(limit *KmsgRateLimit, size int, copyPayload fun
 	if notify {
 		l.queue.Notify(waiter.ReadableEvents | waiter.EventErr | waiter.EventPri)
 	}
-	return size, nil
 }
 
 // CloseDevkmsg emits a summary if this open file description dropped writes.
 //
 // Preconditions: No other caller is using limit.
-func (l *KernelLog) CloseDevkmsg(limit *KmsgRateLimit) {
+func (l *KernelLog) CloseDevkmsg(ctx context.Context, limit *KmsgRateLimit) {
 	limit.mu.Lock()
 	missed := limit.missed
 	limit.mu.Unlock()
-	if missed != 0 {
-		l.Printkf(LogWarning, "kmsg: %d messages suppressed due to ratelimiting", missed)
+	if missed == 0 {
+		return
 	}
+	name := "kmsg"
+	if t := TaskFromContext(ctx); t != nil {
+		name, _, _ = strings.Cut(t.Name(), "\x00")
+	}
+	l.appendKmsg(0, LogWarning, name+": "+strconv.FormatUint(missed, 10)+" output lines suppressed due to ratelimiting\n")
 }
