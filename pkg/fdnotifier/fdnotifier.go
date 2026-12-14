@@ -256,11 +256,15 @@ func HasFD(fd int32) bool {
 }
 
 // Pause suspends notifications until Resume is called.
+//
+// +checklocksacquire:shared.pauseMu
 func Pause() {
 	shared.pauseMu.Lock()
 }
 
 // Resume ends the effect of a previous call to Pause.
+//
+// +checklocksrelease:shared.pauseMu
 func Resume() {
 	shared.pauseMu.Unlock()
 }
