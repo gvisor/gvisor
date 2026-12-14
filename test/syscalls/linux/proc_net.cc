@@ -70,8 +70,7 @@ constexpr const char kIpForward[] = "/proc/sys/net/ipv4/ip_forward";
 constexpr const char kIPv6KeepAddrOnDown[] =
     "/proc/sys/net/ipv6/conf/all/keep_addr_on_down";
 constexpr const char kRangeFile[] = "/proc/sys/net/ipv4/ip_local_port_range";
-constexpr const char kReserved[] =
-    "/proc/sys/net/ipv4/ip_local_reserved_ports";
+constexpr const char kReserved[] = "/proc/sys/net/ipv4/ip_local_reserved_ports";
 constexpr const char kProcSysNetIpv6[] = "/proc/sys/net/ipv6";
 
 TEST(ProcNetSymlinkTarget, FileMode) {
@@ -924,7 +923,8 @@ TEST(ProcSysNetPortRange, ReservedPortsShortRead) {
   char buf[32];
   ASSERT_THAT(read(fd.get(), buf, 1), SyscallSucceedsWithValue(1));
   EXPECT_EQ(buf[0], '4');
-  EXPECT_THAT(pread(fd.get(), buf, sizeof(buf), 1), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(pread(fd.get(), buf, sizeof(buf), 1),
+              SyscallSucceedsWithValue(0));
   ASSERT_NO_ERRNO(SetContents(kReserved, "\n"));
   EXPECT_THAT(read(fd.get(), buf, sizeof(buf)), SyscallSucceedsWithValue(0));
   ASSERT_THAT(lseek(fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
@@ -953,7 +953,8 @@ TEST(ProcSysNetPortRange, ReservedPortsContinuation) {
   EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "8\n");
   ASSERT_THAT(write(fd.get(), range.data(), range.size()),
               SyscallSucceedsWithValue(range.size()));
-  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)), "8,48004-48006\n");
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kReserved)),
+            "8,48004-48006\n");
 }
 
 TEST(ProcSysNetPortRange, ReservedPortsOnlyExcludeAutomaticBinds) {
