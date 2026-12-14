@@ -882,7 +882,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 		if err := vfs.MayLink(rp.Credentials(), mode, nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load())); err != nil {
 			return err
 		}
-		return rp.CheckLandlockLink(ctx, &parent.vfsd, d.inode.landlockFileType(), d.parent.Load() == parent)
+		return rp.CheckLandlockLink(ctx, &parent.vfsd, &d.vfsd, d.inode.landlockFileType())
 	}, func(parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
 		d := vd.Dentry().Impl().(*dentry)
 		if d.isDir() {
@@ -1636,7 +1636,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		replacedVFSD = &replaced.vfsd
 		replacedType = replaced.inode.landlockFileType()
 	}
-	if err := rp.CheckLandlockRename(ctx, &oldParent.vfsd, &newParent.vfsd, renamed.inode.landlockFileType(), replacedType, opts.Flags); err != nil {
+	if err := rp.CheckLandlockRename(ctx, &oldParent.vfsd, &newParent.vfsd, &renamed.vfsd, replacedVFSD, renamed.inode.landlockFileType(), replacedType, opts.Flags); err != nil {
 		return err
 	}
 	// Renaming a file over itself or over another hard link to the same file

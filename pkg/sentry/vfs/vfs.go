@@ -395,7 +395,7 @@ func (vfs *VirtualFilesystem) LinkAt(ctx context.Context, creds *auth.Credential
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
-		if err := rp.checkLandlockGate(LandlockOpLink, landlockMakeAccessFS); err != nil {
+		if err := rp.checkLandlockGate(LandlockOpLink, linux.LANDLOCK_ACCESS_FS_REFER); err != nil {
 			oldVD.DecRef(ctx)
 			return err
 		}
@@ -716,7 +716,7 @@ func (vfs *VirtualFilesystem) RenameAt(ctx context.Context, creds *auth.Credenti
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
-		if err := rp.checkLandlockGate(LandlockOpRename, landlockMakeAccessFS|landlockRemoveAccessFS); err != nil {
+		if err := rp.checkLandlockGate(LandlockOpRename, linux.LANDLOCK_ACCESS_FS_REFER); err != nil {
 			oldParentVD.DecRef(ctx)
 			return err
 		}

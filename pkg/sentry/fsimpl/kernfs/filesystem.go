@@ -574,7 +574,7 @@ func (fs *Filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 	if err := vfs.MayLink(rp.Credentials(), inode.Mode(), nil, inode.UID(), inode.GID()); err != nil {
 		return err
 	}
-	if err := rp.CheckLandlockLink(ctx, parent.VFSDentry(), landlockFileType(inode), d.parent.Load() == parent); err != nil {
+	if err := rp.CheckLandlockLink(ctx, parent.VFSDentry(), d.VFSDentry(), landlockFileType(inode)); err != nil {
 		return err
 	}
 	if err := parent.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite); err != nil {
@@ -1018,7 +1018,7 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		dstVFSD = dst.VFSDentry()
 		dstType = landlockFileType(dst.inode)
 	}
-	if err := rp.CheckLandlockRename(ctx, srcDirVFSD, dstDir.VFSDentry(), landlockFileType(src.inode), dstType, opts.Flags); err != nil {
+	if err := rp.CheckLandlockRename(ctx, srcDirVFSD, dstDir.VFSDentry(), src.VFSDentry(), dstVFSD, landlockFileType(src.inode), dstType, opts.Flags); err != nil {
 		return err
 	}
 	// Renaming a file over itself or over another hard link to the same file

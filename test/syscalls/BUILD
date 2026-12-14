@@ -416,7 +416,9 @@ syscall_test(
 )
 
 syscall_test(
+    add_fusefs = True,
     add_overlay = True,
+    shard_count = more_shards,
     test = "//test/syscalls/linux:landlock_v2_test",
 )
 
