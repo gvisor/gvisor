@@ -23,6 +23,7 @@ import (
 	"sort"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/fd"
 )
 
@@ -35,6 +36,12 @@ type Requirements struct {
 	// FrequentHostThreadWakeups indicates that the platform wakes sleeping
 	// host threads at a very high rate.
 	FrequentHostThreadWakeups bool
+
+	// ParkedFDPredicate describes the one host FD that each instance of the
+	// platform parks, in the predicate format of `//runsc/fdparking`.
+	// Empty if the platform doesn't need to park FDs.
+	// See `platform.Options.ParkFD`.
+	ParkedFDPredicate string
 }
 
 // Desc describes a platform.
@@ -55,6 +62,9 @@ var descs = map[string]Desc{
 	"kvm": {
 		Device:            "/dev/kvm",
 		checkHostPageSize: CheckKVMHostPageSize,
+		Requirements: Requirements{
+			ParkedFDPredicate: "anon_inode:kvm-vm",
+		},
 	},
 	"ptrace": {
 		Requirements: Requirements{
