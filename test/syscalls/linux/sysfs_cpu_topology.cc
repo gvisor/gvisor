@@ -298,7 +298,8 @@ TEST(SysfsCPUTopologyTest, IDsAreConsistent) {
 TEST(SysfsCPUTopologyTest, NodeCPUEntriesLinkToCPUTopology) {
   constexpr char kNode[] = "/sys/devices/system/node/node0";
   const std::string list = absl::StrCat(kNode, "/cpulist");
-  SKIP_IF(!IsRunningOnGvisor() && access(list.c_str(), F_OK) < 0 && errno == ENOENT);
+  SKIP_IF(!IsRunningOnGvisor() && access(list.c_str(), F_OK) < 0 &&
+          errno == ENOENT);
   const std::set<int> cpus = ASSERT_NO_ERRNO_AND_VALUE(ReadCPUList(list));
   // Linux can expose an online memory-only node with no CPU links.
   SKIP_IF(!IsRunningOnGvisor() && cpus.empty());
