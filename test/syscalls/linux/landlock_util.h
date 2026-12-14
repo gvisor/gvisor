@@ -131,8 +131,10 @@ constexpr uint64_t kFsAccessV1 =
     LANDLOCK_ACCESS_FS_MAKE_SYM;
 
 constexpr uint64_t kFsAccessV2 = kFsAccessV1 | LANDLOCK_ACCESS_FS_REFER;
+constexpr uint64_t kFsAccessV3 = kFsAccessV2 | LANDLOCK_ACCESS_FS_TRUNCATE;
 
 constexpr uint64_t kRefer = LANDLOCK_ACCESS_FS_REFER;
+constexpr uint64_t kTruncate = LANDLOCK_ACCESS_FS_TRUNCATE;
 constexpr uint64_t kReadFile = LANDLOCK_ACCESS_FS_READ_FILE;
 constexpr uint64_t kWriteFile = LANDLOCK_ACCESS_FS_WRITE_FILE;
 constexpr uint64_t kExecute = LANDLOCK_ACCESS_FS_EXECUTE;

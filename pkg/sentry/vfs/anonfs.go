@@ -341,7 +341,8 @@ func (fs *anonFilesystem) CachedChild(d *Dentry, name string) *Dentry {
 // declares all of them.
 func (fs *anonFilesystem) LandlockCheckedOps() LandlockOps {
 	return LandlockOpOpen | LandlockOpMkdir | LandlockOpMknod | LandlockOpSymlink |
-		LandlockOpUnlink | LandlockOpRmdir | LandlockOpLink | LandlockOpRename
+		LandlockOpUnlink | LandlockOpRmdir | LandlockOpLink | LandlockOpRename |
+		LandlockOpTruncate
 }
 
 // PrependPath implements FilesystemImpl.PrependPath.
