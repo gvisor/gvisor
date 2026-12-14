@@ -40,7 +40,7 @@ type valueIdentity struct {
 	key    string
 	object types.Object
 
-	// Boolean facts are retained only for values loaded from private locals.
+	// Boolean facts describe the evaluated value, independently of its source.
 	boolean      bool
 	knownBoolean bool
 }
@@ -402,7 +402,7 @@ func localAddress(addr ssa.Value, seen map[ssa.Value]struct{}) bool {
 	return true
 }
 
-// booleanValue resolves only constants and snapshots of known private locals.
+// booleanValue resolves constants and known values of evaluated loads.
 // Unknown conditions still require analysis of both successors.
 func (l *lockState) booleanValue(v ssa.Value) (bool, bool) {
 	switch x := l.bound(v).(type) {
@@ -419,6 +419,34 @@ func (l *lockState) booleanValue(v ssa.Value) (bool, bool) {
 		return value.boolean, value.knownBoolean
 	}
 	return false, false
+}
+
+// withBooleanLoad records the result of a branch for the load it tested.
+func (l *lockState) withBooleanLoad(branch *ssa.If, result bool) *lockState {
+	load, ok := l.bound(branch.Cond).(*ssa.UnOp)
+	for ok && load.Op == token.NOT {
+		result = !result
+		load, ok = l.bound(load.X).(*ssa.UnOp)
+	}
+	if !ok || load.Op != token.MUL {
+		return l
+	}
+	// The load must execute again on every visit to the branch. A load
+	// from another block can survive a loop backedge to its only use.
+	if refs := load.Referrers(); load.Block() == branch.Block() &&
+		refs != nil && len(*refs) == 1 && (*refs)[0] == branch {
+		return l
+	}
+	value, ok := l.loaded[load]
+	if !ok {
+		return l
+	}
+	next := l.fork()
+	next.modify()
+	value.boolean = result
+	value.knownBoolean = true
+	next.loaded[load] = value
+	return next
 }
 
 // loadKeyAndObject resolves loads from both SSA addresses and guard paths.
@@ -468,7 +496,18 @@ func (l *lockState) intersect(other *lockState) {
 	// initial contents. Cached reads that agree remain valid across the join.
 	l.unknownMemory = l.unknownMemory || other.unknownMemory || !maps.Equal(l.stored, other.stored)
 	maps.DeleteFunc(l.stored, func(key string, value valueIdentity) bool { return other.stored[key] != value })
-	maps.DeleteFunc(l.loaded, func(key *ssa.UnOp, value valueIdentity) bool { return other.loaded[key] != value })
+	for key, value := range l.loaded {
+		otherValue, ok := other.loaded[key]
+		if !ok || value.key != otherValue.key || value.object != otherValue.object {
+			delete(l.loaded, key)
+			continue
+		}
+		if value.boolean != otherValue.boolean || value.knownBoolean != otherValue.knownBoolean {
+			value.boolean = false
+			value.knownBoolean = false
+			l.loaded[key] = value
+		}
+	}
 }
 
 // equivalent includes the facts and pending work that can affect analysis of
