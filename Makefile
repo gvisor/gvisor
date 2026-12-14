@@ -128,13 +128,6 @@ RUNTIME_ARGS          ?=
 DOCKER_DAEMON_CONFIG_PATH ?= /etc/docker/daemon.json
 DOCKER_RELOAD_COMMAND ?= sudo systemctl reload docker
 
-SYSFS_GROUP_PATH := /sys/fs/cgroup
-ifeq ($(shell stat -f -c "%T" "$(SYSFS_GROUP_PATH)" 2>/dev/null),cgroup2fs)
-CGROUPV2 := true
-else
-CGROUPV2 := false
-endif
-
 $(RUNTIME_BIN): # See below.
 	@mkdir -p -m 0755 "$(RUNTIME_DIR)" && chmod a+rx "$(RUNTIME_DIR)"
 ifeq (,$(STAGED_BINARIES))
@@ -261,12 +254,12 @@ nogo-tests:
 .PHONY: nogo-tests
 
 unit-tests: ## Run the package unit tests.
-	@$(call test,--config=unit-tests --test_env=CGROUPV2=$(CGROUPV2))
+	@$(call test,--config=unit-tests)
 .PHONY: unit-tests
 
 # Include the runsc/container tests that require KVM.
 container-tests: ## Run all tests in runsc/container/...
-	@$(call test,--test_tag_filters=-nogo --test_env=CGROUPV2=$(CGROUPV2) runsc/container/...)
+	@$(call test,--test_tag_filters=-nogo runsc/container/...)
 .PHONY: container-tests
 
 tests: ## Runs all unit tests and syscall tests.
