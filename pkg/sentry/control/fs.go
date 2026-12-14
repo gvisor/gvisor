@@ -198,20 +198,22 @@ func (f *Fs) Read(o *ReadOpts, _ *struct{}) error {
 	}
 	defer root.DecRef(ctx)
 
-	fd, err := f.Kernel.VFS().OpenAt(ctx, creds, &vfs.PathOperation{
+	vd, err := f.Kernel.VFS().GetDentryAt(ctx, creds, &vfs.PathOperation{
 		Root:         root,
 		Start:        root,
 		Path:         fspath.Parse(o.Path),
 		ResolveFlags: linux.RESOLVE_NO_MAGICLINKS,
-	}, &vfs.OpenOptions{
-		Flags: linux.O_RDONLY | linux.O_NONBLOCK | linux.O_NOCTTY | linux.O_LARGEFILE,
-	})
+	}, &vfs.GetDentryOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to open file %s: %v", o.Path, err)
+		return fmt.Errorf("failed to resolve file %s: %w", o.Path, err)
 	}
-	defer fd.DecRef(ctx)
+	defer vd.DecRef(ctx)
 
-	stat, err := fd.Stat(ctx, vfs.StatOptions{
+	vdPop := &vfs.PathOperation{
+		Root:  vd,
+		Start: vd,
+	}
+	stat, err := f.Kernel.VFS().StatAt(ctx, creds, vdPop, &vfs.StatOptions{
 		Mask: linux.STATX_TYPE,
 		Sync: linux.AT_STATX_DONT_SYNC,
 	})
@@ -221,6 +223,14 @@ func (f *Fs) Read(o *ReadOpts, _ *struct{}) error {
 	if stat.Mask&linux.STATX_TYPE == 0 || stat.Mode&linux.FileTypeMask != linux.ModeRegular {
 		return fmt.Errorf("file %s is not a regular file", o.Path)
 	}
+
+	fd, err := f.Kernel.VFS().OpenAt(ctx, creds, vdPop, &vfs.OpenOptions{
+		Flags: linux.O_RDONLY | linux.O_NONBLOCK | linux.O_NOCTTY | linux.O_LARGEFILE,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to open file %s: %w", o.Path, err)
+	}
+	defer fd.DecRef(ctx)
 
 	reader := &fdReader{ctx: ctx, fd: fd, offset: o.Offset}
 	if o.Size > 0 {

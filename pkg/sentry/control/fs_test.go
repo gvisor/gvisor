@@ -329,7 +329,7 @@ func TestFsRead(t *testing.T) {
 		t.Fatalf("CreateTask() failed: %v", err)
 	}
 
-	// Create a regular file, a FIFO, and a directory in the root tmpfs.
+	// Create a regular file, a FIFO, a character device, and a directory in the root tmpfs.
 	regFD, err := k.VFS().OpenAt(ctx, creds, &vfs.PathOperation{
 		Root:  root,
 		Start: root,
@@ -353,6 +353,14 @@ func TestFsRead(t *testing.T) {
 		Path:  fspath.Parse("/pipe"),
 	}, &vfs.MknodOptions{Mode: linux.S_IFIFO | 0644}); err != nil {
 		t.Fatalf("MknodAt(/pipe) failed: %v", err)
+	}
+
+	if err := k.VFS().MknodAt(ctx, creds, &vfs.PathOperation{
+		Root:  root,
+		Start: root,
+		Path:  fspath.Parse("/chardev"),
+	}, &vfs.MknodOptions{Mode: linux.S_IFCHR | 0644, DevMajor: 250, DevMinor: 0}); err != nil {
+		t.Fatalf("MknodAt(/chardev) failed: %v", err)
 	}
 
 	if err := k.VFS().MkdirAt(ctx, creds, &vfs.PathOperation{
@@ -402,6 +410,7 @@ func TestFsRead(t *testing.T) {
 		{name: "offset_at_eof", path: "/hello.txt", offset: 11, size: 0, want: ""},
 		{name: "offset_max_int64", path: "/hello.txt", offset: math.MaxInt64, size: 0, want: ""},
 		{name: "fifo", path: "/pipe", wantErr: "not a regular file"},
+		{name: "chardev", path: "/chardev", wantErr: "not a regular file"},
 		{name: "dir", path: "/dir", wantErr: "not a regular file"},
 		{name: "negative_offset", path: "/hello.txt", offset: -1, wantErr: "offset must be non-negative"},
 		{name: "negative_size", path: "/hello.txt", size: -1, wantErr: "size must be non-negative"},
