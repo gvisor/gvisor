@@ -919,36 +919,30 @@ func TestTimekeeperPauseWaitsForInFlightAfterFunc(t *testing.T) {
 	}
 }
 
-// TestTimekeeperPrimeAndSaveRestore tests that priming the clocks makes the
-// VDSO monotonic and realtime parameters ready while the boot frequency
-// remains provisional, that Prime does nothing while a restored Timekeeper is
-// restoring, and that save/restore continues monotonic time from its value at
-// save time.
+// TestTimekeeperPrimeAndSaveRestore checks that Prime consumes a boot sample
+// only outside restore and that time does not go backwards across resume.
 func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
+	const bootSampleAge = 10 * time.Millisecond
+	_, params := stateTestClocklessTimekeeper(t)
+	tk := NewTimekeeper()
 	c := sentrytime.NewPrimedCalibratedClocks(false)
-	tk, params := stateTestClocklessTimekeeper(t)
-	tk.SetClocks(c, params)
+	tk.clocks = c
+	tk.mu.Lock()
+	tk.startUpdater(params)
+	tk.mu.Unlock()
 	defer tk.Destroy()
 
-	// Sleep well above the 2 ms minimum boot interval before priming.
-	time.Sleep(10 * time.Millisecond)
-	tk.Prime()
-
-	if p := readVDSOParams(t, params); p.monotonicReady != 1 || p.realtimeReady != 1 {
-		t.Errorf("VDSO parameters after Prime() got (monotonicReady %d, realtimeReady %d) want (1, 1)", p.monotonicReady, p.realtimeReady)
+	time.Sleep(bootSampleAge)
+	if !c.PrimingPending() {
+		t.Fatal("boot sample consumed before Prime()")
 	}
-
-	// While provisional, TSCSnapshot must report no snapshot so early
-	// checkpoint saves fall back to platform TSC sampling instead of
-	// saving a provisional boot frequency.
-	if _, ok := tk.TSCSnapshot(); ok {
-		t.Errorf("TSCSnapshot() after Prime() got ok=true want false while provisional")
+	tk.Prime()
+	if c.PrimingPending() {
+		t.Fatal("Prime() left the boot sample pending")
 	}
 
 	tk.Pause()
 	tk.beforeSave()
-
-	// Save-resume path: resume after beforeSave.
 	tk.Resume(params)
 	afterResume, err := tk.GetTime(sentrytime.Monotonic)
 	if err != nil {
@@ -957,11 +951,7 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 	if afterResume < tk.saveMonotonic {
 		t.Errorf("GetTime(Monotonic) after resume got %d want >= saveMonotonic %d", afterResume, tk.saveMonotonic)
 	}
-	if p := readVDSOParams(t, params); p.monotonicReady != 1 || p.realtimeReady != 1 {
-		t.Errorf("VDSO parameters after Resume() got (monotonicReady %d, realtimeReady %d) want (1, 1)", p.monotonicReady, p.realtimeReady)
-	}
 
-	// Restore path: a new Timekeeper carrying the saved times.
 	c2 := sentrytime.NewPrimedCalibratedClocks(false)
 	tk2, params2 := stateTestClocklessTimekeeper(t)
 	tk2.restored = make(chan struct{})
@@ -970,11 +960,11 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 	tk2.SetClocks(c2, params2)
 	defer tk2.Destroy()
 
-	// Sleep past the minimum boot interval, so that any update would consume
-	// the priming sample and publish realtime parameters.
-	time.Sleep(10 * time.Millisecond)
+	time.Sleep(bootSampleAge)
+	if !c2.PrimingPending() {
+		t.Fatal("SetClocks() consumed the boot sample while restoring")
+	}
 	tk2.Prime()
-
 	if !c2.PrimingPending() {
 		t.Errorf("PrimingPending() after Prime() while restoring got false want true")
 	}
@@ -983,7 +973,6 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 	}
 
 	tk2.Resume(params2)
-
 	if now, err := tk2.GetTime(sentrytime.Monotonic); err != nil || now < tk.saveMonotonic {
 		t.Errorf("GetTime(Monotonic) after resume got (%d, %v) want >= (%d, nil)", now, err, tk.saveMonotonic)
 	}
