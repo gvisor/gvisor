@@ -334,9 +334,9 @@ func TestRestoreRejectsIncompatiblePageSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer f.Close()
 	opts := &sentryapi.RestoreOpts{FilePayload: urpc.FilePayload{Files: []*os.File{f}}}
 	err = l.ctrl.manager.CheckRestore(opts, nil)
-	opts.Close()
 	if err == nil || !strings.Contains(err.Error(), "page size") {
 		t.Fatalf("CheckRestore = %v, want page size error", err)
 	}
