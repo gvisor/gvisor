@@ -146,6 +146,23 @@ const Aarch64Ctx* NextRecord(const Aarch64Ctx* rec) {
       reinterpret_cast<const uint8_t*>(rec) + rec->size);
 }
 
+// Optional records such as SVE can precede the zero header.
+Aarch64Ctx* FindEndRecord(ucontext_t* uc) {
+  auto& reserved = uc->uc_mcontext.__reserved;
+  for (size_t off = 0; off + sizeof(Aarch64Ctx) <= sizeof(reserved);) {
+    auto* rec = reinterpret_cast<Aarch64Ctx*>(reserved + off);
+    if (rec->magic == 0) {
+      return rec->size == 0 ? rec : nullptr;
+    }
+    if (rec->size < 16 || rec->size % 16 != 0 ||
+        rec->size > sizeof(reserved) - off) {
+      return nullptr;
+    }
+    off += rec->size;
+  }
+  return nullptr;
+}
+
 // V0, FPSR, and FPCR around a signal.
 struct alignas(16) FpRegs {
   uint64_t v0[2];
@@ -157,14 +174,14 @@ volatile bool saw_fpsimd = false;
 volatile uint64_t frame_v0[2] = {};
 volatile uint32_t frame_fpsr = 0;
 volatile uint32_t frame_fpcr = 0;
-volatile bool have_next_record = false;
-volatile uint32_t next_magic = 0;
-volatile uint32_t next_size = 0;
+volatile uint32_t handler_fpcr = 0;
+volatile bool have_terminator = false;
 volatile bool edit_frame_fp = false;
 volatile FpRegs edited_frame_fp = {};
 
 void CheckOrEditFpsimd(int sig, siginfo_t* info, void* ctx) {
-  const ucontext_t* uc = reinterpret_cast<const ucontext_t*>(ctx);
+  __asm__ volatile("mrs %x0, fpcr" : "=r"(handler_fpcr));
+  auto* uc = static_cast<ucontext_t*>(ctx);
   const Aarch64Ctx* first = ReservedBegin(uc);
   if (first + 1 > ReservedEnd(uc) || first->magic != kFpsimdMagic ||
       first->size != kFpsimdRecordSize) {
@@ -176,12 +193,7 @@ void CheckOrEditFpsimd(int sig, siginfo_t* info, void* ctx) {
   frame_fpsr = rec->fpsr;
   frame_fpcr = rec->fpcr;
   saw_fpsimd = true;
-  const Aarch64Ctx* next = NextRecord(first);
-  if (next + 1 <= ReservedEnd(uc)) {
-    next_magic = next->magic;
-    next_size = next->size;
-    have_next_record = true;
-  }
+  have_terminator = FindEndRecord(uc) != nullptr;
   if (edit_frame_fp) {
     FpsimdRecord* mut =
         reinterpret_cast<FpsimdRecord*>(const_cast<Aarch64Ctx*>(first));
@@ -207,25 +219,25 @@ void RaiseWithFpRegs(const FpRegs& set, FpRegs* got, int signo) {
   uint32_t orig_fpsr = 0;
   uint32_t orig_fpcr = 0;
   __asm__ volatile(
-      "mrs %w0, fpsr\n"
-      "mrs %w1, fpcr\n"
+      "mrs %x0, fpsr\n"
+      "mrs %x1, fpcr\n"
       : "=r"(orig_fpsr), "=r"(orig_fpcr)
       :
       :);
   __asm__ volatile(
       "str q0, %[saved]\n"
       "ldr q0, %[set_v0]\n"
-      "msr fpsr, %w[set_fpsr]\n"
-      "msr fpcr, %w[set_fpcr]\n"
+      "msr fpsr, %x[set_fpsr]\n"
+      "msr fpcr, %x[set_fpcr]\n"
       "svc 0\n"
       "str q0, %[got_v0]\n"
-      "mrs %w[got_fpsr], fpsr\n"
-      "mrs %w[got_fpcr], fpcr\n"
-      "msr fpsr, %w[orig_fpsr]\n"
-      "msr fpcr, %w[orig_fpcr]\n"
+      "mrs %x[got_fpsr], fpsr\n"
+      "mrs %x[got_fpcr], fpcr\n"
+      "msr fpsr, %x[orig_fpsr]\n"
+      "msr fpcr, %x[orig_fpcr]\n"
       "ldr q0, %[saved]\n"
       : "=r"(x0), [saved] "+m"(saved_v0), [got_v0] "=m"(after.v0),
-        [got_fpsr] "=r"(after.fpsr), [got_fpcr] "=r"(after.fpcr)
+        [got_fpsr] "=&r"(after.fpsr), [got_fpcr] "=&r"(after.fpcr)
       : "r"(x0), "r"(x1), "r"(x2), "r"(x8), [set_v0] "m"(set.v0),
         [set_fpsr] "r"(set.fpsr), [set_fpcr] "r"(set.fpcr),
         [orig_fpsr] "r"(orig_fpsr), [orig_fpcr] "r"(orig_fpcr)
@@ -249,7 +261,7 @@ TEST(SigactionTest, FpsimdRecordInFrame) {
     set.fpcr = 0x03400000;
     FpRegs got = {};
     saw_fpsimd = false;
-    have_next_record = false;
+    have_terminator = false;
     edit_frame_fp = false;
     RaiseWithFpRegs(set, &got, SIGUSR1);
 
@@ -258,13 +270,12 @@ TEST(SigactionTest, FpsimdRecordInFrame) {
     TEST_CHECK(frame_v0[1] == set.v0[1]);
     TEST_CHECK(frame_fpsr == set.fpsr);
     TEST_CHECK(frame_fpcr == set.fpcr);
+    TEST_CHECK(handler_fpcr == set.fpcr);
     TEST_CHECK(got.v0[0] == set.v0[0]);
     TEST_CHECK(got.v0[1] == set.v0[1]);
     TEST_CHECK(got.fpsr == set.fpsr);
     TEST_CHECK(got.fpcr == set.fpcr);
-    TEST_CHECK(have_next_record);
-    TEST_CHECK(next_magic == 0);
-    TEST_CHECK(next_size == 0);
+    TEST_CHECK(have_terminator);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
@@ -284,7 +295,7 @@ TEST(SigactionTest, SigreturnUsesEditedFP) {
     set.fpcr = 0x03400000;
     edited_frame_fp.v0[0] = 0xdeadbeefcafebabeULL;
     edited_frame_fp.v0[1] = 0x0f1e2d3c4b5a6978ULL;
-    edited_frame_fp.fpsr = 0x2a;
+    edited_frame_fp.fpsr = 0x0a;
     edited_frame_fp.fpcr = 0x00800000;
     edit_frame_fp = true;
     saw_fpsimd = false;
@@ -356,10 +367,13 @@ void ResetFaultObservation() {
   fault_esr = 0;
 }
 
-void CheckFaultEsr(uint64_t ec, bool wnr, bool check_dfsc_type,
-                   uint64_t dfsc_type) {
+void CheckFaultEsr(bool reports_esr, uint64_t ec, bool wnr,
+                   bool check_dfsc_type, uint64_t dfsc_type) {
   TEST_CHECK(fault_saw_fpsimd);
-  TEST_CHECK(fault_saw_esr);
+  TEST_CHECK(fault_saw_esr == reports_esr);
+  if (!reports_esr) {
+    return;
+  }
   TEST_CHECK(((fault_esr >> kEsrECShift) & 0x3f) == ec);
   TEST_CHECK(((fault_esr >> 25) & 1) == 1);
   TEST_CHECK(((fault_esr >> 6) & 1) == (wnr ? 1 : 0));
@@ -369,6 +383,7 @@ void CheckFaultEsr(uint64_t ec, bool wnr, bool check_dfsc_type,
 }
 
 TEST(SigactionTest, PtraceRestoringSiginfoPreservesFaultEsr) {
+  const bool reports_esr = GvisorPlatform() != Platform::kPtrace;
   const pid_t child = fork();
   if (child == 0) {
     struct sigaction sa = {};
@@ -383,7 +398,7 @@ TEST(SigactionTest, PtraceRestoringSiginfoPreservesFaultEsr) {
     TriggerFault(page, FaultAccess::kWrite);
     TEST_CHECK(fault_signo == SIGSEGV);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(page));
-    CheckFaultEsr(kEsrECDataAbort, true, false, 0);
+    CheckFaultEsr(reports_esr, kEsrECDataAbort, true, false, 0);
     _exit(0);
   }
   ASSERT_THAT(child, SyscallSucceeds());
@@ -413,7 +428,10 @@ TEST(SigactionTest, PtraceRestoringSiginfoPreservesFaultEsr) {
 }
 
 TEST(SigactionTest, FaultEsrRecord) {
-  const auto rest = [] {
+  // ptrace cannot see whether a fault was a read or a write, so gVisor
+  // leaves the ESR record out rather than report a guess.
+  const bool reports_esr = GvisorPlatform() != Platform::kPtrace;
+  const auto rest = [reports_esr] {
     struct sigaction sa = {};
     sa.sa_sigaction = RecordFault;
     sa.sa_flags = SA_SIGINFO;
@@ -431,7 +449,7 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_signo == SIGSEGV);
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(read_only));
-    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCPermission);
+    CheckFaultEsr(reports_esr, kEsrECDataAbort, true, true, kEsrDFSCPermission);
     TEST_PCHECK(munmap(read_only, kPageSize) == 0);
 
     // A write to a PROT_NONE page is a translation fault: PROT_NONE clears
@@ -446,7 +464,8 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_signo == SIGSEGV);
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(prot_none));
-    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+    CheckFaultEsr(reports_esr, kEsrECDataAbort, true, true,
+                  kEsrDFSCTranslation);
     TEST_PCHECK(munmap(prot_none, kPageSize) == 0);
 
     // A read from a PROT_NONE page clears WnR and is a translation fault.
@@ -460,7 +479,8 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_signo == SIGSEGV);
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(prot_none));
-    CheckFaultEsr(kEsrECDataAbort, false, true, kEsrDFSCTranslation);
+    CheckFaultEsr(reports_esr, kEsrECDataAbort, false, true,
+                  kEsrDFSCTranslation);
     TEST_PCHECK(munmap(prot_none, kPageSize) == 0);
 
     // A read with no mapping is a translation fault.
@@ -474,7 +494,8 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_signo == SIGSEGV);
     TEST_CHECK(fault_code == SEGV_MAPERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(unmapped));
-    CheckFaultEsr(kEsrECDataAbort, false, true, kEsrDFSCTranslation);
+    CheckFaultEsr(reports_esr, kEsrECDataAbort, false, true,
+                  kEsrDFSCTranslation);
     TEST_PCHECK(munmap(two_pages, kPageSize) == 0);
 
     // An instruction fetch is an instruction abort without WnR.
@@ -488,7 +509,7 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_signo == SIGSEGV);
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(exec_page));
-    CheckFaultEsr(kEsrECInstructionAbort, false, false, 0);
+    CheckFaultEsr(reports_esr, kEsrECInstructionAbort, false, false, 0);
     TEST_PCHECK(munmap(exec_page, kPageSize) == 0);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
@@ -498,13 +519,13 @@ TEST(SigactionTest, FaultEsrRecord) {
 
 namespace {
 
-// Rewrites the end record that follows the fpsimd record in the frame to a
-// header with a nonzero size. The kernel rejects that frame on sigreturn.
+// The zero-magic end record must have size zero on sigreturn.
 void CorruptTrailerEndRecord(int, siginfo_t*, void* ctx) {
-  auto* uc = reinterpret_cast<ucontext_t*>(ctx);
-  auto* trailer = reinterpret_cast<uint8_t*>(&uc->uc_mcontext.__reserved) +
-                  kFpsimdRecordSize;
-  *reinterpret_cast<uint32_t*>(trailer + 4) = 16;
+  Aarch64Ctx* end = FindEndRecord(static_cast<ucontext_t*>(ctx));
+  if (end == nullptr) {
+    _exit(1);
+  }
+  end->size = 16;
 }
 
 // Exits 0 when the kernel forces SIGSEGV after a rejected sigreturn.

@@ -80,10 +80,10 @@ type pendingSignal struct {
 
 	// fault describes the user memory fault that caused this signal to be
 	// queued, so that only this signal's frame reports it. The zero value
-	// means the signal was not caused by a fault. fault is set at enqueue
-	// time and travels with the queued signal: an intervening signal
-	// dequeued first carries no fault, and a signal that was already
-	// pending cannot inherit a later fault's description.
+	// means the frame reports no fault. fault is set at enqueue time and
+	// travels with the queued signal: an intervening signal dequeued first
+	// carries no fault, and a signal that was already pending cannot
+	// inherit a later fault's description.
 	fault arch.FaultInfo
 }
 

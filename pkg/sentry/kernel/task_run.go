@@ -364,8 +364,16 @@ func (app *runApp) execute(t *Task) taskRunState {
 			t.Debugf("Unhandled user fault: addr=%x ip=%x access=%v sig=%v err=%v", addr, t.Arch().IP(), at, sig, err)
 			t.DebugDumpState()
 
-			// Classify the fault for the signal frame: a present mapping that denies the access is a permission fault, while an unmapped or PROT_NONE address is a translation fault, as on Linux's do_user_addr_fault(), even though si_code is SEGV_ACCERR.
-			fault = arch.FaultInfo{Access: at, PermissionFault: sig == linux.SIGSEGV && permissionFault}
+			// Classify the fault for the signal frame: a present mapping
+			// that denies the access is a permission fault, while an
+			// unmapped or PROT_NONE address is a translation fault, as on
+			// Linux's do_user_addr_fault(), even though si_code is
+			// SEGV_ACCERR. A platform that only guesses the access type
+			// leaves the fault out of the frame rather than report a wrong
+			// one.
+			if t.k.Platform.ReportsExactFaultAccess() {
+				fault = arch.FaultInfo{Access: at, PermissionFault: sig == linux.SIGSEGV && permissionFault}
+			}
 
 			// Continue to signal handling.
 			//
