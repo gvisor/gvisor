@@ -1929,9 +1929,8 @@ TEST(MountTest, UmountPropagatedSharedPeerOverlay) {
 
   ASSERT_THAT(mount("", docker.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
   ASSERT_THAT(mount("", docker.c_str(), "", MS_SHARED, 0), SyscallSucceeds());
-  for (const std::string& dir :
-       {JoinPath(docker, "snap"), snapfs, JoinPath(base.path(), "tmp"),
-        snapmount}) {
+  for (const std::string& dir : {JoinPath(docker, "snap"), snapfs,
+                                 JoinPath(base.path(), "tmp"), snapmount}) {
     ASSERT_THAT(mkdir(dir.c_str(), 0777), SyscallSucceeds());
   }
 
@@ -1947,14 +1946,13 @@ TEST(MountTest, UmountPropagatedSharedPeerOverlay) {
     ASSERT_THAT(mkdir(dir.c_str(), 0777), SyscallSucceeds());
   }
 
-  const std::string opts =
-      absl::StrCat("lowerdir=", JoinPath(check, "lower2"), ":",
-                   JoinPath(check, "lower1"),
-                   ",upperdir=", JoinPath(check, "upper"),
-                   ",workdir=", JoinPath(check, "work"));
-  ASSERT_THAT(mount("overlay", merged.c_str(), "overlay", MS_RDONLY,
-                    opts.c_str()),
-              SyscallSucceeds());
+  const std::string opts = absl::StrCat("lowerdir=", JoinPath(check, "lower2"),
+                                        ":", JoinPath(check, "lower1"),
+                                        ",upperdir=", JoinPath(check, "upper"),
+                                        ",workdir=", JoinPath(check, "work"));
+  ASSERT_THAT(
+      mount("overlay", merged.c_str(), "overlay", MS_RDONLY, opts.c_str()),
+      SyscallSucceeds());
 
   // The overlay mount propagates to the peer at the same path under snapfs.
   const std::string docker_merged = JoinPath(snapfs, "check", "merged");
