@@ -55,7 +55,6 @@ import (
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
-	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/user"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -77,7 +76,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack" // Top-level inet provider.
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
 	_ "gvisor.dev/gvisor/pkg/sentry/socket/unix"
-	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sentry/uniqueid"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
@@ -245,9 +243,6 @@ type Loader struct {
 	// restore is allowed to proceed in the background while the sandbox runs.
 	restoreDone *sync.Cond
 
-	// resumeWG tracks active background checkpoint resume goroutines.
-	resumeWG sync.WaitGroup
-
 	// sandboxID is the ID for the whole sandbox.
 	sandboxID string
 
@@ -367,6 +362,8 @@ type Loader struct {
 	restoreErr error
 
 	// resumeOp tracks the active or most recent checkpoint resume attempt.
+	// While holding saveMu, each save waits for the previous resume to finish,
+	// so at most one resumeOp is active.
 	// +checklocks:mu
 	resumeOp *resumeOp
 	// resumeDisabled stops new checkpoint resume work during Destroy.
@@ -551,8 +548,6 @@ type Args struct {
 	// TotalMem is the initial amount of total memory to report back to the
 	// container.
 	TotalMem uint64
-	// TotalHostMem is the total memory reported by host /proc/meminfo.
-	TotalHostMem uint64
 	// UserLogFD is the file descriptor to write user logs to.
 	UserLogFD int
 	// ProductName is the value to show in
@@ -829,7 +824,6 @@ func New(args Args) (*Loader, error) {
 		gofer.SetProcSelfFD(args.ProcSelfFD)
 	}
 	l.procSelfFD = args.ProcSelfFD
-	stateio.SetDirectWrites(args.Conf.Checkpointable == config.CheckpointableDirectIO)
 
 	for _, customFD := range args.PassFDs {
 		l.root.passFDs = append(l.root.passFDs, fdMapping{
@@ -915,11 +909,6 @@ func New(args Args) (*Loader, error) {
 		return nil, fmt.Errorf("creating network: %w", err)
 	}
 	args.StartupTimer.Reached("network stack created")
-
-	if args.TotalHostMem > 0 {
-		// tmpfs needs to know the amount of total physical RAM to calculate size limits.
-		tmpfs.SetTotalHostMem(args.TotalHostMem)
-	}
 
 	if args.TotalMem > 0 {
 		// Adjust the total memory returned by the Sentry so that applications that
@@ -1219,8 +1208,9 @@ func (l *Loader) Destroy() {
 		l.cgroup2Mount.DecRef(ctx)
 		l.cgroup2Mount = nil
 	}
-	// Stop new checkpoint resume goroutines before waiting for active ones.
+	// Stop new checkpoint resumes, so that lastResume stays the last one.
 	l.resumeDisabled = true
+	lastResume := l.resumeOp
 	l.mu.Unlock()
 
 	// Wake up all checkpoint waiters. This must be done before the controller
@@ -1233,8 +1223,12 @@ func (l *Loader) Destroy() {
 	// profiling operations.
 	l.ctrl.stop()
 
-	// Wait for active checkpoint resume to finish before releasing the kernel.
-	l.resumeWG.Wait()
+	// Wait for the last checkpoint resume to stop using the kernel before
+	// releasing it. Resume hooks run as sandbox tasks, so they have already
+	// exited if all tasks have.
+	if lastResume != nil {
+		<-lastResume.done
+	}
 
 	// Release all kernel resources. This is only safe after we can no longer
 	// save/restore.
@@ -1580,7 +1574,6 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,
 			HostFS:                hostFS,
 			NoMadvFree:            !madvFree,
-			CheckpointDirectIO:    l.root.conf.Checkpointable == config.CheckpointableDirectIO,
 			ProcSelfFD:            uint32(l.procSelfFD),
 			ProfileEnable:         l.root.conf.ProfileEnable,
 			NVProxy:               nvproxyEnabled,
@@ -2346,14 +2339,21 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 func (l *Loader) waitRestore() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.state == restored || l.state == restoreFailed {
-		return l.restoreErr
-	}
-	if l.state != restoringUnstarted && l.state != restoringStarted {
+	if l.state == created || l.state == started {
 		return fmt.Errorf("sandbox is not being restored, cannot wait for restore: state=%s", l.state)
 	}
-	log.Infof("Waiting for the sandbox to restore")
-	l.restoreDone.Wait()
+	return l.waitRestoreLocked()
+}
+
+// waitRestoreLocked waits until no restore is in progress and returns the
+// restore error, if any.
+//
+// +checklocks:l.mu
+func (l *Loader) waitRestoreLocked() error {
+	for l.state == restoringUnstarted || l.state == restoringStarted {
+		log.Infof("Waiting for the sandbox to restore")
+		l.restoreDone.Wait()
+	}
 	return l.restoreErr
 }
 
@@ -2361,6 +2361,7 @@ var errLoaderDestroyed = errors.New("Loader destroyed")
 
 // resumeOp tracks one asynchronous checkpoint resume attempt.
 type resumeOp struct {
+	// done is closed when the resume no longer uses the kernel.
 	done chan struct{}
 	err  error
 }
@@ -2380,14 +2381,14 @@ func (l *Loader) waitRestoreIfInProgress() error {
 	if l.state == created || l.state == restoringUnstarted {
 		return fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
 	}
-	for l.state == restoringStarted {
-		log.Infof("Waiting for the sandbox to restore")
-		l.restoreDone.Wait()
-	}
-	return l.restoreErr
+	return l.waitRestoreLocked()
 }
 
 // startAsyncResume starts a background checkpoint resume goroutine.
+//
+// Preconditions: The previous resume, if any, has finished.
+//
+// +checklocks:l.saveMu
 // +checklocksexclude:l.mu
 func (l *Loader) startAsyncResume() error {
 	l.mu.Lock()
@@ -2397,8 +2398,6 @@ func (l *Loader) startAsyncResume() error {
 	}
 	op := &resumeOp{done: make(chan struct{})}
 	l.resumeOp = op
-	// Add to resumeWG before unlocking so Destroy waits for it.
-	l.resumeWG.Add(1)
 	l.mu.Unlock()
 	go l.resume(op)
 	return nil
