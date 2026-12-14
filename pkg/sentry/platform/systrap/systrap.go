@@ -139,10 +139,11 @@ type platformContext struct {
 	// interrupt is the interrupt platformContext.
 	interrupt interrupt.Forwarder
 
+	interruptMu sync.Mutex
 	// sharedContext is everything related to this platformContext that is resident in
 	// shared memory with the stub thread.
-	// sharedContext is only written on the Task goroutine, but atomic because
-	// NotifyInterrupt may read it from any goroutines.
+	// The task goroutine owns the pointer. interruptMu pins the slot across
+	// interrupt callbacks and serializes them with replacing or clearing it.
 	sharedContext atomic.Pointer[sharedContext]
 
 	// needRestoreFPState indicates that the FPU state has been changed by
@@ -236,6 +237,8 @@ func (c *platformContext) Preempt() {}
 
 // NotifyInterrupt implements interrupt.Receiver.NotifyInterrupt.
 func (c *platformContext) NotifyInterrupt() {
+	c.interruptMu.Lock()
+	defer c.interruptMu.Unlock()
 	if sc := c.sharedContext.Load(); sc != nil {
 		sc.NotifyInterrupt()
 	}
@@ -243,9 +246,10 @@ func (c *platformContext) NotifyInterrupt() {
 
 // Release releases all platform resources used by the platformContext.
 func (c *platformContext) Release() {
-	if sc := c.sharedContext.Swap(nil); sc != nil {
-		sc.release()
-	}
+	c.interruptMu.Lock()
+	sc := c.sharedContext.Swap(nil)
+	c.interruptMu.Unlock()
+	sc.release()
 }
 
 // PrepareSleep implements platform.Context.PrepareSleep.
@@ -404,7 +408,20 @@ func (*Systrap) MaxUserAddress() hostarch.Addr {
 // process/thread inherits an accurate value with a completely patchable
 // address space.
 func (p *Systrap) NewAddressSpace(opts platform.AddressSpaceOptions) (platform.AddressSpace, error) {
-	return newSubprocess(globalPool.source.createStub, p.memoryFile, true /* usesSeccomNotify */, opts.DisableSyscallPatching)
+	for {
+		sp := globalPool.fetchAvailable()
+		if sp == nil {
+			break
+		}
+		if !sp.alive() {
+			sp.disposeDead()
+			continue
+		}
+		sp.InitRefs()
+		sp.usertrap = usertrap.New(opts.DisableSyscallPatching)
+		return sp, nil
+	}
+	return newSubprocess(globalPool.source.createStub, p.memoryFile, true /* seccompNotify */, opts.DisableSyscallPatching)
 }
 
 // NewContext returns an interruptible platformContext.

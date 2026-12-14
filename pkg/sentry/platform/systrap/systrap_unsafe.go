@@ -82,7 +82,7 @@ func (t *thread) getSignalInfo(si *linux.SignalInfo) error {
 // call attach on it.
 //
 // Precondition: the OS thread must be locked and own t.
-func (t *thread) clone() (*thread, error) {
+func (t *thread) clone(nextStop func() (unix.Signal, error)) (*thread, error) {
 	// Create a sysmsg thread.
 	//
 	// CLONE_THREAD isn't set, because a stub process has SIGSTOP
@@ -95,8 +95,9 @@ func (t *thread) clone() (*thread, error) {
 			unix.CLONE_PTRACE |
 			unix.CLONE_VM |
 			linux.SIGKILL)
-	rval, err := t.syscallIgnoreInterrupt(
+	rval, err := t.injectSyscallIgnoringInterrupt(
 		&t.initRegs,
+		nextStop,
 		unix.SYS_CLONE,
 		arch.SyscallArgument{Value: flags})
 	if err != nil {

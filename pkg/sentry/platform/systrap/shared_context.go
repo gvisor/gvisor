@@ -140,6 +140,9 @@ func (sc *sharedContext) interruptStub() (*thread, error) {
 	s := sc.subprocess
 	s.sysmsgThreadsMu.RLock()
 	defer s.sysmsgThreadsMu.RUnlock()
+	if s.dead.Load() {
+		return nil, errDeadSubprocess
+	}
 	sysmsgThread, ok := s.sysmsgThreads[threadID]
 	if !ok {
 		// This is either an invalidThreadID or another garbage value; either way we
