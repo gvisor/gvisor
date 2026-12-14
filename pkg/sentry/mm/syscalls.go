@@ -413,10 +413,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	}
 	newSize = uint64(newSizeAddr)
 
-	oldEnd, ok := oldAddr.AddLength(oldSize)
-	if !ok {
-		return 0, linuxerr.EINVAL
-	}
+	oldEnd, oldEndOK := oldAddr.AddLength(oldSize)
 
 	var newAR hostarch.AddrRange
 	if opts.Move == MRemapMustMove {
@@ -424,7 +421,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			return 0, linuxerr.EINVAL
 		}
 		newAR, ok = opts.NewAddr.ToRange(newSize)
-		if !ok || newAR.End > mm.layout.MaxAddr || (hostarch.AddrRange{oldAddr, oldEnd}).Overlaps(newAR) {
+		if !ok || newAR.End > mm.layout.MaxAddr || (oldEnd > newAR.Start && newAR.End > oldAddr) {
 			return 0, linuxerr.EINVAL
 		}
 	}
@@ -447,6 +444,10 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		return 0, linuxerr.ENOMEM
 	}
 
+	if !oldEndOK {
+		return 0, linuxerr.EINVAL
+	}
+
 	// All cases require that a vma exists at oldAddr.
 	vseg := mm.vmas.FindSegment(oldAddr)
 	if !vseg.Ok() {
@@ -457,6 +458,15 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	// check the vmas starting at oldAddr.
 	if vseg.ValuePtr().sealed || mm.isSealedLocked(hostarch.AddrRange{Start: oldAddr, End: oldEnd}) {
 		return 0, linuxerr.EPERM
+	}
+
+	if oldSize == 0 && vseg.ValuePtr().private {
+		return 0, linuxerr.EINVAL
+	}
+
+	needsSingleVMA := opts.Move == MRemapMustMove || newSize > oldSize
+	if needsSingleVMA && min(oldSize, newSize) > uint64(vseg.End()-oldAddr) {
+		return 0, linuxerr.EFAULT
 	}
 
 	if vma := vseg.ValuePtr(); newSize > oldSize && vma.mappable != nil {
@@ -510,12 +520,6 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			return oldAddr, nil
 		}
 
-		// Handle in-place growing.
-
-		// Check that oldEnd maps to the same vma as oldAddr.
-		if vseg.End() < oldEnd {
-			return 0, linuxerr.EFAULT
-		}
 		// "Grow" the existing vma by creating a new mergeable one.
 		vma := vseg.ValuePtr()
 		dontfork := vma.dontfork
@@ -611,10 +615,6 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		}
 		_, droppedIDs = mm.unmapLocked(ctx, newAR, droppedIDs)
 
-		// If the sizes specify shrinking, unmap everything between the new and
-		// old sizes at the source. Unmapping before the following checks is
-		// correct: compare Linux's mm/mremap.c:mremap_to() => do_munmap(),
-		// vma_to_resize().
 		if newSize < oldSize {
 			oldNewEnd := oldAddr + hostarch.Addr(newSize)
 			tail := hostarch.AddrRange{oldNewEnd, oldEnd}

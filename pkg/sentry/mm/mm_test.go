@@ -163,6 +163,7 @@ func TestDataASUpdates(t *testing.T) {
 
 func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
 	ctx := contexttest.Context(t)
+	defer pgalloc.MemoryFileFromContext(ctx).Destroy()
 	mm := testMemoryManager(ctx, t)
 	defer mm.DecUsers(ctx)
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
@@ -182,10 +183,6 @@ func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
 	if ar, err := mm.FindVMARange(middle); err != nil || ar.Start != middle || ar.End != addr+3*pageSizeAddr {
 		t.Fatalf("mapping after second split failed: got (%v, %v), want the last two pages", ar, err)
 	}
-	mm.policy.MaxMapCount.Store(3)
-	if err := mm.MProtect(middle, pageSize, hostarch.Read, false); err != nil {
-		t.Fatal(err)
-	}
 	child, err := mm.Fork(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -193,8 +190,13 @@ func TestMapCountAcrossSplitMergeAndFork(t *testing.T) {
 	defer child.DecUsers(ctx)
 	mm.policy.MaxMapCount.Store(1)
 	if _, err := child.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
-		t.Fatalf("child above limit: got %v, want ENOMEM", err)
+		t.Fatalf("child should retain both VMAs after failed split: got %v, want ENOMEM", err)
 	}
+	mm.policy.MaxMapCount.Store(3)
+	if err := mm.MProtect(middle, pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(1)
 	if err := mm.MProtect(middle, pageSize, hostarch.ReadWrite, false); err != nil {
 		t.Fatal(err)
 	}
@@ -435,6 +437,50 @@ func TestMRemapFixedReservesMapCountBeforeUnmap(t *testing.T) {
 	}
 }
 
+func TestMRemapFixedChecksSourceBeforeUnmap(t *testing.T) {
+	ctx := contexttest.Context(t)
+	defer pgalloc.MemoryFileFromContext(ctx).Destroy()
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	src, err := mm.MMap(ctx, memmap.MMapOpts{Length: pageSize, Private: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := mm.MMap(ctx, memmap.MMapOpts{
+		Addr:     src + 4*pageSizeAddr,
+		Length:   3 * pageSize,
+		Fixed:    true,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, dst, []byte{42}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	mm.policy.MaxMapCount.Store(6)
+	opts := MRemapOpts{Move: MRemapMustMove, NewAddr: dst}
+	for _, tc := range []struct{ oldSize, newSize uint64 }{
+		{2 * pageSize, 3 * pageSize},
+		{3 * pageSize, 2 * pageSize},
+	} {
+		if _, err := mm.MRemap(ctx, src, tc.oldSize, tc.newSize, opts); !linuxerr.Equals(linuxerr.EFAULT, err) {
+			t.Fatalf("fixed resize from %d to %d: got %v, want EFAULT", tc.oldSize, tc.newSize, err)
+		}
+		var buf [1]byte
+		if _, err := mm.CopyIn(ctx, dst, buf[:], usermem.IOOpts{}); err != nil || buf[0] != 42 {
+			t.Fatalf("destination after resizing from %d to %d: got (%d, %v), want (42, nil)", tc.oldSize, tc.newSize, buf[0], err)
+		}
+	}
+
+	if got, err := mm.MRemap(ctx, src, 2*pageSize, pageSize, opts); err != nil || got != dst {
+		t.Errorf("fixed shrink with an unmapped tail: got (%#x, %v), want (%#x, nil)", got, err, dst)
+	}
+}
+
 func TestMRemapInPlaceReservesMapCount(t *testing.T) {
 	ctx := contexttest.Context(t)
 	defer pgalloc.MemoryFileFromContext(ctx).Destroy()
@@ -449,6 +495,13 @@ func TestMRemapInPlaceReservesMapCount(t *testing.T) {
 	}
 
 	mm.policy.MaxMapCount.Store(4)
+	overflowingOldSize := ^uint64(0) - pageSize + 1
+	if _, err := mm.MRemap(ctx, addr+pageSizeAddr, overflowingOldSize, pageSize, MRemapOpts{}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
+		t.Errorf("overflowing source with three free slots: got %v, want ENOMEM", err)
+	}
+	if _, err := mm.MRemap(ctx, addr, pageSize, pageSize, MRemapOpts{Move: MRemapMustMove, NewAddr: addr}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("overlapping fixed move with three free slots: got %v, want EINVAL", err)
+	}
 	for _, size := range []uint64{pageSize, 2 * pageSize, 3 * pageSize} {
 		if _, err := mm.MRemap(ctx, addr, 2*pageSize, size, MRemapOpts{}); !linuxerr.Equals(linuxerr.ENOMEM, err) {
 			t.Errorf("in-place remap to %d bytes with three free slots: got %v, want ENOMEM", size, err)
@@ -502,10 +555,8 @@ func TestMRemapMayMoveReservesMapCount(t *testing.T) {
 	}
 }
 
-// TestMRemapCopyOntoSource checks mremap(addr, 0, n, MREMAP_MAYMOVE |
-// MREMAP_FIXED, addr): unmapping the destination removes the source vma, so
-// MRemap must fail with EFAULT. Linux returns EFAULT here for shared mappings;
-// for private mappings it returns EINVAL from mm/mremap.c:check_prep_vma().
+// Copying a private mapping is invalid, even when the destination would
+// have removed the source before the post-unmap lookup.
 func TestMRemapCopyOntoSource(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -523,6 +574,7 @@ func TestMRemapCopyOntoSource(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := contexttest.Context(t)
+			defer pgalloc.MemoryFileFromContext(ctx).Destroy()
 			mm := testMemoryManager(ctx, t)
 			defer mm.DecUsers(ctx)
 
@@ -540,8 +592,11 @@ func TestMRemapCopyOntoSource(t *testing.T) {
 				Move:    MRemapMustMove,
 				NewAddr: addr,
 			})
-			if !linuxerr.Equals(linuxerr.EFAULT, err) {
-				t.Errorf("MRemap got (%#x, %v), want (_, EFAULT)", newAddr, err)
+			if !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("MRemap got (%#x, %v), want (_, EINVAL)", newAddr, err)
+			}
+			if _, err := mm.FindVMARange(addr); err != nil {
+				t.Errorf("source after rejected private copy: %v", err)
 			}
 		})
 	}
