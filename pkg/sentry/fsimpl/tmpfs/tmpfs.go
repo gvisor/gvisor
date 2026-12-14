@@ -879,7 +879,7 @@ func (i *inode) statTo(stat *linux.Statx) {
 	}
 }
 
-func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions, rp *vfs.ResolvingPath) error {
+func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions, rp *vfs.ResolvingPath, dentry *vfs.Dentry) error {
 	stat := &opts.Stat
 	if stat.Mask == 0 {
 		return nil
@@ -903,13 +903,13 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 	var mnt *vfs.Mount
 	if rp != nil && stat.Mask&linux.STATX_SIZE != 0 {
 		// Truncating a file writes to the mount, so a read-only mount fails it
-		// after file-type and DAC checks and before ETXTBSY.
+		// after file-type and DAC checks and before ETXTBSY and Landlock.
 		mnt = rp.Mount()
 		if err := mnt.CheckBeginWrite(); err != nil {
 			return err
 		}
 	}
-	err := i.setStatAfterWriteBegin(ctx, opts)
+	err := i.setStatAfterWriteBegin(ctx, opts, rp, dentry, mode)
 	if mnt != nil {
 		mnt.EndWrite()
 	}
@@ -919,7 +919,7 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 // setStatAfterWriteBegin is the part of setStat that runs after the file-type
 // and DAC checks, and, for a truncation through rp, after rp.Mount() grants
 // write access.
-func (i *inode) setStatAfterWriteBegin(ctx context.Context, opts *vfs.SetStatOptions) error {
+func (i *inode) setStatAfterWriteBegin(ctx context.Context, opts *vfs.SetStatOptions, rp *vfs.ResolvingPath, dentry *vfs.Dentry, mode linux.FileMode) error {
 	stat := &opts.Stat
 	if opts.NeedWritePerm {
 		// truncate(2), unlike ftruncate(2), acquires write access to the file
@@ -929,6 +929,11 @@ func (i *inode) setStatAfterWriteBegin(ctx context.Context, opts *vfs.SetStatOpt
 		}
 	}
 	if stat.Mask&linux.STATX_SIZE != 0 {
+		if rp != nil {
+			if err := rp.CheckLandlockSetStat(ctx, dentry, mode, opts); err != nil {
+				return err
+			}
+		}
 		if err := vfs.CheckSetStatSizeLimit(ctx, opts); err != nil {
 			return err
 		}
@@ -1307,7 +1312,7 @@ func (fd *fileDescription) Stat(ctx context.Context, opts vfs.StatOptions) (linu
 
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
 func (fd *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
-	return fd.dentry().inode.setStat(ctx, auth.CredentialsFromContext(ctx), &opts, nil /* rp */)
+	return fd.dentry().inode.setStat(ctx, auth.CredentialsFromContext(ctx), &opts, nil /* rp */, nil /* dentry */)
 }
 
 // StatFS implements vfs.FileDescriptionImpl.StatFS.

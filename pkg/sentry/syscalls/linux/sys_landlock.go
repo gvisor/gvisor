@@ -27,7 +27,7 @@ import (
 const (
 	// landlockABIVersion is the Landlock ABI version that
 	// landlock_create_ruleset(2) reports for LANDLOCK_CREATE_RULESET_VERSION.
-	landlockABIVersion = 2
+	landlockABIVersion = 3
 
 	// landlockErrata is the errata bitmask that landlock_create_ruleset(2)
 	// reports for LANDLOCK_CREATE_RULESET_ERRATA. Bit N-1 stands for erratum
@@ -94,7 +94,7 @@ func LandlockCreateRuleset(t *kernel.Task, sysno uintptr, args arch.SyscallArgum
 	if _, err := handledAccessFS.CopyIn(t, addr); err != nil {
 		return 0, nil, err
 	}
-	if uint64(handledAccessFS)&^linux.LANDLOCK_ACCESS_FS_V2 != 0 {
+	if uint64(handledAccessFS)&^linux.LANDLOCK_ACCESS_FS_V3 != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
 	if handledAccessFS == 0 {

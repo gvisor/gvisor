@@ -530,7 +530,8 @@ func (*filesystem) LandlockCheckedOps() vfs.LandlockOps {
 	// erofs is read-only, so it performs none of the checked operations other
 	// than open.
 	return vfs.LandlockOpOpen | vfs.LandlockOpMkdir | vfs.LandlockOpMknod | vfs.LandlockOpSymlink |
-		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename
+		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename |
+		vfs.LandlockOpTruncate
 }
 
 // WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.

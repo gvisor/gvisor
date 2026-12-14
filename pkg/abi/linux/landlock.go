@@ -59,7 +59,7 @@ const (
 	LANDLOCK_MAX_NUM_LAYERS = 16
 )
 
-// Landlock filesystem access masks for ABI v1 and v2.
+// Landlock filesystem access masks for ABI v1, v2, and v3.
 const (
 	LANDLOCK_ACCESS_FS_V1 = LANDLOCK_ACCESS_FS_EXECUTE |
 		LANDLOCK_ACCESS_FS_WRITE_FILE |
@@ -77,6 +77,9 @@ const (
 
 	LANDLOCK_ACCESS_FS_V2 = LANDLOCK_ACCESS_FS_V1 |
 		LANDLOCK_ACCESS_FS_REFER
+
+	LANDLOCK_ACCESS_FS_V3 = LANDLOCK_ACCESS_FS_V2 |
+		LANDLOCK_ACCESS_FS_TRUNCATE
 )
 
 // LandlockPathBeneathAttr is the argument of sys_landlock_add_rule() for LANDLOCK_RULE_PATH_BENEATH.

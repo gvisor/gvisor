@@ -894,7 +894,10 @@ type inodeDirectory interface {
 	// HasChildren returns true if the directory inode has any children.
 	HasChildren() bool
 
-	// NewFile creates a new regular file inode.
+	// NewFile creates a new regular file inode. If opts.Flags has O_EXCL,
+	// NewFile never returns an existing file, and fails with EEXIST if name
+	// exists. NewFile does not truncate an existing file unless opts.Flags
+	// has O_TRUNC.
 	NewFile(ctx context.Context, name string, opts vfs.OpenOptions) (Inode, error)
 
 	// NewDir creates a new directory inode.

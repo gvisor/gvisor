@@ -1545,7 +1545,7 @@ func (d *dentry) statTo(stat *linux.Statx) {
 }
 
 // Precondition: fs.renameMu is locked.
-func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions, mnt *vfs.Mount) error {
+func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions, mnt *vfs.Mount, rp *vfs.ResolvingPath) error {
 	stat := &opts.Stat
 	if stat.Mask == 0 {
 		return nil
@@ -1581,6 +1581,11 @@ func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs
 		}
 	}
 	if stat.Mask&linux.STATX_SIZE != 0 {
+		if rp != nil {
+			if err := rp.CheckLandlockSetStat(ctx, &d.vfsd, mode, opts); err != nil {
+				return err
+			}
+		}
 		if err := vfs.CheckSetStatSizeLimit(ctx, opts); err != nil {
 			return err
 		}
@@ -2701,7 +2706,7 @@ func (fd *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions)
 	fs := fd.filesystem()
 	fs.renameMu.RLock()
 	defer fs.renameMu.RUnlock()
-	return fd.dentry().setStat(ctx, auth.CredentialsFromContext(ctx), &opts, fd.vfsfd.Mount())
+	return fd.dentry().setStat(ctx, auth.CredentialsFromContext(ctx), &opts, fd.vfsfd.Mount(), nil /* rp */)
 }
 
 // ListXattr implements vfs.FileDescriptionImpl.ListXattr.

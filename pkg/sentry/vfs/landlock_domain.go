@@ -295,11 +295,13 @@ var landlockCheckStatePool = sync.Pool{
 }
 
 // init initializes s for evaluating the filesystem rights in reqAccessFS under
-// dom. Returns true if the check is already satisfied without needing to walk
-// any objects.
+// dom.
+//
+// Preconditions: reqAccessFS&dom.handledAccessFSUnion != 0, so that some layer
+// of dom has requested rights that it has not granted yet.
 //
 // +checkescape:hard
-func (s *landlockCheckState) init(dom *LandlockDomain, reqAccessFS uint64) bool {
+func (s *landlockCheckState) init(dom *LandlockDomain, reqAccessFS uint64) {
 	s.dom = dom
 	s.pending = 0
 	for i, h := range dom.handledAccessFS {
@@ -309,7 +311,6 @@ func (s *landlockCheckState) init(dom *LandlockDomain, reqAccessFS uint64) bool 
 			s.pending |= 1 << i
 		}
 	}
-	return s.pending == 0
 }
 
 // visitDentry is the FilesystemImpl.WalkAncestors callback of s.walk.
@@ -350,6 +351,18 @@ func (s *landlockCheckState) visitObject(obj *LandlockObject) bool {
 	return s.pending != 0
 }
 
+// unmetAccessFS returns the requested rights that some layer handles and has
+// not granted yet.
+//
+// +checkescape:hard
+func (s *landlockCheckState) unmetAccessFS() uint64 {
+	var unmet uint64
+	for i := range s.dom.handledAccessFS {
+		unmet |= s.unmet[i]
+	}
+	return unmet
+}
+
 // CheckAccessFS returns nil if d allows the filesystem rights in reqAccessFS
 // on the file at vd, and EACCES otherwise. Each layer of d must grant every
 // requested right that it handles, through rules on the file or on a
@@ -371,77 +384,88 @@ func (d *LandlockDomain) CheckAccessFS(ctx context.Context, vd VirtualDentry, re
 	if !vd.Ok() {
 		return linuxerr.EACCES
 	}
-	if vd.mount.IsInternal() || reqAccessFS&d.handledAccessFSUnion == 0 {
-		return nil
-	}
-	if len(d.rules) == 0 {
+	if d.deniedAccessFS(ctx, vd, reqAccessFS, deferred) != 0 {
 		return linuxerr.EACCES
 	}
-	if deferred == nil {
-		var local DeferredDecRefs
-		err := d.checkAccessFSDeferred(ctx, vd, reqAccessFS, &local)
-		local.Release(ctx)
-		return err
-	}
-	return d.checkAccessFSDeferred(ctx, vd, reqAccessFS, deferred)
+	return nil
 }
 
-func (d *LandlockDomain) checkAccessFSDeferred(ctx context.Context, vd VirtualDentry, reqAccessFS uint64, deferred *DeferredDecRefs) error {
-	state := landlockCheckStatePool.Get().(*landlockCheckState)
-	var err error
-	if !state.init(d, reqAccessFS) {
-		if !walkLandlockMounts(ctx, &state.walk, vd.mount, vd.dentry, deferred) {
-			err = linuxerr.EACCES
-		}
-	}
-	state.dom = nil
-	state.walk.root = nil
-	landlockCheckStatePool.Put(state)
-	return err
-}
-
-// CheckParentlessFileAccessFS is like CheckAccessFS for a file whose dentry
-// has no parent although the file belongs to directory dir, such as a message
-// queue opened by name through mq_open(2), whose dentry is not linked into
-// its mqueue filesystem's tree. Rules on the file itself apply, and then the
-// ancestor walk runs from dir.
+// deniedAccessFS returns the rights in reqAccessFS that d denies on the file
+// at vd: those that some layer of d handles but does not grant, through the
+// rules that CheckAccessFS applies. It returns 0 if d allows them all. It
+// treats deferred as CheckAccessFS does.
 //
-// Preconditions: file is a dentry of dir.Mount()'s filesystem. The caller
-// holds references on file and on dir, if dir.Ok().
-func (d *LandlockDomain) CheckParentlessFileAccessFS(ctx context.Context, file *Dentry, dir VirtualDentry, reqAccessFS uint64, deferred *DeferredDecRefs) error {
-	if d == nil {
-		return nil
-	}
-	if file == nil || !dir.Ok() {
-		return linuxerr.EACCES
-	}
-	if dir.mount.IsInternal() || reqAccessFS&d.handledAccessFSUnion == 0 {
-		return nil
+// Preconditions: d != nil. vd.Ok(). The caller holds a reference on vd.
+func (d *LandlockDomain) deniedAccessFS(ctx context.Context, vd VirtualDentry, reqAccessFS uint64, deferred *DeferredDecRefs) uint64 {
+	if vd.mount.IsInternal() || reqAccessFS&d.handledAccessFSUnion == 0 {
+		return 0
 	}
 	if len(d.rules) == 0 {
-		return linuxerr.EACCES
+		return reqAccessFS & d.handledAccessFSUnion
 	}
 	if deferred == nil {
 		var local DeferredDecRefs
-		err := d.checkParentlessFileAccessFSDeferred(ctx, file, dir, reqAccessFS, &local)
+		denied := d.deniedAccessFSDeferred(ctx, vd, reqAccessFS, &local)
 		local.Release(ctx)
-		return err
+		return denied
 	}
-	return d.checkParentlessFileAccessFSDeferred(ctx, file, dir, reqAccessFS, deferred)
+	return d.deniedAccessFSDeferred(ctx, vd, reqAccessFS, deferred)
 }
 
-func (d *LandlockDomain) checkParentlessFileAccessFSDeferred(ctx context.Context, file *Dentry, dir VirtualDentry, reqAccessFS uint64, deferred *DeferredDecRefs) error {
+// deniedAccessFSDeferred is deniedAccessFS for a non-nil deferred, after the
+// checks that need no ancestor walk.
+func (d *LandlockDomain) deniedAccessFSDeferred(ctx context.Context, vd VirtualDentry, reqAccessFS uint64, deferred *DeferredDecRefs) uint64 {
 	state := landlockCheckStatePool.Get().(*landlockCheckState)
-	var err error
-	if !state.init(d, reqAccessFS) && state.visitObject(file.LookupLandlockObject()) {
-		if !walkLandlockMounts(ctx, &state.walk, dir.mount, dir.dentry, deferred) {
-			err = linuxerr.EACCES
-		}
+	var denied uint64
+	state.init(d, reqAccessFS)
+	if !walkLandlockMounts(ctx, &state.walk, vd.mount, vd.dentry, deferred) {
+		denied = state.unmetAccessFS()
 	}
 	state.dom = nil
 	state.walk.root = nil
 	landlockCheckStatePool.Put(state)
-	return err
+	return denied
+}
+
+// parentlessDeniedAccessFS returns the rights in reqAccessFS that d denies on
+// file, as deniedAccessFS does for a file whose dentry has no parent although
+// the file belongs to directory dir, such as a message queue opened by name
+// through mq_open(2), whose dentry is not linked into its mqueue filesystem's
+// tree. Rules on the file itself apply, and then the ancestor walk runs from
+// dir. It returns 0 if d allows them all. It treats deferred as CheckAccessFS
+// does.
+//
+// Preconditions: d != nil. file != nil. dir.Ok(). file is a dentry of
+// dir.Mount()'s filesystem. The caller holds references on file and on dir.
+func (d *LandlockDomain) parentlessDeniedAccessFS(ctx context.Context, file *Dentry, dir VirtualDentry, reqAccessFS uint64, deferred *DeferredDecRefs) uint64 {
+	if dir.mount.IsInternal() || reqAccessFS&d.handledAccessFSUnion == 0 {
+		return 0
+	}
+	if len(d.rules) == 0 {
+		return reqAccessFS & d.handledAccessFSUnion
+	}
+	if deferred == nil {
+		var local DeferredDecRefs
+		denied := d.parentlessDeniedAccessFSDeferred(ctx, file, dir, reqAccessFS, &local)
+		local.Release(ctx)
+		return denied
+	}
+	return d.parentlessDeniedAccessFSDeferred(ctx, file, dir, reqAccessFS, deferred)
+}
+
+// parentlessDeniedAccessFSDeferred is parentlessDeniedAccessFS for a non-nil
+// deferred, after the checks that need no ancestor walk.
+func (d *LandlockDomain) parentlessDeniedAccessFSDeferred(ctx context.Context, file *Dentry, dir VirtualDentry, reqAccessFS uint64, deferred *DeferredDecRefs) uint64 {
+	state := landlockCheckStatePool.Get().(*landlockCheckState)
+	var denied uint64
+	state.init(d, reqAccessFS)
+	if state.visitObject(file.LookupLandlockObject()) && !walkLandlockMounts(ctx, &state.walk, dir.mount, dir.dentry, deferred) {
+		denied = state.unmetAccessFS()
+	}
+	state.dom = nil
+	state.walk.root = nil
+	landlockCheckStatePool.Put(state)
+	return denied
 }
 
 // CheckLandlock checks the filesystem rights in reqAccessFS on file d, reached

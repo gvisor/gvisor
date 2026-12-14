@@ -1875,6 +1875,9 @@ func (d *dentry) setStatLocked(ctx context.Context, rp *vfs.ResolvingPath, opts 
 		}
 	}
 	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
+		if err := rp.CheckLandlockSetStat(ctx, &d.vfsd, mode, &opts); err != nil {
+			return err
+		}
 		if err := vfs.CheckSetStatSizeLimit(ctx, &opts); err != nil {
 			return err
 		}
@@ -2470,7 +2473,8 @@ func (fs *filesystem) IsDescendant(vfsroot, vd vfs.VirtualDentry) bool {
 // LandlockCheckedOps implements vfs.LandlockCheckingFilesystemImpl.LandlockCheckedOps.
 func (*filesystem) LandlockCheckedOps() vfs.LandlockOps {
 	return vfs.LandlockOpOpen | vfs.LandlockOpMkdir | vfs.LandlockOpMknod | vfs.LandlockOpSymlink |
-		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename
+		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename |
+		vfs.LandlockOpTruncate
 }
 
 // LandlockDetachDeletedOnSave implements

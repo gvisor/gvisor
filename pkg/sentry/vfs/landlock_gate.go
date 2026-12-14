@@ -21,7 +21,7 @@ import (
 
 // LandlockOps is a set of the path operations whose access a Landlock domain
 // can restrict.
-type LandlockOps uint8
+type LandlockOps uint16
 
 // LandlockOps values.
 const (
@@ -49,6 +49,10 @@ const (
 
 	// LandlockOpRename is rename(2).
 	LandlockOpRename
+
+	// LandlockOpTruncate is truncate(2), and any other SetStatAt that
+	// changes the size of a file.
+	LandlockOpTruncate
 )
 
 // LandlockCheckingFilesystemImpl is implemented by FilesystemImpls that check
@@ -68,20 +72,25 @@ type LandlockCheckingFilesystemImpl interface {
 	LandlockCheckedOps() LandlockOps
 }
 
-// Filesystem rights that the gated path operations may need.
+// Filesystem rights that the gated path operations may need. An open needs
+// LANDLOCK_ACCESS_FS_TRUNCATE to truncate the file with O_TRUNC, and to give
+// the new file description the right to truncate it later (see
+// FileDescription.landlockDeniedAccess).
 const (
 	landlockOpenAccessFS = linux.LANDLOCK_ACCESS_FS_EXECUTE |
 		linux.LANDLOCK_ACCESS_FS_WRITE_FILE |
 		linux.LANDLOCK_ACCESS_FS_READ_FILE |
 		linux.LANDLOCK_ACCESS_FS_READ_DIR |
-		linux.LANDLOCK_ACCESS_FS_MAKE_REG
+		linux.LANDLOCK_ACCESS_FS_MAKE_REG |
+		linux.LANDLOCK_ACCESS_FS_TRUNCATE
 )
 
 // LandlockFileAccessFS is the set of filesystem rights that apply to a file
 // that is not a directory. The other rights apply only to directories.
 const LandlockFileAccessFS = linux.LANDLOCK_ACCESS_FS_EXECUTE |
 	linux.LANDLOCK_ACCESS_FS_WRITE_FILE |
-	linux.LANDLOCK_ACCESS_FS_READ_FILE
+	linux.LANDLOCK_ACCESS_FS_READ_FILE |
+	linux.LANDLOCK_ACCESS_FS_TRUNCATE
 
 // landlockAccessFSForFileType returns the filesystem rights that apply to a
 // file of mode's type: LandlockFileAccessFS for a file that is not a

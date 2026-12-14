@@ -107,14 +107,6 @@ TEST(LandlockV2Test, CreateRulesetAcceptsRefer) {
   close(fd);
 }
 
-TEST(LandlockV2Test, CreateRulesetRejectsLaterRights) {
-  SKIP_IF(!IsRunningOnGvisor());
-  landlock_ruleset_attr attr = {};
-  attr.handled_access_fs = kFsAccessV2 | LANDLOCK_ACCESS_FS_TRUNCATE;
-  EXPECT_THAT(landlock_create_ruleset(&attr, sizeof(attr.handled_access_fs), 0),
-              SyscallFailsWithErrno(EINVAL));
-}
-
 TEST(LandlockV2Test, ReferRuleNeedsDirectory) {
   SKIP_IF(LandlockAbiVersion() < 2);
   const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
