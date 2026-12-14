@@ -5798,7 +5798,8 @@ TEST(NetlinkRouteTest, RouteFromAddressOnAnotherInterface) {
   ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
 
   const auto [owner, egress] = ASSERT_NO_ERRNO_AND_VALUE(UpVethPair());
-  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
   sockaddr_in local = {};
   local.sin_family = AF_INET;
   ASSERT_EQ(inet_pton(AF_INET, "192.0.2.1", &local.sin_addr), 1);
@@ -5811,7 +5812,8 @@ TEST(NetlinkRouteTest, RouteFromAddressOnAnotherInterface) {
   ASSERT_NO_ERRNO(AddUnicastRoute(egress, AF_INET, 32, &remote.sin_addr,
                                   sizeof(remote.sin_addr)));
 
-  FileDescriptor sock = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
   ASSERT_THAT(bind(sock.get(), AsSockAddr(&local), sizeof(local)),
               SyscallSucceeds());
   ASSERT_THAT(connect(sock.get(), AsSockAddr(&remote), sizeof(remote)),

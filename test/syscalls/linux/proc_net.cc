@@ -769,7 +769,8 @@ TEST(ProcSysNetIpv4DevicePolicy, SettingsBelongToNetworkNamespace) {
   const auto before = ASSERT_NO_ERRNO_AND_VALUE(GetContents(kFilter));
   ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
   ASSERT_NO_ERRNO(SetContents(kFilter, "2\n"));
-  ASSERT_NO_ERRNO(SetContents("/proc/sys/net/ipv4/conf/default/rp_filter", "1\n"));
+  ASSERT_NO_ERRNO(
+      SetContents("/proc/sys/net/ipv4/conf/default/rp_filter", "1\n"));
   EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents(kFilter)), "2\n");
   for (const char* path : {"/proc/sys/net/ipv4/conf/all/src_valid_mark",
                            "/proc/sys/net/ipv4/conf/lo/proxy_arp"}) {
@@ -841,28 +842,30 @@ TEST(ProcSysNetKeepalive, DefaultsFollowTheOpeningNetworkNamespace) {
       Open("/proc/sys/net/ipv4/tcp_keepalive_time", O_RDWR));
 
   constexpr char kChildContents[] = "37\n";
-  ASSERT_THAT(write(child_sysctl.get(), kChildContents,
-                    sizeof(kChildContents) - 1),
-              SyscallSucceedsWithValue(sizeof(kChildContents) - 1));
+  ASSERT_THAT(
+      write(child_sysctl.get(), kChildContents, sizeof(kChildContents) - 1),
+      SyscallSucceedsWithValue(sizeof(kChildContents) - 1));
 
   ASSERT_NO_ERRNO(SetContents("/proc/sys/net/ipv4/tcp_keepalive_intvl", "7\n"));
-  ASSERT_NO_ERRNO(SetContents("/proc/sys/net/ipv4/tcp_keepalive_probes", "4\n"));
+  ASSERT_NO_ERRNO(
+      SetContents("/proc/sys/net/ipv4/tcp_keepalive_probes", "4\n"));
   FileDescriptor sock =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
   int keepidle = 0;
   socklen_t optlen = sizeof(keepidle);
-  ASSERT_THAT(getsockopt(sock.get(), IPPROTO_TCP, TCP_KEEPIDLE, &keepidle,
-                         &optlen),
-              SyscallSucceeds());
+  ASSERT_THAT(
+      getsockopt(sock.get(), IPPROTO_TCP, TCP_KEEPIDLE, &keepidle, &optlen),
+      SyscallSucceeds());
   EXPECT_EQ(keepidle, 37);
   int interval = 0;
-  ASSERT_THAT(getsockopt(sock.get(), IPPROTO_TCP, TCP_KEEPINTVL, &interval,
-                         &optlen),
-              SyscallSucceeds());
+  ASSERT_THAT(
+      getsockopt(sock.get(), IPPROTO_TCP, TCP_KEEPINTVL, &interval, &optlen),
+      SyscallSucceeds());
   EXPECT_EQ(interval, 7);
   int probes = 0;
-  ASSERT_THAT(getsockopt(sock.get(), IPPROTO_TCP, TCP_KEEPCNT, &probes, &optlen),
-              SyscallSucceeds());
+  ASSERT_THAT(
+      getsockopt(sock.get(), IPPROTO_TCP, TCP_KEEPCNT, &probes, &optlen),
+      SyscallSucceeds());
   EXPECT_EQ(probes, 4);
 
   ASSERT_THAT(setns(root_netns.get(), CLONE_NEWNET), SyscallSucceeds());
@@ -900,15 +903,19 @@ TEST(ProcSysNetUnprivilegedPortStart, EnforcesPortBoundaryOnBothFamilies) {
   sockaddr_in6 addr6 = {};
   addr6.sin6_family = AF_INET6;
   addr6.sin6_port = htons(1023);
-  EXPECT_THAT(bind(tcp.get(), reinterpret_cast<const sockaddr*>(&addr4),
-                   sizeof(addr4)), SyscallFailsWithErrno(EACCES));
-  EXPECT_THAT(bind(udp.get(), reinterpret_cast<const sockaddr*>(&addr6),
-                   sizeof(addr6)), SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(
+      bind(tcp.get(), reinterpret_cast<const sockaddr*>(&addr4), sizeof(addr4)),
+      SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(
+      bind(udp.get(), reinterpret_cast<const sockaddr*>(&addr6), sizeof(addr6)),
+      SyscallFailsWithErrno(EACCES));
   ASSERT_NO_ERRNO(SetContents(kThreshold, "1023\n"));
-  EXPECT_THAT(bind(tcp.get(), reinterpret_cast<const sockaddr*>(&addr4),
-                   sizeof(addr4)), SyscallSucceeds());
-  EXPECT_THAT(bind(udp.get(), reinterpret_cast<const sockaddr*>(&addr6),
-                   sizeof(addr6)), SyscallSucceeds());
+  EXPECT_THAT(
+      bind(tcp.get(), reinterpret_cast<const sockaddr*>(&addr4), sizeof(addr4)),
+      SyscallSucceeds());
+  EXPECT_THAT(
+      bind(udp.get(), reinterpret_cast<const sockaddr*>(&addr6), sizeof(addr6)),
+      SyscallSucceeds());
 }
 
 TEST(ProcSysNetPortRange, CanReadAndWrite) {

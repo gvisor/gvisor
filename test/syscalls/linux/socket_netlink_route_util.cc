@@ -235,8 +235,7 @@ PosixError ModifyLookupInTableRule(int family, int table, int priority,
     const uint32_t table_id = table;
     fra_table->rta_type = FRA_TABLE;
     fra_table->rta_len = RTA_LENGTH(sizeof(table_id));
-    req.hdr.nlmsg_len =
-        NLMSG_ALIGN(req.hdr.nlmsg_len) + fra_table->rta_len;
+    req.hdr.nlmsg_len = NLMSG_ALIGN(req.hdr.nlmsg_len) + fra_table->rta_len;
     memcpy(RTA_DATA(fra_table), &table_id, sizeof(table_id));
   }
 

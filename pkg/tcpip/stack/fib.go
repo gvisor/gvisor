@@ -242,22 +242,22 @@ func (r *PolicyRule) sameAs(n *PolicyRule) bool {
 // RuleMatch selects the rule that DeleteRule removes. A field that the client
 // left out matches every rule, as in rule_find() of Linux.
 type RuleMatch struct {
-	Action    RuleAction
-	Table     uint32
-	HasTable  bool
-	Priority  uint32
-	HasPrio   bool
-	InputName *string
-	OutName   *string
-	Mark      *uint32
-	MarkMask  *uint32
-	Goto      *uint32
-	Protocol  *uint8
-	Suppress  *int32
-	Src, Dst  *netip.Addr
-	SrcLen    uint8
-	DstLen    uint8
-	TOS       uint8
+	Action     RuleAction
+	Table      uint32
+	MatchTable bool
+	Priority   uint32
+	HasPrio    bool
+	InputName  *string
+	OutName    *string
+	Mark       *uint32
+	MarkMask   *uint32
+	Goto       *uint32
+	Protocol   *uint8
+	Suppress   *int32
+	Src, Dst   *netip.Addr
+	SrcLen     uint8
+	DstLen     uint8
+	TOS        uint8
 }
 
 // DeleteRule removes the first rule that matches and returns it.
@@ -278,7 +278,7 @@ func (s *Stack) DeleteRule(proto tcpip.NetworkProtocolNumber, m RuleMatch) (Poli
 func (m *RuleMatch) matches(r *PolicyRule) bool {
 	switch {
 	case m.Action != 0 && m.Action != r.Action,
-		m.HasTable && m.Table != r.Table,
+		m.MatchTable && m.Table != r.Table,
 		m.HasPrio && m.Priority != r.Priority,
 		m.InputName != nil && *m.InputName != r.InputName,
 		m.OutName != nil && *m.OutName != r.OutputName,

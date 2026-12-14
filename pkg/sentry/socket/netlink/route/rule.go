@@ -381,21 +381,21 @@ func deleteRule(ns *netstack.Stack, h fibRuleHdr, attrs map[uint16]nlmsg.BytesVi
 // ruleMatchOf returns the selector of the rules that a delete request names.
 func ruleMatchOf(h fibRuleHdr, ra ruleAttrs) stack.RuleMatch {
 	m := stack.RuleMatch{
-		Action:    stack.RuleAction(h.action),
-		Table:     ra.table,
-		HasTable:  ra.table != 0,
-		InputName: ra.iif,
-		OutName:   ra.oif,
-		Mark:      ra.mark,
-		MarkMask:  ra.markMask,
-		Goto:      ra.gotoPrio,
-		Protocol:  ra.protocol,
-		Suppress:  ra.suppress,
-		Src:       ra.src,
-		Dst:       ra.dst,
-		SrcLen:    h.srcLen,
-		DstLen:    h.dstLen,
-		TOS:       h.tos,
+		Action:     stack.RuleAction(h.action),
+		Table:      ra.table,
+		MatchTable: ra.table != 0,
+		InputName:  ra.iif,
+		OutName:    ra.oif,
+		Mark:       ra.mark,
+		MarkMask:   ra.markMask,
+		Goto:       ra.gotoPrio,
+		Protocol:   ra.protocol,
+		Suppress:   ra.suppress,
+		Src:        ra.src,
+		Dst:        ra.dst,
+		SrcLen:     h.srcLen,
+		DstLen:     h.dstLen,
+		TOS:        h.tos,
 	}
 	if ra.priority != nil {
 		m.Priority, m.HasPrio = *ra.priority, true
