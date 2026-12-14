@@ -33,52 +33,58 @@ func (mm *MemoryManager) availableVMAsLocked() int {
 	return int(mm.policy.MaxMapCount.Load()) - mm.vmas.countSegments()
 }
 
-// +checklocksread:mm.mappingMu
-func (mm *MemoryManager) canSplitVMALocked(seg vmaIterator, ar hostarch.AddrRange, changed *vma) bool {
-	available := mm.availableVMAsLocked()
-	if ar.Start > seg.Start() && ar.End < seg.End() {
-		return available >= 2
+// isolateVMALocked isolates a range whose attributes will change to changed.
+// As in Linux mm/vma.c:vma_modify(), a merge with a neighbor needs no
+// additional slot. Otherwise check each split separately: if the second
+// split fails, the first remains visible.
+//
+// +checklocks:mm.mappingMu
+func (mm *MemoryManager) isolateVMALocked(seg vmaIterator, ar hostarch.AddrRange, changed *vma) (vmaIterator, error) {
+	if ar.Start > seg.Start() {
+		if mm.availableVMAsLocked() <= 0 {
+			next, _ := seg.NextNonEmpty()
+			if ar.End < seg.End() || !next.Ok() || !changed.canMerge(seg.Range(), next.ValuePtr()) {
+				return seg, linuxerr.ENOMEM
+			}
+		}
+		_, seg = mm.vmas.Split(seg, ar.Start)
 	}
-	if available > 0 {
-		return true
+	if ar.End < seg.End() {
+		if mm.availableVMAsLocked() <= 0 {
+			prev, _ := seg.PrevNonEmpty()
+			if !prev.Ok() || !prev.ValuePtr().canMerge(prev.Range(), changed) {
+				return seg, linuxerr.ENOMEM
+			}
+		}
+		seg, _ = mm.vmas.Split(seg, ar.End)
 	}
-	if ar.Start <= seg.Start() {
-		prev, _ := seg.PrevNonEmpty()
-		return prev.Ok() && prev.ValuePtr().canMerge(prev.Range(), changed)
-	}
-	next, _ := seg.NextNonEmpty()
-	return next.Ok() && changed.canMerge(seg.Range(), next.ValuePtr())
+	return seg, nil
 }
 
 // +checklocks:mm.mappingMu
 func (mm *MemoryManager) modifyVMALocked(seg vmaIterator, ar hostarch.AddrRange, change func(*vma) error) (vmaIterator, error) {
-	if ar.IsSupersetOf(seg.Range()) {
-		if err := change(seg.ValuePtr()); err != nil {
+	v := seg.ValuePtr()
+	original := v.copy()
+	if err := change(v); err != nil {
+		seg.SetValue(original)
+		return seg, err
+	}
+	if original.sameAttributes(v) {
+		return seg, nil
+	}
+	if !ar.IsSupersetOf(seg.Range()) {
+		changed := v.copy()
+		seg.SetValue(original)
+		var err error
+		seg, err = mm.isolateVMALocked(seg, ar, &changed)
+		if err != nil {
 			return seg, err
 		}
-	} else {
-		v := seg.ValuePtr()
-		original := v.copy()
-		if err := change(v); err != nil {
-			seg.SetValue(original)
-			return seg, err
-		}
-		if !original.sameAttributes(v) {
-			changed := v.copy()
-			seg.SetValue(original)
-			if !mm.canSplitVMALocked(seg, ar, &changed) {
-				return seg, linuxerr.ENOMEM
-			}
-			seg = mm.vmas.Isolate(seg, ar)
-			changed.off = seg.ValuePtr().off
-			seg.SetValue(changed)
-		}
+		changed.off = seg.ValuePtr().off
+		seg.SetValue(changed)
 	}
-	seg = mm.vmas.MergePrev(seg)
-	if ar.End <= seg.End() {
-		seg = mm.vmas.MergeNext(seg)
-	}
-	return seg, nil
+	// A merge can only skip neighbors that already have the desired attributes.
+	return mm.vmas.Unisolate(seg), nil
 }
 
 // +checklocksread:mm.mappingMu
@@ -105,10 +111,6 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 		panic(fmt.Sprintf("Non-effective MaxPerms %s cannot be enforced", opts.MaxPerms))
 	}
 
-	// Linux do_mmap checks for a count strictly above the limit.
-	if mm.availableVMAsLocked() < 0 {
-		return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
-	}
 	// Find a usable range.
 	addr, err := mm.findAvailableLocked(opts.Length, findAvailableOpts{
 		Mappable:  opts.Mappable,
