@@ -187,6 +187,10 @@ func fpStateFromSignalFrame(state fpu.State, frame *FpsimdContext) {
 	}
 }
 
+func fixedSignalFrameSize() hostarch.Addr {
+	return hostarch.Addr((*linux.SignalInfo)(nil).SizeBytes() + (*UContext64)(nil).SizeBytes() - fpsimdContextSize + sigFrameReservedSize)
+}
+
 // SignalSetup implements Context.SignalSetup.
 func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.SignalInfo, alt *linux.SignalStack, sigset linux.SignalSet, featureSet cpuid.FeatureSet) error {
 	sp := st.Bottom
@@ -211,12 +215,12 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 	const frameRecordSize = 16
 
 	// Reserve the full ABI frame, including the unused reserved suffix.
-	frameSize := uc.SizeBytes() - fpsimdContextSize + sigFrameReservedSize + 128
-	if sp < hostarch.Addr(frameSize+frameRecordSize) {
+	frameSize := fixedSignalFrameSize()
+	if sp < frameSize+frameRecordSize {
 		return unix.EFAULT
 	}
 	frameEnd := (sp - frameRecordSize) &^ hostarch.Addr(15)
-	frameBottom := (frameEnd - hostarch.Addr(frameSize)) &^ hostarch.Addr(15)
+	frameBottom := (frameEnd - frameSize) &^ hostarch.Addr(15)
 
 	onAltStack := sp >= hostarch.Addr(alt.Addr) && sp <= alt.Top()
 
@@ -363,7 +367,7 @@ func readFPSIMDRecords(st *Stack, frame hostarch.Addr, fpsimd *FpsimdContext) er
 // SignalRestore implements Context.SignalRestore.
 func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet, restoreMask func(linux.SignalSet)) (linux.SignalStack, error) {
 	frame := st.Bottom
-	if frame&15 != 0 || hostarch.UntaggedUserAddr(frame) >= maxAddr64 {
+	if frame&15 != 0 || hostarch.UntaggedUserAddr(frame) > maxAddr64-fixedSignalFrameSize() {
 		return linux.SignalStack{}, unix.EFAULT
 	}
 

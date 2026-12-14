@@ -318,6 +318,46 @@ func TestSigreturnRejectsMisalignedFrame(t *testing.T) {
 	}
 }
 
+func TestSigreturnFixedFrameAtUserLimit(t *testing.T) {
+	const frameSize = 128 + 464 + 4096
+	for _, tc := range []struct {
+		name    string
+		room    hostarch.Addr
+		wantErr error
+	}{
+		{"exact fit", frameSize, nil},
+		{"unused suffix crosses limit", frameSize - 16, unix.EFAULT},
+		{"registers beyond limit", 16, unix.EFAULT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := deliverSignalWithFPRegs(t)
+			uc := f.frame()
+			uc.Sigset = linux.SignalSetOf(linux.SIGUSR2)
+			uc.MContext.Sp = 0x1230
+			uc.MContext.Pc = 0x4560
+			uc.MContext.Fpsimd64.Fpsr ^= 1
+			uc.MarshalBytes(f.buf[f.ucAddr:])
+			prefix := f.buf[f.infoAddr : f.ucAddr+hostarch.Addr(uc.SizeBytes())+8]
+			f.st.Bottom = maxAddr64 - tc.room
+			f.st.IO = &readableFromIO{BytesIO: usermem.BytesIO{Bytes: prefix[:min(len(prefix), int(tc.room))]}, start: f.st.Bottom}
+			f.ctx.Regs.Sp = uint64(f.st.Bottom)
+			regs, fp := f.ctx.Regs, getFPState(f.ctx.fpState)
+			if err := f.restore(); err != tc.wantErr {
+				t.Fatalf("SignalRestore error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if f.ctx.Regs != regs || f.mask != 0 || getFPState(f.ctx.fpState) != fp {
+					t.Errorf("out-of-range frame changed registers, mask or FP state: SP = %#x, PC = %#x, mask = %#x", f.ctx.Regs.Sp, f.ctx.Regs.Pc, f.mask)
+				}
+				return
+			}
+			if f.ctx.Regs.Sp != uc.MContext.Sp || f.ctx.Regs.Pc != uc.MContext.Pc || f.mask != uc.Sigset || getFPState(f.ctx.fpState) != uc.MContext.Fpsimd64 {
+				t.Errorf("exact-fit frame not restored: SP = %#x, PC = %#x, mask = %#x", f.ctx.Regs.Sp, f.ctx.Regs.Pc, f.mask)
+			}
+		})
+	}
+}
+
 // A signal and its sigreturn leave every floating point register as it was.
 // A record header written over the state once set FPCR to 0x210, which enables
 // the divide-by-zero trap, and FPSR to the magic number.
@@ -598,7 +638,7 @@ func TestSigreturnRestoresReadablePrefix(t *testing.T) {
 	}
 }
 
-// readableFromIO is a BytesIO that cannot read the bytes below start.
+// readableFromIO exposes the first byte of Bytes at start for reads.
 type readableFromIO struct {
 	usermem.BytesIO
 	start hostarch.Addr
@@ -609,7 +649,7 @@ func (r *readableFromIO) CopyIn(ctx context.Context, addr hostarch.Addr, dst []b
 	if addr < r.start {
 		return 0, unix.EFAULT
 	}
-	return r.BytesIO.CopyIn(ctx, addr, dst, opts)
+	return r.BytesIO.CopyIn(ctx, addr-r.start, dst, opts)
 }
 
 // A frame whose x0 to x8 end an inaccessible page still restores the
@@ -626,7 +666,7 @@ func TestSigreturnRestoresRegistersAfterAnInaccessiblePage(t *testing.T) {
 	uc.MContext.Pc = 0x4560
 	uc.MarshalBytes(f.buf[f.ucAddr:])
 	x9 := f.ucAddr + hostarch.Addr(unsafe.Offsetof(uc.MContext)+unsafe.Offsetof(uc.MContext.Regs)+9*8)
-	f.st.IO = &readableFromIO{BytesIO: usermem.BytesIO{Bytes: f.buf}, start: x9}
+	f.st.IO = &readableFromIO{BytesIO: usermem.BytesIO{Bytes: f.buf[x9:]}, start: x9}
 	if err := f.restore(); err == nil {
 		t.Fatal("SignalRestore accepted a frame with unreadable registers")
 	}
