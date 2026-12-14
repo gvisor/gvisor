@@ -436,10 +436,10 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 			// sequence number 0.
 			removedCtx := inet.WithNetlinkOrigin(ctx, inet.NetlinkOrigin{})
 			for _, rt := range removed.RemovedRoutes {
-				s.sendRouteEvent(removedCtx, rt, false, 0)
+				src.sendRouteEvent(removedCtx, rt, false, 0)
 			}
 			for _, addr := range removed.RemovedAddresses {
-				s.sendAddressEvent(removedCtx, id, makeInterfaceAddr(addr), false)
+				src.sendAddressEvent(removedCtx, id, makeInterfaceAddr(addr), false)
 			}
 			// A return from below the IPv6 minimum MTU on an up interface assigns its link-local address again.
 			if wasIPv6Blocked && nicInfo.Flags.Up {
