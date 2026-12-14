@@ -24,6 +24,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -325,7 +326,9 @@ void RecordFault(int sig, siginfo_t* info, void* ctx) {
   const ucontext_t* uc = reinterpret_cast<const ucontext_t*>(ctx);
   fault_signo = sig;
   fault_code = info->si_code;
-  fault_addr = reinterpret_cast<uint64_t>(info->si_addr);
+  if (info->si_code != SI_USER) {
+    fault_addr = reinterpret_cast<uint64_t>(info->si_addr);
+  }
   const Aarch64Ctx* first = ReservedBegin(uc);
   const Aarch64Ctx* end = ReservedEnd(uc);
   if (first + 1 <= end && first->magic == kFpsimdMagic &&
@@ -382,23 +385,31 @@ void CheckFaultEsr(bool reports_esr, uint64_t ec, bool wnr,
   }
 }
 
-TEST(SigactionTest, PtraceRestoringSiginfoPreservesFaultEsr) {
-  const bool reports_esr = GvisorPlatform() != Platform::kPtrace;
+void CheckPtraceFaultEsr(std::initializer_list<int> siginfo_signals,
+                         int resume_signal, int expected_code) {
+  const auto platform = GvisorPlatform();
+  const bool expect_esr =
+      platform == Platform::kNative ||
+      (resume_signal == SIGSEGV && platform != Platform::kPtrace);
   const pid_t child = fork();
   if (child == 0) {
     struct sigaction sa = {};
     sa.sa_sigaction = RecordFault;
     sa.sa_flags = SA_SIGINFO;
     TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
+    TEST_PCHECK(sigaction(SIGBUS, &sa, nullptr) == 0);
     void* page =
         mmap(nullptr, kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(page != MAP_FAILED);
     TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
     ResetFaultObservation();
     TriggerFault(page, FaultAccess::kWrite);
-    TEST_CHECK(fault_signo == SIGSEGV);
-    TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(page));
-    CheckFaultEsr(reports_esr, kEsrECDataAbort, true, false, 0);
+    TEST_CHECK(fault_signo == resume_signal);
+    TEST_CHECK(fault_code == expected_code);
+    if (expected_code != SI_USER) {
+      TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(page));
+    }
+    CheckFaultEsr(expect_esr, kEsrECDataAbort, true, false, 0);
     _exit(0);
   }
   ASSERT_THAT(child, SyscallSucceeds());
@@ -414,17 +425,33 @@ TEST(SigactionTest, PtraceRestoringSiginfoPreservesFaultEsr) {
   ASSERT_THAT(ptrace(PTRACE_GETSIGINFO, child, 0, &original),
               SyscallSucceeds());
   ASSERT_EQ(original.si_signo, SIGSEGV);
-  siginfo_t edited = original;
-  edited.si_signo = SIGBUS;
-  ASSERT_THAT(ptrace(PTRACE_SETSIGINFO, child, 0, &edited), SyscallSucceeds());
-  ASSERT_THAT(ptrace(PTRACE_SETSIGINFO, child, 0, &original),
-              SyscallSucceeds());
-  ASSERT_THAT(ptrace(PTRACE_CONT, child, 0, SIGSEGV), SyscallSucceeds());
+  for (int signo : siginfo_signals) {
+    siginfo_t edited = original;
+    edited.si_signo = signo;
+    if (signo == SIGBUS) {
+      edited.si_code = BUS_ADRERR;
+    }
+    ASSERT_THAT(ptrace(PTRACE_SETSIGINFO, child, 0, &edited),
+                SyscallSucceeds());
+  }
+  ASSERT_THAT(ptrace(PTRACE_CONT, child, 0, resume_signal), SyscallSucceeds());
   ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
   ASSERT_FALSE(WIFSTOPPED(status)) << status;
   cleanup.Release();
   ASSERT_TRUE(WIFEXITED(status)) << status;
   EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST(SigactionTest, PtraceRestoringSiginfoPreservesFaultEsr) {
+  CheckPtraceFaultEsr({SIGBUS, SIGSEGV}, SIGSEGV, SEGV_ACCERR);
+}
+
+TEST(SigactionTest, PtraceFaultEsrWithOriginalSignalAndEditedSiginfo) {
+  CheckPtraceFaultEsr({SIGBUS}, SIGSEGV, SI_USER);
+}
+
+TEST(SigactionTest, PtraceFaultEsrWithReplacementSignalAndEditedSiginfo) {
+  CheckPtraceFaultEsr({SIGBUS}, SIGBUS, BUS_ADRERR);
 }
 
 TEST(SigactionTest, FaultEsrRecord) {
