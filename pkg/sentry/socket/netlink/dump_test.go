@@ -135,7 +135,7 @@ func TestDumpRestoreTerminatesInterruptedSequence(t *testing.T) {
 	s.cancelDump()
 	s.cancelDump()
 	if d.closed != 1 || d.next != 2 {
-		t.Errorf("cancelation: close count %d, cursor %d; want 1, 2", d.closed, d.next)
+		t.Errorf("cancellation: close count %d, cursor %d; want 1, 2", d.closed, d.next)
 	}
 }
 
