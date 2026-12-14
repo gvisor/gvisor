@@ -217,7 +217,8 @@ func (e *endpoint) handleControl(transErr stack.TransportError, pkt *stack.Packe
 // getLinkAddrOption searches NDP options for a given link address option using
 // the provided getAddr function as a filter. Returns the link address if
 // found; otherwise, returns the zero link address value. Also returns true if
-// the options are valid as per the wire format, false otherwise.
+// the options are valid as per the wire format and any present link address is
+// a valid unicast Ethernet address, false otherwise.
 func getLinkAddrOption(it header.NDPOptionIterator, getAddr func(header.NDPOption) tcpip.LinkAddress) (tcpip.LinkAddress, bool) {
 	var linkAddr tcpip.LinkAddress
 	for {
@@ -233,6 +234,9 @@ func getLinkAddrOption(it header.NDPOptionIterator, getAddr func(header.NDPOptio
 			// Address options. Since no interface can have multiple link-layer
 			// addresses, we consider such messages invalid.
 			if len(linkAddr) != 0 {
+				return "", false
+			}
+			if !header.IsValidUnicastEthernetAddress(addr) {
 				return "", false
 			}
 			linkAddr = addr

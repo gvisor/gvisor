@@ -39,7 +39,7 @@ const (
 	nicID = 1
 
 	stackLinkAddr  = tcpip.LinkAddress("\x0a\x0a\x0b\x0b\x0c\x0c")
-	remoteLinkAddr = tcpip.LinkAddress("\x01\x02\x03\x04\x05\x06")
+	remoteLinkAddr = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x06")
 )
 
 var (
@@ -226,7 +226,7 @@ func TestDirectReply(t *testing.T) {
 	c := makeTestContext(t, 0, 0)
 	defer c.cleanup()
 
-	const senderMAC = "\x01\x02\x03\x04\x05\x06"
+	const senderMAC = "\x02\x02\x03\x04\x05\x06"
 	const senderIPv4 = "\x0a\x00\x00\x02"
 
 	v := make([]byte, header.ARPSize)
@@ -849,6 +849,111 @@ func TestDADARPRequestPacket(t *testing.T) {
 	}
 	if got := netip.AddrFrom4([4]byte(req.ProtocolAddressTarget())); got != remoteAddr {
 		t.Errorf("got req.ProtocolAddressTarget() = %s, want = %s", got, remoteAddr)
+	}
+}
+
+func TestRejectNonUnicastSenderLinkAddress(t *testing.T) {
+	invalidMACs := []struct {
+		name string
+		mac  tcpip.LinkAddress
+	}{
+		{name: "Broadcast", mac: header.EthernetBroadcastAddress},
+		{name: "Multicast", mac: tcpip.LinkAddress("\x01\x00\x5e\x00\x00\x01")},
+		{name: "Unspecified", mac: header.UnspecifiedEthernetAddress},
+	}
+
+	cases := []struct {
+		name          string
+		op            header.ARPOp
+		primeNeighbor bool
+	}{
+		{name: "ARPRequest", op: header.ARPRequest},
+		{name: "ARPReply", op: header.ARPReply, primeNeighbor: true},
+	}
+
+	for _, tc := range cases {
+		for _, macTest := range invalidMACs {
+			t.Run(tc.name+"_"+macTest.name, func(t *testing.T) {
+				clock := faketime.NewManualClock()
+				s := stack.New(stack.Options{
+					NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
+					Clock:            clock,
+				})
+				defer s.Destroy()
+
+				linkEP := channel.New(1, header.IPv4MinimumMTU, stackLinkAddr)
+				defer linkEP.Close()
+				linkEP.LinkEPCapabilities |= stack.CapabilityResolutionRequired
+				if err := s.CreateNIC(nicID, linkEP); err != nil {
+					t.Fatalf("s.CreateNIC(%d, _) = %s", nicID, err)
+				}
+				protocolAddr := tcpip.ProtocolAddress{
+					Protocol:          ipv4.ProtocolNumber,
+					AddressWithPrefix: tcpip.FullPrefix(stackAddr),
+				}
+				if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("s.AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
+				}
+
+				if tc.primeNeighbor {
+					if err := s.GetLinkAddress(nicID, remoteAddr, stackAddr, ipv4.ProtocolNumber, nil); err == nil {
+						t.Fatalf("expected ErrWouldBlock from GetLinkAddress")
+					} else if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+						t.Fatalf("got GetLinkAddress = %s, want ErrWouldBlock", err)
+					}
+					clock.RunImmediatelyScheduledJobs()
+					if req := linkEP.Read(); req != nil {
+						req.DecRef()
+					}
+				}
+
+				v := make([]byte, header.ARPSize)
+				h := header.ARP(v)
+				h.SetIPv4OverEthernet()
+				h.SetOp(tc.op)
+				copy(h.HardwareAddressSender(), macTest.mac)
+				copy(h.ProtocolAddressSender(), remoteAddr.AsSlice())
+				if tc.op == header.ARPReply {
+					copy(h.HardwareAddressTarget(), stackLinkAddr)
+				}
+				copy(h.ProtocolAddressTarget(), stackAddr.AsSlice())
+
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					Payload: buffer.MakeWithData(v),
+				})
+				if tc.op == header.ARPReply {
+					pkt.PktType = tcpip.PacketHost
+				}
+				linkEP.InjectInbound(arp.ProtocolNumber, pkt)
+				pkt.DecRef()
+
+				if got := s.Stats().ARP.MalformedPacketsReceived.Value(); got != 1 {
+					t.Errorf("got MalformedPacketsReceived = %d, want = 1", got)
+				}
+				if got := s.Stats().ARP.RequestsReceived.Value(); got != 0 {
+					t.Errorf("got RequestsReceived = %d, want = 0", got)
+				}
+				if got := s.Stats().ARP.RepliesReceived.Value(); got != 0 {
+					t.Errorf("got RepliesReceived = %d, want = 0", got)
+				}
+				if p := linkEP.Read(); p != nil {
+					p.DecRef()
+					t.Fatalf("unexpected ARP packet sent for non-unicast sender MAC")
+				}
+
+				neighbors, err := s.Neighbors(nicID, ipv4.ProtocolNumber)
+				if err != nil {
+					t.Fatalf("s.Neighbors(%d, %d): %s", nicID, ipv4.ProtocolNumber, err)
+				}
+				if tc.primeNeighbor {
+					if len(neighbors) != 1 || neighbors[0].Addr != remoteAddr || neighbors[0].State != stack.Incomplete || neighbors[0].LinkAddr != "" {
+						t.Fatalf("neighbor entry unexpectedly modified: %#v", neighbors)
+					}
+				} else if len(neighbors) != 0 {
+					t.Fatalf("got neighbors = %#v, want empty", neighbors)
+				}
+			})
+		}
 	}
 }
 
