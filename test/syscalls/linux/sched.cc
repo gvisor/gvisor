@@ -216,37 +216,41 @@ TEST(SchedAttrTest, BasicSetGet) {
 }
 
 TEST(SchedAttrTest, InheritedAcrossFork) {
-  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(schedulerCleanup());
+  // Run in a separate thread because increasing sched_nice cannot be reverted
+  // without CAP_SYS_NICE.
+  ScopedThread th([] {
+    struct sched_attr attr = {
+        .size = sizeof(attr),
+        .sched_policy = SCHED_BATCH,
+        .sched_nice = 5,
+    };
+    ASSERT_THAT(sched_setattr(0, &attr, 0), SyscallSucceeds());
 
-  struct sched_attr attr = {
-      .size = sizeof(attr),
-      .sched_policy = SCHED_BATCH,
-      .sched_nice = 5,
-  };
-  ASSERT_THAT(sched_setattr(0, &attr, 0), SyscallSucceeds());
+    EXPECT_THAT(InForkedProcess([] {
+                  struct sched_attr child_attr = {};
+                  TEST_CHECK_SUCCESS(
+                      sched_getattr(0, &child_attr, sizeof(child_attr), 0));
+                  TEST_CHECK(child_attr.sched_policy == SCHED_BATCH);
+                  TEST_CHECK(child_attr.sched_nice == 5);
 
-  EXPECT_THAT(InForkedProcess([&] {
-                struct sched_attr child_attr = {};
-                TEST_CHECK_SUCCESS(
-                    sched_getattr(0, &child_attr, sizeof(child_attr), 0));
-                TEST_CHECK(child_attr.sched_policy == SCHED_BATCH);
-                TEST_CHECK(child_attr.sched_nice == 5);
+                  struct sched_attr new_attr = {
+                      .size = sizeof(new_attr),
+                      .sched_policy = SCHED_IDLE,
+                  };
+                  TEST_CHECK_SUCCESS(sched_setattr(0, &new_attr, 0));
+                  TEST_CHECK_SUCCESS(
+                      sched_getattr(0, &child_attr, sizeof(child_attr), 0));
+                  TEST_CHECK(child_attr.sched_policy == SCHED_IDLE);
+                }),
+                IsPosixErrorOkAndHolds(0));
 
-                struct sched_attr new_attr = {
-                    .size = sizeof(new_attr),
-                    .sched_policy = SCHED_IDLE,
-                };
-                TEST_CHECK_SUCCESS(sched_setattr(0, &new_attr, 0));
-                TEST_CHECK_SUCCESS(
-                    sched_getattr(0, &child_attr, sizeof(child_attr), 0));
-                TEST_CHECK(child_attr.sched_policy == SCHED_IDLE);
-              }),
-              IsPosixErrorOkAndHolds(0));
-
-  struct sched_attr gotten = {};
-  EXPECT_THAT(sched_getattr(0, &gotten, sizeof(gotten), 0), SyscallSucceeds());
-  EXPECT_EQ(gotten.sched_policy, SCHED_BATCH);
-  EXPECT_EQ(gotten.sched_nice, 5);
+    struct sched_attr gotten = {};
+    EXPECT_THAT(sched_getattr(0, &gotten, sizeof(gotten), 0),
+                SyscallSucceeds());
+    EXPECT_EQ(gotten.sched_policy, SCHED_BATCH);
+    EXPECT_EQ(gotten.sched_nice, 5);
+  });
+  th.Join();
 }
 
 TEST(SchedAttrTest, ChildPID) {
