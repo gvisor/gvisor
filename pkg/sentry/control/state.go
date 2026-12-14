@@ -211,26 +211,32 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 
 // Save saves the running system with the given options. The first result
 // reports whether preparation must be resumed, even if saving fails.
-func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (resumeRequired bool, err error) {
+// withTPUPreparation excludes control API pause transitions during its argument.
+// It may be nil only when no TPU tasks exist.
+func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts, withTPUPreparation func(func() error) error) (resumeRequired bool, err error) {
+	return saveWithCudaPreparation(k, w, saveOpts, execOpts, withTPUPreparation, preSaveCuda)
+}
+
+func saveWithCudaPreparation(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts, withTPUPreparation func(func() error) error, prepareCuda func(*kernel.Kernel, *state.SaveOpts) (bool, error)) (resumeRequired bool, err error) {
 	// The configuration records a save hook that has completed. Each
 	// checkpoint resolves its own hook.
 	k.SaveRestoreExecConfig = nil
-	if err := preSave(k, execOpts); err != nil {
+	if err := preSave(k, execOpts, withTPUPreparation); err != nil {
 		return k.HasCheckpointState(tpuTasksStateKey), err
 	}
-	if safeToResume, err := preSaveCuda(k, saveOpts); err != nil {
+	if safeToResume, err := prepareCuda(k, saveOpts); err != nil {
 		return safeToResume && hasCheckpointPreparation(k), err
 	}
 	resumeRequired = saveOpts.Resume && hasCheckpointPreparation(k)
 	return resumeRequired, saveOpts.Save(k.SupervisorContext(), k, w)
 }
 
-func preSave(k *kernel.Kernel, execOpts *controlapi.SaveRestoreExecOpts) error {
+func preSave(k *kernel.Kernel, execOpts *controlapi.SaveRestoreExecOpts, withTPUPreparation func(func() error) error) error {
 	config, err := saveRestoreExecConfig(k, execOpts)
 	if err != nil {
 		return fmt.Errorf("failed to configure save/restore binary: %w", err)
 	}
-	if err := preSaveTPU(k); err != nil {
+	if err := preSaveTPU(k, withTPUPreparation); err != nil {
 		return err
 	}
 	if err := SaveRestoreExec(k, config, SaveRestoreExecSave); err != nil {

@@ -16,12 +16,18 @@ package boot
 
 import (
 	"errors"
+	"flag"
 	"math"
+	"runtime"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 )
 
@@ -126,5 +132,126 @@ func TestTSCOffsetFromSnapshot(t *testing.T) {
 				t.Errorf("tscOffsetFromSnapshot() = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTPUPreparationRejectsOCIPause(t *testing.T) {
+	l := &Loader{externalPauseCount: 1}
+	err := l.withTPUPreparation(func() error {
+		t.Fatal("preparation ran while OCI-paused")
+		return nil
+	})
+	if !errors.Is(err, linuxerr.EBUSY) {
+		t.Fatalf("preparation error = %v, want EBUSY", err)
+	}
+	// Admission must release pauseMu even on rejection.
+	l.pauseMu.Lock()
+	l.externalPauseCount = 0
+	l.pauseMu.Unlock()
+	if err := l.withTPUPreparation(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOCIPauseWaitsForTPUPreparation(t *testing.T) {
+	// Loader tests install a seccomp filter compatible with systrap.
+	platformFlag := flag.Lookup("platform")
+	previous := platformFlag.Value.String()
+	if err := platformFlag.Value.Set("systrap"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := platformFlag.Value.Set(previous); err != nil {
+			t.Error(err)
+		}
+	})
+	k, err := testutil.Boot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(k.Timekeeper().Destroy)
+	t.Cleanup(func() { k.GlobalInit().Release(k.SupervisorContext()) })
+	l := &Loader{k: k}
+	cm := &containerManager{l: l}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	releasePreparation := sync.OnceFunc(func() { close(release) })
+	prepareDone := make(chan struct{})
+	pauseDone := make(chan struct{})
+	prepareResult := make(chan error, 1)
+	pauseResult := make(chan error, 1)
+	go func() {
+		defer close(prepareDone)
+		prepareResult <- l.withTPUPreparation(func() error {
+			close(started)
+			<-release
+			if k.IsPaused() {
+				return errors.New("kernel paused during TPU exchange")
+			}
+			return nil
+		})
+	}()
+	<-started
+	go func() {
+		defer close(pauseDone)
+		pauseResult <- cm.Pause(nil, nil)
+	}()
+	t.Cleanup(func() {
+		releasePreparation()
+		<-prepareDone
+		<-pauseDone
+		if k.IsPaused() {
+			if err := cm.Resume(nil, nil); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	// Wait until Pause is blocked directly in its mutex acquisition. Starting
+	// the goroutine alone does not establish that it tried to take pauseMu.
+	buf := make([]byte, 64<<10)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		select {
+		case <-pauseDone:
+			t.Fatalf("Pause returned during TPU exchange: %v", <-pauseResult)
+		default:
+		}
+		n := runtime.Stack(buf, true)
+		if n == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			continue
+		}
+		blocked := false
+		for _, stack := range strings.Split(string(buf[:n]), "\n\n") {
+			if strings.Contains(stack, "(*containerManager).Pause(") &&
+				strings.Contains(stack, "gvisor.dev/gvisor/pkg/sync.(*Mutex).Lock(") &&
+				!strings.Contains(stack, "(*Kernel).Pause(") &&
+				!strings.Contains(stack, "(*TaskSet).IsExiting(") {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Pause did not block on pauseMu:\n%s", buf[:n])
+		}
+		runtime.Gosched()
+	}
+	if k.IsPaused() {
+		t.Fatal("kernel paused during TPU preparation")
+	}
+	releasePreparation()
+	<-prepareDone
+	if err := <-prepareResult; err != nil {
+		t.Fatalf("withTPUPreparation() = %v", err)
+	}
+	<-pauseDone
+	if err := <-pauseResult; err != nil {
+		t.Fatalf("Pause() = %v", err)
+	}
+	if !k.IsPaused() {
+		t.Error("kernel did not pause after preparation")
 	}
 }

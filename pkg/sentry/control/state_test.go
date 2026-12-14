@@ -15,6 +15,7 @@
 package control
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -22,6 +23,8 @@ import (
 
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
 	pkgstate "gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/state/statefile"
@@ -85,7 +88,7 @@ func TestSaveGraphEngineOverride(t *testing.T) {
 				t.Fatalf("ConvertToStateSaveOpts() failed: %v", err)
 			}
 			defer saveOpts.Close()
-			if _, err := Save(k, w, saveOpts, &opts.ExecOpts); err != nil {
+			if _, err := Save(k, w, saveOpts, &opts.ExecOpts, nil); err != nil {
 				t.Fatalf("Save() failed: %v", err)
 			}
 
@@ -112,5 +115,58 @@ func TestSaveGraphEngineOverride(t *testing.T) {
 				t.Errorf("saved header = %+v, want Object=true Graph=%v", hdr, tc.override)
 			}
 		})
+	}
+}
+
+func TestSaveCudaPreparationError(t *testing.T) {
+	cudaErr := errors.New("CUDA preparation failed")
+	for _, tc := range []struct {
+		name string
+		tpu  bool
+		hook bool
+	}{
+		{name: "none"},
+		{name: "TPU", tpu: true},
+		{name: "hook", hook: true},
+		{name: "TPU and hook", tpu: true, hook: true},
+	} {
+		for _, safe := range []bool{false, true} {
+			name := tc.name + "/unsafe"
+			if safe {
+				name = tc.name + "/safe"
+			}
+			t.Run(name, func(t *testing.T) {
+				k, err := testutil.Boot()
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(k.Timekeeper().Destroy)
+				t.Cleanup(func() { k.GlobalInit().Release(k.SupervisorContext()) })
+				prepareCuda := func(k *kernel.Kernel, _ *state.SaveOpts) (bool, error) {
+					// Model stages completed before CUDA preparation. The
+					// CUDA failure must preserve their cleanup obligation.
+					if tc.tpu {
+						k.AddStateToCheckpoint(tpuTasksStateKey, []*kernel.Task{{}})
+					}
+					if tc.hook {
+						k.SaveRestoreExecConfig = &kernel.SaveRestoreExecConfig{}
+					}
+					return safe, cudaErr
+				}
+				resume, err := saveWithCudaPreparation(k, nil, &state.SaveOpts{Resume: true}, &controlapi.SaveRestoreExecOpts{}, nil, prepareCuda)
+				if !errors.Is(err, cudaErr) {
+					t.Fatalf("saveWithCudaPreparation() error = %v, want %v", err, cudaErr)
+				}
+				if want := safe && (tc.tpu || tc.hook); resume != want {
+					t.Errorf("resume required = %t, want %t", resume, want)
+				}
+				if got := k.HasCheckpointState(tpuTasksStateKey); got != tc.tpu {
+					t.Errorf("TPU preparation recorded = %t, want %t", got, tc.tpu)
+				}
+				if got := k.SaveRestoreExecConfig != nil; got != tc.hook {
+					t.Errorf("hook preparation recorded = %t, want %t", got, tc.hook)
+				}
+			})
+		}
 	}
 }

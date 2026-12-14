@@ -1070,7 +1070,7 @@ func (l *Loader) saveWithOptsLocked(saveOpts *state.SaveOpts, execOpts *controla
 
 	defer l.stopIfKilled()
 	l.setCheckpointPhase(checkpointSaving)
-	resumeRequired, err := control.Save(l.k, l.watchdog, saveOpts, execOpts)
+	resumeRequired, err := control.Save(l.k, l.watchdog, saveOpts, execOpts, l.withTPUPreparation)
 	if resumeRequired {
 		l.setCheckpointPhase(checkpointAwaitingResume)
 	} else {
@@ -1082,6 +1082,16 @@ func (l *Loader) saveWithOptsLocked(saveOpts *state.SaveOpts, execOpts *controla
 		}
 	}
 	return err
+}
+
+// withTPUPreparation prevents OCI pause from freezing a TPU control exchange.
+func (l *Loader) withTPUPreparation(prepare func() error) error {
+	l.pauseMu.Lock()
+	defer l.pauseMu.Unlock()
+	if l.externalPauseCount != 0 {
+		return fmt.Errorf("cannot prepare TPU checkpoint while OCI-paused: %w", linuxerr.EBUSY)
+	}
+	return prepare()
 }
 
 // runPostResume undoes checkpoint preparation if phase still owns it.

@@ -101,6 +101,7 @@ go_test(
     ],
     embed = [":control"],
     deps = [
+        ":tpu_control_proto_go_proto",
         "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/errors/linuxerr",
@@ -108,10 +109,13 @@ go_test(
         "//pkg/log",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/control/controlapi",
+        "//pkg/sentry/fsimpl/pipefs",
         "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/ktime",
         "//pkg/sentry/pgalloc",
+        "//pkg/sentry/state",
         "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
         "//pkg/sentry/watchdog",
@@ -120,5 +124,6 @@ go_test(
         "//pkg/state/wire",
         "//pkg/urpc",
         "//pkg/usermem",
+        "@org_golang_google_protobuf//proto:go_default_library",
     ],
 )
