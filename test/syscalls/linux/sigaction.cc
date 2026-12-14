@@ -26,9 +26,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
@@ -122,7 +124,7 @@ void RecordFaultContext(int sig, siginfo_t* info, void* ctx) {
   faultCr2 = uc->uc_mcontext.gregs[REG_CR2];
   faultSigno = info->si_signo;
   faultCode = info->si_code;
-  faultAddr = info->si_addr;
+  faultAddr = info->si_code > 0 ? info->si_addr : nullptr;
   if (info->si_code == SI_QUEUE) {
     faultQueuedValue = info->si_value.sival_int;
   }
@@ -464,11 +466,11 @@ TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
 }
 
 TEST(SigactionTest, FaultContextSurvivesPtraceSignalReplacement) {
-  const auto rest = [] {
+  const auto rest = [](FaultAccess access) {
     constexpr int kReplacementValue = 0x1234;
     int child = fork();
     if (child == 0) {
-      // The parent traces this process and replaces the read fault's
+      // The parent traces this process and replaces the page fault's
       // SIGSEGV with SIGUSR1, replacing both signal and siginfo. The
       // handler must still see the fault.
       TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
@@ -482,12 +484,17 @@ TEST(SigactionTest, FaultContextSurvivesPtraceSignalReplacement) {
       TEST_PCHECK(hole != MAP_FAILED);
       TEST_PCHECK(munmap(hole, kPageSize) == 0);
       if (sigsetjmp(faultJmpbuf, 1) == 0) {
-        (void)*static_cast<volatile char*>(hole);
+        if (access == FaultAccess::kWrite) {
+          *static_cast<volatile char*>(hole) = 1;
+        } else {
+          (void)*static_cast<volatile char*>(hole);
+        }
         TEST_CHECK(false);
       }
       TEST_CHECK(faultSigno == SIGUSR1);
       TEST_CHECK(faultTrapno == kX86TrapPageFault);
-      TEST_CHECK(faultErr == kPFUser);
+      TEST_CHECK(faultErr ==
+                 (kPFUser | (access == FaultAccess::kWrite ? kPFWrite : 0)));
       TEST_CHECK(faultCode == SI_QUEUE);
       TEST_CHECK(faultQueuedValue == kReplacementValue);
       TEST_CHECK(faultCr2 == reinterpret_cast<greg_t>(hole));
@@ -509,7 +516,10 @@ TEST(SigactionTest, FaultContextSurvivesPtraceSignalReplacement) {
     TEST_PCHECK(waitpid(child, &status, 0) == child);
     TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   };
-  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+  for (FaultAccess access : {FaultAccess::kRead, FaultAccess::kWrite}) {
+    EXPECT_THAT(InForkedProcess([&] { rest(access); }),
+                IsPosixErrorOkAndHolds(0));
+  }
 }
 
 }  // namespace
@@ -586,6 +596,23 @@ const Aarch64Ctx* NextRecord(const Aarch64Ctx* rec) {
       reinterpret_cast<const uint8_t*>(rec) + rec->size);
 }
 
+// Optional records such as SVE can precede the zero header.
+Aarch64Ctx* FindEndRecord(ucontext_t* uc) {
+  auto& reserved = uc->uc_mcontext.__reserved;
+  for (size_t off = 0; off + sizeof(Aarch64Ctx) <= sizeof(reserved);) {
+    auto* rec = reinterpret_cast<Aarch64Ctx*>(reserved + off);
+    if (rec->magic == 0) {
+      return rec->size == 0 ? rec : nullptr;
+    }
+    if (rec->size < 16 || rec->size % 16 != 0 ||
+        rec->size > sizeof(reserved) - off) {
+      return nullptr;
+    }
+    off += rec->size;
+  }
+  return nullptr;
+}
+
 // V0, FPSR, and FPCR around a signal.
 struct alignas(16) FpRegs {
   uint64_t v0[2];
@@ -597,12 +624,14 @@ volatile bool saw_fpsimd = false;
 volatile uint64_t frame_v0[2] = {};
 volatile uint32_t frame_fpsr = 0;
 volatile uint32_t frame_fpcr = 0;
+volatile uint32_t handler_fpcr = 0;
 volatile bool have_terminator = false;
 volatile bool edit_frame_fp = false;
 volatile FpRegs edited_frame_fp = {};
 
 void CheckOrEditFpsimd(int sig, siginfo_t* info, void* ctx) {
-  const ucontext_t* uc = reinterpret_cast<const ucontext_t*>(ctx);
+  __asm__ volatile("mrs %x0, fpcr" : "=r"(handler_fpcr));
+  auto* uc = static_cast<ucontext_t*>(ctx);
   const Aarch64Ctx* first = ReservedBegin(uc);
   if (first + 1 > ReservedEnd(uc) || first->magic != kFpsimdMagic ||
       first->size != kFpsimdRecordSize) {
@@ -614,24 +643,7 @@ void CheckOrEditFpsimd(int sig, siginfo_t* info, void* ctx) {
   frame_fpsr = rec->fpsr;
   frame_fpcr = rec->fpcr;
   saw_fpsimd = true;
-  // An SVE-capable kernel inserts an SVE record after the fpsimd record
-  // even with no live SVE state, so the record after fpsimd is not always
-  // the terminator.
-  const Aarch64Ctx* cur = NextRecord(first);
-  const Aarch64Ctx* end = ReservedEnd(uc);
-  while (cur + 1 <= end) {
-    if (cur->magic == 0) {
-      have_terminator = true;
-      break;
-    }
-    if (cur->size < sizeof(Aarch64Ctx) || cur->size % 16 != 0 ||
-        cur->size >
-            static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(end) -
-                                  reinterpret_cast<const uint8_t*>(cur))) {
-      break;
-    }
-    cur = NextRecord(cur);
-  }
+  have_terminator = FindEndRecord(uc) != nullptr;
   if (edit_frame_fp) {
     FpsimdRecord* mut =
         reinterpret_cast<FpsimdRecord*>(const_cast<Aarch64Ctx*>(first));
@@ -735,6 +747,7 @@ TEST(SigactionTest, FpsimdRecordInFrame) {
     TEST_CHECK(frame_v0[1] == set.v0[1]);
     TEST_CHECK(frame_fpsr == set.fpsr);
     TEST_CHECK(frame_fpcr == set.fpcr);
+    TEST_CHECK(handler_fpcr == set.fpcr);
     TEST_CHECK(got.v0[0] == set.v0[0]);
     TEST_CHECK(got.v0[1] == set.v0[1]);
     TEST_CHECK(got.fpsr == set.fpsr);
@@ -759,7 +772,7 @@ TEST(SigactionTest, SigreturnUsesEditedFP) {
     set.fpcr = 0x03400000;
     edited_frame_fp.v0[0] = 0xdeadbeefcafebabeULL;
     edited_frame_fp.v0[1] = 0x0f1e2d3c4b5a6978ULL;
-    edited_frame_fp.fpsr = 0x2a;
+    edited_frame_fp.fpsr = 0x0a;
     edited_frame_fp.fpcr = 0x00800000;
     edit_frame_fp = true;
     saw_fpsimd = false;
@@ -769,9 +782,7 @@ TEST(SigactionTest, SigreturnUsesEditedFP) {
     TEST_CHECK(saw_fpsimd);
     TEST_CHECK(got.v0[0] == edited_frame_fp.v0[0]);
     TEST_CHECK(got.v0[1] == edited_frame_fp.v0[1]);
-    // FPSR bit 5 is reserved and reads back as zero, so the 0x2a written to the
-    // frame restores as 0x0a.
-    TEST_CHECK(got.fpsr == (edited_frame_fp.fpsr & ~0x20u));
+    TEST_CHECK(got.fpsr == edited_frame_fp.fpsr);
     TEST_CHECK(got.fpcr == edited_frame_fp.fpcr);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
@@ -793,7 +804,9 @@ void RecordFault(int sig, siginfo_t* info, void* ctx) {
   const ucontext_t* uc = reinterpret_cast<const ucontext_t*>(ctx);
   fault_signo = sig;
   fault_code = info->si_code;
-  fault_addr = reinterpret_cast<uint64_t>(info->si_addr);
+  if (info->si_code > 0) {
+    fault_addr = reinterpret_cast<uint64_t>(info->si_addr);
+  }
   fault_frame_addr = uc->uc_mcontext.fault_address;
   if (info->si_code == SI_QUEUE) {
     fault_queued_value = info->si_value.sival_int;
@@ -850,16 +863,83 @@ void ResetFaultObservation() {
   fault_esr = 0;
 }
 
-void CheckFaultEsr(uint64_t ec, bool wnr, bool check_dfsc_type,
-                   uint64_t dfsc_type) {
+void CheckFaultEsr(uint64_t ec, bool wnr) {
   TEST_CHECK(fault_saw_fpsimd);
   TEST_CHECK(fault_saw_esr);
   TEST_CHECK(((fault_esr >> kEsrECShift) & 0x3f) == ec);
   TEST_CHECK(((fault_esr >> 25) & 1) == 1);
   TEST_CHECK(((fault_esr >> 6) & 1) == (wnr ? 1 : 0));
-  if (check_dfsc_type) {
-    TEST_CHECK((fault_esr & kEsrDFSCTypeMask) == dfsc_type);
+}
+
+void CheckFaultEsrWithDfsc(uint64_t ec, bool wnr, uint64_t dfsc_type) {
+  CheckFaultEsr(ec, wnr);
+  TEST_CHECK((fault_esr & kEsrDFSCTypeMask) == dfsc_type);
+}
+
+void CheckPtraceFaultEsr(std::initializer_list<int> siginfo_signals,
+                         int resume_signal, int expected_code) {
+  const pid_t child = fork();
+  if (child == 0) {
+    struct sigaction sa = {};
+    sa.sa_sigaction = RecordFault;
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGSEGV, &sa, nullptr) == 0);
+    TEST_PCHECK(sigaction(SIGBUS, &sa, nullptr) == 0);
+    void* page =
+        mmap(nullptr, kPageSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(page != MAP_FAILED);
+    TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+    ResetFaultObservation();
+    TriggerFault(page, FaultAccess::kWrite);
+    TEST_CHECK(fault_signo == resume_signal);
+    TEST_CHECK(fault_code == expected_code);
+    if (expected_code != SI_USER) {
+      TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(page));
+    }
+    TEST_CHECK(fault_frame_addr == reinterpret_cast<uint64_t>(page));
+    CheckFaultEsrWithDfsc(kEsrECDataAbort, true, kEsrDFSCTranslation);
+    _exit(0);
   }
+  ASSERT_THAT(child, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  ASSERT_TRUE(WIFSTOPPED(status)) << status;
+  Cleanup cleanup([child] {
+    EXPECT_THAT(kill(child, SIGKILL), SyscallSucceeds());
+    EXPECT_THAT(waitpid(child, nullptr, 0), SyscallSucceedsWithValue(child));
+  });
+  ASSERT_EQ(WSTOPSIG(status), SIGSEGV);
+  siginfo_t original = {};
+  ASSERT_THAT(ptrace(PTRACE_GETSIGINFO, child, 0, &original),
+              SyscallSucceeds());
+  ASSERT_EQ(original.si_signo, SIGSEGV);
+  for (int signo : siginfo_signals) {
+    siginfo_t edited = original;
+    edited.si_signo = signo;
+    if (signo == SIGBUS) {
+      edited.si_code = BUS_ADRERR;
+    }
+    ASSERT_THAT(ptrace(PTRACE_SETSIGINFO, child, 0, &edited),
+                SyscallSucceeds());
+  }
+  ASSERT_THAT(ptrace(PTRACE_CONT, child, 0, resume_signal), SyscallSucceeds());
+  ASSERT_THAT(waitpid(child, &status, 0), SyscallSucceedsWithValue(child));
+  ASSERT_FALSE(WIFSTOPPED(status)) << status;
+  cleanup.Release();
+  ASSERT_TRUE(WIFEXITED(status)) << status;
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST(SigactionTest, PtraceRestoringSiginfoPreservesFaultEsr) {
+  CheckPtraceFaultEsr({SIGBUS, SIGSEGV}, SIGSEGV, SEGV_ACCERR);
+}
+
+TEST(SigactionTest, PtraceFaultEsrWithOriginalSignalAndEditedSiginfo) {
+  CheckPtraceFaultEsr({SIGBUS}, SIGSEGV, SI_USER);
+}
+
+TEST(SigactionTest, PtraceFaultEsrWithReplacementSignalAndEditedSiginfo) {
+  CheckPtraceFaultEsr({SIGBUS}, SIGBUS, BUS_ADRERR);
 }
 
 TEST(SigactionTest, FaultEsrRecord) {
@@ -882,7 +962,7 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(read_only));
     TEST_CHECK(fault_frame_addr == fault_addr);
-    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCPermission);
+    CheckFaultEsrWithDfsc(kEsrECDataAbort, true, kEsrDFSCPermission);
     TEST_PCHECK(munmap(read_only, kPageSize) == 0);
 
     // A write to a PROT_NONE page is a translation fault: PROT_NONE clears
@@ -898,7 +978,7 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(prot_none));
     TEST_CHECK(fault_frame_addr == fault_addr);
-    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+    CheckFaultEsrWithDfsc(kEsrECDataAbort, true, kEsrDFSCTranslation);
     TEST_PCHECK(munmap(prot_none, kPageSize) == 0);
 
     // A read from a PROT_NONE page clears WnR and is a translation fault.
@@ -913,7 +993,7 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(prot_none));
     TEST_CHECK(fault_frame_addr == fault_addr);
-    CheckFaultEsr(kEsrECDataAbort, false, true, kEsrDFSCTranslation);
+    CheckFaultEsrWithDfsc(kEsrECDataAbort, false, kEsrDFSCTranslation);
     TEST_PCHECK(munmap(prot_none, kPageSize) == 0);
 
     // A read with no mapping is a translation fault.
@@ -928,7 +1008,7 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_code == SEGV_MAPERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(unmapped));
     TEST_CHECK(fault_frame_addr == fault_addr);
-    CheckFaultEsr(kEsrECDataAbort, false, true, kEsrDFSCTranslation);
+    CheckFaultEsrWithDfsc(kEsrECDataAbort, false, kEsrDFSCTranslation);
     TEST_PCHECK(munmap(two_pages, kPageSize) == 0);
 
     // An instruction fetch is an instruction abort without WnR.
@@ -943,7 +1023,7 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(exec_page));
     TEST_CHECK(fault_frame_addr == fault_addr);
-    CheckFaultEsr(kEsrECInstructionAbort, false, false, 0);
+    CheckFaultEsr(kEsrECInstructionAbort, false);
     TEST_PCHECK(munmap(exec_page, kPageSize) == 0);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
@@ -967,7 +1047,7 @@ TEST(SigactionTest, Arm64SignalFrameOmitsFaultAddressTag) {
                    FaultAccess::kRead);
       TEST_CHECK(fault_signo == SIGSEGV);
       TEST_CHECK(fault_frame_addr == addr);
-      CheckFaultEsr(kEsrECDataAbort, false, true, kEsrDFSCTranslation);
+      CheckFaultEsrWithDfsc(kEsrECDataAbort, false, kEsrDFSCTranslation);
 
       ResetFaultObservation();
       if (sigsetjmp(fault_jmp, 1) == 0) {
@@ -997,7 +1077,7 @@ TEST(SigactionTest, ProtectionPreservesWarmPagesButNotColdNeighbors) {
     TEST_CHECK(fault_signo == SIGSEGV && fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(ro));
     TEST_CHECK(fault_frame_addr == reinterpret_cast<uint64_t>(ro));
-    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+    CheckFaultEsrWithDfsc(kEsrECDataAbort, true, kEsrDFSCTranslation);
     TEST_PCHECK(munmap(ro, kPageSize) == 0);
 
     void* mapping = mmap(nullptr, 5 * kPageSize, PROT_NONE,
@@ -1014,14 +1094,14 @@ TEST(SigactionTest, ProtectionPreservesWarmPagesButNotColdNeighbors) {
     TEST_CHECK(fault_signo == SIGSEGV && fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(pages + kPageSize));
     TEST_CHECK(fault_frame_addr == fault_addr);
-    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+    CheckFaultEsrWithDfsc(kEsrECDataAbort, true, kEsrDFSCTranslation);
 
     ResetFaultObservation();
     TriggerFault(pages, FaultAccess::kWrite);
     TEST_CHECK(fault_signo == SIGSEGV && fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(pages));
     TEST_CHECK(fault_frame_addr == fault_addr);
-    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCPermission);
+    CheckFaultEsrWithDfsc(kEsrECDataAbort, true, kEsrDFSCPermission);
     TEST_PCHECK(munmap(mapping, 5 * kPageSize) == 0);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
@@ -1062,7 +1142,7 @@ TEST(SigactionTest, ProtectionKeepsColdPagesOfUnalignedFileMappingAbsent) {
     TEST_CHECK(fault_signo == SIGSEGV && fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(cold));
     TEST_CHECK(fault_frame_addr == fault_addr);
-    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+    CheckFaultEsrWithDfsc(kEsrECDataAbort, true, kEsrDFSCTranslation);
     TEST_PCHECK(munmap(reserve, 2 * kHugePageSize) == 0);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
@@ -1131,7 +1211,7 @@ TEST(SigactionTest, ForkPreservesOnlyInstalledPrivateTranslations) {
         TEST_CHECK(fault_code == SEGV_ACCERR);
         TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(addr));
         TEST_CHECK(fault_frame_addr == fault_addr);
-        CheckFaultEsr(kEsrECDataAbort, true, false, 0);
+        CheckFaultEsr(kEsrECDataAbort, true);
         const uint64_t dfsc = fault_esr & kEsrDFSCTypeMask;
         if (i == 1) {
           TEST_CHECK(dfsc == kEsrDFSCTranslation);
@@ -1174,7 +1254,7 @@ TEST(SigactionTest, Arm64FaultLatchAcrossSynchronousExceptions) {
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(page));
     TEST_CHECK(fault_frame_addr == reinterpret_cast<uint64_t>(page));
-    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+    CheckFaultEsrWithDfsc(kEsrECDataAbort, true, kEsrDFSCTranslation);
     const uint64_t saved_fault_esr = fault_esr;
 
     // BRK preserves the latched fault address and ESR.
@@ -1247,7 +1327,7 @@ TEST(SigactionTest, FaultEsrSurvivesPtraceSignalAndSiginfoReplacement) {
       TEST_CHECK(fault_signo == SIGUSR1 && fault_code == SI_QUEUE);
       TEST_CHECK(fault_queued_value == kReplacementValue);
       TEST_CHECK(fault_frame_addr == reinterpret_cast<uint64_t>(page));
-      CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+      CheckFaultEsrWithDfsc(kEsrECDataAbort, true, kEsrDFSCTranslation);
       _exit(0);
     }
     TEST_PCHECK(child > 0);
@@ -1273,27 +1353,13 @@ TEST(SigactionTest, FaultEsrSurvivesPtraceSignalAndSiginfoReplacement) {
 
 namespace {
 
-// Rewrites the end record that terminates the reserved records in the
-// frame to a header with a nonzero size. An SVE-capable kernel may insert
-// an SVE record between the fpsimd record and the end. The kernel rejects
-// that frame on sigreturn.
+// The zero-magic end record must have size zero on sigreturn.
 void CorruptTrailerEndRecord(int, siginfo_t*, void* ctx) {
-  auto* uc = reinterpret_cast<ucontext_t*>(ctx);
-  const Aarch64Ctx* cur = ReservedBegin(uc);
-  const Aarch64Ctx* end = ReservedEnd(uc);
-  while (cur + 1 <= end) {
-    if (cur->magic == 0) {
-      const_cast<Aarch64Ctx*>(cur)->size = 16;
-      return;
-    }
-    if (cur->size < sizeof(Aarch64Ctx) ||
-        cur->size >
-            static_cast<uint32_t>(reinterpret_cast<const uint8_t*>(end) -
-                                  reinterpret_cast<const uint8_t*>(cur))) {
-      break;
-    }
-    cur = NextRecord(cur);
+  Aarch64Ctx* end = FindEndRecord(static_cast<ucontext_t*>(ctx));
+  if (end == nullptr) {
+    _exit(1);
   }
+  end->size = 16;
 }
 
 // Exits 0 when the kernel forces SIGSEGV after a rejected sigreturn.

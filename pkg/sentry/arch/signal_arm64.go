@@ -262,12 +262,6 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 	c.Regs.Regs[2] = uint64(ucAddr)
 	c.Regs.Regs[29] = uint64(frameEnd)
 	c.Regs.Regs[30] = act.Restorer
-
-	// The frame itself carries the interrupted floating point state for
-	// sigreturn, so nothing is retained when a handler exits without
-	// sigreturn.
-	// Signal handler gets a clean floating point state.
-	c.fpState = fpu.NewState()
 	return nil
 }
 
@@ -413,10 +407,11 @@ func (c *Context64) SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSe
 		return linux.SignalStack{}, maskErr
 	}
 
-	if err := readFPSIMDRecords(st, frame, &uc.MContext.Fpsimd64); err != nil {
+	fpsimd := &uc.MContext.Fpsimd64
+	if err := readFPSIMDRecords(st, frame, fpsimd); err != nil {
 		return linux.SignalStack{}, err
 	}
-	fpStateFromSignalFrame(c.fpState, &uc.MContext.Fpsimd64)
+	fpStateFromSignalFrame(c.fpState, fpsimd)
 
 	st.Bottom = stackAddr
 	if _, err := uc.Stack.CopyIn(st, StackBottomMagic); err != nil {

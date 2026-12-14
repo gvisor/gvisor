@@ -128,18 +128,6 @@ var (
 	CPUIDInstruction = []byte{}
 )
 
-// layoutTaskSize returns the largest supported address space layout that fits
-// in taskSize. Sizes below the smallest supported layout pass through
-// unchanged, preserving the existing unsupported-size handling below.
-func layoutTaskSize(taskSize uintptr) uintptr {
-	for _, size := range []uintptr{1 << 52, 1 << 48, 1 << 39} {
-		if taskSize >= size {
-			return size
-		}
-	}
-	return taskSize
-}
-
 // ConfigureAddressSpace sets the active address space layout parameters
 // based on the host virtual address space size (taskSize).
 //
@@ -149,7 +137,7 @@ func layoutTaskSize(taskSize uintptr) uintptr {
 //   - systrap: ConfigureAddressSpace(uintptr(linux.TaskSize))
 //   - KVM:     ConfigureAddressSpace(1 << 48)
 func ConfigureAddressSpace(taskSize uintptr) {
-	switch layoutTaskSize(taskSize) {
+	switch taskSize {
 	case 1 << 39:
 		maxAddr64 = maxAddr64VA39
 		maxMmapRand64 = maxMmapRand64VA39

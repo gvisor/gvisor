@@ -301,9 +301,6 @@ func (app *runApp) execute(t *Task) taskRunState {
 		sig := linux.Signal(info.Signo)
 		at := fault.Access
 
-		// A fault is recorded on the task when it is delivered as a signal, so
-		// the signal frame reports the current fault state as on Linux.
-
 		// Was it a fault that we should handle internally? If so, this wasn't
 		// an application-generated signal and we should continue execution
 		// normally.
@@ -385,8 +382,10 @@ func (app *runApp) execute(t *Task) taskRunState {
 			// legitimate and force it (work around the signal being ignored or
 			// blocked) like Linux does. Conveniently, this is even the correct
 			// behavior for SIGTRAP from single-stepping.
-			if record := fault.SignalFrameRecord(); record.Valid {
-				t.Arch().SetFaultInfo(record)
+			if captured := fault.SignalFrameRecord(); captured.Valid {
+				t.Arch().SetFaultInfo(captured)
+			} else if at.Any() && fault.LatchPolicy == platform.FaultLatchRecord && !t.k.Platform.ReportsExactFaultAccess() {
+				t.Arch().SetFaultInfo(arch.HardwareFault{})
 			}
 			t.forceSignal(linux.Signal(sig), false /* unconditional */)
 			t.SendSignal(info)

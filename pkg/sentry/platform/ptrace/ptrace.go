@@ -196,6 +196,13 @@ func (*PTrace) SupportsAddressSpaceIO() bool {
 	return false
 }
 
+// ReportsExactFaultAccess implements platform.Platform.ReportsExactFaultAccess.
+// A patched SIGSYS implies an instruction fetch without a hardware record.
+// For actual faults, nativeFault reads the original host signal frame.
+func (*PTrace) ReportsExactFaultAccess() bool {
+	return false
+}
+
 // MapUnit implements platform.Platform.MapUnit.
 func (*PTrace) MapUnit() uint64 {
 	// The host kernel manages page tables and arbitrary-sized mappings

@@ -1393,14 +1393,12 @@ func (*runInterruptAfterSignalDeliveryStop) execute(t *Task) taskRunState {
 	// Can't defer unlock: deliverSignal must be called without holding TaskSet
 	// mutex.
 	sig := linux.Signal(t.ptraceCode)
-	defer func() {
-		t.ptraceSiginfo = nil
-	}()
+	info := t.ptraceSiginfo
+	t.ptraceSiginfo = nil
 	if !sig.IsValid() {
 		t.tg.pidns.owner.mu.Unlock()
 		return (*runInterrupt)(nil)
 	}
-	info := t.ptraceSiginfo
 	if sig != linux.Signal(info.Signo) {
 		info.Signo = int32(sig)
 		info.Errno = 0
