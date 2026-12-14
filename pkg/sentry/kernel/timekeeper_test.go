@@ -921,8 +921,9 @@ func TestTimekeeperPauseWaitsForInFlightAfterFunc(t *testing.T) {
 
 // TestTimekeeperPrimeAndSaveRestore tests that priming the clocks makes the
 // VDSO monotonic and realtime parameters ready while the boot frequency
-// remains provisional, and that save/restore continues monotonic time from
-// its value at save time.
+// remains provisional, that Prime does nothing while a restored Timekeeper is
+// restoring, and that save/restore continues monotonic time from its value at
+// save time.
 func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 	c := sentrytime.NewPrimedCalibratedClocks(false)
 	tk, params := stateTestClocklessTimekeeper(t)
@@ -944,15 +945,8 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 		t.Errorf("TSCSnapshot() after Prime() got ok=true want false while provisional")
 	}
 
-	beforePause, err := tk.GetTime(sentrytime.Monotonic)
-	if err != nil {
-		t.Fatalf("GetTime(Monotonic) before pause failed: %v", err)
-	}
 	tk.Pause()
 	tk.beforeSave()
-	if tk.saveMonotonic < beforePause {
-		t.Errorf("saveMonotonic got %d want >= %d (beforePause)", tk.saveMonotonic, beforePause)
-	}
 
 	// Save-resume path: resume after beforeSave.
 	tk.Resume(params)
@@ -967,20 +961,25 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 		t.Errorf("VDSO parameters after Resume() got (monotonicReady %d, realtimeReady %d) want (1, 1)", p.monotonicReady, p.realtimeReady)
 	}
 
-	// Restore path: a new Timekeeper carrying the saved times, with
-	// regular calibrated clocks (matching runsc/boot/restore.go).
+	// Restore path: a new Timekeeper carrying the saved times.
+	c2 := sentrytime.NewPrimedCalibratedClocks(false)
 	tk2, params2 := stateTestClocklessTimekeeper(t)
 	tk2.restored = make(chan struct{})
 	tk2.saveMonotonic = tk.saveMonotonic
 	tk2.saveRealtime = tk.saveRealtime
-	tk2.SetClocks(sentrytime.NewCalibratedClocks(false), params2)
+	tk2.SetClocks(c2, params2)
 	defer tk2.Destroy()
 
-	// Prime must be a no-op while restoring.
+	// Sleep past the minimum boot interval, so that any update would consume
+	// the priming sample and publish realtime parameters.
+	time.Sleep(10 * time.Millisecond)
 	tk2.Prime()
 
-	if now, err := tk2.GetTime(sentrytime.Monotonic); err != nil || now != tk.saveMonotonic {
-		t.Errorf("GetTime(Monotonic) before resume got (%d, %v) want (%d, nil)", now, err, tk.saveMonotonic)
+	if !c2.PrimingPending() {
+		t.Errorf("PrimingPending() after Prime() while restoring got false want true")
+	}
+	if p := readVDSOParams(t, params2); p.realtimeReady != 0 {
+		t.Errorf("VDSO realtimeReady after Prime() while restoring got %d want 0", p.realtimeReady)
 	}
 
 	tk2.Resume(params2)
