@@ -2939,11 +2939,11 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
   ASSERT_NO_ERRNO(SetAddrPort(wildcard_addr.family(), &wildcard, port));
   FileDescriptor second_fd =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(wildcard_addr.family(), param.type, 0));
-  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR,
-                         &kSockOptOn, sizeof(kSockOptOn)),
+  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
               SyscallSucceeds());
-  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEPORT,
-                         &kSockOptOn, sizeof(kSockOptOn)),
+  ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
               SyscallSucceeds());
   ASSERT_THAT(
       bind(second_fd.get(), AsSockAddr(&wildcard), wildcard_addr.addr_len),
@@ -3045,14 +3045,13 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
   // A third socket with only SO_REUSEPORT can bind and listen on the same
   // tuple as the surviving listener only if the closed listener's demuxer
   // registration and port reservation were both released.
-  FileDescriptor third_fd = ASSERT_NO_ERRNO_AND_VALUE(
-      Socket(listener_addr.family(), param.type, 0));
-  ASSERT_THAT(setsockopt(third_fd.get(), SOL_SOCKET, SO_REUSEPORT,
-                         &kSockOptOn, sizeof(kSockOptOn)),
+  FileDescriptor third_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(listener_addr.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(third_fd.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
               SyscallSucceeds());
-  EXPECT_THAT(
-      bind(third_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
-      SyscallSucceeds());
+  EXPECT_THAT(bind(third_fd.get(), AsSockAddr(&addr), listener_addr.addr_len),
+              SyscallSucceeds());
   EXPECT_THAT(listen(third_fd.get(), 1), SyscallSucceeds());
 }
 
@@ -3108,9 +3107,9 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
   ASSERT_THAT(setsockopt(wildcard_fd.get(), SOL_SOCKET, SO_REUSEADDR,
                          &kSockOptOn, sizeof(kSockOptOn)),
               SyscallSucceeds());
-  ASSERT_THAT(bind(wildcard_fd.get(), AsSockAddr(&wildcard),
-                   wildcard_addr.addr_len),
-              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(wildcard_fd.get(), AsSockAddr(&wildcard), wildcard_addr.addr_len),
+      SyscallSucceeds());
   socklen_t addr_len = wildcard_addr.addr_len;
   ASSERT_THAT(getsockname(wildcard_fd.get(), AsSockAddr(&wildcard), &addr_len),
               SyscallSucceeds());
@@ -3125,9 +3124,9 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
   ASSERT_THAT(setsockopt(specific_fd.get(), SOL_SOCKET, SO_REUSEADDR,
                          &kSockOptOn, sizeof(kSockOptOn)),
               SyscallSucceeds());
-  ASSERT_THAT(bind(specific_fd.get(), AsSockAddr(&specific),
-                   specific_addr.addr_len),
-              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(specific_fd.get(), AsSockAddr(&specific), specific_addr.addr_len),
+      SyscallSucceeds());
   ASSERT_THAT(listen(specific_fd.get(), 1), SyscallSucceeds());
 
   // The wildcard address overlaps the listening specific address, so this
@@ -3164,9 +3163,9 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
     TestAddress first_addr = loopback_first ? V4Loopback() : V4Any();
     // An explicit port is required because Linux and gVisor clear the
     // port of a UDP socket bound to an ephemeral port on disconnect.
-    const uint16_t reserved_port = static_cast<uint16_t>(
-        ASSERT_NO_ERRNO_AND_VALUE(PortAvailable(0, AddressFamily::kIpv4,
-                                                SocketType::kUdp, true)));
+    const uint16_t reserved_port =
+        static_cast<uint16_t>(ASSERT_NO_ERRNO_AND_VALUE(
+            PortAvailable(0, AddressFamily::kIpv4, SocketType::kUdp, true)));
     first_addr = first_addr.WithPort(reserved_port);
     TestAddress second_addr = loopback_first ? V4Any() : V4Loopback();
 
@@ -3188,21 +3187,20 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
     // can be bound to the same port with SO_REUSEADDR.
     sockaddr_storage second = second_addr.addr;
     ASSERT_NO_ERRNO(SetAddrPort(second_addr.family(), &second, port));
-    FileDescriptor second_fd = ASSERT_NO_ERRNO_AND_VALUE(
-        Socket(second_addr.family(), param.type, 0));
+    FileDescriptor second_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(second_addr.family(), param.type, 0));
     ASSERT_THAT(setsockopt(second_fd.get(), SOL_SOCKET, SO_REUSEADDR,
                            &kSockOptOn, sizeof(kSockOptOn)),
                 SyscallSucceeds());
-    ASSERT_THAT(bind(second_fd.get(), AsSockAddr(&second),
-                     second_addr.addr_len),
-                SyscallSucceeds());
+    ASSERT_THAT(
+        bind(second_fd.get(), AsSockAddr(&second), second_addr.addr_len),
+        SyscallSucceeds());
 
     // Without SO_REUSEADDR the second address+port is still taken, proving
     // the binds above really do overlap.
     FileDescriptor third_fd =
         ASSERT_NO_ERRNO_AND_VALUE(Socket(second_addr.family(), param.type, 0));
-    EXPECT_THAT(bind(third_fd.get(), AsSockAddr(&second),
-                     second_addr.addr_len),
+    EXPECT_THAT(bind(third_fd.get(), AsSockAddr(&second), second_addr.addr_len),
                 SyscallFailsWithErrno(EADDRINUSE));
 
     // Connect the first socket, clear SO_REUSEADDR, then disconnect it.
@@ -3217,9 +3215,9 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
                 SyscallSucceeds());
     sockaddr_storage unspec = {};
     unspec.ss_family = AF_UNSPEC;
-    ASSERT_THAT(connect(first_fd.get(), AsSockAddr(&unspec),
-                        sizeof(sockaddr_storage)),
-                SyscallSucceeds());
+    ASSERT_THAT(
+        connect(first_fd.get(), AsSockAddr(&unspec), sizeof(sockaddr_storage)),
+        SyscallSucceeds());
 
     // Disconnecting leaves the socket bound to the same port.
     sockaddr_storage bound = {};
