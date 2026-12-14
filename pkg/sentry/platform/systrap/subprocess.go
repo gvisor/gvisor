@@ -193,11 +193,12 @@ type subprocess struct {
 	// counter instead of using len(sysmsgThreads) because we need to synchronize
 	// how many threads get created _before_ the creation happens.
 	numSysmsgThreads int
-	// strandedSysmsgStacks retains stacks that may still be mapped in an ordinary
-	// stub. Each record also owns a slot from sysmsgStackPool.
+	// numSysmsgStacksOutOfUse counts the sysmsg stacks that stay out of use
+	// because they may still be mapped in the stub. Each one takes a stack ID
+	// from sysmsgStackPool.
 	//
 	// +checklocks:kickSysmsgMu
-	strandedSysmsgStacks []*sysmsgThread
+	numSysmsgStacksOutOfUse int
 
 	// contextQueue is a queue of all contexts that are ready to switch back to
 	// user mode.
@@ -1259,7 +1260,7 @@ func (s *subprocess) kickSysmsgThread() bool {
 	}
 	numTimesStubKicked.Increment()
 	atomic.AddUint32(&s.contextQueue.numThreadsToWakeup, 1)
-	if s.numSysmsgThreads+len(s.strandedSysmsgStacks) < maxSysmsgThreads && s.numSysmsgThreads < int(nrThreads) {
+	if s.numSysmsgThreads+s.numSysmsgStacksOutOfUse < maxSysmsgThreads && s.numSysmsgThreads < int(nrThreads) {
 		s.numSysmsgThreads++
 		s.kickSysmsgMu.Unlock()
 		if err := s.createSysmsgThread(); err != nil {
@@ -1561,7 +1562,7 @@ func (s *subprocess) rollbackSysmsgThread(worker *sysmsgThread, stackMayBeMapped
 	if stackMayBeMapped {
 		p.Warningf("keeping sysmsg stack %v and stack ID %d out of use", worker.stackRange, p.sysmsgStackID)
 		s.kickSysmsgMu.Lock()
-		s.strandedSysmsgStacks = append(s.strandedSysmsgStacks, worker)
+		s.numSysmsgStacksOutOfUse++
 		s.kickSysmsgMu.Unlock()
 		return
 	}

@@ -417,10 +417,10 @@ func TestCreateSysmsgThreadKeepsMappedStack(t *testing.T) {
 				t.Fatalf("createSysmsgThread got error %v, want %v", err, unix.ENOMEM)
 			}
 			s.kickSysmsgMu.Lock()
-			outOfUse := len(s.strandedSysmsgStacks)
+			outOfUse := s.numSysmsgStacksOutOfUse
 			s.kickSysmsgMu.Unlock()
 			if outOfUse != 1 {
-				t.Errorf("strandedSysmsgStacks: got %d, want 1", outOfUse)
+				t.Errorf("numSysmsgStacksOutOfUse: got %d, want 1", outOfUse)
 			}
 			if id, ok := s.sysmsgStackPool.Get(); ok && id == stackID {
 				t.Errorf("stack ID %d returned to the pool", id)
@@ -465,7 +465,7 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 			atomic.StoreUint32(&s.contextQueue.numActiveThreads, 1<<15)
 			s.kickSysmsgMu.Lock()
 			s.numSysmsgThreads = threadsInUse
-			s.strandedSysmsgStacks = make([]*sysmsgThread, tc.outOfUse)
+			s.numSysmsgStacksOutOfUse = tc.outOfUse
 			s.kickSysmsgMu.Unlock()
 
 			if !s.kickSysmsgThread() {
@@ -474,8 +474,8 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 
 			s.kickSysmsgMu.Lock()
 			defer s.kickSysmsgMu.Unlock()
-			if len(s.strandedSysmsgStacks) != tc.wantOutOfUse {
-				t.Errorf("strandedSysmsgStacks: got %d, want %d", len(s.strandedSysmsgStacks), tc.wantOutOfUse)
+			if s.numSysmsgStacksOutOfUse != tc.wantOutOfUse {
+				t.Errorf("numSysmsgStacksOutOfUse: got %d, want %d", s.numSysmsgStacksOutOfUse, tc.wantOutOfUse)
 			}
 		})
 	}
