@@ -6687,3 +6687,233 @@ func TestCompatAddrtypeLimitIfaceOut(t *testing.T) {
 		})
 	}
 }
+
+// addChainOrFail adds a base or regular chain to tab, failing t on error.
+func addChainOrFail(t *testing.T, nf *NFTables, tab *Table, name string, info *BaseChainInfo) *Chain {
+	t.Helper()
+	c, err := nf.AddChainToTable(tab, name, info, "" /* comment */, false /* flag */, 0 /* id */, nil /* udata */, linux.NF_ACCEPT)
+	if err != nil {
+		t.Fatalf("AddChainToTable(%q): %v", name, err)
+	}
+	return c
+}
+
+// addRule builds a rule from ops and registers it on c.
+func addRule(t *testing.T, c *Chain, ops ...operation) *syserr.AnnotatedError {
+	t.Helper()
+	r := &Rule{}
+	for _, op := range ops {
+		if err := r.addOperation(op); err != nil {
+			t.Fatalf("addOperation: %v", err)
+		}
+	}
+	return c.RegisterRule(r, -1 /* index */)
+}
+
+// addRuleOrFail builds and registers a rule on c, failing t on error.
+func addRuleOrFail(t *testing.T, c *Chain, ops ...operation) {
+	t.Helper()
+	if err := addRule(t, c, ops...); err != nil {
+		t.Fatalf("RegisterRule(%q): %v", c.name, err)
+	}
+}
+
+// jumpToOrFail creates an immediate jump operation targeting target.
+func jumpToOrFail(t *testing.T, target *Chain) operation {
+	t.Helper()
+	return mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil /* data */, Verdict{Code: VC(linux.NFT_JUMP), Chain: target})
+}
+
+// TestCanCommitTablesAcrossJumps verifies CanCommitTables across jumps and maps.
+func TestCanCommitTablesAcrossJumps(t *testing.T) {
+	baseInfo := func(bcType BaseChainType, hook stack.NFHook) *BaseChainInfo {
+		return &BaseChainInfo{BcType: bcType, Hook: hook, Priority: NewIntPriority(0)}
+	}
+	newMasq := func() operation {
+		return &masqOp{sregProtoMinIdx: -1, sregProtoMaxIdx: -1}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		setup   func(t *testing.T, nf *NFTables, tab *Table)
+		wantErr *syserr.Error
+	}{
+		{
+			name: "shared helper valid for nat but invalid for filter",
+			setup: func(t *testing.T, nf *NFTables, tab *Table) {
+				helper := addChainOrFail(t, nf, tab, "helper", nil /* info */)
+				addRuleOrFail(t, helper, newMasq())
+				natPost := addChainOrFail(t, nf, tab, "nat_post", baseInfo(BaseChainTypeNat, stack.NFPostrouting))
+				filterPost := addChainOrFail(t, nf, tab, "filter_post", baseInfo(BaseChainTypeFilter, stack.NFPostrouting))
+				addRuleOrFail(t, natPost, jumpToOrFail(t, helper))
+				addRuleOrFail(t, filterPost, jumpToOrFail(t, helper))
+			},
+			wantErr: syserr.ErrNotSupported,
+		},
+		{
+			name: "unreachable helper with masq allowed",
+			setup: func(t *testing.T, nf *NFTables, tab *Table) {
+				helper := addChainOrFail(t, nf, tab, "helper", nil /* info */)
+				addRuleOrFail(t, helper, newMasq())
+				addChainOrFail(t, nf, tab, "filter_post", baseInfo(BaseChainTypeFilter, stack.NFPostrouting))
+			},
+		},
+		{
+			name: "verdict map catchall reaching masq from filter rejected",
+			setup: func(t *testing.T, nf *NFTables, tab *Table) {
+				helper := addChainOrFail(t, nf, tab, "helper", nil /* info */)
+				addRuleOrFail(t, helper, newMasq())
+				vmap := &nftSet{
+					name:     "vm",
+					flags:    linux.NFT_SET_MAP,
+					dataType: linux.NFT_DATA_VERDICT,
+					catchAllElem: &nftSetElem{
+						data: dataOrVerdict{isVerdict: true, verdict: Verdict{Code: VC(linux.NFT_JUMP), Chain: helper}},
+					},
+				}
+				base := addChainOrFail(t, nf, tab, "filter_post", baseInfo(BaseChainTypeFilter, stack.NFPostrouting))
+				addRuleOrFail(t, base, &lookupOp{set: vmap, fillData: true, dregIdx: -1})
+			},
+			wantErr: syserr.ErrNotSupported,
+		},
+		{
+			name: "verdict map cycle rejected with EMLINK",
+			setup: func(t *testing.T, nf *NFTables, tab *Table) {
+				helper := addChainOrFail(t, nf, tab, "helper", nil /* info */)
+				vmap := &nftSet{
+					name:     "vm",
+					flags:    linux.NFT_SET_MAP,
+					dataType: linux.NFT_DATA_VERDICT,
+					elements: []nftSetElem{{
+						data: dataOrVerdict{isVerdict: true, verdict: Verdict{Code: VC(linux.NFT_JUMP), Chain: helper}},
+					}},
+				}
+				addRuleOrFail(t, helper, &lookupOp{set: vmap, fillData: true, dregIdx: -1})
+				base := addChainOrFail(t, nf, tab, "filter_in", baseInfo(BaseChainTypeFilter, stack.NFInput))
+				addRuleOrFail(t, base, jumpToOrFail(t, helper))
+			},
+			wantErr: syserr.ErrTooManyLinks,
+		},
+		{
+			name: "depth exceeding jump limit rejected with EMLINK",
+			setup: func(t *testing.T, nf *NFTables, tab *Table) {
+				chains := make([]*Chain, nestedJumpLimit+1)
+				chains[0] = addChainOrFail(t, nf, tab, "base", baseInfo(BaseChainTypeFilter, stack.NFInput))
+				for i := 1; i <= nestedJumpLimit; i++ {
+					chains[i] = addChainOrFail(t, nf, tab, fmt.Sprintf("c%d", i), nil /* info */)
+				}
+				for i := 0; i < nestedJumpLimit; i++ {
+					addRuleOrFail(t, chains[i], jumpToOrFail(t, chains[i+1]))
+				}
+			},
+			wantErr: syserr.ErrTooManyLinks,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nf := newNFTablesStd()
+			tab, err := nf.AddTable(stack.IP, "t", false /* dormant */)
+			if err != nil {
+				t.Fatalf("AddTable: %v", err)
+			}
+			tc.setup(t, nf, tab)
+			got := nf.CanCommitTables()
+			if tc.wantErr == nil {
+				if got != nil {
+					t.Fatalf("CanCommitTables() = %v, want nil", got)
+				}
+				return
+			}
+			if got == nil || got.GetError() != tc.wantErr {
+				t.Fatalf("CanCommitTables() = %v, want %v", got, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestCanCommitTablesDirtyFlag checks per table dirty tracking and reset.
+func TestCanCommitTablesDirtyFlag(t *testing.T) {
+	nf := newNFTablesStd()
+	tab, err := nf.AddTable(stack.IP, "t", false /* dormant */)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+	info := &BaseChainInfo{BcType: BaseChainTypeFilter, Hook: stack.NFPostrouting, Priority: NewIntPriority(0)}
+	base := addChainOrFail(t, nf, tab, "base", info)
+	helper := addChainOrFail(t, nf, tab, "helper", nil /* info */)
+
+	// Plain verdict, set lookup, and data map lookup keep the table clean.
+	addRuleOrFail(t, base, mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil /* data */, Verdict{Code: VC(linux.NF_ACCEPT)}))
+	addRuleOrFail(t, base, &lookupOp{set: &nftSet{name: "s"}})
+	addRuleOrFail(t, base, &lookupOp{set: &nftSet{name: "dm", flags: linux.NFT_SET_MAP}, fillData: true})
+	if tab.dirty {
+		t.Fatalf("dirty = true after plain base chain rules, want false")
+	}
+
+	// Adding a valid jump marks the table dirty; CanCommitTables clears it.
+	addRuleOrFail(t, base, jumpToOrFail(t, helper))
+	if !tab.dirty {
+		t.Fatalf("dirty = false after base chain jump, want true")
+	}
+	if err := nf.CanCommitTables(); err != nil {
+		t.Fatalf("CanCommitTables() = %v, want nil", err)
+	}
+	if tab.dirty {
+		t.Fatalf("dirty = true after successful CanCommitTables, want false")
+	}
+
+	// Adding an invalid op to helper keeps the table dirty after failure.
+	addRuleOrFail(t, helper, &masqOp{sregProtoMinIdx: -1, sregProtoMaxIdx: -1})
+	if !tab.dirty {
+		t.Fatalf("dirty = false after regular chain rule, want true")
+	}
+	if got := nf.CanCommitTables(); got == nil || got.GetError() != syserr.ErrNotSupported {
+		t.Fatalf("CanCommitTables() = %v, want ErrNotSupported", got)
+	}
+	if !tab.dirty {
+		t.Fatalf("dirty = false after failed CanCommitTables, want true")
+	}
+}
+
+// TestCheckLoopsBottomUpDiamond checks memoized depth and loop validation.
+func TestCheckLoopsBottomUpDiamond(t *testing.T) {
+	nf := newNFTablesStd()
+	tab, err := nf.AddTable(stack.IP, "t", false /* dormant */)
+	if err != nil {
+		t.Fatalf("AddTable: %v", err)
+	}
+
+	// Build a 16 chain diamond bottom up with 6 parallel jumps per hop.
+	chains := make([]*Chain, nestedJumpLimit)
+	chains[0] = addChainOrFail(t, nf, tab, "base", &BaseChainInfo{
+		BcType:   BaseChainTypeFilter,
+		Hook:     stack.NFInput,
+		Priority: NewIntPriority(0),
+	})
+	for i := 1; i < nestedJumpLimit; i++ {
+		chains[i] = addChainOrFail(t, nf, tab, fmt.Sprintf("c%d", i), nil /* info */)
+	}
+	for i := nestedJumpLimit - 2; i >= 0; i-- {
+		for range 6 {
+			addRuleOrFail(t, chains[i], jumpToOrFail(t, chains[i+1]))
+		}
+	}
+	if err := nf.CanCommitTables(); err != nil {
+		t.Fatalf("CanCommitTables() on depth limit diamond = %v, want nil", err)
+	}
+
+	// Revisit c2 at depth 3 after caching it at depth 1; c15 hits depth 16.
+	entry := addChainOrFail(t, nf, tab, "entry", nil /* info */)
+	addRuleOrFail(t, entry, jumpToOrFail(t, chains[2]))
+	addRuleOrFail(t, entry, jumpToOrFail(t, chains[0]))
+	root := addChainOrFail(t, nf, tab, "root", nil /* info */)
+	if got := addRule(t, root, jumpToOrFail(t, entry)); got == nil || got.GetError() != syserr.ErrTooManyLinks {
+		t.Fatalf("addRule(root -> entry) = %v, want ErrTooManyLinks", got)
+	}
+}
+
+// TestValidateDataRegisterNegative verifies negative register indices fail.
+func TestValidateDataRegisterNegative(t *testing.T) {
+	if got := validateDataRegister(-1 /* regStartIdx */, 16 /* dataSizeBytes */); got == nil || got.GetError() != syserr.ErrRange {
+		t.Fatalf("validateDataRegister(-1, 16) = %v, want ErrRange", got)
+	}
+}
