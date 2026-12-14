@@ -908,6 +908,9 @@ func New(args Args) (*Loader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating network: %w", err)
 	}
+	if err := setPingGroupRange(args.Spec, netns, rootUserNs); err != nil {
+		return nil, err
+	}
 	args.StartupTimer.Reached("network stack created")
 
 	if args.TotalMem > 0 {
@@ -2545,6 +2548,27 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 		panic(fmt.Sprintf("invalid network configuration: %v", conf.Network))
 	}
 
+}
+
+// setPingGroupRange applies the spec's net.ipv4.ping_group_range to the root
+// netstack, as runc writes it in the container's network namespace. Network
+// namespaces that the application creates keep the Linux default.
+func setPingGroupRange(spec *specs.Spec, netns *inet.Namespace, userns *auth.UserNamespace) error {
+	if spec.Linux == nil {
+		return nil
+	}
+	val, ok := spec.Linux.Sysctl["net.ipv4.ping_group_range"]
+	if !ok {
+		return nil
+	}
+	s, ok := netns.Stack().(*netstack.Stack)
+	if !ok {
+		return nil
+	}
+	if err := s.SetPingGroupRange(userns, val); err != nil {
+		return fmt.Errorf("setting net.ipv4.ping_group_range=%s: %w", val, err)
+	}
+	return nil
 }
 
 func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack, error) {

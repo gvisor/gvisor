@@ -21,6 +21,8 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strconv"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -80,9 +82,32 @@ func (s *Stack) PingGroupRange() (auth.KGID, auth.KGID) {
 	return auth.KGID(r >> 32), auth.KGID(r)
 }
 
-// SetPingGroupRange publishes both validated group bounds atomically.
-func (s *Stack) SetPingGroupRange(low, high auth.KGID) {
+// SetPingGroupRange parses value as two GIDs in userns, the format of
+// /proc/sys/net/ipv4/ping_group_range, and publishes the range atomically.
+// A range that is reversed in either GID space disables ping sockets.
+func (s *Stack) SetPingGroupRange(userns *auth.UserNamespace, value string) error {
+	fields := strings.Fields(value)
+	var bounds [2]auth.GID
+	if len(fields) != len(bounds) {
+		return linuxerr.EINVAL
+	}
+	for i, field := range fields {
+		gid, err := strconv.ParseUint(field, 10, 32)
+		if err != nil {
+			return linuxerr.EINVAL
+		}
+		bounds[i] = auth.GID(gid)
+	}
+	low, high := userns.MapToKGID(bounds[0]), userns.MapToKGID(bounds[1])
+	if !low.Ok() || !high.Ok() {
+		return linuxerr.EINVAL
+	}
+	// Disjoint GID mappings can reverse the order of the bounds.
+	if bounds[1] < bounds[0] || high < low {
+		low, high = 1, 0
+	}
 	s.pingGroupRange.Store(uint64(low)<<32 | uint64(high))
+	return nil
 }
 
 func (s *Stack) canPing(creds *auth.Credentials) bool {

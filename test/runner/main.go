@@ -1016,15 +1016,18 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 	// Mark the root as writeable, as some tests attempt to
 	// write to the rootfs, and expect EACCES, not EROFS.
 	spec.Root.Readonly = false
+	// Allow ping sockets for every group, as Docker does for containers
+	// that do not use the host network.
+	spec.Linux = &specs.Linux{
+		Sysctl: map[string]string{"net.ipv4.ping_group_range": "0 2147483647"},
+	}
 	if *limitPorts {
 		// Join the namespace prepared by setup_container instead of creating
 		// another empty namespace when the sandbox starts.
-		spec.Linux = &specs.Linux{
-			Namespaces: []specs.LinuxNamespace{{
-				Type: specs.NetworkNamespace,
-				Path: "/proc/self/ns/net",
-			}},
-		}
+		spec.Linux.Namespaces = []specs.LinuxNamespace{{
+			Type: specs.NetworkNamespace,
+			Path: "/proc/self/ns/net",
+		}}
 	}
 
 	// Test spec comes with pre-defined mounts that we don't want. Reset it.

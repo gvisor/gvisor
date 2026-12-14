@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"fmt"
 	"math"
-	"strconv"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -885,28 +884,9 @@ func (d *pingGroupRangeData) Write(ctx context.Context, _ *vfs.FileDescription, 
 	if _, err := src.CopyIn(ctx, buf); err != nil {
 		return 0, err
 	}
-	fields := bytes.Fields(buf)
-	var bounds [2]auth.GID
-	if len(fields) != len(bounds) {
-		return 0, linuxerr.EINVAL
+	if err := d.stack.SetPingGroupRange(creds.UserNamespace, string(buf)); err != nil {
+		return 0, err
 	}
-	for i, field := range fields {
-		gid, err := strconv.ParseUint(string(field), 10, 32)
-		if err != nil {
-			return 0, linuxerr.EINVAL
-		}
-		bounds[i] = auth.GID(gid)
-	}
-	ns := creds.UserNamespace
-	low, high := ns.MapToKGID(bounds[0]), ns.MapToKGID(bounds[1])
-	if !low.Ok() || !high.Ok() {
-		return 0, linuxerr.EINVAL
-	}
-	// Disjoint GID mappings can reverse the order of the bounds.
-	if bounds[1] < bounds[0] || high < low {
-		low, high = 1, 0
-	}
-	d.stack.SetPingGroupRange(low, high)
 	return src.NumBytes(), nil
 }
 
