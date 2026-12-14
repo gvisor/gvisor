@@ -2258,9 +2258,8 @@ TEST_P(UnixSocketPairCmsgTest, PacketPeerCloseWithUnreadDataConnReset) {
   struct msghdr msg = {};
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
-  EXPECT_THAT(
-      RetryEINTR(recvmsg)(sockets->first_fd(), &msg, MSG_DONTWAIT),
-      SyscallFailsWithErrno(ECONNRESET));
+  EXPECT_THAT(RetryEINTR(recvmsg)(sockets->first_fd(), &msg, MSG_DONTWAIT),
+              SyscallFailsWithErrno(ECONNRESET));
 }
 
 }  // namespace
