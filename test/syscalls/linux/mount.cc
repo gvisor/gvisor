@@ -1858,10 +1858,8 @@ TEST(MountTest, UmountPropagatedFollowerCoveredByMountBusy) {
   leader_mount.Release();
 }
 
-// Tests that eagerly unmounting a mount succeeds and leaves its propagated
-// follower alone when the follower has a submount of its own, even while the
-// follower is held open. The propagated umount skips such a follower, so its
-// references must not make the umount fail with EBUSY.
+// An open file on a propagated follower blocks eager unmount until a
+// non-covering submount makes the follower ineligible for unmount.
 TEST(MountTest, UmountPropagatedFollowerWithSubmount) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
@@ -1871,10 +1869,11 @@ TEST(MountTest, UmountPropagatedFollowerWithSubmount) {
   ASSERT_THAT(mkdir(leader.c_str(), 0777), SyscallSucceeds());
   ASSERT_THAT(mkdir(follower.c_str(), 0777), SyscallSucceeds());
 
-  ASSERT_THAT(mount("", leader.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
+  auto const leader_mount =
+      ASSERT_NO_ERRNO_AND_VALUE(Mount("", leader, kTmpfs, 0, "", MNT_DETACH));
   ASSERT_THAT(mount("", leader.c_str(), "", MS_SHARED, 0), SyscallSucceeds());
-  ASSERT_THAT(mount(leader.c_str(), follower.c_str(), "", MS_BIND, 0),
-              SyscallSucceeds());
+  auto const follower_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(leader, follower, "", MS_BIND, "", MNT_DETACH));
   ASSERT_THAT(mount("", follower.c_str(), "", MS_SLAVE, 0), SyscallSucceeds());
 
   const std::string sub1 = JoinPath(leader, "sub");
@@ -1886,15 +1885,15 @@ TEST(MountTest, UmountPropagatedFollowerWithSubmount) {
   ASSERT_FALSE(optionals[sub1].empty());
   ASSERT_FALSE(optionals[sub2].empty());
 
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(JoinPath(sub2, "held").c_str(), O_CREAT | O_RDWR, 0777));
+  ASSERT_THAT(umount2(sub1.c_str(), 0), SyscallFailsWithErrno(EBUSY));
+
   // Give the propagated follower mount a submount of its own. It does not
   // propagate back to the leader, since the follower is a slave.
   const std::string nested = JoinPath(sub2, "nested");
   ASSERT_THAT(mkdir(nested.c_str(), 0777), SyscallSucceeds());
   ASSERT_THAT(mount("", nested.c_str(), kTmpfs, 0, ""), SyscallSucceeds());
-
-  // Hold a reference on the follower mount.
-  auto fd = ASSERT_NO_ERRNO_AND_VALUE(
-      Open(JoinPath(sub2, "held").c_str(), O_CREAT | O_RDWR, 0777));
 
   ASSERT_THAT(umount2(sub1.c_str(), 0), SyscallSucceeds());
 
@@ -1906,8 +1905,6 @@ TEST(MountTest, UmountPropagatedFollowerWithSubmount) {
   fd.reset();
   ASSERT_THAT(umount2(nested.c_str(), MNT_DETACH), SyscallSucceeds());
   ASSERT_THAT(umount2(sub2.c_str(), MNT_DETACH), SyscallSucceeds());
-  ASSERT_THAT(umount2(follower.c_str(), MNT_DETACH), SyscallSucceeds());
-  ASSERT_THAT(umount2(leader.c_str(), MNT_DETACH), SyscallSucceeds());
 }
 
 // Tests that eagerly unmounting a propagated overlay mount succeeds and
