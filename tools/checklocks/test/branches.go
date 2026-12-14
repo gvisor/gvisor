@@ -70,3 +70,21 @@ func testUnboundedLocks(tc []*oneGuardStruct) {
 		l.mu.Unlock() // +checklocksforce
 	}
 }
+
+func testRepeatedBooleanLoad(tc *oneGuardStruct, flag *bool) {
+	locked := *flag
+	// Meet again with the same lock state before testing the load again.
+	if locked {
+		tc.unguardedField = 1
+	}
+	if locked {
+		tc.mu.Lock()
+	}
+	setBoolean(flag)
+	if locked {
+		tc.guardedField = 1
+		tc.mu.Unlock()
+	} else if *flag {
+		tc.guardedField = 2 // +checklocksfail=invalid field access
+	}
+}

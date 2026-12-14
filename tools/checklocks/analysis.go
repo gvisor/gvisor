@@ -1004,26 +1004,28 @@ func (pc *passContext) checkBasicBlock(fn *ssa.Function, block *ssa.BasicBlock, 
 		}
 	}
 
-	// A captured Boolean may make an inline closure's branch impossible,
-	// such as an idempotent unlock called explicitly and again by defer.
-	successors := block.Succs
-	if branch, ok := block.Instrs[len(block.Instrs)-1].(*ssa.If); ok {
-		if value, known := ls.booleanValue(branch.Cond); known {
-			if value {
-				successors = successors[:1]
+	// Remember which value an evaluated Boolean load had on this path.
+	// A later load, including another iteration of the same instruction,
+	// takes its own snapshot.
+	branch, _ := block.Instrs[len(block.Instrs)-1].(*ssa.If)
+	for i, succ := range block.Succs {
+		next := ls
+		if branch != nil {
+			value := i == 0
+			if actual, known := ls.booleanValue(branch.Cond); known {
+				if value != actual {
+					continue
+				}
 			} else {
-				successors = successors[1:]
+				next = ls.withBooleanLoad(branch.Cond, value)
 			}
 		}
-	}
-	// Analyze all possible successors.
-	for _, succ := range successors {
 		// Collect possible return values, and make sure that the lock
 		// state aligns with any return value that we may have found
 		// above. Note that checkBasicBlock will recursively analyze
 		// the lock state to ensure that Releases and Acquires are
 		// respected.
-		if pls := pc.checkBasicBlock(fn, succ, lff, ls, seen, rg, implicitPos, inline); pls != nil {
+		if pls := pc.checkBasicBlock(fn, succ, lff, next, seen, rg, implicitPos, inline); pls != nil {
 			if rls != nil && !rls.hasSameLocks(pls) {
 				if _, ok := pc.forced[pc.positionKey(fn.Pos())]; !ok && !lff.Ignore {
 					pc.maybeFail(fn.Pos(), "incompatible return states (first: %s, second: %s)", rls.String(), pls.String())
