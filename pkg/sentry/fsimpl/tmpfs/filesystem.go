@@ -279,7 +279,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 		if err := vfs.MayLink(rp.Credentials(), linux.FileMode(i.mode.Load()), i.accessACL.Load(), auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load())); err != nil {
 			return err
 		}
-		return rp.CheckLandlockLink(ctx, &parentDir.dentry.vfsd, i.landlockFileType(), d.parent.Load() == &parentDir.dentry)
+		return rp.CheckLandlockLink(ctx, &parentDir.dentry.vfsd, &d.vfsd, i.landlockFileType())
 	}, func(parentDir *directory, name string) error {
 		d := vd.Dentry().Impl().(*dentry)
 		i := d.inode
@@ -674,7 +674,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		replacedVFSD = &replaced.vfsd
 		replacedType = replaced.inode.landlockFileType()
 	}
-	if err := rp.CheckLandlockRename(ctx, &oldParentDir.dentry.vfsd, &newParentDir.dentry.vfsd, renamed.inode.landlockFileType(), replacedType, opts.Flags); err != nil {
+	if err := rp.CheckLandlockRename(ctx, &oldParentDir.dentry.vfsd, &newParentDir.dentry.vfsd, &renamed.vfsd, replacedVFSD, renamed.inode.landlockFileType(), replacedType, opts.Flags); err != nil {
 		return err
 	}
 	// Renaming a file over itself or over another hard link to the same file
