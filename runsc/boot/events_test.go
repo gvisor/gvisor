@@ -486,7 +486,9 @@ func TestV1ExecCgroupProvenance(t *testing.T) {
 			if tc.controlCID {
 				initialCID = "cgroup.procs"
 			}
-			l, cleanup, err := createLoaderWithID(initialCID, conf, spec)
+			l, cleanup, err := createLoaderWithArgs(conf, spec, func(args *Args) {
+				args.ID = initialCID
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1501,11 +1503,9 @@ func TestAsyncResumeRetainsCPUBoundary(t *testing.T) {
 			if err := l.saveWithOpts(opts, &controlapi.SaveRestoreExecOpts{Argv: "/bin/sh " + hook, Timeout: 10 * time.Second}); err != nil {
 				t.Fatal(err)
 			}
-			resumeDone := make(chan struct{})
-			go func() {
-				l.resumeWG.Wait()
-				close(resumeDone)
-			}()
+			l.mu.Lock()
+			resumeDone := l.resumeOp.done
+			l.mu.Unlock()
 			defer func() {
 				_ = os.WriteFile(releaseHook, nil, 0644)
 				select {
@@ -1556,11 +1556,6 @@ func TestAsyncResumeRetainsCPUBoundary(t *testing.T) {
 				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("WaitResume did not observe the released helper")
-			}
-			select {
-			case <-resumeDone:
-			case <-time.After(5 * time.Second):
-				t.Fatal("completed resume retained lifecycle guards")
 			}
 			if !l.checkpointMu.TryLock() {
 				t.Error("checkpoint boundary remained locked after resume")

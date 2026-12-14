@@ -15,6 +15,7 @@ go_library(
         "controller.go",
         "debug.go",
         "events.go",
+        "fdparking.go",
         "fscheckpoint.go",
         "lifecyclecpus.go",
         "limits.go",
@@ -59,7 +60,6 @@ go_library(
         "//pkg/log",
         "//pkg/memutil",
         "//pkg/metric",
-        "//pkg/pinring",
         "//pkg/rand",
         "//pkg/rdma",
         "//pkg/refs",
@@ -178,6 +178,7 @@ go_test(
     srcs = [
         "compat_test.go",
         "events_test.go",
+        "fdparking_test.go",
         "fscheckpoint_test.go",
         "lifecyclecpus_test.go",
         "loader_test.go",
