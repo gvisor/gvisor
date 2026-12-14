@@ -201,6 +201,11 @@ func (fs *anonFilesystem) SetStatAt(ctx context.Context, rp *ResolvingPath, opts
 	if !rp.Done() || rp.MustBeDir() {
 		return linuxerr.ENOTDIR
 	}
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
+		// Anonymous files are not regular files, so they cannot be
+		// truncated.
+		return linuxerr.EINVAL
+	}
 	// Linux actually permits anon_inode_inode's metadata to be set, which is
 	// visible to all users of anon_inode_inode. We just silently ignore
 	// metadata changes.

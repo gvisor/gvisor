@@ -1554,22 +1554,6 @@ func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs
 		return linuxerr.EPERM
 	}
 	mode := linux.FileMode(d.inode.mode.Load())
-	if err := vfs.CheckSetStat(ctx, creds, opts, mode, nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load())); err != nil {
-		return err
-	}
-	if opts.NeedWritePerm {
-		// truncate(2), unlike ftruncate(2), acquires write access to the file
-		// and so fails with ETXTBSY if it is being executed. See
-		// fs/open.c:do_sys_truncate().
-		if err := d.inode.writeCount.CheckWrite(); err != nil {
-			return err
-		}
-	}
-	if err := mnt.CheckBeginWrite(); err != nil {
-		return err
-	}
-	defer mnt.EndWrite()
-
 	if stat.Mask&linux.STATX_SIZE != 0 {
 		// Reject attempts to truncate files other than regular files, since
 		// filesystem implementations may return the wrong errno.
@@ -1580,6 +1564,25 @@ func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs
 			return linuxerr.EISDIR
 		default:
 			return linuxerr.EINVAL
+		}
+	}
+	if err := vfs.CheckSetStatPermissions(creds, opts, mode, nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load())); err != nil {
+		return err
+	}
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
+	if opts.NeedWritePerm {
+		// truncate(2), unlike ftruncate(2), acquires write access to the file
+		// and so fails with ETXTBSY if it is being executed.
+		if err := d.inode.writeCount.CheckWrite(); err != nil {
+			return err
+		}
+	}
+	if stat.Mask&linux.STATX_SIZE != 0 {
+		if err := vfs.CheckSetStatSizeLimit(ctx, opts); err != nil {
+			return err
 		}
 	}
 

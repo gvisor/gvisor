@@ -1347,6 +1347,9 @@ func Ftruncate(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	}
 	defer file.DecRef(t)
 
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return 0, nil, linuxerr.EBADF
+	}
 	if !file.IsWritable() {
 		return 0, nil, linuxerr.EINVAL
 	}
