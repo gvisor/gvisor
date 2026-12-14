@@ -527,6 +527,68 @@ func TestMRemapFixedGrowthChecksAddressSpaceBeforeUnmap(t *testing.T) {
 	}
 }
 
+func TestMRemapWrappedShrink(t *testing.T) {
+	ctx := contexttest.Context(t)
+	defer pgalloc.MemoryFileFromContext(ctx).Destroy()
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	dst := mapRemapTestPages(ctx, t, mm, 0, 1)
+	src := mapRemapTestPages(ctx, t, mm, 2, 1)
+	mm.policy.MaxMapCount.Store(6)
+	opts := MRemapOpts{Move: MRemapMustMove, NewAddr: dst}
+	oldSize := ^uint64(0) - pageSize + 1
+	_, err := mm.MRemap(ctx, src+pageSizeAddr, oldSize, pageSize, opts)
+	wantError(t, linuxerr.EFAULT, "wrapped shrink from unmapped source", err)
+	if _, err := mm.FindVMARange(dst); err != nil {
+		t.Fatalf("destination removed before source lookup: %v", err)
+	}
+
+	_, err = mm.MRemap(ctx, src, oldSize, pageSize, opts)
+	wantError(t, linuxerr.EINVAL, "wrapped shrink from mapped source", err)
+	_, err = mm.FindVMARange(dst)
+	wantError(t, linuxerr.EFAULT, "destination after invalid tail", err)
+	if _, err := mm.FindVMARange(src); err != nil {
+		t.Errorf("source removed on invalid tail: %v", err)
+	}
+}
+
+func TestMRemapShrinkWithSealedTail(t *testing.T) {
+	ctx := contexttest.Context(t)
+	defer pgalloc.MemoryFileFromContext(ctx).Destroy()
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	dst := mapRemapTestPages(ctx, t, mm, 0, 1)
+	src := mapRemapTestPages(ctx, t, mm, 2, 1)
+	sealed, err := mm.MMap(ctx, memmap.MMapOpts{
+		Addr:    src + pageSizeAddr,
+		Length:  pageSize,
+		Fixed:   true,
+		Private: true,
+		Sealed:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mm.policy.MaxMapCount.Store(7)
+	opts := MRemapOpts{Move: MRemapMustMove, NewAddr: dst}
+	_, err = mm.MRemap(ctx, src, 2*pageSize, pageSize, opts)
+	wantError(t, linuxerr.EPERM, "shrink over a sentry mapping", err)
+	if _, err := mm.FindVMARange(dst); err != nil {
+		t.Fatalf("destination removed despite sentry seal: %v", err)
+	}
+
+	oldSize := uint64(mm.layout.MaxAddr-src) + pageSize
+	_, err = mm.MRemap(ctx, src, oldSize, pageSize, opts)
+	wantError(t, linuxerr.EINVAL, "invalid tail spanning a sentry mapping", err)
+	_, err = mm.FindVMARange(dst)
+	wantError(t, linuxerr.EFAULT, "destination after invalid tail", err)
+	for _, addr := range []hostarch.Addr{src, sealed} {
+		if _, err := mm.FindVMARange(addr); err != nil {
+			t.Errorf("source mapping at %#x after invalid tail: %v", addr, err)
+		}
+	}
+}
+
 func TestMRemapShrinkRejectsTailAboveMaxAddr(t *testing.T) {
 	ctx := contexttest.Context(t)
 	defer pgalloc.MemoryFileFromContext(ctx).Destroy()
@@ -607,6 +669,43 @@ func TestMRemapFixedMovesSeparateVMAs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMRemapFixedRechecksLimitAfterEachDestinationSplit(t *testing.T) {
+	ctx := contexttest.Context(t)
+	defer pgalloc.MemoryFileFromContext(ctx).Destroy()
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	for i := range 3 {
+		addr := mapRemapTestPages(ctx, t, mm, uint64(2*i), 1)
+		if _, err := mm.CopyOut(ctx, addr, []byte{byte(i + 1)}, usermem.IOOpts{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	src := mm.layout.MinAddr
+	base := mapRemapTestPages(ctx, t, mm, 7, 7)
+	if err := mm.MProtect(base, 7*pageSize, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	dst := base + pageSizeAddr
+	mm.policy.MaxMapCount.Store(8)
+	_, err := mm.MRemap(ctx, src, 5*pageSize, 5*pageSize, MRemapOpts{Move: MRemapMustMove, NewAddr: dst})
+	wantError(t, linuxerr.ENOMEM, "third destination split", err)
+
+	for i := range 3 {
+		offset := hostarch.Addr(2*i) * pageSizeAddr
+		mapped, unmapped := dst+offset, src+offset
+		if i == 2 {
+			mapped, unmapped = unmapped, mapped
+		}
+		if _, err := mm.FindVMARange(unmapped); !linuxerr.Equals(linuxerr.EFAULT, err) {
+			t.Errorf("mapping at %#x: got %v, want EFAULT", unmapped, err)
+		}
+		var buf [1]byte
+		if _, err := mm.CopyIn(ctx, mapped, buf[:], usermem.IOOpts{}); err != nil || buf[0] != byte(i+1) {
+			t.Errorf("read at %#x: got (%d, %v), want (%d, nil)", mapped, buf[0], err, i+1)
+		}
 	}
 }
 
