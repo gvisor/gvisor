@@ -60,6 +60,14 @@ type Lifecycle struct {
 	//
 	// +checklocks:mu
 	containerMap map[string]*Container
+
+	// pauseMu serializes Pause and Resume calls and protects pauseCount.
+	pauseMu sync.Mutex
+
+	// pauseCount is the number of active Pause calls not yet matched by Resume.
+	//
+	// +checklocks:pauseMu
+	pauseCount int
 }
 
 // ContainerNamespaces holds container namespaces that are constructed before
@@ -600,12 +608,21 @@ func (l *Lifecycle) ResumeExternalNetworking(*ContainerArgs, *struct{}) error {
 
 // Pause pauses the container.
 func (l *Lifecycle) Pause(*ContainerArgs, *struct{}) error {
+	l.pauseMu.Lock()
+	defer l.pauseMu.Unlock()
 	l.Kernel.Pause()
+	l.pauseCount++
 	return nil
 }
 
 // Resume resumes the container.
 func (l *Lifecycle) Resume(*ContainerArgs, *struct{}) error {
+	l.pauseMu.Lock()
+	defer l.pauseMu.Unlock()
+	if l.pauseCount == 0 {
+		return nil
+	}
+	l.pauseCount--
 	l.Kernel.Unpause()
 	return nil
 }
