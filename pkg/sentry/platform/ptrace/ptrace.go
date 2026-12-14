@@ -167,6 +167,8 @@ func New() (*PTrace, error) {
 func NewWithOptions(opts platform.Options) (*PTrace, error) {
 	mbCh := hostmm.Probe(false)
 	stubInitialized.Do(func() {
+		configureAddressSpace()
+
 		// Initialize the stub.
 		stubInit()
 		opts.StartupTimer.Reached("ptrace stub initialized")

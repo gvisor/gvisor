@@ -21,6 +21,11 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
 
+// Configure the host VA width before creating any Context64.
+func configureAddressSpace() {
+	arch.ConfigureAddressSpace(linux.TaskSize)
+}
+
 // archContext is architecture-specific context.
 type archContext struct {
 	// fpLen is the size of the floating point state.

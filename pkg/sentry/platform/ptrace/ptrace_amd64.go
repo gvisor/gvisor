@@ -24,6 +24,9 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
 
+// The amd64 address space layout is fixed.
+func configureAddressSpace() {}
+
 // archContext is architecture-specific context.
 type archContext struct {
 	// fpLen is the size of the floating point state.

@@ -528,6 +528,10 @@ TEST(SigactionTest, FaultContextSurvivesPtraceSignalReplacement) {
 
 #if defined(__aarch64__)
 
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+
 namespace {
 
 // Magic numbers and sizes of the records in the reserved area of struct
@@ -1449,6 +1453,65 @@ void RecordFaultStack(int sig, siginfo_t* info, void* ctx) {
   RecordFault(sig, info, ctx);
 }
 
+[[noreturn]] void SigreturnFrom(void* frame) {
+  register uint64_t x8 __asm__("x8") = __NR_rt_sigreturn;
+  __asm__ volatile(
+      "mov sp, %0\n"
+      "svc 0\n"
+      "brk #0\n"
+      :
+      : "r"(frame), "r"(x8)
+      : "memory");
+  __builtin_unreachable();
+}
+
+// A frame outside the user address space fails the extent check before
+// sigreturn can replace SP with the contents of an unreadable register.
+TEST(SigactionTest, SigreturnOutsideUserAddressSpacePreservesSP) {
+  const auto rest = [] {
+    // Find the first arm64 address limit that cannot be mapped. An existing
+    // mapping also establishes that the address is in range.
+    void* frame = reinterpret_cast<void*>(uintptr_t{1} << 52);
+    for (int bits : {39, 48}) {
+      void* addr = reinterpret_cast<void*>(uintptr_t{1} << bits);
+      void* page =
+          mmap(addr, kPageSize, PROT_NONE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+      if (page == MAP_FAILED) {
+        if (errno == EEXIST) {
+          continue;
+        }
+        TEST_PCHECK(errno == ENOMEM);
+      } else {
+        TEST_PCHECK(page == addr);
+        TEST_PCHECK(munmap(page, kPageSize) == 0);
+        continue;
+      }
+      frame = addr;
+      break;
+    }
+
+    stack_t stack = {};
+    stack.ss_size = 16 * kPageSize;
+    stack.ss_sp = mmap(nullptr, stack.ss_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(stack.ss_sp != MAP_FAILED);
+    TEST_PCHECK(sigaltstack(&stack, nullptr) == 0);
+    struct sigaction segv = {};
+    segv.sa_sigaction = RecordFaultStack;
+    segv.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    TEST_PCHECK(sigaction(SIGSEGV, &segv, nullptr) == 0);
+
+    ResetFaultObservation();
+    if (sigsetjmp(fault_jmp, 1) == 0) {
+      SigreturnFrom(frame);
+    }
+    TEST_CHECK(fault_signo == SIGSEGV);
+    TEST_CHECK(fault_interrupted_sp == reinterpret_cast<uintptr_t>(frame));
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
 // Copies the signal frame so that x0 to x8 end inaccessible_page and x9
 // starts the next page, saves recovery_sp in it, makes inaccessible_page
 // inaccessible, and returns through the copy.
@@ -1462,14 +1525,7 @@ void SigreturnAfterInaccessibleRegisters(int, siginfo_t* info, void* ctx) {
   reinterpret_cast<ucontext_t*>(frame + sizeof(siginfo_t))->uc_mcontext.sp =
       recovery_sp;
   TEST_PCHECK(mprotect(inaccessible_page, kPageSize, PROT_NONE) == 0);
-  register uint64_t x8 __asm__("x8") = __NR_rt_sigreturn;
-  __asm__ volatile(
-      "mov sp, %0\n"
-      "svc 0\n"
-      :
-      : "r"(frame), "r"(x8)
-      : "memory");
-  __builtin_unreachable();
+  SigreturnFrom(frame);
 }
 
 // A sigreturn frame whose x0 to x8 end an inaccessible page restores the

@@ -134,8 +134,8 @@ var (
 // Every platform MUST call this function exactly once during initialization,
 // before any Context64 is created.
 //
-//   - systrap: ConfigureAddressSpace(uintptr(linux.TaskSize))
-//   - KVM:     ConfigureAddressSpace(1 << 48)
+//   - systrap and ptrace: ConfigureAddressSpace(linux.TaskSize)
+//   - KVM: ConfigureAddressSpace(1 << 48)
 func ConfigureAddressSpace(taskSize uintptr) {
 	switch taskSize {
 	case 1 << 39:
