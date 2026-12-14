@@ -647,8 +647,8 @@ func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesA
 	return cm.conn.Call(sentryapi.ContMgrSetNetworkArgs, args, nil)
 }
 
-func (cm *containerManager) Restore(files *urpc.FilePayload, reply *sentryapi.RestoreReply) error {
-	return cm.conn.Call(sentryapi.ContMgrRestore, files, reply)
+func (cm *containerManager) Restore(request *sentryapi.RestoreRequest, reply *sentryapi.RestoreReply) error {
+	return cm.conn.Call(sentryapi.ContMgrRestore, request, reply)
 }
 
 func (cm *containerManager) restore(dst *Container, conf *config.Config, dir string) error {
