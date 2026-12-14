@@ -879,7 +879,7 @@ func (i *inode) statTo(stat *linux.Statx) {
 	}
 }
 
-func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions) error {
+func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions, rp *vfs.ResolvingPath) error {
 	stat := &opts.Stat
 	if stat.Mask == 0 {
 		return nil
@@ -888,14 +888,48 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 		return linuxerr.EPERM
 	}
 	mode := linux.FileMode(i.mode.Load())
-	if err := vfs.CheckSetStat(ctx, creds, opts, mode, i.accessACL.Load(), auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load())); err != nil {
+	if stat.Mask&linux.STATX_SIZE != 0 {
+		switch mode.FileType() {
+		case linux.ModeRegular:
+		case linux.ModeDirectory:
+			return linuxerr.EISDIR
+		default:
+			return linuxerr.EINVAL
+		}
+	}
+	if err := vfs.CheckSetStatPermissions(creds, opts, mode, i.accessACL.Load(), auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load())); err != nil {
 		return err
 	}
+	var mnt *vfs.Mount
+	if rp != nil && stat.Mask&linux.STATX_SIZE != 0 {
+		// Truncating a file writes to the mount, so a read-only mount fails it
+		// after file-type and DAC checks and before ETXTBSY.
+		mnt = rp.Mount()
+		if err := mnt.CheckBeginWrite(); err != nil {
+			return err
+		}
+	}
+	err := i.setStatAfterWriteBegin(ctx, opts)
+	if mnt != nil {
+		mnt.EndWrite()
+	}
+	return err
+}
+
+// setStatAfterWriteBegin is the part of setStat that runs after the file-type
+// and DAC checks, and, for a truncation through rp, after rp.Mount() grants
+// write access.
+func (i *inode) setStatAfterWriteBegin(ctx context.Context, opts *vfs.SetStatOptions) error {
+	stat := &opts.Stat
 	if opts.NeedWritePerm {
 		// truncate(2), unlike ftruncate(2), acquires write access to the file
-		// and so fails with ETXTBSY if it is being executed. See
-		// fs/open.c:do_sys_truncate().
+		// and so fails with ETXTBSY if it is being executed.
 		if err := i.writeCount.CheckWrite(); err != nil {
+			return err
+		}
+	}
+	if stat.Mask&linux.STATX_SIZE != 0 {
+		if err := vfs.CheckSetStatSizeLimit(ctx, opts); err != nil {
 			return err
 		}
 	}
@@ -908,18 +942,12 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.
 	)
 	mask := stat.Mask
 	if mask&linux.STATX_SIZE != 0 {
-		switch impl := i.impl.(type) {
-		case *regularFile:
-			if err := impl.truncateNoTimeUpdateLocked(stat.Size); err != nil {
-				return err
-			}
-			needsMtimeBump = true
-			needsCtimeBump = true
-		case *directory:
-			return linuxerr.EISDIR
-		default:
-			return linuxerr.EINVAL
+		// setStat refuses to change the size of a file that is not regular.
+		if err := i.impl.(*regularFile).truncateNoTimeUpdateLocked(stat.Size); err != nil {
+			return err
 		}
+		needsMtimeBump = true
+		needsCtimeBump = true
 	}
 	if mask&linux.STATX_UID != 0 {
 		i.uid.Store(stat.UID)
@@ -1279,7 +1307,7 @@ func (fd *fileDescription) Stat(ctx context.Context, opts vfs.StatOptions) (linu
 
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
 func (fd *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
-	return fd.dentry().inode.setStat(ctx, auth.CredentialsFromContext(ctx), &opts)
+	return fd.dentry().inode.setStat(ctx, auth.CredentialsFromContext(ctx), &opts, nil /* rp */)
 }
 
 // StatFS implements vfs.FileDescriptionImpl.StatFS.

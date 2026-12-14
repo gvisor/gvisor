@@ -998,6 +998,24 @@ func landlockFileType(inode Inode) linux.FileMode {
 	return inode.Mode().FileType()
 }
 
+// InodeCachedPermissionChecker is implemented by kernfs Inodes whose
+// CheckPermissions may ask a remote server, such as FUSE inodes.
+type InodeCachedPermissionChecker interface {
+	// CheckCachedPermissions is like CheckPermissions, but it uses only the
+	// attributes that the inode has cached and never asks the server.
+	CheckCachedPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error
+}
+
+// checkCachedPermissions checks that creds may access inode as ats allows,
+// using only cached attributes if inode implements
+// InodeCachedPermissionChecker.
+func checkCachedPermissions(ctx context.Context, inode Inode, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if c, ok := inode.(InodeCachedPermissionChecker); ok {
+		return c.CheckCachedPermissions(ctx, creds, ats)
+	}
+	return inode.CheckPermissions(ctx, creds, ats)
+}
+
 // InodeWithXattrs should be implemented by kernfs Inodes that support xattrs.
 type InodeWithXattrs interface {
 	// GetXattr returns the value associated with the given extended attribute.
