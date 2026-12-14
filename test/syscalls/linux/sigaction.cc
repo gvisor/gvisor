@@ -1483,8 +1483,13 @@ TEST(SigactionTest, SigreturnOutsideUserAddressSpacePreservesSP) {
         }
         TEST_PCHECK(errno == ENOMEM);
       } else {
-        TEST_PCHECK(page == addr);
         TEST_PCHECK(munmap(page, kPageSize) == 0);
+        if (page != addr) {
+          // Kernels before MAP_FIXED_NOREPLACE treat addr as a hint and
+          // return a different page. Keep the default 1<<52 frame, which
+          // is outside the user address space on those kernels.
+          break;
+        }
         continue;
       }
       frame = addr;
