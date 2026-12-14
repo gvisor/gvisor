@@ -49,7 +49,9 @@ func TestPreVoltaInitCalls(t *testing.T) {
 		}
 		// R580 is the last driver branch that supports Pascal GPUs.
 		wantPascal := nvconf.NewDriverVersion(590, 44, 1).IsGreaterThan(v)
-		for _, c := range pascalClasses {
+		// Listed here, not taken from pascalClasses, so a class missing from
+		// that list still fails.
+		for _, c := range []nvgpu.ClassID{nvgpu.PASCAL_CHANNEL_GPFIFO_A, nvgpu.PASCAL_DMA_COPY_A, nvgpu.PASCAL_DMA_COPY_B, nvgpu.PASCAL_COMPUTE_A, nvgpu.PASCAL_COMPUTE_B} {
 			_, hasHandler := alloc[uint32(c)]
 			_, hasInfo := info.AllocationInfos[c]
 			if hasHandler != wantPascal || hasInfo != wantPascal {

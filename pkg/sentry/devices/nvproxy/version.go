@@ -51,9 +51,6 @@ type Checksums struct {
 	NoPublicARM64Installer  bool
 }
 
-// PublicInstallerUnavailable reports whether the public installer URL for arch
-// is expected to return HTTP 404. A known hash is retained even when its public
-// installer is unavailable. Empty hashes and unknown architectures are errors.
 // pascalClasses are the Pascal allocation classes, supported through the
 // R580 driver branch, the last that supports Pascal GPUs.
 var pascalClasses = []nvgpu.ClassID{
@@ -64,6 +61,9 @@ var pascalClasses = []nvgpu.ClassID{
 	nvgpu.PASCAL_COMPUTE_B,
 }
 
+// PublicInstallerUnavailable reports whether the public installer URL for arch
+// is expected to return HTTP 404. A known hash is retained even when its public
+// installer is unavailable. Empty hashes and unknown architectures are errors.
 func (c Checksums) PublicInstallerUnavailable(arch string) (bool, error) {
 	var checksum string
 	var unavailable bool
