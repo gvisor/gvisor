@@ -818,9 +818,9 @@ TEST_P(PrivateAndSharedFutexTest, WaitBitset_WakeRacesTimeout) {
       timespec start;
       ASSERT_THAT(clock_gettime(CLOCK_MONOTONIC, &start), SyscallSucceeds());
       const absl::Time start_time = absl::Now();
-      const absl::Time start_mono =
-          absl::UnixEpoch() + absl::Seconds(start.tv_sec) +
-          absl::Nanoseconds(start.tv_nsec);
+      const absl::Time start_mono = absl::UnixEpoch() +
+                                    absl::Seconds(start.tv_sec) +
+                                    absl::Nanoseconds(start.tv_nsec);
       const struct timespec deadline =
           absl::ToTimespec(start_mono + kRaceTimeout);
       const absl::Time wake_time = start_time + kRaceTimeout + offset;
@@ -843,8 +843,8 @@ TEST_P(PrivateAndSharedFutexTest, WaitBitset_WakeRacesTimeout) {
                           << wait_errno;
       } else {
         EXPECT_EQ(woken, 0)
-            << "FUTEX_WAKE_BITSET at offset " << offset << " returned "
-            << woken << " with errno " << wake_errno;
+            << "FUTEX_WAKE_BITSET at offset " << offset << " returned " << woken
+            << " with errno " << wake_errno;
         EXPECT_TRUE(ret == -1 && wait_errno == ETIMEDOUT)
             << "FUTEX_WAKE_BITSET at offset " << offset
             << " found no waiter, but FUTEX_WAIT_BITSET returned " << ret
@@ -912,7 +912,9 @@ TEST_P(PrivateAndSharedFutexTest, LockPI_WakeRacesSignalOrTimeout) {
 
     std::optional<RacingSignal> signal;
     if (signaled) {
-      while (waiter_tid.load() == 0 || (a.load() & FUTEX_WAITERS) == 0) { sched_yield(); }
+      while (waiter_tid.load() == 0 || (a.load() & FUTEX_WAITERS) == 0) {
+        sched_yield();
+      }
       signal.emplace(pid, waiter_tid.load(), SIGUSR1);
       const absl::Time released = absl::Now();
       signal->Release();
@@ -946,8 +948,7 @@ TEST_P(PrivateAndSharedFutexTest, LockPI_WakeRacesSignalOrTimeout) {
       // (ERESTARTNOINTR), so the wait can still expire as ETIMEDOUT
       // instead of returning EINTR. The invariant under test is the
       // reported-transfer check above.
-      EXPECT_TRUE(ret == -1 &&
-                  (wait_errno == EINTR || wait_errno == ETIMEDOUT))
+      EXPECT_TRUE(ret == -1 && (wait_errno == EINTR || wait_errno == ETIMEDOUT))
           << "FUTEX_LOCK_PI without ownership transfer returned " << ret
           << " with errno " << wait_errno << ", wanted EINTR or ETIMEDOUT";
     } else {
