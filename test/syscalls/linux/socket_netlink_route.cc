@@ -5728,37 +5728,37 @@ TEST(NetlinkRouteTest, LoopbackIPv6BelowMinimumMTU) {
   FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
   const std::string addr = AddrBytes(AF_INET6, "::1");
-  ASSERT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
-      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  ASSERT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
 
   MtuRequest req = GetMtuRequest(lo, RTM_SETLINK, 1279);
   ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
-  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
-      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  EXPECT_FALSE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
 
   // Linux permits an explicit address on loopback even below 1280. A
   // further MTU change below the minimum removes that address again.
-  ASSERT_NO_ERRNO(LinkAddLocalAddr(fd, lo.index, AF_INET6, 128, addr.data(),
-                                   addr.size()));
-  ASSERT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
-      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  ASSERT_NO_ERRNO(
+      LinkAddLocalAddr(fd, lo.index, AF_INET6, 128, addr.data(), addr.size()));
+  ASSERT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
   req = GetMtuRequest(lo, RTM_SETLINK, 1278);
   ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
-  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
-      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  EXPECT_FALSE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
 
   ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, 0, IFF_UP));
   ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
-  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
-      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  EXPECT_FALSE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
   req = GetMtuRequest(lo, RTM_SETLINK, 1280);
   ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
-  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
-      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  EXPECT_FALSE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
   ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, 0, IFF_UP));
   ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
-  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
-      HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  EXPECT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
 }
 
 // Setting an interface's MTU below the IPv6 minimum MTU (1280) removes its
@@ -5777,8 +5777,7 @@ TEST(NetlinkRouteTest, MTUBelowMinimumIPv6MulticastGroups) {
   ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
   ASSERT_THAT(ioctl(tun_fd.get(), TUNSETIFF, &ifr), SyscallSucceeds());
   ASSERT_THAT(ioctl(tun_fd.get(), TUNGETIFF, &ifr), SyscallSucceeds());
-  const Link tun_link =
-      ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(ifr.ifr_name));
+  const Link tun_link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(ifr.ifr_name));
   ASSERT_NO_ERRNO(LinkChangeFlags(tun_link.index, IFF_UP, IFF_UP));
 
   FileDescriptor fd =
@@ -5847,26 +5846,26 @@ TEST(NetlinkRouteTest, VethIPv6MinimumMTU) {
   FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
   const std::string addr = AddrBytes(AF_INET6, "fd00::1");
-  ASSERT_NO_ERRNO(LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(),
-                                   addr.size()));
-  ASSERT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
-      HasAddr(fd, AF_INET6, link.index, 64, addr)));
+  ASSERT_NO_ERRNO(
+      LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(), addr.size()));
+  ASSERT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, link.index, 64, addr)));
 
   MtuRequest req = GetMtuRequest(link, RTM_SETLINK, 1279);
   ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
-  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
-      HasAddr(fd, AF_INET6, link.index, 64, addr)));
-  EXPECT_THAT(LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(),
-                               addr.size()),
-              PosixErrorIs(EINVAL, _));
+  EXPECT_FALSE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, link.index, 64, addr)));
+  EXPECT_THAT(
+      LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(), addr.size()),
+      PosixErrorIs(EINVAL, _));
   const std::string peer_addr = AddrBytes(AF_INET6, "fd00::2");
   EXPECT_NO_ERRNO(LinkAddLocalAddr(fd, peer, AF_INET6, 64, peer_addr.data(),
                                    peer_addr.size()));
 
   req = GetMtuRequest(link, RTM_SETLINK, 1280);
   ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
-  EXPECT_NO_ERRNO(LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(),
-                                   addr.size()));
+  EXPECT_NO_ERRNO(
+      LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(), addr.size()));
 }
 
 // A new route to a destination that already has a route through another
