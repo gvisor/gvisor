@@ -45,9 +45,8 @@ type AddressableEndpointState struct {
 	endpoints map[netip.Addr]*addressState `state:"wait"`
 	// +checklocks:mu
 	primary []*addressState
-	// subnetEndpoints holds the endpoints whose prefix is shorter than the
-	// address, the only ones the matcher in AcquireAssignedAddressOrMatching can
-	// match.
+	// subnetEndpoints holds the endpoints whose prefix length is less than their
+	// address length.
 	//
 	// +checklocks:mu
 	subnetEndpoints []*addressState
@@ -155,12 +154,14 @@ func (a *AddressableEndpointState) releaseAddressStateLocked(addrState *addressS
 			break
 		}
 	}
-	oldSubnetEndpoints := a.subnetEndpoints
-	for i, s := range a.subnetEndpoints {
-		if s == addrState {
-			a.subnetEndpoints = append(a.subnetEndpoints[:i], a.subnetEndpoints[i+1:]...)
-			oldSubnetEndpoints[len(oldSubnetEndpoints)-1] = nil
-			break
+	if addrState.addr.Bits() < addrState.addr.Addr().BitLen() {
+		oldSubnetEndpoints := a.subnetEndpoints
+		for i, s := range a.subnetEndpoints {
+			if s == addrState {
+				a.subnetEndpoints = append(a.subnetEndpoints[:i], a.subnetEndpoints[i+1:]...)
+				oldSubnetEndpoints[len(oldSubnetEndpoints)-1] = nil
+				break
+			}
 		}
 	}
 	delete(a.endpoints, addrState.addr.Addr())
@@ -549,9 +550,10 @@ func (a *AddressableEndpointState) acquirePrimaryAddressRLocked(remoteAddr, srcH
 // considered assigned to the addressable endpoint.
 //
 // If the address is an exact match with an existing address, that address is
-// returned. Otherwise, if f is provided, f is called with each address whose
-// prefix is shorter than the address (any other can only be an exact match)
-// and the address that f returns true for is returned.
+// returned. Otherwise, if f is provided, the address that f returns true for is
+// returned. f is called only for addresses whose prefix length is less than
+// their address length. An address with a full-length prefix covers only
+// itself, which the exact lookup checks first.
 //
 // If there is no matching address, a temporary address will be returned if
 // allowTemp is true.
