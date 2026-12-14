@@ -777,10 +777,10 @@ TEST_F(IPTablesTest, RejectTCPConnectLoopback) {
   server_addr.sin_family = AF_INET;
   server_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   server_addr.sin_port = htons(0);
-  ASSERT_THAT(bind(server.get(),
-                   reinterpret_cast<struct sockaddr*>(&server_addr),
-                   sizeof(server_addr)),
-              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(server.get(), reinterpret_cast<struct sockaddr*>(&server_addr),
+           sizeof(server_addr)),
+      SyscallSucceeds());
   ASSERT_THAT(listen(server.get(), 1), SyscallSucceeds());
   socklen_t server_addr_len = sizeof(server_addr);
   ASSERT_THAT(getsockname(server.get(),
@@ -823,8 +823,7 @@ TEST_F(IPTablesTest, RejectTCPConnectLoopback) {
   const unsigned int new_num_entries = info.num_entries + 5;
   const size_t buf_sz = sizeof(struct ipt_replace) + new_entries_size;
   std::unique_ptr<char[]> buf(new char[buf_sz]());
-  struct ipt_replace* repl =
-      reinterpret_cast<struct ipt_replace*>(buf.get());
+  struct ipt_replace* repl = reinterpret_cast<struct ipt_replace*>(buf.get());
   snprintf(repl->name, sizeof(repl->name), "%s", kFilterTablename);
   repl->valid_hooks = info.valid_hooks;
   repl->num_entries = new_num_entries;
@@ -850,9 +849,8 @@ TEST_F(IPTablesTest, RejectTCPConnectLoopback) {
   // Reject TCP traffic destined to loopback with ICMP port-unreachable.
   // This matches the SYN sent by connect() below before it can reach the
   // listening socket, and generates an ICMP error quoting that SYN.
-  struct ipt_entry* reject_entry =
-      reinterpret_cast<struct ipt_entry*>(
-        dst + output_offset + jump_entry_size);
+  struct ipt_entry* reject_entry = reinterpret_cast<struct ipt_entry*>(
+      dst + output_offset + jump_entry_size);
   memset(reject_entry, 0, reject_entry_size);
   reject_entry->ip.dst.s_addr = htonl(INADDR_LOOPBACK);
   reject_entry->ip.dmsk.s_addr = htonl(0xffffffffu);
@@ -862,8 +860,8 @@ TEST_F(IPTablesTest, RejectTCPConnectLoopback) {
   struct ipt_reject_target* target =
       reinterpret_cast<struct ipt_reject_target*>(reject_entry->elems);
   target->target.u.user.target_size = sizeof(*target);
-  snprintf(target->target.u.user.name, sizeof(target->target.u.user.name),
-           "%s", "REJECT");
+  snprintf(target->target.u.user.name, sizeof(target->target.u.user.name), "%s",
+           "REJECT");
   target->target.u.user.revision = 0;
   target->reject_with = IPT_ICMP_PORT_UNREACHABLE;
 
@@ -895,11 +893,9 @@ TEST_F(IPTablesTest, RejectTCPConnectLoopback) {
   chain_header->next_offset = kEmptyErrorEntrySize;
   struct ipt_error_target* chain_header_target =
       reinterpret_cast<struct ipt_error_target*>(chain_header->elems);
-  chain_header_target->target.u.user.target_size =
-      sizeof(*chain_header_target);
+  chain_header_target->target.u.user.target_size = sizeof(*chain_header_target);
   snprintf(chain_header_target->target.u.user.name,
-           sizeof(chain_header_target->target.u.user.name), "%s",
-           kErrorTarget);
+           sizeof(chain_header_target->target.u.user.name), "%s", kErrorTarget);
   snprintf(chain_header_target->errorname,
            sizeof(chain_header_target->errorname), "%s", "seedjump");
 
@@ -926,10 +922,9 @@ TEST_F(IPTablesTest, RejectTCPConnectLoopback) {
       reinterpret_cast<struct ipt_error_target*>(terminator_entry->elems);
   terminator_target->target.u.user.target_size = sizeof(*terminator_target);
   snprintf(terminator_target->target.u.user.name,
-           sizeof(terminator_target->target.u.user.name), "%s",
-           kErrorTarget);
-  snprintf(terminator_target->errorname,
-           sizeof(terminator_target->errorname), "%s", kErrorTarget);
+           sizeof(terminator_target->target.u.user.name), "%s", kErrorTarget);
+  snprintf(terminator_target->errorname, sizeof(terminator_target->errorname),
+           "%s", kErrorTarget);
 
   // Standard targets hold absolute table offsets for jump verdicts. An
   // offset in the original table moves past each entry inserted at or
@@ -1043,9 +1038,9 @@ TEST_F(IPTablesTest, RejectTCPConnectLoopback) {
       }
       if (!killed) {
         ADD_FAILURE() << "connect() child did not exit within 1 second of "
-                      "SIGKILL; a Sentry-side deadlock in connect() is "
-                      "holding it, and the child is left unreaped so the "
-                      "filter table is still restored";
+                         "SIGKILL; a Sentry-side deadlock in connect() is "
+                         "holding it, and the child is left unreaped so the "
+                         "filter table is still restored";
       }
     } else if (WIFEXITED(status)) {
       connect_errno = WEXITSTATUS(status);
@@ -1072,9 +1067,8 @@ TEST_F(IPTablesTest, RejectTCPConnectLoopback) {
       reinterpret_cast<struct ipt_get_entries*>(new_buf.get());
   snprintf(repl_entries->name, XT_TABLE_MAXNAMELEN, "%s", kFilterTablename);
   repl_entries->size = new_info.size;
-  EXPECT_THAT(
-      getsockopt(s_, SOL_IP, IPT_SO_GET_ENTRIES, repl_entries, &new_sz),
-      SyscallSucceeds());
+  EXPECT_THAT(getsockopt(s_, SOL_IP, IPT_SO_GET_ENTRIES, repl_entries, &new_sz),
+              SyscallSucceeds());
 
   // Fields are copied out instead of being read through pointers into the
   // buffer, so the walk does not depend on the alignment of the reported
@@ -1126,8 +1120,7 @@ TEST_F(IPTablesTest, RejectTCPConnectLoopback) {
     }
     off += e.next_offset;
   }
-  EXPECT_TRUE(saw_reject)
-      << "OUTPUT chain should start with the REJECT rule";
+  EXPECT_TRUE(saw_reject) << "OUTPUT chain should start with the REJECT rule";
   EXPECT_TRUE(saw_chain) << "the seeded chain header is missing";
   EXPECT_TRUE(saw_return) << "the seeded chain's rule should be RETURN";
   EXPECT_GT(jump_verdict, 0);
@@ -1150,24 +1143,23 @@ TEST_F(IPTablesTest, RejectTCPConnectLoopback) {
   udp_addr.sin_port = htons(0);
   socklen_t udp_len = sizeof(udp_addr);
   if (udp_recv >= 0) {
-    EXPECT_THAT(
-        bind(udp_recv, reinterpret_cast<struct sockaddr*>(&udp_addr),
-             sizeof(udp_addr)),
-        SyscallSucceeds());
-    EXPECT_THAT(getsockname(udp_recv,
-                            reinterpret_cast<struct sockaddr*>(&udp_addr),
-                            &udp_len),
+    EXPECT_THAT(bind(udp_recv, reinterpret_cast<struct sockaddr*>(&udp_addr),
+                     sizeof(udp_addr)),
                 SyscallSucceeds());
+    EXPECT_THAT(
+        getsockname(udp_recv, reinterpret_cast<struct sockaddr*>(&udp_addr),
+                    &udp_len),
+        SyscallSucceeds());
   }
   EXPECT_NE(ntohs(udp_addr.sin_port), 0);
 
   const char udp_msg[] = "seed";
   char udp_buf[64] = {};
   if (udp_recv >= 0 && udp_send >= 0) {
-    EXPECT_GE(sendto(udp_send, udp_msg, sizeof(udp_msg) - 1, 0,
-                     reinterpret_cast<struct sockaddr*>(&udp_addr),
-                     sizeof(udp_addr)),
-              static_cast<ssize_t>(sizeof(udp_msg) - 1));
+    EXPECT_GE(
+        sendto(udp_send, udp_msg, sizeof(udp_msg) - 1, 0,
+               reinterpret_cast<struct sockaddr*>(&udp_addr), sizeof(udp_addr)),
+        static_cast<ssize_t>(sizeof(udp_msg) - 1));
     struct pollfd pfd = {};
     pfd.fd = udp_recv;
     pfd.events = POLLIN;
