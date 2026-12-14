@@ -729,11 +729,8 @@ TEST(ElfTest, LoadSegmentPagePermissions) {
     uint32_t first_flags;
     size_t text_offset;
   } cases[] = {
-      {PF_R | PF_W, 1024},
-      {PF_R, 4096},
-      {0, 4096},
-      {PF_R | PF_X, 4096},
-      {PF_R, 16384},
+      {PF_R | PF_W, 1024}, {PF_R, 4096},  {0, 4096},
+      {PF_R | PF_X, 4096}, {PF_R, 16384},
   };
   for (const auto& tc : cases) {
     SCOPED_TRACE(absl::StrCat("flags=", tc.first_flags,
