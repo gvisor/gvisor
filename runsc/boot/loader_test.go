@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -402,8 +403,9 @@ func TestStartRootParksCPUDMALatencyFD(t *testing.T) {
 	}
 }
 
-// TestRestoreFailBeforeStart checks that a restore that fails before it starts
-// restoring reports the failure.
+// TestRestoreFailBeforeStart checks that a restore that fails before the
+// restored kernel starts, here because the checkpoint has no container count,
+// reports the failure to restore waiters.
 func TestRestoreFailBeforeStart(t *testing.T) {
 	l, cleanup, err := createLoader(testConfig(), testSpec())
 	if err != nil {
@@ -411,11 +413,21 @@ func TestRestoreFailBeforeStart(t *testing.T) {
 	}
 	defer l.Destroy()
 	defer cleanup()
-	if err := l.ctrl.manager.Restore(&sentryapi.RestoreRequest{}, nil); err == nil {
-		t.Fatalf("restoring without files succeeded")
+	defer state.ImportRestoreMetadata(nil)
+	var request sentryapi.RestoreRequest
+	request.Pending = &restoreReaders{metadata: map[string]string{}}
+	restoreErr := l.ctrl.manager.Restore(&request, nil)
+	if restoreErr == nil || !strings.Contains(restoreErr.Error(), "container count") {
+		t.Fatalf("Restore() = %v, want container count error", restoreErr)
 	}
-	if err := l.waitRestore(); err == nil {
-		t.Errorf("waiting for the failed restore succeeded")
+	l.mu.Lock()
+	gotState := l.state
+	l.mu.Unlock()
+	if gotState != restoreFailed {
+		t.Fatalf("state after failed Restore = %s, want %s", gotState, restoreFailed)
+	}
+	if err := l.waitRestore(); !errors.Is(err, restoreErr) {
+		t.Errorf("waitRestore() = %v, want error wrapping %v", err, restoreErr)
 	}
 }
 
