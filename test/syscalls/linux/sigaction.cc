@@ -142,8 +142,7 @@ void ucontext_plain_handler(int, siginfo_t*, void* arg) {
 TEST(SigactionTest, UcontextStackFlags) {
   constexpr size_t kAltStackSize = 64 * 1024;
   std::vector<char> altstack(kAltStackSize);
-  ucontext_altstack_begin =
-      reinterpret_cast<std::uintptr_t>(altstack.data());
+  ucontext_altstack_begin = reinterpret_cast<std::uintptr_t>(altstack.data());
   ucontext_altstack_end = ucontext_altstack_begin + altstack.size();
 
   stack_t stack = {};
