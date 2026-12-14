@@ -24,13 +24,13 @@ go_template_instance(
 go_library(
     name = "platform",
     srcs = [
-        ":native_mapping_set",
         "context.go",
         "cpuid_amd64.go",
         "cpuid_arm64.go",
         "mmap_min_addr.go",
         "native_mappings.go",
         "platform.go",
+        ":native_mapping_set",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [
