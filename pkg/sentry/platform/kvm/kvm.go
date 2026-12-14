@@ -138,13 +138,6 @@ func (*KVM) SupportsAddressSpaceIO() bool {
 	return false
 }
 
-// ReportsExactFaultAccess implements
-// platform.Platform.ReportsExactFaultAccess. The vCPU reports the access
-// type in the page fault error code or ESR.
-func (*KVM) ReportsExactFaultAccess() bool {
-	return true
-}
-
 // MapUnit implements platform.Platform.MapUnit.
 func (*KVM) MapUnit() uint64 {
 	return 16 << 20

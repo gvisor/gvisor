@@ -51,11 +51,6 @@ type Platform interface {
 	// can reliably return ErrContextCPUPreempted.
 	DetectsCPUPreemption() bool
 
-	// ReportsExactFaultAccess reports whether Switch always identifies the
-	// exact Fault.Access. An inferred access may be used to resolve a fault,
-	// but only a captured Fault.Hardware record can supply its syndrome.
-	ReportsExactFaultAccess() bool
-
 	// HaveGlobalMemoryBarrier returns true if the GlobalMemoryBarrier method
 	// is supported.
 	HaveGlobalMemoryBarrier() bool

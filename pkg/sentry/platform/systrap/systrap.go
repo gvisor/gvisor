@@ -375,13 +375,6 @@ func (*Systrap) SupportsAddressSpaceIO() bool {
 	return false
 }
 
-// ReportsExactFaultAccess implements
-// platform.Platform.ReportsExactFaultAccess. The stub reads the access type
-// from the error code or ESR of the fault's signal frame.
-func (*Systrap) ReportsExactFaultAccess() bool {
-	return true
-}
-
 // MapUnit implements platform.Platform.MapUnit.
 func (*Systrap) MapUnit() uint64 {
 	// The host kernel manages page tables and arbitrary-sized mappings

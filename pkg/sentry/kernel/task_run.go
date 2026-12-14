@@ -384,8 +384,6 @@ func (app *runApp) execute(t *Task) taskRunState {
 			// behavior for SIGTRAP from single-stepping.
 			if captured := fault.SignalFrameRecord(); captured.Valid {
 				t.Arch().SetFaultInfo(captured)
-			} else if at.Any() && fault.LatchPolicy == platform.FaultLatchRecord && !t.k.Platform.ReportsExactFaultAccess() {
-				t.Arch().SetFaultInfo(arch.HardwareFault{})
 			}
 			t.forceSignal(linux.Signal(sig), false /* unconditional */)
 			t.SendSignal(info)

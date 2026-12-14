@@ -89,13 +89,6 @@ func (*SlimVM) SupportsAddressSpaceIO() bool {
 	return false
 }
 
-// ReportsExactFaultAccess implements
-// platform.Platform.ReportsExactFaultAccess. The access type comes from the
-// vCPU's page fault error code.
-func (*SlimVM) ReportsExactFaultAccess() bool {
-	return true
-}
-
 // CooperativelySchedulesAddressSpace implements platform.Platform.CooperativelySchedulesAddressSpace.
 func (*SlimVM) CooperativelySchedulesAddressSpace() bool {
 	return false
