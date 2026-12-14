@@ -3091,6 +3091,40 @@ TEST(TcpListenerTest, ReusePortEnabledAfterListenAllowsWildcard) {
   EXPECT_THAT(listen(second.get(), 1), SyscallSucceeds());
 }
 
+TEST(TcpListenerTest, ReusePortEnabledAfterListenAllowsOverlappingListeners) {
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  const TestAddress wildcard = V4Any().WithPort(0);
+  sockaddr_storage addr = wildcard.addr;
+  socklen_t len = wildcard.addr_len;
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), len), SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &len),
+              SyscallSucceeds());
+
+  const uint16_t port = ASSERT_NO_ERRNO_AND_VALUE(AddrPort(AF_INET, addr));
+  for (const TestAddress& candidate : {V4Loopback(), V4Any()}) {
+    FileDescriptor second =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+    for (int option : {SO_REUSEADDR, SO_REUSEPORT}) {
+      ASSERT_THAT(setsockopt(second.get(), SOL_SOCKET, option, &kSockOptOn,
+                             sizeof(kSockOptOn)),
+                  SyscallSucceeds());
+    }
+    sockaddr_storage bind_addr = candidate.addr;
+    ASSERT_NO_ERRNO(SetAddrPort(AF_INET, &bind_addr, port));
+    ASSERT_THAT(bind(second.get(), AsSockAddr(&bind_addr), candidate.addr_len),
+                SyscallSucceeds());
+    EXPECT_THAT(listen(second.get(), 1), SyscallSucceeds());
+  }
+}
+
 // When a listener sets SO_REUSEPORT after bind, its port reservation and
 // demuxer registration are made with different flags: SO_REUSEADDR set
 // before bind reserves the port with TupleOnly, while SO_REUSEPORT set
