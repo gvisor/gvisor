@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -42,6 +43,12 @@ func marshalIoctlRetry(inIovs, outIovs []linux.FUSEIoctlIovec) []byte {
 	for i := range outIovs {
 		pos = outIovs[i].MarshalUnsafe(pos)
 	}
+	return buf
+}
+
+func marshalIoctlOut(out linux.FUSEIoctlOut) []byte {
+	buf := make([]byte, out.SizeBytes())
+	out.MarshalUnsafe(buf)
 	return buf
 }
 
@@ -96,6 +103,7 @@ func TestFuseIoctlUnrestrictedAndRestricted(t *testing.T) {
 		t.Fatalf("newTestConnection: %v", err)
 	}
 	defer devFD.DecRef(ctx)
+	conn.minor = linux.FUSE_KERNEL_MINOR_VERSION
 	conn.maxWrite = 128 * 1024
 	conn.maxPages = fuseDefaultMaxPagesPerReq
 	conn.setInitialized()
@@ -316,13 +324,18 @@ func TestFuseIoctlUnrestrictedAndRestricted(t *testing.T) {
 }
 
 func TestFuseIoctlSafetyLimits(t *testing.T) {
+	const maxPages = fuseDefaultMaxPagesPerReq
+	maxPayload := uint64(maxPages) << hostarch.PageShift
 	tests := []struct {
 		name         string
+		minor        uint32
 		unrestricted bool
 		cmd          uint32
 		arg          uint64
+		replyErrno   int32
 		replyFn      func(call int, in linux.FUSEIoctlIn) []byte
-		wantErr      unix.Errno
+		wantRet      int64
+		wantErr      error
 		wantCalls    int
 	}{
 		{
@@ -332,21 +345,34 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 			replyFn: func(_ int, in linux.FUSEIoctlIn) []byte {
 				return marshalIoctlRetry(nil, []linux.FUSEIoctlIovec{{Base: in.Arg, Len: 36}})
 			},
-			wantErr:   unix.EIO,
+			wantErr:   linuxerr.EIO,
 			wantCalls: 1,
 		},
 		{
-			name:         "TooManyIovs",
+			name:         "TooManyInIovs",
 			unrestricted: true,
 			cmd:          linux.TCGETS,
-			replyFn: func(_ int, in linux.FUSEIoctlIn) []byte {
-				iovs := make([]linux.FUSEIoctlIovec, linux.FUSE_IOCTL_MAX_IOV+1)
-				for i := range iovs {
-					iovs[i] = linux.FUSEIoctlIovec{Base: in.Arg, Len: 1}
-				}
-				return marshalIoctlRetry(nil, iovs)
+			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
+				return marshalIoctlOut(linux.FUSEIoctlOut{
+					Flags:  linux.FUSE_IOCTL_RETRY,
+					InIovs: linux.FUSE_IOCTL_MAX_IOV + 1,
+				})
 			},
-			wantErr:   unix.ENOMEM,
+			wantErr:   linuxerr.ENOMEM,
+			wantCalls: 1,
+		},
+		{
+			name:         "TooManyCombinedIovs",
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
+				return marshalIoctlOut(linux.FUSEIoctlOut{
+					Flags:   linux.FUSE_IOCTL_RETRY,
+					InIovs:  129,
+					OutIovs: 128,
+				})
+			},
+			wantErr:   linuxerr.ENOMEM,
 			wantCalls: 1,
 		},
 		{
@@ -354,16 +380,13 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 			unrestricted: true,
 			cmd:          linux.TCGETS,
 			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
-				out := linux.FUSEIoctlOut{
+				return marshalIoctlOut(linux.FUSEIoctlOut{
 					Flags:   linux.FUSE_IOCTL_RETRY,
 					InIovs:  1,
 					OutIovs: ^uint32(0),
-				}
-				buf := make([]byte, out.SizeBytes())
-				out.MarshalUnsafe(buf)
-				return buf
+				})
 			},
-			wantErr:   unix.ENOMEM,
+			wantErr:   linuxerr.ENOMEM,
 			wantCalls: 1,
 		},
 		{
@@ -373,7 +396,7 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 			replyFn: func(_ int, in linux.FUSEIoctlIn) []byte {
 				return marshalIoctlRetry([]linux.FUSEIoctlIovec{{Base: in.Arg, Len: 1 << 30}}, nil)
 			},
-			wantErr:   unix.ENOMEM,
+			wantErr:   linuxerr.ENOMEM,
 			wantCalls: 1,
 		},
 		{
@@ -383,7 +406,35 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 			replyFn: func(_ int, in linux.FUSEIoctlIn) []byte {
 				return marshalIoctlRetry(nil, []linux.FUSEIoctlIovec{{Base: in.Arg, Len: 1 << 30}})
 			},
-			wantErr:   unix.ENOMEM,
+			wantErr:   linuxerr.ENOMEM,
+			wantCalls: 1,
+		},
+		{
+			name:         "CumulativeInIovecLenOverflow",
+			unrestricted: true,
+			cmd:          linux.TCSETSW,
+			replyFn: func(_ int, in linux.FUSEIoctlIn) []byte {
+				halfPlusOne := maxPayload/2 + 1
+				return marshalIoctlRetry([]linux.FUSEIoctlIovec{
+					{Base: in.Arg, Len: halfPlusOne},
+					{Base: in.Arg, Len: halfPlusOne},
+				}, nil)
+			},
+			wantErr:   linuxerr.ENOMEM,
+			wantCalls: 1,
+		},
+		{
+			name:         "CumulativeOutIovecLenOverflow",
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(_ int, in linux.FUSEIoctlIn) []byte {
+				halfPlusOne := maxPayload/2 + 1
+				return marshalIoctlRetry(nil, []linux.FUSEIoctlIovec{
+					{Base: in.Arg, Len: halfPlusOne},
+					{Base: in.Arg, Len: halfPlusOne},
+				})
+			},
+			wantErr:   linuxerr.ENOMEM,
 			wantCalls: 1,
 		},
 		{
@@ -399,8 +450,62 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 				out.MarshalUnsafe(buf)
 				return buf
 			},
-			wantErr:   unix.EIO,
+			wantErr:   linuxerr.EIO,
 			wantCalls: 1,
+		},
+		{
+			name:         "Minor15ZeroIovecRetry",
+			minor:        15,
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
+				return marshalIoctlOut(linux.FUSEIoctlOut{Flags: linux.FUSE_IOCTL_RETRY})
+			},
+			wantErr:   linuxerr.EINVAL,
+			wantCalls: 1,
+		},
+		{
+			name:         "Minor15CompatIovecRetry",
+			minor:        15,
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
+				out := linux.FUSEIoctlOut{
+					Flags:   linux.FUSE_IOCTL_RETRY,
+					OutIovs: 1,
+				}
+				buf := make([]byte, out.SizeBytes()+8)
+				out.MarshalUnsafe(buf)
+				return buf
+			},
+			wantErr:   linuxerr.EINVAL,
+			wantCalls: 1,
+		},
+		{
+			name:         "Minor15ValidIovecRetry",
+			minor:        15,
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(call int, in linux.FUSEIoctlIn) []byte {
+				if call == 1 {
+					return marshalIoctlRetry(nil, []linux.FUSEIoctlIovec{{Base: in.Arg, Len: 36}})
+				}
+				return marshalIoctlFinal(0, make([]byte, 36))
+			},
+			wantCalls: 2,
+		},
+		{
+			name:         "Minor16ZeroIovecRetry",
+			minor:        16,
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(call int, _ linux.FUSEIoctlIn) []byte {
+				if call == 1 {
+					return marshalIoctlOut(linux.FUSEIoctlOut{Flags: linux.FUSE_IOCTL_RETRY})
+				}
+				return marshalIoctlFinal(0, nil)
+			},
+			wantCalls: 2,
 		},
 		{
 			name:         "BadUserPointerEFAULT",
@@ -410,7 +515,7 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 			replyFn: func(_ int, in linux.FUSEIoctlIn) []byte {
 				return marshalIoctlRetry([]linux.FUSEIoctlIovec{{Base: in.Arg, Len: 36}}, nil)
 			},
-			wantErr:   unix.EFAULT,
+			wantErr:   linuxerr.EFAULT,
 			wantCalls: 1,
 		},
 		{
@@ -420,7 +525,7 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
 				return marshalIoctlRetry([]linux.FUSEIoctlIovec{{Base: ^uint64(0) - 8, Len: 36}}, nil)
 			},
-			wantErr:   unix.EFAULT,
+			wantErr:   linuxerr.EFAULT,
 			wantCalls: 1,
 		},
 		{
@@ -433,37 +538,85 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 				}
 				return marshalIoctlFinal(0, make([]byte, 36))
 			},
-			wantErr:   unix.EFAULT,
+			wantErr:   linuxerr.EFAULT,
 			wantCalls: 2,
 		},
 		{
 			name:         "OversizedOutputPayload",
-			unrestricted: true,
+			unrestricted: false,
 			cmd:          linux.TCGETS2,
 			replyFn: func(_ int, in linux.FUSEIoctlIn) []byte {
 				return marshalIoctlFinal(0, make([]byte, in.OutSize+1))
 			},
-			wantErr:   unix.EIO,
+			wantErr:   linuxerr.EIO,
 			wantCalls: 1,
 		},
 		{
-			name:         "ShortIoctlOutHeader",
+			name:         "HeaderErrorEPERM",
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyErrno:   -int32(unix.EPERM),
+			wantErr:      linuxerr.EPERM,
+			wantCalls:    1,
+		},
+		{
+			name:         "ResultEINVAL",
 			unrestricted: true,
 			cmd:          linux.TCGETS,
 			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
-				return make([]byte, 4)
+				return marshalIoctlFinal(-int32(unix.EINVAL), nil)
 			},
-			wantErr:   unix.EIO,
+			wantErr:   linuxerr.EINVAL,
 			wantCalls: 1,
 		},
 		{
-			name:         "InvalidNegativeErrno",
+			name:         "ResultUntranslatableErrno",
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
+				return marshalIoctlFinal(-200, nil)
+			},
+			wantRet:   -200,
+			wantCalls: 1,
+		},
+		{
+			name:         "ResultERESTARTSYS",
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
+				return marshalIoctlFinal(-512, nil)
+			},
+			wantRet:   -512,
+			wantCalls: 1,
+		},
+		{
+			name:         "ResultMaxErrnoBoundary",
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
+				return marshalIoctlFinal(-4095, nil)
+			},
+			wantRet:   -4095,
+			wantCalls: 1,
+		},
+		{
+			name:         "ResultBelowMaxErrnoBoundary",
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
+				return marshalIoctlFinal(-4096, nil)
+			},
+			wantRet:   -4096,
+			wantCalls: 1,
+		},
+		{
+			name:         "NegativeResultOutsideErrnoRange",
 			unrestricted: true,
 			cmd:          linux.TCGETS,
 			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
 				return marshalIoctlFinal(-9999, nil)
 			},
-			wantErr:   unix.EINVAL,
+			wantRet:   -9999,
 			wantCalls: 1,
 		},
 	}
@@ -479,11 +632,19 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 				t.Fatalf("newTestConnection: %v", err)
 			}
 			defer devFD.DecRef(ctx)
+			conn.minor = tc.minor
+			if conn.minor == 0 {
+				conn.minor = linux.FUSE_KERNEL_MINOR_VERSION
+			}
 			conn.maxWrite = 128 * 1024
-			conn.maxPages = fuseDefaultMaxPagesPerReq
+			conn.maxPages = maxPages
 			conn.setInitialized()
+			defer conn.Abort(ctx)
 
-			var calls atomic.Int32
+			var (
+				calls     atomic.Int32
+				writeErrs []error
+			)
 			stop := make(chan struct{})
 			srvDone := make(chan struct{})
 			go func() {
@@ -499,13 +660,12 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 					var in linux.FUSEIoctlIn
 					in.UnmarshalUnsafe(body)
 					call := int(calls.Add(1))
-					_ = writeDevReply(ctx, devFD, hdr.Unique, 0, tc.replyFn(call, in))
+					var payload []byte
+					if tc.replyFn != nil {
+						payload = tc.replyFn(call, in)
+					}
+					writeErrs = append(writeErrs, writeDevReply(ctx, devFD, hdr.Unique, tc.replyErrno, payload))
 				}
-			}()
-			defer func() {
-				close(stop)
-				conn.Abort(ctx)
-				<-srvDone
 			}()
 
 			userMem := &usermem.BytesIO{Bytes: make([]byte, 4096)}
@@ -514,8 +674,15 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 				arg = 64
 			}
 			ret, err := fuseIoctl(ctx, conn, 0, 1, userMem, tc.cmd, arg, tc.unrestricted)
-			if want := linuxerr.ErrorFromUnix(tc.wantErr); err != want || ret != 0 {
-				t.Errorf("fuseIoctl() = (%d, %v), want (0, %v)", ret, err, want)
+			close(stop)
+			<-srvDone
+			for i, werr := range writeErrs {
+				if werr != nil {
+					t.Errorf("writeDevReply() call %d = %v, want nil", i+1, werr)
+				}
+			}
+			if err != tc.wantErr || ret != uintptr(tc.wantRet) {
+				t.Errorf("fuseIoctl() = (%d, %v), want (%d, %v)", int64(ret), err, tc.wantRet, tc.wantErr)
 			}
 			if tc.wantCalls > 0 && int(calls.Load()) != tc.wantCalls {
 				t.Errorf("server calls = %d, want %d", calls.Load(), tc.wantCalls)
@@ -524,7 +691,146 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 	}
 }
 
+func TestFuseIoctlReplySizeLimit(t *testing.T) {
+	pageSize := int(hostarch.PageSize)
+	tests := []struct {
+		name         string
+		outSize      int
+		replyErrno   int32
+		payload      []byte
+		wantWriteErr error
+		wantErr      error
+	}{
+		{
+			name:         "ShortReplyHeaderOnly",
+			wantWriteErr: linuxerr.EINVAL,
+			wantErr:      linuxerr.EIO,
+		},
+		{
+			name:         "ShortReplyTruncatedIoctlOut",
+			payload:      make([]byte, int(linux.SizeOfFUSEIoctlOut)-1),
+			wantWriteErr: linuxerr.EINVAL,
+			wantErr:      linuxerr.EIO,
+		},
+		{
+			name:         "ErrorReplyWithPayload",
+			replyErrno:   -int32(unix.EPERM),
+			payload:      marshalIoctlFinal(0, nil),
+			wantWriteErr: linuxerr.EINVAL,
+			wantErr:      linuxerr.EIO,
+		},
+		{
+			name:    "InitialRoundAtPage",
+			payload: marshalIoctlFinal(0, make([]byte, pageSize)),
+			wantErr: linuxerr.EIO,
+		},
+		{
+			name:         "InitialRoundExceedsPage",
+			payload:      marshalIoctlFinal(0, make([]byte, pageSize+1)),
+			wantWriteErr: linuxerr.EINVAL,
+			wantErr:      linuxerr.EIO,
+		},
+		{
+			name:    "RetryRoundAtOutSize",
+			outSize: 2 * pageSize,
+			payload: marshalIoctlFinal(0, make([]byte, 2*pageSize)),
+		},
+		{
+			name:         "RetryRoundExceedsOutSize",
+			outSize:      2 * pageSize,
+			payload:      marshalIoctlFinal(0, make([]byte, 2*pageSize+1)),
+			wantWriteErr: linuxerr.EINVAL,
+			wantErr:      linuxerr.EIO,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := setup(t)
+			defer s.Destroy()
+			ctx := s.Ctx
+
+			conn, devFD, err := newTestConnection(s, maxActiveRequestsDefault)
+			if err != nil {
+				t.Fatalf("newTestConnection: %v", err)
+			}
+			defer devFD.DecRef(ctx)
+			conn.minor = linux.FUSE_KERNEL_MINOR_VERSION
+			conn.maxWrite = 128 * 1024
+			conn.maxPages = fuseDefaultMaxPagesPerReq
+			conn.setInitialized()
+			defer conn.Abort(ctx)
+
+			stop := make(chan struct{})
+			srvDone := make(chan struct{})
+			var (
+				retryWriteErr error
+				finalWriteErr error
+				wroteFinal    bool
+			)
+			go func() {
+				defer close(srvDone)
+				buf := make([]byte, 256*1024)
+				if tc.outSize > 0 {
+					n, stopped, err := readDevPacket(ctx, devFD, buf, stop)
+					if stopped || err != nil {
+						return
+					}
+					var hdr linux.FUSEHeaderIn
+					hdr.UnmarshalUnsafe(buf[:n])
+					reply := marshalIoctlRetry(nil, []linux.FUSEIoctlIovec{{Base: 0, Len: uint64(tc.outSize)}})
+					if err := writeDevReply(ctx, devFD, hdr.Unique, 0, reply); err != nil {
+						retryWriteErr = err
+						conn.Abort(ctx)
+						return
+					}
+				}
+				n, stopped, err := readDevPacket(ctx, devFD, buf, stop)
+				if stopped || err != nil {
+					return
+				}
+				var hdr linux.FUSEHeaderIn
+				hdr.UnmarshalUnsafe(buf[:n])
+				finalWriteErr = writeDevReply(ctx, devFD, hdr.Unique, tc.replyErrno, tc.payload)
+				wroteFinal = true
+			}()
+
+			userMem := &usermem.BytesIO{Bytes: make([]byte, max(pageSize, tc.outSize))}
+			ret, err := fuseIoctl(ctx, conn, 0, 1, userMem, linux.TCGETS, 0, true)
+			close(stop)
+			<-srvDone
+
+			if retryWriteErr != nil {
+				t.Fatalf("retry writeDevReply() = %v, want nil", retryWriteErr)
+			}
+			if !wroteFinal {
+				t.Fatalf("server did not write final reply")
+			}
+			if finalWriteErr != tc.wantWriteErr {
+				t.Errorf("writeDevReply() = %v, want %v", finalWriteErr, tc.wantWriteErr)
+			}
+			if ret != 0 || err != tc.wantErr {
+				t.Errorf("fuseIoctl() = (%d, %v), want (0, %v)", ret, err, tc.wantErr)
+			}
+
+			conn.mu.Lock()
+			active := conn.numActiveRequests
+			pending := len(conn.completions)
+			conn.mu.Unlock()
+			if active != 0 || pending != 0 {
+				t.Errorf("after reply: numActiveRequests = %d, len(completions) = %d, want (0, 0)", active, pending)
+			}
+		})
+	}
+}
+
 func TestFuseIoctlRestrictedSizeLimitENOMEM(t *testing.T) {
+	const maxIOCSize = (1 << linux.IOC_SIZEBITS) - 1
+	size := 2 * int(hostarch.PageSize)
+	if size > maxIOCSize {
+		t.Skipf("2*PageSize (%d) exceeds max _IOC_SIZE (%d)", size, maxIOCSize)
+	}
+
 	s := setup(t)
 	defer s.Destroy()
 	ctx := s.Ctx
@@ -534,16 +840,20 @@ func TestFuseIoctlRestrictedSizeLimitENOMEM(t *testing.T) {
 		t.Fatalf("newTestConnection: %v", err)
 	}
 	defer devFD.DecRef(ctx)
-	conn.maxPages = 1 // maxPayload = 4096
+	conn.minor = linux.FUSE_KERNEL_MINOR_VERSION
+	conn.maxPages = 1 // maxPayload = hostarch.PageSize
 	conn.setInitialized()
+	// Abort so any regression that reaches conn.Call fails fast instead of
+	// blocking without a server goroutine.
+	conn.Abort(ctx)
 
-	userMem := &usermem.BytesIO{Bytes: make([]byte, 16384)}
+	userMem := &usermem.BytesIO{Bytes: make([]byte, size)}
 	for _, tc := range []struct {
 		name string
 		cmd  uint32
 	}{
-		{name: "Write", cmd: linux.IOW('X', 1, 8192)},
-		{name: "Read", cmd: linux.IOR('X', 2, 8192)},
+		{name: "Write", cmd: linux.IOW('X', 1, uint32(size))},
+		{name: "Read", cmd: linux.IOR('X', 2, uint32(size))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ret, err := fuseIoctl(ctx, conn, 0, 1, userMem, tc.cmd, 0, false)

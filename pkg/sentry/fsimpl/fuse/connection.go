@@ -854,6 +854,12 @@ func (conn *connection) write(ctx context.Context, src usermem.IOSequence) (int6
 		// As in Linux, return ENOENT, which FUSE servers expect in this case.
 		return 0, linuxerr.ENOENT
 	}
+	if !fut.validReplyLen(&hdr) {
+		// Reject the reply before allocating fut.data. As in Linux, complete
+		// the request with EIO and fail the server's write with EINVAL.
+		_ = conn.sendError(ctx, -int32(unix.EIO), hdr.Unique)
+		return 0, linuxerr.EINVAL
+	}
 	delete(conn.completions, hdr.Unique)
 
 	// Copy over the header into the future response. The rest of the payload

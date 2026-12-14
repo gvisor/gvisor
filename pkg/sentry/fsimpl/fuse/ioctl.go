@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -33,11 +34,7 @@ func fuseIoctl(ctx context.Context, conn *connection, nodeID, fh uint64, uio use
 		reqFlags |= linux.FUSE_IOCTL_UNRESTRICTED
 	}
 
-	maxPages := conn.maxPages
-	if maxPages == 0 || maxPages > fuseMaxMaxPages {
-		maxPages = fuseDefaultMaxPagesPerReq
-	}
-	maxPayload := uint64(maxPages) << hostarch.PageShift
+	maxPayload := uint64(conn.maxPages) << hostarch.PageShift
 	ioctlOutSize := uint64(linux.SizeOfFUSEIoctlOut)
 	iovecSize := uint64(linux.SizeOfFUSEIoctlIovec)
 
@@ -50,6 +47,9 @@ func fuseIoctl(ctx context.Context, conn *connection, nodeID, fh uint64, uio use
 	// (e.g. TIOCSIG) are not dereferenced as pointers and the server drives all
 	// buffer transfers via FUSE_IOCTL_RETRY.
 	if !unrestricted {
+		// Unlike Linux, FS_IOC_ENABLE_VERITY and FS_IOC_MEASURE_VERITY aren't
+		// special-cased: fs-verity applies to regular files, and this helper is
+		// only used for character devices.
 		dir := linux.IOC_DIR(cmd)
 		size := uint64(linux.IOC_SIZE(cmd))
 		if dir != linux.IOC_NONE && size > 0 {
@@ -101,6 +101,10 @@ func fuseIoctl(ctx context.Context, conn *connection, nodeID, fh uint64, uio use
 			Payload: inBuf,
 		}
 		req := conn.NewRequest(creds, pid, nodeID, linux.FUSE_IOCTL, &in)
+		// Allow at least one page of trailing data so the server can return
+		// FUSE_IOCTL_RETRY iovecs when outSize is smaller than a page.
+		req.minReplyLen = linux.SizeOfFUSEHeaderOut + linux.SizeOfFUSEIoctlOut
+		req.maxReplyLen = req.minReplyLen + uint32(max(uint64(hostarch.PageSize), outSize))
 		res, err := conn.Call(ctx, req)
 		if err != nil {
 			return 0, err
@@ -112,6 +116,8 @@ func fuseIoctl(ctx context.Context, conn *connection, nodeID, fh uint64, uio use
 			return 0, err
 		}
 		hdrLen := uint64(res.hdr.SizeBytes())
+		// Still reachable for header-only replies with hdr.Error > 0 (which
+		// Response.Error treats as nil) and transports without minReplyLen.
 		if uint64(len(res.data)) < hdrLen+ioctlOutSize {
 			return 0, linuxerr.EIO
 		}
@@ -129,6 +135,11 @@ func fuseIoctl(ctx context.Context, conn *connection, nodeID, fh uint64, uio use
 				return 0, linuxerr.ENOMEM
 			}
 			totalIovs := uint64(out.InIovs) + uint64(out.OutIovs)
+			// Before FUSE 7.16, replies may carry 32-bit (8-byte) iovecs, which
+			// can't describe 64-bit callers' buffers; reject them as Linux does.
+			if conn.minor < 16 && uint64(len(trailing)) == totalIovs*8 {
+				return 0, linuxerr.EINVAL
+			}
 			if uint64(len(trailing)) != totalIovs*iovecSize {
 				return 0, linuxerr.EIO
 			}
@@ -181,13 +192,19 @@ func fuseIoctl(ctx context.Context, conn *connection, nodeID, fh uint64, uio use
 			}
 		}
 
+		// Return known Linux errnos as errors (mapping ENOSYS to ENOTTY).
+		// Return all other values raw, sign-extended to the return register
+		// width, so userspace receives untranslatable values unchanged without
+		// triggering syscall restart on ERESTART* codes.
 		if out.Result < 0 {
 			errno := unix.Errno(-int64(out.Result))
 			if errno == unix.ENOSYS {
 				return 0, linuxerr.ENOTTY
 			}
-			return 0, linuxError(errno)
+			if syserr.IsValid(errno) {
+				return 0, linuxerr.ErrorFromUnix(errno)
+			}
 		}
-		return uintptr(out.Result), nil
+		return uintptr(int64(out.Result)), nil
 	}
 }
