@@ -136,24 +136,17 @@ func TestSaveCudaPreparationError(t *testing.T) {
 				name = tc.name + "/safe"
 			}
 			t.Run(name, func(t *testing.T) {
-				k, err := testutil.Boot()
-				if err != nil {
-					t.Fatal(err)
+				k := &kernel.Kernel{}
+				if tc.tpu {
+					k.AddStateToCheckpoint(tpuTasksStateKey, []*kernel.Task{{}})
 				}
-				t.Cleanup(k.Timekeeper().Destroy)
-				t.Cleanup(func() { k.GlobalInit().Release(k.SupervisorContext()) })
-				prepareCuda := func(k *kernel.Kernel, _ *state.SaveOpts) (bool, error) {
-					// Model stages completed before CUDA preparation. The
-					// CUDA failure must preserve their cleanup obligation.
-					if tc.tpu {
-						k.AddStateToCheckpoint(tpuTasksStateKey, []*kernel.Task{{}})
-					}
-					if tc.hook {
-						k.SaveRestoreExecConfig = &kernel.SaveRestoreExecConfig{}
-					}
+				if tc.hook {
+					k.SaveRestoreExecConfig = &kernel.SaveRestoreExecConfig{}
+				}
+				prepareCuda := func(*kernel.Kernel, *state.SaveOpts) (bool, error) {
 					return safe, cudaErr
 				}
-				resume, err := saveWithCudaPreparation(k, nil, &state.SaveOpts{Resume: true}, &controlapi.SaveRestoreExecOpts{}, nil, prepareCuda)
+				resume, err := saveWithCudaPreparation(k, nil, &state.SaveOpts{Resume: true}, prepareCuda)
 				if !errors.Is(err, cudaErr) {
 					t.Fatalf("saveWithCudaPreparation() error = %v, want %v", err, cudaErr)
 				}
