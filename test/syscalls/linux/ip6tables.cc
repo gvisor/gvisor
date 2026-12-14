@@ -292,9 +292,9 @@ TEST(IP6TablesTest, GetEntriesPreservesInterfaceInvert) {
   struct ipt_getinfo info = {};
   snprintf(info.name, XT_TABLE_MAXNAMELEN, "%s", kNatTablename);
   socklen_t info_size = sizeof(info);
-  ASSERT_THAT(getsockopt(sock.get(), SOL_IPV6, IP6T_SO_GET_INFO, &info,
-                         &info_size),
-              SyscallSucceeds());
+  ASSERT_THAT(
+      getsockopt(sock.get(), SOL_IPV6, IP6T_SO_GET_INFO, &info, &info_size),
+      SyscallSucceeds());
 
   socklen_t orig_sz = sizeof(struct ip6t_get_entries) + info.size;
   std::unique_ptr<char[]> orig_buf(new char[orig_sz]());
@@ -302,9 +302,9 @@ TEST(IP6TablesTest, GetEntriesPreservesInterfaceInvert) {
       reinterpret_cast<struct ip6t_get_entries*>(orig_buf.get());
   snprintf(orig->name, XT_TABLE_MAXNAMELEN, "%s", kNatTablename);
   orig->size = info.size;
-  ASSERT_THAT(getsockopt(sock.get(), SOL_IPV6, IP6T_SO_GET_ENTRIES, orig,
-                         &orig_sz),
-              SyscallSucceeds());
+  ASSERT_THAT(
+      getsockopt(sock.get(), SOL_IPV6, IP6T_SO_GET_ENTRIES, orig, &orig_sz),
+      SyscallSucceeds());
 
   // Prepend one rule to the nat PREROUTING chain, which always starts at
   // offset 0. Every other hook entry and underflow shifts forward by one
@@ -328,10 +328,9 @@ TEST(IP6TablesTest, GetEntriesPreservesInterfaceInvert) {
     memcpy(restore->hook_entry, info.hook_entry, sizeof(info.hook_entry));
     memcpy(restore->underflow, info.underflow, sizeof(info.underflow));
     memcpy(restore->entries, orig->entrytable, info.size);
-    EXPECT_THAT(
-        setsockopt(sock.get(), SOL_IPV6, IP6T_SO_SET_REPLACE, restore,
-                   restore_sz),
-        SyscallSucceeds());
+    EXPECT_THAT(setsockopt(sock.get(), SOL_IPV6, IP6T_SO_SET_REPLACE, restore,
+                           restore_sz),
+                SyscallSucceeds());
   };
 
   auto install_and_check = [&sock, &info, &orig, &new_size, &new_num_entries,
@@ -373,9 +372,9 @@ TEST(IP6TablesTest, GetEntriesPreservesInterfaceInvert) {
     target->verdict = -NF_ACCEPT - 1;
     memcpy(entries + kEmptyStandardEntrySize, orig->entrytable, info.size);
 
-    ASSERT_THAT(setsockopt(sock.get(), SOL_IPV6, IP6T_SO_SET_REPLACE, repl,
-                           repl_sz),
-                SyscallSucceeds());
+    ASSERT_THAT(
+        setsockopt(sock.get(), SOL_IPV6, IP6T_SO_SET_REPLACE, repl, repl_sz),
+        SyscallSucceeds());
 
     // Restore the original table as soon as SET_REPLACE succeeds, so any
     // subsequent failure still restores cleanly.

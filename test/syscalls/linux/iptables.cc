@@ -511,9 +511,8 @@ TEST_F(IPTablesTest, GetEntriesPreservesInterfaceInvert) {
     memcpy(restore->hook_entry, info.hook_entry, sizeof(info.hook_entry));
     memcpy(restore->underflow, info.underflow, sizeof(info.underflow));
     memcpy(restore->entries, orig->entrytable, info.size);
-    EXPECT_THAT(
-        setsockopt(s_, SOL_IP, IPT_SO_SET_REPLACE, restore, restore_sz),
-        SyscallSucceeds());
+    EXPECT_THAT(setsockopt(s_, SOL_IP, IPT_SO_SET_REPLACE, restore, restore_sz),
+                SyscallSucceeds());
   };
 
   auto install_and_check = [this, &info, &orig, &new_size, &new_num_entries,
