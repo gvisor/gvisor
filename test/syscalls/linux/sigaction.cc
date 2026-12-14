@@ -206,10 +206,12 @@ void RaiseWithFpRegs(const FpRegs& set, FpRegs* got, int signo) {
   FpRegs after = {};
   uint32_t orig_fpsr = 0;
   uint32_t orig_fpcr = 0;
-  __asm__ volatile("mrs %w0, fpsr\n"
-                   "mrs %w1, fpcr\n"
-                   : "=r"(orig_fpsr), "=r"(orig_fpcr)
-                   : :);
+  __asm__ volatile(
+      "mrs %w0, fpsr\n"
+      "mrs %w1, fpcr\n"
+      : "=r"(orig_fpsr), "=r"(orig_fpcr)
+      :
+      :);
   __asm__ volatile(
       "str q0, %[saved]\n"
       "ldr q0, %[set_v0]\n"
@@ -420,7 +422,7 @@ TEST(SigactionTest, FaultEsrRecord) {
     // A write to a present read-only page is a permission fault. The page
     // stays mapped with read permission, so only the write is denied.
     void* read_only = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     TEST_PCHECK(read_only != MAP_FAILED);
     *static_cast<volatile char*>(read_only) = 1;
     TEST_PCHECK(mprotect(read_only, kPageSize, PROT_READ) == 0);
@@ -500,8 +502,8 @@ namespace {
 // header with a nonzero size. The kernel rejects that frame on sigreturn.
 void CorruptTrailerEndRecord(int, siginfo_t*, void* ctx) {
   auto* uc = reinterpret_cast<ucontext_t*>(ctx);
-  auto* trailer =
-      reinterpret_cast<uint8_t*>(&uc->uc_mcontext.__reserved) + kFpsimdRecordSize;
+  auto* trailer = reinterpret_cast<uint8_t*>(&uc->uc_mcontext.__reserved) +
+                  kFpsimdRecordSize;
   *reinterpret_cast<uint32_t*>(trailer + 4) = 16;
 }
 
