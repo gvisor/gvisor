@@ -993,15 +993,11 @@ func TestRestoreRejectsNoRootContainerDenyAttach(t *testing.T) {
 			if err != nil {
 				t.Fatalf("os.CreateTemp: %v", err)
 			}
+			defer emptyFile.Close()
 			opts := &sentryapi.RestoreOpts{
 				FilePayload:              urpc.FilePayload{Files: []*os.File{emptyFile}},
 				InitPtracePolicyOverride: tc.override,
 			}
-			defer func() {
-				if len(opts.Files) > 0 && opts.Files[0] != nil {
-					opts.Files[0].Close()
-				}
-			}()
 
 			var reply sentryapi.RestoreReply
 			err = l.ctrl.manager.Restore(opts, &reply)
