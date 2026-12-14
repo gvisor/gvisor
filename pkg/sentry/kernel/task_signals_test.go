@@ -19,6 +19,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
@@ -422,5 +423,41 @@ func TestFatalSignalPending(t *testing.T) {
 				t.Errorf("FatalSignalPending() = %t, want %t", got, tc.want)
 			}
 		})
+	}
+}
+
+// A fault is bound to the signal it raised: a signal dequeued ahead of the
+// fault signal must not report the fault in its frame, and the fault signal
+// must still report it.
+func TestOnlyTheFaultSignalCarriesTheFault(t *testing.T) {
+	task := newInitTestTask(SignalUnkillableNone)
+	fault := arch.FaultInfo{Access: hostarch.Write, PermissionFault: true}
+	task.tg.signalHandlers.mu.Lock()
+	err := task.sendSignalTimerLocked(&linux.SignalInfo{Signo: int32(linux.SIGUSR1), Code: linux.SI_USER}, false /* group */, false /* forced */, nil, arch.FaultInfo{})
+	task.tg.signalHandlers.mu.Unlock()
+	if err != nil {
+		t.Fatalf("sendSignalTimerLocked(SIGUSR1): %v", err)
+	}
+	if err := task.sendFaultSignal(&linux.SignalInfo{Signo: int32(linux.SIGSEGV), Code: linux.SEGV_ACCERR}, fault); err != nil {
+		t.Fatalf("sendFaultSignal(SIGSEGV): %v", err)
+	}
+
+	task.tg.signalHandlers.mu.Lock()
+	defer task.tg.signalHandlers.mu.Unlock()
+	got := make(map[linux.Signal]arch.FaultInfo)
+	for range 2 {
+		ps := task.dequeueSignalLocked(0)
+		if ps == nil {
+			t.Fatalf("got %d pending signals, want 2", len(got))
+		}
+		got[linux.Signal(ps.Signo)] = ps.fault
+	}
+	want := map[linux.Signal]arch.FaultInfo{linux.SIGUSR1: {}, linux.SIGSEGV: fault}
+	for sig, f := range want {
+		if g, ok := got[sig]; !ok {
+			t.Errorf("signal %v was not pending", sig)
+		} else if g != f {
+			t.Errorf("signal %v carries fault %+v, want %+v", sig, g, f)
+		}
 	}
 }

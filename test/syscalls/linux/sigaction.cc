@@ -364,10 +364,13 @@ void ResetFaultObservation() {
   fault_esr = 0;
 }
 
-void CheckFaultEsr(uint64_t ec, bool wnr, bool check_dfsc_type,
-                   uint64_t dfsc_type) {
+void CheckFaultEsr(bool reports_esr, uint64_t ec, bool wnr,
+                   bool check_dfsc_type, uint64_t dfsc_type) {
   TEST_CHECK(fault_saw_fpsimd);
-  TEST_CHECK(fault_saw_esr);
+  TEST_CHECK(fault_saw_esr == reports_esr);
+  if (!reports_esr) {
+    return;
+  }
   TEST_CHECK(((fault_esr >> kEsrECShift) & 0x3f) == ec);
   TEST_CHECK(((fault_esr >> 25) & 1) == 1);
   TEST_CHECK(((fault_esr >> 6) & 1) == (wnr ? 1 : 0));
@@ -377,7 +380,10 @@ void CheckFaultEsr(uint64_t ec, bool wnr, bool check_dfsc_type,
 }
 
 TEST(SigactionTest, FaultEsrRecord) {
-  const auto rest = [] {
+  // ptrace cannot see whether a fault was a read or a write, so gVisor
+  // leaves the ESR record out rather than report a guess.
+  const bool reports_esr = GvisorPlatform() != Platform::kPtrace;
+  const auto rest = [reports_esr] {
     struct sigaction sa = {};
     sa.sa_sigaction = RecordFault;
     sa.sa_flags = SA_SIGINFO;
@@ -395,7 +401,7 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_signo == SIGSEGV);
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(read_only));
-    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCPermission);
+    CheckFaultEsr(reports_esr, kEsrECDataAbort, true, true, kEsrDFSCPermission);
     TEST_PCHECK(munmap(read_only, kPageSize) == 0);
 
     // A write to a PROT_NONE page is a translation fault: PROT_NONE clears
@@ -410,7 +416,8 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_signo == SIGSEGV);
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(prot_none));
-    CheckFaultEsr(kEsrECDataAbort, true, true, kEsrDFSCTranslation);
+    CheckFaultEsr(reports_esr, kEsrECDataAbort, true, true,
+                  kEsrDFSCTranslation);
     TEST_PCHECK(munmap(prot_none, kPageSize) == 0);
 
     // A read from a PROT_NONE page clears WnR and is a translation fault.
@@ -424,7 +431,8 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_signo == SIGSEGV);
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(prot_none));
-    CheckFaultEsr(kEsrECDataAbort, false, true, kEsrDFSCTranslation);
+    CheckFaultEsr(reports_esr, kEsrECDataAbort, false, true,
+                  kEsrDFSCTranslation);
     TEST_PCHECK(munmap(prot_none, kPageSize) == 0);
 
     // A read with no mapping is a translation fault.
@@ -438,7 +446,8 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_signo == SIGSEGV);
     TEST_CHECK(fault_code == SEGV_MAPERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(unmapped));
-    CheckFaultEsr(kEsrECDataAbort, false, true, kEsrDFSCTranslation);
+    CheckFaultEsr(reports_esr, kEsrECDataAbort, false, true,
+                  kEsrDFSCTranslation);
     TEST_PCHECK(munmap(two_pages, kPageSize) == 0);
 
     // An instruction fetch is an instruction abort without WnR.
@@ -452,7 +461,7 @@ TEST(SigactionTest, FaultEsrRecord) {
     TEST_CHECK(fault_signo == SIGSEGV);
     TEST_CHECK(fault_code == SEGV_ACCERR);
     TEST_CHECK(fault_addr == reinterpret_cast<uint64_t>(exec_page));
-    CheckFaultEsr(kEsrECInstructionAbort, false, false, 0);
+    CheckFaultEsr(reports_esr, kEsrECInstructionAbort, false, false, 0);
     TEST_PCHECK(munmap(exec_page, kPageSize) == 0);
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));

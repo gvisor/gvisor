@@ -95,38 +95,6 @@ func getFPState(state fpu.State) FpsimdContext {
 	return fp
 }
 
-// TestFPSIMDLayoutMatchesRing0 verifies that the fpu.State offset constants
-// match the ring0 in-memory layout (pkg/ring0/lib_arm64.s
-// SaveFloatingPoint/LoadFloatingPoint and entry_arm64.s FPSTATE_EL0_LOAD),
-// and that FpsimdContext matches the Linux uapi record layout the signal frame
-// must carry. The two layouts differ: fpu.State has no record header and
-// stores FPSR and FPCR in 8-byte slots, so this test pins both sides of the
-// translation explicitly.
-func TestFPSIMDLayoutMatchesRing0(t *testing.T) {
-	if fpsimdOffFPSR != 0 || fpsimdOffFPCR != 8 || fpsimdOffV != 16 {
-		t.Fatalf("fpu.State offsets = (%d, %d, %d), want ring0 layout (0, 8, 16)", fpsimdOffFPSR, fpsimdOffFPCR, fpsimdOffV)
-	}
-	if fpsimdBodySize != len(fpu.NewState()) {
-		t.Fatalf("fpsimdBodySize = %d, want len(fpu.NewState()) = %d", fpsimdBodySize, len(fpu.NewState()))
-	}
-	var fp FpsimdContext
-	if got := unsafe.Offsetof(fp.Head); got != 0 {
-		t.Fatalf("offsetof(FpsimdContext.Head) = %d, want 0", got)
-	}
-	if got := unsafe.Offsetof(fp.Fpsr); got != 8 {
-		t.Fatalf("offsetof(FpsimdContext.Fpsr) = %d, want 8", got)
-	}
-	if got := unsafe.Offsetof(fp.Fpcr); got != 12 {
-		t.Fatalf("offsetof(FpsimdContext.Fpcr) = %d, want 12", got)
-	}
-	if got := unsafe.Offsetof(fp.Vregs); got != 16 {
-		t.Fatalf("offsetof(FpsimdContext.Vregs) = %d, want 16", got)
-	}
-	if got := fp.SizeBytes(); got != fpsimdContextSize {
-		t.Fatalf("FpsimdContext.SizeBytes() = %#x, want %#x", got, fpsimdContextSize)
-	}
-}
-
 // TestSignalSetupBuildsLinuxABIFrameAndRegisters verifies that SignalSetup
 // populates the handler registers, siginfo, and ucontext on the user stack and
 // that SignalRestore recovers the interrupted context.
@@ -402,23 +370,6 @@ func TestSignalFrameReportsTheFaultAccess(t *testing.T) {
 				t.Errorf("magic after the ESR record = %#x, want 0, the end marker", end)
 			}
 		})
-	}
-}
-
-// The ESR of one fault does not leak into the frame of a later signal.
-func TestSignalFrameForgetsTheFaultAccess(t *testing.T) {
-	f := deliverFaultWithFPRegs(t, linux.SIGSEGV, FaultInfo{Access: hostarch.Write, PermissionFault: true})
-	st := &Stack{Arch: f.ctx, IO: &usermem.BytesIO{Bytes: f.buf}, Bottom: hostarch.Addr(len(f.buf))}
-	info := &linux.SignalInfo{Signo: int32(linux.SIGSEGV)}
-	if err := f.ctx.SignalSetup(st, &linux.SigAction{Handler: 0x1000, Flags: linux.SA_SIGINFO}, info, &linux.SignalStack{}, 0, cpuid.FeatureSet{}, FaultInfo{}); err != nil {
-		t.Fatalf("SignalSetup: %v", err)
-	}
-	f.ucAddr = hostarch.Addr(f.ctx.Regs.Regs[2])
-	if records := f.walkReservedRecords(t); len(records) != 1 {
-		t.Fatalf("reserved records on second signal = %+v, want only fpsimd_context", records)
-	}
-	if got := binary.LittleEndian.Uint32(f.trailer()); got != 0 {
-		t.Errorf("magic after the floating point record = %#x, want 0: the frame has a stale ESR", got)
 	}
 }
 

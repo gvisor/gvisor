@@ -66,7 +66,7 @@ func (a Arch) Platform() string {
 // FaultInfo describes the user memory fault that caused a signal to be
 // queued, so that SignalSetup can report the fault in the signal frame
 // as Linux does. The zero value describes a signal that was not caused
-// by a fault.
+// by a fault, or a fault whose access type the platform cannot report.
 //
 // FaultInfo is bound to the exact queued signal it describes (see
 // kernel.pendingSignal): it must not be stored in task-wide state
@@ -75,7 +75,7 @@ func (a Arch) Platform() string {
 // +stateify savable
 type FaultInfo struct {
 	// Access is the access type of the fault. A value describing no
-	// access means the signal was not caused by a fault.
+	// access means the signal frame reports no fault.
 	Access hostarch.AccessType
 
 	// PermissionFault is true when the faulting page was present but the
