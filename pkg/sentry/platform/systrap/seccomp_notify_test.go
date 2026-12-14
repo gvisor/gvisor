@@ -543,15 +543,18 @@ func TestSeccompNotifyEBUSYFallsBackToPtrace(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestSeccompNotifyEBUSYChild$", "-test.v", "-test.timeout=30s")
 	cmd.Env = append(os.Environ(), seccompNotifyBusyChildEnv+"=1")
 	out, err := cmd.CombinedOutput()
-	if bytes.Contains(out, []byte("--- SKIP: TestSeccompNotifyEBUSYChild")) {
-		t.Skipf("child skipped:\n%s", out)
-	}
 	if err != nil {
 		t.Fatalf("seccomp-notify busy child failed: %v\n%s", err, out)
 	}
-	if !bytes.Contains(out, []byte("--- PASS: TestSeccompNotifyEBUSYChild")) {
-		t.Fatalf("seccomp-notify busy child did not complete:\n%s", out)
+	for line := range bytes.Lines(out) {
+		switch {
+		case bytes.HasPrefix(line, []byte("--- SKIP: TestSeccompNotifyEBUSYChild (")):
+			t.Skipf("child skipped:\n%s", out)
+		case bytes.HasPrefix(line, []byte("--- PASS: TestSeccompNotifyEBUSYChild (")):
+			return
+		}
 	}
+	t.Fatalf("seccomp-notify busy child did not complete:\n%s", out)
 }
 
 // TestSeccompNotifyEBUSYChild verifies that the stub threads of guest address
