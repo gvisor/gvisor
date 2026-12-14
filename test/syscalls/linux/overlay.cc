@@ -16,10 +16,12 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/limits.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
@@ -1750,6 +1752,35 @@ TEST_F(OverlayCopyUpTest, FileLocks) {
 
   rfile.reset();
   EXPECT_THAT(flock(wfile.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
+}
+
+TEST_F(OverlayCopyUpTest, RegularFileReadiness) {
+  ASSERT_NO_ERRNO(CreateWithContents(LowerPath("file"), "data"));
+  ASSERT_NO_ERRNO(MountOverlay());
+
+  const std::string path = MergedPath("file");
+  const std::string upper = UpperPath("file");
+  const FileDescriptor reader = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+  int epfd;
+  ASSERT_THAT(epfd = epoll_create1(0), SyscallSucceeds());
+  const FileDescriptor epoll(epfd);
+
+  auto expect_readiness = [&] {
+    pollfd pfd = {.fd = reader.get(), .events = POLLIN | POLLOUT};
+    ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(pfd.revents, POLLIN | POLLOUT);
+
+    epoll_event event = {.events = EPOLLIN};
+    EXPECT_THAT(epoll_ctl(epoll.get(), EPOLL_CTL_ADD, reader.get(), &event),
+                SyscallFailsWithErrno(EPERM));
+  };
+
+  ASSERT_THAT(access(upper.c_str(), F_OK), SyscallFailsWithErrno(ENOENT));
+  expect_readiness();
+
+  const FileDescriptor writer = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_WRONLY));
+  ASSERT_THAT(access(upper.c_str(), F_OK), SyscallSucceeds());
+  expect_readiness();
 }
 
 // Mapped memory reflects file contents across copy up even when mapped before

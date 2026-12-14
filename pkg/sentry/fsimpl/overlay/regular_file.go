@@ -19,13 +19,11 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
-	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
-	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 func (d *dentry) isRegularFile() bool {
@@ -250,64 +248,6 @@ func (fd *regularFileFD) SetStat(ctx context.Context, opts vfs.SetStatOptions) e
 // StatFS implements vfs.FileDescriptionImpl.StatFS.
 func (fd *regularFileFD) StatFS(ctx context.Context) (linux.Statfs, error) {
 	return fd.filesystem().statFS(ctx)
-}
-
-// Readiness implements waiter.Waitable.Readiness.
-func (fd *regularFileFD) Readiness(mask waiter.EventMask) waiter.EventMask {
-	ctx := context.Background()
-	wrappedFD, err := fd.getCurrentFD(ctx)
-	if err != nil {
-		// TODO(b/171089913): Just use fd.cachedFD since Readiness can't return
-		// an error. This is obviously wrong, but at least consistent with
-		// VFS1.
-		log.Warningf("overlay.regularFileFD.Readiness: currentFDLocked failed: %v", err)
-		fdIdx := fd.lockIndex()
-		fd.mu.NestedLock(fdIdx)
-		wrappedFD = fd.cachedFD
-		wrappedFD.IncRef()
-		fd.mu.NestedUnlock(fdIdx)
-	}
-	defer wrappedFD.DecRef(ctx)
-	return wrappedFD.Readiness(mask)
-}
-
-// EventRegister implements waiter.Waitable.EventRegister.
-func (fd *regularFileFD) EventRegister(e *waiter.Entry) error {
-	fdIdx := fd.lockIndex()
-	fd.mu.NestedLock(fdIdx)
-	defer fd.mu.NestedUnlock(fdIdx)
-	wrappedFD, err := fd.currentFDLocked(context.Background())
-	if err != nil {
-		// TODO(b/171089913): Just use fd.cachedFD for backward compatibility
-		// with VFS1.
-		log.Warningf("overlay.regularFileFD.EventRegister: currentFDLocked failed: %v", err)
-		wrappedFD = fd.cachedFD
-	}
-	return wrappedFD.EventRegister(e)
-}
-
-// EventUnregister implements waiter.Waitable.EventUnregister.
-func (fd *regularFileFD) EventUnregister(e *waiter.Entry) {
-	fdIdx := fd.lockIndex()
-	fd.mu.NestedLock(fdIdx)
-	defer fd.mu.NestedUnlock(fdIdx)
-	fd.cachedFD.EventUnregister(e)
-}
-
-// Epollable implements FileDescriptionImpl.Epollable.
-func (fd *regularFileFD) Epollable() bool {
-	fdIdx := fd.lockIndex()
-	fd.mu.NestedLock(fdIdx)
-	defer fd.mu.NestedUnlock(fdIdx)
-	wrappedFD, err := fd.currentFDLocked(context.Background())
-	if err != nil {
-		// TODO(b/171089913): Just use fd.cachedFD since EventRegister can't
-		// return an error. This is obviously wrong, but at least consistent
-		// with VFS1.
-		log.Warningf("overlay.regularFileFD.Epollable: currentFDLocked failed: %v", err)
-		wrappedFD = fd.cachedFD
-	}
-	return wrappedFD.Epollable()
 }
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
