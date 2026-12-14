@@ -15,6 +15,7 @@
 package mm
 
 import (
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
@@ -42,24 +44,36 @@ func inARM64MmapTestChild(t *testing.T) bool {
 	return false
 }
 
+type fixedRandReader uint64
+
+func (r fixedRandReader) Read(p []byte) (int, error) {
+	binary.NativeEndian.PutUint64(p, uint64(r))
+	return 8, nil
+}
+
 func TestARM64MmapSearchBounds(t *testing.T) {
 	if !inARM64MmapTestChild(t) {
 		return
 	}
 	defer hostarch.SetPageShiftForTesting(14)()
-	const page = 16 << 10
+	const (
+		page    = 16 << 10
+		mmapRnd = 1 << 30
+	)
+	savedRand := rand.Reader
+	rand.Reader = fixedRandReader(mmapRnd)
+	defer func() { rand.Reader = savedRand }()
 	for _, tc := range []struct {
 		name       string
 		taskSize   uintptr
 		stackLimit uint64
 		hint       hostarch.Addr
 		length     uint64
-		wantBase   hostarch.Addr
-		maxOffset  hostarch.Addr
+		want       hostarch.Addr
 	}{
-		{"VA52Legacy", 1 << 52, limits.Infinity, 0, (64 << 40) + page, 32 << 40, (32 << 40) - page},
-		{"VA36TopDownRetry", 1 << 36, 56 << 30, 0, (16 << 30) + page, 16 << 30, 0},
-		{"VA52HighHintRetry", 1 << 52, 1 << 47, 1 << 52, (1 << 52) - (32 << 40), 32 << 40, 0},
+		{"VA52Legacy", 1 << 52, limits.Infinity, 0, (64 << 40) + page, (32 << 40) + mmapRnd},
+		{"VA36TopDownRetry", 1 << 36, 56 << 30, 0, (16 << 30) + page, 16 << 30},
+		{"VA52HighHintRetry", 1 << 52, 1 << 47, 1 << 52, (1 << 52) - (32 << 40), 32 << 40},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			arch.ConfigureAddressSpace(tc.taskSize)
@@ -70,11 +84,14 @@ func TestARM64MmapSearchBounds(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if layout.BottomUpBase != tc.want {
+				t.Errorf("BottomUpBase = %#x, want %#x", layout.BottomUpBase, tc.want)
+			}
 			mm := &MemoryManager{layout: layout}
 			ctx := contexttest.WithLimitSet(context.Background(), ls)
 			got, err := mm.MMap(ctx, memmap.MMapOpts{Addr: tc.hint, Length: tc.length, Private: true})
-			if err != nil || got < tc.wantBase || got > tc.wantBase+tc.maxOffset {
-				t.Errorf("mmap = (%#x, %v), want address in [%#x, %#x]", got, err, tc.wantBase, tc.wantBase+tc.maxOffset)
+			if err != nil || got != tc.want {
+				t.Errorf("mmap = (%#x, %v), want %#x", got, err, tc.want)
 			}
 		})
 	}
