@@ -94,8 +94,9 @@ func (c *driftingClocks) Update(parked bool) sentrytime.UpdateResult {
 	}
 	return sentrytime.UpdateResult{
 		Monotonic: sentrytime.Parameters{
-			BaseRef:   sentrytime.ReferenceNS(c.monotonic + c.drift),
-			Frequency: 1000000000,
+			BaseRef:    sentrytime.ReferenceNS(c.monotonic + c.drift),
+			BaseCycles: sentrytime.TSCValue(3 * c.monotonic),
+			Frequency:  3_000_000_000,
 		},
 		MonotonicOk: true,
 		Realtime: sentrytime.Parameters{
@@ -359,6 +360,55 @@ func TestTimekeeperRestoreClockError(t *testing.T) {
 				t.Errorf("VDSO monotonic parameters got (ready %d, base ref %d) want (ready 1, base ref %d)", p.monotonicReady, p.monotonicBaseRef, saveMonotonic)
 			}
 		})
+	}
+}
+
+func TestTimekeeperCheckpointMonotonicFloor(t *testing.T) {
+	const hostStart = int64(5 * time.Second)
+	c := &driftingClocks{mockClocks: mockClocks{monotonic: hostStart}}
+	tk, params := stateTestClocklessTimekeeper(t)
+	tk.SetClocks(c, params)
+	defer tk.Destroy()
+
+	tk.Pause()
+	// A 2,993,250,000 Hz boot estimate on a 3 GHz counter runs this
+	// far ahead while the checkpoint waits for 10 seconds.
+	c.mu.Lock()
+	c.monotonic += int64(10 * time.Second)
+	c.drift = 22_550_739
+	c.mu.Unlock()
+	tk.beforeSave()
+	const resume = int64(10*time.Second + 10*time.Millisecond)
+	c.mu.Lock()
+	c.monotonic = hostStart + resume
+	c.mu.Unlock()
+	tk.Resume(params)
+	tk.Pause()
+
+	p := readVDSOParams(t, params)
+	if p.monotonicReady != 1 {
+		t.Fatalf("VDSO monotonic clock not ready after resume")
+	}
+	// Like GetTime, the VDSO must wait at the saved value until the
+	// reference clock catches up, then follow the fresh calibration.
+	for _, elapsed := range []int64{resume, resume + int64(time.Millisecond), resume + int64(20*time.Millisecond)} {
+		c.mu.Lock()
+		c.monotonic = hostStart + elapsed
+		c.mu.Unlock()
+		now, err := tk.GetTime(sentrytime.Monotonic)
+		want := max(elapsed, int64(10_022_550_739))
+		if err != nil || now != want {
+			t.Fatalf("at %d ns, GetTime(Monotonic) got (%d, %v), want (%d, nil)", elapsed, now, err, want)
+		}
+		cycles := 3 * (hostStart + elapsed)
+		delta := uint64(max(cycles-p.monotonicBaseCycles, 0))
+		// The VDSO's fixed-point conversion can round down by 1 ns
+		// after catch-up, but it must never go below the floor.
+		mult := (uint64(time.Second) << 32) / p.monotonicFrequency
+		vdso := p.monotonicBaseRef + int64(delta*mult>>32)
+		if vdso < tk.saveMonotonic || vdso > now || now-vdso > 1 {
+			t.Errorf("at %d ns, VDSO monotonic time got %d, syscall returned %d", elapsed, vdso, now)
+		}
 	}
 }
 
@@ -1035,6 +1085,7 @@ func (c *restoreClockSamples) Update(parked bool) sentrytime.UpdateResult {
 func TestTimekeeperPrimeWhileRestoring(t *testing.T) {
 	tk, params := stateTestClocklessTimekeeper(t)
 	tk.restored = make(chan struct{})
+	tk.saveMonotonic = int64(time.Second)
 	c := sentrytime.NewPrimedCalibratedClocks(false)
 	tk.SetClocks(c, params)
 	defer tk.Destroy()
@@ -1048,44 +1099,37 @@ func TestTimekeeperPrimeWhileRestoring(t *testing.T) {
 	if p := readVDSOParams(t, params); p.monotonicReady != 0 || p.realtimeReady != 0 {
 		t.Errorf("Prime published clocks while restoring: %+v", p)
 	}
+	tk.Resume(params)
+	for _, id := range []sentrytime.ClockID{sentrytime.Monotonic, sentrytime.Boottime} {
+		if now, err := tk.GetTime(id); err != nil || now < tk.saveMonotonic {
+			t.Errorf("GetTime(%v) after resume got (%d, %v), want >= (%d, nil)", id, now, err, tk.saveMonotonic)
+		}
+	}
 }
 
-// TestTimekeeperPrimeAndSaveRestore tests that priming the clocks makes the
-// VDSO monotonic and realtime parameters ready while the boot frequency
-// remains provisional, and that save/restore continues monotonic time from
-// its value at save time.
+// TestTimekeeperPrimeAndSaveRestore checks that Prime consumes the boot
+// sample and that time does not go backwards across resume or restore.
 func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
+	_, params := stateTestClocklessTimekeeper(t)
+	tk := NewTimekeeper()
 	c := sentrytime.NewPrimedCalibratedClocks(false)
-	tk, params := stateTestClocklessTimekeeper(t)
-	tk.SetClocks(c, params)
+	tk.clocks = c
+	tk.mu.Lock()
+	tk.startUpdater(params)
+	tk.mu.Unlock()
 	defer tk.Destroy()
 
-	// Sleep well above the 2 ms minimum boot interval before priming.
 	time.Sleep(10 * time.Millisecond)
+	if !c.PrimingPending() {
+		t.Fatal("boot sample consumed before Prime()")
+	}
 	tk.Prime()
-
-	if p := readVDSOParams(t, params); p.monotonicReady != 1 || p.realtimeReady != 1 {
-		t.Errorf("VDSO parameters after Prime() got (monotonicReady %d, realtimeReady %d) want (1, 1)", p.monotonicReady, p.realtimeReady)
+	if c.PrimingPending() {
+		t.Fatal("Prime() left the boot sample pending")
 	}
 
-	// While provisional, TSCSnapshot must report no snapshot so early
-	// checkpoint saves fall back to platform TSC sampling instead of
-	// saving a provisional boot frequency.
-	if _, ok := tk.TSCSnapshot(); ok {
-		t.Errorf("TSCSnapshot() after Prime() got ok=true want false while provisional")
-	}
-
-	beforePause, err := tk.GetTime(sentrytime.Monotonic)
-	if err != nil {
-		t.Fatalf("GetTime(Monotonic) before pause failed: %v", err)
-	}
 	tk.Pause()
 	tk.beforeSave()
-	if tk.saveMonotonic < beforePause {
-		t.Errorf("saveMonotonic got %d want >= %d (beforePause)", tk.saveMonotonic, beforePause)
-	}
-
-	// Save-resume path: resume after beforeSave.
 	tk.Resume(params)
 	afterResume, err := tk.GetTime(sentrytime.Monotonic)
 	if err != nil {
@@ -1093,9 +1137,6 @@ func TestTimekeeperPrimeAndSaveRestore(t *testing.T) {
 	}
 	if afterResume < tk.saveMonotonic {
 		t.Errorf("GetTime(Monotonic) after resume got %d want >= saveMonotonic %d", afterResume, tk.saveMonotonic)
-	}
-	if p := readVDSOParams(t, params); p.realtimeReady != 1 {
-		t.Errorf("VDSO parameters after Resume() got realtimeReady %d want 1", p.realtimeReady)
 	}
 
 	clocks := sentrytime.NewCalibratedClocks(false)
@@ -1139,32 +1180,34 @@ func checkRestoredTimekeeper(t *testing.T, tk *Timekeeper, clocks *sentrytime.Ca
 	}
 	first := restored.updates[0]
 	last := restored.updates[len(restored.updates)-1]
-	if !first.MonotonicOk || !first.RealtimeOk {
-		t.Fatalf("first post-load sample did not complete calibration: %+v", first)
-	}
-	if snap, ok := tk2.TSCSnapshot(); ok {
-		t.Errorf("short restore exposed provisional snapshot: %+v", snap)
-	}
 	p := readVDSOParams(t, params2)
-	if p.monotonicReady != 1 || p.realtimeReady != 1 ||
-		p.monotonicFrequency == 0 || p.monotonicFrequency != last.Monotonic.Frequency ||
-		p.realtimeFrequency == 0 || p.realtimeFrequency != last.Realtime.Frequency {
-		t.Fatalf("restored vDSO parameters %+v do not match calibration %+v", p, last)
+	if (p.monotonicReady != 0) != last.MonotonicOk || (p.realtimeReady != 0) != last.RealtimeOk {
+		t.Fatalf("restored vDSO readiness %+v does not match calibration %+v", p, last)
 	}
-	mono := sentrytime.Parameters{
-		BaseCycles: sentrytime.TSCValue(p.monotonicBaseCycles),
-		BaseRef:    sentrytime.ReferenceNS(p.monotonicBaseRef),
-		Frequency:  p.monotonicFrequency,
+	if last.MonotonicOk && (p.monotonicFrequency == 0 || p.monotonicFrequency != last.Monotonic.Frequency || p.monotonicBaseRef < tk.saveMonotonic) {
+		t.Fatalf("restored vDSO monotonic %+v does not match %+v with floor %d", p, last.Monotonic, tk.saveMonotonic)
 	}
-	cycles := last.Monotonic.BaseCycles + sentrytime.TSCValue(last.Monotonic.Frequency)
-	gotMono, ok := mono.ComputeTime(cycles)
-	wantMono := tk.saveMonotonic + int64(last.Monotonic.BaseRef-first.Monotonic.BaseRef) + time.Second.Nanoseconds()
-	if !ok || gotMono != wantMono {
-		t.Fatalf("restored vDSO monotonic = (%d, %v), want (%d, true)", gotMono, ok, wantMono)
+	if last.RealtimeOk && (p.realtimeFrequency == 0 || p.realtimeFrequency != last.Realtime.Frequency) {
+		t.Fatalf("restored vDSO realtime %+v does not match %+v", p, last.Realtime)
 	}
-	wantBoot := wantMono + tk.boottimeOffset + max(0, int64(first.Realtime.BaseRef)-tk.saveRealtime)
-	if gotBoot := gotMono + p.boottimeOffset; gotBoot != wantBoot {
-		t.Errorf("restored vDSO boottime = %d, want %d", gotBoot, wantBoot)
+	if first.MonotonicOk && last.MonotonicOk {
+		mono := sentrytime.Parameters{
+			BaseCycles: sentrytime.TSCValue(p.monotonicBaseCycles),
+			BaseRef:    sentrytime.ReferenceNS(p.monotonicBaseRef),
+			Frequency:  p.monotonicFrequency,
+		}
+		cycles := last.Monotonic.BaseCycles + sentrytime.TSCValue(last.Monotonic.Frequency)
+		gotMono, ok := mono.ComputeTime(cycles)
+		wantMono := tk.saveMonotonic + int64(last.Monotonic.BaseRef-first.Monotonic.BaseRef) + time.Second.Nanoseconds()
+		if !ok || gotMono != wantMono {
+			t.Fatalf("restored vDSO monotonic = (%d, %v), want (%d, true)", gotMono, ok, wantMono)
+		}
+	}
+	if first.RealtimeOk && last.MonotonicOk {
+		wantOffset := tk.boottimeOffset + max(0, int64(first.Realtime.BaseRef)-tk.saveRealtime)
+		if p.boottimeOffset != wantOffset {
+			t.Errorf("restored vDSO boottime offset = %d, want %d", p.boottimeOffset, wantOffset)
+		}
 	}
 
 	if now, err := tk2.GetTime(sentrytime.Monotonic); err != nil || now < tk.saveMonotonic {

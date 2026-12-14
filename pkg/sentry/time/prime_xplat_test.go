@@ -601,6 +601,86 @@ func TestPrimeClockRejectsShortSecondarySamplePair(t *testing.T) {
 	}
 }
 
+func TestRejectedBootSampleKeepsRealtimeOnReference(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, step := range []stdtime.Duration{20 * stdtime.Millisecond, 2 * stdtime.Second} {
+		t.Run(step.String(), func(t *testing.T) {
+			fake := &fakePrimedRefClocks{cycles: 20_000_000}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+			fake.cycles = 0
+			fake.advance(stdtime.Millisecond, freq)
+			if res := p.Update(true); res.MonotonicOk || res.RealtimeOk || !p.PrimingPending() {
+				t.Fatalf("early update did not leave priming pending: %+v", res)
+			}
+			fake.advance(4*stdtime.Millisecond, freq)
+			fake.stepRealtime(step)
+			if res := p.Update(false); res.MonotonicOk || res.RealtimeOk || p.PrimingPending() {
+				t.Fatalf("rejected boot sample published a clock or left priming pending: %+v", res)
+			}
+			if snap, ok := p.TSCSnapshot(); ok {
+				t.Fatalf("snapshot accepted a short realtime pair: %+v", snap)
+			}
+			fake.advance(stdtime.Millisecond, freq)
+			if res := p.Update(true); res.RealtimeOk {
+				t.Fatalf("short resume published realtime: %+v", res.Realtime)
+			}
+			if now, err := p.GetTime(Realtime); err != nil || now != int64(fake.realNS) {
+				t.Fatalf("realtime fallback = (%d, %v), want (%d, nil)", now, err, fake.realNS)
+			}
+			fake.advance(ApproxUpdateInterval-stdtime.Millisecond, freq)
+			if res := p.Update(false); !res.RealtimeOk || res.Realtime.Frequency != freq {
+				t.Fatalf("realtime did not recover after a full interval: %+v", res)
+			}
+			if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq {
+				t.Fatalf("recovered snapshot = (%+v, %v), want %d Hz", snap, ok, freq)
+			}
+		})
+	}
+}
+
+func TestRealtimeStepAfterBootRejectionRestartsCalibration(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, tc := range []struct {
+		name  string
+		delay stdtime.Duration
+		step  stdtime.Duration
+	}{
+		{"backward", ApproxUpdateInterval, -2 * stdtime.Second},
+		{"forward", ApproxUpdateInterval, 20 * stdtime.Millisecond},
+		{"short_resume", 4 * stdtime.Millisecond, 2 * stdtime.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakePrimedRefClocks{cycles: 20_000_000, realNS: 1_700_000_000_000_000_000}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+			fake.cycles = 0
+			fake.advance(4*stdtime.Millisecond, freq)
+			if res := p.Update(true); res.MonotonicOk || res.RealtimeOk || p.PrimingPending() {
+				t.Fatalf("boot seed was not rejected: %+v", res)
+			}
+			fake.stepRealtime(tc.step)
+			fake.advance(tc.delay, freq)
+			if res := p.Update(tc.delay < ApproxUpdateInterval); res.RealtimeOk {
+				t.Fatalf("published a rate spanning a wall-clock step: %+v", res.Realtime)
+			}
+			if snap, ok := p.TSCSnapshot(); ok {
+				t.Fatalf("snapshot spanned a wall-clock step: %+v", snap)
+			}
+			if got, err := p.GetTime(Realtime); err != nil || got != int64(fake.realNS) {
+				t.Fatalf("realtime fallback = (%d, %v), want (%d, nil)", got, err, fake.realNS)
+			}
+			for range 2 {
+				fake.advance(ApproxUpdateInterval, freq)
+				if res := p.Update(false); !res.RealtimeOk || res.Realtime.Frequency != freq {
+					t.Fatalf("expected a clean post-step calibration, got %+v", res)
+				}
+				if snap, ok := p.TSCSnapshot(); !ok || snap.Frequency != freq || snap.RealtimeNsec != uint64(fake.realNS) {
+					t.Fatalf("post-step snapshot = (%+v, %v), want %d Hz at %d", snap, ok, freq, fake.realNS)
+				}
+			}
+		})
+	}
+}
+
 func TestRealtimeFallbackWithoutCalibrationSample(t *testing.T) {
 	fake := &fakePrimedRefClocks{realNS: 1_700_000_000_000_000_000, fail: new(Realtime)}
 	c := newFakeCalibratedClocks(fake, false)
@@ -846,6 +926,92 @@ func TestPrimeClockProvisionalSaveResumePreservesMonotonicity(t *testing.T) {
 			res3 := p.Update(false)
 			if _, ok := p.TSCSnapshot(); !ok || !res3.MonotonicRawOk {
 				t.Fatalf("first full interval failed to calibrate: %+v", res3)
+			}
+		})
+	}
+}
+
+func TestResumeDuringBootCorrection(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, delay := range []stdtime.Duration{10 * stdtime.Millisecond, 2 * ApproxUpdateInterval} {
+		t.Run(delay.String(), func(t *testing.T) {
+			for _, seed := range []uint64{freq - freq/500, freq + freq/500} {
+				fake := &fakePrimedRefClocks{}
+				p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+				fake.advance(15*stdtime.Millisecond, seed)
+				if res := p.Update(true); !res.MonotonicOk {
+					t.Fatalf("failed to prime monotonic with %d Hz", seed)
+				}
+				fake.advance(ApproxUpdateInterval, freq)
+				res := p.Update(false)
+				if !res.MonotonicOk || res.Monotonic.BaseRef == fake.monoNS {
+					t.Fatalf("expected active boot correction, got %+v", res)
+				}
+
+				fake.advance(10*stdtime.Millisecond, freq)
+				lastRead, ok := res.Monotonic.ComputeTime(fake.Cycles())
+				if !ok {
+					t.Fatal("monotonic read overflowed before refinement")
+				}
+				fake.advance(stdtime.Millisecond, freq)
+				projected, ok := res.Monotonic.ComputeTime(fake.Cycles())
+				res = p.Update(true)
+				if !ok || !res.MonotonicOk || int64(res.Monotonic.BaseRef) != projected || projected < lastRead {
+					t.Fatalf("refinement with seed %d Hz: got %+v, want continuous time %d", seed, res.Monotonic, projected)
+				}
+
+				fake.advance(delay, freq)
+				lastRead, ok = res.Monotonic.ComputeTime(fake.Cycles())
+				if !ok {
+					t.Fatal("monotonic read overflowed before pause")
+				}
+				p.Park()
+				fake.advance(stdtime.Millisecond, freq)
+				res = p.Update(true)
+				want := max(lastRead, int64(fake.monoNS))
+				if got, err := p.GetTime(Monotonic); err != nil || got != want {
+					t.Fatalf("resume with seed %d Hz: monotonic = (%d, %v), want (%d, nil)", seed, got, err, want)
+				}
+				if res.MonotonicOk != (int64(fake.monoNS) >= lastRead) {
+					t.Fatalf("resume with seed %d Hz: last read %d, reference %d, got %+v", seed, lastRead, fake.monoNS, res)
+				}
+				if res.MonotonicOk && (int64(res.Monotonic.BaseRef) != want || res.Monotonic.Frequency != freq) {
+					t.Fatalf("resume with seed %d Hz: got %+v, want %d ns at %d Hz", seed, res.Monotonic, want, freq)
+				}
+				fake.advance(ApproxUpdateInterval, freq)
+				if res := p.Update(false); !res.MonotonicOk || res.Monotonic.BaseRef != fake.monoNS || res.Monotonic.Frequency != freq {
+					t.Fatalf("after catch-up with seed %d Hz: got %+v, want %d ns at %d Hz", seed, res, fake.monoNS, freq)
+				}
+			}
+		})
+	}
+}
+
+func TestIdleWakeRebasesBootCorrection(t *testing.T) {
+	const freq = 3_000_000_000
+	for _, idle := range []stdtime.Duration{ApproxUpdateInterval, 60 * stdtime.Second, 180 * stdtime.Second} {
+		t.Run(idle.String(), func(t *testing.T) {
+			fake := &fakePrimedRefClocks{}
+			p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+			fake.advance(15*stdtime.Millisecond, freq-freq/500)
+			if res := p.Update(true); !res.MonotonicOk {
+				t.Fatal("failed to prime monotonic")
+			}
+			fake.advance(ApproxUpdateInterval, freq)
+			if res := p.Update(false); !res.MonotonicOk || res.Monotonic.BaseRef == fake.monoNS {
+				t.Fatalf("expected active boot correction, got %+v", res)
+			}
+			p.Park()
+			for range idle / stdtime.Second {
+				fake.advance(stdtime.Second, freq)
+			}
+			res := p.Update(true)
+			if !res.MonotonicOk || res.Monotonic.BaseRef != fake.monoNS || res.Monotonic.Frequency != freq {
+				t.Fatalf("idle wake = %+v, want ready at %d ns and %d Hz", res, fake.monoNS, freq)
+			}
+			fake.advance(500*stdtime.Millisecond, freq)
+			if got, ok := res.Monotonic.ComputeTime(fake.Cycles()); !ok || got != int64(fake.monoNS) {
+				t.Fatalf("monotonic after wake = (%d, %v), want %d ns", got, ok, fake.monoNS)
 			}
 		})
 	}
