@@ -260,7 +260,7 @@ func (d *lazySysDir) openIPv4DevicePolicyDir(ctx context.Context, rp *vfs.Resolv
 		return nil, err
 	}
 	children := make(map[string]kernfs.Inode)
-	for _, name := range sysSubdirs(d.path) {
+	for _, name := range sysSubdirs(d.path, d.k.RootNetworkNamespace().Stack()) {
 		child, err := d.StaticDirectory.Lookup(ctx, name)
 		if err != nil {
 			panic(fmt.Sprintf("missing static device policy directory %q: %v", name, err))

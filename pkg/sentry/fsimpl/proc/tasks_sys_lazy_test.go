@@ -123,7 +123,9 @@ func TestSysDirMkdir(t *testing.T) {
 }
 
 // TestSysDirTree checks that every directory in /proc/sys has the right link
-// count, and that lazySysDirs are never empty (see lazySysDir.HasChildren).
+// count, that lazySysDirs are never empty (see lazySysDir.HasChildren), and
+// that every file listed in /proc/sys can be opened. inet.TestStack is not a
+// netstack, so the "stack" case also covers stacks such as hostinet.
 func TestSysDirTree(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -156,11 +158,21 @@ func TestSysDirTree(t *testing.T) {
 				}
 				subdirs := 0
 				for _, d := range dirents {
-					if d.Name == "." || d.Name == ".." || d.Type != linux.DT_DIR {
+					if d.Name == "." || d.Name == ".." {
 						continue
 					}
-					subdirs++
-					walk(path.Join(p, d.Name))
+					child := path.Join(p, d.Name)
+					if d.Type == linux.DT_DIR {
+						subdirs++
+						walk(child)
+						continue
+					}
+					fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(child), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+					if err != nil {
+						t.Errorf("OpenAt(%s): %v", child, err)
+						continue
+					}
+					fd.DecRef(s.Ctx)
 				}
 				stat, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot(p), &vfs.StatOptions{Mask: linux.STATX_NLINK})
 				if err != nil {
@@ -190,9 +202,10 @@ func TestSysDirLinkCountBeforePopulate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StatAt(%s): %v", p, err)
 	}
-	// ipv6 has two subdirectories, conf and neigh.
-	if stat.Nlink != 4 {
-		t.Errorf("%s has link count %d, want 4", p, stat.Nlink)
+	// inet.TestStack is not a netstack, so ipv6 has a single subdirectory,
+	// conf.
+	if stat.Nlink != 3 {
+		t.Errorf("%s has link count %d, want 3", p, stat.Nlink)
 	}
 	if sysDirAt(t, s, p).populated.Load() {
 		t.Errorf("StatAt(%s) populated the directory", p)
