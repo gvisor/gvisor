@@ -3655,6 +3655,29 @@ struct VethRequest GetShortPeerVethRequest(uint32_t seq, const char* ifname) {
   return req;
 }
 
+// Builds a veth create that sets IFLA_MTU and has no VETH_INFO_PEER, like
+// "ip link add NAME mtu MTU type veth".
+struct VethRequest GetVethRequestWithoutPeer(uint32_t seq, const char* ifname,
+                                             uint32_t mtu) {
+  struct VethRequest req = {};
+  req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+  req.hdr.nlmsg_type = RTM_NEWLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+  req.hdr.nlmsg_seq = seq;
+  req.ifm.ifi_family = AF_UNSPEC;
+  req.ifm.ifi_index = 0;
+
+  addattr(&req.hdr, sizeof(req), IFLA_IFNAME, ifname, strlen(ifname));
+  addattr(&req.hdr, sizeof(req), IFLA_MTU, &mtu, sizeof(mtu));
+
+  struct rtattr* linkinfo = NLMSG_TAIL(&req.hdr);
+  addattr(&req.hdr, sizeof(req), IFLA_LINKINFO, nullptr, 0);
+  addattr(&req.hdr, sizeof(req), IFLA_INFO_KIND, "veth", 4);
+  linkinfo->rta_len = (uint64_t)NLMSG_TAIL(&req.hdr) - (uint64_t)linkinfo;
+
+  return req;
+}
+
 struct BridgeRequest {
   struct nlmsghdr hdr;
   struct ifinfomsg ifm;
@@ -4053,6 +4076,38 @@ TEST(NetlinkRouteTest, VethAddUnnamedPeer) {
   }
   EXPECT_EQ(link_kinds["vethdev"], "veth");
   EXPECT_EQ(link_kinds["veth0"], "veth");
+}
+
+// Without VETH_INFO_PEER, Linux's veth_newlink creates the peer from the
+// request's own attributes, so both ends get the requested MTU.
+TEST(NetlinkRouteTest, VethAddWithoutPeerSetsBothMTUs) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  constexpr uint32_t kMtu = 1400;
+  VethRequest req = GetVethRequestWithoutPeer(kSeq, "veth1", kMtu);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+
+  std::vector<Link> links = ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(fd));
+  int veths = 0;
+  for (const Link& link : links) {
+    if (link.kind != "veth") {
+      continue;
+    }
+    ++veths;
+    EXPECT_EQ(link.mtu, kMtu) << link.name;
+  }
+  EXPECT_EQ(veths, 2);
 }
 
 // Returns whether a socket can bind to addr. Linux allows that only once addr

@@ -768,6 +768,14 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 		}
 	}
 
+	if peerLinkAttrs == nil {
+		// Without VETH_INFO_PEER, Linux's veth_newlink creates the peer
+		// from the request's own attributes, so the peer gets its MTU.
+		if v, ok := linkAttrs[linux.IFLA_MTU]; ok {
+			peerLinkAttrs = map[uint16]nlmsg.BytesView{linux.IFLA_MTU: v}
+		}
+	}
+
 	dstNs, sysErr := s.lockSrcAndDst(ctx, linkAttrs)
 	if sysErr != nil {
 		return sysErr
