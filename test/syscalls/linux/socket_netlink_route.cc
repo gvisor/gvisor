@@ -37,6 +37,7 @@
 #include <linux/if_arp.h>
 #include <linux/if_ether.h>
 #include <linux/if_link.h>
+#include <linux/if_tun.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include <linux/veth.h>
@@ -3654,6 +3655,29 @@ struct VethRequest GetShortPeerVethRequest(uint32_t seq, const char* ifname) {
   return req;
 }
 
+// Builds a veth create that sets IFLA_MTU and has no VETH_INFO_PEER, like
+// "ip link add NAME mtu MTU type veth".
+struct VethRequest GetVethRequestWithoutPeer(uint32_t seq, const char* ifname,
+                                             uint32_t mtu) {
+  struct VethRequest req = {};
+  req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
+  req.hdr.nlmsg_type = RTM_NEWLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+  req.hdr.nlmsg_seq = seq;
+  req.ifm.ifi_family = AF_UNSPEC;
+  req.ifm.ifi_index = 0;
+
+  addattr(&req.hdr, sizeof(req), IFLA_IFNAME, ifname, strlen(ifname));
+  addattr(&req.hdr, sizeof(req), IFLA_MTU, &mtu, sizeof(mtu));
+
+  struct rtattr* linkinfo = NLMSG_TAIL(&req.hdr);
+  addattr(&req.hdr, sizeof(req), IFLA_LINKINFO, nullptr, 0);
+  addattr(&req.hdr, sizeof(req), IFLA_INFO_KIND, "veth", 4);
+  linkinfo->rta_len = (uint64_t)NLMSG_TAIL(&req.hdr) - (uint64_t)linkinfo;
+
+  return req;
+}
+
 struct BridgeRequest {
   struct nlmsghdr hdr;
   struct ifinfomsg ifm;
@@ -4052,6 +4076,38 @@ TEST(NetlinkRouteTest, VethAddUnnamedPeer) {
   }
   EXPECT_EQ(link_kinds["vethdev"], "veth");
   EXPECT_EQ(link_kinds["veth0"], "veth");
+}
+
+// Without VETH_INFO_PEER, Linux's veth_newlink creates the peer from the
+// request's own attributes, so both ends get the requested MTU.
+TEST(NetlinkRouteTest, VethAddWithoutPeerSetsBothMTUs) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  constexpr uint32_t kMtu = 1400;
+  VethRequest req = GetVethRequestWithoutPeer(kSeq, "veth1", kMtu);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+
+  std::vector<Link> links = ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(fd));
+  int veths = 0;
+  for (const Link& link : links) {
+    if (link.kind != "veth") {
+      continue;
+    }
+    ++veths;
+    EXPECT_EQ(link.mtu, kMtu) << link.name;
+  }
+  EXPECT_EQ(veths, 2);
 }
 
 // Returns whether a socket can bind to addr. Linux allows that only once addr
@@ -5710,6 +5766,107 @@ TEST(NetlinkRouteTest, LinkDownIPv6MulticastGroups) {
   EXPECT_EQ(addr->nlmsg_seq, 0u);
 }
 
+TEST(NetlinkRouteTest, LoopbackIPv6BelowMinimumMTU) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  const DisableSave ds;
+
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const std::string addr = AddrBytes(AF_INET6, "::1");
+  ASSERT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+
+  MtuRequest req = GetMtuRequest(lo, RTM_SETLINK, 1279);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  EXPECT_FALSE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+
+  // Linux permits an explicit address on loopback even below 1280. A
+  // further MTU change below the minimum removes that address again.
+  ASSERT_NO_ERRNO(
+      LinkAddLocalAddr(fd, lo.index, AF_INET6, 128, addr.data(), addr.size()));
+  ASSERT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  req = GetMtuRequest(lo, RTM_SETLINK, 1278);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  EXPECT_FALSE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, 0, IFF_UP));
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
+  EXPECT_FALSE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  req = GetMtuRequest(lo, RTM_SETLINK, 1280);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  EXPECT_FALSE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, 0, IFF_UP));
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
+  EXPECT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 128, addr)));
+}
+
+// Setting an interface's MTU below the IPv6 minimum MTU (1280) removes its
+// IPv6 addresses and routes, like Linux's addrconf_ifdown. The kernel removes
+// them rather than the request, so the notifications carry port ID 0 and
+// sequence number 0.
+TEST(NetlinkRouteTest, MTUBelowMinimumIPv6MulticastGroups) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  FileDescriptor tun_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/net/tun", O_RDWR));
+  struct ifreq ifr = {};
+  ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
+  ASSERT_THAT(ioctl(tun_fd.get(), TUNSETIFF, &ifr), SyscallSucceeds());
+  ASSERT_THAT(ioctl(tun_fd.get(), TUNGETIFF, &ifr), SyscallSucceeds());
+  const Link tun_link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(ifr.ifr_name));
+  ASSERT_NO_ERRNO(LinkChangeFlags(tun_link.index, IFF_UP, IFF_UP));
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  const std::string addr = AddrBytes(AF_INET6, "fd00::1");
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(fd, tun_link.index, AF_INET6,
+                                   /*prefixlen=*/128, addr.data(),
+                                   addr.size()));
+
+  struct sockaddr_nl sa = {};
+  sa.nl_family = AF_NETLINK;
+  sa.nl_groups = RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE;
+  FileDescriptor mcast_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &sa));
+
+  MtuRequest req = GetMtuRequest(tun_link, RTM_SETLINK, 1279);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+
+  auto msgs = DrainNetlinkMessages(mcast_fd);
+
+  const struct nlmsghdr* route = FindRouteMessage(
+      msgs, RTM_DELROUTE, AF_INET6, tun_link.index, /*prefixlen=*/128, addr);
+  ASSERT_NE(route, nullptr) << "no RTM_DELROUTE for fd00::1/128";
+  EXPECT_EQ(route->nlmsg_pid, 0u);
+  EXPECT_EQ(route->nlmsg_seq, 0u);
+
+  const struct nlmsghdr* deladdr = FindAddrMessage(
+      msgs, RTM_DELADDR, AF_INET6, tun_link.index, /*prefixlen=*/128, addr);
+  ASSERT_NE(deladdr, nullptr) << "no RTM_DELADDR for fd00::1/128";
+  EXPECT_EQ(deladdr->nlmsg_pid, 0u);
+  EXPECT_EQ(deladdr->nlmsg_seq, 0u);
+}
+
 // Creates a veth pair in the current network namespace, brings both ends up,
 // and returns their interface indices.
 PosixErrorOr<std::pair<int, int>> UpVethPair() {
@@ -5724,6 +5881,46 @@ PosixErrorOr<std::pair<int, int>> UpVethPair() {
   RETURN_IF_ERRNO(LinkChangeFlags(veth1, IFF_UP, IFF_UP));
   RETURN_IF_ERRNO(LinkChangeFlags(veth2, IFF_UP, IFF_UP));
   return std::make_pair(veth1, veth2);
+}
+
+TEST(NetlinkRouteTest, VethIPv6MinimumMTU) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  const DisableSave ds;
+
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  const int peer = ASSERT_NO_ERRNO_AND_VALUE(UpVethPair()).second;
+  const Link link = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName("veth1"));
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const std::string addr = AddrBytes(AF_INET6, "fd00::1");
+  ASSERT_NO_ERRNO(
+      LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(), addr.size()));
+  ASSERT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, link.index, 64, addr)));
+
+  MtuRequest req = GetMtuRequest(link, RTM_SETLINK, 1279);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  EXPECT_FALSE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, link.index, 64, addr)));
+  EXPECT_THAT(
+      LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(), addr.size()),
+      PosixErrorIs(EINVAL, _));
+  const std::string peer_addr = AddrBytes(AF_INET6, "fd00::2");
+  EXPECT_NO_ERRNO(LinkAddLocalAddr(fd, peer, AF_INET6, 64, peer_addr.data(),
+                                   peer_addr.size()));
+
+  req = GetMtuRequest(link, RTM_SETLINK, 1280);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  EXPECT_NO_ERRNO(
+      LinkAddLocalAddr(fd, link.index, AF_INET6, 64, addr.data(), addr.size()));
 }
 
 // A new route to a destination that already has a route through another

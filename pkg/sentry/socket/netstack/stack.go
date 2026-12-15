@@ -418,8 +418,34 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 			if nicInfo.MTU == mtu {
 				continue
 			}
-			if err := src.Stack.SetNICMTU(id, mtu); err != nil {
+			wasIPv6Blocked := src.Stack.NICIPv6Blocked(id)
+			removed, err := src.Stack.SetNICMTU(id, mtu)
+			if err != nil {
 				return syserr.TranslateNetstackError(err)
+			}
+			if nicInfo.Flags.Loopback && mtu < header.IPv6MinimumMTU {
+				// Loopback keeps its IPv6 endpoint for explicit address
+				// assignments, but each MTU change below the minimum
+				// applies the same address policy as link down.
+				src.removeIPv6Addrs(ctx, id, src.Stack.AllAddressInfo()[id])
+				changed = true
+				continue
+			}
+			// The kernel, not the request, removes these routes and
+			// addresses, so their notifications carry port ID 0 and
+			// sequence number 0.
+			removedCtx := inet.WithNetlinkOrigin(ctx, inet.NetlinkOrigin{})
+			for _, rt := range removed.RemovedRoutes {
+				src.sendRouteEvent(removedCtx, rt, false, 0)
+			}
+			for _, addr := range removed.RemovedAddresses {
+				src.sendAddressEvent(removedCtx, id, makeInterfaceAddr(addr), false)
+			}
+			// A return from below the IPv6 minimum MTU on an up interface assigns its link-local address again.
+			if wasIPv6Blocked && nicInfo.Flags.Up {
+				if err := src.addrconfInitAutoAddrs(ctx, id); err != nil {
+					return err
+				}
 			}
 			changed = true
 		case linux.IFLA_TXQLEN:
@@ -554,7 +580,7 @@ func (s *Stack) addrconfInitAutoAddrs(ctx context.Context, id tcpip.NICID) *syse
 		return syserr.ErrUnknownNICID
 	}
 	if nicInfo.Flags.Loopback {
-		return s.addLoopbackAddrs(ctx, id)
+		return s.addLoopbackAddrs(ctx, id, nicInfo.MTU)
 	}
 	return s.addLinkLocalAddr(ctx, id, nicInfo.LinkAddress)
 }
@@ -582,9 +608,12 @@ var loopbackAddrs = []tcpip.ProtocolAddress{
 // just as for any other address.
 //
 // An address that is already assigned (ErrDuplicateAddress) is left as it is.
-func (s *Stack) addLoopbackAddrs(ctx context.Context, id tcpip.NICID) *syserr.Error {
+func (s *Stack) addLoopbackAddrs(ctx context.Context, id tcpip.NICID, mtu uint32) *syserr.Error {
+	if mtu < header.IPv6MinimumMTU {
+		s.removeIPv6Addrs(ctx, id, s.Stack.AllAddressInfo()[id])
+	}
 	for _, pa := range loopbackAddrs {
-		if pa.Protocol == ipv6.ProtocolNumber && !s.SupportsIPv6() {
+		if pa.Protocol == ipv6.ProtocolNumber && (mtu < header.IPv6MinimumMTU || !s.SupportsIPv6()) {
 			continue
 		}
 		if err := s.addInterfaceAddr(ctx, id, pa); err != nil && err != syserr.ErrDuplicateAddress {
@@ -596,10 +625,10 @@ func (s *Stack) addLoopbackAddrs(ctx context.Context, id tcpip.NICID) *syserr.Er
 
 // addLinkLocalAddr adds the EUI-64 IPv6 link-local address of linkAddr and its
 // fe80::/64 route, like Linux's addrconf_dev_config. It is a no-op when IPv6 is
-// unsupported, linkAddr is not a unicast Ethernet address, or the address
-// already exists.
+// unsupported, the NIC's MTU stops IPv6, linkAddr is not a unicast Ethernet
+// address, or the address already exists.
 func (s *Stack) addLinkLocalAddr(ctx context.Context, id tcpip.NICID, linkAddr tcpip.LinkAddress) *syserr.Error {
-	if !s.SupportsIPv6() || !header.IsValidUnicastEthernetAddress(linkAddr) {
+	if !s.SupportsIPv6() || s.Stack.NICIPv6Blocked(id) || !header.IsValidUnicastEthernetAddress(linkAddr) {
 		return nil
 	}
 	pa := tcpip.ProtocolAddress{
@@ -736,6 +765,14 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 				defer ns.DecRef(ctx)
 				peerStack = ns.Stack().(*Stack)
 			}
+		}
+	}
+
+	if peerLinkAttrs == nil {
+		// Without VETH_INFO_PEER, Linux's veth_newlink creates the peer
+		// from the request's own attributes, so the peer gets its MTU.
+		if v, ok := linkAttrs[linux.IFLA_MTU]; ok {
+			peerLinkAttrs = map[uint16]nlmsg.BytesView{linux.IFLA_MTU: v}
 		}
 	}
 

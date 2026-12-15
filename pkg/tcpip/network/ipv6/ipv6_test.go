@@ -3056,11 +3056,12 @@ func TestFragmentationErrors(t *testing.T) {
 
 			pkt := iptestutil.MakeRandPkt(ft.transHdrLen, extraHeaderReserve+header.IPv6MinimumSize, []int{ft.payloadSize}, header.IPv6ProtocolNumber)
 			defer pkt.DecRef()
-			ep := iptestutil.NewMockLinkEndpoint(ft.mtu, ft.mockError, ft.allowPackets)
+			ep := iptestutil.NewMockLinkEndpoint(max(ft.mtu, header.IPv6MinimumMTU), ft.mockError, ft.allowPackets)
 			defer ep.Close()
 
 			r := buildRoute(t, c, ep)
 			defer r.Release()
+			ep.SetMTU(ft.mtu)
 			err := r.WritePacket(stack.NetworkHeaderParams{
 				Protocol: tcp.ProtocolNumber,
 				TTL:      ttl,

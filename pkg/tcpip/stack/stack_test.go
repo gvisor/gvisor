@@ -91,7 +91,7 @@ func TestNICMTULimitsSurviveMove(t *testing.T) {
 		{mtu: 2000, wantMTU: 2000},
 		{mtu: 2001, wantMTU: 2000, wantErr: &tcpip.ErrInvalidOptionValue{}},
 	} {
-		if err := dst.SetNICMTU(id, test.mtu); !cmp.Equal(err, test.wantErr) {
+		if _, err := dst.SetNICMTU(id, test.mtu); !cmp.Equal(err, test.wantErr) {
 			t.Errorf("SetNICMTU(%d, %d) = %v, want %v", id, test.mtu, err, test.wantErr)
 		}
 		if got := ep.MTU(); got != test.wantMTU {
@@ -103,7 +103,7 @@ func TestNICMTULimitsSurviveMove(t *testing.T) {
 	if err := src.CreateNIC(nicID, channel.New(0, 1500, "")); err != nil {
 		t.Fatalf("CreateNIC(%d, _) = %v", nicID, err)
 	}
-	if err := src.SetNICMTU(nicID, math.MaxUint32); err != nil {
+	if _, err := src.SetNICMTU(nicID, math.MaxUint32); err != nil {
 		t.Errorf("SetNICMTU(%d, MaxUint32) = %v", nicID, err)
 	}
 }

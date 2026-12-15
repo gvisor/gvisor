@@ -305,7 +305,7 @@ func NewWithOpts(t *testing.T, opts Options) *Context {
 		})
 	}
 
-	if opts.EnableV6 {
+	if opts.EnableV6 && opts.MTU >= header.IPv6MinimumMTU {
 		v6ProtocolAddr := tcpip.ProtocolAddress{
 			Protocol:          ipv6.ProtocolNumber,
 			AddressWithPrefix: StackV6AddrWithPrefix,
