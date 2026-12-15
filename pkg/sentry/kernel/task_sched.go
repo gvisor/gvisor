@@ -23,6 +23,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/gohacks"
 	"gvisor.dev/gvisor/pkg/sentry/hostcpu"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
@@ -106,11 +107,14 @@ func (t *Task) accountTaskGoroutineEnter(state TaskGoroutineState) {
 	if oldState := t.ownTaskGoroutineState(); oldState != TaskGoroutineRunningSys {
 		panic(fmt.Sprintf("Task goroutine switching from state %v (expected %v) to %v", oldState, TaskGoroutineRunningSys, state))
 	}
-	t.setGostate(state)
-	if state != TaskGoroutineRunningApp {
-		// Task is blocking/stopping.
-		t.k.decRunningTasks()
+	if state == TaskGoroutineRunningApp {
+		t.setGostate(state)
+		return
 	}
+	// Task is blocking or stopping.
+	t.stopRunTime()
+	t.setGostate(state)
+	t.k.decRunningTasks()
 	if state == TaskGoroutineBlockedUninterruptible {
 		// Task is entering uninterruptible sleep.
 		t.k.blockedTasks.Add(1)
@@ -122,18 +126,99 @@ func (t *Task) accountTaskGoroutineEnter(state TaskGoroutineState) {
 //   - The caller must be leaving a state indicated by a previous call to
 //     t.accountTaskGoroutineEnter(state).
 func (t *Task) accountTaskGoroutineLeave(state TaskGoroutineState) {
-	if state != TaskGoroutineRunningApp {
-		// Task is unblocking/continuing.
-		t.k.incRunningTasks()
+	if oldState := t.ownTaskGoroutineState(); oldState != state {
+		panic(fmt.Sprintf("Task goroutine switching from state %v (expected %v) to %v", oldState, state, TaskGoroutineRunningSys))
 	}
+	if state == TaskGoroutineRunningApp {
+		t.setGostate(TaskGoroutineRunningSys)
+		return
+	}
+	// Task is unblocking/continuing.
+	t.k.incRunningTasks()
 	if state == TaskGoroutineBlockedUninterruptible {
 		// Task is leaving uninterruptible sleep.
 		t.k.blockedTasks.Add(-1)
 	}
-	if oldState := t.ownTaskGoroutineState(); oldState != state {
-		panic(fmt.Sprintf("Task goroutine switching from state %v (expected %v) to %v", oldState, state, TaskGoroutineRunningSys))
-	}
 	t.setGostate(TaskGoroutineRunningSys)
+	// Do not count uninterruptible sleeps or restore restarts. Uninterruptible
+	// sleeps can wrap cached host I/O, so counting them would expose an I/O
+	// count. Store runCount before runStart so readers seeing an open interval
+	// also see the new count.
+	if state != TaskGoroutineBlockedUninterruptible &&
+		(state != TaskGoroutineNonexistent || t.runCount.RacyLoad() == 0) {
+		t.runCount.Store(t.runCount.RacyLoad() + 1)
+	}
+	if n := gohacks.Nanotime(); n > 0 {
+		t.runStart.Store(uint64(n))
+	}
+}
+
+// stopRunTime closes the current running interval, if any, and adds its
+// elapsed nanoseconds to runTime.
+//
+// Preconditions: The caller must be running on the task goroutine.
+func (t *Task) stopRunTime() {
+	start := t.runStart.RacyLoad()
+	if start == 0 {
+		return
+	}
+	t.runSeq.BeginWrite()
+	// Sample after BeginWrite so any reader that passed ReadOk earlier can
+	// overshoot only by clock skew or pipeline reordering, not preemption.
+	if n := gohacks.Nanotime(); n > 0 && uint64(n) > start {
+		t.runTime.Store(t.runTime.RacyLoad() + (uint64(n) - start))
+	}
+	t.runStart.Store(0)
+	t.runSeq.EndWrite()
+}
+
+// RunTime returns the nanoseconds t's task goroutine has spent outside the
+// blocked, stopped, zombie, and nonexistent states, and its running interval
+// count. count excludes resumes from TaskGoroutineBlockedUninterruptible and
+// restore restarts. runNanos includes Go runtime and host scheduling wait, plus
+// Go-level waits outside task sleep states. RunTime reads gohacks.Nanotime()
+// directly instead of Timekeeper, and clamps results with a per-task lower
+// bound for monotonicity across KVM counter skew and clock-read reordering.
+func (t *Task) RunTime() (runNanos, count uint64) {
+	// Sample the clock before the loop so retries avoid re-reading it. Keeping
+	// it before ReadOk pairs with stopRunTime sampling after BeginWrite.
+	var now uint64
+	if t.runStart.Load() != 0 {
+		if n := gohacks.Nanotime(); n > 0 {
+			now = uint64(n)
+		}
+	}
+	for {
+		epoch := t.runSeq.BeginRead()
+		// Load runStart before runCount so an open interval pairs with its
+		// incremented count.
+		start := t.runStart.Load()
+		total := t.runTime.Load()
+		c := t.runCount.Load()
+		if !t.runSeq.ReadOk(epoch) {
+			continue
+		}
+		if start != 0 && now > start {
+			total += now - start
+		}
+		for {
+			lb := t.runTimeLowerBound.Load()
+			if total <= lb {
+				total = lb
+				break
+			}
+			if t.runTimeLowerBound.CompareAndSwap(lb, total) {
+				break
+			}
+		}
+		// Re-check so c stays paired with the interval of runTimeLowerBound.
+		// Check runStart and runCount before ReadOk so a start-then-stop cycle
+		// cannot pass ReadOk on the old epoch and then match runStart == 0.
+		if t.runStart.Load() != start || t.runCount.Load() != c || !t.runSeq.ReadOk(epoch) {
+			continue
+		}
+		return total, c
+	}
 }
 
 // touchGostateTime refreshes the timestamp of the current task goroutine state.

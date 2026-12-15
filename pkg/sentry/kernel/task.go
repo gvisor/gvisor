@@ -138,6 +138,28 @@ type Task struct {
 	// gostate is owned by the task goroutine.
 	gostate atomicbitops.Uint64
 
+	// runSeq coordinates stopRunTime writes of runTime and runStart with
+	// concurrent RunTime readers. The task goroutine owns runSeq, runStart,
+	// runTime, and runCount (initialized before the goroutine starts). Opening
+	// an interval stores runCount then runStart atomically outside runSeq.
+	runSeq sync.SeqCount `state:"nosave"`
+
+	// runStart is the gohacks.Nanotime() when the current running interval
+	// began, or 0 while closed. Pausing for save stops each running task
+	// goroutine and folds its open interval into runTime. Restored exited tasks
+	// stay at 0.
+	runStart atomicbitops.Uint64 `state:"nosave"`
+
+	// runTime is the nanoseconds spent outside blocked, stopped, zombie, and
+	// nonexistent states, excluding the open interval at runStart. Unlike
+	// appSysCPUClock, it is measured rather than sampled.
+	runTime atomicbitops.Uint64
+
+	// runCount is the number of running intervals started for this task,
+	// excluding resumes from TaskGoroutineBlockedUninterruptible and restore
+	// restarts.
+	runCount atomicbitops.Uint64
+
 	// appCPUClock approximates the amount of time the task goroutine has spent
 	// in TaskGoroutineRunningApp.
 	appCPUClock ktime.SyntheticClock
@@ -749,6 +771,12 @@ type Task struct {
 	// pid lives on beyond the Task itself as long as there are open pidfds.
 	// Access is synchronized by the TaskSet mutex.
 	pid *pid
+
+	// runTimeLowerBound is the largest runNanos published by RunTime. Readers
+	// update it atomically so clock skew or reordering cannot move RunTime
+	// backwards. It stays away from gostate so reader updates do not bounce the
+	// task goroutine's hot cache line.
+	runTimeLowerBound atomicbitops.Uint64
 }
 
 // Task related metrics

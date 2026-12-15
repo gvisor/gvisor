@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 func TestTaskCPU(t *testing.T) {
@@ -313,4 +314,110 @@ func TestNewTaskKilledCallerRejected(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTaskRunTimeAccounting(t *testing.T) {
+	newTask := func() *Task {
+		k := &Kernel{}
+		// Keep runningTasks >= 1 to skip the idle 0<->1 path on a zero Kernel.
+		k.runningTasks.Store(1)
+		return &Task{k: k}
+	}
+
+	task := newTask()
+	task.accountTaskGoroutineLeave(TaskGoroutineNonexistent)
+	if _, count := task.RunTime(); count != 1 {
+		t.Fatalf("after first start: count = %d, want 1", count)
+	}
+
+	// BlockedUninterruptible closes the interval and does not bump runCount.
+	task.accountTaskGoroutineEnter(TaskGoroutineBlockedUninterruptible)
+	if got := task.runStart.Load(); got != 0 {
+		t.Fatalf("after entering BlockedUninterruptible: runStart = %d, want 0", got)
+	}
+	task.accountTaskGoroutineLeave(TaskGoroutineBlockedUninterruptible)
+	if task.runStart.Load() == 0 {
+		t.Fatalf("after leaving BlockedUninterruptible: runStart = 0, want non-zero")
+	}
+	if _, count := task.RunTime(); count != 1 {
+		t.Fatalf("after leaving BlockedUninterruptible: count = %d, want 1", count)
+	}
+
+	// Restore restart reopens the interval and keeps runCount unchanged.
+	task.accountTaskGoroutineEnter(TaskGoroutineNonexistent)
+	task.accountTaskGoroutineLeave(TaskGoroutineNonexistent)
+	if task.runStart.Load() == 0 {
+		t.Fatalf("after restore restart: runStart = 0, want non-zero")
+	}
+	if _, count := task.RunTime(); count != 1 {
+		t.Fatalf("after restore restart: count = %d, want 1", count)
+	}
+
+	// runTimeLowerBound clamps reads without ratcheting runTime on stop.
+	curNanos, _ := task.RunTime()
+	floor := curNanos + 1<<50
+	task.runTimeLowerBound.Store(floor)
+	if nanos, _ := task.RunTime(); nanos != floor {
+		t.Fatalf("clamped open RunTime() = %d, want %d", nanos, floor)
+	}
+	task.stopRunTime()
+	if raw := task.runTime.Load(); raw >= floor {
+		t.Fatalf("stopRunTime ratcheted runTime to %d (>= floor %d)", raw, floor)
+	}
+	if nanos, _ := task.RunTime(); nanos != floor {
+		t.Fatalf("clamped closed RunTime() = %d, want %d", nanos, floor)
+	}
+	task.runTime.Store(floor + 1)
+	if nanos, _ := task.RunTime(); nanos != floor+1 {
+		t.Fatalf("RunTime() above floor = %d, want %d", nanos, floor+1)
+	}
+	if got := task.runTimeLowerBound.Load(); got != floor+1 {
+		t.Fatalf("runTimeLowerBound = %d, want %d", got, floor+1)
+	}
+
+	t.Run("Concurrent", func(t *testing.T) {
+		ct := newTask()
+		done := make(chan struct{})
+		var ready, wg sync.WaitGroup
+		const numReaders = 4
+		ready.Add(numReaders)
+		for range numReaders {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				prevNanos, prevCount := ct.RunTime()
+				ready.Done()
+				for {
+					nanos, count := ct.RunTime()
+					if nanos < prevNanos || count < prevCount || (nanos > 0 && count == 0) {
+						t.Errorf("RunTime() invalid transition: (%d, %d) -> (%d, %d)", prevNanos, prevCount, nanos, count)
+						return
+					}
+					prevNanos, prevCount = nanos, count
+					select {
+					case <-done:
+						return
+					default:
+					}
+				}
+			}()
+		}
+		ready.Wait()
+		// Start on the parent goroutine before spawning the writer (Task.Start).
+		ct.accountTaskGoroutineLeave(TaskGoroutineNonexistent)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			states := [2]TaskGoroutineState{TaskGoroutineBlockedInterruptible, TaskGoroutineBlockedUninterruptible}
+			for i := range 2000 {
+				s := states[i%2]
+				ct.accountTaskGoroutineEnter(s)
+				ct.accountTaskGoroutineLeave(s)
+			}
+			ct.stopRunTime()
+			ct.accountTaskGoroutineEnter(TaskGoroutineNonexistent)
+		}()
+		wg.Wait()
+	})
 }

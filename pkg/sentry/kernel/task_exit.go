@@ -679,6 +679,9 @@ func (t *Task) reparentLocked(parent *Task) {
 type runExitNotify struct{}
 
 func (*runExitNotify) execute(t *Task) taskRunState {
+	// Close the running interval before publishing TaskExitZombie so observers
+	// of a zombie do not see an open interval.
+	t.stopRunTime()
 	t.tg.pidns.owner.mu.Lock()
 	defer t.tg.pidns.owner.mu.Unlock()
 	t.advanceExitStateLocked(TaskExitInitiated, TaskExitZombie)

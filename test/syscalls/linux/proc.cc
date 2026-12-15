@@ -2745,6 +2745,497 @@ TEST(ProcPidStatTest, ReapedTaskNeverReportsPIDZero) {
   EXPECT_FALSE(reported_zero.load(std::memory_order_relaxed));
 }
 
+PosixErrorOr<bool> HasProcSchedstat() {
+  if (IsRunningOnGvisor()) {
+    return true;
+  }
+  return Exists("/proc/self/schedstat");
+}
+
+std::string TaskSchedstatPath(pid_t tid) {
+  return absl::StrCat("/proc/self/task/", tid, "/schedstat");
+}
+
+struct Schedstat {
+  absl::Duration run_time;
+  absl::Duration wait_time;
+  uint64_t timeslices;
+};
+
+PosixErrorOr<Schedstat> ParseSchedstat(absl::string_view contents) {
+  absl::string_view line = contents;
+  if (!absl::ConsumeSuffix(&line, "\n")) {
+    return PosixError(EINVAL, absl::StrCat("bad schedstat: ", contents));
+  }
+  const std::vector<absl::string_view> fields = absl::StrSplit(line, ' ');
+  if (fields.size() != 3) {
+    return PosixError(EINVAL, absl::StrCat("bad schedstat: ", contents));
+  }
+  uint64_t v[3] = {};
+  for (int i = 0; i < 3; ++i) {
+    if (fields[i].empty() || !IsDigits(fields[i]) ||
+        !absl::SimpleAtoi(fields[i], &v[i])) {
+      return PosixError(EINVAL, absl::StrCat("bad schedstat: ", contents));
+    }
+  }
+  // Split seconds and nanoseconds so values above INT64_MAX stay positive.
+  auto to_duration = [](uint64_t ns) {
+    constexpr uint64_t kNsPerSec = 1000000000ULL;
+    return absl::Seconds(static_cast<int64_t>(ns / kNsPerSec)) +
+           absl::Nanoseconds(static_cast<int64_t>(ns % kNsPerSec));
+  };
+  return Schedstat{to_duration(v[0]), to_duration(v[1]), v[2]};
+}
+
+PosixErrorOr<Schedstat> ReadSchedstat(absl::string_view path) {
+  ASSIGN_OR_RETURN_ERRNO(std::string contents, GetContents(path));
+  return ParseSchedstat(contents);
+}
+
+PosixErrorOr<Schedstat> ReadSchedstatFd(int fd) {
+  char buf[128];
+  const ssize_t n = RetryEINTR(pread)(fd, buf, sizeof(buf), 0);
+  if (n < 0) {
+    return PosixError(errno, "pread schedstat");
+  }
+  return ParseSchedstat(absl::string_view(buf, static_cast<size_t>(n)));
+}
+
+// Reading the thread CPU clock flushes stale schedstat values on Linux.
+void FlushSelfSchedstat() { Now(CLOCK_THREAD_CPUTIME_ID); }
+
+PosixErrorOr<Schedstat> SampleSelfSchedstat(int fd) {
+  FlushSelfSchedstat();
+  return ReadSchedstatFd(fd);
+}
+
+void SpinFor(absl::Duration cpu_time) {
+  const absl::Time end = Now(CLOCK_THREAD_CPUTIME_ID) + cpu_time;
+  while (Now(CLOCK_THREAD_CPUTIME_ID) < end) {
+    // Keep userspace busy to avoid hammering clock_gettime and strace.
+    volatile int sink = 0;
+    for (int i = 0; i < 1000000; ++i) {
+      sink = sink + 1;
+    }
+  }
+}
+
+PosixError PollUntil(const std::function<PosixErrorOr<bool>()>& pred,
+                     absl::Duration step = absl::Milliseconds(5),
+                     absl::Duration timeout = absl::Seconds(10)) {
+  MonotonicTimer timer;
+  timer.Start();
+  while (timer.Duration() < timeout) {
+    ASSIGN_OR_RETURN_ERRNO(const bool ok, pred());
+    if (ok) {
+      return NoError();
+    }
+    if (step > absl::ZeroDuration()) {
+      absl::SleepFor(step);
+    }
+  }
+  ASSIGN_OR_RETURN_ERRNO(const bool ok, pred());
+  return ok ? NoError() : PosixError(ETIMEDOUT, "timed out polling condition");
+}
+
+PosixError WaitForProcState(absl::string_view status_path, char state_char) {
+  return PollUntil([&]() -> PosixErrorOr<bool> {
+    ASSIGN_OR_RETURN_ERRNO(const std::string contents,
+                           GetContents(status_path));
+    ASSIGN_OR_RETURN_ERRNO(const auto parsed, ParseProcStatus(contents));
+    const auto it = parsed.find("State");
+    return it != parsed.end() && !it->second.empty() &&
+           it->second[0] == state_char;
+  });
+}
+
+// Slack covers CPU clock tick granularity.
+constexpr absl::Duration kSpinTime = absl::Milliseconds(100);
+constexpr absl::Duration kMinSpinRunTime = absl::Milliseconds(70);
+
+TEST(ProcPidSchedstatTest, Mode) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HasProcSchedstat()));
+  struct stat st = {};
+  ASSERT_THAT(stat("/proc/self/schedstat", &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISREG(st.st_mode));
+  EXPECT_EQ(st.st_mode & 07777, static_cast<mode_t>(0444));
+  EXPECT_EQ(st.st_size, 0);
+}
+
+TEST(ProcPidSchedstatTest, CountsRunningAndSubtick) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HasProcSchedstat()));
+  const DisableSave ds;
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(TaskSchedstatPath(gettid()), O_RDONLY));
+
+  const absl::Time wall_start = Now(CLOCK_MONOTONIC);
+  const Schedstat before =
+      ASSERT_NO_ERRNO_AND_VALUE(SampleSelfSchedstat(fd.get()));
+  SpinFor(kSpinTime);
+  const Schedstat after =
+      ASSERT_NO_ERRNO_AND_VALUE(SampleSelfSchedstat(fd.get()));
+  const absl::Duration wall = Now(CLOCK_MONOTONIC) - wall_start;
+  EXPECT_GE(after.run_time - before.run_time, kMinSpinRunTime);
+  // Allow slack on gVisor for guest CLOCK_MONOTONIC slewing (host can advance
+  // up to 25% faster during adjustment).
+  const absl::Duration max_delta =
+      IsRunningOnGvisor() ? wall + wall / 4 + absl::Milliseconds(10)
+                          : wall + absl::Milliseconds(10);
+  EXPECT_LE(after.run_time - before.run_time, max_delta);
+  if (IsRunningOnGvisor()) {
+    EXPECT_EQ(after.wait_time, absl::ZeroDuration());
+  }
+
+  const Schedstat s0 = ASSERT_NO_ERRNO_AND_VALUE(SampleSelfSchedstat(fd.get()));
+  absl::SleepFor(absl::Milliseconds(1));
+  const Schedstat s1 = ASSERT_NO_ERRNO_AND_VALUE(SampleSelfSchedstat(fd.get()));
+  EXPECT_GE(s1.run_time, s0.run_time);
+  EXPECT_GT(s1.timeslices, s0.timeslices);
+
+  const int64_t clk_tck = sysconf(_SC_CLK_TCK);
+  ASSERT_GT(clk_tck, 0);
+  const absl::Duration tick = absl::Seconds(1) / clk_tck;
+  bool saw_subtick = false;
+  for (int i = 0; i < 50 && !saw_subtick; ++i) {
+    const Schedstat a =
+        ASSERT_NO_ERRNO_AND_VALUE(SampleSelfSchedstat(fd.get()));
+    const absl::Time end = Now(CLOCK_MONOTONIC) + absl::Microseconds(100);
+    while (Now(CLOCK_MONOTONIC) < end) {
+    }
+    const absl::Duration d =
+        ASSERT_NO_ERRNO_AND_VALUE(SampleSelfSchedstat(fd.get())).run_time -
+        a.run_time;
+    saw_subtick =
+        d > absl::ZeroDuration() && (d % tick) != absl::ZeroDuration();
+  }
+  EXPECT_TRUE(saw_subtick) << "expected a delta not divisible by " << tick;
+}
+
+TEST(ProcPidSchedstatTest, StoppedAndZombieFreeze) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HasProcSchedstat()));
+  const DisableSave ds;
+  // Sleep once so timeslices is at least 2 when run in isolation.
+  absl::SleepFor(absl::Milliseconds(1));
+
+  pid_t pid = -1;
+  auto kill_and_reap = [&pid] {
+    if (pid > 0) {
+      EXPECT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
+      EXPECT_THAT(RetryEINTR(waitpid)(pid, nullptr, 0),
+                  SyscallSucceedsWithValue(pid));
+      pid = -1;
+    }
+  };
+  const Cleanup reap(kill_and_reap);
+  const std::string self_path = TaskSchedstatPath(gettid());
+  FileDescriptor fd;
+  Schedstat parent_before{};
+  Schedstat initial{};
+  absl::Duration target_parent = kSpinTime;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    FlushSelfSchedstat();
+    parent_before = ASSERT_NO_ERRNO_AND_VALUE(ReadSchedstat(self_path));
+    if (parent_before.run_time < target_parent) {
+      SpinFor(target_parent - parent_before.run_time);
+      parent_before = ASSERT_NO_ERRNO_AND_VALUE(ReadSchedstat(self_path));
+    }
+    pid = fork();
+    if (pid == 0) {
+      raise(SIGSTOP);
+      // Spin in pure userspace with no syscalls after SIGCONT.
+      volatile unsigned int sink = 0;
+      while (true) {
+        sink = sink + 1;
+      }
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+    int status = 0;
+    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, WUNTRACED),
+                SyscallSucceedsWithValue(pid));
+    if (!WIFSTOPPED(status)) {
+      pid = -1;
+      FAIL() << "child did not stop: " << status;
+    }
+    ASSERT_NO_ERRNO(
+        WaitForProcState(absl::StrCat("/proc/", pid, "/status"), 'T'));
+    fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(absl::StrCat("/proc/", pid, "/schedstat"), O_RDONLY));
+    initial = ASSERT_NO_ERRNO_AND_VALUE(ReadSchedstatFd(fd.get()));
+    if (initial.run_time < parent_before.run_time || attempt == 2) {
+      break;
+    }
+    // Retry with a larger parent run time to avoid a false failure after a
+    // stall.
+    kill_and_reap();
+    target_parent =
+        std::min(std::max(parent_before.run_time, initial.run_time) * 2,
+                 absl::Seconds(2));
+  }
+
+  // A forked child starts fresh instead of inheriting the parent's counters.
+  EXPECT_LT(initial.run_time, parent_before.run_time);
+  EXPECT_GE(initial.timeslices, 1);
+  if (IsRunningOnGvisor()) {
+    ASSERT_GE(parent_before.timeslices, 2);
+    EXPECT_EQ(initial.timeslices, 1);
+  }
+
+  // Poll until two consecutive reads match because State: T (and, on Linux,
+  // waitid(WNOWAIT)) can precede the child closing its running interval.
+  auto wait_frozen = [&](Schedstat prev) -> PosixErrorOr<Schedstat> {
+    absl::SleepFor(absl::Milliseconds(20));
+    const PosixError err = PollUntil(
+        [&]() -> PosixErrorOr<bool> {
+          ASSIGN_OR_RETURN_ERRNO(const Schedstat cur,
+                                 ReadSchedstatFd(fd.get()));
+          const bool same = cur.run_time == prev.run_time &&
+                            cur.timeslices == prev.timeslices;
+          prev = cur;
+          return same;
+        },
+        absl::Milliseconds(20));
+    if (!err.ok()) {
+      return err;
+    }
+    return prev;
+  };
+
+  const Schedstat stopped = ASSERT_NO_ERRNO_AND_VALUE(wait_frozen(initial));
+
+  ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
+  Schedstat running = stopped;
+  ASSERT_NO_ERRNO(PollUntil(
+      [&]() -> PosixErrorOr<bool> {
+        ASSIGN_OR_RETURN_ERRNO(running, ReadSchedstatFd(fd.get()));
+        return running.run_time > stopped.run_time &&
+               running.timeslices > stopped.timeslices;
+      },
+      absl::Milliseconds(2)));
+
+  ASSERT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
+  siginfo_t info = {};
+  ASSERT_THAT(RetryEINTR(waitid)(P_PID, pid, &info, WEXITED | WNOWAIT),
+              SyscallSucceeds());
+  const Schedstat zombie_first =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadSchedstatFd(fd.get()));
+  const Schedstat zombie = ASSERT_NO_ERRNO_AND_VALUE(wait_frozen(zombie_first));
+  if (IsRunningOnGvisor()) {
+    EXPECT_EQ(zombie.run_time, zombie_first.run_time);
+    EXPECT_EQ(zombie.timeslices, zombie_first.timeslices);
+  }
+  EXPECT_GE(zombie.run_time, running.run_time);
+  EXPECT_GE(zombie.timeslices, running.timeslices);
+
+  EXPECT_THAT(RetryEINTR(waitpid)(pid, nullptr, 0),
+              SyscallSucceedsWithValue(pid));
+  pid = -1;
+}
+
+TEST(ProcPidSchedstatTest, PerThread) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HasProcSchedstat()));
+  static constexpr absl::Duration kMaxSleepRunTime = absl::Milliseconds(50);
+  static_assert(kMaxSleepRunTime < kMinSpinRunTime,
+                "sleep bound must stay below spin bound");
+  const DisableSave ds;
+  const pid_t leader_tid = gettid();
+  ASSERT_EQ(leader_tid, getpid());
+
+  auto check_isolated = [](pid_t idle_tid, absl::string_view active_path,
+                           absl::string_view idle_path) {
+    ASSERT_NO_ERRNO(WaitForProcState(
+        absl::StrCat("/proc/self/task/", idle_tid, "/status"), 'S'));
+    FlushSelfSchedstat();
+    const Schedstat idle0 = ASSERT_NO_ERRNO_AND_VALUE(ReadSchedstat(idle_path));
+    const Schedstat act0 =
+        ASSERT_NO_ERRNO_AND_VALUE(ReadSchedstat(active_path));
+    SpinFor(kSpinTime);
+    const Schedstat idle1 = ASSERT_NO_ERRNO_AND_VALUE(ReadSchedstat(idle_path));
+    const Schedstat act1 =
+        ASSERT_NO_ERRNO_AND_VALUE(ReadSchedstat(active_path));
+    EXPECT_GE(act1.run_time - act0.run_time, kMinSpinRunTime);
+    EXPECT_GE(idle1.run_time, idle0.run_time);
+    EXPECT_LT(idle1.run_time - idle0.run_time, kMaxSleepRunTime);
+  };
+
+  pid_t worker_tid = 0;
+  bool worker_waiting = false;
+  absl::Notification worker_spun;
+  absl::Notification done;
+  ScopedThread worker([&] {
+    Cleanup notify_spun([&] { worker_spun.Notify(); });
+    worker_tid = gettid();
+    ASSERT_NO_FATAL_FAILURE(check_isolated(
+        leader_tid, TaskSchedstatPath(worker_tid), "/proc/self/schedstat"));
+    worker_waiting = true;
+    notify_spun.Release()();
+    done.WaitForNotification();
+  });
+  const Cleanup notify_done([&] { done.Notify(); });
+
+  worker_spun.WaitForNotification();
+  ASSERT_TRUE(worker_waiting);
+  const std::string worker_path = TaskSchedstatPath(worker_tid);
+  ASSERT_NO_FATAL_FAILURE(
+      check_isolated(worker_tid, "/proc/self/schedstat", worker_path));
+  const Schedstat by_task =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadSchedstat(worker_path));
+  const Schedstat by_pid = ASSERT_NO_ERRNO_AND_VALUE(
+      ReadSchedstat(absl::StrCat("/proc/", worker_tid, "/schedstat")));
+  EXPECT_EQ(by_pid.run_time, by_task.run_time);
+  EXPECT_EQ(by_pid.timeslices, by_task.timeslices);
+}
+
+TEST(ProcPidSchedstatTest, MonotonicAcrossSaveRestore) {
+  SKIP_IF(!IsRunningWithSaveRestore());
+  const DisableSave ds;
+
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(TaskSchedstatPath(gettid()), O_RDONLY));
+  // Sleep once so timeslices is at least 2 when run in isolation.
+  absl::SleepFor(absl::Milliseconds(1));
+
+  const pid_t zpid = fork();
+  if (zpid == 0) {
+    _exit(0);
+  }
+  ASSERT_THAT(zpid, SyscallSucceeds());
+  const Cleanup reap([zpid] {
+    EXPECT_THAT(RetryEINTR(waitpid)(zpid, nullptr, 0),
+                SyscallSucceedsWithValue(zpid));
+  });
+  siginfo_t info = {};
+  ASSERT_THAT(RetryEINTR(waitid)(P_PID, zpid, &info, WEXITED | WNOWAIT),
+              SyscallSucceeds());
+  const FileDescriptor zfd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(absl::StrCat("/proc/", zpid, "/schedstat"), O_RDONLY));
+  const Schedstat z0 = ASSERT_NO_ERRNO_AND_VALUE(ReadSchedstatFd(zfd.get()));
+  const Schedstat s0 = ASSERT_NO_ERRNO_AND_VALUE(SampleSelfSchedstat(fd.get()));
+  ASSERT_GE(s0.timeslices, 2);
+
+  // Spin without re-reading schedstat so saving must fold the open interval.
+  SpinFor(kSpinTime);
+  internal::DoCooperativeSave();
+
+  const Schedstat s1 = ASSERT_NO_ERRNO_AND_VALUE(SampleSelfSchedstat(fd.get()));
+  const Schedstat z1 = ASSERT_NO_ERRNO_AND_VALUE(ReadSchedstatFd(zfd.get()));
+  EXPECT_GE(s1.run_time - s0.run_time, kMinSpinRunTime);
+  EXPECT_GE(s1.timeslices, s0.timeslices);
+  EXPECT_EQ(z1.run_time, z0.run_time);
+  EXPECT_EQ(z1.timeslices, z0.timeslices);
+  // Spin instead of sleeping so a wake cannot mask a closed interval.
+  EXPECT_NO_ERRNO(PollUntil(
+      [&]() -> PosixErrorOr<bool> {
+        ASSIGN_OR_RETURN_ERRNO(const Schedstat s2,
+                               SampleSelfSchedstat(fd.get()));
+        if (s2.run_time > s1.run_time) {
+          return true;
+        }
+        const absl::Time end = Now(CLOCK_MONOTONIC) + absl::Microseconds(100);
+        while (Now(CLOCK_MONOTONIC) < end) {
+        }
+        return false;
+      },
+      absl::ZeroDuration()));
+}
+
+// One thread repeatedly sleeps while four readers check that schedstat never
+// decreases across block/wake races.
+TEST(ProcPidSchedstatTest, RunTimeIsMonotonic) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HasProcSchedstat()));
+  const DisableSave ds;
+
+  std::atomic<bool> stop_target = false;
+  std::atomic<uint64_t> wakes = 0;
+  pid_t target_tid = 0;
+  absl::Notification target_ready;
+  absl::Notification readers_ready;
+  ScopedThread target([&] {
+    target_tid = gettid();
+    target_ready.Notify();
+    readers_ready.WaitForNotification();
+    const struct timespec req = {0, 1000};
+    while (!stop_target.load(std::memory_order_relaxed)) {
+      if (nanosleep(&req, nullptr) == 0) {
+        wakes.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  const Cleanup join_target([&] {
+    stop_target.store(true, std::memory_order_relaxed);
+    if (!readers_ready.HasBeenNotified()) {
+      readers_ready.Notify();
+    }
+  });
+  target_ready.WaitForNotification();
+
+  constexpr int kNumReaders = 4;
+  constexpr uint64_t kTargetWakes = 200;
+  constexpr uint64_t kTargetComparisons = 2000;
+  const std::string path = TaskSchedstatPath(target_tid);
+  FileDescriptor fds[kNumReaders];
+  for (int i = 0; i < kNumReaders; ++i) {
+    fds[i] = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+  }
+
+  std::atomic<int> ready_readers = 0;
+  std::atomic<bool> stop_readers = false;
+  std::atomic<uint64_t> comparisons = 0;
+  std::atomic<bool> failed = false;
+  auto read_loop = [&](int fd_num) {
+    const auto first = ReadSchedstatFd(fd_num);
+    if (ready_readers.fetch_add(1, std::memory_order_acq_rel) + 1 ==
+        kNumReaders) {
+      readers_ready.Notify();
+    }
+    if (!first.ok()) {
+      if (!failed.exchange(true, std::memory_order_relaxed)) {
+        ADD_FAILURE() << "schedstat read failed: " << first.error();
+      }
+      return;
+    }
+    Schedstat prev = first.ValueOrDie();
+    while (!stop_readers.load(std::memory_order_relaxed)) {
+      const auto cur = ReadSchedstatFd(fd_num);
+      if (!cur.ok()) {
+        if (!failed.exchange(true, std::memory_order_relaxed)) {
+          ADD_FAILURE() << "schedstat read failed: " << cur.error();
+        }
+        return;
+      }
+      const Schedstat& s = cur.ValueOrDie();
+      if (s.run_time < prev.run_time || s.wait_time < prev.wait_time ||
+          s.timeslices < prev.timeslices) {
+        if (!failed.exchange(true, std::memory_order_relaxed)) {
+          ADD_FAILURE() << "schedstat decreased: (" << prev.run_time << ", "
+                        << prev.wait_time << ", " << prev.timeslices << ") -> ("
+                        << s.run_time << ", " << s.wait_time << ", "
+                        << s.timeslices << ")";
+        }
+        return;
+      }
+      prev = s;
+      comparisons.fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+  {
+    static_assert(kNumReaders == 4, "update reader threads below");
+    ScopedThread r0([&] { read_loop(fds[0].get()); });
+    ScopedThread r1([&] { read_loop(fds[1].get()); });
+    ScopedThread r2([&] { read_loop(fds[2].get()); });
+    ScopedThread r3([&] { read_loop(fds[3].get()); });
+    EXPECT_NO_ERRNO(PollUntil(
+        [&]() -> PosixErrorOr<bool> {
+          return (wakes.load(std::memory_order_relaxed) >= kTargetWakes &&
+                  comparisons.load(std::memory_order_relaxed) >=
+                      kTargetComparisons) ||
+                 failed.load(std::memory_order_relaxed);
+        },
+        absl::Milliseconds(5), absl::Seconds(60)))
+        << "wakes=" << wakes.load() << " comparisons=" << comparisons.load();
+    stop_readers.store(true, std::memory_order_relaxed);
+  }
+}
+
 // Returns the value of a "<field>:\t<n> kB" entry in parsed /proc/self/status.
 PosixErrorOr<uint64_t> ParseProcStatusKB(
     const absl::btree_map<std::string, std::string>& status,
@@ -3036,6 +3527,10 @@ TEST(ProcPidFile, SubprocessRunning) {
 
   EXPECT_THAT(ReadWhileRunning("coredump_filter", buf, sizeof(buf)),
               SyscallSucceedsWithValue(sizeof(buf)));
+  if (ASSERT_NO_ERRNO_AND_VALUE(HasProcSchedstat())) {
+    EXPECT_THAT(ReadWhileRunning("schedstat", buf, sizeof(buf)),
+                SyscallSucceedsWithValue(sizeof(buf)));
+  }
 }
 
 // Test whether /proc/PID/ files can be read for a zombie process.
@@ -3084,6 +3579,10 @@ TEST(ProcPidFile, SubprocessZombie) {
   // Linux 6.18: Succeeds and returns 0.
   EXPECT_THAT(ReadWhileZombied("coredump_filter", buf, sizeof(buf)),
               SyscallSucceeds());
+  if (ASSERT_NO_ERRNO_AND_VALUE(HasProcSchedstat())) {
+    EXPECT_THAT(ReadWhileZombied("schedstat", buf, sizeof(buf)),
+                SyscallSucceedsWithValue(sizeof(buf)));
+  }
 
   // FIXME(gvisor.dev/issue/164): Inconsistent behavior between gVisor and
   // linux.
@@ -3158,6 +3657,10 @@ TEST(ProcPidFile, SubprocessExited) {
 
   EXPECT_THAT(ReadWhileExited("coredump_filter", buf, sizeof(buf)),
               SyscallFailsWithErrno(ESRCH));
+  if (ASSERT_NO_ERRNO_AND_VALUE(HasProcSchedstat())) {
+    EXPECT_THAT(ReadWhileExited("schedstat", buf, sizeof(buf)),
+                SyscallFailsWithErrno(ESRCH));
+  }
 }
 
 PosixError DirContains(absl::string_view path,
@@ -3331,8 +3834,13 @@ TEST(ProcTask, ChildTaskDir) {
 }
 
 PosixError VerifyPidDir(std::string path) {
-  return DirContains(path, {"exe", "fd", "io", "maps", "ns", "stat", "status"},
-                     {});
+  std::vector<std::string> expected = {"exe", "fd",   "io",    "maps",
+                                       "ns",  "stat", "status"};
+  ASSIGN_OR_RETURN_ERRNO(const bool has_schedstat, HasProcSchedstat());
+  if (has_schedstat) {
+    expected.push_back("schedstat");
+  }
+  return DirContains(path, expected, {});
 }
 
 TEST(ProcTask, VerifyTaskDir) {

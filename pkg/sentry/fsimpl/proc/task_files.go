@@ -937,6 +937,35 @@ func (s *statmData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	return nil
 }
 
+// schedstatData implements vfs.DynamicBytesSource for /proc/[pid]/schedstat
+// and /proc/[pid]/task/[tid]/schedstat. As on Linux, each describes a single
+// task, not its thread group.
+//
+// +stateify savable
+type schedstatData struct {
+	kernfs.DynamicBytesFile
+
+	task *kernel.Task
+}
+
+var _ dynamicInode = (*schedstatData)(nil)
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (s *schedstatData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	if s.task.ExitState() == kernel.TaskExitDead {
+		return linuxerr.ESRCH
+	}
+	// Format: CPU time (ns), runqueue wait time (ns), and timeslices. gVisor
+	// cannot separate runqueue wait from running time, so the second field is 0.
+	runNanos, count := s.task.RunTime()
+	var nb [48]byte
+	b := strconv.AppendUint(nb[:0], runNanos, 10)
+	b = append(b, " 0 "...)
+	b = strconv.AppendUint(b, count, 10)
+	buf.Write(append(b, '\n'))
+	return nil
+}
+
 // statusInode implements kernfs.Inode for /proc/[pid]/status.
 //
 // +stateify savable
