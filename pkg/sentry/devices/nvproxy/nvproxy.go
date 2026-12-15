@@ -19,9 +19,13 @@
 //
 // Lock ordering:
 //
+// - frontendFD.registerMu
 // - nvproxy.fdsMu
 // - rootClient.objsMu
+//   - rootClient.freeMu, of more than one client in the order of the handles
 //   - nvproxy.clientsMu
+//
+// rootClient.freeMu is locked before nvproxy.clientsMu.
 package nvproxy
 
 import (
@@ -292,6 +296,11 @@ type hasFrontendFDAndStatusPtr[T any] interface {
 	marshalPtr[T]
 	nvgpu.HasFrontendFD
 	nvgpu.HasStatus
+}
+
+type hasFrontendFDClientAndStatusPtr[T any] interface {
+	hasFrontendFDAndStatusPtr[T]
+	nvgpu.HasClient
 }
 
 type hasCtrlInfoListPtr[T any] interface {

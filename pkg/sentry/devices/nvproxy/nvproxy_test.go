@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -93,6 +94,132 @@ func TestInit(t *testing.T) {
 	Init()
 	for _, abi := range abis {
 		abi.cons()
+	}
+}
+
+func TestClientOfContainer(t *testing.T) {
+	clientOfA := nvgpu.Handle{Val: 0xc1d00001}
+	clientOfNone := nvgpu.Handle{Val: 0xc1d00002}
+	unknown := nvgpu.Handle{Val: 0xc1d00003}
+	nvp := &nvproxy{
+		clients: map[nvgpu.Handle]*rootClient{
+			clientOfA:    {containerID: "a"},
+			clientOfNone: {},
+		},
+	}
+	for _, tc := range []struct {
+		name        string
+		containerID string
+		clientH     nvgpu.Handle
+		want        bool
+	}{
+		{name: "own client", containerID: "a", clientH: clientOfA, want: true},
+		{name: "client of another container", containerID: "b", clientH: clientOfA},
+		{name: "client of no container", containerID: "a", clientH: clientOfNone},
+		{name: "no container", clientH: clientOfNone},
+		// An unknown client can be a client outside the sandbox.
+		{name: "unknown client", containerID: "a", clientH: unknown},
+		{name: "null handle", containerID: "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nvp.clientOfContainer(tc.containerID, tc.clientH) != nil; got != tc.want {
+				t.Errorf("clientOfContainer(%q, %v) found a client: %t, want %t", tc.containerID, tc.clientH, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDisownClients(t *testing.T) {
+	h1 := nvgpu.Handle{Val: 0xc1d00001}
+	h2 := nvgpu.Handle{Val: 0xc1d00002}
+	nvp := &nvproxy{
+		clients: map[nvgpu.Handle]*rootClient{
+			h1: {containerID: "a"},
+			h2: {containerID: "b"},
+		},
+	}
+	nvp.disownClients("a")
+	if nvp.clientOfContainer("a", h1) != nil {
+		t.Errorf("a container with the ID of a destroyed container can use its client %v", h1)
+	}
+	if nvp.clientOfContainer("b", h2) == nil {
+		t.Errorf("container %q cannot use its client %v", "b", h2)
+	}
+}
+
+func TestRestoreClientContainerIDs(t *testing.T) {
+	h1 := nvgpu.Handle{Val: 0xc1d00001}
+	h2 := nvgpu.Handle{Val: 0xc1d00002}
+	h3 := nvgpu.Handle{Val: 0xc1d00003}
+	nvp := &nvproxy{
+		clients: map[nvgpu.Handle]*rootClient{
+			h1: {containerID: "old-a"},
+			h2: {containerID: "old-gone"},
+			h3: {},
+		},
+	}
+	nvp.restoreClientContainerIDs(func(oldContainerID string) string {
+		return map[string]string{"old-a": "new-a"}[oldContainerID]
+	})
+	for clientH, want := range map[nvgpu.Handle]string{h1: "new-a", h2: "", h3: ""} {
+		if got := nvp.clients[clientH].containerID; got != want {
+			t.Errorf("client %v has the container ID %q after restore, want %q", clientH, got, want)
+		}
+	}
+	if nvp.clientOfContainer("old-a", h1) != nil {
+		t.Errorf("the container ID of the checkpoint can use the client %v", h1)
+	}
+}
+
+func TestLockClients(t *testing.T) {
+	ctx := context.Background()
+	h1 := nvgpu.Handle{Val: 0xc1d00001}
+	h2 := nvgpu.Handle{Val: 0xc1d00002}
+	nvp := &nvproxy{
+		clients: map[nvgpu.Handle]*rootClient{
+			h1: {containerID: "a"},
+			h2: {containerID: "a", freed: true},
+		},
+	}
+	unlock, ok := nvp.lockClientsOfContainer(ctx, "a", h1, h1)
+	if !ok {
+		t.Fatalf("lockClientsOfContainer(%v, %v) failed for a client of the container", h1, h1)
+	}
+	// The host driver cannot free the client now.
+	if nvp.clients[h1].freeMu.TryLock() {
+		t.Fatalf("the client %v is not locked", h1)
+	}
+	// Another request that names the client does not wait for this one.
+	done := make(chan bool)
+	go func() {
+		unlockOther, ok := nvp.lockClientsOfContainer(ctx, "a", h1)
+		if ok {
+			unlockOther()
+		}
+		done <- ok
+	}()
+	if !<-done {
+		t.Errorf("lockClientsOfContainer(%v) failed while the client was locked", h1)
+	}
+	unlock()
+	if !nvp.clients[h1].freeMu.TryLock() {
+		t.Fatalf("the client %v is locked after unlock", h1)
+	}
+	nvp.clients[h1].freeMu.Unlock()
+	for _, containerID := range []string{"a", "b"} {
+		if _, ok := nvp.lockClientsOfContainer(ctx, containerID, h1, h2); ok {
+			t.Errorf("lockClientsOfContainer(%q, %v, %v) succeeded, want a refusal", containerID, h1, h2)
+		}
+		for _, clientH := range []nvgpu.Handle{h1, h2} {
+			if !nvp.clients[clientH].freeMu.TryLock() {
+				t.Fatalf("the client %v is locked after a refusal", clientH)
+			}
+			nvp.clients[clientH].freeMu.Unlock()
+		}
+	}
+	// A context without a task has no container.
+	if _, ok := nvp.lockClients(ctx, h1); ok {
+		t.Errorf("lockClients(%v) succeeded for a context with no container", h1)
 	}
 }
 

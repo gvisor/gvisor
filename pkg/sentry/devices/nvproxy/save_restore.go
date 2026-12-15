@@ -56,6 +56,25 @@ func AnyFrontendDevicesOpen(vfsObj *vfs.VirtualFilesystem) bool {
 	return len(nvp.frontendFDs) != 0
 }
 
+// RestoreClientContainerIDs replaces the container ID that each client has
+// from the checkpoint with newContainerID of that ID. A client that gets an
+// empty ID belongs to no container.
+func RestoreClientContainerIDs(vfsObj *vfs.VirtualFilesystem, newContainerID func(oldContainerID string) string) {
+	if nvp := nvproxyFromVFS(vfsObj); nvp != nil {
+		nvp.restoreClientContainerIDs(newContainerID)
+	}
+}
+
+func (nvp *nvproxy) restoreClientContainerIDs(newContainerID func(oldContainerID string) string) {
+	nvp.clientsMu.Lock()
+	defer nvp.clientsMu.Unlock()
+	for _, client := range nvp.clients {
+		if client.containerID != "" {
+			client.containerID = newContainerID(client.containerID)
+		}
+	}
+}
+
 // DeviceRemapID identifies a device for remapping across save/restore.
 type DeviceRemapID struct {
 	// Minor is the minor device number. This is assigned by

@@ -92,6 +92,20 @@ type RS_SHARE_POLICY struct {
 	Pad        [1]byte
 }
 
+// RS_SHARE_TYPE_CLIENT is the value of RS_SHARE_POLICY.Type for which
+// RS_SHARE_POLICY.Target is the handle of a client, from
+// src/common/sdk/nvidia/inc/rs_access.h.
+const RS_SHARE_TYPE_CLIENT = 3
+
+// OtherClients returns the handle of the client that p shares with, if p
+// shares with a client.
+func (p *RS_SHARE_POLICY) OtherClients() []Handle {
+	if p.Type != RS_SHARE_TYPE_CLIENT {
+		return nil
+	}
+	return []Handle{{Val: p.Target}}
+}
+
 // NvUUID is defined in src/common/inc/nvCpuUuid.h.
 //
 // +marshal

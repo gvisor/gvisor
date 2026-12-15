@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/proc"
@@ -659,6 +660,11 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	}
 
+	// The kernel still has the names of the container IDs of the checkpoint.
+	newCIDs := l.containerIDs
+	nvproxy.RestoreClientContainerIDs(l.k.VFS(), func(oldCID string) string {
+		return newCIDs[l.k.ContainerName(oldCID)]
+	})
 	l.k.RestoreContainerMapping(l.containerIDs)
 	for cid, spec := range specsByCID {
 		if spec != nil && spec.Process != nil {
