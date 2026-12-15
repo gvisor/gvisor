@@ -627,7 +627,7 @@ func (graph *modGraph) repoRefs() ([]repoRef, error) {
 			refs = append(refs, qemuRefs...)
 			continue
 		default:
-			// Toolchain extensions (crosstool, python, go_sdk, ...) are not audited.
+			// Toolchain extensions (python, go_sdk, ...) are not audited.
 			continue
 		}
 		for _, r := range u.UsedRepos {
