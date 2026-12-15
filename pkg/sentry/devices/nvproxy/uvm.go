@@ -299,6 +299,18 @@ func uvmRegisterGPU(ui *uvmIoctlState) (uintptr, error) {
 		}
 		requiredClients = []nvgpu.Handle{ioctlParams.HClient}
 	}
+	if ui.nvp.allowedRegularMinors != nil {
+		if ioctlParams.HSMCPartRef.Val != nvgpu.NV01_NULL_OBJECT {
+			return 0, uvmFailWithStatus(ui, &ioctlParams, nvgpu.NV_ERR_NOT_SUPPORTED)
+		}
+		allowed, err := ui.nvp.isAllowedGPUUUID(ui.ctx, ioctlParams.GPUUUID)
+		if err != nil {
+			return 0, err
+		}
+		if !allowed {
+			return 0, uvmFailWithStatus(ui, &ioctlParams, nvgpu.NV_ERR_GPU_UUID_NOT_FOUND)
+		}
+	}
 	return uvmInvokeWithFrontendFD(ui, &ioctlParams, requiredClients...)
 }
 

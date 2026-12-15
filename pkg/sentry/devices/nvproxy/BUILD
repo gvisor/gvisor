@@ -50,6 +50,7 @@ go_library(
         "frontend_mmap_mutex.go",
         "frontend_mmap_unsafe.go",
         "frontend_unsafe.go",
+        "gpu_filter.go",
         "handlers.go",
         "nvproxy.go",
         "nvproxy_unsafe.go",
@@ -110,9 +111,13 @@ go_test(
     deps = [
         "//pkg/abi/nvgpu",
         "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/hostarch",
         "//pkg/log",
         "//pkg/seccomp",
+        "//pkg/sentry/contexttest",
         "//pkg/sentry/devices/nvproxy/nvconf",
+        "//pkg/sentry/vfs",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

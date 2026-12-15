@@ -45,6 +45,115 @@ func frontendIoctlInvokeNoStatus[Params any](fi *frontendIoctlState, ioctlParams
 	return n, nil
 }
 
+func queryHostCardInfos(ctlHostFD int32, count int) ([]nvgpu.IoctlCardInfo, error) {
+	cardInfos := make([]nvgpu.IoctlCardInfo, count)
+	sizeBytes := uint32(count * (*nvgpu.IoctlCardInfo)(nil).SizeBytes())
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(ctlHostFD), frontendIoctlCmd(nvgpu.NV_ESC_CARD_INFO, sizeBytes), uintptr(unsafe.Pointer(unsafe.SliceData(cardInfos)))); errno != 0 {
+		return nil, errno
+	}
+	return cardInfos, nil
+}
+
+func attachHostGPUToFD(ctlHostFD int32, gpuID uint32) error {
+	id := gpuID
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(ctlHostFD), frontendIoctlCmd(nvgpu.NV_ESC_ATTACH_GPUS_TO_FD, 4), uintptr(unsafe.Pointer(&id))); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// queryHostGPUDeviceInstance returns the current RM device instance for gpuID,
+// or (0, false, nil) if gpuID is not currently attached.
+func queryHostGPUDeviceInstance(ctlHostFD int32, hClient nvgpu.Handle, gpuID uint32) (uint32, bool, error) {
+	idInfo := nvgpu.NV0000_CTRL_GPU_GET_ID_INFO_PARAMS{GpuID: gpuID}
+	ctrlParams := nvgpu.NVOS54_PARAMETERS{
+		HClient:    hClient,
+		HObject:    hClient,
+		Cmd:        nvgpu.NV0000_CTRL_CMD_GPU_GET_ID_INFO,
+		Params:     p64FromPtr(unsafe.Pointer(&idInfo)),
+		ParamsSize: uint32(unsafe.Sizeof(idInfo)),
+	}
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(ctlHostFD), frontendIoctlCmd(nvgpu.NV_ESC_RM_CONTROL, nvgpu.SizeofNVOS54Parameters), uintptr(unsafe.Pointer(&ctrlParams)))
+	runtime.KeepAlive(&idInfo)
+	if errno != 0 {
+		return 0, false, errno
+	}
+	if ctrlParams.Status == nvgpu.NV_ERR_INVALID_ARGUMENT {
+		// Unattached GPUs fail gpumgrGetGpuFromId() with NV_ERR_INVALID_ARGUMENT.
+		return 0, false, nil
+	}
+	if ctrlParams.Status != nvgpu.NV_OK {
+		return 0, false, linuxerr.EIO
+	}
+	if idInfo.DeviceInstance >= nvgpu.NV_MAX_DEVICES {
+		return 0, false, nil
+	}
+	return idInfo.DeviceInstance, true, nil
+}
+
+func queryHostDeviceInstanceMask(ctlHostFD int32, hClient nvgpu.Handle, gpuIDs []uint32) (uint32, error) {
+	var mask uint32
+	for _, gpuID := range gpuIDs {
+		inst, ok, err := queryHostGPUDeviceInstance(ctlHostFD, hClient, gpuID)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			mask |= uint32(1) << inst
+		}
+	}
+	return mask, nil
+}
+
+func querySingleHostGPUUUID(ctlHostFD int32, hClient nvgpu.Handle, gpuID uint32) (nvgpu.NvUUID, uint32, error) {
+	getUUID := nvgpu.NV0000_CTRL_GPU_GET_UUID_FROM_GPU_ID_PARAMS{
+		GPUID: gpuID,
+		Flags: nvgpu.NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID_FLAGS_FORMAT_BINARY,
+	}
+	ctrlParams := nvgpu.NVOS54_PARAMETERS{
+		HClient:    hClient,
+		HObject:    hClient,
+		Cmd:        nvgpu.NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID,
+		Params:     p64FromPtr(unsafe.Pointer(&getUUID)),
+		ParamsSize: uint32(unsafe.Sizeof(getUUID)),
+	}
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(ctlHostFD), frontendIoctlCmd(nvgpu.NV_ESC_RM_CONTROL, nvgpu.SizeofNVOS54Parameters), uintptr(unsafe.Pointer(&ctrlParams)))
+	runtime.KeepAlive(&getUUID)
+	if errno != 0 {
+		return nvgpu.NvUUID{}, 0, errno
+	}
+	var uuid nvgpu.NvUUID
+	if ctrlParams.Status == nvgpu.NV_OK {
+		if int(getUUID.UUIDStrLen) != len(uuid) {
+			return nvgpu.NvUUID{}, 0, linuxerr.EIO
+		}
+		copy(uuid[:], getUUID.GPUUUID[:len(uuid)])
+	}
+	return uuid, ctrlParams.Status, nil
+}
+
+// withTempRMClient allocates a temporary RM root client on ctlHostFD, passes
+// its handle to fn, and frees the client before returning.
+func withTempRMClient(ctlHostFD int32, fn func(hClient nvgpu.Handle) error) error {
+	var allocParams nvgpu.NVOS64_PARAMETERS
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(ctlHostFD), frontendIoctlCmd(nvgpu.NV_ESC_RM_ALLOC, nvgpu.SizeofNVOS64Parameters), uintptr(unsafe.Pointer(&allocParams))); errno != 0 {
+		return errno
+	}
+	if allocParams.Status != nvgpu.NV_OK {
+		return linuxerr.EIO
+	}
+	hClient := allocParams.HObjectNew
+	defer func() {
+		freeParams := nvgpu.NVOS00_PARAMETERS{
+			HRoot:         hClient,
+			HObjectParent: hClient,
+			HObjectOld:    hClient,
+		}
+		_, _, _ = unix.Syscall(unix.SYS_IOCTL, uintptr(ctlHostFD), frontendIoctlCmd(nvgpu.NV_ESC_RM_FREE, nvgpu.SizeofNVOS00Parameters), uintptr(unsafe.Pointer(&freeParams)))
+	}()
+	return fn(hClient)
+}
+
 func rmGetEventDataInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS41_PARAMETERS, event *nvgpu.NvUnixEvent) (uintptr, error) {
 	defer runtime.KeepAlive(event) // since we convert to non-pointer-typed P64
 	origEvent := ioctlParams.PEvent
@@ -83,6 +192,24 @@ func rmControlInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS
 		return n, err
 	}
 	return n, nil
+}
+
+// rmControlInvokeNoCopyOut validates and holds ioctlParams.HClient across the
+// host NV_ESC_RM_CONTROL call without copying ioctlParams out, allowing callers
+// to filter the response and finalize ioctlParams.Status before the first
+// CopyOut. ok is false if the host call failed or HClient was invalid (in which
+// case NV_ERR_INVALID_CLIENT has already been copied out).
+func rmControlInvokeNoCopyOut[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *Params) (uintptr, bool, error) {
+	unlock, ok := fi.fd.dev.nvp.useClients(ioctlParams.HClient)
+	if !ok {
+		return 0, false, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
+	n, err := rmControlInvokeLocked(fi, ioctlParams, ctrlParams)
+	unlock()
+	if err != nil {
+		return n, false, err
+	}
+	return n, true, nil
 }
 
 // rmControlInvokeLocked invokes NV_ESC_RM_CONTROL without acquiring client
@@ -489,6 +616,12 @@ func ctrlClientSystemGetP2PCaps(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS5
 	if _, err := ctrlParams.CopyIn(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
 		return 0, err
 	}
+	if ok, err := validateP2PCapsRequest(fi, ctrlParams.GpuIDs[:], ctrlParams.GpuCount); err != nil || !ok {
+		if err != nil {
+			return 0, err
+		}
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_ARGUMENT)
+	}
 
 	origBusPeerIDs := ctrlParams.BusPeerIDs
 	busPeerIDs, busPeerIDsBuf, ok := ctrlClientSystemGetP2PCapsInitializeArray(origBusPeerIDs, ctrlParams.GpuCount)
@@ -518,6 +651,12 @@ func ctrlClientSystemGetP2PCapsV550(fi *frontendIoctlState, ioctlParams *nvgpu.N
 	}
 	if _, err := ctrlParams.CopyIn(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
 		return 0, err
+	}
+	if ok, err := validateP2PCapsRequest(fi, ctrlParams.GpuIDs[:], ctrlParams.GpuCount); err != nil || !ok {
+		if err != nil {
+			return 0, err
+		}
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_ARGUMENT)
 	}
 
 	origBusPeerIDs := ctrlParams.BusPeerIDs

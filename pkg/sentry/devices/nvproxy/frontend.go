@@ -16,6 +16,7 @@ package nvproxy
 
 import (
 	"fmt"
+	"slices"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -60,6 +61,9 @@ func (dev *frontendDevice) basename() string {
 
 // Open implements vfs.Device.Open.
 func (dev *frontendDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	if !dev.isCtlDevice() && !dev.nvp.isRegularMinorAllowed(dev.minor) {
+		return nil, linuxerr.ENXIO
+	}
 	fd := &frontendFD{
 		dev: dev,
 	}
@@ -1267,9 +1271,25 @@ func ctrlOsUnixMemacctGetLimits(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS5
 		ctrlParams.CgroupFD = nvgpu.NV0000_CTRL_CMD_OS_UNIX_MEMACCT_CURRENT_PROCESS
 	}
 
-	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams)
+	nvp := fi.fd.dev.nvp
+	var allowedIDs []uint32
+	if nvp.allowedRegularMinors != nil {
+		var err error
+		allowedIDs, err = nvp.ensureAllowedGPUIDs(fi.ctx, fi.fd)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	n, ok, err := rmControlInvokeNoCopyOut(fi, ioctlParams, &ctrlParams)
 	ctrlParams.CgroupFD = origCgroupFD
-	if err != nil {
+	if !ok {
+		return n, err
+	}
+	if nvp.allowedRegularMinors != nil && ioctlParams.Status == nvgpu.NV_OK {
+		ioctlParams.Status = filterMemacctLimits(&ctrlParams, allowedIDs, nvp.version)
+	}
+	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
 		return n, err
 	}
 	if _, err := ctrlParams.CopyOut(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
@@ -1527,6 +1547,15 @@ func ctrlGpuGetIDInfo(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETE
 	}
 	if _, err := ctrlParams.CopyIn(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
 		return 0, err
+	}
+	if nvp := fi.fd.dev.nvp; nvp.allowedRegularMinors != nil {
+		allowedIDs, err := nvp.ensureAllowedGPUIDs(fi.ctx, fi.fd)
+		if err != nil {
+			return 0, err
+		}
+		if !slices.Contains(allowedIDs, ctrlParams.GpuID) {
+			return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_ARGUMENT)
+		}
 	}
 
 	// szName is not used anywhere in the driver, so we explicitly set it to null.
@@ -1793,9 +1822,45 @@ func rmAllocMemoryVirtual(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARA
 }
 
 func rmAllocNV01Device0(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
-	return rmAllocSimpleParamsWithClients(fi, ioctlParams, isNVOS64, func(allocParams *nvgpu.NV0080_ALLOC_PARAMETERS) []nvgpu.Handle {
-		return []nvgpu.Handle{allocParams.HClientShare, allocParams.HTargetClient}
-	}, addSimpleObjDepParentLocked)
+	nvp := fi.fd.dev.nvp
+	if nvp.allowedRegularMinors == nil {
+		return rmAllocSimpleParamsWithClients(fi, ioctlParams, isNVOS64, func(allocParams *nvgpu.NV0080_ALLOC_PARAMETERS) []nvgpu.Handle {
+			return []nvgpu.Handle{allocParams.HClientShare, allocParams.HTargetClient}
+		}, addSimpleObjDepParentLocked)
+	}
+	var allocParamsValue nvgpu.NV0080_ALLOC_PARAMETERS
+	var allocParams *nvgpu.NV0080_ALLOC_PARAMETERS
+	var extraClients []nvgpu.Handle
+	var deviceID uint32
+	if ioctlParams.PAllocParms != 0 {
+		allocParams = &allocParamsValue
+		if _, err := allocParams.CopyIn(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
+			return 0, err
+		}
+		if !nvp.hasOptionalClient(allocParams.HClientShare) || !nvp.hasOptionalClient(allocParams.HTargetClient) {
+			return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INVALID_CLIENT)
+		}
+		extraClients = []nvgpu.Handle{allocParams.HClientShare, allocParams.HTargetClient}
+		deviceID = allocParams.DeviceID
+	}
+	unpin, status, err := nvp.pinAllowedDeviceInstance(fi, ioctlParams.HRoot, deviceID)
+	if err != nil {
+		return 0, err
+	}
+	if status != nvgpu.NV_OK {
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, status)
+	}
+	defer unpin()
+	n, err := rmAllocInvoke(fi, ioctlParams, allocParams, isNVOS64, addSimpleObjDepParentLocked, extraClients...)
+	if err != nil {
+		return n, err
+	}
+	if allocParams != nil {
+		if _, err := allocParams.CopyOut(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
+			return n, err
+		}
+	}
+	return n, nil
 }
 
 func rmAllocSMDebuggerSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {

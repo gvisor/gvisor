@@ -16,6 +16,7 @@ package nvproxy
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,9 +26,13 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 // TestCapSetUsage changes global log state, so it must not run in parallel.
@@ -741,5 +746,364 @@ func TestSharePolicyClientValidation(t *testing.T) {
 				unlock()
 			}
 		})
+	}
+}
+
+func supportedDriverVersionForTest(t *testing.T) nvconf.DriverVersion {
+	t.Helper()
+	Init()
+	for v, abi := range abis {
+		if abi.supported {
+			return v
+		}
+	}
+	t.Fatalf("no supported driver version found")
+	return nvconf.DriverVersion{}
+}
+
+func TestRegisterAllowedRegularMinors(t *testing.T) {
+	driverVersion := supportedDriverVersionForTest(t)
+	imexSettings := &nvconf.HostSettings{
+		ProcDriverNvidiaParams:       "ImexChannelCount: 4\n",
+		HaveFabricIMEXManagement:     true,
+		FabricIMEXManagementDevMinor: 1,
+	}
+
+	for _, tc := range []struct {
+		name        string
+		caps        nvconf.DriverCaps
+		allowed     []uint32
+		wantAllowed []uint32
+		wantDenied  []uint32
+		wantIMEX    bool
+		wantErr     bool
+	}{
+		{
+			name:        "empty_unfiltered_with_imex",
+			caps:        nvconf.DefaultDriverCaps,
+			allowed:     nil,
+			wantAllowed: []uint32{0, 1, 15, nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX},
+			wantIMEX:    true,
+		},
+		{
+			name:        "subset_allows_profiling_and_rdma_and_disables_imex_channels",
+			caps:        nvconf.AllContainerDriverCaps | nvconf.CapProfiling | nvconf.CapRDMA,
+			allowed:     []uint32{15, 12, 14, 13},
+			wantAllowed: []uint32{12, 13, 14, 15},
+			wantDenied:  []uint32{0, 1, 11, 16, nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX},
+			wantIMEX:    false,
+		},
+		{
+			name:    "incompatible_with_fabric_imex_mgmt",
+			caps:    nvconf.DefaultDriverCaps | nvconf.CapFabricIMEXManagement,
+			allowed: []uint32{0},
+			wantErr: true,
+		},
+		{
+			name:    "duplicate_minor_rejected",
+			caps:    nvconf.DefaultDriverCaps,
+			allowed: []uint32{2, 5, 2},
+			wantErr: true,
+		},
+		{
+			name:    "out_of_range_minor_rejected",
+			caps:    nvconf.DefaultDriverCaps,
+			allowed: []uint32{nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX + 1},
+			wantErr: true,
+		},
+		{
+			name:    "control_minor_rejected",
+			caps:    nvconf.DefaultDriverCaps,
+			allowed: []uint32{nvgpu.NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			vfsObj := &vfs.VirtualFilesystem{}
+			if err := vfsObj.Init(ctx); err != nil {
+				t.Fatalf("vfsObj.Init() failed: %v", err)
+			}
+			defer vfsObj.Release(ctx)
+
+			devInfo, err := Register(vfsObj, &Options{
+				DriverVersion:        driverVersion,
+				DriverCaps:           tc.caps,
+				HostSettings:         imexSettings,
+				AllowedRegularMinors: tc.allowed,
+			})
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Register() error = %v, wantErr %t", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			if gotIMEX := devInfo.CapsIMEXChannelsDevMajor != 0; gotIMEX != tc.wantIMEX {
+				t.Errorf("CapsIMEXChannelsDevMajor = %d (enabled=%t), want %t", devInfo.CapsIMEXChannelsDevMajor, gotIMEX, tc.wantIMEX)
+			}
+			nvp := nvproxyFromVFS(vfsObj)
+			for _, minor := range tc.wantAllowed {
+				if !nvp.isRegularMinorAllowed(minor) {
+					t.Errorf("minor %d disallowed, want allowed", minor)
+				}
+			}
+			for _, minor := range tc.wantDenied {
+				if nvp.isRegularMinorAllowed(minor) {
+					t.Errorf("minor %d allowed, want disallowed", minor)
+				}
+				if fd, err := vfsObj.OpenDeviceSpecialFile(ctx, nil, nil, vfs.CharDevice, nvgpu.NV_MAJOR_DEVICE_NUMBER, minor, &vfs.OpenOptions{}); err != linuxerr.ENXIO {
+					if fd != nil {
+						fd.DecRef(ctx)
+					}
+					t.Errorf("OpenDeviceSpecialFile(195, %d) = (%v, %v), want (nil, ENXIO)", minor, fd, err)
+				}
+			}
+		})
+	}
+}
+
+func TestAllowedRegularMinorsDeviceRemapping(t *testing.T) {
+	ctx := contexttest.Context(t)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("vfsObj.Init() failed: %v", err)
+	}
+	defer vfsObj.Release(ctx)
+
+	if _, err := Register(vfsObj, &Options{
+		DriverVersion:        supportedDriverVersionForTest(t),
+		DriverCaps:           nvconf.DefaultDriverCaps,
+		HostSettings:         &nvconf.HostSettings{},
+		AllowedRegularMinors: []uint32{0, 1},
+	}); err != nil {
+		t.Fatalf("Register() failed: %v", err)
+	}
+	nvp := nvproxyFromVFS(vfsObj)
+
+	dr, err := MakeDeviceRemapping(
+		[]DeviceRemapID{{Minor: 0, PCIVendorID: 0x10de, PCIDeviceID: 0x20b0}, {Minor: 1, PCIVendorID: 0x10de, PCIDeviceID: 0x20b0}},
+		[]DeviceRemapID{{Minor: 4, PCIVendorID: 0x10de, PCIDeviceID: 0x20b0}, {Minor: 5, PCIVendorID: 0x10de, PCIDeviceID: 0x20b0}},
+	)
+	if err != nil {
+		t.Fatalf("MakeDeviceRemapping() failed: %v", err)
+	}
+	nvp.remapAllowedRegularMinors(dr)
+
+	if !nvp.matchesAllowedRegularMinors([]uint32{5, 4}) || !nvp.matchesAllowedRegularMinors([]uint32{4, 5, 4}) {
+		t.Fatalf("remapped minors = %v, want {4, 5}", nvp.allowedRegularMinors)
+	}
+	if nvp.matchesAllowedRegularMinors([]uint32{0, 1}) || nvp.matchesAllowedRegularMinors([]uint32{4, 4}) || nvp.matchesAllowedRegularMinors(nil) {
+		t.Fatalf("matchesAllowedRegularMinors accepted mismatched set for %v", nvp.allowedRegularMinors)
+	}
+	// Stale pre-remap minor 0 must fail closed with ENXIO on open.
+	if fd, err := vfsObj.OpenDeviceSpecialFile(ctx, nil, nil, vfs.CharDevice, nvgpu.NV_MAJOR_DEVICE_NUMBER, 0, &vfs.OpenOptions{}); err != linuxerr.ENXIO {
+		if fd != nil {
+			fd.DecRef(ctx)
+		}
+		t.Errorf("OpenDeviceSpecialFile(195, 0) after remap = (%v, %v), want (nil, ENXIO)", fd, err)
+	}
+}
+
+func TestGPUFilteringHelpers(t *testing.T) {
+	// Simulate a 16-GPU host and a 4-GPU sandbox allowed minors {4, 5, 6, 7}.
+	var hostInfos []nvgpu.IoctlCardInfo
+	for m := range uint32(16) {
+		hostInfos = append(hostInfos, nvgpu.IoctlCardInfo{Valid: 1, GPUID: 0x100 + m, MinorNumber: m})
+	}
+	hostInfos = append(hostInfos, nvgpu.IoctlCardInfo{Valid: 0, GPUID: 0x999, MinorNumber: 4})
+	filtered, allowedIDs := filterCardInfos(hostInfos, map[uint32]bool{4: true, 5: true, 6: true, 7: true})
+	wantIDs := []uint32{0x104, 0x105, 0x106, 0x107}
+	if len(filtered) != 4 || !slices.Equal(allowedIDs, wantIDs) {
+		t.Fatalf("filterCardInfos = (%d infos, %#x), want (4, %#x)", len(filtered), allowedIDs, wantIDs)
+	}
+
+	// GET_PROBED_IDS compaction for both 256B and 384B (per-slot flags) layouts.
+	for _, size := range []int{256, 384} {
+		buf := make([]byte, size)
+		for i := range 32 {
+			id := uint32(nvgpu.NV0000_CTRL_GPU_INVALID_ID)
+			if i < 16 {
+				id = 0x100 + uint32(i)
+			}
+			hostarch.ByteOrder.PutUint32(buf[i*4:(i+1)*4], id)
+			hostarch.ByteOrder.PutUint32(buf[128+i*4:128+(i+1)*4], id)
+			if size == 384 {
+				hostarch.ByteOrder.PutUint32(buf[256+i*4:256+(i+1)*4], 0xf000+uint32(i))
+			}
+		}
+		filterProbedGPUIDsBytes(buf, allowedIDs)
+		for i := range 32 {
+			want := uint32(nvgpu.NV0000_CTRL_GPU_INVALID_ID)
+			var wantFlag uint32
+			if i < 4 {
+				want = wantIDs[i]
+				wantFlag = 0xf004 + uint32(i)
+			}
+			if got := hostarch.ByteOrder.Uint32(buf[i*4 : (i+1)*4]); got != want {
+				t.Fatalf("size=%d probed[%d] = %#x, want %#x", size, i, got, want)
+			}
+			if size == 384 {
+				if got := hostarch.ByteOrder.Uint32(buf[256+i*4 : 256+(i+1)*4]); got != wantFlag {
+					t.Fatalf("probed flag[%d] = %#x, want %#x", i, got, wantFlag)
+				}
+			}
+		}
+	}
+
+	// ATTACH_IDS / DETACH_IDS wildcard and disallowed / zero-ID handling.
+	rewritten, badID, ok := rewriteAttachGPUIDs([]uint32{nvgpu.NV0000_CTRL_GPU_ATTACH_ALL_PROBED_IDS, nvgpu.NV0000_CTRL_GPU_INVALID_ID}, allowedIDs)
+	if !ok || badID != 0 || !slices.Equal(rewritten[:4], wantIDs) || rewritten[4] != nvgpu.NV0000_CTRL_GPU_INVALID_ID {
+		t.Fatalf("rewriteAttachGPUIDs(ALL) = (%#x, %#x, %t)", rewritten[:5], badID, ok)
+	}
+	if _, badID, ok := rewriteAttachGPUIDs([]uint32{0x104, nvgpu.NV0000_CTRL_GPU_ATTACH_ALL_PROBED_IDS}, allowedIDs); ok || badID != nvgpu.NV0000_CTRL_GPU_ATTACH_ALL_PROBED_IDS {
+		t.Fatalf("rewriteAttachGPUIDs(non-index-0 ALL) = (bad=%#x, ok=%t), want (ALL, false)", badID, ok)
+	}
+	if _, badID, ok := rewriteAttachGPUIDs([]uint32{0x104, 0x108, nvgpu.NV0000_CTRL_GPU_INVALID_ID}, allowedIDs); ok || badID != 0x108 {
+		t.Fatalf("rewriteAttachGPUIDs(disallowed) = (bad=%#x, ok=%t), want (0x108, false)", badID, ok)
+	}
+	if _, badID, ok := rewriteAttachGPUIDs([]uint32{0, nvgpu.NV0000_CTRL_GPU_INVALID_ID}, allowedIDs); ok || badID != 0 {
+		t.Fatalf("rewriteAttachGPUIDs(zero) = (bad=%#x, ok=%t), want (0, false)", badID, ok)
+	}
+
+	var detachBuf [nvgpu.NV0000_CTRL_GPU_MAX_ATTACHED_GPUS * 4]byte
+	hostarch.ByteOrder.PutUint32(detachBuf[0:4], nvgpu.NV0000_CTRL_GPU_DETACH_ALL_ATTACHED_IDS)
+	if !validateDetachGPUIDBytes(detachBuf[:], allowedIDs) {
+		t.Errorf("validateDetachGPUIDBytes(DETACH_ALL) = false, want true")
+	}
+	hostarch.ByteOrder.PutUint32(detachBuf[0:4], 0x105)
+	hostarch.ByteOrder.PutUint32(detachBuf[4:8], nvgpu.NV0000_CTRL_GPU_INVALID_ID)
+	if !validateDetachGPUIDBytes(detachBuf[:], allowedIDs) {
+		t.Errorf("validateDetachGPUIDBytes(allowed) = false, want true")
+	}
+	hostarch.ByteOrder.PutUint32(detachBuf[4:8], 0x100)
+	hostarch.ByteOrder.PutUint32(detachBuf[8:12], nvgpu.NV0000_CTRL_GPU_INVALID_ID)
+	if validateDetachGPUIDBytes(detachBuf[:], allowedIDs) {
+		t.Errorf("validateDetachGPUIDBytes(disallowed) = true, want false")
+	}
+
+	// Active device IDs and memory-accounting limits.
+	activeBuf := make([]byte, 4+3*nv0000CtrlGPUActiveElemBytes)
+	hostarch.ByteOrder.PutUint32(activeBuf[0:4], 3)
+	hostarch.ByteOrder.PutUint32(activeBuf[4:8], 0x101)
+	hostarch.ByteOrder.PutUint32(activeBuf[16:20], 0x105)
+	hostarch.ByteOrder.PutUint32(activeBuf[28:32], 0x106)
+	filterActiveDeviceIDsBytes(activeBuf, allowedIDs)
+	if got := hostarch.ByteOrder.Uint32(activeBuf[0:4]); got != 2 {
+		t.Fatalf("active count = %d, want 2", got)
+	}
+	if hostarch.ByteOrder.Uint32(activeBuf[4:8]) != 0x105 || hostarch.ByteOrder.Uint32(activeBuf[16:20]) != 0x106 {
+		t.Errorf("unexpected filtered active IDs")
+	}
+
+	var memacct nvgpu.NV0000_CTRL_OS_UNIX_MEMACCT_GET_LIMITS_PARAMS
+	memacct.Count = 3
+	memacct.Limits[0].GpuID = 0x100
+	memacct.Limits[1].GpuID = 0x104
+	memacct.Limits[2].GpuID = 0x107
+	if status := filterMemacctLimits(&memacct, allowedIDs, nvconf.NewDriverVersion(615, 71, 9)); status != nvgpu.NV_OK || memacct.Count != 2 || memacct.Limits[0].GpuID != 0x104 || memacct.Limits[1].GpuID != 0x107 {
+		t.Errorf("unexpected filtered memacct limits: status=%#x count=%d", status, memacct.Count)
+	}
+	// When filtering removes every entry, R610 keeps NV_OK while R615.71.09+ and
+	// R620 return NV_ERR_NOT_SUPPORTED (with hidden entries cleared).
+	for _, tc := range []struct {
+		version    nvconf.DriverVersion
+		wantStatus uint32
+	}{
+		{nvconf.NewDriverVersion(610, 57, 4), nvgpu.NV_OK},
+		{nvconf.NewDriverVersion(615, 71, 9), nvgpu.NV_ERR_NOT_SUPPORTED},
+		{nvconf.NewDriverVersion(620, 70, 6), nvgpu.NV_ERR_NOT_SUPPORTED},
+	} {
+		onlyHidden := nvgpu.NV0000_CTRL_OS_UNIX_MEMACCT_GET_LIMITS_PARAMS{Count: 1}
+		onlyHidden.Limits[0].GpuID = 0x100
+		onlyHidden.Limits[0].Hard = 1 << 30
+		if got := filterMemacctLimits(&onlyHidden, allowedIDs, tc.version); got != tc.wantStatus || onlyHidden.Count != 0 || onlyHidden.Limits[0].GpuID != 0 || onlyHidden.Limits[0].Hard != 0 {
+			t.Errorf("filterMemacctLimits(%v) = %#x (count=%d, entry0=%+v), want %#x (empty)", tc.version, got, onlyHidden.Count, onlyHidden.Limits[0], tc.wantStatus)
+		}
+	}
+
+	// UUID-info finalization restores input bytes and returns
+	// NV_ERR_OBJECT_NOT_FOUND for disallowed GPUs before any guest CopyOut.
+	var origUUIDInfo, uuidInfo [nv0000CtrlGPUUUIDInfoSize]byte
+	origUUIDInfo[0] = 0x5a
+	uuidInfo = origUUIDInfo
+	hostarch.ByteOrder.PutUint32(uuidInfo[nv0000CtrlGPUUUIDInfoGPUIDOffset:nv0000CtrlGPUUUIDInfoGPUIDOffset+4], 0x100)
+	if got := finalizeGPUUUIDInfo(nvgpu.NV_OK, uuidInfo[:], origUUIDInfo[:], allowedIDs); got != nvgpu.NV_ERR_OBJECT_NOT_FOUND || uuidInfo != origUUIDInfo {
+		t.Errorf("finalizeGPUUUIDInfo(disallowed) = %#x (restored=%t), want NV_ERR_OBJECT_NOT_FOUND", got, uuidInfo == origUUIDInfo)
+	}
+	hostarch.ByteOrder.PutUint32(uuidInfo[nv0000CtrlGPUUUIDInfoGPUIDOffset:nv0000CtrlGPUUUIDInfoGPUIDOffset+4], 0x105)
+	if got := finalizeGPUUUIDInfo(nvgpu.NV_OK, uuidInfo[:], origUUIDInfo[:], allowedIDs); got != nvgpu.NV_OK || hostarch.ByteOrder.Uint32(uuidInfo[nv0000CtrlGPUUUIDInfoGPUIDOffset:nv0000CtrlGPUUUIDInfoGPUIDOffset+4]) != 0x105 {
+		t.Errorf("finalizeGPUUUIDInfo(allowed) = %#x, want NV_OK", got)
+	}
+}
+
+func TestProbeAllowedGPUUUID(t *testing.T) {
+	uuidA := nvgpu.NvUUID{0xa}
+	uuidB := nvgpu.NvUUID{0xb}
+	uuidC := nvgpu.NvUUID{0xc}
+	uuidDisallowed := nvgpu.NvUUID{0xff}
+
+	// Warm match on GPU A must succeed without attaching cold GPU B or broken GPU C.
+	var pinned []uint32
+	resolved, matched := probeAllowedGPUUUID(
+		uuidA,
+		[]uint32{0x101, 0x102, 0x103},
+		func(gpuID uint32) (nvgpu.NvUUID, uint32, error) {
+			switch gpuID {
+			case 0x101:
+				return uuidA, nvgpu.NV_OK, nil
+			default:
+				return nvgpu.NvUUID{}, nvgpu.NV_ERR_OBJECT_NOT_FOUND, nil
+			}
+		},
+		func(gpuID uint32, fn func() error) error {
+			pinned = append(pinned, gpuID)
+			return errors.New("unexpected cold attach")
+		},
+	)
+	if !matched || len(pinned) != 0 || resolved[0x101] != uuidA {
+		t.Fatalf("warm match = (matched=%t, pinned=%#x, resolved=%v), want (true, [], {0x101: uuidA})", matched, pinned, resolved)
+	}
+
+	// Cold match on GPU C must succeed even when cold GPU B fails to attach, and
+	// must stop before attaching trailing cold GPU D.
+	pinned = nil
+	attached := map[uint32]bool{}
+	query := func(gpuID uint32) (nvgpu.NvUUID, uint32, error) {
+		if gpuID == 0x101 {
+			return uuidA, nvgpu.NV_OK, nil
+		}
+		if !attached[gpuID] {
+			return nvgpu.NvUUID{}, nvgpu.NV_ERR_OBJECT_NOT_FOUND, nil
+		}
+		if gpuID == 0x103 {
+			return uuidC, nvgpu.NV_OK, nil
+		}
+		return nvgpu.NvUUID{}, nvgpu.NV_ERR_NOT_SUPPORTED, nil
+	}
+	pin := func(gpuID uint32, fn func() error) error {
+		pinned = append(pinned, gpuID)
+		if gpuID == 0x102 {
+			return linuxerr.EIO
+		}
+		attached[gpuID] = true
+		defer delete(attached, gpuID)
+		return fn()
+	}
+	resolved, matched = probeAllowedGPUUUID(uuidC, []uint32{0x101, 0x102, 0x103, 0x104}, query, pin)
+	if !matched || !slices.Equal(pinned, []uint32{0x102, 0x103}) || resolved[0x101] != uuidA || resolved[0x103] != uuidC {
+		t.Fatalf("cold match after sibling failure = (matched=%t, pinned=%#x, resolved=%v)", matched, pinned, resolved)
+	}
+
+	// Unmatched UUID (including a disallowed or broken GPU) must fail closed
+	// while still returning healthy resolved entries for caching.
+	resolved, matched = probeAllowedGPUUUID(uuidDisallowed, []uint32{0x101, 0x102}, query, pin)
+	if matched || resolved[0x101] != uuidA {
+		t.Fatalf("disallowed match = (matched=%t, resolved=%v), want (false, {0x101: uuidA})", matched, resolved)
+	}
+	if _, cachedBroken := resolved[0x102]; cachedBroken {
+		t.Fatalf("failed GPU 0x102 must not be cached: %v", resolved)
+	}
+	if _, matched = probeAllowedGPUUUID(uuidB, []uint32{0x101, 0x102}, query, pin); matched {
+		t.Fatalf("broken GPU matched without resolving its UUID")
 	}
 }

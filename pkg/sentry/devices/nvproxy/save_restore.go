@@ -33,6 +33,12 @@ type saveRestoreGoogleContextID int
 const (
 	// CtxDeviceRemapping is a Context.Value key for a DeviceRemapping.
 	CtxDeviceRemapping saveRestoreGoogleContextID = iota
+
+	// CtxRestoreAllowedRegularMinors is a Context.Value key for a []uint32
+	// specifying the exact AllowedRegularMinors set expected on restore (after
+	// applying any CtxDeviceRemapping). An empty slice requires the restored
+	// sandbox to have no AllowedRegularMinors restriction.
+	CtxRestoreAllowedRegularMinors
 )
 
 // DeviceRemappingFromContext returns the DeviceRemapping associated with ctx,
@@ -42,6 +48,13 @@ func DeviceRemappingFromContext(ctx goContext.Context) *DeviceRemapping {
 		return r.(*DeviceRemapping)
 	}
 	return nil
+}
+
+// RestoreAllowedRegularMinorsFromContext returns the expected post-restore
+// AllowedRegularMinors slice associated with ctx, if set.
+func RestoreAllowedRegularMinorsFromContext(ctx goContext.Context) ([]uint32, bool) {
+	r, ok := ctx.Value(CtxRestoreAllowedRegularMinors).([]uint32)
+	return r, ok
 }
 
 // AnyFrontendDevicesOpen returns true if at least one "frontend device"
@@ -194,6 +207,7 @@ func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
 	}
 	nvp.abi = abiEntry.cons()
 	if dr := DeviceRemappingFromContext(ctx); dr != nil {
+		nvp.remapAllowedRegularMinors(dr)
 		// Remap frontendFDs to their new frontendDevices.
 		// frontendFD.vfsfd.VirtualDentry() will still point to the original
 		// dentry, so e.g. /proc/[pid]/fd/ will be incorrect, but we don't have
@@ -242,6 +256,10 @@ func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
 				}
 			}
 		}
+	}
+
+	if reqMinors, ok := RestoreAllowedRegularMinorsFromContext(ctx); ok && !nvp.matchesAllowedRegularMinors(reqMinors) {
+		panic(fmt.Sprintf("nvproxy: restored allowed regular minors %v do not match expected restore minors %v", nvp.allowedRegularMinors, reqMinors))
 	}
 
 	// Ensure that frontendFDs have host FDs before restoring objects that may
