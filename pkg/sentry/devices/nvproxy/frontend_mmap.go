@@ -86,23 +86,14 @@ func (mf *frontendFDMemmapFile) Close() error {
 		}
 		mf.mmapInternal = 0
 	}
-	if mf.hostFD >= 0 {
-		if err := unix.Close(int(mf.hostFD)); err != nil {
-			closeErr = fmt.Errorf("close failed: %w", err)
+	closeFrontendClients(mf.nvp, mf.clients, func() {
+		if mf.hostFD >= 0 {
+			if err := unix.Close(int(mf.hostFD)); err != nil {
+				closeErr = fmt.Errorf("close failed: %w", err)
+			}
+			mf.hostFD = -1
 		}
-		mf.hostFD = -1
-	}
-	// src/nvidia/arch/nvalloc/unix/src/osapi.c:rm_cleanup_file_private() =>
-	// RmFreeUnusedClients()
-	ctx := context.Background()
-	for client := range mf.clients {
-		client.objsMu.Lock()
-		deferReleases := mf.nvp.objFree(ctx, client, client.handle)
-		client.objsMu.Unlock()
-		for _, release := range deferReleases {
-			release()
-		}
-	}
+	})
 	mf.clients = nil
 	return errors.Join(munmapErr, closeErr)
 }
