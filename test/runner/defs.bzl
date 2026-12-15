@@ -1,5 +1,6 @@
 """Defines a rule for syscall test targets."""
 
+load("@with_cfg.bzl", "with_cfg")
 load("//tools:defs.bzl", "default_platform", "platform_capabilities", "platforms", "save_restore_platforms")
 
 # Maps platform names to a GVISOR_PLATFORM_SUPPORT environment variable consumed by platform_util.cc
@@ -74,6 +75,10 @@ _runner_test = rule(
     implementation = _runner_test_impl,
 )
 
+_lockdep_flag = Label("//tools:enable_lockdep")
+_lockdep_runner_test, _lockdep_runner_test_internal = with_cfg(_runner_test).set(_lockdep_flag, True).build()
+_no_lockdep_runner_test, _no_lockdep_runner_test_internal = with_cfg(_runner_test).set(_lockdep_flag, False).build()
+
 def _syscall_test(
         test,
         platform,
@@ -101,6 +106,7 @@ def _syscall_test(
         in_sandbox_cgroup = "v1",
         requires_atime = False,
         add_host_random = False,
+        lockdep = None,
         **kwargs):
     limit_ephemeral_ports = limit_ephemeral_ports and (network == "host" or platform == "native")
     if limit_ephemeral_ports:
@@ -127,6 +133,11 @@ def _syscall_test(
         name += "_save_resume"
     if nftables:
         name += "_nftables"
+
+    runner_test = _runner_test
+    if lockdep != None:
+        name += "_lockdep" if lockdep else "_no_lockdep"
+        runner_test = _lockdep_runner_test if lockdep else _no_lockdep_runner_test
 
     # Apply all tags.
     if tags == None:
@@ -214,7 +225,7 @@ def _syscall_test(
         runner_args.append("--trace")
 
     # Call the rule above.
-    _runner_test(
+    runner_test(
         name = name,
         test = test,
         # Native always uses a host directory; FUSE variants use guest tmpfs.
@@ -222,6 +233,32 @@ def _syscall_test(
         runner_args = runner_args,
         tags = tags,
         **kwargs
+    )
+    return ":" + name
+
+def syscall_lockdep_matrix(name, test, visibility):
+    """Runs the same shared-gofer test with both lockdep settings.
+
+    Run the suite with Bazel's declared runtime and sidecar runfiles.
+    Staged runtime overrides replace the artifacts selected by the transition.
+    """
+    native.test_suite(
+        name = name,
+        tags = ["manual"],
+        tests = [
+            _syscall_test(
+                test = test,
+                platform = default_platform,
+                use_tmpfs = False,
+                tags = ["manual"],
+                debug = True,
+                file_access = "shared",
+                leak_check = True,
+                lockdep = lockdep,
+            )
+            for lockdep in [False, True]
+        ],
+        visibility = visibility,
     )
 
 def all_platforms():

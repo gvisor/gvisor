@@ -1,6 +1,7 @@
 load("//pkg/sync/locking:locking.bzl", "declare_mutex", "declare_rwmutex")
-load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:defs.bzl", "go_library")
 load("//tools/go_generics:defs.bzl", "go_template", "go_template_instance")
+load(":variant_test.bzl", "locking_test_matrix")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -92,7 +93,7 @@ declare_mutex(
     prefix = "test3",
 )
 
-go_test(
+locking_test_matrix(
     name = "locking_test",
     size = "small",
     srcs = [

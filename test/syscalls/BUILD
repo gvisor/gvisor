@@ -1,4 +1,4 @@
-load("//test/runner:defs.bzl", "syscall_test")
+load("//test/runner:defs.bzl", "syscall_lockdep_matrix", "syscall_test")
 load("//tools:defs.bzl", "more_shards", "most_shards")
 
 package(
@@ -1384,6 +1384,12 @@ syscall_test(
 
 syscall_test(
     test = "//test/syscalls/linux:uname_test",
+)
+
+syscall_lockdep_matrix(
+    name = "uname_lockdep_matrix",
+    test = "//test/syscalls/linux:uname_test",
+    visibility = ["//:__pkg__"],
 )
 
 syscall_test(

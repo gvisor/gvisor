@@ -42,6 +42,15 @@ test_suite(
     tests = [":governance-regen_tests"],
 )
 
+test_suite(
+    name = "lockdep_smoke_tests",
+    tags = ["manual"],
+    tests = [
+        "//pkg/sync/locking:locking_test_matrix",
+        "//test/syscalls:uname_lockdep_matrix",
+    ],
+)
+
 release_files(
     name = "release",
     bins = [
