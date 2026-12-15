@@ -84,7 +84,7 @@ func addrTypeStack(t *testing.T) *stack.Stack {
 		t.Fatalf("CreateNIC: %s", err)
 	}
 	for _, pa := range []tcpip.ProtocolAddress{
-		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.MustParsePrefix("127.0.0.1/8")},
+		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr("127.0.0.1"), 8)},
 		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(addrTypeLocalV4)},
 		{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(addrTypeLocalV6)},
 	} {

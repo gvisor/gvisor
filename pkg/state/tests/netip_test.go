@@ -48,8 +48,8 @@ func TestNetipValues(t *testing.T) {
 	addressPorts := []netip.AddrPort{
 		{},
 		netip.AddrPortFrom(netip.Addr{}, 80),
-		netip.MustParseAddrPort("0.0.0.0:80"),
-		netip.MustParseAddrPort("192.0.2.1:65535"),
+		netip.AddrPortFrom(netip.IPv4Unspecified(), 80),
+		netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), 65535),
 		netip.MustParseAddrPort("[::ffff:192.0.2.1]:80"),
 		netip.MustParseAddrPort("[::]:0"),
 		netip.MustParseAddrPort("[2001:db8::1]:80"),

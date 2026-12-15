@@ -16,7 +16,6 @@ package netstack_test
 
 import (
 	"fmt"
-	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -222,7 +221,11 @@ func TestRouteTableDumpOrder(t *testing.T) {
 
 	var got []string
 	for _, rt := range s.RouteTable() {
-		got = append(got, fmt.Sprintf("%s/%d nic%d", net.IP(rt.DstAddr), rt.DstLen, rt.OutputInterface))
+		addr, ok := netip.AddrFromSlice(rt.DstAddr)
+		if !ok {
+			t.Fatalf("Invalid route destination: %v", rt.DstAddr)
+		}
+		got = append(got, fmt.Sprintf("%s/%d nic%d", addr.Unmap(), rt.DstLen, rt.OutputInterface))
 	}
 	want := []string{
 		// IPv4 by ascending destination, longer prefixes first for equal

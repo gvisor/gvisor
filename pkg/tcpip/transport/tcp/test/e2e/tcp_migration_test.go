@@ -1068,7 +1068,7 @@ func TestRestoreProbe(t *testing.T) {
 // TestRestoreProbeLoopback checks that two connected endpoints in the same
 // stack probe each other at restore without drawing a reset or a drop.
 func TestRestoreProbeLoopback(t *testing.T) {
-	addr := netip.MustParsePrefix("127.0.0.1/8")
+	addr := netip.PrefixFrom(netip.MustParseAddr("127.0.0.1"), 8)
 	configure := func(s *stack.Stack) {
 		t.Helper()
 		if err := s.CreateNIC(1, loopback.New()); err != nil {

@@ -5131,7 +5131,7 @@ func TestCheckLocalAddressIgnoresLoopbackTemporaryAddress(t *testing.T) {
 		{
 			name:         "IPv4",
 			netProto:     ipv4.ProtocolNumber,
-			localAddr:    netip.MustParsePrefix("10.0.0.2/24"),
+			localAddr:    netip.PrefixFrom(netip.MustParseAddr("10.0.0.2"), 24),
 			remoteAddr:   netip.AddrFrom4([4]byte{8, 8, 8, 8}),
 			defaultRoute: header.IPv4EmptySubnet,
 		},

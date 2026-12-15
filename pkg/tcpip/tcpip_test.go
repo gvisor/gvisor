@@ -136,7 +136,7 @@ func TestFullPrefix(t *testing.T) {
 		{
 			name: "IPv4",
 			addr: netip.MustParseAddr("192.0.2.1"),
-			want: netip.MustParsePrefix("192.0.2.1/32"),
+			want: netip.PrefixFrom(netip.MustParseAddr("192.0.2.1"), 32),
 		},
 		{
 			name: "IPv6",
@@ -164,7 +164,7 @@ func TestPrefixFrom(t *testing.T) {
 			name:      "IPv4Loopback",
 			addr:      netip.MustParseAddr("127.0.0.1"),
 			prefixLen: 8,
-			want:      netip.MustParsePrefix("127.0.0.1/8"),
+			want:      netip.PrefixFrom(netip.MustParseAddr("127.0.0.1"), 8),
 		},
 		{
 			name:      "IPv6Prefix",
