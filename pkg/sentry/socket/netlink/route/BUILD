@@ -9,6 +9,7 @@ go_library(
     name = "route",
     srcs = [
         "protocol.go",
+        "rule.go",
     ],
     visibility = ["//pkg/sentry:internal"],
     deps = [
@@ -20,8 +21,11 @@ go_library(
         "//pkg/sentry/kernel",
         "//pkg/sentry/socket/netlink",
         "//pkg/sentry/socket/netlink/nlmsg",
+        "//pkg/sentry/socket/netstack",
         "//pkg/syserr",
+        "//pkg/tcpip",
         "//pkg/tcpip/header",
+        "//pkg/tcpip/stack",
     ],
 )
 

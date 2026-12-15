@@ -347,6 +347,9 @@ const (
 	RT_TABLE_LOCAL   = 255
 )
 
+// RTAX_MTU is the MTU metric inside RTA_METRICS.
+const RTAX_MTU = 2
+
 // Route attributes, from uapi/linux/rtnetlink.h.
 const (
 	RTA_UNSPEC        = 0

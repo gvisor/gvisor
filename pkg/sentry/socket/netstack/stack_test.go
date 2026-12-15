@@ -58,6 +58,7 @@ func TestRemoveRouteRemovesFirstMatchOnly(t *testing.T) {
 		msg.Put(&linux.RouteMessage{
 			Family: linux.AF_INET,
 			DstLen: 24,
+			Scope:  linux.RT_SCOPE_NOWHERE,
 		})
 		msg.PutAttr(linux.RTA_DST, primitive.AsByteSlice([]byte{10, 0, 0, 0}))
 		return s.RemoveRoute(context.Background(), msg)

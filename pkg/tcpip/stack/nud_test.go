@@ -26,6 +26,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -815,5 +817,62 @@ func TestNUDStateRecomputeReachableTime(t *testing.T) {
 				t.Errorf("got ReachableTime = %q, want = %q", got, want)
 			}
 		})
+	}
+}
+
+func TestNeighborGCThresholdAppliesAcrossNICs(t *testing.T) {
+	clock := faketime.NewManualClock()
+	s := stack.New(stack.Options{
+		Clock:            clock,
+		NetworkProtocols: []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+	})
+	t.Cleanup(s.Destroy)
+	for _, id := range []tcpip.NICID{1, 2} {
+		ep := channel.New(1, 1500, tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01"))
+		ep.LinkEPCapabilities |= stack.CapabilityResolutionRequired
+		if err := s.CreateNIC(id, ep); err != nil {
+			t.Fatal(err)
+		}
+		local := netip.AddrFrom4([4]byte{192, 0, 2, 100 + byte(id)})
+		if err := s.AddProtocolAddress(id, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(local, 24)}, stack.AddressProperties{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SetNeighborGCThreshold(ipv4.ProtocolNumber, 2, 1); err != nil {
+		t.Fatal(err)
+	}
+	peer1 := netip.MustParseAddr("192.0.2.1")
+	peer2 := netip.MustParseAddr("192.0.2.2")
+	err := s.GetLinkAddress(1, peer1, netip.Addr{}, ipv4.ProtocolNumber, nil)
+	if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+		t.Fatalf("start resolution on NIC 1 = %v, want ErrWouldBlock", err)
+	}
+	err = s.GetLinkAddress(2, peer2, netip.Addr{}, ipv4.ProtocolNumber, nil)
+	if _, ok := err.(*tcpip.ErrNoBufferSpace); !ok {
+		t.Fatalf("start resolution on NIC 2 = %v, want ErrNoBufferSpace while NIC 1 owns the only slot", err)
+	}
+	if err := s.AddStaticNeighbor(2, ipv4.ProtocolNumber, peer2, tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.GetLinkAddress(2, peer2, netip.Addr{}, ipv4.ProtocolNumber, nil); err != nil {
+		t.Fatalf("static neighbor at capacity was not usable: %v", err)
+	}
+	if err := s.RemoveNeighbor(1, ipv4.ProtocolNumber, peer1); err != nil {
+		t.Fatal(err)
+	}
+	err = s.GetLinkAddress(2, netip.MustParseAddr("192.0.2.3"), netip.Addr{}, ipv4.ProtocolNumber, nil)
+	if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+		t.Fatalf("resolution after releasing the slot = %v, want ErrWouldBlock", err)
+	}
+	if err := s.SetNeighborGCThreshold(ipv4.ProtocolNumber, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(30 * time.Second)
+	neighbors, err := s.Neighbors(2, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(neighbors) != 1 || neighbors[0].Addr != peer2 || neighbors[0].State != stack.Static {
+		t.Errorf("neighbors after periodic collection = %+v, want only the static entry for %s", neighbors, peer2)
 	}
 }

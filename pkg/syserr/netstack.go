@@ -78,6 +78,10 @@ func TranslateNetstackError(err tcpip.Error) *Error {
 		return ErrDuplicateAddress
 	case *tcpip.ErrHostUnreachable:
 		return ErrHostUnreachable
+	case *tcpip.ErrRouteBlackhole:
+		return ErrInvalidArgument
+	case *tcpip.ErrRouteProhibited:
+		return ErrPermissionDenied
 	case *tcpip.ErrHostDown:
 		return ErrHostDown
 	case *tcpip.ErrNoNet:

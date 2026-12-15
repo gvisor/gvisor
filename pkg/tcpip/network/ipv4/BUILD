@@ -36,6 +36,7 @@ go_test(
     srcs = [
         "igmp_test.go",
         "ipv4_test.go",
+        "local_delivery_test.go",
         "main_test.go",
     ],
     deps = [
@@ -48,6 +49,7 @@ go_test(
         "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/link/loopback",
         "//pkg/tcpip/link/sniffer",
         "//pkg/tcpip/network/arp",
         "//pkg/tcpip/network/internal/testutil",

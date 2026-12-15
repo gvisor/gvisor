@@ -17,7 +17,9 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"math"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -31,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -77,6 +80,8 @@ type lazySysDir struct {
 	// populated is true once the children of the directory have been
 	// created.
 	populated atomicbitops.Bool
+
+	devicePolicyLocks vfs.FileLocks
 }
 
 var _ kernfs.Inode = (*lazySysDir)(nil)
@@ -95,7 +100,7 @@ func (fs *filesystem) newLazySysDir(ctx context.Context, creds *auth.Credentials
 	d.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})
 	// Set the link count of the populated directory now, so that Stat does
 	// not need to populate d.
-	d.IncLinks(uint32(len(sysSubdirs(path))))
+	d.IncLinks(uint32(len(sysSubdirs(path, k.RootNetworkNamespace().Stack()))))
 	return d
 }
 
@@ -112,7 +117,7 @@ func (d *lazySysDir) populate(ctx context.Context) {
 	// sysDirChildren creates subdirectories only from sysSubdirs, so the
 	// link count set by newLazySysDir is correct unless sysDirFiles returns
 	// a directory.
-	if links, want := d.OrderedChildren.Populate(d.fs.sysDirChildren(ctx, d.creds, d.k, d.path)), uint32(len(sysSubdirs(d.path))); links != want {
+	if links, want := d.OrderedChildren.Populate(d.fs.sysDirChildren(ctx, d.creds, d.k, d.path)), uint32(len(sysSubdirs(d.path, d.k.RootNetworkNamespace().Stack()))); links != want {
 		panic(fmt.Sprintf("/proc/sys/%s populated %d subdirectories, want %d", d.path, links, want))
 	}
 	d.populated.Store(true)
@@ -120,14 +125,29 @@ func (d *lazySysDir) populate(ctx context.Context) {
 
 // Lookup implements kernfs.Inode.Lookup.
 func (d *lazySysDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
+	if d.path == "net/ipv4/conf" && name != "all" && name != "default" {
+		if !netPolicyLinkExists(ctx, d.k, name) {
+			return nil, linuxerr.ENOENT
+		}
+		return d.fs.newLazySysDir(ctx, d.creds, d.k, d.path+"/"+name), nil
+	}
 	d.populate(ctx)
 	return d.StaticDirectory.Lookup(ctx, name)
+}
+
+// Valid implements kernfs.Inode.Valid.
+func (d *lazySysDir) Valid(ctx context.Context, _ *kernfs.Dentry, _ string) bool {
+	link, ok := strings.CutPrefix(d.path, "net/ipv4/conf/")
+	return !ok || link == "all" || link == "default" || netPolicyLinkExists(ctx, d.k, link)
 }
 
 // Open implements kernfs.Inode.Open.
 func (d *lazySysDir) Open(ctx context.Context, rp *vfs.ResolvingPath, kd *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
 	// Populate before GenericDirectoryFD reads d.OrderedChildren.
 	d.populate(ctx)
+	if d.path == "net/ipv4/conf" {
+		return d.openIPv4DevicePolicyDir(ctx, rp, kd, opts)
+	}
 	return d.StaticDirectory.Open(ctx, rp, kd, opts)
 }
 
@@ -144,10 +164,12 @@ func (fs *filesystem) newSysDir(ctx context.Context, root *auth.Credentials, k *
 
 // sysSubdirs returns the names of the subdirectories of the /proc/sys
 // directory at path, which is relative to /proc/sys. All of these
-// subdirectories are lazySysDirs.
+// subdirectories are lazySysDirs. stack is the network stack of the root
+// network namespace. The neigh directories only hold netPolicyFiles, so they
+// exist only if stack is a *netstack.Stack (see sysDirFiles).
 //
 // The returned slice must not be modified.
-func sysSubdirs(path string) []string {
+func sysSubdirs(path string, stack inet.Stack) []string {
 	switch path {
 	case "":
 		return []string{"kernel", "fs", "vm", "user", "net"}
@@ -156,9 +178,14 @@ func sysSubdirs(path string) []string {
 	case "net":
 		return []string{"ipv4", "core", "ipv6"}
 	case "net/ipv4", "net/ipv6":
+		if _, ok := stack.(*netstack.Stack); ok {
+			return []string{"conf", "neigh"}
+		}
 		return []string{"conf"}
 	case "net/ipv4/conf", "net/ipv6/conf":
 		return []string{"all", "default"}
+	case "net/ipv4/neigh", "net/ipv6/neigh":
+		return []string{"default"}
 	default:
 		return nil
 	}
@@ -177,7 +204,7 @@ func (fs *filesystem) sysDirChildren(ctx context.Context, root *auth.Credentials
 	stack := k.RootNetworkNamespace().Stack()
 
 	children := fs.sysDirFiles(ctx, root, k, stack, path)
-	subdirs := sysSubdirs(path)
+	subdirs := sysSubdirs(path, stack)
 	if children == nil {
 		children = make(map[string]kernfs.Inode, len(subdirs))
 	}
@@ -199,11 +226,18 @@ func (fs *filesystem) sysDirChildren(ctx context.Context, root *auth.Credentials
 // sysDirFiles returns the non-directory children of the /proc/sys directory at
 // path, which is relative to /proc/sys. stack is the network stack of the
 // root network namespace.
+//
+// netPolicyFile.Open fails unless the stack is a *netstack.Stack, so the
+// netPolicyFiles other than ip_local_port_range exist only if stack is one.
 func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k *kernel.Kernel, stack inet.Stack, path string) map[string]kernfs.Inode {
 	switch path {
-	case "", "net", "net/ipv4/conf", "net/ipv6/conf":
+	case "", "net", "net/ipv4/conf", "net/ipv6/conf", "net/ipv4/neigh", "net/ipv6/neigh":
 		// These directories only contain subdirectories.
 		return nil
+	case "net/ipv4/neigh/default":
+		return fs.neighborGCFiles(ctx, root, ipv4.ProtocolNumber)
+	case "net/ipv6/neigh/default":
+		return fs.neighborGCFiles(ctx, root, ipv6.ProtocolNumber)
 	case "kernel":
 		return map[string]kernfs.Inode{
 			"cap_last_cap":       fs.newInode(ctx, root, 0444, newStaticFile(fmt.Sprintf("%d\n", linux.CAP_LAST_CAP))),
@@ -260,13 +294,16 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"max_user_namespaces": fs.newInode(ctx, root, 0644, &maxUserNamespacesData{}),
 		}
 	case "net/ipv4":
-		return map[string]kernfs.Inode{
-			"ip_forward":          fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}),
-			"ip_local_port_range": fs.newInode(ctx, root, 0644, &portRange{stack: stack}),
-			"tcp_recovery":        fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
-			"tcp_rmem":            fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpRMem}),
-			"tcp_sack":            fs.newInode(ctx, root, 0644, &tcpSackData{stack: stack}),
-			"tcp_wmem":            fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpWMem}),
+		files := map[string]kernfs.Inode{
+			"ip_forward":           fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}),
+			"ip_local_port_range":  fs.newInode(ctx, root, 0644, &netPolicyFile{kind: localPortRange}),
+			"tcp_keepalive_time":   fs.keepaliveSysctl(ctx, root, stack, keepaliveTime, "7200"),
+			"tcp_keepalive_intvl":  fs.keepaliveSysctl(ctx, root, stack, keepaliveInterval, "0"),
+			"tcp_keepalive_probes": fs.keepaliveSysctl(ctx, root, stack, keepaliveProbes, "0"),
+			"tcp_recovery":         fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
+			"tcp_rmem":             fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpRMem}),
+			"tcp_sack":             fs.newInode(ctx, root, 0644, &tcpSackData{stack: stack}),
+			"tcp_wmem":             fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpWMem}),
 
 			// The following files are simple stubs until they are implemented in
 			// netstack, most of these files are configuration related. We use the
@@ -293,9 +330,6 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"tcp_fastopen":              fs.newInode(ctx, root, 0444, newStaticFile("0")),
 			"tcp_fastopen_key":          fs.newInode(ctx, root, 0444, newStaticFile("")),
 			"tcp_invalid_ratelimit":     fs.newInode(ctx, root, 0444, newStaticFile("0")),
-			"tcp_keepalive_intvl":       fs.newInode(ctx, root, 0444, newStaticFile("0")),
-			"tcp_keepalive_probes":      fs.newInode(ctx, root, 0444, newStaticFile("0")),
-			"tcp_keepalive_time":        fs.newInode(ctx, root, 0444, newStaticFile("7200")),
 			"tcp_mtu_probing":           fs.newInode(ctx, root, 0444, newStaticFile("0")),
 			"tcp_no_metrics_save":       fs.newInode(ctx, root, 0444, newStaticFile("1")),
 			"tcp_probe_interval":        fs.newInode(ctx, root, 0444, newStaticFile("0")),
@@ -308,13 +342,21 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"tcp_syn_retries":           fs.newInode(ctx, root, 0444, newStaticFile("3")),
 			"tcp_timestamps":            fs.newInode(ctx, root, 0444, newStaticFile("1")),
 		}
+		if _, ok := stack.(*netstack.Stack); ok {
+			files["ip_unprivileged_port_start"] = fs.newInode(ctx, root, 0644, &netPolicyFile{kind: unprivilegedPortStart})
+		}
+		return files
 	case "net/ipv4/conf/all", "net/ipv4/conf/default":
 		// route_localnet toggles acceptance of martian loopback packets on
 		// non-loopback NICs (kube-proxy enables this). It is backed by the
 		// IPv4 protocol's AllowExternalLoopbackTraffic option.
-		return map[string]kernfs.Inode{
+		files := map[string]kernfs.Inode{
 			"route_localnet": fs.newInode(ctx, root, 0644, &routeLocalnetData{stack: stack}),
 		}
+		if _, ok := stack.(*netstack.Stack); ok {
+			maps.Copy(files, fs.ipv4DevicePolicyFiles(ctx, root, path[len("net/ipv4/conf/"):]))
+		}
+		return files
 	case "net/core":
 		return map[string]kernfs.Inode{
 			"default_qdisc": fs.newInode(ctx, root, 0444, newStaticFile("pfifo_fast")),
@@ -344,6 +386,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		return map[string]kernfs.Inode{
 			"forwarding": fs.newInode(ctx, root, 0644, &atomicInt32File{val: new(atomicbitops.Int32), min: 0, max: 1}),
 		}
+	}
+	if link, ok := strings.CutPrefix(path, "net/ipv4/conf/"); ok {
+		return fs.ipv4DevicePolicyFiles(ctx, root, link)
 	}
 	panic(fmt.Sprintf("unknown /proc/sys directory %q", path))
 }

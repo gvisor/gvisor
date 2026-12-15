@@ -637,9 +637,9 @@ func TestProcessMessageUnsupported(t *testing.T) {
 	ms := nlmsg.NewMessageSet(0, 12345)
 	family := primitive.Uint8(linux.AF_UNSPEC)
 
-	// GET with NLM_F_DUMP but unsupported type (e.g. RTM_GETRULE)
+	// Queueing discipline dumps are not supported.
 	msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{
-		Type:  linux.RTM_GETRULE,
+		Type:  linux.RTM_GETQDISC,
 		Flags: linux.NLM_F_REQUEST | linux.NLM_F_DUMP,
 	})
 	msg.Put(&family)
