@@ -1279,3 +1279,113 @@ func TestInstallMissingNetController(t *testing.T) {
 		t.Errorf("c.Own[\"memory\"] = false, want true")
 	}
 }
+
+func TestMinMemoryLimit(t *testing.T) {
+	const (
+		v2File = "memory.max"
+		v1File = "memory.limit_in_bytes"
+		// The value an unlimited cgroup v1 memory controller reports with 4K pages.
+		v1Unlimited = "9223372036854771712"
+	)
+	for _, tc := range []struct {
+		name string
+		file string
+		// files maps a directory relative to the root to the content of its
+		// limit file. Directories not listed have no limit file.
+		files     map[string]string
+		path      string
+		wantLimit uint64
+		wantFound bool
+	}{
+		{
+			name:      "v2 leaf limited",
+			file:      v2File,
+			files:     map[string]string{"a": "max\n", "a/b": "85899345920\n"},
+			path:      "/a/b",
+			wantLimit: 85899345920,
+			wantFound: true,
+		},
+		{
+			name:      "v2 ancestor limited",
+			file:      v2File,
+			files:     map[string]string{"a": "1000\n", "a/b": "max\n"},
+			path:      "/a/b",
+			wantLimit: 1000,
+			wantFound: true,
+		},
+		{
+			name:      "v2 leaf tighter than ancestor",
+			file:      v2File,
+			files:     map[string]string{"a": "2000\n", "a/b": "1000\n"},
+			path:      "/a/b",
+			wantLimit: 1000,
+			wantFound: true,
+		},
+		{
+			name:      "v2 root of cgroup namespace",
+			file:      v2File,
+			files:     map[string]string{".": "1000\n"},
+			path:      "/",
+			wantLimit: 1000,
+			wantFound: true,
+		},
+		{
+			name:  "v2 all max",
+			file:  v2File,
+			files: map[string]string{"a": "max\n", "a/b": "max\n"},
+			path:  "/a/b",
+		},
+		{
+			name: "missing files",
+			file: v2File,
+			path: "/a/b",
+		},
+		{
+			name:      "v1 limited",
+			file:      v1File,
+			files:     map[string]string{".": v1Unlimited + "\n", "a": "4096\n", "a/b": v1Unlimited + "\n"},
+			path:      "/a/b",
+			wantLimit: 4096,
+			wantFound: true,
+		},
+		{
+			name:  "v1 unlimited",
+			file:  v1File,
+			files: map[string]string{".": v1Unlimited + "\n", "a": v1Unlimited + "\n", "a/b": v1Unlimited + "\n"},
+			path:  "/a/b",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, tc.path), 0o755); err != nil {
+				t.Fatalf("MkdirAll: %v", err)
+			}
+			for dir, content := range tc.files {
+				if err := os.WriteFile(filepath.Join(root, dir, tc.file), []byte(content), 0o644); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+			}
+			// A limit above the root must not be considered.
+			if err := os.WriteFile(filepath.Join(filepath.Dir(root), tc.file), []byte("1\n"), 0o644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			limit, found, err := minMemoryLimit(root, tc.path, tc.file)
+			if err != nil {
+				t.Fatalf("minMemoryLimit: %v", err)
+			}
+			if limit != tc.wantLimit || found != tc.wantFound {
+				t.Errorf("minMemoryLimit = (%d, %t), want (%d, %t)", limit, found, tc.wantLimit, tc.wantFound)
+			}
+		})
+	}
+}
+
+func TestMinMemoryLimitInvalid(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "memory.max"), []byte("bogus\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, _, err := minMemoryLimit(root, "/", "memory.max"); err == nil {
+		t.Errorf("minMemoryLimit succeeded on an invalid limit, want error")
+	}
+}

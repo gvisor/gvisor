@@ -395,6 +395,76 @@ func loadPathsHelper(cgroup, mountinfo io.Reader, unified bool) (map[string]stri
 	return paths, nil
 }
 
+// memoryLimitV1Unlimited is the lowest memory.limit_in_bytes value treated as
+// unlimited. The kernel reports an unlimited cgroup v1 memory limit as
+// PAGE_COUNTER_MAX scaled by the page size, which is close to MaxInt64 and
+// varies with the page size.
+const memoryLimitV1Unlimited = 1 << 62
+
+// SelfMemoryLimit returns the tightest memory limit that applies to the
+// current process, considering the process's own cgroup and every ancestor up
+// to the cgroupfs root. The boolean is false when no level sets a limit.
+//
+// Unlike NewFromPid, it uses the process's own cgroup rather than its parent,
+// so it is suitable when cgroups are ignored and the process stays in the
+// cgroup it was started in.
+func SelfMemoryLimit() (uint64, bool, error) {
+	paths, err := loadPaths("self")
+	if err != nil {
+		return 0, false, err
+	}
+	if IsOnlyV2() {
+		path, ok := paths[cgroup2Key]
+		if !ok {
+			return 0, false, fmt.Errorf("no %s entry in /proc/self/cgroup", cgroup2Key)
+		}
+		return minMemoryLimit(cgroupRoot(), path, memoryLimitCgroup)
+	}
+	path, ok := paths["memory"]
+	if !ok {
+		return 0, false, fmt.Errorf("no memory controller entry in /proc/self/cgroup")
+	}
+	return minMemoryLimit(filepath.Join(cgroupRoot(), "memory"), path, "memory.limit_in_bytes")
+}
+
+// minMemoryLimit reads the memory limit file 'name' in root/path and in every
+// ancestor up to and including root, and returns the smallest limit found. A
+// level whose file is missing, reads "max" or holds the cgroup v1 unlimited
+// sentinel sets no limit.
+func minMemoryLimit(root, path, name string) (uint64, bool, error) {
+	var (
+		limit uint64
+		found bool
+	)
+	root = filepath.Clean(root)
+	dir := filepath.Join(root, filepath.Join("/", path))
+	for {
+		s, err := getValue(dir, name)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+		case err != nil:
+			return 0, false, err
+		default:
+			s = strings.TrimSpace(s)
+			if s != maxLimitStr {
+				v, err := strconv.ParseUint(s, 10, 64)
+				if err != nil {
+					return 0, false, fmt.Errorf("parsing %q: %w", filepath.Join(dir, name), err)
+				}
+				if v < memoryLimitV1Unlimited && (!found || v < limit) {
+					limit = v
+					found = true
+				}
+			}
+		}
+		parent := filepath.Dir(dir)
+		if dir == root || parent == dir {
+			return limit, found, nil
+		}
+		dir = parent
+	}
+}
+
 // Cgroup represents a cgroup configuration.
 type Cgroup interface {
 	Install(res *specs.LinuxResources) error

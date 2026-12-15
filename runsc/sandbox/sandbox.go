@@ -1737,6 +1737,17 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		if memLimit < mem {
 			mem = memLimit
 		}
+	} else {
+		// Cgroups are ignored, so the sandbox stays in runsc's own cgroup.
+		// Clamp the memory reported to the sandbox to that cgroup's limit
+		// rather than the host's total memory.
+		memLimit, ok, err := cgroup.SelfMemoryLimit()
+		if err != nil {
+			log.Warningf("Getting memory limit of runsc's own cgroup, reporting %d bytes: %v", mem, err)
+		} else if ok && memLimit < mem {
+			log.Infof("Limiting total memory to %d bytes, the memory limit of runsc's own cgroup", memLimit)
+			mem = memLimit
+		}
 	}
 	cmd.Args = append(cmd.Args, "--total-memory", strconv.FormatUint(mem, 10))
 	productName, err := specutils.ProductName(args.Spec)
