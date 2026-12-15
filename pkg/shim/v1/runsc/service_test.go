@@ -629,13 +629,13 @@ func TestShimLogWriter(t *testing.T) {
 	}
 	write("one\n")
 
-	aFile, sharedFile := shimLogFileOf(t, w, a), shimLogFileOf(t, w, shared)
+	fileA, sharedFile := shimLogFileOf(t, w, a), shimLogFileOf(t, w, shared)
 	w.release(a)
 	w.release(shared)
 	if got := openFiles(); got != 2 {
 		t.Fatalf("%d log files open after releasing a and one user of shared, want 2", got)
 	}
-	checkClosed(t, aFile)
+	checkClosed(t, fileA)
 	write("two\n")
 
 	// A log file that fails to write must not stop the log from reaching
