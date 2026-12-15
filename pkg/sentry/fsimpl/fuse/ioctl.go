@@ -192,13 +192,16 @@ func fuseIoctl(ctx context.Context, conn *connection, nodeID, fh uint64, uio use
 			}
 		}
 
-		// Return known Linux errnos as errors (mapping ENOSYS to ENOTTY).
-		// Return all other values raw, sign-extended to the return register
-		// width, so userspace receives untranslatable values unchanged without
-		// triggering syscall restart on ERESTART* codes.
+		// Return known Linux errnos as errors (mapping ENOSYS and ENOIOCTLCMD
+		// to ENOTTY). Return all other values raw, sign-extended to the return
+		// register width, so userspace receives untranslatable values unchanged
+		// without triggering syscall restart on ERESTART* codes.
 		if out.Result < 0 {
+			// enoioctlcmd is the kernel-internal "unsupported ioctl" errno,
+			// which ioctl(2) reports as ENOTTY.
+			const enoioctlcmd = unix.Errno(515)
 			errno := unix.Errno(-int64(out.Result))
-			if errno == unix.ENOSYS {
+			if errno == unix.ENOSYS || errno == enoioctlcmd {
 				return 0, linuxerr.ENOTTY
 			}
 			if syserr.IsValid(errno) {

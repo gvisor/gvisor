@@ -590,6 +590,16 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 			wantCalls: 1,
 		},
 		{
+			name:         "ResultENOIOCTLCMD",
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
+				return marshalIoctlFinal(-515, nil)
+			},
+			wantErr:   linuxerr.ENOTTY,
+			wantCalls: 1,
+		},
+		{
 			name:         "ResultMaxErrnoBoundary",
 			unrestricted: true,
 			cmd:          linux.TCGETS,
