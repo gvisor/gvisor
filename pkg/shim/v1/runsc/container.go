@@ -194,18 +194,25 @@ func (w *shimLogWriter) closeLocked(path string, lf *shimLogFile) {
 	}
 }
 
-// Write implements io.Writer.
+// Write implements io.Writer. It writes p to every output, even when some of
+// them fail, unlike io.MultiWriter. It returns the error of base, if any, or
+// else the first error of a log file.
 //
 // +checklocksexclude:w.mu
 func (w *shimLogWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, lf := range w.files {
-		// Unlike io.MultiWriter, keep writing to the other outputs when a
-		// log file fails, for example because its disk is full.
-		_, _ = lf.f.Write(p)
+	var fileErr error
+	for path, lf := range w.files {
+		if _, err := lf.f.Write(p); err != nil && fileErr == nil {
+			fileErr = fmt.Errorf("write shim log file %q: %w", path, err)
+		}
 	}
-	return w.base.Write(p)
+	n, err := w.base.Write(p)
+	if err != nil {
+		return n, err
+	}
+	return n, fileErr
 }
 
 // ContainerConfig contains configuration for creating a container.

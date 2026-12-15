@@ -386,6 +386,26 @@ func TestHandleExitOOMExitStatus(t *testing.T) {
 	}
 }
 
+// shimLogFileOf returns the open file of w at path.
+func shimLogFileOf(t *testing.T, w *shimLogWriter, path string) *os.File {
+	t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	lf, ok := w.files[filepath.Clean(path)]
+	if !ok {
+		t.Fatalf("%s is not open", path)
+	}
+	return lf.f
+}
+
+// checkClosed fails the test unless f is closed.
+func checkClosed(t *testing.T, f *os.File) {
+	t.Helper()
+	if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("%s is still open: Stat() = %v, want %v", f.Name(), err, os.ErrClosed)
+	}
+}
+
 // TestShimLogWriterSharedFile verifies that a log file shared by containers is
 // appended to, not truncated, when it is opened again after it was closed, and
 // that paths that differ only in formatting refer to the same file.
@@ -423,11 +443,13 @@ func TestShimLogWriterSharedFile(t *testing.T) {
 
 	// Both users of the shared file go away while another file is open, so
 	// the shared file is closed, and then a new container opens it again.
+	sharedFile := shimLogFileOf(t, w, shared)
 	w.release(shared)
 	w.release(dir + "/./shared.log")
 	if got := openFiles(); got != 1 {
 		t.Fatalf("%d log files open after releasing shared, want 1", got)
 	}
+	checkClosed(t, sharedFile)
 	if err := w.add(shared); err != nil {
 		t.Fatalf("add(shared) after close: %v", err)
 	}
@@ -607,19 +629,21 @@ func TestShimLogWriter(t *testing.T) {
 	}
 	write("one\n")
 
+	aFile, sharedFile := shimLogFileOf(t, w, a), shimLogFileOf(t, w, shared)
 	w.release(a)
 	w.release(shared)
 	if got := openFiles(); got != 2 {
 		t.Fatalf("%d log files open after releasing a and one user of shared, want 2", got)
 	}
+	checkClosed(t, aFile)
 	write("two\n")
 
 	// A log file that fails to write must not stop the log from reaching
-	// the others.
-	w.mu.Lock()
-	w.files[b].f.Close()
-	w.mu.Unlock()
-	write("three\n")
+	// the others, and its error is reported with its path.
+	shimLogFileOf(t, w, b).Close()
+	if _, err := w.Write([]byte("three\n")); !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), b) {
+		t.Errorf("Write with a failing log file = %v, want %v naming %s", err, os.ErrClosed, b)
+	}
 
 	if got, want := base.String(), "one\ntwo\nthree\n"; got != want {
 		t.Errorf("base log = %q, want %q", got, want)
@@ -640,6 +664,7 @@ func TestShimLogWriter(t *testing.T) {
 	if got := openFiles(); got != 1 {
 		t.Errorf("%d log files open after releasing shared, want 1 (sub/b.log)", got)
 	}
+	checkClosed(t, sharedFile)
 }
 
 // TestShimLogWriterKeepsLastFile verifies that the last log file stays open
@@ -678,12 +703,16 @@ func TestShimLogWriterKeepsLastFile(t *testing.T) {
 	}
 
 	add("first.log")
+	firstFile := shimLogFileOf(t, w, filepath.Join(dir, "first.log"))
 	write("created\n")
 	w.release(filepath.Join(dir, "first.log"))
 	write("shutting down\n")
 	w.release(filepath.Join(dir, "first.log")) // More releases than adds are ignored.
 	if got := openFiles(); got != 1 {
 		t.Fatalf("%d log files open after releasing the last one, want 1", got)
+	}
+	if _, err := firstFile.Stat(); err != nil {
+		t.Errorf("the last log file was closed: Stat() = %v", err)
 	}
 
 	// Another container: the kept file is closed and the new one is used.
@@ -692,6 +721,7 @@ func TestShimLogWriterKeepsLastFile(t *testing.T) {
 	if got := openFiles(); got != 1 {
 		t.Errorf("%d log files open after adding another file, want 1", got)
 	}
+	checkClosed(t, firstFile)
 	if got, want := readLog("first.log"), "created\nshutting down\n"; got != want {
 		t.Errorf("first.log = %q, want %q", got, want)
 	}
