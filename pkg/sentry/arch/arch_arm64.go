@@ -134,8 +134,8 @@ var (
 // Every platform MUST call this function exactly once during initialization,
 // before any Context64 is created.
 //
-//   - systrap: ConfigureAddressSpace(uintptr(linux.TaskSize))
-//   - KVM:     ConfigureAddressSpace(1 << 48)
+//   - systrap and ptrace: ConfigureAddressSpace(linux.TaskSize)
+//   - KVM: ConfigureAddressSpace(1 << 48)
 func ConfigureAddressSpace(taskSize uintptr) {
 	switch taskSize {
 	case 1 << 39:
@@ -170,7 +170,7 @@ func ConfigureAddressSpace(taskSize uintptr) {
 // +stateify savable
 type Context64 struct {
 	State
-	sigFPState []fpu.State // fpstate to be restored on sigreturn.
+	fault HardwareFault // last user memory fault, reported in the signal frame.
 }
 
 // Arch implements Context.Arch.
@@ -178,20 +178,26 @@ func (c *Context64) Arch() Arch {
 	return ARM64
 }
 
-func (c *Context64) copySigFPState() []fpu.State {
-	var sigfps []fpu.State
-	for _, s := range c.sigFPState {
-		sigfps = append(sigfps, s.Fork())
-	}
-	return sigfps
-}
-
 // Fork returns an exact copy of this context.
 func (c *Context64) Fork() *Context64 {
 	return &Context64{
-		State:      c.State.Fork(),
-		sigFPState: c.copySigFPState(),
+		State: c.State.Fork(),
+		fault: c.fault,
 	}
+}
+
+// SetFaultInfo implements Context.SetFaultInfo.
+func (c *Context64) SetFaultInfo(fault HardwareFault) {
+	addr := hostarch.UntaggedUserAddr(hostarch.Addr(fault.Address))
+	// Bit 55 determines whether the top byte is a tag, even beyond TASK_SIZE.
+	if fault.Address&(1<<55) == 0 {
+		fault.Address = uint64(addr)
+	}
+	if addr >= maxAddr64 {
+		// The signal frame must not reveal which privileged mappings exist.
+		fault.Syndrome = hostarch.ESRLevel0TranslationFault(fault.Syndrome)
+	}
+	c.fault = fault
 }
 
 // General purpose registers usage on Arm64:

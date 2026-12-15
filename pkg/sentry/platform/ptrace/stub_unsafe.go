@@ -41,7 +41,7 @@ func stubInit() {
 	stubBegin := addrOfStub()
 	stubLen := int(safecopy.FindEndAddress(stubBegin) - stubBegin)
 	stubSlice := unsafe.Slice((*byte)(unsafe.Pointer(stubBegin)), stubLen)
-	mapLen := uintptr(stubLen)
+	mapLen := uintptr(stubLen) + uintptr(len(faultTrapInstruction))
 	if offset := mapLen % hostarch.PageSize; offset != 0 {
 		mapLen += hostarch.PageSize - offset
 	}
@@ -74,6 +74,8 @@ func stubInit() {
 		// Copy the stub to the address.
 		targetSlice := unsafe.Slice((*byte)(unsafe.Pointer(addr)), stubLen)
 		copy(targetSlice, stubSlice)
+		faultTrapPC = addr + uintptr(stubLen)
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(faultTrapPC)), len(faultTrapInstruction)), faultTrapInstruction)
 
 		// Make the stub executable.
 		if _, _, errno := unix.RawSyscall(

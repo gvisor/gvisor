@@ -100,8 +100,20 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		// range.
 		mapAR = ar
 	} else if mapUnit := mm.p.MapUnit(); mapUnit != 0 {
-		// Limit the range we map to ar, aligned to mapUnit.
+		// Guest page tables retain eager translations across mprotect. Only
+		// batch faults if the pma covers the huge page and the batch fits
+		// in one internal mapping. Don't require host huge page alignment:
+		// hosts without huge pages can only batch base pages.
+		//
+		// Limit the batch before MapInternal, which can wait for the entire
+		// range to load during background restore. On arm64 with 64 KiB
+		// pages, a 512 MiB huge page spans 32 KVM map units.
 		setMapUnit(mapUnit)
+		huge := hugepageAligned(ar)
+		mapAR = mapAR.Intersect(huge)
+		if uint64(mapAR.Length()) > mapUnit || !pseg.Range().IsSupersetOf(huge) || !pseg.hasOneInternalMapping(mapAR) {
+			mapAR = ar
+		}
 	} else if mf, ok := pseg.ValuePtr().file.(*pgalloc.MemoryFile); ok && mf.IsAsyncLoading() {
 		setMapUnit(asyncLoadMapUnit)
 	}
@@ -117,6 +129,10 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 		pma := pseg.ValuePtr()
 		pmaAR := pseg.Range()
 		pmaMapAR := pmaAR.Intersect(mapAR)
+		_, wholeMapping := pma.file.(memmap.WholeASMappingFile)
+		if wholeMapping {
+			pmaMapAR = pmaAR
+		}
 		perms := pma.effectivePerms
 		if pma.needCOW {
 			perms.Write = false
@@ -126,7 +142,7 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 			// AddressSpace.MapFile() on singleMapThreshold-aligned chunks so
 			// we can check ctx.Killed() reasonably frequently.
 			const singleMapThreshold = 1 << 30
-			if pmaMapAR.Length() <= singleMapThreshold {
+			if wholeMapping || pmaMapAR.Length() <= singleMapThreshold {
 				if err := mm.as.MapFile(pmaMapAR.Start, pma.file, pseg.fileRangeOf(pmaMapAR), perms, platformEffect == memmap.PlatformEffectCommit); err != nil {
 					return err
 				}
@@ -147,6 +163,30 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 			}
 		}
 		pseg = pseg.NextSegment()
+	}
+	return nil
+}
+
+// hasOneInternalMapping returns true if one block of the internal mapping of
+// pseg's file backs all of ar.
+//
+// Preconditions: pseg.Range().IsSupersetOf(ar).
+func (pseg pmaIterator) hasOneInternalMapping(ar hostarch.AddrRange) bool {
+	pma := pseg.ValuePtr()
+	// Request the access that mapping ar into the AddressSpace needs, so
+	// that the file isn't asked for the internal mapping twice with
+	// different access.
+	at := hostarch.AccessType{Read: true, Write: pma.effectivePerms.Write && !pma.needCOW}
+	ims, err := pma.file.MapInternal(pseg.fileRangeOf(ar), at)
+	return err == nil && ims.NumBlocks() == 1
+}
+
+// protectASLocked updates installed translations, leaving holes unpopulated.
+//
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) protectASLocked(ar hostarch.AddrRange, perms hostarch.AccessType) error {
+	if mm.as != nil {
+		return mm.as.Protect(ar.Start, uint64(ar.Length()), perms)
 	}
 	return nil
 }

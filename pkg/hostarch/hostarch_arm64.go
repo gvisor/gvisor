@@ -140,8 +140,11 @@ const (
 	_ESR_ELx_EC_IABT_LOW = 0x20
 	_ESR_ELx_EC_DABT_LOW = 0x24
 
+	_ESR_ELx_IL  = 1 << 25
 	_ESR_ELx_WNR = 1 << 6
 	_ESR_ELx_CM  = 1 << 8
+
+	_ESR_ELx_FSC_FAULT_L0 = 0x4
 )
 
 // ESRAccessType returns the memory access type for the given ESR (Exception
@@ -162,6 +165,20 @@ func ESRAccessType(code uint64) AccessType {
 		return Read
 	default:
 		return NoAccess
+	}
+}
+
+// ESRLevel0TranslationFault returns the syndrome for a level-0 translation
+// fault on the same EL0 access, or zero if esr does not describe an EL0 abort.
+func ESRLevel0TranslationFault(esr uint64) uint64 {
+	const mask = _ESR_ELx_EC_MASK | _ESR_ELx_IL
+	switch (esr & _ESR_ELx_EC_MASK) >> _ESR_ELx_EC_SHIFT {
+	case _ESR_ELx_EC_DABT_LOW:
+		return esr&(mask|_ESR_ELx_CM|_ESR_ELx_WNR) | _ESR_ELx_FSC_FAULT_L0
+	case _ESR_ELx_EC_IABT_LOW:
+		return esr&mask | _ESR_ELx_FSC_FAULT_L0
+	default:
+		return 0
 	}
 }
 

@@ -136,6 +136,17 @@ func (t *Task) accountTaskGoroutineLeave(state TaskGoroutineState) {
 	t.setGostate(TaskGoroutineRunningSys)
 }
 
+// PlatformFaultStart charges fault handling inside Switch to the sentry.
+// The caller must be the task goroutine in TaskGoroutineRunningApp.
+func (t *Task) PlatformFaultStart() {
+	t.accountTaskGoroutineLeave(TaskGoroutineRunningApp)
+}
+
+// PlatformFaultFinish restores Switch's application accounting state.
+func (t *Task) PlatformFaultFinish() {
+	t.accountTaskGoroutineEnter(TaskGoroutineRunningApp)
+}
+
 // touchGostateTime refreshes the timestamp of the current task goroutine state.
 //
 // Preconditions: The caller must be running on the task goroutine.

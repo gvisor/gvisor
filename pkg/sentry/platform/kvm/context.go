@@ -20,7 +20,6 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	pkgcontext "gvisor.dev/gvisor/pkg/context"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
@@ -61,7 +60,7 @@ type tryCPUIDError struct{}
 func (tryCPUIDError) Error() string { return "cpuid emulation failed" }
 
 // Switch runs the provided platformContext in the given address space.
-func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *arch.Context64, rseqCPU int32) (*linux.SignalInfo, hostarch.AccessType, error) {
+func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManager, ac *arch.Context64, rseqCPU int32) (*linux.SignalInfo, platform.Fault, error) {
 	as := mm.AddressSpace()
 	localAS := as.(*addressSpace)
 
@@ -75,7 +74,7 @@ restart:
 	// Enable interrupts (i.e. calls to vCPU.Notify).
 	if !c.interrupt.Enable() {
 		c.machine.Put(cpu) // Already preempted.
-		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
+		return nil, platform.Fault{}, platform.ErrContextInterrupt
 	}
 	// If this CPU was last used to run a different context
 	// or if this context last ran on a different CPU, then we've
@@ -88,7 +87,7 @@ restart:
 
 		// All done.
 		c.interrupt.Disable()
-		return nil, hostarch.NoAccess, platform.ErrContextCPUPreempted
+		return nil, platform.Fault{}, platform.ErrContextCPUPreempted
 	}
 
 	// Check registers before localAS.Touch below, which consumes any pending
@@ -97,7 +96,7 @@ restart:
 	if !checkUserRegs(regs, &c.info) {
 		c.machine.Put(cpu)
 		c.interrupt.Disable()
-		return &c.info, hostarch.NoAccess, platform.ErrContextSignal
+		return &c.info, platform.Fault{}, platform.ErrContextSignal
 	}
 
 	// Set the active address space.
@@ -119,7 +118,7 @@ restart:
 	}
 
 	// Take the blue pill.
-	at, err := cpu.switchToUser(switchOpts, &c.info)
+	fault, err := cpu.switchToUser(switchOpts, &c.info)
 
 	// Clear the address space.
 	cpu.active.set(nil)
@@ -149,7 +148,7 @@ restart:
 		// delivered as is and the information is filled.
 		err = platform.ErrContextSignal
 	}
-	return &c.info, at, err
+	return &c.info, fault, err
 }
 
 // Interrupt interrupts the running context.

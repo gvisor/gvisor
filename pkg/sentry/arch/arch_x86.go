@@ -149,6 +149,7 @@ func (s *State) Fork() State {
 	return State{
 		Regs:    s.Regs,
 		fpState: s.fpState.Fork(),
+		fault:   s.fault,
 	}
 }
 
@@ -397,7 +398,7 @@ func New(arch Arch) *Context64 {
 	switch arch {
 	case AMD64:
 		return &Context64{
-			State{
+			State: State{
 				fpState: fpu.NewState(),
 				// Set initial registers for compatibility with Linux
 				// (as done in arch/x86/kernel/process_64.c:start_thread()).

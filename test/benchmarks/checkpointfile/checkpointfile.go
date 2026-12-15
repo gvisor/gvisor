@@ -698,6 +698,11 @@ func (nopAddressSpace) MapFile(hostarch.Addr, memmap.File, memmap.FileRange, hos
 // Unmap implements platform.AddressSpace.Unmap.
 func (nopAddressSpace) Unmap(hostarch.Addr, uint64) {}
 
+// Protect implements platform.AddressSpace.Protect.
+func (nopAddressSpace) Protect(hostarch.Addr, uint64, hostarch.AccessType) error {
+	return nil
+}
+
 // Release implements platform.AddressSpace.Release.
 func (nopAddressSpace) Release() {}
 

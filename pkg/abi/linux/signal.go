@@ -252,6 +252,12 @@ const (
 
 	// SEGV_ACCERR indicates that the mapping forbids the access.
 	SEGV_ACCERR = 2
+
+	// BUS_ADRALN indicates an invalid address alignment.
+	BUS_ADRALN = 1
+
+	// BUS_ADRERR indicates that a mapped address could not be backed.
+	BUS_ADRERR = 2
 )
 
 // CLD_* codes are only meaningful for SIGCHLD.

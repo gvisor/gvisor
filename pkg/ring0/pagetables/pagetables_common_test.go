@@ -61,7 +61,7 @@ func (v *checkVisitor) visit(start uintptr, pte *PTE, align uintptr) bool {
 
 func (*checkVisitor) requiresAlloc() bool { return false }
 
-func (*checkVisitor) requiresSplit() bool { return false }
+func (*checkVisitor) mutates() bool { return false }
 
 func checkMappings(t *testing.T, pt *PageTables, m []mapping) {
 	// Iterate over all the mappings.

@@ -150,6 +150,7 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
   ctx->tls = get_tls();
   ctx->siginfo = *siginfo;
   ctx->err = 0;
+  ctx->fault_valid = 0;
   switch (signo) {
     case SIGSYS: {
       ctx_state = CONTEXT_STATE_SYSCALL;
@@ -162,7 +163,11 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
       }
       break;
     }
-    case SIGSEGV: {
+    case SIGSEGV:
+    case SIGBUS:
+    case SIGILL: {
+      ctx->fault_address = ucontext->uc_mcontext.fault_address;
+      ctx->fault_valid = 1;
       unsigned char* base = &ucontext->uc_mcontext.__reserved[0];
       size_t offset = 0;
       while (1) {
@@ -176,11 +181,9 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
       }
     }
     // fallthrough
-    case SIGBUS:
     case SIGCHLD:
-    case SIGFPE:
     case SIGTRAP:
-    case SIGILL:
+    case SIGFPE:
       ctx_state = CONTEXT_STATE_FAULT;
       break;
     default:

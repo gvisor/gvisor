@@ -193,6 +193,9 @@ type subprocess struct {
 
 	// dead indicates whether the subprocess is alive or not.
 	dead atomicbitops.Bool
+
+	// mappings facilitates native mappings in the subprocess.
+	mappings platform.NativeMappings
 }
 
 // errStubSeccompRejected is returned when the stub seccomp filter rejects a
@@ -895,7 +898,7 @@ func (s *subprocess) decAwakeContexts() {
 // This function returns true on a system call, false on a signal.
 // The second return value is true if a syscall instruction can be replaced on
 // a function call.
-func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSyscall bool, shouldPatchSyscall bool, at hostarch.AccessType, err *platform.ContextError) {
+func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSyscall bool, shouldPatchSyscall bool, fault platform.Fault, err *platform.ContextError) {
 	// Reset necessary registers.
 	regs := &ac.StateData().Regs
 	s.resetSysemuRegs(regs)
@@ -908,7 +911,7 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		// Pending interrupt; simulate.
 		ctx.clearInterrupt()
 		c.signalInfo = linux.SignalInfo{Signo: int32(platform.SignalInterrupt)}
-		return false, false, hostarch.NoAccess, nil
+		return false, false, platform.Fault{}, nil
 	}
 	defer func() {
 		ctx.clearInterrupt()
@@ -924,14 +927,14 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	}
 	ctx.setState(sysmsg.ContextStateNone)
 	if err := s.contextQueue.add(ctx); err != nil {
-		return false, false, hostarch.NoAccess, err
+		return false, false, platform.Fault{}, err
 	}
 
 	if err := s.waitOnState(ctx); err != nil {
 		if errors.Is(err, errDeadSubprocess) {
-			return false, false, hostarch.NoAccess, errDeadSubprocessContext
+			return false, false, platform.Fault{}, errDeadSubprocessContext
 		}
-		return false, false, hostarch.NoAccess, corruptedSharedMemoryErr(err.Error())
+		return false, false, platform.Fault{}, corruptedSharedMemoryErr(err.Error())
 	}
 
 	ctxState := ctx.state()
@@ -947,9 +950,9 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		s.sysmsgThreadsMu.RUnlock()
 		if sysmsgErr != nil {
 			log.BugTraceback(sysmsgErr)
-			return false, false, hostarch.NoAccess, sysmsgErr
+			return false, false, platform.Fault{}, sysmsgErr
 		}
-		return false, false, hostarch.NoAccess, &platform.ContextError{
+		return false, false, platform.Fault{}, &platform.ContextError{
 			Err:   fmt.Errorf("systrap unexpected death"),
 			Errno: unix.ECHILD,
 		}
@@ -969,22 +972,24 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	}
 	if ctxState == sysmsg.ContextStateSyscall || ctxState == sysmsg.ContextStateSyscallTrap {
 		if maybePatchSignalInfo(regs, &c.signalInfo) {
-			return false, false, hostarch.Execute, nil
+			return false, false, platform.Fault{Access: hostarch.Execute}, nil
 		}
 		updateSyscallRegs(regs, ctxState)
-		return true, shouldPatchSyscall, hostarch.NoAccess, nil
+		return true, shouldPatchSyscall, platform.Fault{}, nil
 	} else if ctxState != sysmsg.ContextStateFault {
-		return false, false, hostarch.NoAccess, corruptedSharedMemoryErr(fmt.Sprintf("unknown context state: %v", ctxState))
+		return false, false, platform.Fault{}, corruptedSharedMemoryErr(fmt.Sprintf("unknown context state: %v", ctxState))
 	}
 
 	// Only page faults carry an access type. Other SIGSEGVs, e.g. general
 	// protection faults (SI_KERNEL), have unrelated bits in SigError.
-	at = hostarch.NoAccess
-	if c.signalInfo.Signo == int32(linux.SIGSEGV) &&
-		(c.signalInfo.Code == linux.SEGV_MAPERR || c.signalInfo.Code == linux.SEGV_ACCERR) {
-		at = sigErrorToAccessType(ctx.shared.SigError)
+	if ctx.shared.FaultValid != 0 && c.signalInfo.Code > 0 {
+		fault.Hardware = arch.HardwareFault{Address: ctx.shared.FaultAddress, Syndrome: ctx.shared.SigError, Vector: ctx.shared.FaultVector, Valid: true}
 	}
-	return false, false, at, nil
+	if fault.Hardware.Valid && c.signalInfo.Signo == int32(linux.SIGSEGV) &&
+		(c.signalInfo.Code == linux.SEGV_MAPERR || c.signalInfo.Code == linux.SEGV_ACCERR) {
+		fault.Access = sigErrorToAccessType(ctx.shared.SigError)
+	}
+	return false, false, fault, nil
 }
 
 func (s *subprocess) waitOnState(ctx *sharedContext) error {
@@ -1112,34 +1117,22 @@ func (s *subprocess) syscall(sysno uintptr, args ...arch.SyscallArgument) (uintp
 
 // MapFile implements platform.AddressSpace.MapFile.
 func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
-	fd, err := f.DataFD(fr)
-	if err != nil {
-		return err
+	return s.mappings.MapFile(s.syscall, addr, f, fr, at, precommit)
+}
+
+// Protect implements platform.AddressSpace.Protect.
+func (s *subprocess) Protect(addr hostarch.Addr, length uint64, at hostarch.AccessType) error {
+	err := s.mappings.Protect(s.syscall, addr, length, at)
+	if errors.Is(err, errDeadSubprocess) {
+		return unix.ESRCH
 	}
-	var flags int
-	if precommit {
-		flags |= unix.MAP_POPULATE
-	}
-	_, err = s.syscall(
-		unix.SYS_MMAP,
-		arch.SyscallArgument{Value: uintptr(addr)},
-		arch.SyscallArgument{Value: uintptr(fr.Length())},
-		arch.SyscallArgument{Value: uintptr(at.Prot())},
-		arch.SyscallArgument{Value: uintptr(flags | unix.MAP_SHARED | unix.MAP_FIXED)},
-		arch.SyscallArgument{Value: uintptr(fd)},
-		arch.SyscallArgument{Value: uintptr(fr.Start)})
 	return err
 }
 
 // Unmap implements platform.AddressSpace.Unmap.
 func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
-	_, err := s.syscall(
-		unix.SYS_MUNMAP,
-		arch.SyscallArgument{Value: uintptr(addr)},
-		arch.SyscallArgument{Value: uintptr(length)})
-	if err != nil && err != errDeadSubprocess {
-		// We never expect this to happen.
-		panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", addr, length, err))
+	if err := s.mappings.Unmap(s.syscall, addr, length); err != nil && !errors.Is(err, errDeadSubprocess) {
+		panic(fmt.Sprintf("munmap(%x, %x) failed: %v", addr, length, err))
 	}
 }
 

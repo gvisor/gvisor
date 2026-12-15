@@ -366,11 +366,26 @@ var ctrlResume = &SyscallControl{ignoreReturn: true}
 // rt is true).
 func (t *Task) SignalReturn(rt bool) (*SyscallControl, error) {
 	st := t.Stack()
-	sigset, alt, err := t.Arch().SignalRestore(st, rt, t.k.featureSet)
+	alt, err := t.Arch().SignalRestore(st, rt, t.k.featureSet, func(mask linux.SignalSet) {
+		t.SetSignalMask(mask &^ UnblockableSignals)
+	})
 	if err != nil {
 		// sigreturn syscalls never return errors.
 		t.Debugf("failed to restore from a signal frame: %v", err)
 		t.forceSignal(linux.SIGSEGV, false /* unconditional */)
+		if t.Arch().Arch() == arch.ARM64 {
+			// A bad frame reports the current SP, not a hardware fault.
+			t.Arch().SetFaultInfo(arch.HardwareFault{})
+			sp := hostarch.UntaggedUserAddr(hostarch.Addr(t.Arch().Stack()))
+			info := &linux.SignalInfo{Signo: int32(linux.SIGSEGV), Code: linux.SEGV_MAPERR}
+			if t.MemoryManager().HasVMAAtOrAbove(sp) {
+				info.Code = linux.SEGV_ACCERR
+			}
+			info.SetAddr(uint64(sp))
+			t.SendSignal(info)
+			// Linux returns zero to the syscall exit path on badframe.
+			return nil, nil
+		}
 		t.SendSignal(SignalInfoPriv(linux.SIGSEGV))
 		return nil, err
 	}
@@ -380,9 +395,6 @@ func (t *Task) SignalReturn(rt bool) (*SyscallControl, error) {
 	// generated, but SignalRestore has already deserialized the entire
 	// frame successfully.
 	t.SetSignalStack(alt)
-
-	// Restore our signal mask. SIGKILL and SIGSTOP should not be blocked.
-	t.SetSignalMask(sigset &^ UnblockableSignals)
 	t.p.FullStateChanged()
 
 	return ctrlResume, nil
@@ -1381,14 +1393,12 @@ func (*runInterruptAfterSignalDeliveryStop) execute(t *Task) taskRunState {
 	// Can't defer unlock: deliverSignal must be called without holding TaskSet
 	// mutex.
 	sig := linux.Signal(t.ptraceCode)
-	defer func() {
-		t.ptraceSiginfo = nil
-	}()
+	info := t.ptraceSiginfo
+	t.ptraceSiginfo = nil
 	if !sig.IsValid() {
 		t.tg.pidns.owner.mu.Unlock()
 		return (*runInterrupt)(nil)
 	}
-	info := t.ptraceSiginfo
 	if sig != linux.Signal(info.Signo) {
 		info.Signo = int32(sig)
 		info.Errno = 0

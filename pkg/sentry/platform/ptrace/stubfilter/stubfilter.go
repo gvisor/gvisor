@@ -18,6 +18,7 @@ package stubfilter
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 
 	"golang.org/x/sys/unix"
@@ -43,9 +44,23 @@ func ProgramName(defaultAction seccomp.Action) string {
 	return "ptrace_stub_" + string(defaultAction)
 }
 
+const (
+	stubStartVar = "stub_start"
+	guestEndVar  = "guest_end"
+)
+
+// Bounds supplies the injected mprotect rule with the reserved stub start and the
+// exclusive guest address limit.
+func Bounds(stubStart, guestEnd uintptr) precompiledseccomp.Values {
+	v := make(precompiledseccomp.Values)
+	v.SetUint64(stubStartVar, uint64(stubStart))
+	v.SetUint64(guestEndVar, uint64(guestEnd))
+	return v
+}
+
 // Program returns the program that allows only the system calls needed by the
 // stub and all its children.
-func Program(defaultAction seccomp.Action) *seccomp.Program {
+func Program(defaultAction seccomp.Action, vars precompiledseccomp.Values) *seccomp.Program {
 	var rules []seccomp.RuleSet
 	if defaultAction != seccomp.Allow {
 		rules = []seccomp.RuleSet{{
@@ -79,6 +94,11 @@ func Program(defaultAction seccomp.Action) *seccomp.Program {
 				// Injected to support the address space operations.
 				unix.SYS_MMAP:   seccomp.MatchAll{},
 				unix.SYS_MUNMAP: seccomp.MatchAll{},
+				unix.SYS_MPROTECT: seccomp.And{
+					seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.BitsAllowlist(unix.PROT_READ | unix.PROT_WRITE | unix.PROT_EXEC)},
+					seccomp.PerArg{seccomp.RuleIP: seccomp.GreaterThanOrEqual(vars.GetUint64(stubStartVar))},
+					seccomp.SumAtMost{Arg1: 0, Arg2: 1, Max: uintptr(vars.GetUint64(guestEndVar))},
+				},
 			}),
 			Action: seccomp.Allow,
 		}}
@@ -97,8 +117,12 @@ func PrecompiledPrograms() ([]precompiledseccomp.Program, error) {
 	var programs []precompiledseccomp.Program
 	for _, defaultAction := range DefaultActions {
 		name := ProgramName(defaultAction)
-		program, err := precompiledseccomp.Precompile(name, nil, func(precompiledseccomp.Values) *seccomp.Program {
-			return Program(defaultAction)
+		variableNames := slices.Collect(maps.Keys(Bounds(0, 0)))
+		if defaultAction == seccomp.Allow {
+			variableNames = nil
+		}
+		program, err := precompiledseccomp.Precompile(name, variableNames, func(vars precompiledseccomp.Values) *seccomp.Program {
+			return Program(defaultAction, vars)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("cannot precompile seccomp program %q: %w", name, err)

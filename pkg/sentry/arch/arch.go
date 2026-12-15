@@ -63,6 +63,18 @@ func (a Arch) Platform() string {
 	}
 }
 
+// HardwareFault is the architecture record captured for one exception stop.
+// On x86 Syndrome is the error code and Vector is the trap number. On
+// arm64 Syndrome is ESR and Address is the kernel's saved fault address.
+//
+// +stateify savable
+type HardwareFault struct {
+	Address  uint64
+	Syndrome uint64
+	Vector   uint64
+	Valid    bool
+}
+
 // contextInterface provides architecture-dependent information for a thread.
 // This is currently not referenced, because there exists only one concrete
 // implementation of this interface (*Context64), which we reference directly
@@ -142,6 +154,10 @@ type contextInterface interface {
 	// frame if user code omits frame pointers.
 	FramePointer() uintptr
 
+	// SetFaultInfo records one rejected hardware exception,
+	// independently of signal delivery.
+	SetFaultInfo(fault HardwareFault)
+
 	// TLS returns the current TLS pointer.
 	TLS() uintptr
 
@@ -193,8 +209,9 @@ type contextInterface interface {
 	//
 	// featureSet is the application CPU feature set.
 	//
-	// SignalRestore returns the thread's new signal mask.
-	SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet) (linux.SignalSet, linux.SignalStack, error)
+	// restoreMask installs the signal mask at the architecture-specific
+	// point in the restore. It may run even if a later step fails.
+	SignalRestore(st *Stack, rt bool, featureSet cpuid.FeatureSet, restoreMask func(linux.SignalSet)) (linux.SignalStack, error)
 
 	// SingleStep returns true if single stepping is enabled.
 	SingleStep() bool

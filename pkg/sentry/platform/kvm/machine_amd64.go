@@ -312,7 +312,7 @@ func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) {
 // fault generates an appropriate fault return.
 //
 //go:nosplit
-func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType, error) {
+func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (platform.Fault, error) {
 	bluepill(c) // Probably no-op, but may not be.
 	faultAddr := ring0.ReadCR2()
 	code, user := c.ErrorCode()
@@ -320,7 +320,7 @@ func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType,
 		// The last fault serviced by this CPU was not a user
 		// fault, so we can't reliably trust the faultAddr or
 		// the code provided here. We need to re-execute.
-		return hostarch.NoAccess, platform.ErrContextInterrupt
+		return platform.Fault{}, platform.ErrContextInterrupt
 	}
 	// Reset the pointed SignalInfo.
 	*info = linux.SignalInfo{Signo: signal}
@@ -328,7 +328,7 @@ func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType,
 	accessType := hostarch.AccessType{}
 	if signal == int32(unix.SIGSEGV) {
 		accessType = hostarch.AccessType{
-			Read:    code&(1<<1) == 0,
+			Read:    code&((1<<1)|(1<<4)) == 0,
 			Write:   code&(1<<1) != 0,
 			Execute: code&(1<<4) != 0,
 		}
@@ -338,7 +338,15 @@ func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType,
 	} else {
 		info.Code = 2 // SEGV_ACCERR.
 	}
-	return accessType, platform.ErrContextSignal
+	return platform.Fault{
+		Access: accessType,
+		Hardware: arch.HardwareFault{
+			Address:  uint64(faultAddr),
+			Syndrome: uint64(code),
+			Vector:   uint64(ring0.PageFault),
+			Valid:    signal == int32(unix.SIGSEGV),
+		},
+	}, platform.ErrContextSignal
 }
 
 //go:nosplit
@@ -390,15 +398,15 @@ func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
 }
 
 // SwitchToUser checks user registers, then switches to user mode.
-func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (platform.Fault, error) {
 	if !checkUserRegs(switchOpts.Registers, info) {
-		return hostarch.NoAccess, platform.ErrContextSignal
+		return platform.Fault{}, platform.ErrContextSignal
 	}
 	return c.switchToUser(switchOpts, info)
 }
 
 // switchToUser switches to user mode. User registers must pass checkUserRegs.
-func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (platform.Fault, error) {
 	// Assign PCIDs.
 	if c.PCIDs != nil {
 		var requireFlushPCID bool // Force a flush?
@@ -419,10 +427,15 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 	vector = c.CPU.SwitchToUser(switchOpts)
 	exitsyscall()
 
+	fault := platform.Fault{Hardware: arch.HardwareFault{Vector: uint64(vector), Valid: true}}
+	if code, user := c.ErrorCode(); user {
+		fault.Hardware.Syndrome = uint64(code)
+	}
+
 	switch vector {
 	case ring0.Syscall, ring0.SyscallInt80:
 		// Fast path: system call executed.
-		return hostarch.NoAccess, nil
+		return platform.Fault{}, nil
 
 	case ring0.PageFault:
 		return c.fault(int32(unix.SIGSEGV), info)
@@ -441,14 +454,14 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 			Code:  code,
 		}
 		info.SetAddr(switchOpts.Registers.Rip) // Include address.
-		return hostarch.AccessType{}, platform.ErrContextSignal
+		return fault, platform.ErrContextSignal
 
 	case ring0.Breakpoint:
 		*info = linux.SignalInfo{
 			Signo: int32(unix.SIGTRAP),
 			Code:  linux.SI_KERNEL,
 		}
-		return hostarch.AccessType{}, platform.ErrContextSignal
+		return fault, platform.ErrContextSignal
 
 	case ring0.GeneralProtectionFault,
 		ring0.SegmentNotPresent,
@@ -464,9 +477,9 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 			// When CPUID faulting is enabled, we will generate a #GP(0) when
 			// userspace executes a CPUID instruction. This is handled above,
 			// because we need to be able to map and read user memory.
-			return hostarch.AccessType{}, tryCPUIDError{}
+			return fault, tryCPUIDError{}
 		}
-		return hostarch.AccessType{}, platform.ErrContextSignal
+		return fault, platform.ErrContextSignal
 
 	case ring0.InvalidOpcode:
 		*info = linux.SignalInfo{
@@ -474,7 +487,7 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 			Code:  1, // ILL_ILLOPC (illegal opcode).
 		}
 		info.SetAddr(switchOpts.Registers.Rip) // Include address.
-		return hostarch.AccessType{}, platform.ErrContextSignal
+		return fault, platform.ErrContextSignal
 
 	case ring0.DivideByZero:
 		*info = linux.SignalInfo{
@@ -482,7 +495,7 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 			Code:  1, // FPE_INTDIV (divide by zero).
 		}
 		info.SetAddr(switchOpts.Registers.Rip) // Include address.
-		return hostarch.AccessType{}, platform.ErrContextSignal
+		return fault, platform.ErrContextSignal
 
 	case ring0.Overflow:
 		*info = linux.SignalInfo{
@@ -490,7 +503,7 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 			Code:  2, // FPE_INTOVF (integer overflow).
 		}
 		info.SetAddr(switchOpts.Registers.Rip) // Include address.
-		return hostarch.AccessType{}, platform.ErrContextSignal
+		return fault, platform.ErrContextSignal
 
 	case ring0.X87FloatingPointException,
 		ring0.SIMDFloatingPointException:
@@ -499,17 +512,17 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 			Code:  7, // FPE_FLTINV (invalid operation).
 		}
 		info.SetAddr(switchOpts.Registers.Rip) // Include address.
-		return hostarch.AccessType{}, platform.ErrContextSignal
+		return fault, platform.ErrContextSignal
 
 	case ring0.Vector(bounce): // ring0.VirtualizationException
-		return hostarch.NoAccess, platform.ErrContextInterrupt
+		return platform.Fault{}, platform.ErrContextInterrupt
 
 	case ring0.AlignmentCheck:
 		*info = linux.SignalInfo{
 			Signo: int32(unix.SIGBUS),
 			Code:  2, // BUS_ADRERR (physical address does not exist).
 		}
-		return hostarch.NoAccess, platform.ErrContextSignal
+		return fault, platform.ErrContextSignal
 
 	case ring0.NMI:
 		// An NMI is generated only when a fault is not servicable by
