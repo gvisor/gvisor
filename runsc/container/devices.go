@@ -15,18 +15,13 @@
 package container
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"slices"
-	"strconv"
-	"strings"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
-	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
@@ -43,7 +38,7 @@ var (
 // sandboxDeviceRules returns the device cgroup rules for the host devices that
 // runsc, the sentry and the gofer open on behalf of a container with the given
 // spec.
-func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceRule, error) {
+func sandboxDeviceRules(conf *config.Config, spec *specs.Spec, devices []specs.LinuxDevice) ([]cgroup.DeviceRule, error) {
 	rules := []cgroup.DeviceRule{
 		// runsc runs in the sandbox cgroup while it spawns the sandbox processes
 		// when it cannot clone them directly into the cgroup, and opens
@@ -88,9 +83,22 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 			return nil, err
 		}
 	}
+	// The gofer opens the container's devices for the sentry. The devices
+	// that the process that starts it creates (devicesToCreate) may not be
+	// in the host's /dev, so their rules are the spec's device numbers, with
+	// the access m to create them. The others get the rule of the host's
+	// device at their path, if a sandbox process may open it.
 	if spec.Linux != nil {
 		filter := newSpecDeviceFilter(conf, spec)
 		for _, dev := range spec.Linux.Devices {
+			if containsDevice(devices, &dev) {
+				r, err := deviceRuleForSpec(dev, "rwm")
+				if err != nil {
+					return nil, err
+				}
+				rules = append(rules, r)
+				continue
+			}
 			if !filter.needsHostAccess(&dev) {
 				continue
 			}
@@ -109,7 +117,7 @@ func sandboxDeviceRules(conf *config.Config, spec *specs.Spec) ([]cgroup.DeviceR
 		// the device files for the GPUs visible to the container inside its
 		// rootfs, where the image can spoof them. Allow the NVIDIA drivers'
 		// devices by major number instead.
-		majors, err := nvidiaCharMajors()
+		majors, err := specutils.NvidiaCharMajors("/proc")
 		if err != nil {
 			return nil, err
 		}
@@ -192,49 +200,52 @@ func deviceRuleForPath(path, access string) (cgroup.DeviceRule, error) {
 	return r, nil
 }
 
-// nvidiaCharMajors returns the character device major numbers of the NVIDIA
-// drivers whose devices nvproxy exposes.
-func nvidiaCharMajors() ([]int64, error) {
-	f, err := os.Open("/proc/devices")
-	if err != nil {
-		return nil, err
+// deviceRuleForSpec returns the rule for the character device dev, by its
+// numbers.
+func deviceRuleForSpec(dev specs.LinuxDevice, access string) (cgroup.DeviceRule, error) {
+	r := cgroup.DeviceRule{Type: "c", Major: dev.Major, Minor: dev.Minor, Access: access}
+	if dev.Type != "c" && dev.Type != "u" {
+		return r, fmt.Errorf("device %q has unsupported type %q", dev.Path, dev.Type)
 	}
-	defer f.Close()
-	// The frontend driver's major number is fixed; the other drivers' are
-	// allocated dynamically.
-	majors, err := parseDeviceMajors(f, []string{"nvidia-uvm", "nvidia-caps", "nvidia-caps-imex-channels"})
-	if err != nil {
-		return nil, err
+	// A negative number is a wildcard in a rule.
+	if dev.Major < 0 || dev.Minor < 0 {
+		return r, fmt.Errorf("device %q has invalid numbers %d:%d", dev.Path, dev.Major, dev.Minor)
 	}
-	return append([]int64{nvgpu.NV_MAJOR_DEVICE_NUMBER}, majors...), nil
+	return r, nil
 }
 
-// parseDeviceMajors returns the major numbers of the named devices listed in
-// /proc/devices.
-func parseDeviceMajors(r io.Reader, names []string) ([]int64, error) {
-	var majors []int64
-	s := bufio.NewScanner(r)
-	for s.Scan() {
-		fields := strings.Fields(s.Text())
-		if len(fields) != 2 || !slices.Contains(names, fields[1]) {
-			continue
-		}
-		major, err := strconv.ParseInt(fields[0], 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("parsing /proc/devices line %q: %w", s.Text(), err)
-		}
-		majors = append(majors, major)
+// containsDevice returns whether devs has dev, which is the same device if it
+// has the same path, type and numbers.
+func containsDevice(devs []specs.LinuxDevice, dev *specs.LinuxDevice) bool {
+	return slices.ContainsFunc(devs, func(d specs.LinuxDevice) bool {
+		return d.Path == dev.Path && d.Type == dev.Type && d.Major == dev.Major && d.Minor == dev.Minor
+	})
+}
+
+// devicesToCreate returns the devices that the process that starts the gofer
+// creates for it, or nil if it creates none (shouldCreateDeviceNodes). It
+// validates them before the gofer is started, and before any device cgroup
+// rule is built, so that the gofer cannot expose another device under their
+// paths.
+func devicesToCreate(spec *specs.Spec, conf *config.Config) ([]specs.LinuxDevice, error) {
+	if !shouldCreateDeviceNodes(spec, conf) {
+		return nil, nil
 	}
-	return majors, s.Err()
+	devs := sandboxsetup.ExposedDevices(spec, conf)
+	if err := sandboxsetup.ValidateDevices(devs, "/proc"); err != nil {
+		return nil, err
+	}
+	return devs, nil
 }
 
 // allowDevices extends the sandbox cgroup cg with the host devices that the
-// sandbox opens on behalf of a container with the given spec.
-func allowDevices(conf *config.Config, cg cgroup.Cgroup, spec *specs.Spec) error {
+// sandbox opens on behalf of a container with the given spec, where devices
+// are the ones that are created for the gofer.
+func allowDevices(conf *config.Config, cg cgroup.Cgroup, spec *specs.Spec, devices []specs.LinuxDevice) error {
 	if cg == nil {
 		return nil
 	}
-	rules, err := sandboxDeviceRules(conf, spec)
+	rules, err := sandboxDeviceRules(conf, spec, devices)
 	if err != nil {
 		return err
 	}

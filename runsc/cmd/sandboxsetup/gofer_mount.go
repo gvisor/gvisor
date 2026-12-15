@@ -126,7 +126,7 @@ func WriteMounts(mountsFD int, mounts []specutils.ResolvedMount) error {
 // mountConfs must be indexed such that mountConfs[0] is the root filesystem
 // configuration and subsequent entries correspond to spec mounts with
 // mount configs.
-func SetupRootFS(spec *specs.Spec, conf *config.Config, mountConfs []specutils.GoferMountConf, devIoFD int, mountOpener MountOpener, syncChroot func(gpuHook bool) error, containerID string, bundleDir string) error {
+func SetupRootFS(spec *specs.Spec, conf *config.Config, mountConfs []specutils.GoferMountConf, devIoFD int, mountOpener MountOpener, deviceCreator DeviceCreator, syncChroot func(gpuHook bool) error, containerID string, bundleDir string) error {
 	rootfsConf := mountConfs[0]
 	hasCreateContainerHooks := spec.Hooks != nil && len(spec.Hooks.CreateContainer) > 0
 	runCreateHooks := rootfsConf.ShouldUseLisafs() && hasCreateContainerHooks
@@ -239,7 +239,7 @@ func SetupRootFS(spec *specs.Spec, conf *config.Config, mountConfs []specutils.G
 			return fmt.Errorf("setting up mounts: %w", err)
 		}
 		if devIoFD >= 0 {
-			return SetupDev(spec, conf, root, procPath)
+			return SetupDev(spec, conf, root, procPath, deviceCreator)
 		}
 		return nil
 	}
@@ -613,21 +613,98 @@ func ShouldExposeDevice(path string, nvproxy, tpuproxy, rdmaproxy bool) bool {
 		(rdmaproxy && ShouldExposeRDMADevice(path))
 }
 
-// SetupDev mounts devices from the OCI spec into the gofer's /dev directory.
-func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) error {
-	if err := os.MkdirAll(filepath.Join(root, "dev"), 0777); err != nil {
-		return fmt.Errorf("creating dev directory: %v", err)
+// validateNvidiaDevice returns an error if the major number of dev is not
+// one of the Nvidia drivers'. The devices may not be on the host's /dev, as
+// when only a driver container has them.
+func validateNvidiaDevice(dev *specs.LinuxDevice, majors []int64) error {
+	if !slices.Contains(majors, dev.Major) {
+		return fmt.Errorf("%q has the major number %d, which no Nvidia driver has", dev.Path, dev.Major)
 	}
-	// Mount any devices specified in the spec.
+	return nil
+}
+
+// validateHostDeviceExists returns an error if dev is not the device at its
+// path in the host's /dev. The TPU and RDMA devices are there.
+func validateHostDeviceExists(dev *specs.LinuxDevice) error {
+	var st unix.Stat_t
+	if err := unix.Stat(dev.Path, &st); err != nil {
+		return fmt.Errorf("device %q: %w", dev.Path, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFCHR || int64(unix.Major(st.Rdev)) != dev.Major || int64(unix.Minor(st.Rdev)) != dev.Minor {
+		return fmt.Errorf("%q is the device %d:%d in the spec, and another on the host", dev.Path, dev.Major, dev.Minor)
+	}
+	return nil
+}
+
+// ExposedDevices returns the devices in the spec that are mounted in the
+// gofer's /dev, which are those of a proxy that is enabled.
+func ExposedDevices(spec *specs.Spec, conf *config.Config) []specs.LinuxDevice {
 	if spec.Linux == nil {
 		return nil
 	}
 	nvproxyEnabled := specutils.NVProxyEnabled(spec, conf)
 	tpuproxyEnabled := specutils.TPUProxyEnabled(spec, conf)
 	rdmaproxyEnabled := specutils.RDMAEnabled(spec, conf)
+	var devs []specs.LinuxDevice
 	for _, dev := range spec.Linux.Devices {
-		if !ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled) {
-			continue
+		if ShouldExposeDevice(dev.Path, nvproxyEnabled, tpuproxyEnabled, rdmaproxyEnabled) {
+			devs = append(devs, dev)
+		}
+	}
+	return devs
+}
+
+// ValidateDevices returns an error if a device in devs is not one that the
+// gofer may expose: a character device that is an Nvidia driver's, for an
+// Nvidia path, or the same device as the host's at its path, for any other.
+// Otherwise a spec could make the gofer expose any device under that path.
+func ValidateDevices(devs []specs.LinuxDevice, procPath string) error {
+	nvidiaMajors, err := specutils.NvidiaCharMajors(procPath)
+	if err != nil {
+		return fmt.Errorf("reading the Nvidia major numbers: %w", err)
+	}
+	for i := range devs {
+		dev := &devs[i]
+		if dev.Type != "c" && dev.Type != "u" {
+			return fmt.Errorf("%q is not a character device: type %q", dev.Path, dev.Type)
+		}
+		switch {
+		case ShouldExposeNvidiaDevice(dev.Path):
+			if err := validateNvidiaDevice(dev, nvidiaMajors); err != nil {
+				return err
+			}
+		case ShouldExposeTpuDevice(dev.Path):
+			if err := validateHostDeviceExists(dev); err != nil {
+				return err
+			}
+		case ShouldExposeRDMADevice(dev.Path):
+			if err := validateHostDeviceExists(dev); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("%q is not a device that the gofer exposes", dev.Path)
+		}
+	}
+	return nil
+}
+
+// SetupDev mounts devices from the OCI spec into the gofer's /dev
+// directory. If deviceCreator is nil, it mounts the host's devices.
+// Otherwise a device that deviceCreator creates is mounted, or, if it
+// does not create it, the host's device is mounted.
+func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string, deviceCreator DeviceCreator) error {
+	if err := os.MkdirAll(filepath.Join(root, "dev"), 0777); err != nil {
+		return fmt.Errorf("creating dev directory: %v", err)
+	}
+	for _, dev := range ExposedDevices(spec, conf) {
+		src := dev.Path
+		if deviceCreator != nil {
+			path, err := deviceCreator(&dev)
+			if err != nil {
+				log.Warningf("Mounting the host's device at %q, as it could not be created: %v", dev.Path, err)
+			} else if path != "" {
+				src = path
+			}
 		}
 		// The rootfs may contain symlinks at dev.Path; resolve them within
 		// root so the mount point is never created outside the rootfs.
@@ -635,8 +712,8 @@ func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) erro
 		if err != nil {
 			return fmt.Errorf("resolving symlinks to %q: %v", dev.Path, err)
 		}
-		log.Infof("Mounting device %q as bind mount at %q", dev.Path, dst)
-		if err := specutils.SafeSetupAndMount(dev.Path, dst, "bind", unix.MS_BIND, procPath); err != nil {
+		log.Infof("Mounting device %q from %q as bind mount at %q", dev.Path, src, dst)
+		if err := specutils.SafeSetupAndMount(src, dst, "bind", unix.MS_BIND, procPath); err != nil {
 			return fmt.Errorf("mounting %q: %v", dev.Path, err)
 		}
 	}

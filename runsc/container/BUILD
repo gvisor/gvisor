@@ -58,6 +58,7 @@ go_test(
         "devices_test.go",
         "fdparking_test.go",
         "fscheckpoint_cordon_test.go",
+        "gofer_to_host_rpc_test.go",
         "metric_server_test.go",
         "multi_container_save_restore_test.go",
         "multi_container_test.go",
