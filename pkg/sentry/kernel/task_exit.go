@@ -316,9 +316,14 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	// Handle the robust futex list.
 	t.exitRobustList()
 
-	// Update max RSS before releasing the task's MM.
+	// Update max RSS before releasing the MM once no active tasks remain.
+	// Earlier exits skip this so they do not pin tg.maxRSS above a later reset.
+	// Checking activeTasks here catches pages faulted by cleartid or
+	// exitRobustList during concurrent thread exits.
 	t.tg.pidns.owner.mu.Lock()
-	t.updateRSSLocked()
+	if t.tg.activeTasks == 0 {
+		t.updateRSSLocked()
+	}
 	t.tg.pidns.owner.mu.Unlock()
 
 	// Release the task image resources. Accessing these fields must be

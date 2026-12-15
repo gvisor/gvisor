@@ -35,11 +35,13 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <syscall.h>
@@ -3696,6 +3698,492 @@ TEST(ProcTaskNs, AccessOnNsNodeSucceeds) {
   EXPECT_THAT(access("/proc/self/ns/pid", F_OK), SyscallSucceeds());
 }
 
+constexpr uint64_t kClearRefsLargeKB = 64 * 1024;
+constexpr uint64_t kClearRefsSmallKB = 16 * 1024;
+
+struct ProcRssKB {
+  uint64_t hwm;
+  uint64_t rss;
+};
+
+PosixErrorOr<ProcRssKB> ReadProcRssKB(absl::string_view status_path) {
+  ASSIGN_OR_RETURN_ERRNO(std::string contents, GetContents(status_path));
+  absl::btree_map<std::string, std::string> status;
+  ASSIGN_OR_RETURN_ERRNO(status, ParseProcStatus(contents));
+  ASSIGN_OR_RETURN_ERRNO(uint64_t hwm, ParseProcStatusKB(status, "VmHWM"));
+  ASSIGN_OR_RETURN_ERRNO(uint64_t rss, ParseProcStatusKB(status, "VmRSS"));
+  return ProcRssKB{hwm, rss};
+}
+
+PosixError SpikeAndReleaseRSS(uint64_t kb) {
+  const DisableSave ds;
+  ASSIGN_OR_RETURN_ERRNO(
+      Mapping mapping,
+      MmapAnon(kb * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_POPULATE));
+  return NoError();
+}
+
+TEST(ProcPidClearRefsTest, ResetsVmHWM) {
+  ProcRssKB before = {};
+  {
+    const DisableSave ds;
+    ASSERT_NO_ERRNO(SpikeAndReleaseRSS(kClearRefsLargeKB));
+    before = ASSERT_NO_ERRNO_AND_VALUE(ReadProcRssKB("/proc/self/status"));
+    ASSERT_GT(before.hwm, before.rss + kClearRefsLargeKB / 2);
+  }
+
+  // Open with O_CREAT | O_TRUNC, matching fopen(..., "w"). Keep outside
+  // DisableSave to exercise save/restore of an open clear_refs FD.
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open("/proc/self/clear_refs", O_WRONLY | O_CREAT | O_TRUNC, 0600));
+  ProcRssKB after_kept = {};
+  {
+    const DisableSave ds;
+    for (absl::string_view mode : {"1\n", "2\n", "3\n", "4\n"}) {
+      SCOPED_TRACE(mode);
+      ASSERT_THAT(write(fd.get(), mode.data(), mode.size()),
+                  SyscallSucceedsWithValue(static_cast<ssize_t>(mode.size())));
+    }
+    EXPECT_THAT(write(fd.get(), "5abc\n", 5), SyscallFailsWithErrno(EINVAL));
+    EXPECT_GE(ASSERT_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmHWM")), before.hwm);
+
+    // Keep a mapping live across the reset so VmHWM drops to current RSS.
+    {
+      const Mapping kept = ASSERT_NO_ERRNO_AND_VALUE(
+          MmapAnon(kClearRefsSmallKB * 1024, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_POPULATE));
+      ASSERT_THAT(write(fd.get(), "5", 1), SyscallSucceedsWithValue(1));
+    }
+    after_kept = ASSERT_NO_ERRNO_AND_VALUE(ReadProcRssKB("/proc/self/status"));
+    EXPECT_GT(after_kept.hwm, after_kept.rss + kClearRefsSmallKB / 2);
+    EXPECT_LT(after_kept.hwm + kClearRefsSmallKB, before.hwm);
+  }
+
+  // Keep outside DisableSave so save/restore also covers the reset maxRSS.
+  ASSERT_THAT(write(fd.get(), "5\n", 2), SyscallSucceedsWithValue(2));
+  const DisableSave ds;
+  const ProcRssKB after =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadProcRssKB("/proc/self/status"));
+  EXPECT_GE(after.hwm, after.rss);
+  EXPECT_LT(after.hwm + kClearRefsSmallKB / 2, after_kept.hwm);
+
+  // Reset again after any save/restore, which can drop clean file-backed RSS.
+  ASSERT_THAT(write(fd.get(), "5\n", 2), SyscallSucceedsWithValue(2));
+  const uint64_t base_hwm =
+      ASSERT_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmHWM"));
+  ASSERT_NO_ERRNO(SpikeAndReleaseRSS(kClearRefsSmallKB));
+  const uint64_t hwm_small =
+      ASSERT_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmHWM"));
+  EXPECT_GT(hwm_small, base_hwm + kClearRefsSmallKB / 2);
+  EXPECT_LT(hwm_small + kClearRefsSmallKB, before.hwm);
+}
+
+TEST(ProcPidClearRefsTest, CrossProcessReset) {
+  const DisableSave ds;
+  ASSERT_NO_ERRNO(SpikeAndReleaseRSS(kClearRefsLargeKB));
+  const uint64_t parent_before =
+      ASSERT_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmHWM"));
+
+  const pid_t pid = fork();
+  if (pid == 0) {
+    TEST_CHECK_NO_ERRNO(SpikeAndReleaseRSS(kClearRefsLargeKB));
+    raise(SIGSTOP);
+    _exit(0);
+  }
+  ASSERT_THAT(pid, SyscallSucceeds());
+  Cleanup reap([pid] {
+    EXPECT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
+    EXPECT_THAT(RetryEINTR(waitpid)(pid, nullptr, 0),
+                SyscallSucceedsWithValue(pid));
+  });
+  int status = 0;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, WUNTRACED),
+              SyscallSucceedsWithValue(pid));
+  if (!WIFSTOPPED(status)) {
+    reap.Release();
+    FAIL() << "child did not stop: " << status;
+  }
+
+  const std::string child_status = absl::StrCat("/proc/", pid, "/status");
+  const ProcRssKB child_before =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadProcRssKB(child_status));
+  ASSERT_GT(child_before.hwm, child_before.rss + kClearRefsLargeKB / 2);
+  ASSERT_NO_ERRNO(
+      SetContents(absl::StrCat("/proc/", pid, "/clear_refs"), "5\n"));
+  const ProcRssKB child_after =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadProcRssKB(child_status));
+  EXPECT_LT(child_after.hwm + kClearRefsLargeKB / 2, child_before.hwm);
+  EXPECT_GE(ASSERT_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmHWM")),
+            parent_before);
+}
+
+TEST(ProcPidClearRefsTest, ConcurrentStatusAndReset) {
+  const DisableSave ds;
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/clear_refs", O_WRONLY));
+  std::atomic<bool> stop = false;
+  std::atomic<bool> writer_done = false;
+  std::atomic<int> resets = 0;
+  ScopedThread writer([&] {
+    const Cleanup mark_done(
+        [&] { writer_done.store(true, std::memory_order_release); });
+    while (!stop.load(std::memory_order_relaxed)) {
+      ASSERT_NO_ERRNO(SpikeAndReleaseRSS(1024));
+      ASSERT_THAT(write(fd.get(), "5\n", 2), SyscallSucceedsWithValue(2));
+      resets.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  const Cleanup stop_writer(
+      [&] { stop.store(true, std::memory_order_relaxed); });
+
+  MonotonicTimer timer;
+  timer.Start();
+  int samples = 0;
+  while (!writer_done.load(std::memory_order_acquire) &&
+         (timer.Duration() < absl::Milliseconds(200) || samples < 5 ||
+          resets.load(std::memory_order_relaxed) < 5)) {
+    const ProcRssKB snap =
+        ASSERT_NO_ERRNO_AND_VALUE(ReadProcRssKB("/proc/self/status"));
+    EXPECT_GE(snap.hwm, snap.rss);
+    ++samples;
+  }
+}
+
+TEST(ProcPidClearRefsTest, TaskTidAndMaxRSS) {
+  const DisableSave ds;
+  const auto rest = [] {
+    const uint64_t base_rss =
+        TEST_CHECK_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmRSS"));
+    {
+      const Mapping mapping = TEST_CHECK_NO_ERRNO_AND_VALUE(
+          MmapAnon(kClearRefsLargeKB * 1024, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_POPULATE));
+      // Exit a sibling at peak RSS to check that it does not pin ru_maxrss.
+      BlockingChild early;
+      const pid_t early_tid = early.Tid();
+      early.Join();
+      TEST_CHECK_NO_ERRNO(EventuallyDirContains("/proc/self/task", {},
+                                                {absl::StrCat(early_tid)}));
+    }
+    const uint64_t hwm_before =
+        TEST_CHECK_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmHWM"));
+    struct rusage ru_before = {};
+    TEST_PCHECK(getrusage(RUSAGE_SELF, &ru_before) == 0);
+    TEST_CHECK(ru_before.ru_maxrss > 0 &&
+               static_cast<uint64_t>(ru_before.ru_maxrss) >
+                   base_rss + kClearRefsLargeKB / 2);
+
+    BlockingChild worker;
+    const pid_t worker_tid = worker.Tid();
+    const FileDescriptor fd = TEST_CHECK_NO_ERRNO_AND_VALUE(Open(
+        absl::StrCat("/proc/self/task/", worker_tid, "/clear_refs"), O_WRONLY));
+    TEST_PCHECK(write(fd.get(), "5\n", 2) == 2);
+    worker.Join();
+    TEST_CHECK_NO_ERRNO(EventuallyDirContains("/proc/self/task", {},
+                                              {absl::StrCat(worker_tid)}));
+    TEST_CHECK_ERRNO(write(fd.get(), "5\n", 2), ESRCH);
+
+    TEST_CHECK(TEST_CHECK_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmHWM")) +
+                   kClearRefsLargeKB / 2 <
+               hwm_before);
+    for (int who : {RUSAGE_SELF, RUSAGE_THREAD}) {
+      struct rusage ru_after = {};
+      TEST_PCHECK(getrusage(who, &ru_after) == 0);
+      TEST_CHECK(ru_after.ru_maxrss >= 0 &&
+                 static_cast<uint64_t>(ru_after.ru_maxrss) +
+                         kClearRefsLargeKB / 2 <
+                     static_cast<uint64_t>(ru_before.ru_maxrss));
+    }
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// Writing to an exited leader's pre-opened clear_refs is a no-op. The leader's
+// exit does not pin wait4's ru_maxrss. The worker's reset and later peak set
+// it.
+TEST(ProcPidClearRefsTest, LeaderExitsFirst) {
+  const DisableSave ds;
+  int p[2];
+  ASSERT_THAT(pipe(p), SyscallSucceeds());
+  FileDescriptor pr(p[0]);
+  FileDescriptor pw(p[1]);
+  const pid_t pid = fork();
+  if (pid == 0) {
+    pr.reset();
+    const std::string leader_status =
+        absl::StrCat("/proc/", getpid(), "/status");
+    TEST_CHECK_NO_ERRNO(SpikeAndReleaseRSS(kClearRefsLargeKB));
+    const ProcRssKB peak =
+        TEST_CHECK_NO_ERRNO_AND_VALUE(ReadProcRssKB(leader_status));
+    TEST_CHECK(peak.hwm > peak.rss + kClearRefsLargeKB / 2);
+    TEST_PCHECK(WriteFd(pw.get(), &peak, sizeof(peak)) == sizeof(peak));
+    pw.reset();
+    const FileDescriptor leader_fd =
+        TEST_CHECK_NO_ERRNO_AND_VALUE(Open("/proc/self/clear_refs", O_WRONLY));
+    ScopedThread worker([&] {
+      bool zombie = false;
+      for (int i = 0; i < 1000; ++i) {
+        const std::string status =
+            TEST_CHECK_NO_ERRNO_AND_VALUE(GetContents(leader_status));
+        if (absl::StrContains(status, "State:\tZ")) {
+          zombie = true;
+          break;
+        }
+        absl::SleepFor(absl::Milliseconds(10));
+      }
+      TEST_CHECK(zombie);
+      const std::string task_dir = absl::StrCat("/proc/self/task/", gettid());
+      TEST_PCHECK(write(leader_fd.get(), "5\n", 2) == 2);
+      const ProcRssKB after_leader = TEST_CHECK_NO_ERRNO_AND_VALUE(
+          ReadProcRssKB(absl::StrCat(task_dir, "/status")));
+      TEST_CHECK(after_leader.hwm >= peak.hwm);
+      TEST_CHECK_NO_ERRNO(
+          SetContents(absl::StrCat(task_dir, "/clear_refs"), "5\n"));
+      TEST_CHECK_NO_ERRNO(SpikeAndReleaseRSS(kClearRefsSmallKB));
+      _exit(0);
+    });
+    syscall(SYS_exit, 0);
+  }
+  ASSERT_THAT(pid, SyscallSucceeds());
+  pw.reset();
+  Cleanup reap([pid] {
+    EXPECT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
+    EXPECT_THAT(RetryEINTR(waitpid)(pid, nullptr, 0),
+                SyscallSucceedsWithValue(pid));
+  });
+  ProcRssKB peak = {};
+  ASSERT_THAT(ReadFd(pr.get(), &peak, sizeof(peak)),
+              SyscallSucceedsWithValue(sizeof(peak)));
+  int wstatus = 0;
+  struct rusage ru = {};
+  ASSERT_THAT(RetryEINTR(wait4)(pid, &wstatus, 0, &ru),
+              SyscallSucceedsWithValue(pid));
+  reap.Release();
+  ASSERT_TRUE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) << wstatus;
+  ASSERT_GE(ru.ru_maxrss, 0);
+  const uint64_t maxrss = static_cast<uint64_t>(ru.ru_maxrss);
+  EXPECT_GT(maxrss, peak.rss + kClearRefsSmallKB / 2);
+  EXPECT_LT(maxrss + kClearRefsSmallKB, peak.hwm);
+}
+
+TEST(ProcPidClearRefsTest, ModeAndPermissions) {
+  {
+    AutoCapability cap1(CAP_DAC_OVERRIDE, false);
+    AutoCapability cap2(CAP_DAC_READ_SEARCH, false);
+    EXPECT_THAT(Open("/proc/self/clear_refs", O_RDONLY), PosixErrorIs(EACCES));
+    EXPECT_THAT(Open("/proc/self/clear_refs", O_RDWR), PosixErrorIs(EACCES));
+  }
+  EXPECT_THAT(Open("/proc/self/clear_refs", O_WRONLY | O_DIRECT),
+              PosixErrorIs(EINVAL));
+
+  // Keep fd open across stat so save/restore cannot evict the inode in between.
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/clear_refs", O_WRONLY));
+  struct stat st = {};
+  struct stat fst = {};
+  ASSERT_THAT(stat("/proc/self/clear_refs", &st), SyscallSucceeds());
+  ASSERT_THAT(fstat(fd.get(), &fst), SyscallSucceeds());
+  EXPECT_TRUE(S_ISREG(st.st_mode));
+  EXPECT_EQ(st.st_mode & 07777, static_cast<mode_t>(0200));
+  EXPECT_EQ(st.st_size, 0);
+  EXPECT_EQ(fst.st_mode, st.st_mode);
+  EXPECT_EQ(fst.st_ino, st.st_ino);
+
+  EXPECT_THAT(chmod("/proc/self/clear_refs", 0600),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(fchmod(fd.get(), 0600), SyscallFailsWithErrno(EPERM));
+}
+
+TEST(ProcPidClearRefsTest, ReadFailsWithDacOverride) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_DAC_OVERRIDE)));
+  const FileDescriptor rfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/clear_refs", O_RDONLY));
+  char buf[8];
+  EXPECT_THAT(read(rfd.get(), buf, sizeof(buf)), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(pread(rfd.get(), buf, sizeof(buf), 0),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(ProcPidClearRefsTest, OwnerFollowsDumpable) {
+  constexpr uid_t kNobody = 65534;
+  const uid_t root_uid = ASSERT_NO_ERRNO_AND_VALUE(
+      RootIDOrOverflow("/proc/self/uid_map", "/proc/sys/kernel/overflowuid"));
+  const gid_t root_gid = ASSERT_NO_ERRNO_AND_VALUE(
+      RootIDOrOverflow("/proc/self/gid_map", "/proc/sys/kernel/overflowgid"));
+  const bool drop_creds = geteuid() == root_uid;
+  if (drop_creds) {
+    SKIP_IF(root_uid == kNobody || root_gid == kNobody);
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)));
+    SKIP_IF(
+        !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", kNobody)));
+    SKIP_IF(
+        !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/gid_map", kNobody)));
+  }
+
+  const DisableSave ds;
+  AutoCapability cap(CAP_DAC_OVERRIDE, false);
+  const auto rest = [=] {
+    struct stat st = {};
+    if (drop_creds) {
+      // Instantiate the inode before dropping credentials.
+      TEST_PCHECK(stat("/proc/self/clear_refs", &st) == 0);
+      TEST_PCHECK(syscall(SYS_setresgid, kNobody, kNobody, kNobody) == 0);
+      TEST_PCHECK(syscall(SYS_setresuid, kNobody, kNobody, kNobody) == 0);
+    }
+    TEST_PCHECK(prctl(PR_SET_DUMPABLE, SUID_DUMP_USER) == 0);
+    const FileDescriptor cfd(open("/proc/self/clear_refs", O_WRONLY));
+    TEST_PCHECK(cfd.get() >= 0);
+    TEST_PCHECK(stat("/proc/self/clear_refs", &st) == 0);
+    TEST_CHECK(st.st_uid == geteuid() && st.st_gid == getegid());
+    TEST_PCHECK(fstat(cfd.get(), &st) == 0);
+    TEST_CHECK(st.st_uid == geteuid() && st.st_gid == getegid());
+
+    TEST_PCHECK(prctl(PR_SET_DUMPABLE, SUID_DUMP_DISABLE) == 0);
+    // Call stat before fstat. On Linux, fstat reports the new owner after stat.
+    TEST_PCHECK(stat("/proc/self/clear_refs", &st) == 0);
+    TEST_CHECK(st.st_uid == root_uid && st.st_gid == root_gid);
+    TEST_PCHECK(fstat(cfd.get(), &st) == 0);
+    TEST_CHECK(st.st_uid == root_uid && st.st_gid == root_gid);
+    TEST_CHECK_ERRNO(open("/proc/self/clear_refs", O_WRONLY), EACCES);
+    TEST_PCHECK(write(cfd.get(), "5\n", 2) == 2);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(ProcPidClearRefsTest, Parsing) {
+  const DisableSave ds;
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/clear_refs", O_WRONLY));
+
+  constexpr absl::string_view kValid[] = {
+      " \t\v5\f\r\n",
+      "\xa0"
+      "5\xa0",
+      "05\n",
+      "+5\n",
+      {"5\0abc", 5},
+  };
+  for (absl::string_view in : kValid) {
+    SCOPED_TRACE(in);
+    EXPECT_THAT(write(fd.get(), in.data(), in.size()),
+                SyscallSucceedsWithValue(static_cast<ssize_t>(in.size())));
+  }
+  EXPECT_THAT(write(fd.get(), "0000000000059", 13),
+              SyscallSucceedsWithValue(12));
+
+  constexpr absl::string_view kInvalid[] = {
+      "",
+      {"\0"
+       "5",
+       2},
+      "\xc2\xa0"
+      "5",
+      "0\n",
+      "6\n",
+      "-1\n",
+      "0x5\n",
+      "2147483647\n",
+      "-2147483648\n",
+      "4294967296x",
+      "0000000000005",
+  };
+  for (absl::string_view bad : kInvalid) {
+    SCOPED_TRACE(bad);
+    EXPECT_THAT(write(fd.get(), bad.data(), bad.size()),
+                SyscallFailsWithErrno(EINVAL));
+  }
+  for (absl::string_view ovf :
+       {"2147483648\n", "-2147483649\n", "999999999999x"}) {
+    SCOPED_TRACE(ovf);
+    EXPECT_THAT(write(fd.get(), ovf.data(), ovf.size()),
+                SyscallFailsWithErrno(ERANGE));
+  }
+
+  ASSERT_NO_ERRNO(SpikeAndReleaseRSS(kClearRefsSmallKB));
+  const uint64_t hwm_before =
+      ASSERT_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmHWM"));
+  const Mapping guard = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  char* const page = static_cast<char*>(guard.ptr());
+  ASSERT_THAT(mprotect(page + kPageSize, kPageSize, PROT_NONE),
+              SyscallSucceeds());
+  memcpy(page + kPageSize - 2, "5\n", 2);
+  EXPECT_THAT(write(fd.get(), page + kPageSize - 2, 12),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_GE(ASSERT_NO_ERRNO_AND_VALUE(ProcSelfStatusKB("VmHWM")), hwm_before);
+  memcpy(page + kPageSize - 12, "5           ", 12);
+  EXPECT_THAT(write(fd.get(), page + kPageSize - 12, 20),
+              SyscallSucceedsWithValue(12));
+}
+
+TEST(ProcPidClearRefsTest, FileOps) {
+  const DisableSave ds;
+  const auto check_rlimit = [] {
+    const FileDescriptor cfd(open("/proc/self/clear_refs", O_WRONLY));
+    TEST_PCHECK(cfd.get() >= 0);
+    struct rlimit old_rl = {};
+    TEST_PCHECK(getrlimit(RLIMIT_FSIZE, &old_rl) == 0);
+    const struct rlimit zero_rl = {0, old_rl.rlim_max};
+    TEST_PCHECK(setrlimit(RLIMIT_FSIZE, &zero_rl) == 0);
+    const ssize_t n = write(cfd.get(), "5\n", 2);
+    const int saved_errno = errno;
+    // Restore before TEST_PCHECK so a failure can still write to a log file.
+    TEST_PCHECK(setrlimit(RLIMIT_FSIZE, &old_rl) == 0);
+    errno = saved_errno;
+    TEST_PCHECK(n == 2);
+  };
+  EXPECT_THAT(InForkedProcess(check_rlimit), IsPosixErrorOkAndHolds(0));
+
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/self/clear_refs", O_WRONLY));
+  for (int whence : {SEEK_SET, SEEK_CUR, SEEK_END, SEEK_DATA, SEEK_HOLE}) {
+    SCOPED_TRACE(whence);
+    EXPECT_THAT(lseek(fd.get(), 10, whence), SyscallSucceedsWithValue(0));
+  }
+  EXPECT_THAT(pwrite(fd.get(), "5\n", 2, 10), SyscallSucceedsWithValue(2));
+
+  int p[2];
+  ASSERT_THAT(pipe(p), SyscallSucceeds());
+  const FileDescriptor pr(p[0]);
+  const FileDescriptor pw(p[1]);
+  ASSERT_THAT(write(pw.get(), "5\n", 2), SyscallSucceedsWithValue(2));
+  EXPECT_THAT(splice(pr.get(), nullptr, fd.get(), nullptr, 2, 0),
+              SyscallFailsWithErrno(EINVAL));
+
+  char five[] = "5\n";
+  struct iovec iov = {five, 2};
+  for (int flag : {RWF_DSYNC, RWF_SYNC, RWF_NOWAIT, RWF_APPEND, 0x1000}) {
+    SCOPED_TRACE(flag);
+    EXPECT_THAT(pwritev2(fd.get(), &iov, 1, 0, flag),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+  }
+  EXPECT_THAT(pwritev2(fd.get(), &iov, 1, 0, RWF_HIPRI),
+              SyscallSucceedsWithValue(2));
+}
+
+TEST(ProcPidClearRefsTest, ZombieAndExitedChild) {
+  FileDescriptor fd;
+  ASSERT_NO_ERRNO(WithSubprocess(
+      [&](int pid) -> PosixError {
+        ASSIGN_OR_RETURN_ERRNO(
+            fd, Open(absl::StrCat("/proc/", pid, "/clear_refs"), O_WRONLY));
+        return NoError();
+      },
+      [&](int) -> PosixError {
+        EXPECT_THAT(write(fd.get(), "5\n", 2), SyscallSucceedsWithValue(2));
+        return NoError();
+      },
+      [&](int) -> PosixError {
+        EXPECT_THAT(write(fd.get(), "1\n", 2), SyscallFailsWithErrno(ESRCH));
+        EXPECT_THAT(write(fd.get(), "5\n", 2), SyscallFailsWithErrno(ESRCH));
+        EXPECT_THAT(write(fd.get(), "99\n", 3), SyscallFailsWithErrno(EINVAL));
+        EXPECT_THAT(write(fd.get(), "2147483648\n", 11),
+                    SyscallFailsWithErrno(ERANGE));
+        return NoError();
+      }));
+}
+
 TEST(ProcSysKernelHostname, Exists) {
   EXPECT_THAT(open("/proc/sys/kernel/hostname", O_RDONLY), SyscallSucceeds());
 }
@@ -4544,6 +5032,8 @@ TEST(ProcPid, AccessDeny) {
     std::string path = absl::StrCat("/proc/", child_pid);
     const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
     EXPECT_THAT(openat(fd.get(), "auxv", O_RDONLY),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(openat(fd.get(), "clear_refs", O_WRONLY),
                 SyscallFailsWithErrno(EACCES));
     EXPECT_THAT(openat(fd.get(), "environ", O_RDONLY),
                 SyscallFailsWithErrno(EACCES));

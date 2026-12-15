@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -1079,10 +1080,9 @@ func (s *statusFD) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	// A task without an mm, such as an exited thread group leader, has no Vm*
 	// lines.
 	if mm := getMM(s.task); mm != nil {
-		// Read ResidentSetSize before MaxResidentSetSize so VmHWM >= VmRSS.
-		rss := mm.ResidentSetSize()
+		rss, maxRSS := mm.ResidentSetSizeAndMax()
 		fmt.Fprintf(buf, "VmSize:\t%d kB\n", mm.VirtualMemorySize()>>10)
-		fmt.Fprintf(buf, "VmHWM:\t%d kB\n", mm.MaxResidentSetSize()>>10)
+		fmt.Fprintf(buf, "VmHWM:\t%d kB\n", maxRSS>>10)
 		fmt.Fprintf(buf, "VmRSS:\t%d kB\n", rss>>10)
 		fmt.Fprintf(buf, "VmData:\t%d kB\n", mm.VirtualDataSize()>>10)
 		// The sentry never swaps application memory out.
@@ -1838,3 +1838,156 @@ func (c *coredumpFilterData) Write(ctx context.Context, _ *vfs.FileDescription, 
 
 	return src.NumBytes(), nil
 }
+
+// Values accepted by /proc/[pid]/clear_refs. Modes 1-4 clear reference or
+// soft-dirty bits, which gVisor does not track, so they are no-ops.
+const (
+	clearRefsMin    = 1
+	clearRefsMaxRSS = 5
+)
+
+// maxClearRefsLen is the maximum number of bytes consumed per write to
+// /proc/[pid]/clear_refs. Because it is under 19, decimal inputs cannot
+// overflow int64 during parsing.
+const maxClearRefsLen = 12
+
+func isClearRefsSpace(b byte) bool {
+	return b == ' ' || (b >= '\t' && b <= '\r') || b == 0xa0
+}
+
+// clearRefsInode implements kernfs.Inode for /proc/[pid]/clear_refs and
+// /proc/[pid]/task/[tid]/clear_refs.
+//
+// +stateify savable
+type clearRefsInode struct {
+	kernfs.InodeAttrs
+	kernfs.InodeNoStatFS
+	kernfs.InodeNoopRefCount
+	kernfs.InodeNotAnonymous
+	kernfs.InodeNotDirectory
+	kernfs.InodeNotSymlink
+	kernfs.InodeWatches
+	kernfs.InodeFSOwned
+
+	task  *kernel.Task
+	locks vfs.FileLocks
+}
+
+func (fs *filesystem) newClearRefsInode(ctx context.Context, task *kernel.Task, ino uint64, perm linux.FileMode) kernfs.Inode {
+	// Note: credentials are overridden by taskOwnedInode.
+	inode := &clearRefsInode{task: task}
+	inode.InodeAttrs.Init(ctx, taskOwnerCreds(task), linux.UNNAMED_MAJOR, fs.devMinor, ino, linux.ModeRegular|perm)
+	return &taskOwnedInode{Inode: inode, owner: task}
+}
+
+// Open implements kernfs.Inode.Open.
+func (c *clearRefsInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	if opts.Flags&linux.O_DIRECT != 0 {
+		return nil, linuxerr.EINVAL
+	}
+	fd := &clearRefsFD{inode: d.Inode(), task: c.task}
+	fd.LockFD.Init(&c.locks)
+	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{
+		DenySpliceIn: true,
+	}); err != nil {
+		return nil, err
+	}
+	return &fd.vfsfd, nil
+}
+
+// SetStat implements kernfs.Inode.SetStat.
+func (*clearRefsInode) SetStat(context.Context, *vfs.Filesystem, *auth.Credentials, vfs.SetStatOptions) error {
+	return linuxerr.EPERM
+}
+
+var _ vfs.FileDescriptionImpl = (*clearRefsFD)(nil)
+
+// clearRefsFD implements vfs.FileDescriptionImpl for /proc/[pid]/clear_refs.
+//
+// +stateify savable
+type clearRefsFD struct {
+	vfsfd vfs.FileDescription
+	vfs.FileDescriptionDefaultImpl
+	vfs.LockFD
+
+	inode kernfs.Inode
+	task  *kernel.Task
+}
+
+// Seek implements vfs.FileDescriptionImpl.Seek.
+func (*clearRefsFD) Seek(context.Context, int64, int32) (int64, error) {
+	return 0, nil
+}
+
+// PWrite implements vfs.FileDescriptionImpl.PWrite.
+//
+// +checklocksexclude:fd.task.mu
+func (fd *clearRefsFD) PWrite(ctx context.Context, src usermem.IOSequence, _ int64, opts vfs.WriteOptions) (int64, error) {
+	if opts.Flags&^linux.RWF_HIPRI != 0 {
+		return 0, linuxerr.EOPNOTSUPP
+	}
+	if src.NumBytes() == 0 {
+		return 0, linuxerr.EINVAL
+	}
+
+	var buf [maxClearRefsLen]byte
+	n, err := src.CopyIn(ctx, buf[:])
+	if err != nil {
+		return 0, err
+	}
+	data := buf[:n]
+	if i := bytes.IndexByte(data, 0); i >= 0 {
+		data = data[:i]
+	}
+	for len(data) > 0 && isClearRefsSpace(data[0]) {
+		data = data[1:]
+	}
+	for len(data) > 0 && isClearRefsSpace(data[len(data)-1]) {
+		data = data[:len(data)-1]
+	}
+	// Parse as int64 so inputs like "4294967296x" report EINVAL instead of
+	// stopping early with ErrRange on a 32-bit overflow.
+	v, err := strconv.ParseInt(string(data), 10, 64)
+	if err != nil {
+		return 0, linuxerr.EINVAL
+	}
+	if v < math.MinInt32 || v > math.MaxInt32 {
+		return 0, linuxerr.ERANGE
+	}
+	if v < clearRefsMin || v > clearRefsMaxRSS {
+		return 0, linuxerr.EINVAL
+	}
+
+	if fd.task.ExitState() == kernel.TaskExitDead {
+		return 0, linuxerr.ESRCH
+	}
+	if v == clearRefsMaxRSS {
+		if m := getMM(fd.task); m != nil {
+			m.ResetMaxResidentSetSize()
+		}
+	}
+	return int64(n), nil
+}
+
+// Write implements vfs.FileDescriptionImpl.Write.
+//
+// +checklocksexclude:fd.task.mu
+func (fd *clearRefsFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	return fd.PWrite(ctx, src, 0, opts)
+}
+
+// Stat implements vfs.FileDescriptionImpl.Stat.
+//
+// +checklocksexclude:fd.task.mu
+func (fd *clearRefsFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
+	fs := fd.vfsfd.VirtualDentry().Mount().Filesystem()
+	return fd.inode.Stat(ctx, fs, opts)
+}
+
+// SetStat implements vfs.FileDescriptionImpl.SetStat.
+func (*clearRefsFD) SetStat(context.Context, vfs.SetStatOptions) error {
+	return linuxerr.EPERM
+}
+
+// Release implements vfs.FileDescriptionImpl.Release.
+func (*clearRefsFD) Release(context.Context) {}

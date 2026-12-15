@@ -153,10 +153,12 @@ type MemoryManager struct {
 	// +checklocks:activeMu
 	curRSS uint64
 
-	// maxRSS is the maximum resident set size in bytes of a MemoryManager.
-	// It is tracked as the application adds and removes mappings to pmas.
+	// maxRSS is the maximum resident set size in bytes of a MemoryManager since
+	// creation or the last ResetMaxResidentSetSize call. It is tracked as the
+	// application adds and removes mappings to pmas.
 	//
-	// maxRSS should be modified only via addRSSLocked, not directly.
+	// maxRSS should be modified only via addRSSLocked and
+	// ResetMaxResidentSetSize, not directly.
 	//
 	// +checklocks:activeMu
 	maxRSS uint64

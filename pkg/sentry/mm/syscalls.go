@@ -1634,6 +1634,27 @@ func (mm *MemoryManager) MaxResidentSetSize() uint64 {
 	return mm.maxRSS
 }
 
+// ResidentSetSizeAndMax returns mm's current and maximum RSS in bytes from a
+// single snapshot, so maxRSS >= cur even across concurrent calls to
+// ResetMaxResidentSetSize.
+//
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) ResidentSetSizeAndMax() (cur, maxRSS uint64) {
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	return mm.curRSS, mm.maxRSS
+}
+
+// ResetMaxResidentSetSize resets the value advertised as mm's max RSS to its
+// current RSS.
+//
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) ResetMaxResidentSetSize() {
+	mm.activeMu.Lock()
+	mm.maxRSS = mm.curRSS
+	mm.activeMu.Unlock()
+}
+
 // VirtualDataSize returns the size of private data segments in mm.
 //
 // +checklocksexclude:mm.mappingMu
