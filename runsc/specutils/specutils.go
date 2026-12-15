@@ -1362,3 +1362,35 @@ func Features() *features.Features {
 
 	return globalFeatures
 }
+
+// MountAttrsFromFlags converts MS_* mount flags to mount_setattr attributes.
+func MountAttrsFromFlags(flags uint32) (attrSet uint64, attrClr uint64) {
+	if flags&unix.MS_RDONLY != 0 {
+		attrSet |= unix.MOUNT_ATTR_RDONLY
+	}
+	if flags&unix.MS_NOSUID != 0 {
+		attrSet |= unix.MOUNT_ATTR_NOSUID
+	}
+	if flags&unix.MS_NODEV != 0 {
+		attrSet |= unix.MOUNT_ATTR_NODEV
+	}
+	if flags&unix.MS_NOEXEC != 0 {
+		attrSet |= unix.MOUNT_ATTR_NOEXEC
+	}
+	if flags&unix.MS_NODIRATIME != 0 {
+		attrSet |= unix.MOUNT_ATTR_NODIRATIME
+	}
+
+	if flags&unix.MS_NOATIME != 0 {
+		attrSet |= unix.MOUNT_ATTR_NOATIME
+		attrClr |= unix.MOUNT_ATTR__ATIME
+	} else if flags&unix.MS_RELATIME != 0 {
+		attrSet |= unix.MOUNT_ATTR_RELATIME
+		attrClr |= unix.MOUNT_ATTR__ATIME
+	} else if flags&unix.MS_STRICTATIME != 0 {
+		attrSet |= unix.MOUNT_ATTR_STRICTATIME
+		attrClr |= unix.MOUNT_ATTR__ATIME
+	}
+
+	return attrSet, attrClr
+}

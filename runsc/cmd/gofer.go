@@ -97,12 +97,14 @@ type goferSyncFDs struct {
 // filesystem gofer.  This command should not be called directly.
 type Gofer struct {
 	util.InternalSubCommand
-	bundleDir  string
-	ioFDs      sandboxsetup.IntFlags
-	devIoFD    int
-	applyCaps  bool
-	setUpRoot  bool
-	mountConfs specutils.GoferMountConfFlags
+	bundleDir           string
+	ioFDs               sandboxsetup.IntFlags
+	protectedMountRoot  string
+	protectedMountFlags sandboxsetup.IntFlags
+	devIoFD             int
+	applyCaps           bool
+	setUpRoot           bool
+	mountConfs          specutils.GoferMountConfFlags
 
 	// uid and gid are the user and group IDs to switch to after setting up the
 	// user namespace.
@@ -140,6 +142,8 @@ func (g *Gofer) SetFlags(f *flag.FlagSet) {
 
 	// Open FDs that are donated to the gofer.
 	f.Var(&g.ioFDs, "io-fds", "list of FDs to connect gofer servers. Follows the same order as --gofer-mount-confs. FDs are only donated if the mount is backed by lisafs.")
+	f.StringVar(&g.protectedMountRoot, "protected-mount-root", "", "staging root for protected ID-mapped mounts")
+	f.Var(&g.protectedMountFlags, "protected-mount-flags", "mount flags for each protected ID-mapped mount")
 	f.Var(&g.mountConfs, "gofer-mount-confs", "information about how the gofer mounts have been configured. They must follow this order: root first, then mounts as defined in the spec.")
 	f.IntVar(&g.devIoFD, "dev-io-fd", -1, "optional FD to connect /dev gofer server")
 	f.IntVar(&g.specFD, "spec-fd", -1, "required fd with the container spec")
@@ -191,14 +195,44 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 
 	// Only pass the FD if the gofer will actually need it.
 	var goferToHostRPC *urpc.Client
-	var mountOpener sandboxsetup.MountOpener
+	if !g.setUpRoot {
+		// The staging paths are no longer available after root setup and re-exec.
+		g.protectedMountFlags = nil
+	}
+	openers := mountOpeners{protected: make([]*os.File, 0, len(g.protectedMountFlags))}
+	for i, flags := range g.protectedMountFlags {
+		if g.protectedMountRoot == "" {
+			util.Fatalf("protected mount flags require a staging root")
+		}
+		path := filepath.Join(g.protectedMountRoot, fmt.Sprintf("%d", i))
+		openTreeFlags := uint(unix.OPEN_TREE_CLONE | unix.OPEN_TREE_CLOEXEC)
+		if flags&unix.MS_REC != 0 {
+			openTreeFlags |= unix.AT_RECURSIVE
+		}
+		fd, err := unix.OpenTree(unix.AT_FDCWD, path, openTreeFlags)
+		if err != nil {
+			util.Fatalf("opening protected mount %q: %v", path, err)
+		}
+		openers.protected = append(openers.protected, os.NewFile(uintptr(fd), path))
+	}
+	defer func() {
+		for _, mount := range openers.protected {
+			if mount != nil {
+				mount.Close()
+			}
+		}
+	}()
 	if g.goferToHostRPCFD >= 0 {
 		goferToHostRPCSock, err := unet.NewSocket(g.goferToHostRPCFD)
 		if err != nil {
 			util.Fatalf("creating rpc socket: %v", err)
 		}
 		goferToHostRPC = urpc.NewClient(goferToHostRPCSock)
-		mountOpener = makeRPCMountOpener(goferToHostRPC)
+		openers.rpc = goferToHostRPC
+	}
+	var mountOpener sandboxsetup.MountOpener
+	if openers.rpc != nil || len(openers.protected) != 0 {
+		mountOpener = openers.open
 	}
 
 	var umounter *os.File
@@ -211,6 +245,9 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		}
 		if err := sandboxsetup.SetupRootFS(spec, conf, g.mountConfs, g.devIoFD, mountOpener, g.syncFDs.syncChroot, containerID, g.bundleDir); err != nil {
 			util.Fatalf("Error setting up root FS: %v", err)
+		}
+		if openers.protectedIdx != len(openers.protected) {
+			util.Fatalf("used %d of %d protected mounts", openers.protectedIdx, len(openers.protected))
 		}
 	}
 	// No longer needed past rootfs setup.
@@ -636,20 +673,31 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 	return subcommands.ExitSuccess
 }
 
-// makeRPCMountOpener returns a MountOpener that opens mount sources via the
-// gofer-to-host RPC channel.
-func makeRPCMountOpener(goferToHostRPC *urpc.Client) sandboxsetup.MountOpener {
-	return func(m *specs.Mount, flags uint32) (*os.File, error) {
-		req := container.OpenMountArgs{
-			Mount: m,
-			Flags: flags,
+type mountOpeners struct {
+	rpc          *urpc.Client
+	protected    []*os.File
+	protectedIdx int
+}
+
+func (o *mountOpeners) open(m *specs.Mount, flags uint32) (*os.File, error) {
+	if specutils.IsIDMappedMount(*m) {
+		if o.protectedIdx >= len(o.protected) {
+			return nil, fmt.Errorf("no protected mount for %q", m.Source)
 		}
-		var res container.OpenMountResult
-		if err := goferToHostRPC.Call("goferToHostRPC.OpenMount", &req, &res); err != nil {
-			return nil, fmt.Errorf("opening %s: %w", m.Source, err)
-		}
-		return res.Files[0], nil
+		mount := o.protected[o.protectedIdx]
+		o.protected[o.protectedIdx] = nil
+		o.protectedIdx++
+		return mount, nil
 	}
+	if o.rpc == nil {
+		return nil, fmt.Errorf("cannot open mount source %q outside the gofer namespace", m.Source)
+	}
+	req := container.OpenMountArgs{Mount: m, Flags: flags}
+	var res container.OpenMountResult
+	if err := o.rpc.Call("goferToHostRPC.OpenMount", &req, &res); err != nil {
+		return nil, fmt.Errorf("opening %s: %w", m.Source, err)
+	}
+	return res.Files[0], nil
 }
 
 // setFlags sets sync FD flags on the given FlagSet.
