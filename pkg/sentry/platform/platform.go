@@ -217,6 +217,9 @@ type MemoryManager interface {
 	AddressSpace() AddressSpace
 	// FindVMAByName finds a vma with the specified name.
 	FindVMAByName(ar hostarch.AddrRange, hint string) (hostarch.Addr, uint64, error)
+	// IsLayoutRandomized returns true if the address space layout of the
+	// MemoryManager is randomized.
+	IsLayoutRandomized() bool
 }
 
 // Context represents the execution context for a single thread.

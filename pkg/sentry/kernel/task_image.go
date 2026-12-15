@@ -54,6 +54,10 @@ type TaskImage struct {
 	// NotDumpable is true if the task must be made non-dumpable, see
 	// fs/exec.c:would_dump().
 	NotDumpable bool
+
+	// execPersonality is the personality(2) that execve gives to the task.
+	// The loader chose the address space layout of the image based on it.
+	execPersonality uint32
 }
 
 // release releases all resources held by the TaskImage. release is called by
@@ -179,11 +183,12 @@ func (k *Kernel) LoadTaskImage(ctx context.Context, args loader.LoadArgs) (*Task
 		panic("Failed to increment users count on new MM")
 	}
 	return &TaskImage{
-		Name:          info.Name,
-		Arch:          info.Arch,
-		MemoryManager: m,
-		fu:            k.futexes.Fork(),
-		st:            st,
-		NotDumpable:   info.NotDumpable,
+		Name:            info.Name,
+		Arch:            info.Arch,
+		MemoryManager:   m,
+		fu:              k.futexes.Fork(),
+		st:              st,
+		NotDumpable:     info.NotDumpable,
+		execPersonality: info.Personality,
 	}, creds, secureExec, nil
 }

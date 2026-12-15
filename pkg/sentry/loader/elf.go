@@ -575,10 +575,12 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 //
 // It does not load the ELF interpreter, or return any auxv entries.
 //
+// If randomize is false, the address space layout is not randomized.
+//
 // Preconditions:
 //   - f is an ELF file.
 //   - f is the first ELF loaded into m.
-func loadInitialELF(ctx context.Context, m *mm.MemoryManager, fs cpuid.FeatureSet, fd *vfs.FileDescription) (loadedELF, *arch.Context64, error) {
+func loadInitialELF(ctx context.Context, m *mm.MemoryManager, fs cpuid.FeatureSet, fd *vfs.FileDescription, randomize bool) (loadedELF, *arch.Context64, error) {
 	info, err := parseHeader(ctx, fd)
 	if err != nil {
 		ctx.Infof("Failed to parse initial ELF: %v", err)
@@ -595,7 +597,7 @@ func loadInitialELF(ctx context.Context, m *mm.MemoryManager, fs cpuid.FeatureSe
 	// mapping anything.
 	ac := arch.New(info.arch)
 
-	l, err := m.SetMmapLayout(ac, limits.FromContext(ctx))
+	l, err := m.SetMmapLayout(ac, limits.FromContext(ctx), randomize)
 	if err != nil {
 		ctx.Warningf("Failed to set mmap layout: %v", err)
 		return loadedELF{}, nil, err
@@ -646,7 +648,8 @@ func loadInterpreterELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDe
 //
 // Preconditions: args.File is an ELF file.
 func loadELF(ctx context.Context, args LoadArgs, wds *wouldDumpState) (loadedELF, *arch.Context64, error) {
-	bin, ac, err := loadInitialELF(ctx, args.MemoryManager, args.Features, args.File)
+	randomize := args.Personality&linux.ADDR_NO_RANDOMIZE == 0
+	bin, ac, err := loadInitialELF(ctx, args.MemoryManager, args.Features, args.File, randomize)
 	if err != nil {
 		ctx.Infof("Error loading binary: %v", err)
 		return loadedELF{}, nil, err
