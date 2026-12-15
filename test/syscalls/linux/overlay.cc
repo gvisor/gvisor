@@ -1869,10 +1869,10 @@ TEST(OverlayTest, RenameHardLinkToSameFile) {
 
   // Keep gofer-backed layers when available. As in SgidBitIsCopiedUp, use
   // tmpfs on native Linux and when the test directory is itself on overlayfs.
+  const bool native = GvisorPlatform() == Platform::kNative;
   auto base = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   Cleanup tmpfs_mount;
-  if (GvisorPlatform() == Platform::kNative ||
-      ASSERT_NO_ERRNO_AND_VALUE(IsOverlayfs(base.path()))) {
+  if (native || ASSERT_NO_ERRNO_AND_VALUE(IsOverlayfs(base.path()))) {
     tmpfs_mount = ASSERT_NO_ERRNO_AND_VALUE(
         Mount(kTmpfs, base.path(), kTmpfs, 0, "", MNT_DETACH));
   }
@@ -1881,7 +1881,13 @@ TEST(OverlayTest, RenameHardLinkToSameFile) {
   SKIP_IF(!SupportsOverlayUpperXattrs(upper.path()));
   auto work = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base.path()));
   auto merged = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base.path()));
-  ASSERT_NO_ERRNO(CreateWithContents(JoinPath(lower.path(), "file"), "data"));
+  // On Linux, a hard link to a file copied up from the lower layer is the
+  // same overlay inode only if overlayfs can decode file handles, which needs
+  // CAP_DAC_READ_SEARCH in the initial user namespace. Without it the renames
+  // below fail with ESTALE, so the native file starts in the upper layer.
+  if (!native) {
+    ASSERT_NO_ERRNO(CreateWithContents(JoinPath(lower.path(), "file"), "data"));
+  }
   const std::string opts =
       absl::StrCat("lowerdir=", lower.path(), ",upperdir=", upper.path(),
                    ",workdir=", work.path(), OverlayXattrOpt(upper.path()));
@@ -1890,6 +1896,9 @@ TEST(OverlayTest, RenameHardLinkToSameFile) {
 
   const std::string file = JoinPath(merged.path(), "file");
   const std::string backup = JoinPath(merged.path(), "backup");
+  if (native) {
+    ASSERT_NO_ERRNO(CreateWithContents(file, "data"));
+  }
   ASSERT_THAT(link(file.c_str(), backup.c_str()), SyscallSucceeds());
   const auto before = ASSERT_NO_ERRNO_AND_VALUE(Stat(file));
   ASSERT_THAT(rename(backup.c_str(), file.c_str()), SyscallSucceeds());

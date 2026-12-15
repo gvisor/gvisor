@@ -1308,11 +1308,11 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if replaced != nil && renamed.sameFile(replaced) {
 		return nil
 	}
+	if err := oldParent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+		return err
+	}
 	if opts.Flags&linux.RENAME_WHITEOUT != 0 {
 		return linuxerr.EINVAL
-	}
-	if err := oldParent.checkPermissions(creds, vfs.MayWrite); err != nil {
-		return err
 	}
 	if err := oldParent.mayDelete(creds, renamed); err != nil {
 		return err
@@ -1324,7 +1324,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 				return err
 			}
 		}
-		if err := newParent.checkPermissions(creds, vfs.MayWrite); err != nil {
+		if err := newParent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
 			return err
 		}
 	}
