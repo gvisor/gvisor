@@ -837,6 +837,104 @@ func TestDispatchPacketFormat(t *testing.T) {
 	}
 }
 
+// chanNetworkDispatcher reports the payload size of every delivered packet on
+// ch. Unlike fakeNetworkDispatcher, it is safe to use from processor
+// goroutines.
+type chanNetworkDispatcher struct {
+	ch chan int
+}
+
+func (d *chanNetworkDispatcher) DeliverNetworkPacket(_ tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	d.ch <- pkt.Data().Size()
+}
+
+func (*chanNetworkDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {}
+
+// reattachTestPacket is an IPv4 packet with TCP ports, so that it can be
+// delivered by an endpoint without an Ethernet header.
+var reattachTestPacket = []byte{
+	0x45, 0, 0, 24, // Version/IHL, DSCP/ECN, total length.
+	0, 0, 0, 0, // ID, flags and fragment offset.
+	64, byte(header.TCPProtocolNumber), 0, 0, // TTL, protocol, checksum.
+	192, 168, 0, 1, // Src addr.
+	192, 168, 0, 2, // Dst addr.
+	0, 80, 0, 81, // TCP source and destination ports.
+}
+
+// TestReattachAfterDetach checks that an endpoint can be reattached after
+// detaching.
+func TestReattachAfterDetach(t *testing.T) {
+	for _, mode := range []PacketDispatchMode{Readv, RecvMMsg} {
+		for _, processors := range []int{1, 4} {
+			t.Run(fmt.Sprintf("mode=%d/processors=%d", mode, processors), func(t *testing.T) {
+				fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
+				if err != nil {
+					t.Fatalf("Socketpair = %v", err)
+				}
+				defer unix.Close(fds[0])
+				defer unix.Close(fds[1])
+				ep, err := New(&Options{
+					FDs:                  []int{fds[0]},
+					MTU:                  1500,
+					PacketDispatchMode:   mode,
+					ProcessorsPerChannel: processors,
+				})
+				if err != nil {
+					t.Fatalf("New(mode=%d) = %v", mode, err)
+				}
+				defer ep.Close()
+				// Detach before Close if the test fails while attached.
+				defer ep.Attach(nil)
+				for i := 0; i < 3; i++ {
+					d := &chanNetworkDispatcher{ch: make(chan int, 1)}
+					ep.Attach(d)
+					if _, err := unix.Write(fds[1], reattachTestPacket); err != nil {
+						t.Fatalf("attachment %d: Write = %v", i, err)
+					}
+					select {
+					case got := <-d.ch:
+						if want := len(reattachTestPacket); got != want {
+							t.Errorf("attachment %d: delivered packet size = %d, want %d", i, got, want)
+						}
+					case <-time.After(10 * time.Second):
+						t.Fatalf("attachment %d: no packet delivered", i)
+					}
+					ep.Attach(nil)
+				}
+			})
+		}
+	}
+}
+
+// TestDetachWhileReadable checks that Attach(nil) returns while the FD is still
+// readable.
+func TestDetachWhileReadable(t *testing.T) {
+	// Reading /dev/zero never blocks.
+	fd, err := unix.Open("/dev/zero", unix.O_RDONLY, 0)
+	if err != nil {
+		t.Fatalf("Open(/dev/zero) = %v", err)
+	}
+	ep, err := New(&Options{FDs: []int{fd}, MTU: 1500, PacketDispatchMode: Readv})
+	if err != nil {
+		unix.Close(fd)
+		t.Fatalf("New = %v", err)
+	}
+	ep.Attach(&fakeNetworkDispatcher{})
+	detached := make(chan struct{})
+	go func() {
+		ep.Attach(nil)
+		close(detached)
+	}()
+	select {
+	case <-detached:
+	case <-time.After(10 * time.Second):
+		// Leak ep and fd, since Attach(nil) may still be using them.
+		t.Fatalf("Attach(nil) did not return")
+	}
+	ep.Close()
+	unix.Close(fd)
+}
+
 func countEventFDs(t *testing.T) int {
 	t.Helper()
 	entries, err := os.ReadDir("/proc/self/fd")

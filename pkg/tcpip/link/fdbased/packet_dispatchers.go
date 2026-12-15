@@ -162,6 +162,8 @@ func (b *iovecBuffer) release() {
 			b.views[i] = nil
 		}
 	}
+	// Don't keep the released views' chunks reachable.
+	clear(b.iovecs)
 }
 
 // readVDispatcher uses readv() system call to read inbound packets and
@@ -196,8 +198,12 @@ func newReadVDispatcher(fd int, e *endpoint, opts *Options) (linkDispatcher, err
 	skipsVnetHdr := d.e.gsoKind == stack.HostGSOSupported
 	d.buf = newIovecBuffer(BufConfig, skipsVnetHdr)
 	d.mgr = newProcessorManager(opts, e)
-	d.mgr.start()
 	return d, nil
+}
+
+func (d *readVDispatcher) prepare() {
+	d.StopFD.Reset()
+	d.mgr.start()
 }
 
 func (d *readVDispatcher) release() {
@@ -295,9 +301,13 @@ func newRecvMMsgDispatcher(fd int, e *endpoint, opts *Options) (linkDispatcher, 
 		d.bufs[i] = newIovecBuffer(BufConfig, skipsVnetHdr)
 	}
 	d.mgr = newProcessorManager(opts, e)
-	d.mgr.start()
 
 	return d, nil
+}
+
+func (d *recvMMsgDispatcher) prepare() {
+	d.StopFD.Reset()
+	d.mgr.start()
 }
 
 func (d *recvMMsgDispatcher) release() {
