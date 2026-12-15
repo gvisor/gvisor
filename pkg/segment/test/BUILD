@@ -20,6 +20,7 @@ go_template_instance(
 go_template_instance(
     name = "int_set",
     out = "int_set.go",
+    consts = {"trackCount": "1"},
     package = "segment",
     template = "//pkg/segment:generic_set",
     types = {

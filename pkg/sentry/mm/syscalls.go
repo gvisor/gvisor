@@ -128,6 +128,11 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 	if opts.MLockMode < mm.defMLockMode {
 		opts.MLockMode = mm.defMLockMode
 	}
+	// Linux do_mmap checks for a count strictly above the limit.
+	if mm.availableVMAsLocked() < 0 {
+		mm.mappingMu.Unlock()
+		return 0, linuxerr.ENOMEM
+	}
 	vseg, ar, droppedIDs, err := mm.createVMALocked(ctx, opts, nil /* droppedIDs */)
 	defer func() {
 		for _, id := range droppedIDs {
@@ -300,6 +305,7 @@ func (mm *MemoryManager) MapStack(ctx context.Context) (hostarch.AddrRange, erro
 	}
 	stackStart := stackEnd - szaddr
 	mm.mappingMu.Lock()
+	// The initial exec stack is inserted directly, not through do_mmap.
 	_, ar, droppedIDs, err := mm.createVMALocked(ctx, memmap.MMapOpts{
 		Length:    sz,
 		Addr:      stackStart,
@@ -344,6 +350,10 @@ func (mm *MemoryManager) MUnmap(ctx context.Context, addr hostarch.Addr, length 
 	if mm.isSealedLocked(ar) {
 		mm.mappingMu.Unlock()
 		return linuxerr.EPERM
+	}
+	if !mm.canUnmapLocked(ar) {
+		mm.mappingMu.Unlock()
+		return linuxerr.ENOMEM
 	}
 	_, droppedIDs := mm.unmapLocked(ctx, ar, nil /* droppedIDs */)
 	mm.mappingMu.Unlock()
@@ -398,14 +408,22 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	oldSizeAddr, _ := hostarch.Addr(oldSize).RoundUp()
 	oldSize = uint64(oldSizeAddr)
 	newSizeAddr, ok := hostarch.Addr(newSize).RoundUp()
-	if !ok || newSizeAddr == 0 {
+	if !ok || newSizeAddr == 0 || newSizeAddr > mm.layout.MaxAddr {
 		return 0, linuxerr.EINVAL
 	}
 	newSize = uint64(newSizeAddr)
 
-	oldEnd, ok := oldAddr.AddLength(oldSize)
-	if !ok {
-		return 0, linuxerr.EINVAL
+	oldEnd := oldAddr + oldSizeAddr
+
+	var newAR hostarch.AddrRange
+	if opts.Move == MRemapMustMove {
+		if !opts.NewAddr.IsPageAligned() {
+			return 0, linuxerr.EINVAL
+		}
+		newAR, ok = opts.NewAddr.ToRange(newSize)
+		if !ok || newAR.End > mm.layout.MaxAddr || (oldEnd > newAR.Start && newAR.End > oldAddr) {
+			return 0, linuxerr.EINVAL
+		}
 	}
 
 	var droppedIDs []memmap.MappingIdentity
@@ -419,16 +437,56 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	mm.mappingMu.Lock()
 	defer mm.mappingMu.Unlock()
 
-	// All cases require that a vma exists at oldAddr.
+	// Linux mm/mremap.c:do_mremap() reserves two slots for unmapping the
+	// destination and source tail, and two for moving the mapping. This
+	// check precedes even source lookup and in-place operations.
+	if mm.availableVMAsLocked() < 4 {
+		return 0, linuxerr.ENOMEM
+	}
+
 	vseg := mm.vmas.FindSegment(oldAddr)
 	if !vseg.Ok() {
 		return 0, linuxerr.EFAULT
 	}
 
-	// Sealed vmas may not be resized, moved, or copied. oldSize can be 0, so
-	// check the vmas starting at oldAddr.
-	if vseg.ValuePtr().sealed || mm.isSealedLocked(hostarch.AddrRange{Start: oldAddr, End: oldEnd}) {
+	source := remapSource{oldAddr, oldSizeAddr}
+	sourceFits := source.fits(mm.layout.MaxAddr)
+	if vseg.ValuePtr().sealed || (sourceFits && oldEnd > vseg.End() && mm.isSealedLocked(hostarch.AddrRange{vseg.End(), oldEnd})) {
 		return 0, linuxerr.EPERM
+	}
+
+	if opts.Move == MRemapMustMove && oldSize == newSize {
+		oldAR := hostarch.AddrRange{oldAddr, oldAddr + min(oldSizeAddr, mm.layout.MaxAddr-oldAddr)}
+		for {
+			if vseg.ValuePtr().sealed {
+				return 0, linuxerr.EPERM
+			}
+			src := vseg.Range().Intersect(oldAR)
+			dstStart := newAR.Start + (src.Start - oldAddr)
+			dst := hostarch.AddrRange{dstStart, dstStart + src.Length()}
+			var err error
+			droppedIDs, err = mm.remapToLocked(ctx, remapSource{src.Start, src.Length()}, dst, droppedIDs)
+			if err != nil {
+				return 0, err
+			}
+			if src.End == oldAR.End {
+				break
+			}
+			vseg = mm.vmas.LowerBoundSegment(src.End)
+			if !vseg.Ok() || vseg.Start() >= oldAR.End {
+				break
+			}
+		}
+		return newAR.Start, nil
+	}
+
+	if oldSize == 0 && vseg.ValuePtr().private {
+		return 0, linuxerr.EINVAL
+	}
+
+	needsSingleVMA := opts.Move == MRemapMustMove || newSize > oldSize
+	if needsSingleVMA && min(oldSize, newSize) > uint64(vseg.End()-oldAddr) {
+		return 0, linuxerr.EFAULT
 	}
 
 	if vma := vseg.ValuePtr(); newSize > oldSize && vma.mappable != nil {
@@ -465,30 +523,36 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		}
 	}
 
+	if newSize > oldSize && mm.usageAS+(newSize-oldSize) > limits.FromContext(ctx).Get(limits.AS).Cur {
+		return 0, linuxerr.ENOMEM
+	}
+
 	if opts.Move != MRemapMustMove {
 		// Handle no-ops and in-place shrinking. These cases don't care if
 		// [oldAddr, oldEnd) maps to a single vma, or is even mapped at all
 		// (aside from oldAddr).
 		if newSize <= oldSize {
 			if newSize < oldSize {
+				if !sourceFits {
+					return 0, linuxerr.EINVAL
+				}
 				// If oldAddr+oldSize didn't overflow, oldAddr+newSize can't
 				// either.
 				newEnd := oldAddr + hostarch.Addr(newSize)
+				if !mm.canUnmapLocked(hostarch.AddrRange{newEnd, oldEnd}) {
+					return 0, linuxerr.ENOMEM
+				}
 				_, droppedIDs = mm.unmapLocked(ctx, hostarch.AddrRange{newEnd, oldEnd}, droppedIDs)
 			}
 			return oldAddr, nil
 		}
 
-		// Handle in-place growing.
-
-		// Check that oldEnd maps to the same vma as oldAddr.
-		if vseg.End() < oldEnd {
-			return 0, linuxerr.EFAULT
-		}
 		// "Grow" the existing vma by creating a new mergeable one.
 		vma := vseg.ValuePtr()
 		dontfork := vma.dontfork
 		dontdump := vma.dontdump
+		numaPolicy := vma.numaPolicy
+		numaNodemask := vma.numaNodemask
 		var newOffset uint64
 		if vma.mappable != nil {
 			newOffset = vseg.mappableRange().End
@@ -515,12 +579,14 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			NameMut:         vma.nameMut,
 		}, droppedIDs)
 		if err == nil {
-			if dontfork || dontdump {
+			if dontfork || dontdump || numaPolicy != linux.MPOL_DEFAULT || numaNodemask != 0 {
 				// Insert may have merged this range into the next vma.
 				vseg = mm.vmas.Isolate(vseg, ar)
 				grown := vseg.ValuePtr()
 				grown.dontfork = dontfork
 				grown.dontdump = dontdump
+				grown.numaPolicy = numaPolicy
+				grown.numaNodemask = numaNodemask
 				vseg = mm.vmas.Unisolate(vseg)
 			}
 			if mlockMode == memmap.MLockEager {
@@ -535,10 +601,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		}
 	}
 
-	// Find a location for the new mapping.
-	var newAR hostarch.AddrRange
-	switch opts.Move {
-	case MRemapMayMove:
+	if opts.Move == MRemapMayMove {
 		vma := vseg.ValuePtr()
 		newAddr, err := mm.findAvailableLocked(newSize, findAvailableOpts{
 			Mappable:  vma.mappable,
@@ -550,70 +613,67 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			return 0, err
 		}
 		newAR, _ = newAddr.ToRange(newSize)
-
-	case MRemapMustMove:
-		newAddr := opts.NewAddr
-		if newAddr.RoundDown() != newAddr {
-			return 0, linuxerr.EINVAL
-		}
-		var ok bool
-		newAR, ok = newAddr.ToRange(newSize)
-		if !ok {
-			return 0, linuxerr.EINVAL
-		}
-		if (hostarch.AddrRange{oldAddr, oldEnd}).Overlaps(newAR) {
-			return 0, linuxerr.EINVAL
-		}
-
-		// Check that the new region is valid.
-		vma := vseg.ValuePtr()
-		_, err := mm.findAvailableLocked(newSize, findAvailableOpts{
-			Mappable:  vma.mappable,
-			Offset:    vma.off + uint64(oldAddr-vseg.Start()),
-			Addr:      newAddr,
-			Fixed:     true,
-			Unmap:     true,
-			GrowsDown: vma.growsDown,
-			Stack:     vma.isStack,
-		})
-		if err != nil {
-			return 0, err
-		}
-		// Sealed areas cannot be moved to.
-		if mm.isSealedLocked(newAR) {
-			return 0, linuxerr.EPERM
-		}
-
-		// Unmap any mappings at the destination.
-		_, droppedIDs = mm.unmapLocked(ctx, newAR, droppedIDs)
-
-		// If the sizes specify shrinking, unmap everything between the new and
-		// old sizes at the source. Unmapping before the following checks is
-		// correct: compare Linux's mm/mremap.c:mremap_to() => do_munmap(),
-		// vma_to_resize().
-		if newSize < oldSize {
-			oldNewEnd := oldAddr + hostarch.Addr(newSize)
-			_, droppedIDs = mm.unmapLocked(ctx, hostarch.AddrRange{oldNewEnd, oldEnd}, droppedIDs)
-			oldEnd = oldNewEnd
-		}
-
-		// unmapLocked may have invalidated vseg; look it up again.
-		vseg = mm.vmas.FindSegment(oldAddr)
+		return mm.moveVMALocked(ctx, vseg, hostarch.AddrRange{oldAddr, oldEnd}, newAR)
 	}
 
-	oldAR := hostarch.AddrRange{oldAddr, oldEnd}
+	var err error
+	droppedIDs, err = mm.remapToLocked(ctx, source, newAR, droppedIDs)
+	if err != nil {
+		return 0, err
+	}
+	return newAR.Start, nil
+}
 
-	// Check that a vma still exists at oldAddr and that oldEnd maps to it. An
-	// empty source range (oldSize == 0) doesn't overlap newAR, so unmapping
-	// the destination may have removed the source vma; Linux's
-	// mm/mremap.c:mremap_to() returns EFAULT when vma_lookup() then fails.
-	if !vseg.Ok() || vseg.End() < oldEnd {
-		return 0, linuxerr.EFAULT
+type remapSource struct {
+	addr hostarch.Addr
+	size hostarch.Addr
+}
+
+func (src remapSource) fits(maxAddr hostarch.Addr) bool {
+	return src.size <= maxAddr-src.addr
+}
+
+// +checklocks:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) remapToLocked(ctx context.Context, src remapSource, newAR hostarch.AddrRange, droppedIDs []memmap.MappingIdentity) ([]memmap.MappingIdentity, error) {
+	if !mm.applicationAddrRange().IsSupersetOf(newAR) {
+		return droppedIDs, linuxerr.ENOMEM
+	}
+	if mm.isSealedLocked(newAR) {
+		return droppedIDs, linuxerr.EPERM
+	}
+	if !mm.canUnmapLocked(newAR) {
+		return droppedIDs, linuxerr.ENOMEM
+	}
+	_, droppedIDs = mm.unmapLocked(ctx, newAR, droppedIDs)
+
+	if src.size > newAR.Length() {
+		if !src.fits(mm.layout.MaxAddr) {
+			return droppedIDs, linuxerr.EINVAL
+		}
+		tail := hostarch.AddrRange{src.addr + newAR.Length(), src.addr + src.size}
+		if !mm.canUnmapLocked(tail) {
+			return droppedIDs, linuxerr.ENOMEM
+		}
+		_, droppedIDs = mm.unmapLocked(ctx, tail, droppedIDs)
+		src.size = newAR.Length()
 	}
 
-	// Check against RLIMIT_AS.
-	newUsageAS := mm.usageAS - uint64(oldAR.Length()) + uint64(newAR.Length())
-	if limitAS := limits.FromContext(ctx).Get(limits.AS).Cur; newUsageAS > limitAS {
+	vseg := mm.vmas.FindSegment(src.addr)
+	if !vseg.Ok() {
+		return droppedIDs, linuxerr.EFAULT
+	}
+	oldAR := hostarch.AddrRange{src.addr, src.addr + src.size}
+	_, err := mm.moveVMALocked(ctx, vseg, oldAR, newAR)
+	return droppedIDs, err
+}
+
+// +checklocks:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) moveVMALocked(ctx context.Context, vseg vmaIterator, oldAR, newAR hostarch.AddrRange) (hostarch.Addr, error) {
+	// Like prep_move_vma(), recheck the move's headroom after the early
+	// unmaps. The shared limit can change while mappingMu is held.
+	if mm.availableVMAsLocked() < 2 {
 		return 0, linuxerr.ENOMEM
 	}
 
@@ -624,7 +684,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		}
 	}
 
-	if oldSize == 0 {
+	if oldAR.Length() == 0 {
 		// Handle copying.
 		//
 		// We can't use createVMALocked because it calls Mappable.AddMapping,
@@ -749,20 +809,32 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 	mm.activeMu.Lock()
 	defer mm.activeMu.Unlock()
 	defer func() {
-		mm.vmas.MergeInsideRange(ar)
-		mm.vmas.MergeOutsideRange(ar)
 		mm.pmas.MergeInsideRange(ar)
 		mm.pmas.MergeOutsideRange(ar)
 	}()
 	pseg := mm.pmas.LowerBoundSegment(ar.Start)
 	var didUnmapAS bool
-	for {
+	for ; vseg.Ok(); vseg, _ = vseg.NextNonEmpty() {
 		// Check for permission validity before splitting vmas, for consistency
 		// with Linux.
 		if !vseg.ValuePtr().maxPerms.SupersetOf(effectivePerms) {
 			return linuxerr.EACCES
 		}
-		vseg = mm.vmas.Isolate(vseg, ar)
+		if vseg.ValuePtr().realPerms == realPerms {
+			if ar.End <= vseg.End() {
+				return nil
+			}
+			continue
+		}
+		if !ar.IsSupersetOf(vseg.Range()) {
+			changed := vseg.ValuePtr().copy()
+			changed.realPerms = realPerms
+			var err error
+			vseg, err = mm.isolateVMALocked(vseg, ar, &changed)
+			if err != nil {
+				return err
+			}
+		}
 
 		// Update vma permissions.
 		vma := vseg.ValuePtr()
@@ -796,15 +868,13 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 			pseg = pseg.NextSegment()
 		}
 
-		// Continue to the next vma.
+		// A neighbor that already has the requested permissions needs no update.
+		vseg = mm.vmas.Unisolate(vseg)
 		if ar.End <= vseg.End() {
 			return nil
 		}
-		vseg, _ = vseg.NextNonEmpty()
-		if !vseg.Ok() {
-			return linuxerr.ENOMEM
-		}
 	}
+	return linuxerr.ENOMEM
 }
 
 // BrkSetup sets mm's brk address to addr and its brk size to 0.
@@ -872,6 +942,12 @@ func (mm *MemoryManager) Brk(ctx context.Context, addr hostarch.Addr) (hostarch.
 
 	switch {
 	case oldbrkpg < newbrkpg:
+		// Linux do_brk_flags checks the count even when it extends the heap.
+		if mm.availableVMAsLocked() < 0 {
+			addr = mm.brk.End
+			mm.mappingMu.Unlock()
+			return addr, linuxerr.ENOMEM
+		}
 		vseg, ar, droppedIDs, err = mm.createVMALocked(ctx, memmap.MMapOpts{
 			Length: uint64(newbrkpg - oldbrkpg),
 			Addr:   oldbrkpg,
@@ -900,7 +976,13 @@ func (mm *MemoryManager) Brk(ctx context.Context, addr hostarch.Addr) (hostarch.
 		}
 
 	case newbrkpg < oldbrkpg:
-		_, droppedIDs = mm.unmapLocked(ctx, hostarch.AddrRange{newbrkpg, oldbrkpg}, droppedIDs)
+		ar = hostarch.AddrRange{newbrkpg, oldbrkpg}
+		if !mm.canUnmapLocked(ar) {
+			addr = mm.brk.End
+			mm.mappingMu.Unlock()
+			return addr, linuxerr.ENOMEM
+		}
+		_, droppedIDs = mm.unmapLocked(ctx, ar, droppedIDs)
 		fallthrough
 
 	default:
@@ -949,33 +1031,32 @@ func (mm *MemoryManager) MLock(ctx context.Context, addr hostarch.Addr, length u
 		return nil
 	}
 
-	// Apply the new mlock mode to vmas.
-	var unmapped bool
 	vseg := mm.vmas.FindSegment(ar.Start)
 	for {
 		if !vseg.Ok() {
-			unmapped = true
-			break
+			mm.mappingMu.Unlock()
+			return linuxerr.ENOMEM
 		}
-		vseg = mm.vmas.Isolate(vseg, ar)
-		vma := vseg.ValuePtr()
-		prevMode := vma.mlockMode
-		vma.mlockMode = mode
+		prevMode := vseg.ValuePtr().mlockMode
+		length := uint64(vseg.Range().Intersect(ar).Length())
+		var err error
+		vseg, err = mm.modifyVMALocked(vseg, ar, func(v *vma) error {
+			v.mlockMode = mode
+			return nil
+		})
+		if err != nil {
+			mm.mappingMu.Unlock()
+			return err
+		}
 		if mode != memmap.MLockNone && prevMode == memmap.MLockNone {
-			mm.lockedAS += uint64(vseg.Range().Length())
+			mm.lockedAS += length
 		} else if mode == memmap.MLockNone && prevMode != memmap.MLockNone {
-			mm.lockedAS -= uint64(vseg.Range().Length())
+			mm.lockedAS -= length
 		}
 		if ar.End <= vseg.End() {
 			break
 		}
 		vseg, _ = vseg.NextNonEmpty()
-	}
-	mm.vmas.MergeInsideRange(ar)
-	mm.vmas.MergeOutsideRange(ar)
-	if unmapped {
-		mm.mappingMu.Unlock()
-		return linuxerr.ENOMEM
 	}
 
 	if mode == memmap.MLockEager {
@@ -1067,12 +1148,16 @@ func (mm *MemoryManager) MLockAll(ctx context.Context, opts MLockAllOpts) error 
 		for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
 			vma := vseg.ValuePtr()
 			prevMode := vma.mlockMode
+			if prevMode == opts.Mode {
+				continue
+			}
 			vma.mlockMode = opts.Mode
 			if opts.Mode != memmap.MLockNone && prevMode == memmap.MLockNone {
 				mm.lockedAS += uint64(vseg.Range().Length())
 			} else if opts.Mode == memmap.MLockNone && prevMode != memmap.MLockNone {
 				mm.lockedAS -= uint64(vseg.Range().Length())
 			}
+			vseg = mm.vmas.Unisolate(vseg)
 		}
 	}
 
@@ -1142,10 +1227,6 @@ func (mm *MemoryManager) SetNumaPolicy(addr hostarch.Addr, length uint64, policy
 
 	mm.mappingMu.Lock()
 	defer mm.mappingMu.Unlock()
-	defer func() {
-		mm.vmas.MergeInsideRange(ar)
-		mm.vmas.MergeOutsideRange(ar)
-	}()
 	vseg := mm.vmas.LowerBoundSegment(ar.Start)
 	lastEnd := ar.Start
 	for {
@@ -1154,10 +1235,15 @@ func (mm *MemoryManager) SetNumaPolicy(addr hostarch.Addr, length uint64, policy
 			// range specified [sic] by addr and len." - mbind(2)
 			return linuxerr.EFAULT
 		}
-		vseg = mm.vmas.Isolate(vseg, ar)
-		vma := vseg.ValuePtr()
-		vma.numaPolicy = policy
-		vma.numaNodemask = nodemask
+		var err error
+		vseg, err = mm.modifyVMALocked(vseg, ar, func(v *vma) error {
+			v.numaPolicy = policy
+			v.numaNodemask = nodemask
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 		lastEnd = vseg.End()
 		if ar.End <= lastEnd {
 			return nil
@@ -1352,12 +1438,8 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 // - If any vma in the range is sealed, madviseMutateVMAs returns EPERM without
 // calling f.
 //
-// f runs synchronously under mappingMu. It must preserve the iterator's
-// validity and must not reacquire mappingMu. checklocks cannot carry the
-// held lock state or iterator ownership through the function value.
-//
 // +checklocksexclude:mm.mappingMu
-func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f func(vseg vmaIterator) error) error {
+func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f func(*vma) error) error {
 	ar, err := madviseAddrRange(addr, length)
 	if err != nil {
 		return err
@@ -1372,21 +1454,20 @@ func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f 
 	if mm.isSealedLocked(ar) {
 		return linuxerr.EPERM
 	}
-	vseg := mm.vmas.LowerBoundSegmentSplitBefore(ar.Start)
+	vseg := mm.vmas.LowerBoundSegment(ar.Start)
 	if !vseg.Ok() {
 		return linuxerr.ENOMEM
 	}
 	hadvgap := ar.Start < vseg.Start()
 	for vseg.Start() < ar.End {
-		vseg = mm.vmas.SplitAfter(vseg, ar.End)
-		err := f(vseg)
-		vseg = mm.vmas.MergePrev(vseg)
+		vseg, err = mm.modifyVMALocked(vseg, ar, f)
 		if err != nil {
-			mm.vmas.MergeNext(vseg)
+			if linuxerr.Equals(linuxerr.ENOMEM, err) {
+				return linuxerr.EAGAIN
+			}
 			return err
 		}
 		if ar.End <= vseg.End() {
-			mm.vmas.MergeNext(vseg)
 			break
 		}
 		vgap := vseg.NextGap()
@@ -1412,8 +1493,8 @@ func (mm *MemoryManager) madviseMutateVMAs(addr hostarch.Addr, length uint64, f 
 // +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) SetDontFork(addr hostarch.Addr, length uint64, dontfork bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
-	return mm.madviseMutateVMAs(addr, length, func(vseg vmaIterator) error {
-		vseg.ValuePtr().dontfork = dontfork
+	return mm.madviseMutateVMAs(addr, length, func(v *vma) error {
+		v.dontfork = dontfork
 		return nil
 	})
 }
@@ -1426,8 +1507,8 @@ func (mm *MemoryManager) SetDontFork(addr hostarch.Addr, length uint64, dontfork
 // +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) SetDontDump(addr hostarch.Addr, length uint64, dontdump bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
-	return mm.madviseMutateVMAs(addr, length, func(vseg vmaIterator) error {
-		vseg.ValuePtr().dontdump = dontdump
+	return mm.madviseMutateVMAs(addr, length, func(v *vma) error {
+		v.dontdump = dontdump
 		return nil
 	})
 }
@@ -1447,8 +1528,7 @@ func (mm *MemoryManager) SetVMAAnonName(addr hostarch.Addr, length uint64, name 
 		}
 	}
 
-	return mm.madviseMutateVMAs(addr, length, func(vseg vmaIterator) error {
-		vma := vseg.ValuePtr()
+	return mm.madviseMutateVMAs(addr, length, func(vma *vma) error {
 		if vma.nameMut == memmap.NameMutDisallowed {
 			return linuxerr.EBADF
 		}

@@ -48,6 +48,7 @@ go_template_instance(
     out = "vma_set.go",
     consts = {
         "minDegree": "8",
+        "trackCount": "1",
         "trackGaps": "1",
     },
     imports = {
@@ -185,6 +186,7 @@ go_test(
     srcs = ["mm_test.go"],
     embed = [":mm"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/errors",
         "//pkg/errors/linuxerr",

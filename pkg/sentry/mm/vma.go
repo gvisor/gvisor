@@ -28,6 +28,74 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
 
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) availableVMAsLocked() int {
+	return int(mm.policy.MaxMapCount.Load()) - mm.vmas.countSegments()
+}
+
+// isolateVMALocked isolates a range whose attributes will change to changed.
+// As in Linux mm/vma.c:vma_modify(), a merge with a neighbor needs no
+// additional slot. Otherwise check each split separately: if the second
+// split fails, the first remains visible.
+//
+// +checklocks:mm.mappingMu
+func (mm *MemoryManager) isolateVMALocked(seg vmaIterator, ar hostarch.AddrRange, changed *vma) (vmaIterator, error) {
+	if ar.Start > seg.Start() {
+		if mm.availableVMAsLocked() <= 0 {
+			next, _ := seg.NextNonEmpty()
+			if ar.End < seg.End() || !next.Ok() || !changed.canMerge(seg.Range(), next.ValuePtr()) {
+				return seg, linuxerr.ENOMEM
+			}
+		}
+		_, seg = mm.vmas.Split(seg, ar.Start)
+	}
+	if ar.End < seg.End() {
+		if mm.availableVMAsLocked() <= 0 {
+			prev, _ := seg.PrevNonEmpty()
+			if !prev.Ok() || !prev.ValuePtr().canMerge(prev.Range(), changed) {
+				return seg, linuxerr.ENOMEM
+			}
+		}
+		seg, _ = mm.vmas.Split(seg, ar.End)
+	}
+	return seg, nil
+}
+
+// +checklocks:mm.mappingMu
+func (mm *MemoryManager) modifyVMALocked(seg vmaIterator, ar hostarch.AddrRange, change func(*vma) error) (vmaIterator, error) {
+	v := seg.ValuePtr()
+	original := v.copy()
+	if err := change(v); err != nil {
+		seg.SetValue(original)
+		return seg, err
+	}
+	if original.sameAttributes(v) {
+		return seg, nil
+	}
+	if !ar.IsSupersetOf(seg.Range()) {
+		changed := v.copy()
+		seg.SetValue(original)
+		var err error
+		seg, err = mm.isolateVMALocked(seg, ar, &changed)
+		if err != nil {
+			return seg, err
+		}
+		changed.off = seg.ValuePtr().off
+		seg.SetValue(changed)
+	}
+	// A merge can only skip neighbors that already have the desired attributes.
+	return mm.vmas.Unisolate(seg), nil
+}
+
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) canUnmapLocked(ar hostarch.AddrRange) bool {
+	if mm.availableVMAsLocked() > 0 {
+		return true
+	}
+	vseg := mm.vmas.FindSegment(ar.Start)
+	return !vseg.Ok() || ar.Start == vseg.Start() || ar.End >= vseg.End()
+}
+
 // Caller provides the droppedIDs slice to collect dropped mapping
 // identities. The caller must drop the references on these identities outside a
 // mm.mappingMu critical section. droppedIDs has append-like semantics, multiple
@@ -98,6 +166,9 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 	if opts.Unmap {
 		if mm.isSealedLocked(ar) {
 			return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.EPERM
+		}
+		if !mm.canUnmapLocked(ar) {
+			return vmaIterator{}, hostarch.AddrRange{}, droppedIDs, linuxerr.ENOMEM
 		}
 		vgap, droppedIDs = mm.unmapLocked(ctx, ar, droppedIDs)
 	} else {
@@ -540,9 +611,12 @@ func (vmaSetFunctions) ClearValue(vma *vma) {
 	atomic.StoreUintptr(&vma.lastFault, 0)
 }
 
-func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.AddrRange, vma2 vma) (vma, bool) {
+func (vma1 *vma) canMerge(ar1 hostarch.AddrRange, vma2 *vma) bool {
+	return (vma1.mappable == nil || vma1.off+uint64(ar1.Length()) == vma2.off) && vma1.sameAttributes(vma2)
+}
+
+func (vma1 *vma) sameAttributes(vma2 *vma) bool {
 	if vma1.mappable != vma2.mappable ||
-		(vma1.mappable != nil && vma1.off+uint64(ar1.Length()) != vma2.off) ||
 		vma1.realPerms != vma2.realPerms ||
 		vma1.maxPerms != vma2.maxPerms ||
 		vma1.private != vma2.private ||
@@ -558,6 +632,13 @@ func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.Addr
 		vma1.id != vma2.id ||
 		vma1.name != vma2.name ||
 		vma1.nameMut != vma2.nameMut {
+		return false
+	}
+	return true
+}
+
+func (vmaSetFunctions) Merge(ar1 hostarch.AddrRange, vma1 vma, ar2 hostarch.AddrRange, vma2 vma) (vma, bool) {
+	if !vma1.canMerge(ar1, &vma2) {
 		return vma{}, false
 	}
 
