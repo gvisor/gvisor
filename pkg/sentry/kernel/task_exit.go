@@ -316,9 +316,11 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	// Handle the robust futex list.
 	t.exitRobustList()
 
-	// Update max RSS before releasing the task's MM.
+	// Update max RSS before releasing the task's MM. See updateRSSLocked for
+	// why mmMaxRSS is read before locking the TaskSet mutex.
+	mmMaxRSS := t.MemoryManager().MaxResidentSetSize()
 	t.tg.pidns.owner.mu.Lock()
-	t.updateRSSLocked()
+	t.updateRSSLocked(mmMaxRSS)
 	t.tg.pidns.owner.mu.Unlock()
 
 	// Release the task image resources. Accessing these fields must be
@@ -1319,11 +1321,26 @@ func (t *Task) waitCollectZombieLocked(target *Task, opts *WaitOptions, asPtrace
 	}
 }
 
-// updateRSSLocked updates t.tg.maxRSS.
+// updateRSSLocked updates t.tg.maxRSS given mmMaxRSS, the value returned by
+// t.MemoryManager().MaxResidentSetSize().
+//
+// Callers must obtain mmMaxRSS before locking the TaskSet mutex.
+// MemoryManager.MaxResidentSetSize() locks MemoryManager.activeMu, which may be
+// held for a long time (e.g. across AddressSpace.Unmap()). Tasks are preempted
+// by Kernel.runCPUClockTicker(), which must lock the TaskSet mutex for reading,
+// so waiting for activeMu with the TaskSet mutex locked for writing stalls
+// preemption for as long as activeMu is held. Before #18222, on the KVM
+// platform this could deadlock: Unmap() waited for a vCPU that was only freed
+// by preempting an application task. #18222 reserves a vCPU for page-table
+// operations (except when the host KVM vCPU limit is below two), so on hosts
+// with reserved vCPUs Unmap() no longer deadlocks in that way, but keeping the
+// MM read out of the TaskSet critical section still avoids stalling preemption
+// behind a slow activeMu holder (and still prevents the deadlock when the host
+// KVM vCPU limit is below two).
 //
 // Preconditions: The TaskSet mutex must be locked for writing.
-func (t *Task) updateRSSLocked() {
-	if mmMaxRSS := t.MemoryManager().MaxResidentSetSize(); t.tg.maxRSS < mmMaxRSS {
+func (t *Task) updateRSSLocked(mmMaxRSS uint64) {
+	if t.tg.maxRSS < mmMaxRSS {
 		t.tg.maxRSS = mmMaxRSS
 	}
 }
