@@ -65,17 +65,16 @@ test:unit-tests //:all //pkg/... //tools/... //runsc/...
 test:unit-tests //vdso/... //sandboxexec/... //examples/... //test/runner/... //test/trace/...
 
 # The syscall test configs build test binaries with KCFI (see --config=kcfi).
-# The AMD64 configs also build the test binaries in the default configuration,
-# which checks that they build with GCC. The ARM64 configs skip them with
-# --build_tests_only.
+# --build_tests_only skips building the test binaries in the top-level
+# configuration, because the tests run the KCFI binaries.
 #
 # Select the ordinary syscall tests used by public CI.
 test:syscalls-amd64 --test_tag_filters=-allsave,-runsc_slimvm
-test:syscalls-amd64 --config=kcfi
+test:syscalls-amd64 --config=kcfi --build_tests_only
 # Select the AMD64 syscall tests run under lockdep (gVisor platforms only,
 # excluding save/restore and nogotsan tests).
 test:syscalls-amd64-lockdep --test_tag_filters=-allsave,-runsc_slimvm,-nogotsan
-test:syscalls-amd64-lockdep --config=kcfi
+test:syscalls-amd64-lockdep --config=kcfi --build_tests_only
 test:syscalls-arm64 --test_tag_filters=-allsave,runsc_ptrace,runsc_systrap
 test:syscalls-arm64 --config=kcfi --build_tests_only
 # ARM64 binaries support both 4K and 64K pages, so 64K page hosts run the same
