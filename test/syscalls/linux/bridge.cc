@@ -44,6 +44,8 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -102,16 +104,35 @@ void EndNest(LinkRequest* req, struct rtattr* nest) {
                   reinterpret_cast<char*>(nest);
 }
 
-// Creates a link of the given kind. If peer is not null, the link is a veth
-// pair and peer names the other end.
+// Optional attributes of one link in a NewLink request.
+struct LinkOpts {
+  // If not negative, the request has IFLA_NET_NS_FD with this file descriptor.
+  int nsfd = -1;
+  // If not empty, the request has IFLA_ADDRESS with these bytes.
+  std::string addr;
+};
+
+// Creates a link of the given kind. If name is null, the kernel names the link.
+// If peer is not null, the link is a veth pair and peer names the other end. If
+// peer is empty, the kernel names the other end.
+// opts and peer_opts give more attributes of the link and of the peer.
 PosixError NewLink(const FileDescriptor& fd, uint32_t seq, const char* kind,
-                   const char* name, const char* peer) {
+                   const char* name, const char* peer,
+                   const LinkOpts& opts = {}, const LinkOpts& peer_opts = {}) {
   LinkRequest req = {};
   req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifm));
   req.hdr.nlmsg_type = RTM_NEWLINK;
   req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
   req.hdr.nlmsg_seq = seq;
-  AddAttr(&req, IFLA_IFNAME, name, strlen(name));
+  if (name != nullptr) {
+    AddAttr(&req, IFLA_IFNAME, name, strlen(name));
+  }
+  if (opts.nsfd >= 0) {
+    AddAttr(&req, IFLA_NET_NS_FD, &opts.nsfd, sizeof(opts.nsfd));
+  }
+  if (!opts.addr.empty()) {
+    AddAttr(&req, IFLA_ADDRESS, opts.addr.data(), opts.addr.size());
+  }
   struct rtattr* linkinfo = AddAttr(&req, IFLA_LINKINFO, nullptr, 0);
   AddAttr(&req, IFLA_INFO_KIND, kind, strlen(kind));
   if (peer != nullptr) {
@@ -119,7 +140,15 @@ PosixError NewLink(const FileDescriptor& fd, uint32_t seq, const char* kind,
     struct ifinfomsg peer_ifm = {};
     struct rtattr* peer_info =
         AddAttr(&req, VETH_INFO_PEER, &peer_ifm, sizeof(peer_ifm));
-    AddAttr(&req, IFLA_IFNAME, peer, strlen(peer));
+    if (peer[0] != '\0') {
+      AddAttr(&req, IFLA_IFNAME, peer, strlen(peer));
+    }
+    if (peer_opts.nsfd >= 0) {
+      AddAttr(&req, IFLA_NET_NS_FD, &peer_opts.nsfd, sizeof(peer_opts.nsfd));
+    }
+    if (!peer_opts.addr.empty()) {
+      AddAttr(&req, IFLA_ADDRESS, peer_opts.addr.data(), peer_opts.addr.size());
+    }
     EndNest(&req, peer_info);
     EndNest(&req, data);
   }
@@ -137,6 +166,27 @@ PosixError SetLinkAttr(const FileDescriptor& fd, uint32_t seq, int index,
   req.hdr.nlmsg_seq = seq;
   req.ifm.ifi_index = index;
   AddAttr(&req, type, data, len);
+  return NetlinkRequestAckOrError(fd, seq, &req, req.hdr.nlmsg_len);
+}
+
+// MoveLink sends RTM_NEWLINK to move the link with the given index to the
+// network namespace nsfd. If name is not null, the request also has
+// IFLA_IFNAME. flags and change are ifi_flags and ifi_change.
+PosixError MoveLink(const FileDescriptor& fd, uint32_t seq, int index, int nsfd,
+                    const char* name, unsigned int flags = 0,
+                    unsigned int change = 0) {
+  LinkRequest req = {};
+  req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifm));
+  req.hdr.nlmsg_type = RTM_NEWLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  req.hdr.nlmsg_seq = seq;
+  req.ifm.ifi_index = index;
+  req.ifm.ifi_flags = flags;
+  req.ifm.ifi_change = change;
+  AddAttr(&req, IFLA_NET_NS_FD, &nsfd, sizeof(nsfd));
+  if (name != nullptr) {
+    AddAttr(&req, IFLA_IFNAME, name, strlen(name));
+  }
   return NetlinkRequestAckOrError(fd, seq, &req, req.hdr.nlmsg_len);
 }
 
@@ -470,6 +520,856 @@ TEST_F(BridgeLocalDeliveryTest, PortAddressChangeIsTracked) {
   ASSERT_NO_FATAL_FAILURE(Deliver(port_b_mac_, &delivered, &forwarded));
   EXPECT_FALSE(delivered) << "old other-port address";
   EXPECT_TRUE(forwarded) << "old other-port address";
+}
+
+// LinkNetnsTest records the calling thread's original network namespace
+// in SetUp and returns to it in TearDown, so tests that create network
+// namespaces do not leak namespace state.
+class LinkNetnsTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    SKIP_IF(IsRunningWithHostinet());
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+    orig_netns_ =
+        ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  }
+
+  void TearDown() override {
+    if (orig_netns_.get() >= 0) {
+      EXPECT_THAT(setns(orig_netns_.get(), CLONE_NEWNET), SyscallSucceeds());
+    }
+  }
+
+ private:
+  // Don't do cooperative save/restore because netstack state is not restored.
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds_;
+  FileDescriptor orig_netns_;
+};
+
+// Returns true if the namespace that nl is bound in has a link named name.
+PosixErrorOr<bool> HasLinkNamed(const FileDescriptor& nl,
+                                std::string_view name) {
+  ASSIGN_OR_RETURN_ERRNO(std::vector<Link> links, DumpLinks(nl));
+  for (const Link& link : links) {
+    if (link.name == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The type and the link index of a netlink link message.
+struct LinkMessage {
+  uint16_t type;
+  int index;
+};
+
+// Returns the link messages that arrive on fd until it is quiet for 100 ms.
+PosixErrorOr<std::vector<LinkMessage>> ReadLinkMessages(
+    const FileDescriptor& fd) {
+  std::vector<LinkMessage> msgs;
+  struct pollfd pfd = {.fd = fd.get(), .events = POLLIN};
+  while (RetryEINTR(poll)(&pfd, 1, 100) > 0) {
+    RETURN_IF_ERRNO(NetlinkResponse(
+        fd,
+        [&](const struct nlmsghdr* hdr) {
+          if (hdr->nlmsg_type != RTM_NEWLINK &&
+              hdr->nlmsg_type != RTM_DELLINK) {
+            return;
+          }
+          const struct ifinfomsg* ifm =
+              reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
+          msgs.push_back({hdr->nlmsg_type, ifm->ifi_index});
+        },
+        /*expect_nlmsgerr=*/false));
+  }
+  return msgs;
+}
+
+// Returns the number of messages in msgs of the given type and, if index is
+// not zero, for the link with that index.
+int CountLinkMessages(const std::vector<LinkMessage>& msgs, uint16_t type,
+                      int index = 0) {
+  int count = 0;
+  for (const LinkMessage& msg : msgs) {
+    if (msg.type == type && (index == 0 || msg.index == index)) {
+      count++;
+    }
+  }
+  return count;
+}
+
+// Returns the index of the link with the given name, or 0 if there is no such
+// link, in the network namespace of the netlink socket nl.
+PosixErrorOr<int> LinkIndex(const FileDescriptor& nl, std::string_view name) {
+  ASSIGN_OR_RETURN_ERRNO(std::vector<Link> links, DumpLinks(nl));
+  for (const Link& link : links) {
+    if (link.name == name) {
+      return link.index;
+    }
+  }
+  return 0;
+}
+
+TEST_F(LinkNetnsTest, RenameToExistingNameFails) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(nl, kSeq + 200, "veth", "vrA", "vrB"));
+  const int a_idx = if_nametoindex("vrA");
+  ASSERT_NE(a_idx, 0);
+
+  EXPECT_THAT(
+      SetLinkAttr(nl, kSeq + 201, a_idx, IFLA_IFNAME, "vrB", strlen("vrB")),
+      PosixErrorIs(EEXIST));
+  EXPECT_EQ(if_nametoindex("vrA"), a_idx);
+}
+
+TEST_F(LinkNetnsTest, MoveToNamespaceWithSameNameFails) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 210, "veth", "vmA", "vmB"));
+  const int a_idx = if_nametoindex("vmA");
+  ASSERT_NE(a_idx, 0);
+  struct sockaddr_nl link_group = {};
+  link_group.nl_family = AF_NETLINK;
+  link_group.nl_groups = RTMGRP_LINK;
+  FileDescriptor outer_events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(inner_nl, kSeq + 211, "veth", "vmA", "vmC"));
+
+  // Move without a new name: vmA already exists in the inner namespace.
+  int nsfd = inner_netns.get();
+  EXPECT_THAT(MoveLink(outer_nl, kSeq + 212, a_idx, nsfd, nullptr),
+              PosixErrorIs(EEXIST));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "vmA")));
+
+  // Move with a new name that already exists in the inner namespace.
+  EXPECT_THAT(MoveLink(outer_nl, kSeq + 213, a_idx, nsfd, "vmC"),
+              PosixErrorIs(EEXIST));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "vmA")));
+
+  // The rejected moves do not remove vmA from the outer namespace.
+  struct pollfd pfd = {.fd = outer_events.get(), .events = POLLIN};
+  while (RetryEINTR(poll)(&pfd, 1, 100) > 0) {
+    ASSERT_NO_ERRNO(NetlinkResponse(
+        outer_events,
+        [&](const struct nlmsghdr* hdr) {
+          const struct ifinfomsg* msg =
+              reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
+          EXPECT_FALSE(hdr->nlmsg_type == RTM_DELLINK &&
+                       msg->ifi_index == a_idx)
+              << "RTM_DELLINK for vmA";
+        },
+        /*expect_nlmsgerr=*/false));
+  }
+}
+
+TEST_F(LinkNetnsTest, MoveWithNewNameWhenOldNameIsTaken) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 214, "veth", "vmA", "vmB"));
+  const int a_idx = if_nametoindex("vmA");
+  ASSERT_NE(a_idx, 0);
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(inner_nl, kSeq + 215, "veth", "vmA", "vmC"));
+
+  // The old name vmA is taken in the inner namespace, but the new name vmD
+  // is free, so the move succeeds.
+  ASSERT_NO_ERRNO(
+      MoveLink(outer_nl, kSeq + 216, a_idx, inner_netns.get(), "vmD"));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "vmD")));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "vmA")));
+}
+
+TEST_F(LinkNetnsTest, MoveAndRenameWhenBothNamesAreFree) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 244, "veth", "vnA", "vnB"));
+  const int a_idx = if_nametoindex("vnA");
+  ASSERT_NE(a_idx, 0);
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  // Both vnA and vnZ are free in the inner namespace. The link moves and gets
+  // the new name.
+  ASSERT_NO_ERRNO(
+      MoveLink(outer_nl, kSeq + 245, a_idx, inner_netns.get(), "vnZ"));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "vnZ")));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "vnA")));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "vnA")));
+  // A move without flags leaves the link down.
+  for (const Link& link : ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(inner_nl))) {
+    if (link.name == "vnZ") {
+      EXPECT_EQ(link.flags & IFF_UP, 0u);
+    }
+  }
+}
+
+TEST_F(LinkNetnsTest, MoveWithTakenNewNameMovesWithOldName) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 217, "veth", "vmA", "vmB"));
+  const int a_idx = if_nametoindex("vmA");
+  ASSERT_NE(a_idx, 0);
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(inner_nl, kSeq + 218, "veth", "vmC", "vmE"));
+  struct sockaddr_nl link_group = {};
+  link_group.nl_family = AF_NETLINK;
+  link_group.nl_groups = RTMGRP_LINK;
+  FileDescriptor inner_events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  // The old name vmA is free in the inner namespace, so the link moves with
+  // its old name. The new name vmC is taken, so the rename fails.
+  EXPECT_THAT(MoveLink(outer_nl, kSeq + 219, a_idx, inner_netns.get(), "vmC"),
+              PosixErrorIs(EEXIST));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "vmA")));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "vmA")));
+
+  // The inner namespace announces the moved link, although the rename failed.
+  const int moved_idx = if_nametoindex("vmA");
+  ASSERT_NE(moved_idx, 0);
+  bool got_newlink = false;
+  for (int i = 0; i < 8 && !got_newlink; ++i) {
+    struct pollfd pfd = {.fd = inner_events.get(), .events = POLLIN};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1))
+        << "no RTM_NEWLINK for the moved link";
+    ASSERT_NO_ERRNO(NetlinkResponse(
+        inner_events,
+        [&](const struct nlmsghdr* hdr) {
+          const struct ifinfomsg* msg =
+              reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
+          if (hdr->nlmsg_type == RTM_NEWLINK && msg->ifi_index == moved_idx) {
+            got_newlink = true;
+          }
+        },
+        /*expect_nlmsgerr=*/false));
+  }
+  EXPECT_TRUE(got_newlink);
+}
+
+TEST_F(LinkNetnsTest, MoveLoopbackFails) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  Link inner_lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+
+  EXPECT_THAT(
+      MoveLink(inner_nl, kSeq + 220, inner_lo.index, outer_netns.get(), "lo2"),
+      PosixErrorIs(EINVAL));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "lo")));
+}
+
+TEST_F(LinkNetnsTest, MoveBridgeFails) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  PosixError err = NewLink(outer_nl, kSeq + 225, "bridge", "brM", nullptr);
+  SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
+  ASSERT_NO_ERRNO(err);
+  const int br_idx = if_nametoindex("brM");
+  ASSERT_NE(br_idx, 0);
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  int nsfd = inner_netns.get();
+  EXPECT_THAT(MoveLink(outer_nl, kSeq + 226, br_idx, nsfd, nullptr),
+              PosixErrorIs(EINVAL));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "brM")));
+}
+
+// Returns the IFLA_MASTER of the link with the given index in the namespace
+// that nl is bound in, or 0 if the link has no master. Returns ENOENT if the
+// namespace has no link with that index.
+PosixErrorOr<int> LinkMaster(const FileDescriptor& nl, int index) {
+  int master = -1;
+  RETURN_IF_ERRNO(DumpLinks(nl, kSeq + 300, [&](const struct nlmsghdr* hdr) {
+    if (hdr->nlmsg_type != RTM_NEWLINK) {
+      return;
+    }
+    const struct ifinfomsg* msg =
+        reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
+    if (msg->ifi_index != index) {
+      return;
+    }
+    master = 0;
+    const struct rtattr* rta = FindRtAttr(hdr, msg, IFLA_MASTER);
+    if (rta != nullptr) {
+      master = *reinterpret_cast<const uint32_t*>(RTA_DATA(rta));
+    }
+  }));
+  if (master < 0) {
+    return PosixError(ENOENT, "link not found");
+  }
+  return master;
+}
+
+TEST_F(LinkNetnsTest, DeleteBridgeReleasesPorts) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  PosixError err = NewLink(outer_nl, kSeq + 230, "bridge", "brD", nullptr);
+  SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
+  ASSERT_NO_ERRNO(err);
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 231, "veth", "vdA", "vdB"));
+  const int br_idx = if_nametoindex("brD");
+  ASSERT_NE(br_idx, 0);
+  const int a_idx = if_nametoindex("vdA");
+  ASSERT_NE(a_idx, 0);
+  const int b_idx = if_nametoindex("vdB");
+  ASSERT_NE(b_idx, 0);
+  ASSERT_NO_ERRNO(SetLinkAttr(outer_nl, kSeq + 232, a_idx, IFLA_MASTER, &br_idx,
+                              sizeof(br_idx)));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(LinkMaster(outer_nl, a_idx)), br_idx);
+
+  // Move vdB into an inner namespace and give it an address there.
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  int nsfd = inner_netns.get();
+  ASSERT_NO_ERRNO(MoveLink(outer_nl, kSeq + 233, b_idx, nsfd, nullptr));
+  const int inner_b_idx = if_nametoindex("vdB");
+  ASSERT_NE(inner_b_idx, 0);
+  ASSERT_NO_ERRNO(LinkChangeFlags(inner_b_idx, IFF_UP, IFF_UP));
+  struct in_addr inner_ip = {};
+  ASSERT_EQ(inet_pton(AF_INET, "10.77.0.2", &inner_ip), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(inner_nl, inner_b_idx, AF_INET, 24,
+                                   &inner_ip, sizeof(inner_ip)));
+  FileDescriptor inner_udp =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  struct sockaddr_in inner_addr = {};
+  inner_addr.sin_family = AF_INET;
+  inner_addr.sin_addr = inner_ip;
+  ASSERT_THAT(
+      bind(inner_udp.get(), AsSockAddr(&inner_addr), sizeof(inner_addr)),
+      SyscallSucceeds());
+  socklen_t addrlen = sizeof(inner_addr);
+  ASSERT_THAT(getsockname(inner_udp.get(), AsSockAddr(&inner_addr), &addrlen),
+              SyscallSucceeds());
+
+  // Delete the bridge. vdA is then a standalone link again.
+  ASSERT_THAT(setns(outer_netns.get(), CLONE_NEWNET), SyscallSucceeds());
+  LinkRequest req = {};
+  req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifm));
+  req.hdr.nlmsg_type = RTM_DELLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  req.hdr.nlmsg_seq = kSeq + 234;
+  req.ifm.ifi_index = br_idx;
+  ASSERT_NO_ERRNO(
+      NetlinkRequestAckOrError(outer_nl, kSeq + 234, &req, req.hdr.nlmsg_len));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "brD")));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(LinkMaster(outer_nl, a_idx)), 0);
+
+  // Traffic through vdA reaches the inner namespace, and replies (such as
+  // ARP replies) reach vdA.
+  ASSERT_NO_ERRNO(LinkChangeFlags(a_idx, IFF_UP, IFF_UP));
+  struct in_addr outer_ip = {};
+  ASSERT_EQ(inet_pton(AF_INET, "10.77.0.1", &outer_ip), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(outer_nl, a_idx, AF_INET, 24, &outer_ip,
+                                   sizeof(outer_ip)));
+  FileDescriptor outer_udp =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  bool received = false;
+  while (!received && absl::Now() < deadline) {
+    const char probe[] = "port";
+    ASSERT_THAT(sendto(outer_udp.get(), probe, sizeof(probe), 0,
+                       AsSockAddr(&inner_addr), sizeof(inner_addr)),
+                SyscallSucceedsWithValue(sizeof(probe)));
+    struct pollfd pfd = {.fd = inner_udp.get(), .events = POLLIN};
+    if (RetryEINTR(poll)(&pfd, 1, 100) == 1) {
+      char buf[16] = {};
+      ASSERT_THAT(recv(inner_udp.get(), buf, sizeof(buf), 0),
+                  SyscallSucceedsWithValue(sizeof(probe)));
+      received = true;
+    }
+  }
+  EXPECT_TRUE(received) << "former bridge port vdA did not pass traffic";
+}
+
+TEST_F(LinkNetnsTest, MovedLinkIsDownWhenChangeOmitsUp) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 240, "veth", "vfA", "vfB"));
+  const int a_idx = if_nametoindex("vfA");
+  ASSERT_NE(a_idx, 0);
+  ASSERT_NO_ERRNO(LinkChangeFlags(a_idx, IFF_UP, IFF_UP));
+  unsigned int a_flags = 0;
+  for (const Link& link : ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(outer_nl))) {
+    if (link.index == a_idx) {
+      a_flags = link.flags;
+    }
+  }
+  ASSERT_NE(a_flags & IFF_UP, 0u);
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  // Move vfA with a flag change that writes back its current IFF_MULTICAST
+  // bit and leaves IFF_UP out of ifi_change.
+  ASSERT_NO_ERRNO(MoveLink(outer_nl, kSeq + 241, a_idx, inner_netns.get(),
+                           nullptr, a_flags & IFF_MULTICAST, IFF_MULTICAST));
+
+  bool found = false;
+  for (const Link& link : ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(inner_nl))) {
+    if (link.name == "vfA") {
+      found = true;
+      EXPECT_EQ(link.flags & IFF_UP, 0u);
+    }
+  }
+  EXPECT_TRUE(found);
+}
+
+TEST_F(LinkNetnsTest, MovedLinkIsDownWhenRequestHasNoFlags) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 262, "veth", "vmA", "vmB"));
+  const int a_idx = if_nametoindex("vmA");
+  ASSERT_NE(a_idx, 0);
+  ASSERT_NO_ERRNO(LinkChangeFlags(a_idx, IFF_UP, IFF_UP));
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  // ifi_flags and ifi_change are zero.
+  ASSERT_NO_ERRNO(
+      MoveLink(outer_nl, kSeq + 263, a_idx, inner_netns.get(), nullptr));
+
+  bool found = false;
+  for (const Link& link : ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(inner_nl))) {
+    if (link.name == "vmA") {
+      found = true;
+      EXPECT_EQ(link.flags & IFF_UP, 0u);
+    }
+  }
+  EXPECT_TRUE(found);
+}
+
+TEST_F(LinkNetnsTest, MovedLinkIsUpWhenChangeSetsUp) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 242, "veth", "vgA", "vgB"));
+  const int a_idx = if_nametoindex("vgA");
+  ASSERT_NE(a_idx, 0);
+  ASSERT_NO_ERRNO(LinkChangeFlags(a_idx, IFF_UP, IFF_UP));
+  unsigned int a_flags = 0;
+  for (const Link& link : ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(outer_nl))) {
+    if (link.index == a_idx) {
+      a_flags = link.flags;
+    }
+  }
+  ASSERT_NE(a_flags & IFF_UP, 0u);
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  // Move vgA with a flag change that sets IFF_UP.
+  ASSERT_NO_ERRNO(MoveLink(outer_nl, kSeq + 243, a_idx, inner_netns.get(),
+                           nullptr, IFF_UP, IFF_UP));
+
+  bool found = false;
+  for (const Link& link : ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(inner_nl))) {
+    if (link.name == "vgA") {
+      found = true;
+      EXPECT_NE(link.flags & IFF_UP, 0u);
+    }
+  }
+  EXPECT_TRUE(found);
+}
+
+TEST_F(LinkNetnsTest, MovedLinkIsUpWhenFlagsSetUpWithoutChange) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 246, "veth", "vhA", "vhB"));
+  const int a_idx = if_nametoindex("vhA");
+  ASSERT_NE(a_idx, 0);
+  ASSERT_NO_ERRNO(LinkChangeFlags(a_idx, IFF_UP, IFF_UP));
+  unsigned int a_flags = 0;
+  for (const Link& link : ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(outer_nl))) {
+    if (link.index == a_idx) {
+      a_flags = link.flags;
+    }
+  }
+  ASSERT_NE(a_flags & IFF_UP, 0u);
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  // With ifi_change 0, ifi_flags is the complete flag set. Write back the
+  // current IFF_MULTICAST bit with IFF_UP.
+  ASSERT_NO_ERRNO(MoveLink(outer_nl, kSeq + 247, a_idx, inner_netns.get(),
+                           nullptr, IFF_UP | (a_flags & IFF_MULTICAST), 0));
+
+  bool found = false;
+  for (const Link& link : ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(inner_nl))) {
+    if (link.name == "vhA") {
+      found = true;
+      EXPECT_NE(link.flags & IFF_UP, 0u);
+    }
+  }
+  EXPECT_TRUE(found);
+}
+
+TEST_F(LinkNetnsTest, CreateBridgeInOtherNamespace) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct sockaddr_nl link_group = {};
+  link_group.nl_family = AF_NETLINK;
+  link_group.nl_groups = RTMGRP_LINK;
+  FileDescriptor outer_events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  FileDescriptor inner_events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  LinkOpts inner;
+  inner.nsfd = inner_netns.get();
+  const PosixError err =
+      NewLink(outer_nl, kSeq + 248, "bridge", "brX", nullptr, inner);
+  SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
+  ASSERT_NO_ERRNO(err);
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "brX")));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "brX")));
+
+  // The inner namespace announces the bridge once.
+  const int br_idx = ASSERT_NO_ERRNO_AND_VALUE(LinkIndex(inner_nl, "brX"));
+  const std::vector<LinkMessage> msgs =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadLinkMessages(inner_events));
+  EXPECT_EQ(CountLinkMessages(msgs, RTM_NEWLINK, br_idx), 1);
+
+  // The outer namespace never has the bridge, so it sends no link message.
+  EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ReadLinkMessages(outer_events)),
+              ::testing::IsEmpty());
+}
+
+TEST_F(LinkNetnsTest, FailedCreateInOtherNamespaceIsNotAnnounced) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct sockaddr_nl link_group = {};
+  link_group.nl_family = AF_NETLINK;
+  link_group.nl_groups = RTMGRP_LINK;
+  FileDescriptor inner_events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  // A link address with a bad length makes the create fail.
+  LinkOpts inner_bad_addr;
+  inner_bad_addr.nsfd = inner_netns.get();
+  inner_bad_addr.addr = std::string("\x02\x01", 2);
+  EXPECT_THAT(
+      NewLink(outer_nl, kSeq + 249, "veth", "viA", "viB", inner_bad_addr),
+      PosixErrorIs(EINVAL));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "viA")));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "viB")));
+
+  // The inner namespace announces no link.
+  struct pollfd pfd = {.fd = inner_events.get(), .events = POLLIN};
+  while (RetryEINTR(poll)(&pfd, 1, 100) > 0) {
+    ASSERT_NO_ERRNO(NetlinkResponse(
+        inner_events,
+        [&](const struct nlmsghdr* hdr) {
+          EXPECT_NE(hdr->nlmsg_type, RTM_NEWLINK) << "RTM_NEWLINK announced";
+        },
+        /*expect_nlmsgerr=*/false));
+  }
+}
+
+TEST_F(LinkNetnsTest, FailedPeerCreateInOtherNamespaceIsNotAnnounced) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct sockaddr_nl link_group = {};
+  link_group.nl_family = AF_NETLINK;
+  link_group.nl_groups = RTMGRP_LINK;
+  FileDescriptor outer_events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  FileDescriptor inner_events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  // A peer link address with a bad length makes the create fail.
+  LinkOpts inner_bad_addr;
+  inner_bad_addr.nsfd = inner_netns.get();
+  inner_bad_addr.addr = std::string("\x02\x01", 2);
+  EXPECT_THAT(NewLink(outer_nl, kSeq + 250, "veth", "viC", "viD", LinkOpts(),
+                      inner_bad_addr),
+              PosixErrorIs(EINVAL));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "viC")));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "viD")));
+
+  // Neither namespace announces a link.
+  for (const FileDescriptor* events : {&outer_events, &inner_events}) {
+    struct pollfd pfd = {.fd = events->get(), .events = POLLIN};
+    while (RetryEINTR(poll)(&pfd, 1, 100) > 0) {
+      ASSERT_NO_ERRNO(NetlinkResponse(
+          *events,
+          [&](const struct nlmsghdr* hdr) {
+            EXPECT_NE(hdr->nlmsg_type, RTM_NEWLINK) << "RTM_NEWLINK announced";
+          },
+          /*expect_nlmsgerr=*/false));
+    }
+  }
+}
+
+TEST_F(LinkNetnsTest, FailedBridgeCreateLeavesNoBridge) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  // A link address with a bad length makes the create fail.
+  LinkOpts bad_addr;
+  bad_addr.addr = std::string("\x02\x01", 2);
+  const PosixError err =
+      NewLink(outer_nl, kSeq + 251, "bridge", "brF", nullptr, bad_addr);
+  SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
+  EXPECT_THAT(err, PosixErrorIs(EINVAL));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "brF")));
+
+  LinkOpts inner_bad_addr = bad_addr;
+  inner_bad_addr.nsfd = inner_netns.get();
+  EXPECT_THAT(
+      NewLink(outer_nl, kSeq + 254, "bridge", "brG", nullptr, inner_bad_addr),
+      PosixErrorIs(EINVAL));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "brG")));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "brG")));
+}
+
+TEST_F(LinkNetnsTest, LinkInOtherNamespaceGetsNameFreeThere) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 257, "veth", "veth0", "vnP"));
+  const PosixError err =
+      NewLink(outer_nl, kSeq + 252, "bridge", "bridge0", nullptr);
+  SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
+  ASSERT_NO_ERRNO(err);
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  // The requests have no IFLA_IFNAME.
+  LinkOpts inner;
+  inner.nsfd = inner_netns.get();
+  ASSERT_NO_ERRNO(
+      NewLink(outer_nl, kSeq + 253, "bridge", nullptr, nullptr, inner));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "bridge0")));
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 258, "veth", nullptr, "vnQ", inner));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "veth0")));
+}
+
+TEST_F(LinkNetnsTest, VethInOtherNamespaceIsCreatedAndAnnouncedThere) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct sockaddr_nl link_group = {};
+  link_group.nl_family = AF_NETLINK;
+  link_group.nl_groups = RTMGRP_LINK;
+  FileDescriptor outer_events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  FileDescriptor inner_events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  LinkOpts inner;
+  inner.nsfd = inner_netns.get();
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 256, "veth", "vjA", "vjC", inner));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(inner_nl, "vjA")));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "vjA")));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "vjC")));
+
+  // Each namespace announces its end once. The outer namespace never had the
+  // new link, so it sends no RTM_DELLINK.
+  const int a_idx = ASSERT_NO_ERRNO_AND_VALUE(LinkIndex(inner_nl, "vjA"));
+  const int c_idx = ASSERT_NO_ERRNO_AND_VALUE(LinkIndex(outer_nl, "vjC"));
+  const std::vector<LinkMessage> inner_msgs =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadLinkMessages(inner_events));
+  EXPECT_EQ(CountLinkMessages(inner_msgs, RTM_NEWLINK, a_idx), 1);
+  const std::vector<LinkMessage> outer_msgs =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadLinkMessages(outer_events));
+  EXPECT_EQ(CountLinkMessages(outer_msgs, RTM_NEWLINK, c_idx), 1);
+  EXPECT_EQ(CountLinkMessages(outer_msgs, RTM_DELLINK), 0);
+}
+
+TEST_F(LinkNetnsTest, FailedVethCreateWithAttributesIsNotAnnounced) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(nl, kSeq + 259, "veth", "vkX", "vkY"));
+  struct sockaddr_nl link_group = {};
+  link_group.nl_family = AF_NETLINK;
+  link_group.nl_groups = RTMGRP_LINK;
+  FileDescriptor events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  // The first end changes its link address, and the peer name is taken.
+  LinkOpts addr;
+  addr.addr = std::string("\x02\x00\x00\x00\x00\x01", 6);
+  EXPECT_THAT(NewLink(nl, kSeq + 260, "veth", "vkA", "vkY", addr),
+              PosixErrorIs(EEXIST));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(nl, "vkA")));
+  const std::vector<LinkMessage> msgs =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadLinkMessages(events));
+  EXPECT_EQ(CountLinkMessages(msgs, RTM_NEWLINK), 0);
+}
+
+TEST_F(LinkNetnsTest, CreateWithAttributesIsAnnouncedOnce) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct sockaddr_nl link_group = {};
+  link_group.nl_family = AF_NETLINK;
+  link_group.nl_groups = RTMGRP_LINK;
+  FileDescriptor events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  LinkOpts addr;
+  addr.addr = std::string("\x02\x00\x00\x00\x00\x02", 6);
+  LinkOpts peer_addr;
+  peer_addr.addr = std::string("\x02\x00\x00\x00\x00\x03", 6);
+  ASSERT_NO_ERRNO(
+      NewLink(nl, kSeq + 261, "veth", "vkB", "vkC", addr, peer_addr));
+  const int b_idx = if_nametoindex("vkB");
+  ASSERT_NE(b_idx, 0);
+  const int c_idx = if_nametoindex("vkC");
+  ASSERT_NE(c_idx, 0);
+  const std::vector<LinkMessage> msgs =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadLinkMessages(events));
+  EXPECT_EQ(CountLinkMessages(msgs, RTM_NEWLINK, b_idx), 1);
+  EXPECT_EQ(CountLinkMessages(msgs, RTM_NEWLINK, c_idx), 1);
+}
+
+TEST_F(LinkNetnsTest, VethPeerInOtherNamespaceIsCreatedAndAnnouncedThere) {
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor outer_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_NO_ERRNO(NewLink(outer_nl, kSeq + 264, "veth", "veth0", "vqZ"));
+  struct sockaddr_nl link_group = {};
+  link_group.nl_family = AF_NETLINK;
+  link_group.nl_groups = RTMGRP_LINK;
+  FileDescriptor outer_events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+  FileDescriptor inner_netns =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  FileDescriptor inner_nl =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  FileDescriptor inner_events =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &link_group));
+
+  // The first end goes to the outer namespace, which makes the request, and
+  // the peer goes to the inner namespace. The second request does not name
+  // the peer.
+  LinkOpts inner;
+  inner.nsfd = inner_netns.get();
+  ASSERT_NO_ERRNO(
+      NewLink(outer_nl, kSeq + 265, "veth", "vqA", "vqB", LinkOpts(), inner));
+  ASSERT_NO_ERRNO(
+      NewLink(outer_nl, kSeq + 266, "veth", "vqC", "", LinkOpts(), inner));
+
+  const int a_idx = ASSERT_NO_ERRNO_AND_VALUE(LinkIndex(outer_nl, "vqA"));
+  const int c_idx = ASSERT_NO_ERRNO_AND_VALUE(LinkIndex(outer_nl, "vqC"));
+  const int b_idx = ASSERT_NO_ERRNO_AND_VALUE(LinkIndex(inner_nl, "vqB"));
+  const int d_idx = ASSERT_NO_ERRNO_AND_VALUE(LinkIndex(inner_nl, "veth0"));
+  EXPECT_NE(a_idx, 0);
+  EXPECT_NE(c_idx, 0);
+  EXPECT_NE(b_idx, 0);
+  EXPECT_NE(d_idx, 0);
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HasLinkNamed(outer_nl, "vqB")));
+
+  // Each namespace announces each of its ends once and removes nothing.
+  const std::vector<LinkMessage> outer_msgs =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadLinkMessages(outer_events));
+  EXPECT_EQ(CountLinkMessages(outer_msgs, RTM_NEWLINK, a_idx), 1);
+  EXPECT_EQ(CountLinkMessages(outer_msgs, RTM_NEWLINK, c_idx), 1);
+  EXPECT_EQ(CountLinkMessages(outer_msgs, RTM_DELLINK), 0);
+  const std::vector<LinkMessage> inner_msgs =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadLinkMessages(inner_events));
+  EXPECT_EQ(CountLinkMessages(inner_msgs, RTM_NEWLINK, b_idx), 1);
+  EXPECT_EQ(CountLinkMessages(inner_msgs, RTM_NEWLINK, d_idx), 1);
+  EXPECT_EQ(CountLinkMessages(inner_msgs, RTM_DELLINK), 0);
 }
 
 }  // namespace

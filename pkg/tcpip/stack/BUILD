@@ -297,6 +297,7 @@ go_test(
     shard_count = most_shards,
     deps = [
         ":stack",
+        "//pkg/atomicbitops",
         "//pkg/buffer",
         "//pkg/rand",
         "//pkg/state",
@@ -307,6 +308,7 @@ go_test(
         "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/link/ethernet",
         "//pkg/tcpip/link/loopback",
         "//pkg/tcpip/network/arp",
         "//pkg/tcpip/network/ipv4",
