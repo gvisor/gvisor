@@ -1269,11 +1269,14 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 			return nil, err
 		}
 	}
-	// s.mu protects Primary, so unlink the ports of a removed coordinator here
-	// rather than when its link endpoint is detached.
-	if _, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
+	// Unlink the ports of a removed coordinator before releasing s.mu, so that
+	// it stops forwarding to them while they can be moved or removed.
+	if b, ok := nic.NetworkLinkEndpoint.(CoordinatorNIC); ok {
 		for _, port := range s.nics {
 			if port.Primary == nic {
+				if err := b.DelNIC(port); err != nil {
+					return nil, err
+				}
 				port.Primary = nil
 			}
 		}
@@ -2336,9 +2339,11 @@ func (s *Stack) Wait() {
 	for id, n := range s.nics {
 		// Remove NIC to ensure that qDisc goroutines are correctly
 		// terminated on stack teardown.
-		if act, _ := s.removeNICLocked(id, true /* closeLinkEndpoint */); act != nil {
-			deferActs = append(deferActs, act, n.NetworkLinkEndpoint.Wait)
+		act, err := s.removeNICLocked(id, true /* closeLinkEndpoint */)
+		if err != nil {
+			panic(fmt.Sprintf("removeNICLocked(%d) = %s", id, err))
 		}
+		deferActs = append(deferActs, act, n.NetworkLinkEndpoint.Wait)
 	}
 	s.mu.Unlock()
 

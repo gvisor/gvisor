@@ -340,19 +340,21 @@ func TestNicExitingStackExitsBridgeToo(t *testing.T) {
 }
 
 // TestRemoveBridgeUnlinksPorts checks that removing a bridge leaves its ports
-// without a coordinator.
+// without a coordinator and receiving packets directly.
 func TestRemoveBridgeUnlinksPorts(t *testing.T) {
 	const (
 		nicID           = 5
 		bridgeID        = 7
 		channelLinkAddr = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x04")
+		remoteLinkAddr  = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x07")
 	)
 
 	s := stack.New(stack.Options{})
 	if err := s.CreateNIC(bridgeID, stack.NewBridgeEndpoint(1500)); err != nil {
 		t.Fatalf("s.CreateNIC(%d, _): %s", bridgeID, err)
 	}
-	if err := s.CreateNIC(nicID, ethernet.New(channel.New(1, header.EthernetMinimumSize, channelLinkAddr))); err != nil {
+	ch := channel.New(1, header.EthernetMinimumSize, channelLinkAddr)
+	if err := s.CreateNIC(nicID, ethernet.New(ch)); err != nil {
 		t.Fatalf("s.CreateNIC(%d, _): %s", nicID, err)
 	}
 	if err := s.SetNICCoordinator(nicID, bridgeID); err != nil {
@@ -363,6 +365,12 @@ func TestRemoveBridgeUnlinksPorts(t *testing.T) {
 	}
 	if id, ok := s.GetNICCoordinatorID(nicID); ok {
 		t.Errorf("s.GetNICCoordinatorID(%d) = (%d, true), want (_, false)", nicID, id)
+	}
+	pkt := makeEthernetFrame(remoteLinkAddr, channelLinkAddr, header.IPv4ProtocolNumber, nil)
+	ch.InjectInbound(header.IPv4ProtocolNumber, pkt)
+	pkt.DecRef()
+	if got := s.NICInfo()[nicID].Stats.Rx.Packets.Value(); got != 1 {
+		t.Errorf("NIC %d received %d packets, want 1", nicID, got)
 	}
 }
 
