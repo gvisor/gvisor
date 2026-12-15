@@ -59,6 +59,7 @@ _templates:
       BUILDKITE_PIPELINE_INSTALL_RUNTIME: false
   netstack_test: &netstack_test
     env:
+      DOCKER_BUILD: "false"
       PACKAGES: >
         ./pkg/tcpip
         ./pkg/tcpip/adapters/gonet
@@ -172,8 +173,10 @@ steps:
   - <<: *common
     <<: *source_test
     label: ":golang: Go branch"
+    env:
+      DOCKER_BUILD: "false"
     commands:
-      - tools/go_branch.sh
+      - tools/go_branch.sh $${BAZEL_REMOTE_CACHE:-}
       - git checkout go && git clean -xf .
       - go build ./...
     agents:
@@ -185,7 +188,7 @@ steps:
     <<: *netstack_test
     label: ":mac: Netstack on Mac"
     commands:
-      - tools/go_branch.sh
+      - tools/go_branch.sh $${BAZEL_REMOTE_CACHE:-}
       - git checkout go && git clean -xf .
       - GOOS=darwin GOARCH=arm64 go build $$PACKAGES
     agents:
@@ -195,7 +198,7 @@ steps:
     <<: *netstack_test
     label: ":windows: Netstack on Windows"
     commands:
-      - tools/go_branch.sh
+      - tools/go_branch.sh $${BAZEL_REMOTE_CACHE:-}
       - git checkout go && git clean -xf .
       - GOOS=windows GOARCH=amd64 go build $$PACKAGES
     agents:
@@ -205,7 +208,7 @@ steps:
     <<: *netstack_test
     label: ":freebsd: Netstack on FreeBSD"
     commands:
-      - tools/go_branch.sh
+      - tools/go_branch.sh $${BAZEL_REMOTE_CACHE:-}
       - git checkout go && git clean -xf .
       - GOOS=freebsd GOARCH=amd64 go build $$PACKAGES
     agents:
@@ -215,7 +218,7 @@ steps:
     <<: *netstack_test
     label: ":openbsd: Netstack on OpenBSD"
     commands:
-      - tools/go_branch.sh
+      - tools/go_branch.sh $${BAZEL_REMOTE_CACHE:-}
       - git checkout go && git clean -xf .
       - GOOS=openbsd GOARCH=amd64 go build $$PACKAGES
     agents:
@@ -225,7 +228,7 @@ steps:
     <<: *netstack_test
     label: ":older_man: Netstack on 32-bit Linux"
     commands:
-      - tools/go_branch.sh
+      - tools/go_branch.sh $${BAZEL_REMOTE_CACHE:-}
       - git checkout go && git clean -xf .
       - GOOS=linux GOARCH=mips go build $$PACKAGES
     agents:
