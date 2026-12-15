@@ -1391,9 +1391,9 @@ func TestTTYContainersRecreateWithGrouping(t *testing.T) {
 }
 
 // TestMultiContainerPauseResumeAndResourcesWithGrouping verifies that pause,
-// resume, and in-place resource updates in a grouped pod only affect the
-// targeted sub-container and do not bleed into sibling containers sharing the
-// shim.
+// resume, and in-place resource updates in a grouped pod keep container state
+// tracking and resource limits scoped to the targeted sub-container, and that
+// containers sharing the shim remain responsive once resumed.
 func TestMultiContainerPauseResumeAndResourcesWithGrouping(t *testing.T) {
 	crictl, cleanup, err := setup(t, true /* enableGrouping */)
 	if err != nil {
@@ -1466,7 +1466,9 @@ func TestMultiContainerPauseResumeAndResourcesWithGrouping(t *testing.T) {
 		}
 	}()
 
-	// Pause cont1 and verify cont2 remains RUNNING and responsive to exec.
+	// Pause cont1 and verify containerd/shim state tracking keeps cont1 PAUSED
+	// while cont2 still reports RUNNING. Because gVisor's Pause stops the
+	// shared Sentry kernel, exec checks run after ResumeContainer below.
 	if err := crictl.PauseContainer(contID1); err != nil {
 		t.Fatalf("PauseContainer(cont1): %v", err)
 	}
@@ -1476,15 +1478,18 @@ func TestMultiContainerPauseResumeAndResourcesWithGrouping(t *testing.T) {
 	if st2, err := crictl.ContainerStatusCTR(contID2); err != nil || st2 != "RUNNING" {
 		t.Fatalf("cont2 status while cont1 paused = %q, %v; want RUNNING", st2, err)
 	}
-	if _, err := crictl.Exec(contID2, "true"); err != nil {
-		t.Fatalf("exec on cont2 while cont1 paused failed: %v", err)
-	}
 
 	if err := crictl.ResumeContainer(contID1); err != nil {
 		t.Fatalf("ResumeContainer(cont1): %v", err)
 	}
 	if st1, err := crictl.ContainerStatusCTR(contID1); err != nil || st1 != "RUNNING" {
 		t.Fatalf("cont1 status after resume = %q, %v; want RUNNING", st1, err)
+	}
+	if _, err := crictl.Exec(contID1, "true"); err != nil {
+		t.Fatalf("exec on cont1 after resume failed: %v", err)
+	}
+	if _, err := crictl.Exec(contID2, "true"); err != nil {
+		t.Fatalf("exec on cont2 after cont1 resume failed: %v", err)
 	}
 
 	// Update cont1 memory limit and verify cont2's memory limit is untouched.
