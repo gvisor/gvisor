@@ -147,10 +147,10 @@
   sha256: f97e35d1c96239b8574054a77e312c95d2c82a89c21daf46ffeaea6d5fc59eca
   license: Apache-2.0
 - dependency: cloud.google.com/go/container
-  version: v1.40.0
-  retrieved: "2026-08-27"
-  commit: e992f090fd6a4a0d576b960a3c0590f73a71e3e7
-  sha256: 646de8d32751e7e90d738382be1f163287239f5282855f9229b10a0dca87ebc5
+  version: v1.46.0
+  retrieved: "2026-12-15"
+  commit: ad99e3dc158ab2feb3029c44de2063da18e2cf70
+  sha256: 6d4eae1b3c6d55589eb9aeaa13b14f2f52e2ac98f90b48098a015900149dbeff
   license: Apache-2.0
 - dependency: cloud.google.com/go/firestore
   version: v1.22.0
@@ -195,10 +195,10 @@
   sha256: fc3e24880c8ff2ac1564e24aa6d691d2224feadc04f39bb8919a16f28f12eb14
   license: Apache-2.0
 - dependency: gazelle
-  version: https://github.com/bazel-contrib/bazel-gazelle/releases/download/v0.51.3/bazel-gazelle-v0.51.3.tar.gz
-  retrieved: "2026-09-25"
-  commit: b66b19ce4b0ecebd3ae416e6b55a0d22a49fef34
-  sha256: 49d9eba309b0b695824ff417d734242824ad9ab5edb56063b9d3400df1a61a56
+  version: https://github.com/bazel-contrib/bazel-gazelle/releases/download/v0.55.0/bazel-gazelle-v0.55.0.tar.gz
+  retrieved: "2026-12-15"
+  commit: dd9762c1e9942c14e3242fca6d06e7e1fe362950
+  sha256: 2f3768d1c257ee6802680397ffadd3d84bb7f0ee3a5944b9a810181ba76e52df
   license: Apache-2.0
 - dependency: github.com/BurntSushi/toml
   version: v1.4.1-0.20240526193622-a339e1f7089c
@@ -483,10 +483,10 @@
   sha256: 9a2f43d3eac8ceda506ebbeb4f229254b87235ce90346692a0e233614182190b
   license: BSD-3-Clause
 - dependency: github.com/google/btree
-  version: v1.1.2
-  retrieved: "2026-08-27"
-  commit: 8e29150ba321eef204059de2ab494f179b6cff2c
-  sha256: faee8550c5fffb4ae1dadde5ccaccb13298726f9fad226bb4eed0c03c90a481d
+  version: v1.1.3
+  retrieved: "2026-12-15"
+  commit: aeba20f7a1e1315badec4eca4fdc9f754f5f880a
+  sha256: 11b736bc8252b52fecdf346d3707ccf3a2b6d458ba21b4f843616fc12eeb30b2
   license: Apache-2.0
 - dependency: github.com/google/gnostic-models
   version: v0.6.8
@@ -525,10 +525,10 @@
   sha256: fc8cbe2239683199e677cb39f9303ae8d4a365f3c8cd8a2dcfa1f14c41bcff88
   license: BSD-3-Clause
 - dependency: github.com/google/pprof
-  version: v0.0.0-20240711041743-f6c9dda6c6da
-  retrieved: "2026-08-27"
-  commit: f6c9dda6c6da638264f96f1097bce50fd82b4927
-  sha256: 023f596ff6e6fa8aac6ee4b3855b2c677f149211f24d483df7c9697c05638363
+  version: v0.0.0-20241029153458-d1b30febd7db
+  retrieved: "2026-12-15"
+  commit: d1b30febd7dbc1a25a756add949019450c0eedf7
+  sha256: cfdfe9cf32ed36bb3ad4b4e1c9732db26e8816d8f987299d61134dfa379fb378
   license: Apache-2.0
 - dependency: github.com/google/s2a-go
   version: v0.1.9
@@ -731,16 +731,16 @@
   sha256: 6fdbac53c6ace58d732be8ec29c1aae928639eb12960cc4c52a9f7a25395ca05
   license: BSD-3-Clause
 - dependency: github.com/prometheus/client_model
-  version: v0.3.0
-  retrieved: "2026-08-27"
-  commit: 63fb9822ca3ba7a4ba5184071fb8f2ea000a99ef
-  sha256: 2a1d147754959287fc34a7bb7c333b3d6fe0ca0d7db1606c49e8f48fd0311547
+  version: v0.6.2
+  retrieved: "2026-12-15"
+  commit: eb136e513d419e0c31ad750922f0a6f7675c2dee
+  sha256: 67017b19f220c6ab91ecfdd10a93824e2a8b09fcb6390054dbdc49df3354a9ca
   license: Apache-2.0
 - dependency: github.com/prometheus/common
-  version: v0.11.1
-  retrieved: "2026-08-27"
-  commit: 217fd62d44a79db8f842113234ae9383b8374983
-  sha256: b5922c5ceedb86debbb05a3c2c78616273c9f45f127dada540dbb1a61d7e0b02
+  version: v0.63.0
+  retrieved: "2026-12-15"
+  commit: cf3c56f7b7d09d67cb46592c5e930651fd2d296e
+  sha256: 8f7ceb4d12a165e6b4533dc994937b936717daa3c2b231a499f8189372cfc843
   license: Apache-2.0
 - dependency: github.com/rakyll/hey
   version: v0.1.5
@@ -785,10 +785,10 @@
   sha256: 73b24a41037ea999ab66851e3798a0973dbb1f214925915b01f0820f7b2f1500
   license: MIT
 - dependency: github.com/xeipuuv/gojsonpointer
-  version: v0.0.0-20180127040702-4e3ac2762d5f
-  retrieved: "2026-08-27"
-  commit: 4e3ac2762d5f
-  sha256: 5b1a4bcc8e003f214c92b3fa52959d9eb0e3af1c0c529efa55815db951146e48
+  version: v0.0.0-20190905194746-02993c407bfb
+  retrieved: "2026-12-15"
+  commit: 02993c407bfb
+  sha256: 11b54f0bc358b09261075c3e15cd14d57102f3ab1ba88c345c53eab6aaf228de
   license: Apache-2.0
 - dependency: github.com/xeipuuv/gojsonreference
   version: v0.0.0-20180127040603-bd5ef7bd5415
@@ -915,10 +915,10 @@
   sha256: 01d8fecd44e904b86e66c78cf6b403b27312513c0534455ee7b9c86600d9b7aa
   license: BSD-3-Clause
 - dependency: golang.org/x/exp/typeparams
-  version: v0.0.0-20221208152030-732eee02a75a
-  retrieved: "2026-08-27"
-  commit: 732eee02a75a571a8347fdf60af8c8b9e3ca9254
-  sha256: 9bd73f186851c6229484f486981f608d16e2b86acbbef6f4f7cc0480a508a4a4
+  version: v0.0.0-20231219180239-dc181d75b848
+  retrieved: "2026-12-15"
+  commit: dc181d75b848c1553aad1a1a5b4bb3c4c6ca32df
+  sha256: 9c733e1b02340f677a4b2a5b1487a9ae417fbd8d03b9fcbbfd7d9cf4fc8b273c
   license: BSD-3-Clause
 - dependency: golang.org/x/mod
   version: v0.43.0
@@ -1340,10 +1340,10 @@
   sha256: c01ce99d4b86a99ef83fb75ddc97ddd7669eb85996a2c35bc9ad9e83ecad47bc
   license: GPL-2.0-only
 - dependency: rules_cc
-  version: https://github.com/bazelbuild/rules_cc/releases/download/0.2.25/rules_cc-0.2.25.tar.gz
-  retrieved: "2026-10-02"
-  commit: 77064f0caa37d0fb2232f54feb5fba275aeebbd3
-  sha256: bd7124a844d0403b4b353bcea34d6c8b2ba88dc26881c26c9ee668da89b71846
+  version: https://github.com/bazelbuild/rules_cc/releases/download/0.2.26/rules_cc-0.2.26.tar.gz
+  retrieved: "2026-12-15"
+  commit: 213bf5578f7e5b71a5fb941f34f50edd3f44a2c5
+  sha256: 44a8f325fa2b5cfb0ecaddda4365b3374eeefa1f97309fdb9301abb0897dfa7a
   license: Apache-2.0
 - dependency: rules_foreign_cc
   version: https://github.com/bazel-contrib/rules_foreign_cc/releases/download/0.16.0/rules_foreign_cc-0.16.0.tar.gz
