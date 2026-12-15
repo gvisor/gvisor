@@ -232,35 +232,12 @@ check_clang_format() {
   fi
 }
 
-check_clang_tidy() (
-  if [[ ! -f "${REPO_DIR}/.clang-tidy" ]]; then
-    echo "lint: .clang-tidy is missing from the repository root" >&2
-    return 1
-  fi
-  if ! command -v "${BAZEL[0]}" > /dev/null 2>&1; then
-    echo "lint: ${BAZEL[0]} is not on PATH" >&2
-    return 1
-  fi
-  local clang_tidy database_dir
-  # Resolve the host tool before Bazel materializes the target headers.
-  clang_tidy="$(bazel_binary @llvm//tools:clang-tidy --platforms=@platforms//host:host)"
-  # Editor databases may describe a different compiler or target.
-  database_dir="$(mktemp -d)" || return
-  local -r database="${database_dir}/compile_commands.json"
-  trap 'rm -f "$database"; rmdir "$database_dir"' EXIT
-  local -a database_options=(
-    "${BAZEL_OPTIONS[@]+"${BAZEL_OPTIONS[@]}"}"
-    --extra_toolchains=@llvm//toolchain:all
-  )
-  python3 "${REPO_DIR}/tools/gen_compile_commands.py" --bazel="${BAZEL[*]}" \
-    --bazel-options="${database_options[*]}" --output="${database}" >&2 || return
-  python3 "${REPO_DIR}/tools/clang_tidy/clang_tidy.py" \
-    --clang-tidy="${clang_tidy}" \
-    --config-file="${REPO_DIR}/.clang-tidy" \
-    --database="${database}" \
-    --workspace="${REPO_DIR}" \
-    --jobs="$(nproc 2> /dev/null || echo 1)"
-)
+check_clang_tidy() {
+  run_bazel build \
+    --extra_toolchains=@llvm//toolchain:all \
+    --aspects=//tools/clang_tidy:clang_tidy.bzl%clang_tidy \
+    --output_groups=clang_tidy //test/... //tools/...
+}
 
 # Native rule loads (native-sh-test, native-sh-binary, native-proto) are
 # excluded because rules_shell / proto_library.bzl loads are not used here.
