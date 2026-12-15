@@ -20,8 +20,11 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cstddef>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -172,18 +175,74 @@ TEST_P(BlockingStreamSocketPairTest, SendTimeout) {
   }
 }
 
+namespace {
+
+// Fills fd's send path without blocking and returns the number of bytes the
+// socket accepted.
+void FillWithoutBlocking(int fd, size_t* accepted) {
+  std::vector<char> buf(kPageSize);
+  for (;;) {
+    int ret;
+    ASSERT_THAT(
+        ret = RetryEINTR(send)(fd, buf.data(), buf.size(), MSG_DONTWAIT),
+        ::testing::AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EAGAIN)));
+    if (ret == -1) {
+      return;
+    }
+    *accepted += ret;
+  }
+}
+
+// Reads exactly n bytes from fd, blocking as needed. On TCP, bytes the writer
+// queued can still be in flight when the receive queue looks empty, so a
+// non-blocking drain can stop early and leave the writer blocked.
+void ReadExactly(int fd, size_t n) {
+  std::vector<char> buf(kPageSize);
+  while (n > 0) {
+    int ret;
+    ASSERT_THAT(
+        ret = RetryEINTR(recv)(fd, buf.data(), std::min(n, buf.size()), 0),
+        SyscallSucceeds());
+    ASSERT_GT(ret, 0);
+    n -= ret;
+  }
+}
+
+}  // namespace
+
 // write(2) on a socket is bounded by SO_SNDTIMEO, as send(2) is.
 TEST_P(BlockingStreamSocketPairTest, SendTimeoutWrite) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
-  struct timeval tv{.tv_sec = 0, .tv_usec = 10};
+  struct timeval tv{.tv_sec = 0, .tv_usec = 10000};
   EXPECT_THAT(
       setsockopt(sockets->first_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)),
       SyscallSucceeds());
 
-  std::vector<char> buf(kPageSize);
   // See SendTimeout.
   const DisableSave ds;
+  size_t prefilled = 0;
+  ASSERT_NO_FATAL_FAILURE(FillWithoutBlocking(sockets->first_fd(), &prefilled));
+  std::atomic<size_t> accepted(prefilled);
+
+  // If write(2) ignored SO_SNDTIMEO it would wait for the peer forever. As a
+  // backstop, drain the peer after a few seconds so that the test fails
+  // instead of hanging.
+  std::atomic<bool> done(false);
+  std::atomic<bool> drained(false);
+  ScopedThread backstop([&] {
+    const absl::Time deadline = absl::Now() + absl::Seconds(5);
+    while (!done.load() && absl::Now() < deadline) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    if (done.load()) {
+      return;
+    }
+    drained.store(true);
+    ReadExactly(sockets->second_fd(), accepted.load());
+  });
+
+  std::vector<char> buf(kPageSize);
   for (;;) {
     int ret;
     ASSERT_THAT(
@@ -192,7 +251,13 @@ TEST_P(BlockingStreamSocketPairTest, SendTimeoutWrite) {
     if (ret == -1) {
       break;
     }
+    if (drained.load()) {
+      ADD_FAILURE() << "write(2) waited for the peer instead of timing out";
+      break;
+    }
+    accepted += ret;
   }
+  done.store(true);
 }
 
 // SO_RCVTIMEO does not bound write(2): with only a receive timeout set, a write
@@ -205,24 +270,15 @@ TEST_P(BlockingStreamSocketPairTest, RecvTimeoutDoesNotLimitWrite) {
       setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
       SyscallSucceeds());
 
-  std::vector<char> buf(kPageSize);
   // See SendTimeout.
   const DisableSave ds;
-  int ret;
-  do {
-    ASSERT_THAT(ret = RetryEINTR(send)(sockets->first_fd(), buf.data(),
-                                       buf.size(), MSG_DONTWAIT),
-                ::testing::AnyOf(SyscallSucceeds(),
-                                 SyscallFailsWithErrno(EAGAIN)));
-  } while (ret != -1);
+  size_t accepted = 0;
+  ASSERT_NO_FATAL_FAILURE(FillWithoutBlocking(sockets->first_fd(), &accepted));
 
   // Drain the peer well after the receive timeout has passed.
   ScopedThread reader([&] {
     absl::SleepFor(absl::Milliseconds(200));
-    std::vector<char> rbuf(kPageSize);
-    while (RetryEINTR(recv)(sockets->second_fd(), rbuf.data(), rbuf.size(),
-                            MSG_DONTWAIT) > 0) {
-    }
+    ReadExactly(sockets->second_fd(), accepted);
   });
 
   char c = 'x';
