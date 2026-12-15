@@ -105,10 +105,7 @@ go_library(
 
 go_test(
     name = "nvproxy_test",
-    srcs = [
-        "nvproxy_test.go",
-        "pre_volta_test.go",
-    ],
+    srcs = ["nvproxy_test.go"],
     embed = [":nvproxy"],
     deps = [
         "//pkg/abi/nvgpu",
