@@ -92,22 +92,26 @@ type NetlinkSocket interface {
 	Groups() uint64
 
 	// HandleInterfaceChangeEvent is called on NetlinkSockets that are members of the RTNLGRP_LINK
-	// multicast group when an interface is modified.
-	HandleInterfaceChangeEvent(context.Context, int32, Interface)
+	// multicast group when an interface is modified. group is the number (not
+	// the bitmask) of that multicast group.
+	HandleInterfaceChangeEvent(ctx context.Context, group int, idx int32, i Interface)
 
 	// HandleInterfaceDeleteEvent is called on NetlinkSockets that are members of the RTNLGRP_LINK
-	// multicast group when an interface is deleted.
-	HandleInterfaceDeleteEvent(context.Context, int32, Interface)
+	// multicast group when an interface is deleted. group is the number (not
+	// the bitmask) of that multicast group.
+	HandleInterfaceDeleteEvent(ctx context.Context, group int, idx int32, i Interface)
 
 	// HandleAddressEvent is called on NetlinkSockets that are members of the
 	// RTNLGRP_IPV4_IFADDR or RTNLGRP_IPV6_IFADDR multicast group (matching a.Family)
-	// when an address is added or removed.
-	HandleAddressEvent(ctx context.Context, idx int32, i Interface, a InterfaceAddr, added bool)
+	// when an address is added or removed. group is the number (not the
+	// bitmask) of that multicast group.
+	HandleAddressEvent(ctx context.Context, group int, idx int32, i Interface, a InterfaceAddr, added bool)
 
 	// HandleRouteEvent is called on NetlinkSockets that are members of the
 	// RTNLGRP_IPV4_ROUTE or RTNLGRP_IPV6_ROUTE multicast group (matching
-	// rt.Family) when a route is added, replaced or removed.
-	HandleRouteEvent(ctx context.Context, rt Route, added bool, nlFlags uint16)
+	// rt.Family) when a route is added, replaced or removed. group is the
+	// number (not the bitmask) of that multicast group.
+	HandleRouteEvent(ctx context.Context, group int, rt Route, added bool, nlFlags uint16)
 }
 
 // McastTable holds multicast group membership information for netlink netlinkSocket.
@@ -174,7 +178,7 @@ func (m *McastTable) ForEachMcastSock(protocol int, mcastGroup int, fn func(s Ne
 func (m *McastTable) OnInterfaceChangeEvent(ctx context.Context, idx int32, i Interface) {
 	// Relay the event to RTNLGRP_LINK subscribers.
 	m.ForEachMcastSock(routeProtocol, routeLinkMcastGroup, func(s NetlinkSocket) {
-		s.HandleInterfaceChangeEvent(ctx, idx, i)
+		s.HandleInterfaceChangeEvent(ctx, routeLinkMcastGroup, idx, i)
 	})
 }
 
@@ -182,7 +186,7 @@ func (m *McastTable) OnInterfaceChangeEvent(ctx context.Context, idx int32, i In
 func (m *McastTable) OnInterfaceDeleteEvent(ctx context.Context, idx int32, i Interface) {
 	// Relay the event to RTNLGRP_LINK subscribers.
 	m.ForEachMcastSock(routeProtocol, routeLinkMcastGroup, func(s NetlinkSocket) {
-		s.HandleInterfaceDeleteEvent(ctx, idx, i)
+		s.HandleInterfaceDeleteEvent(ctx, routeLinkMcastGroup, idx, i)
 	})
 }
 
@@ -198,7 +202,7 @@ func (m *McastTable) OnAddressEvent(ctx context.Context, idx int32, i Interface,
 		return
 	}
 	m.ForEachMcastSock(routeProtocol, group, func(s NetlinkSocket) {
-		s.HandleAddressEvent(ctx, idx, i, a, added)
+		s.HandleAddressEvent(ctx, group, idx, i, a, added)
 	})
 }
 
@@ -214,7 +218,7 @@ func (m *McastTable) OnRouteEvent(ctx context.Context, rt Route, added bool, nlF
 		return
 	}
 	m.ForEachMcastSock(routeProtocol, group, func(s NetlinkSocket) {
-		s.HandleRouteEvent(ctx, rt, added, nlFlags)
+		s.HandleRouteEvent(ctx, group, rt, added, nlFlags)
 	})
 }
 

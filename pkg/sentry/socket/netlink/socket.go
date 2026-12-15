@@ -112,6 +112,11 @@ type Socket struct {
 	// Writing to it requires the per-netns table lock to be held, reading it does not.
 	groups atomicbitops.Uint64
 
+	// pktInfo is the value of the NETLINK_PKTINFO socket option. If it is
+	// true, RecvMsg returns a NETLINK_PKTINFO control message with each
+	// message.
+	pktInfo atomicbitops.Bool
+
 	// mu protects the fields below. In lock order it follows the per-netns multicast
 	// table lock.
 	mu sync.Mutex `state:"nosave"`
@@ -423,7 +428,7 @@ func (s *Socket) Groups() uint64 {
 }
 
 // HandleInterfaceChangeEvent implements inet.NetlinkSocket.HandleInterfaceChangeEvent.
-func (s *Socket) HandleInterfaceChangeEvent(ctx context.Context, idx int32, i inet.Interface) {
+func (s *Socket) HandleInterfaceChangeEvent(ctx context.Context, group int, idx int32, i inet.Interface) {
 	routeProtocol, ok := s.protocol.(RouteProtocol)
 	if !ok {
 		panic(fmt.Sprintf("Non-ROUTE netlink socket (protocol %d) cannot handle interface events", s.Protocol()))
@@ -432,11 +437,11 @@ func (s *Socket) HandleInterfaceChangeEvent(ctx context.Context, idx int32, i in
 	// Multicast messages from the kernel leave hdr->nlmsg_pid at 0.
 	ms := nlmsg.NewMessageSet(0 /*portID*/, 0 /*seq*/)
 	routeProtocol.AddNewLinkMessage(ms, idx, i)
-	s.SendResponse(ctx, ms)
+	s.sendMessageSet(ctx, ms, group)
 }
 
 // HandleInterfaceDeleteEvent implements inet.NetlinkSocket.HandleInterfaceDeleteEvent.
-func (s *Socket) HandleInterfaceDeleteEvent(ctx context.Context, idx int32, i inet.Interface) {
+func (s *Socket) HandleInterfaceDeleteEvent(ctx context.Context, group int, idx int32, i inet.Interface) {
 	routeProtocol, ok := s.protocol.(RouteProtocol)
 	if !ok {
 		panic(fmt.Sprintf("Non-ROUTE netlink socket (protocol %d) cannot handle interface events", s.Protocol()))
@@ -445,11 +450,11 @@ func (s *Socket) HandleInterfaceDeleteEvent(ctx context.Context, idx int32, i in
 	// Multicast messages from the kernel leave hdr->nlmsg_pid at 0.
 	ms := nlmsg.NewMessageSet(0 /*portID*/, 0 /*seq*/)
 	routeProtocol.AddDelLinkMessage(ms, idx, i)
-	s.SendResponse(ctx, ms)
+	s.sendMessageSet(ctx, ms, group)
 }
 
 // HandleAddressEvent implements inet.NetlinkSocket.HandleAddressEvent.
-func (s *Socket) HandleAddressEvent(ctx context.Context, idx int32, i inet.Interface, a inet.InterfaceAddr, added bool) {
+func (s *Socket) HandleAddressEvent(ctx context.Context, group int, idx int32, i inet.Interface, a inet.InterfaceAddr, added bool) {
 	routeProtocol, ok := s.protocol.(RouteProtocol)
 	if !ok {
 		panic(fmt.Sprintf("Non-ROUTE netlink socket (protocol %d) cannot handle address events", s.Protocol()))
@@ -467,11 +472,11 @@ func (s *Socket) HandleAddressEvent(ctx context.Context, idx int32, i inet.Inter
 	}
 	ms := nlmsg.NewMessageSet(origin.PortID, origin.Seq)
 	routeProtocol.AddAddrMessage(ms, typ, idx, i, a)
-	s.SendResponse(ctx, ms)
+	s.sendMessageSet(ctx, ms, group)
 }
 
 // HandleRouteEvent implements inet.NetlinkSocket.HandleRouteEvent.
-func (s *Socket) HandleRouteEvent(ctx context.Context, rt inet.Route, added bool, nlFlags uint16) {
+func (s *Socket) HandleRouteEvent(ctx context.Context, group int, rt inet.Route, added bool, nlFlags uint16) {
 	routeProtocol, ok := s.protocol.(RouteProtocol)
 	if !ok {
 		panic(fmt.Sprintf("Non-ROUTE netlink socket (protocol %d) cannot handle route events", s.Protocol()))
@@ -484,7 +489,7 @@ func (s *Socket) HandleRouteEvent(ctx context.Context, rt inet.Route, added bool
 	origin := inet.NetlinkOriginFromContext(ctx)
 	ms := nlmsg.NewMessageSet(origin.PortID, origin.Seq)
 	routeProtocol.AddRouteMessage(ms, typ, nlFlags, rt, nil /* prefSrc */)
-	s.SendResponse(ctx, ms)
+	s.sendMessageSet(ctx, ms, group)
 }
 
 // Bind implements socket.Socket.Bind.
@@ -559,7 +564,7 @@ func (s *Socket) Shutdown(t *kernel.Task, how int) *syserr.Error {
 }
 
 // GetSockOpt implements socket.Socket.GetSockOpt.
-func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, _ int) (marshal.Marshallable, *syserr.Error) {
+func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, outLen int) (marshal.Marshallable, *syserr.Error) {
 	switch level {
 	case linux.SOL_SOCKET:
 		switch name {
@@ -592,12 +597,21 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch
 		case linux.NETLINK_LIST_MEMBERSHIPS:
 			return &memberships{Uint64: primitive.Uint64(s.groups.Load())}, nil
 
+		case linux.NETLINK_PKTINFO:
+			if outLen < sizeOfInt32 {
+				return nil, syserr.ErrInvalidArgument
+			}
+			var v primitive.Int32
+			if s.pktInfo.Load() {
+				v = 1
+			}
+			return &v, nil
+
 		case linux.NETLINK_BROADCAST_ERROR,
 			linux.NETLINK_CAP_ACK,
 			linux.NETLINK_DUMP_STRICT_CHK,
 			linux.NETLINK_EXT_ACK,
-			linux.NETLINK_NO_ENOBUFS,
-			linux.NETLINK_PKTINFO:
+			linux.NETLINK_NO_ENOBUFS:
 
 			// Not supported.
 		}
@@ -741,13 +755,21 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level int, name int, opt []byte) *sy
 			})
 			return err
 
+		case linux.NETLINK_PKTINFO:
+			// A value shorter than an int disables the option.
+			var v uint32
+			if len(opt) >= sizeOfInt32 {
+				v = hostarch.ByteOrder.Uint32(opt)
+			}
+			s.pktInfo.Store(v != 0)
+			return nil
+
 		case linux.NETLINK_BROADCAST_ERROR,
 			linux.NETLINK_CAP_ACK,
 			linux.NETLINK_DUMP_STRICT_CHK,
 			linux.NETLINK_EXT_ACK,
 			linux.NETLINK_LISTEN_ALL_NSID,
-			linux.NETLINK_NO_ENOBUFS,
-			linux.NETLINK_PKTINFO:
+			linux.NETLINK_NO_ENOBUFS:
 
 			// Not supported.
 		}
@@ -806,11 +828,11 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 		return dst.CopyOutFrom(t, &r)
 	}
 
-	// If MSG_TRUNC is set with a zero byte destination then we still need
-	// to read the message and discard it, or in the case where MSG_PEEK is
-	// set, leave it be. In both cases the full message length must be
-	// returned.
-	if trunc && dst.Addrs.NumBytes() == 0 {
+	// CopyOutFrom does not read from r if the destination has zero bytes. We
+	// still need to read the message and discard it, or in the case where
+	// MSG_PEEK is set, leave it be. If MSG_TRUNC is set, the full message
+	// length must be returned.
+	if dst.Addrs.NumBytes() == 0 {
 		doRead = func() (int64, error) {
 			err := r.Truncate()
 			// Always return zero for bytes read since the destination size is
@@ -830,7 +852,8 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 		if srcPort, err := strconv.ParseUint(r.From.Addr, 10, 32); err == nil {
 			from.PortID = uint32(srcPort)
 		}
-		return int(n), mflags, from, fromLen, socket.ControlMessages{Unix: r.Control}, syserr.FromError(err)
+		cms, cmsFlags := s.controlMessages(r.Control, controlDataLen, s.Passcred())
+		return int(n), mflags | cmsFlags, from, fromLen, cms, syserr.FromError(err)
 	}
 
 	// We'll have to block. Register for notification and keep trying to
@@ -853,7 +876,8 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 			if srcPort, err := strconv.ParseUint(r.From.Addr, 10, 32); err == nil {
 				from.PortID = uint32(srcPort)
 			}
-			return int(n), mflags, from, fromLen, socket.ControlMessages{Unix: r.Control}, syserr.FromError(err)
+			cms, cmsFlags := s.controlMessages(r.Control, controlDataLen, s.Passcred())
+			return int(n), mflags | cmsFlags, from, fromLen, cms, syserr.FromError(err)
 		}
 
 		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
@@ -863,6 +887,33 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 			return 0, 0, nil, 0, socket.ControlMessages{}, syserr.FromError(err)
 		}
 	}
+}
+
+// controlMessages returns the control messages for a received message whose
+// queued control messages are c. passcred is the value of SO_PASSCRED. If
+// controlDataLen is zero and passcred is false, it drops the credentials. It
+// also returns MSG_CTRUNC if the NETLINK_PKTINFO control message does not fit
+// in controlDataLen bytes. This check assumes that NETLINK_PKTINFO is the first
+// control message in the control buffer.
+func (s *Socket) controlMessages(c transport.ControlMessages, controlDataLen uint64, passcred bool) (socket.ControlMessages, int) {
+	// Every queued message carries credentials. As in Linux, recvmsg returns
+	// them, or sets MSG_CTRUNC for them, only if SO_PASSCRED is enabled. If
+	// there is no space for control messages, the credentials only cause
+	// MSG_CTRUNC, so drop them unless SO_PASSCRED is enabled. Otherwise keep
+	// them, so that SO_PASSCRED is checked only once before they are packed.
+	if controlDataLen == 0 && !passcred {
+		c.Credentials = nil
+	}
+	cms := socket.ControlMessages{Unix: c}
+	var mflags int
+	if s.pktInfo.Load() {
+		cms.Netlink.HasPacketInfo = true
+		cms.Netlink.PacketInfo.Group = c.NetlinkGroup
+		if controlDataLen < uint64(linux.SizeOfControlMessageHeader+linux.SizeOfControlMessageNetlinkPacketInfo) {
+			mflags |= linux.MSG_CTRUNC
+		}
+	}
+	return cms, mflags
 }
 
 // kernelSCM implements control.SCMCredentials with credentials that represent
@@ -901,13 +952,21 @@ func (s *Socket) sendBufs(ctx context.Context, bufs [][]byte, cms transport.Cont
 
 // SendResponse sends the kernel's response messages in ms back to userspace.
 func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr.Error {
+	return s.sendMessageSet(ctx, ms, 0 /* group */)
+}
+
+// sendMessageSet sends the kernel's messages in ms to userspace. group is the
+// number (not the bitmask) of the multicast group that the messages are sent
+// to, or 0 for unicast messages.
+func (s *Socket) sendMessageSet(ctx context.Context, ms *nlmsg.MessageSet, group int) *syserr.Error {
 	// Linux combines multiple netlink messages into a single datagram.
 	bufs := make([][]byte, 0, len(ms.Messages))
 	for _, m := range ms.Messages {
 		bufs = append(bufs, m.Finalize())
 	}
 	cms := transport.ControlMessages{
-		Credentials: kernelCreds,
+		Credentials:  kernelCreds,
+		NetlinkGroup: uint32(group),
 	}
 
 	if len(bufs) > 0 {
@@ -1065,7 +1124,8 @@ func (s *Socket) sendMsg(ctx context.Context, src usermem.IOSequence, to []byte,
 				return
 			}
 			cms := transport.ControlMessages{
-				Credentials: control.MakeCreds(kernel.TaskFromContext(ctx)),
+				Credentials:  control.MakeCreds(kernel.TaskFromContext(ctx)),
+				NetlinkGroup: uint32(dstGroup),
 			}
 			ns.(*Socket).sendBufs(ctx, [][]byte{buf}, cms, uint32(s.GetPortID()))
 		})

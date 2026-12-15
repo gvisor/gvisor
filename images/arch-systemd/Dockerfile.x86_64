@@ -8,10 +8,11 @@ ENV container=docker
 # nsfs ioctls gVisor lacks (gvisor.dev/issue/14757).
 RUN systemd-machine-id-setup
 
-# Mask services that do not work in gVisor (networkd/resolved: no
-# NETLINK_PKTINFO, gvisor.dev/issue/13398; sysctl: unwritable /proc/sys) or
-# make no sense in a container (udevd: host device events; getty@tty1: virtual
-# terminals). Unlike Ubuntu, Arch presets enable networkd and resolved.
+# Mask services that do not work in gVisor (networkd: unsupported rtnetlink
+# multicast groups such as RTNLGRP_NEIGH; resolved: no IFA_FLAGS attribute in
+# RTM_NEWADDR; sysctl: unwritable /proc/sys) or make no sense in a container
+# (udevd: host device events; getty@tty1: virtual terminals). Unlike Ubuntu,
+# Arch presets enable networkd and resolved.
 RUN ln -s /dev/null /etc/systemd/system/systemd-networkd.service && \
     ln -s /dev/null /etc/systemd/system/systemd-resolved.service && \
     ln -s /dev/null /etc/systemd/system/systemd-sysctl.service && \

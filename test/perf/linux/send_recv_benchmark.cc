@@ -252,7 +252,8 @@ void BM_RecvmsgWithControlBuf(benchmark::State& state) {
   absl::Notification notification;
   Message send_msg('a');
   // Create a msghdr with a buffer allocated for control messages.
-  Message recv_msg(0, kMessageSize, /*cmsg_sz=*/24);
+  constexpr int kControlSize = 24;
+  Message recv_msg(0, kMessageSize, kControlSize);
 
   ScopedThread t([&send_msg, &send_socket, &notification] {
     while (!notification.HasBeenNotified()) {
@@ -262,6 +263,9 @@ void BM_RecvmsgWithControlBuf(benchmark::State& state) {
 
   int64_t bytes_received = 0;
   for (auto ignored : state) {
+    // recvmsg sets msg_controllen to the length of the control messages that
+    // it received, which is zero.
+    recv_msg.header()->msg_controllen = kControlSize;
     int n = recvmsg(recv_socket.get(), recv_msg.header(), 0);
     if (n == -1 && errno == EINTR) {
       continue;

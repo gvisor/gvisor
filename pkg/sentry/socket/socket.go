@@ -38,11 +38,22 @@ import (
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
-// ControlMessages represents the union of unix control messages and tcpip
-// control messages.
+// ControlMessages represents the union of unix control messages, netlink
+// control messages and tcpip control messages.
 type ControlMessages struct {
-	Unix transport.ControlMessages
-	IP   IPControlMessages
+	Unix    transport.ControlMessages
+	Netlink NetlinkControlMessages
+	IP      IPControlMessages
+}
+
+// NetlinkControlMessages contains socket control messages for netlink sockets.
+// Applications cannot send them with sendmsg.
+type NetlinkControlMessages struct {
+	// HasPacketInfo indicates whether PacketInfo is set.
+	HasPacketInfo bool
+
+	// PacketInfo is the NETLINK_PKTINFO control message.
+	PacketInfo linux.ControlMessageNetlinkPacketInfo
 }
 
 // packetInfoToLinux converts IPPacketInfo from tcpip format to Linux format.
