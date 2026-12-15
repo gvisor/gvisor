@@ -65,6 +65,7 @@ func (dev *uvmDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry
 	}
 	fd.memmapFile.SetFD(int(fd.hostFD))
 	fd.memmapFile.RequireAddrEqualsFileOffset()
+	fd.owner = dev.nvp.newFileOwner(ctx)
 	return &fd.vfsfd, nil
 }
 
@@ -83,6 +84,8 @@ type uvmFD struct {
 	containerName string
 	hostFD        int32
 	memmapFile    uvmFDMemmapFile
+	// owner is the container that can use the file. It is immutable.
+	owner *fileOwner
 
 	queue waiter.Queue
 
@@ -97,6 +100,7 @@ type uvmFD struct {
 func (fd *uvmFD) Release(context.Context) {
 	fdnotifier.RemoveFD(fd.hostFD)
 	fd.queue.Notify(waiter.EventHUp)
+	fd.dev.nvp.dropFileOwner(fd.owner)
 	fd.memmapFile.MappableRelease()
 }
 
@@ -130,16 +134,19 @@ func (fd *uvmFD) Epollable() bool {
 
 // Ioctl implements vfs.FileDescriptionImpl.Ioctl.
 func (fd *uvmFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
-	return uvmIoctl(ctx, fd.dev.nvp, fd.hostFD, fd, nil /* toolsFD */, args)
+	return uvmIoctl(ctx, fd.dev.nvp, fd.hostFD, fd.owner, fd, nil /* toolsFD */, args)
 }
 
-func uvmIoctl(ctx context.Context, nvp *nvproxy, hostFD int32, fd *uvmFD, toolsFD *uvmToolsFD, args arch.SyscallArguments) (uintptr, error) {
+func uvmIoctl(ctx context.Context, nvp *nvproxy, hostFD int32, owner *fileOwner, fd *uvmFD, toolsFD *uvmToolsFD, args arch.SyscallArguments) (uintptr, error) {
 	cmd := args[1].Uint()
 	argPtr := args[2].Pointer()
 
 	t := kernel.TaskFromContext(ctx)
 	if t == nil {
 		panic("Ioctl should be called from a task context")
+	}
+	if !nvp.canUseFile(ctx, owner) {
+		return 0, linuxerr.EPERM
 	}
 
 	if ctx.IsLogging(log.Debug) {
@@ -248,6 +255,9 @@ func uvmMMInitialize(ui *uvmIoctlState) (uintptr, error) {
 	if !ok {
 		return 0, uvmFailWithStatus(ui, &ioctlParams, nvgpu.NV_ERR_INVALID_ARGUMENT)
 	}
+	if !ui.nvp.canUseFile(ui.ctx, uvmFile.owner) {
+		return 0, linuxerr.EPERM
+	}
 
 	origFD := ioctlParams.UvmFD
 	ioctlParams.UvmFD = uvmFile.hostFD
@@ -269,16 +279,29 @@ func uvmMMInitialize(ui *uvmIoctlState) (uintptr, error) {
 	return n, nil
 }
 
-func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
+// uvmIoctlHasFrontendFD handles an ioctl whose parameters have the file
+// descriptor of a frontend device and the handle of a client. The host driver
+// does not use the file descriptor to check that the request can use the
+// client, so a client that the container did not allocate is refused here.
+func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDClientAndStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
 	var ioctlParamsValue Params
 	ioctlParams := PtrParams(&ioctlParamsValue)
 	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
 		return 0, err
 	}
+	// The handle is null when the request does not name a client.
+	unlock := func() {}
+	if clientH := ioctlParams.GetClient(); clientH.Val != nvgpu.NV01_NULL_OBJECT {
+		var ok bool
+		if unlock, ok = ui.nvp.lockClients(ui.ctx, clientH); !ok {
+			return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+		}
+	}
 
 	origFD := ioctlParams.GetFrontendFD()
 	if origFD < 0 {
 		n, err := uvmIoctlInvoke(ui, ioctlParams)
+		unlock()
 		if err != nil {
 			return n, err
 		}
@@ -290,16 +313,24 @@ func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Param
 
 	ctlFileGeneric, _ := ui.t.FDTable().Get(origFD)
 	if ctlFileGeneric == nil {
+		unlock()
 		return 0, linuxerr.EINVAL
 	}
+	// The file is released after unlock: its release can free clients.
 	defer ctlFileGeneric.DecRef(ui.ctx)
 	ctlFile, ok := ctlFileGeneric.Impl().(*frontendFD)
 	if !ok {
+		unlock()
 		return 0, linuxerr.EINVAL
+	}
+	if !ui.nvp.canUseFile(ui.ctx, ctlFile.owner) {
+		unlock()
+		return 0, linuxerr.EPERM
 	}
 
 	ioctlParams.SetFrontendFD(ctlFile.hostFD)
 	n, err := uvmIoctlInvoke(ui, ioctlParams)
+	unlock()
 	ioctlParams.SetFrontendFD(origFD)
 	if err != nil {
 		return n, err

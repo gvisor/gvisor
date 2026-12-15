@@ -15,9 +15,11 @@
 package nvproxy
 
 import (
+	"cmp"
 	goContext "context"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
@@ -54,6 +56,81 @@ func AnyFrontendDevicesOpen(vfsObj *vfs.VirtualFilesystem) bool {
 	nvp.fdsMu.Lock()
 	defer nvp.fdsMu.Unlock()
 	return len(nvp.frontendFDs) != 0
+}
+
+// RestoreContainerIDs replaces the container ID that each client and
+// each file has from the checkpoint with the ID that newContainerIDs has
+// for it. newContainerIDs has the IDs of the containers that have tasks. A
+// client or a file with an ID that is not in newContainerIDs belongs to no
+// container afterwards: its container has no task to use it, and a
+// container with the same name can have replaced it. The same is true for
+// the clients and the files of two containers that have the same new ID,
+// so that they do not become clients and files of one container.
+func RestoreContainerIDs(vfsObj *vfs.VirtualFilesystem, newContainerIDs map[string]string) {
+	if nvp := nvproxyFromVFS(vfsObj); nvp != nil {
+		nvp.restoreContainerIDs(newContainerIDs)
+	}
+}
+
+func (nvp *nvproxy) restoreContainerIDs(newContainerIDs map[string]string) {
+	numOld := make(map[string]int)
+	for _, newID := range newContainerIDs {
+		numOld[newID]++
+	}
+	restore := func(containerID string) string {
+		if containerID == "" {
+			return ""
+		}
+		newID := newContainerIDs[containerID]
+		if numOld[newID] > 1 {
+			return ""
+		}
+		return newID
+	}
+	nvp.clientsMu.Lock()
+	defer nvp.clientsMu.Unlock()
+	for _, client := range nvp.clients {
+		client.containerID = restore(client.containerID)
+	}
+	for owner := range nvp.fileOwners {
+		owner.containerID = restore(owner.containerID)
+	}
+}
+
+// registerFDOrder returns the frontendFDs in fds that are registered to
+// another frontendFD with NV_ESC_REGISTER_FD, in an order in which the host
+// driver accepts the registrations again. The host driver refuses a
+// registration to a file that is itself registered, so a file comes before
+// the file that it is registered to.
+func registerFDOrder(fds []*frontendFD) []*frontendFD {
+	// depths has, for each file, the number of registrations between the
+	// file and the file at the end of its chain.
+	depths := make(map[*frontendFD]int)
+	var depth func(fd *frontendFD) int
+	depth = func(fd *frontendFD) int {
+		if d, ok := depths[fd]; ok {
+			return d
+		}
+		// This value stops the recursion at a cycle, which the host driver
+		// does not allow.
+		depths[fd] = 0
+		d := 0
+		if ctlFD := fd.memmapFile.ctlFD; ctlFD != nil {
+			d = depth(ctlFD) + 1
+		}
+		depths[fd] = d
+		return d
+	}
+	var registered []*frontendFD
+	for _, fd := range fds {
+		if depth(fd) != 0 {
+			registered = append(registered, fd)
+		}
+	}
+	slices.SortStableFunc(registered, func(a, b *frontendFD) int {
+		return cmp.Compare(depths[b], depths[a])
+	})
+	return registered
 }
 
 // DeviceRemapID identifies a device for remapping across save/restore.
@@ -252,7 +329,24 @@ func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
 		for fd := range nvp.frontendFDs {
 			fd.load(ctx)
 		}
+		// Register the files again that were registered with
+		// NV_ESC_REGISTER_FD. Without the registration, the host driver
+		// and nvproxy do not agree on the file that owns a client.
+		fds := make([]*frontendFD, 0, len(nvp.frontendFDs))
+		for fd := range nvp.frontendFDs {
+			fds = append(fds, fd)
+		}
+		for _, fd := range registerFDOrder(fds) {
+			if err := registerFDOnHost(fd.hostFD, fd.memmapFile.ctlFD.hostFD); err != nil {
+				panic(fmt.Sprintf("nvproxy: failed to register a file again with NV_ESC_REGISTER_FD: %v", err))
+			}
+		}
 	}()
+
+	// Do not allocate an object again that names a client that no longer
+	// exists, was replaced, or does not belong to the container of the
+	// object.
+	nvp.dropObjectsNamingLostClients(context.Background())
 
 	// Produce a topological sort of all live objects so that we can restore
 	// each object before its dependents. Algorithm adapted from Cormen et al.,

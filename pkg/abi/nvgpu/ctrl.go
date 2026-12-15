@@ -728,6 +728,46 @@ const (
 	NV2080_CTRL_CMD_GPU_EXEC_REG_OPS                     = 0x20800122
 )
 
+// NV0000_CTRL_CLIENT_SET_INHERITED_SHARE_POLICY_PARAMS is the parameter type
+// for NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY, from
+// src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000client.h.
+//
+// +marshal
+type NV0000_CTRL_CLIENT_SET_INHERITED_SHARE_POLICY_PARAMS struct {
+	_           structs.HostLayout
+	SharePolicy RS_SHARE_POLICY
+}
+
+// OtherClients implements HasOtherClients.OtherClients. The driver does not
+// look up the target client of a policy that revokes; see
+// cliresCtrlCmdClientShareObject_IMPL() in
+// src/nvidia/src/kernel/rmapi/client_resource.c.
+func (p *NV0000_CTRL_CLIENT_SET_INHERITED_SHARE_POLICY_PARAMS) OtherClients() []Handle {
+	if p.SharePolicy.Action&RS_SHARE_ACTION_FLAG_REVOKE != 0 {
+		return nil
+	}
+	return p.SharePolicy.OtherClients()
+}
+
+// NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS is the parameter type for
+// NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND, from
+// src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gr.h.
+//
+// +marshal
+type NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS struct {
+	_         structs.HostLayout
+	HClient   Handle
+	HChannel  Handle
+	VMemPtr   uint64
+	ZcullMode uint32
+	Pad       [4]byte
+}
+
+// OtherClients implements HasOtherClients.OtherClients.
+func (p *NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS) OtherClients() []Handle {
+	return []Handle{p.HClient}
+}
+
 // From src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gr.h:
 const (
 	NV2080_CTRL_CMD_GR_GET_INFO                      = 0x20801201

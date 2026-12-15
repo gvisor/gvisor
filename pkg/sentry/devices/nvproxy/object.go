@@ -15,10 +15,16 @@
 package nvproxy
 
 import (
+	"cmp"
+	"slices"
+
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // object tracks a driver object.
@@ -161,17 +167,19 @@ func (nvp *nvproxy) objDup(ctx context.Context, clientDst, clientSrc *rootClient
 	nvp.objAdd(ctx, clientDst, dstH, oSrc.class, oDst, parentDstH)
 }
 
-// getClientWithLock returns the rootClient with the given handle.
+// getClientWithLock returns the rootClient with the given handle, if the
+// container of ctx can use it. The host driver does not free the client
+// while objsMu is locked, so it cannot use the handle again for a client of
+// another container.
 //
 // Postconditions:
 // - rootClient.objsMu is locked, if client is non-nil
 // - the caller must call the returned unlock function when done using client
 func (nvp *nvproxy) getClientWithLock(ctx context.Context, clientH nvgpu.Handle) (*rootClient, func()) {
-	nvp.clientsMu.RLock()
-	client := nvp.clients[clientH]
-	nvp.clientsMu.RUnlock()
+	containerID, _ := containerIDFromContext(ctx)
+	client := nvp.clientOfContainer(containerID, clientH)
 	if client == nil {
-		ctx.Warningf("nvproxy: failed to get client with unknown handle %v", clientH)
+		ctx.Warningf("nvproxy: container %q cannot use the client %v", containerID, clientH)
 		return nil, nil
 	}
 	client.objsMu.Lock()
@@ -183,18 +191,18 @@ func (nvp *nvproxy) getClientWithLock(ctx context.Context, clientH nvgpu.Handle)
 	return client, client.objsMu.Unlock
 }
 
-// getClientsWithLock returns the rootClients with the given handles.
+// getClientsWithLock returns the rootClients with the given handles, if the
+// container of ctx can use them.
 //
 // Postconditions:
 // - rootClient.objsMu is locked for both clients, if clients are non-nil
 // - the caller must call the returned unlock function when done using clients
 func (nvp *nvproxy) getClientsWithLock(ctx context.Context, clientH1, clientH2 nvgpu.Handle) (*rootClient, *rootClient, func()) {
-	nvp.clientsMu.RLock()
-	client1 := nvp.clients[clientH1]
-	client2 := nvp.clients[clientH2]
-	nvp.clientsMu.RUnlock()
+	containerID, _ := containerIDFromContext(ctx)
+	client1 := nvp.clientOfContainer(containerID, clientH1)
+	client2 := nvp.clientOfContainer(containerID, clientH2)
 	if client1 == nil || client2 == nil {
-		ctx.Warningf("nvproxy: failed to get clients with unknown handles %v (%p) and %v (%p)", clientH1, client1, clientH2, client2)
+		ctx.Warningf("nvproxy: container %q cannot use the clients %v (%p) and %v (%p)", containerID, clientH1, client1, clientH2, client2)
 		return nil, nil, nil
 	}
 	// To avoid deadlock, choose locking order based on the numerical values of
@@ -330,6 +338,88 @@ type rmAllocObject struct {
 	object
 
 	params capturedRmAllocParams
+
+	// otherClients are the clients other than object.client that the
+	// allocation parameters name. otherClients is immutable.
+	otherClients []clientRef
+}
+
+// clientRef identifies a client that the allocation parameters of an object
+// name. The handle alone does not, because the host driver can use the
+// handle of a freed client again.
+//
+// +stateify savable
+type clientRef struct {
+	handle nvgpu.Handle
+	id     uint64
+}
+
+// clientRefs returns a clientRef for each of the given handles. The
+// clientRef of a handle that names no client has an id that no client has.
+func (nvp *nvproxy) clientRefs(clients []nvgpu.Handle) []clientRef {
+	nvp.clientsMu.RLock()
+	defer nvp.clientsMu.RUnlock()
+	refs := make([]clientRef, 0, len(clients))
+	for _, clientH := range clients {
+		ref := clientRef{handle: clientH}
+		if client := nvp.clients[clientH]; client != nil {
+			ref.id = client.id
+		}
+		refs = append(refs, ref)
+	}
+	return refs
+}
+
+// otherClientsUsable returns true if each client that the allocation
+// parameters of o name still exists and belongs to the container of the
+// client of o.
+//
+// Precondition: nvp.clientsMu must be locked.
+func (nvp *nvproxy) otherClientsUsable(o *rmAllocObject) bool {
+	containerID := o.client.containerID
+	for _, ref := range o.otherClients {
+		other := nvp.clients[ref.handle]
+		if other == nil || other.id != ref.id || containerID == "" || other.containerID != containerID {
+			return false
+		}
+	}
+	return true
+}
+
+// dropObjectsNamingLostClients removes each object whose allocation parameters
+// name a client that otherClientsUsable refuses, and the objects that depend
+// on it. A restore must not allocate such an object again: the handle can
+// now be of a client of another container.
+//
+// Precondition: no other goroutine uses nvp.
+func (nvp *nvproxy) dropObjectsNamingLostClients(ctx context.Context) {
+	type lostObject struct {
+		client *rootClient
+		handle nvgpu.Handle
+	}
+	var lost []lostObject
+	nvp.clientsMu.RLock()
+	for _, client := range nvp.clients {
+		for h, obj := range client.resources {
+			if o, ok := obj.impl.(*rmAllocObject); ok && !nvp.otherClientsUsable(o) {
+				lost = append(lost, lostObject{client, h})
+			}
+		}
+	}
+	nvp.clientsMu.RUnlock()
+	for _, l := range lost {
+		l.client.objsMu.Lock()
+		var releases []func()
+		// The object can be gone already, as a dependent of another one.
+		if obj, ok := l.client.resources[l.handle]; ok {
+			ctx.Warningf("nvproxy: dropping the object %v:%v (class %v), which names a client that no longer exists or is of another container", l.client.handle, l.handle, obj.class)
+			releases = nvp.objFree(ctx, l.client, l.handle)
+		}
+		l.client.objsMu.Unlock()
+		for _, release := range releases {
+			release()
+		}
+	}
 }
 
 func newRmAllocObject[Params any](fd *frontendFD, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *Params) *rmAllocObject {
@@ -371,6 +461,24 @@ type rootClient struct {
 	released     bool
 
 	params capturedRmAllocParams
+
+	// id is different for each client, also for clients that have the same
+	// handle one after the other. id is immutable.
+	id uint64
+
+	// containerID is the ID of the container of the task that allocated the
+	// client. It is empty if that container is not known or was destroyed,
+	// or if a restore found no container for the client.
+	// containerID is protected by nvproxy.clientsMu.
+	containerID string
+
+	// freeMu is locked for writing while the host driver frees the client.
+	// It is locked for reading during a request to the host driver that
+	// locked the client with lockClients.
+	freeMu sync.RWMutex `state:"nosave"`
+	// freed is true if the host driver freed the client.
+	// +checklocks:freeMu
+	freed bool
 }
 
 func newRootClient[Params any](fd *frontendFD, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *Params) *rootClient {
@@ -380,13 +488,193 @@ func newRootClient[Params any](fd *frontendFD, ioctlParams *nvgpu.NVOS64_PARAMET
 	}
 }
 
+// containerIDFromContext returns the ID of the container of the task of ctx.
+// Containers with the same name have different IDs. It returns false if ctx
+// has no task, or if the task has no container ID.
+func containerIDFromContext(ctx context.Context) (string, bool) {
+	t := kernel.TaskFromContext(ctx)
+	if t == nil {
+		return "", false
+	}
+	containerID := t.ContainerID()
+	return containerID, containerID != ""
+}
+
+// clientOfContainer returns the client with the handle clientH if a task of
+// the container with the ID containerID allocated it, and nil if not. The
+// host driver does not always check that a request can use the clients that
+// it names, or it only checks that they are of the same process, and the
+// containers share the process of the sentry. nvproxy thus checks each
+// client that a request names. A handle that nvproxy does not know is
+// refused, because it can be the handle of a client outside the sandbox.
+func (nvp *nvproxy) clientOfContainer(containerID string, clientH nvgpu.Handle) *rootClient {
+	nvp.clientsMu.RLock()
+	defer nvp.clientsMu.RUnlock()
+	client := nvp.clients[clientH]
+	if client == nil || containerID == "" || client.containerID != containerID {
+		return nil
+	}
+	return client
+}
+
+// fileOwner is the container that can use a frontend or UVM file. It is the
+// container of the task that opened the file. The host driver keeps state
+// for a file that a request does not name with a client: the clients of the
+// file, its events, its memory mappings, its UVM address space. A container
+// can pass a file to another container, for example through a socket in a
+// volume that they share, so nvproxy refuses each ioctl and mmap on a file
+// by a container that did not open it.
+//
+// +stateify savable
+type fileOwner struct {
+	// containerID is empty if the container is not known or was destroyed,
+	// or if a restore found no container for the file.
+	// containerID is protected by nvproxy.clientsMu.
+	containerID string
+}
+
+// newFileOwner returns the fileOwner of a file that the task of ctx opens.
+func (nvp *nvproxy) newFileOwner(ctx context.Context) *fileOwner {
+	owner := &fileOwner{}
+	owner.containerID, _ = containerIDFromContext(ctx)
+	nvp.clientsMu.Lock()
+	defer nvp.clientsMu.Unlock()
+	nvp.fileOwners[owner] = struct{}{}
+	return owner
+}
+
+// dropFileOwner removes the fileOwner of a file that is released.
+func (nvp *nvproxy) dropFileOwner(owner *fileOwner) {
+	nvp.clientsMu.Lock()
+	defer nvp.clientsMu.Unlock()
+	delete(nvp.fileOwners, owner)
+}
+
+// isFileOfContainer returns true if the container with the ID containerID
+// opened the file of owner.
+func (nvp *nvproxy) isFileOfContainer(containerID string, owner *fileOwner) bool {
+	nvp.clientsMu.RLock()
+	defer nvp.clientsMu.RUnlock()
+	return owner != nil && containerID != "" && owner.containerID == containerID
+}
+
+// canUseFile returns true if the container of ctx opened the file of owner.
+// It logs a refusal.
+func (nvp *nvproxy) canUseFile(ctx context.Context, owner *fileOwner) bool {
+	containerID, _ := containerIDFromContext(ctx)
+	if nvp.isFileOfContainer(containerID, owner) {
+		return true
+	}
+	ctx.Warningf("nvproxy: container %q cannot use a file that it did not open", containerID)
+	return false
+}
+
+// DisownContainer makes the clients and the files of the container with the
+// ID containerID belong to no container. A client or a file can stay alive
+// after its container if another container has the file. Without this, a
+// new container with the same ID could use it.
+func DisownContainer(vfsObj *vfs.VirtualFilesystem, containerID string) {
+	if nvp := nvproxyFromVFS(vfsObj); nvp != nil {
+		nvp.disownContainer(containerID)
+	}
+}
+
+func (nvp *nvproxy) disownContainer(containerID string) {
+	nvp.clientsMu.Lock()
+	defer nvp.clientsMu.Unlock()
+	for _, client := range nvp.clients {
+		if client.containerID == containerID {
+			client.containerID = ""
+		}
+	}
+	for owner := range nvp.fileOwners {
+		if owner.containerID == containerID {
+			owner.containerID = ""
+		}
+	}
+}
+
+// lockClients checks that the container of ctx can use each of the clients
+// with the given handles. If it can, lockClients returns a function that
+// must be called after the request to the host driver. Until then the host
+// driver does not free these clients, so it cannot use their handles again
+// for clients of another container. Do not access the memory of the
+// application until then.
+func (nvp *nvproxy) lockClients(ctx context.Context, clients ...nvgpu.Handle) (func(), bool) {
+	containerID, ok := containerIDFromContext(ctx)
+	if !ok {
+		ctx.Warningf("nvproxy: a request with no container cannot name the clients %v", clients)
+		return nil, false
+	}
+	return nvp.lockClientsOfContainer(ctx, containerID, clients...)
+}
+
+// lockClientsOfContainer is lockClients for the container with the ID
+// containerID.
+func (nvp *nvproxy) lockClientsOfContainer(ctx context.Context, containerID string, clients ...nvgpu.Handle) (func(), bool) {
+	if len(clients) == 1 {
+		client := nvp.lockClient(ctx, containerID, clients[0])
+		if client == nil {
+			return nil, false
+		}
+		return client.freeMu.RUnlock, true
+	}
+	clients = clientLockOrder(clients)
+	locked := make([]*rootClient, 0, len(clients))
+	unlock := func() {
+		for _, client := range locked {
+			client.freeMu.RUnlock()
+		}
+	}
+	for _, clientH := range clients {
+		client := nvp.lockClient(ctx, containerID, clientH)
+		if client == nil {
+			unlock()
+			return nil, false
+		}
+		locked = append(locked, client)
+	}
+	return unlock, true
+}
+
+// clientLockOrder returns the handles in clients in the order in which their
+// clients are locked, with each handle once. The order is the same for all
+// requests, so that requests that wait for the same clients cannot wait for
+// each other. A handle is not locked twice, because a second read lock can
+// wait behind a writer that waits for the first one.
+func clientLockOrder(clients []nvgpu.Handle) []nvgpu.Handle {
+	clients = slices.Clone(clients)
+	slices.SortFunc(clients, func(a, b nvgpu.Handle) int { return cmp.Compare(a.Val, b.Val) })
+	return slices.Compact(clients)
+}
+
+// lockClient returns the client with the handle clientH, with freeMu locked
+// for reading, if the container with the ID containerID can use it. If not,
+// it returns nil.
+func (nvp *nvproxy) lockClient(ctx context.Context, containerID string, clientH nvgpu.Handle) *rootClient {
+	client := nvp.clientOfContainer(containerID, clientH)
+	if client != nil {
+		client.freeMu.RLock()
+		if !client.freed {
+			return client
+		}
+		client.freeMu.RUnlock()
+	}
+	ctx.Warningf("nvproxy: container %q cannot use the client %v", containerID, clientH)
+	return nil
+}
+
 // Release implements objectImpl.Release.
 func (c *rootClient) Release(ctx context.Context) func() {
 	c.released = true
 	c.nvp.clientsMu.Lock()
 	defer c.nvp.clientsMu.Unlock()
 	delete(c.params.fd.clients, c)
-	delete(c.nvp.clients, c.handle)
+	// The host driver can use the handle again as soon as it frees the
+	// client, so the handle can be of another client now.
+	if c.nvp.clients[c.handle] == c {
+		delete(c.nvp.clients, c.handle)
+	}
 	return nil
 }
 
