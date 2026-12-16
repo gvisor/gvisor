@@ -54,8 +54,8 @@ type SockOpt struct {
 //
 // Note the following socket options are supported but do not need syscalls to
 // the host, so do not appear on this list:
-//   - SO_TYPE, SO_PROTOCOL, SO_DOMAIN are handled at the syscall level in
-//     syscalls/sys_socket.go.
+//   - SO_TYPE, SO_PROTOCOL, SO_DOMAIN, SO_COOKIE are handled at the syscall
+//     level in syscalls/sys_socket.go.
 //   - SO_SNDTIMEOU, SO_RCVTIMEO are handled internally by setting the embedded
 //     socket.SendReceiveTimeout.
 var SockOpts = []SockOpt{

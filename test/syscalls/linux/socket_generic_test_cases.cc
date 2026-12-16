@@ -943,6 +943,8 @@ TEST_P(AllSocketPairTest, GetSockoptCookie) {
     EXPECT_EQ(optlen, sizeof(cookie));
     EXPECT_NE(cookie, 0);
 
+    MaybeSave();
+
     uint64_t again = 0;
     ASSERT_THAT(getsockopt(fd, SOL_SOCKET, SO_COOKIE, &again, &optlen),
                 SyscallSucceeds());
