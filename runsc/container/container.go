@@ -36,6 +36,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/ext4"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
@@ -1329,6 +1330,9 @@ func createGoferConf(overlayMedium config.OverlayMedium, overlaySize string, mou
 		if overlayMedium.IsBackedByAnon() {
 			return specutils.GoferMountConf{Lower: lower, Upper: specutils.AnonOverlay, Size: overlaySize}, nil
 		}
+		if overlayMedium.IsBackedByExt4() {
+			return specutils.GoferMountConf{Lower: lower, Upper: specutils.Ext4Overlay, Size: overlaySize}, nil
+		}
 		return specutils.GoferMountConf{}, fmt.Errorf("unexpected overlay medium %q", overlayMedium)
 	}
 }
@@ -1415,8 +1419,12 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
 	if err != nil {
 		return nil, err
 	}
+	var imaTargets []*os.File
 	if filestore != nil {
 		goferFilestores = append(goferFilestores, filestore)
+		if !rootfsConf.IsExt4Overlay() {
+			imaTargets = append(imaTargets, filestore)
+		}
 	}
 
 	// Then handle all the bind mounts.
@@ -1433,9 +1441,12 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
 		}
 		if filestore != nil {
 			goferFilestores = append(goferFilestores, filestore)
+			if !mountConf.IsExt4Overlay() {
+				imaTargets = append(imaTargets, filestore)
+			}
 		}
 	}
-	for _, filestore := range goferFilestores {
+	for _, filestore := range imaTargets {
 		// Perform this work around outside the sandbox. The sandbox may already be
 		// running with seccomp filters that do not allow this.
 		hostmm.IMAWorkAroundForMemFile(filestore.Fd())
@@ -1452,9 +1463,135 @@ func (c *Container) createGoferFilestore(goferRootfs string, ovlConf config.Over
 		return c.createGoferFilestoreInSelf(goferRootfs, mountSrc, mountHints)
 	case specutils.AnonOverlay:
 		return c.createGoferFilestoreInDir(goferRootfs, ovlConf.Medium().HostFileDir())
+	case specutils.Ext4Overlay:
+		switch {
+		case ovlConf.Medium().IsBackedByExt4Dir():
+			return c.openOrFormatExt4ImageInDir(ovlConf.Medium().Ext4ImageDir(), goferConf.Size)
+		case ovlConf.Medium().IsBackedByExt4File():
+			return c.openOrFormatExt4Image(ovlConf.Medium().Ext4ImagePath(), goferConf.Size)
+		default:
+			return nil, fmt.Errorf("ext4 overlay requested without ext4 image path in --overlay2 (%q)", ovlConf.Medium())
+		}
 	default:
 		return nil, fmt.Errorf("unexpected upper layer with filestore %s", goferConf)
 	}
+}
+
+func parseExt4ImageSize(sizeStr string) (uint64, error) {
+	if sizeStr == "" {
+		return ext4.DefaultFormatSizeBytes, nil
+	}
+	s := strings.TrimSpace(sizeStr)
+	mult := uint64(1)
+	if len(s) > 0 {
+		switch s[len(s)-1] {
+		case 'k', 'K':
+			mult = 1 << 10
+			s = s[:len(s)-1]
+		case 'm', 'M':
+			mult = 1 << 20
+			s = s[:len(s)-1]
+		case 'g', 'G':
+			mult = 1 << 30
+			s = s[:len(s)-1]
+		}
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || n == 0 {
+		return 0, fmt.Errorf("invalid ext4 overlay size %q", sizeStr)
+	}
+	if n > math.MaxInt64/mult {
+		return 0, fmt.Errorf("ext4 overlay size %q overflows int64", sizeStr)
+	}
+	return n * mult, nil
+}
+
+func (c *Container) openOrFormatExt4Image(imgPath, sizeStr string) (*os.File, error) {
+	fd, err := unix.Open(imgPath, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("opening ext4 overlay image %q: %w", imgPath, err)
+	}
+	return finalizeExt4ImageFD(fd, imgPath, sizeStr, false /* enforcePrivateMode */)
+}
+
+func (c *Container) openOrFormatExt4ImageInDir(imgDir, sizeStr string) (*os.File, error) {
+	if c.ID == "" || strings.Contains(c.ID, "/") || c.ID == "." || c.ID == ".." {
+		return nil, fmt.Errorf("invalid container ID %q for ext4-dir overlay image", c.ID)
+	}
+	// Strip any trailing slash so O_NOFOLLOW rejects symlink directories on Linux.
+	cleanDir := path.Clean(imgDir)
+	dirFD, err := unix.Open(cleanDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, fmt.Errorf("opening ext4 overlay directory %q: %w", cleanDir, err)
+	}
+	defer unix.Close(dirFD)
+
+	fileName := ".gvisor.ext4." + c.ID
+	fd, err := unix.Openat2(dirFD, fileName, &unix.OpenHow{
+		Flags:   unix.O_RDWR | unix.O_CREAT | unix.O_CLOEXEC | unix.O_NOFOLLOW | unix.O_NONBLOCK,
+		Mode:    0600,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("opening ext4 overlay image %q in %q: %w", fileName, cleanDir, err)
+	}
+	return finalizeExt4ImageFD(fd, path.Join(cleanDir, fileName), sizeStr, true /* enforcePrivateMode */)
+}
+
+func finalizeExt4ImageFD(fd int, imgPath, sizeStr string, enforcePrivateMode bool) (*os.File, error) {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("fstat ext4 overlay image %q: %w", imgPath, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("ext4 overlay image %q is not a regular file (mode %#o)", imgPath, st.Mode)
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("locking ext4 overlay image %q (already in use?): %w", imgPath, err)
+	}
+	// Re-stat after acquiring the exclusive flock so size, link count, owner,
+	// and permissions cannot be stale from a concurrent formatter.
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("post-lock fstat ext4 overlay image %q: %w", imgPath, err)
+	}
+	if st.Nlink != 1 {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("ext4 overlay image %q has unexpected link count %d (want 1)", imgPath, st.Nlink)
+	}
+	if enforcePrivateMode {
+		if st.Uid != uint32(os.Geteuid()) {
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("ext4 overlay image %q is owned by uid %d (want %d)", imgPath, st.Uid, os.Geteuid())
+		}
+		if st.Mode&0077 != 0 {
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("ext4 overlay image %q has overly permissive mode %#o (want 0600)", imgPath, st.Mode&07777)
+		}
+	}
+	f := os.NewFile(uintptr(fd), imgPath)
+	if st.Size == 0 {
+		sizeBytes, err := parseExt4ImageSize(sizeStr)
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		if err := ext4.FormatFile(f, ext4.FormatOptions{
+			SizeBytes: sizeBytes,
+			Label:     "gvisor-upper",
+		}); err != nil {
+			_ = f.Truncate(0)
+			f.Close()
+			return nil, fmt.Errorf("formatting ext4 overlay image %q: %w", imgPath, err)
+		}
+		log.Infof("Formatted new sparse ext4 overlay image %q (%d bytes)", imgPath, sizeBytes)
+	} else {
+		log.Infof("Reusing existing ext4 overlay image %q (%d bytes)", imgPath, st.Size)
+	}
+	return f, nil
 }
 
 func (c *Container) createGoferFilestoreInSelf(goferRootfs string, mountSrc string, mountHints *sentryapi.PodMountHints) (*os.File, error) {

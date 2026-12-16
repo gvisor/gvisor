@@ -1427,3 +1427,62 @@ func TestIsFlagExplicitlySet(t *testing.T) {
 		})
 	}
 }
+
+type ext4Overlay2TestCase struct {
+	val     string
+	wantErr bool
+	wantImg string
+	wantDir string
+	wantSz  string
+}
+
+func (tc ext4Overlay2TestCase) run(t *testing.T) {
+	var ovl Overlay2
+	err := ovl.Set(tc.val)
+	if (err != nil) != tc.wantErr {
+		t.Fatalf("Overlay2.Set(%q) = %v, wantErr=%v", tc.val, err, tc.wantErr)
+	}
+	if tc.wantErr {
+		return
+	}
+	if !ovl.Medium().IsBackedByExt4() {
+		t.Fatalf("expected IsBackedByExt4() == true")
+	}
+	if tc.wantDir != "" {
+		if !ovl.Medium().IsBackedByExt4Dir() || ovl.Medium().IsBackedByExt4File() {
+			t.Fatalf("expected IsBackedByExt4Dir()==true && IsBackedByExt4File()==false")
+		}
+		if got := ovl.Medium().Ext4ImageDir(); got != tc.wantDir {
+			t.Errorf("Ext4ImageDir() = %q, want %q", got, tc.wantDir)
+		}
+	} else {
+		if ovl.Medium().IsBackedByExt4Dir() || !ovl.Medium().IsBackedByExt4File() {
+			t.Fatalf("expected IsBackedByExt4File()==true && IsBackedByExt4Dir()==false")
+		}
+		if got := ovl.Medium().Ext4ImagePath(); got != tc.wantImg {
+			t.Errorf("Ext4ImagePath() = %q, want %q", got, tc.wantImg)
+		}
+	}
+	if got := ovl.RootOverlaySize(); got != tc.wantSz {
+		t.Errorf("RootOverlaySize() = %q, want %q", got, tc.wantSz)
+	}
+	if got := ovl.String(); got != tc.val {
+		t.Errorf("String() = %q, want %q", got, tc.val)
+	}
+}
+
+func TestOverlay2Ext4(t *testing.T) {
+	cases := []ext4Overlay2TestCase{
+		{val: "root:ext4=/tmp/upper.ext4", wantImg: "/tmp/upper.ext4"},
+		{val: "root:ext4=/tmp/upper.ext4,size=1G", wantImg: "/tmp/upper.ext4", wantSz: "1G"},
+		{val: "root:ext4=relative.ext4", wantErr: true},
+		{val: "all:ext4=/tmp/upper.ext4", wantErr: true},
+		{val: "root:ext4-dir=/var/lib/gvisor-ext4", wantDir: "/var/lib/gvisor-ext4"},
+		{val: "root:ext4-dir=/var/lib/gvisor-ext4,size=2G", wantDir: "/var/lib/gvisor-ext4", wantSz: "2G"},
+		{val: "root:ext4-dir=relative/dir", wantErr: true},
+		{val: "all:ext4-dir=/var/lib/gvisor-ext4", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.val, tc.run)
+	}
+}

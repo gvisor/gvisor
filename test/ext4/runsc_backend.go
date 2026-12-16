@@ -33,7 +33,10 @@ import (
 
 // ExpectedRunscCaps is the capability bitmask required to pass on
 // RunscOverlayBackend.
-const ExpectedRunscCaps ext4test.Capability = 0
+const ExpectedRunscCaps ext4test.Capability = ext4test.CapRunscOverlay |
+	ext4test.CapJBD2Commit |
+	ext4test.CapNamespace |
+	ext4test.CapSaveRestore
 
 // RunscOverlayBackend implements ext4test.Backend by launching a real runsc
 // sandbox configured with `--overlay2=root:ext4=<imgPath>` and driving it via

@@ -153,7 +153,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 		"* 'none' to turn overlay mode off\n"+
 		"* {mount}:{medium}[,size={size}], where\n"+
 		"    'mount' can be 'root' or 'all'\n"+
-		"    'medium' can be 'memory', 'self' or 'dir=/abs/dir/path' in which filestore will be created\n"+
+		"    'medium' can be 'memory', 'self', 'dir=/abs/dir/path' in which filestore will be created, 'ext4=/abs/image/path', or 'ext4-dir=/abs/dir/path' for a JBD2-journaled ext4 upper layer (root mount only)\n"+
 		"    'size' optional parameter overrides default overlay upper layer size\n")
 	flagSet.Var(tarTimestampResolutionPtr(TarTimestampSeconds), "tar-timestamp-resolution", "resolution of modification times in tar archives of overlay upper layers and filesystem checkpoints. 'nanoseconds' adds about 1 KiB per tar entry. Values: seconds|nanoseconds, default: seconds")
 	flagSet.Var(hostUDSPtr(HostUDSNone), flagHostUDS, "controls permission to access host Unix-domain sockets. Values: none|open|create|all, default: none")
