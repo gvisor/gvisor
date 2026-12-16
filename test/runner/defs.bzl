@@ -84,6 +84,7 @@ def _syscall_test(
         limit_ephemeral_ports = False,
         file_access = "exclusive",
         overlay = False,
+        ext4_overlay = False,
         add_host_uds = False,
         add_host_connector = False,
         add_host_fifo = False,
@@ -115,6 +116,8 @@ def _syscall_test(
         name += "_shared"
     if overlay:
         name += "_overlay"
+    if ext4_overlay:
+        name += "_overlay_ext4"
     if network != "none":
         name += "_" + network + "net"
     if fusefs:
@@ -185,6 +188,7 @@ def _syscall_test(
         "--fusefs=" + str(fusefs),
         "--file-access=" + file_access,
         "--overlay=" + str(overlay),
+        "--ext4-overlay=" + str(ext4_overlay),
         "--add-host-uds=" + str(add_host_uds),
         "--add-host-connector=" + str(add_host_connector),
         "--add-host-fifo=" + str(add_host_fifo),
@@ -256,6 +260,7 @@ def syscall_test_variants(
         nftables = False,
         kvm_use_cpu_nums = False,
         in_sandbox_cgroup = "v1",
+        add_ext4_overlay = False,
         **kwargs):
     """Generates syscall tests for all variants.
 
@@ -335,6 +340,32 @@ def syscall_test_variants(
             leak_check = leak_check,
             save = save,
             save_resume = save_resume,
+            size = size,
+            timeout = timeout,
+            nftables = nftables,
+            kvm_use_cpu_nums = kvm_use_cpu_nums,
+            in_sandbox_cgroup = in_sandbox_cgroup,
+            **kwargs
+        )
+
+    if add_ext4_overlay and not save and not save_resume:
+        _syscall_test(
+            test = test,
+            platform = default_platform,
+            use_tmpfs = use_tmpfs,
+            add_host_uds = add_host_uds,
+            add_host_connector = add_host_connector,
+            add_host_fifo = add_host_fifo,
+            add_host_tty = add_host_tty,
+            tags = platforms.get(default_platform, []) + tags + ["ext4"],
+            debug = debug,
+            iouring = iouring,
+            container = container,
+            one_sandbox = one_sandbox,
+            ext4_overlay = True,
+            leak_check = leak_check,
+            save = False,
+            save_resume = False,
             size = size,
             timeout = timeout,
             nftables = nftables,
@@ -446,6 +477,7 @@ def syscall_test(
         perf = False,
         kvm_use_cpu_nums = False,
         in_sandbox_cgroup = "v1",
+        add_ext4_overlay = False,
         **kwargs):
     """syscall_test is a macro that will create targets for all platforms.
 
@@ -534,6 +566,7 @@ def syscall_test(
         nftables = nftables,
         kvm_use_cpu_nums = kvm_use_cpu_nums,
         in_sandbox_cgroup = in_sandbox_cgroup,
+        add_ext4_overlay = add_ext4_overlay,
         **kwargs
     )
 
