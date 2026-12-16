@@ -73,6 +73,14 @@ type LandlockDomain struct {
 	// one reference on each object in rules. rules and its slices are
 	// immutable; stacking copies a slice before it appends to it.
 	rules map[*LandlockObject][]landlockLayerAccess
+
+	// handledNet records the layers that handle each network right. It is
+	// immutable.
+	handledNet landlockNetLayers
+
+	// netRules maps each TCP port that any layer has a rule on to the layers
+	// that grant each network right on it. netRules is immutable.
+	netRules map[uint16]landlockNetLayers
 }
 
 var _ auth.LandlockDomain = (*LandlockDomain)(nil)
@@ -111,12 +119,16 @@ func LandlockFSDomainOf(creds *auth.Credentials) *LandlockDomain {
 func StackLandlockDomain(parent *LandlockDomain, ruleset *LandlockRuleset) (*LandlockDomain, error) {
 	var parentHandled []uint64
 	var parentRules map[*LandlockObject][]landlockLayerAccess
+	var handledNet landlockNetLayers
+	var parentNetRules map[uint16]landlockNetLayers
 	if parent != nil {
 		if len(parent.handledAccessFS) >= linux.LANDLOCK_MAX_NUM_LAYERS {
 			return nil, linuxerr.E2BIG
 		}
 		parentHandled = parent.handledAccessFS
 		parentRules = parent.rules
+		handledNet = parent.handledNet
+		parentNetRules = parent.netRules
 	}
 
 	ruleset.mu.Lock()
@@ -143,11 +155,24 @@ func StackLandlockDomain(parent *LandlockDomain, ruleset *LandlockRuleset) (*Lan
 		})
 	}
 
+	handledNet.add(uint(layer), ruleset.handledAccessNet)
+	netRules := make(map[uint16]landlockNetLayers, len(parentNetRules)+len(ruleset.netRules))
+	for port, layers := range parentNetRules {
+		netRules[port] = layers
+	}
+	for port, access := range ruleset.netRules {
+		layers := netRules[port]
+		layers.add(uint(layer), access)
+		netRules[port] = layers
+	}
+
 	d := &LandlockDomain{
 		refs:            atomicbitops.FromInt64(1),
 		parent:          parent,
 		handledAccessFS: handled,
 		rules:           rules,
+		handledNet:      handledNet,
+		netRules:        netRules,
 	}
 	d.initDerived()
 	return d, nil

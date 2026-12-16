@@ -15,10 +15,11 @@
 package linux
 
 import (
+	"math"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
-	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -27,17 +28,22 @@ import (
 const (
 	// landlockABIVersion is the Landlock ABI version that
 	// landlock_create_ruleset(2) reports for LANDLOCK_CREATE_RULESET_VERSION.
-	landlockABIVersion = 3
+	landlockABIVersion = 4
 
 	// landlockErrata is the errata bitmask that landlock_create_ruleset(2)
 	// reports for LANDLOCK_CREATE_RULESET_ERRATA. Bit N-1 stands for erratum
-	// N. Erratum 3, the handling of disconnected directories, and erratum 4,
-	// the creation of whiteouts, apply.
-	landlockErrata = 1<<(3-1) | 1<<(4-1)
+	// N. These apply: erratum 1, the restriction of TCP sockets only; erratum
+	// 3, the handling of disconnected directories; erratum 4, the creation of
+	// whiteouts; and erratum 5, REFER in layers without filesystem rights.
+	landlockErrata = 1<<0 | 1<<2 | 1<<3 | 1<<4
 
 	// landlockRulesetAttrMinSize is the size of struct landlock_ruleset_attr
 	// in Landlock ABI version 1: a single u64, handled_access_fs.
 	landlockRulesetAttrMinSize = 8
+
+	// landlockRulesetAttrSize is the size of struct landlock_ruleset_attr in
+	// Landlock ABI version 4: handled_access_fs and handled_access_net.
+	landlockRulesetAttrSize = 16
 )
 
 // LandlockCreateRuleset implements Linux syscall landlock_create_ruleset(2).
@@ -72,15 +78,15 @@ func LandlockCreateRuleset(t *kernel.Task, sysno uintptr, args arch.SyscallArgum
 	if size > uint(hostarch.PageSize) {
 		return 0, nil, linuxerr.E2BIG
 	}
-	// Fields of later ABI versions, such as handled_access_net, must be zero.
-	// They are checked before handled_access_fs is read, so a caller that
-	// sets one gets E2BIG and never ENOMSG.
-	if size > landlockRulesetAttrMinSize {
-		tailAddr, ok := addr.AddLength(landlockRulesetAttrMinSize)
+	// Fields of later ABI versions, such as scoped, must be zero. They are
+	// checked before the known fields are read, so a caller that sets one gets
+	// E2BIG.
+	if size > landlockRulesetAttrSize {
+		tailAddr, ok := addr.AddLength(landlockRulesetAttrSize)
 		if !ok {
 			return 0, nil, linuxerr.EFAULT
 		}
-		tail := make([]byte, size-landlockRulesetAttrMinSize)
+		tail := make([]byte, size-landlockRulesetAttrSize)
 		if _, err := t.CopyInBytes(tailAddr, tail); err != nil {
 			return 0, nil, err
 		}
@@ -90,19 +96,25 @@ func LandlockCreateRuleset(t *kernel.Task, sysno uintptr, args arch.SyscallArgum
 			}
 		}
 	}
-	var handledAccessFS primitive.Uint64
-	if _, err := handledAccessFS.CopyIn(t, addr); err != nil {
+	// Fields that the caller's struct does not reach are zero.
+	var attr [landlockRulesetAttrSize]byte
+	if _, err := t.CopyInBytes(addr, attr[:min(size, landlockRulesetAttrSize)]); err != nil {
 		return 0, nil, err
 	}
-	if uint64(handledAccessFS)&^linux.LANDLOCK_ACCESS_FS_V3 != 0 {
+	handledAccessFS := hostarch.ByteOrder.Uint64(attr[0:8])
+	handledAccessNet := hostarch.ByteOrder.Uint64(attr[8:16])
+	if handledAccessFS&^linux.LANDLOCK_ACCESS_FS_V3 != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
-	if handledAccessFS == 0 {
+	if handledAccessNet&^linux.LANDLOCK_ACCESS_NET_V4 != 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	if handledAccessFS == 0 && handledAccessNet == 0 {
 		return 0, nil, linuxerr.ENOMSG
 	}
 
 	vfsObj := t.Kernel().VFS()
-	ruleset := vfsObj.NewLandlockRuleset(uint64(handledAccessFS))
+	ruleset := vfsObj.NewLandlockRuleset(handledAccessFS, handledAccessNet)
 	file, err := vfsObj.NewLandlockRulesetFD(t, t.Credentials(), ruleset)
 	if err != nil {
 		ruleset.Release(t)
@@ -138,7 +150,11 @@ func LandlockAddRule(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) 
 	if err != nil {
 		return 0, nil, err
 	}
-	if ruleType != linux.LANDLOCK_RULE_PATH_BENEATH {
+	switch ruleType {
+	case linux.LANDLOCK_RULE_PATH_BENEATH:
+	case linux.LANDLOCK_RULE_NET_PORT:
+		return landlockAddNetPortRule(t, ruleset, addr)
+	default:
 		return 0, nil, linuxerr.EINVAL
 	}
 	if addr == 0 {
@@ -177,6 +193,29 @@ func LandlockAddRule(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) 
 		return 0, nil, err
 	}
 	ruleset.AddRule(t, obj, attr.AllowedAccess)
+	return 0, nil, nil
+}
+
+// landlockAddNetPortRule implements landlock_add_rule(2) for
+// LANDLOCK_RULE_NET_PORT.
+func landlockAddNetPortRule(t *kernel.Task, ruleset *vfs.LandlockRuleset, addr hostarch.Addr) (uintptr, *kernel.SyscallControl, error) {
+	if addr == 0 {
+		return 0, nil, linuxerr.EFAULT
+	}
+	var attr linux.LandlockNetPortAttr
+	if _, err := attr.CopyIn(t, addr); err != nil {
+		return 0, nil, err
+	}
+	if attr.AllowedAccess == 0 {
+		return 0, nil, linuxerr.ENOMSG
+	}
+	if attr.AllowedAccess&^ruleset.HandledAccessNet() != 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	if attr.Port > math.MaxUint16 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	ruleset.AddNetRule(uint16(attr.Port), attr.AllowedAccess)
 	return 0, nil, nil
 }
 

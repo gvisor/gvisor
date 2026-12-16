@@ -31,7 +31,7 @@ func stackTestLandlockDomain(t *testing.T, layers ...uint64) *LandlockDomain {
 	vfsObj := &VirtualFilesystem{}
 	var dom *LandlockDomain
 	for _, handled := range layers {
-		child, err := StackLandlockDomain(dom, vfsObj.NewLandlockRuleset(handled))
+		child, err := StackLandlockDomain(dom, vfsObj.NewLandlockRuleset(handled, 0))
 		if err != nil {
 			t.Fatalf("StackLandlockDomain: %v", err)
 		}
@@ -112,4 +112,55 @@ func TestLandlockReparentLayersWithoutFSRights(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Every layer that handles a network right must grant it on the port.
+func TestLandlockNetPortLayers(t *testing.T) {
+	const (
+		bind    = linux.LANDLOCK_ACCESS_NET_BIND_TCP
+		connect = linux.LANDLOCK_ACCESS_NET_CONNECT_TCP
+	)
+	vfsObj := &VirtualFilesystem{}
+	var dom *LandlockDomain
+	stack := func(handled uint64, rules map[uint16]uint64) {
+		ruleset := vfsObj.NewLandlockRuleset(0, handled)
+		for port, access := range rules {
+			ruleset.AddNetRule(port, access)
+		}
+		child, err := StackLandlockDomain(dom, ruleset)
+		if err != nil {
+			t.Fatalf("StackLandlockDomain: %v", err)
+		}
+		dom.DecRef(context.Background())
+		dom = child
+	}
+	check := func(port uint16, access uint64, want bool) {
+		t.Helper()
+		if got := dom.CheckNetPort(port, access) == nil; got != want {
+			t.Errorf("%d layers: port %d, access %#x allowed is %t, want %t", dom.NumLayers(), port, access, got, want)
+		}
+	}
+
+	stack(bind, map[uint16]uint64{1: bind, 2: bind})
+	check(1, bind, true)
+	check(3, bind, false)
+	check(3, connect, true)
+	parent := dom
+	parent.IncRef()
+	defer parent.DecRef(context.Background())
+
+	stack(bind|connect, map[uint16]uint64{2: bind, 3: bind | connect})
+	check(1, bind, false)
+	check(2, bind, true)
+	check(2, connect, false)
+	check(3, bind, false)
+	check(3, connect, true)
+	// Stacking does not change the parent domain.
+	if err := parent.CheckNetPort(1, bind); err != nil {
+		t.Errorf("parent: CheckNetPort(1, bind) = %v, want nil", err)
+	}
+	if parent.HandlesNet(connect) {
+		t.Errorf("parent handles connect")
+	}
+	dom.DecRef(context.Background())
 }

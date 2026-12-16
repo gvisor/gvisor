@@ -165,6 +165,7 @@ go_library(
         "inotify_mutex.go",
         "landlock_domain.go",
         "landlock_gate.go",
+        "landlock_net.go",
         "landlock_key_atomicptrmap_unsafe.go",
         "landlock_object.go",
         "landlock_open.go",

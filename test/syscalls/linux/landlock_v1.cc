@@ -82,7 +82,7 @@ TEST(LandlockV1Test, CreateRulesetEmptyFsWithUnknownNetBitsIsNotEnomsg) {
   EXPECT_NE(errno, ENOMSG) << "empty handled_access_fs was reported before "
                               "the unknown bits elsewhere in the attr";
   if (IsRunningOnGvisor()) {
-    EXPECT_EQ(errno, E2BIG);
+    EXPECT_EQ(errno, EINVAL);
   }
 }
 

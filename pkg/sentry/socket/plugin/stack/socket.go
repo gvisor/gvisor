@@ -770,6 +770,13 @@ func (s *socketOperations) SendMsg(t *kernel.Task, src usermem.IOSequence, to []
 	nonblock := flags & syscall.MSG_DONTWAIT
 	sysflags := flags | syscall.MSG_DONTWAIT
 
+	// TCP ignores the address of a send, except that MSG_FASTOPEN connects to
+	// it, which the syscall layer checks against Landlock. Do not leave it to
+	// the plugin stack to ignore it.
+	if socket.IsTCP(s) && flags&linux.MSG_FASTOPEN == 0 {
+		to = nil
+	}
+
 	n, err := s.send(t, src, to, sysflags)
 
 	if nonblock != 0 {

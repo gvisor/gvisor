@@ -430,6 +430,7 @@ syscall_test(
 )
 
 syscall_test(
+    add_hostinet = True,
     add_overlay = True,
     test = "//test/syscalls/linux:landlock_v4_test",
 )
