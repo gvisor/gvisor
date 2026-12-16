@@ -292,7 +292,9 @@ TEST_P(SignalfdTest, SetMask) {
 
   // Change the signal mask.
   sigaddset(&mask, signo);
-  ASSERT_THAT(signalfd(fd.get(), &mask, 0), SyscallSucceeds());
+  // On success, the existing descriptor is returned.
+  ASSERT_THAT(signalfd(fd.get(), &mask, 0),
+              SyscallSucceedsWithValue(fd.get()));
 
   // The mask change alone must wake the existing epoll interest.
   EXPECT_THAT(epoll_wait(epfd.get(), &event, 1, 0),
