@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/gvisorbinaries"
 )
 
 // TestSlowLinkFiles checks which files of the network arguments the FD
@@ -87,9 +88,8 @@ func TestSlowLinkFiles(t *testing.T) {
 }
 
 // sidecarsOf returns the PIDs of the FD parking sidecars whose FD 3 is a
-// pidfd of the process `pid`. `binaryPath`, if not empty, is the resolved path
-// of the sidecar binary, which is matched in addition to its base name since
-// the binary may be a symlink to a file with a different name.
+// pidfd of the process `pid`. `binaryPath` is the resolved path of the
+// sidecar binary.
 func sidecarsOf(t *testing.T, pid int, binaryPath string) []string {
 	t.Helper()
 	infos, err := filepath.Glob("/proc/[0-9]*/fdinfo/3")
@@ -104,11 +104,7 @@ func sidecarsOf(t *testing.T, pid int, binaryPath string) []string {
 		}
 		dir := filepath.Dir(filepath.Dir(info))
 		exe, err := os.Readlink(filepath.Join(dir, "exe"))
-		if err != nil {
-			continue
-		}
-		exe = strings.TrimSuffix(exe, " (deleted)")
-		if filepath.Base(exe) != "runsc-fd-parking" && (binaryPath == "" || exe != binaryPath) {
+		if err != nil || strings.TrimSuffix(exe, " (deleted)") != binaryPath {
 			continue
 		}
 		pids = append(pids, filepath.Base(dir))
@@ -139,12 +135,16 @@ func TestStartFDParking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cannot find the sidecar binary: %v", err)
 	}
-	resolvedBinary, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		t.Fatalf("cannot resolve the sidecar binary %q: %v", path, err)
-	}
 	if err := os.Symlink(path, filepath.Join(os.Getenv("GVISOR_SIDECAR_BINARIES_DIR"), filepath.Base(path))); err != nil && !errors.Is(err, os.ErrExist) {
 		t.Fatalf("cannot add the sidecar binary: %v", err)
+	}
+	binary, err := gvisorbinaries.FDParking.Path()
+	if err != nil {
+		t.Fatalf("cannot find the added sidecar binary: %v", err)
+	}
+	resolvedBinary, err := filepath.EvalSymlinks(binary)
+	if err != nil {
+		t.Fatalf("cannot resolve the sidecar binary %q: %v", binary, err)
 	}
 	const (
 		vm            = "anon_inode:kvm-vm"

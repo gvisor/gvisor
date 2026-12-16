@@ -35,8 +35,8 @@ import (
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/gvisorbinaries"
 	"gvisor.dev/gvisor/runsc/sandbox"
-	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 func init() {
@@ -44,22 +44,11 @@ func init() {
 	runtime.LockOSThread()
 }
 
-// fdParkingBinaryPath returns the resolved path of the FD parking sidecar
-// binary that `runsc` executes. The binary may be a symlink to a file with a
-// different name, e.g. in a content-addressed store.
-func fdParkingBinaryPath() (string, error) {
-	dir := os.Getenv("GVISOR_SIDECAR_BINARIES_DIR")
-	if dir == "" {
-		dir = filepath.Join(filepath.Dir(specutils.ExePath), "gvisor-bin")
-	}
-	return filepath.EvalSymlinks(filepath.Join(dir, "runsc-fd-parking"))
-}
-
 // fdParkingSidecars returns the FD parking sidecars of the sandbox process
-// `sandboxPID`: for each PID, the files that its FDs refer to.
-func fdParkingSidecars(sandboxPID int) map[int][]string {
+// `sandboxPID`: for each PID, the files that its FDs refer to. `binaryPath` is
+// the resolved path of the sidecar binary.
+func fdParkingSidecars(sandboxPID int, binaryPath string) map[int][]string {
 	sidecars := make(map[int][]string)
-	resolvedBinary, _ := fdParkingBinaryPath()
 	infos, _ := filepath.Glob("/proc/[0-9]*/fdinfo/3")
 	for _, info := range infos {
 		data, err := os.ReadFile(info)
@@ -68,11 +57,7 @@ func fdParkingSidecars(sandboxPID int) map[int][]string {
 		}
 		dir := filepath.Dir(filepath.Dir(info))
 		exe, err := os.Readlink(filepath.Join(dir, "exe"))
-		if err != nil {
-			continue
-		}
-		exe = strings.TrimSuffix(exe, " (deleted)")
-		if filepath.Base(exe) != "runsc-fd-parking" && (resolvedBinary == "" || exe != resolvedBinary) {
+		if err != nil || strings.TrimSuffix(exe, " (deleted)") != binaryPath {
 			continue
 		}
 		entries, err := os.ReadDir(filepath.Join(dir, "fd"))
@@ -140,6 +125,14 @@ func holdsVMsOf(holderPid, refPid int) error {
 // platform parks, after a start and after a restore, and that it exits once
 // the sandbox is gone.
 func TestFDParkingSidecar(t *testing.T) {
+	binary, err := gvisorbinaries.FDParking.Path()
+	if err != nil {
+		t.Fatalf("cannot find the sidecar binary: %v", err)
+	}
+	resolvedBinary, err := filepath.EvalSymlinks(binary)
+	if err != nil {
+		t.Fatalf("cannot resolve the sidecar binary %q: %v", binary, err)
+	}
 	// addLink makes a link with an address in the network namespace of the
 	// calling thread.
 	// `runsc` removes the address when a sandbox takes the link.
@@ -150,8 +143,7 @@ func TestFDParkingSidecar(t *testing.T) {
 			netlink.LinkDel(old)
 		}
 		if err := netlink.LinkAdd(veth); err != nil {
-			if errors.Is(err, unix.EPERM) {
-				// Network-isolated test sandboxes may forbid creating links.
+			if errors.Is(err, unix.EPERM) && !testutil.TestEnvSupportsNetAdmin {
 				t.Skipf("cannot create veth pair: %v", err)
 			}
 			t.Fatalf("cannot create veth pair: %v", err)
@@ -200,7 +192,7 @@ func TestFDParkingSidecar(t *testing.T) {
 		var sidecar int
 		// The files that the Sentry sends can arrive after the start.
 		if err := testutil.Poll(func() error {
-			sidecars := fdParkingSidecars(sandboxPID)
+			sidecars := fdParkingSidecars(sandboxPID, resolvedBinary)
 			if len(sidecars) != 1 {
 				return &backoff.PermanentError{Err: fmt.Errorf("sandbox has %d FD parking sidecars, expected 1", len(sidecars))}
 			}
