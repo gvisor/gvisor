@@ -46,7 +46,8 @@ const implementedCaps = ext4test.CapSuperblockCsum |
 	ext4test.CapExtentWrite |
 	ext4test.CapTruncateOrphan |
 	ext4test.CapDirLinear |
-	ext4test.CapNamespace
+	ext4test.CapNamespace |
+	ext4test.CapXattr
 
 type pkgExt4Backend struct{}
 
@@ -364,6 +365,20 @@ func execOpOnImage(img *ext4.Image, op ext4test.Op, now time.Time) error {
 		_, _, err = img.CreateSymlink(parentIno, base, op.Target, 0, 0, now)
 		return err
 
+	case ext4test.OpSetXattr:
+		ino, err := resolvePathIno(img, op.Path)
+		if err != nil {
+			return err
+		}
+		return img.SetXattr(ino, op.Name, string(op.Data), op.Flags, now)
+
+	case ext4test.OpRemoveXattr:
+		ino, err := resolvePathIno(img, op.Path)
+		if err != nil {
+			return err
+		}
+		return img.RemoveXattr(ino, op.Name, now)
+
 	case ext4test.OpChmod:
 		ino, err := resolvePathIno(img, op.Path)
 		if err != nil {
@@ -512,6 +527,22 @@ func walkImageDir(img *ext4.Image, dirIno uint32, prefix string, out *[]imgWalkE
 		case unix.S_IFDIR:
 			if err := walkImageDir(img, di.Ino, rel, out); err != nil {
 				return err
+			}
+		}
+		if names, err := img.ListXattr(di.Ino); err == nil && len(names) > 0 {
+			xattrs := make(map[string]string)
+			for _, name := range names {
+				if !strings.HasPrefix(name, "user.") {
+					continue
+				}
+				val, err := img.GetXattr(di.Ino, name)
+				if err != nil {
+					return fmt.Errorf("GetXattr(%d, %s): %w", di.Ino, name, err)
+				}
+				xattrs[name] = hex.EncodeToString([]byte(val))
+			}
+			if len(xattrs) > 0 {
+				es.Xattrs = xattrs
 			}
 		}
 		*out = append(*out, imgWalkEntry{rel: rel, ino: di.Ino, snap: es})
