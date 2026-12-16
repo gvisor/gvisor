@@ -480,6 +480,10 @@ root-tests: load-basic_alpine $(RUNTIME_BIN)
 	@$(call sudo,test/root:root_test,--runtime=$(RUNTIME) -test.v $(ARGS))
 .PHONY: root-tests
 
+ext4-interop-tests: $(RUNTIME_BIN) ## Runs privileged Linux-kernel ext4 interop and crash-extraction tests.
+	@$(call sudo,test/ext4:ext4_interop_test,-test.v $(ARGS))
+.PHONY: ext4-interop-tests
+
 # Standard integration targets.
 INTEGRATION_TARGETS := //test/image:image_test //test/e2e:integration_test
 
