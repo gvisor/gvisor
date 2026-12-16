@@ -909,7 +909,7 @@ func (s *sock) Bind(_ *kernel.Task, sockaddr []byte) *syserr.Error {
 	// Bind for AF_PACKET requires only family, protocol and ifindex.
 	// In function AddressAndFamily, we check the address length which is
 	// not needed for AF_PACKET bind.
-	if family == linux.AF_PACKET {
+	if s.family == linux.AF_PACKET && family == linux.AF_PACKET {
 		var a linux.SockAddrLink
 		if len(sockaddr) < linux.SockAddrLinkSize {
 			return syserr.ErrInvalidArgument
@@ -926,6 +926,11 @@ func (s *sock) Bind(_ *kernel.Task, sockaddr []byte) *syserr.Error {
 	} else {
 		if s.minSockAddrLen() > len(sockaddr) {
 			return syserr.ErrInvalidArgument
+		}
+		// Other sockets reject a link-layer address whatever it holds. In
+		// particular, they must not take sll_protocol as a port.
+		if s.family != linux.AF_PACKET && family == linux.AF_PACKET {
+			return syserr.ErrAddressFamilyNotSupported
 		}
 
 		var err *syserr.Error
