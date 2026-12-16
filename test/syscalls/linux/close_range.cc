@@ -13,8 +13,11 @@
 // limitations under the License.
 
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstddef>
@@ -25,8 +28,13 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/base/macros.h"
+#include "absl/strings/str_cat.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -53,6 +61,27 @@ namespace {
 
 int close_range(unsigned int first, unsigned int last, unsigned int flags) {
   return syscall(SYS_close_range, first, last, flags);
+}
+
+// Waits until thread tid of this process is in interruptible sleep, as it is
+// while it waits in a blocking system call. Returns false on timeout.
+bool WaitUntilSleeping(pid_t tid) {
+  const std::string path = absl::StrCat("/proc/self/task/", tid, "/stat");
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  while (absl::Now() < deadline) {
+    const PosixErrorOr<std::string> stat = GetContents(path);
+    if (stat.ok()) {
+      // The state follows the command name, which is in parentheses.
+      const std::string& contents = stat.ValueOrDie();
+      const size_t paren = contents.rfind(')');
+      if (paren != std::string::npos && paren + 2 < contents.size() &&
+          contents[paren + 2] == 'S') {
+        return true;
+      }
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  return false;
 }
 
 class CloseRangeTest : public ::testing::Test {
@@ -242,6 +271,54 @@ TEST_F(CloseRangeTest, CloexecFlagTest) {
     auto ret = ReadAllFd(fd);
     EXPECT_THAT(ret, IsPosixErrorOkMatcher());
   }
+}
+
+// Test that the CLOEXEC flag applies to an FD that an open in progress has
+// allocated, and that the open keeps the flag when it installs the file.
+TEST_F(CloseRangeTest, CloexecFlagOnFDOfOpenInProgress) {
+  SKIP_IF(!IsRunningOnGvisor() && close_range(1, 0, 0) < 0 && errno == ENOSYS);
+  // Probe a valid range without open descriptors: an invalid range also returns
+  // EINVAL on kernels that support CLOEXEC (Linux >=5.11).
+  SKIP_IF(!IsRunningOnGvisor() &&
+          close_range(UINT_MAX, UINT_MAX, CLOSE_RANGE_CLOEXEC) < 0 &&
+          errno == EINVAL);
+  // An open interrupted by a save allocates its FD again when it restarts.
+  const DisableSave ds;
+
+  const std::string fifo = NewTempAbsPath();
+  ASSERT_THAT(mknod(fifo.c_str(), S_IFIFO | S_IRUSR | S_IWUSR, 0),
+              SyscallSucceeds());
+
+  // The open allocates the lowest free FD.
+  int lowest_free_fd;
+  {
+    const FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/null", O_RDONLY));
+    lowest_free_fd = fd.get();
+  }
+
+  // An open of a FIFO for reading blocks until the FIFO has a writer.
+  std::atomic<pid_t> reader_tid(0);
+  int reader_fd = -1;
+  ScopedThread reader([&] {
+    reader_tid = gettid();
+    EXPECT_THAT(reader_fd = open(fifo.c_str(), O_RDONLY), SyscallSucceeds());
+  });
+  while (reader_tid == 0) {
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  EXPECT_TRUE(WaitUntilSleeping(reader_tid));
+
+  EXPECT_THAT(close_range(lowest_free_fd, lowest_free_fd, CLOSE_RANGE_CLOEXEC),
+              SyscallSucceeds());
+
+  const FileDescriptor writer = ASSERT_NO_ERRNO_AND_VALUE(Open(fifo, O_WRONLY));
+  reader.Join();
+  ASSERT_GE(reader_fd, 0);
+  const FileDescriptor reader_file(reader_fd);
+  EXPECT_EQ(reader_fd, lowest_free_fd);
+  EXPECT_THAT(fcntl(reader_fd, F_GETFD), SyscallSucceedsWithValue(FD_CLOEXEC));
+  EXPECT_THAT(fcntl(writer.get(), F_GETFD), SyscallSucceedsWithValue(0));
 }
 
 // Test that using UNSHARE flag still properly closes the files.

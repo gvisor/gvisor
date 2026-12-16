@@ -531,6 +531,26 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
 	}
 }
 
+// CheckOpenFlags returns an error if flags is an invalid combination of
+// open(2) flags.
+func CheckOpenFlags(flags uint32) error {
+	// Linux's __O_TMPFILE (which we call linux.O_TMPFILE) must be specified
+	// with O_DIRECTORY and a writable access mode (to ensure that it fails on
+	// filesystem implementations that do not support it).
+	if flags&linux.O_TMPFILE != 0 {
+		if flags&linux.O_DIRECTORY == 0 {
+			return linuxerr.EINVAL
+		}
+		if flags&linux.O_CREAT != 0 {
+			return linuxerr.EINVAL
+		}
+		if flags&linux.O_ACCMODE == linux.O_RDONLY {
+			return linuxerr.EINVAL
+		}
+	}
+	return nil
+}
+
 // OpenAt returns a FileDescription providing access to the file at the given
 // path. A reference is taken on the returned FileDescription.
 //
@@ -553,19 +573,8 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 	if opts.Flags&linux.O_SYNC != 0 {
 		opts.Flags |= linux.O_DSYNC
 	}
-	// Linux's __O_TMPFILE (which we call linux.O_TMPFILE) must be specified
-	// with O_DIRECTORY and a writable access mode (to ensure that it fails on
-	// filesystem implementations that do not support it).
-	if opts.Flags&linux.O_TMPFILE != 0 {
-		if opts.Flags&linux.O_DIRECTORY == 0 {
-			return nil, linuxerr.EINVAL
-		}
-		if opts.Flags&linux.O_CREAT != 0 {
-			return nil, linuxerr.EINVAL
-		}
-		if opts.Flags&linux.O_ACCMODE == linux.O_RDONLY {
-			return nil, linuxerr.EINVAL
-		}
+	if err := CheckOpenFlags(opts.Flags); err != nil {
+		return nil, err
 	}
 	// O_PATH causes most other flags to be ignored.
 	if opts.Flags&linux.O_PATH != 0 {

@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
@@ -199,6 +200,131 @@ func TestFDTable(t *testing.T) {
 	})
 }
 
+// TestReserveFD checks that other allocations and lookups skip a reserved FD
+// until a file is installed in it.
+func TestReserveFD(t *testing.T) {
+	runTest(t, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, _ *limits.LimitSet) {
+		reserved, err := fdTable.ReserveFD(ctx, 0, FDFlags{})
+		if err != nil || reserved != 0 {
+			t.Fatalf("fdTable.ReserveFD(0): got (%d, %v), want (0, nil)", reserved, err)
+		}
+		if file, _ := fdTable.Get(reserved); file != nil {
+			t.Errorf("fdTable.Get(%d) for a reserved FD: got %v, want nil", reserved, file)
+		}
+		if next, err := fdTable.NewFD(ctx, 0, fd, FDFlags{}); err != nil || next != 1 {
+			t.Errorf("fdTable.NewFD(0) with FD 0 reserved: got (%d, %v), want (1, nil)", next, err)
+		}
+		if _, err := fdTable.NewFDAt(ctx, reserved, fd, FDFlags{}); !linuxerr.Equals(linuxerr.EBUSY, err) {
+			t.Errorf("fdTable.NewFDAt(%d) for a reserved FD: got %v, want EBUSY", reserved, err)
+		}
+
+		// A fork does not inherit the reservation.
+		clone := fdTable.Fork(ctx, MaxFdLimit)
+		if next, err := clone.NewFD(ctx, 0, fd, FDFlags{}); err != nil || next != 0 {
+			t.Errorf("clone.NewFD(0): got (%d, %v), want (0, nil)", next, err)
+		}
+		clone.DecRef(ctx)
+
+		// close_range skips the reserved FD.
+		if removed, file := fdTable.RemoveNextInRange(ctx, 0, MaxFdLimit); removed != 1 || file == nil {
+			t.Errorf("fdTable.RemoveNextInRange(0, MaxFdLimit): got (%d, %v), want (1, non-nil)", removed, file)
+		} else {
+			file.DecRef(ctx)
+		}
+
+		fdTable.InstallReservedFD(reserved, fd)
+		if file, _ := fdTable.Get(reserved); file != fd {
+			t.Errorf("fdTable.Get(%d) after InstallReservedFD: got %v, want %v", reserved, file, fd)
+		}
+		if file := fdTable.Remove(ctx, reserved); file == nil {
+			t.Errorf("fdTable.Remove(%d) after InstallReservedFD: got nil, want %v", reserved, fd)
+		} else {
+			file.DecRef(ctx)
+		}
+
+		// An unreserved FD is available again.
+		if reserved, err = fdTable.ReserveFD(ctx, 0, FDFlags{}); err != nil || reserved != 0 {
+			t.Fatalf("fdTable.ReserveFD(0): got (%d, %v), want (0, nil)", reserved, err)
+		}
+		fdTable.UnreserveFD(reserved)
+		if next, err := fdTable.NewFD(ctx, 0, fd, FDFlags{}); err != nil || next != 0 {
+			t.Errorf("fdTable.NewFD(0) after UnreserveFD(0): got (%d, %v), want (0, nil)", next, err)
+		}
+	})
+}
+
+// TestReservedFDFlags checks that a file installed in a reserved FD has the
+// flags of the reservation, including flags that SetFlagsForRange set on it.
+func TestReservedFDFlags(t *testing.T) {
+	cloexec := FDFlags{CloseOnExec: true}
+	for _, test := range []struct {
+		name string
+		// reserveFlags are the flags passed to ReserveFD.
+		reserveFlags FDFlags
+		// rangeFlags, if not nil, are the flags that SetFlagsForRange sets on
+		// all FDs from the reserved FD on, before the file is installed.
+		rangeFlags *FDFlags
+		// rangeAfterFD is true if this range starts after the reserved FD
+		// instead.
+		rangeAfterFD bool
+		want         FDFlags
+	}{
+		{
+			name: "no flags",
+			want: FDFlags{},
+		},
+		{
+			name:         "CloseOnExec",
+			reserveFlags: cloexec,
+			want:         cloexec,
+		},
+		{
+			name:       "SetFlagsForRange sets CloseOnExec",
+			rangeFlags: &cloexec,
+			want:       cloexec,
+		},
+		{
+			name:         "SetFlagsForRange clears CloseOnExec",
+			reserveFlags: cloexec,
+			rangeFlags:   &FDFlags{},
+			want:         FDFlags{},
+		},
+		{
+			name:         "SetFlagsForRange after the FD",
+			rangeFlags:   &cloexec,
+			rangeAfterFD: true,
+			want:         FDFlags{},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runTest(t, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, _ *limits.LimitSet) {
+				reserved, err := fdTable.ReserveFD(ctx, 0, test.reserveFlags)
+				if err != nil {
+					t.Fatalf("fdTable.ReserveFD(0, %+v): got %v, want nil", test.reserveFlags, err)
+				}
+				if test.rangeFlags != nil {
+					start := reserved
+					if test.rangeAfterFD {
+						start++
+					}
+					if err := fdTable.SetFlagsForRange(ctx, start, MaxFdLimit, *test.rangeFlags); err != nil {
+						t.Fatalf("fdTable.SetFlagsForRange(%d, %d, %+v): got %v, want nil", start, MaxFdLimit, *test.rangeFlags, err)
+					}
+				}
+				fdTable.InstallReservedFD(reserved, fd)
+				file, flags := fdTable.Get(reserved)
+				if file == nil {
+					t.Fatalf("fdTable.Get(%d) after InstallReservedFD: got nil, want %v", reserved, fd)
+				}
+				file.DecRef(ctx)
+				if flags != test.want {
+					t.Errorf("fdTable.Get(%d) after InstallReservedFD: got flags %+v, want %+v", reserved, flags, test.want)
+				}
+			})
+		})
+	}
+}
+
 func TestFDTableRemoveDoesNotGrow(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -292,6 +418,37 @@ func BenchmarkNewFDAt(b *testing.B) {
 			if err != nil {
 				b.Fatalf("fdTable.NewFDAt: got %v, wanted nil", err)
 			}
+		}
+	})
+}
+
+// BenchmarkNewFDAndRemove measures allocating the lowest available FD for a
+// file in one step, then removing it.
+func BenchmarkNewFDAndRemove(b *testing.B) {
+	runTest(b, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, _ *limits.LimitSet) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			newFD, err := fdTable.NewFD(ctx, 0, fd, FDFlags{})
+			if err != nil {
+				b.Fatalf("fdTable.NewFD: got %v, wanted nil", err)
+			}
+			fdTable.Remove(ctx, newFD).DecRef(ctx)
+		}
+	})
+}
+
+// BenchmarkReserveInstallAndRemove measures reserving the lowest available FD,
+// installing a file in it, then removing it.
+func BenchmarkReserveInstallAndRemove(b *testing.B) {
+	runTest(b, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, _ *limits.LimitSet) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			newFD, err := fdTable.ReserveFD(ctx, 0, FDFlags{})
+			if err != nil {
+				b.Fatalf("fdTable.ReserveFD: got %v, wanted nil", err)
+			}
+			fdTable.InstallReservedFD(newFD, fd)
+			fdTable.Remove(ctx, newFD).DecRef(ctx)
 		}
 	})
 }
