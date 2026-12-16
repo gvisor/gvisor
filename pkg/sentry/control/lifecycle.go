@@ -606,6 +606,5 @@ func (l *Lifecycle) Pause(*ContainerArgs, *struct{}) error {
 
 // Resume resumes the container.
 func (l *Lifecycle) Resume(*ContainerArgs, *struct{}) error {
-	l.Kernel.Unpause()
-	return nil
+	return l.Kernel.UnpauseWithPostResume()
 }

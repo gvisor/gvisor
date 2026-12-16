@@ -63,6 +63,8 @@ package kernel
 
 import (
 	"fmt"
+
+	"gvisor.dev/gvisor/pkg/log"
 )
 
 // A TaskStop is a condition visible to the task control flow graph that
@@ -200,6 +202,7 @@ func (ts *TaskSet) BeginExternalStop() {
 	if ts.stopCount <= 0 {
 		panic(fmt.Sprintf("Invalid stopCount: %d", ts.stopCount))
 	}
+	ts.notifyPostResumePausedLocked()
 	if ts.Root == nil {
 		return
 	}
@@ -227,25 +230,49 @@ func (ts *TaskSet) PullFullState() {
 	}
 }
 
-// EndExternalStop indicates the end of an external stop started by a previous
-// call to TaskSet.BeginExternalStop. EndExternalStop does not wait for task
-// goroutines to resume.
+// endExternalStop ends an external stop started by a previous call to
+// TaskSet.BeginExternalStop. If stopCount reaches zero with deferred
+// post-checkpoint work pending, it atomically claims and returns the callback,
+// completion channel, and optional waiter channel for execPostResume.
 //
 // +checklocksexclude:ts.mu
-func (ts *TaskSet) EndExternalStop() {
+func (ts *TaskSet) endExternalStop() (PostResumeFunc, chan struct{}, chan<- error) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	ts.stopCount--
 	if ts.stopCount < 0 {
 		panic(fmt.Sprintf("Invalid stopCount: %d", ts.stopCount))
 	}
-	if ts.Root == nil {
-		return
+	if ts.Root != nil {
+		for t := range ts.Root.tids {
+			t.tg.signalHandlers.mu.Lock()
+			t.endStopLocked()
+			t.tg.signalHandlers.mu.Unlock()
+		}
 	}
-	for t := range ts.Root.tids {
-		t.tg.signalHandlers.mu.Lock()
-		t.endStopLocked()
-		t.tg.signalHandlers.mu.Unlock()
+	if ts.stopCount == 0 && ts.postResume.fn != nil && ts.postResume.done == nil {
+		fn, notify := ts.postResume.fn, ts.postResume.notify
+		done := make(chan struct{})
+		ts.postResume.fn = nil
+		ts.postResume.notify = nil
+		ts.postResume.done = done
+		return fn, done, notify
+	}
+	return nil, nil, nil
+}
+
+// EndExternalStop indicates the end of an external stop started by a previous
+// call to TaskSet.BeginExternalStop. EndExternalStop does not wait for task
+// goroutines to resume, but runs any deferred post-checkpoint resume work if
+// no external stops remain; callers must not hold Kernel.extMu or other locks
+// that post-resume hooks may acquire.
+//
+// +checklocksexclude:ts.mu
+func (ts *TaskSet) EndExternalStop() {
+	if fn, done, notify := ts.endExternalStop(); fn != nil {
+		if err := ts.execPostResume(fn, done, notify, nil /* timeline */); err != nil {
+			log.Warningf("Deferred post-checkpoint resume failed: %v", err)
+		}
 	}
 }
 

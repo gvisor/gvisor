@@ -445,6 +445,11 @@ type Kernel struct {
 	// +checklocks:extMu
 	containerEnvs map[string][]string
 
+	// saveMu serializes checkpoint saves run via Kernel.RunSave, including
+	// waiting for any deferred post-checkpoint resume from a prior save to
+	// complete before the next save runs pre-save hooks.
+	saveMu sync.Mutex `state:"nosave"`
+
 	// Lock order: checkpointMu precedes CheckpointWait.mu.
 	checkpointMu sync.Mutex `state:"nosave"`
 
@@ -2020,15 +2025,16 @@ func (k *Kernel) ReceiveTaskStates() {
 	k.extMu.Unlock()
 }
 
-// Unpause ends the effect of a previous call to Pause. If Unpause is called
+// Unpause ends the effect of a previous call to Pause, running any deferred
+// post-checkpoint resume work if k becomes fully unpaused. If Unpause is called
 // without a matching preceding call to Pause, Unpause may panic.
 //
 // +checklocksexclude:k.extMu
 // +checklocksexclude:k.tasks.mu
 func (k *Kernel) Unpause() {
-	k.extMu.Lock()
-	defer k.extMu.Unlock()
-	k.tasks.EndExternalStop()
+	if err := k.UnpauseWithPostResume(); err != nil {
+		log.Warningf("Deferred post-checkpoint resume failed: %v", err)
+	}
 }
 
 // SendExternalSignal injects a signal into the kernel.

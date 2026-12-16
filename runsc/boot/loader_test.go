@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -52,6 +53,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
+	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/filter"
@@ -3659,4 +3661,277 @@ func TestRestoreTakesFDParkingSocket(t *testing.T) {
 	expectOpen(t, r)
 	unix.Close(fds[1])
 	expectEOF(t, r)
+}
+
+// waitForPausedPostResume blocks until post-resume/restore work on k is paused.
+func waitForPausedPostResume(k *kernel.Kernel) {
+	for {
+		ch, err := k.WatchPostResumePaused()
+		if err != nil {
+			return
+		}
+		<-ch
+	}
+}
+
+// TestSaveWithOptsRejectsPausedInFlightDeferredResume verifies that pausing
+// while a deferred resume hook is executing (either before or after the next
+// saveWithOpts starts waiting on Loader.resume) causes saveWithOpts to fail
+// fast instead of hanging.
+func TestSaveWithOptsRejectsPausedInFlightDeferredResume(t *testing.T) {
+	for _, pauseAfterSaveStarts := range []bool{false, true} {
+		name := "pause_before_save"
+		if pauseAfterSaveStarts {
+			name = "pause_during_save_wait"
+		}
+		t.Run(name, func(t *testing.T) {
+			l, stop := startTestLoader(t)
+			defer stop()
+
+			l.k.Pause()
+			hookStarted := make(chan struct{})
+			releaseHook := make(chan struct{})
+			if err := l.k.RunSave(func() (kernel.PostResumeFunc, error) {
+				return func(*timing.Timeline) error {
+					close(hookStarted)
+					<-releaseHook
+					return nil
+				}, nil
+			}); err != nil {
+				t.Fatalf("RunSave() failed: %v", err)
+			}
+
+			unpauseDone := make(chan error, 1)
+			go func() { unpauseDone <- l.ctrl.manager.Resume(nil, nil) }()
+			<-hookStarted
+
+			l.saveMu.Lock()
+			err := l.startAsyncResume()
+			l.saveMu.Unlock()
+			if err != nil {
+				t.Fatalf("startAsyncResume() failed: %v", err)
+			}
+
+			saveDone := make(chan error, 1)
+			runSave := func() {
+				saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+				err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+				_ = saveOpts.Close()
+				saveDone <- err
+			}
+			if pauseAfterSaveStarts {
+				go runSave()
+				select {
+				case err := <-saveDone:
+					t.Fatalf("saveWithOpts() returned %v before Pause()", err)
+				case <-time.After(50 * time.Millisecond):
+				}
+				l.k.Pause()
+			} else {
+				l.k.Pause()
+				runSave()
+			}
+
+			if saveErr := <-saveDone; saveErr == nil || !strings.Contains(saveErr.Error(), "while kernel is paused") {
+				t.Fatalf("saveWithOpts() = %v, want paused pending-work error", saveErr)
+			}
+
+			l.k.Unpause()
+			close(releaseHook)
+			if err := <-unpauseDone; err != nil {
+				t.Fatalf("Resume() failed: %v", err)
+			}
+			if err := l.waitResume(); err != nil {
+				t.Fatalf("waitResume() failed: %v", err)
+			}
+		})
+	}
+}
+
+// TestPausedPostRestoreHoldsWaitRestore verifies paused restore semantics:
+//   - WaitRestore and CheckpointGen stay held until final unpause and report
+//     deferred hook errors.
+//   - saveWithOpts fails fast when a restore hook is deferred (even if
+//     saveWithOpts entered waitRestoreIfInProgress before hook registration),
+//     while succeeding on a hookless paused restore.
+//   - Stopping a noRootContainer sandbox discards a deferred (or not-yet-queued)
+//     restore hook with an error, leaving CheckpointGen unchanged and CUDA keys
+//     unconsumed.
+func TestPausedPostRestoreHoldsWaitRestore(t *testing.T) {
+	stashCuda := func(k *kernel.Kernel) {
+		k.AddStateToCheckpoint("cuda-checkpoint-path", "/usr/bin/cuda-checkpoint")
+		k.AddStateToCheckpoint("cuda-checkpoint-sequential", false)
+		k.AddStateToCheckpoint("cuda-procs", ([]*kernel.ThreadGroup)(nil))
+	}
+
+	t.Run("success_and_save_before_hook_registration", func(t *testing.T) {
+		l, stop := startTestLoader(t)
+		defer stop()
+
+		l.mu.Lock()
+		l.state = restoringStarted
+		l.mu.Unlock()
+		l.k.Pause()
+
+		// Submit a checkpoint before the restore worker registers its CUDA hook;
+		// registering the hook must wake waitRestoreIfInProgress with an error.
+		saveDone := make(chan error, 1)
+		go func() {
+			saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+			err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+			_ = saveOpts.Close()
+			saveDone <- err
+		}()
+		select {
+		case err := <-saveDone:
+			t.Fatalf("saveWithOpts() returned %v before restore started", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		stashCuda(l.k)
+		r := &restorer{cm: l.ctrl.manager}
+		restoreDone := make(chan struct{})
+		go func() {
+			defer close(restoreDone)
+			r.postRestore(l.k, nil /* timeline */, nil /* timer */)
+		}()
+
+		if saveErr := <-saveDone; saveErr == nil || !strings.Contains(saveErr.Error(), "while kernel is paused") {
+			t.Fatalf("saveWithOpts() = %v, want paused pending-work error", saveErr)
+		}
+		genBeforeUnpause := l.k.CheckpointGen()
+		if genBeforeUnpause.Restore {
+			t.Fatalf("CheckpointGen().Restore while deferred = true, want false")
+		}
+
+		waitErr := make(chan error, 1)
+		go func() { waitErr <- l.waitRestore() }()
+		select {
+		case err := <-waitErr:
+			t.Fatalf("waitRestore() returned %v before final unpause", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		l.k.Unpause()
+		<-restoreDone
+		if err := <-waitErr; err != nil {
+			t.Fatalf("waitRestore() = %v, want nil", err)
+		}
+		if want := (kernel.CheckpointGeneration{Count: genBeforeUnpause.Count + 1, Restore: true}); l.k.CheckpointGen() != want {
+			t.Errorf("CheckpointGen() = %+v, want %+v", l.k.CheckpointGen(), want)
+		}
+	})
+
+	t.Run("failure_reported_to_wait_restore", func(t *testing.T) {
+		l, stop := startTestLoader(t)
+		defer stop()
+
+		l.mu.Lock()
+		l.state = restoringStarted
+		l.mu.Unlock()
+		l.k.Pause()
+
+		wantErr := errors.New("deferred restore hook failed")
+		go func() {
+			if err := l.k.RunOrDeferPostRestore(nil, func(*timing.Timeline) error { return wantErr }); err != nil {
+				l.ctrl.manager.onRestoreFailed(err)
+				return
+			}
+			l.k.IncCheckpointGenOnRestore()
+			l.ctrl.manager.onRestoreDone(sentryapi.Savings{})
+		}()
+		waitForPausedPostResume(l.k)
+
+		l.k.Unpause()
+		if err := l.waitRestore(); !errors.Is(err, wantErr) {
+			t.Fatalf("waitRestore() = %v, want %v", err, wantErr)
+		}
+		if got := l.k.CheckpointGen(); got != (kernel.CheckpointGeneration{}) {
+			t.Errorf("CheckpointGen() = %+v, want zero", got)
+		}
+	})
+
+	t.Run("hookless_paused_restore_unblocks_save", func(t *testing.T) {
+		l, stop := startTestLoader(t)
+		defer stop()
+
+		l.mu.Lock()
+		l.state = restoringStarted
+		l.mu.Unlock()
+		l.k.Pause()
+
+		saveDone := make(chan error, 1)
+		go func() {
+			saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+			err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+			_ = saveOpts.Close()
+			saveDone <- err
+		}()
+		r := &restorer{cm: l.ctrl.manager}
+		go r.postRestore(l.k, nil /* timeline */, nil /* timer */)
+
+		if err := <-saveDone; err != nil {
+			t.Fatalf("saveWithOpts() on hookless paused restore failed: %v", err)
+		}
+		if err := l.waitRestore(); err != nil {
+			t.Fatalf("waitRestore() failed: %v", err)
+		}
+		l.k.Unpause()
+		if err := l.waitResume(); err != nil {
+			t.Fatalf("waitResume() failed: %v", err)
+		}
+	})
+
+	t.Run("no_root_container_shutdown_fails_wait_restore", func(t *testing.T) {
+		for _, stopBeforeRegister := range []bool{false, true} {
+			name := "while_deferred"
+			if stopBeforeRegister {
+				name = "before_register"
+			}
+			t.Run(name, func(t *testing.T) {
+				l, _ := startTestLoader(t)
+				defer func() {
+					l.k.Unpause()
+					l.Destroy()
+				}()
+
+				l.mu.Lock()
+				l.state = restoringStarted
+				l.mu.Unlock()
+				l.k.Pause()
+				stashCuda(l.k)
+
+				r := &restorer{cm: l.ctrl.manager}
+				restoreDone := make(chan struct{})
+				if !stopBeforeRegister {
+					go func() {
+						defer close(restoreDone)
+						r.postRestore(l.k, nil /* timeline */, nil /* timer */)
+					}()
+					waitForPausedPostResume(l.k)
+				}
+
+				l.noRootContainer.stop()
+				l.WaitExit()
+
+				if stopBeforeRegister {
+					go func() {
+						defer close(restoreDone)
+						r.postRestore(l.k, nil /* timeline */, nil /* timer */)
+					}()
+				}
+				<-restoreDone
+
+				if err := l.waitRestore(); err == nil {
+					t.Fatalf("waitRestore() = nil after shutdown with discarded restore hook, want error")
+				}
+				if got := l.k.CheckpointGen(); got != (kernel.CheckpointGeneration{}) {
+					t.Errorf("CheckpointGen() = %+v, want zero", got)
+				}
+				if !l.k.HasCheckpointState("cuda-checkpoint-path") {
+					t.Errorf("HasCheckpointState(cuda-checkpoint-path) = false, want true")
+				}
+			})
+		}
+	})
 }

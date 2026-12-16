@@ -209,13 +209,28 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 	return nil
 }
 
-// Save saves the running system with the given options. If saveOpts.Resume is
-// true, the caller must call PostResume afterwards.
+// Save saves the running system with the given options. If Save returns nil and
+// saveOpts.Resume is true, the caller must call PostResume afterwards.
 func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	if err := preSave(k, saveOpts, execOpts); err != nil {
-		return err
-	}
-	return saveOpts.Save(k.SupervisorContext(), k, w)
+	return k.RunSave(func() (kernel.PostResumeFunc, error) {
+		if err := preSave(k, saveOpts, execOpts); err != nil {
+			return nil, err
+		}
+		err := saveOpts.Save(k.SupervisorContext(), k, w)
+		runExec := execOpts.Argv != ""
+		if !saveOpts.Resume || !hasPostResumeHooks(k, runExec) {
+			return nil, err
+		}
+		return func(timeline *timing.Timeline) error {
+			return runPostResume(k, timeline, runExec)
+		}, err
+	})
+}
+
+func hasPostResumeHooks(k *kernel.Kernel, runExec bool) bool {
+	return runExec ||
+		k.HasCheckpointState(cudaCheckpointPathKey) ||
+		k.HasCheckpointState(tpuTasksStateKey)
 }
 
 // preSave is called before saving the kernel.
@@ -236,16 +251,14 @@ func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveResto
 	return preSaveCuda(k, o)
 }
 
-// PostResume is called after resuming the kernel.
-//
-// Precondition: The kernel should be running.
+// PostResume runs any post-checkpoint resume hooks armed by a preceding Save
+// with Resume=true, or leaves them deferred until the kernel is unpaused if k
+// is still paused.
 func PostResume(k *kernel.Kernel, timeline *timing.Timeline) error {
-	if k.IsPaused() {
-		// The kernel is still paused (double-pause can happen with Docker which
-		// calls pause first and then checkpoint command). The final resume command
-		// will invoke save/restore binary if necessary.
-		return nil
-	}
+	return k.RunPostResume(timeline)
+}
+
+func runPostResume(k *kernel.Kernel, timeline *timing.Timeline, runExec bool) error {
 	if k.TaskSet().IsExiting() {
 		// This can occur when kernel is saved with control.SaveOpts.Resume=false.
 		// We can not invoke the save/restore binary on such a kernel.
@@ -256,23 +269,28 @@ func PostResume(k *kernel.Kernel, timeline *timing.Timeline) error {
 		return err
 	}
 
-	if err := SaveRestoreExec(k, SaveRestoreExecResume); err != nil {
-		return fmt.Errorf("failed to wait for save/restore binary: %w", err)
+	if runExec {
+		if err := SaveRestoreExec(k, SaveRestoreExecResume); err != nil {
+			return fmt.Errorf("failed to wait for save/restore binary: %w", err)
+		}
 	}
 
 	return postResumeTPU(k)
 }
 
-// PostRestore is called after restoring the kernel.
-//
-// Precondition: The kernel should be running.
+// PostRestore runs post-restore hooks after restoring the kernel, or defers
+// them until the kernel is unpaused (waiting for their result) if k is
+// currently paused.
 func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
-	if k.IsPaused() {
-		// The kernel is still paused (double-pause can happen with Docker which
-		// calls pause first and then checkpoint command). The final resume command
-		// will invoke cuda-checkpoint if necessary.
+	if !hasPostResumeHooks(k, k.SaveRestoreExecConfig != nil) && len(findTPUTasks(k)) == 0 {
 		return nil
 	}
+	return k.RunOrDeferPostRestore(timeline, func(tl *timing.Timeline) error {
+		return runPostRestore(k, tl)
+	})
+}
+
+func runPostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
 	if k.TaskSet().IsExiting() {
 		// This can occur when kernel is saved with control.SaveOpts.Resume=false.
 		// We can not invoke cuda-checkpoint on such a kernel.

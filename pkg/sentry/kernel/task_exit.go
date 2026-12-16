@@ -228,6 +228,7 @@ func (ts *TaskSet) Kill(ws linux.WaitStatus) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	ts.Root.exiting = true
+	ts.cancelPostResumeOnKillLocked()
 	for t := range ts.Root.tids {
 		t.tg.signalHandlers.mu.Lock()
 		if !t.tg.exiting {

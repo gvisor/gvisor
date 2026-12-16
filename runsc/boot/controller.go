@@ -632,6 +632,7 @@ func (cm *containerManager) onRestoreFailed(err error) {
 	cm.l.mu.Lock()
 	cm.l.state = restoreFailed
 	cm.l.restoreErr = err
+	cm.l.closeRestoreDoneChLocked()
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
@@ -641,6 +642,7 @@ func (cm *containerManager) onRestoreDone(s sentryapi.Savings) {
 	cm.l.mu.Lock()
 	cm.l.state = restored
 	cm.l.savings = s
+	cm.l.closeRestoreDoneChLocked()
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
@@ -744,8 +746,7 @@ func (cm *containerManager) Pause(_, _ *struct{}) error {
 
 // Resume resumes all tasks.
 func (cm *containerManager) Resume(_, _ *struct{}) error {
-	cm.l.k.Unpause()
-	return control.PostResume(cm.l.k, nil)
+	return cm.l.k.UnpauseWithPostResume()
 }
 
 // Wait waits for the init process in the given container.

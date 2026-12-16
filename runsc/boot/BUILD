@@ -223,6 +223,7 @@ go_test(
         "//pkg/tcpip/transport/icmp",
         "//pkg/tcpip/transport/tcp",
         "//pkg/test/capabilitytest",
+        "//pkg/timing",
         "//pkg/unet",
         "//pkg/urpc",
         "//runsc/boot/filter",

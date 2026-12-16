@@ -360,6 +360,12 @@ type Loader struct {
 	// +checklocks:mu
 	restoreErr error
 
+	// restoreDoneCh, when non-nil, is closed on the next restore completion,
+	// failure, or Loader.Destroy.
+	//
+	// +checklocks:mu
+	restoreDoneCh chan struct{}
+
 	// resumeOp tracks the active or most recent checkpoint resume attempt.
 	// While holding saveMu, each save waits for the previous resume to finish,
 	// so at most one resumeOp is active.
@@ -1203,6 +1209,7 @@ func (l *Loader) Destroy() {
 	// Stop new checkpoint resumes, so that lastResume stays the last one.
 	l.resumeDisabled = true
 	lastResume := l.resumeOp
+	l.closeRestoreDoneChLocked()
 	l.mu.Unlock()
 
 	// Wake up all checkpoint waiters. This must be done before the controller
@@ -2362,16 +2369,75 @@ func (op *resumeOp) finish(err error) {
 	close(op.done)
 }
 
-// waitRestoreIfInProgress waits for an active restore or returns its failure.
+// +checklocks:l.mu
+func (l *Loader) closeRestoreDoneChLocked() {
+	if l.restoreDoneCh != nil {
+		close(l.restoreDoneCh)
+		l.restoreDoneCh = nil
+	}
+}
+
+// +checklocks:l.mu
+func (l *Loader) restoreWaitChanLocked() <-chan struct{} {
+	if l.restoreDoneCh == nil {
+		l.restoreDoneCh = make(chan struct{})
+	}
+	return l.restoreDoneCh
+}
+
+// waitOrPostResumePaused blocks until done is closed (returning true, nil) or
+// post-checkpoint resume/restore work on k becomes blocked by a pause.
+func waitOrPostResumePaused(k *kernel.Kernel, done <-chan struct{}) (bool, error) {
+	select {
+	case <-done:
+		return true, nil
+	default:
+	}
+	var paused <-chan struct{}
+	if k != nil {
+		var err error
+		paused, err = k.WatchPostResumePaused()
+		if err != nil {
+			return false, err
+		}
+	}
+	select {
+	case <-done:
+		return true, nil
+	case <-paused:
+		return false, nil
+	}
+}
+
+// waitRestoreIfInProgress waits for an active restore or returns its failure,
+// failing fast if a restore hook is blocked by a pause.
 // +checklocksexclude:l.mu
 func (l *Loader) waitRestoreIfInProgress() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	// Fail fast before restore starts under l.mu to avoid racing restoringStarted.
-	if l.state == created || l.state == restoringUnstarted {
-		return fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
+	for {
+		l.mu.Lock()
+		switch l.state {
+		case created, restoringUnstarted:
+			// Fail fast before restore starts under l.mu to avoid racing restoringStarted.
+			state := l.state
+			l.mu.Unlock()
+			return fmt.Errorf("cannot checkpoint sandbox in state %s", state)
+		case restoringStarted:
+			if l.resumeDisabled {
+				l.mu.Unlock()
+				return errLoaderDestroyed
+			}
+			k := l.k
+			done := l.restoreWaitChanLocked()
+			l.mu.Unlock()
+			if _, err := waitOrPostResumePaused(k, done); err != nil {
+				return err
+			}
+		default:
+			err := l.restoreErr
+			l.mu.Unlock()
+			return err
+		}
 	}
-	return l.waitRestoreLocked()
 }
 
 // startAsyncResume starts a background checkpoint resume goroutine.
@@ -2399,9 +2465,29 @@ func (l *Loader) waitResumeForSave() error {
 	l.mu.Lock()
 	op := l.resumeOp
 	disabled := l.resumeDisabled
+	k := l.k
 	l.mu.Unlock()
 	if op != nil {
-		<-op.done
+		for {
+			select {
+			case <-op.done:
+			default:
+				if disabled {
+					return errLoaderDestroyed
+				}
+				completed, err := waitOrPostResumePaused(k, op.done)
+				if err != nil {
+					return err
+				}
+				if !completed {
+					l.mu.Lock()
+					disabled = l.resumeDisabled
+					l.mu.Unlock()
+					continue
+				}
+			}
+			break
+		}
 		if op.err != nil {
 			return op.err
 		}

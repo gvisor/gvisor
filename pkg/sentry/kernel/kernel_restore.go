@@ -76,6 +76,17 @@ func (k *Kernel) PopCheckpointState(key any) any {
 	return nil
 }
 
+// HasCheckpointState reports whether key is present in the additional
+// checkpoint state.
+//
+// +checklocksexclude:k.checkpointMu
+func (k *Kernel) HasCheckpointState(key any) bool {
+	k.checkpointMu.Lock()
+	defer k.checkpointMu.Unlock()
+	_, ok := k.additionalCheckpointState[key]
+	return ok
+}
+
 // SetSaver sets the kernel's Saver.
 // Thread-compatible.
 //
@@ -159,11 +170,16 @@ func (k *Kernel) WaitForCheckpoint() error {
 	return <-ch
 }
 
-// SignalAllCheckpointWaiters signals all checkpoint waiters with err.
+// SignalAllCheckpointWaiters signals all checkpoint waiters with err and
+// cancels any deferred post-restore hook waiting on unpause.
 //
 // +checklocksexclude:k.CheckpointWait.mu
+// +checklocksexclude:k.tasks.mu
 func (k *Kernel) SignalAllCheckpointWaiters(err error) {
 	k.CheckpointWait.signal(CheckpointGeneration{Count: math.MaxUint32}, err)
+	if k.tasks != nil {
+		k.tasks.cancelDeferredPostRestore(err)
+	}
 }
 
 type checkpointWaiter struct {
