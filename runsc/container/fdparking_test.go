@@ -15,6 +15,7 @@
 package container
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/sandbox"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 func init() {
@@ -42,10 +44,22 @@ func init() {
 	runtime.LockOSThread()
 }
 
+// fdParkingBinaryPath returns the resolved path of the FD parking sidecar
+// binary that `runsc` executes. The binary may be a symlink to a file with a
+// different name, e.g. in a content-addressed store.
+func fdParkingBinaryPath() (string, error) {
+	dir := os.Getenv("GVISOR_SIDECAR_BINARIES_DIR")
+	if dir == "" {
+		dir = filepath.Join(filepath.Dir(specutils.ExePath), "gvisor-bin")
+	}
+	return filepath.EvalSymlinks(filepath.Join(dir, "runsc-fd-parking"))
+}
+
 // fdParkingSidecars returns the FD parking sidecars of the sandbox process
 // `sandboxPID`: for each PID, the files that its FDs refer to.
 func fdParkingSidecars(sandboxPID int) map[int][]string {
 	sidecars := make(map[int][]string)
+	resolvedBinary, _ := fdParkingBinaryPath()
 	infos, _ := filepath.Glob("/proc/[0-9]*/fdinfo/3")
 	for _, info := range infos {
 		data, err := os.ReadFile(info)
@@ -54,7 +68,11 @@ func fdParkingSidecars(sandboxPID int) map[int][]string {
 		}
 		dir := filepath.Dir(filepath.Dir(info))
 		exe, err := os.Readlink(filepath.Join(dir, "exe"))
-		if err != nil || filepath.Base(strings.TrimSuffix(exe, " (deleted)")) != "runsc-fd-parking" {
+		if err != nil {
+			continue
+		}
+		exe = strings.TrimSuffix(exe, " (deleted)")
+		if filepath.Base(exe) != "runsc-fd-parking" && (resolvedBinary == "" || exe != resolvedBinary) {
 			continue
 		}
 		entries, err := os.ReadDir(filepath.Join(dir, "fd"))
@@ -132,6 +150,10 @@ func TestFDParkingSidecar(t *testing.T) {
 			netlink.LinkDel(old)
 		}
 		if err := netlink.LinkAdd(veth); err != nil {
+			if errors.Is(err, unix.EPERM) {
+				// Network-isolated test sandboxes may forbid creating links.
+				t.Skipf("cannot create veth pair: %v", err)
+			}
 			t.Fatalf("cannot create veth pair: %v", err)
 		}
 		addr, err := netlink.ParseAddr("192.0.2.1/24")

@@ -64,6 +64,8 @@ cc_binary(
         # The x86 medium code model can place globals in .lbss, outside
         # the .crblob section that the Sentry maps.
         "-mcmodel_medium",
+        # sysmsg.h is pure C; header parsing would compile it as C++.
+        "-parse_headers",
         "-pie",
         "-static_link_cpp_runtimes",
         "-static_linking_mode",
@@ -80,6 +82,10 @@ cc_binary(
         "-Wl,--no-gc-sections",
         "-Wl,-z,noexecstack",
         "-Wl,-T,$(execpath pie.lds.S)",
+        # -nostdlib omits _start; set an explicit entry point so that the
+        # missing-entry warning doesn't fail toolchains that use
+        # -Wl,--fatal-warnings.
+        "-Wl,-e,0",
     ],
     linkstatic = True,
     stamp = 0,

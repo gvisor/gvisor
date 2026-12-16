@@ -87,8 +87,10 @@ func TestSlowLinkFiles(t *testing.T) {
 }
 
 // sidecarsOf returns the PIDs of the FD parking sidecars whose FD 3 is a
-// pidfd of the process `pid`.
-func sidecarsOf(t *testing.T, pid int) []string {
+// pidfd of the process `pid`. `binaryPath`, if not empty, is the resolved path
+// of the sidecar binary, which is matched in addition to its base name since
+// the binary may be a symlink to a file with a different name.
+func sidecarsOf(t *testing.T, pid int, binaryPath string) []string {
 	t.Helper()
 	infos, err := filepath.Glob("/proc/[0-9]*/fdinfo/3")
 	if err != nil {
@@ -102,7 +104,11 @@ func sidecarsOf(t *testing.T, pid int) []string {
 		}
 		dir := filepath.Dir(filepath.Dir(info))
 		exe, err := os.Readlink(filepath.Join(dir, "exe"))
-		if err != nil || filepath.Base(strings.TrimSuffix(exe, " (deleted)")) != "runsc-fd-parking" {
+		if err != nil {
+			continue
+		}
+		exe = strings.TrimSuffix(exe, " (deleted)")
+		if filepath.Base(exe) != "runsc-fd-parking" && (binaryPath == "" || exe != binaryPath) {
 			continue
 		}
 		pids = append(pids, filepath.Base(dir))
@@ -132,6 +138,10 @@ func TestStartFDParking(t *testing.T) {
 	path, err := testutil.FindFile("runsc/fdparking/runsc-fd-parking")
 	if err != nil {
 		t.Fatalf("cannot find the sidecar binary: %v", err)
+	}
+	resolvedBinary, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("cannot resolve the sidecar binary %q: %v", path, err)
 	}
 	if err := os.Symlink(path, filepath.Join(os.Getenv("GVISOR_SIDECAR_BINARIES_DIR"), filepath.Base(path))); err != nil && !errors.Is(err, os.ErrExist) {
 		t.Fatalf("cannot add the sidecar binary: %v", err)
@@ -203,7 +213,7 @@ func TestStartFDParking(t *testing.T) {
 				if got, want := socket != nil, len(tc.wantPredicates) > 0; got != want {
 					t.Fatalf("startFDParking returned a socket: %t, expected %t", got, want)
 				}
-				sidecars := sidecarsOf(t, sbx.Process.Pid)
+				sidecars := sidecarsOf(t, sbx.Process.Pid, resolvedBinary)
 				if tc.files == 0 && len(tc.wantPredicates) == 0 {
 					if len(sidecars) != 0 {
 						t.Fatalf("sandbox has sidecars %v, expected none", sidecars)
