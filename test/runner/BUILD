@@ -80,5 +80,6 @@ bzl_library(
     deps = [
         "//tools:defs_bzl",
         "@bazel_skylib//rules:native_binary",
+        "@with_cfg.bzl//:with_cfg",
     ],
 )

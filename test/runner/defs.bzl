@@ -1,6 +1,7 @@
 """Defines a rule for syscall test targets."""
 
 load("@bazel_skylib//rules:native_binary.bzl", "native_test")
+load("@with_cfg.bzl//:with_cfg.bzl", "with_cfg")
 load("//tools:defs.bzl", "default_platform", "platform_capabilities", "platforms", "save_restore_platforms")
 
 # Maps platform names to a GVISOR_PLATFORM_SUPPORT environment variable consumed by platform_util.cc
@@ -11,6 +12,13 @@ _platform_support_env_vars = {
     ]))
     for platform, support in platform_capabilities.items()
 }
+
+# with_cfg calls the generated internal rule by name.
+# buildifier: disable=unused-variable
+_lockdep_test, _lockdep_test_internal = with_cfg(native_test).set(
+    Label("//tools:enable_lockdep"),
+    True,
+).build()
 
 def _syscall_test(
         test,
@@ -156,18 +164,23 @@ def _syscall_test(
     launch_args = ["--syscall-test", "$(rootpath %s)" % runner, "$(rootpath %s)" % test]
 
     # Native always uses a host directory; FUSE variants use guest tmpfs.
-    if requires_atime and (platform == "native" or not use_tmpfs):
-        launch_args.append("--require-atime")
-
-    native_test(
-        name = name,
+    atime = ["--require-atime"] if requires_atime and (platform == "native" or not use_tmpfs) else []
+    test_args = atime + runner_args + args
+    attrs = dict(
         src = Label("//test/runner/setup_container"),
-        out = name,
-        args = launch_args + runner_args + args,
         data = [runner, test],
-        tags = tags,
         **kwargs,
     )
+    native_test(name = name, out = name, args = launch_args + test_args, tags = tags, **attrs)
+    if platform != "native" and "perf" not in tags:
+        lockdep_name = name + "_lockdep"
+        _lockdep_test(
+            name = lockdep_name,
+            out = lockdep_name,
+            args = launch_args + ["--lockdep-runtime"] + test_args,
+            tags = tags + ["lockdep"],
+            **attrs,
+        )
 
 def all_platforms():
     """All platforms returns a list of all platforms."""

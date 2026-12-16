@@ -64,11 +64,10 @@ test:unit-tests --test_tag_filters=-nogo,-requires-kvm --build_tag_filters=-nogo
 test:unit-tests //:all //pkg/... //tools/... //runsc/...
 test:unit-tests //vdso/... //sandboxexec/... //examples/... //test/runner/... //test/trace/...
 
-# Select the ordinary syscall tests used by public CI.
+# Select syscall tests for the public CI workers.
 test:syscalls-amd64 --test_tag_filters=-allsave,-runsc_slimvm
-# Select the AMD64 syscall tests run under lockdep (gVisor platforms only,
-# excluding save/restore and nogotsan tests).
-test:syscalls-amd64-lockdep --test_tag_filters=-allsave,-runsc_slimvm,-nogotsan
+# First Pass tests the ordinary runtime to keep presubmit cost bounded.
+test:syscalls-first-pass --test_tag_filters=-allsave,-runsc_slimvm,-lockdep
 test:syscalls-arm64 --test_tag_filters=-allsave,runsc_ptrace,runsc_systrap
 # ARM64 binaries support both 4K and 64K pages, so 64K page hosts run the same
 # binaries as 4K page hosts; only the selected platforms differ.

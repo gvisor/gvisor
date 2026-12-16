@@ -61,7 +61,7 @@ steps:
   # System call tests.
   - <<: *common
     label: ":toolbox: System call tests (AMD64)"
-    command: make OPTIONS=--config=syscalls-amd64 syscall-tests
+    command: make OPTIONS=--config=syscalls-first-pass syscall-tests
     parallelism: 20
 
   - <<: *common

@@ -392,8 +392,8 @@ steps:
   # All system call tests.
   - <<: *common
     <<: *source_test
-    label: ":lock: System call tests (lockdep, AMD64)"
-    command: make BAZEL_OPTIONS=--config=lockdep OPTIONS=--config=syscalls-amd64-lockdep syscall-tests
+    label: ":muscle: System call tests (AMD64)"
+    command: make OPTIONS=--config=syscalls-amd64 syscall-tests
     parallelism: 20
     agents:
       arch: "amd64"
