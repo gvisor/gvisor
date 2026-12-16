@@ -2,6 +2,8 @@
 /MODULE.bazel.lock
 # Generated bazel symlinks.
 /bazel-*
+# Bazel compact execution log.
+/execution_log.binpb.zst
 # Generated build event file.
 /.build_events.json
 # Local fscheckpoint compatibility corpus checkout.
