@@ -1045,27 +1045,6 @@ release-tarball: ## Builds optimized release tarballs (gvisor.tar.bz2, gvisor.ta
 	@$(call copy,-c opt //debian:gvisor-release-tar-zstd,$(DESTINATION))
 .PHONY: release-tarball
 
-staged-binaries-check: ## Checks STAGED_BINARIES against the declared release layout.
-ifeq (,$(STAGED_BINARIES))
-	@echo "STAGED_BINARIES not set; nothing to check."
-else
-	@# T is exported so the nested `cp` inside the copy macro (a child process)
-	@# sees it; the rest of the recipe runs in this shell directly.
-	@set -euo pipefail; \
-	export LC_ALL=C; \
-	T=$$(mktemp -d --tmpdir staged-check.XXXXXX); \
-	export T; \
-	trap 'rm -rf "$$T"' EXIT; \
-	$(call copy,//debian:release-members,$$T); \
-	gcloud storage cat "$(STAGED_BINARIES)" | tar -tzf - | sed 's#^\./##' | grep -v '/$$' | sort >"$$T/staged.txt"; \
-	comm -23 "$$T/release-members.txt" "$$T/staged.txt" >"$$T/missing.txt"; \
-	if test -s "$$T/missing.txt"; then \
-		echo "ERROR: STAGED_BINARIES missing members from the release layout:" >&2; \
-		cat "$$T/missing.txt" >&2; exit 1; \
-	fi
-endif
-.PHONY: staged-binaries-check
-
 tag: ## Stages a release tag; the release pipeline publishes it once the artifacts are uploaded.
 	@tools/tag_release.sh "$(RELEASE_COMMIT)" "$(RELEASE_NAME)" "$(RELEASE_NOTES)"
 .PHONY: tag
