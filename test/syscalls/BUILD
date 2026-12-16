@@ -6,6 +6,8 @@ package(
     licenses = ["notice"],
 )
 
+_HIGH_HOST_NOFILE_ARGS = ["--host-nofile=131072"]
+
 test_suite(
     name = "save_restore",
     tags = [
@@ -618,7 +620,7 @@ syscall_test(
 syscall_test(
     add_hostinet = True,
     # Host-network sockets also need descriptors in the sentry.
-    args = ["--host-nofile=131072"],
+    args = _HIGH_HOST_NOFILE_ARGS,
     # ICMPPortExhaustion opens ICMP sockets until connect fails, up to 65,536.
     # Netstack takes ICMP identifiers from its ephemeral port range, so the
     # netstack variants hold 49,536 sockets open, and the sentry uses about
@@ -637,6 +639,8 @@ syscall_test(
 syscall_test(
     size = "large",
     add_overlay = True,
+    # PipeFdCount allocates descriptors across the 65,536 boundary.
+    args = _HIGH_HOST_NOFILE_ARGS,
     shard_count = more_shards,
     test = "//test/syscalls/linux:pipe_test",
 )
@@ -1075,6 +1079,7 @@ syscall_test(
 syscall_test(
     size = "medium",
     add_hostinet = True,
+    limit_ephemeral_ports = True,
     shard_count = more_shards,
     # Takes too long under gotsan to run.
     tags = ["nogotsan"],

@@ -1179,47 +1179,34 @@ void SetupTimeWaitClose(const TestAddress* listener,
 
 constexpr char kRangeFile[] = "/proc/sys/net/ipv4/ip_local_port_range";
 
-PosixErrorOr<int> MaybeLimitEphemeralPorts() {
-  int min = 0;
-  int max = 1 << 16;
+PosixErrorOr<int> LimitEphemeralPorts() {
+  constexpr int kNarrow = 50;
 
-  // Read the ephemeral range from /proc.
-  ASSIGN_OR_RETURN_ERRNO(std::string rangefile, GetContents(kRangeFile));
-  const std::string err_msg =
-      absl::StrFormat("%s has invalid content: %s", kRangeFile, rangefile);
-  if (rangefile.back() != '\n') {
-    return PosixError(EINVAL, err_msg);
+  ASSIGN_OR_RETURN_ERRNO(std::string contents, GetContents(kRangeFile));
+  const std::vector<std::string> range =
+      absl::StrSplit(contents, absl::ByAnyChar("\t \n"), absl::SkipEmpty());
+  int min, max;
+  if (range.size() != 2 || !absl::SimpleAtoi(range[0], &min) ||
+      !absl::SimpleAtoi(range[1], &max)) {
+    return PosixError(EINVAL, absl::StrFormat("%s has invalid content: %s",
+                                              kRangeFile, contents));
   }
-  rangefile.pop_back();
-  std::vector<std::string> range =
-      absl::StrSplit(rangefile, absl::ByAnyChar("\t "));
-  if (range.size() < 2 || !absl::SimpleAtoi(range.front(), &min) ||
-      !absl::SimpleAtoi(range.back(), &max)) {
-    return PosixError(EINVAL, err_msg);
+  // Hostinet does not let the sandbox change the range. The test runner narrows
+  // it before the sandbox starts.
+  if (max - min <= kNarrow) {
+    return max - min;
   }
-
-  // If we can open as writable, limit the range.
-  if (!access(kRangeFile, W_OK)) {
-    ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd,
-                           Open(kRangeFile, O_WRONLY | O_TRUNC, 0));
-    int newMax = min + 50;
-    const std::string small_range = absl::StrFormat("%d %d", min, newMax);
-    int n = write(fd.get(), small_range.c_str(), small_range.size());
-    if (n < 0) {
-      // Hostinet doesn't allow modifying the host port range. And if we're root
-      // (as we are in some tests), access and open will succeed even if the
-      // file mode is readonly.
-      if (errno != EACCES) {
-        return PosixError(
-            errno,
-            absl::StrFormat("write(%d [%s], \"%s\", %d)", fd.get(), kRangeFile,
-                            small_range.c_str(), small_range.size()));
-      }
-    } else {
-      max = newMax;
-    }
+  const PosixError err =
+      SetContents(kRangeFile, absl::StrFormat("%d %d", min, min + kNarrow));
+  if (!err.ok()) {
+    return PosixError(
+        err.errno_value(),
+        absl::StrFormat("cannot narrow the ephemeral port range %d-%d: %s. The "
+                        "test needs its own network namespace, which its "
+                        "syscall_test target provides",
+                        min, max, err.message()));
   }
-  return max - min;
+  return kNarrow;
 }
 
 PosixErrorOr<std::function<PosixError()>> AllowMartianPacketsOnLoopback() {

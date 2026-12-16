@@ -19,6 +19,7 @@
 #include <linux/magic.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
@@ -26,13 +27,17 @@
 #include <syscall.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <iterator>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -41,6 +46,7 @@
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
@@ -51,6 +57,10 @@
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
+
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
 
 namespace gvisor {
 namespace testing {
@@ -705,29 +715,97 @@ TEST_P(PipeTest, ZeroSize) {
   ASSERT_THAT(read(rfd_.get(), nullptr, 0), SyscallSucceedsWithValue(0));
 }
 
-// Test that we can open more FDs than the max default value without crashing.
+// Check that pipe2 can allocate FDs across the 65,536 boundary.
 TEST_P(PipeTest, PipeFdCount) {
   SKIP_IF(!CreateBlocking());
 
   // We make too many calls to go through full save cycles.
   DisableSave ds;
-  constexpr size_t kMaxFd = 66000;
-  std::vector<int> fds;
+  constexpr int kBoundary = 1 << 16;
 
-  while (true) {
-    int pipefd[2];
-    ASSERT_THAT(pipe2(pipefd, 0), SyscallSucceeds());
-    ASSERT_NE(pipefd[0], pipefd[1]);
-    fds.push_back(pipefd[0]);
-    fds.push_back(pipefd[1]);
-    if (static_cast<size_t>(pipefd[1]) > kMaxFd) {
-      break;
+  // Fill the descriptor table with copies of one descriptor, so that the test
+  // does not consume the shared pipe page budget. Receive and close the copies
+  // in batches: one system call for each descriptor is too slow on ptrace.
+  int sv[2];
+  ASSERT_THAT(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv), SyscallSucceeds());
+  FileDescriptor sender(sv[0]);
+  FileDescriptor receiver(sv[1]);
+
+  // The process can hold descriptors that this test did not open, at any
+  // number. GetOpenFDs omits the descriptor that it uses to read the list.
+  std::set<int> open_fds;
+  for (const OpenFd& open_fd : ASSERT_NO_ERRNO_AND_VALUE(GetOpenFDs())) {
+    open_fds.insert(open_fd.fd);
+  }
+  // Each new descriptor takes the lowest free number, so this many copies take
+  // all the free numbers below the last one before the boundary. The pipe then
+  // takes the next two free numbers.
+  int copies =
+      kBoundary - 1 -
+      std::distance(open_fds.begin(), open_fds.lower_bound(kBoundary - 1));
+  int want_pipefd[2];
+  int next_fd = kBoundary - 1;
+  for (int& want : want_pipefd) {
+    while (open_fds.count(next_fd) != 0) next_fd++;
+    want = next_fd++;
+  }
+
+  // The received copies, as inclusive ranges of consecutive numbers.
+  std::vector<std::pair<int, int>> received;
+  const Cleanup close_received([&] {
+    for (const auto& [first, last] : received) {
+      EXPECT_THAT(syscall(SYS_close_range, first, last, 0), SyscallSucceeds());
     }
+  });
+  // The most descriptors that one SCM_RIGHTS message can carry.
+  constexpr int kScmMaxFd = 253;
+  while (copies > 0) {
+    int batch[kScmMaxFd];
+    const int n = std::min(kScmMaxFd, copies);
+    std::fill_n(batch, n, rfd_.get());
+    char c = 0;
+    ASSERT_NO_FATAL_FAILURE(SendFDs(sender.get(), batch, n, &c, sizeof(c)));
+
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(batch))];
+    iovec iov = {.iov_base = &c, .iov_len = sizeof(c)};
+    msghdr msg = {
+        .msg_iov = &iov,
+        .msg_iovlen = 1,
+        .msg_control = control,
+        .msg_controllen = sizeof(control),
+    };
+    ASSERT_THAT(RetryEINTR(recvmsg)(receiver.get(), &msg, 0),
+                SyscallSucceedsWithValue(sizeof(c)));
+    // A truncated message still installs the descriptors that it contains.
+    // Record them all before a check can end the test.
+    int count = 0;
+    for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr;
+         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+      if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+        continue;
+      }
+      const int fds = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+      for (int i = 0; i < fds; i++) {
+        int fd;
+        memcpy(&fd, CMSG_DATA(cmsg) + i * sizeof(fd), sizeof(fd));
+        if (!received.empty() && fd == received.back().second + 1) {
+          received.back().second = fd;
+        } else {
+          received.emplace_back(fd, fd);
+        }
+      }
+      count += fds;
+    }
+    ASSERT_EQ(count, n);
+    copies -= n;
   }
 
-  for (const auto fd : fds) {
-    close(fd);
-  }
+  int pipefd[2];
+  ASSERT_THAT(pipe2(pipefd, 0), SyscallSucceeds());
+  FileDescriptor read_end(pipefd[0]);
+  FileDescriptor write_end(pipefd[1]);
+  EXPECT_EQ(read_end.get(), want_pipefd[0]);
+  EXPECT_EQ(write_end.get(), want_pipefd[1]);
 }
 
 std::string PipeCreatorName(::testing::TestParamInfo<PipeCreator> info) {
