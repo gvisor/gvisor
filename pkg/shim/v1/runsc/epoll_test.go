@@ -209,7 +209,9 @@ func TestEpollerEventFDNonBlocking(t *testing.T) {
 		t.Fatalf("fcntl(F_GETFL): %v", err)
 	}
 	if flags&unix.O_NONBLOCK == 0 {
-		t.Error("registered eventfd is in blocking mode")
+		// process would block on the eventfd while holding e.mu, and the
+		// cleanup of newTestEpoller would then wait for e.mu forever.
+		t.Fatal("registered eventfd is in blocking mode")
 	}
 	processWithTimeout(t, e, token)
 }
