@@ -186,6 +186,32 @@ func TestCgroupV1(t *testing.T) {
 	d := dockerutil.MakeContainer(ctx, t)
 	defer d.CleanUp(ctx)
 
+	const memoryReservation = 500 << 20
+	const softLimitFile = "memory.soft_limit_in_bytes"
+	// Linux a3417097f made soft-limit writes inert and reads return the
+	// maximum. Compare runsc with a native write on this host.
+	// https://github.com/torvalds/linux/commit/a3417097f
+	probe, err := os.MkdirTemp(cgroupPath("memory"), "gvisor-soft-limit-")
+	if err != nil {
+		t.Fatalf("create native memory cgroup: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(probe); err != nil {
+			t.Errorf("remove native memory cgroup: %v", err)
+		}
+	})
+	probeFile := filepath.Join(probe, softLimitFile)
+	requested := strconv.Itoa(memoryReservation)
+	if err := os.WriteFile(probeFile, []byte(requested), 0); err != nil {
+		t.Fatalf("set native memory reservation: %v", err)
+	}
+	readback, err := os.ReadFile(probeFile)
+	if err != nil {
+		t.Fatalf("read native memory reservation: %v", err)
+	}
+	wantReservation := strings.TrimSpace(string(readback))
+	t.Logf("native memory reservation after writing %s: %s", requested, wantReservation)
+
 	// This is not a comprehensive list of attributes.
 	//
 	// Note that we are specifically missing cpusets, which fail if specified.
@@ -230,10 +256,10 @@ func TestCgroupV1(t *testing.T) {
 		},
 		{
 			field: "memory-reservation",
-			value: 500 << 20,
+			value: memoryReservation,
 			ctrl:  "memory",
-			file:  "memory.soft_limit_in_bytes",
-			want:  "524288000",
+			file:  softLimitFile,
+			want:  wantReservation,
 		},
 		{
 			field:          "memory-swap",
@@ -841,9 +867,27 @@ func TestSystemdCgroupJoinTwice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cgroup.NewFromPath: %v", err)
 	}
+	// On cgroup v2, the systemd Join callback cleans up the scope.
+	// Restore the test process before Docker removes the scope it joined.
+	unified := cgroup.IsOnlyV2()
+	if unified {
+		original, err := pidCgroupPath(os.Getpid(), "" /* controller */)
+		if err != nil {
+			t.Fatalf("Finding the test process cgroup: %v", err)
+		}
+		defer func() {
+			if err := os.WriteFile(filepath.Join(original, "cgroup.procs"), []byte("0"), 0); err != nil {
+				t.Errorf("Restoring the test process cgroup: %v", err)
+			}
+		}()
+	}
 	// Joining a cgroup twice should not produce an error.
-	if _, err := cgroups.Join(); err != nil {
+	restore, err := cgroups.Join()
+	if err != nil {
 		t.Fatalf("Join(): got error rejoining cgroup: %v", err)
+	}
+	if !unified {
+		defer restore()
 	}
 }
 

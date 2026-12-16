@@ -402,7 +402,7 @@ func (r *restorer) restore(l *Loader) error {
 	r.timer.Reached("specs validated")
 
 	tscOffset, willJumpBackwards := r.computeTSCOffset()
-	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, &l.pinRing, tscOffset)
+	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, l.parkedFDs.add, tscOffset)
 	if err != nil {
 		return fmt.Errorf("creating platform: %v", err)
 	}
@@ -466,10 +466,6 @@ func (r *restorer) restore(l *Loader) error {
 				l.hostinetNetSNMPFile = nil
 			}
 		}()
-	}
-
-	if err := l.pinRing.Finalize(); err != nil {
-		log.Warningf("PERF: Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
 	}
 
 	// Seccomp filters have to be applied before vfs restore and before parsing
@@ -983,16 +979,15 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 
 // resume runs post checkpoint resume work.
 func (l *Loader) resume(op *resumeOp) {
-	defer l.resumeWG.Done()
 	err := control.PostResume(l.k, nil /* timeline */)
 	// Record checkpoint completion before unblocking the next save.
 	l.k.OnCheckpointAttempt(err)
-	op.finish(err)
 	if err != nil {
 		log.Warningf("Killing the sandbox after resume work failed: %v", err)
 		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
 		l.stopIfKilled()
 	}
+	op.finish(err)
 }
 
 func procFiles(conf *config.Config) []string {

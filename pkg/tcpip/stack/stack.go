@@ -662,6 +662,14 @@ func (s *Stack) NICForwarding(id tcpip.NICID, protocol tcpip.NetworkProtocolNumb
 	return nic.forwarding(protocol)
 }
 
+// ForwardingDefault returns whether newly added NICs forward protocol.
+func (s *Stack) ForwardingDefault(protocol tcpip.NetworkProtocolNumber) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, enabled := s.defaultForwardingEnabled[protocol]
+	return enabled
+}
+
 // SetForwardingDefaultAndAllNICs sets packet forwarding for all NICs for the
 // passed protocol and sets the default setting for newly created NICs.
 func (s *Stack) SetForwardingDefaultAndAllNICs(protocol tcpip.NetworkProtocolNumber, enable bool) tcpip.Error {
@@ -1373,6 +1381,20 @@ func (s *Stack) SetNICMTU(id tcpip.NICID, mtu uint32) tcpip.Error {
 	return nil
 }
 
+// SetNICMulticast sets whether a NIC reports multicast support. It does not
+// change reception of multicast packets.
+func (s *Stack) SetNICMulticast(id tcpip.NICID, multicast bool) tcpip.Error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	nic, ok := s.nics[id]
+	if !ok {
+		return &tcpip.ErrUnknownNICID{}
+	}
+	nic.multicast.Store(multicast)
+	return nil
+}
+
 // NICInfo captures the name and addresses assigned to a NIC.
 type NICInfo struct {
 	Name              string
@@ -1445,7 +1467,7 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 		Running:     nic.Enabled(),
 		Promiscuous: nic.Promiscuous(),
 		Loopback:    nic.IsLoopback(),
-		Multicast:   nic.multicast,
+		Multicast:   nic.multicast.Load(),
 	}
 
 	netStats := make(map[tcpip.NetworkProtocolNumber]NetworkEndpointStats)
@@ -1956,6 +1978,39 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netP
 		return nil, &tcpip.ErrBadLocalAddress{}
 	}
 	return nil, &tcpip.ErrNetworkUnreachable{}
+}
+
+// FindNICForMulticast returns the lowest NICID of an enabled, non-loopback NIC
+// that has an address for the given network protocol, or 0 if no NIC
+// qualifies. It selects the NIC for an IPv6 multicast join with
+// interface_index=0 when no route covers the group.
+//
+// This is a deterministic approximation of Linux, which adds an ff00::/8
+// route for each non-loopback IPv6 interface and joins on the device of the
+// route that the lookup selects. With more than one such interface, that
+// device is not necessarily the one with the lowest index. Linux also does
+// not require an address.
+//
+// See Linux kernel net/ipv6/addrconf.c addrconf_add_mroute().
+func (s *Stack) FindNICForMulticast(netProto tcpip.NetworkProtocolNumber) tcpip.NICID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var selected tcpip.NICID
+	for id, nic := range s.nics {
+		if !nic.Enabled() || nic.IsLoopback() {
+			continue
+		}
+		ep := nic.primaryEndpoint(netProto, netip.Addr{} /* remoteAddr */, netip.Addr{} /* srcHint */)
+		if ep == nil {
+			continue
+		}
+		ep.DecRef()
+		if selected == 0 || id < selected {
+			selected = id
+		}
+	}
+	return selected
 }
 
 // CheckNetworkProtocol checks if a given network protocol is enabled in the
@@ -2649,11 +2704,15 @@ func (s *Stack) SetNFTables(nft NFTablesInterface) {
 }
 
 // LockNFTablesUpdate locks the stack's nftables update mutex for netlink batch modification.
+//
+// +checklocksacquire:s.nftablesUpdateMu
 func (s *Stack) LockNFTablesUpdate() {
 	s.nftablesUpdateMu.Lock()
 }
 
 // UnlockNFTablesUpdate unlocks the stack's nftables update mutex.
+//
+// +checklocksrelease:s.nftablesUpdateMu
 func (s *Stack) UnlockNFTablesUpdate() {
 	s.nftablesUpdateMu.Unlock()
 }
@@ -2885,7 +2944,7 @@ func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Err
 	opts := NICOptions{
 		Name:      nic.Name(),
 		Kind:      nic.kind,
-		Multicast: nic.multicast,
+		Multicast: nic.multicast.Load(),
 		MinMTU:    nic.minMTU,
 		MaxMTU:    nic.maxMTU,
 	}
