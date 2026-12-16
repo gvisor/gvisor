@@ -482,9 +482,22 @@ func enumerate(p Paths) ([]dep, error) {
 	if err != nil {
 		return nil, err
 	}
+	replacements := make(map[string]string, len(goMod.Replace))
+	for _, r := range goMod.Replace {
+		// This checker has the manifest, not Go's resolved module graph.
+		// A version-specific replacement requires the selected version.
+		if r.Old.Version != "" || r.New.Path != r.Old.Path || r.New.Version == "" {
+			return nil, fmt.Errorf("cannot audit Go replacement %v => %v", r.Old, r.New)
+		}
+		replacements[r.Old.Path] = r.New.Version
+	}
 	goVersions := make(map[string]string)
 	for _, r := range goMod.Require {
-		goVersions[r.Mod.Path] = r.Mod.Version
+		version := r.Mod.Version
+		if replacement, ok := replacements[r.Mod.Path]; ok {
+			version = replacement
+		}
+		goVersions[r.Mod.Path] = version
 	}
 
 	var deps []dep
@@ -498,6 +511,12 @@ func enumerate(p Paths) ([]dep, error) {
 			path, version := repo.first("importpath"), repo.first("version")
 			if path == "" || version == "" {
 				return nil, fmt.Errorf("go_repository %s has no importpath or version", r.name)
+			}
+			if replacement := repo.first("replace"); replacement != "" && replacement != path {
+				return nil, fmt.Errorf("cannot audit Bazel replacement of %s with %s@%s", path, replacement, version)
+			}
+			if replacement, ok := replacements[path]; ok && version != replacement {
+				return nil, fmt.Errorf("version mismatch for %s: Bazel uses %s but go.mod replaces it with %s", path, version, replacement)
 			}
 			// Bazel resolves Go modules across go.mod and go_deps.module
 			// declarations; for modules in both, pick the higher version.

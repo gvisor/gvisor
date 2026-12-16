@@ -4,7 +4,7 @@ module(
 )
 
 bazel_dep(name = "rules_go", version = "0.66.0", repo_name = "io_bazel_rules_go")
-bazel_dep(name = "gazelle", version = "0.51.3", repo_name = "bazel_gazelle")
+bazel_dep(name = "gazelle", version = "0.55.0", repo_name = "bazel_gazelle")
 bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "buildifier_prebuilt", version = "10.3.0.2")
@@ -16,7 +16,7 @@ bazel_dep(name = "yq.bzl", version = "0.4.0")
 bazel_dep(name = "rules_pkg", version = "1.0.1")
 bazel_dep(name = "tar.bzl", version = "0.10.9")
 bazel_dep(name = "rules_img", version = "0.3.23")
-bazel_dep(name = "rules_cc", version = "0.2.25")
+bazel_dep(name = "rules_cc", version = "0.2.26")
 bazel_dep(name = "llvm", version = "0.8.27")
 bazel_dep(name = "libbpf", version = "1.7.0.bcr.1")
 bazel_dep(name = "rules_shell", version = "0.8.0")
@@ -694,8 +694,8 @@ use_repo(
 
 go_deps.module(
     path = "cloud.google.com/go/auth",
-    sum = "h1:mFWNQ2FEVWAliEQWpAdH80omXFokmrnbDhUS9cBywsI=",
-    version = "v0.16.5",
+    sum = "h1:kXTssoVb4azsVDoUiF8KvxAqrsQcQtB53DcSgta74CA=",
+    version = "v0.20.0",
 )
 go_deps.module(
     path = "cloud.google.com/go/auth/oauth2adapt",
@@ -709,13 +709,13 @@ go_deps.module(
 )
 go_deps.module(
     path = "go.opentelemetry.io/auto/sdk",
-    sum = "h1:cH53jehLUN6UFLY71z+NDOiNJqDdPRaXzTel0sJySYA=",
-    version = "v1.1.0",
+    sum = "h1:jXsnJ4Lmnqd11kwkBV2LgLoFMZKizbCi5fNZ/ipaZ64=",
+    version = "v1.2.1",
 )
 go_deps.module(
     path = "go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc",
-    sum = "h1:q4XOmH/0opmeuJtPsbFNivyl7bCt7yRBbeEm2sC/XtQ=",
-    version = "v0.61.0",
+    sum = "h1:yI1/OhfEPy7J9eoa6Sj051C7n5dvpj0QX8g4sRchg04=",
+    version = "v0.67.0",
 )
 go_deps.module(
     path = "golang.org/x/crypto",
@@ -759,13 +759,13 @@ go_deps.module(
 )
 go_deps.module(
     path = "github.com/xeipuuv/gojsonpointer",
-    sum = "h1:J9EGpcZtP0E/raorCMxlFGSTBrsSlaDGf3jU/qvAE2c=",
-    version = "v0.0.0-20180127040702-4e3ac2762d5f",
+    sum = "h1:zGWFAtiMcyryUHoUjUJX0/lt1H2+i2Ka2n+D3DImSNo=",
+    version = "v0.0.0-20190905194746-02993c407bfb",
 )
 go_deps.module(
     path = "go.opentelemetry.io/otel",
-    sum = "h1:9zhNfelUvx0KBfu/gb+ZgeAfAgtWrfHJZcAqFC228wQ=",
-    version = "v1.37.0",
+    sum = "h1:mYIM03dnh5zfN7HautFE4ieIig9amkNANT+xcVxAj9I=",
+    version = "v1.43.0",
 )
 go_deps.module(
     path = "github.com/go-logr/stdr",
@@ -779,23 +779,23 @@ go_deps.module(
 )
 go_deps.module(
     path = "go.opentelemetry.io/otel/metric",
-    sum = "h1:f0HGvSl1KRAU1DLgLGFjrwVyismPlnuU6JD6bOeuA5Q=",
-    version = "v1.28.0",
+    sum = "h1:d7638QeInOnuwOONPp4JAOGfbCEpYb+K6DVWvdxGzgM=",
+    version = "v1.43.0",
 )
 go_deps.module(
     path = "github.com/felixge/httpsnoop",
-    sum = "h1:+nS9g82KMXccJ/wp0zyRW9ZBHFETmMGtkk+2CTTrW4o=",
-    version = "v1.0.2",
+    sum = "h1:NFTV2Zj1bL4mc9sqWACXbQFVBBg2W3GPvqp8/ESS2Wg=",
+    version = "v1.0.4",
 )
 go_deps.module(
     path = "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp",
-    sum = "h1:4K4tsIXefpVJtvA/8srF4V4y0akAoPHkIslgAkjixJA=",
-    version = "v0.53.0",
+    sum = "h1:OyrsyzuttWTSur2qN/Lm0m2a8yqyIjUVBZcxFPuXq2o=",
+    version = "v0.67.0",
 )
 go_deps.module(
     path = "go.opentelemetry.io/otel/trace",
-    sum = "h1:GhQ9cUuQGmNDd5BTCP2dAvv75RdMxEfTmYejp+lkx9g=",
-    version = "v1.28.0",
+    sum = "h1:BkNrHpup+4k4w+ZZ86CZoHHEkohws8AY+WTX09nk+3A=",
+    version = "v1.43.0",
 )
 go_deps.module(
     path = "github.com/distribution/reference",
@@ -804,8 +804,8 @@ go_deps.module(
 )
 go_deps.module(
     path = "github.com/opencontainers/image-spec",
-    sum = "h1:9yCKha/T5XdGtO0q9Q9a6T5NUCsTn/DrBg0D7ufOcFM=",
-    version = "v1.0.2",
+    sum = "h1:y0fUlFfIZhPF1W537XOLg0/fcx6zcHCJwooC2xJA040=",
+    version = "v1.1.1",
 )
 go_deps.module(
     path = "github.com/moby/docker-image-spec",
@@ -819,28 +819,23 @@ go_deps.module(
 )
 go_deps.module(
     path = "cloud.google.com/go",
-    sum = "h1:DNtEKRBAAzeS4KyIory52wWHuClNaXJ5x1F7xa4q+5Y=",
-    version = "v0.105.0",
-)
-go_deps.module(
-    path = "cloud.google.com/go/bigquery",
-    sum = "h1:Wi4dITi+cf9VYp4VH2T9O41w0kCW0uQTELq2Z6tukN0=",
-    version = "v1.44.0",
+    sum = "h1:2NAUJwPR47q+E35uaJeYoNhuNEM9kM8SjgRgdeOJUSE=",
+    version = "v0.123.0",
 )
 go_deps.module(
     path = "cloud.google.com/go/iam",
-    sum = "h1:E2osAkZzxI/+8pZcxVLcDtAQx/u+hZXVryUaYQ5O0Kk=",
-    version = "v0.8.0",
+    sum = "h1:JD3zh0C6LHl16aCn5Akff0+GELdp1+4hmh6ndoFLl8U=",
+    version = "v1.7.0",
 )
 go_deps.module(
     path = "cloud.google.com/go/compute/metadata",
-    sum = "h1:HxMRIbao8w17ZX6wBnjhcDkW6lTFpgcaobyVfZWqRLA=",
-    version = "v0.8.0",
+    sum = "h1:pDUj4QMoPejqq20dK0Pg2N4yG9zIkYGdBtwLoEkH9Zs=",
+    version = "v0.9.0",
 )
 go_deps.module(
     path = "cloud.google.com/go/container",
-    sum = "h1:JVoEg/4RvoGW37r2Eja/cTBc3X9c2loGWYq7QDsRDuI=",
-    version = "v1.40.0",
+    sum = "h1:xX94Lo3xrS5OkdMWKvpEVAbBwjN9uleVv6vOi02fL4s=",
+    version = "v1.46.0",
 )
 go_deps.module(
     path = "github.com/docker/docker",
@@ -864,8 +859,8 @@ go_deps.module(
 )
 go_deps.module(
     path = "github.com/googleapis/enterprise-certificate-proxy",
-    sum = "h1:GW/XbdyBFQ8Qe+YAmFU9uHLo7OnF5tL52HFAgMmyrf4=",
-    version = "v0.3.6",
+    sum = "h1:yh8ncqsbUY4shRD5dA6RlzjJaT4hi3kII+zYw8wmLb8=",
+    version = "v0.3.14",
 )
 go_deps.module(
     path = "github.com/google/gopacket",
@@ -899,8 +894,8 @@ go_deps.module(
 )
 go_deps.module(
     path = "golang.org/x/oauth2",
-    sum = "h1:dnDm7JmhM45NNpd8FDDeLhK6FwqbOf4MLCM9zb1BOHI=",
-    version = "v0.30.0",
+    sum = "h1:peZ/1z27fi9hUOFCAZaHyrpWG5lwe0RJEEEeH0ThlIs=",
+    version = "v0.36.0",
 )
 go_deps.module(
     path = "gopkg.in/yaml.v3",
@@ -909,13 +904,13 @@ go_deps.module(
 )
 go_deps.module(
     path = "google.golang.org/genproto",
-    sum = "h1:FGOcxvKlJgRBVbXeugjljCfCgfKWhC42FBoYmTCWVBs=",
-    version = "v0.0.0-20250707201910-8d1bb00bc6a7",
+    sum = "h1:XzmzkmB14QhVhgnawEVsOn6OFsnpyxNPRY9QV01dNB0=",
+    version = "v0.0.0-20260319201613-d00831a3d3e7",
 )
 go_deps.module(
     path = "google.golang.org/grpc",
-    sum = "h1:/ODCNEuf9VghjgO3rqLcfg8fiOP0nSluljWFlDxELLI=",
-    version = "v1.75.1",
+    sum = "h1:Xr6m2WmWZLETvUNvIUmeD5OAagMw3FiKmMlTdViWsHM=",
+    version = "v1.80.0",
 )
 go_deps.module(
     path = "github.com/docker/go-connections",
@@ -924,8 +919,8 @@ go_deps.module(
 )
 go_deps.module(
     path = "github.com/googleapis/gax-go/v2",
-    sum = "h1:SyjDc1mGgZU5LncH8gimWo9lW1DtIfPibOG81vgd/bo=",
-    version = "v2.15.0",
+    sum = "h1:h45NjjzEO3faG9Lg/cFrBh2PgegVVgzqKzuZl/wMbiI=",
+    version = "v2.21.0",
 )
 go_deps.module(
     path = "github.com/ianlancetaylor/demangle",
@@ -934,18 +929,18 @@ go_deps.module(
 )
 go_deps.module(
     path = "github.com/google/pprof",
-    sum = "h1:xRmpO92tb8y+Z85iUOMOicpCfaYcv7o3Cg3wKrIpg8g=",
-    version = "v0.0.0-20240711041743-f6c9dda6c6da",
+    sum = "h1:097atOisP2aRj7vFgYQBbFN4U4JNXUNYpxael3UzMyo=",
+    version = "v0.0.0-20241029153458-d1b30febd7db",
 )
 go_deps.module(
     path = "github.com/prometheus/common",
-    sum = "h1:0ZISXCMRuCZcxF77aT1BXY5m74mX2vrGYl1dSwBI0Jo=",
-    version = "v0.11.1",
+    sum = "h1:YR/EIY1o3mEFP/kZCD7iDMnLPlGyuU2Gb3HIcXnA98k=",
+    version = "v0.63.0",
 )
 go_deps.module(
     path = "github.com/prometheus/client_model",
-    sum = "h1:UBgGFHqYdG/TPFD1B1ogZywDqEkwp3fBMvqdiQ7Xew4=",
-    version = "v0.3.0",
+    sum = "h1:oBsgwpGs7iVziMvrGhE53c/GrLUsZdHnqNwqPLxwZyk=",
+    version = "v0.6.2",
 )
 go_deps.module(
     path = "github.com/spf13/pflag",
@@ -954,8 +949,8 @@ go_deps.module(
 )
 go_deps.module(
     path = "google.golang.org/api",
-    sum = "h1:0VrsWAKzIZi058aeq+I86uIXbNhm9GxSHpbmZ92a38w=",
-    version = "v0.249.0",
+    sum = "h1:aYhycS5QQCwxHLwfEHRRLf9yNsfvp1JadKKWBE54RFA=",
+    version = "v0.274.0",
 )
 go_deps.module(
     path = "gopkg.in/yaml.v2",
@@ -974,8 +969,8 @@ go_deps.module(
 )
 go_deps.module(
     path = "golang.org/x/exp/typeparams",
-    sum = "h1:Jw5wfR+h9mnIYH+OtGT2im5wV1YGGDora5vTv/aa5bE=",
-    version = "v0.0.0-20221208152030-732eee02a75a",
+    sum = "h1:UhRVJ0i7bF9n/Hd8YjW3eKjlPVBHzbQdxrBgjbSKl64=",
+    version = "v0.0.0-20231219180239-dc181d75b848",
 )
 go_deps.module(
     path = "github.com/matttproud/golang_protobuf_extensions",
@@ -1099,8 +1094,8 @@ go_deps.module(
 )
 go_deps.module(
     path = "golang.org/x/xerrors",
-    sum = "h1:H2TDz8ibqkAF6YGhCdN3jS9O0/s90v0rJh3X/OLHEUk=",
-    version = "v0.0.0-20220907171357-04be3eba64a2",
+    sum = "h1:noIWHXmPHxILtqtCOPIhSt0ABwskkZKjD3bXGnZGpNY=",
+    version = "v0.0.0-20240903120638-7835f813f4da",
 )
 
 # HTTP benchmark client; its source is not imported by gVisor's Go packages.
@@ -1134,12 +1129,6 @@ go_deps.gazelle_override(
         "gazelle:proto disable",
     ],
     path = "github.com/containerd/containerd/v2",
-)
-go_deps.gazelle_override(
-    directives = [
-        "gazelle:proto disable",
-    ],
-    path = "github.com/containerd/cgroups/v3",
 )
 go_deps.gazelle_override(
     directives = [
