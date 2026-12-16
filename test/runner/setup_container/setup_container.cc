@@ -171,8 +171,8 @@ PosixError SetupContainer() {
 }  // namespace testing
 }  // namespace gvisor
 
+using ::gvisor::testing::LimitEphemeralPorts;
 using ::gvisor::testing::RunSyscallTest;
-using ::gvisor::testing::SetContents;
 using ::gvisor::testing::SetupContainer;
 
 // Binary setup_container initializes a test container, or prepares host atime
@@ -201,11 +201,10 @@ int main(int argc, char* argv[], char* envp[]) {
     }
     // Hostinet cannot change this sysctl from inside the sandbox. Limit
     // its private namespace before runsc starts so exhaustion is bounded.
-    // If the host denies writes, preserve the tests' large-range skip.
-    const auto err =
-        SetContents("/proc/sys/net/ipv4/ip_local_port_range", "32768 32818");
-    if (!err.ok() && err.errno_value() != EACCES) {
-      std::cerr << "Cannot prepare test network: " << err << std::endl;
+    const auto ports = LimitEphemeralPorts();
+    if (!ports.ok()) {
+      std::cerr << "Cannot prepare test network: " << ports.error()
+                << std::endl;
       return 1;
     }
     command = 2;
