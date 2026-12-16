@@ -316,7 +316,9 @@ steps:
     env:
       DOCKER_BUILD: "false"
     commands:
-      - make staged-binaries-check
+      - |
+        set -o pipefail
+        gcloud storage cat "$${STAGED_BINARIES}" | bazel run $${BAZEL_REMOTE_CACHE:-} $${BAZEL_OPTIONS:-} //debian:check-staged-binaries
     agents:
       arch: "amd64"
       queue: "default"
