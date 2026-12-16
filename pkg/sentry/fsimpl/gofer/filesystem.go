@@ -655,7 +655,7 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 		return linuxerr.ENOTDIR
 	}
 
-	if vfs.LandlockDomainOf(rp.Credentials()) != nil {
+	if vfs.LandlockFSDomainOf(rp.Credentials()) != nil {
 		// Look the child up before the Landlock check, so that a missing
 		// child fails with ENOENT rather than with the denial. Callers
 		// without a domain do not pay for the lookup.

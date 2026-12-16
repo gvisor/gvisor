@@ -62,9 +62,9 @@ const (
 // VFS refuses, with EACCES, the path operations of a task whose Landlock
 // domain handles a right that the operation may need, on filesystems that do
 // not declare that operation here; see ResolvingPath.checkLandlockGate. Every
-// domain counts as handling LANDLOCK_ACCESS_FS_REFER, so link(2) and rename(2)
-// are refused for every task with a domain on filesystems that do not declare
-// them.
+// filesystem Landlock domain (see LandlockFSDomainOf) counts as handling
+// LANDLOCK_ACCESS_FS_REFER, so link(2) and rename(2) are refused for every
+// task with one on filesystems that do not declare them.
 type LandlockCheckingFilesystemImpl interface {
 	// LandlockCheckedOps returns the path operations whose access the
 	// filesystem checks against the caller's Landlock domain. It must return
@@ -163,11 +163,11 @@ func LandlockFileType(mode linux.FileMode, major, minor uint32) linux.FileMode {
 // rp.Mount(), and nil otherwise. VFS refuses it if rp's Landlock domain
 // handles any right in accessFS, in any layer, and the filesystem does not
 // check op's access against Landlock domains itself (see
-// LandlockCheckingFilesystemImpl). Every domain counts as handling
-// LANDLOCK_ACCESS_FS_REFER, since every domain restricts moving files between
-// directories, whatever rights it handles (see
-// ResolvingPath.checkLandlockReparent); so link(2) and rename(2), which pass
-// REFER, are refused for every caller with a domain on such filesystems.
+// LandlockCheckingFilesystemImpl). Every filesystem Landlock domain (see
+// LandlockFSDomainOf) counts as handling LANDLOCK_ACCESS_FS_REFER, since it
+// restricts moving files between directories, whichever filesystem rights it
+// handles (see ResolvingPath.checkLandlockReparent); so link(2) and rename(2),
+// which pass REFER, are refused for every caller with one on such filesystems.
 // Files reached through internal mounts are never refused.
 //
 // VFS calls checkLandlockGate each time it hands op to a filesystem: for the
@@ -178,7 +178,7 @@ func LandlockFileType(mode linux.FileMode, major, minor uint32) linux.FileMode {
 //
 // +checkescape:hard
 func (rp *ResolvingPath) checkLandlockGate(op LandlockOps, accessFS uint64) error {
-	dom := LandlockDomainOf(rp.creds)
+	dom := LandlockFSDomainOf(rp.creds)
 	if dom == nil || (dom.HandledAccessFS()|linux.LANDLOCK_ACCESS_FS_REFER)&accessFS == 0 || rp.mount.IsInternal() || rp.landlockChecksOp(op) {
 		return nil
 	}

@@ -154,7 +154,7 @@ func (r *RegistryImpl) newFD(ctx context.Context, q *mq.Queue, inode *queueInode
 	// since r.mount has no parent. Rules can name these files only through a
 	// mount of the filesystem at a path.
 	root := vfs.MakeVirtualDentry(r.mount, r.root.VFSDentry())
-	truncateDenied, err := vfs.LandlockDomainOf(creds).CheckParentlessFileOpen(ctx, dentry.VFSDentry(), root, landlockAccessFS(access), access != mq.ReadOnly, nil /* deferred */)
+	truncateDenied, err := vfs.LandlockFSDomainOf(creds).CheckParentlessFileOpen(ctx, dentry.VFSDentry(), root, landlockAccessFS(access), access != mq.ReadOnly, nil /* deferred */)
 	if err != nil {
 		return nil, err
 	}

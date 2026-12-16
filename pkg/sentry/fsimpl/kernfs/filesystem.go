@@ -831,7 +831,7 @@ afterTrailingSymlink:
 		// lookup above (for example, on a FUSE server), and it needs the
 		// checks of an existing file, not those of a new file.
 		createOpts := opts
-		exclusive := vfs.LandlockDomainOf(rp.Credentials()) != nil && !mnt.IsInternal()
+		exclusive := vfs.LandlockFSDomainOf(rp.Credentials()) != nil && !mnt.IsInternal()
 		if exclusive {
 			createOpts.Flags = (createOpts.Flags &^ linux.O_TRUNC) | linux.O_EXCL
 		}

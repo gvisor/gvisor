@@ -131,7 +131,7 @@ func (rp *ResolvingPath) CheckOpenExistingFile(ctx context.Context, d *Dentry, f
 		}
 	}
 	var truncateDenied bool
-	dom := LandlockDomainOf(rp.creds)
+	dom := LandlockFSDomainOf(rp.creds)
 	if dom != nil {
 		accessFS := landlockAccessFSForOpen(opts, ftype.FileType() == linux.ModeDirectory)
 		if regular && (writeAccess || trunc) {
@@ -174,7 +174,7 @@ func (rp *ResolvingPath) CheckOpenExistingFile(ctx context.Context, d *Dentry, f
 // on d (see ResolvingPath.setLandlockDeniedFDAccess), which it finds in the
 // same walk, and returns it.
 //
-// Preconditions: dom == LandlockDomainOf(rp.Credentials()) != nil. d is a
+// Preconditions: dom == LandlockFSDomainOf(rp.Credentials()) != nil. d is a
 // dentry of rp.Mount()'s filesystem. The caller holds a reference on d.
 func (rp *ResolvingPath) checkLandlockOpenRegular(ctx context.Context, dom *LandlockDomain, d *Dentry, accessFS uint64) (bool, error) {
 	denied := dom.deniedAccessFS(ctx, VirtualDentry{mount: rp.mount, dentry: d}, accessFS|linux.LANDLOCK_ACCESS_FS_TRUNCATE, &rp.deferred)
@@ -239,7 +239,7 @@ func (rp *ResolvingPath) CheckLandlockCreateOpen(ctx context.Context, parent *De
 //
 //go:noinline
 func (rp *ResolvingPath) checkLandlockCreateOpen(ctx context.Context, parent *Dentry, opts *OpenOptions) error {
-	dom := LandlockDomainOf(rp.creds)
+	dom := LandlockFSDomainOf(rp.creds)
 	if dom == nil {
 		return nil
 	}

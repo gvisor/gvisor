@@ -70,10 +70,10 @@ func mknodat(t *kernel.Task, dirfd int32, addr hostarch.Addr, mode linux.FileMod
 		DevMajor: uint32(major),
 		DevMinor: minor,
 	}
-	// A task with a Landlock domain gets the capability check from the
+	// A task with a filesystem Landlock domain gets the capability check from the
 	// filesystem, after the Landlock check (see
 	// vfs.ResolvingPath.CheckLandlockMknod).
-	if t.LandlockDomain() == nil {
+	if vfs.LandlockFSDomainOf(t.Credentials()) == nil {
 		if err := vfs.CheckMknodCapability(t.Credentials(), &opts); err != nil {
 			return err
 		}

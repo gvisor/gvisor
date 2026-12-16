@@ -64,8 +64,8 @@ type LandlockDomain struct {
 	// handledAccessFSUnion is the union of handledAccessFS. It is immutable.
 	handledAccessFSUnion uint64 `state:"nosave"`
 
-	// everyLayerHandlesRefer is true if every layer handles
-	// LANDLOCK_ACCESS_FS_REFER. It is immutable.
+	// everyLayerHandlesRefer is true if every layer that handles any
+	// filesystem right handles LANDLOCK_ACCESS_FS_REFER. It is immutable.
 	everyLayerHandlesRefer bool `state:"nosave"`
 
 	// rules maps each object that any layer has a filesystem rule on to the
@@ -86,6 +86,22 @@ func LandlockDomainOf(creds *auth.Credentials) *LandlockDomain {
 		return nil
 	}
 	dom, _ := creds.LandlockDomain.(*LandlockDomain)
+	return dom
+}
+
+// LandlockFSDomainOf is like LandlockDomainOf, but returns nil if no layer of
+// the domain handles a filesystem right. A domain without one restricts nothing
+// about files or mounts, so every check of those uses LandlockFSDomainOf, and
+// comments on them call its result a filesystem Landlock domain.
+// LandlockDomainOf is for what applies to any domain: stacking, reference
+// counting and ptrace scoping.
+//
+// +checkescape:hard
+func LandlockFSDomainOf(creds *auth.Credentials) *LandlockDomain {
+	dom := LandlockDomainOf(creds)
+	if dom == nil || dom.handledAccessFSUnion == 0 {
+		return nil
+	}
 	return dom
 }
 
@@ -144,7 +160,9 @@ func (d *LandlockDomain) initDerived() {
 	everyRefer := true
 	for _, h := range d.handledAccessFS {
 		union |= h
-		if h&linux.LANDLOCK_ACCESS_FS_REFER == 0 {
+		// A layer that handles no filesystem right does not restrict
+		// reparenting.
+		if h != 0 && h&linux.LANDLOCK_ACCESS_FS_REFER == 0 {
 			everyRefer = false
 		}
 	}
@@ -198,19 +216,20 @@ func (d *LandlockDomain) DecRef(ctx context.Context) {
 
 // CheckMountChange returns EPERM if d does not allow its task to change the
 // mount tree, as by mount(2), umount2(2), pivot_root(2), move_mount(2) or a
-// remount through fsconfig(2), and nil otherwise. Any domain refuses mount
-// changes, whatever rights it handles, so that a task cannot escape its rules
-// by remounting; a nil d allows them.
+// remount through fsconfig(2), and nil otherwise. A domain that handles any
+// filesystem right refuses all mount changes, so that a task cannot escape its
+// rules by remounting; other domains and a nil d allow them.
 //
 // +checkescape:hard
 func (d *LandlockDomain) CheckMountChange() error {
-	if d != nil {
+	if d != nil && d.handledAccessFSUnion != 0 {
 		return linuxerr.EPERM
 	}
 	return nil
 }
 
-// CheckLandlockMountChangeAt returns nil if creds has no Landlock domain.
+// CheckLandlockMountChangeAt returns nil if creds has no Landlock domain that
+// handles a filesystem right.
 // Otherwise it resolves the paths in pops, in order, and returns the error of
 // the first that fails to resolve, or EPERM, as LandlockDomain.CheckMountChange
 // does, if all of them resolve. It resolves the paths only so that their
@@ -218,7 +237,7 @@ func (d *LandlockDomain) CheckMountChange() error {
 // example, a bind mount onto a missing target by a task with a domain fails
 // with ENOENT, and a bind mount onto an existing target fails with EPERM.
 func (vfs *VirtualFilesystem) CheckLandlockMountChangeAt(ctx context.Context, creds *auth.Credentials, pops ...*PathOperation) error {
-	dom := LandlockDomainOf(creds)
+	dom := LandlockFSDomainOf(creds)
 	if dom == nil {
 		return nil
 	}
@@ -483,7 +502,7 @@ func (d *LandlockDomain) parentlessDeniedAccessFSDeferred(ctx context.Context, f
 // Preconditions: d is a dentry of rp.Mount()'s filesystem. The caller holds a
 // reference on d.
 func (rp *ResolvingPath) CheckLandlock(ctx context.Context, d *Dentry, reqAccessFS uint64) error {
-	dom := LandlockDomainOf(rp.creds)
+	dom := LandlockFSDomainOf(rp.creds)
 	if dom == nil {
 		return nil
 	}
@@ -502,7 +521,7 @@ func (rp *ResolvingPath) CheckLandlock(ctx context.Context, d *Dentry, reqAccess
 // Preconditions: parent is a dentry of rp.Mount()'s filesystem. The caller
 // holds a reference on parent.
 func (rp *ResolvingPath) CheckLandlockCreate(ctx context.Context, parent *Dentry, ftype linux.FileMode) error {
-	dom := LandlockDomainOf(rp.creds)
+	dom := LandlockFSDomainOf(rp.creds)
 	if dom == nil {
 		return nil
 	}
@@ -546,7 +565,7 @@ func (rp *ResolvingPath) CheckLandlockLink(ctx context.Context, newParent, file 
 //
 //go:noinline
 func (rp *ResolvingPath) checkLandlockLink(ctx context.Context, newParent, file *Dentry, ftype linux.FileMode) error {
-	dom := LandlockDomainOf(rp.creds)
+	dom := LandlockFSDomainOf(rp.creds)
 	if dom == nil {
 		return nil
 	}
@@ -663,7 +682,7 @@ func (rp *ResolvingPath) CheckLandlockRename(ctx context.Context, oldParent, new
 //
 //go:noinline
 func (rp *ResolvingPath) checkLandlockRename(ctx context.Context, oldParent, newParent, renamed, replaced *Dentry, renamedType, replacedType linux.FileMode, flags uint32) error {
-	dom := LandlockDomainOf(rp.creds)
+	dom := LandlockFSDomainOf(rp.creds)
 	if dom == nil {
 		return nil
 	}
@@ -754,7 +773,7 @@ func (rp *ResolvingPath) checkLandlockRename(ctx context.Context, oldParent, new
 // tmpfs, or on a directory between the two roots, does. The walk above the
 // root of rp.Mount() is the same for both directories, so it is made once.
 //
-// Preconditions: dom == LandlockDomainOf(rp.Credentials()) != nil. oldParent
+// Preconditions: dom == LandlockFSDomainOf(rp.Credentials()) != nil. oldParent
 // is not newParent, except when toNew is rp.Mount().root linked into itself.
 // oldParent, newParent, toNew and toOld (if not nil) are dentries of
 // rp.Mount()'s filesystem. The caller holds references on them.
@@ -942,9 +961,14 @@ func (c *landlockReparentCheck) initInMount(mnt *Mount, dir *Dentry, g *landlock
 	c.initTarget = g
 	c.initRoot = mnt.root
 	c.initReachedRoot = false
-	// Every layer handles LANDLOCK_ACCESS_FS_REFER here, so every layer has
-	// non-zero handledAccessFS.
-	c.initPending = (uint32(1) << len(dom.handledAccessFS)) - 1
+	// The walk waits for grants only from layers that handle a filesystem
+	// right. Other layers have no rules.
+	c.initPending = 0
+	for i, h := range dom.handledAccessFS {
+		if h != 0 {
+			c.initPending |= uint32(1) << i
+		}
+	}
 	mnt.fs.impl.WalkAncestors(dir, c.initVisitFn)
 	c.initTarget = nil
 	c.initRoot = nil
@@ -1022,7 +1046,7 @@ func (c *landlockReparentCheck) check() error {
 		if h&c.oldAccessFS&^oldAll != 0 || h&c.newAccessFS&^newAll != 0 {
 			return linuxerr.EACCES
 		}
-		if oldAll&newAll&linux.LANDLOCK_ACCESS_FS_REFER == 0 {
+		if h != 0 && oldAll&newAll&linux.LANDLOCK_ACCESS_FS_REFER == 0 {
 			referDenied = true
 		}
 		if h&^(oldAll&newAll) != 0 {
@@ -1066,15 +1090,15 @@ func (c *landlockReparentCheck) check() error {
 //     LANDLOCK_ACCESS_FS_MAKE_REG (see LandlockFileType).
 //  2. The capability check of CheckMknodCapability, which fails with EPERM.
 //
-// A caller without a Landlock domain gets the capability check before path
+// A caller without a filesystem Landlock domain gets the capability check before path
 // resolution instead, and CheckLandlockMknod makes no check for it. So a
-// caller with a domain that may not create a device node gets EACCES if its
+// caller with one that may not create a device node gets EACCES if its
 // domain or the permissions of parent deny it, and EPERM only otherwise.
 //
 // Preconditions: parent is a dentry of rp.Mount()'s filesystem. The caller
 // holds a reference on parent.
 func (rp *ResolvingPath) CheckLandlockMknod(ctx context.Context, parent *Dentry, opts *MknodOptions) error {
-	dom := LandlockDomainOf(rp.creds)
+	dom := LandlockFSDomainOf(rp.creds)
 	if dom == nil {
 		return nil
 	}
@@ -1085,10 +1109,10 @@ func (rp *ResolvingPath) CheckLandlockMknod(ctx context.Context, parent *Dentry,
 }
 
 // warnIfLandlockUnchecked logs a warning, or panics if invariant checking is
-// enabled, if rp's credentials have a Landlock domain and the FilesystemImpl
+// enabled, if rp's credentials have a filesystem Landlock domain and the FilesystemImpl
 // made no Landlock check while it performed the mutation op through rp.
 func (rp *ResolvingPath) warnIfLandlockUnchecked(ctx context.Context, op string) {
-	if rp.flags&rpflagsLandlockChecked != 0 || LandlockDomainOf(rp.creds) == nil {
+	if rp.flags&rpflagsLandlockChecked != 0 || LandlockFSDomainOf(rp.creds) == nil {
 		return
 	}
 	rp.warnLandlock(ctx, fmt.Sprintf("%T.%s succeeded without checking the caller's Landlock domain", rp.mount.fs.impl, op))
@@ -1105,7 +1129,7 @@ func (rp *ResolvingPath) warnLandlock(ctx context.Context, msg string) {
 
 // checkLandlock is CheckLandlock for rp's Landlock domain dom.
 //
-// Preconditions: dom == LandlockDomainOf(rp.Credentials()) != nil. d is a
+// Preconditions: dom == LandlockFSDomainOf(rp.Credentials()) != nil. d is a
 // dentry of rp.Mount()'s filesystem. The caller holds a reference on d.
 func (rp *ResolvingPath) checkLandlock(ctx context.Context, dom *LandlockDomain, d *Dentry, reqAccessFS uint64) error {
 	if err := dom.CheckAccessFS(ctx, VirtualDentry{mount: rp.mount, dentry: d}, reqAccessFS, &rp.deferred); err != nil {

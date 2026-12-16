@@ -360,7 +360,7 @@ func (fd *Fd) DoCmdReconfigure(ctx context.Context, vfsObj *vfs.VirtualFilesyste
 	}
 	// The caller's Landlock domain decides, not the domain of the context's
 	// creator.
-	if err := vfs.LandlockDomainOf(auth.CredentialsFromContext(ctx)).CheckMountChange(); err != nil {
+	if err := vfs.LandlockFSDomainOf(auth.CredentialsFromContext(ctx)).CheckMountChange(); err != nil {
 		return err
 	}
 

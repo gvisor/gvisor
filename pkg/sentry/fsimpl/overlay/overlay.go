@@ -184,7 +184,8 @@ type filesystem struct {
 	landlock vfs.LandlockKeyMap
 
 	// creatorLandlock is the Landlock domain that the filesystem's creator
-	// had when it created the filesystem, or nil if it had none. The
+	// had when it created the filesystem, or nil if it had none that handles a
+	// filesystem right. The
 	// filesystem checks it whenever it opens a layer file; see
 	// checkLayerAccess. The filesystem holds a reference on creatorLandlock.
 	// creatorLandlock is immutable.
@@ -282,7 +283,7 @@ type createCredsKey struct {
 // fsopen(2), which may have had another domain. All other layer operations,
 // including the creation of the work directory, use creds without a domain.
 func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
-	creatorLandlock := vfs.LandlockDomainOf(auth.CredentialsFromContext(ctx))
+	creatorLandlock := vfs.LandlockFSDomainOf(auth.CredentialsFromContext(ctx))
 	creds = creds.WithoutLandlockDomain()
 	mopts := vfs.GenericParseMountOptions(opts.Data)
 	fsoptsRaw := opts.InternalData

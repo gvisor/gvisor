@@ -470,8 +470,8 @@ func (vfs *VirtualFilesystem) MkdirAt(ctx context.Context, creds *auth.Credentia
 // MknodAt creates a file of the given mode at the given path. It returns an
 // error from the linuxerr package.
 //
-// The caller checks CheckMknodCapability for creds without a Landlock domain.
-// For creds with a domain, the FilesystemImpl checks it, in
+// The caller checks CheckMknodCapability for creds without a filesystem Landlock domain.
+// For creds with one, the FilesystemImpl checks it, in
 // ResolvingPath.CheckLandlockMknod; MknodAt fails with EPERM, without calling
 // a FilesystemImpl that makes no such check, if creds lack the capability.
 func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *MknodOptions) error {
@@ -493,10 +493,10 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
 		return linuxerr.EINVAL
 	}
 
-	// capErr is the capability error of a caller with a Landlock domain, which
+	// capErr is the capability error of a caller with a filesystem Landlock domain, which
 	// the FilesystemImpl reports in ResolvingPath.CheckLandlockMknod.
 	var capErr error
-	if LandlockDomainOf(creds) != nil {
+	if LandlockFSDomainOf(creds) != nil {
 		capErr = CheckMknodCapability(creds, opts)
 	}
 	rp := vfs.getResolvingPath(creds, pop)
@@ -534,7 +534,7 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
 // OpenAt returns a FileDescription providing access to the file at the given
 // path. A reference is taken on the returned FileDescription.
 //
-// If creds have a Landlock domain, OpenAt fails with EACCES, and closes the
+// If creds have a filesystem Landlock domain, OpenAt fails with EACCES, and closes the
 // new file, when the FilesystemImpl opens a file without checking the open
 // against the domain (see ResolvingPath.CheckOpenExistingFile and
 // ResolvingPath.CheckLandlockCreateOpen). If the domain handles
@@ -599,7 +599,7 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 		rp.flags &^= rpflagsLandlockChecked | rpflagsLandlockFDAccessChecked
 		fd, err := rp.mount.fs.impl.OpenAt(ctx, rp, *opts)
 		if err == nil {
-			if dom := LandlockDomainOf(creds); dom != nil {
+			if dom := LandlockFSDomainOf(creds); dom != nil {
 				if rp.flags&rpflagsLandlockChecked == 0 {
 					ctx.Warningf("%T.OpenAt opened a file without checking it against the caller's Landlock domain", rp.mount.fs.impl)
 					fd.DecRef(ctx)
@@ -827,7 +827,7 @@ func (vfs *VirtualFilesystem) SetStatAt(ctx context.Context, creds *auth.Credent
 		err := rp.mount.fs.impl.SetStatAt(ctx, rp, *opts)
 		if err == nil {
 			if rp.flags&rpflagsLandlockChecked == 0 && truncates && !rp.mount.IsInternal() {
-				if dom := LandlockDomainOf(creds); dom != nil && dom.HandledAccessFS()&linux.LANDLOCK_ACCESS_FS_TRUNCATE != 0 {
+				if dom := LandlockFSDomainOf(creds); dom != nil && dom.HandledAccessFS()&linux.LANDLOCK_ACCESS_FS_TRUNCATE != 0 {
 					rp.warnIfLandlockUnchecked(ctx, "SetStatAt")
 				}
 			}

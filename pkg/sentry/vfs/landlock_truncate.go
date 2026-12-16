@@ -141,7 +141,7 @@ func (rp *ResolvingPath) checkLandlockSetStat(ctx context.Context, d *Dentry, ft
 	if !opts.NeedWritePerm || opts.Stat.Mask&linux.STATX_SIZE == 0 {
 		return nil
 	}
-	dom := LandlockDomainOf(rp.creds)
+	dom := LandlockFSDomainOf(rp.creds)
 	if dom == nil {
 		return nil
 	}

@@ -287,7 +287,7 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 			Flags: flags & ^uint32(linux.O_CLOEXEC),
 		}
 		var replica *vfs.FileDescription
-		if dom := t.LandlockDomain(); dom == nil {
+		if dom := vfs.LandlockFSDomainOf(t.Credentials()); dom == nil {
 			replica, err = mfd.t.OpenTTY(t, ptsMnt, replicaD.Dentry(), opts)
 		} else if flags&linux.O_PATH != 0 {
 			// A task restricted by Landlock gets an ordinary O_PATH file for
