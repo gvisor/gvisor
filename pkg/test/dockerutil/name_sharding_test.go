@@ -12,113 +12,100 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package dockerutil_test
+package dockerutil
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"os/exec"
-	"strings"
+	"flag"
+	"strconv"
 	"testing"
-
-	"gvisor.dev/gvisor/pkg/test/dockerutil"
 )
 
-const (
-	// shardedContainerMakerEnv selects the mode of TestShardedContainerMaker.
-	// The test does nothing when the variable is not set.
-	shardedContainerMakerEnv = "DOCKERUTIL_SHARDED_CONTAINER_MAKER"
+// totalShards is the number of shards that the tests simulate.
+const totalShards = 8
 
-	// keepNameSharding and disableNameSharding are the values of
-	// shardedContainerMakerEnv.
-	keepNameSharding    = "keep"
-	disableNameSharding = "disable"
+// shardLogger is a testutil.Logger with a fixed name. It records calls to
+// Skipf, and does not end the test.
+type shardLogger struct {
+	name    string
+	skipped bool
+}
 
-	// returnedPrefix starts each line that a subtest of TestShardedContainerMaker
-	// prints after its container constructor returns.
-	returnedPrefix = "CONSTRUCTOR-RETURNED "
+// Name implements testutil.Logger.Name.
+func (l *shardLogger) Name() string { return l.name }
 
-	// totalShards is the number of shards that the tests simulate.
-	totalShards = 8
-)
+// Logf implements testutil.Logger.Logf.
+func (l *shardLogger) Logf(string, ...any) {}
+
+// Skipf records that the constructor skipped the test.
+func (l *shardLogger) Skipf(string, ...any) { l.skipped = true }
 
 // constructors are the functions that apply the sharding by test name.
 var constructors = []struct {
 	name string
-	call func(ctx context.Context, t *testing.T)
+	call func(ctx context.Context, l *shardLogger)
 }{
 	{
 		name: "MakeContainer",
-		call: func(ctx context.Context, t *testing.T) { dockerutil.MakeContainer(ctx, t) },
+		call: func(ctx context.Context, l *shardLogger) { MakeContainer(ctx, l) },
 	},
 	{
 		name: "MakeContainerWithRuntime",
-		call: func(ctx context.Context, t *testing.T) { dockerutil.MakeContainerWithRuntime(ctx, t, "-suffix") },
+		call: func(ctx context.Context, l *shardLogger) { MakeContainerWithRuntime(ctx, l, "-suffix") },
 	},
 	{
 		name: "MakeNativeContainer",
-		call: func(ctx context.Context, t *testing.T) { dockerutil.MakeNativeContainer(ctx, t) },
+		call: func(ctx context.Context, l *shardLogger) { MakeNativeContainer(ctx, l) },
 	},
 }
 
-// TestShardedContainerMaker calls each container constructor in a subtest, and
-// prints the name of each constructor that does not skip its subtest. It does
-// this only in the child processes that runShards starts.
-func TestShardedContainerMaker(t *testing.T) {
-	mode := os.Getenv(shardedContainerMakerEnv)
-	switch mode {
-	case "":
-		return
-	case keepNameSharding:
-	case disableNameSharding:
-		dockerutil.DisableNameSharding()
-	default:
-		t.Fatalf("invalid %s: %q", shardedContainerMakerEnv, mode)
+// setFlag sets the named flag, and restores its value when the test ends.
+func setFlag(t *testing.T, name, value string) {
+	t.Helper()
+	f := flag.Lookup(name)
+	if f == nil {
+		t.Fatalf("flag %q is not registered", name)
 	}
-	for _, c := range constructors {
-		t.Run(c.name, func(t *testing.T) {
-			c.call(context.Background(), t)
-			fmt.Printf("\n%s%s\n", returnedPrefix, c.name)
-		})
+	old := f.Value.String()
+	if err := f.Value.Set(value); err != nil {
+		t.Fatalf("cannot set flag %q to %q: %v", name, value, err)
 	}
+	t.Cleanup(func() {
+		if err := f.Value.Set(old); err != nil {
+			t.Errorf("cannot restore flag %q to %q: %v", name, old, err)
+		}
+	})
 }
 
-// runShards runs TestShardedContainerMaker in the given mode one time for each
-// shard. It returns the number of shards in which each constructor returned.
-func runShards(t *testing.T, mode string) map[string]int {
+// runShards calls each constructor one time for each shard. It returns the
+// number of shards on which each constructor did not skip its test.
+func runShards(t *testing.T) map[string]int {
 	t.Helper()
-	returned := make(map[string]int)
+	// The constructors only make a client. This socket does not exist, so
+	// they cannot reach a Docker daemon.
+	t.Setenv("DOCKER_HOST", "unix://"+t.TempDir()+"/docker.sock")
+	setFlag(t, "total_partitions", strconv.Itoa(totalShards))
+	kept := make(map[string]int)
 	for shard := 1; shard <= totalShards; shard++ {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestShardedContainerMaker$", "-test.v")
-		cmd.Env = append(os.Environ(),
-			shardedContainerMakerEnv+"="+mode,
-			fmt.Sprintf("PARTITION=%d", shard),
-			fmt.Sprintf("TOTAL_PARTITIONS=%d", totalShards),
-			// The constructors only make a client. This socket does not exist,
-			// so they cannot reach a Docker daemon.
-			"DOCKER_HOST=unix://"+t.TempDir()+"/docker.sock",
-		)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("shard %d of %d failed: %v\n%s", shard, totalShards, err, out)
-		}
-		for _, line := range strings.Split(string(out), "\n") {
-			if name, ok := strings.CutPrefix(line, returnedPrefix); ok {
-				returned[name]++
+		setFlag(t, "partition", strconv.Itoa(shard))
+		for _, c := range constructors {
+			l := &shardLogger{name: c.name}
+			c.call(context.Background(), l)
+			if !l.skipped {
+				kept[c.name]++
 			}
 		}
 	}
-	return returned
+	return kept
 }
 
 // TestNameSharding checks that each constructor keeps its test on exactly one
 // shard by default.
 func TestNameSharding(t *testing.T) {
-	returned := runShards(t, keepNameSharding)
+	kept := runShards(t)
 	for _, c := range constructors {
-		if got := returned[c.name]; got != 1 {
-			t.Errorf("%s returned on %d of %d shards, want 1", c.name, got, totalShards)
+		if got := kept[c.name]; got != 1 {
+			t.Errorf("%s kept its test on %d of %d shards, want 1", c.name, got, totalShards)
 		}
 	}
 }
@@ -126,10 +113,13 @@ func TestNameSharding(t *testing.T) {
 // TestDisableNameSharding checks that each constructor keeps its test on all
 // shards after a call to DisableNameSharding.
 func TestDisableNameSharding(t *testing.T) {
-	returned := runShards(t, disableNameSharding)
+	old := nameShardingDisabled.Load()
+	DisableNameSharding()
+	t.Cleanup(func() { nameShardingDisabled.Store(old) })
+	kept := runShards(t)
 	for _, c := range constructors {
-		if got := returned[c.name]; got != totalShards {
-			t.Errorf("%s returned on %d of %d shards, want %d", c.name, got, totalShards, totalShards)
+		if got := kept[c.name]; got != totalShards {
+			t.Errorf("%s kept its test on %d of %d shards, want %d", c.name, got, totalShards, totalShards)
 		}
 	}
 }
