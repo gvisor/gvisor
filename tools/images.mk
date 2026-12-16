@@ -71,6 +71,18 @@ BAZEL_IMAGE_CONTEXTS := \
   benchmarks_redis=//images/basic:benchmark_redis_context \
   compatibility_mariadb_mariadb=//images/compatibility:mariadb_context \
   gpu_ollama_client=//images/gpu/ollama/client:client_context \
+  compatibility_gitea_gitea=//images/compatibility:gitea_context \
+  compatibility_gitea_postgres=//images/compatibility:gitea_postgres_context \
+  compatibility_kafka_kafka=//images/compatibility:kafka_context \
+  compatibility_keycloak_keycloak=//images/compatibility:keycloak_context \
+  compatibility_mosquitto_mosquitto=//images/compatibility:mosquitto_context \
+  compatibility_nextcloud_mariadb=//images/compatibility:nextcloud_mariadb_context \
+  compatibility_nextcloud_nextcloud=//images/compatibility:nextcloud_context \
+  compatibility_rabbitmq_rabbitmq=//images/compatibility:rabbitmq_context \
+  compatibility_redis_redis=//images/compatibility:redis_context \
+  compatibility_valkey_valkey=//images/compatibility:valkey_context \
+  compatibility_wordpress_mysql=//images/compatibility:wordpress_mysql_context \
+  compatibility_wordpress_wordpress=//images/compatibility:wordpress_context \
   compatibility_postgresql_postgresql=//images/compatibility:postgresql_context
 ifeq ($(ARCH),x86_64)
 BAZEL_IMAGE_CONTEXTS += benchmarks_syscallbench=//images/benchmarks/syscallbench:syscallbench_context
