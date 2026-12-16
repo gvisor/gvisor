@@ -317,8 +317,10 @@ ifneq (,$(strip $(STAGED_BINARIES) $(EXTRA_SIDECAR_TARGETS) $(filter-out //runsc
 syscall-tests: $(RUNTIME_BIN)
 syscall-tests: syscall_runtime_flags = --test_env=RUNTIME=$(RUNTIME_BIN) --test_env=GVISOR_SIDECAR_BINARIES_DIR=$(RUNTIME_DIR)/gvisor-bin
 endif
+# Syscall tests run test binaries built by kcfi_transition, so build only the
+# test targets.
 syscall-tests:
-	@$(call test,$(OPTIONS) $(syscall_runtime_flags) --test_env=HOST_KERNEL=$(HOST_KERNEL) --cxxopt=-Werror $(PARTITIONS) $(if $(TARGETS),-- $(TARGETS),test/syscalls/... test/rtnetlink/...))
+	@$(call test,$(OPTIONS) $(syscall_runtime_flags) --test_env=HOST_KERNEL=$(HOST_KERNEL) --cxxopt=-Werror --build_tests_only $(PARTITIONS) $(if $(TARGETS),-- $(TARGETS),test/syscalls/... test/rtnetlink/...))
 .PHONY: syscall-tests
 
 # `make syscall-test-boot-log` prints the newest runsc boot log written by a

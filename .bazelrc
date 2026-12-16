@@ -64,27 +64,15 @@ test:unit-tests --test_tag_filters=-nogo,-requires-kvm --build_tag_filters=-nogo
 test:unit-tests //:all //pkg/... //tools/... //runsc/...
 test:unit-tests //vdso/... //sandboxexec/... //examples/... //test/runner/... //test/trace/...
 
-# The syscall test configs build test binaries with KCFI (see --config=kcfi).
-# --build_tests_only skips building the test binaries in the top-level
-# configuration, because the tests run the KCFI binaries.
-#
 # Select the ordinary syscall tests used by public CI.
 test:syscalls-amd64 --test_tag_filters=-allsave,-runsc_slimvm
-test:syscalls-amd64 --config=kcfi --build_tests_only
 # Select the AMD64 syscall tests run under lockdep (gVisor platforms only,
 # excluding save/restore and nogotsan tests).
 test:syscalls-amd64-lockdep --test_tag_filters=-allsave,-runsc_slimvm,-nogotsan
-test:syscalls-amd64-lockdep --config=kcfi --build_tests_only
 test:syscalls-arm64 --test_tag_filters=-allsave,runsc_ptrace,runsc_systrap
-test:syscalls-arm64 --config=kcfi --build_tests_only
 # ARM64 binaries support both 4K and 64K pages, so 64K page hosts run the same
 # binaries as 4K page hosts; only the selected platforms differ.
 test:syscalls-arm64-64k --test_tag_filters=-allsave,runsc_systrap
-test:syscalls-arm64-64k --config=kcfi --build_tests_only
-
-# Build the C++ binaries of syscall tests with Clang and the KCFI sanitizer,
-# which checks the type of the target of each indirect call.
-build:kcfi --//tools:kcfi
 
 # Set flags for x86_64.
 build:x86_64 --crosstool_top=@crosstool//:toolchains
