@@ -66,5 +66,5 @@ go_test(
     name = "name_sharding_test",
     size = "small",
     srcs = ["name_sharding_test.go"],
-    deps = [":dockerutil"],
+    embed = [":dockerutil"],
 )
