@@ -15,9 +15,14 @@
 package ext4_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"os"
+	"sort"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	ext4abi "gvisor.dev/gvisor/pkg/abi/ext4"
 	"gvisor.dev/gvisor/pkg/ext4"
 	"gvisor.dev/gvisor/pkg/ext4/ext4test"
@@ -32,7 +37,8 @@ const implementedCaps = ext4test.CapSuperblockCsum |
 	ext4test.CapWriteInode |
 	ext4test.CapAlloc |
 	ext4test.CapExtentWrite |
-	ext4test.CapTruncateOrphan
+	ext4test.CapTruncateOrphan |
+	ext4test.CapDirLinear
 
 type pkgExt4Backend struct{}
 
@@ -77,9 +83,26 @@ func (*pkgExt4Backend) ExecOpsOnDevice(*testing.T, ext4.BlockDevice, ext4test.Mo
 }
 
 func openDeviceForTest(dev ext4.BlockDevice, opts ext4test.MountOptions) (*ext4.Image, error) {
-	return ext4.OpenWithOptions(dev, ext4.OpenOptions{
-		ReadOnly: opts.ReadOnly,
-	})
+	cm := ext4.CommitModePerOp
+	if opts.BatchedCommit {
+		cm = ext4.CommitModeBatched
+	}
+	sm := ext4.SyncModeNoFsync
+	if opts.FsyncBarriers {
+		sm = ext4.SyncModeFsync
+	}
+	openOpts := ext4.OpenOptions{
+		ReadOnly:           opts.ReadOnly,
+		CommitMode:         cm,
+		SyncMode:           sm,
+		SkipOrphanRecovery: opts.SkipOrphanRecovery,
+	}
+	if len(opts.ExpectedUUID) == 16 {
+		var u [16]byte
+		copy(u[:], opts.ExpectedUUID)
+		openOpts.ExpectedUUID = &u
+	}
+	return ext4.OpenWithOptions(dev, openOpts)
 }
 
 func (b *pkgExt4Backend) Snapshot(t *testing.T, imgPath string, opts ext4test.MountOptions) (*ext4test.TreeSnapshot, error) {
@@ -106,10 +129,117 @@ func (*pkgExt4Backend) SnapshotDevice(_ *testing.T, dev ext4.BlockDevice, opts e
 		return nil, err
 	}
 	defer img.Close()
-	if _, err := img.ReadInode(ext4abi.RootIno); err != nil {
+	return snapshotImage(img)
+}
+
+type imgWalkEntry struct {
+	rel  string
+	ino  uint32
+	snap ext4test.EntrySnapshot
+}
+
+type imgWalkSlice []imgWalkEntry
+
+func (s imgWalkSlice) Len() int           { return len(s) }
+func (s imgWalkSlice) Less(i, j int) bool { return s[i].rel < s[j].rel }
+func (s imgWalkSlice) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
+
+func snapshotImage(img *ext4.Image) (*ext4test.TreeSnapshot, error) {
+	var collected []imgWalkEntry
+	if err := walkImageDir(img, ext4abi.RootIno, "", &collected); err != nil {
 		return nil, err
 	}
-	return &ext4test.TreeSnapshot{Entries: make(map[string]ext4test.EntrySnapshot)}, nil
+	sort.Sort(imgWalkSlice(collected))
+
+	counts := make(map[uint32]int, len(collected))
+	for _, e := range collected {
+		if e.snap.Type != "dir" {
+			counts[e.ino]++
+		}
+	}
+	groups := make(map[uint32]int)
+	nextGroup := 1
+	out := &ext4test.TreeSnapshot{Entries: make(map[string]ext4test.EntrySnapshot, len(collected))}
+	for _, e := range collected {
+		if e.snap.Type != "dir" && counts[e.ino] > 1 {
+			gid, ok := groups[e.ino]
+			if !ok {
+				gid = nextGroup
+				nextGroup++
+				groups[e.ino] = gid
+			}
+			e.snap.HardlinkGroup = gid
+		}
+		out.Entries[e.rel] = e.snap
+	}
+	return out, nil
+}
+
+func walkImageDir(img *ext4.Image, dirIno uint32, prefix string, out *[]imgWalkEntry) error {
+	entries, err := img.ReadDir(dirIno)
+	if err != nil {
+		return err
+	}
+	for _, de := range entries {
+		if de.Name == "." || de.Name == ".." {
+			continue
+		}
+		rel := de.Name
+		if prefix != "" {
+			rel = prefix + "/" + de.Name
+		}
+		if rel == "lost+found" {
+			continue
+		}
+		di, err := img.ReadInode(de.Ino)
+		if err != nil {
+			return fmt.Errorf("ReadInode(%d, %s): %w", de.Ino, rel, err)
+		}
+		es := ext4test.EntrySnapshot{
+			Type:  inodeTypeName(di.Mode & unix.S_IFMT),
+			Mode:  uint32(di.Mode & 0o7777),
+			Nlink: uint64(di.LinksCount),
+		}
+		switch di.Mode & unix.S_IFMT {
+		case unix.S_IFREG:
+			es.Size = int64(di.Size)
+			buf := make([]byte, di.Size)
+			if di.Size > 0 {
+				if _, err := img.ReadData(di.Ino, 0, buf); err != nil {
+					return fmt.Errorf("ReadData(%d, %s): %w", di.Ino, rel, err)
+				}
+			}
+			sum := sha256.Sum256(buf)
+			es.SHA256 = hex.EncodeToString(sum[:])
+		case unix.S_IFDIR:
+			if err := walkImageDir(img, di.Ino, rel, out); err != nil {
+				return err
+			}
+		}
+		*out = append(*out, imgWalkEntry{rel: rel, ino: di.Ino, snap: es})
+	}
+	return nil
+}
+
+func inodeTypeName(fmtBits uint16) string {
+	switch fmtBits {
+	case unix.S_IFREG:
+		return "reg"
+	case unix.S_IFDIR:
+		return "dir"
+	case unix.S_IFLNK:
+		return "symlink"
+	case unix.S_IFIFO:
+		return "fifo"
+	case unix.S_IFCHR:
+		return "chr"
+	case unix.S_IFBLK:
+		return "blk"
+	case unix.S_IFSOCK:
+		return "sock"
+	default:
+		return fmt.Sprintf("unknown(0x%x)", fmtBits)
+	}
 }
 
 func TestCompatibilitySuite(t *testing.T) {
