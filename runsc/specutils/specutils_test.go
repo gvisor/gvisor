@@ -1491,12 +1491,6 @@ func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 		t.Fatalf("opening original netns: %v", err)
 	}
 	defer unix.Close(origNS)
-	defer func() {
-		if err := unix.Setns(origNS, unix.CLONE_NEWNET); err != nil {
-			restoreFailed = true
-			t.Errorf("restoring original netns: %v", err)
-		}
-	}()
 
 	// Put this thread into its own network namespace, distinct from the
 	// thread group leader's namespace at /proc/self/ns/net.
@@ -1506,6 +1500,12 @@ func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 		}
 		t.Fatalf("unshare(CLONE_NEWNET): %v", err)
 	}
+	defer func() {
+		if err := unix.Setns(origNS, unix.CLONE_NEWNET); err != nil {
+			restoreFailed = true
+			t.Errorf("restoring original netns: %v", err)
+		}
+	}()
 
 	leaderNS, err := os.Readlink("/proc/self/ns/net")
 	if err != nil {
