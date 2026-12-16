@@ -37,7 +37,7 @@ const (
 	// MinSRTT is the minimum allowed value for smoothed RTT.
 	MinSRTT = 1 * time.Millisecond
 
-	// InitialCwnd is the initial congestion window.
+	// InitialCwnd is the default initial congestion window.
 	InitialCwnd = 10
 
 	// nDupAckThreshold is the number of duplicate ACK's required
@@ -80,7 +80,7 @@ type congestionControl interface {
 	// HandleRTOExpired is invoked when the retransmit timer expires.
 	HandleRTOExpired()
 
-	// HandleWindowRestart is invoked when the sender reduces its window
+	// HandleWindowRestart is invoked when the sender limits its window
 	// after an idle period (RFC 5681 section 4.1). Linux tcp_cwnd_restart()
 	// notifies congestion control with CA_EVENT_CWND_RESTART.
 	HandleWindowRestart()
@@ -180,6 +180,14 @@ type sender struct {
 
 	// maxRetries is the maximum permitted retransmissions.
 	maxRetries uint32
+
+	// initialCwnd is the congestion window, in segments, that the sender
+	// starts with.
+	initialCwnd uint16
+
+	// restartCwnd is the most that the congestion window keeps, in
+	// segments, after an idle period. It is at least initialCwnd.
+	restartCwnd uint32
 
 	// state is the current state of congestion control for this endpoint.
 	state tcpip.CongestionControlState
@@ -317,6 +325,10 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 		ep.gso.MSS = uint16(maxPayloadSize)
 	}
 
+	initialCwnd, restartCwnd := ep.protocol.cwndOptions()
+	ep.snd.initialCwnd = initialCwnd
+	ep.snd.restartCwnd = max(restartCwnd, uint32(initialCwnd))
+
 	ep.snd.cc = ep.snd.initCongestionControl(ep.cc)
 	ep.snd.lr = ep.snd.initLossRecovery()
 	ep.snd.rc.init(ep.snd, iss)
@@ -365,7 +377,7 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 //
 // +checklocks:s.ep.mu
 func (s *sender) initCongestionControl(congestionControlName tcpip.CongestionControlOption) congestionControl {
-	s.SndCwnd = InitialCwnd
+	s.SndCwnd = int(s.initialCwnd)
 	s.Ssthresh = InitialSsthresh
 
 	switch congestionControlName {
@@ -1145,15 +1157,18 @@ func (s *sender) sendData() {
 	}
 	end := s.SndUna.Add(s.SndWnd)
 
-	// Reduce the congestion window to min(IW, cwnd) per RFC 5681, page 10.
+	// Limit the congestion window to the restart window, by default
+	// min(IW, cwnd) per RFC 5681, page 10.
 	// "A TCP SHOULD set cwnd to no more than RW before beginning
 	// transmission if the TCP has not sent data in the interval exceeding
 	// the retrasmission timeout."
 	if !s.FastRecovery.Active && s.state != tcpip.RTORecovery && s.ep.stack.Clock().NowMonotonic().Sub(s.LastSendTime) > s.RTO {
-		if s.SndCwnd > InitialCwnd {
-			s.SndCwnd = InitialCwnd
-			s.cc.HandleWindowRestart()
-		}
+		// Congestion control is told even if the window is kept, so that
+		// it does not count the idle time as time to grow. Linux
+		// tcp_cwnd_restart() also sends CA_EVENT_CWND_RESTART whatever
+		// the window.
+		s.SndCwnd = int(min(int64(s.SndCwnd), int64(s.restartCwnd)))
+		s.cc.HandleWindowRestart()
 	}
 
 	var dataSent bool

@@ -133,6 +133,10 @@ type protocol struct {
 	maxRetries uint32
 	// +checklocks:mu
 	synRetries uint8
+	// +checklocks:mu
+	initialCwnd uint16
+	// +checklocks:mu
+	restartCwnd uint32
 
 	dispatcher dispatcher
 
@@ -434,6 +438,21 @@ func (p *protocol) SetOption(option tcpip.SettableTransportProtocolOption) tcpip
 		p.mu.Unlock()
 		return nil
 
+	case *tcpip.TCPInitialCwndOption:
+		if *v < 1 {
+			return &tcpip.ErrInvalidOptionValue{}
+		}
+		p.mu.Lock()
+		p.initialCwnd = uint16(*v)
+		p.mu.Unlock()
+		return nil
+
+	case *tcpip.TCPRestartCwndOption:
+		p.mu.Lock()
+		p.restartCwnd = uint32(*v)
+		p.mu.Unlock()
+		return nil
+
 	default:
 		return &tcpip.ErrUnknownProtocolOption{}
 	}
@@ -446,6 +465,17 @@ func (p *protocol) sackPermitted() bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.sackEnabled
+}
+
+// cwndOptions returns the initial and restart congestion windows, in
+// segments, as set by tcpip.TCPInitialCwndOption and
+// tcpip.TCPRestartCwndOption.
+//
+// +checklocksexclude:p.mu
+func (p *protocol) cwndOptions() (uint16, uint32) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.initialCwnd, p.restartCwnd
 }
 
 // Option implements stack.TransportProtocol.Option.
@@ -550,6 +580,18 @@ func (p *protocol) Option(option tcpip.GettableTransportProtocolOption) tcpip.Er
 	case *tcpip.TCPSynRetriesOption:
 		p.mu.RLock()
 		*v = tcpip.TCPSynRetriesOption(p.synRetries)
+		p.mu.RUnlock()
+		return nil
+
+	case *tcpip.TCPInitialCwndOption:
+		p.mu.RLock()
+		*v = tcpip.TCPInitialCwndOption(p.initialCwnd)
+		p.mu.RUnlock()
+		return nil
+
+	case *tcpip.TCPRestartCwndOption:
+		p.mu.RLock()
+		*v = tcpip.TCPRestartCwndOption(p.restartCwnd)
 		p.mu.RUnlock()
 		return nil
 
@@ -680,6 +722,7 @@ func newProtocol(s *stack.Stack, cc string, probe TCPProbeFunc) stack.TransportP
 		minRTO:                     MinRTO,
 		maxRTO:                     MaxRTO,
 		maxRetries:                 MaxRetries,
+		initialCwnd:                InitialCwnd,
 		recovery:                   tcpip.TCPRACKLossDetection,
 		seqnumSecret:               seqnumSecret,
 		tsOffsetSecret:             tsOffsetSecret,

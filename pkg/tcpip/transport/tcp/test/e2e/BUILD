@@ -169,6 +169,25 @@ go_test(
 )
 
 go_test(
+    name = "tcp_cwnd_options_test",
+    size = "small",
+    srcs = ["tcp_cwnd_options_test.go"],
+    deps = [
+        "//pkg/buffer",
+        "//pkg/tcpip",
+        "//pkg/tcpip/checksum",
+        "//pkg/tcpip/faketime",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/seqnum",
+        "//pkg/tcpip/stack",
+        "//pkg/tcpip/transport/tcp",
+        "//pkg/waiter",
+    ],
+)
+
+go_test(
     name = "tcp_delayed_ack_test",
     size = "small",
     srcs = ["tcp_delayed_ack_test.go"],
