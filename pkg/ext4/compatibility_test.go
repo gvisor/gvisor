@@ -48,7 +48,8 @@ const implementedCaps = ext4test.CapSuperblockCsum |
 	ext4test.CapDirLinear |
 	ext4test.CapNamespace |
 	ext4test.CapXattr |
-	ext4test.CapHTreeRead
+	ext4test.CapHTreeRead |
+	ext4test.CapHTreeWrite
 
 type pkgExt4Backend struct{}
 
