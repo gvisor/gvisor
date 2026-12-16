@@ -705,29 +705,30 @@ TEST_P(PipeTest, ZeroSize) {
   ASSERT_THAT(read(rfd_.get(), nullptr, 0), SyscallSucceedsWithValue(0));
 }
 
-// Test that we can open more FDs than the max default value without crashing.
+// Check that pipe2 can allocate FDs across the 65,536 boundary.
 TEST_P(PipeTest, PipeFdCount) {
   SKIP_IF(!CreateBlocking());
 
   // We make too many calls to go through full save cycles.
   DisableSave ds;
-  constexpr size_t kMaxFd = 66000;
-  std::vector<int> fds;
+  constexpr int kBoundary = 1 << 16;
+  std::vector<FileDescriptor> fds;
+  fds.reserve(kBoundary);
 
-  while (true) {
-    int pipefd[2];
-    ASSERT_THAT(pipe2(pipefd, 0), SyscallSucceeds());
-    ASSERT_NE(pipefd[0], pipefd[1]);
-    fds.push_back(pipefd[0]);
-    fds.push_back(pipefd[1]);
-    if (static_cast<size_t>(pipefd[1]) > kMaxFd) {
-      break;
-    }
-  }
+  // Fill the descriptor table without consuming the shared pipe page budget.
+  int fd;
+  do {
+    ASSERT_THAT(fd = dup(rfd_.get()), SyscallSucceeds());
+    fds.emplace_back(fd);
+  } while (fd < kBoundary - 2);
+  ASSERT_EQ(fd, kBoundary - 2);
 
-  for (const auto fd : fds) {
-    close(fd);
-  }
+  int pipefd[2];
+  ASSERT_THAT(pipe2(pipefd, 0), SyscallSucceeds());
+  FileDescriptor read_end(pipefd[0]);
+  FileDescriptor write_end(pipefd[1]);
+  EXPECT_EQ(read_end.get(), kBoundary - 1);
+  EXPECT_EQ(write_end.get(), kBoundary);
 }
 
 std::string PipeCreatorName(::testing::TestParamInfo<PipeCreator> info) {

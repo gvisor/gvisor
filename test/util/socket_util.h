@@ -597,7 +597,7 @@ void SetupTimeWaitClose(const TestAddress* listener,
                         sockaddr_storage* conn_bound_addr);
 
 // MaybeLimitEphemeralPorts attempts to reduce the number of ephemeral ports and
-// returns the number of ephemeral ports.
+// returns the difference between the inclusive range endpoints.
 PosixErrorOr<int> MaybeLimitEphemeralPorts();
 
 // AllowMartianPacketsOnLoopback tells the kernel to not drop martian packets,
