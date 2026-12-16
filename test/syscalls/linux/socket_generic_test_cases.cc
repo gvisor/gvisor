@@ -931,6 +931,45 @@ TEST_P(AllSocketPairTest, GetSockoptProtocol) {
   }
 }
 
+TEST_P(AllSocketPairTest, GetSockoptCookie) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  uint64_t cookies[2];
+  int i = 0;
+  for (const int fd : {sockets->first_fd(), sockets->second_fd()}) {
+    uint64_t cookie = 0;
+    socklen_t optlen = sizeof(cookie);
+    ASSERT_THAT(getsockopt(fd, SOL_SOCKET, SO_COOKIE, &cookie, &optlen),
+                SyscallSucceeds());
+    EXPECT_EQ(optlen, sizeof(cookie));
+    EXPECT_NE(cookie, 0);
+
+    uint64_t again = 0;
+    ASSERT_THAT(getsockopt(fd, SOL_SOCKET, SO_COOKIE, &again, &optlen),
+                SyscallSucceeds());
+    EXPECT_EQ(again, cookie);
+
+    int dupfd;
+    ASSERT_THAT(dupfd = dup(fd), SyscallSucceeds());
+    uint64_t duped = 0;
+    EXPECT_THAT(getsockopt(dupfd, SOL_SOCKET, SO_COOKIE, &duped, &optlen),
+                SyscallSucceeds());
+    EXPECT_EQ(duped, cookie);
+    EXPECT_THAT(close(dupfd), SyscallSucceeds());
+
+    cookies[i++] = cookie;
+  }
+  EXPECT_NE(cookies[0], cookies[1]);
+}
+
+TEST_P(AllSocketPairTest, GetSockoptCookieShortOptlen) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  uint32_t cookie = 0;
+  socklen_t optlen = sizeof(cookie);
+  EXPECT_THAT(getsockopt(sockets->first_fd(), SOL_SOCKET, SO_COOKIE, &cookie,
+                         &optlen),
+              SyscallFailsWithErrno(EINVAL));
+}
+
 TEST_P(AllSocketPairTest, SetAndGetBooleanSocketOptions) {
   int sock_opts[] = {SO_BROADCAST, SO_PASSCRED, SO_NO_CHECK, SO_REUSEADDR,
                      SO_KEEPALIVE};

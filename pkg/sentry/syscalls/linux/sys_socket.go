@@ -76,6 +76,8 @@ const flagsOffset = 48
 
 const sizeOfInt32 = 4
 
+const sizeOfInt64 = 8
+
 // messageHeader64Len is the length of a MessageHeader64 struct.
 var messageHeader64Len = uint64((*MessageHeader64)(nil).SizeBytes())
 
@@ -517,6 +519,12 @@ func getSockOpt(t *kernel.Task, s socket.Socket, level, name int, optValAddr hos
 		case linux.SO_PROTOCOL:
 			_, _, protocol := s.Type()
 			v := primitive.Int32(protocol)
+			return &v, nil
+		case linux.SO_COOKIE:
+			if len < sizeOfInt64 {
+				return nil, syserr.ErrInvalidArgument
+			}
+			v := primitive.Uint64(s.Cookie(t))
 			return &v, nil
 		}
 	}

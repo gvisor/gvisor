@@ -55,6 +55,7 @@ type Socket struct {
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.LockFD
 	socket.SendReceiveTimeout
+	socket.SocketCookie
 	socketRefs
 
 	namespace *inet.Namespace

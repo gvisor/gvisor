@@ -295,6 +295,10 @@ type Socket interface {
 	// means no timeout, and negative means DONTWAIT.
 	SendTimeout() int64
 
+	// Cookie returns the SO_COOKIE value of the socket, assigning one on first
+	// use.
+	Cookie(t *kernel.Task) uint64
+
 	// State returns the current state of the socket, as represented by Linux in
 	// procfs. The returned state value is protocol-specific.
 	State() uint32
@@ -410,6 +414,33 @@ func (to *SendReceiveTimeout) SetSendTimeout(nanoseconds int64) {
 // SendTimeout implements Socket.SendTimeout.
 func (to *SendReceiveTimeout) SendTimeout() int64 {
 	return to.send.Load()
+}
+
+// SocketCookie stores the SO_COOKIE value of a socket.
+//
+// It is meant to be embedded into Socket implementations to help satisfy the
+// interface.
+//
+// Care must be taken when copying SocketCookie as it contains atomic
+// variables.
+//
+// +stateify savable
+type SocketCookie struct {
+	// cookie is zero until first use.
+	//
+	// cookie must be accessed atomically.
+	cookie atomicbitops.Uint64
+}
+
+// Cookie implements Socket.Cookie.
+func (c *SocketCookie) Cookie(t *kernel.Task) uint64 {
+	if v := c.cookie.Load(); v != 0 {
+		return v
+	}
+	if v := t.Kernel().UniqueID(); c.cookie.CompareAndSwap(0, v) {
+		return v
+	}
+	return c.cookie.Load()
 }
 
 // UnmarshalSockAddr unmarshals memory representing a struct sockaddr to one of
