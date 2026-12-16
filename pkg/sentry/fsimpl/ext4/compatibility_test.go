@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	gerrors "gvisor.dev/gvisor/pkg/errors"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	ext4pkg "gvisor.dev/gvisor/pkg/ext4"
 	"gvisor.dev/gvisor/pkg/ext4/ext4test"
 	"gvisor.dev/gvisor/pkg/fspath"
@@ -42,7 +43,18 @@ import (
 const implementedVFSCaps = ext4test.CapFormat |
 	ext4test.CapRead |
 	ext4test.CapJBD2Replay |
-	ext4test.CapVFSRead
+	ext4test.CapJBD2Commit |
+	ext4test.CapWriteInode |
+	ext4test.CapAlloc |
+	ext4test.CapExtentWrite |
+	ext4test.CapTruncateOrphan |
+	ext4test.CapDirLinear |
+	ext4test.CapNamespace |
+	ext4test.CapXattr |
+	ext4test.CapHTreeRead |
+	ext4test.CapHTreeWrite |
+	ext4test.CapVFSRead |
+	ext4test.CapVFSWrite
 
 type vfsExt4Backend struct{}
 
@@ -66,8 +78,185 @@ func (*vfsExt4Backend) Format(_ *testing.T, imgPath string, sizeBytes uint64) er
 	return err
 }
 
-func (*vfsExt4Backend) ExecOps(*testing.T, string, ext4test.MountOptions, []ext4test.Op) (ext4test.ExecResult, error) {
-	return ext4test.ExecResult{}, ext4test.ErrNotImplemented
+func (*vfsExt4Backend) ExecOps(t *testing.T, imgPath string, opts ext4test.MountOptions, ops []ext4test.Op) (ext4test.ExecResult, error) {
+	h, err := mountVFSImage(t, imgPath, opts)
+	if err != nil {
+		return ext4test.ExecResult{}, err
+	}
+	defer h.close()
+
+	var res ext4test.ExecResult
+	res.Results = make([]ext4test.OpResult, len(ops))
+	var held []*vfs.FileDescription
+	defer releaseVFSFiles(h.ctx, held)
+
+	for i, op := range ops {
+		var opErr error
+		if op.Kind == ext4test.OpOpenUnlinkKeep {
+			var fd *vfs.FileDescription
+			fd, opErr = execVFSOpenUnlinkKeep(h, op)
+			if fd != nil {
+				held = append(held, fd)
+			}
+		} else {
+			opErr = execOpOnVFS(h, op)
+		}
+		res.Results[i] = ext4test.OpResult{
+			Index: i,
+			Errno: vfsErrToErrno(opErr),
+		}
+		if op.Kind == ext4test.OpDurabilityMarker {
+			res.DurableMarkers = append(res.DurableMarkers, op.Name)
+		}
+	}
+
+	snap, snapErr := snapshotVFS(h)
+	res.Snapshot = snap
+	return res, snapErr
+}
+
+func releaseVFSFiles(ctx context.Context, files []*vfs.FileDescription) {
+	for _, fd := range files {
+		fd.DecRef(ctx)
+	}
+}
+
+func execVFSOpenUnlinkKeep(h *vfsMountHandle, op ext4test.Op) (*vfs.FileDescription, error) {
+	fd, err := h.vfsObj.OpenAt(h.mctx, h.creds, h.pop(op.Path), &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_TRUNC,
+		Mode:  0o644,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(op.Data) > 0 {
+		if _, err := fd.Write(h.mctx, usermem.BytesIOSequence(op.Data), vfs.WriteOptions{}); err != nil {
+			fd.DecRef(h.ctx)
+			return nil, err
+		}
+	}
+	if err := h.vfsObj.UnlinkAt(h.mctx, h.creds, h.pop(op.Path)); err != nil {
+		fd.DecRef(h.ctx)
+		return nil, err
+	}
+	return fd, nil
+}
+
+func execOpOnVFS(h *vfsMountHandle, op ext4test.Op) error {
+	switch op.Kind {
+	case ext4test.OpWriteFile:
+		flags := uint32(linux.O_RDWR)
+		if op.Create {
+			flags |= linux.O_CREAT
+		}
+		if op.Trunc {
+			flags |= linux.O_TRUNC
+		}
+		mode := linux.FileMode(op.Mode)
+		if mode == 0 {
+			mode = 0o644
+		}
+		fd, err := h.vfsObj.OpenAt(h.mctx, h.creds, h.pop(op.Path), &vfs.OpenOptions{Flags: flags, Mode: mode})
+		if err != nil {
+			return err
+		}
+		defer fd.DecRef(h.ctx)
+		if len(op.Data) == 0 {
+			return nil
+		}
+		_, err = fd.PWrite(h.mctx, usermem.BytesIOSequence(op.Data), op.Offset, vfs.WriteOptions{})
+		return err
+
+	case ext4test.OpReadFile:
+		fd, err := h.vfsObj.OpenAt(h.mctx, h.creds, h.pop(op.Path), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+		if err != nil {
+			return err
+		}
+		defer fd.DecRef(h.ctx)
+		length := op.Length
+		if length <= 0 {
+			length = 4096
+		}
+		buf := make([]byte, length)
+		_, err = fd.PRead(h.mctx, usermem.BytesIOSequence(buf), op.Offset, vfs.ReadOptions{})
+		if err == io.EOF {
+			return nil
+		}
+		return err
+
+	case ext4test.OpTruncate:
+		return h.vfsObj.SetStatAt(h.mctx, h.creds, h.pop(op.Path), &vfs.SetStatOptions{
+			Stat: linux.Statx{
+				Mask: linux.STATX_SIZE,
+				Size: uint64(op.Length),
+			},
+		})
+
+	case ext4test.OpMkdir:
+		mode := linux.FileMode(op.Mode)
+		if mode == 0 {
+			mode = 0o755
+		}
+		return h.vfsObj.MkdirAt(h.mctx, h.creds, h.pop(op.Path), &vfs.MkdirOptions{Mode: mode})
+
+	case ext4test.OpRmdir:
+		return h.vfsObj.RmdirAt(h.mctx, h.creds, h.pop(op.Path))
+
+	case ext4test.OpUnlink:
+		return h.vfsObj.UnlinkAt(h.mctx, h.creds, h.pop(op.Path))
+
+	case ext4test.OpRename:
+		return h.vfsObj.RenameAt(h.mctx, h.creds, h.pop(op.Path), h.pop(op.NewPath), &vfs.RenameOptions{Flags: op.Flags})
+
+	case ext4test.OpLink:
+		return h.vfsObj.LinkAt(h.mctx, h.creds, h.pop(op.Path), h.pop(op.NewPath))
+
+	case ext4test.OpSymlink:
+		return h.vfsObj.SymlinkAt(h.mctx, h.creds, h.pop(op.Path), op.Target)
+
+	case ext4test.OpSetXattr:
+		return h.vfsObj.SetXattrAt(h.mctx, h.creds, h.pop(op.Path), &vfs.SetXattrOptions{
+			Name:  op.Name,
+			Value: string(op.Data),
+			Flags: op.Flags,
+		})
+
+	case ext4test.OpRemoveXattr:
+		return h.vfsObj.RemoveXattrAt(h.mctx, h.creds, h.pop(op.Path), op.Name)
+
+	case ext4test.OpChmod:
+		return h.vfsObj.SetStatAt(h.mctx, h.creds, h.pop(op.Path), &vfs.SetStatOptions{
+			Stat: linux.Statx{
+				Mask: linux.STATX_MODE,
+				Mode: uint16(op.Mode & 0o7777),
+			},
+		})
+
+	case ext4test.OpFsync, ext4test.OpSyncFS:
+		fd, err := h.vfsObj.OpenAt(h.mctx, h.creds, h.pop(op.Path), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+		if err != nil {
+			return err
+		}
+		defer fd.DecRef(h.ctx)
+		return fd.Sync(h.mctx)
+
+	case ext4test.OpDurabilityMarker:
+		return nil
+
+	default:
+		return linuxerr.EOPNOTSUPP
+	}
+}
+
+func vfsErrToErrno(err error) int {
+	if err == nil {
+		return 0
+	}
+	var ge *gerrors.Error
+	if errors.As(err, &ge) {
+		return int(linuxerr.ToUnix(ge))
+	}
+	return int(unix.EIO)
 }
 
 type vfsMountHandle struct {
