@@ -100,6 +100,7 @@ go_library(
         "//pkg/sentry/fsimpl/mountfd",
         "//pkg/sentry/fsimpl/overlay",
         "//pkg/sentry/fsimpl/pipefs",
+        "//pkg/sentry/fsimpl/seccompnotifyfd",
         "//pkg/sentry/fsimpl/signalfd",
         "//pkg/sentry/fsimpl/timerfd",
         "//pkg/sentry/fsimpl/tmpfs",

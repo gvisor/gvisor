@@ -26,6 +26,8 @@
 //	        SignalHandlers.mu
 //	          Task.mu
 //	            FSContext.mu
+//	          SeccompListenerInfo.mu
+//	            Locks acquired by FDTable.NewFD and FDTable.NewFDAt methods
 //	      runningTasksMu
 //	        Timekeeper.updateMu
 //

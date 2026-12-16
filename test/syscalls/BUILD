@@ -820,6 +820,10 @@ syscall_test(
 )
 
 syscall_test(
+    test = "//test/syscalls/linux:seccomp_unotify_test",
+)
+
+syscall_test(
     test = "//test/syscalls/linux:select_test",
 )
 
