@@ -31,15 +31,22 @@ import (
 // HandleUserFault handles an application page fault. sp is the faulting
 // application thread's stack pointer.
 //
+// If the fault cannot be handled, permissionFault reports whether it is a
+// permission fault: err is EPERM and the vma containing addr has non-empty
+// effective permissions, so the mapping is present but denies the access. A
+// PROT_NONE mapping and an unmapped address are translation faults. The
+// classification is computed under mm.mappingMu in the same critical section
+// that produced err.
+//
 // Preconditions: mm.as != nil.
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType, sp hostarch.Addr) error {
+func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType, sp hostarch.Addr) (permissionFault bool, err error) {
 	addr = hostarch.UntaggedUserAddr(addr)
 	ar, ok := addr.RoundDown().ToRange(uint64(hostarch.PageSize))
 	if !ok {
-		return linuxerr.EFAULT
+		return false, linuxerr.EFAULT
 	}
 
 	// Don't bother trying existingPMAsLocked; in most cases, if we did have
@@ -51,18 +58,21 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	mm.mappingMu.RLock()
 	vseg, _, err := mm.getVMAsLocked(ctx, ar, at, false)
 	if err != nil {
+		permissionFault = mm.permissionFaultLocked(addr, err)
 		mm.mappingMu.RUnlock()
-		return err
+		return permissionFault, err
 	}
 
 	// Ensure that we have a usable pma.
 	mm.activeMu.Lock()
 	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
-	mm.mappingMu.RUnlock()
 	if err != nil {
+		permissionFault = mm.permissionFaultLocked(addr, err)
+		mm.mappingMu.RUnlock()
 		mm.activeMu.Unlock()
-		return err
+		return permissionFault, err
 	}
+	mm.mappingMu.RUnlock()
 
 	// Downgrade to a read-lock on activeMu since we don't need to mutate pmas
 	// anymore.
@@ -71,7 +81,20 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	// Map the faulted page into the active AddressSpace.
 	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
 	mm.activeMu.RUnlock()
-	return err
+	return false, err
+}
+
+// permissionFaultLocked reports whether err, returned for a fault at addr,
+// denies access to a present mapping: err is EPERM and the vma containing addr
+// has effective permissions.
+//
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) permissionFaultLocked(addr hostarch.Addr, err error) bool {
+	if err != linuxerr.EPERM {
+		return false
+	}
+	vseg := mm.vmas.FindSegment(addr)
+	return vseg.Ok() && vseg.ValuePtr().effectivePerms.Any()
 }
 
 // MMap establishes a memory mapping.

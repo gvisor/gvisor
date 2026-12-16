@@ -50,6 +50,12 @@ type Platform interface {
 	// can reliably return ErrContextCPUPreempted.
 	DetectsCPUPreemption() bool
 
+	// ReportsExactFaultAccess returns true if Contexts returned by the
+	// Platform report the exact access type of a page fault from Switch. If
+	// false, the access type is a guess that is good enough to handle the
+	// fault but must not be reported to the application.
+	ReportsExactFaultAccess() bool
+
 	// HaveGlobalMemoryBarrier returns true if the GlobalMemoryBarrier method
 	// is supported.
 	HaveGlobalMemoryBarrier() bool

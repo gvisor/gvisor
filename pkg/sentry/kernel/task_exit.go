@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
@@ -97,7 +98,7 @@ func (t *Task) killLocked() {
 		// enqueueing an actual siginfo, such that
 		// kernel/signal.c:collect_signal() initializes si_code to SI_USER.
 		Code: linux.SI_USER,
-	}, nil)
+	}, nil, arch.FaultInfo{})
 	t.interrupt()
 }
 
@@ -463,7 +464,7 @@ func (t *Task) exitChildrenLocked() {
 			siginfo.SetPID(int32(c.tg.pidns.tids[t]))
 			siginfo.SetUID(int32(t.Credentials().RealKUID.In(c.UserNamespace()).OrOverflow()))
 			c.tg.signalHandlers.mu.Lock()
-			c.sendSignalTimerLocked(siginfo, true /* group */, c.tg.signalForcedFrom(t), nil)
+			c.sendSignalTimerLocked(siginfo, true /* group */, c.tg.signalForcedFrom(t), nil, arch.FaultInfo{})
 			c.tg.signalHandlers.mu.Unlock()
 		}
 		// Children belong to t's locked TaskSet; checklocks cannot infer

@@ -78,6 +78,7 @@ func (t *thread) getFPRegs(fpState *fpu.State, ac *archContext) error {
 	if errno != 0 {
 		return errno
 	}
+	hostToCanonicalFPState(fpState)
 	return nil
 }
 
@@ -87,6 +88,7 @@ func (t *thread) setFPRegs(fpState *fpu.State, ac *archContext) error {
 		Base: fpState.BytePointer(),
 		Len:  ac.floatingPointLength(),
 	}
+	canonicalToHostFPState(fpState)
 	_, _, errno := unix.RawSyscall6(
 		unix.SYS_PTRACE,
 		unix.PTRACE_SETREGSET,
@@ -94,6 +96,7 @@ func (t *thread) setFPRegs(fpState *fpu.State, ac *archContext) error {
 		ac.floatingPointRegSet(),
 		uintptr(unsafe.Pointer(&iovec)),
 		0, 0)
+	hostToCanonicalFPState(fpState)
 	if errno != 0 {
 		return errno
 	}
