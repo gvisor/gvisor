@@ -329,16 +329,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		childCreds = creds.ForkIntoUserNamespace(userns)
 	}
 
-	t.mu.Lock()
-	noNewPrivs := t.noNewPrivs
-	scheduler := t.scheduler
-	niceness := t.niceness
-	ioprio := t.ioprio
-	numaPolicy := t.numaPolicy
-	numaNodeMask := t.numaNodeMask
-	allowedCPUMask := t.allowedCPUMask
-	t.mu.Unlock()
-
+	numaPolicy, numaNodeMask := t.NumaPolicy()
 	cfg := &TaskConfig{
 		Kernel:           t.k,
 		ThreadGroup:      tg,
@@ -347,14 +338,14 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		FSContext:        fsContext,
 		FDTable:          fdTable,
 		Credentials:      childCreds,
-		NoNewPrivs:       noNewPrivs,
-		Scheduler:        scheduler,
-		Niceness:         niceness,
-		IOPrio:           ioprio,
+		NoNewPrivs:       t.GetNoNewPrivs(),
+		Scheduler:        t.GetScheduler(),
+		Niceness:         t.Niceness(),
+		IOPrio:           t.GetIOPrio(),
 		NumaPolicy:       numaPolicy,
 		NumaNodeMask:     numaNodeMask,
 		NetworkNamespace: netns,
-		AllowedCPUMask:   allowedCPUMask,
+		AllowedCPUMask:   t.CPUMask(),
 		UTSNamespace:     utsns,
 		IPCNamespace:     ipcns,
 		CgroupNamespace:  cgroupns,
