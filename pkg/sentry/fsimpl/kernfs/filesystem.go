@@ -1199,6 +1199,10 @@ func (fs *Filesystem) setStatLocked(ctx context.Context, d *Dentry, mnt *vfs.Mou
 	}
 	defer mnt.EndWrite()
 	if opts.Stat.Mask == 0 {
+		// chown(-1, -1) leaves both IDs unchanged but still updates ctime.
+		if a, ok := d.inode.(interface{ touchCtime(context.Context) }); ok && opts.ClearPrivs {
+			a.touchCtime(ctx)
+		}
 		return nil
 	}
 	return d.inode.SetStat(ctx, fs.VFSFilesystem(), creds, *opts)

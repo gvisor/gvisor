@@ -123,20 +123,14 @@ func (r *RegistryImpl) New(ctx context.Context, name string, q *mq.Queue, access
 
 // Unlink implements mq.RegistryImpl.Unlink.
 func (r *RegistryImpl) Unlink(ctx context.Context, name string) error {
-	creds := auth.CredentialsFromContext(ctx)
 	root := r.root.Inode().(*rootInode)
-	root.attrsMu.Lock()
-	defer root.attrsMu.Unlock()
-	if err := root.InodeAttrs.CheckPermissions(ctx, creds, vfs.MayWrite|vfs.MayExec); err != nil {
-		return err
-	}
-
+	// A missing queue takes precedence over lack of directory write access.
 	inode, err := root.Lookup(ctx, name)
 	if err != nil {
 		return err
 	}
 	defer inode.DecRef(ctx)
-	if err := vfs.CheckDeleteSticky(creds, root.Mode(), root.UID(), inode.UID(), inode.GID()); err != nil {
+	if err := root.checkUnlink(ctx, auth.CredentialsFromContext(ctx), inode); err != nil {
 		return err
 	}
 	return root.Unlink(ctx, name, inode)

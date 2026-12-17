@@ -39,8 +39,9 @@ type rootInode struct {
 	kernfs.OrderedChildren
 	kernfs.InodeFSOwned
 
-	// attrsMu serializes attribute changes with permission checks, including
-	// the sticky bit check in mq_unlink.
+	// attrsMu serializes attribute changes with permission checks. kernfs
+	// calls into the inode with its filesystem lock held, so do not acquire
+	// filesystem locks while holding attrsMu.
 	attrsMu sync.Mutex `state:"nosave"`
 
 	locks vfs.FileLocks
@@ -51,6 +52,7 @@ var _ kernfs.Inode = (*rootInode)(nil)
 // newRootInode returns a new, initialized rootInode.
 func (fs *filesystem) newRootInode(ctx context.Context, creds *auth.Credentials) kernfs.Inode {
 	inode := &rootInode{}
+	inode.InodeAttrs.TimestampsInSeconds = true
 	inode.InodeAttrs.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|linux.ModeSticky|linux.FileMode(0777))
 	inode.OrderedChildren.Init(kernfs.OrderedChildrenOptions{Writable: true})
 	inode.InitRefs()
@@ -84,6 +86,17 @@ func (i *rootInode) CheckPermissions(ctx context.Context, creds *auth.Credential
 	i.attrsMu.Lock()
 	defer i.attrsMu.Unlock()
 	return i.InodeAttrs.CheckPermissions(ctx, creds, ats)
+}
+
+// checkUnlink checks directory access and the sticky bit against the same
+// directory mode and owner. The caller holds a reference to child.
+func (i *rootInode) checkUnlink(ctx context.Context, creds *auth.Credentials, child kernfs.Inode) error {
+	i.attrsMu.Lock()
+	defer i.attrsMu.Unlock()
+	if err := i.InodeAttrs.CheckPermissions(ctx, creds, vfs.MayWrite|vfs.MayExec); err != nil {
+		return err
+	}
+	return vfs.CheckDeleteSticky(creds, i.Mode(), i.UID(), child.UID(), child.GID())
 }
 
 // SetStat implements kernfs.Inode.SetStat.

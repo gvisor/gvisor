@@ -34,6 +34,8 @@
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
 #include "absl/strings/str_format.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "test/util/capability_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
@@ -369,12 +371,9 @@ TEST(MqTest, MountedRootAttributes) {
     }
     ASSERT_THAT(fchown(fd.get(), geteuid(), -1), SyscallSucceeds());
     ASSERT_THAT(fchmod(fd.get(), 0700), SyscallSucceeds());
-    ASSERT_THAT(futimens(fd.get(), nullptr), SyscallSucceeds());
     auto st = ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path()));
     EXPECT_EQ(st.st_uid, geteuid());
     EXPECT_EQ(st.st_mode & 07777, 0700);
-    EXPECT_EQ(st.st_ctim.tv_sec, st.st_mtim.tv_sec);
-    EXPECT_EQ(st.st_ctim.tv_nsec, st.st_mtim.tv_nsec);
 
     // The read-only flag applies to one mount, including FDs opened before
     // the remount.
@@ -401,6 +400,47 @@ TEST(MqTest, MountedRootAttributes) {
   });
 }
 
+TEST(MqTest, RootTimestamps) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  ScopedThread([] {
+    ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto mnt = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount("none", dir.path(), "mqueue", 0, "", 0));
+    auto fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_RDONLY | O_DIRECTORY));
+
+    // mqueue stores whole seconds, including dates outside the range of
+    // signed 64-bit nanoseconds.
+    const struct timespec times[2] = {{-10000000000LL, 123456789},
+                                      {10000000000LL, 987654321}};
+    ASSERT_THAT(futimens(fd.get(), times), SyscallSucceeds());
+    auto st = ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path()));
+    EXPECT_EQ(st.st_atim.tv_sec, times[0].tv_sec);
+    EXPECT_EQ(st.st_atim.tv_nsec, 0);
+    EXPECT_EQ(st.st_mtim.tv_sec, times[1].tv_sec);
+    EXPECT_EQ(st.st_mtim.tv_nsec, 0);
+
+    ASSERT_THAT(utimensat(AT_FDCWD, dir.path().c_str(), nullptr, 0),
+                SyscallSucceeds());
+    st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(fd.get()));
+    EXPECT_NE(st.st_mtim.tv_sec, times[1].tv_sec);
+    EXPECT_EQ(st.st_ctim.tv_sec, st.st_mtim.tv_sec);
+    EXPECT_EQ(st.st_ctim.tv_nsec, 0);
+    EXPECT_EQ(st.st_mtim.tv_nsec, 0);
+
+    // Cross a whole second so that the change to ctime is observable.
+    absl::SleepFor(absl::Seconds(1));
+    ASSERT_THAT(fchown(fd.get(), -1, -1), SyscallSucceeds());
+    auto after = ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path()));
+    EXPECT_GT(after.st_ctime, st.st_ctime);
+    EXPECT_EQ(after.st_mtime, st.st_mtime);
+    EXPECT_EQ(after.st_uid, st.st_uid);
+    EXPECT_EQ(after.st_gid, st.st_gid);
+  });
+}
+
 TEST(MqTest, CreateRequiresWriteAndSearch) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
@@ -420,6 +460,7 @@ TEST(MqTest, CreateRequiresWriteAndSearch) {
     FileDescriptor existing(
         mq_open(queue.name(), O_RDONLY | O_CREAT, 0600, nullptr));
     EXPECT_THAT(existing.get(), SyscallSucceeds());
+    EXPECT_THAT(MqUnlink("/absent"), PosixErrorIs(ENOENT));
     EXPECT_THAT(MqUnlink(queue.name()), PosixErrorIs(EACCES));
     EXPECT_THAT(MqOpen(O_RDONLY | O_CREAT | O_EXCL, 0600, nullptr),
                 PosixErrorIs(EACCES));
