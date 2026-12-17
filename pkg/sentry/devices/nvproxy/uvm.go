@@ -269,16 +269,29 @@ func uvmMMInitialize(ui *uvmIoctlState) (uintptr, error) {
 	return n, nil
 }
 
-func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
+// uvmIoctlHasFrontendFD handles an ioctl whose parameters have the file
+// descriptor of a frontend device and the handle of a client. The host driver
+// does not use the file descriptor to check that the request can use the
+// client, so a client that the container did not allocate is refused here.
+func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDClientAndStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
 	var ioctlParamsValue Params
 	ioctlParams := PtrParams(&ioctlParamsValue)
 	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
 		return 0, err
 	}
+	// The handle is null when the request does not name a client.
+	unlock := func() {}
+	if clientH := ioctlParams.GetClient(); clientH.Val != nvgpu.NV01_NULL_OBJECT {
+		var ok bool
+		if unlock, ok = ui.nvp.lockClients(ui.ctx, clientH); !ok {
+			return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+		}
+	}
 
 	origFD := ioctlParams.GetFrontendFD()
 	if origFD < 0 {
 		n, err := uvmIoctlInvoke(ui, ioctlParams)
+		unlock()
 		if err != nil {
 			return n, err
 		}
@@ -290,16 +303,20 @@ func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Param
 
 	ctlFileGeneric, _ := ui.t.FDTable().Get(origFD)
 	if ctlFileGeneric == nil {
+		unlock()
 		return 0, linuxerr.EINVAL
 	}
+	// The file is released after unlock: its release can free clients.
 	defer ctlFileGeneric.DecRef(ui.ctx)
 	ctlFile, ok := ctlFileGeneric.Impl().(*frontendFD)
 	if !ok {
+		unlock()
 		return 0, linuxerr.EINVAL
 	}
 
 	ioctlParams.SetFrontendFD(ctlFile.hostFD)
 	n, err := uvmIoctlInvoke(ui, ioctlParams)
+	unlock()
 	ioctlParams.SetFrontendFD(origFD)
 	if err != nil {
 		return n, err

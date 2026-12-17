@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
@@ -85,6 +86,102 @@ func GPUFunctionalityRequestedViaHook(spec *specs.Spec, conf *config.Config) boo
 	// A value of "none" means "no GPU device, but still access to driver
 	// functionality", so it is not a value we check for here.
 	return nvd != "" && nvd != "void"
+}
+
+// nvcapDeviceRegex matches the path of an nvcap device and captures its
+// minor number.
+var nvcapDeviceRegex = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^/dev/nvidia-caps/nvidia-cap([[:digit:]]+)$`)
+})
+
+// NVCapDeviceMinor returns the device minor number in the path of an nvcap
+// device. It returns false if devicePath is not the path of an nvcap device.
+func NVCapDeviceMinor(devicePath string) (uint32, bool) {
+	match := nvcapDeviceRegex().FindStringSubmatch(devicePath)
+	if match == nil {
+		return 0, false
+	}
+	minor, err := strconv.ParseUint(match[1], 10, 32)
+	if err != nil || strconv.FormatUint(minor, 10) != match[1] {
+		return 0, false
+	}
+	return uint32(minor), true
+}
+
+// nvidiaHostSettings reads the host settings. Tests replace it.
+var nvidiaHostSettings = nvconf.GetHostSettings
+
+// NVCapDeviceMinorsAllowed returns the minor numbers of the nvcap devices
+// that the host may expose to the sandbox of the container: those of the
+// nvcaps that a container of the sandbox may have. The device of any other
+// nvcap in the spec stays out of reach of the sandbox.
+func NVCapDeviceMinorsAllowed(spec *specs.Spec, conf *config.Config) map[uint32]struct{} {
+	if !NVProxyEnabled(spec, conf) || !NVCapDevicesRequested(spec) {
+		return nil
+	}
+	driverCaps, err := NVProxyDriverCapsAllowed(conf)
+	if err != nil {
+		driverCaps = 0
+	}
+	settings, err := nvidiaHostSettings(nvconf.HostSettingsOptions{DriverCaps: driverCaps})
+	if err != nil {
+		log.Warningf("Exposing no nvcap device: %v", err)
+		return nil
+	}
+	minors := make(map[uint32]struct{})
+	for _, c := range settings.NVCaps {
+		minors[c.Minor] = struct{}{}
+	}
+	return minors
+}
+
+// NVCapDeviceAllowed returns true if path is the path of an nvcap device
+// whose minor number is in minors.
+		// No nvcap that needs a driver capability is allowed.
+func NVCapDeviceAllowed(path string, minors map[uint32]struct{}) bool {
+	minor, ok := NVCapDeviceMinor(path)
+	if !ok {
+		return false
+	}
+	_, ok = minors[minor]
+	return ok
+}
+
+// NVCapDevicesRequested returns true if the spec lists an nvcap device.
+func NVCapDevicesRequested(spec *specs.Spec) bool {
+	if spec.Linux == nil {
+		return false
+	}
+	for _, device := range spec.Linux.Devices {
+		if _, ok := NVCapDeviceMinor(device.Path); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// AllDevicesAllowed returns true if the device cgroup rules of the spec allow
+// every device, as those of a privileged container do. The spec of such a
+// container lists every device of the host. A later rule overrides an earlier
+// one, so no rule that denies a device may follow the rule that allows all.
+func AllDevicesAllowed(spec *specs.Spec) bool {
+	if spec.Linux == nil || spec.Linux.Resources == nil {
+		return false
+	}
+	// A major or minor number that is not set, or is -1, means all of them.
+	all := func(n *int64) bool { return n == nil || *n == -1 }
+	allAccess := func(access string) bool {
+		return strings.Contains(access, "r") && strings.Contains(access, "w") && strings.Contains(access, "m")
+	}
+	allowed := false
+	for _, rule := range spec.Linux.Resources.Devices {
+		if !rule.Allow {
+			allowed = false
+		} else if (rule.Type == "" || rule.Type == "a") && all(rule.Major) && all(rule.Minor) && allAccess(rule.Access) {
+			allowed = true
+		}
+	}
+	return allowed
 }
 
 type nvidiaHookKind uint8

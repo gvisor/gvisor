@@ -111,8 +111,10 @@ func TestSpecDeviceFilter(t *testing.T) {
 		otherHooks bool
 		// listed are the other devices in the spec, which may enable a proxy.
 		listed []specs.LinuxDevice
-		dev    specs.LinuxDevice
-		want   bool
+		// nvcapMinors are the nvcap devices that the sandbox may have.
+		nvcapMinors []uint32
+		dev         specs.LinuxDevice
+		want        bool
 	}{
 		{name: "EmulatedOnly", dev: char("/dev/kvm")},
 		{name: "PreferEmulated", policy: config.CharDevPreferEmulated, dev: char("/dev/kvm"), want: true},
@@ -124,9 +126,12 @@ func TestSpecDeviceFilter(t *testing.T) {
 		// Only CreateContainer hooks run in the gofer.
 		{name: "OtherHooks", otherHooks: true, dev: specs.LinuxDevice{Path: "/dev/sda", Type: "b"}},
 		{name: "NVProxyGPU", listed: []specs.LinuxDevice{nvidiactl}, dev: char("/dev/nvidia0"), want: true},
-		// The gofer does not mount capability and IMEX channel devices for
-		// the dev gofer, so nvproxy cannot open them.
-		{name: "NVProxyCaps", listed: []specs.LinuxDevice{nvidiactl}, dev: char("/dev/nvidia-caps/nvidia-cap1")},
+		// The gofer mounts the device of an nvcap for the dev gofer only
+		// if a container of the sandbox may have the nvcap.
+		{name: "NVProxyCaps", listed: []specs.LinuxDevice{nvidiactl}, nvcapMinors: []uint32{7}, dev: char("/dev/nvidia-caps/nvidia-cap7"), want: true},
+		{name: "NVProxyOtherCaps", listed: []specs.LinuxDevice{nvidiactl}, nvcapMinors: []uint32{7}, dev: char("/dev/nvidia-caps/nvidia-cap1")},
+		// The gofer does not mount IMEX channel devices for the dev gofer,
+		// so nvproxy cannot open them.
 		{name: "NVProxyIMEX", listed: []specs.LinuxDevice{nvidiactl}, dev: char("/dev/nvidia-caps-imex-channels/channel0")},
 		{name: "NVProxyOtherDevice", listed: []specs.LinuxDevice{nvidiactl}, dev: char("/dev/nvidia-modeset")},
 		{name: "NVProxyDisabled", dev: char("/dev/nvidia0")},
@@ -149,6 +154,10 @@ func TestSpecDeviceFilter(t *testing.T) {
 				spec.Hooks = &specs.Hooks{Prestart: hook, CreateRuntime: hook, StartContainer: hook, Poststart: hook, Poststop: hook}
 			}
 			filter := newSpecDeviceFilter(conf, spec)
+			filter.nvcapMinors = make(map[uint32]struct{})
+			for _, minor := range tc.nvcapMinors {
+				filter.nvcapMinors[minor] = struct{}{}
+			}
 			if got := filter.needsHostAccess(&tc.dev); got != tc.want {
 				t.Errorf("needsHostAccess(%+v) = %t, want %t", tc.dev, got, tc.want)
 			}
