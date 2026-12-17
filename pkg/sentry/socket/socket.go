@@ -296,8 +296,8 @@ type Socket interface {
 	SendTimeout() int64
 
 	// Cookie returns the SO_COOKIE value of the socket, assigning one on first
-	// use.
-	Cookie(t *kernel.Task) uint64
+	// use, or an error if the socket does not support SO_COOKIE.
+	Cookie(t *kernel.Task) (uint64, *syserr.Error)
 
 	// State returns the current state of the socket, as represented by Linux in
 	// procfs. The returned state value is protocol-specific.
@@ -433,14 +433,14 @@ type SocketCookie struct {
 }
 
 // Cookie implements Socket.Cookie.
-func (c *SocketCookie) Cookie(t *kernel.Task) uint64 {
+func (c *SocketCookie) Cookie(t *kernel.Task) (uint64, *syserr.Error) {
 	if v := c.cookie.Load(); v != 0 {
-		return v
+		return v, nil
 	}
 	if v := t.Kernel().UniqueID(); c.cookie.CompareAndSwap(0, v) {
-		return v
+		return v, nil
 	}
-	return c.cookie.Load()
+	return c.cookie.Load(), nil
 }
 
 // UnmarshalSockAddr unmarshals memory representing a struct sockaddr to one of

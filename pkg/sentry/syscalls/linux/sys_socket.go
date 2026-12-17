@@ -521,10 +521,14 @@ func getSockOpt(t *kernel.Task, s socket.Socket, level, name int, optValAddr hos
 			v := primitive.Int32(protocol)
 			return &v, nil
 		case linux.SO_COOKIE:
+			c, err := s.Cookie(t)
+			if err != nil {
+				return nil, err
+			}
 			if len < sizeOfInt64 {
 				return nil, syserr.ErrInvalidArgument
 			}
-			v := primitive.Uint64(s.Cookie(t))
+			v := primitive.Uint64(c)
 			return &v, nil
 		}
 	}

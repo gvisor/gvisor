@@ -68,6 +68,11 @@ type Socket struct {
 	abstractName  string
 	abstractBound bool
 
+	// imported is true if the socket was created from a host FD. Each import
+	// creates a new Socket, even for the same host socket, so imported sockets
+	// do not support SO_COOKIE.
+	imported bool
+
 	// bindMu serializes Bind, so that the endpoint's bound state that Bind
 	// checks before reserving an address or creating a socket file holds
 	// until Bind binds the endpoint.
@@ -88,7 +93,7 @@ func NewSockfsFile(t *kernel.Task, ep transport.Endpoint, stype linux.SockType) 
 	defer d.DecRef(t)
 
 	ns := t.GetNetworkNamespace()
-	fd, err := NewFileDescription(ep, stype, linux.O_RDWR, ns, mnt, d, &vfs.FileLocks{}, t.Credentials())
+	fd, err := NewFileDescription(ep, stype, linux.O_RDWR, ns, mnt, d, &vfs.FileLocks{}, t.Credentials(), false /* imported */)
 	if err != nil {
 		ns.DecRef(t)
 		return nil, syserr.FromError(err)
@@ -98,7 +103,7 @@ func NewSockfsFile(t *kernel.Task, ep transport.Endpoint, stype linux.SockType) 
 
 // NewFileDescription creates and returns a socket file description
 // corresponding to the given mount and dentry.
-func NewFileDescription(ep transport.Endpoint, stype linux.SockType, flags uint32, ns *inet.Namespace, mnt *vfs.Mount, d *vfs.Dentry, locks *vfs.FileLocks, creds *auth.Credentials) (*vfs.FileDescription, error) {
+func NewFileDescription(ep transport.Endpoint, stype linux.SockType, flags uint32, ns *inet.Namespace, mnt *vfs.Mount, d *vfs.Dentry, locks *vfs.FileLocks, creds *auth.Credentials, imported bool) (*vfs.FileDescription, error) {
 	// You can create AF_UNIX, SOCK_RAW sockets. They're the same as
 	// SOCK_DGRAM and don't require CAP_NET_RAW.
 	if stype == linux.SOCK_RAW {
@@ -109,6 +114,7 @@ func NewFileDescription(ep transport.Endpoint, stype linux.SockType, flags uint3
 		ep:        ep,
 		stype:     stype,
 		namespace: ns,
+		imported:  imported,
 	}
 	sock.InitRefs()
 	sock.LockFD.Init(locks)
@@ -122,6 +128,14 @@ func NewFileDescription(ep transport.Endpoint, stype linux.SockType, flags uint3
 		return nil, err
 	}
 	return vfsfd, nil
+}
+
+// Cookie implements socket.Socket.Cookie.
+func (s *Socket) Cookie(t *kernel.Task) (uint64, *syserr.Error) {
+	if s.imported {
+		return 0, syserr.ErrProtocolNotAvailable
+	}
+	return s.SocketCookie.Cookie(t)
 }
 
 // DecRef implements RefCounter.DecRef.
