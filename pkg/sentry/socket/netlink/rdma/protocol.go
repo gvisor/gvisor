@@ -155,7 +155,8 @@ func (p *Protocol) dumpDevices(data *rdma.Snapshot, msg *nlmsg.Message, ms *nlms
 // portGet handles queries for one port or a dump of one device's ports.
 func portGet(data *rdma.Snapshot, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	hdr := msg.Header()
-	dump := hdr.Flags&linux.NLM_F_DUMP == linux.NLM_F_DUMP
+	// Either NLM_F_ROOT or NLM_F_MATCH requests a port dump.
+	dump := hdr.Flags&linux.NLM_F_DUMP != 0
 	attrs, ok := parseAttrs(msg)
 	if !ok {
 		return syserr.ErrInvalidArgument

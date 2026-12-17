@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -50,7 +51,7 @@ struct RDMAPortReply {
 };
 
 // RDMA NLDEV messages carry attributes directly after the netlink header.
-void QueryRDMA(int fd, uint16_t command, bool dump,
+void QueryRDMA(int fd, uint16_t command, uint16_t dump_flags,
                std::optional<uint32_t> device, std::optional<uint32_t> port,
                int expected_error, std::vector<RDMAPortReply>* replies) {
   struct Request {
@@ -61,10 +62,8 @@ void QueryRDMA(int fd, uint16_t command, bool dump,
     } attrs[2];
   } request = {};
   request.header.nlmsg_type = RDMA_NL_GET_TYPE(RDMA_NL_NLDEV, command);
-  request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
-  if (dump) {
-    request.header.nlmsg_flags |= NLM_F_DUMP;
-  }
+  request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | dump_flags;
+  const bool dump = dump_flags != 0;
   int n = 0;
   if (device) {
     request.attrs[n++] = {{sizeof(request.attrs[0]), RDMA_NLDEV_ATTR_DEV_INDEX},
@@ -143,39 +142,72 @@ void QueryRDMA(int fd, uint16_t command, bool dump,
   }
 }
 
-TEST(RDMANetlinkTest, PortGet) {
-  auto fd = Socket(AF_NETLINK, SOCK_RAW, NETLINK_RDMA);
-  SKIP_IF(!fd.ok() && fd.error().errno_value() == EPROTONOSUPPORT);
-  ASSERT_NO_ERRNO(fd);
-  struct timeval timeout = {.tv_sec = 3, .tv_usec = 0};
-  ASSERT_THAT(setsockopt(fd.ValueOrDie().get(), SOL_SOCKET, SO_RCVTIMEO,
-                         &timeout, sizeof(timeout)),
-              SyscallSucceeds());
+class RDMANetlinkTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    auto fd = Socket(AF_NETLINK, SOCK_RAW, NETLINK_RDMA);
+    SKIP_IF(!fd.ok() && fd.error().errno_value() == EPROTONOSUPPORT);
+    fd_ = ASSERT_NO_ERRNO_AND_VALUE(std::move(fd));
+    struct timeval timeout = {.tv_sec = 3, .tv_usec = 0};
+    ASSERT_THAT(setsockopt(fd_.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                           sizeof(timeout)),
+                SyscallSucceeds());
+  }
+
+  FileDescriptor fd_;
+};
+
+TEST_F(RDMANetlinkTest, PortGetInvalidDevice) {
+  std::vector<RDMAPortReply> replies;
+  ASSERT_NO_FATAL_FAILURE(QueryRDMA(fd_.get(), RDMA_NLDEV_CMD_PORT_GET, 0,
+                                    UINT32_MAX, 1, EINVAL, &replies));
+  EXPECT_TRUE(replies.empty());
+  for (uint16_t flags : {NLM_F_ROOT, NLM_F_MATCH, NLM_F_DUMP}) {
+    SCOPED_TRACE(flags);
+    // The dump flags still apply when the request includes a port index.
+    ASSERT_NO_FATAL_FAILURE(QueryRDMA(fd_.get(), RDMA_NLDEV_CMD_PORT_GET, flags,
+                                      UINT32_MAX, 1, EINVAL, &replies));
+    ASSERT_NO_FATAL_FAILURE(QueryRDMA(fd_.get(), RDMA_NLDEV_CMD_PORT_GET, flags,
+                                      UINT32_MAX, {}, EINVAL, &replies));
+    ASSERT_NO_FATAL_FAILURE(QueryRDMA(fd_.get(), RDMA_NLDEV_CMD_PORT_GET, flags,
+                                      {}, {}, EINVAL, &replies));
+    EXPECT_TRUE(replies.empty());
+  }
+}
+
+TEST_F(RDMANetlinkTest, PortGet) {
   std::vector<RDMAPortReply> devices;
-  const int sock = fd.ValueOrDie().get();
+  const int sock = fd_.get();
   ASSERT_NO_FATAL_FAILURE(
-      QueryRDMA(sock, RDMA_NLDEV_CMD_GET, true, {}, {}, 0, &devices));
+      QueryRDMA(sock, RDMA_NLDEV_CMD_GET, NLM_F_DUMP, {}, {}, 0, &devices));
   SKIP_IF(devices.empty());
   ASSERT_TRUE(devices.front().device);
   std::vector<RDMAPortReply> ports;
   const auto device = devices.front().device;
-  ASSERT_NO_FATAL_FAILURE(
-      QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, true, device, {}, 0, &ports));
+  ASSERT_NO_FATAL_FAILURE(QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, NLM_F_DUMP,
+                                    device, {}, 0, &ports));
   ASSERT_FALSE(ports.empty());
+  for (uint16_t flags : {NLM_F_ROOT, NLM_F_MATCH}) {
+    SCOPED_TRACE(flags);
+    std::vector<RDMAPortReply> result;
+    ASSERT_NO_FATAL_FAILURE(QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, flags,
+                                      device, {}, 0, &result));
+    ASSERT_EQ(result.size(), ports.size());
+    for (size_t i = 0; i < ports.size(); ++i) {
+      EXPECT_EQ(result[i].port, ports[i].port);
+    }
+  }
   for (const auto& port : ports) {
     ASSERT_TRUE(port.port);
     std::vector<RDMAPortReply> result;
-    ASSERT_NO_FATAL_FAILURE(QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, false,
-                                      device, port.port, 0, &result));
+    ASSERT_NO_FATAL_FAILURE(QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, 0, device,
+                                      port.port, 0, &result));
     ASSERT_EQ(result.size(), 1);
     EXPECT_EQ(result[0].port, port.port);
   }
   std::vector<RDMAPortReply> invalid;
-  ASSERT_NO_FATAL_FAILURE(QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, false,
-                                    device, {}, EINVAL, &invalid));
-  EXPECT_TRUE(invalid.empty());
-  ASSERT_NO_FATAL_FAILURE(
-      QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, true, {}, {}, EINVAL, &invalid));
+  ASSERT_NO_FATAL_FAILURE(QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, 0, device,
+                                    {}, EINVAL, &invalid));
   EXPECT_TRUE(invalid.empty());
 }
 
