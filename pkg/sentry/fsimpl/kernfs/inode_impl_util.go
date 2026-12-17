@@ -288,9 +288,9 @@ func (a *InodeAttrs) TouchAtime(ctx context.Context, mnt *vfs.Mount) {
 	mnt.EndWrite()
 }
 
-// touchCtime updates only the inode change time.
-func (a *InodeAttrs) touchCtime(ctx context.Context) {
-	a.ctime.Store(a.now(ctx))
+// inodeAttrs returns the attributes even when the inode overrides SetStat.
+func (a *InodeAttrs) inodeAttrs() *InodeAttrs {
+	return a
 }
 
 // TouchCMtime updates a.{c/m}time to the current time. The caller should
@@ -330,7 +330,8 @@ func (a *InodeAttrs) Stat(context.Context, *vfs.Filesystem, vfs.StatOptions) (li
 
 // SetStat implements Inode.SetStat.
 func (a *InodeAttrs) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *auth.Credentials, opts vfs.SetStatOptions) error {
-	if opts.Stat.Mask == 0 {
+	// chown(-1, -1) still clears privilege bits and updates ctime.
+	if opts.Stat.Mask == 0 && !opts.ClearPrivs {
 		return nil
 	}
 
@@ -349,13 +350,6 @@ func (a *InodeAttrs) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *aut
 	}
 
 	stat := &opts.Stat
-	if stat.Mask&linux.STATX_UID != 0 {
-		a.uid.Store(stat.UID)
-	}
-	if stat.Mask&linux.STATX_GID != 0 {
-		a.gid.Store(stat.GID)
-	}
-
 	clearSID := opts.ClearPrivs
 	if stat.Mask&linux.STATX_MODE != 0 {
 		for {
@@ -378,10 +372,26 @@ func (a *InodeAttrs) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *aut
 		for {
 			old := a.mode.Load()
 			newMode := vfs.ClearSUIDAndSGID(old)
-			if swapped := a.mode.CompareAndSwap(old, newMode); swapped {
+			if old == newMode {
+				break
+			}
+			// If chown would change the mode, it also requires permission
+			// to do so. Check against the original owner before changing
+			// either ID. This check does not apply to truncate.
+			if stat.Mask&linux.STATX_SIZE == 0 && !vfs.CanActAsOwner(creds, a.UID()) {
+				return linuxerr.EPERM
+			}
+			if a.mode.CompareAndSwap(old, newMode) {
 				break
 			}
 		}
+	}
+
+	if stat.Mask&linux.STATX_UID != 0 {
+		a.uid.Store(stat.UID)
+	}
+	if stat.Mask&linux.STATX_GID != 0 {
+		a.gid.Store(stat.GID)
 	}
 
 	now := a.now(ctx)

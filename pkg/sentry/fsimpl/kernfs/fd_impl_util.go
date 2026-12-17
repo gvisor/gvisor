@@ -278,7 +278,7 @@ func (fd *GenericDirectoryFD) SetStat(ctx context.Context, opts vfs.SetStatOptio
 	// As in SetStatAt, exclude changes during unlink and rename permission checks.
 	d.fs.mu.RLock()
 	defer d.fs.mu.RUnlock()
-	return d.fs.setStatLocked(ctx, d, fd.vfsfd.Mount(), auth.CredentialsFromContext(ctx), &opts)
+	return SetStatOnMount(ctx, fd.vfsfd.Mount(), d.inode, auth.CredentialsFromContext(ctx), &opts)
 }
 
 // Allocate implements vfs.FileDescriptionImpl.Allocate.
