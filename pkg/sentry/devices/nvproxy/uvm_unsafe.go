@@ -25,8 +25,16 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 )
 
+// uvmHostIoctlFn issues ioctl(2) on a host file of the UVM device, for the
+// requests of uvmIoctlInvoke. The other requests on that file are issued
+// without it. It is not synchronized: no ioctl can run while it is set.
+var uvmHostIoctlFn = func(fd int32, cmd uint32, arg unsafe.Pointer) (uintptr, unix.Errno) {
+	n, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(cmd), uintptr(arg))
+	return n, errno
+}
+
 func uvmIoctlInvoke[Params any, PtrParams hasStatusPtr[Params]](ui *uvmIoctlState, ioctlParams PtrParams) (uintptr, error) {
-	n, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(ui.hostFD), uintptr(ui.cmd), uintptr(unsafe.Pointer(ioctlParams)))
+	n, errno := uvmHostIoctlFn(ui.hostFD, ui.cmd, unsafe.Pointer(ioctlParams))
 	if errno != 0 {
 		return n, errno
 	}

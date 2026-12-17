@@ -92,6 +92,47 @@ type RS_SHARE_POLICY struct {
 	Pad        [1]byte
 }
 
+// Values of RS_SHARE_POLICY.Type, from
+// src/common/sdk/nvidia/inc/rs_access.h. RS_SHARE_POLICY.Target is the
+// handle of a client only for RS_SHARE_TYPE_CLIENT.
+const (
+	RS_SHARE_TYPE_NONE              = 0
+	RS_SHARE_TYPE_ALL               = 1
+	RS_SHARE_TYPE_OS_SECURITY_TOKEN = 2
+	RS_SHARE_TYPE_CLIENT            = 3
+	RS_SHARE_TYPE_PID               = 4
+	RS_SHARE_TYPE_SMC_PARTITION     = 5
+	RS_SHARE_TYPE_GPU               = 6
+	RS_SHARE_TYPE_FM_CLIENT         = 7
+)
+
+// Flags in RS_SHARE_POLICY.Action, from
+// src/common/sdk/nvidia/inc/rs_access.h.
+const (
+	RS_SHARE_ACTION_FLAG_REVOKE  = 1 << 0
+	RS_SHARE_ACTION_FLAG_REQUIRE = 1 << 1
+	RS_SHARE_ACTION_FLAG_COMPOSE = 1 << 2
+)
+
+// Access rights, from src/common/sdk/nvidia/inc/rs_access.h. Each is the
+// index of a bit in RS_ACCESS_MASK.
+const (
+	RS_ACCESS_DUP_OBJECT = 0
+	RS_ACCESS_NICE       = 1
+	RS_ACCESS_DEBUG      = 2
+	RS_ACCESS_PERFMON    = 3
+)
+
+// OtherClients implements HasOtherClients.OtherClients. It returns the
+// handle of the client that p shares with or revokes the access of, if p
+// names a client.
+func (p *RS_SHARE_POLICY) OtherClients() []Handle {
+	if p.Type != RS_SHARE_TYPE_CLIENT {
+		return nil
+	}
+	return []Handle{{Val: p.Target}}
+}
+
 // NvUUID is defined in src/common/inc/nvCpuUuid.h.
 //
 // +marshal

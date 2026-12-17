@@ -56,11 +56,21 @@ type frontendFDMemmapFile struct {
 	memmap.NoBufferedIOFallback
 	fsutil.MmapFileRefs
 
-	// Set before MappableRelease, used by Close
+	// nvp and clients are set before MappableRelease. clients is protected
+	// by nvp.clientsMu. A client leaves it when it is freed.
 	nvp     *nvproxy
 	clients map[*rootClient]struct{}
 
 	hostFD int32 // immutable after SetFD
+
+	// ctlFD is the frontendFD that the file is registered to with
+	// NV_ESC_REGISTER_FD, or nil. The host driver holds a reference on the
+	// host file of ctlFD until it releases the host file of this file.
+	// This file thus holds a reference on ctlFD until its frontendFD is
+	// released, and a reference on ctlFD.memmapFile until Close. ctlFD is
+	// protected by frontendFD.registerMu until the frontendFD is released.
+	// It does not change after that, except that Close clears it.
+	ctlFD *frontendFD
 
 	// mmapMu protects the following fields.
 	mmapMu frontendMmapMutex `state:"nosave"`
@@ -86,24 +96,59 @@ func (mf *frontendFDMemmapFile) Close() error {
 		}
 		mf.mmapInternal = 0
 	}
+	// The host driver can free the clients of the file when the file
+	// closes. See rm_cleanup_file_private() in
+	// src/nvidia/arch/nvalloc/unix/src/osapi.c, which calls
+	// RmFreeUnusedClients(). It then keeps the OS events that were
+	// allocated for these clients on other files, for the next clients
+	// with the same handles. It frees these OS events if the clients are
+	// freed with a request. A client is freed and released with objsMu
+	// locked, so that no request can get a client that the host driver
+	// freed.
+	ctx := context.Background()
+	var deferReleases []func()
+	var clients []*rootClient
+	if mf.nvp != nil {
+		mf.nvp.clientsMu.Lock()
+		for client := range mf.clients {
+			clients = append(clients, client)
+		}
+		mf.clients = nil
+		mf.nvp.clientsMu.Unlock()
+	}
+	for _, client := range clients {
+		client.objsMu.Lock()
+		// This waits only for requests to the host driver that are in
+		// progress for the client.
+		client.freeMu.Lock()
+		// Another client can have the handle if the host driver freed
+		// this client without a request that nvproxy saw.
+		if !client.freed && mf.hostFD >= 0 && mf.nvp.knownClient(client.handle) == client {
+			if status, err := rmFreeClientOnHost(mf.hostFD, client.handle); err != nil || status != nvgpu.NV_OK {
+				noticeLog.Warningf("nvproxy: failed to free the client %v before the close of its file: status=%#x, err=%v", client.handle, status, err)
+			}
+		}
+		client.freed = true
+		// The client leaves nvp.clients before a request can get its
+		// handle for a new client.
+		deferReleases = append(deferReleases, mf.nvp.objFree(ctx, client, client.handle)...)
+		mf.nvp.holdReservedClient(client.handle)
+		client.freeMu.Unlock()
+		client.objsMu.Unlock()
+	}
 	if mf.hostFD >= 0 {
 		if err := unix.Close(int(mf.hostFD)); err != nil {
 			closeErr = fmt.Errorf("close failed: %w", err)
 		}
 		mf.hostFD = -1
 	}
-	// src/nvidia/arch/nvalloc/unix/src/osapi.c:rm_cleanup_file_private() =>
-	// RmFreeUnusedClients()
-	ctx := context.Background()
-	for client := range mf.clients {
-		client.objsMu.Lock()
-		deferReleases := mf.nvp.objFree(ctx, client, client.handle)
-		client.objsMu.Unlock()
-		for _, release := range deferReleases {
-			release()
-		}
+	for _, release := range deferReleases {
+		release()
 	}
-	mf.clients = nil
+	if mf.ctlFD != nil {
+		mf.ctlFD.memmapFile.DecRef(registerFDFileRange)
+		mf.ctlFD = nil
+	}
 	return errors.Join(munmapErr, closeErr)
 }
 

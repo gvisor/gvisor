@@ -19,15 +19,27 @@
 //
 // Lock ordering:
 //
-// - nvproxy.fdsMu
-// - rootClient.objsMu
+// - frontendFD.registerMu
+// - rootClient.objsMu, of two clients in the order of the handles
+//   - rootClient.freeMu, of more than one client in the order of the
+//     handles
 //   - nvproxy.clientsMu
+//   - gpuUse.mu
+//
+// frontendFD.registerMu is locked before nvproxy.hostGPUsMu,
+// rootClient.objsMu and nvproxy.clientsMu. nvproxy takes none of its locks
+// while nvproxy.hostGPUsMu or nvproxy.fdsMu is locked. rootClient.freeMu is
+// locked before nvproxy.clientsMu. The frontendFD.registerMu of a
+// registered file is locked before the frontendFD.registerMu of the file
+// that it is registered to. frontendFDMemmapFile.mmapMu is locked before
+// the locks above.
 package nvproxy
 
 import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
@@ -41,6 +53,14 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 )
+
+// refusalLog logs the requests that nvproxy refuses. An application can
+// make such requests at any rate.
+var refusalLog = log.BasicRateLimitedLogger(time.Second)
+
+// noticeLog logs the other warnings that an application can cause at the
+// rate of its requests.
+var noticeLog = log.BasicRateLimitedLogger(time.Second)
 
 // Options holds arguments to Register.
 type Options struct {
@@ -250,8 +270,30 @@ type nvproxy struct {
 
 	clientsMu sync.RWMutex `state:"nosave"`
 	clients   map[nvgpu.Handle]*rootClient
+	// lastClientID is the rootClient.id of the newest client.
+	// +checklocks:clientsMu
+	lastClientID uint64
+	// reservedClients has, for the handle of a client, the live devices
+	// whose NV0080_ALLOC_PARAMETERS.HClientShare names that client. The
+	// host driver stores the handle and looks the client up later, when
+	// the client can be freed. So no new client of the sandbox gets a
+	// handle that is here. See deviceInitClientShare() in
+	// src/nvidia/src/kernel/gpu/device_share.c. It is made again at a
+	// restore.
+	// +checklocks:clientsMu
+	reservedClients map[nvgpu.Handle]*clientReservation `state:"nosave"`
 
 	capSetsUsed capSetUsage `state:"nosave"`
+
+	hostGPUsMu sync.Mutex `state:"nosave"`
+	// gpuList is the copy of the list of GPUs of the host driver, or nil.
+	// It is not saved: a restore can change the GPUs.
+	// +checklocks:hostGPUsMu
+	gpuList *hostGPUList `state:"nosave"`
+	// gpuListFailedAt is the time of the last request for the list that
+	// failed, or the zero time.
+	// +checklocks:hostGPUsMu
+	gpuListFailedAt time.Time `state:"nosave"`
 }
 
 func nvproxyFromVFS(vfsObj *vfs.VirtualFilesystem) *nvproxy {
@@ -283,15 +325,41 @@ type hasFrontendFDPtr[T any] interface {
 	nvgpu.HasFrontendFD
 }
 
+type hasFrontendFDAndImportedObjectsPtr[T any] interface {
+	marshalPtr[T]
+	nvgpu.HasFrontendFD
+	nvgpu.HasImportedObjects
+}
+
 type hasStatusPtr[T any] interface {
 	marshalPtr[T]
 	nvgpu.HasStatus
+}
+
+type hasClientAndStatusPtr[T any] interface {
+	hasStatusPtr[T]
+	nvgpu.HasClient
+}
+
+type hasOtherClientsPtr[T any] interface {
+	marshalPtr[T]
+	nvgpu.HasOtherClients
 }
 
 type hasFrontendFDAndStatusPtr[T any] interface {
 	marshalPtr[T]
 	nvgpu.HasFrontendFD
 	nvgpu.HasStatus
+}
+
+type hasFrontendFDClientAndStatusPtr[T any] interface {
+	hasFrontendFDAndStatusPtr[T]
+	nvgpu.HasClient
+}
+
+type hasFrontendFDSharedObjectAndStatusPtr[T any] interface {
+	hasFrontendFDClientAndStatusPtr[T]
+	nvgpu.HasSharedObject
 }
 
 type hasCtrlInfoListPtr[T any] interface {
