@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/metric"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
@@ -480,6 +481,13 @@ type Task struct {
 	//
 	// ptraceSiginfo is protected by the TaskSet mutex.
 	ptraceSiginfo *linux.SignalInfo
+
+	// ptraceFault and ptraceFaultSigno describe the fault and original signal
+	// at a signal-delivery-stop. The tracer can edit ptraceSiginfo repeatedly
+	// before choosing which signal to deliver. Both fields are protected by
+	// the TaskSet mutex.
+	ptraceFault      arch.FaultInfo
+	ptraceFaultSigno int32
 
 	// ptraceEventMsg is the value set by PTRACE_EVENT stops and returned to
 	// the tracer by ptrace(PTRACE_GETEVENTMSG).

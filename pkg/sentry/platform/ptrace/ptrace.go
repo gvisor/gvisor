@@ -287,6 +287,13 @@ func (*PTrace) SupportsAddressSpaceIO() bool {
 	return false
 }
 
+// ReportsExactFaultAccess implements
+// platform.Platform.ReportsExactFaultAccess. ptrace does not expose the
+// access type of a fault, so Switch guesses it.
+func (*PTrace) ReportsExactFaultAccess() bool {
+	return false
+}
+
 // MapUnit implements platform.Platform.MapUnit.
 func (*PTrace) MapUnit() uint64 {
 	// The host kernel manages page tables and arbitrary-sized mappings
