@@ -56,7 +56,6 @@ BRANCH_NAME := $(shell (git branch --show-current 2>/dev/null || \
   git rev-parse --abbrev-ref HEAD 2>/dev/null) | \
   xargs -n 1 basename 2>/dev/null)
 BUILD_ROOTS := bazel-bin/ bazel-out/
-RACE_FLAGS := --config=race
 
 # Bazel container configuration (see below).
 USER := $(shell whoami)
@@ -397,9 +396,6 @@ mod   = $(call wrapper,$(BAZEL) mod $(BASE_OPTIONS) $(BAZEL_OPTIONS) $(1))
 clean: ## Cleans the bazel cache.
 	@$(call clean)
 .PHONY: clean
-
-runsc-race:
-	@$(call build,--config=race runsc:runsc-race)
 
 testlogs: ## Returns the most recent set of test logs.
 	@if test -f .build_events.json; then \

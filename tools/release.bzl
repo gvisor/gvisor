@@ -64,8 +64,7 @@ def sidecars(flavor):
 SIDECARS = sidecars("default")
 
 # RELEASE_RUNSC and RELEASE_SIDECARS are the runsc binary and the sidecars of
-# the flavor matching the build configuration: race under --config=race,
-# default otherwise.
+# the flavor matching the rules_go race setting.
 RELEASE_RUNSC = select({
     "//tools:gotsan": RUNSC["race"],
     "//conditions:default": RUNSC["default"],

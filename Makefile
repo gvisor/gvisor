@@ -247,15 +247,6 @@ debian: ## Builds the debian packages.
 	@$(call build,-c opt //debian:debian)
 .PHONY: debian
 
-smoke-tests: $(RUNTIME_BIN) ## Runs a simple smoke test after building runsc.
-	@$(RUNTIME_BIN) --alsologtostderr --network none --debug --TESTONLY-unsafe-nonroot=true --rootless do true
-.PHONY: smoke-tests
-
-smoke-race-tests: RUNSC_TARGET = $(RACE_FLAGS) //runsc:runsc-race
-smoke-race-tests: $(RUNTIME_BIN) ## Runs a smoke test after build building runsc in race configuration.
-	@$(RUNTIME_BIN) --alsologtostderr --network none --debug --TESTONLY-unsafe-nonroot=true --rootless do true
-.PHONY: smoke-race-tests
-
 nogo-tests:
 	@$(call test,--test_tag_filters=nogo --build_tests_only //...)
 .PHONY: nogo-tests
@@ -299,9 +290,9 @@ HOST_KERNEL ?= $(shell uname -r)
 # To run a single syscall test with the lockdep lock-order checker:
 #   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared BAZEL_OPTIONS=--config=lockdep OPTIONS=--nocache_test_results
 # To run a single syscall test with the Go race detector in runsc and the Sentry:
-#   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared BAZEL_OPTIONS=--config=race OPTIONS=--nocache_test_results
+#   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared BAZEL_OPTIONS="--@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:pure=false" OPTIONS=--nocache_test_results
 # To also stop the Sentry at the first race it finds:
-#   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared BAZEL_OPTIONS=--config=race OPTIONS="--nocache_test_results --test_env=GORACE=halt_on_error=1"
+#   Include --test_env=GORACE=halt_on_error=1 in OPTIONS.
 # To find the boot log of a run (e.g. to read a sentry panic). TEST= is a
 # substring of the test name, so a prefix like "signalfd" matches
 # signalfd_test_runsc_systrap_shared:

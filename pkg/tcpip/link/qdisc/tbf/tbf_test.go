@@ -691,8 +691,7 @@ func TestShapedPathBatchesAfterRefill(t *testing.T) {
 
 // TestFastSimultaneousWrites mirrors the FIFO test of the same name. Many
 // goroutines hammering WritePacket at once must not panic, deadlock, or
-// leak refs. Run with --config=race for data-race coverage on the queue
-// and watchdog paths.
+// leak refs. The race detector can check the queue and watchdog paths.
 func TestFastSimultaneousWrites(t *testing.T) {
 	ep := &fakeEndpoint{mtu: 1500, maxHeaderLength: 14}
 	d, err := tbf.New(ep, &faketime.NullClock{}, 1<<40, 1<<20, 10000)
