@@ -224,6 +224,12 @@ go_test(
 )
 
 go_test(
+    name = "state_file_test",
+    srcs = ["state_file_test.go"],
+    embed = [":container"],
+)
+
+go_test(
     name = "lifecycle_benchmark_test",
     size = "large",
     srcs = [
