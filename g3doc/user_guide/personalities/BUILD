@@ -1,3 +1,4 @@
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//website:defs.bzl", "doc")
 
 package(
@@ -14,3 +15,5 @@ doc(
     subcategory = "Personalities",
     weight = "10",
 )
+
+starlark_sources()

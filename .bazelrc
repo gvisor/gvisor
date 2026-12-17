@@ -53,7 +53,7 @@ build --@io_bazel_rules_go//go/config:pure
 test --@io_bazel_rules_go//go/config:pure
 
 # Set bazel_rule as non-pure when cgo is used.
-build:plugin-tldk --@io_bazel_rules_go//go/config:pure=false --//external/tools/plugin-stack:tldk
+build:plugin-tldk --@io_bazel_rules_go//go/config:pure=false --//tools/plugin-stack:tldk
 
 # By default, exclude nogo targets from building. They will still be included
 # by default for all tests.
@@ -87,3 +87,6 @@ build:aarch64 --platforms=//tools/bazeldefs:linux_arm64
 # Use prebuilt protoc to speed up builds.
 common --@com_google_protobuf//bazel/toolchains:prefer_prebuilt_protoc
 common --incompatible_enable_proto_toolchain_resolution=true
+
+# Disable usage reporting from Aspect dependencies.
+common --repo_env=ASPECT_TOOLS_TELEMETRY=-all

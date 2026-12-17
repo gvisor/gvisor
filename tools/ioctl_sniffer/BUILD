@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "cc_binary", "go_binary", "proto_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -56,3 +57,5 @@ go_binary(
         "//tools/ioctl_sniffer/sniffer",
     ],
 )
+
+starlark_sources()

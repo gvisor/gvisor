@@ -1,4 +1,5 @@
 load("//governance/tools/maintainers:defs.bzl", "governance_files")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -19,3 +20,5 @@ exports_files(
 )
 
 governance_files(name = "generated")
+
+starlark_sources()

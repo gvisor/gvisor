@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -15,11 +16,11 @@ go_library(
         "util_unsafe.go",
     ],
     bazel_cdeps = select({
-        "//external/tools/plugin-stack:plugin_tldk": ["@libpluginstack//:libpluginstack"],
+        "//tools/plugin-stack:plugin_tldk": ["@libpluginstack//:libpluginstack"],
         "//conditions:default": [],
     }),
     bazel_cgo = select({
-        "//external/tools/plugin-stack:plugin_tldk": True,
+        "//tools/plugin-stack:plugin_tldk": True,
         "//conditions:default": False,
     }),
     visibility = ["//visibility:public"],
@@ -28,3 +29,5 @@ go_library(
         "//pkg/abi/linux/errno",
     ],
 )
+
+starlark_sources()

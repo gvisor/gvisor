@@ -1,4 +1,5 @@
 load("//images:img.bzl", "image_outputs")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -41,3 +42,5 @@ image_outputs(
     image = ":postgresql",
     image_name = "compatibility/postgresql/postgresql",
 )
+
+starlark_sources()

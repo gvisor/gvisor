@@ -1,5 +1,6 @@
 load("//test/packetdrill:defs.bzl", "packetdrill_test")
 load("//tools:defs.bzl", "bzl_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -56,3 +57,5 @@ bzl_library(
     srcs = ["defs.bzl"],
     visibility = ["//visibility:private"],
 )
+
+starlark_sources()

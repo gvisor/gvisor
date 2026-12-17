@@ -1,5 +1,6 @@
 load("//images:defs.bzl", "docker_image")
 load("//tools:defs.bzl", "bzl_library", "pkg_tar")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//tools/yamltest:defs.bzl", "yaml_test")
 load("//website:defs.bzl", "doc", "docs")
 
@@ -236,3 +237,5 @@ yaml_test(
     srcs = ["_data/application-compatibility.yml"],
     schema = "//website:application-compatibility.schema.json",
 )
+
+starlark_sources()

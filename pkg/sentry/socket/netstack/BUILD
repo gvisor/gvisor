@@ -1,5 +1,6 @@
 load("//pkg/sync/locking:locking.bzl", "declare_mutex")
 load("//tools:defs.bzl", "go_library", "go_test", "proto_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -104,3 +105,5 @@ proto_library(
     srcs = ["events.proto"],
     visibility = ["//visibility:public"],
 )
+
+starlark_sources()

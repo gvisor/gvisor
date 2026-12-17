@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "bzl_library", "go_binary", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -82,3 +83,5 @@ bzl_library(
         "@bazel_skylib//rules:native_binary",
     ],
 )
+
+starlark_sources()

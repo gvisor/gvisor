@@ -7,6 +7,9 @@ bazel_dep(name = "rules_go", version = "0.66.0", repo_name = "io_bazel_rules_go"
 bazel_dep(name = "gazelle", version = "0.51.3", repo_name = "bazel_gazelle")
 bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
+
+bazel_dep(name = "aspect_rules_lint", version = "2.9.1", dev_dependency = True)
+
 bazel_dep(name = "buildifier_prebuilt", version = "10.3.0.2")
 
 bazel_dep(name = "cpplint", version = "2.0.2", dev_dependency = True)
@@ -123,11 +126,11 @@ http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_
 
 http_archive(
     name = "libpluginstack",
-    build_file = "//external/tools/plugin-stack:upstream/tldk/BUILD",
+    build_file = "//tools/plugin-stack:upstream/tldk/BUILD",
     patch_args = ["-p1"],
     patches = [
-        "//external/tools/plugin-stack:tldk-build.patch",
-        "//external/tools/plugin-stack:tldk-musl.patch",
+        "//tools/plugin-stack:tldk-build.patch",
+        "//tools/plugin-stack:tldk-musl.patch",
     ],
     sha256 = "00bc2824cbc3024c4e5514ebac7ecab6598dd60e444af9dfeece079bc5b96980",
     strip_prefix = "tldk-cec8ff773c2ee609a1fcbc389aecb4dbb4e3bb88",
@@ -139,7 +142,7 @@ http_archive(
 # upgrading DPDK.
 http_archive(
     name = "plugin_dpdk",
-    build_file = "//external/tools/plugin-stack:upstream/dpdk/BUILD",
+    build_file = "//tools/plugin-stack:upstream/dpdk/BUILD",
     patch_args = ["-p1"],
     patches = [
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0001-ip_frag-fix-IPv6-when-MTU-sizes-not-aligned-to-8.patch",
@@ -147,8 +150,8 @@ http_archive(
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0003-PATCH-mk-disable-warning-for-packed-member-pointer.patch",
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0004-TLDK-v2-compatible-with-tldk-working-as-plugin-stack.patch",
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0005-vfio-fix-use-after-free-with-multiprocess.patch",
-        "//external/tools/plugin-stack:dpdk-build.patch",
-        "//external/tools/plugin-stack:dpdk-musl.patch",
+        "//tools/plugin-stack:dpdk-build.patch",
+        "//tools/plugin-stack:dpdk-musl.patch",
     ],
     sha256 = "0026a9bc67f37f07969101bdf72fd5921169b4744f765118e5db57cace645bee",
     strip_prefix = "dpdk-18.11",

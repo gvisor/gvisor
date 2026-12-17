@@ -1,5 +1,6 @@
 load("//pkg/seccomp/precompiledseccomp:defs.bzl", "precompiled_seccomp_rules")
 load("//tools:defs.bzl", "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -31,3 +32,5 @@ go_library(
         "//runsc/gofer/fs/filter/config",
     ],
 )
+
+starlark_sources()

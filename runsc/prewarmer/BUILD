@@ -1,5 +1,6 @@
 load("//runsc:sidecar.bzl", "freestanding_sidecar")
 load("//tools:defs.bzl", "go_binary", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -55,3 +56,5 @@ go_test(
     ],
     deps = ["//pkg/test/testutil"],
 )
+
+starlark_sources()

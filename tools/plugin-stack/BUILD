@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "bool_flag")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -21,3 +22,8 @@ config_setting(
     flag_values = {":tldk": "true"},
     visibility = ["//visibility:public"],
 )
+
+starlark_sources(extra_srcs = [
+    "upstream/dpdk/BUILD",
+    "upstream/tldk/BUILD",
+])

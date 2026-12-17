@@ -1,5 +1,6 @@
 load("//images:img.bzl", "executable_image")
 load("//tools:defs.bzl", "go_binary")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -20,3 +21,5 @@ executable_image(
     executables = {"/bin/hey": ":hey"},
     image_name = "benchmarks/hey",
 )
+
+starlark_sources()

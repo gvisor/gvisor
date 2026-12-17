@@ -1,4 +1,5 @@
 load("//test/runner:defs.bzl", "syscall_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -40,3 +41,5 @@ syscall_test(
     test = "//test/rtnetlink/linux:route_test",
     use_tmpfs = True,
 )
+
+starlark_sources()

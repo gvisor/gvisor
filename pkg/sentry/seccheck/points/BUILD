@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "proto_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 licenses(["notice"])
 
@@ -16,3 +17,5 @@ proto_library(
         "syscall.proto",
     ],
 )
+
+starlark_sources()
