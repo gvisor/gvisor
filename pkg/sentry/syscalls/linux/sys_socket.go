@@ -477,7 +477,7 @@ func GetSockOpt(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uint
 	}
 
 	// Call syscall implementation then copy both value and value len out.
-	v, e := getSockOpt(t, s, int(level), int(name), optValAddr, int(optLen))
+	v, e := getSockOpt(t, file, s, int(level), int(name), optValAddr, int(optLen))
 	if e != nil {
 		return 0, nil, e.ToError()
 	}
@@ -498,7 +498,7 @@ func GetSockOpt(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uint
 
 // getSockOpt tries to handle common socket options, or dispatches to a specific
 // socket implementation.
-func getSockOpt(t *kernel.Task, s socket.Socket, level, name int, optValAddr hostarch.Addr, len int) (marshal.Marshallable, *syserr.Error) {
+func getSockOpt(t *kernel.Task, file *vfs.FileDescription, s socket.Socket, level, name int, optValAddr hostarch.Addr, len int) (marshal.Marshallable, *syserr.Error) {
 	if level == linux.SOL_SOCKET {
 		switch name {
 		case linux.SO_TYPE, linux.SO_DOMAIN, linux.SO_PROTOCOL:
@@ -521,14 +521,13 @@ func getSockOpt(t *kernel.Task, s socket.Socket, level, name int, optValAddr hos
 			v := primitive.Int32(protocol)
 			return &v, nil
 		case linux.SO_COOKIE:
-			c, err := s.Cookie(t)
-			if err != nil {
-				return nil, err
+			if file.Mount() == t.Kernel().HostMount() {
+				return nil, syserr.ErrProtocolNotAvailable
 			}
 			if len < sizeOfInt64 {
 				return nil, syserr.ErrInvalidArgument
 			}
-			v := primitive.Uint64(c)
+			v := primitive.Uint64(s.Cookie(t))
 			return &v, nil
 		}
 	}
