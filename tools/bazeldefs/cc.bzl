@@ -44,41 +44,19 @@ cc_flags_supplier = rule(
     implementation = _cc_flags_supplier_impl,
 )
 
-# GCC warning options in .bazelrc that Clang does not know.
-_GCC_ONLY_CXXOPTS = ["-Wno-error=maybe-uninitialized"]
-
-_KCFI_TOOLCHAIN = "@llvm//toolchain:all"
 _KCFI_COPT = "-fsanitize=kcfi"
 
 def _kcfi_transition_impl(settings, _attr):
-    toolchains = settings["//command_line_option:extra_toolchains"]
     copts = settings["//command_line_option:copt"]
-    cxxopts = settings["//command_line_option:cxxopt"]
+    if _KCFI_COPT in copts:
+        return {"//command_line_option:copt": copts}
+    return {"//command_line_option:copt": copts + [_KCFI_COPT]}
 
-    if _KCFI_COPT not in copts:
-        copts = copts + [_KCFI_COPT]
-
-    # The last --extra_toolchains entry has the highest priority. Move LLVM
-    # to the end so that a nested transition produces the same configuration.
-    toolchains = [toolchain for toolchain in toolchains if toolchain != _KCFI_TOOLCHAIN]
-    return {
-        "//command_line_option:copt": copts,
-        "//command_line_option:cxxopt": [opt for opt in cxxopts if opt not in _GCC_ONLY_CXXOPTS],
-        "//command_line_option:extra_toolchains": toolchains + [_KCFI_TOOLCHAIN],
-    }
-
-_KCFI_SETTINGS = [
-    "//command_line_option:copt",
-    "//command_line_option:cxxopt",
-    "//command_line_option:extra_toolchains",
-]
-
-# kcfi_transition builds a target with the hermetic Clang toolchain and the KCFI
-# sanitizer. The GCC toolchain cannot build with KCFI.
+# kcfi_transition builds a target with the KCFI sanitizer.
 kcfi_transition = transition(
     implementation = _kcfi_transition_impl,
-    inputs = _KCFI_SETTINGS,
-    outputs = _KCFI_SETTINGS,
+    inputs = ["//command_line_option:copt"],
+    outputs = ["//command_line_option:copt"],
 )
 
 def _kcfi_executable_impl(ctx):
