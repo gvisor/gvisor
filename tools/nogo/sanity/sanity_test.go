@@ -25,6 +25,19 @@ import (
 	"gvisor.dev/gvisor/runsc/flag"
 )
 
+// This target has no internal sources. Only the external test archive
+// contains the allocator call required by sanity_test_nogo.
+//
+// +mustescape:local,heap
+// +checkescape:stack
+//
+//go:noinline
+//go:nosplit
+func externalAllocation() *int {
+	var n int
+	return &n
+}
+
 func TestFormatFinding(t *testing.T) {
 	args := flag.CommandLine.Args()
 	if len(args) == 0 {

@@ -19,6 +19,7 @@
 package check
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/build"
@@ -40,6 +41,7 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/gcexportdata"
 	"gvisor.dev/gvisor/runsc/flag"
+	"gvisor.dev/gvisor/tools/checkescape"
 	"gvisor.dev/gvisor/tools/nogo/facts"
 	"gvisor.dev/gvisor/tools/nogo/flags"
 )
@@ -47,6 +49,8 @@ import (
 var (
 	// showTimes indicates we should show analyzer times.
 	showTimes = flag.Bool("show_times", false, "show all analyzer times")
+
+	externalTestArchive = flag.String("external-test-archive", "", "rules_go archive for test packages whose names end in _test")
 )
 
 var (
@@ -274,11 +278,20 @@ func (i *importer) fastFacts(pkg *types.Package) *facts.Package {
 	return facts
 }
 
+var errExternalTestArchive = errors.New("cannot open external test archive")
+
 // findArchive finds the archive for the given package.
-func (i *importer) findArchive(path string) (rc io.ReadCloser, err error) {
-	realPath, ok := flags.ArchiveMap[path]
+func (i *importer) findArchive(pkg *types.Package) (io.ReadCloser, error) {
+	if *externalTestArchive != "" && strings.HasSuffix(pkg.Name(), "_test") {
+		f, err := os.Open(*externalTestArchive)
+		if err != nil {
+			return nil, fmt.Errorf("%w for %q: %w", errExternalTestArchive, pkg.Path(), err)
+		}
+		return f, nil
+	}
+	realPath, ok := flags.ArchiveMap[pkg.Path()]
 	if !ok {
-		return i.findBinary(path)
+		return i.findBinary(pkg.Path())
 	}
 	return os.Open(realPath)
 }
@@ -718,7 +731,7 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 			defer resultsMu.RUnlock()
 			if ba, ok := found.(binaryAnalyzer); ok {
 				// Load the binary and analyze.
-				rc, loadErr := i.findArchive(path)
+				rc, loadErr := i.findArchive(astPackage)
 				if loadErr != nil {
 					err = loadErr
 				} else {
@@ -741,10 +754,11 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 		return astPackage, findings, astFacts, factsErr
 	}
 	for a := range ready {
-		// Check the error. If we generate an error here, we report
-		// this as a finding that can be suppressed. Some analyzers
-		// will fail on some packages.
-		if errs[a] != nil {
+		if err := errs[a]; err != nil {
+			if errors.Is(err, checkescape.ErrObjdump) || errors.Is(err, errExternalTestArchive) {
+				return astPackage, findings, astFacts, err
+			}
+			// Other analyzer failures are suppressible findings.
 			filename := ""
 			if len(srcs) > 0 {
 				filename = srcs[0]
@@ -752,7 +766,7 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 			findings = append(findings, Finding{
 				Category: a.Name,
 				Position: token.Position{Filename: filename},
-				Message:  errs[a].Error(),
+				Message:  err.Error(),
 				GOOS:     flags.GOOS,
 				GOARCH:   flags.GOARCH,
 			})

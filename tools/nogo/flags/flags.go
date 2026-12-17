@@ -18,6 +18,7 @@ package flags
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,6 +32,9 @@ import (
 var (
 	// Go location.
 	Go string
+
+	// Objdump is the optional standalone Go objdump executable.
+	Objdump string
 
 	// GOOS defines the GOOS for analysis.
 	GOOS string
@@ -74,6 +78,13 @@ var (
 
 func init() {
 	flag.StringVar(&Go, "go", "go", "command used to invoke 'go tool'")
+	flag.CommandLine.Func("objdump", "Go objdump executable (defaults to 'go tool objdump')", func(value string) error {
+		if value == "" {
+			return errors.New("objdump executable must not be empty")
+		}
+		Objdump = value
+		return nil
+	})
 	flag.StringVar(&GOOS, "GOOS", runtime.GOOS, "GOOS for analysis")
 	flag.StringVar(&GOARCH, "GOARCH", runtime.GOARCH, "GOARCH for analysis")
 	flag.StringVar(&GOVERSION, "GOVERSION", "", "GOVERSION for analysis")
