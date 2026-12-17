@@ -468,6 +468,12 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		timer.Reached("set nvproxy flags")
 	}
 
+	// The host's procfs is mounted at /proc here. With --setup-root, the
+	// chroot below replaces it, and later invocations run inside the chroot.
+	if b.setUpRoot || conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+		warnIfRootNetNS(conf, specutils.IsRootNetNS, log.Warningf)
+	}
+
 	// After an exec, only the synchronization FD survives.
 	umountProc := func() { sandboxsetup.UmountProc(b.procMountSyncFD) }
 	if b.setUpRoot {

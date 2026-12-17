@@ -11,6 +11,7 @@ go_library(
         "cpulimits.go",
         "fdparking.go",
         "network.go",
+        "network_peer.go",
         "network_unsafe.go",
         "no_xdp.go",
         "passt.go",
@@ -33,6 +34,8 @@ go_library(
         "//pkg/hostos",
         "//pkg/log",
         "//pkg/metric:metric_go_proto",
+        "//pkg/netproxy/hello",
+        "//pkg/netproxy/hello:hello_go_proto",
         "//pkg/oomscore",
         "//pkg/prometheus",
         "//pkg/sentry/control/controlapi",
@@ -65,6 +68,7 @@ go_library(
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@com_github_vishvananda_netlink//:go_default_library",
         "@com_github_vishvananda_netlink//nl:go_default_library",
+        "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -75,6 +79,7 @@ go_test(
     srcs = [
         "fdparking_test.go",
         "metrics_test.go",
+        "network_peer_test.go",
         "network_test.go",
         "passt_test.go",
         "sandbox_test.go",
@@ -83,8 +88,11 @@ go_test(
     embed = [":sandbox"],
     deps = [
         "//pkg/control/server",
+        "//pkg/netproxy/hello",
+        "//pkg/netproxy/hello:hello_go_proto",
         "//pkg/prometheus",
         "//pkg/sentry/control/controlapi",
+        "//pkg/tcpip",
         "//pkg/test/testutil",
         "//pkg/unet",
         "//pkg/urpc",
@@ -95,6 +103,7 @@ go_test(
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@com_github_vishvananda_netlink//:go_default_library",
+        "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

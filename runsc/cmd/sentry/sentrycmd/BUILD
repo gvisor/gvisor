@@ -10,6 +10,7 @@ go_library(
     srcs = [
         "boot.go",
         "chroot.go",
+        "netns.go",
         "nvproxy.go",
         "syscalls.go",
     ],
@@ -56,7 +57,10 @@ go_library(
 go_test(
     name = "sentrycmd_test",
     size = "small",
-    srcs = ["chroot_test.go"],
+    srcs = [
+        "chroot_test.go",
+        "netns_test.go",
+    ],
     embed = [":sentrycmd"],
     deps = [
         "//runsc/config",

@@ -53,6 +53,7 @@ const (
 	flagQDiscTBFBurst           = "qdisc-tbf-burst"
 	flagInSandboxCgroup         = "in-sandbox-cgroup"
 	flagNetworkProxyPath        = "network-proxy-path"
+	flagNetworkProxyConfig      = "network-proxy-config"
 	flagNetgofer                = "netgofer"
 	flagPasstBinary             = "passt-binary"
 
@@ -177,6 +178,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	// Flags that control sandbox runtime behavior: network related.
 	flagSet.Var(networkTypePtr(NetworkSandbox), "network", "specifies which network to use: sandbox (default), host, none. Using network inside the sandbox is more secure because it's isolated from the host network.")
 	flagSet.String(flagNetworkProxyPath, "", "EXPERIMENTAL. Path of an external SOCK_SEQPACKET Unix domain socket to attach the sandbox's primary network interface to, instead of an AF_PACKET socket.")
+	flagSet.Var(NetworkProxyConfigNetNS.Ptr(), flagNetworkProxyConfig, "EXPERIMENTAL. Where the configuration of the --network-proxy-path link comes from: netns copies it from the sandbox's network namespace; peer asks the peer at --network-proxy-path in a hello on the socket and doesn't read the network namespace (netns|peer, default: netns).")
 	flagSet.Var(NetgoferModeOff.Ptr(), flagNetgofer, "EXPERIMENTAL. Mode for using netgofer (off|proxy|proxy-loopback, default: off).")
 	flagSet.String(flagPasstBinary, "", "EXPERIMENTAL. Absolute path of the passt binary. In rootless mode (--rootless, or a non-root user without CAP_SYS_ADMIN) with --network=sandbox, runsc starts passt and netgofer for outbound IPv4 sandbox networking. Requires passt "+MinPasstRelease+" or newer. Defaults to "+DefaultPasstBinary+" if that executable exists. Rootless sandbox networking cannot be combined with --netgofer, --network-proxy-path, or XDP. In all other modes, runsc ignores this flag.")
 	flagSet.Var(goferNetworkNamespacePtr(GoferNetworkNamespaceNull), "gofer-network-namespace", "network namespace for gofers: null (default; an empty namespace shared by all gofers using the same --shared-root, which defaults to --root), new (a new empty namespace per gofer), host (the current namespace), or an absolute path to an existing namespace.")
