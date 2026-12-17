@@ -406,7 +406,7 @@ func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 		return &tcpip.ErrAddressFamilyNotSupported{}
 	}
 
-	return e.net.ConnectAndThen(addr, func(_ tcpip.NetworkProtocolNumber, _, _ stack.TransportEndpointID) tcpip.Error {
+	return e.net.ConnectAndThen(addr, func(*stack.Route, stack.TransportEndpointID, stack.TransportEndpointID) tcpip.Error {
 		if e.associated {
 			// Re-register the endpoint with the appropriate NIC.
 			if err := e.stack.RegisterRawTransportEndpoint(netProto, e.transProto, e); err != nil {

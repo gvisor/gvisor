@@ -125,6 +125,37 @@ TEST_P(PingSocketPayloadTest, PayloadTooLarge) {
 INSTANTIATE_TEST_SUITE_P(IP, PingSocketPayloadTest,
                          ::testing::Values(AF_INET, AF_INET6));
 
+TEST(PingSocket, ReuseAddressAcrossFamilies) {
+  auto v4 = Socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);
+  auto v6 = Socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+  for (auto* result : {&v4, &v6}) {
+    if (!result->ok()) {
+      ASSERT_EQ(result->error().errno_value(), EACCES);
+      GTEST_SKIP() << "ping socket not supported";
+    }
+    int reuse = 0;
+    socklen_t len = sizeof(reuse);
+    ASSERT_THAT(getsockopt(result->ValueOrDie().get(), SOL_SOCKET, SO_REUSEADDR,
+                           &reuse, &len),
+                SyscallSucceeds());
+    EXPECT_EQ(reuse, 1);
+  }
+
+  sockaddr_in addr4 = {};
+  addr4.sin_family = AF_INET;
+  ASSERT_THAT(bind(v4.ValueOrDie().get(), AsSockAddr(&addr4), sizeof(addr4)),
+              SyscallSucceeds());
+  socklen_t len = sizeof(addr4);
+  ASSERT_THAT(getsockname(v4.ValueOrDie().get(), AsSockAddr(&addr4), &len),
+              SyscallSucceeds());
+  ASSERT_NE(addr4.sin_port, 0);
+  sockaddr_in6 addr6 = {};
+  addr6.sin6_family = AF_INET6;
+  addr6.sin6_port = addr4.sin_port;
+  EXPECT_THAT(bind(v6.ValueOrDie().get(), AsSockAddr(&addr6), sizeof(addr6)),
+              SyscallSucceeds());
+}
+
 TEST(PingSocket, ReceiveTOS) {
   PosixErrorOr<FileDescriptor> result =
       Socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);

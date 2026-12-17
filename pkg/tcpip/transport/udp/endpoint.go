@@ -702,7 +702,7 @@ func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	err := e.net.ConnectAndThen(addr, func(netProto tcpip.NetworkProtocolNumber, previousID, nextID stack.TransportEndpointID) tcpip.Error {
+	err := e.net.ConnectAndThen(addr, func(route *stack.Route, previousID, nextID stack.TransportEndpointID) tcpip.Error {
 		// ConnectAndThen invokes this callback synchronously while Connect
 		// holds e.mu. checklocks cannot propagate the captured lock into
 		// a passed callback, so only the guarded accesses and call are ignored.
@@ -712,6 +712,7 @@ func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 		// Even if we're connected, this endpoint can still be used to send
 		// packets on a different network protocol, so we register both even if
 		// v6only is set to false and this is an ipv6 endpoint.
+		netProto := route.NetProto()
 		netProtos := []tcpip.NetworkProtocolNumber{netProto}
 		if netProto == header.IPv6ProtocolNumber && !e.ops.GetV6Only() && e.stack.CheckNetworkProtocol(header.IPv4ProtocolNumber) {
 			netProtos = []tcpip.NetworkProtocolNumber{

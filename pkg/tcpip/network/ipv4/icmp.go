@@ -385,6 +385,11 @@ func (e *endpoint) handleICMP(pkt *stack.PacketBuffer) {
 
 	case header.ICMPv4EchoReply:
 		received.echoReply.Increment()
+		// Raw sockets have already seen the packet. Broadcast replies
+		// must not reach the transport demultiplexer for ping sockets.
+		if pkt.NetworkPacketInfo.LocalAddressBroadcast {
+			return
+		}
 
 		// ICMP sockets expect the ICMP header to be present, so we don't consume
 		// the ICMP header.

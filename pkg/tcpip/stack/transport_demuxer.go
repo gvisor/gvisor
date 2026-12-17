@@ -311,6 +311,22 @@ func newTransportDemuxer(stack *Stack) *transportDemuxer {
 	return d
 }
 
+func (s *Stack) UpdateICMPEchoReuse(netProto tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, local netip.AddrPort, bindToDevice tcpip.NICID, from, to ports.Flags) {
+	s.PortManager.UpdateICMPEchoID(local.Port(), from, to, func() {
+		eps := s.demux.protocol[protocolIDs{netProto, protocol}]
+		eps.mu.RLock()
+		defer eps.mu.RUnlock()
+		byNIC := eps.endpoints[TransportEndpointID{Local: local}]
+		byNIC.mu.RLock()
+		defer byNIC.mu.RUnlock()
+		ep := byNIC.endpoints[bindToDevice]
+		ep.mu.Lock()
+		defer ep.mu.Unlock()
+		ep.flags.DropRef(from.Bits() & ports.MultiBindFlagMask)
+		ep.flags.AddRef(to.Bits() & ports.MultiBindFlagMask)
+	})
+}
+
 // registerEndpoint registers the given endpoint with the dispatcher such that
 // packets that match the endpoint ID are delivered to it.
 func (d *transportDemuxer) registerEndpoint(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
@@ -385,7 +401,7 @@ func (ep *multiPortEndpoint) selectEndpoint(id TransportEndpointID, seed uint32)
 		return ep.endpoints[0]
 	}
 
-	if ep.flags.SharedFlags().ToFlags().Effective().MostRecent {
+	if ep.transProto == header.ICMPv4ProtocolNumber || ep.transProto == header.ICMPv6ProtocolNumber || ep.flags.SharedFlags().ToFlags().Effective().MostRecent {
 		return ep.endpoints[len(ep.endpoints)-1]
 	}
 

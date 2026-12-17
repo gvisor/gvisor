@@ -17,6 +17,7 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -31,11 +32,13 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/ports"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -260,7 +263,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"max_user_namespaces": fs.newInode(ctx, root, 0644, &maxUserNamespacesData{}),
 		}
 	case "net/ipv4":
-		return map[string]kernfs.Inode{
+		files := map[string]kernfs.Inode{
 			"ip_forward":          fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}),
 			"ip_local_port_range": fs.newInode(ctx, root, 0644, &portRange{stack: stack}),
 			"tcp_recovery":        fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
@@ -272,10 +275,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			// netstack, most of these files are configuration related. We use the
 			// value closest to the actual netstack behavior or any empty file, all
 			// of these files will have mode 0444 (read-only for all users).
-			"ip_local_reserved_ports": fs.newInode(ctx, root, 0444, newStaticFile("")),
-			"ipfrag_time":             fs.newInode(ctx, root, 0444, newStaticFile("30")),
-			"ip_nonlocal_bind":        fs.newInode(ctx, root, 0444, newStaticFile("0")),
-			"ip_no_pmtu_disc":         fs.newInode(ctx, root, 0444, newStaticFile("1")),
+			"ipfrag_time":      fs.newInode(ctx, root, 0444, newStaticFile("30")),
+			"ip_nonlocal_bind": fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"ip_no_pmtu_disc":  fs.newInode(ctx, root, 0444, newStaticFile("1")),
 
 			// tcp_allowed_congestion_control tell the user what they are able to
 			// do as an unprivledged process so we leave it empty.
@@ -308,6 +310,10 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"tcp_syn_retries":           fs.newInode(ctx, root, 0444, newStaticFile("3")),
 			"tcp_timestamps":            fs.newInode(ctx, root, 0444, newStaticFile("1")),
 		}
+		f := &reservedPortsFile{root: k.RootNetworkNamespace()}
+		f.InitWithIDs(ctx, auth.RootKUID, auth.RootKGID, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
+		files["ip_local_reserved_ports"] = f
+		return files
 	case "net/ipv4/conf/all", "net/ipv4/conf/default":
 		// route_localnet toggles acceptance of martian loopback packets on
 		// non-loopback NICs (kube-proxy enables this). It is backed by the
@@ -770,6 +776,196 @@ func (rl *routeLocalnetData) Write(ctx context.Context, _ *vfs.FileDescription, 
 	}
 	if err := rl.stack.SetAllowExternalLoopbackTraffic(ipv4.ProtocolNumber, buf[0] != 0); err != nil {
 		return 0, err
+	}
+	return n, nil
+}
+
+// +stateify savable
+type reservedPortsFile struct {
+	kernfs.DynamicBytesFile
+	root *inet.Namespace
+}
+
+// +stateify savable
+type reservedPortsData struct {
+	// A host-backed namespace has no port manager and exposes an
+	// empty, read-only list.
+	manager *ports.PortManager
+	userNS  *auth.UserNamespace
+}
+
+func (f *reservedPortsFile) dataFor(ctx context.Context) reservedPortsData {
+	ns := f.root
+	if t := kernel.TaskFromContext(ctx); t != nil {
+		ns = t.NetworkNamespace()
+	}
+	data := reservedPortsData{userNS: ns.UserNamespace()}
+	if stack, ok := ns.Stack().(*netstack.Stack); ok {
+		data.manager = stack.Stack.PortManager
+	}
+	return data
+}
+
+// Linux's sysctl_perm tests the global effective UID, not the inode's
+// mapped owner or the filesystem UID. net_ctl_permissions also grants the
+// owner bits to network administrators in the network's user namespace.
+func (d reservedPortsData) canWrite(creds *auth.Credentials) bool {
+	return d.manager != nil && (creds.EffectiveKUID == auth.RootKUID || creds.HasCapabilityIn(linux.CAP_NET_ADMIN, d.userNS))
+}
+
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+func (f *reservedPortsFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayExec() || (ats.MayWrite() && !f.dataFor(ctx).canWrite(creds)) {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
+// Stat implements kernfs.Inode.Stat.
+func (f *reservedPortsFile) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions) (linux.Statx, error) {
+	return f.stat(ctx, fs, opts, f.dataFor(ctx))
+}
+
+func (f *reservedPortsFile) stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.StatOptions, data reservedPortsData) (linux.Statx, error) {
+	stat, err := f.DynamicBytesFile.Stat(ctx, fs, opts)
+	if err != nil {
+		return linux.Statx{}, err
+	}
+	if data.manager == nil {
+		stat.Mode &^= 0222
+	}
+	if uid := data.userNS.MapToKUID(auth.RootUID); uid.Ok() {
+		stat.UID = uint32(uid)
+	}
+	if gid := data.userNS.MapToKGID(auth.RootGID); gid.Ok() {
+		stat.GID = uint32(gid)
+	}
+	return stat, nil
+}
+
+// Open binds both the bitmap and its authority to the opener's network
+// namespace, even if the descriptor is passed to another task.
+func (f *reservedPortsFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	fd := &reservedPortsFD{inode: f, data: f.dataFor(ctx)}
+	fd.LockFD.Init(f.Locks())
+	if err := fd.vfsfd.Init(fd, opts.Flags, rp.Credentials(), rp.Mount(), d.VFSDentry(), &vfs.FileDescriptionOptions{DenySpliceIn: true}); err != nil {
+		return nil, err
+	}
+	return &fd.vfsfd, nil
+}
+
+// reservedPortsFD implements a bitmap sysctl, not a seq_file. Reads at
+// offset zero return a single prefix and writes never grow a regular file.
+//
+// +stateify savable
+type reservedPortsFD struct {
+	vfsfd vfs.FileDescription
+	vfs.FileDescriptionDefaultImpl
+	vfs.LockFD
+
+	inode *reservedPortsFile
+	data  reservedPortsData
+	mu    sync.Mutex `state:"nosave"`
+	// +checklocks:mu
+	offset int64
+}
+
+// Stat implements vfs.FileDescriptionImpl.Stat.
+func (fd *reservedPortsFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {
+	fs := fd.vfsfd.VirtualDentry().Mount().Filesystem()
+	return fd.inode.stat(ctx, fs, opts, fd.data)
+}
+
+// SetStat implements vfs.FileDescriptionImpl.SetStat.
+func (*reservedPortsFD) SetStat(context.Context, vfs.SetStatOptions) error {
+	return linuxerr.EPERM
+}
+
+// Release implements vfs.FileDescriptionImpl.Release.
+func (*reservedPortsFD) Release(context.Context) {}
+
+// Seek implements vfs.FileDescriptionImpl.Seek.
+//
+// +checklocksexclude:fd.mu
+func (fd *reservedPortsFD) Seek(_ context.Context, offset int64, whence int32) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	switch whence {
+	case linux.SEEK_SET:
+	case linux.SEEK_CUR:
+		offset += fd.offset
+	default:
+		return 0, linuxerr.EINVAL
+	}
+	if offset < 0 {
+		return 0, linuxerr.EINVAL
+	}
+	fd.offset = offset
+	return offset, nil
+}
+
+// Read implements vfs.FileDescriptionImpl.Read.
+//
+// +checklocksexclude:fd.mu
+func (fd *reservedPortsFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	n, err := fd.PRead(ctx, dst, fd.offset, opts)
+	fd.offset += n
+	return n, err
+}
+
+// PRead implements vfs.FileDescriptionImpl.PRead.
+func (fd *reservedPortsFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64, _ vfs.ReadOptions) (int64, error) {
+	if dst.NumBytes() == 0 {
+		return 0, nil
+	}
+	if offset != 0 {
+		return 0, io.EOF
+	}
+	var buf []byte
+	if fd.data.manager != nil {
+		buf = fd.data.manager.ReservedPorts(dst.NumBytes())
+	}
+	if int64(len(buf)) < dst.NumBytes() {
+		buf = append(buf, '\n')
+	}
+	n, err := dst.CopyOut(ctx, buf)
+	return int64(n), err
+}
+
+// Write implements vfs.FileDescriptionImpl.Write.
+//
+// +checklocksexclude:fd.mu
+func (fd *reservedPortsFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	n, err := fd.PWrite(ctx, src, fd.offset, opts)
+	fd.offset += n
+	return n, err
+}
+
+// PWrite implements vfs.FileDescriptionImpl.PWrite.
+func (fd *reservedPortsFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int64, opts vfs.WriteOptions) (int64, error) {
+	if opts.Flags&^(linux.RWF_HIPRI|linux.RWF_DSYNC|linux.RWF_SYNC) != 0 {
+		return 0, linuxerr.EOPNOTSUPP
+	}
+	if !fd.data.canWrite(auth.CredentialsFromContext(ctx)) {
+		return 0, linuxerr.EPERM
+	}
+	if src.NumBytes() == 0 {
+		return 0, nil
+	}
+	if offset > math.MaxInt64-src.NumBytes() {
+		return 0, linuxerr.EINVAL
+	}
+	buf := make([]byte, min(src.NumBytes(), int64(hostarch.PageSize-1)))
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	n, err := fd.data.manager.WriteReservedPorts(string(buf), offset, src.NumBytes())
+	if err != nil {
+		return 0, linuxerr.EINVAL
 	}
 	return n, nil
 }

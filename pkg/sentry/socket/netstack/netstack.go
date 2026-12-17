@@ -864,7 +864,7 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 
 	// Always return right away in the non-blocking case.
 	if !blocking {
-		return syserr.TranslateNetstackError(s.Endpoint.Connect(addr))
+		return s.translateConnectError(s.Endpoint.Connect(addr))
 	}
 
 	// Register for notification when the endpoint becomes writable, then
@@ -875,15 +875,8 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 
 	switch err := s.Endpoint.Connect(addr); err.(type) {
 	case *tcpip.ErrConnectStarted, *tcpip.ErrAlreadyConnecting:
-	case *tcpip.ErrNoPortAvailable:
-		if (s.family == unix.AF_INET || s.family == unix.AF_INET6) && s.skType == linux.SOCK_STREAM {
-			// TCP unlike UDP returns EADDRNOTAVAIL when it can't
-			// find an available local ephemeral port.
-			return syserr.ErrAddressNotAvailable
-		}
-		return syserr.TranslateNetstackError(err)
 	default:
-		return syserr.TranslateNetstackError(err)
+		return s.translateConnectError(err)
 	}
 
 	// It's pending, so we have to wait for a notification, and fetch the
@@ -893,7 +886,14 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 	}
 
 	// Call Connect() again after blocking to find connect's result.
-	return syserr.TranslateNetstackError(s.Endpoint.Connect(addr))
+	return s.translateConnectError(s.Endpoint.Connect(addr))
+}
+
+func (s *sock) translateConnectError(err tcpip.Error) *syserr.Error {
+	if _, exhausted := err.(*tcpip.ErrNoPortAvailable); exhausted && socket.IsTCP(s) {
+		return syserr.ErrAddressNotAvailable
+	}
+	return syserr.TranslateNetstackError(err)
 }
 
 // Bind implements the linux syscall bind(2) for sockets backed by
@@ -962,6 +962,9 @@ func (s *sock) Bind(_ *kernel.Task, sockaddr []byte) *syserr.Error {
 // tcpip.Endpoint.
 func (s *sock) Listen(_ *kernel.Task, backlog int) *syserr.Error {
 	if err := s.Endpoint.Listen(backlog); err != nil {
+		if _, exhausted := err.(*tcpip.ErrNoPortAvailable); exhausted && socket.IsTCP(s) {
+			return syserr.ErrPortInUse
+		}
 		return syserr.TranslateNetstackError(err)
 	}
 	if !socket.IsTCP(s) {
