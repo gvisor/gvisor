@@ -91,19 +91,14 @@ doc = rule(
 )
 
 def _docs_impl(ctx):
-    # Tarball is the actual output.
-    tarball = ctx.actions.declare_file(ctx.label.name + ".tgz")
+    output = ctx.actions.declare_directory(ctx.label.name)
 
-    # But we need an intermediate builder to translate the files.
     builder = ctx.actions.declare_file("%s-builder" % ctx.label.name)
     builder_content = [
         "#!/bin/bash",
         "set -euo pipefail",
-        "declare -r T=$(mktemp -d)",
-        "function cleanup {",
-        "    rm -rf $T",
-        "}",
-        "trap cleanup EXIT",
+        "declare -r T=%s" % output.path,
+        'mkdir -p "$T"',
     ]
     for dep in ctx.attr.deps:
         doc = dep[DocInfo]
@@ -168,26 +163,23 @@ body_classes: {body_classes}"""
             builder_content.append("awk '!found && /^# / {found=1; next} 1' %s | sed -e 's|^\\[TOC\\]$|- TOC\\n{:toc}|' >>$T/%s" %
                                    (f.path, dest))
 
-    builder_content.append("declare -r filename=$(readlink -m %s)" % tarball.path)
-    builder_content.append("(cd $T && tar -zcf \"${filename}\" .)\n")
     ctx.actions.write(builder, "\n".join(builder_content), is_executable = True)
 
-    # Generate the tarball.
     ctx.actions.run(
         inputs = depset(ctx.files.deps),
-        outputs = [tarball],
+        outputs = [output],
         mnemonic = "GvisorWebsiteDocs",
         progress_message = "Generating %s" % ctx.label,
         executable = builder,
         toolchain = None,
     )
     return [DefaultInfo(
-        files = depset([tarball]),
+        files = depset([output]),
     )]
 
 docs = rule(
     implementation = _docs_impl,
-    doc = "Construct a site tarball from doc dependencies.",
+    doc = "Render site inputs from doc dependencies.",
     attrs = {
         "deps": attr.label_list(
             doc = "All document dependencies.",
