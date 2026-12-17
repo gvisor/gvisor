@@ -180,6 +180,7 @@
 #include <iterator>
 #include <string>
 #include <thread>  // NOLINT: using std::thread::hardware_concurrency().
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -555,22 +556,42 @@ SyscallFails() {
 
 namespace internal {
 
+// CallFunction calls f, which is a pointer or reference to a function. f is
+// often a libc function, which has no KCFI type hash.
+template <typename F, typename... Args>
+NO_SANITIZE_CFI auto CallFunction(F const& f, Args&&... args)
+    -> decltype(f(std::forward<Args>(args)...)) {
+  return f(std::forward<Args>(args)...);
+}
+
 template <typename F>
 struct RetryEINTRImpl {
   F const f;
 
   explicit constexpr RetryEINTRImpl(F f) : f(std::move(f)) {}
 
-  // f is often a libc function, which has no KCFI type hash.
   template <typename... Args>
-  NO_SANITIZE_CFI auto operator()(Args&&... args) const
+  auto operator()(Args&&... args) const
       -> decltype(f(std::forward<Args>(args)...)) {
     while (true) {
       errno = 0;
-      auto const ret = f(std::forward<Args>(args)...);
+      auto const ret = Call(std::forward<Args>(args)...);
       if (ret != -1 || errno != EINTR) {
         return ret;
       }
+    }
+  }
+
+ private:
+  // Call calls f. It disables the KCFI check only when f is a pointer or
+  // reference to a function.
+  template <typename... Args>
+  auto Call(Args&&... args) const -> decltype(f(std::forward<Args>(args)...)) {
+    if constexpr (std::is_function_v<
+                      std::remove_pointer_t<std::remove_reference_t<F>>>) {
+      return CallFunction(f, std::forward<Args>(args)...);
+    } else {
+      return f(std::forward<Args>(args)...);
     }
   }
 };
