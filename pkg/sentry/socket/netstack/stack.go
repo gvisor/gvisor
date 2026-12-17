@@ -1330,6 +1330,7 @@ func makeInetRoute(rt tcpip.Route) (inet.Route, bool) {
 		DstAddr:         dstAddr.AsSlice(),
 		OutputInterface: int32(rt.NIC),
 		GatewayAddr:     rt.Gateway.AsSlice(),
+		PrefSrcAddr:     rt.SourceHint.AsSlice(),
 	}, true
 }
 
@@ -1400,9 +1401,6 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 			}
 			route.DstAddr = value
 		case linux.RTA_SRC:
-			if len(value) < 1 {
-				return tcpip.Route{}, syserr.ErrInvalidArgument
-			}
 			route.SrcAddr = value
 		case linux.RTA_OIF:
 			oif := nlmsg.BytesView(value)
@@ -1419,6 +1417,8 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 				return tcpip.Route{}, syserr.ErrInvalidArgument
 			}
 			route.GatewayAddr = value
+		case linux.RTA_PREFSRC:
+			route.PrefSrcAddr = value
 		case linux.RTA_PRIORITY:
 		default:
 			log.Warningf("Unknown attribute: %v", ahdr.Type)
@@ -1430,8 +1430,17 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 	switch route.Family {
 	case linux.AF_INET:
 		dest = header.IPv4EmptySubnet
+		if route.SrcAddr != nil && len(route.SrcAddr) < header.IPv4AddressSize {
+			return tcpip.Route{}, syserr.ErrRange
+		}
 	case linux.AF_INET6:
 		dest = header.IPv6EmptySubnet
+		if route.SrcAddr != nil && len(route.SrcAddr)*8 < int(route.SrcLen) {
+			return tcpip.Route{}, syserr.ErrInvalidArgument
+		}
+		if route.SrcLen != 0 && msg.Header().Type == linux.RTM_NEWROUTE {
+			return tcpip.Route{}, syserr.ErrInvalidArgument
+		}
 	default:
 		return tcpip.Route{}, syserr.ErrNotSupported
 	}
@@ -1454,6 +1463,12 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 		}
 	}
 	addressSize := dest.Addr().BitLen() / 8
+	if route.PrefSrcAddr != nil {
+		if len(route.PrefSrcAddr) < addressSize {
+			return tcpip.Route{}, syserr.ErrRange
+		}
+		route.PrefSrcAddr = route.PrefSrcAddr[:addressSize]
+	}
 	if route.GatewayAddr != nil {
 		if len(route.GatewayAddr) < addressSize {
 			return tcpip.Route{}, syserr.ErrRange
@@ -1482,7 +1497,7 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 		localRoute.Gateway = addr
 	}
 
-	if addr, ok := netip.AddrFromSlice(route.SrcAddr); ok {
+	if addr, ok := netip.AddrFromSlice(route.PrefSrcAddr); ok && !addr.IsUnspecified() {
 		localRoute.SourceHint = addr
 	}
 
@@ -1510,6 +1525,9 @@ func (s *Stack) RemoveRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Err
 		if localRoute.NIC > 0 && localRoute.NIC != rt.NIC {
 			return false
 		}
+		if localRoute.SourceHint.Is4() && localRoute.SourceHint != rt.SourceHint {
+			return false
+		}
 		found = rt.Destination == localRoute.Destination
 		if found {
 			removedRoute = rt
@@ -1530,6 +1548,19 @@ func (s *Stack) NewRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Error 
 	}
 	if err := s.checkGateway(msg, &localRoute); err != nil {
 		return err
+	}
+	if hint := localRoute.SourceHint; hint.IsValid() {
+		protocol := ipv4.ProtocolNumber
+		var nic tcpip.NICID
+		if hint.Is6() {
+			protocol = ipv6.ProtocolNumber
+			if header.IsV6LinkLocalUnicastAddress(hint) || header.IsV6LoopbackAddress(hint) {
+				nic = localRoute.NIC
+			}
+		}
+		if s.Stack.CheckLocalAddress(nic, protocol, hint) == 0 {
+			return syserr.ErrInvalidArgument
+		}
 	}
 	found := false
 	sameDst := false
