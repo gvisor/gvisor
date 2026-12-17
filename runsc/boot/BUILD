@@ -204,6 +204,7 @@ go_test(
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/control",
         "//pkg/sentry/control/controlapi",
+        "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sentry/fscheckpoint",
         "//pkg/sentry/fsimpl/gofer",
         "//pkg/sentry/fsimpl/sys",

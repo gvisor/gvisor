@@ -61,6 +61,7 @@ type HasCtrlInfoList interface {
 // From src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000client.h:
 const (
 	NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE        = 0xd01
+	NV0000_CTRL_CMD_CLIENT_GET_HANDLE_INFO            = 0xd02
 	NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY = 0xd04
 )
 
@@ -716,6 +717,7 @@ const (
 	NV2080_CTRL_CMD_GPU_GET_PIDS                         = 0x2080018d
 	NV2080_CTRL_CMD_GPU_GET_PID_INFO                     = 0x2080018e
 	NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG        = 0x20800195
+	NV2080_CTRL_CMD_GPU_GET_COMPUTE_PROFILES             = 0x208001a2
 	NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO            = 0x208001a3
 	NV2080_CTRL_CMD_GPU_GET_COMPUTE_PROFILE_CAPACITY     = 0x208001e5
 	NV2080_CTRL_CMD_GPU_GET_RESET_STATUS                 = 0x208001ab
@@ -727,6 +729,40 @@ const (
 	NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION              = 0x208001b2
 	NV2080_CTRL_CMD_GPU_EXEC_REG_OPS                     = 0x20800122
 )
+
+// NV0000_CTRL_CLIENT_SET_INHERITED_SHARE_POLICY_PARAMS is the parameter type
+// for NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY, from
+// src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000client.h.
+//
+// +marshal
+type NV0000_CTRL_CLIENT_SET_INHERITED_SHARE_POLICY_PARAMS struct {
+	_           structs.HostLayout
+	SharePolicy RS_SHARE_POLICY
+}
+
+// OtherClients implements HasOtherClients.OtherClients.
+func (p *NV0000_CTRL_CLIENT_SET_INHERITED_SHARE_POLICY_PARAMS) OtherClients() []Handle {
+	return p.SharePolicy.OtherClients()
+}
+
+// NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS is the parameter type for
+// NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND, from
+// src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gr.h.
+//
+// +marshal
+type NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS struct {
+	_         structs.HostLayout
+	HClient   Handle
+	HChannel  Handle
+	VMemPtr   uint64
+	ZcullMode uint32
+	Pad       [4]byte
+}
+
+// OtherClients implements HasOtherClients.OtherClients.
+func (p *NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS) OtherClients() []Handle {
+	return []Handle{p.HClient}
+}
 
 // From src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gr.h:
 const (
@@ -975,6 +1011,18 @@ const (
 // From src/common/sdk/nvidia/inc/ctrl/ctrlc56f.h:
 const (
 	NVC56F_CTRL_CMD_GET_KMB = 0xc56f010b
+)
+
+// From src/common/sdk/nvidia/inc/ctrl/ctrlc637.h:
+const (
+	NVC637_CTRL_CMD_EXEC_PARTITIONS_GET        = 0xc6370103
+	NVC637_CTRL_EXEC_PARTITIONS_GET_ACTIVE_IDS = 0xc6370104
+	NVC637_CTRL_CMD_GET_UUID                   = 0xc63701aa
+)
+
+// From src/common/sdk/nvidia/inc/ctrl/ctrlc638.h:
+const (
+	NVC638_CTRL_CMD_GET_UUID = 0xc6380101
 )
 
 // From src/common/sdk/nvidia/inc/ctrl/ctrl906f.h:

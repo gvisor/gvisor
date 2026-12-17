@@ -20,6 +20,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -70,6 +71,11 @@ type StartArgs struct {
 
 	// CID is the ID of the container to start.
 	CID string
+
+	// NvidiaHostSettings has the host's nvcaps that the container may have,
+	// which are not known when the sandbox starts. If it is nil, they are
+	// those that the root container may have.
+	NvidiaHostSettings *nvconf.HostSettings
 
 	// NumGoferFilestoreFDs is the number of gofer filestore FDs donated.
 	NumGoferFilestoreFDs int

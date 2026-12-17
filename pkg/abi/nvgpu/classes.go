@@ -102,6 +102,9 @@ const (
 	TURING_A                         = 0x0000c597
 	TURING_DMA_COPY_A                = 0x0000c5b5
 	TURING_COMPUTE_A                 = 0x0000c5c0
+	AMPERE_SMC_PARTITION_REF         = 0x0000c637
+	AMPERE_SMC_EXEC_PARTITION_REF    = 0x0000c638
+	AMPERE_SMC_MONITOR_SESSION       = 0x0000c640
 	HOPPER_USERMODE_A                = 0x0000c661
 	AMPERE_A                         = 0x0000c697
 	NVC6B0_VIDEO_DECODER             = 0x0000c6b0
@@ -181,6 +184,11 @@ type NV0005_ALLOC_PARAMETERS struct {
 	Data          P64 // actually FD for NV01_EVENT_OS_EVENT, see src/nvidia/src/kernel/rmapi/event.c:eventConstruct_IMPL() => src/nvidia/arch/nvalloc/unix/src/os.c:osUserHandleToKernelPtr()
 }
 
+// OtherClients implements HasOtherClients.OtherClients.
+func (p *NV0005_ALLOC_PARAMETERS) OtherClients() []Handle {
+	return []Handle{p.HParentClient}
+}
+
 // From src/common/sdk/nvidia/inc/class/cl208f.h
 const (
 	NV20_SUBDEVICE_DIAG = 0x0000208f
@@ -225,6 +233,11 @@ type NV0080_ALLOC_PARAMETERS struct {
 	VALimitInternal uint64
 	VAMode          uint32
 	Pad1            [4]byte
+}
+
+// StoredClients implements HasStoredClients.StoredClients.
+func (p *NV0080_ALLOC_PARAMETERS) StoredClients() []Handle {
+	return []Handle{p.HClientShare, p.HTargetClient}
 }
 
 // NV_SEMAPHORE_SURFACE_ALLOC_PARAMETERS is the alloc params type for
@@ -399,6 +412,11 @@ type NV83DE_ALLOC_PARAMETERS struct {
 	HDebuggerClient_Obsolete Handle
 	HAppClient               Handle
 	HClass3DObject           Handle
+}
+
+// OtherClients implements HasOtherClients.OtherClients.
+func (p *NV83DE_ALLOC_PARAMETERS) OtherClients() []Handle {
+	return []Handle{p.HAppClient}
 }
 
 // NV_CTXSHARE_ALLOCATION_PARAMETERS is the alloc params type for
@@ -732,6 +750,80 @@ type NV00F1_ALLOCATION_PARAMETERS struct {
 	Pad1     [6]byte
 }
 
+// HasCapDescriptor is a type constraint for allocation parameter structs
+// containing a capDescriptor field, the file descriptor of a capability
+// device. It must be translated from a sandbox FD to a host FD.
+type HasCapDescriptor interface {
+	GetCapDescriptor() uint64
+	SetCapDescriptor(uint64)
+}
+
+// NVC637_DEVICE_PROFILING_SWIZZID is the NVC637_ALLOCATION_PARAMETERS.SwizzID
+// of a subscription for device profiling rather than to a GPU instance, from
+// src/common/sdk/nvidia/inc/class/clc637.h.
+const NVC637_DEVICE_PROFILING_SWIZZID = 0xfffffffe
+
+// NVC637_ALLOCATION_PARAMETERS is the alloc params type for
+// AMPERE_SMC_PARTITION_REF, from src/common/sdk/nvidia/inc/class/clc637.h.
+//
+// +marshal
+type NVC637_ALLOCATION_PARAMETERS struct {
+	_             structs.HostLayout
+	CapDescriptor uint64
+	SwizzID       uint32
+	Pad0          [4]byte
+}
+
+// GetCapDescriptor implements HasCapDescriptor.GetCapDescriptor.
+func (p *NVC637_ALLOCATION_PARAMETERS) GetCapDescriptor() uint64 {
+	return p.CapDescriptor
+}
+
+// SetCapDescriptor implements HasCapDescriptor.SetCapDescriptor.
+func (p *NVC637_ALLOCATION_PARAMETERS) SetCapDescriptor(fd uint64) {
+	p.CapDescriptor = fd
+}
+
+// NVC638_ALLOCATION_PARAMETERS is the alloc params type for
+// AMPERE_SMC_EXEC_PARTITION_REF, from src/common/sdk/nvidia/inc/class/clc638.h.
+//
+// +marshal
+type NVC638_ALLOCATION_PARAMETERS struct {
+	_               structs.HostLayout
+	CapDescriptor   uint64
+	ExecPartitionID uint32
+	Pad0            [4]byte
+}
+
+// GetCapDescriptor implements HasCapDescriptor.GetCapDescriptor.
+func (p *NVC638_ALLOCATION_PARAMETERS) GetCapDescriptor() uint64 {
+	return p.CapDescriptor
+}
+
+// SetCapDescriptor implements HasCapDescriptor.SetCapDescriptor.
+func (p *NVC638_ALLOCATION_PARAMETERS) SetCapDescriptor(fd uint64) {
+	p.CapDescriptor = fd
+}
+
+// NVC640_ALLOCATION_PARAMETERS is the alloc params type for
+// AMPERE_SMC_MONITOR_SESSION, from src/common/sdk/nvidia/inc/class/clc640.h.
+//
+// +marshal
+type NVC640_ALLOCATION_PARAMETERS struct {
+	_             structs.HostLayout
+	CapDescriptor uint64
+}
+
+// GetCapDescriptor implements HasCapDescriptor.GetCapDescriptor.
+func (p *NVC640_ALLOCATION_PARAMETERS) GetCapDescriptor() uint64 {
+	return p.CapDescriptor
+}
+
+// SetCapDescriptor implements HasCapDescriptor.SetCapDescriptor.
+func (p *NVC640_ALLOCATION_PARAMETERS) SetCapDescriptor(fd uint64) {
+	p.CapDescriptor = fd
+}
+
 // NV00F8_ALLOCATION_PARAMETERS is the alloc param type for NV_MEMORY_FABRIC,
 // from src/common/sdk/nvidia/inc/class/cl00f8.h.
 //
@@ -941,4 +1033,9 @@ type NVB2CC_ALLOC_PARAMETERS struct {
 	_              structs.HostLayout
 	HClientTarget  Handle
 	HContextTarget Handle
+}
+
+// OtherClients implements HasOtherClients.OtherClients.
+func (p *NVB2CC_ALLOC_PARAMETERS) OtherClients() []Handle {
+	return []Handle{p.HClientTarget}
 }

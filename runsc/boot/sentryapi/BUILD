@@ -34,6 +34,7 @@ go_library(
     deps = [
         "//pkg/fsutil",
         "//pkg/log",
+        "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sentry/fscheckpoint",
         "//pkg/sentry/seccheck",
         "//pkg/sentry/seccheck/sinks/null",

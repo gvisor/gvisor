@@ -29,12 +29,14 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -133,6 +135,10 @@ type frontendFD struct {
 	// clients are handles of clients owned by this frontendFD. clients is
 	// protected by dev.nvp.clientsMu.
 	clients map[*rootClient]struct{}
+
+	// registerMu is locked for writing during an NV_ESC_REGISTER_FD on this
+	// frontendFD, and for reading during the allocation of a client on it.
+	registerMu sync.RWMutex `state:"nosave"`
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
@@ -277,6 +283,10 @@ type frontendIoctlState struct {
 	nr              uint32
 	ioctlParamsAddr hostarch.Addr
 	ioctlParamsSize uint32
+
+	// otherClients are the handles of the clients that the request names
+	// and that the host driver does not check.
+	otherClients []nvgpu.Handle
 }
 
 // frontendIoctlXfer implements NV_ESC_IOCTL_XFER_CMD by dispatching the
@@ -318,6 +328,9 @@ func frontendIoctlSimple[Params any, PtrParams hasStatusPtr[Params]](fi *fronten
 	}
 	if _, err := ioctlParams.CopyIn(fi.t, fi.ioctlParamsAddr); err != nil {
 		return 0, err
+	}
+	if !fi.checkUncheckedClient(ioctlParams) {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
 	}
 
 	n, err := frontendIoctlInvoke(fi, ioctlParams)
@@ -428,13 +441,27 @@ func frontendRegisterFD(fi *frontendIoctlState) (uintptr, error) {
 		return 0, linuxerr.EINVAL
 	}
 	ioctlParams.CtlFD = ctlFile.hostFD
+	// After this request, the host driver checks the requests on this file
+	// against the other file. It then refuses to free the clients that were
+	// allocated on this file before, and frontendFDMemmapFile.Close needs
+	// to free them.
+	fi.fd.registerMu.Lock()
+	defer fi.fd.registerMu.Unlock()
+	nvp := fi.fd.dev.nvp
+	nvp.clientsMu.RLock()
+	hasClients := len(fi.fd.clients) != 0
+	nvp.clientsMu.RUnlock()
+	if hasClients {
+		fi.ctx.Warningf("nvproxy: NV_ESC_REGISTER_FD on a file that has clients")
+		return 0, linuxerr.EINVAL
+	}
 	// The returned ctl_fd can't change, so skip copying out.
 	return frontendIoctlInvokeNoStatus(fi, &ioctlParams)
 }
 
 // frontendExportToDMABufFD handles NV_ESC_EXPORT_TO_DMABUF_FD. CUDA uses this
 // to export GPU memory as a dma-buf fd for ibv_reg_dmabuf_mr (GPUDirect RDMA).
-func frontendExportToDMABufFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Params]](fi *frontendIoctlState) (uintptr, error) {
+func frontendExportToDMABufFD[Params any, PtrParams hasFrontendFDClientAndStatusPtr[Params]](fi *frontendIoctlState) (uintptr, error) {
 	var ioctlParamsValue Params
 	ioctlParams := PtrParams(&ioctlParamsValue)
 	if int(fi.ioctlParamsSize) != ioctlParams.SizeBytes() {
@@ -442,6 +469,9 @@ func frontendExportToDMABufFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Pa
 	}
 	if _, err := ioctlParams.CopyIn(fi.t, fi.ioctlParamsAddr); err != nil {
 		return 0, err
+	}
+	if !fi.checkUncheckedClient(ioctlParams) {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
 	}
 
 	// The FD field is both input and output (see nv_dma_buf_export() in
@@ -572,6 +602,9 @@ func frontendIoctlHasFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Params]]
 	}
 	if _, err := ioctlParams.CopyIn(fi.t, fi.ioctlParamsAddr); err != nil {
 		return 0, err
+	}
+	if !fi.checkUncheckedClient(ioctlParams) {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
 	}
 
 	origFD := ioctlParams.GetFrontendFD()
@@ -967,6 +1000,11 @@ func rmDupObject(fi *frontendIoctlState) (uintptr, error) {
 	}
 
 	nvp := fi.fd.dev.nvp
+	// The host driver checks that the request can use the destination
+	// client, but allows the source client to be any client of the process.
+	if !fi.checkOtherClients(ioctlParams.HClient, ioctlParams.HClientSrc) {
+		return 0, frontendFailWithStatus(fi, &ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
 	clientDst, clientSrc, unlock := nvp.getClientsWithLock(fi.ctx, ioctlParams.HClient, ioctlParams.HClientSrc)
 	if clientDst == nil || clientSrc == nil {
 		return 0, frontendFailWithStatus(fi, &ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
@@ -986,6 +1024,30 @@ func rmDupObject(fi *frontendIoctlState) (uintptr, error) {
 	return n, nil
 }
 
+// rmShare changes how an object of a client is shared. If the object is
+// shared with a client, the host driver does not check that the request can
+// use either client.
+func rmShare(fi *frontendIoctlState) (uintptr, error) {
+	var ioctlParams nvgpu.NVOS57_PARAMETERS
+	if fi.ioctlParamsSize != nvgpu.SizeofNVOS57Parameters {
+		return 0, linuxerr.EINVAL
+	}
+	if _, err := ioctlParams.CopyIn(fi.t, fi.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	if others := ioctlParams.SharePolicy.OtherClients(); len(others) != 0 && !fi.checkClients(append(others, ioctlParams.HClient)...) {
+		return 0, frontendFailWithStatus(fi, &ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
+	n, err := frontendIoctlInvoke(fi, &ioctlParams)
+	if err != nil {
+		return n, err
+	}
+	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
 func rmFree(fi *frontendIoctlState) (uintptr, error) {
 	var ioctlParams nvgpu.NVOS00_PARAMETERS
 	if fi.ioctlParamsSize != nvgpu.SizeofNVOS00Parameters {
@@ -999,10 +1061,31 @@ func rmFree(fi *frontendIoctlState) (uintptr, error) {
 	if client == nil {
 		return 0, frontendFailWithStatus(fi, &ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
 	}
+	// The host driver can free a client for a request on another file than
+	// the one that the client was allocated on, if that file is registered
+	// to it with NV_ESC_REGISTER_FD.
+	freesClient := ioctlParams.HObjectOld == ioctlParams.HRoot
+	if freesClient {
+		// Only the container of the client can make the requests that name
+		// the client wait.
+		containerID, _ := containerIDFromContext(fi.ctx)
+		if fi.fd.dev.nvp.clientOfContainer(containerID, ioctlParams.HRoot) != client {
+			unlock()
+			fi.ctx.Warningf("nvproxy: container %q cannot free the client %v", containerID, ioctlParams.HRoot)
+			return 0, frontendFailWithStatus(fi, &ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+		}
+		client.freeMu.Lock()
+	}
 	n, err := frontendIoctlInvoke(fi, &ioctlParams)
 	var deferReleases []func()
 	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
+		if freesClient {
+			client.freed = true
+		}
 		deferReleases = fi.fd.dev.nvp.objFree(fi.ctx, client, ioctlParams.HObjectOld)
+	}
+	if freesClient {
+		client.freeMu.Unlock()
 	}
 	unlock()
 	for _, release := range deferReleases {
@@ -1025,6 +1108,14 @@ func rmControl(fi *frontendIoctlState) (uintptr, error) {
 	}
 	if _, err := ioctlParams.CopyIn(fi.t, fi.ioctlParamsAddr); err != nil {
 		return 0, err
+	}
+	// The host driver does not check that the request can use the client
+	// if it has the result of the control in its cache, or if the control
+	// is a legacy GSS control. See
+	// src/nvidia/src/kernel/rmapi/control.c:_rmapiRmControl() and
+	// src/nvidia/interface/deprecated/rmapi_gss_legacy_control.c:RmGssLegacyRpcCmd().
+	if !fi.checkClients(ioctlParams.HClient) {
+		return 0, frontendFailWithStatus(fi, &ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
 	}
 
 	// Cmd determines the type of Params.
@@ -1106,6 +1197,20 @@ func rmControlSimple(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETER
 		return n, err
 	}
 	return n, nil
+}
+
+// rmAllocMIGGPUInstance subscribes to a MIG GPU instance. A subscription for
+// device profiling is refused: the driver grants it without an nvcap, so a
+// container could not be limited to its own MIG devices.
+func rmAllocMIGGPUInstance(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
+	var allocParams nvgpu.NVC637_ALLOCATION_PARAMETERS
+	if _, err := allocParams.CopyIn(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
+		return 0, err
+	}
+	if allocParams.SwizzID == nvgpu.NVC637_DEVICE_PROFILING_SWIZZID {
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
+	}
+	return rmAllocNVCapParams(fi, ioctlParams, isNVOS64, &allocParams, nvconf.IsMIGNVCapPath)
 }
 
 func ctrlHasFrontendFD[Params any, PtrParams hasFrontendFDPtr[Params]](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
@@ -1378,6 +1483,10 @@ func ctrlSubdevFIFODisableChannels(fi *frontendIoctlState, ioctlParams *nvgpu.NV
 	if ctrlParams.PRunlistPreemptEvent != 0 {
 		return 0, linuxerr.EINVAL
 	}
+	numChannels := min(int(ctrlParams.NumChannels), len(ctrlParams.HClientList))
+	if !fi.checkOtherClients(ioctlParams.HClient, ctrlParams.HClientList[:numChannels]...) {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
 	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams)
 	if err != nil {
 		return n, err
@@ -1514,6 +1623,20 @@ func rmAllocSimpleParams[Params any, PtrParams marshalPtr[Params]](fi *frontendI
 	if _, err := allocParams.CopyIn(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
 		return 0, err
 	}
+	if p, ok := any(allocParams).(nvgpu.HasOtherClients); ok && !fi.checkOtherClients(ioctlParams.HRoot, p.OtherClients()...) {
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
+	if p, ok := any(allocParams).(nvgpu.HasStoredClients); ok {
+		// The host driver can look up these handles after their clients
+		// are freed, when they can be of clients of another container. The
+		// client of the request lives as long as the new object.
+		for _, clientH := range p.StoredClients() {
+			if clientH.Val != nvgpu.NV01_NULL_OBJECT && clientH != ioctlParams.HRoot {
+				fi.ctx.Warningf("nvproxy: the allocation parameters of class %v name the client %v, which is not the client %v of the request", ioctlParams.HClass, clientH, ioctlParams.HRoot)
+				return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INVALID_CLIENT)
+			}
+		}
+	}
 	n, err := rmAllocInvoke(fi, ioctlParams, allocParams, isNVOS64, objAddLocked)
 	if err != nil {
 		return n, err
@@ -1576,9 +1699,12 @@ func rmAllocRootClient(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMET
 	if !ioctlParams.HClass.IsRootClient() {
 		panic(fmt.Sprintf("rmAllocRootClient() was invoked with HClass whose IsRootClient()==false: %#x", ioctlParams.HClass))
 	}
+	fi.fd.registerMu.RLock()
+	defer fi.fd.registerMu.RUnlock()
 	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, func(fi *frontendIoctlState, _ *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.Handle) {
 		client := newRootClient(fi.fd, ioctlParams, rightsRequested, allocParams)
 		nvp := fi.fd.dev.nvp
+		client.containerID, _ = containerIDFromContext(fi.ctx)
 		nvp.clientsMu.Lock()
 		if _, ok := nvp.clients[ioctlParams.HObjectNew]; ok {
 			fi.ctx.Warningf("nvproxy: client handle %v already in use", ioctlParams.HObjectNew)
@@ -1594,6 +1720,18 @@ func rmAllocRootClient(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMET
 		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, client, nvgpu.Handle{Val: nvgpu.NV01_NULL_OBJECT} /* parentH */)
 		client.objsMu.Unlock()
 	})
+}
+
+// eventParent returns the handle of the object that the driver makes the
+// parent of a new event. If HParentClient is the client, the parent is
+// HObjectParent. Otherwise the parent is the client, and HObjectParent is
+// only the source of the event; see
+// src/nvidia/src/kernel/rmapi/rmapi_specific.c:rmapiFixupAllocParams().
+func eventParent(ioctlParams *nvgpu.NVOS64_PARAMETERS, allocParams *nvgpu.NV0005_ALLOC_PARAMETERS) nvgpu.Handle {
+	if allocParams.HParentClient != ioctlParams.HRoot {
+		return ioctlParams.HRoot
+	}
+	return ioctlParams.HObjectParent
 }
 
 func rmAllocEventOSEvent(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
@@ -1613,8 +1751,11 @@ func rmAllocEventOSEvent(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAM
 	origData := allocParams.Data
 	allocParams.Data = nvgpu.P64(uint64(eventFile.hostFD))
 
+	if !fi.checkOtherClients(ioctlParams.HRoot, allocParams.OtherClients()...) {
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
 	n, err := rmAllocInvoke(fi, ioctlParams, &allocParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV0005_ALLOC_PARAMETERS) {
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, &miscObject{}, ioctlParams.HObjectParent)
+		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, &miscObject{}, eventParent(ioctlParams, allocParams))
 	})
 	if err != nil {
 		return n, err
@@ -1675,9 +1816,9 @@ func rmAllocChannelGroup(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAM
 		// group's (the graphics context is freed when the channel group is).
 		// Channels, context shares, and graphics objects depend on this
 		// graphics context rather than the channel group. Consequently, if MIG
-		// is enabled, these might not depend on the channel group at all.
-		// Since nvproxy currently does not support MIG, we represent these
-		// dependencies as unconditionally on the channel group instead.
+		// is enabled, these might not depend on the channel group at all. Keep
+		// the channel-group dependency as a conservative lifetime constraint
+		// for both partitioned and unpartitioned GPUs.
 	})
 }
 
@@ -1745,6 +1886,59 @@ func rmAllocContextShareV620(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_P
 	})
 }
 
+// rmAllocNVCap returns the handler of a class whose allocation parameters
+// have the file descriptor of an nvcap, which isAllowed accepts by its path.
+// The host driver takes the host's file descriptor of the nvcap in its place.
+func rmAllocNVCap[Params any, PtrParams hasCapDescriptorPtr[Params]](isAllowed func(nvcapPath string) bool) func(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
+	return func(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
+		var allocParamsValue Params
+		allocParams := PtrParams(&allocParamsValue)
+		if _, err := allocParams.CopyIn(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
+			return 0, err
+		}
+		return rmAllocNVCapParams(fi, ioctlParams, isNVOS64, allocParams, isAllowed)
+	}
+}
+
+// rmAllocNVCapParams is rmAllocNVCap for allocation parameters that are
+// already copied in.
+func rmAllocNVCapParams[Params any, PtrParams hasCapDescriptorPtr[Params]](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool, allocParams PtrParams, isAllowed func(nvcapPath string) bool) (uintptr, error) {
+	if _, ok := nvcapAllocParamsByClass[ioctlParams.HClass]; !ok {
+		// The object could not be restored from a checkpoint.
+		fi.ctx.Warningf("nvproxy: nvcapAllocParamsByClass does not have the allocation class %v", ioctlParams.HClass)
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_NOT_SUPPORTED)
+	}
+	origCapDescriptor := allocParams.GetCapDescriptor()
+	capsFile, release, err := nvcapFile(fi, origCapDescriptor, isAllowed)
+	if err != nil {
+		// The host driver fails the allocation with this status when the
+		// file descriptor is not of the nvcap that the class needs.
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
+	}
+	defer release()
+	allocParams.SetCapDescriptor(uint64(capsFile.hostFD))
+
+	n, err := rmAllocInvoke(fi, ioctlParams, allocParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *Params) {
+		// The host file descriptor is not kept across a checkpoint.
+		// Restore opens the nvcap device again.
+		PtrParams(allocParams).SetCapDescriptor(origCapDescriptor)
+		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, &nvcapObject{
+			params:        captureRmAllocParams(fi.fd, ioctlParams, rightsRequested, allocParams),
+			nvcapDevice:   capsFile.dev,
+			containerName: fi.fd.containerName,
+		}, ioctlParams.HObjectParent)
+	})
+	if err != nil {
+		return n, err
+	}
+
+	allocParams.SetCapDescriptor(origCapDescriptor)
+	if _, err := allocParams.CopyOut(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
 func rmAllocIMEXSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
 	var allocParams nvgpu.NV00F1_ALLOCATION_PARAMETERS
 	// As in rmAllocSimpleParams(), the driver ignores ioctlParams.ParamsSize and
@@ -1754,16 +1948,13 @@ func rmAllocIMEXSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAME
 	}
 
 	origCapDescriptor := allocParams.CapDescriptor
-	capsFileGeneric, _ := fi.t.FDTable().Get(int32(allocParams.CapDescriptor))
-	if capsFileGeneric == nil {
-		return 0, linuxerr.EINVAL
+	capsFile, release, err := nvcapFile(fi, allocParams.CapDescriptor, nvcapPathIs(nvconf.NVCapFabricIMEXManagement))
+	if err != nil {
+		// The host driver fails the allocation with this status when the
+		// file descriptor is not of the nvcap that the class needs.
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
 	}
-	defer capsFileGeneric.DecRef(fi.ctx)
-	capsFile, ok := capsFileGeneric.Impl().(*openOnlyFD)
-	if !ok {
-		fi.ctx.Warningf("nvproxy: rmAllocIMEXSession got capDescriptor file of incompatible type %T", capsFileGeneric.Impl())
-		return 0, linuxerr.EINVAL
-	}
+	defer release()
 	allocParams.CapDescriptor = uint64(capsFile.hostFD)
 
 	origEventFD := allocParams.POsEvent
@@ -1793,6 +1984,13 @@ func rmAllocIMEXSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAME
 	return n, nil
 }
 
+// isMNCCNVCap returns true for the path of an nvcap that an MNCC session
+// may be allocated with. Drivers without the mncc-mgmt nvcap have the class
+// too, so fabric-imex-mgmt is accepted and the host driver decides.
+func isMNCCNVCap(nvcapPath string) bool {
+	return nvcapPath == nvconf.NVCapMNCCManagement || nvcapPath == nvconf.NVCapFabricIMEXManagement
+}
+
 func rmAllocMNCCSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
 	var allocParams nvgpu.NV77CC_ALLOC_PARAMETERS
 	if _, err := allocParams.CopyIn(fi.t, addrFromP64(ioctlParams.PAllocParms)); err != nil {
@@ -1800,16 +1998,13 @@ func rmAllocMNCCSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAME
 	}
 
 	origCapDescriptor := allocParams.CapDescriptor
-	capsFileGeneric, _ := fi.t.FDTable().Get(int32(allocParams.CapDescriptor))
-	if capsFileGeneric == nil {
-		return 0, linuxerr.EINVAL
+	capsFile, release, err := nvcapFile(fi, allocParams.CapDescriptor, isMNCCNVCap)
+	if err != nil {
+		// The host driver fails the allocation with this status when the
+		// file descriptor is not of the nvcap that the class needs.
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
 	}
-	defer capsFileGeneric.DecRef(fi.ctx)
-	capsFile, ok := capsFileGeneric.Impl().(*openOnlyFD)
-	if !ok {
-		fi.ctx.Warningf("nvproxy: rmAllocMNCCSession got capDescriptor file of incompatible type %T", capsFileGeneric.Impl())
-		return 0, linuxerr.EINVAL
-	}
+	defer release()
 	allocParams.CapDescriptor = uint64(capsFile.hostFD)
 
 	n, err := rmAllocInvoke(fi, ioctlParams, &allocParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV77CC_ALLOC_PARAMETERS) {
@@ -1995,6 +2190,68 @@ func rmMapMemory(fi *frontendIoctlState) (uintptr, error) {
 		return n, err
 	}
 
+	return n, nil
+}
+
+// checkClients returns true if the container of the task that issued the
+// ioctl can use each of the clients with the given handles. The request to
+// the host driver then runs with these clients locked, as nvproxy.lockClients
+// specifies.
+func (fi *frontendIoctlState) checkClients(clients ...nvgpu.Handle) bool {
+	unlock, ok := fi.fd.dev.nvp.lockClients(fi.ctx, clients...)
+	if !ok {
+		return false
+	}
+	unlock()
+	fi.otherClients = append(fi.otherClients, clients...)
+	return true
+}
+
+// checkUncheckedClient is checkClients for the client of a request with the
+// parameters ioctlParams, if they implement nvgpu.HasClient. These are the
+// requests that the host driver does not check the client of.
+func (fi *frontendIoctlState) checkUncheckedClient(ioctlParams any) bool {
+	hasClient, ok := ioctlParams.(nvgpu.HasClient)
+	return !ok || fi.checkClients(hasClient.GetClient())
+}
+
+// checkOtherClients is checkClients for the clients that the given handles
+// name. A null handle names no client. The host driver checks the handle of
+// the client of the request, which is clientH.
+func (fi *frontendIoctlState) checkOtherClients(clientH nvgpu.Handle, others ...nvgpu.Handle) bool {
+	var clients []nvgpu.Handle
+	for _, otherH := range others {
+		if otherH.Val != nvgpu.NV01_NULL_OBJECT && otherH != clientH {
+			clients = append(clients, otherH)
+		}
+	}
+	return len(clients) == 0 || fi.checkClients(clients...)
+}
+
+// rmControlHasOtherClients handles a control command whose parameters can
+// name clients other than the client of the request.
+func rmControlHasOtherClients[Params any, PtrParams interface {
+	marshalPtr[Params]
+	nvgpu.HasOtherClients
+}](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS) (uintptr, error) {
+	var ctrlParamsValue Params
+	ctrlParams := PtrParams(&ctrlParamsValue)
+	if ctrlParams.SizeBytes() != int(ioctlParams.ParamsSize) {
+		return 0, linuxerr.EINVAL
+	}
+	if _, err := ctrlParams.CopyIn(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
+		return 0, err
+	}
+	if !fi.checkOtherClients(ioctlParams.HClient, ctrlParams.OtherClients()...) {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
+	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParamsValue)
+	if err != nil {
+		return n, err
+	}
+	if _, err := ctrlParams.CopyOut(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
+		return n, err
+	}
 	return n, nil
 }
 

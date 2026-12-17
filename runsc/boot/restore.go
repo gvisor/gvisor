@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/proc"
@@ -284,18 +285,22 @@ type restorer struct {
 
 // restoreSubcontainer restores a subcontainer.
 // It returns whether this started the kernel.
-func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
+func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, nvidiaHostSettings *nvconf.HostSettings, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
 	containerName := r.registerContainer(l, spec, cid)
+	if nvidiaHostSettings == nil {
+		nvidiaHostSettings = l.root.nvidiaHostSettings
+	}
 	info := &containerInfo{
-		cid:               cid,
-		containerName:     containerName,
-		conf:              conf,
-		spec:              spec,
-		stdioFDs:          stdioFDs,
-		goferFDs:          goferFDs,
-		devGoferFD:        devGoferFD,
-		goferFilestoreFDs: goferFilestoreFDs,
-		goferMountConfs:   goferMountConfs,
+		cid:                cid,
+		containerName:      containerName,
+		conf:               conf,
+		spec:               spec,
+		stdioFDs:           stdioFDs,
+		goferFDs:           goferFDs,
+		devGoferFD:         devGoferFD,
+		goferFilestoreFDs:  goferFilestoreFDs,
+		goferMountConfs:    goferMountConfs,
+		nvidiaHostSettings: nvidiaHostSettings,
 	}
 	return r.restoreContainerInfo(l, info)
 }
@@ -659,6 +664,11 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	}
 
+	// The kernel still has the names of the container IDs of the checkpoint.
+	newCIDs := l.containerIDs
+	nvproxy.RestoreClientContainerIDs(l.k.VFS(), func(oldCID string) string {
+		return newCIDs[l.k.ContainerName(oldCID)]
+	})
 	l.k.RestoreContainerMapping(l.containerIDs)
 	for cid, spec := range specsByCID {
 		if spec != nil && spec.Process != nil {
