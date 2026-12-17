@@ -104,6 +104,7 @@ go_library(
         "//pkg/hostarch",
         "//pkg/marshal",
         "//pkg/marshal/primitive",
+        "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -112,7 +113,11 @@ go_test(
     name = "linux_test",
     size = "small",
     srcs = [
+        "mm_arm64_test.go",
         "netfilter_test.go",
     ],
     embed = [":linux"],
+    deps = [
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )

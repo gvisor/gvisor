@@ -262,6 +262,17 @@ type contextInterface interface {
 // Compile-time assertion that Context64 implements contextInterface.
 var _ = (contextInterface)((*Context64)(nil))
 
+// GuestTaskSize returns the guest address limit before platform reservations.
+// On arm64 with 64 KiB pages and 42-bit virtual addresses, the original
+// probe selected the 39-bit layout. Keep that ABI even though subprocess
+// cleanup must cover the full native address space.
+func GuestTaskSize(nativeTaskSize, pageSize uintptr) uintptr {
+	if pageSize == 64<<10 && nativeTaskSize == 1<<42 {
+		return 1 << 39
+	}
+	return nativeTaskSize
+}
+
 // MmapDirection is a search direction for mmaps.
 type MmapDirection int
 
@@ -286,12 +297,12 @@ type MmapLayout struct {
 	// MaxAddr is the highest mappable address.
 	MaxAddr hostarch.Addr
 
-	// BottomUpBase is the lowest address that may be returned for a
-	// MmapBottomUp mmap.
+	// BottomUpBase is the lower limit for bottom-up searches, including a
+	// retry after a failed top-down search.
 	BottomUpBase hostarch.Addr
 
-	// TopDownBase is the highest address that may be returned for a
-	// MmapTopDown mmap.
+	// TopDownBase is the upper limit for the initial top-down search
+	// within the default mapping window.
 	TopDownBase hostarch.Addr
 
 	// DefaultDirection is the direction for most non-fixed mmaps in this

@@ -182,7 +182,10 @@ go_library(
 go_test(
     name = "mm_test",
     size = "small",
-    srcs = ["mm_test.go"],
+    srcs = [
+        "mm_arm64_test.go",
+        "mm_test.go",
+    ],
     embed = [":mm"],
     deps = [
         "//pkg/context",
@@ -190,6 +193,7 @@ go_test(
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
         "//pkg/memutil",
+        "//pkg/rand",
         "//pkg/safemem",
         "//pkg/sentry/arch",
         "//pkg/sentry/contexttest",

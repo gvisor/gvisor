@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library", "proto_library")
+load("//tools:defs.bzl", "go_library", "go_test", "proto_library")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -48,4 +48,19 @@ proto_library(
     name = "registers",
     srcs = ["registers.proto"],
     visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "arch_test",
+    size = "small",
+    srcs = [
+        "arch_arm64_test.go",
+        "arch_test.go",
+    ],
+    embed = [":arch"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/hostarch",
+        "//pkg/sentry/limits",
+    ],
 )

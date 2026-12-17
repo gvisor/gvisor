@@ -45,6 +45,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateipc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -364,43 +365,49 @@ func (cm *containerManager) PortForward(opts *sentryapi.PortForwardOpts, _ *stru
 	return nil
 }
 
-// Restore loads a container from a statefile.
-// The container's current kernel is destroyed, a restore environment is
-// created, and the kernel is recreated with the restore state file. The
-// container then sends the signal to start.
-func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.RestoreReply) (retErr error) {
-	timer := starttime.Timer("Restore")
-	timer.Reached("cm.Restore RPC")
-	log.Debugf("containerManager.Restore")
+type restoreReaders struct {
+	stateFile     statefile.Reader
+	metadata      map[string]string
+	pagesMetadata io.ReadCloser
+	pagesFile     stateio.AsyncReader
+	background    bool
+}
 
-	if o.HaveFDParkingSocket {
-		if socket, err := popRestoreFile(o); err == nil {
-			cm.l.parkedFDs.setSocket(socket)
-		}
+func (r *restoreReaders) Close() error {
+	var err error
+	if r.stateFile != nil {
+		err = r.stateFile.Close()
 	}
-	cm.l.mu.Lock()
-	cu := cleanup.Make(cm.l.mu.Unlock)
-	defer cu.Clean()
+	if r.pagesMetadata != nil {
+		err = errors.Join(err, r.pagesMetadata.Close())
+	}
+	if r.pagesFile != nil {
+		err = errors.Join(err, r.pagesFile.Close())
+	}
+	return err
+}
 
+func (cm *containerManager) CheckRestore(o *sentryapi.RestoreOpts, _ *struct{}) error {
+	cm.l.mu.Lock()
+	defer cm.l.mu.Unlock()
 	if cm.l.state != created {
 		return fmt.Errorf("cannot restore a container in state=%s", cm.l.state)
 	}
-	defer func() {
-		if retErr != nil {
-			cu.Clean() // Release `cm.l.mu` as onRestoreFailed will acquire it.
-			cm.onRestoreFailed(fmt.Errorf("Restore failed: %w", retErr))
-		}
-	}()
-	cm.l.lifecycleCPUs.holdForRestore()
-
-	// If filesystem restore files were donated to the loader during sandbox
-	// creation, we must perform a split filesystem restore. Restoring a split
-	// checkpoint without split-fsrestore enabled is not supported.
+	if o.Pending != nil {
+		return errors.New("restore already prepared on this connection")
+	}
 	if (cm.l.fsRestore != nil) != o.SplitFSRestore {
 		if o.SplitFSRestore {
 			return fmt.Errorf("split filesystem restore requested, but sandbox was created without filesystem restore files")
 		}
 		return fmt.Errorf("filesystem restore files were donated during sandbox creation, but split filesystem restore was not requested")
+	}
+	wantFiles := 1
+	if !o.UseCheckpointGofer && o.HavePagesFile {
+		wantFiles = 3
+	}
+	if len(o.Files) != wantFiles {
+		return fmt.Errorf("got %d checkpoint files, want %d", len(o.Files), wantFiles)
 	}
 
 	readerCPUs := cm.l.lifecycleCPUs.num
@@ -413,56 +420,87 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	if err != nil {
 		return err
 	}
+	readers := &restoreReaders{pagesMetadata: pagesMetadata, pagesFile: pagesFile, background: o.Background}
+	readers.stateFile, readers.metadata, err = state.NewStatefileReader(stateFile, nil, cm.l.k.Platform.MaxUserAddress())
+	if err != nil {
+		readers.Close()
+		return fmt.Errorf("creating statefile reader: %w", err)
+	}
+	o.Pending = readers
+	return nil
+}
+
+// Restore loads a container from a statefile.
+// The container's current kernel is destroyed, a restore environment is
+// created, and the kernel is recreated with the restore state file. The
+// container then sends the signal to start.
+func (cm *containerManager) Restore(o *sentryapi.RestoreRequest, reply *sentryapi.RestoreReply) (retErr error) {
+	timer := starttime.Timer("Restore")
+	timer.Reached("cm.Restore RPC")
+	log.Debugf("containerManager.Restore")
+
+	if o.HaveFDParkingSocket && len(o.Files) > 0 {
+		cm.l.parkedFDs.setSocket(o.Files[0])
+		o.Files = o.Files[1:]
+	}
+	readers, ok := o.Pending.(*restoreReaders)
+	if !ok {
+		return errors.New("restore not prepared on this connection")
+	}
+	o.Pending = nil
+	defer readers.Close()
+	if len(o.Files) > 1 {
+		return fmt.Errorf("got %d platform device files, want at most one", len(o.Files))
+	}
+	cm.l.mu.Lock()
+	cu := cleanup.Make(cm.l.mu.Unlock)
+	defer cu.Clean()
+	if cm.l.state != created {
+		return fmt.Errorf("cannot restore a container in state=%s", cm.l.state)
+	}
+
 	defer func() {
-		if stateFile != nil {
-			stateFile.Close()
-		}
-		if pagesMetadata != nil {
-			pagesMetadata.Close()
-		}
-		if pagesFile != nil {
-			pagesFile.Close()
+		if retErr != nil {
+			cu.Clean()
+			cm.onRestoreFailed(fmt.Errorf("Restore failed: %w", retErr))
 		}
 	}()
-	timer.Reached("got restore readers")
-
+	state.ImportRestoreMetadata(readers.metadata)
+	cm.l.lifecycleCPUs.holdForRestore()
 	cm.restorer = &restorer{
 		cm:         cm,
-		background: o.Background,
+		background: readers.background,
 		timer:      timer,
+		stateFile:  readers.stateFile,
+		metadata:   readers.metadata,
 	}
 
 	// Create the main MemoryFile.
+	var err error
 	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
 	if err != nil {
 		return fmt.Errorf("creating memory file: %v", err)
 	}
+	readers.stateFile = nil
 	timer.Reached("created MemoryFile")
 
-	if o.HavePagesFile {
+	if readers.pagesFile != nil {
 		// This immediately starts loading the main MemoryFile asynchronously.
 		// For background restore, throttle page loading until the kernel is
 		// restored, so that restore does not wait behind page reads.
-		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: o.Background}) // transfers ownership
-		pagesMetadata = nil
-		pagesFile = nil
+		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(readers.pagesMetadata, readers.pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: readers.background}) // transfers ownership
+		readers.pagesMetadata = nil
+		readers.pagesFile = nil
 		timer.Reached("created async MF loader")
 	}
-
-	cm.restorer.stateFile, cm.restorer.metadata, err = state.NewStatefileReader(stateFile /* transfers ownership on success */, nil)
-	if err != nil {
-		return fmt.Errorf("creating statefile reader: %w", err)
-	}
-	stateFile = nil
-	timer.Reached("created statefile reader")
 
 	cm.l.state = restoringUnstarted
 
 	// Release `cm.l.mu`.
 	cu.Clean()
 
-	if o.HaveDeviceFile {
-		cm.restorer.deviceFile, err = popRestoreFD(o)
+	if len(o.Files) == 1 {
+		cm.restorer.deviceFile, err = o.ReleaseFD(0)
 		if err != nil {
 			return err
 		}
@@ -577,30 +615,37 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 		nil
 }
 
-func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
+func newCheckpointGoferClient(o *sentryapi.RestoreOpts) (*stateipc.AsyncFileClient, error) {
 	clientFile, err := popRestoreFD(o)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to get checkpoint gofer client FD: %w", err)
+		return nil, fmt.Errorf("failed to get checkpoint gofer client FD: %w", err)
 	}
 	clientFD := clientFile.Release()
 	clientSock, err := unet.NewSocket(clientFD)
 	if err != nil {
 		unix.Close(clientFD)
-		return nil, nil, nil, fmt.Errorf("failed to create unet.Socket for checkpoint gofer client FD: %w", err)
+		return nil, fmt.Errorf("failed to create unet.Socket for checkpoint gofer client FD: %w", err)
 	}
-	afc, err := stateipc.NewAsyncFileClient(urpc.NewClient(clientSock) /* transfers ownership */)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to create stateipc client: %w", err)
-	}
-	defer afc.DecRef()
+	return stateipc.NewAsyncFileClient(urpc.NewClient(clientSock))
+}
 
+func openGoferStateFile(afc *stateipc.AsyncFileClient) (io.ReadCloser, error) {
 	stateFileAsync, err := afc.OpenRead(checkpointfiles.StateFileName)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to open state file: %w", err)
+		return nil, fmt.Errorf("failed to open state file: %w", err)
 	}
-	stateFile, err := stateio.NewBufReader(stateFileAsync /* transfers ownership */, 8<<20 /* size = 8 MiB */)
+	return stateio.NewBufReader(stateFileAsync, 8<<20)
+}
+
+func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
+	afc, err := newCheckpointGoferClient(o)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to buffer state file: %w", err)
+		return nil, nil, nil, err
+	}
+	defer afc.DecRef()
+	stateFile, err := openGoferStateFile(afc)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	pagesMetadataAsync, err := afc.OpenRead(checkpointfiles.PagesMetadataFileName)
@@ -609,7 +654,6 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 		// by URPC (which only preserves the error string), so log and continue
 		// under the assumption that it is.
 		log.Infof("Failed to open pages metadata file: %v", err)
-		o.HavePagesFile = false
 		return stateFile, nil, nil, nil
 	}
 	pagesMetadata, err := stateio.NewBufReader(pagesMetadataAsync /* transfers ownership */, 8<<20 /* size = 8 MiB */)
@@ -623,7 +667,6 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 		stateFile.Close()
 		return nil, nil, nil, fmt.Errorf("failed to open pages file: %w", err)
 	}
-	o.HavePagesFile = true
 	return stateFile, pagesMetadata, pagesFile, nil
 }
 

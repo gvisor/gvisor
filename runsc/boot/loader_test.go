@@ -51,6 +51,7 @@ import (
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
 	"gvisor.dev/gvisor/pkg/unet"
@@ -312,6 +313,43 @@ func TestStartSignal(t *testing.T) {
 	}
 }
 
+func TestRestoreRejectsIncompatiblePageSize(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	path := filepath.Join(t.TempDir(), "checkpoint.img")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata := statefile.CompressionLevelNone.ToMetadata()
+	metadata["guest_page_size"] = "8192"
+	w, err := statefile.NewWriter(f, nil, metadata)
+	if err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err = os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	opts := &sentryapi.RestoreOpts{FilePayload: urpc.FilePayload{Files: []*os.File{f}}}
+	err = l.ctrl.manager.CheckRestore(opts, nil)
+	if err == nil || !strings.Contains(err.Error(), "page size") {
+		t.Fatalf("CheckRestore = %v, want page size error", err)
+	}
+	if got := l.containerRuntimeState("foo"); got != sentryapi.RuntimeStateCreating {
+		t.Fatalf("container state = %v, want creating", got)
+	}
+}
+
 // TestStartRootParksCPUDMALatencyFD checks that the Loader sends its
 // `/dev/cpu_dma_latency` FD on the FD parking socket.
 func TestStartRootParksCPUDMALatencyFD(t *testing.T) {
@@ -378,7 +416,7 @@ func TestRestoreFailBeforeStart(t *testing.T) {
 	}
 	defer l.Destroy()
 	defer cleanup()
-	if err := l.ctrl.manager.Restore(&sentryapi.RestoreOpts{}, nil); err == nil {
+	if err := l.ctrl.manager.Restore(&sentryapi.RestoreRequest{}, nil); err == nil {
 		t.Fatalf("restoring without files succeeded")
 	}
 	if err := l.waitRestore(); err == nil {
@@ -3525,9 +3563,9 @@ func TestRejectedCallClosesFDParkingSocket(t *testing.T) {
 			return l.ctrl.manager.StartRoot(&args, nil)
 		},
 		"Restore": func(socket *os.File) error {
-			opts := sentryapi.RestoreOpts{HaveFDParkingSocket: true}
-			opts.Files = []*os.File{socket}
-			return l.ctrl.manager.Restore(&opts, nil)
+			request := sentryapi.RestoreRequest{HaveFDParkingSocket: true}
+			request.Files = []*os.File{socket}
+			return l.ctrl.manager.Restore(&request, nil)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -3638,17 +3676,13 @@ func TestRestoreTakesFDParkingSocket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cannot create socket pair: %v", err)
 	}
-	state, err := os.CreateTemp(t.TempDir(), "state")
-	if err != nil {
-		t.Fatalf("cannot create state file: %v", err)
+	request := sentryapi.RestoreRequest{HaveFDParkingSocket: true}
+	request.Files = []*os.File{os.NewFile(uintptr(fds[0]), "socket")}
+	if err := l.ctrl.manager.Restore(&request, nil); err == nil {
+		t.Fatalf("restoring without a checked checkpoint succeeded")
 	}
-	opts := sentryapi.RestoreOpts{HaveFDParkingSocket: true}
-	opts.Files = []*os.File{os.NewFile(uintptr(fds[0]), "socket"), state}
-	if err := l.ctrl.manager.Restore(&opts, nil); err == nil {
-		t.Fatalf("restoring from an empty state file succeeded")
-	}
-	if len(opts.Files) != 0 {
-		t.Errorf("Restore left %d files, expected it to take the socket and the state file", len(opts.Files))
+	if len(request.Files) != 0 {
+		t.Errorf("Restore left %d files, expected it to take the socket", len(request.Files))
 	}
 	r, w, err := os.Pipe()
 	if err != nil {

@@ -119,33 +119,41 @@ type PortForwardOpts struct {
 	Port uint16
 }
 
+const ContMgrCheckRestore = "containerManager.CheckRestore"
+
 // ContMgrRestore restores a container from a statefile.
 const ContMgrRestore = "containerManager.Restore"
 
 // RestoreOpts contains options related to restoring a container's file system.
 type RestoreOpts struct {
 	// FilePayload contains, in order:
-	// 1. optional FD parking socket (Sentry's end). See `//runsc/fdparking`.
-	// 2. checkpoint state file.
-	// 3. optional checkpoint pages metadata file.
-	// 4. optional checkpoint pages file.
-	// 5. optional platform device file.
+	// 1. checkpoint state file.
+	// 2. optional checkpoint pages metadata file.
+	// 3. optional checkpoint pages file.
 	urpc.FilePayload
-	HavePagesFile       bool
-	HaveDeviceFile      bool
-	HaveFDParkingSocket bool
-	Background          bool
+	urpc.Session
+	HavePagesFile bool
+	Background    bool
 
 	// If UseCheckpointGofer is true, the checkpoint files in FilePayload are
 	// instead one Unix domain socket connected to a URPC server implementing
 	// stateipc.AsyncFileServer and providing checkpoint files. In this case,
 	// RestoreOpts.HavePagesFile is unknown and must be determined by
-	// containerManager.Restore.
+	// containerManager.CheckRestore.
 	UseCheckpointGofer bool `json:"use_checkpoint_gofer"`
 
 	// SplitFSRestore indicates if we should restore the filesystem from a
 	// split filesystem checkpoint.
 	SplitFSRestore bool `json:"split_fsrestore"`
+}
+
+type RestoreRequest struct {
+	urpc.Session
+	// FilePayload contains, in order:
+	// 1. optional FD parking socket (Sentry's end). See `//runsc/fdparking`.
+	// 2. optional platform device file.
+	urpc.FilePayload
+	HaveFDParkingSocket bool
 }
 
 // RestoreReply is the reply of ContMgrRestore and ContMgrRestoreSubcontainer.
