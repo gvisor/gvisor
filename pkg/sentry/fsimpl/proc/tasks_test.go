@@ -174,6 +174,49 @@ func setupWithDataAndStack(t *testing.T, data *InternalData, netStack inet.Stack
 	return testutil.NewSystem(ctx, t, k.VFS(), mntns)
 }
 
+func TestUserMountMarkerPolicy(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	k := kernel.KernelFromContext(s.Ctx)
+	ft := &FilesystemType{GVisorMarkerFileByContainerID: map[string]bool{"a": true, "b": false}}
+	s.VFS.MustRegisterFilesystemType("configured-proc", ft, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	for _, tc := range []struct {
+		name string
+		id   string
+		fs   string
+		opts vfs.GetFilesystemOptions
+		want bool
+	}{
+		{name: "default", id: "a", fs: Name},
+		{name: "enabled", id: "a", fs: "configured-proc", want: true},
+		{name: "disabled", id: "b", fs: "configured-proc"},
+		{name: "unknown", id: "c", fs: "configured-proc"},
+		{name: "internal", id: "a", fs: "configured-proc", opts: vfs.GetFilesystemOptions{InternalMount: true}},
+		{name: "explicit-off", id: "a", fs: "configured-proc", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{}}},
+		{name: "explicit-on", id: "b", fs: "configured-proc", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{GVisorMarkerFile: true}}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+			task, err := testutil.CreateTask(s.Ctx, "mounter", tg, s.MntNs, s.Root, s.Root)
+			if err != nil {
+				t.Fatalf("CreateTask: %v", err)
+			}
+			task.RestoreContainerID(tc.id)
+			ctx := task.AsyncContext()
+			opts := &vfs.MountOptions{GetFilesystemOptions: tc.opts}
+			if _, err := s.VFS.MountAt(ctx, s.Creds, "", s.PathOpAtRoot("/proc"), tc.fs, opts); err != nil {
+				t.Fatalf("MountAt(/proc): %v", err)
+			}
+			_, err = s.VFS.StatAt(ctx, s.Creds, s.PathOpAtRoot("/proc/gvisor/kernel_is_gvisor"), &vfs.StatOptions{Mask: linux.STATX_ALL})
+			if tc.want && err != nil {
+				t.Errorf("stat marker: got %v, want nil", err)
+			} else if !tc.want && !linuxerr.Equals(linuxerr.ENOENT, err) {
+				t.Errorf("stat marker: got %v, want ENOENT", err)
+			}
+		})
+	}
+}
+
 func TestTasksEmpty(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()

@@ -51,7 +51,11 @@ func parseIDName(name string) (int32, bool) {
 // FilesystemType is the factory class for procfs.
 //
 // +stateify savable
-type FilesystemType struct{}
+type FilesystemType struct {
+	// GVisorMarkerFileByContainerID controls whether user mounts expose
+	// gvisor/kernel_is_gvisor. It is immutable after registration.
+	GVisorMarkerFileByContainerID map[string]bool
+}
 
 // Name implements vfs.FilesystemType.Name.
 func (FilesystemType) Name() string {
@@ -113,6 +117,9 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 	var internalData *InternalData
 	if opts.InternalData == nil {
 		internalData = &InternalData{}
+		if t := kernel.TaskFromContext(ctx); !opts.InternalMount && t != nil {
+			internalData.GVisorMarkerFile = ft.GVisorMarkerFileByContainerID[t.ContainerID()]
+		}
 	} else {
 		internalData = opts.InternalData.(*InternalData)
 	}
