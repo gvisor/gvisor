@@ -17,9 +17,8 @@
 
 package linux
 
-// Only 4K page size is supported on arm64. In this case, TASK_SIZE can
-// be one of three values, corresponding to 3-level, 4-level and
-// 5-level paging.
-//
-// The array has to be sorted in decreasing order.
-var feasibleTaskSizes = []uintptr{1 << 52, 1 << 48, 1 << 39}
+// Native TASK_SIZE is 1 << vabits_actual. The supported VA widths depend
+// on the kernel's page granule; 52-bit kernels may fall back at boot.
+// See Linux arch/arm64/Kconfig and arch/arm64/include/asm/processor.h.
+// Probe in decreasing order.
+var feasibleTaskSizes = []uintptr{1 << 52, 1 << 48, 1 << 47, 1 << 42, 1 << 39, 1 << 36}

@@ -17,10 +17,12 @@
 
 package autoplatform
 
+import "gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
+
 // autoPlatforms lists the platforms that --platform=auto may choose, most
 // preferred first.
 var autoPlatforms = []autoPlatform{
-	{name: "kvm", device: "/dev/kvm", skipInVM: true, skipForNvidiaGPU: true},
+	{name: "kvm", device: "/dev/kvm", skipInVM: true, skipForNvidiaGPU: true, checkHostPageSize: platformdesc.CheckKVMHostPageSize},
 	{name: "systrap"},
 	// skip slimvm as it's not tested enough yet to be auto selected.
 }

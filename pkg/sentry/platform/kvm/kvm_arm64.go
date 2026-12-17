@@ -98,8 +98,8 @@ func updateGlobalOnce(fd int) error {
 	// KVM only supports 48-bit page tables (ring0.VirtualAddressBits == 48).
 	arch.ConfigureAddressSpace(1 << 48)
 
-	// The linux.Task represents the possible largest task size, which the UserspaceSize shouldn't be larger than.
-	if linux.TaskSize < ring0.UserspaceSize {
+	// The entire guest userspace must fit in the native address space.
+	if linux.TaskSize() < ring0.UserspaceSize {
 		return fmt.Errorf("gVisor doesn't support 3-level page tables on KVM platform. Try to recompile the kernel with CONFIG_ARM64_VA_BITS_48")
 	}
 	return err
