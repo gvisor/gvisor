@@ -15,18 +15,20 @@
 // Package rdma provides a NETLINK_RDMA socket protocol.
 //
 // gVisor implements the subset of the kernel's nldev interface that
-// rdma-core uses: libibverbs device discovery (RDMA_NLDEV_CMD_GET dumps and
-// RDMA_NLDEV_CMD_GET_CHARDEV for "uverbs") and fork safety detection
-// (RDMA_NLDEV_CMD_SYS_GET). GET_CHARDEV for any other client, including
-// librdmacm's rdma_cm, fails with ENOENT exactly as Linux does when the
-// corresponding kernel client is not registered.
+// rdma-core uses for libibverbs device discovery and fork safety detection,
+// and port queries for iproute2's rdma link show. GET_CHARDEV for any other
+// client, including librdmacm's rdma_cm, fails with ENOENT as on Linux when
+// the corresponding kernel client is not registered.
 package rdma
 
 import (
 	"encoding/hex"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/ib"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -106,6 +108,8 @@ func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *n
 	switch hdr.RDMANetlinkOp() {
 	case linux.RDMA_NLDEV_CMD_GET:
 		return p.dumpDevices(data, msg, ms)
+	case linux.RDMA_NLDEV_CMD_PORT_GET:
+		return portGet(data, msg, ms)
 	case linux.RDMA_NLDEV_CMD_GET_CHARDEV:
 		return p.getChardev(data, msg, ms)
 	case linux.RDMA_NLDEV_CMD_SYS_GET:
@@ -148,10 +152,117 @@ func (p *Protocol) dumpDevices(data *rdma.Snapshot, msg *nlmsg.Message, ms *nlms
 	return nil
 }
 
+// portGet handles queries for one port or a dump of one device's ports.
+func portGet(data *rdma.Snapshot, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
+	hdr := msg.Header()
+	dump := hdr.Flags&linux.NLM_F_DUMP == linux.NLM_F_DUMP
+	attrs, ok := parseAttrs(msg)
+	if !ok {
+		return syserr.ErrInvalidArgument
+	}
+	devAttr := attrs[linux.RDMA_NLDEV_ATTR_DEV_INDEX]
+	devIndex, ok := devAttr.Uint32()
+	if !ok || uint64(devIndex) >= uint64(len(data.Devices)) {
+		if dump {
+			// The dump has already started. Report the error in NLMSG_DONE.
+			ms.Multi = true
+			ms.DumpStatus = -int32(syserr.ErrInvalidArgument.ToLinux())
+			return nil
+		}
+		return syserr.ErrInvalidArgument
+	}
+	dev := &data.Devices[devIndex]
+	if !dump {
+		portAttr := attrs[linux.RDMA_NLDEV_ATTR_PORT_INDEX]
+		port, ok := portAttr.Uint32()
+		if !ok {
+			return syserr.ErrInvalidArgument
+		}
+		if _, ok := dev.Ports[strconv.FormatUint(uint64(port), 10)]; !ok {
+			return syserr.ErrInvalidArgument
+		}
+		// The doit response uses GET, while dump replies use PORT_GET.
+		putPort(ms, linux.RDMANetlinkTypeFor(linux.RDMA_NLDEV_CMD_GET), devIndex, port, dev)
+		return nil
+	}
+
+	ms.Multi = true
+	ports := make([]uint32, 0, len(dev.Ports))
+	for name := range dev.Ports {
+		if port, err := strconv.ParseUint(name, 10, 32); err == nil {
+			ports = append(ports, uint32(port))
+		}
+	}
+	slices.Sort(ports)
+	for _, port := range ports {
+		putPort(ms, hdr.Type, devIndex, port, dev)
+	}
+	return nil
+}
+
+func putPort(ms *nlmsg.MessageSet, msgType uint16, devIndex, port uint32, dev *rdma.Device) {
+	m := ms.AddMessage(linux.NetlinkMessageHeader{Type: msgType})
+	m.PutAttr(linux.RDMA_NLDEV_ATTR_DEV_INDEX, primitive.AllocateUint32(devIndex))
+	m.PutAttrString(linux.RDMA_NLDEV_ATTR_DEV_NAME, dev.IBDev)
+	m.PutAttr(linux.RDMA_NLDEV_ATTR_PORT_INDEX, primitive.AllocateUint32(port))
+
+	// Use the existing read-only port mounts, since link state can change
+	// after the snapshot is collected. Neither path component comes from the
+	// request: the device and port have both been looked up in the snapshot.
+	if rdma.SafeName(dev.IBDev) {
+		portDir := path.Join("/sys/class/infiniband", dev.IBDev, "ports", strconv.FormatUint(uint64(port), 10))
+		for _, field := range [...]struct {
+			name string
+			attr uint16
+		}{
+			{"state", linux.RDMA_NLDEV_ATTR_PORT_STATE},
+			{"phys_state", linux.RDMA_NLDEV_ATTR_PORT_PHYS_STATE},
+		} {
+			if val, ok := readPortState(path.Join(portDir, field.name)); ok {
+				m.PutAttr(field.attr, primitive.AllocateUint8(val))
+			}
+		}
+	}
+}
+
+func readPortState(name string) (uint8, bool) {
+	var fd int
+	var err error
+	for {
+		fd, err = unix.Openat(-1, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return 0, false
+	}
+	defer unix.Close(fd)
+	var buf [64]byte
+	var n int
+	for {
+		n, err = unix.Read(fd, buf[:])
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		return 0, false
+	}
+	// The state files encode the ABI value followed by a description,
+	// e.g. "4: ACTIVE".
+	val, _, ok := strings.Cut(string(buf[:n]), ":")
+	if !ok {
+		return 0, false
+	}
+	state, err := strconv.ParseUint(strings.TrimSpace(val), 10, 8)
+	return uint8(state), err == nil
+}
+
 // getChardev handles RDMA_NLDEV_CMD_GET_CHARDEV requests, from
 // drivers/infiniband/core/nldev.c:nldev_get_chardev.
 func (p *Protocol) getChardev(data *rdma.Snapshot, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
-	attrs, ok := chardevAttrs(msg)
+	attrs, ok := parseAttrs(msg)
 	if !ok {
 		return syserr.ErrInvalidArgument
 	}
@@ -219,8 +330,7 @@ func (p *Protocol) sysGet(msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Erro
 	return nil
 }
 
-// chardevAttrs returns the parsed attributes of a GET_CHARDEV message.
-func chardevAttrs(msg *nlmsg.Message) (map[uint16]nlmsg.BytesView, bool) {
+func parseAttrs(msg *nlmsg.Message) (map[uint16]nlmsg.BytesView, bool) {
 	// nldev messages carry no fixed payload header: attributes immediately
 	// follow the netlink header, so the fixed portion extracted by GetData is
 	// empty.

@@ -56,8 +56,7 @@ const (
 )
 
 // NLDEV attributes, from uapi/rdma/rdma_netlink.h (enum rdma_nldev_attr).
-// Only the attributes used by rdma-core device discovery are defined; the
-// enum is dense in Linux, so values here are explicit.
+// Values are explicit because only a subset of the Linux ABI is defined.
 const (
 	RDMA_NLDEV_ATTR_UNSPEC           = 0
 	RDMA_NLDEV_ATTR_PAD              = 0
@@ -65,6 +64,8 @@ const (
 	RDMA_NLDEV_ATTR_DEV_NAME         = 2
 	RDMA_NLDEV_ATTR_PORT_INDEX       = 3
 	RDMA_NLDEV_ATTR_NODE_GUID        = 6
+	RDMA_NLDEV_ATTR_PORT_STATE       = 12
+	RDMA_NLDEV_ATTR_PORT_PHYS_STATE  = 13
 	RDMA_NLDEV_ATTR_DEV_NODE_TYPE    = 14
 	RDMA_NLDEV_SYS_ATTR_NETNS_MODE   = 66
 	RDMA_NLDEV_ATTR_CHARDEV_TYPE     = 69

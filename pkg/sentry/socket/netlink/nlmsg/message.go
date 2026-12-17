@@ -247,6 +247,10 @@ type MessageSet struct {
 	// If Multi is set, all added messages will have NLM_F_MULTI set.
 	Multi bool
 
+	// DumpStatus is the signed NLMSG_DONE payload for a multipart dump.
+	// It is zero on success or a negative errno on failure.
+	DumpStatus int32
+
 	// PortID is the destination port for all messages.
 	PortID int32
 

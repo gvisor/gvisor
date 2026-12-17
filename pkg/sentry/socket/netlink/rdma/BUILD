@@ -21,5 +21,6 @@ go_library(
         "//pkg/sentry/socket/netlink",
         "//pkg/sentry/socket/netlink/nlmsg",
         "//pkg/syserr",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

@@ -13,11 +13,17 @@
 // limitations under the License.
 
 #include <linux/netlink.h>
+#include <rdma/rdma_netlink.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstring>
+#include <optional>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -35,6 +41,143 @@ namespace {
 
 // NetlinkTest parameter is the protocol to test.
 using NetlinkTest = ::testing::TestWithParam<int>;
+
+struct RDMAPortReply {
+  std::optional<uint32_t> device;
+  std::optional<uint32_t> port;
+  bool has_state = false;
+  bool has_physical_state = false;
+};
+
+// RDMA NLDEV messages carry attributes directly after the netlink header.
+void QueryRDMA(int fd, uint16_t command, bool dump,
+               std::optional<uint32_t> device, std::optional<uint32_t> port,
+               int expected_error, std::vector<RDMAPortReply>* replies) {
+  struct Request {
+    nlmsghdr header;
+    struct {
+      nlattr header;
+      uint32_t value;
+    } attrs[2];
+  } request = {};
+  request.header.nlmsg_type = RDMA_NL_GET_TYPE(RDMA_NL_NLDEV, command);
+  request.header.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  if (dump) {
+    request.header.nlmsg_flags |= NLM_F_DUMP;
+  }
+  int n = 0;
+  if (device) {
+    request.attrs[n++] = {{sizeof(request.attrs[0]), RDMA_NLDEV_ATTR_DEV_INDEX},
+                          *device};
+  }
+  if (port) {
+    request.attrs[n++] = {
+        {sizeof(request.attrs[0]), RDMA_NLDEV_ATTR_PORT_INDEX}, *port};
+  }
+  request.header.nlmsg_len = NLMSG_HDRLEN + n * sizeof(request.attrs[0]);
+  sockaddr_nl kernel = {};
+  kernel.nl_family = AF_NETLINK;
+  ASSERT_THAT(sendto(fd, &request, request.header.nlmsg_len, 0,
+                     reinterpret_cast<sockaddr*>(&kernel), sizeof(kernel)),
+              SyscallSucceedsWithValue(request.header.nlmsg_len));
+  while (true) {
+    alignas(nlmsghdr) std::array<char, 8192> buf;
+    int remaining = recv(fd, buf.data(), buf.size(), 0);
+    ASSERT_THAT(remaining, SyscallSucceeds());
+    ASSERT_GT(remaining, 0);
+    for (auto* hdr = reinterpret_cast<nlmsghdr*>(buf.data());
+         NLMSG_OK(hdr, remaining); hdr = NLMSG_NEXT(hdr, remaining)) {
+      if (hdr->nlmsg_type == NLMSG_ERROR) {
+        EXPECT_FALSE(dump);
+        ASSERT_GE(hdr->nlmsg_len, NLMSG_LENGTH(sizeof(nlmsgerr)));
+        EXPECT_EQ(reinterpret_cast<nlmsgerr*>(NLMSG_DATA(hdr))->error,
+                  -expected_error);
+        return;
+      }
+      if (hdr->nlmsg_type == NLMSG_DONE) {
+        EXPECT_TRUE(dump);
+        ASSERT_EQ(hdr->nlmsg_len, NLMSG_LENGTH(sizeof(int)));
+        int status;
+        memcpy(&status, NLMSG_DATA(hdr), sizeof(status));
+        EXPECT_EQ(status, -expected_error);
+        return;
+      }
+      // A direct PORT_GET reply identifies itself as GET.
+      const uint16_t reply_command = dump ? command : RDMA_NLDEV_CMD_GET;
+      EXPECT_EQ(hdr->nlmsg_type,
+                RDMA_NL_GET_TYPE(RDMA_NL_NLDEV, reply_command));
+      RDMAPortReply reply;
+      size_t left = hdr->nlmsg_len - NLMSG_HDRLEN;
+      auto* p = static_cast<char*>(NLMSG_DATA(hdr));
+      while (left >= sizeof(nlattr)) {
+        nlattr attr;
+        memcpy(&attr, p, sizeof(attr));
+        ASSERT_GE(attr.nla_len, sizeof(nlattr));
+        ASSERT_LE(NLA_ALIGN(attr.nla_len), left);
+        if (attr.nla_type == RDMA_NLDEV_ATTR_DEV_INDEX ||
+            attr.nla_type == RDMA_NLDEV_ATTR_PORT_INDEX) {
+          ASSERT_EQ(attr.nla_len, NLA_HDRLEN + sizeof(uint32_t));
+          uint32_t value;
+          memcpy(&value, p + NLA_HDRLEN, sizeof(value));
+          (attr.nla_type == RDMA_NLDEV_ATTR_DEV_INDEX ? reply.device
+                                                      : reply.port) = value;
+        } else if (attr.nla_type == RDMA_NLDEV_ATTR_PORT_STATE ||
+                   attr.nla_type == RDMA_NLDEV_ATTR_PORT_PHYS_STATE) {
+          ASSERT_EQ(attr.nla_len, NLA_HDRLEN + sizeof(uint8_t));
+          if (attr.nla_type == RDMA_NLDEV_ATTR_PORT_STATE) {
+            reply.has_state = true;
+          } else {
+            reply.has_physical_state = true;
+          }
+        }
+        p += NLA_ALIGN(attr.nla_len);
+        left -= NLA_ALIGN(attr.nla_len);
+      }
+      if (command == RDMA_NLDEV_CMD_PORT_GET) {
+        EXPECT_EQ(reply.device, device);
+        EXPECT_TRUE(reply.has_state);
+        EXPECT_TRUE(reply.has_physical_state);
+      }
+      replies->push_back(reply);
+    }
+  }
+}
+
+TEST(RDMANetlinkTest, PortGet) {
+  auto fd = Socket(AF_NETLINK, SOCK_RAW, NETLINK_RDMA);
+  SKIP_IF(!fd.ok() && fd.error().errno_value() == EPROTONOSUPPORT);
+  ASSERT_NO_ERRNO(fd);
+  struct timeval timeout = {.tv_sec = 3, .tv_usec = 0};
+  ASSERT_THAT(setsockopt(fd.ValueOrDie().get(), SOL_SOCKET, SO_RCVTIMEO,
+                         &timeout, sizeof(timeout)),
+              SyscallSucceeds());
+  std::vector<RDMAPortReply> devices;
+  const int sock = fd.ValueOrDie().get();
+  ASSERT_NO_FATAL_FAILURE(
+      QueryRDMA(sock, RDMA_NLDEV_CMD_GET, true, {}, {}, 0, &devices));
+  SKIP_IF(devices.empty());
+  ASSERT_TRUE(devices.front().device);
+  std::vector<RDMAPortReply> ports;
+  const auto device = devices.front().device;
+  ASSERT_NO_FATAL_FAILURE(
+      QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, true, device, {}, 0, &ports));
+  ASSERT_FALSE(ports.empty());
+  for (const auto& port : ports) {
+    ASSERT_TRUE(port.port);
+    std::vector<RDMAPortReply> result;
+    ASSERT_NO_FATAL_FAILURE(QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, false,
+                                      device, port.port, 0, &result));
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_EQ(result[0].port, port.port);
+  }
+  std::vector<RDMAPortReply> invalid;
+  ASSERT_NO_FATAL_FAILURE(QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, false,
+                                    device, {}, EINVAL, &invalid));
+  EXPECT_TRUE(invalid.empty());
+  ASSERT_NO_FATAL_FAILURE(
+      QueryRDMA(sock, RDMA_NLDEV_CMD_PORT_GET, true, {}, {}, EINVAL, &invalid));
+  EXPECT_TRUE(invalid.empty());
+}
 
 // Netlink sockets must be SOCK_DGRAM or SOCK_RAW.
 TEST_P(NetlinkTest, Types) {
