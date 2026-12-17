@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "expand_template", "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -28,3 +29,5 @@ go_library(
     stateify = False,
     visibility = ["//tools/checkescape/test2:__pkg__"],
 )
+
+starlark_sources()

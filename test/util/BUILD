@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "cc_library", "cc_test", "coreutil", "default_net_util", "gbenchmark", "gbenchmark_internal", "select_gtest", "select_system")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -484,3 +485,5 @@ cc_test(
         ":test_main",
     ],
 )
+
+starlark_sources()

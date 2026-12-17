@@ -1,4 +1,5 @@
 load("//test/benchmarks:defs.bzl", "benchmark_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -18,3 +19,5 @@ benchmark_test(
         "//test/moby/mobyutil",
     ],
 )
+
+starlark_sources()

@@ -2,6 +2,7 @@
 # in order to avoid automated tooling doing the wrong thing with the
 # operating-specific dependencies listed below.
 load("//tools:defs.bzl", "go_test", "platforms", "select_arch", "select_system", exempt_go_library = "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -45,3 +46,5 @@ go_test(
         "//pkg/sentry/platform/platformdesc",
     ],
 )
+
+starlark_sources()

@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 # Package linux contains the constants and types needed to interface with a
 # Linux kernel. It should be used instead of syscall or golang.org/x/sys/unix
@@ -114,3 +115,5 @@ go_test(
     ],
     embed = [":linux"],
 )
+
+starlark_sources()

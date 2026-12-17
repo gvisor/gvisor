@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "proto_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -11,3 +12,5 @@ proto_library(
     srcs = ["posix_server.proto"],
     has_services = 1,
 )
+
+starlark_sources()

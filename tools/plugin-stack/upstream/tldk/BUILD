@@ -95,7 +95,7 @@ mkdir -p $$INSTALLDIR/lib $$INSTALLDIR/include
 cp -L libtldk.a $$INSTALLDIR/lib/libpluginstack.a
 """,
     target_compatible_with = select({
-        "@//external/tools/plugin-stack:plugin_tldk": [
+        "@//tools/plugin-stack:plugin_tldk": [
             "@platforms//cpu:x86_64",
             "@platforms//os:linux",
         ],

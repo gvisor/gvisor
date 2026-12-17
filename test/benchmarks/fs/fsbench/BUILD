@@ -1,6 +1,7 @@
 # Package fsbench provides utility functions for filesystem-related benchmarks.
 
 load("//tools:defs.bzl", "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -22,3 +23,5 @@ go_library(
         "//test/metricsviz",
     ],
 )
+
+starlark_sources()

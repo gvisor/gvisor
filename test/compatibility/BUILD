@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load(":defs.bzl", "compatibility_test")
 
 package(
@@ -112,3 +113,5 @@ compatibility_test(
         "//test/compatibility",
     ],
 )
+
+starlark_sources()

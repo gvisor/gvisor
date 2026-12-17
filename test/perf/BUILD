@@ -1,5 +1,6 @@
 load("//test/runner:defs.bzl", "syscall_test")
 load("//tools:defs.bzl", "more_shards")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -167,3 +168,5 @@ syscall_test(
     perf = True,
     test = "//test/perf/linux:write_benchmark",
 )
+
+starlark_sources()

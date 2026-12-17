@@ -1,6 +1,7 @@
 load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("//tools:arch.bzl", "arch_genrule", "select_arch")
 load("//tools:defs.bzl", "cc_binary", "freestanding_executable", "go_library")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -151,3 +152,5 @@ go_library(
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
+
+starlark_sources()

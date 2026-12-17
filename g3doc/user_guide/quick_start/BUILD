@@ -1,3 +1,4 @@
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//website:defs.bzl", "doc")
 
 package(
@@ -32,3 +33,5 @@ doc(
     subcategory = "Quick Start",
     weight = "13",
 )
+
+starlark_sources()

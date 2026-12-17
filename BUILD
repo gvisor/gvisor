@@ -5,6 +5,7 @@ load("@rules_license//rules:license.bzl", "license")
 load("//tools:defs.bzl", "build_test", "gazelle", "go_export", "go_path")
 load("//tools:gazelle.bzl", "GAZELLE_PACKAGES")
 load("//tools:release.bzl", "RELEASE_RUNSC", "RELEASE_SIDECARS", "release_files")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//tools/nogo:defs.bzl", "nogo_config")
 load("//tools/yamltest:defs.bzl", "yaml_test")
 load("//website:defs.bzl", "doc")
@@ -377,3 +378,5 @@ exports_files(
     [".clang-format"],
     visibility = ["//tools:__pkg__"],
 )
+
+starlark_sources()

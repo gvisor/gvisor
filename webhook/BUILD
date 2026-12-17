@@ -1,5 +1,6 @@
 load("//images:defs.bzl", "docker_image")
 load("//tools:defs.bzl", "go_binary", "pkg_tar")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -43,3 +44,5 @@ go_binary(
     pure = "on",
     deps = ["//webhook/pkg/cli"],
 )
+
+starlark_sources()

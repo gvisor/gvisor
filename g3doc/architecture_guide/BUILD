@@ -1,3 +1,4 @@
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//website:defs.bzl", "doc")
 
 package(
@@ -82,3 +83,5 @@ doc(
     permalink = "/docs/architecture_guide/networking/",
     weight = "60",
 )
+
+starlark_sources()

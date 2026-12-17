@@ -1,5 +1,6 @@
 load("//images:img.bzl", "executable_image")
 load("//tools:defs.bzl", "go_binary")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -25,3 +26,5 @@ executable_image(
     executables = {"/usr/bin/profilehelper": ":profilehelper"},
     image_name = "benchmarks/profile-helper",
 )
+
+starlark_sources()

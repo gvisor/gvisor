@@ -1,5 +1,6 @@
 load("//test/runtimes:defs.bzl", "runtime_test")
 load("//tools:defs.bzl", "bzl_library", "more_shards", "most_shards")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -47,3 +48,5 @@ bzl_library(
     visibility = ["//visibility:private"],
     deps = ["//tools:defs_bzl"],
 )
+
+starlark_sources()

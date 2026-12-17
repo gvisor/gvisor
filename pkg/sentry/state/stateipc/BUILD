@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(
@@ -89,3 +90,5 @@ go_test(
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
+
+starlark_sources()

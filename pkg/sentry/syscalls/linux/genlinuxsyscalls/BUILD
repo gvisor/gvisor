@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "go_binary")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -10,3 +11,5 @@ go_binary(
     srcs = ["genlinuxsyscalls.go"],
     visibility = ["//pkg/sentry/syscalls/linux:__pkg__"],
 )
+
+starlark_sources()

@@ -2,6 +2,7 @@
 
 load("@llvm//platforms:common.bzl", "SUPPORTED_EXECS")
 load("@llvm//toolchain:selects.bzl", "platform_resource_dir")
+load("//tools:starlark_sources.bzl", "starlark_sources")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -25,3 +26,5 @@ alias(
         for os, cpu in SUPPORTED_EXECS
     }),
 )
+
+starlark_sources()
