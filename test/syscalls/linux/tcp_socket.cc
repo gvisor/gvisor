@@ -1367,6 +1367,35 @@ TEST_P(TcpSocketTest, PollAfterShutdown) {
               SyscallSucceedsWithValue(1));
 }
 
+// Regression test for gvisor.dev/issue/18711: once both directions are shut
+// down, poll(2) and epoll(7) must report POLLHUP and POLLRDHUP, as on Linux.
+TEST_P(TcpSocketTest, PollAfterShutdownRDWR) {
+  int raw_epfd;
+  ASSERT_THAT(raw_epfd = epoll_create1(0), SyscallSucceeds());
+  const FileDescriptor epfd(raw_epfd);
+  struct epoll_event ctl_event = {};
+  ctl_event.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
+  ASSERT_THAT(
+      epoll_ctl(epfd.get(), EPOLL_CTL_ADD, connected_.get(), &ctl_event),
+      SyscallSucceeds());
+
+  ASSERT_THAT(shutdown(connected_.get(), SHUT_RDWR), SyscallSucceeds());
+
+  struct pollfd poll_fd = {connected_.get(), POLLIN | POLLOUT | POLLRDHUP, 0};
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(poll_fd.revents, POLLIN | POLLOUT | POLLHUP | POLLRDHUP);
+
+  // POLLHUP is reported even when it is not requested.
+  poll_fd = {connected_.get(), POLLIN | POLLOUT, 0};
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(poll_fd.revents, POLLIN | POLLOUT | POLLHUP);
+
+  struct epoll_event event = {};
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &event, 1, 0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(event.events, EPOLLIN | EPOLLOUT | EPOLLHUP | EPOLLRDHUP);
+}
+
 TEST_P(SimpleTcpSocketTest, PollAroundAccept) {
   const FileDescriptor listener =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));

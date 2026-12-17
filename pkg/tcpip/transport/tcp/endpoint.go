@@ -1022,9 +1022,14 @@ func (e *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 		}
 	}
 
-	// Determine whether endpoint is half-closed with rcv shutdown
-	if e.connDirectionState() == connDirectionStateRcvClosed {
+	// Match Linux tcp_poll(): report RDHUP once the receive side is shut
+	// down, and HUP once both directions are shut down.
+	dirState := e.connDirectionState()
+	if dirState&connDirectionStateRcvClosed != 0 {
 		result |= waiter.EventRdHUp
+	}
+	if dirState == connDirectionStateAll {
+		result |= waiter.EventHUp
 	}
 
 	return result
@@ -2725,13 +2730,12 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 				e.resetConnectionLocked(&tcpip.ErrConnectionAborted{})
 				return nil
 			}
+			e.updateConnDirectionState(connDirectionStateRcvClosed)
 			// Wake up any readers that maybe waiting for the stream to become
-			// readable.
-			events := waiter.ReadableEvents
-			if e.shutdownFlags&tcpip.ShutdownWrite == 0 {
-				// If ShutdownWrite is not set, write end won't close and
-				// we end up with a half-closed connection
-				events |= waiter.EventRdHUp
+			// readable, and HUP waiters if the write side was already shut down.
+			events := waiter.ReadableEvents | waiter.EventRdHUp
+			if e.connDirectionState() == connDirectionStateAll {
+				events |= waiter.EventHUp
 			}
 			e.waiterQueue.Notify(events)
 		}
@@ -2771,8 +2775,12 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 			e.snd.Closed = true
 
 			// Wake up any writers that maybe waiting for the stream to become
-			// writable.
-			e.waiterQueue.Notify(waiter.WritableEvents)
+			// writable, and HUP waiters if both directions are now shut down.
+			events := waiter.WritableEvents
+			if e.connDirectionState() == connDirectionStateAll {
+				events |= waiter.EventHUp
+			}
+			e.waiterQueue.Notify(events)
 		}
 
 		return nil
