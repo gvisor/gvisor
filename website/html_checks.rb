@@ -1,8 +1,14 @@
-#!/usr/local/bin/ruby
 #
 # HTMLProofer checks for the gVisor website.
 #
-require 'html-proofer'
+
+# These are the parts of HTMLProofer that check_html uses. Loading all of it
+# also loads html-proofer/url_validator, which checks external links and needs
+# libcurl, a library that Bazel does not provide.
+%w[
+  utils cache check configuration element issue log runner
+  check/favicon check/html check/images check/links check/scripts
+].each { |name| require "html-proofer/#{name}" }
 
 # NoOpenerCheck checks to make sure links with target=_blank include the
 # rel=noopener attribute.
@@ -21,16 +27,13 @@ class NoOpenerCheck < ::HTMLProofer::Check
   end
 end
 
-def main()
+def check_html(directory)
   options = {
+    :type => :directory,
     :check_html => true,
     :check_favicon => true,
     :disable_external => true,
   }
 
-  HTMLProofer.check_directories(ARGV, options).run
-end
-
-if __FILE__ == $0
-  main
+  HTMLProofer::Runner.new([directory], options).run
 end
