@@ -55,17 +55,16 @@ def _kcfi_transition_impl(settings, _attr):
     copts = settings["//command_line_option:copt"]
     cxxopts = settings["//command_line_option:cxxopt"]
 
-    # Do not change a configuration that already has KCFI, so that a nested
-    # transition gives the same configuration.
     if _KCFI_COPT not in copts:
-        # The last --extra_toolchains entry has the highest priority.
-        toolchains = toolchains + [_KCFI_TOOLCHAIN]
         copts = copts + [_KCFI_COPT]
-        cxxopts = [opt for opt in cxxopts if opt not in _GCC_ONLY_CXXOPTS]
+
+    # The last --extra_toolchains entry has the highest priority. Move LLVM
+    # to the end so that a nested transition produces the same configuration.
+    toolchains = [toolchain for toolchain in toolchains if toolchain != _KCFI_TOOLCHAIN]
     return {
         "//command_line_option:copt": copts,
-        "//command_line_option:cxxopt": cxxopts,
-        "//command_line_option:extra_toolchains": toolchains,
+        "//command_line_option:cxxopt": [opt for opt in cxxopts if opt not in _GCC_ONLY_CXXOPTS],
+        "//command_line_option:extra_toolchains": toolchains + [_KCFI_TOOLCHAIN],
     }
 
 _KCFI_SETTINGS = [
