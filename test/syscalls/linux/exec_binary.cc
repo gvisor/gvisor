@@ -649,6 +649,200 @@ TEST(ElfTest, UnalignedOffset) {
   }
 }
 
+TEST(ElfTest, PureBssAtSubpageAddress) {
+  if (!IsRunningOnGvisor()) {
+    auto version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    SKIP_IF(version.major < 6 || (version.major == 6 && version.minor < 7));
+  }
+  constexpr uint64_t base = 0x500000;
+  const size_t offset = kPageSize == 4096 ? 256 : 4096;
+  const struct {
+    size_t size;
+    bool shared_page;
+  } cases[] = {
+      {offset, false}, {kPageSize, false}, {offset, true}, {kPageSize, true}};
+  for (const auto& [size, shared_page] : cases) {
+    SCOPED_TRACE(absl::StrCat("size=", size, ", shared_page=", shared_page));
+    ElfBinary<64> elf = StandardElf();
+    const size_t data_index = elf.phdrs.size();
+    elf.phdrs.resize(data_index + (shared_page ? 2 : 1));
+    elf.UpdateOffsets();
+    if (shared_page) {
+      auto& data = elf.phdrs[data_index];
+      data.p_type = PT_LOAD;
+      data.p_flags = PF_R | PF_W;
+      data.p_offset = 0;
+      data.p_vaddr = base;
+      data.p_filesz = offset;
+      data.p_memsz = offset;
+      elf.data.resize(offset);
+    }
+    auto& bss = elf.phdrs.back();
+    bss.p_type = PT_LOAD;
+    bss.p_flags = PF_R | PF_W;
+    bss.p_offset = 0;
+    bss.p_vaddr = base + offset;
+    bss.p_memsz = size;
+    bss.p_align = offset;
+
+    TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
+    pid_t child;
+    int execve_errno;
+    auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
+        ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
+    ASSERT_EQ(execve_errno, 0);
+    ASSERT_NO_ERRNO(WaitStopped(child));
+    EXPECT_THAT(ptrace(PTRACE_PEEKDATA, child, base, 0),
+                SyscallSucceedsWithValue(0));
+    const uint64_t end = base + (size == offset ? 1 : 2) * kPageSize;
+    EXPECT_THAT(child, ContainsMappings(std::vector<ProcMapsEntry>({
+                           {base, end, true, true, false, true, 0, 0, 0, 0, ""},
+                       })));
+  }
+}
+
+ElfBinary<64> ElfWithLeadingEmptyLoad() {
+  ElfBinary<64> elf = StandardElf();
+  Elf64_Phdr empty = {};
+  empty.p_type = PT_LOAD;
+  empty.p_vaddr = elf.header.e_entry;
+  elf.phdrs.insert(elf.phdrs.begin(), empty);
+  elf.header.e_phnum = elf.phdrs.size();
+
+  // The file-backed segment starts at the program header table.
+  auto& text = elf.phdrs.back();
+  const size_t table_size = elf.phdrs.size() * sizeof(text);
+  text.p_offset = elf.header.e_phoff;
+  text.p_vaddr += text.p_offset;
+  text.p_filesz += table_size;
+  text.p_memsz = text.p_filesz;
+  elf.header.e_entry = text.p_vaddr + table_size;
+  return elf;
+}
+
+TEST(ElfTest, ProgramHeadersAfterEmptyLoad) {
+  const auto elf = ElfWithLeadingEmptyLoad();
+  TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
+  pid_t child;
+  int execve_errno;
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
+      ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
+  ASSERT_EQ(execve_errno, 0);
+  ASSERT_NO_ERRNO(WaitStopped(child));
+
+  auto auxv = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(absl::StrCat("/proc/", child, "/auxv"), O_RDONLY));
+  Elf64_auxv_t entry;
+  do {
+    ASSERT_THAT(ReadFd(auxv.get(), &entry, sizeof(entry)),
+                SyscallSucceedsWithValue(sizeof(entry)));
+    ASSERT_NE(entry.a_type, AT_NULL);
+  } while (entry.a_type != AT_PHDR);
+  EXPECT_EQ(entry.a_un.a_val, elf.phdrs.back().p_vaddr);
+}
+
+TEST(ElfTest, EmptyLoadOutsideAddressSpace) {
+  auto elf = ElfWithLeadingEmptyLoad();
+  elf.phdrs.front().p_vaddr = 1ULL << 60;
+  TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
+  pid_t child;
+  int execve_errno;
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
+      ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
+  if (IsRunningOnGvisor()) {
+    EXPECT_EQ(execve_errno, EINVAL);
+    return;
+  }
+  // As in UnalignedOffset, Linux has already committed the new mm.
+  ASSERT_EQ(execve_errno, 0);
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  ASSERT_TRUE(WIFSIGNALED(status)) << status;
+  EXPECT_EQ(WTERMSIG(status), SIGSEGV);
+}
+
+TEST(ElfTest, ZeroMemoryLoadSegment) {
+  const size_t empty_offset = IsRunningOnGvisor() ? 4096 : kPageSize;
+  const struct {
+    size_t offset;
+    size_t file_size;
+  } cases[] = {{0, 0}, {empty_offset, 0}, {4096, 1}};
+  for (const auto& tc : cases) {
+    if (tc.file_size != 0 && !IsRunningOnGvisor()) {
+      continue;
+    }
+    SCOPED_TRACE(absl::StrCat("offset=", tc.offset, ", size=", tc.file_size));
+    ElfBinary<64> elf = StandardElf();
+    auto tail = elf.phdrs.back();
+    tail.p_flags = PF_R;
+    tail.p_offset = tc.offset;
+    tail.p_vaddr += tail.p_offset;
+    tail.p_filesz = tc.file_size;
+    tail.p_memsz = 0;
+    elf.phdrs.push_back(tail);
+    elf.header.e_phnum = elf.phdrs.size();
+    const size_t headers = sizeof(elf.header) + elf.phdrs.size() * sizeof(tail);
+    elf.header.e_entry += headers;
+    elf.phdrs[1].p_filesz += headers;
+    elf.phdrs[1].p_memsz += headers;
+    elf.data.resize(std::max(elf.data.size(), tc.offset + tc.file_size));
+
+    TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
+    pid_t child;
+    int execve_errno;
+    auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
+        ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
+    if (tc.file_size == 0) {
+      ASSERT_EQ(execve_errno, 0);
+      ASSERT_NO_ERRNO(WaitStopped(child));
+    } else {
+      EXPECT_EQ(execve_errno, ENOEXEC);
+    }
+  }
+}
+
+TEST(ElfTest, LoadSegmentPagePermissions) {
+  // Put text immediately after the segment containing the ELF headers.
+  const struct {
+    uint32_t first_flags;
+    size_t text_offset;
+  } cases[] = {
+      {PF_R | PF_W, 1024}, {PF_R, 4096},  {0, 4096},
+      {PF_R | PF_X, 4096}, {PF_R, 16384},
+  };
+  for (const auto& tc : cases) {
+    SCOPED_TRACE(absl::StrCat("flags=", tc.first_flags,
+                              ", text offset=", tc.text_offset));
+    ElfBinary<64> elf = StandardElf();
+    auto text = elf.phdrs.back();
+    elf.phdrs.back().p_flags = tc.first_flags;
+    elf.phdrs.back().p_filesz = tc.text_offset;
+    elf.phdrs.back().p_memsz = tc.text_offset;
+    text.p_offset = tc.text_offset;
+    text.p_vaddr += tc.text_offset;
+    elf.phdrs.push_back(text);
+    elf.header.e_entry = text.p_vaddr;
+    elf.header.e_phnum = elf.phdrs.size();
+    const size_t headers = sizeof(elf.header) + elf.phdrs.size() * sizeof(text);
+    elf.data.insert(elf.data.begin(), tc.text_offset - headers, 0);
+
+    TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
+    pid_t child;
+    int execve_errno;
+    auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
+        ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
+    ASSERT_EQ(execve_errno, 0);
+    ASSERT_NO_ERRNO(WaitStopped(child));
+    if (tc.text_offset < kPageSize) {
+      EXPECT_THAT(child, ContainsMappings(std::vector<ProcMapsEntry>({
+                             {0x40000, 0x40000 + kPageSize, true, false, true,
+                              true, 0, 0, 0, 0, file.path().c_str()},
+                         })));
+    }
+  }
+}
+
 // Linux will allow PT_LOAD segments to overlap.
 TEST(ElfTest, DirectlyOverlappingSegments) {
   // NOTE(b/37289926): see PIEOutOfOrderSegments.
@@ -2098,11 +2292,7 @@ TEST(ExecveTest, BinaryAsDirectory) {
   EXPECT_EQ(execve_errno, ENOTDIR);
 }
 
-// The initial brk value is after the page at the end of the binary.
-TEST(ExecveTest, BrkAfterBinary) {
-  ElfBinary<64> elf = StandardElf();
-  elf.UpdateOffsets();
-
+void CheckInitialBrk(const ElfBinary<64>& elf, uint64_t minimum) {
   TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
 
   pid_t child;
@@ -2118,10 +2308,10 @@ TEST(ExecveTest, BrkAfterBinary) {
   struct iovec iov;
   iov.iov_base = &regs;
   iov.iov_len = sizeof(regs);
-  EXPECT_THAT(ptrace(PTRACE_GETREGSET, child, NT_PRSTATUS, &iov),
+  ASSERT_THAT(ptrace(PTRACE_GETREGSET, child, NT_PRSTATUS, &iov),
               SyscallSucceeds());
   // Read exactly the full register set.
-  EXPECT_EQ(iov.iov_len, sizeof(regs));
+  ASSERT_EQ(iov.iov_len, sizeof(regs));
 
   // RIP is just beyond the final syscall instruction. Rewind to execute a brk
   // syscall.
@@ -2148,18 +2338,34 @@ TEST(ExecveTest, BrkAfterBinary) {
 
   iov.iov_base = &regs;
   iov.iov_len = sizeof(regs);
-  EXPECT_THAT(ptrace(PTRACE_GETREGSET, child, NT_PRSTATUS, &iov),
+  ASSERT_THAT(ptrace(PTRACE_GETREGSET, child, NT_PRSTATUS, &iov),
               SyscallSucceeds());
   // Read exactly the full register set.
-  EXPECT_EQ(iov.iov_len, sizeof(regs));
+  ASSERT_EQ(iov.iov_len, sizeof(regs));
 
-  // brk is after the text page.
-  //
   // The kernel does brk randomization, so we can't be sure what the exact
   // address will be, but it is always beyond the final page in the binary.
   // i.e., it does not start immediately after memsz in the middle of a page.
   // Userspace may expect to use that space.
-  EXPECT_GE(RETURN_REG(regs), 0x40000 + kPageSize);
+  EXPECT_GE(RETURN_REG(regs), minimum);
+}
+
+TEST(ExecveTest, BrkAfterBinary) {
+  ElfBinary<64> elf = StandardElf();
+  elf.UpdateOffsets();
+  CheckInitialBrk(elf, 0x40000 + kPageSize);
+}
+
+TEST(ExecveTest, BrkAfterEmptyLoad) {
+  ElfBinary<64> elf = StandardElf();
+  elf.phdrs.emplace_back();
+  elf.UpdateOffsets();
+  auto& tail = elf.phdrs.back();
+  tail.p_type = PT_LOAD;
+  tail.p_flags = PF_R;
+  tail.p_offset = 0;
+  tail.p_vaddr = 0x40000000;
+  CheckInitialBrk(elf, tail.p_vaddr);
 }
 
 }  // namespace

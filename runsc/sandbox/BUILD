@@ -85,6 +85,8 @@ go_test(
         "//pkg/control/server",
         "//pkg/prometheus",
         "//pkg/sentry/control/controlapi",
+        "//pkg/sentry/state/checkpointfiles",
+        "//pkg/state/statefile",
         "//pkg/test/testutil",
         "//pkg/unet",
         "//pkg/urpc",

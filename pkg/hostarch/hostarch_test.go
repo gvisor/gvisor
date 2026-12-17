@@ -49,20 +49,24 @@ func TestCheckPageSize(t *testing.T) {
 		size16K = 16 << 10
 		size64K = 64 << 10
 	)
-	// arm64 supports 4K and 64K pages, and x86 only 4K pages.
-	supports64K := runtime.GOARCH == "arm64"
+	// arm64 supports 4K, 16K, and 64K pages, and x86 only 4K pages.
+	arm64 := runtime.GOARCH == "arm64"
 	for _, test := range []struct {
 		hostPageSize int
 		pageSize     int
 		wantErr      bool
 	}{
 		{hostPageSize: size4K, pageSize: size4K, wantErr: false},
-		{hostPageSize: size64K, pageSize: size64K, wantErr: !supports64K},
+		{hostPageSize: size16K, pageSize: size16K, wantErr: !arm64},
+		{hostPageSize: size64K, pageSize: size64K, wantErr: !arm64},
 		// The host page size differs from the page size in use.
+		{hostPageSize: size4K, pageSize: size16K, wantErr: true},
+		{hostPageSize: size16K, pageSize: size4K, wantErr: true},
 		{hostPageSize: size4K, pageSize: size64K, wantErr: true},
 		{hostPageSize: size64K, pageSize: size4K, wantErr: true},
+		{hostPageSize: size16K, pageSize: size64K, wantErr: true},
+		{hostPageSize: size64K, pageSize: size16K, wantErr: true},
 		// Unsupported page sizes.
-		{hostPageSize: size16K, pageSize: size16K, wantErr: true},
 		{hostPageSize: 0, pageSize: 0, wantErr: true},
 		{hostPageSize: size4K + 1, pageSize: size4K + 1, wantErr: true},
 	} {

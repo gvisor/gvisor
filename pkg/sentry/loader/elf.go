@@ -244,19 +244,20 @@ func mapSegment(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescriptio
 	}
 	addr -= hostarch.Addr(adjust)
 
-	fileSize := phdr.Filesz + adjust
-	if fileSize < phdr.Filesz {
-		ctx.Infof("Computed segment file size overflows: %#x + %#x", phdr.Filesz, adjust)
-		return linuxerr.ENOEXEC
-	}
-	ms, ok := hostarch.Addr(fileSize).RoundUp()
-	if !ok {
-		ctx.Infof("fileSize %#x too large", fileSize)
-		return linuxerr.ENOEXEC
-	}
-	mapSize := uint64(ms)
+	var mapSize uint64
+	if phdr.Filesz != 0 {
+		fileSize := phdr.Filesz + adjust
+		if fileSize < phdr.Filesz {
+			ctx.Infof("Computed segment file size overflows: %#x + %#x", phdr.Filesz, adjust)
+			return linuxerr.ENOEXEC
+		}
+		ms, ok := hostarch.Addr(fileSize).RoundUp()
+		if !ok {
+			ctx.Infof("fileSize %#x too large", fileSize)
+			return linuxerr.ENOEXEC
+		}
+		mapSize = uint64(ms)
 
-	if mapSize > 0 {
 		// This must result in a page-aligned offset. i.e., the original
 		// phdr.Off must have the same alignment as phdr.Vaddr. If that is not
 		// true, MMap will reject the mapping.
@@ -268,8 +269,7 @@ func mapSegment(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescriptio
 			Offset: fileOffset,
 			Addr:   addr,
 			Fixed:  true,
-			// Linux will happily allow conflicting segments to map over
-			// one another.
+			// Linux allows PT_LOAD segments to share a page.
 			Unmap:    true,
 			Private:  true,
 			Perms:    prot,
@@ -341,11 +341,10 @@ func mapSegment(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescriptio
 		}
 
 		if _, err := m.MMap(ctx, memmap.MMapOpts{
-			Length: uint64(anonSize),
-			Addr:   anonAddr,
-			// Fixed without Unmap will fail the mmap if something is
-			// already at addr.
+			Length:   uint64(anonSize),
+			Addr:     anonAddr,
 			Fixed:    true,
+			Unmap:    phdr.Filesz == 0,
 			Private:  true,
 			Perms:    prot,
 			MaxPerms: hostarch.AnyAccess,
@@ -405,27 +404,38 @@ type loadedELF struct {
 // Preconditions: f is an ELF file.
 func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescription, info elfInfo, sharedLoadOffset hostarch.Addr) (loadedELF, error) {
 	first := true
-	var start, end hostarch.Addr
+	var start, end, mappedEnd, phdrAddr hostarch.Addr
 	var interpreter string
 	for _, phdr := range info.phdrs {
 		switch phdr.Type {
 		case elf.PT_LOAD:
+			if phdr.Filesz > phdr.Memsz {
+				ctx.Infof("PT_LOAD file size %#x exceeds memory size %#x", phdr.Filesz, phdr.Memsz)
+				return loadedELF{}, linuxerr.ENOEXEC
+			}
 			vaddr := hostarch.Addr(phdr.Vaddr)
+			segmentEnd, ok := vaddr.AddLength(phdr.Memsz)
+			if !ok {
+				ctx.Infof("PT_LOAD header size overflows. %#x + %#x", vaddr, phdr.Memsz)
+				return loadedELF{}, linuxerr.ENOEXEC
+			}
+			end = max(end, segmentEnd)
+			if phdr.Memsz == 0 {
+				continue
+			}
 			if first {
 				first = false
 				start = vaddr
 			}
-			if vaddr < end {
+			if vaddr < mappedEnd {
 				// NOTE(b/37474556): Linux allows out-of-order
 				// segments, in violation of the spec.
-				ctx.Infof("PT_LOAD headers out-of-order. %#x < %#x", vaddr, end)
+				ctx.Infof("PT_LOAD headers out-of-order. %#x < %#x", vaddr, mappedEnd)
 				return loadedELF{}, linuxerr.ENOEXEC
 			}
-			var ok bool
-			end, ok = vaddr.AddLength(phdr.Memsz)
-			if !ok {
-				ctx.Infof("PT_LOAD header size overflows. %#x + %#x", vaddr, phdr.Memsz)
-				return loadedELF{}, linuxerr.ENOEXEC
+			mappedEnd = segmentEnd
+			if phdr.Off <= info.phdrOff && info.phdrOff-phdr.Off < phdr.Filesz {
+				phdrAddr = vaddr + hostarch.Addr(info.phdrOff-phdr.Off)
 			}
 
 		case elf.PT_INTERP:
@@ -535,8 +545,13 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 		switch phdr.Type {
 		case elf.PT_LOAD:
 			if phdr.Memsz == 0 {
-				// No need to load segments with size 0, but
-				// they exist in some binaries.
+				// Empty loads can set brk without going through MMap. The
+				// ELF address must be in range without stripping pointer tags.
+				addr := offset + hostarch.Addr(phdr.Vaddr)
+				if ar, ok := m.CheckIORange(addr, 1); !ok || ar.Start != addr {
+					ctx.Infof("Empty PT_LOAD address %#x outside guest address space", addr)
+					return loadedELF{}, linuxerr.EINVAL
+				}
 				continue
 			}
 
@@ -547,15 +562,6 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 		}
 	}
 
-	// This assumes that the first segment contains the ELF headers. This
-	// may not be true in a malformed ELF, but Linux makes the same
-	// assumption.
-	phdrAddr, ok := start.AddLength(info.phdrOff)
-	if !ok {
-		ctx.Warningf("ELF start address %#x + phdr offset %#x overflows", start, info.phdrOff)
-		phdrAddr = 0
-	}
-
 	return loadedELF{
 		os:          info.os,
 		arch:        info.arch,
@@ -563,7 +569,7 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 		start:       start,
 		end:         end,
 		interpreter: interpreter,
-		phdrAddr:    phdrAddr,
+		phdrAddr:    offset + phdrAddr,
 		phdrSize:    info.phdrSize,
 		phdrNum:     len(info.phdrs),
 	}, nil

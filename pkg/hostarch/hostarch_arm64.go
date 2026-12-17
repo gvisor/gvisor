@@ -24,7 +24,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// On arm64, the host page size (4K or 64K) is read at init, so PageShift,
+// On arm64, the host page size (4K, 16K, or 64K) is read at init, so PageShift,
 // PageSize, PageMask and the HugePage values are variables. Treat them as
 // constants; use MinPageSize or MaxPageSize for compile-time constants.
 const (
@@ -58,6 +58,7 @@ const (
 var (
 	// PageShift is the binary log of the system page size.
 	// 4K pages: 2^12 = 4096
+	// 16K pages: 2^14 = 16384
 	// 64K pages: 2^16 = 65536
 	PageShift = hostPageShift()
 
@@ -124,7 +125,7 @@ func hostPageShift() uint {
 // IsSupportedPageSize returns true if gVisor supports running on hosts with
 // the given page size.
 func IsSupportedPageSize(size int) bool {
-	return size == 1<<12 || size == 1<<16
+	return size == 1<<12 || size == 1<<14 || size == 1<<16
 }
 
 var (

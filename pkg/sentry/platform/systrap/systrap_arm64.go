@@ -18,7 +18,6 @@ import (
 	"errors"
 
 	"golang.org/x/sys/unix"
-	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
@@ -86,12 +85,10 @@ func (t *thread) disablePointerAuth() error {
 	return err
 }
 
-// configureSystrapAddressSpace overrides the default 48-bit address space
-// parameters when the host uses a different VA width. On 48-bit VA hosts,
-// ConfigureAddressSpace(1<<48) re-affirms the defaults.
+// configureSystrapAddressSpace selects the guest layout from the native task size.
 //
 // This function MUST be called during systrap initialization, before any
 // Context64 is created.
 func configureSystrapAddressSpace() {
-	arch.ConfigureAddressSpace(uintptr(linux.TaskSize))
+	arch.ConfigureAddressSpace(maximumUserAddress)
 }
