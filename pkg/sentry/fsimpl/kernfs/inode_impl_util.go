@@ -314,7 +314,7 @@ func (a *InodeAttrs) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *aut
 		return err
 	}
 
-	stat := opts.Stat
+	stat := &opts.Stat
 	if stat.Mask&linux.STATX_UID != 0 {
 		a.uid.Store(stat.UID)
 	}
@@ -351,6 +351,7 @@ func (a *InodeAttrs) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *aut
 	}
 
 	now := ktime.NowFromContext(ctx).Nanoseconds()
+	a.ctime.Store(now)
 	if stat.Mask&linux.STATX_ATIME != 0 {
 		if stat.Atime.Nsec == linux.UTIME_NOW {
 			stat.Atime = linux.NsecToStatxTimestamp(now)

@@ -1180,20 +1180,38 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	return nil
 }
 
+// setStatLocked takes a write reference on the mount used for this operation. The
+// same inode may be reachable through both writable and read-only mounts.
+//
+// +checklocksread:fs.mu
+func (fs *Filesystem) setStatLocked(ctx context.Context, d *Dentry, mnt *vfs.Mount, creds *auth.Credentials, opts *vfs.SetStatOptions) error {
+	// truncate checks the file type before taking a mount write reference.
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
+		if d.isDir() {
+			return linuxerr.EISDIR
+		}
+		if !d.isRegular() {
+			return linuxerr.EINVAL
+		}
+	}
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
+	if opts.Stat.Mask == 0 {
+		return nil
+	}
+	return d.inode.SetStat(ctx, fs.VFSFilesystem(), creds, *opts)
+}
+
 // SetStatAt implements vfs.FilesystemImpl.SetStatAt.
 func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
 	fs.mu.RLock()
 	defer fs.processDeferredDecRefs(ctx)
 	d, err := fs.walkExistingLocked(ctx, rp)
-	if err != nil {
-		fs.mu.RUnlock()
-		return err
+	if err == nil {
+		err = fs.setStatLocked(ctx, d, rp.Mount(), rp.Credentials(), &opts)
 	}
-	if opts.Stat.Mask == 0 {
-		fs.mu.RUnlock()
-		return nil
-	}
-	err = d.inode.SetStat(ctx, fs.VFSFilesystem(), rp.Credentials(), opts)
 	fs.mu.RUnlock()
 	if err != nil {
 		return err

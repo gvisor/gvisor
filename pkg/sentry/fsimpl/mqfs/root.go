@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // rootInode represents inode for filesystem's root directory (/dev/mqueue).
@@ -37,6 +38,10 @@ type rootInode struct {
 	kernfs.InodeWatches
 	kernfs.OrderedChildren
 	kernfs.InodeFSOwned
+
+	// attrsMu serializes attribute changes with permission checks, including
+	// the sticky bit check in mq_unlink.
+	attrsMu sync.Mutex `state:"nosave"`
 
 	locks vfs.FileLocks
 }
@@ -74,9 +79,18 @@ func (i *rootInode) Rename(ctx context.Context, oldname, newname string, child, 
 	return linuxerr.EPERM
 }
 
-// SetStat implements kernfs.Inode.SetStat not allowing inode attributes to be changed.
-func (*rootInode) SetStat(context.Context, *vfs.Filesystem, *auth.Credentials, vfs.SetStatOptions) error {
-	return linuxerr.EPERM
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+func (i *rootInode) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	i.attrsMu.Lock()
+	defer i.attrsMu.Unlock()
+	return i.InodeAttrs.CheckPermissions(ctx, creds, ats)
+}
+
+// SetStat implements kernfs.Inode.SetStat.
+func (i *rootInode) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *auth.Credentials, opts vfs.SetStatOptions) error {
+	i.attrsMu.Lock()
+	defer i.attrsMu.Unlock()
+	return i.InodeAttrs.SetStat(ctx, fs, creds, opts)
 }
 
 // StatFS implements kernfs.Inode.StatFS.

@@ -315,8 +315,11 @@ func CheckSetStat(ctx context.Context, creds *auth.Credentials, opts *SetStatOpt
 	}
 	if stat.Mask&(linux.STATX_ATIME|linux.STATX_MTIME|linux.STATX_CTIME) != 0 {
 		if !CanActAsOwner(creds, kuid) {
-			if (stat.Mask&linux.STATX_ATIME != 0 && stat.Atime.Nsec != linux.UTIME_NOW) ||
-				(stat.Mask&linux.STATX_MTIME != 0 && stat.Mtime.Nsec != linux.UTIME_NOW) ||
+			// Write permission alone allows setting both timestamps to now.
+			// Omitting either timestamp requires ownership.
+			const both = linux.STATX_ATIME | linux.STATX_MTIME
+			if stat.Mask&both != both ||
+				stat.Atime.Nsec != linux.UTIME_NOW || stat.Mtime.Nsec != linux.UTIME_NOW ||
 				(stat.Mask&linux.STATX_CTIME != 0 && stat.Ctime.Nsec != linux.UTIME_NOW) {
 				return linuxerr.EPERM
 			}

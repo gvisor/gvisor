@@ -16,9 +16,12 @@
 #include <linux/capability.h>
 #include <mqueue.h>
 #include <sched.h>
+#include <sys/mount.h>
 #include <sys/poll.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -39,6 +42,7 @@
 #include "test/util/mount_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/temp_path.h"
+#include "test/util/temp_umask.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 
@@ -211,15 +215,15 @@ TEST(MqTest, NoQueueExists) {
 
 TEST(MqTest, UnlinkOtherUserQueue) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  const uid_t uid = absl::GetFlag(FLAGS_scratch_uid);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", uid)));
   PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
       MqOpen(O_RDWR | O_CREAT | O_EXCL, 0600, nullptr));
 
   // Change only this thread's credentials so the owner can clean up afterward.
   ScopedThread([&] {
     AutoCapability fowner(CAP_FOWNER, false);
-    ASSERT_THAT(
-        syscall(SYS_setresuid, -1, absl::GetFlag(FLAGS_scratch_uid), -1),
-        SyscallSucceeds());
+    ASSERT_THAT(syscall(SYS_setresuid, -1, uid, -1), SyscallSucceeds());
     EXPECT_THAT(MqUnlink(queue.name()), PosixErrorIs(EACCES));
   });
 }
@@ -325,6 +329,115 @@ TEST(MqTest, Mount) {
 
   auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   ASSERT_NO_ERRNO(Mount("none", dir.path(), "mqueue", 0, "", 0));
+}
+
+TEST(MqTest, MountedRootAttributes) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_CHOWN)));
+
+  ScopedThread([] {
+    ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto mnt = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount("none", dir.path(), "mqueue", 0, "", 0));
+    auto const other = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto other_mnt = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount("none", other.path(), "mqueue", 0, "", 0));
+    auto fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(other.path(), O_RDONLY | O_DIRECTORY));
+
+    // The native runner can map only the current UID.
+    const uid_t scratch = absl::GetFlag(FLAGS_scratch_uid);
+    const uid_t uid =
+        ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", scratch))
+            ? scratch
+            : geteuid();
+
+    // Both mounts share the IPC namespace's root inode.
+    ASSERT_THAT(chown(dir.path().c_str(), uid, -1), SyscallSucceeds());
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Fstat(fd.get())).st_uid, uid);
+    if (uid != geteuid()) {
+      AutoCapability fowner(CAP_FOWNER, false);
+      EXPECT_THAT(fchmod(fd.get(), 0755), SyscallFailsWithErrno(EPERM));
+      // A non-owner with write permission can set both timestamps to now.
+      ASSERT_THAT(futimens(fd.get(), nullptr), SyscallSucceeds());
+      const struct timespec atime[2] = {{0, UTIME_NOW}, {0, UTIME_OMIT}};
+      const struct timespec mtime[2] = {{0, UTIME_OMIT}, {0, UTIME_NOW}};
+      EXPECT_THAT(futimens(fd.get(), atime), SyscallFailsWithErrno(EPERM));
+      EXPECT_THAT(utimensat(AT_FDCWD, dir.path().c_str(), mtime, 0),
+                  SyscallFailsWithErrno(EPERM));
+    }
+    ASSERT_THAT(fchown(fd.get(), geteuid(), -1), SyscallSucceeds());
+    ASSERT_THAT(fchmod(fd.get(), 0700), SyscallSucceeds());
+    ASSERT_THAT(futimens(fd.get(), nullptr), SyscallSucceeds());
+    auto st = ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path()));
+    EXPECT_EQ(st.st_uid, geteuid());
+    EXPECT_EQ(st.st_mode & 07777, 0700);
+    EXPECT_EQ(st.st_ctim.tv_sec, st.st_mtim.tv_sec);
+    EXPECT_EQ(st.st_ctim.tv_nsec, st.st_mtim.tv_nsec);
+
+    // The read-only flag applies to one mount, including FDs opened before
+    // the remount.
+    ASSERT_THAT(mount("", other.path().c_str(), nullptr,
+                      MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr),
+                SyscallSucceeds());
+    EXPECT_THAT(chmod(other.path().c_str(), 0755),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(fchmod(fd.get(), 0755), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(chown(other.path().c_str(), uid, -1),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(fchown(fd.get(), uid, -1), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(chown(other.path().c_str(), -1, -1),
+                SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(fchown(fd.get(), -1, -1), SyscallFailsWithErrno(EROFS));
+    EXPECT_THAT(truncate(other.path().c_str(), 0),
+                SyscallFailsWithErrno(EISDIR));
+    st = ASSERT_NO_ERRNO_AND_VALUE(Stat(dir.path()));
+    EXPECT_EQ(st.st_uid, geteuid());
+    EXPECT_EQ(st.st_mode & 07777, 0700);
+    ASSERT_THAT(chmod(dir.path().c_str(), 01777), SyscallSucceeds());
+    EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Fstat(fd.get())).st_mode & 07777,
+              01777);
+  });
+}
+
+TEST(MqTest, CreateRequiresWriteAndSearch) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  ScopedThread([] {
+    ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto mnt = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount("none", dir.path(), "mqueue", 0, "", 0));
+    AutoCapability dacOverride(CAP_DAC_OVERRIDE, false);
+    AutoCapability dacReadSearch(CAP_DAC_READ_SEARCH, false);
+    TempUmask mask(0);
+    PosixQueue queue = ASSERT_NO_ERRNO_AND_VALUE(
+        MqOpen(O_RDWR | O_CREAT | O_EXCL, 0600, nullptr));
+
+    // O_CREAT does not require directory write access for an existing queue.
+    ASSERT_THAT(chmod(dir.path().c_str(), 0111), SyscallSucceeds());
+    FileDescriptor existing(
+        mq_open(queue.name(), O_RDONLY | O_CREAT, 0600, nullptr));
+    EXPECT_THAT(existing.get(), SyscallSucceeds());
+    EXPECT_THAT(MqUnlink(queue.name()), PosixErrorIs(EACCES));
+    EXPECT_THAT(MqOpen(O_RDONLY | O_CREAT | O_EXCL, 0600, nullptr),
+                PosixErrorIs(EACCES));
+
+    ASSERT_THAT(chmod(dir.path().c_str(), 0222), SyscallSucceeds());
+    EXPECT_THAT(MqUnlink(queue.name()), PosixErrorIs(EACCES));
+    EXPECT_THAT(MqOpen(O_RDONLY | O_CREAT | O_EXCL, 0600, nullptr),
+                PosixErrorIs(EACCES));
+
+    // Directory permissions are checked before the queue attributes.
+    struct mq_attr invalid = {};
+    EXPECT_THAT(MqOpen(O_RDONLY | O_CREAT | O_EXCL, 0600, &invalid),
+                PosixErrorIs(EACCES));
+    ASSERT_THAT(chmod(dir.path().c_str(), 0333), SyscallSucceeds());
+    EXPECT_THAT(MqOpen(O_RDONLY | O_CREAT | O_EXCL, 0600, &invalid),
+                PosixErrorIs(EINVAL));
+    EXPECT_NO_ERRNO(MqOpen(O_RDONLY | O_CREAT | O_EXCL, 0600, nullptr));
+  });
 }
 
 // Test mounting the mqueue filesystem to several places.

@@ -105,6 +105,11 @@ func (r *RegistryImpl) Get(ctx context.Context, name string, access mq.AccessTyp
 	return fd, true, nil
 }
 
+// CheckCreate implements mq.RegistryImpl.CheckCreate.
+func (r *RegistryImpl) CheckCreate(ctx context.Context, creds *auth.Credentials) error {
+	return r.root.Inode().CheckPermissions(ctx, creds, vfs.MayWrite|vfs.MayExec)
+}
+
 // New implements mq.RegistryImpl.New.
 func (r *RegistryImpl) New(ctx context.Context, name string, q *mq.Queue, access mq.AccessType, block bool, perm linux.FileMode, flags uint32) (*vfs.FileDescription, error) {
 	root := r.root.Inode().(*rootInode)
@@ -119,11 +124,13 @@ func (r *RegistryImpl) New(ctx context.Context, name string, q *mq.Queue, access
 // Unlink implements mq.RegistryImpl.Unlink.
 func (r *RegistryImpl) Unlink(ctx context.Context, name string) error {
 	creds := auth.CredentialsFromContext(ctx)
-	if err := r.root.Inode().CheckPermissions(ctx, creds, vfs.MayWrite|vfs.MayExec); err != nil {
+	root := r.root.Inode().(*rootInode)
+	root.attrsMu.Lock()
+	defer root.attrsMu.Unlock()
+	if err := root.InodeAttrs.CheckPermissions(ctx, creds, vfs.MayWrite|vfs.MayExec); err != nil {
 		return err
 	}
 
-	root := r.root.Inode().(*rootInode)
 	inode, err := root.Lookup(ctx, name)
 	if err != nil {
 		return err
