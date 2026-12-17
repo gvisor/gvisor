@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/devutil"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
+	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 )
 
 // TPUContextID is a Context.Value key for TPU-related context values.
@@ -56,7 +57,7 @@ func TPUDeviceRemappingFromContext(ctx goContext.Context) *TPUDeviceRemapping {
 }
 
 func (fd *tpuFD) beforeSave() {
-	fd.Release(context.Background())
+	fd.releaseHostFD()
 	fd.hostFD = -1
 }
 
@@ -77,6 +78,7 @@ func (fd *tpuFD) afterLoad(ctx goContext.Context) {
 	if err := fdnotifier.AddFD(fd.hostFD, &fd.queue); err != nil {
 		panic(fmt.Sprintf("fdnotifier.AddFD(%d) failed for vfio group %d: %v", fd.hostFD, newGroup, err))
 	}
+	fd.memmapFile = fsutil.MmapNoInternalFile{}
 	fd.memmapFile.SetFD(int(fd.hostFD))
 
 	fd.device.num = newGroup
@@ -85,7 +87,7 @@ func (fd *tpuFD) afterLoad(ctx goContext.Context) {
 }
 
 func (fd *vfioFD) beforeSave() {
-	fd.Release(context.Background())
+	fd.releaseForSave()
 	fd.hostFD = -1
 }
 
@@ -94,12 +96,13 @@ func (fd *vfioFD) afterLoad(ctx goContext.Context) {
 	if err := fdnotifier.AddFD(fd.hostFD, &fd.queue); err != nil {
 		panic(fmt.Sprintf("fdnotifier.AddFD(%d) failed for vfio container: %v", fd.hostFD, err))
 	}
+	fd.memmapFile = fsutil.MmapNoInternalFile{}
 	fd.memmapFile.SetFD(int(fd.hostFD))
 	fd.device.tpuproxy.trackFD(fd)
 }
 
 func (fd *pciDeviceFD) beforeSave() {
-	fd.Release(context.Background())
+	fd.releaseHostFD()
 	fd.hostFD = -1
 }
 

@@ -36,6 +36,38 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+// pciMemmapFile wraps fsutil.MmapPreciseFile so that dropping the last mapping
+// reference (which closes the host PCI device FD) also drops the group
+// reference retained by pciDeviceFD without racing on MmapPreciseFile.fd.
+//
+// +stateify savable
+type pciMemmapFile struct {
+	fsutil.MmapPreciseFile
+	closeMu sync.Mutex   `state:"nosave"`
+	owner   *pciDeviceFD `state:"nosave"`
+}
+
+// releaseAndCheckClosed calls MappableRelease and reports whether the host FD
+// is now closed, serialized under closeMu with DecRef.
+func (f *pciMemmapFile) releaseAndCheckClosed() bool {
+	f.closeMu.Lock()
+	f.MmapPreciseFile.MappableRelease()
+	closed := f.FD() < 0
+	f.closeMu.Unlock()
+	return closed
+}
+
+// DecRef implements memmap.File.DecRef.
+func (f *pciMemmapFile) DecRef(fr memmap.FileRange) {
+	f.closeMu.Lock()
+	f.MmapPreciseFile.DecRef(fr)
+	closed := f.FD() < 0
+	f.closeMu.Unlock()
+	if closed && f.owner != nil {
+		f.owner.dropGroupRef(context.Background())
+	}
+}
+
 // pciDeviceFD implements vfs.FileDescriptionImpl for TPU's PCI device.
 //
 // +stateify savable
@@ -58,23 +90,54 @@ type pciDeviceFD struct {
 	mapsMu sync.Mutex `state:"nosave"`
 	// +checklocks:mapsMu
 	mappings   memmap.MappingSet
-	memmapFile fsutil.MmapPreciseFile
+	memmapFile pciMemmapFile
 	tpuproxy   *tpuproxy
+
+	groupMu   sync.Mutex `state:"nosave"`
+	groupFile *vfs.FileDescription
 }
 
 func (fd *pciDeviceFD) isRestored() bool {
 	return fd.hostFD == -1
 }
 
+func (fd *pciDeviceFD) dropGroupRef(ctx context.Context) {
+	fd.groupMu.Lock()
+	prev := fd.groupFile
+	fd.groupFile = nil
+	fd.groupMu.Unlock()
+	if prev != nil {
+		prev.DecRef(ctx)
+	}
+}
+
 // Release implements vfs.FileDescriptionImpl.Release.
-func (fd *pciDeviceFD) Release(context.Context) {
+func (fd *pciDeviceFD) Release(ctx context.Context) {
+	defer fd.tpuproxy.untrackFD(fd)
+	if fd.isRestored() {
+		fd.dropGroupRef(ctx)
+		return
+	}
+	fdnotifier.RemoveFD(fd.hostFD)
+	fd.queue.Notify(waiter.EventHUp)
+	if fd.memmapFile.releaseAndCheckClosed() {
+		fd.dropGroupRef(ctx)
+	}
+}
+
+// releaseHostFD tears down the host FD during checkpoint without dropping
+// fd.groupFile, so the saved group pointer matches the group's saved VFS
+// refcount regardless of serialization order.
+func (fd *pciDeviceFD) releaseHostFD() {
 	defer fd.tpuproxy.untrackFD(fd)
 	if fd.isRestored() {
 		return
 	}
 	fdnotifier.RemoveFD(fd.hostFD)
 	fd.queue.Notify(waiter.EventHUp)
-	fd.memmapFile.MappableRelease() // eventually closes fd.hostFD
+	fd.memmapFile.closeMu.Lock()
+	fd.memmapFile.MmapPreciseFile.MappableRelease()
+	fd.memmapFile.closeMu.Unlock()
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.

@@ -74,11 +74,74 @@ func (fd *vfioFD) Release(context.Context) {
 	if fd.isRestored() {
 		return
 	}
-	fd.unpinRange(DevAddrRange{0, ^uint64(0)})
 	fdnotifier.RemoveFD(fd.hostFD)
 	fd.queue.Notify(waiter.EventHUp)
-	fd.memmapFile.Closer = &fd.memmapFile
-	fd.memmapFile.MappableRelease() // eventually closes fd.hostFD
+	fd.memmapFile.Closer = fd
+	fd.memmapFile.MappableRelease() // closes fd.hostFD first, then unpins
+}
+
+// Close implements io.Closer.Close for fd.memmapFile.Closer.
+func (fd *vfioFD) Close() error {
+	err := fd.memmapFile.Close()
+	fd.unpinRange(DevAddrRange{0, ^uint64(0)})
+	return err
+}
+
+// unmapAllHostDMA tears down host IOMMU DMA mappings prior to unpinning pages
+// during checkpoint teardown, even if attached group or device FDs still keep
+// the host VFIO container alive. It returns true only if all tracked host DMA
+// mappings were successfully torn down.
+func (fd *vfioFD) unmapAllHostDMA() bool {
+	if fd.hostFD < 0 {
+		return false
+	}
+	fd.mu.Lock()
+	var ranges []DevAddrRange
+	for seg := fd.devAddrSet.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		ranges = append(ranges, seg.Range())
+	}
+	fd.mu.Unlock()
+	if len(ranges) == 0 {
+		return true
+	}
+	const vfioDMAUnmapFlagAll = 1 << 1 // VFIO_DMA_UNMAP_FLAG_ALL
+	dmaUnmap := linux.VFIOIommuType1DmaUnmap{
+		Argsz: uint32((&linux.VFIOIommuType1DmaUnmap{}).SizeBytes()),
+		Flags: vfioDMAUnmapFlagAll,
+	}
+	if _, err := util.IOCTLInvokePtrArg[uint32](fd.hostFD, linux.VFIO_IOMMU_UNMAP_DMA, &dmaUnmap); err == nil {
+		return true
+	}
+	for _, r := range ranges {
+		u := linux.VFIOIommuType1DmaUnmap{
+			Argsz: uint32((&linux.VFIOIommuType1DmaUnmap{}).SizeBytes()),
+			IOVa:  r.Start,
+			Size:  r.Length(),
+		}
+		if _, err := util.IOCTLInvokePtrArg[uint32](fd.hostFD, linux.VFIO_IOMMU_UNMAP_DMA, &u); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// releaseForSave tears down the host FD during checkpoint, unpinning DMA pages
+// only if host IOMMU DMA teardown succeeded.
+func (fd *vfioFD) releaseForSave() {
+	defer fd.device.tpuproxy.untrackFD(fd)
+	if fd.isRestored() {
+		return
+	}
+	dmaTornDown := fd.unmapAllHostDMA()
+	fdnotifier.RemoveFD(fd.hostFD)
+	fd.queue.Notify(waiter.EventHUp)
+	if dmaTornDown {
+		fd.memmapFile.Closer = fd
+	} else {
+		// Retain pins if host DMA teardown could not be established.
+		fd.memmapFile.Closer = &fd.memmapFile
+	}
+	fd.memmapFile.MappableRelease()
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
