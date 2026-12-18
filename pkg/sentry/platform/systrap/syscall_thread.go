@@ -246,14 +246,50 @@ func (t *syscallThread) mapMessageIntoStub() error {
 	return err
 }
 
-// attach attaches to the stub thread with ptrace and unlock signals.
-func (t *syscallThread) attach() error {
-	if err := t.thread.attach(); err != nil {
-		return err
+// attach attaches to the stub thread with ptrace and unmasks signals.
+// It also reports whether PTRACE_ATTACH succeeded, meaning t.thread may still
+// be traced by the current OS thread if an error is returned.
+func (t *syscallThread) attach() (bool, error) {
+	attached, err := t.thread.attachWithState()
+	if err != nil {
+		return attached, err
 	}
 	// We need to unblock signals, because the TRAP signal is used to run
 	// syscalls via ptrace.
-	return t.unmaskAllSignalsAttached()
+	if err := t.unmaskAllSignalsAttached(); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+// detachPtrace detaches ptrace from the syscall thread and resumes it with
+// SIGCONT.
+//
+// Preconditions: the calling goroutine must be locked to the tracer OS thread
+// via runtime.LockOSThread. The caller remains responsible for calling
+// runtime.UnlockOSThread after any failure cleanup completes on the tracer
+// thread.
+func (t *syscallThread) detachPtrace() error {
+	p := t.thread
+
+	// The syscall thread can't handle any signals and doesn't expect to
+	// receive anything.
+	if err := t.maskAllSignalsAttached(); err != nil {
+		return err
+	}
+
+	regs := p.initRegs
+	t.setDetachRegs(&regs)
+	if err := p.setRegs(&regs); err != nil {
+		return fmt.Errorf("ptrace set regs failed: %w", err)
+	}
+	if err := p.detach(); err != nil {
+		return err
+	}
+	if e := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(p.tgid), uintptr(p.tid), uintptr(unix.SIGCONT)); e != 0 {
+		return fmt.Errorf("tgkill failed: %w", e)
+	}
+	return nil
 }
 
 const maxErrno = 4095
@@ -307,13 +343,16 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 }
 
 // kill marks subproc dead, wakes sleeping contexts, and kills the syscall
-// thread without acquiring aliveMu (avoiding self-deadlock when called from
-// s.syscall, which already holds s.aliveMu.RLock()).
+// thread (if not already reaped) without acquiring aliveMu (avoiding
+// self-deadlock when called from s.syscall, which already holds
+// s.aliveMu.RLock()).
 func (t *syscallThread) kill() {
-	if t.subproc != nil && t.subproc.dead.CompareAndSwap(false, true) {
-		t.subproc.wakeAllContexts()
+	if t.subproc != nil {
+		t.subproc.markDead()
 	}
-	t.thread.kill()
+	if t.thread != nil {
+		t.thread.kill()
+	}
 }
 
 func (t *syscallThread) notifySeccompThread() error {

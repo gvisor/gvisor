@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -27,9 +28,11 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	pkgcontext "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/pool"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -323,8 +326,8 @@ func newSubprocessWithLimitedStub(t *testing.T, room uint64) *subprocess {
 	s := as.(*subprocess)
 	t.Cleanup(as.Release)
 	// This cleanup runs before the release, so that the stub does not return
-	// to globalPool with its address space limit. The request handler panics
-	// if the stub dies before it detaches.
+	// to globalPool with its address space limit. Wait for any in-flight
+	// request handler to finish before killing the stub so it exits cleanly.
 	t.Cleanup(func() {
 		waitForRequestHandler(s)
 		s.kill()
@@ -468,6 +471,224 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 			defer s.kickSysmsgMu.Unlock()
 			if s.numSysmsgStacksOutOfUse != tc.wantOutOfUse {
 				t.Errorf("numSysmsgStacksOutOfUse: got %d, want %d", s.numSysmsgStacksOutOfUse, tc.wantOutOfUse)
+			}
+		})
+	}
+}
+
+func TestSyscallThreadDetachDeadReturnsError(t *testing.T) {
+	dead := &thread{tgid: 1 << 30, tid: 1 << 30}
+	if err := dead.detach(); !errors.Is(err, unix.ESRCH) {
+		t.Fatalf("thread.detach() on invalid tid = %v, want ESRCH", err)
+	}
+	dead.destroy()
+	if !dead.isReaped() {
+		t.Fatal("dead.destroy() did not mark thread as reaped")
+	}
+
+	// Verify a reaped thread never signals its numeric PID (which may have
+	// been recycled by another process, including this one).
+	self := &thread{
+		tgid:   int32(unix.Getpid()),
+		tid:    int32(unix.Gettid()),
+		reaped: true,
+	}
+	self.kill()
+
+	s := &subprocess{}
+	st := &syscallThread{
+		subproc:       s,
+		thread:        dead,
+		sentryMessage: &syscallSentryMessage{},
+		seccompNotify: atomicbitops.FromInt32(-1),
+	}
+	s.syscallThread = st
+
+	runtime.LockOSThread()
+	if err := st.detachPtrace(); !errors.Is(err, unix.ESRCH) {
+		runtime.UnlockOSThread()
+		t.Fatalf("syscallThread.detachPtrace() on invalid tid = %v, want ESRCH", err)
+	}
+	runtime.UnlockOSThread()
+
+	req := requestThread{thread: make(chan *thread, 1)}
+	s.handlePtraceSyscallRequest(req)
+	if got := <-req.thread; got != nil {
+		t.Fatalf("handlePtraceSyscallRequest on dead stub returned %v, want nil", got)
+	}
+	if !s.dead.Load() {
+		t.Fatal("handlePtraceSyscallRequest on dead stub did not mark subprocess dead")
+	}
+}
+
+// startTracedExitStopChild starts a real stub child attached to the current
+// locked OS thread (with PTRACE_O_TRACEEXIT enabled) and sends SIGKILL so the
+// child enters PTRACE_EVENT_EXIT.
+func startTracedExitStopChild(t *testing.T) *thread {
+	t.Helper()
+	th, err := createStub()
+	if err != nil {
+		t.Fatalf("createStub failed: %v", err)
+	}
+	// Trigger PTRACE_EVENT_EXIT while the child is traced by this OS thread.
+	if err := unix.Tgkill(int(th.tgid), int(th.tid), unix.SIGKILL); err != nil {
+		th.detachAndReap(true)
+		t.Fatalf("tgkill(SIGKILL) failed: %v", err)
+	}
+	return th
+}
+
+// observeExitStopFromOtherThread polls th.reapNoHang from a different OS
+// thread until it observes the PTRACE_EVENT_EXIT stop, and verifies that
+// observing the non-terminal stop does not mark th as reaped.
+func observeExitStopFromOtherThread(t *testing.T, th *thread) {
+	t.Helper()
+	type reapRes struct {
+		pid     int
+		wstatus unix.WaitStatus
+		err     error
+	}
+	resCh := make(chan reapRes, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			pid, ws, err := th.reapNoHang()
+			if err != nil || pid == int(th.tid) {
+				resCh <- reapRes{pid: pid, wstatus: ws, err: err}
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		resCh <- reapRes{err: fmt.Errorf("timed out waiting for ptrace stop")}
+	}()
+
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("reapNoHang failed: %v", res.err)
+	}
+	if res.pid != int(th.tid) || !res.wstatus.Stopped() {
+		t.Fatalf("reapNoHang got pid=%d status=%#x, want stopped child %d", res.pid, res.wstatus, th.tid)
+	}
+	if res.wstatus.StopSignal() != unix.SIGTRAP || res.wstatus.TrapCause() != unix.PTRACE_EVENT_EXIT {
+		t.Fatalf("reapNoHang got stop signal=%v cause=%d, want SIGTRAP/PTRACE_EVENT_EXIT", res.wstatus.StopSignal(), res.wstatus.TrapCause())
+	}
+	if th.isReaped() {
+		t.Fatal("reapNoHang recorded thread as reaped on non-terminal ptrace stop")
+	}
+}
+
+// TestReapNoHangIgnoresPtraceStop verifies that a non-blocking Wait4 reporting
+// a ptrace stop (such as PTRACE_EVENT_EXIT) does not mark the thread reaped,
+// and that the original tracer OS thread can still detach and reap it even
+// after the exit-stop wait status was already consumed.
+func TestReapNoHangIgnoresPtraceStop(t *testing.T) {
+	if _, err := New(platform.Options{DisableSyscallPatching: true, DisableFastPath: true}); err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	th := startTracedExitStopChild(t)
+	defer func() {
+		if !th.isReaped() {
+			th.detachAndReap(true)
+		}
+	}()
+
+	observeExitStopFromOtherThread(t, th)
+
+	// Now detach and reap on the original tracer OS thread (even though the
+	// PTRACE_EVENT_EXIT wait status was already consumed above).
+	if !th.detachAndReap(false) {
+		t.Fatal("detachAndReap on original tracer thread returned false, want true")
+	}
+	if !th.isReaped() {
+		t.Fatal("detachAndReap did not mark thread as reaped")
+	}
+}
+
+// TestInitSyscallThreadDetachFailureReapsOnTracerThread verifies that cleaning
+// up a syscallThread whose stub stopped at PTRACE_EVENT_EXIT while traced
+// reaches terminal exit on the original tracer OS thread and releases the two
+// backing pages and stack ID without blocking.
+func TestInitSyscallThreadDetachFailureReapsOnTracerThread(t *testing.T) {
+	p, err := New(platform.Options{DisableSyscallPatching: true, DisableFastPath: true})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		consumeByOther bool
+	}{
+		{name: "unconsumed exit stop", consumeByOther: false},
+		{name: "exit stop observed by non-tracer", consumeByOther: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+
+			th := startTracedExitStopChild(t)
+			defer func() {
+				if !th.isReaped() {
+					th.detachAndReap(true)
+				}
+			}()
+
+			if tc.consumeByOther {
+				// Observe the exit-stop from a different OS thread, leaving
+				// cleanup to the original tracer thread below.
+				observeExitStopFromOtherThread(t, th)
+			}
+
+			s := &subprocess{
+				memoryFile:      p.memoryFile,
+				sysmsgStackPool: pool.Pool{Start: 0, Limit: 2},
+			}
+			stackID, ok := s.sysmsgStackPool.Get()
+			if !ok {
+				t.Fatal("sysmsgStackPool.Get failed")
+			}
+			th.sysmsgStackID = stackID
+			fr, err := s.memoryFile.Allocate(uint64(syscallThreadMessageSize), pgalloc.AllocOpts{
+				Kind: usage.System,
+				Dir:  pgalloc.TopDown,
+			})
+			if err != nil {
+				t.Fatalf("memoryFile.Allocate failed: %v", err)
+			}
+			st := &syscallThread{
+				subproc:       s,
+				thread:        th,
+				stackRange:    fr,
+				seccompNotify: atomicbitops.FromInt32(-1),
+			}
+			s.syscallThread = st
+
+			// Cleanup on the original tracer OS thread must detach past
+			// PTRACE_EVENT_EXIT, reap terminal exit, and release stackRange +
+			// stackID.
+			s.syscallThreadMu.Lock()
+			s.cleanupSyscallThreadInit(st, false)
+			s.syscallThreadMu.Unlock()
+
+			if !th.isReaped() {
+				t.Fatal("cleanupSyscallThreadInit did not reap child on original tracer thread")
+			}
+			if !s.dead.Load() {
+				t.Fatal("cleanupSyscallThreadInit did not mark subprocess dead")
+			}
+			if s.syscallThread != nil {
+				t.Fatal("cleanupSyscallThreadInit did not clear s.syscallThread")
+			}
+			if !isFreed(s.memoryFile, fr) {
+				t.Errorf("stackRange %v was not released back to memoryFile after reaping stub", fr)
+			}
+			if recycledID, ok := s.sysmsgStackPool.Get(); !ok || recycledID != stackID {
+				t.Errorf("sysmsgStackPool.Get() = (%d, %v), want (%d, true)", recycledID, ok, stackID)
 			}
 		})
 	}
