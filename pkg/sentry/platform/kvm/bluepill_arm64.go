@@ -75,6 +75,7 @@ func bluepillArchExit(c *vCPU, context *arch.SignalContext64) {
 	context.Pstate &^= uint64(ring0.PsrFlagsClear)
 	context.Pstate |= ring0.UserFlagsSet
 	setTLS(regs.TPIDR_EL0)
+	c.sigBusPending = false
 
 	lazyVfp := c.GetLazyVFP()
 	if lazyVfp != 0 {

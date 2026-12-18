@@ -221,6 +221,8 @@ type Bool struct {
 }
 
 // b32 returns a uint32 0 or 1 representing b.
+//
+//go:nosplit
 func b32(b bool) uint32 {
 	if b {
 		return 1

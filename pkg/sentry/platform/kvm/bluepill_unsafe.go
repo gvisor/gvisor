@@ -25,6 +25,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
@@ -69,6 +70,12 @@ func bluepillGuestExit(c *vCPU, context unsafe.Pointer) {
 
 	// Copy out registers.
 	bluepillArchExit(c, bluepillArchContext(context))
+
+	// Clear any pending interrupt-window request so it cannot leak across a
+	// guest exit onto the next user entry.
+	if c.runData.requestInterruptWindow != 0 {
+		c.runData.requestInterruptWindow = 0
+	}
 
 	// Return to the vCPUReady state; notify any waiters.
 	user := c.state.Load() & vCPUUser
@@ -180,13 +187,14 @@ func bluepillHandler(context unsafe.Pointer) {
 			// interrupted KVM. Since we're in a signal handler
 			// currently, all signals are masked and the signal
 			// must have been delivered directly to this thread.
+			mask := bounceSignalMask
 			timeout := unix.Timespec{}
 			sig, errno := hostsyscall.RawSyscall6( // escapes: no.
 				unix.SYS_RT_SIGTIMEDWAIT,
-				uintptr(unsafe.Pointer(&bounceSignalMask)),
+				uintptr(unsafe.Pointer(&mask)),
 				0,                                 // siginfo.
 				uintptr(unsafe.Pointer(&timeout)), // timeout.
-				8,                                 // sigset size.
+				linux.SignalSetSize,               // sigset size.
 				0, 0)
 			if errno == unix.EAGAIN {
 				continue
@@ -198,18 +206,41 @@ func bluepillHandler(context unsafe.Pointer) {
 				throw("unexpected signal")
 			}
 
+			// Drop asynchronous preemption kicks if the vCPU is not actively
+			// running user code. Synchronous bounces hold vCPUWaiter and
+			// proceed.
+			asyncKick := c.state.Load()&vCPUWaiter == 0
+			if asyncKick && bluepillShouldDropAsyncKick(c) {
+				if c.runData.requestInterruptWindow != 0 {
+					c.runData.requestInterruptWindow = 0
+				}
+				continue
+			}
+
 			// Check whether the current state of the vCPU is ready
 			// for interrupt injection. Because we don't have a
 			// PIC, we can't inject an interrupt while they are
 			// masked. We need to request a window if it's not
 			// ready.
-			if bluepillReadyStopGuest(c) {
-				// Force injection below; the vCPU is ready.
-				c.runData.exitReason = _KVM_EXIT_IRQ_WINDOW_OPEN
-			} else {
-				c.runData.requestInterruptWindow = 1
+			if !bluepillReadyStopGuest(c) {
+				if bluepillShouldArmInterruptWindow(c) {
+					// On a synchronous bounce or a repeat async kick whose
+					// previously armed interrupt window did not open (e.g., a
+					// multi-instruction MOV SS sled), clear the Ring 3 shadow.
+					if !asyncKick || c.runData.requestInterruptWindow != 0 {
+						bluepillClearInterruptShadow(c)
+					}
+					c.runData.requestInterruptWindow = 1
+				} else if !asyncKick {
+					c.runData.requestInterruptWindow = 1
+				} else if c.runData.requestInterruptWindow != 0 {
+					c.runData.requestInterruptWindow = 0
+				}
 				continue // Rerun vCPU.
 			}
+			// Inject immediately; the vCPU is ready.
+			bluepillStopGuest(c)
+			continue
 		case unix.EFAULT:
 			// If a fault is not serviceable due to the host
 			// backing pages having page permissions, instead of an
@@ -268,6 +299,10 @@ func bluepillHandler(context unsafe.Pointer) {
 			c.die(bluepillArchContext(context), "exit_mmio")
 			return
 		case _KVM_EXIT_IRQ_WINDOW_OPEN:
+			if c.state.Load()&vCPUWaiter == 0 && (bluepillShouldDropAsyncKick(c) || !bluepillReadyStopGuest(c)) {
+				c.runData.requestInterruptWindow = 0
+				continue
+			}
 			bluepillStopGuest(c)
 		case _KVM_EXIT_SHUTDOWN:
 			logKVMExitReason(c, kvmExitShutdownStr)
