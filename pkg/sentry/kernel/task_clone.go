@@ -431,7 +431,12 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	// "If fork/clone and execve are allowed by @prog, any child processes will
 	// be constrained to the same filters and system call ABI as the parent." -
 	// Documentation/prctl/seccomp_filter.txt
-	nt.seccomp.Store(t.seccomp.Load())
+	t.tg.signalHandlers.mu.Lock()
+	ts := t.seccomp.Load()
+	ts.addRefs(1)
+	oldSeccomp := nt.seccomp.Swap(ts)
+	t.tg.signalHandlers.mu.Unlock()
+	oldSeccomp.addRefs(-1)
 	if args.Flags&linux.CLONE_VFORK != 0 {
 		nt.vforkParent.Store(t)
 	}
