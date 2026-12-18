@@ -334,10 +334,11 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// GetTTY takes the bond reference under srcT's signal mutex, so
 	// the IncRef cannot race with a final DecRef.
 	//
-	// It must be called after ts.mu.Lock: hangup/setsid/TIOCNOTTY all take
-	// TaskSet.mu, so the tty cannot be disassociated before the child
-	// commits; and before tg.signalHandlers.mu is locked below, since it
-	// acquires srcT's signal mutex, which must not nest with the child's.
+	// It must be called after ts.mu.Lock: setsid, hangup and the release of
+	// the tty by its session leader take TaskSet.mu, so the session cannot
+	// lose the tty before the child commits; and before
+	// tg.signalHandlers.mu is locked below, since it acquires srcT's signal
+	// mutex, which must not nest with the child's.
 	//
 	// From srcT, not t.parent: Linux's copy_process() inherits
 	// current->signal->tty, which differs from the parent's under
