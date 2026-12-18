@@ -31,10 +31,9 @@ const procSelfFDVarName = "proc_self_fd"
 
 // HostFSAccess is the set of host filesystem syscalls that the gofer can make
 // in addition to the ones that every gofer can make. Every gofer can look up
-// host files (open them with O_NOFOLLOW, and with O_RDONLY or O_PATH), read
-// them, and change their extended attributes by path. From HostFSReadOnly, a
-// gofer can open and create host files in any way, so no level makes the
-// host filesystem read-only for the gofer.
+// host files (open them with O_NOFOLLOW, and with O_RDONLY or O_PATH) and read
+// them. From HostFSReadOnly, a gofer can open and create host files in any
+// way, so no level makes the host filesystem read-only for the gofer.
 //
 // The levels are ordered. Each level allows all that the level before it
 // allows.
