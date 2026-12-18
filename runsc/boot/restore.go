@@ -429,6 +429,7 @@ func (r *restorer) restore(l *Loader) error {
 		oldNvidiaDriverVersion = l.k.NvidiaDriverVersion
 		l.k.Release()
 	}
+	l.kernelUninitialized = true
 	l.k = &kernel.Kernel{
 		Platform: p,
 	}
@@ -670,6 +671,7 @@ func (r *restorer) restore(l *Loader) error {
 
 	// Refresh the control server with the newly created kernel.
 	l.ctrl.refreshHandlers()
+	l.kernelUninitialized = false
 
 	// Release `l.mu` before calling into callbacks.
 	cu.Clean()

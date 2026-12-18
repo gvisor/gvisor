@@ -80,8 +80,8 @@ func newController(fd int, l *Loader) (*controller, error) {
 
 	ctrl := &controller{
 		manager: &containerManager{
-			startChan:       make(chan struct{}),
-			startResultChan: make(chan error),
+			startChan:       make(chan struct{}, 1),
+			startResultChan: make(chan error, 1),
 			l:               l,
 		},
 		srv:            srv,
@@ -171,6 +171,14 @@ func (cm *containerManager) StartRoot(args *sentryapi.StartRootArgs, _ *struct{}
 
 // onStart notifies that sandbox is ready to start and wait for the result.
 func (cm *containerManager) onStart() error {
+	cm.l.mu.Lock()
+	if cm.l.startSignaled {
+		state := cm.l.state
+		cm.l.mu.Unlock()
+		return fmt.Errorf("sandbox start already signaled: state=%s", state)
+	}
+	cm.l.startSignaled = true
+	cm.l.mu.Unlock()
 	cm.startChan <- struct{}{}
 	if err := <-cm.startResultChan; err != nil {
 		return fmt.Errorf("starting sandbox: %v", err)
@@ -630,11 +638,28 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 func (cm *containerManager) onRestoreFailed(err error) {
 	cm.l.lifecycleCPUs.releaseForRestore()
 	cm.l.mu.Lock()
+	prevState := cm.l.state
 	cm.l.state = restoreFailed
 	cm.l.restoreErr = err
+	// Mark the root container and any already-created sub-containers as failed
+	// because the entire restore is abandoned (cm.restorer = nil below).
+	for eid := range cm.l.processes {
+		cm.l.failedToStart[eid.cid] = struct{}{}
+	}
+	shouldSignalStart := (prevState == created || prevState == restoringUnstarted) && !cm.l.startSignaled
+	if shouldSignalStart {
+		cm.l.startSignaled = true
+	}
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
+	if shouldSignalStart {
+		// Unblock WaitForStartSignal so Loader.Run() can proceed and return the
+		// restore error, allowing the sandbox process to exit instead of hanging
+		// forever. Both startChan and startResultChan have buffer capacity 1, so
+		// neither this send nor Loader.Run()'s send on startResultChan can block.
+		cm.startChan <- struct{}{}
+	}
 }
 
 func (cm *containerManager) onRestoreDone(s sentryapi.Savings) {
