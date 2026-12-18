@@ -45,7 +45,7 @@ func NewMemoryManager(p platform.Platform, mf *pgalloc.MemoryFile) (*MemoryManag
 		as:          as,
 		auxv:        arch.Auxv{},
 		dumpability: atomicbitops.FromInt32(int32(UserDumpable)),
-		aioManager:  aioManager{contexts: make(map[uint64]*AIOContext)},
+		aioManager:  aioManager{contexts: make(map[uint32]*AIOContext)},
 	}, nil
 }
 
@@ -164,7 +164,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		executable:        mm.executable,
 		dumpability:       atomicbitops.FromInt32(mm.dumpability.Load()),
 		userNS:            mm.userNS,
-		aioManager:        aioManager{contexts: make(map[uint64]*AIOContext)},
+		aioManager:        aioManager{contexts: make(map[uint32]*AIOContext)},
 		vdsoSigReturnAddr: mm.vdsoSigReturnAddr,
 	}
 
