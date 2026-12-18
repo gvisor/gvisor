@@ -34,10 +34,13 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/pkg/unet"
+	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
@@ -2371,6 +2374,58 @@ func TestMultiContainerProcesses(t *testing.T) {
 	// Root container should remain unchanged.
 	if err := waitForProcessList(containers[0], expectedPL0); err != nil {
 		t.Errorf("failed to wait for process to start: %v", err)
+	}
+
+	// Verify Lifecycle.GetContainerInitRootPID resolves both the root container
+	// and subcontainer init processes in the root PID namespace.
+	sockPath := containers[0].Sandbox.GetControlSocketPath()
+	if sockPath == "" {
+		t.Fatalf("control socket path is empty")
+	}
+	if len(sockPath) >= linux.UnixPathMax {
+		sockFD, err := unix.Open(sockPath, unix.O_PATH, 0)
+		if err != nil {
+			t.Fatalf("error opening sandbox control socket %q: %v", sockPath, err)
+		}
+		defer unix.Close(sockFD)
+		sockPath = filepath.Join("/proc/self/fd", fmt.Sprintf("%d", sockFD))
+	}
+	conn, err := unet.Connect(sockPath, false)
+	if err != nil {
+		t.Fatalf("error connecting to sandbox control socket: %v", err)
+	}
+	client := urpc.NewClient(conn)
+	defer client.Close()
+
+	for _, tc := range []struct {
+		name        string
+		containerID string
+		wantPID     int32
+		wantErr     bool
+	}{
+		{name: "empty_uses_global_init", containerID: "", wantPID: 1},
+		{name: "root_container", containerID: ids[0], wantPID: 1},
+		{name: "subcontainer", containerID: ids[1], wantPID: 2},
+		{name: "unknown_container", containerID: "nonexistent", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPID int32
+			err := client.Call("Lifecycle.GetContainerInitRootPID", &struct {
+				ContainerID string `json:"container_id"`
+			}{ContainerID: tc.containerID}, &gotPID)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("GetContainerInitRootPID(%q) = %d, want error", tc.containerID, gotPID)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GetContainerInitRootPID(%q) failed: %v", tc.containerID, err)
+			}
+			if gotPID != tc.wantPID {
+				t.Errorf("GetContainerInitRootPID(%q) = %d, want %d", tc.containerID, gotPID, tc.wantPID)
+			}
+		})
 	}
 }
 

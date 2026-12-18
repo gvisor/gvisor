@@ -58,7 +58,8 @@ type ExecArgs struct {
 	PIDNamespace *kernel.PIDNamespace
 
 	// InitialCgroupV2 is the cgroup2 node the process being executed starts
-	// in. If nil, it starts in the root cgroup.
+	// in. If nil, CgroupNamespace.Root() (or the root cgroup if
+	// CgroupNamespace is nil) is used.
 	InitialCgroupV2 kernel.Cgroup2
 
 	// CgroupNamespace is the cgroup namespace for the process being executed.
