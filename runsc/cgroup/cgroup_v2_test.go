@@ -15,6 +15,8 @@
 package cgroup
 
 import (
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -741,6 +743,44 @@ func TestUpdateUnified(t *testing.T) {
 				if string(got) != want {
 					t.Errorf("file %q = %q, want %q", name, string(got), want)
 				}
+			}
+		})
+	}
+}
+
+func TestCgroupV2MemoryLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		limits  map[string]string
+		want    uint64
+		wantErr error
+	}{
+		{name: "ancestor clamps leaf", limits: map[string]string{"parent": "384", "parent/leaf": "512"}, want: 384},
+		{name: "delegated mount root clamps leaf", limits: map[string]string{".": "256", "parent/leaf": "max"}, want: 256},
+		{name: "missing memory.max", limits: map[string]string{"parent/leaf": ""}, want: math.MaxUint64},
+		{name: "missing leaf", limits: map[string]string{"parent": "384"}, wantErr: os.ErrNotExist},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			mountpoint := filepath.Join(root, "mount")
+			if err := os.WriteFile(filepath.Join(root, memoryLimitCgroup), []byte("1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			for path, limit := range tc.limits {
+				dir := filepath.Join(mountpoint, path)
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if limit != "" {
+					if err := os.WriteFile(filepath.Join(dir, memoryLimitCgroup), []byte(limit+"\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			cg := &cgroupV2{Mountpoint: mountpoint, Path: "/parent/leaf"}
+			got, err := cg.MemoryLimit()
+			if !errors.Is(err, tc.wantErr) || got != tc.want {
+				t.Errorf("MemoryLimit() = (%d, %v), want (%d, %v)", got, err, tc.want, tc.wantErr)
 			}
 		})
 	}
