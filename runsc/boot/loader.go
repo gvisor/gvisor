@@ -2033,6 +2033,10 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating process: %w", err)
 	}
+	cu := cleanup.Make(func() {
+		l.k.RemoveContainerProcData(info.cid)
+	})
+	defer cu.Clean()
 
 	// Install seccomp filters with the new task if there are any.
 	filter, err := buildOCISeccompFilter(info.conf, info.spec)
@@ -2048,6 +2052,8 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 		info.procArgs.StartupTimeline.Reached("OCI seccomp filters applied")
 	}
 
+	l.k.SetContainerGVisorMarkerFile(info.cid, mntr.gvisorMarkerFile)
+	cu.Release()
 	return tg, ttyFile, nil
 }
 

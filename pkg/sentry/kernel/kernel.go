@@ -2877,6 +2877,9 @@ func (k *Kernel) setContainerEnvLocked(cid string, env []string) {
 func (k *Kernel) SetContainerGVisorMarkerFile(cid string, enabled bool) {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
+	if k.procData == nil {
+		k.procData = make(map[string]containerProcData)
+	}
 	data := k.procData[cid]
 	data.gvisorMarkerFile = enabled
 	k.procData[cid] = data

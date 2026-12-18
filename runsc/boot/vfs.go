@@ -506,6 +506,10 @@ type containerMounter struct {
 	// process.
 	cgroupsMounted bool
 
+	// gvisorMarkerFile indicates whether the container's initial /proc exposes
+	// the gVisor marker file.
+	gvisorMarkerFile bool
+
 	// rootfsUpperTarFD is the file descriptor to the tar file containing the rootfs
 	// upper layer changes.
 	rootfsUpperTarFD *fd.FD
@@ -944,7 +948,7 @@ func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec,
 		// Only the container's initial /proc determines the marker for user
 		// mounts. A procfs at another path does not set this policy.
 		if path.Clean(submount.mount.Destination) == "/proc" {
-			markerFile = submount.mount.Type == proc.Name && conf.GVisorMarkerFile
+			markerFile = mnt != nil && mnt.Filesystem().FilesystemType().Name() == proc.Name && conf.GVisorMarkerFile
 		}
 		if mnt != nil && mnt.ReadOnly() {
 			// Switch to ReadWrite while we setup submounts.
@@ -966,7 +970,7 @@ func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec,
 	if err := c.mountTmp(ctx, spec, conf, creds, mns); err != nil {
 		return fmt.Errorf(`mount submount "/tmp": %w`, err)
 	}
-	c.l.k.SetContainerGVisorMarkerFile(c.containerID, markerFile)
+	c.gvisorMarkerFile = markerFile
 	return nil
 }
 
