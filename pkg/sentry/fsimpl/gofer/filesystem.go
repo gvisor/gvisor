@@ -786,6 +786,7 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 		// fs.RenameAt() since fs.renameMu has been locked since before we
 		// obtained child.
 		if child.inode.isSynthetic() {
+			child.inode.ctime.Store(child.inode.fs.clock.Now().Nanoseconds())
 			parent.syntheticChildren--
 			child.decRefNoCaching()
 		} else if child.hasEndpointRef {
@@ -898,14 +899,52 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 			return nil, linuxerr.EMLINK
 		}
 		if d.inode.isSynthetic() {
-			return nil, linuxerr.EOPNOTSUPP
+			if d.inode.fileType() != linux.S_IFCHR {
+				return nil, linuxerr.EOPNOTSUPP
+			}
+			// Check that we're not overriding an existing file with a synthetic link.
+			_, _, err := fs.stepLocked(ctx, resolvingPathFull(rp), parent, false /* mayFollowSymlinks */, ds) // +checklocksforce: parent.opMu taken by doCreateAt.
+			switch {
+			case err == nil:
+				return nil, linuxerr.EEXIST
+			case !linuxerr.Equals(linuxerr.ENOENT, err):
+				return nil, err
+			}
+			// Atomically increment nlink before publishing the new alias so a
+			// concurrent unlink cannot drop nlink to 0 in between.
+			for {
+				n := d.inode.nlink.Load()
+				if n == 0 {
+					return nil, linuxerr.ENOENT
+				}
+				if n == math.MaxUint32 {
+					return nil, linuxerr.EMLINK
+				}
+				if d.inode.nlink.CompareAndSwap(n, n+1) {
+					break
+				}
+			}
+			// Update ctime atomically before publishing the new alias (while
+			// mnt.CheckBeginWrite() is held and without acquiring metadataMu
+			// under parent.opMu).
+			d.inode.ctime.Store(d.inode.fs.clock.Now().Nanoseconds())
+			d.inode.incRef()
+			child := &dentry{
+				refs:  atomicbitops.FromInt64(1), // held by parent.
+				inode: d.inode,
+			}
+			child.init()
+			return child, nil
 		}
 		return parent.link(ctx, d, name)
 	}, nil)
 
 	if err == nil {
-		// Success!
-		vd.Dentry().Impl().(*dentry).incLinks()
+		// Success! Synthetic dentries already incremented nlink and updated
+		// ctime before publication above.
+		if d := vd.Dentry().Impl().(*dentry); !d.inode.isSynthetic() {
+			d.incLinks()
+		}
 	}
 
 	return err
@@ -977,8 +1016,9 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 			return nil, err
 		}
 
-		// EPERM means that gofer does not allow creating a socket or pipe. Fallback
-		// to creating a synthetic one, i.e. one that is kept entirely in memory.
+		// EPERM means that gofer does not allow creating a socket, pipe, or
+		// character device. Fallback to creating a synthetic one, i.e. one that
+		// is kept entirely in memory.
 
 		// Check that we're not overriding an existing file with a synthetic one.
 		_, _, err := fs.stepLocked(ctx, resolvingPathFull(rp), parent, false /* mayFollowSymlinks */, ds) // +checklocksforce: parent.opMu taken by doCreateAt.
@@ -1007,6 +1047,24 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 				kuid: creds.FilesystemKUID,
 				kgid: creds.FilesystemKGID,
 				pipe: pipe.NewVFSPipe(true /* isNamed */, pipe.DefaultPipeSize),
+			}), nil
+		case linux.S_IFCHR:
+			// Do not create synthetic overlayfs whiteout (0:0) devices;
+			// whiteouts should retain the host EPERM if unsupported.
+			if opts.DevMajor == 0 && opts.DevMinor == 0 {
+				break
+			}
+			kgid := creds.FilesystemKGID
+			if parent.inode.mode.Load()&linux.S_ISGID != 0 {
+				kgid = auth.KGID(parent.inode.gid.Load())
+			}
+			return fs.newSyntheticDentry(&createSyntheticOpts{
+				name:      name,
+				mode:      opts.Mode,
+				kuid:      creds.FilesystemKUID,
+				kgid:      kgid,
+				rdevMajor: opts.DevMajor,
+				rdevMinor: opts.DevMinor,
 			}), nil
 		}
 		// Retain error from gofer if synthetic file cannot be created internally.
@@ -1255,17 +1313,22 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 			return nil, linuxerr.EPERM
 		}
 	case linux.S_IFCHR:
-		emulate := false
-		switch d.inode.fs.opts.charDevicePolicy {
-		case charDevEmulatedOnly:
-			if !rp.VirtualFilesystem().IsDeviceRegistered(vfs.CharDevice, d.inode.rdevMajor, d.inode.rdevMinor) {
-				logUnimplementedCharDevOpenOnce.Do(func() {
-					log.Warningf("Opening character device %d:%d (%q), which the sentry does not implement; the open will fail with ENXIO. If you want to allow this device to be opened on the host instead, set flag --character-device-policy=prefer-emulated", d.inode.rdevMajor, d.inode.rdevMinor, d.loadName())
-				})
+		if d.inode.isSynthetic() && mnt.Options().Flags.NoDev {
+			return nil, linuxerr.EACCES
+		}
+		emulate := d.inode.isSynthetic()
+		if !emulate {
+			switch d.inode.fs.opts.charDevicePolicy {
+			case charDevEmulatedOnly:
+				if !rp.VirtualFilesystem().IsDeviceRegistered(vfs.CharDevice, d.inode.rdevMajor, d.inode.rdevMinor) {
+					logUnimplementedCharDevOpenOnce.Do(func() {
+						log.Warningf("Opening character device %d:%d (%q), which the sentry does not implement; the open will fail with ENXIO. If you want to allow this device to be opened on the host instead, set flag --character-device-policy=prefer-emulated", d.inode.rdevMajor, d.inode.rdevMinor, d.loadName())
+					})
+				}
+				emulate = true
+			case charDevPreferEmulated:
+				emulate = rp.VirtualFilesystem().IsDeviceRegistered(vfs.CharDevice, d.inode.rdevMajor, d.inode.rdevMinor)
 			}
-			emulate = true
-		case charDevPreferEmulated:
-			emulate = rp.VirtualFilesystem().IsDeviceRegistered(vfs.CharDevice, d.inode.rdevMajor, d.inode.rdevMinor)
 		}
 		if emulate {
 			return rp.VirtualFilesystem().OpenDeviceSpecialFile(ctx, mnt, &d.vfsd, vfs.CharDevice, d.inode.rdevMajor, d.inode.rdevMinor, opts)
@@ -1680,6 +1743,10 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if oldParent == newParent && oldName == newName {
 		return nil
 	}
+	if !exchange && replaced != nil && renamed.inode == replaced.inode {
+		// Renaming a hard link onto another link to the same inode is a no-op.
+		return nil
+	}
 	mntns := vfs.MountNamespaceFromContext(ctx)
 	defer mntns.DecRef(ctx)
 	handle, err := vfsObj.PrepareRenameDentry(mntns, &renamed.vfsd, replacedVFSD)
@@ -1688,12 +1755,38 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 
 	// Update the remote filesystem.
-	if !renamed.inode.isSynthetic() {
+	if exchange {
+		switch {
+		case !renamed.inode.isSynthetic() && !replaced.inode.isSynthetic():
+			if err := oldParent.inode.rename(ctx, oldName, newParent, newName, opts.Flags); err != nil {
+				vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+				return err
+			}
+		case !renamed.inode.isSynthetic() && replaced.inode.isSynthetic():
+			if newParent.inode.isSynthetic() {
+				vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+				return linuxerr.EOPNOTSUPP
+			}
+			if err := oldParent.inode.rename(ctx, oldName, newParent, newName, linux.RENAME_NOREPLACE); err != nil {
+				vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+				return err
+			}
+		case renamed.inode.isSynthetic() && !replaced.inode.isSynthetic():
+			if oldParent.inode.isSynthetic() {
+				vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+				return linuxerr.EOPNOTSUPP
+			}
+			if err := newParent.inode.rename(ctx, newName, oldParent, oldName, linux.RENAME_NOREPLACE); err != nil {
+				vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+				return err
+			}
+		}
+	} else if !renamed.inode.isSynthetic() {
 		if err := oldParent.inode.rename(ctx, oldName, newParent, newName, opts.Flags); err != nil {
 			vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
 			return err
 		}
-	} else if replaced != nil && !replaced.inode.isSynthetic() && !exchange {
+	} else if replaced != nil && !replaced.inode.isSynthetic() {
 		// We are replacing an existing real file with a synthetic one, so we
 		// need to unlink the former.
 		flags := uint32(0)
@@ -1779,6 +1872,8 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		// fs.unlinkAt() or invalidation since fs.renameMu has been locked for
 		// writing since before we obtained replaced.
 		if replaced.inode.isSynthetic() {
+			replaced.decLinks()
+			replaced.inode.ctime.Store(replaced.inode.fs.clock.Now().Nanoseconds())
 			newParent.syntheticChildren--
 			replaced.decRefNoCaching()
 		} else if replaced.hasEndpointRef {

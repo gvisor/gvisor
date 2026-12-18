@@ -230,7 +230,7 @@ func (d *dentry) prepareSaveRecursive(ctx context.Context, opts vfs.PrepareSaveO
 
 // beforeSave is invoked by stateify.
 func (d *dentry) beforeSave() {
-	if d.vfsd.IsDead() {
+	if d.vfsd.IsDead() && !d.inode.isSynthetic() {
 		if _, ok := d.inode.fs.savedDeletedOpenDentries[d]; !ok {
 			panic(fmt.Sprintf("gofer.dentry(%q).beforeSave: dead dentry is not saved in fs.savedDeletedOpenDentries (deleted=%t, synthetic=%t)", genericDebugPathname(d.inode.fs, d), d.isDeleted(), d.inode.isSynthetic()))
 		}

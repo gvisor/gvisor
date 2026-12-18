@@ -119,6 +119,11 @@ type createSyntheticOpts struct {
 
 	// pipe should be nil if the file being created is not a pipe.
 	pipe *pipe.VFSPipe
+
+	// rdevMajor and rdevMinor are the device numbers for a synthetic character
+	// device.
+	rdevMajor uint32
+	rdevMinor uint32
 }
 
 // newSyntheticDentry creates a synthetic file with the given name.
@@ -153,6 +158,10 @@ func (fs *filesystem) newSyntheticDentry(opts *createSyntheticOpts) *dentry {
 		child.inode.endpoint = opts.endpoint
 	case linux.S_IFIFO:
 		child.inode.pipe = opts.pipe
+	case linux.S_IFCHR:
+		child.inode.rdevMajor = opts.rdevMajor
+		child.inode.rdevMinor = opts.rdevMinor
+		child.inode.nlink = atomicbitops.FromUint32(1)
 	default:
 		panic(fmt.Sprintf("failed to create synthetic file of unrecognized type: %v", opts.mode.FileType()))
 	}

@@ -1019,6 +1019,9 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 		}
 		return &fd.vfsfd, nil
 	}
+	if (ftype == linux.S_IFCHR || ftype == linux.S_IFBLK) && mnt.Options().Flags.NoDev {
+		return nil, linuxerr.EACCES
+	}
 
 	layerVD, isUpper := d.topLayerInfo()
 	if ftype == linux.S_IFREG {

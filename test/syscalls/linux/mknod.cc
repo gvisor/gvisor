@@ -15,9 +15,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -284,6 +287,222 @@ TEST(MknodTest, SocketBindRacesWithOpenCreate) {
 TEST(MknodTest, SocketBindRacesWithOpenCreateExclusive) {
   RaceCreateWithOpenCreate(BindUnixSocket, S_IFSOCK, EADDRINUSE, O_EXCL);
 }
+
+#ifndef __Fuchsia__  // Fuchsia doesn't support caps.
+TEST(MknodTest, CharacterDeviceOnGofer) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_MKNOD)));
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(GetAbsoluteTestTmpdir())));
+
+  const std::string null_path = NewTempAbsPath();
+  ASSERT_THAT(mknod(null_path.c_str(), S_IFCHR | 0666, makedev(1, 3)),
+              SyscallSucceeds());
+
+  struct stat st;
+  ASSERT_THAT(stat(null_path.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISCHR(st.st_mode));
+  EXPECT_EQ(st.st_rdev, makedev(1, 3));
+
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(null_path, O_RDWR));
+  constexpr char kData[] = "hello";
+  EXPECT_THAT(WriteFd(fd.get(), kData, sizeof(kData) - 1),
+              SyscallSucceedsWithValue(sizeof(kData) - 1));
+  ASSERT_THAT(unlink(null_path.c_str()), SyscallSucceeds());
+
+  // Opening an unregistered character device must fail with ENXIO.
+  const std::string bogus_path = NewTempAbsPath();
+  ASSERT_THAT(mknod(bogus_path.c_str(), S_IFCHR | 0666, makedev(1, 255)),
+              SyscallSucceeds());
+  EXPECT_THAT(open(bogus_path.c_str(), O_RDWR), SyscallFailsWithErrno(ENXIO));
+  ASSERT_THAT(unlink(bogus_path.c_str()), SyscallSucceeds());
+
+  // Dropping CAP_MKNOD must reject character device creation with EPERM.
+  AutoCapability cap(CAP_MKNOD, false);
+  EXPECT_THAT(mknod(null_path.c_str(), S_IFCHR | 0666, makedev(1, 3)),
+              SyscallFailsWithErrno(EPERM));
+}
+
+TEST(MknodTest, CharacterDeviceOnGoferNoDev) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_MKNOD)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(GetAbsoluteTestTmpdir())));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const auto mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(dir.path(), dir.path(), "", MS_BIND, "", MNT_DETACH));
+  ASSERT_THAT(
+      mount("", dir.path().c_str(), "", MS_BIND | MS_REMOUNT | MS_NODEV, ""),
+      SyscallSucceeds());
+
+  const std::string dev = JoinPath(dir.path(), "null");
+  ASSERT_THAT(mknod(dev.c_str(), S_IFCHR | 0666, makedev(1, 3)),
+              SyscallSucceeds());
+  // Metadata-only O_PATH open must still succeed on a nodev mount.
+  const FileDescriptor opath_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(dev, O_PATH));
+  struct stat st;
+  ASSERT_THAT(fstat(opath_fd.get(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISCHR(st.st_mode));
+  // Opening for I/O must fail with EACCES on a nodev mount.
+  EXPECT_THAT(open(dev.c_str(), O_RDWR), SyscallFailsWithErrno(EACCES));
+  ASSERT_THAT(unlink(dev.c_str()), SyscallSucceeds());
+}
+
+TEST(MknodTest, CharacterDeviceOnGoferSetgid) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_MKNOD)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_CHOWN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)));
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(GetAbsoluteTestTmpdir())));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  ASSERT_THAT(chown(dir.path().c_str(), 0, 0), SyscallSucceeds());
+  ASSERT_THAT(chmod(dir.path().c_str(), S_ISGID | 0777), SyscallSucceeds());
+
+  const std::string dev = JoinPath(dir.path(), "null");
+  ScopedThread([&] {
+    ASSERT_THAT(syscall(SYS_setresgid, -1, 42, -1), SyscallSucceeds());
+    ASSERT_THAT(mknod(dev.c_str(), S_IFCHR | 0660, makedev(1, 3)),
+                SyscallSucceeds());
+  }).Join();
+
+  struct stat st;
+  ASSERT_THAT(stat(dev.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_gid, 0);
+  ASSERT_THAT(unlink(dev.c_str()), SyscallSucceeds());
+}
+
+TEST(MknodTest, CharacterDeviceOnGoferLinkAndRename) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_MKNOD)));
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(GetAbsoluteTestTmpdir())));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string first = JoinPath(dir.path(), "first");
+  const std::string second = JoinPath(dir.path(), "second");
+  const std::string reg = JoinPath(dir.path(), "reg");
+
+  ASSERT_THAT(mknod(first.c_str(), S_IFCHR | 0666, makedev(1, 3)),
+              SyscallSucceeds());
+  struct stat st_before;
+  ASSERT_THAT(stat(first.c_str(), &st_before), SyscallSucceeds());
+  usleep(20000);
+  ASSERT_THAT(link(first.c_str(), second.c_str()), SyscallSucceeds());
+
+  struct stat st;
+  ASSERT_THAT(stat(first.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_nlink, 2);
+  EXPECT_TRUE(st.st_ctim.tv_sec > st_before.st_ctim.tv_sec ||
+              (st.st_ctim.tv_sec == st_before.st_ctim.tv_sec &&
+               st.st_ctim.tv_nsec > st_before.st_ctim.tv_nsec));
+
+  // Ordinary rename between two hard links to the same inode is a no-op.
+  ASSERT_THAT(rename(first.c_str(), second.c_str()), SyscallSucceeds());
+  ASSERT_THAT(stat(first.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_nlink, 2);
+  ASSERT_THAT(stat(second.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_nlink, 2);
+
+  // Replacing one link with a regular file must decrement st_nlink.
+  const FileDescriptor reg_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(reg, O_CREAT | O_RDWR, 0666));
+  ASSERT_THAT(rename(reg.c_str(), second.c_str()), SyscallSucceeds());
+  ASSERT_THAT(stat(first.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_nlink, 1);
+
+  // Holding an O_PATH fd across the last unlink must report st_nlink == 0.
+  const FileDescriptor opath_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(first, O_PATH));
+  ASSERT_THAT(unlink(first.c_str()), SyscallSucceeds());
+  ASSERT_THAT(fstat(opath_fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_nlink, 0);
+}
+
+TEST(MknodTest, CharacterDeviceOnGoferRenameExchange) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_MKNOD)));
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(GetAbsoluteTestTmpdir())));
+
+  constexpr unsigned int kRenameExchange = 1 << 1;
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string dev = JoinPath(dir.path(), "dev");
+  const std::string reg = JoinPath(dir.path(), "reg");
+
+  ASSERT_THAT(mknod(dev.c_str(), S_IFCHR | 0666, makedev(1, 3)),
+              SyscallSucceeds());
+  ASSERT_NO_ERRNO(CreateWithContents(reg, "payload", 0666));
+
+  // Exchange with synthetic device as source and host-backed file as target.
+  ASSERT_THAT(syscall(SYS_renameat2, AT_FDCWD, dev.c_str(), AT_FDCWD,
+                      reg.c_str(), kRenameExchange),
+              SyscallSucceeds());
+  struct stat st;
+  ASSERT_THAT(stat(reg.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISCHR(st.st_mode));
+  EXPECT_EQ(st.st_rdev, makedev(1, 3));
+  ASSERT_THAT(stat(dev.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISREG(st.st_mode));
+  EXPECT_THAT(GetContents(dev), IsPosixErrorOkAndHolds("payload"));
+
+  // Exchange back with host-backed file as source and synthetic device as
+  // target.
+  ASSERT_THAT(syscall(SYS_renameat2, AT_FDCWD, dev.c_str(), AT_FDCWD,
+                      reg.c_str(), kRenameExchange),
+              SyscallSucceeds());
+  ASSERT_THAT(stat(dev.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISCHR(st.st_mode));
+  EXPECT_EQ(st.st_rdev, makedev(1, 3));
+  ASSERT_THAT(stat(reg.c_str(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISREG(st.st_mode));
+  EXPECT_THAT(GetContents(reg), IsPosixErrorOkAndHolds("payload"));
+}
+
+TEST(MknodTest, CharacterDeviceOnOverlayNoDev) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_MKNOD)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(GetAbsoluteTestTmpdir())));
+
+  const TempPath lower = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath upper = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath work = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath merged = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+
+  const std::string opts =
+      absl::StrFormat("lowerdir=%s,upperdir=%s,workdir=%s", lower.path(),
+                      upper.path(), work.path());
+  const auto mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("overlay", merged.path(), "overlay", MS_NODEV, opts, MNT_DETACH));
+
+  const std::string dev = JoinPath(merged.path(), "null");
+  ASSERT_THAT(mknod(dev.c_str(), S_IFCHR | 0666, makedev(1, 3)),
+              SyscallSucceeds());
+  // Metadata-only O_PATH open must still succeed on a nodev overlay mount.
+  const FileDescriptor opath_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(dev, O_PATH));
+  struct stat st;
+  ASSERT_THAT(fstat(opath_fd.get(), &st), SyscallSucceeds());
+  EXPECT_TRUE(S_ISCHR(st.st_mode));
+  // I/O open must fail with EACCES on the nodev overlay mount even though the
+  // gofer upper mount does not have MS_NODEV.
+  EXPECT_THAT(open(dev.c_str(), O_RDWR), SyscallFailsWithErrno(EACCES));
+  ASSERT_THAT(unlink(dev.c_str()), SyscallSucceeds());
+}
+#endif  // __Fuchsia__
 
 }  // namespace
 

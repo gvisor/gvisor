@@ -274,6 +274,8 @@ func (d *dentry) invalidate(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 // +checklocks:parent.childrenMu
 func (d *dentry) deleteSynthetic(parent *dentry, ds **[]*dentry) {
 	d.setDeleted()
+	d.decLinks()
+	d.inode.ctime.Store(d.inode.fs.clock.Now().Nanoseconds())
 	*ds = appendDentry(*ds, d)
 	parent.syntheticChildren--
 	parent.clearDirentsLocked()

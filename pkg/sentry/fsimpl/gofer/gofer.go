@@ -1515,7 +1515,7 @@ func (d *dentry) statTo(stat *linux.Statx) {
 	stat.Mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_UID | linux.STATX_GID | linux.STATX_ATIME | linux.STATX_MTIME | linux.STATX_CTIME | linux.STATX_INO | linux.STATX_SIZE | linux.STATX_BLOCKS
 	stat.Blksize = d.inode.blockSize.Load()
 	stat.Nlink = d.inode.nlink.Load()
-	if stat.Nlink == 0 {
+	if stat.Nlink == 0 && !d.inode.isSynthetic() {
 		// The remote filesystem doesn't support link count; just make
 		// something up. This is consistent with Linux, where
 		// fs/inode.c:inode_init_always() initializes link count to 1, and
@@ -2644,11 +2644,16 @@ func (d *dentry) incLinks() {
 
 // decLinks decrements link count.
 func (d *dentry) decLinks() {
-	if d.inode.nlink.Load() == 0 {
-		// The remote filesystem doesn't support link count.
-		return
+	for {
+		n := d.inode.nlink.Load()
+		if n == 0 {
+			// The remote filesystem doesn't support link count (or already 0).
+			return
+		}
+		if d.inode.nlink.CompareAndSwap(n, n-1) {
+			return
+		}
 	}
-	d.inode.nlink.Add(^uint32(0))
 }
 
 // fileDescription is embedded by gofer implementations of
