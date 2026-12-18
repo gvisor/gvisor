@@ -41,7 +41,7 @@ trap finish EXIT
 
 # Build the exported sources independently of the branch's Git history.
 declare -r go_output="${tmp_dir}/output"
-make build BAZEL_OPTIONS="" TARGETS="//:go_export"
+bazel build "$@" --remote_download_outputs=toplevel //:go_export
 unzip bazel-bin/go_export.zip -d "${go_output}"
 
 # We expect to have an existing go branch that we will use as the basis for this
@@ -56,11 +56,7 @@ go_branch=$( \
 )
 readonly go_branch
 
-# Check out go_branch in a detached worktree in the temporary directory. We move
-# there for convenience.
-declare repo_orig
-repo_orig="$(pwd)"
-readonly repo_orig
+# Check out go_branch in a detached worktree to prepare the merge commit.
 declare -r repo_new="${tmp_dir}/repository"
 
 # Setup the repository and add the new worktree.
@@ -81,25 +77,19 @@ cd "${repo_new}"
 git "${git_opts[@]}" merge --no-commit --strategy ours "${head}" || \
   git "${git_opts[@]}" merge --allow-unrelated-histories --no-commit --strategy ours "${head}"
 
-# Normalize the permissions on the old branch. Note that they should be
-# normalized if constructed by this tool, but we do so before the rsync.
-find . -type f -exec chmod 0644 {} \;
-find . -type d -exec chmod 0755 {} \;
-
-# Sync the exported tree, preserving the existing branch's Git metadata.
-rsync --recursive --delete \
-  --exclude .git \
-  "${go_output}/" .
-
-# Normalize permissions on files retained by rsync as well as new files.
-find . -type f -exec chmod 0644 {} \;
-find . -type d -exec chmod 0755 {} \;
+# Stage the export in the merge's index. Using the extracted tree also
+# stages deletions for paths that the export no longer contains.
+find "${go_output}" -type f -exec chmod 0644 {} +
+merge_git_dir=$(git rev-parse --absolute-git-dir)
+(
+  cd "${go_output}"
+  git "${git_opts[@]}" --git-dir="${merge_git_dir}" --work-tree=. add --all
+)
 
 # Update the current working set and commit.
 # If the current working commit has already been committed to the remote go
 # branch, then we have nothing to commit here. So allow empty commit. This can
 # occur when this script is run parallelly (via pull_request and push events)
 # and the push workflow finishes before the pull_request workflow can run this.
-git "${git_opts[@]}" add --all && \
-  git "${git_opts[@]}" commit --allow-empty -m "Merge ${head} (automated)" && \
+git "${git_opts[@]}" commit --allow-empty -m "Merge ${head} (automated)" && \
   git "${git_opts[@]}" branch -f go HEAD
