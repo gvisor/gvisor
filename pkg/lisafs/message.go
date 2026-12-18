@@ -183,6 +183,10 @@ const (
 	// ConnectWithGroups is analogous to connect(2) but it asks the server to
 	// connect with the provided effective uid/gid and supplementary groups.
 	ConnectWithGroups MID = 34
+
+	// SyncFS flushes the filesystem containing the mount root.
+	// The request and response are empty.
+	SyncFS MID = 35
 )
 
 const (

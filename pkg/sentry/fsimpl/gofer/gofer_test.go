@@ -235,6 +235,7 @@ func (s *recycledInoConnImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node
 	mountNode.IncRef()
 	fd := &recycledInoControlFD{connImpl: s, isRoot: true, stat: s.rootStat}
 	fd.Init(c, mountNode, linux.ModeDirectory, fd)
+	c.SetSyncFSRoot(fd.FD())
 	return fd.FD(), s.rootStat, -1, nil
 }
 
@@ -252,6 +253,7 @@ func (s *recycledInoConnImpl) SupportedMessages() []lisafs.MID {
 		lisafs.OpenAt,
 		lisafs.Close,
 		lisafs.Flush,
+		lisafs.SyncFS,
 	}
 }
 
@@ -265,6 +267,13 @@ type recycledInoControlFD struct {
 
 func (fd *recycledInoControlFD) FD() *lisafs.ControlFD { return &fd.ControlFD }
 func (fd *recycledInoControlFD) Close()                {}
+
+func (fd *recycledInoControlFD) SyncFS() error {
+	if !fd.isRoot {
+		return unix.EBADF
+	}
+	return unix.ENOSPC
+}
 
 func (fd *recycledInoControlFD) Stat() (lisafs.Statx, error) {
 	if fd.isRoot {
@@ -406,6 +415,39 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 	root := mntns.Root(ctx)
 	t.Cleanup(func() { root.DecRef(ctx) })
 	return ctx, creds, connImpl, vfsObj, root
+}
+
+// TestSyncFSWithoutOpenFiles checks that even with no open files we ask
+// the server to flush the filesystem and propagate its error. Saving the
+// sentry only needs to flush local state.
+func TestSyncFSWithoutOpenFiles(t *testing.T) {
+	ctx, _, _, _, root := mountTestLisafsFS(t, lisafs.Statx{})
+	fs := root.Mount().Filesystem().Impl().(*filesystem)
+	if err := fs.Sync(ctx); !errors.Is(err, unix.ENOSPC) {
+		t.Errorf("Sync: got %v, want ENOSPC", err)
+	}
+	fs.iopts.UniqueID.Path = "/test"
+	if err := fs.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
+		t.Errorf("PrepareSave: %v", err)
+	}
+}
+
+// A subdirectory attach must keep the export root open for SyncFS even
+// after all queued intermediate closes have reached the server.
+func TestSyncFSSubdirectory(t *testing.T) {
+	target := lisafs.Statx{
+		Mask: linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO,
+		Mode: linux.S_IFDIR | 0755,
+		Ino:  2,
+	}
+	ctx, _, _, _, root := mountTestLisafsFSWithOpts(t, target, "aname=/target")
+	fs := root.Mount().Filesystem().Impl().(*filesystem)
+	if err := fs.client.FlushCloses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(ctx); !errors.Is(err, unix.ENOSPC) {
+		t.Errorf("Sync after subdirectory attach: got %v, want ENOSPC", err)
+	}
 }
 
 // TestOpenAtRecycledInoTypeChange reproduces host inode number recycling across

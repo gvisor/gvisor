@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"slices"
+	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -59,6 +60,10 @@ type Connection struct {
 
 	// mounted is true during a Mount RPC and after a successful one.
 	mounted atomicbitops.Bool
+
+	// syncRoot is a non-owning pointer to the mount root. SyncFS acquires
+	// a reference for the duration of each call.
+	syncRoot atomic.Pointer[ControlFD]
 
 	// maxMessageSize is the cached value of impl.MaxMessageSize().
 	maxMessageSize uint32
@@ -101,6 +106,14 @@ type Connection struct {
 	nextFDID FDID
 }
 
+// SetSyncFSRoot registers the mount root for SyncFS without taking a reference.
+// Call it once on successful Mount if the root supports SyncFS.
+func (c *Connection) SetSyncFSRoot(root *ControlFD) {
+	if int(SyncFS) < len(c.supported) && c.supported[SyncFS] {
+		c.syncRoot.Store(root)
+	}
+}
+
 // CreateConnection initializes a new connection which will be mounted at
 // mountPath. The connection must be started separately.
 func (s *Server) CreateConnection(sock *unet.Socket, mountPath string, opts ConnectionOpts, impl ConnectionImpl) (*Connection, error) {
@@ -134,7 +147,7 @@ func (s *Server) CreateConnection(sock *unet.Socket, mountPath string, opts Conn
 	supportedMs := impl.SupportedMessages()
 	c.supported = make([]bool, slices.Max(supportedMs)+1)
 	for _, m := range supportedMs {
-		c.supported[m] = true
+		c.supported[m] = m != SyncFS || (!opts.Readonly && !opts.DisableSyncFS)
 	}
 
 	alloc, err := flipcall.NewPacketWindowAllocator()

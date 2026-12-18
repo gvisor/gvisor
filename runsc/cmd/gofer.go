@@ -397,6 +397,7 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		UDSCreateEnabled: udsCreateEnabled,
 		ProfileEnabled:   profileOpts.Enabled(),
 		HostFS:           hostFS,
+		SyncFSEnabled:    configureSyncFS(cfgs, unix.Statfs),
 		ProcSelfFD:       uint32(procSelfFD),
 		CgoEnabled:       config.CgoEnabled,
 		VendorSyscalls:   filter.HostVendorSyscalls(),
@@ -417,6 +418,7 @@ type connectionConfig struct {
 	ioFD             int
 	mountPath        string
 	readonly         bool
+	syncFS           bool
 	nonDir           bool
 	suppressDirectFS bool
 	mount            *specs.Mount
@@ -425,6 +427,31 @@ type connectionConfig struct {
 	// container mount whose destination happens to be "/dev" is not a dev
 	// gofer connection.
 	devGofer bool
+}
+
+// configureSyncFS selects the exports that can sync their host filesystem
+// and reports whether the gofer needs syncfs, even with directfs.
+func configureSyncFS(cfgs []connectionConfig, statfs func(string, *unix.Statfs_t) error) bool {
+	enabled := false
+	for i := range cfgs {
+		cfg := &cfgs[i]
+		cfg.syncFS = false
+		if cfg.readonly || cfg.devGofer {
+			continue
+		}
+		// A bind can inherit ST_RDONLY from its source. Don't mark the
+		// entire connection read-only: submounts may still be writable.
+		var st unix.Statfs_t
+		if err := statfs(cfg.mountPath, &st); err != nil {
+			log.Warningf("Disabling SyncFS for %q: statfs: %v", cfg.mountPath, err)
+			continue
+		}
+		if st.Flags&unix.ST_RDONLY == 0 {
+			cfg.syncFS = true
+			enabled = true
+		}
+	}
+	return enabled
 }
 
 // hostFSAccess returns the access to the host filesystem that the gofer needs
@@ -622,6 +649,9 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 			}
 			connImpl = fsgofer.NewConnectionImpl(connConf)
 			connOpts = fsgofer.ConnectionOpts(cfg.readonly)
+		}
+		if !cfg.syncFS {
+			connOpts.DisableSyncFS = true
 		}
 		sock := sandboxsetup.NewSocket(cfg.ioFD)
 		conn, err := server.CreateConnection(sock, cfg.mountPath, connOpts, connImpl)

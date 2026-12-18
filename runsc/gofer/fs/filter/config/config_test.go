@@ -41,6 +41,7 @@ func TestOptionsConfigKey(t *testing.T) {
 		"UDSOpenEnabled":   func(opt *Options) { opt.UDSOpenEnabled = !opt.UDSOpenEnabled },
 		"UDSCreateEnabled": func(opt *Options) { opt.UDSCreateEnabled = !opt.UDSCreateEnabled },
 		"ProfileEnabled":   func(opt *Options) { opt.ProfileEnabled = !opt.ProfileEnabled },
+		"SyncFSEnabled":    func(opt *Options) { opt.SyncFSEnabled = !opt.SyncFSEnabled },
 		"HostFS":           func(opt *Options) { opt.HostFS = (opt.HostFS + 1) % (HostFSReadWrite + 1) },
 		"CgoEnabled":       func(opt *Options) { opt.CgoEnabled = !opt.CgoEnabled },
 		"ExtraRules": func(opt *Options) {
@@ -115,6 +116,15 @@ func TestPrecompiledPrograms(t *testing.T) {
 			t.Errorf("programs %d and %d have the same name: %q", prev, i, program.Name)
 		}
 		byName[program.Name] = i
+	}
+	// A writable-looking file bind can inherit a read-only mount.
+	for _, access := range []HostFSAccess{HostFSNone, HostFSReadOnly, HostFSReadWriteExistingFiles, HostFSReadWrite} {
+		for _, enabled := range []bool{false, true} {
+			opt := Options{HostFS: access, SyncFSEnabled: enabled}
+			if _, ok := byName[opt.ConfigKey()]; !ok {
+				t.Errorf("missing precompiled program for %v", opt.ConfigKey())
+			}
+		}
 	}
 	for _, opt := range optionsToPrecompile() {
 		i, found := byName[opt.ConfigKey()]
@@ -318,6 +328,17 @@ func TestRPCSyscalls(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSyncFS(t *testing.T) {
+	for _, hostFS := range []HostFSAccess{HostFSNone, HostFSReadOnly, HostFSReadWriteExistingFiles, HostFSReadWrite} {
+		for _, enabled := range []bool{false, true} {
+			prog := compileFilter(t, Options{HostFS: hostFS, SyncFSEnabled: enabled})
+			if got := filterAllows(t, prog, unix.SYS_SYNCFS, [6]uint64{10}); got != enabled {
+				t.Errorf("HostFS=%v, SyncFSEnabled=%t: syncfs allowed=%t", hostFS, enabled, got)
+			}
+		}
 	}
 }
 

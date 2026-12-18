@@ -73,6 +73,14 @@ func optionsToPrecompile() []Options {
 			return []Options{readWrite, readWriteExistingFiles, readOnly, none}
 		},
 
+		// Writable directfs mounts need syncfs even with HostFSNone.
+		// Conversely, a device gofer alone needs HostFSReadWrite but not syncfs.
+		func(opt Options) []Options {
+			writable := opt
+			writable.SyncFSEnabled = true
+			return []Options{opt, writable}
+		},
+
 		// Expand the sets of vendor syscalls that may be available.
 		func(opt Options) []Options {
 			noVendorSyscalls := opt

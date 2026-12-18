@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/gofer/fs/filter"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -163,6 +164,42 @@ func TestResolveSymlinksLoop(t *testing.T) {
 	}
 	if _, err := sandboxsetup.ResolveSymlinks(root, "loop1"); err == nil {
 		t.Errorf("ResolveSymlinks() should have failed")
+	}
+}
+
+func TestConfigureSyncFS(t *testing.T) {
+	statfs := func(path string, st *unix.Statfs_t) error {
+		switch path {
+		case "/inherited":
+			st.Flags = unix.ST_RDONLY
+		case "/writable":
+		case "/missing":
+			return unix.ENOENT
+		default:
+			t.Fatalf("unexpected statfs(%q)", path)
+		}
+		return nil
+	}
+	cfgs := []connectionConfig{
+		{mountPath: "/inherited", nonDir: true},
+		{mountPath: "/missing"},
+		{mountPath: "/readonly", readonly: true},
+		{mountPath: "/dev", devGofer: true},
+		{mountPath: "/writable"},
+	}
+	if configureSyncFS(cfgs[:4], statfs) {
+		t.Error("enabled syncfs without a writable export")
+	}
+	if !configureSyncFS(cfgs, statfs) || !cfgs[4].syncFS {
+		t.Error("missing syncfs for writable export")
+	}
+	for _, cfg := range cfgs[:4] {
+		if cfg.syncFS {
+			t.Errorf("unexpected SyncFS for %+v", cfg)
+		}
+	}
+	if cfgs[0].readonly {
+		t.Error("marked the whole tree read-only")
 	}
 }
 
