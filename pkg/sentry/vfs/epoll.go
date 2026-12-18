@@ -261,6 +261,12 @@ func (ep *EpollInstance) AddInterest(file *FileDescription, num int32, event lin
 		if subep.mightPoll(ep) {
 			return linuxerr.ELOOP
 		}
+		// Linux: fs/eventpoll.c:ep_loop_check() also counts how deeply ep is
+		// nested within other epoll instances, so that the total chain of
+		// epoll instances after this addition stays within EP_MAX_NESTS.
+		if subep.nestedDepth(0)+1+ep.upwardsDepth(0) > epMaxNests {
+			return linuxerr.ELOOP
+		}
 	}
 
 	ep.interestMu.Lock()
@@ -309,8 +315,57 @@ func (ep *EpollInstance) AddInterest(file *FileDescription, num int32, event lin
 	return nil
 }
 
+// epMaxNests is the maximum number of epoll-to-epoll links in a chain.
+//
+// Linux: fs/eventpoll.c:EP_MAX_NESTS
+const epMaxNests = 4
+
 func (ep *EpollInstance) mightPoll(ep2 *EpollInstance) bool {
-	return ep.mightPollRecursive(ep2, 4) // Linux: fs/eventpoll.c:EP_MAX_NESTS
+	return ep.mightPollRecursive(ep2, epMaxNests)
+}
+
+// nestedDepth returns the length of the longest chain of epoll instances
+// polled by ep, or a value greater than epMaxNests if it is longer than that.
+//
+// Preconditions: epollCycleMu must be locked.
+func (ep *EpollInstance) nestedDepth(depth int) int {
+	var children []*EpollInstance
+	ep.interestMu.Lock()
+	for key := range ep.interest {
+		if nextep, ok := key.file.impl.(*EpollInstance); ok {
+			children = append(children, nextep)
+		}
+	}
+	ep.interestMu.Unlock()
+	result := 0
+	for _, nextep := range children {
+		if depth >= epMaxNests {
+			return epMaxNests + 1
+		}
+		result = max(result, nextep.nestedDepth(depth+1)+1)
+	}
+	return result
+}
+
+// upwardsDepth returns the length of the longest chain of epoll instances
+// polling ep, or a value greater than epMaxNests if it is longer than that.
+//
+// Preconditions: epollCycleMu must be locked.
+func (ep *EpollInstance) upwardsDepth(depth int) int {
+	var parents []*EpollInstance
+	ep.vfsfd.epollMu.Lock()
+	for epi := range ep.vfsfd.epolls {
+		parents = append(parents, epi.epoll)
+	}
+	ep.vfsfd.epollMu.Unlock()
+	result := 0
+	for _, parent := range parents {
+		if depth >= epMaxNests {
+			return epMaxNests + 1
+		}
+		result = max(result, parent.upwardsDepth(depth+1)+1)
+	}
+	return result
 }
 
 func (ep *EpollInstance) mightPollRecursive(ep2 *EpollInstance, remainingRecursion int) bool {

@@ -605,6 +605,30 @@ TEST(EpollTest, CycleOfThreeDisallowed) {
               SyscallFailsWithErrno(ELOOP));
 }
 
+// Linux: fs/eventpoll.c:EP_MAX_NESTS limits a chain of epoll instances to 4
+// links, regardless of the order in which the links are added.
+TEST(EpollTest, NestingDepthLimited) {
+  for (const auto& order : std::vector<std::vector<int>>{
+           {0, 1, 2, 3, 4}, {4, 3, 2, 1, 0}, {0, 1, 3, 4, 2}}) {
+    std::vector<FileDescriptor> epollfds;
+    for (int i = 0; i < 6; i++) {
+      epollfds.push_back(ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD()));
+    }
+    for (size_t n = 0; n < order.size() - 1; n++) {
+      int i = order[n];
+      ASSERT_NO_ERRNO(RegisterEpollFD(epollfds[i].get(), epollfds[i + 1].get(),
+                                      EPOLLIN, kMagicConstant));
+    }
+    int i = order.back();
+    struct epoll_event event;
+    event.events = EPOLLIN;
+    event.data.u64 = kMagicConstant;
+    EXPECT_THAT(epoll_ctl(epollfds[i].get(), EPOLL_CTL_ADD,
+                          epollfds[i + 1].get(), &event),
+                SyscallFailsWithErrno(ELOOP));
+  }
+}
+
 TEST(EpollTest, CloseFile) {
   auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
   auto eventfd = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
