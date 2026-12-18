@@ -161,11 +161,13 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		envv:                 mm.envv,
 		auxv:                 append(arch.Auxv(nil), mm.auxv...),
 		// IncRef'd below, once we know that there isn't an error.
-		executable:        mm.executable,
-		dumpability:       atomicbitops.FromInt32(mm.dumpability.Load()),
-		userNS:            mm.userNS,
-		aioManager:        aioManager{contexts: make(map[uint64]*AIOContext)},
-		vdsoSigReturnAddr: mm.vdsoSigReturnAddr,
+		executable:               mm.executable,
+		dumpability:              atomicbitops.FromInt32(mm.dumpability.Load()),
+		userNS:                   mm.userNS,
+		aioManager:               aioManager{contexts: make(map[uint64]*AIOContext)},
+		vdsoSigReturnAddr:        mm.vdsoSigReturnAddr,
+		membarrierPrivateEnabled: atomicbitops.FromUint32(mm.membarrierPrivateEnabled.Load()),
+		membarrierRSeqEnabled:    atomicbitops.FromUint32(mm.membarrierRSeqEnabled.Load()),
 	}
 
 	// Copy vmas.
