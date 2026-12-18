@@ -69,14 +69,23 @@ func (pc *passContext) addFailures(pos token.Pos, s string) {
 	}
 }
 
-// addExemption adds an exemption.
-func (pc *passContext) addExemption(pos token.Pos) {
-	pc.exemptions[pc.positionKey(pos)] = struct{}{}
+// forceAt records when a force annotation changes analysis at pos.
+func (pc *passContext) forceAt(pos token.Pos) bool {
+	key := pc.positionKey(pos)
+	if _, ok := pc.forced[key]; !ok {
+		return false
+	}
+	pc.forced[key] = token.NoPos
+	return true
 }
 
-// addForce adds a force annotation.
-func (pc *passContext) addForce(pos token.Pos) {
-	pc.forced[pc.positionKey(pos)] = struct{}{}
+// markExemptionUsed retains the suppression for later analysis visits.
+func (pc *passContext) markExemptionUsed(key positionKey) bool {
+	if _, ok := pc.exemptions[key]; !ok {
+		return false
+	}
+	pc.exemptions[key] = token.NoPos
+	return true
 }
 
 // maybeFail checks a potential failure against a specific failure map.
@@ -91,7 +100,7 @@ func (pc *passContext) maybeFail(pos token.Pos, fmtStr string, args ...any) {
 			return
 		}
 	}
-	if _, ok := pc.exemptions[pc.positionKey(pos)]; ok {
+	if pc.markExemptionUsed(pc.positionKey(pos)) {
 		return // Ignored, not counted.
 	}
 	if !enableWrappers && !pos.IsValid() {
@@ -137,8 +146,8 @@ func (pc *passContext) extractLineFailures() {
 			for _, c := range cg.List {
 				pc.extractAnnotations(c.Text, map[string]func(string){
 					checkLocksFail:   func(p string) { pc.addFailures(c.Pos(), p) },
-					checkLocksIgnore: func(string) { pc.addExemption(c.Pos()) },
-					checkLocksForce:  func(string) { pc.addForce(c.Pos()) },
+					checkLocksIgnore: func(string) { pc.exemptions[pc.positionKey(c.Pos())] = c.Pos() },
+					checkLocksForce:  func(string) { pc.forced[pc.positionKey(c.Pos())] = c.Pos() },
 				})
 			}
 		}

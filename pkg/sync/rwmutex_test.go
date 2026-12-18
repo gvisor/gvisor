@@ -174,7 +174,7 @@ func TestRWTryLockUnlock(t *testing.T) {
 	if !rwm.TryLock() {
 		t.Fatal("failed to acquire lock")
 	}
-	rwm.Unlock() // +checklocksforce
+	rwm.Unlock()
 	if !rwm.TryLock() {
 		t.Fatal("failed to acquire lock after unlock")
 	}
