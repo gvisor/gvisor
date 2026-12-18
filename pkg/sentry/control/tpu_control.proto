@@ -23,6 +23,15 @@ enum ControlAction {
   ACTION_RESTORE = 3;
   ACTION_UNLOCK = 4;
   ACTION_GETSTATE = 5;
+  // Reattaches TPU VFIO devices and mesh without restoring HBM, returning the
+  // guest VFIO device path to opaque device identifier mapping. If any device
+  // does not match its expected identity, the runtime returns success = false
+  // alongside the observed mapping so the sandbox can issue ACTION_DETACH
+  // across all tasks, remap VFIO groups, and retry ACTION_REATTACH.
+  ACTION_REATTACH = 6;
+  // Detaches hardware drivers and mesh opened by ACTION_REATTACH without
+  // modifying saved HBM state, returning all tasks to STATE_DETACHED.
+  ACTION_DETACH = 7;
 }
 
 enum RuntimeState {
@@ -32,6 +41,8 @@ enum RuntimeState {
   STATE_DETACHED = 3;   // Safe to snapshot
   STATE_RESTORING = 4;  // Hydrating TPU state
   STATE_FAULTED = 5;    // Unrecoverable error
+  STATE_REATTACHED =
+      6;  // Devices reattached and verified; ready for HBM restore
 }
 
 // Prevents migration mismatches
@@ -64,6 +75,12 @@ message ControlResponse {
     CheckpointTelemetry checkpoint_stats = 5;
     RestoreTelemetry restore_stats = 6;
   }
+
+  // Maps guest VFIO device paths (e.g. "/dev/vfio/0") to runtime-defined
+  // opaque device identifiers so the sandbox kernel can preserve
+  // device-to-hardware bindings across checkpoint/restore without
+  // hardware-specific knowledge.
+  map<string, string> vfio_dev_path_to_opaque_id = 7;
 }
 
 message CheckpointTelemetry {}

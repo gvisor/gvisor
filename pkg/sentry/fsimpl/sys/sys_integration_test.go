@@ -648,6 +648,7 @@ func TestTPUCompleteRestoreRemappedIOMMUGroups(t *testing.T) {
 		{pciAddr: "0000:00:02.0", group: "0", vfio: ""},
 		{pciAddr: "0000:00:04.0", group: "4", vfio: "vfio0"},
 		{pciAddr: "0000:00:05.0", group: "5", vfio: "vfio1"},
+		{pciAddr: "0000:00:06.0", group: "6", vfio: "vfio2"},
 	}
 	for _, dev := range hostDevs {
 		devDir := path.Join(pciPath0, dev.pciAddr)
@@ -675,47 +676,56 @@ func TestTPUCompleteRestoreRemappedIOMMUGroups(t *testing.T) {
 	s := newTestSystem(t, sysfsTestDir)
 	defer s.Destroy()
 
-	// Remap guest group 0 -> host group 5 (0000:00:05.0) and
-	// guest group 1 -> host group 4 (0000:00:04.0).
+	// Remap guest group 0 -> host group 5 (0000:00:05.0),
+	// guest group 1 -> host group 4 (0000:00:04.0), and idle
+	// guest group 2 -> host group 6 (0000:00:06.0).
 	dr := &vfio.TPUDeviceRemapping{
-		NewGroupByOldGroup: map[uint32]uint32{0: 5, 1: 4},
-		OldGroupByNewGroup: map[uint32]uint32{5: 0, 4: 1},
+		NewGroupByOldGroup: map[uint32]uint32{0: 5, 1: 4, 2: 6},
+		OldGroupByNewGroup: map[uint32]uint32{5: 0, 4: 1, 6: 2},
 	}
 	restoreCtx := context.WithValue(s.Ctx, vfio.CtxTPUDeviceRemapping, dr)
 	if err := s.VFS.CompleteRestore(restoreCtx, &vfs.CompleteRestoreOptions{}); err != nil {
 		t.Fatalf("CompleteRestore failed: %v", err)
 	}
 
-	for _, tc := range []struct {
-		guestGroup string
-		pciAddr    string
-	}{
-		{guestGroup: "0", pciAddr: "0000:00:05.0"},
-		{guestGroup: "1", pciAddr: "0000:00:04.0"},
-	} {
-		// /sys/kernel/iommu_groups/<guestGroup>/devices should contain the target host BDF.
-		pop := s.PathOpAtRoot(path.Join("kernel", "iommu_groups", tc.guestGroup, "devices"))
-		s.AssertAllDirentTypes(s.ListDirents(pop), map[string]testutil.DirentType{
-			tc.pciAddr: linux.DT_LNK,
-		})
-		// /sys/bus/pci/devices/<hostBDF>/iommu_group should point to <guestGroup>.
-		linkPop := s.PathOpAtRoot(path.Join("bus", "pci", "devices", tc.pciAddr, "iommu_group"))
-		got, err := s.VFS.ReadlinkAt(s.Ctx, s.Creds, linkPop)
-		if err != nil {
-			t.Fatalf("ReadlinkAt(%q) failed: %v", tc.pciAddr, err)
+	assertMapping := func(expected map[string]string) {
+		t.Helper()
+		for guestGroup, pciAddr := range expected {
+			pop := s.PathOpAtRoot(path.Join("kernel", "iommu_groups", guestGroup, "devices"))
+			s.AssertAllDirentTypes(s.ListDirents(pop), map[string]testutil.DirentType{
+				pciAddr: linux.DT_LNK,
+			})
+			linkPop := s.PathOpAtRoot(path.Join("bus", "pci", "devices", pciAddr, "iommu_group"))
+			got, err := s.VFS.ReadlinkAt(s.Ctx, s.Creds, linkPop)
+			if err != nil {
+				t.Fatalf("ReadlinkAt(%q) failed: %v", pciAddr, err)
+			}
+			if want := "../../../kernel/iommu_groups/" + guestGroup; got != want {
+				t.Errorf("ReadlinkAt(%q) = %q, want %q", pciAddr, got, want)
+			}
 		}
-		want := "../../../kernel/iommu_groups/" + tc.guestGroup
-		if got != want {
-			t.Errorf("ReadlinkAt(%q) = %q, want %q", tc.pciAddr, got, want)
+		// The unrelated host device (0000:00:02.0) in shadowed host group 0 must
+		// not advertise an iommu_group symlink pointing at guest group 0.
+		shadowedLinkPop := s.PathOpAtRoot(path.Join("bus", "pci", "devices", "0000:00:02.0", "iommu_group"))
+		if target, err := s.VFS.ReadlinkAt(s.Ctx, s.Creds, shadowedLinkPop); !errors.Is(err, linuxerr.ENOENT) {
+			t.Errorf("ReadlinkAt(0000:00:02.0/iommu_group) = (%q, %v), want ENOENT", target, err)
 		}
 	}
 
-	// The unrelated host device (0000:00:02.0) in shadowed host group 0 must
-	// not advertise an iommu_group symlink pointing at guest group 0 (which now
-	// belongs to 0000:00:05.0).
-	shadowedLinkPop := s.PathOpAtRoot(path.Join("bus", "pci", "devices", "0000:00:02.0", "iommu_group"))
-	if target, err := s.VFS.ReadlinkAt(s.Ctx, s.Creds, shadowedLinkPop); !errors.Is(err, linuxerr.ENOENT) {
-		t.Errorf("ReadlinkAt(0000:00:02.0/iommu_group) = (%q, %v), want ENOENT", target, err)
+	assertMapping(map[string]string{"0": "0000:00:05.0", "1": "0000:00:04.0", "2": "0000:00:06.0"})
+
+	// Dynamically re-remap via RemapTPUProxyPaths (simulating post-ACTION_REATTACH
+	// swap of active groups 0 <-> 1 while preserving idle guest group 2 -> host 6).
+	dr2 := &vfio.TPUDeviceRemapping{
+		NewGroupByOldGroup: map[uint32]uint32{0: 4, 1: 5, 2: 6},
+		OldGroupByNewGroup: map[uint32]uint32{4: 0, 5: 1, 6: 2},
+	}
+	if err := sys.RemapTPUProxyPaths(s.Ctx, s.VFS, dr2); err != nil {
+		t.Fatalf("RemapTPUProxyPaths failed: %v", err)
+	}
+	assertMapping(map[string]string{"0": "0000:00:04.0", "1": "0000:00:05.0", "2": "0000:00:06.0"})
+	if _, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot("devices/system/cpu/online"), &vfs.StatOptions{}); err != nil {
+		t.Fatalf("StatAt(devices/system/cpu/online) after RemapTPUProxyPaths failed: %v", err)
 	}
 
 	// Register VFIO devices 0 and 1 in a savable VFS and save/load it under

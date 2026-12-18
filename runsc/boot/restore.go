@@ -666,6 +666,7 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	}
 	l.k.SetSaver(l)
+	recordRestoredTPUOwnerKeys(ctx, l.k)
 	l.createNvproxyDeviceFilesAfterRestore(ctx)
 
 	// Refresh the control server with the newly created kernel.

@@ -254,3 +254,26 @@ func TestMakeTPUDeviceRemappingRejectsExtraRestoredDevices(t *testing.T) {
 		t.Fatal("makeTPUDeviceRemapping succeeded with unexpected new container owner, want error")
 	}
 }
+
+func TestMakeTPUDeviceRemappingPopulatesOwnerKeys(t *testing.T) {
+	oldIDs := []vfio.TPUDeviceRemapID{
+		{ContainerName: "a", BDF: "0000:00:01.0", GroupNum: 0},
+		{ContainerName: "a", BDF: "0000:00:02.0", GroupNum: 1},
+		{ContainerName: "b", BDF: "0000:00:02.0", GroupNum: 1},
+	}
+	newIDs := []vfio.TPUDeviceRemapID{
+		{ContainerName: "a", BDF: "0000:00:04.0", GroupNum: 4},
+		{ContainerName: "a", BDF: "0000:00:05.0", GroupNum: 5},
+		{ContainerName: "b", BDF: "0000:00:05.0", GroupNum: 5},
+	}
+	dr, err := makeTPUDeviceRemapping(oldIDs, newIDs)
+	if err != nil {
+		t.Fatalf("makeTPUDeviceRemapping failed: %v", err)
+	}
+	if dr.OwnerKeyByOldGroup[0] != "a" {
+		t.Errorf("OwnerKeyByOldGroup[0] = %q, want %q", dr.OwnerKeyByOldGroup[0], "a")
+	}
+	if dr.OwnerKeyByOldGroup[1] != "a\x00b" {
+		t.Errorf("OwnerKeyByOldGroup[1] = %q, want %q", dr.OwnerKeyByOldGroup[1], "a\x00b")
+	}
+}

@@ -23,10 +23,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/opencontainers/runtime-spec/specs-go"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/state"
@@ -87,6 +88,12 @@ func (r *restorer) prepareTPURestoreContextLocked(ctx context.Context, l *Loader
 		}
 	}
 	return ctx, nil
+}
+
+func recordRestoredTPUOwnerKeys(ctx context.Context, k *kernel.Kernel) {
+	if dr := vfio.TPUDeviceRemappingFromContext(ctx); dr != nil && len(dr.OwnerKeyByOldGroup) > 0 {
+		control.SetRestoredTPUOwnerKeys(k, dr.OwnerKeyByOldGroup)
+	}
 }
 
 func getTPUDeviceRemapIDs(ctx context.Context, k *kernel.Kernel, specs map[string]*specs.Spec, guestByHost map[uint32]uint32) ([]vfio.TPUDeviceRemapID, error) {
@@ -291,6 +298,7 @@ func makeTPUDeviceRemapping(oldIDs, newIDs []vfio.TPUDeviceRemapID) (*vfio.TPUDe
 		NewGroupByOldGroup: make(map[uint32]uint32),
 		OldGroupByNewGroup: make(map[uint32]uint32),
 		NewGroupByNewBDF:   make(map[string]uint32),
+		OwnerKeyByOldGroup: make(map[uint32]string),
 	}
 	for _, ownerKey := range slices.Sorted(maps.Keys(oldByOwners)) {
 		oldList := oldByOwners[ownerKey]
@@ -317,6 +325,7 @@ func makeTPUDeviceRemapping(oldIDs, newIDs []vfio.TPUDeviceRemapID) (*vfio.TPUDe
 			dr.NewGroupByOldGroup[oldDev.groupNum] = newDev.groupNum
 			dr.OldGroupByNewGroup[newDev.groupNum] = oldDev.groupNum
 			dr.NewGroupByNewBDF[newDev.bdf] = newDev.groupNum
+			dr.OwnerKeyByOldGroup[oldDev.groupNum] = ownerKey
 		}
 	}
 	return dr, nil

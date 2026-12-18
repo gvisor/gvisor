@@ -61,6 +61,7 @@ go_library(
         "//pkg/sentry/fdimport",
         "//pkg/sentry/fsimpl/host",
         "//pkg/sentry/fsimpl/pipefs",
+        "//pkg/sentry/fsimpl/sys",
         "//pkg/sentry/fsimpl/user",
         "//pkg/sentry/fsmetric",
         "//pkg/sentry/kernel",
@@ -101,6 +102,7 @@ go_test(
     ],
     embed = [":control"],
     deps = [
+        ":tpu_control_proto_go_proto",
         "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/errors/linuxerr",
@@ -110,6 +112,7 @@ go_test(
         "//pkg/sentry/contexttest",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/ktime",
         "//pkg/sentry/pgalloc",

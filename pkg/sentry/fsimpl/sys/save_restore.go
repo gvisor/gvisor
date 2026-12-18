@@ -50,19 +50,9 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	}
 	creds := auth.CredentialsFromContext(ctx)
 
-	if err := fs.removeSysDir(ctx, "class"); err != nil {
-		return err
-	}
-	if err := fs.removeSysDir(ctx, "devices"); err != nil {
-		return err
-	}
-	if err := fs.removeSysDir(ctx, "bus"); err != nil {
-		return err
-	}
-	if err := fs.removeSysDir(ctx, "kernel"); err != nil {
-		return err
-	}
-
+	// Build all replacement subtrees before removing the existing directories
+	// so errors leave the existing /sys tree intact and the swap window is
+	// minimal.
 	classSub := map[string]kernfs.Inode{
 		"power_supply": fs.newDir(ctx, creds, defaultSysDirMode, nil),
 	}
@@ -117,18 +107,53 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	}
 	kernelSub["iommu_groups"] = fs.newDir(ctx, creds, defaultSysDirMode, iommuGroups)
 
-	fs.root.OrderedChildren.Populate(map[string]kernfs.Inode{
+	newChildren := map[string]kernfs.Inode{
 		"class":   fs.newDir(ctx, creds, defaultSysDirMode, classSub),
 		"devices": fs.newDir(ctx, creds, defaultSysDirMode, devicesSub),
 		"bus":     fs.newDir(ctx, creds, defaultSysDirMode, busSub),
 		"kernel":  fs.newDir(ctx, creds, defaultSysDirMode, kernelSub),
-	})
+	}
+
+	for _, name := range []string{"class", "devices", "bus", "kernel"} {
+		if err := fs.removeSysDir(ctx, name); err != nil {
+			for _, child := range newChildren {
+				child.DecRef(ctx)
+			}
+			return err
+		}
+	}
+	fs.root.OrderedChildren.Populate(newChildren)
 	return nil
 }
 
 func (fs *filesystem) removeSysDir(ctx context.Context, name string) error {
+	if err := fs.root.OrderedChildren.RemoveStatic(ctx, name); err != nil {
+		return err
+	}
 	if rootD := fs.RootDentry(); rootD != nil {
 		rootD.InvalidateChild(ctx, name)
 	}
-	return fs.root.OrderedChildren.RemoveStatic(ctx, name)
+	return nil
+}
+
+// RemapTPUProxyPaths rebuilds TPU sysfs paths for all mounted sysfs instances
+// in vfsObj using the provided TPUDeviceRemapping. Callers running after guest
+// tasks have started must pause the kernel across this call so readers cannot
+// observe transient ENOENT or re-cache invalidated dentries.
+func RemapTPUProxyPaths(ctx context.Context, vfsObj *vfs.VirtualFilesystem, dr *vfio.TPUDeviceRemapping) error {
+	remapCtx := context.WithValue(ctx, vfio.CtxTPUDeviceRemapping, dr)
+	fss := vfsObj.GetFilesystems()
+	defer func() {
+		for _, fs := range fss {
+			fs.DecRef(ctx)
+		}
+	}()
+	for _, fs := range fss {
+		if sysFS, ok := fs.Impl().(*filesystem); ok {
+			if err := sysFS.CompleteRestore(remapCtx, vfs.CompleteRestoreOptions{}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

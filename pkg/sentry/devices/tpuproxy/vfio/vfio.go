@@ -335,6 +335,43 @@ func CurrentTPUDeviceRemapping(vfsObj *vfs.VirtualFilesystem) *TPUDeviceRemappin
 	}
 }
 
+// HostGroupByGuestGroup returns a map from guest VFIO group numbers to their
+// current host VFIO group numbers.
+func HostGroupByGuestGroup(vfsObj *vfs.VirtualFilesystem) map[uint32]uint32 {
+	res := make(map[uint32]uint32)
+	forEachTPUDevice(vfsObj, func(guestNum, hostNum uint32) { res[guestNum] = hostNum })
+	return res
+}
+
+// UpdateHostGroups updates the backing host VFIO group number for each guest
+// VFIO group in newGroupByGuestGroup.
+func UpdateHostGroups(vfsObj *vfs.VirtualFilesystem, newGroupByGuestGroup map[uint32]uint32) error {
+	tpuproxy := tpuproxyFromVFS(vfsObj)
+	if tpuproxy == nil {
+		return fmt.Errorf("tpuproxy not registered in VFS")
+	}
+	type update struct {
+		dev     *tpuDevice
+		hostNum uint32
+	}
+	tpuproxy.mu.Lock()
+	updates := make([]update, 0, len(newGroupByGuestGroup))
+	for guestNum, hostNum := range newGroupByGuestGroup {
+		dev, ok := tpuproxy.devices[guestNum]
+		if !ok {
+			tpuproxy.mu.Unlock()
+			return fmt.Errorf("unknown guest VFIO group %d", guestNum)
+		}
+		updates = append(updates, update{dev: dev, hostNum: hostNum})
+	}
+	tpuproxy.mu.Unlock()
+	for _, entry := range updates {
+		entry.dev.mu.Lock()
+		entry.dev.hostNum = entry.hostNum
+		entry.dev.mu.Unlock()
+	}
+	return nil
+}
 func tpuproxyFromVFS(vfsObj *vfs.VirtualFilesystem) *tpuproxy {
 	devAny := vfsObj.GetRegisteredDevice(vfs.CharDevice, linux.MISC_MAJOR, VFIO_MINOR)
 	if devAny == nil {

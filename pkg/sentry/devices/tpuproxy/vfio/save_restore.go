@@ -46,6 +46,9 @@ type TPUDeviceRemapping struct {
 	NewGroupByOldGroup map[uint32]uint32
 	OldGroupByNewGroup map[uint32]uint32
 	NewGroupByNewBDF   map[string]uint32
+	// OwnerKeyByOldGroup maps each restored guest VFIO group to a canonical key
+	// representing the sorted set of containers that own it.
+	OwnerKeyByOldGroup map[uint32]string
 }
 
 // TPUDeviceRemappingFromContext returns the TPUDeviceRemapping associated with
