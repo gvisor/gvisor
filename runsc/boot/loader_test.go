@@ -3735,3 +3735,152 @@ func TestFailedContainerStartCleansProcData(t *testing.T) {
 		})
 	}
 }
+
+func TestMarkerFilePolicyFromMountedProc(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		setup   func(t *testing.T, rootDir string)
+		mounts  []specs.Mount
+		want    bool
+	}{
+		{
+			name:    "proc-mounted-via-symlink",
+			enabled: true,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Mkdir(filepath.Join(rootDir, "proc"), 0755); err != nil {
+					t.Fatalf("Mkdir(/proc): %v", err)
+				}
+				if err := os.Symlink("/proc", filepath.Join(rootDir, "proc-alias")); err != nil {
+					t.Fatalf("Symlink(/proc-alias): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "tmpfs", Destination: "/proc"},
+				{Type: "proc", Destination: "/proc-alias"},
+			},
+			want: true,
+		},
+		{
+			name:    "proc-mounted-via-symlink-flag-disabled",
+			enabled: false,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Mkdir(filepath.Join(rootDir, "proc"), 0755); err != nil {
+					t.Fatalf("Mkdir(/proc): %v", err)
+				}
+				if err := os.Symlink("/proc", filepath.Join(rootDir, "proc-alias")); err != nil {
+					t.Fatalf("Symlink(/proc-alias): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "tmpfs", Destination: "/proc"},
+				{Type: "proc", Destination: "/proc-alias"},
+			},
+		},
+		{
+			name:    "tmpfs-over-proc-via-symlink",
+			enabled: true,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Mkdir(filepath.Join(rootDir, "proc"), 0755); err != nil {
+					t.Fatalf("Mkdir(/proc): %v", err)
+				}
+				if err := os.Symlink("/proc", filepath.Join(rootDir, "proc-alias")); err != nil {
+					t.Fatalf("Symlink(/proc-alias): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "proc", Destination: "/proc"},
+				{Type: "tmpfs", Destination: "/proc-alias"},
+			},
+		},
+		{
+			name:    "proc-symlink-to-procfs-subdir",
+			enabled: true,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Symlink("/other-proc/sys", filepath.Join(rootDir, "proc")); err != nil {
+					t.Fatalf("Symlink(/proc): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "proc", Destination: "/other-proc"},
+				{Type: "unsupported", Destination: "/proc"},
+			},
+		},
+		{
+			name:    "proc-symlink-to-procfs-root",
+			enabled: true,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Symlink("/other-proc", filepath.Join(rootDir, "proc")); err != nil {
+					t.Fatalf("Symlink(/proc): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "proc", Destination: "/other-proc"},
+				{Type: "unsupported", Destination: "/proc"},
+			},
+			want: true,
+		},
+		{
+			name:    "overmounted-root",
+			enabled: true,
+			mounts: []specs.Mount{
+				{Type: "tmpfs", Destination: "/"},
+				{Type: "proc", Destination: "/proc"},
+			},
+			want: true,
+		},
+		{
+			name:    "overmounted-root-hides-proc",
+			enabled: true,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Symlink("/", filepath.Join(rootDir, "root-alias")); err != nil {
+					t.Fatalf("Symlink(/root-alias): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "proc", Destination: "/proc"},
+				{Type: "tmpfs", Destination: "/root-alias"},
+			},
+		},
+		{
+			name:    "masked-gvisor-dir",
+			enabled: true,
+			mounts: []specs.Mount{
+				{Type: "proc", Destination: "/proc"},
+				{Type: "tmpfs", Destination: "/proc/gvisor"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			if tc.setup != nil {
+				tc.setup(t, rootDir)
+			}
+			conf := testConfig()
+			conf.GVisorMarkerFile = tc.enabled
+			spec := testSpec()
+			spec.Root = &specs.Root{Path: rootDir, Readonly: true}
+			spec.Mounts = tc.mounts
+			l, cleanup, err := createLoader(conf, spec)
+			if err != nil {
+				t.Fatalf("createLoader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			mntr := l.newContainerMounter(&l.root)
+			ctx := l.k.SupervisorContext()
+			creds := auth.NewRootCredentials(l.root.procArgs.Credentials.UserNamespace)
+			mns, err := mntr.mountAll(ctx, creds, l.root.spec, l.root.conf, &l.root.procArgs)
+			if err != nil {
+				t.Fatalf("mountAll: %v", err)
+			}
+			defer mns.DecRef(ctx)
+			if mntr.gvisorMarkerFile != tc.want {
+				t.Errorf("gvisorMarkerFile = %t, want %t", mntr.gvisorMarkerFile, tc.want)
+			}
+		})
+	}
+}

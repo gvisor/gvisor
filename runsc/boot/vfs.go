@@ -595,6 +595,33 @@ func (c *containerMounter) mountAll(rootCtx context.Context, rootCreds *auth.Cre
 	if err := c.mountSubmounts(rootCtx, spec, conf, mns, rootCreds, rootProcArgs.StartupTimeline); err != nil {
 		return nil, fmt.Errorf("mounting submounts: %w", err)
 	}
+	if conf.GVisorMarkerFile {
+		// Derive the marker policy from the filesystem visible at /proc so
+		// symlinked mount destinations and stacked mounts are resolved.
+		mnsRoot := mns.Root(rootCtx)
+		pop := vfs.PathOperation{
+			Root:               mnsRoot,
+			Start:              mnsRoot,
+			Path:               fspath.Parse("/proc"),
+			FollowFinalSymlink: true,
+		}
+		if vd, err := c.l.k.VFS().GetDentryAt(rootCtx, rootCreds, &pop, &vfs.GetDentryOptions{}); err == nil {
+			if vd.Mount().Filesystem().FilesystemType().Name() == proc.Name && vd.Dentry() == vd.Mount().Root() {
+				markerPop := vfs.PathOperation{
+					Root:         vd,
+					Start:        vd,
+					Path:         fspath.Parse("gvisor/kernel_is_gvisor"),
+					ResolveFlags: linux.RESOLVE_NO_XDEV | linux.RESOLVE_NO_SYMLINKS,
+				}
+				if markerVD, err := c.l.k.VFS().GetDentryAt(rootCtx, rootCreds, &markerPop, &vfs.GetDentryOptions{}); err == nil {
+					c.gvisorMarkerFile = true
+					markerVD.DecRef(rootCtx)
+				}
+			}
+			vd.DecRef(rootCtx)
+		}
+		mnsRoot.DecRef(rootCtx)
+	}
 	rootProcArgs.StartupTimeline.Reached("submounts mounted")
 	cu.Release()
 
@@ -895,7 +922,6 @@ func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec,
 	}
 	timeline.Reached("submounts prepared")
 
-	var markerFile bool
 	for i := range mounts {
 		submount := &mounts[i]
 		log.Debugf("Mounting %q to %q, type: %s, options: %s", submount.mount.Source, submount.mount.Destination, submount.mount.Type, submount.mount.Options)
@@ -939,17 +965,8 @@ func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec,
 			if err != nil {
 				return fmt.Errorf("mount submount %q: %w", submount.mount.Destination, err)
 			}
-			if mnt == nil {
-				// Unsupported filesystem; nothing was mounted.
-				continue
-			}
 		}
 
-		// Only the container's initial /proc determines the marker for user
-		// mounts. A procfs at another path does not set this policy.
-		if path.Clean(submount.mount.Destination) == "/proc" {
-			markerFile = mnt != nil && mnt.Filesystem().FilesystemType().Name() == proc.Name && conf.GVisorMarkerFile
-		}
 		if mnt != nil && mnt.ReadOnly() {
 			// Switch to ReadWrite while we setup submounts.
 			if err := c.l.k.VFS().SetMountReadOnly(mnt, false); err != nil {
@@ -970,7 +987,6 @@ func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec,
 	if err := c.mountTmp(ctx, spec, conf, creds, mns); err != nil {
 		return fmt.Errorf(`mount submount "/tmp": %w`, err)
 	}
-	c.gvisorMarkerFile = markerFile
 	return nil
 }
 
