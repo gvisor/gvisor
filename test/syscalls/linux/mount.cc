@@ -3361,6 +3361,24 @@ uint32_t ProcFsmountAtimeAttr() {
   return MOUNT_ATTR_STRICTATIME;
 }
 
+void WriteUserNamespaceIDMaps(const std::string& uid_map,
+                              const std::string& gid_map) {
+  const auto write_file = [](const char* path, const std::string& data) {
+    const int fd = open(path, O_WRONLY);
+    TEST_PCHECK(fd >= 0);
+    TEST_PCHECK(write(fd, data.data(), data.size()) ==
+                static_cast<ssize_t>(data.size()));
+    TEST_PCHECK(close(fd) == 0);
+  };
+  write_file("/proc/self/uid_map", uid_map);
+  const int setgroups_fd = open("/proc/self/setgroups", O_WRONLY);
+  if (setgroups_fd >= 0) {
+    TEST_PCHECK(write(setgroups_fd, "deny", 4) == 4);
+    TEST_PCHECK(close(setgroups_fd) == 0);
+  }
+  write_file("/proc/self/gid_map", gid_map);
+}
+
 // Runs setup in a private mount namespace, then runs fn in a copy of that
 // mount namespace owned by a child user namespace, after also unsharing
 // unshare_flags.
@@ -3384,20 +3402,7 @@ PosixErrorOr<int> InUserNamespaceAfterSetup(const std::function<void()>& setup,
       TEST_PCHECK(close(ready[0]) == 0);
       TEST_PCHECK(close(go[1]) == 0);
       TEST_PCHECK(unshare(CLONE_NEWUSER) == 0);
-      const auto write_file = [](const char* path, const std::string& data) {
-        const int fd = open(path, O_WRONLY);
-        TEST_PCHECK(fd >= 0);
-        TEST_PCHECK(write(fd, data.data(), data.size()) ==
-                    static_cast<ssize_t>(data.size()));
-        TEST_PCHECK(close(fd) == 0);
-      };
-      write_file("/proc/self/uid_map", uid_map);
-      const int setgroups_fd = open("/proc/self/setgroups", O_WRONLY);
-      if (setgroups_fd >= 0) {
-        TEST_PCHECK(write(setgroups_fd, "deny", 4) == 4);
-        TEST_PCHECK(close(setgroups_fd) == 0);
-      }
-      write_file("/proc/self/gid_map", gid_map);
+      WriteUserNamespaceIDMaps(uid_map, gid_map);
       TEST_PCHECK(write(ready[1], &c, 1) == 1);
       TEST_PCHECK(read(go[0], &c, 1) == 1);
       TEST_PCHECK(unshare(CLONE_NEWNS | unshare_flags) == 0);
@@ -3636,6 +3641,146 @@ TEST(MountTest, InitUserNamespaceProcMountWithoutVisibleProc) {
     TEST_CHECK_SUCCESS(mount("proc", dir.path().c_str(), "proc", 0, nullptr));
   };
   EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, UserNamespaceProcMountWithoutPidNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> fn = [&dir] {
+    TEST_CHECK_ERRNO(mount("proc", dir.path().c_str(), "proc",
+                           kUserNamespaceMountFlags, nullptr),
+                     EPERM);
+    const int fs_fd = syscall(SYS_fsopen, "proc", 0);
+    if (fs_fd >= 0 || errno != ENOSYS) {
+      TEST_CHECK_SUCCESS(fs_fd);
+      TEST_CHECK_ERRNO(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                               nullptr, nullptr, 0),
+                       EPERM);
+      TEST_PCHECK(close(fs_fd) == 0);
+    }
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup([] {}, 0, fn),
+              IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, UserNamespaceProcMountBeforeForkInNewPidNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string uid_map = absl::StrCat("0 ", geteuid(), " 1");
+  const std::string gid_map = absl::StrCat("0 ", getegid(), " 1");
+  const std::function<void()> fn = [&] {
+    TEST_PCHECK(unshare(CLONE_NEWUSER) == 0);
+    WriteUserNamespaceIDMaps(uid_map, gid_map);
+    TEST_PCHECK(unshare(CLONE_NEWNS | CLONE_NEWPID) == 0);
+
+    // Before fork, the calling process is still in the parent PID namespace.
+    TEST_CHECK_ERRNO(mount("proc", dir.path().c_str(), "proc",
+                           kUserNamespaceMountFlags, nullptr),
+                     EPERM);
+    const int fs_fd = syscall(SYS_fsopen, "proc", 0);
+    if (fs_fd >= 0 || errno != ENOSYS) {
+      TEST_CHECK_SUCCESS(fs_fd);
+      TEST_CHECK_ERRNO(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                               nullptr, nullptr, 0),
+                       EPERM);
+      TEST_PCHECK(close(fs_fd) == 0);
+    }
+
+    const pid_t child = fork();
+    TEST_PCHECK(child >= 0);
+    if (child == 0) {
+      TEST_CHECK_SUCCESS(mount("proc", dir.path().c_str(), "proc",
+                               kUserNamespaceMountFlags, nullptr));
+      _exit(0);
+    }
+    int status;
+    TEST_PCHECK(waitpid(child, &status, 0) == child);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, UserNamespaceSysfsMountWithoutNetNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const bool on_gvisor = IsRunningOnGvisor();
+  const std::function<void()> fn = [&dir, on_gvisor] {
+    TEST_CHECK_ERRNO(mount("sysfs", dir.path().c_str(), "sysfs",
+                           kUserNamespaceMountFlags, nullptr),
+                     EPERM);
+    const int fs_fd = syscall(SYS_fsopen, "sysfs", 0);
+    const int saved_errno = errno;
+    if (on_gvisor) {
+      TEST_CHECK_SUCCESS(fs_fd);
+      TEST_CHECK_ERRNO(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                               nullptr, nullptr, 0),
+                       EPERM);
+      TEST_PCHECK(close(fs_fd) == 0);
+    } else if (fs_fd >= 0 || saved_errno != ENOSYS) {
+      TEST_CHECK(fs_fd < 0 && saved_errno == EPERM);
+    }
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup([] {}, 0, fn),
+              IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, UserNamespaceSysfsMountWithNetNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> fn = [&dir] {
+    TEST_CHECK_SUCCESS(mount("sysfs", dir.path().c_str(), "sysfs",
+                             kUserNamespaceMountFlags | MS_RDONLY, nullptr));
+    const int fs_fd = syscall(SYS_fsopen, "sysfs", 0);
+    if (fs_fd >= 0 || errno != ENOSYS) {
+      TEST_CHECK_SUCCESS(fs_fd);
+      TEST_CHECK_SUCCESS(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                                 nullptr, nullptr, 0));
+      TEST_PCHECK(close(fs_fd) == 0);
+    }
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup([] {}, CLONE_NEWNET, fn),
+              IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, UserNamespaceProcAndSysfsNestedUserNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::function<void()> fn = [&dir] {
+    TEST_PCHECK(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0);
+    TEST_CHECK_ERRNO(mount("proc", dir.path().c_str(), "proc",
+                           kUserNamespaceMountFlags, nullptr),
+                     EPERM);
+    TEST_CHECK_ERRNO(mount("sysfs", dir.path().c_str(), "sysfs",
+                           kUserNamespaceMountFlags, nullptr),
+                     EPERM);
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup([] {}, CLONE_NEWPID | CLONE_NEWNET, fn),
+              IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MountTest, FsconfigCreateChecksCallerCapability) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const int probe = syscall(SYS_fsopen, "proc", 0);
+  SKIP_IF(probe < 0 && errno == ENOSYS);
+  ASSERT_THAT(probe, SyscallSucceeds());
+  ASSERT_THAT(close(probe), SyscallSucceeds());
+
+  const std::function<void()> fn = [] {
+    const int fs_fd = syscall(SYS_fsopen, "proc", 0);
+    TEST_CHECK_SUCCESS(fs_fd);
+    TEST_CHECK_NO_ERRNO(SetCapability(CAP_SYS_ADMIN, false));
+    TEST_CHECK_ERRNO(
+        syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE, nullptr, nullptr, 0),
+        EPERM);
+    TEST_PCHECK(close(fs_fd) == 0);
+  };
+  EXPECT_THAT(InUserNamespaceAfterSetup([] {}, CLONE_NEWPID, fn),
+              IsPosixErrorOkAndHolds(0));
 }
 
 TEST(MountTest, PollMountInfo) {

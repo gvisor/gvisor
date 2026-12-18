@@ -5466,6 +5466,7 @@ cc_binary(
         "//test/util:cleanup",
         "//test/util:file_descriptor",
         "//test/util:fs_util",
+        "//test/util:logging",
         "//test/util:mount_util",
         "//test/util:posix_error",
         "//test/util:temp_path",

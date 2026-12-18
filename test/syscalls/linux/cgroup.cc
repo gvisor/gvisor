@@ -21,11 +21,14 @@
 #include <linux/magic.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/inotify.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -63,6 +66,20 @@
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
+
+#ifndef SYS_fsopen
+#if defined(__x86_64__) || defined(__aarch64__)
+#define SYS_fsopen 430
+#define SYS_fsconfig 431
+#else
+#error "Unknown architecture"
+#endif
+#endif
+
+#ifndef FSCONFIG_SET_FLAG
+#define FSCONFIG_SET_FLAG 0x0
+#define FSCONFIG_CMD_CREATE 0x6
+#endif
 
 namespace gvisor {
 namespace testing {
@@ -1235,6 +1252,41 @@ TEST(Cgroup, ProcSelfCgroupNoV2LineIfUnmounted) {
   // mounted at least once. Since cgroup v2 has not been mounted in this test
   // environment, the string "0::" should not appear in /proc/self/cgroup.
   EXPECT_FALSE(absl::StrContains(content, "0::"));
+}
+
+TEST(Cgroup, MountFromUnprivilegedUserNamespace) {
+  SKIP_IF(!CgroupsAvailable());
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string mntpoint = dir.path();
+
+  const pid_t pid = fork();
+  if (pid == 0) {
+    TEST_PCHECK(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0);
+    TEST_CHECK_ERRNO(mount("none", mntpoint.c_str(), "cgroup", 0, "cpu"),
+                     EPERM);
+    TEST_CHECK_ERRNO(
+        mount("none", mntpoint.c_str(), "cgroup", 0, "none,name=unpriv"),
+        EPERM);
+    TEST_CHECK_ERRNO(mount("none", mntpoint.c_str(), "cgroup", 0, "bogus=1"),
+                     EINVAL);
+    const int fs_fd = syscall(SYS_fsopen, "cgroup", 0);
+    if (fs_fd >= 0 || errno != ENOSYS) {
+      TEST_CHECK_SUCCESS(fs_fd);
+      TEST_CHECK_SUCCESS(
+          syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_FLAG, "cpu", nullptr, 0));
+      TEST_CHECK_ERRNO(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                               nullptr, nullptr, 0),
+                       EPERM);
+      TEST_PCHECK(close(fs_fd) == 0);
+    }
+    _exit(0);
+  }
+  ASSERT_GT(pid, 0);
+
+  int status;
+  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceedsWithValue(pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 }  // namespace
