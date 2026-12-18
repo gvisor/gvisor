@@ -1448,3 +1448,86 @@ func TestGetByteSlicePtrZeroed(t *testing.T) {
 		putByteSlicePtr(s)
 	}
 }
+
+func TestBrkShrinkRejectsSealedVMA(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	base := mm.layout.MinAddr
+	mm.BrkSetup(ctx, base)
+
+	expanded := base + 3*pageSizeAddr
+	if got, err := mm.Brk(ctx, expanded); err != nil || got != expanded {
+		t.Fatalf("Brk(%#x) = (%#x, %v), want (%#x, nil)", expanded, got, err, expanded)
+	}
+
+	// Place a sealed VMA inside [brk.Start, brk.End), matching how systrap
+	// maps sealed [usertrap] with Force|Unmap|Fixed|Sealed.
+	sealedAddr := base + pageSizeAddr
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Addr:     sealedAddr,
+		Fixed:    true,
+		Unmap:    true,
+		Force:    true,
+		Private:  true,
+		Perms:    hostarch.Read,
+		MaxPerms: hostarch.Read,
+		Sealed:   true,
+	}); err != nil {
+		t.Fatalf("MMap(sealed) failed: %v", err)
+	}
+
+	// Shrinking brk across the sealed VMA (past it or to its exact start) must
+	// fail with EPERM and leave brk.End, the sealed VMA, and unsealed neighbors
+	// intact.
+	for _, target := range []hostarch.Addr{base, sealedAddr, sealedAddr - 1} {
+		if got, err := mm.Brk(ctx, target); err != linuxerr.EPERM || got != expanded {
+			t.Fatalf("Brk(%#x) across sealed VMA = (%#x, %v), want (%#x, EPERM)", target, got, err, expanded)
+		}
+	}
+	mm.mappingMu.RLock()
+	belowStillPresent := mm.vmas.FindSegment(base).Ok()
+	vseg := mm.vmas.FindSegment(sealedAddr)
+	sealedStillPresent := vseg.Ok() && vseg.ValuePtr().sealed
+	aboveStillPresent := mm.vmas.FindSegment(base + 2*pageSizeAddr).Ok()
+	mm.mappingMu.RUnlock()
+	if !belowStillPresent {
+		t.Fatalf("unsealed VMA at %#x was unmapped by failed Brk", base)
+	}
+	if !sealedStillPresent {
+		t.Fatalf("sealed VMA at %#x was unmapped by Brk", sealedAddr)
+	}
+	if !aboveStillPresent {
+		t.Fatalf("unsealed VMA at %#x was unmapped by failed Brk", base+2*pageSizeAddr)
+	}
+
+	// Forked children inherit the sealed VMA and must also reject shrinking brk
+	// across it.
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatalf("Fork() failed: %v", err)
+	}
+	defer child.DecUsers(ctx)
+	if got, err := child.Brk(ctx, base); err != linuxerr.EPERM || got != expanded {
+		t.Fatalf("child Brk(%#x) across sealed VMA = (%#x, %v), want (%#x, EPERM)", base, got, err, expanded)
+	}
+
+	// Shrinking brk only over the unsealed page above the sealed VMA succeeds.
+	aboveSealed := base + 2*pageSizeAddr
+	if got, err := mm.Brk(ctx, aboveSealed); err != nil || got != aboveSealed {
+		t.Fatalf("Brk(%#x) above sealed VMA = (%#x, %v), want (%#x, nil)", aboveSealed, got, err, aboveSealed)
+	}
+
+	// Non-page-aligned shrink within the sealed page's rounded-up boundary does
+	// not unmap any pages and succeeds, while shrinking across the page boundary
+	// to sealedAddr fails with EPERM and preserves the unaligned brk.End.
+	withinSealedPage := sealedAddr + 1
+	if got, err := mm.Brk(ctx, withinSealedPage); err != nil || got != withinSealedPage {
+		t.Fatalf("Brk(%#x) within page = (%#x, %v), want (%#x, nil)", withinSealedPage, got, err, withinSealedPage)
+	}
+	if got, err := mm.Brk(ctx, sealedAddr); err != linuxerr.EPERM || got != withinSealedPage {
+		t.Fatalf("Brk(%#x) from unaligned brk = (%#x, %v), want (%#x, EPERM)", sealedAddr, got, err, withinSealedPage)
+	}
+}
