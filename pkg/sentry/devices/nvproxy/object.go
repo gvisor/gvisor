@@ -15,7 +15,10 @@
 package nvproxy
 
 import (
+	"sync/atomic"
+
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal"
@@ -157,7 +160,12 @@ func (nvp *nvproxy) objDup(ctx context.Context, clientDst, clientSrc *rootClient
 	if oSrc == nil {
 		return
 	}
-	oDst := &miscObject{}
+	var oDst objectImpl = &miscObject{}
+	if srcMem, ok := oSrc.impl.(*osDescMem); ok {
+		// Share the underlying pin refcount so freeing oSrc does not unpin
+		// application pages while oDst keeps the host MEMORY_DESCRIPTOR alive.
+		oDst = srcMem.dup()
+	}
 	nvp.objAdd(ctx, clientDst, dstH, oSrc.class, oDst, parentDstH)
 }
 
@@ -399,26 +407,69 @@ func (c *rootClient) getObject(ctx context.Context, h nvgpu.Handle) *object {
 	return o
 }
 
-// osDescMem is an objectImpl tracking a NV01_MEMORY_SYSTEM_OS_DESCRIPTOR.
-type osDescMem struct {
-	object
+// osDescMemPin holds the refcounted appMirror shared by an osDescMem and its
+// NV_ESC_RM_DUP_OBJECT duplicates.
+type osDescMemPin struct {
+	refs atomic.Int64
 	appMirror
 
 	// pinnedWritable records whether the backing pages were pinned for writing.
 	pinnedWritable bool
 }
 
-// Release implements objectImpl.Release.
-func (o *osDescMem) Release(ctx context.Context) func() {
+func (p *osDescMemPin) incRef() {
+	p.refs.Add(1)
+}
+
+func (p *osDescMemPin) decRef(ctx context.Context) func() {
+	if p.refs.Add(-1) != 0 {
+		return nil
+	}
 	// Unpin pages (which takes MM locks) without holding nvproxy locks.
 	return func() {
-		o.appMirror.release(ctx)
+		p.appMirror.release(ctx)
 		if ctx.IsLogging(log.Debug) {
 			total := uint64(0)
-			for _, pr := range o.pinnedRanges {
+			for _, pr := range p.pinnedRanges {
 				total += uint64(pr.Source.Length())
 			}
 			ctx.Debugf("nvproxy: unpinned %d bytes for released OS descriptor", total)
 		}
 	}
+}
+
+// osDescMem is an objectImpl tracking a NV01_MEMORY_SYSTEM_OS_DESCRIPTOR.
+type osDescMem struct {
+	object
+	pin *osDescMemPin
+}
+
+func newOsDescMem(am appMirror, pinnedWritable bool) *osDescMem {
+	p := &osDescMemPin{
+		appMirror:      am,
+		pinnedWritable: pinnedWritable,
+	}
+	p.refs.Store(1)
+	return &osDescMem{pin: p}
+}
+
+func (o *osDescMem) dup() *osDescMem {
+	o.pin.incRef()
+	return &osDescMem{pin: o.pin}
+}
+
+// Release implements objectImpl.Release.
+func (o *osDescMem) Release(ctx context.Context) func() {
+	return o.pin.decRef(ctx)
+}
+
+// makeReleaseCleanup returns a cleanup that defers calling Release (and its
+// returned unpin closure) until rollback, without consuming the initial pin
+// reference on registration.
+func (o *osDescMem) makeReleaseCleanup(ctx context.Context) cleanup.Cleanup {
+	return cleanup.Make(func() {
+		if rel := o.Release(ctx); rel != nil {
+			rel()
+		}
+	})
 }
