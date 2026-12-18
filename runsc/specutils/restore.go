@@ -190,6 +190,29 @@ var allowedRestoreFlagAnnotations = []string{
 
 const annotationMountPrefix = "dev.gvisor.spec.mount."
 
+func shouldSkipArgsValidation(annotations map[string]string, cName string) bool {
+	raw := annotations[AnnotationRestoreSkipSpecValidationFields]
+	if raw == "" {
+		return false
+	}
+	skipArgs := false
+	for field := range strings.SplitSeq(raw, ",") {
+		field = strings.TrimSpace(field)
+		if field == "" {
+			continue
+		}
+		if strings.EqualFold(field, "args") {
+			skipArgs = true
+			continue
+		}
+		log.Warningf("Ignoring unsupported field %q in annotation %q for container %q; restore spec validation will not be skipped for this field", field, AnnotationRestoreSkipSpecValidationFields, cName)
+	}
+	if skipArgs {
+		log.Warningf("Skipping restore spec validation for field \"Args\" in container %q as requested by annotation %q", cName, AnnotationRestoreSkipSpecValidationFields)
+	}
+	return skipArgs
+}
+
 func shouldValidateAnnotation(key string) bool {
 	const (
 		gvisorPrefix   = "dev.gvisor."
@@ -502,8 +525,10 @@ func validateSpecForContainer(oSpec, nSpec *specs.Spec, cName string) error {
 		return err
 	}
 	oldProcess.Rlimits, newProcess.Rlimits = nil, nil
-	if err := validateArgs(oldProcess.Args, newProcess.Args, cName); err != nil {
-		return err
+	if !shouldSkipArgsValidation(nSpec.Annotations, cName) {
+		if err := validateArgs(oldProcess.Args, newProcess.Args, cName); err != nil {
+			return err
+		}
 	}
 	oldProcess.Args, newProcess.Args = nil, nil
 	if err := validateCapabilities("Capabilities", cName, oldProcess.Capabilities, newProcess.Capabilities); err != nil {
