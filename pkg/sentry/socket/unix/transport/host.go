@@ -314,16 +314,20 @@ func (c *HostSender) Recv(ctx context.Context, data [][]byte, args RecvArgs) (Re
 
 	var cm unet.ControlMessage
 	if args.NumRights > 0 {
-		cm.EnableFDs(int(args.NumRights))
+		// If the host socket has SO_PASSCRED set, Linux writes
+		// SCM_CREDENTIALS ahead of SCM_RIGHTS. Leave room for it so the
+		// rights are not truncated. The host can change SO_PASSCRED at
+		// any time, so this does not depend on c.passcred.
+		cm = make(unet.ControlMessage, unix.CmsgSpace(args.NumRights*4)+unix.CmsgSpace(unix.SizeofUcred))
 	}
 
 	// N.B. Unix sockets don't have a receive buffer, the send buffer
 	// serves both purposes.
 	//
 	// We ignore args.Creds because we don't translate sandbox socket options to
-	// host socket options, so the fd won't have the SO_PASSCRED option set. By
-	// default, the sentry will always return credentials with PID 0 and UID/GID
-	// 65534 (nobody).
+	// host socket options. An imported host socket may still have SO_PASSCRED
+	// set, but ExtractFDs drops the host credentials. By default, the sentry
+	// will always return credentials with PID 0 and UID/GID 65534 (nobody).
 	out := RecvOutput{Source: Address{Addr: c.addr}}
 	var err error
 	var controlLen uint64
@@ -354,6 +358,17 @@ func (c *HostSender) Recv(ctx context.Context, data [][]byte, args RecvArgs) (Re
 	fds, err := cm.ExtractFDs()
 	if err != nil {
 		return RecvOutput{}, false, syserr.FromError(err)
+	}
+
+	// Without SO_PASSCRED, Linux can use the space reserved for
+	// credentials to deliver more FDs than requested. Close the extra FDs
+	// before the caller imports them as host files.
+	if len(fds) > args.NumRights {
+		for _, fd := range fds[args.NumRights:] {
+			unix.Close(fd)
+		}
+		fds = fds[:args.NumRights]
+		out.ControlTrunc = true
 	}
 
 	if len(fds) == 0 {
