@@ -18,6 +18,8 @@
 package kvm
 
 import (
+	"fmt"
+
 	"gvisor.dev/gvisor/pkg/timing"
 )
 
@@ -32,6 +34,15 @@ type Config struct {
 	// This is necessary to support features like RSEQ and CPU preemption detection.
 	UseCPUNums bool
 
+	// MaxVCPUs is the maximum total number of vCPUs the platform instance will
+	// create, including reserved page-table vCPUs (for example, MaxVCPUs: 4
+	// allocates 3 user vCPUs and 1 reserved vCPU; MaxVCPUs < 2 leaves no
+	// reserved vCPU and logs a warning). When non-zero, MaxVCPUs overrides
+	// ApplicationCores and is clamped to the host KVM vCPU limit. If MaxVCPUs
+	// is 0, the platform chooses a default based on GOMAXPROCS and
+	// ApplicationCores.
+	MaxVCPUs int
+
 	// StartupTimer is used to track KVM initialization milestones.
 	StartupTimer *timing.Timer
 
@@ -42,4 +53,10 @@ type Config struct {
 	TSCOffset uint64
 }
 
-func (*machine) applyConfig(config *Config) error { return nil }
+func (m *machine) applyConfig(config *Config) error {
+	if config.MaxVCPUs < 0 {
+		return fmt.Errorf("invalid Config.MaxVCPUs: %d", config.MaxVCPUs)
+	}
+	m.maxVCPUs = config.MaxVCPUs
+	return nil
+}

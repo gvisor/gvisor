@@ -18,6 +18,7 @@ import (
 	"math/rand"
 	"os"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -46,6 +47,235 @@ var dummyFPState fpu.State
 type testHarness interface {
 	Errorf(format string, args ...any)
 	Fatalf(format string, args ...any)
+}
+
+func TestMachineGetPutWithWaiters(t *testing.T) {
+	previousProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previousProcs)
+
+	desc, err := platformdesc.Lookup("kvm")
+	if err != nil {
+		t.Fatalf("error looking up platform: %v", err)
+	}
+	deviceFile, err := desc.OpenDevice("")
+	if err != nil {
+		t.Fatalf("opening KVM device: %v", err)
+	}
+	k, err := New(deviceFile, Config{})
+	if err != nil {
+		t.Fatalf("creating KVM instance: %v", err)
+	}
+
+	acquired := make(chan struct{}, k.machine.userVCPUs)
+	release := make(chan struct{})
+	var holders sync.WaitGroup
+	for range k.machine.userVCPUs {
+		holders.Go(func() {
+			cpu := k.machine.Get()
+			acquired <- struct{}{}
+			<-release
+			k.machine.Put(cpu)
+		})
+	}
+	for range k.machine.userVCPUs {
+		<-acquired
+	}
+
+	const numWaiters = 3
+	var waitersWG sync.WaitGroup
+	for range numWaiters {
+		waitersWG.Go(func() {
+			cpu := k.machine.Get()
+			k.machine.Put(cpu)
+		})
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	for k.machine.availableWaiters.Load() < numWaiters {
+		if time.Now().After(deadline) {
+			t.Errorf("timed out waiting for %d waiters to block (got %d)", numWaiters, k.machine.availableWaiters.Load())
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	holdersDone := make(chan struct{})
+	go func() {
+		defer close(holdersDone)
+		holders.Wait()
+	}()
+	holdersOK := waitOrFail(t, holdersDone, 60*time.Second, "releasing held vCPUs")
+	waitersDone := make(chan struct{})
+	go func() {
+		defer close(waitersDone)
+		waitersWG.Wait()
+	}()
+	waitersOK := waitOrFail(t, waitersDone, 60*time.Second, "waking waiting callers")
+	if !holdersOK || !waitersOK {
+		// Avoid destroying the machine while workers may still be accessing it.
+		return
+	}
+	k.machine.Destroy()
+	if got := k.machine.availableWaiters.Load(); got != 0 {
+		t.Errorf("available waiters after all workers returned: got %d, want 0", got)
+	}
+}
+
+// TestMachineGetWaitersDoNotPinOSThreads verifies that goroutines blocked in
+// machine.Get() park in the Go scheduler rather than occupying one host OS
+// thread per waiter, both when all user vCPUs are held in host mode and when an
+// idle vCPU has a guest exit in progress.
+func TestMachineGetWaitersDoNotPinOSThreads(t *testing.T) {
+	previousProcs := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(previousProcs)
+
+	const numWaiters = 24
+
+	t.Run("HeldInHostMode", func(t *testing.T) {
+		desc, err := platformdesc.Lookup("kvm")
+		if err != nil {
+			t.Fatalf("error looking up platform: %v", err)
+		}
+		deviceFile, err := desc.OpenDevice("")
+		if err != nil {
+			t.Fatalf("opening KVM device: %v", err)
+		}
+		k, err := New(deviceFile, Config{MaxVCPUs: 2}) // 1 user vCPU + 1 reserved vCPU.
+		if err != nil {
+			t.Fatalf("creating KVM instance: %v", err)
+		}
+
+		acquired := make(chan struct{})
+		release := make(chan struct{})
+		holderDone := make(chan struct{})
+		go func() {
+			defer close(holderDone)
+			cpu := k.machine.Get()
+			close(acquired)
+			<-release
+			k.machine.Put(cpu)
+		}()
+		<-acquired
+
+		beforeTasks, err := os.ReadDir("/proc/self/task")
+		if err != nil {
+			close(release)
+			<-holderDone
+			k.machine.Destroy()
+			t.Fatalf("reading /proc/self/task: %v", err)
+		}
+
+		var waitersWG sync.WaitGroup
+		for range numWaiters {
+			waitersWG.Go(func() {
+				cpu := k.machine.Get()
+				k.machine.Put(cpu)
+			})
+		}
+		deadline := time.Now().Add(60 * time.Second)
+		for k.machine.availableWaiters.Load() < numWaiters {
+			if time.Now().After(deadline) {
+				t.Errorf("timed out waiting for %d waiters to block (got %d)", numWaiters, k.machine.availableWaiters.Load())
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		k.machine.acquireMu.Lock()
+		k.machine.acquireMu.Unlock()
+		afterTasks, err := os.ReadDir("/proc/self/task")
+		if err != nil {
+			t.Errorf("reading /proc/self/task with waiters blocked: %v", err)
+		} else if grew := len(afterTasks) - len(beforeTasks); grew >= numWaiters/2 {
+			t.Errorf("blocking %d waiters spawned %d host OS threads (before=%d after=%d)", numWaiters, grew, len(beforeTasks), len(afterTasks))
+		}
+
+		close(release)
+		holderOK := waitOrFail(t, holderDone, 60*time.Second, "releasing held vCPU")
+		waitersDone := make(chan struct{})
+		go func() {
+			defer close(waitersDone)
+			waitersWG.Wait()
+		}()
+		waitersOK := waitOrFail(t, waitersDone, 60*time.Second, "waking waiting callers")
+		if holderOK && waitersOK {
+			k.machine.Destroy()
+		}
+	})
+
+	t.Run("IdleGuestExitPending", func(t *testing.T) {
+		desc, err := platformdesc.Lookup("kvm")
+		if err != nil {
+			t.Fatalf("error looking up platform: %v", err)
+		}
+		deviceFile, err := desc.OpenDevice("")
+		if err != nil {
+			t.Fatalf("opening KVM device: %v", err)
+		}
+		k, err := New(deviceFile, Config{MaxVCPUs: 2}) // 1 user vCPU + 1 reserved vCPU.
+		if err != nil {
+			t.Fatalf("creating KVM instance: %v", err)
+		}
+
+		// Initialize the sole user vCPU, then place it into idle
+		// vCPUGuest|vCPUWaiter under a synthetic TID not in vCPUsByTID so a
+		// pending guest exit is simulated without sending any bounce signal.
+		c := k.machine.Get()
+		origTID := c.state.Load() >> vCPUTIDShift
+		k.machine.Put(c)
+		k.machine.vCPUsByTID.CompareAndSwap(origTID, c, nil)
+		const fakeTID = uint64(1)
+		c.state.Store((fakeTID << vCPUTIDShift) | vCPUGuest | vCPUWaiter)
+
+		beforeTasks, err := os.ReadDir("/proc/self/task")
+		if err != nil {
+			c.state.Store((fakeTID << vCPUTIDShift) | vCPUReady)
+			k.machine.Destroy()
+			t.Fatalf("reading /proc/self/task: %v", err)
+		}
+
+		var waitersWG sync.WaitGroup
+		for range numWaiters {
+			waitersWG.Go(func() {
+				cpu := k.machine.Get()
+				k.machine.Put(cpu)
+			})
+		}
+		deadline := time.Now().Add(60 * time.Second)
+		for k.machine.availableWaiters.Load() < numWaiters {
+			if time.Now().After(deadline) {
+				t.Errorf("timed out waiting for %d waiters to block (got %d)", numWaiters, k.machine.availableWaiters.Load())
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		// Acquiring acquireMu ensures every waiter has exited the critical
+		// section into either the single BounceToHost call or cond.Wait.
+		k.machine.acquireMu.Lock()
+		bouncing := len(k.machine.bouncingVCPUs) > 0 && k.machine.bouncingVCPUs[0]
+		k.machine.acquireMu.Unlock()
+		if !bouncing {
+			t.Errorf("expected bouncingVCPUs[0] to be true while guest exit is pending")
+		}
+		time.Sleep(20 * time.Millisecond)
+
+		afterTasks, err := os.ReadDir("/proc/self/task")
+		if err != nil {
+			t.Errorf("reading /proc/self/task with pending guest exit: %v", err)
+		} else if grew := len(afterTasks) - len(beforeTasks); grew >= numWaiters/2 {
+			t.Errorf("pending guest exit with %d waiters spawned %d host OS threads (before=%d after=%d)", numWaiters, grew, len(beforeTasks), len(afterTasks))
+		}
+
+		// Complete the simulated guest exit and verify all waiters drain.
+		c.state.Swap((fakeTID << vCPUTIDShift) | vCPUReady)
+		c.notify()
+		waitersDone := make(chan struct{})
+		go func() {
+			defer close(waitersDone)
+			waitersWG.Wait()
+		}()
+		if waitOrFail(t, waitersDone, 60*time.Second, "waking waiters after pending guest exit") {
+			k.machine.Destroy()
+		}
+	})
 }
 
 // kvmTest is kvmTestWithConfig with the default Config.
@@ -107,7 +337,7 @@ func bluepillTest(t testHarness, fn func(*vCPU)) {
 func TestKernelSyscall(t *testing.T) {
 	bluepillTest(t, func(c *vCPU) {
 		redpill() // Leave guest mode.
-		if got := c.state.Load(); got != vCPUUser {
+		if got := c.state.Load(); got&vCPUStateMask != vCPUUser {
 			t.Errorf("vCPU not in ready state: got %v", got)
 		}
 	})
@@ -125,7 +355,7 @@ func TestKernelFault(t *testing.T) {
 	hostFault() // Ensure recovery works.
 	bluepillTest(t, func(c *vCPU) {
 		hostFault()
-		if got := c.state.Load(); got != vCPUUser {
+		if got := c.state.Load(); got&vCPUStateMask != vCPUUser {
 			t.Errorf("vCPU not in ready state: got %v", got)
 		}
 	})
@@ -327,6 +557,12 @@ func TestBounceStress(t *testing.T) {
 				time.Sleep(time.Duration(n) * time.Microsecond)
 			}
 		}
+		m := c.machine
+		// Lock to this thread so that m.Get() always gives us the same vCPU,
+		// since applicationTest() => kvmTest() assumes that we return holding
+		// c.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 		for i := 0; i < 1000; i++ {
 			// Start an asynchronously executing goroutine that
 			// calls Bounce at pseudo-random point in time.
@@ -345,9 +581,11 @@ func TestBounceStress(t *testing.T) {
 			}, &si); err != platform.ErrContextInterrupt {
 				t.Errorf("application partial restore: got %v, wanted %v", err, platform.ErrContextInterrupt)
 			}
-			c.unlock()
+			m.Put(c)
 			randomSleep()
-			c.lock()
+			if c2 := m.Get(); c != c2 {
+				t.Fatalf("machine.Get() changed vCPUs from %p to %p", c, c2)
+			}
 		}
 		return false
 	})
@@ -649,6 +887,247 @@ func TestIoeventfd(t *testing.T) {
 	}
 }
 
+// TestSingleVCPU verifies that two goroutines sharing a single vCPU do not
+// deadlock when exiting guest mode and releasing the vCPU.
+func TestSingleVCPU(t *testing.T) {
+	// Create the machine.
+	desc, err := platformdesc.Lookup("kvm")
+	if err != nil {
+		t.Fatalf("error looking up platform: %v", err)
+	}
+	deviceFile, err := desc.OpenDevice("")
+	if err != nil {
+		t.Fatalf("error opening device file: %v", err)
+	}
+	k, err := New(deviceFile, Config{
+		MaxVCPUs: 1,
+	})
+	if err != nil {
+		t.Fatalf("error creating KVM instance: %v", err)
+	}
+
+	// Ping-pong the single vCPU between two goroutines. The test verifies
+	// forward progress and that exiting guest mode does not deadlock.
+	stopC := make(chan struct{})
+	var doneWG sync.WaitGroup
+	var iterations atomicbitops.Uint64
+	var wakeC [2]chan struct{}
+	for i := range wakeC {
+		wakeC[i] = make(chan struct{}, 1)
+	}
+	for i := range wakeC {
+		doneWG.Add(1)
+		go func(i int) {
+			defer doneWG.Done()
+			for {
+				// Multiple ready channels in a select statement are chosen
+				// from randomly, so have a separate non-blocking receive from
+				// stopC first to ensure that it's honored in deterministic
+				// time.
+				select {
+				case <-stopC:
+					return
+				default:
+				}
+				select {
+				case <-stopC:
+					return
+				case <-wakeC[i]:
+					c := k.machine.Get()
+					bluepill(c)
+					iterations.Add(1)
+					wakeC[1-i] <- struct{}{}
+					k.machine.Put(c)
+				}
+			}
+		}(i)
+	}
+	wakeC[0] <- struct{}{}
+	time.Sleep(500 * time.Millisecond)
+	mid := iterations.Load()
+	time.Sleep(500 * time.Millisecond)
+	end := iterations.Load()
+	if mid == 0 {
+		t.Error("no ping-pong iterations completed on single vCPU")
+	} else if end <= mid {
+		t.Errorf("single vCPU ping-pong stalled at %d iterations", end)
+	}
+	close(stopC)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		doneWG.Wait()
+	}()
+	if waitOrFail(t, done, 60*time.Second, "stopping single vCPU ping-pong") {
+		k.machine.Destroy()
+	}
+}
+
+// TestQueuedGetNotStarvedByGuestModeReuse verifies that a queued Get caller
+// makes progress even when another thread continuously acquires, enters guest
+// mode, and releases the sole user vCPU.
+func TestQueuedGetNotStarvedByGuestModeReuse(t *testing.T) {
+	desc, err := platformdesc.Lookup("kvm")
+	if err != nil {
+		t.Fatalf("error looking up platform: %v", err)
+	}
+	deviceFile, err := desc.OpenDevice("")
+	if err != nil {
+		t.Fatalf("error opening device file: %v", err)
+	}
+	k, err := New(deviceFile, Config{
+		MaxVCPUs: 2, // 1 user vCPU + 1 reserved vCPU.
+	})
+	if err != nil {
+		t.Fatalf("error creating KVM instance: %v", err)
+	}
+
+	stopBusy := make(chan struct{})
+	holderAcquired := make(chan struct{})
+	waiterQueued := make(chan struct{})
+	busyDone := make(chan struct{})
+	go func() {
+		defer close(busyDone)
+		// Hold the sole user vCPU in host mode until the second caller is
+		// queued in Get(), then enter guest mode and Put() so the contended
+		// guest-mode release path is deterministically exercised before
+		// continuing the busy guest-mode loop.
+		c := k.machine.Get()
+		close(holderAcquired)
+		<-waiterQueued
+		bluepill(c)
+		k.machine.Put(c)
+
+		for {
+			select {
+			case <-stopBusy:
+				return
+			default:
+			}
+			c := k.machine.Get()
+			bluepill(c)
+			k.machine.Put(c)
+		}
+	}()
+	<-holderAcquired
+
+	waiterDone := make(chan struct{})
+	go func() {
+		defer close(waiterDone)
+		for range 50 {
+			c := k.machine.Get()
+			bluepill(c)
+			k.machine.Put(c)
+		}
+	}()
+	deadline := time.Now().Add(30 * time.Second)
+	for k.machine.availableWaiters.Load() < 1 {
+		if time.Now().After(deadline) {
+			t.Errorf("timed out waiting for second caller to queue in Get()")
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	k.machine.acquireMu.Lock()
+	k.machine.acquireMu.Unlock()
+	close(waiterQueued)
+
+	waiterOK := waitOrFail(t, waiterDone, 30*time.Second, "queued Get against busy guest-mode thread")
+	close(stopBusy)
+	busyOK := waitOrFail(t, busyDone, 30*time.Second, "stopping busy guest-mode thread")
+	if waiterOK && busyOK {
+		k.machine.Destroy()
+	}
+}
+
+// TestExactTIDReuseWithConcurrentBounce verifies that concurrent bounce(true)
+// transitions on a thread's vCPU do not cause exact-TID reuse to fail and
+// orphan vCPUs in vCPUsByTID.
+func TestExactTIDReuseWithConcurrentBounce(t *testing.T) {
+	desc, err := platformdesc.Lookup("kvm")
+	if err != nil {
+		t.Fatalf("error looking up platform: %v", err)
+	}
+	deviceFile, err := desc.OpenDevice("")
+	if err != nil {
+		t.Fatalf("error opening device file: %v", err)
+	}
+	k, err := New(deviceFile, Config{
+		MaxVCPUs: 4,
+	})
+	if err != nil {
+		t.Fatalf("error creating KVM instance: %v", err)
+	}
+	defer k.machine.Destroy()
+
+	stopC := make(chan struct{})
+	var wg sync.WaitGroup
+	// Bouncer goroutine repeatedly forces guest exits on all user vCPUs.
+	wg.Go(func() {
+		for {
+			select {
+			case <-stopC:
+				return
+			default:
+			}
+			for _, c := range k.machine.vCPUsByID[:k.machine.userVCPUs] {
+				c.BounceToHost()
+			}
+		}
+	})
+
+	// Worker goroutines repeatedly acquire, enter guest mode, and release vCPUs.
+	var workers sync.WaitGroup
+	for range 4 {
+		workers.Go(func() {
+			for range 500 {
+				c := k.machine.Get()
+				bluepill(c)
+				k.machine.Put(c)
+			}
+		})
+	}
+	workers.Wait()
+	close(stopC)
+	wg.Wait()
+
+	// Verify every allocated user vCPU appears in vCPUsByTID exactly once.
+	seen := make(map[*vCPU]struct{})
+	entries := 0
+	for _, c := range k.machine.vCPUsByTID.RangeRepeatable {
+		entries++
+		seen[c] = struct{}{}
+	}
+	k.machine.acquireMu.Lock()
+	used := k.machine.usedVCPUs
+	k.machine.acquireMu.Unlock()
+	if entries != used || len(seen) != used {
+		t.Errorf("vCPUsByTID entries=%d distinct=%d, want usedVCPUs=%d", entries, len(seen), used)
+	}
+}
+
+func TestInvalidMaxVCPUs(t *testing.T) {
+	desc, err := platformdesc.Lookup("kvm")
+	if err != nil {
+		t.Fatalf("error looking up platform: %v", err)
+	}
+	deviceFile, err := desc.OpenDevice("")
+	if err != nil {
+		t.Fatalf("error opening device file: %v", err)
+	}
+	defer deviceFile.Close()
+	parked := false
+	if _, err := New(deviceFile, Config{
+		MaxVCPUs: -1,
+		ParkFD:   func(int) { parked = true },
+	}); err == nil {
+		t.Fatal("New succeeded with a negative Config.MaxVCPUs")
+	}
+	if parked {
+		t.Fatal("New called ParkFD for an invalid Config.MaxVCPUs")
+	}
+}
+
 func BenchmarkApplicationSyscall(b *testing.B) {
 	var (
 		i int // Iteration includes machine.Get() / machine.Put().
@@ -887,7 +1366,7 @@ func holdAllUserVCPUs(t *testing.T, k *KVM) (as *addressSpace, release func()) {
 		mu.Lock()
 		c := current[i]
 		mu.Unlock()
-		for c.state.Load() != vCPUUser|vCPUGuest {
+		for c.state.Load()&vCPUStateMask != vCPUUser|vCPUGuest {
 			if time.Now().After(deadline) {
 				release()
 				as.Release()
@@ -963,13 +1442,11 @@ func TestPageTablesWithAllUserVCPUsInUse(t *testing.T) {
 		}()
 		waitOrFail(t, finished, 60*time.Second, "page table update")
 
-		m.mu.RLock()
-		for tid, c := range m.vCPUsByTID {
+		for tid, c := range m.vCPUsByTID.RangeRepeatable {
 			if c.id >= m.userVCPUs {
 				t.Errorf("reserved vCPU %d is in vCPUsByTID for TID %d", c.id, tid)
 			}
 		}
-		m.mu.RUnlock()
 
 		// Release the vCPUs first: a page table update that timed out then
 		// completes, and only then is as released.
