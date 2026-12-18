@@ -1972,6 +1972,16 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		return nil, nil, nil, nil, fmt.Errorf("donating gofer profile fds: %w", err)
 	}
 
+	// The gofer writes its startup timeline next to the Sentry's.
+	if conf.BootTimesLog != "" {
+		// LINT.IfChange
+		goferBootTimesLog := conf.BootTimesLog + ".gofer.%CID%"
+		// LINT.ThenChange(../../tools/bootprofile/bootoutput/bootoutput.go)
+		if err := donations.DonateLogFile("boot-times-log-fd", goferBootTimesLog, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, lfOpts); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("donating gofer boot times log file: %w", err)
+		}
+	}
+
 	// Create pipe that allows gofer to send mount list to sandbox after all paths
 	// have been resolved.
 	mountsSand, mountsGofer, err := os.Pipe()

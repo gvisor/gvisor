@@ -90,6 +90,21 @@ func TestMinimalBoot(t *testing.T) {
 			if tl.End.Before(prev) {
 				t.Errorf("End (%v) is before last midpoint (%v)", tl.End, prev)
 			}
+
+			// The gofer either uses a precompiled seccomp filter or compiles one
+			// during startup. Exactly one of these two midpoints must be present.
+			if res.Gofer == nil {
+				t.Fatal("missing gofer startup timeline")
+			}
+			var reached []string
+			for _, name := range []string{"precompiled seccomp program rendered", "seccomp rules computed"} {
+				if _, err := res.Gofer.Reached(name); err == nil {
+					reached = append(reached, name)
+				}
+			}
+			if len(reached) != 1 {
+				t.Errorf("gofer startup timeline reached seccomp midpoints %q, want exactly one", reached)
+			}
 			if !res.StartExecEnd.After(prev) {
 				t.Errorf("StartExecEnd (%v) is not after last midpoint (%v)", res.StartExecEnd, prev)
 			}

@@ -33,6 +33,17 @@ import (
 // violation.
 const debugFilter = false
 
+// LINT.IfChange
+
+// These midpoints show whether the process used a precompiled seccomp
+// filter or compiled one during startup.
+const (
+	midpointPrecompiledRendered = "precompiled seccomp program rendered"
+	midpointRulesComputed       = "seccomp rules computed"
+)
+
+// LINT.ThenChange(../../gofer/filter/filter.go)
+
 // Options is a re-export of the config Options type under this package.
 type Options = config.Options
 
@@ -69,7 +80,7 @@ func Install(opt Options, timer *timing.Timer) error {
 		log.Debugf("Loaded precompiled seccomp instructions for options %v, using variables: %v", key, vars)
 		insns, err := precompiled.RenderInstructions(vars)
 		if err == nil {
-			timer.Reached("precompiled seccomp program rendered")
+			timer.Reached(midpointPrecompiledRendered)
 			return seccomp.SetFilter(insns)
 		}
 		if !errors.Is(err, precompiledseccomp.ErrSyscallVarsNotRenderable) {
@@ -92,7 +103,7 @@ func Install(opt Options, timer *timing.Timer) error {
 		}
 	}
 	rules, denyRules := config.Rules(opt)
-	timer.Reached("seccomp rules computed")
+	timer.Reached(midpointRulesComputed)
 	program := &seccomp.Program{
 		RuleSets: []seccomp.RuleSet{
 			{
