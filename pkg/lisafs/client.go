@@ -382,9 +382,16 @@ func (c *Client) SndRcvMessage(m MID, payloadLen uint32, reqMarshal marshalFunc,
 		return unix.EINVAL
 	}
 
-	// Acquire a communicator.
-	comm := c.acquireCommunicator()
-	defer c.releaseCommunicator(comm)
+	// Prefer the shared-memory channel to avoid a socket syscall and copy.
+	var comm Communicator
+	if ch := c.getChannel(); ch != nil {
+		defer c.releaseChannel(ch)
+		comm = ch
+	} else {
+		c.sockMu.Lock()
+		defer c.sockMu.Unlock()
+		comm = c.sockComm
+	}
 
 	debugf("send", comm, reqString)
 
@@ -446,45 +453,6 @@ func debugf(action string, comm Communicator, debugMsg debugStringer) {
 	// debugMsg() on the hot path.
 	if log.IsLogging(log.Debug) {
 		log.Debugf("%s [%s] %s", action, comm, debugMsg())
-	}
-}
-
-// acquireCommunicator borrows a channel or locks the main socket. It holds
-// sockMu on return only for a *sockCommunicator; checklocks cannot express
-// a lock effect conditional on the returned interface's dynamic type.
-//
-// Postcondition: c.releaseCommunicator must be called on the returned value.
-//
-// +checklocksexclude:c.channelsMu
-// +checklocksexclude:c.sockMu
-func (c *Client) acquireCommunicator() Communicator {
-	// Prefer using channel over socket because:
-	//	- Channel uses a shared memory region for passing messages. IO from shared
-	//		memory is faster and does not involve making a syscall.
-	//	- No intermediate buffer allocation needed. With a channel, the message
-	//		can be directly pasted into the shared memory region.
-	if ch := c.getChannel(); ch != nil {
-		return ch
-	}
-
-	c.sockMu.Lock()
-	return c.sockComm
-}
-
-// releaseCommunicator ends a use begun by c.acquireCommunicator.
-//
-// Precondition: comm was returned by this c's acquireCommunicator and has
-// not yet been released. For a *sockCommunicator, c.sockMu is still held.
-//
-// +checklocksexclude:c.channelsMu
-func (c *Client) releaseCommunicator(comm Communicator) {
-	switch t := comm.(type) {
-	case *sockCommunicator:
-		c.sockMu.Unlock() // +checklocksforce: locked in acquireCommunicator().
-	case *channel:
-		c.releaseChannel(t)
-	default:
-		panic(fmt.Sprintf("unknown communicator type %T", t))
 	}
 }
 
