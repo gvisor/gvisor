@@ -126,9 +126,9 @@ type GoferMountConf struct {
 	Upper GoferMountConfUpperType `json:"upper"`
 	Size  string                  `json:"size,omitempty"`
 
-	// NonDir is true if the gofer reported that the mounted target is not a
-	// directory. It is not part of the string form: ApplyResolvedMounts sets
-	// it.
+	// NonDir is true if the gofer serves a mounted target that is not a
+	// directory. ApplyResolvedMounts sets it from what a runsc gofer reports.
+	// The Sentry checks the served root's type when it mounts the target.
 	NonDir bool `json:"nonDir,omitempty"`
 
 	// SuppressDirectFS is true if directfs is suppressed for this mount via
@@ -141,6 +141,9 @@ func (g GoferMountConf) String() string {
 	res := fmt.Sprintf("%s:%s", g.Lower, g.Upper)
 	if g.SuppressDirectFS {
 		res += ":nodirectfs"
+	}
+	if g.NonDir {
+		res += ":nondir"
 	}
 	if g.Size != "" {
 		res += ":size=" + g.Size
@@ -164,6 +167,10 @@ func (g *GoferMountConf) Set(v string) error {
 	rest := parts[2:]
 	if len(rest) > 0 && rest[0] == "nodirectfs" {
 		parsed.SuppressDirectFS = true
+		rest = rest[1:]
+	}
+	if len(rest) > 0 && rest[0] == "nondir" {
+		parsed.NonDir = true
 		rest = rest[1:]
 	}
 	if len(rest) > 0 {
@@ -213,7 +220,7 @@ func (g GoferMountConf) ShouldUseErofs() bool {
 
 // valid returns true if this is a valid gofer mount config.
 func (g GoferMountConf) valid() bool {
-	return g.Lower < LowerMax && g.Upper < UpperMax && (g.Lower != NoneLower || g.Upper != NoOverlay)
+	return g.Lower < LowerMax && g.Upper < UpperMax && (g.Lower != NoneLower || g.Upper != NoOverlay) && (!g.NonDir || g.Lower == Lisafs)
 }
 
 // GoferMountConfFlags can be used with GoferMountConf flags that appear

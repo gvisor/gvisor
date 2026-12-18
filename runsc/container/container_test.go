@@ -45,6 +45,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/hostos"
+	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/erofs"
@@ -53,10 +54,12 @@ import (
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
+	fsgofer "gvisor.dev/gvisor/runsc/gofer/fs"
 	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -1840,6 +1843,332 @@ func TestSignalUnkillablePolicyForcedSignals(t *testing.T) {
 	}
 }
 
+var (
+	procSelfFDOnce sync.Once
+	procSelfFDErr  error
+)
+
+// serveLisafs serves root over lisafs from this process, as a gofer that the
+// runsc caller runs, and returns the sandbox end of the connection.
+func serveLisafs(t *testing.T, conf *config.Config, root string) *os.File {
+	t.Helper()
+	procSelfFDOnce.Do(func() { procSelfFDErr = fsgofer.OpenProcSelfFD("/proc/self/fd") })
+	if procSelfFDErr != nil {
+		t.Fatalf("fsgofer.OpenProcSelfFD() failed: %v", procSelfFDErr)
+	}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("unix.Socketpair() failed: %v", err)
+	}
+	sock, err := unet.NewSocket(fds[1])
+	if err != nil {
+		_ = unix.Close(fds[0])
+		_ = unix.Close(fds[1])
+		t.Fatalf("unet.NewSocket() failed: %v", err)
+	}
+	server := lisafs.NewServer()
+	conn, err := server.CreateConnection(sock, root, fsgofer.ConnectionOpts(true /* readonly */), fsgofer.NewConnectionImpl(&fsgofer.Config{DonateMountPointFD: conf.DirectFS}))
+	if err != nil {
+		_ = unix.Close(fds[0])
+		_ = sock.Close()
+		t.Fatalf("CreateConnection(%q) failed: %v", root, err)
+	}
+	server.StartConnection(conn)
+	t.Cleanup(func() {
+		_ = sock.Close()
+		server.Wait()
+		server.Destroy()
+	})
+	return os.NewFile(uintptr(fds[0]), "sandbox IO FD")
+}
+
+// TestCallerGofers checks that Args.GoferFiles, not the paths in the spec,
+// back the root container's lisafs mounts.
+func TestCallerGofers(t *testing.T) {
+	for _, directfs := range []bool{true, false} {
+		t.Run(fmt.Sprintf("directfs=%t", directfs), func(t *testing.T) {
+			specRoot := t.TempDir()
+			specMountSrc := t.TempDir()
+			markerDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(markerDir, "marker"), nil, 0644); err != nil {
+				t.Fatalf("os.WriteFile() failed: %v", err)
+			}
+
+			// The spec names empty directories, so /bin/sh and the marker exist
+			// only if the caller's gofers serve the rootfs and the bind mount.
+			const mountPoint = "/tmp"
+			spec := testutil.NewSpecWithArgs("/bin/sh", "-c", "test -f "+mountPoint+"/marker")
+			spec.Root.Path = specRoot
+			spec.Mounts = []specs.Mount{
+				{Type: "tmpfs", Destination: "/etc"},
+				{Type: "bind", Destination: mountPoint, Source: specMountSrc, Options: []string{"ro"}},
+			}
+			conf := testutil.TestConfig(t)
+			conf.DirectFS = directfs
+			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+			if err != nil {
+				t.Fatalf("error setting up container: %v", err)
+			}
+			defer cleanup()
+
+			// Listed in reverse spec order: the destinations, not the order,
+			// pick the mounts.
+			args := Args{
+				ID:        testutil.RandomContainerID(),
+				Spec:      spec,
+				BundleDir: bundleDir,
+				Attached:  true,
+				GoferFiles: []GoferFile{
+					{Destination: mountPoint, File: serveLisafs(t, conf, markerDir)},
+					{Destination: "/", File: serveLisafs(t, conf, "/")},
+				},
+			}
+			ws, err := Run(conf, args)
+			if err != nil {
+				t.Fatalf("running container: %v", err)
+			}
+			if !ws.Exited() || ws.ExitStatus() != 0 {
+				t.Fatalf("container failed, waitStatus: %v", ws)
+			}
+		})
+	}
+}
+
+// TestCallerGofersConfSkipsDerivation checks that a caller-given conf is used
+// as is: runsc derives none for that mount, so the spec need not support one.
+func TestCallerGofersConfSkipsDerivation(t *testing.T) {
+	// A self-backed overlay needs the rootfs path to stat, and it doesn't exist.
+	spec := testutil.NewSpecWithArgs("/bin/true")
+	spec.Root.Path = filepath.Join(t.TempDir(), "missing")
+	spec.Root.Readonly = false
+	spec.Mounts = []specs.Mount{{Type: "tmpfs", Destination: "/etc"}}
+	conf := testutil.TestConfig(t)
+	if err := conf.Overlay2.Set("root:self"); err != nil {
+		t.Fatalf("Overlay2.Set() failed: %v", err)
+	}
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	none := specutils.GoferMountConf{}
+	if err := none.Set("lisafs:none"); err != nil {
+		t.Fatalf("GoferMountConf.Set() failed: %v", err)
+	}
+	args := Args{
+		ID:         testutil.RandomContainerID(),
+		Spec:       spec,
+		BundleDir:  bundleDir,
+		Attached:   true,
+		GoferFiles: []GoferFile{{Destination: "/", File: serveLisafs(t, conf, "/"), Conf: &none}},
+	}
+	ws, err := Run(conf, args)
+	if err != nil {
+		t.Fatalf("running container: %v", err)
+	}
+	if !ws.Exited() || ws.ExitStatus() != 0 {
+		t.Fatalf("container failed, waitStatus: %v", ws)
+	}
+}
+
+// TestCallerGofersNonDir checks that a caller-given conf that declares a
+// non-directory reaches the sandbox: with an overlaid rootfs, the sandbox
+// allows directfs to change existing files only, and refuses to mount a
+// directory served in its place.
+func TestCallerGofersNonDir(t *testing.T) {
+	hostDir := t.TempDir()
+	hostFile := filepath.Join(hostDir, "file")
+	if err := os.WriteFile(hostFile, []byte("host"), 0644); err != nil {
+		t.Fatalf("os.WriteFile() failed: %v", err)
+	}
+	nonDir := specutils.GoferMountConf{}
+	if err := nonDir.Set("lisafs:none:nondir"); err != nil {
+		t.Fatalf("GoferMountConf.Set() failed: %v", err)
+	}
+	const mountPoint = "/mnt/file"
+	for _, tc := range []struct {
+		name    string
+		served  string
+		wantErr string
+	}{
+		{name: "file", served: hostFile},
+		{name: "directory", served: hostDir, wantErr: fmt.Sprintf("directory mount %q", mountPoint)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := testutil.NewSpecWithArgs("/bin/sh", "-c", `[ "$(cat `+mountPoint+`)" = host ]`)
+			spec.Root.Path = t.TempDir()
+			spec.Root.Readonly = false
+			spec.Mounts = []specs.Mount{
+				{Type: "tmpfs", Destination: "/etc"},
+				{Type: "bind", Destination: mountPoint, Source: hostFile, Options: []string{"ro"}},
+			}
+			conf := testutil.TestConfig(t)
+			conf.DirectFS = true
+			if err := conf.Overlay2.Set("root:memory"); err != nil {
+				t.Fatalf("Overlay2.Set() failed: %v", err)
+			}
+			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+			if err != nil {
+				t.Fatalf("error setting up container: %v", err)
+			}
+			defer cleanup()
+
+			args := Args{
+				ID:        testutil.RandomContainerID(),
+				Spec:      spec,
+				BundleDir: bundleDir,
+				Attached:  true,
+				GoferFiles: []GoferFile{
+					{Destination: "/", File: serveLisafs(t, conf, "/")},
+					{Destination: mountPoint, File: serveLisafs(t, conf, tc.served), Conf: &nonDir},
+				},
+			}
+			ws, err := Run(conf, args)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Run() = %v, %v, want error containing %q", ws, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("running container: %v", err)
+			}
+			if !ws.Exited() || ws.ExitStatus() != 0 {
+				t.Fatalf("container failed, waitStatus: %v", ws)
+			}
+
+			pattern := strings.NewReplacer("%TIMESTAMP%", "*", "%COMMAND%", "boot").Replace(conf.DebugLog)
+			logs, err := filepath.Glob(pattern)
+			if err != nil || len(logs) != 1 {
+				t.Fatalf("filepath.Glob(%q) = %v, %v, want 1 file", pattern, logs, err)
+			}
+			data, err := os.ReadFile(logs[0])
+			if err != nil {
+				t.Fatalf("os.ReadFile(%q) failed: %v", logs[0], err)
+			}
+			if want := "HostFS=readwriteexistingfiles "; !strings.Contains(string(data), want) {
+				t.Errorf("boot log %q does not contain %q", logs[0], want)
+			}
+		})
+	}
+}
+
+// TestCallerGofersMismatch checks that GoferFiles must name each lisafs-backed
+// mount of the root container exactly once.
+func TestCallerGofersMismatch(t *testing.T) {
+	tmp := testutil.TmpDir()
+	erofs := specutils.GoferMountConf{}
+	if err := erofs.Set("erofs:none"); err != nil {
+		t.Fatalf("GoferMountConf.Set() failed: %v", err)
+	}
+	anon := specutils.GoferMountConf{}
+	if err := anon.Set("lisafs:anon"); err != nil {
+		t.Fatalf("GoferMountConf.Set() failed: %v", err)
+	}
+	nonDir := specutils.GoferMountConf{}
+	if err := nonDir.Set("lisafs:none:nondir"); err != nil {
+		t.Fatalf("GoferMountConf.Set() failed: %v", err)
+	}
+	for _, tc := range []struct {
+		name     string
+		dests    []string
+		rootConf *specutils.GoferMountConf
+		conf     *specutils.GoferMountConf
+		mounts   []specs.Mount
+		wantErr  string
+	}{
+		{
+			name:    "missing mount",
+			dests:   []string{"/"},
+			wantErr: fmt.Sprintf("no gofer FD for %q", tmp),
+		},
+		{
+			name:    "unknown destination",
+			dests:   []string{"/", tmp, "/nonexistent"},
+			wantErr: `gofer FD for "/nonexistent", which is not a gofer mount`,
+		},
+		{
+			name:    "duplicate destination",
+			dests:   []string{"/", tmp, tmp + "/"},
+			wantErr: fmt.Sprintf("more than one gofer FD for %q", tmp),
+		},
+		{
+			name:    "relative destination",
+			dests:   []string{"/", "tmp"},
+			wantErr: `gofer FD destination "tmp" is not an absolute path`,
+		},
+		{
+			name:    "not lisafs-backed",
+			dests:   []string{"/", tmp},
+			conf:    &erofs,
+			wantErr: "whose mount is not lisafs-backed",
+		},
+		{
+			name:    "anon filestore without directory",
+			dests:   []string{"/", tmp},
+			conf:    &anon,
+			wantErr: "needs a filestore directory",
+		},
+		{
+			name:     "non-directory rootfs",
+			dests:    []string{"/", tmp},
+			rootConf: &nonDir,
+			wantErr:  "the rootfs must be a directory",
+		},
+		{
+			name:  "ambiguous destination",
+			dests: []string{"/", "/mnt"},
+			mounts: []specs.Mount{
+				{Type: "bind", Destination: "/mnt", Source: t.TempDir()},
+				{Type: "bind", Destination: "/mnt", Source: t.TempDir()},
+			},
+			wantErr: `gofer FD for "/mnt", which is the destination of 2 gofer mounts`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := testutil.NewSpecWithArgs("/bin/true")
+			if tc.mounts != nil {
+				spec.Mounts = tc.mounts
+			}
+			conf := testutil.TestConfig(t)
+			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+			if err != nil {
+				t.Fatalf("error setting up container: %v", err)
+			}
+			defer cleanup()
+
+			var files []GoferFile
+			for i, dest := range tc.dests {
+				r, w, err := os.Pipe()
+				if err != nil {
+					t.Fatalf("os.Pipe() failed: %v", err)
+				}
+				defer w.Close()
+				gf := GoferFile{Destination: dest, File: r, Conf: tc.rootConf}
+				if i > 0 {
+					gf.Conf = tc.conf
+				}
+				files = append(files, gf)
+			}
+			args := Args{
+				ID:         testutil.RandomContainerID(),
+				Spec:       spec,
+				BundleDir:  bundleDir,
+				GoferFiles: files,
+			}
+			c, err := New(conf, args)
+			if err == nil {
+				c.Destroy()
+				t.Fatalf("New() succeeded, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("New() error = %v, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 // TestNoRootContainerRejectsRootArgs checks that Args describing a root
 // container process or its rootfs are refused rather than dropped.
 func TestNoRootContainerRejectsRootArgs(t *testing.T) {
@@ -1862,6 +2191,11 @@ func TestNoRootContainerRejectsRootArgs(t *testing.T) {
 			name:    "exec file",
 			args:    Args{ExecFile: os.Stdin},
 			wantErr: "PassFiles and ExecFile cannot be set with NoRootContainer",
+		},
+		{
+			name:    "gofer files",
+			args:    Args{GoferFiles: []GoferFile{{Destination: "/", File: os.Stdin}}},
+			wantErr: "GoferFiles cannot be set with NoRootContainer",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -7655,6 +7989,61 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 		t.Fatalf("initGoferConfs: %v", err)
 	}
 	want := []bool{true, true, false, false}
+	if len(c.GoferMountConfs) != len(want) {
+		t.Fatalf("len(GoferMountConfs) = %d, want %d (%+v)", len(c.GoferMountConfs), len(want), c.GoferMountConfs)
+	}
+	for i, w := range want {
+		if got := c.GoferMountConfs[i].SuppressDirectFS; got != w {
+			t.Errorf("GoferMountConfs[%d].SuppressDirectFS = %t, want %t", i, got, w)
+		}
+	}
+}
+
+func TestCallerGoferConfsSuppressDirectFS(t *testing.T) {
+	spec := &specs.Spec{
+		Root: &specs.Root{Path: "/rootfs"},
+		Annotations: map[string]string{
+			sentryapi.RootfsPrefix + "source":     "/rootfs",
+			sentryapi.RootfsPrefix + "type":       "bind",
+			sentryapi.RootfsPrefix + "directfs":   "off",
+			sentryapi.MountPrefix + "m1.source":   "/host/suppressed",
+			sentryapi.MountPrefix + "m1.type":     "bind",
+			sentryapi.MountPrefix + "m1.share":    "shared",
+			sentryapi.MountPrefix + "m1.directfs": "off",
+		},
+		Mounts: []specs.Mount{
+			{Type: "bind", Source: "/host/suppressed", Destination: "/mnt/suppressed"},
+			{Type: "bind", Source: "/host/default", Destination: "/mnt/default"},
+		},
+	}
+	podHints, err := sentryapi.NewPodMountHints(spec)
+	if err != nil {
+		t.Fatalf("NewPodMountHints: %v", err)
+	}
+	var files []GoferFile
+	for _, gf := range []struct{ dest, conf string }{
+		{"/", "lisafs:memory"},
+		{"/mnt/suppressed", "lisafs:none"},
+		{"/mnt/default", "lisafs:none"},
+	} {
+		conf := &specutils.GoferMountConf{}
+		if err := conf.Set(gf.conf); err != nil {
+			t.Fatalf("GoferMountConf.Set(%q): %v", gf.conf, err)
+		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		defer r.Close()
+		defer w.Close()
+		files = append(files, GoferFile{Destination: gf.dest, File: r, Conf: conf})
+	}
+
+	c := &Container{Spec: spec}
+	if _, _, err := c.externalGoferIOFiles(&config.Config{}, podHints, files); err != nil {
+		t.Fatalf("externalGoferIOFiles: %v", err)
+	}
+	want := []bool{true, true, false}
 	if len(c.GoferMountConfs) != len(want) {
 		t.Fatalf("len(GoferMountConfs) = %d, want %d (%+v)", len(c.GoferMountConfs), len(want), c.GoferMountConfs)
 	}

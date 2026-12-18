@@ -15,6 +15,7 @@
 package specutils
 
 import (
+	"slices"
 	"testing"
 )
 
@@ -227,6 +228,44 @@ func TestGoferMountConfSetGet(t *testing.T) {
 			t.Errorf("String() = %q, want %q", s, "lisafs:anon:nodirectfs:size=1719")
 		}
 	})
+	t.Run("With nondir", func(t *testing.T) {
+		var conf GoferMountConf
+		if err := conf.Set("lisafs:none:nondir"); err != nil {
+			t.Fatalf("Set failed: %v", err)
+		}
+		if want := (GoferMountConf{Lower: Lisafs, Upper: NoOverlay, NonDir: true}); conf != want {
+			t.Errorf("got %+v, want %+v", conf, want)
+		}
+		if s := conf.String(); s != "lisafs:none:nondir" {
+			t.Errorf("String() = %q, want %q", s, "lisafs:none:nondir")
+		}
+	})
+	t.Run("With nodirectfs, nondir and size", func(t *testing.T) {
+		const s = "lisafs:memory:nodirectfs:nondir:size=1719"
+		var conf GoferMountConf
+		if err := conf.Set(s); err != nil {
+			t.Fatalf("Set failed: %v", err)
+		}
+		if want := (GoferMountConf{Lower: Lisafs, Upper: MemoryOverlay, Size: "1719", NonDir: true, SuppressDirectFS: true}); conf != want {
+			t.Errorf("got %+v, want %+v", conf, want)
+		}
+		if got := conf.String(); got != s {
+			t.Errorf("String() = %q, want %q", got, s)
+		}
+	})
+	t.Run("Flags round trip nondir", func(t *testing.T) {
+		in := GoferMountConfFlags{
+			{Lower: Lisafs, Upper: SelfOverlay},
+			{Lower: Lisafs, Upper: NoOverlay, NonDir: true},
+		}
+		var out GoferMountConfFlags
+		if err := out.Set(in.String()); err != nil {
+			t.Fatalf("Set(%q) failed: %v", in.String(), err)
+		}
+		if !slices.Equal(out, in) {
+			t.Errorf("Set(%q) = %+v, want %+v", in.String(), out, in)
+		}
+	})
 	t.Run("Malformed size cannot inject nodirectfs", func(t *testing.T) {
 		// Overlay2.Set and RootfsHint accept size strings verbatim. Putting
 		// nodirectfs before size= ensures a colon in Size cannot smuggle
@@ -278,6 +317,11 @@ func TestGoferMountConfSetGet(t *testing.T) {
 			"lisafs:anon:size=1:size=2",
 			"lisafs:anon:size=:size=2",
 			"lisafs:anon:nodirectfs:size=1g:extra",
+			"lisafs:none:nondir:nodirectfs",
+			"lisafs:none:nondir:nondir",
+			"lisafs:none:size=1:nondir",
+			"erofs:none:nondir",
+			"none:memory:nondir",
 		} {
 			conf := GoferMountConf{}
 			if err := conf.Set(in); err == nil {
