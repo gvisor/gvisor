@@ -114,6 +114,14 @@ PosixError RunSyscallTest(int argc, char** argv) {
     }
     RETURN_IF_ERRNO(Chmod(dir, st.st_mode | 0777));
   }
+  const bool lockdep_runtime =
+      argc > 0 && strcmp(argv[0], "--lockdep-runtime") == 0;
+  if (lockdep_runtime) {
+    unsetenv("RUNTIME");
+    unsetenv("GVISOR_SIDECAR_BINARIES_DIR");
+    --argc;
+    ++argv;
+  }
   if (argc > 0 && strcmp(argv[0], "--require-atime") == 0) {
     RETURN_IF_ERRNO(EnableAtime());
     --argc;
@@ -121,6 +129,11 @@ PosixError RunSyscallTest(int argc, char** argv) {
   }
   std::vector<char*> args = {runner};
   args.insert(args.end(), argv, argv + argc);
+  // The last runsc flag wins, including over Bazel --test_arg overrides.
+  char runfiles_runtime[] = "--runsc=";
+  if (lockdep_runtime) {
+    args.push_back(runfiles_runtime);
+  }
   args.push_back(test);
   std::cerr << "syscall runner argv:";
   for (const char* arg : args) {
@@ -180,7 +193,8 @@ using ::gvisor::testing::SetupContainer;
 // Usage:
 //   ./setup_container test_binary [arguments forwarded to test_binary...]
 //   ./setup_container --limit-ephemeral-ports test_binary [arguments...]
-//   ./setup_container --syscall-test runner test [--require-atime] [args...]
+//   ./setup_container --syscall-test runner test [--lockdep-runtime]
+//       [--require-atime] [args...]
 int main(int argc, char* argv[], char* envp[]) {
   if (argc < 2) {
     std::cerr << "Must provide arguments to exec." << std::endl;
