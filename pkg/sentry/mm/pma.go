@@ -261,7 +261,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 	atomic.StoreUintptr(&vma.lastFault, uintptr(ar.Start))
 
 	// Limit the range we allocate to ar, aligned to hugepage boundaries.
-	hugeMaskAR := hugepageAligned(ar)
+	hugeMaskAR := alignedRange(ar, hostarch.Addr(hostarch.HugePageSize))
 	// The range in which we iterate vmas and pmas is still limited to ar, to
 	// ensure that we don't allocate or COW-break a pma we don't need.
 	pseg, pgap := mm.pmas.Find(ar.Start)
@@ -460,9 +460,12 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						}
 						copyAR = pseg.Range().Intersect(stackMaskAR)
 					} else {
-						// Hugepage-align the range to be copied, for the same
-						// reasons as for private anonymous allocations.
-						copyAR = pseg.Range().Intersect(hugeMaskAR)
+						// Expand the range to be copied to 2MB alignment, for
+						// the same reasons as for private anonymous
+						// allocations, but not to hostarch.HugePageSize
+						// alignment: the copy commits every page it covers,
+						// and with 64K pages a huge page is 512MB.
+						copyAR = pseg.Range().Intersect(alignedRange(ar, copyOnWriteAlignment))
 					}
 					// Get internal mappings from the pma to copy from.
 					ims, err := pseg.getInternalMappingsLocked(copyAR)
@@ -613,9 +616,17 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 	}
 }
 
-func hugepageAligned(ar hostarch.AddrRange) hostarch.AddrRange {
-	aligned := hostarch.AddrRange{ar.Start.HugeRoundDown(), ar.End}
-	if end, ok := ar.End.HugeRoundUp(); ok {
+// copyOnWriteAlignment is the alignment to which getPMAsInternalLocked
+// expands the range it copies to break copy-on-write. The copy commits every
+// page in the range, so this is not hostarch.HugePageSize, which is 512MB with
+// 64K pages.
+const copyOnWriteAlignment = 2 << 20
+
+// alignedRange returns ar expanded to align, which must be a power of 2. If
+// rounding ar.End up would overflow, ar.End is kept.
+func alignedRange(ar hostarch.AddrRange, align hostarch.Addr) hostarch.AddrRange {
+	aligned := hostarch.AddrRange{ar.Start &^ (align - 1), ar.End}
+	if end := (ar.End + align - 1) &^ (align - 1); end >= ar.End {
 		aligned.End = end
 	}
 	if checkInvariants {
