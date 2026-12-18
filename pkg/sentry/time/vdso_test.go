@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 )
 
 func BenchmarkReferenceClockSample(b *testing.B) {
@@ -62,6 +63,9 @@ func TestClockGetTimeEINVAL(t *testing.T) {
 	ts := unix.Timespec{}
 	if ret := vdsoClockGettime(-1, &ts); ret != -int(syscall.EINVAL) {
 		t.Fatalf("Unexpected error code: %v", ret)
+	}
+	if got, err := clockGettime(-1); got != 0 || err != linuxerr.EINVAL {
+		t.Errorf("clockGettime(-1) = (%d, %v), want (0, %v)", got, err, linuxerr.EINVAL)
 	}
 }
 

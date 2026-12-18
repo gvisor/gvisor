@@ -14,8 +14,8 @@
 
 // System call support for the VDSO.
 //
-// Provides fallback system call interfaces for getcpu()
-// and clock_gettime().
+// Provides fallback system call interfaces for time(), getcpu(), and
+// clock_gettime().
 
 #ifndef VDSO_SYSCALLS_H_
 #define VDSO_SYSCALLS_H_
@@ -34,6 +34,12 @@ namespace vdso {
 #if __x86_64__
 
 struct getcpu_cache;
+
+static inline time_t sys_time(time_t* t) {
+  long ret = __NR_time;
+  asm volatile("syscall\n" : "+a"(ret) : "D"(t) : "rcx", "r11", "memory");
+  return ret;
+}
 
 static inline int sys_clock_gettime(clockid_t clock, struct timespec* ts) {
   int num = __NR_clock_gettime;
