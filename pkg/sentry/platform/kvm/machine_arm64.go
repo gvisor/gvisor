@@ -235,9 +235,18 @@ func (m *machine) initVCPUCounts() {
 	if errno != 0 {
 		smaxVCPUs = _KVM_NR_VCPUS
 	}
-	// The number of vCPUs that can run application code is the smaller of
-	// the host CPU count and the KVM limit.
-	m.setVCPUCounts(min(rmaxVCPUs, int(smaxVCPUs)), int(smaxVCPUs))
+	limit := int(smaxVCPUs)
+	requested := m.maxVCPUs
+	var userVCPUs int
+	if requested == 0 {
+		// The number of vCPUs that can run application code is the smaller of
+		// the host CPU count and the KVM limit.
+		userVCPUs = min(rmaxVCPUs, limit)
+	} else {
+		limit = min(requested, limit)
+		userVCPUs = limit
+	}
+	m.setVCPUCounts(userVCPUs, limit)
 }
 
 const mapEntireAddressSpaceDefault = true

@@ -60,23 +60,43 @@ type machine struct {
 	// applicationCores is used to calculate userVCPUs.
 	applicationCores int
 
-	// mu protects vCPUs.
-	mu sync.RWMutex
+	// acquireMu serializes the slow vCPU acquisition path and condition
+	// variable waits. Uncontended exact-TID reuse and Put() remain lock-free.
+	acquireMu sync.Mutex
 
-	// available is notified when vCPUs are available.
+	// available is notified under acquireMu when a user vCPU transitions to
+	// vCPUReady while availableWaiters > 0.
 	available sync.Cond
+
+	// reservedAvailable is notified under acquireMu when any vCPU usable by
+	// getForPageTables transitions to vCPUReady while reservedWaiters > 0.
+	reservedAvailable sync.Cond
 
 	// vCPUsByTID are the machine vCPUs.
 	//
 	// These are populated dynamically.
-	vCPUsByTID map[uint64]*vCPU
+	vCPUsByTID vCPUsByTIDAtomicPtrMap
+
+	// availableWaiters and reservedWaiters count goroutines currently waiting
+	// for a vCPU in the slow path. Read lock-free on Get()/Put() fast paths so
+	// uncontended callers incur zero atomic writes or mutex acquisitions.
+	availableWaiters atomicbitops.Int32
+	reservedWaiters  atomicbitops.Int32
 
 	// vCPUsByID are the machine vCPUs, can be indexed by the vCPU's ID.
 	vCPUsByID []*vCPU
 
 	// usedVCPUs is the number of vCPUs that have been used from the
 	// vCPUsByID pool.
+	//
+	// +checklocks:acquireMu
 	usedVCPUs int
+
+	// nextStealIdx rotates the slow-path scan over vCPUsByID[:usedVCPUs] for
+	// fairer stealing.
+	//
+	// +checklocks:acquireMu
+	nextStealIdx int
 
 	// maxVCPUs is the number of vCPUs in the machine, including the vCPUs
 	// that are reserved for page table updates.
@@ -87,16 +107,6 @@ type machine struct {
 	// for page table updates (see getForPageTables). They are never in
 	// vCPUsByTID, and they are free when their state is vCPUReady.
 	userVCPUs int
-
-	// reservedAvailable is notified when a vCPU is released while
-	// getForPageTables callers wait.
-	reservedAvailable sync.Cond
-
-	// reservedWaiters is the number of getForPageTables callers that wait on
-	// reservedAvailable.
-	//
-	// +checklocks:mu
-	reservedWaiters int
 
 	// maxSlots is the maximum number of memory slots supported by the machine.
 	maxSlots int
@@ -132,20 +142,27 @@ type machine struct {
 	tscOffsetGuestVA uintptr
 }
 
+// Bits in vCPU.state:
 const (
-	// vCPUReady is an alias for all the below clear.
-	vCPUReady uint32 = 0
+	// vCPUReady indicates that all low 32 state bits below are clear.
+	vCPUReady = 0
 
-	// vCPUser indicates that the vCPU is in or about to enter user mode.
-	vCPUUser uint32 = 1 << 0
+	// vCPUUser indicates that the vCPU is in or about to enter user mode.
+	vCPUUser = 1 << 0
 
 	// vCPUGuest indicates the vCPU is in guest mode.
-	vCPUGuest uint32 = 1 << 1
+	vCPUGuest = 1 << 1
 
 	// vCPUWaiter indicates that there is a waiter.
 	//
 	// If this is set, then notify must be called on any state transitions.
-	vCPUWaiter uint32 = 1 << 2
+	vCPUWaiter = 1 << 2
+
+	// vCPUTIDShift is the bit offset of the owning host TID in vCPU.state.
+	vCPUTIDShift = 32
+
+	// vCPUStateMask masks the lower 32 state bits in vCPU.state.
+	vCPUStateMask = (uint64(1) << vCPUTIDShift) - 1
 )
 
 // Field values for the get_vcpu metric acquisition path used.
@@ -226,9 +243,6 @@ type vCPU struct {
 	// fd is the vCPU fd.
 	fd int
 
-	// tid is the last set tid.
-	tid atomicbitops.Uint64
-
 	// userExits is the count of user exits.
 	userExits atomicbitops.Uint64
 
@@ -238,10 +252,12 @@ type vCPU struct {
 	// faults is a count of world faults (informational only).
 	faults uint32
 
-	// state is the vCPU state.
-	//
-	// This is a bitmask of the three fields (vCPU*) described above.
-	state atomicbitops.Uint32
+	// The bottom 32 bits of state is a bitset of state fields; see vCPUUser
+	// and company above. The top 32 bits hold the host thread ID of the last
+	// thread that acquired this vCPU; for user vCPUs the ID remains set even
+	// after transitioning to vCPUReady so tryReuseExactTID and bounce can
+	// observe it, while putForPageTables clears all 64 bits to vCPUReady.
+	state atomicbitops.Uint64
 
 	// runData for this vCPU.
 	runData *runData
@@ -274,7 +290,8 @@ type dieState struct {
 
 // createVCPU creates and returns a new vCPU.
 //
-// Precondition: mu must be held.
+// Preconditions: must be called during machine initialization before vCPUs are
+// published.
 func (m *machine) createVCPU(id int) (*vCPU, error) {
 	// Create the vCPU.
 	fd, errno := hostsyscall.RawSyscall(unix.SYS_IOCTL, uintptr(m.fd), KVM_CREATE_VCPU, uintptr(id))
@@ -323,17 +340,18 @@ func newMachine(vm int, config *Config) (*machine, error) {
 		useCPUNums:       config.UseCPUNums,
 		tscOffset:        config.TSCOffset,
 	}
-	m.available.L = &m.mu
-	m.reservedAvailable.L = &m.mu
-
+	m.available.L = &m.acquireMu
+	m.reservedAvailable.L = &m.acquireMu
 	if err := m.applyConfig(config); err != nil {
-		panic(fmt.Sprintf("error setting config parameters: %s", err))
+		if closeErr := unix.Close(m.fd); closeErr != nil {
+			return nil, fmt.Errorf("setting config parameters: %w; closing VM: %v", err, closeErr)
+		}
+		return nil, fmt.Errorf("setting config parameters: %w", err)
 	}
 
 	// Set the number of vCPUs.
 	m.initVCPUCounts()
 	log.Debugf("The maximum number of vCPUs is %d, %d of which can run application code.", m.maxVCPUs, m.userVCPUs)
-	m.vCPUsByTID = make(map[uint64]*vCPU)
 	m.vCPUsByID = make([]*vCPU, m.maxVCPUs)
 	m.kernel.Init(m.maxVCPUs)
 
@@ -615,134 +633,249 @@ func (m *machine) Get() *vCPU {
 	return m.get(false /* reserved */)
 }
 
+// tryReuseExactTID attempts to mark c as owned in user mode by tid. It retries
+// while c is still assigned to tid so concurrent low-bit transitions (such as
+// bounce setting vCPUWaiter or bluepillGuestExit clearing vCPUGuest) do not
+// cause get() to fall through and overwrite m.vCPUsByTID[tid], which would
+// orphan c or return a different vCPU while this thread is still in guest mode
+// on c.
+//
+// If allowReadyReuse is false (because callers are queued waiting for a vCPU),
+// tryReuseExactTID still reclaims c when vCPUGuest is set (required by Get's
+// guest-mode invariant), but yields a vCPUReady vCPU to queued waiters.
+func tryReuseExactTID(c *vCPU, tid uint64, allowReadyReuse bool) bool {
+	for state := c.state.Load(); state>>vCPUTIDShift == tid; state = c.state.Load() {
+		if !allowReadyReuse && state&vCPUGuest == 0 {
+			return false
+		}
+		// If this succeeds, we can ignore vCPUGuest since it just indicates
+		// that we're already in guest mode.
+		if c.state.CompareAndSwap(state, state|vCPUUser) {
+			return true
+		}
+	}
+	return false
+}
+
+// tryAcquireLocked scans for an available user vCPU (and reserved vCPUs when
+// reserved is true) and claims it for tid. If no vCPU is immediately ready,
+// idleGuest reports a user vCPU observed sitting idle in vCPUGuest (vCPUUser
+// clear) during the same scan, avoiding a TOCTOU window where an idle guest
+// vCPU exits to vCPUReady between two separate scans.
+//
+// +checklocks:m.acquireMu
+func (m *machine) tryAcquireLocked(tid, owned uint64, reserved bool) (*vCPU, *metric.FieldValue, *vCPU) {
+	// Rotate the scan over m.vCPUsByID[:m.usedVCPUs] for fairer stealing
+	// without probing empty/deleted hash slots in m.vCPUsByTID. We can't steal
+	// vCPUs from other threads that are in guest mode.
+	var idleGuest *vCPU
+	var idleGuestIdx int
+	if m.usedVCPUs > 0 {
+		start := m.nextStealIdx % m.usedVCPUs
+		for i := 0; i < m.usedVCPUs; i++ {
+			idx := (start + i) % m.usedVCPUs
+			c := m.vCPUsByID[idx]
+			state := c.state.Load()
+			if state&vCPUStateMask == vCPUReady && c.state.CompareAndSwap(state, owned) {
+				m.nextStealIdx = (idx + 1) % m.usedVCPUs
+				if origTID := state >> vCPUTIDShift; origTID != 0 {
+					m.vCPUsByTID.CompareAndSwap(origTID, c, nil)
+				}
+				m.vCPUsByTID.Store(tid, c)
+				return c, &getVCPUAcquisitionStolen, nil
+			}
+			if idleGuest == nil && state&(vCPUUser|vCPUGuest) == vCPUGuest {
+				idleGuest = c
+				idleGuestIdx = idx
+			}
+		}
+	}
+
+	if reserved {
+		// This thread has no vCPU in m.vCPUsByTID, so it is not in
+		// guest mode (see Get and putForPageTables).
+		for _, c := range m.vCPUsByID[m.userVCPUs:] {
+			if state := c.state.Load(); state&vCPUStateMask == vCPUReady && c.state.CompareAndSwap(state, owned) {
+				return c, &getVCPUAcquisitionReserved, nil
+			}
+		}
+	}
+
+	if idleGuest != nil {
+		m.nextStealIdx = (idleGuestIdx + 1) % m.usedVCPUs
+	}
+	return nil, nil, idleGuest
+}
+
 // get implements Get and getForPageTables. If reserved is true, get can return
 // a reserved vCPU.
 func (m *machine) get(reserved bool) *vCPU {
-	m.mu.RLock()
 	runtime.LockOSThread()
 	tid := hosttid.Current()
 
-	// Check for an exact match.
-	if c := m.vCPUsByTID[tid]; c != nil {
-		c.lock()
-		m.mu.RUnlock()
+	// Check for an exact match. When waiters are queued, still reclaim if this
+	// thread is in guest mode on c, but yield a vCPUReady vCPU to the slow
+	// path so busy threads do not starve queued callers.
+	allowReadyReuse := m.availableWaiters.Load() == 0 && m.reservedWaiters.Load() == 0
+	if c := m.vCPUsByTID.Load(tid); c != nil && tryReuseExactTID(c, tid, allowReadyReuse) {
 		getVCPUCounter.Increment(&getVCPUAcquisitionFastReused)
 		return c
 	}
 
-	// The happy path failed. We now proceed to acquire an exclusive lock
-	// (because the vCPU map may change), and scan all available vCPUs.
-	// In this case, we first unlock the OS thread. Otherwise, if mu is
-	// not available, the current system thread will be parked and a new
-	// system thread spawned. We avoid this situation by simply refreshing
-	// tid after relocking the system thread.
-	m.mu.RUnlock()
+	// Avoid concurrent scans when task goroutines migrate between host
+	// threads. Unlock before contending so a locked goroutine doesn't pin a P.
 	runtime.UnlockOSThread()
-	m.mu.Lock()
+	m.acquireMu.Lock()
+	runtime.LockOSThread()
+	tid = hosttid.Current()
+	if c := m.vCPUsByTID.Load(tid); c != nil && tryReuseExactTID(c, tid, true /* allowReadyReuse */) {
+		m.acquireMu.Unlock()
+		getVCPUCounter.Increment(&getVCPUAcquisitionReused)
+		return c
+	}
 
+	// Get vCPU from the m.vCPUsByID[:m.userVCPUs] pool.
+	owned := (tid << vCPUTIDShift) | vCPUUser
+	if m.usedVCPUs < m.userVCPUs {
+		c := m.vCPUsByID[m.usedVCPUs]
+		m.usedVCPUs++
+		c.state.Store(owned)
+		m.vCPUsByTID.Store(tid, c)
+		m.acquireMu.Unlock()
+		c.loadSegments()
+		getVCPUCounter.Increment(&getVCPUAcquisitionUnused)
+		return c
+	}
+
+	// Try to acquire an available vCPU before incrementing the waiter count.
+	if c, acq, _ := m.tryAcquireLocked(tid, owned, reserved); c != nil {
+		m.acquireMu.Unlock()
+		c.loadSegments()
+		getVCPUCounter.Increment(acq)
+		return c
+	}
+
+	// Wait for an available vCPU. Increment the waiter count before the scan
+	// below so concurrent Put() calls observe waiters > 0 (Dekker ordering
+	// with Put's CAS) and exit guest mode / signal this condvar.
+	waiters := &m.availableWaiters
+	cond := &m.available
+	if reserved {
+		waiters = &m.reservedWaiters
+		cond = &m.reservedAvailable
+	}
+	waiters.Add(1)
 	for {
-		runtime.LockOSThread()
-		tid = hosttid.Current()
-
-		// Recheck for an exact match.
-		if c := m.vCPUsByTID[tid]; c != nil {
-			c.lock()
-			m.mu.Unlock()
-			getVCPUCounter.Increment(&getVCPUAcquisitionReused)
+		c, acq, idleGuest := m.tryAcquireLocked(tid, owned, reserved)
+		if c != nil {
+			waiters.Add(-1)
+			m.acquireMu.Unlock()
+			c.loadSegments()
+			getVCPUCounter.Increment(acq)
 			return c
 		}
 
-		// Get vCPU from the m.vCPUsByID pool.
-		if m.usedVCPUs < m.userVCPUs {
-			c := m.vCPUsByID[m.usedVCPUs]
-			m.usedVCPUs++
-			c.lock()
-			m.vCPUsByTID[tid] = c
-			m.mu.Unlock()
-			c.loadSegments(tid)
-			getVCPUCounter.Increment(&getVCPUAcquisitionUnused)
-			return c
-		}
-
-		// Scan for an available vCPU.
-		for origTID, c := range m.vCPUsByTID {
-			if c.state.CompareAndSwap(vCPUReady, vCPUUser) {
-				delete(m.vCPUsByTID, origTID)
-				m.vCPUsByTID[tid] = c
-				m.mu.Unlock()
-				c.loadSegments(tid)
-				getVCPUCounter.Increment(&getVCPUAcquisitionUnused)
+		// If a user vCPU was released in vCPUGuest before waiters became
+		// non-zero, bounce it out of guest mode so it transitions to vCPUReady
+		// rather than parking indefinitely. Page-table callers skip this when
+		// dedicated reserved vCPUs exist so they never block on user vCPUs.
+		if idleGuest != nil && (!reserved || m.userVCPUs == m.maxVCPUs) {
+			runtime.UnlockOSThread()
+			m.acquireMu.Unlock()
+			idleGuest.BounceToHost()
+			m.acquireMu.Lock()
+			runtime.LockOSThread()
+			tid = hosttid.Current()
+			owned = (tid << vCPUTIDShift) | vCPUUser
+			if c := m.vCPUsByTID.Load(tid); c != nil && tryReuseExactTID(c, tid, true /* allowReadyReuse */) {
+				waiters.Add(-1)
+				m.acquireMu.Unlock()
+				getVCPUCounter.Increment(&getVCPUAcquisitionReused)
 				return c
 			}
+			continue
 		}
 
-		// Scan for something not in user mode.
-		for origTID, c := range m.vCPUsByTID {
-			if !c.state.CompareAndSwap(vCPUGuest, vCPUGuest|vCPUWaiter) {
-				continue
-			}
-
-			// The vCPU is not be able to transition to
-			// vCPUGuest|vCPUWaiter or to vCPUUser because that
-			// transition requires holding the machine mutex, as we
-			// do now. There is no path to register a waiter on
-			// just the vCPUReady state.
-			for {
-				c.waitUntilNot(vCPUGuest | vCPUWaiter)
-				if c.state.CompareAndSwap(vCPUReady, vCPUUser) {
-					break
-				}
-			}
-
-			// Steal the vCPU.
-			delete(m.vCPUsByTID, origTID)
-			m.vCPUsByTID[tid] = c
-			m.mu.Unlock()
-			c.loadSegments(tid)
-			getVCPUCounter.Increment(&getVCPUAcquisitionStolen)
-			return c
-		}
-
-		if reserved {
-			// This thread has no vCPU in m.vCPUsByTID, so it is not in
-			// guest mode (see Get and putForPageTables).
-			for _, c := range m.vCPUsByID[m.userVCPUs:] {
-				if c.state.CompareAndSwap(vCPUReady, vCPUUser) {
-					m.mu.Unlock()
-					c.loadSegments(tid)
-					getVCPUCounter.Increment(&getVCPUAcquisitionReserved)
-					return c
-				}
-			}
-		}
-
-		// Everything is executing in user mode. Wait until something is
-		// available. As with m.mu.Lock() above, unlock the OS thread while we
-		// do this to avoid spawning additional system threads. Note that
-		// signaling the condition variable will have the extra effect of
-		// kicking the vCPUs out of guest mode if that's where they were.
+		// All eligible vCPUs are currently held in vCPUUser. Park as a Go
+		// goroutine (releasing the OS thread first so waiting does not occupy
+		// a host thread) until Put()/putForPageTables() signals cond.
 		runtime.UnlockOSThread()
-		if reserved {
-			m.reservedWaiters++
-			m.reservedAvailable.Wait()
-			m.reservedWaiters--
-		} else {
-			m.available.Wait()
+		cond.Wait()
+		runtime.LockOSThread()
+		tid = hosttid.Current()
+		owned = (tid << vCPUTIDShift) | vCPUUser
+
+		// Recheck for an exact match.
+		if c := m.vCPUsByTID.Load(tid); c != nil && tryReuseExactTID(c, tid, true /* allowReadyReuse */) {
+			waiters.Add(-1)
+			m.acquireMu.Unlock()
+			getVCPUCounter.Increment(&getVCPUAcquisitionReused)
+			return c
 		}
 	}
 }
 
-// Put puts the current vCPU.
-func (m *machine) Put(c *vCPU) {
-	c.unlock()
-	runtime.UnlockOSThread()
-
-	m.mu.RLock()
-	m.available.Signal()
-	if m.reservedWaiters > 0 {
+// notifyWaiters signals one waiting caller on the matching condition variable.
+func (m *machine) notifyWaiters(userVCPU bool) {
+	m.acquireMu.Lock()
+	if userVCPU && m.availableWaiters.Load() != 0 {
+		m.available.Signal()
+	}
+	if m.reservedWaiters.Load() != 0 {
 		m.reservedAvailable.Signal()
 	}
-	m.mu.RUnlock()
+	m.acquireMu.Unlock()
+}
+
+// Put puts the current vCPU.
+func (m *machine) Put(c *vCPU) {
+	// Fast path: optimistically clear vCPUUser while staying in guest mode.
+	// Check waiter counts after the CAS (full barrier) so a concurrent waiter
+	// that incremented availableWaiters/reservedWaiters before observing
+	// vCPUUser is guaranteed to be seen here.
+	if state := c.state.Load(); state&vCPUStateMask == vCPUUser|vCPUGuest && c.state.CompareAndSwap(state, state&^vCPUUser) {
+		if m.availableWaiters.Load() == 0 && m.reservedWaiters.Load() == 0 {
+			runtime.UnlockOSThread()
+			return
+		}
+		// A caller is queued waiting for a vCPU. Exit guest mode now while
+		// still on this locked OS thread so c transitions to vCPUReady and can
+		// be handed off instead of staying pinned in vCPUGuest.
+		redpill()
+		runtime.UnlockOSThread()
+		m.notifyWaiters(true /* userVCPU */)
+		return
+	}
+
+	var (
+		oldState uint64
+		newState uint64
+	)
+	// Unset vCPUUser and vCPUWaiter; notify waiters. This needs to CAS since
+	// we might leave guest mode between c.state.Load() and
+	// c.state.CompareAndSwap().
+	for {
+		oldState = c.state.Load()
+		if oldState&vCPUUser == 0 {
+			panic("putting vCPU not locked by Get")
+		}
+		newState = oldState &^ (vCPUUser | vCPUWaiter)
+		if c.state.CompareAndSwap(oldState, newState) {
+			break
+		}
+	}
+	hasWaiters := m.availableWaiters.Load() != 0 || m.reservedWaiters.Load() != 0
+	if newState&vCPUStateMask == vCPUGuest && hasWaiters {
+		redpill()
+		newState &^= vCPUGuest
+	}
+	runtime.UnlockOSThread()
+	if oldState&vCPUWaiter != 0 {
+		c.notify()
+	}
+	if newState&vCPUStateMask == vCPUReady && hasWaiters {
+		m.notifyWaiters(true /* userVCPU */)
+	}
 }
 
 // getForPageTables gets a vCPU for page table updates.
@@ -769,14 +902,17 @@ func (m *machine) putForPageTables(c *vCPU) {
 	// Leave guest mode, because reserved vCPUs are not in m.vCPUsByTID (see
 	// Get). This also leaves c in vCPUReady, which makes it free.
 	redpill()
-	c.unlock()
-	runtime.UnlockOSThread()
-
-	m.mu.RLock()
-	if m.reservedWaiters > 0 {
-		m.reservedAvailable.Signal()
+	oldState := c.state.Swap(vCPUReady)
+	if oldState&vCPUUser == 0 {
+		panic("putting reserved vCPU not locked by getForPageTables")
 	}
-	m.mu.RUnlock()
+	runtime.UnlockOSThread()
+	if oldState&vCPUWaiter != 0 {
+		c.notify()
+	}
+	if m.reservedWaiters.Load() != 0 {
+		m.notifyWaiters(false /* userVCPU */)
+	}
 }
 
 const (
@@ -824,65 +960,11 @@ func (m *machine) newDirtySet() *dirtySet {
 
 // dropPageTables drops cached page table entries.
 func (m *machine) dropPageTables(pt *pagetables.PageTables) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	// Clear from all PCIDs.
 	for _, c := range m.vCPUsByID {
 		if c != nil && c.PCIDs != nil {
 			c.PCIDs.Drop(pt)
 		}
-	}
-}
-
-// lock marks the vCPU as in user mode.
-//
-// This should only be called directly when known to be safe, i.e. when
-// the vCPU is owned by the current TID with no chance of theft.
-//
-//go:nosplit
-func (c *vCPU) lock() {
-	atomicbitops.OrUint32(&c.state, vCPUUser)
-}
-
-// unlock clears the vCPUUser bit.
-//
-//go:nosplit
-func (c *vCPU) unlock() {
-	origState := atomicbitops.CompareAndSwapUint32(&c.state, vCPUUser|vCPUGuest, vCPUGuest)
-	if origState == vCPUUser|vCPUGuest {
-		// Happy path: no exits are forced, and we can continue
-		// executing on our merry way with a single atomic access.
-		return
-	}
-
-	// Clear the lock.
-	for {
-		state := atomicbitops.CompareAndSwapUint32(&c.state, origState, origState&^vCPUUser)
-		if state == origState {
-			break
-		}
-		origState = state
-	}
-	switch origState {
-	case vCPUUser:
-		// Normal state.
-	case vCPUUser | vCPUGuest | vCPUWaiter:
-		// Force a transition: this must trigger a notification when we
-		// return from guest mode. We must clear vCPUWaiter here
-		// anyways, because BounceToKernel will force a transition only
-		// from ring3 to ring0, which will not clear this bit. Halt may
-		// workaround the issue, but if there is no exception or
-		// syscall in this period, BounceToKernel will hang.
-		atomicbitops.AndUint32(&c.state, ^vCPUWaiter)
-		c.notify()
-	case vCPUUser | vCPUWaiter:
-		// Waiting for the lock to be released; the responsibility is
-		// on us to notify the waiter and clear the associated bit.
-		atomicbitops.AndUint32(&c.state, ^vCPUWaiter)
-		c.notify()
-	default:
-		panic("invalid state")
 	}
 }
 
@@ -903,7 +985,7 @@ func (c *vCPU) bounce(forceGuestExit bool) {
 	origGuestExits := c.guestExits.Load()
 	origUserExits := c.userExits.Load()
 	for {
-		switch state := c.state.Load(); state {
+		switch state := c.state.Load(); state & vCPUStateMask {
 		case vCPUReady, vCPUWaiter:
 			// There is nothing to be done, we're already in the
 			// kernel pre-acquisition. The Bounce criteria have
@@ -920,7 +1002,7 @@ func (c *vCPU) bounce(forceGuestExit bool) {
 			// come from the bluepill handler.
 			c.waitUntilNot(state)
 		case vCPUGuest, vCPUUser | vCPUGuest:
-			if state == vCPUGuest && !forceGuestExit {
+			if state&vCPUStateMask == vCPUGuest && !forceGuestExit {
 				// The vCPU is already not acquired, so there's
 				// no need to do a fresh injection here.
 				return
@@ -936,7 +1018,7 @@ func (c *vCPU) bounce(forceGuestExit bool) {
 				// under memory pressure. Since we already
 				// marked ourselves as a waiter, we need to
 				// ensure that a signal is actually delivered.
-				if err := unix.Tgkill(pid, int(c.tid.Load()), bounceSignal); err == nil {
+				if err := unix.Tgkill(pid, int(state>>vCPUTIDShift), bounceSignal); err == nil {
 					break
 				} else if err.(unix.Errno) == unix.EAGAIN {
 					continue
@@ -946,7 +1028,7 @@ func (c *vCPU) bounce(forceGuestExit bool) {
 				}
 			}
 		case vCPUGuest | vCPUWaiter, vCPUUser | vCPUGuest | vCPUWaiter:
-			if state == vCPUGuest|vCPUWaiter && !forceGuestExit {
+			if state&vCPUStateMask == vCPUGuest|vCPUWaiter && !forceGuestExit {
 				// See above.
 				return
 			}
@@ -955,7 +1037,7 @@ func (c *vCPU) bounce(forceGuestExit bool) {
 			c.waitUntilNot(state)
 		default:
 			// Should not happen: the above is exhaustive.
-			panic("invalid state")
+			panic("invalid state in kvm.vCPU.bounce")
 		}
 
 		// Check if we've missed the state transition, but
