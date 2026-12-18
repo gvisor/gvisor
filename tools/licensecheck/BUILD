@@ -11,7 +11,10 @@ go_library(
     importpath = "gvisor.dev/gvisor/tools/licensecheck",
     marshal = False,
     stateify = False,
-    visibility = ["//tools/licensecheck:__subpackages__"],
+    visibility = [
+        "//tools/licensecheck:__subpackages__",
+        "//tools/nvidia_driver_differ/sources:__pkg__",
+    ],
     deps = [
         "//pkg/zip",
         "@in_gopkg_yaml_v3//:go_default_library",
