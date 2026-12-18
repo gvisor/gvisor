@@ -38,7 +38,6 @@ import (
 )
 
 const (
-	tpuTasksStateKey      = "tpu-tasks"
 	tpuThreadNamePrefix   = "libtpu"
 	libtpuResponseTimeout = 3 * time.Minute
 )
@@ -54,16 +53,15 @@ func preSaveTPU(k *kernel.Kernel) error {
 	if len(tpuTasks) == 0 {
 		return nil
 	}
-
-	var tasks []*kernel.Task
-	for _, info := range tpuTasks {
-		tasks = append(tasks, info.task)
-	}
-	k.AddStateToCheckpoint(tpuTasksStateKey, tasks)
-
 	if err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_CHECKPOINT, tpuTasks); err != nil {
 		return fmt.Errorf("TPU checkpoint failed: %w", err)
 	}
+
+	tasks := make([]*kernel.Task, 0, len(tpuTasks))
+	for _, info := range tpuTasks {
+		tasks = append(tasks, info.task)
+	}
+	k.SetTPUCheckpointTasks(tasks)
 	return nil
 }
 
@@ -72,10 +70,9 @@ func postRestoreTPU(k *kernel.Kernel) error {
 }
 
 func postResumeTPU(k *kernel.Kernel) error {
-	tpuTasksVal := k.PopCheckpointState(tpuTasksStateKey)
+	tasks := k.TakeTPUCheckpointTasks()
 	var tpuTasks []*tpuTaskInfo
-	if tpuTasksVal != nil {
-		tasks := tpuTasksVal.([]*kernel.Task)
+	if tasks != nil {
 		for _, t := range tasks {
 			hexFd, ok := strings.CutPrefix(t.Name(), tpuThreadNamePrefix)
 			if !ok {
