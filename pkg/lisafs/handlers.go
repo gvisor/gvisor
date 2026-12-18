@@ -85,6 +85,7 @@ var handlers = [...]RPCHandler{
 	ConnectWithCreds:  ConnectWithCredsHandler,
 	RenameAt2:         RenameAt2Handler,
 	ConnectWithGroups: ConnectWithGroupsHandler,
+	SyncFS:            SyncFSHandler,
 }
 
 // ErrorHandler handles Error message.
@@ -161,12 +162,19 @@ func MountHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, 
 	if mountPointHostFD >= 0 {
 		comm.DonateFD(mountPointHostFD)
 	}
+	// Some roots (e.g. O_PATH descriptors) cannot be used for syncfs.
+	supported := make([]MID, 0, len(c.supported))
+	for m, ok := range c.supported {
+		if ok && (MID(m) != SyncFS || c.syncRoot.Load() != nil) {
+			supported = append(supported, MID(m))
+		}
+	}
 	resp := MountResp{
 		Root: Inode{
 			ControlFD: c.publishFD(mountPointFD),
 			Stat:      mountPointStat,
 		},
-		SupportedMs:    c.impl.SupportedMessages(),
+		SupportedMs:    supported,
 		MaxMessageSize: primitive.Uint32(c.maxMessageSize),
 	}
 	respPayloadLen := uint32(resp.SizeBytes())
@@ -655,6 +663,29 @@ func CloseHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, 
 
 	// There is no response message for this.
 	return 0, nil
+}
+
+// SyncFSHandler flushes the filesystem exported on this connection.
+//
+// +checklocksexclude:c.server.renameMu
+func SyncFSHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, error) {
+	if payloadLen != 0 {
+		return 0, unix.EIO
+	}
+	root := c.syncRoot.Load()
+	if root == nil {
+		return 0, unix.EOPNOTSUPP
+	}
+	// Close may race with this request.
+	if !root.TryIncRef() {
+		return 0, unix.EBADF
+	}
+	defer root.DecRef(nil)
+	s, ok := root.impl.(interface{ SyncFS() error })
+	if !ok {
+		return 0, unix.EOPNOTSUPP
+	}
+	return 0, s.SyncFS()
 }
 
 // FSyncHandler handles the FSync RPC.

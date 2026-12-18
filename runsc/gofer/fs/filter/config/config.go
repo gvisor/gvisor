@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strings"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/runsc/gofer/filter"
@@ -41,8 +42,8 @@ const procSelfFDVarName = "proc_self_fd"
 type HostFSAccess int
 
 const (
-	// HostFSNone means that the gofer can make no more syscalls. This is
-	// sufficient when the Sentry uses directfs for every mount.
+	// HostFSNone adds no file RPC syscalls. The Sentry can use directfs
+	// for every mount and still require syncfs via SyncFSEnabled.
 	HostFSNone HostFSAccess = iota
 
 	// HostFSReadOnly means that the gofer can also open and create host
@@ -85,6 +86,7 @@ type Options struct {
 	UDSOpenEnabled   bool
 	UDSCreateEnabled bool
 	ProfileEnabled   bool
+	SyncFSEnabled    bool
 	HostFS           HostFSAccess
 	ProcSelfFD       uint32
 	CgoEnabled       bool
@@ -124,6 +126,7 @@ func (opt Options) ConfigKey() string {
 	fmt.Fprintf(&sb, "UDSOpenEnabled=%t ", opt.UDSOpenEnabled)
 	fmt.Fprintf(&sb, "UDSCreateEnabled=%t ", opt.UDSCreateEnabled)
 	fmt.Fprintf(&sb, "ProfileEnabled=%t ", opt.ProfileEnabled)
+	fmt.Fprintf(&sb, "SyncFSEnabled=%t ", opt.SyncFSEnabled)
 	fmt.Fprintf(&sb, "HostFS=%v ", opt.HostFS)
 	fmt.Fprintf(&sb, "Instrumentation=%t ", isInstrumentationEnabled())
 	fmt.Fprintf(&sb, "CgoEnabled=%t ", opt.CgoEnabled)
@@ -204,6 +207,9 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 		s.Merge(filter.CgoFilters())
 	}
 	s.Merge(filter.InstrumentationFilters())
+	if opt.SyncFSEnabled {
+		s.Add(unix.SYS_SYNCFS, seccomp.PerArg{seccomp.NonNegativeFD{}})
+	}
 	if opt.HostFS >= HostFSReadOnly {
 		s.Merge(hostFSReadSyscalls)
 	}

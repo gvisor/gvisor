@@ -95,18 +95,21 @@ func TestMountRejectDirOrSymlinkRoot(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name    string
-		path    string
-		reject  bool
-		donate  bool
-		wantErr error
+		name       string
+		path       string
+		reject     bool
+		donate     bool
+		device     bool
+		wantSyncFS bool
+		wantErr    error
 	}{
 		{name: "reject dir", path: dir, reject: true, donate: true, wantErr: unix.EPERM},
 		{name: "reject symlink", path: link, reject: true, donate: true, wantErr: unix.EPERM},
 		{name: "reject dangling symlink", path: dangling, reject: true, donate: true, wantErr: unix.EPERM},
-		{name: "allow regular file", path: file, reject: true, donate: true},
-		{name: "allow fifo", path: fifo, reject: true},
-		{name: "dir when not rejecting", path: dir, reject: false},
+		{name: "allow regular file", path: file, reject: true, donate: true, wantSyncFS: true},
+		{name: "allow fifo", path: fifo, reject: true, wantSyncFS: true},
+		{name: "dir when not rejecting", path: dir, reject: false, wantSyncFS: true},
+		{name: "device gofer", path: dir, device: true},
 		{name: "symlink when not rejecting", path: link, reject: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,6 +120,7 @@ func TestMountRejectDirOrSymlinkRoot(t *testing.T) {
 			server := lisafs.NewServer()
 			impl := fs.NewConnectionImpl(&fs.Config{
 				DonateMountPointFD:     tc.donate,
+				DeviceGofer:            tc.device,
 				RejectDirOrSymlinkRoot: tc.reject,
 			})
 			conn, err := server.CreateConnection(serverSock, tc.path, fs.ConnectionOpts(false), impl)
@@ -132,6 +136,10 @@ func TestMountRejectDirOrSymlinkRoot(t *testing.T) {
 				_ = unix.Close(hostFD)
 			}
 			if client != nil {
+				// A symlink root is opened with O_PATH, which syncfs rejects.
+				if got, want := client.IsSupported(lisafs.SyncFS), tc.wantSyncFS; got != want {
+					t.Errorf("SyncFS supported=%t, want %t", got, want)
+				}
 				client.Close()
 			}
 			server.Wait()

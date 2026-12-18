@@ -94,3 +94,40 @@ func TestFDPublication(t *testing.T) {
 		t.Errorf("root has %d references after close, want 0", got)
 	}
 }
+
+type syncTestFD struct {
+	ControlFDImpl
+	t    *testing.T
+	root ControlFD
+	id   FDID
+}
+
+func (*syncTestFD) Close() {}
+
+func (fd *syncTestFD) SyncFS() error {
+	// Simulate Close after the request has started but before it returns.
+	fd.root.Conn().removeFD(fd.id)
+	if fd.root.ReadRefs() == 0 {
+		fd.t.Error("root closed during SyncFS")
+	}
+	return nil
+}
+
+func TestSyncFSCloseDuringRequest(t *testing.T) {
+	c := &Connection{server: NewServer(), fds: make(map[FDID]genericFD), nextFDID: 1, supported: make([]bool, SyncFS+1)}
+	defer c.server.Destroy()
+	c.supported[SyncFS] = true
+	fd := &syncTestFD{t: t}
+	c.server.renameMu.RLock()
+	c.server.root.IncRef()
+	fd.root.Init(c, c.server.root, linux.ModeDirectory, fd)
+	c.server.renameMu.RUnlock()
+	c.SetSyncFSRoot(&fd.root)
+	fd.id = c.publishFD(&fd.root)
+	if _, err := SyncFSHandler(c, nil, 0); err != nil {
+		t.Fatalf("SyncFS: %v", err)
+	}
+	if got := fd.root.ReadRefs(); got != 0 {
+		t.Errorf("root has %d references after sync and close, want 0", got)
+	}
+}

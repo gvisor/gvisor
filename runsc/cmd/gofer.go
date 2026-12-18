@@ -384,6 +384,10 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	log.Debugf("Process running as uid=%d euid=%d gid=%d egid=%d groups=%v canSetGroups=%t", ruid, euid, rgid, egid, groups, canSetGroups)
 
 	cfgs := g.connectionConfigs(spec, root)
+	syncFSEnabled, err := configureSyncFS(cfgs, unix.Statfs)
+	if err != nil {
+		util.Fatalf("configuring syncfs: %v", err)
+	}
 
 	// Initialize filters.
 	procSelfFD := fsgofer.ProcSelfFD()
@@ -397,6 +401,7 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		UDSCreateEnabled: udsCreateEnabled,
 		ProfileEnabled:   profileOpts.Enabled(),
 		HostFS:           hostFS,
+		SyncFSEnabled:    syncFSEnabled,
 		ProcSelfFD:       uint32(procSelfFD),
 		CgoEnabled:       config.CgoEnabled,
 		VendorSyscalls:   filter.HostVendorSyscalls(),
@@ -417,6 +422,7 @@ type connectionConfig struct {
 	ioFD             int
 	mountPath        string
 	readonly         bool
+	syncFS           bool
 	nonDir           bool
 	suppressDirectFS bool
 	mount            *specs.Mount
@@ -425,6 +431,30 @@ type connectionConfig struct {
 	// container mount whose destination happens to be "/dev" is not a dev
 	// gofer connection.
 	devGofer bool
+}
+
+// configureSyncFS selects the exports that can sync their host filesystem
+// and reports whether the gofer needs syncfs, even with directfs.
+func configureSyncFS(cfgs []connectionConfig, statfs func(string, *unix.Statfs_t) error) (bool, error) {
+	enabled := false
+	for i := range cfgs {
+		cfg := &cfgs[i]
+		cfg.syncFS = false
+		if cfg.readonly || cfg.devGofer {
+			continue
+		}
+		// A bind can inherit ST_RDONLY from its source. Don't mark the
+		// entire connection read-only: submounts may still be writable.
+		var st unix.Statfs_t
+		if err := statfs(cfg.mountPath, &st); err != nil {
+			return false, &os.PathError{Op: "statfs", Path: cfg.mountPath, Err: err}
+		}
+		if st.Flags&unix.ST_RDONLY == 0 {
+			cfg.syncFS = true
+			enabled = true
+		}
+	}
+	return enabled, nil
 }
 
 // hostFSAccess returns the access to the host filesystem that the gofer needs
@@ -622,6 +652,9 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 			}
 			connImpl = fsgofer.NewConnectionImpl(connConf)
 			connOpts = fsgofer.ConnectionOpts(cfg.readonly)
+		}
+		if !cfg.syncFS {
+			connOpts.DisableSyncFS = true
 		}
 		sock := sandboxsetup.NewSocket(cfg.ioFD)
 		conn, err := server.CreateConnection(sock, cfg.mountPath, connOpts, connImpl)

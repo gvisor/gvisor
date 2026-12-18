@@ -64,6 +64,7 @@ func (s *testConnImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lis
 	dummyRoot := &testControlFD{}
 	mountNode.IncRef() // Ref is transferred to ControlFD.
 	dummyRoot.Init(c, mountNode, linux.ModeDirectory, dummyRoot)
+	c.SetSyncFSRoot(dummyRoot.FD())
 	return dummyRoot.FD(), lisafs.Statx{Mode: uint16(linux.S_IFDIR)}, -1, nil
 }
 
@@ -116,6 +117,54 @@ func runServerClientWithImpl(t testing.TB, handlers []lisafs.RPCHandler, impl li
 	c.Close() // This should trigger client and server shutdown.
 	ts.Wait()
 	ts.Destroy()
+}
+
+type syncConnImpl struct{ testConnImpl }
+
+func (*syncConnImpl) SupportedMessages() []lisafs.MID {
+	return []lisafs.MID{lisafs.Mount, lisafs.Close, lisafs.SyncFS}
+}
+
+func (*testControlFD) SyncFS() error { return unix.ENOSPC }
+
+func TestSyncFS(t *testing.T) {
+	for _, opts := range []lisafs.ConnectionOpts{{}, {Readonly: true}, {DisableSyncFS: true}} {
+		disabled := opts.Readonly || opts.DisableSyncFS
+		serverSock, clientSock, err := unet.SocketPair(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := lisafs.NewServer()
+		conn, err := server.CreateConnection(serverSock, "/", opts, &syncConnImpl{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		server.StartConnection(conn)
+		client, root, _, err := lisafs.NewClient(clientSock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := client.IsSupported(lisafs.SyncFS); got == disabled {
+			t.Errorf("opts=%+v: SyncFS supported=%t", opts, got)
+		}
+		ctx := context.Background()
+		want := unix.ENOSPC
+		if disabled {
+			want = unix.EOPNOTSUPP
+		}
+		if err := client.SyncFilesystem(ctx); err != want {
+			t.Errorf("opts=%+v: SyncFilesystem got %v, want %v", opts, err, want)
+		}
+		client.CloseFD(ctx, root.ControlFD, true /* flush */)
+		if !disabled {
+			if err := client.SyncFilesystem(ctx); err != unix.EBADF {
+				t.Errorf("SyncFilesystem after root close: got %v, want EBADF", err)
+			}
+		}
+		client.Close()
+		server.Wait()
+		server.Destroy()
+	}
 }
 
 // TestStartUp tests that the server and client can be started up correctly.
