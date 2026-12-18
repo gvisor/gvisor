@@ -16,12 +16,15 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/limits.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <string>
+#include <utility>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -33,6 +36,8 @@
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
+#include "test/util/logging.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/temp_path.h"
@@ -784,6 +789,192 @@ TEST(Renameat2Test, ExchangeWithOwnAncestorIsEinvalBeforePermissionChecks) {
   EXPECT_THAT(renameat2(AT_FDCWD, file.path().c_str(), AT_FDCWD,
                         sub.path().c_str(), RENAME_EXCHANGE),
               SyscallFailsWithErrno(EINVAL));
+}
+
+bool OnGvisorFuse() {
+  return IsRunningOnGvisor() &&
+         absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) == "TRUE";
+}
+
+// Renaming a file over another hard link to the same file succeeds without
+// doing anything, also with RENAME_EXCHANGE or RENAME_WHITEOUT, and also
+// without write permission on either parent directory.
+TEST(Renameat2Test, OverHardLinkToSameFile) {
+  const bool gvisor_fuse = OnGvisorFuse();
+  const std::pair<const char*, unsigned int> ops[] = {
+      {"Rename", 0},
+      {"Exchange", RENAME_EXCHANGE},
+      {"Whiteout", RENAME_WHITEOUT}};
+  for (const auto& op : ops) {
+    // gVisor's FUSE implementation supports neither RENAME_EXCHANGE nor
+    // RENAME_WHITEOUT.
+    if (op.second != 0 && gvisor_fuse) {
+      continue;
+    }
+    for (bool same_dir : {false, true}) {
+      for (bool read_only_parents : {false, true}) {
+        // gVisor's FUSE implementation does not find that two hard links are
+        // the same file.
+        if (read_only_parents && gvisor_fuse) {
+          continue;
+        }
+        SCOPED_TRACE(absl::StrCat(op.first, same_dir ? "SameDir" : "",
+                                  read_only_parents ? "ReadOnlyParents" : ""));
+        const TempPath a = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+        const TempPath b = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+        const std::string from = JoinPath(a.path(), "f");
+        const std::string to = JoinPath(same_dir ? a.path() : b.path(), "l");
+        ASSERT_NO_ERRNO(CreateWithContents(from, "contents"));
+        ASSERT_THAT(link(from.c_str(), to.c_str()), SyscallSucceeds());
+        auto restore = Cleanup([&] {
+          chmod(a.path().c_str(), 0755);
+          chmod(b.path().c_str(), 0755);
+        });
+        if (read_only_parents) {
+          ASSERT_THAT(chmod(a.path().c_str(), 0555), SyscallSucceeds());
+          ASSERT_THAT(chmod(b.path().c_str(), 0555), SyscallSucceeds());
+        }
+        const auto rest = [&] {
+          if (read_only_parents) {
+            TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+            TEST_CHECK_NO_ERRNO(SetCapability(CAP_FOWNER, false));
+          }
+          TEST_CHECK_SUCCESS(renameat2(AT_FDCWD, from.c_str(), AT_FDCWD,
+                                       to.c_str(), op.second));
+          struct stat from_st, to_st;
+          TEST_CHECK_SUCCESS(stat(from.c_str(), &from_st));
+          TEST_CHECK_SUCCESS(stat(to.c_str(), &to_st));
+          TEST_CHECK(from_st.st_ino == to_st.st_ino);
+          TEST_CHECK(from_st.st_nlink == 2);
+        };
+        EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+      }
+    }
+  }
+}
+
+// Renaming a missing file out of a directory that the caller cannot write
+// fails with ENOENT.
+TEST(RenameTest, MissingFileOutOfNonWritableDirectory) {
+  AutoCapability cap1(CAP_DAC_OVERRIDE, false);
+  AutoCapability cap2(CAP_DAC_READ_SEARCH, false);
+
+  const TempPath dir1 = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath dir2 = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  ASSERT_THAT(chmod(dir1.path().c_str(), 0555), SyscallSucceeds());
+  auto restore = Cleanup([&] { chmod(dir1.path().c_str(), 0755); });
+
+  EXPECT_THAT(rename(JoinPath(dir1.path(), "missing").c_str(),
+                     JoinPath(dir2.path(), "f").c_str()),
+              SyscallFailsWithErrno(ENOENT));
+}
+
+// Moving a directory to another parent, also with RENAME_EXCHANGE, changes its
+// ".." entry, so it needs write permission on the directory. Renaming it
+// within its parent does not.
+TEST(RenameTest, DirectoryToNewParentNeedsWritePermissionOnIt) {
+  AutoCapability cap1(CAP_DAC_OVERRIDE, false);
+  AutoCapability cap2(CAP_DAC_READ_SEARCH, false);
+
+  const TempPath a = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath b = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string dir = JoinPath(a.path(), "d");
+  const std::string other = JoinPath(b.path(), "e");
+  ASSERT_THAT(mkdir(dir.c_str(), 0555), SyscallSucceeds());
+  ASSERT_THAT(mkdir(other.c_str(), 0755), SyscallSucceeds());
+  auto restore = Cleanup([&] { chmod(dir.c_str(), 0755); });
+
+  EXPECT_THAT(rename(dir.c_str(), JoinPath(b.path(), "d").c_str()),
+              SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(renameat2(AT_FDCWD, dir.c_str(), AT_FDCWD, other.c_str(),
+                        RENAME_EXCHANGE),
+              SyscallFailsWithErrno(EACCES));
+  const std::string renamed = JoinPath(a.path(), "d2");
+  ASSERT_THAT(rename(dir.c_str(), renamed.c_str()), SyscallSucceeds());
+  EXPECT_THAT(rename(renamed.c_str(), dir.c_str()), SyscallSucceeds());
+}
+
+// Where a filesystem does not support RENAME_WHITEOUT, the flag fails with
+// EINVAL after the permission checks, the checks of the file types, and the
+// same-file no-op, and before ENOTEMPTY.
+TEST(Renameat2Test, WhiteoutChecksBeforeUnsupportedFlag) {
+  const TempPath a = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath b = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string file = JoinPath(a.path(), "f");
+  const std::string dir = JoinPath(a.path(), "d");
+  const std::string other_file = JoinPath(b.path(), "g");
+  const std::string other_dir = JoinPath(b.path(), "e");
+  ASSERT_NO_ERRNO(CreateWithContents(file, ""));
+  ASSERT_NO_ERRNO(CreateWithContents(other_file, ""));
+  ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(other_dir.c_str(), 0755), SyscallSucceeds());
+  ASSERT_NO_ERRNO(CreateWithContents(JoinPath(dir, "x"), ""));
+  ASSERT_NO_ERRNO(CreateWithContents(JoinPath(other_dir, "y"), ""));
+
+  EXPECT_THAT(renameat2(AT_FDCWD, file.c_str(), AT_FDCWD, other_dir.c_str(),
+                        RENAME_WHITEOUT),
+              SyscallFailsWithErrno(EISDIR));
+  EXPECT_THAT(renameat2(AT_FDCWD, dir.c_str(), AT_FDCWD, other_file.c_str(),
+                        RENAME_WHITEOUT),
+              SyscallFailsWithErrno(ENOTDIR));
+  EXPECT_THAT(renameat2(AT_FDCWD, file.c_str(), AT_FDCWD, file.c_str(),
+                        RENAME_WHITEOUT),
+              SyscallSucceeds());
+  if (IsRunningOnGvisor()) {
+    // Linux filesystems that support RENAME_WHITEOUT fail with ENOTEMPTY.
+    EXPECT_THAT(renameat2(AT_FDCWD, dir.c_str(), AT_FDCWD, other_dir.c_str(),
+                          RENAME_WHITEOUT),
+                SyscallFailsWithErrno(EINVAL));
+  }
+  for (const TempPath* read_only : {&a, &b}) {
+    SCOPED_TRACE(read_only == &a ? "OutOfReadOnlyDir" : "IntoReadOnlyDir");
+    ASSERT_THAT(chmod(read_only->path().c_str(), 0555), SyscallSucceeds());
+    auto restore = Cleanup([&] { chmod(read_only->path().c_str(), 0755); });
+    const auto rest = [&] {
+      TEST_CHECK_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, false));
+      TEST_CHECK_ERRNO(
+          renameat2(AT_FDCWD, file.c_str(), AT_FDCWD,
+                    JoinPath(b.path(), "new").c_str(), RENAME_WHITEOUT),
+          EACCES);
+    };
+    EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// A rename that moves or replaces a mount point fails with EBUSY before
+// ENOTEMPTY and, where a filesystem does not support RENAME_WHITEOUT, before
+// the EINVAL of that flag.
+TEST(Renameat2Test, MountPointIsBusy) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  for (bool on_tmpfs : {false, true}) {
+    SCOPED_TRACE(on_tmpfs ? "OnTmpfs" : "OnTestTmpdir");
+    const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+    auto p = [&](const char* rel) { return JoinPath(root.path(), rel); };
+    const auto rest = [&] {
+      TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
+      TEST_CHECK_SUCCESS(mount("", "/", "", MS_REC | MS_PRIVATE, nullptr));
+      if (on_tmpfs) {
+        TEST_CHECK_SUCCESS(
+            mount("tmpfs", root.path().c_str(), "tmpfs", 0, nullptr));
+      }
+      for (const char* d : {"a", "a/d", "a/empty", "b", "b/e", "b/e/x"}) {
+        TEST_CHECK_SUCCESS(mkdir(p(d).c_str(), 0755));
+      }
+      // b/e is not empty below its mount.
+      for (const char* d : {"a/d", "b/e"}) {
+        TEST_CHECK_SUCCESS(mount("tmpfs", p(d).c_str(), "tmpfs", 0, nullptr));
+      }
+      TEST_CHECK_ERRNO(renameat2(AT_FDCWD, p("a/d").c_str(), AT_FDCWD,
+                                 p("b/new").c_str(), RENAME_WHITEOUT),
+                       EBUSY);
+      TEST_CHECK_ERRNO(renameat2(AT_FDCWD, p("a/empty").c_str(), AT_FDCWD,
+                                 p("b/e").c_str(), RENAME_WHITEOUT),
+                       EBUSY);
+      TEST_CHECK_ERRNO(rename(p("a/empty").c_str(), p("b/e").c_str()), EBUSY);
+    };
+    EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+  }
 }
 
 }  // namespace

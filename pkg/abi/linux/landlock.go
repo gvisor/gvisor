@@ -25,11 +25,11 @@ const (
 	LANDLOCK_CREATE_RULESET_ERRATA  = 1 << 1
 )
 
-// Landlock rule types. LANDLOCK_RULE_NET_PORT (2, ABI v4) is not defined
-// because no rule type other than LANDLOCK_RULE_PATH_BENEATH is implemented.
+// Landlock rule types.
 // Matches Linux [include/uapi/linux/landlock.h]:landlock_rule_type
 const (
 	LANDLOCK_RULE_PATH_BENEATH = 1
+	LANDLOCK_RULE_NET_PORT     = 2
 )
 
 // Landlock filesystem access rights.
@@ -54,11 +54,13 @@ const (
 	LANDLOCK_ACCESS_FS_RESOLVE_UNIX = 1 << 16
 )
 
-// Landlock limits and the ABI v1 access mask.
-// Matches Linux [security/landlock/limits.h]
+// Landlock layer limit.
 const (
 	LANDLOCK_MAX_NUM_LAYERS = 16
+)
 
+// Landlock filesystem access masks for ABI v1, v2, and v3.
+const (
 	LANDLOCK_ACCESS_FS_V1 = LANDLOCK_ACCESS_FS_EXECUTE |
 		LANDLOCK_ACCESS_FS_WRITE_FILE |
 		LANDLOCK_ACCESS_FS_READ_FILE |
@@ -72,7 +74,35 @@ const (
 		LANDLOCK_ACCESS_FS_MAKE_FIFO |
 		LANDLOCK_ACCESS_FS_MAKE_BLOCK |
 		LANDLOCK_ACCESS_FS_MAKE_SYM
+
+	LANDLOCK_ACCESS_FS_V2 = LANDLOCK_ACCESS_FS_V1 |
+		LANDLOCK_ACCESS_FS_REFER
+
+	LANDLOCK_ACCESS_FS_V3 = LANDLOCK_ACCESS_FS_V2 |
+		LANDLOCK_ACCESS_FS_TRUNCATE
 )
+
+// Landlock network access rights (ABI v4).
+// Matches Linux [include/uapi/linux/landlock.h]:net_access
+const (
+	LANDLOCK_ACCESS_NET_BIND_TCP    = 1 << 0
+	LANDLOCK_ACCESS_NET_CONNECT_TCP = 1 << 1
+
+	LANDLOCK_ACCESS_NET_V4 = LANDLOCK_ACCESS_NET_BIND_TCP |
+		LANDLOCK_ACCESS_NET_CONNECT_TCP
+)
+
+// LandlockNetPortAttr is the argument of sys_landlock_add_rule() for
+// LANDLOCK_RULE_NET_PORT. Port is in host byte order.
+// Matches Linux [include/uapi/linux/landlock.h]:struct landlock_net_port_attr
+//
+// +marshal
+type LandlockNetPortAttr struct {
+	_ structs.HostLayout
+
+	AllowedAccess uint64
+	Port          uint64
+}
 
 // LandlockPathBeneathAttr is the argument of sys_landlock_add_rule() for LANDLOCK_RULE_PATH_BENEATH.
 // Matches Linux [include/uapi/linux/landlock.h]:struct landlock_path_beneath_attr

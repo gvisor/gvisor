@@ -504,7 +504,7 @@ func (vfs *VirtualFilesystem) ConnectMountAt(ctx context.Context, creds *auth.Cr
 // The target's mountpoint may or may not be connected.
 // The path lookups for source and target checks traversal permissions against creds.
 // MoveMountAt looks up target before source, as Linux does, so that an error
-// from target's lookup comes first. If creds has a Landlock domain,
+// from target's lookup comes first. If creds has a filesystem Landlock domain,
 // MoveMountAt returns EPERM once both paths resolve.
 //
 // Roughly analogous to Linux fs/namespace.c:do_move_mount().
@@ -526,7 +526,7 @@ func (vfs *VirtualFilesystem) MoveMountAt(ctx context.Context, creds *auth.Crede
 	}
 	defer sourceVd.DecRef(ctx)
 
-	if err := LandlockDomainOf(creds).CheckMountChange(); err != nil {
+	if err := LandlockFSDomainOf(creds).CheckMountChange(); err != nil {
 		return err
 	}
 
@@ -1036,9 +1036,9 @@ func (vfs *VirtualFilesystem) mountHidesContent(mnt *Mount) bool {
 	return false
 }
 
-// UmountAt removes the Mount at the given path. If creds has a Landlock
-// domain, UmountAt returns EPERM once the path resolves to an unlocked mount
-// point in the caller's mount namespace.
+// UmountAt removes the Mount at the given path. If creds has a filesystem
+// Landlock domain, UmountAt returns EPERM once the path resolves to an
+// unlocked mount point in the caller's mount namespace.
 func (vfs *VirtualFilesystem) UmountAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *UmountOptions) error {
 	if opts.Flags&^(linux.MNT_FORCE|linux.MNT_DETACH) != 0 {
 		return linuxerr.EINVAL
@@ -1065,7 +1065,7 @@ func (vfs *VirtualFilesystem) UmountAt(ctx context.Context, creds *auth.Credenti
 	if !vfs.validInMountNS(ctx, vd.mount) {
 		return linuxerr.EINVAL
 	}
-	if err := LandlockDomainOf(creds).CheckMountChange(); err != nil {
+	if err := LandlockFSDomainOf(creds).CheckMountChange(); err != nil {
 		return err
 	}
 	if vd.mount == vd.mount.ns.root {
@@ -1694,10 +1694,10 @@ retryFirst:
 // namespace, and moves the current root to the location pointed to by
 // putOldPop. If the operation is successful, it returns virtual dentries for
 // the new root and the old root with an extra reference taken. If creds has a
-// Landlock domain, PivotRoot returns EPERM once both paths resolve to
-// directories.
+// filesystem Landlock domain, PivotRoot returns EPERM once both paths resolve
+// to directories.
 func (vfs *VirtualFilesystem) PivotRoot(ctx context.Context, creds *auth.Credentials, newRootPop *PathOperation, putOldPop *PathOperation) (newRoot, oldRoot VirtualDentry, err error) {
-	if LandlockDomainOf(creds) != nil {
+	if LandlockFSDomainOf(creds) != nil {
 		// Resolve both paths as directories, as Linux does with
 		// LOOKUP_DIRECTORY. Unlike the lookups below, this does not check
 		// search permission on the directories themselves.

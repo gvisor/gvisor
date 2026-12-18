@@ -7,13 +7,17 @@ package(
 
 go_library(
     name = "socket",
-    srcs = ["socket.go"],
+    srcs = [
+        "landlock.go",
+        "socket.go",
+    ],
     importpath = "gvisor.dev/gvisor/pkg/sentry/socket",
     visibility = ["//pkg/sentry:internal"],
     deps = [
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
         "//pkg/context",
+        "//pkg/errors/linuxerr",
         "//pkg/hostarch",
         "//pkg/marshal",
         "//pkg/sentry/kernel",

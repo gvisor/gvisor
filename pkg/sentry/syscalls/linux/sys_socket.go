@@ -285,6 +285,10 @@ func Connect(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 		return 0, nil, err
 	}
 
+	if err := socket.CheckLandlockNet(t, s, a, linux.LANDLOCK_ACCESS_NET_CONNECT_TCP); err != nil {
+		return 0, nil, err
+	}
+
 	blocking := (file.StatusFlags() & linux.SOCK_NONBLOCK) == 0
 	return 0, nil, linuxerr.ConvertIntr(s.Connect(t, a, blocking).ToError(), linuxerr.ERESTARTSYS)
 }
@@ -372,6 +376,10 @@ func Bind(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 	// Capture address and call syscall implementation.
 	a, err := CaptureAddress(t, addr, addrlen)
 	if err != nil {
+		return 0, nil, err
+	}
+
+	if err := socket.CheckLandlockNet(t, s, a, linux.LANDLOCK_ACCESS_NET_BIND_TCP); err != nil {
 		return 0, nil, err
 	}
 
@@ -1180,6 +1188,14 @@ func sendTo(t *kernel.Task, fd int32, bufPtr hostarch.Addr, bufLen uint64, flags
 	src, err := t.SingleIOSequence(bufPtr, bl, usermem.IOOpts{})
 	if err != nil {
 		return 0, err
+	}
+
+	// TCP Fast Open connects the socket to the address. sendmsg(2) and
+	// sendmmsg(2) reject the flag.
+	if namePtr != 0 && flags&linux.MSG_FASTOPEN != 0 {
+		if err := socket.CheckLandlockNet(t, s, to, linux.LANDLOCK_ACCESS_NET_CONNECT_TCP); err != nil {
+			return 0, err
+		}
 	}
 
 	var haveDeadline bool

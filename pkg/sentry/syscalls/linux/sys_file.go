@@ -70,10 +70,10 @@ func mknodat(t *kernel.Task, dirfd int32, addr hostarch.Addr, mode linux.FileMod
 		DevMajor: uint32(major),
 		DevMinor: minor,
 	}
-	// A task with a Landlock domain gets the capability check from the
+	// A task with a filesystem Landlock domain gets the capability check from the
 	// filesystem, after the Landlock check (see
 	// vfs.ResolvingPath.CheckLandlockMknod).
-	if t.LandlockDomain() == nil {
+	if vfs.LandlockFSDomainOf(t.Credentials()) == nil {
 		if err := vfs.CheckMknodCapability(t.Credentials(), &opts); err != nil {
 			return err
 		}
@@ -1347,10 +1347,15 @@ func Ftruncate(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	}
 	defer file.DecRef(t)
 
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return 0, nil, linuxerr.EBADF
+	}
 	if !file.IsWritable() {
 		return 0, nil, linuxerr.EINVAL
 	}
 
+	// file.SetStat enforces the open-time Landlock truncate right after the
+	// EINVAL checks above and before RLIMIT_FSIZE (EFBIG).
 	err := file.SetStat(t, vfs.SetStatOptions{
 		Stat: linux.Statx{
 			Mask: linux.STATX_SIZE,

@@ -48,8 +48,8 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	// Linux just allows passing any flags to mount(2) - it won't fail when
 	// unknown or unsupported flags are passed. Since we don't implement
 	// everything, we fail explicitly on flags that are unimplemented. A task
-	// with a Landlock domain gets EPERM below instead, whatever its flags.
-	if flags&(unsupported) != 0 && t.LandlockDomain() == nil {
+	// with a filesystem Landlock domain gets EPERM below instead, whatever its flags.
+	if flags&(unsupported) != 0 && vfs.LandlockFSDomainOf(t.Credentials()) == nil {
 		return 0, nil, linuxerr.EINVAL
 	}
 
@@ -92,7 +92,7 @@ func Mount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		}
 	}
 	opts.GetFilesystemOptions.Data = data
-	// A task with a Landlock domain gets EPERM once the target resolves,
+	// A task with a filesystem Landlock domain gets EPERM once the target resolves,
 	// before the source and the filesystem type are read.
 	if err := t.Kernel().VFS().CheckLandlockMountChangeAt(t, creds, &target.pop); err != nil {
 		return 0, nil, err

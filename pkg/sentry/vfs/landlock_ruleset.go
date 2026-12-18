@@ -36,22 +36,45 @@ type LandlockRuleset struct {
 	// handles. handledAccessFS is immutable.
 	handledAccessFS uint64
 
-	// mu protects rules.
+	// handledAccessNet is the set of network rights that the ruleset handles.
+	// handledAccessNet is immutable.
+	handledAccessNet uint64
+
+	// mu protects rules and netRules.
 	mu sync.Mutex `state:"nosave"`
 
 	// rules maps each object that the ruleset has a filesystem rule on to the
 	// rights that the rule grants. The ruleset holds one reference on each
 	// object in rules.
 	rules map[*LandlockObject]uint64
+
+	// netRules maps each TCP port that the ruleset has a rule on to the
+	// network rights that the rule grants.
+	netRules map[uint16]uint64
 }
 
 // NewLandlockRuleset creates a new LandlockRuleset handling the filesystem
-// rights in handledAccessFS.
-func (*VirtualFilesystem) NewLandlockRuleset(handledAccessFS uint64) *LandlockRuleset {
+// rights in handledAccessFS and the network rights in handledAccessNet.
+func (*VirtualFilesystem) NewLandlockRuleset(handledAccessFS, handledAccessNet uint64) *LandlockRuleset {
 	return &LandlockRuleset{
-		handledAccessFS: handledAccessFS,
-		rules:           make(map[*LandlockObject]uint64),
+		handledAccessFS:  handledAccessFS,
+		handledAccessNet: handledAccessNet,
+		rules:            make(map[*LandlockObject]uint64),
+		netRules:         make(map[uint16]uint64),
 	}
+}
+
+// HandledAccessNet returns the set of network rights handled by r.
+func (r *LandlockRuleset) HandledAccessNet() uint64 {
+	return r.handledAccessNet
+}
+
+// AddNetRule adds or extends a rule in r granting the network rights in
+// allowedAccessNet on port.
+func (r *LandlockRuleset) AddNetRule(port uint16, allowedAccessNet uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.netRules[port] |= allowedAccessNet
 }
 
 // HandledAccessFS returns the set of filesystem rights handled by r.
