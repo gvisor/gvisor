@@ -184,6 +184,55 @@ func TestSetInterfaceUpWhileExternalNetworkingPaused(t *testing.T) {
 	}
 }
 
+// RTM_SETLINK ignores NLM_F_CREATE, NLM_F_EXCL and NLM_F_REPLACE, as Linux's
+// rtnl_setlink does, while RTM_NEWLINK keeps rejecting NLM_F_EXCL for an
+// existing link.
+func TestSetLinkIgnoresCreateFlags(t *testing.T) {
+	const nicID = 1
+	ctx := context.Background()
+	s := &netstack.Stack{
+		Stack: stack.New(stack.Options{
+			NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		}),
+	}
+	defer s.Stack.Destroy()
+	if err := s.Stack.CreateNIC(nicID, loopback.New()); err != nil {
+		t.Fatalf("CreateNIC(%d, _): %s", nicID, err)
+	}
+
+	const flags = linux.NLM_F_REQUEST | linux.NLM_F_ACK | linux.NLM_F_CREATE | linux.NLM_F_EXCL
+	newMsg := func(typ uint16, index int32) *nlmsg.Message {
+		msg := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: typ, Flags: flags})
+		msg.Put(&linux.InterfaceInfoMessage{Family: linux.AF_UNSPEC, Index: index})
+		return msg
+	}
+
+	msg := newMsg(linux.RTM_SETLINK, nicID)
+	msg.PutAttr(linux.IFLA_MTU, primitive.AllocateUint32(1234))
+	if err := s.SetInterface(ctx, msg); err != nil {
+		t.Fatalf("RTM_SETLINK with flags %#x: %v", flags, err)
+	}
+	if got := s.Interfaces()[nicID].MTU; got != 1234 {
+		t.Errorf("MTU = %d, want 1234", got)
+	}
+
+	msg = newMsg(linux.RTM_NEWLINK, nicID)
+	msg.PutAttr(linux.IFLA_MTU, primitive.AllocateUint32(1500))
+	if err := s.SetInterface(ctx, msg); err != syserr.ErrExists {
+		t.Errorf("RTM_NEWLINK with flags %#x on an existing link: got %v, want %v", flags, err, syserr.ErrExists)
+	}
+
+	// RTM_SETLINK never creates a link.
+	msg = newMsg(linux.RTM_SETLINK, 0)
+	msg.PutAttrString(linux.IFLA_IFNAME, "new0")
+	if err := s.SetInterface(ctx, msg); err != syserr.ErrNoDevice {
+		t.Errorf("RTM_SETLINK with flags %#x for a missing link: got %v, want %v", flags, err, syserr.ErrNoDevice)
+	}
+	if got := len(s.Interfaces()); got != 1 {
+		t.Errorf("got %d interfaces, want 1", got)
+	}
+}
+
 // RouteTable lists routes in Linux FIB dump order instead of netstack's
 // longest-prefix-first lookup order.
 func TestRouteTableDumpOrder(t *testing.T) {

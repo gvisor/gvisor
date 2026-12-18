@@ -519,6 +519,31 @@ TEST_P(NetlinkSetLinkTest, ChangeMTU) {
   EXPECT_TRUE(found) << "Netlink response does not contain any links.";
 }
 
+// NLM_F_CREATE, NLM_F_EXCL and NLM_F_REPLACE apply to RTM_NEWLINK only.
+// RTM_SETLINK ignores them on an existing link, as netavark relies on.
+TEST(NetlinkRouteTest, SetLinkIgnoresCreateFlags) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  const Link loopback_link = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  MtuRequest req = GetMtuRequest(loopback_link, RTM_SETLINK, 1234);
+  req.hdr.nlmsg_flags |= NLM_F_CREATE | NLM_F_EXCL;
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink()).mtu, 1234);
+}
+
 TEST_P(NetlinkSetLinkTest, ChangeMACAddress) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   SKIP_IF(GvisorPlatform() == Platform::kNative);

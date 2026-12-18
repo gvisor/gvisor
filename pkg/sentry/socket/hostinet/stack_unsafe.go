@@ -89,6 +89,23 @@ func queryInterfaceFeatures(interfaces map[int32]inet.Interface) error {
 	return nil
 }
 
+// checkInterfaceIndex returns an error if the host has no interface with the
+// given index. It uses SIOCGIFNAME, which looks up only that index.
+func checkInterfaceIndex(idx int32) error {
+	fd, err := queryFD()
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+
+	var ifr linux.IFReq
+	hostarch.ByteOrder.PutUint32(ifr.Data[:4], uint32(idx))
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCGIFNAME, uintptr(unsafe.Pointer(&ifr))); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
 func queryFD() (int, error) {
 	// Try both AF_INET and AF_INET6 in case only one is supported.
 	var fd int
