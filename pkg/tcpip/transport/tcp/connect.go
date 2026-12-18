@@ -519,15 +519,18 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 	return nil
 }
 
-// +checklocks:h.ep.mu
-// +checklocksexclude:h.ep.segmentQueue.mu
-// +checklocksexclude:h.ep.pendingProcessingMu
-func (h *handshake) handleSegment(s *segment) tcpip.Error {
+func (h *handshake) setSendWindow(s *segment) {
 	h.sndWnd = s.window
 	if !s.flags.Contains(header.TCPFlagSyn) && h.sndWndScale > 0 {
 		h.sndWnd <<= uint8(h.sndWndScale)
 	}
+}
 
+// +checklocks:h.ep.mu
+// +checklocksexclude:h.ep.segmentQueue.mu
+// +checklocksexclude:h.ep.pendingProcessingMu
+func (h *handshake) handleSegment(s *segment) tcpip.Error {
+	h.setSendWindow(s)
 	switch h.state {
 	case handshakeSynRcvd:
 		return h.synRcvdState(s)
