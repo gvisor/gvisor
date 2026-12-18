@@ -133,6 +133,10 @@ type packetMMapDispatcher struct {
 	mgr *processorManager
 }
 
+func (d *packetMMapDispatcher) prepare() {
+	prepareDispatcher(&d.StopFD, d.mgr)
+}
+
 func (d *packetMMapDispatcher) release() {
 	d.mgr.close()
 }
@@ -168,7 +172,9 @@ func (d *packetMMapDispatcher) readMMappedPackets() (stack.PacketBufferList, boo
 		}
 	}
 
-	for hdr.tpStatus()&tpStatusUser == 1 {
+	// The ring may never empty under sustained traffic, so stop once the
+	// endpoint starts detaching.
+	for hdr.tpStatus()&tpStatusUser == 1 && !d.e.detaching.Load() {
 		// Copy out the packet from the mmapped frame to a locally owned buffer.
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: buffer.MakeWithView(buffer.NewViewWithData(hdr.Payload())),
