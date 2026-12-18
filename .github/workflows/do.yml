@@ -1,5 +1,5 @@
 # Builds runsc and runs `runsc do`, rootless and as root.
-name: Do tests
+name: runsc tests
 
 "on":
   pull_request:
