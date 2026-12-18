@@ -86,11 +86,16 @@ go_library(
 go_test(
     name = "erofs_test",
     size = "small",
-    srcs = ["regular_file_test.go"],
+    srcs = [
+        "benchmark_test.go",
+        "regular_file_test.go",
+    ],
     embed = [":erofs"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/erofs",
+        "//pkg/errors/linuxerr",
         "//pkg/fspath",
         "//pkg/hostarch",
         "//pkg/safemem",
