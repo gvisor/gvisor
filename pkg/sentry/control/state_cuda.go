@@ -18,7 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -73,7 +72,7 @@ func preSaveCuda(k *kernel.Kernel, o *state.SaveOpts) error {
 	for _, tg := range cudaProcs {
 		tg.SigsegvLock()
 	}
-	err := toggleCudaProcs(sctx, k, o.CudaCheckpointPath, cudaProcs, nil, o.CudaCheckpointSequential)
+	err := checkpointCudaProcs(sctx, k, o.CudaCheckpointPath, cudaProcs, o.CudaCheckpointSequential)
 	if wasPaused {
 		k.Pause()
 	}
@@ -158,7 +157,7 @@ func postResumeCuda(k *kernel.Kernel, timeline *timing.Timeline) error {
 	cudaProcs := k.PopCheckpointState(cudaProcsKey).([]*kernel.ThreadGroup)
 	timeline.Reached("starting cuda-ckpt")
 	// FIXME: b/460451448 - pass --device-map to cuda-checkpoint if accepted
-	err := toggleCudaProcs(k.SupervisorContext(), k, cudaCheckpointPath, cudaProcs, timeline, cudaCheckpointSequential)
+	err := restoreCudaProcs(k.SupervisorContext(), k, cudaCheckpointPath, cudaProcs, timeline, cudaCheckpointSequential)
 	// FIXME: b/456299722
 	for _, tg := range cudaProcs {
 		tg.SigsegvUnlock()
@@ -173,11 +172,11 @@ type checkpointProc struct {
 }
 
 // invokeCudaCheckpoint invokes cuda-checkpoint on the given CUDA process with
-// the given operation flag. On success it returns a checkpointProc struct
+// the given operation. On success it returns a checkpointProc struct
 // containing the running cuda-checkpoint process and a cleanup function which
 // must be called to release resources. If cudaProc has exited, it returns
 // (checkpointProc.tg == nil, err == nil).
-func invokeCudaCheckpoint(sctx context.Context, k *kernel.Kernel, proc *Proc, cudaCheckpointPath string, cudaProc *kernel.ThreadGroup, opFlag string, nullFD *vfs.FileDescription) (checkpointProc, func(), error) {
+func invokeCudaCheckpoint(sctx context.Context, k *kernel.Kernel, proc *Proc, cudaCheckpointPath string, cudaProc *kernel.ThreadGroup, op nvCROp, nullFD *vfs.FileDescription) (checkpointProc, func(), error) {
 	pid := cudaProc.ID()
 	leader := cudaProc.Leader()
 	contID := leader.ContainerID()
@@ -197,13 +196,8 @@ func invokeCudaCheckpoint(sctx context.Context, k *kernel.Kernel, proc *Proc, cu
 	})
 	args := &ExecArgs{
 		ExecArgs: controlapi.ExecArgs{
-			Filename: cudaCheckpointPath,
-			Argv: []string{
-				"cuda-checkpoint",
-				opFlag,
-				"--pid",
-				strconv.FormatInt(int64(pid), 10),
-			},
+			Filename:    cudaCheckpointPath,
+			Argv:        op.argv(pid),
 			ContainerID: contID,
 		},
 		MountNamespace: mntns,
@@ -214,7 +208,7 @@ func invokeCudaCheckpoint(sctx context.Context, k *kernel.Kernel, proc *Proc, cu
 
 	// Provide standard streams to cuda-checkpoint. Use /dev/null as stdin
 	// and direct cuda-checkpoint's stdout/stderr to a pipe.
-	ckptDesc := fmt.Sprintf("cuda-checkpoint %s for PID %d in container %q", opFlag, pid, contID)
+	ckptDesc := fmt.Sprintf("cuda-checkpoint %s for PID %d in container %q", op.desc, pid, contID)
 	args.FDTable = k.NewFDTable()
 	cu.Add(func() {
 		args.FDTable.DecRef(ctx)
@@ -287,7 +281,7 @@ func filterCudaProcsUsingGetState(sctx context.Context, k *kernel.Kernel, cudaCh
 	proc := &Proc{Kernel: k}
 	ckptProcs := make(map[*kernel.ThreadGroup]checkpointProc)
 	for _, cudaProc := range cudaProcs {
-		ckptProc, cleanup, err := invokeCudaCheckpoint(sctx, k, proc, cudaCheckpointPath, cudaProc, "--get-state", nullFD)
+		ckptProc, cleanup, err := invokeCudaCheckpoint(sctx, k, proc, cudaCheckpointPath, cudaProc, nvCRGetState, nullFD)
 		if err != nil {
 			log.Warningf("Failed to get state for PID %d: %v", cudaProc.ID(), err)
 			continue
@@ -323,8 +317,10 @@ func filterCudaProcsUsingGetState(sctx context.Context, k *kernel.Kernel, cudaCh
 	return res
 }
 
-func toggleCudaProcs(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath string, cudaProcs []*kernel.ThreadGroup, timeline *timing.Timeline, sequential bool) error {
+func runCudaCheckpointOp(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath string, cudaProcs []*kernel.ThreadGroup, timeline *timing.Timeline, sequential bool, op nvCROp, continueOnError bool) ([]*kernel.ThreadGroup, error) {
 	start := time.Now()
+	timeline = timeline.Fork("cuda-ckpt " + op.desc)
+	defer timeline.End()
 
 	// Open /dev/null once for the stdin of all cuda-checkpoint processes.
 	nullVD := k.VFS().NewAnonVirtualDentry("null")
@@ -364,24 +360,34 @@ func toggleCudaProcs(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath 
 		} else {
 			ckptTiming = ckptTimings[i]
 		}
-		ckptProc, cleanup, err := invokeCudaCheckpoint(sctx, k, proc, cudaCheckpointPath, cudaProc, "--toggle", nullFD)
+		ckptProc, cleanup, err := invokeCudaCheckpoint(sctx, k, proc, cudaCheckpointPath, cudaProc, op, nullFD)
 		if err != nil {
 			ckptTiming.Reached("invoke error")
+			ckptTiming.End()
 			errs = append(errs, err)
+			if continueOnError {
+				continue
+			}
 			break
 		}
 		if ckptProc.tg == nil {
 			ckptTiming.Reached("tg nil")
+			ckptTiming.End()
 			continue
 		}
+		defer cleanup()
 		ckptProcs[cudaProc] = ckptProc
 		ckptTimeline := ckptTiming.Transfer()
 		if sequential {
 			ckptProc.tg.WaitExited()
-			if status := ckptProc.tg.ExitStatus(); status != 0 {
+			status := ckptProc.tg.ExitStatus()
+			if status != 0 {
 				ckptTimeline.Reached("exec error")
 			}
 			ckptTimeline.End()
+			if status != 0 && !continueOnError {
+				break
+			}
 		} else {
 			go func() {
 				defer ckptTimeline.End()
@@ -391,7 +397,6 @@ func toggleCudaProcs(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath 
 				}
 			}()
 		}
-		defer cleanup()
 	}
 	timeline.Reached("cuda-ckpts invoked")
 	// Wait for all cuda-checkpoint processes to exit. Remove all failed
@@ -413,42 +418,16 @@ func toggleCudaProcs(sctx context.Context, k *kernel.Kernel, cudaCheckpointPath 
 		}
 	}
 	timeline.Reached("cuda-ckpts waited")
-	if len(errs) > 0 {
-		// If any cuda-checkpoint process failed, we need to undo the --toggle
-		// operation for all the successful ones to restore the original state.
-		// This is best-effort.
-		undoCkptProcs := make(map[string]checkpointProc)
-		for cudaProc, ckptProc := range ckptProcs {
-			undoCkptProc, cleanup, err := invokeCudaCheckpoint(sctx, k, proc, cudaCheckpointPath, cudaProc, "--toggle", nullFD)
-			if err != nil {
-				log.Warningf("Failed to invoke cuda-checkpoint to undo %q: %v", ckptProc.desc, err)
-				continue
-			}
-			if undoCkptProc.tg == nil {
-				continue
-			}
-			if sequential {
-				undoCkptProc.tg.WaitExited()
-			}
-			undoCkptProcs[ckptProc.desc] = undoCkptProc
-			defer cleanup()
+	succeeded := make([]*kernel.ThreadGroup, 0, len(ckptProcs))
+	for _, cudaProc := range cudaProcs {
+		if _, ok := ckptProcs[cudaProc]; ok {
+			succeeded = append(succeeded, cudaProc)
 		}
-		for ckptProcDesc, undoCkptProc := range undoCkptProcs {
-			if !sequential {
-				undoCkptProc.tg.WaitExited()
-			}
-			if status := undoCkptProc.tg.ExitStatus(); status != 0 {
-				if undoCkptProc.out != nil {
-					log.Warningf("Undoing %q failed with exit status %d; output: %q", ckptProcDesc, status, undoCkptProc.out.String())
-				} else {
-					log.Warningf("Undoing %q failed with exit status %d", ckptProcDesc, status)
-				}
-			}
-		}
-		// Combine all errors and return.
-		return errors.Join(errs...)
 	}
-	log.Infof("cuda-checkpoint on %d processes took [%s]", len(ckptProcs), time.Since(start))
+	if len(errs) > 0 {
+		return succeeded, errors.Join(errs...)
+	}
+	log.Infof("cuda-checkpoint %s on %d processes took [%s]", op.desc, len(succeeded), time.Since(start))
 	timeline.Reached("cuda-ckpts done")
-	return nil
+	return succeeded, nil
 }
