@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -374,6 +375,7 @@ func TestRACKRetransmissionTimestampWrap(t *testing.T) {
 			defer ctx.cleanup()
 			ctx.snd.ep.mu.Lock()
 			defer ctx.snd.ep.mu.Unlock()
+			ctx.snd.ep.SendTSOk = true
 
 			clock.Advance(test.retransmit)
 			seg := ctx.addSegment(1, clock.NowMonotonic())
@@ -386,6 +388,137 @@ func TestRACKRetransmissionTimestampWrap(t *testing.T) {
 			ctx.snd.rc.update(seg, ack)
 			if got, want := ctx.snd.rc.RTT, test.wantRTT; got != want {
 				t.Errorf("RACK RTT = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestRACKUpdateRetransmissionRTTBelowMinRTT(t *testing.T) {
+	const (
+		initialMinRTT = 10 * time.Millisecond
+		sampleRTT     = 2 * time.Millisecond
+	)
+	tests := []struct {
+		name         string
+		negotiatedTS bool
+		withTS       bool
+		tsAmbiguous  bool
+		ackOffset    time.Duration
+		wantUpdated  bool
+		wantRTT      time.Duration
+		wantMinRTT   time.Duration
+		wantEndSeq   seqnum.Value
+	}{
+		{
+			name:         "timestamped_valid_echo",
+			negotiatedTS: true,
+			withTS:       true,
+			ackOffset:    sampleRTT,
+			wantUpdated:  true,
+			wantRTT:      sampleRTT,
+			wantMinRTT:   sampleRTT,
+			wantEndSeq:   2,
+		},
+		{
+			name:         "timestamped_negative_rtt",
+			negotiatedTS: true,
+			withTS:       true,
+			ackOffset:    -100 * time.Microsecond,
+			wantUpdated:  false,
+			wantRTT:      initialMinRTT,
+			wantMinRTT:   initialMinRTT,
+			wantEndSeq:   0,
+		},
+		{
+			name:         "without_timestamps",
+			negotiatedTS: false,
+			withTS:       false,
+			ackOffset:    sampleRTT,
+			wantUpdated:  false,
+			wantRTT:      initialMinRTT,
+			wantMinRTT:   initialMinRTT,
+			wantEndSeq:   0,
+		},
+		{
+			// A peer can send a timestamp option that was never negotiated.
+			// Its TSecr must not bypass the minRTT check.
+			name:         "unnegotiated_timestamp",
+			negotiatedTS: false,
+			withTS:       true,
+			ackOffset:    sampleRTT,
+			wantUpdated:  false,
+			wantRTT:      initialMinRTT,
+			wantMinRTT:   initialMinRTT,
+			wantEndSeq:   0,
+		},
+		{
+			// TSecr cannot tell a retransmission from an earlier
+			// transmission in the same timestamp clock tick, so the minRTT
+			// check applies.
+			name:         "timestamped_same_tick_below_min_rtt",
+			negotiatedTS: true,
+			withTS:       true,
+			tsAmbiguous:  true,
+			ackOffset:    sampleRTT,
+			wantUpdated:  false,
+			wantRTT:      initialMinRTT,
+			wantMinRTT:   initialMinRTT,
+			wantEndSeq:   0,
+		},
+		{
+			name:         "timestamped_same_tick_above_min_rtt",
+			negotiatedTS: true,
+			withTS:       true,
+			tsAmbiguous:  true,
+			ackOffset:    initialMinRTT + sampleRTT,
+			wantUpdated:  true,
+			wantRTT:      initialMinRTT + sampleRTT,
+			wantMinRTT:   initialMinRTT,
+			wantEndSeq:   2,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			ctx := newRACKTestContext(clock, 0)
+			defer ctx.cleanup()
+			ctx.snd.ep.mu.Lock()
+			defer ctx.snd.ep.mu.Unlock()
+
+			ctx.snd.ep.SendTSOk = tc.negotiatedTS
+			ctx.snd.rc.RTT = initialMinRTT
+			ctx.snd.rc.minRTT = initialMinRTT
+
+			clock.Advance(50*time.Millisecond + 500*time.Microsecond)
+			retransmitTime := clock.NowMonotonic()
+			seg := ctx.addSegment(1, retransmitTime)
+			seg.xmitCount = 2
+			seg.tsAmbiguous = tc.tsAmbiguous
+
+			ack := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.Buffer{}, 0)
+			defer ack.DecRef()
+			ack.rcvdTime = retransmitTime.Add(tc.ackOffset)
+			if tc.withTS {
+				ack.parsedOptions.TS = true
+				ack.parsedOptions.TSEcr = ctx.snd.ep.tsVal(retransmitTime)
+			}
+
+			ctx.snd.rc.update(seg, ack)
+			if got := ctx.snd.rc.RTT; got != tc.wantRTT {
+				t.Errorf("rc.update() RTT = %v, want %v", got, tc.wantRTT)
+			}
+			if got := ctx.snd.rc.minRTT; got != tc.wantMinRTT {
+				t.Errorf("rc.update() minRTT = %v, want %v", got, tc.wantMinRTT)
+			}
+			if got := ctx.snd.rc.EndSequence; got != tc.wantEndSeq {
+				t.Errorf("rc.update() EndSequence = %v, want %v", got, tc.wantEndSeq)
+			}
+			wantXmitTime := tcpip.MonotonicTime{}
+			if tc.wantUpdated {
+				wantXmitTime = retransmitTime
+			}
+			if got := ctx.snd.rc.XmitTime; got != wantXmitTime {
+				t.Errorf("rc.update() XmitTime = %v, want %v", got, wantXmitTime)
 			}
 		})
 	}
@@ -564,5 +697,57 @@ func TestRACKPTODuration(t *testing.T) {
 				t.Fatalf("probe expirations at PTO = %d, want 1", expirations)
 			}
 		})
+	}
+}
+
+func TestSetPipeWithRACK(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ctx := newRACKTestContext(clock, 0)
+	defer ctx.cleanup()
+	ctx.snd.ep.mu.Lock()
+	defer ctx.snd.ep.mu.Unlock()
+
+	ctx.snd.ep.SACKPermitted = true
+	ctx.snd.ep.tcpRecovery = tcpip.TCPRACKLossDetection
+	ctx.snd.FastRecovery.Active = true
+
+	// Build segments of 1 byte (SMSS = 1):
+	//   seg 0: retransmitted post-RTO (<= HighRxt), not lost -> counted once.
+	//   seg 1: marked lost by RACK, not IsRangeLost -> excluded (0).
+	//   seg 2: SACKed -> excluded (0).
+	//   seg 3: retransmitted post-RTO (> HighRxt), IsRangeLost -> counted once.
+	//   seg 4: original in-flight post-RTO -> counted once.
+	//   seg 5: pre-RTO unSACKed, not marked lost, even with the same xmitTime
+	//     (quantised clock tick) -> excluded (0).
+	//   seg 6..8: SACKed blocks above seg 3 so scoreboard.IsRangeLost(seg 3)
+	//     is true.
+	clock.Advance(200 * time.Millisecond)
+	now := clock.NowMonotonic()
+	ctx.snd.rtoGen = 1
+	for i := 0; i < 9; i++ {
+		seg := ctx.addSegment(seqnum.Value(i), now)
+		seg.flags = header.TCPFlagAck
+		if i != 5 {
+			seg.rtoGen = 1
+		}
+		switch i {
+		case 0:
+			seg.xmitCount = 2
+		case 1:
+			seg.lost = true
+		case 2:
+			ctx.snd.ep.scoreboard.Insert(header.SACKBlock{Start: 2, End: 3})
+		case 3:
+			seg.xmitCount = 2
+		case 6, 7, 8:
+			ctx.snd.ep.scoreboard.Insert(header.SACKBlock{Start: seqnum.Value(i), End: seqnum.Value(i + 1)})
+		}
+	}
+	ctx.snd.SndNxt = 9
+	ctx.snd.FastRecovery.HighRxt = 0
+
+	ctx.snd.SetPipe()
+	if got, want := ctx.snd.Outstanding, 3; got != want {
+		t.Errorf("SetPipe() with RACK set Outstanding = %d, want %d", got, want)
 	}
 }
