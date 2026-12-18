@@ -67,7 +67,13 @@ single_version_override(
 single_version_override(
     module_name = "llvm",
     patch_strip = 1,
-    patches = ["//tools:llvm-musl-mirror.patch"],
+    patches = [
+        # TODO(https://github.com/hermeticbuild/hermetic-llvm/pull/909):
+        # Remove once upstream supports freestanding Linux links without
+        # adding pthread and dl when the target disables the C++ runtimes.
+        "//tools:llvm-freestanding-runtimes.patch",
+        "//tools:llvm-musl-mirror.patch",
+    ],
 )
 
 # The NVIDIA ABI parser only inspects gVisor's supported CPU architectures.
