@@ -7226,18 +7226,39 @@ func TestMarkerFile(t *testing.T) {
 	if err != nil {
 		t.Fatal("error finding test_app:", err)
 	}
-	conf := testutil.TestConfig(t)
-
-	conf.GVisorMarkerFile = false
-	spec := testutil.NewSpecWithArgs(app, "gvisor-detect", "--exit-code-on-gvisor=1", "--exit-code-on-not-gvisor=0")
-	if err := run(spec, conf); err != nil {
-		t.Fatalf("unexpectedly detected gVisor when we expected to not be able to do so: %v", err)
-	}
-
-	conf.GVisorMarkerFile = true
-	spec = testutil.NewSpecWithArgs(app, "gvisor-detect", "--exit-code-on-gvisor=0", "--exit-code-on-not-gvisor=1")
-	if err := run(spec, conf); err != nil {
-		t.Fatalf("failed to detect gVisor when we expected to be able to do so: %v", err)
+	const check = `
+		"$@" || { echo 'unexpected marker on initial /proc' >&2; exit 1; }
+		mount -n -t proc proc /proc || { echo 'mount procfs failed' >&2; exit 2; }
+		"$@" || { echo 'unexpected marker on fresh /proc' >&2; exit 3; }`
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		mounts  []specs.Mount
+		want    bool
+	}{
+		{name: "disabled"},
+		{name: "enabled", enabled: true, want: true},
+		{name: "procfs-elsewhere", enabled: true, mounts: []specs.Mount{
+			{Type: "tmpfs", Destination: "/proc"},
+			{Type: "proc", Destination: "/other-proc"},
+		}},
+		{name: "skipped-mount", enabled: true, want: true, mounts: []specs.Mount{
+			{Type: "proc", Destination: "/proc"},
+			{Type: "unsupported", Destination: "/proc"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testutil.TestConfig(t)
+			conf.GVisorMarkerFile = tc.enabled
+			spec := testutil.NewSpecWithArgs("/bin/sh", "-c", check, "sh", app, "gvisor-detect")
+			if !tc.want {
+				spec.Process.Args = append(spec.Process.Args, "--exit-code-on-gvisor=1", "--exit-code-on-not-gvisor=0")
+			}
+			spec.Mounts = append(spec.Mounts, tc.mounts...)
+			if err := run(spec, conf); err != nil {
+				t.Fatalf("checking initial and fresh /proc (want marker: %t): %v", tc.want, err)
+			}
+		})
 	}
 }
 

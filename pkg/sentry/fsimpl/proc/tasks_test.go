@@ -178,22 +178,40 @@ func TestUserMountMarkerPolicy(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
 	k := kernel.KernelFromContext(s.Ctx)
-	ft := &FilesystemType{GVisorMarkerFileByContainerID: map[string]bool{"a": true, "b": false}}
-	s.VFS.MustRegisterFilesystemType("configured-proc", ft, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	// A replacement can reuse a container name before the old ID is removed.
+	k.RegisterContainerName("retired", "app")
+	k.SetContainerGVisorMarkerFile("retired", true)
+	k.RegisterContainerName("old", "app")
+	k.SetContainerGVisorMarkerFile("old", true)
+	k.SetContainerEnv("old", []string{"FOO=original"})
+	k.RemoveContainerProcData("retired")
+	if got := k.SpecEnvironByName("app"); len(got) != 1 || got[0] != "FOO=original" {
+		t.Fatalf("replacement environment: got %q, want [FOO=original]", got)
+	}
+	if k.ContainerGVisorMarkerFile("retired") {
+		t.Fatal("destroyed container retained its marker setting")
+	}
+	if got := k.ContainerName("retired"); got != "app" {
+		t.Fatalf("name for unreaped tasks: got %q, want app", got)
+	}
+	k.RegisterContainerName("sidecar-id", "sidecar")
+	k.SetContainerGVisorMarkerFile("sidecar-id", false)
+	// Restore can change container IDs and replace the initial environment.
+	k.RestoreContainerMapping(map[string]string{"app": "a", "sidecar": "b"})
+	k.SetContainerEnv("a", []string{"FOO=bar"})
 	for _, tc := range []struct {
 		name string
 		id   string
-		fs   string
 		opts vfs.GetFilesystemOptions
 		want bool
 	}{
-		{name: "default", id: "a", fs: Name},
-		{name: "enabled", id: "a", fs: "configured-proc", want: true},
-		{name: "disabled", id: "b", fs: "configured-proc"},
-		{name: "unknown", id: "c", fs: "configured-proc"},
-		{name: "internal", id: "a", fs: "configured-proc", opts: vfs.GetFilesystemOptions{InternalMount: true}},
-		{name: "explicit-off", id: "a", fs: "configured-proc", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{}}},
-		{name: "explicit-on", id: "b", fs: "configured-proc", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{GVisorMarkerFile: true}}, want: true},
+		{name: "old-id", id: "old"},
+		{name: "enabled", id: "a", want: true},
+		{name: "disabled", id: "b"},
+		{name: "unknown", id: "c"},
+		{name: "internal", id: "a", opts: vfs.GetFilesystemOptions{InternalMount: true}},
+		{name: "explicit-off", id: "a", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{}}},
+		{name: "explicit-on", id: "b", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{GVisorMarkerFile: true}}, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
@@ -204,7 +222,7 @@ func TestUserMountMarkerPolicy(t *testing.T) {
 			task.RestoreContainerID(tc.id)
 			ctx := task.AsyncContext()
 			opts := &vfs.MountOptions{GetFilesystemOptions: tc.opts}
-			if _, err := s.VFS.MountAt(ctx, s.Creds, "", s.PathOpAtRoot("/proc"), tc.fs, opts); err != nil {
+			if _, err := s.VFS.MountAt(ctx, s.Creds, "", s.PathOpAtRoot("/proc"), Name, opts); err != nil {
 				t.Fatalf("MountAt(/proc): %v", err)
 			}
 			_, err = s.VFS.StatAt(ctx, s.Creds, s.PathOpAtRoot("/proc/gvisor/kernel_is_gvisor"), &vfs.StatOptions{Mask: linux.STATX_ALL})

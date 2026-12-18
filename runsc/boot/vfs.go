@@ -891,6 +891,7 @@ func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec,
 	}
 	timeline.Reached("submounts prepared")
 
+	var markerFile bool
 	for i := range mounts {
 		submount := &mounts[i]
 		log.Debugf("Mounting %q to %q, type: %s, options: %s", submount.mount.Source, submount.mount.Destination, submount.mount.Type, submount.mount.Options)
@@ -934,8 +935,17 @@ func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec,
 			if err != nil {
 				return fmt.Errorf("mount submount %q: %w", submount.mount.Destination, err)
 			}
+			if mnt == nil {
+				// Unsupported filesystem; nothing was mounted.
+				continue
+			}
 		}
 
+		// Only the container's initial /proc determines the marker for user
+		// mounts. A procfs at another path does not set this policy.
+		if path.Clean(submount.mount.Destination) == "/proc" {
+			markerFile = submount.mount.Type == proc.Name && conf.GVisorMarkerFile
+		}
 		if mnt != nil && mnt.ReadOnly() {
 			// Switch to ReadWrite while we setup submounts.
 			if err := c.l.k.VFS().SetMountReadOnly(mnt, false); err != nil {
@@ -956,6 +966,7 @@ func (c *containerMounter) mountSubmounts(ctx context.Context, spec *specs.Spec,
 	if err := c.mountTmp(ctx, spec, conf, creds, mns); err != nil {
 		return fmt.Errorf(`mount submount "/tmp": %w`, err)
 	}
+	c.l.k.SetContainerGVisorMarkerFile(c.containerID, markerFile)
 	return nil
 }
 

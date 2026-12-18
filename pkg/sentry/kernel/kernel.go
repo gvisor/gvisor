@@ -144,6 +144,14 @@ type SaveRestoreExecConfig struct {
 	LeaderTask *Task
 }
 
+// containerProcData holds per-container state exposed through procfs.
+//
+// +stateify savable
+type containerProcData struct {
+	env              []string
+	gvisorMarkerFile bool
+}
+
 // Kernel represents an emulated Linux kernel. It must be initialized by calling
 // Init() or LoadFrom().
 //
@@ -437,13 +445,10 @@ type Kernel struct {
 	// +checklocks:extMu
 	containerNames map[string]string
 
-	// containerEnvs stores the initial environment variables of each container
-	// based on its container ID.
-	//
-	// Mapping: cid -> env.
+	// procData stores the initial procfs settings by container ID.
 	//
 	// +checklocks:extMu
-	containerEnvs map[string][]string
+	procData map[string]containerProcData
 
 	// Lock order: checkpointMu precedes CheckpointWait.mu.
 	checkpointMu sync.Mutex `state:"nosave"`
@@ -664,7 +669,7 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	k.MaxFDLimit.Store(args.MaxFDLimit)
 	k.extMu.Lock()
 	k.containerNames = make(map[string]string)
-	k.containerEnvs = make(map[string][]string)
+	k.procData = make(map[string]containerProcData)
 	k.extMu.Unlock()
 	k.CheckpointWait.k = k
 
@@ -1649,10 +1654,7 @@ func (k *Kernel) CreateProcess(args CreateProcessArgs) (*ThreadGroup, ThreadID, 
 
 	// Success.
 	if args.Origin != OriginExec {
-		if k.containerEnvs == nil {
-			k.containerEnvs = make(map[string][]string)
-		}
-		k.containerEnvs[args.ContainerID] = slices.Clone(args.Envv)
+		k.setContainerEnvLocked(args.ContainerID, args.Envv)
 	}
 	cu.Release()
 	tgid := k.tasks.Root.IDOfThreadGroup(tg)
@@ -2814,6 +2816,14 @@ func (k *Kernel) RegisterContainerName(cid, containerName string) {
 	k.containerNames[cid] = containerName
 }
 
+// RemoveContainerProcData drops procfs settings for a destroyed container.
+// Keep its name so restore can remap tasks that have not yet been reaped.
+func (k *Kernel) RemoveContainerProcData(cid string) {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	delete(k.procData, cid)
+}
+
 // RestoreContainerMapping remaps old container IDs to new ones after a restore.
 // containerIDs maps "name -> new container ID". Note that container names remain
 // constant between restore sessions.
@@ -2821,15 +2831,15 @@ func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
 
-	newContainerEnvs := make(map[string][]string, len(k.containerEnvs))
-	for oldCID, env := range k.containerEnvs {
+	newProcData := make(map[string]containerProcData, len(k.procData))
+	for oldCID, data := range k.procData {
 		if name, ok := k.containerNames[oldCID]; ok {
 			if newCID, ok := containerIDs[name]; ok {
-				newContainerEnvs[newCID] = env
+				newProcData[newCID] = data
 			}
 		}
 	}
-	k.containerEnvs = newContainerEnvs
+	k.procData = newProcData
 
 	// Delete mapping from old session and replace with new values.
 	k.containerNames = make(map[string]string)
@@ -2849,17 +2859,42 @@ func (k *Kernel) ContainerName(cid string) string {
 func (k *Kernel) SetContainerEnv(cid string, env []string) {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
-	if k.containerEnvs == nil {
-		k.containerEnvs = make(map[string][]string)
+	k.setContainerEnvLocked(cid, env)
+}
+
+// +checklocks:k.extMu
+func (k *Kernel) setContainerEnvLocked(cid string, env []string) {
+	if k.procData == nil {
+		k.procData = make(map[string]containerProcData)
 	}
-	k.containerEnvs[cid] = slices.Clone(env)
+	data := k.procData[cid]
+	data.env = slices.Clone(env)
+	k.procData[cid] = data
+}
+
+// SetContainerGVisorMarkerFile records whether the container's initial /proc
+// exposes the gVisor marker file.
+func (k *Kernel) SetContainerGVisorMarkerFile(cid string, enabled bool) {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	data := k.procData[cid]
+	data.gvisorMarkerFile = enabled
+	k.procData[cid] = data
+}
+
+// ContainerGVisorMarkerFile reports whether new procfs mounts in the container
+// should expose the gVisor marker file.
+func (k *Kernel) ContainerGVisorMarkerFile(cid string) bool {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	return k.procData[cid].gvisorMarkerFile
 }
 
 // SpecEnviron returns the environment variables for a given container ID.
 func (k *Kernel) SpecEnviron(cid string) []string {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
-	return slices.Clone(k.containerEnvs[cid])
+	return slices.Clone(k.procData[cid].env)
 }
 
 // SpecEnvironByName returns the environment variables for the container with
@@ -2867,9 +2902,9 @@ func (k *Kernel) SpecEnviron(cid string) []string {
 func (k *Kernel) SpecEnvironByName(containerName string) []string {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()
-	for cid, name := range k.containerNames {
-		if name == containerName {
-			return slices.Clone(k.containerEnvs[cid])
+	for cid, data := range k.procData {
+		if name, ok := k.containerNames[cid]; ok && name == containerName {
+			return slices.Clone(data.env)
 		}
 	}
 	return nil
