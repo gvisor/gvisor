@@ -74,6 +74,7 @@ func (fs *filesystem) newTaskInode(ctx context.Context, task *kernel.Task, pidns
 
 	contents := map[string]kernfs.Inode{
 		"auxv":            fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0400, &mmFile{task: task, ftype: auxvMMFile}),
+		"clear_refs":      fs.newClearRefsInode(ctx, task, fs.NextIno(), 0200),
 		"cmdline":         fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0444, &cmdlineData{task: task}),
 		"coredump_filter": fs.newTaskOwnedInode(ctx, task, fs.NextIno(), 0644, &coredumpFilterData{task: task}),
 		"comm":            fs.newComm(ctx, task, fs.NextIno(), 0644),

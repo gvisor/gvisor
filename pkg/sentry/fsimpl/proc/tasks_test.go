@@ -81,6 +81,7 @@ var (
 	taskStaticFiles = map[string]testutil.DirentType{
 		"auxv":            linux.DT_REG,
 		"cgroup":          linux.DT_REG,
+		"clear_refs":      linux.DT_REG,
 		"cwd":             linux.DT_LNK,
 		"cmdline":         linux.DT_REG,
 		"comm":            linux.DT_REG,

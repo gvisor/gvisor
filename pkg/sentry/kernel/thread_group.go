@@ -239,8 +239,8 @@ type ThreadGroup struct {
 
 	// maxRSS is the historical maximum resident set size of the thread group, updated when:
 	//
-	//	- A task in the thread group exits, since after all tasks have
-	//		exited the MemoryManager is no longer reachable.
+	//	- A task in the thread group exits when no active tasks remain, since
+	//		after all tasks have exited the MemoryManager is no longer reachable.
 	//
 	//	- The thread group completes an execve, since this changes
 	//		MemoryManagers.
