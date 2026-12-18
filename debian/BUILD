@@ -1,6 +1,6 @@
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("//tools:arch.bzl", "select_arch")
-load("//tools:defs.bzl", "pkg_deb", "pkg_tar", "version")
+load("//tools:defs.bzl", "go_binary", "pkg_deb", "pkg_tar", "version")
 load("//tools:release.bzl", "SIDECARS", "release_archives", "release_layout", "release_tars")
 
 package(
@@ -80,6 +80,13 @@ write_file(
     name = "release-members",
     out = "release-members.txt",
     content = sorted(release_layout("default", RELEASE_TAR_EXTRA_BINS).values()),
+)
+
+go_binary(
+    name = "check-staged-binaries",
+    srcs = ["check_staged_binaries.go"],
+    args = ["$(rootpath :release-members)"],
+    data = [":release-members"],
 )
 
 # Downloadable bzip2 and zstd archives of the uninstrumented release.
