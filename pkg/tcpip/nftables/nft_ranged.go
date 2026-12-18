@@ -17,10 +17,12 @@ package nftables
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/marshal/primitive"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
 )
 
@@ -33,12 +35,6 @@ type ranged struct {
 	high    []byte // Data to compare the source register to.
 	sregIdx int    // Index of the source register in registerSet.data.
 	rop     rngOp  // Range operator.
-
-	// Note: The linux kernel defines the range operation, but we have not been
-	// able to observe it used by the nft binary. For any commands that may use
-	// range, the nft binary seems to use two comparison operations instead. Thus,
-	// there is no interpretation of the range operation via the nft binary debug
-	// output, but the operation is fully supported and implemented.
 }
 
 // rngOp is the range operator for a Ranged operation.
@@ -71,25 +67,25 @@ func validateRangeOp(rop rngOp) *syserr.AnnotatedError {
 }
 
 // newRanged creates a new ranged operation.
-func newRanged(sreg uint8, op int, low, high []byte) (*ranged, *syserr.AnnotatedError) {
-	if isVerdictRegister(sreg) {
-		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "ranged operation does not support verdict register as source register")
+func newRanged(sreg uint32, op int, low, high []byte) (*ranged, *syserr.AnnotatedError) {
+	if err := validateDataValue(low, linux.NFT_REG_SIZE); err != nil {
+		return nil, err
+	}
+	if err := validateDataValue(high, linux.NFT_REG_SIZE); err != nil {
+		return nil, err
 	}
 	if len(low) != len(high) {
 		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "upper and lower bounds for ranged operation must be the same length")
 	}
-	sregIdx, err := regNumToIdx(sreg, len(low))
+	sregIdx, err := parseRegisterLoad(sreg, len(low))
 	if err != nil {
-		return nil, err
-	}
-	if err := validateDataRegister(sregIdx, max(len(low), linux.NFT_REG_SIZE)); err != nil {
 		return nil, err
 	}
 	rop := rngOp(op)
 	if err := validateRangeOp(rop); err != nil {
 		return nil, err
 	}
-	return &ranged{sregIdx: sregIdx, rop: rop, low: low, high: high}, nil
+	return &ranged{sregIdx: sregIdx, rop: rop, low: slices.Clone(low), high: slices.Clone(high)}, nil
 }
 
 func (op *ranged) deepCopy() operation {
@@ -122,13 +118,58 @@ func (op ranged) GetExprName() string {
 	return OpTypeRanged.String()
 }
 
-// TODO: b/452648112 - Implement dump for ranged operation.
 func (op ranged) Dump() ([]byte, *syserr.AnnotatedError) {
-	log.Warningf("Nftables: Dumping ranged operation is not implemented")
-	return nil, nil
+	m := &nlmsg.Message{}
+	m.PutAttr(linux.NFTA_RANGE_SREG, formatRegIdxForDump(op.sregIdx))
+	m.PutAttr(linux.NFTA_RANGE_OP, nlmsg.PutU32(uint32(op.rop)))
+	fromDump, err := dumpDataAttr(op.low)
+	if err != nil {
+		return nil, err
+	}
+	m.PutAttr(linux.NFTA_RANGE_FROM_DATA, primitive.AsByteSlice(fromDump))
+	toDump, err := dumpDataAttr(op.high)
+	if err != nil {
+		return nil, err
+	}
+	m.PutAttr(linux.NFTA_RANGE_TO_DATA, primitive.AsByteSlice(toDump))
+	return m.Buffer(), nil
 }
 
 // checkCompatibility implements operation.checkCompatibility.
 func (op ranged) checkCompatibility(cCtx *opCompatCtx) *syserr.AnnotatedError {
 	return nil
+}
+
+var rangeAttrPolicy = []NlaPolicy{
+	linux.NFTA_RANGE_SREG:      {nlaType: linux.NLA_BE32, validator: AttrMaxValidator[uint32](linux.NFT_REG32_15)},
+	linux.NFTA_RANGE_OP:        {nlaType: linux.NLA_BE32, validator: AttrMaxValidator[uint32](math.MaxUint8)},
+	linux.NFTA_RANGE_FROM_DATA: {nlaType: linux.NLA_NESTED},
+	linux.NFTA_RANGE_TO_DATA:   {nlaType: linux.NLA_NESTED},
+}
+
+// initRanged parses NFTA_RANGE_* attributes into a ranged operation.
+func initRanged(tab *Table, exprInfo ExprInfo) (*ranged, *syserr.AnnotatedError) {
+	attrs, err := NfParseWithOpts(exprInfo.ExprData, &NfParseOpts{
+		Policy: rangeAttrPolicy,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// Check required attribute presence before parsing data or validating sreg.
+	sreg, sregOk := AttrNetToHost[uint32](linux.NFTA_RANGE_SREG, attrs)
+	op, opOk := AttrNetToHost[uint32](linux.NFTA_RANGE_OP, attrs)
+	fromRaw, fromOk := attrs[linux.NFTA_RANGE_FROM_DATA]
+	toRaw, toOk := attrs[linux.NFTA_RANGE_TO_DATA]
+	if !sregOk || !opOk || !fromOk || !toOk {
+		return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "missing required range expression attribute")
+	}
+	lowBytes, err := parseDataValue(fromRaw, linux.NFT_REG_SIZE)
+	if err != nil {
+		return nil, err
+	}
+	highBytes, err := parseDataValue(toRaw, linux.NFT_REG_SIZE)
+	if err != nil {
+		return nil, err
+	}
+	return newRanged(sreg, int(op), lowBytes, highBytes)
 }

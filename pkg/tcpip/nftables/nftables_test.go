@@ -3910,7 +3910,7 @@ func mustCreateComparison(t *testing.T, sreg uint8, cop int, data []byte) *compa
 }
 
 // mustCreateRanged wraps the newRanged function for brevity.
-func mustCreateRanged(t *testing.T, sreg uint8, rop int, low, high []byte) *ranged {
+func mustCreateRanged(t *testing.T, sreg uint32, rop int, low, high []byte) *ranged {
 	rng, err := newRanged(sreg, rop, low, high)
 	if err != nil {
 		t.Fatalf("failed to create ranged: %v", err)
@@ -4457,9 +4457,53 @@ func TestDumpOperations(t *testing.T) {
 			name: "range",
 			op:   mustCreateRanged(t, linux.NFT_REG_1, linux.NFT_RANGE_EQ, []byte{1}, []byte{2}),
 			validate: func(dump []byte) error {
-				// TODO: b/452648112 - Implement validation for ranged operation when dump is implemented.
-				if dump != nil {
-					return fmt.Errorf("unexpected dump: %v, want nil", dump)
+				attrs, ok := NfParse(dump)
+				if !ok {
+					return fmt.Errorf("failed to parse dumped attributes")
+				}
+				reg, ok := AttrNetToHost[uint32](linux.NFTA_RANGE_SREG, attrs)
+				if !ok {
+					return fmt.Errorf("failed to get sreg value")
+				}
+				if reg != linux.NFT_REG_1 {
+					return fmt.Errorf("unexpected sreg value: %d, want %d", reg, linux.NFT_REG_1)
+				}
+				rop, ok := AttrNetToHost[uint32](linux.NFTA_RANGE_OP, attrs)
+				if !ok {
+					return fmt.Errorf("failed to get rop value")
+				}
+				if rop != linux.NFT_RANGE_EQ {
+					return fmt.Errorf("unexpected rop value: %d, want %d", rop, linux.NFT_RANGE_EQ)
+				}
+				fromDataAttrs, ok := attrs[linux.NFTA_RANGE_FROM_DATA]
+				if !ok {
+					return fmt.Errorf("failed to find from_data attributes")
+				}
+				fromData, ok := NfParse(nlmsg.AttrsView(fromDataAttrs))
+				if !ok {
+					return fmt.Errorf("failed to parse from_data attributes")
+				}
+				fromVal, ok := fromData[linux.NFTA_DATA_VALUE]
+				if !ok {
+					return fmt.Errorf("failed to find from_data value")
+				}
+				if !slices.Equal(fromVal, []byte{1}) {
+					return fmt.Errorf("unexpected from_data value: %v, want %v", fromVal, []byte{1})
+				}
+				toDataAttrs, ok := attrs[linux.NFTA_RANGE_TO_DATA]
+				if !ok {
+					return fmt.Errorf("failed to find to_data attributes")
+				}
+				toData, ok := NfParse(nlmsg.AttrsView(toDataAttrs))
+				if !ok {
+					return fmt.Errorf("failed to parse to_data attributes")
+				}
+				toVal, ok := toData[linux.NFTA_DATA_VALUE]
+				if !ok {
+					return fmt.Errorf("failed to find to_data value")
+				}
+				if !slices.Equal(toVal, []byte{2}) {
+					return fmt.Errorf("unexpected to_data value: %v, want %v", toVal, []byte{2})
 				}
 				return nil
 			},

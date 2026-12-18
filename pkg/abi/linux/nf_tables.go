@@ -384,6 +384,18 @@ const (
 	NFT_RANGE_NEQ
 )
 
+// Nf table range expression netlink attributes.
+// These correspond to enum values in include/uapi/linux/netfilter/nf_tables.h.
+const (
+	NFTA_RANGE_UNSPEC uint16 = iota
+	NFTA_RANGE_SREG
+	NFTA_RANGE_OP
+	NFTA_RANGE_FROM_DATA
+	NFTA_RANGE_TO_DATA
+	__NFTA_RANGE_MAX
+	NFTA_RANGE_MAX = __NFTA_RANGE_MAX - 1
+)
+
 // Nf table payload expression offset bases.
 // Used by the nft payload operations to access appropriate data in the packet.
 // These correspond to enum values in include/uapi/linux/netfilter/nf_tables.h.

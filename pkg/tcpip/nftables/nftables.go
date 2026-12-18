@@ -1576,6 +1576,10 @@ func (r *Rule) AddOpFromExprInfo(nf *NFTables, tab *Table, exprInfo ExprInfo) *s
 		if op, err = initComparison(tab, exprInfo); err != nil {
 			return err
 		}
+	case OpTypeRanged:
+		if op, err = initRanged(tab, exprInfo); err != nil {
+			return err
+		}
 	case OpTypeCounter:
 		if op, err = initCounter(exprInfo); err != nil {
 			return err
