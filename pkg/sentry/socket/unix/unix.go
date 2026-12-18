@@ -325,10 +325,9 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
 		return 0, nil
 	}
 	r := &EndpointReader{
-		Ctx:       ctx,
-		Endpoint:  s.ep,
-		NumRights: 0,
-		Peek:      false,
+		Ctx:                 ctx,
+		Endpoint:            s.ep,
+		nonBlockingDatagram: s.stype == linux.SOCK_DGRAM && (s.vfsfd.StatusFlags()&linux.O_NONBLOCK != 0 || s.RecvTimeout() < 0),
 	}
 	n, err := dst.CopyOutFrom(ctx, r)
 	if r.Notify != nil {
@@ -781,8 +780,8 @@ func (s *Socket) Shutdown(t *kernel.Task, how int) *syserr.Error {
 	return s.ep.Shutdown(f)
 }
 
-// RecvMsg implements the linux syscall recvmsg(2) for sockets backed by
-// a transport.Endpoint.
+// RecvMsg implements recvmsg(2). On packet sockets, EOF in the returned
+// ControlMessages distinguishes receive shutdown from a zero-length packet.
 func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDeadline bool, deadline ktime.Time, senderRequested bool, controlDataLen uint64) (n int, msgFlags int, senderAddr linux.SockAddr, senderAddrLen uint32, controlMessages socket.ControlMessages, err *syserr.Error) {
 	trunc := flags&linux.MSG_TRUNC != 0
 	peek := flags&linux.MSG_PEEK != 0
@@ -810,11 +809,12 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 	}
 
 	r := EndpointReader{
-		Ctx:       t,
-		Endpoint:  s.ep,
-		Creds:     wantCreds,
-		NumRights: numRights,
-		Peek:      peek,
+		Ctx:                 t,
+		Endpoint:            s.ep,
+		Creds:               wantCreds,
+		NumRights:           numRights,
+		Peek:                peek,
+		nonBlockingDatagram: s.stype == linux.SOCK_DGRAM && dontWait,
 	}
 
 	doRead := func() (int64, error) {
@@ -853,6 +853,10 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 
 	var total int64
 	if n, err := doRead(); err != linuxerr.ErrWouldBlock || dontWait {
+		if err == nil && isPacket && r.EOF {
+			r.Control.Release(t)
+			return 0, 0, nil, 0, socket.ControlMessages{EOF: true}, nil
+		}
 		var from linux.SockAddr
 		var fromLen uint32
 		if senderRequested && len([]byte(r.From.Addr)) != 0 {
@@ -888,6 +892,10 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 
 	for {
 		if n, err := doRead(); err != linuxerr.ErrWouldBlock {
+			if err == nil && isPacket && r.EOF {
+				r.Control.Release(t)
+				return 0, 0, nil, 0, socket.ControlMessages{EOF: true}, nil
+			}
 			var from linux.SockAddr
 			var fromLen uint32
 			if senderRequested {

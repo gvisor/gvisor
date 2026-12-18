@@ -855,27 +855,31 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 	if msg.ControlLen > maxControlLen {
 		return 0, linuxerr.ENOBUFS
 	}
+
 	n, mflags, sender, senderLen, cms, e := s.RecvMsg(t, dst, int(flags), haveDeadline, deadline, msg.NameLen != 0, msg.ControlLen)
 	defer cms.Release(t)
 	if e != nil {
 		return 0, linuxerr.ConvertIntr(e.ToError(), linuxerr.ERESTARTSYS)
 	}
 
-	controlData := make([]byte, 0, msg.ControlLen)
-	controlData = control.PackControlMessages(t, cms, controlData)
+	var controlData []byte
+	if !cms.EOF {
+		controlData = make([]byte, 0, msg.ControlLen)
+		controlData = control.PackControlMessages(t, cms, controlData)
 
-	if cr, ok := s.(transport.Credentialer); ok && cr.Passcred() {
-		creds, _ := cms.Unix.Credentials.(control.SCMCredentials)
-		controlData, mflags = control.PackCredentials(t, creds, controlData, mflags)
-	}
-
-	if cms.Unix.Rights != nil {
-		var trunc bool
-		cms.Unix.Rights, trunc = getSCMRights(t, cms.Unix.Rights)
-		if trunc {
-			mflags |= linux.MSG_CTRUNC
+		if cr, ok := s.(transport.Credentialer); ok && cr.Passcred() {
+			creds, _ := cms.Unix.Credentials.(control.SCMCredentials)
+			controlData, mflags = control.PackCredentials(t, creds, controlData, mflags)
 		}
-		controlData, mflags = control.PackRights(t, cms.Unix.Rights.(control.SCMRights), flags&linux.MSG_CMSG_CLOEXEC != 0, controlData, mflags)
+
+		if cms.Unix.Rights != nil {
+			var trunc bool
+			cms.Unix.Rights, trunc = getSCMRights(t, cms.Unix.Rights)
+			if trunc {
+				mflags |= linux.MSG_CTRUNC
+			}
+			controlData, mflags = control.PackRights(t, cms.Unix.Rights.(control.SCMRights), flags&linux.MSG_CMSG_CLOEXEC != 0, controlData, mflags)
+		}
 	}
 
 	// Copy the address to the caller.
