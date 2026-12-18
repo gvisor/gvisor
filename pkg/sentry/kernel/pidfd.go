@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -33,7 +34,7 @@ type pidFD struct {
 	vfsFD vfs.FileDescription
 	vfs.FileDescriptionDefaultImpl
 	vfs.DentryMetadataFileDescriptionImpl
-	vfs.NoLockFD
+	vfs.LockFD
 
 	// isThread is true if the pidfd represents a task.
 	// It is set during creation and is immutable thereafter.
@@ -46,6 +47,11 @@ type pidFD struct {
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (f *pidFD) Release(ctx context.Context) {
+}
+
+// Allocate implements vfs.FileDescriptionImpl.Allocate.
+func (f *pidFD) Allocate(ctx context.Context, mode, offset, length uint64) error {
+	return linuxerr.EOPNOTSUPP
 }
 
 // Readiness implements waiter.Waitable.Readiness.
@@ -107,19 +113,32 @@ func (t *Task) PIDFDOpen(tid ThreadID, isThread bool, nonBlock bool) (*vfs.FileD
 }
 
 func (t *Task) pidFDOpen(pid *pid, isThread bool, nonBlock bool) (*vfs.FileDescription, error) {
+	vd := pid.inode.virtualDentry(t.k.pidfsMount)
+	defer vd.DecRef(t)
+	flags := uint32(linux.O_RDWR)
+	if nonBlock {
+		flags |= linux.O_NONBLOCK
+	}
+	fd, err := newPIDFD(pid, isThread, flags, t.Credentials(), vd.Mount(), vd.Dentry())
+	if err != nil {
+		return nil, err
+	}
+	// Like an open by path, creating a pidfd notifies inotify watches on its
+	// inode.
+	fd.Dentry().InotifyWithParent(t, linux.IN_OPEN, 0, vfs.PathEvent)
+	return fd, nil
+}
+
+// newPIDFD returns a new pidfd for pid with the given file status flags, on
+// the pidfs dentry d at mount mnt. The caller owns a reference on the returned
+// FileDescription.
+func newPIDFD(pid *pid, isThread bool, flags uint32, creds *auth.Credentials, mnt *vfs.Mount, d *vfs.Dentry) (*vfs.FileDescription, error) {
 	f := &pidFD{
 		isThread: isThread,
 		pid:      pid,
 	}
-
-	vd := t.Kernel().VFS().NewAnonVirtualDentry("[pidfd]")
-	defer vd.DecRef(t)
-	var flags uint32
-	if nonBlock {
-		flags |= linux.O_NONBLOCK
-	}
-
-	err := f.vfsFD.Init(f, flags, t.Credentials(), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
+	f.LockFD.Init(&pid.inode.locks)
+	err := f.vfsFD.Init(f, flags, creds, mnt, d, &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
 	})
 	if err != nil {
@@ -186,7 +205,10 @@ func (f *pidFD) liveTask() (*Task, error) {
 
 // ThreadGroupFromPIDFD returns the thread group associated with the integral pidfd
 // and a bool indicating if the pidfd has O_NONBLOCK set.
-// Note: Returns EINVAL if the pidfd is a PIDFD_THREAD pidfd.
+// Note: Returns EINVAL if the pidfd is a PIDFD_THREAD pidfd. Returns ESRCH if
+// the pidfd refers to no process. This includes a non-thread pidfd for a
+// non-leader thread, which opening the /proc/[pid]/fd link of a PIDFD_THREAD
+// pidfd creates.
 func (t *Task) ThreadGroupFromPIDFD(pfdNum int32) (*ThreadGroup, bool, error) {
 	pfd, err := t.pidFDFromFDNum(pfdNum)
 	if err != nil {
@@ -196,8 +218,13 @@ func (t *Task) ThreadGroupFromPIDFD(pfdNum int32) (*ThreadGroup, bool, error) {
 		return nil, false, linuxerr.EINVAL
 	}
 
+	// Hold the TaskSet mutex, so that an execve by a non-leader thread cannot
+	// move pfd.pid to a new leader between the two reads below.
+	t.tg.pidns.owner.mu.RLock()
 	target := pfd.pid.t.Load()
-	if target == nil {
+	isLeader := target != nil && target.tg.leader == target
+	t.tg.pidns.owner.mu.RUnlock()
+	if !isLeader {
 		return nil, false, linuxerr.ESRCH
 	}
 	tg := target.ThreadGroup()
@@ -225,7 +252,8 @@ func (t *Task) pidFDFromFDNum(pfdNum int32) (*pidFD, error) {
 // +stateify savable
 type pid struct {
 	// The task that this pid struct refers to.
-	// It is set during creation and is not mutated until it's nilled when the task is reaped.
+	// It is set during creation. It changes to the new leader when a non-leader
+	// thread of a process calls execve, and it is nilled when the task is reaped.
 	t atomic.Pointer[Task] `state:".(*Task)"`
 
 	// For a non-leader subthread, a set ready means that it has become a zombie.
@@ -234,6 +262,18 @@ type pid struct {
 	ready atomicbitops.Bool
 
 	notifier waiter.Queue
+
+	// inode is the pidfs inode of all pidfds for this pid struct. It is
+	// initialized during creation and is immutable thereafter.
+	inode pidfsInode
+}
+
+// newPID returns a new pid struct for t.
+func newPID(ctx context.Context, t *Task) *pid {
+	p := &pid{}
+	p.t.Store(t)
+	p.inode.init(ctx, t.k.pidfsMount, p)
+	return p
 }
 
 // +checklocks:t.tg.pidns.owner.mu
@@ -252,8 +292,7 @@ func (t *Task) pidStructFromTIDLocked(tid ThreadID, isThread bool) (*pid, error)
 	if target.pid != nil {
 		return target.pid, nil
 	}
-	target.pid = &pid{}
-	target.pid.t.Store(target)
+	target.pid = newPID(t, target)
 
 	isZombie := target.exitStateLocked() == TaskExitZombie
 	if isLeader {
