@@ -105,11 +105,11 @@ func TestRuntimeLockCancellationHandoff(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		p.mu.Lock()
 		result := make(chan error, 1)
-		go func() {
+		go func(p *Init) {
 			result <- p.RuntimeCall(ctx, func(context.Context, *runsccmd.Runsc) error {
 				return errors.New("canceled operation entered runtime")
 			})
-		}()
+		}(p)
 		cancel()
 		p.mu.Unlock()
 		if err := <-result; !errors.Is(err, context.Canceled) {

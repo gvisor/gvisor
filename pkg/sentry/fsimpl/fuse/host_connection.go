@@ -73,6 +73,7 @@ func (hc *hostConnection) startReader() {
 // readLoop reads FUSE responses from the host FD and dispatches them to the
 // corresponding callers via the connection's completions map.
 func (hc *hostConnection) readLoop() {
+	conn := hc.conn
 	for {
 		bufp := respBufPool.Get().(*[]byte)
 		respBuf := (*bufp)[:linux.FUSE_MIN_READ_BUFFER]
@@ -98,10 +99,10 @@ func (hc *hostConnection) readLoop() {
 			continue
 		}
 
-		hc.conn.mu.Lock()
+		conn.mu.Lock()
 		if hdr.Unique&linux.FUSE_INT_REQ_BIT != 0 {
-			fut, err := hc.conn.handleInterruptReplyLocked(&hdr, int64(hdr.Len))
-			hc.conn.mu.Unlock()
+			fut, err := conn.handleInterruptReplyLocked(&hdr, int64(hdr.Len))
+			conn.mu.Unlock()
 			respBufPool.Put(bufp)
 			if err != nil {
 				// ENOENT is expected if the interrupted request has been
@@ -114,20 +115,20 @@ func (hc *hostConnection) readLoop() {
 			}
 			continue
 		}
-		fut, ok := hc.conn.completions[hdr.Unique]
+		fut, ok := conn.completions[hdr.Unique]
 		if ok {
-			delete(hc.conn.completions, hdr.Unique)
+			delete(conn.completions, hdr.Unique)
 			fut.hdr = &hdr
 			copy(fut.buf[:], respBuf[:hdr.Len])
 			fut.data = fut.buf[:hdr.Len]
 			select {
-			case hc.conn.fullQueueCh <- struct{}{}:
+			case conn.fullQueueCh <- struct{}{}:
 			default:
 			}
-			hc.conn.numActiveRequests--
+			conn.numActiveRequests--
 			close(fut.ch)
 		}
-		hc.conn.mu.Unlock()
+		conn.mu.Unlock()
 		respBufPool.Put(bufp)
 	}
 }

@@ -124,23 +124,24 @@ func MountHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, 
 			if err := checkSafeName(curName); err != nil {
 				return err
 			}
-			mountNode.opMu.RLock()
-			if mountNode.isDeleted() {
-				mountNode.opMu.RUnlock()
+			node := mountNode
+			node.opMu.RLock()
+			if node.isDeleted() {
+				node.opMu.RUnlock()
 				return unix.ENOENT
 			}
-			mountNode.childrenMu.Lock()
-			next := mountNode.LookupChildLocked(curName)
+			node.childrenMu.Lock()
+			next := node.LookupChildLocked(curName)
 			if next == nil {
 				next = &Node{}
-				next.InitLocked(curName, mountNode)
+				next.InitLocked(curName, node)
 			} else {
 				next.IncRef()
 			}
-			mountNode.childrenMu.Unlock()
-			mountNode.opMu.RUnlock()
-			// next has an extra ref as needed. Drop extra ref on mountNode.
-			mountNode.DecRef(nil)
+			node.childrenMu.Unlock()
+			node.opMu.RUnlock()
+			// next has an extra ref as needed. Drop extra ref on node.
+			node.DecRef(nil)
 			pit = pit.Next()
 			mountNode = next
 		}
@@ -1357,16 +1358,17 @@ func UnlinkAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint3
 		return 0, unix.ENOTDIR
 	}
 	return 0, fd.safelyWrite(func() error {
-		if fd.node.isDeleted() {
+		node := fd.node
+		if node.isDeleted() {
 			return unix.EINVAL
 		}
 
-		fd.node.childrenMu.Lock()
-		childNode := fd.node.LookupChildLocked(name)
+		node.childrenMu.Lock()
+		childNode := node.LookupChildLocked(name)
 		if childNode != nil {
 			childNode.IncRef()
 		}
-		fd.node.childrenMu.Unlock()
+		node.childrenMu.Unlock()
 		if childNode != nil {
 			defer childNode.DecRef(nil)
 			// Before we do the unlink itself, we need to ensure that there
@@ -1380,9 +1382,9 @@ func UnlinkAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint3
 		if err := fd.impl.Unlink(name, uint32(req.Flags)); err != nil {
 			return err
 		}
-		fd.node.childrenMu.Lock()
-		removed := fd.node.removeChildLocked(name)
-		fd.node.childrenMu.Unlock()
+		node.childrenMu.Lock()
+		removed := node.removeChildLocked(name)
+		node.childrenMu.Unlock()
 		if childNode != nil {
 			childNode.markDeletedRecursive()
 		}
@@ -1454,11 +1456,12 @@ func renameAtCommon(c *Connection, comm Communicator, payloadLen uint32, oldDirF
 
 	// Hold RenameMu for writing during rename, this is important.
 	return 0, oldDir.safelyGlobal(func() error {
-		if oldDir.node.isDeleted() || newDir.node.isDeleted() {
+		oldNode, newNode := oldDir.node, newDir.node
+		if oldNode.isDeleted() || newNode.isDeleted() {
 			return unix.EINVAL
 		}
 
-		if oldDir.node == newDir.node && oldName == newName {
+		if oldNode == newNode && oldName == newName {
 			// Nothing to do.
 			return nil
 		}
@@ -1481,12 +1484,12 @@ func renameAtCommon(c *Connection, comm Communicator, payloadLen uint32, oldDirF
 
 		// First see if a file was deleted by being replaced by the rename. If so,
 		// detach it from node tree and mark it as deleted.
-		newDir.node.childrenMu.Lock()
-		replaced := newDir.node.removeChildLocked(newName)
-		newDir.node.childrenMu.Unlock()
-		oldDir.node.childrenMu.Lock()
-		renamed := oldDir.node.removeChildLocked(oldName)
-		oldDir.node.childrenMu.Unlock()
+		newNode.childrenMu.Lock()
+		replaced := newNode.removeChildLocked(newName)
+		newNode.childrenMu.Unlock()
+		oldNode.childrenMu.Lock()
+		renamed := oldNode.removeChildLocked(oldName)
+		oldNode.childrenMu.Unlock()
 
 		if replaced != nil {
 			if flags&linux.RENAME_EXCHANGE == 0 {
@@ -1496,12 +1499,12 @@ func renameAtCommon(c *Connection, comm Communicator, payloadLen uint32, oldDirF
 			} else {
 				// Move the replaced node to the right position.
 				replaced.parent.DecRef(nil)
-				replaced.parent = oldDir.node
+				replaced.parent = oldNode
 				replaced.parent.IncRef()
 				replaced.name = oldName
-				oldDir.node.childrenMu.Lock()
-				oldDir.node.insertChildLocked(oldName, replaced)
-				oldDir.node.childrenMu.Unlock()
+				oldNode.childrenMu.Lock()
+				oldNode.insertChildLocked(oldName, replaced)
+				oldNode.childrenMu.Unlock()
 				// Now update all FDs under the subtree rooted at replaced.
 				notifyRenameRecursive(replaced)
 			}
@@ -1509,12 +1512,12 @@ func renameAtCommon(c *Connection, comm Communicator, payloadLen uint32, oldDirF
 		// Move the renamed node to the right position.
 		if renamed != nil {
 			renamed.parent.DecRef(nil)
-			renamed.parent = newDir.node
+			renamed.parent = newNode
 			renamed.parent.IncRef()
 			renamed.name = newName
-			newDir.node.childrenMu.Lock()
-			newDir.node.insertChildLocked(newName, renamed)
-			newDir.node.childrenMu.Unlock()
+			newNode.childrenMu.Lock()
+			newNode.insertChildLocked(newName, renamed)
+			newNode.childrenMu.Unlock()
 			// Now update all FDs under the subtree rooted at renamed.
 			notifyRenameRecursive(renamed)
 		}

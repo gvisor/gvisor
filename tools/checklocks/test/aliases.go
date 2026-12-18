@@ -14,7 +14,10 @@
 
 package test
 
-import "sync"
+import (
+	"slices"
+	"sync"
+)
 
 // +checklocksalias:inner.mu=mu
 type aliasOuter struct {
@@ -162,6 +165,15 @@ func testAliasBranchSameLock(a, b *aliasBranchOuter, visit bool) {
 		return
 	}
 	visitAliasBranchInner(a.inner)
+}
+
+func testAliasCallbackSameLock(a *aliasBranchOuter, values []int) {
+	a.mu.Lock()
+	slices.ContainsFunc(values, func(int) bool {
+		visitAliasBranchInner(a.inner)
+		return false
+	})
+	a.mu.Unlock()
 }
 
 // The negative cases return values so exit diagnostics have positions distinct

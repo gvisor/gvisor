@@ -280,24 +280,26 @@ func (fd *recycledInoControlFD) Walk(name string) (*lisafs.ControlFD, lisafs.Sta
 		return nil, lisafs.Statx{}, unix.ENOENT
 	}
 	st := fd.connImpl.getTargetStat()
-	var childNode *lisafs.Node
-	parentNode := fd.Node()
-	parentNode.WithChildrenMu(func() {
-		// WithChildrenMu holds childrenMu throughout this callback; checklocks
-		// cannot propagate that lock state through the callback.
-		childNode = parentNode.LookupChildLocked(name) // +checklocksignore
-		if childNode == nil {
-			childNode = &lisafs.Node{}
-			childNode.InitLocked(name, parentNode) // +checklocksignore
-		} else {
-			childNode.IncRef()
-		}
-	})
+	childNode := recycledInoChildNode(fd.Node(), name)
 	child := &recycledInoControlFD{connImpl: fd.connImpl, stat: st}
 	// Conn returns fd.ControlFD.conn, whose server rename lock is required
 	// on entry; checklocks does not retain that identity across the getter.
 	child.Init(fd.Conn(), childNode, linux.FileMode(st.Mode), child) // +checklocksignore
 	return child.FD(), st, nil
+}
+
+func recycledInoChildNode(parent *lisafs.Node, name string) *lisafs.Node {
+	var childNode *lisafs.Node
+	parent.WithChildrenMu(func() {
+		childNode = parent.LookupChildLocked(name)
+		if childNode == nil {
+			childNode = &lisafs.Node{}
+			childNode.InitLocked(name, parent)
+		} else {
+			childNode.IncRef()
+		}
+	})
+	return childNode
 }
 
 func (fd *recycledInoControlFD) WalkStat(path lisafs.StringArray, recordStat func(lisafs.Statx)) error {

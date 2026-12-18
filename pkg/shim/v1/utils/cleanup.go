@@ -58,7 +58,7 @@ func (c *Cleanup) Run(ctx context.Context, key string, fn func() error) error {
 				c.pending = make(map[string]*cleanupCall)
 			}
 			c.pending[key] = call
-			go func() {
+			go func(c *Cleanup) {
 				started := false
 				err := runLockedCleanup(ctx, key, func() error {
 					started = true
@@ -70,7 +70,7 @@ func (c *Cleanup) Run(ctx context.Context, key string, fn func() error) error {
 				delete(c.pending, key)
 				close(call.done)
 				c.mu.Unlock()
-			}()
+			}(c)
 		}
 		c.mu.Unlock()
 		select {
