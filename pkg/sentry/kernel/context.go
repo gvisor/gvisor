@@ -17,6 +17,7 @@ package kernel
 import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
 )
 
@@ -25,7 +26,7 @@ type contextID int
 
 const (
 	// CtxCanTrace is a Context.Value key for a function with the same
-	// signature and semantics as kernel.Task.CanTrace.
+	// signature and semantics as kernel.Task.CanTraceMode.
 	CtxCanTrace contextID = iota
 
 	// CtxKernel is a Context.Value key for a Kernel.
@@ -47,19 +48,66 @@ const (
 	CtxFSRestore
 )
 
-// ContextCanTrace returns true if ctx is permitted to trace t, in the same sense
-// as kernel.Task.CanTrace.
+// ContextCanTraceMode returns true if ctx is permitted to trace t under the
+// given ptrace access mode, in the same sense as kernel.Task.CanTraceMode.
 //
-// The function obtained from CtxCanTrace has Task.CanTrace's lock
+// The function obtained from CtxCanTrace has Task.CanTraceMode's lock
 // requirements; checklocks does not propagate contracts through this
 // context function value.
 //
 // +checklocksexclude:t.mu
-func ContextCanTrace(ctx context.Context, t *Task, attach bool) bool {
+func ContextCanTraceMode(ctx context.Context, t *Task, mode PtraceAccessMode) bool {
 	if v := ctx.Value(CtxCanTrace); v != nil {
-		return v.(func(*Task, bool) bool)(t, attach)
+		return v.(func(*Task, PtraceAccessMode) bool)(t, mode)
 	}
 	return false
+}
+
+// ContextWithCanTraceCreds returns a copy of ctx in which ptrace access
+// checks with fscred-selected credentials (see PtraceAccessModeFsCreds) are
+// performed using creds instead of the credentials of the task associated
+// with ctx. Checks with other credential selections are unaffected. It must
+// only be used by access(2)/faccessat(2) handling, which checks permissions
+// with adjusted credentials; ordinary operations must remain subject to the
+// requesting task's ptrace permissions, regardless of any operation
+// credentials installed in ctx by other paths (for example overlayfs mount
+// credentials).
+func ContextWithCanTraceCreds(ctx context.Context, creds *auth.Credentials) context.Context {
+	return &canTraceCredsContext{Context: ctx, creds: creds, caller: TaskFromContext(ctx)}
+}
+
+type canTraceCredsContext struct {
+	context.Context
+	creds  *auth.Credentials
+	caller *Task
+}
+
+// Value implements context.Context.
+func (c *canTraceCredsContext) Value(key any) any {
+	if key == CtxCanTrace {
+		return func(target *Task, mode PtraceAccessMode) bool {
+			if mode.Contains(PtraceAccessModeFsCreds) && c.caller != nil {
+				return c.caller.CanTraceModeWithCreds(target, mode, c.creds)
+			}
+			if v := c.Context.Value(CtxCanTrace); v != nil {
+				return v.(func(*Task, PtraceAccessMode) bool)(target, mode)
+			}
+			return false
+		}
+	}
+	return c.Context.Value(key)
+}
+
+// ContextCanTrace returns true if ctx is permitted to trace t, in the same
+// sense as kernel.Task.CanTrace. If attach is true, it checks for access mode
+// PTRACE_MODE_ATTACH; otherwise, it checks for access mode PTRACE_MODE_READ.
+// In both cases, the check uses PTRACE_MODE_REALCREDS.
+func ContextCanTrace(ctx context.Context, t *Task, attach bool) bool {
+	mode := PtraceAccessModeRead | PtraceAccessModeRealCreds
+	if attach {
+		mode = PtraceAccessModeAttach | PtraceAccessModeRealCreds
+	}
+	return ContextCanTraceMode(ctx, t, mode)
 }
 
 // KernelFromContext returns the Kernel in which ctx is executing, or nil if
