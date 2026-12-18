@@ -18,6 +18,10 @@ build --jobs=HOST_CPUS*4
 # Ensure a strong hash function.
 startup --host_jvm_args=-Dbazel.DigestFunction=SHA256
 
+# R2C2 can leave the Go SDK's bin/go unavailable on a recycled coordinator.
+# https://app.buildbuddy.io/invocation/55686c15-494d-495d-8e9c-fa4fd32be8f8
+# startup --experimental_remote_repo_contents_cache
+
 # With a private registry, pass --module_mirrors= to skip this public mirror.
 common --module_mirrors=https://bcr.cloudflaremirrors.com
 
@@ -80,6 +84,51 @@ build:x86_64 --platforms=//tools/bazeldefs:linux_amd64
 # Set flags for aarch64.
 build:aarch64 --cpu=aarch64
 build:aarch64 --platforms=//tools/bazeldefs:linux_arm64
+
+# Keep remote connections healthy.
+common:remote --grpc_keepalive_time=10s
+common:remote --experimental_remote_execution_keepalive
+
+# Allow an uncached LLVM source archive to finish downloading.
+common:remote --remote_timeout=120
+
+# Use BuildBuddy for all remote APIs.
+common:remote --bes_results_url=https://app.buildbuddy.io/invocation/
+common:remote --bes_backend=grpcs://remote.buildbuddy.io
+common:remote --experimental_remote_downloader=grpcs://remote.buildbuddy.io
+common:remote --remote_cache=grpcs://remote.buildbuddy.io
+common:remote --remote_executor=grpcs://remote.buildbuddy.io
+
+# Use the Linux execution platform's standard system paths.
+common:remote --action_env=PATH=/bin:/usr/bin
+
+# Minimize network traffic.
+common:remote --remote_cache_compression
+common:remote --experimental_remote_cache_chunking
+common:remote --remote_download_toplevel
+
+# Record remote builds for cache and execution diagnostics.
+common:remote --remote_grpc_log=bazel-remote-grpc.log
+common:remote --execution_log_compact_file=execution_log.binpb.zst
+common:remote --noslim_profile
+common:remote --experimental_profile_include_target_label
+common:remote --experimental_profile_include_primary_output
+
+# Keep remote backends fed; throttling also waits for remote uploads.
+# https://github.com/bazelbuild/bazel/issues/28734
+common:remote --noexperimental_throttle_remote_action_building
+common:remote --jobs=400
+
+# remote selects no executors; remote_<arch> selects the executors'
+# architecture. It makes their Linux toolchains available for remote actions
+# and, since Bazel defaults the target platform to the client host, makes
+# tests target that platform too.
+common:remote_amd64 --config=remote
+common:remote_amd64 --extra_execution_platforms=//tools/bazeldefs:rbe_linux_amd64
+test:remote_amd64 --platforms=//tools/bazeldefs:rbe_linux_amd64
+common:remote_arm64 --config=remote
+common:remote_arm64 --extra_execution_platforms=//tools/bazeldefs:rbe_linux_arm64
+test:remote_arm64 --platforms=//tools/bazeldefs:rbe_linux_arm64
 
 # Use prebuilt protoc to speed up builds.
 common --@com_google_protobuf//bazel/toolchains:prefer_prebuilt_protoc
