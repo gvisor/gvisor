@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -59,10 +60,15 @@ func newRACKTestContext(clock tcpip.Clock, resolution time.Duration) *rackTestCo
 
 // +checklocks:ctx.snd.ep.mu
 func (ctx *rackTestContext) addSegment(seq seqnum.Value, xmitTime tcpip.MonotonicTime) *segment {
+	return ctx.addSegmentWithSize(seq, 1, xmitTime)
+}
+
+// +checklocks:ctx.snd.ep.mu
+func (ctx *rackTestContext) addSegmentWithSize(seq seqnum.Value, size int, xmitTime tcpip.MonotonicTime) *segment {
 	seg := newOutgoingSegment(
 		stack.TransportEndpointID{},
 		ctx.clock,
-		buffer.MakeWithView(buffer.NewViewSize(1)),
+		buffer.MakeWithView(buffer.NewViewSize(size)),
 		0,
 	)
 	seg.sequenceNumber = seq
@@ -351,6 +357,155 @@ func TestRACKInitialDSACKWindow(t *testing.T) {
 				t.Errorf("next-round DSACK window = %s, want %s", got, want)
 			}
 		})
+	}
+}
+
+func newWalkSACKTestContext(t *testing.T, maxPayloadSize int, sizes []int) (*faketime.ManualClock, *rackTestContext, []*segment) {
+	t.Helper()
+	clock := faketime.NewManualClock()
+	ctx := newRACKTestContext(clock, 0 /* resolution */)
+	t.Cleanup(ctx.cleanup)
+	ctx.snd.ep.mu.Lock()
+	defer ctx.snd.ep.mu.Unlock()
+	ctx.snd.MaxPayloadSize = maxPayloadSize
+	var (
+		seq  seqnum.Value
+		segs []*segment
+	)
+	for _, size := range sizes {
+		clock.Advance(time.Millisecond)
+		segs = append(segs, ctx.addSegmentWithSize(seq, size, clock.NowMonotonic()))
+		seq = seq.Add(seqnum.Size(size))
+	}
+	ctx.snd.SndNxt = seq
+	return clock, ctx, segs
+}
+
+func newSACKAckSegment(t *testing.T, clock tcpip.Clock, blocks []header.SACKBlock) *segment {
+	t.Helper()
+	ack := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.Buffer{}, 0)
+	ack.parsedOptions.SACKBlocks = blocks
+	t.Cleanup(ack.DecRef)
+	return ack
+}
+
+func TestWalkSACKProcessesAllBlocksInAscendingOrder(t *testing.T) {
+	clock, ctx, segs := newWalkSACKTestContext(t, 10, []int{10, 10, 10, 10, 10})
+	clock.Advance(time.Millisecond)
+	disjointBlocks := []header.SACKBlock{{Start: 40, End: 50}, {Start: 10, End: 20}}
+	disjointAck := newSACKAckSegment(t, clock, disjointBlocks)
+
+	ctx.snd.ep.mu.Lock()
+	if hasDSACK := ctx.snd.walkSACK(disjointAck); hasDSACK {
+		t.Errorf("walkSACK(%+v) hasDSACK = true, want false", disjointBlocks)
+	}
+	for i, seg := range segs {
+		wantAcked := i == 1 || i == 4
+		if seg.acked != wantAcked {
+			t.Errorf("walkSACK(%+v) seg[%d].acked = %t, want %t", disjointBlocks, i, seg.acked, wantAcked)
+		}
+	}
+	if ctx.snd.SackedOut != 2 {
+		t.Errorf("walkSACK(%+v) SackedOut = %d, want 2", disjointBlocks, ctx.snd.SackedOut)
+	}
+	if ctx.snd.rc.EndSequence != 50 {
+		t.Errorf("walkSACK(%+v) rc.EndSequence = %v, want 50", disjointBlocks, ctx.snd.rc.EndSequence)
+	}
+	if ctx.snd.rc.FACK != 50 {
+		t.Errorf("walkSACK(%+v) rc.FACK = %v, want 50", disjointBlocks, ctx.snd.rc.FACK)
+	}
+	ctx.snd.ep.mu.Unlock()
+
+	// Verify reordering is detected when a lower block arrives alongside an
+	// already-SACKed higher block.
+	reordClock, reordCtx, reordSegs := newWalkSACKTestContext(t, 10, []int{10, 10, 10, 10, 10})
+	reordClock.Advance(time.Millisecond)
+	firstBlocks := []header.SACKBlock{{Start: 40, End: 50}}
+	firstAck := newSACKAckSegment(t, reordClock, firstBlocks)
+	reordClock.Advance(time.Millisecond)
+	secondBlocks := []header.SACKBlock{{Start: 10, End: 20}, {Start: 40, End: 50}}
+	secondAck := newSACKAckSegment(t, reordClock, secondBlocks)
+
+	reordCtx.snd.ep.mu.Lock()
+	defer reordCtx.snd.ep.mu.Unlock()
+	if hasDSACK := reordCtx.snd.walkSACK(firstAck); hasDSACK {
+		t.Errorf("initial walkSACK(%+v) hasDSACK = true, want false", firstBlocks)
+	}
+	if reordCtx.snd.rc.FACK != 50 {
+		t.Fatalf("initial walkSACK(%+v) rc.FACK = %v, want 50", firstBlocks, reordCtx.snd.rc.FACK)
+	}
+	if hasDSACK := reordCtx.snd.walkSACK(secondAck); hasDSACK {
+		t.Errorf("second walkSACK(%+v) hasDSACK = true, want false", secondBlocks)
+	}
+	if !reordSegs[1].acked {
+		t.Errorf("second walkSACK(%+v) seg[1].acked = %t, want true", secondBlocks, reordSegs[1].acked)
+	}
+	if !reordCtx.snd.rc.Reord {
+		t.Errorf("second walkSACK(%+v) rc.Reord = %t, want true", secondBlocks, reordCtx.snd.rc.Reord)
+	}
+}
+
+func TestWalkSACKPartialMultiMSSSegment(t *testing.T) {
+	clock, ctx, segs := newWalkSACKTestContext(t, 10, []int{10, 20, 10})
+	clock.Advance(time.Millisecond)
+	// SACK only the first MSS of the 2-MSS segment [10, 30).
+	partialBlocks := []header.SACKBlock{{Start: 10, End: 20}}
+	partialAck := newSACKAckSegment(t, clock, partialBlocks)
+	clock.Advance(time.Millisecond)
+	blocks := []header.SACKBlock{{Start: 10, End: 20}, {Start: 30, End: 40}}
+	ack := newSACKAckSegment(t, clock, blocks)
+
+	ctx.snd.ep.mu.Lock()
+	defer ctx.snd.ep.mu.Unlock()
+	if hasDSACK := ctx.snd.walkSACK(partialAck); hasDSACK {
+		t.Errorf("partial walkSACK(%+v) hasDSACK = true, want false", partialBlocks)
+	}
+	if segs[1].acked {
+		t.Errorf("partial walkSACK(%+v) seg[1].acked = %t, want false", partialBlocks, segs[1].acked)
+	}
+	if ctx.snd.SackedOut != 0 {
+		t.Errorf("partial walkSACK(%+v) SackedOut = %d, want 0", partialBlocks, ctx.snd.SackedOut)
+	}
+
+	if hasDSACK := ctx.snd.walkSACK(ack); hasDSACK {
+		t.Errorf("walkSACK(%+v) hasDSACK = true, want false", blocks)
+	}
+	wantAcked := []bool{false, false, true}
+	for i, seg := range segs {
+		if seg.acked != wantAcked[i] {
+			t.Errorf("walkSACK(%+v) seg[%d].acked = %t, want %t", blocks, i, seg.acked, wantAcked[i])
+		}
+	}
+	if ctx.snd.SackedOut != 1 {
+		t.Errorf("walkSACK(%+v) SackedOut = %d, want 1", blocks, ctx.snd.SackedOut)
+	}
+	if ctx.snd.rc.EndSequence != 40 {
+		t.Errorf("walkSACK(%+v) rc.EndSequence = %v, want 40", blocks, ctx.snd.rc.EndSequence)
+	}
+}
+
+func TestWalkSACKIgnoresBlocksOutsideInFlightRange(t *testing.T) {
+	clock, ctx, segs := newWalkSACKTestContext(t, 10, []int{10, 10, 10, 10, 10})
+	clock.Advance(time.Millisecond)
+	// Only [30, 40) is above the cumulative ACK and within sent data.  [5, 20)
+	// starts below the cumulative ACK without being a DSACK block, and [40, 60)
+	// ends beyond SndNxt.
+	blocks := []header.SACKBlock{{Start: 30, End: 40}, {Start: 5, End: 20}, {Start: 40, End: 60}}
+	ack := newSACKAckSegment(t, clock, blocks)
+	ack.ackNumber = 10
+
+	ctx.snd.ep.mu.Lock()
+	defer ctx.snd.ep.mu.Unlock()
+	if hasDSACK := ctx.snd.walkSACK(ack); hasDSACK {
+		t.Errorf("walkSACK(%+v) hasDSACK = true, want false", blocks)
+	}
+	for i, seg := range segs {
+		if wantAcked := i == 3; seg.acked != wantAcked {
+			t.Errorf("walkSACK(%+v) seg[%d].acked = %t, want %t", blocks, i, seg.acked, wantAcked)
+		}
+	}
+	if ctx.snd.SackedOut != 1 {
+		t.Errorf("walkSACK(%+v) SackedOut = %d, want 1", blocks, ctx.snd.SackedOut)
 	}
 }
 
