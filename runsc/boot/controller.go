@@ -1027,6 +1027,11 @@ func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesA
 		return nil
 	}
 
+	files, err := splitNetworkFiles(args)
+	if err != nil {
+		return err
+	}
+
 	// Create a new CreateLinksAndRoutesArgs variable to store in the loader
 	// as the FDs associated with the original argument passed to this urpc
 	// will be closed when it returns.
@@ -1042,7 +1047,8 @@ func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesA
 	})
 	defer c.Clean()
 
-	// Configure FDs before seccomp is installed.
+	// Configure link FDs before seccomp is installed.
+	linkFDs := dupedFDs[:len(files.links)]
 	fdIdx := 0
 	for i := range networkArgs.FDBasedLinks {
 		link := &networkArgs.FDBasedLinks[i]
@@ -1050,10 +1056,7 @@ func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesA
 
 		fid := int32(-1)
 		for ch := 0; ch < link.NumChannels; ch++ {
-			if fdIdx >= len(dupedFDs) {
-				return fmt.Errorf("insufficient FDs provided for link %q", link.Name)
-			}
-			f := dupedFDs[fdIdx]
+			f := linkFDs[fdIdx]
 			fdIdx++
 			isSocket, err := fdbased.IsSocketFD(f.FD())
 			if err != nil {
@@ -1076,10 +1079,6 @@ func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesA
 					return fmt.Errorf("pre-configuring PACKET_FANOUT failed for link %q: %w", link.Name, err)
 				}
 			}
-		}
-		if networkArgs.PCAP {
-			// Skip PCAP fd.
-			fdIdx++
 		}
 		link.PreConfigured = true
 	}
