@@ -113,6 +113,37 @@ func TestReadFullToBlocks(t *testing.T) {
 	}
 }
 
+func TestReadFullToBlocksRejectsInvalidReads(t *testing.T) {
+	dsts := BlockSeqOf(BlockFromSafeSlice(make([]byte, 2)))
+	t.Run("no progress", func(t *testing.T) {
+		called := false
+		n, err := ReadFullToBlocks(func(BlockSeq) (uint64, error) {
+			if called {
+				t.Fatal("ReadFullToBlocks retried a zero-progress read")
+			}
+			called = true
+			return 0, nil
+		}, dsts)
+		if n != 0 || err != io.ErrNoProgress {
+			t.Errorf("ReadFullToBlocks: got (%d, %v), want (0, %v)", n, err, io.ErrNoProgress)
+		}
+	})
+	t.Run("count exceeds destination", func(t *testing.T) {
+		first := true
+		n, err := ReadFullToBlocks(func(dsts BlockSeq) (uint64, error) {
+			if first {
+				first = false
+				dsts.Head().ToSlice()[0] = 0x37
+				return 1, nil
+			}
+			return dsts.NumBytes() + 1, nil
+		}, dsts)
+		if n != 1 || err == nil {
+			t.Errorf("ReadFullToBlocks: got (%d, %v), want (1, non-nil)", n, err)
+		}
+	})
+}
+
 func TestFromIOWriterFullWrite(t *testing.T) {
 	srcs := makeBlocks([]byte("foo"), []byte("bar"))
 	var dst bytes.Buffer
