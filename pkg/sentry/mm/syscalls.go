@@ -905,7 +905,14 @@ func (mm *MemoryManager) Brk(ctx context.Context, addr hostarch.Addr) (hostarch.
 		}
 
 	case newbrkpg < oldbrkpg:
-		_, droppedIDs = mm.unmapLocked(ctx, hostarch.AddrRange{newbrkpg, oldbrkpg}, droppedIDs)
+		ar = hostarch.AddrRange{newbrkpg, oldbrkpg}
+		// Sealed vmas may not be unmapped.
+		if mm.isSealedLocked(ar) {
+			addr = mm.brk.End
+			mm.mappingMu.Unlock()
+			return addr, linuxerr.EPERM
+		}
+		_, droppedIDs = mm.unmapLocked(ctx, ar, droppedIDs)
 		fallthrough
 
 	default:
