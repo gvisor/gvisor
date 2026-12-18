@@ -70,25 +70,36 @@ arch_config = [
     "//command_line_option:platforms",
 ]
 
+LINUX_ARCHITECTURES = {
+    "amd64": struct(
+        cpu_constraint = Label("@platforms//cpu:x86_64"),
+        settings = {
+            "//command_line_option:cpu": "k8",
+            "//command_line_option:platforms": "//tools/bazeldefs:linux_amd64",
+        },
+    ),
+    "arm64": struct(
+        cpu_constraint = Label("@platforms//cpu:aarch64"),
+        settings = {
+            "//command_line_option:cpu": "aarch64",
+            "//command_line_option:platforms": "//tools/bazeldefs:linux_arm64",
+        },
+    ),
+}
+
+LINUX_TEST_PLATFORMS = [platform.settings["//command_line_option:platforms"] for platform in LINUX_ARCHITECTURES.values()]
+
+def _generator_config(architecture):
+    settings = dict(LINUX_ARCHITECTURES[architecture].settings)
+    # Generators must run without inherited race instrumentation.
+    settings["@io_bazel_rules_go//go/config:race"] = False
+    return settings
+
 def arm64_config(_settings, _attr):
-    return {
-        # Disable the inherited race setting for cross-architecture generation.
-        # Targets with an explicit race attribute still use instrumentation.
-        "@io_bazel_rules_go//go/config:race": False,
-        "//command_line_option:cpu": "aarch64",
-        # Permit targets that explicitly enable race instrumentation to use cgo.
-        # Ordinary targets still inherit the pure build setting from .bazelrc.
-        "//command_line_option:platforms": "//tools/bazeldefs:linux_arm64",
-    }
+    return _generator_config("arm64")
 
 def amd64_config(_settings, _attr):
-    return {
-        # See above.
-        "@io_bazel_rules_go//go/config:race": False,
-        "//command_line_option:cpu": "k8",
-        # See above.
-        "//command_line_option:platforms": "//tools/bazeldefs:linux_amd64",
-    }
+    return _generator_config("amd64")
 
 transition_allowlist = "@bazel_tools//tools/allowlists/function_transition_allowlist"
 
