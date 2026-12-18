@@ -28,6 +28,19 @@ allowed_licenses:
   - Zlib
   - Google patent license for Golang
 exceptions:
+  - dependency: github.com/apache/arrow/go/v15
+    license:
+      - Apache-2.0
+      - BSD-4-Clause
+      - MIT
+    exception_rationale: >-
+      BigQuery uses the Go Arrow implementation in test and benchmark
+      reporting tools. Arrow's combined LICENSE includes legacy OpenSSL and
+      SSLeay notices for native OpenSSL in certain Arrow distributions such
+      as Python wheels. Their advertising clause is classified as BSD-4-Clause
+      by the audit. The gVisor tools use the Go module and do not distribute
+      those Arrow wheels or their OpenSSL libraries:
+      https://github.com/apache/arrow/blob/e03105efc/go/LICENSE.txt#L1455-L1582.
   - dependency: grpc
     license:
       - Apache-2.0
