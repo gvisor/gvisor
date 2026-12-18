@@ -6687,3 +6687,245 @@ func TestCompatAddrtypeLimitIfaceOut(t *testing.T) {
 		})
 	}
 }
+
+// TestEvaluateHookPriorityOrder verifies static conntrack/NAT hook ordering.
+func TestEvaluateHookPriorityOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		hook          stack.NFHook
+		drop          bool
+		dropPrio      int
+		wantTracked   bool
+		wantNatDone   bool
+		wantConfirmed bool
+	}{
+		{
+			name:        "prerouting_drop_at_conntrack_prio_runs_before_conntrack",
+			hook:        stack.NFPrerouting,
+			drop:        true,
+			dropPrio:    linux.NF_IP_PRI_CONNTRACK,
+			wantTracked: false,
+			wantNatDone: false,
+		},
+		{
+			name:        "prerouting_drop_between_conntrack_and_dnat",
+			hook:        stack.NFPrerouting,
+			drop:        true,
+			dropPrio:    linux.NF_IP_PRI_CONNTRACK + 1,
+			wantTracked: true,
+			wantNatDone: false,
+		},
+		{
+			name:        "prerouting_drop_at_dnat_prio_runs_before_dnat",
+			hook:        stack.NFPrerouting,
+			drop:        true,
+			dropPrio:    linux.NF_IP_PRI_NAT_DST,
+			wantTracked: true,
+			wantNatDone: false,
+		},
+		{
+			name:        "prerouting_drop_after_dnat_sees_dnat_done",
+			hook:        stack.NFPrerouting,
+			drop:        true,
+			dropPrio:    linux.NF_IP_PRI_NAT_DST + 1,
+			wantTracked: true,
+			wantNatDone: true,
+		},
+		{
+			name:        "output_drop_at_conntrack_prio_runs_before_conntrack",
+			hook:        stack.NFOutput,
+			drop:        true,
+			dropPrio:    linux.NF_IP_PRI_CONNTRACK,
+			wantTracked: false,
+			wantNatDone: false,
+		},
+		{
+			name:        "output_drop_at_dnat_prio_runs_before_dnat",
+			hook:        stack.NFOutput,
+			drop:        true,
+			dropPrio:    linux.NF_IP_PRI_NAT_DST,
+			wantTracked: true,
+			wantNatDone: false,
+		},
+		{
+			name:        "output_drop_after_dnat_sees_dnat_done",
+			hook:        stack.NFOutput,
+			drop:        true,
+			dropPrio:    linux.NF_IP_PRI_NAT_DST + 1,
+			wantTracked: true,
+			wantNatDone: true,
+		},
+		{
+			name:          "input_drop_at_snat_prio_runs_before_snat_and_confirm",
+			hook:          stack.NFInput,
+			drop:          true,
+			dropPrio:      linux.NF_IP_PRI_NAT_SRC,
+			wantTracked:   true,
+			wantNatDone:   false,
+			wantConfirmed: false,
+		},
+		{
+			name:          "input_drop_after_snat_skips_confirm",
+			hook:          stack.NFInput,
+			drop:          true,
+			dropPrio:      linux.NF_IP_PRI_NAT_SRC + 1,
+			wantTracked:   true,
+			wantNatDone:   true,
+			wantConfirmed: false,
+		},
+		{
+			name:          "input_accept_runs_snat_and_confirm",
+			hook:          stack.NFInput,
+			drop:          false,
+			wantTracked:   true,
+			wantNatDone:   true,
+			wantConfirmed: true,
+		},
+		{
+			name:          "postrouting_drop_at_snat_prio_runs_before_snat_and_confirm",
+			hook:          stack.NFPostrouting,
+			drop:          true,
+			dropPrio:      linux.NF_IP_PRI_NAT_SRC,
+			wantTracked:   true,
+			wantNatDone:   false,
+			wantConfirmed: false,
+		},
+		{
+			name:          "postrouting_drop_after_snat_skips_confirm",
+			hook:          stack.NFPostrouting,
+			drop:          true,
+			dropPrio:      linux.NF_IP_PRI_NAT_SRC + 1,
+			wantTracked:   true,
+			wantNatDone:   true,
+			wantConfirmed: false,
+		},
+		{
+			name:          "postrouting_accept_runs_snat_and_confirm",
+			hook:          stack.NFPostrouting,
+			drop:          false,
+			wantTracked:   true,
+			wantNatDone:   true,
+			wantConfirmed: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Set up NFTables with conntrack, NAT, and optional drop filter chain.
+			nf := NewNFTables(nil /* stack */, faketime.NewManualClock(), rand.RNGFrom(&fixedReader{}))
+			nf.InitConnTrackOnce()
+			defer nf.connTrackReaper.Stop()
+			nf.SetNATState(true)
+			if tc.drop {
+				tab, err := nf.AddTable(stack.IP, "t", false /* errorOnDuplicate */)
+				if err != nil {
+					t.Fatalf("AddTable: %v", err)
+				}
+				bcInfo := &BaseChainInfo{
+					BcType:   BaseChainTypeFilter,
+					Hook:     tc.hook,
+					Priority: NewIntPriority(tc.dropPrio),
+				}
+				bc, err := nf.AddChainToTable(tab, "drop_chain", bcInfo, "" /* comment */, false /* errorOnDuplicate */, 0 /* flags */, nil /* dev */, linux.NF_ACCEPT)
+				if err != nil {
+					t.Fatalf("AddChainToTable: %v", err)
+				}
+				rule := &Rule{}
+				rule.addOperation(mustCreateImmediate(t, linux.NFT_REG_VERDICT, nil /* data */, Verdict{Code: VC(linux.NF_DROP)}))
+				if err := bc.RegisterRule(rule, -1 /* pos */); err != nil {
+					t.Fatalf("RegisterRule: %v", err)
+				}
+			}
+
+			// Evaluate hook and check which static stages ran.
+			pkt := makeChecksummedUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
+			defer pkt.DecRef()
+			if tc.hook == stack.NFInput || tc.hook == stack.NFPostrouting {
+				nf.GetConnTrack().GetConnAndUpdatePkt(pkt, false /* skipChecksumValidation */)
+			}
+			v, err := nf.EvaluateHook(stack.IP, tc.hook, pkt, nil /* route */, oifEth0NIC)
+			wantVerdict := VC(linux.NF_ACCEPT)
+			if tc.drop {
+				wantVerdict = VC(linux.NF_DROP)
+			}
+			if err != nil || v.Code != wantVerdict {
+				t.Fatalf("EvaluateHook(%v) = (%v, %v), want (%v, nil)", tc.hook, v, err, wantVerdict)
+			}
+			if got := pkt.IsConnTrackConfigured(); got != tc.wantTracked {
+				t.Fatalf("IsConnTrackConfigured() = %t, want %t", got, tc.wantTracked)
+			}
+			natType := stack.NfHookToNATType(tc.hook)
+			if got := pkt.IsNATConfigured(natType); got != tc.wantNatDone {
+				t.Fatalf("IsNATConfigured(%v) = %t, want %t", natType, got, tc.wantNatDone)
+			}
+
+			// Probe reply lookup to verify whether FinalizeConnTrack inserted reply.
+			if tc.hook == stack.NFInput || tc.hook == stack.NFPostrouting {
+				replyPkt := makeChecksummedUDPv4Packet(oifRemote, oifClient, oifRemotePort, arbitraryPort)
+				defer replyPkt.DecRef()
+				nf.GetConnTrack().GetConnAndUpdatePkt(replyPkt, false /* skipChecksumValidation */)
+				if got := replyPkt.IsReplyPacket(); got != tc.wantConfirmed {
+					t.Fatalf("reply IsReplyPacket() = %t, want %t", got, tc.wantConfirmed)
+				}
+			}
+		})
+	}
+}
+
+// makeChecksummedUDPv4Packet creates an IPv4 UDP packet with a valid checksum.
+func makeChecksummedUDPv4Packet(srcAddr, dstAddr netip.Addr, srcPort, dstPort uint16) *stack.PacketBuffer {
+	pkt := makeUDPv4Packet(srcAddr, dstAddr, srcPort, dstPort)
+	udpHdr := header.UDP(pkt.TransportHeader().Slice())
+	xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, srcAddr, dstAddr, header.UDPMinimumSize)
+	csum := ^udpHdr.CalculateChecksum(xsum)
+	if csum == 0 {
+		csum = 0xffff
+	}
+	udpHdr.SetChecksum(csum)
+	return pkt
+}
+
+// TestEvaluateHookStaticDispatchZeroAllocs verifies static hook dispatch
+// and lazy register initialization allocate zero bytes per packet.
+func TestEvaluateHookStaticDispatchZeroAllocs(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		withDormant bool
+	}{
+		{name: "empty_hooks", withDormant: false},
+		{name: "dormant_base_chain", withDormant: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Set up NFTables with optional dormant filter base chain.
+			nf := NewNFTables(nil /* stack */, faketime.NewManualClock(), rand.RNGFrom(&fixedReader{}))
+			if tc.withDormant {
+				dormantTab, err := nf.AddTable(stack.IP, "dormant", false /* errorOnDuplicate */)
+				if err != nil {
+					t.Fatalf("AddTable(dormant): %v", err)
+				}
+				dormantTab.flagSet[TableFlagDormant] = struct{}{}
+				dormantInfo := &BaseChainInfo{
+					BcType:   BaseChainTypeFilter,
+					Hook:     stack.NFPrerouting,
+					Priority: NewIntPriority(linux.NF_IP_PRI_RAW),
+				}
+				if _, err := nf.AddChainToTable(dormantTab, "c_dormant", dormantInfo, "" /* comment */, false /* errorOnDuplicate */, 0 /* flags */, nil /* dev */, linux.NF_DROP); err != nil {
+					t.Fatalf("AddChainToTable(c_dormant): %v", err)
+				}
+			}
+
+			// Verify EvaluateHook performs zero heap allocations across hooks.
+			pkt := makeChecksummedUDPv4Packet(oifClient, oifRemote, arbitraryPort, oifRemotePort)
+			defer pkt.DecRef()
+			allocs := testing.AllocsPerRun(100, func() {
+				for _, hook := range []stack.NFHook{stack.NFPrerouting, stack.NFInput, stack.NFOutput, stack.NFPostrouting} {
+					v, err := nf.EvaluateHook(stack.IP, hook, pkt, nil /* route */, oifEth0NIC)
+					if err != nil || v.Code != VC(linux.NF_ACCEPT) {
+						t.Fatalf("EvaluateHook(%v) = (%v, %v), want (NF_ACCEPT, nil)", hook, v, err)
+					}
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("EvaluateHook allocs = %v, want 0", allocs)
+			}
+		})
+	}
+}

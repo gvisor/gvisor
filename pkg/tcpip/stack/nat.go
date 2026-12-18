@@ -58,27 +58,6 @@ func (natType NATType) String() string {
 	}
 }
 
-// NfNATPriority returns the priority of the NAT hook.
-// Check `ipv4/ipv6_nat_ops` in nf_nat_proto.c.
-func NfNATPriority(hook NFHook) (int, bool) {
-	switch hook {
-	case NFPrerouting:
-		// NF_IP_PRI_NAT_DST
-		return -100, true
-	case NFPostrouting:
-		// NF_IP_PRI_NAT_SRC
-		return 100, true
-	case NFOutput:
-		// NF_IP_PRI_NAT_DST
-		return -100, true
-	case NFInput:
-		// NF_IP_PRI_NAT_SRC
-		return 100, true
-	}
-	// NAT is not supported for other hooks.
-	return 0, false
-}
-
 // NfHookToNATType returns the applicable NAT type
 // for the given netfilter hook.
 func NfHookToNATType(hook NFHook) NATType {
