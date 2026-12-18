@@ -385,11 +385,16 @@ func (c *cgroupV2) CPUUsage() (uint64, error) {
 			return 0, err
 		}
 		if key == "usage_usec" {
+			if value > math.MaxUint64/1000 {
+				return 0, fmt.Errorf("%w: usage_usec overflows nanoseconds", ErrInvalidFormat)
+			}
 			return value * 1000, nil
 		}
 	}
-
-	return 0, nil
+	if err := sc.Err(); err != nil {
+		return 0, fmt.Errorf("reading cpu.stat: %w", err)
+	}
+	return 0, fmt.Errorf("%w: cpu.stat is missing usage_usec", ErrInvalidFormat)
 }
 
 // NumCPU returns the number of CPUs configured in 'cpuset/cpuset.cpus'.
@@ -913,33 +918,12 @@ func parseKeyValue(t string) (string, uint64, error) {
 		return "", 0, fmt.Errorf("line %q is not in key value format", t)
 	}
 
-	value, err := parseUint(parts[1], 10, 64)
+	value, err := strconv.ParseUint(parts[1], 10, 64)
 	if err != nil {
 		return "", 0, err
 	}
 
 	return parts[0], value, nil
-}
-
-// parseUint converts a string to an uint64 integer.
-// Negative values are returned at zero as, due to kernel bugs,
-// some of the memory cgroup stats can be negative.
-func parseUint(s string, base, bitSize int) (uint64, error) {
-	value, err := strconv.ParseUint(s, base, bitSize)
-	if err != nil {
-		intValue, intErr := strconv.ParseInt(s, base, bitSize)
-		// 1. Handle negative values greater than MinInt64 (and)
-		// 2. Handle negative values lesser than MinInt64
-		if intErr == nil && intValue < 0 {
-			return 0, nil
-		} else if errors.Is(intErr, strconv.ErrRange) && intValue < 0 {
-			return 0, nil
-		}
-
-		return value, err
-	}
-
-	return value, nil
 }
 
 // RangeToBits converts a text representation of a CPU mask (as written to

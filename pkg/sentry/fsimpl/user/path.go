@@ -32,13 +32,17 @@ import (
 // ExecutableResolveError represents a failure to resolve the executable
 // in ResolveExecutablePath.
 type ExecutableResolveError struct {
-	msg string
+	msg   string
+	cause error
 }
 
 // Error implements the error interface.
 func (e ExecutableResolveError) Error() string {
 	return e.msg
 }
+
+// Unwrap returns the underlying lookup failure.
+func (e ExecutableResolveError) Unwrap() error { return e.cause }
 
 // ResolveExecutablePath resolves the given executable name given the working
 // dir and environment.
@@ -74,7 +78,7 @@ func ResolveExecutablePath(ctx context.Context, args *kernel.CreateProcessArgs) 
 	paths := getPath(args.Envv)
 	f, err := resolve(ctx, args.Credentials, args.MountNamespace, paths, name)
 	if err != nil {
-		return "", ExecutableResolveError{fmt.Sprintf("error finding executable %q in PATH %v: %v", name, paths, err)}
+		return "", ExecutableResolveError{msg: fmt.Sprintf("error finding executable %q in PATH %v: %v", name, paths, err), cause: err}
 	}
 	return f, nil
 }
