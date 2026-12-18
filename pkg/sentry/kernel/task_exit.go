@@ -469,9 +469,6 @@ func (t *Task) exitChildrenLocked() {
 		// Children belong to t's locked TaskSet; checklocks cannot infer
 		// that relationship from membership in t.children.
 		c.reparentLocked(newParent) // +checklocksignore
-		if newParent != nil {
-			newParent.children[c] = struct{}{}
-		}
 	}
 }
 
@@ -555,8 +552,9 @@ func (t *Task) reparentLocked(parent *Task) {
 	if parent != nil {
 		parent.children[t] = struct{}{}
 	}
-	// If a thread group leader's parent changes, reset the thread group's
-	// termination signal to SIGCHLD and re-check exit notification. (Compare
+	// If a thread group leader's parent changes, update its process group
+	// ancestor accounting, reset the thread group's termination signal to
+	// SIGCHLD, and re-check exit notification. (Compare
 	// kernel/exit.c:reparent_leader().)
 	if t != t.tg.leader {
 		return
@@ -566,6 +564,19 @@ func (t *Task) reparentLocked(parent *Task) {
 	}
 	if oldParent != nil && parent != nil && oldParent.tg == parent.tg {
 		return
+	}
+	if t.tg.processGroup != nil && t.exitStateLocked() != TaskExitDead {
+		var oldParentPG, newParentPG *ProcessGroup
+		if oldParent != nil {
+			oldParentPG = oldParent.tg.processGroup
+		}
+		if parent != nil {
+			newParentPG = parent.tg.processGroup
+		}
+		if oldParentPG != newParentPG {
+			t.tg.processGroup.incRefWithParent(newParentPG)
+			t.tg.processGroup.decRefWithParent(oldParentPG, true /* signalOrphan */)
+		}
 	}
 	t.tg.terminationSignal = linux.SIGCHLD
 	if t.exitParentNotified && !t.exitParentAcked {
@@ -840,7 +851,7 @@ func (t *Task) exitNotifyLocked(fromPtraceDetach bool) {
 			}
 		} else if tc == 0 {
 			t.tg.pidWithinNS.Store(0)
-			t.tg.processGroup.decRefWithParent(t.tg.parentPG())
+			t.tg.processGroup.decRefWithParent(t.tg.parentPG(), true /* signalOrphan */)
 			t.notifyPIDFDsOnDeathLocked()
 		}
 		if t.parent != nil {
