@@ -1,0 +1,90 @@
+# Static checks of the source tree. Each job is a separate status check.
+# Branch rules refer to the job names, so do not rename a job without
+# updating the rules.
+name: Static checks
+
+"on":
+  pull_request:
+  push:
+    branches:
+      - master
+      - "release/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Runs the source-level lint suite. See tools/lint.sh.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - run: make lint
+
+  # Checks that files that a pull request adds to master have a license header.
+  fileheader:
+    if: github.event_name == 'pull_request' && github.base_ref == 'master'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Fetch base branch
+      env:
+        BASE_REF: ${{ github.base_ref }}
+      run: |
+        git fetch --no-tags origin \
+          "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+
+    - name: Check license headers
+      env:
+        BASE_REF: ${{ github.base_ref }}
+      run: |
+        tools/check_license_headers.sh "origin/${BASE_REF}"
+
+  # Checks tools/licensecheck/dependencies.yaml against the dependencies and
+  # against governance/licensing.yaml.
+  license-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - run: make license-check
+
+  # Checks that CODEOWNERS and MAINTAINERS.md match the files that
+  # //governance generates from governance data.
+  governance-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    - run: make governance-check
+
+  # Checks that BUILD files in GAZELLE_PACKAGES match gazelle's output.
+  # See tools/gazelle.bzl.
+  gazelle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+
+    # The runner's bazel is bazelisk, which honors .bazelversion.
+    - name: Check BUILD files (apply reported diffs with bazel run //:gazelle_fix)
+      run: bazel run //:gazelle_check
