@@ -113,6 +113,9 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 	var internalData *InternalData
 	if opts.InternalData == nil {
 		internalData = &InternalData{}
+		if t := kernel.TaskFromContext(ctx); !opts.InternalMount && t != nil {
+			internalData.GVisorMarkerFile = k.ContainerGVisorMarkerFile(t.ContainerID())
+		}
 	} else {
 		internalData = opts.InternalData.(*InternalData)
 	}

@@ -3662,3 +3662,225 @@ func TestRestoreTakesFDParkingSocket(t *testing.T) {
 	unix.Close(fds[1])
 	expectEOF(t, r)
 }
+
+func TestFailedContainerStartCleansProcData(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		setup              func(*config.Config, *specs.Spec)
+		wantErr            string
+		wantProcessCreated bool
+	}{
+		{
+			name: "missing-binary",
+			setup: func(conf *config.Config, spec *specs.Spec) {
+				spec.Process.Args = []string{"/no-such-binary"}
+			},
+			wantErr: "no-such-binary",
+		},
+		{
+			name: "invalid-seccomp",
+			setup: func(conf *config.Config, spec *specs.Spec) {
+				conf.OCISeccomp = true
+				spec.Linux = &specs.Linux{
+					Seccomp: &specs.LinuxSeccomp{
+						DefaultAction: "invalid",
+					},
+				}
+			},
+			wantErr:            "building seccomp filter",
+			wantProcessCreated: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testConfig()
+			conf.GVisorMarkerFile = true
+			spec := testSpec()
+			spec.Process.Env = []string{"FAILED=1"}
+			tc.setup(conf, spec)
+			l, cleanup, err := createLoader(conf, spec)
+			if err != nil {
+				t.Fatalf("createLoader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+			defer func() {
+				if l.k.GlobalInit() != nil {
+					l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+					if err := l.k.Start(); err != nil {
+						t.Errorf("k.Start: %v", err)
+						return
+					}
+					l.k.WaitExited()
+				}
+			}()
+
+			l.mu.Lock()
+			_, _, err = l.createContainerProcess(&l.root)
+			l.mu.Unlock()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("createContainerProcess = %v, want error containing %q", err, tc.wantErr)
+			}
+			if got := l.k.GlobalInit() != nil; got != tc.wantProcessCreated {
+				t.Errorf("GlobalInit created = %t, want %t", got, tc.wantProcessCreated)
+			}
+			if l.k.ContainerGVisorMarkerFile(l.root.cid) {
+				t.Error("ContainerGVisorMarkerFile = true after failed start, want false")
+			}
+			if got := l.k.SpecEnviron(l.root.cid); got != nil {
+				t.Errorf("SpecEnviron = %q after failed start, want nil", got)
+			}
+			if got := l.k.SpecEnvironByName(l.root.containerName); got != nil {
+				t.Errorf("SpecEnvironByName = %q after failed start, want nil", got)
+			}
+		})
+	}
+}
+
+func TestMarkerFilePolicyFromMountedProc(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		setup   func(t *testing.T, rootDir string)
+		mounts  []specs.Mount
+		want    bool
+	}{
+		{
+			name:    "proc-mounted-via-symlink",
+			enabled: true,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Mkdir(filepath.Join(rootDir, "proc"), 0755); err != nil {
+					t.Fatalf("Mkdir(/proc): %v", err)
+				}
+				if err := os.Symlink("/proc", filepath.Join(rootDir, "proc-alias")); err != nil {
+					t.Fatalf("Symlink(/proc-alias): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "tmpfs", Destination: "/proc"},
+				{Type: "proc", Destination: "/proc-alias"},
+			},
+			want: true,
+		},
+		{
+			name:    "proc-mounted-via-symlink-flag-disabled",
+			enabled: false,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Mkdir(filepath.Join(rootDir, "proc"), 0755); err != nil {
+					t.Fatalf("Mkdir(/proc): %v", err)
+				}
+				if err := os.Symlink("/proc", filepath.Join(rootDir, "proc-alias")); err != nil {
+					t.Fatalf("Symlink(/proc-alias): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "tmpfs", Destination: "/proc"},
+				{Type: "proc", Destination: "/proc-alias"},
+			},
+		},
+		{
+			name:    "tmpfs-over-proc-via-symlink",
+			enabled: true,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Mkdir(filepath.Join(rootDir, "proc"), 0755); err != nil {
+					t.Fatalf("Mkdir(/proc): %v", err)
+				}
+				if err := os.Symlink("/proc", filepath.Join(rootDir, "proc-alias")); err != nil {
+					t.Fatalf("Symlink(/proc-alias): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "proc", Destination: "/proc"},
+				{Type: "tmpfs", Destination: "/proc-alias"},
+			},
+		},
+		{
+			name:    "proc-symlink-to-procfs-subdir",
+			enabled: true,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Symlink("/other-proc/sys", filepath.Join(rootDir, "proc")); err != nil {
+					t.Fatalf("Symlink(/proc): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "proc", Destination: "/other-proc"},
+				{Type: "unsupported", Destination: "/proc"},
+			},
+		},
+		{
+			name:    "proc-symlink-to-procfs-root",
+			enabled: true,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Symlink("/other-proc", filepath.Join(rootDir, "proc")); err != nil {
+					t.Fatalf("Symlink(/proc): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "proc", Destination: "/other-proc"},
+				{Type: "unsupported", Destination: "/proc"},
+			},
+			want: true,
+		},
+		{
+			name:    "overmounted-root",
+			enabled: true,
+			mounts: []specs.Mount{
+				{Type: "tmpfs", Destination: "/"},
+				{Type: "proc", Destination: "/proc"},
+			},
+			want: true,
+		},
+		{
+			name:    "overmounted-root-hides-proc",
+			enabled: true,
+			setup: func(t *testing.T, rootDir string) {
+				if err := os.Symlink("/", filepath.Join(rootDir, "root-alias")); err != nil {
+					t.Fatalf("Symlink(/root-alias): %v", err)
+				}
+			},
+			mounts: []specs.Mount{
+				{Type: "proc", Destination: "/proc"},
+				{Type: "tmpfs", Destination: "/root-alias"},
+			},
+		},
+		{
+			name:    "masked-gvisor-dir",
+			enabled: true,
+			mounts: []specs.Mount{
+				{Type: "proc", Destination: "/proc"},
+				{Type: "tmpfs", Destination: "/proc/gvisor"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir := t.TempDir()
+			if tc.setup != nil {
+				tc.setup(t, rootDir)
+			}
+			conf := testConfig()
+			conf.GVisorMarkerFile = tc.enabled
+			spec := testSpec()
+			spec.Root = &specs.Root{Path: rootDir, Readonly: true}
+			spec.Mounts = tc.mounts
+			l, cleanup, err := createLoader(conf, spec)
+			if err != nil {
+				t.Fatalf("createLoader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			mntr := l.newContainerMounter(&l.root)
+			ctx := l.k.SupervisorContext()
+			creds := auth.NewRootCredentials(l.root.procArgs.Credentials.UserNamespace)
+			mns, err := mntr.mountAll(ctx, creds, l.root.spec, l.root.conf, &l.root.procArgs)
+			if err != nil {
+				t.Fatalf("mountAll: %v", err)
+			}
+			defer mns.DecRef(ctx)
+			if mntr.gvisorMarkerFile != tc.want {
+				t.Errorf("gvisorMarkerFile = %t, want %t", mntr.gvisorMarkerFile, tc.want)
+			}
+		})
+	}
+}

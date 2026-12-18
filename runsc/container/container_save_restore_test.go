@@ -403,6 +403,22 @@ func testCheckpointRestore(t *testing.T, conf *config.Config, opts sandbox.Check
 	cont3.Destroy()
 }
 
+func TestMarkerFileAfterRestore(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.Overlay2.Set("none")
+	conf.GVisorMarkerFile = true
+	testCheckpointRestore(t, conf, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone}, func(script string) *specs.Spec {
+		return testutil.NewSpecWithArgs("bash", "-c", script)
+	}, func(c *Container) {
+		// The restored container has a new ID. Its fresh procfs must still
+		// expose the marker from the original container.
+		out, err := executeCombinedOutput(conf, c, nil, "/bin/sh", "-c", `mount -n -t proc proc /proc && cat /proc/gvisor/kernel_is_gvisor`)
+		if err != nil || string(out) != "gvisor\n" {
+			t.Errorf("reading marker on fresh procfs after restore: got (%q, %v), want (gvisor\\n, nil)", out, err)
+		}
+	})
+}
+
 // TestCheckpointRestore does the checkpoint/restore test on each platform.
 func TestCheckpointRestore(t *testing.T) {
 	// Skip overlay because test requires writing to host file.
