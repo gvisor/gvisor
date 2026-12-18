@@ -608,6 +608,15 @@ TEST(EpollTest, CycleOfThreeDisallowed) {
 // Linux: fs/eventpoll.c:EP_MAX_NESTS limits a chain of epoll instances to 4
 // links, regardless of the order in which the links are added.
 TEST(EpollTest, NestingDepthLimited) {
+  // Linux 6.16 ("eventpoll: Fix semi-unbounded recursion") started counting
+  // the links above the target. Older kernels may or may not have the backport,
+  // so they are allowed either result. gVisor has the newer behavior.
+  bool must_fail = true;
+  if (GvisorPlatform() == Platform::kNative) {
+    auto version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    must_fail =
+        version.major > 6 || (version.major == 6 && version.minor >= 16);
+  }
   for (const auto& order : std::vector<std::vector<int>>{
            {0, 1, 2, 3, 4}, {4, 3, 2, 1, 0}, {0, 1, 3, 4, 2}}) {
     std::vector<FileDescriptor> epollfds;
@@ -623,9 +632,11 @@ TEST(EpollTest, NestingDepthLimited) {
     struct epoll_event event;
     event.events = EPOLLIN;
     event.data.u64 = kMagicConstant;
-    EXPECT_THAT(epoll_ctl(epollfds[i].get(), EPOLL_CTL_ADD,
-                          epollfds[i + 1].get(), &event),
-                SyscallFailsWithErrno(ELOOP));
+    int ret = epoll_ctl(epollfds[i].get(), EPOLL_CTL_ADD, epollfds[i + 1].get(),
+                        &event);
+    if (must_fail || ret != 0) {
+      EXPECT_THAT(ret, SyscallFailsWithErrno(ELOOP));
+    }
   }
 }
 
