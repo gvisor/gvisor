@@ -115,6 +115,18 @@ declare_mutex(
 )
 
 go_template_instance(
+    name = "dentry_list",
+    out = "dentry_list.go",
+    package = "overlay",
+    prefix = "dentry",
+    template = "//pkg/ilist:generic_list",
+    types = {
+        "Element": "*dentry",
+        "Linker": "*dentry",
+    },
+)
+
+go_template_instance(
     name = "fstree",
     out = "fstree.go",
     package = "overlay",
@@ -133,6 +145,7 @@ go_library(
         "copy_up.go",
         "create_creds_mutex.go",
         "data_rwmutex.go",
+        "dentry_list.go",
         "dev_mutex.go",
         "dir_cache_mutex.go",
         "dir_fd_mutex.go",
@@ -178,7 +191,10 @@ go_library(
 go_test(
     name = "overlay_test",
     size = "small",
-    srcs = ["save_restore_test.go"],
+    srcs = [
+        "overlay_test.go",
+        "save_restore_test.go",
+    ],
     embed = [":overlay"],
     deps = [
         "//pkg/abi/linux",
@@ -186,7 +202,9 @@ go_test(
         "//pkg/errors/linuxerr",
         "//pkg/fspath",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/tmpfs",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/pgalloc",
         "//pkg/sentry/vfs",
     ],
 )
