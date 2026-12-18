@@ -16,6 +16,7 @@ package flipcall
 
 import (
 	"fmt"
+	"math"
 	"math/bits"
 	"os"
 
@@ -69,27 +70,70 @@ func roundUpToPage(x int) int {
 // A PacketWindowAllocator owns a shared memory file, and allocates packet
 // windows from it.
 type PacketWindowAllocator struct {
-	fd        int
-	nextAlloc int64
-	fileSize  int64
+	fd          int
+	nextAlloc   int64
+	fileSize    int64
+	sizeFixed   bool
+	initialized bool
 }
 
-// Init must be called on zero-value PacketWindowAllocators before first use.
-// If it succeeds, Destroy() must be called once the PacketWindowAllocator is
-// no longer in use.
+// Init initializes pwa with a growable shared memory file. Either Init or
+// InitWithFixedSize must be called on zero-value PacketWindowAllocators before
+// first use. If it succeeds, Destroy() must be called once the
+// PacketWindowAllocator is no longer in use.
 func (pwa *PacketWindowAllocator) Init() error {
+	return pwa.init(0)
+}
+
+// InitWithFixedSize initializes pwa with a shared memory file of size bytes
+// (rounded up to the host page size) and seals it against both shrinking and
+// growing. Future Allocate calls never call ftruncate(2); allocations
+// exceeding the fixed size fail with unix.ENOMEM. Either Init or
+// InitWithFixedSize must be called on zero-value PacketWindowAllocators before
+// first use. If it succeeds, Destroy() must be called once the
+// PacketWindowAllocator is no longer in use.
+//
+// Preconditions: size > 0.
+func (pwa *PacketWindowAllocator) InitWithFixedSize(size int64) error {
+	if size <= 0 {
+		return fmt.Errorf("invalid fixed size: %d", size)
+	}
+	if size > math.MaxInt64-int64(pageMask) {
+		return fmt.Errorf("fixed size %d overflows after rounding up to page size", size)
+	}
+	size = (size + int64(pageMask)) &^ int64(pageMask)
+	return pwa.init(size)
+}
+
+func (pwa *PacketWindowAllocator) init(size int64) error {
+	if pwa.initialized {
+		return fmt.Errorf("PacketWindowAllocator already initialized")
+	}
 	fd, err := memutil.CreateMemFD("flipcall_packet_windows", linux.MFD_CLOEXEC|linux.MFD_ALLOW_SEALING)
 	if err != nil {
-		return fmt.Errorf("failed to create memfd: %v", err)
+		return fmt.Errorf("failed to create memfd: %w", err)
 	}
 	// Apply F_SEAL_SHRINK to prevent either party from causing SIGBUS in the
-	// other by truncating the file, and F_SEAL_SEAL to prevent either party
-	// from applying F_SEAL_GROW or F_SEAL_WRITE.
-	if _, _, e := unix.RawSyscall(unix.SYS_FCNTL, uintptr(fd), linux.F_ADD_SEALS, linux.F_SEAL_SHRINK|linux.F_SEAL_SEAL); e != 0 {
-		unix.Close(fd)
-		return fmt.Errorf("failed to apply memfd seals: %v", e)
+	// other by truncating the file, and F_SEAL_SEAL to prevent applying further
+	// seals (such as F_SEAL_GROW or F_SEAL_WRITE).
+	seals := uintptr(linux.F_SEAL_SHRINK | linux.F_SEAL_SEAL)
+	if size > 0 {
+		if err := unix.Ftruncate(fd, size); err != nil {
+			_ = unix.Close(fd)
+			return fmt.Errorf("ftruncate failed: %w", err)
+		}
+		// Apply F_SEAL_GROW to prevent either party from growing the file.
+		seals |= linux.F_SEAL_GROW
+	}
+	if _, _, e := unix.RawSyscall(unix.SYS_FCNTL, uintptr(fd), linux.F_ADD_SEALS, seals); e != 0 {
+		_ = unix.Close(fd)
+		return fmt.Errorf("failed to apply memfd seals: %w", e)
 	}
 	pwa.fd = fd
+	pwa.nextAlloc = 0
+	pwa.fileSize = size
+	pwa.sizeFixed = size > 0
+	pwa.initialized = true
 	return nil
 }
 
@@ -103,10 +147,24 @@ func NewPacketWindowAllocator() (*PacketWindowAllocator, error) {
 	return &pwa, nil
 }
 
+// NewFixedPacketWindowAllocator returns an initialized PacketWindowAllocator
+// backed by a fixed-size shared memory file of at least size bytes.
+func NewFixedPacketWindowAllocator(size int64) (*PacketWindowAllocator, error) {
+	var pwa PacketWindowAllocator
+	if err := pwa.InitWithFixedSize(size); err != nil {
+		return nil, err
+	}
+	return &pwa, nil
+}
+
 // Destroy releases resources owned by pwa. This invalidates file descriptors
 // previously returned by pwa.FD() and pwd.Allocate().
 func (pwa *PacketWindowAllocator) Destroy() {
-	unix.Close(pwa.fd)
+	if pwa.initialized {
+		_ = unix.Close(pwa.fd)
+		pwa.fd = -1
+		pwa.initialized = false
+	}
 }
 
 // FD represents the file descriptor of the shared memory file backing pwa.
@@ -119,6 +177,9 @@ func (pwa *PacketWindowAllocator) FD() int {
 //
 // Preconditions: size > 0.
 func (pwa *PacketWindowAllocator) Allocate(size int) (PacketWindowDescriptor, error) {
+	if !pwa.initialized {
+		return PacketWindowDescriptor{}, unix.EBADF
+	}
 	if size <= 0 {
 		return PacketWindowDescriptor{}, fmt.Errorf("invalid size: %d", size)
 	}
@@ -147,6 +208,9 @@ func (pwa *PacketWindowAllocator) ensureFileSize(min int64) error {
 	if pwa.fileSize >= min {
 		return nil
 	}
+	if pwa.sizeFixed {
+		return unix.ENOMEM
+	}
 	newSize := 2 * pwa.fileSize
 	if newSize == 0 {
 		newSize = int64(pageSize)
@@ -159,7 +223,7 @@ func (pwa *PacketWindowAllocator) ensureFileSize(min int64) error {
 		newSize = newNewSize
 	}
 	if err := unix.Ftruncate(pwa.FD(), newSize); err != nil {
-		return fmt.Errorf("ftruncate failed: %v", err)
+		return fmt.Errorf("ftruncate failed: %w", err)
 	}
 	pwa.fileSize = newSize
 	return nil

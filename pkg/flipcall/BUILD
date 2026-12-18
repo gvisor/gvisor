@@ -34,5 +34,9 @@ go_test(
         "flipcall_test.go",
     ],
     embed = [":flipcall"],
-    deps = ["//pkg/sync"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/sync",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )
