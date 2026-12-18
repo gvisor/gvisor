@@ -583,8 +583,8 @@ struct RetryEINTRImpl {
   }
 
  private:
-  // Call calls f. It disables the KCFI check only when f is a pointer or
-  // reference to a function.
+  // Call disables the CFI and KCFI checks only when f is a pointer or reference
+  // to a function.
   template <typename... Args>
   auto Call(Args&&... args) const -> decltype(f(std::forward<Args>(args)...)) {
     if constexpr (std::is_function_v<

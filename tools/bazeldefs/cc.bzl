@@ -61,16 +61,16 @@ kcfi_transition = transition(
 
 def _kcfi_executable_impl(ctx):
     [binary] = ctx.attr.binary
-    executable = binary[DefaultInfo].files_to_run.executable
-    out = ctx.actions.declare_file(ctx.label.name + "/" + executable.basename)
-    ctx.actions.symlink(output = out, target_file = executable, is_executable = True)
-    runfiles = ctx.runfiles(files = [out]).merge(binary[DefaultInfo].default_runfiles)
-    return [DefaultInfo(files = depset([out]), executable = out, runfiles = runfiles)]
+    info = binary[DefaultInfo]
+
+    # Forward the executable at its own path. Scripts find their helper files
+    # relative to their own path.
+    executable = info.files_to_run.executable
+    return [DefaultInfo(files = depset([executable]), runfiles = info.default_runfiles)]
 
 kcfi_executable = rule(
     implementation = _kcfi_executable_impl,
     doc = "Exposes an executable built through kcfi_transition, with its runfiles.",
-    executable = True,
     attrs = {
         "binary": attr.label(cfg = kcfi_transition, executable = True, mandatory = True),
         "_allowlist_function_transition": attr.label(default = transition_allowlist),
