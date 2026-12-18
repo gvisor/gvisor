@@ -157,13 +157,10 @@ func portGet(data *rdma.Snapshot, msg *nlmsg.Message, ms *nlmsg.MessageSet) *sys
 	hdr := msg.Header()
 	// Either NLM_F_ROOT or NLM_F_MATCH requests a port dump.
 	dump := hdr.Flags&linux.NLM_F_DUMP != 0
-	attrs, ok := parseAttrs(msg)
-	if !ok {
-		return syserr.ErrInvalidArgument
-	}
+	attrs, attrsOK := parseAttrs(msg)
 	devAttr := attrs[linux.RDMA_NLDEV_ATTR_DEV_INDEX]
 	devIndex, ok := devAttr.Uint32()
-	if !ok || uint64(devIndex) >= uint64(len(data.Devices)) {
+	if !attrsOK || !ok || uint64(devIndex) >= uint64(len(data.Devices)) {
 		if dump {
 			// The dump has already started. Report the error in NLMSG_DONE.
 			ms.Multi = true

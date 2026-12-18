@@ -293,6 +293,19 @@ func (ms *MessageSet) AddMessage(hdr linux.NetlinkMessageHeader) *Message {
 	return m
 }
 
+// DoneMessage encodes the NLMSG_DONE that terminates a multipart response.
+// It is sent separately from the messages in the set.
+func (ms *MessageSet) DoneMessage() []byte {
+	m := NewMessage(linux.NetlinkMessageHeader{
+		Type:   linux.NLMSG_DONE,
+		Flags:  linux.NLM_F_MULTI,
+		Seq:    ms.Seq,
+		PortID: uint32(ms.PortID),
+	})
+	m.Put(primitive.AllocateInt32(ms.DumpStatus))
+	return m.Finalize()
+}
+
 // Clear resets the message set.
 func (ms *MessageSet) Clear() {
 	ms.Messages = nil

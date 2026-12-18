@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include <linux/netlink.h>
-#include <rdma/rdma_netlink.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -26,12 +25,29 @@
 #include <utility>
 #include <vector>
 
+#if defined(__has_include) && __has_include(<rdma/rdma_netlink.h>)
+#include <rdma/rdma_netlink.h>
+#endif
+
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
+
+// Some sysroots omit the RDMA UAPI header. Guard the group by its macro
+// since the command and attribute IDs in the header are enum constants.
+#ifndef RDMA_NL_GET_TYPE
+#define RDMA_NL_GET_TYPE(client, op) (((client) << 10) | (op))
+#define RDMA_NL_NLDEV 5
+#define RDMA_NLDEV_CMD_GET 1
+#define RDMA_NLDEV_CMD_PORT_GET 5
+#define RDMA_NLDEV_ATTR_DEV_INDEX 1
+#define RDMA_NLDEV_ATTR_PORT_INDEX 3
+#define RDMA_NLDEV_ATTR_PORT_STATE 12
+#define RDMA_NLDEV_ATTR_PORT_PHYS_STATE 13
+#endif
 
 // Tests for all netlink socket protocols.
 
@@ -53,7 +69,8 @@ struct RDMAPortReply {
 // RDMA NLDEV messages carry attributes directly after the netlink header.
 void QueryRDMA(int fd, uint16_t command, uint16_t dump_flags,
                std::optional<uint32_t> device, std::optional<uint32_t> port,
-               int expected_error, std::vector<RDMAPortReply>* replies) {
+               int expected_error, std::vector<RDMAPortReply>* replies,
+               bool truncate_last_attr = false) {
   struct Request {
     nlmsghdr header;
     struct {
@@ -74,6 +91,11 @@ void QueryRDMA(int fd, uint16_t command, uint16_t dump_flags,
         {sizeof(request.attrs[0]), RDMA_NLDEV_ATTR_PORT_INDEX}, *port};
   }
   request.header.nlmsg_len = NLMSG_HDRLEN + n * sizeof(request.attrs[0]);
+  if (truncate_last_attr) {
+    ASSERT_GT(n, 0);
+    // Keep the attribute header but omit its advertised value.
+    request.header.nlmsg_len -= sizeof(request.attrs[0].value);
+  }
   sockaddr_nl kernel = {};
   kernel.nl_family = AF_NETLINK;
   ASSERT_THAT(sendto(fd, &request, request.header.nlmsg_len, 0,
@@ -171,6 +193,17 @@ TEST_F(RDMANetlinkTest, PortGetInvalidDevice) {
                                       UINT32_MAX, {}, EINVAL, &replies));
     ASSERT_NO_FATAL_FAILURE(QueryRDMA(fd_.get(), RDMA_NLDEV_CMD_PORT_GET, flags,
                                       {}, {}, EINVAL, &replies));
+    EXPECT_TRUE(replies.empty());
+  }
+}
+
+TEST_F(RDMANetlinkTest, PortGetTruncatedAttribute) {
+  for (uint16_t flags : {0, NLM_F_ROOT, NLM_F_MATCH, NLM_F_DUMP}) {
+    SCOPED_TRACE(flags);
+    std::vector<RDMAPortReply> replies;
+    ASSERT_NO_FATAL_FAILURE(QueryRDMA(fd_.get(), RDMA_NLDEV_CMD_PORT_GET, flags,
+                                      0, {}, EINVAL, &replies,
+                                      /*truncate_last_attr=*/true));
     EXPECT_TRUE(replies.empty());
   }
 }

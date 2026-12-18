@@ -33,6 +33,7 @@ go_test(
     deps = [
         ":nlmsg",
         "//pkg/abi/linux",
+        "//pkg/abi/linux/errno",
         "//pkg/marshal",
         "//pkg/marshal/primitive",
     ],

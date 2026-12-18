@@ -922,17 +922,7 @@ func (s *Socket) SendResponse(ctx context.Context, ms *nlmsg.MessageSet) *syserr
 	// N.B. NLMSG_DONE is always sent in a different datagram. See
 	// net/netlink/af_netlink.c:netlink_dump.
 	if ms.Multi {
-		m := nlmsg.NewMessage(linux.NetlinkMessageHeader{
-			Type:   linux.NLMSG_DONE,
-			Flags:  linux.NLM_F_MULTI,
-			Seq:    ms.Seq,
-			PortID: uint32(ms.PortID),
-		})
-
-		// Add the dump_done_errno payload.
-		m.Put(primitive.AllocateInt32(ms.DumpStatus))
-
-		if err := s.sendBufs(ctx, [][]byte{m.Finalize()}, cms, 0 /* srcPort */); err != nil {
+		if err := s.sendBufs(ctx, [][]byte{ms.DoneMessage()}, cms, 0 /* srcPort */); err != nil {
 			return err
 		}
 	}
