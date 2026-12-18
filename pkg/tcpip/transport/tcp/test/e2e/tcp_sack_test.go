@@ -20,6 +20,7 @@ import (
 	"log"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -1211,6 +1212,292 @@ func TestSACKRetransmissionTimer(t *testing.T) {
 		t.Fatalf("at packet 2's retransmission deadline: got %d timeouts, want 1", got)
 	}
 	c.ReceiveAndCheckPacket(data, mss, mss)
+}
+
+// senderStateTest sends data on one connection with a manual clock, and reads
+// the congestion control state of the sender after each step.
+type senderStateTest struct {
+	t     *testing.T
+	c     *context.Context
+	clock *faketime.ManualClock
+	peer  *context.RawEndpoint
+	mss   int
+	data  []byte
+
+	mu sync.Mutex
+	// sndUna is SND.UNA after the last received segment.
+	// +checklocks:mu
+	sndUna seqnum.Value
+	// recoveryActive is FastRecovery.Active after the last received segment.
+	// +checklocks:mu
+	recoveryActive bool
+}
+
+func newSenderStateTest(t *testing.T, sack bool, recovery tcpip.TCPRecovery) *senderStateTest {
+	t.Helper()
+	s := &senderStateTest{t: t, clock: faketime.NewManualClock()}
+	s.c = context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      1500,
+		Clock:    s.clock,
+		Probe: func(state *tcp.TCPEndpointState) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.sndUna = state.Sender.SndUna
+			s.recoveryActive = state.Sender.FastRecovery.Active
+		},
+	})
+	t.Cleanup(s.c.Cleanup)
+	e2e.SetStackSACKPermitted(t, s.c, sack)
+	e2e.SetStackTCPRecovery(t, s.c, int(recovery))
+	s.peer = e2e.CreateConnectedWithSACKPermittedOption(s.c)
+	s.mss = int(s.info().SndMss)
+	return s
+}
+
+func (s *senderStateTest) info() tcpip.TCPInfoOption {
+	s.t.Helper()
+	var v tcpip.TCPInfoOption
+	if err := s.c.EP.GetSockOpt(&v); err != nil {
+		s.t.Fatalf("TCP_INFO: %v", err)
+	}
+	return v
+}
+
+// write writes n segments of new data and receives them.
+func (s *senderStateTest) write(n int) {
+	s.t.Helper()
+	start := len(s.data)
+	for i := 0; i < n*s.mss; i++ {
+		s.data = append(s.data, byte((start+i)/s.mss))
+	}
+	if got, err := s.c.EP.Write(bytes.NewReader(s.data[start:]), tcpip.WriteOptions{}); err != nil || got != int64(n*s.mss) {
+		s.t.Fatalf("Write = (%d, %v), want (%d, nil)", got, err, n*s.mss)
+	}
+	for off := start; off < len(s.data); off += s.mss {
+		s.c.ReceiveAndCheckPacket(s.data, off, s.mss)
+	}
+}
+
+// block returns a SACK block for the segments after the first start segments,
+// up to and including segment end. Segment 1 is the first segment.
+func (s *senderStateTest) block(start, end int) header.SACKBlock {
+	return header.SACKBlock{
+		Start: s.peer.AckNum.Add(seqnum.Size(start * s.mss)),
+		End:   s.peer.AckNum.Add(seqnum.Size(end * s.mss)),
+	}
+}
+
+// ack sends an ACK for the first n segments and waits until the sender has
+// processed it. SND.UNA must then be the end of segment n, and
+// FastRecovery.Active must agree with the state.
+func (s *senderStateTest) ack(n int, blocks ...header.SACKBlock) {
+	s.t.Helper()
+	s.c.SendAckWithSACK(s.peer.NextSeqNum, n*s.mss, blocks)
+	s.c.Stack().Pause()
+	s.c.Stack().Resume()
+	s.drain()
+
+	state := s.info().CcState
+	s.mu.Lock()
+	sndUna := s.sndUna
+	active := s.recoveryActive
+	s.mu.Unlock()
+	if want := s.peer.AckNum.Add(seqnum.Size(n * s.mss)); sndUna != want {
+		s.t.Fatalf("after the ACK for %d segments with SACK blocks %v: got SND.UNA = %d, want = %d", n, blocks, sndUna, want)
+	}
+	if want := state == tcpip.FastRecovery || state == tcpip.SACKRecovery; active != want {
+		s.t.Fatalf("after the ACK for %d segments with SACK blocks %v: got FastRecovery.Active = %t in CcState %v, want = %t", n, blocks, active, state, want)
+	}
+}
+
+// dupAck sends the i-th duplicate ACK after an ACK for the first segment. If
+// SACK is in use, the ACK reports i segments after the missing second segment.
+func (s *senderStateTest) dupAck(i int) {
+	s.t.Helper()
+	if s.c.SACKEnabled() {
+		s.ack(1, s.block(2, 2+i))
+		return
+	}
+	s.ack(1)
+}
+
+// timeout advances the clock by the RTO. The retransmit timer must expire one
+// time.
+func (s *senderStateTest) timeout() {
+	s.t.Helper()
+	timeouts := s.c.Stack().Stats().TCP.Timeouts
+	before := timeouts.Value()
+	s.clock.Advance(s.info().RTO)
+	if got := timeouts.Value() - before; got != 1 {
+		s.t.Fatalf("got %d new retransmit timeouts after the clock advanced by the RTO, want = 1", got)
+	}
+	s.drain()
+}
+
+// drain discards the segments that the sender has transmitted.
+func (s *senderStateTest) drain() {
+	for v := s.c.GetPacketNonBlocking(); v != nil; v = s.c.GetPacketNonBlocking() {
+		v.Release()
+	}
+}
+
+func (s *senderStateTest) check(step string, want tcpip.CongestionControlState) {
+	s.t.Helper()
+	if got := s.info().CcState; got != want {
+		s.t.Fatalf("%s: got CcState = %v, want = %v", step, got, want)
+	}
+}
+
+// TestSenderStateTransitions puts the sender through the transitions of the
+// congestion control state that duplicate ACKs and retransmit timeouts cause.
+func TestSenderStateTransitions(t *testing.T) {
+	const numSegments = 9
+	for _, sack := range []bool{false, true} {
+		recoveryState := tcpip.FastRecovery
+		if sack {
+			recoveryState = tcpip.SACKRecovery
+		}
+		// start acknowledges the first of numSegments segments. The second
+		// segment is the one that the peer reports as missing.
+		start := func(t *testing.T) *senderStateTest {
+			t.Helper()
+			// Use duplicate ACKs, not RACK or TLP.
+			s := newSenderStateTest(t, sack, 0)
+			s.write(numSegments)
+			s.clock.Advance(100 * time.Millisecond)
+			s.ack(1)
+			s.check("after the first ACK", tcpip.Open)
+			return s
+		}
+		// enterRecovery sends 3 duplicate ACKs. The third one starts recovery.
+		enterRecovery := func(s *senderStateTest) {
+			s.t.Helper()
+			for i := 1; i <= 2; i++ {
+				s.dupAck(i)
+				s.check(fmt.Sprintf("after %d duplicate ACKs", i), tcpip.Disorder)
+			}
+			s.dupAck(3)
+			s.check("after 3 duplicate ACKs", recoveryState)
+		}
+		t.Run(fmt.Sprintf("sack=%t", sack), func(t *testing.T) {
+			t.Run("Disorder", func(t *testing.T) {
+				s := start(t)
+				s.dupAck(1)
+				s.check("after 1 duplicate ACK", tcpip.Disorder)
+				s.ack(numSegments)
+				s.check("after the ACK for all data", tcpip.Open)
+			})
+			t.Run("Timeout", func(t *testing.T) {
+				s := start(t)
+				s.timeout()
+				s.check("after the timeout", tcpip.RTORecovery)
+				s.ack(numSegments)
+				s.check("after the ACK for all data", tcpip.Open)
+			})
+			t.Run("DisorderThenTimeout", func(t *testing.T) {
+				s := start(t)
+				s.dupAck(1)
+				s.check("after 1 duplicate ACK", tcpip.Disorder)
+				s.timeout()
+				s.check("after the timeout", tcpip.RTORecovery)
+				s.timeout()
+				s.check("after the second timeout", tcpip.RTORecovery)
+				// Duplicate ACKs do not start recovery for data that the
+				// sender transmitted before the timeout.
+				for i := 1; i <= 3; i++ {
+					s.dupAck(i)
+					s.check(fmt.Sprintf("after %d duplicate ACKs that follow the timeouts", i), tcpip.RTORecovery)
+				}
+				s.ack(5)
+				s.check("after a partial ACK that follows the timeouts", tcpip.RTORecovery)
+				s.ack(numSegments)
+				s.check("after the ACK for all data", tcpip.Open)
+			})
+			t.Run("Recovery", func(t *testing.T) {
+				s := start(t)
+				enterRecovery(s)
+				// The retransmitted second segment arrives. The peer
+				// has the first 5 segments now.
+				s.ack(5)
+				s.check("after a partial ACK", recoveryState)
+				s.ack(numSegments)
+				s.check("after the ACK for all data", tcpip.Open)
+			})
+			t.Run("RecoveryThenTimeout", func(t *testing.T) {
+				s := start(t)
+				enterRecovery(s)
+				s.timeout()
+				s.check("after the timeout", tcpip.RTORecovery)
+				s.ack(5)
+				s.check("after a partial ACK that follows the timeout", tcpip.RTORecovery)
+				s.ack(numSegments)
+				s.check("after the ACK for all data", tcpip.Open)
+			})
+		})
+	}
+}
+
+// TestSenderStateAfterTailProbeLoss tests the state of the sender after the
+// ACK that shows the loss of the segment that a tail loss probe repaired. The
+// sender must go to Disorder if that ACK also has a SACK block for later data.
+func TestSenderStateAfterTailProbeLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// sackLaterData is true if the peer reports segment 7 and not
+		// segment 6.
+		sackLaterData bool
+		want          tcpip.CongestionControlState
+	}{
+		{name: "Open", sackLaterData: false, want: tcpip.Open},
+		{name: "Disorder", sackLaterData: true, want: tcpip.Disorder},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSenderStateTest(t, true /* sack */, tcpip.TCPRACKLossDetection)
+			stats := s.c.Stack().Stats().TCP
+
+			s.write(4)
+			s.clock.Advance(100 * time.Millisecond)
+			s.ack(1)
+			s.check("after the first ACK", tcpip.Open)
+
+			// The probe timeout retransmits segment 4, the last one.
+			probed := false
+			for i := 0; i < 100 && !probed; i++ {
+				s.clock.Advance(10 * time.Millisecond)
+				probed = s.c.ReceiveNonBlockingAndCheckPacket(s.data, 3*s.mss, s.mss)
+			}
+			if !probed {
+				t.Fatal("got no tail loss probe")
+			}
+			if got := stats.Timeouts.Value(); got != 0 {
+				t.Fatalf("got stats.TCP.Timeouts.Value() = %d, want = 0", got)
+			}
+			s.check("after the tail loss probe", tcpip.Open)
+
+			// The peer acknowledges segment 5. Segment 5 is after the
+			// probe, and the peer did not report a duplicate of segment
+			// 4, so the original segment 4 was lost.
+			s.write(3)
+			// RACK must measure a round-trip time that is not 0. If the
+			// round-trip time is 0, the reorder window is also 0. RACK
+			// then finds segment 6 lost on the ACK that reports segment
+			// 7, and the sender starts recovery.
+			s.clock.Advance(10 * time.Millisecond)
+			if tc.sackLaterData {
+				s.ack(5, s.block(6, 7))
+			} else {
+				s.ack(5)
+			}
+			if got := stats.TLPRecovery.Value(); got != 1 {
+				t.Fatalf("got stats.TCP.TLPRecovery.Value() = %d, want = 1", got)
+			}
+			s.check("after the ACK that shows the tail loss", tc.want)
+
+			s.ack(7)
+			s.check("after the ACK for all data", tcpip.Open)
+		})
+	}
 }
 
 func TestMain(m *testing.M) {
