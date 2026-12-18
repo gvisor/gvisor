@@ -109,6 +109,7 @@ go_test(
     embed = [":nvproxy"],
     deps = [
         "//pkg/abi/nvgpu",
+        "//pkg/context",
         "//pkg/log",
         "//pkg/seccomp",
         "//pkg/sentry/devices/nvproxy/nvconf",

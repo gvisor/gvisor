@@ -138,6 +138,11 @@ type UVM_REGISTER_GPU_VASPACE_PARAMS struct {
 	RMStatus uint32
 }
 
+// GetClient implements HasClient.GetClient.
+func (p *UVM_REGISTER_GPU_VASPACE_PARAMS) GetClient() Handle {
+	return p.HClient
+}
+
 // GetFrontendFD implements HasFrontendFD.GetFrontendFD.
 func (p *UVM_REGISTER_GPU_VASPACE_PARAMS) GetFrontendFD() int32 {
 	return p.RMCtrlFD
@@ -187,6 +192,11 @@ type UVM_REGISTER_CHANNEL_PARAMS struct {
 	Length   uint64
 	RMStatus uint32
 	Pad0     [4]byte
+}
+
+// GetClient implements HasClient.GetClient.
+func (p *UVM_REGISTER_CHANNEL_PARAMS) GetClient() Handle {
+	return p.HClient
 }
 
 // GetFrontendFD implements HasFrontendFD.GetFrontendFD.
@@ -319,6 +329,11 @@ type UVM_MAP_EXTERNAL_ALLOCATION_PARAMS struct {
 	RMStatus           uint32
 }
 
+// GetClient implements HasClient.GetClient.
+func (p *UVM_MAP_EXTERNAL_ALLOCATION_PARAMS) GetClient() Handle {
+	return Handle{Val: p.HClient}
+}
+
 // GetFrontendFD implements HasFrontendFD.GetFrontendFD.
 func (p *UVM_MAP_EXTERNAL_ALLOCATION_PARAMS) GetFrontendFD() int32 {
 	return p.RMCtrlFD
@@ -351,6 +366,11 @@ type UVM_MAP_EXTERNAL_ALLOCATION_PARAMS_V550 struct {
 	HClient            uint32 // These are treated like NvHandle, but the driver uses NvU32.
 	HMemory            uint32 // These are treated like NvHandle, but the driver uses NvU32.
 	RMStatus           uint32
+}
+
+// GetClient implements HasClient.GetClient.
+func (p *UVM_MAP_EXTERNAL_ALLOCATION_PARAMS_V550) GetClient() Handle {
+	return Handle{Val: p.HClient}
 }
 
 // GetFrontendFD implements HasFrontendFD.GetFrontendFD.
@@ -424,6 +444,11 @@ type UVM_REGISTER_GPU_PARAMS struct {
 	HClient     Handle
 	HSMCPartRef Handle
 	RMStatus    uint32
+}
+
+// GetClient implements HasClient.GetClient.
+func (p *UVM_REGISTER_GPU_PARAMS) GetClient() Handle {
+	return p.HClient
 }
 
 // GetFrontendFD implements HasFrontendFD.GetFrontendFD.

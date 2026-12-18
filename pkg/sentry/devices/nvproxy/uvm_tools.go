@@ -64,6 +64,7 @@ func (dev *uvmToolsDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.D
 		return nil, err
 	}
 	dev.nvp.capSetsUsed.record(nvconf.CapProfiling)
+	fd.owner = dev.nvp.newFileOwner(ctx)
 	return &fd.vfsfd, nil
 }
 
@@ -79,6 +80,8 @@ type uvmToolsFD struct {
 	dev           *uvmToolsDevice
 	containerName string
 	hostFD        int32
+	// owner is the container that can use the file. It is immutable.
+	owner *fileOwner
 
 	queue waiter.Queue
 
@@ -92,6 +95,7 @@ type uvmToolsFD struct {
 func (fd *uvmToolsFD) Release(ctx context.Context) {
 	fdnotifier.RemoveFD(fd.hostFD)
 	fd.queue.Notify(waiter.EventHUp)
+	fd.dev.nvp.dropFileOwner(fd.owner)
 	// Closing hostFD makes the host driver unpin its view of the mirrors.
 	unix.Close(int(fd.hostFD))
 	fd.mirrorsMu.Lock()
@@ -135,7 +139,7 @@ func (fd *uvmToolsFD) IsNvidiaDeviceFD() {}
 
 // Ioctl implements vfs.FileDescriptionImpl.Ioctl.
 func (fd *uvmToolsFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
-	return uvmIoctl(ctx, fd.dev.nvp, fd.hostFD, nil /* fd */, fd, args)
+	return uvmIoctl(ctx, fd.dev.nvp, fd.hostFD, fd.owner, nil /* fd */, fd, args)
 }
 
 // uvmToolsInitEventTracker handles UVM_TOOLS_INIT_EVENT_TRACKER(_V2). The host
@@ -167,6 +171,9 @@ func uvmToolsInitEventTracker(ui *uvmIoctlState) (uintptr, error) {
 	uvmFile, ok := uvmFileGeneric.Impl().(*uvmFD)
 	if !ok {
 		return 0, uvmFailWithStatus(ui, &ioctlParams, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
+	}
+	if !ui.nvp.canUseFile(ui.ctx, uvmFile.owner) {
+		return 0, linuxerr.EPERM
 	}
 
 	var mirrors []appMirror

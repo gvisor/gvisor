@@ -19,9 +19,16 @@
 //
 // Lock ordering:
 //
+// - frontendFD.registerMu
 // - nvproxy.fdsMu
 // - rootClient.objsMu
+//   - rootClient.freeMu, of more than one client in the order of the handles
 //   - nvproxy.clientsMu
+//
+// frontendFD.registerMu is locked before rootClient.objsMu and
+// nvproxy.clientsMu. rootClient.freeMu is locked before nvproxy.clientsMu.
+// The frontendFD.registerMu of a registered file is locked before the
+// frontendFD.registerMu of the file that it is registered to.
 package nvproxy
 
 import (
@@ -88,6 +95,7 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		procDriverNvidiaParams: opts.HostSettings.ProcDriverNvidiaParams,
 		frontendFDs:            make(map[*frontendFD]struct{}),
 		clients:                make(map[nvgpu.Handle]*rootClient),
+		fileOwners:             make(map[*fileOwner]struct{}),
 	}
 	// Force ModifyDeviceFiles in /proc/driver/nvidia/params to 0. This is
 	// consistent with libnvidia-container's src/nvc_mount.c:mount_procfs().
@@ -250,6 +258,12 @@ type nvproxy struct {
 
 	clientsMu sync.RWMutex `state:"nosave"`
 	clients   map[nvgpu.Handle]*rootClient
+	// lastClientID is the rootClient.id of the newest client.
+	// +checklocks:clientsMu
+	lastClientID uint64
+	// fileOwners has the fileOwner of each open frontend and UVM file.
+	// +checklocks:clientsMu
+	fileOwners map[*fileOwner]struct{}
 
 	capSetsUsed capSetUsage `state:"nosave"`
 }
@@ -288,10 +302,30 @@ type hasStatusPtr[T any] interface {
 	nvgpu.HasStatus
 }
 
+type hasClientAndStatusPtr[T any] interface {
+	hasStatusPtr[T]
+	nvgpu.HasClient
+}
+
+type hasOtherClientsPtr[T any] interface {
+	marshalPtr[T]
+	nvgpu.HasOtherClients
+}
+
+type hasStoredClientsPtr[T any] interface {
+	marshalPtr[T]
+	nvgpu.HasStoredClients
+}
+
 type hasFrontendFDAndStatusPtr[T any] interface {
 	marshalPtr[T]
 	nvgpu.HasFrontendFD
 	nvgpu.HasStatus
+}
+
+type hasFrontendFDClientAndStatusPtr[T any] interface {
+	hasFrontendFDAndStatusPtr[T]
+	nvgpu.HasClient
 }
 
 type hasCtrlInfoListPtr[T any] interface {

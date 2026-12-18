@@ -38,11 +38,37 @@ func frontendIoctlInvoke[Params any, PtrParams hasStatusPtr[Params]](fi *fronten
 }
 
 func frontendIoctlInvokeNoStatus[Params any](fi *frontendIoctlState, ioctlParams *Params) (uintptr, error) {
+	if len(fi.clientsToLock) != 0 {
+		unlock, ok := fi.fd.dev.nvp.lockClients(fi.ctx, fi.clientsToLock...)
+		if !ok {
+			// A client was freed after the request was checked. Its handle
+			// can be of a client of another container now.
+			return 0, linuxerr.EINVAL
+		}
+		defer unlock()
+		if fi.lockedRefs != nil {
+			*fi.lockedRefs = fi.fd.dev.nvp.clientRefs(fi.clientsToLock)
+		}
+	}
 	n, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fi.fd.hostFD), frontendIoctlCmd(fi.nr, fi.ioctlParamsSize), uintptr(unsafe.Pointer(ioctlParams)))
 	if errno != 0 {
 		return n, errno
 	}
 	return n, nil
+}
+
+// rmFreeClientOnHost requests the host driver to free the client with the
+// handle clientH, on the host file hostFD. The host driver refuses if the
+// file cannot use the client.
+func rmFreeClientOnHost(hostFD int32, clientH nvgpu.Handle) (uint32, error) {
+	ioctlParams := nvgpu.NVOS00_PARAMETERS{
+		HRoot:      clientH,
+		HObjectOld: clientH,
+	}
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(hostFD), frontendIoctlCmd(nvgpu.NV_ESC_RM_FREE, nvgpu.SizeofNVOS00Parameters), uintptr(unsafe.Pointer(&ioctlParams))); errno != 0 {
+		return 0, errno
+	}
+	return ioctlParams.Status, nil
 }
 
 func rmGetEventDataInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS41_PARAMETERS, event *nvgpu.NvUnixEvent) (uintptr, error) {
@@ -204,6 +230,9 @@ func ctrlGpuExecRegOps(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMET
 	ctrlParams.RegOps = 0
 	if len(regOps) != 0 {
 		ctrlParams.RegOps = p64FromPtr(unsafe.Pointer(&regOps[0]))
+	}
+	if !fi.checkOtherClients(ioctlParams.HClient, ctrlParams.HClientTarget) {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
 	}
 	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams)
 	ctrlParams.RegOps = origRegOps
@@ -687,4 +716,16 @@ func rmVidHeapControlAllocOSDescriptor(fi *frontendIoctlState, ioctlParams *nvgp
 	}
 
 	return n, nil
+}
+
+// registerFDOnHost registers the host file hostFD to the host control file
+// ctlHostFD with NV_ESC_REGISTER_FD.
+func registerFDOnHost(hostFD, ctlHostFD int32) error {
+	ioctlParams := nvgpu.IoctlRegisterFD{
+		CtlFD: ctlHostFD,
+	}
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(hostFD), frontendIoctlCmd(nvgpu.NV_ESC_REGISTER_FD, nvgpu.SizeofIoctlRegisterFD), uintptr(unsafe.Pointer(&ioctlParams))); errno != 0 {
+		return errno
+	}
+	return nil
 }

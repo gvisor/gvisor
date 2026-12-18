@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/proc"
@@ -611,6 +612,8 @@ func (r *restorer) restore(l *Loader) error {
 	// 1. their respective new container IDs.
 	// 2. the new hostname and domainname.
 	visitedUTS := make(map[*kernel.UTSNamespace]struct{})
+	// newCIDs has the new ID of each container that has a task.
+	newCIDs := make(map[string]string)
 	for _, task := range l.k.TaskSet().Root.Tasks() {
 		oldCid := task.ContainerID()
 		name := l.k.ContainerName(oldCid)
@@ -618,6 +621,7 @@ func (r *restorer) restore(l *Loader) error {
 		if !ok {
 			return fmt.Errorf("unable to remap task with CID %q (name: %q). Available names: %v", task.ContainerID(), name, l.containerIDs)
 		}
+		newCIDs[oldCid] = newCid
 		task.RestoreContainerID(newCid)
 
 		if utsns := task.UTSNamespace(); utsns != nil {
@@ -659,6 +663,7 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	}
 
+	nvproxy.RestoreContainerIDs(l.k.VFS(), newCIDs)
 	l.k.RestoreContainerMapping(l.containerIDs)
 	for cid, spec := range specsByCID {
 		if spec != nil && spec.Process != nil {
