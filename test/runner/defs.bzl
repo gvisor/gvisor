@@ -152,6 +152,18 @@ def _syscall_test(
     if platform == "ptrace":
         runner_args.append("--trace")
 
+    if platform in ("native", "ptrace", "systrap"):
+        # Namespace-dependent tests need Firecracker. Keep these properties
+        # on the TestRunner action so compilation uses OCI containers.
+        # https://www.buildbuddy.io/docs/rbe-microvms/
+        # https://www.buildbuddy.io/docs/rbe-platforms/#action-isolation-and-hermeticity-properties
+        kwargs["exec_properties"] = {
+            "test.dockerUser": "root",
+            # Firecracker otherwise boots with ipv6.disable=1.
+            "test.network-enable-ipv6": "true",
+            "test.workload-isolation-type": "firecracker",
+        } | kwargs.get("exec_properties", {})
+
     runner = Label("//test/runner:runner")
     launch_args = ["--syscall-test", "$(rootpath %s)" % runner, "$(rootpath %s)" % test]
 

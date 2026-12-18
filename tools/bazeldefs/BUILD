@@ -6,6 +6,32 @@ package(
     licenses = ["notice"],
 )
 
+[
+    platform(
+        name = "rbe_linux_" + arch,
+        exec_properties = {
+            # Route actions to Linux executors of the requested architecture.
+            # https://www.buildbuddy.io/docs/rbe-platforms/#action-scheduling-properties
+            "Arch": arch,
+            "OSFamily": "linux",
+            # Pin a multi-architecture Ubuntu image so both worker architectures
+            # have the same userspace.
+            # https://www.buildbuddy.io/docs/rbe-platforms/#using-a-custom-docker-image
+            "container-image": "docker://docker.io/library/ubuntu@sha256:b8b6ee6aa931ecd9d0d952abc34dc0e5f7c6a30c6bb71b079fe399fde0329c02",
+            # Compile in OCI containers. Syscall test actions can request a VM.
+            # https://www.buildbuddy.io/docs/rbe-platforms/#action-isolation-and-hermeticity-properties
+            "workload-isolation-type": "oci",
+        },
+        # Inherit the Linux and CPU constraints and admit Go cgo toolchains.
+        parents = ["@io_bazel_rules_go//go/toolchain:linux_%s_cgo" % arch],
+        visibility = ["//visibility:public"],
+    )
+    for arch in [
+        "amd64",
+        "arm64",
+    ]
+]
+
 bzl_library(
     name = "platforms_bzl",
     srcs = ["platforms.bzl"],

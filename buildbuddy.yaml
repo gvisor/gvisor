@@ -1,0 +1,93 @@
+actions:
+  - name: Check production targets (BuildBuddy)
+    arch: amd64
+    triggers: &triggers
+      pull_request:
+        branches:
+          - master
+      push:
+        branches:
+          - master
+    steps:
+      - run: >-
+          bazel query --ignore_dev_dependency --lockfile_mode=off
+          'deps(//:release)' --output=label_kind >/dev/null
+
+  # The coordinator runs Bazel on AMD64. Each action selects its own Linux
+  # execution and target architecture.
+  # https://github.com/aya-rs/bpf-linker/pull/566
+  - &linux_tests
+    name: Linux tests (AMD64 executors)
+    arch: amd64
+    triggers: *triggers
+    env:
+      EXECUTOR_ARCH: amd64
+    steps: &linux_steps
+      - run: |
+          # Bazel takes a single comma-separated test_tag_filters value.
+          excluded_tags=(
+            -local             # Must use the coordinator's host environment.
+            -no-remote         # Target explicitly disallows remote execution and caching.
+            -no-remote-exec    # Target explicitly disallows remote execution.
+            -requires-kvm      # TODO: Route to executors with hardware virtualization.
+            -requires-gpu      # TODO: Route to GPU executors with declared drivers.
+            -requires-slimvm   # TODO: Declare the slimvm worker requirements.
+            -runsc_kvm         # TODO: Route runsc KVM tests to hardware KVM executors.
+            -runsc_slimvm      # TODO: Declare the slimvm worker requirements.
+            -allsave           # TODO: Qualify the save/restore suite on remote workers.
+            -nogo              # TODO: Move these legacy aspect checks to declared NoGo validation.
+            -perf              # TODO: Run performance tests on isolated benchmark workers.
+          )
+          excluded_targets=(
+            -//test/benchmarks/...             # TODO: Declare the workload images and benchmark workers.
+            -//test/compatibility/...          # TODO: Load the compatibility images from declared archives.
+            -//test/e2e/...                    # TODO: Declare the images and Docker runtime setup.
+            -//test/fuse_host:fusehost_test    # TODO: Route to a worker that supports nested mount namespaces.
+            -//test/gpu/...                    # TODO: Declare GPU images and worker capabilities.
+            -//test/iptables/...               # TODO: Declare the iptables fixture and its network setup.
+            -//test/kubernetes/...             # TODO: Provision a test-owned Kubernetes cluster.
+            -//test/moby/...                   # TODO: Declare the Moby integration inputs and Docker daemon.
+            -//test/packetdrill/...            # TODO: Declare packetdrill and the network namespace setup.
+            -//test/packetimpact/...           # TODO: Declare the packetimpact images and network topology.
+            -//test/root/...                   # TODO: Supply a test-owned Docker daemon and declared images.
+            -//test/rtnetlink/...              # TODO: Declare iproute2 and netcat in the test runfiles.
+            -//test/runtimes/...               # TODO: Load runtime images from declared archives.
+            -//test/tpu/...                    # TODO: Route to executors with TPU devices.
+            -//examples/sandboxexec/go/docprocessor:docprocessor_test  # TODO: Supply a namespace-capable worker.
+            -//pkg/sentry/devices/nvproxy:nvproxy_driver_parity_test   # TODO: Declare the NVIDIA driver archives (gVisor #18332).
+            -//runsc/sandbox:sandbox_test                              # TODO: Declare the sandbox test capabilities.
+            -//runsc/specutils:specutils_test                          # TODO: Support namespace cleanup on remote workers.
+            -//sandboxexec/sandbox:sandbox_test                        # TODO: Supply a namespace-capable worker.
+            -//sandboxexec/sandbox/python:sandbox_py_test              # TODO: Supply a namespace-capable worker.
+          )
+          selection=(
+            "--config=remote_${EXECUTOR_ARCH}"
+            --build_tests_only
+            "--test_tag_filters=$(IFS=,; echo "${excluded_tags[*]}")"
+            //... -- "${excluded_targets[@]}"
+          )
+          if [[ ${CHECK_NONDETERMINISM:-} == true ]]; then
+            # Check the build outputs of the same selection without running tests.
+            printf -v command '%q ' build "${selection[@]}"
+            bb detect nondeterminism --bazel_command="$command"
+          else
+            bazel test --test_output=errors "${selection[@]}"
+          fi
+
+  - <<: *linux_tests
+    name: Linux tests (ARM64 executors)
+    env:
+      EXECUTOR_ARCH: arm64
+
+  - name: Nondeterminism check (BuildBuddy)
+    arch: amd64
+    triggers:
+      schedule:
+        crons:
+          - "0 4 * * *"
+    env:
+      EXECUTOR_ARCH: amd64
+      CHECK_NONDETERMINISM: "true"
+    platform_properties:
+      recycle-runner: false
+    steps: *linux_steps
