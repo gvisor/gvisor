@@ -30,6 +30,8 @@ import (
 // HostFeatureSet. Linux has synthetic Linux-specific features that have no
 // analog in the actual CPUID feature set.
 func TestHostFeatureFlags(t *testing.T) {
+	Initialize()
+
 	// Extract the kernel version.
 	version, err := hostos.KernelVersion()
 	if err != nil {
@@ -39,7 +41,7 @@ func TestHostFeatureFlags(t *testing.T) {
 	// Extract all cpuinfo flags.
 	cpuinfoBytes, _ := os.ReadFile("/proc/cpuinfo")
 	cpuinfo := string(cpuinfoBytes)
-	re := regexp.MustCompile(`(?m)^flags\s+: (.*)$`)
+	re := regexp.MustCompile(`(?m)^(?:flags|Features)\s+: (.*)$`)
 	m := re.FindStringSubmatch(cpuinfo)
 	if len(m) != 2 {
 		t.Fatalf("Unable to extract flags from %q", cpuinfo)
@@ -66,9 +68,4 @@ func TestHostFeatureFlags(t *testing.T) {
 			t.Errorf("Missing flag: %v", feature)
 		}
 	}
-}
-
-func TestMain(m *testing.M) {
-	Initialize()
-	os.Exit(m.Run())
 }
