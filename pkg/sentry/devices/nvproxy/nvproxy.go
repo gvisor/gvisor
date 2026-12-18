@@ -19,8 +19,11 @@
 //
 // Lock ordering:
 //
-// - nvproxy.fdsMu
-// - rootClient.objsMu
+//   - nvproxy.fdsMu
+//   - nvproxy.gpuFilterMu (leaf lock; never held across host I/O)
+//   - rootClient.useMu (multiple clients ordered by ascending handle.Val; never
+//     held across usermem CopyIn/CopyOut)
+//   - rootClient.objsMu (multiple clients ordered by ascending handle.Val)
 //   - nvproxy.clientsMu
 package nvproxy
 
@@ -58,6 +61,13 @@ type Options struct {
 
 	// If UseDevGofer is true, open device files via gofer.
 	UseDevGofer bool
+
+	// AllowedRegularMinors restricts which regular GPU device minors
+	// (/dev/nvidia[0..247]) may be opened and seen through RM and UVM queries.
+	// When empty, all regular minors and queries are unfiltered. Non-empty
+	// values are incompatible with CapFabricIMEXManagement and also skip
+	// registering /dev/nvidia-caps-imex-channels/* devices.
+	AllowedRegularMinors []uint32
 }
 
 // Register registers all devices implemented by this package, and specified by
@@ -80,12 +90,29 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 	if opts.DriverCaps == 0 {
 		log.Warningf("nvproxy: NVIDIA driver capability set is empty; all GPU operations will fail")
 	}
+	var allowedRegularMinors map[uint32]bool
+	if len(opts.AllowedRegularMinors) > 0 {
+		if opts.DriverCaps&nvconf.CapFabricIMEXManagement != 0 {
+			return nil, fmt.Errorf("AllowedRegularMinors is incompatible with driver capability %s", nvconf.CapFabricIMEXManagement)
+		}
+		allowedRegularMinors = make(map[uint32]bool, len(opts.AllowedRegularMinors))
+		for _, minor := range opts.AllowedRegularMinors {
+			if minor > nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX {
+				return nil, fmt.Errorf("invalid regular Nvidia GPU device minor %d (max %d)", minor, nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX)
+			}
+			if allowedRegularMinors[minor] {
+				return nil, fmt.Errorf("duplicate regular Nvidia GPU device minor %d", minor)
+			}
+			allowedRegularMinors[minor] = true
+		}
+	}
 	nvp := &nvproxy{
 		abi:                    abiEntry.cons(),
 		version:                opts.DriverVersion,
 		capsEnabled:            opts.DriverCaps,
 		useDevGofer:            opts.UseDevGofer,
 		procDriverNvidiaParams: opts.HostSettings.ProcDriverNvidiaParams,
+		allowedRegularMinors:   allowedRegularMinors,
 		frontendFDs:            make(map[*frontendFD]struct{}),
 		clients:                make(map[nvgpu.Handle]*rootClient),
 	}
@@ -170,7 +197,7 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		}
 	}
 
-	if imexChannelCount := opts.HostSettings.IMEXChannelCount(); imexChannelCount != 0 {
+	if imexChannelCount := opts.HostSettings.IMEXChannelCount(); allowedRegularMinors == nil && imexChannelCount != 0 {
 		capsIMEXChannelsDevMajor, err := vfsObj.GetDynamicCharDevMajor()
 		if err != nil {
 			return nil, fmt.Errorf("allocating device major number for nvidia-caps-imex-channels: %w", err)
@@ -244,6 +271,13 @@ type nvproxy struct {
 	procDriverNvidiaParams string
 	devInfo                DeviceInfo
 	regularDevs            [nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX + 1]*frontendDevice
+	allowedRegularMinors   map[uint32]bool
+
+	gpuFilterMu sync.Mutex `state:"nosave"`
+	// +checklocks:gpuFilterMu
+	allowedGPUIDs []uint32 `state:"nosave"`
+	// +checklocks:gpuFilterMu
+	allowedGPUUUIDs map[uint32]nvgpu.NvUUID `state:"nosave"`
 
 	fdsMu       fdsMutex `state:"nosave"`
 	frontendFDs map[*frontendFD]struct{}
@@ -292,6 +326,17 @@ type hasFrontendFDAndStatusPtr[T any] interface {
 	marshalPtr[T]
 	nvgpu.HasFrontendFD
 	nvgpu.HasStatus
+}
+
+type hasClientAndStatusPtr[T any] interface {
+	marshalPtr[T]
+	nvgpu.HasClient
+	nvgpu.HasStatus
+}
+
+type hasFrontendFDClientAndStatusPtr[T any] interface {
+	hasFrontendFDAndStatusPtr[T]
+	nvgpu.HasClient
 }
 
 type hasCtrlInfoListPtr[T any] interface {

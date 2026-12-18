@@ -15,10 +15,14 @@
 package nvproxy
 
 import (
+	"cmp"
+	"slices"
+
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // object tracks a driver object.
@@ -115,7 +119,7 @@ func (nvp *nvproxy) objAdd(ctx context.Context, client *rootClient, h nvgpu.Hand
 //
 // Precondition: c.objsMu must be locked.
 func (c *rootClient) objAddDep(h1, h2 nvgpu.Handle) {
-	if h1.Val == 0 || h2.Val == 0 {
+	if h1.Val == 0 || h2.Val == 0 || h1 == c.handle {
 		return
 	}
 	if c == nil {
@@ -161,12 +165,177 @@ func (nvp *nvproxy) objDup(ctx context.Context, clientDst, clientSrc *rootClient
 	nvp.objAdd(ctx, clientDst, dstH, oSrc.class, oDst, parentDstH)
 }
 
-// getClientWithLock returns the rootClient with the given handle.
+// hasClient reports whether clientH is currently tracked as a rootClient owned
+// by this nvproxy instance. It is suitable only as an early fail-fast check
+// before copying in parameters; callers must still hold the client alive across
+// the host ioctl via useClients or getClient*.
+func (nvp *nvproxy) hasClient(clientH nvgpu.Handle) bool {
+	if clientH.Val == nvgpu.NV01_NULL_OBJECT {
+		return false
+	}
+	nvp.clientsMu.RLock()
+	_, ok := nvp.clients[clientH]
+	nvp.clientsMu.RUnlock()
+	return ok
+}
+
+// hasOptionalClient reports whether clientH is NV01_NULL_OBJECT or currently
+// tracked as owned by this nvproxy instance. See hasClient for lifetime rules.
+func (nvp *nvproxy) hasOptionalClient(clientH nvgpu.Handle) bool {
+	return clientH.Val == nvgpu.NV01_NULL_OBJECT || nvp.hasClient(clientH)
+}
+
+// useClients validates that every handle in handles is a live rootClient owned
+// by this nvproxy instance and read-locks each distinct client's useMu (in
+// ascending handle order) so none of them can be freed or have its handle
+// reused before the returned unlock function is called.
 //
 // Postconditions:
-// - rootClient.objsMu is locked, if client is non-nil
-// - the caller must call the returned unlock function when done using client
+//   - rootClient.useMu is read-locked for each distinct client if ok is true.
+//   - The caller must invoke unlock after the host ioctl completes (and must not
+//     re-enter useClients/getClient* or perform usermem copies while held).
+func (nvp *nvproxy) useClients(handles ...nvgpu.Handle) (func(), bool) {
+	_, unlock, ok := nvp.lockClientsForUse(handles...)
+	return unlock, ok
+}
+
+// lockClientsForUse implements useClients and also returns the locked
+// rootClient corresponding to handles[0] when handles is non-empty.
+func (nvp *nvproxy) lockClientsForUse(handles ...nvgpu.Handle) (*rootClient, func(), bool) {
+	if len(handles) == 0 {
+		return nil, func() {}, true
+	}
+	if len(handles) == 1 {
+		h := handles[0]
+		if h.Val == nvgpu.NV01_NULL_OBJECT {
+			return nil, nil, false
+		}
+		nvp.clientsMu.RLock()
+		client := nvp.clients[h]
+		nvp.clientsMu.RUnlock()
+		if client == nil {
+			return nil, nil, false
+		}
+		client.useMu.RLock()
+		if client.released {
+			client.useMu.RUnlock()
+			return nil, nil, false
+		}
+		return client, client.useMu.RUnlock, true
+	}
+
+	// Copy, reject NV01_NULL_OBJECT, sort by ascending handle value, and dedupe.
+	primaryH := handles[0]
+	var stackBuf [4]nvgpu.Handle
+	sorted := stackBuf[:0]
+	if len(handles) > len(stackBuf) {
+		sorted = make([]nvgpu.Handle, 0, len(handles))
+	}
+	for _, h := range handles {
+		if h.Val == nvgpu.NV01_NULL_OBJECT {
+			return nil, nil, false
+		}
+		sorted = append(sorted, h)
+	}
+	slices.SortFunc(sorted, func(a, b nvgpu.Handle) int {
+		return cmp.Compare(a.Val, b.Val)
+	})
+	sorted = slices.Compact(sorted)
+
+	var primary *rootClient
+	clients := make([]*rootClient, len(sorted))
+	nvp.clientsMu.RLock()
+	for i, h := range sorted {
+		c := nvp.clients[h]
+		if c == nil {
+			nvp.clientsMu.RUnlock()
+			return nil, nil, false
+		}
+		clients[i] = c
+		if h == primaryH {
+			primary = c
+		}
+	}
+	nvp.clientsMu.RUnlock()
+
+	for i, c := range clients {
+		c.useMu.RLock()
+		if c.released {
+			for j := i; j >= 0; j-- {
+				clients[j].useMu.RUnlock()
+			}
+			return nil, nil, false
+		}
+	}
+	return primary, func() {
+		for i := len(clients) - 1; i >= 0; i-- {
+			clients[i].useMu.RUnlock()
+		}
+	}, true
+}
+
+// sharePolicyExtraClients returns the secondary client handle referenced by
+// policy when policy targets an RM client (RS_SHARE_TYPE_CLIENT), or nil for
+// policy types where Target is not an RM client handle.
+func sharePolicyExtraClients(policy nvgpu.RS_SHARE_POLICY) []nvgpu.Handle {
+	if policy.Type == nvgpu.RS_SHARE_TYPE_CLIENT {
+		return []nvgpu.Handle{{Val: policy.Target}}
+	}
+	return nil
+}
+
+// getClientWithLock returns the rootClient with the given handle, keeping it
+// alive with useMu read-locked and objsMu write-locked.
+//
+// Postconditions:
+//   - rootClient.useMu is read-locked and rootClient.objsMu is locked, if client
+//     is non-nil.
+//   - The caller must call the returned unlock function when done using client.
 func (nvp *nvproxy) getClientWithLock(ctx context.Context, clientH nvgpu.Handle) (*rootClient, func()) {
+	return nvp.getClientWithExtraUsed(ctx, clientH)
+}
+
+// getClientWithExtraUsed is like getClientWithLock, and additionally keeps
+// every non-null handle in extraOptional alive (with useMu read-locked, in
+// ascending handle order) until the returned unlock function is called.
+func (nvp *nvproxy) getClientWithExtraUsed(ctx context.Context, clientH nvgpu.Handle, extraOptional ...nvgpu.Handle) (*rootClient, func()) {
+	if clientH.Val == nvgpu.NV01_NULL_OBJECT {
+		ctx.Warningf("nvproxy: failed to get client with null handle")
+		return nil, nil
+	}
+	var stackBuf [4]nvgpu.Handle
+	handles := append(stackBuf[:0], clientH)
+	for _, h := range extraOptional {
+		if h.Val != nvgpu.NV01_NULL_OBJECT && h != clientH {
+			handles = append(handles, h)
+		}
+	}
+	client, unlockUse, ok := nvp.lockClientsForUse(handles...)
+	if !ok {
+		ctx.Warningf("nvproxy: failed to get client %v (extras %v)", clientH, extraOptional)
+		return nil, nil
+	}
+	client.objsMu.Lock()
+	if client.released {
+		client.objsMu.Unlock()
+		unlockUse()
+		ctx.Warningf("nvproxy: client %v is already released", client.handle)
+		return nil, nil
+	}
+	return client, func() {
+		client.objsMu.Unlock()
+		unlockUse()
+	}
+}
+
+// getClientForTeardown returns the rootClient with the given handle with both
+// useMu and objsMu exclusively locked, waiting for all in-flight uses of the
+// client to finish before the client is freed.
+func (nvp *nvproxy) getClientForTeardown(ctx context.Context, clientH nvgpu.Handle) (*rootClient, func()) {
+	if clientH.Val == nvgpu.NV01_NULL_OBJECT {
+		ctx.Warningf("nvproxy: failed to get client with null handle")
+		return nil, nil
+	}
 	nvp.clientsMu.RLock()
 	client := nvp.clients[clientH]
 	nvp.clientsMu.RUnlock()
@@ -174,21 +343,31 @@ func (nvp *nvproxy) getClientWithLock(ctx context.Context, clientH nvgpu.Handle)
 		ctx.Warningf("nvproxy: failed to get client with unknown handle %v", clientH)
 		return nil, nil
 	}
+	client.useMu.Lock()
 	client.objsMu.Lock()
 	if client.released {
 		ctx.Warningf("nvproxy: client %v is already released", client.handle)
 		client.objsMu.Unlock()
+		client.useMu.Unlock()
 		return nil, nil
 	}
-	return client, client.objsMu.Unlock
+	return client, func() {
+		client.objsMu.Unlock()
+		client.useMu.Unlock()
+	}
 }
 
 // getClientsWithLock returns the rootClients with the given handles.
 //
 // Postconditions:
-// - rootClient.objsMu is locked for both clients, if clients are non-nil
-// - the caller must call the returned unlock function when done using clients
+//   - rootClient.useMu is read-locked and rootClient.objsMu is locked for both
+//     clients, if clients are non-nil.
+//   - The caller must call the returned unlock function when done using clients.
 func (nvp *nvproxy) getClientsWithLock(ctx context.Context, clientH1, clientH2 nvgpu.Handle) (*rootClient, *rootClient, func()) {
+	if clientH1.Val == nvgpu.NV01_NULL_OBJECT || clientH2.Val == nvgpu.NV01_NULL_OBJECT {
+		ctx.Warningf("nvproxy: failed to get clients with null handle (%v, %v)", clientH1, clientH2)
+		return nil, nil, nil
+	}
 	nvp.clientsMu.RLock()
 	client1 := nvp.clients[clientH1]
 	client2 := nvp.clients[clientH2]
@@ -202,21 +381,33 @@ func (nvp *nvproxy) getClientsWithLock(ctx context.Context, clientH1, clientH2 n
 	// src/nvidia/src/libraries/resserv/src/rs_server.c:_serverLockDualClientWithLockInfo().
 	var unlock func()
 	if client1 == client2 {
+		client1.useMu.RLock()
 		client1.objsMu.Lock()
-		unlock = client1.objsMu.Unlock
+		unlock = func() {
+			client1.objsMu.Unlock()
+			client1.useMu.RUnlock()
+		}
 	} else if client1.handle.Val < client2.handle.Val {
+		client1.useMu.RLock()
+		client2.useMu.RLock()
 		client1.objsMu.Lock()
 		client2.objsMu.Lock()
 		unlock = func() {
 			client2.objsMu.Unlock()
 			client1.objsMu.Unlock()
+			client2.useMu.RUnlock()
+			client1.useMu.RUnlock()
 		}
 	} else {
+		client2.useMu.RLock()
+		client1.useMu.RLock()
 		client2.objsMu.Lock()
 		client1.objsMu.Lock()
 		unlock = func() {
 			client1.objsMu.Unlock()
 			client2.objsMu.Unlock()
+			client1.useMu.RUnlock()
+			client2.useMu.RUnlock()
 		}
 	}
 	if client1.released || client2.released {
@@ -225,6 +416,44 @@ func (nvp *nvproxy) getClientsWithLock(ctx context.Context, clientH1, clientH2 n
 		return nil, nil, nil
 	}
 	return client1, client2, unlock
+}
+
+// closeFrontendClients runs closeHostFD while exclusively holding useMu on all
+// clients (in ascending handle order), then frees any remaining client state
+// and runs deferred object releases after dropping nvproxy locks.
+func closeFrontendClients(nvp *nvproxy, clientSet map[*rootClient]struct{}, closeHostFD func()) {
+	if len(clientSet) == 0 {
+		closeHostFD()
+		return
+	}
+	clients := make([]*rootClient, 0, len(clientSet))
+	for client := range clientSet {
+		clients = append(clients, client)
+	}
+	slices.SortFunc(clients, func(a, b *rootClient) int {
+		return cmp.Compare(a.handle.Val, b.handle.Val)
+	})
+	for _, client := range clients {
+		client.useMu.Lock()
+	}
+	closeHostFD()
+	// src/nvidia/arch/nvalloc/unix/src/osapi.c:rm_cleanup_file_private() =>
+	// RmFreeUnusedClients()
+	ctx := context.Background()
+	var deferReleases []func()
+	for _, client := range clients {
+		client.objsMu.Lock()
+		if !client.released {
+			deferReleases = append(deferReleases, nvp.objFree(ctx, client, client.handle)...)
+		}
+		client.objsMu.Unlock()
+	}
+	for i := len(clients) - 1; i >= 0; i-- {
+		clients[i].useMu.Unlock()
+	}
+	for _, release := range deferReleases {
+		release()
+	}
 }
 
 // objFree marks an object and its transitive dependents as freed. It returns
@@ -363,6 +592,12 @@ func (o *miscObject) Release(ctx context.Context) func() {
 type rootClient struct {
 	object
 
+	// useMu keeps the underlying host RM client alive while in-flight ioctls
+	// hold useMu.RLock(); teardown paths (explicit NV_ESC_RM_FREE of the client
+	// and final close of the allocating frontendFD) hold useMu.Lock() across the
+	// host operation and removal from nvproxy.clients.
+	useMu sync.RWMutex `state:"nosave"`
+
 	objsMu objsMutex `state:"nosave"`
 	// These fields are protected by objsMu.
 	objsFreeList objectFreeList       `state:"nosave"`
@@ -386,7 +621,9 @@ func (c *rootClient) Release(ctx context.Context) func() {
 	c.nvp.clientsMu.Lock()
 	defer c.nvp.clientsMu.Unlock()
 	delete(c.params.fd.clients, c)
-	delete(c.nvp.clients, c.handle)
+	if c.nvp.clients[c.handle] == c {
+		delete(c.nvp.clients, c.handle)
+	}
 	return nil
 }
 
