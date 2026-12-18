@@ -49,6 +49,16 @@ go_library(
     ],
 )
 
+go_test(
+    name = "vfio_test",
+    srcs = ["pci_device_fd_test.go"],
+    embed = [":vfio"],
+    deps = [
+        "//pkg/state",
+        "//pkg/waiter",
+    ],
+)
+
 go_template_instance(
     name = "devaddr_range",
     out = "devaddr_range.go",
