@@ -554,8 +554,11 @@ type Task struct {
 	seccomp atomic.Pointer[taskSeccomp] `state:".(*taskSeccomp)"`
 
 	// If cleartid is non-zero, treat it as a pointer to a ThreadID in the
-	// task's virtual address space; when the task exits, set the pointed-to
-	// ThreadID to 0, and wake any futex waiters.
+	// task's virtual address space; when the task releases its address
+	// space (on exit or execve) while other users share it, set the
+	// pointed-to ThreadID to 0 and wake one futex waiter. On execve,
+	// cleartid is reset to 0 even when no other users share the address
+	// space.
 	//
 	// cleartid is exclusive to the task goroutine.
 	cleartid hostarch.Addr
