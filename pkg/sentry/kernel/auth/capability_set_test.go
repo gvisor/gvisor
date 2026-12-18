@@ -195,7 +195,7 @@ func TestComputeCredsForExec(t *testing.T) {
 		},
 	} {
 		t.Run(tst.name, func(t *testing.T) {
-			newC, _, err := ComputeCredsForExec(tst.creds, tst.filePrivs, "", tst.noNewPrivs, tst.stopPrivGain, tst.allowSUID)
+			newC, _, _, err := ComputeCredsForExec(tst.creds, tst.filePrivs, "", tst.noNewPrivs, tst.stopPrivGain, tst.allowSUID)
 			if err == nil {
 				if tst.wantErr != nil {
 					t.Errorf("ComputeCredsForExec(%v) returned unexpected error %v", tst.filePrivs, tst.wantErr)

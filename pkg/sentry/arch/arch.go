@@ -210,12 +210,14 @@ type contextInterface interface {
 
 	// NewMmapLayout returns a layout for a new MM, where MinAddr for the
 	// returned layout must be no lower than min, and MaxAddr for the returned
-	// layout must be no higher than max. Repeated calls to NewMmapLayout may
-	// return different layouts.
-	NewMmapLayout(min, max hostarch.Addr, limits *limits.LimitSet) (MmapLayout, error)
+	// layout must be no higher than max. If randomize is true, repeated calls
+	// to NewMmapLayout may return different layouts. If randomize is false,
+	// the returned layout depends only on the arguments.
+	NewMmapLayout(min, max hostarch.Addr, limits *limits.LimitSet, randomize bool) (MmapLayout, error)
 
 	// PIELoadAddress returns a preferred load address for a
-	// position-independent executable within l.
+	// position-independent executable within l. If l is not randomized, the
+	// returned address depends only on l.
 	PIELoadAddress(l MmapLayout) hostarch.Addr
 
 	// Hack around our package dependences being too broken to support the
@@ -300,8 +302,14 @@ type MmapLayout struct {
 
 	// MaxStackRand is the maximum randomization to apply to stack
 	// allocations to maintain a proper gap between the stack and
-	// TopDownBase.
+	// TopDownBase. MaxStackRand is 0 if and only if the layout is not
+	// randomized.
 	MaxStackRand uint64
+}
+
+// Randomized returns true if the layout is randomized.
+func (m *MmapLayout) Randomized() bool {
+	return m.MaxStackRand != 0
 }
 
 // Valid returns true if this layout is valid.
