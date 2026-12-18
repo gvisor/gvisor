@@ -16,12 +16,14 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"os"
 	"time"
 
 	"github.com/google/subcommands"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/runsc/flag"
@@ -181,5 +183,62 @@ func (fdr *fdReceiver) Execute(ctx context.Context, f *flag.FlagSet, args ...any
 	}
 
 	log.Print("FD RECEIVER exiting successfully")
+	return subcommands.ExitSuccess
+}
+
+// socketCookie prints the result of getsockopt(SO_COOKIE) on stdin and on FDs
+// received over it.
+type socketCookie struct {
+	recv int
+}
+
+// Name implements subcommands.Command.Name.
+func (*socketCookie) Name() string {
+	return "socket_cookie"
+}
+
+// Synopsis implements subcommands.Command.Synopsis.
+func (*socketCookie) Synopsis() string {
+	return "prints the result of getsockopt(SO_COOKIE) on stdin and on FDs received over it"
+}
+
+// Usage implements subcommands.Command.Usage.
+func (*socketCookie) Usage() string {
+	return "socket_cookie <flags>"
+}
+
+// SetFlags implements subcommands.Command.SetFlags.
+func (sc *socketCookie) SetFlags(f *flag.FlagSet) {
+	f.IntVar(&sc.recv, "recv", 0, "number of FDs to receive over stdin")
+}
+
+// Execute implements subcommands.Command.Execute.
+func (sc *socketCookie) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
+	fds := []int{0}
+	if sc.recv > 0 {
+		oob := make([]byte, unix.CmsgSpace(4*sc.recv))
+		_, oobn, _, _, err := unix.Recvmsg(0, make([]byte, 1), oob, 0)
+		if err != nil {
+			log.Fatalf("Recvmsg failed: %v", err)
+		}
+		msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
+		if err != nil {
+			log.Fatalf("ParseSocketControlMessage failed: %v", err)
+		}
+		for _, msg := range msgs {
+			rights, err := unix.ParseUnixRights(&msg)
+			if err != nil {
+				log.Fatalf("ParseUnixRights failed: %v", err)
+			}
+			fds = append(fds, rights...)
+		}
+	}
+	for _, fd := range fds {
+		if _, err := unix.GetsockoptUint64(fd, unix.SOL_SOCKET, unix.SO_COOKIE); err != nil {
+			fmt.Printf("fd %d: %v\n", fd, err)
+		} else {
+			fmt.Printf("fd %d: ok\n", fd)
+		}
+	}
 	return subcommands.ExitSuccess
 }
