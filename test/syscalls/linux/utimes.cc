@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <fcntl.h>
+#include <linux/capability.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
@@ -30,11 +31,14 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/time/time.h"
+#include "test/util/capability_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -284,6 +288,26 @@ TEST(UtimensatTest, OmitNoop) {
   auto path = NewTempAbsPath();
   const struct timespec times[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
   EXPECT_THAT(utimensat(0, path.c_str(), times, 0), SyscallSucceeds());
+}
+
+TEST(UtimensatTest, NonOwnerWithWritePermission) {
+  constexpr uid_t kNobody = 65534;
+  SKIP_IF(geteuid() == kNobody);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(
+      !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", kNobody)));
+  auto f = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileMode(0666));
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(f.path(), O_RDWR));
+
+  ScopedThread([&] {
+    AutoCapability fowner(CAP_FOWNER, false);
+    ASSERT_THAT(syscall(SYS_setresuid, -1, kNobody, -1), SyscallSucceeds());
+    ASSERT_THAT(futimens(fd.get(), nullptr), SyscallSucceeds());
+    const struct timespec atime[2] = {{0, UTIME_NOW}, {0, UTIME_OMIT}};
+    const struct timespec mtime[2] = {{0, UTIME_OMIT}, {0, UTIME_NOW}};
+    EXPECT_THAT(futimens(fd.get(), atime), SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(futimens(fd.get(), mtime), SyscallFailsWithErrno(EPERM));
+  });
 }
 
 // Verify that we can actually set atime and mtime to 0.

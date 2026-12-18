@@ -1180,20 +1180,42 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	return nil
 }
 
+// SetStatOnMount updates inode through mnt. The same inode may be reachable
+// through both writable and read-only mounts, including via open FDs.
+func SetStatOnMount(ctx context.Context, mnt *vfs.Mount, inode Inode, creds *auth.Credentials, opts *vfs.SetStatOptions) error {
+	// truncate checks the file type before taking a mount write reference.
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
+		switch inode.Mode().FileType() {
+		case linux.ModeDirectory:
+			return linuxerr.EISDIR
+		case linux.ModeRegular:
+		default:
+			return linuxerr.EINVAL
+		}
+	}
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
+	if opts.Stat.Mask == 0 {
+		// Some synthetic inodes reject all explicit attribute changes.
+		// chown(-1, -1) sets no fields, but has effects on stored metadata.
+		if a, ok := inode.(interface{ inodeAttrs() *InodeAttrs }); ok && opts.ClearPrivs {
+			return a.inodeAttrs().SetStat(ctx, mnt.Filesystem(), creds, *opts)
+		}
+		return nil
+	}
+	return inode.SetStat(ctx, mnt.Filesystem(), creds, *opts)
+}
+
 // SetStatAt implements vfs.FilesystemImpl.SetStatAt.
 func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
 	fs.mu.RLock()
 	defer fs.processDeferredDecRefs(ctx)
 	d, err := fs.walkExistingLocked(ctx, rp)
-	if err != nil {
-		fs.mu.RUnlock()
-		return err
+	if err == nil {
+		err = SetStatOnMount(ctx, rp.Mount(), d.inode, rp.Credentials(), &opts)
 	}
-	if opts.Stat.Mask == 0 {
-		fs.mu.RUnlock()
-		return nil
-	}
-	err = d.inode.SetStat(ctx, fs.VFSFilesystem(), rp.Credentials(), opts)
 	fs.mu.RUnlock()
 	if err != nil {
 		return err
