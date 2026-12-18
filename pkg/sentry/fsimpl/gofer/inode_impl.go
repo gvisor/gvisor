@@ -74,6 +74,12 @@ func (i *inode) isWriteHandleOk() bool {
 	}
 }
 
+func (i *inode) hasHandle() bool {
+	i.handleMu.RLock()
+	defer i.handleMu.RUnlock()
+	return i.isReadHandleOk() || i.isWriteHandleOk()
+}
+
 // Precondition: i.handleMu must be locked.
 func (i *inode) readHandle() handle {
 	switch it := i.impl.(type) {

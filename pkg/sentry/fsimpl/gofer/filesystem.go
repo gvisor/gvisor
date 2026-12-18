@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -50,6 +51,8 @@ func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
 	return fs.client.FlushCloses(ctx)
 }
 
+const maxConcurrentSyncs = 64
+
 // Sync implements vfs.FilesystemImpl.Sync.
 func (fs *filesystem) Sync(ctx context.Context) error {
 	// Snapshot current syncable dentries and special file FDs.
@@ -64,39 +67,43 @@ func (fs *filesystem) Sync(ctx context.Context) error {
 	}
 	fs.syncMu.Unlock()
 
-	// Return the first error we encounter, but sync everything we can
-	// regardless.
-	var retErr error
-
-	// Note that lisafs is capable of batching FSync RPCs. However, we can not
-	// batch all the FDIDs to be synced from ds and sffds. Because the error
-	// handling varies based on file type. FSync errors are only considered for
-	// regular file FDIDs that were opened for writing. We could do individual
-	// RPCs for such FDIDs and batch the rest, but it increases code complexity
-	// substantially. We could implement it in the future if need be.
-
-	// Sync syncable dentries.
-	for _, d := range ds {
-		if err := d.syncCachedFile(ctx, true /* forFilesystemSync */, false /* dataOnly */); err != nil {
-			ctx.Infof("gofer.filesystem.Sync: dentry.syncCachedFile failed: %v", err)
-			if retErr == nil {
-				retErr = err
-			}
-		}
+	if len(ds) == 0 && len(sffds) == 0 {
+		return nil
 	}
 
+	// Sync files concurrently, because each sync usually blocks on host storage
+	// and the host can combine concurrent syncs. Only the task goroutine can use
+	// ctx to enter and leave uninterruptible sleep, so the workers use bgCtx.
+	bgCtx := context.Background()
+	var g errgroup.Group
+	g.SetLimit(maxConcurrentSyncs)
+	ctx.UninterruptibleSleepStart()
+	for _, d := range ds {
+		if !d.inode.hasHandle() {
+			continue
+		}
+		g.Go(func() error {
+			err := d.syncCachedFile(bgCtx, true /* forFilesystemSync */, false /* dataOnly */)
+			if err != nil {
+				bgCtx.Infof("gofer.filesystem.Sync: dentry.syncCachedFile failed: %v", err)
+			}
+			return err
+		})
+	}
 	// Sync special files, which may be writable but do not use dentry shared
 	// handles (so they won't be synced by the above).
 	for _, sffd := range sffds {
-		if err := sffd.sync(ctx, true /* forFilesystemSync */, false /* dataOnly */); err != nil {
-			ctx.Infof("gofer.filesystem.Sync: specialFileFD.sync failed: %v", err)
-			if retErr == nil {
-				retErr = err
+		g.Go(func() error {
+			err := sffd.sync(bgCtx, true /* forFilesystemSync */, false /* dataOnly */)
+			if err != nil {
+				bgCtx.Infof("gofer.filesystem.Sync: specialFileFD.sync failed: %v", err)
 			}
-		}
+			return err
+		})
 	}
-
-	return retErr
+	err := g.Wait()
+	ctx.UninterruptibleSleepFinish()
+	return err
 }
 
 // MaxFilenameLen is the maximum length of a filename. This is dictated by 9P's

@@ -17,6 +17,8 @@ package gofer
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -25,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/lisafs"
@@ -38,6 +41,232 @@ import (
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+func TestFilesystemSyncErrorHandling(t *testing.T) {
+	ctx := contexttest.Context(t)
+	var vfsObj vfs.VirtualFilesystem
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS init: %v", err)
+	}
+	defer vfsObj.Release(ctx)
+
+	dir := t.TempDir()
+	okFile, err := os.Create(filepath.Join(dir, "ok"))
+	if err != nil {
+		t.Fatalf("os.Create: %v", err)
+	}
+	defer okFile.Close()
+
+	// Non-regular and non-writable dentry errors are suppressed for filesystem
+	// syncs, while writable regular file errors (dentries and specialFileFDs)
+	// are propagated.
+	t.Run("suppressed non-writable dentry error", func(t *testing.T) {
+		var fs filesystem
+		okInode := directfsInode{
+			inode: inode{
+				fs:      &fs,
+				mode:    atomicbitops.FromUint32(linux.S_IFREG | 0644),
+				readFD:  atomicbitops.FromInt32(-1),
+				writeFD: atomicbitops.FromInt32(int32(okFile.Fd())),
+				mmapFD:  atomicbitops.FromInt32(-1),
+			},
+		}
+		okInode.inode.init(&okInode)
+		okDentry := dentry{inode: &okInode.inode}
+		okDentry.init()
+		fs.syncableDentries.PushBack(&okDentry.syncableListEntry)
+
+		roInode := directfsInode{
+			inode: inode{
+				fs:      &fs,
+				mode:    atomicbitops.FromUint32(linux.S_IFREG | 0444),
+				readFD:  atomicbitops.FromInt32(1 << 30),
+				writeFD: atomicbitops.FromInt32(-1),
+				mmapFD:  atomicbitops.FromInt32(-1),
+			},
+		}
+		roInode.inode.init(&roInode)
+		roDentry := dentry{inode: &roInode.inode}
+		roDentry.init()
+		fs.syncableDentries.PushBack(&roDentry.syncableListEntry)
+
+		if err := fs.Sync(ctx); err != nil {
+			t.Fatalf("filesystem.Sync: got %v, want nil", err)
+		}
+	})
+
+	t.Run("propagates writable dentry error", func(t *testing.T) {
+		fs := filesystem{
+			opts: filesystemOptions{
+				interop: InteropModeExclusive,
+			},
+		}
+		okInode := directfsInode{
+			inode: inode{
+				fs:      &fs,
+				mode:    atomicbitops.FromUint32(linux.S_IFREG | 0644),
+				readFD:  atomicbitops.FromInt32(-1),
+				writeFD: atomicbitops.FromInt32(int32(okFile.Fd())),
+				mmapFD:  atomicbitops.FromInt32(-1),
+			},
+		}
+		okInode.inode.init(&okInode)
+		okDentry := dentry{inode: &okInode.inode}
+		okDentry.init()
+		fs.syncableDentries.PushBack(&okDentry.syncableListEntry)
+
+		badInode := directfsInode{
+			inode: inode{
+				fs:      &fs,
+				mode:    atomicbitops.FromUint32(linux.S_IFREG | 0644),
+				readFD:  atomicbitops.FromInt32(-1),
+				writeFD: atomicbitops.FromInt32(1 << 30),
+				mmapFD:  atomicbitops.FromInt32(-1),
+			},
+		}
+		badInode.inode.init(&badInode)
+		badDentry := dentry{inode: &badInode.inode}
+		badDentry.init()
+		fs.syncableDentries.PushBack(&badDentry.syncableListEntry)
+
+		if err := fs.Sync(ctx); !linuxerr.Equals(linuxerr.EBADF, err) {
+			t.Fatalf("filesystem.Sync: got %v, want EBADF", err)
+		}
+	})
+
+	t.Run("propagates specialFileFD error", func(t *testing.T) {
+		var fs filesystem
+		okInode := directfsInode{
+			inode: inode{
+				fs:      &fs,
+				mode:    atomicbitops.FromUint32(linux.S_IFREG | 0644),
+				readFD:  atomicbitops.FromInt32(-1),
+				writeFD: atomicbitops.FromInt32(int32(okFile.Fd())),
+				mmapFD:  atomicbitops.FromInt32(-1),
+			},
+		}
+		okInode.inode.init(&okInode)
+		okDentry := dentry{inode: &okInode.inode}
+		okDentry.init()
+		fs.syncableDentries.PushBack(&okDentry.syncableListEntry)
+
+		vd := vfsObj.NewAnonVirtualDentry("sffd")
+		defer vd.DecRef(ctx)
+		sffd := &specialFileFD{
+			handle:        handle{fd: 1 << 30},
+			isRegularFile: true,
+		}
+		if err := sffd.vfsfd.Init(sffd, linux.O_WRONLY, auth.CredentialsFromContext(ctx), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{}); err != nil {
+			t.Fatalf("vfsfd.Init: %v", err)
+		}
+		fs.specialFileFDs.PushBack(sffd)
+
+		if err := fs.Sync(ctx); !linuxerr.Equals(linuxerr.EBADF, err) {
+			t.Fatalf("filesystem.Sync: got %v, want EBADF", err)
+		}
+	})
+}
+
+func TestFilesystemSyncMultipleFilesConcurrent(t *testing.T) {
+	ctx := contexttest.Context(t)
+	dir := t.TempDir()
+	fs := filesystem{
+		opts: filesystemOptions{
+			interop: InteropModeExclusive,
+		},
+	}
+
+	const numFiles = maxConcurrentSyncs + 16
+	inodes := make([]directfsInode, numFiles)
+	dentries := make([]dentry, numFiles)
+	for i := range numFiles {
+		f, err := os.Create(filepath.Join(dir, fmt.Sprintf("f-%d", i)))
+		if err != nil {
+			t.Fatalf("os.Create(%d): %v", i, err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString("hello"); err != nil {
+			t.Fatalf("WriteString(%d): %v", i, err)
+		}
+		inodes[i] = directfsInode{
+			inode: inode{
+				fs:      &fs,
+				mode:    atomicbitops.FromUint32(linux.S_IFREG | 0644),
+				readFD:  atomicbitops.FromInt32(-1),
+				writeFD: atomicbitops.FromInt32(int32(f.Fd())),
+				mmapFD:  atomicbitops.FromInt32(-1),
+			},
+		}
+		inodes[i].inode.init(&inodes[i])
+		dentries[i] = dentry{inode: &inodes[i].inode}
+		dentries[i].init()
+		fs.syncableDentries.PushBack(&dentries[i].syncableListEntry)
+	}
+
+	// Add a second dentry sharing an inode (hard link) to verify concurrent
+	// workers syncing the same inode are race-free.
+	hardLink := dentry{inode: &inodes[0].inode}
+	hardLink.init()
+	fs.syncableDentries.PushBack(&hardLink.syncableListEntry)
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fs.Sync(ctx); err != nil {
+				t.Errorf("filesystem.Sync: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Make syncing the tail of the list observable: replace the last unique
+	// inode's write FD with an invalid FD and verify every concurrent caller
+	// reaches it and reports EBADF.
+	inodes[numFiles-1].inode.handleMu.Lock()
+	inodes[numFiles-1].inode.writeFD.Store(1 << 30)
+	inodes[numFiles-1].inode.handleMu.Unlock()
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := fs.Sync(ctx); !linuxerr.Equals(linuxerr.EBADF, err) {
+				t.Errorf("filesystem.Sync with invalid tail FD: got %v, want EBADF", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestFilesystemSyncHandlelessDentries(t *testing.T) {
+	ctx := context.Background()
+	var fs filesystem
+
+	const numDentries = 100
+	inodes := make([]directfsInode, numDentries)
+	dentries := make([]dentry, numDentries)
+	for i := range numDentries {
+		inodes[i] = directfsInode{
+			inode: inode{
+				fs:      &fs,
+				mode:    atomicbitops.FromUint32(linux.S_IFREG | 0644),
+				readFD:  atomicbitops.FromInt32(-1),
+				writeFD: atomicbitops.FromInt32(-1),
+				mmapFD:  atomicbitops.FromInt32(-1),
+			},
+		}
+		inodes[i].inode.init(&inodes[i])
+		dentries[i] = dentry{inode: &inodes[i].inode}
+		dentries[i].init()
+		fs.syncableDentries.PushBack(&dentries[i].syncableListEntry)
+	}
+
+	if err := fs.Sync(ctx); err != nil {
+		t.Fatalf("filesystem.Sync with handleless dentries: %v", err)
+	}
+}
 
 func TestDestroyIdempotent(t *testing.T) {
 	ctx := contexttest.Context(t)
