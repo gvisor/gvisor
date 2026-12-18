@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
+	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -298,23 +299,9 @@ func (*runExitMain) execute(t *Task) taskRunState {
 
 	t.ResetKcov()
 
-	// If the task has a cleartid, and the thread group wasn't killed by a
-	// signal, handle that before releasing the MM.
-	if t.cleartid != 0 {
-		t.tg.signalHandlers.mu.Lock()
-		signaled := t.tg.exiting && t.tg.exitStatus.Signaled()
-		t.tg.signalHandlers.mu.Unlock()
-		if !signaled {
-			zero := ThreadID(0)
-			if _, err := zero.CopyOut(t, t.cleartid); err == nil {
-				t.Futex().Wake(t, t.cleartid, false, ^uint32(0), 1)
-			}
-			// If the CopyOut fails, there's nothing we can do.
-		}
-	}
-
-	// Handle the robust futex list.
+	// Handle the robust futex list and clear_child_tid before releasing the MM.
 	t.exitRobustList()
+	t.clearTID()
 
 	// Update max RSS before releasing the task's MM.
 	t.tg.pidns.owner.mu.Lock()
@@ -391,6 +378,39 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	// Don't tail-call runExitNotify, as exitChildrenLocked may have initiated
 	// a stop to wait for a PID namespace to die.
 	return (*runExitNotify)(nil)
+}
+
+// clearTID clears t's cleartid and, if t's MemoryManager is shared with other
+// users and t's thread group was not killed by a signal, writes 0 to the
+// pointed-to ThreadID in userspace and wakes one futex waiter on it.
+//
+// Preconditions: The caller must be running on the task goroutine.
+//
+// +checklocksexclude:t.mu
+// +checklocksexclude:t.tg.signalHandlers.mu
+func (t *Task) clearTID() {
+	addr := t.cleartid
+	if addr == 0 {
+		return
+	}
+	t.cleartid = 0
+	taskMM := t.MemoryManager()
+	if taskMM == nil || taskMM.Users() <= 1 {
+		return
+	}
+	t.tg.signalHandlers.mu.Lock()
+	signaled := t.tg.exiting && t.tg.exitStatus.Signaled()
+	t.tg.signalHandlers.mu.Unlock()
+	if signaled {
+		return
+	}
+	if _, err := taskMM.ZeroOut(t, addr, int64((*ThreadID)(nil).SizeBytes()), usermem.IOOpts{}); err != nil {
+		// Ignore ZeroOut errors.
+		return
+	}
+	if fu := t.Futex(); fu != nil {
+		_, _ = fu.Wake(t, addr, false, ^uint32(0), 1)
+	}
 }
 
 // exitThreadGroup transitions t to TaskExitInitiated, indicating to t's thread
