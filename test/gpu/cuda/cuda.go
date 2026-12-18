@@ -354,14 +354,28 @@ func (r *requiresFeatures) WillFail(ctx context.Context, env *TestEnvironment) s
 	return ""
 }
 
+// graphicsUnavailableLogs are log messages of tests that require GL or Vulkan
+// (both are covered by FeatureGL) and fail instead of waiving when it is not
+// available.
+var graphicsUnavailableLogs = []string{
+	// GL tests such as `5_Domain_Specific/postProcessGL` incorrectly detect
+	// that GL is supported, then fail to register a GL buffer.
+	`code=999(cudaErrorUnknown) "cudaGraphicsGLRegisterBuffer(`,
+	// Vulkan tests such as `5_Domain_Specific/simpleVulkan` and
+	// `5_Domain_Specific/vulkanImageCUDA` fail when they find no Vulkan
+	// device.
+	"No suitable device found!",
+	"failed to find a suitable GPU!",
+}
+
 // IsExpectedFailure implements `Compatibility.IsExpectedFailure`.
 func (r *requiresFeatures) IsExpectedFailure(ctx context.Context, env *TestEnvironment, logs string, exitCode int) error {
-	if slices.Contains(r.features, FeatureGL) && !env.Features[FeatureGL] && strings.Contains(logs, `code=999(cudaErrorUnknown) "cudaGraphicsGLRegisterBuffer(`) {
-		// Some GL-requiring tests such as `5_Domain_Specific/fluidsGL` will
-		// incorrectly detect that GL is supported, and fail with a
-		// cudaErrorUnknown error from cudaGraphicsGLRegisterBuffer rather
-		// than waiving.
-		return nil
+	if slices.Contains(r.features, FeatureGL) && !env.Features[FeatureGL] {
+		for _, graphicsLog := range graphicsUnavailableLogs {
+			if strings.Contains(logs, graphicsLog) {
+				return nil
+			}
+		}
 	}
 	if exitCode != exitCodeWaived {
 		return fmt.Errorf("exit code %d, expected EXIT_WAIVED (%d)", exitCode, exitCodeWaived)
