@@ -1,5 +1,8 @@
+load("@bazel_lib//lib:copy_to_directory.bzl", "copy_to_directory")
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("@rules_ruby//ruby:defs.bzl", "rb_binary")
 load("//images:defs.bzl", "docker_image")
-load("//tools:defs.bzl", "bzl_library", "pkg_tar")
+load("//tools:defs.bzl", "bzl_library")
 load("//tools/yamltest:defs.bzl", "yaml_test")
 load("//website:defs.bzl", "doc", "docs")
 
@@ -22,108 +25,99 @@ docker_image(
     ],
 )
 
-# files is the full file system of the generated container.
-#
-# It must collect the all tarballs (produced by the rules below), and run it
-# through the Dockerfile to generate the site. Note that this checks all links,
-# and therefore requires all static content to be present as well.
-#
-# Note that this rule violates most aspects of hermetic builds. However, this
-# works much more reliably than depending on the container_image rules from
-# bazel itself, which are convoluted and seem to have a hard time even finding
-# the toolchain.
-genrule(
+# Render, validate, and package the website and its server.
+run_binary(
     name = "files",
     srcs = [
         ":config",
-        ":css",
         ":docs",
         ":static",
         ":syscallmd",
+        ":timezone",
         "//website/blog:posts",
         "//website/cmd/server",
+        "@website_publication_time//:time.txt",
     ],
     outs = ["files.tgz"],
-    cmd = "set -x; " +
-          "T=$$(mktemp -d); " +
-          "mkdir -p $$T/input && " +
-          "mkdir -p $$T/output/_site && " +
-          "tar -xf $(execpath :config)    -C $$T/input && " +
-          "tar -xf $(execpath :css)       -C $$T/input && " +
-          "tar -xf $(execpath :docs)      -C $$T/input && " +
-          "tar -xf $(execpath :syscallmd) -C $$T/input && " +
-          "tar -xf $(execpath //website/blog:posts) -C $$T/input && " +
-          "find $$T/input -type f -exec chmod u+rw {} \\; && " +
-          "docker run -i --user $$(id -u):$$(id -g) " +
-          "-v $$(readlink -m $$T/input):/input " +
-          "-v $$(readlink -m $$T/output/_site):/output " +
-          "gvisor.dev/images/jekyll && " +
-          "tar -xf $(execpath :static) -C $$T/output/_site && " +
-          "docker run -i --user $$(id -u):$$(id -g) " +
-          "-v $$(readlink -m $$T/output/_site):/output " +
-          "gvisor.dev/images/jekyll " +
-          "ruby /checks.rb " +
-          "/output && " +
-          "cp $(execpath //website/cmd/server) $$T/output/server && " +
-          "tar -zcf $@ -C $$T/output . && " +
-          "rm -rf $$T",
-    tags = [
-        "local",
-        "manual",
-        "no-sandbox",
+    args = [
+        "$@",
+        "$(execpath @nodejs//:node_bin)",
+        "$(execpath :timezone)",
+        "$(execpath @website_publication_time//:time.txt)",
+        "$(execpath //website/cmd/server)",
+        "$(execpath :static)",
+        "$(execpath :syscallmd)",
+        "$(execpath :config)",
+        "$(execpath :docs)",
+        "$(execpath //website/blog:posts)",
     ],
+    tags = ["manual"],
+    tool = ":render",
+    tools = ["@nodejs//:node_bin"],
+)
+
+# Jekyll evaluates publication dates in the site's timezone.
+run_binary(
+    name = "timezone",
+    srcs = ["@go_sdk//:lib/time/zoneinfo.zip"],
+    args = [
+        "x",
+        "$(execpath @go_sdk//:lib/time/zoneinfo.zip)",
+        "-d",
+        "$@",
+        "America/Chicago",
+    ],
+    out_dirs = ["zoneinfo"],
+    tool = "@bazel_tools//tools/zip:zipper",
+)
+
+exports_files([
+    "Gemfile",
+    "Gemfile.lock",
+])
+
+rb_binary(
+    name = "render",
+    srcs = [
+        "html_checks.rb",
+        "render.rb",
+    ],
+    env = {"LC_ALL": "C.UTF-8"},
+    main = "render.rb",
+    tags = ["manual"],
+    deps = ["@website_bundle"],
 )
 
 # static are the purely static parts of the site. These are effectively copied
 # in after jekyll generates all the dynamic content.
-pkg_tar(
+copy_to_directory(
     name = "static",
     srcs = [
         "archive.key",
     ] + glob([
         "performance/**",
     ]),
-    strip_prefix = "./",
-)
-
-# main.scss requires front-matter to be processed.
-genrule(
-    name = "css",
-    srcs = glob([
-        "css/**",
-    ]),
-    outs = [
-        "css.tar",
-    ],
-    cmd = "T=$$(mktemp -d); " +
-          "mkdir -p $$T/css && " +
-          "for file in $(SRCS); do " +
-          "echo -en '---\\n---\\n' > $$T/css/$$(basename $$file) && " +
-          "cat $$file >> $$T/css/$$(basename $$file); " +
-          "done && " +
-          "tar -C $$T -czf $@ . && " +
-          "rm -rf $$T",
+    root_paths = ["website"],
 )
 
 # config is "mostly" static content. These are parts of the site that are
 # present when jekyll runs, but are not dynamically generated.
-pkg_tar(
+copy_to_directory(
     name = "config",
     srcs = [
         "_config.yml",
-        ":css",
         "//website/application_compatibility:index.html",
         "//website/blog:index.html",
         "//website/security_track_record:index.html",
     ] + glob([
         "_data/**",
         "assets/**",
+        "css/**",
         "_includes/**",
         "_layouts/**",
-        "_plugins/**",
         "_sass/**",
     ]),
-    strip_prefix = "./",
+    root_paths = ["website"],
 )
 
 # index is the index file.
@@ -198,24 +192,34 @@ docs(
     ],
 )
 
-# Generate JSON for system call tables
-genrule(
+# Generate JSON for system call tables.
+run_binary(
     name = "syscalljson",
     outs = ["syscalls.json"],
-    cmd = "$(execpath //runsc/cmd/sentry:gvisor_sentry) -- help syscalls -format json -filename $@",
-    tools = ["//runsc/cmd/sentry:gvisor_sentry"],
+    args = [
+        "--",
+        "help",
+        "syscalls",
+        "-format",
+        "json",
+        "-filename",
+        "$@",
+    ],
+    tool = "//runsc/cmd/sentry:gvisor_sentry",
 )
 
-# Generate markdown from the json dump.
-genrule(
+# Generate Markdown from the JSON dump.
+run_binary(
     name = "syscallmd",
     srcs = [":syscalljson"],
-    outs = ["syscallsmd"],
-    cmd = "T=$$(mktemp -d) && " +
-          "$(execpath //website/cmd/syscalldocs) -in $< -out $$T && " +
-          "tar -C $$T -czf $@ . && " +
-          "rm -rf $$T",
-    tools = ["//website/cmd/syscalldocs"],
+    args = [
+        "-in",
+        "$(execpath :syscalljson)",
+        "-out",
+        "$@",
+    ],
+    out_dirs = ["syscallsmd"],
+    tool = "//website/cmd/syscalldocs",
 )
 
 bzl_library(
@@ -235,4 +239,10 @@ yaml_test(
     name = "application_compatibility_test",
     srcs = ["_data/application-compatibility.yml"],
     schema = "//website:application-compatibility.schema.json",
+)
+
+bzl_library(
+    name = "repositories_bzl",
+    srcs = ["repositories.bzl"],
+    visibility = ["//visibility:private"],
 )
