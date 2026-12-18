@@ -1158,6 +1158,21 @@ func (fs *filesystem) ReadlinkAt(ctx context.Context, rp *vfs.ResolvingPath) (st
 	})
 }
 
+// sameFile returns true if d and other are the same file: the same dentry, or
+// hard links to the same upper layer file.
+func (d *dentry) sameFile(other *dentry) bool {
+	if d == other {
+		return true
+	}
+	// As on Linux overlayfs without an index, copy-up breaks lower hard
+	// links. Only compare upper files, whose device and inode numbers
+	// identify the same file across names.
+	return d.isCopiedUp() && other.isCopiedUp() && !d.isDir() && !other.isDir() &&
+		d.ino.Load() == other.ino.Load() &&
+		d.devMajor.Load() == other.devMajor.Load() &&
+		d.devMinor.Load() == other.devMinor.Load()
+}
+
 // RenameAt implements vfs.FilesystemImpl.RenameAt.
 func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldParentVD vfs.VirtualDentry, oldName string, opts vfs.RenameOptions) error {
 	// Resolve newParent first to verify that it's on this Mount.
@@ -1206,7 +1221,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 
 	oldParent := oldParentVD.Dentry().Impl().(*dentry)
 	creds := rp.Credentials()
-	if err := oldParent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+	if err := oldParent.checkPermissions(creds, vfs.MayExec); err != nil {
 		return err
 	}
 	if oldParent != newParent {
@@ -1287,6 +1302,15 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if err := rp.CheckLandlockRename(ctx, &oldParent.vfsd, &newParent.vfsd, linux.FileMode(renamed.mode.Load()), replacedType, opts.Flags); err != nil {
 		return err
 	}
+	// Linux's vfs_rename() returns success for the same inode before checking
+	// delete permissions or passing RENAME_WHITEOUT to the filesystem. If the
+	// upper layer does nothing, creating a whiteout over the source would fail.
+	if replaced != nil && renamed.sameFile(replaced) {
+		return nil
+	}
+	if err := oldParent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+		return err
+	}
 	if opts.Flags&linux.RENAME_WHITEOUT != 0 {
 		return linuxerr.EINVAL
 	}
@@ -1328,9 +1352,6 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		}
 	}
 
-	if oldParent == newParent && oldName == newName {
-		return nil
-	}
 	vfsObj := rp.VirtualFilesystem()
 	mntns := vfs.MountNamespaceFromContext(ctx)
 	defer mntns.DecRef(ctx)
