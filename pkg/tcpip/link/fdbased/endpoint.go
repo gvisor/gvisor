@@ -684,6 +684,9 @@ func (e *endpoint) ParseHeader(pkt *stack.PacketBuffer) bool {
 	return ok
 }
 
+// stackIovecs is the number of iovecs that fit in the stack buffer for a single packet.
+const stackIovecs = 8
+
 // writePacket writes outbound packets to the file descriptor. If it is not
 // currently writable, the packet is dropped.
 func (e *endpoint) writePacket(pkt *stack.PacketBuffer) tcpip.Error {
@@ -724,7 +727,7 @@ func (e *endpoint) writePacket(pkt *stack.PacketBuffer) tcpip.Error {
 	}
 
 	// Allocate small iovec arrays on the stack.
-	var iovecsArr [8]unix.Iovec
+	var iovecsArr [stackIovecs]unix.Iovec
 	iovecs := iovecsArr[:0]
 	if numIovecs > len(iovecsArr) {
 		iovecs = make([]unix.Iovec, 0, numIovecs)
@@ -737,6 +740,47 @@ func (e *endpoint) writePacket(pkt *stack.PacketBuffer) tcpip.Error {
 		return tcpip.TranslateErrno(errno)
 	}
 	return nil
+}
+
+// sendMessages returns the number of messages sent, including on partial failure.
+func sendMessages(batchFD int, mmsgHdrs []rawfile.MMsgHdr) (int, tcpip.Error) {
+	packets := 0
+	for len(mmsgHdrs) > 0 {
+		sent, errno := rawfile.NonBlockingSendMMsg(batchFD, mmsgHdrs)
+		if errno != 0 {
+			return packets, tcpip.TranslateErrno(errno)
+		}
+		packets += sent
+		mmsgHdrs = mmsgHdrs[sent:]
+	}
+	return packets, nil
+}
+
+// sendSingle sends one packet without retaining its iovecs in a batch.
+//
+// Preconditions: The optional virtio header and remaining views fit in
+// stackIovecs iovecs.
+//
+// +checkescape
+func sendSingle(fd int, vnetHdr *virtioNetHdr, view *buffer.View, offset int) (int, tcpip.Error) {
+	var iovecs [stackIovecs]unix.Iovec
+	n := 0
+	if vnetHdr != nil {
+		iovecs[n] = rawfile.IovecFromBytes(vnetHdr.marshal())
+		n++
+	}
+	for ; view != nil; view = view.Next() {
+		data := view.AsSlice()[offset:]
+		offset = 0
+		if len(data) != 0 {
+			iovecs[n] = rawfile.IovecFromBytes(data)
+			n++
+		}
+	}
+	var msg [1]rawfile.MMsgHdr
+	msg[0].Msg.Iov = &iovecs[0]
+	msg[0].Msg.SetIovlen(n)
+	return sendMessages(fd, msg[:])
 }
 
 func (e *endpoint) sendBatch(batchFDInfo fdInfo, pkts []*stack.PacketBuffer) (int, tcpip.Error) {
@@ -755,16 +799,19 @@ func (e *endpoint) sendBatch(batchFDInfo fdInfo, pkts []*stack.PacketBuffer) (in
 
 	// Send a batch of packets through batchFD.
 	batchFD := batchFDInfo.fd
-	mmsgHdrsStorage := make([]rawfile.MMsgHdr, 0, len(pkts))
+	mmsgHdrsStorage := make([]rawfile.MMsgHdr, 0, 1)
+	if len(pkts) > 1 {
+		mmsgHdrsStorage = make([]rawfile.MMsgHdr, 0, len(pkts))
+	}
 	packets := 0
 	for packets < len(pkts) {
 		mmsgHdrs := mmsgHdrsStorage
 		batch := pkts[packets:]
 		syscallHeaderBytes := uintptr(0)
 		for _, pkt := range batch {
-			var vnetHdrBuf []byte
+			var vnetHdr *virtioNetHdr
 			if e.gsoKind == stack.HostGSOSupported {
-				vnetHdr := virtioNetHdr{}
+				vnetHdr = &virtioNetHdr{}
 				if pkt.GSOOptions.Type != stack.GSONone {
 					vnetHdr.hdrLen = uint16(pkt.HeaderSize())
 					if pkt.GSOOptions.NeedsCsum {
@@ -784,7 +831,6 @@ func (e *endpoint) sendBatch(batchFDInfo fdInfo, pkts []*stack.PacketBuffer) (in
 						vnetHdr.gsoSize = pkt.GSOOptions.MSS
 					}
 				}
-				vnetHdrBuf = vnetHdr.marshal()
 			}
 
 			views, offset := pkt.AsViewList()
@@ -797,7 +843,7 @@ func (e *endpoint) sendBatch(batchFDInfo fdInfo, pkts []*stack.PacketBuffer) (in
 
 			// We've made it to the usable views.
 			numIovecs := views.Len() - skipped
-			if len(vnetHdrBuf) != 0 {
+			if vnetHdr != nil {
 				numIovecs++
 			}
 			if numIovecs > rawfile.MaxIovs {
@@ -814,10 +860,14 @@ func (e *endpoint) sendBatch(batchFDInfo fdInfo, pkts []*stack.PacketBuffer) (in
 				}
 			}
 
-			// We can't easily allocate iovec arrays on the stack here since
-			// they will escape this loop iteration via mmsgHdrs.
+			// Keep the single packet out of mmsgHdrs so its iovecs stay on the stack.
+			if len(pkts) == 1 && view != nil && numIovecs <= stackIovecs {
+				return sendSingle(batchFD, vnetHdr, view, offset)
+			}
 			iovecs := make([]unix.Iovec, 0, numIovecs)
-			iovecs = rawfile.AppendIovecFromBytes(iovecs, vnetHdrBuf, numIovecs)
+			if vnetHdr != nil {
+				iovecs = append(iovecs, rawfile.IovecFromBytes(vnetHdr.marshal()))
+			}
 			// At most one slice has a non-zero offset.
 			iovecs = rawfile.AppendIovecFromBytes(iovecs, view.AsSlice()[offset:], numIovecs)
 			for view = view.Next(); view != nil; view = view.Next() {
@@ -842,13 +892,10 @@ func (e *endpoint) sendBatch(batchFDInfo fdInfo, pkts []*stack.PacketBuffer) (in
 			}
 			packets++
 		} else {
-			for len(mmsgHdrs) > 0 {
-				sent, errno := rawfile.NonBlockingSendMMsg(batchFD, mmsgHdrs)
-				if errno != 0 {
-					return packets, tcpip.TranslateErrno(errno)
-				}
-				packets += sent
-				mmsgHdrs = mmsgHdrs[sent:]
+			n, err := sendMessages(batchFD, mmsgHdrs)
+			packets += n
+			if err != nil {
+				return packets, err
 			}
 		}
 	}

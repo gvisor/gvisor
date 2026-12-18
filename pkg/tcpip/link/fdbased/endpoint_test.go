@@ -330,6 +330,77 @@ func TestWritePacket(t *testing.T) {
 	}
 }
 
+func newWriteSocketPair(t *testing.T) [2]int {
+	t.Helper()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	t.Cleanup(func() {
+		unix.Close(fds[0])
+		unix.Close(fds[1])
+	})
+	return fds
+}
+
+func TestWritePacketIovecBoundary(t *testing.T) {
+	fds := newWriteSocketPair(t)
+	ep := endpoint{fds: []fdInfo{{fd: fds[0], isSocket: true}}, gsoKind: stack.HostGSOSupported}
+
+	// The virtio header uses one iovec. Exercise both sides of the stack limit.
+	for _, views := range []int{stackIovecs - 1, stackIovecs} {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: 8})
+		defer pkt.DecRef()
+		pkt.NetworkHeader().Push(1)[0] = 1
+		want := append(make([]byte, virtioNetHdrSize), 1)
+		for i := 2; i <= views; i++ {
+			// Merge instead of appending so each byte stays in its own view.
+			b := buffer.MakeWithData([]byte{byte(i)})
+			pkt.Data().MergeBuffer(&b)
+			want = append(want, byte(i))
+		}
+		var pkts stack.PacketBufferList
+		pkts.PushBack(pkt)
+		if n, err := ep.WritePackets(pkts); n != 1 || err != nil {
+			t.Fatalf("%d views: WritePackets = (%d, %v), want (1, nil)", views, n, err)
+		}
+		var got [mtu]byte
+		n, err := unix.Read(fds[1], got[:])
+		if err != nil {
+			t.Fatalf("%d views: Read: %v", views, err)
+		}
+		if !bytes.Equal(got[:n], want) {
+			t.Errorf("%d views: got %x, want %x", views, got[:n], want)
+		}
+	}
+}
+
+func TestWritePacketsPartialSend(t *testing.T) {
+	fds := newWriteSocketPair(t)
+	ep := endpoint{fds: []fdInfo{{fd: fds[0], isSocket: true}}}
+	if err := unix.SetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_SNDBUF, 4096); err != nil {
+		t.Fatalf("SetsockoptInt: %v", err)
+	}
+	// The second message is too large even after Linux doubles SO_SNDBUF.
+	var pkts stack.PacketBufferList
+	for _, data := range [][]byte{{1}, make([]byte, 16384), {3}} {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(data)})
+		defer pkt.DecRef()
+		pkts.PushBack(pkt)
+	}
+	n, err := ep.WritePackets(pkts)
+	if _, ok := err.(*tcpip.ErrMessageTooLong); !ok || n != 1 {
+		t.Fatalf("WritePackets = (%d, %v), want (1, ErrMessageTooLong)", n, err)
+	}
+	var got [2]byte
+	if n, err := unix.Read(fds[1], got[:]); n != 1 || err != nil || got[0] != 1 {
+		t.Fatalf("first read = (%d, %v), data %x, want one byte 01", n, err, got)
+	}
+	if _, err := unix.Read(fds[1], got[:]); err != unix.EAGAIN {
+		t.Fatalf("second read: got %v, want EAGAIN", err)
+	}
+}
+
 func TestHashedWritePacket(t *testing.T) {
 	lengths := []int{0, 100, 1000}
 	eths := []bool{true, false}
