@@ -132,6 +132,10 @@ and deferred calls do not qualify. Atomic writes still require all guards
 exclusively, and non-atomic writes remain forbidden even with all guards held.
 The modifier cannot be combined with a field's `+checklocksignore`.
 
+On an individual line, `+checklocksignore=TEXT: reason` suppresses only
+diagnostics containing `TEXT`. Use it when another check on the same
+line must remain active.
+
 Global lock identities include their declaring package. A private global can
 therefore guard exported fields and functions: callers can acquire and release
 it through functions with `+checklocksacquire` and `+checklocksrelease`, even

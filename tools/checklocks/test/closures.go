@@ -505,9 +505,81 @@ func testAnonymousEscaped(tc *oneGuardStruct) {
 	tc.mu.Unlock()
 }
 
+// +checklocks:tc.mu
+func (tc *oneGuardStruct) requiresLock() {
+	tc.guardedField = 1
+}
+
+func testBoundMethodEscapes(tc *oneGuardStruct) {
+	callback := tc.requiresLock
+	tc.mu.Lock()
+	callNamedClosure(callback) // +checklocksignore=to call requiresLock, but not held: The synchronous caller holds tc.mu.
+	tc.mu.Unlock()
+	callNamedClosure(callback)   // +checklocksfail=must hold tc.mu exclusively
+	callClosure(tc.requiresLock) // +checklocksfail=must hold tc.mu exclusively
+}
+
+func testBoundMethodConvertedAtBinding(tc *oneGuardStruct) {
+	callback := callbackFunc(tc.requiresLock)
+	tc.mu.Lock()
+	callNamedClosure(callback) // +checklocksignore=to call requiresLock, but not held: The synchronous caller holds tc.mu.
+	tc.mu.Unlock()
+	callNamedClosure(callback) // +checklocksfail=must hold tc.mu exclusively
+}
+
+func testBoundMethodThroughInterface(tc *oneGuardStruct) {
+	callback := callbackFunc(tc.requiresLock)
+	tc.mu.Lock()
+	callInterface(callback) // +checklocksignore=to call requiresLock, but not held: The synchronous caller holds tc.mu.
+	tc.mu.Unlock()
+	callInterface(callback) // +checklocksfail=must hold tc.mu exclusively
+	var widened interface{ call() } = callback
+	tc.mu.Lock()
+	callInterface(widened) // +checklocksignore=to call requiresLock, but not held: The synchronous caller holds tc.mu.
+	tc.mu.Unlock()
+	callInterface(widened) // +checklocksfail=must hold tc.mu exclusively
+}
+
+func testBoundMethodAssertedFromInterface(tc *oneGuardStruct) {
+	var value any = tc.requiresLock
+	callback := value.(func())
+	tc.mu.Lock()
+	callClosure(callback) // +checklocksignore=to call requiresLock, but not held: The synchronous caller holds tc.mu.
+	tc.mu.Unlock()
+	callClosure(callback) // +checklocksfail=must hold tc.mu exclusively
+}
+
+func testBoundMethodCommaOkAssertion(tc *oneGuardStruct) {
+	var value any = tc.requiresLock
+	callback, ok := value.(func())
+	if !ok {
+		return
+	}
+	tc.mu.Lock()
+	callClosure(callback) // +checklocksignore=to call requiresLock, but not held: The synchronous caller holds tc.mu.
+	tc.mu.Unlock()
+	callClosure(callback) // +checklocksfail=must hold tc.mu exclusively
+}
+
+type callbackFunc func()
+
+func (fn callbackFunc) call() {
+	fn()
+}
+
+//go:noinline
+func callNamedClosure(fn callbackFunc) {
+	fn()
+}
+
 //go:noinline
 func callClosure(fn func()) {
 	fn()
+}
+
+//go:noinline
+func callInterface(value any) {
+	value.(interface{ call() }).call()
 }
 
 //go:noinline

@@ -773,7 +773,10 @@ func (pc *passContext) fillLockGuardFacts(obj types.Object, cg *ast.CommentGroup
 				}
 				lgf.AtomicDisposition = atomicRequired
 			},
-			checkLocksIgnore: func(string) {
+			checkLocksIgnore: func(suffix string) {
+				if strings.HasPrefix(suffix, "=") {
+					return
+				}
 				switch lgf.AtomicDisposition {
 				case atomicIgnore:
 					pc.maybeFail(obj.Pos(), "annotation is redundant, already atomic ignored")
@@ -1034,7 +1037,10 @@ func (pc *passContext) functionFacts(d *ast.FuncDecl) {
 	var lff lockFunctionFacts
 	for _, l := range d.Doc.List {
 		pc.extractAnnotations(l.Text, map[string]func(string){
-			checkLocksIgnore: func(string) {
+			checkLocksIgnore: func(suffix string) {
+				if strings.HasPrefix(suffix, "=") {
+					return
+				}
 				// Note that this applies to all atomic
 				// analysis as well. There is no provided way
 				// to selectively ignore only lock analysis or
