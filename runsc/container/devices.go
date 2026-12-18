@@ -27,6 +27,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/platform/platformdesc"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
@@ -239,7 +240,20 @@ func allowDevices(conf *config.Config, cg cgroup.Cgroup, spec *specs.Spec) error
 		return err
 	}
 	if err := cg.AllowDevices(rules); err != nil {
-		return handleCgroupInstallErr(conf, "device cgroup", err)
+		return handleDeviceCgroupErr(conf, err)
 	}
 	return nil
+}
+
+// handleDeviceCgroupErr decides whether err, from confining the sandbox
+// cgroup to its devices, fails sandbox creation. With --device-cgroup=optional
+// an unmounted cgroup v1 devices controller is non-fatal: it logs and returns
+// nil, and the sandbox keeps the device access of the cgroup that runsc runs
+// in. Other errors are handled as for any cgroup configuration.
+func handleDeviceCgroupErr(conf *config.Config, err error) error {
+	if errors.Is(err, cgroup.ErrDevicesNotMounted) && conf.DeviceCgroup == config.DeviceCgroupOptional {
+		log.Warningf("Sandbox is not confined to a device cgroup (--device-cgroup=optional): %v", err)
+		return nil
+	}
+	return handleCgroupInstallErr(conf, "device cgroup", err)
 }

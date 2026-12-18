@@ -373,6 +373,10 @@ type Config struct {
 	// Don't configure cgroups.
 	IgnoreCgroups bool `flag:"ignore-cgroups"`
 
+	// DeviceCgroup controls whether the sandbox must be confined to a device
+	// cgroup when runsc configures cgroups.
+	DeviceCgroup DeviceCgroup `flag:"device-cgroup"`
+
 	// InSandboxCgroup indicates the cgroup setup inside the sandbox.
 	InSandboxCgroup InSandboxCgroupType `flag:"in-sandbox-cgroup"`
 
@@ -1403,6 +1407,55 @@ func (d TCPDelayedACK) String() string {
 		return "disabled"
 	default:
 		panic(fmt.Sprintf("Invalid TCP delayed ACK mode %d", d))
+	}
+}
+
+// DeviceCgroup tells whether the sandbox must be confined to a device cgroup
+// when runsc configures cgroups.
+type DeviceCgroup int
+
+const (
+	// DeviceCgroupRequired fails sandbox creation when the sandbox's cgroup
+	// cannot be confined to the devices that the sandbox uses.
+	DeviceCgroupRequired DeviceCgroup = iota
+
+	// DeviceCgroupOptional leaves the sandbox with the device access of the
+	// cgroup that runsc runs in when the cgroup v1 devices controller is not
+	// mounted. The sandbox is still confined wherever that is possible.
+	DeviceCgroupOptional
+)
+
+func deviceCgroupPtr(v DeviceCgroup) *DeviceCgroup {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (d *DeviceCgroup) Set(v string) error {
+	switch v {
+	case "required":
+		*d = DeviceCgroupRequired
+	case "optional":
+		*d = DeviceCgroupOptional
+	default:
+		return fmt.Errorf("invalid device cgroup mode %q", v)
+	}
+	return nil
+}
+
+// Get implements flag.Value.
+func (d *DeviceCgroup) Get() any {
+	return *d
+}
+
+// String implements flag.Value.
+func (d DeviceCgroup) String() string {
+	switch d {
+	case DeviceCgroupRequired:
+		return "required"
+	case DeviceCgroupOptional:
+		return "optional"
+	default:
+		panic(fmt.Sprintf("Invalid device cgroup mode %d", d))
 	}
 }
 

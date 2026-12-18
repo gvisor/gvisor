@@ -91,6 +91,9 @@ func TestFromFlags(t *testing.T) {
 	if err := testFlags.Lookup("gofer-network-namespace").Value.Set("host"); err != nil {
 		t.Errorf("Flag set: %v", err)
 	}
+	if err := testFlags.Lookup("device-cgroup").Value.Set("optional"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
 
 	c, err := NewFromFlags(testFlags)
 	if err != nil {
@@ -110,6 +113,9 @@ func TestFromFlags(t *testing.T) {
 	}
 	if want := GoferNetworkNamespaceHost; c.GoferNetworkNamespace != want {
 		t.Errorf("GoferNetworkNamespace=%v, want: %v", c.GoferNetworkNamespace, want)
+	}
+	if want := DeviceCgroupOptional; c.DeviceCgroup != want {
+		t.Errorf("DeviceCgroup=%v, want: %v", c.DeviceCgroup, want)
 	}
 
 	if err := testFlags.Lookup("network").Value.Set("sandbox"); err != nil {

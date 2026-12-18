@@ -15,6 +15,7 @@
 package container
 
 import (
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -29,6 +30,29 @@ import (
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
+
+func TestHandleDeviceCgroupErr(t *testing.T) {
+	notMounted := fmt.Errorf("%w at %q", cgroup.ErrDevicesNotMounted, "/dev/cgroup/devices")
+	for _, tc := range []struct {
+		name    string
+		mode    config.DeviceCgroup
+		err     error
+		wantErr bool
+	}{
+		{name: "required, controller not mounted", mode: config.DeviceCgroupRequired, err: notMounted, wantErr: true},
+		{name: "optional, controller not mounted", mode: config.DeviceCgroupOptional, err: notMounted},
+		{name: "optional, cgroup missing", mode: config.DeviceCgroupOptional, err: os.ErrNotExist, wantErr: true},
+		{name: "optional, permission denied", mode: config.DeviceCgroupOptional, err: os.ErrPermission, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := &config.Config{DeviceCgroup: tc.mode}
+			err := handleDeviceCgroupErr(conf, tc.err)
+			if got := err != nil; got != tc.wantErr {
+				t.Errorf("handleDeviceCgroupErr(%v) = %v, want error: %t", tc.err, err, tc.wantErr)
+			}
+		})
+	}
+}
 
 func TestParseDeviceMajors(t *testing.T) {
 	const procDevices = `Character devices:

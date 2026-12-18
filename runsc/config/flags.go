@@ -165,6 +165,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.String("override-procs", "", "comma-separated list of proc files to override with stubs (e.g. kallsyms)")
 
 	flagSet.Bool("ignore-cgroups", false, "don't configure cgroups.")
+	flagSet.Var(deviceCgroupPtr(DeviceCgroupRequired), "device-cgroup", "controls whether the sandbox must be confined to a device cgroup when runsc configures cgroups: 'required' fails sandbox creation when the sandbox cannot be confined (default and more secure); 'optional' leaves the sandbox unconfined when the cgroup v1 devices controller is not mounted. Values: required|optional, default: required")
 	flagSet.Var(UTSNamespacePolicyEnforce.Ptr(), "uts-namespace-policy", "how to handle a non-empty UTS namespace path in root container specs: enforce (default, reject joining an existing UTS namespace) or ignore (bypass check and use the sandbox's virtualized UTS namespace).")
 	flagSet.Var(inSandboxCgroupTypePtr(InSandboxCgroupV1), flagInSandboxCgroup, "cgroup setup to use inside the sandbox: v1 (default), v2.")
 	flagSet.Int("fdlimit", -1, "Specifies a limit on the number of host file descriptors that can be open. Applies separately to the sentry and gofer. Note: each file in the sandbox holds more than one host FD open.")
