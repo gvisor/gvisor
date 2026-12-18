@@ -77,11 +77,7 @@ func (b *Buffer) Release() {
 
 // TrimFront removes the first count bytes from the buffer.
 func (b *Buffer) TrimFront(count int64) {
-	if count >= b.size {
-		b.advanceRead(b.size)
-	} else {
-		b.advanceRead(count)
-	}
+	b.advanceRead(b.data.Front(), min(count, b.size))
 }
 
 // ReadAt implements io.ReaderAt.ReadAt.
@@ -108,11 +104,39 @@ func (b *Buffer) ReadAt(p []byte, offset int64) (int, error) {
 	return int(done), nil
 }
 
-// advanceRead advances the Buffer's read index.
+// Remove removes up to count bytes starting at offset, keeping the prefix.
 //
-// Precondition: there must be sufficient bytes in the buffer.
-func (b *Buffer) advanceRead(count int64) {
-	for v := b.data.Front(); v != nil && count > 0; {
+// Precondition: offset must be >= 0.
+func (b *Buffer) Remove(offset, count int64) {
+	if offset < 0 {
+		panic("negative offset")
+	}
+	if count <= 0 || offset >= b.size {
+		return
+	}
+	count = min(count, b.size-offset)
+
+	// Leave whole prefix views in place. Split a view only if the offset
+	// falls inside it.
+	v := b.data.Front()
+	for offset >= int64(v.Size()) {
+		offset -= int64(v.Size())
+		v = v.Next()
+	}
+	if offset != 0 {
+		prefix := v.Clone()
+		prefix.CapLength(int(offset))
+		b.data.InsertBefore(v, prefix)
+		v.TrimFront(int(offset))
+	}
+	b.advanceRead(v, count)
+}
+
+// advanceRead consumes count bytes starting at v.
+//
+// Precondition: at least count bytes must be available starting at v.
+func (b *Buffer) advanceRead(v *View, count int64) {
+	for v != nil && count > 0 {
 		sz := int64(v.Size())
 		if sz > count {
 			// There is still data for reading.

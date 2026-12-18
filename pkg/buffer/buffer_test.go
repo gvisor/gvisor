@@ -147,7 +147,7 @@ func TestBuffer(t *testing.T) {
 						t.Errorf("advanceRead(Size()+1) did not panic")
 					}
 				}()
-				b.advanceRead(b.Size() + 1)
+				b.advanceRead(b.data.Front(), b.Size()+1)
 			},
 		},
 
@@ -524,6 +524,51 @@ func TestBuffer(t *testing.T) {
 					t.Errorf("expected %v, got %v", out, b.Bytes())
 				}
 			})
+		}
+	}
+}
+
+func TestBufferRemove(t *testing.T) {
+	for _, tc := range []struct {
+		offset, count int64
+		want          string
+	}{
+		{0, 2, "cdefghij"},
+		{1, 1, "acdefghij"},
+		{2, 3, "abfghij"},
+		{3, 1, "abcefghij"},
+		{3, 5, "abcij"},
+		{4, 0, "abcdefghij"},
+		{4, 1<<63 - 1, "abcd"},
+		{10, 1, "abcdefghij"},
+	} {
+		t.Run(fmt.Sprintf("offset=%d/count=%d", tc.offset, tc.count), func(t *testing.T) {
+			var b Buffer
+			for _, s := range []string{"ab", "cde", "fg", "hij"} {
+				part := MakeWithData([]byte(s))
+				b.Merge(&part)
+			}
+			clone := b.Clone()
+			defer clone.Release()
+			b.Remove(tc.offset, tc.count)
+			if got := string(b.Flatten()); got != tc.want || b.Size() != int64(len(tc.want)) {
+				t.Errorf("Remove = %q (size %d), want %q (size %d)", got, b.Size(), tc.want, len(tc.want))
+			}
+			b.Release()
+			if got := string(clone.Flatten()); got != "abcdefghij" {
+				t.Errorf("clone = %q, want abcdefghij", got)
+			}
+		})
+	}
+}
+
+func TestBufferRemoveRepeated(t *testing.T) {
+	b := MakeWithData([]byte("headabcd"))
+	defer b.Release()
+	for _, want := range []string{"headbcd", "headcd", "headd", "head"} {
+		b.Remove(4, 1)
+		if got := string(b.Flatten()); got != want {
+			t.Fatalf("after Remove(4, 1) got %q, want %q", got, want)
 		}
 	}
 }
