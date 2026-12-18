@@ -937,11 +937,12 @@ type dentry struct {
 	//		dentry.(memmap.Mappable).Translate.
 	//
 	//	- lowerMappings tracks memory mappings of the file. lowerMappings is
-	//		used to invalidate mappings of the lower layer when the file is copied
-	//		up to ensure that they remain coherent with subsequent writes to the
-	//		file. (Note that, as of this writing, Linux overlayfs does not do this;
-	//		this feature is a gVisor extension.) lowerMappings is protected by
-	//		mapsMu.
+	//		populated while lowerMappingsActive is true (while wrappedMappable
+	//		points to a lower-layer Mappable) and is used to invalidate and
+	//		migrate lower-layer mappings when wrappedMappable switches to the
+	//		upper layer. (Note that, as of this writing, Linux overlayfs does
+	//		not do this; this feature is a gVisor extension.) Both fields are
+	//		protected by mapsMu.
 	//
 	//	- If this dentry is copied-up, then wrappedMappable is the Mappable
 	//		obtained from a call to the current top layer's
@@ -949,17 +950,32 @@ type dentry struct {
 	//		(from a call to regularFileFD.ensureMappable()), it cannot become nil.
 	//		wrappedMappable is protected by mapsMu and dataMu.
 	//
-	//	- isMappable is non-zero iff wrappedMappable is non-nil. isMappable is
-	//		accessed using atomic memory operations.
+	//	- wrappedMappingIdentity holds the lower layer's MappingIdentity when
+	//		a lower-layer file returns a per-FD Mappable (such as gofer
+	//		specialFileFD with disable_file_handle_sharing), keeping that
+	//		Mappable alive across independent FDs and save/restore until copy-up
+	//		or dentry destruction.
+	//
+	//	- isMappable is a bitmask combining a dentryMappable* validation level
+	//		with dentryMappableSentryOwnedBit (see regular_file.go). It is
+	//		dentryMappableNone iff wrappedMappable is nil. Transitions from
+	//		dentryMappableNone are protected by mapsMu and dataMu; copy-up also
+	//		stores or resets it under copyMu.Lock; monotonic upgrades under
+	//		copyMu.RLock use atomic compare-and-swap.
 	//
 	//	- wrappedMappable is protected by mapsMu and dataMu. In addition,
 	//	  it has to be immutable if copyMu is taken for write.
 	//        copyUpMaybeSyntheticMountpointLocked relies on this behavior.
-	mapsMu          mapsMutex `state:"nosave"`
-	lowerMappings   memmap.MappingSet
-	dataMu          dataRWMutex `state:"nosave"`
-	wrappedMappable memmap.Mappable
-	isMappable      atomicbitops.Uint32
+	mapsMu              mapsMutex `state:"nosave"`
+	lowerMappings       memmap.MappingSet
+	lowerMappingsActive bool        // +checklocks:mapsMu
+	dataMu              dataRWMutex `state:"nosave"`
+	wrappedMappable     memmap.Mappable
+	// +checklocks:mapsMu
+	// +checklocks:dataMu
+	// +checklocksreadany
+	wrappedMappingIdentity *vfs.FileDescription
+	isMappable             atomicbitops.Uint32 `state:"nosave"`
 
 	locks vfs.FileLocks
 
@@ -1108,6 +1124,11 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 		panic("overlay.dentry.destroyLocked() called with references on the dentry")
 	}
 
+	// d.refs == 0 under renameMu.Lock guarantees exclusive ownership of d.
+	if d.wrappedMappingIdentity != nil { // +checklocksignore
+		d.wrappedMappingIdentity.DecRef(ctx) // +checklocksignore
+		d.wrappedMappingIdentity = nil       // +checklocksignore
+	}
 	if d.upperVD.Ok() {
 		d.upperVD.DecRef(ctx)
 	}
