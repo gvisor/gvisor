@@ -28,6 +28,9 @@ go_library(
         "muldiv_amd64.s",
         "muldiv_arm64.s",
         "parameters.go",
+        "prime_amd64_xplat.go",
+        "prime_arm64_xplat.go",
+        "prime_xplat.go",
         "sampler.go",
         "sampler_amd64.go",
         "sampler_arm64.go",
@@ -56,6 +59,8 @@ go_test(
     srcs = [
         "calibrated_clock_test.go",
         "parameters_test.go",
+        "prime_baseline_test.go",
+        "prime_xplat_test.go",
         "sampler_test.go",
         "tsc_offset_test.go",
         "vdso_test.go",

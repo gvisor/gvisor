@@ -34,6 +34,8 @@ const (
 // overhead is too high.
 var errOverheadTooHigh = errors.New("time syscall overhead exceeds maximum")
 
+var errClockRead = errors.New("reference clock read failed")
+
 // TSCValue is a value from the TSC.
 type TSCValue int64
 
@@ -80,6 +82,7 @@ type sample struct {
 	before TSCValue
 	after  TSCValue
 	ref    ReferenceNS
+	mono   ReferenceNS
 }
 
 // Overhead returns the sample overhead in TSC cycles.
@@ -91,6 +94,9 @@ func (s *sample) Overhead() TSCValue {
 // TSC.
 type referenceClocks interface {
 	cycleClock
+
+	// clockGettime reads only the requested reference clock, without a TSC sample.
+	clockGettime(c ClockID) (ReferenceNS, error)
 
 	// Sample returns a single sample from the reference clock ID.
 	Sample(c ClockID) (sample, error)
@@ -196,12 +202,7 @@ func (s *sampler) Sample() error {
 // Syscall returns the current raw reference time without storing TSC
 // samples.
 func (s *sampler) Syscall() (ReferenceNS, error) {
-	sample, err := s.clocks.Sample(s.clockID)
-	if err != nil {
-		return 0, err
-	}
-
-	return sample.ref, nil
+	return s.clocks.clockGettime(s.clockID)
 }
 
 // Cycles returns a raw TSC value.
@@ -224,7 +225,7 @@ type syscallTSCReferenceClocks struct {
 	tscCycleClock
 }
 
-// Sample implements sampler.Sample.
+// Sample implements referenceClocks.Sample.
 //
 // +checkescape
 func (sc syscallTSCReferenceClocks) Sample(c ClockID) (sample, error) {
@@ -235,7 +236,16 @@ func (sc syscallTSCReferenceClocks) Sample(c ClockID) (sample, error) {
 	// Don't call clockGettime to avoid a call which may call morestack.
 	var ts unix.Timespec
 
-	vdsoClockGettime(c, &ts)
+	if vdsoClockGettime(c, &ts) != 0 {
+		return sample{}, errClockRead
+	}
+	if c == Realtime || c == MonotonicRaw {
+		var mono unix.Timespec
+		if vdsoClockGettime(Monotonic, &mono) != 0 {
+			return sample{}, errClockRead
+		}
+		s.mono = ReferenceNS(mono.Nano())
+	}
 
 	s.after = sc.Cycles()
 	s.ref = ReferenceNS(ts.Nano())
@@ -243,13 +253,13 @@ func (sc syscallTSCReferenceClocks) Sample(c ClockID) (sample, error) {
 	return s, nil
 }
 
-// clockGettime calls SYS_CLOCK_GETTIME, returning time in nanoseconds.
+// clockGettime implements referenceClocks.clockGettime.
 //
 // +checkescape
-func clockGettime(c ClockID) (ReferenceNS, error) {
+func (syscallTSCReferenceClocks) clockGettime(c ClockID) (ReferenceNS, error) {
 	var ts unix.Timespec
-
-	vdsoClockGettime(c, &ts)
-
+	if vdsoClockGettime(c, &ts) != 0 {
+		return 0, errClockRead
+	}
 	return ReferenceNS(ts.Nano()), nil
 }
