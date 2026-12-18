@@ -78,6 +78,10 @@ type FDTable struct {
 
 	k *Kernel
 
+	// initRefs tracks live globalInit and non-init task references to this
+	// FDTable.
+	initRefs initShareRefs
+
 	// mu serializes descriptorTable writers and protects fdBitmap.
 	mu fdTableMutex `state:"nosave"`
 

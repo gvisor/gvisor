@@ -103,24 +103,13 @@ func postResumeTPU(k *kernel.Kernel) error {
 	return nil
 }
 
-// Callers must not hold any thread-group leader's Task.mu in k.
-// checklocks cannot name the leader mutexes selected by ForEachThreadGroup.
+// Callers must not hold any task's Task.mu in k.
+// checklocks cannot name the task mutexes selected by ForEachThreadGroup.
 func findTPUTasks(k *kernel.Kernel) []*tpuTaskInfo {
 	var infos []*tpuTaskInfo
 	sctx := k.SupervisorContext()
 	k.TaskSet().ForEachThreadGroup(func(tg *kernel.ThreadGroup, tgLeader *kernel.Task) {
-		hasTPU := false
-		tgLeader.WithMuLocked(func(t *kernel.Task) {
-			t.FDTable().ForEach(sctx, func(_ int32, file *vfs.FileDescription, _ kernel.FDFlags) bool {
-				if isTPUDevice(file) {
-					hasTPU = true
-					return false
-				}
-				return true
-			})
-		})
-
-		if !hasTPU {
+		if !threadGroupHasFDLocked(sctx, tg, tgLeader, isTPUDevice) {
 			return
 		}
 

@@ -340,8 +340,22 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	// Releasing the MM unblocks a blocked CLONE_VFORK parent.
 	t.unstopVforkParent()
 
-	t.FSContext().DecRef(t)
-	t.fdTable.DecRef(t)
+	t.mu.Lock()
+	fsc := t.FSContext()
+	if fsc != nil {
+		// Keep t.fsContext non-nil after exit (see FSContext.DecRef); clearing
+		// t.fdTable below in the same t.mu critical section marks both
+		// resources as released for init-ptrace checks.
+		fsc.initRefs.add(t.tg == t.k.globalInit, -1)
+	}
+	fdt := t.replaceFDTableLocked(nil)
+	t.mu.Unlock()
+	if fsc != nil {
+		fsc.DecRef(t)
+	}
+	if fdt != nil {
+		fdt.DecRef(t)
+	}
 
 	// Detach task from all cgroups. This must happen before potentially the
 	// last ref to the cgroupfs mount is dropped below.
@@ -840,6 +854,9 @@ func (t *Task) exitNotifyLocked(fromPtraceDetach bool) {
 			}
 		} else if tc == 0 {
 			t.tg.pidWithinNS.Store(0)
+			if t.tg == t.k.globalInit {
+				t.k.globalInitMM.Store(nil)
+			}
 			t.tg.processGroup.decRefWithParent(t.tg.parentPG())
 			t.notifyPIDFDsOnDeathLocked()
 		}

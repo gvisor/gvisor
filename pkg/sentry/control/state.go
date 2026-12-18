@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fdcollector"
@@ -416,4 +417,41 @@ func findContainerInitProcess(k *kernel.Kernel, containerID string) (*kernel.Tas
 		}
 	}
 	return nil, fmt.Errorf("failed to find process associated with container %s", containerID)
+}
+
+// threadGroupHasFDLocked reports whether tg's representative FDTable contains
+// any file matching match. It checks tgLeader first and falls back to the first
+// live sibling with a non-nil FDTable when tgLeader has already exited (e.g.
+// via pthread_exit).
+//
+// Preconditions: the TaskSet mutex must be locked (for reading or writing), and
+// callers must not hold any task's mu in tg.
+func threadGroupHasFDLocked(ctx context.Context, tg *kernel.ThreadGroup, tgLeader *kernel.Task, match func(*vfs.FileDescription) bool) bool {
+	found := false
+	checkTask := func(task *kernel.Task) bool {
+		checked := false
+		task.WithMuLocked(func(t *kernel.Task) {
+			if fdt := t.FDTable(); fdt != nil {
+				checked = true
+				fdt.ForEach(ctx, func(_ int32, file *vfs.FileDescription, _ kernel.FDFlags) bool {
+					if match(file) {
+						found = true
+						return false
+					}
+					return true
+				})
+			}
+		})
+		return checked
+	}
+	if checkTask(tgLeader) {
+		return found
+	}
+	tg.ForEachTaskLocked(func(t *kernel.Task) bool {
+		if t == tgLeader {
+			return true
+		}
+		return !checkTask(t)
+	})
+	return found
 }
