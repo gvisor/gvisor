@@ -1105,6 +1105,61 @@ TEST(NetlinkRouteTest, GetAddrDump) {
       false));
 }
 
+TEST(NetlinkRouteTest, OverlappingAddressDumps) {
+  // A checkpoint may interrupt an active dump.
+  const DisableSave ds;
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  ASSERT_THAT(fcntl(fd.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
+  struct {
+    struct nlmsghdr hdr;
+    struct ifaddrmsg ifa;
+  } req = {};
+  InitNetlinkHdr(&req.hdr, sizeof(req), RTM_GETADDR, kSeq,
+                 NLM_F_REQUEST | NLM_F_DUMP);
+  req.ifa.ifa_family = AF_INET;
+  ASSERT_NO_ERRNO(NetlinkRequest(fd, &req, sizeof(req)));
+  ++req.hdr.nlmsg_seq;
+  ASSERT_NO_ERRNO(NetlinkRequest(fd, &req, sizeof(req)));
+
+  bool saw_address = false;
+  bool saw_busy = false;
+  ASSERT_NO_ERRNO(NetlinkResponse(
+      fd,
+      [&](const struct nlmsghdr* hdr) {
+        if (hdr->nlmsg_type == RTM_NEWADDR) {
+          EXPECT_EQ(hdr->nlmsg_seq, kSeq);
+          saw_address = true;
+          return;
+        }
+        ASSERT_EQ(hdr->nlmsg_type, NLMSG_ERROR);
+        ASSERT_GE(hdr->nlmsg_len, NLMSG_LENGTH(sizeof(struct nlmsgerr)));
+        EXPECT_EQ(hdr->nlmsg_seq, kSeq + 1);
+        const auto* err = static_cast<const struct nlmsgerr*>(NLMSG_DATA(hdr));
+        EXPECT_EQ(err->error, -EBUSY);
+        EXPECT_EQ(err->msg.nlmsg_seq, kSeq + 1);
+        saw_busy = true;
+      },
+      true));
+  ASSERT_TRUE(saw_address);
+  ASSERT_TRUE(saw_busy);
+
+  bool saw_done = false;
+  ASSERT_NO_ERRNO(NetlinkResponse(
+      fd,
+      [&](const struct nlmsghdr* hdr) {
+        EXPECT_EQ(hdr->nlmsg_seq, kSeq);
+        EXPECT_THAT(hdr->nlmsg_type, AnyOf(Eq(RTM_NEWADDR), Eq(NLMSG_DONE)));
+        if (hdr->nlmsg_type == NLMSG_DONE) {
+          ASSERT_EQ(hdr->nlmsg_len, NLMSG_LENGTH(sizeof(int)));
+          EXPECT_EQ(*static_cast<const int*>(NLMSG_DATA(hdr)), 0);
+          saw_done = true;
+        }
+      },
+      false));
+  EXPECT_TRUE(saw_done);
+}
+
 TEST(NetlinkRouteTest, GetAddrRoot) {
   FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
