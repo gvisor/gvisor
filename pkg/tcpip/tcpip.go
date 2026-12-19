@@ -1208,6 +1208,30 @@ func (*TCPSynRetriesOption) isGettableTransportProtocolOption() {}
 
 func (*TCPSynRetriesOption) isSettableTransportProtocolOption() {}
 
+// TCPInitialCwndOption is the stack-wide initial congestion window (IW), in
+// segments. It must be at least 1. It applies to connections established after
+// it is set. Linux offers this as the initcwnd route attribute.
+type TCPInitialCwndOption uint16
+
+func (*TCPInitialCwndOption) isGettableTransportProtocolOption() {}
+
+func (*TCPInitialCwndOption) isSettableTransportProtocolOption() {}
+
+// TCPRestartCwndOption is the stack-wide restart window (RW), in segments: the
+// most that the congestion window keeps after a connection has sent nothing for
+// longer than its retransmission timeout. It applies to connections established
+// after it is set.
+//
+// Zero, the default, and other values below the initial window use the initial
+// window, as RFC 5681 section 4.1 recommends. A larger value allows a burst of
+// that many segments, even if the path never carried them: the window also
+// grows while the application sends less than it allows.
+type TCPRestartCwndOption uint32
+
+func (*TCPRestartCwndOption) isGettableTransportProtocolOption() {}
+
+func (*TCPRestartCwndOption) isSettableTransportProtocolOption() {}
+
 // MulticastInterfaceOption is used by SetSockOpt/GetSockOpt to specify a
 // default interface for multicast.
 type MulticastInterfaceOption struct {
