@@ -221,13 +221,13 @@ The project maintains the following channels:
     and feature requests.
 *   [GitHub security advisories](https://github.com/gvisor/gvisor/security/advisories):
     **private** vulnerability reporting via GitHub. Reports are visible only to
-    the reporter and the Security Response Team until disclosed, subject to the
-    [security policy](SECURITY.md). They are private so that vulnerabilities can
-    be fixed before they are disclosed publicly.
-*   [Security distributor list](SECURITY_DISTRIBUTORS.md): **private** list for
-    early notification of security issues under embargo. It is private because
-    its messages contain vulnerabilities that are not yet disclosed. Membership
-    is open to organizations that meet the published criteria.
+    the reporter, the Security Response Team, and the contributors that the
+    [security policy](SECURITY.md) permits, until disclosed. They are private so
+    that vulnerabilities can be fixed before they are disclosed publicly.
+*   [Security distributor list](g3doc/security_distributors.md): **private**
+    list for early notification of security issues under embargo. It is private
+    because its messages contain vulnerabilities that are not yet disclosed.
+    Organizations that meet the published criteria can apply.
 *   [gvisor-syzkaller](mailto:gvisor-syzkaller@googlegroups.com): **private**
     syzkaller bug tracking list. It is private because automated fuzzing reports
     may contain undisclosed vulnerabilities. Access is not limited to

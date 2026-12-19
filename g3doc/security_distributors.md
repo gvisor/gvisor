@@ -2,7 +2,7 @@
 
 The private security distributor list gives distributors and operators of gVisor
 early notification of issues under embargo, as the
-[embargo policy](SECURITY.md#embargo-policy) specifies, so that they can prepare
+[embargo policy][embargo-policy] specifies, so that they can prepare
 fixes for their users. The Security Response Team owns and moderates the list.
 The list is for notifications only. Do not use it to report vulnerabilities.
 
@@ -16,7 +16,7 @@ attached to the notification. During the embargo, the Security Response Team
 does not supply binaries. Each member applies the patch to the versions that it
 uses, and builds its own binaries. After the disclosure time, the project
 publishes releases that contain the fix, as the
-[backport policy](g3doc/release.md#backport-policy) specifies.
+[backport policy](release.md#backport-policy) specifies.
 
 ## Membership criteria
 
@@ -54,7 +54,8 @@ organization, the category, the evidence for each criterion, and the name of the
 person who vouches for the organization. Do not put the contact address in the
 issue. The Security Response Team asks for it after approval.
 
-The Security Response Team decides on applications by lazy consensus. An
+The Security Response Team decides on applications by
+[lazy consensus](https://community.apache.org/committers/lazyConsensus.html). An
 applicant can appeal a refusal to the maintainers.
 
 The Security Response Team examines the membership each year, and removes
@@ -74,17 +75,43 @@ Organization | Category
 -   Use the information only to protect your own users.
 -   Before the disclosure time, you can tell your users only that there is an
     issue, and the disclosure date.
--   Do not share fixes or binaries outside your organization. Members can share
-    them with other members if the Security Response Team approves.
+-   Until the disclosure time, do not share fixes or binaries outside your
+    organization. Members can share them with other members if the Security
+    Response Team approves.
 -   Do not publish patched source code, packages or images before the disclosure
     time.
 -   If embargoed information goes to a person who must not have it, immediately
     tell the Security Response Team what information it was and who got it.
 
-A platform operator can install the fix before the disclosure time on systems
-that it operates, if users of the service cannot get the binary. A notification
-can limit this permission if the change in behavior could show what the issue
-is.
+### Controlled binaries
+
+A binary is **controlled** if all of these are true:
+
+1.  It runs only on machines that the organization operates.
+2.  No person outside the organization can read it. Persons outside the
+    organization have no access to the host outside the sandbox and there is no
+    package, image, registry or download that contains it.
+3.  No other artifact built from the same patched source is available outside
+    the organization.
+
+An example of a controlled binary is the runtime of a hosted service where the
+user's code starts inside the sandbox and the user never has access to the host.
+
+Examples of binaries that are not controlled are a downloadable package, a
+container image in a registry that others can read, a node image or node that a
+customer can log in to, and software that runs on hardware the customer
+operates.
+
+### What can be released before the disclosure time
+
+-   **Controlled binaries** can be released from the day of the notification.
+-   **All other binaries** can be released at the disclosure time, not before.
+-   Before the disclosure time, nobody may publish the details of the issue, the
+    fix, or source code that contains the fix.
+-   A notification can limit the release of controlled binaries if the change in
+    behavior could show what the issue is.
 
 The Security Response Team can remove a member that does not obey these
 obligations.
+
+[embargo-policy]: https://github.com/gvisor/gvisor/blob/master/SECURITY.md#embargo-policy

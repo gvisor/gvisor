@@ -285,28 +285,40 @@ and vulnerability disclosure.
 
 ## Embargo policy
 
+This policy applies to reports that the project receives on or after
+2026-12-21. Earlier reports keep the terms agreed with their reporters.
+
 ### Which issues are under embargo
 
 Only issues that qualify for a CVE, as the table in
 [Security issues in scope for CVEs](#security-issues-in-scope-for-cves) shows,
-are under embargo. The Security Response Team fixes all other issues in public,
-without an embargo. A report is under embargo until the Security Response Team
-classifies it. An issue that is under the embargo of a different project stays
-private until that embargo ends. These rules also apply to issues that the
-project finds itself, for example in an audit. For such issues, the timeline
-starts when the Security Response Team learns of the issue.
+are under embargo. All other issues are fixed in public. A report is under
+embargo until the Security Response Team classifies it. An issue that is under
+the embargo of a different project stays private until that embargo ends. These
+rules also apply to issues that the project finds itself, for example in an
+audit. For such issues, the date of the report is the date when the Security
+Response Team learns of the issue.
+
+For an issue under the embargo of a different project, the rules of that
+project decide who can get the information and the disclosure date. The
+Security Response Team notifies the distributor list only if that project
+permits it. If those rules conflict with this policy, the rules of that project
+apply.
 
 The Security Response Team can share an issue under embargo with contributors
 who are necessary to make the fix. Until the disclosure time, these contributors
 must not give the information to persons who do not already have it.
 
 Before the disclosure time, nobody may publish the details of an issue under
-embargo, its fix, or software that contains the fix. This rule applies to the
-Security Response Team, to the contributors who get information about the issue,
-and to the members of the distributor list. The
-[member obligations](SECURITY_DISTRIBUTORS.md#member-obligations) specify what
-members can tell their users. The project asks the reporter to obey the same
-rule and to keep the issue confidential until the disclosure time.
+embargo, its fix, source code that contains the fix, or binaries that contain
+the fix, except as the
+[release rules](g3doc/security_distributors.md#what-can-be-released-before-the-disclosure-time)
+permit. This rule applies to the Security Response Team, to the contributors
+who get information about the issue, and to the members of the distributor
+list. The
+[member obligations](g3doc/security_distributors.md#member-obligations) specify
+what members can tell their users. The project asks the reporter to obey the
+same rule and to keep the issue confidential until the disclosure time.
 
 The Security Response Team assigns one of its members to each issue under
 embargo. This member is the contact for the reporter and sends the notifications
@@ -316,40 +328,69 @@ The fix is made and reviewed in the temporary private fork of the
 [GitHub security advisory][gvisor-security-advisories]. The fix is not public
 before the disclosure time.
 
+### Issues that do not qualify for a CVE
+
+If the Security Response Team decides that an issue does not qualify for a CVE,
+it tells the reporter the decision and the classification. The report is then no
+longer under embargo. The Security Response Team asks the reporter to open a
+public issue or pull request and closes the advisory. If the reporter does not
+open one within 7 days, the Security Response Team can open one.
+
+If the issue is a vulnerability in a specific product or service that uses
+gVisor, and not in gVisor itself, the Security Response Team tells the reporter
+to report it to that organization first. The issue then follows the embargo of
+that organization.
+
 ### Timeline
 
-Step                                            | Target or limit
------------------------------------------------ | ------------------------------------------------------------------------------
-Reply to the report                             | 48 hours
-Classify the issue                              | 7 days after the report
-Notify the distributor list                     | When a reviewed fix is ready, no earlier than 14 days before public disclosure
-Send the final disclosure date and time         | 24 hours before public disclosure
-Public disclosure                               | Tuesday, Wednesday or Thursday at 15:00 UTC
-Latest public disclosure, with or without a fix | 30 days after the report
+-   **Reply to the report:** typically within 48 hours.
+-   **Classify the issue:** within 7 days of the report.
+-   **Day 0:** The Security Response Team reviews and approves the fix in the
+    advisory. On the same day, it sends the notification with the patch to the
+    distributor list.
+-   **Public disclosure:** on day 21, unless the Security Response Team and the
+    reporter agree on a different date.
 
--   The Security Response Team agrees on the disclosure date with the reporter.
-    If they do not agree, the disclosure date is the 30-day limit. If there is
-    no reporter, or the reporter does not reply, the Security Response Team sets
-    the date.
--   The 30-day limit can be extended one time, by a maximum of 30 days. A
-    majority of the Security Response Team must agree. The reporter, if there is
-    one, must also agree.
--   If the limit is not on a disclosure day, the latest disclosure is on the
-    last disclosure day before the limit.
--   There is no minimum time between the notification to the distributor list
-    and public disclosure. The disclosure date in a notification can change. If
-    the date changes after the notification, the time between the notification
-    and public disclosure can be more than 14 days. The Security Response Team
-    sends the final date and time to the reporter and to the distributor list 24
-    hours before public disclosure, or in the notification if that is later.
--   If there is no fix at the limit, the Security Response Team discloses the
-    issue without a fix. In this case, the notification to the distributor list
-    contains the available mitigations instead of the fix. The Security Response
-    Team sends it no later than 24 hours before public disclosure.
--   If the issue becomes public, or there is evidence of exploitation, the
-    Security Response Team discloses the issue as soon as possible, on any day
-    and at any time. In this case, the notification to the distributor list and
-    the message with the final date and time can be omitted.
+Rules for the disclosure date:
+
+-   The clock starts when the Security Response Team approves the fix. At least
+    one member of the Security Response Team who is not the author of the fix
+    must review and approve it. A fix that is in the advisory but not yet
+    approved does not start the clock.
+-   Public disclosure is no later than 90 days after the report, with or without
+    a fix. This limit applies before all other rules for the date, except the
+    rule for issues under the embargo of a different project.
+-   If there is no reporter, or the reporter does not reply within 7 days of a
+    request from the Security Response Team, the Security Response Team decides
+    alone where these rules need the agreement of the reporter.
+-   The reporter states in the report any limits on the disclosure date. A limit
+    is a request. It does not change the date by itself.
+-   Except at the 90-day limit, or when the issue becomes public or is
+    exploited, the project does not set a disclosure date before there is an
+    approved fix. If the issue becomes public or is exploited before that, the
+    Security Response Team discloses as soon as possible, as the last rule below
+    specifies.
+-   If there is no approved fix at the 90-day limit, the Security Response Team
+    sets the disclosure date and time. It sends a notification with the
+    available mitigations to the reporter and the distributor list no later than
+    7 days before public disclosure.
+-   The disclosure date is day 21, unless the Security Response Team and the
+    reporter agreed on a different date before the notification. The Security
+    Response Team posts the date and time on the advisory and gives them in the
+    notification.
+-   The date can be earlier or later than day 21 only if the Security Response
+    Team and the reporter agree. The reporter can ask for a different date. The
+    Security Response Team decides each request and agrees to a request that is
+    reasonable. An example is an issue that is also under the embargo of a
+    different project.
+-   After the notification, the date moves later only for a very good reason and
+    with the consensus of the Security Response Team.
+-   The date can move earlier in two cases. If the issue becomes public, or
+    there is evidence of exploitation, the Security Response Team discloses as
+    soon as possible, on any day and at any time. If the issue is serious enough
+    that users should not wait, the Security Response Team and the reporter can
+    agree on an earlier date. In both cases, the disclosure steps below take
+    place at the new time.
 
 ### Public disclosure
 
@@ -371,12 +412,19 @@ A member of the Security Response Team must not give embargoed information to
 their employer, except through the distributor list. The employer then has the
 same obligations as all other members of the list.
 
+Each member of the Security Response Team and each contributor who has
+information about an issue under embargo has the same obligations as a member of
+the distributor list.
+
 ## Distributor list
 
 A private list gives distributors and operators of gVisor early notification of
 issues under embargo, so that they can prepare fixes for their users. See the
-[security distributor list](SECURITY_DISTRIBUTORS.md) for the membership
+[security distributor list](g3doc/security_distributors.md) for the membership
 criteria, the application procedure, the members, and their obligations.
+
+When one person at a member organization receives the fix, the project treats
+the whole organization as having the fix. Reporters should assume this.
 
 ## Information you must send as part of security vulnerability reports
 
