@@ -154,6 +154,16 @@ TEST(ShmTest, AttachDetach) {
   EXPECT_EQ(attr.shm_nattch, 0);
 }
 
+TEST(ShmTest, RemapChecksAlignmentBeforeRange) {
+  const ShmSegment shm = ASSERT_NO_ERRNO_AND_VALUE(
+      Shmget(IPC_PRIVATE, kPageSize, IPC_CREAT | 0600));
+  const uintptr_t addr = UINTPTR_MAX - 2 * kPageSize + 1;
+  EXPECT_THAT(Shmat(shm.id(), reinterpret_cast<void*>(addr), SHM_REMAP),
+              PosixErrorIs(ENOMEM, _));
+  EXPECT_THAT(Shmat(shm.id(), reinterpret_cast<void*>(addr + 1), SHM_REMAP),
+              PosixErrorIs(EINVAL, _));
+}
+
 TEST(ShmTest, LookupByKey) {
   const TempPath keyfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
   const key_t key = ftok(keyfile.path().c_str(), 1);
