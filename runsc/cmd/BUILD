@@ -5,6 +5,48 @@ package(
     licenses = ["notice"],
 )
 
+[
+    go_test(
+        name = name,
+        size = "small",
+        srcs = ["do_smoke_test.go"],
+        data = [
+            "//:" + release,
+            "//test/cmd/test_app",
+        ],
+        env = {"GVISOR_SMOKE_RELEASE": release} | extra_env,
+        # Run as an unprivileged user in a BuildBuddy microVM that supports
+        # the user and mount namespaces used by rootless runsc.
+        # https://www.buildbuddy.io/docs/rbe-platforms/#runner-container-support
+        # https://www.buildbuddy.io/docs/rbe-microvms/
+        exec_properties = {
+            "test.dockerUser": "nobody",
+            "test.workload-isolation-type": "firecracker",
+        } | extra_exec_properties,
+        # Rootless runsc reexecs in new user and mount namespaces. Run the
+        # test outside Bazel's Linux sandbox so runsc can set them up.
+        tags = ["no-sandbox"],
+        deps = ["//pkg/test/testutil"],
+    )
+    for name, release, extra_env, extra_exec_properties in [
+        ("do_smoke_test", "release", {}, {}),
+        (
+            "do_race_smoke_test",
+            "release-race",
+            {
+                "GLIBC_TUNABLES": "glibc.pthread.rseq=0",
+                "GORACE": "halt_on_error=1",
+            },
+            # The race-instrumented release needs more memory in the test VM.
+            # https://www.buildbuddy.io/docs/rbe-platforms/#runner-resource-allocation
+            {"test.EstimatedMemory": "4GB"},
+        ),
+    ]
+]
+
+# @unused
+glaze_ignore = ["do_smoke_test.go"]
+
 go_library(
     name = "cmd",
     srcs = [
