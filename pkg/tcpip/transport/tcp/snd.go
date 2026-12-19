@@ -153,6 +153,12 @@ type sender struct {
 	// +checklocks:ep.mu
 	unackZeroWindowProbes uint32
 
+	// zeroWindowProbeInterval is the interval to the next zero window probe,
+	// or zero before the first probe sent with no data in flight.
+	//
+	// +checklocks:ep.mu
+	zeroWindowProbeInterval time.Duration
+
 	// writeNext is the next segment to write that hasn't already been
 	// written, i.e. the first payload starting at SND.NXT.
 	writeNext *segment
@@ -632,6 +638,17 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 		return &tcpip.ErrTimeout{}
 	}
 
+	if s.zeroWindowProbing && s.SndUna == s.SndNxt {
+		// The peer has acknowledged all transmitted data. Probe its window
+		// without treating the unsent data as a congestion loss. Increase
+		// the interval between probes exponentially (RFC 9293 3.8.6.1). Do
+		// not change the RTO: it is the timeout for the data that is sent
+		// when the window opens.
+		s.zeroWindowProbeInterval = min(2*max(s.zeroWindowProbeInterval, s.RTO), s.maxRTO)
+		s.sendZeroWindowProbe(min(s.zeroWindowProbeInterval, remaining))
+		return nil
+	}
+
 	// Back off the retransmission or zero-window probe timer.
 	s.RTO *= 2
 	// Cap the RTO as per RFC 1122 4.2.3.1, RFC 6298 5.5
@@ -642,13 +659,6 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// Cap RTO to remaining time.
 	if s.RTO > remaining {
 		s.RTO = remaining
-	}
-
-	if s.zeroWindowProbing && s.SndUna == s.SndNxt {
-		// The peer has acknowledged all transmitted data. Probe its window
-		// without treating the unsent data as a congestion loss.
-		s.sendZeroWindowProbe()
-		return nil
 	}
 
 	// See: https://tools.ietf.org/html/rfc6582#section-3.2 Step 4.
@@ -699,7 +709,7 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// zero receive window after retransmission interval and we have data to
 	// send.
 	if s.zeroWindowProbing {
-		s.sendZeroWindowProbe()
+		s.sendZeroWindowProbe(s.RTO)
 		// RFC 1122 4.2.2.17: A TCP MAY keep its offered receive window closed
 		// indefinitely.  As long as the receiving TCP continues to send
 		// acknowledgments in response to the probe segments, the sending TCP
@@ -1058,8 +1068,11 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 // be discarded. It's only here to avoid allocating.
 var zeroProbeJunk = []byte{0}
 
+// sendZeroWindowProbe sends a zero window probe and arms the retransmission
+// timer to expire after timeout.
+//
 // +checklocks:s.ep.mu
-func (s *sender) sendZeroWindowProbe() {
+func (s *sender) sendZeroWindowProbe(timeout time.Duration) {
 	s.unackZeroWindowProbes++
 
 	// Send a zero window probe with sequence number pointing to the last
@@ -1074,16 +1087,17 @@ func (s *sender) sendZeroWindowProbe() {
 	s.sendSegmentFromPacketBuffer(pkt, header.TCPFlagAck, s.SndUna-1)
 
 	// Rearm the timer to continue probing.
-	s.resendTimer.enable(s.RTO)
+	s.resendTimer.enable(timeout)
 }
 
 // +checklocks:s.ep.mu
 func (s *sender) enableZeroWindowProbing() {
 	// The probe shares the retransmission timer. Preserve an existing
 	// probe's deadline across writes, but rearm the timer if an ACK
-	// stopped it after acknowledging all outstanding data.
+	// stopped it after acknowledging all outstanding data. A rearmed
+	// timer keeps the current probe interval.
 	if !s.zeroWindowProbing || !s.resendTimer.enabled() {
-		s.resendTimer.enable(s.RTO)
+		s.resendTimer.enable(max(s.zeroWindowProbeInterval, s.RTO))
 	}
 	s.zeroWindowProbing = true
 	if s.firstRetransmittedSegXmitTime == (tcpip.MonotonicTime{}) {
@@ -1095,6 +1109,7 @@ func (s *sender) enableZeroWindowProbing() {
 func (s *sender) disableZeroWindowProbing() {
 	s.zeroWindowProbing = false
 	s.unackZeroWindowProbes = 0
+	s.zeroWindowProbeInterval = 0
 	s.firstRetransmittedSegXmitTime = tcpip.MonotonicTime{}
 	s.resendTimer.disable()
 }
