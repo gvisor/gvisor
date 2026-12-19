@@ -66,6 +66,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -898,7 +899,7 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 
 // Bind implements the linux syscall bind(2) for sockets backed by
 // tcpip.Endpoint.
-func (s *sock) Bind(_ *kernel.Task, sockaddr []byte) *syserr.Error {
+func (s *sock) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 	if len(sockaddr) < 2 {
 		return syserr.ErrInvalidArgument
 	}
@@ -939,6 +940,17 @@ func (s *sock) Bind(_ *kernel.Task, sockaddr []byte) *syserr.Error {
 		}
 
 		addr = s.mapFamily(addr, family)
+
+		// TCP and UDP sockets require CAP_NET_BIND_SERVICE in the network
+		// namespace's owning user namespace to bind ports below
+		// /proc/sys/net/ipv4/ip_unprivileged_port_start. Raw and ICMP datagram
+		// sockets have no such check.
+		if s.skType == linux.SOCK_STREAM || (s.skType == linux.SOCK_DGRAM && s.protocol == int(udp.ProtocolNumber)) {
+			if addr.Port != 0 && addr.Port < s.namespace.Stack().UnprivilegedPortStart() &&
+				!t.HasCapabilityIn(linux.CAP_NET_BIND_SERVICE, s.namespace.UserNamespace()) {
+				return syserr.ErrPermissionDenied
+			}
+		}
 	}
 
 	// Issue the bind request to the endpoint.

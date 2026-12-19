@@ -43,6 +43,7 @@ type TestStack struct {
 	Recovery                     TCPLossRecovery
 	AllowExternalLoopbackTraffic bool
 	IPv6KeepAddrOnDownFlag       bool
+	UnprivilegedPortStartValue   uint16
 
 	// forwarding contains the protocols for which forwarding is enabled.
 	forwarding sync.Map
@@ -264,6 +265,17 @@ func (*TestStack) PortRange() (uint16, uint16) {
 // SetPortRange implements Stack.
 func (*TestStack) SetPortRange(start uint16, end uint16) error {
 	// No-op.
+	return nil
+}
+
+// UnprivilegedPortStart implements Stack.
+func (s *TestStack) UnprivilegedPortStart() uint16 {
+	return s.UnprivilegedPortStartValue
+}
+
+// SetUnprivilegedPortStart implements Stack.
+func (s *TestStack) SetUnprivilegedPortStart(start uint16) error {
+	s.UnprivilegedPortStartValue = start
 	return nil
 }
 
