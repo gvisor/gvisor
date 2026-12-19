@@ -102,6 +102,7 @@ go_test(
     name = "cmd_test",
     size = "medium",
     srcs = [
+        "blkio_weight_test.go",
         "bootposture_test.go",
         "capability_test.go",
         "debug_test.go",
