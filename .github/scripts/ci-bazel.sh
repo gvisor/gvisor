@@ -148,14 +148,6 @@ runtime_failures=(
   -//test/syscalls:vdso_clock_gettime_test_runsc_systrap_directfs
   -//test/syscalls:vdso_clock_gettime_test_runsc_systrap_shared
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18795): Re-enable these
-  # after the socket timeout tests allow for the executors' 100 and 250 Hz
-  # tick rates. getsockopt returned 50 ms for a 44 ms SO_SNDTIMEO.
-  -//test/syscalls:socket_domain_test_native
-  -//test/syscalls:socket_ip_tcp_loopback_test_native
-  -//test/syscalls:socket_ip_udp_loopback_test_native
-  -//test/syscalls:socket_netlink_test_native
-
   # TODO(https://github.com/gvisor/gvisor/pull/18794),
   # TODO(https://github.com/gvisor/gvisor/pull/18795): Re-enable these after
   # both changes. Without the first, sendmsg with SCM_CREDENTIALS returned
