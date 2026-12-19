@@ -63,6 +63,19 @@ func prepareSeccompRules(stubSysmsgStart,
 	copySeccompRulesToStub(instrs, stubSyscallRules, stubSyscallRulesLen)
 }
 
+// stubLayout returns the layout of the stub mapping.
+func stubLayout() stubfilter.StubLayout {
+	return stubfilter.StubLayout{
+		MaxUserAddress: uint64(maxStubUserAddress),
+		Start:          uint64(stubStart),
+		SysmsgStart:    uint64(stubSysmsgStart),
+		SigreturnIP:    uint64(stubSysmsgStart) + uint64(sysmsg.Sighandler_blob_offset____export_restore_rt_end),
+		ExecMapEnd:     uint64(stubSysmsgRules),
+		SyscallRules:   uint64(stubSyscallRules),
+		ROMapEnd:       uint64(stubROMapEnd),
+	}
+}
+
 // renderStubFilter renders the precompiled stubfilter program with the given
 // name.
 func renderStubFilter(name string, vars precompiledseccomp.Values) []bpf.Instruction {
@@ -179,12 +192,25 @@ func parseMaps(stubAreaStart, stubAreaEnd, minLen uintptr) ([]mapsRegion, error)
 	return regions, nil
 }
 
+// alignStubStart returns the lowest address (>= start) such that all
+// addresses in `[addr, addr+length]` have the same upper 32 bits.
+//
+// Precondition: `length` < 4 GiB.
+func alignStubStart(start, length uintptr) uintptr {
+	if start>>32 == (start+length)>>32 {
+		return start
+	}
+	return (start + length) &^ 0xffffffff
+}
+
 // stubInit allocates and  initializes the stub memory region which includes:
 //   - the stub code to do initial initialization of a stub process.
 //   - the sysmsg signal handler code to notify sentry about new events such as
 //     system calls, memory faults, etc.
 //   - precompiled seccomp rules to trap application system calls.
 //   - reserved space for stub-thread stack regions.
+//
+// Precondition: `archState` is initialized.
 func stubInit() {
 	// *--------stubStart-------------------*
 	// |--------stubInitProcess-------------|
@@ -266,6 +292,9 @@ func stubInit() {
 			r := regions[rand.Uint64()%uint64(n)]
 			stubStart = r.start + uintptr(rand.Uint64())*hostarch.PageSize%(r.end-r.start-stubROMapEnd)
 		}
+		// The StubProcess seccomp program requires all addresses in
+		// [stubStart, stubStart+stubROMapEnd] to have the same upper 32 bits.
+		stubStart = alignStubStart(stubStart, stubROMapEnd)
 		// Map the target address for the stub.
 		addr, _ := hostsyscall.RawSyscall6(
 			unix.SYS_MMAP,
@@ -319,8 +348,7 @@ func stubInit() {
 	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_deep_sleep_timeout) = deepSleepTimeout
 	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_context_region) = uint64(stubContextRegion)
 	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_stub_start) = uint64(stubStart)
-	archState := (*sysmsg.ArchState)(unsafe.Pointer(&targetSlice[sysmsg.Sighandler_blob_offset____export_arch_state]))
-	archState.Init()
+	*(*sysmsg.ArchState)(unsafe.Pointer(&targetSlice[sysmsg.Sighandler_blob_offset____export_arch_state])) = archState
 	initStubArchGlobals(targetSlice)
 	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_context_queue_addr) = uint64(stubContextQueueRegion)
 	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_spinning_queue_addr) = uint64(stubSpinningThreadQueueAddr)

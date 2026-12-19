@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 func TestGetMountAccessType(t *testing.T) {
@@ -100,6 +101,25 @@ func TestGetMountAccessType(t *testing.T) {
 	}
 }
 
+func TestMountInfosBindOption(t *testing.T) {
+	mounts := []specs.Mount{
+		{Destination: "/img", Type: "erofs", Source: "/img", Options: []string{"rbind"}},
+		{Destination: "/data", Type: "none", Source: "/data", Options: []string{"rbind"}},
+	}
+	infos, err := mountInfos(mounts, []specutils.GoferMountConf{erofsConf, erofsConf, dirConf}, &sentryapi.PodMountHints{})
+	if err != nil {
+		t.Fatalf("mountInfos() failed: %v", err)
+	}
+	if len(infos) != len(mounts) {
+		t.Fatalf("mountInfos() returned %d entries, want %d", len(infos), len(mounts))
+	}
+	for i, want := range []string{"erofs", sentryapi.Bind} {
+		if got := infos[i].mount.Type; got != want {
+			t.Errorf("mount %q has type %q, want %q", infos[i].mount.Destination, got, want)
+		}
+	}
+}
+
 func TestGoferMountDataDirectFS(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
@@ -132,7 +152,8 @@ func TestGoferMountDataDirectFS(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := &config.Config{DirectFS: tc.directFS, HostFifo: config.HostFifoOpen}
-			opts := goferMountData(7, config.FileAccessExclusive, conf, tc.suppressDirectFS)
+			mc := specutils.GoferMountConf{Lower: specutils.Lisafs, SuppressDirectFS: tc.suppressDirectFS}
+			opts := goferMountData(7, config.FileAccessExclusive, conf, mc)
 			gotEnabled := slices.Contains(opts, "directfs")
 			if gotEnabled != tc.wantEnabled {
 				t.Errorf("directfs option present = %t, want %t (opts=%v)", gotEnabled, tc.wantEnabled, opts)
@@ -144,7 +165,7 @@ func TestGoferMountDataDirectFS(t *testing.T) {
 func TestGoferMountDataInodeNumbers(t *testing.T) {
 	for _, mode := range []config.InodeNumbers{config.InodeNumbersPassthrough, config.InodeNumbersVirtual} {
 		conf := &config.Config{InodeNumbers: mode}
-		opts := goferMountData(7, config.FileAccessExclusive, conf, false /* suppressDirectFS */)
+		opts := goferMountData(7, config.FileAccessExclusive, conf, dirConf)
 		if got, want := slices.Contains(opts, "virtual_inode_numbers"), mode == config.InodeNumbersVirtual; got != want {
 			t.Errorf("--inode-numbers=%v: virtual_inode_numbers option present = %t, want %t (opts=%v)", mode, got, want, opts)
 		}

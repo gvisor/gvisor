@@ -19,6 +19,7 @@ package specutils
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -196,8 +197,15 @@ func ValidateSpec(spec *specs.Spec, conf *config.Config, noRootContainer bool) e
 		}
 	}
 	if IsRootContainer(spec) {
-		if utsns, ok := GetNS(specs.UTSNamespace, spec); ok && utsns.Path != "" {
-			return fmt.Errorf("joining UTS namespace %q is not supported", utsns.Path)
+		switch conf.UTSNamespacePolicy {
+		case config.UTSNamespacePolicyIgnore:
+			// Ignore non-empty UTS namespace paths and use the sandbox's virtualized UTS namespace.
+		case config.UTSNamespacePolicyEnforce:
+			if utsns, ok := GetNS(specs.UTSNamespace, spec); ok && utsns.Path != "" {
+				return fmt.Errorf("joining UTS namespace %q is not supported (use --uts-namespace-policy=ignore to bypass)", utsns.Path)
+			}
+		default:
+			return fmt.Errorf("invalid option for UTS namespace policy %d", conf.UTSNamespacePolicy)
 		}
 	}
 	for _, m := range spec.Mounts {
@@ -424,27 +432,21 @@ func ReadMounts(f *os.File) ([]ResolvedMount, error) {
 
 // ApplyResolvedMounts replaces the mounts of spec with the resolved mounts,
 // and copies NonDir to the gofer mount config of each mount that has one.
-// mountConfs holds the config of the root, then the configs of those mounts
-// in order. On error, nothing changes.
+// mountConfs is in the order that [MountConfs] takes it. On error, nothing
+// changes.
 func ApplyResolvedMounts(spec *specs.Spec, mountConfs []GoferMountConf, resolved []ResolvedMount) error {
-	numConfs := 1 // First config is for rootfs.
-	for _, m := range resolved {
-		if HasMountConfig(m.Spec) {
-			numConfs++
-		}
+	mounts := make([]specs.Mount, len(resolved))
+	for i := range resolved {
+		mounts[i] = resolved[i].Spec
 	}
-	if numConfs != len(mountConfs) {
-		return fmt.Errorf("the root and the resolved mounts need %d gofer mount configs, but there are %d", numConfs, len(mountConfs))
+	confs, err := MountConfs(mounts, mountConfs)
+	if err != nil {
+		return err
 	}
-	mounts := make([]specs.Mount, 0, len(resolved))
-	mountIdx := 1 // First index is for rootfs.
-	for _, m := range resolved {
-		mounts = append(mounts, m.Spec)
-		if !HasMountConfig(m.Spec) {
-			continue
+	for i, mc := range confs {
+		if mc != nil {
+			mc.NonDir = resolved[i].NonDir
 		}
-		mountConfs[mountIdx].NonDir = m.NonDir
-		mountIdx++
 	}
 	spec.Mounts = mounts
 	return nil
@@ -651,9 +653,59 @@ func IsErofsMount(m specs.Mount) bool {
 	return m.Type == "erofs"
 }
 
+// OpenRegularFile opens the regular file at path for reading. It checks the
+// file's type through an O_PATH FD first, so a FIFO can't block the open and a
+// device node's driver never runs.
+func OpenRegularFile(path string) (*os.File, error) {
+	p, err := os.OpenFile(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer p.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(p.Fd()), &st); err != nil {
+		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	// Check the type bits themselves, because Linux reports none for pidfds
+	// and other anonymous inodes, and os.FileMode.IsRegular accepts that.
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode: %#o)", st.Mode)}
+	}
+	// Reopening through the O_PATH FD opens the file that was checked, even if
+	// path now names another file.
+	f, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", p.Fd()))
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: errors.Unwrap(err)}
+	}
+	return f, nil
+}
+
 // HasMountConfig returns true if the given mount has an associated GoferMountConf.
 func HasMountConfig(m specs.Mount) bool {
 	return IsGoferMount(m) || IsErofsMount(m)
+}
+
+// MountConfs returns the gofer mount config of each mount in mounts, or nil
+// for a mount that has no config. mountConfs holds the config of the root,
+// then one config for each mount that HasMountConfig accepts, in order. The
+// returned configs point into mountConfs. MountConfs returns an error if the
+// number of configs does not match.
+func MountConfs(mounts []specs.Mount, mountConfs []GoferMountConf) ([]*GoferMountConf, error) {
+	confs := make([]*GoferMountConf, len(mounts))
+	next := 1 // The first config is for the root.
+	for i := range mounts {
+		if !HasMountConfig(mounts[i]) {
+			continue
+		}
+		if next < len(mountConfs) {
+			confs[i] = &mountConfs[next]
+		}
+		next++
+	}
+	if next != len(mountConfs) {
+		return nil, fmt.Errorf("gofer mount config count: got %d, want %d", len(mountConfs), next)
+	}
+	return confs, nil
 }
 
 // IsIDMappedMount returns true if the given mount has a UID and GID mapping.
@@ -855,6 +907,14 @@ func OpenDebugLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
 		logPattern += "runsc.log.%TIMESTAMP%.%COMMAND%.txt"
 	}
 	return log.OpenFile(logPattern, os.O_WRONLY|os.O_CREATE|os.O_APPEND, opts)
+}
+
+// OpenTruncatedLogFile expands logPattern with opts, creates missing parent
+// directories, and opens a regular file for writing and truncation. It rejects
+// trailing symlinks and non-regular files to avoid overwriting unexpected
+// targets or blocking on special files.
+func OpenTruncatedLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
+	return log.OpenFileWith(logPattern, opts, OpenAndTruncateRegularFile)
 }
 
 // LogFileOpts implements log.FileOpts for runsc log files.
@@ -1083,15 +1143,6 @@ func RetryEintr(f func() (uintptr, uintptr, error)) (uintptr, uintptr, error) {
 			return r1, r2, err
 		}
 	}
-}
-
-// GetOOMScoreAdj reads the given process' oom_score_adj
-func GetOOMScoreAdj(pid int) (int, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid))
-	if err != nil {
-		return 0, err
-	}
-	return strconv.Atoi(strings.TrimSpace(string(data)))
 }
 
 // EnvVar looks for a variable value in the env slice assuming the following

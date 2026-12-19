@@ -56,10 +56,12 @@ import (
 
 const cgroupParentAnnotation = "dev.gvisor.spec.cgroup-parent"
 
+// idRegex matches valid container and sandbox IDs.
+// See libcontainer/factory_linux.go.
+var idRegex = regexp.MustCompile(`^[\w+\.-]+$`)
+
 // validateID validates the container id.
 func validateID(id string) error {
-	// See libcontainer/factory_linux.go.
-	idRegex := regexp.MustCompile(`^[\w+\.-]+$`)
 	if !idRegex.MatchString(id) {
 		return fmt.Errorf("invalid container id: %v", id)
 	}
@@ -144,8 +146,7 @@ type Container struct {
 	Saver StateFile `json:"saver"`
 
 	// GoferMountConfs contains information about how the gofer mounts have been
-	// overlaid (with tmpfs or overlayfs). The first entry is for rootfs and the
-	// following entries are for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	GoferMountConfs specutils.GoferMountConfFlags `json:"goferMountConfs"`
 
 	//
@@ -220,6 +221,11 @@ type Args struct {
 	// neither Process nor Root, and no gofer is started. Only valid when ID is
 	// the sandbox ID.
 	NoRootContainer bool
+
+	// CheckedPasstBinary, if non-zero, is a passt binary whose version was
+	// already verified in this process. It applies only when creating a new
+	// sandbox.
+	CheckedPasstBinary sandbox.CheckedPasstBinary
 }
 
 // New creates the container in a new Sandbox process, unless the metadata
@@ -510,6 +516,7 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 			FSRestoreDirect:     args.FSRestoreDirect,
 			NoRootContainer:     args.NoRootContainer,
 			NvidiaDriverVersion: nvidiaDriverVersion,
+			CheckedPasstBinary:  args.CheckedPasstBinary,
 		}
 		sand, err := sandbox.New(conf, sandArgs)
 		if err != nil {
@@ -945,6 +952,16 @@ func (c *Container) WaitCheckpoint() error {
 	return c.Sandbox.WaitCheckpoint()
 }
 
+// WaitResume waits for the latest checkpoint resume to complete.
+// For a checkpoint taken while paused, Resume runs and reports deferred work.
+func (c *Container) WaitResume() error {
+	log.Debugf("Waiting for resume to complete in container, cid: %s", c.ID)
+	if err := c.CheckSandboxRunning(); err != nil {
+		return err
+	}
+	return c.Sandbox.WaitResume()
+}
+
 // WaitRestore waits for the Kernel to have been successfully restored.
 func (c *Container) WaitRestore() error {
 	log.Debugf("Waiting for restore to complete in container, cid: %s", c.ID)
@@ -1168,6 +1185,31 @@ func (c *Container) Processes() ([]*controlapi.Process, error) {
 	return c.Sandbox.Processes(c.ID)
 }
 
+// HostPIDs returns the host PIDs of the container, which is basically just the
+// PID of the Sentry process. Gofer PIDs are not included.
+func (c *Container) HostPIDs() ([]int, error) {
+	if err := c.requireStatus("get host PIDs of", Running, Paused); err != nil {
+		return nil, err
+	}
+	pid := c.Sandbox.Getpid()
+	running, err := specutils.IsProcessRunning(pid, c.Sandbox.PidIdentity)
+	if err != nil {
+		return nil, fmt.Errorf("cannot check if sandbox is running: %w", err)
+	}
+	if !running {
+		return nil, fmt.Errorf("sandbox is not running")
+	}
+	state, err := c.Sandbox.ContainerRuntimeState(c.ID)
+	if err != nil {
+		// `err` may have text from the Sentry.
+		return nil, fmt.Errorf("cannot check if container is running: %q", err)
+	}
+	if state != sentryapi.RuntimeStateCreating && state != sentryapi.RuntimeStateRunning {
+		return nil, fmt.Errorf("container %q is not running", c.ID)
+	}
+	return []int{pid}, nil
+}
+
 // Destroy stops all processes and frees all resources associated with the
 // container.
 func (c *Container) Destroy() error {
@@ -1207,7 +1249,7 @@ func (c *Container) Destroy() error {
 	}
 
 	// Clean up self-backed filestore files created in their respective mounts.
-	c.forEachSelfMount(func(mountSrc string) {
+	err := c.forEachSelfMount(func(mountSrc string) {
 		if sb != nil {
 			if hint := sb.MountHints.FindMount(mountSrc); hint != nil && hint.ShouldShareMount() {
 				// Don't delete filestore file for shared mounts. The sandbox owns a
@@ -1223,6 +1265,11 @@ func (c *Container) Destroy() error {
 			errs = append(errs, err.Error())
 		}
 	})
+	if err != nil {
+		err = fmt.Errorf("finding self-backed mounts: %w", err)
+		log.Warningf("%v", err)
+		errs = append(errs, err.Error())
+	}
 	if sb != nil && sb.IsRootContainer(c.ID) {
 		// When the root container is being destroyed, we can clean up filestores
 		// used by shared mounts.
@@ -1278,24 +1325,24 @@ func (c *Container) sandboxID() string {
 	return c.Saver.ID.SandboxID
 }
 
-func (c *Container) forEachSelfMount(fn func(mountSrc string)) {
+func (c *Container) forEachSelfMount(fn func(mountSrc string)) error {
 	if c.GoferMountConfs == nil {
 		// Container not started? Skip.
-		return
+		return nil
+	}
+	mountConfs, err := specutils.MountConfs(c.Spec.Mounts, c.GoferMountConfs)
+	if err != nil {
+		return err
 	}
 	if c.GoferMountConfs[0].IsSelfBacked() {
 		fn(c.Spec.Root.Path)
 	}
-	goferMntIdx := 1 // First index is for rootfs.
-	for i := range c.Spec.Mounts {
-		if !specutils.HasMountConfig(c.Spec.Mounts[i]) {
-			continue
-		}
-		if c.GoferMountConfs[goferMntIdx].IsSelfBacked() {
+	for i, mc := range mountConfs {
+		if mc != nil && mc.IsSelfBacked() {
 			fn(c.Spec.Mounts[i].Source)
 		}
-		goferMntIdx++
 	}
+	return nil
 }
 
 func createGoferConf(overlayMedium config.OverlayMedium, overlaySize string, mountType string, mountSrc string) (specutils.GoferMountConf, error) {
@@ -1357,7 +1404,7 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 	if rootfsHint != nil {
 		goferConf.SuppressDirectFS = rootfsHint.SuppressDirectFS
 	}
-	c.GoferMountConfs = append(c.GoferMountConfs, goferConf)
+	confs := []specutils.GoferMountConf{goferConf}
 
 	// Handle sub mounts.
 	for i := range c.Spec.Mounts {
@@ -1392,16 +1439,19 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 		if hint != nil && hint.SuppressDirectFS {
 			goferConf.SuppressDirectFS = true
 		}
-		c.GoferMountConfs = append(c.GoferMountConfs, goferConf)
+		confs = append(confs, goferConf)
 	}
+	c.GoferMountConfs = confs
 	return nil
 }
 
 // createGoferFilestores creates the regular files that will back the
-// tmpfs/overlayfs mounts that will overlay some gofer mounts.
+// tmpfs/overlayfs mounts that will overlay some gofer mounts. mountConfs holds
+// the gofer mount config of each mount in c.Spec.Mounts, as returned by
+// specutils.MountConfs.
 //
 // Precondition: gofer process must be running.
-func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints) ([]*os.File, error) {
+func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints, mountConfs []*specutils.GoferMountConf) ([]*os.File, error) {
 	var goferFilestores []*os.File
 	// NOTE(gvisor.dev/issue/9834): Create the filestores in the gofer mount
 	// namespace, so that they don't prevent the host mount points from being
@@ -1419,15 +1469,12 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
 		goferFilestores = append(goferFilestores, filestore)
 	}
 
-	// Then handle all the bind mounts.
-	mountIdx := 1 // first one is the root
-	for _, m := range c.Spec.Mounts {
-		if !specutils.HasMountConfig(m) {
+	// Then handle the mounts that have a gofer mount config.
+	for i, m := range c.Spec.Mounts {
+		if mountConfs[i] == nil {
 			continue
 		}
-		mountConf := c.GoferMountConfs[mountIdx]
-		mountIdx++
-		filestore, err := c.createGoferFilestore(goferRootfs, ovlConf, mountConf, m.Source, mountHints)
+		filestore, err := c.createGoferFilestore(goferRootfs, ovlConf, *mountConfs[i], m.Source, mountHints)
 		if err != nil {
 			return nil, err
 		}
@@ -1813,6 +1860,10 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	if err := c.initGoferConfs(conf.GetOverlay2(), mountHints, rootfsHint); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("error initializing gofer confs: %w", err)
 	}
+	mountConfs, err := specutils.MountConfs(c.Spec.Mounts, c.GoferMountConfs)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 	configureGPU := specutils.GPUFunctionalityRequestedViaHook(c.Spec, conf)
 	if !c.GoferMountConfs[0].ShouldUseLisafs() && configureGPU {
 		// nvidia-container-runtime-hook attempts to populate the container
@@ -1824,7 +1875,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		if !c.GoferMountConfs[0].ShouldUseErofs() {
 			panic("goferless mode is only possible with EROFS rootfs")
 		}
-		ioFile, err := os.Open(rootfsHint.Mount.Source)
+		ioFile, err := specutils.OpenRegularFile(rootfsHint.Mount.Source)
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("opening rootfs image %q: %v", rootfsHint.Mount.Source, err)
 		}
@@ -1835,19 +1886,15 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 			}
 		})
 		defer cu.Clean()
-		cfgIdx := 1
-		for _, m := range c.Spec.Mounts {
-			if !specutils.HasMountConfig(m) {
+		for i, m := range c.Spec.Mounts {
+			if mc := mountConfs[i]; mc == nil || !mc.ShouldUseErofs() {
 				continue
 			}
-			if c.GoferMountConfs[cfgIdx].ShouldUseErofs() {
-				f, err := os.Open(m.Source)
-				if err != nil {
-					return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
-				}
-				ioFiles = append(ioFiles, f)
+			f, err := specutils.OpenRegularFile(m.Source)
+			if err != nil {
+				return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
 			}
-			cfgIdx++
+			ioFiles = append(ioFiles, f)
 		}
 		cu.Release()
 		return ioFiles, nil, nil, nil, nil
@@ -1987,7 +2034,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		}
 
 	case c.GoferMountConfs[0].ShouldUseErofs():
-		f, err := os.Open(rootfsHint.Mount.Source)
+		f, err := specutils.OpenRegularFile(rootfsHint.Mount.Source)
 		if err != nil {
 			return nil, nil, nil, nil, fmt.Errorf("opening rootfs image %q: %v", rootfsHint.Mount.Source, err)
 		}
@@ -1995,26 +2042,25 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	}
 
 	// Handle sub mounts
-	cfgIdx := 1
-	for _, m := range c.Spec.Mounts {
-		if !specutils.HasMountConfig(m) {
+	for i, m := range c.Spec.Mounts {
+		mc := mountConfs[i]
+		if mc == nil {
 			continue
 		}
 
 		switch {
-		case c.GoferMountConfs[cfgIdx].ShouldUseLisafs():
+		case mc.ShouldUseLisafs():
 			if err := createLisafsSocketPair(&sandEnds, &donations); err != nil {
 				return nil, nil, nil, nil, err
 			}
 
-		case c.GoferMountConfs[cfgIdx].ShouldUseErofs():
-			f, err := os.Open(m.Source)
+		case mc.ShouldUseErofs():
+			f, err := specutils.OpenRegularFile(m.Source)
 			if err != nil {
 				return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
 			}
 			sandEnds = append(sandEnds, f)
 		}
-		cfgIdx++
 	}
 	if shouldCreateDeviceGofer(c.Spec, conf) {
 		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
@@ -2161,7 +2207,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 			return nil, nil, nil, nil, fmt.Errorf("setting up nvproxy for gofer: %w", err)
 		}
 	}
-	goferFilestores, err = c.createGoferFilestores(conf.GetOverlay2(), mountHints)
+	goferFilestores, err = c.createGoferFilestores(conf.GetOverlay2(), mountHints, mountConfs)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("creating gofer filestore files: %w", err)
 	}
@@ -2189,16 +2235,18 @@ func goferNetworkNamespace(conf *config.Config) (ns *specs.LinuxNamespace, nsFil
 	case config.GoferNetworkNamespaceNull:
 		nsFile, err := openNullNetNS(nullNetNSPath(conf))
 		if err != nil {
-			if !os.IsNotExist(err) {
+			switch {
+			case !os.IsNotExist(err):
 				// Unexpected error.
 				log.Warningf("PERF: No usable null network namespace at %q (%v); creating a new one. This issue is slowing down your sandboxes' startup.", nullNetNSPath(conf), err)
-			} else if conf.SharedRootDir == "" && conf.RootDir != config.DefaultRootDir() {
+			case conf.SharedRootDir == "" && conf.RootDir != config.DefaultRootDir():
 				// User has customized `--root` but not `--shared-root`, so they are likely missing out on
 				// the performance benefits of a shared root directory.
 				log.Warningf("PERF: gVisor startup is slower if `--root` (or `--shared-root`) is not reused across multiple sandboxes. You can speed up sandbox startup by setting `--shared-root` to a shared system-wide directory so that the null gofer network namespace is reused across sandboxes.")
-			} else {
-				// Informational-only as this is expected on first sandbox creation.
-				log.Infof("PERF: No usable null network namespace at %q (%v); creating a new one. This is expected if this sandbox is the first sandbox to start with this `--shared-root` directory (%v). If this is not the first sandbox, this issue is slowing down your sandboxes' startup.", nullNetNSPath(conf), err, conf.SharedRoot())
+			case conf.SharedRootDir == "":
+				log.Warningf("PERF: No usable null network namespace at %q (%v); creating a new one at `--root=%q`. This is expected if this sandbox is the first sandbox to start on this host. If this is not the first sandbox, please set `--shared-root` to a persistent directory; until then, this is slowing down your sandboxes' startup.", nullNetNSPath(conf), err, conf.RootDir)
+			default:
+				log.Infof("Creating a new null network namespace at %q. This is expected if this sandbox is the first sandbox to start with this `--shared-root` directory (%v). If this is not the first sandbox on this host, ensure `--shared-root` is set to a persistent directory on this host, otherwise this is slowing down your sandboxes' startup.", nullNetNSPath(conf), conf.SharedRootDir)
 			}
 			return &specs.LinuxNamespace{Type: specs.NetworkNamespace}, nil, true
 		}

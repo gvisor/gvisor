@@ -53,6 +53,19 @@ cc_library(
 )
 
 cc_library(
+    name = "fuse_util",
+    testonly = 1,
+    srcs = ["fuse_util.cc"],
+    hdrs = ["fuse_util.h"],
+    deps = select_gtest() + [
+        ":file_descriptor",
+        ":posix_error",
+        ":test_util",
+        "@com_google_absl//absl/strings:str_format",
+    ],
+)
+
+cc_library(
     name = "io_uring_util",
     testonly = 1,
     srcs = ["io_uring_util.cc"],
@@ -458,5 +471,16 @@ cc_library(
     testonly = 1,
     srcs = [
         "errno_safe_allocator.cc",
+    ],
+)
+
+cc_test(
+    name = "errno_safe_allocator_test",
+    size = "small",
+    srcs = ["errno_safe_allocator_test.cc"],
+    malloc = ":errno_safe_allocator",
+    deps = select_gtest() + [
+        ":cleanup",
+        ":test_main",
     ],
 )

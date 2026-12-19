@@ -1867,7 +1867,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		for _, op := range readsWithRefs {
 			f := op.amfl.f
 			for _, fr := range op.frs {
-				f.DecRef(fr)
+				f.decAsyncLoadTempRef(fr)
 			}
 			f.asyncReadRefs.Done()
 		}
@@ -2069,7 +2069,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 					ulseg = amfl.unloaded.SplitAfter(ulseg, ulFR.End)
 					ulseg.ValuePtr().state = aplReading
 					amfl.minUnstarted = ulFR.End
-					amfl.f.incRefLocked(ulFR)
+					amfl.f.incAsyncLoadTempRefLocked(ulFR)
 					if (throttled && partial) || !apfl.canEnqueue() {
 						apfl.mu.Unlock()
 						amfl.f.mu.Unlock()

@@ -260,7 +260,20 @@ func Expected(opts ExpectedOpts) *Posture {
 		Attrs:      expectedAttrs(opts, applyCaps, newUserNS),
 		Threads:    Threads{Uniform: true},
 		CoreTag:    expectedCoreTag(opts),
+
+		SealedBinary: expectedSealedBinary(),
 	}
+}
+
+func expectedSealedBinary() string {
+	observable, err := sealsObservable()
+	if err != nil {
+		panic(fmt.Sprintf("cannot tell if seals are observable: %v", err))
+	}
+	if observable {
+		return SealedBinaryReadOnly
+	}
+	return SealedBinaryNone
 }
 
 func expectedCoreTag(opts ExpectedOpts) string {
@@ -401,9 +414,7 @@ func expectedAttrs(opts ExpectedOpts, applyCaps, newUserNS bool) Attrs {
 	if opts.GoDebug != "" {
 		env = append(env, "GODEBUG="+opts.GoDebug)
 	}
-	if opts.Cgroup {
-		env = append(env, EnvGOMAXPROCSFromCPUNum)
-	}
+	env = append(env, EnvGOMAXPROCSFromCPUNum)
 	if opts.Ref.TMPDIR != "" {
 		env = append(env, "TMPDIR="+opts.Ref.TMPDIR)
 	}

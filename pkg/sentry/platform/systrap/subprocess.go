@@ -251,6 +251,8 @@ func handlePtraceSyscallRequestError(req any, format string, values ...any) {
 	log.BugTracebackf("handlePtraceSyscallRequest failed: "+format, values...)
 }
 
+var syscallUserDispatchLogOnce sync.Once
+
 // handlePtraceSyscallRequest executes system calls that can't be run via
 // syscallThread without using ptrace. Look at the description of syscallThread
 // to get more details about its limitations.
@@ -322,7 +324,9 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
 			arch.SyscallArgument{Value: 0})
 		if err != nil {
 			if errors.Is(err, unix.EINVAL) {
-				t.Debugf("PERF: PR_SET_SYSCALL_USER_DISPATCH isn't supported. User syscalls will be trapped by seccomp.")
+				syscallUserDispatchLogOnce.Do(func() {
+					log.Infof("PERF: PR_SET_SYSCALL_USER_DISPATCH isn't supported. User syscalls will be trapped by seccomp.")
+				})
 			} else {
 				handlePtraceSyscallRequestError(req, "prctl: %v", err)
 				return
@@ -977,8 +981,11 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		return false, false, hostarch.NoAccess, corruptedSharedMemoryErr(fmt.Sprintf("unknown context state: %v", ctxState))
 	}
 
+	// Only page faults carry an access type. Other SIGSEGVs, e.g. general
+	// protection faults (SI_KERNEL), have unrelated bits in SigError.
 	at = hostarch.NoAccess
-	if c.signalInfo.Signo == int32(linux.SIGSEGV) {
+	if c.signalInfo.Signo == int32(linux.SIGSEGV) &&
+		(c.signalInfo.Code == linux.SEGV_MAPERR || c.signalInfo.Code == linux.SEGV_ACCERR) {
 		at = sigErrorToAccessType(ctx.shared.SigError)
 	}
 	return false, false, at, nil

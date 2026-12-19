@@ -30,7 +30,7 @@ import (
 	"testing"
 	"time"
 
-	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/runsc/config"
@@ -336,6 +336,24 @@ func TestSpecInvalid(t *testing.T) {
 				},
 			},
 			error: "joining UTS namespace",
+		},
+		{
+			name: "pinned uts namespace ignored when policy is ignore",
+			spec: specs.Spec{
+				Root: &specs.Root{Path: "/"},
+				Process: &specs.Process{
+					Args: []string{"/bin/true"},
+				},
+				Linux: &specs.Linux{
+					Namespaces: []specs.LinuxNamespace{
+						{Type: specs.UTSNamespace, Path: "/var/run/utsns/pod-123"},
+					},
+				},
+			},
+			conf: config.Config{
+				UTSNamespacePolicy: config.UTSNamespacePolicyIgnore,
+			},
+			error: "",
 		},
 		{
 			name: "subcontainer with sandbox uts namespace",
@@ -1194,6 +1212,32 @@ func TestTPUProxyEnabled(t *testing.T) {
 	}
 }
 
+func TestValidateDevicesTPUVFIO(t *testing.T) {
+	ctrl := specs.LinuxDevice{Path: "/dev/vfio/vfio", Type: "c", Major: 10, Minor: 196}
+	nullDev := specs.LinuxDevice{Path: "/dev/null", Type: "c", Major: 1, Minor: 3}
+	dev0 := specs.LinuxDevice{Path: "/dev/vfio/0", Type: "c", Major: 244, Minor: 0}
+	dev1 := specs.LinuxDevice{Path: "/dev/vfio/1", Type: "c", Major: 244, Minor: 1}
+	dev4 := specs.LinuxDevice{Path: "/dev/vfio/4", Type: "c", Major: 244, Minor: 4}
+
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, ctrl}, []specs.LinuxDevice{dev4, ctrl}); err != nil {
+		t.Errorf("validateDevices(shifted /dev/vfio/0 -> /dev/vfio/4) failed: %v", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev1, ctrl}, []specs.LinuxDevice{dev4, ctrl}); err == nil || !strings.Contains(err.Error(), "length mismatch") {
+		t.Errorf("validateDevices(total length mismatch) = %v, want length mismatch error", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev1, ctrl}, []specs.LinuxDevice{dev4, nullDev, ctrl}); err == nil {
+		t.Error("validateDevices(TPU VFIO count mismatch) succeeded, want error")
+	} else if !strings.Contains(err.Error(), "TPU VFIO device count mismatch") || !strings.Contains(err.Error(), "/dev/vfio/0") {
+		t.Errorf("validateDevices(TPU VFIO count mismatch) = %v, want TPU VFIO count mismatch with unstripped devices", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev0, ctrl}, []specs.LinuxDevice{dev1, dev4, ctrl}); err == nil || !strings.Contains(err.Error(), "duplicate TPU VFIO device") {
+		t.Errorf("validateDevices(duplicate old TPU VFIO device) = %v, want duplicate TPU VFIO device error", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev1, ctrl}, []specs.LinuxDevice{dev4, dev4, ctrl}); err == nil || !strings.Contains(err.Error(), "duplicate TPU VFIO device") {
+		t.Errorf("validateDevices(duplicate new TPU VFIO device) = %v, want duplicate TPU VFIO device error", err)
+	}
+}
+
 // TestCopySpec checks that spec copies hold the given spec, and that the copy
 // is actually sealed (i.e. read-only).
 func TestCopySpec(t *testing.T) {
@@ -1726,6 +1770,48 @@ func TestSafeSetupAndMountDanglingSymlink(t *testing.T) {
 	}
 }
 
+func TestMountConfs(t *testing.T) {
+	mounts := []specs.Mount{
+		{Type: "proc", Destination: "/proc"},
+		{Type: "bind", Source: "/src/dir", Destination: "/dir"},
+		{Type: "bind", Destination: "/no-source"},
+		{Type: "tmpfs", Destination: "/tmp"},
+		{Type: "none", Source: "/src/rbind", Destination: "/rbind", Options: []string{"rbind"}},
+		{Type: "erofs", Source: "/src/erofs", Destination: "/erofs"},
+	}
+	mountConfs := []GoferMountConf{
+		{Lower: Lisafs, Upper: NoOverlay}, // rootfs
+		{Lower: Lisafs, Upper: NoOverlay, NonDir: true},
+		{Lower: Lisafs, Upper: MemoryOverlay},
+		{Lower: Erofs, Upper: NoOverlay},
+	}
+	confs, err := MountConfs(mounts, mountConfs)
+	if err != nil {
+		t.Fatalf("MountConfs() failed: %v", err)
+	}
+	want := []*GoferMountConf{nil, &mountConfs[1], nil, nil, &mountConfs[2], &mountConfs[3]}
+	if len(confs) != len(want) {
+		t.Fatalf("MountConfs() returned %d configs, want %d", len(confs), len(want))
+	}
+	for i := range want {
+		if confs[i] != want[i] {
+			t.Errorf("MountConfs()[%d] (mount %q) = %p, want %p", i, mounts[i].Destination, confs[i], want[i])
+		}
+	}
+
+	n := len(mountConfs)
+	for _, bad := range [][]GoferMountConf{
+		nil,
+		mountConfs[:1],
+		mountConfs[:n-1],
+		append(mountConfs[:n:n], GoferMountConf{Lower: Lisafs, Upper: NoOverlay}),
+	} {
+		if _, err := MountConfs(mounts, bad); err == nil {
+			t.Errorf("MountConfs() with %d configs succeeded, want an error", len(bad))
+		}
+	}
+}
+
 func TestApplyResolvedMounts(t *testing.T) {
 	// Mounts without a config are between the two mounts that are not
 	// directories, so that config and mount indices differ.
@@ -1792,6 +1878,66 @@ func TestApplyResolvedMounts(t *testing.T) {
 			}
 			if !reflect.DeepEqual(confs, tc.confs) {
 				t.Errorf("mount configs = %#v after an error, want %#v", confs, tc.confs)
+			}
+		})
+	}
+}
+
+// TestOpenRegularFile checks that OpenRegularFile opens only regular files, and
+// fails on other types without blocking.
+func TestOpenRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "image.erofs")
+	if err := os.WriteFile(file, []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := unix.Mkfifo(fifo, 0644); err != nil {
+		t.Fatal(err)
+	}
+	pidfd, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(pidfd)
+	eventfd, err := unix.Eventfd(0, unix.EFD_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(eventfd)
+	for _, tc := range []struct {
+		name string
+		path string
+		ok   bool
+	}{
+		{name: "regular file", path: file, ok: true},
+		{name: "symlink to regular file", path: link, ok: true},
+		{name: "directory", path: dir},
+		// Opening a FIFO for reading blocks until a writer opens it.
+		{name: "FIFO", path: fifo},
+		{name: "character device", path: os.DevNull},
+		// Linux reports no file type for anonymous inodes.
+		{name: "pidfd", path: fmt.Sprintf("/proc/self/fd/%d", pidfd)},
+		{name: "eventfd", path: fmt.Sprintf("/proc/self/fd/%d", eventfd)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := OpenRegularFile(tc.path)
+			if !tc.ok {
+				if want := "open " + tc.path + ": not a regular file"; err == nil || !strings.HasPrefix(err.Error(), want) {
+					t.Fatalf("OpenRegularFile(%q): %v, want an error starting with %q", tc.path, err, want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("OpenRegularFile(%q): %v", tc.path, err)
+			}
+			defer f.Close()
+			if got, err := io.ReadAll(f); err != nil || string(got) != "data" {
+				t.Errorf("reading OpenRegularFile(%q) = %q, %v, want %q", tc.path, got, err, "data")
 			}
 		})
 	}

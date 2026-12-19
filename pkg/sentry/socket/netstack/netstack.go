@@ -30,12 +30,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"reflect"
 	"strconv"
 	"time"
 
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/abi/linux/errno"
 	"gvisor.dev/gvisor/pkg/context"
@@ -465,6 +467,10 @@ type sock struct {
 	//
 	// +checklocks:readMu
 	sockOptInq bool
+
+	// packetMmapMu serializes PACKET_RX_RING, PACKET_VERSION, PACKET_RESERVE,
+	// and ConfigureMMap.
+	packetMmapMu sync.Mutex `state:"nosave"`
 }
 
 var _ = socket.Socket(&sock{})
@@ -829,8 +835,8 @@ func (s *sock) checkFamily(family uint16, exact bool) bool {
 //
 // TODO(gvisor.dev/issue/1556): remove this function.
 func (s *sock) mapFamily(addr tcpip.FullAddress, family uint16) tcpip.FullAddress {
-	if addr.Addr.BitLen() == 0 && s.family == linux.AF_INET6 && family == linux.AF_INET {
-		addr.Addr = tcpip.AddrFrom16([16]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00})
+	if !addr.Addr.IsValid() && s.family == linux.AF_INET6 && family == linux.AF_INET {
+		addr.Addr = netip.AddrFrom16(netip.IPv4Unspecified().As16())
 	}
 	return addr
 }
@@ -910,12 +916,11 @@ func (s *sock) Bind(_ *kernel.Task, sockaddr []byte) *syserr.Error {
 		}
 		a.UnmarshalBytes(sockaddr)
 
+		var hardwareAddr [16]byte
+		copy(hardwareAddr[:], a.HardwareAddr[:header.EthernetAddressSize])
 		addr = tcpip.FullAddress{
-			NIC: tcpip.NICID(a.InterfaceIndex),
-			Addr: tcpip.AddrFrom16Slice(append(
-				a.HardwareAddr[:header.EthernetAddressSize],
-				[]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}...,
-			)),
+			NIC:  tcpip.NICID(a.InterfaceIndex),
+			Addr: netip.AddrFrom16(hardwareAddr),
 			Port: socket.Ntohs(a.Protocol),
 		}
 	} else {
@@ -1218,6 +1223,12 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 
 		v := primitive.Uint32(ep.SocketOptions().GetMark())
 		return &v, nil
+	case linux.SO_PEEK_OFF:
+		// See SetSockOptSocket.
+		if socket.IsTCP(s) {
+			return nil, syserr.ErrNotSupported
+		}
+		fallthrough
 	default:
 		if v, err, handled := getSockOptSocketCustom(t, s, ep, name, outLen); handled {
 			return v, err
@@ -2215,7 +2226,6 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		linux.SO_DOMAIN,
 		linux.SO_RXQ_OVFL,
 		linux.SO_WIFI_STATUS,
-		linux.SO_PEEK_OFF,
 		linux.SO_NOFCS,
 		linux.SO_LOCK_FILTER,
 		linux.SO_SELECT_ERR_QUEUE,
@@ -2255,6 +2265,17 @@ func SetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, name i
 		linux.SO_RCVPRIORITY:
 		incrementBadSetSocketOptionMetric(t, &socketLevelSocketFieldValue, name)
 		return nil
+	case linux.SO_PEEK_OFF:
+		incrementBadSetSocketOptionMetric(t, &socketLevelSocketFieldValue, name)
+		if !socket.IsTCP(s) {
+			return nil
+		}
+		// TCP MSG_PEEK ignores the peek offset. Fail like Linux before
+		// 6.10 (6.12 for IPv6), so that applications do not rely on it.
+		if len(optVal) < sizeOfInt32 {
+			return syserr.ErrInvalidArgument
+		}
+		return syserr.ErrNotSupported
 	default:
 		if err, handled := setSockOptSocketCustom(t, s, ep, name, optVal); handled {
 			return err
@@ -2466,7 +2487,7 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 		return syserr.ErrUnknownProtocolOption
 	}
 
-	family, _, _ := s.Type()
+	family, skType, _ := s.Type()
 	if family != linux.AF_INET6 {
 		return syserr.ErrUnknownProtocolOption
 	}
@@ -2501,10 +2522,13 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 		if err != nil {
 			return err
 		}
+		if skType == linux.SOCK_STREAM {
+			return syserr.ErrProtocol
+		}
 
 		return syserr.TranslateNetstackError(ep.SetSockOpt(&tcpip.AddMembershipOption{
 			NIC:           tcpip.NICID(req.InterfaceIndex),
-			MulticastAddr: tcpip.AddrFrom16(req.MulticastAddr),
+			MulticastAddr: netip.AddrFrom16(req.MulticastAddr),
 		}))
 
 	case linux.IPV6_DROP_MEMBERSHIP:
@@ -2512,10 +2536,13 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 		if err != nil {
 			return err
 		}
+		if skType == linux.SOCK_STREAM {
+			return syserr.ErrProtocol
+		}
 
 		return syserr.TranslateNetstackError(ep.SetSockOpt(&tcpip.RemoveMembershipOption{
 			NIC:           tcpip.NICID(req.InterfaceIndex),
-			MulticastAddr: tcpip.AddrFrom16(req.MulticastAddr),
+			MulticastAddr: netip.AddrFrom16(req.MulticastAddr),
 		}))
 
 	case linux.IPV6_MULTICAST_IF:
@@ -2780,8 +2807,8 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 			NIC: tcpip.NICID(req.InterfaceIndex),
 			// TODO(igudger): Change AddMembership to use the standard
 			// any address representation.
-			InterfaceAddr: tcpip.AddrFrom4(req.InterfaceAddr),
-			MulticastAddr: tcpip.AddrFrom4(req.MulticastAddr),
+			InterfaceAddr: netip.AddrFrom4(req.InterfaceAddr),
+			MulticastAddr: netip.AddrFrom4(req.MulticastAddr),
 		}))
 
 	case linux.IP_DROP_MEMBERSHIP:
@@ -2794,8 +2821,8 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 			NIC: tcpip.NICID(req.InterfaceIndex),
 			// TODO(igudger): Change DropMembership to use the standard
 			// any address representation.
-			InterfaceAddr: tcpip.AddrFrom4(req.InterfaceAddr),
-			MulticastAddr: tcpip.AddrFrom4(req.MulticastAddr),
+			InterfaceAddr: netip.AddrFrom4(req.InterfaceAddr),
+			MulticastAddr: netip.AddrFrom4(req.MulticastAddr),
 		}))
 
 	case linux.IP_MULTICAST_IF:
@@ -3011,25 +3038,23 @@ func (s *sock) setSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, opt
 		if err := ep.SetSockOpt(&req); err != nil {
 			return syserr.TranslateNetstackError(err)
 		}
-		if ep, ok := ep.(stack.MappablePacketEndpoint); ok {
-			var pme *packetmmap.Endpoint
-			if ep.GetPacketMMapEndpoint() != nil {
-				pme = ep.GetPacketMMapEndpoint().(*packetmmap.Endpoint)
-				if pme.Mapped() {
-					return syserr.ErrBusy
-				}
-			} else {
-				pme = &packetmmap.Endpoint{}
-			}
-			opts := ep.GetPacketMMapOpts(&req, true /* isRx */)
-			if opts.Req.TpFrameNr != 0 || opts.Req.TpBlockNr != 0 {
-				if err := pme.Init(t, opts); err != nil {
-					return syserr.FromError(err)
-				}
-				ep.SetPacketMMapEndpoint(pme)
-			}
-		} else {
+		mappableEP, ok := ep.(stack.MappablePacketEndpoint)
+		if !ok {
 			return syserr.ErrNotSupported
+		}
+		s.packetMmapMu.Lock()
+		defer s.packetMmapMu.Unlock()
+		if cur := mappableEP.GetPacketMMapEndpoint(); cur != nil {
+			return s.teardownPacketRingLocked(mappableEP, cur.(*packetmmap.Endpoint), &req)
+		}
+		opts := mappableEP.GetPacketMMapOpts(&req, true /* isRx */)
+		if opts.Req.TpFrameNr != 0 || opts.Req.TpBlockNr != 0 {
+			pme := &packetmmap.Endpoint{}
+			// Create and attach a new ring buffer.
+			if err := pme.Init(t, opts); err != nil {
+				return syserr.FromError(err)
+			}
+			mappableEP.SetPacketMMapEndpoint(pme)
 		}
 		return nil
 	case linux.PACKET_VERSION:
@@ -3037,12 +3062,16 @@ func (s *sock) setSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, opt
 			return syserr.ErrInvalidArgument
 		}
 		v := hostarch.ByteOrder.Uint32(optVal)
+		s.packetMmapMu.Lock()
+		defer s.packetMmapMu.Unlock()
 		return syserr.TranslateNetstackError(ep.SetSockOptInt(tcpip.PacketMMapVersionOption, int(v)))
 	case linux.PACKET_RESERVE:
 		if len(optVal) < sizeOfInt32 {
 			return syserr.ErrInvalidArgument
 		}
 		v := hostarch.ByteOrder.Uint32(optVal)
+		s.packetMmapMu.Lock()
+		defer s.packetMmapMu.Unlock()
 		return syserr.TranslateNetstackError(ep.SetSockOptInt(tcpip.PacketMMapReserveOption, int(v)))
 	case linux.PACKET_ADD_MEMBERSHIP, linux.PACKET_AUXDATA:
 		// Silently ignore these options.
@@ -3052,6 +3081,27 @@ func (s *sock) setSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, opt
 		incrementBadSetSocketOptionMetric(t, &socketLevelIPFieldValue, name)
 		return syserr.ErrNotSupported
 	}
+}
+
+// teardownPacketRingLocked validates and tears down an existing unmapped packet ring.
+// +checklocks:s.packetMmapMu
+func (s *sock) teardownPacketRingLocked(ep stack.MappablePacketEndpoint, pme *packetmmap.Endpoint, req *tcpip.TpacketReq) *syserr.Error {
+	// Only an unmapped ring can be torn down.
+	if pme.Mapped() || req.TpBlockNr != 0 {
+		return syserr.ErrBusy
+	}
+	// Teardown requires both TpBlockNr and TpFrameNr to be zero.
+	if req.TpFrameNr != 0 {
+		return syserr.ErrInvalidArgument
+	}
+	// Reject new mappings before detaching and closing.
+	if !pme.TryMarkClosing() {
+		return syserr.ErrBusy
+	}
+	// Detach before closing to drain the readers.
+	ep.SetPacketMMapEndpoint(nil)
+	pme.Close()
+	return nil
 }
 
 // GetSockName implements the linux syscall getsockname(2) for sockets backed by
@@ -3924,18 +3974,22 @@ func (s *sock) EventUnregister(e *waiter.Entry) {
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
 func (s *sock) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
-	if mappablePacketEP, ok := s.Endpoint.(stack.MappablePacketEndpoint); ok {
-		packetMMapEP := mappablePacketEP.GetPacketMMapEndpoint()
-		if packetMMapEP == nil {
-			return linuxerr.ENODEV
-		}
-		ep := packetMMapEP.(*packetmmap.Endpoint)
-		if err := vfs.GenericConfigureMMap(&s.vfsfd, ep, opts); err != nil {
-			return err
-		}
-		return ep.ConfigureMMap(ctx, opts)
+	mappablePacketEP, ok := s.Endpoint.(stack.MappablePacketEndpoint)
+	if !ok {
+		return linuxerr.ENODEV
 	}
-	return linuxerr.ENODEV
+	s.packetMmapMu.Lock()
+	defer s.packetMmapMu.Unlock()
+	packetMMapEP := mappablePacketEP.GetPacketMMapEndpoint()
+	// Linux returns EINVAL when mapping a packet socket without a ring.
+	if packetMMapEP == nil {
+		return linuxerr.EINVAL
+	}
+	ep := packetMMapEP.(*packetmmap.Endpoint)
+	if err := ep.ConfigureMMap(ctx, opts); err != nil {
+		return err
+	}
+	return vfs.GenericConfigureMMap(&s.vfsfd, ep, opts)
 }
 
 // HasCapability checks if the task has the given capability in the

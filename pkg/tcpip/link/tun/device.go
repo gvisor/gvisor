@@ -16,7 +16,9 @@ package tun
 
 import (
 	"fmt"
+	"io"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -220,10 +222,12 @@ func (d *Device) MTU() (uint32, error) {
 	return endpoint.MTU(), nil
 }
 
-// Write injects one inbound packet into the network interface.
+// Write takes ownership of data and injects one inbound packet into the network
+// interface.
 //
 // +checklocksexclude:d.mu
-func (d *Device) Write(data *buffer.View) (int64, error) {
+func (d *Device) Write(data buffer.Buffer) (int64, error) {
+	defer data.Release()
 	d.mu.RLock()
 	endpoint := d.endpoint
 	flags := d.flags
@@ -235,34 +239,28 @@ func (d *Device) Write(data *buffer.View) (int64, error) {
 		return 0, linuxerr.EIO
 	}
 
-	dataLen := int64(data.Size())
+	dataLen := data.Size()
 
-	// Packet information.
+	// ReadAt may return io.EOF with a complete header, so check the count.
 	var pktInfoHdr PacketInfoHeader
 	if !flags.NoPacketInfo {
-		if dataLen < PacketInfoHeaderSize {
+		var hdr [PacketInfoHeaderSize]byte
+		if n, _ := data.ReadAt(hdr[:], 0); n != len(hdr) {
 			// Ignore bad packet.
 			return dataLen, nil
 		}
-		pktInfoHdrView := data.Clone()
-		defer pktInfoHdrView.Release()
-		pktInfoHdrView.CapLength(PacketInfoHeaderSize)
-		pktInfoHdr = PacketInfoHeader(pktInfoHdrView.AsSlice())
-		data.TrimFront(PacketInfoHeaderSize)
+		pktInfoHdr = PacketInfoHeader(hdr[:])
 	}
 
 	// Ethernet header (TAP only).
 	var ethHdr header.Ethernet
 	if flags.TAP {
-		if data.Size() < header.EthernetMinimumSize {
+		var hdr [header.EthernetMinimumSize]byte
+		if n, _ := data.ReadAt(hdr[:], int64(len(pktInfoHdr))); n != len(hdr) {
 			// Ignore bad packet.
 			return dataLen, nil
 		}
-		ethHdrView := data.Clone()
-		defer ethHdrView.Release()
-		ethHdrView.CapLength(header.EthernetMinimumSize)
-		ethHdr = header.Ethernet(ethHdrView.AsSlice())
-		data.TrimFront(header.EthernetMinimumSize)
+		ethHdr = header.Ethernet(hdr[:])
 	}
 
 	// Try to determine network protocol number, default zero.
@@ -275,11 +273,12 @@ func (d *Device) Write(data *buffer.View) (int64, error) {
 	case flags.TUN:
 		// TUN interface with IFF_NO_PI enabled, thus
 		// we need to determine protocol from version field
-		if data.Size() == 0 {
+		var first [1]byte
+		if n, _ := data.ReadAt(first[:], 0); n != len(first) {
 			// Ignore bad packet.
 			return dataLen, nil
 		}
-		version := data.AsSlice()[0] >> 4
+		version := first[0] >> 4
 		switch version {
 		case 4:
 			protocol = header.IPv4ProtocolNumber
@@ -288,57 +287,60 @@ func (d *Device) Write(data *buffer.View) (int64, error) {
 		}
 	}
 
+	data.TrimFront(int64(len(pktInfoHdr) + len(ethHdr)))
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		ReserveHeaderBytes: len(ethHdr),
-		Payload:            buffer.MakeWithView(data.Clone()),
 	})
 	defer pkt.DecRef()
+	pkt.Data().MergeBuffer(&data)
 	copy(pkt.LinkHeader().Push(len(ethHdr)), ethHdr)
 	endpoint.InjectInbound(protocol, pkt)
 	return dataLen, nil
 }
 
-// Read reads one outgoing packet from the network interface.
+// Read copies one outgoing packet to a destination of the given size.
 //
 // +checklocksexclude:d.mu
-func (d *Device) Read() (*buffer.View, error) {
+func (d *Device) Read(dst io.Writer, size int64) (int64, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	d.mu.RUnlock()
 	if endpoint == nil {
-		return nil, linuxerr.EBADFD
+		return 0, linuxerr.EBADFD
 	}
-
+	if size == 0 {
+		return 0, nil
+	}
 	pkt := endpoint.Read()
 	if pkt == nil {
-		return nil, linuxerr.ErrWouldBlock
+		return 0, linuxerr.ErrWouldBlock
 	}
-	v := encodePkt(pkt, noPacketInfo)
+	if !noPacketInfo && size < PacketInfoHeaderSize {
+		pkt.DecRef()
+		return 0, linuxerr.EINVAL
+	}
+	protocol := pkt.NetworkProtocolNumber
+	data := pkt.ToBuffer()
 	pkt.DecRef()
-	return v, nil
-}
+	defer data.Release()
 
-// encodePkt encodes packet for fd side.
-func encodePkt(pkt *stack.PacketBuffer, noPacketInfo bool) *buffer.View {
-	var view *buffer.View
-
-	// Packet information.
 	if !noPacketInfo {
-		view = buffer.NewView(PacketInfoHeaderSize + pkt.Size())
-		view.Grow(PacketInfoHeaderSize)
-		hdr := PacketInfoHeader(view.AsSlice())
-		hdr.Encode(&PacketInfoFields{
-			Protocol: pkt.NetworkProtocolNumber,
-		})
-		pktView := pkt.ToView()
-		view.Write(pktView.AsSlice())
-		pktView.Release()
-	} else {
-		view = pkt.ToView()
+		fields := PacketInfoFields{Protocol: protocol}
+		if size < PacketInfoHeaderSize+data.Size() {
+			fields.Flags = linux.TUN_PKT_STRIP
+		}
+		view := buffer.NewViewSize(PacketInfoHeaderSize)
+		PacketInfoHeader(view.AsSlice()).Encode(&fields)
+		data.Prepend(view)
 	}
-
-	return view
+	n, err := data.ReadToWriter(dst, size)
+	// The packet information header must be copied in full. A short copy
+	// after the header can still report the number of bytes transferred.
+	if !noPacketInfo && n < PacketInfoHeaderSize {
+		return 0, linuxerr.EFAULT
+	}
+	return n, err
 }
 
 // Name returns the name of the attached network interface. Empty string if

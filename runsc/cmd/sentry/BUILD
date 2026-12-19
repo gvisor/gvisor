@@ -6,11 +6,23 @@ package(
     licenses = ["notice"],
 )
 
+filegroup(
+    name = "go_export_sources",
+    srcs = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
+    visibility = ["//:__pkg__"],
+)
+
 go_binary(
     name = "gvisor_sentry",
     srcs = ["sentry_main.go"],
     noasan = True,
     pure = True,
+    # LINT.IfChange
+    static_gomaxprocs = 8,
+    # LINT.ThenChange(../../sandbox/sandbox.go)
     visibility = ["//visibility:public"],
     x_defs = {"gvisor.dev/gvisor/runsc/version.version": "{STABLE_VERSION}"},
     deps = [
@@ -26,6 +38,9 @@ go_binary(
     noasan = True,
     race = "on",
     static = True,
+    # LINT.IfChange
+    static_gomaxprocs = 8,
+    # LINT.ThenChange(../../sandbox/sandbox.go)
     visibility = [
         "//:__pkg__",
         "//debian:__pkg__",
@@ -82,6 +97,9 @@ go_binary(
     nogo = False,
     pure = False,
     static = True,
+    # LINT.IfChange
+    static_gomaxprocs = 8,
+    # LINT.ThenChange(../../sandbox/sandbox.go)
     tags = ["network_plugins"],
     visibility = ["//visibility:public"],
     x_defs = {"gvisor.dev/gvisor/runsc/version.version": "{STABLE_VERSION}"},

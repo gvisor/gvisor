@@ -852,6 +852,9 @@ func (fd *FileDescription) GetXattr(ctx context.Context, opts *GetXattrOptions) 
 // SetXattr changes the value associated with the given extended attribute for
 // the file represented by fd.
 func (fd *FileDescription) SetXattr(ctx context.Context, opts *SetXattrOptions) error {
+	if err := validateSetXattrOptions(opts); err != nil {
+		return err
+	}
 	if fd.opts.UseDentryMetadata {
 		vfsObj := fd.vd.mount.vfs
 		rp := vfsObj.getResolvingPath(auth.CredentialsFromContext(ctx), &PathOperation{
@@ -1076,11 +1079,19 @@ func (fd *FileDescription) SetAsyncHandler(newHandler func() FileAsync) (FileAsy
 	return fd.asyncHandler, nil
 }
 
+const copyRegularFileDataBufSize = 32 * 1024 // arbitrary
+
+var copyRegularFileDataBufPool = sync.Pool{
+	New: func() any { return new([copyRegularFileDataBufSize]byte) },
+}
+
 // CopyRegularFileData copies data from srcFD to dstFD until reading from srcFD
 // returns EOF or an error. It returns the number of bytes copied.
 func CopyRegularFileData(ctx context.Context, dstFD, srcFD *FileDescription) (int64, error) {
 	done := int64(0)
-	buf := usermem.BytesIOSequence(make([]byte, 32*1024)) // arbitrary buffer size
+	bufPtr := copyRegularFileDataBufPool.Get().(*[copyRegularFileDataBufSize]byte)
+	defer copyRegularFileDataBufPool.Put(bufPtr)
+	buf := usermem.BytesIOSequence(bufPtr[:])
 	for {
 		readN, readErr := srcFD.Read(ctx, buf, ReadOptions{})
 		if readErr != nil && readErr != io.EOF {

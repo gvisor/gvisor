@@ -167,6 +167,7 @@ go_library(
         "landlock_gate.go",
         "landlock_key_atomicptrmap_unsafe.go",
         "landlock_object.go",
+        "landlock_open.go",
         "landlock_ruleset.go",
         "lock.go",
         "mount.go",
@@ -235,6 +236,7 @@ go_test(
         "file_description_impl_util_test.go",
         "mount_test.go",
         "posix_acl_test.go",
+        "save_restore_test.go",
     ],
     embed = [":vfs"],
     deps = [
