@@ -303,6 +303,50 @@ func TestAttrView(t *testing.T) {
 	}
 }
 
+func TestAttr(t *testing.T) {
+	for _, test := range []struct {
+		desc   string
+		atype  uint16
+		values [][]byte
+		want   []byte
+	}{
+		{
+			desc:  "empty",
+			atype: 1,
+			want: []byte{
+				0x04, 0x00, // Length
+				0x01, 0x00, // Type
+			},
+		},
+		{
+			desc:   "padded",
+			atype:  2,
+			values: [][]byte{{0x30}, {0x31}},
+			want: []byte{
+				0x06, 0x00, // Length
+				0x02, 0x00, // Type
+				0x30, 0x31, 0x00, 0x00, // Data with 2 bytes padding
+			},
+		},
+		{
+			desc:   "nested",
+			atype:  3 | linux.NLA_F_NESTED,
+			values: [][]byte{nlmsg.Attr(4, []byte{0x30})},
+			want: []byte{
+				0x0c, 0x00, // Length
+				0x03, 0x80, // Type
+				0x05, 0x00, // Nested length
+				0x04, 0x00, // Nested type
+				0x30, 0x00, 0x00, 0x00, // Nested data with 3 bytes padding
+			},
+		},
+	} {
+		if got := nlmsg.Attr(test.atype, test.values...); !bytes.Equal(got, test.want) {
+			t.Errorf("%v: got %v, want %v", test.desc, got, test.want)
+		}
+	}
+}
+
 type bytesViewTest[T any] struct {
 	desc  string
 	input nlmsg.BytesView

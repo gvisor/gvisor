@@ -16,6 +16,7 @@
 package nlmsg
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -236,6 +237,15 @@ func (n *NestedAttr) PutAttrString(atype uint16, s string) {
 	m.PutAttrString(atype, s)
 	// m.buf may have been reallocated in PutAttrString, so update the NestedAttr.
 	*n = m.buf
+}
+
+// Attr returns a serialized, aligned netlink attribute of type atype whose
+// value is the concatenation of values. A value may itself be a sequence of
+// serialized attributes, making a nested attribute.
+func Attr(atype uint16, values ...[]byte) []byte {
+	var n NestedAttr
+	n.PutAttr(atype, primitive.AsByteSlice(bytes.Join(values, nil)))
+	return n
 }
 
 // MessageSet contains a series of netlink messages.
