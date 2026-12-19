@@ -106,6 +106,14 @@ func (s *subprocess) alive() bool {
 	if s.dead.Load() {
 		return false
 	}
+	if s.syscallThread == nil || s.syscallThread.thread == nil {
+		s.markDead()
+		return false
+	}
+	if s.syscallThread.thread.isReaped() {
+		s.markDead()
+		return false
+	}
 
 	// Wait4 doesn't support WNOWAIT, but here is no other way to find out
 	// whether a process exited or was stopped by ptrace.
@@ -123,12 +131,16 @@ func (s *subprocess) alive() bool {
 	if errno == 0 && siginfo.Code != linux.CLD_EXITED && siginfo.Code != linux.CLD_KILLED {
 		return true
 	}
+	if errno == unix.ECHILD {
+		s.syscallThread.thread.markReaped()
+		s.markDead()
+		return false
+	}
 
 	// The process is dead, let's collect its zombie.
-	wstatus := unix.WaitStatus(0)
-	pid, err := unix.Wait4(int(s.syscallThread.thread.tid), &wstatus, unix.WNOHANG, nil)
+	pid, wstatus, err := s.syscallThread.thread.reapNoHang()
 	log.Warningf("the subprocess %d exited (status: %d, err %s)", pid, wstatus, err)
-	s.dead.Store(true)
+	s.markDead()
 	return false
 }
 

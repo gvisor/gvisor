@@ -91,6 +91,12 @@ type thread struct {
 	// These are used for the register set for system calls.
 	initRegs arch.Registers
 
+	// reapMu serializes reaping tid with signaling it so kill() never signals
+	// a PID after Wait4 has reaped it and made the PID eligible for reuse.
+	reapMu sync.Mutex
+	// +checklocks:reapMu
+	reaped bool
+
 	logPrefix atomic.Pointer[string]
 }
 
@@ -215,6 +221,36 @@ func initSeccompNotify() {
 	}
 }
 
+// cleanupSyscallThreadInit tears down a partially initialized syscallThread
+// after detach or the initial seccomp-notify wait fails. If the stub may still
+// be ptrace-attached, the caller must remain locked to the original tracer OS
+// thread so detachAndReap can detach past ptrace stops (such as
+// PTRACE_EVENT_EXIT).
+//
+// +checklocks:s.syscallThreadMu
+func (s *subprocess) cleanupSyscallThreadInit(t *syscallThread, kill bool) {
+	s.markDead()
+	closeSeccompNotifyFD(&t.seccompNotify)
+	if t.sentryAddr != 0 {
+		_ = hostsyscall.RawSyscallErrno(
+			unix.SYS_MUNMAP,
+			t.sentryAddr,
+			syscallThreadMessageSize,
+			0)
+	}
+	if t.thread.detachAndReap(kill) {
+		s.memoryFile.DecRef(t.stackRange)
+		s.sysmsgStackPool.Put(t.thread.sysmsgStackID)
+	} else {
+		t.thread.Warningf("Cannot confirm stub exit after detach failure, keeping %v and stack ID %d out of use", t.stackRange, t.thread.sysmsgStackID)
+	}
+	s.syscallThread = nil
+}
+
+// initSyscallThread initializes and detaches ptrace from the syscall thread
+// while the caller remains locked to the original tracer OS thread.
+// Callers must follow a successful call with waitSyscallThreadReady after
+// releasing the OS thread.
 func (s *subprocess) initSyscallThread(ptraceThread *thread, seccompNotify bool) error {
 	s.syscallThreadMu.Lock()
 	defer s.syscallThreadMu.Unlock()
@@ -232,12 +268,39 @@ func (s *subprocess) initSyscallThread(ptraceThread *thread, seccompNotify bool)
 	}
 
 	if err := t.init(seccompNotify); err != nil {
+		// t.init already ran t.destroy() on error; still detach and reap the
+		// stub on this tracer OS thread so it cannot remain at a ptrace stop.
+		s.markDead()
+		ptraceThread.detachAndReap(!errors.Is(err, unix.ESRCH))
 		return fmt.Errorf("failed to create a syscall thread: %w", err)
 	}
 	s.syscallThread = &t
 
-	s.syscallThread.detach()
+	if err := s.syscallThread.detachPtrace(); err != nil {
+		s.cleanupSyscallThreadInit(&t, !errors.Is(err, unix.ESRCH))
+		return fmt.Errorf("failed to detach syscall thread: %w", err)
+	}
 
+	return nil
+}
+
+// waitSyscallThreadReady waits for the detached syscall thread to enter its
+// seccomp-notify loop. Must be called after releasing the tracer OS thread.
+func (s *subprocess) waitSyscallThreadReady() error {
+	s.syscallThreadMu.Lock()
+	defer s.syscallThreadMu.Unlock()
+
+	t := s.syscallThread
+	if t == nil || t.seccompNotify.Load() < 0 {
+		return nil
+	}
+	if err := t.waitForSeccompNotify(); err != nil {
+		// ptrace is already detached and waitForSeccompNotify has already
+		// signaled the stub if needed; confirm terminal exit before releasing
+		// the backing pages.
+		s.cleanupSyscallThreadInit(t, !errors.Is(err, unix.ESRCH))
+		return fmt.Errorf("failed to detach syscall thread: %w", err)
+	}
 	return nil
 }
 
@@ -268,97 +331,184 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
 		}
 		return
 	}
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	if err := s.syscallThread.attach(); err != nil {
-		handlePtraceSyscallRequestError(req, err.Error())
-		return
-	}
-	defer s.syscallThread.detach()
+	var (
+		createdThread *thread
+		attachErr     error
+		reqErr        error
+		detachErr     error
+	)
 
-	ptraceThread := s.syscallThread.thread
+	func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 
-	switch r := req.(type) {
-	case requestThread:
-		t, err := ptraceThread.clone()
+		attached, err := s.syscallThread.attach()
 		if err != nil {
-			handlePtraceSyscallRequestError(req, "error initializing thread: %v", err)
-			return
-		}
-
-		// Since the new thread was created with
-		// clone(CLONE_PTRACE), it will begin execution with
-		// SIGSTOP pending and with this thread as its tracer.
-		// (Hopefully nobody tgkilled it with a signal <
-		// SIGSTOP before the SIGSTOP was delivered, in which
-		// case that signal would be delivered before SIGSTOP.)
-		if sig, err := t.wait(stopped); err != nil || sig != unix.SIGSTOP {
-			handlePtraceSyscallRequestError(req, "error waiting for new clone: expected SIGSTOP, got %v (err: %v)", sig, err)
-			return
-		}
-
-		t.initRegs = ptraceThread.initRegs
-		// Set the parent death signal to SIGKILL.
-		_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
-			arch.SyscallArgument{Value: linux.PR_SET_PDEATHSIG},
-			arch.SyscallArgument{Value: uintptr(unix.SIGKILL)},
-			arch.SyscallArgument{Value: 0},
-			arch.SyscallArgument{Value: 0},
-			arch.SyscallArgument{Value: 0},
-			arch.SyscallArgument{Value: 0},
-		)
-		if err != nil {
-			handlePtraceSyscallRequestError(req, "prctl: %v", err)
-			return
-		}
-
-		// Enable syscall user dispatch for trapping guest system calls.
-		// This mechanism, introduced in kernel 5.11, is generally more
-		// efficient than seccomp. On old kernels, syscalls will be
-		// trapped by seccomp.
-		_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
-			arch.SyscallArgument{Value: unix.PR_SET_SYSCALL_USER_DISPATCH},
-			arch.SyscallArgument{Value: unix.PR_SYS_DISPATCH_ON},
-			arch.SyscallArgument{Value: stubStart},
-			arch.SyscallArgument{Value: stubROMapEnd - stubStart},
-			arch.SyscallArgument{Value: 0})
-		if err != nil {
-			if errors.Is(err, unix.EINVAL) {
-				syscallUserDispatchLogOnce.Do(func() {
-					log.Infof("PERF: PR_SET_SYSCALL_USER_DISPATCH isn't supported. User syscalls will be trapped by seccomp.")
-				})
+			attachErr = err
+			if attached {
+				// PTRACE_ATTACH succeeded before a subsequent step failed;
+				// detach and reap on this tracer OS thread so the stub cannot
+				// remain stopped at a ptrace stop (such as PTRACE_EVENT_EXIT).
+				s.markDead()
+				s.syscallThread.thread.detachAndReap(!errors.Is(err, unix.ESRCH))
+			} else if errors.Is(err, unix.ESRCH) {
+				s.markDead()
 			} else {
-				handlePtraceSyscallRequestError(req, "prctl: %v", err)
-				return
+				s.syscallThread.kill()
+			}
+			return
+		}
+
+		ptraceThread := s.syscallThread.thread
+
+		switch req.(type) {
+		case requestThread:
+			createdThread, reqErr = s.cloneSysmsgThreadLocked(ptraceThread)
+		case requestStub:
+			createdThread, reqErr = ptraceThread.createStub()
+			if reqErr != nil {
+				reqErr = fmt.Errorf("unable to create a stub process: %w", reqErr)
 			}
 		}
 
-		id, ok := s.sysmsgStackPool.Get()
-		if !ok {
-			handlePtraceSyscallRequestError(req, "unable to allocate a sysmsg stub thread")
+		// Finish detaching the parent before handing the new child to the
+		// requester. If detach fails and kills the parent, the requester must
+		// not already be tracing a child that could receive PDEATHSIG.
+		// Keep cleanup on this tracer OS thread if detach fails so a ptrace
+		// stop (such as PTRACE_EVENT_EXIT) is detached and reaped here.
+		if detachErr = s.syscallThread.detachPtrace(); detachErr != nil {
+			log.Warningf("systrap: syscallThread.detach failed: %v", detachErr)
+			s.markDead()
+			ptraceThread.detachAndReap(!errors.Is(detachErr, unix.ESRCH))
 			return
 		}
-		t.sysmsgStackID = id
+	}()
 
-		if e := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(t.tgid), uintptr(t.tid), uintptr(unix.SIGSTOP)); e != 0 {
-			handlePtraceSyscallRequestError(req, "tkill failed: %v", e)
-			return
-		}
-
-		// Detach the thread.
-		t.detach()
-
-		// Return the thread.
-		r.thread <- t
-	case requestStub:
-		t, err := ptraceThread.createStub()
-		if err != nil {
-			handlePtraceSyscallRequestError(req, "unable to create a stub process: %v", err)
-			return
-		}
-		r.done <- t
-
+	if attachErr != nil {
+		handlePtraceSyscallRequestError(req, attachErr.Error())
+		return
 	}
+
+	if detachErr == nil && s.syscallThread.seccompNotify.Load() >= 0 {
+		if detachErr = s.syscallThread.waitForSeccompNotify(); detachErr != nil {
+			log.Warningf("systrap: syscallThread.detach failed: %v", detachErr)
+			// ptrace is already detached and waitForSeccompNotify has signaled
+			// the stub if needed; reap it now so release doesn't see a zombie.
+			s.syscallThread.thread.detachAndReap(false)
+		}
+	}
+
+	if detachErr != nil {
+		if createdThread != nil {
+			switch req.(type) {
+			case requestThread:
+				s.sysmsgStackPool.Put(createdThread.sysmsgStackID)
+			case requestStub:
+				createdThread.killAndReap()
+			}
+		}
+		if reqErr != nil {
+			handlePtraceSyscallRequestError(req, "%v (detach also failed: %v)", reqErr, detachErr)
+		} else {
+			handlePtraceSyscallRequestError(req, "syscallThread detach failed: %v", detachErr)
+		}
+		return
+	}
+
+	if reqErr != nil {
+		handlePtraceSyscallRequestError(req, "%v", reqErr)
+		return
+	}
+
+	switch r := req.(type) {
+	case requestThread:
+		r.thread <- createdThread
+	case requestStub:
+		r.done <- createdThread
+	}
+}
+
+func (s *subprocess) cloneSysmsgThreadLocked(ptraceThread *thread) (*thread, error) {
+	t, err := ptraceThread.clone()
+	if err != nil {
+		return nil, fmt.Errorf("error initializing thread: %w", err)
+	}
+	detached := false
+	defer func() {
+		if !detached {
+			// t was cloned with CLONE_PTRACE (inheriting PTRACE_O_TRACEEXIT),
+			// so this OS thread is its tracer. Detach it before returning so
+			// it cannot stay stuck in a ptrace stop (which would also block
+			// reaping the thread-group leader if the stub dies).
+			if err := t.detach(); err != nil {
+				t.detachAndReap(false)
+			}
+		}
+	}()
+
+	// Since the new thread was created with
+	// clone(CLONE_PTRACE), it will begin execution with
+	// SIGSTOP pending and with this thread as its tracer.
+	// (Hopefully nobody tgkilled it with a signal <
+	// SIGSTOP before the SIGSTOP was delivered, in which
+	// case that signal would be delivered before SIGSTOP.)
+	if sig, err := t.wait(stopped); err != nil || sig != unix.SIGSTOP {
+		return nil, fmt.Errorf("error waiting for new clone: expected SIGSTOP, got %v (err: %w)", sig, err)
+	}
+
+	t.initRegs = ptraceThread.initRegs
+	// Set the parent death signal to SIGKILL.
+	_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
+		arch.SyscallArgument{Value: linux.PR_SET_PDEATHSIG},
+		arch.SyscallArgument{Value: uintptr(unix.SIGKILL)},
+		arch.SyscallArgument{Value: 0},
+		arch.SyscallArgument{Value: 0},
+		arch.SyscallArgument{Value: 0},
+		arch.SyscallArgument{Value: 0},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("prctl: %w", err)
+	}
+
+	// Enable syscall user dispatch for trapping guest system calls.
+	// This mechanism, introduced in kernel 5.11, is generally more
+	// efficient than seccomp. On old kernels, syscalls will be
+	// trapped by seccomp.
+	_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_PRCTL,
+		arch.SyscallArgument{Value: unix.PR_SET_SYSCALL_USER_DISPATCH},
+		arch.SyscallArgument{Value: unix.PR_SYS_DISPATCH_ON},
+		arch.SyscallArgument{Value: stubStart},
+		arch.SyscallArgument{Value: stubROMapEnd - stubStart},
+		arch.SyscallArgument{Value: 0})
+	if err != nil {
+		if errors.Is(err, unix.EINVAL) {
+			syscallUserDispatchLogOnce.Do(func() {
+				log.Infof("PERF: PR_SET_SYSCALL_USER_DISPATCH isn't supported. User syscalls will be trapped by seccomp.")
+			})
+		} else {
+			return nil, fmt.Errorf("prctl: %w", err)
+		}
+	}
+
+	id, ok := s.sysmsgStackPool.Get()
+	if !ok {
+		return nil, fmt.Errorf("unable to allocate a sysmsg stub thread")
+	}
+	t.sysmsgStackID = id
+
+	if e := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(t.tgid), uintptr(t.tid), uintptr(unix.SIGSTOP)); e != 0 {
+		s.sysmsgStackPool.Put(t.sysmsgStackID)
+		return nil, fmt.Errorf("tkill failed: %w", e)
+	}
+
+	// Detach the thread.
+	if err := t.detach(); err != nil {
+		s.sysmsgStackPool.Put(t.sysmsgStackID)
+		return nil, fmt.Errorf("detach failed: %w", err)
+	}
+	detached = true
+
+	return t, nil
 }
 
 // newSubprocess returns a usable subprocess.
@@ -398,17 +548,25 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 		sysmsgThreads:     make(map[uint32]*sysmsgThread),
 	}
 	sp.subprocessRefs.InitRefs()
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
+	var err error
+	func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
 
-	// Initialize the syscall thread.
-	ptraceThread, err := create()
+		// Initialize the syscall thread.
+		var ptraceThread *thread
+		ptraceThread, err = create()
+		if err != nil {
+			return
+		}
+		sp.sysmsgInitRegs = ptraceThread.initRegs
+
+		err = sp.initSyscallThread(ptraceThread, seccompNotify)
+	}()
 	if err != nil {
 		return nil, err
 	}
-	sp.sysmsgInitRegs = ptraceThread.initRegs
-
-	if err := sp.initSyscallThread(ptraceThread, seccompNotify); err != nil {
+	if err := sp.waitSyscallThreadReady(); err != nil {
 		return nil, err
 	}
 
@@ -545,10 +703,24 @@ func (s *subprocess) release() {
 		globalPool.markAvailable(s)
 		return
 	}
+	s.syscallThreadMu.Lock()
+	defer s.syscallThreadMu.Unlock()
 	if s.syscallThread != nil {
 		closeSeccompNotifyFD(&s.syscallThread.seccompNotify)
-		wstatus := unix.WaitStatus(0)
-		unix.Wait4(int(s.syscallThread.thread.tid), &wstatus, unix.WNOHANG, nil)
+		if s.syscallThread.thread != nil {
+			pid, wstatus, err := s.syscallThread.thread.reapNoHang()
+			if err == nil && pid == int(s.syscallThread.thread.tid) && !wstatus.Exited() && !wstatus.Signaled() {
+				s.syscallThread.thread.Warningf("release observed non-terminal wait status %v", wstatus)
+			}
+		}
+	}
+}
+
+// markDead marks the subprocess dead and wakes any sleeping contexts without
+// signaling the stub process or acquiring aliveMu.
+func (s *subprocess) markDead() {
+	if s.dead.CompareAndSwap(false, true) {
+		s.wakeAllContexts()
 	}
 }
 
@@ -589,10 +761,11 @@ func (s *subprocess) kill() {
 	}
 }
 
-// attach attaches to the thread.
-func (t *thread) attach() error {
+// attachWithState attaches to t and reports whether PTRACE_ATTACH succeeded
+// (meaning t may still be traced by the current OS thread if err != nil).
+func (t *thread) attachWithState() (bool, error) {
 	if errno := hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_ATTACH, uintptr(t.tid), 0); errno != 0 {
-		return fmt.Errorf("unable to attach: %v", errno)
+		return false, fmt.Errorf("unable to attach: %w", errno)
 	}
 
 	// PTRACE_ATTACH sends SIGSTOP, and wakes the tracee if it was already
@@ -600,13 +773,19 @@ func (t *thread) attach() error {
 	// newSubprocess), so we always expect to see signal-delivery-stop with
 	// SIGSTOP.
 	if sig, err := t.wait(stopped); err != nil {
-		return fmt.Errorf("wait failed: %w", err)
+		return true, fmt.Errorf("wait failed: %w", err)
 	} else if sig != unix.SIGSTOP {
-		return fmt.Errorf("wait failed: expected SIGSTOP, got %v", sig)
+		return true, fmt.Errorf("wait failed: expected SIGSTOP, got %v", sig)
 	}
 
 	// Initialize options.
-	return t.init()
+	return true, t.init()
+}
+
+// attach attaches to the thread.
+func (t *thread) attach() error {
+	_, err := t.attachWithState()
+	return err
 }
 
 func (t *thread) grabInitRegs() {
@@ -622,13 +801,19 @@ func (t *thread) grabInitRegs() {
 	t.initRegs.SetStackPointer(0)
 }
 
+// detachWithSignal detaches from the thread, delivering sig (0 for none).
+func (t *thread) detachWithSignal(sig unix.Signal) error {
+	if errno := hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(t.tid), 0, uintptr(sig), 0, 0); errno != 0 {
+		return fmt.Errorf("can't detach thread: %w", errno)
+	}
+	return nil
+}
+
 // detach detaches from the thread.
 //
 // Because the SIGSTOP is not suppressed, the thread will enter group-stop.
-func (t *thread) detach() {
-	if errno := hostsyscall.RawSyscallErrno6(unix.SYS_PTRACE, unix.PTRACE_DETACH, uintptr(t.tid), 0, uintptr(unix.SIGSTOP), 0, 0); errno != 0 {
-		panic(fmt.Sprintf("can't detach new clone: %v", errno))
-	}
+func (t *thread) detach() error {
+	return t.detachWithSignal(unix.SIGSTOP)
 }
 
 // waitOutcome is used for wait below.
@@ -717,6 +902,9 @@ func (t *thread) wait(outcome waitOutcome) (unix.Signal, error) {
 			// Wait was interrupted; wait again.
 			continue
 		} else if err != nil {
+			if err == unix.ECHILD {
+				t.markReaped()
+			}
 			return 0, fmt.Errorf("ptrace wait failed: %w", err)
 		}
 		if int(r) != int(t.tid) {
@@ -725,6 +913,9 @@ func (t *thread) wait(outcome waitOutcome) (unix.Signal, error) {
 		switch outcome {
 		case stopped:
 			if !status.Stopped() {
+				if status.Exited() || status.Signaled() {
+					t.markReaped()
+				}
 				return 0, fmt.Errorf("ptrace status unexpected: got %v, wanted stopped (%w)", status, errDeadSubprocess)
 			}
 			stopSig := status.StopSignal()
@@ -744,6 +935,7 @@ func (t *thread) wait(outcome waitOutcome) (unix.Signal, error) {
 			if !status.Exited() && !status.Signaled() {
 				return 0, fmt.Errorf("ptrace status unexpected: got %v, wanted exited", status)
 			}
+			t.markReaped()
 			return unix.Signal(status.ExitStatus()), nil
 		default:
 			// Should not happen.
@@ -752,9 +944,113 @@ func (t *thread) wait(outcome waitOutcome) (unix.Signal, error) {
 	}
 }
 
-// kill kills the thread.
+func (t *thread) markReaped() {
+	t.reapMu.Lock()
+	t.reaped = true
+	t.reapMu.Unlock()
+}
+
+func (t *thread) isReaped() bool {
+	t.reapMu.Lock()
+	reaped := t.reaped
+	t.reapMu.Unlock()
+	return reaped
+}
+
+// reapNoHang attempts a non-blocking Wait4 on t while holding reapMu so
+// concurrent kill() calls cannot signal t.tid after it has been reaped.
+// Only a terminal wait status (Exited or Signaled) or ECHILD records t as
+// reaped; a non-terminal ptrace stop leaves t.reaped false.
+func (t *thread) reapNoHang() (int, unix.WaitStatus, error) {
+	t.reapMu.Lock()
+	defer t.reapMu.Unlock()
+	if t.reaped {
+		return 0, 0, unix.ECHILD
+	}
+	var wstatus unix.WaitStatus
+	pid, err := unix.Wait4(int(t.tid), &wstatus, unix.WNOHANG, nil)
+	if (pid == int(t.tid) && (wstatus.Exited() || wstatus.Signaled())) || err == unix.ECHILD {
+		t.reaped = true
+	}
+	return pid, wstatus, err
+}
+
+// kill kills the thread if it has not already been reaped.
 func (t *thread) kill() {
+	t.reapMu.Lock()
+	defer t.reapMu.Unlock()
+	if t.reaped {
+		return
+	}
 	unix.Tgkill(int(t.tgid), int(t.tid), unix.Signal(unix.SIGKILL))
+}
+
+// detachAndReap detaches t (if still traced by the current OS thread),
+// terminates it with SIGKILL when kill is true (or if a non-exit ptrace stop
+// is observed), and waits until Wait4 reaps a terminal exit status or returns
+// ECHILD.
+//
+// Precondition: if t may still be ptrace-attached, the calling goroutine must
+// remain locked to the original tracer OS thread so PTRACE_DETACH can resume
+// ptrace stops (including PTRACE_EVENT_EXIT).
+func (t *thread) detachAndReap(kill bool) bool {
+	if t.isReaped() {
+		return true
+	}
+	if kill {
+		t.kill()
+	}
+	// If t is already stopped in a ptrace stop (including a PTRACE_EVENT_EXIT
+	// whose wait status was already consumed by an earlier Wait4), detaching
+	// with signal 0 releases it so it can finish exiting. For an untraced or
+	// non-existent TID, PTRACE_DETACH returns ESRCH without signaling anything.
+	_ = t.detachWithSignal(0)
+
+	var status unix.WaitStatus
+	for {
+		r, err := unix.Wait4(int(t.tid), &status, unix.WALL, nil)
+		if err == unix.EINTR || err == unix.EAGAIN {
+			continue
+		}
+		if err == unix.ECHILD {
+			t.markReaped()
+			return true
+		}
+		if err != nil || int(r) != int(t.tid) {
+			return false
+		}
+		if status.Exited() || status.Signaled() {
+			t.markReaped()
+			return true
+		}
+		if !status.Stopped() {
+			continue
+		}
+		isExitStop := status.StopSignal() == unix.SIGTRAP && status.TrapCause() == unix.PTRACE_EVENT_EXIT
+		if !isExitStop {
+			// Queue SIGKILL before detaching so a still-live tracee cannot
+			// resume executing user code after PTRACE_DETACH.
+			t.kill()
+		}
+		if err := t.detachWithSignal(0); err != nil {
+			if isExitStop && errors.Is(err, unix.ESRCH) {
+				// A tracee at PTRACE_EVENT_EXIT can only be resumed by its
+				// original tracer thread; looping back to blocking Wait4 from
+				// a non-tracer thread would block forever.
+				pid, ws, rerr := t.reapNoHang()
+				return (pid == int(t.tid) && (ws.Exited() || ws.Signaled())) || rerr == unix.ECHILD
+			}
+			if !isExitStop {
+				t.kill()
+			}
+		}
+	}
+}
+
+// killAndReap terminates t (if not already reaped) and waits until it has
+// exited and been reaped, reporting whether t is confirmed gone.
+func (t *thread) killAndReap() bool {
+	return t.detachAndReap(true)
 }
 
 // destroy kills and waits on the thread.
@@ -763,9 +1059,7 @@ func (t *thread) kill() {
 // will typically cause the death of the parent. This is a utility method for
 // manually created threads.
 func (t *thread) destroy() {
-	t.detach()
-	unix.Tgkill(int(t.tgid), int(t.tid), unix.Signal(unix.SIGKILL))
-	t.wait(killed)
+	t.killAndReap()
 }
 
 // init initializes trace options.
