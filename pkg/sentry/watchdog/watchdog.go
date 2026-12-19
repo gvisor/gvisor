@@ -146,9 +146,9 @@ type Watchdog struct {
 	// lastStackDump tracks the last time a stack dump was generated to prevent
 	// spamming the log.
 	//
-	// The monitoring goroutine owns it after Start. Before the first Start,
-	// waitForStart may access it with mu held and startCalled false. checklocks
-	// cannot express this conditional goroutine/mutex ownership.
+	// The monitoring goroutine owns it after Start. waitForStart may
+	// access it with mu held before Start. checklocks cannot express this
+	// conditional goroutine/mutex ownership.
 	lastStackDump time.Time
 
 	// lastRun is the CPU-clock time of the last monitoring pass.
@@ -166,11 +166,10 @@ type Watchdog struct {
 	// +checklocks:mu
 	running bool
 
-	// startCalled is true if Start has ever been called. It remains true
-	// even if Stop is called.
+	// startupDone is closed and cleared when startup completes.
 	//
 	// +checklocks:mu
-	startCalled bool
+	startupDone chan struct{}
 }
 
 type offender struct {
@@ -190,13 +189,47 @@ func New(k *kernel.Kernel, opts Opts) *Watchdog {
 		done:      make(chan struct{}),
 	}
 
-	// Handle StartupTimeout if it exists.
 	if w.StartupTimeout > 0 {
-		log.Infof("Watchdog waiting %v for startup", w.StartupTimeout)
-		go w.waitForStart() // S/R-SAFE: watchdog is stopped during save and restarted after restore.
+		w.watchStartup("Watchdog.Start() not called")
 	}
 
 	return w
+}
+
+// WatchRestore starts a startup deadline for kernel restore. The returned
+// function cancels the deadline and can be called more than once.
+func WatchRestore(timeout time.Duration) func() {
+	w := &Watchdog{Opts: Opts{
+		StartupTimeout:       timeout,
+		StartupTimeoutAction: DefaultOpts.StartupTimeoutAction,
+	}}
+	w.watchStartup("Kernel restore did not complete")
+	return w.MarkStartupComplete
+}
+
+// watchStartup starts a one-shot startup watchdog before w is shared.
+func (w *Watchdog) watchStartup(timeoutMessage string) {
+	log.Infof("Watchdog waiting %v for startup", w.StartupTimeout)
+	done := make(chan struct{})
+	w.mu.Lock()
+	w.startupDone = done
+	w.mu.Unlock()
+	go w.waitForStart(done, timeoutMessage) // S/R-SAFE: startup completes before save.
+}
+
+// MarkStartupComplete satisfies the startup watchdog without starting task monitoring.
+func (w *Watchdog) MarkStartupComplete() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.markStartupCompleteLocked()
+}
+
+// +checklocks:w.mu
+func (w *Watchdog) markStartupCompleteLocked() {
+	if w.startupDone != nil {
+		close(w.startupDone)
+		w.startupDone = nil
+	}
 }
 
 // Start starts the watchdog.
@@ -205,7 +238,7 @@ func New(k *kernel.Kernel, opts Opts) *Watchdog {
 func (w *Watchdog) Start() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.startCalled = true
+	w.markStartupCompleteLocked()
 
 	if w.running {
 		return
@@ -244,21 +277,25 @@ func (w *Watchdog) Stop() {
 	log.Infof("Watchdog stopped")
 }
 
-// waitForStart waits for Start to be called and takes action if it does not
-// happen within the startup timeout.
-func (w *Watchdog) waitForStart() {
-	<-time.After(w.StartupTimeout)
+func (w *Watchdog) waitForStart(done <-chan struct{}, timeoutMessage string) {
+	timer := time.NewTimer(w.StartupTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+	}
+
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.startCalled {
-		// We are fine.
+	if w.startupDone == nil {
 		return
 	}
 
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeWatchdogStuckStartup)
 
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "Watchdog.Start() not called within %s", w.StartupTimeout)
+	fmt.Fprintf(&buf, "%s within %s", timeoutMessage, w.StartupTimeout)
 	var stuckTasks map[int64]struct{}
 	forceStackDump := false
 	w.doAction(w.StartupTimeoutAction, forceStackDump, stuckTasks, &buf)
@@ -393,9 +430,9 @@ func (w *Watchdog) reportStuckWatchdog() {
 // is not always dumped to the log to prevent log flooding. "forceStack"
 // guarantees that the stack will be dumped regardless.
 //
-// Preconditions: The caller must be the monitoring goroutine, or waitForStart
-// with mu held and startCalled false. checklocks cannot express this
-// conditional goroutine/mutex ownership.
+// Preconditions: The caller must be the monitoring goroutine or
+// waitForStart with mu held before Start. checklocks cannot express
+// this conditional goroutine/mutex ownership.
 func (w *Watchdog) doAction(action Action, forceStack bool, stuckTasks map[int64]struct{}, msg *bytes.Buffer) {
 	switch action {
 	case LogWarning:
