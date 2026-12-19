@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -78,6 +79,139 @@ func TestTaskCPU(t *testing.T) {
 		if test.cpu != assigned {
 			t.Errorf("assignCPU(%v, %v) got %v, want %v", test.mask, test.tid, assigned, test.cpu)
 		}
+	}
+}
+
+func newAIOTestTask(t *testing.T) (context.Context, *Task) {
+	t.Helper()
+	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	ctx := context.WithValue(context.Background(), ktime.CtxRealtimeClock, &ktime.SyntheticClock{})
+	ctx = auth.ContextWithCredentials(ctx, creds)
+	k := &Kernel{tasks: newTaskSet(NewRootPIDNamespace(creds.UserNamespace))}
+	if err := k.vfs.Init(ctx); err != nil {
+		t.Fatalf("vfs.Init: %v", err)
+	}
+	t.Cleanup(func() { k.vfs.Release(ctx) })
+	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: k.tasks.Root}}
+	task := &Task{taskNode: taskNode{tg: tg}, k: k}
+	task.creds.Store(creds)
+	return ctx, task
+}
+
+type aioTestFilesystem struct {
+	kernfs.Filesystem
+}
+
+// MountOptions implements vfs.FilesystemImpl.MountOptions.
+func (*aioTestFilesystem) MountOptions() string { return "" }
+
+func TestAIOKeepsLandlockRulesAfterTaskExit(t *testing.T) {
+	ctx, task := newAIOTestTask(t)
+	vfsObj := task.Kernel().VFS()
+	fs := &aioTestFilesystem{}
+	fs.VFSFilesystem().Init(vfsObj, nil, fs)
+	defer fs.VFSFilesystem().DecRef(ctx)
+	var root kernfs.Dentry
+	root.InitRoot(&fs.Filesystem, kernfs.NewStaticDir(ctx, task.Credentials(), 0, 0, fs.NextIno(), 0755, nil, kernfs.GenericDirectoryFDOptions{}))
+	defer root.DecRef(ctx)
+	mnt := vfsObj.NewDisconnectedMount(fs.VFSFilesystem(), root.VFSDentry(), &vfs.MountOptions{})
+	defer mnt.DecRef(ctx)
+	vd := vfs.MakeVirtualDentry(mnt, root.VFSDentry())
+
+	obj, err := fs.VFSFilesystem().LandlockObject(vd.Dentry())
+	if err != nil {
+		t.Fatalf("LandlockObject: %v", err)
+	}
+	ruleset := vfsObj.NewLandlockRuleset(linux.LANDLOCK_ACCESS_FS_READ_DIR | linux.LANDLOCK_ACCESS_FS_MAKE_REG)
+	ruleset.AddRule(ctx, obj, linux.LANDLOCK_ACCESS_FS_READ_DIR)
+	dom, err := vfs.StackLandlockDomain(nil, ruleset)
+	ruleset.Release(ctx)
+	if err != nil {
+		t.Fatalf("StackLandlockDomain: %v", err)
+	}
+	task.SetLandlockDomain(dom)
+
+	exited := make(chan struct{})
+	task.QueueAIO(func(ctx context.Context) {
+		<-exited
+		submitted := vfs.LandlockDomainOf(auth.CredentialsFromContext(ctx))
+		if err := submitted.CheckAccessFS(ctx, vd, linux.LANDLOCK_ACCESS_FS_READ_DIR, nil); err != nil {
+			t.Errorf("AIO read directory after task exit: %v", err)
+		}
+		if err := submitted.CheckAccessFS(ctx, vd, linux.LANDLOCK_ACCESS_FS_MAKE_REG, nil); err != linuxerr.EACCES {
+			t.Errorf("AIO create file after task exit: got %v, want EACCES", err)
+		}
+	})
+	task.LandlockDomain().DecRef(task)
+	close(exited)
+	task.TaskSet().aioGoroutines.Wait()
+	if vd.Dentry().LookupLandlockObject() != nil {
+		t.Error("AIO retained the Landlock rule after completion")
+	}
+}
+
+func TestAIOKeepsUserNamespaceCharged(t *testing.T) {
+	ctx, task := newAIOTestTask(t)
+	k := task.Kernel()
+	parent := task.Credentials()
+	parent.UserNamespace.SetMaxUserNamespaces(1)
+	if err := k.initNSFSMount(ctx); err != nil {
+		t.Fatalf("initNSFSMount: %v", err)
+	}
+	defer k.nsfsMount.DecRef(ctx)
+
+	child, err := parent.NewChildUserNamespace()
+	if err != nil {
+		t.Fatalf("NewChildUserNamespace: %v", err)
+	}
+	child.SetInode(k.GetNamespaceInode(ctx, child))
+	task.creds.Store(parent.ForkIntoUserNamespace(child))
+
+	release := make(chan struct{})
+	task.QueueAIO(func(ctx context.Context) {
+		<-release
+		if got := auth.CredentialsFromContext(ctx).UserNamespace; got != child {
+			t.Errorf("AIO user namespace = %p, want %p", got, child)
+		}
+	})
+	task.creds.Store(parent)
+	child.DecRef(ctx)
+	sibling, err := parent.NewChildUserNamespace()
+	close(release)
+	k.tasks.aioGoroutines.Wait()
+	if sibling != nil {
+		sibling.Destroy(ctx)
+	}
+	if err != linuxerr.ENOSPC {
+		t.Fatalf("NewChildUserNamespace during AIO: got %v, want ENOSPC", err)
+	}
+	sibling, err = parent.NewChildUserNamespace()
+	if err != nil {
+		t.Fatalf("NewChildUserNamespace after AIO: %v", err)
+	}
+	sibling.Destroy(ctx)
+}
+
+func TestAIOContextSnapshotAllocations(t *testing.T) {
+	task := &Task{}
+	task.creds.Store(auth.NewRootCredentials(auth.NewRootUserNamespace()))
+	live := task.AsyncContext()
+	var snapshot context.Context
+	if got := testing.AllocsPerRun(100, func() {
+		snapshot = task.snapshotAIOContext()
+	}); got > 1 {
+		t.Errorf("AIO context allocations = %g, want at most 1", got)
+	}
+
+	task.creds.Store(auth.NewAnonymousCredentials())
+	if got := auth.CredentialsFromContext(snapshot).EffectiveKUID; got != auth.RootKUID {
+		t.Errorf("AIO effective UID = %d, want %d", got, auth.RootKUID)
+	}
+	if got := auth.CredentialsFromContext(live).EffectiveKUID; got != auth.NobodyKUID {
+		t.Errorf("AsyncContext effective UID = %d, want %d", got, auth.NobodyKUID)
+	}
+	if got := TaskFromContext(snapshot); got != task {
+		t.Errorf("AIO task = %p, want %p", got, task)
 	}
 }
 
@@ -136,6 +270,59 @@ func TestPIDNamespaceLastTID(t *testing.T) {
 	}
 	if got := ns.LastTID(); got != tid {
 		t.Errorf("ns.LastTID() = %d, want %d", got, tid)
+	}
+}
+
+func TestPIDLimitBelowAllocatorCursor(t *testing.T) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	ns := ts.Root
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ns.last = 500
+	ts.PIDMax.Store(303)
+	ns.tasks[300] = &Task{}
+	ns.sessions[301] = &Session{}
+	ns.processGroups[302] = &ProcessGroup{}
+	if tid, err := ns.allocateTID(); err != linuxerr.EAGAIN {
+		t.Fatalf("allocate in exhausted range: got (%d, %v), want EAGAIN", tid, err)
+	}
+	delete(ns.sessions, 301)
+	if tid, err := ns.allocateTID(); err != nil || tid != 301 {
+		t.Fatalf("allocate after releasing session: got (%d, %v), want (301, nil)", tid, err)
+	}
+}
+
+func TestPIDAllocationRollback(t *testing.T) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	parent := newPIDNamespace(ts, ts.Root, nil)
+	parent.ReserveInitTID()
+	child := newPIDNamespace(ts, parent, nil)
+	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: child}}
+	task := &Task{taskNode: taskNode{tg: tg}}
+
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.PIDMax.Store(ReservedPIDs + 1)
+	ts.Root.last = ReservedPIDs
+	ts.Root.tasks[ReservedPIDs] = &Task{}
+	if err := ts.assignTIDsLocked(task); err != linuxerr.EAGAIN {
+		t.Fatalf("allocate with exhausted root namespace: got %v, want EAGAIN", err)
+	}
+	for _, ns := range []*PIDNamespace{child, parent} {
+		if len(ns.tasks) != 0 || len(ns.tids) != 0 || len(ns.tgids) != 0 {
+			t.Errorf("failed allocation left task mappings in namespace %d", ns.ID())
+		}
+	}
+
+	delete(ts.Root.tasks, ReservedPIDs)
+	if err := ts.assignTIDsLocked(task); err != nil {
+		t.Fatalf("allocate after releasing root PID: %v", err)
+	}
+	if got := tg.ID(); got != initTID {
+		t.Errorf("first child PID = %d, want %d", got, initTID)
+	}
+	if got := parent.tids[task]; got != initTID+1 {
+		t.Errorf("PID in parent namespace = %d, want %d", got, initTID+1)
 	}
 }
 

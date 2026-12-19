@@ -505,7 +505,7 @@ func TestTasksOffset(t *testing.T) {
 			// 65537 is 258+65279, a valid continuation for a high PID. It is empty
 			// here only because this fixture has no such PID.
 			name:   "high PID continuation",
-			offset: kernel.TasksLimit + 1,
+			offset: 65537,
 			wants:  nil,
 		},
 		{
@@ -853,6 +853,116 @@ func TestFdInfoRecursion(t *testing.T) {
 	content := string(buf[:n])
 	if !strings.Contains(content, "pos:\t0") {
 		t.Errorf("pos should be 0, got: %q", content)
+	}
+}
+
+func TestTaskLimitWritePermissions(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	user := auth.NewUserCredentials(auth.NobodyKUID, auth.NobodyKGID, nil, nil, s.Creds.UserNamespace)
+	override := user.Fork()
+	override.PermittedCaps = auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	override.EffectiveCaps = override.PermittedCaps
+
+	for _, path := range []string{"/proc/sys/kernel/pid_max", "/proc/sys/kernel/threads-max"} {
+		pop := s.PathOpAtRoot(path)
+		opts := &vfs.OpenOptions{Flags: linux.O_WRONLY}
+		fd, err := s.VFS.OpenAt(s.Ctx, override, pop, opts)
+		if err == nil {
+			fd.DecRef(s.Ctx)
+		}
+		if !linuxerr.Equals(linuxerr.EACCES, err) {
+			t.Errorf("OpenAt(%q) with CAP_DAC_OVERRIDE: got %v, want EACCES", path, err)
+		}
+
+		fd, err = s.VFS.OpenAt(s.Ctx, s.Creds, pop, opts)
+		if err != nil {
+			t.Fatalf("OpenAt(%q) as root: %v", path, err)
+		}
+		src := usermem.BytesIOSequence([]byte("512\n"))
+		if n, err := fd.PWrite(s.Ctx, src, 0, vfs.WriteOptions{}); err != nil || n != src.NumBytes() {
+			t.Errorf("PWrite(%q) as root: got (%d, %v), want (%d, nil)", path, n, err, src.NumBytes())
+		}
+		for _, creds := range []*auth.Credentials{user, override} {
+			ctx := auth.ContextWithCredentials(s.Ctx, creds)
+			if n, err := fd.Write(ctx, src, vfs.WriteOptions{}); n != 0 || !linuxerr.Equals(linuxerr.EPERM, err) {
+				t.Errorf("Write(%q) with effective caps %#x: got (%d, %v), want (0, EPERM)", path, creds.EffectiveCaps, n, err)
+			}
+		}
+		fd.DecRef(s.Ctx)
+	}
+}
+
+func TestTaskLimitAIOWriteUsesSubmitterCredentials(t *testing.T) {
+	nobody := auth.UID(auth.NobodyKUID)
+	for _, tc := range []struct {
+		name       string
+		submitEUID auth.UID
+		runEUID    auth.UID
+		wantWrite  bool
+	}{
+		{name: "raised after submission", submitEUID: nobody, runEUID: auth.RootUID},
+		{name: "dropped after submission", submitEUID: auth.RootUID, runEUID: nobody, wantWrite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := setup(t)
+			defer s.Destroy()
+
+			k := kernel.KernelFromContext(s.Ctx)
+			tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+			task, err := testutil.CreateTask(s.Ctx, "aio", tg, s.MntNs, s.Root, s.Root)
+			if err != nil {
+				t.Fatalf("CreateTask(): %v", err)
+			}
+			const path = "/proc/sys/kernel/threads-max"
+			fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(path), &vfs.OpenOptions{Flags: linux.O_WRONLY})
+			if err != nil {
+				t.Fatalf("OpenAt(%q) as root: %v", path, err)
+			}
+			defer fd.DecRef(s.Ctx)
+			if err := task.SetRESUID(auth.NoID, tc.submitEUID, auth.NoID); err != nil {
+				t.Fatalf("SetRESUID(-1, %d, -1) before submission: %v", tc.submitEUID, err)
+			}
+
+			before := k.TaskSet().ThreadsMax.Load()
+			limit := before + 1
+			src := usermem.BytesIOSequence([]byte(strconv.Itoa(int(limit)) + "\n"))
+			type result struct {
+				n   int64
+				err error
+			}
+			run := make(chan struct{})
+			done := make(chan result, 1)
+			task.QueueAIO(func(ctx context.Context) {
+				<-run
+				n, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{})
+				done <- result{n, err}
+			})
+			setErr := task.SetRESUID(auth.NoID, tc.runEUID, auth.NoID)
+			close(run)
+			res := <-done
+			if setErr != nil {
+				t.Fatalf("SetRESUID(-1, %d, -1) after submission: %v", tc.runEUID, setErr)
+			}
+
+			got := k.TaskSet().ThreadsMax.Load()
+			if tc.wantWrite {
+				if res.err != nil || res.n != src.NumBytes() {
+					t.Errorf("AIO PWrite(%q) submitted with EUID %d: got (%d, %v), want (%d, nil)", path, tc.submitEUID, res.n, res.err, src.NumBytes())
+				}
+				if got != limit {
+					t.Errorf("threads-max = %d, want %d", got, limit)
+				}
+				return
+			}
+			if res.n != 0 || !linuxerr.Equals(linuxerr.EPERM, res.err) {
+				t.Errorf("AIO PWrite(%q) submitted with EUID %d: got (%d, %v), want (0, EPERM)", path, tc.submitEUID, res.n, res.err)
+			}
+			if got != before {
+				t.Errorf("threads-max = %d, want unchanged %d", got, before)
+			}
+		})
 	}
 }
 
