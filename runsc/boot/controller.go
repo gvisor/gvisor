@@ -155,8 +155,11 @@ type containerManager struct {
 }
 
 // StartRoot will start the root container process.
-func (cm *containerManager) StartRoot(cid *string, _ *struct{}) error {
-	log.Debugf("containerManager.StartRoot, cid: %s", *cid)
+func (cm *containerManager) StartRoot(args *sentryapi.StartRootArgs, _ *struct{}) error {
+	log.Debugf("containerManager.StartRoot, cid: %s", args.CID)
+	if len(args.Files) > 0 {
+		cm.l.parkedFDs.setSocket(args.Files[0])
+	}
 	cm.l.mu.Lock()
 	state := cm.l.state
 	cm.l.mu.Unlock()
@@ -381,6 +384,11 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	timer.Reached("cm.Restore RPC")
 	log.Debugf("containerManager.Restore")
 
+	if o.HaveFDParkingSocket {
+		if socket, err := popRestoreFile(o); err == nil {
+			cm.l.parkedFDs.setSocket(socket)
+		}
+	}
 	cm.l.mu.Lock()
 	r, err := cm.prepareRestoreLocked(o, timer)
 	startupWatchdog := cm.l.watchdog
@@ -529,7 +537,7 @@ func (r *restorer) initCheckpoint(o *sentryapi.RestoreOpts, noRoot bool) error {
 	timer.Reached("created statefile reader")
 
 	if o.HaveDeviceFile {
-		r.deviceFile, err = o.ReleaseFD(len(o.Files) - 1)
+		r.deviceFile, err = popRestoreFD(o)
 		if err != nil {
 			return err
 		}
@@ -571,6 +579,27 @@ func (r *restorer) initCheckpoint(o *sentryapi.RestoreOpts, noRoot bool) error {
 	return nil
 }
 
+// popRestoreFile removes the first file from `o.Files` and returns it.
+// The files of `o` are taken in `sentryapi.RestoreOpts`'s order.
+func popRestoreFile(o *sentryapi.RestoreOpts) (*os.File, error) {
+	if len(o.Files) == 0 {
+		return nil, errors.New("too few files passed to Restore")
+	}
+	file := o.Files[0]
+	o.Files = o.Files[1:]
+	return file, nil
+}
+
+// popRestoreFD is `popRestoreFile`, but returns a duplicate of the file.
+// The underlying `*os.File` is still popped from `o`.
+func popRestoreFD(o *sentryapi.RestoreOpts) (*fd.FD, error) {
+	file, err := popRestoreFile(o)
+	if err != nil {
+		return nil, err
+	}
+	return fd.NewFromFile(file)
+}
+
 // getRestoreReaders returns readers for the checkpoint files
 // (appropriate for `cpus` CPUs).
 func (r *restorer) getRestoreReaders(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
@@ -581,7 +610,7 @@ func (r *restorer) getRestoreReaders(o *sentryapi.RestoreOpts, cpus int) (io.Rea
 }
 
 func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
-	stateFile, err := o.ReleaseFD(0)
+	stateFile, err := popRestoreFD(o)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -599,12 +628,12 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 		cu.Release()
 		return stateFile, nil, nil, nil
 	}
-	pagesMetadataFile, err := o.ReleaseFD(1)
+	pagesMetadataFile, err := popRestoreFD(o)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	cu.Add(func() { pagesMetadataFile.Close() })
-	pagesFile, err := o.ReleaseFD(2)
+	pagesFile, err := popRestoreFD(o)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -620,10 +649,11 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 }
 
 func (r *restorer) getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadCloser, io.ReadCloser, stateio.AsyncReader, error) {
-	clientFD, err := unix.Dup(int(o.Files[0].Fd()))
+	clientFile, err := popRestoreFD(o)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to dup checkpoint gofer client FD: %w", err)
+		return nil, nil, nil, fmt.Errorf("failed to get checkpoint gofer client FD: %w", err)
 	}
+	clientFD := clientFile.Release()
 	clientSock, err := unet.NewSocket(clientFD)
 	if err != nil {
 		unix.Close(clientFD)
@@ -1069,6 +1099,15 @@ func (cm *containerManager) WaitCheckpoint(*struct{}, *struct{}) error {
 	return err
 }
 
+// WaitResume waits for the latest checkpoint resume work to finish.
+// For a checkpoint taken while paused, Resume runs and reports deferred work.
+func (cm *containerManager) WaitResume(*struct{}, *struct{}) error {
+	log.Debugf("containerManager.WaitResume")
+	err := cm.l.waitResume()
+	log.Debugf("containerManager.WaitResume done, err = %v", err)
+	return err
+}
+
 func (cm *containerManager) WaitRestore(*struct{}, *struct{}) error {
 	log.Debugf("containerManager.WaitRestore")
 	err := cm.l.waitRestore()
@@ -1343,8 +1382,6 @@ func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesA
 			}
 			f := dupedFDs[fdIdx]
 			fdIdx++
-			cm.l.pinRing.Add(f.FD())
-
 			isSocket, err := fdbased.IsSocketFD(f.FD())
 			if err != nil {
 				return err

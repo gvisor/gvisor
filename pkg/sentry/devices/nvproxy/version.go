@@ -1003,6 +1003,7 @@ func Init() {
 			abi.controlCmd[nvgpu.NV00FD_CTRL_CMD_ATTACH_REMOTE_GPU] = ctrlHandler(rmControlSimple, nvconf.CapFabricIMEXManagement)
 			abi.controlCmd[nvgpu.NV00FD_CTRL_CMD_SET_FAILURE] = ctrlHandler(rmControlSimple, nvconf.CapFabricIMEXManagement)
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_ECC_GET_ECI_COUNTERS] = ctrlHandler(rmControlSimple, compUtil)
+			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_PERF_GET_POWERSTATE] = ctrlHandler(rmControlSimple, compUtil)
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE] = ctrlHandler(rmControlSimple, compUtil)
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE] = ctrlHandler(rmControlSimple, compUtil)
 			abi.controlCmd[nvgpu.NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS] = ctrlHandler(ctrlClientSystemGetP2PCapsV550, compUtil)
@@ -1031,6 +1032,7 @@ func Init() {
 				info.ControlInfos[nvgpu.NV00FD_CTRL_CMD_ATTACH_REMOTE_GPU] = simpleIoctlInfo("NV00FD_CTRL_CMD_ATTACH_REMOTE_GPU", "NV00FD_CTRL_ATTACH_REMOTE_GPU_PARAMS")
 				info.ControlInfos[nvgpu.NV00FD_CTRL_CMD_SET_FAILURE] = simpleIoctlInfo("NV00FD_CTRL_CMD_SET_FAILURE", "NV00FD_CTRL_SET_FAILURE_PARAMS")
 				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_ECC_GET_ECI_COUNTERS] = simpleIoctlInfo("NV2080_CTRL_CMD_ECC_GET_ECI_COUNTERS", "NV2080_CTRL_ECC_GET_ECI_COUNTERS_PARAMS")
+				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_PERF_GET_POWERSTATE] = simpleIoctlInfo("NV2080_CTRL_CMD_PERF_GET_POWERSTATE", "NV2080_CTRL_PERF_GET_POWERSTATE_PARAMS")
 				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE] = simpleIoctlInfo("NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE", "NV2080_CTRL_PERF_GET_CURRENT_PSTATE_PARAMS")
 				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE] = simpleIoctlInfo("NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE", "NV2080_CTRL_PERF_GET_VID_ENG_PERFMON_SAMPLE_PARAMS")
 				info.ControlInfos[nvgpu.NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS] = ioctlInfoWithStructName("NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS", nvgpu.NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PARAMS_V550{}, "NV0000_CTRL_SYSTEM_GET_P2P_CAPS_PARAMS")
@@ -1257,7 +1259,8 @@ func Init() {
 		// The following versions exist on the "570" branch, which was branched
 		// from the main branch at 570.133.20.
 		v570_172_08 := addDriverABI(570, 172, 8, "0256867e082caf93d7b25fa7c8e69b316062a9c6c72c6e228fad7b238c6fa17d", "15547216f2b514ace7724a5ab4c3327669904a41cafb8d4d9048d3c9b60963d8", v570_133_20)
-		_ = addDriverABI(570, 195, 03, "d47de81d9a513496a60adc9cfa72fe9e162c65f2722fb960c4f531bd7ac5dc1e", "a38ae007abe8f82bfdd25272c28bc8c950114464b7475e73610523f9fd67cd64", v570_172_08)
+		v570_195_03 := addDriverABI(570, 195, 03, "d47de81d9a513496a60adc9cfa72fe9e162c65f2722fb960c4f531bd7ac5dc1e", "a38ae007abe8f82bfdd25272c28bc8c950114464b7475e73610523f9fd67cd64", v570_172_08)
+		_ = addDriverABI(570, 211, 01, "6d038c4fb83448ea4a3d25bdab1556514d5ac1da43377859e0586219a25ff72b", "ab144a828be2fb9956125b973f94d91b733b4911e3a0262cb827134b1d6e2b81", v570_195_03)
 
 		// 575.51.02 is an intermediate unqualified version from the main branch.
 		v575_51_02 := addUnsupportedDriverABI(575, 51, 02, func() *driverABI {
@@ -1357,7 +1360,7 @@ func Init() {
 		})
 		// BUS_GET_PCI_INFO_V2 is in 580.196.07, 595.104.02, and 615.71.09 and
 		// later, but not in 590.48.01, 595.71.05 or the 610 branch.
-		_ = addDriverABI(580, 196, 07, "0aab0518db53cf73c412dc7f32bbc850ca95e839d8923d0de4bff42c1c9169ce", "5b7d2319a1e5228cb47a67e07733a5abfb614cd8d4350a750211022343d27eed", func() *driverABI {
+		v580_196_07 := addDriverABI(580, 196, 07, "0aab0518db53cf73c412dc7f32bbc850ca95e839d8923d0de4bff42c1c9169ce", "5b7d2319a1e5228cb47a67e07733a5abfb614cd8d4350a750211022343d27eed", func() *driverABI {
 			abi := v580_178_04()
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_BUS_GET_PCI_INFO_V2] = ctrlHandler(rmControlSimple, compUtil)
 			prevGetInfo := abi.getInfo
@@ -1368,6 +1371,7 @@ func Init() {
 			}
 			return abi
 		})
+		_ = addDriverABI(580, 196, 11, "ffc99e852d31cc0d01d246a35374c8ff18035b4adb328ead4cd06ef878dac57e", "3849a8b4cb73a2f27f8e318beb3f839bd0a5a5b56ac92f3dcb29329a0bc6cc04", v580_196_07)
 
 		v590_44_01 := addUnsupportedDriverABI(590, 44, 01, func() *driverABI {
 			abi := v580_105_08()
@@ -1615,6 +1619,7 @@ func Init() {
 			delete(abi.controlCmd, nvgpu.NV2080_CTRL_CMD_NVLINK_GET_UPDATE_NVLE_LIDS_V3)
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2_V620] = ctrlHandler(rmControlSimple, nvconf.CapFabricIMEXManagement)
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_NVLINK_GET_UPDATE_NVLE_LIDS_V2_V620] = ctrlHandler(rmControlSimple, nvconf.CapFabricIMEXManagement)
+			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_OS_UNIX_GET_PCIE_PEER_MMIO_REMAP_INFO] = ctrlHandler(rmControlSimple, compUtil)
 
 			prevGetInfo := abi.getInfo
 			abi.getInfo = func() *DriverABIInfo {
@@ -1626,6 +1631,7 @@ func Init() {
 				delete(info.ControlInfos, nvgpu.NV2080_CTRL_CMD_NVLINK_GET_UPDATE_NVLE_LIDS_V3)
 				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2_V620] = ioctlInfo("NV2080_CTRL_CMD_NVLINK_GET_REMAP_TABLE_INFO_V2", nvgpu.NV2080_CTRL_NVLINK_GET_REMAP_TABLE_INFO_V2_PARAMS{})
 				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_NVLINK_GET_UPDATE_NVLE_LIDS_V2_V620] = simpleIoctlInfo("NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_V2", "NV2080_CTRL_NVLINK_GET_UPDATE_NVLE_LIDS_V2_PARAMS")
+				info.ControlInfos[nvgpu.NV2080_CTRL_CMD_OS_UNIX_GET_PCIE_PEER_MMIO_REMAP_INFO] = simpleIoctlInfo("NV2080_CTRL_CMD_OS_UNIX_GET_PCIE_PEER_MMIO_REMAP_INFO", "NV2080_CTRL_OS_UNIX_GET_PCIE_PEER_MMIO_REMAP_INFO_PARAMS")
 				return info
 			}
 			return abi

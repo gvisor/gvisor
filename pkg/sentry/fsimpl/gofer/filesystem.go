@@ -788,7 +788,7 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 		if child.inode.isSynthetic() {
 			parent.syntheticChildren--
 			child.decRefNoCaching()
-		} else if child.inode.endpoint != nil {
+		} else if child.hasEndpointRef {
 			child.decRefNoCaching()
 		}
 		if dir && child.refs.Load() == 0 {
@@ -1338,14 +1338,16 @@ func (d *dentry) openSpecialFile(ctx context.Context, mnt *vfs.Mount, opts *vfs.
 	if opts.Flags&linux.O_DIRECT != 0 && !d.inode.isRegularFile() {
 		return nil, linuxerr.EINVAL
 	}
-	// We assume that the server silently inserts O_NONBLOCK in the open flags
-	// for all named pipes (because all existing gofers do this).
+	// This function emulates blocking opens of named pipes, so directfs
+	// (directfsInode.openHandle) and the gofer (controlFDLisa.Open) open host
+	// named pipes with O_NONBLOCK.
 	//
-	// NOTE(b/133875563): This makes named pipe opens racy, because the
-	// mechanisms for translating nonblocking to blocking opens can only detect
-	// the instantaneous presence of a peer holding the other end of the pipe
-	// open, not whether the pipe was *previously* opened by a peer that has
-	// since closed its end.
+	// NOTE(b/133875563): This makes write-side named pipe opens racy, because
+	// the mechanism for translating nonblocking to blocking opens can only
+	// detect the instantaneous presence of a reader, not whether the pipe was
+	// *previously* opened by a reader that has since closed its end. Read-side
+	// opens also detect a writer that has closed its end since the reader's
+	// host FD was opened (see nonblockingPipeHasWriter).
 	isBlockingOpenOfNamedPipe := d.inode.fileType() == linux.S_IFIFO && opts.Flags&linux.O_NONBLOCK == 0
 	// Exec opens need a readable handle even without read permission; the
 	// sentry must read the executable to load it.
@@ -1379,8 +1381,10 @@ retry:
 }
 
 // createAndOpenChildLocked creates a regular file named rp.Component() in d and
-// opens it. If the Landlock domain of rp's credentials denies creating the
-// file, it returns true and the denial, and creates nothing.
+// opens it. If d has a cached child with that name, or if the file exists on
+// the remote filesystem, it returns EEXIST and creates nothing. If the Landlock
+// domain of rp's credentials denies creating the file, it returns true and the
+// denial, and creates nothing.
 //
 // Preconditions:
 //   - d.inode.fs.renameMu must be locked.
@@ -1389,6 +1393,14 @@ retry:
 //
 // +checklocks:d.opMu
 func (d *dentry) createAndOpenChildLocked(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.OpenOptions, ds **[]*dentry) (*vfs.FileDescription, bool, error) {
+	// The remote filesystem does not know about synthetic children, so the
+	// creation RPC does not fail if one has this name.
+	d.childrenMu.Lock()
+	cached := d.children[rp.Component()]
+	d.childrenMu.Unlock()
+	if cached != nil {
+		return nil, false, linuxerr.EEXIST
+	}
 	if err := d.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
 		return nil, false, err
 	}
@@ -1440,8 +1452,9 @@ func (d *dentry) createAndOpenChildLocked(ctx context.Context, rp *vfs.Resolving
 	}
 	// Insert the dentry into the tree.
 	d.childrenMu.Lock()
-	// We have d.opMu for writing, so there can not be a cached child with
-	// this name.  We could not have raced.
+	// d had no cached child with this name when this function started, and
+	// d.opMu, which is locked for writing, has prevented the addition of one
+	// since then.
 	d.cacheNewChildLocked(child, name)
 	appendNewChildDentry(ds, d, child)
 	if d.inode.cachedMetadataAuthoritative() {
@@ -1768,7 +1781,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		if replaced.inode.isSynthetic() {
 			newParent.syntheticChildren--
 			replaced.decRefNoCaching()
-		} else if replaced.inode.endpoint != nil {
+		} else if replaced.hasEndpointRef {
 			replaced.decRefNoCaching()
 		}
 		ds = appendDentry(ds, replaced)
@@ -1933,8 +1946,8 @@ func (fs *filesystem) BoundEndpointAt(ctx context.Context, rp *vfs.ResolvingPath
 	if !d.inode.isSocket() {
 		return nil, linuxerr.ECONNREFUSED
 	}
-	if d.inode.endpoint != nil {
-		return d.inode.endpoint, nil
+	if ep := d.inode.boundEndpoint(); ep != nil {
+		return ep, nil
 	}
 	if !d.inode.isSynthetic() {
 		d.IncRef()
@@ -1980,7 +1993,7 @@ func (fs *filesystem) SetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 		fs.renameMuRUnlockAndCheckCaching(ctx, &ds)
 		return err
 	}
-	err = d.setXattr(ctx, rp.Credentials(), &opts) // +checklocksforce: fs.renameMu is locked; d belongs to fs.
+	err = d.setXattr(ctx, rp.Credentials(), &opts, rp.Mount()) // +checklocksforce: fs.renameMu is locked; d belongs to fs.
 	if err == nil {
 		d.InotifyWithParent(withCheckCachingList(ctx, &ds), linux.IN_ATTRIB, 0, vfs.InodeEvent)
 	}
@@ -1997,7 +2010,7 @@ func (fs *filesystem) RemoveXattrAt(ctx context.Context, rp *vfs.ResolvingPath, 
 		fs.renameMuRUnlockAndCheckCaching(ctx, &ds)
 		return err
 	}
-	err = d.removeXattr(ctx, rp.Credentials(), name) // +checklocksforce: fs.renameMu is locked; d belongs to fs.
+	err = d.removeXattr(ctx, rp.Credentials(), name, rp.Mount()) // +checklocksforce: fs.renameMu is locked; d belongs to fs.
 	if err == nil {
 		d.InotifyWithParent(withCheckCachingList(ctx, &ds), linux.IN_ATTRIB, 0, vfs.InodeEvent)
 	}

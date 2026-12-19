@@ -25,10 +25,14 @@ common --module_mirrors=https://bcr.cloudflaremirrors.com
 # Python interpreter to bootstrap it.
 build --@rules_python//python/config_settings:bootstrap_impl=script
 
-# Build with C++17.
-# com_google_protobuf is compiled with a few warnings.
-build --cxxopt=-std=c++17 --cxxopt=-Wno-error=maybe-uninitialized
-build --host_cxxopt=-std=c++17 --host_cxxopt=-Wno-error=maybe-uninitialized
+# Build C with GNU17 and C++ with C++17.
+build --conlyopt=-std=gnu17 --cxxopt=-std=c++17
+build --host_conlyopt=-std=gnu17 --host_cxxopt=-std=c++17
+
+# Build C/C++ sources in the main repository (labels that start with "//")
+# without C++ exceptions. External dependencies keep their own flags.
+build --per_file_copt=^//@-fno-exceptions
+build --host_per_file_copt=^//@-fno-exceptions
 
 # Libraries such as GoogleTest export third-party headers through cc_library's
 # includes attribute. Treat those directories as system headers so that a
@@ -42,18 +46,22 @@ build:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:
 test:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:pure=false
 
 # Build with the runtime lock-order checker (the "lockdep" go build tag).
-build:lockdep --define=lockdep=true
-test:lockdep --define=lockdep=true
+build:lockdep --//tools:enable_lockdep
 
 build --@io_bazel_rules_go//go/config:pure
 test --@io_bazel_rules_go//go/config:pure
 
 # Set bazel_rule as non-pure when cgo is used.
-build:plugin-tldk --@io_bazel_rules_go//go/config:pure=false --define=plugin_tldk=true --define=network_plugins=true
+build:plugin-tldk --@io_bazel_rules_go//go/config:pure=false --//external/tools/plugin-stack:tldk
 
 # By default, exclude nogo targets from building. They will still be included
 # by default for all tests.
 build --build_tag_filters=-nogo
+
+# Build the package targets and run their unit tests.
+test:unit-tests --test_tag_filters=-nogo,-requires-kvm --build_tag_filters=-nogo,-network_plugins
+test:unit-tests //:all //pkg/... //tools/... //runsc/...
+test:unit-tests //vdso/... //sandboxexec/... //examples/... //test/runner/... //test/trace/...
 
 # Select the ordinary syscall tests used by public CI.
 test:syscalls-amd64 --test_tag_filters=-allsave,-runsc_slimvm
@@ -66,12 +74,10 @@ test:syscalls-arm64 --test_tag_filters=-allsave,runsc_ptrace,runsc_systrap
 test:syscalls-arm64-64k --test_tag_filters=-allsave,runsc_systrap
 
 # Set flags for x86_64.
-build:x86_64 --crosstool_top=@crosstool//:toolchains
 build:x86_64 --cpu=k8
 build:x86_64 --platforms=//tools/bazeldefs:linux_amd64
 
 # Set flags for aarch64.
-build:aarch64 --crosstool_top=@crosstool//:toolchains
 build:aarch64 --cpu=aarch64
 build:aarch64 --platforms=//tools/bazeldefs:linux_arm64
 

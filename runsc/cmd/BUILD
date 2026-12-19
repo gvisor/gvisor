@@ -66,6 +66,7 @@ go_library(
         "//pkg/state/statefile",
         "//pkg/unet",
         "//pkg/urpc",
+        "//runsc/boot/pprof",
         "//runsc/boot/sentryapi",
         "//runsc/client",
         "//runsc/cmd/metricserver/metricservercmd",
@@ -80,6 +81,7 @@ go_library(
         "//runsc/gofer/fs",
         "//runsc/gofer/fs/extension",
         "//runsc/gofer/fs/filter",
+        "//runsc/gofer/net/egressfilter",
         "//runsc/gvisorbinaries",
         "//runsc/metricserver/containermetrics",
         "//runsc/mitigate",
@@ -148,6 +150,7 @@ go_test(
         "//runsc/container",
         "//runsc/flag",
         "//runsc/gofer/fs/filter",
+        "//runsc/gofer/net/egressfilter",
         "//runsc/gvisorbinaries",
         "//runsc/mitigate",
         "//runsc/sandbox",
@@ -161,20 +164,5 @@ go_test(
         "@com_github_opencontainers_runtime_spec//specs-go/features:go_default_library",
         "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
-    ],
-)
-
-go_test(
-    name = "statefile_output_permissions_test",
-    srcs = [
-        "statefile_fixture_test.go",
-        "statefile_output_permissions_test.go",
-    ],
-    data = ["//:release"],  # keep
-    embed = [":cmd"],
-    deps = [
-        "//pkg/state/statefile",
-        "//pkg/test/testutil",
-        "//runsc/specutils",
     ],
 )

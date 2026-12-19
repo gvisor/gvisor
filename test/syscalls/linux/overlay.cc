@@ -993,6 +993,47 @@ TEST(OverlayTest, OnGoferBehavior) {
     EXPECT_STREQ(xattr_buf, "value");
   }
 }
+// Regression test for copy-up of a memory-mapped lower file on a gofer-backed
+// overlay. link(2) copies up the source before creating the hard link.
+TEST(OverlayTest, LinkWithMappedLowerFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto base_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsGoferfs(base_dir.path())));
+
+  auto lower =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
+  auto upper =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
+  auto work = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
+  auto merged =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base_dir.path()));
+
+  const std::string file_name = "mapped_file";
+  const std::string lower_file = JoinPath(lower.path(), file_name);
+  ASSERT_NO_ERRNO(
+      CreateWithContents(lower_file, std::string(kPageSize, 'x'), 0644));
+
+  const std::string opts = "lowerdir=" + lower.path() +
+                           ",upperdir=" + upper.path() +
+                           ",workdir=" + work.path() + ",userxattr";
+  ASSERT_THAT(
+      mount("overlay", merged.path().c_str(), "overlay", 0, opts.c_str()),
+      SyscallSucceeds());
+  auto overlay_cleanup = Cleanup([&merged] {
+    EXPECT_THAT(umount2(merged.path().c_str(), 0), SyscallSucceeds());
+  });
+
+  const std::string merged_file = JoinPath(merged.path(), file_name);
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(merged_file, O_RDONLY));
+  const Mapping mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, fd.get(), 0));
+  EXPECT_EQ(static_cast<const char*>(mapping.ptr())[0], 'x');
+
+  const std::string link_file = JoinPath(merged.path(), "mapped_file.link");
+  EXPECT_THAT(link(merged_file.c_str(), link_file.c_str()), SyscallSucceeds());
+}
 
 // Files across layers of a nested overlay have distinct (st_dev, st_ino) pairs.
 TEST(OverlayTest, NestedDeviceInodeNumberUniqueness) {
@@ -2542,6 +2583,118 @@ TEST_F(OverlayXattrTest, RemovexattrCopiesUp) {
               SyscallSucceedsWithValue(0));
   EXPECT_THAT(getxattr(overlay_path.c_str(), kXattrName, nullptr, 0),
               SyscallFailsWithErrno(ENODATA));
+}
+
+// Overlay forwards allocated st_blocks for both lower-only and upper-created
+// tmpfs files.
+TEST_F(OverlayOnTmpfsTest, SparseBlocks) {
+  const std::string lower_file = LowerPath("sparse");
+  {
+    const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(lower_file, O_RDWR | O_CREAT | O_EXCL, 0644));
+    ASSERT_THAT(ftruncate(fd.get(), 6 * kPageSize), SyscallSucceeds());
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    SKIP_IF(!IsRunningOnGvisor() &&
+            st.st_blksize != static_cast<blksize_t>(kPageSize));
+    const char kL = 'L';
+    const char kM = 'M';
+    ASSERT_THAT(pwrite(fd.get(), &kL, 1, kPageSize),
+                SyscallSucceedsWithValue(1));
+    ASSERT_THAT(pwrite(fd.get(), &kM, 1, 4 * kPageSize),
+                SyscallSucceedsWithValue(1));
+  }
+
+  ASSERT_NO_ERRNO(MountOverlay());
+  const blkcnt_t kBlocksPerPage = kPageSize / 512;
+
+  // Lower-only read-only open.
+  {
+    const FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(MergedPath("sparse"), O_RDONLY));
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_blocks, 2 * kBlocksPerPage);
+  }
+
+  // Upper-only sparse file created through merged mount.
+  {
+    const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(MergedPath("upper_sparse"), O_RDWR | O_CREAT | O_EXCL, 0644));
+    ASSERT_THAT(ftruncate(fd.get(), 6 * kPageSize), SyscallSucceeds());
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    SKIP_IF(!IsRunningOnGvisor() &&
+            st.st_blksize != static_cast<blksize_t>(kPageSize));
+    const char kU = 'U';
+    ASSERT_THAT(pwrite(fd.get(), &kU, 1, 2 * kPageSize),
+                SyscallSucceedsWithValue(1));
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_blocks, kBlocksPerPage);
+  }
+}
+
+// Overlay forwards SEEK_DATA and SEEK_HOLE to both lower-only and
+// upper-created tmpfs files.
+TEST_F(OverlayOnTmpfsTest, SeekDataAndSeekHole) {
+  const std::string lower_file = LowerPath("sparse");
+  {
+    const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(lower_file, O_RDWR | O_CREAT | O_EXCL, 0644));
+    ASSERT_THAT(ftruncate(fd.get(), 6 * kPageSize), SyscallSucceeds());
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    SKIP_IF(!IsRunningOnGvisor() &&
+            st.st_blksize != static_cast<blksize_t>(kPageSize));
+    const char kL = 'L';
+    const char kM = 'M';
+    ASSERT_THAT(pwrite(fd.get(), &kL, 1, kPageSize),
+                SyscallSucceedsWithValue(1));
+    ASSERT_THAT(pwrite(fd.get(), &kM, 1, 4 * kPageSize),
+                SyscallSucceedsWithValue(1));
+  }
+
+  ASSERT_NO_ERRNO(MountOverlay());
+
+  // Lower-only read-only open.
+  {
+    const FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(MergedPath("sparse"), O_RDONLY));
+    EXPECT_THAT(lseek(fd.get(), 0, SEEK_DATA),
+                SyscallSucceedsWithValue(kPageSize));
+    EXPECT_THAT(lseek(fd.get(), kPageSize, SEEK_HOLE),
+                SyscallSucceedsWithValue(2 * kPageSize));
+    EXPECT_THAT(lseek(fd.get(), 2 * kPageSize, SEEK_DATA),
+                SyscallSucceedsWithValue(4 * kPageSize));
+    EXPECT_THAT(lseek(fd.get(), 4 * kPageSize, SEEK_HOLE),
+                SyscallSucceedsWithValue(5 * kPageSize));
+    EXPECT_THAT(lseek(fd.get(), 5 * kPageSize, SEEK_DATA),
+                SyscallFailsWithErrno(ENXIO));
+  }
+
+  // Upper-only sparse file created through merged mount.
+  {
+    const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(MergedPath("upper_sparse"), O_RDWR | O_CREAT | O_EXCL, 0644));
+    ASSERT_THAT(ftruncate(fd.get(), 6 * kPageSize), SyscallSucceeds());
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    SKIP_IF(!IsRunningOnGvisor() &&
+            st.st_blksize != static_cast<blksize_t>(kPageSize));
+    const char kU = 'U';
+    ASSERT_THAT(pwrite(fd.get(), &kU, 1, 2 * kPageSize),
+                SyscallSucceedsWithValue(1));
+    EXPECT_THAT(lseek(fd.get(), 0, SEEK_DATA),
+                SyscallSucceedsWithValue(2 * kPageSize));
+    EXPECT_THAT(lseek(fd.get(), 2 * kPageSize, SEEK_HOLE),
+                SyscallSucceedsWithValue(3 * kPageSize));
+    EXPECT_THAT(lseek(fd.get(), 3 * kPageSize, SEEK_DATA),
+                SyscallFailsWithErrno(ENXIO));
+  }
+
+  // TODO(gvisor.dev/issue/18375): Overlay copy-up currently copies holes as
+  // dense zero bytes instead of preserving sparse regions; add a post-copy-up
+  // SEEK_DATA/SEEK_HOLE case once sparse copy-up is supported.
 }
 
 }  // namespace

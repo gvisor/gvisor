@@ -4,11 +4,19 @@
 DepsInfo = provider(
     "lists dependencies encountered while building",
     fields = {
+        "direct": "the dependencies of the target receiving this provider",
         "nodes": "a dict from targets to a list of their dependencies",
     },
 )
 
 def _deps_check_impl(target, ctx):
+    if ctx.rule.kind == "go_cross_binary":
+        original = ctx.rule.attr.target[DepsInfo]
+        nodes = dict(original.nodes)
+        if original.direct:
+            nodes[target] = original.direct
+        return [DepsInfo(direct = original.direct, nodes = nodes)]
+
     # Check the target's dependencies and add any of our own deps.
     deps = []
     if hasattr(ctx.rule.attr, "deps"):
@@ -25,20 +33,11 @@ def _deps_check_impl(target, ctx):
             if DepsInfo in dep:
                 nodes.update(dep[DepsInfo].nodes)
 
-    if hasattr(ctx.rule.attr, "actual_binary"):
-        dep = ctx.rule.attr.actual_binary
-        if dep and DepsInfo in dep:
-            nodes.update(dep[DepsInfo].nodes)
-
-            # Map target (the wrapper target) as depending on the wrapped target's deps.
-            if dep in dep[DepsInfo].nodes:
-                nodes[target] = dep[DepsInfo].nodes[dep]
-
-    return [DepsInfo(nodes = nodes)]
+    return [DepsInfo(direct = deps, nodes = nodes)]
 
 _deps_check = aspect(
     implementation = _deps_check_impl,
-    attr_aspects = ["deps", "actual_binary"],
+    attr_aspects = ["deps", "target"],
 )
 
 def _workspace_of(label):
@@ -120,38 +119,18 @@ def _deps_test_impl(ctx):
             if len(bad_deps) > 0:
                 nodes[node_target] = bad_deps
 
-    # If there aren't any violations, write a passing test.
-    if len(nodes) == 0:
-        ctx.actions.write(
-            output = ctx.outputs.executable,
-            content = "#!/bin/bash\n\nexit 0\n",
-        )
-        return []
+    if not nodes:
+        return [AnalysisTestResultInfo(success = True, message = "")]
 
-    # If we're here, we've found at least one violation.
-    script_lines = [
-        "#!/bin/bash",
-        "echo Invalid dependencies found. If you\\'re sure you want to add dependencies,",
-        "echo modify this target.",
-        "echo",
+    lines = [
+        "Invalid dependencies found. If you're sure you want to add dependencies,",
+        "modify this target.",
+        "",
     ]
-
-    # List the violations.
     for target, deps in nodes.items():
-        script_lines.append(
-            'echo "{target} depends on:"'.format(target = target.label),
-        )
-        for dep in deps:
-            script_lines.append('echo "\t{dep}"'.format(dep = dep.label))
-
-    # The test must fail.
-    script_lines.append("exit 1\n")
-
-    ctx.actions.write(
-        output = ctx.outputs.executable,
-        content = "\n".join(script_lines),
-    )
-    return []
+        lines.append("%s depends on:" % target.label)
+        lines.extend(["\t%s" % dep.label for dep in deps])
+    return [AnalysisTestResultInfo(success = False, message = "\n".join(lines))]
 
 # Checks that targets only depend on an allowlist of other targets. Targets can
 # be specified directly, or prefixes can be used to allow entire packages or
@@ -185,5 +164,5 @@ deps_test = rule(
                   "the BUILD file.",
         ),
     },
-    test = True,
+    analysis_test = True,
 )
