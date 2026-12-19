@@ -1246,6 +1246,93 @@ func TestRACKWithDuplicateACK(t *testing.T) {
 	}
 }
 
+// TestRACKRetransmitsFullLostGSOSegment verifies that when RACK marks a
+// multi-MSS GSO segment lost and splits it during recovery, all MSS chunks of
+// the lost segment are retransmitted rather than dropping the remainder.
+func TestRACKRetransmitsFullLostGSOSegment(t *testing.T) {
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      mtu,
+		Clock:    clock,
+	})
+	defer c.Cleanup()
+
+	c.SetGSOEnabled(true)
+	e2e.SetStackSACKPermitted(t, c, true)
+	e2e.CreateConnectedWithSACKAndTS(c)
+
+	const (
+		gsoPkts = 3
+		gsoSize = gsoPkts * maxPayload
+	)
+	data := make([]byte, 2*gsoSize)
+	for i := range data {
+		data[i] = byte(i + 1)
+	}
+
+	parseTCP := func(v *buffer.View) (seqnum.Value, []byte) {
+		ipHdr := header.IPv4(v.AsSlice())
+		tcpHdr := header.TCP(ipHdr.Payload())
+		return seqnum.Value(tcpHdr.SequenceNumber()), append([]byte(nil), tcpHdr.Payload()...)
+	}
+
+	// Send one multi-MSS GSO segment (dropped).
+	var r bytes.Reader
+	r.Reset(data[:gsoSize])
+	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("first Write failed: %v", err)
+	}
+	v := c.GetPacketWithTimeout(2 * time.Second)
+	if v == nil {
+		t.Fatal("timed out waiting for initial GSO segment")
+	}
+	gotSeq, gotPayload := parseTCP(v)
+	v.Release()
+	baseSeq := c.IRS.Add(1)
+	if gotSeq != baseSeq || len(gotPayload) != gsoSize {
+		t.Fatalf("initial GSO packet = (seq %v, len %d), want (seq %v, len %d)", gotSeq, len(gotPayload), baseSeq, gsoSize)
+	}
+
+	// Advance time and send a trailing 3-MSS GSO segment (delivered and SACKed).
+	clock.Advance(10 * time.Millisecond)
+	r.Reset(data[gsoSize:])
+	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("second Write failed: %v", err)
+	}
+	v = c.GetPacketWithTimeout(2 * time.Second)
+	if v == nil {
+		t.Fatal("timed out waiting for trailing segment")
+	}
+	gotSeq, gotPayload = parseTCP(v)
+	v.Release()
+	tailSeq := baseSeq.Add(gsoSize)
+	if gotSeq != tailSeq || len(gotPayload) != gsoSize {
+		t.Fatalf("trailing packet = (seq %v, len %d), want (seq %v, len %d)", gotSeq, len(gotPayload), tailSeq, gsoSize)
+	}
+
+	// SACK the trailing segment so RACK marks the 3-MSS GSO segment lost and
+	// splits it at SMSS during recovery.
+	clock.Advance(10 * time.Millisecond)
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	c.SendAckWithSACK(seq, 0, []header.SACKBlock{{Start: tailSeq, End: tailSeq.Add(gsoSize)}})
+
+	// Expect all 3 MSS chunks of the lost GSO segment to be retransmitted.
+	for i := 0; i < gsoPkts; i++ {
+		v := c.GetPacketWithTimeout(2 * time.Second)
+		if v == nil {
+			t.Fatalf("timed out waiting for retransmission chunk %d/%d", i+1, gsoPkts)
+		}
+		gotSeq, gotPayload := parseTCP(v)
+		v.Release()
+		wantSeq := baseSeq.Add(seqnum.Size(i * maxPayload))
+		wantPayload := data[i*maxPayload : (i+1)*maxPayload]
+		if gotSeq != wantSeq || !bytes.Equal(gotPayload, wantPayload) {
+			t.Fatalf("retransmission chunk %d = (seq %v, payload %x), want (seq %v, payload %x)", i, gotSeq, gotPayload, wantSeq, wantPayload)
+		}
+	}
+}
+
 // TestRACKUpdateSackedOut tests the sacked out field is updated when a SACK
 // is received.
 func TestRACKUpdateSackedOut(t *testing.T) {
