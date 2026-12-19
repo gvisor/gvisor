@@ -154,7 +154,10 @@ go_test(
     size = "small",
     srcs = ["fd_test.go"],
     embed = [":lisafs"],
-    deps = ["//pkg/abi/linux"],
+    deps = [
+        "//pkg/abi/linux",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )
 
 go_test(
