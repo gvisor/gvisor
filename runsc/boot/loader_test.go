@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -47,6 +48,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state"
@@ -281,7 +283,9 @@ func TestStartSignal(t *testing.T) {
 	// channel when it returns.
 	waitFinished := make(chan struct{})
 	go func() {
-		l.WaitForStartSignal()
+		if err := l.WaitForStartSignal(); err != nil {
+			t.Errorf("WaitForStartSignal failed: %v", err)
+		}
 		// Pretend that Run() executed and returned no error.
 		l.ctrl.manager.startResultChan <- nil
 		waitFinished <- struct{}{}
@@ -346,7 +350,10 @@ func TestStartRootParksCPUDMALatencyFD(t *testing.T) {
 
 	run := make(chan error, 1)
 	go func() {
-		l.WaitForStartSignal()
+		if err := l.WaitForStartSignal(); err != nil {
+			run <- err
+			return
+		}
 		run <- l.Run()
 	}()
 	args := sentryapi.StartRootArgs{CID: "foo"}
@@ -366,6 +373,102 @@ func TestStartRootParksCPUDMALatencyFD(t *testing.T) {
 
 	if status := l.WaitExit(); !status.Exited() || status.ExitStatus() != 0 {
 		t.Errorf("application exited with %s, want exit status 0", status)
+	}
+}
+
+// breakControlServerAccept replaces the listening socket of l's control server
+// with a pipe, so that Accept fails, and starts the control server.
+func breakControlServerAccept(t *testing.T, l *Loader) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe failed: %v", err)
+	}
+	t.Cleanup(func() { w.Close() })
+	err = unix.Dup3(int(r.Fd()), l.ctrl.srv.FD(), unix.O_CLOEXEC)
+	r.Close()
+	if err != nil {
+		t.Fatalf("Dup3 failed: %v", err)
+	}
+	l.StartControlServer()
+}
+
+// TestWaitForStartSignalAcceptFailed checks that WaitForStartSignal returns an
+// error if the control server stops accepting connections before the start
+// signal.
+func TestWaitForStartSignalAcceptFailed(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	breakControlServerAccept(t, l)
+
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- l.WaitForStartSignal() }()
+	select {
+	case err := <-waitErr:
+		if !errors.Is(err, unix.ENOTSOCK) {
+			t.Errorf("WaitForStartSignal returned %v, want %v", err, unix.ENOTSOCK)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("WaitForStartSignal did not return")
+	}
+}
+
+// TestRunAcceptFailed checks that Run fails if the control server stopped
+// accepting connections before Run starts the kernel.
+func TestRunAcceptFailed(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	breakControlServerAccept(t, l)
+	select {
+	case <-l.ctrl.srv.AcceptFailed():
+	case <-time.After(10 * time.Second):
+		t.Fatalf("AcceptFailed was not closed")
+	}
+
+	resultErr := make(chan error, 1)
+	go func() { resultErr <- <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); !errors.Is(err, unix.ENOTSOCK) {
+		t.Errorf("Run returned %v, want %v", err, unix.ENOTSOCK)
+	}
+	if err := <-resultErr; !errors.Is(err, unix.ENOTSOCK) {
+		t.Errorf("startResultChan received %v, want %v", err, unix.ENOTSOCK)
+	}
+}
+
+// TestRunRestoreAcceptFailed checks that Run fails on restore if the control
+// server stopped accepting connections.
+func TestRunRestoreAcceptFailed(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	breakControlServerAccept(t, l)
+	select {
+	case <-l.ctrl.srv.AcceptFailed():
+	case <-time.After(10 * time.Second):
+		t.Fatalf("AcceptFailed was not closed")
+	}
+	l.mu.Lock()
+	l.state = restoringUnstarted
+	l.mu.Unlock()
+
+	resultErr := make(chan error, 1)
+	go func() { resultErr <- <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); !errors.Is(err, unix.ENOTSOCK) {
+		t.Errorf("Run returned %v, want %v", err, unix.ENOTSOCK)
+	}
+	if err := <-resultErr; !errors.Is(err, unix.ENOTSOCK) {
+		t.Errorf("startResultChan received %v, want %v", err, unix.ENOTSOCK)
 	}
 }
 
@@ -882,7 +985,9 @@ func TestNetworkConfig(t *testing.T) {
 	defer l.ctrl.srv.Stop(time.Hour)
 
 	go func() {
-		l.WaitForStartSignal()
+		if err := l.WaitForStartSignal(); err != nil {
+			t.Errorf("WaitForStartSignal failed: %v", err)
+		}
 		l.ctrl.manager.startResultChan <- nil
 	}()
 
@@ -974,6 +1079,14 @@ func TestRunRecordsHostFS(t *testing.T) {
 	}
 }
 
+// seccompTestPlatform is a platform that implements only BlockBeforeSeccomp.
+type seccompTestPlatform struct {
+	platform.Platform
+}
+
+// BlockBeforeSeccomp implements platform.Platform.BlockBeforeSeccomp.
+func (seccompTestPlatform) BlockBeforeSeccomp() {}
+
 func TestPrepareSeccompFilters(t *testing.T) {
 	t.Cleanup(func() {
 		gofer.SetProcSelfFD(procSelfFD)
@@ -1036,6 +1149,7 @@ func TestPrepareSeccompFilters(t *testing.T) {
 		conf.DisableSeccomp = true
 		called := false
 		l := &Loader{
+			k:                  &kernel.Kernel{Platform: seccompTestPlatform{}},
 			root:               containerInfo{conf: conf},
 			procSelfFD:         dupFD,
 			PreSeccompCallback: func() { called = true },
