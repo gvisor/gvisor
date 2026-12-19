@@ -91,7 +91,7 @@ func read(t *kernel.Task, file *vfs.FileDescription, dst usermem.IOSequence, opt
 		return n, err
 	}
 
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
+	allowBlock, deadline, hasDeadline := blockPolicy(t, file, false /* forWrite */)
 	if !allowBlock {
 		return n, err
 	}
@@ -242,7 +242,7 @@ func pread(t *kernel.Task, file *vfs.FileDescription, dst usermem.IOSequence, of
 		return n, err
 	}
 
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
+	allowBlock, deadline, hasDeadline := blockPolicy(t, file, false /* forWrite */)
 	if !allowBlock {
 		return n, err
 	}
@@ -335,7 +335,7 @@ func write(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, op
 		return n, err
 	}
 
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
+	allowBlock, deadline, hasDeadline := blockPolicy(t, file, true /* forWrite */)
 	if !allowBlock {
 		return n, err
 	}
@@ -485,7 +485,7 @@ func pwrite(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, o
 		return n, err
 	}
 
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
+	allowBlock, deadline, hasDeadline := blockPolicy(t, file, true /* forWrite */)
 	if !allowBlock {
 		return n, err
 	}
@@ -521,13 +521,19 @@ func pwrite(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, o
 	return total, err
 }
 
-func blockPolicy(t *kernel.Task, file *vfs.FileDescription) (allowBlock bool, deadline ktime.Time, hasDeadline bool) {
+// blockPolicy returns whether a read, or a write if forWrite is true, may
+// block on file, and until when.
+func blockPolicy(t *kernel.Task, file *vfs.FileDescription, forWrite bool) (allowBlock bool, deadline ktime.Time, hasDeadline bool) {
 	if file.StatusFlags()&linux.O_NONBLOCK != 0 {
 		return false, ktime.Time{}, false
 	}
-	// Sockets support read/write timeouts.
+	// Sockets support read/write timeouts: SO_RCVTIMEO bounds a read and
+	// SO_SNDTIMEO a write.
 	if s, ok := file.Impl().(socket.Socket); ok {
 		dl := s.RecvTimeout()
+		if forWrite {
+			dl = s.SendTimeout()
+		}
 		if dl < 0 {
 			return false, ktime.Time{}, false
 		}
