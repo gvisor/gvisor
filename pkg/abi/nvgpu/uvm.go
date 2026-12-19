@@ -158,6 +158,11 @@ func (p *UVM_REGISTER_GPU_VASPACE_PARAMS) SetStatus(status uint32) {
 	p.RMStatus = status
 }
 
+// GetClient implements HasClient.GetClient.
+func (p *UVM_REGISTER_GPU_VASPACE_PARAMS) GetClient() Handle {
+	return p.HClient
+}
+
 // +marshal
 type UVM_UNREGISTER_GPU_VASPACE_PARAMS struct {
 	_        structs.HostLayout
@@ -207,6 +212,11 @@ func (p *UVM_REGISTER_CHANNEL_PARAMS) GetStatus() uint32 {
 // SetStatus implements HasStatus.SetStatus.
 func (p *UVM_REGISTER_CHANNEL_PARAMS) SetStatus(status uint32) {
 	p.RMStatus = status
+}
+
+// GetClient implements HasClient.GetClient.
+func (p *UVM_REGISTER_CHANNEL_PARAMS) GetClient() Handle {
+	return p.HClient
 }
 
 // +marshal
@@ -339,6 +349,11 @@ func (p *UVM_MAP_EXTERNAL_ALLOCATION_PARAMS) SetStatus(status uint32) {
 	p.RMStatus = status
 }
 
+// GetClient implements HasClient.GetClient.
+func (p *UVM_MAP_EXTERNAL_ALLOCATION_PARAMS) GetClient() Handle {
+	return Handle{Val: p.HClient}
+}
+
 // +marshal
 type UVM_MAP_EXTERNAL_ALLOCATION_PARAMS_V550 struct {
 	_                  structs.HostLayout
@@ -371,6 +386,11 @@ func (p *UVM_MAP_EXTERNAL_ALLOCATION_PARAMS_V550) GetStatus() uint32 {
 // SetStatus implements HasStatus.SetStatus.
 func (p *UVM_MAP_EXTERNAL_ALLOCATION_PARAMS_V550) SetStatus(status uint32) {
 	p.RMStatus = status
+}
+
+// GetClient implements HasClient.GetClient.
+func (p *UVM_MAP_EXTERNAL_ALLOCATION_PARAMS_V550) GetClient() Handle {
+	return Handle{Val: p.HClient}
 }
 
 // +marshal
