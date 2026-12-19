@@ -435,6 +435,7 @@ go_test(
     name = "kernel_test",
     size = "small",
     srcs = [
+        "cgroup_test.go",
         "fd_table_test.go",
         "fs_context_test.go",
         "kcov_test.go",
