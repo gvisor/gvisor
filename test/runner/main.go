@@ -62,7 +62,7 @@ var (
 	fusefs             = flag.Bool("fusefs", false, "mounts a fusefs for /tmp")
 	fileAccess         = flag.String("file-access", "exclusive", "mounts root in exclusive or shared mode")
 	overlay            = flag.Bool("overlay", false, "wrap filesystem mounts with writable tmpfs overlay")
-	container          = flag.Bool("container", false, "run tests in their own namespaces (user ns, network ns, etc), pretending to be root. Implicitly enabled if network=host, or if using network namespaces")
+	container          = flag.Bool("container", false, "run tests in their own namespaces. Implicitly enabled if network=host, or if using network namespaces")
 	setupContainerPath = flag.String("setup-container", "", "path to setup_container binary (for use with --container)")
 	trace              = flag.Bool("trace", false, "enables all trace points")
 	directfs           = flag.Bool("directfs", false, "enables directfs (for all gofer mounts)")
@@ -96,6 +96,12 @@ const (
 	// hostPTYHostFD is the FD number on the host that is passed to the sandbox.
 	// FDs passed via ExtraFiles start at 3.
 	hostPTYHostFD = 3
+
+	// dedicatedKernelEnv names an environment variable. Setting it to "1"
+	// declares that the runner is root on a kernel that runs only this test
+	// target, such as a VM of its own, so native tests may change the
+	// kernel's global state.
+	dedicatedKernelEnv = "GVISOR_TEST_DEDICATED_KERNEL"
 )
 
 // getSetupContainerPath returns the path to the setup_container binary.
@@ -117,9 +123,14 @@ func runscCommand(args ...string) *exec.Cmd {
 }
 
 // wrapInSetupContainer configures the already-owned namespaces before exec.
-func wrapInSetupContainer(cmd *exec.Cmd) {
+// If slaveMounts is true, it also makes all mounts in the new mount namespace
+// slaves of the runner's mounts.
+func wrapInSetupContainer(cmd *exec.Cmd, slaveMounts bool) {
 	cmd.Path = getSetupContainerPath()
 	args := []string{cmd.Path}
+	if slaveMounts {
+		args = append(args, "--slave-mounts")
+	}
 	if *limitPorts {
 		args = append(args, "--limit-ephemeral-ports")
 	}
@@ -159,6 +170,15 @@ func addHostKernelVersionEnv(env []string) []string {
 
 // runTestCaseNative runs the test case directly on the host machine.
 func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *testing.T) {
+	// On a dedicated kernel, the runner creates the test's namespaces in its
+	// own user namespace, so the test keeps every ID and capability that the
+	// runner has. Otherwise, a new user namespace maps the current user and
+	// group to root.
+	privileged := os.Getenv(dedicatedKernelEnv) == "1"
+	if privileged && (os.Geteuid() != 0 || !specutils.HasCapabilities(capability.CAP_SYS_ADMIN)) {
+		t.Fatalf("%s=1 requires a root runner with CAP_SYS_ADMIN", dedicatedKernelEnv)
+	}
+
 	// These tests might be running in parallel, so make sure they have a
 	// unique test temp dir.
 	tmpDir, err := os.MkdirTemp(testutil.TmpDir(), "")
@@ -166,6 +186,15 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 		t.Fatalf("could not create temp dir: %v", err)
 	}
 	defer os.RemoveAll(tmpDir)
+
+	// On a dedicated kernel, some tests change to another user and then use
+	// files in this directory, so make it accessible to all users. Elsewhere,
+	// keep it private: other users of a shared host could change its files.
+	if privileged {
+		if err := os.Chmod(tmpDir, 0777); err != nil {
+			t.Fatalf("could not chmod temp dir: %v", err)
+		}
+	}
 
 	// Replace TEST_TMPDIR in the current environment with something
 	// unique.
@@ -257,20 +286,26 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 		cmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWNET
 	}
 
-	if *container || (cmd.SysProcAttr.Cloneflags&unix.CLONE_NEWNET != 0) {
-		wrapInSetupContainer(cmd)
-		cmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWUSER | unix.CLONE_NEWNET | unix.CLONE_NEWIPC | unix.CLONE_NEWUTS | unix.CLONE_NEWNS
-		// Set current user/group as root inside the namespace.
-		cmd.SysProcAttr.UidMappings = []syscall.SysProcIDMap{
-			{ContainerID: 0, HostID: os.Getuid(), Size: 1},
-		}
-		cmd.SysProcAttr.GidMappings = []syscall.SysProcIDMap{
-			{ContainerID: 0, HostID: os.Getgid(), Size: 1},
-		}
-		cmd.SysProcAttr.GidMappingsEnableSetgroups = false
-		cmd.SysProcAttr.Credential = &syscall.Credential{
-			Uid: 0,
-			Gid: 0,
+	if *container || privileged || (cmd.SysProcAttr.Cloneflags&unix.CLONE_NEWNET != 0) {
+		// When privileged, the new mount namespace keeps the propagation of
+		// the runner's mounts. Make the mounts slaves, as a new user
+		// namespace does, so that test mounts stay in the test's mount
+		// namespace.
+		wrapInSetupContainer(cmd, privileged)
+		cmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWNET | unix.CLONE_NEWIPC | unix.CLONE_NEWUTS | unix.CLONE_NEWNS
+		if !privileged {
+			cmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWUSER
+			cmd.SysProcAttr.UidMappings = []syscall.SysProcIDMap{
+				{ContainerID: 0, HostID: os.Getuid(), Size: 1},
+			}
+			cmd.SysProcAttr.GidMappings = []syscall.SysProcIDMap{
+				{ContainerID: 0, HostID: os.Getgid(), Size: 1},
+			}
+			cmd.SysProcAttr.GidMappingsEnableSetgroups = false
+			cmd.SysProcAttr.Credential = &syscall.Credential{
+				Uid: 0,
+				Gid: 0,
+			}
 		}
 	}
 
@@ -595,7 +630,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		createCmd.SysProcAttr = sysProcAttr
 		if *limitPorts {
 			createCmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWNET
-			wrapInSetupContainer(createCmd)
+			wrapInSetupContainer(createCmd, false)
 		}
 		createCmd.Stdout = os.Stdout
 		createCmd.Stderr = os.Stderr
@@ -641,7 +676,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 	cmd.SysProcAttr = sysProcAttr
 	if *container || *network == "host" || (cmd.SysProcAttr.Cloneflags&unix.CLONE_NEWNET != 0) {
 		cmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWNET
-		wrapInSetupContainer(cmd)
+		wrapInSetupContainer(cmd, false)
 	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -733,7 +768,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			restoreCmd.SysProcAttr = sysProcAttr
 			if *container || *network == "host" || (restoreCmd.SysProcAttr.Cloneflags&unix.CLONE_NEWNET != 0) {
 				restoreCmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWNET
-				wrapInSetupContainer(restoreCmd)
+				wrapInSetupContainer(restoreCmd, false)
 			}
 			restoreCmd.Stdout = os.Stdout
 			restoreCmd.Stderr = os.Stderr
