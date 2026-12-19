@@ -21,6 +21,7 @@
 #include <netinet/ip_icmp.h>
 #include <netinet/udp.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 
@@ -595,6 +596,27 @@ void SetupTimeWaitClose(const TestAddress* listener,
                         const TestAddress* connector, bool reuse,
                         bool accept_close, sockaddr_storage* listen_addr,
                         sockaddr_storage* conn_bound_addr);
+
+// ExpectSocketTimeoutRoundTrips sets the socket timeout optname (SO_SNDTIMEO
+// or SO_RCVTIMEO) on fd, reads it back, and checks the value read back.
+// It does this with an option value of the size of a timeval and with a larger
+// one that starts with the timeval; in both cases getsockopt must write only
+// the timeval and report its size.
+//
+// Linux measures timeouts in jiffies, whose length depends on the tick rate,
+// and rounds a socket timeout up to a whole number of jiffies: a 100 Hz kernel
+// returns 50 ms for a 44 ms SO_SNDTIMEO. The kernel does not report its tick
+// rate, so the function measures the rounding step: it sets a timeout of 1
+// microsecond and reads back the step. The value read back must then be the
+// value set, rounded up by less than two steps. When the tick rate does not
+// divide a second evenly, such as 300 Hz, the step read back is a fraction of
+// a microsecond short of a jiffy, and a timeout of many jiffies can be read
+// back more than one step above the value set. On gVisor, the value read back
+// must be the value set.
+//
+// https://man7.org/linux/man-pages/man7/time.7.html
+// https://app.buildbuddy.io/invocation/9f7ac9b1-d923-4b49-bda4-6676c93bbe4f
+void ExpectSocketTimeoutRoundTrips(int fd, int optname);
 
 // MaybeLimitEphemeralPorts attempts to reduce the number of ephemeral ports and
 // returns the number of ephemeral ports.

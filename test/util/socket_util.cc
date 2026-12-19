@@ -1177,6 +1177,63 @@ void SetupTimeWaitClose(const TestAddress* listener,
   absl::SleepFor(absl::Seconds(1));
 }
 
+void ExpectSocketTimeoutRoundTrips(int fd, int optname) {
+  const timeval smallest = {.tv_sec = 0, .tv_usec = 1};
+  ASSERT_THAT(setsockopt(fd, SOL_SOCKET, optname, &smallest, sizeof(smallest)),
+              SyscallSucceeds());
+  timeval step;
+  socklen_t len = sizeof(step);
+  ASSERT_THAT(getsockopt(fd, SOL_SOCKET, optname, &step, &len),
+              SyscallSucceeds());
+  const int64_t step_usec =
+      absl::ToInt64Microseconds(absl::DurationFromTimeval(step));
+
+  // Each option length sets a different value, so that a value read back from
+  // an earlier setsockopt cannot pass. An odd number of microseconds is never
+  // a whole number of jiffies, so Linux must round each value up.
+  const struct {
+    size_t optlen;
+    timeval tv;
+  } cases[] = {
+      {sizeof(timeval), {.tv_sec = 0xdead, .tv_usec = 0xbeef}},
+      {sizeof(timeval) + 8, {.tv_sec = 0xbeef, .tv_usec = 0xdead}},
+  };
+  for (const auto& [optlen, tv] : cases) {
+    SCOPED_TRACE(absl::StrCat("optlen: ", optlen));
+    const int64_t set_usec =
+        absl::ToInt64Microseconds(absl::DurationFromTimeval(tv));
+
+    std::vector<char> buf(optlen);
+    memcpy(buf.data(), &tv, sizeof(tv));
+    ASSERT_THAT(setsockopt(fd, SOL_SOCKET, optname, buf.data(), buf.size()),
+                SyscallSucceeds());
+    // Fill the buffer with -1 so that a timeval left unwritten fails the
+    // checks below, and bytes written past it can be detected.
+    buf.assign(optlen, -1);
+    len = buf.size();
+    ASSERT_THAT(getsockopt(fd, SOL_SOCKET, optname, buf.data(), &len),
+                SyscallSucceeds());
+    EXPECT_EQ(len, sizeof(timeval));
+    EXPECT_THAT(std::vector<char>(buf.begin() + sizeof(timeval), buf.end()),
+                ::testing::Each(-1));
+    timeval got;
+    memcpy(&got, buf.data(), sizeof(got));
+
+    // getsockopt reports whole seconds in tv_sec, so tv_usec must be less than
+    // one second.
+    EXPECT_GE(got.tv_usec, 0);
+    EXPECT_LT(got.tv_usec, absl::ToInt64Microseconds(absl::Seconds(1)));
+    const int64_t got_usec =
+        absl::ToInt64Microseconds(absl::DurationFromTimeval(got));
+    if (IsRunningOnGvisor()) {
+      EXPECT_EQ(got_usec, set_usec);
+    } else {
+      EXPECT_GE(got_usec, set_usec);
+      EXPECT_LT(got_usec, set_usec + 2 * step_usec) << "step: " << step_usec;
+    }
+  }
+}
+
 constexpr char kRangeFile[] = "/proc/sys/net/ipv4/ip_local_port_range";
 
 PosixErrorOr<int> MaybeLimitEphemeralPorts() {
