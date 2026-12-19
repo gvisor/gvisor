@@ -49,6 +49,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -910,6 +911,23 @@ func TestNetworkConfig(t *testing.T) {
 	}
 	if diff := cmp.Diff(args.LoopbackLinks, networkArgs.LoopbackLinks, cmpopts.EquateComparable(netip.Prefix{}, netip.Addr{})); diff != "" {
 		t.Errorf("Network config content mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestPingGroupRangeSysctl(t *testing.T) {
+	spec := testSpec()
+	spec.Linux = &specs.Linux{
+		Sysctl: map[string]string{"net.ipv4.ping_group_range": "0 2147483647"},
+	}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	low, high := l.k.RootNetworkNamespace().Stack().(*netstack.Stack).PingGroupRange()
+	if low != 0 || high != 2147483647 {
+		t.Errorf("PingGroupRange() = [%d, %d], want [0, 2147483647]", low, high)
 	}
 }
 
