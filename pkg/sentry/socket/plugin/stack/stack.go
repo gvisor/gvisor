@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin/cgo"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -97,6 +98,26 @@ func (*Stack) Destroy() {
 // Forwarding implements inet.Stack.Forwarding.
 func (*Stack) Forwarding(tcpip.NetworkProtocolNumber) bool {
 	return false
+}
+
+// UnprivilegedPortStart implements inet.Stack.UnprivilegedPortStart.
+func (*Stack) UnprivilegedPortStart() uint16 {
+	return 1024
+}
+
+// SetUnprivilegedPortStart implements inet.Stack.SetUnprivilegedPortStart.
+func (*Stack) SetUnprivilegedPortStart(uint16) error {
+	return linuxerr.EACCES
+}
+
+// PingGroupRange implements inet.Stack.PingGroupRange.
+func (*Stack) PingGroupRange() (auth.KGID, auth.KGID) {
+	return 1, 0
+}
+
+// SetPingGroupRange implements inet.Stack.SetPingGroupRange.
+func (*Stack) SetPingGroupRange(auth.KGID, auth.KGID) error {
+	return linuxerr.EACCES
 }
 
 // EnableSaveRestore implements inet.Stack.EnableSaveRestore.
