@@ -351,3 +351,18 @@ func KnownNamespaces() []string {
 	}
 	// LINT.ThenChange(:nsPath)
 }
+
+// IsRootNetNS determines whether the calling thread runs in the root network
+// namespace. /proc/sys/net/core/dev_weight only exists in the root network
+// namespace, so procfs must be mounted at /proc.
+func IsRootNetNS() (bool, error) {
+	err := unix.Access("/proc/sys/net/core/dev_weight", unix.F_OK)
+	switch err {
+	case nil:
+		return true, nil
+	case unix.ENOENT:
+		return false, nil
+	default:
+		return false, fmt.Errorf("failed to access /proc/sys/net/core/dev_weight: %v", err)
+	}
+}
