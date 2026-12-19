@@ -1530,6 +1530,14 @@ func (l *Loader) prepareSeccompFilters(hostFS filter.HostFSAccess) error {
 	return nil
 }
 
+// blockBeforeSeccomp waits until the platform no longer needs syscalls that
+// the seccomp filters don't allow (see Platform.BlockBeforeSeccomp). It must
+// be called before the filters are installed.
+func (l *Loader) blockBeforeSeccomp() {
+	l.k.Platform.BlockBeforeSeccomp()
+	l.startupTimer.Reached("platform ready for seccomp")
+}
+
 func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 	// The FD parking sidecar gets the parked FDs before the filters apply.
 	l.parkedFDs.send()
@@ -1537,6 +1545,7 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 		return err
 	}
 	if l.root.conf.DisableSeccomp {
+		l.blockBeforeSeccomp()
 		log.Warningf("*** SECCOMP WARNING: syscall filter is DISABLED. Running in less secure mode.")
 	} else {
 		hostnet := l.root.conf.Network == config.NetworkHost
@@ -1570,9 +1579,24 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 			PluginNetwork:         l.root.conf.Network == config.NetworkPlugin,
 			VendorSyscalls:        filter.HostVendorSyscalls(),
 		}
-		if err := filter.Install(opts, l.startupTimer); err != nil {
+		// Build the filters while the platform may still be initializing
+		// (see Platform.BlockBeforeSeccomp).
+		if err := filter.Install(opts, l.startupTimer, l.blockBeforeSeccomp); err != nil {
 			return fmt.Errorf("installing seccomp filters: %w", err)
 		}
+	}
+	return nil
+}
+
+// checkControlServer returns an error if the control server stopped accepting
+// connections. runsc can't manage a sandbox that doesn't accept new
+// connections.
+//
+// It must be called after Platform.BlockBeforeSeccomp returns, because until
+// then the platform can take the free FDs that Accept needs.
+func (l *Loader) checkControlServer() error {
+	if err := l.ctrl.srv.AcceptErr(); err != nil {
+		return fmt.Errorf("control server stopped accepting connections: %w", err)
 	}
 	return nil
 }
@@ -1659,6 +1683,9 @@ func (l *Loader) run() error {
 		}
 		l.hostFS = hostFS
 		l.startupTimer.Reached("seccomp filters installed")
+		if err := l.checkControlServer(); err != nil {
+			return err
+		}
 
 		if !l.noRootContainer.enabled {
 			// Create the root container init task. It will begin running
@@ -1696,6 +1723,11 @@ func (l *Loader) run() error {
 		}
 	case restoringUnstarted:
 		// If we are restoring, we do not want to create a process.
+		//
+		// Restore installed the seccomp filters before the start signal.
+		if err := l.checkControlServer(); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("Loader.Run() called in unexpected state=%s", l.state)
 	}
@@ -2466,8 +2498,19 @@ func (l *Loader) wait(tg *kernel.ThreadGroup) uint32 {
 }
 
 // WaitForStartSignal waits for a start signal from the control server.
-func (l *Loader) WaitForStartSignal() {
-	<-l.ctrl.manager.startChan
+//
+// If the control server stops accepting connections before the start signal,
+// WaitForStartSignal returns an error. For example, this occurs when the
+// Sentry reaches its FD limit. WaitForStartSignal returns the error even if a
+// start or restore RPC on an accepted connection is in progress, because runsc
+// can't manage a sandbox that doesn't accept new connections.
+func (l *Loader) WaitForStartSignal() error {
+	select {
+	case <-l.ctrl.manager.startChan:
+		return nil
+	case <-l.ctrl.srv.AcceptFailed():
+		return fmt.Errorf("control server stopped accepting connections: %w", l.ctrl.srv.AcceptErr())
+	}
 }
 
 // WaitExit waits for the sandbox to finish and returns the root container's

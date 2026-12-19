@@ -20,6 +20,7 @@ go_library(
         "//pkg/eventfd",
         "//pkg/hostarch",
         "//pkg/log",
+        "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -27,7 +28,10 @@ go_library(
 go_test(
     name = "hostmm_test",
     size = "small",
-    srcs = ["mseal_test.go"],
+    srcs = [
+        "membarrier_test.go",
+        "mseal_test.go",
+    ],
     embed = [":hostmm"],
     deps = ["@org_golang_x_sys//unix:go_default_library"],
 )
