@@ -15,10 +15,17 @@
 package proc
 
 import (
+	"context"
+	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/containerd/console"
+	runc "github.com/containerd/go-runc"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
 )
 
@@ -77,4 +84,71 @@ func TestGetLastRuntimeErrorNoLog(t *testing.T) {
 	if msg != "" {
 		t.Errorf("getLastRuntimeError() = %q, want empty", msg)
 	}
+}
+
+// TestReceiveMasterTimeout verifies that receiveMaster returns once ctx is done
+// if the OCI runtime never connects to the console socket.
+func TestReceiveMasterTimeout(t *testing.T) {
+	socket, err := runc.NewTempConsoleSocket()
+	if err != nil {
+		t.Fatalf("NewTempConsoleSocket: %v", err)
+	}
+	defer socket.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := receiveMaster(ctx, socket)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("receiveMaster: got err %v, want %v", err, context.DeadlineExceeded)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("receiveMaster did not return after its context expired")
+	}
+}
+
+// TestReceiveMaster verifies that receiveMaster returns the pty master sent
+// over the console socket.
+func TestReceiveMaster(t *testing.T) {
+	socket, err := runc.NewTempConsoleSocket()
+	if err != nil {
+		t.Fatalf("NewTempConsoleSocket: %v", err)
+	}
+	defer socket.Close()
+
+	master, _, err := console.NewPty()
+	if err != nil {
+		t.Fatalf("cannot create pty: %v", err)
+	}
+	defer master.Close()
+
+	sent := make(chan struct{})
+	defer func() { <-sent }()
+	go func() {
+		defer close(sent)
+		conn, err := net.Dial("unix", socket.Path())
+		if err != nil {
+			t.Errorf("Dial: %v", err)
+			return
+		}
+		defer conn.Close()
+		rights := unix.UnixRights(int(master.Fd()))
+		if _, _, err := conn.(*net.UnixConn).WriteMsgUnix([]byte(master.Name()), rights, nil); err != nil {
+			t.Errorf("WriteMsgUnix: %v", err)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	got, err := receiveMaster(ctx, socket)
+	if err != nil {
+		t.Fatalf("receiveMaster: %v", err)
+	}
+	got.Close()
 }
