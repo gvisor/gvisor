@@ -712,7 +712,10 @@ func TestCgroupDevicesRecordFailure(t *testing.T) {
 	}
 	defer cg.Uninstall()
 
-	type result struct{ setupErr, err error }
+	type result struct {
+		setupErr, err error
+		missingCAPBPF bool
+	}
 	results := make(chan result)
 	go func() {
 		// The thread is never unlocked, so it exits with the goroutine.
@@ -723,8 +726,13 @@ func TestCgroupDevicesRecordFailure(t *testing.T) {
 			results <- result{setupErr: fmt.Errorf("capget: %w", err)}
 			return
 		}
-		// Without CAP_SYS_ADMIN, the thread can load and attach a filter but
-		// cannot write the trusted xattr that records it.
+		// Loading the filter after dropping CAP_SYS_ADMIN requires CAP_BPF.
+		if data[unix.CAP_BPF/32].Effective&(1<<(unix.CAP_BPF%32)) == 0 {
+			results <- result{missingCAPBPF: true}
+			return
+		}
+		// Without CAP_SYS_ADMIN, the thread can load a filter but cannot
+		// write the trusted xattr that records it.
 		data[unix.CAP_SYS_ADMIN/32].Effective &^= 1 << (unix.CAP_SYS_ADMIN % 32)
 		if err := unix.Capset(&hdr, &data[0]); err != nil {
 			results <- result{setupErr: fmt.Errorf("capset: %w", err)}
@@ -735,6 +743,9 @@ func TestCgroupDevicesRecordFailure(t *testing.T) {
 	r := <-results
 	if r.setupErr != nil {
 		t.Fatal(r.setupErr)
+	}
+	if r.missingCAPBPF {
+		t.Skip("CAP_BPF is required to load a device filter without CAP_SYS_ADMIN")
 	}
 	if !errors.Is(r.err, unix.EPERM) || !strings.Contains(r.err.Error(), "recording trusted.gvisor.devices") {
 		t.Fatalf("AllowDevices without CAP_SYS_ADMIN: got %v, want EPERM writing trusted.gvisor.devices", r.err)
