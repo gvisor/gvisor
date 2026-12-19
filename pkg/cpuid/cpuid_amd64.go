@@ -422,9 +422,10 @@ func (fs FeatureSet) Intel() bool {
 	return fs.VendorID() == genuineIntel
 }
 
-// AMX state component numbers, which are both the XCR0 bits that enable
+// Extended state component numbers, which are both the XCR0 bits that enable
 // them and the leaf 0xD subleaves that describe them.
 const (
+	pkruComponent        = 9
 	amxTileCfgComponent  = 17
 	amxTileDataComponent = 18
 )
@@ -506,8 +507,9 @@ func (fs FeatureSet) AMXExtendedStateSize() uint {
 
 // ValidXCR0Mask returns the valid bits in control register XCR0.
 //
-// Always exclude AMX bits, because we do not support it.
+// Always exclude AMX and PKRU bits, because we do not support them.
 // TODO(gvisor.dev/issues/9896): Implement AMX Support.
+// TODO(gvisor.dev/issues/10087): Implement PKRU support.
 //
 //go:nosplit
 func (fs FeatureSet) ValidXCR0Mask() uint64 {
@@ -515,7 +517,7 @@ func (fs FeatureSet) ValidXCR0Mask() uint64 {
 		return 0
 	}
 	ax, _, _, dx := fs.query(xSaveInfo)
-	return (uint64(dx)<<32 | uint64(ax)) &^ (XCR0AmxCfgMask | XCR0AmxDataMask)
+	return (uint64(dx)<<32 | uint64(ax)) &^ (XCR0AmxCfgMask | XCR0AmxDataMask | XSAVEFeaturePKRU)
 }
 
 // UseXsave returns the choice of fp state saving instruction.
