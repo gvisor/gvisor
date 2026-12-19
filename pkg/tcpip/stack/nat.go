@@ -286,12 +286,14 @@ type PortOrIdentRange struct {
 //
 // Returns whether the NAT was configured or not.
 func (cn *conn) ConfigureNAT(portsOrIdents PortOrIdentRange, natAddress netip.Addr, natType NATType, changePort, changeAddress bool) bool {
-	lastPortOrIdentU32 := uint32(portsOrIdents.Start) + portsOrIdents.Size - 1
-	if lastPortOrIdentU32 > math.MaxUint16 {
-		log.Warningf("got lastPortOrIdent = %d, want <= MaxUint16(=%d); portsOrIdents=%#v", lastPortOrIdentU32, math.MaxUint16, portsOrIdents)
-		return false
+	var lastPortOrIdent uint16
+	if changePort {
+		if portsOrIdents.Size == 0 || uint64(portsOrIdents.Start)+uint64(portsOrIdents.Size)-1 > math.MaxUint16 {
+			log.Warningf("invalid port range; portsOrIdents=%#v", portsOrIdents)
+			return false
+		}
+		lastPortOrIdent = uint16(uint32(portsOrIdents.Start) + portsOrIdents.Size - 1)
 	}
-	lastPortOrIdent := uint16(lastPortOrIdentU32)
 
 	cn.mu.Lock()
 	defer cn.mu.Unlock()
@@ -613,4 +615,74 @@ func (cn *conn) configureMasquerade(pkt *PacketBuffer, route *Route, outNICID tc
 
 	// Configure NAT for the packet to change the source address.
 	return cn.ConfigureNAT(ports, address, SNAT, changePort, true /* changeAddress */)
+}
+
+// configureRedirect configures DNAT to loopback in output or to an incoming NIC
+// address in prerouting.
+func (cn *conn) configureRedirect(pkt *PacketBuffer, hook NFHook, stk *Stack, ports PortOrIdentRange, changePort bool) bool {
+	addr, ok := selectRedirectAddr(pkt, hook, stk)
+	if !ok {
+		return false
+	}
+	return cn.ConfigureNAT(ports, addr, DNAT, changePort, true /* changeAddress */)
+}
+
+// selectRedirectAddr picks the local destination IP for output or prerouting.
+func selectRedirectAddr(pkt *PacketBuffer, hook NFHook, stk *Stack) (netip.Addr, bool) {
+	if hook == NFOutput {
+		if pkt.NetworkProtocolNumber == header.IPv4ProtocolNumber {
+			return header.IPv4Loopback, true
+		}
+		if pkt.NetworkProtocolNumber == header.IPv6ProtocolNumber {
+			return header.IPv6Loopback, true
+		}
+		return netip.Addr{}, false
+	}
+	if hook != NFPrerouting || stk == nil || pkt.InputNICID == 0 {
+		return netip.Addr{}, false
+	}
+	netEP, err := stk.GetNetworkEndpoint(pkt.InputNICID, pkt.NetworkProtocolNumber)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	addressEP, ok := netEP.(AddressableEndpoint)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	if pkt.NetworkProtocolNumber == header.IPv4ProtocolNumber {
+		addr := addressEP.MainAddress().Addr()
+		return addr, addr.IsValid() && !addr.IsUnspecified()
+	}
+	if pkt.NetworkProtocolNumber == header.IPv6ProtocolNumber {
+		return selectIPv6RedirectAddr(addressEP, pkt.Network().DestinationAddress())
+	}
+	return netip.Addr{}, false
+}
+
+// selectIPv6RedirectAddr picks an IPv6 address matching dstAddr's scope.
+func selectIPv6RedirectAddr(addressEP AddressableEndpoint, dstAddr netip.Addr) (netip.Addr, bool) {
+	dstScope, err := header.ScopeForIPv6Address(dstAddr)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	// Find the addr that matches the scope of the packet.
+	var fallback netip.Addr
+	for _, nicPrefix := range addressEP.PrimaryAddresses() {
+		cand := nicPrefix.Addr()
+		if header.IsV4MappedAddress(cand) {
+			continue
+		}
+		addrScope, err := header.ScopeForIPv6Address(cand)
+		if err != nil {
+			continue
+		}
+		if addrScope == dstScope {
+			return cand, true
+		}
+		// Only Global packets may fall back to link local scope.
+		if dstScope == header.GlobalScope && !fallback.IsValid() {
+			fallback = cand
+		}
+	}
+	return fallback, fallback.IsValid()
 }
