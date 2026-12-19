@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -23,12 +24,14 @@ import (
 	"runtime"
 	"runtime/debug"
 	"syscall"
+	"time"
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
 	bootpprof "gvisor.dev/gvisor/runsc/boot/pprof"
@@ -116,6 +119,10 @@ type Gofer struct {
 	profileFDs       profile.FDArgs
 	syncFDs          goferSyncFDs
 	stopProfiling    func()
+
+	// bootTimesFD is a file descriptor to write the gofer's startup timeline
+	// to, as JSON, after it installs its seccomp filter.
+	bootTimesFD int
 }
 
 // Name implements subcommands.Command.
@@ -146,6 +153,7 @@ func (g *Gofer) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&g.specFD, "spec-fd", -1, "required fd with the container spec")
 	f.IntVar(&g.mountsFD, "mounts-fd", -1, "mountsFD is the file descriptor to write list of mounts after they have been resolved (direct paths, no symlinks).")
 	f.IntVar(&g.goferToHostRPCFD, "rpc-fd", -1, "gofer-to-host RPC file descriptor.")
+	f.IntVar(&g.bootTimesFD, "boot-times-log-fd", -1, "file descriptor to write the startup timeline of the gofer to, as JSON, after it installs its seccomp filter.")
 
 	// IDs to run gofer as.
 	f.IntVar(&g.uid, "uid", 0, "User ID")
@@ -404,8 +412,24 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	for _, e := range extension.Registered() {
 		opts.ExtraRules = append(opts.ExtraRules, e.SeccompRules())
 	}
-	if err := filter.Install(opts); err != nil {
+
+	// Record whether the gofer uses a precompiled seccomp filter or
+	// compiles one during startup.
+	var timer *timing.Timer
+	if g.bootTimesFD != -1 {
+		timer = timing.New("runsc gofer", time.Now())
+	}
+	if err := filter.Install(opts, timer); err != nil {
 		util.Fatalf("installing seccomp filters: %v", err)
+	}
+	if g.bootTimesFD != -1 {
+		bootTimesFile := os.NewFile(uintptr(g.bootTimesFD), "boot times file")
+		if err := json.NewEncoder(bootTimesFile).Encode(timer.Export()); err != nil {
+			log.Warningf("Failed to write boot times: %v", err)
+		}
+		if err := bootTimesFile.Close(); err != nil {
+			log.Warningf("Failed to close boot times file: %v", err)
+		}
 	}
 
 	udsCreateNarrowed := conf.GetHostUDS().AllowCreate() && !udsCreateEnabled
