@@ -51,6 +51,7 @@ go_test(
     srcs = [
         "init_kill_test.go",
         "init_runtime_test.go",
+        "init_start_test.go",
         "init_state_test.go",
         "update_test.go",
         "utils_test.go",
