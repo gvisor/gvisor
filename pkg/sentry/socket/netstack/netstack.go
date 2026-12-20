@@ -1965,6 +1965,13 @@ func (s *sock) getSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, out
 			Dropped: tps.Dropped,
 		}
 		return &v, nil
+	case linux.PACKET_COPY_THRESH:
+		v, err := ep.GetSockOptInt(tcpip.PacketMMapCopyThresholdOption)
+		if err != nil {
+			return nil, syserr.TranslateNetstackError(err)
+		}
+		vP := primitive.Int32(v)
+		return &vP, nil
 	}
 	return nil, syserr.ErrProtocolNotAvailable
 }
@@ -3073,6 +3080,12 @@ func (s *sock) setSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, opt
 		s.packetMmapMu.Lock()
 		defer s.packetMmapMu.Unlock()
 		return syserr.TranslateNetstackError(ep.SetSockOptInt(tcpip.PacketMMapReserveOption, int(v)))
+	case linux.PACKET_COPY_THRESH:
+		if len(optVal) != sizeOfInt32 {
+			return syserr.ErrInvalidArgument
+		}
+		v := int32(hostarch.ByteOrder.Uint32(optVal))
+		return syserr.TranslateNetstackError(ep.SetSockOptInt(tcpip.PacketMMapCopyThresholdOption, int(v)))
 	case linux.PACKET_ADD_MEMBERSHIP, linux.PACKET_AUXDATA:
 		// Silently ignore these options.
 		incrementBadSetSocketOptionMetric(t, &socketLevelPacketFieldValue, name)
@@ -3227,6 +3240,10 @@ func (s *sock) nonBlockingRead(ctx context.Context, dst usermem.IOSequence, peek
 			case *linux.SockAddrLink:
 				v.Protocol = socket.Htons(uint16(res.LinkPacketInfo.Protocol))
 				v.PacketType = toLinuxPacketType(res.LinkPacketInfo.PktType)
+				// A packet with no interface has no link address.
+				if res.RemoteAddr.NIC == 0 {
+					v.HardwareAddrLen = 0
+				}
 			}
 		}
 
