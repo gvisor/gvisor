@@ -60,6 +60,10 @@ func TestAll(t *testing.T) {
 		Name: "remote",
 		Config: map[string]any{
 			"endpoint": server.Endpoint,
+			// The sink drops a point if the socket buffer is full, which can
+			// happen when the server reads slowly on a busy machine. Retry so
+			// that a slow server does not lose points.
+			"retries": 1000,
 		},
 	})
 

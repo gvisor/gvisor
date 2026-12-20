@@ -264,12 +264,6 @@ if [[ $config == --config=remote_arm64 ]]; then
     -//test/syscalls:socket_unix_stream_test_native
     -//test/syscalls:socket_unix_stream_test_runsc_systrap_directfs
   )
-
-  # TODO(https://github.com/gvisor/gvisor/pull/18815): Re-enable this
-  # after the test's remote sink retries writes. The sink drops points when
-  # the socket buffer is full, and the test receives no point for syscalls
-  # such as fcntl and signalfd.
-  runtime_failures+=(-//test/trace:trace_test)
 fi
 
 tag_filters=$(IFS=,; echo "${excluded_tags[*]}")
