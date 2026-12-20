@@ -334,7 +334,9 @@ TEST_P(StreamUnixSocketPairTest, ZeroLengthRecvPeerShutdown) {
   }
 }
 
-constexpr int kBlockedPollTimeoutMs = 3000;
+// The trigger must wake each poll in these tests. A loaded machine can delay
+// the trigger by seconds, so the timeout is long.
+constexpr int kBlockedPollTimeoutMs = 10000;
 
 struct BlockedPollResult {
   int ret;

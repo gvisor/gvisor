@@ -466,7 +466,12 @@ TEST_P(UnixNonStreamSocketPairTest, PollAfterFullShutdown) {
   EXPECT_EQ(poll_fd.revents, POLLIN | POLLOUT | POLLRDHUP | POLLHUP);
 }
 
-constexpr int kBlockedPollTimeoutMs = 3000;
+// Timeout for a poll that the trigger must wake. A loaded machine can delay
+// the trigger by seconds, so the timeout is long.
+constexpr int kWokenPollTimeoutMs = 10000;
+
+// Timeout for a poll that the trigger must not wake.
+constexpr int kUnwokenPollTimeoutMs = 3000;
 
 struct BlockedPollResult {
   int ret;
@@ -476,14 +481,14 @@ struct BlockedPollResult {
 // Blocks a poller on fd in a background thread — with an events mask that
 // contains no data events, only POLLRDHUP or the implicit POLLHUP/POLLERR
 // (events=0) — then runs trigger() and reports how poll returned. A kernel
-// that fails to wake hangup-only waiters on shutdown makes poll ride out
-// its full timeout and return 0.
-BlockedPollResult PollDuringTrigger(int fd, int16_t events,
+// that fails to wake hangup-only waiters on shutdown makes poll wait for
+// timeout_ms and return 0.
+BlockedPollResult PollDuringTrigger(int fd, int16_t events, int timeout_ms,
                                     const std::function<void()>& trigger) {
   BlockedPollResult res = {};
   struct pollfd pfd = {fd, events, 0};
   ScopedThread t([&] {
-    res.ret = RetryEINTR(poll)(&pfd, 1, kBlockedPollTimeoutMs);
+    res.ret = RetryEINTR(poll)(&pfd, 1, timeout_ms);
     res.revents = pfd.revents;
   });
   // Give the poller time to block. If the trigger still wins the race, the
@@ -502,8 +507,9 @@ TEST_P(UnixNonStreamSocketPairTest, ShutdownWakesHangupOnlyPoller) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
   const int fd = sockets->first_fd();
 
-  BlockedPollResult res = PollDuringTrigger(
-      fd, 0, [fd] { ASSERT_THAT(shutdown(fd, SHUT_RDWR), SyscallSucceeds()); });
+  BlockedPollResult res = PollDuringTrigger(fd, 0, kWokenPollTimeoutMs, [fd] {
+    ASSERT_THAT(shutdown(fd, SHUT_RDWR), SyscallSucceeds());
+  });
   EXPECT_EQ(res.ret, 1);
   EXPECT_EQ(res.revents, POLLHUP);
 }
@@ -514,9 +520,9 @@ TEST_P(UnixNonStreamSocketPairTest, ReadShutdownWakesRdHupOnlyPoller) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
   const int fd = sockets->first_fd();
 
-  BlockedPollResult res = PollDuringTrigger(fd, POLLRDHUP, [fd] {
-    ASSERT_THAT(shutdown(fd, SHUT_RD), SyscallSucceeds());
-  });
+  BlockedPollResult res = PollDuringTrigger(
+      fd, POLLRDHUP, kWokenPollTimeoutMs,
+      [fd] { ASSERT_THAT(shutdown(fd, SHUT_RD), SyscallSucceeds()); });
   EXPECT_EQ(res.ret, 1);
   EXPECT_EQ(res.revents, POLLRDHUP);
 }
@@ -537,6 +543,7 @@ TEST_P(UnixNonStreamSocketPairTest, WriteShutdownPeerRdHupWakeup) {
   const int peer = sockets->second_fd();
   BlockedPollResult res = PollDuringTrigger(
       sockets->first_fd(), POLLRDHUP,
+      type == SOCK_SEQPACKET ? kWokenPollTimeoutMs : kUnwokenPollTimeoutMs,
       [peer] { ASSERT_THAT(shutdown(peer, SHUT_WR), SyscallSucceeds()); });
   if (type == SOCK_SEQPACKET) {
     EXPECT_EQ(res.ret, 1);

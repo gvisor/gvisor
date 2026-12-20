@@ -15,6 +15,7 @@
 #include "test/syscalls/linux/socket_stream_blocking.h"
 
 #include <stdio.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -22,6 +23,7 @@
 
 #include <cerrno>
 #include <climits>
+#include <cstring>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -75,7 +77,27 @@ TEST_P(BlockingStreamSocketPairTest, BlockPartialWriteClosed) {
                                  SyscallFailsWithErrno(ECONNRESET)));
   });
 
-  // Leave time for write to become blocked.
+  // Wait for the first write to queue data, so that the close ends a partial
+  // write. Without queued data, the close makes the write fail with EPIPE.
+  // Close the peer even if no data arrives, so that the write thread exits.
+  const absl::Time deadline = absl::Now() + absl::Seconds(30);
+  for (;;) {
+    int queued = 0;
+    if (ioctl(sockets->second_fd(), FIONREAD, &queued) < 0) {
+      ADD_FAILURE() << "FIONREAD: " << strerror(errno);
+      break;
+    }
+    if (queued > 0) {
+      break;
+    }
+    if (absl::Now() > deadline) {
+      ADD_FAILURE() << "the first write queued no data";
+      break;
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+
+  // Leave time for the write to become blocked.
   absl::SleepFor(absl::Seconds(1));
 
   ASSERT_THAT(close(sockets->release_second_fd()), SyscallSucceeds());

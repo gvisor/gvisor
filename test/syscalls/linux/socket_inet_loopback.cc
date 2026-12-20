@@ -53,6 +53,10 @@
 namespace gvisor {
 namespace testing {
 
+// Timeout for a poll that the test expects to return an event. A loaded
+// machine can delay the event by seconds, so the timeout is long.
+constexpr int kPollTimeoutMs = 10000;
+
 namespace {
 
 using ::testing::Gt;
@@ -793,8 +797,7 @@ TEST_P(SocketInetLoopbackTest, TCPInfoState) {
       .fd = conn_fd.get(),
       .events = POLLIN | POLLRDHUP,
   };
-  constexpr int kTimeout = 2000;
-  int n = poll(&pfd, 1, kTimeout);
+  int n = poll(&pfd, 1, kPollTimeoutMs);
   ASSERT_GE(n, 0) << strerror(errno);
   ASSERT_EQ(n, 1);
   ASSERT_EQ(pfd.revents, POLLIN | POLLRDHUP);
@@ -845,10 +848,9 @@ void TestHangupDuringConnect(const SocketInetTestParam& param,
     struct pollfd pfd = {
         .fd = client.get(),
     };
-    constexpr int kTimeout = 2000;
     // NB: poll indefinitely on Fuchsia to avoid timing out in Infra.
-    int n =
-        poll(&pfd, 1, GvisorPlatform() == Platform::kFuchsia ? -1 : kTimeout);
+    int n = poll(&pfd, 1,
+                 GvisorPlatform() == Platform::kFuchsia ? -1 : kPollTimeoutMs);
     ASSERT_GE(n, 0) << strerror(errno);
     ASSERT_EQ(n, 1);
     ASSERT_EQ(pfd.revents, POLLHUP | POLLERR);
@@ -870,8 +872,6 @@ TEST_P(SocketInetLoopbackTest, TCPListenShutdownDuringConnect) {
 
 void TestListenHangupConnectingRead(const SocketInetTestParam& param,
                                     void (*hangup)(FileDescriptor&)) {
-  constexpr int kTimeout = 2000;
-
   TestAddress const& listener = param.listener;
   TestAddress const& connector = param.connector;
 
@@ -917,7 +917,7 @@ void TestListenHangupConnectingRead(const SocketInetTestParam& param,
       .fd = established_client.get(),
       .events = POLLIN | POLLOUT,
   };
-  if (!poll(&pfd, 1, kTimeout)) {
+  if (!poll(&pfd, 1, kPollTimeoutMs)) {
     // We're on one of those kernels. It should be impossible to establish the
     // connection, so connect will always return EALREADY.
     EXPECT_THAT(connect(established_client.get(), AsSockAddr(&conn_addr),
@@ -931,7 +931,7 @@ void TestListenHangupConnectingRead(const SocketInetTestParam& param,
       .fd = listen_fd.get(),
       .events = POLLIN,
   };
-  ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(poll(&pfd, 1, kPollTimeoutMs), SyscallSucceedsWithValue(1));
   ASSERT_EQ(pfd.revents, POLLIN);
 
   FileDescriptor connecting_client = ASSERT_NO_ERRNO_AND_VALUE(
@@ -966,7 +966,8 @@ void TestListenHangupConnectingRead(const SocketInetTestParam& param,
     // When the listening socket is closed, the peer would reset the connection.
     // NB: poll indefinitely on Fuchsia to avoid timing out in Infra.
     EXPECT_THAT(
-        poll(&pfd, 1, GvisorPlatform() == Platform::kFuchsia ? -1 : kTimeout),
+        poll(&pfd, 1,
+             GvisorPlatform() == Platform::kFuchsia ? -1 : kPollTimeoutMs),
         SyscallSucceedsWithValue(1));
     EXPECT_EQ(pfd.revents, POLLHUP | POLLERR);
     char c;
@@ -1194,12 +1195,11 @@ TEST_P(SocketInetLoopbackTest, TCPBacklogAcceptAll) {
   }
 
   auto accept_connection = [&]() {
-    constexpr int kTimeout = 2000;
     pollfd pfd = {
         .fd = listen_fd.get(),
         .events = POLLIN,
     };
-    ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(poll(&pfd, 1, kPollTimeoutMs), SyscallSucceedsWithValue(1));
     ASSERT_EQ(pfd.revents, POLLIN);
     // Accept the connection.
     //
@@ -1224,14 +1224,14 @@ TEST_P(SocketInetLoopbackTest, TCPBacklogAcceptAll) {
   // re-send that ACK, to address that case).
   for (std::size_t i = 0; i < std::size(waiting_clients); i++) {
     SCOPED_TRACE(absl::StrCat("waiting clients i=", i));
-    constexpr int kTimeout = 2000;
     pollfd pfd = {
         .fd = waiting_clients[i].get(),
         .events = POLLOUT,
     };
     // NB: poll indefinitely on Fuchsia to avoid timing out in Infra.
     EXPECT_THAT(
-        poll(&pfd, 1, GvisorPlatform() == Platform::kFuchsia ? -1 : kTimeout),
+        poll(&pfd, 1,
+             GvisorPlatform() == Platform::kFuchsia ? -1 : kPollTimeoutMs),
         SyscallSucceedsWithValue(1));
     EXPECT_EQ(pfd.revents, POLLOUT);
     char c;
@@ -1648,12 +1648,11 @@ TEST_P(SocketInetLoopbackTest, TCPAcceptAfterReset) {
   ASSERT_EQ(addrlen, listener.addr_len);
 
   // Wait for accept_fd to process the RST.
-  constexpr int kTimeout = 2000;
   pollfd pfd = {
       .fd = accept_fd.get(),
       .events = POLLIN,
   };
-  ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(poll(&pfd, 1, kPollTimeoutMs), SyscallSucceedsWithValue(1));
   ASSERT_EQ(pfd.revents, POLLIN | POLLHUP | POLLERR);
 
   {
