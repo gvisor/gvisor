@@ -4158,20 +4158,75 @@ TEST(MountTest, UserNamespaceProcMountRevealingLockedMount) {
               IsPosixErrorOkAndHolds(0));
 }
 
+// SysfsMountableInUserNamespace returns whether a user namespace can mount
+// sysfs after setup runs in a private mount namespace that the user namespace
+// copies.
+PosixErrorOr<bool> SysfsMountableInUserNamespace(
+    const std::function<void()>& setup) {
+  ASSIGN_OR_RETURN_ERRNO(const TempPath dir, TempPath::CreateDir());
+  int pipe_fds[2];
+  RETURN_ERROR_IF_SYSCALL_FAIL(pipe2(pipe_fds, O_CLOEXEC));
+  FileDescriptor rfd(pipe_fds[0]);
+  FileDescriptor wfd(pipe_fds[1]);
+  const std::function<void()> fn = [&dir, &wfd] {
+    const char mounted = mount("sysfs", dir.path().c_str(), "sysfs",
+                               kUserNamespaceMountFlags, nullptr) == 0;
+    TEST_CHECK(mounted || errno == EPERM);
+    TEST_PCHECK(write(wfd.get(), &mounted, 1) == 1);
+  };
+  ASSIGN_OR_RETURN_ERRNO(
+      const int status,
+      InUserNamespaceAfterSetup(setup, CLONE_NEWPID | CLONE_NEWNET, fn));
+  if (status != 0) {
+    return PosixError(EINVAL,
+                      absl::StrCat("child exited with status ", status));
+  }
+  char mounted;
+  RETURN_ERROR_IF_SYSCALL_FAIL(ReadFd(rfd.get(), &mounted, 1));
+  return mounted != 0;
+}
+
 TEST(MountTest, UserNamespaceSysfsMountRevealingLockedMount) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
-  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-  const std::function<void()> setup = [] {
-    TEST_CHECK_SUCCESS(mount("tmpfs", "/sys/kernel", "tmpfs", 0, nullptr));
-  };
-  const std::function<void()> fn = [&dir] {
-    TEST_CHECK_ERRNO(mount("sysfs", dir.path().c_str(), "sysfs",
-                           kUserNamespaceMountFlags, nullptr),
-                     EPERM);
-  };
-  EXPECT_THAT(InUserNamespaceAfterSetup(setup, CLONE_NEWPID | CLONE_NEWNET, fn),
-              IsPosixErrorOkAndHolds(0));
+  // A user namespace can mount sysfs if any sysfs mount in the mount namespace
+  // is fully visible, including one outside the caller's root, which
+  // /proc/self/mountinfo does not show. For example, an init process that
+  // switches root from an initramfs can leave such a mount behind. Detach /sys
+  // to find out if one exists.
+  //
+  // If the test runs in a user namespace, /sys can be a locked mount that
+  // cannot be detached. The first mount can then succeed because of /sys
+  // itself, so its result tells nothing about other sysfs mounts.
+  int pipe_fds[2];
+  ASSERT_THAT(pipe2(pipe_fds, O_CLOEXEC), SyscallSucceeds());
+  FileDescriptor sys_mounted_rfd(pipe_fds[0]);
+  FileDescriptor sys_mounted_wfd(pipe_fds[1]);
+  const bool visible_elsewhere = ASSERT_NO_ERRNO_AND_VALUE(
+      SysfsMountableInUserNamespace([&sys_mounted_wfd] {
+        TEST_CHECK(umount2("/sys", MNT_DETACH) == 0 || errno == EINVAL);
+        struct statfs st;
+        TEST_PCHECK(statfs("/sys", &st) == 0);
+        const char sys_mounted = st.f_type == SYSFS_MAGIC;
+        TEST_PCHECK(write(sys_mounted_wfd.get(), &sys_mounted, 1) == 1);
+      }));
+  char sys_mounted;
+  ASSERT_THAT(ReadFd(sys_mounted_rfd.get(), &sys_mounted, 1),
+              SyscallSucceedsWithValue(1));
+  if (IsRunningOnGvisor()) {
+    // gVisor lets the test detach /sys and has no mount outside the root.
+    EXPECT_FALSE(sys_mounted);
+    EXPECT_FALSE(visible_elsewhere);
+  } else if (sys_mounted) {
+    GTEST_SKIP() << "/sys is still sysfs after detaching it";
+  }
+
+  // A locked mount over part of /sys keeps /sys from being fully visible.
+  EXPECT_THAT(
+      SysfsMountableInUserNamespace([] {
+        TEST_CHECK_SUCCESS(mount("tmpfs", "/sys/kernel", "tmpfs", 0, nullptr));
+      }),
+      IsPosixErrorOkAndHolds(visible_elsewhere));
 }
 
 TEST(MountTest, UserNamespaceSysfsMountOverEmptyDir) {
