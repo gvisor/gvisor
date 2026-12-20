@@ -781,6 +781,11 @@ const (
 	// between the aligned header and the payload.
 	PacketMMapReserveOption
 
+	// PacketMMapCopyThresholdOption is used to set whether a received packet
+	// too large for a packet mmap ring frame is also queued for receive calls.
+	// A nonzero value enables it.
+	PacketMMapCopyThresholdOption
+
 	// IPv6MulticastInterfaceOption is used to set/get the NIC used for
 	// IPv6 multicast Tx.
 	IPv6MulticastInterfaceOption

@@ -36,6 +36,8 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/ip_socket_test_util.h"
@@ -434,9 +436,12 @@ TEST(PacketMmapTest, SetRingAfterMmapFails) {
               SyscallFailsWithErrno(EBUSY));
 }
 
-TEST(PacketMmapTest, MmapCopy) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
-      HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
+// ReceivePacket sets PACKET_COPY_THRESH to each of copy_thresh_values in
+// order, sends a packet of the given size and checks how it is received. A
+// packet that does not fit in a ring frame is truncated in the ring, and it is
+// also queued for receive calls if PACKET_COPY_THRESH is nonzero. The queued
+// copy has no interface, packet type or link address.
+void ReceivePacket(size_t size, const std::vector<int>& copy_thresh_values) {
   sockaddr_ll bind_addr = {
       .sll_family = AF_PACKET,
       .sll_protocol = htons(ETH_P_ALL),
@@ -465,29 +470,125 @@ TEST(PacketMmapTest, MmapCopy) {
     ASSERT_THAT(munmap(ring, tp_block_size * tp_block_nr), SyscallSucceeds());
   });
 
-  std::string kMessage = "123abc" + std::string(1000, '*');
+  for (const int copy_thresh : copy_thresh_values) {
+    ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_COPY_THRESH,
+                           &copy_thresh, sizeof(copy_thresh)),
+                SyscallSucceeds());
+  }
+
+  constexpr absl::string_view kPrefix = "123abc";
+  const std::string message =
+      absl::StrCat(kPrefix, std::string(size - kPrefix.size(), '*'));
   ASSERT_THAT(
-      sendto(mmap_sock.get(), kMessage.c_str(), kMessage.size(), 0 /* flags */,
+      sendto(mmap_sock.get(), message.c_str(), message.size(), 0 /* flags */,
              reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)),
       SyscallSucceeds());
 
-  // Wait for the packet to become available on both sockets.
+  // Wait for the packet to become available.
   struct pollfd pfd = {};
   pfd.fd = mmap_sock.get();
   pfd.revents = 0;
   pfd.events = POLLIN | POLLRDNORM | POLLERR;
   ASSERT_THAT(poll(&pfd, 1, -1), SyscallSucceeds());
 
-  char buf[1024];
-  socklen_t src_len = sizeof(kMessage);
-  EXPECT_THAT(recvfrom(mmap_sock.get(), buf, sizeof(buf), 0,
-                       reinterpret_cast<sockaddr*>(&bind_addr), &src_len),
-              SyscallSucceedsWithValue(kMessage.size()));
-
   tpacket_hdr* hdr = reinterpret_cast<tpacket_hdr*>(ring);
+  const bool fits = hdr->tp_mac + message.size() <= tp_frame_size;
+  const bool copied =
+      !fits && !copy_thresh_values.empty() && copy_thresh_values.back() != 0;
   EXPECT_EQ(hdr->tp_status & (TP_STATUS_USER | TP_STATUS_COPY),
-            TP_STATUS_USER | TP_STATUS_COPY);
-  EXPECT_EQ(hdr->tp_snaplen, tp_frame_size - hdr->tp_mac);
+            copied ? TP_STATUS_USER | TP_STATUS_COPY : TP_STATUS_USER);
+  EXPECT_EQ(hdr->tp_snaplen,
+            fits ? message.size() : tp_frame_size - hdr->tp_mac);
+
+  std::vector<char> buf(message.size() + 1);
+  sockaddr_ll src;
+  memset(&src, 0xff, sizeof(src));
+  socklen_t src_len = sizeof(src);
+  if (!copied) {
+    EXPECT_THAT(recvfrom(mmap_sock.get(), buf.data(), buf.size(), MSG_DONTWAIT,
+                         reinterpret_cast<sockaddr*>(&src), &src_len),
+                SyscallFailsWithErrno(EAGAIN));
+    return;
+  }
+  ASSERT_THAT(recvfrom(mmap_sock.get(), buf.data(), buf.size(), 0,
+                       reinterpret_cast<sockaddr*>(&src), &src_len),
+              SyscallSucceedsWithValue(message.size()));
+  EXPECT_EQ(std::string(buf.data(), message.size()), message);
+  EXPECT_EQ(src_len, sizeof(src));
+  EXPECT_EQ(src.sll_family, AF_PACKET);
+  EXPECT_EQ(src.sll_ifindex, 0);
+  EXPECT_EQ(src.sll_hatype, 0);
+  EXPECT_EQ(src.sll_pkttype, 0);
+  EXPECT_EQ(src.sll_halen, 0);
+}
+
+constexpr size_t kOversizedPacketSize = 1006;
+
+TEST(PacketMmapTest, MmapCopy) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
+  ReceivePacket(kOversizedPacketSize, {1});
+}
+
+TEST(PacketMmapTest, MmapCopyWithNegativeCopyThresh) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
+  ReceivePacket(kOversizedPacketSize, {-1});
+}
+
+TEST(PacketMmapTest, MmapNoCopyWithoutCopyThresh) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
+  ReceivePacket(kOversizedPacketSize, {});
+}
+
+TEST(PacketMmapTest, MmapNoCopyAfterCopyThreshCleared) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
+  ReceivePacket(kOversizedPacketSize, {1, 0});
+}
+
+TEST(PacketMmapTest, MmapNoCopyWhenPacketFits) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
+  ReceivePacket(100, {1});
+}
+
+TEST(PacketMmapTest, CopyThreshRequiresIntLength) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL)));
+  constexpr int64_t kCopyThresh = 1;
+  EXPECT_THAT(setsockopt(sock.get(), SOL_PACKET, PACKET_COPY_THRESH,
+                         &kCopyThresh, sizeof(kCopyThresh)),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(setsockopt(sock.get(), SOL_PACKET, PACKET_COPY_THRESH,
+                         &kCopyThresh, sizeof(int16_t)),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(PacketMmapTest, GetCopyThresh) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL)));
+  for (const int want : {5, -1, 0}) {
+    ASSERT_THAT(setsockopt(sock.get(), SOL_PACKET, PACKET_COPY_THRESH, &want,
+                           sizeof(want)),
+                SyscallSucceeds());
+    int got = 0;
+    socklen_t len = sizeof(got);
+    const int ret =
+        getsockopt(sock.get(), SOL_PACKET, PACKET_COPY_THRESH, &got, &len);
+    if (ret < 0 && errno == ENOPROTOOPT && !IsRunningOnGvisor()) {
+      // Linux returns the option from getsockopt only since Linux 6.9.
+      GTEST_SKIP() << "getsockopt(PACKET_COPY_THRESH) is not supported";
+    }
+    ASSERT_THAT(ret, SyscallSucceeds());
+    EXPECT_EQ(len, sizeof(got));
+    EXPECT_EQ(got, want);
+  }
 }
 
 TEST(PacketMmapTest, SetVersion) {
