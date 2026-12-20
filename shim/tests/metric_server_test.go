@@ -27,6 +27,7 @@ import (
 	"time"
 
 	task "github.com/containerd/containerd/api/runtime/task/v3"
+	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/shim/shimutils"
 )
 
@@ -169,6 +170,12 @@ func TestMetricServerMultipleSandboxes(t *testing.T) {
 	for _, tc := range metricServerTestCases {
 		t.Run(tc.name, func(t *testing.T) {
 			sharedRoot := filepath.Join(t.TempDir(), "shared_containers")
+			rootDir := filepath.Join(sharedRoot, "default")
+			// runsc mounts its null network namespace in rootDir when it creates
+			// a sandbox. The unmount does nothing if there is no mount. It runs
+			// after the sandboxes' cleanups, and also if setup fails after the
+			// mount.
+			t.Cleanup(func() { specutils.UnmountNullNetNS(rootDir) })
 			metricSock := filepath.Join(t.TempDir(), "metrics.sock")
 			shimArgs := map[string]any{
 				"root": sharedRoot,
@@ -186,7 +193,6 @@ func TestMetricServerMultipleSandboxes(t *testing.T) {
 			sandbox1, client1 := setupSandbox(t, containerd1)
 			sandbox2, client2 := setupSandbox(t, containerd2)
 
-			rootDir := filepath.Join(sharedRoot, "default")
 			startMetricServer(t, rootDir, metricSock, containerd1.WorkingDir())
 
 			metricsStr := queryMetrics(t, metricSock)
@@ -284,6 +290,12 @@ func TestMetricServerLifecycle(t *testing.T) {
 	for _, tc := range metricServerTestCases {
 		t.Run(tc.name, func(t *testing.T) {
 			sharedRoot := filepath.Join(t.TempDir(), "shared_containers")
+			rootDir := filepath.Join(sharedRoot, "default")
+			// runsc mounts its null network namespace in rootDir when it creates
+			// a sandbox. The unmount does nothing if there is no mount. It runs
+			// after the sandboxes' cleanups, and also if setup fails after the
+			// mount.
+			t.Cleanup(func() { specutils.UnmountNullNetNS(rootDir) })
 			metricSock := filepath.Join(t.TempDir(), "metrics.sock")
 			shimArgs := map[string]any{
 				"root": sharedRoot,
@@ -300,7 +312,6 @@ func TestMetricServerLifecycle(t *testing.T) {
 			sandbox1, client1 := setupSandbox(t, containerd1)
 
 			// 2. Start the metric server.
-			rootDir := filepath.Join(sharedRoot, "default")
 			startMetricServer(t, rootDir, metricSock, containerd1.WorkingDir())
 
 			// 3. Verify sandbox 1 is running.
