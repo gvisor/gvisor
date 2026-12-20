@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
@@ -41,11 +42,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -3415,6 +3418,54 @@ TEST(MountTest, MountNamespaceSetns) {
   ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+// MountNamespaceIDsInverted returns a reason to skip a test if the mount
+// namespace of task pid, which is newer than the caller's, has a lower
+// namespace ID, as NS_GET_MNTNS_ID reports it. Linux lets a mount namespace
+// file be bind mounted only in an older mount namespace, and it compares
+// namespace IDs to decide which namespace is older. Linux 6.18 can give a newer
+// mount namespace a lower ID. Earlier and later versions do not. It returns no
+// reason on gVisor, on other Linux versions, and if the kernel does not report
+// namespace IDs.
+PosixErrorOr<std::optional<std::string>> MountNamespaceIDsInverted(pid_t pid) {
+  using Reason = std::optional<std::string>;
+  if (IsRunningOnGvisor()) {
+    return Reason();
+  }
+  ASSIGN_OR_RETURN_ERRNO(const KernelVersion version, GetKernelVersion());
+  if (version.major != 6 || version.minor != 18) {
+    return Reason();
+  }
+  // NS_GET_MNTNS_ID, from uapi/linux/nsfs.h.
+  constexpr unsigned long kNsGetMntnsId = _IOR(0xb7, 0x5, uint64_t);
+  struct Namespace {
+    std::string path;
+    uint64_t id;
+  };
+  std::array namespaces = {
+      Namespace{.path = "/proc/thread-self/ns/mnt"},
+      Namespace{.path = absl::StrCat("/proc/", pid, "/ns/mnt")},
+  };
+  for (Namespace& ns : namespaces) {
+    ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd,
+                           Open(ns.path, O_RDONLY | O_CLOEXEC));
+    if (ioctl(fd.get(), kNsGetMntnsId, &ns.id) < 0) {
+      const int err = errno;
+      if (err == ENOTTY) {
+        return Reason();
+      }
+      return PosixError(err, absl::StrCat("ioctl(", ns.path, ")"));
+    }
+  }
+  const auto& [older, newer] = namespaces;
+  if (newer.id >= older.id) {
+    return Reason();
+  }
+  return Reason(absl::StrCat(
+      "Linux 6.18 gave the newer mount namespace ", newer.path, " ID ",
+      newer.id, ", lower than ID ", older.id, " of ", older.path,
+      ", so it treats the newer namespace as the older one"));
+}
+
 // A mount namespace file can be bind mounted only in an older mount namespace,
 // so that mount namespaces can't hold references to each other in a cycle.
 TEST(MountTest, BindMountNamespaceFile) {
@@ -3476,17 +3527,22 @@ TEST(MountTest, BindMountNamespaceFile) {
     child_ready_rfd.reset();
     child_exit_wfd.reset();
     TEST_CHECK_SUCCESS(unshare(CLONE_NEWNS));
-    // An older mount namespace.
-    TEST_CHECK_ERRNO(mount(parent_ns_path.c_str(), file_path.c_str(), nullptr,
-                           MS_BIND, nullptr),
-                     EINVAL);
-    TEST_CHECK_ERRNO(mount(parent_ns_path.c_str(), file_path.c_str(), nullptr,
-                           MS_BIND | MS_REC, nullptr),
-                     EINVAL);
     char c = 0;
     TEST_PCHECK(write(child_ready_wfd.get(), &c, 1) == 1);
-    // Stay in the new mount namespace until the parent is done.
-    TEST_PCHECK(read(child_exit_rfd.get(), &c, 1) == 0);
+    // The parent writes a byte after it removes its binds of this mount
+    // namespace, so a bind of the parent's namespace here cannot make a cycle.
+    // The parent closes the pipe to skip the test.
+    const ssize_t n = read(child_exit_rfd.get(), &c, 1);
+    TEST_PCHECK(n >= 0);
+    if (n == 1) {
+      // An older mount namespace.
+      TEST_CHECK_ERRNO(mount(parent_ns_path.c_str(), file_path.c_str(), nullptr,
+                             MS_BIND, nullptr),
+                       EINVAL);
+      TEST_CHECK_ERRNO(mount(parent_ns_path.c_str(), file_path.c_str(), nullptr,
+                             MS_BIND | MS_REC, nullptr),
+                       EINVAL);
+    }
     _exit(0);
   }
   ASSERT_THAT(child, SyscallSucceeds());
@@ -3501,6 +3557,11 @@ TEST(MountTest, BindMountNamespaceFile) {
 
   char c = 0;
   ASSERT_THAT(read(child_ready_rfd.get(), &c, 1), SyscallSucceedsWithValue(1));
+  if (const std::optional reason =
+          ASSERT_NO_ERRNO_AND_VALUE(MountNamespaceIDsInverted(child));
+      reason.has_value()) {
+    GTEST_SKIP() << reason.value();
+  }
 
   // A newer mount namespace.
   const std::string child_ns_path = absl::StrCat("/proc/", child, "/ns/mnt");
@@ -3522,6 +3583,9 @@ TEST(MountTest, BindMountNamespaceFile) {
     EXPECT_EQ(bind_st.st_dev, child_ns_st.st_dev);
     EXPECT_EQ(bind_st.st_ino, child_ns_st.st_ino);
   }
+
+  // Let the child bind the parent's mount namespace and exit.
+  ASSERT_THAT(write(child_exit_wfd.get(), &c, 1), SyscallSucceedsWithValue(1));
 }
 
 // A mount of a mount namespace file is copied by a recursive bind mount and by
@@ -3577,6 +3641,11 @@ TEST(MountTest, BindMountNamespaceFileInTree) {
   });
   char c = 0;
   ASSERT_THAT(read(child_ready_rfd.get(), &c, 1), SyscallSucceedsWithValue(1));
+  if (const std::optional reason =
+          ASSERT_NO_ERRNO_AND_VALUE(MountNamespaceIDsInverted(child));
+      reason.has_value()) {
+    GTEST_SKIP() << reason.value();
+  }
 
   // A newer mount namespace.
   const std::string child_ns_path = absl::StrCat("/proc/", child, "/ns/mnt");
