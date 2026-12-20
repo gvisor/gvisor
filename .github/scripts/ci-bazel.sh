@@ -102,11 +102,6 @@ runtime_failures=(
   # temporary directory cleanup fails with EBUSY.
   -//shim/tests:shim_test
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18811): Re-enable this after
-  # MmapCopy sets PACKET_COPY_THRESH. Without it, Linux does not queue the
-  # oversized packet, and recvfrom blocks until the test times out.
-  -//test/syscalls:packet_mmap_test_native
-
   # TODO(https://github.com/gvisor/gvisor/pull/18728): Re-enable these
   # after the pipe and UDP exhaustion tests bound their resources. Both pipe2
   # and socket reported EMFILE.
