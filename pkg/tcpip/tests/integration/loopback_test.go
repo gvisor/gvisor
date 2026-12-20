@@ -1179,3 +1179,189 @@ func TestPerNICExternalIPv4LoopbackTraffic(t *testing.T) {
 		})
 	}
 }
+
+// newStackWithLoopbackAndEth returns a stack with a loopback NIC and an
+// ethernet NIC that owns ethAddr/24, which routes everything else.
+func newStackWithLoopbackAndEth(t *testing.T, ethAddr netip.Addr) *stack.Stack {
+	t.Helper()
+	const (
+		loopbackNICID = 1
+		ethNICID      = 2
+	)
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
+		HandleLocal:        true,
+	})
+	if err := s.CreateNIC(loopbackNICID, loopback.New()); err != nil {
+		t.Fatalf("CreateNIC(%d, _): %s", loopbackNICID, err)
+	}
+	if err := s.CreateNIC(ethNICID, channel.New(1, header.IPv4MinimumMTU, "")); err != nil {
+		t.Fatalf("CreateNIC(%d, _): %s", ethNICID, err)
+	}
+	for _, a := range []struct {
+		nicID tcpip.NICID
+		addr  netip.Prefix
+	}{
+		{loopbackNICID, netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8)},
+		{ethNICID, netip.PrefixFrom(ethAddr, 24)},
+	} {
+		protocolAddr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: a.addr}
+		if err := s.AddProtocolAddress(a.nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", a.nicID, protocolAddr, err)
+		}
+	}
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4LoopbackSubnet, NIC: loopbackNICID},
+		{Destination: header.IPv4EmptySubnet, NIC: ethNICID},
+	})
+	return s
+}
+
+// TestTransparentSocketBindsNonLocalAddress checks that only a socket with
+// IP_TRANSPARENT may bind to an address that the stack does not own, as on
+// Linux.
+func TestTransparentSocketBindsNonLocalAddress(t *testing.T) {
+	clientAddr := tcpip.FullAddress{Addr: netip.AddrFrom4([4]byte{10, 77, 0, 9}), Port: 15008}
+	for _, transProto := range []tcpip.TransportProtocolNumber{tcp.ProtocolNumber, udp.ProtocolNumber} {
+		t.Run(fmt.Sprintf("TransportProtocol=%d", transProto), func(t *testing.T) {
+			s := newStackWithLoopbackAndEth(t, netip.AddrFrom4([4]byte{10, 0, 0, 1}))
+			defer s.Destroy()
+			ep, err := s.NewEndpoint(transProto, ipv4.ProtocolNumber, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("NewEndpoint(%d, %d, _): %s", transProto, ipv4.ProtocolNumber, err)
+			}
+			defer ep.Close()
+
+			{
+				err := ep.Bind(clientAddr)
+				if _, ok := err.(*tcpip.ErrBadLocalAddress); !ok {
+					t.Fatalf("ep.Bind(%+v) without IP_TRANSPARENT = %v, want %s", clientAddr, err, &tcpip.ErrBadLocalAddress{})
+				}
+			}
+			ep.SocketOptions().SetTransparent(true)
+			if err := ep.Bind(clientAddr); err != nil {
+				t.Fatalf("ep.Bind(%+v) with IP_TRANSPARENT: %s", clientAddr, err)
+			}
+			if got, err := ep.GetLocalAddress(); err != nil || got.Addr != clientAddr.Addr || got.Port != clientAddr.Port {
+				t.Errorf("got ep.GetLocalAddress() = (%+v, %v), want %+v", got, err, clientAddr)
+			}
+		})
+	}
+}
+
+// TestTransparentListenerPassesTransparencyOn checks that a TCP socket that a
+// transparent listener accepts is transparent too, as on Linux.
+func TestTransparentListenerPassesTransparencyOn(t *testing.T) {
+	serverAddr := tcpip.FullAddress{Addr: netip.AddrFrom4([4]byte{10, 0, 0, 1}), Port: 8080}
+	s := newStackWithLoopbackAndEth(t, serverAddr.Addr)
+	defer s.Destroy()
+
+	var wq waiter.Queue
+	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+	wq.EventRegister(&we)
+	defer wq.EventUnregister(&we)
+	listener, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint(%d, %d, _): %s", tcp.ProtocolNumber, ipv4.ProtocolNumber, err)
+	}
+	defer listener.Close()
+	listener.SocketOptions().SetTransparent(true)
+	if err := listener.Bind(serverAddr); err != nil {
+		t.Fatalf("listener.Bind(%+v): %s", serverAddr, err)
+	}
+	if err := listener.Listen(1); err != nil {
+		t.Fatalf("listener.Listen(1): %s", err)
+	}
+
+	client, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint(%d, %d, _): %s", tcp.ProtocolNumber, ipv4.ProtocolNumber, err)
+	}
+	defer client.Close()
+	{
+		err := client.Connect(serverAddr)
+		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+			t.Fatalf("client.Connect(%+v) = %v, want %s", serverAddr, err, &tcpip.ErrConnectStarted{})
+		}
+	}
+
+	for {
+		accepted, _, err := listener.Accept(nil)
+		if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+			select {
+			case <-ch:
+				continue
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the connection")
+			}
+		}
+		if err != nil {
+			t.Fatalf("listener.Accept(nil): %s", err)
+		}
+		defer accepted.Close()
+		if !accepted.SocketOptions().GetTransparent() {
+			t.Error("got accepted.SocketOptions().GetTransparent() = false, want true")
+		}
+		return
+	}
+}
+
+// TestTransparentSocketSendsFromNonLocalAddress checks that a socket with
+// IP_TRANSPARENT that is bound to the address of another host reaches a local
+// socket from that address, as Istio ambient's ztunnel does to send to an
+// application from the address of the original client.
+func TestTransparentSocketSendsFromNonLocalAddress(t *testing.T) {
+	serverAddr := tcpip.FullAddress{Addr: netip.AddrFrom4([4]byte{10, 0, 0, 1}), Port: 8080}
+	clientAddr := tcpip.FullAddress{Addr: netip.AddrFrom4([4]byte{10, 77, 0, 9}), Port: 15008}
+	s := newStackWithLoopbackAndEth(t, serverAddr.Addr)
+	defer s.Destroy()
+
+	var wq waiter.Queue
+	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+	wq.EventRegister(&we)
+	defer wq.EventUnregister(&we)
+	server, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint(%d, %d, _): %s", udp.ProtocolNumber, ipv4.ProtocolNumber, err)
+	}
+	defer server.Close()
+	if err := server.Bind(serverAddr); err != nil {
+		t.Fatalf("server.Bind(%+v): %s", serverAddr, err)
+	}
+
+	client, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint(%d, %d, _): %s", udp.ProtocolNumber, ipv4.ProtocolNumber, err)
+	}
+	defer client.Close()
+	client.SocketOptions().SetTransparent(true)
+	if err := client.Bind(clientAddr); err != nil {
+		t.Fatalf("client.Bind(%+v): %s", clientAddr, err)
+	}
+	var r bytes.Reader
+	r.Reset([]byte{1, 2, 3, 4})
+	if _, err := client.Write(&r, tcpip.WriteOptions{To: &serverAddr}); err != nil {
+		t.Fatalf("client.Write(_, {To: %+v}): %s", serverAddr, err)
+	}
+
+	var buf bytes.Buffer
+	for {
+		res, err := server.Read(&buf, tcpip.ReadOptions{NeedRemoteAddr: true})
+		if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+			select {
+			case <-ch:
+				continue
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the datagram")
+			}
+		}
+		if err != nil {
+			t.Fatalf("server.Read(_, _): %s", err)
+		}
+		if res.RemoteAddr.Addr != clientAddr.Addr || res.RemoteAddr.Port != clientAddr.Port {
+			t.Errorf("got the datagram from %+v, want %+v", res.RemoteAddr, clientAddr)
+		}
+		return
+	}
+}

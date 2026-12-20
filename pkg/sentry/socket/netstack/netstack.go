@@ -1472,6 +1472,14 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 	}
 
 	switch name {
+	case linux.IPV6_TRANSPARENT:
+		if outLen < sizeOfInt32 {
+			return nil, syserr.ErrInvalidArgument
+		}
+
+		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetTransparent()))
+		return &v, nil
+
 	case linux.IPV6_CHECKSUM:
 		if outLen < sizeOfInt32 {
 			return nil, syserr.ErrInvalidArgument
@@ -1806,6 +1814,14 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 		}
 
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetHeaderIncluded()))
+		return &v, nil
+
+	case linux.IP_TRANSPARENT:
+		if outLen < sizeOfInt32 {
+			return nil, syserr.ErrInvalidArgument
+		}
+
+		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetTransparent()))
 		return &v, nil
 
 	case linux.IP_RECVORIGDSTADDR:
@@ -2493,6 +2509,13 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 	}
 
 	switch name {
+	case linux.IPV6_TRANSPARENT:
+		if len(optVal) < sizeOfInt32 {
+			return syserr.ErrInvalidArgument
+		}
+		v := hostarch.ByteOrder.Uint32(optVal)
+		return setTransparent(t, ep, v != 0)
+
 	case linux.IPV6_CHECKSUM:
 		if len(optVal) < sizeOfInt32 {
 			return syserr.ErrInvalidArgument
@@ -2680,7 +2703,6 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 		linux.IPV6_2292DSTOPTS,
 		linux.IPV6_FLOWINFO,
 		linux.IPV6_RECVPATHMTU,
-		linux.IPV6_TRANSPARENT,
 		linux.IPV6_FREEBIND,
 		linux.IPV6_HOPOPTS,
 		linux.IPV6_RTHDRDSTOPTS,
@@ -2767,6 +2789,20 @@ func parseIntOrChar(buf []byte) (int32, *syserr.Error) {
 	}
 
 	return int32(buf[0]), nil
+}
+
+// setTransparent sets IP_TRANSPARENT, which IPV6_TRANSPARENT shares, as
+// do_ip_setsockopt() and do_ipv6_setsockopt() do: turning it on needs
+// CAP_NET_RAW or CAP_NET_ADMIN in the user namespace of the network namespace.
+func setTransparent(t *kernel.Task, ep commonEndpoint, v bool) *syserr.Error {
+	if v {
+		userNS := t.NetworkNamespace().UserNamespace()
+		if !t.HasCapabilityIn(linux.CAP_NET_RAW, userNS) && !t.HasCapabilityIn(linux.CAP_NET_ADMIN, userNS) {
+			return syserr.ErrNotPermitted
+		}
+	}
+	ep.SocketOptions().SetTransparent(v)
+	return nil
 }
 
 // setSockOptIP implements the linux setsockopt(2) when the level is SOL_IP.
@@ -2922,6 +2958,13 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 		ep.SocketOptions().SetHeaderIncluded(v != 0)
 		return nil
 
+	case linux.IP_TRANSPARENT:
+		v, err := parseIntOrChar(optVal)
+		if err != nil {
+			return err
+		}
+		return setTransparent(t, ep, v != 0)
+
 	case linux.IP_RECVORIGDSTADDR:
 		if len(optVal) == 0 {
 			return nil
@@ -2978,7 +3021,6 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 		linux.IP_ROUTER_ALERT,
 		linux.IP_FREEBIND,
 		linux.IP_PASSSEC,
-		linux.IP_TRANSPARENT,
 		linux.IP_MINTTL,
 		linux.IP_NODEFRAG,
 		linux.IP_BIND_ADDRESS_NO_PORT,

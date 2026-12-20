@@ -1751,7 +1751,16 @@ func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, 
 				if isSubnetBroadcastOnNIC(nic, netProto, remoteAddr) {
 					break
 				}
-				if r := s.loopbackLocalRoute(s.loopbackNIC, localAddr, remoteAddr, netProto); r != nil {
+				// The loopback NIC accepts the packet because the route adds the
+				// source address to it, and here the source is the destination.
+				// When the source is another address, such as the address of
+				// another host that a transparent socket uses, the packet goes
+				// through the NIC that owns the destination, which accepts it.
+				localAddressNIC := s.loopbackNIC
+				if localAddr != remoteAddr {
+					localAddressNIC = nic
+				}
+				if r := s.loopbackLocalRoute(localAddressNIC, localAddr, remoteAddr, netProto); r != nil {
 					return r
 				}
 				break

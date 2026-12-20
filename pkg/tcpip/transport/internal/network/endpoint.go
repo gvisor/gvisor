@@ -806,8 +806,11 @@ func (e *Endpoint) BindAndThen(addr tcpip.FullAddress, f func(tcpip.NetworkProto
 
 	nicID := addr.NIC
 	if addr.Addr.IsValid() && !e.isBroadcastOrMulticast(addr.NIC, netProto, addr.Addr) {
-		nicID = e.stack.CheckLocalAddress(nicID, netProto, addr.Addr)
-		if nicID == 0 {
+		if localNICID := e.stack.CheckLocalAddress(nicID, netProto, addr.Addr); localNICID != 0 {
+			nicID = localNICID
+		} else if !e.ops.GetTransparent() {
+			// A transparent socket may bind to an address of another host, as
+			// inet_bind() allows for inet->transparent.
 			return &tcpip.ErrBadLocalAddress{}
 		}
 	}

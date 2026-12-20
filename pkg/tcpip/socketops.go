@@ -288,6 +288,12 @@ type SocketOptions struct {
 	// +checkatomic
 	mark atomicbitops.Uint32
 
+	// transparentEnabled is IP_TRANSPARENT or IPV6_TRANSPARENT. A transparent
+	// socket may bind to an address that the stack does not own.
+	//
+	// +checkatomic
+	transparentEnabled atomicbitops.Uint32
+
 	mu sync.Mutex `state:"nosave"`
 
 	// linger determines the amount of time the socket should linger before
@@ -833,4 +839,14 @@ func (so *SocketOptions) GetMark() uint32 {
 // SetMark sets value for SO_MARK option.
 func (so *SocketOptions) SetMark(v uint32) {
 	so.mark.Store(v)
+}
+
+// GetTransparent gets value for IP_TRANSPARENT and IPV6_TRANSPARENT.
+func (so *SocketOptions) GetTransparent() bool {
+	return so.transparentEnabled.Load() != 0
+}
+
+// SetTransparent sets value for IP_TRANSPARENT and IPV6_TRANSPARENT.
+func (so *SocketOptions) SetTransparent(v bool) {
+	storeAtomicBool(&so.transparentEnabled, v)
 }
