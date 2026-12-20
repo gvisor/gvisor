@@ -229,24 +229,52 @@ func TestSharedSliceWindows(t *testing.T) {
 // TestInteriorPointersIntoSlices tests graph save/load.
 func TestInteriorPointersIntoSlices(t *testing.T) {
 	runWithBothEngines(t, func(t *testing.T) {
-		for _, ptrFirst := range []bool{false, true} {
-			t.Run(fmt.Sprintf("ptr_first=%v", ptrFirst), func(t *testing.T) {
-				build := func() *gRoot {
-					owner := &gNode{id: 1, vals: []gInner{{x: 1}, {x: 2}, {x: 3}}, blob: []byte("hello")}
-					ptrs := &gNode{id: 2}
-					ptrs.innerPtr = &owner.vals[1]
-					ptrs.intPtr = &owner.vals[2].x
-					ptrs.bytePtr = &owner.blob[4]
-					ptrs.iface = &owner.vals[0]
-					if ptrFirst {
-						return &gRoot{entries: []*gNode{ptrs, owner}}
+		for _, test := range []struct {
+			name string
+			// beyondLength is true if the pointers reach elements beyond the
+			// length of every slice of their array.
+			beyondLength bool
+			// link sets owner's slices and the pointers in ptrs into them.
+			link func(owner, ptrs *gNode)
+		}{
+			{"within_length", false, func(owner, ptrs *gNode) {
+				owner.vals = []gInner{{x: 1}, {x: 2}, {x: 3}}
+				owner.blob = []byte("hello")
+				ptrs.innerPtr = &owner.vals[1]
+				ptrs.intPtr = &owner.vals[2].x
+				ptrs.bytePtr = &owner.blob[4]
+				ptrs.iface = &owner.vals[0]
+			}},
+			{"empty_slice_start", true, func(owner, ptrs *gNode) {
+				backing := []gInner{{x: 4}}
+				owner.window = backing[:0]
+				ptrs.innerPtr = &backing[0]
+			}},
+			{"empty_slice_after_prefix", true, func(owner, ptrs *gNode) {
+				backing := []gInner{{x: 4}, {x: 5}}
+				owner.vals = backing[:1]
+				owner.window = backing[1:1]
+				ptrs.innerPtr = &backing[1]
+			}},
+		} {
+			for _, ptrFirst := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/ptr_first=%v", test.name, ptrFirst), func(t *testing.T) {
+					if test.beyondLength {
+						skipUnlessSliceWindows(t)
 					}
-					return &gRoot{entries: []*gNode{owner, ptrs}}
-				}
-				original := build()
-				loaded := loadBytes[gRoot](t, saveBytes(t, build()))
-				checkIsomorphic(t, original, loaded)
-			})
+					build := func() *gRoot {
+						owner, ptrs := &gNode{id: 1}, &gNode{id: 2}
+						test.link(owner, ptrs)
+						if ptrFirst {
+							return &gRoot{entries: []*gNode{ptrs, owner}}
+						}
+						return &gRoot{entries: []*gNode{owner, ptrs}}
+					}
+					original := build()
+					loaded := loadBytes[gRoot](t, saveBytes(t, build()))
+					checkIsomorphic(t, original, loaded)
+				})
+			}
 		}
 	})
 }
