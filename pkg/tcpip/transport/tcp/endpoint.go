@@ -2381,7 +2381,13 @@ func (e *Endpoint) GetSockOpt(opt tcpip.GettableSocketOption) tcpip.Error {
 	case *tcpip.OriginalDestinationOption:
 		e.LockUser()
 		ipt := e.stack.IPTables()
-		addr, port, err := ipt.OriginalDst(e.TransportEndpointInfo.ID, e.NetProto, ProtocolNumber)
+		netProto := e.NetProto
+		if len(e.effectiveNetProtos) == 1 {
+			// Conntrack tracks an IPv4 connection on a dual-stack socket
+			// as IPv4, the protocol it uses.
+			netProto = e.effectiveNetProtos[0]
+		}
+		addr, port, err := ipt.OriginalDst(e.TransportEndpointInfo.ID, netProto, ProtocolNumber)
 		e.UnlockUser()
 		if err != nil {
 			return err
