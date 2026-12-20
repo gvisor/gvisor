@@ -24,9 +24,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	task "github.com/containerd/containerd/api/runtime/task/v3"
+	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/shim/shimutils"
 )
 
@@ -34,7 +34,7 @@ import (
 
 // startMetricServer starts the runsc metric-server process pointing to the
 // given rootDir, binding to metricSock, and writing logs to logDir.
-// It waits for the server to be ready (socket created) before returning.
+// It waits until the server accepts connections before returning.
 // It also registers a cleanup hook to kill the process at the end of the test.
 func startMetricServer(t *testing.T, rootDir, metricSock, logDir string) {
 	t.Helper()
@@ -50,33 +50,20 @@ func startMetricServer(t *testing.T, rootDir, metricSock, logDir string) {
 		t.Fatalf("failed to create metric server log file: %v", err)
 	}
 
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-
-	if err := cmd.Start(); err != nil {
-		logFile.Close()
+	server, conn, err := shimutils.StartServer(cmd, logFile, metricSock)
+	if err := logFile.Close(); err != nil {
+		t.Errorf("failed to close metric server log file: %v", err)
+	}
+	if err != nil {
 		t.Fatalf("failed to start metric server: %v", err)
 	}
-	logFile.Close()
-
 	t.Cleanup(func() {
-		if cmd.Process != nil {
-			cmd.Process.Kill()
+		if err := server.Stop(); err != nil {
+			t.Errorf("failed to stop metric server: %v", err)
 		}
 	})
-
-	// Wait for the metric server to start (wait for the socket file to appear).
-	deadline := time.Now().Add(5 * time.Second)
-	started := false
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(metricSock); err == nil {
-			started = true
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if !started {
-		t.Fatalf("metric server did not start in time")
+	if err := conn.Close(); err != nil {
+		t.Fatalf("failed to close connection to metric server: %v", err)
 	}
 }
 
@@ -161,6 +148,19 @@ func TestMetricServer(t *testing.T) {
 	}
 }
 
+// makeSharedRoot returns a root directory for shims, and the directory in it
+// that runsc uses as its root for the default containerd namespace. Call it
+// before the setup of the sandboxes, so that its cleanup runs after theirs.
+func makeSharedRoot(t *testing.T) (sharedRoot, rootDir string) {
+	t.Helper()
+	sharedRoot = filepath.Join(t.TempDir(), "shared_containers")
+	rootDir = filepath.Join(sharedRoot, "default")
+	// runsc mounts its null network namespace in rootDir when it creates a
+	// sandbox. The unmount does nothing if there is no mount.
+	t.Cleanup(func() { specutils.UnmountNullNetNS(rootDir) })
+	return sharedRoot, rootDir
+}
+
 // TestMetricServerMultipleSandboxes verifies that the metric server can
 // concurrently discover and scrape metrics from multiple sandboxes that
 // share the same runsc root directory. It asserts that metrics for both
@@ -168,7 +168,7 @@ func TestMetricServer(t *testing.T) {
 func TestMetricServerMultipleSandboxes(t *testing.T) {
 	for _, tc := range metricServerTestCases {
 		t.Run(tc.name, func(t *testing.T) {
-			sharedRoot := filepath.Join(t.TempDir(), "shared_containers")
+			sharedRoot, rootDir := makeSharedRoot(t)
 			metricSock := filepath.Join(t.TempDir(), "metrics.sock")
 			shimArgs := map[string]any{
 				"root": sharedRoot,
@@ -186,7 +186,6 @@ func TestMetricServerMultipleSandboxes(t *testing.T) {
 			sandbox1, client1 := setupSandbox(t, containerd1)
 			sandbox2, client2 := setupSandbox(t, containerd2)
 
-			rootDir := filepath.Join(sharedRoot, "default")
 			startMetricServer(t, rootDir, metricSock, containerd1.WorkingDir())
 
 			metricsStr := queryMetrics(t, metricSock)
@@ -283,7 +282,7 @@ func TestMetricServerMultiContainer(t *testing.T) {
 func TestMetricServerLifecycle(t *testing.T) {
 	for _, tc := range metricServerTestCases {
 		t.Run(tc.name, func(t *testing.T) {
-			sharedRoot := filepath.Join(t.TempDir(), "shared_containers")
+			sharedRoot, rootDir := makeSharedRoot(t)
 			metricSock := filepath.Join(t.TempDir(), "metrics.sock")
 			shimArgs := map[string]any{
 				"root": sharedRoot,
@@ -300,7 +299,6 @@ func TestMetricServerLifecycle(t *testing.T) {
 			sandbox1, client1 := setupSandbox(t, containerd1)
 
 			// 2. Start the metric server.
-			rootDir := filepath.Join(sharedRoot, "default")
 			startMetricServer(t, rootDir, metricSock, containerd1.WorkingDir())
 
 			// 3. Verify sandbox 1 is running.
