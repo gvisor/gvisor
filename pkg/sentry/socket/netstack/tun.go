@@ -32,17 +32,16 @@ func TUNFlagsToLinux(flags tun.Flags) uint16 {
 	if flags.NoPacketInfo {
 		ret |= linux.IFF_NO_PI
 	}
-	if flags.Exclusive {
-		ret |= linux.IFF_TUN_EXCL
-	}
+	// Linux does not report IFF_TUN_EXCL; see
+	// https://github.com/torvalds/linux/blob/7d0a66e4b/drivers/net/tun.c#L2645-L2648.
 	return ret
 }
 
 // LinuxToTUNFlags converts Linux TUN flags to a tun.Flags.
 func LinuxToTUNFlags(flags uint16) (tun.Flags, error) {
 	// Linux adds IFF_NOFILTER (the same value as IFF_NO_PI unfortunately)
-	// when there is no sk_filter. See __tun_chr_ioctl() in
-	// net/drivers/tun.c.
+	// when there is no sk_filter; see
+	// https://github.com/torvalds/linux/blob/7d0a66e4b/drivers/net/tun.c#L3122-L3128.
 	if flags&^uint16(linux.IFF_TUN|linux.IFF_TAP|linux.IFF_NO_PI|linux.IFF_ONE_QUEUE|linux.IFF_TUN_EXCL) != 0 {
 		return tun.Flags{}, linuxerr.EINVAL
 	}
