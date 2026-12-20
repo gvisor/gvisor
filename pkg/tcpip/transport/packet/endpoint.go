@@ -107,6 +107,10 @@ type endpoint struct {
 	packetMMapVersion tpacketVersion
 	// +checklocks:packetMmapMu
 	packetMMapReserve int
+	// packetMMapCopyThreshold is the value of PACKET_COPY_THRESH.
+	//
+	// +checklocks:packetMmapMu
+	packetMMapCopyThreshold int32
 	// +checklocks:packetMmapMu
 	packetMMapEp stack.PacketMMapEndpoint
 }
@@ -436,6 +440,11 @@ func (ep *endpoint) SetSockOptInt(opt tcpip.SockOptInt, v int) tcpip.Error {
 		}
 		ep.packetMMapReserve = v
 		return nil
+	case tcpip.PacketMMapCopyThresholdOption:
+		ep.packetMmapMu.Lock()
+		defer ep.packetMmapMu.Unlock()
+		ep.packetMMapCopyThreshold = int32(v)
+		return nil
 	default:
 		return &tcpip.ErrUnknownProtocolOption{}
 	}
@@ -486,6 +495,11 @@ func (ep *endpoint) GetSockOptInt(opt tcpip.SockOptInt) (int, tcpip.Error) {
 		ep.rcvMu.Unlock()
 		return v, nil
 
+	case tcpip.PacketMMapCopyThresholdOption:
+		ep.packetMmapMu.RLock()
+		defer ep.packetMmapMu.RUnlock()
+		return int(ep.packetMMapCopyThreshold), nil
+
 	default:
 		return -1, &tcpip.ErrUnknownProtocolOption{}
 	}
@@ -502,7 +516,7 @@ func (ep *endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoc
 	}
 	ep.packetMmapMu.RUnlock()
 
-	wasEmpty := ep.handlePacketInner(nicID, netProto, pkt)
+	_, wasEmpty := ep.handlePacketInner(nicID, netProto, pkt, true /* linkInfo */)
 
 	ep.stats.PacketsReceived.Increment()
 	// Notify waiters that there's data to be read.
@@ -511,11 +525,27 @@ func (ep *endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoc
 	}
 }
 
-func (ep *endpoint) HandlePacketMMapCopy(nicID tcpip.NICID, netProto tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
-	_ = ep.handlePacketInner(nicID, netProto, pkt)
+// HandlePacketMMapCopy implements stack.MappablePacketEndpoint.HandlePacketMMapCopy.
+// HandlePacket holds ep.packetMmapMu for reading while the PacketMMapEndpoint
+// calls it.
+//
+// +checklocksread:ep.packetMmapMu
+func (ep *endpoint) HandlePacketMMapCopy(nicID tcpip.NICID, netProto tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) bool {
+	if ep.packetMMapCopyThreshold == 0 {
+		return false
+	}
+	// Linux reports no interface, packet type or link address for the copy.
+	queued, wasEmpty := ep.handlePacketInner(nicID, netProto, pkt, false /* linkInfo */)
+	if wasEmpty {
+		ep.waiterQueue.Notify(waiter.ReadableEvents)
+	}
+	return queued
 }
 
-func (ep *endpoint) handlePacketInner(nicID tcpip.NICID, netProto tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) bool {
+// handlePacketInner queues pkt for receive calls. If linkInfo is false, the
+// queued packet has no interface, packet type or link address. It returns
+// whether it queued pkt, and whether the receive queue was empty before.
+func (ep *endpoint) handlePacketInner(nicID tcpip.NICID, netProto tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer, linkInfo bool) (queued, wasEmpty bool) {
 	ep.rcvMu.Lock()
 
 	// Drop the packet if our buffer is currently full.
@@ -523,7 +553,7 @@ func (ep *endpoint) handlePacketInner(nicID tcpip.NICID, netProto tcpip.NetworkP
 		ep.rcvMu.Unlock()
 		ep.stack.Stats().DroppedPackets.Increment()
 		ep.stats.ReceiveErrors.ClosedReceiver.Increment()
-		return false
+		return false, false
 	}
 
 	rcvBufSize := ep.ops.GetReceiveBufferSize()
@@ -531,24 +561,23 @@ func (ep *endpoint) handlePacketInner(nicID tcpip.NICID, netProto tcpip.NetworkP
 		ep.rcvMu.Unlock()
 		ep.stack.Stats().DroppedPackets.Increment()
 		ep.stats.ReceiveErrors.ReceiveBufferOverflow.Increment()
-		return false
+		return false, false
 	}
 
-	wasEmpty := ep.rcvBufSize == 0
+	wasEmpty = ep.rcvBufSize == 0
 
 	rcvdPkt := packet{
 		packetInfo: tcpip.LinkPacketInfo{
 			Protocol: netProto,
-			PktType:  pkt.PktType,
-		},
-		senderAddr: tcpip.FullAddress{
-			NIC: nicID,
 		},
 		receivedAt: ep.stack.Clock().Now(),
 	}
-
-	if hdr := header.Ethernet(pkt.LinkHeader().Slice()); len(hdr) != 0 {
-		rcvdPkt.senderAddr.LinkAddr = hdr.SourceAddress()
+	if linkInfo {
+		rcvdPkt.packetInfo.PktType = pkt.PktType
+		rcvdPkt.senderAddr.NIC = nicID
+		if hdr := header.Ethernet(pkt.LinkHeader().Slice()); len(hdr) != 0 {
+			rcvdPkt.senderAddr.LinkAddr = hdr.SourceAddress()
+		}
 	}
 
 	// Cooked sockets receive the network packet; raw sockets also receive
@@ -564,7 +593,7 @@ func (ep *endpoint) handlePacketInner(nicID tcpip.NICID, netProto tcpip.NetworkP
 	ep.rcvList.PushBack(&rcvdPkt)
 	ep.rcvBufSize += rcvdPkt.data.Size()
 	ep.rcvMu.Unlock()
-	return wasEmpty
+	return true, wasEmpty
 }
 
 // State implements socket.Socket.State.

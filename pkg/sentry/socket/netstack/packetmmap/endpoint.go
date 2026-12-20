@@ -205,7 +205,7 @@ func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoco
 	var (
 		status                           = uint32(linux.TP_STATUS_USER)
 		macOffset, netOffset, dataLength uint32
-		clone                            *stack.PacketBuffer
+		tooLarge                         bool
 	)
 
 	m.mu.Lock()
@@ -259,11 +259,10 @@ func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoco
 	}
 	dataLength = uint32(pktBuf.Size())
 
-	// If the packet is too large to fit in the ring buffer, copy it to the
-	// receive queue.
+	// If the packet is too large to fit in the ring buffer, the packet endpoint
+	// may also queue it for receive calls.
 	if macOffset+dataLength > m.rxRingBuffer.FrameSize() {
-		clone = pkt.Clone()
-		defer clone.DecRef()
+		tooLarge = true
 		dataLength = m.rxRingBuffer.FrameSize() - macOffset
 		if int(dataLength) < 0 {
 			dataLength = 0
@@ -288,13 +287,13 @@ func (m *Endpoint) HandlePacket(nicID tcpip.NICID, netProto tcpip.NetworkProtoco
 	}
 	m.rxRingBuffer.incHead()
 
-	if clone != nil {
-		status |= linux.TP_STATUS_COPY
-		m.packetEP.HandlePacketMMapCopy(nicID, netProto, clone)
-	}
 	t := m.stack.Clock().Now()
 	version := m.version
 	m.mu.Unlock()
+
+	if tooLarge && m.packetEP.HandlePacketMMapCopy(nicID, netProto, pkt) {
+		status |= linux.TP_STATUS_COPY
+	}
 
 	// Unlock around writing to the internal mappings to allow other threads to
 	// write to the ring buffer.
