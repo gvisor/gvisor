@@ -4375,3 +4375,199 @@ func TestOutputDNATReroutesByDestination(t *testing.T) {
 		})
 	}
 }
+
+// markRecorder is a matcher that records the marks of the packets it sees, and
+// never matches.
+type markRecorder struct {
+	marks []uint32
+}
+
+// Name implements stack.Matcher.Name.
+func (*markRecorder) Name() string {
+	return "markRecorder"
+}
+
+// Match implements stack.Matcher.Match.
+func (m *markRecorder) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
+	m.marks = append(m.marks, pkt.Mark)
+	return false, false
+}
+
+// TestLoopbackPacketsTraversePrerouting checks that a packet that this host
+// sends to itself through the loopback interface traverses the mangle
+// PREROUTING chain with the mark of its socket, as on Linux. Istio ambient
+// relies on it: a mangle PREROUTING rule turns the mark of the packets that
+// ztunnel sends to a pod into the mark of their connection.
+func TestLoopbackPacketsTraversePrerouting(t *testing.T) {
+	const (
+		nicID = 1
+		port  = 1234
+		mark  = 0x539
+	)
+	tests := []struct {
+		name     string
+		netProto tcpip.NetworkProtocolNumber
+		addr     netip.Prefix
+	}{
+		{name: "IPv4", netProto: ipv4.ProtocolNumber, addr: netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8)},
+		{name: "IPv6", netProto: ipv6.ProtocolNumber, addr: netip.PrefixFrom(netip.IPv6Loopback(), 128)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+			if err := s.CreateNIC(nicID, loopback.New()); err != nil {
+				t.Fatalf("CreateNIC(%d, _): %s", nicID, err)
+			}
+			protocolAddr := tcpip.ProtocolAddress{Protocol: test.netProto, AddressWithPrefix: test.addr}
+			if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: test.addr.Masked(), NIC: nicID}})
+
+			isIPv6 := test.netProto == ipv6.ProtocolNumber
+			recorder := &markRecorder{}
+			ipt := s.IPTables()
+			table := ipt.GetTable(stack.MangleID, isIPv6)
+			ruleIdx := table.BuiltinChains[stack.Prerouting]
+			table.Rules[ruleIdx].Matchers = []stack.Matcher{recorder}
+			ipt.ForceReplaceTable(stack.MangleID, table, isIPv6)
+
+			var wq waiter.Queue
+			we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+			wq.EventRegister(&we)
+			defer wq.EventUnregister(&we)
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, test.netProto, &wq)
+			if err != nil {
+				t.Fatalf("NewEndpoint(%d, %d, _): %s", udp.ProtocolNumber, test.netProto, err)
+			}
+			defer ep.Close()
+			ep.SocketOptions().SetMark(mark)
+			addr := tcpip.FullAddress{Addr: test.addr.Addr(), Port: port}
+			if err := ep.Bind(addr); err != nil {
+				t.Fatalf("ep.Bind(%+v): %s", addr, err)
+			}
+			if err := ep.Connect(addr); err != nil {
+				t.Fatalf("ep.Connect(%+v): %s", addr, err)
+			}
+			var r bytes.Reader
+			r.Reset([]byte{1, 2, 3, 4})
+			if _, err := ep.Write(&r, tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("ep.Write(_, {}): %s", err)
+			}
+			var buf bytes.Buffer
+			for {
+				_, err := ep.Read(&buf, tcpip.ReadOptions{})
+				if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+					<-ch
+					continue
+				}
+				if err != nil {
+					t.Fatalf("ep.Read(_, {}): %s", err)
+				}
+				break
+			}
+
+			if diff := cmp.Diff([]uint32{mark}, recorder.marks); diff != "" {
+				t.Errorf("marks seen in mangle PREROUTING mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestLoopedPacketKeepsItsConnection checks that a packet that nat OUTPUT
+// redirects to an address of this host keeps the connection that OUTPUT
+// tracked for it when it traverses PREROUTING on the loopback interface, so
+// that its reply gets the reverse NAT. Tracking it again as a new connection
+// would leave the client talking to the rewritten address.
+func TestLoopedPacketKeepsItsConnection(t *testing.T) {
+	const (
+		loopbackNICID = 1
+		ethNICID      = 2
+		servicePort   = 443
+		backendPort   = 6443
+	)
+	serviceAddr := netip.AddrFrom4([4]byte{10, 43, 0, 1})
+	hostAddr := netip.AddrFrom4([4]byte{10, 0, 0, 1})
+
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+		HandleLocal:        true,
+	})
+	defer s.Destroy()
+	if err := s.CreateNIC(loopbackNICID, loopback.New()); err != nil {
+		t.Fatalf("CreateNIC(%d, _): %s", loopbackNICID, err)
+	}
+	if err := s.CreateNIC(ethNICID, channel.New(1, header.IPv4MinimumMTU, "")); err != nil {
+		t.Fatalf("CreateNIC(%d, _): %s", ethNICID, err)
+	}
+	for _, a := range []struct {
+		nicID tcpip.NICID
+		addr  netip.Prefix
+	}{
+		{loopbackNICID, netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8)},
+		{ethNICID, netip.PrefixFrom(hostAddr, 24)},
+	} {
+		protocolAddr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: a.addr}
+		if err := s.AddProtocolAddress(a.nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", a.nicID, protocolAddr, err)
+		}
+	}
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4LoopbackSubnet, NIC: loopbackNICID},
+		{Destination: header.IPv4EmptySubnet, NIC: ethNICID},
+	})
+	setupNAT(t, s, ipv4.ProtocolNumber, stack.Output, stack.IPHeaderFilter{
+		Protocol:      tcp.ProtocolNumber,
+		CheckProtocol: true,
+		Dst:           serviceAddr,
+		DstMask:       netip.AddrFrom4([4]byte{255, 255, 255, 255}),
+	}, &stack.DNATTarget{NetworkProtocol: ipv4.ProtocolNumber, Addr: hostAddr, Port: backendPort, ChangeAddress: true, ChangePort: true})
+
+	listener, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint(%d, %d, _): %s", tcp.ProtocolNumber, ipv4.ProtocolNumber, err)
+	}
+	defer listener.Close()
+	if err := listener.Bind(tcpip.FullAddress{Addr: hostAddr, Port: backendPort}); err != nil {
+		t.Fatalf("listener.Bind(_): %s", err)
+	}
+	if err := listener.Listen(1); err != nil {
+		t.Fatalf("listener.Listen(1): %s", err)
+	}
+
+	var wq waiter.Queue
+	we, ch := waiter.NewChannelEntry(waiter.WritableEvents)
+	wq.EventRegister(&we)
+	defer wq.EventUnregister(&we)
+	client, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint(%d, %d, _): %s", tcp.ProtocolNumber, ipv4.ProtocolNumber, err)
+	}
+	defer client.Close()
+	{
+		err := client.Connect(tcpip.FullAddress{Addr: serviceAddr, Port: servicePort})
+		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+			t.Fatalf("client.Connect(_) = %v, want %s", err, &tcpip.ErrConnectStarted{})
+		}
+	}
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the connection to the service address")
+	}
+	if err := client.LastError(); err != nil {
+		t.Fatalf("client.LastError(): %s", err)
+	}
+	got, err := client.GetRemoteAddress()
+	if err != nil {
+		t.Fatalf("client.GetRemoteAddress(): %s", err)
+	}
+	if want := (tcpip.FullAddress{Addr: serviceAddr, Port: servicePort}); got.Addr != want.Addr || got.Port != want.Port {
+		t.Errorf("got client.GetRemoteAddress() = %+v, want %+v", got, want)
+	}
+}

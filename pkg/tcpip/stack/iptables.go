@@ -436,6 +436,52 @@ func (it *IPTables) CheckPrerouting(pkt *PacketBuffer, addressEP AddressableEndp
 	return true
 }
 
+// CheckLoopbackPrerouting performs the prerouting hook on a packet that this
+// host sends to itself, as Linux does for every packet that lo receives.
+//
+// Returns true iff the packet may continue traversing the stack; the packet
+// must be dropped if false is returned.
+//
+// The packet keeps the connection that OUTPUT found for it, as a looped skb
+// keeps its conntrack entry and nf_conntrack_in() tracks nothing for it. A
+// packet that the loopback NIC hands back passed POSTROUTING, which let go of
+// the connection, so the connection is looked up again, but never created: a
+// new entry for a packet whose destination OUTPUT rewrote would track it as a
+// second connection, and its reply would miss the reverse NAT. The NAT of the
+// connection happened in OUTPUT, so only the raw and mangle tables run.
+//
+// Precondition: The packet's network and transport header must be set.
+func (it *IPTables) CheckLoopbackPrerouting(pkt *PacketBuffer, addressEP AddressableEndpoint, inNicName string) bool {
+	tables := [...]checkTable{
+		{
+			fn:      check,
+			tableID: RawID,
+		},
+		{
+			fn:      check,
+			tableID: MangleID,
+		},
+	}
+
+	if it.shouldSkipOrPopulateTables(tables[:], pkt) {
+		return true
+	}
+
+	if pkt.tuple == nil {
+		if tid, res := getTupleID(pkt); res != getTupleIDNotOK {
+			pkt.tuple = it.connections.connForTID(tid)
+		}
+	}
+
+	for _, table := range tables {
+		if !table.fn(it, table.table, Prerouting, pkt, nil /* route */, addressEP, inNicName, "" /* outNicName */) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // CheckInput performs the input hook on the packet.
 //
 // Returns true iff the packet may continue traversing the stack; the packet
