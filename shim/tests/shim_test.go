@@ -23,14 +23,12 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	eventtypes "github.com/containerd/containerd/api/events"
 	task "github.com/containerd/containerd/api/runtime/task/v3"
 	tasktype "github.com/containerd/containerd/api/types/task"
 	typeurl "github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"gvisor.dev/gvisor/shim/shimutils"
@@ -160,112 +158,53 @@ func TestCreateSandboxWithContainer(t *testing.T) {
 }
 
 func createAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService, container *shimutils.Container, opts *anypb.Any) error {
-	errGroup := errgroup.Group{}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	var createResp *task.CreateTaskResponse
-	errGroup.Go(func() error {
-		createReq := &task.CreateTaskRequest{
-			ID:      container.ID(),
-			Bundle:  container.Bundle(),
-			Options: opts,
-		}
-		var err error
-		createResp, err = client.Create(ctx, createReq)
-		if err != nil {
-			return fmt.Errorf("failed to create task: %v", err)
-		}
-		if createResp.Pid == 0 {
-			return fmt.Errorf("created task PID is 0")
-		}
-		return nil
+	createResp, err := client.Create(ctx, &task.CreateTaskRequest{
+		ID:      container.ID(),
+		Bundle:  container.Bundle(),
+		Options: opts,
 	})
+	if err != nil {
+		return fmt.Errorf("failed to create task: %w", err)
+	}
+	if createResp.Pid == 0 {
+		return fmt.Errorf("created task PID is 0")
+	}
 
-	errGroup.Go(func() error {
-		for {
-			time.Sleep(100 * time.Millisecond)
-			statusReq := &task.StateRequest{
-				ID: container.ID(),
-			}
-			statusResp, err := client.State(ctx, statusReq)
-
-			if err != nil && strings.Contains(err.Error(), "not found") {
-				continue
-			}
-
-			if err != nil {
-				return fmt.Errorf("failed to get state: %v", err)
-			}
-			if statusResp.Status == tasktype.Status_CREATED {
-				return nil
-			}
-		}
-	})
-
-	return errGroup.Wait()
+	stateResp, err := client.State(ctx, &task.StateRequest{ID: container.ID()})
+	if err != nil {
+		return fmt.Errorf("failed to get state: %w", err)
+	}
+	if stateResp.Status != tasktype.Status_CREATED {
+		return fmt.Errorf("got status %v want %v", stateResp.Status, tasktype.Status_CREATED)
+	}
+	return nil
 }
 
 func startAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService, containerID string, containerd *shimutils.MockContainerd) error {
-	errGroup := errgroup.Group{}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	errGroup.Go(func() error {
-		for {
-			select {
-			case evt := <-containerd.EventChan:
-				if startEvt, ok := evt.(*eventtypes.TaskStart); ok && startEvt.ContainerID == containerID {
-					return nil
-				}
-			case <-ctx.Done():
-				return fmt.Errorf("timed out waiting for TaskStart event for container %s", containerID)
-			}
-		}
-	})
-
-	errGroup.Go(func() error {
-		startReq := &task.StartRequest{
-			ID: containerID,
-		}
-
-		_, err := client.Start(ctx, startReq)
+	if _, err := client.Start(ctx, &task.StartRequest{ID: containerID}); err != nil {
+		return fmt.Errorf("failed to start task: %w", err)
+	}
+	for {
+		evt, err := containerd.NextEvent(ctx)
 		if err != nil {
-			return fmt.Errorf("failed to start task: %v", err)
+			return fmt.Errorf("failed to wait for TaskStart event for container %s: %w", containerID, err)
 		}
-		return nil
-	})
-
-	return errGroup.Wait()
+		if startEvt, ok := evt.(*eventtypes.TaskStart); ok && startEvt.ContainerID == containerID {
+			return nil
+		}
+	}
 }
 
 func killAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService, containerID string, containerd *shimutils.MockContainerd) error {
-	errGroup := errgroup.Group{}
-
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	errGroup.Go(func() error {
-		return containerd.WaitForExit(ctx, containerID)
-	})
-
-	errGroup.Go(func() error {
-		killReq := &task.KillRequest{
-			ID:     containerID,
-			Signal: 9,
-			All:    true,
-		}
-		_, err := client.Kill(ctx, killReq)
-		if err != nil {
-			if strings.Contains(err.Error(), "ttrpc: closed") {
-				return nil
-			}
-			return fmt.Errorf("failed to kill task: %v", err)
-		}
-		return nil
-	})
-
-	return errGroup.Wait()
+	killReq := &task.KillRequest{
+		ID:     containerID,
+		Signal: 9,
+		All:    true,
+	}
+	if _, err := client.Kill(ctx, killReq); err != nil && !strings.Contains(err.Error(), "ttrpc: closed") {
+		return fmt.Errorf("failed to kill task: %w", err)
+	}
+	return containerd.WaitForExit(ctx, containerID)
 }
 
 // setupSandbox is a helper that creates and starts a new sandbox container
@@ -327,14 +266,10 @@ func TestPauseResumeSandbox(t *testing.T) {
 				t.Fatalf("failed to pause sandbox: %v", err)
 			}
 
-			select {
-			case evt := <-containerd.EventChan:
-				pausedEvt, ok := evt.(*eventtypes.TaskPaused)
-				if !ok || pausedEvt.ContainerID != sandbox.ID() {
-					t.Fatalf("expected TaskPaused event for sandbox %s, got: %#v", sandbox.ID(), evt)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatalf("timed out waiting for TaskPaused event")
+			if evt, err := containerd.NextEvent(t.Context()); err != nil {
+				t.Fatalf("failed to wait for TaskPaused event: %v", err)
+			} else if pausedEvt, ok := evt.(*eventtypes.TaskPaused); !ok || pausedEvt.ContainerID != sandbox.ID() {
+				t.Fatalf("expected TaskPaused event for sandbox %s, got: %#v", sandbox.ID(), evt)
 			}
 
 			resumeReq := &task.ResumeRequest{
@@ -344,14 +279,10 @@ func TestPauseResumeSandbox(t *testing.T) {
 				t.Fatalf("failed to resume sandbox: %v", err)
 			}
 
-			select {
-			case evt := <-containerd.EventChan:
-				resumedEvt, ok := evt.(*eventtypes.TaskResumed)
-				if !ok || resumedEvt.ContainerID != sandbox.ID() {
-					t.Fatalf("expected TaskResumed event for sandbox %s, got: %#v", sandbox.ID(), evt)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatalf("timed out waiting for TaskResumed event")
+			if evt, err := containerd.NextEvent(t.Context()); err != nil {
+				t.Fatalf("failed to wait for TaskResumed event: %v", err)
+			} else if resumedEvt, ok := evt.(*eventtypes.TaskResumed); !ok || resumedEvt.ContainerID != sandbox.ID() {
+				t.Fatalf("expected TaskResumed event for sandbox %s, got: %#v", sandbox.ID(), evt)
 			}
 
 			if err := killAndWaitForContainer(t.Context(), client, sandbox.ID(), containerd); err != nil {

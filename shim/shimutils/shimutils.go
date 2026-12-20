@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -37,21 +38,13 @@ import (
 	ttrpc "github.com/containerd/ttrpc"
 	typeurl "github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"gvisor.dev/gvisor/pkg/shim/v1/runtimeoptions"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
-)
-
-const (
-	// SocketAddress is the name of the socket file used to communicate with the shim.
-	SocketAddress = "containerd.sock"
-)
-
-var (
-	shimContextMutex sync.Mutex
 )
 
 // GetRunscPath returns the path to the runsc binary.
@@ -233,24 +226,80 @@ func (s *dummyEventsServer) clearEvents() {
 	s.events = nil
 }
 
+// Server is a child process that serves a Unix domain socket.
+type Server struct {
+	cmd     *exec.Cmd
+	logPath string
+
+	// exited is closed when the process has exited.
+	exited chan struct{}
+	// waitErr is the result of cmd.Wait. It is set before exited is closed.
+	waitErr error
+}
+
+// StartServer starts cmd with its output in logFile, and returns the process
+// and a connection to socket. It waits until the process accepts connections,
+// and fails if the process exits before that.
+func StartServer(cmd *exec.Cmd, logFile *os.File, socket string) (*Server, net.Conn, error) {
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		return nil, nil, fmt.Errorf("failed to start %s: %w", cmd.Path, err)
+	}
+	s := &Server{cmd: cmd, logPath: logFile.Name(), exited: make(chan struct{})}
+	go func() {
+		s.waitErr = cmd.Wait()
+		close(s.exited)
+	}()
+
+	for {
+		conn, err := net.Dial("unix", socket)
+		if err == nil {
+			return s, conn, nil
+		}
+		// The process creates the socket file with bind, and accepts
+		// connections only after listen.
+		if !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ECONNREFUSED) {
+			return nil, nil, errors.Join(fmt.Errorf("failed to connect to %s: %w", cmd.Path, err), s.Stop())
+		}
+		select {
+		case <-s.exited:
+			return nil, nil, s.exitError()
+		case <-time.After(50 * time.Microsecond): // Benchmarks measure this wait.
+		}
+	}
+}
+
+// Stop kills the process if it still runs, and waits until it has exited.
+func (s *Server) Stop() error {
+	if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return fmt.Errorf("failed to kill %s: %w", s.cmd.Path, err)
+	}
+	<-s.exited
+	return nil
+}
+
+// exitError describes the exit of the process, which must have exited.
+func (s *Server) exitError() error {
+	log, err := os.ReadFile(s.logPath)
+	return errors.Join(fmt.Errorf("%s exited: %v; log:\n%s", s.cmd.Path, s.cmd.ProcessState, log), s.waitErr, err)
+}
+
 // MockContainerd plays the role of containerd to test the shim. It creates
 // the necessary directory structure and files for the shim to run and sends requests to the shim.
 type MockContainerd struct {
 	wd            string
-	shim          *exec.Cmd
+	shim          *Server
 	eventServer   *ttrpc.Server
 	eventListener net.Listener
-	EventChan     chan any
 	eventWd       string
 	eventSocket   string
 	eventsImpl    *dummyEventsServer
+	client        task.TTRPCTaskService
+	logFile       *os.File
 
-	// Benchmark mode fields for low-overhead per-iteration execution.
-	benchMode  bool
-	shimSocket string
-	shimConn   net.Conn
-	client     task.TTRPCTaskService
-	logFile    *os.File
+	// benchMode reduces the overhead of each iteration.
+	benchMode bool
 }
 
 // We need a directory structure to save and other artifacts. The directory
@@ -297,6 +346,10 @@ func newMockContainerdWithSuffix(t testing.TB, suffix string, shimArgsOverrides,
 		t.Fatalf("failed to create runsc config: %v", err)
 	}
 
+	if s.logFile, err = os.Create(filepath.Join(wd, "log")); err != nil {
+		t.Fatalf("failed to create shim log file: %v", err)
+	}
+
 	// Start TTRPC event server on a short socket path under /tmp to prevent
 	// "bind: invalid argument" unix socket length limit errors.
 	eventWd, err := os.MkdirTemp("/tmp", "containerd-events-")
@@ -319,8 +372,7 @@ func newMockContainerdWithSuffix(t testing.TB, suffix string, shimArgsOverrides,
 	}
 	s.eventServer = server
 
-	s.EventChan = make(chan any, 128)
-	s.eventsImpl = &dummyEventsServer{t: t, ch: s.EventChan}
+	s.eventsImpl = &dummyEventsServer{t: t, ch: make(chan any, 128)}
 	events.RegisterEventsService(server, s.eventsImpl)
 
 	go func() {
@@ -331,6 +383,7 @@ func newMockContainerdWithSuffix(t testing.TB, suffix string, shimArgsOverrides,
 		t.Cleanup(func() {
 			server.Close()
 			s.eventListener.Close()
+			s.logFile.Close()
 			os.RemoveAll(eventWd)
 		})
 	}
@@ -363,14 +416,7 @@ func NewMockContainerdForBenchmark(b *testing.B, conf *config.Config) *MockConta
 		"systemd-cgroup":            fmt.Sprintf("%t", conf.SystemdCgroup),
 		"watchdog-action":           conf.WatchdogAction,
 	}
-	cd := newMockContainerdWithSuffix(b, "", shimArgs, runscArgs, true /* benchMode */)
-	cd.shimSocket = filepath.Join(cd.eventWd, "shim.sock")
-	var err error
-	if cd.logFile, err = os.Create(filepath.Join(cd.wd, "log")); err != nil {
-		cd.Cleanup()
-		b.Fatalf("failed to create shim log file: %v", err)
-	}
-	return cd
+	return newMockContainerdWithSuffix(b, "", shimArgs, runscArgs, true /* benchMode */)
 }
 
 // WorkingDir returns the working directory of the mock containerd.
@@ -393,132 +439,83 @@ func (m *MockContainerd) root() string {
 	return filepath.Join(m.wd, "containers")
 }
 
-// StartShim launches the shim daemon and waits until its socket is ready.
-// In benchmark mode, it disables debug logging, polls the socket at a 50µs interval
-// (instead of 100ms), and caches the TTRPC client connection to avoid adding sleep
-// or dial overhead to benchmark measurements.
+// StartShim launches the shim daemon and waits until it accepts connections.
+// In benchmark mode, it disables debug logging.
 func (m *MockContainerd) StartShim(t testing.TB, c *Container) error {
 	shimBinary, err := GetShimPath()
 	if err != nil {
-		return fmt.Errorf("failed to find shim binary: %v", err)
+		return fmt.Errorf("failed to find shim binary: %w", err)
 	}
 
-	if m.benchMode {
-		args := []string{
-			"-namespace", "default",
-			"-id", c.id,
-			"-socket", m.shimSocket,
-			"-bundle", c.bundle,
-		}
-		m.shim = exec.Command(shimBinary, args...)
-		m.shim.Dir = m.wd
-		m.shim.Stdout = m.logFile
-		m.shim.Stderr = m.logFile
-		m.shim.Env = append(os.Environ(), "TTRPC_ADDRESS="+m.eventSocket)
-		if err := m.shim.Start(); err != nil {
-			return fmt.Errorf("failed to start shim: %w", err)
-		}
-
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			conn, dialErr := net.DialTimeout("unix", m.shimSocket, 100*time.Millisecond)
-			if dialErr == nil {
-				m.shimConn = conn
-				m.client = task.NewTTRPCTaskClient(ttrpc.NewClient(conn))
-				return nil
-			}
-			time.Sleep(50 * time.Microsecond) // Poll frequently.
-		}
-		logBytes, _ := os.ReadFile(filepath.Join(m.wd, "log"))
-		return fmt.Errorf("timed out waiting for shim socket %s; shim log: %s", m.shimSocket, string(logBytes))
-	}
-
-	f, err := os.Create(filepath.Join(m.wd, "log"))
-	if err != nil {
-		return fmt.Errorf("failed to create shim log file: %v", err)
-	}
-	defer f.Close()
-
+	// Like the events socket, this socket needs a short path.
+	socket := filepath.Join(m.eventWd, "shim.sock")
 	args := []string{
 		"-namespace", "default",
-		"-debug",
 		"-id", c.id,
-		"-socket", SocketAddress,
+		"-socket", socket,
 		"-bundle", c.bundle,
 	}
-	m.shim = exec.CommandContext(t.Context(), shimBinary, args...)
-	m.shim.Dir = m.wd
-	m.shim.Stdout = f
-	m.shim.Stderr = f
-	m.shim.Env = append(os.Environ(), "TTRPC_ADDRESS="+m.eventSocket)
-	t.Logf("starting shim binary: %s with args: %v", shimBinary, args)
-	if err := m.shim.Start(); err != nil {
-		return fmt.Errorf("failed to start shim: %v", err)
+	if !m.benchMode {
+		args = append(args, "-debug")
+		t.Logf("starting shim binary: %s with args: %v", shimBinary, args)
 	}
-	t.Cleanup(func() {
-		if m.shim.Process != nil {
-			m.shim.Process.Kill()
-		}
-	})
-	waitErr := make(chan error, 1)
-	go func() {
-		waitErr <- m.shim.Wait()
-	}()
-
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		select {
-		case err := <-waitErr:
-			return fmt.Errorf("shim exited prematurely: %v", err)
-		default:
-			_, statErr := os.Stat(filepath.Join(m.wd, SocketAddress))
-			if statErr == nil {
-				return nil
-			}
-			if !os.IsNotExist(statErr) {
-				return fmt.Errorf("os.Stat failed: %v", statErr)
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
+	cmd := exec.CommandContext(t.Context(), shimBinary, args...)
+	cmd.Dir = m.wd
+	cmd.Env = append(os.Environ(), "TTRPC_ADDRESS="+m.eventSocket)
+	shim, conn, err := StartServer(cmd, m.logFile, socket)
+	if err != nil {
+		return err
 	}
-	return fmt.Errorf("shim did not start in time")
-}
-
-// GetClient returns a client to the shim socket which can be used to send requests to the shim.
-func (m *MockContainerd) GetClient(t testing.TB) task.TTRPCTaskService {
-	if m.client != nil {
-		return m.client
-	}
-	var client task.TTRPCTaskService
-	m.withShimContext(t, func(t testing.TB) {
-		conn, err := net.DialTimeout("unix", SocketAddress, 2*time.Second)
-		if err != nil {
-			t.Fatalf("failed to dial shim socket: %v", err)
-		}
+	m.shim = shim
+	// The client closes conn when the shim exits.
+	m.client = task.NewTTRPCTaskClient(ttrpc.NewClient(conn))
+	if !m.benchMode {
 		t.Cleanup(func() {
-			conn.Close()
+			if err := shim.Stop(); err != nil {
+				t.Errorf("failed to stop shim: %v", err)
+			}
 		})
-		client = task.NewTTRPCTaskClient(ttrpc.NewClient(conn))
-	})
-	return client
+	}
+	return nil
 }
 
-// WaitForExit waits for a TaskExit event for containerID to arrive on EventChan.
-func (m *MockContainerd) WaitForExit(ctx context.Context, containerID string) error {
-	waitCtx := ctx
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
+// GetClient returns a client which can be used to send requests to the shim that StartShim started.
+func (m *MockContainerd) GetClient(t testing.TB) task.TTRPCTaskService {
+	t.Helper()
+	if m.client == nil {
+		t.Fatalf("the shim is not running")
 	}
-	for {
+	return m.client
+}
+
+// NextEvent waits for the next event from the shim that StartShim started. It
+// fails if the shim has exited and all its events were returned.
+func (m *MockContainerd) NextEvent(ctx context.Context) (any, error) {
+	select {
+	case evt := <-m.eventsImpl.ch:
+		return evt, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	case <-m.shim.exited:
+		// The shim may have published events before it exited.
 		select {
-		case evt := <-m.EventChan:
-			if exitEvt, ok := evt.(*eventtypes.TaskExit); ok && exitEvt.ContainerID == containerID {
-				return nil
-			}
-		case <-waitCtx.Done():
-			return fmt.Errorf("timed out waiting for TaskExit for %s: %w", containerID, waitCtx.Err())
+		case evt := <-m.eventsImpl.ch:
+			return evt, nil
+		default:
+			return nil, m.shim.exitError()
+		}
+	}
+}
+
+// WaitForExit waits for a TaskExit event for containerID, and discards the events before it.
+func (m *MockContainerd) WaitForExit(ctx context.Context, containerID string) error {
+	for {
+		evt, err := m.NextEvent(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to wait for TaskExit for %s: %w", containerID, err)
+		}
+		if exitEvt, ok := evt.(*eventtypes.TaskExit); ok && exitEvt.ContainerID == containerID {
+			return nil
 		}
 	}
 }
@@ -526,18 +523,14 @@ func (m *MockContainerd) WaitForExit(ctx context.Context, containerID string) er
 // Cleanup performs a best-effort shutdown of the shim, closes TTRPC servers/connections, and removes temporary directories.
 func (m *MockContainerd) Cleanup() {
 	if m.client != nil {
+		// The limit cannot fail a benchmark: Stop kills the shim in any case.
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_, _ = m.client.Shutdown(ctx, &task.ShutdownRequest{ID: "shutdown"})
 		cancel()
 		m.client = nil
 	}
-	if m.shimConn != nil {
-		_ = m.shimConn.Close()
-		m.shimConn = nil
-	}
-	if m.shim != nil && m.shim.Process != nil {
-		_ = m.shim.Process.Kill()
-		_ = m.shim.Wait()
+	if m.shim != nil {
+		_ = m.shim.Stop()
 	}
 	if m.eventServer != nil {
 		_ = m.eventServer.Close()
@@ -553,23 +546,6 @@ func (m *MockContainerd) Cleanup() {
 	}
 	if m.wd != "" {
 		_ = os.RemoveAll(m.wd)
-	}
-}
-
-func (m *MockContainerd) withShimContext(t testing.TB, f func(t testing.TB)) {
-	shimContextMutex.Lock()
-	defer shimContextMutex.Unlock()
-
-	pwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("failed to get current working directory: %v", err)
-	}
-	if err := os.Chdir(m.wd); err != nil {
-		t.Fatalf("failed to change working directory: %v", err)
-	}
-	f(t)
-	if err := os.Chdir(pwd); err != nil {
-		t.Fatalf("failed to back to the original working directory: %v", err)
 	}
 }
 
