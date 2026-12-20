@@ -51,9 +51,11 @@ PosixErrorOr<Link> GetLinkByName(const std::string& name);
 // Returns the loopback link on the system. ENOENT if not found.
 PosixErrorOr<Link> LoopbackLink();
 
-// LinkAddLocalAddr adds a new IFA_LOCAL address to the interface.
+// LinkAddLocalAddr adds a new IFA_LOCAL address to the interface, with the
+// given ifaddrmsg.ifa_flags.
 PosixError LinkAddLocalAddr(FileDescriptor& fd, int index, int family,
-                            int prefixlen, const void* addr, int addrlen);
+                            int prefixlen, const void* addr, int addrlen,
+                            uint8_t ifa_flags = 0);
 
 // LinkAddExclusiveLocalAddr adds a new IFA_LOCAL address with NLM_F_EXCL flag
 // to the interface.

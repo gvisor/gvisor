@@ -212,11 +212,6 @@ runtime_failures=(
   # lets a user namespace mount sysfs where the test expected EPERM.
   -//test/syscalls:mount_test_native
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18812): Re-enable this after
-  # the test adds its IPv6 address without duplicate address detection. The
-  # IPv6 bind returned EADDRNOTAVAIL in some runs.
-  -//test/syscalls:network_namespace_test_native
-
   # TODO(https://github.com/gvisor/gvisor/pull/17568),
   # TODO(https://github.com/gvisor/gvisor/pull/18814): Re-enable this after
   # both changes. Without the first, poll reported POLLOUT on the replica
