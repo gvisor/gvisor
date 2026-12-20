@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 
+	errgrpc "github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/ttrpc"
 	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
 )
@@ -56,7 +57,7 @@ func NewServer(rootDir, id string) (*GvisorTaskServiceEndpoint, error) {
 		return nil, err
 	}
 
-	server, err := ttrpc.NewServer()
+	server, err := ttrpc.NewServer(ttrpc.WithUnaryServerInterceptor(toGRPC))
 	if err != nil {
 		return nil, err
 	}
@@ -65,6 +66,14 @@ func NewServer(rootDir, id string) (*GvisorTaskServiceEndpoint, error) {
 		address: addr,
 		l:       l,
 	}, nil
+}
+
+// toGRPC converts the error of method to a gRPC status, so that clients get
+// the code of a wrapped error such as context.DeadlineExceeded. ttrpc gives
+// such errors the code Unknown.
+func toGRPC(ctx context.Context, unmarshal ttrpc.Unmarshaler, _ *ttrpc.UnaryServerInfo, method ttrpc.Method) (any, error) {
+	resp, err := method(ctx, unmarshal)
+	return resp, errgrpc.ToGRPC(err)
 }
 
 // Address returns the address of the shim socket.

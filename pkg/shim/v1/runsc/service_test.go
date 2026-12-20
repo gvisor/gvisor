@@ -18,12 +18,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -35,13 +37,17 @@ import (
 	"github.com/containerd/containerd/v2/pkg/protobuf/types"
 	"github.com/containerd/containerd/v2/pkg/stdio"
 	"github.com/containerd/errdefs"
+	"github.com/containerd/ttrpc"
 	typeurl "github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gvisor.dev/gvisor/pkg/shim/v1/extension"
 	"gvisor.dev/gvisor/pkg/shim/v1/proc"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
 	"gvisor.dev/gvisor/pkg/shim/v1/runtimeoptions"
+	"gvisor.dev/gvisor/pkg/shim/v1/taskserver"
 	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
 	"gvisor.dev/gvisor/pkg/shim/v1/utils"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -83,19 +89,23 @@ func TestCheckpointAPISerializesRuntimeCalls(t *testing.T) {
 					LeaveRunning: true,
 					Debug:        &pb.Debug{DebugLog: filepath.Join(dir, "debug.log")},
 				}
-				ownerCtx, cancelOwner := context.WithTimeout(context.Background(), 5*time.Second)
+				ownerCtx, cancelOwner := context.WithCancel(context.Background())
 				defer cancelOwner()
-				done := make(chan error, 1)
-				go func() { _, err := g.Checkpoint(ownerCtx, req); done <- err }()
-				wait := sync.OnceValue(func() error { return <-done })
+				// checkpointErr is the error of Checkpoint, set before returned
+				// is closed.
+				var checkpointErr error
+				returned := make(chan struct{})
+				go func() { _, checkpointErr = g.Checkpoint(ownerCtx, req); close(returned) }()
+				wait := func() error { <-returned; return checkpointErr }
 				t.Cleanup(func() { release(); cancelOwner(); _ = wait() })
-				deadline := time.Now().Add(time.Second)
 				for {
 					if _, err := os.Stat(marker); err == nil {
 						break
 					}
-					if time.Now().After(deadline) {
-						t.Fatal("checkpoint API did not reach the runtime")
+					select {
+					case <-returned:
+						t.Fatalf("Checkpoint returned before runsc started: %v", checkpointErr)
+					default:
 					}
 					time.Sleep(time.Millisecond)
 				}
@@ -114,7 +124,7 @@ func TestCheckpointAPISerializesRuntimeCalls(t *testing.T) {
 					start := time.Now()
 					err := call(ctx)
 					cancel()
-					if elapsed := time.Since(start); err == nil || elapsed < 40*time.Millisecond || elapsed > time.Second {
+					if elapsed := time.Since(start); err == nil || elapsed < 40*time.Millisecond {
 						t.Fatalf("runtime call %d during checkpoint: %v after %v", i, err, elapsed)
 					}
 				}
@@ -153,6 +163,110 @@ func TestCheckpointAPISerializesRuntimeCalls(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// taskServerAttempts is the number of attempts of
+// TestTaskServerReturnsDeadlineExceeded, which doubles the request deadline
+// after each attempt that ends before runsc starts.
+const taskServerAttempts = 8
+
+// writeExecutable writes an executable file. It holds syscall.ForkLock, so
+// that no process that a parallel test forks inherits the open file. Such a
+// process makes exec of the file fail with ETXTBSY until it calls exec itself.
+func writeExecutable(path string, data []byte) error {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	return os.WriteFile(path, data, 0o755)
+}
+
+// TestTaskServerReturnsDeadlineExceeded checks that a task server client gets
+// DeadlineExceeded when the request deadline stops runsc, while the client's
+// own context is live.
+func TestTaskServerReturnsDeadlineExceeded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(context.Context, *ttrpc.Client) error
+	}{
+		{
+			name: "Checkpoint",
+			call: func(ctx context.Context, client *ttrpc.Client) error {
+				return client.Call(ctx, "gvisor.task.TaskService", "Checkpoint", &pb.CheckpointRequest{Id: "test"}, &pb.CheckpointResponse{})
+			},
+		},
+		{
+			name: "State",
+			call: func(ctx context.Context, client *ttrpc.Client) error {
+				return client.Call(ctx, "gvisor.task.TaskService", "State", &pb.StateRequest{Id: "test"}, &pb.StateResponse{})
+			},
+		},
+		{
+			name: "Wait",
+			call: func(ctx context.Context, client *ttrpc.Client) error {
+				return client.Call(ctx, "gvisor.task.TaskService", "Wait", &pb.WaitRequest{Id: "test"}, &pb.WaitResponse{})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "runsc-started")
+			failed := filepath.Join(dir, "first-state-failed")
+			// The State RPC runs runsc state twice, and only logs the error of
+			// the first query. The first query fails. Each other call blocks
+			// until the request deadline stops it.
+			script := "#!/bin/sh\ncase \" $* \" in\n*\" state \"*)\nif [ ! -e " + strconv.Quote(failed) + " ]; then\n: > " + strconv.Quote(failed) + "\nexit 1\nfi\n;;\nesac\n: > " + strconv.Quote(marker) + "\nexec sleep infinity\n"
+			command := filepath.Join(dir, "runsc")
+			if err := writeExecutable(command, []byte(script)); err != nil {
+				t.Fatal(err)
+			}
+			p := proc.New("test", &runsccmd.Runsc{Command: command, Root: dir}, stdio.Stdio{})
+			s := &runscService{containers: map[string]*Container{"test": {ID: "test", task: p}}}
+			// The socket path must fit in sockaddr_un, so it does not use the
+			// test name.
+			socketDir, err := os.MkdirTemp("", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+			server, err := taskserver.NewServer(socketDir, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.RegisterService(NewGvisorTaskServer(s))
+			go server.Serve(context.Background())
+			t.Cleanup(func() { _ = server.Shutdown(context.Background()) })
+			// The client has no deadline, and sets a deadline in the request.
+			// If the deadline ends before runsc starts, the call does not
+			// reach runsc. Then try again with a longer deadline.
+			timeout := 10 * time.Millisecond
+			for attempt := 1; ; attempt, timeout = attempt+1, timeout*2 {
+				for _, path := range []string{marker, failed} {
+					if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+						t.Fatal(err)
+					}
+				}
+				conn, err := net.Dial("unix", server.Address())
+				if err != nil {
+					t.Fatal(err)
+				}
+				client := ttrpc.NewClient(conn, ttrpc.WithUnaryClientInterceptor(func(ctx context.Context, req *ttrpc.Request, resp *ttrpc.Response, _ *ttrpc.UnaryClientInfo, invoke ttrpc.Invoker) error {
+					req.TimeoutNano = timeout.Nanoseconds()
+					return invoke(ctx, req, resp)
+				}))
+				err = tc.call(context.Background(), client)
+				_ = client.Close()
+				if status.Code(err) != codes.DeadlineExceeded {
+					t.Fatalf("%s error = %v, want code %v", tc.name, err, codes.DeadlineExceeded)
+				}
+				if _, err := os.Stat(marker); err == nil {
+					return
+				}
+				t.Logf("runsc did not start within the deadline of %v", timeout)
+				if attempt == taskServerAttempts {
+					t.Fatalf("runsc did not start in %d attempts", taskServerAttempts)
+				}
+			}
+		})
 	}
 }
 

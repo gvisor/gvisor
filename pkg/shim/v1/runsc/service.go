@@ -1020,7 +1020,7 @@ func (g *GvisorTaskServer) Wait(ctx context.Context, req *pb.WaitRequest) (*pb.W
 
 	exitStatus, err := runsc.WaitWithOptions(ctx, c.ID, opts)
 	if err != nil {
-		return nil, err
+		return nil, proc.DoneError(ctx, err, "OCI runtime wait failed")
 	}
 
 	return &pb.WaitResponse{ExitStatus: int32(exitStatus)}, nil
