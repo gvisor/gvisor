@@ -34,16 +34,8 @@ import (
 func getGvisorTaskClient(t *testing.T, socketPath string) *ttrpc.Client {
 	t.Helper()
 
-	deadline := time.Now().Add(5 * time.Second)
-	var conn net.Conn
-	var err error
-	for time.Now().Before(deadline) {
-		conn, err = net.DialTimeout("unix", socketPath, 1*time.Second)
-		if err == nil {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	// The shim listens on this socket before it accepts a Create request.
+	conn, err := net.Dial("unix", socketPath)
 	if err != nil {
 		t.Fatalf("failed to dial custom socket %s: %v", socketPath, err)
 	}
@@ -66,17 +58,10 @@ func TestGvisorTaskService(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rootTmp, err := os.MkdirTemp("/tmp", "runsc-root-")
-			if err != nil {
-				t.Fatalf("failed to create temp root: %v", err)
-			}
-			t.Cleanup(func() {
-				os.RemoveAll(rootTmp)
-			})
-
+			sharedRoot, _ := makeSharedRoot(t)
 			shimArgs := map[string]any{
 				"enable_hibernate_server": true,
-				"root":                    rootTmp,
+				"root":                    sharedRoot,
 			}
 			for k, v := range tc.shimArgs {
 				shimArgs[k] = v
@@ -98,9 +83,9 @@ func TestGvisorTaskService(t *testing.T) {
 				Type:        "tmpfs",
 				Source:      "tmpfs",
 			})
-			sandbox, _ := setupSandboxWithSpec(t, containerd, spec)
+			sandbox, taskClient := setupSandboxWithSpec(t, containerd, spec)
 
-			socketPath := filepath.Join(rootTmp, sandbox.ID()+"_sandbox.sock")
+			socketPath := filepath.Join(sharedRoot, sandbox.ID()+"_sandbox.sock")
 			client := getGvisorTaskClient(t, socketPath)
 			id := sandbox.ID()
 
@@ -240,8 +225,13 @@ func TestGvisorTaskService(t *testing.T) {
 				{"WaitFSRestore", pb.WaitRequest_FSRESTORE, false, "filesystem restore is not enabled"},
 			} {
 				t.Run(wt.name+"Timeout", func(t *testing.T) {
-					ctx, cancel := context.WithTimeout(t.Context(), 1*time.Second)
-					defer cancel()
+					ctx := t.Context()
+					if wt.expectTimeout {
+						// Wait blocks until the call is canceled.
+						var cancel context.CancelFunc
+						ctx, cancel = context.WithTimeout(ctx, time.Second)
+						defer cancel()
+					}
 					req := &pb.WaitRequest{
 						Id:       id,
 						WaitType: wt.val,
@@ -265,6 +255,10 @@ func TestGvisorTaskService(t *testing.T) {
 						}
 					}
 				})
+			}
+
+			if err := killAndWaitForContainer(t.Context(), taskClient, sandbox.ID(), containerd); err != nil {
+				t.Fatalf("failed to kill sandbox: %v", err)
 			}
 		})
 	}
