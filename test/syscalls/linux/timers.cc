@@ -14,17 +14,21 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
-#include <syscall.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <memory>
+#include <set>
+#include <tuple>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -44,6 +48,14 @@
 
 ABSL_FLAG(bool, timers_test_sleep, false,
           "If true, sleep forever instead of running tests.");
+ABSL_FLAG(bool, timers_test_expect_one_queued_signal, false,
+          "If true, exit with status 0 if exactly one SIGRTMIN with si_code "
+          "SI_QUEUE and value 42 is pending, and 1 otherwise, instead of "
+          "running tests.");
+ABSL_FLAG(bool, timers_test_expect_no_signal, false,
+          "If true, exit with status 0 if no SIGUSR1 is pending and a "
+          "SIGUSR1 sent to self is then received, and 1 otherwise, instead of "
+          "running tests.");
 
 using ::testing::_;
 using ::testing::AnyOf;
@@ -308,6 +320,56 @@ TEST(TimerTest, RlimitCpuInheritedAcrossFork) {
 // See timerfd.cc:TimerSlack() for rationale.
 constexpr absl::Duration kTimerSlack = absl::Milliseconds(500);
 
+absl::Duration MonotonicNow() {
+  struct timespec ts;
+  TEST_PCHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+  return absl::DurationFromTimespec(ts);
+}
+
+// Waits until timer has expired at least n times. timer is a CLOCK_MONOTONIC
+// timer that was armed before armed_by, with an initial expiration and an
+// interval of period. timer_gettime brings the timer's expirations up to date.
+// Because the timer was armed no later than armed_by, and now is read before
+// timer_gettime, the count of expirations computed below is never more than
+// the actual count.
+void WaitForExpirations(const IntervalTimer& timer, absl::Duration armed_by,
+                        absl::Duration period, int64_t n) {
+  for (;;) {
+    const absl::Duration now = MonotonicNow();
+    const struct itimerspec its = ASSERT_NO_ERRNO_AND_VALUE(timer.Get());
+    // The next expiration is the next one after the expirations so far.
+    const absl::Duration next = now + absl::DurationFromTimespec(its.it_value);
+    absl::Duration rem;
+    if (absl::IDivDuration(next - armed_by - period, period, &rem) >= n) {
+      return;
+    }
+    absl::SleepFor(period);
+  }
+}
+
+// WaitForPendingSignal waits until signo is pending.
+void WaitForPendingSignal(int signo) {
+  for (;;) {
+    sigset_t pending;
+    ASSERT_THAT(sigpending(&pending), SyscallSucceeds());
+    if (sigismember(&pending, signo)) {
+      return;
+    }
+    sched_yield();
+  }
+}
+
+// DequeueDropsChangedTimerSignal returns true if a timer's queued signal is
+// dropped when it is dequeued after the timer was changed or deleted. Linux
+// 6.13 and later drop the signal. Earlier versions deliver it.
+PosixErrorOr<bool> DequeueDropsChangedTimerSignal() {
+  if (IsRunningOnGvisor()) {
+    return true;
+  }
+  ASSIGN_OR_RETURN_ERRNO(const KernelVersion version, GetKernelVersion());
+  return version.major > 6 || (version.major == 6 && version.minor >= 13);
+}
+
 TEST(IntervalTimerTest, IsInitiallyStopped) {
   struct sigevent sev = {};
   sev.sigev_notify = SIGEV_NONE;
@@ -407,8 +469,9 @@ TEST(IntervalTimerTest, PeriodicGroupDirectedSignal) {
   its.it_value = its.it_interval = absl::ToTimespec(kPeriod);
   ASSERT_NO_ERRNO(timer.Set(0, its));
 
-  absl::SleepFor(kPeriod * kCycles + kTimerSlack);
-  EXPECT_GE(counted_signals.load(), kCycles);
+  while (counted_signals.load() < kCycles) {
+    absl::SleepFor(kPeriod);
+  }
 }
 
 TEST(IntervalTimerTest, PeriodicThreadDirectedSignal) {
@@ -434,9 +497,11 @@ TEST(IntervalTimerTest, PeriodicThreadDirectedSignal) {
   struct itimerspec its = {};
   its.it_value = its.it_interval = absl::ToTimespec(kPeriod);
   ASSERT_NO_ERRNO(timer.Set(0, its));
-  absl::SleepFor(kPeriod * kCycles + kTimerSlack);
+  const absl::Duration armed_by = MonotonicNow();
+  ASSERT_NO_FATAL_FAILURE(
+      WaitForExpirations(timer, armed_by, kPeriod, kCycles));
 
-  // At least kCycles expirations should have occurred, resulting in kCycles-1
+  // At least kCycles expirations have occurred, resulting in kCycles-1
   // overruns (the first expiration sent the signal successfully).
   siginfo_t si;
   struct timespec zero_ts = absl::ToTimespec(absl::ZeroDuration());
@@ -450,7 +515,7 @@ TEST(IntervalTimerTest, PeriodicThreadDirectedSignal) {
 
   // Kill the timer, then drain any additional signal it may have enqueued. We
   // can't do this before the preceding sigtimedwait because stopping or
-  // deleting the timer resets si_overrun to 0.
+  // deleting the timer drops the signal or resets its si_overrun to 0.
   timer.reset();
   sigtimedwait(&mask, &si, &zero_ts);
 }
@@ -526,17 +591,14 @@ TEST(IntervalTimerTest, RealTimeSignalsAreNotDuplicated) {
   const auto timer =
       ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
 
-  // Disable save because a save/restore cycle adds considerable time overhead
-  // between each syscall such that `timer` fires in between sigtimedwait() call
-  // and timer.Set() call, which causes the last sigtimedwait() check to fail.
-  DisableSave ds;
-
   constexpr absl::Duration kPeriod = absl::Seconds(1);
   constexpr int kCycles = 3;
   struct itimerspec its = {};
   its.it_value = its.it_interval = absl::ToTimespec(kPeriod);
   ASSERT_NO_ERRNO(timer.Set(0, its));
-  absl::SleepFor(kPeriod * kCycles + kTimerSlack);
+  const absl::Duration armed_by = MonotonicNow();
+  ASSERT_NO_FATAL_FAILURE(
+      WaitForExpirations(timer, armed_by, kPeriod, kCycles));
 
   struct timespec zero_ts = absl::ToTimespec(absl::ZeroDuration());
   siginfo_t si;
@@ -545,17 +607,629 @@ TEST(IntervalTimerTest, RealTimeSignalsAreNotDuplicated) {
   EXPECT_EQ(si.si_signo, kSigno);
   EXPECT_EQ(si.si_code, SI_TIMER);
   EXPECT_EQ(si.si_timerid, timer.get());
-  EXPECT_EQ(si.si_overrun, kCycles - 1);
+  // More expirations can occur before sigtimedwait, so the count has only a
+  // lower bound. A timer that queued a signal for each expiration would report
+  // si_overrun 0 here.
+  EXPECT_GE(si.si_overrun, kCycles - 1);
   EXPECT_EQ(si.si_int, kSigvalue);
 
-  // Stop the timer so that no further signals are enqueued after sigtimedwait.
+  // Stop the timer after it queues its signal again.
+  ASSERT_NO_FATAL_FAILURE(WaitForPendingSignal(kSigno));
   its.it_value = its.it_interval = zero_ts;
   ASSERT_NO_ERRNO(timer.Set(0, its));
 
-  // The timer should have sent only a single signal, even though the kernel
-  // supports enqueueing of multiple RT signals.
+  if (!ASSERT_NO_ERRNO_AND_VALUE(DequeueDropsChangedTimerSignal())) {
+    // The dequeue delivers the signal that the timer queued before it stopped.
+    ASSERT_THAT(sigtimedwait(&mask, &si, &zero_ts),
+                SyscallSucceedsWithValue(kSigno));
+    EXPECT_EQ(si.si_code, SI_TIMER);
+    EXPECT_EQ(si.si_timerid, timer.get());
+  }
+
+  // The timer queued only a single signal, even though the kernel supports
+  // queueing of multiple RT signals.
   EXPECT_THAT(sigtimedwait(&mask, &si, &zero_ts),
               SyscallFailsWithErrno(EAGAIN));
+}
+
+// How a test changes a timer after the timer's signal is queued.
+enum class TimerChange { kDisarm, kRearm, kDelete };
+
+// ApplyChange applies change to timer.
+PosixError ApplyChange(IntervalTimer& timer, TimerChange change) {
+  struct itimerspec its = {};
+  switch (change) {
+    case TimerChange::kDisarm:
+      return timer.Set(0, its).error();
+    case TimerChange::kRearm:
+      its.it_value.tv_sec = 1000;
+      return timer.Set(0, its).error();
+    case TimerChange::kDelete:
+      timer.reset();
+      return NoError();
+  }
+}
+
+// TimerChangeTest skips where the dequeue delivers a changed timer's signal.
+class TimerChangeTest
+    : public ::testing::TestWithParam<std::tuple<TimerChange, int>> {
+ protected:
+  void SetUp() override {
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(DequeueDropsChangedTimerSignal()));
+  }
+
+  TimerChange change() const { return std::get<0>(GetParam()); }
+  int notify() const { return std::get<1>(GetParam()); }
+};
+
+// PendingTimerSignalTest sets up a timer whose signal is queued.
+class PendingTimerSignalTest : public TimerChangeTest {
+ protected:
+  static constexpr int kSigno = SIGUSR1;
+
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(TimerChangeTest::SetUp());
+    if (IsSkipped()) {
+      return;
+    }
+    sigemptyset(&mask_);
+    sigaddset(&mask_, kSigno);
+    scoped_sigmask_ = std::make_unique<Cleanup>(
+        ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask_)));
+
+    struct sigevent sev = {};
+    sev.sigev_notify = notify();
+    sev.sigev_signo = kSigno;
+    sev.sigev_notify_thread_id = gettid();
+    timer_ = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+    struct itimerspec its = {};
+    its.it_value.tv_nsec = 1;
+    ASSERT_NO_ERRNO(timer_.Set(0, its));
+    ASSERT_NO_FATAL_FAILURE(WaitForPendingSignal(kSigno));
+  }
+
+  bool SignalPending() {
+    sigset_t pending;
+    TEST_PCHECK(sigpending(&pending) == 0);
+    return sigismember(&pending, kSigno);
+  }
+
+  sigset_t mask_;
+  std::unique_ptr<Cleanup> scoped_sigmask_;
+  IntervalTimer timer_;
+};
+
+// The signal stays pending until a dequeue drops it.
+TEST_P(PendingTimerSignalTest, DequeueDropsSignal) {
+  ASSERT_NO_ERRNO(ApplyChange(timer_, change()));
+  EXPECT_TRUE(SignalPending());
+
+  struct timespec zero_ts = {};
+  siginfo_t si;
+  EXPECT_THAT(sigtimedwait(&mask_, &si, &zero_ts),
+              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_FALSE(SignalPending());
+}
+
+// A standard signal sent while the timer's signal is pending is merged into it,
+// and the dequeue drops both.
+TEST_P(PendingTimerSignalTest, MergedSignalIsDropped) {
+  ASSERT_NO_ERRNO(ApplyChange(timer_, change()));
+  if (notify() == SIGEV_THREAD_ID) {
+    ASSERT_THAT(tgkill(getpid(), gettid(), kSigno), SyscallSucceeds());
+  } else {
+    ASSERT_THAT(kill(getpid(), kSigno), SyscallSucceeds());
+  }
+
+  struct timespec zero_ts = {};
+  siginfo_t si;
+  EXPECT_THAT(sigtimedwait(&mask_, &si, &zero_ts),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// The dequeue drops only the timer's signal, not other queued signals with the
+// same number.
+TEST_P(TimerChangeTest, DequeueKeepsOtherSignals) {
+  // Use a realtime signal, so that the queue holds both signals.
+  const int signo = SIGRTMIN;
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, signo);
+  const auto scoped_sigmask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+
+  struct sigevent sev = {};
+  sev.sigev_notify = notify();
+  sev.sigev_signo = signo;
+  sev.sigev_notify_thread_id = gettid();
+  auto timer = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+  struct itimerspec its = {};
+  its.it_value.tv_nsec = 1;
+  ASSERT_NO_ERRNO(timer.Set(0, its));
+  ASSERT_NO_FATAL_FAILURE(WaitForPendingSignal(signo));
+
+  // Queue a second signal behind the timer's signal, in the same queue.
+  constexpr int kSigvalue = 42;
+  siginfo_t uinfo = {};
+  uinfo.si_signo = signo;
+  uinfo.si_code = SI_QUEUE;
+  uinfo.si_pid = getpid();
+  uinfo.si_uid = getuid();
+  uinfo.si_value.sival_int = kSigvalue;
+  if (notify() == SIGEV_THREAD_ID) {
+    ASSERT_THAT(
+        syscall(SYS_rt_tgsigqueueinfo, getpid(), gettid(), signo, &uinfo),
+        SyscallSucceeds());
+  } else {
+    ASSERT_THAT(syscall(SYS_rt_sigqueueinfo, getpid(), signo, &uinfo),
+                SyscallSucceeds());
+  }
+
+  ASSERT_NO_ERRNO(ApplyChange(timer, change()));
+
+  struct timespec zero_ts = {};
+  siginfo_t si;
+  ASSERT_THAT(sigtimedwait(&mask, &si, &zero_ts),
+              SyscallSucceedsWithValue(signo));
+  EXPECT_EQ(si.si_code, SI_QUEUE);
+  EXPECT_EQ(si.si_value.sival_int, kSigvalue);
+  EXPECT_THAT(sigtimedwait(&mask, &si, &zero_ts),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// A dropped signal does not take the place of another timer's signal.
+TEST_P(TimerChangeTest, DequeueKeepsOtherTimerSignal) {
+  // Use a standard signal, so that a queue that holds a signal from each
+  // timer is not merely the realtime queue at work.
+  const int signo = SIGUSR1;
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, signo);
+  const auto scoped_sigmask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+
+  struct sigevent sev = {};
+  sev.sigev_notify = notify();
+  sev.sigev_signo = signo;
+  sev.sigev_notify_thread_id = gettid();
+  auto changed = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+  auto other = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+  const int other_id = other.get();
+  struct itimerspec its = {};
+  its.it_value.tv_nsec = 1;
+  ASSERT_NO_ERRNO(changed.Set(0, its));
+  ASSERT_NO_FATAL_FAILURE(WaitForPendingSignal(signo));
+  ASSERT_NO_ERRNO(ApplyChange(changed, change()));
+
+  // The other timer's signal arrives while the dropped signal is queued.
+  ASSERT_NO_ERRNO(other.Set(0, its));
+  siginfo_t si;
+  ASSERT_THAT(RetryEINTR(sigtimedwait)(&mask, &si, nullptr),
+              SyscallSucceedsWithValue(signo));
+  EXPECT_EQ(si.si_code, SI_TIMER);
+  EXPECT_EQ(si.si_timerid, other_id);
+
+  struct timespec zero_ts = {};
+  EXPECT_THAT(sigtimedwait(&mask, &si, &zero_ts),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// WaitForOneShotExpiration waits until timer, a one-shot timer, has expired.
+// The expiration queues the timer's signal.
+void WaitForOneShotExpiration(const IntervalTimer& timer) {
+  for (;;) {
+    const struct itimerspec its = ASSERT_NO_ERRNO_AND_VALUE(timer.Get());
+    if (its.it_value.tv_sec == 0 && its.it_value.tv_nsec == 0) {
+      return;
+    }
+    sched_yield();
+  }
+}
+
+// A dropped signal queued after another timer's signal keeps the signal
+// pending after the other timer's signal is dequeued.
+TEST_P(TimerChangeTest, LaterDroppedSignalStaysPending) {
+  const int signo = SIGUSR1;
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, signo);
+  const auto scoped_sigmask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+
+  struct sigevent sev = {};
+  sev.sigev_notify = notify();
+  sev.sigev_signo = signo;
+  sev.sigev_notify_thread_id = gettid();
+  auto first = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+  auto changed = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+  const int first_id = first.get();
+  struct itimerspec its = {};
+  its.it_value.tv_nsec = 1;
+  ASSERT_NO_ERRNO(first.Set(0, its));
+  ASSERT_NO_FATAL_FAILURE(WaitForOneShotExpiration(first));
+  ASSERT_NO_ERRNO(changed.Set(0, its));
+  ASSERT_NO_FATAL_FAILURE(WaitForOneShotExpiration(changed));
+  ASSERT_NO_ERRNO(ApplyChange(changed, change()));
+
+  struct timespec zero_ts = {};
+  siginfo_t si;
+  ASSERT_THAT(sigtimedwait(&mask, &si, &zero_ts),
+              SyscallSucceedsWithValue(signo));
+  EXPECT_EQ(si.si_code, SI_TIMER);
+  EXPECT_EQ(si.si_timerid, first_id);
+
+  sigset_t pending;
+  ASSERT_THAT(sigpending(&pending), SyscallSucceeds());
+  EXPECT_TRUE(sigismember(&pending, signo));
+
+  // A standard signal sent now is merged into the dropped signal.
+  if (notify() == SIGEV_THREAD_ID) {
+    ASSERT_THAT(tgkill(getpid(), gettid(), signo), SyscallSucceeds());
+  } else {
+    ASSERT_THAT(kill(getpid(), signo), SyscallSucceeds());
+  }
+  EXPECT_THAT(sigtimedwait(&mask, &si, &zero_ts),
+              SyscallFailsWithErrno(EAGAIN));
+  ASSERT_THAT(sigpending(&pending), SyscallSucceeds());
+  EXPECT_FALSE(sigismember(&pending, signo));
+}
+
+// Each timer queues its own signal, even for a standard signal.
+class TimerStandardSignalTest : public ::testing::TestWithParam<int> {};
+
+TEST_P(TimerStandardSignalTest, TimersQueueSameSignal) {
+  const int signo = SIGUSR1;
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, signo);
+  const auto scoped_sigmask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+
+  struct sigevent sev = {};
+  sev.sigev_notify = GetParam();
+  sev.sigev_signo = signo;
+  sev.sigev_notify_thread_id = gettid();
+  auto first = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+  auto second = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+  struct itimerspec its = {};
+  its.it_value.tv_nsec = 1;
+  ASSERT_NO_ERRNO(first.Set(0, its));
+  ASSERT_NO_ERRNO(second.Set(0, its));
+
+  std::set<int> ids;
+  for (int i = 0; i < 2; i++) {
+    siginfo_t si;
+    ASSERT_THAT(RetryEINTR(sigtimedwait)(&mask, &si, nullptr),
+                SyscallSucceedsWithValue(signo));
+    EXPECT_EQ(si.si_code, SI_TIMER);
+    ids.insert(si.si_timerid);
+  }
+  EXPECT_EQ(ids, (std::set<int>{first.get(), second.get()}));
+
+  struct timespec zero_ts = {};
+  siginfo_t si;
+  EXPECT_THAT(sigtimedwait(&mask, &si, &zero_ts),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+INSTANTIATE_TEST_SUITE_P(All, TimerStandardSignalTest,
+                         ::testing::Values(SIGEV_THREAD_ID, SIGEV_SIGNAL));
+
+INSTANTIATE_TEST_SUITE_P(
+    All, TimerChangeTest,
+    ::testing::Combine(::testing::Values(TimerChange::kDisarm,
+                                         TimerChange::kRearm,
+                                         TimerChange::kDelete),
+                       ::testing::Values(SIGEV_THREAD_ID, SIGEV_SIGNAL)));
+
+INSTANTIATE_TEST_SUITE_P(
+    All, PendingTimerSignalTest,
+    ::testing::Combine(::testing::Values(TimerChange::kDisarm,
+                                         TimerChange::kRearm,
+                                         TimerChange::kDelete),
+                       ::testing::Values(SIGEV_THREAD_ID, SIGEV_SIGNAL)));
+
+class RearmedTimerSignalTest : public PendingTimerSignalTest {};
+
+// An expiration after a change makes the pending signal describe the new
+// setting, so the dequeue delivers it once.
+TEST_P(RearmedTimerSignalTest, ExpirationRestoresSignal) {
+  ASSERT_NO_ERRNO(ApplyChange(timer_, change()));
+  struct itimerspec its = {};
+  its.it_value.tv_nsec = 1;
+  ASSERT_NO_ERRNO(timer_.Set(0, its));
+  // Wait until the timer expires.
+  for (;;) {
+    const struct itimerspec cur = ASSERT_NO_ERRNO_AND_VALUE(timer_.Get());
+    if (cur.it_value.tv_sec == 0 && cur.it_value.tv_nsec == 0) {
+      break;
+    }
+    sched_yield();
+  }
+
+  struct timespec zero_ts = {};
+  siginfo_t si;
+  ASSERT_THAT(sigtimedwait(&mask_, &si, &zero_ts),
+              SyscallSucceedsWithValue(kSigno));
+  EXPECT_EQ(si.si_code, SI_TIMER);
+  EXPECT_EQ(si.si_timerid, timer_.get());
+  EXPECT_EQ(si.si_overrun, 0);
+  EXPECT_THAT(sigtimedwait(&mask_, &si, &zero_ts),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    All, RearmedTimerSignalTest,
+    ::testing::Combine(::testing::Values(TimerChange::kDisarm,
+                                         TimerChange::kRearm),
+                       ::testing::Values(SIGEV_THREAD_ID, SIGEV_SIGNAL)));
+
+class ExecTimerSignalTest : public ::testing::TestWithParam<int> {};
+
+// execve deletes the process's timers, and the new image receives no signal
+// that they queued.
+TEST_P(ExecTimerSignalTest, ExecDropsSignal) {
+  const int notify = GetParam();
+  pid_t child;
+  int execve_errno;
+  auto kill_child = ASSERT_NO_ERRNO_AND_VALUE(ForkAndExec(
+      "/proc/self/exe",
+      ExecveArray({"timers", "--timers_test_expect_no_signal"}), ExecveArray(),
+      [notify] {
+        // The signal mask is kept across execve.
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGUSR1);
+        TEST_PCHECK(sigprocmask(SIG_BLOCK, &mask, nullptr) == 0);
+        struct sigevent sev = {};
+        sev.sigev_notify = notify;
+        sev.sigev_signo = SIGUSR1;
+        sev.sigev_notify_thread_id = syscall(SYS_gettid);
+        int id;
+        TEST_PCHECK(syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id) == 0);
+        struct itimerspec its = {};
+        its.it_value.tv_nsec = 1;
+        TEST_PCHECK(syscall(SYS_timer_settime, id, 0, &its, nullptr) == 0);
+        for (;;) {
+          sigset_t pending;
+          TEST_PCHECK(sigpending(&pending) == 0);
+          if (sigismember(&pending, SIGUSR1)) {
+            break;
+          }
+          sched_yield();
+        }
+      },
+      &child, &execve_errno));
+  ASSERT_EQ(execve_errno, 0);
+
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  kill_child.Release();
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+}
+
+INSTANTIATE_TEST_SUITE_P(All, ExecTimerSignalTest,
+                         ::testing::Values(SIGEV_THREAD_ID, SIGEV_SIGNAL));
+
+// The dequeue that drops the timer's signal returns the next pending
+// signal with a different number.
+TEST_P(TimerChangeTest, DequeueReturnsHigherSignal) {
+  const int signo = SIGRTMIN;
+  const int other = SIGRTMIN + 1;
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, signo);
+  sigaddset(&mask, other);
+  const auto scoped_sigmask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
+
+  struct sigevent sev = {};
+  sev.sigev_notify = notify();
+  sev.sigev_signo = signo;
+  sev.sigev_notify_thread_id = gettid();
+  auto timer = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+  struct itimerspec its = {};
+  its.it_value.tv_nsec = 1;
+  ASSERT_NO_ERRNO(timer.Set(0, its));
+  ASSERT_NO_FATAL_FAILURE(WaitForPendingSignal(signo));
+  ASSERT_THAT(tgkill(getpid(), gettid(), other), SyscallSucceeds());
+  ASSERT_NO_ERRNO(ApplyChange(timer, change()));
+
+  struct timespec zero_ts = {};
+  siginfo_t si;
+  ASSERT_THAT(sigtimedwait(&mask, &si, &zero_ts),
+              SyscallSucceedsWithValue(other));
+  EXPECT_NE(si.si_code, SI_TIMER);
+  EXPECT_THAT(sigtimedwait(&mask, &si, &zero_ts),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// A signal with the same number in the other queue (thread vs.
+// process) is delivered.
+TEST_P(PendingTimerSignalTest, OtherQueueSignalIsDelivered) {
+  ASSERT_NO_ERRNO(ApplyChange(timer_, change()));
+  if (notify() == SIGEV_THREAD_ID) {
+    ASSERT_THAT(kill(getpid(), kSigno), SyscallSucceeds());
+  } else {
+    ASSERT_THAT(tgkill(getpid(), gettid(), kSigno), SyscallSucceeds());
+  }
+  struct timespec zero_ts = {};
+  siginfo_t si;
+  ASSERT_THAT(sigtimedwait(&mask_, &si, &zero_ts),
+              SyscallSucceedsWithValue(kSigno));
+  EXPECT_NE(si.si_code, SI_TIMER);
+  EXPECT_THAT(sigtimedwait(&mask_, &si, &zero_ts),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// After the dequeue drops the signal, the timer can queue a new one.
+TEST_P(PendingTimerSignalTest, TimerSignalsAgainAfterDrop) {
+  if (change() == TimerChange::kDelete) {
+    GTEST_SKIP() << "a deleted timer cannot expire";
+  }
+  ASSERT_NO_ERRNO(ApplyChange(timer_, change()));
+  struct timespec zero_ts = {};
+  siginfo_t si;
+  ASSERT_THAT(sigtimedwait(&mask_, &si, &zero_ts),
+              SyscallFailsWithErrno(EAGAIN));
+
+  struct itimerspec its = {};
+  its.it_value.tv_nsec = 1;
+  ASSERT_NO_ERRNO(timer_.Set(0, its));
+  ASSERT_NO_FATAL_FAILURE(WaitForPendingSignal(kSigno));
+  ASSERT_THAT(sigtimedwait(&mask_, &si, &zero_ts),
+              SyscallSucceedsWithValue(kSigno));
+  EXPECT_EQ(si.si_code, SI_TIMER);
+  EXPECT_EQ(si.si_timerid, timer_.get());
+  EXPECT_EQ(si.si_overrun, 0);
+}
+
+std::atomic<int> handler_calls;
+
+// Unblocking the signal does not run its handler.
+TEST_P(PendingTimerSignalTest, UnblockDoesNotRunHandler) {
+  handler_calls = 0;
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) { handler_calls++; };
+  const auto scoped_sa = ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(kSigno, sa));
+  ASSERT_NO_ERRNO(ApplyChange(timer_, change()));
+  ASSERT_THAT(sigprocmask(SIG_UNBLOCK, &mask_, nullptr), SyscallSucceeds());
+  EXPECT_EQ(handler_calls, 0);
+  EXPECT_FALSE(SignalPending());
+}
+
+// Unblocking the signal with its default (terminating) action does
+// not terminate the process.
+TEST_P(TimerChangeTest, UnblockDoesNotTerminate) {
+  const int notify_value = notify();
+  const TimerChange change_value = change();
+  const int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([=] {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    TEST_PCHECK(sigprocmask(SIG_BLOCK, &mask, nullptr) == 0);
+    struct sigevent sev = {};
+    sev.sigev_notify = notify_value;
+    sev.sigev_signo = SIGUSR1;
+    sev.sigev_notify_thread_id = syscall(SYS_gettid);
+    int id;
+    TEST_PCHECK(syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id) == 0);
+    struct itimerspec its = {};
+    its.it_value.tv_nsec = 1;
+    TEST_PCHECK(syscall(SYS_timer_settime, id, 0, &its, nullptr) == 0);
+    for (;;) {
+      sigset_t pending;
+      TEST_PCHECK(sigpending(&pending) == 0);
+      if (sigismember(&pending, SIGUSR1)) {
+        break;
+      }
+      sched_yield();
+    }
+    struct itimerspec change_its = {};
+    switch (change_value) {
+      case TimerChange::kDisarm:
+        TEST_PCHECK(syscall(SYS_timer_settime, id, 0, &change_its, nullptr) ==
+                    0);
+        break;
+      case TimerChange::kRearm:
+        change_its.it_value.tv_sec = 1000;
+        TEST_PCHECK(syscall(SYS_timer_settime, id, 0, &change_its, nullptr) ==
+                    0);
+        break;
+      case TimerChange::kDelete:
+        TEST_PCHECK(syscall(SYS_timer_delete, id) == 0);
+        break;
+    }
+    TEST_PCHECK(sigprocmask(SIG_UNBLOCK, &mask, nullptr) == 0);
+    _exit(0);
+  }));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+}
+
+// An expiration of a re-armed periodic timer whose earlier signal is
+// still pending counts the new setting's overruns, and only those.
+TEST_P(RearmedTimerSignalTest, ExpirationCountsNewOverruns) {
+  ASSERT_NO_ERRNO(ApplyChange(timer_, change()));
+  struct timespec now;
+  ASSERT_THAT(clock_gettime(CLOCK_MONOTONIC, &now), SyscallSucceeds());
+  struct itimerspec its = {};
+  // Start the new setting 10 intervals in the past, so that it has expired
+  // 11 times when it is set.
+  constexpr int64_t kIntervalNs = 1000 * 1000;
+  const int64_t now_ns = now.tv_sec * 1000000000LL + now.tv_nsec;
+  // A zero it_value would disarm the timer.
+  ASSERT_GT(now_ns, 10 * kIntervalNs);
+  const int64_t value_ns = now_ns - 10 * kIntervalNs;
+  its.it_interval.tv_nsec = kIntervalNs;
+  its.it_value.tv_sec = value_ns / 1000000000LL;
+  its.it_value.tv_nsec = value_ns % 1000000000LL;
+  ASSERT_NO_ERRNO(timer_.Set(TIMER_ABSTIME, its));
+
+  // Either the pending signal now describes the new setting, or the dequeue
+  // drops it and waits for the next one; both report the same overruns.
+  siginfo_t si;
+  ASSERT_THAT(RetryEINTR(sigtimedwait)(&mask_, &si, nullptr),
+              SyscallSucceedsWithValue(kSigno));
+  EXPECT_EQ(si.si_code, SI_TIMER);
+  EXPECT_GE(si.si_overrun, 10);
+  EXPECT_THAT(syscall(SYS_timer_getoverrun, timer_.get()),
+              SyscallSucceedsWithValue(si.si_overrun));
+}
+
+// execve keeps other queued signals with the timer's signal number.
+TEST_P(ExecTimerSignalTest, ExecKeepsOtherSignals) {
+  const int notify = GetParam();
+  const int signo = SIGRTMIN;
+  pid_t child;
+  int execve_errno;
+  auto kill_child = ASSERT_NO_ERRNO_AND_VALUE(ForkAndExec(
+      "/proc/self/exe",
+      ExecveArray({"timers", "--timers_test_expect_one_queued_signal"}),
+      ExecveArray(),
+      [notify, signo] {
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, signo);
+        TEST_PCHECK(sigprocmask(SIG_BLOCK, &mask, nullptr) == 0);
+        struct sigevent sev = {};
+        sev.sigev_notify = notify;
+        sev.sigev_signo = signo;
+        sev.sigev_notify_thread_id = syscall(SYS_gettid);
+        int id;
+        TEST_PCHECK(syscall(SYS_timer_create, CLOCK_MONOTONIC, &sev, &id) == 0);
+        struct itimerspec its = {};
+        its.it_value.tv_nsec = 1;
+        TEST_PCHECK(syscall(SYS_timer_settime, id, 0, &its, nullptr) == 0);
+        for (;;) {
+          sigset_t pending;
+          TEST_PCHECK(sigpending(&pending) == 0);
+          if (sigismember(&pending, signo)) {
+            break;
+          }
+          sched_yield();
+        }
+        siginfo_t uinfo = {};
+        uinfo.si_signo = signo;
+        uinfo.si_code = SI_QUEUE;
+        uinfo.si_pid = getpid();
+        uinfo.si_uid = getuid();
+        uinfo.si_value.sival_int = 42;
+        if (notify == SIGEV_THREAD_ID) {
+          TEST_PCHECK(syscall(SYS_rt_tgsigqueueinfo, getpid(),
+                              syscall(SYS_gettid), signo, &uinfo) == 0);
+        } else {
+          TEST_PCHECK(syscall(SYS_rt_sigqueueinfo, getpid(), signo, &uinfo) ==
+                      0);
+        }
+      },
+      &child, &execve_errno));
+  ASSERT_EQ(execve_errno, 0);
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  kill_child.Release();
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
 }
 
 TEST(IntervalTimerTest, AlreadyPendingSignal) {
@@ -569,7 +1243,7 @@ TEST(IntervalTimerTest, AlreadyPendingSignal) {
   const auto scoped_sigmask =
       ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
 
-  // Send ourselves a signal, preventing the timer from enqueuing.
+  // Send ourselves a signal. The timer queues its own signal behind it.
   ASSERT_THAT(tgkill(getpid(), gettid(), kSigno), SyscallSucceeds());
 
   struct sigevent sev = {};
@@ -584,9 +1258,9 @@ TEST(IntervalTimerTest, AlreadyPendingSignal) {
   struct itimerspec its = {};
   its.it_value = its.it_interval = absl::ToTimespec(kPeriod);
   ASSERT_NO_ERRNO(timer.Set(0, its));
-
-  // End the sleep one cycle short; we will sleep for one more cycle below.
-  absl::SleepFor(kPeriod * (kCycles - 1));
+  const absl::Duration armed_by = MonotonicNow();
+  ASSERT_NO_FATAL_FAILURE(
+      WaitForExpirations(timer, armed_by, kPeriod, kCycles));
 
   // Dequeue the first signal, which we sent to ourselves with tgkill.
   siginfo_t si;
@@ -599,12 +1273,9 @@ TEST(IntervalTimerTest, AlreadyPendingSignal) {
   // documented, so we don't depend on it.
   EXPECT_THAT(si.si_code, AnyOf(SI_USER, SI_TKILL));
 
-  // Sleep for 1 more cycle to give the timer time to send a signal.
-  absl::SleepFor(kPeriod + kTimerSlack);
-
-  // At least kCycles expirations should have occurred, resulting in kCycles-1
-  // overruns (the last expiration sent the signal successfully).
-  ASSERT_THAT(sigtimedwait(&mask, &si, &zero_ts),
+  // At least kCycles expirations have occurred, resulting in kCycles-1
+  // overruns (the first expiration sent the signal successfully).
+  ASSERT_THAT(RetryEINTR(sigwaitinfo)(&mask, &si),
               SyscallSucceedsWithValue(kSigno));
   EXPECT_EQ(si.si_signo, kSigno);
   EXPECT_EQ(si.si_code, SI_TIMER);
@@ -614,7 +1285,7 @@ TEST(IntervalTimerTest, AlreadyPendingSignal) {
 
   // Kill the timer, then drain any additional signal it may have enqueued. We
   // can't do this before the preceding sigtimedwait because stopping or
-  // deleting the timer resets si_overrun to 0.
+  // deleting the timer drops the signal or resets its si_overrun to 0.
   timer.reset();
   sigtimedwait(&mask, &si, &zero_ts);
 }
@@ -637,6 +1308,39 @@ TEST(IntervalTimerTest, NegativeInterval) {
 
 int main(int argc, char** argv) {
   gvisor::testing::TestInit(&argc, &argv);
+
+  if (absl::GetFlag(FLAGS_timers_test_expect_one_queued_signal)) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGRTMIN);
+    struct timespec zero_ts = {};
+    siginfo_t si;
+    if (sigtimedwait(&mask, &si, &zero_ts) != SIGRTMIN ||
+        si.si_code != SI_QUEUE || si.si_value.sival_int != 42) {
+      return 1;
+    }
+    return sigtimedwait(&mask, &si, &zero_ts) < 0 && errno == EAGAIN ? 0 : 1;
+  }
+  if (absl::GetFlag(FLAGS_timers_test_expect_no_signal)) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);
+    sigset_t pending;
+    if (sigpending(&pending) != 0 || sigismember(&pending, SIGUSR1)) {
+      return 1;
+    }
+    // A stale timer signal must not take the queue slot of a new SIGUSR1.
+    if (kill(getpid(), SIGUSR1) != 0) {
+      return 1;
+    }
+    struct timespec zero_ts = {};
+    siginfo_t si;
+    if (sigtimedwait(&mask, &si, &zero_ts) != SIGUSR1 ||
+        si.si_code != SI_USER) {
+      return 1;
+    }
+    return sigtimedwait(&mask, &si, &zero_ts) < 0 && errno == EAGAIN ? 0 : 1;
+  }
 
   if (absl::GetFlag(FLAGS_timers_test_sleep)) {
     while (true) {

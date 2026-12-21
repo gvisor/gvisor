@@ -313,6 +313,9 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	//		fs/exec.c:setup_new_exec => kernel/signal.c:flush_signal_handlers.)
 	oldSignalHandlers := t.tg.signalHandlers
 	oldSignalHandlers.mu.Lock() // to ensure ThreadGroup.signalLock()'s correctness
+	// The new image receives no signal that the destroyed timers queued.
+	t.pendingSignals.discardTimerSignals()
+	t.tg.pendingSignals.discardTimerSignals()
 	t.tg.setSignalHandlersLocked(oldSignalHandlers.copyForExecLocked())
 	t.endStopCond.L = &t.tg.signalHandlers.mu
 	oldSignalHandlers.mu.Unlock()
