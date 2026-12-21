@@ -274,11 +274,19 @@ func (i *importer) fastFacts(pkg *types.Package) *facts.Package {
 	return facts
 }
 
+// findStdArchive finds the compiled archive for a standard library package.
+// Defaults to findStdPkg; platform-specific files may override it when export
+// data and compiled archives live in separate locations. Once rules_go is
+// updated to support Go 1.28 export data (where compiler archives diverge from
+// gcexportdata), this should be replaced with a separate findStdArchive
+// implementation in build.go as well.
+var findStdArchive = findStdPkg
+
 // findArchive finds the archive for the given package.
 func (i *importer) findArchive(path string) (rc io.ReadCloser, err error) {
 	realPath, ok := flags.ArchiveMap[path]
 	if !ok {
-		return i.findBinary(path)
+		return findStdArchive(path)
 	}
 	return os.Open(realPath)
 }
