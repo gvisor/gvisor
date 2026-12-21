@@ -233,10 +233,6 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			// the topmost layer on which the file exists.
 			mask |= linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID | linux.STATX_INO
 		}
-		childPop := &vfs.PathOperation{
-			Root:  childVD,
-			Start: childVD,
-		}
 		// Request STATX_INO on lower layers too because merged directories use
 		// the bottommost directory layer's (dev, ino) to key fs.dirInoCache.
 		// The link count of the topmost lower file decides
@@ -245,10 +241,10 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 		if topLookupLayer == lookupLayerNone && !isUpper && fs.opts.UpperRoot.Ok() {
 			statMask |= linux.STATX_NLINK
 		}
-		stat, err := vfsObj.StatAt(ctx, fs.creds, childPop, &vfs.StatOptions{
+		var stat linux.Statx
+		if err := fs.statLayerDentry(ctx, childVD, vfs.StatOptions{
 			Mask: statMask,
-		})
-		if err != nil {
+		}, &stat); err != nil {
 			lookupErr = err
 			return false
 		}
@@ -295,6 +291,10 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			}
 
 			// Fetch POSIX ACLs.
+			childPop := &vfs.PathOperation{
+				Root:  childVD,
+				Start: childVD,
+			}
 			acl, err := vfsObj.GetPosixACLAt(ctx, fs.creds, childPop, vfs.AccessACL)
 			if err != nil {
 				lookupErr = err
@@ -1911,10 +1911,10 @@ func (d *dentry) setStatLocked(ctx context.Context, rp *vfs.ResolvingPath, opts 
 	setsMode := opts.Stat.Mask&linux.STATX_MODE != 0
 	mayClearSetid := opts.Stat.Mask&(linux.STATX_UID|linux.STATX_GID|linux.STATX_SIZE) != 0
 	if (hadSetid || setsMode) && mayClearSetid {
-		stat, err := vfsObj.StatAt(ctx, d.fs.creds, &upperPop, &vfs.StatOptions{
+		var stat linux.Statx
+		if err := d.fs.statLayerDentry(ctx, d.upperVD, vfs.StatOptions{
 			Mask: linux.STATX_MODE,
-		})
-		if err != nil {
+		}, &stat); err != nil {
 			return err
 		}
 		opts.Stat.Mode = stat.Mode
@@ -1923,6 +1923,24 @@ func (d *dentry) setStatLocked(ctx context.Context, rp *vfs.ResolvingPath, opts 
 
 	d.updateAfterSetStatLocked(&opts)
 	return nil
+}
+
+// statLayerDentry populates stat with statx metadata for an already-resolved
+// overlay layer dentry, using vfs.ResolvedDentryStater when implemented.
+// Passing stat by pointer avoids copying the 256-byte linux.Statx struct.
+//
+// Preconditions: the caller must hold a reference on layerVD.
+func (fs *filesystem) statLayerDentry(ctx context.Context, layerVD vfs.VirtualDentry, opts vfs.StatOptions, stat *linux.Statx) error {
+	var err error
+	if stater, ok := layerVD.Dentry().Impl().(vfs.ResolvedDentryStater); ok {
+		*stat, err = stater.StatDentry(ctx, opts)
+		return err
+	}
+	*stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
+		Root:  layerVD,
+		Start: layerVD,
+	}, &opts)
+	return err
 }
 
 // StatAt implements vfs.FilesystemImpl.StatAt.
@@ -1944,15 +1962,10 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	var stat linux.Statx
 	if layerMask := opts.Mask &^ statInternalMask; layerMask != 0 {
 		layerVD := d.topLayer()
-		var err error
-		stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
-			Root:  layerVD,
-			Start: layerVD,
-		}, &vfs.StatOptions{
+		if err := fs.statLayerDentry(ctx, layerVD, vfs.StatOptions{
 			Mask: layerMask,
 			Sync: opts.Sync,
-		})
-		if err != nil {
+		}, &stat); err != nil {
 			return linux.Statx{}, err
 		}
 		// The layer's STATX_ATTR_MOUNT_ROOT refers to the layer mount, not

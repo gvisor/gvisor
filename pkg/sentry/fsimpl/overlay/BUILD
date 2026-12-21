@@ -178,15 +178,24 @@ go_library(
 go_test(
     name = "overlay_test",
     size = "small",
-    srcs = ["save_restore_test.go"],
+    srcs = [
+        "resolved_stat_test.go",
+        "save_restore_test.go",
+    ],
     embed = [":overlay"],
     deps = [
         "//pkg/abi/linux",
         "//pkg/context",
+        "//pkg/erofs",
         "//pkg/errors/linuxerr",
         "//pkg/fspath",
+        "//pkg/hostarch",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/erofs",
+        "//pkg/sentry/fsimpl/tmpfs",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/pgalloc",
         "//pkg/sentry/vfs",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

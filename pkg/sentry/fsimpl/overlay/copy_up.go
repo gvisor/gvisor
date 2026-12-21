@@ -117,25 +117,25 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 
 	// Obtain settable timestamps from the lower layer.
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
-	oldpop := vfs.PathOperation{
-		Root:  d.lowerVDs[0],
-		Start: d.lowerVDs[0],
-	}
 	const timestampsMask = linux.STATX_ATIME | linux.STATX_MTIME
 	statMask := uint32(timestampsMask)
 	if d.fs.creatorLandlock != nil {
 		// checkCopyUpData needs the size of a regular file.
 		statMask |= linux.STATX_SIZE
 	}
-	oldStat, err := vfsObj.StatAt(ctx, d.fs.creds, &oldpop, &vfs.StatOptions{
+	var oldStat linux.Statx
+	if err := d.fs.statLayerDentry(ctx, d.lowerVDs[0], vfs.StatOptions{
 		Mask: statMask,
-	})
-	if err != nil {
+	}, &oldStat); err != nil {
 		return err
 	}
 
 	// Perform copy-up.
 	ftype := d.mode.Load() & linux.S_IFMT
+	oldpop := vfs.PathOperation{
+		Root:  d.lowerVDs[0],
+		Start: d.lowerVDs[0],
+	}
 	newpop := vfs.PathOperation{
 		Root:  parent.upperVD,
 		Start: parent.upperVD,
@@ -379,13 +379,10 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	// Update the dentry's device and inode numbers (except for directories,
 	// for which these remain overlay-assigned).
 	if ftype != linux.S_IFDIR {
-		upperStat, err := vfsObj.StatAt(ctx, d.fs.creds, &vfs.PathOperation{
-			Root:  d.upperVD,
-			Start: d.upperVD,
-		}, &vfs.StatOptions{
+		var upperStat linux.Statx
+		if err := d.fs.statLayerDentry(ctx, d.upperVD, vfs.StatOptions{
 			Mask: linux.STATX_INO,
-		})
-		if err != nil {
+		}, &upperStat); err != nil {
 			cleanupUndoCopyUp()
 			return err
 		}

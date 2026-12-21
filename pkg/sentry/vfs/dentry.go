@@ -17,6 +17,7 @@ package vfs
 import (
 	"math"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -153,6 +154,24 @@ type DentryImpl interface {
 	// The caller does not need to hold a reference on the dentry.
 	// LandlockSlot must not acquire locks.
 	LandlockSlot() LandlockSlot
+}
+
+// ResolvedDentryStater is an optional extension to DentryImpl for dentries
+// that can return statx metadata without path resolution.
+//
+// Implementations must not perform permission or Landlock checks or depend on
+// credentials in ctx. If opts.Sync == linux.AT_STATX_DONT_SYNC, StatDentry
+// must not acquire locks preceding memmap.MappingIdentity locks.
+type ResolvedDentryStater interface {
+	// StatDentry returns the same result as FilesystemImpl.StatAt would for a
+	// ResolvingPath referring to this dentry with rp.Done() and the same opts,
+	// except that it does not set STATX_ATTR_MOUNT_ROOT or STATX_MNT_ID.
+	//
+	// Preconditions:
+	//   - The caller must hold a reference on the dentry.
+	//   - Callers must only use StatDentry when mount-level hooks (such as
+	//     mount promises) do not apply.
+	StatDentry(ctx context.Context, opts StatOptions) (linux.Statx, error)
 }
 
 // IncRef increments d's reference count.

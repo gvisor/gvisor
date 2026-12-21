@@ -879,6 +879,15 @@ func (i *inode) statTo(stat *linux.Statx) {
 	}
 }
 
+var _ vfs.ResolvedDentryStater = (*dentry)(nil)
+
+// StatDentry implements vfs.ResolvedDentryStater.StatDentry.
+func (d *dentry) StatDentry(_ context.Context, _ vfs.StatOptions) (linux.Statx, error) {
+	var stat linux.Statx
+	d.inode.statTo(&stat)
+	return stat, nil
+}
+
 func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions, rp *vfs.ResolvingPath, dentry *vfs.Dentry) error {
 	stat := &opts.Stat
 	if stat.Mask == 0 {

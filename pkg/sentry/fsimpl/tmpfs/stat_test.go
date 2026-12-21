@@ -16,13 +16,98 @@ package tmpfs
 
 import (
 	"fmt"
+	"reflect"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
+
+func TestResolvedDentryStatMatchesStatAt(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	defer mf.Destroy()
+	creds := auth.CredentialsFromContext(ctx)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS.Init: %v", err)
+	}
+	defer vfsObj.Release(ctx)
+	vfsObj.MustRegisterFilesystemType(Name, FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	mnt, err := vfsObj.MountDisconnected(ctx, creds, "", Name, &vfs.MountOptions{})
+	if err != nil {
+		t.Fatalf("MountDisconnected: %v", err)
+	}
+	defer mnt.DecRef(ctx)
+	rootVD := vfs.MakeVirtualDentry(mnt, mnt.Root())
+
+	pop := func(name string) *vfs.PathOperation {
+		return &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse(name)}
+	}
+	fd, err := vfsObj.OpenAt(ctx, creds, pop("file"), &vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL, Mode: 0644})
+	if err != nil {
+		t.Fatalf("OpenAt(file): %v", err)
+	}
+	fd.DecRef(ctx)
+	if err := vfsObj.MkdirAt(ctx, creds, pop("dir"), &vfs.MkdirOptions{Mode: 0755}); err != nil {
+		t.Fatalf("MkdirAt(dir): %v", err)
+	}
+	if err := vfsObj.MknodAt(ctx, creds, pop("pipe"), &vfs.MknodOptions{Mode: linux.S_IFIFO | 0644}); err != nil {
+		t.Fatalf("MknodAt(pipe): %v", err)
+	}
+	if err := vfsObj.SymlinkAt(ctx, creds, pop("link"), "target-path"); err != nil {
+		t.Fatalf("SymlinkAt(link): %v", err)
+	}
+	if err := vfsObj.MknodAt(ctx, creds, pop("chrdev"), &vfs.MknodOptions{Mode: linux.S_IFCHR | 0600, DevMajor: 1, DevMinor: 3}); err != nil {
+		t.Fatalf("MknodAt(chrdev): %v", err)
+	}
+	if err := vfsObj.MknodAt(ctx, creds, pop("sock"), &vfs.MknodOptions{Mode: linux.S_IFSOCK | 0600}); err != nil {
+		t.Fatalf("MknodAt(sock): %v", err)
+	}
+
+	opts := vfs.StatOptions{Mask: linux.STATX_ALL}
+	for _, name := range []string{"", "file", "dir", "pipe", "link", "chrdev", "sock"} {
+		label := name
+		if label == "" {
+			label = "root"
+		}
+		t.Run(label, func(t *testing.T) {
+			vd := rootVD
+			if name != "" {
+				var err error
+				vd, err = vfsObj.GetDentryAt(ctx, creds, pop(name), &vfs.GetDentryOptions{})
+				if err != nil {
+					t.Fatalf("GetDentryAt(%q): %v", name, err)
+				}
+				defer vd.DecRef(ctx)
+			}
+			want, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{Root: vd, Start: vd}, &opts)
+			if err != nil {
+				t.Fatalf("StatAt(%q): %v", label, err)
+			}
+			want.Attributes &^= linux.STATX_ATTR_MOUNT_ROOT
+			want.AttributesMask &^= linux.STATX_ATTR_MOUNT_ROOT
+			want.Mask &^= linux.STATX_MNT_ID
+			want.MntID = 0
+
+			stater, ok := vd.Dentry().Impl().(vfs.ResolvedDentryStater)
+			if !ok {
+				t.Fatal("tmpfs dentry does not implement vfs.ResolvedDentryStater")
+			}
+			got, err := stater.StatDentry(ctx, opts)
+			if err != nil {
+				t.Fatalf("StatDentry(%q): %v", label, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("StatDentry(%q) = %+v, want %+v", label, got, want)
+			}
+		})
+	}
+}
 
 func TestStatAfterCreate(t *testing.T) {
 	ctx := contexttest.Context(t)

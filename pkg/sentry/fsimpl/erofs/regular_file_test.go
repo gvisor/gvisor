@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -91,6 +92,48 @@ func openTestFile(t *testing.T, image []byte) *regularFileFD {
 	}
 	t.Cleanup(func() { vfsfd.DecRef(ctx); rootVD.DecRef(ctx); mntns.DecRef(ctx); vfsObj.Release(ctx); mf.Destroy() })
 	return vfsfd.Impl().(*regularFileFD)
+}
+
+func TestResolvedDentryStatMatchesStatAt(t *testing.T) {
+	data := newTestImage(0, erofs.InodeCompact{Format: erofs.InodeDataLayoutFlatInline << erofs.InodeDataLayoutBit, Size: 16})
+	fd := openTestFile(t, data)
+	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	defer mf.Destroy()
+	creds := auth.CredentialsFromContext(ctx)
+	vfsObj := fd.vfsfd.Mount().Filesystem().VirtualFilesystem()
+	opts := vfs.StatOptions{Mask: linux.STATX_ALL}
+
+	for _, tc := range []struct {
+		name string
+		vd   vfs.VirtualDentry
+	}{
+		{name: "file", vd: fd.vfsfd.VirtualDentry()},
+		{name: "root", vd: vfs.MakeVirtualDentry(fd.vfsfd.Mount(), fd.vfsfd.Mount().Root())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{Root: tc.vd, Start: tc.vd}, &opts)
+			if err != nil {
+				t.Fatalf("StatAt(%s): %v", tc.name, err)
+			}
+			want.Attributes &^= linux.STATX_ATTR_MOUNT_ROOT
+			want.AttributesMask &^= linux.STATX_ATTR_MOUNT_ROOT
+			want.Mask &^= linux.STATX_MNT_ID
+			want.MntID = 0
+
+			stater, ok := tc.vd.Dentry().Impl().(vfs.ResolvedDentryStater)
+			if !ok {
+				t.Fatal("erofs dentry does not implement vfs.ResolvedDentryStater")
+			}
+			got, err := stater.StatDentry(ctx, opts)
+			if err != nil {
+				t.Fatalf("StatDentry(%s): %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("StatDentry(%s) = %+v, want %+v", tc.name, got, want)
+			}
+		})
+	}
 }
 
 func TestReadSpansInlineTail(t *testing.T) {

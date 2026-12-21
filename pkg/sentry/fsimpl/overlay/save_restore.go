@@ -106,7 +106,6 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	// Attach fs.creds because some layer filesystems (e.g. fuse) read
 	// credentials from ctx rather than the explicit creds parameter.
 	ctx = auth.ContextWithCredentials(ctx, fs.creds)
-	vfsObj := fs.vfsfs.VirtualFilesystem()
 	// AT_STATX_DONT_SYNC reads cached layer metadata without issuing RPCs:
 	// dependency filesystems have already refreshed their inodes, and
 	// in-sandbox FUSE servers are not yet running (or have been aborted on
@@ -136,10 +135,8 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 		} else {
 			layerVD, isUpper = d.topLayerInfo()
 		}
-		stat, err := vfsObj.StatAt(ctx, fs.creds, &vfs.PathOperation{
-			Root:  layerVD,
-			Start: layerVD,
-		}, &statOpts)
+		var stat linux.Statx
+		err := fs.statLayerDentry(ctx, layerVD, statOpts, &stat)
 		if err == nil && stat.Mask&linux.STATX_INO == 0 {
 			err = linuxerr.EREMOTE
 		}

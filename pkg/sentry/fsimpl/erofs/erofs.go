@@ -508,6 +508,15 @@ type dentry struct {
 	dentryEntry
 }
 
+var _ vfs.ResolvedDentryStater = (*dentry)(nil)
+
+// StatDentry implements vfs.ResolvedDentryStater.StatDentry.
+func (d *dentry) StatDentry(_ context.Context, _ vfs.StatOptions) (linux.Statx, error) {
+	var stat linux.Statx
+	d.inode.statTo(&stat)
+	return stat, nil
+}
+
 // newDentry returns a dentry with refs == 1 (held by the caller). The caller
 // is responsible for inserting it into the dentry tree.
 func (fs *filesystem) newDentry(nid uint64) (*dentry, error) {
