@@ -269,8 +269,8 @@ type Loader struct {
 
 	hostTHP HostTHP
 
-	// startupHeapReleasePending is true while a goroutine waits to return
-	// the free Sentry heap memory to the host. See
+	// startupHeapReleasePending is true while a release of the free Sentry
+	// heap memory to the host is pending. See
 	// Loader.releaseStartupHeapWhenIdle.
 	startupHeapReleasePending atomicbitops.Bool
 
@@ -1601,18 +1601,30 @@ func (l *Loader) Run() error {
 // before the Sentry returns its free startup heap memory to the host.
 const startupHeapReleaseIdleDelay = 250 * gtime.Millisecond
 
+// restoreHeapReleaseMaxDelay is the longest time that the Sentry waits for a
+// restored application to go idle before it returns its free heap memory to
+// the host.
+const restoreHeapReleaseMaxDelay = 5 * gtime.Second
+
 // releaseStartupHeapWhenIdle returns the free Sentry heap memory to the host
-// when the application is next idle for startupHeapReleaseIdleDelay. If a
-// release is already pending, it does nothing.
-func (l *Loader) releaseStartupHeapWhenIdle() {
+// when the application is next idle for startupHeapReleaseIdleDelay. If
+// maxDelay is positive, the release happens no later than maxDelay after the
+// call. If a release is already pending, it does nothing.
+func (l *Loader) releaseStartupHeapWhenIdle(maxDelay gtime.Duration) {
 	if !l.startupHeapReleasePending.CompareAndSwap(false, true) {
 		return
+	}
+	release := sync.OnceFunc(func() {
+		l.startupHeapReleasePending.Store(false)
+		l.freeOSMemory()
+	})
+	if maxDelay > 0 {
+		gtime.AfterFunc(maxDelay, release)
 	}
 	k := l.k
 	go func() {
 		k.WaitForIdle(startupHeapReleaseIdleDelay)
-		l.startupHeapReleasePending.Store(false)
-		l.freeOSMemory()
+		release()
 	}()
 }
 
@@ -1766,11 +1778,14 @@ func (l *Loader) run() error {
 	switch l.state {
 	case created:
 		l.state = started
-		l.releaseStartupHeapWhenIdle()
+		l.releaseStartupHeapWhenIdle(0)
 	case restoringUnstarted:
-		// A restored sandbox releases its startup heap once the restore is
-		// complete, in containerManager.onRestoreDone.
 		l.state = restoringStarted
+		// The state decoder's heap is free now and can be large. A restored
+		// application can stay busy, so the wait for it to go idle has a
+		// limit. containerManager.onRestoreDone requests one more release
+		// when the restore is complete.
+		l.releaseStartupHeapWhenIdle(restoreHeapReleaseMaxDelay)
 	default:
 		panic(fmt.Sprintf("state=%s in Loader.run() should be impossible", l.state))
 	}

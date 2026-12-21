@@ -431,7 +431,8 @@ func TestStartupHeapReleaseOnStart(t *testing.T) {
 }
 
 // TestStartupHeapReleaseOnRestore checks that the startup heap is released
-// once after a restore is complete.
+// once after the restored kernel starts and once after the restore is
+// complete.
 func TestStartupHeapReleaseOnRestore(t *testing.T) {
 	l, cleanup, err := createLoader(testConfig(), testSpec())
 	if err != nil {
@@ -442,15 +443,60 @@ func TestStartupHeapReleaseOnRestore(t *testing.T) {
 	released := watchStartupHeapReleases(l)
 	defer l.ctrl.srv.Stop(time.Hour)
 
-	// Put the loader in the state that a restore leaves it in after the
-	// restored kernel starts (see containerManager.Restore and Loader.run).
+	// Put the loader in the state that a restore leaves it in before the
+	// restored kernel starts (see containerManager.Restore).
 	l.mu.Lock()
-	l.state = restoringStarted
+	l.state = restoringUnstarted
 	l.mu.Unlock()
+	go func() { <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); err != nil {
+		t.Fatalf("error starting restored kernel: %v", err)
+	}
+	expectOneStartupHeapRelease(t, released)
+
 	l.ctrl.manager.onRestoreDone(sentryapi.Savings{})
 	// A second trigger while the release is pending doesn't add a release.
-	l.releaseStartupHeapWhenIdle()
+	l.releaseStartupHeapWhenIdle(0)
 	expectOneStartupHeapRelease(t, released)
+}
+
+// TestStartupHeapReleaseMaxDelay checks that the startup heap is released once
+// when the call has a maximum delay.
+func TestStartupHeapReleaseMaxDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		paused   bool
+		maxDelay time.Duration
+	}{
+		{
+			// Kernel.WaitForIdle does not return while the kernel is paused.
+			name:     "not idle",
+			paused:   true,
+			maxDelay: 10 * time.Millisecond,
+		},
+		{
+			// The maximum delay expires after the release at idle.
+			name:     "idle",
+			maxDelay: startupHeapReleaseIdleDelay + 50*time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, cleanup, err := createLoader(testConfig(), testSpec())
+			if err != nil {
+				t.Fatalf("error creating loader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+			released := watchStartupHeapReleases(l)
+
+			if tc.paused {
+				l.k.Pause()
+				defer l.k.Unpause()
+			}
+			l.releaseStartupHeapWhenIdle(tc.maxDelay)
+			expectOneStartupHeapRelease(t, released)
+		})
+	}
 }
 
 // Test that network=host with raw sockets enabled requires CAP_NET_RAW on the
