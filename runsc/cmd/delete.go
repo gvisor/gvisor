@@ -94,7 +94,9 @@ func (d *Delete) execute(f *flag.FlagSet, conf *config.Config) error {
 		}
 		if err != nil {
 			if os.IsNotExist(err) && d.force {
+				// LINT.IfChange
 				log.Warningf("couldn't find container %q: %v", id, err)
+				// LINT.ThenChange(../../test/runner/main.go)
 				continue
 			}
 			return fmt.Errorf("loading container %q: %v", id, err)
