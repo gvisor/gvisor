@@ -41,7 +41,9 @@ func addTSCSaveMetadata(m map[string]string, k *kernel.Kernel) {
 		snapshot, ok = sampleTSCSnapshot(k)
 	}
 	if !ok {
+		// LINT.IfChange
 		log.Warningf("No TSC snapshot is available, unable to save TSC")
+		// LINT.ThenChange(../../../test/runner/main.go)
 		return
 	}
 

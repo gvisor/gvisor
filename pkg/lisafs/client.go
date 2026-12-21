@@ -296,7 +296,9 @@ func (c *Client) CloseFD(ctx context.Context, fd FDID, flush bool) {
 		return
 	}
 	if err := c.flushClosesLocked(ctx); err != nil {
+		// LINT.IfChange
 		log.Warningf("lisafs: batch closing FDs returned error: %v", err)
+		// LINT.ThenChange(../../test/runner/main.go)
 	}
 }
 
