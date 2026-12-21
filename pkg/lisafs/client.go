@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/flipcall"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/rawfile"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/unet"
 )
@@ -168,21 +169,21 @@ func (c *Client) StartChannels() error {
 func (c *Client) watchdog() {
 	defer c.watchdogWg.Done()
 
-	events := []unix.PollFd{
-		{
-			Fd:     int32(c.sockComm.FD()),
-			Events: unix.POLLHUP | unix.POLLRDHUP,
-		},
+	event := rawfile.PollEvent{
+		FD:     int32(c.sockComm.FD()),
+		Events: unix.POLLHUP | unix.POLLRDHUP,
 	}
 
-	// Wait for a shutdown event.
+	// Wait for a shutdown event. This usually blocks for the lifetime of the
+	// client. Release the P first, or the watchdogs of many clients can hold
+	// every P.
 	for {
-		n, err := unix.Ppoll(events, nil, nil)
-		if err == unix.EINTR || err == unix.EAGAIN {
+		n, errno := rawfile.BlockingPoll(&event, 1, nil)
+		if errno == unix.EINTR || errno == unix.EAGAIN {
 			continue
 		}
-		if err != nil {
-			log.Warningf("lisafs.Client.watch(): %v", err)
+		if errno != 0 {
+			log.Warningf("lisafs.Client.watch(): %v", errno)
 		} else if n != 1 {
 			log.Warningf("lisafs.Client.watch(): got %d events, wanted 1", n)
 		}
