@@ -99,6 +99,10 @@ type filesystem struct {
 	// useReadForIO is immutable.
 	useReadForIO bool
 
+	// released is nonzero once filesystem.Release has been called. Placed away
+	// from cacheMu/cachedDentries to avoid false sharing on the DecRef fast path.
+	released atomicbitops.Uint32
+
 	// inodeBuckets contains the inodes in use. Multiple buckets are used to
 	// reduce the lock contention. Bucket is chosen based on the hash calculation
 	// on nid in filesystem.inodeBucket.
@@ -107,16 +111,13 @@ type filesystem struct {
 	// ancestryMu is required by genericfstree.
 	ancestryMu sync.RWMutex `state:"nosave"`
 
-	// cacheMu protects the dentry cache LRU list.
+	// cacheMu protects the dentry cache CLOCK list.
 	cacheMu sync.Mutex `state:"nosave"`
 	// +checklocks:cacheMu
 	cachedDentries dentryList
 	// +checklocks:cacheMu
 	cachedDentriesLen uint64
 	maxCachedDentries uint64
-
-	// released is nonzero once filesystem.Release has been called.
-	released atomicbitops.Uint32
 }
 
 // InternalFilesystemOptions may be passed as
@@ -467,9 +468,10 @@ func (i *inode) fileType() uint16 {
 //   - Each dentry holds one reference on its inode. The ref is acquired when
 //     the dentry is created and dropped when the dentry is destroyed.
 //   - refs == 0 means that the dentry is cache-eligible and can be added to
-//     filesystem's LRU dentry cache via checkCaching(). A cached child still
+//     filesystem's dentry cache via checkCaching(). A cached child still
 //     holds its parent's ref, so a parent can only become cache-eligible once
-//     all its children have been destroyed.
+//     all its children have been destroyed. Revived dentries (refs > 0) may
+//     remain on cachedDentries lazily until scrubbed by eviction.
 //   - refs == -1 means destroyed.
 //
 // +stateify savable
@@ -479,6 +481,19 @@ type dentry struct {
 	// refs is the reference count.
 	refs atomicbitops.Int64
 
+	// inode is the inode represented by this dentry.
+	inode *inode
+
+	// cached is true while this dentry is on fs.cachedDentries. Transitions
+	// are serialized by cachingMu; readers may load it atomically for fast-path
+	// checks.
+	cached atomicbitops.Bool
+
+	// cacheUsed is set on cached lookup hits and zero-ref drops so eviction
+	// approximates LRU using a second-chance (CLOCK) sweep without taking
+	// cachingMu or fs.cacheMu on hot lookups.
+	cacheUsed atomicbitops.Bool `state:"nosave"`
+
 	// parent is this dentry's parent directory. If this dentry is
 	// a file system root, parent is nil.
 	parent atomic.Pointer[dentry] `state:".(*dentry)"`
@@ -486,9 +501,6 @@ type dentry struct {
 	// name is this dentry's name in its parent. If this dentry is
 	// a file system root, name is the empty string.
 	name string
-
-	// inode is the inode represented by this dentry.
-	inode *inode
 
 	// dirMu serializes changes to the dentry tree.
 	dirMu sync.RWMutex `state:"nosave"`
@@ -500,10 +512,6 @@ type dentry struct {
 
 	// cachingMu serializes this dentry's caching and eviction decisions.
 	cachingMu sync.Mutex `state:"nosave"`
-
-	// cached indicates whether this dentry is on fs.cachedDentries. It is
-	// protected by cachingMu.
-	cached bool
 
 	dentryEntry
 }
@@ -567,7 +575,28 @@ func (d *dentry) DecRef(ctx context.Context) {
 		panic("erofs.dentry.DecRef() called without holding a reference")
 	}
 	if r == 0 {
+		// Fast path: if d is already on fs.cachedDentries, avoid cachingMu and
+		// fs.cacheMu. Dekker-paired with the callers of removeFromCache
+		// (checkCaching, evictCachedDentry, and evictAndUnlockCachingMu), each
+		// of which clears d.cached before rechecking d.refs: either this load
+		// observes cached == false and falls through to checkCaching, or the
+		// remover's subsequent refs.Load() observes 0.
+		if d.cached.Load() &&
+			d.inode.fs.released.Load() == 0 &&
+			d.inode.watches.Size() == 0 &&
+			!d.vfsd.IsEvictable() {
+			d.markCacheUsed()
+			return
+		}
 		d.checkCaching(ctx)
+	}
+}
+
+// markCacheUsed records a second-chance CLOCK reference without dirtying the
+// cache line when cacheUsed is already set.
+func (d *dentry) markCacheUsed() {
+	if !d.cacheUsed.Load() {
+		d.cacheUsed.Store(true)
 	}
 }
 
@@ -586,98 +615,125 @@ func (d *dentry) LeakMessage() string {
 func (d *dentry) LogRefs() bool { return false }
 
 // checkCaching reconciles d's caching state with its current refcount: place
-// on or move to the MRU end of the LRU if refs == 0, or remove from the LRU
-// if refs > 0.
-//
-// Safe to call after either a DecRef or an IncRef; the latter is a hygiene
-// pass that yanks revived dentries off the LRU.
+// on fs.cachedDentries (or mark cacheUsed if already cached) when refs == 0,
+// remove from fs.cachedDentries when refs > 0 or watches > 0, or evict
+// immediately when fs is released or d is marked evictable.
 //
 // Preconditions: the caller holds neither d.cachingMu nor fs.cacheMu.
 func (d *dentry) checkCaching(ctx context.Context) {
 	d.cachingMu.Lock()
 
-	r := d.refs.Load()
-	if r < 0 {
-		d.cachingMu.Unlock()
-		return
-	}
-	// If d still has inotify watches, it can't be evicted. Otherwise, we will
-	// lose its watches, even if a new dentry is created for the same file in
-	// the future. Note that the size of d.inode.watches cannot concurrently
-	// transition from zero to non-zero, because adding a watch requires
-	// holding a reference on d.
-	if r > 0 || d.inode.watches.Size() > 0 {
-		d.removeFromCache()
-		d.cachingMu.Unlock()
-		return
-	}
-	if d.vfsd.IsEvictable() {
-		d.evictAndUnlockCachingMu(ctx)
-		return
-	}
-
-	fs := d.inode.fs
-
-	// Filesystem teardown: destroy immediately instead of caching. Reached
-	// by (a) the cascade up the tree when leaf eviction drops parent refs
-	// to zero, and (b) the final root.DecRef in fs.Release.
-	if fs.released.Load() != 0 {
-		// Root is never cached and has no parent to unlink (evict would panic);
-		// others go via evict.
-		if d.parent.Load() == nil {
-			d.refs.Store(-1)
-			// Release cachingMu before destroy(); see evictAndUnlockCachingMu.
+	for {
+		r := d.refs.Load()
+		if r < 0 {
 			d.cachingMu.Unlock()
-			d.destroy(ctx)
-		} else {
+			return
+		}
+		// If d still has inotify watches, it can't be evicted. Otherwise, we will
+		// lose its watches, even if a new dentry is created for the same file in
+		// the future. Note that the size of d.inode.watches cannot concurrently
+		// transition from zero to non-zero, because adding a watch requires
+		// holding a reference on d.
+		if r > 0 || d.inode.watches.Size() > 0 {
+			removed := d.removeFromCache()
+			// Recheck after clearing d.cached to close the Dekker window
+			// against a concurrent DecRef fast path.
+			if removed && d.refs.Load() == 0 && d.inode.watches.Size() == 0 {
+				continue
+			}
+			d.cachingMu.Unlock()
+			return
+		}
+
+		fs := d.inode.fs
+
+		// Filesystem teardown: destroy immediately instead of caching. Reached
+		// by (a) the cascade up the tree when leaf eviction drops parent refs
+		// to zero, and (b) the final root.DecRef in fs.Release.
+		if fs.released.Load() != 0 {
+			// Root is never cached and has no parent to unlink (evict would panic);
+			// others go via evict.
+			if d.parent.Load() == nil {
+				d.refs.Store(-1)
+				// Release cachingMu before destroy(); see evictAndUnlockCachingMu.
+				d.cachingMu.Unlock()
+				d.destroy(ctx)
+			} else {
+				d.evictAndUnlockCachingMu(ctx)
+			}
+			return
+		}
+
+		if d.vfsd.IsEvictable() {
 			d.evictAndUnlockCachingMu(ctx)
+			return
+		}
+
+		if d.cached.Load() {
+			d.markCacheUsed()
+			d.cachingMu.Unlock()
+			return
+		}
+
+		// Cache the dentry, then evict a cached dentry if the cache becomes
+		// over-full. Newly inserted dentries start with cacheUsed == false so
+		// one-hit scans do not evict a hot working set.
+		d.cacheUsed.Store(false)
+		fs.cacheMu.Lock()
+		if fs.released.Load() != 0 {
+			fs.cacheMu.Unlock()
+			continue
+		}
+		fs.cachedDentries.PushFront(d)
+		fs.cachedDentriesLen++
+		shouldEvict := fs.cachedDentriesLen > fs.maxCachedDentries
+		fs.cacheMu.Unlock()
+		d.cached.Store(true)
+		d.cachingMu.Unlock()
+
+		if shouldEvict {
+			fs.evictCachedDentry(ctx, false /* evictAll */)
 		}
 		return
 	}
-
-	if d.cached {
-		// If d is already cached, just move it to the front of the LRU.
-		fs.cacheMu.Lock()
-		fs.cachedDentries.Remove(d)
-		fs.cachedDentries.PushFront(d)
-		fs.cacheMu.Unlock()
-		d.cachingMu.Unlock()
-		return
-	}
-	// Cache the dentry, then evict the least recently used cached dentry if
-	// the cache becomes over-full.
-	fs.cacheMu.Lock()
-	fs.cachedDentries.PushFront(d)
-	fs.cachedDentriesLen++
-	shouldEvict := fs.cachedDentriesLen > fs.maxCachedDentries
-	fs.cacheMu.Unlock()
-	d.cached = true
-	d.cachingMu.Unlock()
-
-	if shouldEvict {
-		fs.evictCachedDentry(ctx)
-	}
 }
 
-// removeFromCache ensures d is not on fs.cachedDentries. It is idempotent.
+// removeFromCache ensures d is not on fs.cachedDentries. It is idempotent and
+// returns true if d was removed.
 //
 // +checklocks:d.cachingMu
-func (d *dentry) removeFromCache() {
-	if !d.cached {
-		return
+func (d *dentry) removeFromCache() bool {
+	if !d.cached.Load() {
+		return false
 	}
-	d.inode.fs.cacheMu.Lock()
-	d.inode.fs.cachedDentries.Remove(d)
-	d.inode.fs.cachedDentriesLen--
-	d.inode.fs.cacheMu.Unlock()
-	d.cached = false
+	fs := d.inode.fs
+	fs.cacheMu.Lock()
+	fs.cachedDentries.Remove(d)
+	fs.cachedDentriesLen--
+	fs.cacheMu.Unlock()
+	d.cached.Store(false)
+	return true
 }
 
-// evictCachedDentry removes the least-recently-used dentry from cachedDentries
-// and evicts it. Returns true if a dentry was evicted.
-func (fs *filesystem) evictCachedDentry(ctx context.Context) bool {
+// evictCachedDentry runs a second-chance (CLOCK) sweep over cachedDentries,
+// scrubbing any revived (refs > 0) entries encountered and evicting at most
+// one dentry. When evictAll is true, maxCachedDentries and second-chance
+// rotations are bypassed. Returns true if a victim was passed to
+// evictAndUnlockCachingMu, or false if the list is empty or (when !evictAll)
+// within maxCachedDentries.
+func (fs *filesystem) evictCachedDentry(ctx context.Context, evictAll bool) bool {
+	var rotations, maxRotations uint64
+	maxRotationsSet := false
 	for {
 		fs.cacheMu.Lock()
+		if !evictAll && fs.cachedDentriesLen <= fs.maxCachedDentries {
+			fs.cacheMu.Unlock()
+			return false
+		}
+		if !evictAll && !maxRotationsSet {
+			maxRotations = fs.cachedDentriesLen
+			maxRotationsSet = true
+		}
 		victim := fs.cachedDentries.Back()
 		fs.cacheMu.Unlock()
 		if victim == nil {
@@ -686,7 +742,28 @@ func (fs *filesystem) evictCachedDentry(ctx context.Context) bool {
 		victim.cachingMu.Lock()
 		// victim may have been removed from the cache by a racing checkCaching
 		// or eviction, so recheck cached under cachingMu.
-		if !victim.cached {
+		if !victim.cached.Load() {
+			victim.cachingMu.Unlock()
+			continue
+		}
+		if victim.refs.Load() != 0 {
+			victim.removeFromCache()
+			// Recheck after clearing victim.cached to close the Dekker window
+			// against a concurrent DecRef fast path.
+			if victim.refs.Load() != 0 || victim.inode.watches.Size() != 0 {
+				victim.cachingMu.Unlock()
+				continue
+			}
+			victim.evictAndUnlockCachingMu(ctx)
+			return true
+		}
+		if !evictAll && rotations < maxRotations && victim.cacheUsed.Load() && !victim.vfsd.IsEvictable() {
+			victim.cacheUsed.Store(false)
+			fs.cacheMu.Lock()
+			fs.cachedDentries.Remove(victim)
+			fs.cachedDentries.PushFront(victim)
+			fs.cacheMu.Unlock()
+			rotations++
 			victim.cachingMu.Unlock()
 			continue
 		}
@@ -695,15 +772,15 @@ func (fs *filesystem) evictCachedDentry(ctx context.Context) bool {
 	}
 }
 
-// evictAllCachedDentries drains the LRU. Used during filesystem release;
-// the fs.released flag ensures the cascade doesn't re-populate the LRU.
+// evictAllCachedDentries drains cachedDentries. The fs.released flag prevents
+// cascading parent drops from re-populating cachedDentries.
 func (fs *filesystem) evictAllCachedDentries(ctx context.Context) {
-	for fs.evictCachedDentry(ctx) {
+	for fs.evictCachedDentry(ctx, true /* evictAll */) {
 	}
 }
 
-// evictAndUnlockCachingMu tears d off the LRU and destroys it, unless a racing lookup revived d
-// or a racing evictor already claimed it.
+// evictAndUnlockCachingMu removes d from cachedDentries and destroys it,
+// unless a racing lookup revived d or a racing evictor already claimed it.
 //
 // Postconditions: d.cachingMu will be unlocked.
 // +checklocksrelease:d.cachingMu
@@ -712,7 +789,7 @@ func (d *dentry) evictAndUnlockCachingMu(ctx context.Context) {
 
 	parent := d.parent.Load()
 	if parent == nil {
-		// The root should never enter the LRU: checkCaching routes
+		// The root should never enter cachedDentries: checkCaching routes
 		// parent-nil dentries to destroy via the fs.released branch,
 		// which is set before fs.root.DecRef in fs.Release.
 		panic("erofs.dentry.evictAndUnlockCachingMu() called on the root")

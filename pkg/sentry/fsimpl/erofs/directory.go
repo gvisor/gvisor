@@ -97,7 +97,6 @@ func (d *dentry) lookup(ctx context.Context, name string) (*dentry, error) {
 		// destroyed. See dentry.IncRef.
 		child.IncRef()
 		d.dirMu.RUnlock()
-		child.checkCaching(ctx)
 		return child, nil
 	}
 	d.dirMu.RUnlock()
@@ -108,7 +107,6 @@ func (d *dentry) lookup(ctx context.Context, name string) (*dentry, error) {
 		// Same revival rationale as the fast path.
 		child.IncRef()
 		d.dirMu.Unlock()
-		child.checkCaching(ctx)
 		return child, nil
 	}
 	defer d.dirMu.Unlock()
