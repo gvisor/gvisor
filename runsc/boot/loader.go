@@ -269,8 +269,8 @@ type Loader struct {
 
 	hostTHP HostTHP
 
-	// startupHeapReleasePending is true while a release of the free Sentry
-	// heap memory to the host is pending. See
+	// startupHeapReleasePending is true while a goroutine waits to return
+	// the free Sentry heap memory to the host. See
 	// Loader.releaseStartupHeapWhenIdle.
 	startupHeapReleasePending atomicbitops.Bool
 
@@ -1614,17 +1614,11 @@ func (l *Loader) releaseStartupHeapWhenIdle(maxDelay gtime.Duration) {
 	if !l.startupHeapReleasePending.CompareAndSwap(false, true) {
 		return
 	}
-	release := sync.OnceFunc(func() {
-		l.startupHeapReleasePending.Store(false)
-		l.freeOSMemory()
-	})
-	if maxDelay > 0 {
-		gtime.AfterFunc(maxDelay, release)
-	}
 	k := l.k
 	go func() {
-		k.WaitForIdle(startupHeapReleaseIdleDelay)
-		release()
+		k.WaitForIdle(startupHeapReleaseIdleDelay, maxDelay)
+		l.startupHeapReleasePending.Store(false)
+		l.freeOSMemory()
 	}()
 }
 
@@ -1783,7 +1777,7 @@ func (l *Loader) run() error {
 		l.state = restoringStarted
 		// The state decoder's heap is free now and can be large. A restored
 		// application can stay busy, so the wait for it to go idle has a
-		// limit. containerManager.onRestoreDone requests one more release
+		// limit. containerManager.onRestoreDone requests a release again
 		// when the restore is complete.
 		l.releaseStartupHeapWhenIdle(restoreHeapReleaseMaxDelay)
 	default:

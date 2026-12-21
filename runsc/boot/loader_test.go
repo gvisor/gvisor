@@ -461,7 +461,8 @@ func TestStartupHeapReleaseOnRestore(t *testing.T) {
 }
 
 // TestStartupHeapReleaseMaxDelay checks that the startup heap is released once
-// when the call has a maximum delay.
+// when the call has a maximum delay: at the maximum delay when the application
+// is not idle, and before it when the application is idle.
 func TestStartupHeapReleaseMaxDelay(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -469,15 +470,16 @@ func TestStartupHeapReleaseMaxDelay(t *testing.T) {
 		maxDelay time.Duration
 	}{
 		{
-			// Kernel.WaitForIdle does not return while the kernel is paused.
+			// A paused kernel is never idle, so only the maximum delay
+			// causes the release.
 			name:     "not idle",
 			paused:   true,
 			maxDelay: 10 * time.Millisecond,
 		},
 		{
-			// The maximum delay expires after the release at idle.
+			// The release does not wait for the maximum delay.
 			name:     "idle",
-			maxDelay: startupHeapReleaseIdleDelay + 50*time.Millisecond,
+			maxDelay: time.Hour,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
