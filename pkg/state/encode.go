@@ -918,10 +918,9 @@ func writeGraphHeader(w *wire.Writer, length uint64) error {
 
 // WriteHeader writes a header.
 //
-// Each object written to the statefile should be prefixed with a header. In
-// order to generate statefiles that play nicely with debugging tools, raw
-// writes should be prefixed with a header with object set to false and the
-// appropriate length. This will allow tools to skip these regions.
+// Each object written to the statefile should be prefixed with a header. A
+// header with object set to false and the appropriate length frames raw data,
+// so that readers can tell it from objects.
 func WriteHeader(w *wire.Writer, length uint64, object bool) error {
 	// Sanity check the length.
 	if length&objectFlag != 0 {
