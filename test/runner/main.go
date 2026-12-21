@@ -866,6 +866,16 @@ func isWarning(line string) bool {
 	// Ignore clock frequency adjustment messages.
 	case strings.Contains(line, "adjusted frequency from"):
 
+	// TODO(gvisor.dev/issue/18834): Find why the TSC can read slightly
+	// earlier than the calibration base on some hosts. The Sentry clamps the
+	// difference to 0, so the time is not earlier than the calibration base.
+	case strings.Contains(line, "now cycles ") && strings.Contains(line, "< base cycles"):
+
+	// A loaded host can take longer than the watchdog's startup timeout to
+	// start the sandbox. A sandbox that never starts still fails the test,
+	// because the test then never finishes.
+	case strings.Contains(line, "Watchdog.Start() not called within"):
+
 	// FIXME(b/70990997): URPC error: possible race?
 	case strings.Contains(line, "urpc: error decoding: bad file descriptor"):
 
