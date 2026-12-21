@@ -19,8 +19,10 @@ package icmp
 import (
 	"fmt"
 
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/ports"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/raw"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -41,6 +43,38 @@ type protocol struct {
 	stack *stack.Stack
 
 	number tcpip.TransportProtocolNumber
+
+	identsMu sync.Mutex `state:"nosave"`
+	// idents is the number of registrations of endpoints of this protocol
+	// with each identifier.
+	// +checklocks:identsMu
+	idents map[uint16]int
+}
+
+// registerLocked registers e with the stack as r describes.
+//
+// +checklocks:p.identsMu
+func (p *protocol) registerLocked(e *endpoint, r registration) tcpip.Error {
+	if err := p.stack.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{r.netProto}, p.number, r.id, e, ports.Flags{}, r.bindToDevice); err != nil {
+		return err
+	}
+	if p.idents == nil {
+		p.idents = make(map[uint16]int)
+	}
+	p.idents[r.id.Local.Port()]++
+	return nil
+}
+
+// unregister removes the registration r of e from the stack.
+func (p *protocol) unregister(e *endpoint, r registration) {
+	p.stack.UnregisterTransportEndpoint([]tcpip.NetworkProtocolNumber{r.netProto}, p.number, r.id, e, ports.Flags{}, r.bindToDevice)
+
+	p.identsMu.Lock()
+	defer p.identsMu.Unlock()
+	ident := r.id.Local.Port()
+	if p.idents[ident]--; p.idents[ident] == 0 {
+		delete(p.idents, ident)
+	}
 }
 
 // Number returns the ICMP protocol number.
@@ -64,7 +98,7 @@ func (p *protocol) NewEndpoint(netProto tcpip.NetworkProtocolNumber, waiterQueue
 	if netProto != p.netProto() {
 		return nil, &tcpip.ErrUnknownProtocol{}
 	}
-	return newEndpoint(p.stack, netProto, p.number, waiterQueue)
+	return newEndpoint(p, netProto, waiterQueue)
 }
 
 // NewRawEndpoint creates a new raw icmp endpoint. It implements
