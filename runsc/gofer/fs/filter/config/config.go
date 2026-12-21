@@ -138,6 +138,7 @@ func (opt Options) ConfigKey() string {
 // user when the given options are used.
 func (opt Options) Warnings() []string {
 	var warnings []string
+	// LINT.IfChange
 	if opt.ProfileEnabled {
 		warnings = append(warnings, "profile enabled: syscall filters less restrictive!")
 	}
@@ -147,6 +148,7 @@ func (opt Options) Warnings() []string {
 	if opt.CgoEnabled {
 		warnings = append(warnings, "CGO enabled: syscall filters less restrictive!")
 	}
+	// LINT.ThenChange(../../../../../test/runner/main.go)
 	return warnings
 }
 

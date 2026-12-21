@@ -3033,14 +3033,18 @@ func (c *Container) CheckStopped() error {
 			}
 			return nil
 		}
+		// LINT.IfChange
 		log.Warningf("Cannot find if container %v exists, checking if sandbox %v is running, err: %v", c.ID, c.Sandbox.ID, err)
+		// LINT.ThenChange(../../test/runner/main.go)
 	}
 	running, err := c.IsSandboxRunning()
 	if err != nil {
 		return fmt.Errorf("checking if sandbox %v is running: %w", c.Sandbox.ID, err)
 	}
 	if !running {
+		// LINT.IfChange
 		log.Warningf("Sandbox isn't running anymore, marking container %v as stopped:", c.ID)
+		// LINT.ThenChange(../../test/runner/main.go)
 		c.changeStatus(Stopped)
 	}
 	return nil
