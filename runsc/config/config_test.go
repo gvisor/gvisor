@@ -621,6 +621,13 @@ func TestValidationFail(t *testing.T) {
 			},
 			error: "passt-binary must be an absolute path",
 		},
+		{
+			name: "tcp-time-wait-timeout:negative",
+			flags: map[string]string{
+				"tcp-time-wait-timeout": "-1s",
+			},
+			error: "tcp-time-wait-timeout must be >= 0",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)

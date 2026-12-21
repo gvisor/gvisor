@@ -141,6 +141,50 @@ func TestReceiveBufferLimitFollowsMemory(t *testing.T) {
 	}
 }
 
+func TestTCPTimeWaitTimeoutConfig(t *testing.T) {
+	if got := testConfig().TCPTimeWaitTimeout; got != tcp.DefaultTCPTimeWaitTimeout {
+		t.Errorf("default TCPTimeWaitTimeout = %v, want %v", got, tcp.DefaultTCPTimeWaitTimeout)
+	}
+
+	conf := testConfig()
+	conf.TCPTimeWaitTimeout = 5 * time.Second
+	creator := newSandboxNetstackCreator(conf, tcpip.NewStdClock(), &testUniqueIDProvider{})
+	inetStack, err := creator.CreateStack()
+	if err != nil {
+		t.Fatalf("CreateStack(): %v", err)
+	}
+	s := inetStack.(*netstack.Stack).Stack
+	defer s.Destroy()
+
+	var opt tcpip.TCPTimeWaitTimeoutOption
+	if err := s.TransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+		t.Fatalf("TransportProtocolOption: %s", err)
+	}
+	if got := time.Duration(opt); got != 5*time.Second {
+		t.Errorf("TCPTimeWaitTimeoutOption = %v, want 5s", got)
+	}
+
+	// ConfigureNetwork reapplies the loader's config to the root stack on
+	// restore, overriding the value the stack already holds.
+	restoreConf := testConfig()
+	restoreConf.TCPTimeWaitTimeout = 0
+	loader := &Loader{
+		root: containerInfo{conf: restoreConf},
+	}
+	loader.mu.Lock()
+	err = loader.ConfigureNetwork(inetStack)
+	loader.mu.Unlock()
+	if err != nil {
+		t.Fatalf("ConfigureNetwork(): %v", err)
+	}
+	if err := s.TransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+		t.Fatalf("TransportProtocolOption after ConfigureNetwork: %s", err)
+	}
+	if got := time.Duration(opt); got != 0 {
+		t.Errorf("TCPTimeWaitTimeoutOption after ConfigureNetwork = %v, want 0s", got)
+	}
+}
+
 func TestCreateLinksAndRoutesExternalLoopback(t *testing.T) {
 	proxyIPv4 := netip.AddrFrom4([4]byte{10, 0, 0, 2})
 	proxyIPv6 := netip.AddrFrom16([16]byte{0: 0xfd, 15: 0x2})

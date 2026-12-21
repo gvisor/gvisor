@@ -1089,9 +1089,12 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 	}
 
 	if eps, ok := s.(*netstack.Stack); ok {
-		// A stack restored from a checkpoint has the setting it was saved
-		// with.
+		// A root stack restored from a checkpoint has the settings it was
+		// saved with.
 		if err := setTCPDelayedACK(eps.Stack, l.root.conf.TCPDelayedACK); err != nil {
+			return err
+		}
+		if err := setTCPTimeWaitTimeout(eps.Stack, l.root.conf.TCPTimeWaitTimeout); err != nil {
 			return err
 		}
 	}
@@ -2597,6 +2600,9 @@ func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack,
 	if err := setTCPDelayedACK(s.Stack, c.tcpDelayedACK); err != nil {
 		return nil, err
 	}
+	if err := setTCPTimeWaitTimeout(s.Stack, c.tcpTimeWaitTimeout); err != nil {
+		return nil, err
+	}
 
 	return s, nil
 }
@@ -2610,6 +2616,15 @@ func setTCPDelayedACK(s *stack.Stack, mode config.TCPDelayedACK) error {
 	return nil
 }
 
+// setTCPTimeWaitTimeout sets tcpip.TCPTimeWaitTimeoutOption on s.
+func setTCPTimeWaitTimeout(s *stack.Stack, timeout gtime.Duration) error {
+	opt := tcpip.TCPTimeWaitTimeoutOption(timeout)
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+		return fmt.Errorf("SetTransportProtocolOption(%d, &%T(%v)): %s", tcp.ProtocolNumber, opt, timeout, err)
+	}
+	return nil
+}
+
 // sandboxNetstackCreator implements inet.NetworkStackCreator and
 // inet.RestoreNetworkStackCreator.
 //
@@ -2619,6 +2634,7 @@ type sandboxNetstackCreator struct {
 	allowPacketEndpointWrite bool
 	allowLiveTCPMigration    bool
 	tcpDelayedACK            config.TCPDelayedACK
+	tcpTimeWaitTimeout       gtime.Duration
 	uid                      uniqueid.Provider
 }
 
@@ -2630,6 +2646,7 @@ func newSandboxNetstackCreator(conf *config.Config, clock tcpip.Clock, uid uniqu
 		allowPacketEndpointWrite: conf.AllowPacketEndpointWrite,
 		allowLiveTCPMigration:    conf.AllowLiveTCPMigration,
 		tcpDelayedACK:            conf.TCPDelayedACK,
+		tcpTimeWaitTimeout:       conf.TCPTimeWaitTimeout,
 		uid:                      uid,
 	}
 }

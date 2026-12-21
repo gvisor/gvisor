@@ -11291,6 +11291,111 @@ func TestCloseWithPendingDataCwndFull(t *testing.T) {
 	)
 }
 
+func TestTCPTimeWaitZeroTimeout(t *testing.T) {
+	// NullClock never fires timers, so reaching StateClose proves the endpoint
+	// closed synchronously on entering TIME_WAIT.
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    &faketime.NullClock{},
+	})
+	defer c.Cleanup()
+
+	opt := tcpip.TCPTimeWaitTimeoutOption(0)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+		t.Fatalf("SetTransportProtocolOption: %s", err)
+	}
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+	localPort := c.Port
+
+	we, hupCh := waiter.NewChannelEntry(waiter.EventHUp)
+	c.WQ.EventRegister(&we)
+	defer c.WQ.EventUnregister(&we)
+
+	closedBefore := c.Stack().Stats().TCP.EstablishedClosed.Value()
+
+	c.EP.Close()
+	b := c.GetPacket()
+	defer b.Release()
+	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	checker.IPv4(t, b,
+		checker.PayloadLen(header.TCPMinimumSize),
+		checker.TCP(
+			checker.DstPort(context.TestPort),
+			checker.TCPSeqNum(uint32(c.IRS)+1),
+			checker.TCPAckNum(uint32(iss)),
+			checker.TCPFlags(header.TCPFlagAck|header.TCPFlagFin),
+		),
+	)
+
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: localPort,
+		Flags:   header.TCPFlagAck | header.TCPFlagFin,
+		SeqNum:  iss,
+		AckNum:  c.IRS.Add(2),
+		RcvWnd:  30000,
+	})
+	ack := c.GetPacket()
+	defer ack.Release()
+	checker.IPv4(t, ack,
+		checker.PayloadLen(header.TCPMinimumSize),
+		checker.TCP(
+			checker.DstPort(context.TestPort),
+			checker.TCPSeqNum(uint32(c.IRS)+2),
+			checker.TCPAckNum(uint32(iss)+1),
+			checker.TCPFlags(header.TCPFlagAck),
+		),
+	)
+
+	select {
+	case <-hupCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for close notification")
+	}
+
+	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateClose; got != want {
+		t.Errorf("endpoint state = %s, want %s", got, want)
+	}
+	if got := c.Stack().Stats().TCP.CurrentConnected.Value(); got != 0 {
+		t.Errorf("CurrentConnected = %d, want 0", got)
+	}
+	if got := c.Stack().Stats().TCP.EstablishedClosed.Value(); got != closedBefore+1 {
+		t.Errorf("EstablishedClosed = %d, want %d", got, closedBefore+1)
+	}
+
+	// Local port must be immediately reusable without SO_REUSEADDR.
+	var wq waiter.Queue
+	ep, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %s", err)
+	}
+	defer ep.Close()
+	if err := ep.Bind(tcpip.FullAddress{Port: localPort}); err != nil {
+		t.Errorf("Bind(%d) after zero-timeout active close failed: %s", localPort, err)
+	}
+
+	// A retransmitted FIN on the closed tuple gets a RST.
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: localPort,
+		Flags:   header.TCPFlagAck | header.TCPFlagFin,
+		SeqNum:  iss,
+		AckNum:  c.IRS.Add(2),
+		RcvWnd:  30000,
+	})
+	rst := c.GetPacket()
+	defer rst.Release()
+	checker.IPv4(t, rst,
+		checker.PayloadLen(header.TCPMinimumSize),
+		checker.TCP(
+			checker.DstPort(context.TestPort),
+			checker.TCPSeqNum(uint32(c.IRS)+2),
+			checker.TCPFlags(header.TCPFlagRst),
+		),
+	)
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
