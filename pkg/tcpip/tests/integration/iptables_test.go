@@ -4381,3 +4381,131 @@ func TestOutputDNATReroutesByDestination(t *testing.T) {
 		})
 	}
 }
+
+// TestRedirectedConnectionOriginalDst checks that a TCP connection that nat
+// OUTPUT redirects to a listener reports its original destination through
+// OriginalDestinationOption (SO_ORIGINAL_DST) asked with IPv4, also when an
+// IPv4 connection arrives on a dual-stack IPv6 listener, as for Istio
+// ambient's ztunnel. Asked with IPv6, the IPv4 connection has no original
+// destination, as SOL_IPV6 has none for it.
+func TestRedirectedConnectionOriginalDst(t *testing.T) {
+	const (
+		loopbackNICID = 1
+		ethNICID      = 2
+		servicePort   = 443
+		listenerPort  = 15001
+	)
+	serviceAddr := netip.AddrFrom4([4]byte{10, 43, 0, 1})
+
+	tests := []struct {
+		name     string
+		netProto tcpip.NetworkProtocolNumber
+	}{
+		{name: "IPv4 listener", netProto: ipv4.ProtocolNumber},
+		{name: "dual-stack listener", netProto: ipv6.ProtocolNumber},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+				HandleLocal:        true,
+			})
+			defer s.Destroy()
+			if err := s.CreateNIC(loopbackNICID, loopback.New()); err != nil {
+				t.Fatalf("CreateNIC(%d, _): %s", loopbackNICID, err)
+			}
+			if err := s.CreateNIC(ethNICID, channel.New(1, header.IPv4MinimumMTU, "")); err != nil {
+				t.Fatalf("CreateNIC(%d, _): %s", ethNICID, err)
+			}
+			for _, a := range []struct {
+				nicID tcpip.NICID
+				addr  netip.Prefix
+			}{
+				{loopbackNICID, netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8)},
+				{ethNICID, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, 1}), 24)},
+			} {
+				protocolAddr := tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: a.addr}
+				if err := s.AddProtocolAddress(a.nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", a.nicID, protocolAddr, err)
+				}
+			}
+			s.SetRouteTable([]tcpip.Route{
+				{Destination: header.IPv4LoopbackSubnet, NIC: loopbackNICID},
+				{Destination: header.IPv4EmptySubnet, NIC: ethNICID},
+			})
+			setupNAT(t, s, ipv4.ProtocolNumber, stack.Output, stack.IPHeaderFilter{
+				Protocol:      tcp.ProtocolNumber,
+				CheckProtocol: true,
+				Dst:           serviceAddr,
+				DstMask:       netip.AddrFrom4([4]byte{255, 255, 255, 255}),
+			}, &stack.RedirectTarget{NetworkProtocol: ipv4.ProtocolNumber, Port: listenerPort})
+
+			var lwq waiter.Queue
+			lwe, lch := waiter.NewChannelEntry(waiter.ReadableEvents)
+			lwq.EventRegister(&lwe)
+			defer lwq.EventUnregister(&lwe)
+			listener, err := s.NewEndpoint(tcp.ProtocolNumber, test.netProto, &lwq)
+			if err != nil {
+				t.Fatalf("NewEndpoint(%d, %d, _): %s", tcp.ProtocolNumber, test.netProto, err)
+			}
+			defer listener.Close()
+			if err := listener.Bind(tcpip.FullAddress{Port: listenerPort}); err != nil {
+				t.Fatalf("listener.Bind(_): %s", err)
+			}
+			if err := listener.Listen(1); err != nil {
+				t.Fatalf("listener.Listen(1): %s", err)
+			}
+
+			var cwq waiter.Queue
+			cwe, cch := waiter.NewChannelEntry(waiter.WritableEvents)
+			cwq.EventRegister(&cwe)
+			defer cwq.EventUnregister(&cwe)
+			client, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &cwq)
+			if err != nil {
+				t.Fatalf("NewEndpoint(%d, %d, _): %s", tcp.ProtocolNumber, ipv4.ProtocolNumber, err)
+			}
+			defer client.Close()
+			{
+				err := client.Connect(tcpip.FullAddress{Addr: serviceAddr, Port: servicePort})
+				if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+					t.Fatalf("client.Connect(_) = %v, want %s", err, &tcpip.ErrConnectStarted{})
+				}
+			}
+			select {
+			case <-cch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for the connection")
+			}
+			if err := client.LastError(); err != nil {
+				t.Fatalf("client.LastError(): %s", err)
+			}
+
+			accepted, _, err := listener.Accept(nil)
+			if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+				<-lch
+				accepted, _, err = listener.Accept(nil)
+			}
+			if err != nil {
+				t.Fatalf("listener.Accept(nil): %s", err)
+			}
+			defer accepted.Close()
+
+			got := tcpip.OriginalDestinationOption{NetProto: ipv4.ProtocolNumber}
+			if err := accepted.GetSockOpt(&got); err != nil {
+				t.Fatalf("accepted.GetSockOpt(OriginalDestinationOption IPv4): %s", err)
+			}
+			if want := (tcpip.OriginalDestinationOption{NetProto: ipv4.ProtocolNumber, Addr: serviceAddr, Port: servicePort}); got != want {
+				t.Errorf("got OriginalDestinationOption IPv4 = %+v, want %+v", got, want)
+			}
+
+			if test.netProto == ipv6.ProtocolNumber {
+				got6 := tcpip.OriginalDestinationOption{NetProto: ipv6.ProtocolNumber}
+				err := accepted.GetSockOpt(&got6)
+				if _, ok := err.(*tcpip.ErrNoSuchFile); !ok {
+					t.Errorf("got accepted.GetSockOpt(OriginalDestinationOption IPv6) = %v, %+v, want %s", err, got6, &tcpip.ErrNoSuchFile{})
+				}
+			}
+		})
+	}
+}

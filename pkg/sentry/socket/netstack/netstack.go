@@ -1583,12 +1583,14 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 			return nil, syserr.ErrInvalidArgument
 		}
 
-		var v tcpip.OriginalDestinationOption
+		// Look the connection up with the protocol of this level, so that an
+		// IPv4 connection on a dual-stack socket answers only at SOL_IP.
+		v := tcpip.OriginalDestinationOption{NetProto: header.IPv6ProtocolNumber}
 		if err := ep.GetSockOpt(&v); err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
 
-		a, _ := socket.ConvertAddress(linux.AF_INET6, tcpip.FullAddress(v))
+		a, _ := socket.ConvertAddress(linux.AF_INET6, tcpip.FullAddress{Addr: v.Addr, Port: v.Port})
 		return a.(*linux.SockAddrInet6), nil
 
 	case linux.IP6T_SO_GET_INFO:
@@ -1821,12 +1823,14 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 			return nil, syserr.ErrInvalidArgument
 		}
 
-		var v tcpip.OriginalDestinationOption
+		// Look the connection up with the protocol of this level, so that an
+		// IPv4 connection on a dual-stack socket answers only at SOL_IP.
+		v := tcpip.OriginalDestinationOption{NetProto: header.IPv4ProtocolNumber}
 		if err := ep.GetSockOpt(&v); err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
 
-		a, _ := socket.ConvertAddress(linux.AF_INET, tcpip.FullAddress(v))
+		a, _ := socket.ConvertAddress(linux.AF_INET, tcpip.FullAddress{Addr: v.Addr, Port: v.Port})
 		return a.(*linux.SockAddrInet), nil
 
 	case linux.IPT_SO_GET_INFO:

@@ -2381,15 +2381,17 @@ func (e *Endpoint) GetSockOpt(opt tcpip.GettableSocketOption) tcpip.Error {
 	case *tcpip.OriginalDestinationOption:
 		e.LockUser()
 		ipt := e.stack.IPTables()
-		addr, port, err := ipt.OriginalDst(e.TransportEndpointInfo.ID, e.NetProto, ProtocolNumber)
+		netProto := o.NetProto
+		if netProto == 0 {
+			netProto = e.NetProto
+		}
+		addr, port, err := ipt.OriginalDst(e.TransportEndpointInfo.ID, netProto, ProtocolNumber)
 		e.UnlockUser()
 		if err != nil {
 			return err
 		}
-		*o = tcpip.OriginalDestinationOption{
-			Addr: addr,
-			Port: port,
-		}
+		o.Addr = addr
+		o.Port = port
 
 	default:
 		return &tcpip.ErrUnknownProtocolOption{}
