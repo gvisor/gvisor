@@ -5,28 +5,6 @@ package(
     licenses = ["notice"],
 )
 
-go_library(
-    name = "secfuzz",
-    testonly = 1,
-    srcs = [
-        "secfuzz.go",
-        "secfuzz_covermeup.go",
-        "secfuzz_nocoverageguidance.go",
-    ],
-    importpath = "gvisor.dev/gvisor/test/secfuzz",
-    visibility = [
-        "//:sandbox",
-    ],
-    deps = [
-        "//pkg/abi/linux",
-        "//pkg/abi/sentry",
-        "//pkg/atomicbitops",
-        "//pkg/bpf",
-        "//pkg/seccomp",
-        "//pkg/sync",
-    ],
-)
-
 genrule(
     name = "secfuzz_covermeup",
     srcs = ["secfuzz_covermeup.tmpl.go"],
@@ -48,4 +26,26 @@ genrule(
         "  < $(execpath :secfuzz_covermeup.tmpl.go)" +
         "  > $@"
     ),
+)
+
+go_library(
+    name = "secfuzz",
+    testonly = 1,
+    srcs = [
+        "secfuzz.go",
+        "secfuzz_covermeup.go",
+        "secfuzz_nocoverageguidance.go",
+    ],
+    importpath = "gvisor.dev/gvisor/test/secfuzz",
+    visibility = [
+        "//:sandbox",
+    ],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/abi/sentry",
+        "//pkg/atomicbitops",
+        "//pkg/bpf",
+        "//pkg/seccomp",
+        "//pkg/sync",
+    ],
 )

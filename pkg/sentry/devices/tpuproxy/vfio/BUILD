@@ -5,6 +5,34 @@ package(default_applicable_licenses = ["//:license"])
 
 licenses(["notice"])
 
+go_template_instance(
+    name = "devaddr_range",
+    out = "devaddr_range.go",
+    package = "vfio",
+    prefix = "DevAddr",
+    template = "//pkg/segment:generic_range",
+    types = {
+        "T": "uint64",
+    },
+)
+
+go_template_instance(
+    name = "devaddr_set",
+    out = "devaddr_set.go",
+    imports = {
+        "mm": "gvisor.dev/gvisor/pkg/sentry/mm",
+    },
+    package = "vfio",
+    prefix = "DevAddr",
+    template = "//pkg/segment:generic_set",
+    types = {
+        "Key": "uint64",
+        "Range": "DevAddrRange",
+        "Value": "mm.PinnedRange",
+        "Functions": "devAddrSetFuncs",
+    },
+)
+
 go_library(
     name = "vfio",
     srcs = [
@@ -47,34 +75,6 @@ go_library(
         "//pkg/waiter",
         "@org_golang_x_sys//unix:go_default_library",
     ],
-)
-
-go_template_instance(
-    name = "devaddr_range",
-    out = "devaddr_range.go",
-    package = "vfio",
-    prefix = "DevAddr",
-    template = "//pkg/segment:generic_range",
-    types = {
-        "T": "uint64",
-    },
-)
-
-go_template_instance(
-    name = "devaddr_set",
-    out = "devaddr_set.go",
-    imports = {
-        "mm": "gvisor.dev/gvisor/pkg/sentry/mm",
-    },
-    package = "vfio",
-    prefix = "DevAddr",
-    template = "//pkg/segment:generic_set",
-    types = {
-        "Key": "uint64",
-        "Range": "DevAddrRange",
-        "Value": "mm.PinnedRange",
-        "Functions": "devAddrSetFuncs",
-    },
 )
 
 go_test(

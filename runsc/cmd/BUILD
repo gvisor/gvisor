@@ -50,7 +50,6 @@ go_library(
         "wait.go",
         "write_control.go",
     ],
-    force_add_state_pkg = True,
     visibility = ["//runsc:__subpackages__"],
     deps = [
         "//pkg/cleanup",

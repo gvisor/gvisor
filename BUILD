@@ -318,6 +318,12 @@ go_export(
 # gazelle:map_kind go_library go_library //tools:defs.bzl
 # gazelle:map_kind go_test go_test //tools:defs.bzl
 #
+# Keep the proto_library load, which gazelle rewrites even with proto disabled.
+# gazelle:map_kind proto_library proto_library //tools:defs.bzl
+#
+# Keep files behind these build tags. fuzz is left out: its files are templates.
+# gazelle:build_tags asan,check_invariants,checkescape_binary,checklocks,debug,kcov,kvm_profiling,lockdep,network_plugins,opensource,sentry_profiling,systrap_profiling,xdp
+#
 # proto_library is a macro whose Go targets gazelle cannot see.
 # gazelle:proto disable_global
 # gazelle:resolve_regexp go ^gvisor\.dev/gvisor/(.+)/([^/]+)_go_proto$ //$1:${2}_go_proto
@@ -327,6 +333,9 @@ go_export(
 # gazelle:exclude pkg/eventchannel
 # gazelle:exclude pkg/metric
 # gazelle:exclude pkg/sentry/strace
+#
+# Macros in images/ declare duplicate target names.
+# gazelle:exclude images
 gazelle(name = "gazelle")
 
 # Gazelle indexes go_library rules by importpath, which unmigrated BUILD files

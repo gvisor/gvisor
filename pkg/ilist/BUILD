@@ -6,20 +6,20 @@ package(
     licenses = ["notice"],
 )
 
-go_library(
-    name = "ilist",
-    srcs = [
-        "interface_list.go",
-    ],
-    visibility = ["//visibility:public"],
-)
-
 go_template_instance(
     name = "interface_list",
     out = "interface_list.go",
     package = "ilist",
     template = ":generic_list",
     types = {},
+)
+
+go_library(
+    name = "ilist",
+    srcs = [
+        "interface_list.go",
+    ],
+    visibility = ["//visibility:public"],
 )
 
 # This list is used for benchmarking.
@@ -80,20 +80,20 @@ go_template_instance(
     },
 )
 
-go_library(
-    name = "ring",
-    srcs = [
-        "interface_ring.go",
-    ],
-    visibility = ["//visibility:public"],
-)
-
 go_template_instance(
     name = "interface_ring",
     out = "interface_ring.go",
     package = "ring",
     template = ":generic_ring",
     types = {},
+)
+
+go_library(
+    name = "ring",
+    srcs = [
+        "interface_ring.go",
+    ],
+    visibility = ["//visibility:public"],
 )
 
 go_test(
