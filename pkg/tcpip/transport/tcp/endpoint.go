@@ -2991,8 +2991,8 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	// local addresses.
 	if addr.Addr.IsValid() {
 		nic = e.stack.CheckLocalAddress(addr.NIC, netProto, addr.Addr)
-		// A transparent socket may bind to an address of another host, as
-		// inet_bind() allows for inet->transparent.
+		// A transparent socket may bind to an address that the stack does
+		// not own.
 		if nic == 0 && !e.ops.GetTransparent() {
 			return &tcpip.ErrBadLocalAddress{}
 		}

@@ -1184,6 +1184,14 @@ func TestPerNICExternalIPv4LoopbackTraffic(t *testing.T) {
 // ethernet NIC that owns ethAddr/24, which routes everything else.
 func newStackWithLoopbackAndEth(t *testing.T, ethAddr netip.Addr) *stack.Stack {
 	t.Helper()
+	s, _ := newStackWithLoopbackAndEthLink(t, ethAddr)
+	return s
+}
+
+// newStackWithLoopbackAndEthLink is newStackWithLoopbackAndEth, and also
+// returns the link endpoint of the NIC with ethAddr.
+func newStackWithLoopbackAndEthLink(t *testing.T, ethAddr netip.Addr) (*stack.Stack, *channel.Endpoint) {
+	t.Helper()
 	const (
 		loopbackNICID = 1
 		ethNICID      = 2
@@ -1196,7 +1204,8 @@ func newStackWithLoopbackAndEth(t *testing.T, ethAddr netip.Addr) *stack.Stack {
 	if err := s.CreateNIC(loopbackNICID, loopback.New()); err != nil {
 		t.Fatalf("CreateNIC(%d, _): %s", loopbackNICID, err)
 	}
-	if err := s.CreateNIC(ethNICID, channel.New(1, header.IPv4MinimumMTU, "")); err != nil {
+	eth := channel.New(1, header.IPv4MinimumMTU, "")
+	if err := s.CreateNIC(ethNICID, eth); err != nil {
 		t.Fatalf("CreateNIC(%d, _): %s", ethNICID, err)
 	}
 	for _, a := range []struct {
@@ -1215,7 +1224,7 @@ func newStackWithLoopbackAndEth(t *testing.T, ethAddr netip.Addr) *stack.Stack {
 		{Destination: header.IPv4LoopbackSubnet, NIC: loopbackNICID},
 		{Destination: header.IPv4EmptySubnet, NIC: ethNICID},
 	})
-	return s
+	return s, eth
 }
 
 // TestTransparentSocketBindsNonLocalAddress checks that only a socket with
@@ -1363,5 +1372,51 @@ func TestTransparentSocketSendsFromNonLocalAddress(t *testing.T) {
 			t.Errorf("got the datagram from %+v, want %+v", res.RemoteAddr, clientAddr)
 		}
 		return
+	}
+}
+
+// TestTransparentSourceStaysRemote checks that, while a transparent socket uses
+// the address of another host as its source, a packet that another socket sends
+// to that host still leaves through the NIC.
+func TestTransparentSourceStaysRemote(t *testing.T) {
+	serverAddr := tcpip.FullAddress{Addr: netip.AddrFrom4([4]byte{10, 0, 0, 1}), Port: 8080}
+	clientAddr := tcpip.FullAddress{Addr: netip.AddrFrom4([4]byte{10, 77, 0, 9}), Port: 15008}
+	s, eth := newStackWithLoopbackAndEthLink(t, serverAddr.Addr)
+	defer s.Destroy()
+
+	// A connected UDP socket keeps its route, which uses clientAddr as its
+	// local address.
+	transparent, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint(%d, %d, _): %s", udp.ProtocolNumber, ipv4.ProtocolNumber, err)
+	}
+	defer transparent.Close()
+	transparent.SocketOptions().SetTransparent(true)
+	if err := transparent.Bind(clientAddr); err != nil {
+		t.Fatalf("transparent.Bind(%+v): %s", clientAddr, err)
+	}
+	if err := transparent.Connect(serverAddr); err != nil {
+		t.Fatalf("transparent.Connect(%+v): %s", serverAddr, err)
+	}
+
+	other, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint(%d, %d, _): %s", udp.ProtocolNumber, ipv4.ProtocolNumber, err)
+	}
+	defer other.Close()
+	to := tcpip.FullAddress{Addr: clientAddr.Addr, Port: 9999}
+	var r bytes.Reader
+	r.Reset([]byte{1, 2, 3, 4, 5, 6})
+	if n, err := other.Write(&r, tcpip.WriteOptions{To: &to}); err != nil || n != 6 {
+		t.Fatalf("other.Write(_, {To: %+v}) = %d, %v, want 6, nil", to, n, err)
+	}
+
+	pkt := eth.Read()
+	if pkt == nil {
+		t.Fatalf("no packet to %s left through the NIC", to.Addr)
+	}
+	defer pkt.DecRef()
+	if got := header.IPv4(pkt.ToView().AsSlice()).DestinationAddress(); got != to.Addr {
+		t.Errorf("got a packet to %s, want %s", got, to.Addr)
 	}
 }

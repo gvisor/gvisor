@@ -477,11 +477,15 @@ var _ = socket.Socket(&sock{})
 
 // New creates a new endpoint socket.
 func New(t *kernel.Task, family int, skType linux.SockType, protocol int, queue *waiter.Queue, endpoint tcpip.Endpoint) (*vfs.FileDescription, *syserr.Error) {
+	return newWithNamespace(t, t.NetworkNamespace(), family, skType, protocol, queue, endpoint)
+}
+
+// newWithNamespace creates a new endpoint socket that belongs to namespace.
+func newWithNamespace(t *kernel.Task, namespace *inet.Namespace, family int, skType linux.SockType, protocol int, queue *waiter.Queue, endpoint tcpip.Endpoint) (*vfs.FileDescription, *syserr.Error) {
 	mnt := t.Kernel().SocketMount()
 	d := sockfs.NewDentry(t, mnt)
 	defer d.DecRef(t)
 
-	namespace := t.NetworkNamespace()
 	s := &sock{
 		Queue:     queue,
 		family:    family,
@@ -635,7 +639,9 @@ func (s *sock) Accept(t *kernel.Task, peerRequested bool, flags int, blocking bo
 		}
 	}
 
-	ns, err := New(t, s.family, s.skType, s.protocol, wq, ep)
+	// The accepted socket belongs to the network namespace of the listener,
+	// not to the one of the task that accepts it.
+	ns, err := newWithNamespace(t, s.namespace, s.family, s.skType, s.protocol, wq, ep)
 	if err != nil {
 		return 0, nil, 0, err
 	}
@@ -1473,12 +1479,15 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 
 	switch name {
 	case linux.IPV6_TRANSPARENT:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
+		// A shorter buffer gets the first outLen bytes of the int.
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetTransparent()))
-		return &v, nil
+		b := t.CopyScratchBuffer(v.SizeBytes())
+		v.MarshalUnsafe(b)
+		if len(b) > outLen {
+			b = b[:outLen]
+		}
+		bP := primitive.ByteSlice(b)
+		return &bP, nil
 
 	case linux.IPV6_CHECKSUM:
 		if outLen < sizeOfInt32 {
@@ -1817,10 +1826,15 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 		return &v, nil
 
 	case linux.IP_TRANSPARENT:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
+		// An empty buffer gets nothing, and a shorter one a single byte.
+		if outLen == 0 {
+			var b primitive.ByteSlice
+			return &b, nil
 		}
-
+		if outLen < sizeOfInt32 {
+			v := primitive.Uint8(boolToInt32(ep.SocketOptions().GetTransparent()))
+			return &v, nil
+		}
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetTransparent()))
 		return &v, nil
 
@@ -2514,7 +2528,7 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 			return syserr.ErrInvalidArgument
 		}
 		v := hostarch.ByteOrder.Uint32(optVal)
-		return setTransparent(t, ep, v != 0)
+		return s.setTransparent(t, ep, v != 0)
 
 	case linux.IPV6_CHECKSUM:
 		if len(optVal) < sizeOfInt32 {
@@ -2791,15 +2805,12 @@ func parseIntOrChar(buf []byte) (int32, *syserr.Error) {
 	return int32(buf[0]), nil
 }
 
-// setTransparent sets IP_TRANSPARENT, which IPV6_TRANSPARENT shares, as
-// do_ip_setsockopt() and do_ipv6_setsockopt() do: turning it on needs
-// CAP_NET_RAW or CAP_NET_ADMIN in the user namespace of the network namespace.
-func setTransparent(t *kernel.Task, ep commonEndpoint, v bool) *syserr.Error {
-	if v {
-		userNS := t.NetworkNamespace().UserNamespace()
-		if !t.HasCapabilityIn(linux.CAP_NET_RAW, userNS) && !t.HasCapabilityIn(linux.CAP_NET_ADMIN, userNS) {
-			return syserr.ErrNotPermitted
-		}
+// setTransparent sets IP_TRANSPARENT, which IPV6_TRANSPARENT shares. Turning
+// it on needs CAP_NET_RAW or CAP_NET_ADMIN in the user namespace that owns the
+// network namespace of the socket; turning it off needs neither.
+func (s *sock) setTransparent(t *kernel.Task, ep commonEndpoint, v bool) *syserr.Error {
+	if v && !s.HasCapability(linux.CAP_NET_RAW, t) && !s.HasCapability(linux.CAP_NET_ADMIN, t) {
+		return syserr.ErrNotPermitted
 	}
 	ep.SocketOptions().SetTransparent(v)
 	return nil
@@ -2963,7 +2974,7 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 		if err != nil {
 			return err
 		}
-		return setTransparent(t, ep, v != 0)
+		return s.setTransparent(t, ep, v != 0)
 
 	case linux.IP_RECVORIGDSTADDR:
 		if len(optVal) == 0 {

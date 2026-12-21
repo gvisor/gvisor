@@ -848,5 +848,9 @@ func (so *SocketOptions) GetTransparent() bool {
 
 // SetTransparent sets value for IP_TRANSPARENT and IPV6_TRANSPARENT.
 func (so *SocketOptions) SetTransparent(v bool) {
-	storeAtomicBool(&so.transparentEnabled, v)
+	var n uint32
+	if v {
+		n = 1
+	}
+	so.transparentEnabled.Store(n)
 }
