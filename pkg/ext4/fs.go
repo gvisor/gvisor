@@ -131,7 +131,9 @@ type Image struct {
 	activeTxGroupSnaps map[uint32]GroupDesc // lazy per-group snapshots for op rollback
 	// +checklocks:mu
 	journal *jbd2Journal
-	replayedTxs int
+	// +checklocks:mu
+	uncommittedFree map[uint64]struct{} // blocks freed in runningTx/committingTx, excluded from allocation until commit
+	replayedTxs     int
 	// +checklocks:mu
 	closed bool
 }
@@ -169,6 +171,7 @@ func OpenWithOptions(dev BlockDevice, opts OpenOptions) (*Image, error) {
 		groupInodeHint:     make([]uint32, sb.GroupCount),
 		bufCache:           newMetaBufferCache(opts.BufferCacheBlocks, sb.BlockSize),
 		scratchBlk:         make([]byte, sb.BlockSize),
+		uncommittedFree:    make(map[uint64]struct{}),
 	}
 
 	img.mu.Lock()
