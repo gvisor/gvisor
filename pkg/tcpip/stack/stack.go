@@ -2066,9 +2066,6 @@ func (s *Stack) CheckLocalAddressOnNIC(nicID tcpip.NICID, protocol tcpip.Network
 	if !ok {
 		return false
 	}
-	if nic.Spoofing() {
-		return true
-	}
 	kind, ok := nic.localAddressKind(protocol, addr)
 	return ok && kind.IsPermanent()
 }
