@@ -277,6 +277,11 @@ type Loader struct {
 	// freeOSMemory is runtimedebug.FreeOSMemory, replaced in tests.
 	freeOSMemory func()
 
+	// restoreHeapReleaseMaxDelay is the longest time that the Sentry waits
+	// for a restored application to go idle before it returns its free heap
+	// memory to the host. Tests replace it.
+	restoreHeapReleaseMaxDelay gtime.Duration
+
 	// saveMu serializes save operations. Saves can be requested concurrently:
 	// autosave in save-resume mode is triggered by any task executing the
 	// trigger syscall, and checkpoints may be requested concurrently via the
@@ -714,8 +719,9 @@ func New(args Args) (*Loader, error) {
 
 	eid := execID{cid: args.ID}
 	l := &Loader{
-		sandboxID:    args.ID,
-		freeOSMemory: runtimedebug.FreeOSMemory,
+		sandboxID:                  args.ID,
+		freeOSMemory:               runtimedebug.FreeOSMemory,
+		restoreHeapReleaseMaxDelay: 5 * gtime.Second,
 		noRootContainer: noRootContainer{
 			enabled: args.NoRootContainer,
 			exit:    make(chan struct{}),
@@ -1601,11 +1607,6 @@ func (l *Loader) Run() error {
 // before the Sentry returns its free startup heap memory to the host.
 const startupHeapReleaseIdleDelay = 250 * gtime.Millisecond
 
-// restoreHeapReleaseMaxDelay is the longest time that the Sentry waits for a
-// restored application to go idle before it returns its free heap memory to
-// the host.
-const restoreHeapReleaseMaxDelay = 5 * gtime.Second
-
 // releaseStartupHeapWhenIdle returns the free Sentry heap memory to the host
 // when the application is next idle for startupHeapReleaseIdleDelay. If
 // maxDelay is positive, the release happens no later than maxDelay after the
@@ -1779,7 +1780,7 @@ func (l *Loader) run() error {
 		// application can stay busy, so the wait for it to go idle has a
 		// limit. containerManager.onRestoreDone requests a release again
 		// when the restore is complete.
-		l.releaseStartupHeapWhenIdle(restoreHeapReleaseMaxDelay)
+		l.releaseStartupHeapWhenIdle(l.restoreHeapReleaseMaxDelay)
 	default:
 		panic(fmt.Sprintf("state=%s in Loader.run() should be impossible", l.state))
 	}
