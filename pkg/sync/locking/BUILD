@@ -8,26 +8,6 @@ package(
     licenses = ["notice"],
 )
 
-go_library(
-    name = "locking",
-    srcs = [
-        "atomicptrmap_ancestors_unsafe.go",
-        "atomicptrmap_goroutine_unsafe.go",
-        "lockdep.go",
-        "lockdep_norace.go",
-        "locking.go",
-    ],
-    marshal = False,
-    stateify = False,
-    visibility = ["//:sandbox"],
-    deps = [
-        "//pkg/gohacks",
-        "//pkg/goid",
-        "//pkg/log",
-        "//pkg/sync",
-    ],
-)
-
 go_template_instance(
     name = "atomicptrmap_goroutine",
     out = "atomicptrmap_goroutine_unsafe.go",
@@ -53,6 +33,26 @@ go_template_instance(
         "Key": "*MutexClass",
         "Value": "string",
     },
+)
+
+go_library(
+    name = "locking",
+    srcs = [
+        "atomicptrmap_ancestors_unsafe.go",
+        "atomicptrmap_goroutine_unsafe.go",
+        "lockdep.go",
+        "lockdep_norace.go",
+        "locking.go",
+    ],
+    marshal = False,
+    stateify = False,
+    visibility = ["//:sandbox"],
+    deps = [
+        "//pkg/gohacks",
+        "//pkg/goid",
+        "//pkg/log",
+        "//pkg/sync",
+    ],
 )
 
 go_template(

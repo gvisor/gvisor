@@ -5,6 +5,41 @@ package(default_applicable_licenses = ["//:license"])
 
 licenses(["notice"])
 
+declare_rwmutex(
+    name = "tree_mutex",
+    out = "tree_mutex.go",
+    package = "cgroup2fs",
+    prefix = "tree",
+)
+
+declare_rwmutex(
+    name = "tasks_mutex",
+    out = "tasks_mutex.go",
+    package = "cgroup2fs",
+    prefix = "tasks",
+)
+
+declare_mutex(
+    name = "pids_mutex",
+    out = "pids_mutex.go",
+    package = "cgroup2fs",
+    prefix = "pids",
+)
+
+declare_mutex(
+    name = "cpu_mutex",
+    out = "cpu_mutex.go",
+    package = "cgroup2fs",
+    prefix = "cpu",
+)
+
+declare_mutex(
+    name = "cpuset_mutex",
+    out = "cpuset_mutex.go",
+    package = "cgroup2fs",
+    prefix = "cpuset",
+)
+
 go_library(
     name = "cgroup2fs",
     srcs = [
@@ -57,39 +92,4 @@ go_test(
         "//pkg/context",
         "//pkg/sentry/kernel",
     ],
-)
-
-declare_rwmutex(
-    name = "tree_mutex",
-    out = "tree_mutex.go",
-    package = "cgroup2fs",
-    prefix = "tree",
-)
-
-declare_rwmutex(
-    name = "tasks_mutex",
-    out = "tasks_mutex.go",
-    package = "cgroup2fs",
-    prefix = "tasks",
-)
-
-declare_mutex(
-    name = "pids_mutex",
-    out = "pids_mutex.go",
-    package = "cgroup2fs",
-    prefix = "pids",
-)
-
-declare_mutex(
-    name = "cpu_mutex",
-    out = "cpu_mutex.go",
-    package = "cgroup2fs",
-    prefix = "cpu",
-)
-
-declare_mutex(
-    name = "cpuset_mutex",
-    out = "cpuset_mutex.go",
-    package = "cgroup2fs",
-    prefix = "cpuset",
 )

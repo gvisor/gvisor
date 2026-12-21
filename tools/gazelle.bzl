@@ -186,6 +186,7 @@ GAZELLE_PACKAGES = [
     "test/secfuzz",
     "test/trace/config",
     "test/uds",
+    "tools/autodeps/test",
     "tools/buildkite_coordinator/buildkite",
     "tools/checkaligned",
     "tools/checkescape",
