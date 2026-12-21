@@ -1945,23 +1945,35 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	if layerMask := opts.Mask &^ statInternalMask; layerMask != 0 {
 		layerVD := d.topLayer()
 		var err error
-		stat, err = fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
-			Root:  layerVD,
-			Start: layerVD,
-		}, &vfs.StatOptions{
+		stat, err = layerVD.Mount().Filesystem().Impl().StatDentry(ctx, layerVD.Dentry(), vfs.StatOptions{
 			Mask: layerMask,
 			Sync: opts.Sync,
 		})
 		if err != nil {
 			return linux.Statx{}, err
 		}
-		// The layer's STATX_ATTR_MOUNT_ROOT refers to the layer mount, not
-		// the overlay mount.
-		stat.Attributes &^= linux.STATX_ATTR_MOUNT_ROOT
-		stat.AttributesMask &^= linux.STATX_ATTR_MOUNT_ROOT
 	}
 	d.statInternalTo(ctx, &opts, &stat)
 	rp.AddMountRootAttr(&d.vfsd, &stat)
+	return stat, nil
+}
+
+// StatDentry implements vfs.FilesystemImpl.StatDentry.
+func (fs *filesystem) StatDentry(ctx context.Context, vfsd *vfs.Dentry, opts vfs.StatOptions) (linux.Statx, error) {
+	d := vfsd.Impl().(*dentry)
+	var stat linux.Statx
+	if layerMask := opts.Mask &^ statInternalMask; layerMask != 0 {
+		layerVD := d.topLayer()
+		var err error
+		stat, err = layerVD.Mount().Filesystem().Impl().StatDentry(ctx, layerVD.Dentry(), vfs.StatOptions{
+			Mask: layerMask,
+			Sync: opts.Sync,
+		})
+		if err != nil {
+			return linux.Statx{}, err
+		}
+	}
+	d.statInternalTo(ctx, &opts, &stat)
 	return stat, nil
 }
 

@@ -1868,9 +1868,13 @@ func (fs *filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 // StatAt implements vfs.FilesystemImpl.StatAt.
 func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.StatOptions) (linux.Statx, error) {
 	if rp.Done() && opts.Sync == linux.AT_STATX_DONT_SYNC {
+		d := rp.Start().Impl().(*dentry)
+		if rp.MustBeDir() && !d.isDir() {
+			return linux.Statx{}, linuxerr.ENOTDIR
+		}
 		var stat linux.Statx
-		rp.Start().Impl().(*dentry).statTo(&stat)
-		rp.AddMountRootAttr(rp.Start(), &stat)
+		d.statTo(&stat)
+		rp.AddMountRootAttr(&d.vfsd, &stat)
 		return stat, nil
 	}
 
@@ -1887,6 +1891,19 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	var stat linux.Statx
 	d.statTo(&stat)
 	rp.AddMountRootAttr(&d.vfsd, &stat)
+	return stat, nil
+}
+
+// StatDentry implements vfs.FilesystemImpl.StatDentry.
+func (fs *filesystem) StatDentry(ctx context.Context, vfsd *vfs.Dentry, opts vfs.StatOptions) (linux.Statx, error) {
+	d := vfsd.Impl().(*dentry)
+	if !d.inode.cachedMetadataAuthoritative() && opts.Sync != linux.AT_STATX_DONT_SYNC {
+		if err := d.inode.updateMetadata(ctx); err != nil {
+			return linux.Statx{}, err
+		}
+	}
+	var stat linux.Statx
+	d.statTo(&stat)
 	return stat, nil
 }
 

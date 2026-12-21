@@ -178,7 +178,10 @@ go_library(
 go_test(
     name = "overlay_test",
     size = "small",
-    srcs = ["save_restore_test.go"],
+    srcs = [
+        "save_restore_test.go",
+        "stat_test.go",
+    ],
     embed = [":overlay"],
     deps = [
         "//pkg/abi/linux",
@@ -187,6 +190,7 @@ go_test(
         "//pkg/fspath",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/pgalloc",
         "//pkg/sentry/vfs",
     ],
 )

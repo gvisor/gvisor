@@ -931,6 +931,13 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	return stat, nil
 }
 
+// StatDentry implements vfs.FilesystemImpl.StatDentry.
+func (fs *filesystem) StatDentry(ctx context.Context, d *vfs.Dentry, opts vfs.StatOptions) (linux.Statx, error) {
+	var stat linux.Statx
+	d.Impl().(*dentry).inode.statTo(&stat)
+	return stat, nil
+}
+
 // StatFSAt implements vfs.FilesystemImpl.StatFSAt.
 func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linux.Statfs, error) {
 	fs.mu.RLock()

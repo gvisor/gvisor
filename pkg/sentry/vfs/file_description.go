@@ -617,13 +617,7 @@ func (fd *FileDescription) Stat(ctx context.Context, opts StatOptions) (linux.St
 		err  error
 	)
 	if fd.opts.UseDentryMetadata {
-		vfsObj := fd.vd.mount.vfs
-		rp := vfsObj.getResolvingPath(auth.CredentialsFromContext(ctx), &PathOperation{
-			Root:  fd.vd,
-			Start: fd.vd,
-		})
-		stat, err = fd.vd.mount.fs.impl.StatAt(ctx, rp, opts)
-		rp.Release(ctx)
+		stat, err = fd.vd.mount.fs.impl.StatDentry(ctx, fd.vd.dentry, opts)
 	} else {
 		stat, err = fd.impl.Stat(ctx, opts)
 	}

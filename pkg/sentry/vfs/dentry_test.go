@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 type dentryTestFilesystemType struct{}
@@ -391,4 +392,182 @@ func TestDotDotBeneathRaceWithRename(t *testing.T) {
 			t.Fatalf("walk: got error %v, want %v", err, linuxerr.EAGAIN)
 		}
 	})
+}
+
+type statDentryTestFS struct {
+	dentryTestFilesystem
+	statAtCalls     int
+	statDentryCalls int
+	root            *dentryTestDentry
+	child           *dentryTestDentry
+}
+
+func (fs *statDentryTestFS) GetDentryAt(_ context.Context, rp *ResolvingPath, _ GetDentryOptions) (*Dentry, error) {
+	if rp.Done() {
+		rp.Start().IncRef()
+		return rp.Start(), nil
+	}
+	if rp.Component() == "child" {
+		rp.Advance()
+		fs.child.IncRef()
+		return fs.child.dentry(), nil
+	}
+	return nil, linuxerr.ENOENT
+}
+
+func (fs *statDentryTestFS) StatAt(ctx context.Context, rp *ResolvingPath, opts StatOptions) (linux.Statx, error) {
+	fs.statAtCalls++
+	if rp.MustBeDir() && rp.Start() == fs.child.dentry() {
+		return linux.Statx{}, linuxerr.ENOTDIR
+	}
+	stat, err := fs.StatDentry(ctx, rp.Start(), opts)
+	if err != nil {
+		return linux.Statx{}, err
+	}
+	rp.AddMountRootAttr(rp.Start(), &stat)
+	return stat, nil
+}
+
+func (fs *statDentryTestFS) StatDentry(_ context.Context, d *Dentry, _ StatOptions) (linux.Statx, error) {
+	fs.statDentryCalls++
+	mode := uint16(linux.S_IFDIR | 0755)
+	if d == fs.child.dentry() {
+		mode = linux.S_IFREG | 0644
+	}
+	return linux.Statx{
+		Mask: linux.STATX_TYPE | linux.STATX_MODE,
+		Mode: mode,
+	}, nil
+}
+
+type statDentryTestFD struct {
+	vfsfd FileDescription
+	FileDescriptionDefaultImpl
+	DentryMetadataFileDescriptionImpl
+	NoLockFD
+}
+
+func (fd *statDentryTestFD) Release(context.Context) {}
+
+type statDentryTestFSType struct {
+	dentryTestFilesystemType
+	lastFS *statDentryTestFS
+}
+
+func (fstype *statDentryTestFSType) GetFilesystem(ctx context.Context, vfsObj *VirtualFilesystem, creds *auth.Credentials, source string, opts GetFilesystemOptions) (*Filesystem, *Dentry, error) {
+	fs := &statDentryTestFS{
+		root:  newDentryTestDentry(),
+		child: newDentryTestDentry(),
+	}
+	fs.vfsfs.Init(vfsObj, fstype, fs)
+	fstype.lastFS = fs
+	return &fs.vfsfs, fs.root.dentry(), nil
+}
+
+func TestStatDentryFastPath(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	t.Cleanup(func() { mf.Destroy() })
+	creds := auth.CredentialsFromContext(ctx)
+	vfsObj := &VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS.Init: %v", err)
+	}
+	defer vfsObj.Release(ctx)
+
+	fsType := &statDentryTestFSType{}
+	vfsObj.MustRegisterFilesystemType("statdentrytest", fsType, &RegisterFilesystemTypeOptions{
+		AllowUserMount: true,
+	})
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "statdentrytest", &MountOptions{}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace: %v", err)
+	}
+	defer mntns.DecRef(ctx)
+	ctx = WithMountNamespace(ctx, mntns)
+
+	fs := fsType.lastFS
+	defer fs.child.DecRef(ctx)
+	rootVD := mntns.Root(ctx)
+	defer rootVD.DecRef(ctx)
+	mnt := rootVD.Mount()
+	childVD := MakeVirtualDentry(mnt, fs.child.dentry())
+	opts := StatOptions{Mask: linux.STATX_TYPE | linux.STATX_MNT_ID}
+
+	// 1. Empty-path StatAt uses StatDentry and sets mount-root and MntID.
+	rootStat, err := vfsObj.StatAt(ctx, creds, &PathOperation{Root: rootVD, Start: rootVD}, &opts)
+	if err != nil {
+		t.Fatalf("StatAt(root): %v", err)
+	}
+	if rootStat.Attributes&linux.STATX_ATTR_MOUNT_ROOT == 0 || rootStat.AttributesMask&linux.STATX_ATTR_MOUNT_ROOT == 0 || rootStat.MntID != mnt.ID {
+		t.Errorf("StatAt(root) = (attrs=%#x mask=%#x mnt=%d), want MOUNT_ROOT and mnt %d", rootStat.Attributes, rootStat.AttributesMask, rootStat.MntID, mnt.ID)
+	}
+	childStat, err := vfsObj.StatAt(ctx, creds, &PathOperation{Root: rootVD, Start: childVD}, &opts)
+	if err != nil {
+		t.Fatalf("StatAt(child): %v", err)
+	}
+	if childStat.Attributes&linux.STATX_ATTR_MOUNT_ROOT != 0 || childStat.AttributesMask&linux.STATX_ATTR_MOUNT_ROOT == 0 || childStat.MntID != mnt.ID {
+		t.Errorf("StatAt(child) = (attrs=%#x mask=%#x mnt=%d), want !MOUNT_ROOT and mnt %d", childStat.Attributes, childStat.AttributesMask, childStat.MntID, mnt.ID)
+	}
+	if fs.statAtCalls != 0 || fs.statDentryCalls != 2 {
+		t.Fatalf("after empty-path StatAt: StatAt=%d StatDentry=%d, want 0 and 2", fs.statAtCalls, fs.statDentryCalls)
+	}
+
+	// 2. FileDescription.Stat (UseDentryMetadata) and opathFD.Stat use StatDentry.
+	var metaFD statDentryTestFD
+	if err := metaFD.vfsfd.Init(&metaFD, linux.O_RDONLY, creds, mnt, fs.root.dentry(), &FileDescriptionOptions{UseDentryMetadata: true}); err != nil {
+		t.Fatalf("metaFD.Init: %v", err)
+	}
+	defer metaFD.vfsfd.DecRef(ctx)
+	fdStat, err := metaFD.vfsfd.Stat(ctx, opts)
+	if err != nil || fdStat.Attributes&linux.STATX_ATTR_MOUNT_ROOT == 0 || fdStat.MntID != mnt.ID {
+		t.Fatalf("UseDentryMetadata Stat = (attrs=%#x mnt=%d err=%v)", fdStat.Attributes, fdStat.MntID, err)
+	}
+	opathFD, err := vfsObj.OpenAt(ctx, creds, &PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse("child")}, &OpenOptions{Flags: linux.O_PATH})
+	if err != nil {
+		t.Fatalf("OpenAt(O_PATH): %v", err)
+	}
+	defer opathFD.DecRef(ctx)
+	opathStat, err := opathFD.Stat(ctx, opts)
+	if err != nil || opathStat.Attributes&linux.STATX_ATTR_MOUNT_ROOT != 0 || opathStat.MntID != mnt.ID {
+		t.Fatalf("O_PATH Stat = (attrs=%#x mnt=%d err=%v)", opathStat.Attributes, opathStat.MntID, err)
+	}
+	if fs.statAtCalls != 0 || fs.statDentryCalls != 4 {
+		t.Fatalf("after FD Stat: StatAt=%d StatDentry=%d, want 0 and 4", fs.statAtCalls, fs.statDentryCalls)
+	}
+
+	// 3. Trailing slash (Path.Dir == true) falls back to StatAt for ENOTDIR check.
+	if _, err := vfsObj.StatAt(ctx, creds, &PathOperation{Root: rootVD, Start: childVD, Path: fspath.Path{Dir: true}}, &opts); !errors.Is(err, linuxerr.ENOTDIR) {
+		t.Fatalf("StatAt(child, Dir=true) = %v, want ENOTDIR", err)
+	}
+	if fs.statAtCalls != 1 {
+		t.Fatalf("after Dir=true StatAt: StatAt=%d, want 1", fs.statAtCalls)
+	}
+
+	// 4. Mount promise on Start falls back to StatAt so the promise is honored.
+	overFS := &statDentryTestFS{root: newDentryTestDentry(), child: newDentryTestDentry()}
+	overFS.vfsfs.Init(vfsObj, fsType, overFS)
+	overMnt := vfsObj.NewDisconnectedMount(&overFS.vfsfs, overFS.root.dentry(), &MountOptions{})
+	overFS.vfsfs.DecRef(ctx)
+	defer overMnt.DecRef(ctx)
+	defer overFS.child.DecRef(ctx)
+	if err := vfsObj.RegisterMountPromise(rootVD, MountPromiseOptions{}); err != nil {
+		t.Fatalf("RegisterMountPromise: %v", err)
+	}
+	rootVD.IncRef()
+	vfsObj.mountMu.Lock()
+	vfsObj.mounts.seq.BeginWrite()
+	rootVD.dentry.mu.Lock()
+	vfsObj.connectLocked(overMnt, rootVD, mntns)
+	rootVD.dentry.mu.Unlock()
+	vfsObj.mounts.seq.EndWrite()
+	vfsObj.mountMu.Unlock()
+
+	mpStat, err := vfsObj.StatAt(ctx, creds, &PathOperation{Root: rootVD, Start: rootVD}, &opts)
+	if err != nil {
+		t.Fatalf("StatAt(mount promise): %v", err)
+	}
+	if mpStat.MntID != overMnt.ID || overFS.statAtCalls != 1 {
+		t.Errorf("StatAt(mount promise): MntID=%d (want %d), overFS.statAtCalls=%d (want 1)", mpStat.MntID, overMnt.ID, overFS.statAtCalls)
+	}
 }
