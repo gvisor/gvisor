@@ -18,6 +18,7 @@ package pipe
 import (
 	"fmt"
 	"io"
+	"math/bits"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -256,6 +257,14 @@ func (p *Pipe) consumeLocked(n int64) {
 	p.size -= n
 }
 
+// freePagesLocked returns the size of the whole pages that are free. Like Linux,
+// a splice from another file and poll need a whole page. A write can use less.
+//
+// +checklocks:p.mu
+func (p *Pipe) freePagesLocked() int64 {
+	return int64(hostarch.PageRoundDown(uint64(p.max - p.size)))
+}
+
 // writeLocked passes a safemem.BlockSeq representing the first count bytes of
 // unused space in the pipe to f and returns the result. If fewer than count
 // bytes are free, the safemem.BlockSeq passed to f will be less than count
@@ -424,7 +433,7 @@ func (p *Pipe) rReadiness(initialWriters int32) waiter.EventMask {
 // +checklocks:p.mu
 func (p *Pipe) wReadinessLocked() waiter.EventMask {
 	ready := waiter.EventMask(0)
-	if p.HasWriters() && p.size < p.max {
+	if p.HasWriters() && p.freePagesLocked() > 0 {
 		ready |= waiter.WritableEvents
 	}
 	if !p.HasReaders() {
@@ -483,11 +492,19 @@ func (p *Pipe) SetFifoSize(size int64) (int64, error) {
 	if size > MaximumPipeSize {
 		return 0, linuxerr.EPERM
 	}
+	// Round up to a power of two pages, like Linux.
+	pageSize := int64(hostarch.PageSize)
+	size = pageSize << bits.Len64(uint64((size-1)/pageSize))
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if size < p.size {
+		p.mu.Unlock()
 		return 0, linuxerr.EBUSY
 	}
+	grew := size > p.max
 	p.max = size
+	p.mu.Unlock()
+	if grew {
+		p.queue.Notify(waiter.WritableEvents)
+	}
 	return size, nil
 }

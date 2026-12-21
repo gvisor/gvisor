@@ -103,6 +103,7 @@ func read(t *kernel.Task, file *vfs.FileDescription, dst usermem.IOSequence, opt
 	}
 
 	total := n
+	opts.Blocking = true
 	for {
 		// Shorten dst to reflect bytes previously read.
 		dst = dst.DropFirst(int(n))
