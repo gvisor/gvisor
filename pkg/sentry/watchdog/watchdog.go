@@ -258,7 +258,9 @@ func (w *Watchdog) waitForStart() {
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeWatchdogStuckStartup)
 
 	var buf bytes.Buffer
+	// LINT.IfChange
 	fmt.Fprintf(&buf, "Watchdog.Start() not called within %s", w.StartupTimeout)
+	// LINT.ThenChange(../../../test/runner/main.go)
 	var stuckTasks map[int64]struct{}
 	forceStackDump := false
 	w.doAction(w.StartupTimeoutAction, forceStackDump, stuckTasks, &buf)
