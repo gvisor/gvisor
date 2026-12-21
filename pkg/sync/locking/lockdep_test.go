@@ -157,3 +157,12 @@ func TestUnknownLock(t *testing.T) {
 	m2.NestedUnlock(testLockM2)
 	t.Error("An unknown lock has not been detected.")
 }
+
+func TestRWMutexLockBypass(t *testing.T) {
+	m1 := test2RWMutex{}
+	m2 := test2RWMutex{}
+	m1.Lock()
+	m2.LockBypass()
+	m2.UnlockBypass()
+	m1.Unlock()
+}

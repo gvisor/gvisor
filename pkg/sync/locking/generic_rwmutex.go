@@ -95,6 +95,18 @@ func (m *RWMutex) NestedRUnlock(i lockNameIndex) {
 	locking.DelGLock(genericMarkIndex, int(i)) // escapes: lockdep.
 }
 
+// LockBypass locks m without executing the validator.
+// +checklocksignore
+func (m *RWMutex) LockBypass() {
+	m.mu.Lock()
+}
+
+// UnlockBypass undoes a single LockBypass call.
+// +checklocksignore
+func (m *RWMutex) UnlockBypass() {
+	m.mu.Unlock()
+}
+
 // RLockBypass locks m for reading without executing the validator.
 // +checklocksignore
 func (m *RWMutex) RLockBypass() {
