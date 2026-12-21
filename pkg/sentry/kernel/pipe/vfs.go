@@ -186,6 +186,12 @@ type VFSPipeFD struct {
 	//
 	// +checklocks:pipe.mu
 	lastAddr hostarch.Addr
+
+	// full is true if the pipe has no space for another write with the same
+	// count as the last one by a VFSPipeFD.(usermem.IO) method.
+	//
+	// +checklocks:pipe.mu
+	full bool
 }
 
 // Pipe returns the underlying Pipe object.
@@ -321,30 +327,35 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 	return n, err
 }
 
-// SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
-func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64) (int64, error) {
+// SpliceFromNonPipe performs a splice operation from a non-pipe file to fd. If
+// it returns ErrWouldBlock, full tells which file is not ready: fd if full is
+// true, and in otherwise.
+func (fd *VFSPipeFD) SpliceFromNonPipe(
+	ctx context.Context,
+	in *vfs.FileDescription,
+	off, count int64,
+	opts vfs.ReadOptions,
+) (n int64, full bool, err error) {
 	dst := usermem.IOSequence{
 		IO:    fd,
 		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(count)}),
 	}
 
-	var (
-		n   int64
-		err error
-	)
 	fd.pipe.mu.Lock()
 	fd.lastAddr = 0
+	fd.full = false
 	if off == -1 {
-		n, err = in.Read(ctx, dst, vfs.ReadOptions{})
+		n, err = in.Read(ctx, dst, opts)
 	} else {
-		n, err = in.PRead(ctx, dst, off, vfs.ReadOptions{})
+		n, err = in.PRead(ctx, dst, off, opts)
 	}
+	full = fd.full
 	fd.pipe.mu.Unlock()
 
 	if n > 0 {
 		fd.pipe.queue.Notify(waiter.ReadableEvents)
 	}
-	return n, err
+	return n, full, err
 }
 
 // CopyIn implements usermem.IO.CopyIn. Note that it is the caller's
@@ -377,6 +388,7 @@ func (fd *VFSPipeFD) CopyOut(ctx context.Context, addr hostarch.Addr, src []byte
 	n, err := fd.pipe.writeLocked(int64(len(src)), func(dsts safemem.BlockSeq) (uint64, error) {
 		return safemem.CopySeq(dsts, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(src)))
 	})
+	fd.full = !fd.pipe.hasSpaceLocked(int64(len(src)))
 	fd.lastAddr = addr + hostarch.Addr(n)
 	return int(n), err
 }
@@ -392,6 +404,7 @@ func (fd *VFSPipeFD) ZeroOut(ctx context.Context, addr hostarch.Addr, toZero int
 	n, err := fd.pipe.writeLocked(toZero, func(dsts safemem.BlockSeq) (uint64, error) {
 		return safemem.ZeroSeq(dsts)
 	})
+	fd.full = !fd.pipe.hasSpaceLocked(toZero)
 	fd.lastAddr = addr + hostarch.Addr(n)
 	return n, err
 }
@@ -438,6 +451,7 @@ func (fd *VFSPipeFD) CopyOutFrom(ctx context.Context, ars hostarch.AddrRangeSeq,
 		n, err := fd.pipe.writeLocked(int64(ar.Length()), func(dsts safemem.BlockSeq) (uint64, error) {
 			return src.ReadToBlocks(dsts)
 		})
+		fd.full = !fd.pipe.hasSpaceLocked(int64(ar.Length()))
 		fd.lastAddr = ar.Start + hostarch.Addr(n)
 		total += n
 		if err != nil {

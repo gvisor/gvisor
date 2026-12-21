@@ -2181,6 +2181,8 @@ cc_binary(
         "//test/util:socket_util",
         "//test/util:test_main",
         "//test/util:test_util",
+        "//test/util:timer_util",
+        "@com_google_absl//absl/time",
     ],
 )
 
@@ -4262,6 +4264,7 @@ cc_binary(
     deps = select_gtest() + [
         ":ip_socket_test_util",
         ":socket_inet_loopback_test_params",
+        "//test/util:cleanup",
         "//test/util:file_descriptor",
         "//test/util:posix_error",
         "//test/util:save_util",
