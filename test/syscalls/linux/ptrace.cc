@@ -66,7 +66,6 @@
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 #include "test/util/time_util.h"
-#include "test/util/timer_util.h"
 
 ABSL_FLAG(bool, ptrace_test_execve_child, false,
           "If true, run the "
@@ -979,15 +978,10 @@ TEST(PtraceTest, PrctlSetPtracerDoesNotPersistPastTracerThreadExit) {
   // The YAMA exception is dropped during __put_task_struct(), after an RCU
   // grace period. Joining the thread does not wait for that cleanup, so wait
   // for the observable denial rather than assuming a fixed delay is enough.
-  const absl::Time deadline = Now(CLOCK_MONOTONIC) + absl::Seconds(5);
   int ret;
-  do {
-    ret = CheckPtraceAttach(tracee_tid);
-    if (ret < 0) {
-      break;
-    }
+  while ((ret = CheckPtraceAttach(tracee_tid)) >= 0) {
     SleepSafe(absl::Milliseconds(10));
-  } while (Now(CLOCK_MONOTONIC) < deadline);
+  }
 
   TEST_CHECK(ret == -1);
   TEST_PCHECK(errno == EPERM);

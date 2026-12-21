@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <ctime>
 #include <string>
 #include <utility>
 
@@ -53,16 +54,30 @@ class Cgroup2Test : public ::testing::Test {
   }
 };
 
+// On Linux, a controller can stay busy indefinitely: for example, in the root
+// of a cgroup namespace, or while dying memory cgroups hold references to it.
+// So on Linux, MountV1WhenAvailable and WaitForV2Controller give up after this
+// long: the test skips if it cannot mount a controller in v1, and fails if the
+// controller does not return to v2. gVisor releases the controller, so there
+// they have no time limit.
+constexpr absl::Duration kLinuxControllerTimeout = absl::Seconds(60);
+
+// Returns whether a controller wait that started at start, as read from
+// CLOCK_MONOTONIC, must give up.
+bool ControllerWaitExpired(absl::Time start) {
+  return !IsRunningOnGvisor() &&
+         Now(CLOCK_MONOTONIC) - start >= kLinuxControllerTimeout;
+}
+
 // Disabling a v2 controller starts asynchronous destruction of its child
 // states. Linux may return EBUSY until those states release their references.
 PosixErrorOr<Cgroup> MountV1WhenAvailable(Mounter& mounter,
                                           const std::string& controller) {
-  MonotonicTimer timer;
-  timer.Start();
+  const absl::Time start = Now(CLOCK_MONOTONIC);
   while (true) {
     auto cg = mounter.MountCgroupfs(controller);
     if (cg.ok() || cg.error().errno_value() != EBUSY ||
-        timer.Duration() >= absl::Seconds(5)) {
+        ControllerWaitExpired(start)) {
       return cg;
     }
     SleepSafe(absl::Milliseconds(10));
@@ -70,10 +85,10 @@ PosixErrorOr<Cgroup> MountV1WhenAvailable(Mounter& mounter,
 }
 
 // The final v1 unmount also releases controller state asynchronously, so the
-// controller need not be available to v2 when unmount returns.
+// controller need not be available to v2 when unmount returns. Fails with
+// ETIMEDOUT only on Linux, if the controller stays busy.
 PosixError WaitForV2Controller(const Cgroup& cg, absl::string_view controller) {
-  MonotonicTimer timer;
-  timer.Start();
+  const absl::Time start = Now(CLOCK_MONOTONIC);
   while (true) {
     ASSIGN_OR_RETURN_ERRNO(const std::string available,
                            cg.ReadControlFile("cgroup.controllers"));
@@ -83,7 +98,7 @@ PosixError WaitForV2Controller(const Cgroup& cg, absl::string_view controller) {
         return NoError();
       }
     }
-    if (timer.Duration() >= absl::Seconds(5)) {
+    if (ControllerWaitExpired(start)) {
       return PosixError(
           ETIMEDOUT,
           absl::StrCat("Controller ", controller,
@@ -105,7 +120,9 @@ PosixErrorOr<Cleanup> DisableV2Controller(const Cgroup& cg,
     return Cleanup();
   }
   return Cleanup([&cg, controller = std::move(controller)] {
-    ASSERT_NO_ERRNO(WaitForV2Controller(cg, controller));
+    const PosixError err = WaitForV2Controller(cg, controller);
+    ASSERT_NO_ERRNO(err) << "Cannot restore the " << controller
+                         << " controller";
     EXPECT_NO_ERRNO(cg.WriteControlFile("cgroup.subtree_control",
                                         absl::StrCat("+", controller)));
   });
@@ -128,8 +145,11 @@ TEST_F(Cgroup2Test, V1MountSucceedsAndV2OwnershipReturnsOnUnmount) {
   // Steal the pids controller away from v2 by mounting it in v1.
   auto v1_mount1 = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   Mounter v1_mounter1(std::move(v1_mount1));
-  auto v1_cg1 =
-      ASSERT_NO_ERRNO_AND_VALUE(MountV1WhenAvailable(v1_mounter1, "pids"));
+  auto v1_cg1_or = MountV1WhenAvailable(v1_mounter1, "pids");
+  if (!v1_cg1_or.ok() && v1_cg1_or.error().errno_value() == EBUSY) {
+    GTEST_SKIP() << "pids controller stayed busy on Linux";
+  }
+  auto v1_cg1 = ASSERT_NO_ERRNO_AND_VALUE(std::move(v1_cg1_or));
   // Mount it again in another v1 hierarchy for good measure.
   auto v1_mount2 = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   Mounter v1_mounter2(std::move(v1_mount2));
@@ -182,8 +202,11 @@ TEST_F(Cgroup2Test, KillWithV1MemoryMounted) {
   // Steal the memory controller away from v2 by mounting it in v1.
   auto v1_mount = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   Mounter v1_mounter(std::move(v1_mount));
-  auto v1_cg =
-      ASSERT_NO_ERRNO_AND_VALUE(MountV1WhenAvailable(v1_mounter, "memory"));
+  auto v1_cg_or = MountV1WhenAvailable(v1_mounter, "memory");
+  if (!v1_cg_or.ok() && v1_cg_or.error().errno_value() == EBUSY) {
+    GTEST_SKIP() << "memory controller stayed busy on Linux";
+  }
+  auto v1_cg = ASSERT_NO_ERRNO_AND_VALUE(std::move(v1_cg_or));
 
   Cgroup child_cg =
       ASSERT_NO_ERRNO_AND_VALUE(v2_cg.CreateChild("kill_v1mem_test"));
@@ -217,14 +240,12 @@ TEST_F(Cgroup2Test, KillWithV1MemoryMounted) {
   EXPECT_TRUE(WIFSIGNALED(status));
   EXPECT_EQ(WTERMSIG(status), SIGKILL);
 
-  // The killed task may leave the cgroup asynchronously; retry the removal.
-  MonotonicTimer timer;
-  timer.Start();
+  // The killed task may leave the cgroup asynchronously; retry the removal
+  // until it has left, which must happen.
   PosixError err;
   while (true) {
     err = Rmdir(child_cg.Path());
-    if (err.ok() || err.errno_value() != EBUSY ||
-        timer.Duration() >= absl::Seconds(5)) {
+    if (err.ok() || err.errno_value() != EBUSY) {
       break;
     }
     SleepSafe(absl::Milliseconds(10));

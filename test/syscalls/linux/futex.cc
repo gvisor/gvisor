@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -49,6 +50,7 @@
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
@@ -60,17 +62,6 @@ namespace gvisor {
 namespace testing {
 
 namespace {
-
-// Amount of time we wait for threads doing futex_wait to start running before
-// doing futex_wake.
-constexpr auto kWaiterStartupDelay = absl::Seconds(3);
-
-// Default timeout for waiters in tests where we expect a futex_wake to be
-// ineffective.
-constexpr auto kIneffectiveWakeTimeout = absl::Seconds(6);
-
-static_assert(kWaiterStartupDelay < kIneffectiveWakeTimeout,
-              "futex_wait will time out before futex_wake is called");
 
 int futex_wait(bool priv, std::atomic<int>* uaddr, int val,
                absl::Duration timeout = absl::InfiniteDuration()) {
@@ -95,28 +86,6 @@ int futex_wait(bool priv, std::atomic<int>* uaddr, int val,
     }
     timeout = std::max(timeout - timer.Duration(), absl::ZeroDuration());
   }
-}
-
-// The waiter must publish its TID immediately before entering FUTEX_WAIT,
-// which is then the only blocking call that can put it to sleep.
-bool WaitUntilFutexWait(const std::atomic<pid_t>& waiter_tid,
-                        absl::Time deadline) {
-  while (absl::Now() < deadline) {
-    if (pid_t tid = waiter_tid.load(); tid != 0) {
-      auto contents =
-          GetContents(absl::StrCat("/proc/self/task/", tid, "/stat"));
-      if (contents.ok()) {
-        const std::string& stat = contents.ValueOrDie();
-        const size_t end = stat.rfind(')');
-        if (end != std::string::npos && end + 2 < stat.size() &&
-            stat[end + 2] == 'S') {
-          return true;
-        }
-      }
-    }
-    sched_yield();
-  }
-  return false;
 }
 
 int futex_wait_bitset(bool priv, std::atomic<int>* uaddr, int val, int bitset,
@@ -157,21 +126,6 @@ int futex_wake_op(bool priv, std::atomic<int>* uaddr1, std::atomic<int>* uaddr2,
     op |= FUTEX_PRIVATE_FLAG;
   }
   return syscall(SYS_futex, uaddr1, op, nwake1, nwake2, uaddr2, sub_op);
-}
-
-// Retries until a waiter is woken, so sub_op must not change *uaddr2.
-int futex_wake_op_until_woken(bool priv, std::atomic<int>* uaddr1,
-                              std::atomic<int>* uaddr2, uint32_t sub_op) {
-  absl::Time const deadline = absl::Now() + kIneffectiveWakeTimeout;
-  int ret;
-  do {
-    ret = futex_wake_op(priv, uaddr1, uaddr2, 0, 1, sub_op);
-    if (ret != 0) {
-      return ret;
-    }
-    absl::SleepFor(absl::Milliseconds(10));
-  } while (absl::Now() < deadline);
-  return ret;
 }
 
 int futex_lock_pi(bool priv, std::atomic<int>* uaddr) {
@@ -280,7 +234,7 @@ TEST_P(PrivateAndSharedFutexTest, RequeueCountsWaiters) {
   std::atomic<pid_t> tids[] = {0, 0};
   auto wait = [&](int i) {
     tids[i].store(gettid());
-    const int ret = futex_wait(priv, &src, 0, absl::Seconds(10));
+    const int ret = futex_wait(priv, &src, 0);
     EXPECT_THAT(ret, SyscallSucceeds());
   };
   ScopedThread first([&] { wait(0); });
@@ -289,9 +243,8 @@ TEST_P(PrivateAndSharedFutexTest, RequeueCountsWaiters) {
   // A save can restart a waiter on src, even after we move it to dst. Keep
   // both waiters queued from the readiness checks through the final wake.
   DisableSave ds;
-  const absl::Time deadline = absl::Now() + absl::Seconds(5);
   for (const auto& tid : tids) {
-    ASSERT_TRUE(WaitUntilFutexWait(tid, deadline));
+    EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid));
   }
   // Requeueing onto the original word must count each waiter only once.
   EXPECT_THAT(syscall(SYS_futex, &src, FUTEX_REQUEUE | flags, 0, 7, &src),
@@ -308,19 +261,16 @@ TEST_P(PrivateAndSharedFutexTest, Wake1) {
   constexpr int kInitialValue = 1;
   std::atomic<int> a(kInitialValue);
 
-  // Prevent save/restore from interrupting futex_wait, which will cause it to
-  // return EAGAIN instead of the expected result if futex_wait is restarted
-  // after we change the value of a below.
+  // A save can restart the waiter after futex_wake counts it.
   DisableSave ds;
+  std::atomic<pid_t> waiter_tid = 0;
   ScopedThread thread([&] {
+    waiter_tid.store(gettid());
     EXPECT_THAT(futex_wait(IsPrivate(), &a, kInitialValue),
                 SyscallSucceedsWithValue(0));
   });
-  absl::SleepFor(kWaiterStartupDelay);
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), waiter_tid));
 
-  // Change a so that if futex_wake happens before futex_wait, the latter
-  // returns EAGAIN instead of hanging the test.
-  a.fetch_add(1);
   EXPECT_THAT(futex_wake(IsPrivate(), &a, 1), SyscallSucceedsWithValue(1));
 }
 
@@ -328,19 +278,16 @@ TEST_P(PrivateAndSharedFutexTest, Wake0) {
   constexpr int kInitialValue = 1;
   std::atomic<int> a(kInitialValue);
 
-  // Prevent save/restore from interrupting futex_wait, which will cause it to
-  // return EAGAIN instead of the expected result if futex_wait is restarted
-  // after we change the value of a below.
+  // A save can restart the waiter after futex_wake counts it.
   DisableSave ds;
+  std::atomic<pid_t> waiter_tid = 0;
   ScopedThread thread([&] {
+    waiter_tid.store(gettid());
     EXPECT_THAT(futex_wait(IsPrivate(), &a, kInitialValue),
                 SyscallSucceedsWithValue(0));
   });
-  absl::SleepFor(kWaiterStartupDelay);
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), waiter_tid));
 
-  // Change a so that if futex_wake happens before futex_wait, the latter
-  // returns EAGAIN instead of hanging the test.
-  a.fetch_add(1);
   // The Linux kernel wakes one waiter even if val is 0 or negative.
   EXPECT_THAT(futex_wake(IsPrivate(), &a, 0), SyscallSucceedsWithValue(1));
 }
@@ -351,17 +298,21 @@ TEST_P(PrivateAndSharedFutexTest, WakeAll) {
 
   DisableSave ds;
   constexpr int kThreads = 5;
+  // tids outlives the threads that store into it.
+  std::array<std::atomic<pid_t>, kThreads> tids = {};
   std::vector<std::unique_ptr<ScopedThread>> threads;
   threads.reserve(kThreads);
   for (int i = 0; i < kThreads; i++) {
-    threads.push_back(std::make_unique<ScopedThread>([&] {
+    threads.push_back(std::make_unique<ScopedThread>([&, i] {
+      tids[i].store(gettid());
       EXPECT_THAT(futex_wait(IsPrivate(), &a, kInitialValue),
                   SyscallSucceeds());
     }));
   }
-  absl::SleepFor(kWaiterStartupDelay);
+  for (const auto& tid : tids) {
+    EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid));
+  }
 
-  a.fetch_add(1);
   EXPECT_THAT(futex_wake(IsPrivate(), &a, kThreads),
               SyscallSucceedsWithValue(kThreads));
 }
@@ -375,44 +326,26 @@ TEST_P(PrivateAndSharedFutexTest, WakeSome) {
   constexpr int kWokenThreads = 3;
   static_assert(kWokenThreads < kThreads,
                 "can't wake more threads than are created");
+  // tids outlives the threads that store into it.
+  std::array<std::atomic<pid_t>, kThreads> tids = {};
   std::vector<std::unique_ptr<ScopedThread>> threads;
   threads.reserve(kThreads);
-  std::vector<int> rets;
-  rets.reserve(kThreads);
-  std::vector<int> errs;
-  errs.reserve(kThreads);
-  for (int i = 0; i < kThreads; i++) {
-    rets.push_back(-1);
-    errs.push_back(0);
-  }
   for (int i = 0; i < kThreads; i++) {
     threads.push_back(std::make_unique<ScopedThread>([&, i] {
-      rets[i] =
-          futex_wait(IsPrivate(), &a, kInitialValue, kIneffectiveWakeTimeout);
-      errs[i] = errno;
+      tids[i].store(gettid());
+      EXPECT_THAT(futex_wait(IsPrivate(), &a, kInitialValue),
+                  SyscallSucceedsWithValue(0));
     }));
   }
-  absl::SleepFor(kWaiterStartupDelay);
+  for (const auto& tid : tids) {
+    EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid));
+  }
 
-  a.fetch_add(1);
   EXPECT_THAT(futex_wake(IsPrivate(), &a, kWokenThreads),
               SyscallSucceedsWithValue(kWokenThreads));
-
-  int woken = 0;
-  int timedout = 0;
-  for (int i = 0; i < kThreads; i++) {
-    threads[i]->Join();
-    if (rets[i] == 0) {
-      woken++;
-    } else if (errs[i] == ETIMEDOUT) {
-      timedout++;
-    } else {
-      ADD_FAILURE() << " thread " << i << ": returned " << rets[i] << ", errno "
-                    << errs[i];
-    }
-  }
-  EXPECT_EQ(woken, kWokenThreads);
-  EXPECT_EQ(timedout, kThreads - kWokenThreads);
+  // Only the threads that were not woken are still waiting.
+  EXPECT_THAT(futex_wake(IsPrivate(), &a, kThreads),
+              SyscallSucceedsWithValue(kThreads - kWokenThreads));
 }
 
 TEST_P(PrivateAndSharedFutexTest, WaitBitset_Wake) {
@@ -420,13 +353,14 @@ TEST_P(PrivateAndSharedFutexTest, WaitBitset_Wake) {
   std::atomic<int> a(kInitialValue);
 
   DisableSave ds;
+  std::atomic<pid_t> waiter_tid = 0;
   ScopedThread thread([&] {
+    waiter_tid.store(gettid());
     EXPECT_THAT(futex_wait_bitset(IsPrivate(), &a, kInitialValue, 0b01001000),
                 SyscallSucceeds());
   });
-  absl::SleepFor(kWaiterStartupDelay);
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), waiter_tid));
 
-  a.fetch_add(1);
   EXPECT_THAT(futex_wake(IsPrivate(), &a, 1), SyscallSucceedsWithValue(1));
 }
 
@@ -435,12 +369,13 @@ TEST_P(PrivateAndSharedFutexTest, Wait_WakeBitset) {
   std::atomic<int> a(kInitialValue);
 
   DisableSave ds;
+  std::atomic<pid_t> waiter_tid = 0;
   ScopedThread thread([&] {
+    waiter_tid.store(gettid());
     EXPECT_THAT(futex_wait(IsPrivate(), &a, kInitialValue), SyscallSucceeds());
   });
-  absl::SleepFor(kWaiterStartupDelay);
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), waiter_tid));
 
-  a.fetch_add(1);
   EXPECT_THAT(futex_wake_bitset(IsPrivate(), &a, 1, 0b01001000),
               SyscallSucceedsWithValue(1));
 }
@@ -452,13 +387,14 @@ TEST_P(PrivateAndSharedFutexTest, WaitBitset_WakeBitsetMatch) {
   constexpr int kBitset = 0b01001000;
 
   DisableSave ds;
+  std::atomic<pid_t> waiter_tid = 0;
   ScopedThread thread([&] {
+    waiter_tid.store(gettid());
     EXPECT_THAT(futex_wait_bitset(IsPrivate(), &a, kInitialValue, kBitset),
                 SyscallSucceeds());
   });
-  absl::SleepFor(kWaiterStartupDelay);
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), waiter_tid));
 
-  a.fetch_add(1);
   EXPECT_THAT(futex_wake_bitset(IsPrivate(), &a, 1, kBitset),
               SyscallSucceedsWithValue(1));
 }
@@ -473,16 +409,19 @@ TEST_P(PrivateAndSharedFutexTest, WaitBitset_WakeBitsetNoMatch) {
                 "futex_wake_bitset will wake waiter");
 
   DisableSave ds;
+  std::atomic<pid_t> waiter_tid = 0;
   ScopedThread thread([&] {
-    EXPECT_THAT(futex_wait_bitset(IsPrivate(), &a, kInitialValue, kWaitBitset,
-                                  absl::Now() + kIneffectiveWakeTimeout),
-                SyscallFailsWithErrno(ETIMEDOUT));
+    waiter_tid.store(gettid());
+    EXPECT_THAT(futex_wait_bitset(IsPrivate(), &a, kInitialValue, kWaitBitset),
+                SyscallSucceedsWithValue(0));
   });
-  absl::SleepFor(kWaiterStartupDelay);
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), waiter_tid));
 
-  a.fetch_add(1);
   EXPECT_THAT(futex_wake_bitset(IsPrivate(), &a, 1, kWakeBitset),
               SyscallSucceedsWithValue(0));
+  // The waiter is still waiting.
+  EXPECT_THAT(futex_wake_bitset(IsPrivate(), &a, 1, kWaitBitset),
+              SyscallSucceedsWithValue(1));
 }
 
 TEST_P(PrivateAndSharedFutexTest, WakeOpCondSuccess) {
@@ -491,13 +430,18 @@ TEST_P(PrivateAndSharedFutexTest, WakeOpCondSuccess) {
   std::atomic<int> b(kInitialValue);
 
   DisableSave ds;
+  std::atomic<pid_t> tid_a = 0;
+  std::atomic<pid_t> tid_b = 0;
   ScopedThread thread_a([&] {
+    tid_a.store(gettid());
     EXPECT_THAT(futex_wait(IsPrivate(), &a, kInitialValue), SyscallSucceeds());
   });
   ScopedThread thread_b([&] {
+    tid_b.store(gettid());
     EXPECT_THAT(futex_wait(IsPrivate(), &b, kInitialValue), SyscallSucceeds());
   });
-  absl::SleepFor(kWaiterStartupDelay);
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid_a));
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid_b));
 
   a.fetch_add(1);
   b.fetch_add(1);
@@ -518,15 +462,18 @@ TEST_P(PrivateAndSharedFutexTest, WakeOpCondFailure) {
   std::atomic<int> b(kInitialValue);
 
   DisableSave ds;
+  std::atomic<pid_t> tid_a = 0;
+  std::atomic<pid_t> tid_b = 0;
   ScopedThread thread_a([&] {
+    tid_a.store(gettid());
     EXPECT_THAT(futex_wait(IsPrivate(), &a, kInitialValue), SyscallSucceeds());
   });
   ScopedThread thread_b([&] {
-    EXPECT_THAT(
-        futex_wait(IsPrivate(), &b, kInitialValue, kIneffectiveWakeTimeout),
-        SyscallFailsWithErrno(ETIMEDOUT));
+    tid_b.store(gettid());
+    EXPECT_THAT(futex_wait(IsPrivate(), &b, kInitialValue), SyscallSucceeds());
   });
-  absl::SleepFor(kWaiterStartupDelay);
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid_a));
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid_b));
 
   a.fetch_add(1);
   b.fetch_add(1);
@@ -539,6 +486,8 @@ TEST_P(PrivateAndSharedFutexTest, WakeOpCondFailure) {
                                      (kInitialValue - 1))),
               SyscallSucceedsWithValue(1));
   EXPECT_EQ(b, kInitialValue + 2);
+  // The waiter on b is still waiting.
+  EXPECT_THAT(futex_wake(IsPrivate(), &b, 1), SyscallSucceedsWithValue(1));
 }
 
 TEST_P(PrivateAndSharedFutexTest, WakeOpCondNegativeCmparg) {
@@ -547,15 +496,16 @@ TEST_P(PrivateAndSharedFutexTest, WakeOpCondNegativeCmparg) {
   std::atomic<int> b(kValue);
 
   DisableSave ds;
+  std::atomic<pid_t> tid_b = 0;
   ScopedThread thread_b([&] {
-    EXPECT_THAT(futex_wait(IsPrivate(), &b, kValue, kIneffectiveWakeTimeout),
-                SyscallSucceeds());
+    tid_b.store(gettid());
+    EXPECT_THAT(futex_wait(IsPrivate(), &b, kValue), SyscallSucceeds());
   });
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid_b));
 
-  EXPECT_THAT(
-      futex_wake_op_until_woken(IsPrivate(), &a, &b,
-                                FUTEX_OP(FUTEX_OP_ADD, 0, FUTEX_OP_CMP_EQ, -1)),
-      SyscallSucceedsWithValue(1));
+  EXPECT_THAT(futex_wake_op(IsPrivate(), &a, &b, 0, 1,
+                            FUTEX_OP(FUTEX_OP_ADD, 0, FUTEX_OP_CMP_EQ, -1)),
+              SyscallSucceedsWithValue(1));
   EXPECT_EQ(b, kValue);
 }
 
@@ -565,16 +515,17 @@ TEST_P(PrivateAndSharedFutexTest, WakeOpCondSignedCompare) {
   std::atomic<int> b(kValue);
 
   DisableSave ds;
+  std::atomic<pid_t> tid_b = 0;
   ScopedThread thread_b([&] {
-    EXPECT_THAT(futex_wait(IsPrivate(), &b, kValue, kIneffectiveWakeTimeout),
-                SyscallSucceeds());
+    tid_b.store(gettid());
+    EXPECT_THAT(futex_wait(IsPrivate(), &b, kValue), SyscallSucceeds());
   });
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid_b));
 
-  EXPECT_THAT(
-      futex_wake_op_until_woken(
-          IsPrivate(), &a, &b,
-          FUTEX_OP(FUTEX_OP_OR | FUTEX_OP_OPARG_SHIFT, 31, FUTEX_OP_CMP_LT, 0)),
-      SyscallSucceedsWithValue(1));
+  EXPECT_THAT(futex_wake_op(IsPrivate(), &a, &b, 0, 1,
+                            FUTEX_OP(FUTEX_OP_OR | FUTEX_OP_OPARG_SHIFT, 31,
+                                     FUTEX_OP_CMP_LT, 0)),
+              SyscallSucceedsWithValue(1));
   EXPECT_EQ(b, kValue);
 }
 
@@ -584,25 +535,31 @@ TEST_P(PrivateAndSharedFutexTest, NoWakeInterprocessPrivateAnon) {
   auto const ptr = static_cast<std::atomic<int>*>(mapping.ptr());
   constexpr int kInitialValue = 1;
   ptr->store(kInitialValue);
+  // The child publishes its TID just before FUTEX_WAIT, its only blocking call.
+  auto const tid_mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED));
+  auto const child_tid = static_cast<std::atomic<pid_t>*>(tid_mapping.ptr());
 
   DisableSave ds;
   pid_t const child_pid = fork();
   if (child_pid == 0) {
-    TEST_PCHECK(futex_wait(IsPrivate(), ptr, kInitialValue,
-                           kIneffectiveWakeTimeout) == -1 &&
-                errno == ETIMEDOUT);
-    _exit(0);
+    child_tid->store(gettid());
+    // Nothing can wake the child; the parent kills it.
+    futex_wait(IsPrivate(), ptr, kInitialValue);
+    _exit(1);
   }
   ASSERT_THAT(child_pid, SyscallSucceeds());
-  absl::SleepFor(kWaiterStartupDelay);
+  auto kill_child = Cleanup([&] {
+    EXPECT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+        << " status " << status;
+  });
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(child_pid, *child_tid));
 
   EXPECT_THAT(futex_wake(IsPrivate(), ptr, 1), SyscallSucceedsWithValue(0));
-
-  int status;
-  ASSERT_THAT(RetryEINTR(waitpid)(child_pid, &status, 0),
-              SyscallSucceedsWithValue(child_pid));
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
-      << " status " << status;
 }
 
 TEST_P(PrivateAndSharedFutexTest, WakeAfterCOWBreak) {
@@ -615,10 +572,12 @@ TEST_P(PrivateAndSharedFutexTest, WakeAfterCOWBreak) {
   ptr->store(kInitialValue);
 
   DisableSave ds;
+  std::atomic<pid_t> waiter_tid = 0;
   ScopedThread thread([&] {
+    waiter_tid.store(gettid());
     EXPECT_THAT(futex_wait(IsPrivate(), ptr, kInitialValue), SyscallSucceeds());
   });
-  absl::SleepFor(kWaiterStartupDelay);
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), waiter_tid));
 
   pid_t const child_pid = fork();
   if (child_pid == 0) {
@@ -646,17 +605,19 @@ TEST_P(PrivateAndSharedFutexTest, WakeWrongKind) {
   std::atomic<int> a(kInitialValue);
 
   DisableSave ds;
+  std::atomic<pid_t> waiter_tid = 0;
   ScopedThread thread([&] {
-    EXPECT_THAT(
-        futex_wait(IsPrivate(), &a, kInitialValue, kIneffectiveWakeTimeout),
-        SyscallFailsWithErrno(ETIMEDOUT));
+    waiter_tid.store(gettid());
+    EXPECT_THAT(futex_wait(IsPrivate(), &a, kInitialValue),
+                SyscallSucceedsWithValue(0));
   });
-  absl::SleepFor(kWaiterStartupDelay);
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), waiter_tid));
 
-  a.fetch_add(1);
   // The value of priv passed to futex_wake is the opposite of that passed to
   // the futex_waiter; we expect this not to wake the waiter.
   EXPECT_THAT(futex_wake(!IsPrivate(), &a, 1), SyscallSucceedsWithValue(0));
+  // The waiter is still waiting.
+  EXPECT_THAT(futex_wake(IsPrivate(), &a, 1), SyscallSucceedsWithValue(1));
 }
 
 INSTANTIATE_TEST_SUITE_P(SharedPrivate, PrivateAndSharedFutexTest,
@@ -727,19 +688,23 @@ TEST(SharedFutexTest, WakeInterprocessSharedAnon) {
   auto const ptr = static_cast<std::atomic<int>*>(mapping.ptr());
   constexpr int kInitialValue = 1;
   ptr->store(kInitialValue);
+  // The child publishes its TID just before FUTEX_WAIT, its only blocking call.
+  auto const tid_mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED));
+  auto const child_tid = static_cast<std::atomic<pid_t>*>(tid_mapping.ptr());
 
   DisableSave ds;
   pid_t const child_pid = fork();
   if (child_pid == 0) {
+    child_tid->store(gettid());
     TEST_PCHECK(futex_wait(false, ptr, kInitialValue) == 0);
     _exit(0);
   }
   ASSERT_THAT(child_pid, SyscallSucceeds());
   auto kill_child = Cleanup(
       [&] { EXPECT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds()); });
-  absl::SleepFor(kWaiterStartupDelay);
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(child_pid, *child_tid));
 
-  ptr->fetch_add(1);
   // This is an ASSERT so that if it fails, we immediately abort the test (and
   // kill the subprocess).
   ASSERT_THAT(futex_wake(false, ptr, 1), SyscallSucceedsWithValue(1));
@@ -761,19 +726,23 @@ TEST(SharedFutexTest, WakeInterprocessFile) {
   auto const ptr = static_cast<std::atomic<int>*>(mapping.ptr());
   constexpr int kInitialValue = 1;
   ptr->store(kInitialValue);
+  // The child publishes its TID just before FUTEX_WAIT, its only blocking call.
+  auto const tid_mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED));
+  auto const child_tid = static_cast<std::atomic<pid_t>*>(tid_mapping.ptr());
 
   DisableSave ds;
   pid_t const child_pid = fork();
   if (child_pid == 0) {
+    child_tid->store(gettid());
     TEST_PCHECK(futex_wait(false, ptr, kInitialValue) == 0);
     _exit(0);
   }
   ASSERT_THAT(child_pid, SyscallSucceeds());
   auto kill_child = Cleanup(
       [&] { EXPECT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds()); });
-  absl::SleepFor(kWaiterStartupDelay);
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(child_pid, *child_tid));
 
-  ptr->fetch_add(1);
   // This is an ASSERT so that if it fails, we immediately abort the test (and
   // kill the subprocess).
   ASSERT_THAT(futex_wake(false, ptr, 1), SyscallSucceedsWithValue(1));
@@ -836,11 +805,9 @@ TEST_P(PrivateAndSharedFutexTest, PIWaiters) {
   });
 
   const int contended = gettid() | FUTEX_WAITERS;
-  const absl::Time deadline = absl::Now() + absl::Seconds(5);
-  while (a.load() != contended && absl::Now() < deadline) {
+  while (a.load() != contended) {
     sched_yield();
   }
-  EXPECT_EQ(a.load(), contended);
   // Requeue to the same address so that even an erroneous requeue leaves
   // the waiter available for the subsequent handoff.
   EXPECT_THAT(syscall(SYS_futex, &a, FUTEX_REQUEUE | PrivateFlag(), 0, 1, &a),
@@ -883,11 +850,10 @@ TEST_P(PrivateAndSharedFutexTest, PIWithOrdinaryWaiter) {
                 SyscallSucceeds());
     ASSERT_THAT(futex_unlock_pi(priv, &other), SyscallSucceeds());
     waiter_tid.store(gettid());
-    EXPECT_THAT(futex_wait(priv, &word, owner, absl::Seconds(10)),
-                SyscallSucceedsWithValue(0));
+    EXPECT_THAT(futex_wait(priv, &word, owner), SyscallSucceedsWithValue(0));
   });
 
-  EXPECT_TRUE(WaitUntilFutexWait(waiter_tid, absl::Now() + absl::Seconds(5)));
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), waiter_tid));
   EXPECT_THAT(syscall(SYS_futex, &word, FUTEX_REQUEUE | flags, 0, 1, &word),
               SyscallSucceeds());
   ScopedThread([&] {

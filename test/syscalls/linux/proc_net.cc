@@ -582,11 +582,9 @@ TEST(ProcNetSnmp, TcpEstab) {
   // Send 1 byte from client to server.
   ASSERT_THAT(send(s_connect.get(), "a", 1, 0), SyscallSucceedsWithValue(1));
 
-  constexpr int kPollTimeoutMs = 20000;  // Wait up to 20 seconds for the data.
-
   // Wait until server-side fd sees the data on its side but don't read it.
   struct pollfd poll_fd = {s_accept.get(), POLLIN, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPollTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Now close server-side fd without reading the data which leads to a RST
@@ -595,7 +593,7 @@ TEST(ProcNetSnmp, TcpEstab) {
 
   // Wait until client-side fd sees RST packet.
   struct pollfd poll_fd1 = {s_connect.get(), POLLIN, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd1, 1, kPollTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd1, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Now close client-side fd.

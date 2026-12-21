@@ -656,8 +656,7 @@ TEST(FuseTest, FlushUnsupported) {
     EXPECT_THAT(close(file_fd), SyscallSucceeds());
   }
   // RELEASE is sent asynchronously after close; wait for both.
-  const absl::Time deadline = absl::Now() + absl::Seconds(30);
-  while (release_requests.load() < 2 && absl::Now() < deadline) {
+  while (release_requests.load() < 2) {
     absl::SleepFor(absl::Milliseconds(10));
   }
   EXPECT_EQ(release_requests.load(), 2);
@@ -1842,9 +1841,6 @@ TEST(FuseTest, LookupUpdatesInode) {
 // point (which results in a FUSE_GETATTR request) is used as the interrupted
 // filesystem operation.
 
-// Timeout used when waiting for a FUSE request that is expected to arrive.
-constexpr int kRequestTimeoutMs = 10000;
-
 // Time to wait before concluding that something that isn't expected to happen
 // (e.g. a FUSE request being queued or a syscall returning) didn't happen.
 constexpr absl::Duration kNegativeTimeout = absl::Milliseconds(200);
@@ -1871,7 +1867,7 @@ struct FuseRequest {
 // it into req.
 void ReadFuseRequest(int fd, FuseRequest* req) {
   struct pollfd pfd = {.fd = fd, .events = POLLIN};
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kRequestTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   ASSERT_THAT(read(fd, req->buf, sizeof(req->buf)),
               SyscallSucceedsWithValue(Ge(sizeof(fuse_in_header))));
@@ -1881,7 +1877,7 @@ void ReadFuseRequest(int fd, FuseRequest* req) {
 // reading it.
 void WaitForFuseRequest(int fd) {
   struct pollfd pfd = {.fd = fd, .events = POLLIN};
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kRequestTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 }
 
@@ -2283,12 +2279,9 @@ TEST_F(FuseInterruptTest, UnhandledFatalSignalDequeuesUnsentRequest) {
   ASSERT_NO_FATAL_FAILURE(WaitForFuseRequest(fd_.get()));
   ASSERT_THAT(kill(client->pid(), SIGTERM), SyscallSucceeds());
 
-  // Don't wait indefinitely if the client is still blocked on the request.
-  const absl::Time deadline = absl::Now() + absl::Seconds(10);
-  while (!client->Done() && absl::Now() < deadline) {
+  while (!client->Done()) {
     absl::SleepFor(absl::Milliseconds(10));
   }
-  ASSERT_TRUE(client->Done());
   const int status = client->WaitStatus();
   EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM)
       << "status=" << status;

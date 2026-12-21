@@ -56,6 +56,16 @@ PosixErrorOr<FileDescriptor> TimerfdCreate(int clockid, int flags) {
 // CLOCK_BOOTTIME.
 absl::Duration TimerSlack() { return absl::Milliseconds(500); }
 
+// Waits until fd is readable.
+void WaitReadable(int fd) {
+  struct pollfd pfd = {};
+  pfd.fd = fd;
+  pfd.events = POLLIN;
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, /* nfds = */ 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(POLLIN, pfd.revents);
+}
+
 class TimerfdTest : public ::testing::TestWithParam<int> {};
 
 TEST_P(TimerfdTest, IsInitiallyStopped) {
@@ -94,10 +104,30 @@ TEST_P(TimerfdTest, Periodic) {
   ASSERT_THAT(timerfd_settime(tfd.get(), /* flags = */ 0, &its, nullptr),
               SyscallSucceeds());
 
-  // Expect to see at least kPeriods expirations. More may occur due to the
-  // timer slack, or due to delays from scheduling or save/restore.
-  absl::SleepFor(kPeriods * kDelay + TimerSlack());
-  uint64_t val = 0;
+  struct timespec ts;
+  ASSERT_THAT(clock_gettime(GetParam(), &ts), SyscallSucceeds());
+  const absl::Duration armed_by = absl::DurationFromTimespec(ts);
+
+  // Wait until kPeriods expirations have occurred. The timer was armed no
+  // later than armed_by, and now is read before timerfd_gettime, so the count
+  // computed below is never more than the actual count.
+  for (;;) {
+    ASSERT_THAT(clock_gettime(GetParam(), &ts), SyscallSucceeds());
+    const absl::Duration now = absl::DurationFromTimespec(ts);
+    struct itimerspec cur;
+    ASSERT_THAT(timerfd_gettime(tfd.get(), &cur), SyscallSucceeds());
+    // The next expiration is the next one after the expirations so far.
+    const absl::Duration next = now + absl::DurationFromTimespec(cur.it_value);
+    absl::Duration rem;
+    if (absl::IDivDuration(next - armed_by - kDelay, kDelay, &rem) >=
+        kPeriods) {
+      break;
+    }
+    absl::SleepFor(kDelay);
+  }
+
+  // One read returns all expirations so far.
+  uint64_t val;
   ASSERT_THAT(ReadFd(tfd.get(), &val, sizeof(uint64_t)),
               SyscallSucceedsWithValue(sizeof(uint64_t)));
   EXPECT_GE(val, kPeriods);
@@ -134,11 +164,9 @@ TEST_P(TimerfdTest, NonblockingRead) {
   ASSERT_THAT(ReadFd(tfd.get(), &val, sizeof(uint64_t)),
               SyscallFailsWithErrno(EAGAIN));
 
-  DisableSave ds;  // Timing-sensitive.
-
-  // Arm the timer.
+  // Arm the timer with a delay longer than the test can run.
   struct itimerspec its = {};
-  its.it_value.tv_sec = absl::ToInt64Seconds(kDelay);
+  its.it_value.tv_sec = absl::ToInt64Seconds(absl::Hours(1));
   ASSERT_THAT(timerfd_settime(tfd.get(), /* flags = */ 0, &its, nullptr),
               SyscallSucceeds());
 
@@ -146,10 +174,13 @@ TEST_P(TimerfdTest, NonblockingRead) {
   ASSERT_THAT(ReadFd(tfd.get(), &val, sizeof(uint64_t)),
               SyscallFailsWithErrno(EAGAIN));
 
-  ds.reset();  // No longer timing-sensitive.
+  // Rearm the timer to fire after kDelay.
+  its.it_value.tv_sec = absl::ToInt64Seconds(kDelay);
+  ASSERT_THAT(timerfd_settime(tfd.get(), /* flags = */ 0, &its, nullptr),
+              SyscallSucceeds());
 
   // After the timer fires, read should indicate 1 expiration.
-  absl::SleepFor(kDelay + TimerSlack());
+  ASSERT_NO_FATAL_FAILURE(WaitReadable(tfd.get()));
   ASSERT_THAT(ReadFd(tfd.get(), &val, sizeof(uint64_t)),
               SyscallSucceedsWithValue(sizeof(uint64_t)));
   EXPECT_EQ(1, val);
@@ -171,14 +202,8 @@ TEST_P(TimerfdTest, BlockingPoll_SetTimeResetsExpirations) {
               SyscallSucceeds());
 
   // poll should block until the timer fires.
-  struct pollfd pfd = {};
-  pfd.fd = tfd.get();
-  pfd.events = POLLIN;
-  ASSERT_THAT(poll(&pfd, /* nfds = */ 1,
-                   /* timeout = */ 2 * absl::ToInt64Seconds(kDelay) * 1000),
-              SyscallSucceedsWithValue(1));
+  ASSERT_NO_FATAL_FAILURE(WaitReadable(tfd.get()));
   auto const end_time = absl::Now();
-  EXPECT_EQ(POLLIN, pfd.revents);
   EXPECT_GE((end_time - start_time) + TimerSlack(), kDelay);
 
   // Call timerfd_settime again with a value of 0. This should reset the number
@@ -195,17 +220,14 @@ TEST_P(TimerfdTest, BlockingPoll_SetTimeResetsExpirations) {
 TEST_P(TimerfdTest, SetAbsoluteTime) {
   constexpr absl::Duration kDelay = absl::Seconds(3);
 
-  // Use a non-blocking timerfd so that if TFD_TIMER_ABSTIME is incorrectly
-  // non-functional, we get EAGAIN rather than a test timeout.
-  auto const tfd =
-      ASSERT_NO_ERRNO_AND_VALUE(TimerfdCreate(GetParam(), TFD_NONBLOCK));
+  auto const tfd = ASSERT_NO_ERRNO_AND_VALUE(TimerfdCreate(GetParam(), 0));
   struct itimerspec its = {};
   ASSERT_THAT(clock_gettime(GetParam(), &its.it_value), SyscallSucceeds());
   its.it_value.tv_sec += absl::ToInt64Seconds(kDelay);
   ASSERT_THAT(timerfd_settime(tfd.get(), TFD_TIMER_ABSTIME, &its, nullptr),
               SyscallSucceeds());
 
-  absl::SleepFor(kDelay + TimerSlack());
+  // read should block until the timer fires.
   uint64_t val = 0;
   ASSERT_THAT(ReadFd(tfd.get(), &val, sizeof(uint64_t)),
               SyscallSucceedsWithValue(sizeof(uint64_t)));

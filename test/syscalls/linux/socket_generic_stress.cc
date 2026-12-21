@@ -50,12 +50,11 @@ TEST_P(ConnectStressTest, Reset) {
                 SyscallSucceedsWithValue(sizeof(sent_data)));
     // Poll the other FD to make sure that the data is in the receive buffer
     // before closing it to ensure a RST is triggered.
-    const int kTimeout = 10000;
     struct pollfd pfd = {
         .fd = sockets->second_fd(),
         .events = POLL_IN,
     };
-    ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
   }
 }
 
@@ -127,12 +126,11 @@ TEST_P(PersistentListenerConnectStressTest, ShutdownCloseFirst) {
       // Poll the other FD to make sure that we see the FIN from the other
       // side before closing the second_fd. This ensures that the first_fd
       // enters TIME-WAIT and not second_fd.
-      const int kTimeout = 10000;
       struct pollfd pfd = {
           .fd = sockets->second_fd(),
           .events = POLL_IN,
       };
-      ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+      ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
     }
     ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_RDWR), SyscallSucceeds());
   }
@@ -148,12 +146,11 @@ TEST_P(PersistentListenerConnectStressTest, ShutdownCloseSecond) {
       // Poll the other FD to make sure that we see the FIN from the other
       // side before closing the first_fd. This ensures that the second_fd
       // enters TIME-WAIT and not first_fd.
-      const int kTimeout = 10000;
       struct pollfd pfd = {
           .fd = sockets->first_fd(),
           .events = POLL_IN,
       };
-      ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+      ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
     }
     ASSERT_THAT(shutdown(sockets->first_fd(), SHUT_RDWR), SyscallSucceeds());
   }

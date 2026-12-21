@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <utility>
@@ -587,6 +588,10 @@ PosixErrorOr<uint16_t> AddrPort(int family, sockaddr_storage const& addr);
 PosixError SetAddrPort(int family, sockaddr_storage* addr, uint16_t port);
 
 sockaddr_storage InetLoopbackAddr(int family);
+
+// WaitForTCPState waits until the TCP socket fd is in one of states, TCP_*
+// values of tcp_info.tcpi_state. It has no time limit.
+PosixError WaitForTCPState(int fd, std::initializer_list<uint8_t> states);
 
 // setupTimeWaitClose sets up a socket endpoint in TIME_WAIT state.
 // Callers can choose to perform active close on either ends of the connection

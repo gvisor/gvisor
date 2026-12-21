@@ -20,6 +20,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdint>
@@ -32,6 +33,7 @@
 #include "absl/time/time.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -334,8 +336,6 @@ TEST_P(StreamUnixSocketPairTest, ZeroLengthRecvPeerShutdown) {
   }
 }
 
-constexpr int kBlockedPollTimeoutMs = 3000;
-
 struct BlockedPollResult {
   int ret;
   int16_t revents;
@@ -343,20 +343,20 @@ struct BlockedPollResult {
 
 // Blocks a poller on fd in a background thread — with an events mask that
 // contains no data events, only POLLRDHUP or the implicit POLLHUP/POLLERR
-// (events=0) — then runs trigger() and reports how poll returned. A kernel
-// that fails to wake hangup-only waiters on shutdown makes poll ride out
-// its full timeout and return 0.
+// (events=0) — then runs trigger() and reports how poll returned. The poll
+// has no timeout, so a kernel that fails to wake hangup-only waiters on
+// shutdown makes the test hang.
 BlockedPollResult PollDuringTrigger(int fd, int16_t events,
                                     const std::function<void()>& trigger) {
   BlockedPollResult res = {};
   struct pollfd pfd = {fd, events, 0};
+  std::atomic<pid_t> poller_tid = 0;
   ScopedThread t([&] {
-    res.ret = RetryEINTR(poll)(&pfd, 1, kBlockedPollTimeoutMs);
+    poller_tid = gettid();
+    res.ret = RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout);
     res.revents = pfd.revents;
   });
-  // Give the poller time to block. If the trigger still wins the race, the
-  // test degrades to checking poll's entry-time readiness.
-  absl::SleepFor(absl::Milliseconds(300));
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), poller_tid));
   trigger();
   t.Join();
   return res;

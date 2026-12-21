@@ -814,7 +814,7 @@ TEST(PacketMmapTest, SetRingAfterMapAndUnmap) {
         .fd = mmap_sock.get(),
         .events = POLLIN | POLLRDNORM | POLLERR,
     };
-    ASSERT_THAT(poll(&pollset, 1 /* nfds */, 5000 /* timeout_ms */),
+    ASSERT_THAT(poll(&pollset, 1 /* nfds */, kInfiniteTimeout),
                 SyscallSucceedsWithValue(1));
   };
 

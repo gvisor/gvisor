@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <linux/futex.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -24,6 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstddef>
@@ -78,6 +80,17 @@ int CloneChild(void* priv) {
 
   // glibc's _exit(2) function wrapper will helpfully call exit_group(2),
   // exiting the entire process.
+  syscall(__NR_exit, 0);
+  return 1;
+}
+
+// A child thread runs this function. It exits once the std::atomic<int> that
+// priv points to is non-zero. Like CloneChild, it must not use glibc functions.
+int CloneChildUntilReleased(void* priv) {
+  const auto* release = static_cast<std::atomic<int>*>(priv);
+  while (release->load() == 0) {
+    SleepSafe(absl::Milliseconds(10));
+  }
   syscall(__NR_exit, 0);
   return 1;
 }
@@ -568,18 +581,26 @@ TEST_P(WaitSpecificChildTest, CloneThread) {
   auto free =
       Cleanup([stack] { ASSERT_THAT(FreeStack(stack), SyscallSucceeds()); });
 
+  // The thread exits only once it is released below, so a wait that blocks
+  // for it hangs.
+  std::atomic<int> release(0);
+  // The kernel clears ctid when the thread exits.
+  pid_t ctid = 1;
   int child;
-  ASSERT_THAT(child = CloneAndExit(15, stack, CLONE_THREAD), SyscallSucceeds());
-  auto start = absl::Now();
+  ASSERT_THAT(
+      child = clone(CloneChildUntilReleased, reinterpret_cast<void*>(stack),
+                    CLONE_FILES | CLONE_FS | CLONE_SIGHAND | CLONE_VM |
+                        CLONE_THREAD | CLONE_CHILD_CLEARTID,
+                    &release, nullptr, nullptr, &ctid),
+      SyscallSucceeds());
 
   EXPECT_THAT(WaitFor(child, 0), PosixErrorIs(ECHILD, ::testing::_));
 
-  // Ensure wait4 didn't block.
-  EXPECT_LE(absl::Now() - start, absl::Seconds(10));
-
-  // Since we can't wait on the child, we sleep to try to avoid freeing its
-  // stack before it exits.
-  absl::SleepFor(absl::Seconds(5));
+  // Wait until the thread exits, so that its stack can be freed.
+  release.store(1);
+  while (__atomic_load_n(&ctid, __ATOMIC_ACQUIRE) != 0) {
+    absl::SleepFor(absl::Milliseconds(10));
+  }
 }
 
 // A child that does not send a SIGCHLD on exit may be waited on with
@@ -950,9 +971,24 @@ TEST(WaitTest, TraceeWALL) {
   }
 }
 
-int subthread_func(void* arg) {
-  SleepSafe(absl::Milliseconds(1));
-  syscall(SYS_exit_group, *(int*)arg);
+struct GroupExitArgs {
+  // The leader's TID until the leader exits, then zero.
+  pid_t leader_tid;
+  int group_status;
+};
+
+// Waits until the leader exits, then exits the thread group. It runs on a
+// thread without TLS, so it must not use glibc functions other than syscall.
+int GroupExitAfterLeader(void* arg) {
+  auto* args = static_cast<GroupExitArgs*>(arg);
+  for (;;) {
+    const pid_t tid = __atomic_load_n(&args->leader_tid, __ATOMIC_ACQUIRE);
+    if (tid == 0) {
+      break;
+    }
+    syscall(SYS_futex, &args->leader_tid, FUTEX_WAIT, tid, nullptr);
+  }
+  syscall(SYS_exit_group, args->group_status);
   return 0;
 }
 
@@ -960,7 +996,6 @@ int subthread_func(void* arg) {
 // in Linux, a behavior we imported into gVisor. This has, since
 // https://github.com/torvalds/linux/commit/907c311f37ba0, been fixed in Linux.
 TEST(WaitTest, NonConsumingWaitPrefersGroupExitStatus) {
-  const DisableSave ds;  // Too many syscalls.
   if (!IsRunningOnGvisor()) {
     KernelVersion version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
     if (version.major < 5 || (version.major == 5 && version.minor < 16)) {
@@ -968,37 +1003,36 @@ TEST(WaitTest, NonConsumingWaitPrefersGroupExitStatus) {
     }
   }
 
-  alignas(16) char thread_stack[65536];
-  int group_status_cnt = 0;
-  int thread_status_cnt = 0;
   constexpr int kThreadStatus = 42;
   constexpr int kGroupStatus = 43;
 
-  for (int i = 0; i < 1024; i++) {
-    pid_t child = fork();
-    if (child == 0) {
-      pid_t tid =
-          clone(subthread_func, thread_stack + sizeof(thread_stack),
-                CLONE_THREAD | CLONE_SIGHAND | CLONE_VM, (void*)&kGroupStatus);
-      TEST_PCHECK(tid > 0);
-      syscall(SYS_exit, kThreadStatus);
-      _exit(0);
-    }
-    ASSERT_THAT(child, SyscallSucceeds());
-
-    siginfo_t info;
-    if (Waitid(P_PID, child, &info, WEXITED | WNOWAIT) == 0) {
-      if (info.si_status == kThreadStatus)
-        thread_status_cnt++;
-      else if (info.si_status == kGroupStatus)
-        group_status_cnt++;
-    }
-    ASSERT_THAT(RetryEINTR(waitpid)(child, nullptr, 0),
-                SyscallSucceedsWithValue(child));
+  pid_t child = fork();
+  if (child == 0) {
+    alignas(16) static char thread_stack[65536];
+    static GroupExitArgs args;
+    args.group_status = kGroupStatus;
+    // The kernel clears leader_tid when the leader exits.
+    args.leader_tid = syscall(SYS_set_tid_address, &args.leader_tid);
+    pid_t tid = clone(GroupExitAfterLeader, thread_stack + sizeof(thread_stack),
+                      CLONE_THREAD | CLONE_SIGHAND | CLONE_VM, &args);
+    TEST_PCHECK(tid > 0);
+    // The leader exits with its own status before the group exits.
+    syscall(SYS_exit, kThreadStatus);
+    _exit(0);
   }
+  ASSERT_THAT(child, SyscallSucceeds());
 
-  EXPECT_EQ(group_status_cnt, 1024);
-  EXPECT_EQ(thread_status_cnt, 0);
+  siginfo_t info;
+  ASSERT_THAT(Waitid(P_PID, child, &info, WEXITED | WNOWAIT),
+              SyscallSucceeds());
+  EXPECT_EQ(info.si_code, CLD_EXITED);
+  EXPECT_EQ(info.si_status, kGroupStatus);
+
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kGroupStatus)
+      << "status " << status;
 }
 
 }  // namespace

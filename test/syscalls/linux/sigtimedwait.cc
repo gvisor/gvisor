@@ -24,11 +24,11 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/signal_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -197,7 +197,6 @@ TEST(SigtimedwaitTest, SIGKILLUncaught) {
   // handler to receive Task.exitStatus in the parent, but with that much
   // test complexity, it is cleaner to simply use a pipe to notify the parent
   // that we survived.
-  constexpr auto kSigtimedwaitSetupTime = absl::Seconds(2);
 
   int pipe_fds[2];
   ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
@@ -223,7 +222,7 @@ TEST(SigtimedwaitTest, SIGKILLUncaught) {
   wfd.reset();
 
   // Wait for child to block in sigtimedwait, then kill it.
-  absl::SleepFor(kSigtimedwaitSetupTime);
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(pid, pid));
 
   // Sending SIGKILL will attempt to enqueue the signal twice: once in the
   // normal signal sending path, and once to all Tasks in the ThreadGroup when
@@ -250,9 +249,7 @@ TEST(SigtimedwaitTest, SIGKILLUncaught) {
 
 TEST(SigtimedwaitTest, IgnoredUnmaskedSignal) {
   constexpr int kSigno = SIGUSR1;
-  constexpr auto kSigtimedwaitSetupTime = absl::Seconds(2);
   constexpr auto kSigtimedwaitTimeout = absl::Seconds(5);
-  ASSERT_GT(kSigtimedwaitTimeout, kSigtimedwaitSetupTime);
 
   // Ensure that kSigno is ignored, and unmasked on this thread.
   struct sigaction sa = {};
@@ -269,7 +266,7 @@ TEST(SigtimedwaitTest, IgnoredUnmaskedSignal) {
   // sigtimedwait.
   pid_t tid = gettid();
   ScopedThread sigthread([&] {
-    absl::SleepFor(kSigtimedwaitSetupTime);
+    EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid));
     EXPECT_THAT(tgkill(getpid(), tid, kSigno), SyscallSucceeds());
   });
 
@@ -282,10 +279,6 @@ TEST(SigtimedwaitTest, IgnoredUnmaskedSignal) {
 
 TEST(SigtimedwaitTest, IgnoredMaskedSignal) {
   constexpr int kSigno = SIGUSR1;
-  constexpr auto kSigtimedwaitSetupTime = absl::Seconds(2);
-  constexpr auto kSigtimedwaitTimeout = absl::Seconds(5);
-  ASSERT_GT(kSigtimedwaitTimeout, kSigtimedwaitSetupTime);
-
   // Ensure that kSigno is ignored, and masked on this thread.
   struct sigaction sa = {};
   sa.sa_handler = SIG_IGN;
@@ -301,14 +294,13 @@ TEST(SigtimedwaitTest, IgnoredMaskedSignal) {
   // sigtimedwait.
   pid_t tid = gettid();
   ScopedThread sigthread([&] {
-    absl::SleepFor(kSigtimedwaitSetupTime);
+    EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid));
     EXPECT_THAT(tgkill(getpid(), tid, kSigno), SyscallSucceeds());
   });
 
   // sigtimedwait should observe kSigno since it is normally masked, causing it
   // to be enqueued despite being ignored.
-  struct timespec timeout_ts = absl::ToTimespec(kSigtimedwaitTimeout);
-  EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, &timeout_ts),
+  EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, nullptr),
               SyscallSucceedsWithValue(kSigno));
 }
 

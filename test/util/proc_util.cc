@@ -14,12 +14,12 @@
 
 #include "test/util/proc_util.h"
 
-#include <sched.h>
 #include <stdint.h>
 #include <sys/prctl.h>
 #include <sys/types.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <iostream>
@@ -35,9 +35,12 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/optional.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -373,6 +376,63 @@ bool StackTHPDisabled(std::vector<ProcSmapsEntry> maps) {
 bool IsTHPDisabled() {
   auto maps = ReadProcSelfSmaps();
   return StackTHPDisabled(maps.ValueOrDie());
+}
+
+PosixErrorOr<char> ProcTaskState(pid_t tgid, pid_t tid) {
+  const std::string path = absl::StrCat("/proc/", tgid, "/task/", tid, "/stat");
+  PosixErrorOr<std::string> stat = GetContents(path);
+  if (!stat.ok()) {
+    if (stat.error().errno_value() == ENOENT) {
+      return PosixError(ESRCH, absl::StrCat(path, " does not exist"));
+    }
+    return stat.error();
+  }
+  // The format is "pid (comm) state ...", and comm can contain ')'.
+  const std::string& contents = stat.ValueOrDie();
+  const size_t paren = contents.rfind(')');
+  if (paren == std::string::npos || paren + 2 >= contents.size()) {
+    return PosixError(EINVAL, absl::StrCat("malformed stat: ", contents));
+  }
+  return contents[paren + 2];
+}
+
+namespace {
+
+// Like ProcTaskState, but also fails with ESRCH if the thread has exited and
+// is a zombie or dead.
+PosixErrorOr<char> LiveTaskState(pid_t tgid, pid_t tid) {
+  ASSIGN_OR_RETURN_ERRNO(const char state, ProcTaskState(tgid, tid));
+  if (state == 'Z' || state == 'X') {
+    return PosixError(ESRCH, absl::StrCat("thread ", tid, " has exited"));
+  }
+  return state;
+}
+
+}  // namespace
+
+PosixError WaitUntilInterruptibleSleep(pid_t tgid, pid_t tid) {
+  // Each read of /proc is a syscall, and the wait can take many reads.
+  const DisableSave ds;
+  while (true) {
+    ASSIGN_OR_RETURN_ERRNO(const char state, LiveTaskState(tgid, tid));
+    if (state == 'S') {
+      return NoError();
+    }
+    // Leave the CPU to the thread that this function waits for.
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+}
+
+PosixError WaitUntilInterruptibleSleep(pid_t tgid,
+                                       const std::atomic<pid_t>& tid) {
+  const DisableSave ds;
+  pid_t t;
+  while ((t = tid.load()) == 0) {
+    const PosixErrorOr<char> leader_state = LiveTaskState(tgid, tgid);
+    RETURN_IF_ERRNO(leader_state);
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  return WaitUntilInterruptibleSleep(tgid, t);
 }
 
 std::string LimitTypeToString(LimitType type) {

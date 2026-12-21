@@ -237,9 +237,8 @@ class BridgeLocalDeliveryTest : public ::testing::Test {
         SyscallSucceeds());
 
     // Linux enables bridge ports asynchronously once their carrier is up.
-    const absl::Time deadline = absl::Now() + absl::Seconds(10);
     bool ready = false;
-    while (!ready && absl::Now() < deadline) {
+    while (!ready) {
       const std::string marker = NextMarker();
       ASSERT_NO_FATAL_FAILURE(SendFrame(kBroadcastMac, marker));
       bool unused, up, out;
@@ -250,7 +249,6 @@ class BridgeLocalDeliveryTest : public ::testing::Test {
                                            &unused, &out));
       ready = up && out;
     }
-    ASSERT_TRUE(ready) << "bridge did not start forwarding";
   }
 
   void TearDown() override {
@@ -305,7 +303,7 @@ class BridgeLocalDeliveryTest : public ::testing::Test {
 
   // Reads the next incoming packet on fd, whose payload starts at offset, and
   // returns its payload, or returns an empty string if none arrives within
-  // timeout.
+  // timeout. An infinite timeout waits until a packet arrives.
   void NextPayload(int fd, size_t offset, absl::Duration timeout,
                    std::string* payload) {
     payload->clear();
@@ -316,7 +314,10 @@ class BridgeLocalDeliveryTest : public ::testing::Test {
         return;
       }
       struct pollfd pfd = {.fd = fd, .events = POLLIN};
-      const int n = poll(&pfd, 1, absl::ToInt64Milliseconds(left) + 1);
+      const int n = poll(&pfd, 1,
+                         left == absl::InfiniteDuration()
+                             ? kInfiniteTimeout
+                             : absl::ToInt64Milliseconds(left) + 1);
       ASSERT_THAT(n, SyscallSucceeds());
       if (n == 0) {
         return;
@@ -362,7 +363,7 @@ class BridgeLocalDeliveryTest : public ::testing::Test {
 
   // Sends a frame for dst from oA and reports whether it was delivered to the
   // UDP socket on br0 and whether it left the bridge through pB. A broadcast
-  // sent after it, which reaches both, bounds how long to wait for it.
+  // sent after it, which reaches both, tells when to stop waiting for it.
   void Deliver(const MacAddress& dst, bool* delivered, bool* forwarded) {
     const std::string marker = NextMarker();
     const std::string sentinel = NextMarker();
@@ -376,8 +377,9 @@ class BridgeLocalDeliveryTest : public ::testing::Test {
   void Drain(int fd, size_t offset, const std::string& marker,
              const std::string& sentinel, bool* seen) {
     bool got_sentinel;
-    ASSERT_NO_FATAL_FAILURE(ReceiveUntil(
-        fd, offset, marker, sentinel, absl::Seconds(5), seen, &got_sentinel));
+    ASSERT_NO_FATAL_FAILURE(ReceiveUntil(fd, offset, marker, sentinel,
+                                         absl::InfiniteDuration(), seen,
+                                         &got_sentinel));
     ASSERT_TRUE(got_sentinel) << "broadcast " << sentinel << " not received";
     if (!*seen) {
       // Allow for the marker being reordered after the sentinel.
