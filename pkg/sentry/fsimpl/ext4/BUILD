@@ -53,6 +53,7 @@ go_library(
         "inode_ops.go",
         "inode_refs.go",
         "mappable.go",
+        "regular_file.go",
         "save_restore.go",
     ],
     visibility = ["//pkg/sentry:internal"],
