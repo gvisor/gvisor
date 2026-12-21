@@ -33,7 +33,6 @@ import (
 
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
@@ -75,18 +74,15 @@ type tcpStateSample struct {
 func runAgedACK(t *testing.T, useTS bool, trueRTT, processHold time.Duration) agedACKResult {
 	t.Helper()
 
-	clock := faketime.NewManualClock()
-
-	stateCh := make(chan tcpStateSample, 256)
+	// The RTT state reflects an ACK once SRTT is set.
+	stateCh := make(chan tcpStateSample, 1)
 	probe := func(state *tcp.TCPEndpointState) {
-		// Non-blocking: never stall the stack's processing goroutine.
-		select {
-		case stateCh <- tcpStateSample{
-			srtt:    state.Sender.RTTState.SRTT,
-			rackRTT: state.Sender.RACKState.RTT,
-			rto:     state.Sender.RTO,
-		}:
-		default:
+		if state.Sender.RTTState.SRTT != 0 {
+			e2e.TrySend(stateCh, tcpStateSample{
+				srtt:    state.Sender.RTTState.SRTT,
+				rackRTT: state.Sender.RACKState.RTT,
+				rto:     state.Sender.RTO,
+			})
 		}
 	}
 
@@ -94,10 +90,10 @@ func runAgedACK(t *testing.T, useTS bool, trueRTT, processHold time.Duration) ag
 		EnableV4: true,
 		EnableV6: true,
 		MTU:      mtu,
-		Clock:    clock,
 		Probe:    probe,
 	})
 	defer c.Cleanup()
+	clock := c.Clock()
 
 	e2e.SetStackSACKPermitted(t, c, true)
 	// Always negotiate timestamps so we can choose, per test, whether the
@@ -126,7 +122,7 @@ func runAgedACK(t *testing.T, useTS bool, trueRTT, processHold time.Duration) ag
 	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
 		t.Fatalf("Write failed: %s", err)
 	}
-	dataPkt := c.GetPacket()
+	dataPkt := c.GetPacketNow()
 	dataTCP := header.TCP(header.IPv4(dataPkt.AsSlice()).Payload())
 	dataTSVal := dataTCP.ParsedOptions().TSVal
 	dataPkt.Release()
@@ -168,23 +164,12 @@ func runAgedACK(t *testing.T, useTS bool, trueRTT, processHold time.Duration) ag
 	clock.Advance(processHold)
 	tcpEP.ResumeWork()
 
-	// Wait for the probe to report the state after the aged ACK is processed.
-	deadline := time.After(5 * time.Second)
-	for {
-		select {
-		case st := <-stateCh:
-			// The ACK acknowledges our one segment, advancing SndUna. Once that
-			// has happened the RTT state reflects this ACK.
-			if st.srtt != 0 {
-				return agedACKResult{
-					rackRTT: st.rackRTT,
-					srtt:    st.srtt,
-					rto:     st.rto,
-				}
-			}
-		case <-deadline:
-			t.Fatal("timed out waiting for the aged ACK to be processed")
-		}
+	// Find the state that the probe reported after the aged ACK.
+	st := e2e.ProbeResult(t, c, stateCh)
+	return agedACKResult{
+		rackRTT: st.rackRTT,
+		srtt:    st.srtt,
+		rto:     st.rto,
 	}
 }
 
@@ -256,13 +241,10 @@ func TestSRTTAfterTailLossProbe(t *testing.T) {
 		{name: "retransmit_timestamp", timestamps: true, wantSRTT: 15 * time.Millisecond, wantNextSRTT: 18125 * time.Microsecond},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			clock := faketime.NewManualClock()
-			clock.Advance(time.Second)
 			states := make(chan tcp.TCPSenderState, 16)
 			c := context.NewWithOpts(t, context.Options{
 				EnableV4: true,
 				MTU:      mtu,
-				Clock:    clock,
 				Probe: func(state *tcp.TCPEndpointState) {
 					select {
 					case states <- state.Sender:
@@ -271,6 +253,8 @@ func TestSRTTAfterTailLossProbe(t *testing.T) {
 				},
 			})
 			defer c.Cleanup()
+			clock := c.Clock()
+			clock.Advance(time.Second)
 			e2e.SetStackSACKPermitted(t, c, true)
 			e2e.SetStackTCPRecovery(t, c, int(tcpip.TCPRACKLossDetection))
 			var peer *context.RawEndpoint
@@ -283,7 +267,7 @@ func TestSRTTAfterTailLossProbe(t *testing.T) {
 			data := bytes.Repeat([]byte{0xab}, maxPayload)
 			readPacket := func(offset int) uint32 {
 				t.Helper()
-				pkt := c.GetPacket()
+				pkt := c.GetPacketNow()
 				defer pkt.Release()
 				tcp := header.TCP(header.IPv4(pkt.AsSlice()).Payload())
 				if got, want := seqnum.Value(tcp.SequenceNumber()), c.IRS.Add(1+seqnum.Size(offset)); got != want {
@@ -320,8 +304,7 @@ func TestSRTTAfterTailLossProbe(t *testing.T) {
 				}
 				// Drain this ACK at the current virtual time before inspecting
 				// the copied sender state or advancing the clock again.
-				c.Stack().Pause()
-				c.Stack().Resume()
+				c.DrainProcessors()
 				var last tcp.TCPSenderState
 				for len(states) != 0 {
 					last = <-states
