@@ -430,6 +430,14 @@ func (e *endpoint) hasTentativeAddr(addr netip.Addr) bool {
 	return addressEndpoint != nil && addressEndpoint.GetKind() == stack.PermanentTentative
 }
 
+// hasAssignedPermanentAddr reports whether addr is assigned to e as a
+// permanent address. It returns false for temporary addresses and, unlike
+// hasPermanentAddressRLocked, for tentative and expired addresses.
+func (e *endpoint) hasAssignedPermanentAddr(addr netip.Addr) bool {
+	addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */)
+	return addressEndpoint != nil && addressEndpoint.GetKind() == stack.Permanent
+}
+
 // dupTentativeAddrDetected attempts to inform e that a tentative addr is a
 // duplicate on a link.
 //

@@ -421,7 +421,10 @@ func TestDirectRequest(t *testing.T) {
 }
 
 func TestRequestForTemporaryAddressIgnored(t *testing.T) {
-	c := makeTestContext(t, 0, 1)
+	// If the stack wrongly accepts the request, it adds a neighbor entry, and
+	// cleanup then removes it. The event channel has room for both events, so
+	// that such a regression fails the test and does not block it.
+	c := makeTestContext(t, 2, 1)
 	defer c.cleanup()
 
 	ep, err := c.s.GetNetworkEndpoint(nicID, ipv4.ProtocolNumber)
