@@ -225,6 +225,23 @@ TEST_P(RawSocketTest, ShutdownReadNoop) {
   ASSERT_THAT(read(s_, c.data(), c.size()), SyscallSucceedsWithValue(c.size()));
 }
 
+// Tests that blocking reads return EOF after a read shutdown.
+TEST_P(RawSocketTest, ShutdownReadBlockingRead) {
+  // TODO(gvisor.dev/issue/18832): netstack's raw sockets ignore a read
+  // shutdown.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+
+  ASSERT_THAT(
+      connect(s_, reinterpret_cast<struct sockaddr*>(&addr_), AddrLen()),
+      SyscallSucceeds());
+  ASSERT_THAT(shutdown(s_, SHUT_RD), SyscallSucceeds());
+
+  char c;
+  EXPECT_THAT(RetryEINTR(recv)(s_, &c, sizeof(c), 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(RetryEINTR(read)(s_, &c, sizeof(c)), SyscallSucceedsWithValue(0));
+}
+
 // Test that listen() fails.
 TEST_P(RawSocketTest, FailListen) {
   ASSERT_THAT(listen(s_, 1), SyscallFailsWithErrno(ENOTSUP));

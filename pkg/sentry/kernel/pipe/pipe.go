@@ -256,6 +256,16 @@ func (p *Pipe) consumeLocked(n int64) {
 	p.size -= n
 }
 
+// hasSpaceLocked returns whether a write of count bytes can write data now.
+//
+// +checklocks:p.mu
+func (p *Pipe) hasSpaceLocked(count int64) bool {
+	avail := p.max - p.size
+	// POSIX requires that a write smaller than atomicIOBytes (PIPE_BUF) be
+	// atomic, but requires no atomicity for writes larger than this.
+	return avail > 0 && (count <= avail || count > atomicIOBytes)
+}
+
 // writeLocked passes a safemem.BlockSeq representing the first count bytes of
 // unused space in the pipe to f and returns the result. If fewer than count
 // bytes are free, the safemem.BlockSeq passed to f will be less than count
@@ -275,18 +285,11 @@ func (p *Pipe) writeLocked(count int64, f func(safemem.BlockSeq) (uint64, error)
 		return 0, unix.EPIPE
 	}
 
-	avail := p.max - p.size
-	if avail == 0 {
+	if !p.hasSpaceLocked(count) {
 		return 0, linuxerr.ErrWouldBlock
 	}
 	short := false
-	if count > avail {
-		// POSIX requires that a write smaller than atomicIOBytes
-		// (PIPE_BUF) be atomic, but requires no atomicity for writes
-		// larger than this.
-		if count <= atomicIOBytes {
-			return 0, linuxerr.ErrWouldBlock
-		}
+	if avail := p.max - p.size; count > avail {
 		count = avail
 		short = true
 	}

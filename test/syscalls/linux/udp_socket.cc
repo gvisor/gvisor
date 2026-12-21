@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -1189,6 +1190,260 @@ TEST_P(UdpSocketTest, Accept) {
               SyscallFailsWithErrno(EOPNOTSUPP));
 }
 
+// Blocking reads after a read shutdown return the pending datagram and then
+// EOF.
+TEST_P(UdpSocketTest, ShutdownBlockingReadPendingData) {
+  for (int how : {SHUT_RD, SHUT_RDWR}) {
+    for (bool use_read : {false, true}) {
+      SCOPED_TRACE(absl::StrFormat("how=%d use_read=%d", how, use_read));
+      const FileDescriptor reader = ASSERT_NO_ERRNO_AND_VALUE(
+          Socket(GetParam(), SOCK_DGRAM, IPPROTO_UDP));
+      const FileDescriptor writer = ASSERT_NO_ERRNO_AND_VALUE(
+          Socket(GetParam(), SOCK_DGRAM, IPPROTO_UDP));
+      struct sockaddr_storage reader_addr = InetLoopbackAddr();
+      struct sockaddr_storage writer_addr = InetLoopbackAddr();
+      ASSERT_NO_ERRNO(BindSocket(reader.get(), AsSockAddr(&reader_addr)));
+      ASSERT_NO_ERRNO(BindSocket(writer.get(), AsSockAddr(&writer_addr)));
+      ASSERT_THAT(connect(reader.get(), AsSockAddr(&writer_addr), addrlen_),
+                  SyscallSucceeds());
+      ASSERT_THAT(connect(writer.get(), AsSockAddr(&reader_addr), addrlen_),
+                  SyscallSucceeds());
+
+      constexpr char kData[] = "abc";
+      ASSERT_THAT(write(writer.get(), kData, sizeof(kData)),
+                  SyscallSucceedsWithValue(sizeof(kData)));
+      ASSERT_NO_FATAL_FAILURE(BlockUntilPollin(reader.get()));
+      ASSERT_THAT(shutdown(reader.get(), how), SyscallSucceeds());
+
+      char peeked[sizeof(kData)];
+      ASSERT_THAT(
+          RetryEINTR(recv)(reader.get(), peeked, sizeof(peeked), MSG_PEEK),
+          SyscallSucceedsWithValue(sizeof(kData)));
+      EXPECT_EQ(memcmp(peeked, kData, sizeof(kData)), 0);
+      char received[sizeof(kData)];
+      ASSERT_THAT(
+          use_read
+              ? RetryEINTR(read)(reader.get(), received, sizeof(received))
+              : RetryEINTR(recv)(reader.get(), received, sizeof(received), 0),
+          SyscallSucceedsWithValue(sizeof(kData)));
+      EXPECT_EQ(memcmp(received, kData, sizeof(kData)), 0);
+
+      EXPECT_THAT(
+          RetryEINTR(recv)(reader.get(), received, sizeof(received), MSG_PEEK),
+          SyscallSucceedsWithValue(0));
+      EXPECT_THAT(RetryEINTR(recv)(reader.get(), received, sizeof(received), 0),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_THAT(RetryEINTR(read)(reader.get(), received, sizeof(received)),
+                  SyscallSucceedsWithValue(0));
+      struct iovec iov = {.iov_base = received, .iov_len = sizeof(received)};
+      EXPECT_THAT(RetryEINTR(readv)(reader.get(), &iov, 1),
+                  SyscallSucceedsWithValue(0));
+    }
+  }
+}
+
+// A read shutdown of an unconnected socket fails, but still takes effect.
+TEST_P(UdpSocketTest, FailedReadShutdownBlockingRead) {
+  // TODO(gvisor.dev/issue/18832): netstack drops a read shutdown that fails
+  // with ENOTCONN.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallFailsWithErrno(ENOTCONN));
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+
+  char c;
+  EXPECT_THAT(RetryEINTR(recv)(sock_.get(), &c, sizeof(c), 0),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(RetryEINTR(read)(sock_.get(), &c, sizeof(c)),
+              SyscallSucceedsWithValue(0));
+}
+
+// O_NONBLOCK and a negative receive timeout make reads of a UDP socket that is
+// shut down for reading non-blocking.
+TEST_P(UdpSocketTest, ReadShutdownNonblockingRead) {
+  // TODO(gvisor.dev/issue/18832): netstack's read returns EOF.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  ASSERT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallSucceeds());
+
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+
+  char c;
+  const struct timeval tv = {.tv_sec = -1, .tv_usec = 0};
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+              SyscallSucceeds());
+  EXPECT_THAT(read(sock_.get(), &c, sizeof(c)), SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(recv(sock_.get(), &c, sizeof(c), 0),
+              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(splice(sock_.get(), nullptr, wfd.get(), nullptr, kPageSize, 0),
+              SyscallFailsWithErrno(EAGAIN));
+
+  const struct timeval zero = {};
+  ASSERT_THAT(
+      setsockopt(sock_.get(), SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof(zero)),
+      SyscallSucceeds());
+  int flags;
+  ASSERT_THAT(flags = fcntl(sock_.get(), F_GETFL), SyscallSucceeds());
+  ASSERT_THAT(fcntl(sock_.get(), F_SETFL, flags | O_NONBLOCK),
+              SyscallSucceeds());
+  EXPECT_THAT(read(sock_.get(), &c, sizeof(c)), SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(recv(sock_.get(), &c, sizeof(c), 0),
+              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(splice(sock_.get(), nullptr, wfd.get(), nullptr, kPageSize, 0),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// SPLICE_F_NONBLOCK and O_NONBLOCK of the pipe do not make the read of a UDP
+// socket non-blocking, so a read shutdown gives EOF.
+TEST_P(UdpSocketTest, ReadShutdownSpliceToNonblockingPipe) {
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  ASSERT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallSucceeds());
+
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  EXPECT_THAT(splice(sock_.get(), nullptr, wfd.get(), nullptr, kPageSize,
+                     SPLICE_F_NONBLOCK),
+              SyscallSucceedsWithValue(0));
+  ASSERT_THAT(fcntl(wfd.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
+  EXPECT_THAT(splice(sock_.get(), nullptr, wfd.get(), nullptr, kPageSize, 0),
+              SyscallSucceedsWithValue(0));
+}
+
+// A positive receive timeout does not delay EOF of a UDP socket that is shut
+// down for reading.
+TEST_P(UdpSocketTest, ReadShutdownLongRecvTimeout) {
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  ASSERT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallSucceeds());
+  const struct timeval tv = {.tv_sec = 3600, .tv_usec = 0};
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+              SyscallSucceeds());
+
+  char c;
+  EXPECT_THAT(RetryEINTR(read)(sock_.get(), &c, sizeof(c)),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(RetryEINTR(recv)(sock_.get(), &c, sizeof(c), 0),
+              SyscallSucceedsWithValue(0));
+}
+
+// A splice from a UDP socket that is shut down for reading into a pipe that is
+// almost full returns the pending datagram, and then EOF.
+TEST_P(UdpSocketTest, ReadShutdownSpliceToAlmostFullPipe) {
+  // The datagram is one page long. A UDP datagram over IPv4 carries at most
+  // 65507 bytes, which is less than a 64K page.
+  constexpr size_t kMaxUdpPayload = 65507;
+  SKIP_IF(kPageSize > kMaxUdpPayload);
+
+  ASSERT_NO_ERRNO(BindLoopback());
+  struct sockaddr_storage addr_storage = InetLoopbackAddr();
+  struct sockaddr* addr = AsSockAddr(&addr_storage);
+  ASSERT_NO_ERRNO(BindSocket(sock_.get(), addr));
+  ASSERT_THAT(connect(bind_.get(), addr, addrlen_), SyscallSucceeds());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  // The datagram fills the free page of the pipe below.
+  const std::vector<char> datagram(kPageSize, 'b');
+  ASSERT_THAT(send(bind_.get(), datagram.data(), datagram.size(), 0),
+              SyscallSucceedsWithValue(datagram.size()));
+  ASSERT_NO_FATAL_FAILURE(BlockUntilPollin(sock_.get()));
+  ASSERT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallSucceeds());
+
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  int size;
+  ASSERT_THAT(size = fcntl(wfd.get(), F_GETPIPE_SZ), SyscallSucceeds());
+  // Leave one page of the pipe free, less than the splice length.
+  const std::vector<char> data(size - kPageSize, 'a');
+  ASSERT_THAT(WriteFd(wfd.get(), data.data(), data.size()),
+              SyscallSucceedsWithValue(data.size()));
+
+  EXPECT_THAT(
+      splice(sock_.get(), nullptr, wfd.get(), nullptr, 2 * kPageSize, 0),
+      SyscallSucceedsWithValue(datagram.size()));
+  std::vector<char> got(size);
+  ASSERT_THAT(read(rfd.get(), got.data(), got.size()),
+              SyscallSucceedsWithValue(size));
+  EXPECT_EQ(std::vector<char>(got.begin() + data.size(), got.end()), datagram);
+
+  // No data is left, so the read shutdown gives EOF.
+  EXPECT_THAT(
+      splice(sock_.get(), nullptr, wfd.get(), nullptr, 2 * kPageSize, 0),
+      SyscallSucceedsWithValue(0));
+}
+
+// A non-blocking source does not affect the wait for space in the pipe.
+TEST_P(UdpSocketTest, NonblockingSpliceWaitsForPipeSpace) {
+  // TODO(gvisor.dev/issue/18986): netstack drops the datagram and returns
+  // EFAULT if the pipe is full.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+
+  ASSERT_NO_ERRNO(BindLoopback());
+  struct sockaddr_storage addr_storage = InetLoopbackAddr();
+  struct sockaddr* addr = AsSockAddr(&addr_storage);
+  ASSERT_NO_ERRNO(BindSocket(sock_.get(), addr));
+  ASSERT_THAT(connect(bind_.get(), addr, addrlen_), SyscallSucceeds());
+
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  int size;
+  ASSERT_THAT(size = fcntl(wfd.get(), F_GETPIPE_SZ), SyscallSucceeds());
+  const std::vector<char> data(size, 'a');
+
+  int flags;
+  ASSERT_THAT(flags = fcntl(sock_.get(), F_GETFL), SyscallSucceeds());
+  for (const bool use_timeout : {false, true}) {
+    SCOPED_TRACE(absl::StrFormat("use_timeout=%d", use_timeout));
+    const struct timeval tv = {.tv_sec = use_timeout ? -1 : 0};
+    ASSERT_THAT(
+        setsockopt(sock_.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+        SyscallSucceeds());
+    ASSERT_THAT(fcntl(sock_.get(), F_SETFL,
+                      use_timeout ? flags & ~O_NONBLOCK : flags | O_NONBLOCK),
+                SyscallSucceeds());
+
+    constexpr char kDatagram[] = "abc";
+    ASSERT_THAT(send(bind_.get(), kDatagram, sizeof(kDatagram), 0),
+                SyscallSucceedsWithValue(sizeof(kDatagram)));
+    ASSERT_NO_FATAL_FAILURE(BlockUntilPollin(sock_.get()));
+    ASSERT_THAT(WriteFd(wfd.get(), data.data(), data.size()),
+                SyscallSucceedsWithValue(data.size()));
+    ASSERT_THAT(splice(sock_.get(), nullptr, wfd.get(), nullptr, kPageSize,
+                       SPLICE_F_NONBLOCK),
+                SyscallFailsWithErrno(EAGAIN));
+
+    ScopedThread drain([&] {
+      // Let splice wait first. The result is the same if it does not.
+      absl::SleepFor(absl::Milliseconds(100));
+      std::vector<char> got(size);
+      ASSERT_THAT(ReadFd(rfd.get(), got.data(), got.size()),
+                  SyscallSucceedsWithValue(got.size()));
+    });
+    ASSERT_THAT(splice(sock_.get(), nullptr, wfd.get(), nullptr, kPageSize, 0),
+                SyscallSucceedsWithValue(sizeof(kDatagram)));
+    drain.Join();
+    char got[sizeof(kDatagram)];
+    ASSERT_THAT(ReadFd(rfd.get(), got, sizeof(got)),
+                SyscallSucceedsWithValue(sizeof(got)));
+    EXPECT_STREQ(got, kDatagram);
+
+    // The empty socket is still non-blocking.
+    EXPECT_THAT(splice(sock_.get(), nullptr, wfd.get(), nullptr, kPageSize, 0),
+                SyscallFailsWithErrno(EAGAIN));
+  }
+}
+
 // This test validates that a read shutdown with pending data allows the read
 // to proceed with the data before returning EAGAIN.
 TEST_P(UdpSocketTest, ReadShutdownNonblockPendingData) {
@@ -1235,10 +1490,10 @@ TEST_P(UdpSocketTest, ReadShutdownNonblockPendingData) {
               SyscallFailsWithErrno(EWOULDBLOCK));
 }
 
-// This test is validating that even after a socket is shutdown if it's
-// reconnected it will reset the shutdown state.
-TEST_P(UdpSocketTest, ReadShutdownSameSocketResetsShutdownState) {
-  char received[512] = {};
+// A read shutdown of an unconnected socket fails with ENOTCONN. A non-blocking
+// recv still fails with EWOULDBLOCK, before and after the socket connects.
+TEST_P(UdpSocketTest, FailedReadShutdownNonblockingRecv) {
+  char received[512];
   EXPECT_THAT(recv(bind_.get(), received, sizeof(received), MSG_DONTWAIT),
               SyscallFailsWithErrno(EWOULDBLOCK));
 
@@ -1247,7 +1502,7 @@ TEST_P(UdpSocketTest, ReadShutdownSameSocketResetsShutdownState) {
   EXPECT_THAT(recv(bind_.get(), received, sizeof(received), MSG_DONTWAIT),
               SyscallFailsWithErrno(EWOULDBLOCK));
 
-  // Connect the socket, then try to shutdown again.
+  // Connect the socket.
   ASSERT_NO_ERRNO(BindLoopback());
 
   // Connect `bind_` to itself since we know the port number is valid.
@@ -1261,13 +1516,9 @@ TEST_P(UdpSocketTest, ReadShutdownSameSocketResetsShutdownState) {
 }
 
 TEST_P(UdpSocketTest, ReadShutdown) {
-  // TODO(gvisor.dev/issue/1202): Calling recv() after shutdown without
-  // MSG_DONTWAIT blocks indefinitely.
-  SKIP_IF(IsRunningWithHostinet());
-
   ASSERT_NO_ERRNO(BindLoopback());
 
-  char received[512] = {};
+  char received[512];
   EXPECT_THAT(recv(sock_.get(), received, sizeof(received), MSG_DONTWAIT),
               SyscallFailsWithErrno(EWOULDBLOCK));
 
@@ -1286,15 +1537,14 @@ TEST_P(UdpSocketTest, ReadShutdown) {
 
   EXPECT_THAT(recv(sock_.get(), received, sizeof(received), 0),
               SyscallSucceedsWithValue(0));
+  EXPECT_THAT(read(sock_.get(), received, sizeof(received)),
+              SyscallSucceedsWithValue(0));
 }
 
 TEST_P(UdpSocketTest, ReadShutdownDifferentThread) {
-  // TODO(gvisor.dev/issue/1202): Calling recv() after shutdown without
-  // MSG_DONTWAIT blocks indefinitely.
-  SKIP_IF(IsRunningWithHostinet());
   ASSERT_NO_ERRNO(BindLoopback());
 
-  char received[512] = {};
+  char received[512];
   EXPECT_THAT(recv(sock_.get(), received, sizeof(received), MSG_DONTWAIT),
               SyscallFailsWithErrno(EWOULDBLOCK));
 
@@ -1314,6 +1564,77 @@ TEST_P(UdpSocketTest, ReadShutdownDifferentThread) {
 
   EXPECT_THAT(RetryEINTR(recv)(sock_.get(), received, sizeof(received), 0),
               SyscallSucceedsWithValue(0));
+  EXPECT_THAT(RetryEINTR(read)(sock_.get(), received, sizeof(received)),
+              SyscallSucceedsWithValue(0));
+}
+
+// A read shutdown wakes a blocked read(2), which returns EOF.
+TEST_P(UdpSocketTest, ReadShutdownDifferentThreadWakesRead) {
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+
+  // Whether the shutdown happens before or during the read, the read returns
+  // EOF.
+  ScopedThread t([&] {
+    absl::SleepFor(absl::Milliseconds(200));
+    EXPECT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallSucceeds());
+  });
+  char received[512];
+  EXPECT_THAT(RetryEINTR(read)(sock_.get(), received, sizeof(received)),
+              SyscallSucceedsWithValue(0));
+  t.Join();
+}
+
+// Reads decide whether to block when they start: a socket that becomes
+// non-blocking while a read waits does not change what the read returns.
+TEST_P(UdpSocketTest, ReadShutdownWakesReadAfterSocketBecomesNonblocking) {
+  ASSERT_NO_ERRNO(BindLoopback());
+  const struct {
+    const char* name;
+    std::function<void(const FileDescriptor&)> make_nonblocking;
+  } cases[] = {
+      {"O_NONBLOCK",
+       [](const FileDescriptor& fd) {
+         int flags;
+         ASSERT_THAT(flags = fcntl(fd.get(), F_GETFL), SyscallSucceeds());
+         ASSERT_THAT(fcntl(fd.get(), F_SETFL, flags | O_NONBLOCK),
+                     SyscallSucceeds());
+       }},
+      {"negative SO_RCVTIMEO",
+       [](const FileDescriptor& fd) {
+         const struct timeval tv = {.tv_sec = -1, .tv_usec = 0};
+         ASSERT_THAT(
+             setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+             SyscallSucceeds());
+       }},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    // A read that starts after the socket became non-blocking fails with
+    // EAGAIN. Then try again with a new socket.
+    constexpr int kMaxAttempts = 100;
+    for (int attempt = 0;; attempt++) {
+      ASSERT_LT(attempt, kMaxAttempts);
+      const FileDescriptor reader = ASSERT_NO_ERRNO_AND_VALUE(
+          Socket(GetParam(), SOCK_DGRAM, IPPROTO_UDP));
+      ASSERT_THAT(connect(reader.get(), bind_addr_, addrlen_),
+                  SyscallSucceeds());
+      ScopedThread t([&] {
+        // Let the read below start to wait.
+        absl::SleepFor(absl::Milliseconds(200));
+        ASSERT_NO_FATAL_FAILURE(c.make_nonblocking(reader));
+        ASSERT_THAT(shutdown(reader.get(), SHUT_RD), SyscallSucceeds());
+      });
+      char received;
+      const ssize_t n =
+          RetryEINTR(read)(reader.get(), &received, sizeof(received));
+      if (n < 0 && errno == EAGAIN) {
+        continue;
+      }
+      EXPECT_THAT(n, SyscallSucceedsWithValue(0));
+      break;
+    }
+  }
 }
 
 TEST_P(UdpSocketTest, WriteShutdown) {
@@ -2524,26 +2845,24 @@ TEST_P(UdpSocketTest, ReadShutdownOnBoundSocket) {
 }
 
 TEST_P(UdpSocketTest, ReconnectDoesNotClearReadShutdown) {
-  // TODO(gvisor.dev/issue/1202): Reconnecting the UDP socket after shutdown
-  // fails on hostinet.
-  SKIP_IF(IsRunningWithHostinet());
   ASSERT_NO_ERRNO(BindLoopback());
   ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
   ASSERT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallSucceeds());
 
-  char received[512] = {};
+  char received[512];
   EXPECT_THAT(recv(sock_.get(), received, sizeof(received), 0),
               SyscallSucceedsWithValue(0));
 
+  // Neither a disconnect nor a new connection clears the read shutdown.
+  struct sockaddr unspec = {};
+  unspec.sa_family = AF_UNSPEC;
+  ASSERT_THAT(connect(sock_.get(), &unspec, sizeof(unspec)), SyscallSucceeds());
   EXPECT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
   EXPECT_THAT(recv(sock_.get(), received, sizeof(received), 0),
               SyscallSucceedsWithValue(0));
 }
 
 TEST_P(UdpSocketTest, ReconnectDoesNotClearWriteShutdown) {
-  // TODO(gvisor.dev/issue/1202): Reconnecting the UDP socket after shutdown
-  // fails on hostinet.
-  SKIP_IF(IsRunningWithHostinet());
   ASSERT_NO_ERRNO(BindLoopback());
   ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
 
