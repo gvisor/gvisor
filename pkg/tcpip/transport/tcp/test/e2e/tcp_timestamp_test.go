@@ -20,7 +20,6 @@ import (
 	"net/netip"
 	"os"
 	"testing"
-	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -101,11 +100,7 @@ func TestTimeStampEnabledConnect(t *testing.T) {
 	rep.SendPacketWithTS(data, tsVal)
 	rep.VerifyACKWithTS(tsVal)
 
-	select {
-	case <-ch:
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for data to arrive")
-	}
+	<-ch
 
 	// There should be 5 views to read and each of them should
 	// contain the same data.
@@ -331,11 +326,7 @@ func TestSegmentNotDroppedWhenTimestampMissing(t *testing.T) {
 	// Send a packet with no TCP options/timestamp.
 	rep.SendPacket(data, nil)
 
-	select {
-	case <-ch:
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for data to arrive")
-	}
+	<-ch
 
 	// Assert that DroppedPackets was not incremented.
 	if got, want := droppedPacketsStat.Value(), droppedPackets; got != want {
@@ -362,9 +353,6 @@ func TestSegmentNotDroppedWhenTimestampMissing(t *testing.T) {
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
-	// Allow TCP async work to complete to avoid false reports of leaks.
-	// TODO(gvisor.dev/issue/5940): Use fake clock in tests.
-	time.Sleep(1 * time.Second)
 	refs.DoLeakCheck()
 	os.Exit(code)
 }
