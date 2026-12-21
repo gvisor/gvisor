@@ -18,6 +18,7 @@ package pipe
 import (
 	"fmt"
 	"io"
+	"math/bits"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -154,6 +155,13 @@ type Pipe struct {
 	// +checklocks:mu
 	size int64
 
+	// pageOff is the position of the first valid byte within its page. It is
+	// not a function of off: buf can be smaller than a page, and off changes
+	// when buf is resized. An empty pipe starts a new page, so pageOff is 0.
+	//
+	// +checklocks:mu
+	pageOff int64
+
 	// max is the maximum size of the pipe in bytes. When this max has been
 	// reached, writers will get EWOULDBLOCK.
 	//
@@ -254,6 +262,25 @@ func (p *Pipe) consumeLocked(n int64) {
 		p.off -= max
 	}
 	p.size -= n
+	if p.size == 0 {
+		p.pageOff = 0
+	} else {
+		p.pageOff = (p.pageOff + n) % int64(hostarch.PageSize)
+	}
+}
+
+// freePagesLocked returns the size of the whole pages that are free. Like Linux,
+// poll and a splice from a file that is not a pipe need a whole page. A write
+// can use less, so the data can span one page more than the capacity of the
+// pipe.
+//
+// A page is occupied until its last byte is read. This assumes that writes fill
+// each page before they start the next one.
+//
+// +checklocks:p.mu
+func (p *Pipe) freePagesLocked() int64 {
+	occupied := (p.pageOff + p.size + int64(hostarch.PageSize) - 1) &^ (int64(hostarch.PageSize) - 1)
+	return max(p.max-occupied, 0)
 }
 
 // writeLocked passes a safemem.BlockSeq representing the first count bytes of
@@ -424,7 +451,7 @@ func (p *Pipe) rReadiness(initialWriters int32) waiter.EventMask {
 // +checklocks:p.mu
 func (p *Pipe) wReadinessLocked() waiter.EventMask {
 	ready := waiter.EventMask(0)
-	if p.HasWriters() && p.size < p.max {
+	if p.HasWriters() && p.freePagesLocked() > 0 {
 		ready |= waiter.WritableEvents
 	}
 	if !p.HasReaders() {
@@ -483,11 +510,19 @@ func (p *Pipe) SetFifoSize(size int64) (int64, error) {
 	if size > MaximumPipeSize {
 		return 0, linuxerr.EPERM
 	}
+	// Round up to a power of two pages, like Linux.
+	pageSize := int64(hostarch.PageSize)
+	size = pageSize << bits.Len64(uint64((size-1)/pageSize))
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if size < p.size {
+		p.mu.Unlock()
 		return 0, linuxerr.EBUSY
 	}
+	grew := size > p.max
 	p.max = size
+	p.mu.Unlock()
+	if grew {
+		p.queue.Notify(waiter.WritableEvents)
+	}
 	return size, nil
 }

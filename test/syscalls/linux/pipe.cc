@@ -621,6 +621,10 @@ TEST_P(PipeTest, SizeChange) {
   ASSERT_THAT(fcntl(wfd_.get(), F_SETPIPE_SZ, med + 1), SyscallSucceeds());
   int max = Size();
   EXPECT_GT(max, med);  // Ditto.
+
+  // The size is rounded up to a power of two pages.
+  EXPECT_THAT(fcntl(wfd_.get(), F_SETPIPE_SZ, 4 * kPageSize + 1),
+              SyscallSucceedsWithValue(8 * kPageSize));
 }
 
 TEST_P(PipeTest, SizeChangeMax) {

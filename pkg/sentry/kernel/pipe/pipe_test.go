@@ -16,10 +16,12 @@ package pipe
 
 import (
 	"bytes"
+	"math/rand/v2"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -144,6 +146,78 @@ func TestPipeWriteUntilEnd(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Writev: got (%d, %v)", n, err)
 			}
+		}
+	})
+}
+
+// TestFreePages checks that the position of the unread data within its page does
+// not depend on the size of the buffer or on the position in the buffer.
+func TestFreePages(t *testing.T) {
+	const maxPages = 4
+	pageSize := int64(hostarch.PageSize)
+	runTest(t, maxPages*pageSize, func(ctx context.Context, r *vfs.FileDescription, w *vfs.FileDescription) {
+		p := r.Impl().(*VFSPipeFD).pipe
+		rng := rand.New(rand.NewPCG(1, 2))
+		capacity := maxPages * pageSize
+		// The unread data is [head, tail). Position 0 starts a page.
+		var head, tail int64
+		check := func(op string) {
+			t.Helper()
+			var pages int64
+			if head != tail {
+				pages = (tail-1)/pageSize - head/pageSize + 1
+			}
+			want := max(capacity-pages*pageSize, 0)
+			p.mu.Lock()
+			got, size, buf := p.freePagesLocked(), p.size, len(p.buf)
+			p.mu.Unlock()
+			if got != want || size != tail-head {
+				t.Fatalf("after %s: freePagesLocked() = %d, size = %d; want %d, %d (head %d, tail %d, capacity %d, buffer %d)", op, got, size, want, tail-head, head, tail, capacity, buf)
+			}
+		}
+		check("creation")
+		for range 20000 {
+			switch n := 1 + rng.Int64N([]int64{16, pageSize, 2 * pageSize}[rng.IntN(3)]); rng.IntN(8) {
+			default:
+				done, err := w.Write(ctx, usermem.BytesIOSequence(make([]byte, n)), vfs.WriteOptions{})
+				if err != nil && !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+					t.Fatalf("Write(%d): %v", n, err)
+				}
+				tail += done
+				check("write")
+			case 0, 1, 2:
+				done, err := r.Read(ctx, usermem.BytesIOSequence(make([]byte, n)), vfs.ReadOptions{})
+				if err != nil && !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+					t.Fatalf("Read(%d): %v", n, err)
+				}
+				if head += done; head == tail {
+					// An empty pipe starts a new page.
+					head, tail = 0, 0
+				}
+				check("read")
+			case 3:
+				size := pageSize << rng.IntN(3)
+				got, err := p.SetFifoSize(size)
+				if size < tail-head {
+					if !linuxerr.Equals(linuxerr.EBUSY, err) {
+						t.Fatalf("SetFifoSize(%d) with %d bytes: %v, want EBUSY", size, tail-head, err)
+					}
+				} else if err != nil || got != size {
+					t.Fatalf("SetFifoSize(%d) = (%d, %v)", size, got, err)
+				} else {
+					capacity = size
+				}
+				check("resize")
+			}
+		}
+		// Small reads free all pages.
+		for head != tail {
+			if n, err := r.Read(ctx, usermem.BytesIOSequence(make([]byte, 7)), vfs.ReadOptions{}); err != nil {
+				t.Fatalf("Read: %v", err)
+			} else if head += n; head == tail {
+				head, tail = 0, 0
+			}
+			check("small read")
 		}
 	})
 }
