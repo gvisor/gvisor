@@ -23,6 +23,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
+	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
@@ -46,6 +47,48 @@ const (
 	// MaxTCPOptionSize is the maximum size TCP Options in a TCP header.
 	MaxTCPOptionSize = 40
 )
+
+// ackDelay is the time that the peer waits before it sends each ACK. It keeps
+// RTT samples above zero.
+const ackDelay = time.Millisecond
+
+// NewManualContext returns a test context for IPv4 and IPv6 with a manual
+// clock. The clock moves only when the test waits, sends an ACK or waits for a
+// packet, so the result depends only on the order of events.
+func NewManualContext(t *testing.T, mtu uint32, probe tcp.TCPProbeFunc) *context.Context {
+	return context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		EnableV6: true,
+		MTU:      mtu,
+		Clock:    faketime.NewManualClock(),
+		AckDelay: ackDelay,
+		Probe:    probe,
+	})
+}
+
+// TrySend sends v on ch if ch has room. Probes run on a TCP processor, which
+// must not block.
+func TrySend[T any](ch chan T, v T) {
+	select {
+	case ch <- v:
+	default:
+	}
+}
+
+// ProbeResult lets the TCP processors handle every queued segment, then returns
+// the first value that a probe sent on ch. It fails the test if there is none.
+func ProbeResult[T any](t *testing.T, c *context.Context, ch chan T) T {
+	t.Helper()
+	c.DrainProcessors()
+	select {
+	case v := <-ch:
+		return v
+	default:
+	}
+	t.Fatal("the probe did not run")
+	var zero T
+	return zero
+}
 
 // CheckBrokenUpWrite does a large write > than the specified maxPayload and
 // verifies that the received packets carry the expected payload and
@@ -237,13 +280,9 @@ func TestV4Connect(t *testing.T, c *context.Context, checkers ...checker.Network
 	checker.IPv4(t, v, ackCheckers...)
 
 	// Wait for connection to be established.
-	select {
-	case <-ch:
-		if err := c.EP.LastError(); err != nil {
-			t.Fatalf("Unexpected error when connecting: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for connection")
+	<-ch
+	if err := c.EP.LastError(); err != nil {
+		t.Fatalf("Unexpected error when connecting: %v", err)
 	}
 }
 
@@ -293,12 +332,8 @@ func TestV6Connect(t *testing.T, c *context.Context, checkers ...checker.Network
 	checker.IPv6(t, v, ackCheckers...)
 
 	// Wait for connection to be established.
-	select {
-	case <-ch:
-		if err := c.EP.LastError(); err != nil {
-			t.Fatalf("Unexpected error when connecting: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for connection")
+	<-ch
+	if err := c.EP.LastError(); err != nil {
+		t.Fatalf("Unexpected error when connecting: %v", err)
 	}
 }

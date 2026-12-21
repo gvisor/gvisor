@@ -51,13 +51,8 @@ func TestForwarderSendMSSLessThanMTU(t *testing.T) {
 	c.PassiveConnect(maxPayload, -1, header.TCPSynOptions{MSS: mtu - header.IPv4MinimumSize - header.TCPMinimumSize})
 
 	// Wait for connection to be available.
-	select {
-	case err := <-ch:
-		if err != nil {
-			t.Fatalf("Error creating endpoint: %s", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("Timed out waiting for connection")
+	if err := <-ch; err != nil {
+		t.Fatalf("Error creating endpoint: %s", err)
 	}
 
 	// Check that data gets properly segmented.
@@ -96,13 +91,8 @@ func TestForwarderDoesNotRejectECNFlags(t *testing.T) {
 			c.PassiveConnect(maxPayload, -1, header.TCPSynOptions{MSS: mtu - header.IPv4MinimumSize - header.TCPMinimumSize, Flags: tc.flags})
 
 			// Wait for connection to be available.
-			select {
-			case err := <-ch:
-				if err != nil {
-					t.Fatalf("Error creating endpoint: %s", err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatalf("Timed out waiting for connection")
+			if err := <-ch; err != nil {
+				t.Fatalf("Error creating endpoint: %s", err)
 			}
 		})
 	}
@@ -160,13 +150,8 @@ func TestForwarderFailedConnect(t *testing.T) {
 	})
 
 	// Wait for connect to fail.
-	select {
-	case err := <-ch:
-		if err == nil {
-			t.Fatalf("endpoint creation should have failed")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("Timed out waiting for connection to fail")
+	if err := <-ch; err == nil {
+		t.Fatalf("endpoint creation should have failed")
 	}
 }
 

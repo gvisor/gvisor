@@ -16,7 +16,6 @@ package tcp_test
 
 import (
 	"testing"
-	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -74,13 +73,8 @@ func TestTCPMarkFilteringE2E(t *testing.T) {
 		t.Fatalf("Unexpected return value from Connect: %v", err)
 	}
 
-	// Verify that SYN is dropped (we get a timeout trying to read it from link layer).
-	// We use a short timeout because we expect it to be dropped.
-	p := c.GetPacketWithTimeout(500 * time.Millisecond)
-	if p != nil {
-		p.Release()
-		t.Fatalf("Expected SYN packet to be dropped by IPTables rule, but it was received")
-	}
+	// Verify that SYN is dropped.
+	c.CheckNoPacketNow("Expected SYN packet to be dropped by IPTables rule, but it was received")
 
 	c.EP.Close()
 	<-notifyCh

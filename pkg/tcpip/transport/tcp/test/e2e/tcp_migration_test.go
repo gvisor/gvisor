@@ -17,9 +17,9 @@ package tcp_test
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"net/netip"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 	"unsafe"
@@ -39,7 +39,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	testcontext "gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
-	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -195,8 +194,6 @@ func TestRestoreListenWithPreexistingConnection(t *testing.T) {
 		waitEntry, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
 		c.WQ.EventRegister(&waitEntry)
 		defer c.WQ.EventUnregister(&waitEntry)
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
 		for {
 			ep, _, err := c.EP.Accept(nil)
 			if err == nil {
@@ -205,11 +202,7 @@ func TestRestoreListenWithPreexistingConnection(t *testing.T) {
 			if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
 				t.Fatalf("Accept failed: %v", err)
 			}
-			select {
-			case <-ch:
-			case <-ctx.Done():
-				t.Fatalf("waiting for accept: %v", ctx.Err())
-			}
+			<-ch
 		}
 	}
 
@@ -247,6 +240,7 @@ func TestRestoreListenWithPreexistingConnection(t *testing.T) {
 				b := c.GetPacket()
 				b.Release()
 
+				c.DrainProcessors()
 				if got, want := tcp.EndpointState(acceptedEP.State()), tcp.StateCloseWait; got != want {
 					t.Fatalf("Unexpected probe endpoint state: want %v, got %v", want, got)
 				}
@@ -453,18 +447,7 @@ func TestRestoreListenWithPreexistingConnection(t *testing.T) {
 						t.Fatalf("Listening endpoint for port %d not found in restored endpoints", testcontext.StackPort)
 					}
 
-					// Call Restore with timeout to detect deadlock.
-					restoreDone := make(chan struct{})
-					go func() {
-						restoredStack.Restore()
-						close(restoreDone)
-					}()
-
-					select {
-					case <-restoreDone:
-					case <-time.After(5 * time.Second):
-						t.Fatal("Deadlock in Restore(): hung waiting on endpoint restoration")
-					}
+					restoredStack.Restore()
 
 					// Wait for asynchronous restore loading to complete.
 					tcpip.AsyncLoading.Wait()
@@ -501,9 +484,7 @@ func TestRestoreListenWithPreexistingConnection(t *testing.T) {
 					pkt.DecRef()
 
 					// Read response from restoredStack.
-					readCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer cancel()
-					respPkt := ep.ReadContext(readCtx)
+					respPkt := ep.ReadContext(t.Context())
 					if respPkt == nil {
 						t.Fatalf("Restored listening socket failed to respond to SYN")
 					}
@@ -836,9 +817,7 @@ func TestRestoreRetransmitTimer(t *testing.T) {
 						ep.InjectInbound(ipv4.ProtocolNumber, seg)
 						seg.DecRef()
 					}
-					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-					pkt := ep.ReadContext(ctx)
-					cancel()
+					pkt := ep.ReadContext(t.Context())
 					if pkt == nil {
 						t.Fatal("no ACK to the unacceptable segment")
 					}
@@ -912,9 +891,7 @@ func TestRestoreRetransmitTimer(t *testing.T) {
 			})
 			ep.InjectInbound(ipv4.ProtocolNumber, ack)
 			ack.DecRef()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			dataPkt := ep.ReadContext(ctx)
+			dataPkt := ep.ReadContext(t.Context())
 			if dataPkt == nil {
 				t.Fatal("no data after the window opened")
 			}
@@ -965,9 +942,7 @@ func saveAndRestore(t *testing.T, c *testcontext.Context) (*stack.Stack, *channe
 // rcvNxt and passes the checks in extra.
 func checkRestoreProbe(t *testing.T, ep *channel.Endpoint, sndUna, rcvNxt seqnum.Value, extra ...checker.TransportChecker) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	pkt := ep.ReadContext(ctx)
+	pkt := ep.ReadContext(t.Context())
 	if pkt == nil {
 		t.Fatal("no probe at restore")
 	}
@@ -1043,9 +1018,7 @@ func TestRestoreProbe(t *testing.T) {
 			ack.DecRef()
 
 			// The clock does not move, so no timer sends the next segment.
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			pkt := ep.ReadContext(ctx)
+			pkt := ep.ReadContext(t.Context())
 			if pkt == nil {
 				t.Fatal("no data after the reply to the probe")
 			}
@@ -1132,11 +1105,7 @@ func TestRestoreProbeLoopback(t *testing.T) {
 		if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
 			t.Fatalf("Accept failed: %v", err)
 		}
-		select {
-		case <-ch:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for Accept")
-		}
+		<-ch
 	}
 	listenerWQ.EventUnregister(&entry)
 	defer server.Close()
@@ -1176,14 +1145,12 @@ func TestRestoreProbeLoopback(t *testing.T) {
 	// probe of its peer and the reply to its own probe. A segment that
 	// reaches an endpoint that cannot take it is dropped, and a segment that
 	// matches no endpoint draws a reset, when the segment is delivered.
-	if err := testutil.Poll(func() error {
-		if got := restoredStack.Stats().TCP.ValidSegmentsReceived.Value() - received; got < 4 {
-			return fmt.Errorf("got %d segments received after restore, want at least 2 probes and 2 replies", got)
-		}
-		return nil
-	}, 5*time.Second); err != nil {
-		t.Fatal(err)
+	// Wait for 2 probes and 2 replies.
+	for restoredStack.Stats().TCP.ValidSegmentsReceived.Value()-received < 4 {
+		runtime.Gosched()
 	}
+	restoredStack.Pause()
+	restoredStack.Resume()
 	if got := restoredStack.Stats().TCP.ResetsSent.Value() - resetsSent; got != 0 {
 		t.Errorf("got %d resets sent at restore, want 0", got)
 	}
@@ -1232,15 +1199,11 @@ func TestRestoreProbeKeepsDelayedACK(t *testing.T) {
 		AckNum:  c.IRS.Add(1),
 		RcvWnd:  30000,
 	})
-	// The receive queue size is read under the endpoint lock, so once it
-	// includes the data, the endpoint has also delayed its ACK.
-	if err := testutil.Poll(func() error {
-		if got, err := c.EP.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err != nil || got != 1 {
-			return fmt.Errorf("receive queue size = (%d, %v), want 1", got, err)
-		}
-		return nil
-	}, 5*time.Second); err != nil {
-		t.Fatal(err)
+	// After the processors handle the segment, the endpoint has decided
+	// whether to delay the ACK.
+	c.DrainProcessors()
+	if got, err := c.EP.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err != nil || got != 1 {
+		t.Fatalf("receive queue size = (%d, %v), want 1", got, err)
 	}
 	if b := c.GetPacketNonBlocking(); b != nil {
 		b.Release()
@@ -1273,17 +1236,12 @@ func TestRestoreProbeKeepsDelayedACK(t *testing.T) {
 }
 
 // drainSent reads n segments that c's endpoint sends and returns their payload
-// size. The endpoint sends them from another goroutine, so it waits up to 5 s
-// for them.
+// size.
 func drainSent(t *testing.T, c *testcontext.Context, n int) seqnum.Size {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
 	var size seqnum.Size
 	for i := 0; i < n; i++ {
-		b := c.GetPacketWithTimeout(time.Until(deadline))
-		if b == nil {
-			t.Fatalf("got %d segments, want %d", i, n)
-		}
+		b := c.GetPacket()
 		size += seqnum.Size(len(header.TCP(header.IPv4(b.AsSlice()).Payload()).Payload()))
 		b.Release()
 	}
@@ -1357,9 +1315,7 @@ func TestRestoreProbeKeepsCongestionWindow(t *testing.T) {
 	ep.InjectInbound(ipv4.ProtocolNumber, ack)
 	ack.DecRef()
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	pkt := ep.ReadContext(ctx)
+	pkt := ep.ReadContext(t.Context())
 	if pkt == nil {
 		t.Fatal("no new data after the window opened, the congestion window was reset")
 	}
@@ -1655,9 +1611,7 @@ func TestTCPMigrationSmallerMTUSACKRecovery(t *testing.T) {
 	sendAck(seqs[1], nil)
 	sendAck(seqs[1], []header.SACKBlock{{Start: seqs[2], End: seqs[5]}})
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	pkt := ep.ReadContext(ctx)
+	pkt := ep.ReadContext(t.Context())
 	if pkt == nil {
 		t.Fatalf("timed out waiting for the retransmission of the second segment")
 	}
@@ -1668,12 +1622,9 @@ func TestTCPMigrationSmallerMTUSACKRecovery(t *testing.T) {
 	}
 	// The sender can send the retransmission before it increments the
 	// counter.
-	if err := testutil.Poll(func() error {
-		if got := restoredStack.Stats().TCP.FastRetransmit.Value(); got != 1 {
-			return fmt.Errorf("FastRetransmit = %d, want 1", got)
-		}
-		return nil
-	}, 1*time.Second); err != nil {
-		t.Error(err)
+	restoredStack.Pause()
+	restoredStack.Resume()
+	if got := restoredStack.Stats().TCP.FastRetransmit.Value(); got != 1 {
+		t.Errorf("FastRetransmit = %d, want 1", got)
 	}
 }

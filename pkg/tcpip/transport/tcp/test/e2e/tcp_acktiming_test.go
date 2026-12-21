@@ -77,16 +77,15 @@ func runAgedACK(t *testing.T, useTS bool, trueRTT, processHold time.Duration) ag
 
 	clock := faketime.NewManualClock()
 
-	stateCh := make(chan tcpStateSample, 256)
+	// The RTT state reflects an ACK once SRTT is set.
+	stateCh := make(chan tcpStateSample, 1)
 	probe := func(state *tcp.TCPEndpointState) {
-		// Non-blocking: never stall the stack's processing goroutine.
-		select {
-		case stateCh <- tcpStateSample{
-			srtt:    state.Sender.RTTState.SRTT,
-			rackRTT: state.Sender.RACKState.RTT,
-			rto:     state.Sender.RTO,
-		}:
-		default:
+		if state.Sender.RTTState.SRTT != 0 {
+			e2e.TrySend(stateCh, tcpStateSample{
+				srtt:    state.Sender.RTTState.SRTT,
+				rackRTT: state.Sender.RACKState.RTT,
+				rto:     state.Sender.RTO,
+			})
 		}
 	}
 
@@ -168,23 +167,12 @@ func runAgedACK(t *testing.T, useTS bool, trueRTT, processHold time.Duration) ag
 	clock.Advance(processHold)
 	tcpEP.ResumeWork()
 
-	// Wait for the probe to report the state after the aged ACK is processed.
-	deadline := time.After(5 * time.Second)
-	for {
-		select {
-		case st := <-stateCh:
-			// The ACK acknowledges our one segment, advancing SndUna. Once that
-			// has happened the RTT state reflects this ACK.
-			if st.srtt != 0 {
-				return agedACKResult{
-					rackRTT: st.rackRTT,
-					srtt:    st.srtt,
-					rto:     st.rto,
-				}
-			}
-		case <-deadline:
-			t.Fatal("timed out waiting for the aged ACK to be processed")
-		}
+	// Find the state that the probe reported after the aged ACK.
+	st := e2e.ProbeResult(t, c, stateCh)
+	return agedACKResult{
+		rackRTT: st.rackRTT,
+		srtt:    st.srtt,
+		rto:     st.rto,
 	}
 }
 
@@ -320,8 +308,7 @@ func TestSRTTAfterTailLossProbe(t *testing.T) {
 				}
 				// Drain this ACK at the current virtual time before inspecting
 				// the copied sender state or advancing the clock again.
-				c.Stack().Pause()
-				c.Stack().Resume()
+				c.DrainProcessors()
 				var last tcp.TCPSenderState
 				for len(states) != 0 {
 					last = <-states

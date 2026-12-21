@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
@@ -30,7 +29,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
-	"gvisor.dev/gvisor/pkg/test/testutil"
 )
 
 const (
@@ -43,26 +41,26 @@ const (
 // received on a SACK enabled connection.
 func TestRACKUpdate(t *testing.T) {
 	var xmitTime tcpip.MonotonicTime
-	probeDone := make(chan struct{})
+	probeDone := make(chan struct{}, 1)
 	probe := func(state *tcp.TCPEndpointState) {
 		// Validate that the endpoint Sender.RACKState is what we expect.
 		if state.Sender.RACKState.XmitTime.Before(xmitTime) {
-			t.Fatalf("RACK transmit time failed to update when an ACK is received")
+			t.Errorf("RACK transmit time failed to update when an ACK is received")
 		}
 
 		gotSeq := state.Sender.RACKState.EndSequence
 		wantSeq := state.Sender.SndNxt
 		if !gotSeq.LessThanEq(wantSeq) || gotSeq.LessThan(wantSeq) {
-			t.Fatalf("RACK sequence number failed to update, got: %v, but want: %v", gotSeq, wantSeq)
+			t.Errorf("RACK sequence number failed to update, got: %v, but want: %v", gotSeq, wantSeq)
 		}
 
 		if state.Sender.RACKState.RTT == 0 {
-			t.Fatalf("RACK RTT failed to update when an ACK is received, got RACKState.RTT == 0 want != 0")
+			t.Errorf("RACK RTT failed to update when an ACK is received, got RACKState.RTT == 0 want != 0")
 		}
-		close(probeDone)
+		e2e.TrySend(probeDone, struct{}{})
 	}
 
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	e2e.SetStackSACKPermitted(t, c, true)
@@ -82,13 +80,11 @@ func TestRACKUpdate(t *testing.T) {
 	}
 
 	bytesRead := 0
-	c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
 	bytesRead += maxPayload
 	c.SendAck(seqnum.Value(context.TestInitialSequenceNumber).Add(1), bytesRead)
 
-	// Wait for the probe function to finish processing the ACK before the
-	// test completes.
-	<-probeDone
+	e2e.ProbeResult(t, c, probeDone)
 }
 
 // TestRACKDetectReorder tests that RACK detects packet reordering.
@@ -96,20 +92,7 @@ func TestRACKDetectReorder(t *testing.T) {
 	clock := faketime.NewManualClock()
 	states := make(chan tcp.TCPSenderState, 3)
 	probe := func(state *tcp.TCPEndpointState) {
-		select {
-		case states <- state.Sender:
-		default:
-		}
-	}
-	nextState := func() tcp.TCPSenderState {
-		t.Helper()
-		select {
-		case state := <-states:
-			return state
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for ACK processing")
-			return tcp.TCPSenderState{}
-		}
+		e2e.TrySend(states, state.Sender)
 	}
 
 	c := context.NewWithOpts(t, context.Options{
@@ -134,12 +117,12 @@ func TestRACKDetectReorder(t *testing.T) {
 	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
 		t.Fatalf("Write failed: %s", err)
 	}
-	c.ReceiveAndCheckPacketWithOptions(data, 0, maxPayload, e2e.TSOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, 0, maxPayload, e2e.TSOptionSize)
 	const rtt = 100 * time.Millisecond
 	clock.Advance(rtt)
 	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
 	c.SendAck(seq, maxPayload)
-	state := nextState()
+	state := e2e.ProbeResult(t, c, states)
 	if got := state.RTTState.SRTT; got <= 0 {
 		t.Fatalf("SRTT = %s, want a positive RTT estimate", got)
 	}
@@ -153,13 +136,13 @@ func TestRACKDetectReorder(t *testing.T) {
 		t.Fatalf("Write failed: %s", err)
 	}
 	for offset := maxPayload; offset < len(data); offset += maxPayload {
-		c.ReceiveAndCheckPacketWithOptions(data, offset, maxPayload, e2e.TSOptionSize)
+		c.ReceiveNowAndCheckPacketWithOptions(data, offset, maxPayload, e2e.TSOptionSize)
 	}
 	clock.Advance(rtt)
 	start := c.IRS.Add(2*maxPayload + 1)
 	end := start.Add(maxPayload)
 	c.SendAckWithSACK(seq, maxPayload, []header.SACKBlock{{start, end}})
-	state = nextState()
+	state = e2e.ProbeResult(t, c, states)
 	if got, want := state.RACKState.FACK, end; got != want {
 		t.Fatalf("FACK after SACK = %v, want %v", got, want)
 	}
@@ -174,7 +157,7 @@ func TestRACKDetectReorder(t *testing.T) {
 	// retransmitted. Step 3 detects this as reordering without a DSACK:
 	// https://www.rfc-editor.org/rfc/rfc8985.html#section-6.2
 	c.SendAck(seq, len(data))
-	state = nextState()
+	state = e2e.ProbeResult(t, c, states)
 	if got, want := state.RACKState.FACK, end; got != want {
 		t.Fatalf("FACK after cumulative ACK = %v, want %v", got, want)
 	}
@@ -195,23 +178,37 @@ const (
 	invalidDSACKDetected = 3
 )
 
-func dsackSeenCheckerProbe(t *testing.T, numACK int, probeDone chan int) tcp.TCPProbeFunc {
+// dsackSeenCheckerProbe sends a result on probeDone for each ACK from the
+// numACK-th on, and for each earlier ACK that shows a DSACK.
+func dsackSeenCheckerProbe(numACK int, probeDone chan int) tcp.TCPProbeFunc {
 	var n int
 	return func(state *tcp.TCPEndpointState) {
 		// Validate that RACK detects DSACK.
 		n++
 		if n < numACK {
 			if state.Sender.RACKState.DSACKSeen {
-				probeDone <- invalidDSACKDetected
+				e2e.TrySend(probeDone, invalidDSACKDetected)
 			}
 			return
 		}
 
 		if !state.Sender.RACKState.DSACKSeen {
-			probeDone <- failedToDetectDSACK
+			e2e.TrySend(probeDone, failedToDetectDSACK)
 			return
 		}
-		probeDone <- validDSACKDetected
+		e2e.TrySend(probeDone, validDSACKDetected)
+	}
+}
+
+// checkDSACKResult fails the test unless the first result that
+// dsackSeenCheckerProbe sent is validDSACKDetected.
+func checkDSACKResult(t *testing.T, c *context.Context, probeDone chan int) {
+	t.Helper()
+	switch e2e.ProbeResult(t, c, probeDone) {
+	case failedToDetectDSACK:
+		t.Fatalf("RACK DSACK detection failed")
+	case invalidDSACKDetected:
+		t.Fatalf("RACK DSACK detected when there is no duplicate SACK")
 	}
 }
 
@@ -219,7 +216,7 @@ func dsackSeenCheckerProbe(t *testing.T, numACK int, probeDone chan int) tcp.TCP
 // case of a tail loss. This simulates a situation where the TLP is able to
 // insinuate the SACK holes and sender is able to retransmit the rest.
 func TestRACKTLPRecovery(t *testing.T) {
-	c := context.New(t, uint32(mtu))
+	c := e2e.NewManualContext(t, mtu, nil /* probe */)
 	defer c.Cleanup()
 
 	// Send 8 packets.
@@ -241,7 +238,7 @@ func TestRACKTLPRecovery(t *testing.T) {
 	// Send the SACK after RTT because RACK RFC states that if the ACK for a
 	// retransmission arrives before the smoothed RTT then the sender should not
 	// update RACK state as it could be a spurious inference.
-	time.Sleep(info.RTT)
+	c.Wait(info.RTT)
 
 	// Okay, let the sender know we got #8 using a SACK block.
 	eighthPStart := c.IRS.Add(1 + seqnum.Size(7*maxPayload))
@@ -250,13 +247,13 @@ func TestRACKTLPRecovery(t *testing.T) {
 
 	// The sender should be entering RACK based loss-recovery and sending #6 and
 	// #7 one after another.
-	c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
 	bytesRead += maxPayload
-	c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
 	bytesRead += 2 * maxPayload
 	c.SendAck(seq, bytesRead)
 
-	metricPollFn := func() error {
+	checkMetrics := func() error {
 		tcpStats := c.Stack().Stats().TCP
 		stats := []struct {
 			stat *tcpip.StatCounter
@@ -281,7 +278,8 @@ func TestRACKTLPRecovery(t *testing.T) {
 		}
 		return nil
 	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 }
@@ -292,7 +290,7 @@ func TestRACKTLPRecovery(t *testing.T) {
 func TestRACKTLPFallbackRTO(t *testing.T) {
 	for _, algorithm := range []string{"reno", "cubic"} {
 		t.Run(algorithm, func(t *testing.T) {
-			c := context.New(t, uint32(mtu))
+			c := e2e.NewManualContext(t, mtu, nil /* probe */)
 			defer c.Cleanup()
 
 			cc := tcpip.CongestionControlOption(algorithm)
@@ -317,7 +315,7 @@ func TestRACKTLPFallbackRTO(t *testing.T) {
 			// Confirm that RTO fires and retransmits packet #6.
 			c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
 
-			metricPollFn := func() error {
+			checkMetrics := func() error {
 				tcpStats := c.Stack().Stats().TCP
 				stats := []struct {
 					stat *tcpip.StatCounter
@@ -340,7 +338,8 @@ func TestRACKTLPFallbackRTO(t *testing.T) {
 				}
 				return nil
 			}
-			if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+			c.DrainProcessors()
+			if err := checkMetrics(); err != nil {
 				t.Error(err)
 			}
 
@@ -349,7 +348,7 @@ func TestRACKTLPFallbackRTO(t *testing.T) {
 			bytesRead += maxPayload
 			c.SendAck(seq, bytesRead)
 			for bytesRead < len(data) {
-				c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
+				c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
 				bytesRead += maxPayload
 			}
 			c.SendAck(seq, bytesRead)
@@ -375,7 +374,7 @@ func TestRACKRecoveryAfterRTOKeepsSsthresh(t *testing.T) {
 	for _, algorithm := range []string{"reno", "cubic"} {
 		t.Run(algorithm, func(t *testing.T) {
 			t.Parallel()
-			c := context.New(t, uint32(mtu))
+			c := e2e.NewManualContext(t, mtu, nil /* probe */)
 			defer c.Cleanup()
 
 			cc := tcpip.CongestionControlOption(algorithm)
@@ -387,7 +386,7 @@ func TestRACKRecoveryAfterRTOKeepsSsthresh(t *testing.T) {
 			// the given number of times, with one retransmit timeout.
 			pollRecoveries := func(want uint64) {
 				t.Helper()
-				if err := testutil.Poll(func() error {
+				c.AdvanceUntil(func() error {
 					tcpStats := c.Stack().Stats().TCP
 					if got := tcpStats.Timeouts.Value(); got != 1 {
 						return fmt.Errorf("got stats.TCP.Timeouts.Value() = %d, want = 1", got)
@@ -396,9 +395,7 @@ func TestRACKRecoveryAfterRTOKeepsSsthresh(t *testing.T) {
 						return fmt.Errorf("got stats.TCP.SACKRecovery.Value() = %d, want = %d", got, want)
 					}
 					return nil
-				}, 1*time.Second); err != nil {
-					t.Fatal(err)
-				}
+				})
 			}
 
 			// Send 10 packets and acknowledge none of them.
@@ -424,8 +421,8 @@ func TestRACKRecoveryAfterRTOKeepsSsthresh(t *testing.T) {
 			start := c.IRS.Add(seqnum.Size(1 + 3*maxPayload))
 			end := start.Add(seqnum.Size(3 * maxPayload))
 			c.SendAckWithSACK(seq, 0, []header.SACKBlock{{start, end}})
-			c.ReceiveAndCheckPacketWithOptions(data, maxPayload, maxPayload, e2e.TSOptionSize)
-			c.ReceiveAndCheckPacketWithOptions(data, 2*maxPayload, maxPayload, e2e.TSOptionSize)
+			c.ReceiveNowAndCheckPacketWithOptions(data, maxPayload, maxPayload, e2e.TSOptionSize)
+			c.ReceiveNowAndCheckPacketWithOptions(data, 2*maxPayload, maxPayload, e2e.TSOptionSize)
 			pollRecoveries(1)
 			if got := sndSsthresh(t, c); got != afterRTO {
 				t.Errorf("got SndSsthresh = %d in recovery after the RTO, want = %d", got, afterRTO)
@@ -447,7 +444,7 @@ func TestRACKRecoveryAfterRTOKeepsSsthresh(t *testing.T) {
 				t.Fatalf("Write failed: %s", err)
 			}
 			for offset := numPackets * maxPayload; offset < len(data); offset += maxPayload {
-				c.ReceiveAndCheckPacketWithOptions(data, offset, maxPayload, e2e.TSOptionSize)
+				c.ReceiveNowAndCheckPacketWithOptions(data, offset, maxPayload, e2e.TSOptionSize)
 			}
 			start = c.IRS.Add(seqnum.Size(1 + (numPackets+1)*maxPayload))
 			end = start.Add(seqnum.Size((numNewPackets - 1) * maxPayload))
@@ -464,7 +461,7 @@ func TestRACKRecoveryAfterRTOKeepsSsthresh(t *testing.T) {
 // tail loss and sends a TLP. Everything is received and acked. The probe
 // segment is DSACKed. No fast recovery should be triggered in this case.
 func TestNoTLPRecoveryOnDSACK(t *testing.T) {
-	c := context.New(t, uint32(mtu))
+	c := e2e.NewManualContext(t, mtu, nil /* probe */)
 	defer c.Cleanup()
 
 	// Send 8 packets.
@@ -487,17 +484,14 @@ func TestNoTLPRecoveryOnDSACK(t *testing.T) {
 	c.SendAckWithSACK(seq, bytesRead, []header.SACKBlock{{eighthPStart, eighthPEnd}})
 
 	// Wait for RTO and make sure that nothing else is received.
+	c.DrainProcessors()
 	var info tcpip.TCPInfoOption
 	if err := c.EP.GetSockOpt(&info); err != nil {
 		t.Fatalf("GetSockOpt failed: %v", err)
 	}
-	var p *buffer.View
-	if p = c.GetPacketWithTimeout(info.RTO); p != nil {
-		t.Errorf("received an unexpected packet: %v", p)
-		p.Release()
-	}
+	c.CheckNoPacketTimeout("received an unexpected packet", info.RTO)
 
-	metricPollFn := func() error {
+	checkMetrics := func() error {
 		tcpStats := c.Stack().Stats().TCP
 		stats := []struct {
 			stat *tcpip.StatCounter
@@ -520,7 +514,8 @@ func TestNoTLPRecoveryOnDSACK(t *testing.T) {
 		}
 		return nil
 	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 }
@@ -529,7 +524,7 @@ func TestNoTLPRecoveryOnDSACK(t *testing.T) {
 // due to the presence of multiple SACK holes. In such a scenario, TLP should
 // not be sent.
 func TestNoTLPOnSACK(t *testing.T) {
-	c := context.New(t, uint32(mtu))
+	c := e2e.NewManualContext(t, mtu, nil /* probe */)
 	defer c.Cleanup()
 
 	// Send 8 packets.
@@ -547,7 +542,7 @@ func TestNoTLPOnSACK(t *testing.T) {
 	// received and fail this test.
 	c.ReceiveAndCheckPacketWithOptions(data, 5*maxPayload, maxPayload, e2e.TSOptionSize)
 
-	metricPollFn := func() error {
+	checkMetrics := func() error {
 		tcpStats := c.Stack().Stats().TCP
 		stats := []struct {
 			stat *tcpip.StatCounter
@@ -570,7 +565,8 @@ func TestNoTLPOnSACK(t *testing.T) {
 		}
 		return nil
 	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 }
@@ -578,7 +574,7 @@ func TestNoTLPOnSACK(t *testing.T) {
 // TestRACKOnePacketTailLoss tests that the probe repairs the loss without a
 // second retransmission.
 func TestRACKOnePacketTailLoss(t *testing.T) {
-	c := context.New(t, uint32(mtu))
+	c := e2e.NewManualContext(t, mtu, nil /* probe */)
 	defer c.Cleanup()
 
 	// Send 3 packets.
@@ -601,10 +597,10 @@ func TestRACKOnePacketTailLoss(t *testing.T) {
 	if _, err := c.EP.Write(bytes.NewReader(data[bytesRead:]), tcpip.WriteOptions{}); err != nil {
 		t.Fatalf("writing data after the probe: %v", err)
 	}
-	c.ReceiveAndCheckPacketWithOptions(data, bytesRead, 1, e2e.TSOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, 1, e2e.TSOptionSize)
 	c.SendAck(seq, bytesRead+1)
 
-	metricPollFn := func() error {
+	checkMetrics := func() error {
 		tcpStats := c.Stack().Stats().TCP
 		stats := []struct {
 			stat *tcpip.StatCounter
@@ -627,7 +623,8 @@ func TestRACKOnePacketTailLoss(t *testing.T) {
 		}
 		return nil
 	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 }
@@ -670,15 +667,14 @@ func TestRACKMinPTO(t *testing.T) {
 				t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(data))
 			}
 			for i := 0; i < numPackets; i++ {
-				c.ReceiveAndCheckPacketWithOptions(data, i*maxPayload, maxPayload, e2e.TSOptionSize)
+				c.ReceiveNowAndCheckPacketWithOptions(data, i*maxPayload, maxPayload, e2e.TSOptionSize)
 			}
 
 			// Acknowledge the first packet to initialize SRTT. The manual clock
 			// has not advanced, so the zero RTT sample is clamped to MinSRTT (1ms).
 			// Two segments remain outstanding, giving a PTO of 2*1ms + 2ms = 4ms.
 			c.SendAck(seq, maxPayload)
-			c.Stack().Pause()
-			c.Stack().Resume()
+			c.DrainProcessors()
 			var info tcpip.TCPInfoOption
 			if err := c.EP.GetSockOpt(&info); err != nil {
 				t.Fatalf("GetSockOpt failed: %v", err)
@@ -690,8 +686,7 @@ func TestRACKMinPTO(t *testing.T) {
 			// Advance past 2*SRTT (2ms) but not past the inflated PTO (4ms). No probe
 			// may fire while the tail ACK is merely delayed.
 			clock.Advance(3 * time.Millisecond)
-			c.Stack().Pause()
-			c.Stack().Resume()
+			c.DrainProcessors()
 			if p := c.GetPacketNonBlocking(); p != nil {
 				p.Release()
 				t.Fatalf("sender emitted a tail loss probe for an ACK delayed within the minimum PTO")
@@ -701,7 +696,7 @@ func TestRACKMinPTO(t *testing.T) {
 				// The tail really is missing. At exactly 4ms the last segment must be
 				// retransmitted, rather than suppressing probes altogether.
 				clock.Advance(time.Millisecond)
-				c.ReceiveAndCheckPacketWithOptions(data, (numPackets-1)*maxPayload, maxPayload, e2e.TSOptionSize)
+				c.ReceiveNowAndCheckPacketWithOptions(data, (numPackets-1)*maxPayload, maxPayload, e2e.TSOptionSize)
 				if got := c.Stack().Stats().TCP.Retransmits.Value(); got != 1 {
 					t.Errorf("retransmits at PTO = %d, want 1", got)
 				}
@@ -712,14 +707,12 @@ func TestRACKMinPTO(t *testing.T) {
 			// The delayed ACK arrives within the inflated PTO and cumulatively
 			// acknowledges everything, disarming the probe timer.
 			c.SendAck(seq, numPackets*maxPayload)
-			c.Stack().Pause()
-			c.Stack().Resume()
+			c.DrainProcessors()
 
 			// Advancing past the original probe time must not produce a probe or any
 			// other packet.
 			clock.Advance(5 * time.Millisecond)
-			c.Stack().Pause()
-			c.Stack().Resume()
+			c.DrainProcessors()
 			if p := c.GetPacketNonBlocking(); p != nil {
 				p.Release()
 				t.Fatalf("sender emitted a packet after the delayed ACK arrived within the minimum PTO")
@@ -755,11 +748,11 @@ func TestRACKMinPTO(t *testing.T) {
 // TestRACKDetectDSACK tests that RACK detects DSACK with duplicate segments.
 // See: https://tools.ietf.org/html/rfc2883#section-4.1.1.
 func TestRACKDetectDSACK(t *testing.T) {
-	probeDone := make(chan int)
+	probeDone := make(chan int, 1)
 	const ackNumToVerify = 2
-	probe := dsackSeenCheckerProbe(t, ackNumToVerify, probeDone)
+	probe := dsackSeenCheckerProbe(ackNumToVerify, probeDone)
 
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	numPackets := 8
@@ -783,17 +776,9 @@ func TestRACKDetectDSACK(t *testing.T) {
 	bytesRead += 3 * maxPayload
 	c.SendAckWithSACK(seq, bytesRead, []header.SACKBlock{{start, end}})
 
-	// Wait for the probe function to finish processing the
-	// ACK before the test completes.
-	err := <-probeDone
-	switch err {
-	case failedToDetectDSACK:
-		t.Fatalf("RACK DSACK detection failed")
-	case invalidDSACKDetected:
-		t.Fatalf("RACK DSACK detected when there is no duplicate SACK")
-	}
+	checkDSACKResult(t, c, probeDone)
 
-	metricPollFn := func() error {
+	checkMetrics := func() error {
 		tcpStats := c.Stack().Stats().TCP
 		stats := []struct {
 			stat *tcpip.StatCounter
@@ -811,7 +796,8 @@ func TestRACKDetectDSACK(t *testing.T) {
 		return nil
 	}
 
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 }
@@ -820,11 +806,11 @@ func TestRACKDetectDSACK(t *testing.T) {
 // order segments.
 // See: https://tools.ietf.org/html/rfc2883#section-4.1.2.
 func TestRACKDetectDSACKWithOutOfOrder(t *testing.T) {
-	probeDone := make(chan int)
+	probeDone := make(chan int, 1)
 	const ackNumToVerify = 2
-	probe := dsackSeenCheckerProbe(t, ackNumToVerify, probeDone)
+	probe := dsackSeenCheckerProbe(ackNumToVerify, probeDone)
 
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	numPackets := 10
@@ -852,26 +838,18 @@ func TestRACKDetectDSACKWithOutOfOrder(t *testing.T) {
 	end1 := start1.Add(maxPayload)
 	c.SendAckWithSACK(seq, bytesRead, []header.SACKBlock{{start, end}, {start1, end1}})
 
-	// Wait for the probe function to finish processing the
-	// ACK before the test completes.
-	err := <-probeDone
-	switch err {
-	case failedToDetectDSACK:
-		t.Fatalf("RACK DSACK detection failed")
-	case invalidDSACKDetected:
-		t.Fatalf("RACK DSACK detected when there is no duplicate SACK")
-	}
+	checkDSACKResult(t, c, probeDone)
 }
 
 // TestRACKDetectDSACKWithOutOfOrderDup tests that DSACK is detected on a
 // duplicate of out of order packet.
 // See: https://tools.ietf.org/html/rfc2883#section-4.1.3
 func TestRACKDetectDSACKWithOutOfOrderDup(t *testing.T) {
-	probeDone := make(chan int)
+	probeDone := make(chan int, 1)
 	const ackNumToVerify = 4
-	probe := dsackSeenCheckerProbe(t, ackNumToVerify, probeDone)
+	probe := dsackSeenCheckerProbe(ackNumToVerify, probeDone)
 
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	numPackets := 10
@@ -897,25 +875,17 @@ func TestRACKDetectDSACKWithOutOfOrderDup(t *testing.T) {
 	dsackEnd := dsackStart.Add(maxPayload)
 	c.SendAckWithSACK(seq, bytesRead, []header.SACKBlock{{dsackStart, dsackEnd}, {start, end}})
 
-	// Wait for the probe function to finish processing the ACK before the
-	// test completes.
-	err := <-probeDone
-	switch err {
-	case failedToDetectDSACK:
-		t.Fatalf("RACK DSACK detection failed")
-	case invalidDSACKDetected:
-		t.Fatalf("RACK DSACK detected when there is no duplicate SACK")
-	}
+	checkDSACKResult(t, c, probeDone)
 }
 
 // TestRACKDetectDSACKSingleDup tests DSACK for a single duplicate subsegment.
 // See: https://tools.ietf.org/html/rfc2883#section-4.2.1.
 func TestRACKDetectDSACKSingleDup(t *testing.T) {
-	probeDone := make(chan int)
+	probeDone := make(chan int, 1)
 	const ackNumToVerify = 4
-	probe := dsackSeenCheckerProbe(t, ackNumToVerify, probeDone)
+	probe := dsackSeenCheckerProbe(ackNumToVerify, probeDone)
 
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	numPackets := 4
@@ -945,17 +915,9 @@ func TestRACKDetectDSACKSingleDup(t *testing.T) {
 	dsackEnd := dsackStart.Add(seqnum.Size(maxPayload / 2))
 	c.SendAckWithSACK(seq, numPackets*maxPayload, []header.SACKBlock{{dsackStart, dsackEnd}})
 
-	// Wait for the probe function to finish processing the ACK before the
-	// test completes.
-	err := <-probeDone
-	switch err {
-	case failedToDetectDSACK:
-		t.Fatalf("RACK DSACK detection failed")
-	case invalidDSACKDetected:
-		t.Fatalf("RACK DSACK detected when there is no duplicate SACK")
-	}
+	checkDSACKResult(t, c, probeDone)
 
-	metricPollFn := func() error {
+	checkMetrics := func() error {
 		tcpStats := c.Stack().Stats().TCP
 		stats := []struct {
 			stat *tcpip.StatCounter
@@ -973,7 +935,8 @@ func TestRACKDetectDSACKSingleDup(t *testing.T) {
 		return nil
 	}
 
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 }
@@ -982,11 +945,11 @@ func TestRACKDetectDSACKSingleDup(t *testing.T) {
 // duplicate subsegments covered by the cumulative acknowledgement.
 // See: https://tools.ietf.org/html/rfc2883#section-4.2.2.
 func TestRACKDetectDSACKDupWithCumulativeACK(t *testing.T) {
-	probeDone := make(chan int)
+	probeDone := make(chan int, 1)
 	const ackNumToVerify = 5
-	probe := dsackSeenCheckerProbe(t, ackNumToVerify, probeDone)
+	probe := dsackSeenCheckerProbe(ackNumToVerify, probeDone)
 
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	numPackets := 6
@@ -1021,26 +984,18 @@ func TestRACKDetectDSACKDupWithCumulativeACK(t *testing.T) {
 	dsackEnd := dsackStart.Add(seqnum.Size(maxPayload / 2))
 	c.SendAckWithSACK(seq, 4*maxPayload, []header.SACKBlock{{dsackStart, dsackEnd}, {start, end}})
 
-	// Wait for the probe function to finish processing the ACK before the
-	// test completes.
-	err := <-probeDone
-	switch err {
-	case failedToDetectDSACK:
-		t.Fatalf("RACK DSACK detection failed")
-	case invalidDSACKDetected:
-		t.Fatalf("RACK DSACK detected when there is no duplicate SACK")
-	}
+	checkDSACKResult(t, c, probeDone)
 }
 
 // TestRACKDetectDSACKDup tests two non-contiguous duplicate subsegments not
 // covered by the cumulative acknowledgement.
 // See: https://tools.ietf.org/html/rfc2883#section-4.2.3.
 func TestRACKDetectDSACKDup(t *testing.T) {
-	probeDone := make(chan int)
+	probeDone := make(chan int, 1)
 	const ackNumToVerify = 5
-	probe := dsackSeenCheckerProbe(t, ackNumToVerify, probeDone)
+	probe := dsackSeenCheckerProbe(ackNumToVerify, probeDone)
 
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	numPackets := 7
@@ -1063,7 +1018,7 @@ func TestRACKDetectDSACKDup(t *testing.T) {
 	c.SendAckWithSACK(seq, bytesRead, []header.SACKBlock{{start1, end1}, {start, end}})
 
 	// Expect retransmission of #2 packet.
-	c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
 
 	// Consider #2 packet has been dropped and SACK #4 packet.
 	start2 := c.IRS.Add(1 + seqnum.Size(3*maxPayload))
@@ -1077,38 +1032,29 @@ func TestRACKDetectDSACKDup(t *testing.T) {
 	end1 = end1.Add(seqnum.Size(2 * maxPayload))
 	c.SendAckWithSACK(seq, bytesRead, []header.SACKBlock{{dsackStart, dsackEnd}, {start1, end1}})
 
-	// Wait for the probe function to finish processing the ACK before the
-	// test completes.
-	err := <-probeDone
-	switch err {
-	case failedToDetectDSACK:
-		t.Fatalf("RACK DSACK detection failed")
-	case invalidDSACKDetected:
-		t.Fatalf("RACK DSACK detected when there is no duplicate SACK")
-	}
+	checkDSACKResult(t, c, probeDone)
 }
 
 // TestRACKWithInvalidDSACKBlock tests that DSACK is not detected when DSACK
 // is not the first SACK block.
 func TestRACKWithInvalidDSACKBlock(t *testing.T) {
-	probeDone := make(chan struct{})
+	probeDone := make(chan struct{}, 1)
 	const ackNumToVerify = 2
 	var n int
 	probe := func(state *tcp.TCPEndpointState) {
 		// Validate that RACK does not detect DSACK when DSACK block is
 		// not the first SACK block.
 		n++
-		t.Helper()
 		if state.Sender.RACKState.DSACKSeen {
-			t.Fatalf("RACK DSACK detected when there is no duplicate SACK")
+			t.Errorf("RACK DSACK detected when there is no duplicate SACK")
 		}
 
 		if n == ackNumToVerify {
-			close(probeDone)
+			e2e.TrySend(probeDone, struct{}{})
 		}
 	}
 
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	numPackets := 10
@@ -1135,12 +1081,11 @@ func TestRACKWithInvalidDSACKBlock(t *testing.T) {
 	start1 := c.IRS.Add(1 + seqnum.Size(bytesRead) + maxPayload)
 	end1 := start1.Add(maxPayload)
 	c.SendAckWithSACK(seq, bytesRead, []header.SACKBlock{{start1, end1}, {start, end}})
-
-	// Wait for the probe function to finish processing the
-	// ACK before the test completes.
-	<-probeDone
+	e2e.ProbeResult(t, c, probeDone)
 }
 
+// reorderWindowCheckerProbe sends a result on probeDone for each ACK from the
+// numACK-th on.
 func reorderWindowCheckerProbe(numACK int, probeDone chan error) tcp.TCPProbeFunc {
 	var n int
 	return func(state *tcp.TCPEndpointState) {
@@ -1151,29 +1096,29 @@ func reorderWindowCheckerProbe(numACK int, probeDone chan error) tcp.TCPProbeFun
 		}
 
 		if state.Sender.RACKState.ReoWnd == 0 || state.Sender.RACKState.ReoWnd > state.Sender.RTTState.SRTT {
-			probeDone <- fmt.Errorf("got RACKState.ReoWnd: %d, expected it to be greater than 0 and less than %d", state.Sender.RACKState.ReoWnd, state.Sender.RTTState.SRTT)
+			e2e.TrySend(probeDone, fmt.Errorf("got RACKState.ReoWnd: %d, expected it to be greater than 0 and less than %d", state.Sender.RACKState.ReoWnd, state.Sender.RTTState.SRTT))
 			return
 		}
 
 		if state.Sender.RACKState.ReoWndIncr != 1 {
-			probeDone <- fmt.Errorf("got RACKState.ReoWndIncr: %v, want: 1", state.Sender.RACKState.ReoWndIncr)
+			e2e.TrySend(probeDone, fmt.Errorf("got RACKState.ReoWndIncr: %v, want: 1", state.Sender.RACKState.ReoWndIncr))
 			return
 		}
 
 		if state.Sender.RACKState.ReoWndPersist > 0 {
-			probeDone <- fmt.Errorf("got RACKState.ReoWndPersist: %v, want: greater than 0", state.Sender.RACKState.ReoWndPersist)
+			e2e.TrySend(probeDone, fmt.Errorf("got RACKState.ReoWndPersist: %v, want: greater than 0", state.Sender.RACKState.ReoWndPersist))
 			return
 		}
-		probeDone <- nil
+		e2e.TrySend(probeDone, nil)
 	}
 }
 
 func TestRACKCheckReorderWindow(t *testing.T) {
-	probeDone := make(chan error)
+	probeDone := make(chan error, 1)
 	const ackNumToVerify = 3
 	probe := reorderWindowCheckerProbe(ackNumToVerify, probeDone)
 
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	const numPackets = 7
@@ -1194,15 +1139,13 @@ func TestRACKCheckReorderWindow(t *testing.T) {
 	bytesRead += 6 * maxPayload
 	c.SendAck(seq, bytesRead)
 
-	// Wait for the probe function to finish processing the ACK before the
-	// test completes.
-	if err := <-probeDone; err != nil {
+	if err := e2e.ProbeResult(t, c, probeDone); err != nil {
 		t.Fatalf("unexpected values for RACK variables: %v", err)
 	}
 }
 
 func TestRACKWithDuplicateACK(t *testing.T) {
-	c := context.New(t, uint32(mtu))
+	c := e2e.NewManualContext(t, mtu, nil /* probe */)
 	defer c.Cleanup()
 
 	const numPackets = 4
@@ -1220,9 +1163,9 @@ func TestRACKWithDuplicateACK(t *testing.T) {
 	}
 
 	// Receive the retransmitted packet.
-	c.ReceiveAndCheckPacketWithOptions(data, 0, maxPayload, e2e.TSOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, 0, maxPayload, e2e.TSOptionSize)
 
-	metricPollFn := func() error {
+	checkMetrics := func() error {
 		tcpStats := c.Stack().Stats().TCP
 		stats := []struct {
 			stat *tcpip.StatCounter
@@ -1241,7 +1184,8 @@ func TestRACKWithDuplicateACK(t *testing.T) {
 		return nil
 	}
 
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 }
@@ -1249,25 +1193,25 @@ func TestRACKWithDuplicateACK(t *testing.T) {
 // TestRACKUpdateSackedOut tests the sacked out field is updated when a SACK
 // is received.
 func TestRACKUpdateSackedOut(t *testing.T) {
-	probeDone := make(chan struct{})
+	probeDone := make(chan struct{}, 1)
 	ackNum := 0
 	probe := func(state *tcp.TCPEndpointState) {
 		// Validate that the endpoint Sender.SackedOut is what we expect.
 		if state.Sender.SackedOut != 2 && ackNum == 0 {
-			t.Fatalf("SackedOut got updated to wrong value got: %v want: 2", state.Sender.SackedOut)
+			t.Errorf("SackedOut got updated to wrong value got: %v want: 2", state.Sender.SackedOut)
 		}
 
 		if !state.Sender.FastRecovery.Active && state.Sender.SackedOut != 0 && ackNum == 1 {
-			t.Fatalf("SackedOut got updated to wrong value got: %v want: 0", state.Sender.SackedOut)
+			t.Errorf("SackedOut got updated to wrong value got: %v want: 0", state.Sender.SackedOut)
 		}
 
 		if ackNum > 0 {
-			close(probeDone)
+			e2e.TrySend(probeDone, struct{}{})
 		}
 		ackNum++
 	}
 
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	e2e.SendAndReceiveWithSACK(t, c, maxPayload, 8 /* numPackets */, true /* enableRACK */)
@@ -1281,15 +1225,12 @@ func TestRACKUpdateSackedOut(t *testing.T) {
 
 	bytesRead += 3 * maxPayload
 	c.SendAck(seq, bytesRead)
-
-	// Wait for the probe function to finish processing the ACK before the
-	// test completes.
-	<-probeDone
+	e2e.ProbeResult(t, c, probeDone)
 }
 
 // TestRACKWithWindowFull tests that RACK honors the receive window size.
 func TestRACKWithWindowFull(t *testing.T) {
-	c := context.New(t, uint32(mtu))
+	c := e2e.NewManualContext(t, mtu, nil /* probe */)
 	defer c.Cleanup()
 
 	e2e.SetStackSACKPermitted(t, c, true)
@@ -1311,7 +1252,7 @@ func TestRACKWithWindowFull(t *testing.T) {
 
 	bytesRead := 0
 	for i := 0; i < numPkts; i++ {
-		c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
+		c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, maxPayload, e2e.TSOptionSize)
 		bytesRead += maxPayload
 	}
 
@@ -1325,21 +1266,22 @@ func TestRACKWithWindowFull(t *testing.T) {
 	dsackEnd := dsackStart.Add(seqnum.Size(maxPayload))
 	c.SendAckWithSACK(seq, 2*maxPayload, []header.SACKBlock{{dsackStart, dsackEnd}, {start, end}})
 
+	c.DrainProcessors()
 	var info tcpip.TCPInfoOption
 	if err := c.EP.GetSockOpt(&info); err != nil {
 		t.Fatalf("GetSockOpt failed: %v", err)
 	}
 	// Wait for RTT to trigger recovery.
-	time.Sleep(info.RTT)
+	c.Wait(info.RTT)
 
 	// Expect retransmission of #2 packet.
-	c.ReceiveAndCheckPacketWithOptions(data, 2*maxPayload, maxPayload, e2e.TSOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, 2*maxPayload, maxPayload, e2e.TSOptionSize)
 
 	// Send ACK for #2 packet.
 	c.SendAck(seq, 3*maxPayload)
 
 	// Expect retransmission of #3 packet.
-	c.ReceiveAndCheckPacketWithOptions(data, 3*maxPayload, maxPayload, e2e.TSOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, 3*maxPayload, maxPayload, e2e.TSOptionSize)
 
 	// Send ACK with zero window size.
 	c.SendPacket(nil, &context.Headers{
@@ -1352,14 +1294,13 @@ func TestRACKWithWindowFull(t *testing.T) {
 	})
 
 	// No packet should be received as the receive window size is zero.
-	c.CheckNoPacket("unexpected packet received after userTimeout has expired")
+	c.CheckNoPacket("unexpected packet received with a zero receive window")
 }
 
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
 	// Allow TCP async work to complete to avoid false reports of leaks.
-	// TODO(gvisor.dev/issue/5940): Use fake clock in tests.
 	time.Sleep(1 * time.Second)
 	refs.DoLeakCheck()
 	os.Exit(code)
