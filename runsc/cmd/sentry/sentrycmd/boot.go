@@ -771,7 +771,9 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 
 	l.PreSeccompCallback = func() {
 		if err := hostmm.SealReadOnlyBinaryMappings(); errors.Is(err, unix.ENOSYS) {
+			// LINT.IfChange
 			log.Warningf("SECURITY: Cannot seal the code and the read-only data of the Sentry: mseal(2) returned ENOSYS.")
+			// LINT.ThenChange(../../../../test/runner/main.go)
 		} else if err != nil {
 			util.Fatalf("sealing the Sentry binary: %v", err)
 		}

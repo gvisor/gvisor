@@ -101,7 +101,9 @@ func (d *defs) initDefaults() error {
 
 		defaultLimit := ls.Get(lt)
 		if hostLimit.Cur != limits.Infinity && hostLimit.Cur < defaultLimit.Cur {
+			// LINT.IfChange
 			log.Warningf("Host limit is lower than recommended, resource: %q, host: %d, recommended: %d", findName(lt), hostLimit.Cur, defaultLimit.Cur)
+			// LINT.ThenChange(../../test/runner/main.go)
 		}
 		if hostLimit.Cur != defaultLimit.Cur || hostLimit.Max != defaultLimit.Max {
 			log.Infof("Setting limit from host, resource: %q {soft: %d, hard: %d}", findName(lt), hostLimit.Cur, hostLimit.Max)
