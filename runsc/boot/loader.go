@@ -781,24 +781,61 @@ func New(args Args) (*Loader, error) {
 	newfd := startingStdioFD
 
 	remapStart := gtime.Now()
-	for _, stdioFD := range args.StdioFDs {
-		// Check that newfd is unused to avoid clobbering over it.
-		if _, err := unix.FcntlInt(uintptr(newfd), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
-			if err != nil {
-				return nil, fmt.Errorf("error checking for FD (%d) conflict: %w", newfd, err)
+	// Count the voluntary context switches of this thread during the remap.
+	// When dup3 grows the FD table of a multi-threaded process, the kernel
+	// waits for an RCU grace period, which is a voluntary context switch.
+	// See `//runsc/prewarmer/prewarmer.c`.
+	// - Between the getrusage calls into before and after, only raw system
+	//   calls run, so the Go scheduler cannot put this thread to sleep.
+	// - The first getrusage calls fault in the memory of before and after,
+	//   so the measured getrusage calls do not sleep on a page fault.
+	// - This runs before installSeccompFilters: the filters do not allow
+	//   getrusage.
+	runtime.LockOSThread()
+	var before, after unix.Rusage
+	var rusageErr error
+	for _, ru := range [...]*unix.Rusage{&before, &after, &before} {
+		if rusageErr == nil {
+			rusageErr = unix.Getrusage(unix.RUSAGE_THREAD, ru)
+		}
+	}
+	remapErr := func() error {
+		for i, stdioFD := range args.StdioFDs {
+			target := startingStdioFD + i
+			// Check that target is unused to avoid clobbering over it.
+			//
+			// Do not use unix.FcntlInt or unix.Dup3 here: they enter the
+			// Go scheduler around the system call, which can put this
+			// thread to sleep and add to the count.
+			if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(target), unix.F_GETFD, 0); errno != unix.EBADF {
+				if errno != 0 {
+					return fmt.Errorf("error checking for FD (%d) conflict: %w", target, errno)
+				}
+				return fmt.Errorf("unable to remap stdios, FD %d is already in use", target)
 			}
-			return nil, fmt.Errorf("unable to remap stdios, FD %d is already in use", newfd)
+			if _, _, errno := unix.RawSyscall(unix.SYS_DUP3, uintptr(stdioFD), uintptr(target), unix.O_CLOEXEC); errno != 0 {
+				return fmt.Errorf("dup3 of stdios failed: %w", errno)
+			}
 		}
-
-		err := unix.Dup3(stdioFD, newfd, unix.O_CLOEXEC)
-		if err != nil {
-			return nil, fmt.Errorf("dup3 of stdios failed: %w", err)
-		}
+		return nil
+	}()
+	if err := unix.Getrusage(unix.RUSAGE_THREAD, &after); rusageErr == nil {
+		rusageErr = err
+	}
+	runtime.UnlockOSThread()
+	if remapErr != nil {
+		return nil, remapErr
+	}
+	for _, stdioFD := range args.StdioFDs {
 		l.root.stdioFDs = append(l.root.stdioFDs, fd.New(newfd))
 		_ = unix.Close(stdioFD)
 		newfd++
 	}
-	log.Infof("Remapped stdio FDs to [%d, %d] in %v", startingStdioFD, newfd-1, gtime.Since(remapStart)) // Load-bearing log message! See `//runsc/prewarmer/prewarmer_speedup_test.go` which parses this log line.
+	nvcsw := "unknown"
+	if rusageErr == nil {
+		nvcsw = strconv.FormatInt(after.Nvcsw-before.Nvcsw, 10)
+	}
+	log.Infof("Remapped stdio FDs to [%d, %d] in %v with %s voluntary context switches", startingStdioFD, newfd-1, gtime.Since(remapStart), nvcsw) // Load-bearing log message! See `//runsc/prewarmer/prewarmer_speedup_test.go`, which parses this log line.
 	for _, goferFD := range args.GoferFDs {
 		l.root.goferFDs = append(l.root.goferFDs, fd.New(goferFD))
 	}
