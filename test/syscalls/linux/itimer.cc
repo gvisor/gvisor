@@ -23,7 +23,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include <functional>
 #include <iostream>
 #include <vector>
@@ -31,6 +30,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/base/attributes.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -55,11 +55,9 @@ constexpr char kSIGPROFFairnessIdle[] = "--itimer_sigprof_fairness_idle";
 constexpr absl::Duration kPeriod = absl::Milliseconds(25);
 // Total amount of time to spend per thread.
 constexpr absl::Duration kTestDuration = absl::Seconds(20);
-// Amount of spin iterations to perform as the minimum work item per thread.
-// Chosen to be sub-10ms (gVisor's CPU clock ticker period).
+// Amount of spin iterations that a worker performs in each turn. On current
+// hosts, this takes longer than gVisor's CPU clock tick (10ms).
 constexpr int kIterations = 100000000;
-// Allow deviation in the number of samples.
-constexpr double kNumSamplesDeviationRatio = 0.2;
 
 TEST(ItimerTest, ItimervalUpdatedBeforeExpiration) {
   constexpr int kSleepSecs = 10;
@@ -94,28 +92,31 @@ TEST(ItimerTest, ItimervalUpdatedBeforeExpiration) {
 }
 
 ABSL_CONST_INIT static thread_local std::atomic_int signal_test_num_samples(0);
+// True while this thread is a worker that waits for its turn.
+ABSL_CONST_INIT static thread_local std::atomic_bool signal_test_waiting(false);
+// Number of signals that waiting workers received.
+ABSL_CONST_INIT static std::atomic_int signal_test_num_waiting_samples(0);
 
-void SignalTestSignalHandler(int /*signum*/) { signal_test_num_samples++; }
+void SignalTestSignalHandler(int /*signum*/) {
+  signal_test_num_samples++;
+  if (signal_test_waiting.load()) {
+    signal_test_num_waiting_samples++;
+  }
+}
 
 struct SignalTestResult {
   int expected_total;
   int main_thread_samples;
   std::vector<int> worker_samples;
+  // Samples that the workers received while they waited for their turn.
+  int waiting_samples;
 };
 
 std::ostream& operator<<(std::ostream& os, const SignalTestResult& r) {
   os << "{expected_total: " << r.expected_total
      << ", main_thread_samples: " << r.main_thread_samples
-     << ", worker_samples: [";
-  bool first = true;
-  for (int sample : r.worker_samples) {
-    if (!first) {
-      os << ", ";
-    }
-    os << sample;
-    first = false;
-  }
-  os << "]}";
+     << ", worker_samples: [" << absl::StrJoin(r.worker_samples, ", ")
+     << "], waiting_samples: " << r.waiting_samples << "}";
   return os;
 }
 
@@ -125,6 +126,7 @@ SignalTestResult ItimerSignalTest(int id, clock_t main_clock,
                                   clock_t worker_clock, int signal,
                                   absl::Duration sleep) {
   signal_test_num_samples = 0;
+  signal_test_num_waiting_samples = 0;
 
   struct sigaction sa = {};
   sa.sa_handler = &SignalTestSignalHandler;
@@ -135,15 +137,19 @@ SignalTestResult ItimerSignalTest(int id, clock_t main_clock,
   int socketfds[2];
   TEST_PCHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, socketfds) == 0);
 
-  // Do the spinning in the workers.
+  // Do the spinning in the workers. The workers take turns: a worker waits in
+  // read() until the other worker gives it the turn with write().
   std::function<void*(int)> work = [&](int socket_fd) {
     FileDescriptor fd(socket_fd);
 
     absl::Time finish = Now(worker_clock) + kTestDuration;
-    while (Now(worker_clock) < finish) {
+    bool done = false;
+    while (!done) {
       // Blocked on read.
       char c;
+      signal_test_waiting = true;
       RetryEINTR(read)(fd.get(), &c, 1);
+      signal_test_waiting = false;
       for (int i = 0; i < kIterations; i++) {
         // Ensure compiler won't optimize this loop away.
         asm("");
@@ -153,6 +159,8 @@ SignalTestResult ItimerSignalTest(int id, clock_t main_clock,
         // Sleep so that the entire process is idle for a while.
         absl::SleepFor(sleep);
       }
+
+      done = Now(worker_clock) >= finish;
 
       // Unblock the other thread.
       RetryEINTR(write)(fd.get(), &c, 1);
@@ -184,6 +192,7 @@ SignalTestResult ItimerSignalTest(int id, clock_t main_clock,
   // Wait for the workers to be done and collect their sample counts.
   result.worker_samples.push_back(reinterpret_cast<int64_t>(th1.Join()));
   result.worker_samples.push_back(reinterpret_cast<int64_t>(th2.Join()));
+  result.waiting_samples = signal_test_num_waiting_samples.load();
   cleanup_itimer.Release()();
   result.expected_total = (Now(main_clock) - start) / kPeriod;
   result.main_thread_samples = signal_test_num_samples.load();
@@ -198,22 +207,20 @@ int TestSIGALRMToMainThread() {
 
   std::cerr << "result: " << result << std::endl;
 
-  // ITIMER_REAL-generated SIGALRMs prefer to deliver to the thread group leader
-  // (but don't guarantee it), so we expect to see most samples on the main
-  // thread.
-  //
-  // The number of SIGALRMs delivered to a worker should not exceed 40%
-  // of the number of total signals expected (this is somewhat arbitrary).
-  const int worker_threshold = result.expected_total / 5 * 2;
-
-  //
   // Linux only guarantees timers will never expire before the requested time.
   // Thus, we only check the upper bound and also it at least have one sample.
   TEST_CHECK(result.main_thread_samples <= result.expected_total);
   TEST_CHECK(result.main_thread_samples > 0);
-  for (int num : result.worker_samples) {
-    TEST_CHECK_MSG(num <= worker_threshold, "worker received too many samples");
-  }
+
+  // ITIMER_REAL-generated SIGALRMs prefer to deliver to the thread group leader
+  // (but don't guarantee it), so we expect to see most samples on the main
+  // thread. A worker gets a sample only when the main thread cannot take the
+  // signal. Compare with the delivered samples, not with expected_total: while
+  // the host delays the process, expirations are discarded.
+  TEST_CHECK_MSG(
+      result.worker_samples[0] + result.worker_samples[1] <
+          result.main_thread_samples,
+      "workers received at least as many samples as the main thread");
 
   return 0;
 }
@@ -235,11 +242,11 @@ TEST(ItimerTest, DeliversSIGALRMToMainThread) {
   // Not required anymore.
   kill.Release();
 
-  EXPECT_EQ(WIFEXITED(status) && WEXITSTATUS(status), 0)
-      << WIFEXITED(status) << " " << WEXITSTATUS(status);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "Exited with code: " << status;
 }
 
-// Signals are delivered to threads fairly.
+// SIGPROF goes to the threads that use the CPU, not to the threads that wait.
 //
 // sleep indicates how long to sleep worker threads each iteration to make the
 // entire process idle.
@@ -250,22 +257,36 @@ int TestSIGPROFFairness(absl::Duration sleep) {
 
   std::cerr << "result: " << result << std::endl;
 
-  // The number of samples on the main thread should be very low as it did
-  // nothing.
-  TEST_CHECK(result.main_thread_samples < 80);
-
-  // Both workers should get roughly equal number of samples.
   TEST_CHECK(result.worker_samples.size() == 2);
-
   TEST_CHECK(result.expected_total > 0);
 
-  // In an ideal world each thread would get exactly 50% of the signals,
-  // but since that's unlikely to happen we allow for them to get no less than
-  // kNumSamplesDeviationRatio of the total observed samples.
-  TEST_CHECK_MSG(std::abs(result.worker_samples[0] - result.worker_samples[1]) <
-                     ((result.worker_samples[0] + result.worker_samples[1]) *
-                      kNumSamplesDeviationRatio),
-                 "one worker received disproportionate share of samples");
+  // These checks do not compare the numbers of samples of the two workers, and
+  // do not compare a number of samples with expected_total. gVisor charges CPU
+  // time to a running task at each clock tick, even when the host does not run
+  // the task. While the host delays a worker, the itimer can expire many times;
+  // the first SIGPROF stays pending and the others are discarded. Thus these
+  // numbers depend on host load.
+
+  // Each worker uses CPU for many timer periods.
+  TEST_CHECK_MSG(result.worker_samples[0] > 0, "worker 0 received no samples");
+  TEST_CHECK_MSG(result.worker_samples[1] > 0, "worker 1 received no samples");
+
+  const int worker_samples =
+      result.worker_samples[0] + result.worker_samples[1];
+
+  // The main thread uses no CPU. It gets a sample only when the worker that has
+  // the turn cannot take the signal.
+  TEST_CHECK_MSG(
+      result.main_thread_samples < worker_samples,
+      "main thread received at least as many samples as the workers");
+
+  // A waiting worker uses no CPU. It gets a sample only when the worker that
+  // has the turn cannot take the signal. If SIGPROF went to a worker
+  // independently of its CPU use, the waiting workers would get approximately
+  // half of the samples.
+  TEST_CHECK_MSG(result.waiting_samples * 5 < worker_samples,
+                 "waiting workers received at least a fifth of the samples of "
+                 "the workers");
 
   return 0;
 }
@@ -273,17 +294,8 @@ int TestSIGPROFFairness(absl::Duration sleep) {
 // Random save/restore is disabled as it introduces additional latency and
 // unpredictable distribution patterns.
 TEST(ItimerTest, DeliversSIGPROFToThreadsRoughlyFairlyActive) {
-  // On the ptrace platform, switches between sentry and application
-  // context are sometimes extremely slow, causing the itimer to send SIGPROF to
-  // a thread that either already has one pending or has had SIGPROF delivered,
-  // but hasn't handled it yet (and thus therefore still has SIGPROF masked). In
-  // either case, since itimer signals are group-directed, signal sending falls
-  // back to notifying the thread group leader. ItimerSignalTest() fails if "too
-  // many" signals are delivered to the thread group leader, so these tests are
-  // flaky on these platforms.
-  const auto gvisor_platform = GvisorPlatform();
-  SKIP_IF(gvisor_platform == Platform::kPtrace ||
-          gvisor_platform == Platform::kSlimVM);
+  // These checks are not verified on SlimVM.
+  SKIP_IF(GvisorPlatform() == Platform::kSlimVM);
 
   pid_t child;
   int execve_errno;
@@ -307,9 +319,7 @@ TEST(ItimerTest, DeliversSIGPROFToThreadsRoughlyFairlyActive) {
 // unpredictable distribution patterns.
 TEST(ItimerTest, DeliversSIGPROFToThreadsRoughlyFairlyIdle) {
   // See comment in DeliversSIGPROFToThreadsRoughlyFairlyActive.
-  const auto gvisor_platform = GvisorPlatform();
-  SKIP_IF(gvisor_platform == Platform::kPtrace ||
-          gvisor_platform == Platform::kSlimVM);
+  SKIP_IF(GvisorPlatform() == Platform::kSlimVM);
 
   pid_t child;
   int execve_errno;
