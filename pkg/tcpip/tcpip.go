@@ -1244,8 +1244,19 @@ type SocketDetachFilterOption int
 func (*SocketDetachFilterOption) isSettableSocketOption() {}
 
 // OriginalDestinationOption is used to get the original destination address
-// and port of a redirected packet.
-type OriginalDestinationOption FullAddress
+// and port of a redirected connection.
+type OriginalDestinationOption struct {
+	// NetProto is the network protocol to look the connection up with. The
+	// caller sets it to the protocol of the socket option level it answers. If
+	// it is zero, the endpoint uses its own network protocol.
+	NetProto NetworkProtocolNumber
+
+	// Addr is the original destination address.
+	Addr netip.Addr
+
+	// Port is the original destination port.
+	Port uint16
+}
 
 func (*OriginalDestinationOption) isGettableSocketOption() {}
 

@@ -4378,8 +4378,10 @@ func TestOutputDNATReroutesByDestination(t *testing.T) {
 
 // TestRedirectedConnectionOriginalDst checks that a TCP connection that nat
 // OUTPUT redirects to a listener reports its original destination through
-// OriginalDestinationOption (SO_ORIGINAL_DST), also when an IPv4 connection
-// arrives on a dual-stack IPv6 listener, as for Istio ambient's ztunnel.
+// OriginalDestinationOption (SO_ORIGINAL_DST) asked with IPv4, also when an
+// IPv4 connection arrives on a dual-stack IPv6 listener, as for Istio
+// ambient's ztunnel. Asked with IPv6, the IPv4 connection has no original
+// destination, as SOL_IPV6 has none for it.
 func TestRedirectedConnectionOriginalDst(t *testing.T) {
 	const (
 		loopbackNICID = 1
@@ -4483,12 +4485,20 @@ func TestRedirectedConnectionOriginalDst(t *testing.T) {
 			}
 			defer accepted.Close()
 
-			var got tcpip.OriginalDestinationOption
+			got := tcpip.OriginalDestinationOption{NetProto: ipv4.ProtocolNumber}
 			if err := accepted.GetSockOpt(&got); err != nil {
-				t.Fatalf("accepted.GetSockOpt(OriginalDestinationOption): %s", err)
+				t.Fatalf("accepted.GetSockOpt(OriginalDestinationOption IPv4): %s", err)
 			}
-			if want := (tcpip.OriginalDestinationOption{Addr: serviceAddr, Port: servicePort}); got != want {
-				t.Errorf("got OriginalDestinationOption = %+v, want %+v", got, want)
+			if want := (tcpip.OriginalDestinationOption{NetProto: ipv4.ProtocolNumber, Addr: serviceAddr, Port: servicePort}); got != want {
+				t.Errorf("got OriginalDestinationOption IPv4 = %+v, want %+v", got, want)
+			}
+
+			if test.netProto == ipv6.ProtocolNumber {
+				got6 := tcpip.OriginalDestinationOption{NetProto: ipv6.ProtocolNumber}
+				err := accepted.GetSockOpt(&got6)
+				if _, ok := err.(*tcpip.ErrNoSuchFile); !ok {
+					t.Errorf("got accepted.GetSockOpt(OriginalDestinationOption IPv6) = %v, %+v, want %s", err, got6, &tcpip.ErrNoSuchFile{})
+				}
 			}
 		})
 	}

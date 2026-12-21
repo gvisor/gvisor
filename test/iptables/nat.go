@@ -52,6 +52,7 @@ func init() {
 	RegisterTestCase(&NATLoopbackSkipsPrerouting{})
 	RegisterTestCase(&NATPreOriginalDst{})
 	RegisterTestCase(&NATOutOriginalDst{})
+	RegisterTestCase(&NATOutOriginalDstDualStack{})
 	RegisterTestCase(&NATPreRECVORIGDSTADDR{})
 	RegisterTestCase(&NATOutRECVORIGDSTADDR{})
 	RegisterTestCase(&NATPostSNATUDP{})
@@ -602,7 +603,87 @@ func (*NATOutOriginalDst) LocalAction(ctx context.Context, ip net.IP, ipv6 bool)
 	return nil
 }
 
+// NATOutOriginalDstDualStack tests that an IPv4 connection that OUTPUT
+// redirects to a dual-stack listener reports its original destination at the
+// SOL_IP level, and none at the SOL_IPV6 level.
+type NATOutOriginalDstDualStack struct{ baseCase }
+
+var _ TestCase = (*NATOutOriginalDstDualStack)(nil)
+
+// Name implements TestCase.Name.
+func (*NATOutOriginalDstDualStack) Name() string {
+	return "NATOutOriginalDstDualStack"
+}
+
+// ContainerAction implements TestCase.ContainerAction.
+func (*NATOutOriginalDstDualStack) ContainerAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	if ipv6 {
+		// The case is about IPv4 connections.
+		return nil
+	}
+	if err := natTable(false, "-A", "OUTPUT", "-p", "tcp", "-j", "REDIRECT", "--to-port", fmt.Sprintf("%d", acceptPort)); err != nil {
+		return err
+	}
+
+	connCh := make(chan error)
+	go func() {
+		connCh <- netutils.ConnectTCP(ctx, ip, dropPort, false)
+	}()
+
+	connFD, err := acceptRedirectedConn(ctx, true /* ipv6 */)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(connFD)
+
+	got, err := originalDestination4(connFD)
+	if err != nil {
+		return err
+	}
+	if err := addrMatches4(got, []net.IP{ip}, dropPort); err != nil {
+		return err
+	}
+	if got6, err := originalDestination6(connFD); err == nil {
+		return fmt.Errorf("got SOL_IPV6 SO_ORIGINAL_DST = %+v, want ENOENT", got6)
+	} else if !errors.Is(err, originalDstError{unix.ENOENT}) {
+		return fmt.Errorf("got SOL_IPV6 SO_ORIGINAL_DST error %v, want ENOENT", err)
+	}
+	return <-connCh
+}
+
+// LocalAction implements TestCase.LocalAction.
+func (*NATOutOriginalDstDualStack) LocalAction(ctx context.Context, ip net.IP, ipv6 bool) error {
+	// No-op.
+	return nil
+}
+
 func listenForRedirectedConn(ctx context.Context, ipv6 bool, originalDsts []net.IP) error {
+	connFD, err := acceptRedirectedConn(ctx, ipv6)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(connFD)
+
+	// Verify that, despite listening on acceptPort, SO_ORIGINAL_DST
+	// indicates the packet was sent to originalDst:dropPort.
+	if ipv6 {
+		got, err := originalDestination6(connFD)
+		if err != nil {
+			return err
+		}
+		return addrMatches6(got, originalDsts, dropPort)
+	}
+
+	got, err := originalDestination4(connFD)
+	if err != nil {
+		return err
+	}
+	return addrMatches4(got, originalDsts, dropPort)
+}
+
+// acceptRedirectedConn listens on acceptPort, on all addresses, and accepts a
+// connection. With ipv6, the listener is dual-stack.
+func acceptRedirectedConn(ctx context.Context, ipv6 bool) (int, error) {
 	// The net package doesn't give guaranteed access to the connection's
 	// underlying FD, and thus we cannot call getsockopt. We have to use
 	// traditional syscalls.
@@ -614,7 +695,7 @@ func listenForRedirectedConn(ctx context.Context, ipv6 bool, originalDsts []net.
 	}
 	sockfd, err := unix.Socket(family, unix.SOCK_STREAM, 0)
 	if err != nil {
-		return err
+		return -1, err
 	}
 	defer unix.Close(sockfd)
 
@@ -631,11 +712,11 @@ func listenForRedirectedConn(ctx context.Context, ipv6 bool, originalDsts []net.
 		}
 	}
 	if err := unix.Bind(sockfd, bindAddr); err != nil {
-		return err
+		return -1, err
 	}
 
 	if err := unix.Listen(sockfd, 1); err != nil {
-		return err
+		return -1, err
 	}
 
 	// Block on accept() in another goroutine.
@@ -660,28 +741,12 @@ func listenForRedirectedConn(ctx context.Context, ipv6 bool, originalDsts []net.
 	var connFD int
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return -1, ctx.Err()
 	case err := <-errCh:
-		return err
+		return -1, err
 	case connFD = <-connCh:
 	}
-	defer unix.Close(connFD)
-
-	// Verify that, despite listening on acceptPort, SO_ORIGINAL_DST
-	// indicates the packet was sent to originalDst:dropPort.
-	if ipv6 {
-		got, err := originalDestination6(connFD)
-		if err != nil {
-			return err
-		}
-		return addrMatches6(got, originalDsts, dropPort)
-	}
-
-	got, err := originalDestination4(connFD)
-	if err != nil {
-		return err
-	}
-	return addrMatches4(got, originalDsts, dropPort)
+	return connFD, nil
 }
 
 // loopbackTests runs an iptables rule and ensures that packets sent to

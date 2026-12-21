@@ -73,6 +73,7 @@ func skipIfNFTMode(test TestCase, ipv6 bool) (reason string, skip bool) {
 		"NATLoopbackSkipsPrerouting",
 		"NATPreOriginalDst",
 		"NATOutOriginalDst",
+		"NATOutOriginalDstDualStack",
 		"NATPreRECVORIGDSTADDR",
 		"NATOutRECVORIGDSTADDR":
 
@@ -577,6 +578,10 @@ func TestNATPreOriginalDst(t *testing.T) {
 
 func TestNATOutOriginalDst(t *testing.T) {
 	singleTest(t, &NATOutOriginalDst{})
+}
+
+func TestNATOutOriginalDstDualStack(t *testing.T) {
+	singleTest(t, &NATOutOriginalDstDualStack{})
 }
 
 func TestNATPreRECVORIGDSTADDR(t *testing.T) {
