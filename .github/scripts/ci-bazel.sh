@@ -133,12 +133,6 @@ runtime_failures=(
   -//test/syscalls:socket_inet_loopback_test_runsc_systrap_directfs
   -//test/syscalls:socket_inet_loopback_test_runsc_systrap_shared
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18827): Re-enable this
-  # after a blocking read on hostinet returns EOF once the socket is shut down
-  # for reading. TCPUnblockWaitOnLocalRdHUp read EAGAIN on ARM64.
-  # https://gvisor.buildbuddy.io/invocation/c75c9c30-c7d5-4fe7-9165-4db8fb027f54
-  -//test/syscalls:socket_inet_loopback_test_runsc_systrap_hostnet
-
   # TODO(https://github.com/gvisor/gvisor/pull/18522): Re-enable these after
   # the VDSO clocks stay monotonic while the calibration is refined. Soon
   # after the sandbox starts, a VDSO read and a syscall read of the clock

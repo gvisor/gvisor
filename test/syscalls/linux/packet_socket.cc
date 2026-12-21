@@ -27,6 +27,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -493,6 +494,20 @@ TEST_P(PacketSocketTest, SendWithoutTargetDevice) {
                      reinterpret_cast<const struct sockaddr*>(&no_dev_addr),
                      sizeof(no_dev_addr)),
               SyscallFailsWithErrno(ENXIO));
+}
+
+// Packet sockets do not support shutdown, so a read is not shut down.
+TEST_P(PacketSocketTest, ShutdownNotSupported) {
+  EXPECT_THAT(shutdown(socket_.get(), SHUT_RD),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+
+  const struct timeval tv = {.tv_sec = 0, .tv_usec = 1};
+  ASSERT_THAT(
+      setsockopt(socket_.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+  char c;
+  EXPECT_THAT(RetryEINTR(recv)(socket_.get(), &c, sizeof(c), 0),
+              SyscallFailsWithErrno(EAGAIN));
 }
 
 INSTANTIATE_TEST_SUITE_P(AllPacketSocketTests, PacketSocketTest,
