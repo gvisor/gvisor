@@ -16,7 +16,7 @@ package pretty
 
 import (
 	"bytes"
-	"errors"
+	"encoding/binary"
 	"io"
 	"strings"
 	"testing"
@@ -91,28 +91,80 @@ func TestPrintHTMLEscapesUntrustedContent(t *testing.T) {
 	}
 }
 
-type errReader struct {
-	err error
-}
-
-func (e errReader) Read([]byte) (int, error) {
-	return 0, e.err
-}
-
-func TestPrintStreamNonObjectPropagatesReadError(t *testing.T) {
+// TestPrintStreamStopsAtNonObjectData checks that printing stops at data that
+// is not an object, as in a state file where MemoryFile state follows the
+// objects. That state starts with a little-endian length and not with a
+// header, so no header that follows it is reliable.
+func TestPrintStreamStopsAtNonObjectData(t *testing.T) {
 	var stream bytes.Buffer
 	ww := wire.Writer{Writer: &stream}
-	if err := state.WriteHeader(&ww, 64, false); err != nil {
+	if err := state.WriteHeader(&ww, 1, true); err != nil {
 		t.Fatalf("WriteHeader: %v", err)
 	}
-	wantErr := errors.New("corrupt stream")
+	s := wire.String("before non-object data")
+	wire.Save(&ww, wire.Uint(1))
+	wire.Save(&ww, &s)
+	objectsLen := stream.Len()
+	// Read as headers, these bytes give a non-object header, and then bytes
+	// that are not valid headers.
+	var length [8]byte
+	binary.LittleEndian.PutUint64(length[:], 6)
+	stream.Write(length[:])
+	stream.Write(bytes.Repeat([]byte{0xff}, 10))
+
+	for _, tc := range []struct {
+		name  string
+		print func(io.Writer, io.Reader) error
+	}{
+		{name: "text", print: PrintText},
+		{name: "html", print: PrintHTML},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			br := bytes.NewReader(stream.Bytes())
+			if err := tc.print(&out, br); err != nil {
+				t.Fatalf("print: %v", err)
+			}
+			// The non-object header is 1 byte.
+			if got, want := stream.Len()-br.Len(), objectsLen+1; got != want {
+				t.Errorf("print read %d bytes, want %d", got, want)
+			}
+			for _, want := range []string{"before non-object data", "(non-object data follows)"} {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("output missing %q:\n%s", want, out.String())
+				}
+			}
+		})
+	}
+}
+
+// TestPrintStreamNumbersGraphs checks that each object graph gets its own
+// number, so that type and object tags do not collide.
+func TestPrintStreamNumbersGraphs(t *testing.T) {
+	var stream bytes.Buffer
+	ww := wire.Writer{Writer: &stream}
+	for _, v := range []string{"first", "second"} {
+		if err := state.WriteHeader(&ww, 1, true); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		wire.Save(&ww, &wire.Type{Name: "pkg." + v})
+		s := wire.String(v)
+		wire.Save(&ww, wire.Uint(1))
+		wire.Save(&ww, &s)
+	}
 
 	var out bytes.Buffer
-	if err := PrintText(&out, io.MultiReader(bytes.NewReader(stream.Bytes()), errReader{err: wantErr})); !errors.Is(err, wantErr) {
-		t.Errorf("PrintText err = %v, want %v", err, wantErr)
+	if err := PrintText(&out, bytes.NewReader(stream.Bytes())); err != nil {
+		t.Fatalf("PrintText: %v", err)
 	}
-	out.Reset()
-	if err := PrintHTML(&out, io.MultiReader(bytes.NewReader(stream.Bytes()), errReader{err: wantErr})); !errors.Is(err, wantErr) {
-		t.Errorf("PrintHTML err = %v, want %v", err, wantErr)
+	for _, want := range []string{
+		"g0t1 = type pkg.first",
+		`g0r1 = "first"`,
+		"g1t1 = type pkg.second",
+		`g1r1 = "second"`,
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output missing %q:\n%s", want, out.String())
+		}
 	}
 }
