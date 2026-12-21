@@ -168,7 +168,9 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 			return util.Errorf("loading container: %v", err)
 		}
 
+		// LINT.IfChange
 		log.Warningf("Container not found, creating new one, cid: %s, spec from: %s", id, bundleDir)
+		// LINT.ThenChange(../../test/runner/main.go)
 
 		// Read the spec from the bundle directory.
 		if r.spec == nil {
