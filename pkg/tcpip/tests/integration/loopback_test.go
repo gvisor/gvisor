@@ -1419,4 +1419,73 @@ func TestTransparentSourceStaysRemote(t *testing.T) {
 	if got := header.IPv4(pkt.ToView().AsSlice()).DestinationAddress(); got != to.Addr {
 		t.Errorf("got a packet to %s, want %s", got, to.Addr)
 	}
+
+	// The temporary endpoint for clientAddr must not make it a local source
+	// address. A packet from the real client to another local port must still
+	// be delivered while the transparent socket holds its route.
+	inboundAddr := tcpip.FullAddress{Addr: serverAddr.Addr, Port: 9999}
+	var inboundWQ waiter.Queue
+	inboundEntry, inboundCh := waiter.NewChannelEntry(waiter.ReadableEvents)
+	inboundWQ.EventRegister(&inboundEntry)
+	defer inboundWQ.EventUnregister(&inboundEntry)
+	inbound, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &inboundWQ)
+	if err != nil {
+		t.Fatalf("NewEndpoint(%d, %d, _): %s", udp.ProtocolNumber, ipv4.ProtocolNumber, err)
+	}
+	defer inbound.Close()
+	if err := inbound.Bind(inboundAddr); err != nil {
+		t.Fatalf("inbound.Bind(%+v): %s", inboundAddr, err)
+	}
+
+	const data = "inbound"
+	udpSize := header.UDPMinimumSize + len(data)
+	pktBytes := make([]byte, header.IPv4MinimumSize+udpSize)
+	ipHdr := header.IPv4(pktBytes[:header.IPv4MinimumSize])
+	ipHdr.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(pktBytes)),
+		Protocol:    uint8(udp.ProtocolNumber),
+		TTL:         64,
+		SrcAddr:     clientAddr.Addr,
+		DstAddr:     serverAddr.Addr,
+	})
+	ipHdr.SetChecksum(^ipHdr.CalculateChecksum())
+	udpHdr := header.UDP(pktBytes[header.IPv4MinimumSize : header.IPv4MinimumSize+udpSize])
+	udpHdr.Encode(&header.UDPFields{
+		SrcPort: clientAddr.Port,
+		DstPort: inboundAddr.Port,
+		Length:  uint16(udpSize),
+	})
+	copy(pktBytes[header.IPv4MinimumSize+header.UDPMinimumSize:], data)
+	udpHdr.SetChecksum(^udpHdr.CalculateChecksum(header.PseudoHeaderChecksum(
+		header.UDPProtocolNumber,
+		clientAddr.Addr,
+		serverAddr.Addr,
+		uint16(udpSize),
+	)))
+	eth.InjectInbound(ipv4.ProtocolNumber, stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(pktBytes),
+	}))
+
+	var inboundBuf bytes.Buffer
+	for {
+		res, err := inbound.Read(&inboundBuf, tcpip.ReadOptions{NeedRemoteAddr: true})
+		if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+			select {
+			case <-inboundCh:
+				continue
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for inbound datagram from the transparent source")
+			}
+		}
+		if err != nil {
+			t.Fatalf("inbound.Read(_, _): %s", err)
+		}
+		if res.RemoteAddr.Addr != clientAddr.Addr || res.RemoteAddr.Port != clientAddr.Port {
+			t.Errorf("got inbound datagram from %+v, want %+v", res.RemoteAddr, clientAddr)
+		}
+		if got := inboundBuf.String(); got != data {
+			t.Errorf("got inbound datagram %q, want %q", got, data)
+		}
+		return
+	}
 }
