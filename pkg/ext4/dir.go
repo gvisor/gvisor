@@ -305,6 +305,9 @@ func (img *Image) Lookup(dirIno uint32, name string) (DirEntry, error) {
 
 // +checklocksread:img.mu
 func (img *Image) lookupInDirLocked(dir *DiskInode, name string) (DirEntry, error) {
+	if dir.Flags&ext4abi.InodeIndexFl != 0 {
+		return img.htreeLookupLocked(dir, name)
+	}
 	bs := int(img.sb.BlockSize)
 	numBlocks := uint32((dir.Size + uint64(bs) - 1) / uint64(bs))
 	bp := img.getBlockBuf()

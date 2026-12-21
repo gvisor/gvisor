@@ -47,7 +47,8 @@ const implementedCaps = ext4test.CapSuperblockCsum |
 	ext4test.CapTruncateOrphan |
 	ext4test.CapDirLinear |
 	ext4test.CapNamespace |
-	ext4test.CapXattr
+	ext4test.CapXattr |
+	ext4test.CapHTreeRead
 
 type pkgExt4Backend struct{}
 
@@ -63,8 +64,12 @@ func (*pkgExt4Backend) CRC32C(seed uint32, data []byte) uint32 {
 	return ext4.RawCRC32C(seed, data)
 }
 
-func (*pkgExt4Backend) DXHash(uint8, [4]uint32, string) (uint32, uint32) {
-	return 0, 0
+func (*pkgExt4Backend) DXHash(version uint8, seed [4]uint32, name string) (uint32, uint32) {
+	major, minor, err := ext4.DirHash(name, version, seed, 0)
+	if err != nil {
+		return 0, 0
+	}
+	return major, minor
 }
 
 func (*pkgExt4Backend) Format(_ *testing.T, imgPath string, sizeBytes uint64) error {
