@@ -24,6 +24,8 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
+	"gvisor.dev/gvisor/pkg/sentry/ktime"
+	"gvisor.dev/gvisor/pkg/sentry/socket"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -74,12 +76,22 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		return 0, nil, linuxerr.EINVAL
 	}
 
-	// The operation is non-blocking if anything is non-blocking.
+	// If inFile is a socket, the mode of each file decides if the operation
+	// waits for that file. SPLICE_F_NONBLOCK applies only to outFile.
 	//
-	// N.B. This is a rather simplistic heuristic that avoids some
+	// N.B. Otherwise, the wait for inFile is non-blocking if anything is
+	// non-blocking. This is a rather simplistic heuristic that avoids some
 	// poor edge case behavior since the exact semantics here are
-	// underspecified and vary between versions of Linux itself.
-	nonBlock := ((inFile.StatusFlags()|outFile.StatusFlags())&linux.O_NONBLOCK != 0) || (flags&linux.SPLICE_F_NONBLOCK != 0)
+	// underspecified and vary between versions of Linux itself. It also
+	// applies to host pipes, which are not VFSPipeFDs.
+	outBlocks := outFile.StatusFlags()&linux.O_NONBLOCK == 0 && flags&linux.SPLICE_F_NONBLOCK == 0
+	inModeOnly := false
+	if s, ok := inFile.Impl().(socket.Socket); ok {
+		// Unlike other sockets, Unix stream sockets also use the mode of the
+		// output pipe and SPLICE_F_NONBLOCK for the read.
+		family, stype, _ := s.Type()
+		inModeOnly = family != linux.AF_UNIX || stype != linux.SOCK_STREAM
+	}
 
 	// At least one file description must represent a pipe.
 	inPipeFD, inIsPipe := inFile.Impl().(*pipe.VFSPipeFD)
@@ -130,12 +142,28 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		outFile: outFile,
 	}
 	defer dw.destroy()
+	// Like Linux, use the mode and the receive timeout that inFile has at the
+	// first read. If outFile is a full pipe, that is after the wait for space.
+	// All tries use the same decision, because they stand for one read.
+	inBlocks, inDecided := false, false
+	decideIn := func() vfs.ReadOptions {
+		if !inDecided {
+			inBlocks, dw.inDeadline, dw.hasInDeadline = blockPolicy(t, inFile)
+			inBlocks = inBlocks && (inModeOnly || outBlocks)
+			inDecided = true
+		}
+		return vfs.ReadOptions{Blocking: inBlocks}
+	}
+	if inIsPipe {
+		decideIn()
+	}
 	for {
 		// If both input and output are pipes, delegate to the pipe
 		// implementation. Otherwise, exactly one end is a pipe, which
 		// we ensure is consistently ordered after the non-pipe FD's
 		// locks by passing the pipe FD as usermem.IO to the non-pipe
 		// end.
+		var full bool
 		switch {
 		case inIsPipe && outIsPipe:
 			n, err = pipe.Splice(t, outPipeFD, inPipeFD, count)
@@ -145,7 +173,7 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 				outOffset += n
 			}
 		case outIsPipe:
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, inOffset, count)
+			n, full, err = outPipeFD.SpliceFromNonPipe(t, inFile, inOffset, count, decideIn)
 			if inOffset != -1 {
 				inOffset += n
 			}
@@ -153,10 +181,25 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 			panic("at least one end of splice must be a pipe")
 		}
 
-		if n != 0 || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) || nonBlock {
+		if n != 0 || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 			break
 		}
-		if err = dw.waitForBoth(t); err != nil {
+		// If the operation must not wait, err stays ErrWouldBlock.
+		switch {
+		case full:
+			if outBlocks {
+				err = dw.waitForOut(t)
+			}
+		case outIsPipe && !inIsPipe:
+			if inBlocks {
+				err = dw.waitForIn(t)
+			}
+		default:
+			if inBlocks && outBlocks {
+				err = dw.waitForBoth(t)
+			}
+		}
+		if err != nil {
 			break
 		}
 	}
@@ -366,7 +409,7 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	if outIsPipe {
 		for {
 			var n int64
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count-total)
+			n, _, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count-total, func() vfs.ReadOptions { return vfs.ReadOptions{} })
 			if offset != -1 {
 				offset += n
 			}
@@ -378,7 +421,9 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 				err = linuxerr.ErrInterrupted
 				break
 			}
-			if linuxerr.Equals(linuxerr.ErrWouldBlock, err) && !nonBlock {
+			// Like Linux, wait only for the first transfer. The caller may be
+			// the only reader of the pipe.
+			if linuxerr.Equals(linuxerr.ErrWouldBlock, err) && !nonBlock && total == 0 {
 				err = dw.waitForBoth(t)
 			}
 			if err != nil {
@@ -716,8 +761,15 @@ type dualWaiter struct {
 	inFile  *vfs.FileDescription
 	outFile *vfs.FileDescription
 
-	inW   waiter.Entry
-	inCh  chan struct{}
+	// inCh is nil unless inW is registered with inFile.
+	inW  waiter.Entry
+	inCh chan struct{}
+
+	// inDeadline is when the wait for inFile ends, if hasInDeadline is true.
+	inDeadline    ktime.Time
+	hasInDeadline bool
+
+	// outCh is nil unless outW is registered with outFile.
 	outW  waiter.Entry
 	outCh chan struct{}
 }
@@ -725,32 +777,49 @@ type dualWaiter struct {
 // waitForBoth waits for both dw.inFile and dw.outFile to be ready.
 func (dw *dualWaiter) waitForBoth(t *kernel.Task) error {
 	if dw.inFile.Readiness(eventMaskRead)&eventMaskRead == 0 {
-		if dw.inCh == nil {
-			dw.inW, dw.inCh = waiter.NewChannelEntry(eventMaskRead)
-			if err := dw.inFile.EventRegister(&dw.inW); err != nil {
-				return err
-			}
-			// We might be ready now. Try again before blocking.
-			return nil
-		}
-		if err := t.Block(dw.inCh); err != nil {
+		registered := dw.inCh != nil
+		if err := dw.waitForIn(t); err != nil || !registered {
 			return err
 		}
 	}
 	return dw.waitForOut(t)
 }
 
-// waitForOut waits for dw.outfile to be read.
+// waitForIn waits for an event of dw.inFile, but not longer than dw.inDeadline.
+// The first call only registers for events, so that the caller tries again before
+// it blocks.
+func (dw *dualWaiter) waitForIn(t *kernel.Task) error {
+	if dw.inCh == nil {
+		var ch chan struct{}
+		dw.inW, ch = waiter.NewChannelEntry(eventMaskRead)
+		if err := dw.inFile.EventRegister(&dw.inW); err != nil {
+			return err
+		}
+		dw.inCh = ch
+		// We might be ready now. Try again before blocking.
+		return nil
+	}
+	err := t.BlockWithDeadline(dw.inCh, dw.hasInDeadline, dw.inDeadline)
+	if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+		return linuxerr.ErrWouldBlock
+	}
+	return err
+}
+
+// waitForOut waits for dw.outFile to be ready for a write. The first call only
+// registers for events, so that the caller tries again before it blocks.
 func (dw *dualWaiter) waitForOut(t *kernel.Task) error {
 	// Don't bother checking readiness of the outFile, because it's not a
 	// guarantee that it won't return EWOULDBLOCK. Both pipes and eventfds
 	// can be "ready" but will reject writes of certain sizes with
 	// EWOULDBLOCK. See b/172075629, b/170743336.
 	if dw.outCh == nil {
-		dw.outW, dw.outCh = waiter.NewChannelEntry(eventMaskWrite)
+		var ch chan struct{}
+		dw.outW, ch = waiter.NewChannelEntry(eventMaskWrite)
 		if err := dw.outFile.EventRegister(&dw.outW); err != nil {
 			return err
 		}
+		dw.outCh = ch
 		// We might be ready to write now. Try again before blocking.
 		return nil
 	}

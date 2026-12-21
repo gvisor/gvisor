@@ -621,6 +621,10 @@ TEST_P(PipeTest, SizeChange) {
   ASSERT_THAT(fcntl(wfd_.get(), F_SETPIPE_SZ, med + 1), SyscallSucceeds());
   int max = Size();
   EXPECT_GT(max, med);  // Ditto.
+
+  // The size is rounded up to a power of two pages.
+  EXPECT_THAT(fcntl(wfd_.get(), F_SETPIPE_SZ, 4 * kPageSize + 1),
+              SyscallSucceedsWithValue(8 * kPageSize));
 }
 
 TEST_P(PipeTest, SizeChangeMax) {
@@ -651,6 +655,27 @@ TEST_P(PipeTest, SizeChangeFull) {
               SyscallSucceedsWithValue(buf.size()));
   EXPECT_THAT(fcntl(wfd_.get(), F_SETPIPE_SZ, kPageSize),
               SyscallFailsWithErrno(EBUSY));
+}
+
+// A page is occupied until its last byte is read, so data that is no larger
+// than the new size can still prevent the change.
+TEST_P(PipeTest, SizeChangePartlyReadPage) {
+  SKIP_IF(!CreateBlocking());
+
+  ASSERT_THAT(fcntl(wfd_.get(), F_SETPIPE_SZ, 2 * kPageSize),
+              SyscallSucceedsWithValue(2 * kPageSize));
+  std::vector<char> buf(kPageSize + 1);
+  ASSERT_THAT(WriteFd(wfd_.get(), buf.data(), buf.size()),
+              SyscallSucceedsWithValue(buf.size()));
+  ASSERT_THAT(ReadFd(rfd_.get(), buf.data(), 1), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(fcntl(wfd_.get(), F_SETPIPE_SZ, kPageSize),
+              SyscallFailsWithErrno(EBUSY));
+  EXPECT_EQ(Size(), 2 * kPageSize);
+
+  ASSERT_THAT(ReadFd(rfd_.get(), buf.data(), kPageSize - 1),
+              SyscallSucceedsWithValue(kPageSize - 1));
+  EXPECT_THAT(fcntl(wfd_.get(), F_SETPIPE_SZ, kPageSize),
+              SyscallSucceedsWithValue(kPageSize));
 }
 
 TEST_P(PipeTest, Streaming) {

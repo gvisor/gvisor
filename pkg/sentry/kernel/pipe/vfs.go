@@ -321,30 +321,47 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 	return n, err
 }
 
-// SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
-func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64) (int64, error) {
-	dst := usermem.IOSequence{
-		IO:    fd,
-		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(count)}),
+// SpliceFromNonPipe performs a splice operation from a non-pipe file to fd. If
+// it returns ErrWouldBlock, full tells which file is not ready: fd if full is
+// true, and in otherwise. readOpts returns the options for the read of in. It is
+// called only if fd has a reader and space, so it can use the current mode of in.
+func (fd *VFSPipeFD) SpliceFromNonPipe(
+	ctx context.Context,
+	in *vfs.FileDescription,
+	off, count int64,
+	readOpts func() vfs.ReadOptions,
+) (n int64, full bool, err error) {
+	fd.pipe.mu.Lock()
+
+	// Check the pipe before the read. A read can lose data that the pipe does
+	// not take, such as the rest of a datagram.
+	if !fd.pipe.HasReaders() {
+		fd.pipe.mu.Unlock()
+		return 0, false, linuxerr.EPIPE
+	}
+	free := fd.pipe.freePagesLocked()
+	if free == 0 {
+		fd.pipe.mu.Unlock()
+		return 0, true, linuxerr.ErrWouldBlock
 	}
 
-	var (
-		n   int64
-		err error
-	)
-	fd.pipe.mu.Lock()
+	dst := usermem.IOSequence{
+		IO:    fd,
+		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(min(count, free))}),
+	}
 	fd.lastAddr = 0
+	opts := readOpts()
 	if off == -1 {
-		n, err = in.Read(ctx, dst, vfs.ReadOptions{})
+		n, err = in.Read(ctx, dst, opts)
 	} else {
-		n, err = in.PRead(ctx, dst, off, vfs.ReadOptions{})
+		n, err = in.PRead(ctx, dst, off, opts)
 	}
 	fd.pipe.mu.Unlock()
 
 	if n > 0 {
 		fd.pipe.queue.Notify(waiter.ReadableEvents)
 	}
-	return n, err
+	return n, false, err
 }
 
 // CopyIn implements usermem.IO.CopyIn. Note that it is the caller's

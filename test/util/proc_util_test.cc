@@ -15,6 +15,7 @@
 #include "test/util/proc_util.h"
 
 #include "gmock/gmock.h"
+#include "gtest/gtest-spi.h"
 #include "gtest/gtest.h"
 #include "test/util/posix_error.h"
 #include "test/util/test_util.h"
@@ -124,6 +125,10 @@ TEST(ParseProcMapsLineTest, WithFilenameContainingSpaces) {
   EXPECT_EQ(entry.minor, 0x05);
   EXPECT_EQ(entry.inode, 1432484);
   EXPECT_EQ(entry.filename, "/dev/zero (deleted)");
+}
+
+TEST(StartBlockedThreadTest, FunctionReturnsWithoutBlocking) {
+  EXPECT_NONFATAL_FAILURE(StartBlockedThread([] {}), "errno=3");
 }
 
 }  // namespace

@@ -71,6 +71,7 @@ go_test(
     deps = [
         "//pkg/context",
         "//pkg/errors/linuxerr",
+        "//pkg/hostarch",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/vfs",
         "//pkg/usermem",
