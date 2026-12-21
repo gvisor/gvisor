@@ -167,7 +167,9 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 		if _, _, err := r.Create.FetchSpec(conf, f); err != nil {
 			return util.Errorf("%v", err)
 		}
+		// LINT.IfChange
 		log.Warningf("Container not found, creating new one, cid: %s, spec from: %s", id, r.bundleDir)
+		// LINT.ThenChange(../../test/runner/main.go)
 		runArgs.Spec = r.spec
 		runArgs.BundleDir = r.bundleDir
 		specutils.LogSpecDebug(runArgs.Spec, conf.OCISeccomp)

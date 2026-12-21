@@ -732,7 +732,9 @@ func unmarshal(s *unet.Socket, v any, onLargeMessage func()) ([]*os.File, error)
 	// explicitly typed integers later.
 	d.UseNumber()
 	if err := d.Decode(v); err != nil {
+		// LINT.IfChange
 		log.Warningf("urpc: error decoding: %s", truncateError(err.Error()))
+		// LINT.ThenChange(../../test/runner/main.go)
 		for _, f := range fs {
 			f.Close()
 		}

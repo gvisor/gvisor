@@ -25,7 +25,9 @@ import (
 
 // instrumentationFilters returns additional filters for syscalls used by TSAN.
 func instrumentationFilters() seccomp.SyscallRules {
+	// LINT.IfChange
 	log.Warningf("TSAN is enabled: syscall filters less restrictive!")
+	// LINT.ThenChange(../../../../test/runner/main.go)
 	return archInstrumentationFilters(seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		unix.SYS_BRK:               seccomp.MatchAll{},
 		unix.SYS_CLOCK_NANOSLEEP:   seccomp.MatchAll{},

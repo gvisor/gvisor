@@ -150,6 +150,7 @@ func (opt Options) ConfigKey() string {
 // user when the given options are used.
 func Warnings(opt Options) []string {
 	var warnings []string
+	// LINT.IfChange
 	if opt.HostNetwork {
 		if opt.HostNetworkRawSockets {
 			warnings = append(warnings, "host networking (with raw sockets) enabled: syscall filters less restrictive!")
@@ -181,6 +182,7 @@ func Warnings(opt Options) []string {
 	if opt.PluginNetwork {
 		warnings = append(warnings, "plugin network stack enabled: syscall filters less restrictive!")
 	}
+	// LINT.ThenChange(../../../../test/runner/main.go)
 	return warnings
 }
 

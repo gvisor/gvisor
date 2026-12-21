@@ -25,7 +25,9 @@ import (
 
 // instrumentationFilters returns additional filters for syscalls used by MSAN.
 func instrumentationFilters() seccomp.SyscallRules {
+	// LINT.IfChange
 	log.Warningf("MSAN is enabled: syscall filters less restrictive!")
+	// LINT.ThenChange(../../../../test/runner/main.go)
 	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		unix.SYS_CLONE:             seccomp.MatchAll{},
 		unix.SYS_MADVISE:           seccomp.MatchAll{},

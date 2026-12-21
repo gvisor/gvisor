@@ -1557,7 +1557,9 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		// If we have CAP_SYS_ADMIN, we can create an empty chroot and
 		// bind-mount the executable inside it.
 		if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+			// LINT.IfChange
 			log.Warningf("Running sandbox in test mode without chroot. This is only safe in tests!")
+			// LINT.ThenChange(../../test/runner/main.go)
 		} else if specutils.HasCapabilities(capability.CAP_SYS_ADMIN) || rootlessEUID {
 			log.Infof("Sandbox will be started in minimal chroot")
 			cmd.Args = append(cmd.Args, "--setup-root")
@@ -1571,8 +1573,10 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		// If we have CAP_SETUID and CAP_SETGID, then we can also run
 		// as user nobody.
 		if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+			// LINT.IfChange
 			log.Warningf("Running sandbox in test mode as current user (uid=%d gid=%d). This is only safe in tests!", os.Getuid(), os.Getgid())
 			log.Warningf("Running sandbox in test mode without chroot. This is only safe in tests!")
+			// LINT.ThenChange(../../test/runner/main.go)
 		} else if rootlessEUID || specutils.HasCapabilities(capability.CAP_SETUID, capability.CAP_SETGID) {
 			log.Infof("Sandbox will be started in new user namespace")
 			nss = append(nss, specs.LinuxNamespace{Type: specs.UserNamespace})
@@ -1965,7 +1969,9 @@ func (s *Sandbox) Wait(cid string) (unix.WaitStatus, error) {
 		if !s.IsRootContainer(cid) {
 			return unix.WaitStatus(0), err
 		}
+		// LINT.IfChange
 		log.Warningf("Wait on container %q failed: %v. Will try waiting on the sandbox process instead.", cid, err)
+		// LINT.ThenChange(../../test/runner/main.go)
 	} else {
 		defer conn.Close()
 
@@ -1992,7 +1998,9 @@ func (s *Sandbox) Wait(cid string) (unix.WaitStatus, error) {
 
 		// The sandbox may have exited after we connected, but before
 		// or during the Wait RPC.
+		// LINT.IfChange
 		log.Warningf("Wait RPC to container %q failed: %v. Will try waiting on the sandbox process instead.", cid, err)
+		// LINT.ThenChange(../../test/runner/main.go)
 	}
 
 	// The sandbox may have already exited, or exited while handling the Wait RPC.

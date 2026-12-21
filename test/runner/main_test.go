@@ -15,9 +15,11 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,6 +30,25 @@ import (
 
 	_ "gvisor.dev/gvisor/runsc/cli/sentrycli"
 )
+
+// TestFindWarnings checks that a long line does not hide the warnings after it.
+func TestFindWarnings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "runsc.log")
+	log := "I0102 info\n" +
+		"D0102 " + strings.Repeat("x", 2*bufio.MaxScanTokenSize) + "\n" +
+		"W0102 unexpected\n" +
+		"panic: at the end, without a newline"
+	if err := os.WriteFile(path, []byte(log), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := findWarnings(path)
+	if err != nil {
+		t.Fatalf("findWarnings: %v", err)
+	}
+	if want := []string{"W0102 unexpected", "panic: at the end, without a newline"}; !slices.Equal(got, want) {
+		t.Errorf("findWarnings = %q, want %q", got, want)
+	}
+}
 
 func TestPrintCheckpointDir(t *testing.T) {
 	if err := testutil.ConfigureExePath(); err != nil {
