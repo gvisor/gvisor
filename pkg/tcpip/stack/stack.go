@@ -2047,6 +2047,16 @@ func (s *Stack) CheckDuplicateAddress(nicID tcpip.NICID, protocol tcpip.NetworkP
 // does, returns the id of the NIC it's bound to. Returns 0 if the address
 // does not exist.
 func (s *Stack) CheckLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.NICID {
+	return s.checkLocalAddress(nicID, protocol, addr, true /* includeTemporary */)
+}
+
+// CheckLocalAddressForBind returns the NIC that owns addr. Temporary copies do
+// not make an address local for bind checks.
+func (s *Stack) CheckLocalAddressForBind(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.NICID {
+	return s.checkLocalAddress(nicID, protocol, addr, false /* includeTemporary */)
+}
+
+func (s *Stack) checkLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr, includeTemporary bool) tcpip.NICID {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -2062,10 +2072,11 @@ func (s *Stack) CheckLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProto
 		if protocol == header.IPv4ProtocolNumber {
 			return nic.id
 		}
-		if nic.CheckLocalAddress(protocol, addr) {
-			return nic.id
+		kind, ok := nic.localAddressKind(protocol, addr)
+		if !ok || (!includeTemporary && !kind.IsPermanent()) {
+			return 0
 		}
-		return 0
+		return nic.id
 	}
 
 	// Go through all the NICs. Prefer a NIC that owns the address over one with
@@ -2081,6 +2092,9 @@ func (s *Stack) CheckLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProto
 		}
 		if kind == Permanent {
 			return nic.id
+		}
+		if !includeTemporary && !kind.IsPermanent() {
+			continue
 		}
 		if fallback == 0 {
 			fallback = nic.id

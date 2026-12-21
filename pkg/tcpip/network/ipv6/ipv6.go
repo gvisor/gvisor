@@ -1323,9 +1323,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		if stk.HandleLocal() {
 			addressEndpoint := e.AcquireAssignedAddress(header.IPv6(pkt.NetworkHeader().Slice()).SourceAddress(), e.nic.Promiscuous(), stack.CanBePrimaryEndpoint, true /* readOnly */)
 			if addressEndpoint != nil {
-				isOwned := addressEndpoint.GetKind() != stack.Temporary
-				addressEndpoint.DecRef()
-				if isOwned {
+				if addressEndpoint.GetKind() != stack.Temporary {
 					// The source address is one of our own, so we never should have gotten
 					// a packet like this unless HandleLocal is false or our NIC is the
 					// loopback interface.

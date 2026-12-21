@@ -1399,6 +1399,18 @@ func TestTransparentSourceStaysRemote(t *testing.T) {
 		t.Fatalf("transparent.Connect(%+v): %s", serverAddr, err)
 	}
 
+	for _, transProto := range []tcpip.TransportProtocolNumber{tcp.ProtocolNumber, udp.ProtocolNumber} {
+		ordinary, err := s.NewEndpoint(transProto, ipv4.ProtocolNumber, &waiter.Queue{})
+		if err != nil {
+			t.Fatalf("NewEndpoint(%d, %d, _): %s", transProto, ipv4.ProtocolNumber, err)
+		}
+		err = ordinary.Bind(clientAddr)
+		ordinary.Close()
+		if _, ok := err.(*tcpip.ErrBadLocalAddress); !ok {
+			t.Errorf("ordinary Bind(%+v) with a temporary source endpoint = %v, want %s", clientAddr, err, &tcpip.ErrBadLocalAddress{})
+		}
+	}
+
 	other, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
 	if err != nil {
 		t.Fatalf("NewEndpoint(%d, %d, _): %s", udp.ProtocolNumber, ipv4.ProtocolNumber, err)
@@ -1456,15 +1468,13 @@ func TestTransparentSourceStaysRemote(t *testing.T) {
 		Length:  uint16(udpSize),
 	})
 	copy(pktBytes[header.IPv4MinimumSize+header.UDPMinimumSize:], data)
-	udpHdr.SetChecksum(^udpHdr.CalculateChecksum(header.PseudoHeaderChecksum(
-		header.UDPProtocolNumber,
-		clientAddr.Addr,
-		serverAddr.Addr,
-		uint16(udpSize),
-	)))
-	eth.InjectInbound(ipv4.ProtocolNumber, stack.NewPacketBuffer(stack.PacketBufferOptions{
+	// A zero IPv4 UDP checksum is valid.
+	udpHdr.SetChecksum(0)
+	inboundPacket := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: buffer.MakeWithData(pktBytes),
-	}))
+	})
+	eth.InjectInbound(ipv4.ProtocolNumber, inboundPacket)
+	inboundPacket.DecRef()
 
 	var inboundBuf bytes.Buffer
 	for {
