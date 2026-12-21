@@ -16,6 +16,7 @@ package tcp_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
@@ -45,7 +46,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
-	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -66,21 +66,19 @@ func testCubicWindowGrowthAfterPacketLoss(t *testing.T, recovery string, segment
 	const segmentBytes = 32
 	const slowStartRounds = 6
 	const rtt = 100 * time.Millisecond
-	clock := faketime.NewManualClock()
 	c := context.NewWithOpts(t, context.Options{
 		EnableV4: true,
 		MTU:      header.TCPMinimumSize + header.IPv4MinimumSize + segmentBytes,
-		Clock:    clock,
 	})
 	defer c.Cleanup()
+	clock := c.Clock()
 	e2e.EnableCUBIC(t, c)
 	c.CreateConnected(789, 30000, -1)
-	// Pause drains queued TCP work before returning. With virtual time held
-	// still, the next step observes all effects of the ACK without sleeping.
+	// With virtual time held still, the next step observes all effects of
+	// the ACK.
 	ackAndWait := func(receivedBytes int) {
 		c.SendAck(790, receivedBytes)
-		c.Stack().Pause()
-		c.Stack().Resume()
+		c.DrainProcessors()
 	}
 	tcpInfo := func() tcpip.TCPInfoOption {
 		var info tcpip.TCPInfoOption
@@ -105,7 +103,7 @@ func testCubicWindowGrowthAfterPacketLoss(t *testing.T, recovery string, segment
 	receivedBytes := 0
 	for round := 0; round < slowStartRounds; round++ {
 		for range tcp.InitialCwnd << round {
-			c.ReceiveAndCheckPacket(queuedData, receivedBytes, segmentBytes)
+			c.ReceiveNowAndCheckPacketWithOptions(queuedData, receivedBytes, segmentBytes, 0)
 			receivedBytes += segmentBytes
 		}
 		clock.Advance(rtt)
@@ -114,7 +112,7 @@ func testCubicWindowGrowthAfterPacketLoss(t *testing.T, recovery string, segment
 	beforeLoss := int(tcpInfo().SndCwnd)
 	firstLostByte := receivedBytes
 	for range beforeLoss {
-		c.ReceiveAndCheckPacket(queuedData, receivedBytes, segmentBytes)
+		c.ReceiveNowAndCheckPacketWithOptions(queuedData, receivedBytes, segmentBytes, 0)
 		receivedBytes += segmentBytes
 	}
 	recoveryWindows := 1
@@ -136,7 +134,7 @@ func testCubicWindowGrowthAfterPacketLoss(t *testing.T, recovery string, segment
 			ackAndWait(firstLostByte)
 		}
 	}
-	c.ReceiveAndCheckPacket(queuedData, firstLostByte, segmentBytes)
+	c.ReceiveNowAndCheckPacketWithOptions(queuedData, firstLostByte, segmentBytes, 0)
 	ackAndWait(receivedBytes)
 	afterLoss := int(tcpInfo().SndCwnd)
 	if got, want := afterLoss, beforeLoss; got >= want {
@@ -148,7 +146,7 @@ func testCubicWindowGrowthAfterPacketLoss(t *testing.T, recovery string, segment
 		window := int(tcpInfo().SndCwnd)
 		ackedBytes := receivedBytes
 		for range window {
-			c.ReceiveAndCheckPacket(queuedData, receivedBytes, segmentBytes)
+			c.ReceiveNowAndCheckPacketWithOptions(queuedData, receivedBytes, segmentBytes, 0)
 			receivedBytes += segmentBytes
 		}
 		for remaining := window; remaining > 0; {
@@ -200,7 +198,7 @@ func (e *endpointTester) CheckRead(t *testing.T) []byte {
 }
 
 // CheckReadFull reads from the endpoint for exactly count bytes.
-func (e *endpointTester) CheckReadFull(t *testing.T, count int, notifyRead <-chan struct{}, timeout time.Duration) []byte {
+func (e *endpointTester) CheckReadFull(t *testing.T, count int, notifyRead <-chan struct{}) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	w := tcpip.LimitedWriter{
@@ -211,11 +209,7 @@ func (e *endpointTester) CheckReadFull(t *testing.T, count int, notifyRead <-cha
 		_, err := e.ep.Read(&w, tcpip.ReadOptions{})
 		if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
 			// Wait for receive to be notified.
-			select {
-			case <-notifyRead:
-			case <-time.After(timeout):
-				t.Fatalf("Timed out waiting for data to arrive")
-			}
+			<-notifyRead
 			continue
 		} else if err != nil {
 			t.Fatalf("ep.Read = _, %s; want _, nil", err)
@@ -271,7 +265,7 @@ func TestGiveUpConnect(t *testing.T) {
 }
 
 type handshakeClock struct {
-	tcpip.Clock
+	*faketime.ManualClock
 	arm    <-chan struct{}
 	resume <-chan struct{}
 }
@@ -282,7 +276,7 @@ func (c *handshakeClock) NowMonotonic() tcpip.MonotonicTime {
 		<-c.resume
 	default:
 	}
-	return c.Clock.NowMonotonic()
+	return c.ManualClock.NowMonotonic()
 }
 
 // Test for ICMP error handling without completing handshake.
@@ -292,10 +286,8 @@ func TestConnectICMPError(t *testing.T) {
 		EnableV4: true,
 		EnableV6: true,
 		MTU:      e2e.DefaultMTU,
-		Clock: &handshakeClock{
-			Clock:  faketime.NewManualClock(),
-			arm:    arm,
-			resume: resume,
+		WrapClock: func(clock *faketime.ManualClock) tcpip.Clock {
+			return &handshakeClock{ManualClock: clock, arm: arm, resume: resume}
 		},
 	})
 	defer c.Cleanup()
@@ -344,24 +336,18 @@ func TestConnectICMPError(t *testing.T) {
 			t.Errorf("ep.Connect(...) mismatch (-want +got):\n%s", d)
 		}
 	})
-	waitFor := func(what string, ready func() bool) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for !ready() {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %s", what)
-			}
-			runtime.Gosched()
-		}
-	}
 	id := stack.TransportEndpointID{Local: netip.AddrPortFrom(context.StackAddr, context.StackPort), Remote: netip.AddrPortFrom(context.TestAddr, context.TestPort)}
-	waitFor("endpoint registration", func() bool {
-		return c.Stack().FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, id, 1) != nil
-	})
+	// Wait for the endpoint registration.
+	for c.Stack().FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, id, 1) == nil {
+		runtime.Gosched()
+	}
 	wg.Go(func() {
 		c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, quote, e2e.DefaultMTU)
 	})
-	waitFor("queued ICMP error", func() bool { return ep.SocketOptions().PeekErr() != nil })
+	// Wait for the queued ICMP error.
+	for ep.SocketOptions().PeekErr() == nil {
+		runtime.Gosched()
+	}
 	resumeHandshake()
 	wg.Wait()
 	sockErr := ep.SocketOptions().DequeueErr()
@@ -375,7 +361,7 @@ func TestConnectICMPError(t *testing.T) {
 		return
 	}
 
-	syn := c.GetPacket()
+	syn := c.GetPacketNow()
 	defer syn.Release()
 	checker.IPv4(t, syn, checker.TCP(checker.TCPFlags(header.TCPFlagSyn)))
 
@@ -403,7 +389,7 @@ func TestConnectICMPError(t *testing.T) {
 		AckNum:  c.IRS + 1,
 	})
 
-	b := c.GetPacket()
+	b := c.GetPacketNow()
 	defer b.Release()
 	checker.IPv4(t, b, checker.TCP(
 		checker.SrcPort(context.StackPort),
@@ -513,14 +499,13 @@ func BenchmarkWildcardBindClose(b *testing.B) {
 }
 
 func TestHandshakeTimeoutConnectedCount(t *testing.T) {
-	clock := faketime.NewManualClock()
 	c := context.NewWithOpts(t, context.Options{
 		EnableV4: true,
 		EnableV6: true,
 		MTU:      e2e.DefaultMTU,
-		Clock:    clock,
 	})
 	defer c.Cleanup()
+	clock := c.Clock()
 
 	ep, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &c.WQ)
 	if err != nil {
@@ -618,15 +603,9 @@ func TestTCPResetsSentIncrement(t *testing.T) {
 	v = c.GetPacket()
 	defer v.Release()
 
-	metricPollFn := func() error {
-		if got := stats.TCP.ResetsSent.Value(); got != want {
-			return fmt.Errorf("got stats.TCP.ResetsSent.Value() = %d, want = %d", got, want)
-		}
-		return nil
-	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
-		t.Error(err)
-	}
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.ResetsSent", Stat: stats.TCP.ResetsSent, Want: want},
+	})
 }
 
 // TestTCPResetsSentNoICMP confirms that we don't get an ICMP DstUnreachable
@@ -708,28 +687,10 @@ func TestTCPResetSentForACKWhenNotUsingSynCookies(t *testing.T) {
 	// Send ACK.
 	c.SendPacket(nil, ackHeaders)
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.EP = c.Accept(ep)
 
 	// Lower stackwide TIME_WAIT timeout so that the reservations
-	// are released instantly on Close.
+	// are released soon after Close.
 	tcpTW := tcpip.TCPTimeWaitTimeoutOption(1 * time.Millisecond)
 	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &tcpTW); err != nil {
 		t.Fatalf("SetTransportProtocolOption(%d, &%T(%d)): %s", tcp.ProtocolNumber, tcpTW, tcpTW, err)
@@ -758,10 +719,9 @@ func TestTCPResetSentForACKWhenNotUsingSynCookies(t *testing.T) {
 	b = c.GetPacket()
 	defer b.Release()
 
-	// Since an active close was done we need to wait for a little more than
-	// tcpLingerTimeout for the port reservations to be released and the
-	// socket to move to a CLOSED state.
-	time.Sleep(20 * time.Millisecond)
+	// End TIME_WAIT, which releases the port reservations and moves the
+	// socket to CLOSED.
+	c.Wait(time.Duration(tcpTW))
 
 	// Now resend the same ACK, this ACK should generate a RST as there
 	// should be no endpoint in SYN-RCVD state and we are not using
@@ -799,9 +759,9 @@ func TestTCPResetsReceivedIncrement(t *testing.T) {
 		Flags:   header.TCPFlagRst,
 	})
 
-	if got := stats.TCP.ResetsReceived.Value(); got != want {
-		t.Errorf("got stats.TCP.ResetsReceived.Value() = %d, want = %d", got, want)
-	}
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.ResetsReceived", Stat: stats.TCP.ResetsReceived, Want: want},
+	})
 }
 
 func TestTCPResetsDoNotGenerateResets(t *testing.T) {
@@ -823,9 +783,9 @@ func TestTCPResetsDoNotGenerateResets(t *testing.T) {
 		Flags:   header.TCPFlagRst,
 	})
 
-	if got := stats.TCP.ResetsReceived.Value(); got != want {
-		t.Errorf("got stats.TCP.ResetsReceived.Value() = %d, want = %d", got, want)
-	}
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.ResetsReceived", Stat: stats.TCP.ResetsReceived, Want: want},
+	})
 	c.CheckNoPacketTimeout("got an unexpected packet", 100*time.Millisecond)
 }
 
@@ -837,6 +797,8 @@ func TestActiveHandshake(t *testing.T) {
 }
 
 func TestNonBlockingClose(t *testing.T) {
+	// The clock never moves, so Close returns only if it does not wait for
+	// a timer or for the peer.
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
 
@@ -844,12 +806,7 @@ func TestNonBlockingClose(t *testing.T) {
 	ep := c.EP
 	c.EP = nil
 
-	// Close the endpoint and measure how long it takes.
-	t0 := time.Now()
 	ep.Close()
-	if diff := time.Since(t0); diff > 3*time.Second {
-		t.Fatalf("Took too long to close: %s", diff)
-	}
 }
 
 func TestConnectResetAfterClose(t *testing.T) {
@@ -891,8 +848,8 @@ func TestConnectResetAfterClose(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	// Wait for the ep to give up waiting for a FIN.
-	time.Sleep(tcpLingerTimeout + 1*time.Second)
+	// Make the ep give up waiting for a FIN.
+	c.Wait(tcpLingerTimeout)
 
 	// Now send an ACK and it should trigger a RST as the endpoint should
 	// not exist anymore.
@@ -975,11 +932,7 @@ func TestFinAckNotifiesInternalEvent(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	select {
-	case <-notifyCh:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for EventInternal after the FIN was acknowledged")
-	}
+	<-notifyCh
 	if got, want := tcp.EndpointState(ep.State()), tcp.StateFinWait2; got != want {
 		t.Errorf("got State() = %s, want %s", got, want)
 	}
@@ -1032,12 +985,11 @@ func TestCurrentConnectedIncrement(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	if got := c.Stack().Stats().TCP.CurrentEstablished.Value(); got != 0 {
-		t.Errorf("got stats.TCP.CurrentEstablished.Value() = %d, want = 0", got)
-	}
-	if got := c.Stack().Stats().TCP.CurrentConnected.Value(); got != gotConnected {
-		t.Errorf("got stats.TCP.CurrentConnected.Value() = %d, want = %d", got, gotConnected)
-	}
+	tcpStats := c.Stack().Stats().TCP
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.CurrentEstablished", Stat: tcpStats.CurrentEstablished, Want: 0},
+		{Name: "stats.TCP.CurrentConnected", Stat: tcpStats.CurrentConnected, Want: gotConnected},
+	})
 
 	// Ack and send FIN as well.
 	c.SendPacket(nil, &context.Headers{
@@ -1062,9 +1014,8 @@ func TestCurrentConnectedIncrement(t *testing.T) {
 		),
 	)
 
-	// Wait for a little more than the TIME-WAIT duration for the socket to
-	// transition to CLOSED state.
-	time.Sleep(1200 * time.Millisecond)
+	// End TIME_WAIT, which moves the socket to CLOSED.
+	c.Wait(tcpTimeWaitTimeout)
 
 	if got := c.Stack().Stats().TCP.CurrentEstablished.Value(); got != 0 {
 		t.Errorf("got stats.TCP.CurrentEstablished.Value() = %d, want = 0", got)
@@ -1112,9 +1063,7 @@ func TestClosingWithEnqueuedSegments(t *testing.T) {
 		),
 	)
 
-	// Give the stack a few ms to transition the endpoint out of ESTABLISHED
-	// state.
-	time.Sleep(10 * time.Millisecond)
+	c.DrainProcessors()
 
 	if got, want := tcp.EndpointState(ep.State()), tcp.StateCloseWait; got != want {
 		t.Errorf("unexpected endpoint state: want %d, got %d", want, got)
@@ -1168,8 +1117,7 @@ func TestClosingWithEnqueuedSegments(t *testing.T) {
 	// Unpause endpoint.
 	ep.(interface{ ResumeWork() }).ResumeWork()
 
-	// Wait for the endpoint to resume and update state.
-	time.Sleep(10 * time.Millisecond)
+	c.DrainProcessors()
 
 	// Expect the endpoint to be closed.
 	if got, want := tcp.EndpointState(ep.State()), tcp.StateClose; got != want {
@@ -1222,11 +1170,7 @@ func TestSimpleReceive(t *testing.T) {
 	})
 
 	// Wait for receive to be notified.
-	select {
-	case <-ch:
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for data to arrive")
-	}
+	<-ch
 
 	// Receive data.
 	v := ept.CheckRead(t)
@@ -1283,7 +1227,7 @@ func TestUserSuppliedMSSOnConnect(t *testing.T) {
 			},
 			connectAddr: context.TestV6Addr,
 			checker: func(t *testing.T, c *context.Context, mss uint16, ws int) {
-				v := c.GetV6Packet()
+				v := c.GetV6PacketNow()
 				defer v.Release()
 				checker.IPv6(t, v, checker.TCP(
 					checker.DstPort(context.TestPort),
@@ -1390,7 +1334,7 @@ func TestUserSuppliedMSSOnListenAccept(t *testing.T) {
 				c.SendV6Packet(nil, h)
 			},
 			checker: func(t *testing.T, c *context.Context, srcPort, mss uint16) {
-				v := c.GetV6Packet()
+				v := c.GetV6PacketNow()
 				defer v.Release()
 				checker.IPv6(t, v, checker.TCP(
 					checker.DstPort(srcPort),
@@ -1481,25 +1425,9 @@ func listenAndAccept(t *testing.T, c *context.Context, cookieEnabled bool) tcpip
 		t.Fatal("Listen failed:", err)
 	}
 
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
-
 	executeHandshake(t, c, context.TestPort, cookieEnabled)
 
-	ep, _, err := c.EP.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		select {
-		case <-ch:
-			ep, _, err = c.EP.Accept(nil)
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
-	if err != nil {
-		t.Fatalf("Accept failed: %s", err)
-	}
-	return ep
+	return c.Accept(c.EP)
 }
 
 // TestAcceptedInheritsDelayOption tests that an accepted endpoint inherits the
@@ -1634,7 +1562,7 @@ func TestSendRstOnListenerRxSynAckV6(t *testing.T) {
 		AckNum:  200,
 	})
 
-	v := c.GetV6Packet()
+	v := c.GetV6PacketNow()
 	defer v.Release()
 	checker.IPv6(t, v, checker.TCP(
 		checker.DstPort(context.TestPort),
@@ -1661,38 +1589,9 @@ func TestNoSynCookieWithoutOverflow(t *testing.T) {
 		t.Fatal("Listen failed:", err)
 	}
 
-	doOne := func(portIndex int) {
-		// Try to accept the connection.
-		we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-		c.WQ.EventRegister(&we)
-		defer c.WQ.EventUnregister(&we)
-
-		_, _ = executeHandshake(t, c, context.TestPort+uint16(portIndex), false /* synCookiesInUse */)
-
-		_, _, err := c.EP.Accept(nil)
-		if err == nil {
-			return
-		}
-		switch {
-		case cmp.Equal(&tcpip.ErrWouldBlock{}, err):
-			{
-				select {
-				case <-ch:
-					_, _, err = c.EP.Accept(nil)
-					if err != nil {
-						t.Fatalf("Accept failed: %s", err)
-					}
-				case <-time.After(1 * time.Second):
-					t.Fatalf("Timed out waiting for accept")
-				}
-			}
-		default:
-			t.Fatalf("Accept failed: %s", err)
-		}
-	}
-
 	for i := 0; i < backlog*5; i++ {
-		doOne(i)
+		executeHandshake(t, c, context.TestPort+uint16(i), false /* synCookiesInUse */)
+		c.Accept(c.EP)
 	}
 }
 
@@ -1759,7 +1658,8 @@ func TestNoSynCookieOnFailedHandshakes(t *testing.T) {
 			AckNum:  iss + 1,
 			RcvWnd:  0,
 		})
-
+		// Let the stack abort the handshake before the next SYN.
+		c.DrainProcessors()
 	}
 
 	for i := 0; i < backlog*5; i++ {
@@ -1851,7 +1751,7 @@ func TestTCPAckBeforeAcceptV6(t *testing.T) {
 			})
 
 			// Receive ACK for the data we sent.
-			v := c.GetV6Packet()
+			v := c.GetV6PacketNow()
 			defer v.Release()
 			checker.IPv6(t, v, checker.TCP(
 				checker.DstPort(context.TestPort),
@@ -1914,7 +1814,7 @@ func TestSendRstOnListenerRxAckV6(t *testing.T) {
 		AckNum:  200,
 	})
 
-	v := c.GetV6Packet()
+	v := c.GetV6PacketNow()
 	defer v.Release()
 	checker.IPv6(t, v, checker.TCP(
 		checker.DstPort(context.TestPort),
@@ -2066,14 +1966,7 @@ func TestListenCloseWhileConnect(t *testing.T) {
 		t.Fatal("Listen failed:", err)
 	}
 
-	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&waitEntry)
-	defer c.WQ.EventUnregister(&waitEntry)
-
 	executeHandshake(t, c, context.TestPort, true /* synCookiesInUse */)
-	// Wait for the new endpoint created because of handshake to be delivered
-	// to the listening endpoint's accept queue.
-	<-notifyCh
 
 	// Close the listening endpoint.
 	c.EP.Close()
@@ -2171,7 +2064,7 @@ func TestTrafficClassV6(t *testing.T) {
 	}
 
 	// Check that data is received.
-	b := c.GetV6Packet()
+	b := c.GetV6PacketNow()
 	defer b.Release()
 	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
 	checker.IPv6(t, b,
@@ -2382,11 +2275,7 @@ func TestSynSent(t *testing.T) {
 			}
 
 			// Wait for receive to be notified.
-			select {
-			case <-ch:
-			case <-time.After(3 * time.Second):
-				t.Fatal("timed out waiting for packet to arrive")
-			}
+			<-ch
 
 			ept := endpointTester{c.EP}
 			if test.reset {
@@ -2443,8 +2332,8 @@ func TestOutOfOrderReceive(t *testing.T) {
 	),
 	)
 
-	// Wait 200ms and check that no data has been received.
-	time.Sleep(200 * time.Millisecond)
+	// Check that no data has been received.
+	c.DrainProcessors()
 	ept.CheckReadError(t, &tcpip.ErrWouldBlock{})
 
 	// Send the first 3 bytes now.
@@ -2458,7 +2347,7 @@ func TestOutOfOrderReceive(t *testing.T) {
 	})
 
 	// Receive data.
-	read := ept.CheckReadFull(t, 6, ch, 5*time.Second)
+	read := ept.CheckReadFull(t, 6, ch)
 
 	// Check that we received the data in proper order.
 	if !bytes.Equal(data, read) {
@@ -2583,11 +2472,7 @@ func TestRstOnCloseWithUnreadData(t *testing.T) {
 	})
 
 	// Wait for receive to be notified.
-	select {
-	case <-ch:
-	case <-time.After(3 * time.Second):
-		t.Fatalf("Timed out waiting for data to arrive")
-	}
+	<-ch
 
 	// Check that ACK is received, this happens regardless of the read.
 	v := c.GetPacket()
@@ -2654,11 +2539,7 @@ func TestRstOnCloseWithUnreadDataFinConvertRst(t *testing.T) {
 	})
 
 	// Wait for receive to be notified.
-	select {
-	case <-ch:
-	case <-time.After(3 * time.Second):
-		t.Fatalf("Timed out waiting for data to arrive")
-	}
+	<-ch
 
 	// Check that ACK is received, this happens regardless of the read.
 	v := c.GetPacket()
@@ -2775,11 +2656,7 @@ func TestFullWindowReceive(t *testing.T) {
 	})
 
 	// Wait for receive to be notified.
-	select {
-	case <-ch:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("Timed out waiting for data to arrive")
-	}
+	<-ch
 
 	// Check that data is acknowledged, and window goes to zero.
 	b := c.GetPacket()
@@ -2926,7 +2803,9 @@ func TestSmallReceiveBufferReadiness(t *testing.T) {
 					case <-serverCh:
 						continue
 					case <-time.After(100 * time.Millisecond):
-						// Well and truly full.
+						// The queues are probably full. If they are not, the
+						// writes below also pass, so a slow machine cannot
+						// make the test fail.
 						t.Logf("send and receive queues are full")
 					}
 				default:
@@ -2955,18 +2834,8 @@ func TestSmallReceiveBufferReadiness(t *testing.T) {
 							t.Logf("wrote %d bytes", n)
 							total += n
 						case *tcpip.ErrWouldBlock:
-							for {
-								t.Logf("waiting on server")
-								select {
-								case <-serverCh:
-								case <-time.After(time.Second):
-									if readiness := server.Readiness(waiter.WritableEvents); readiness != 0 {
-										t.Logf("server.Readiness(%b) = %b but channel not signaled", waiter.WritableEvents, readiness)
-									}
-									continue
-								}
-								break
-							}
+							t.Logf("waiting on server")
+							<-serverCh
 						default:
 							return fmt.Errorf("server.Write failed: %s", err)
 						}
@@ -2996,18 +2865,8 @@ func TestSmallReceiveBufferReadiness(t *testing.T) {
 						case *tcpip.ErrClosedForReceive:
 							return nil
 						case *tcpip.ErrWouldBlock:
-							for {
-								t.Logf("waiting on client")
-								select {
-								case <-clientCh:
-								case <-time.After(time.Second):
-									if readiness := client.Readiness(waiter.ReadableEvents); readiness != 0 {
-										return fmt.Errorf("client.Readiness(%b) = %b but channel not signaled", waiter.ReadableEvents, readiness)
-									}
-									continue
-								}
-								break
-							}
+							t.Logf("waiting on client")
+							<-clientCh
 						default:
 							return fmt.Errorf("client.Write failed: %s", err)
 						}
@@ -3296,13 +3155,12 @@ func TestAcceptedEndpointInheritsReceiveBufferAutoTuningDisabled(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			clock := faketime.NewManualClock()
 			c := context.NewWithOpts(t, context.Options{
 				EnableV4: true,
 				MTU:      e2e.DefaultMTU,
-				Clock:    clock,
 			})
 			defer c.Cleanup()
+			clock := c.Clock()
 
 			delay := tcpip.TCPDelayedACKEnabled(false)
 			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
@@ -3353,18 +3211,7 @@ func TestAcceptedEndpointInheritsReceiveBufferAutoTuningDisabled(t *testing.T) {
 				WS:  4,
 			}, 0 /* delay */)
 
-			we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-			listenerWQ.EventRegister(&we)
-			defer listenerWQ.EventUnregister(&we)
-
-			accepted, _, err := listener.Accept(nil)
-			if _, ok := err.(*tcpip.ErrWouldBlock); ok {
-				<-ch
-				accepted, _, err = listener.Accept(nil)
-			}
-			if err != nil {
-				t.Fatalf("Accept failed: %v", err)
-			}
+			accepted := c.Accept(listener)
 			defer accepted.Close()
 
 			if got := accepted.SocketOptions().GetReceiveBufferSize(); got != tc.wantInitialBufSize {
@@ -3518,10 +3365,6 @@ func TestSynCookieReceiveWindowTracksListenerBuffer(t *testing.T) {
 			synAckHdr := header.TCP(header.IPv4(synAck.AsSlice()).Payload())
 			cookieSeq := seqnum.Value(synAckHdr.SequenceNumber())
 
-			we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-			listenerWQ.EventRegister(&we)
-			defer listenerWQ.EventUnregister(&we)
-
 			c.SendPacket(nil, &context.Headers{
 				SrcPort: context.TestPort,
 				DstPort: context.StackPort,
@@ -3531,14 +3374,7 @@ func TestSynCookieReceiveWindowTracksListenerBuffer(t *testing.T) {
 				RcvWnd:  30000,
 			})
 
-			accepted, _, err := listener.Accept(nil)
-			if _, ok := err.(*tcpip.ErrWouldBlock); ok {
-				<-ch
-				accepted, _, err = listener.Accept(nil)
-			}
-			if err != nil {
-				t.Fatalf("Accept failed: %v", err)
-			}
+			accepted := c.Accept(listener)
 			defer accepted.Close()
 
 			if got := accepted.SocketOptions().GetReceiveBufferSize(); got != smallBufSize {
@@ -3721,11 +3557,7 @@ func TestNoWindowShrinking(t *testing.T) {
 	})
 
 	// Wait for receive to be notified.
-	select {
-	case <-ch:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("Timed out waiting for data to arrive")
-	}
+	<-ch
 
 	// Read the 1 byte payload we just sent.
 	if got, want := payload, ept.CheckRead(t); !bytes.Equal(got, want) {
@@ -3803,7 +3635,7 @@ func TestNoWindowShrinking(t *testing.T) {
 	)
 
 	// Receive data and check it.
-	read := ept.CheckReadFull(t, len(data), ch, 5*time.Second)
+	read := ept.CheckReadFull(t, len(data), ch)
 	if !bytes.Equal(data, read) {
 		t.Fatalf("got data = %v, want = %v", read, data)
 	}
@@ -3865,9 +3697,9 @@ func TestSimpleSend(t *testing.T) {
 }
 
 func TestZeroWindowSend(t *testing.T) {
-	clock := faketime.NewManualClock()
-	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU})
 	defer c.Cleanup()
+	clock := c.Clock()
 
 	c.CreateConnected(context.TestInitialSequenceNumber, 0 /* rcvWnd */, -1 /* epRcvBuf */)
 
@@ -3887,16 +3719,7 @@ func TestZeroWindowSend(t *testing.T) {
 	write(data[1:])
 
 	// The second write must not move the first probe's deadline.
-	clock.Advance(info.RTO - info.RTO/2 - time.Nanosecond)
-	if b := c.GetPacketNonBlocking(); b != nil {
-		b.Release()
-		t.Fatal("zero-window probe before the original deadline")
-	}
-	clock.Advance(time.Nanosecond)
-	b := c.GetPacketNonBlocking()
-	if b == nil {
-		t.Fatal("no zero-window probe at the original deadline")
-	}
+	b := c.GetPacketAfter(info.RTO - info.RTO/2)
 	defer b.Release()
 	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
 	checker.IPv4(t, b,
@@ -3920,7 +3743,7 @@ func TestZeroWindowSend(t *testing.T) {
 	})
 
 	// Check that data is received.
-	b = c.GetPacket()
+	b = c.GetPacketNow()
 	defer b.Release()
 	checker.IPv4(t, b,
 		checker.PayloadLen(len(data)+header.TCPMinimumSize),
@@ -4044,25 +3867,7 @@ func TestScaledWindowAccept(t *testing.T) {
 	// wndScale expected is 3 as 65535 * 3 * 2 < 65535 * 2^3 but > 65535 *2 *2
 	c.PassiveConnectWithOptions(100, 3 /* wndScale */, header.TCPSynOptions{MSS: e2e.DefaultIPv4MSS}, 0 /* delay */)
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.EP = c.Accept(ep)
 
 	data := []byte{1, 2, 3}
 	var r bytes.Reader
@@ -4117,25 +3922,7 @@ func TestNonScaledWindowAccept(t *testing.T) {
 	// should not carry the window scaling option.
 	c.PassiveConnect(100, -1, header.TCPSynOptions{MSS: e2e.DefaultIPv4MSS})
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.EP = c.Accept(ep)
 
 	data := []byte{1, 2, 3}
 	var r bytes.Reader
@@ -4238,10 +4025,7 @@ func TestZeroScaledWindowReceive(t *testing.T) {
 	// Releasing one segment leaves the available window below the reopening
 	// threshold. A probe must still see a zero window.
 	read(segmentSize)
-	if pkt := c.GetPacketNonBlocking(); pkt != nil {
-		pkt.Release()
-		t.Fatal("unexpected ACK below the window reopening threshold")
-	}
+	c.CheckNoPacketNow("unexpected ACK below the window reopening threshold")
 	c.SendPacket([]byte{0}, &context.Headers{
 		SrcPort: context.TestPort,
 		DstPort: c.Port,
@@ -4533,7 +4317,6 @@ func TestMSSNotDelayed(t *testing.T) {
 				c := context.NewWithOpts(t, context.Options{
 					EnableV4: true,
 					MTU:      e2e.DefaultMTU,
-					Clock:    faketime.NewManualClock(),
 				})
 				defer c.Cleanup()
 				c.SetGSOEnabled(gso)
@@ -4561,7 +4344,7 @@ func TestMSSNotDelayed(t *testing.T) {
 
 					// Read each write before issuing the next, preventing GSO from
 					// coalescing them into a larger packet that bypasses the check.
-					packet := c.GetPacket()
+					packet := c.GetPacketNow()
 					defer packet.Release()
 					checker.IPv4(t, packet,
 						checker.PayloadLen(len(data)+header.TCPMinimumSize),
@@ -4609,13 +4392,10 @@ func TestMinshallPartialSegment(t *testing.T) {
 			{name: "cork-expired", expireCork: true},
 		} {
 			t.Run(fmt.Sprintf("gso=%t/%s", gso, test.name), func(t *testing.T) {
-				clock := faketime.NewManualClock()
 				acknowledged := make(chan seqnum.Value, 16)
 				c := context.NewWithOpts(t, context.Options{
 					EnableV4: true,
 					MTU:      e2e.DefaultMTU,
-					// Keep timers stopped except for the explicit CORK expiry below.
-					Clock: clock,
 					Probe: func(state *tcp.TCPEndpointState) {
 						select {
 						case acknowledged <- state.Sender.SndUna:
@@ -4624,6 +4404,8 @@ func TestMinshallPartialSegment(t *testing.T) {
 					},
 				})
 				defer c.Cleanup()
+				// Timers are stopped except for the explicit CORK expiry below.
+				clock := c.Clock()
 				c.SetGSOEnabled(gso)
 				c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */, []byte{
 					header.TCPOptionMSS, 4, byte(maxPayload / 256), byte(maxPayload % 256),
@@ -4650,7 +4432,7 @@ func TestMinshallPartialSegment(t *testing.T) {
 						if !gso {
 							packetSize = min(packetSize, maxPayload)
 						}
-						c.ReceiveAndCheckPacket(data, received, packetSize)
+						c.ReceiveNowAndCheckPacketWithOptions(data, received, packetSize, 0)
 						received += packetSize
 						size -= packetSize
 					}
@@ -4669,16 +4451,7 @@ func TestMinshallPartialSegment(t *testing.T) {
 					t.Helper()
 					c.SendAck(seqnum.Value(context.TestInitialSequenceNumber).Add(1), count)
 					want := c.IRS.Add(1 + seqnum.Size(count))
-					deadline := time.After(5 * time.Second)
-					for {
-						select {
-						case got := <-acknowledged:
-							if got == want {
-								return
-							}
-						case <-deadline:
-							t.Fatalf("ACK of %d bytes was not processed", count)
-						}
+					for <-acknowledged != want {
 					}
 				}
 
@@ -4789,11 +4562,11 @@ func TestPartialSegmentDelayed(t *testing.T) {
 							want = test.wantNoDelayGSO
 						}
 					}
+					// No timer may send or retransmit data for these assertions, so
+					// the clock must not move.
 					c := context.NewWithOpts(t, context.Options{
 						EnableV4: true,
 						MTU:      e2e.DefaultMTU,
-						// No timer may send or retransmit data for these assertions.
-						Clock: faketime.NewManualClock(),
 					})
 					defer c.Cleanup()
 					c.SetGSOEnabled(gso)
@@ -4821,7 +4594,7 @@ func TestPartialSegmentDelayed(t *testing.T) {
 							if !gso {
 								packetSize = min(packetSize, maxPayload)
 							}
-							c.ReceiveAndCheckPacket(data, received, packetSize)
+							c.ReceiveNowAndCheckPacketWithOptions(data, received, packetSize, 0)
 							received += packetSize
 							size -= packetSize
 						}
@@ -4930,11 +4703,11 @@ func TestDefaultTTL(t *testing.T) {
 
 			checkTTL := func(ttl uint8) {
 				if test.protoNum == ipv4.ProtocolNumber {
-					v := c.GetPacket()
+					v := c.GetPacketNow()
 					defer v.Release()
 					checker.IPv4(t, v, checker.TTL(ttl))
 				} else {
-					v := c.GetV6Packet()
+					v := c.GetV6PacketNow()
 					defer v.Release()
 					checker.IPv6(t, v, checker.TTL(ttl))
 				}
@@ -4949,6 +4722,7 @@ func TestDefaultTTL(t *testing.T) {
 			}
 
 			// Receive retransmitted SYN packet.
+			c.Wait(tcp.InitialRTO)
 			checkTTL(uint8(newDefaultTTL))
 		})
 	}
@@ -4999,7 +4773,7 @@ func TestSetTTL(t *testing.T) {
 						defer v.Release()
 						checker.IPv4(t, v, checker.TTL(wantTTL))
 					} else {
-						v := c.GetV6Packet()
+						v := c.GetV6PacketNow()
 						defer v.Release()
 						checker.IPv6(t, v, checker.TTL(wantTTL))
 					}
@@ -5072,25 +4846,7 @@ func TestPassiveSendMSSLessThanMTU(t *testing.T) {
 	// Do 3-way handshake.
 	c.PassiveConnect(maxPayload, -1, header.TCPSynOptions{MSS: mtu - header.IPv4MinimumSize - header.TCPMinimumSize})
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.EP = c.Accept(ep)
 
 	// Check that data gets properly segmented.
 	e2e.CheckBrokenUpWrite(t, c, maxPayload)
@@ -5126,25 +4882,7 @@ func TestSynCookiePassiveSendMSSLessThanMTU(t *testing.T) {
 	// Do 3-way handshake.
 	c.PassiveConnect(maxPayload, -1, header.TCPSynOptions{MSS: mtu - header.IPv4MinimumSize - header.TCPMinimumSize})
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.EP = c.Accept(ep)
 
 	// Check that data gets properly segmented.
 	e2e.CheckBrokenUpWrite(t, c, maxPayload)
@@ -5196,7 +4934,6 @@ func TestSynOptionsOnActiveConnect(t *testing.T) {
 	c.IRS = seqnum.Value(tcpHdr.SequenceNumber())
 
 	// Wait for retransmit.
-	time.Sleep(1 * time.Second)
 	v := c.GetPacket()
 	defer v.Release()
 	checker.IPv4(t, v, checker.TCP(
@@ -5231,13 +4968,9 @@ func TestSynOptionsOnActiveConnect(t *testing.T) {
 	)
 
 	// Wait for connection to be established.
-	select {
-	case <-ch:
-		if err := c.EP.LastError(); err != nil {
-			t.Fatalf("Connect failed: %s", err)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for connection")
+	<-ch
+	if err := c.EP.LastError(); err != nil {
+		t.Fatalf("Connect failed: %s", err)
 	}
 }
 
@@ -5260,12 +4993,9 @@ func TestCloseListener(t *testing.T) {
 		t.Fatalf("Listen failed: %s", err)
 	}
 
-	// Close the listener and measure how long it takes.
-	t0 := time.Now()
+	// The clock never moves, so Close returns only if it does not wait for
+	// a timer or for the peer.
 	ep.Close()
-	if diff := time.Since(t0); diff > 3*time.Second {
-		t.Fatalf("Took too long to close: %s", diff)
-	}
 }
 
 func TestReceiveOnResetConnection(t *testing.T) {
@@ -5284,54 +5014,20 @@ func TestReceiveOnResetConnection(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	// Try to read.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
+	c.DrainProcessors()
+	ept := endpointTester{c.EP}
+	ept.CheckReadError(t, &tcpip.ErrConnectionReset{})
 
-loop:
-	for {
-		switch _, err := c.EP.Read(io.Discard, tcpip.ReadOptions{}); err.(type) {
-		case *tcpip.ErrWouldBlock:
-			<-ch
-			// Expect the state to be StateError and subsequent Reads to fail with HardError.
-			_, err := c.EP.Read(io.Discard, tcpip.ReadOptions{})
-			if d := cmp.Diff(&tcpip.ErrConnectionReset{}, err); d != "" {
-				t.Fatalf("c.EP.Read() mismatch (-want +got):\n%s", d)
-			}
-			break loop
-		case *tcpip.ErrConnectionReset:
-			break loop
-		default:
-			t.Fatalf("got c.EP.Read(nil) = %v, want = %s", err, &tcpip.ErrConnectionReset{})
-		}
+	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateError; got != want {
+		t.Fatalf("got State() = %s, want %s", got, want)
 	}
 
-	if tcp.EndpointState(c.EP.State()) != tcp.StateError {
-		t.Fatalf("got EP state is not StateError")
-	}
-
-	checkValid := func() []error {
-		var errors []error
-		if got := c.Stack().Stats().TCP.EstablishedResets.Value(); got != 1 {
-			errors = append(errors, fmt.Errorf("got stats.TCP.EstablishedResets.Value() = %d, want = 1", got))
-		}
-		if got := c.Stack().Stats().TCP.CurrentEstablished.Value(); got != 0 {
-			errors = append(errors, fmt.Errorf("got stats.TCP.CurrentEstablished.Value() = %d, want = 0", got))
-		}
-		if got := c.Stack().Stats().TCP.CurrentConnected.Value(); got != 0 {
-			errors = append(errors, fmt.Errorf("got stats.TCP.CurrentConnected.Value() = %d, want = 0", got))
-		}
-		return errors
-	}
-
-	start := time.Now()
-	for time.Since(start) < time.Minute && len(checkValid()) > 0 {
-		time.Sleep(50 * time.Millisecond)
-	}
-	for _, err := range checkValid() {
-		t.Error(err)
-	}
+	tcpStats := c.Stack().Stats().TCP
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.EstablishedResets", Stat: tcpStats.EstablishedResets, Want: 1},
+		{Name: "stats.TCP.CurrentEstablished", Stat: tcpStats.CurrentEstablished, Want: 0},
+		{Name: "stats.TCP.CurrentConnected", Stat: tcpStats.CurrentConnected, Want: 0},
+	})
 }
 
 func TestSendOnResetConnection(t *testing.T) {
@@ -5351,7 +5047,7 @@ func TestSendOnResetConnection(t *testing.T) {
 	})
 
 	// Wait for the RST to be received.
-	time.Sleep(1 * time.Second)
+	c.DrainProcessors()
 
 	// Try to write.
 	var r bytes.Reader
@@ -5359,6 +5055,26 @@ func TestSendOnResetConnection(t *testing.T) {
 	_, err := c.EP.Write(&r, tcpip.WriteOptions{})
 	if d := cmp.Diff(&tcpip.ErrConnectionReset{}, err); d != "" {
 		t.Fatalf("c.EP.Write(...) mismatch (-want +got):\n%s", d)
+	}
+}
+
+// checkClosedAfter checks that notifyCh, which receives EventHUp, is notified
+// when d has passed on the clock of c, and not before.
+func checkClosedAfter(t *testing.T, c *context.Context, notifyCh <-chan struct{}, d time.Duration) {
+	t.Helper()
+	c.Wait(d - time.Nanosecond)
+	c.DrainProcessors()
+	select {
+	case <-notifyCh:
+		t.Fatalf("connection closed in less than %s", d)
+	default:
+	}
+	c.Wait(time.Nanosecond)
+	c.DrainProcessors()
+	select {
+	case <-notifyCh:
+	default:
+		t.Fatalf("connection still alive after %s", d)
 	}
 }
 
@@ -5394,19 +5110,20 @@ func TestMaxRetransmitsTimeout(t *testing.T) {
 	}
 
 	// Expect first transmit and MaxRetries retransmits.
-	for i := 0; i < numRetries+1; i++ {
-		v := c.GetPacket()
+	packets := []*buffer.View{c.GetPacketNow()}
+	rto := initRTO
+	for i := 0; i < numRetries; i++ {
+		packets = append(packets, c.GetPacketAfter(rto))
+		rto *= 2
+	}
+	for _, v := range packets {
 		defer v.Release()
 		checker.IPv4(t, v, checker.TCP(
 			checker.DstPort(context.TestPort),
 			checker.TCPFlags(header.TCPFlagAck|header.TCPFlagPsh),
 		))
 	}
-	select {
-	case <-notifyCh:
-	case <-time.After((2 << numRetries) * initRTO):
-		t.Fatalf("connection still alive after maximum retransmits.\n")
-	}
+	checkClosedAfter(t, c, notifyCh, rto)
 
 	// Send an ACK and expect a RST as the connection would have been closed.
 	c.SendPacket(nil, &context.Headers{
@@ -5435,7 +5152,7 @@ func TestMaxRTO(t *testing.T) {
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
 
-	rto := 1 * time.Second
+	const rto = tcp.InitialRTO * 3 / 2
 	minRTOOpt := tcpip.TCPMinRTOOption(rto / 2)
 	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &minRTOOpt); err != nil {
 		t.Fatalf("SetTransportProtocolOption(%d, &%T(%d)): %s", tcp.ProtocolNumber, minRTOOpt, minRTOOpt, err)
@@ -5460,25 +5177,15 @@ func TestMaxRTO(t *testing.T) {
 		checker.DstPort(context.TestPort),
 		checker.TCPFlagsMatch(header.TCPFlagAck, ^header.TCPFlagPsh),
 	))
-	const numRetransmits = 2
-	for i := 0; i < numRetransmits; i++ {
-		start := time.Now()
-		v := c.GetPacket()
+	// There is no RTT sample, so the first interval is the initial RTO. Twice
+	// that exceeds rto.
+	for _, interval := range []time.Duration{tcp.InitialRTO, rto, rto} {
+		v := c.GetPacketAfter(interval)
 		defer v.Release()
 		checker.IPv4(t, v, checker.TCP(
 			checker.DstPort(context.TestPort),
 			checker.TCPFlagsMatch(header.TCPFlagAck, ^header.TCPFlagPsh),
 		))
-		if elapsed := time.Since(start); elapsed.Round(time.Second).Seconds() != rto.Seconds() {
-			newRto := float64(rto / time.Millisecond)
-			if i == 0 {
-				newRto /= 2
-			}
-			curRto := float64(elapsed.Round(time.Millisecond).Milliseconds())
-			if math.Abs(newRto-curRto) > 10 {
-				t.Errorf("Retransmit interval not capped to RTO(%v). %v", newRto, curRto)
-			}
-		}
 	}
 }
 
@@ -5514,6 +5221,26 @@ func TestZeroSizedWriteRetransmit(t *testing.T) {
 	}
 }
 
+// countingReader is an io.Reader that fills each read with the next value of a
+// counter that starts at 1.
+type countingReader struct {
+	mu sync.Mutex
+	n  uint64
+}
+
+// Read implements io.Reader.Read.
+func (r *countingReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	r.n++
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], r.n)
+	r.mu.Unlock()
+	for i := range p {
+		p[i] = b[i%len(b)]
+	}
+	return len(p), nil
+}
+
 // TestRetransmitIPv4IDUniqueness tests that the IPv4 Identification field is
 // unique on retransmits.
 func TestRetransmitIPv4IDUniqueness(t *testing.T) {
@@ -5525,7 +5252,14 @@ func TestRetransmitIPv4IDUniqueness(t *testing.T) {
 		{"512Bytes", 512},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := context.New(t, e2e.DefaultMTU)
+			// The stack draws each IPv4 ID from SecureRNG. Each read from
+			// countingReader returns a new value, so an equal ID is a reused
+			// ID, not a random collision.
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4:  true,
+				MTU:       e2e.DefaultMTU,
+				SecureRNG: &countingReader{},
+			})
 			defer c.Cleanup()
 
 			minRTOOpt := tcpip.TCPMinRTOOption(time.Second)
@@ -6183,12 +5917,11 @@ func TestReceivedValidSegmentCountIncrement(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	if got := stats.TCP.ValidSegmentsReceived.Value(); got != want {
-		t.Errorf("got stats.TCP.ValidSegmentsReceived.Value() = %d, want = %d", got, want)
-	}
-	if got := c.EP.Stats().(*tcp.Stats).SegmentsReceived.Value(); got != want {
-		t.Errorf("got EP stats Stats.SegmentsReceived = %d, want = %d", got, want)
-	}
+	epStats := c.EP.Stats().(*tcp.Stats)
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.ValidSegmentsReceived", Stat: stats.TCP.ValidSegmentsReceived, Want: want},
+		{Name: "EP stats SegmentsReceived", Stat: &epStats.SegmentsReceived, Want: want},
+	})
 	// Ensure there were no errors during handshake. If these stats have
 	// incremented, then the connection should not have been established.
 	if got := c.EP.Stats().(*tcp.Stats).SendErrors.NoRoute.Value(); got != 0 {
@@ -6218,12 +5951,11 @@ func TestReceivedInvalidSegmentCountIncrement(t *testing.T) {
 	segbuf := buffer.MakeWithData(tcpbuf)
 	c.SendSegment(segbuf)
 
-	if got := stats.TCP.InvalidSegmentsReceived.Value(); got != want {
-		t.Errorf("got stats.TCP.InvalidSegmentsReceived.Value() = %d, want = %d", got, want)
-	}
-	if got := c.EP.Stats().(*tcp.Stats).ReceiveErrors.MalformedPacketsReceived.Value(); got != want {
-		t.Errorf("got EP Stats.ReceiveErrors.MalformedPacketsReceived stats = %d, want = %d", got, want)
-	}
+	epStats := c.EP.Stats().(*tcp.Stats)
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.InvalidSegmentsReceived", Stat: stats.TCP.InvalidSegmentsReceived, Want: want},
+		{Name: "EP stats ReceiveErrors.MalformedPacketsReceived", Stat: &epStats.ReceiveErrors.MalformedPacketsReceived, Want: want},
+	})
 }
 
 func TestReceivedIncorrectChecksumIncrement(t *testing.T) {
@@ -6251,12 +5983,11 @@ func TestReceivedIncorrectChecksumIncrement(t *testing.T) {
 	defer segbuf.Release()
 	c.SendSegment(buffer.MakeWithData(tcpbuf))
 
-	if got := stats.TCP.ChecksumErrors.Value(); got != want {
-		t.Errorf("got stats.TCP.ChecksumErrors.Value() = %d, want = %d", got, want)
-	}
-	if got := c.EP.Stats().(*tcp.Stats).ReceiveErrors.ChecksumErrors.Value(); got != want {
-		t.Errorf("got EP stats Stats.ReceiveErrors.ChecksumErrors = %d, want = %d", got, want)
-	}
+	epStats := c.EP.Stats().(*tcp.Stats)
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.ChecksumErrors", Stat: stats.TCP.ChecksumErrors, Want: want},
+		{Name: "EP stats ReceiveErrors.ChecksumErrors", Stat: &epStats.ReceiveErrors.ChecksumErrors, Want: want},
+	})
 }
 
 func TestReceivedSegmentQueuing(t *testing.T) {
@@ -6377,20 +6108,15 @@ func TestReadAfterClosedState(t *testing.T) {
 		),
 	)
 
-	// Give the stack the chance to transition to closed state from
-	// TIME_WAIT.
-	time.Sleep(tcpTimeWaitTimeout * 2)
+	// End TIME_WAIT, which moves the socket to CLOSED.
+	c.Wait(tcpTimeWaitTimeout)
 
 	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateClose; got != want {
 		t.Errorf("unexpected endpoint state: want %s, got %s", want, got)
 	}
 
 	// Wait for receive to be notified.
-	select {
-	case <-ch:
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for data to arrive")
-	}
+	<-ch
 
 	// Check that peek works.
 	var peekBuf bytes.Buffer
@@ -6510,8 +6236,7 @@ func TestReusePort(t *testing.T) {
 // reuse delay. It returns an ACK from the peer on the old connection.
 func timeWaitReuseContext(t *testing.T, port uint16, timestamps bool) (*context.Context, context.Headers) {
 	t.Helper()
-	clock := faketime.NewManualClock()
-	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU})
 	t.Cleanup(c.Cleanup)
 
 	twReuse := tcpip.TCPTimeWaitReuseOption(tcpip.TCPTimeWaitReuseGlobal)
@@ -6525,7 +6250,7 @@ func timeWaitReuseContext(t *testing.T, port uint16, timestamps bool) (*context.
 	peer := c.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{TS: timestamps, WS: -1})
 	c.EP.Close()
 
-	fin := c.GetPacket()
+	fin := c.GetPacketNow()
 	defer fin.Release()
 	checker.IPv4(t, fin, checker.TCP(
 		checker.SrcPort(port),
@@ -6547,16 +6272,15 @@ func timeWaitReuseContext(t *testing.T, port uint16, timestamps bool) (*context.
 		h.TCPOpts = ts[:]
 	}
 	c.SendPacket(nil, &h)
-	ack := c.GetPacket()
+	ack := c.GetPacketNow()
 	defer ack.Release()
 	checker.IPv4(t, ack, checker.TCP(checker.TCPFlags(header.TCPFlagAck), checker.TCPAckNum(uint32(h.SeqNum+1))))
 	// The receiver sends the final ACK before it enters TIME_WAIT.
-	c.Stack().Pause()
-	c.Stack().Resume()
+	c.DrainProcessors()
 	if got := tcp.EndpointState(c.EP.State()); got != tcp.StateTimeWait {
 		t.Fatalf("state after FIN = %s, want TIME_WAIT", got)
 	}
-	clock.Advance(time.Second)
+	c.Clock().Advance(time.Second)
 	h.Flags = header.TCPFlagAck
 	return c, h
 }
@@ -6839,7 +6563,7 @@ func TestSelfConnect(t *testing.T) {
 	waitEntry, notifyCh = waiter.NewChannelEntry(waiter.ReadableEvents)
 	wq.EventRegister(&waitEntry)
 	ept := endpointTester{ep}
-	rd := ept.CheckReadFull(t, len(data), notifyCh, 5*time.Second)
+	rd := ept.CheckReadFull(t, len(data), notifyCh)
 
 	if !bytes.Equal(data, rd) {
 		t.Fatalf("got data = %v, want = %v", rd, data)
@@ -7070,7 +6794,7 @@ func TestPathMTUDiscovery(t *testing.T) {
 }
 
 func TestTCPEndpointProbe(t *testing.T) {
-	invoked := make(chan struct{})
+	invoked := make(chan struct{}, 1)
 	var port uint16
 	probe := func(state *tcp.TCPEndpointState) {
 		// Validate that the endpoint ID is what we expect.
@@ -7078,19 +6802,19 @@ func TestTCPEndpointProbe(t *testing.T) {
 		// We don't do an extensive validation of every field but a
 		// basic sanity test.
 		if got, want := state.ID.Local.Addr(), netip.Addr(context.StackAddr); got != want {
-			t.Fatalf("got LocalAddress: %q, want: %q", got, want)
+			t.Errorf("got LocalAddress: %q, want: %q", got, want)
 		}
 		if got, want := state.ID.Local.Port(), port; got != want {
-			t.Fatalf("got LocalPort: %d, want: %d", got, want)
+			t.Errorf("got LocalPort: %d, want: %d", got, want)
 		}
 		if got, want := state.ID.Remote.Addr(), netip.Addr(context.TestAddr); got != want {
-			t.Fatalf("got RemoteAddress: %q, want: %q", got, want)
+			t.Errorf("got RemoteAddress: %q, want: %q", got, want)
 		}
 		if got, want := state.ID.Remote.Port(), uint16(context.TestPort); got != want {
-			t.Fatalf("got RemotePort: %d, want: %d", got, want)
+			t.Errorf("got RemotePort: %d, want: %d", got, want)
 		}
 
-		invoked <- struct{}{}
+		e2e.TrySend(invoked, struct{}{})
 	}
 
 	c := context.NewWithProbe(t, 1500, probe)
@@ -7110,11 +6834,7 @@ func TestTCPEndpointProbe(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	select {
-	case <-invoked:
-	case <-time.After(100 * time.Millisecond):
-		t.Fatalf("TCP Probe function was not called")
-	}
+	e2e.ProbeResult(t, c, invoked)
 }
 
 func TestStackSetCongestionControl(t *testing.T) {
@@ -7286,7 +7006,7 @@ func TestKeepalive(t *testing.T) {
 	// connection stays alive after 5.
 	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
 	for i := 0; i < 10; i++ {
-		b := c.GetPacket()
+		b := c.GetPacketAfter(keepAliveIdle)
 		defer b.Release()
 		checker.IPv4(t, b,
 			checker.TCP(
@@ -7309,6 +7029,7 @@ func TestKeepalive(t *testing.T) {
 	}
 
 	// Check that the connection is still alive.
+	c.DrainProcessors()
 	ept := endpointTester{c.EP}
 	ept.CheckReadError(t, &tcpip.ErrWouldBlock{})
 
@@ -7363,8 +7084,10 @@ func TestKeepalive(t *testing.T) {
 
 	// Now receive 5 keepalives, but don't ACK them. The connection
 	// should be reset after 5.
+	wait := keepAliveIdle
 	for i := 0; i < 5; i++ {
-		b = c.GetPacket()
+		b = c.GetPacketAfter(wait)
+		wait = keepAliveInterval
 		defer b.Release()
 		checker.IPv4(t, b,
 			checker.TCP(
@@ -7376,10 +7099,8 @@ func TestKeepalive(t *testing.T) {
 		)
 	}
 
-	// Sleep for a little over the KeepAlive interval to make sure
-	// the timer has time to fire after the last ACK and close the
-	// close the socket.
-	time.Sleep(keepAliveInterval + keepAliveInterval/2)
+	// The timer fires after another interval and closes the socket.
+	c.Wait(keepAliveInterval)
 
 	// The connection should be terminated after 5 unacked keepalives.
 	// Send an ACK to trigger a RST from the stack as the endpoint should
@@ -7464,6 +7185,7 @@ func executeHandshake(t *testing.T, c *context.Context, srcPort uint16, synCooki
 		AckNum:  iss + 1,
 		RcvWnd:  30000,
 	})
+	c.DrainProcessors()
 	return irs, iss
 }
 
@@ -7483,7 +7205,7 @@ func executeV6Handshake(t *testing.T, c *context.Context, srcPort uint16, synCoo
 	})
 
 	// Receive the SYN-ACK reply.
-	b := c.GetV6Packet()
+	b := c.GetV6PacketNow()
 	defer b.Release()
 	tcpHdr := header.TCP(header.IPv6(b.AsSlice()).Payload())
 	iss = seqnum.Value(tcpHdr.SequenceNumber())
@@ -7518,6 +7240,7 @@ func executeV6Handshake(t *testing.T, c *context.Context, srcPort uint16, synCoo
 		AckNum:  iss + 1,
 		RcvWnd:  30000,
 	})
+	c.DrainProcessors()
 	return irs, iss
 }
 
@@ -7551,8 +7274,6 @@ func TestListenBacklogFull(t *testing.T) {
 		executeHandshake(t, c, context.TestPort+lastPortOffset, false /*synCookieInUse */)
 	}
 
-	time.Sleep(50 * time.Millisecond)
-
 	// Now execute send one more SYN. The stack should not respond as the backlog
 	// is full at this point.
 	c.SendPacket(nil, &context.Headers{
@@ -7565,54 +7286,20 @@ func TestListenBacklogFull(t *testing.T) {
 	c.CheckNoPacketTimeout("unexpected packet received", 50*time.Millisecond)
 
 	// Try to accept the connections in the backlog.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
-
 	for i := 0; i < listenBacklog; i++ {
-		_, _, err = c.EP.Accept(nil)
-		if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-			// Wait for connection to be established.
-			select {
-			case <-ch:
-				_, _, err = c.EP.Accept(nil)
-				if err != nil {
-					t.Fatalf("Accept failed: %s", err)
-				}
-
-			case <-time.After(1 * time.Second):
-				t.Fatalf("Timed out waiting for accept")
-			}
-		}
+		c.Accept(c.EP)
 	}
 
 	// Now verify that there are no more connections that can be accepted.
 	_, _, err = c.EP.Accept(nil)
-	if !cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		select {
-		case <-ch:
-			t.Fatalf("unexpected endpoint delivered on Accept: %+v", c.EP)
-		case <-time.After(1 * time.Second):
-		}
+	if d := cmp.Diff(&tcpip.ErrWouldBlock{}, err); d != "" {
+		t.Fatalf("c.EP.Accept(...) mismatch (-want +got):\n%s", d)
 	}
 
 	// Now a new handshake must succeed.
 	executeHandshake(t, c, context.TestPort+lastPortOffset, false /*synCookieInUse */)
 
-	newEP, _, err := c.EP.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			newEP, _, err = c.EP.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	newEP := c.Accept(c.EP)
 
 	// Now verify that the TCP socket is usable and in a connected state.
 	data := "Don't panic"
@@ -7831,7 +7518,7 @@ func TestListenNoAcceptNonUnicastV6(t *testing.T) {
 				SeqNum:  irs,
 				RcvWnd:  30000,
 			}, context.TestV6Addr, context.StackV6Addr)
-			v := c.GetV6Packet()
+			v := c.GetV6PacketNow()
 			defer v.Release()
 			checker.IPv6(t, v,
 				checker.TCP(
@@ -7889,12 +7576,6 @@ func TestListenSynRcvdQueueFull(t *testing.T) {
 	}
 	checker.IPv4(t, b, checker.TCP(tcpCheckers...))
 
-	// Register for the accept notification before completing the
-	// handshake, so that the notification can't be missed.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
-
 	// Now complete the previous connection.
 	// Send ACK.
 	c.SendPacket(nil, &context.Headers{
@@ -7906,8 +7587,8 @@ func TestListenSynRcvdQueueFull(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	// Verify if that is delivered to the accept queue.
-	<-ch
+	// Let the connection be delivered to the accept queue.
+	c.DrainProcessors()
 
 	// Now execute send one more SYN. The stack should not respond as the backlog
 	// is full at this point.
@@ -7921,20 +7602,7 @@ func TestListenSynRcvdQueueFull(t *testing.T) {
 	c.CheckNoPacketTimeout("unexpected packet received", 50*time.Millisecond)
 
 	// Try to accept the connections in the backlog.
-	newEP, _, err := c.EP.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			newEP, _, err = c.EP.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	newEP := c.Accept(c.EP)
 
 	// Now verify that the TCP socket is usable and in a connected state.
 	data := "Don't panic"
@@ -7972,9 +7640,6 @@ func TestListenBacklogFullSynCookieInUse(t *testing.T) {
 
 	executeHandshake(t, c, context.TestPort, true)
 
-	// Wait for this to be delivered to the accept queue.
-	time.Sleep(50 * time.Millisecond)
-
 	// Send a SYN request.
 	irs := seqnum.Value(context.TestInitialSequenceNumber)
 	c.SendPacket(nil, &context.Headers{
@@ -7989,33 +7654,12 @@ func TestListenBacklogFullSynCookieInUse(t *testing.T) {
 	c.CheckNoPacketTimeout("unexpected packet received", 50*time.Millisecond)
 
 	// Verify that there is only one acceptable connection at this point.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
-
-	_, _, err = c.EP.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			_, _, err = c.EP.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.Accept(c.EP)
 
 	// Now verify that there are no more connections that can be accepted.
 	_, _, err = c.EP.Accept(nil)
-	if !cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		select {
-		case <-ch:
-			t.Fatalf("unexpected endpoint delivered on Accept: %+v", c.EP)
-		case <-time.After(1 * time.Second):
-		}
+	if d := cmp.Diff(&tcpip.ErrWouldBlock{}, err); d != "" {
+		t.Fatalf("c.EP.Accept(...) mismatch (-want +got):\n%s", d)
 	}
 }
 
@@ -8150,11 +7794,6 @@ func TestSynRcvdBadSeqNumber(t *testing.T) {
 	// complete the connection to test that the large SEQ num
 	// did not change the state from SYN-RCVD.
 
-	// Get setup to be notified about connection establishment.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
-
 	// Send ACK to move to ESTABLISHED state.
 	c.SendPacket(nil, &context.Headers{
 		SrcPort: context.TestPort,
@@ -8165,11 +7804,7 @@ func TestSynRcvdBadSeqNumber(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	<-ch
-	newEP, _, err := c.EP.Accept(nil)
-	if err != nil {
-		t.Fatalf("Accept failed: %s", err)
-	}
+	newEP := c.Accept(c.EP)
 
 	// Now verify that the TCP socket is usable and in a connected state.
 	data := "Don't panic"
@@ -8215,25 +7850,8 @@ func TestPassiveConnectionAttemptIncrement(t *testing.T) {
 	srcPort := uint16(context.TestPort)
 	executeHandshake(t, c, srcPort+1, true /* synCookiesInUse */)
 
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
-
 	// Verify that there is only one acceptable connection at this point.
-	_, _, err = c.EP.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			_, _, err = c.EP.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.Accept(c.EP)
 
 	if got := stats.TCP.PassiveConnectionOpenings.Value(); got != want {
 		t.Errorf("got stats.TCP.PassiveConnectionOpenings.Value() = %d, want = %d", got, want)
@@ -8261,10 +7879,6 @@ func TestPassiveFailedConnectionAttemptIncrement(t *testing.T) {
 	// Now attempt a handshakes it will fill up the accept backlog.
 	executeHandshake(t, c, srcPort, true /* synCookesInUse */)
 
-	// Give time for the final ACK to be processed as otherwise the next handshake could
-	// get accepted before the previous one based on goroutine scheduling.
-	time.Sleep(50 * time.Millisecond)
-
 	want := stats.TCP.ListenOverflowSynDrop.Value() + 1
 
 	// Now we will send one more SYN and this one should get dropped
@@ -8277,42 +7891,14 @@ func TestPassiveFailedConnectionAttemptIncrement(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	checkValid := func() []error {
-		var errors []error
-		if got := stats.TCP.ListenOverflowSynDrop.Value(); got != want {
-			errors = append(errors, fmt.Errorf("got stats.TCP.ListenOverflowSynDrop.Value() = %d, want = %d", got, want))
-		}
-		if got := c.EP.Stats().(*tcp.Stats).ReceiveErrors.ListenOverflowSynDrop.Value(); got != want {
-			errors = append(errors, fmt.Errorf("got EP stats Stats.ReceiveErrors.ListenOverflowSynDrop = %d, want = %d", got, want))
-		}
-		return errors
-	}
-
-	start := time.Now()
-	for time.Since(start) < time.Minute && len(checkValid()) > 0 {
-		time.Sleep(50 * time.Millisecond)
-	}
-	for _, err := range checkValid() {
-		t.Error(err)
-	}
-	if t.Failed() {
-		t.FailNow()
-	}
-
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
+	epStats := c.EP.Stats().(*tcp.Stats)
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.ListenOverflowSynDrop", Stat: stats.TCP.ListenOverflowSynDrop, Want: want},
+		{Name: "EP stats ReceiveErrors.ListenOverflowSynDrop", Stat: &epStats.ReceiveErrors.ListenOverflowSynDrop, Want: want},
+	})
 
 	// Now check that there is one acceptable connections.
-	_, _, err = c.EP.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		<-ch
-		_, _, err = c.EP.Accept(nil)
-		if err != nil {
-			t.Fatalf("Accept failed: %s", err)
-		}
-	}
+	c.Accept(c.EP)
 }
 
 func TestListenDropIncrement(t *testing.T) {
@@ -8396,25 +7982,7 @@ func TestEndpointBindListenAcceptState(t *testing.T) {
 
 	c.PassiveConnectWithOptions(100, 5, header.TCPSynOptions{MSS: e2e.DefaultIPv4MSS}, 0 /* delay */)
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-
-	aep, _, err := ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			aep, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	aep := c.Accept(ep)
 	if got, want := tcp.EndpointState(aep.State()), tcp.StateEstablished; got != want {
 		t.Errorf("unexpected endpoint state: want %s, got %s", want, got)
 	}
@@ -8430,8 +7998,7 @@ func TestEndpointBindListenAcceptState(t *testing.T) {
 	}
 
 	ep.Close()
-	// Give worker goroutines time to receive the close notification.
-	time.Sleep(1 * time.Second)
+	c.DrainProcessors()
 	if got, want := tcp.EndpointState(ep.State()), tcp.StateClose; got != want {
 		t.Errorf("unexpected endpoint state: want %s, got %s", want, got)
 	}
@@ -8485,7 +8052,7 @@ func TestReceiveBufferAutoTuningApplicationLimited(t *testing.T) {
 
 	// Introduce a 25ms latency by delaying the first byte.
 	latency := 25 * time.Millisecond
-	time.Sleep(latency)
+	c.Wait(latency)
 	// Send an initial payload with at least segment overhead size. The receive
 	// window would not grow for smaller segments.
 	rawEP.SendPacketWithTS(make([]byte, tcp.SegOverheadSize), tsVal)
@@ -8494,7 +8061,7 @@ func TestReceiveBufferAutoTuningApplicationLimited(t *testing.T) {
 	defer pkt.Release()
 	rcvWnd := header.TCP(header.IPv4(pkt.AsSlice()).Payload()).WindowSize()
 
-	time.Sleep(25 * time.Millisecond)
+	c.Wait(latency)
 
 	// Allocate a large enough payload for the test.
 	payloadSize := receiveBufferSize * 2
@@ -8535,9 +8102,10 @@ func TestReceiveBufferAutoTuningApplicationLimited(t *testing.T) {
 		t.Fatalf("got rcvWnd: %d, want: %d", got, want)
 	}
 
-	time.Sleep(25 * time.Millisecond)
+	c.Wait(latency)
 	// Verify that sending more data when receiveBuffer is exhausted.
 	rawEP.SendPacketWithTS(b[start:start+mss], tsVal)
+	c.DrainProcessors()
 
 	// Now read all the data from the endpoint and verify that advertised
 	// window increases to the full available buffer size.
@@ -8553,7 +8121,7 @@ func TestReceiveBufferAutoTuningApplicationLimited(t *testing.T) {
 	p := c.GetPacket()
 	defer p.Release()
 	for {
-		time.Sleep(1 * time.Millisecond)
+		c.Wait(time.Millisecond)
 		pkt := c.GetPacketNonBlocking()
 		if pkt == nil {
 			break
@@ -8661,15 +8229,15 @@ func TestReceiveBufferAutoTuning(t *testing.T) {
 		// are waiting to be read.
 		worker.ResumeWork()
 
-		// Give 1ms for the worker to process the packets.
-		time.Sleep(1 * time.Millisecond)
+		// Let the worker process the packets.
+		c.DrainProcessors()
 
 		lastACK := c.GetPacket()
 		defer lastACK.Release()
 		// Discard any intermediate ACKs and only check the last ACK we get in a
 		// short time period of few ms.
 		for {
-			time.Sleep(1 * time.Millisecond)
+			c.Wait(time.Millisecond)
 			pkt := c.GetPacketNonBlocking()
 			if pkt == nil {
 				break
@@ -8718,7 +8286,7 @@ func TestReceiveBufferAutoTuning(t *testing.T) {
 			// Discard any intermediate ACKs and only check the last ACK we get in a
 			// short time period of few ms.
 			for {
-				time.Sleep(1 * time.Millisecond)
+				c.Wait(time.Millisecond)
 				pkt := c.GetPacketNonBlocking()
 				if pkt == nil {
 					break
@@ -8728,8 +8296,7 @@ func TestReceiveBufferAutoTuning(t *testing.T) {
 			}
 			curRcvWnd = int(header.TCP(header.IPv4(lastACK.AsSlice()).Payload()).WindowSize()) << c.WindowScale
 			// If thew new current window is close maxReceiveBufferSize then terminate
-			// the loop. This can happen before all iterations are done due to timing
-			// differences when running the test.
+			// the loop. This can happen before all iterations are done.
 			if int(float64(curRcvWnd)*1.1) > maxReceiveBufferSize/2 {
 				break
 			}
@@ -8737,11 +8304,10 @@ func TestReceiveBufferAutoTuning(t *testing.T) {
 			// establish a low RTT value in the receiver since it
 			// only tracks the lowest value. This ensures that when
 			// ModerateRcvBuf is called the elapsed time is always >
-			// rtt. Without this the test is flaky due to delays due
-			// to scheduling/wakeup etc.
+			// rtt.
 			latency += 50 * time.Millisecond
 		}
-		time.Sleep(latency)
+		c.Wait(latency)
 		offset += payloadSize
 		payloadSize *= 2
 	}
@@ -8873,25 +8439,7 @@ func TestTCPTimeWaitRSTIgnored(t *testing.T) {
 	// Send ACK.
 	c.SendPacket(nil, ackHeaders)
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.EP = c.Accept(ep)
 
 	c.EP.Close()
 
@@ -9001,25 +8549,7 @@ func TestTCPTimeWaitOutOfOrder(t *testing.T) {
 	// Send ACK.
 	c.SendPacket(nil, ackHeaders)
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.EP = c.Accept(ep)
 
 	c.EP.Close()
 
@@ -9116,25 +8646,7 @@ func TestTCPTimeWaitNewSyn(t *testing.T) {
 	// Send ACK.
 	c.SendPacket(nil, ackHeaders)
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.EP = c.Accept(ep)
 
 	c.EP.Close()
 
@@ -9181,13 +8693,6 @@ func TestTCPTimeWaitNewSyn(t *testing.T) {
 
 	c.CheckNoPacketTimeout("unexpected packet received in response to SYN", 1*time.Second)
 
-	// drain any older notifications from the notification channel before attempting
-	// 2nd connection.
-	select {
-	case <-ch:
-	default:
-	}
-
 	// Send a SYN request w/ sequence number higher than
 	// the highest sequence number sent.
 	iss = iss.Add(3)
@@ -9216,21 +8721,7 @@ func TestTCPTimeWaitNewSyn(t *testing.T) {
 	// Send ACK.
 	c.SendPacket(nil, ackHeaders)
 
-	// Try to accept the connection.
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.EP = c.Accept(ep)
 }
 
 func TestTCPTimeWaitDuplicateFINExtendsTimeWait(t *testing.T) {
@@ -9287,25 +8778,7 @@ func TestTCPTimeWaitDuplicateFINExtendsTimeWait(t *testing.T) {
 	// Send ACK.
 	c.SendPacket(nil, ackHeaders)
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.EP = c.Accept(ep)
 
 	c.EP.Close()
 	v := c.GetPacket()
@@ -9337,7 +8810,7 @@ func TestTCPTimeWaitDuplicateFINExtendsTimeWait(t *testing.T) {
 		checker.TCPAckNum(uint32(iss)+2),
 		checker.TCPFlags(header.TCPFlagAck)))
 
-	time.Sleep(2 * time.Second)
+	c.Wait(2 * time.Second)
 
 	// Now send a duplicate FIN. This should cause the TIME_WAIT to extend
 	// by another 5 seconds and also send us a duplicate ACK as it should
@@ -9354,9 +8827,9 @@ func TestTCPTimeWaitDuplicateFINExtendsTimeWait(t *testing.T) {
 		checker.TCPAckNum(uint32(iss)+2),
 		checker.TCPFlags(header.TCPFlagAck)))
 
-	// Sleep for 4 seconds so at this point we are 1 second past the
-	// original tcpLingerTimeout of 5 seconds.
-	time.Sleep(4 * time.Second)
+	// Advance 4 seconds so at this point we are 1 second past the
+	// original TIME_WAIT timeout of 5 seconds.
+	c.Wait(4 * time.Second)
 
 	// Send an ACK and it should not generate any packet as the socket
 	// should still be in TIME_WAIT for another another 5 seconds due
@@ -9367,9 +8840,9 @@ func TestTCPTimeWaitDuplicateFINExtendsTimeWait(t *testing.T) {
 	c.SendPacket(nil, ackHeaders)
 
 	c.CheckNoPacketTimeout("unexpected packet received from endpoint in TIME_WAIT", 1*time.Second)
-	// Now sleep for another 2 seconds so that we are past the
-	// extended TIME_WAIT of 7 seconds (2 + 5).
-	time.Sleep(2 * time.Second)
+	// Advance another 2 seconds so that we are past the extended
+	// TIME_WAIT of 7 seconds (2 + 5).
+	c.Wait(2 * time.Second)
 
 	// Resend the same ACK.
 	c.SendPacket(nil, ackHeaders)
@@ -9446,25 +8919,7 @@ func TestTCPCloseWithData(t *testing.T) {
 	// Send ACK.
 	c.SendPacket(nil, ackHeaders)
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	c.EP = c.Accept(ep)
 
 	// Now trigger a passive close by sending a FIN.
 	finHeaders := &context.Headers{
@@ -9621,13 +9076,9 @@ func TestTCPUserTimeout(t *testing.T) {
 		),
 	)
 
-	// Wait for the retransmit timer to be fired and the user timeout to cause
-	// close of the connection.
-	select {
-	case <-notifyCh:
-	case <-time.After(2 * initRTO):
-		t.Fatalf("connection still alive after %s, should have been closed after %s", 2*initRTO, userTimeout)
-	}
+	// The connection is closed when the retransmit timer fires, because the
+	// user timeout has then expired.
+	checkClosedAfter(t, c, notifyCh, initRTO)
 
 	// No packet should be received as the connection should be silently
 	// closed due to timeout.
@@ -9705,7 +9156,7 @@ func TestKeepaliveWithUserTimeout(t *testing.T) {
 	ept.CheckReadError(t, &tcpip.ErrWouldBlock{})
 
 	// Now receive 1 keepalives, but don't ACK it.
-	b := c.GetPacket()
+	b := c.GetPacketAfter(keepAliveIdle)
 	defer b.Release()
 	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
 	checker.IPv4(t, b,
@@ -9717,10 +9168,8 @@ func TestKeepaliveWithUserTimeout(t *testing.T) {
 		),
 	)
 
-	// Sleep for a little over the KeepAlive interval to make sure
-	// the timer has time to fire after the last ACK and close the
-	// close the socket.
-	time.Sleep(keepAliveInterval + keepAliveInterval/2)
+	// The timer fires after another interval and closes the socket.
+	c.Wait(keepAliveInterval)
 
 	// The connection should be closed with a timeout.
 	// Send an ACK to trigger a RST from the stack as the endpoint should
@@ -9928,12 +9377,7 @@ func TestTCPDeferAccept(t *testing.T) {
 		checker.TCPSeqNum(uint32(iss+1)),
 		checker.TCPAckNum(uint32(irs+5))))
 
-	// Give a bit of time for the socket to be delivered to the accept queue.
-	time.Sleep(50 * time.Millisecond)
-	aep, _, err := c.EP.Accept(nil)
-	if err != nil {
-		t.Fatalf("got c.EP.Accept(nil) = %s, want: nil", err)
-	}
+	aep := c.Accept(c.EP)
 
 	aep.Close()
 	// Closing aep without reading the data should trigger a RST.
@@ -9973,10 +9417,8 @@ func TestTCPDeferAcceptTimeout(t *testing.T) {
 		t.Fatalf("c.EP.Accept(nil) mismatch (-want +got):\n%s", d)
 	}
 
-	// Sleep for a little of the tcpDeferAccept timeout.
-	time.Sleep(tcpDeferAccept + 100*time.Millisecond)
-
 	// On timeout expiry we should get a SYN-ACK retransmission.
+	c.CheckNoPacketTimeout("SYN-ACK retransmitted before the timeout", tcpDeferAccept)
 	v := c.GetPacket()
 	defer v.Release()
 	checker.IPv4(t, v, checker.TCP(
@@ -10004,12 +9446,7 @@ func TestTCPDeferAcceptTimeout(t *testing.T) {
 		checker.TCPSeqNum(uint32(iss+1)),
 		checker.TCPAckNum(uint32(irs+5))))
 
-	// Give sometime for the endpoint to be delivered to the accept queue.
-	time.Sleep(50 * time.Millisecond)
-	aep, _, err := c.EP.Accept(nil)
-	if err != nil {
-		t.Fatalf("got c.EP.Accept(nil) = %s, want: nil", err)
-	}
+	aep := c.Accept(c.EP)
 
 	aep.Close()
 	// Closing aep without reading the data should trigger a RST.
@@ -10193,8 +9630,11 @@ func TestHandshakeRTT(t *testing.T) {
 			if err := c.EP.GetSockOpt(&info); err != nil {
 				t.Fatalf("c.EP.GetSockOpt(&%T) = %s", info, err)
 			}
-			if got := info.RTT.Round(tt.wantRTT); got != tt.wantRTT {
-				t.Fatalf("got info.RTT=%s, expect %s", got, tt.wantRTT)
+			// A SYN cookie's timestamp may be one tick behind the clock to
+			// encode SACK, which adds a tick to the RTT.
+			tickBehind := tt.useCookie && tt.tsEnabled && info.RTT == tt.wantRTT+time.Millisecond
+			if info.RTT != tt.wantRTT && !tickBehind {
+				t.Fatalf("got info.RTT=%s, expect %s", info.RTT, tt.wantRTT)
 			}
 			if info.RTTVar != 0 && tt.wantRTT == 0 {
 				t.Fatalf("got info.RTTVar=%s, expect 0", info.RTTVar)
@@ -10355,13 +9795,9 @@ func TestSendBufferTuning(t *testing.T) {
 
 			// Send an ACK and wait for connection to become writable again.
 			c.SendAck(seqnum.Value(context.TestInitialSequenceNumber).Add(1), bytesRead)
-			select {
-			case <-ch:
-				if err := c.EP.LastError(); err != nil {
-					t.Fatalf("Write failed: %s", err)
-				}
-			case <-time.After(1 * time.Second):
-				t.Fatalf("Timed out waiting for connection")
+			<-ch
+			if err := c.EP.LastError(); err != nil {
+				t.Fatalf("Write failed: %s", err)
 			}
 
 			outSz := int64(defaultSndBufSz)
@@ -10382,16 +9818,15 @@ func TestSendBufferTuning(t *testing.T) {
 }
 
 func TestTimestampSynCookies(t *testing.T) {
-	clock := faketime.NewManualClock()
-	// Advance the clock so that NowMonotonic is non-zero.
-	clock.Advance(time.Second)
 	c := context.NewWithOpts(t, context.Options{
 		EnableV4: true,
 		EnableV6: true,
 		MTU:      e2e.DefaultMTU,
-		Clock:    clock,
 	})
 	defer c.Cleanup()
+	clock := c.Clock()
+	// Advance the clock so that NowMonotonic is non-zero.
+	clock.Advance(time.Second)
 	opt := tcpip.TCPAlwaysUseSynCookies(true)
 	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
 		t.Fatalf("SetTransportProtocolOption(%d, &%T(%t)): %s", tcp.ProtocolNumber, opt, opt, err)
@@ -10421,7 +9856,7 @@ func TestTimestampSynCookies(t *testing.T) {
 		TCPOpts: tcpOpts[:],
 	})
 	// Get the TSVal of SYN-ACK.
-	b := c.GetPacket()
+	b := c.GetPacketNow()
 	defer b.Release()
 	tcpHdr := header.TCP(header.IPv4(b.AsSlice()).Payload())
 	c.IRS = seqnum.Value(tcpHdr.SequenceNumber())
@@ -10437,28 +9872,7 @@ func TestTimestampSynCookies(t *testing.T) {
 		AckNum:  c.IRS + 1,
 		TCPOpts: tcpOpts[:],
 	})
-	// Register before trying to accept, so that a connection that becomes
-	// ready after the attempt still wakes the wait below.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	wq.EventRegister(&we)
-	defer wq.EventUnregister(&we)
-	// Try to accept the connection.
-	c.EP, _, err = ep.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	} else if err != nil {
-		t.Fatalf("failed to accept: %s", err)
-	}
+	c.EP = c.Accept(ep)
 
 	// Advance the clock again so that we expect the next TSVal to change.
 	const elapsed = time.Second
@@ -10471,7 +9885,7 @@ func TestTimestampSynCookies(t *testing.T) {
 	}
 
 	// The SYN-ACK may be one tick behind the endpoint clock to encode SACK.
-	p := c.GetPacket()
+	p := c.GetPacketNow()
 	defer p.Release()
 	dataTSVal := header.TCP(header.IPv4(p.AsSlice()).Payload()).ParsedOptions().TSVal
 	if got, want := dataTSVal-initialTSVal, uint32(elapsed/time.Millisecond); got != want && got != want+1 {
@@ -10518,27 +9932,7 @@ func TestECNFlagsAccept(t *testing.T) {
 
 			c.PassiveConnect(maxPayload, -1 /* wndScale */, header.TCPSynOptions{MSS: e2e.DefaultIPv4MSS, Flags: tc.flags})
 
-			// Try to accept the connection.
-			we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-			wq.EventRegister(&we)
-			defer wq.EventUnregister(&we)
-
-			c.EP, _, err = ep.Accept(nil)
-			if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-				// Wait for connection to be established.
-				select {
-				case <-ch:
-					c.EP, _, err = ep.Accept(nil)
-					if err != nil {
-						t.Fatalf("Accept failed: %s", err)
-					}
-
-				case <-time.After(1 * time.Second):
-					t.Fatalf("Timed out waiting for accept")
-				}
-			} else if err != nil {
-				t.Fatalf("Accept failed: %s", err)
-			}
+			c.EP = c.Accept(ep)
 		})
 	}
 }
@@ -10552,19 +9946,15 @@ func TestReadAfterCloseWithBufferedData(t *testing.T) {
 		con.SendPacket([]byte{1, 2, 3, 4}, nil)
 	}
 
-	timeout := time.After(5 * time.Second)
-	// If the receive queue is not properly drained, the endpoint will never
-	// return ErrClosedForReceive.
+	c.DrainProcessors()
+
+	// Unread data makes Close abort the connection. The first read reports that
+	// error. If the receive queue is not properly drained, the reads return data
+	// instead of these errors.
 	c.EP.Close()
-	for {
-		select {
-		case <-timeout:
-			t.Fatalf("timed out waiting for read to return error %q", &tcpip.ErrClosedForReceive{})
-			return
-		default:
-			if _, err := c.EP.Read(io.Discard, tcpip.ReadOptions{}); cmp.Equal(err, &tcpip.ErrClosedForReceive{}) {
-				return
-			}
+	for _, want := range []tcpip.Error{&tcpip.ErrConnectionAborted{}, &tcpip.ErrClosedForReceive{}} {
+		if _, err := c.EP.Read(io.Discard, tcpip.ReadOptions{}); !cmp.Equal(err, want) {
+			t.Fatalf("got c.EP.Read(_, _) = %v, want = %v", err, want)
 		}
 	}
 }
@@ -10699,15 +10089,9 @@ func TestLateSynCookieAck(t *testing.T) {
 	c.SendPacket(nil, ackHeaders)
 
 	// Wait for S1's connection to move from the SYN to the accept queue.
-	metricPollFn := func() error {
-		if got, want := stats.TCP.CurrentEstablished.Value(), initial+1; got != want {
-			return fmt.Errorf("connection never established: got stats.TCP.CurrentEstablished.Value() = %d, want = %d", got, want)
-		}
-		return nil
-	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.CurrentEstablished", Stat: stats.TCP.CurrentEstablished, Want: initial + 1},
+	})
 
 	// Retransmit S2.
 	c.SendPacket(nil, &context.Headers{
@@ -10735,15 +10119,9 @@ func TestLateSynCookieAck(t *testing.T) {
 	c.SendPacket(nil, ackHeaders)
 
 	// Verify that we've completed two connections.
-	metricPollFn = func() error {
-		if got, want := stats.TCP.CurrentEstablished.Value(), initial+2; got != want {
-			return fmt.Errorf("got stats.TCP.CurrentEstablished.Value() = %d, want = %d", got, want)
-		}
-		return nil
-	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
-		t.Error(err)
-	}
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.CurrentEstablished", Stat: stats.TCP.CurrentEstablished, Want: initial + 2},
+	})
 }
 
 func TestSynCookieACKAfterClose(t *testing.T) {
@@ -10752,7 +10130,6 @@ func TestSynCookieACKAfterClose(t *testing.T) {
 			c := context.NewWithOpts(t, context.Options{
 				EnableV4: true,
 				MTU:      e2e.DefaultMTU,
-				Clock:    faketime.NewManualClock(),
 			})
 			defer c.Cleanup()
 			cookies := tcpip.TCPAlwaysUseSynCookies(true)
@@ -10771,13 +10148,7 @@ func TestSynCookieACKAfterClose(t *testing.T) {
 				MSS: c.MSSWithoutOptions(),
 				WS:  -1,
 			}, 0)
-			// Drain queued packet work with virtual time held still.
-			c.Stack().Pause()
-			c.Stack().Resume()
-			accepted, _, err := listener.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept: %s", err)
-			}
+			accepted := c.Accept(listener)
 			defer accepted.Close()
 
 			// Close the peer's write side, then the accepted socket's write
@@ -10789,7 +10160,7 @@ func TestSynCookieACKAfterClose(t *testing.T) {
 			if err := accepted.Shutdown(tcpip.ShutdownWrite); err != nil {
 				t.Fatalf("Shutdown: %s", err)
 			}
-			fin := c.GetPacket()
+			fin := c.GetPacketNow()
 			checker.IPv4(t, fin, checker.TCP(
 				checker.TCPFlags(header.TCPFlagFin|header.TCPFlagAck),
 				checker.TCPSeqNum(uint32(peer.AckNum)),
@@ -10808,16 +10179,13 @@ func TestSynCookieACKAfterClose(t *testing.T) {
 				peer.SendPacket(nil, nil)
 				ep.UnlockUser()
 				// Drain the accepted endpoint before the listener barrier below.
-				c.Stack().Pause()
-				c.Stack().Resume()
+				c.DrainProcessors()
 			} else {
 				peer.SendPacket(nil, nil)
-				c.Stack().Pause()
-				c.Stack().Resume()
+				c.DrainProcessors()
 				peer.SendPacket(nil, nil)
 			}
-			c.Stack().Pause()
-			c.Stack().Resume()
+			c.DrainProcessors()
 			if got, want := tcp.EndpointState(accepted.State()), tcp.StateClose; got != want {
 				t.Fatalf("state after final ACK = %s, want %s", got, want)
 			}
@@ -10831,7 +10199,7 @@ func TestSynCookieACKAfterClose(t *testing.T) {
 			if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
 				t.Fatalf("Accept after duplicate close ACK = %v, want ErrWouldBlock", err)
 			}
-			reset := c.GetPacket()
+			reset := c.GetPacketNow()
 			checker.IPv4(t, reset, checker.TCP(
 				checker.TCPFlags(header.TCPFlagRst),
 				checker.TCPSeqNum(uint32(peer.AckNum)),
@@ -10898,7 +10266,7 @@ func TestSetExperimentOptionIPv6(t *testing.T) {
 	}
 
 	// Receive SYN packet.
-	b := c.GetV6Packet()
+	b := c.GetV6PacketNow()
 	defer b.Release()
 	checker.IPv6(t, b,
 		checker.TCP(
@@ -10927,7 +10295,7 @@ func TestSetExperimentOptionIPv6(t *testing.T) {
 	})
 
 	// Receive ACK packet.
-	b = c.GetV6Packet()
+	b = c.GetV6PacketNow()
 	defer b.Release()
 	checker.IPv6(t, b,
 		checker.TCP(
@@ -10939,13 +10307,9 @@ func TestSetExperimentOptionIPv6(t *testing.T) {
 	)
 
 	// Wait for connection to be established.
-	select {
-	case <-notifyCh:
-		if err := c.EP.LastError(); err != nil {
-			t.Fatalf("Unexpected error when connecting: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for connection")
+	<-notifyCh
+	if err := c.EP.LastError(); err != nil {
+		t.Fatalf("Unexpected error when connecting: %v", err)
 	}
 	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateEstablished; got != want {
 		t.Fatalf("Unexpected endpoint state: want %v, got %v", want, got)
@@ -10964,7 +10328,7 @@ func TestSetExperimentOptionIPv6(t *testing.T) {
 		t.Fatalf("Write failed: %s", err)
 	}
 
-	v := c.GetV6Packet()
+	v := c.GetV6PacketNow()
 	defer v.Release()
 
 	checker.IPv6WithExtHdr(t, v, checker.IPv6ExtHdr(checker.IPv6ExperimentHeader(expval)))
@@ -11105,7 +10469,7 @@ func TestRSTOutOfWindowIsDropped(t *testing.T) {
 	})
 
 	// Allow the stack to process the packet, then assert no abort.
-	time.Sleep(50 * time.Millisecond)
+	c.DrainProcessors()
 
 	// Read must NOT return ErrConnectionReset.
 	_, err := c.EP.Read(io.Discard, tcpip.ReadOptions{})
@@ -11185,29 +10549,9 @@ func TestRSTExactMatchAbortsConnection(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	// Wait for the readable event signaling the connection went into the
-	// error state.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
-
-	for {
-		_, err := c.EP.Read(io.Discard, tcpip.ReadOptions{})
-		switch err.(type) {
-		case *tcpip.ErrWouldBlock:
-			select {
-			case <-ch:
-				// Loop back and Read again to surface the hard error.
-				continue
-			case <-time.After(2 * time.Second):
-				t.Fatalf("connection did not abort on exact-match RST within 2s")
-			}
-		case *tcpip.ErrConnectionReset:
-			return
-		default:
-			t.Fatalf("c.EP.Read after exact-match RST: err = %v, want ErrConnectionReset", err)
-		}
-	}
+	c.DrainProcessors()
+	ept := endpointTester{c.EP}
+	ept.CheckReadError(t, &tcpip.ErrConnectionReset{})
 }
 
 // TestCloseWithPendingDataCwndFull verifies that close() keeps the
@@ -11295,9 +10639,6 @@ func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
 	tcpip.ReleaseDanglingEndpoints()
-	// Allow TCP async work to complete to avoid false reports of leaks.
-	// TODO(gvisor.dev/issue/5940): Use fake clock in tests.
-	time.Sleep(1 * time.Second)
 	refs.DoLeakCheck()
 	os.Exit(code)
 }

@@ -11,10 +11,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-//
-// These tests are flaky when run under the go race detector due to some
-// iterations taking long enough that the retransmit timer can kick in causing
-// the congestion window measurements to fail due to extra packets etc.
 
 package tcp_noracedetector_test
 
@@ -29,8 +25,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
-	"gvisor.dev/gvisor/pkg/test/testutil"
 )
 
 func TestFastRecovery(t *testing.T) {
@@ -86,26 +82,14 @@ func TestFastRecovery(t *testing.T) {
 	}
 
 	// Receive the retransmitted packet.
-	c.ReceiveAndCheckPacket(data, rtxOffset, maxPayload)
+	c.ReceiveNowAndCheckPacketWithOptions(data, rtxOffset, maxPayload, 0)
 
-	// Wait before checking metrics.
-	metricPollFn := func() error {
-		if got, want := c.Stack().Stats().TCP.FastRetransmit.Value(), uint64(1); got != want {
-			return fmt.Errorf("got stats.TCP.FastRetransmit.Value = %d, want = %d", got, want)
-		}
-		if got, want := c.Stack().Stats().TCP.Retransmits.Value(), uint64(1); got != want {
-			return fmt.Errorf("got stats.TCP.Retransmit.Value = %d, want = %d", got, want)
-		}
-
-		if got, want := c.Stack().Stats().TCP.FastRecovery.Value(), uint64(1); got != want {
-			return fmt.Errorf("got stats.TCP.FastRecovery.Value = %d, want = %d", got, want)
-		}
-		return nil
-	}
-
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
-		t.Error(err)
-	}
+	tcpStats := c.Stack().Stats().TCP
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.FastRetransmit", Stat: tcpStats.FastRetransmit, Want: 1},
+		{Name: "stats.TCP.Retransmits", Stat: tcpStats.Retransmits, Want: 1},
+		{Name: "stats.TCP.FastRecovery", Stat: tcpStats.FastRecovery, Want: 1},
+	})
 
 	// Now send 7 mode duplicate acks. Each of these should cause a window
 	// inflation by 1 and cause the sender to send an extra packet.
@@ -124,21 +108,12 @@ func TestFastRecovery(t *testing.T) {
 	c.SendAck(790, rtxOffset)
 
 	// Receive the retransmit due to partial ack.
-	c.ReceiveAndCheckPacket(data, rtxOffset, maxPayload)
+	c.ReceiveNowAndCheckPacketWithOptions(data, rtxOffset, maxPayload, 0)
 
-	// Wait before checking metrics.
-	metricPollFn = func() error {
-		if got, want := c.Stack().Stats().TCP.FastRetransmit.Value(), uint64(2); got != want {
-			return fmt.Errorf("got stats.TCP.FastRetransmit.Value = %d, want = %d", got, want)
-		}
-		if got, want := c.Stack().Stats().TCP.Retransmits.Value(), uint64(2); got != want {
-			return fmt.Errorf("got stats.TCP.Retransmit.Value = %d, want = %d", got, want)
-		}
-		return nil
-	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
-		t.Error(err)
-	}
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.FastRetransmit", Stat: tcpStats.FastRetransmit, Want: 2},
+		{Name: "stats.TCP.Retransmits", Stat: tcpStats.Retransmits, Want: 2},
+	})
 
 	// Receive the 10 extra packets that should have been released due to
 	// the congestion window inflation in recovery.
@@ -388,34 +363,15 @@ func TestRetransmit(t *testing.T) {
 	rtxOffset := bytesRead - maxPayload*expected
 	c.ReceiveAndCheckPacket(data, rtxOffset, maxPayload)
 
-	metricPollFn := func() error {
-		if got, want := c.Stack().Stats().TCP.Timeouts.Value(), uint64(1); got != want {
-			return fmt.Errorf("got stats.TCP.Timeouts.Value = %d, want = %d", got, want)
-		}
-
-		if got, want := c.Stack().Stats().TCP.Retransmits.Value(), uint64(1); got != want {
-			return fmt.Errorf("got stats.TCP.Retransmits.Value = %d, want = %d", got, want)
-		}
-
-		if got, want := c.EP.Stats().(*tcp.Stats).SendErrors.Timeouts.Value(), uint64(1); got != want {
-			return fmt.Errorf("got EP SendErrors.Timeouts.Value = %d, want = %d", got, want)
-		}
-
-		if got, want := c.EP.Stats().(*tcp.Stats).SendErrors.Retransmits.Value(), uint64(1); got != want {
-			return fmt.Errorf("got EP stats SendErrors.Retransmits.Value = %d, want = %d", got, want)
-		}
-
-		if got, want := c.Stack().Stats().TCP.SlowStartRetransmits.Value(), uint64(1); got != want {
-			return fmt.Errorf("got stats.TCP.SlowStartRetransmits.Value = %d, want = %d", got, want)
-		}
-
-		return nil
-	}
-
-	// Poll when checking metrics.
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
-		t.Error(err)
-	}
+	tcpStats := c.Stack().Stats().TCP
+	epStats := c.EP.Stats().(*tcp.Stats)
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.Timeouts", Stat: tcpStats.Timeouts, Want: 1},
+		{Name: "stats.TCP.Retransmits", Stat: tcpStats.Retransmits, Want: 1},
+		{Name: "EP stats SendErrors.Timeouts", Stat: &epStats.SendErrors.Timeouts, Want: 1},
+		{Name: "EP stats SendErrors.Retransmits", Stat: &epStats.SendErrors.Retransmits, Want: 1},
+		{Name: "stats.TCP.SlowStartRetransmits", Stat: tcpStats.SlowStartRetransmits, Want: 1},
+	})
 
 	// Acknowledge half of the pending data.
 	rtxOffset = bytesRead - expected*maxPayload/2
@@ -424,7 +380,7 @@ func TestRetransmit(t *testing.T) {
 	// Receive the remaining data, making sure that acknowledged data is not
 	// retransmitted.
 	for offset := rtxOffset; offset < len(data); offset += maxPayload {
-		c.ReceiveAndCheckPacket(data, offset, maxPayload)
+		c.ReceiveNowAndCheckPacketWithOptions(data, offset, maxPayload, 0)
 		c.SendAck(790, offset+maxPayload)
 	}
 
@@ -434,9 +390,6 @@ func TestRetransmit(t *testing.T) {
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
-	// Allow TCP async work to complete to avoid false reports of leaks.
-	// TODO(gvisor.dev/issue/5940): Use fake clock in tests.
-	time.Sleep(1 * time.Second)
 	refs.DoLeakCheck()
 	os.Exit(code)
 }
