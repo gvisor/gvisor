@@ -18,10 +18,10 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -44,7 +44,7 @@ TEST_P(DataTransferStressTest, BigDataTransfer) {
   int server_fd = sockets->second_fd();
 
   ScopedThread echo([server_fd]() {
-    std::array<uint8_t, 1024> buf;
+    std::vector<uint8_t> buf(32 << 10);
     for (;;) {
       ssize_t r = read(server_fd, buf.data(), buf.size());
       ASSERT_THAT(r, SyscallSucceeds());

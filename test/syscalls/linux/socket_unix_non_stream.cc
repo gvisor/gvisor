@@ -99,40 +99,34 @@ PosixErrorOr<std::vector<Mapping>> CreateFragmentedRegion(const int size,
   Mapping region;
   ASSIGN_OR_RETURN_ERRNO(region, Mmap(nullptr, size, PROT_NONE,
                                       MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+  Mapping unrelated;
+  ASSIGN_OR_RETURN_ERRNO(unrelated, Mmap(nullptr, size, PROT_NONE,
+                                         MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
 
   *ptr = region.ptr();
 
   // Don't save hundreds of times for all of these mmaps.
   DisableSave ds;
 
-  std::vector<Mapping> pages;
-
-  // Map and commit a single page at a time, mapping and committing an unrelated
-  // page between each call to force FileMem fragmentation.
-  for (uintptr_t addr = region.addr(); addr < region.endaddr();
-       addr += kPageSize) {
-    Mapping page;
-    ASSIGN_OR_RETURN_ERRNO(
-        page,
-        Mmap(reinterpret_cast<void*>(addr), kPageSize, PROT_READ | PROT_WRITE,
-             MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0));
-    *reinterpret_cast<volatile char*>(page.ptr()) = 42;
-
-    pages.emplace_back(std::move(page));
-
-    // Unrelated page elsewhere.
-    ASSIGN_OR_RETURN_ERRNO(page,
-                           Mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
-                                MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
-    *reinterpret_cast<volatile char*>(page.ptr()) = 42;
-
-    pages.emplace_back(std::move(page));
+  // Map and commit a single page at a time, mapping and committing a page of
+  // unrelated between each call to force FileMem fragmentation. The page after
+  // each mapped page is still PROT_NONE, so the commit of a page cannot extend
+  // past it.
+  for (int offset = 0; offset < size; offset += kPageSize) {
+    for (const Mapping* m : {&region, &unrelated}) {
+      void* addr = reinterpret_cast<char*>(m->ptr()) + offset;
+      if (mmap(addr, kPageSize, PROT_READ | PROT_WRITE,
+               MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED | MAP_POPULATE, -1,
+               0) == MAP_FAILED) {
+        return PosixError(errno, "mmap");
+      }
+    }
   }
 
-  // The mappings above have taken ownership of the region.
-  region.release();
-
-  return std::move(pages);
+  std::vector<Mapping> mappings;
+  mappings.push_back(std::move(region));
+  mappings.push_back(std::move(unrelated));
+  return std::move(mappings);
 }
 
 // A contiguous iov that is heavily fragmented in FileMem can still be sent
@@ -171,7 +165,7 @@ TEST_P(UnixNonStreamSocketPairTest, FragmentedSendMsg) {
   // sendmsg with a single iov, but the goal is to get the sentry to split this
   // into > UIO_MAXIOV iovs when calling the kernel.
   void* ptr;
-  std::vector<Mapping> pages =
+  std::vector<Mapping> mappings =
       ASSERT_NO_ERRNO_AND_VALUE(CreateFragmentedRegion(buffer_size, &ptr));
 
   struct iovec iov = {};
@@ -238,7 +232,7 @@ TEST_P(UnixNonStreamSocketPairTest, FragmentedRecvMsg) {
   // sendmsg with a single iov, but the goal is to get the sentry to split this
   // into > UIO_MAXIOV iovs when calling the kernel.
   void* ptr;
-  std::vector<Mapping> pages =
+  std::vector<Mapping> mappings =
       ASSERT_NO_ERRNO_AND_VALUE(CreateFragmentedRegion(buffer_size, &ptr));
 
   ASSERT_NO_FATAL_FAILURE(RecvNoCmsg(

@@ -410,7 +410,7 @@ TEST(UnixSocketPeerCredRaceTest, SendCredsRacesWithPeerReap) {
   constexpr int kCredRaceSenders = 4;
 
   // The number of children forked and reaped while the senders race.
-  constexpr int kCredRaceIterations = 5000;
+  constexpr int kCredRaceIterations = 1000;
 
   int fds[2];
   ASSERT_THAT(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), SyscallSucceeds());

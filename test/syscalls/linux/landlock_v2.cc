@@ -292,8 +292,12 @@ void PrintTo(const ReferCase& c, std::ostream* os) { *os << c.name; }
 //   b/empty  empty directory
 class ReferTree {
  public:
-  ReferTree() : root_(TempPath::CreateDir().ValueOrDie()) {
-    Populate(root_.path());
+  // If populate is false, ReferTree creates only the root directory.
+  explicit ReferTree(bool populate = true)
+      : root_(TempPath::CreateDir().ValueOrDie()) {
+    if (populate) {
+      Populate(root_.path());
+    }
   }
 
   // Populate creates the files of a ReferTree in directory root.
@@ -1272,7 +1276,7 @@ TEST_P(LandlockV2PermissionTest, Op) {
   if (on_tmpfs) {
     SKIP_IF(!CanUnshareMountNamespace());
   }
-  ReferTree tree;
+  ReferTree tree(/*populate=*/!on_tmpfs);
   const std::string root = tree.Path(".");
   const std::string readonly_dir = tree.Path(c.readonly_dir);
   const std::vector<ResolvedLayer> layers = ResolveLayers(tree, c.layers);
@@ -2705,7 +2709,7 @@ TEST(LandlockV2Test, RenameNoReplace) {
     }
     for (const Case& c : cases) {
       SCOPED_TRACE(std::string(c.name) + (on_tmpfs ? "OnTmpfs" : ""));
-      ReferTree tree;
+      ReferTree tree(/*populate=*/!on_tmpfs);
       const std::string root = tree.Path(".");
       const std::string b = tree.Path("b");
       auto restore = Cleanup([&] { chmod(b.c_str(), 0755); });
@@ -3018,7 +3022,7 @@ TEST(LandlockV2Test, RenameWhiteoutOrdering) {
     }
     for (const Case& c : cases) {
       SCOPED_TRACE(std::string(c.name) + (on_tmpfs ? "OnTmpfs" : ""));
-      ReferTree tree;
+      ReferTree tree(/*populate=*/!on_tmpfs);
       const std::string root = tree.Path(".");
       const std::string from = tree.Path(c.from);
       const std::string to = tree.Path(c.to);
@@ -3046,7 +3050,7 @@ TEST(LandlockV2Test, RenameWhiteoutOrdering) {
         continue;
       }
       SCOPED_TRACE(on_tmpfs ? "NonEmptyDirOnTmpfs" : "NonEmptyDir");
-      ReferTree tree;
+      ReferTree tree(/*populate=*/!on_tmpfs);
       const std::string root = tree.Path(".");
       const std::string from = tree.Path("a/D");
       const std::string to = tree.Path("b/E");
@@ -3147,7 +3151,7 @@ TEST(LandlockV2Test, ReadOnlyMountRenameAndLinkBeforeLandlock) {
     for (Op op : {Op::kRename, Op::kLink}) {
       SCOPED_TRACE(std::string(op == Op::kRename ? "Rename" : "Link") +
                    (on_tmpfs ? "OnTmpfs" : ""));
-      ReferTree tree;
+      ReferTree tree(/*populate=*/!on_tmpfs);
       const std::string root = tree.Path(".");
       const std::string from = tree.Path("a/f");
       const std::string to = tree.Path("b/new");
@@ -3282,7 +3286,7 @@ TEST(LandlockV2Test, RenameOfMountPointIsBusy) {
   for (bool on_tmpfs : {false, true}) {
     for (const Case& c : cases) {
       SCOPED_TRACE(std::string(c.name) + (on_tmpfs ? "OnTmpfs" : ""));
-      ReferTree tree;
+      ReferTree tree(/*populate=*/!on_tmpfs);
       const std::string root = tree.Path(".");
       const std::string from = tree.Path(c.from);
       const std::string to = tree.Path(c.to);
@@ -3362,7 +3366,7 @@ TEST(LandlockV2Test, RenameOverHardLinkToSameFile) {
         }
         SCOPED_TRACE(std::string(entry.second) + c.name +
                      (on_tmpfs ? "OnTmpfs" : ""));
-        ReferTree tree;
+        ReferTree tree(/*populate=*/!on_tmpfs);
         const std::string root = tree.Path(".");
         const std::string a = JoinPath(root, "a");
         const std::string b = JoinPath(root, "b");
