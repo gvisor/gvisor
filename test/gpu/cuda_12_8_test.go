@@ -31,6 +31,7 @@ var skippedTestSuites = map[string]string{}
 var testCompatibility = map[string]cuda.Compatibility{
 	"0_Introduction/simpleAttributes": cuda.RequiresFeatures(cuda.FeaturePersistentL2Caching),
 	"0_Introduction/simpleCUDA2GL":    cuda.RequiresFeatures(cuda.FeatureGL),
+	"0_Introduction/simpleP2P":        &cuda.RequiresP2P{},
 	"0_Introduction/simpleTexture3D":  cuda.RequiresFeatures(cuda.FeatureGL),
 	"2_Concepts_and_Techniques/EGLStream_CUDA_CrossGPU": cuda.MultiCompatibility(
 		&cuda.RequiresMultiGPU{},
