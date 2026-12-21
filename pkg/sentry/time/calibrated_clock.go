@@ -157,7 +157,9 @@ func (c *CalibratedClock) updateParams(actual Parameters, parked bool) {
 		// wrong. Reset everything and start again.
 		//
 		// TODO(mpratt): We could allow Realtime clock jumps here.
+		// LINT.IfChange
 		log.Warningf("Clock(%v): error: %v ns, adjusted frequency from %v Hz to %v Hz", c.ref.clockID, errorNS, c.params.Frequency, newParams.Frequency)
+		// LINT.ThenChange(../../../test/runner/main.go)
 		c.resetLocked("Extreme clock error.")
 		return
 	}
