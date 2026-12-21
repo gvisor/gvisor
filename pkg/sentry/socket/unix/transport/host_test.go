@@ -15,11 +15,15 @@
 package transport
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
+	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -191,5 +195,51 @@ func TestFailedHostWaiterRegistration(t *testing.T) {
 	case <-ch:
 		t.Fatal("failed registration received a notification")
 	default:
+	}
+}
+
+// TestMoreBuffersThanHostIovecs verifies that a message in more buffers than
+// the host accepts in one call is sent and received whole.
+func TestMoreBuffersThanHostIovecs(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	defer func() {
+		for _, fd := range fds {
+			if err := unix.Close(fd); err != nil {
+				t.Errorf("Close(%d): %v", fd, err)
+			}
+		}
+	}()
+
+	const (
+		numBuffers = hostfd.MaxSendRecvMsgIov + 1
+		bufferSize = 4 // sizeof(uint32)
+		size       = numBuffers * bufferSize
+	)
+	split := func(b []byte) [][]byte {
+		return slices.Collect(slices.Chunk(b, bufferSize))
+	}
+	sent := make([]byte, size)
+	for i, buffer := range split(sent) {
+		binary.NativeEndian.PutUint32(buffer, uint32(i))
+	}
+
+	n, total, err := fdWriteVec(fds[0], split(sent), size, false /* truncate */, false /* creds */)
+	if err != nil || n != size || total != size {
+		t.Fatalf("fdWriteVec = (%d, %d, %v), want (%d, %d, nil)", n, total, err, size, size)
+	}
+
+	received := make([]byte, size)
+	n, msgLen, _, _, err := fdReadVec(fds[1], split(received), nil /* control */, false /* peek */, size)
+	if err != nil || n != size || msgLen != size {
+		t.Fatalf("fdReadVec = (%d, %d, %v), want (%d, %d, nil)", n, msgLen, err, size, size)
+	}
+	want := split(sent)
+	for i, got := range split(received) {
+		if !bytes.Equal(got, want[i]) {
+			t.Fatalf("buffer %d = %x, want %x", i, got, want[i])
+		}
 	}
 }
