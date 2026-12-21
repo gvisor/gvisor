@@ -68,16 +68,6 @@ excluded_targets=(
   # after the test restores its network namespace only when unshare succeeds.
   # Remote workers forbid new network namespaces, so the test skips there.
   -//runsc/specutils:specutils_test
-  # TODO(https://github.com/gvisor/gvisor/pull/16597): Re-enable
-  # RSEQ after the fixture is built with freestanding_cc_binary.
-  -//test/syscalls/linux:rseq_test
-  -//test/syscalls/linux/rseq:rseq_binary
-  -//test/syscalls:rseq_test_kcfi
-  -//test/syscalls:rseq_test_native
-  -//test/syscalls:rseq_test_runsc_ptrace
-  -//test/syscalls:rseq_test_runsc_systrap_directfs
-  -//test/syscalls:rseq_test_runsc_systrap_shared
-
   # TODO(https://github.com/gvisor/gvisor/pull/16507): Build the
   # coverage binaries with rules_go. These archives currently pull
   # in //tools:go_cover_toolchain, whose script needs host patch.

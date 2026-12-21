@@ -1134,16 +1134,16 @@
     - BSD-3-Clause
     - CC0-1.0
 - dependency: llvm
-  version: https://github.com/hermeticbuild/hermetic-llvm/releases/download/v0.8.27/hermetic-llvm-v0.8.27.tar.gz
-  retrieved: "2026-11-13"
-  commit: c44867b992ec69b6caa2d2778e327e9c8fd85e4c
-  sha256: 54f3c47b5a8aef7bf8922fc2333d6d221fb6101102a447c95035da0f549f1460
+  version: https://github.com/hermeticbuild/hermetic-llvm/releases/download/v0.8.28/hermetic-llvm-v0.8.28.tar.gz
+  retrieved: "2026-12-21"
+  commit: 8d1529705a2d65c07171735b4bc6b3e61afbe71e
+  sha256: 882ba54650e4ed87d26fb607615999ba5565b3dde8baa65fd48c3acfe7bb0baa
   license: MIT
 - dependency: llvm-project
-  version: https://github.com/hermeticbuild/llvm-redist/releases/download/llvmorg-23.1.2-r1/llvm-project-23.1.2.src.tar.zst
-  retrieved: "2026-11-05"
-  commit: 85ac560262434c9ccfc0c183ec22d4138ed647fb
-  sha256: 271da53a2feb0cb221a9276a14268a3b76ad802c7fc8fb1098291a43b06e4c56
+  version: https://github.com/hermeticbuild/llvm-redist/releases/download/llvmorg-23.1.8-r1/llvm-project-23.1.8.src.tar.zst
+  retrieved: "2026-12-21"
+  commit: 8bd1f7f0e77138b8a5a310dd1d74e74510aa32a3
+  sha256: f9e10ffc4fa8ef620094085a6d9e6c63749726ce5e6b7e343d4819b3ad3df04c
   license:
     - Apache-2.0 WITH LLVM-exception
     - BSD-3-Clause
@@ -1335,10 +1335,10 @@
   sha256: c01ce99d4b86a99ef83fb75ddc97ddd7669eb85996a2c35bc9ad9e83ecad47bc
   license: GPL-2.0-only
 - dependency: rules_cc
-  version: https://github.com/bazelbuild/rules_cc/releases/download/0.2.25/rules_cc-0.2.25.tar.gz
-  retrieved: "2026-10-02"
-  commit: 77064f0caa37d0fb2232f54feb5fba275aeebbd3
-  sha256: bd7124a844d0403b4b353bcea34d6c8b2ba88dc26881c26c9ee668da89b71846
+  version: https://github.com/bazelbuild/rules_cc/releases/download/0.2.29/rules_cc-0.2.29.tar.gz
+  retrieved: "2026-12-21"
+  commit: f35587948087313d43abb236e60deb3aa396a450
+  sha256: f3b2877728b8f460c48bd4024ea3c052cced8e2a9c173b9f907b95118aa3f343
   license: Apache-2.0
 - dependency: rules_foreign_cc
   version: https://github.com/bazel-contrib/rules_foreign_cc/releases/download/0.16.0/rules_foreign_cc-0.16.0.tar.gz
