@@ -2056,6 +2056,23 @@ func (s *Stack) CheckLocalAddressForBind(nicID tcpip.NICID, protocol tcpip.Netwo
 	return s.checkLocalAddress(nicID, protocol, addr, false /* includeTemporary */)
 }
 
+// CheckLocalAddressOnNIC reports whether addr is assigned to nicID. Temporary
+// copies do not make an address assigned to a NIC.
+func (s *Stack) CheckLocalAddressOnNIC(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	nic, ok := s.nics[nicID]
+	if !ok {
+		return false
+	}
+	if nic.Spoofing() {
+		return true
+	}
+	kind, ok := nic.localAddressKind(protocol, addr)
+	return ok && kind.IsPermanent()
+}
+
 func (s *Stack) checkLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr, includeTemporary bool) tcpip.NICID {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -2065,6 +2082,9 @@ func (s *Stack) checkLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProto
 		nic, ok := s.nics[nicID]
 		if !ok {
 			return 0
+		}
+		if nic.Spoofing() {
+			return nic.id
 		}
 		// In IPv4, linux only checks the interface. If it matches, then it does
 		// not bother with the address.

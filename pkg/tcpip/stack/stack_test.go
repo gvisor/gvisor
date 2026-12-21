@@ -5199,6 +5199,35 @@ func TestCheckLocalAddressIgnoresLoopbackTemporaryAddress(t *testing.T) {
 	}
 }
 
+func TestCheckLocalAddressForBindRespectsNICSpoofing(t *testing.T) {
+	const nicID = 1
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+	})
+	defer s.Destroy()
+	if err := s.CreateNIC(nicID, channel.New(0, defaultMTU, "")); err != nil {
+		t.Fatalf("s.CreateNIC(%d, _): %s", nicID, err)
+	}
+	if err := s.SetSpoofing(nicID, true); err != nil {
+		t.Fatalf("s.SetSpoofing(%d, true): %s", nicID, err)
+	}
+
+	for _, test := range []struct {
+		name     string
+		protocol tcpip.NetworkProtocolNumber
+		addr     netip.Addr
+	}{
+		{name: "IPv4", protocol: ipv4.ProtocolNumber, addr: netip.MustParseAddr("10.0.0.2")},
+		{name: "IPv6", protocol: ipv6.ProtocolNumber, addr: netip.MustParseAddr("2001:db8::2")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := s.CheckLocalAddressForBind(nicID, test.protocol, test.addr); got != nicID {
+				t.Errorf("s.CheckLocalAddressForBind(%d, %d, %s) = %d, want %d", nicID, test.protocol, test.addr, got, nicID)
+			}
+		})
+	}
+}
+
 func TestAddMulticastRoute(t *testing.T) {
 	const (
 		incomingNICID = 1
