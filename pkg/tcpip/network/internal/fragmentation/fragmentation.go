@@ -155,9 +155,7 @@ func NewFragmentation(blockSize uint16, highMemoryLimit, lowMemoryLimit int, rea
 		clock:          clock,
 		timeoutHandler: timeoutHandler,
 	}
-	// Job locks f.mu before invoking this callback; checklocks cannot carry
-	// that lock through the stored function value.
-	f.releaseJob = tcpip.NewJob(f.clock, &f.mu, f.releaseReassemblersLocked)
+	f.releaseJob = tcpip.NewJob(f.clock, &f.mu, f.releaseReassemblersLocked) // +checklocksignore=to call releaseReassemblersLocked, but not held: Job holds f.mu when invoking the callback.
 
 	return f
 }

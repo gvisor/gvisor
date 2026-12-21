@@ -19,6 +19,8 @@ import (
 	"go/token"
 	"slices"
 	"strings"
+
+	"golang.org/x/tools/go/ssa"
 )
 
 const (
@@ -47,6 +49,13 @@ type failData struct {
 // positionKey is a simple position string.
 type positionKey string
 
+// functionKey identifies an escaped function and, for a synthetic wrapper,
+// the source position at which it escaped.
+type functionKey struct {
+	fn  *ssa.Function
+	pos token.Pos
+}
+
 // positionKey converts from a token.Pos to a key we can use to track failures
 // as the position of the failure annotation is not the same as the position of
 // the actual failure (different column/offsets). Hence we ignore these fields
@@ -70,8 +79,17 @@ func (pc *passContext) addFailures(pos token.Pos, s string) {
 }
 
 // addExemption adds an exemption.
-func (pc *passContext) addExemption(pos token.Pos) {
-	pc.exemptions[pc.positionKey(pos)] = struct{}{}
+func (pc *passContext) addExemption(pos token.Pos, suffix string) {
+	var message string
+	if selector, ok := strings.CutPrefix(suffix, "="); ok {
+		message, _, _ = strings.Cut(selector, ":")
+		message = strings.TrimSpace(message)
+		if message == "" {
+			pc.pass.Reportf(pos, "missing diagnostic text in checklocks ignore")
+			return
+		}
+	}
+	pc.exemptions[pc.positionKey(pos)] = message
 }
 
 // addForce adds a force annotation.
@@ -91,7 +109,8 @@ func (pc *passContext) maybeFail(pos token.Pos, fmtStr string, args ...any) {
 			return
 		}
 	}
-	if _, ok := pc.exemptions[pc.positionKey(pos)]; ok {
+	if message, ok := pc.exemptions[pc.positionKey(pos)]; ok &&
+		(message == "" || strings.Contains(fmt.Sprintf(fmtStr, args...), message)) {
 		return // Ignored, not counted.
 	}
 	if !enableWrappers && !pos.IsValid() {
@@ -137,7 +156,7 @@ func (pc *passContext) extractLineFailures() {
 			for _, c := range cg.List {
 				pc.extractAnnotations(c.Text, map[string]func(string){
 					checkLocksFail:   func(p string) { pc.addFailures(c.Pos(), p) },
-					checkLocksIgnore: func(string) { pc.addExemption(c.Pos()) },
+					checkLocksIgnore: func(p string) { pc.addExemption(c.Pos(), p) },
 					checkLocksForce:  func(string) { pc.addForce(c.Pos()) },
 				})
 			}

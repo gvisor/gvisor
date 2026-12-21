@@ -74,10 +74,10 @@ type objectObservations struct {
 type passContext struct {
 	pass             *analysis.Pass
 	failures         map[positionKey]*failData
-	exemptions       map[positionKey]struct{}
+	exemptions       map[positionKey]string
 	forced           map[positionKey]struct{}
 	functions        map[*ssa.Function]struct{}
-	escapedFunctions map[*ssa.Function]struct{}
+	escapedFunctions map[functionKey]struct{}
 	observations     map[types.Object]*objectObservations
 }
 
@@ -145,10 +145,10 @@ func run(pass *analysis.Pass) (any, error) {
 	pc := &passContext{
 		pass:             pass,
 		failures:         make(map[positionKey]*failData),
-		exemptions:       make(map[positionKey]struct{}),
+		exemptions:       make(map[positionKey]string),
 		forced:           make(map[positionKey]struct{}),
 		functions:        make(map[*ssa.Function]struct{}),
-		escapedFunctions: make(map[*ssa.Function]struct{}),
+		escapedFunctions: make(map[functionKey]struct{}),
 	}
 
 	// Find all line failure annotations.
@@ -200,7 +200,7 @@ func run(pass *analysis.Pass) (any, error) {
 		pc.importLockFunctionFacts(obj.(*types.Func), &lff)
 
 		// Check the basic blocks in the function.
-		pc.checkFunction(nil, fn, &lff, nil, false /* force */)
+		pc.checkFunction(nil, token.NoPos, fn, &lff, nil, false /* force */)
 	}
 	for _, fn := range state.SrcFuncs {
 		// Ensure all anonymous functions are hit. They are not
@@ -209,7 +209,7 @@ func run(pass *analysis.Pass) (any, error) {
 			continue
 		}
 		var nolff lockFunctionFacts
-		pc.checkFunction(nil, fn, &nolff, nil, false /* force */)
+		pc.checkFunction(nil, token.NoPos, fn, &nolff, nil, false /* force */)
 	}
 
 	// Check for inferred checklocks annotations.
