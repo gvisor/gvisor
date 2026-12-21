@@ -392,11 +392,12 @@ PosixErrorOr<std::vector<std::string>> ListDir(absl::string_view abspath,
   return files;
 }
 
-PosixError DirContains(absl::string_view path,
-                       const std::vector<std::string>& expect,
-                       const std::vector<std::string>& exclude) {
-  ASSIGN_OR_RETURN_ERRNO(auto listing, ListDir(path, false));
-
+// Returns an error if listing, the entries of path, lacks an entry in expect
+// or has an entry in exclude.
+static PosixError ListingContains(absl::string_view path,
+                                  const std::vector<std::string>& listing,
+                                  const std::vector<std::string>& expect,
+                                  const std::vector<std::string>& exclude) {
   for (auto& expected_entry : expect) {
     auto cursor = std::find(listing.begin(), listing.end(), expected_entry);
     if (cursor == listing.end()) {
@@ -414,24 +415,23 @@ PosixError DirContains(absl::string_view path,
   return NoError();
 }
 
+PosixError DirContains(absl::string_view path,
+                       const std::vector<std::string>& expect,
+                       const std::vector<std::string>& exclude) {
+  ASSIGN_OR_RETURN_ERRNO(auto listing, ListDir(path, false));
+  return ListingContains(path, listing, expect, exclude);
+}
+
 PosixError EventuallyDirContains(absl::string_view path,
                                  const std::vector<std::string>& expect,
                                  const std::vector<std::string>& exclude) {
-  constexpr int kRetryCount = 100;
-  const absl::Duration kRetryDelay = absl::Milliseconds(100);
-
-  for (int i = 0; i < kRetryCount; ++i) {
-    auto res = DirContains(path, expect, exclude);
-    if (res.ok()) {
-      return res;
+  while (true) {
+    ASSIGN_OR_RETURN_ERRNO(auto listing, ListDir(path, false));
+    if (ListingContains(path, listing, expect, exclude).ok()) {
+      return NoError();
     }
-    if (i < kRetryCount - 1) {
-      // Sleep if this isn't the final iteration.
-      absl::SleepFor(kRetryDelay);
-    }
+    absl::SleepFor(absl::Milliseconds(100));
   }
-  return PosixError(ETIMEDOUT,
-                    "Timed out while waiting for directory to contain files ");
 }
 
 PosixError RecursivelyDelete(absl::string_view path, int* undeleted_dirs,

@@ -98,6 +98,33 @@ pages contain errors, so always check the actual Linux behavior.
 gVisor uses the [Google Test][googletest] test framework, with a few custom
 matchers and guidelines, described below.
 
+### Don't depend on timing
+
+A test's result must depend only on the order of events, not on how long they
+take. Test threads can stop for seconds when the machine is busy, on Linux and
+in gVisor. A test that waits a fixed time for an event that must happen fails
+when the event is late.
+
+*   When a test waits for an event that must happen, such as data, a
+    connection, a signal, a wakeup or a child's exit, wait without a time limit:
+    pass `kInfiniteTimeout` to `poll`, block in the call, or loop until the
+    condition is true. If the event never happens, the test runner's timeout
+    stops the test, and the log shows which test did not finish.
+*   To wait until another thread or process blocks in a system call, use
+    `WaitUntilInterruptibleSleep` from `test/util/proc_util.h`, not a sleep. It
+    waits until `/proc` shows the thread in any interruptible sleep, so make
+    sure that the call under test is the only place where the thread can
+    sleep. It keeps waiting while the thread is stopped. It fails if the thread
+    or process has exited, so a call that returns early fails the test instead
+    of making it hang.
+*   Use a timeout only when the test expects that nothing happens, for example
+    to check that `poll` returns no events. A late event then makes the test
+    check less, but it cannot make the test fail.
+*   Do not assert an upper limit on how long a call takes, unless that limit is
+    what the test checks. Then give it a large margin.
+*   Use a sleep only when a delay cannot change the result, for example to
+    make a race between two calls more likely when either order is correct.
+
 ### Syscall matchers
 
 When testing an individual system call, use the following syscall matchers,

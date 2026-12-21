@@ -13,10 +13,12 @@
 // limitations under the License.
 
 #include <errno.h>
+#include <linux/prctl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -25,6 +27,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <utility>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -89,11 +92,11 @@ void UninstallingSignalHandler(int signo) {
 
 TEST(TimerTest, ProcessKilledOnCPUSoftLimit) {
   constexpr absl::Duration kSoftLimit = absl::Seconds(1);
-  constexpr absl::Duration kHardLimit = absl::Seconds(3);
 
+  // With no hard limit, only the soft limit can stop the child.
   struct rlimit cpu_limits;
   cpu_limits.rlim_cur = absl::ToInt64Seconds(kSoftLimit);
-  cpu_limits.rlim_max = absl::ToInt64Seconds(kHardLimit);
+  cpu_limits.rlim_max = RLIM_INFINITY;
 
   int pid = fork();
   MaybeSave();
@@ -128,17 +131,6 @@ TEST(TimerTest, ProcessKilledOnCPUSoftLimit) {
   // rusage uses kernel/sched/cputime.c:thread_group_cputime_adjusted.
   absl::Duration cpu = ASSERT_NO_ERRNO_AND_VALUE(ProcessCPUTime(pid));
   EXPECT_GE(cpu, kSoftLimit);
-
-  // Child did not make it to the hard limit.
-  //
-  // Linux sends SIGXCPU synchronously with CPU tick updates. See
-  // kernel/time/timer.c:update_process_times:
-  //   => account_process_tick  // update task CPU usage.
-  //   => run_posix_cpu_timers  // enforce RLIMIT_CPU, sending signal.
-  //
-  // Thus, only chance for this to flake is if the system time required to
-  // deliver the signal exceeds 2s.
-  EXPECT_LT(cpu, kHardLimit);
 }
 
 TEST(TimerTest, ProcessPingedRepeatedlyAfterCPUSoftLimit) {
@@ -148,11 +140,11 @@ TEST(TimerTest, ProcessPingedRepeatedlyAfterCPUSoftLimit) {
   sigemptyset(&new_action.sa_mask);
 
   constexpr absl::Duration kSoftLimit = absl::Seconds(1);
-  constexpr absl::Duration kHardLimit = absl::Seconds(10);
 
+  // With no hard limit, only the soft limit can stop the child.
   struct rlimit cpu_limits;
   cpu_limits.rlim_cur = absl::ToInt64Seconds(kSoftLimit);
-  cpu_limits.rlim_max = absl::ToInt64Seconds(kHardLimit);
+  cpu_limits.rlim_max = RLIM_INFINITY;
 
   int pid = fork();
   MaybeSave();
@@ -182,11 +174,6 @@ TEST(TimerTest, ProcessPingedRepeatedlyAfterCPUSoftLimit) {
   absl::Duration cpu = ASSERT_NO_ERRNO_AND_VALUE(ProcessCPUTime(pid));
   // Following signals come every CPU second.
   EXPECT_GE(cpu, kSoftLimit + absl::Seconds(1));
-
-  // Child did not make it to the hard limit.
-  //
-  // As above, should not flake.
-  EXPECT_LT(cpu, kHardLimit);
 }
 
 TEST(TimerTest, ProcessKilledOnCPUHardLimit) {
@@ -232,81 +219,125 @@ TEST(TimerTest, ProcessKilledOnCPUHardLimit) {
 }
 
 TEST(TimerTest, RlimitCpuInheritedAcrossFork) {
-  pid_t child_pid = fork();
+  // The reaper has no CPU limit. The child sets the limit and forks the
+  // grandchild, which inherits the limit. The grandchild uses CPU only after
+  // the child exits, so the limit can only stop the grandchild. As a
+  // subreaper, the reaper then waits for the grandchild.
+  pid_t reaper_pid = fork();
   MaybeSave();
-  if (child_pid == 0) {
-    // Ignore SIGXCPU from the RLIMIT_CPU soft limit.
-    struct sigaction new_action;
-    new_action.sa_handler = NoopSignalHandler;
-    new_action.sa_flags = 0;
-    sigemptyset(&new_action.sa_mask);
-    TEST_PCHECK(sigaction(SIGXCPU, &new_action, nullptr) == 0);
+  if (reaper_pid == 0) {
+    TEST_PCHECK(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0);
+    int report[2];
+    TEST_PCHECK(pipe(report) == 0);
 
-    constexpr int kDelaySeconds = 2;
-    struct timespec ts;
-    TEST_PCHECK(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0);
-    struct rlimit cpu_limits;
-    // Set soft limit to 0 to expire immediately. This should cause
-    // a SIGXCPU to be sent to the grandchild immediately on fork.
-    cpu_limits.rlim_cur = 0;
-    // Set hard limit to expire a short time from now. (Since we
-    // may not be able to raise RLIMIT_CPU again, this must happen in a
-    // disposable child of the test process.)
-    // +1 to round up, presuming that ts.tv_nsec > 0.
-    cpu_limits.rlim_max = ts.tv_sec + kDelaySeconds + 1;
-    TEST_PCHECK(setrlimit(RLIMIT_CPU, &cpu_limits) == 0);
+    pid_t child_pid = fork();
     MaybeSave();
+    if (child_pid == 0) {
+      TEST_PCHECK(close(report[0]) == 0);
 
-    pid_t grandchild_pid = fork();
-    MaybeSave();
-    if (grandchild_pid == 0) {
-      int pipefd[2];
-      TEST_PCHECK(pipe(pipefd) == 0);
-      struct pollfd pfd;
-      pfd.fd = pipefd[0];
-      pfd.events = POLLIN;
-      struct timespec timeout;
-      timeout.tv_sec = 0;
-      timeout.tv_nsec = 1000;
+      // Ignore SIGXCPU from the RLIMIT_CPU soft limit.
+      struct sigaction new_action;
+      new_action.sa_handler = NoopSignalHandler;
+      new_action.sa_flags = 0;
+      sigemptyset(&new_action.sa_mask);
+      TEST_PCHECK(sigaction(SIGXCPU, &new_action, nullptr) == 0);
 
-      // Burn CPU.
-      uint64_t x = 0;
-      for (;;) {
-        x++;
-        benchmark::DoNotOptimize(x);  // Don't optimize this loop away.
-        // Periodically block to ensure that child_pid gets a chance to run and
-        // block in waitid().
-        // TODO: b/315388929 - remove this
-        if (x % 16384 == 0) {
-          TEST_PCHECK(RetryEINTR(ppoll)(&pfd, 1, &timeout, nullptr) == 0);
+      constexpr int kDelaySeconds = 2;
+      struct timespec ts;
+      TEST_PCHECK(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0);
+      struct rlimit cpu_limits;
+      // Set soft limit to 0 to expire immediately. This should cause
+      // a SIGXCPU to be sent to the grandchild immediately on fork.
+      cpu_limits.rlim_cur = 0;
+      // Set hard limit to expire a short time from now. (Since we
+      // may not be able to raise RLIMIT_CPU again, this must happen in a
+      // disposable child of the test process.)
+      // +1 to round up, presuming that ts.tv_nsec > 0.
+      cpu_limits.rlim_max = ts.tv_sec + kDelaySeconds + 1;
+      TEST_PCHECK(setrlimit(RLIMIT_CPU, &cpu_limits) == 0);
+      MaybeSave();
+
+      // The grandchild reads EOF from start when the child exits.
+      int start[2];
+      TEST_PCHECK(pipe(start) == 0);
+      pid_t grandchild_pid = fork();
+      MaybeSave();
+      if (grandchild_pid == 0) {
+        TEST_PCHECK(close(start[1]) == 0);
+        char c;
+        TEST_PCHECK(RetryEINTR(read)(start[0], &c, sizeof(c)) == 0);
+
+        // Burn CPU.
+        uint64_t x = 0;
+        for (;;) {
+          x++;
+          benchmark::DoNotOptimize(x);  // Don't optimize this loop away.
         }
       }
+      TEST_PCHECK(grandchild_pid > 0);
+
+      const std::pair<pid_t, rlim_t> msg = {grandchild_pid,
+                                            cpu_limits.rlim_max};
+      TEST_PCHECK(WriteFd(report[1], &msg, sizeof(msg)) == sizeof(msg));
+      _exit(0);
     }
-    TEST_PCHECK(grandchild_pid > 0);
+    TEST_PCHECK(child_pid > 0);
+    TEST_PCHECK(close(report[1]) == 0);
+
+    std::pair<pid_t, rlim_t> msg;
+    TEST_PCHECK(ReadFd(report[0], &msg, sizeof(msg)) == sizeof(msg));
+    int status;
+    TEST_PCHECK(waitpid(child_pid, &status, 0) == child_pid);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
     // Wait for the grandchild to exit, but do not reap it. This will allow us
     // to check its CPU usage while it is zombied.
+    const pid_t grandchild_pid = msg.first;
     TEST_PCHECK(waitid(P_PID, grandchild_pid, nullptr, WEXITED | WNOWAIT) == 0);
     MaybeSave();
+    struct timespec ts;
     TEST_PCHECK(clock_gettime(ProcessCPUClock(grandchild_pid), &ts) == 0);
-    TEST_CHECK(ts.tv_sec >= static_cast<long>(cpu_limits.rlim_max));
+    TEST_CHECK(ts.tv_sec >= static_cast<long>(msg.second));
     // Reap the grandchild and check that it was SIGKILLed by the RLIMIT_CPU
     // hard limit.
-    int status;
     TEST_PCHECK(waitpid(grandchild_pid, &status, 0) == grandchild_pid);
     TEST_CHECK(WIFSIGNALED(status) && (WTERMSIG(status) == SIGKILL));
     _exit(0);
   }
 
   int status;
-  ASSERT_THAT(waitpid(child_pid, &status, 0),
-              SyscallSucceedsWithValue(child_pid));
+  ASSERT_THAT(waitpid(reaper_pid, &status, 0),
+              SyscallSucceedsWithValue(reaper_pid));
   EXPECT_TRUE(WIFEXITED(status) && (WEXITSTATUS(status) == 0))
       << "status = " << status;
 }
 
 // See timerfd.cc:TimerSlack() for rationale.
 constexpr absl::Duration kTimerSlack = absl::Milliseconds(500);
+
+absl::Duration MonotonicNow() {
+  struct timespec ts;
+  TEST_PCHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+  return absl::DurationFromTimespec(ts);
+}
+
+// Waits until timer has expired at least n times. timer is a CLOCK_MONOTONIC
+// timer that was armed after armed_after, with an initial expiration and an
+// interval of period. timer_gettime brings the timer's expirations up to date.
+void WaitForExpirations(const IntervalTimer& timer, absl::Duration armed_after,
+                        absl::Duration period, int64_t n) {
+  for (;;) {
+    const absl::Duration now = MonotonicNow();
+    const struct itimerspec its = ASSERT_NO_ERRNO_AND_VALUE(timer.Get());
+    // The next expiration is the next one after the expirations so far.
+    const absl::Duration next = now + absl::DurationFromTimespec(its.it_value);
+    absl::Duration rem;
+    if (absl::IDivDuration(next - armed_after - period, period, &rem) >= n) {
+      return;
+    }
+    absl::SleepFor(period);
+  }
+}
 
 TEST(IntervalTimerTest, IsInitiallyStopped) {
   struct sigevent sev = {};
@@ -407,8 +438,9 @@ TEST(IntervalTimerTest, PeriodicGroupDirectedSignal) {
   its.it_value = its.it_interval = absl::ToTimespec(kPeriod);
   ASSERT_NO_ERRNO(timer.Set(0, its));
 
-  absl::SleepFor(kPeriod * kCycles + kTimerSlack);
-  EXPECT_GE(counted_signals.load(), kCycles);
+  while (counted_signals.load() < kCycles) {
+    absl::SleepFor(kPeriod);
+  }
 }
 
 TEST(IntervalTimerTest, PeriodicThreadDirectedSignal) {
@@ -433,10 +465,12 @@ TEST(IntervalTimerTest, PeriodicThreadDirectedSignal) {
   constexpr int kCycles = 3;
   struct itimerspec its = {};
   its.it_value = its.it_interval = absl::ToTimespec(kPeriod);
+  const absl::Duration armed_after = MonotonicNow();
   ASSERT_NO_ERRNO(timer.Set(0, its));
-  absl::SleepFor(kPeriod * kCycles + kTimerSlack);
+  ASSERT_NO_FATAL_FAILURE(
+      WaitForExpirations(timer, armed_after, kPeriod, kCycles));
 
-  // At least kCycles expirations should have occurred, resulting in kCycles-1
+  // At least kCycles expirations have occurred, resulting in kCycles-1
   // overruns (the first expiration sent the signal successfully).
   siginfo_t si;
   struct timespec zero_ts = absl::ToTimespec(absl::ZeroDuration());
@@ -535,8 +569,10 @@ TEST(IntervalTimerTest, RealTimeSignalsAreNotDuplicated) {
   constexpr int kCycles = 3;
   struct itimerspec its = {};
   its.it_value = its.it_interval = absl::ToTimespec(kPeriod);
+  const absl::Duration armed_after = MonotonicNow();
   ASSERT_NO_ERRNO(timer.Set(0, its));
-  absl::SleepFor(kPeriod * kCycles + kTimerSlack);
+  ASSERT_NO_FATAL_FAILURE(
+      WaitForExpirations(timer, armed_after, kPeriod, kCycles));
 
   struct timespec zero_ts = absl::ToTimespec(absl::ZeroDuration());
   siginfo_t si;
@@ -545,7 +581,10 @@ TEST(IntervalTimerTest, RealTimeSignalsAreNotDuplicated) {
   EXPECT_EQ(si.si_signo, kSigno);
   EXPECT_EQ(si.si_code, SI_TIMER);
   EXPECT_EQ(si.si_timerid, timer.get());
-  EXPECT_EQ(si.si_overrun, kCycles - 1);
+  // More expirations can occur before sigtimedwait, so the count has only a
+  // lower bound. A timer that queued a signal for each expiration would report
+  // si_overrun 0 here.
+  EXPECT_GE(si.si_overrun, kCycles - 1);
   EXPECT_EQ(si.si_int, kSigvalue);
 
   // Stop the timer so that no further signals are enqueued after sigtimedwait.

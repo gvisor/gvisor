@@ -65,13 +65,6 @@ namespace testing {
 
 namespace {
 
-int IcmpTimeoutMillis() {
-  // Fuchsia's CI infra is susceptible to timing jumps. Set a negative timeout
-  // so that poll will block indefinitely, which effectively delegates the
-  // timeout to infra.
-  return GvisorPlatform() == Platform::kFuchsia ? -1 : 1000;
-}
-
 // Fixture for tests parameterized by the address family to use (AF_INET and
 // AF_INET6) when creating sockets.
 class UdpSocketTest : public ::testing::TestWithParam<int> {
@@ -119,7 +112,6 @@ class UdpSocketTest : public ::testing::TestWithParam<int> {
 
 // Blocks until POLLIN is signaled on fd.
 void BlockUntilPollin(int fd) {
-  constexpr int kInfiniteTimeout = -1;
   pollfd pfd = {
       .fd = fd,
       .events = POLLIN,
@@ -405,7 +397,7 @@ TEST_P(UdpSocketTest, ConnectWriteToInvalidPort) {
 
   // Poll to make sure we get the ICMP error back.
   struct pollfd pfd = {sock_.get(), POLLERR, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, IcmpTimeoutMillis()),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Now verify that we got an ICMP error back of ECONNREFUSED.
@@ -822,7 +814,7 @@ TEST_P(UdpSocketTest, ConnectAndSendNoReceiver) {
 
   // Poll to make sure we get the ICMP error back before issuing more writes.
   struct pollfd pfd = {sock_.get(), POLLERR, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, IcmpTimeoutMillis()),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Next write should fail with ECONNREFUSED due to the ICMP error generated in
@@ -835,7 +827,7 @@ TEST_P(UdpSocketTest, ConnectAndSendNoReceiver) {
   ASSERT_THAT(send(sock_.get(), buf, sizeof(buf), 0), SyscallSucceeds());
 
   // Poll to make sure we get the ICMP error back before issuing more writes.
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, IcmpTimeoutMillis()),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Next write should fail with ECONNREFUSED due to the ICMP error generated in
@@ -944,7 +936,7 @@ TEST_P(UdpSocketTest, RecvErrorConnRefused) {
   msg.msg_name = reinterpret_cast<void*>(&remote);
   msg.msg_namelen = addrlen_;
   struct pollfd pfd = {.fd = sock_.get(), .events = POLLIN};
-  int ready = poll(&pfd, 1, 1000);
+  int ready = poll(&pfd, 1, kInfiniteTimeout);
   ASSERT_TRUE(ready > 0 && (pfd.revents & POLLERR));
   ASSERT_THAT(recvmsg(sock_.get(), &msg, MSG_ERRQUEUE),
               SyscallSucceedsWithValue(kBufLen));
@@ -1137,7 +1129,7 @@ TEST_P(UdpSocketTest, ReceiveBeforeConnect) {
   // Receive the data. It works because it was sent before the connect.
   char received[sizeof(buf)] = {};
   EXPECT_THAT(
-      RecvTimeout(bind_.get(), received, sizeof(received), 1 /*timeout*/),
+      RecvTimeout(bind_.get(), received, sizeof(received), kInfiniteTimeout),
       IsPosixErrorOkAndHolds(sizeof(received)));
   EXPECT_EQ(memcmp(buf, received, sizeof(buf)), 0);
 
@@ -1226,8 +1218,9 @@ TEST_P(UdpSocketTest, ReadShutdownNonblockPendingData) {
   EXPECT_THAT(shutdown(bind_.get(), SHUT_RD), SyscallSucceeds());
 
   // We should get the data even though read has been shutdown.
-  EXPECT_THAT(RecvTimeout(bind_.get(), received, 2 /*buf_size*/, 1 /*timeout*/),
-              IsPosixErrorOkAndHolds(2));
+  EXPECT_THAT(
+      RecvTimeout(bind_.get(), received, 2 /*buf_size*/, kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(2));
 
   // Because we read less than the entire packet length, since it's a packet
   // based socket any subsequent reads should return EWOULDBLOCK.
@@ -1860,7 +1853,7 @@ TEST_P(UdpSocketTest, RecvBufLimitsEmptyRcvBuf) {
         SyscallSucceedsWithValue(buf.size()));
     std::vector<char> received(buf.size());
     EXPECT_THAT(RecvTimeout(bind_.get(), received.data(), received.size(),
-                            1 /*timeout*/),
+                            kInfiniteTimeout),
                 IsPosixErrorOkAndHolds(received.size()));
   }
 
@@ -1876,7 +1869,7 @@ TEST_P(UdpSocketTest, RecvBufLimitsEmptyRcvBuf) {
 
     std::vector<char> received(buf.size());
     ASSERT_THAT(RecvTimeout(bind_.get(), received.data(), received.size(),
-                            1 /*timeout*/),
+                            kInfiniteTimeout),
                 IsPosixErrorOkAndHolds(received.size()));
   }
 }

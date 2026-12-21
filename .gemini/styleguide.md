@@ -94,6 +94,9 @@ When reviewing system call tests:
 *   Prefer the RAII test utilities over custom test harnesses, and local class
     instances over full test fixtures. Add a shared test utility only when more
     than one test needs it.
+*   Tests must not depend on timing: a wait for an event that must happen has
+    no time limit, and a timeout is only for checks that nothing happens. See
+    "Don't depend on timing" in `//test/syscalls/README.md`.
 
 ## Performance
 

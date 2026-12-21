@@ -17,6 +17,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -25,6 +26,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <functional>
@@ -33,11 +35,12 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
+#include "test/util/eventfd_util.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
@@ -466,30 +469,40 @@ TEST_P(UnixNonStreamSocketPairTest, PollAfterFullShutdown) {
   EXPECT_EQ(poll_fd.revents, POLLIN | POLLOUT | POLLRDHUP | POLLHUP);
 }
 
-constexpr int kBlockedPollTimeoutMs = 3000;
-
 struct BlockedPollResult {
   int ret;
   int16_t revents;
+  int16_t control_revents;
 };
 
 // Blocks a poller on fd in a background thread — with an events mask that
 // contains no data events, only POLLRDHUP or the implicit POLLHUP/POLLERR
 // (events=0) — then runs trigger() and reports how poll returned. A kernel
-// that fails to wake hangup-only waiters on shutdown makes poll ride out
-// its full timeout and return 0.
+// that fails to wake hangup-only waiters on shutdown makes the test hang.
+//
+// If control_fd is an eventfd, the poller also waits for it to be readable,
+// and the eventfd is signaled after trigger(). This ends the poll when
+// trigger() must not wake the poller.
 BlockedPollResult PollDuringTrigger(int fd, int16_t events,
-                                    const std::function<void()>& trigger) {
+                                    const std::function<void()>& trigger,
+                                    int control_fd = -1) {
   BlockedPollResult res = {};
-  struct pollfd pfd = {fd, events, 0};
+  struct pollfd pfds[2] = {{fd, events, 0}, {control_fd, POLLIN, 0}};
+  const nfds_t nfds = control_fd >= 0 ? 2 : 1;
+  std::atomic<pid_t> poller_tid = 0;
   ScopedThread t([&] {
-    res.ret = RetryEINTR(poll)(&pfd, 1, kBlockedPollTimeoutMs);
-    res.revents = pfd.revents;
+    poller_tid = gettid();
+    res.ret = RetryEINTR(poll)(pfds, nfds, kInfiniteTimeout);
+    res.revents = pfds[0].revents;
+    res.control_revents = pfds[1].revents;
   });
-  // Give the poller time to block. If the trigger still wins the race, the
-  // test degrades to checking poll's entry-time readiness.
-  absl::SleepFor(absl::Milliseconds(300));
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), poller_tid));
   trigger();
+  if (control_fd >= 0) {
+    const uint64_t val = 1;
+    EXPECT_THAT(write(control_fd, &val, sizeof(val)),
+                SyscallSucceedsWithValue(sizeof(val)));
+  }
   t.Join();
   return res;
 }
@@ -523,8 +536,8 @@ TEST_P(UnixNonStreamSocketPairTest, ReadShutdownWakesRdHupOnlyPoller) {
 
 // The peer's blocked POLLRDHUP-only poller: a write shutdown propagates to
 // the peer's read side on seqpacket sockets, waking the poller; on
-// datagram sockets there is no propagation and the poller must ride out
-// its timeout undisturbed.
+// datagram sockets there is no propagation, and only the control eventfd
+// ends the poll.
 TEST_P(UnixNonStreamSocketPairTest, WriteShutdownPeerRdHupWakeup) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
@@ -535,14 +548,22 @@ TEST_P(UnixNonStreamSocketPairTest, WriteShutdownPeerRdHupWakeup) {
       SyscallSucceeds());
 
   const int peer = sockets->second_fd();
-  BlockedPollResult res = PollDuringTrigger(
-      sockets->first_fd(), POLLRDHUP,
-      [peer] { ASSERT_THAT(shutdown(peer, SHUT_WR), SyscallSucceeds()); });
+  const auto trigger = [peer] {
+    ASSERT_THAT(shutdown(peer, SHUT_WR), SyscallSucceeds());
+  };
   if (type == SOCK_SEQPACKET) {
+    BlockedPollResult res =
+        PollDuringTrigger(sockets->first_fd(), POLLRDHUP, trigger);
     EXPECT_EQ(res.ret, 1);
     EXPECT_EQ(res.revents, POLLRDHUP);
   } else {
-    EXPECT_EQ(res.ret, 0);
+    const FileDescriptor control =
+        ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_CLOEXEC));
+    BlockedPollResult res = PollDuringTrigger(sockets->first_fd(), POLLRDHUP,
+                                              trigger, control.get());
+    EXPECT_EQ(res.ret, 1);
+    EXPECT_EQ(res.revents, 0);
+    EXPECT_EQ(res.control_revents, POLLIN);
   }
 }
 

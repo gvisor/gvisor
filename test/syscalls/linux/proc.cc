@@ -105,7 +105,6 @@
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 #include "test/util/time_util.h"
-#include "test/util/timer_util.h"
 
 // NOTE(magi): No, this isn't really a syscall but this is a really simple
 // way to get it tested on both gVisor, PTrace and Linux.
@@ -2026,18 +2025,15 @@ PosixErrorOr<uint64_t> ProcStatCpuBusyTicks() {
 TEST(ProcStat, CpuTimeAccrues) {
   uint64_t before = ASSERT_NO_ERRNO_AND_VALUE(ProcStatCpuBusyTicks());
 
-  // Burn CPU for long enough to register several USER_HZ ticks (typically
-  // 10ms each). The volatile sink prevents the loop from being optimized away.
-  const absl::Time deadline = absl::Now() + absl::Milliseconds(500);
+  // Burn CPU until the busy time grows. How long that takes depends on how
+  // much CPU time the test gets, not on wall time. The volatile sink prevents
+  // the loop from being optimized away.
   volatile uint64_t sink = 0;
-  while (absl::Now() < deadline) {
+  while (ASSERT_NO_ERRNO_AND_VALUE(ProcStatCpuBusyTicks()) <= before) {
     for (int i = 0; i < 100000; i++) {
       sink += i;
     }
   }
-
-  uint64_t after = ASSERT_NO_ERRNO_AND_VALUE(ProcStatCpuBusyTicks());
-  EXPECT_GT(after, before);
 }
 
 TEST(ProcLoadavg, EndsWithNewline) {
@@ -2540,8 +2536,6 @@ TEST(ProcPidStatusTest, StateSleeping) {
         const DisableSave ds;
         // Try multiple times in case the child isn't sleeping when status file
         // is read.
-        MonotonicTimer timer;
-        timer.Start();
         for (;;) {
           ASSIGN_OR_RETURN_ERRNO(
               std::string status_str,
@@ -2550,9 +2544,6 @@ TEST(ProcPidStatusTest, StateSleeping) {
           if (map["State"] == std::string("S (sleeping)")) {
             // Test passed!
             return NoError();
-          }
-          if (timer.Duration() > absl::Seconds(10)) {
-            return PosixError(ETIMEDOUT, "Timeout waiting for child to sleep");
           }
           absl::SleepFor(absl::Milliseconds(10));
         }
@@ -3158,48 +3149,6 @@ TEST(ProcPidFile, SubprocessExited) {
 
   EXPECT_THAT(ReadWhileExited("coredump_filter", buf, sizeof(buf)),
               SyscallFailsWithErrno(ESRCH));
-}
-
-PosixError DirContains(absl::string_view path,
-                       const std::vector<std::string>& expect,
-                       const std::vector<std::string>& exclude) {
-  ASSIGN_OR_RETURN_ERRNO(auto listing, ListDir(path, false));
-
-  for (auto& expected_entry : expect) {
-    auto cursor = std::find(listing.begin(), listing.end(), expected_entry);
-    if (cursor == listing.end()) {
-      return PosixError(
-          ENOENT,
-          absl::StrCat("Failed to find one or more paths in '", path, "'"));
-    }
-  }
-  for (auto& excluded_entry : exclude) {
-    auto cursor = std::find(listing.begin(), listing.end(), excluded_entry);
-    if (cursor != listing.end()) {
-      return PosixError(ENOENT, absl::StrCat("File '", excluded_entry,
-                                             "' found in path '", path, "'"));
-    }
-  }
-  return NoError();
-}
-
-PosixError EventuallyDirContains(absl::string_view path,
-                                 const std::vector<std::string>& expect,
-                                 const std::vector<std::string>& exclude) {
-  constexpr int kRetryCount = 100;
-  const absl::Duration kRetryDelay = absl::Milliseconds(100);
-
-  for (int i = 0; i < kRetryCount; ++i) {
-    auto res = DirContains(path, expect, exclude);
-    if (res.ok()) {
-      return res;
-    } else if (i < kRetryCount - 1) {
-      // Sleep if this isn't the final iteration.
-      absl::SleepFor(kRetryDelay);
-    }
-  }
-  return PosixError(ETIMEDOUT,
-                    "Timed out while waiting for directory to contain files ");
 }
 
 std::vector<std::string> TaskFiles(const std::vector<pid_t>& pids) {

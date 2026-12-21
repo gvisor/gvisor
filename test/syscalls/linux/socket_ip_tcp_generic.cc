@@ -50,9 +50,6 @@ namespace testing {
 using ::testing::AnyOf;
 using ::testing::Eq;
 
-// The amount of time to wait for something expected to occur.
-constexpr int kPositiveTimeoutMs = 60 * 1000;
-
 // The amount of time to wait for something unexpected to not occur.
 constexpr int kNegativeTimeoutMs = 3 * 1000;
 
@@ -77,7 +74,7 @@ TEST(TcpConnectTest, RefusalIsReportedOnce) {
         SyscallFailsWithErrno(nonblocking ? EINPROGRESS : ECONNREFUSED));
     if (nonblocking) {
       pollfd failed = {client.get(), POLLERR, 0};
-      ASSERT_THAT(RetryEINTR(poll)(&failed, 1, kPositiveTimeoutMs),
+      ASSERT_THAT(RetryEINTR(poll)(&failed, 1, kInfiniteTimeout),
                   SyscallSucceedsWithValue(1));
       ASSERT_NE(failed.revents & POLLERR, 0);
       int err;
@@ -133,7 +130,7 @@ TEST_P(TCPSocketPairTest, CheckTcpInfoFields) {
 
   // Wait until second_fd sees the data and then recv it.
   struct pollfd poll_fd = {sockets->second_fd(), POLLIN, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), buf, sizeof(buf), 0),
@@ -163,15 +160,15 @@ TEST_P(TCPSocketPairTest, RSTSentOnCloseWithUnreadData) {
 
   // Wait until t_ sees the data on its side but don't read it.
   struct pollfd poll_fd = {sockets->second_fd(), POLLIN | POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Now close the connected without reading the data.
   ASSERT_THAT(close(sockets->release_second_fd()), SyscallSucceeds());
 
-  // Wait for the other end to receive the RST (up to 20 seconds).
+  // Wait for the other end to receive the RST.
   struct pollfd poll_fd2 = {sockets->first_fd(), POLLIN | POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // A shutdown with unread data will cause a RST to be sent instead
@@ -190,7 +187,7 @@ TEST_P(TCPSocketPairTest, RSTCausesPollHUP) {
 
   // Wait until second sees the data on its side but don't read it.
   struct pollfd poll_fd = {sockets->second_fd(), POLLIN, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_EQ(poll_fd.revents & POLLIN, POLLIN);
 
@@ -208,7 +205,7 @@ TEST_P(TCPSocketPairTest, RSTCausesPollHUP) {
 
   // Wait for the other end to receive the RST.
   struct pollfd poll_fd3 = {sockets->first_fd(), POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd3, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd3, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   ASSERT_NE(poll_fd3.revents & POLLHUP, 0);
 }
@@ -226,12 +223,12 @@ TEST_P(TCPSocketPairTest, RSTSentOnCloseWithUnreadDataAllowsReadBuffered) {
 
   // Wait until second sees the data on its side but don't read it.
   struct pollfd poll_fd = {sockets->second_fd(), POLLIN, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Wait until first sees the data on its side but don't read it.
   struct pollfd poll_fd2 = {sockets->first_fd(), POLLIN, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Now close the connected socket without reading the data from the second.
@@ -239,7 +236,7 @@ TEST_P(TCPSocketPairTest, RSTSentOnCloseWithUnreadDataAllowsReadBuffered) {
 
   // Wait for the other end to receive the RST.
   struct pollfd poll_fd3 = {sockets->first_fd(), POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd3, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd3, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Since we also have data buffered we should be able to read it before
@@ -264,15 +261,15 @@ TEST_P(TCPSocketPairTest, FINSentOnShutdownWrWithUnreadData) {
 
   // Wait until t_ sees the data on its side but don't read it.
   struct pollfd poll_fd = {sockets->second_fd(), POLLIN | POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Now shutdown the write end leaving the read end open.
   ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
 
-  // Wait for the other end to receive the FIN (up to 20 seconds).
+  // Wait for the other end to receive the FIN.
   struct pollfd poll_fd2 = {sockets->first_fd(), POLLIN | POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Since we didn't shutdown the read end this will be a clean close.
@@ -291,7 +288,7 @@ TEST_P(TCPSocketPairTest, ShutdownRdShouldCauseNoPacketsWithUnreadData) {
 
   // Wait until t_ sees the data on its side but don't read it.
   struct pollfd poll_fd = {sockets->second_fd(), POLLIN | POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Now shutdown the read end, this will generate no packets to the other end.
@@ -315,7 +312,7 @@ TEST_P(TCPSocketPairTest, ShutdownRdAllowsReadOfReceivedDataBeforeEOF) {
 
   // Wait until t_ sees the data on its side but don't read it.
   struct pollfd poll_fd = {sockets->second_fd(), POLLIN | POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Now shutdown the read end.
@@ -326,7 +323,7 @@ TEST_P(TCPSocketPairTest, ShutdownRdAllowsReadOfReceivedDataBeforeEOF) {
               SyscallSucceedsWithValue(sizeof(buf)));
 
   // After reading all of the data, reading the closed read end returns EOF.
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   ASSERT_THAT(RetryEINTR(read)(sockets->second_fd(), buf, sizeof(buf)),
               SyscallSucceedsWithValue(0));
@@ -373,7 +370,7 @@ TEST_P(TCPSocketPairTest, ClosedReadNonBlockingSocket) {
 
   // Wait until second_fd sees the data and then recv it.
   struct pollfd poll_fd = {sockets->second_fd(), POLLIN, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), buf, sizeof(buf), 0),
@@ -384,7 +381,7 @@ TEST_P(TCPSocketPairTest, ClosedReadNonBlockingSocket) {
 
   // Wait for close notification and recv again.
   struct pollfd poll_fd2 = {sockets->second_fd(), POLLIN, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), buf, sizeof(buf), 0),
@@ -401,7 +398,7 @@ TEST_P(TCPSocketPairTest,
 
   // Wait until t_ sees the data on its side but don't read it.
   struct pollfd poll_fd = {sockets->second_fd(), POLLIN | POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Now shutdown the read end, this will generate no packets to the other end.
@@ -414,7 +411,7 @@ TEST_P(TCPSocketPairTest,
 
   // Now since we've fully closed the connection it will generate a RST.
   ASSERT_THAT(close(sockets->release_second_fd()), SyscallSucceeds());
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));  // The other end has closed.
 
   // A shutdown with unread data will cause a RST to be sent instead
@@ -583,7 +580,7 @@ TEST_P(TCPSocketPairTest, SetSoKeepaliveClosed) {
       .events = POLLIN | POLLHUP,
       .revents = 0,
   };
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   ASSERT_EQ(pfd.revents & POLLHUP, POLLHUP);
 
@@ -1001,12 +998,6 @@ TEST_P(TCPSocketPairTest, ReceiveAfterShutdownWrite) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
   const int fd = sockets->first_fd();
   const int peer = sockets->second_fd();
-  const struct timeval timeout = {.tv_sec = 10};
-  for (int sock : {fd, peer}) {
-    ASSERT_THAT(
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)),
-        SyscallSucceeds());
-  }
   const int linger2 = -1;
   ASSERT_THAT(
       setsockopt(fd, IPPROTO_TCP, TCP_LINGER2, &linger2, sizeof(linger2)),
@@ -1417,7 +1408,7 @@ TEST_P(TCPSocketPairTest, TCPResetDuringClose) {
       ScopedThread t([&]() {
         // Close one end to trigger sending of a FIN.
         struct pollfd poll_fd = {sockets->second_fd(), POLLIN | POLLHUP, 0};
-        ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+        ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
                     SyscallSucceedsWithValue(1));
         ASSERT_THAT(close(sockets->release_second_fd()), SyscallSucceeds());
       });
@@ -1572,9 +1563,12 @@ TEST_P(TCPSocketPairTest, CloseWithLingerOption) {
 TEST_P(TCPSocketPairTest, CloseWithLingerOptionInFinWait2) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
+  // The linger time is long enough that a delay cannot make close look like it
+  // lingered. If close does linger, the test hangs until the test runner's
+  // timeout.
   struct linger sl = {
       .l_onoff = 1,
-      .l_linger = 5,
+      .l_linger = 600,
   };
   ASSERT_THAT(
       setsockopt(sockets->first_fd(), SOL_SOCKET, SO_LINGER, &sl, sizeof(sl)),
@@ -1582,8 +1576,6 @@ TEST_P(TCPSocketPairTest, CloseWithLingerOptionInFinWait2) {
 
   // Send the FIN and wait until the peer acknowledges it.
   ASSERT_THAT(shutdown(sockets->first_fd(), SHUT_WR), SyscallSucceeds());
-  const absl::Time deadline =
-      absl::Now() + absl::Milliseconds(kPositiveTimeoutMs);
   int state;
   do {
     absl::SleepFor(absl::Milliseconds(10));
@@ -1593,8 +1585,7 @@ TEST_P(TCPSocketPairTest, CloseWithLingerOptionInFinWait2) {
                            &info_len),
                 SyscallSucceeds());
     state = info.tcpi_state;
-  } while (state != TCP_FIN_WAIT2 && absl::Now() < deadline);
-  ASSERT_EQ(state, TCP_FIN_WAIT2);
+  } while (state != TCP_FIN_WAIT2);
 
   // The peer is still open, but close() returns at once.
   const DisableSave disable_save;  // Timing-related.
@@ -1637,14 +1628,14 @@ TEST_P(TCPSocketPairTest, ResetWithSoLingerZeroTimeoutOption) {
 
   // Wait until the socket sees the data on its side but don't read it.
   struct pollfd poll_fd = {sockets->second_fd(), POLLIN | POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   ASSERT_THAT(close(sockets->release_first_fd()), SyscallSucceeds());
 
   // Attempt to write, but not possible because of connection reset.
   poll_fd = {sockets->second_fd(), POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   char buffer[10] = {};

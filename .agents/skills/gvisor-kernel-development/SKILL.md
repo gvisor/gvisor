@@ -81,6 +81,10 @@ verify that the system call behaves in the same expected way.
 
 These tests are defined in `//test/syscalls/linux` as `.cc`.
 
+A syscall test must not wait a fixed time for an event that must happen: wait
+without a time limit, and use a timeout only to check that nothing happens. See
+"Don't depend on timing" in `//test/syscalls/README.md`.
+
 If you change or add a syscall test, you should first run it under Linux to make
 sure that the syscall test works properly under Linux. A syscall test that fails
 under Linux reflects a problem with the test itself, not a problem in gVisor. If

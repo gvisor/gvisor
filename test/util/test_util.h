@@ -245,6 +245,12 @@ constexpr char kStarnix[] = "starnix";
 constexpr char kSystrap[] = "systrap";
 }  // namespace Platform
 
+// A timeout that never expires, for poll(2), epoll_wait(2) and the receive
+// helpers that take a timeout. A wait for an event that must happen uses it,
+// so that a slow test does not fail. A regression makes the test hang until
+// the test runner's timeout.
+constexpr int kInfiniteTimeout = -1;
+
 bool IsRunningOnGvisor();
 bool IsRunningOnRunsc();
 const std::string GvisorPlatform();

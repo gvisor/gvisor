@@ -86,14 +86,8 @@ using SubprocessCallback = std::function<void()>;
 // Minor device number for an unopened ptmx file.
 constexpr int kPtmxMinor = 2;
 
-// The timeout when polling for data from a pty. When data is written to one end
-// of a pty, Linux asynchronously makes it available to the other end, so we
-// have to wait.
-constexpr absl::Duration kTimeout = absl::Seconds(20);
-
-// Similar to kTimeout, but shorter: This timeout is used for tests where
-// the expected behavior is to observe a timeout, which helps speed up tests.
-constexpr absl::Duration kTimeoutShort = absl::Seconds(2);
+// How long a test waits to show that no data arrives.
+constexpr absl::Duration kNoDataTimeout = absl::Seconds(2);
 
 // The maximum line size in bytes returned per read from a pty file.
 constexpr int kMaxLineSize = 4096;
@@ -140,7 +134,8 @@ struct kernel_termios DefaultTermios() {
   return t;
 }
 
-// PollAndReadFd tries to read count bytes from buf within timeout.
+// PollAndReadFd tries to read count bytes from buf within timeout, which may
+// be absl::InfiniteDuration().
 //
 // Returns a partial read if some bytes were read.
 //
@@ -153,7 +148,10 @@ PosixErrorOr<size_t> PollAndReadFd(int fd, void* buf, size_t count,
   absl::Duration remaining;
   while ((remaining = end - absl::Now()) > absl::ZeroDuration()) {
     struct pollfd pfd = {fd, POLLIN, 0};
-    int ret = RetryEINTR(poll)(&pfd, 1, absl::ToInt64Milliseconds(remaining));
+    int ret = RetryEINTR(poll)(&pfd, 1,
+                               remaining == absl::InfiniteDuration()
+                                   ? kInfiniteTimeout
+                                   : absl::ToInt64Milliseconds(remaining));
     if (ret < 0) {
       return PosixError(errno, "poll failed");
     } else if (ret == 0) {
@@ -239,23 +237,16 @@ TEST(BasicPtyTest, StatUnopenedMaster) {
 // before all data is moved into a pty's read buffer, this function waits for
 // all count bytes to become readable.
 PosixErrorOr<int> WaitUntilReceived(int fd, int count) {
-  int buffered = -1;
-  absl::Duration remaining;
-  absl::Time end = absl::Now() + kTimeout;
-  while ((remaining = end - absl::Now()) > absl::ZeroDuration()) {
+  while (true) {
+    int buffered;
     if (ioctl(fd, FIONREAD, &buffered) < 0) {
       return PosixError(errno, "failed FIONREAD ioctl");
     }
     if (buffered >= count) {
       return buffered;
     }
-    absl::SleepFor(absl::Milliseconds(500));
+    absl::SleepFor(absl::Milliseconds(10));
   }
-  return PosixError(
-      ETIMEDOUT,
-      absl::StrFormat(
-          "FIONREAD timed out, receiving only %d of %d expected bytes",
-          buffered, count));
 }
 
 // Verifies that there is nothing left to read from fd.
@@ -268,7 +259,7 @@ void ExpectFinished(const FileDescriptor& fd) {
 // Verifies that we can read expected bytes from fd into buf.
 void ExpectReadable(const FileDescriptor& fd, int expected, char* buf) {
   size_t n = ASSERT_NO_ERRNO_AND_VALUE(
-      PollAndReadFd(fd.get(), buf, expected, kTimeout));
+      PollAndReadFd(fd.get(), buf, expected, absl::InfiniteDuration()));
   EXPECT_EQ(expected, n);
 }
 
@@ -731,7 +722,7 @@ class PtyTest : public ::testing::Test {
 
   void ExpectMasterPacketStatus(char expected) {
     struct pollfd pfd = {master_.get(), POLLIN | POLLPRI, 0};
-    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, absl::ToInt64Milliseconds(kTimeout)),
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
                 SyscallSucceedsWithValue(1));
     EXPECT_EQ(pfd.revents & (POLLIN | POLLPRI), POLLIN | POLLPRI);
 
@@ -1198,7 +1189,7 @@ TEST_F(PtyTest, TermiosIGNCR) {
   ASSERT_THAT(WriteFd(master_.get(), &c, 1), SyscallSucceedsWithValue(1));
 
   // Nothing to read.
-  ASSERT_THAT(PollAndReadFd(replica_.get(), &c, 1, kTimeoutShort),
+  ASSERT_THAT(PollAndReadFd(replica_.get(), &c, 1, kNoDataTimeout),
               PosixErrorIs(ETIMEDOUT, ::testing::StrEq("Poll timed out")));
 }
 
@@ -1216,9 +1207,8 @@ TEST_F(PtyTest, TermiosPollReplica) {
 
     // Poll on the reader fd with POLLIN event.
     struct pollfd poll_fd = {sfd, POLLIN, 0};
-    EXPECT_THAT(
-        RetryEINTR(poll)(&poll_fd, 1, absl::ToInt64Milliseconds(kTimeout)),
-        SyscallSucceedsWithValue(1));
+    EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
+                SyscallSucceedsWithValue(1));
 
     // Should trigger POLLIN event.
     EXPECT_EQ(poll_fd.revents & POLLIN, POLLIN);
@@ -1246,9 +1236,8 @@ TEST_F(PtyTest, TermiosPollMaster) {
 
     // Poll on the reader fd with POLLIN event.
     struct pollfd poll_fd = {mfd, POLLIN, 0};
-    EXPECT_THAT(
-        RetryEINTR(poll)(&poll_fd, 1, absl::ToInt64Milliseconds(kTimeout)),
-        SyscallSucceedsWithValue(1));
+    EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
+                SyscallSucceedsWithValue(1));
 
     // Should trigger POLLIN event.
     EXPECT_EQ(poll_fd.revents & POLLIN, POLLIN);
@@ -1288,7 +1277,7 @@ TEST_F(PtyTest, TermiosONOCR) {
   ASSERT_THAT(WriteFd(replica_.get(), &c, 1), SyscallSucceedsWithValue(1));
 
   // Nothing to read.
-  ASSERT_THAT(PollAndReadFd(master_.get(), &c, 1, kTimeoutShort),
+  ASSERT_THAT(PollAndReadFd(master_.get(), &c, 1, kNoDataTimeout),
               PosixErrorIs(ETIMEDOUT, ::testing::StrEq("Poll timed out")));
 
   // This time the column is greater than 0, so we should be able to read the CR
@@ -1309,7 +1298,7 @@ TEST_F(PtyTest, TermiosONOCR) {
   ASSERT_THAT(WriteFd(replica_.get(), &c, 1), SyscallSucceedsWithValue(1));
 
   // Nothing to read.
-  ASSERT_THAT(PollAndReadFd(master_.get(), &c, 1, kTimeoutShort),
+  ASSERT_THAT(PollAndReadFd(master_.get(), &c, 1, kNoDataTimeout),
               PosixErrorIs(ETIMEDOUT, ::testing::StrEq("Poll timed out")));
 }
 
@@ -1337,8 +1326,9 @@ TEST_F(PtyTest, VEOLTermination) {
   ASSERT_THAT(WriteFd(master_.get(), kInput, sizeof(kInput)),
               SyscallSucceedsWithValue(sizeof(kInput)));
   char buf[sizeof(kInput)] = {};
-  ASSERT_THAT(PollAndReadFd(replica_.get(), buf, sizeof(kInput), kTimeoutShort),
-              PosixErrorIs(ETIMEDOUT, ::testing::StrEq("Poll timed out")));
+  ASSERT_THAT(
+      PollAndReadFd(replica_.get(), buf, sizeof(kInput), kNoDataTimeout),
+      PosixErrorIs(ETIMEDOUT, ::testing::StrEq("Poll timed out")));
 
   // Set the EOL character to '=' and write it.
   constexpr char delim = '=';
@@ -1450,8 +1440,9 @@ TEST_F(PtyTest, SwitchCanonToNoncanon) {
 
   // Nothing available yet.
   char buf[sizeof(kInput)] = {};
-  ASSERT_THAT(PollAndReadFd(replica_.get(), buf, sizeof(kInput), kTimeoutShort),
-              PosixErrorIs(ETIMEDOUT, ::testing::StrEq("Poll timed out")));
+  ASSERT_THAT(
+      PollAndReadFd(replica_.get(), buf, sizeof(kInput), kNoDataTimeout),
+      PosixErrorIs(ETIMEDOUT, ::testing::StrEq("Poll timed out")));
 
   DisableCanonical();
 
@@ -1555,7 +1546,7 @@ TEST_F(PtyTest, SwitchCanonToNoncanonEmptyInput) {
 
   // Nothing available yet.
   char buf[2] = {};
-  ASSERT_THAT(PollAndReadFd(replica_.get(), buf, 2, kTimeoutShort),
+  ASSERT_THAT(PollAndReadFd(replica_.get(), buf, 2, kNoDataTimeout),
               PosixErrorIs(ETIMEDOUT, ::testing::StrEq("Poll timed out")));
 
   ExpectFinished(replica_);
@@ -1602,7 +1593,7 @@ TEST_F(PtyTest, TermiosICANONNewline) {
   char buf[5] = {};
 
   // Nothing available yet.
-  ASSERT_THAT(PollAndReadFd(replica_.get(), buf, sizeof(input), kTimeoutShort),
+  ASSERT_THAT(PollAndReadFd(replica_.get(), buf, sizeof(input), kNoDataTimeout),
               PosixErrorIs(ETIMEDOUT, ::testing::StrEq("Poll timed out")));
 
   char delim = '\n';
@@ -1628,7 +1619,7 @@ TEST_F(PtyTest, TermiosICANONEOF) {
   char buf[4] = {};
 
   // Nothing available yet.
-  ASSERT_THAT(PollAndReadFd(replica_.get(), buf, sizeof(input), kTimeoutShort),
+  ASSERT_THAT(PollAndReadFd(replica_.get(), buf, sizeof(input), kNoDataTimeout),
               PosixErrorIs(ETIMEDOUT, ::testing::StrEq("Poll timed out")));
   char delim = ControlCharacter('D');
   ASSERT_THAT(WriteFd(master_.get(), &delim, 1), SyscallSucceedsWithValue(1));
@@ -2159,14 +2150,9 @@ TEST_F(JobControlTest, ControllingProcessPersistsAfterChildExists) {
   constexpr char kInput = ControlCharacter('C');
   ASSERT_THAT(WriteFd(master_.get(), &kInput, 1), SyscallSucceedsWithValue(1));
 
-  // Ensure we got the signal. Wait at most for kTimeout.
-  absl::Time end = absl::Now() + kTimeout;
+  // Wait for the signal.
   while (received2 != SIGINT) {
-    absl::SleepFor(absl::Seconds(1));
-    if (end < absl::Now()) {
-      FAIL() << "Timed out waiting for SIGINT signal.";
-      break;
-    }
+    absl::SleepFor(absl::Milliseconds(10));
   }
 
   // Make sure we're ignoring SIGHUP, which will be sent to this process once we
@@ -2831,9 +2817,8 @@ TEST_F(PtyTest, TCFLSHWakesReplicaPolloutAfterMasterInputFlush) {
     notify.Notify();
 
     struct pollfd poll_fd = {sfd, POLLOUT, 0};
-    EXPECT_THAT(
-        RetryEINTR(poll)(&poll_fd, 1, absl::ToInt64Milliseconds(kTimeout)),
-        SyscallSucceedsWithValue(1));
+    EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
+                SyscallSucceedsWithValue(1));
     EXPECT_EQ(poll_fd.revents & POLLOUT, POLLOUT);
 
     constexpr char kByte = 'r';

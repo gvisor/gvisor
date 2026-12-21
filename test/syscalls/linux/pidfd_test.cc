@@ -144,11 +144,6 @@ constexpr char kPauseHelper[] = "pause";
 // How long to check that a pidfd does not become readable.
 constexpr int kNoNotifyTimeoutMs = 1000;
 
-// The maximum time to wait for a pidfd that must become readable. This is
-// large because the test environment can be very slow (for example, a
-// race-enabled runsc); the wait ends as soon as the pidfd becomes readable.
-constexpr int kNotifyTimeoutMs = 60 * 1000;
-
 [[noreturn]] void PauseForever() {
   while (true) {
     pause();
@@ -308,11 +303,9 @@ PosixErrorOr<PidfdHelper> StartPidfdHelper(const char* name) {
 }
 
 // WaitForZombie blocks until /proc/[pid]/stat reports that the thread with
-// TID pid is a zombie. It fails with ETIMEDOUT after kNotifyTimeoutMs.
+// TID pid is a zombie.
 PosixError WaitForZombie(pid_t pid) {
   const std::string path = absl::StrCat("/proc/", pid, "/stat");
-  const absl::Time deadline =
-      absl::Now() + absl::Milliseconds(kNotifyTimeoutMs);
   while (true) {
     ASSIGN_OR_RETURN_ERRNO(FileDescriptor stat_fd,
                            Open(path, O_RDONLY | O_CLOEXEC));
@@ -330,33 +323,23 @@ PosixError WaitForZombie(pid_t pid) {
     if (stat[paren + 2] == 'Z') {
       return NoError();
     }
-    if (absl::Now() > deadline) {
-      return PosixError(ETIMEDOUT,
-                        absl::StrCat(path, " does not show a zombie: ", stat));
-    }
     absl::SleepFor(absl::Milliseconds(10));
   }
 }
 
 // KillAndReap sends SIGKILL to the thread group of pid, and then waits until
 // the thread tid has exited and the caller has reaped it. The caller must be
-// the parent or the tracer of tid. KillAndReap uses WNOHANG waits, so it does
-// not depend on a wakeup from the kernel, and it gives up after
-// kNotifyTimeoutMs.
+// the parent or the tracer of tid.
 void KillAndReap(pid_t pid, pid_t tid) {
   kill(pid, SIGKILL);
-  const absl::Time deadline =
-      absl::Now() + absl::Milliseconds(kNotifyTimeoutMs);
-  while (absl::Now() < deadline) {
+  while (true) {
     int status;
-    const pid_t ret = waitpid(tid, &status, __WALL | WNOHANG);
-    if (ret < 0 && errno != EINTR) {
+    if (RetryEINTR(waitpid)(tid, &status, __WALL) < 0) {
       return;
     }
-    if (ret == tid && (WIFEXITED(status) || WIFSIGNALED(status))) {
+    if (WIFEXITED(status) || WIFSIGNALED(status)) {
       return;
     }
-    absl::SleepFor(absl::Milliseconds(10));
   }
 }
 
@@ -447,9 +430,7 @@ TEST(PidfdTest, SendSignalViaPidfdOpenPidfdToSelfSucceeds) {
 
   EXPECT_THAT(PidfdSendSignal(pidfd.get(), SIGUSR1, nullptr, 0),
               SyscallSucceeds());
-  absl::Time start = absl::Now();
   while (signal_received.load(std::memory_order_relaxed) == 0) {
-    if (absl::Now() - start > absl::Seconds(2)) break;
     sched_yield();
   }
   EXPECT_EQ(signal_received.load(std::memory_order_relaxed), 1);
@@ -946,7 +927,7 @@ TEST(PidfdTest, Poll) {
   ASSERT_THAT(write(write_pipe.get(), "a", 1), SyscallSucceedsWithValue(1));
   write_pipe.reset();
   // Now pollable.
-  ASSERT_THAT(poll(&fds2, 1, 5000), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(poll(&fds2, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
   EXPECT_TRUE(fds2.revents & POLLIN);
 }
 
@@ -1146,7 +1127,7 @@ TEST(PidfdTest, PidfdThreadTracksSingleThread) {
   t.reset();
   cleanup.Release();
   pfd.revents = 0;
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kNotifyTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_TRUE(pfd.revents & POLLIN);
 }
@@ -1184,7 +1165,7 @@ TEST(PidfdTest, PidfdThreadLeaderDelayedNotification) {
 
   // Let the subthread exit. Now the pidfd must notify.
   ASSERT_THAT(WriteFd(helper.ctl.get(), &c, 1), SyscallSucceedsWithValue(1));
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kNotifyTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_TRUE(pfd.revents & POLLIN);
 }
@@ -1221,7 +1202,7 @@ TEST(PidfdTest, PidfdThreadSubthreadNotification) {
   // alive.
   char c = 0;
   ASSERT_THAT(WriteFd(helper.ctl.get(), &c, 1), SyscallSucceedsWithValue(1));
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kNotifyTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_TRUE(pfd.revents & POLLIN);
 }
@@ -1258,7 +1239,7 @@ TEST(PidfdTest, PidfdThreadExecRevival) {
       .fd = subthread_pidfd.get(),
       .events = POLLIN,
   };
-  ASSERT_THAT(RetryEINTR(poll)(&sub_pfd, 1, kNotifyTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&sub_pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_TRUE(sub_pfd.revents & POLLIN);
 
@@ -1273,7 +1254,7 @@ TEST(PidfdTest, PidfdThreadExecRevival) {
 
   // Kill the revived process. Now the leader pidfd must notify.
   EXPECT_THAT(kill(helper.pid, SIGKILL), SyscallSucceeds());
-  ASSERT_THAT(RetryEINTR(poll)(&leader_pfd, 1, kNotifyTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&leader_pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_TRUE(leader_pfd.revents & POLLIN);
 }
@@ -1323,7 +1304,7 @@ TEST(PidfdTest, PidfdThreadTracedSubthreadNotification) {
       .fd = subthread_pidfd.get(),
       .events = POLLIN,
   };
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kNotifyTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_TRUE(pfd.revents & POLLIN);
 
@@ -1385,7 +1366,7 @@ TEST(PidfdTest, PidfdThreadTracedLeaderNotification) {
   // Let the subthread exit. Now the pidfd must notify, even though the tracer
   // has not yet reaped the leader.
   ASSERT_THAT(WriteFd(helper.ctl.get(), &c, 1), SyscallSucceedsWithValue(1));
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kNotifyTimeoutMs),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_TRUE(pfd.revents & POLLIN);
 

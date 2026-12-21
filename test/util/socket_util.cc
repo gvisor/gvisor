@@ -1147,12 +1147,11 @@ void SetupTimeWaitClose(const TestAddress* listener,
   // shutdown to trigger TIME_WAIT.
   ASSERT_THAT(shutdown(active_closefd.get(), SHUT_WR), SyscallSucceeds());
   {
-    constexpr int kTimeout = 10000;
     pollfd pfd = {
         .fd = passive_closefd.get(),
         .events = POLLIN,
     };
-    ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
     ASSERT_EQ(pfd.revents, POLLIN);
   }
   // Send/recv some data to be sure that the fin packet has been acked.
@@ -1163,13 +1162,12 @@ void SetupTimeWaitClose(const TestAddress* listener,
               SyscallSucceedsWithValue(sizeof(c)));
   ASSERT_THAT(shutdown(passive_closefd.get(), SHUT_WR), SyscallSucceeds());
   {
-    constexpr int kTimeout = 10000;
     constexpr int16_t want_events = POLLHUP;
     pollfd pfd = {
         .fd = active_closefd.get(),
         .events = want_events,
     };
-    ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
   }
 
   // This sleep is needed to reduce flake to ensure that the passive-close
