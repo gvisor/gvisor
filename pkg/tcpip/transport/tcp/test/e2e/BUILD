@@ -35,7 +35,6 @@ go_test(
         "//pkg/tcpip/stack",
         "//pkg/tcpip/transport/tcp",
         "//pkg/tcpip/transport/tcp/testing/context",
-        "//pkg/test/testutil",
         "//pkg/waiter",
         "@com_github_google_go_cmp//cmp:go_default_library",
         "@com_github_google_go_cmp//cmp/cmpopts:go_default_library",
@@ -140,15 +139,12 @@ go_test(
     srcs = ["tcp_rack_test.go"],
     deps = [
         ":e2e",
-        "//pkg/buffer",
         "//pkg/refs",
         "//pkg/tcpip",
-        "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
         "//pkg/tcpip/seqnum",
         "//pkg/tcpip/transport/tcp",
         "//pkg/tcpip/transport/tcp/testing/context",
-        "//pkg/test/testutil",
     ],
 )
 
@@ -160,7 +156,6 @@ go_test(
         ":e2e",
         "//pkg/refs",
         "//pkg/tcpip",
-        "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
         "//pkg/tcpip/seqnum",
         "//pkg/tcpip/transport/tcp",
@@ -185,7 +180,6 @@ go_test(
         "//pkg/tcpip/stack/gro",
         "//pkg/tcpip/transport/tcp",
         "//pkg/tcpip/transport/tcp/testing/context",
-        "//pkg/test/testutil",
     ],
 )
 
@@ -199,12 +193,10 @@ go_test(
         "//pkg/refs",
         "//pkg/tcpip",
         "//pkg/tcpip/checker",
-        "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
         "//pkg/tcpip/seqnum",
         "//pkg/tcpip/transport/tcp",
         "//pkg/tcpip/transport/tcp/testing/context",
-        "//pkg/test/testutil",
     ],
 )
 
@@ -212,15 +204,11 @@ go_test(
     name = "tcp_noracedetector_test",
     size = "small",
     srcs = ["tcp_noracedetector_test.go"],
-    # These tests can be extremely slow/flaky when run under gotsan,
-    # so exclude them from gotsan runs.
-    tags = ["nogotsan"],
     deps = [
         "//pkg/refs",
         "//pkg/tcpip",
         "//pkg/tcpip/header",
         "//pkg/tcpip/transport/tcp",
         "//pkg/tcpip/transport/tcp/testing/context",
-        "//pkg/test/testutil",
     ],
 )
