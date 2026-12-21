@@ -54,6 +54,12 @@ func (img *Image) readMetaBlockLocked(blk uint64, buf []byte) error {
 	if blk >= img.sb.BlocksCount {
 		return errCorrupt(fmt.Sprintf("block %d out of range (%d)", blk, img.sb.BlocksCount))
 	}
+	if img.journal != nil {
+		if staged, ok := img.journal.latestUncheckpted[blk]; ok {
+			copy(buf[:img.sb.BlockSize], staged)
+			return nil
+		}
+	}
 	if img.bufCache.get(blk, buf) {
 		return nil
 	}
