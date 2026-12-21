@@ -143,8 +143,8 @@ type Socket struct {
 	// handle blocking behavior independently in the sentry.
 	fd int `state:"nosave"`
 
-	// recvClosed indicates that the socket has been shutdown for reading
-	// (SHUT_RD or SHUT_RDWR).
+	// recvClosed indicates that an inet socket that is not a stream socket has
+	// been shut down for reading (SHUT_RD or SHUT_RDWR).
 	//
 	// +checkatomic
 	recvClosed atomicbitops.Bool
@@ -230,8 +230,32 @@ func (s *Socket) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.Read
 
 	reader := hostfd.GetReadWriterAt(int32(s.fd), -1, opts.Flags)
 	defer hostfd.PutReadWriterAt(reader)
-	n, err := dst.CopyOutFrom(ctx, reader)
+	var src safemem.Reader = reader
+	// A blocking read of a socket that is shut down for reading returns EOF
+	// when no data is left. If the socket is shut down for reading while a
+	// read blocks, the host wakes the reader, which then reads again and sees
+	// recvClosed.
+	if opts.Blocking && s.recvClosed.Load() {
+		src = shutdownReader{reader}
+	}
+	n, err := dst.CopyOutFrom(ctx, src)
 	return int64(n), err
+}
+
+// shutdownReader is a safemem.Reader for a blocking read of a host socket that
+// is shut down for reading. In place of EAGAIN it returns 0 bytes and no error,
+// which is EOF for read(2).
+type shutdownReader struct {
+	r *hostfd.ReadWriterAt
+}
+
+// ReadToBlocks implements safemem.Reader.ReadToBlocks.
+func (r shutdownReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := r.r.ReadToBlocks(dsts)
+	if n == 0 && linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		return 0, nil
+	}
+	return n, err
 }
 
 // PWrite implements vfs.FileDescriptionImpl.
@@ -516,7 +540,9 @@ func (s *Socket) Accept(t *kernel.Task, peerRequested bool, flags int, blocking 
 			} else {
 				var e waiter.Entry
 				e, ch = waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp | waiter.EventErr)
-				s.EventRegister(&e)
+				if syscallErr = s.EventRegister(&e); syscallErr != nil {
+					break
+				}
 				defer s.EventUnregister(&e)
 			}
 			fd, syscallErr = accept4(s.fd, peerAddrPtr, peerAddrlenPtr, unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC)
@@ -583,8 +609,18 @@ func (s *Socket) Shutdown(_ *kernel.Task, how int) *syserr.Error {
 	}
 	switch how {
 	case unix.SHUT_RD, unix.SHUT_RDWR:
-		// Mark the socket as closed for reading.
-		s.recvClosed.Store(true)
+		// A read of a stream socket that is shut down for reading returns
+		// EOF on the host, and the host can end the shutdown, for example
+		// when a listening socket connects. Other inet sockets keep the
+		// shutdown but return EAGAIN on the host. Packet sockets do not
+		// support shutdown.
+		//
+		// Store recvClosed before the host shutdown, so that a reader that
+		// the host shutdown wakes sees it. Keep it if the host shutdown
+		// fails with ENOTCONN, because the shutdown takes effect anyway.
+		if (s.family == linux.AF_INET || s.family == linux.AF_INET6) && s.stype != linux.SOCK_STREAM {
+			s.recvClosed.Store(true)
+		}
 		fallthrough
 	case unix.SHUT_WR:
 		return syserr.FromError(unix.Shutdown(s.fd, how))
@@ -690,8 +726,15 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 			if n != 0 {
 				panic(fmt.Sprintf("CopyOutFrom: got (%d, %v), wanted (0, %v)", n, err, err))
 			}
-			// Are we closed for reading? No sense in trying to read if so.
+			// A blocking read of a socket that is shut down for reading
+			// returns the data that is left, or EOF. The host socket is
+			// non-blocking, so read it again in case data arrived after
+			// the last read.
 			if s.recvClosed.Load() {
+				n, err = copyToDst()
+				if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+					n, err = 0, nil
+				}
 				break
 			}
 			if ch != nil {
@@ -704,7 +747,9 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 			} else {
 				var e waiter.Entry
 				e, ch = waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventRdHUp | waiter.EventHUp | waiter.EventErr)
-				s.EventRegister(&e)
+				if err = s.EventRegister(&e); err != nil {
+					break
+				}
 				defer s.EventUnregister(&e)
 			}
 			n, err = copyToDst()
@@ -931,7 +976,9 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 			} else {
 				var e waiter.Entry
 				e, ch = waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp | waiter.EventErr)
-				s.EventRegister(&e)
+				if err = s.EventRegister(&e); err != nil {
+					break
+				}
 				defer s.EventUnregister(&e)
 			}
 			n, err = src.CopyInTo(t, sendmsgFromBlocks)

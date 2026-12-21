@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/sendfile.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -29,6 +30,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <tuple>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -41,6 +43,7 @@
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/save_util.h"
 #include "test/util/signal_util.h"
 #include "test/util/temp_path.h"
@@ -699,6 +702,48 @@ TEST(SpliceTest, NonBlocking) {
                      SPLICE_F_NONBLOCK),
               SyscallFailsWithErrno(EAGAIN));
 }
+
+// Tests a splice from an empty Unix socket to a pipe for each combination of
+// the socket type, O_NONBLOCK or 0 for the pipe, and the splice flags.
+class SpliceUnixSocketTest
+    : public ::testing::TestWithParam<std::tuple<int, int, unsigned>> {};
+
+// Of the Unix sockets, only stream sockets use the mode of the pipe and
+// SPLICE_F_NONBLOCK to decide if a splice waits for data.
+TEST_P(SpliceUnixSocketTest, EmptySocket) {
+  const auto& [type, pipe_flags, splice_flags] = GetParam();
+  int socks[2];
+  ASSERT_THAT(socketpair(AF_UNIX, type, 0, socks), SyscallSucceeds());
+  const FileDescriptor in(socks[0]);
+  const FileDescriptor peer(socks[1]);
+  int fds[2];
+  ASSERT_THAT(pipe2(fds, pipe_flags), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+
+  if (type == SOCK_STREAM && (pipe_flags != 0 || splice_flags != 0)) {
+    EXPECT_THAT(
+        splice(in.get(), nullptr, wfd.get(), nullptr, kPageSize, splice_flags),
+        SyscallFailsWithErrno(EAGAIN));
+    return;
+  }
+
+  constexpr char kData[] = "abc";
+  const auto thread = StartBlockedThread([&, splice_flags = splice_flags] {
+    EXPECT_THAT(RetryEINTR(splice)(in.get(), nullptr, wfd.get(), nullptr,
+                                   kPageSize, splice_flags),
+                SyscallSucceedsWithValue(sizeof(kData)));
+  });
+  // Nothing else ends the splice if the write fails.
+  TEST_PCHECK(write(peer.get(), kData, sizeof(kData)) == sizeof(kData));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllModes, SpliceUnixSocketTest,
+    ::testing::Combine(
+        /*type=*/::testing::Values(SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET),
+        /*pipe_flags=*/::testing::Values(0, O_NONBLOCK),
+        /*splice_flags=*/::testing::Values(0, SPLICE_F_NONBLOCK)));
 
 TEST(TeeTest, NonBlocking) {
   // Create two new pipes.

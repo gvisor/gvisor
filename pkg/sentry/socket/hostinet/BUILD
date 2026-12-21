@@ -8,11 +8,20 @@ package(
 go_test(
     name = "hostinet_test",
     size = "small",
-    srcs = ["stack_test.go"],
+    srcs = [
+        "event_register_test.go",
+        "stack_test.go",
+    ],
     embed = [":hostinet"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/fdnotifier",
         "//pkg/sentry/inet",
+        "//pkg/sentry/ktime",
+        "//pkg/sentry/socket",
+        "//pkg/syserr",
+        "//pkg/usermem",
+        "//pkg/waiter",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
