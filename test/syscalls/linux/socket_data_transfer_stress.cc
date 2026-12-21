@@ -44,7 +44,7 @@ TEST_P(DataTransferStressTest, BigDataTransfer) {
   int server_fd = sockets->second_fd();
 
   ScopedThread echo([server_fd]() {
-    std::array<uint8_t, 1024> buf;
+    std::array<uint8_t, 32 << 10> buf;
     for (;;) {
       ssize_t r = read(server_fd, buf.data(), buf.size());
       ASSERT_THAT(r, SyscallSucceeds());

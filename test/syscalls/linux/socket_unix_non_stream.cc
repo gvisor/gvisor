@@ -89,54 +89,49 @@ TEST_P(UnixNonStreamSocketPairTest, RecvMsgTooLarge) {
   EXPECT_EQ(recv_buf, write_buf);
 }
 
-// Create a region of anonymous memory of size 'size', which is fragmented in
-// FileMem.
-//
-// ptr contains the start address of the region. The returned vector contains
-// all of the mappings to be unmapped when done.
-PosixErrorOr<std::vector<Mapping>> CreateFragmentedRegion(const int size,
-                                                          void** ptr) {
+struct FragmentedRegion {
+  // Contiguous anonymous memory whose pages are not contiguous in FileMem.
   Mapping region;
-  ASSIGN_OR_RETURN_ERRNO(region, Mmap(nullptr, size, PROT_NONE,
-                                      MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+  // The pages that separate the pages of region in FileMem.
+  Mapping unrelated;
+};
 
-  *ptr = region.ptr();
+// Creates a FragmentedRegion whose region has size bytes.
+PosixErrorOr<FragmentedRegion> CreateFragmentedRegion(const int size) {
+  FragmentedRegion fragmented;
+  ASSIGN_OR_RETURN_ERRNO(fragmented.region,
+                         MmapAnon(size, PROT_NONE, MAP_PRIVATE));
+  ASSIGN_OR_RETURN_ERRNO(fragmented.unrelated,
+                         MmapAnon(size, PROT_NONE, MAP_PRIVATE));
 
   // Don't save hundreds of times for all of these mmaps.
   DisableSave ds;
 
-  std::vector<Mapping> pages;
-
-  // Map and commit a single page at a time, mapping and committing an unrelated
-  // page between each call to force FileMem fragmentation.
-  for (uintptr_t addr = region.addr(); addr < region.endaddr();
-       addr += kPageSize) {
-    Mapping page;
-    ASSIGN_OR_RETURN_ERRNO(
-        page,
-        Mmap(reinterpret_cast<void*>(addr), kPageSize, PROT_READ | PROT_WRITE,
-             MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED, -1, 0));
-    *reinterpret_cast<volatile char*>(page.ptr()) = 42;
-
-    pages.emplace_back(std::move(page));
-
-    // Unrelated page elsewhere.
-    ASSIGN_OR_RETURN_ERRNO(page,
-                           Mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
-                                MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
-    *reinterpret_cast<volatile char*>(page.ptr()) = 42;
-
-    pages.emplace_back(std::move(page));
+  // Map and commit a single page at a time, mapping and committing a page of
+  // unrelated between each call to force FileMem fragmentation. The next page
+  // of the same mapping is still PROT_NONE, so the commit of a page cannot
+  // extend past it.
+  for (int offset = 0; offset < size; offset += kPageSize) {
+    for (const Mapping* m : {&fragmented.region, &fragmented.unrelated}) {
+      void* addr = reinterpret_cast<char*>(m->ptr()) + offset;
+      if (mmap(addr, kPageSize, PROT_READ | PROT_WRITE,
+               MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED | MAP_POPULATE, -1,
+               0) == MAP_FAILED) {
+        return PosixError(errno, "mmap");
+      }
+    }
   }
 
-  // The mappings above have taken ownership of the region.
-  region.release();
-
-  return std::move(pages);
+  return fragmented;
 }
 
 // A contiguous iov that is heavily fragmented in FileMem can still be sent
 // successfully. See b/115833655.
+//
+// On gVisor, the sentry implements both ends of these socket pairs. This covers
+// copying from more than UIO_MAXIOV blocks of application memory, but not
+// sending them to a host socket. TestMoreBuffersThanHostIovecs in
+// pkg/sentry/socket/unix/transport covers that.
 TEST_P(UnixNonStreamSocketPairTest, FragmentedSendMsg) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
@@ -157,42 +152,42 @@ TEST_P(UnixNonStreamSocketPairTest, FragmentedSendMsg) {
               SyscallSucceeds());
 
   if (actual_sndbuf != sndbuf) {
-    // Unable to get the sndbuf we want.
-    //
-    // N.B. At minimum, the socketpair gofer should provide a socket that is
-    // already the correct size.
-    //
-    // TODO(b/35921550): When internal UDS support SO_SNDBUF, we can assert that
-    // we always get the right SO_SNDBUF on gVisor.
+    // Linux limits the buffer to net.core.wmem_max. The limit of the sentry is
+    // large enough.
+    ASSERT_FALSE(IsRunningOnGvisor())
+        << "SO_SNDBUF = " << actual_sndbuf << ", want " << sndbuf;
     GTEST_SKIP() << "SO_SNDBUF = " << actual_sndbuf << ", want " << sndbuf;
   }
 
-  // Create a contiguous region of memory of 2*UIO_MAXIOV*PAGE_SIZE. We'll call
-  // sendmsg with a single iov, but the goal is to get the sentry to split this
-  // into > UIO_MAXIOV iovs when calling the kernel.
-  void* ptr;
-  std::vector<Mapping> pages =
-      ASSERT_NO_ERRNO_AND_VALUE(CreateFragmentedRegion(buffer_size, &ptr));
+  // The buffer starts one byte into the region, so that it touches one page
+  // more than UIO_MAXIOV.
+  const FragmentedRegion fragmented = ASSERT_NO_ERRNO_AND_VALUE(
+      CreateFragmentedRegion(buffer_size + kPageSize));
+  char* const buffer = static_cast<char*>(fragmented.region.ptr()) + 1;
 
   struct iovec iov = {};
-  iov.iov_base = ptr;
+  iov.iov_base = buffer;
   iov.iov_len = buffer_size;
 
   struct msghdr msg = {};
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
 
-  // NOTE(b/116636318,b/115833655): Linux has poor behavior in the presence of
-  // physical memory fragmentation. As a result, this may stall for a long time
-  // and ultimately return ENOBUFS. Allow this error, since it means that we
-  // made it to the host kernel and started the sendmsg.
-  EXPECT_THAT(RetryEINTR(sendmsg)(sockets->first_fd(), &msg, 0),
-              AnyOf(SyscallSucceedsWithValue(buffer_size),
-                    SyscallFailsWithErrno(ENOBUFS)));
+  const int ret = RetryEINTR(sendmsg)(sockets->first_fd(), &msg, 0);
+  if (ret < 0 && errno == ENOBUFS && !IsRunningOnGvisor()) {
+    // NOTE(b/116636318,b/115833655): Linux has poor behavior in the presence of
+    // physical memory fragmentation. As a result, this may stall for a long
+    // time and ultimately return ENOBUFS. A retry will likely result in the
+    // same error.
+    GTEST_SKIP() << "sendmsg failed with ENOBUFS";
+  }
+  EXPECT_THAT(ret, SyscallSucceedsWithValue(buffer_size));
 }
 
 // A contiguous iov that is heavily fragmented in FileMem can still be received
 // into successfully. Regression test for b/115833655.
+//
+// Like FragmentedSendMsg, this does not cover host sockets.
 TEST_P(UnixNonStreamSocketPairTest, FragmentedRecvMsg) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
@@ -213,38 +208,33 @@ TEST_P(UnixNonStreamSocketPairTest, FragmentedRecvMsg) {
               SyscallSucceeds());
 
   if (actual_sndbuf != sndbuf) {
-    // Unable to get the sndbuf we want.
-    //
-    // N.B. At minimum, the socketpair gofer should provide a socket that is
-    // already the correct size.
-    //
-    // TODO(b/35921550): When internal UDS support SO_SNDBUF, we can assert that
-    // we always get the right SO_SNDBUF on gVisor.
+    // Linux limits the buffer to net.core.wmem_max. The limit of the sentry is
+    // large enough.
+    ASSERT_FALSE(IsRunningOnGvisor())
+        << "SO_SNDBUF = " << actual_sndbuf << ", want " << sndbuf;
     GTEST_SKIP() << "SO_SNDBUF = " << actual_sndbuf << ", want " << sndbuf;
   }
 
   std::vector<char> write_buf(buffer_size, 'a');
   const int ret = RetryEINTR(write)(sockets->first_fd(), write_buf.data(),
                                     write_buf.size());
-  if (ret < 0 && errno == ENOBUFS) {
+  if (ret < 0 && errno == ENOBUFS && !IsRunningOnGvisor()) {
     // NOTE(b/116636318): Linux may stall the write for a long time and
-    // ultimately return ENOBUFS. Allow this error, since a retry will likely
-    // result in the same error.
-    return;
+    // ultimately return ENOBUFS. A retry will likely result in the same error.
+    GTEST_SKIP() << "write failed with ENOBUFS";
   }
-  ASSERT_THAT(ret, SyscallSucceeds());
+  ASSERT_THAT(ret, SyscallSucceedsWithValue(buffer_size));
 
-  // Create a contiguous region of memory of 2*UIO_MAXIOV*PAGE_SIZE. We'll call
-  // sendmsg with a single iov, but the goal is to get the sentry to split this
-  // into > UIO_MAXIOV iovs when calling the kernel.
-  void* ptr;
-  std::vector<Mapping> pages =
-      ASSERT_NO_ERRNO_AND_VALUE(CreateFragmentedRegion(buffer_size, &ptr));
+  // The buffer starts one byte into the region, so that it touches one page
+  // more than UIO_MAXIOV.
+  const FragmentedRegion fragmented = ASSERT_NO_ERRNO_AND_VALUE(
+      CreateFragmentedRegion(buffer_size + kPageSize));
+  char* const buffer = static_cast<char*>(fragmented.region.ptr()) + 1;
 
-  ASSERT_NO_FATAL_FAILURE(RecvNoCmsg(
-      sockets->second_fd(), reinterpret_cast<char*>(ptr), buffer_size));
+  ASSERT_NO_FATAL_FAILURE(
+      RecvNoCmsg(sockets->second_fd(), buffer, buffer_size));
 
-  EXPECT_EQ(0, memcmp(write_buf.data(), ptr, buffer_size));
+  EXPECT_EQ(0, memcmp(write_buf.data(), buffer, buffer_size));
 }
 
 TEST_P(UnixNonStreamSocketPairTest, SendTimeout) {
