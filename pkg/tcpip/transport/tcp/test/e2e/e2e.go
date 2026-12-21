@@ -47,6 +47,49 @@ const (
 	MaxTCPOptionSize = 40
 )
 
+// TrySend sends v on ch if ch has room. Probes run on a TCP processor, which
+// must not block.
+func TrySend[T any](ch chan T, v T) {
+	select {
+	case ch <- v:
+	default:
+	}
+}
+
+// ProbeResult lets the TCP processors handle every queued segment, then returns
+// the first value that a probe sent on ch. It fails the test if there is none.
+func ProbeResult[T any](t *testing.T, c *context.Context, ch chan T) T {
+	t.Helper()
+	c.DrainProcessors()
+	select {
+	case v := <-ch:
+		return v
+	default:
+	}
+	t.Fatal("the probe did not run")
+	var zero T
+	return zero
+}
+
+// Counter is a counter and the value that a test expects it to have.
+type Counter struct {
+	Name string
+	Stat *tcpip.StatCounter
+	Want uint64
+}
+
+// CheckCounters lets the TCP processors handle every queued segment, then
+// reports each counter that does not have the expected value.
+func CheckCounters(t *testing.T, c *context.Context, counters []Counter) {
+	t.Helper()
+	c.DrainProcessors()
+	for _, counter := range counters {
+		if got, want := counter.Stat.Value(), counter.Want; got != want {
+			t.Errorf("got %s = %d, want = %d", counter.Name, got, want)
+		}
+	}
+}
+
 // CheckBrokenUpWrite does a large write > than the specified maxPayload and
 // verifies that the received packets carry the expected payload and
 // that the large write was broken up into > 1 packet.
@@ -237,13 +280,9 @@ func TestV4Connect(t *testing.T, c *context.Context, checkers ...checker.Network
 	checker.IPv4(t, v, ackCheckers...)
 
 	// Wait for connection to be established.
-	select {
-	case <-ch:
-		if err := c.EP.LastError(); err != nil {
-			t.Fatalf("Unexpected error when connecting: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for connection")
+	<-ch
+	if err := c.EP.LastError(); err != nil {
+		t.Fatalf("Unexpected error when connecting: %v", err)
 	}
 }
 
@@ -260,7 +299,7 @@ func TestV6Connect(t *testing.T, c *context.Context, checkers ...checker.Network
 	}
 
 	// Receive SYN packet.
-	v := c.GetV6Packet()
+	v := c.GetV6PacketNow()
 	defer v.Release()
 	synCheckers := append(checkers, checker.TCP(
 		checker.DstPort(context.TestPort),
@@ -288,17 +327,13 @@ func TestV6Connect(t *testing.T, c *context.Context, checkers ...checker.Network
 		checker.TCPSeqNum(uint32(c.IRS)+1),
 		checker.TCPAckNum(uint32(iss)+1),
 	))
-	v = c.GetV6Packet()
+	v = c.GetV6PacketNow()
 	defer v.Release()
 	checker.IPv6(t, v, ackCheckers...)
 
 	// Wait for connection to be established.
-	select {
-	case <-ch:
-		if err := c.EP.LastError(); err != nil {
-			t.Fatalf("Unexpected error when connecting: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for connection")
+	<-ch
+	if err := c.EP.LastError(); err != nil {
+		t.Fatalf("Unexpected error when connecting: %v", err)
 	}
 }

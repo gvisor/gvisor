@@ -16,7 +16,6 @@ package tcp_delayed_ack_test
 
 import (
 	"bytes"
-	gocontext "context"
 	"fmt"
 	"io"
 	"testing"
@@ -34,7 +33,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
-	"gvisor.dev/gvisor/pkg/test/testutil"
 )
 
 const (
@@ -50,9 +48,8 @@ const (
 
 type delayedAckContext struct {
 	*context.Context
-	t     *testing.T
-	clock *faketime.ManualClock
-	peer  *context.RawEndpoint
+	t    *testing.T
+	peer *context.RawEndpoint
 
 	// unread is the number of bytes the peer sent in order that the
 	// endpoint has not read.
@@ -63,10 +60,8 @@ type delayedAckContext struct {
 // peerMSS. setup, if not nil, is called after creating the endpoint and before
 // connecting it.
 func newDelayedAckContext(t *testing.T, opts context.Options, setup func(*context.Context)) *delayedAckContext {
-	clock := faketime.NewManualClock()
 	opts.EnableV4 = true
 	opts.MTU = e2e.DefaultMTU
-	opts.Clock = clock
 	c := context.NewWithOpts(t, opts)
 	t.Cleanup(c.Cleanup)
 	c.Create(-1 /* epRcvBuf */)
@@ -80,7 +75,6 @@ func newDelayedAckContext(t *testing.T, opts context.Options, setup func(*contex
 	return &delayedAckContext{
 		Context: c,
 		t:       t,
-		clock:   clock,
 		peer: &context.RawEndpoint{
 			C:          c,
 			SrcPort:    context.TestPort,
@@ -98,15 +92,11 @@ func (c *delayedAckContext) send(n int) {
 	c.t.Helper()
 	c.peer.SendPacket(make([]byte, n), nil)
 	c.unread += n
-	// The queue size is read under the endpoint lock, so once it includes the
-	// data, the endpoint has also decided whether to acknowledge it.
-	if err := testutil.Poll(func() error {
-		if got, err := c.EP.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err != nil || got != c.unread {
-			return fmt.Errorf("receive queue size = (%d, %v), want %d", got, err, c.unread)
-		}
-		return nil
-	}, time.Second); err != nil {
-		c.t.Fatal(err)
+	// After the processors handle the segment, the endpoint has decided
+	// whether to delay the ACK.
+	c.DrainProcessors()
+	if got, err := c.EP.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err != nil || got != c.unread {
+		c.t.Fatalf("receive queue size = (%d, %v), want %d", got, err, c.unread)
 	}
 }
 
@@ -127,7 +117,7 @@ func (c *delayedAckContext) respond() {
 	if _, err := c.EP.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil {
 		c.t.Fatalf("Write: %s", err)
 	}
-	b := c.GetPacket()
+	b := c.GetPacketNow()
 	defer b.Release()
 	checker.IPv4(c.t, b,
 		checker.PayloadLen(header.TCPMinimumSize+1),
@@ -151,7 +141,7 @@ func (c *delayedAckContext) warmUp() {
 // checkACK checks that the endpoint has acknowledged everything the peer sent.
 func (c *delayedAckContext) checkACK() {
 	c.t.Helper()
-	b := c.GetPacket()
+	b := c.GetPacketNow()
 	defer b.Release()
 	checker.IPv4(c.t, b, checker.TCP(
 		checker.TCPFlags(header.TCPFlagAck),
@@ -159,24 +149,13 @@ func (c *delayedAckContext) checkACK() {
 	))
 }
 
-// checkNoPacket checks that the endpoint has not sent anything. Packets sent
-// for received data or from timers are queued before send and Advance return.
-func (c *delayedAckContext) checkNoPacket(msg string) {
-	c.t.Helper()
-	if b := c.GetPacketNonBlocking(); b != nil {
-		b.Release()
-		c.t.Fatal(msg)
-	}
-}
-
 // checkDelayedACK checks that the endpoint acknowledges everything the peer
 // sent after delayedAckTimeout, and not before.
 func (c *delayedAckContext) checkDelayedACK() {
 	c.t.Helper()
-	c.checkNoPacket("ACK sent without delay")
-	c.clock.Advance(delayedAckTimeout - time.Millisecond)
-	c.checkNoPacket("ACK sent before the delayed ACK timeout")
-	c.clock.Advance(time.Millisecond)
+	c.CheckNoPacketNow("ACK sent without delay")
+	c.CheckNoPacketTimeout("ACK sent before the delayed ACK timeout", delayedAckTimeout-time.Nanosecond)
+	c.Clock().Advance(time.Nanosecond)
 	c.checkACK()
 }
 
@@ -222,7 +201,7 @@ func TestDelayedACKTwoFullSegments(t *testing.T) {
 	})
 	c.warmUp()
 	c.send(mss)
-	c.checkNoPacket("ACK sent for one full-sized segment")
+	c.CheckNoPacketNow("ACK sent for one full-sized segment")
 	c.send(mss)
 	c.checkACK()
 }
@@ -237,7 +216,7 @@ func TestDelayedACKSmallerFullSegments(t *testing.T) {
 	// path MTU decreased.
 	const mss = 536
 	c.send(mss)
-	c.checkNoPacket("ACK sent for one full-sized segment")
+	c.CheckNoPacketNow("ACK sent for one full-sized segment")
 	c.send(mss)
 	c.checkACK()
 }
@@ -297,7 +276,7 @@ func TestDelayedACKFilledGap(t *testing.T) {
 	c.peer.NextSeqNum++
 	c.peer.SendPacket([]byte{1}, nil)
 	c.peer.NextSeqNum = gap
-	b := c.GetPacket()
+	b := c.GetPacketNow()
 	checker.IPv4(t, b, checker.TCP(
 		checker.TCPFlags(header.TCPFlagAck),
 		checker.TCPAckNum(uint32(gap)),
@@ -314,10 +293,10 @@ func TestDelayedACKPiggyback(t *testing.T) {
 	c := newDelayedAckContext(t, context.Options{}, nil)
 	c.warmUp()
 	c.send(1)
-	c.checkNoPacket("ACK sent without delay")
+	c.CheckNoPacketNow("ACK sent without delay")
 	c.respond()
-	c.clock.Advance(delayedAckTimeout)
-	c.checkNoPacket("ACK sent after the response carried it")
+	c.Clock().Advance(delayedAckTimeout)
+	c.CheckNoPacketNow("ACK sent after the response carried it")
 }
 
 func TestDelayedACKRead(t *testing.T) {
@@ -338,7 +317,7 @@ func TestDelayedACKRead(t *testing.T) {
 			c.warmUp()
 			c.peer.Flags = tc.flags
 			c.send(tc.size)
-			c.checkNoPacket("ACK sent without delay")
+			c.CheckNoPacketNow("ACK sent without delay")
 			c.read()
 			if tc.wantACK {
 				c.checkACK()
@@ -358,13 +337,13 @@ func TestDelayedACKInteractive(t *testing.T) {
 	// Responses carry the ACKs of requests that the application read.
 	c.send(1)
 	c.read()
-	c.checkNoPacket("ACK sent after reading a request")
+	c.CheckNoPacketNow("ACK sent after reading a request")
 	c.respond()
 
 	// Unless the application reads more than one small segment.
 	c.send(1)
 	c.send(1)
-	c.checkNoPacket("ACK sent without delay")
+	c.CheckNoPacketNow("ACK sent without delay")
 	c.read()
 	c.checkACK()
 
@@ -407,7 +386,7 @@ func TestDelayedACKQuickAck(t *testing.T) {
 		c.respond()
 		c.send(1)
 		c.read()
-		c.checkNoPacket("ACK sent after reading a request")
+		c.CheckNoPacketNow("ACK sent after reading a request")
 		c.EP.SocketOptions().SetQuickAck(true)
 		c.checkACK()
 	})
@@ -429,7 +408,7 @@ func TestDelayedACKRestore(t *testing.T) {
 			c.Stack().SetAllowLiveTCPMigration(true)
 			c.Stack().SetRemoveConf(true)
 			c.send(1)
-			c.checkNoPacket("ACK sent without delay")
+			c.CheckNoPacketNow("ACK sent without delay")
 
 			var buf bytes.Buffer
 			if _, err := state.Save(t.Context(), &buf, c.Stack()); err != nil {
@@ -478,9 +457,7 @@ func TestDelayedACKRestore(t *testing.T) {
 				pkt.DecRef()
 				c.peer.NextSeqNum++
 			}
-			ctx, cancel := gocontext.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			pkt := ep.ReadContext(ctx)
+			pkt := ep.ReadContext(t.Context())
 			if pkt == nil {
 				t.Fatal("no ACK after restore")
 			}

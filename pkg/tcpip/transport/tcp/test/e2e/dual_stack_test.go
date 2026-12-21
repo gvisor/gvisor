@@ -18,7 +18,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"gvisor.dev/gvisor/pkg/refs"
@@ -30,7 +29,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
-	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 func TestV4MappedConnectOnV6Only(t *testing.T) {
@@ -235,7 +233,7 @@ func TestV6RefuseOnBoundToV4Mapped(t *testing.T) {
 	})
 
 	// Receive the RST reply.
-	p := c.GetV6Packet()
+	p := c.GetV6PacketNow()
 	defer p.Release()
 	checker.IPv6(t, p,
 		checker.TCP(
@@ -290,25 +288,7 @@ func testV4Accept(t *testing.T, c *context.Context) {
 		RcvWnd:  30000,
 	})
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
-
-	nep, _, err := c.EP.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			nep, _, err = c.EP.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %v", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	nep := c.Accept(c.EP)
 
 	// Check the peer address.
 	addr, err := nep.GetRemoteAddress()
@@ -403,7 +383,7 @@ func TestV6AcceptOnV6(t *testing.T) {
 	})
 
 	// Receive the SYN-ACK reply.
-	v := c.GetV6Packet()
+	v := c.GetV6PacketNow()
 	defer v.Release()
 	tcp := header.TCP(header.IPv6(v.AsSlice()).Payload())
 	iss := seqnum.Value(tcp.SequenceNumber())
@@ -426,24 +406,10 @@ func TestV6AcceptOnV6(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
+	c.DrainProcessors()
 	var addr tcpip.FullAddress
-	_, _, err := c.EP.Accept(&addr)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			_, _, err = c.EP.Accept(&addr)
-			if err != nil {
-				t.Fatalf("Accept failed: %v", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
+	if _, _, err := c.EP.Accept(&addr); err != nil {
+		t.Fatalf("Accept failed: %v", err)
 	}
 
 	if addr.Addr != context.TestV6Addr {
@@ -514,24 +480,7 @@ func testV4ListenClose(t *testing.T, c *context.Context) {
 		})
 	}
 
-	// Try to accept the connection.
-	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	c.WQ.EventRegister(&we)
-	defer c.WQ.EventUnregister(&we)
-	nep, _, err := c.EP.Accept(nil)
-	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
-		// Wait for connection to be established.
-		select {
-		case <-ch:
-			nep, _, err = c.EP.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %v", err)
-			}
-
-		case <-time.After(10 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
-		}
-	}
+	nep := c.Accept(c.EP)
 	nep.Close()
 	c.EP.Close()
 }
@@ -559,9 +508,6 @@ func TestV4ListenCloseOnV4(t *testing.T) {
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
-	// Allow TCP async work to complete to avoid false reports of leaks.
-	// TODO(gvisor.dev/issue/5940): Use fake clock in tests.
-	time.Sleep(1 * time.Second)
 	refs.DoLeakCheck()
 	os.Exit(code)
 }
