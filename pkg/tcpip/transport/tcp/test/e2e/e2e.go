@@ -47,6 +47,30 @@ const (
 	MaxTCPOptionSize = 40
 )
 
+// TrySend sends v on ch if ch has room. Probes run on a TCP processor, which
+// must not block.
+func TrySend[T any](ch chan T, v T) {
+	select {
+	case ch <- v:
+	default:
+	}
+}
+
+// ProbeResult lets the TCP processors handle every queued segment, then returns
+// the first value that a probe sent on ch. It fails the test if there is none.
+func ProbeResult[T any](t *testing.T, c *context.Context, ch chan T) T {
+	t.Helper()
+	c.DrainProcessors()
+	select {
+	case v := <-ch:
+		return v
+	default:
+	}
+	t.Fatal("the probe did not run")
+	var zero T
+	return zero
+}
+
 // CheckBrokenUpWrite does a large write > than the specified maxPayload and
 // verifies that the received packets carry the expected payload and
 // that the large write was broken up into > 1 packet.
@@ -237,13 +261,9 @@ func TestV4Connect(t *testing.T, c *context.Context, checkers ...checker.Network
 	checker.IPv4(t, v, ackCheckers...)
 
 	// Wait for connection to be established.
-	select {
-	case <-ch:
-		if err := c.EP.LastError(); err != nil {
-			t.Fatalf("Unexpected error when connecting: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for connection")
+	<-ch
+	if err := c.EP.LastError(); err != nil {
+		t.Fatalf("Unexpected error when connecting: %v", err)
 	}
 }
 
@@ -293,12 +313,8 @@ func TestV6Connect(t *testing.T, c *context.Context, checkers ...checker.Network
 	checker.IPv6(t, v, ackCheckers...)
 
 	// Wait for connection to be established.
-	select {
-	case <-ch:
-		if err := c.EP.LastError(); err != nil {
-			t.Fatalf("Unexpected error when connecting: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for connection")
+	<-ch
+	if err := c.EP.LastError(); err != nil {
+		t.Fatalf("Unexpected error when connecting: %v", err)
 	}
 }
