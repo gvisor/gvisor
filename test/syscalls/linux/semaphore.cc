@@ -957,6 +957,44 @@ TEST(SemaphoreTest, IpcInfo) {
   EXPECT_EQ(info.semaem, kSemAem);
 }
 
+TEST(SemaphoreTest, SemInfoCountsSetsAndSemaphores) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  ScopedThread([]() {
+    // A new IPC namespace has no other semaphore sets, so the counts are exact.
+    ASSERT_THAT(unshare(CLONE_NEWIPC), SyscallSucceeds());
+    struct seminfo info = {};
+    EXPECT_THAT(semctl(0, 0, SEM_INFO, &info), SyscallSucceedsWithValue(0));
+    EXPECT_EQ(info.semusz, 0);
+    EXPECT_EQ(info.semaem, 0);
+
+    std::vector<int> ids;
+    for (int nsems : {1, 2, 3}) {
+      int id;
+      ASSERT_THAT(id = semget(IPC_PRIVATE, nsems, 0600 | IPC_CREAT),
+                  SyscallSucceeds());
+      ids.push_back(id);
+    }
+    EXPECT_THAT(semctl(0, 0, SEM_INFO, &info), SyscallSucceedsWithValue(2));
+    EXPECT_EQ(info.semusz, 3);
+    EXPECT_EQ(info.semaem, 6);
+    struct semid_ds ds = {};
+    EXPECT_THAT(semctl(1, 0, SEM_STAT, &ds), SyscallSucceedsWithValue(ids[1]));
+
+    ASSERT_THAT(semctl(ids[1], 0, IPC_RMID), SyscallSucceeds());
+    EXPECT_THAT(semctl(0, 0, SEM_INFO, &info), SyscallSucceedsWithValue(2));
+    EXPECT_EQ(info.semusz, 2);
+    EXPECT_EQ(info.semaem, 4);
+    EXPECT_THAT(semctl(1, 0, SEM_STAT, &ds), SyscallFailsWithErrno(EINVAL));
+
+    ASSERT_THAT(semctl(ids[2], 0, IPC_RMID), SyscallSucceeds());
+    ASSERT_THAT(semctl(ids[0], 0, IPC_RMID), SyscallSucceeds());
+    EXPECT_THAT(semctl(0, 0, SEM_INFO, &info), SyscallSucceedsWithValue(0));
+    EXPECT_EQ(info.semusz, 0);
+    EXPECT_EQ(info.semaem, 0);
+  });
+}
+
 TEST(SemaphoreTest, SemInfo) {
   constexpr int kLoops = 5;
   constexpr int kSemSetSize = 3;
