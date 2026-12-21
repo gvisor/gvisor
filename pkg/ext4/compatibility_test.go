@@ -21,7 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/ext4/ext4test"
 )
 
-const implementedCaps = ext4test.CapSuperblockCsum
+const implementedCaps = ext4test.CapSuperblockCsum | ext4test.CapWireCodecs
 
 type pkgExt4Backend struct{}
 
