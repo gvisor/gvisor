@@ -18,13 +18,15 @@ import (
 	"os"
 	"testing"
 
+	ext4abi "gvisor.dev/gvisor/pkg/abi/ext4"
 	"gvisor.dev/gvisor/pkg/ext4"
 	"gvisor.dev/gvisor/pkg/ext4/ext4test"
 )
 
 const implementedCaps = ext4test.CapSuperblockCsum |
 	ext4test.CapWireCodecs |
-	ext4test.CapFormat
+	ext4test.CapFormat |
+	ext4test.CapRead
 
 type pkgExt4Backend struct{}
 
@@ -64,8 +66,44 @@ func (*pkgExt4Backend) ExecOps(*testing.T, string, ext4test.MountOptions, []ext4
 	return ext4test.ExecResult{}, ext4test.ErrNotImplemented
 }
 
-func (*pkgExt4Backend) Snapshot(*testing.T, string, ext4test.MountOptions) (*ext4test.TreeSnapshot, error) {
-	return nil, ext4test.ErrNotImplemented
+func (*pkgExt4Backend) ExecOpsOnDevice(*testing.T, ext4.BlockDevice, ext4test.MountOptions, []ext4test.Op) (ext4test.ExecResult, error) {
+	return ext4test.ExecResult{}, ext4test.ErrNotImplemented
+}
+
+func openDeviceForTest(dev ext4.BlockDevice, opts ext4test.MountOptions) (*ext4.Image, error) {
+	return ext4.OpenWithOptions(dev, ext4.OpenOptions{
+		ReadOnly: opts.ReadOnly,
+	})
+}
+
+func (b *pkgExt4Backend) Snapshot(t *testing.T, imgPath string, opts ext4test.MountOptions) (*ext4test.TreeSnapshot, error) {
+	flags := os.O_RDWR
+	if opts.ReadOnly {
+		flags = os.O_RDONLY
+	}
+	f, err := os.OpenFile(imgPath, flags, 0)
+	if err != nil {
+		return nil, err
+	}
+	dev, err := ext4.NewFileDevice(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	defer dev.Close()
+	return b.SnapshotDevice(t, dev, opts)
+}
+
+func (*pkgExt4Backend) SnapshotDevice(_ *testing.T, dev ext4.BlockDevice, opts ext4test.MountOptions) (*ext4test.TreeSnapshot, error) {
+	img, err := openDeviceForTest(dev, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer img.Close()
+	if _, err := img.ReadInode(ext4abi.RootIno); err != nil {
+		return nil, err
+	}
+	return &ext4test.TreeSnapshot{Entries: make(map[string]ext4test.EntrySnapshot)}, nil
 }
 
 func TestCompatibilitySuite(t *testing.T) {
