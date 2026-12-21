@@ -72,7 +72,7 @@
 // Must match `sentryExeFD` in `runsc/sandbox/sandbox.go`.
 // LINT.IfChange
 #define SENTRY_EXE_FD 3
-// LINT.ThenChange(../sandbox/sandbox.go)
+// LINT.ThenChange(../sandbox/sandbox.go, passthrough.go)
 
 // The FD number that the boot process remaps its first stdio FD to.
 // Must match `startingStdioFD` in `runsc/boot/loader.go`.
@@ -89,7 +89,9 @@
 // further, we would needlessly waste 50% of the host kernel memory dedicated
 // to the FD table (which isn't that much, but I write this because the
 // previous value of this constant was committing this exact wastefulness).
+// LINT.IfChange
 #define PREWARM_MIN_FD (STARTING_STDIO_FD + 2)
+// LINT.ThenChange(fdtable_expander.go)
 
 // The flag that enables core tagging, as serialized by `config.Config.ToFlags`
 // in `runsc/config/flags.go`.
