@@ -22,6 +22,7 @@ import (
 	"io"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/ports"
@@ -51,6 +52,14 @@ const (
 	// timestamp and the current timestamp. If the difference is greater
 	// than maxTSDiff, the cookie is expired.
 	maxTSDiff = 2
+
+	// tsGranularity is the time that each value of the cookie timestamp
+	// covers.
+	tsGranularity = 64 * time.Second
+
+	// cookieLifetime is an upper bound on the time between creating a cookie
+	// and the last check that accepts its timestamp.
+	cookieLifetime = (maxTSDiff + 1) * tsGranularity
 )
 
 var (
@@ -69,7 +78,8 @@ func encodeMSS(mss uint16) uint32 {
 }
 
 // listenContext holds the parameters for accepting connections and generating
-// SYN cookies. Its fields are immutable after initialization.
+// SYN cookies. Its fields other than cookiesValidUntil are immutable after
+// initialization.
 type listenContext struct {
 	stack    *stack.Stack
 	protocol *protocol
@@ -85,6 +95,16 @@ type listenContext struct {
 	// the SYN cookie.
 	nonce [2][sha1.BlockSize]byte
 
+	// cookiesValidUntil is the monotonic time, in nanoseconds, until which
+	// cookies created by this context can be valid. Before the first cookie
+	// is created it is zero, and no cookie is valid.
+	//
+	// The listening endpoint's mu serializes writes, and each write uses a
+	// time that is not before the time of the previous write. Thus a plain
+	// Store never lowers the value. The value is atomic because the cookie
+	// check in SYN-RCVD reads it without the listening endpoint's mu.
+	cookiesValidUntil atomicbitops.Int64
+
 	// v6Only supplies the IPV6_V6ONLY setting for new endpoints.
 	v6Only bool
 
@@ -93,9 +113,15 @@ type listenContext struct {
 	netProto tcpip.NetworkProtocolNumber
 }
 
-// timeStamp returns an 8-bit timestamp with a granularity of 64 seconds.
-func timeStamp(clock tcpip.Clock) uint32 {
-	return uint32(clock.NowMonotonic().Sub(tcpip.MonotonicTime{}).Seconds()) >> 6 & tsMask
+// timeStamp returns an 8-bit timestamp with a granularity of tsGranularity.
+func timeStamp(now time.Duration) uint32 {
+	return uint32(now/tsGranularity) & tsMask
+}
+
+// monotonicNow returns the clock's monotonic time as a duration since its
+// zero value.
+func monotonicNow(clock tcpip.Clock) time.Duration {
+	return clock.NowMonotonic().Sub(tcpip.MonotonicTime{})
 }
 
 // newListenContext creates a new listen context.
@@ -141,10 +167,15 @@ func (l *listenContext) cookieHash(id stack.TransportEndpointID, value uint32, n
 	return binary.BigEndian.Uint32(h.Sum(sum[:0]))
 }
 
-// createCookie creates a SYN cookie for the given id and incoming sequence
-// number.
-func (l *listenContext) createCookie(id stack.TransportEndpointID, seq seqnum.Value, data uint32) seqnum.Value {
-	ts := timeStamp(l.stack.Clock())
+// createCookie creates a SYN cookie at monotonic time now for the given id and
+// incoming sequence number.
+func (l *listenContext) createCookie(
+	now time.Duration,
+	id stack.TransportEndpointID,
+	seq seqnum.Value,
+	data uint32,
+) seqnum.Value {
+	ts := timeStamp(now)
 	v := l.cookieHash(id, uint32(seq), 0) + (ts << tsOffset)
 	v += (l.cookieHash(id, ts, 1) + data) & hashMask
 	return seqnum.Value(v)
@@ -153,8 +184,21 @@ func (l *listenContext) createCookie(id stack.TransportEndpointID, seq seqnum.Va
 // isCookieValid checks if the supplied cookie is valid for the given id and
 // sequence number. If it is, it also returns the data originally encoded in the
 // cookie when createCookie was called.
+//
+// A cookie is valid only if this context sent a cookie in the last
+// cookieLifetime. This keeps an ACK for a connection that did not use a cookie,
+// such as an ACK that arrives after its connection was reset, from matching a
+// cookie by chance.
 func (l *listenContext) isCookieValid(id stack.TransportEndpointID, cookie seqnum.Value, seq seqnum.Value) (uint32, bool) {
-	ts := timeStamp(l.stack.Clock())
+	validUntil := l.cookiesValidUntil.Load()
+	if validUntil == 0 {
+		return 0, false
+	}
+	now := monotonicNow(l.stack.Clock())
+	if now.Nanoseconds() >= validUntil {
+		return 0, false
+	}
+	ts := timeStamp(now)
 	v := uint32(cookie) - l.cookieHash(id, uint32(seq), 0)
 	cookieTS := v >> tsOffset
 	if ((ts - cookieTS) & tsMask) > maxTSDiff {
@@ -478,6 +522,7 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 		//
 		// Use the user supplied MSS on the listening socket for
 		// new connections, if available.
+		now := e.stack.Clock().NowMonotonic()
 		synOpts := header.TCPSynOptions{
 			WS:    -1,
 			TS:    opts.TS,
@@ -486,7 +531,6 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 		}
 		if opts.TS {
 			offset := e.protocol.tsOffset(net.DestinationAddress(), net.SourceAddress())
-			now := e.stack.Clock().NowMonotonic()
 			synOpts.TSVal = offset.TSVal(now)
 			synOpts.SACKPermitted = opts.SACKPermitted && e.protocol.sackPermitted()
 			// Like Linux's cookie_init_timestamp(), round down so the
@@ -495,7 +539,9 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 				synOpts.TSVal--
 			}
 		}
-		cookie := ctx.createCookie(s.id, s.sequenceNumber, encodeMSS(opts.MSS))
+		cookieNow := now.Sub(tcpip.MonotonicTime{})
+		cookie := ctx.createCookie(cookieNow, s.id, s.sequenceNumber, encodeMSS(opts.MSS))
+		ctx.cookiesValidUntil.Store((cookieNow + cookieLifetime).Nanoseconds())
 		fields := tcpFields{
 			id:        s.id,
 			ttl:       calculateTTL(route, e.ipv4TTL, e.ipv6HopLimit),
