@@ -12,6 +12,7 @@ go_library(
         "bufcache.go",
         "checksum.go",
         "device.go",
+        "dir.go",
         "ext4.go",
         "extent_layout.go",
         "extent_read.go",
@@ -71,5 +72,6 @@ go_test(
         ":ext4",
         "//pkg/abi/ext4",
         "//pkg/ext4/ext4test",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
