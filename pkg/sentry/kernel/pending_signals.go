@@ -81,19 +81,36 @@ type pendingSignal struct {
 // enqueue enqueues the given signal. enqueue returns true on success and false
 // on failure (if the given signal's queue is full).
 //
+// A signal from a timer is always enqueued. A timer has at most one pending
+// signal, and a queue holds at most one signal from destroyed timers, at its
+// back, so the timers limit the number of timer signals in a queue.
+//
 // Preconditions: info represents a valid signal.
 func (p *pendingSignals) enqueue(info *linux.SignalInfo, timer *IntervalTimer) bool {
 	sig := linux.Signal(info.Signo)
 	q := &p.signals[sig.Index()]
-	if sig.IsStandard() {
-		if q.length >= stdSignalCap {
+	if timer == nil {
+		if sig.IsStandard() {
+			if q.length >= stdSignalCap {
+				return false
+			}
+		} else if q.length >= rtSignalCap {
 			return false
 		}
-	} else if q.length >= rtSignalCap {
-		return false
 	}
-	q.pendingSignalList.PushBack(&pendingSignal{SignalInfo: info, timer: timer})
+	// A destroyed timer's signal at the back of the queue only keeps sig
+	// pending. The new signal does that instead.
+	if back := q.pendingSignalList.Back(); back != nil && back.timer != nil && back.timer.destroyed {
+		q.pendingSignalList.Remove(back)
+		q.length--
+		back.timer.signalRejectedLocked()
+	}
+	ps := &pendingSignal{SignalInfo: info, timer: timer}
+	q.pendingSignalList.PushBack(ps)
 	q.length++
+	if timer != nil {
+		timer.queued = ps
+	}
 	p.pendingSet.Store(p.pendingSet.RacyLoad() | uint64(linux.SignalSetOf(sig)))
 	return true
 }
@@ -111,11 +128,13 @@ func (p *pendingSignals) dequeue(mask linux.SignalSet) *linux.SignalInfo {
 	// process, POSIX leaves it unspecified which is delivered first. Linux,
 	// like many other implementations, gives priority to standard signals in
 	// this case." - signal(7)
-	lowestPendingUnblockedBit := bits.TrailingZeros64(p.pendingSet.RacyLoad() &^ uint64(mask))
-	if lowestPendingUnblockedBit >= linux.SignalMaximum {
-		return nil
+	for pending := p.pendingSet.RacyLoad() &^ uint64(mask); pending != 0; pending &= pending - 1 {
+		lowestPendingUnblockedBit := bits.TrailingZeros64(pending)
+		if info := p.dequeueSpecific(linux.Signal(lowestPendingUnblockedBit + 1)); info != nil {
+			return info
+		}
 	}
-	return p.dequeueSpecific(linux.Signal(lowestPendingUnblockedBit + 1))
+	return nil
 }
 
 // anyFatalPending returns whether pendingSet (masked as dequeue(mask)
@@ -144,21 +163,57 @@ func anyFatalPending(pendingSet uint64, mask linux.SignalSet, actions map[linux.
 	return false
 }
 
+// dequeueSpecific dequeues and returns the first pending signal with number
+// sig. It drops each timer signal that describes an earlier setting of its
+// timer. If no such signal is pending, dequeueSpecific returns nil.
 func (p *pendingSignals) dequeueSpecific(sig linux.Signal) *linux.SignalInfo {
 	q := &p.signals[sig.Index()]
-	ps := q.pendingSignalList.Front()
-	if ps == nil {
-		return nil
+	for {
+		ps := q.pendingSignalList.Front()
+		if ps == nil {
+			return nil
+		}
+		q.pendingSignalList.Remove(ps)
+		q.length--
+		if q.length == 0 {
+			p.pendingSet.Store(p.pendingSet.RacyLoad() &^ uint64(linux.SignalSetOf(sig)))
+		}
+		if ps.timer == nil || ps.timer.updateDequeuedSignalLocked(ps.SignalInfo) {
+			return ps.SignalInfo
+		}
+	}
+}
+
+// removeIfNotLast removes ps, a pending signal with number sig, if another
+// signal with number sig is queued after it. It returns true if it removed ps.
+func (p *pendingSignals) removeIfNotLast(ps *pendingSignal, sig linux.Signal) bool {
+	q := &p.signals[sig.Index()]
+	if q.pendingSignalList.Back() == ps {
+		return false
 	}
 	q.pendingSignalList.Remove(ps)
 	q.length--
-	if q.length == 0 {
-		p.pendingSet.Store(p.pendingSet.RacyLoad() &^ uint64(linux.SignalSetOf(sig)))
+	return true
+}
+
+// discardTimerSignals discards all pending signals that timers queued.
+func (p *pendingSignals) discardTimerSignals() {
+	for pending := p.pendingSet.RacyLoad(); pending != 0; pending &= pending - 1 {
+		i := bits.TrailingZeros64(pending)
+		q := &p.signals[i]
+		for ps := q.pendingSignalList.Front(); ps != nil; {
+			next := ps.Next()
+			if ps.timer != nil {
+				ps.timer.signalRejectedLocked()
+				q.pendingSignalList.Remove(ps)
+				q.length--
+			}
+			ps = next
+		}
+		if q.length == 0 {
+			p.pendingSet.Store(p.pendingSet.RacyLoad() &^ uint64(linux.SignalSetOf(linux.Signal(i+1))))
+		}
 	}
-	if ps.timer != nil {
-		ps.timer.updateDequeuedSignalLocked(ps.SignalInfo)
-	}
-	return ps.SignalInfo
 }
 
 // discardSpecific causes all pending signals with number sig to be discarded.

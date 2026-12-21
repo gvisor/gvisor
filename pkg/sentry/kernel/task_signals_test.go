@@ -145,6 +145,18 @@ func newSignalTestTask(k *Kernel, tg *ThreadGroup) *Task {
 	return task
 }
 
+// newNonInitTestTask returns a task whose thread group is not the init process
+// of its PID namespace.
+func newNonInitTestTask() *Task {
+	tg := &ThreadGroup{
+		signalHandlers: NewSignalHandlers(),
+	}
+	tg.pidWithinNS.Store(int32(initTID + 1))
+	k := &Kernel{}
+	k.cgroupRegistry = sharedFakeRegistry
+	return newSignalTestTask(k, tg)
+}
+
 // newInitTestTask returns a task whose thread group is the init process of
 // its PID namespace, under the given policy.
 func newInitTestTask(policy SignalUnkillablePolicy) *Task {
@@ -421,5 +433,126 @@ func TestFatalSignalPending(t *testing.T) {
 				t.Errorf("FatalSignalPending() = %t, want %t", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestDestroyedTimerSignals verifies that a queue holds at most one signal
+// from destroyed timers, and that this signal keeps the signal number pending
+// after the signals before it are dequeued.
+func TestDestroyedTimerSignals(t *testing.T) {
+	task := newNonInitTestTask()
+	task.signalMask.Store(uint64(linux.SignalSetOf(linux.SIGUSR1)))
+	nextID := linux.TimerID(0)
+	newFiredTimer := func() *IntervalTimer {
+		nextID++
+		it := &IntervalTimer{target: task, signo: linux.SIGUSR1, id: nextID}
+		it.NotifyTimer(1)
+		return it
+	}
+	p := &task.pendingSignals
+	q := &p.signals[linux.SIGUSR1.Index()]
+	pending := func() bool {
+		return p.pendingSet.Load()&uint64(linux.SignalSetOf(linux.SIGUSR1)) != 0
+	}
+
+	live := newFiredTimer()
+	for i := 0; i < 10; i++ {
+		newFiredTimer().timerDestroyed()
+	}
+	if q.length != 2 {
+		t.Fatalf("queue length after destroying the last timers = %d, want 2", q.length)
+	}
+
+	task.tg.signalHandlers.mu.Lock()
+	info := p.dequeue(0)
+	task.tg.signalHandlers.mu.Unlock()
+	if info == nil || info.TimerID() != live.id {
+		t.Fatalf("dequeue() = %+v, want signal from timer %d", info, live.id)
+	}
+	if !pending() {
+		t.Errorf("signal not pending after the live timer's signal was dequeued")
+	}
+
+	// A destroyed timer's signal that is not at the back is removed at once.
+	newFiredTimer().timerDestroyed()
+	destroyed := newFiredTimer()
+	other := newFiredTimer()
+	destroyed.timerDestroyed()
+	if q.length != 1 {
+		t.Errorf("queue length after destroying a timer whose signal is not last = %d, want 1", q.length)
+	}
+
+	task.tg.signalHandlers.mu.Lock()
+	defer task.tg.signalHandlers.mu.Unlock()
+	if info := p.dequeue(0); info == nil || info.TimerID() != other.id {
+		t.Fatalf("dequeue() = %+v, want signal from timer %d", info, other.id)
+	}
+	if info := p.dequeue(0); info != nil {
+		t.Errorf("dequeue() = %+v, want nil", info)
+	}
+	if pending() {
+		t.Errorf("signal pending after all signals were dequeued")
+	}
+}
+
+// TestDestroyedTimerSignalReplacedByRealtimeSignal verifies that a realtime
+// signal that is not from a timer replaces a destroyed timer's signal at the
+// back of the queue.
+func TestDestroyedTimerSignalReplacedByRealtimeSignal(t *testing.T) {
+	task := newNonInitTestTask()
+	sig := linux.Signal(linux.FirstRTSignal)
+	task.signalMask.Store(uint64(linux.SignalSetOf(sig)))
+	it := &IntervalTimer{target: task, signo: sig, id: 1}
+	it.NotifyTimer(1)
+	it.timerDestroyed()
+	p := &task.pendingSignals
+	q := &p.signals[sig.Index()]
+	if q.length != 1 {
+		t.Fatalf("queue length after destroying the timer = %d, want 1", q.length)
+	}
+
+	task.tg.signalHandlers.mu.Lock()
+	defer task.tg.signalHandlers.mu.Unlock()
+	info := &linux.SignalInfo{Signo: int32(sig), Code: linux.SI_QUEUE}
+	if err := task.sendSignalLocked(info, false /* group */); err != nil {
+		t.Fatalf("sendSignalLocked: %v", err)
+	}
+	if q.length != 1 {
+		t.Errorf("queue length after sending a realtime signal = %d, want 1", q.length)
+	}
+	if it.sigpending || it.queued != nil {
+		t.Errorf("destroyed timer still has a pending signal")
+	}
+	if got := p.dequeue(0); got != info {
+		t.Errorf("dequeue() = %+v, want %+v", got, info)
+	}
+	if got := p.dequeue(0); got != nil {
+		t.Errorf("dequeue() = %+v, want nil", got)
+	}
+}
+
+// TestLoadedTimerSignalsAreTracked verifies that loading saved pending signals
+// lets a timer find its pending signal again.
+func TestLoadedTimerSignalsAreTracked(t *testing.T) {
+	task := newNonInitTestTask()
+	task.signalMask.Store(uint64(linux.SignalSetOf(linux.SIGUSR1)))
+	destroyed := &IntervalTimer{target: task, signo: linux.SIGUSR1, id: 1}
+	other := &IntervalTimer{target: task, signo: linux.SIGUSR1, id: 2}
+	destroyed.NotifyTimer(1)
+	other.NotifyTimer(1)
+
+	saved := task.pendingSignals.saveSignals()
+	destroyed.queued = nil
+	other.queued = nil
+	task.pendingSignals = pendingSignals{}
+	task.pendingSignals.loadSignals(context.Background(), saved)
+	q := &task.pendingSignals.signals[linux.SIGUSR1.Index()]
+	if q.length != 2 {
+		t.Fatalf("queue length after load = %d, want 2", q.length)
+	}
+
+	destroyed.timerDestroyed()
+	if q.length != 1 {
+		t.Errorf("queue length after destroying a timer whose signal is not last = %d, want 1", q.length)
 	}
 }

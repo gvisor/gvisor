@@ -49,21 +49,29 @@ type IntervalTimer struct {
 	// nil, the timer will never send signals, so sigpending will be unused.)
 	sigpending bool
 
-	// If sigorphan is true, timer's setting has been changed since sigpending
-	// last became true, such that overruns should no longer be counted in the
-	// pending signals si_overrun. sigorphan is protected by target's signal
-	// mutex.
+	// If sigorphan is true, the pending signal describes an earlier setting of
+	// timer: timer's setting changed, or timer was destroyed, after the signal
+	// was queued, and timer has not expired since. The dequeue drops the
+	// signal. sigorphan is protected by target's signal mutex.
 	sigorphan bool
+
+	// If target is not nil and sigpending is true, queued holds the pending
+	// signal. queued is protected by target's signal mutex.
+	queued *pendingSignal `state:"nosave"`
+
+	// destroyed is true if timer was destroyed. destroyed is protected by
+	// target's signal mutex.
+	destroyed bool
 
 	// overrunCur is the number of overruns that have occurred since the last
 	// time a signal was sent. overrunCur is protected by target's signal
 	// mutex.
 	overrunCur uint64
 
-	// Consider the last signal sent by this timer that has been dequeued.
+	// Consider the last signal sent by this timer that has been delivered.
 	// overrunLast is the number of overruns that occurred between when this
-	// signal was sent and when it was dequeued. Equivalently, overrunLast was
-	// the value of overrunCur when this signal was dequeued. overrunLast is
+	// signal was sent and when it was delivered. Equivalently, overrunLast was
+	// the value of overrunCur when this signal was delivered. overrunLast is
 	// protected by target's signal mutex.
 	overrunLast uint64
 }
@@ -71,7 +79,7 @@ type IntervalTimer struct {
 // DestroyTimer releases it's resources.
 func (it *IntervalTimer) DestroyTimer() {
 	it.timer.Destroy()
-	it.timerSettingChanged()
+	it.timerDestroyed()
 	// A destroyed IntervalTimer is still potentially reachable via a
 	// pendingSignal; nil out timer so that it won't be saved.
 	it.timer = nil
@@ -88,6 +96,34 @@ func (it *IntervalTimer) timerSettingChanged() {
 	it.overrunLast = 0
 }
 
+// timerDestroyed is called when it is destroyed.
+//
+// The pending signal of a destroyed timer is dropped when it is dequeued. If
+// another signal with the same number is queued after it, the signal is
+// removed now instead: the later signal keeps the signal number pending at
+// least as long. Otherwise, the signal stays at the back of its queue until
+// another signal is queued after it (see pendingSignals.enqueue). This limits
+// each queue to one signal from destroyed timers.
+func (it *IntervalTimer) timerDestroyed() {
+	if it.target == nil {
+		return
+	}
+	sh := it.target.tg.signalLock()
+	defer sh.mu.Unlock()
+	it.destroyed = true
+	it.sigorphan = true
+	it.overrunCur = 0
+	it.overrunLast = 0
+	p := &it.target.pendingSignals
+	if it.group {
+		p = &it.target.tg.pendingSignals
+	}
+	if it.queued != nil && p.removeIfNotLast(it.queued, it.signo) {
+		it.sigpending = false
+		it.queued = nil
+	}
+}
+
 // PauseTimer pauses the associated Timer.
 func (it *IntervalTimer) PauseTimer() {
 	it.timer.Pause()
@@ -98,20 +134,26 @@ func (it *IntervalTimer) ResumeTimer() {
 	it.timer.Resume()
 }
 
+// updateDequeuedSignalLocked updates it for the dequeue of its signal si. It
+// returns false if si must be dropped instead of delivered.
+//
 // Preconditions: it.target's signal mutex must be locked.
-func (it *IntervalTimer) updateDequeuedSignalLocked(si *linux.SignalInfo) {
+func (it *IntervalTimer) updateDequeuedSignalLocked(si *linux.SignalInfo) bool {
 	it.sigpending = false
+	it.queued = nil
 	if it.sigorphan {
-		return
+		return false
 	}
 	it.overrunLast = it.overrunCur
 	it.overrunCur = 0
 	si.SetOverrun(saturateI32FromU64(it.overrunLast))
+	return true
 }
 
 // Preconditions: it.target's signal mutex must be locked.
 func (it *IntervalTimer) signalRejectedLocked() {
 	it.sigpending = false
+	it.queued = nil
 	if it.sigorphan {
 		return
 	}
@@ -128,7 +170,13 @@ func (it *IntervalTimer) NotifyTimer(exp uint64) {
 	defer sh.mu.Unlock()
 
 	if it.sigpending {
-		it.overrunCur += exp
+		if it.sigorphan {
+			// The pending signal now describes the current setting.
+			it.sigorphan = false
+			it.overrunCur += exp - 1
+		} else {
+			it.overrunCur += exp
+		}
 		return
 	}
 
