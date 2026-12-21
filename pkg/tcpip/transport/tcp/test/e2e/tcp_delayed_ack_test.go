@@ -16,7 +16,6 @@ package tcp_delayed_ack_test
 
 import (
 	"bytes"
-	gocontext "context"
 	"fmt"
 	"io"
 	"testing"
@@ -34,7 +33,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
-	"gvisor.dev/gvisor/pkg/test/testutil"
 )
 
 const (
@@ -98,15 +96,11 @@ func (c *delayedAckContext) send(n int) {
 	c.t.Helper()
 	c.peer.SendPacket(make([]byte, n), nil)
 	c.unread += n
-	// The queue size is read under the endpoint lock, so once it includes the
-	// data, the endpoint has also decided whether to acknowledge it.
-	if err := testutil.Poll(func() error {
-		if got, err := c.EP.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err != nil || got != c.unread {
-			return fmt.Errorf("receive queue size = (%d, %v), want %d", got, err, c.unread)
-		}
-		return nil
-	}, time.Second); err != nil {
-		c.t.Fatal(err)
+	// After the processors handle the segment, the endpoint has decided
+	// whether to delay the ACK.
+	c.DrainProcessors()
+	if got, err := c.EP.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err != nil || got != c.unread {
+		c.t.Fatalf("receive queue size = (%d, %v), want %d", got, err, c.unread)
 	}
 }
 
@@ -478,9 +472,7 @@ func TestDelayedACKRestore(t *testing.T) {
 				pkt.DecRef()
 				c.peer.NextSeqNum++
 			}
-			ctx, cancel := gocontext.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			pkt := ep.ReadContext(ctx)
+			pkt := ep.ReadContext(t.Context())
 			if pkt == nil {
 				t.Fatal("no ACK after restore")
 			}

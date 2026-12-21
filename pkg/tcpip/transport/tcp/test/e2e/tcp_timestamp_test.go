@@ -101,11 +101,7 @@ func TestTimeStampEnabledConnect(t *testing.T) {
 	rep.SendPacketWithTS(data, tsVal)
 	rep.VerifyACKWithTS(tsVal)
 
-	select {
-	case <-ch:
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for data to arrive")
-	}
+	<-ch
 
 	// There should be 5 views to read and each of them should
 	// contain the same data.
@@ -331,11 +327,7 @@ func TestSegmentNotDroppedWhenTimestampMissing(t *testing.T) {
 	// Send a packet with no TCP options/timestamp.
 	rep.SendPacket(data, nil)
 
-	select {
-	case <-ch:
-	case <-time.After(1 * time.Second):
-		t.Fatalf("Timed out waiting for data to arrive")
-	}
+	<-ch
 
 	// Assert that DroppedPackets was not incremented.
 	if got, want := droppedPacketsStat.Value(), droppedPackets; got != want {

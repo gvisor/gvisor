@@ -11,10 +11,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-//
-// These tests are flaky when run under the go race detector due to some
-// iterations taking long enough that the retransmit timer can kick in causing
-// the congestion window measurements to fail due to extra packets etc.
 
 package tcp_noracedetector_test
 
@@ -29,13 +25,12 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
-	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 )
 
 func TestFastRecovery(t *testing.T) {
 	maxPayload := 32
-	c := context.New(t, uint32(header.TCPMinimumSize+header.IPv4MinimumSize+maxPayload))
+	c := e2e.NewManualContext(t, uint32(header.TCPMinimumSize+header.IPv4MinimumSize+maxPayload), nil /* probe */)
 	defer c.Cleanup()
 
 	c.CreateConnected(789, 30000, -1 /* epRcvBuf */)
@@ -88,8 +83,7 @@ func TestFastRecovery(t *testing.T) {
 	// Receive the retransmitted packet.
 	c.ReceiveAndCheckPacket(data, rtxOffset, maxPayload)
 
-	// Wait before checking metrics.
-	metricPollFn := func() error {
+	checkMetrics := func() error {
 		if got, want := c.Stack().Stats().TCP.FastRetransmit.Value(), uint64(1); got != want {
 			return fmt.Errorf("got stats.TCP.FastRetransmit.Value = %d, want = %d", got, want)
 		}
@@ -103,7 +97,8 @@ func TestFastRecovery(t *testing.T) {
 		return nil
 	}
 
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 
@@ -126,8 +121,7 @@ func TestFastRecovery(t *testing.T) {
 	// Receive the retransmit due to partial ack.
 	c.ReceiveAndCheckPacket(data, rtxOffset, maxPayload)
 
-	// Wait before checking metrics.
-	metricPollFn = func() error {
+	checkMetrics = func() error {
 		if got, want := c.Stack().Stats().TCP.FastRetransmit.Value(), uint64(2); got != want {
 			return fmt.Errorf("got stats.TCP.FastRetransmit.Value = %d, want = %d", got, want)
 		}
@@ -136,7 +130,8 @@ func TestFastRecovery(t *testing.T) {
 		}
 		return nil
 	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 
@@ -202,7 +197,7 @@ func TestFastRecovery(t *testing.T) {
 
 func TestExponentialIncreaseDuringSlowStart(t *testing.T) {
 	maxPayload := 32
-	c := context.New(t, uint32(header.TCPMinimumSize+header.IPv4MinimumSize+maxPayload))
+	c := e2e.NewManualContext(t, uint32(header.TCPMinimumSize+header.IPv4MinimumSize+maxPayload), nil /* probe */)
 	defer c.Cleanup()
 
 	c.CreateConnected(789, 30000, -1 /* epRcvBuf */)
@@ -246,7 +241,7 @@ func TestExponentialIncreaseDuringSlowStart(t *testing.T) {
 
 func TestCongestionAvoidance(t *testing.T) {
 	maxPayload := 32
-	c := context.New(t, uint32(header.TCPMinimumSize+header.IPv4MinimumSize+maxPayload))
+	c := e2e.NewManualContext(t, uint32(header.TCPMinimumSize+header.IPv4MinimumSize+maxPayload), nil /* probe */)
 	defer c.Cleanup()
 
 	c.CreateConnected(789, 30000, -1 /* epRcvBuf */)
@@ -337,7 +332,7 @@ func TestCongestionAvoidance(t *testing.T) {
 
 func TestRetransmit(t *testing.T) {
 	maxPayload := 32
-	c := context.New(t, uint32(header.TCPMinimumSize+header.IPv4MinimumSize+maxPayload))
+	c := e2e.NewManualContext(t, uint32(header.TCPMinimumSize+header.IPv4MinimumSize+maxPayload), nil /* probe */)
 	defer c.Cleanup()
 
 	c.CreateConnected(789, 30000, -1 /* epRcvBuf */)
@@ -388,7 +383,7 @@ func TestRetransmit(t *testing.T) {
 	rtxOffset := bytesRead - maxPayload*expected
 	c.ReceiveAndCheckPacket(data, rtxOffset, maxPayload)
 
-	metricPollFn := func() error {
+	checkMetrics := func() error {
 		if got, want := c.Stack().Stats().TCP.Timeouts.Value(), uint64(1); got != want {
 			return fmt.Errorf("got stats.TCP.Timeouts.Value = %d, want = %d", got, want)
 		}
@@ -412,8 +407,8 @@ func TestRetransmit(t *testing.T) {
 		return nil
 	}
 
-	// Poll when checking metrics.
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 
@@ -434,9 +429,6 @@ func TestRetransmit(t *testing.T) {
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
-	// Allow TCP async work to complete to avoid false reports of leaks.
-	// TODO(gvisor.dev/issue/5940): Use fake clock in tests.
-	time.Sleep(1 * time.Second)
 	refs.DoLeakCheck()
 	os.Exit(code)
 }
