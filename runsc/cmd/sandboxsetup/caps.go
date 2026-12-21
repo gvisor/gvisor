@@ -105,7 +105,9 @@ func TrimCaps(names []string, setter capability.Capabilities) ([]capability.Cap,
 		if setter.Get(capability.PERMITTED, c) {
 			caps = append(caps, c)
 		} else {
+			// LINT.IfChange
 			log.Warningf("Capability %q is not permitted, dropping it.", c)
+			// LINT.ThenChange(../../../test/runner/main.go)
 		}
 	}
 	return caps, nil
