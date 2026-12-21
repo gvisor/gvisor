@@ -8,4 +8,5 @@ package(
 cc_binary(
     name = "cstate_wake_probe",
     srcs = ["cstate_wake_probe.c"],
+    linkopts = ["-pthread"],
 )

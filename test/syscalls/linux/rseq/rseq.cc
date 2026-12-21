@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <errno.h>
 #include <stddef.h>
+#include <stdint.h>
 
 // asm/signal.h needs size_t from stddef.h.
 #include <asm/signal.h>
@@ -22,7 +24,6 @@
 #include "test/syscalls/linux/rseq/critical.h"
 #include "test/syscalls/linux/rseq/syscalls.h"
 #include "test/syscalls/linux/rseq/test.h"
-#include "test/syscalls/linux/rseq/types.h"
 #include "test/syscalls/linux/rseq/uapi.h"
 
 namespace gvisor {
@@ -104,17 +105,17 @@ class RSeqRegistration {
   RSeqRegistration(RSeqRegistration&&) = delete;
   RSeqRegistration& operator=(RSeqRegistration&&) = delete;
 
-  int errno() const { return errno_; }
+  int error() const { return error_; }
 
  private:
   RSeqRegistration(struct rseq* rseq, uint32_t rseq_len, uint32_t sig,
-                   int errno)
-      : rseq_(rseq), rseq_len_(rseq_len), sig_(sig), errno_(errno) {}
+                   int error)
+      : rseq_(rseq), rseq_len_(rseq_len), sig_(sig), error_(error) {}
 
   struct rseq* rseq_;
   uint32_t rseq_len_;
   uint32_t sig_;
-  int errno_;
+  int error_;
 
   friend RSeqRegistration RSeqRegister(struct rseq*, uint32_t, int, uint32_t);
 };
@@ -122,8 +123,8 @@ class RSeqRegistration {
 RSeqRegistration RSeqRegister(struct rseq* rseq, uint32_t rseq_len, int flags,
                               uint32_t sig) {
   int ret = sys_rseq(rseq, rseq_len, flags, sig);
-  if (int errno = sys_errno(ret); errno != 0) {
-    return RSeqRegistration(nullptr, 0, 0, errno);
+  if (int error = sys_errno(ret); error != 0) {
+    return RSeqRegistration(nullptr, 0, 0, error);
   }
   return RSeqRegistration(rseq, rseq_len, sig, 0);
 }
@@ -140,7 +141,7 @@ int TestUnaligned() {
   }
 
   auto reg = RSeqRegister(reinterpret_cast<rseq*>(ptr), sizeof(rseq), 0, 0);
-  if (reg.errno() != EINVAL) {
+  if (reg.error() != EINVAL) {
     return 1;
   }
   return 0;
@@ -150,7 +151,7 @@ int TestUnaligned() {
 int TestRegister() {
   struct rseq r = {};
   auto reg = RSeqRegister(&r, sizeof(r), 0, 0);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
   return 0;
@@ -160,12 +161,12 @@ int TestRegister() {
 int TestDoubleRegister() {
   struct rseq r = {};
   auto reg1 = RSeqRegister(&r, sizeof(r), 0, 0);
-  if (reg1.errno() != 0) {
+  if (reg1.error() != 0) {
     return 1;
   }
 
   auto reg2 = RSeqRegister(&r, sizeof(r), 0, 0);
-  if (reg2.errno() != EBUSY) {
+  if (reg2.error() != EBUSY) {
     return 1;
   }
 
@@ -187,7 +188,7 @@ int TestRegisterUnregister() {
   }
 
   auto reg = RSeqRegister(&r, sizeof(r), 0, 0);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
 
@@ -199,7 +200,7 @@ int TestUnregisterDifferentPtr() {
   struct rseq r = {};
 
   auto reg = RSeqRegister(&r, sizeof(r), 0, 0);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
 
@@ -219,7 +220,7 @@ int TestUnregisterDifferentSignature() {
 
   struct rseq r = {};
   auto reg = RSeqRegister(&r, sizeof(r), 0, kSignature);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
 
@@ -237,7 +238,7 @@ int TestCPU() {
   r.cpu_id = kRseqCPUIDUninitialized;
 
   auto reg = RSeqRegister(&r, sizeof(r), 0, 0);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
 
@@ -255,7 +256,7 @@ int TestCPU() {
 int TestAbort() {
   struct rseq r = {};
   auto reg = RSeqRegister(&r, sizeof(r), 0, kRseqSignature);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
 
@@ -277,7 +278,7 @@ int TestAbort() {
 int TestAbortBefore() {
   struct rseq r = {};
   auto reg = RSeqRegister(&r, sizeof(r), 0, kRseqSignature);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
 
@@ -299,7 +300,7 @@ int TestAbortBefore() {
 int TestAbortSignature() {
   struct rseq r = {};
   auto reg = RSeqRegister(&r, sizeof(r), 0, kRseqSignature + 1);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
 
@@ -321,7 +322,7 @@ int TestAbortSignature() {
 int TestAbortPreCommit() {
   struct rseq r = {};
   auto reg = RSeqRegister(&r, sizeof(r), 0, kRseqSignature + 1);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
 
@@ -343,7 +344,7 @@ int TestAbortPreCommit() {
 int TestAbortClearsCS() {
   struct rseq r = {};
   auto reg = RSeqRegister(&r, sizeof(r), 0, kRseqSignature);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
 
@@ -369,7 +370,7 @@ int TestAbortClearsCS() {
 int TestInvalidAbortClearsCS() {
   struct rseq r = {};
   auto reg = RSeqRegister(&r, sizeof(r), 0, kRseqSignature);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
 
@@ -403,7 +404,7 @@ int TestInvalidAbortClearsCS() {
 int TestMembarrierResetsCpuIdStart() {
   struct rseq r = {};
   auto reg = RSeqRegister(&r, sizeof(r), 0, kRseqSignature);
-  if (reg.errno() != 0) {
+  if (reg.error() != 0) {
     return 1;
   }
   int ret = sys_membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ, 0);
