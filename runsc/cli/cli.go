@@ -305,7 +305,9 @@ func Run(sidecar *gvisorbinaries.Binary, commands map[util.SubCommand]string, he
 	if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
 		// SIGTERM is sent to all processes if a test exceeds its
 		// timeout and this case is handled by syscall_test_runner.
+		// LINT.IfChange
 		log.Warningf("Block the TERM signal. This is only safe in tests!")
+		// LINT.ThenChange(../../test/runner/main.go)
 		signal.Ignore(unix.SIGTERM)
 	}
 

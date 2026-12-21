@@ -86,7 +86,9 @@ func (s *sockCommunicator) PayloadBuf(size uint32) []byte {
 func (s *sockCommunicator) SndRcvMessage(m MID, payloadLen uint32, wantFDs uint8) (MID, uint32, error) {
 	// Map the transport errors to EIO, but also log the real error.
 	if err := s.sndPrepopulatedMsg(m, payloadLen, nil); err != nil {
+		// LINT.IfChange
 		log.Warningf("socketCommunicator.SndRcvMessage: sndPrepopulatedMsg failed: %v", err)
+		// LINT.ThenChange(../../test/runner/main.go)
 		return 0, 0, unix.EIO
 	}
 
