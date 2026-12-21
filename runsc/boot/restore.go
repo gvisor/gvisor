@@ -573,6 +573,8 @@ func (r *restorer) restore(l *Loader) error {
 		return fmt.Errorf("statefile integrity check failed: %w", err)
 	}
 	r.timer.Reached("kernel loaded")
+	// The decode heap is no longer needed; return it before application memory loads.
+	go l.freeOSMemory()
 	if oldNvidiaDriverVersion.Major() > 0 && !l.k.NvidiaDriverVersion.Equals(oldNvidiaDriverVersion) {
 		return fmt.Errorf("nvidia driver version changed during restore: was %v, now %v", oldNvidiaDriverVersion, l.k.NvidiaDriverVersion)
 	}
