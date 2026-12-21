@@ -1416,7 +1416,7 @@ func TestTransparentSourceStaysRemote(t *testing.T) {
 		t.Fatalf("no packet to %s left through the NIC", to.Addr)
 	}
 	defer pkt.DecRef()
-	if got := header.IPv4(pkt.ToView().AsSlice()).DestinationAddress(); got != to.Addr {
+	if got := header.IPv4(pkt.NetworkHeader().Slice()).DestinationAddress(); got != to.Addr {
 		t.Errorf("got a packet to %s, want %s", got, to.Addr)
 	}
 

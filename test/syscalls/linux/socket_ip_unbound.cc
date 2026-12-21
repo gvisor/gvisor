@@ -20,6 +20,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <linux/capability.h>
 #include <vector>
 
 #include "gmock/gmock.h"
