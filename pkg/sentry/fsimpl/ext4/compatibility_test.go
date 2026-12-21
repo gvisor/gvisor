@@ -54,7 +54,8 @@ const implementedVFSCaps = ext4test.CapFormat |
 	ext4test.CapHTreeRead |
 	ext4test.CapHTreeWrite |
 	ext4test.CapVFSRead |
-	ext4test.CapVFSWrite
+	ext4test.CapVFSWrite |
+	ext4test.CapSaveRestore
 
 type vfsExt4Backend struct{}
 
