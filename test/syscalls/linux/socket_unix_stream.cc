@@ -14,23 +14,28 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
+#include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
@@ -334,29 +339,66 @@ TEST_P(StreamUnixSocketPairTest, ZeroLengthRecvPeerShutdown) {
   }
 }
 
-constexpr int kBlockedPollTimeoutMs = 3000;
-
 struct BlockedPollResult {
   int ret;
   int16_t revents;
 };
 
+// Returns the state field of /proc/self/task/<tid>/stat, e.g. 'S' for a
+// thread that sleeps in an interruptible wait.
+PosixErrorOr<char> ThreadState(pid_t tid) {
+  ASSIGN_OR_RETURN_ERRNO(
+      std::string stat,
+      GetContents(absl::StrCat("/proc/self/task/", tid, "/stat")));
+  // The state follows the parenthesized command name, which can itself
+  // contain parentheses.
+  const size_t pos = stat.rfind(')');
+  if (pos == std::string::npos || pos + 2 >= stat.size()) {
+    return PosixError(EINVAL, absl::StrCat("malformed stat: ", stat));
+  }
+  return stat[pos + 2];
+}
+
 // Blocks a poller on fd in a background thread — with an events mask that
 // contains no data events, only POLLRDHUP or the implicit POLLHUP/POLLERR
-// (events=0) — then runs trigger() and reports how poll returned. A kernel
-// that fails to wake hangup-only waiters on shutdown makes poll ride out
-// its full timeout and return 0.
+// (events=0) — then runs trigger() and reports how poll returned. The poll
+// has no timeout: a kernel that fails to wake hangup-only waiters on shutdown
+// makes the test hang until the test timeout.
 BlockedPollResult PollDuringTrigger(int fd, int16_t events,
                                     const std::function<void()>& trigger) {
   BlockedPollResult res = {};
   struct pollfd pfd = {fd, events, 0};
+  std::atomic<pid_t> poller_tid(0);
+  std::atomic<bool> poll_returned(false);
   ScopedThread t([&] {
-    res.ret = RetryEINTR(poll)(&pfd, 1, kBlockedPollTimeoutMs);
+    poller_tid.store(gettid());
+    res.ret = RetryEINTR(poll)(&pfd, 1, -1);
     res.revents = pfd.revents;
+    poll_returned.store(true);
   });
-  // Give the poller time to block. If the trigger still wins the race, the
-  // test degrades to checking poll's entry-time readiness.
-  absl::SleepFor(absl::Milliseconds(300));
+
+  // Wait until the poller sleeps in poll, so that trigger() must wake it. No
+  // event is pending on fd, so poll cannot return before trigger(); if it
+  // does, stop waiting and report the failure.
+  pid_t tid;
+  while ((tid = poller_tid.load()) == 0) {
+    sched_yield();
+  }
+  while (!poll_returned.load()) {
+    PosixErrorOr<char> state = ThreadState(tid);
+    // On an error, report it and run the trigger anyway, so that the poller
+    // returns.
+    if (!state.ok()) {
+      ADD_FAILURE() << state.error();
+      break;
+    }
+    if (state.ValueOrDie() == 'S') {
+      break;
+    }
+    sched_yield();
+  }
+  EXPECT_FALSE(poll_returned.load()) << "poll returned before the trigger";
+
   trigger();
   t.Join();
   return res;
