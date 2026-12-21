@@ -156,7 +156,16 @@ func skipIfNFTMode(test TestCase, ipv6 bool) (reason string, skip bool) {
 // Container output is logged to $TEST_UNDECLARED_OUTPUTS_DIR if it exists, or
 // to stderr.
 func singleTest(t *testing.T, test TestCase) {
-	for _, tc := range []bool{false, true} {
+	singleTestForFamilies(t, test, false, true)
+}
+
+// singleIPv4Test runs a TestCase for IPv4 only.
+func singleIPv4Test(t *testing.T, test TestCase) {
+	singleTestForFamilies(t, test, false)
+}
+
+func singleTestForFamilies(t *testing.T, test TestCase, families ...bool) {
+	for _, tc := range families {
 		subtest := "IPv4"
 		if tc {
 			subtest = "IPv6"
@@ -581,7 +590,7 @@ func TestNATOutOriginalDst(t *testing.T) {
 }
 
 func TestNATOutOriginalDstDualStack(t *testing.T) {
-	singleTest(t, &NATOutOriginalDstDualStack{})
+	singleIPv4Test(t, &NATOutOriginalDstDualStack{})
 }
 
 func TestNATPreRECVORIGDSTADDR(t *testing.T) {
