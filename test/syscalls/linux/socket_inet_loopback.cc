@@ -39,6 +39,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/ip_socket_test_util.h"
@@ -597,6 +598,7 @@ TEST_P(SocketInetLoopbackTest, TCPUnblockWaitOnLocalRdHUp) {
       Socket(listener.family(), SOCK_STREAM, IPPROTO_TCP));
   sockaddr_storage listen_addr = listener.addr;
   FileDescriptor accepted;
+  absl::Notification accept_done;
 
   // Bind and listen on socket
   ASSERT_THAT(
@@ -606,8 +608,13 @@ TEST_P(SocketInetLoopbackTest, TCPUnblockWaitOnLocalRdHUp) {
 
   ScopedThread t1([&] {
     // Accept connections
-    accepted =
-        ASSERT_NO_ERRNO_AND_VALUE(Accept(listen_fd.get(), nullptr, nullptr));
+    PosixErrorOr<FileDescriptor> accept_result =
+        Accept(listen_fd.get(), nullptr, nullptr);
+    if (accept_result.ok()) {
+      accepted = std::move(accept_result).ValueOrDie();
+    }
+    accept_done.Notify();
+    ASSERT_NO_ERRNO(accept_result);
     int data = 1234;
     ASSERT_THAT(RetryEINTR(recv)(accepted.get(), &data, sizeof(data), 0),
                 SyscallSucceedsWithValue(0));
@@ -646,7 +653,8 @@ TEST_P(SocketInetLoopbackTest, TCPUnblockWaitOnLocalRdHUp) {
     }
 
     // Shutdown read
-    shutdown(accepted.get(), SHUT_RD);
+    accept_done.WaitForNotification();
+    EXPECT_THAT(shutdown(accepted.get(), SHUT_RD), SyscallSucceeds());
   });
   t1.Join();
   t2.Join();
