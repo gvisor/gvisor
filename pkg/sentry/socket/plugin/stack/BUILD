@@ -56,5 +56,8 @@ go_test(
         "socket_test.go",
     ],
     embed = [":stack"],
-    deps = ["//pkg/waiter"],
+    deps = [
+        "//pkg/errors/linuxerr",
+        "//pkg/waiter",
+    ],
 )

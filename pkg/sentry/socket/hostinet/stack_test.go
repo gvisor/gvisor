@@ -16,6 +16,7 @@ package hostinet
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -111,11 +112,12 @@ func TestRestoreListenersContinuesAfterFailure(t *testing.T) {
 func TestResetConfigTransfersHostState(t *testing.T) {
 	// Simulate a restored stack by populating some fields.
 	restored := &Stack{
-		supportsIPv6:    true,
-		tcpRecvBufSize:  inet.TCPBufferSize{Min: 1, Default: 2, Max: 3},
-		tcpSendBufSize:  inet.TCPBufferSize{Min: 4, Default: 5, Max: 6},
-		portRange:       [2]uint16{32768, 60999},
-		allowRawSockets: true,
+		supportsIPv6:          true,
+		tcpRecvBufSize:        inet.TCPBufferSize{Min: 1, Default: 2, Max: 3},
+		tcpSendBufSize:        inet.TCPBufferSize{Min: 4, Default: 5, Max: 6},
+		portRange:             [2]uint16{32768, 60999},
+		unprivilegedPortStart: 1024,
+		allowRawSockets:       true,
 	}
 	restored.ResetConfig()
 	t.Cleanup(restored.Destroy)
@@ -134,10 +136,14 @@ func TestResetConfigTransfersHostState(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	ports := [2]uint16{40000, 40050}
-	restored.SetHostConfig(devFile, snmpFile, ports)
+	const wantPortStart uint16 = 80
+	restored.SetHostConfig(devFile, snmpFile, ports, wantPortStart)
 	start, end := restored.PortRange()
 	if got, want := [2]uint16{start, end}, ports; got != want {
 		t.Errorf("PortRange: got %v, want %v", got, want)
+	}
+	if got := restored.UnprivilegedPortStart(); got != wantPortStart {
+		t.Errorf("UnprivilegedPortStart: got %d, want %d", got, wantPortStart)
 	}
 
 	if restored.netDevFile != devFile {
@@ -202,5 +208,37 @@ func TestConfigureIdempotent(t *testing.T) {
 	if len(s.allowedSocketTypes) != firstAllowedLen {
 		t.Errorf("second Configure mutated allowedSocketTypes: got %d want %d",
 			len(s.allowedSocketTypes), firstAllowedLen)
+	}
+}
+
+func TestReadPortRangeFile(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name    string
+		content string
+		want    [2]uint16
+		wantErr bool
+	}{
+		{name: "valid", content: "32768\t60999\n", want: [2]uint16{32768, 60999}},
+		{name: "equal", content: "1024 1024\n", want: [2]uint16{1024, 1024}},
+		{name: "reversed", content: "60999 32768\n", wantErr: true},
+		{name: "overflow", content: "1024 65536\n", wantErr: true},
+		{name: "one_field", content: "1024\n", wantErr: true},
+		{name: "three_fields", content: "1 2 3\n", wantErr: true},
+		{name: "non_numeric", content: "a b\n", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name)
+			if err := os.WriteFile(p, []byte(tc.content), 0644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			got, err := readPortRangeFile(p)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("readPortRangeFile(%q) err = %v, wantErr = %v", tc.content, err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Errorf("readPortRangeFile(%q) = %v, want %v", tc.content, got, tc.want)
+			}
+		})
 	}
 }

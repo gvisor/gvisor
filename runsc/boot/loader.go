@@ -55,6 +55,7 @@ import (
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/proc"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/user"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -409,6 +410,10 @@ type Loader struct {
 	// hostinetPortRange is read before restore installs seccomp filters. A nil
 	// value means no destination host configuration is awaiting transfer.
 	hostinetPortRange *[2]uint16
+
+	// hostinetUnprivilegedPortStart is read alongside hostinetPortRange before
+	// restore installs seccomp filters.
+	hostinetUnprivilegedPortStart uint16
 }
 
 // noRootContainer is the state of a sandbox with no root container.
@@ -907,6 +912,9 @@ func New(args Args) (*Loader, error) {
 	if err != nil {
 		return nil, fmt.Errorf("creating network: %w", err)
 	}
+	if err := applyNetSysctls(args.Spec, netns.Stack()); err != nil {
+		return nil, err
+	}
 	args.StartupTimer.Reached("network stack created")
 
 	cpufs := cpuid.HostFeatureSet()
@@ -1080,7 +1088,7 @@ func (l *Loader) StartControlServer() {
 func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 	if h, ok := s.(*hostinet.Stack); ok {
 		if l.hostinetPortRange != nil {
-			h.SetHostConfig(l.hostinetNetDevFile, l.hostinetNetSNMPFile, *l.hostinetPortRange)
+			h.SetHostConfig(l.hostinetNetDevFile, l.hostinetNetSNMPFile, *l.hostinetPortRange, l.hostinetUnprivilegedPortStart)
 			l.hostinetNetDevFile = nil
 			l.hostinetNetSNMPFile = nil
 			l.hostinetPortRange = nil
@@ -1823,6 +1831,10 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	if creds == nil {
 		return fmt.Errorf("getting root credentials")
 	}
+	// All containers share the root network namespace.
+	if err := applyNetSysctls(spec, l.k.RootNetworkNamespace().Stack()); err != nil {
+		return err
+	}
 	var pidns *kernel.PIDNamespace
 	if ns, ok := specutils.GetNS(specs.PIDNamespace, spec); ok {
 		if ns.Path != "" {
@@ -2526,6 +2538,34 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 		panic(fmt.Sprintf("invalid network configuration: %v", conf.Network))
 	}
 
+}
+
+// netSysctls are the OCI linux.sysctl keys that are applied to the sandbox's
+// netstack, in the order they are applied.
+var netSysctls = []string{"ip_unprivileged_port_start"}
+
+// applyNetSysctls applies the netSysctls present in spec to s. As when a
+// runtime writes them to /proc/sys, an invalid value is an error. Host network
+// stacks are left alone: the host's network namespace applies to host sockets.
+func applyNetSysctls(spec *specs.Spec, s inet.Stack) error {
+	if _, ok := s.(*netstack.Stack); !ok {
+		return nil
+	}
+	var sysctl map[string]string
+	if spec.Linux != nil {
+		sysctl = spec.Linux.Sysctl
+	}
+	for _, name := range netSysctls {
+		key := "net.ipv4." + name
+		val, ok := sysctl[key]
+		if !ok {
+			continue
+		}
+		if err := proc.SetNetIPv4Sysctl(context.Background(), s, name, val); err != nil {
+			return fmt.Errorf("setting %s=%s: %w", key, val, err)
+		}
+	}
+	return nil
 }
 
 func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack, error) {

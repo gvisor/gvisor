@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
@@ -944,5 +945,196 @@ func TestCPUInfo(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(out), "bogomips\t: 1234.50\n") {
 		t.Errorf("/proc/cpuinfo does not report the recorded frequency:\n%s", out)
+	}
+}
+
+type destroyTrackingStack struct {
+	*inet.TestStack
+	destroyed bool
+}
+
+func (s *destroyTrackingStack) Destroy() {
+	s.destroyed = true
+}
+
+type staticStackCreator struct {
+	stack inet.Stack
+}
+
+func (c *staticStackCreator) CreateStack() (inet.Stack, error) {
+	return c.stack, nil
+}
+
+// TestNetnsSysctlInodeOwnership checks that netns sysctl files are owned by
+// root (auth.RootKUID/RootKGID) even on a proc mount whose PID namespace belongs
+// to a child user namespace, so a task in that child user namespace cannot
+// write root network namespace sysctls.
+func TestNetnsSysctlInodeOwnership(t *testing.T) {
+	s := setupWithDataAndStack(t, &InternalData{}, inet.NewTestStack())
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	const mappedID = 1000
+	unprivCreds := auth.NewUserCredentials(mappedID, mappedID, nil, nil, k.RootUserNamespace())
+	childUserNS, err := unprivCreds.NewChildUserNamespace()
+	if err != nil {
+		t.Fatalf("NewChildUserNamespace: %v", err)
+	}
+	childUserNS.SetInode(k.GetNamespaceInode(s.Ctx, childUserNS))
+	defer childUserNS.DecRef(s.Ctx)
+	if err := childUserNS.SetUIDMap(s.Ctx, []auth.IDMapEntry{{FirstID: 0, FirstParentID: mappedID, Length: 1}}); err != nil {
+		t.Fatalf("SetUIDMap: %v", err)
+	}
+	if err := childUserNS.SetGIDMap(s.Ctx, []auth.IDMapEntry{{FirstID: 0, FirstParentID: mappedID, Length: 1}}); err != nil {
+		t.Fatalf("SetGIDMap: %v", err)
+	}
+
+	childPIDNS := k.RootPIDNamespace().NewChild(s.Ctx, k, childUserNS)
+	childTG := k.NewThreadGroup(childPIDNS, kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+	childTask, err := testutil.CreateTask(s.Ctx, "child", childTG, s.MntNs, s.Root, s.Root)
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	childCreds := auth.NewUserCredentials(mappedID, mappedID, nil, &auth.TaskCapabilities{
+		PermittedCaps: auth.AllCapabilities,
+		EffectiveCaps: auth.AllCapabilities,
+		BoundingCaps:  auth.AllCapabilities,
+	}, childUserNS)
+
+	// Init must always assign auth.RootKUID/RootKGID regardless of the
+	// credentials passed in, so non-root credentials cannot write root netns
+	// sysctls.
+	var directFile netnsSysctlFile
+	directFile.sysctl = unprivilegedPortStartSysctl
+	directFile.Init(s.Ctx, childCreds, 0, 0, 1, nil, 0644)
+	if err := directFile.CheckPermissions(childTask, childCreds, vfs.MayWrite); !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Errorf("directFile.CheckPermissions(childCreds, MayWrite) = %v, want EACCES", err)
+	}
+	if stat, err := directFile.Stat(s.Ctx, nil, vfs.StatOptions{Mask: linux.STATX_UID | linux.STATX_GID}); err != nil {
+		t.Fatalf("directFile.Stat: %v", err)
+	} else if stat.UID != uint32(auth.RootKUID) || stat.GID != uint32(auth.RootKGID) {
+		t.Errorf("directFile owner = (%d, %d), want (%d, %d)", stat.UID, stat.GID, auth.RootKUID, auth.RootKGID)
+	}
+
+	if err := s.VFS.MkdirAt(s.Ctx, s.Creds, s.PathOpAtRoot("/child_proc"), &vfs.MkdirOptions{Mode: 0777}); err != nil {
+		t.Fatalf("MkdirAt(/child_proc): %v", err)
+	}
+	if _, err := s.VFS.MountAt(childTask, s.Creds, "", s.PathOpAtRoot("/child_proc"), Name, &vfs.MountOptions{}); err != nil {
+		t.Fatalf("MountAt(/child_proc): %v", err)
+	}
+
+	const sysctlPath = "/child_proc/sys/net/ipv4/ip_unprivileged_port_start"
+	stat, err := s.VFS.StatAt(s.Ctx, s.Creds, s.PathOpAtRoot(sysctlPath), &vfs.StatOptions{Mask: linux.STATX_UID | linux.STATX_GID})
+	if err != nil {
+		t.Fatalf("StatAt(%q): %v", sysctlPath, err)
+	}
+	if stat.UID != uint32(auth.RootKUID) || stat.GID != uint32(auth.RootKGID) {
+		t.Errorf("%s owner = (%d, %d), want (%d, %d)", sysctlPath, stat.UID, stat.GID, auth.RootKUID, auth.RootKGID)
+	}
+
+	// childCreds is root in childUserNS (KUID 1000) and has no capabilities in
+	// the root network namespace's user namespace, so writing must fail.
+	fd, err := s.VFS.OpenAt(childTask, childCreds, s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err == nil {
+		fd.DecRef(s.Ctx)
+	}
+	if !linuxerr.Equals(linuxerr.EACCES, err) {
+		t.Errorf("OpenAt(%q, O_WRONLY) = %v, want EACCES", sysctlPath, err)
+	}
+
+	roFD, err := s.VFS.OpenAt(childTask, childCreds, s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+	if err != nil {
+		t.Fatalf("OpenAt(%q, O_RDONLY): %v", sysctlPath, err)
+	}
+	roFD.DecRef(s.Ctx)
+}
+
+// TestNetnsSysctlRefLifetime checks that opening a netns sysctl file holds a
+// reference on the opener's network namespace for the lifetime of the open FD,
+// both for a task's network namespace and for the root fallback.
+func TestNetnsSysctlRefLifetime(t *testing.T) {
+	rootStack := inet.NewTestStack()
+	s := setupWithDataAndStack(t, &InternalData{}, rootStack)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	const sysctlPath = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
+
+	// Root fallback (no task in ctx): open increments and release decrements.
+	rootInode := k.RootNetworkNamespace().GetInode()
+	refsBefore := rootInode.ReadRefs()
+	rootFD, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+	if err != nil {
+		t.Fatalf("OpenAt(%q) with supervisor ctx: %v", sysctlPath, err)
+	}
+	if got, want := rootInode.ReadRefs(), refsBefore+1; got != want {
+		t.Errorf("root netns refs while open = %d, want %d", got, want)
+	}
+	rootFD.DecRef(s.Ctx)
+	if got := rootInode.ReadRefs(); got != refsBefore {
+		t.Errorf("root netns refs after close = %d, want %d", got, refsBefore)
+	}
+
+	// Task in a child network namespace: switching namespaces while the FD is
+	// open must keep the child namespace alive until the FD is closed.
+	childStack := &destroyTrackingStack{TestStack: inet.NewTestStack()}
+	childStack.UnprivilegedPortStartValue = 2345
+	creatorRoot := inet.NewRootNamespace(nil, &staticStackCreator{stack: childStack}, k.RootUserNamespace())
+	childNetns := inet.NewNamespace(creatorRoot, k.RootUserNamespace())
+	childInode := k.GetNamespaceInode(s.Ctx, childNetns).(*nsfs.Inode)
+	childNetns.SetInode(childInode)
+
+	tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+	task, err := testutil.CreateTask(s.Ctx, "netns-ref", tg, s.MntNs, s.Root, s.Root)
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	vd := childInode.VirtualDentry()
+	nsFD, err := s.VFS.OpenAt(s.Ctx, s.Creds, &vfs.PathOperation{Root: vd, Start: vd}, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+	vd.DecRef(s.Ctx)
+	if err != nil {
+		t.Fatalf("OpenAt(child netns): %v", err)
+	}
+	if err := task.Setns(nsFD, linux.CLONE_NEWNET); err != nil {
+		nsFD.DecRef(s.Ctx)
+		t.Fatalf("Setns(CLONE_NEWNET): %v", err)
+	}
+	nsFD.DecRef(s.Ctx)
+	// Drop our creation ref so task holds the only reference to childNetns.
+	childNetns.DecRef(s.Ctx)
+
+	fd, err := s.VFS.OpenAt(task, task.Credentials(), s.PathOpAtRoot(sysctlPath), &vfs.OpenOptions{Flags: linux.O_RDONLY})
+	if err != nil {
+		t.Fatalf("OpenAt(%q) in child netns: %v", sysctlPath, err)
+	}
+
+	// Switch task away from childNetns so fd holds the sole remaining reference.
+	if err := task.Unshare(linux.CLONE_NEWNET); err != nil {
+		fd.DecRef(s.Ctx)
+		t.Fatalf("Unshare(CLONE_NEWNET): %v", err)
+	}
+	if childStack.destroyed {
+		t.Fatalf("child netns was destroyed while sysctl FD was still open")
+	}
+	if got := childInode.ReadRefs(); got != 1 {
+		t.Errorf("child netns refs while only FD open = %d, want 1", got)
+	}
+
+	buf := make([]byte, 32)
+	n, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+	if err != nil && err != io.EOF {
+		t.Fatalf("Read(%q): %v", sysctlPath, err)
+	}
+	if got, want := string(buf[:n]), "2345\n"; got != want {
+		t.Errorf("Read(%q) = %q, want %q", sysctlPath, got, want)
+	}
+
+	fd.DecRef(s.Ctx)
+	if !childStack.destroyed {
+		t.Errorf("child netns was not destroyed after closing the last sysctl FD")
+	}
+	if got := childInode.ReadRefs(); got != 0 {
+		t.Errorf("child netns refs after closing FD = %d, want 0", got)
 	}
 }
