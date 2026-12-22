@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
@@ -381,18 +382,36 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 	return child, topLookupLayer, nil
 }
 
+// needsWhiteoutLocked returns true if removing name from parent's upper layer
+// would expose a file on parent's lower layers, or if this can't be
+// determined.
+//
+// +checklocksread:fs.renameMu
+// +checklocks:parent.dirMu
+func (fs *filesystem) needsWhiteoutLocked(ctx context.Context, parent *dentry, name string) bool {
+	if len(parent.lowerVDs) == 0 {
+		return false
+	}
+	layer, err := fs.lookupLayerLocked(ctx, parent, name, true /* skipUpper */)
+	return err != nil || layer != lookupLayerNone
+}
+
 // lookupLayerLocked is similar to lookupLocked, but only returns information
-// about the file rather than a dentry.
+// about the file rather than a dentry. If skipUpper is true, it ignores
+// parent's upper layer.
 //
 // Preconditions:
 //   - fs.renameMu must be locked.
 //   - parent.dirMu must be locked.
-func (fs *filesystem) lookupLayerLocked(ctx context.Context, parent *dentry, name string) (lookupLayer, error) {
+func (fs *filesystem) lookupLayerLocked(ctx context.Context, parent *dentry, name string, skipUpper bool) (lookupLayer, error) {
 	childPath := fspath.Parse(name)
 	lookupLayer := lookupLayerNone
 	var lookupErr error
 
 	parent.iterLayers(func(parentVD vfs.VirtualDentry, isUpper bool) bool {
+		if isUpper && skipUpper {
+			return true
+		}
 		stat, err := fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
 			Root:  parentVD,
 			Start: parentVD,
@@ -567,7 +586,7 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, ct 
 	if _, ok := parent.children[name]; ok {
 		return linuxerr.EEXIST
 	}
-	childLayer, err := fs.lookupLayerLocked(ctx, parent, name)
+	childLayer, err := fs.lookupLayerLocked(ctx, parent, name, false /* skipUpper */)
 	if err != nil {
 		return err
 	}
@@ -648,6 +667,102 @@ func (fs *filesystem) checkBeginWrite(mnt *vfs.Mount) error {
 func (fs *filesystem) cleanupRecreateWhiteout(ctx context.Context, vfsObj *vfs.VirtualFilesystem, pop *vfs.PathOperation) {
 	if err := CreateWhiteout(ctx, vfsObj, fs.creds, pop); err != nil {
 		panic(fmt.Sprintf("unrecoverable overlayfs inconsistency: failed to recreate whiteout after failed file creation: %v", err))
+	}
+}
+
+// createTempWhiteout creates a whiteout with a random temporary name in dir's
+// upper layer directory, and returns this name. The name is different
+// from avoid. Use moveTempWhiteout to move the whiteout to its final name, or
+// removeTempWhiteout to remove it.
+//
+// Creating the whiteout first lets an operation fail before it changes the
+// upper layer if the upper layer can't create the whiteout (for example, if
+// it has no free inodes).
+//
+// Holding dir.dirMu hides the temporary name from overlay lookups and readdir.
+//
+// +checklocks:dir.dirMu
+func (fs *filesystem) createTempWhiteout(ctx context.Context, vfsObj *vfs.VirtualFilesystem, dir *dentry, avoid string) (string, error) {
+	upperDir := dir.upperVD
+	// The name is random in order to avoid predictable names: a user
+	// could create the next names in a shared directory in advance,
+	// and make operations of other users in that directory fail.
+	const maxAttempts = 16
+	for i := 0; i < maxAttempts; i++ {
+		var b [8]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return "", err
+		}
+		name := fmt.Sprintf(".gvisor.overlay.whiteout.%x", b)
+		if name == avoid {
+			continue
+		}
+		err := CreateWhiteout(ctx, vfsObj, fs.creds, &vfs.PathOperation{
+			Root:  upperDir,
+			Start: upperDir,
+			Path:  fspath.Parse(name),
+		})
+		if err == nil {
+			return name, nil
+		}
+		if !linuxerr.Equals(linuxerr.EEXIST, err) {
+			return "", err
+		}
+	}
+	return "", linuxerr.EEXIST
+}
+
+// moveTempWhiteout renames the temporary whiteout tmpName in dir's upper layer
+// directory to name. If a non-directory exists at name, the whiteout replaces
+// it atomically.
+//
+// +checklocks:dir.dirMu
+func (fs *filesystem) moveTempWhiteout(ctx context.Context, vfsObj *vfs.VirtualFilesystem, dir *dentry, tmpName, name string) error {
+	upperDir := dir.upperVD
+	return vfsObj.RenameAt(ctx, fs.creds, &vfs.PathOperation{
+		Root:  upperDir,
+		Start: upperDir,
+		Path:  fspath.Parse(tmpName),
+	}, &vfs.PathOperation{
+		Root:  upperDir,
+		Start: upperDir,
+		Path:  fspath.Parse(name),
+	}, &vfs.RenameOptions{})
+}
+
+// commitTempWhiteout moves the temporary whiteout tmpName in dir's upper layer
+// directory to name, which the caller has just removed. If the move fails (for
+// example, because another user of the upper layer removed tmpName), it
+// creates a new whiteout at name and removes tmpName.
+//
+// +checklocks:dir.dirMu
+func (fs *filesystem) commitTempWhiteout(ctx context.Context, vfsObj *vfs.VirtualFilesystem, dir *dentry, tmpName, name string) error {
+	if err := fs.moveTempWhiteout(ctx, vfsObj, dir, tmpName, name); err == nil {
+		return nil
+	}
+	if err := CreateWhiteout(ctx, vfsObj, fs.creds, &vfs.PathOperation{
+		Root:  dir.upperVD,
+		Start: dir.upperVD,
+		Path:  fspath.Parse(name),
+	}); err != nil {
+		return err
+	}
+	fs.removeTempWhiteout(ctx, vfsObj, dir, tmpName)
+	return nil
+}
+
+// removeTempWhiteout removes the temporary whiteout tmpName from dir's upper
+// layer directory.
+//
+// +checklocks:dir.dirMu
+func (fs *filesystem) removeTempWhiteout(ctx context.Context, vfsObj *vfs.VirtualFilesystem, dir *dentry, tmpName string) {
+	if err := vfsObj.UnlinkAt(ctx, fs.creds, &vfs.PathOperation{
+		Root:  dir.upperVD,
+		Start: dir.upperVD,
+		Path:  fspath.Parse(tmpName),
+	}); err != nil {
+		// A leftover whiteout only hides lower layer files with the same name.
+		log.Warningf("overlay: failed to remove temporary whiteout %q: %v", tmpName, err)
 	}
 }
 
@@ -1497,6 +1612,22 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		Start: oldParent.upperVD,
 		Path:  fspath.Parse(oldName),
 	}
+	// If a whiteout is needed at the origin, create it before anything is
+	// changed, so that RenameAt fails cleanly if this fails. It is removed
+	// again below unless it is moved into place.
+	var tmpWhiteout string
+	if !exchange && fs.needsWhiteoutLocked(ctx, oldParent, oldName) {
+		tmpWhiteout, err = fs.createTempWhiteout(ctx, vfsObj, oldParent, newName)
+		if err != nil {
+			vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
+			return err
+		}
+		defer func() {
+			if tmpWhiteout != "" {
+				fs.removeTempWhiteout(ctx, vfsObj, oldParent, tmpWhiteout)
+			}
+		}()
+	}
 	// Set the opaque xattr on a pure upper directory before the rename,
 	// as Linux does in fs/overlayfs/dir.c:ovl_rename_upper(). Merge
 	// directories are handled after the rename below, since setting this on
@@ -1549,11 +1680,11 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	// is nil if this flag is set. Other filesystem implementations are not aware
 	// of whiteouts and may fail with EEXIST if a whiteout exists at newName.
 	opts.Flags &^= linux.RENAME_NOREPLACE
-	// Essentially no gVisor filesystem supports RENAME_WHITEOUT, so just do a
-	// regular rename and create the whiteout at the origin manually. Unlike
-	// RENAME_WHITEOUT, this isn't atomic with respect to other users of the
-	// upper filesystem, but this is already the case for virtually all other
-	// overlay filesystem operations too.
+	// Essentially no gVisor filesystem supports RENAME_WHITEOUT, so do a
+	// regular rename and move the whiteout created above to the origin
+	// afterwards. Unlike RENAME_WHITEOUT, this isn't atomic with respect to
+	// other users of the upper filesystem, but this is already the case for
+	// virtually all other overlay filesystem operations too.
 	// Caller permissions were checked above. Like Linux's ovl_rename(), use
 	// fs.creds here so hidden upper objects (e.g. whiteouts) aren't checked.
 	if err := vfsObj.RenameAt(ctx, fs.creds, &oldpop, &newpop, &opts); err != nil {
@@ -1634,12 +1765,11 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	oldParent.dirents = nil
 	toDecRef = vfsObj.CommitRenameReplaceDentry(ctx, &handle, &renamed.vfsd, replacedVFSD)
 
-	// Determine if the renamed file exists on any lower layers of oldParent;
-	// if not, we can skip creating the whiteout.
-	if newChildLayer, err := fs.lookupLayerLocked(ctx, oldParent, oldName); err != nil || newChildLayer != lookupLayerNone {
-		if err := CreateWhiteout(ctx, vfsObj, fs.creds, &oldpop); err != nil {
+	if tmpWhiteout != "" {
+		if err := fs.commitTempWhiteout(ctx, vfsObj, oldParent, tmpWhiteout, oldName); err != nil {
 			panic(fmt.Sprintf("unrecoverable overlayfs inconsistency: failed to create whiteout at origin after RenameAt: %v", err))
 		}
+		tmpWhiteout = ""
 	}
 	// As with RENAME_EXCHANGE above, make a renamed merge directory opaque.
 	if renamed.isDir() && len(renamed.lowerVDs) > 0 && len(newParent.lowerVDs) > 0 {
@@ -1736,9 +1866,19 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	}
 	switch {
 	case child.upperVD.Ok():
+		// If a whiteout is needed, create it before anything is removed, so
+		// that the directory stays in place if this fails.
+		var tmpWhiteout string
+		if fs.needsWhiteoutLocked(ctx, parent, name) {
+			tmpWhiteout, err = fs.createTempWhiteout(ctx, vfsObj, parent, name)
+			if err != nil {
+				vfsObj.AbortDeleteDentry(&child.vfsd)
+				return err
+			}
+		}
 		cleanupRecreateWhiteouts := func() {
-			if !child.upperVD.Ok() {
-				return
+			if tmpWhiteout != "" {
+				fs.removeTempWhiteout(ctx, vfsObj, parent, tmpWhiteout)
 			}
 			for whiteoutName, whiteoutUpper := range whiteouts {
 				if !whiteoutUpper {
@@ -1774,23 +1914,17 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 			cleanupRecreateWhiteouts()
 			return err
 		}
-		// Determine if the directory exists on any lower layers; if not, we
-		// can skip creating the whiteout.
-		newChildLayer, err := fs.lookupLayerLocked(ctx, parent, name)
-		if err == nil && newChildLayer == lookupLayerNone {
-			break
-		}
-		fallthrough
-
-	default:
-		if err := CreateWhiteout(ctx, vfsObj, fs.creds, &pop); err != nil {
-			vfsObj.AbortDeleteDentry(&child.vfsd)
-			if child.upperVD.Ok() {
+		if tmpWhiteout != "" {
+			if err := fs.commitTempWhiteout(ctx, vfsObj, parent, tmpWhiteout, name); err != nil {
 				// Don't attempt to recover from this: the original directory is
 				// already gone, so any dentries representing it are invalid, and
 				// creating a new directory won't undo that.
 				panic(fmt.Sprintf("unrecoverable overlayfs inconsistency: failed to create whiteout after removing upper layer directory during RmdirAt: %v", err))
 			}
+		}
+	default:
+		if err := CreateWhiteout(ctx, vfsObj, fs.creds, &pop); err != nil {
+			vfsObj.AbortDeleteDentry(&child.vfsd)
 			return err
 		}
 	}
@@ -2095,24 +2229,26 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	}
 	switch childLayer {
 	case lookupLayerUpper:
-		// Remove the existing file on the upper layer.
-		if err := vfsObj.UnlinkAt(ctx, fs.creds, &pop); err != nil {
+		if fs.needsWhiteoutLocked(ctx, parent, name) {
+			// Replace the existing file on the upper layer with a whiteout in
+			// one step, so that the file stays in place if this fails.
+			var tmpWhiteout string
+			if tmpWhiteout, err = fs.createTempWhiteout(ctx, vfsObj, parent, name); err == nil {
+				if err = fs.moveTempWhiteout(ctx, vfsObj, parent, tmpWhiteout, name); err != nil {
+					fs.removeTempWhiteout(ctx, vfsObj, parent, tmpWhiteout)
+				}
+			}
+		} else {
+			// Remove the existing file on the upper layer.
+			err = vfsObj.UnlinkAt(ctx, fs.creds, &pop)
+		}
+		if err != nil {
 			vfsObj.AbortDeleteDentry(&child.vfsd)
 			return err
 		}
-		// Determine if the file exists on any lower layers; if not, we can
-		// skip creating the whiteout.
-		newChildLayer, err := fs.lookupLayerLocked(ctx, parent, name)
-		if err == nil && newChildLayer == lookupLayerNone {
-			break
-		}
-		fallthrough
 	default:
 		if err := CreateWhiteout(ctx, vfsObj, fs.creds, &pop); err != nil {
 			vfsObj.AbortDeleteDentry(&child.vfsd)
-			if childLayer == lookupLayerUpper {
-				panic(fmt.Sprintf("unrecoverable overlayfs inconsistency: failed to create whiteout after unlinking upper layer file during UnlinkAt: %v", err))
-			}
 			return err
 		}
 	}
