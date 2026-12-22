@@ -8,6 +8,7 @@ package(
 go_library(
     name = "ext4",
     srcs = [
+        "alloc.go",
         "bufcache.go",
         "checksum.go",
         "device.go",
