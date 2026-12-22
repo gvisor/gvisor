@@ -225,6 +225,9 @@ func (d inodeDestroyer) destroy() {
 	i.mu.Unlock()
 
 	frozen := i.fs.savedFrozen.Load()
+	if !unlinked && i.fs.image != nil && !frozen {
+		_ = i.syncDirtyPages(d.ctx)
+	}
 	i.dataMu.Lock()
 	freed := i.cache.DropAll(i.fs.mf)
 	if freed > 0 {
