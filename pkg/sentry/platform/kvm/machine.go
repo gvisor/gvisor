@@ -150,6 +150,22 @@ type machine struct {
 	tscOffsetGuestVA uintptr
 }
 
+// tidHasher is the hasher for vCPUsByTIDAtomicPtrMap.
+type tidHasher struct{}
+
+// Init initializes the tidHasher.
+func (*tidHasher) Init() {}
+
+// Hash returns the hash value for the given host TID.
+//
+// The host kernel assigns TIDs in order, so the TIDs of Sentry threads rarely
+// collide in their low bits. Unlike the default hasher, this does not use SIMD
+// instructions, which trap on arm64 when the Sentry runs in guest mode with
+// FP/SIMD access disabled.
+func (*tidHasher) Hash(tid uint64) uintptr {
+	return uintptr(tid)
+}
+
 // Bits in vCPU.state:
 const (
 	// vCPUReady indicates that all low 32 state bits below are clear.

@@ -27,6 +27,7 @@ go_template_instance(
     types = {
         "Key": "uint64",
         "Value": "vCPU",
+        "Hasher": "tidHasher",
     },
 )
 
