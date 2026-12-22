@@ -93,11 +93,6 @@ excluded_targets=(
 # https://app.buildbuddy.io/invocation/301abc77-6768-4241-9be3-68a2a568780f
 # https://app.buildbuddy.io/invocation/70b63763-ab4d-4d32-a3af-2663eb6009c2
 runtime_failures=(
-  # TODO(https://github.com/gvisor/gvisor/pull/18816): Re-enable this after
-  # the metric server tests unmount runsc's null network namespace. Their
-  # temporary directory cleanup fails with EBUSY.
-  -//shim/tests:shim_test
-
   # TODO(https://github.com/gvisor/gvisor/pull/18811): Re-enable this after
   # MmapCopy sets PACKET_COPY_THRESH. Without it, Linux does not queue the
   # oversized packet, and recvfrom blocks until the test times out.
