@@ -137,11 +137,21 @@ func (f *MemoryFile) importMetadataProto(pb *pgallocpb.MemoryFileMetadataProto) 
 
 	f.memAcct.RemoveAll()
 	for _, s := range pb.MemAcct {
-		f.memAcct.InsertRange(memmap.FileRange{Start: s.Start, End: s.End}, memAcctInfo{
+		fr := memmap.FileRange{Start: s.Start, End: s.End}
+		ma := memAcctInfo{
 			kind:           usage.MemoryKind(s.Kind),
 			memCgID:        s.MemCgId,
 			knownCommitted: s.KnownCommitted,
-		})
+		}
+		f.memAcct.InsertRange(fr, ma)
+		// Scans for committed pages skip pages that are known to be committed,
+		// so account them here. Destroy relies on this if loading fails later.
+		if ma.knownCommitted {
+			f.knownCommittedBytes += fr.Length()
+			if !f.opts.DisableMemoryAccounting {
+				usage.MemoryAccounting.Inc(fr.Length(), ma.kind, ma.memCgID)
+			}
+		}
 	}
 	f.unfreeSmall.RemoveAll()
 	for _, s := range pb.UnfreeSmall {
@@ -1269,7 +1279,7 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 		}()
 	}
 
-	// Load committed pages and reconstruct memory accounting state.
+	// Load committed pages.
 	wr := wire.Reader{Reader: r}
 	timePagesStart := gohacks.Nanotime()
 	minUnloadedInit := false
@@ -1322,14 +1332,6 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 				return fmt.Errorf("failed to read pages: %w", ioErr)
 			}
 		}
-
-		// Update accounting for restored pages. We need to do this here since
-		// these segments are marked as "known committed", and will be skipped
-		// over on accounting scans.
-		f.knownCommittedBytes += amount
-		if !f.opts.DisableMemoryAccounting {
-			usage.MemoryAccounting.Inc(amount, maseg.ValuePtr().kind, maseg.ValuePtr().memCgID)
-		}
 	}
 	durPages := time.Duration(gohacks.Nanotime() - timePagesStart)
 	if amfl != nil {
@@ -1358,6 +1360,9 @@ type AsyncPagesFileLoad struct {
 	// If throttled is true, a read of pages without waiters starts only when
 	// no other read is in flight.
 	throttled atomicbitops.Bool
+
+	// If canceled is true, the async page loader goroutine stops loading.
+	canceled atomicbitops.Bool
 
 	// lfStatus communicates MemoryFile.LoadFrom() state to the async page
 	// loader goroutine.
@@ -1590,6 +1595,15 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 // It is idempotent.
 func (apfl *AsyncPagesFileLoad) Unthrottle() {
 	if apfl.throttled.Swap(false) {
+		apfl.lfStatus.Notify(aplLFPending)
+	}
+}
+
+// Cancel makes page loading fail with ECANCELED, unless it is already done. It
+// does not wait for that: the doneCallback passed to StartAsyncPagesFileLoad
+// reports the end of page loading. Cancel is idempotent.
+func (apfl *AsyncPagesFileLoad) Cancel() {
+	if !apfl.canceled.Swap(true) {
 		apfl.lfStatus.Notify(aplLFPending)
 	}
 }
@@ -1954,6 +1968,12 @@ func (apfl *AsyncPagesFileLoad) main() {
 	}
 
 	for {
+		if apfl.canceled.Load() {
+			apfl.mu.Lock()
+			apfl.errVal.Store(linuxerr.ECANCELED)
+			apfl.mu.Unlock()
+			return
+		}
 		// Enqueue as many reads as possible.
 		if !apfl.canEnqueue() {
 			panic("main loop invariant failed")
