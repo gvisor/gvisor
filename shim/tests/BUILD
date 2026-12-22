@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_test")
+load("//tools:defs.bzl", "go_test", "go_test_run")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -12,8 +12,9 @@ go_test(
         "metric_server_test.go",
         "shim_test.go",
     ],
-    # runsc creates namespaces for its sandboxes.
-    privileged = True,
+    # As an unprivileged user, the tests give their sandboxes a user
+    # namespace, and runsc creates namespaces in it.
+    namespaces = True,
     deps = [
         "//pkg/shim/v1/taskserver:task_server_go_proto",
         "//shim/shimutils",
@@ -23,9 +24,24 @@ go_test(
         "@com_github_containerd_ttrpc//:go_default_library",
         "@com_github_containerd_typeurl_v2//:go_default_library",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_google_grpc//codes:go_default_library",
+        "@org_golang_google_grpc//status:go_default_library",
         "@org_golang_google_protobuf//types/known/anypb:go_default_library",
         "@org_golang_x_sync//errgroup:go_default_library",
     ],
+)
+
+go_test_run(
+    name = "shim_root_test",
+    # TODO(https://github.com/gvisor/gvisor/pull/18816): Run the metric server
+    # tests after they unmount runsc's null network namespace. As root, their
+    # temporary directory cleanup fails with EBUSY.
+    args = ["-test.skip=^TestMetricServer(MultipleSandboxes|Lifecycle)$$"],
+    # As root, shimutils gives the sandboxes no user namespace, as containerd
+    # does, and TestDeleteContainer checks the deleted task, which the shim
+    # cannot delete rootless.
+    privileged = True,
+    test = ":shim_test",
 )
 
 go_test(
