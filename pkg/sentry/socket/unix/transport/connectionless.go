@@ -264,7 +264,7 @@ func (e *connectionlessEndpoint) Readiness(mask waiter.EventMask) waiter.EventMa
 // +checklocks:e.endpointMutex
 func (e *connectionlessEndpoint) writable() bool {
 	// A later connect does not drain datagrams already sent with sendto.
-	if !e.sendShutdown && !bufferWritable(e.sendBuffer.used.Load(), e.sendBuffer.limit.Load()) {
+	if !bufferWritable(e.sendBuffer.used.Load(), e.sendBuffer.limit.Load()) {
 		return false
 	}
 	return e.peer == nil || e.peer.Writable()
