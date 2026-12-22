@@ -450,7 +450,7 @@ func TestDeleteContainer(t *testing.T) {
 			}
 			deleteResp, err := client.Delete(t.Context(), deleteReq)
 			if err != nil {
-				if !strings.Contains(err.Error(), "operation not permitted") {
+				if os.Getuid() == 0 || os.Getenv("GVISOR_TEST_REQUIRE_ROOT") == "1" || !strings.Contains(err.Error(), "operation not permitted") {
 					t.Fatalf("failed to delete task: %v", err)
 				}
 				t.Logf("Ignoring expected delete error in rootless environment: %v", err)
