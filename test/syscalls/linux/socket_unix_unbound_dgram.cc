@@ -99,6 +99,11 @@ TEST_P(UnboundDgramUnixSocketPairTest, Sendto) {
   char sent_data[20];
   RandomizeBuffer(sent_data, sizeof(sent_data));
 
+  struct pollfd pfd = {sockets->second_fd(), POLLOUT, 0};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, /*timeout=*/0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLOUT);
+
   ASSERT_THAT(sendto(sockets->second_fd(), sent_data, sizeof(sent_data), 0,
                      sockets->first_addr(), sockets->first_addr_size()),
               SyscallSucceedsWithValue(sizeof(sent_data)));

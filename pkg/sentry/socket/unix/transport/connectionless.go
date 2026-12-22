@@ -216,10 +216,9 @@ func (e *connectionlessEndpoint) Readiness(mask waiter.EventMask) waiter.EventMa
 		ready |= waiter.ReadableEvents
 	}
 
-	if e.Connected() {
-		if mask&waiter.WritableEvents != 0 && e.peer.Writable() {
-			ready |= waiter.WritableEvents
-		}
+	// An unconnected socket can send to a destination supplied by sendto.
+	if mask&waiter.WritableEvents != 0 && (e.peer == nil || e.peer.Writable()) {
+		ready |= waiter.WritableEvents
 	}
 
 	// Linux reports EPOLLRDHUP if the read side is shut down, and
