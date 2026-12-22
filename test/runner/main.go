@@ -51,6 +51,8 @@ import (
 
 var (
 	debug              = flag.Bool("debug", false, "enable debug logs")
+	logPackets         = flag.Bool("log-packets", false, "enable network packet logs")
+	keepLogs           = flag.Bool("keep-logs", false, "keep the logs of passing tests")
 	hostNofile         = flag.Uint64("host-nofile", 0, "minimum host descriptor limit required by the test (zero preserves the inherited limit)")
 	oneSandbox         = flag.Bool("one-sandbox", false, "run all test cases in one sandbox")
 	strace             = flag.Bool("strace", false, "enable strace logs")
@@ -471,7 +473,10 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		args = append(args, "-overlay2=none")
 	}
 	if *debug {
-		args = append(args, "-debug", "-log-packets=true")
+		args = append(args, "-debug")
+	}
+	if *logPackets {
+		args = append(args, "-log-packets")
 	}
 	if *strace {
 		args = append(args, "-strace")
@@ -807,7 +812,9 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		}
 		// If the test passed, then we erase the log directory. This speeds up
 		// uploading logs in continuous integration & saves on disk space.
-		os.RemoveAll(testLogDir)
+		if !*keepLogs {
+			os.RemoveAll(testLogDir)
+		}
 	}
 
 	return err
