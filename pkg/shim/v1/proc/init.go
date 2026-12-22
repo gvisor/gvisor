@@ -69,6 +69,9 @@ type Init struct {
 
 	waitBlock chan struct{}
 
+	// monitorOnce ensures that the container exit is reported only once.
+	monitorOnce sync.Once
+
 	WorkDir string
 
 	id        string
@@ -440,23 +443,31 @@ func (p *Init) start(ctx context.Context, restoreConf *extension.RestoreConfig) 
 			return p.runtimeError(err, "OCI runtime restore failed")
 		}
 	}
-	go func() {
-		status, err := p.runtime.Wait(context.Background(), p.id)
-		if err != nil {
-			log.G(ctx).WithError(err).Errorf("Failed to wait for container %q", p.id)
-			p.KillAll(context.Background())
-			status = InternalErrorCode
-		}
-		ExitCh <- Exit{
-			Timestamp: time.Now(),
-			ID:        p.id,
-			Status:    status,
-		}
-	}()
+	p.monitorExit(ctx)
 	if p.FuseAbort {
 		go p.monitorGofer(ctx)
 	}
 	return nil
+}
+
+// monitorExit waits for the container in the background and reports its exit
+// to ExitCh, which releases callers of Wait. Only the first call has an effect.
+func (p *Init) monitorExit(ctx context.Context) {
+	p.monitorOnce.Do(func() {
+		go func() {
+			status, err := p.runtime.Wait(context.Background(), p.id)
+			if err != nil {
+				log.G(ctx).WithError(err).Errorf("Failed to wait for container %q", p.id)
+				p.KillAll(context.Background())
+				status = InternalErrorCode
+			}
+			ExitCh <- Exit{
+				Timestamp: time.Now(),
+				ID:        p.id,
+				Status:    status,
+			}
+		}()
+	})
 }
 
 // Restore restores the container from a snapshot.

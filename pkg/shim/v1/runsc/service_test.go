@@ -596,6 +596,97 @@ func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
 	waitExit("slow", "slow")
 }
 
+// TestKillAfterCanceledStart verifies that Wait returns and that the exit is
+// published when a sandbox is killed after its start was canceled. containerd
+// does this when a client gives up on RunPodSandbox, and waits for the exit
+// before it deletes the task.
+func TestKillAfterCanceledStart(t *testing.T) {
+	dir := t.TempDir()
+	started := filepath.Join(dir, "started")
+	command := filepath.Join(dir, "runsc")
+	// `runsc wait` cannot get the exit status of a killed sandbox.
+	script := fmt.Sprintf(`#!/bin/sh
+for arg do
+case "$arg" in
+start) : >%q; exec sleep 60 ;;
+state) echo '{"id":"sandbox","status":"created"}'; exit 0 ;;
+kill) exit 0 ;;
+wait) exit 1 ;;
+esac
+done
+`, started)
+	if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
+		t.Fatalf("WriteFile(runsc): %v", err)
+	}
+	init := proc.New("sandbox", &runsccmd.Runsc{Command: command, Root: dir}, stdio.Stdio{})
+	init.Platform = nopPlatform{}
+	init.Sandbox = true
+	s := &runscService{
+		events: make(chan any, 8),
+		containers: map[string]*Container{
+			"sandbox": {ID: "sandbox", Bundle: dir, task: init, processes: make(map[string]extension.Process)},
+		},
+		oomPoller: &fakeOOMPoller{},
+	}
+
+	type waitResult struct {
+		resp *task.WaitResponse
+		err  error
+	}
+	waited := make(chan waitResult, 1)
+	go func() {
+		resp, err := s.Wait(context.Background(), &task.WaitRequest{ID: "sandbox"})
+		waited <- waitResult{resp, err}
+	}()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	startErr := make(chan error, 1)
+	go func() {
+		_, err := s.Start(ctx, &task.StartRequest{ID: "sandbox"})
+		startErr <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("runsc start was not called")
+		}
+	}
+	cancel()
+	if err := <-startErr; err == nil {
+		t.Fatal("Start succeeded, want error")
+	}
+
+	if _, err := s.Kill(t.Context(), &task.KillRequest{ID: "sandbox", Signal: uint32(unix.SIGKILL), All: true}); err != nil {
+		t.Fatalf("Kill: %v", err)
+	}
+	select {
+	case e := <-proc.ExitCh:
+		s.handleExit(t.Context(), e, e.ID, init)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the exit of the killed sandbox was not reported")
+	}
+	select {
+	case w := <-waited:
+		if w.err != nil {
+			t.Fatalf("Wait: %v", w.err)
+		}
+		if w.resp.ExitStatus != proc.InternalErrorCode {
+			t.Errorf("Wait: got exit status %d, want %d", w.resp.ExitStatus, proc.InternalErrorCode)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return after the sandbox was killed")
+	}
+	if exit, ok := (<-s.events).(*apievents.TaskExit); !ok || exit.ContainerID != "sandbox" {
+		t.Errorf("got event %v, want TaskExit of the sandbox", exit)
+	}
+	if _, err := s.Delete(t.Context(), &task.DeleteRequest{ID: "sandbox"}); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+}
+
 // TestDeleteRemovesOOMMonitoring verifies that deleting a container stops OOM
 // monitoring for it. With shim grouping the sandbox cgroup, and so the OOM
 // watch on it, outlives the containers of the pod that are deleted before it.
