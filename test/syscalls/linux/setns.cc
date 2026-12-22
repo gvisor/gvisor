@@ -39,6 +39,7 @@
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/test_util.h"
@@ -193,15 +194,10 @@ TEST(SetnsTest, ChangePIDNamespace) {
 
   // Fork a test process in a new PID namespace, because it needs to manipulate
   // with reparented processes.
-  struct clone_arg {
-    // Reserve some space for clone() to locate arguments and retcode in this
-    // place.
-    char stack[128] __attribute__((aligned(16)));
-    char stack_ptr[0];
-  } ca;
+  Mapping stack = MmapCloneStack();
   pid_t pid;
-  ASSERT_THAT(pid = clone(child_init_in_pidns, ca.stack_ptr,
-                          CLONE_NEWPID | SIGCHLD, &ca),
+  ASSERT_THAT(pid = clone(child_init_in_pidns, stack.endptr(),
+                          CLONE_NEWPID | SIGCHLD, nullptr),
               SyscallSucceeds());
   pid_t setns_pid = fork();
   EXPECT_THAT(pid, SyscallSucceeds());
@@ -285,10 +281,7 @@ TEST(SetnsTest, ChangeUserNamespaceRejectsMultithreadedCaller) {
   EXPECT_THAT(InForkedProcess([nsfd] {
                 sigset_t mask;
                 TEST_PCHECK(sigfillset(&mask) == 0);
-                struct clone_arg {
-                  char stack[16384] __attribute__((aligned(16)));
-                  char stack_ptr[0];
-                } ca;
+                Mapping stack = MmapCloneStack();
                 pid_t tid = clone(
                     +[](void* arg) {
                       const sigset_t* mask = static_cast<const sigset_t*>(arg);
@@ -297,7 +290,7 @@ TEST(SetnsTest, ChangeUserNamespaceRejectsMultithreadedCaller) {
                       }
                       return 0;
                     },
-                    ca.stack_ptr, CLONE_SIGHAND | CLONE_THREAD | CLONE_VM,
+                    stack.endptr(), CLONE_SIGHAND | CLONE_THREAD | CLONE_VM,
                     &mask);
                 TEST_PCHECK(tid >= 0);
                 TEST_CHECK_ERRNO(setns(nsfd, CLONE_NEWUSER), EINVAL);
@@ -321,10 +314,7 @@ TEST(SetnsTest, ChangeUserNamespaceRejectsSharedFS) {
           int read_fd;
           int write_fd;
         } args = {pfd[0], pfd[1]};
-        struct clone_arg {
-          char stack[128] __attribute__((aligned(16)));
-          char stack_ptr[0];
-        } ca;
+        Mapping stack = MmapCloneStack();
         pid_t fs_child = clone(
             +[](void* arg) {
               CloneFSArgs* args = static_cast<CloneFSArgs*>(arg);
@@ -335,7 +325,7 @@ TEST(SetnsTest, ChangeUserNamespaceRejectsSharedFS) {
               _exit(0);
               return 0;
             },
-            ca.stack_ptr, CLONE_FS | SIGCHLD, &args);
+            stack.endptr(), CLONE_FS | SIGCHLD, &args);
         TEST_PCHECK(fs_child >= 0);
         TEST_PCHECK(close(pfd[0]) == 0);
 

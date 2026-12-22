@@ -7,10 +7,12 @@ Execution property reference:
 https://www.buildbuddy.io/docs/rbe-platforms/#execution-properties
 """
 
-# A multi-architecture Ubuntu image, so that executors of all architectures
-# have the same userspace.
+# A multi-architecture image that has only the files that actions use, so
+# that executors of all architectures have the same userspace and actions
+# cannot depend on other host files.
+# https://github.com/tamird/rbe-image/blob/9f36dc0f6/image/BUILD.bazel
 # https://www.buildbuddy.io/docs/rbe-platforms/#runner-container-support
-_CONTAINER_IMAGE = "docker://docker.io/library/ubuntu@sha256:b8b6ee6aa931ecd9d0d952abc34dc0e5f7c6a30c6bb71b079fe399fde0329c02"
+_CONTAINER_IMAGE = "docker://ghcr.io/tamird/rbe-image@sha256:5435838b964e791134c0dceb7108424f99ac631abdaffdf1b646ac82e387c643"
 
 def remote_linux_platform(name, arch, parent, **kwargs):
     """Defines a Linux remote execution platform.
