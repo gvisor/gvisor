@@ -164,10 +164,15 @@ def _syscall_test(
         )
     kcfi_test = ":" + kcfi_name
 
-    # Native, ptrace and systrap tests create namespaces.
     kwargs = with_test_requirements(
         kwargs,
         requirements = requirements,
+        # Native, ptrace and systrap tests create namespaces. As UID 1000 they
+        # fail: setup_container cannot chmod TEST_UNDECLARED_OUTPUTS_DIR, which
+        # belongs to root, so they run as root.
+        # TODO: The chmod is the first failure, not proof that the tests need
+        # root. Make the outputs directory writable without root, so that
+        # these tests can use namespaces.
         privileged = platform in ("native", "ptrace", "systrap"),
     )
 
