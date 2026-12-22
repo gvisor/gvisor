@@ -756,12 +756,20 @@ func (s *BuildkiteStack) jobTimeout(ctx context.Context, jobID JobUUID) (*time.D
 	if !ok {
 		return nil, nil
 	}
-	minutes, err := strconv.Atoi(timeoutRaw)
-	if err != nil {
-		return nil, nil
+	return parseBuildkiteTimeout(timeoutRaw), nil
+}
+
+// parseBuildkiteTimeout returns the timeout given by BUILDKITE_TIMEOUT, in
+// minutes, or nil if it is not a positive number. It returns at most
+// maxJobTimeoutLimit, the longest that a job can run, so that the conversion
+// to time.Duration cannot overflow.
+func parseBuildkiteTimeout(raw string) *time.Duration {
+	minutes, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || minutes <= 0 {
+		return nil
 	}
-	timeout := time.Duration(minutes) * time.Minute
-	return &timeout, nil
+	timeout := time.Duration(min(minutes, int64(maxJobTimeoutLimit/time.Minute))) * time.Minute
+	return &timeout
 }
 
 // reserveJobs reserves the given jobs for reservationExpiry, and returns the

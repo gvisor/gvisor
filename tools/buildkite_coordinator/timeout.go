@@ -38,12 +38,10 @@ const (
 	// before it is deleted.
 	untimedInstanceMaxAge = 10 * time.Minute
 
-	// jobTimeout is the maximum time an instance is allowed to spend per job.
-	// An instance will be killed if it exceeds the timeout.
-	//
-	// jobTimeout should be kept <= BucketTokenLifetime otherwise bucket tokens
-	// may expire before the job is complete.
-	jobTimeout = time.Hour
+	// defaultJobTimeout is the maximum time an instance is allowed to spend on
+	// a job that does not specify a Buildkite timeout. An instance will be
+	// killed if it exceeds the timeout.
+	defaultJobTimeout = time.Hour
 
 	// setupGracePeriod is the grace period added to a timeout specified by a
 	// Buildkite job to account for agent setup, etc.
@@ -55,7 +53,74 @@ const (
 	// deleteRetryInterval is how long to wait before retrying a failed
 	// deletion.
 	deleteRetryInterval = 5 * time.Minute
+
+	// jobTimeoutFetchAttempts, jobTimeoutFetchTimeout and
+	// jobTimeoutFetchRetryInterval control fetching a job's Buildkite timeout.
+	jobTimeoutFetchAttempts      = 3
+	jobTimeoutFetchTimeout       = 5 * time.Second
+	jobTimeoutFetchRetryInterval = time.Second
 )
+
+// fetchJobTimeout returns the Buildkite timeout that fetch gets, or 0 if fetch
+// returns nil because the job does not specify one. It tries
+// jobTimeoutFetchAttempts times, each bounded by jobTimeoutFetchTimeout.
+func fetchJobTimeout(
+	ctx context.Context,
+	fetch func(context.Context) (*time.Duration, error),
+) (time.Duration, error) {
+	var err error
+	for attempt := 0; attempt < jobTimeoutFetchAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return 0, errors.Join(err, ctx.Err())
+			case <-time.After(jobTimeoutFetchRetryInterval):
+			}
+		}
+		fetchCtx, cancel := context.WithTimeout(ctx, jobTimeoutFetchTimeout)
+		var t *time.Duration
+		t, err = fetch(fetchCtx)
+		cancel()
+		if err == nil {
+			if t == nil {
+				return 0, nil
+			}
+			return *t, nil
+		}
+	}
+	return 0, err
+}
+
+// maxJobTimeout returns the maximum job timeout of a trusted or untrusted job,
+// given the configured maximum. Untrusted jobs get at most defaultJobTimeout so
+// that PR authors cannot hold scarce VMs, such as GPU VMs, for longer.
+func maxJobTimeout(trusted bool, configured time.Duration) time.Duration {
+	if trusted {
+		return configured
+	}
+	return min(configured, defaultJobTimeout)
+}
+
+// jobTimeout returns the maximum time an instance is allowed to spend on a
+// job whose Buildkite timeout is bkTimeout. bkTimeout is 0 if the job does not
+// specify one. The result is at most maxTimeout, which must be at least
+// setupGracePeriod.
+func jobTimeout(bkTimeout, maxTimeout time.Duration) time.Duration {
+	if bkTimeout <= 0 {
+		return min(defaultJobTimeout, maxTimeout)
+	}
+	// Clamp before adding the grace period so that the sum cannot overflow.
+	return min(bkTimeout, maxTimeout-setupGracePeriod) + setupGracePeriod
+}
+
+// jobExpiry returns when to delete the instance of a job that starts at now:
+// after timeout, but not after its artifact token expires at tokenExpiry.
+func jobExpiry(now time.Time, timeout time.Duration, tokenExpiry time.Time) time.Time {
+	if expiry := now.Add(timeout); expiry.Before(tokenExpiry) {
+		return expiry
+	}
+	return tokenExpiry
+}
 
 // pendingTimer is a slot that represents a single instance's pending
 // timer info.
@@ -153,16 +218,22 @@ type timeoutUpdateError struct{ error }
 
 func (e *timeoutUpdateError) Unwrap() error { return e.error }
 
-// RegisterTimeout schedules the instance to be deleted after the specified
-// job timeout. If the instance already has a timeout, policy determines whether
-// RegisterTimeout replaces it. RegisterTimeout returns whether it applied the
-// new timeout. onEnd is called at most once when ReplaceTimeout replaces this
-// timeout or when instance deletion is confirmed. ShortenTimeout retains the
-// existing callback until deletion is confirmed.
+// RegisterTimeout schedules the instance to be deleted at expiry. If the
+// instance already has a timeout, policy determines whether RegisterTimeout
+// replaces it. RegisterTimeout returns whether it applied the new timeout.
+// onEnd is called at most once when ReplaceTimeout replaces this timeout or
+// when instance deletion is confirmed. ShortenTimeout retains the existing
+// callback until deletion is confirmed.
 //
 // If RegisterTimeout returns an error, the previous local timeout is not cleared.
 // A timeoutUpdateError means the expiry metadata may nevertheless have changed.
-func (tc *TimeoutController) RegisterTimeout(ctx context.Context, id instanceIdentity, timeout time.Duration, policy TimeoutPolicy, onEnd func(context.Context)) (bool, error) {
+func (tc *TimeoutController) RegisterTimeout(
+	ctx context.Context,
+	id instanceIdentity,
+	expiry time.Time,
+	policy TimeoutPolicy,
+	onEnd func(context.Context),
+) (bool, error) {
 	tc.mu.Lock()
 	pt := tc.pendingTimers[id]
 	if pt == nil {
@@ -195,9 +266,6 @@ func (tc *TimeoutController) RegisterTimeout(ctx context.Context, id instanceIde
 	if currTC != pt {
 		return false, fmt.Errorf("%v was deleted by timeout expiry", id)
 	}
-
-	now := time.Now()
-	expiry := now.Add(timeout)
 
 	if pt.timer != nil {
 		switch policy {
@@ -256,7 +324,7 @@ func (tc *TimeoutController) DeleteUntimedInstances(ctx context.Context, project
 			continue
 		}
 		// Delete the instance right away (unless it got a timeout since we last looked).
-		scheduled, err := tc.RegisterTimeout(ctx, id, 0, IfNoTimeout, nil)
+		scheduled, err := tc.RegisterTimeout(ctx, id, now, IfNoTimeout, nil)
 		if err != nil {
 			errs = append(errs, err)
 			continue

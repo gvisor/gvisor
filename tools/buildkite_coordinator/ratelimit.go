@@ -109,7 +109,11 @@ func NewRateLimitController(ctx context.Context, project, collection string, lim
 //     limit that would be exceeded. If several limits would be exceeded, the
 //     one with the longest interval is returned.
 //   - If an error occurs while communicating with Firestore, the error is returned.
+//   - If duration is not positive, an error is returned.
 func (r *RateLimitController) AccountForTime(ctx context.Context, author authorID, now time.Time, duration time.Duration) (bool, uint, uint, error) {
+	if duration <= 0 {
+		return false, 0, 0, fmt.Errorf("cannot account for non-positive duration %v", duration)
+	}
 	ctx, cancel := context.WithTimeout(ctx, firestoreTimeout)
 	defer cancel()
 
@@ -175,8 +179,11 @@ func (r *RateLimitController) AccountForTime(ctx context.Context, author authorI
 // must not exceed the rounded duration originally accounted for.
 //
 // An error may follow a committed update. Callers must not retry an ambiguous
-// result.
+// result. duration must be positive.
 func (r *RateLimitController) UnaccountForTime(ctx context.Context, author authorID, now time.Time, duration time.Duration) error {
+	if duration <= 0 {
+		return fmt.Errorf("cannot unaccount for non-positive duration %v", duration)
+	}
 	ctx, cancel := context.WithTimeout(ctx, firestoreTimeout)
 	defer cancel()
 
@@ -192,6 +199,12 @@ func (r *RateLimitController) UnaccountForTime(ctx context.Context, author autho
 		return fmt.Errorf("failed to unaccount for %d minutes for author %d: %w", minutes, author, err)
 	}
 	return nil
+}
+
+// unusedMinutes returns the whole minutes of timeout that remain after elapsed,
+// or 0 if none remain. It is at most toMinutes(timeout).
+func unusedMinutes(timeout, elapsed time.Duration) int64 {
+	return max(toMinutes(timeout)-toMinutes(max(elapsed, 0)), 0)
 }
 
 // toMinutes returns the duration in minutes, rounded up.
