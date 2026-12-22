@@ -1491,3 +1491,32 @@ func TestIsFlagExplicitlySet(t *testing.T) {
 		})
 	}
 }
+
+func TestClockSourceResolve(t *testing.T) {
+	type host struct{ reads, known bool }
+	for _, tc := range []struct {
+		source   ClockSource
+		platform string
+		host     host
+		want     ClockSource
+	}{
+		{ClockSourceAuto, "systrap", host{reads: true, known: true}, ClockSourceCounter},
+		{ClockSourceAuto, "systrap", host{reads: false, known: true}, ClockSourceHost},
+		{ClockSourceAuto, "systrap", host{reads: false, known: false}, ClockSourceCounter},
+		{ClockSourceAuto, "kvm", host{reads: false, known: true}, ClockSourceCounter},
+		{ClockSourceCounter, "systrap", host{reads: false, known: true}, ClockSourceCounter},
+		{ClockSourceHost, "kvm", host{reads: true, known: true}, ClockSourceHost},
+	} {
+		probed := false
+		got := tc.source.Resolve(tc.platform, func() (bool, bool) {
+			probed = true
+			return tc.host.reads, tc.host.known
+		})
+		if got != tc.want {
+			t.Errorf("%v.Resolve(%q) with host %+v = %v, want %v", tc.source, tc.platform, tc.host, got, tc.want)
+		}
+		if wantProbed := tc.source == ClockSourceAuto && tc.platform != "kvm"; probed != wantProbed {
+			t.Errorf("%v.Resolve(%q) probed the host: %t, want %t", tc.source, tc.platform, probed, wantProbed)
+		}
+	}
+}
