@@ -240,6 +240,15 @@ type passtVersionResult struct {
 	runErr error
 }
 
+// SetPasstVersionTimeoutForTesting sets how long CheckPasstVersion waits for
+// "passt --version". It returns a function that restores the previous
+// timeout.
+func SetPasstVersionTimeoutForTesting(timeout time.Duration) (restore func()) {
+	old := passtVersionTimeout
+	passtVersionTimeout = timeout
+	return func() { passtVersionTimeout = old }
+}
+
 // CheckPasstVersion verifies that passtBinary reports at least
 // config.MinPasstRelease.
 func CheckPasstVersion(passtBinary string) (CheckedPasstBinary, error) {
