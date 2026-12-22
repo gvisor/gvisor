@@ -660,6 +660,27 @@ func (m *machine) Get() *vCPU {
 	return m.get(false /* reserved */)
 }
 
+// getLast is equivalent to Get, but avoids the m.vCPUsByTID lookup if the
+// current thread still owns last. last may be nil, and must not be a reserved
+// vCPU.
+//
+// The TID in vCPU.state and m.vCPUsByTID change together under m.acquireMu, and
+// only a thread itself assigns its TID to a user vCPU. Thus, if last.state
+// contains the current TID, m.vCPUsByTID maps the current TID to last.
+func (m *machine) getLast(last *vCPU) *vCPU {
+	if last != nil {
+		runtime.LockOSThread()
+		// As in get, leave vCPUReady vCPUs to queued callers.
+		allowReadyReuse := m.availableWaiters.Load() == 0 && m.reservedWaiters.Load() == 0
+		if tryReuseExactTID(last, hosttid.Current(), allowReadyReuse) {
+			getVCPUCounter.Increment(&getVCPUAcquisitionFastReused)
+			return last
+		}
+		runtime.UnlockOSThread()
+	}
+	return m.Get()
+}
+
 // tryReuseExactTID attempts to mark c as owned in user mode by tid. It retries
 // while c is still assigned to tid so concurrent low-bit transitions (such as
 // bounce setting vCPUWaiter or bluepillGuestExit clearing vCPUGuest) do not

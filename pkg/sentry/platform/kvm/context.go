@@ -67,8 +67,9 @@ func (c *platformContext) Switch(ctx pkgcontext.Context, mm platform.MemoryManag
 
 restart:
 	// Grab a vCPU.
-	cpu := c.machine.Get()
-	if c.cpu.Load() != cpu {
+	lastCPU := c.cpu.Load()
+	cpu := c.machine.getLast(lastCPU)
+	if cpu != lastCPU {
 		c.cpu.Store(cpu)
 	}
 

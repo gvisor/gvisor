@@ -1040,6 +1040,152 @@ func TestQueuedGetNotStarvedByGuestModeReuse(t *testing.T) {
 	}
 }
 
+// TestGetLast verifies when getLast reuses the given vCPU, and when it falls
+// back to Get.
+func TestGetLast(t *testing.T) {
+	// setup creates a machine, and locks the subtest to one thread. It returns
+	// the TID of that thread.
+	setup := func(t *testing.T, userVCPUs int) (*machine, uint64) {
+		t.Helper()
+		desc, err := platformdesc.Lookup("kvm")
+		if err != nil {
+			t.Fatalf("error looking up platform: %v", err)
+		}
+		deviceFile, err := desc.OpenDevice("")
+		if err != nil {
+			t.Fatalf("opening KVM device: %v", err)
+		}
+		k, err := New(deviceFile, Config{MaxVCPUs: userVCPUs + 1})
+		if err != nil {
+			t.Fatalf("creating KVM instance: %v", err)
+		}
+		t.Cleanup(k.machine.Destroy)
+		if k.machine.userVCPUs != userVCPUs {
+			t.Skipf("got %d user vCPUs, need %d", k.machine.userVCPUs, userVCPUs)
+		}
+		runtime.LockOSThread()
+		t.Cleanup(runtime.UnlockOSThread)
+		return k.machine, uint64(unix.Gettid())
+	}
+
+	// getPut acquires and releases a vCPU on the current thread.
+	getPut := func(m *machine) *vCPU {
+		c := m.Get()
+		m.Put(c)
+		return c
+	}
+
+	// getPutOnOtherThread does the same on a thread that stays alive until the
+	// test ends, so that the kernel can't reuse its TID.
+	getPutOnOtherThread := func(t *testing.T, m *machine) *vCPU {
+		vCPUs := make(chan *vCPU)
+		done := make(chan struct{})
+		t.Cleanup(func() { close(done) })
+		go func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			vCPUs <- getPut(m)
+			<-done
+		}()
+		return <-vCPUs
+	}
+
+	// checkGetLast calls getLast(last) and checks the vCPU that it returns.
+	checkGetLast := func(t *testing.T, m *machine, last, want *vCPU) {
+		t.Helper()
+		got := m.getLast(last)
+		state := got.state.Load()
+		m.Put(got)
+		if got != want {
+			t.Errorf("getLast returned vCPU %d, want %d", got.id, want.id)
+		}
+		if tid := uint64(unix.Gettid()); state&vCPUUser == 0 || state>>vCPUTIDShift != tid {
+			t.Errorf("getLast returned a vCPU in state %#x, want vCPUUser set and TID %d", state, tid)
+		}
+	}
+
+	t.Run("Nil", func(t *testing.T) {
+		m, _ := setup(t, 2)
+		checkGetLast(t, m, nil, getPut(m))
+	})
+
+	// Without its map entry, Get can't find the vCPU of this thread and returns
+	// an unused one. This shows whether getLast used its argument.
+	t.Run("OwnedSkipsMap", func(t *testing.T) {
+		m, tid := setup(t, 2)
+		own := getPut(m)
+		m.vCPUsByTID.CompareAndSwap(tid, own, nil)
+		checkGetLast(t, m, own, own)
+	})
+
+	t.Run("OwnedReadyYieldsToWaiters", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			waiters func(*machine) *atomicbitops.Int32
+		}{
+			{"User", func(m *machine) *atomicbitops.Int32 { return &m.availableWaiters }},
+			{"Reserved", func(m *machine) *atomicbitops.Int32 { return &m.reservedWaiters }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m, tid := setup(t, 2)
+				own := getPut(m)
+				m.vCPUsByTID.CompareAndSwap(tid, own, nil)
+				tc.waiters(m).Add(1)
+				defer tc.waiters(m).Add(-1)
+				checkGetLast(t, m, own, m.vCPUsByID[1])
+			})
+		}
+	})
+
+	// A thread in guest mode must get the vCPU that it runs on, even if callers
+	// are queued. Only the state says that the thread is in guest mode, because
+	// a signal could end real guest mode at any time.
+	t.Run("OwnedGuestIgnoresWaiters", func(t *testing.T) {
+		m, tid := setup(t, 2)
+		own := getPut(m)
+		m.vCPUsByTID.CompareAndSwap(tid, own, nil)
+		own.state.Store(tid<<vCPUTIDShift | vCPUGuest)
+		m.availableWaiters.Add(1)
+		got := m.getLast(own)
+		m.availableWaiters.Add(-1)
+		// Clear vCPUGuest, or Destroy waits for a guest exit.
+		own.state.Store(tid<<vCPUTIDShift | vCPUReady)
+		if got != own {
+			m.Put(got)
+			t.Errorf("getLast returned vCPU %d, want %d", got.id, own.id)
+			return
+		}
+		runtime.UnlockOSThread() // Undo the thread lock from getLast.
+	})
+
+	t.Run("OwnedByOtherThread", func(t *testing.T) {
+		m, _ := setup(t, 2)
+		own := getPut(m)
+		other := getPutOnOtherThread(t, m)
+		if other == own {
+			t.Fatalf("both threads got vCPU %d", own.id)
+		}
+		checkGetLast(t, m, other, own)
+	})
+
+	// With one user vCPU, each thread steals it from the other.
+	t.Run("Stolen", func(t *testing.T) {
+		m, tid := setup(t, 1)
+		c := getPut(m)
+		if stolen := getPutOnOtherThread(t, m); stolen != c {
+			t.Fatalf("other thread got vCPU %d, want %d", stolen.id, c.id)
+		}
+		otherTID := c.state.Load() >> vCPUTIDShift
+		checkGetLast(t, m, c, c)
+		if got := m.vCPUsByTID.Load(tid); got != c {
+			t.Errorf("vCPUsByTID[%d] = %p, want %p", tid, got, c)
+		}
+		if got := m.vCPUsByTID.Load(otherTID); got != nil {
+			t.Errorf("vCPUsByTID[%d] = vCPU %d, want nil", otherTID, got.id)
+		}
+	})
+}
+
 // TestExactTIDReuseWithConcurrentBounce verifies that concurrent bounce(true)
 // transitions on a thread's vCPU do not cause exact-TID reuse to fail and
 // orphan vCPUs in vCPUsByTID.
