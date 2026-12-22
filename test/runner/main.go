@@ -28,6 +28,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -1222,6 +1223,29 @@ func main() {
 	log.SetLevel(log.Info)
 	if *debug {
 		log.SetLevel(log.Debug)
+	}
+
+	// LINT.IfChange
+
+	// On SIGTERM, runRunsc prints the sandbox stacks while a sandboxed test case
+	// runs; otherwise the signal ends the runner. .bazelrc says why the runner
+	// sends the signal to itself.
+	_, sigtermAtTimeout := os.LookupEnv("GVISOR_RUNNER_SIGTERM_AT_TIMEOUT")
+
+	// LINT.ThenChange(../../.bazelrc)
+
+	if sigtermAtTimeout {
+		v, ok := os.LookupEnv("TEST_TIMEOUT")
+		if !ok {
+			fatalf("TEST_TIMEOUT is not set")
+		}
+		timeout, err := strconv.Atoi(v)
+		if err != nil || timeout <= 0 {
+			fatalf("invalid TEST_TIMEOUT %q: want a positive number of seconds", v)
+		}
+		time.AfterFunc(time.Duration(timeout)*time.Second, func() {
+			unix.Kill(unix.Getpid(), unix.SIGTERM)
+		})
 	}
 
 	if *hostNofile != 0 {
