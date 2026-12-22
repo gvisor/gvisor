@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"cloud.google.com/go/compute/metadata"
 )
@@ -75,6 +76,11 @@ type config struct {
 	// artifactBucket is the bucket that agents upload artifacts to. Used to grant
 	// scoped access tokens to agents.
 	artifactBucket string
+
+	// maxJobTimeout is the maximum time an instance is allowed to spend on a
+	// job, whatever its Buildkite timeout. Artifact tokens last at least as
+	// long as the job timeout, and at least BucketTokenLifetime.
+	maxJobTimeout time.Duration
 }
 
 // loadConfig reads the configuration from the environment and the metadata
@@ -115,6 +121,10 @@ func loadConfig(ctx context.Context) (config, error) {
 		return config{}, fmt.Errorf("failed to compute instance ID hash: %w", err)
 	}
 	stackKey := stackKeyPrefix + "-" + idHash[:16]
+	maxJobTimeout, err := parseMaxJobTimeout(envOr("MAX_JOB_TIMEOUT", defaultJobTimeout.String()))
+	if err != nil {
+		return config{}, fmt.Errorf("MAX_JOB_TIMEOUT: %w", err)
+	}
 	return config{
 		port:                envOr("PORT", "8080"),
 		serviceURL:          serviceURL,
@@ -131,7 +141,21 @@ func loadConfig(ctx context.Context) (config, error) {
 		agentServiceAccount: agentServiceAccount,
 		rateLimitCollection: envOr("RATE_LIMIT_COLLECTION", "perAuthorJobAccounting"),
 		artifactBucket:      envOr("ARTIFACT_BUCKET", "gvisor-buildkite"),
+		maxJobTimeout:       maxJobTimeout,
 	}, nil
+}
+
+// parseMaxJobTimeout parses the maximum job timeout. Artifact tokens must last
+// as long as a job, so the timeout must be at most maxJobTimeoutLimit.
+func parseMaxJobTimeout(s string) (time.Duration, error) {
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if d < defaultJobTimeout || d > maxJobTimeoutLimit {
+		return 0, fmt.Errorf("%v is not between %v and %v", d, defaultJobTimeout, maxJobTimeoutLimit)
+	}
+	return d, nil
 }
 
 // instanceIDHash returns the sha256 hash of the coordinator VM's instance ID.
