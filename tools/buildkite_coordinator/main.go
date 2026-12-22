@@ -245,18 +245,12 @@ func (s *server) handleAgentRequestJob(w http.ResponseWriter, r *http.Request) {
 	})
 	defer restoreJobToPoolCleanup.Clean()
 
-	// Try to get the job's timeout from Buildkite. Otherwise, default to jobTimeout.
-	timeout := jobTimeout
-	bkTimeout, err := s.stack.jobTimeout(r.Context(), jobAssignment.jobUUID)
+	jobEnv, err := s.stack.jobEnv(r.Context(), jobAssignment.jobUUID)
 	if err != nil {
-		log.Printf("Warning: failed to fetch job timeout for job %v in Buildkite: %v", jobAssignment.jobUUID, err)
-	} else if bkTimeout != nil && *bkTimeout > time.Duration(0) {
-		// Add a small grace period to the Buildkite timeout to account for agent
-		// setup, etc.
-		timeout = *bkTimeout + setupGracePeriod
+		// Without the environment, jobTimeout returns the maximum.
+		log.Printf("Warning: failed to fetch the timeout of job %v from Buildkite: %v", jobAssignment.jobUUID, err)
 	}
-	// Clamp the buildkite-specified timeout to jobTimeout
-	timeout = min(timeout, jobTimeout)
+	timeout := jobTimeout(jobEnv["BUILDKITE_TIMEOUT"])
 
 	var unaccountCleanup *cleanup.Cleanup
 	var onEnd func(context.Context)
