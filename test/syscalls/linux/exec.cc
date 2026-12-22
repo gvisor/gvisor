@@ -58,6 +58,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional.h"
+#include "test/syscalls/linux/suid_dumpable.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
@@ -77,15 +78,6 @@ namespace testing {
 
 namespace {
 
-#ifndef SUID_DUMP_DISABLE
-#define SUID_DUMP_DISABLE 0
-#endif /* SUID_DUMP_DISABLE */
-#ifndef SUID_DUMP_USER
-#define SUID_DUMP_USER 1
-#endif /* SUID_DUMP_USER */
-#ifndef SUID_DUMP_ROOT
-#define SUID_DUMP_ROOT 2
-#endif /* SUID_DUMP_ROOT */
 #ifndef PR_CAP_AMBIENT
 #define PR_CAP_AMBIENT 47
 #define PR_CAP_AMBIENT_RAISE 2
@@ -1085,19 +1077,6 @@ TEST(ExecTest, SGIDExecGainsGID) {
     CheckExec(suid_exe.path(), argv, /*envv=*/{}, /*expect_status=*/0,
               /*expect_stderr=*/"");
   });
-}
-
-// Returns the expected dumpability of a task after an exec that enforces
-// non-dumpability: gVisor hardcodes SUID_DUMP_DISABLE, while Linux uses the
-// value of the fs.suid_dumpable sysctl (fs/exec.c:begin_new_exec() =>
-// set_dumpable(current->mm, suid_dumpable)).
-PosixErrorOr<int> WantNonDumpable() {
-  if (IsRunningOnGvisor()) {
-    return SUID_DUMP_DISABLE;
-  }
-  std::string contents;
-  RETURN_IF_ERRNO(GetContents("/proc/sys/fs/suid_dumpable", &contents));
-  return atoi(contents.c_str());
 }
 
 // Mirrors struct posix_acl_xattr_entry.
