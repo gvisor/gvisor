@@ -197,6 +197,12 @@ type MemoryManager struct {
 	// +checklocks:activeMu
 	capturedInvalidations []invalidateArgs `state:"nosave"`
 
+	// inflightPrealloc coalesces speculative anonymous fault preallocations per
+	// hugepage-aligned region so concurrent faults on the same gap do not
+	// redundantly allocate memory from mf. Each slot stores either 0 (idle) or
+	// hugepageBase | 1.
+	inflightPrealloc [64]atomicbitops.Uint64 `state:"nosave"`
+
 	// dumpability describes if and how this MemoryManager may be dumped to
 	// userspace. This is read under kernel.TaskSet.mu, so it can't be protected
 	// by metadataMu.
