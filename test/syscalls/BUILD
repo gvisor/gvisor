@@ -508,7 +508,8 @@ syscall_test(
 syscall_test(
     timeout = "eternal",  # YES_I_REALLY_NEED_AN_ETERNAL_TEST
     # This fixed page-table leak workload makes millions of calls and does not
-    # consume their trace output. Keep debug logs without per-syscall tracing.
+    # consume their trace output. Keep debug logs without per-syscall tracing
+    # on ptrace.
     args = ["--strace=false"],
     save = False,  # save tests incorrectly shorten timeout to "long"
     test = "//test/syscalls/linux:mmap_eternal_test",
@@ -1477,7 +1478,7 @@ syscall_test(
     # Ptrace needs tracer threads in addition to the 1,000 guest threads.
     size = "large",
     # Per-syscall tracing dominates the million deliberately invalid close calls.
-    # Keep debug logs without formatting a trace for every call.
+    # Keep debug logs on ptrace without formatting a trace for every call.
     args = ["--strace=false"],
     test = "//test/syscalls/linux:processes_test",
 )
