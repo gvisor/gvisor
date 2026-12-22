@@ -8,14 +8,15 @@ The list is for notifications only. Do not use it to report vulnerabilities.
 
 The address of the list is to be determined (TBD).
 
-A notification contains the description of the issue, its classification, the
-affected versions, the disclosure date and time, and the fix. If there is no
-fix, the notification contains the available mitigations. The fix is a patch
-file against the `master` branch, made from the private fork of the advisory and
-attached to the notification. During the embargo, the Security Response Team
-does not supply binaries. Each member applies the patch to the versions that it
-uses, and builds its own binaries. After the disclosure time, the project
-publishes releases that contain the fix, as the
+A **notification** is the message that the Security Response Team sends to the
+list about an issue under embargo. It contains the description of the issue, its
+classification, the affected versions, the disclosure date and time, and the
+fix. If there is no fix, the notification contains the available mitigations.
+The fix is a patch file against the `master` branch, made from the private fork
+of the advisory and attached to the notification. During the embargo, the
+Security Response Team does not supply binaries. Each member applies the patch
+to the versions that it uses, and builds its own binaries. After the disclosure
+time, the project publishes releases that contain the fix, as the
 [backport policy](release.md#backport-policy) specifies.
 
 ## Membership criteria
@@ -32,8 +33,8 @@ An organization must also meet all of these conditions:
 
 -   Give a monitored role address as the contact. A personal address is not
     permitted.
--   Show public evidence of the distribution or service, and of its use of
-    gVisor.
+-   State on its public website or in its public documentation that the
+    distribution contains gVisor, or that the service uses gVisor.
 -   Publish a contact for security reports about the distribution or service.
 -   Not be only a rebuild of the distribution of a different member, or a
     customer of the service of a different member. Such organizations get their
@@ -80,6 +81,13 @@ Organization | Category
     Response Team approves.
 -   Do not publish patched source code, packages or images before the disclosure
     time.
+-   If you have [controlled binaries](#controlled-binaries) and the
+    notification contains a fix, release controlled binaries that contain the
+    fix no later than 7 days before the disclosure time. If the notification
+    arrives later than 14 days before the disclosure time, or the disclosure
+    time moves earlier, release them as soon as possible. A limit in the
+    notification on the release of controlled binaries takes precedence. If you
+    cannot obey this rule, tell the Security Response Team as soon as you know.
 -   If embargoed information goes to a person who must not have it, immediately
     tell the Security Response Team what information it was and who got it.
 
@@ -90,7 +98,7 @@ A binary is **controlled** if all of these are true:
 1.  It runs only on machines that the organization operates.
 2.  No person outside the organization can read it. Persons outside the
     organization have no access to the host outside the sandbox and there is no
-    package, image, registry or download that contains it.
+    public package, image, registry or download that contains it.
 3.  No other artifact built from the same patched source is available outside
     the organization.
 
@@ -108,8 +116,8 @@ operates.
 -   **All other binaries** can be released at the disclosure time, not before.
 -   Before the disclosure time, nobody may publish the details of the issue, the
     fix, or source code that contains the fix.
--   A notification can limit the release of controlled binaries if the change in
-    behavior could show what the issue is.
+-   In the notification, the Security Response Team can limit the release of
+    controlled binaries if the change in behavior could show what the issue is.
 
 The Security Response Team can remove a member that does not obey these
 obligations.

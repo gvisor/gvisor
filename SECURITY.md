@@ -293,11 +293,13 @@ This policy applies to reports that the project receives on or after
 Only issues that qualify for a CVE, as the table in
 [Security issues in scope for CVEs](#security-issues-in-scope-for-cves) shows,
 are under embargo. All other issues are fixed in public. A report is under
-embargo until the Security Response Team classifies it. An issue that is under
-the embargo of a different project stays private until that embargo ends. These
-rules also apply to issues that the project finds itself, for example in an
-audit. For such issues, the date of the report is the date when the Security
-Response Team learns of the issue.
+embargo until the Security Response Team classifies it. If the report does not
+qualify for a CVE, it stays under embargo for a short time after that, as
+[Issues that do not qualify for a CVE](#issues-that-do-not-qualify-for-a-cve)
+specifies. An issue that is under the embargo of a different project stays
+private until that embargo ends. These rules also apply to issues that the
+project finds itself, for example in an audit. For such issues, the date of the
+report is the date when the Security Response Team learns of the issue.
 
 For an issue under the embargo of a different project, the rules of that
 project decide who can get the information and the disclosure date. The
@@ -331,10 +333,20 @@ before the disclosure time.
 ### Issues that do not qualify for a CVE
 
 If the Security Response Team decides that an issue does not qualify for a CVE,
-it tells the reporter the decision and the classification. The report is then no
-longer under embargo. The Security Response Team asks the reporter to open a
+it tells the reporter the decision and the classification. Within 7 days of
+this message, the reporter can object one time, with new evidence. If the
+reporter objects, a member of the Security Response Team who did not make the
+first decision, or the full team if there is no such member, makes a second
+decision. If the second decision is that the issue qualifies for a CVE, the
+issue stays under embargo.
+
+The report is no longer under embargo when the reporter agrees with the
+decision, when the 7 days end without an objection, or when the second decision
+confirms the first. The Security Response Team then asks the reporter to open a
 public issue or pull request and closes the advisory. If the reporter does not
-open one within 7 days, the Security Response Team can open one.
+open one within 7 days, the Security Response Team can open one. If there is no
+reporter, the report is no longer under embargo at the first decision, and the
+Security Response Team opens the public issue or pull request.
 
 If the issue is a vulnerability in a specific product or service that uses
 gVisor, and not in gVisor itself, the Security Response Team tells the reporter
@@ -343,54 +355,59 @@ that organization.
 
 ### Timeline
 
--   **Reply to the report:** typically within 48 hours.
--   **Classify the issue:** within 7 days of the report.
--   **Day 0:** The Security Response Team reviews and approves the fix in the
-    advisory. On the same day, it sends the notification with the patch to the
-    distributor list.
--   **Public disclosure:** on day 21, unless the Security Response Team and the
-    reporter agree on a different date.
+```text
+Report     Classified        Fix approved   Public disclosure
+  |             |               (day 0)              (day 21)
+  |-max 7 days->|-- fix reviews -->|------- 21 days ------->|
+  |               max 7 days each  |
+  |                     notification and patch
+  |                     to the distributor list
+  |
+  |<--------- max 90 days, with or without a fix ---------->|
+  |<--- day 83, no fix: set the date ---->|<- min 7 days -->|
+```
 
-Rules for the disclosure date:
+The limits in the diagram are rules. These rules also apply:
 
--   The clock starts when the Security Response Team approves the fix. At least
-    one member of the Security Response Team who is not the author of the fix
-    must review and approve it. A fix that is in the advisory but not yet
-    approved does not start the clock.
--   Public disclosure is no later than 90 days after the report, with or without
-    a fix. This limit applies before all other rules for the date, except the
+-   Day 0 is the day when the Security Response Team approves the fix. On that
+    day, it sends the [notification](g3doc/security_distributors.md). A member
+    of the Security Response Team who is not the author of the fix must review
+    and approve it.
+-   The Security Response Team reviews each version of the fix within 7 days
+    after the author puts it in the advisory. The review approves the fix or
+    states the changes that approval needs.
+-   The Security Response Team posts the disclosure date and time on the
+    advisory and gives them in the notification.
+-   The 90-day limit applies before all other rules for the date, except the
     rule for issues under the embargo of a different project.
+-   Unless a rule below gives a different date, the date is different from day
+    21 only if the Security Response Team and the reporter agree. The reporter
+    states in the report any limits on the disclosure date, and can ask for a
+    different date later. A limit or a request does not change the date by
+    itself. The Security Response Team agrees to a request that is reasonable,
+    for example for an issue that is also under the embargo of a different
+    project.
+-   After the notification, the date moves later only for a very good reason and
+    with the consensus of the Security Response Team.
+-   If the issue becomes public, or there is evidence of exploitation, the
+    Security Response Team discloses as soon as possible, with or without an
+    approved fix.
 -   If there is no reporter, or the reporter does not reply within 7 days of a
     request from the Security Response Team, the Security Response Team decides
     alone where these rules need the agreement of the reporter.
--   The reporter states in the report any limits on the disclosure date. A limit
-    is a request. It does not change the date by itself.
--   Except at the 90-day limit, or when the issue becomes public or is
+-   When the disclosure time changes, the assigned member of the Security
+    Response Team immediately tells the new time to the reporter, and to the
+    distributor list if the list got a notification. If the time moves later,
+    the assigned member sends this message before the original time.
+-   Except for the 90-day limit, or when the issue becomes public or is
     exploited, the project does not set a disclosure date before there is an
-    approved fix. If the issue becomes public or is exploited before that, the
-    Security Response Team discloses as soon as possible, as the last rule below
-    specifies.
--   If there is no approved fix at the 90-day limit, the Security Response Team
-    sets the disclosure date and time. It sends a notification with the
-    available mitigations to the reporter and the distributor list no later than
-    7 days before public disclosure.
--   The disclosure date is day 21, unless the Security Response Team and the
-    reporter agreed on a different date before the notification. The Security
-    Response Team posts the date and time on the advisory and gives them in the
-    notification.
--   The date can be earlier or later than day 21 only if the Security Response
-    Team and the reporter agree. The reporter can ask for a different date. The
-    Security Response Team decides each request and agrees to a request that is
-    reasonable. An example is an issue that is also under the embargo of a
-    different project.
--   After the notification, the date moves later only for a very good reason and
-    with the consensus of the Security Response Team.
--   The date can move earlier in two cases. If the issue becomes public, or
-    there is evidence of exploitation, the Security Response Team discloses as
-    soon as possible, on any day and at any time. If the issue is serious enough
-    that users should not wait, the Security Response Team and the reporter can
-    agree on an earlier date. In both cases, the disclosure steps below take
-    place at the new time.
+    approved fix.
+-   If there is no approved fix, then no later than 83 days after the report
+    the Security Response Team sets the disclosure date and time at the 90-day
+    limit. At the same time, it sends a notification with the available
+    mitigations to the reporter and the distributor list. If a fix is approved
+    after that, the Security Response Team sends a second notification with the
+    fix to the list. The approval does not move the disclosure time later.
 
 ### Public disclosure
 
@@ -424,7 +441,7 @@ issues under embargo, so that they can prepare fixes for their users. See the
 criteria, the application procedure, the members, and their obligations.
 
 When one person at a member organization receives the fix, the project treats
-the whole organization as having the fix. Reporters should assume this.
+the whole organization as having the fix.
 
 ## Information you must send as part of security vulnerability reports
 
