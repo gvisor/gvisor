@@ -190,7 +190,8 @@ func TestPrewarmerAvoidsFDTableGrowthWaitInBoot(t *testing.T) {
 				"--network=none",
 				"--root="+filepath.Join(tmp, "root"),
 				"--debug-log=/dev/stderr",
-				"do", "/bin/true")
+				"do", "/bin/true",
+			)
 			cmd.Env = append(os.Environ(), "GVISOR_SIDECAR_BINARIES_DIR="+sidecarDir)
 			var out bytes.Buffer
 			cmd.Stdout = &out
