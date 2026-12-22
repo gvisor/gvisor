@@ -1,0 +1,20 @@
+Use the declared LLVM atomic runtime on x86-64. Node's Linux Clang
+configuration adds -latomic, which requires GCC's library in the
+linker search path. The x86-64 compiler-rt shipped by hermetic-llvm
+provides the operations used by this build. Keep Node's existing
+linkage on other architectures.
+
+https://github.com/hermeticbuild/hermetic-llvm/blob/v0.8.27/3rd_party/llvm-project/x.x/compiler-rt/compiler-rt.BUILD.bazel#L194-L195
+
+diff --git a/node.gyp b/node.gyp
+--- a/node.gyp
++++ b/node.gyp
+@@ -505,6 +505,7 @@
+           '-Wl,-bnoerrmsg',
+         ],
+       }],
+-      ['OS=="linux" and clang==1', {
++      # The declared x64 LLVM toolchain supplies atomics through compiler-rt.
++      ['OS=="linux" and clang==1 and target_arch!="x64"', {
+         'libraries': ['-latomic'],
+       }],

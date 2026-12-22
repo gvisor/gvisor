@@ -16,13 +16,14 @@ def static_image_binary(name, binary):
         target_platform = select({arch: str(platform) for arch, platform in MUSL_PLATFORM_BY_ARCH.items()}),
     )
 
-def image_outputs(name, image, image_name):
+def image_outputs(name, image, image_name, context_tags = []):
     """Exposes a Docker-save archive and Make's content-addressed context.
 
     Args:
       name: Prefix for the archive and context target names.
       image: The image_manifest target.
       image_name: Stable image name relative to images/, such as basic/alpine.
+      context_tags: Tags for the Make context and its files target.
     """
     image_load(
         name = name + "_load",
@@ -40,11 +41,13 @@ def image_outputs(name, image, image_name):
         name = name + "_files",
         srcs = [":" + name + "_archive"],
         renames = {":" + name + "_archive": "image.tar"},
+        tags = context_tags,
     )
     pkg_tar(
         name = name + "_context",
         srcs = [":" + name + "_files"],
         package_dir = "images/" + image_name,
+        tags = context_tags,
     )
 
 def executable_image(name, image_name, executables, **kwargs):

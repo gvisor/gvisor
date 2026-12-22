@@ -73,11 +73,21 @@ type Filter func(test string) bool
 // RunTests is a helper that is called by main. It exists so that we can run
 // deferred functions before exiting. It returns an exit code that should be
 // passed to os.Exit.
-func RunTests(lang, image string, filter Filter, batchSize int, timeout time.Duration, proctorSettings ProctorSettings) int {
+func RunTests(lang, image, imageArchive string, filter Filter, batchSize int, timeout time.Duration, proctorSettings ProctorSettings) int {
 	// Construct the shared docker instance.
 	ctx := context.Background()
 	d := dockerutil.MakeContainer(ctx, testutil.DefaultLogger(lang))
 	defer d.CleanUp(ctx)
+	if imageArchive != "" {
+		loadCtx, cancel := context.WithTimeout(ctx, timeout)
+		err := d.EnsureImageLoaded(loadCtx, imageArchive, image)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "load runtime image %s from %s: %v\n", image, imageArchive, err)
+			return 1
+		}
+		fmt.Printf("Runtime test image: %s\n", image)
+	}
 
 	localArtifactsDir, artifactsCleanup, err := setupArtifactsDir()
 	if err != nil {

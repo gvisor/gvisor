@@ -1,0 +1,18 @@
+Include <iterator> in the Ada amalgamation. The bundled translation unit
+uses std::back_insert_iterator without declaring that header. The GNU
+build got the declaration through another header. The Bazel libc++ build
+requires the direct include.
+
+Ada's source includes it here:
+https://github.com/ada-url/ada/blob/e3d523e039fda17729c2feacefa7a53c8a43d2a4/src/unicode.cpp#L12-L20
+
+diff --git a/deps/ada/ada.cpp b/deps/ada/ada.cpp
+--- a/deps/ada/ada.cpp
++++ b/deps/ada/ada.cpp
+@@ -1,5 +1,6 @@
+ /* auto-generated on 2024-04-11 16:39:11 -0400. Do not edit! */
+ /* begin file src/ada.cpp */
+ #include "ada.h"
++#include <iterator>
+ /* begin file src/checkers.cpp */
+ #include <algorithm>

@@ -1,3 +1,6 @@
+Use an authenticated loopback server so the SNI and IPv6-to-IPv4
+fallback assertions run without external DNS or HTTPS.
+
 # Backport https://github.com/nodejs/node/commit/660c10405.
 diff --git a/test/internet/test-tls-autoselectfamily-servername.js b/test/internet/test-tls-autoselectfamily-servername.js
 --- a/test/internet/test-tls-autoselectfamily-servername.js

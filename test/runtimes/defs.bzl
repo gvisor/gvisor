@@ -17,6 +17,17 @@ def _runtime_test_impl(ctx):
             "--exclude_file",
             ctx.files.exclude_file[0].short_path,
         ]
+    if bool(ctx.file.image_archive) != bool(ctx.file.image_manifest):
+        fail("image_archive and image_manifest must be set together")
+    image_files = []
+    if ctx.file.image_archive:
+        args += [
+            "--image_archive",
+            ctx.file.image_archive.short_path,
+            "--image_manifest",
+            ctx.file.image_manifest.short_path,
+        ]
+        image_files = [ctx.file.image_archive, ctx.file.image_manifest]
 
     # Build a runner.
     runner = ctx.actions.declare_file("%s-executer" % ctx.label.name)
@@ -30,7 +41,7 @@ def _runtime_test_impl(ctx):
     return [DefaultInfo(
         executable = runner,
         runfiles = ctx.runfiles(
-            files = ctx.files._runner + ctx.files.exclude_file + ctx.files._proctor + ctx.files._runsc,
+            files = ctx.files._runner + ctx.files.exclude_file + ctx.files._proctor + ctx.files._runsc + image_files,
             collect_default = True,
             collect_data = True,
         ),
@@ -42,6 +53,8 @@ _runtime_test = rule(
         "image": attr.string(
             mandatory = False,
         ),
+        "image_archive": attr.label(allow_single_file = True),
+        "image_manifest": attr.label(allow_single_file = True),
         "lang": attr.string(
             mandatory = True,
         ),

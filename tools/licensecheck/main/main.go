@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/bazelbuild/rules_go/go/runfiles"
 	"gvisor.dev/gvisor/tools/licensecheck"
 )
 
@@ -32,6 +33,11 @@ var (
 
 func main() {
 	flag.Parse()
+	nodeLock, err := runfiles.Rlocation("node_runtime_src/tools/doc/package-lock.json")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "licensecheck: %v\n", err)
+		os.Exit(1)
+	}
 	if wd, ok := os.LookupEnv("BUILD_WORKSPACE_DIRECTORY"); ok {
 		if err := os.Chdir(wd); err != nil {
 			fmt.Fprintf(os.Stderr, "licensecheck: %v\n", err)
@@ -39,12 +45,12 @@ func main() {
 		}
 	}
 	p := licensecheck.Paths{
-		GoMod:    *goMod,
-		YAML:     *yamlPath,
-		Policy:   *policy,
-		BazelMod: licensecheck.NewBazelMod(flag.Args()...),
+		NodeNpmLock: nodeLock,
+		GoMod:       *goMod,
+		YAML:        *yamlPath,
+		Policy:      *policy,
+		BazelMod:    licensecheck.NewBazelMod(flag.Args()...),
 	}
-	var err error
 	switch *mode {
 	case "fetch":
 		err = licensecheck.Fetch(p)

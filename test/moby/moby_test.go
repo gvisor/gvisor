@@ -86,7 +86,7 @@ func TestMain(m *testing.M) {
 			return tests[test]
 		}
 	}
-	os.Exit(lib.RunTests("moby", "moby", filter, *batchSize, *timeout, proctorSettings))
+	os.Exit(lib.RunTests("moby", "moby", "" /* imageArchive */, filter, *batchSize, *timeout, proctorSettings))
 }
 
 // TestMoby is a placeholder required by go_test main generation; actual test

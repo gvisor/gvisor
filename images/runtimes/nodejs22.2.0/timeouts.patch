@@ -1,3 +1,8 @@
+Allow for slower gVisor runtime test execution. Keep the HTTP cork
+test's request deadline and overall deadline in step with one another.
+This patch was introduced for flakes in the existing runtime suite.
+gVisor commit 0ba046fea4.
+
 diff --git a/test/common/index.js b/test/common/index.js
 index 4fbaf91f..0d789fd7 100644
 --- a/test/common/index.js

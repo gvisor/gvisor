@@ -500,12 +500,16 @@ func TestFetchArtifactAudit(t *testing.T) {
 	)
 	cli := License("LicenseRef-CodeQL-Bundle-2.27.1")
 	for _, tc := range []struct {
-		name             string
-		licenses         Licenses
-		url, sha, notice string
-		duplicate        bool
-		wantErr          string
+		name                            string
+		licenses                        Licenses
+		url, sha, notice                string
+		lockedIntegrity, auditIntegrity string
+		duplicate                       bool
+		wantErr                         string
 	}{
+		{name: "unchanged npm pin", licenses: Licenses{cli}, url: host, sha: hash, lockedIntegrity: npmTestIntegrity(nil), auditIntegrity: npmTestIntegrity(nil)},
+		{name: "changed npm pin", licenses: Licenses{cli}, url: host, sha: hash, lockedIntegrity: npmTestIntegrity([]byte("new")), auditIntegrity: npmTestIntegrity(nil), wantErr: "was audited with integrity"},
+		{name: "npm without audited SHA256", licenses: Licenses{cli}, url: host, lockedIntegrity: npmTestIntegrity(nil), auditIntegrity: npmTestIntegrity(nil), wantErr: "has no audited npm archive SHA256"},
 		{name: "custom bundle", licenses: Licenses{cli, mit}, url: host, sha: hash},
 		{name: "changed URL", licenses: Licenses{cli}, url: host + "?new", sha: hash, wantErr: "was audited at"},
 		{name: "changed SHA", licenses: Licenses{cli}, url: host, sha: strings.Repeat("a", 64), wantErr: "was audited with sha256"},
@@ -518,7 +522,10 @@ func TestFetchArtifactAudit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := Paths{YAML: filepath.Join(t.TempDir(), "dependencies.yaml")}
-			e := Entry{Dependency: "bundle", Version: host, SHA256: hash, Retrieved: "2026-10-02", License: tc.licenses, LicenseSource: tc.notice}
+			e := Entry{Dependency: "bundle", Version: host, SHA256: hash, Integrity: tc.auditIntegrity, Retrieved: "2026-10-02", License: tc.licenses, LicenseSource: tc.notice}
+			if tc.lockedIntegrity != "" {
+				e.SHA256 = tc.sha
+			}
 			if tc.notice != "" {
 				e.Commit = commit
 			}
@@ -544,6 +551,9 @@ func TestFetchArtifactAudit(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})}
 			d := dep{name: e.Dependency, kind: kindArchive, url: tc.url, sha256: tc.sha}
+			if tc.lockedIntegrity != "" {
+				d.kind, d.sha256, d.integrity = kindNpm, "", tc.lockedIntegrity
+			}
 			err = fetch(p, []dep{d})
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("fetch() = %v, want error containing %q", err, tc.wantErr)

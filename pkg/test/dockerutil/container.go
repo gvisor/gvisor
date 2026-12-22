@@ -37,8 +37,10 @@ import (
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/client"
+	"github.com/docker/docker/errdefs"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 )
@@ -66,8 +68,7 @@ type Container struct {
 
 // RunOpts are options for running a container.
 type RunOpts struct {
-	// Image is the image relative to images/. This will be mangled
-	// appropriately, to ensure that only first-party images are used.
+	// Image is a Docker image ID or a name relative to gvisor.dev/images/.
 	Image string
 
 	// Memory is the memory limit in bytes.
@@ -195,6 +196,84 @@ func makeContainer(ctx context.Context, logger testutil.Logger, runtime string) 
 func MakeContainer(ctx context.Context, logger testutil.Logger) *Container {
 	ensureShouldRun(logger)
 	return makeContainer(ctx, logger, *runtime)
+}
+
+// EnsureImageLoaded loads archive into the container's Docker daemon when the
+// image ID is absent.
+func (c *Container) EnsureImageLoaded(ctx context.Context, archive, imageID string) error {
+	inspect := func() error {
+		image, err := c.client.ImageInspect(ctx, imageID)
+		if err != nil {
+			return err
+		}
+		if image.ID != imageID {
+			return fmt.Errorf("inspected image %s, want %s", image.ID, imageID)
+		}
+		return nil
+	}
+	if err := inspect(); !errdefs.IsNotFound(err) {
+		return err
+	}
+	input, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	// Shards sharing this archive inode serialize cold loads. A waiting
+	// shard must still respect its own load deadline.
+	if err := lockImageArchive(ctx, input); err != nil {
+		return fmt.Errorf("lock image archive: %w", err)
+	}
+	if err := inspect(); !errdefs.IsNotFound(err) {
+		return err
+	}
+	response, err := c.client.ImageLoad(ctx, input, client.ImageLoadWithQuiet(true))
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.JSON {
+		// The daemon can report a load failure after sending the response headers.
+		decoder := json.NewDecoder(response.Body)
+		for {
+			var message struct {
+				ErrorDetail struct {
+					Message string `json:"message"`
+				} `json:"errorDetail"`
+			}
+			if err := decoder.Decode(&message); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				return err
+			}
+			if message.ErrorDetail.Message != "" {
+				return errors.New(message.ErrorDetail.Message)
+			}
+		}
+	} else if _, err := io.Copy(io.Discard, response.Body); err != nil {
+		return err
+	}
+	return inspect()
+}
+
+func lockImageArchive(ctx context.Context, archive *os.File) error {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		err := unix.Flock(int(archive.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-ticker.C:
+		}
+	}
 }
 
 // MakeContainerWithRuntime is like MakeContainer, but allows for a runtime
@@ -354,7 +433,10 @@ func (c *Container) create(ctx context.Context, profileImage string, conf *conta
 func (c *Container) config(ctx context.Context, r RunOpts, args []string) (*container.Config, error) {
 	env := append(r.Env, fmt.Sprintf("RUNSC_TEST_NAME=%s", c.Name))
 
-	image := testutil.ImageByName(r.Image)
+	image := r.Image
+	if !strings.HasPrefix(image, "sha256:") {
+		image = testutil.ImageByName(image)
+	}
 	entrypoint := r.Entrypoint
 	if r.sniffGPUOpts != nil {
 		c.cleanups = append(c.cleanups, func() {

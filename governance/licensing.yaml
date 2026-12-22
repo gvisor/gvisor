@@ -75,6 +75,15 @@ exceptions:
       test containers and is not linked into released gVisor binaries.
       Its source archive and GPLv2 license are retained with the build inputs,
       and the test image includes the license text.
+  - dependency: node_runtime_src
+    license: LicenseRef-Node-Source-22.2.0
+    exception_rationale: >-
+      Node.js's source distribution bundles separately licensed components,
+      including ICU under Unicode-3.0 and zlib under Zlib. The checksum pins
+      the complete source and its consolidated notices, which the runtime test
+      image retains. These inputs are used to test Node.js inside gVisor and
+      are not linked into gVisor release binaries.
+      https://github.com/nodejs/node/blob/d57af10d1be390f4e33e6efe596133de9da36c86/LICENSE
   - dependency: plugin_dpdk
     license:
       - BSD-3-Clause
