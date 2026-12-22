@@ -404,3 +404,8 @@ func (img *Image) syncIfNeeded() error {
 func (img *Image) ReplayedTransactions() int {
 	return img.replayedTxs
 }
+
+// RecoveredOrphans returns the number of orphaned inodes reclaimed on Open.
+func (img *Image) RecoveredOrphans() int {
+	return img.recoveredOrphans
+}

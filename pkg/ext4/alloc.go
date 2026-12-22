@@ -487,3 +487,50 @@ func (img *Image) allocInodeLocked(mode uint16, uid, gid uint32, isDir bool, now
 	}
 	return nil, linuxerr.ENOSPC
 }
+
+// +checklocks:img.mu
+func (img *Image) freeInodeLocked(di *DiskInode) error {
+	if img.readOnly {
+		return linuxerr.EROFS
+	}
+	if di.Ino < img.sb.FirstIno {
+		return errInvalid("cannot free reserved inode")
+	}
+	isDir := di.IsDir()
+	if err := img.freeInodeBlocksLocked(di); err != nil {
+		return err
+	}
+
+	di.LinksCount = 0
+	di.Size = 0
+	di.Blocks = 0
+	di.Dtime = uint32(time.Now().Unix())
+	if err := img.writeInodeLocked(di); err != nil {
+		return err
+	}
+
+	g := (di.Ino - 1) / img.sb.InodesPerGroup
+	bit := (di.Ino - 1) % img.sb.InodesPerGroup
+	bm, err := img.loadInodeBitmapLocked(g)
+	if err != nil {
+		return err
+	}
+	if !testBit(bm, bit) {
+		return nil
+	}
+	img.snapshotGroupLocked(g)
+	clearBit(bm, bit)
+	if bit < img.groupInodeHint[g] {
+		img.groupInodeHint[g] = bit
+	}
+	gd := img.groups[g]
+	gd.FreeInodesCount++
+	if isDir && gd.UsedDirsCount > 0 {
+		gd.UsedDirsCount--
+	}
+	img.sb.FreeInodesCount++
+	if err := img.saveInodeBitmapLocked(g, bm); err != nil {
+		return err
+	}
+	return img.writeSuperBlockLocked()
+}
