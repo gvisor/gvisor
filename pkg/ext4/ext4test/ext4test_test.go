@@ -841,3 +841,63 @@ func TestDiffSnapshotsPreservesEmptySparseExtents(t *testing.T) {
 		}
 	}
 }
+
+func TestCrashPredicatesValidateStates(t *testing.T) {
+	goodData := bytes.Repeat([]byte{0xBB}, 4096)
+	staleData := bytes.Repeat([]byte{0xAA}, 4096)
+	goodHash := sha256Hex(goodData)
+	staleHash := sha256Hex(staleData)
+
+	ordered := &orderedNewFilePred{
+		path:     "new.bin",
+		wantHash: goodHash,
+		wantSize: 4096,
+	}
+	// Absent, zero-length, and exact-hash states must pass.
+	if err := ordered.Check(&TreeSnapshot{Entries: map[string]EntrySnapshot{}}); err != nil {
+		t.Fatalf("absent file should satisfy orderedNewFilePred: %v", err)
+	}
+	if err := ordered.Check(&TreeSnapshot{Entries: map[string]EntrySnapshot{
+		"new.bin": {Type: "reg", Size: 0},
+	}}); err != nil {
+		t.Fatalf("zero-length file should satisfy orderedNewFilePred: %v", err)
+	}
+	if err := ordered.Check(&TreeSnapshot{Entries: map[string]EntrySnapshot{
+		"new.bin": {Type: "reg", Size: 4096, SHA256: goodHash},
+	}}); err != nil {
+		t.Fatalf("matching file should satisfy orderedNewFilePred: %v", err)
+	}
+	// Stale data with non-zero length must fail.
+	if err := ordered.Check(&TreeSnapshot{Entries: map[string]EntrySnapshot{
+		"new.bin": {Type: "reg", Size: 4096, SHA256: staleHash},
+	}}); err == nil {
+		t.Fatalf("stale data should fail orderedNewFilePred")
+	}
+
+	// Verify prefix/reordered predicate selection across 2 steps.
+	s0Req := &fileHashPred{path: "a", hashes: []string{goodHash}}
+	s1Dur := &fileHashPred{path: "a", hashes: []string{goodHash, staleHash}}
+	s1Req := &fileHashPred{path: "a", hashes: []string{staleHash}}
+	steps := []DurabilityStep{
+		{Marker: "m0", RequiredAt: s0Req},
+		{Marker: "m1", AllowedDuring: s1Dur, RequiredAt: s1Req},
+	}
+	if got := prefixPredicate(steps, []int{3, 7}, 3); got != s0Req {
+		t.Fatalf("prefixPredicate at cut 0 mismatch")
+	}
+	if got := prefixPredicate(steps, []int{3, 7}, 5); got != s1Dur {
+		t.Fatalf("prefixPredicate between cuts mismatch")
+	}
+	if got := prefixPredicate(steps, []int{3, 7}, 7); got != s1Req {
+		t.Fatalf("prefixPredicate at cut 1 mismatch")
+	}
+	if got := reorderedPredicate(steps, []int{1, 3}, 1, 0); got != s0Req {
+		t.Fatalf("reorderedPredicate at step 0 mask 0 mismatch")
+	}
+	if got := reorderedPredicate(steps, []int{1, 3}, 1, 1); got != s1Dur {
+		t.Fatalf("reorderedPredicate at step 0 mask 1 mismatch")
+	}
+	if got := reorderedPredicate(steps, []int{1, 3}, 3, 0); got != s1Req {
+		t.Fatalf("reorderedPredicate at step 1 mask 0 mismatch")
+	}
+}

@@ -21,8 +21,10 @@ go_library(
     testonly = True,
     srcs = [
         "backend.go",
+        "crash_predicates.go",
         "dag.go",
         "e2fsprogs.go",
+        "journal_fuzz.go",
         "ops.go",
         "recorddev.go",
         "snapshot.go",

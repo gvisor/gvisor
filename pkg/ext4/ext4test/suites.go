@@ -978,128 +978,19 @@ func (r *SuiteRunner) runPingPong(t *testing.T) {
 
 // RunPrefixCrashConsistency uses RecordingBlockDevice (for in-process
 // DeviceRunner backends) to materialize prefix, intra-epoch reordered, and torn
-// block crash images and verify recovery with both Impl and e2fsck/Oracle.
+// block crash images across multi-step durability-predicate scenarios and
+// verify recovery with both Impl and e2fsck/Oracle.
 func (r *SuiteRunner) RunPrefixCrashConsistency(t *testing.T) {
 	RequireCaps(t, r.Impl, r.ExpectedCaps, CapFormat|CapRead|CapJBD2Replay|CapJBD2Commit|CapExtentWrite|CapNamespace)
 	dr, ok := r.Impl.(DeviceRunner)
 	if !ok {
 		t.Skipf("backend %s does not implement DeviceRunner (block-level prefix replay)", r.Impl.Name())
 	}
-
-	const imgSize = 16 << 20
-	baseDev := NewMemDevice(imgSize)
-	if err := dr.FormatDevice(t, baseDev, imgSize); err != nil {
-		t.Fatalf("FormatDevice: %v", err)
+	scenarios := buildCrashScenarios()
+	for i := range scenarios {
+		sub := &crashScenarioSubtest{runner: r, dr: dr, sc: scenarios[i]}
+		t.Run(scenarios[i].Name, sub.run)
 	}
-	baseBytes := baseDev.Bytes()
-
-	v1Data := []byte("must-survive-v1")
-	v2Data := []byte("must-survive-v2")
-	v1Hash := sha256Hex(v1Data)
-	v2Hash := sha256Hex(v2Data)
-
-	rec := NewRecordingBlockDevice(baseDev)
-	ops := []Op{
-		{Kind: OpWriteFile, Path: "durable.txt", Data: v1Data, Create: true},
-		{Kind: OpFsync, Path: "durable.txt"},
-		{Kind: OpFsync, Path: ""},
-		{Kind: OpDurabilityMarker, Name: "after_v1"},
-		{Kind: OpWriteFile, Path: "tmp.txt", Data: v2Data, Create: true},
-		{Kind: OpFsync, Path: "tmp.txt"},
-		{Kind: OpRename, Path: "tmp.txt", NewPath: "durable.txt"},
-		{Kind: OpFsync, Path: ""},
-		{Kind: OpDurabilityMarker, Name: "after_atomic_rename"},
-	}
-	res, err := dr.ExecOpsOnDevice(t, rec, MountOptions{FsyncBarriers: true}, ops)
-	if err != nil {
-		t.Fatalf("ExecOpsOnDevice: %v", err)
-	}
-	requireAllOpsSucceeded(t, "prefix crash workload", res, len(ops))
-	requireFileHash(t, "final workload snapshot", res.Snapshot, "durable.txt", v2Hash)
-	if _, exists := res.Snapshot.Entries["tmp.txt"]; exists {
-		t.Fatalf("final workload snapshot: tmp.txt still exists after rename")
-	}
-	if rec.OOBWriteAttempts() != 0 {
-		t.Fatalf("recorded %d out-of-bounds write attempts", rec.OOBWriteAttempts())
-	}
-
-	events := rec.Events()
-	cutV1 := findMarkerEventIndex(t, events, "after_v1")
-	cutV2 := findMarkerEventIndex(t, events, "after_atomic_rename")
-	if cutV1 == 0 || cutV2 <= cutV1 {
-		t.Fatalf("expected recorded events before each durability marker, got cutV1=%d cutV2=%d", cutV1, cutV2)
-	}
-	if !hasSyncEvent(events[:cutV1]) {
-		t.Fatalf("expected at least one Sync barrier before %q (events[:%d])", "after_v1", cutV1)
-	}
-	if !hasSyncEvent(events[cutV1:cutV2]) {
-		t.Fatalf("expected at least one Sync barrier between %q and %q (events[%d:%d])", "after_v1", "after_atomic_rename", cutV1, cutV2)
-	}
-
-	// Sample prefixes across the full event stream (all events if <= 64, else
-	// evenly strided + all Sync barriers and durability markers).
-	stride := 1
-	if len(events) > 64 {
-		stride = len(events) / 64
-	}
-	tmpDir := t.TempDir()
-	implPath := filepath.Join(tmpDir, "crash_impl.ext4")
-	rawPath := filepath.Join(tmpDir, "crash_raw.ext4")
-	defer removeFileIgnoreErr(implPath)
-	defer removeFileIgnoreErr(rawPath)
-
-	for i := 0; i <= len(events); i++ {
-		isBarrier := i > 0 && i <= len(events) && events[i-1].Kind == EventSync
-		if i%stride != 0 && !isBarrier && i != cutV1 && i != cutV2 && i != len(events) {
-			continue
-		}
-		label := fmt.Sprintf("prefix_%d", i)
-		crashImg := MaterializePrefix(baseBytes, events, i)
-		implSnap := verifyCrashImage(t, dr, r.Oracle, implPath, rawPath, label, crashImg)
-		switch {
-		case i == cutV1:
-			requireFileHash(t, label, implSnap, "durable.txt", v1Hash)
-		case i > cutV1 && i < cutV2:
-			requireFileHash(t, label, implSnap, "durable.txt", v1Hash, v2Hash)
-		case i >= cutV2:
-			requireFileHash(t, label, implSnap, "durable.txt", v2Hash)
-			if _, exists := implSnap.Entries["tmp.txt"]; exists {
-				t.Fatalf("%s: tmp.txt reappeared after durable rename", label)
-			}
-		}
-	}
-
-	// Verify intra-epoch reordered subsets across early epochs and at both
-	// durability marker epochs. Mask 0 drops all unsynced writes in the target
-	// epoch, verifying that everything needed at each marker was synced before
-	// the marker executed.
-	v1Epoch := events[cutV1].Epoch
-	v2Epoch := events[cutV2].Epoch
-	for _, ep := range sampleCrashEpochs(rec.Epochs(), v1Epoch, v2Epoch) {
-		for _, mask := range []uint64{0x0, 0x1, 0x2, 0x5, 0xa} {
-			label := fmt.Sprintf("reorder_ep%d_m%x", ep, mask)
-			crashImg := MaterializeReordered(baseBytes, events, ep, mask)
-			implSnap := verifyCrashImage(t, dr, r.Oracle, implPath, rawPath, label, crashImg)
-			switch {
-			case ep >= v2Epoch:
-				requireFileHash(t, label, implSnap, "durable.txt", v2Hash)
-				if _, exists := implSnap.Entries["tmp.txt"]; exists {
-					t.Fatalf("%s: tmp.txt reappeared after durable rename", label)
-				}
-			case ep == v1Epoch && mask == 0:
-				requireFileHash(t, label, implSnap, "durable.txt", v1Hash)
-			case ep >= v1Epoch:
-				requireFileHash(t, label, implSnap, "durable.txt", v1Hash, v2Hash)
-			}
-		}
-	}
-
-	// Tear a 4 KiB block write past the primary superblock (e.g. a JBD2
-	// journal or metadata block) at a 512-byte sector boundary in each phase
-	// so CSUM_V3 must detect the torn block and cleanly roll back.
-	verifyTornBlockPhase(t, dr, r.Oracle, implPath, rawPath, baseBytes, events, 0, cutV1, cutV1, cutV2, v1Hash, v2Hash)
-	verifyTornBlockPhase(t, dr, r.Oracle, implPath, rawPath, baseBytes, events, cutV1+1, cutV2, cutV1, cutV2, v1Hash, v2Hash)
-	verifyTornBlockPhase(t, dr, r.Oracle, implPath, rawPath, baseBytes, events, cutV2+1, len(events), cutV1, cutV2, v1Hash, v2Hash)
 }
 
 func verifyCrashImage(t *testing.T, dr DeviceRunner, oracle Backend, implPath, rawPath, label string, crashBytes []byte) *TreeSnapshot {
@@ -1225,28 +1116,6 @@ func sampleCrashEpochs(totalEpochs int, mustInclude ...int) []int {
 	return epochs
 }
 
-func verifyTornBlockPhase(t *testing.T, dr DeviceRunner, oracle Backend, implPath, rawPath string, baseBytes []byte, events []IOEvent, start, end int, cutV1, cutV2 int, v1Hash, v2Hash string) {
-	t.Helper()
-	for i := start; i < end && i < len(events); i++ {
-		ev := events[i]
-		if ev.Kind != EventWrite || ev.Offset < 4096 || len(ev.Data) != 4096 {
-			continue
-		}
-		label := fmt.Sprintf("torn_%d", i)
-		crashImg := MaterializeTornBlock(baseBytes, events, i, 512)
-		implSnap := verifyCrashImage(t, dr, oracle, implPath, rawPath, label, crashImg)
-		if i > cutV2 {
-			requireFileHash(t, label, implSnap, "durable.txt", v2Hash)
-			if _, exists := implSnap.Entries["tmp.txt"]; exists {
-				t.Fatalf("%s: tmp.txt reappeared after durable rename", label)
-			}
-		} else if i > cutV1 {
-			requireFileHash(t, label, implSnap, "durable.txt", v1Hash, v2Hash)
-		}
-		return
-	}
-}
-
 func removeFileIgnoreErr(path string) {
 	_ = os.Remove(path)
 }
@@ -1312,9 +1181,16 @@ func (s *fuzzerSeedSubtest) run(t *testing.T) {
 }
 
 // RunSeededDifferentialFuzzer runs deterministic seeded random POSIX workloads
-// against Oracle and Impl, shrinking any divergence to a minimal reproducer.
+// for clean execution, bidirectional dirty-journal replay, and crash-cut
+// recovery, shrinking clean divergences to a minimal reproducer.
 func (r *SuiteRunner) RunSeededDifferentialFuzzer(t *testing.T) {
 	RequireCaps(t, r.Impl, r.ExpectedCaps, CapFormat|CapRead|CapExtentWrite|CapNamespace)
+	t.Run("CleanDifferential", r.runCleanDifferentialFuzz)
+	t.Run("JournalDifferential", r.runBidirectionalDirtyFuzz)
+	t.Run("CrashCutDifferential", r.runCrashCutDifferentialFuzz)
+}
+
+func (r *SuiteRunner) runCleanDifferentialFuzz(t *testing.T) {
 	if r.Oracle == nil || r.Oracle.Caps()&CapNamespace == 0 {
 		t.Skip("no writable oracle backend configured")
 	}
