@@ -61,7 +61,7 @@ go_test(
         ":prewarmer_binary",
         "//:release",
     ],
-    # Rootless `runsc do` cannot run in the default BuildBuddy containers.
-    privileged = True,
+    # The test runs rootless `runsc do`, which creates user namespaces.
+    namespaces = True,
     deps = ["//pkg/test/testutil"],
 )
