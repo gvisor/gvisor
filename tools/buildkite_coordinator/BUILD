@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_binary")
+load("//tools:defs.bzl", "go_binary", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -13,6 +13,7 @@ go_binary(
         "github.go",
         "identity.go",
         "impersonate.go",
+        "job_timeout.go",
         "main.go",
         "metrics.go",
         "ratelimit.go",
@@ -42,5 +43,14 @@ go_binary(
         "@org_golang_google_api//secretmanager/v1:go_default_library",
         "@org_golang_google_grpc//codes:go_default_library",
         "@org_golang_google_grpc//status:go_default_library",
+    ],
+)
+
+go_test(
+    name = "buildkite_coordinator_test",
+    size = "small",
+    srcs = [
+        "job_timeout.go",
+        "job_timeout_test.go",
     ],
 )
