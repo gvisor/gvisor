@@ -15,7 +15,10 @@
 #ifndef GVISOR_TEST_SYSCALLS_LINUX_SOCKET_INET_LOOPBACK_TEST_PARAMS_H_
 #define GVISOR_TEST_SYSCALLS_LINUX_SOCKET_INET_LOOPBACK_TEST_PARAMS_H_
 
+#include <string>
+
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "test/util/socket_util.h"
 
 namespace gvisor {

@@ -25,6 +25,7 @@
 #include <memory>
 
 #include "gtest/gtest.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "test/util/logging.h"

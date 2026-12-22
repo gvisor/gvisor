@@ -16,6 +16,7 @@
 #define GVISOR_TEST_UTIL_EVENTFD_UTIL_H_
 #include <asm/unistd.h>
 #include <sys/eventfd.h>
+#include <unistd.h>
 
 #include <cerrno>
 

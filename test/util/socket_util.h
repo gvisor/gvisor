@@ -16,6 +16,7 @@
 #define GVISOR_TEST_SYSCALLS_SOCKET_TEST_UTIL_H_
 
 #include <errno.h>
+#include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip6.h>
 #include <netinet/ip_icmp.h>
