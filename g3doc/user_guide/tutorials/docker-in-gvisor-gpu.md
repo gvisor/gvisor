@@ -106,6 +106,44 @@ $ docker run --rm --device nvidia.com/gpu=0 ubuntu nvidia-smi -L
 GPU 0: Tesla T4 (UUID: GPU-eb6a5ae0-551d-6d38-f47a-e0280fece4cc)
 ```
 
+## Run a PyTorch workload
+
+The PyTorch image uses approximately 9 GB of the `tmpfs` mount at
+`/var/lib/docker`. Stop the sandbox and start it again with a larger
+`DOCKER_TMPFS_SIZE`, for example `12G`.
+
+In the sandbox, write a script that trains a small model on the GPU, and run it
+in a PyTorch container:
+
+```shell
+$ cat > train.py <<'EOF'
+import torch
+from torch import nn
+
+dev = torch.device("cuda")
+print(torch.cuda.get_device_name(0))
+torch.manual_seed(0)
+x = torch.randn(4096, 64, device=dev)
+y = x.sum(dim=1, keepdim=True)
+model = nn.Sequential(nn.Linear(64, 128), nn.ReLU(), nn.Linear(128, 1)).to(dev)
+opt = torch.optim.Adam(model.parameters(), lr=1e-2)
+for step in range(301):
+    loss = nn.functional.mse_loss(model(x), y)
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+    if step % 100 == 0:
+        print(f"step {step} loss {loss.item():.4f}")
+EOF
+$ docker run --rm --gpus all -v "$PWD/train.py:/train.py:ro" \
+    pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime python /train.py
+Tesla T4
+step 0 loss 62.5204
+step 100 loss 0.0180
+step 200 loss 0.0055
+step 300 loss 0.0023
+```
+
 ## Use your own image
 
 An image for the sandbox must obey these rules:
