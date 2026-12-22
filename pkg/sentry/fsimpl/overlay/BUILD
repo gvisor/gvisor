@@ -46,6 +46,13 @@ declare_mutex(
 )
 
 declare_mutex(
+    name = "cache_mutex",
+    out = "cache_mutex.go",
+    package = "overlay",
+    prefix = "cache",
+)
+
+declare_mutex(
     name = "dir_cache_mutex",
     out = "dir_cache_mutex.go",
     package = "overlay",
@@ -126,13 +133,27 @@ go_template_instance(
     },
 )
 
+go_template_instance(
+    name = "dentry_list",
+    out = "dentry_list.go",
+    package = "overlay",
+    prefix = "dentry",
+    template = "//pkg/ilist:generic_list",
+    types = {
+        "Element": "*dentry",
+        "Linker": "*dentry",
+    },
+)
+
 go_library(
     name = "overlay",
     srcs = [
         "ancestry_rwmutex.go",
+        "cache_mutex.go",
         "copy_up.go",
         "create_creds_mutex.go",
         "data_rwmutex.go",
+        "dentry_list.go",
         "dev_mutex.go",
         "dir_cache_mutex.go",
         "dir_fd_mutex.go",
@@ -178,7 +199,10 @@ go_library(
 go_test(
     name = "overlay_test",
     size = "small",
-    srcs = ["save_restore_test.go"],
+    srcs = [
+        "dcache_test.go",
+        "save_restore_test.go",
+    ],
     embed = [":overlay"],
     deps = [
         "//pkg/abi/linux",
@@ -186,7 +210,9 @@ go_test(
         "//pkg/errors/linuxerr",
         "//pkg/fspath",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/tmpfs",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/pgalloc",
         "//pkg/sentry/vfs",
     ],
 )

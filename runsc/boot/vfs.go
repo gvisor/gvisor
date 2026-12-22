@@ -611,6 +611,13 @@ func (c *containerMounter) createMountNamespace(ctx context.Context, conf *confi
 
 	ioFD := c.goferFDs.remove()
 
+	// When a global --dcache budget is configured (>= 0), disable per-mount
+	// overlay caching so overlaid submounts cannot pin lower dentries (and
+	// directfs host FDs) outside the global cache budget.
+	if conf.DCache >= 0 {
+		overlay.SetDentryCacheDisabled(true)
+	}
+
 	var (
 		fsName string
 		opts   *vfs.MountOptions

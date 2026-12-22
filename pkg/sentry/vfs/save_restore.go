@@ -115,6 +115,12 @@ func (vfs *VirtualFilesystem) PrepareSave(ctx context.Context, opts PrepareSaveO
 		}
 	}()
 	vfs.detachDeletedLandlockObjects(ctx, fss)
+	// Prepare filesystems in descending stacking depth so stacked filesystems
+	// (such as overlayfs) drain cached dentries and release references on
+	// underlying layers before those layers run PrepareSave.
+	slices.SortFunc(fss, func(a, b *Filesystem) int {
+		return cmp.Compare(filesystemStackDepth(b), filesystemStackDepth(a))
+	})
 	for _, fs := range fss {
 		if ext, ok := fs.impl.(FilesystemImplSaveRestoreExtension); ok {
 			if err := ext.PrepareSave(ctx, opts); err != nil {
