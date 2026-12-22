@@ -21,11 +21,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +38,125 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// fakeRunscEnv is set when the test binary runs as a fake runsc. Its value
+// is a fakeRunsc in JSON.
+const fakeRunscEnv = "RUNSCCMD_TEST_FAKE_RUNSC"
+
+// fakeRunsc tells the test binary what to do when it runs as a fake runsc.
+// It always exits with status 0.
+type fakeRunsc struct {
+	// ArgsFile, if set, gets the arguments, separated by spaces.
+	ArgsFile string `json:",omitempty"`
+
+	// StdinFile, if set, gets the standard input.
+	StdinFile string `json:",omitempty"`
+
+	// StartedDir, if set, gets an empty file named after the process ID.
+	StartedDir string `json:",omitempty"`
+
+	// DoneFile, if set, is a file to wait for before exiting.
+	DoneFile string `json:",omitempty"`
+
+	// Stdout and Stderr are written to the standard output and error.
+	Stdout string `json:",omitempty"`
+	Stderr string `json:",omitempty"`
+
+	// Orphan starts a child that keeps the standard output open for a
+	// minute after the fake runsc exits.
+	Orphan bool `json:",omitempty"`
+
+	// Sleep makes the fake runsc sleep for a minute.
+	Sleep bool `json:",omitempty"`
+}
+
+// run does what f says.
+func (f *fakeRunsc) run() error {
+	if f.Sleep {
+		time.Sleep(time.Minute)
+		return nil
+	}
+	if f.ArgsFile != "" {
+		if err := os.WriteFile(f.ArgsFile, []byte(strings.Join(os.Args[1:], " ")+"\n"), 0o644); err != nil {
+			return err
+		}
+	}
+	if f.StdinFile != "" {
+		stdin, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(f.StdinFile, stdin, 0o644); err != nil {
+			return err
+		}
+	}
+	if f.StartedDir != "" {
+		if err := os.WriteFile(filepath.Join(f.StartedDir, strconv.Itoa(os.Getpid())), nil, 0o644); err != nil {
+			return err
+		}
+	}
+	if f.DoneFile != "" {
+		for {
+			if _, err := os.Stat(f.DoneFile); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if f.Orphan {
+		child, err := json.Marshal(fakeRunsc{Sleep: true})
+		if err != nil {
+			return err
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		cmd := exec.Command(exe)
+		cmd.Env = append(os.Environ(), fakeRunscEnv+"="+string(child))
+		cmd.Stdout = os.Stdout
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+	}
+	if _, err := io.WriteString(os.Stdout, f.Stdout); err != nil {
+		return err
+	}
+	_, err := io.WriteString(os.Stderr, f.Stderr)
+	return err
+}
+
+// command returns the path of a fake runsc that does what f says, for the
+// rest of the test.
+func (f fakeRunsc) command(t *testing.T) string {
+	t.Helper()
+	b, err := json.Marshal(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(fakeRunscEnv, string(b))
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exe
+}
+
+func TestMain(m *testing.M) {
+	if v, ok := os.LookupEnv(fakeRunscEnv); ok {
+		var f fakeRunsc
+		if err := json.Unmarshal([]byte(v), &f); err != nil {
+			fmt.Fprintf(os.Stderr, "fake runsc: %v\n", err)
+			os.Exit(1)
+		}
+		if err := f.run(); err != nil {
+			fmt.Fprintf(os.Stderr, "fake runsc: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
 // TestRunscUpdateCLI verifies Update runs the OCI update flow: JSON resources on
 // stdin and "update --resources - <id>" in argv (same contract as go-runc).
 func TestRunscUpdateCLI(t *testing.T) {
@@ -43,15 +164,7 @@ func TestRunscUpdateCLI(t *testing.T) {
 	dir := t.TempDir()
 	argsLog := filepath.Join(dir, "args.txt")
 	stdinLog := filepath.Join(dir, "stdin.txt")
-	script := filepath.Join(dir, "fake-runsc")
-	scriptBody := fmt.Sprintf(`#!/bin/sh
-printf '%%s\n' "$*" >%q
-cat >%q
-exit 0
-`, argsLog, stdinLog)
-	if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	script := fakeRunsc{ArgsFile: argsLog, StdinFile: stdinLog}.command(t)
 
 	limit := int64(4096)
 	wantRes := &specs.LinuxResources{
@@ -101,12 +214,8 @@ exit 0
 // while the caller is still unmarshaling it.
 func TestCmdOutputDoesNotAliasPooledBuffer(t *testing.T) {
 	dir := t.TempDir()
-	script := filepath.Join(dir, "fake-runsc")
 	const want = "original output"
-	scriptBody := fmt.Sprintf("#!/bin/sh\nprintf '%%s' %q\n", want)
-	if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	script := fakeRunsc{Stdout: want}.command(t)
 
 	r := &Runsc{Command: script, Root: filepath.Join(dir, "root")}
 	out, _, err := cmdOutput(r.command(t.Context(), "state", "cid-1"), true)
@@ -132,10 +241,7 @@ func TestCmdOutputDoesNotAliasPooledBuffer(t *testing.T) {
 // TestCmdOutputSeparateStderr verifies the non-combined path also copies.
 func TestCmdOutputSeparateStderr(t *testing.T) {
 	dir := t.TempDir()
-	script := filepath.Join(dir, "fake-runsc")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'out'\nprintf 'err' >&2\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	script := fakeRunsc{Stdout: "out", Stderr: "err"}.command(t)
 
 	r := &Runsc{Command: script, Root: filepath.Join(dir, "root")}
 	stdout, stderr, err := cmdOutput(r.command(t.Context(), "state", "cid-1"), false)
@@ -165,10 +271,7 @@ func TestCommandWaitDelayUnblocksWait(t *testing.T) {
 	waitDelay = 200 * time.Millisecond
 	t.Cleanup(func() { waitDelay = old })
 
-	fake := filepath.Join(t.TempDir(), "fake-runsc")
-	if err := os.WriteFile(fake, []byte("#!/bin/sh\nsleep 60 &\nexit 0\n"), 0o755); err != nil {
-		t.Fatalf("failed to write fake runsc: %v", err)
-	}
+	fake := fakeRunsc{Orphan: true}.command(t)
 
 	r := &Runsc{Command: fake}
 	start := time.Now()
@@ -223,16 +326,12 @@ func TestWaitSurvivesLockedThreadExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	doneFile := filepath.Join(dir, "done")
-	script := filepath.Join(dir, "fake-runsc")
 	const wantStatus = 7
-	scriptBody := fmt.Sprintf(`#!/bin/sh
-touch %q/$$
-while [ ! -e %q ]; do sleep 0.01; done
-printf '{"exitStatus":%d}'
-`, startedDir, doneFile, wantStatus)
-	if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	script := fakeRunsc{
+		StartedDir: startedDir,
+		DoneFile:   doneFile,
+		Stdout:     fmt.Sprintf(`{"exitStatus":%d}`, wantStatus),
+	}.command(t)
 
 	// With one P, the waits may all fork from the main thread, which Go
 	// never ends.
@@ -268,7 +367,7 @@ printf '{"exitStatus":%d}'
 		}()
 	}
 	t.Cleanup(func() {
-		// Let the scripts exit even if the test fails early.
+		// Let the fake runscs exit even if the test fails early.
 		os.WriteFile(doneFile, nil, 0o644)
 		wg.Wait()
 	})
@@ -372,10 +471,7 @@ func TestPdeathsigCommandsStartOffCallerThread(t *testing.T) {
 	dir := t.TempDir()
 	// Exec creates a temporary file in XDG_RUNTIME_DIR.
 	t.Setenv("XDG_RUNTIME_DIR", dir)
-	script := filepath.Join(dir, "fake-runsc")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	script := fakeRunsc{}.command(t)
 	m := &tidMonitor{}
 	oldMonitor := Monitor
 	Monitor = &LogMonitor{Next: m}
@@ -509,10 +605,7 @@ func (reapInStartMonitor) Wait(_ *exec.Cmd, ec chan runc.Exit) (int, error) {
 // the monitor reaps the command before or after the goroutine sees the exit.
 func TestPdeathsigStartGoroutinesExit(t *testing.T) {
 	dir := t.TempDir()
-	script := filepath.Join(dir, "fake-runsc")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	script := fakeRunsc{}.command(t)
 	oldMonitor := Monitor
 	t.Cleanup(func() { Monitor = oldMonitor })
 
@@ -583,10 +676,7 @@ func TestStartErrorWithPdeathsig(t *testing.T) {
 		t.Fatalf("Kill with a missing runsc binary did not return")
 	}
 
-	script := filepath.Join(dir, "fake-runsc")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	script := fakeRunsc{}.command(t)
 	r := &Runsc{
 		Command:      script,
 		Root:         filepath.Join(dir, "root"),
