@@ -27,7 +27,8 @@ const implementedCaps = ext4test.CapSuperblockCsum |
 	ext4test.CapWireCodecs |
 	ext4test.CapFormat |
 	ext4test.CapRead |
-	ext4test.CapJBD2Replay
+	ext4test.CapJBD2Replay |
+	ext4test.CapJBD2Commit
 
 type pkgExt4Backend struct{}
 
