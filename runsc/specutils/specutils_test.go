@@ -1470,6 +1470,16 @@ func TestNSPath(t *testing.T) {
 	}
 }
 
+// skipWithoutNamespaces is testutil.SkipWithoutNamespaces, which this package
+// cannot import because testutil imports specutils.
+func skipWithoutNamespaces(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("GVISOR_TEST_REQUIRE_NAMESPACES") == "1" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 	if os.Getuid() != 0 {
 		cmd := exec.Command("/proc/self/exe", "-test.run=^TestApplyNSRestoresThreadNamespace$", "-test.v")
@@ -1494,7 +1504,7 @@ func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS) {
-				t.Skipf("user namespace unsupported: %v", err)
+				skipWithoutNamespaces(t, "user namespace unsupported: %v", err)
 			}
 			t.Fatalf("subtest in userns failed (%v):\n%s", err, out)
 		}
@@ -1528,7 +1538,7 @@ func TestApplyNSRestoresThreadNamespace(t *testing.T) {
 	// thread group leader's namespace at /proc/self/ns/net.
 	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
 		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS) {
-			t.Skipf("unshare(CLONE_NEWNET): %v", err)
+			skipWithoutNamespaces(t, "unshare(CLONE_NEWNET): %v", err)
 		}
 		t.Fatalf("unshare(CLONE_NEWNET): %v", err)
 	}
