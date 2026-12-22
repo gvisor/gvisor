@@ -156,10 +156,11 @@ func uvmIoctl(ctx context.Context, nvp *nvproxy, hostFD int32, fd *uvmFD, toolsF
 		cmd:             cmd,
 		ioctlParamsAddr: argPtr,
 	}
-	result, err := nvp.abi.uvmIoctl[cmd].handle(&ui)
+	handler := nvp.abi.uvmIoctl[cmd]
+	result, err := handler.handle(&ui)
 	if err != nil {
 		if handleErr, ok := err.(*errHandler); ok {
-			ctx.Warningf("nvproxy: %v for uvm ioctl %d = %#x", handleErr, cmd, cmd)
+			ctx.Warningf("nvproxy: %v for uvm ioctl %d = %#x (requiredCaps=[%v])", handleErr, cmd, cmd, handler.capSet)
 			return 0, linuxerr.EINVAL
 		}
 	}

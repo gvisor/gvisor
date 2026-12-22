@@ -251,10 +251,11 @@ func (fd *frontendFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, 
 	result, err := fd.dev.nvp.abi.frontendIoctl[nr].handle(&fi)
 	if err != nil {
 		if handleErr, ok := err.(*errHandler); ok {
+			capSet := fd.dev.nvp.abi.frontendIoctl[fi.nr].capSet
 			if fi.nr != nr {
-				fi.ctx.Warningf("nvproxy: %v for frontend ioctl %d == %#x (argSize=%d) in transfer (cmd=%#x)", handleErr, fi.nr, fi.nr, fi.ioctlParamsSize, cmd)
+				fi.ctx.Warningf("nvproxy: %v for frontend ioctl %d == %#x (argSize=%d, requiredCaps=[%v]) in transfer (cmd=%#x)", handleErr, fi.nr, fi.nr, fi.ioctlParamsSize, capSet, cmd)
 			} else {
-				fi.ctx.Warningf("nvproxy: %v for frontend ioctl %d == %#x (argSize=%d, cmd=%#x)", handleErr, nr, nr, argSize, cmd)
+				fi.ctx.Warningf("nvproxy: %v for frontend ioctl %d == %#x (argSize=%d, requiredCaps=[%v], cmd=%#x)", handleErr, nr, nr, argSize, capSet, cmd)
 			}
 			return 0, linuxerr.EINVAL
 		}
@@ -1066,10 +1067,11 @@ func rmControl(fi *frontendIoctlState) (uintptr, error) {
 	// - Add symbol definition to //pkg/abi/nvgpu. Parameter type definition is
 	// only required for non-simple commands.
 	// - Add handling below.
-	result, err := fi.fd.dev.nvp.abi.controlCmd[ioctlParams.Cmd].handle(fi, &ioctlParams)
+	handler := fi.fd.dev.nvp.abi.controlCmd[ioctlParams.Cmd]
+	result, err := handler.handle(fi, &ioctlParams)
 	if err != nil {
 		if handleErr, ok := err.(*errHandler); ok {
-			fi.ctx.Warningf("nvproxy: %v for control command %#x (paramsSize=%d)", handleErr, ioctlParams.Cmd, ioctlParams.ParamsSize)
+			fi.ctx.Warningf("nvproxy: %v for control command %#x (paramsSize=%d, requiredCaps=[%v])", handleErr, ioctlParams.Cmd, ioctlParams.ParamsSize, handler.capSet)
 			// See src/nvidia/src/libraries/resserv/src/rs_resource.c:resControlLookup_IMPL()
 			// when pEntry is null.
 			ioctlParams.Status = nvgpu.NV_ERR_NOT_SUPPORTED
@@ -1444,10 +1446,11 @@ func rmAlloc(fi *frontendIoctlState) (uintptr, error) {
 	// sessionAddDependant(), or sessionAddDependency(), which need to be
 	// mirrored by dependencies in the call to nvproxy.objAddLocked().
 	// - Add handling below.
-	result, err := fi.fd.dev.nvp.abi.allocationClass[ioctlParams.HClass].handle(fi, &ioctlParams, isNVOS64)
+	handler := fi.fd.dev.nvp.abi.allocationClass[ioctlParams.HClass]
+	result, err := handler.handle(fi, &ioctlParams, isNVOS64)
 	if err != nil {
 		if handleErr, ok := err.(*errHandler); ok {
-			fi.ctx.Warningf("nvproxy: %v for allocation class %v", handleErr, ioctlParams.HClass)
+			fi.ctx.Warningf("nvproxy: %v for allocation class %v (requiredCaps=[%v])", handleErr, ioctlParams.HClass, handler.capSet)
 			// Compare
 			// src/nvidia/src/kernel/rmapi/alloc_free.c:serverAllocResourceUnderLock(),
 			// when RsResInfoByExternalClassId() is null.

@@ -191,7 +191,7 @@ func Init() {
 				frontendIoctl: map[uint32]frontendIoctlHandler{
 					nvgpu.NV_ESC_CARD_INFO:                     feHandler(frontendIoctlBytes, compUtil), // nv_ioctl_card_info_t array
 					nvgpu.NV_ESC_CHECK_VERSION_STR:             feHandler(frontendIoctlSimpleNoStatus[nvgpu.RMAPIVersion], compUtil),
-					nvgpu.NV_ESC_IOCTL_XFER_CMD:                feHandler(frontendIoctlXfer, nvconf.ValidCapabilities),
+					nvgpu.NV_ESC_IOCTL_XFER_CMD:                feHandler(frontendIoctlXfer, nvconf.SupportedDriverCaps),
 					nvgpu.NV_ESC_ATTACH_GPUS_TO_FD:             feHandler(frontendIoctlBytes, compUtil), // NvU32 array containing GPU IDs
 					nvgpu.NV_ESC_SYS_PARAMS:                    feHandler(frontendIoctlSimpleNoStatus[nvgpu.IoctlSysParams], compUtil),
 					nvgpu.NV_ESC_RM_DUP_OBJECT:                 feHandler(rmDupObject, compUtil),
