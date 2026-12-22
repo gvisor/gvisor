@@ -410,6 +410,9 @@ type Config struct {
 	// LandlockMode.
 	Landlock LandlockMode `flag:"landlock"`
 
+	// ClockSource selects how the sandbox reads the time. See ClockSource.
+	ClockSource ClockSource `flag:"clock-source"`
+
 	// DirectFS sets up the sandbox to directly access/mutate the filesystem from
 	// the sentry. Sentry runs with escalated privileges. Gofer process still
 	// exists, but is mostly idle. Not supported in rootless mode.
@@ -2366,4 +2369,85 @@ func (n *NetgoferMode) Set(v string) error {
 		return fmt.Errorf("invalid netgofer mode %q (must be one of: off, proxy, proxy-loopback)", v)
 	}
 	return nil
+}
+
+// ClockSource selects how the sandbox reads the time.
+type ClockSource int
+
+// ClockSource values.
+const (
+	// ClockSourceAuto selects ClockSourceHost if the host VDSO makes a
+	// system call to read CLOCK_MONOTONIC, and ClockSourceCounter otherwise.
+	// On KVM, it always selects ClockSourceCounter. See Resolve.
+	ClockSourceAuto ClockSource = iota
+
+	// ClockSourceCounter computes the time from the CPU cycle counter,
+	// calibrated against the host clocks. The VDSO computes the time
+	// without system calls. If the counter is not synchronized across
+	// CPUs, the clocks can go backward when a thread moves to another CPU.
+	ClockSourceCounter
+
+	// ClockSourceHost reads the host clocks for every read of the time. The
+	// VDSO makes system calls.
+	ClockSourceHost
+)
+
+// Resolve returns the clock source that applies on platform. If c is
+// ClockSourceAuto, it calls hostVDSOReadsClock, which reports whether the host
+// VDSO reads CLOCK_MONOTONIC without a system call and whether this is known.
+// The result is never ClockSourceAuto.
+func (c ClockSource) Resolve(platform string, hostVDSOReadsClock func() (reads, known bool)) ClockSource {
+	if c != ClockSourceAuto {
+		return c
+	}
+	// TODO(gvisor.dev/issue/18854): Measure clock_gettime and the Sentry's reads
+	// of the time with ClockSourceHost on KVM, and select ClockSourceHost on
+	// KVM if the cost is acceptable.
+	if platform == "kvm" {
+		return ClockSourceCounter
+	}
+	if reads, known := hostVDSOReadsClock(); known && !reads {
+		return ClockSourceHost
+	}
+	return ClockSourceCounter
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (c *ClockSource) Set(v string) error {
+	switch v {
+	case "auto":
+		*c = ClockSourceAuto
+	case "counter":
+		*c = ClockSourceCounter
+	case "host":
+		*c = ClockSourceHost
+	default:
+		return fmt.Errorf("invalid clock source %q (must be one of: auto, counter, host)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to c.
+// Useful in flag declaration line.
+func (c ClockSource) Ptr() *ClockSource {
+	return &c
+}
+
+// Get implements flag.Getter.
+func (c *ClockSource) Get() any {
+	return *c
+}
+
+// String implements flag.Value.
+func (c ClockSource) String() string {
+	switch c {
+	case ClockSourceAuto:
+		return "auto"
+	case ClockSourceCounter:
+		return "counter"
+	case ClockSourceHost:
+		return "host"
+	default:
+		panic(fmt.Sprintf("invalid clock source %d", c))
+	}
 }

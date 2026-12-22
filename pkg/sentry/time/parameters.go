@@ -89,7 +89,7 @@ func muldiv64(value, multiplier, divisor uint64) (uint64, bool)
 func (p Parameters) ComputeTime(nowCycles TSCValue) (int64, bool) {
 	diffCycles := nowCycles - p.BaseCycles
 	if diffCycles < 0 {
-		log.Warningf("now cycles %v < base cycles %v", nowCycles, p.BaseCycles)
+		logCyclesBeforeBase(p, nowCycles)
 		diffCycles = 0
 	}
 
@@ -221,6 +221,22 @@ func errorAdjust(prevParams Parameters, newParams Parameters, now TSCValue) (Par
 	errorNS := ReferenceNS(oldNowNS - newNowNS)
 
 	return adjusted, errorNS, nil
+}
+
+// logCyclesBeforeBase logs that nowCycles is before p.BaseCycles. Like
+// logErrorAdjustment, it does not log differences of less than a
+// millisecond, and logs at warning only differences of 5 milliseconds or
+// more.
+func logCyclesBeforeBase(p Parameters, nowCycles TSCValue) {
+	ns, ok := muldiv64(uint64(p.BaseCycles-nowCycles), uint64(time.Second.Nanoseconds()), p.Frequency)
+	switch {
+	case ok && ns < uint64(time.Millisecond.Nanoseconds()):
+		return
+	case ok && ns < uint64(5*time.Millisecond.Nanoseconds()):
+		log.Infof("now cycles %v < base cycles %v", nowCycles, p.BaseCycles)
+	default:
+		log.Warningf("now cycles %v < base cycles %v", nowCycles, p.BaseCycles)
+	}
 }
 
 // logErrorAdjustment logs the clock error and associated error correction

@@ -1420,6 +1420,18 @@ syscall_test(
     test = "//test/syscalls/linux:vdso_clock_gettime_test",
 )
 
+# Run with each clock source on every host, whichever one auto selects.
+[
+    syscall_test(
+        size = "medium",
+        allow_native = False,
+        args = ["--clock-source=" + source],
+        save = False,
+        test = "//test/syscalls/linux:vdso_clock_gettime_%s_test" % source,
+    )
+    for source in ("counter", "host")
+]
+
 syscall_test(
     test = "//test/syscalls/linux:vdso_test",
 )
