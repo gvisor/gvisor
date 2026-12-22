@@ -17,6 +17,8 @@ go_test(
         "//test/trace/workload",
     ],
     embed = [":trace"],
+    # The test runs rootless runsc, which creates user namespaces.
+    namespaces = True,
     deps = [
         "//pkg/sentry/seccheck",
         "//pkg/sentry/seccheck/points:points_go_proto",
