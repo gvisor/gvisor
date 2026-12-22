@@ -1309,6 +1309,82 @@ func TestCheckpointRestoreExecKilled(t *testing.T) {
 	}
 }
 
+// TestCheckpointRestoreGoferKilled checks that a restored container is
+// killed when its gofer dies.
+func TestCheckpointRestoreGoferKilled(t *testing.T) {
+	spec, conf := sleepSpecConf(t)
+	_, bundleDir, cu, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cu()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	destroyCont := cleanup.Make(func() {
+		if err := cont.Destroy(); err != nil {
+			t.Errorf("error destroying container: %v", err)
+		}
+	})
+	defer destroyCont.Clean()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("error chmoding file: %q, %v", dir, err)
+	}
+	if err := cont.Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
+		t.Fatalf("error checkpointing container: %v", err)
+	}
+	destroyCont.Release()
+	if err := cont.Destroy(); err != nil {
+		t.Fatalf("error destroying container: %v", err)
+	}
+
+	cont2, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer func() {
+		if err := cont2.Destroy(); err != nil {
+			t.Errorf("error destroying restored container: %v", err)
+		}
+	}()
+	if err := cont2.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		t.Fatalf("error restoring container: %v", err)
+	}
+	expectedPL := []*controlapi.Process{
+		newProcessBuilder().Cmd("sleep").PID(1).Process(),
+	}
+	if err := waitForProcessList(cont2, expectedPL); err != nil {
+		t.Fatalf("error waiting for restored process: %v", err)
+	}
+
+	if err := unix.Kill(cont2.GoferPid.Load(), unix.SIGKILL); err != nil {
+		t.Fatalf("unix.Kill(%d, SIGKILL): %v", cont2.GoferPid.Load(), err)
+	}
+	ws, err := cont2.Wait()
+	if err != nil {
+		t.Fatalf("error waiting for container: %v", err)
+	}
+	if !ws.Signaled() || ws.Signal() != unix.SIGKILL {
+		t.Fatalf("container exited with %v, want SIGKILL", ws)
+	}
+}
+
 // TestCheckpointRestoreHostSocket tests that a host Unix socket passed to the
 // container works after restore, when its host FD number in the sandbox
 // changes.
