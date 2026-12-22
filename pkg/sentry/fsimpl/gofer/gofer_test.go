@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -268,6 +269,83 @@ func TestFilesystemSyncHandlelessDentries(t *testing.T) {
 	}
 }
 
+// TestFilesystemSyncWithoutHostFDs verifies that one filesystem.Sync call sends
+// at most one FSync RPC at a time, and that it syncs all files after an error.
+func TestFilesystemSyncWithoutHostFDs(t *testing.T) {
+	ctx, _, connImpl, _, root := mountTestLisafsFS(t, lisafs.Statx{})
+	rootInode := root.Dentry().Impl().(*dentry).inode.impl.(*lisafsInode)
+	client := rootInode.controlFD.Client()
+
+	fs := filesystem{client: client}
+	openFD := func() lisafs.ClientFD {
+		openFD, hostFD, err := rootInode.controlFD.OpenAt(ctx, unix.O_RDONLY)
+		if err != nil {
+			t.Fatalf("OpenAt: %v", err)
+		}
+		if hostFD >= 0 {
+			t.Fatalf("OpenAt donated a host FD")
+		}
+		return client.NewFD(openFD)
+	}
+	const numDentries = 8
+	inodes := make([]lisafsInode, numDentries)
+	dentries := make([]dentry, numDentries)
+	for i := range numDentries {
+		inodes[i] = lisafsInode{
+			inode: inode{
+				fs:      &fs,
+				mode:    atomicbitops.FromUint32(linux.S_IFREG | 0644),
+				readFD:  atomicbitops.FromInt32(-1),
+				writeFD: atomicbitops.FromInt32(-1),
+				mmapFD:  atomicbitops.FromInt32(-1),
+			},
+			writeFDLisa: openFD(),
+		}
+		inodes[i].inode.init(&inodes[i])
+		dentries[i] = dentry{inode: &inodes[i].inode}
+		dentries[i].init()
+		fs.syncableDentries.PushBack(&dentries[i].syncableListEntry)
+	}
+
+	const numSpecialFiles = 2
+	for range numSpecialFiles {
+		fs.specialFileFDs.PushBack(&specialFileFD{handle: handle{fdLisa: openFD(), fd: -1}})
+	}
+
+	// Also sync a file with a host FD.
+	hostFile, err := os.Create(filepath.Join(t.TempDir(), "host"))
+	if err != nil {
+		t.Fatalf("os.Create: %v", err)
+	}
+	defer hostFile.Close()
+	fs.specialFileFDs.PushBack(&specialFileFD{handle: handle{fd: int32(hostFile.Fd())}})
+
+	checkRPCs := func(wantTotal int) {
+		t.Helper()
+		connImpl.mu.Lock()
+		defer connImpl.mu.Unlock()
+		if connImpl.maxSyncs != 1 {
+			t.Errorf("got %d concurrent FSync RPCs, want 1", connImpl.maxSyncs)
+		}
+		if connImpl.totalSyncs != wantTotal {
+			t.Errorf("got %d FSync RPCs, want %d", connImpl.totalSyncs, wantTotal)
+		}
+	}
+	const numRPCs = numDentries + numSpecialFiles
+	if err := fs.Sync(ctx); err != nil {
+		t.Errorf("filesystem.Sync: %v", err)
+	}
+	checkRPCs(numRPCs)
+
+	connImpl.mu.Lock()
+	connImpl.syncErr = unix.EIO
+	connImpl.mu.Unlock()
+	if err := fs.Sync(ctx); !linuxerr.Equals(linuxerr.EIO, err) {
+		t.Errorf("filesystem.Sync with a failing gofer: got %v, want EIO", err)
+	}
+	checkRPCs(2 * numRPCs)
+}
+
 func TestDestroyIdempotent(t *testing.T) {
 	ctx := contexttest.Context(t)
 	fs := filesystem{
@@ -444,6 +522,28 @@ type recycledInoConnImpl struct {
 	mu         sync.Mutex
 	rootStat   lisafs.Statx
 	targetStat lisafs.Statx
+
+	// syncErr is returned by syncs of open FDs.
+	syncErr error
+	// syncs and maxSyncs are the current and maximum number of concurrent
+	// syncs of open FDs. totalSyncs is the number of completed syncs.
+	syncs      int
+	maxSyncs   int
+	totalSyncs int
+}
+
+func (s *recycledInoConnImpl) sync() error {
+	s.mu.Lock()
+	s.syncs++
+	s.maxSyncs = max(s.maxSyncs, s.syncs)
+	s.mu.Unlock()
+	// Give other syncs the time to start.
+	time.Sleep(10 * time.Millisecond)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncs--
+	s.totalSyncs++
+	return s.syncErr
 }
 
 func (s *recycledInoConnImpl) getTargetStat() lisafs.Statx {
@@ -481,6 +581,7 @@ func (s *recycledInoConnImpl) SupportedMessages() []lisafs.MID {
 		lisafs.OpenAt,
 		lisafs.Close,
 		lisafs.Flush,
+		lisafs.FSync,
 	}
 }
 
@@ -551,7 +652,7 @@ func (fd *recycledInoControlFD) WalkStat(path lisafs.StringArray, recordStat fun
 }
 
 func (fd *recycledInoControlFD) Open(flags uint32) (*lisafs.OpenFD, int, error) {
-	ofd := &recycledInoOpenFD{stat: fd.stat}
+	ofd := &recycledInoOpenFD{connImpl: fd.connImpl, stat: fd.stat}
 	ofd.Init(fd.FD(), flags, ofd)
 	return &ofd.OpenFD, -1, nil
 }
@@ -559,12 +660,14 @@ func (fd *recycledInoControlFD) Open(flags uint32) (*lisafs.OpenFD, int, error) 
 type recycledInoOpenFD struct {
 	lisafs.OpenFD
 	lisafs.OpenFDImpl
-	stat lisafs.Statx
+	connImpl *recycledInoConnImpl
+	stat     lisafs.Statx
 }
 
 func (fd *recycledInoOpenFD) FD() *lisafs.OpenFD          { return &fd.OpenFD }
 func (fd *recycledInoOpenFD) Close()                      {}
 func (fd *recycledInoOpenFD) Stat() (lisafs.Statx, error) { return fd.stat, nil }
+func (fd *recycledInoOpenFD) Sync() error                 { return fd.connImpl.sync() }
 
 func mountTestLisafsFS(t *testing.T, targetStat lisafs.Statx) (context.Context, *auth.Credentials, *recycledInoConnImpl, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
 	t.Helper()

@@ -51,7 +51,11 @@ func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
 	return fs.client.FlushCloses(ctx)
 }
 
-const maxConcurrentSyncs = 64
+// maxConcurrentSyncs is the maximum number of concurrent syncs in one
+// filesystem.Sync call. Each blocked sync uses a host thread. The Go
+// runtime does not release these threads after the syncs, and they count
+// against the pids limit of the container.
+const maxConcurrentSyncs = 16
 
 // Sync implements vfs.FilesystemImpl.Sync.
 func (fs *filesystem) Sync(ctx context.Context) error {
@@ -71,35 +75,69 @@ func (fs *filesystem) Sync(ctx context.Context) error {
 		return nil
 	}
 
-	// Sync files concurrently, because each sync usually blocks on host storage
-	// and the host can combine concurrent syncs. Only the task goroutine can use
-	// ctx to enter and leave uninterruptible sleep, so the workers use bgCtx.
+	// Only the task goroutine can use ctx to enter and leave uninterruptible
+	// sleep, so the workers use bgCtx.
 	bgCtx := context.Background()
+	syncDentry := func(d *dentry) error {
+		err := d.syncCachedFile(bgCtx, true /* forFilesystemSync */, false /* dataOnly */)
+		if err != nil {
+			bgCtx.Infof("gofer.filesystem.Sync: dentry.syncCachedFile failed: %v", err)
+		}
+		return err
+	}
+	// Special files may be writable but do not use dentry shared handles, so
+	// syncDentry does not sync them.
+	syncSpecialFile := func(sffd *specialFileFD) error {
+		err := sffd.sync(bgCtx, true /* forFilesystemSync */, false /* dataOnly */)
+		if err != nil {
+			bgCtx.Infof("gofer.filesystem.Sync: specialFileFD.sync failed: %v", err)
+		}
+		return err
+	}
+
+	var hostSyncs, rpcSyncs []func() error
+	for _, d := range ds {
+		d.inode.handleMu.RLock()
+		h := d.inode.syncHandle()
+		d.inode.handleMu.RUnlock()
+		if h.fd >= 0 {
+			hostSyncs = append(hostSyncs, func() error { return syncDentry(d) })
+		} else if h.fdLisa.Ok() {
+			rpcSyncs = append(rpcSyncs, func() error { return syncDentry(d) })
+		}
+	}
+	for _, sffd := range sffds {
+		sffd.releaseMu.RLock()
+		h := sffd.handle
+		sffd.releaseMu.RUnlock()
+		if h.fd >= 0 {
+			hostSyncs = append(hostSyncs, func() error { return syncSpecialFile(sffd) })
+		} else if h.fdLisa.Ok() {
+			rpcSyncs = append(rpcSyncs, func() error { return syncSpecialFile(sffd) })
+		}
+	}
+
 	var g errgroup.Group
 	g.SetLimit(maxConcurrentSyncs)
 	ctx.UninterruptibleSleepStart()
-	for _, d := range ds {
-		if !d.inode.hasHandle() {
-			continue
-		}
+	// Without a host FD, a sync is an RPC that uses a lisafs channel until the
+	// gofer completes the sync. There are only a few channels, so use one worker
+	// for all RPCs to leave channels for other operations on the mount.
+	if len(rpcSyncs) > 0 {
 		g.Go(func() error {
-			err := d.syncCachedFile(bgCtx, true /* forFilesystemSync */, false /* dataOnly */)
-			if err != nil {
-				bgCtx.Infof("gofer.filesystem.Sync: dentry.syncCachedFile failed: %v", err)
+			var retErr error
+			for _, syncFn := range rpcSyncs {
+				if err := syncFn(); err != nil && retErr == nil {
+					retErr = err
+				}
 			}
-			return err
+			return retErr
 		})
 	}
-	// Sync special files, which may be writable but do not use dentry shared
-	// handles (so they won't be synced by the above).
-	for _, sffd := range sffds {
-		g.Go(func() error {
-			err := sffd.sync(bgCtx, true /* forFilesystemSync */, false /* dataOnly */)
-			if err != nil {
-				bgCtx.Infof("gofer.filesystem.Sync: specialFileFD.sync failed: %v", err)
-			}
-			return err
-		})
+	// Host syncs run concurrently, because each one usually blocks on host
+	// storage and the host can combine concurrent syncs.
+	for _, syncFn := range hostSyncs {
+		g.Go(syncFn)
 	}
 	err := g.Wait()
 	ctx.UninterruptibleSleepFinish()

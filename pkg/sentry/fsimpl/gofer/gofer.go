@@ -2587,23 +2587,13 @@ func (d *dentry) syncRemoteFile(ctx context.Context, dataOnly bool) error {
 
 // Preconditions: d.inode.handleMu must be locked.
 func (d *dentry) syncRemoteFileLocked(ctx context.Context, dataOnly bool) error {
-	// Prefer syncing write handles over read handles, since some remote
-	// filesystem implementations may not sync changes made through write
-	// handles otherwise. Only one handle needs to be synced, but its sync
-	// error must be reported to the caller (e.g. fsync(2) and O_SYNC/
-	// O_DSYNC writes).
-	if d.inode.isWriteHandleOk() {
-		wh := d.inode.writeHandle()
-		if dataOnly {
-			return wh.syncData(ctx)
-		}
-		return wh.sync(ctx)
-	}
-	rh := d.inode.readHandle()
+	// Only one handle needs to be synced, but its sync error must be reported
+	// to the caller (e.g. fsync(2) and O_SYNC/O_DSYNC writes).
+	h := d.inode.syncHandle()
 	if dataOnly {
-		return rh.syncData(ctx)
+		return h.syncData(ctx)
 	}
-	return rh.sync(ctx)
+	return h.sync(ctx)
 }
 
 func (d *dentry) syncCachedFile(ctx context.Context, forFilesystemSync bool, dataOnly bool) error {
