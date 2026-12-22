@@ -58,6 +58,10 @@ import (
 // If 'conf.Network' is NoNetwork, skips local configuration and creates a
 // loopback interface only.
 //
+// If 'conf.NetworkProxyConfig' is peer, the configuration of the
+// --network-proxy-path link comes from the peer's hello, and the network
+// namespace's configuration is not read.
+//
 // Run the following container to test it:
 //
 //	docker run -di --runtime=runsc -p 8080:80 -v $PWD:/usr/local/apache2/htdocs/ httpd:2.4
@@ -103,6 +107,12 @@ func (s *Sandbox) setupNetwork(conn *urpc.Client, pid int, spec *specs.Spec, con
 				return nil, fmt.Errorf("sandbox %q uses passt networking, which cannot be combined with --netgofer, --network-proxy-path, or XDP: remove those flags", s.ID)
 			}
 			return nil, s.setupPasstNetwork(conn, pid, spec, conf, disableIPv6, isRestore, udsHost, udsSandbox)
+		}
+		if conf.NetworkProxyConfig == config.NetworkProxyConfigPeer {
+			if err := createInterfacesAndRoutesFromPeer(conn, conf, s.ID, disableIPv6, isRestore); err != nil {
+				return nil, fmt.Errorf("creating interfaces from network proxy peer: %w", err)
+			}
+			break
 		}
 		// Build the path to the net namespace of the sandbox process.
 		// This is what we will copy.
@@ -293,20 +303,6 @@ func joinNetNS(nsPath string) (func(), error) {
 		restoreNS()
 		runtime.UnlockOSThread()
 	}, nil
-}
-
-// isRootNetNS determines whether we are running in the root net namespace.
-// /proc/sys/net/core/dev_weight only exists in root network namespace.
-func isRootNetNS() (bool, error) {
-	err := unix.Access("/proc/sys/net/core/dev_weight", unix.F_OK)
-	switch err {
-	case nil:
-		return true, nil
-	case unix.ENOENT:
-		return false, nil
-	default:
-		return false, fmt.Errorf("failed to access /proc/sys/net/core/dev_weight: %v", err)
-	}
 }
 
 // prefixFromIPNet preserves the host bits needed by interface addresses. Route
@@ -581,7 +577,7 @@ func createInterfacesAndRoutesFromNS(conn *urpc.Client, nsPath string, conf *con
 	}
 	defer restore()
 
-	isRoot, err := isRootNetNS()
+	isRoot, err := specutils.IsRootNetNS()
 	if err != nil {
 		return 0, nil, err
 	}
