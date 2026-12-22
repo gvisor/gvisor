@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,18 +35,19 @@ import (
 func getGvisorTaskClient(t *testing.T, socketPath string) *ttrpc.Client {
 	t.Helper()
 
-	deadline := time.Now().Add(5 * time.Second)
+	// The shim creates the socket while it starts, so dial until the socket
+	// exists.
 	var conn net.Conn
-	var err error
-	for time.Now().Before(deadline) {
-		conn, err = net.DialTimeout("unix", socketPath, 1*time.Second)
+	for {
+		var err error
+		conn, err = net.Dial("unix", socketPath)
 		if err == nil {
 			break
 		}
+		if !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("failed to dial custom socket %s: %v", socketPath, err)
+		}
 		time.Sleep(100 * time.Millisecond)
-	}
-	if err != nil {
-		t.Fatalf("failed to dial custom socket %s: %v", socketPath, err)
 	}
 	t.Cleanup(func() {
 		conn.Close()
@@ -240,8 +242,14 @@ func TestGvisorTaskService(t *testing.T) {
 				{"WaitFSRestore", pb.WaitRequest_FSRESTORE, false, "filesystem restore is not enabled"},
 			} {
 				t.Run(wt.name+"Timeout", func(t *testing.T) {
-					ctx, cancel := context.WithTimeout(t.Context(), 1*time.Second)
-					defer cancel()
+					// A wait that must fail has no time limit. A wait that
+					// must not return is stopped after 1s.
+					ctx := t.Context()
+					if wt.expectTimeout {
+						var cancel context.CancelFunc
+						ctx, cancel = context.WithTimeout(ctx, 1*time.Second)
+						defer cancel()
+					}
 					req := &pb.WaitRequest{
 						Id:       id,
 						WaitType: wt.val,

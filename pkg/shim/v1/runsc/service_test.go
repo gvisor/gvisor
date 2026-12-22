@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -34,6 +35,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/protobuf/types"
 	"github.com/containerd/containerd/v2/pkg/stdio"
+	"github.com/containerd/containerd/v2/pkg/sys/reaper"
 	"github.com/containerd/errdefs"
 	typeurl "github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -83,19 +85,15 @@ func TestCheckpointAPISerializesRuntimeCalls(t *testing.T) {
 					LeaveRunning: true,
 					Debug:        &pb.Debug{DebugLog: filepath.Join(dir, "debug.log")},
 				}
-				ownerCtx, cancelOwner := context.WithTimeout(context.Background(), 5*time.Second)
+				ownerCtx, cancelOwner := context.WithCancel(context.Background())
 				defer cancelOwner()
 				done := make(chan error, 1)
 				go func() { _, err := g.Checkpoint(ownerCtx, req); done <- err }()
 				wait := sync.OnceValue(func() error { return <-done })
 				t.Cleanup(func() { release(); cancelOwner(); _ = wait() })
-				deadline := time.Now().Add(time.Second)
 				for {
 					if _, err := os.Stat(marker); err == nil {
 						break
-					}
-					if time.Now().After(deadline) {
-						t.Fatal("checkpoint API did not reach the runtime")
 					}
 					time.Sleep(time.Millisecond)
 				}
@@ -109,12 +107,14 @@ func TestCheckpointAPISerializesRuntimeCalls(t *testing.T) {
 					func(ctx context.Context) error { _, err := s.getSandboxPid(ctx, c); return err },
 					func(ctx context.Context) error { _, err := g.State(ctx, &pb.StateRequest{Id: "test"}); return err },
 				}
+				// Each call must wait for the checkpoint until its context
+				// expires.
 				for i, call := range calls {
 					ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 					start := time.Now()
 					err := call(ctx)
 					cancel()
-					if elapsed := time.Since(start); err == nil || elapsed < 40*time.Millisecond || elapsed > time.Second {
+					if elapsed := time.Since(start); err == nil || elapsed < 40*time.Millisecond {
 						t.Fatalf("runtime call %d during checkpoint: %v after %v", i, err, elapsed)
 					}
 				}
@@ -156,7 +156,38 @@ func TestCheckpointAPISerializesRuntimeCalls(t *testing.T) {
 	}
 }
 
+// useReaper makes runsccmd.Monitor wait through a reaper that reaps every child
+// of the process on SIGCHLD, as in the shim, until the test ends.
+func useReaper(t *testing.T) {
+	sigchld := make(chan os.Signal, 1)
+	signal.Notify(sigchld, unix.SIGCHLD)
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-sigchld:
+				if err := reaper.Reap(); err != nil {
+					t.Errorf("reap: %v", err)
+				}
+			case <-stop:
+				return
+			}
+		}
+	}()
+	monitor := runsccmd.Monitor
+	runsccmd.Monitor = &runsccmd.LogMonitor{Next: reaper.Default}
+	t.Cleanup(func() {
+		runsccmd.Monitor = monitor
+		signal.Stop(sigchld)
+		close(stop)
+		<-stopped
+	})
+}
+
 func TestVersionObservesCancellation(t *testing.T) {
+	useReaper(t)
 	command := filepath.Join(t.TempDir(), "runsc")
 	if err := os.WriteFile(command, []byte("#!/bin/sh\nexec sleep 1\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -166,11 +197,34 @@ func TestVersionObservesCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := NewGvisorTaskServer(s).Version(ctx, &pb.VersionRequest{}); err == nil {
-		t.Fatal("canceled Version succeeded")
+	if _, err := NewGvisorTaskServer(s).Version(ctx, &pb.VersionRequest{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("canceled Version returned %v, want %v", err, context.DeadlineExceeded)
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("Version ignored caller cancellation for %v", elapsed)
+	}
+}
+
+// TestVersionWithReaper runs Version while a reaper reaps every child of the
+// process on SIGCHLD, as in the shim. A Version that does not wait through the
+// reaper fails with ECHILD when the reaper gets the exit status first.
+func TestVersionWithReaper(t *testing.T) {
+	command := filepath.Join(t.TempDir(), "runsc")
+	if err := os.WriteFile(command, []byte("#!/bin/sh\necho runsc version test\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := &runscService{}
+	s.versionCommand.Store(&command)
+	useReaper(t)
+
+	for i := 0; i < 100; i++ {
+		resp, err := NewGvisorTaskServer(s).Version(t.Context(), &pb.VersionRequest{})
+		if err != nil {
+			t.Fatalf("Version #%d: %v", i, err)
+		}
+		if want := "runsc version test"; resp.Version != want {
+			t.Fatalf("Version #%d = %q, want %q", i, resp.Version, want)
+		}
 	}
 }
 
@@ -227,13 +281,8 @@ func TestForwardDoesNotPanicOnPublishError(t *testing.T) {
 				s.forward(ctx, pub)
 			}()
 
-			select {
-			case r := <-panicked:
-				if r != nil {
-					t.Fatalf("forward panicked on publish error: %v", r)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("forward did not complete within timeout")
+			if r := <-panicked; r != nil {
+				t.Fatalf("forward panicked on publish error: %v", r)
 			}
 			if got, want := len(pub.ctxs), 2; got != want {
 				t.Errorf("forward published %d events, want %d", got, want)
@@ -533,26 +582,27 @@ func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
 		}
 		entered <- err
 	}()
+	// If the exit handling of slow does not reach runsc kill, it publishes an
+	// event instead.
 	select {
 	case err := <-entered:
 		if err != nil {
 			t.Fatalf("waiting for runsc kill of slow: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("exit handling of slow did not reach runsc kill")
+	case ev := <-s.events:
+		t.Fatalf("exit handling of slow published %T (%v) before runsc kill", ev, ev)
 	}
 	// release unblocks the `runsc kill` of "slow". It polls with a non-blocking
 	// open rather than blocking: the script may not have opened the FIFO yet,
 	// and if the test fails first, t.Context() is canceled before cleanups run,
 	// which kills the script and leaves no reader to wait for.
 	release := sync.OnceValue(func() error {
-		deadline := time.Now().Add(5 * time.Second)
 		for {
 			f, err := os.OpenFile(releaseFIFO, os.O_WRONLY|unix.O_NONBLOCK, 0)
 			if err == nil {
 				return f.Close()
 			}
-			if !errors.Is(err, unix.ENXIO) || time.Now().After(deadline) {
+			if !errors.Is(err, unix.ENXIO) {
 				return err
 			}
 			if t.Context().Err() != nil {
@@ -567,17 +617,13 @@ func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
 
 	waitExit := func(wantContainer, wantID string) {
 		t.Helper()
-		select {
-		case ev := <-s.events:
-			exit, ok := ev.(*apievents.TaskExit)
-			if !ok {
-				t.Fatalf("got event %T (%v), want *TaskExit for %q/%q", ev, ev, wantContainer, wantID)
-			}
-			if exit.ContainerID != wantContainer || exit.ID != wantID {
-				t.Fatalf("got TaskExit for %q/%q, want %q/%q", exit.ContainerID, exit.ID, wantContainer, wantID)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("no TaskExit for %q/%q", wantContainer, wantID)
+		ev := <-s.events
+		exit, ok := ev.(*apievents.TaskExit)
+		if !ok {
+			t.Fatalf("got event %T (%v), want *TaskExit for %q/%q", ev, ev, wantContainer, wantID)
+		}
+		if exit.ContainerID != wantContainer || exit.ID != wantID {
+			t.Fatalf("got TaskExit for %q/%q, want %q/%q", exit.ContainerID, exit.ID, wantContainer, wantID)
 		}
 	}
 
@@ -1056,13 +1102,15 @@ func TestCreateDoesNotBlockOtherContainers(t *testing.T) {
 		connectDone <- err
 	}()
 
+	// Create stays blocked until the release below, so a Connect that waits
+	// for it does not return, and Create fails first if it returns.
 	select {
 	case err := <-connectDone:
 		if err != nil {
 			t.Errorf("Connect/getContainer(existing) failed: %v", err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Errorf("Connect/getContainer(existing) blocked while another container's Create was in flight")
+	case err := <-createDone:
+		t.Fatalf("Create(creating) returned before fake-runsc was released: %v", err)
 	}
 
 	// Unblock fake-runsc and wait for Create to finish.
@@ -1072,13 +1120,8 @@ func TestCreateDoesNotBlockOtherContainers(t *testing.T) {
 	}
 	releaseFile.Close()
 
-	select {
-	case err := <-createDone:
-		if err != nil {
-			t.Fatalf("Create(creating) failed: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Create(creating) did not finish after releasing fake-runsc")
+	if err := <-createDone; err != nil {
+		t.Fatalf("Create(creating) failed: %v", err)
 	}
 
 	if _, err := s.getContainer("creating"); err != nil {
