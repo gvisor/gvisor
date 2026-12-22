@@ -37,6 +37,7 @@
 #include "absl/time/time.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/test_util.h"
@@ -115,15 +116,10 @@ TEST(Processes, SetPGIDOfZombie) {
 
   // Fork a test process in a new PID namespace, because it needs to manipulate
   // with reparented processes.
-  struct clone_arg {
-    // Reserve some space for clone() to locate arguments and retcode in this
-    // place.
-    char stack[128] __attribute__((aligned(16)));
-    char stack_ptr[0];
-  } ca;
+  Mapping stack = MmapCloneStack();
   pid_t pid;
-  ASSERT_THAT(pid = clone(testSetPGIDOfZombie, ca.stack_ptr,
-                          CLONE_NEWPID | SIGCHLD, &ca),
+  ASSERT_THAT(pid = clone(testSetPGIDOfZombie, stack.endptr(),
+                          CLONE_NEWPID | SIGCHLD, nullptr),
               SyscallSucceeds());
 
   int status;

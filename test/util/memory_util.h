@@ -132,6 +132,24 @@ inline PosixErrorOr<Mapping> MmapAnon(size_t length, int prot, int flags) {
   return Mmap(nullptr, length, prot, flags | MAP_ANONYMOUS, -1, 0);
 }
 
+// Returns a new stack for a child that clone(2) creates; pass its endptr() to
+// clone(2). The stack has 64 KiB above an inaccessible guard page, so a stack
+// overflow causes SIGSEGV instead of silent memory corruption. libc functions
+// that the child calls, such as read(2) and waitpid(2), and signal frames can
+// use several KiB of stack.
+//
+// MmapCloneStack is async-signal-safe, so a child of fork(2) can call it.
+inline Mapping MmapCloneStack() {
+  constexpr size_t kStackSize = 64 << 10;
+  const size_t len = kStackSize + kPageSize;
+  void* ptr = MmapSafe(nullptr, len, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+  TEST_PCHECK(ptr != MAP_FAILED);
+  Mapping stack(ptr, len);
+  TEST_PCHECK(mprotect(ptr, kPageSize, PROT_NONE) == 0);
+  return stack;
+}
+
 // Wrapper for mremap that returns a PosixErrorOr<>, since the return type of
 // void* isn't directly compatible with SyscallSucceeds.
 inline PosixErrorOr<void*> Mremap(void* old_address, size_t old_size,
