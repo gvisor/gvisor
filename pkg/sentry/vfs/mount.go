@@ -93,10 +93,12 @@ type Mount struct {
 	// ID is the immutable mount ID.
 	ID uint64
 
-	// Flags contains settings as specified for mount(2), e.g. MS_NOEXEC, except
-	// for MS_RDONLY which is tracked in "writers". flags is protected by
-	// VirtualFilesystem.mountMu.
-	flags MountFlags
+	// flags contains settings as specified for mount(2), e.g. MS_NOEXEC, as a
+	// bit mask of linux.ST_* values. ST_RDONLY is also tracked in "writers",
+	// which decides whether a write can begin. flags is accessed using atomic
+	// memory operations, and is mutated only with VirtualFilesystem.mountMu
+	// locked.
+	flags atomicbitops.Uint32
 
 	// key is protected by VirtualFilesystem.mountMu and
 	// VirtualFilesystem.mounts.seq, and may be nil. References are held on
@@ -165,18 +167,19 @@ type Mount struct {
 
 	// The lower 63 bits of writers is the number of calls to
 	// Mount.CheckBeginWrite() that have not yet been paired with a call to
-	// Mount.EndWrite(). The MSB of writers is set if MS_RDONLY is in effect.
-	// writers is accessed using atomic memory operations.
+	// Mount.EndWrite(). The MSB of writers is set if writes are blocked, because
+	// the mount is read-only or is changing from or to read-only. writers is
+	// accessed using atomic memory operations.
 	writers atomicbitops.Int64
 
 	// readOnlySeq prevents a write operation from failing with EROFS when
-	// SetMountAttrAt makes the mount read-only and then undoes that change.
+	// SetMountAttrAt blocks writes to the mount and then unblocks them.
 	//
-	// SetMountAttrAt can make the mount read-only (set the MSB of writers)
-	// before it has checked all the mounts that it changes. It enters a
-	// writer critical section of readOnlySeq before it makes the mount
-	// read-only, and leaves it only after it has kept or undone the change. A
-	// write operation that finds the mount read-only waits until no writer
+	// SetMountAttrAt can block writes (set the MSB of writers) before it has
+	// checked all the mounts that it changes. It enters a writer critical
+	// section of readOnlySeq before it blocks writes, and leaves it only after
+	// it has decided to make the mount read-only, or has unblocked writes. A
+	// write operation that finds writes blocked waits until no writer
 	// critical section is in progress, then checks writers again. Write
 	// operations on a writable mount do not use readOnlySeq. Writer critical
 	// sections are serialized by VirtualFilesystem.mountMu.
@@ -186,7 +189,6 @@ type Mount struct {
 func newMount(vfs *VirtualFilesystem, fs *Filesystem, root *Dentry, mntns *MountNamespace, opts *MountOptions) *Mount {
 	mnt := &Mount{
 		ID:       vfs.lastMountID.Add(1),
-		flags:    opts.Flags,
 		vfs:      vfs,
 		fs:       fs,
 		root:     root,
@@ -198,9 +200,7 @@ func newMount(vfs *VirtualFilesystem, fs *Filesystem, root *Dentry, mntns *Mount
 
 		landlockUnnameable: opts.LandlockUnnameable,
 	}
-	if opts.ReadOnly {
-		mnt.setReadOnlyLocked(true)
-	}
+	mnt.setFlagsLocked(opts.Flags, opts.ReadOnly)
 	if opts.lockReadOnly {
 		mnt.lockedFlags.readOnly = true
 	}
@@ -209,13 +209,47 @@ func newMount(vfs *VirtualFilesystem, fs *Filesystem, root *Dentry, mntns *Mount
 	return mnt
 }
 
+// bits returns the bit mask of linux.ST_* values that represents f.
+func (f MountFlags) bits() uint32 {
+	var b uint32
+	if f.NoExec {
+		b |= linux.ST_NOEXEC
+	}
+	if f.NoATime {
+		b |= linux.ST_NOATIME
+	}
+	if f.NoDev {
+		b |= linux.ST_NODEV
+	}
+	if f.NoSUID {
+		b |= linux.ST_NOSUID
+	}
+	return b
+}
+
+// mountFlagsFromBits is the inverse of MountFlags.bits.
+func mountFlagsFromBits(b uint32) MountFlags {
+	return MountFlags{
+		NoExec:  b&linux.ST_NOEXEC != 0,
+		NoATime: b&linux.ST_NOATIME != 0,
+		NoDev:   b&linux.ST_NODEV != 0,
+		NoSUID:  b&linux.ST_NOSUID != 0,
+	}
+}
+
+// Flags returns the MountFlags currently applicable to mnt.
+func (mnt *Mount) Flags() MountFlags {
+	return mountFlagsFromBits(mnt.flags.Load())
+}
+
 // Options returns a copy of the MountOptions currently applicable to mnt.
+// Unlike separate calls to Flags and ReadOnly, Options never returns a mix of
+// the options before and after a concurrent remount.
 func (mnt *Mount) Options() MountOptions {
-	mnt.vfs.lockMounts()
-	defer mnt.vfs.unlockMounts(context.Background())
+	b := mnt.flags.Load()
 	return MountOptions{
-		Flags:    mnt.flags,
-		ReadOnly: mnt.ReadOnlyLocked(),
+		Flags:    mountFlagsFromBits(b),
+		ReadOnly: b&linux.ST_RDONLY != 0,
 	}
 }
 
@@ -246,34 +280,13 @@ func (mnt *Mount) canChangeLockedFlags(opts *MountOptions) bool {
 //   - `vfs.mountMu` must be locked.
 //   - `opts` is non-nil.
 func (mnt *Mount) setMountOptions(opts *MountOptions) error {
-	if err := mnt.setReadOnlyLocked(opts.ReadOnly); err != nil {
-		return err
-	}
-	mnt.flags = opts.Flags
-	return nil
+	return mnt.setFlagsLocked(opts.Flags, opts.ReadOnly)
 }
 
-// MountFlags returns a bit mask that indicates mount options.
+// MountFlags returns a bit mask of linux.ST_* values that indicates mount
+// options.
 func (mnt *Mount) MountFlags() uint64 {
-	mnt.vfs.lockMounts()
-	defer mnt.vfs.unlockMounts(context.Background())
-	var flags uint64
-	if mnt.flags.NoExec {
-		flags |= linux.ST_NOEXEC
-	}
-	if mnt.flags.NoATime {
-		flags |= linux.ST_NOATIME
-	}
-	if mnt.flags.NoDev {
-		flags |= linux.ST_NODEV
-	}
-	if mnt.flags.NoSUID {
-		flags |= linux.ST_NOSUID
-	}
-	if mnt.ReadOnlyLocked() {
-		flags |= linux.ST_RDONLY
-	}
-	return flags
+	return uint64(mnt.flags.Load())
 }
 
 func (mnt *Mount) isFollower() bool {
@@ -459,10 +472,11 @@ func (vfs *VirtualFilesystem) lockMountTree(mnt *Mount) {
 	for _, m := range mnt.submountsLocked() {
 		// TODO(b/315839347): RemountAt does not check lockedFlags.atime.
 		m.lockedFlags.atime = true
-		m.lockedFlags.readOnly = m.lockedFlags.readOnly || m.ReadOnlyLocked()
-		m.lockedFlags.noExec = m.lockedFlags.noExec || m.flags.NoExec
-		m.lockedFlags.noDev = m.lockedFlags.noDev || m.flags.NoDev
-		m.lockedFlags.noSUID = m.lockedFlags.noSUID || m.flags.NoSUID
+		opts := m.Options()
+		m.lockedFlags.readOnly = m.lockedFlags.readOnly || opts.ReadOnly
+		m.lockedFlags.noExec = m.lockedFlags.noExec || opts.Flags.NoExec
+		m.lockedFlags.noDev = m.lockedFlags.noDev || opts.Flags.NoDev
+		m.lockedFlags.noSUID = m.lockedFlags.noSUID || opts.Flags.NoSUID
 		m.locked = true
 	}
 }
@@ -741,10 +755,8 @@ func (vfs *VirtualFilesystem) CloneMountAt(mnt *Mount, root *Dentry, mopts *Moun
 func (vfs *VirtualFilesystem) cloneMount(mnt *Mount, root *Dentry, mopts *MountOptions, cloneType int) (*Mount, error) {
 	opts := mopts
 	if opts == nil {
-		opts = &MountOptions{
-			Flags:    mnt.flags,
-			ReadOnly: mnt.ReadOnlyLocked(),
-		}
+		mntOpts := mnt.Options()
+		opts = &mntOpts
 	}
 	if opts.Internal || opts.LandlockUnnameable {
 		// Clones of a mount are never internal or LandlockUnnameable.
@@ -1043,19 +1055,20 @@ func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Cr
 			return err
 		}
 	}
-	// Check the mounts in order, the target first. A mount that must become
-	// read-only does so when it is checked, and the change is undone if a
-	// later check fails. Until then, write operations that find such a mount
-	// read-only wait (see CheckBeginWrite).
+	// Check the mounts in order, the target first. Writes to a mount that must
+	// become read-only are blocked when it is checked, and are unblocked if a
+	// later check fails. Until then, blocked write operations wait (see
+	// CheckBeginWrite). The flags of the mounts change only after all checks,
+	// so other readers do not see a change that is undone.
 	opts := make([]MountOptions, len(mnts))
-	madeReadOnly := make([]*Mount, 0, len(mnts))
+	blocked := make([]*Mount, 0, len(mnts))
 	committed := false
 	defer func() {
 		if committed {
 			return
 		}
-		for _, m := range madeReadOnly {
-			m.setReadOnlyLocked(false)
+		for _, m := range blocked {
+			m.unblockWritesLocked()
 			m.readOnlySeq.EndWrite()
 		}
 		if propFlag == linux.MS_SHARED {
@@ -1064,32 +1077,33 @@ func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Cr
 	}()
 	for i, m := range mnts {
 		o := &opts[i]
-		o.ReadOnly = (m.ReadOnlyLocked() && !clr.ReadOnly) || set.ReadOnly
+		cur := m.Options()
+		o.ReadOnly = (cur.ReadOnly && !clr.ReadOnly) || set.ReadOnly
 		o.Flags = MountFlags{
-			NoExec:  (m.flags.NoExec && !clr.Flags.NoExec) || set.Flags.NoExec,
-			NoATime: (m.flags.NoATime && !clr.Flags.NoATime) || set.Flags.NoATime,
-			NoDev:   (m.flags.NoDev && !clr.Flags.NoDev) || set.Flags.NoDev,
-			NoSUID:  (m.flags.NoSUID && !clr.Flags.NoSUID) || set.Flags.NoSUID,
+			NoExec:  (cur.Flags.NoExec && !clr.Flags.NoExec) || set.Flags.NoExec,
+			NoATime: (cur.Flags.NoATime && !clr.Flags.NoATime) || set.Flags.NoATime,
+			NoDev:   (cur.Flags.NoDev && !clr.Flags.NoDev) || set.Flags.NoDev,
+			NoSUID:  (cur.Flags.NoSUID && !clr.Flags.NoSUID) || set.Flags.NoSUID,
 		}
-		if !m.canChangeLockedFlags(o) || (m.lockedFlags.atime && o.Flags.NoATime != m.flags.NoATime) {
+		if !m.canChangeLockedFlags(o) || (m.lockedFlags.atime && o.Flags.NoATime != cur.Flags.NoATime) {
 			return linuxerr.EPERM
 		}
-		if o.ReadOnly && !m.ReadOnlyLocked() {
+		if o.ReadOnly && !cur.ReadOnly {
 			m.readOnlySeq.BeginWrite()
-			if err := m.setReadOnlyLocked(true); err != nil {
+			if err := m.blockWritesLocked(); err != nil {
 				m.readOnlySeq.EndWrite()
 				return err
 			}
-			madeReadOnly = append(madeReadOnly, m)
+			blocked = append(blocked, m)
 		}
 	}
 	committed = true
-	for _, m := range madeReadOnly {
+	for _, m := range blocked {
 		m.readOnlySeq.EndWrite()
 	}
 	for i, m := range mnts {
-		// This cannot fail, because the mounts that must be read-only are
-		// read-only now.
+		// This cannot fail, because writes to the mounts that must be read-only
+		// are blocked now.
 		m.setMountOptions(&opts[i])
 		if propFlag != 0 {
 			vfs.setPropagation(m, propFlag)
@@ -1973,7 +1987,7 @@ func (vfs *VirtualFilesystem) PivotRoot(ctx context.Context, creds *auth.Credent
 func (vfs *VirtualFilesystem) SetMountReadOnly(mnt *Mount, ro bool) error {
 	vfs.lockMounts()
 	defer vfs.unlockMounts(context.Background())
-	return mnt.setReadOnlyLocked(ro)
+	return mnt.setFlagsLocked(mnt.Flags(), ro)
 }
 
 // CheckBeginWrite increments the counter of in-progress write operations on
@@ -2001,7 +2015,7 @@ func (mnt *Mount) CheckBeginWrite() error {
 //   - mnt.writers was incremented for the write operation.
 //   - The incremented value was negative.
 func (mnt *Mount) checkBeginWriteReadOnly() error {
-	// setReadOnlyLocked fails to make mnt read-only if mnt.writers is not 0.
+	// blockWritesLocked fails to block writes to mnt if mnt.writers is not 0.
 	// Thus, while the increment of mnt.writers is held, a writable mnt cannot
 	// become read-only, and only a change that started before the increment
 	// can be undone. One wait for the end of the readOnlySeq writer critical
@@ -2034,35 +2048,53 @@ func (mnt *Mount) checkWritable() error {
 	return nil
 }
 
+// setFlagsLocked sets mnt's flags and whether it is read-only. It returns EBUSY
+// if a write in progress prevents a change to read-only.
+//
+// mnt.flags changes after new writes are blocked, or before they are allowed.
+// Thus, a write in progress never observes the flags of a read-only mount.
+//
 // Preconditions: VirtualFilesystem.mountMu must be locked.
-func (mnt *Mount) setReadOnlyLocked(ro bool) error {
-	if oldRO := mnt.writers.Load() < 0; oldRO == ro {
-		return nil
-	}
+func (mnt *Mount) setFlagsLocked(flags MountFlags, ro bool) error {
+	b := flags.bits()
 	if ro {
-		if !mnt.writers.CompareAndSwap(0, math.MinInt64) {
-			return linuxerr.EBUSY
+		b |= linux.ST_RDONLY
+		if err := mnt.blockWritesLocked(); err != nil {
+			return err
 		}
-		return nil
 	}
+	mnt.flags.Store(b)
+	if !ro && mnt.writers.Load() < 0 {
+		mnt.unblockWritesLocked()
+	}
+	return nil
+}
+
+// blockWritesLocked prevents new writes to mnt. It returns EBUSY if a write is
+// in progress, and does nothing if writes are already blocked.
+//
+// Preconditions: VirtualFilesystem.mountMu must be locked.
+func (mnt *Mount) blockWritesLocked() error {
+	if mnt.writers.Load() >= 0 && !mnt.writers.CompareAndSwap(0, math.MinInt64) {
+		return linuxerr.EBUSY
+	}
+	return nil
+}
+
+// unblockWritesLocked undoes blockWritesLocked.
+//
+// Preconditions:
+//   - VirtualFilesystem.mountMu must be locked.
+//   - Writes to mnt are blocked.
+func (mnt *Mount) unblockWritesLocked() {
 	// Unset MSB without dropping any temporary increments from failed calls to
 	// mnt.CheckBeginWrite().
 	mnt.writers.Add(math.MinInt64)
-	return nil
 }
 
 // ReadOnly returns true if mount is readonly.
 func (mnt *Mount) ReadOnly() bool {
-	mnt.vfs.lockMounts()
-	defer mnt.vfs.unlockMounts(context.Background())
-	return mnt.writers.Load() < 0
-}
-
-// ReadOnlyLocked returns true if mount is readonly.
-//
-// Preconditions: VirtualFilesystem.mountMu must be locked.
-func (mnt *Mount) ReadOnlyLocked() bool {
-	return mnt.writers.Load() < 0
+	return mnt.flags.Load()&linux.ST_RDONLY != 0
 }
 
 // Filesystem returns the mounted Filesystem. It does not take a reference on

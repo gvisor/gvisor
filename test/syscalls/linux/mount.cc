@@ -39,6 +39,7 @@
 #include <sys/un.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -59,6 +60,7 @@
 #include "absl/strings/substitute.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/syscalls/linux/suid_dumpable.h"
 #include "test/util/cleanup.h"
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
@@ -131,10 +133,13 @@ namespace {
 
 using ::testing::AnyOf;
 using ::testing::Contains;
+using ::testing::Eq;
+using ::testing::Gt;
 using ::testing::IsSupersetOf;
 using ::testing::Pair;
 
 constexpr char kTmpfs[] = "tmpfs";
+constexpr char kCheckCredsProgram[] = "test/syscalls/linux/exec_check_creds";
 
 PosixErrorOr<bool> IsMountPoint(const std::string& path) {
   ASSIGN_OR_RETURN_ERRNO(std::vector<ProcMountInfoEntry> entries,
@@ -787,6 +792,201 @@ TEST(MountTest, MountWithStrictAtime) {
 
   // The after atime is expected to be larger than the before atime.
   EXPECT_LT(before, after);
+}
+
+// Remounts change whether reads through an existing file descriptor update
+// atime.
+TEST(MountTest, RemountChangesAtimeUpdates) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, MS_STRICTATIME, "mode=0777", 0));
+  auto const file = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(dir.path(), "contents", 0666));
+  FileDescriptor const fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+
+  constexpr time_t kOldAtime = 1;
+  struct timespec const times[2] = {{.tv_sec = kOldAtime, .tv_nsec = 0},
+                                    {.tv_sec = 0, .tv_nsec = UTIME_OMIT}};
+  ASSERT_THAT(futimens(fd.get(), times), SyscallSucceeds());
+
+  struct {
+    unsigned long mount_flags;
+    unsigned long statvfs_flags;
+    bool updates_atime;
+  } const steps[] = {
+      {MS_NOATIME, ST_NOATIME, false},
+      {MS_STRICTATIME, 0, true},
+      {MS_RDONLY | MS_STRICTATIME, ST_RDONLY, false},
+      {MS_STRICTATIME, 0, true},
+  };
+  for (auto const& step : steps) {
+    SCOPED_TRACE(absl::StrCat("mount flags 0x", absl::Hex(step.mount_flags)));
+    ASSERT_THAT(mount("", dir.path().c_str(), nullptr,
+                      MS_REMOUNT | step.mount_flags, "mode=0777"),
+                SyscallSucceeds());
+    struct statvfs stv;
+    ASSERT_THAT(fstatvfs(fd.get(), &stv), SyscallSucceeds());
+    EXPECT_EQ(stv.f_flag & (ST_NOATIME | ST_RDONLY), step.statvfs_flags);
+
+    char buf[8];
+    ASSERT_THAT(pread(fd.get(), buf, sizeof(buf), 0),
+                SyscallSucceedsWithValue(sizeof(buf)));
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    if (step.updates_atime) {
+      EXPECT_THAT(st.st_atim.tv_sec, Gt(kOldAtime));
+      ASSERT_THAT(futimens(fd.get(), times), SyscallSucceeds());
+    } else {
+      EXPECT_THAT(st.st_atim.tv_sec, Eq(kOldAtime));
+    }
+  }
+}
+
+// MS_NOEXEC applies to new mappings and executions of a file that was open
+// before the remount, but not to a mapping that existed before the remount.
+TEST(MountTest, RemountNoExecAppliesToOpenFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "mode=0777", 0));
+  std::string program;
+  ASSERT_NO_ERRNO(GetContents(RunfilePath(kCheckCredsProgram), &program));
+  auto const file = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(dir.path(), program, 0777));
+  FileDescriptor const fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  Mapping const old_mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE, fd.get(), 0));
+
+  int execve_errno;
+  ASSERT_NO_ERRNO_AND_VALUE(ForkAndExecveat(
+      fd.get(), "", {file.path()}, {}, AT_EMPTY_PATH, nullptr, &execve_errno));
+  EXPECT_EQ(execve_errno, 0);
+
+  ASSERT_THAT(mount("", dir.path().c_str(), nullptr, MS_REMOUNT | MS_NOEXEC,
+                    "mode=0777"),
+              SyscallSucceeds());
+  struct statvfs stv;
+  ASSERT_THAT(fstatvfs(fd.get(), &stv), SyscallSucceeds());
+  EXPECT_EQ(stv.f_flag & ST_NOEXEC, ST_NOEXEC);
+
+  EXPECT_THAT(
+      Mmap(nullptr, kPageSize, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd.get(), 0),
+      PosixErrorIs(EPERM));
+  Mapping const new_mapping = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, kPageSize, PROT_READ, MAP_PRIVATE, fd.get(), 0));
+  EXPECT_THAT(
+      mprotect(new_mapping.ptr(), new_mapping.len(), PROT_READ | PROT_EXEC),
+      SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(
+      mprotect(old_mapping.ptr(), old_mapping.len(), PROT_READ | PROT_EXEC),
+      SyscallSucceeds());
+  ASSERT_NO_ERRNO_AND_VALUE(ForkAndExecveat(
+      fd.get(), "", {file.path()}, {}, AT_EMPTY_PATH, nullptr, &execve_errno));
+  EXPECT_EQ(execve_errno, EACCES);
+
+  ASSERT_THAT(mount("", dir.path().c_str(), nullptr, MS_REMOUNT, "mode=0777"),
+              SyscallSucceeds());
+  EXPECT_NO_ERRNO(Mmap(nullptr, kPageSize, PROT_READ | PROT_EXEC, MAP_PRIVATE,
+                       fd.get(), 0));
+}
+
+// MS_NOSUID applies to executions of a file that was open before the remount.
+TEST(MountTest, RemountNoSuidAppliesToOpenFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  // The test needs a second UID, which other user namespaces may not map.
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "mode=0777", 0));
+  std::string program;
+  ASSERT_NO_ERRNO(GetContents(RunfilePath(kCheckCredsProgram), &program));
+  auto const file = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(dir.path(), program, 0755 | S_ISUID));
+  FileDescriptor const fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+
+  constexpr uid_t kUnprivilegedUid = 12345;
+  const int non_dumpable = ASSERT_NO_ERRNO_AND_VALUE(WantNonDumpable());
+  struct {
+    unsigned long mount_flags;
+    unsigned long statvfs_flags;
+    uid_t want_euid;
+    int want_dumpability;
+  } const steps[] = {
+      {0, 0, geteuid(), non_dumpable},
+      {MS_NOSUID, ST_NOSUID, kUnprivilegedUid, SUID_DUMP_USER},
+      {0, 0, geteuid(), non_dumpable},
+  };
+  for (auto const& step : steps) {
+    SCOPED_TRACE(absl::StrCat("mount flags 0x", absl::Hex(step.mount_flags)));
+    ASSERT_THAT(mount("", dir.path().c_str(), nullptr,
+                      MS_REMOUNT | step.mount_flags, "mode=0777"),
+                SyscallSucceeds());
+    struct statvfs stv;
+    ASSERT_THAT(fstatvfs(fd.get(), &stv), SyscallSucceeds());
+    EXPECT_EQ(stv.f_flag & ST_NOSUID, step.statvfs_flags);
+
+    // Change the UID of only one thread, which then exits.
+    ScopedThread([&] {
+      ASSERT_THAT(syscall(SYS_setresuid, kUnprivilegedUid, kUnprivilegedUid,
+                          kUnprivilegedUid),
+                  SyscallSucceeds());
+      pid_t child;
+      int execve_errno;
+      auto kill = ASSERT_NO_ERRNO_AND_VALUE(ForkAndExecveat(
+          fd.get(), "",
+          {file.path(), absl::StrCat(step.want_euid), absl::StrCat(getegid()),
+           absl::StrCat(step.want_dumpability)},
+          {}, AT_EMPTY_PATH, &child, &execve_errno));
+      ASSERT_EQ(execve_errno, 0);
+      int status;
+      ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+                  SyscallSucceedsWithValue(child));
+      kill.Release();
+      EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+          << "status " << status;
+    });
+  }
+}
+
+// MS_NODEV applies to new opens of a device, but not to a file descriptor for
+// the device that was open before the remount.
+TEST(MountTest, RemountNoDevKeepsOpenDevice) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  // The flags of the /dev mount can be locked in other user namespaces.
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+
+  // A bind mount of an existing device does not need CAP_MKNOD in the initial
+  // user namespace.
+  auto const file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("/dev/null", file.path(), "", MS_BIND, "", 0));
+  FileDescriptor const fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_WRONLY));
+
+  ASSERT_THAT(mount("", file.path().c_str(), nullptr,
+                    MS_REMOUNT | MS_BIND | MS_NODEV, nullptr),
+              SyscallSucceeds());
+  struct statvfs stv;
+  ASSERT_THAT(fstatvfs(fd.get(), &stv), SyscallSucceeds());
+  EXPECT_EQ(stv.f_flag & ST_NODEV, ST_NODEV);
+
+  EXPECT_THAT(write(fd.get(), "x", 1), SyscallSucceedsWithValue(1));
+  // TODO(gvisor.dev/issue/3186): gVisor does not enforce MS_NODEV.
+  if (!IsRunningOnGvisor()) {
+    EXPECT_THAT(open(file.path().c_str(), O_WRONLY),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(
+        open(absl::StrCat("/proc/self/fd/", fd.get()).c_str(), O_WRONLY),
+        SyscallFailsWithErrno(EACCES));
+  }
 }
 
 TEST(MountTest, MountNoExec) {
