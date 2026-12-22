@@ -30,7 +30,8 @@ const implementedCaps = ext4test.CapSuperblockCsum |
 	ext4test.CapJBD2Replay |
 	ext4test.CapJBD2Commit |
 	ext4test.CapWriteInode |
-	ext4test.CapAlloc
+	ext4test.CapAlloc |
+	ext4test.CapExtentWrite
 
 type pkgExt4Backend struct{}
 
