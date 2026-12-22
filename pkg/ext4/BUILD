@@ -24,6 +24,7 @@ go_library(
         "jbd2_commit.go",
         "jbd2_layout.go",
         "jbd2_replay.go",
+        "namespace.go",
         "orphan.go",
         "superblock.go",
         "tx.go",
@@ -69,9 +70,7 @@ go_test(
         "//pkg/ext4/ext4test:testdata",
     ],
     deps = [
-        ":ext4",
-        "//pkg/abi/ext4",
+        "//pkg/ext4/ext4backend",
         "//pkg/ext4/ext4test",
-        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

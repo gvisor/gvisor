@@ -38,6 +38,7 @@ go_test(
     pure = True,
     tags = ["manual"],
     deps = [
+        "//pkg/ext4/ext4backend",
         "//pkg/ext4/ext4test",
         "//runsc/specutils",
         "@com_github_moby_sys_capability//:go_default_library",

@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/moby/sys/capability"
+	"gvisor.dev/gvisor/pkg/ext4/ext4backend"
 	"gvisor.dev/gvisor/pkg/ext4/ext4test"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -82,6 +83,20 @@ func TestLinuxDirtyJournalCaptureAndReplay(t *testing.T) {
 	if diff := ext4test.DiffSnapshots(res.Snapshot, replayedSnap); diff != "" {
 		t.Fatalf("post-replay snapshot mismatch:\n%s", diff)
 	}
+}
+
+// TestPkgExt4VsLinuxInterop runs the full compatibility suite (including
+// differential POSIX scenarios, bidirectional dirty JBD2 replay, journal
+// differential fuzzing, and DeviceRunner crash-predicate cuts) comparing
+// pkg/ext4.Image directly against the host Linux ext4 kernel oracle.
+func TestPkgExt4VsLinuxInterop(t *testing.T) {
+	linux := &LinuxBackend{}
+	runner := &ext4test.SuiteRunner{
+		Impl:         ext4backend.New(),
+		Oracle:       linux,
+		ExpectedCaps: ext4backend.ImplementedCaps,
+	}
+	runner.RunAll(t)
 }
 
 // TestGVisorRunscVsLinuxInterop runs the compatibility test suite comparing
