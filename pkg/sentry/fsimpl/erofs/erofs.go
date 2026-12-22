@@ -451,6 +451,8 @@ func (i *inode) statTo(stat *linux.Statx) {
 	stat.Ctime = stat.Mtime
 	stat.DevMajor = linux.UNNAMED_MAJOR
 	stat.DevMinor = i.fs.devMinor
+	rdevMajor, rdevMinor := linux.DecodeDeviceID(i.Rdev())
+	stat.RdevMajor, stat.RdevMinor = uint32(rdevMajor), rdevMinor
 }
 
 func (i *inode) fileType() uint16 {
@@ -798,21 +800,22 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 	if err := d.inode.checkPermissions(rp.Credentials(), ats); err != nil {
 		return nil, err
 	}
-	if ft := d.inode.fileType(); opts.FileExec && ft != linux.S_IFREG && ft != linux.S_IFLNK {
-		// Only regular files may be executed, and exec opens of special files
-		// fail with EACCES rather than the ENXIO below, as in Linux's
-		// fs/namei.c:may_open(). Symlinks are exempt so that they produce
-		// ELOOP, also per may_open().
+	ft := d.inode.fileType()
+	if opts.FileExec && ft != linux.S_IFREG && ft != linux.S_IFLNK {
+		// Only regular files may be executed, so exec opens of directories and
+		// special files fail with EACCES rather than opening or returning
+		// ENXIO below, as in Linux's fs/namei.c:may_open(). Symlinks are
+		// exempt so that they produce ELOOP, also per may_open().
 		return nil, linuxerr.EACCES
 	}
-	if d.inode.fileType() == linux.S_IFREG && ats.MayWrite() {
+	if ft == linux.S_IFREG && ats.MayWrite() {
 		return nil, linuxerr.EROFS
 	}
-	if err := rp.CheckOpenExistingFile(ctx, &d.vfsd, linux.FileMode(d.inode.fileType()), false /* copiesUpForWrite */, opts); err != nil {
+	if err := rp.CheckOpenExistingFile(ctx, &d.vfsd, linux.FileMode(ft), false /* copiesUpForWrite */, opts); err != nil {
 		return nil, err
 	}
 
-	switch d.inode.fileType() {
+	switch ft {
 	case linux.S_IFREG:
 		var fd regularFileFD
 		fd.LockFD.Init(&d.inode.locks)
@@ -835,6 +838,14 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 	case linux.S_IFLNK:
 		// Can't open symlinks without O_PATH, which is handled at the VFS layer.
 		return nil, linuxerr.ELOOP
+
+	case linux.S_IFCHR, linux.S_IFBLK:
+		kind := vfs.CharDevice
+		if ft == linux.S_IFBLK {
+			kind = vfs.BlockDevice
+		}
+		major, minor := linux.DecodeDeviceID(d.inode.Rdev())
+		return rp.VirtualFilesystem().OpenDeviceSpecialFile(ctx, rp.Mount(), &d.vfsd, kind, uint32(major), minor, opts)
 
 	default:
 		return nil, linuxerr.ENXIO

@@ -32,6 +32,7 @@ go_test(
     srcs = ["erofs_test.go"],
     embed = [":erofs"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
     ],
