@@ -1,0 +1,8 @@
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -118,4 +118,5 @@
+         "@platforms//os:windows": "pc/config.h",
+     }),
+     out = "config/config.h",
++    allow_symlink = True,
+ )

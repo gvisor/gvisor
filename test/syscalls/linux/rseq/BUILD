@@ -2,7 +2,7 @@
 # depend on libc, which might use rseq itself.
 
 load("//tools:arch.bzl", "select_arch")
-load("//tools:defs.bzl", "cc_flags_supplier", "cc_library", "cc_toolchain")
+load("//tools:defs.bzl", "cc_flags_supplier", "cc_library", "cc_toolchain", "requires_host_tools")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -43,6 +43,7 @@ genrule(
               no_match_error = "unsupported architecture",
           ) +
           "$(execpath rseq.cc)",
+    exec_compatible_with = requires_host_tools(name = "rseq_binary"),
     toolchains = [
         cc_toolchain,
         ":no_pie_cc_flags",

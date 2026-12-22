@@ -14,8 +14,8 @@ def _run_generator_impl(ctx):
             qemu = ctx.attr.qemu[DefaultInfo].files_to_run
         elif target_emulator.toolchain_type:
             qemu_info = ctx.toolchains[target_emulator.toolchain_type]
-            if qemu_info:
-                qemu = qemu_info.qemu
+            qemu = getattr(qemu_info, "qemu", None)
+            if qemu:
                 toolchain = target_emulator.toolchain_type
     if qemu:
         arguments.extend(ctx.attr.qemu_args)
@@ -151,6 +151,10 @@ def precompiled_seccomp_rules(
             srcs = [generator_src, out + ".gen_stubbed.go"],
             deps = base_gen_bin_deps,
             embedsrcs = embedsrcs,
+            # The stub runs on the execution platform, which may have no C
+            # library, so it must not use cgo, even with --config=race.
+            pure = True,
+            race = "off",
         )
 
     # Compile the real generator for the target platform and the stub for the

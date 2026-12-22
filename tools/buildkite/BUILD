@@ -16,6 +16,8 @@ py_library(
 py_binary(
     name = "buildkite",
     srcs = ["buildkite.py"],
+    # rules_python writes the build data of a stamped binary with Bash.
+    stamp = 0,
 )
 
 py_test(

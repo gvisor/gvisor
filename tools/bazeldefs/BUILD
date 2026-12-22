@@ -1,5 +1,6 @@
 load("//tools:defs.bzl", "bzl_library")
 load(":exec.bzl", "remote_linux_platform")
+load(":host_tools.bzl", "requires_host_tools")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -19,6 +20,72 @@ package(
         "arm64",
     ]
 ]
+
+# Whether an execution platform has programs and libraries of its own, such
+# as Bash and the C library. See host_tools.bzl.
+constraint_setting(
+    name = "host_tools",
+    default_constraint_value = ":has_host_tools",
+)
+
+constraint_value(
+    name = "has_host_tools",
+    constraint_setting = ":host_tools",
+    visibility = ["//visibility:public"],
+)
+
+constraint_value(
+    name = "no_host_tools",
+    constraint_setting = ":host_tools",
+)
+
+[
+    remote_linux_platform(
+        name = "rbe_linux_%s_hermetic" % arch,
+        arch = arch,
+        hermetic = True,
+        parent = ":linux_" + arch,
+    )
+    for arch in [
+        "amd64",
+        "arm64",
+    ]
+]
+
+# Bazel runs each test with Bash, on the first execution platform that has a
+# toolchain of this type for the target platform. The default toolchain of
+# Bazel matches an execution platform only if it has all the constraint values
+# that the target platform sets explicitly. No execution platform with host
+# tools has musl, so for the musl target platforms the default toolchain
+# matches none, and Bazel runs the test on the first execution platform: the
+# hermetic one. These toolchains match the platforms with host tools for every
+# Linux target platform of their architecture.
+[
+    toolchain(
+        name = "test_toolchain_" + arch,
+        exec_compatible_with = [
+            cpu,
+            "@platforms//os:linux",
+            ":has_host_tools",
+        ],
+        target_compatible_with = [
+            cpu,
+            "@platforms//os:linux",
+        ],
+        toolchain = "@bazel_tools//tools/test:empty_toolchain",
+        toolchain_type = "@bazel_tools//tools/test:default_test_toolchain_type",
+    )
+    for arch, cpu in {
+        "amd64": "@platforms//cpu:x86_64",
+        "arm64": "@platforms//cpu:aarch64",
+    }.items()
+]
+
+bzl_library(
+    name = "host_tools_bzl",
+    srcs = ["host_tools.bzl"],
+    visibility = ["//visibility:private"],
+)
 
 bzl_library(
     name = "exec_bzl",
@@ -43,6 +110,7 @@ bzl_library(
     srcs = ["defs.bzl"],
     visibility = ["//visibility:private"],
     deps = [
+        ":host_tools_bzl",
         "@bazel_skylib//rules/directory:providers",
         "@rules_cc//cc/common",
     ],
@@ -52,7 +120,10 @@ bzl_library(
     name = "go_bzl",
     srcs = ["go.bzl"],
     visibility = ["//visibility:private"],
-    deps = [":defs_bzl"],
+    deps = [
+        ":defs_bzl",
+        ":host_tools_bzl",
+    ],
 )
 
 # Keep Go's pure/cgo mode in its build settings, not the target platform:
@@ -62,6 +133,9 @@ platform(
     constraint_values = [
         "@platforms//cpu:x86_64",
         "@platforms//os:linux",
+        # Keeps the default test toolchain of Bazel from matching the hermetic
+        # platforms: see the test toolchains above.
+        ":has_host_tools",
     ],
     visibility = ["//visibility:public"],
 )
@@ -71,9 +145,25 @@ platform(
     constraint_values = [
         "@platforms//cpu:aarch64",
         "@platforms//os:linux",
+        # See linux_amd64.
+        ":has_host_tools",
     ],
     visibility = ["//visibility:public"],
 )
+
+# The musl platforms of @llvm.
+[
+    platform(
+        name = "linux_%s_musl" % arch,
+        # See linux_amd64.
+        constraint_values = [":has_host_tools"],
+        parents = ["@llvm//platforms:linux_%s_musl" % cpu],
+    )
+    for arch, cpu in {
+        "amd64": "x86_64",
+        "arm64": "aarch64",
+    }.items()
+]
 
 config_setting(
     name = "amd64",
@@ -100,6 +190,7 @@ genrule(
     name = "version",
     outs = ["version.txt"],
     cmd = "cat bazel-out/stable-status.txt | grep STABLE_VERSION | cut -d' ' -f2- | sed 's/^[^[:digit:]]*//g' >$@",
+    exec_compatible_with = requires_host_tools(name = "version"),
     stamp = 1,
     tags = [
         "manual",
@@ -107,4 +198,15 @@ genrule(
         "notap",
     ],
     visibility = ["//:sandbox"],
+)
+
+# The emulator toolchain where no QEMU toolchain in MODULE.bazel matches, such
+# as for a target platform that has the CPU of the execution platform. Bazel
+# prefers an execution platform that has an optional toolchain, so without this
+# one, it would run a program of the target platform under QEMU on another CPU
+# instead of natively.
+toolchain(
+    name = "no_emulator",
+    toolchain = "@bazel_tools//tools/test:empty_toolchain",
+    toolchain_type = "@rules_qemu//qemu:toolchain_type",
 )

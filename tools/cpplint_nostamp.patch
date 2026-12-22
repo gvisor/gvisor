@@ -1,0 +1,9 @@
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -9,5 +9,6 @@
+     srcs = ["cpplint.py"],
+     imports = ["cpplint"],
+     main = "cpplint.py",
++    stamp = 0,
+     visibility = ["//visibility:public"],
+ )

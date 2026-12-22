@@ -1,0 +1,8 @@
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -419,4 +419,5 @@
+         "//conditions:default": ":config_h_posix",
+     }),
+     out = "src/config.h",
++    allow_symlink = True,
+ )

@@ -1,0 +1,10 @@
+--- a/go/private/rules/binary.bzl
++++ b/go/private/rules/binary.bzl
+@@ -721,6 +721,7 @@
+ drastically reduces the overall build time due to Go's own caching mechanism.
+ """,
+     toolchains = [config_common.toolchain_type("@bazel_tools//tools/sh:toolchain_type", mandatory = False)],
++    exec_compatible_with = ["@@//tools/bazeldefs:has_host_tools"],
+ )
+ 
+ def gc_linkopts(ctx):
