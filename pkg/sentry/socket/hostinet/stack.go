@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"reflect"
 	"slices"
@@ -29,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -66,6 +68,12 @@ type Stack struct {
 	// allowedSocketTypes is the list of allowed socket types
 	allowedSocketTypes []AllowedSocketType `state:"nosave"`
 	ipv6KeepAddrOnDown bool
+
+	// The host enforces these for host sockets; they are read from the host
+	// so that /proc/sys/net reports what applies.
+	unprivilegedPortStart uint16
+	pingGroupLow          auth.KGID
+	pingGroupHigh         auth.KGID
 }
 
 // Destroy implements inet.Stack.Destroy.
@@ -80,9 +88,19 @@ func (s *Stack) Destroy() {
 	}
 }
 
+const (
+	defaultUnprivilegedPortStart = 1024
+	defaultPingGroupLow          = auth.KGID(1)
+	defaultPingGroupHigh         = auth.KGID(0)
+)
+
 // NewStack returns an empty Stack containing no configuration.
 func NewStack() *Stack {
-	return &Stack{}
+	return &Stack{
+		unprivilegedPortStart: defaultUnprivilegedPortStart,
+		pingGroupLow:          defaultPingGroupLow,
+		pingGroupHigh:         defaultPingGroupHigh,
+	}
 }
 
 // Configure sets up the stack using the current state of the host network.
@@ -119,6 +137,10 @@ func (s *Stack) Configure(allowRawSockets bool) error {
 	} else {
 		log.Warningf("Failed to read if TCP SACK if enabled, setting to true")
 	}
+
+	s.unprivilegedPortStart = ReadUnprivilegedPortStart()
+	pingGroup := ReadPingGroupRange()
+	s.pingGroupLow, s.pingGroupHigh = pingGroup[0], pingGroup[1]
 
 	if f, err := os.Open("/proc/net/dev"); err != nil {
 		log.Warningf("Failed to open /proc/net/dev: %v", err)
@@ -183,27 +205,64 @@ func ReadPortRange() [2]uint16 {
 	return ports
 }
 
+// ReadUnprivilegedPortStart reads the host network namespace's
+// /proc/sys/net/ipv4/ip_unprivileged_port_start. It must run before installing
+// seccomp filters. If the file cannot be read, it returns the Linux default
+// (1024).
+func ReadUnprivilegedPortStart() uint16 {
+	v, err := readUint32s("/proc/sys/net/ipv4/ip_unprivileged_port_start", 1)
+	if err != nil || v[0] > math.MaxUint16 {
+		log.Warningf("Failed to read ip_unprivileged_port_start, using default value")
+		return defaultUnprivilegedPortStart
+	}
+	return uint16(v[0])
+}
+
+// ReadPingGroupRange reads the host network namespace's
+// /proc/sys/net/ipv4/ping_group_range. It must run before installing seccomp
+// filters. The range is kept as the GIDs the sandbox process reads from the
+// host, without mapping them from the host's user namespace into the
+// sandbox's. If the file cannot be read, it returns the Linux default (1, 0).
+func ReadPingGroupRange() [2]auth.KGID {
+	v, err := readUint32s("/proc/sys/net/ipv4/ping_group_range", 2)
+	if err != nil {
+		log.Warningf("Failed to read ping_group_range, using default values")
+		return [2]auth.KGID{defaultPingGroupLow, defaultPingGroupHigh}
+	}
+	return [2]auth.KGID{auth.KGID(v[0]), auth.KGID(v[1])}
+}
+
 func readPortRangeFile(filename string) ([2]uint16, error) {
-	contents, err := os.ReadFile(filename)
+	vals, err := readUint32s(filename, 2)
 	if err != nil {
 		return [2]uint16{}, err
 	}
+	if vals[0] > math.MaxUint16 || vals[1] > math.MaxUint16 || vals[0] > vals[1] {
+		return [2]uint16{}, fmt.Errorf("invalid port range in %s: %v", filename, vals)
+	}
+	return [2]uint16{uint16(vals[0]), uint16(vals[1])}, nil
+}
+
+// readUint32s reads exactly n whitespace-separated unsigned integers from
+// filename.
+func readUint32s(filename string, n int) ([]uint32, error) {
+	contents, err := os.ReadFile(filename)
+	if err != nil {
+		return nil, err
+	}
 	fields := strings.Fields(string(contents))
-	if len(fields) != 2 {
-		return [2]uint16{}, fmt.Errorf("invalid port range in %s: %q", filename, contents)
+	if len(fields) != n {
+		return nil, fmt.Errorf("failed to parse %s (%q): got %d fields, want %d", filename, contents, len(fields), n)
 	}
-	var ports [2]uint16
-	for i, field := range fields {
-		port, err := strconv.ParseUint(field, 10, 16)
+	vals := make([]uint32, n)
+	for i, f := range fields {
+		v, err := strconv.ParseUint(f, 10, 32)
 		if err != nil {
-			return [2]uint16{}, fmt.Errorf("invalid port range in %s: %w", filename, err)
+			return nil, fmt.Errorf("failed to parse %s (%q): %w", filename, contents, err)
 		}
-		ports[i] = uint16(port)
+		vals[i] = uint32(v)
 	}
-	if ports[0] > ports[1] {
-		return [2]uint16{}, fmt.Errorf("invalid port range in %s: %q", filename, contents)
-	}
-	return ports, nil
+	return vals, nil
 }
 
 // Interfaces implements inet.Stack.Interfaces.
@@ -506,7 +565,7 @@ func (s *Stack) ResetConfig() {
 
 // SetHostConfig sets the destination host configuration after restore.
 // It takes ownership of the files.
-func (s *Stack) SetHostConfig(netDev, netSNMP *os.File, ports [2]uint16) {
+func (s *Stack) SetHostConfig(netDev, netSNMP *os.File, ports [2]uint16, unprivilegedPortStart uint16, pingGroupRange [2]auth.KGID) {
 	if s.netDevFile != nil {
 		s.netDevFile.Close()
 	}
@@ -516,6 +575,8 @@ func (s *Stack) SetHostConfig(netDev, netSNMP *os.File, ports [2]uint16) {
 	}
 	s.netSNMPFile = netSNMP
 	s.portRange = ports
+	s.unprivilegedPortStart = unprivilegedPortStart
+	s.pingGroupLow, s.pingGroupHigh = pingGroupRange[0], pingGroupRange[1]
 }
 
 // Resume implements inet.Stack.Resume.
@@ -555,6 +616,26 @@ func (s *Stack) PortRange() (uint16, uint16) {
 
 // SetPortRange implements inet.Stack.SetPortRange.
 func (*Stack) SetPortRange(uint16, uint16) error {
+	return linuxerr.EACCES
+}
+
+// UnprivilegedPortStart implements inet.Stack.UnprivilegedPortStart.
+func (s *Stack) UnprivilegedPortStart() uint16 {
+	return s.unprivilegedPortStart
+}
+
+// SetUnprivilegedPortStart implements inet.Stack.SetUnprivilegedPortStart.
+func (*Stack) SetUnprivilegedPortStart(uint16) error {
+	return linuxerr.EACCES
+}
+
+// PingGroupRange implements inet.Stack.PingGroupRange.
+func (s *Stack) PingGroupRange() (auth.KGID, auth.KGID) {
+	return s.pingGroupLow, s.pingGroupHigh
+}
+
+// SetPingGroupRange implements inet.Stack.SetPingGroupRange.
+func (*Stack) SetPingGroupRange(auth.KGID, auth.KGID) error {
 	return linuxerr.EACCES
 }
 

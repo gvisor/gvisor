@@ -17,6 +17,7 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -168,7 +169,7 @@ func sysSubdirs(path string) []string {
 // which is relative to /proc/sys.
 func (fs *filesystem) sysDirChildren(ctx context.Context, root *auth.Credentials, k *kernel.Kernel, path string) map[string]kernfs.Inode {
 	// TODO(gvisor.dev/issue/1833): Support for using the network stack in the
-	// network namespace of the calling process.
+	// network namespace of the calling process, as netnsSysctlFile does.
 	//
 	// The stack of the root network namespace is set when the kernel is
 	// initialized, before tasks run. It is saved and restored with
@@ -261,12 +262,14 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		}
 	case "net/ipv4":
 		return map[string]kernfs.Inode{
-			"ip_forward":          fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}),
-			"ip_local_port_range": fs.newInode(ctx, root, 0644, &portRange{stack: stack}),
-			"tcp_recovery":        fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
-			"tcp_rmem":            fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpRMem}),
-			"tcp_sack":            fs.newInode(ctx, root, 0644, &tcpSackData{stack: stack}),
-			"tcp_wmem":            fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpWMem}),
+			"ip_forward":                 fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}),
+			"ip_local_port_range":        fs.newInode(ctx, root, 0644, &portRange{stack: stack}),
+			"ip_unprivileged_port_start": fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: unprivilegedPortStartSysctl}),
+			"ping_group_range":           fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: pingGroupRangeSysctl}),
+			"tcp_recovery":               fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
+			"tcp_rmem":                   fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpRMem}),
+			"tcp_sack":                   fs.newInode(ctx, root, 0644, &tcpSackData{stack: stack}),
+			"tcp_wmem":                   fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpWMem}),
 
 			// The following files are simple stubs until they are implemented in
 			// netstack, most of these files are configuration related. We use the
@@ -815,6 +818,260 @@ func (pr *portRange) Write(ctx context.Context, _ *vfs.FileDescription, src user
 		return 0, err
 	}
 	return n, nil
+}
+
+// netnsSysctl identifies a netnsSysctlFile.
+type netnsSysctl int
+
+const (
+	unprivilegedPortStartSysctl netnsSysctl = iota
+	pingGroupRangeSysctl
+)
+
+// netnsSysctlFile is a /proc/sys/net file that applies to the network
+// namespace of the task that opens it. Linux resolves /proc/sys/net entries in
+// the opener's network namespace at lookup/open time, and an open file keeps
+// referring to that namespace.
+//
+// +stateify savable
+type netnsSysctlFile struct {
+	kernfs.DynamicBytesFile
+
+	sysctl netnsSysctl
+}
+
+var _ dynamicInode = (*netnsSysctlFile)(nil)
+
+// Init implements dynamicInode.Init.
+func (f *netnsSysctlFile) Init(ctx context.Context, _ *auth.Credentials, devMajor, devMinor uint32, ino uint64, _ vfs.DynamicBytesSource, perm linux.FileMode) {
+	f.DynamicBytesFile.InitWithIDs(ctx, auth.RootKUID, auth.RootKGID, devMajor, devMinor, ino, nil, perm)
+}
+
+// openerNetworkNamespace returns the network namespace of the task in ctx, or
+// the root network namespace if ctx has no task.
+func openerNetworkNamespace(ctx context.Context) *inet.Namespace {
+	if t := kernel.TaskFromContext(ctx); t != nil {
+		return t.NetworkNamespace()
+	}
+	return kernel.KernelFromContext(ctx).RootNetworkNamespace()
+}
+
+// getOpenerNetworkNamespace returns the network namespace of the task in ctx,
+// or the root network namespace if ctx has no task, with a reference taken.
+func getOpenerNetworkNamespace(ctx context.Context) *inet.Namespace {
+	if t := kernel.TaskFromContext(ctx); t != nil {
+		return t.GetNetworkNamespace()
+	}
+	netns := kernel.KernelFromContext(ctx).RootNetworkNamespace()
+	if netns != nil {
+		netns.IncRef()
+	}
+	return netns
+}
+
+// CheckPermissions implements kernfs.Inode.CheckPermissions. A caller with
+// CAP_NET_ADMIN in the user namespace that owns its network namespace gets the
+// owner's access.
+func (f *netnsSysctlFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if netns := openerNetworkNamespace(ctx); netns != nil && creds.HasCapabilityIn(linux.CAP_NET_ADMIN, netns.UserNamespace()) {
+		// Sysctl files never allow execute permission.
+		owner := vfs.AccessTypes(f.Mode().Permissions()>>6) & (vfs.MayRead | vfs.MayWrite | vfs.MayExec)
+		if !ats.MayExec() && ats&owner == ats {
+			return nil
+		}
+		return linuxerr.EACCES
+	}
+	return f.DynamicBytesFile.CheckPermissions(ctx, creds, ats)
+}
+
+// Open implements kernfs.Inode.Open.
+func (f *netnsSysctlFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	netns := getOpenerNetworkNamespace(ctx)
+	if netns == nil {
+		return nil, linuxerr.ENOENT
+	}
+	if netns.Stack() == nil {
+		netns.DecRef(ctx)
+		return nil, linuxerr.ENOENT
+	}
+	var data vfs.DynamicBytesSource
+	switch f.sysctl {
+	case unprivilegedPortStartSysctl:
+		data = &unprivilegedPortStart{netns: netns}
+	case pingGroupRangeSysctl:
+		data = &pingGroupRange{netns: netns}
+	default:
+		netns.DecRef(ctx)
+		panic(fmt.Sprintf("unknown sysctl: %d", f.sysctl))
+	}
+	fd := &netnsSysctlFD{netns: netns}
+	if err := fd.InitWithImpl(fd, rp.Mount(), d, data, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
+		netns.DecRef(ctx)
+		return nil, err
+	}
+	return fd.VFSFileDescription(), nil
+}
+
+// netnsSysctlFD implements vfs.FileDescriptionImpl for netnsSysctlFile,
+// holding a reference to the opener's network namespace until Release.
+//
+// +stateify savable
+type netnsSysctlFD struct {
+	kernfs.DynamicBytesFD
+
+	netns *inet.Namespace
+}
+
+// Release implements vfs.FileDescriptionImpl.Release.
+func (fd *netnsSysctlFD) Release(ctx context.Context) {
+	fd.netns.DecRef(ctx)
+	fd.DynamicBytesFD.Release(ctx)
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (*netnsSysctlFile) Generate(context.Context, *bytes.Buffer) error {
+	panic("unreachable")
+}
+
+// unprivilegedPortStart implements vfs.WritableDynamicBytesSource for
+// /proc/sys/net/ipv4/ip_unprivileged_port_start. It holds the namespace rather
+// than its stack because a restore gives child namespaces new stacks.
+//
+// +stateify savable
+type unprivilegedPortStart struct {
+	netns *inet.Namespace
+}
+
+var _ vfs.WritableDynamicBytesSource = (*unprivilegedPortStart)(nil)
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (u *unprivilegedPortStart) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	_, err := fmt.Fprintf(buf, "%d\n", u.netns.Stack().UnprivilegedPortStart())
+	return err
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (u *unprivilegedPortStart) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if offset != 0 {
+		// No need to handle partial writes thus far.
+		return 0, linuxerr.EINVAL
+	}
+	return writeUnprivilegedPortStart(ctx, u.netns.Stack(), src)
+}
+
+// writeUnprivilegedPortStart writes src to
+// /proc/sys/net/ipv4/ip_unprivileged_port_start of stack.
+func writeUnprivilegedPortStart(ctx context.Context, stack inet.Stack, src usermem.IOSequence) (int64, error) {
+	buf := []int32{int32(stack.UnprivilegedPortStart())}
+	n, err := ParseInt32Vec(ctx, src, buf)
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	if buf[0] < 0 || buf[0] > math.MaxUint16 {
+		return 0, linuxerr.EINVAL
+	}
+	if err := stack.SetUnprivilegedPortStart(uint16(buf[0])); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// pingGroupRange implements vfs.WritableDynamicBytesSource for
+// /proc/sys/net/ipv4/ping_group_range. It holds the namespace for the same
+// reason as unprivilegedPortStart.
+//
+// +stateify savable
+type pingGroupRange struct {
+	netns *inet.Namespace
+}
+
+var _ vfs.WritableDynamicBytesSource = (*pingGroupRange)(nil)
+
+// gidTMax is the largest valid gid_t.
+const gidTMax = math.MaxUint32 - 1
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (p *pingGroupRange) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	userns := auth.CredentialsFromContext(ctx).UserNamespace
+	low, high := p.netns.Stack().PingGroupRange()
+	_, err := fmt.Fprintf(buf, "%d\t%d\n", userns.MapFromKGID(low).OrOverflow(), userns.MapFromKGID(high).OrOverflow())
+	return err
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (p *pingGroupRange) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if offset != 0 {
+		// No need to handle partial writes thus far.
+		return 0, linuxerr.EINVAL
+	}
+	return writePingGroupRange(ctx, p.netns.Stack(), auth.CredentialsFromContext(ctx).UserNamespace, src)
+}
+
+// writePingGroupRange writes src to /proc/sys/net/ipv4/ping_group_range of
+// stack, mapping GIDs through userns.
+func writePingGroupRange(ctx context.Context, stack inet.Stack, userns *auth.UserNamespace, src usermem.IOSequence) (int64, error) {
+	low, high := stack.PingGroupRange()
+	// A write of one value leaves the high end unchanged.
+	urange := []uint64{
+		uint64(userns.MapFromKGID(low).OrOverflow()),
+		uint64(userns.MapFromKGID(high).OrOverflow()),
+	}
+	n, err := parseUint64Vec(ctx, src, urange)
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	if urange[0] > gidTMax || urange[1] > gidTMax {
+		return 0, linuxerr.EINVAL
+	}
+	low = userns.MapToKGID(auth.GID(urange[0]))
+	high = userns.MapToKGID(auth.GID(urange[1]))
+	if !low.Ok() || !high.Ok() {
+		return 0, linuxerr.EINVAL
+	}
+	if urange[1] < urange[0] || high < low {
+		// Linux stores an empty range as "1 0" in the root user namespace.
+		low, high = 1, 0
+	}
+	if err := stack.SetPingGroupRange(low, high); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// SetNetIPv4Sysctl writes val to /proc/sys/net/ipv4/<name> of stack, with
+// GIDs in userns. Only ip_unprivileged_port_start and ping_group_range are
+// supported.
+//
+// Input left over after the values the file takes is an error. Linux applies
+// the values it parsed and reports a short write, which os.WriteFile and other
+// writers of whole values treat as a failure.
+func SetNetIPv4Sysctl(ctx context.Context, stack inet.Stack, userns *auth.UserNamespace, name, val string) error {
+	src := usermem.BytesIOSequence([]byte(val))
+	var (
+		n   int64
+		err error
+	)
+	switch name {
+	case "ip_unprivileged_port_start":
+		n, err = writeUnprivilegedPortStart(ctx, stack, src)
+	case "ping_group_range":
+		n, err = writePingGroupRange(ctx, stack, userns, src)
+	default:
+		return fmt.Errorf("unsupported sysctl net.ipv4.%s", name)
+	}
+	if err == nil && n != src.NumBytes() {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+// parseUint64Vec is ParseInt32Vec for unsigned 64-bit values.
+func parseUint64Vec(ctx context.Context, src usermem.IOSequence, dsts []uint64) (int64, error) {
+	if src.NumBytes() == 0 {
+		return 0, nil
+	}
+	src = src.TakeFirst(int(hostarch.PageSize) - 1)
+	return usermem.CopyUint64StringsInVec(ctx, src.IO, src.Addrs, dsts, src.Opts)
 }
 
 // atomicInt32File implements vfs.WritableDynamicBytesSource sysctls

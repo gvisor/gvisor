@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/syserr"
@@ -43,6 +44,9 @@ type TestStack struct {
 	Recovery                     TCPLossRecovery
 	AllowExternalLoopbackTraffic bool
 	IPv6KeepAddrOnDownFlag       bool
+	UnprivilegedPortStartValue   uint16
+	PingGroupLow                 auth.KGID
+	PingGroupHigh                auth.KGID
 
 	// forwarding contains the protocols for which forwarding is enabled.
 	forwarding sync.Map
@@ -264,6 +268,28 @@ func (*TestStack) PortRange() (uint16, uint16) {
 // SetPortRange implements Stack.
 func (*TestStack) SetPortRange(start uint16, end uint16) error {
 	// No-op.
+	return nil
+}
+
+// UnprivilegedPortStart implements Stack.
+func (s *TestStack) UnprivilegedPortStart() uint16 {
+	return s.UnprivilegedPortStartValue
+}
+
+// SetUnprivilegedPortStart implements Stack.
+func (s *TestStack) SetUnprivilegedPortStart(start uint16) error {
+	s.UnprivilegedPortStartValue = start
+	return nil
+}
+
+// PingGroupRange implements Stack.
+func (s *TestStack) PingGroupRange() (auth.KGID, auth.KGID) {
+	return s.PingGroupLow, s.PingGroupHigh
+}
+
+// SetPingGroupRange implements Stack.
+func (s *TestStack) SetPingGroupRange(low, high auth.KGID) error {
+	s.PingGroupLow, s.PingGroupHigh = low, high
 	return nil
 }
 

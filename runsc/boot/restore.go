@@ -443,6 +443,8 @@ func (r *restorer) restore(l *Loader) error {
 	if l.root.conf.Network == config.NetworkHost {
 		ports := hostinet.ReadPortRange()
 		l.hostinetPortRange = &ports
+		l.hostinetUnprivilegedPortStart = hostinet.ReadUnprivilegedPortStart()
+		l.hostinetPingGroupRange = hostinet.ReadPingGroupRange()
 		devFile, err := os.Open("/proc/net/dev")
 		if err != nil {
 			log.Warningf("Failed to open /proc/net/dev during restore: %v", err)
