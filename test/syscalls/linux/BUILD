@@ -5569,10 +5569,21 @@ cc_binary(
         "//test/util:save_util",
         "//test/util:test_main",
         "//test/util:test_util",
+        "//test/util:thread_util",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
     ],
 )
+
+# vdso_clock_gettime_test with each --clock-source. See //test/syscalls:BUILD.
+[
+    alias(
+        name = "vdso_clock_gettime_%s_test" % source,
+        testonly = 1,
+        actual = ":vdso_clock_gettime_test",
+    )
+    for source in ("counter", "host")
+]
 
 cc_binary(
     name = "vsyscall_test",

@@ -369,7 +369,13 @@ func (c *CalibratedClocks) GetTime(id ClockID) (int64, error) {
 
 // TSCSnapshot implements Clocks.TSCSnapshot.
 func (c *CalibratedClocks) TSCSnapshot() (TSCSnapshot, bool) {
-	p, ok := c.realtime.Params()
+	return c.realtime.tscSnapshot()
+}
+
+// tscSnapshot returns the base point of c, which must calibrate Realtime, as a
+// TSCSnapshot.
+func (c *CalibratedClock) tscSnapshot() (TSCSnapshot, bool) {
+	p, ok := c.Params()
 	if !ok {
 		return TSCSnapshot{}, false
 	}
