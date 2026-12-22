@@ -80,6 +80,7 @@ go_library(
     visibility = ["//pkg/sentry:internal"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/abi/linux/errno",
         "//pkg/atomicbitops",
         "//pkg/context",
         "//pkg/errors/linuxerr",
@@ -123,6 +124,7 @@ go_test(
     embed = [":fuse"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/abi/linux/errno",
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/fspath",

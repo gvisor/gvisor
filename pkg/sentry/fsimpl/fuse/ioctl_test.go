@@ -15,12 +15,14 @@
 package fuse
 
 import (
+	"bytes"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/abi/linux/errno"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -323,6 +325,136 @@ func TestFuseIoctlUnrestrictedAndRestricted(t *testing.T) {
 	}
 }
 
+func TestFuseIoctlRestrictedDirections(t *testing.T) {
+	// FS_IOC_GETFLAGS and FS_IOC_SETFLAGS from include/uapi/linux/fs.h are
+	// _IOR('f', 1, long) and _IOW('f', 2, long); sizeof(long) is 8 on 64-bit.
+	fsIocGetFlags := linux.IOR('f', 1, 8)
+	fsIocSetFlags := linux.IOW('f', 2, 8)
+
+	tests := []struct {
+		name        string
+		cmd         uint32
+		initMem     []byte
+		wantInSize  uint32
+		wantOutSize uint32
+		wantInData  []byte
+		reply       []byte
+		wantMem     []byte
+	}{
+		{
+			name:        "IOW",
+			cmd:         linux.IOW('X', 1, 6),
+			initMem:     []byte("abcdef"),
+			wantInSize:  6,
+			wantOutSize: 0,
+			wantInData:  []byte("abcdef"),
+			wantMem:     []byte("abcdef"),
+		},
+		{
+			name:        "IOWR",
+			cmd:         linux.IOWR('X', 2, 6),
+			initMem:     []byte("abcdef"),
+			wantInSize:  6,
+			wantOutSize: 6,
+			wantInData:  []byte("abcdef"),
+			reply:       []byte("UVWXYZ"),
+			wantMem:     []byte("UVWXYZ"),
+		},
+		{
+			name:        "FS_IOC_GETFLAGS",
+			cmd:         fsIocGetFlags,
+			initMem:     make([]byte, 8),
+			wantInSize:  0,
+			wantOutSize: 8,
+			reply:       []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88},
+			wantMem:     []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88},
+		},
+		{
+			name:        "FS_IOC_SETFLAGS",
+			cmd:         fsIocSetFlags,
+			initMem:     []byte{0x80, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04},
+			wantInSize:  8,
+			wantOutSize: 0,
+			wantInData:  []byte{0x80, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04},
+			wantMem:     []byte{0x80, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := setup(t)
+			defer s.Destroy()
+			ctx := s.Ctx
+
+			conn, devFD, err := newTestConnection(s, maxActiveRequestsDefault)
+			if err != nil {
+				t.Fatalf("newTestConnection: %v", err)
+			}
+			defer devFD.DecRef(ctx)
+			conn.minor = linux.FUSE_KERNEL_MINOR_VERSION
+			conn.maxWrite = 128 * 1024
+			conn.maxPages = fuseDefaultMaxPagesPerReq
+			conn.setInitialized()
+			defer conn.Abort(ctx)
+
+			var (
+				gotIn     linux.FUSEIoctlIn
+				gotInData []byte
+				calls     int
+				writeErr  error
+			)
+			stop := make(chan struct{})
+			srvDone := make(chan struct{})
+			go func() {
+				defer close(srvDone)
+				buf := make([]byte, 256*1024)
+				for {
+					n, stopped, err := readDevPacket(ctx, devFD, buf, stop)
+					if stopped || err != nil {
+						return
+					}
+					var hdr linux.FUSEHeaderIn
+					body := hdr.UnmarshalUnsafe(buf[:n])
+					inData := gotIn.UnmarshalUnsafe(body)
+					gotInData = append([]byte(nil), inData...)
+					calls++
+					writeErr = writeDevReply(ctx, devFD, hdr.Unique, 0, marshalIoctlFinal(0, tc.reply))
+				}
+			}()
+
+			const arg = 64
+			userMem := &usermem.BytesIO{Bytes: make([]byte, 4096)}
+			copy(userMem.Bytes[arg:], tc.initMem)
+
+			ret, err := fuseIoctl(ctx, conn, 0, 1, userMem, tc.cmd, arg, false /* unrestricted */)
+			close(stop)
+			<-srvDone
+
+			if writeErr != nil {
+				t.Errorf("writeDevReply() = %v, want nil", writeErr)
+			}
+			if ret != 0 || err != nil {
+				t.Fatalf("fuseIoctl() = (%d, %v), want (0, nil)", ret, err)
+			}
+			if calls != 1 {
+				t.Fatalf("server calls = %d, want 1", calls)
+			}
+			if gotIn.Flags&linux.FUSE_IOCTL_UNRESTRICTED != 0 {
+				t.Errorf("flags = %#x, want FUSE_IOCTL_UNRESTRICTED clear", gotIn.Flags)
+			}
+			if gotIn.InSize != tc.wantInSize || gotIn.OutSize != tc.wantOutSize {
+				t.Errorf("(InSize, OutSize) = (%d, %d), want (%d, %d)", gotIn.InSize, gotIn.OutSize, tc.wantInSize, tc.wantOutSize)
+			}
+			if !bytes.Equal(gotInData, tc.wantInData) {
+				t.Errorf("input payload = %x, want %x", gotInData, tc.wantInData)
+			}
+			if gotMem := userMem.Bytes[arg : arg+len(tc.wantMem)]; !bytes.Equal(gotMem, tc.wantMem) {
+				t.Errorf("user memory at arg = %x, want %x", gotMem, tc.wantMem)
+			}
+		})
+	}
+}
+
 func TestFuseIoctlSafetyLimits(t *testing.T) {
 	const maxPages = fuseDefaultMaxPagesPerReq
 	maxPayload := uint64(maxPages) << hostarch.PageShift
@@ -337,6 +469,7 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 		wantRet      int64
 		wantErr      error
 		wantCalls    int
+		wantMem      []byte
 	}{
 		{
 			name:         "RetryRejectedWhenRestricted",
@@ -384,6 +517,20 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 					Flags:   linux.FUSE_IOCTL_RETRY,
 					InIovs:  1,
 					OutIovs: ^uint32(0),
+				})
+			},
+			wantErr:   linuxerr.ENOMEM,
+			wantCalls: 1,
+		},
+		{
+			name:         "InIovCountUint32Overflow",
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
+				return marshalIoctlOut(linux.FUSEIoctlOut{
+					Flags:   linux.FUSE_IOCTL_RETRY,
+					InIovs:  ^uint32(0),
+					OutIovs: 1,
 				})
 			},
 			wantErr:   linuxerr.ENOMEM,
@@ -542,6 +689,40 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 			wantCalls: 2,
 		},
 		{
+			name:         "OutIovecBeyondReplyIgnored",
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(call int, in linux.FUSEIoctlIn) []byte {
+				if call == 1 {
+					return marshalIoctlRetry(nil, []linux.FUSEIoctlIovec{
+						{Base: in.Arg, Len: 8},
+						{Base: ^uint64(0) - 8, Len: 36},
+					})
+				}
+				return marshalIoctlFinal(0, []byte("abcdefgh"))
+			},
+			wantCalls: 2,
+			wantMem:   []byte("abcdefgh"),
+		},
+		{
+			name:         "OutIovecPartialWriteBeforeWraparoundEFAULT",
+			unrestricted: true,
+			cmd:          linux.TCGETS,
+			replyFn: func(call int, in linux.FUSEIoctlIn) []byte {
+				if call == 1 {
+					return marshalIoctlRetry(nil, []linux.FUSEIoctlIovec{
+						{Base: in.Arg, Len: 8},
+						{Base: ^uint64(0) - 8, Len: 36},
+					})
+				}
+				// 16 bytes reach the second iovec so ^uint64(0)-8 + 16 wraps.
+				return marshalIoctlFinal(0, []byte("abcdefgh0123456789abcdef"))
+			},
+			wantErr:   linuxerr.EFAULT,
+			wantCalls: 2,
+			wantMem:   []byte("abcdefgh"),
+		},
+		{
 			name:         "OversizedOutputPayload",
 			unrestricted: false,
 			cmd:          linux.TCGETS2,
@@ -584,9 +765,9 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 			unrestricted: true,
 			cmd:          linux.TCGETS,
 			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
-				return marshalIoctlFinal(-512, nil)
+				return marshalIoctlFinal(-errno.ERESTARTSYS, nil)
 			},
-			wantRet:   -512,
+			wantRet:   -errno.ERESTARTSYS,
 			wantCalls: 1,
 		},
 		{
@@ -594,7 +775,7 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 			unrestricted: true,
 			cmd:          linux.TCGETS,
 			replyFn: func(_ int, _ linux.FUSEIoctlIn) []byte {
-				return marshalIoctlFinal(-515, nil)
+				return marshalIoctlFinal(-errno.ENOIOCTLCMD, nil)
 			},
 			wantErr:   linuxerr.ENOTTY,
 			wantCalls: 1,
@@ -696,6 +877,11 @@ func TestFuseIoctlSafetyLimits(t *testing.T) {
 			}
 			if tc.wantCalls > 0 && int(calls.Load()) != tc.wantCalls {
 				t.Errorf("server calls = %d, want %d", calls.Load(), tc.wantCalls)
+			}
+			if len(tc.wantMem) > 0 {
+				if got := userMem.Bytes[arg : arg+uint64(len(tc.wantMem))]; !bytes.Equal(got, tc.wantMem) {
+					t.Errorf("user memory at arg = %x, want %x", got, tc.wantMem)
+				}
 			}
 		})
 	}

@@ -17,6 +17,7 @@ package fuse
 import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/abi/linux/errno"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -24,6 +25,33 @@ import (
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
+
+// ioctlIOSequence builds an IOSequence covering the first limit bytes of iovs.
+// If an entry wraps around, it returns the preceding valid ranges together with
+// EFAULT so callers copy earlier segments before failing, matching Linux.
+func ioctlIOSequence(uio usermem.IO, iovs []linux.FUSEIoctlIovec, limit uint64) (usermem.IOSequence, error) {
+	ranges := make([]hostarch.AddrRange, 0, len(iovs))
+	var err error
+	for _, iov := range iovs {
+		n := min(iov.Len, limit)
+		if n == 0 {
+			// Copying an empty range still validates its address; Linux skips
+			// empty segments.
+			continue
+		}
+		ar, ok := hostarch.Addr(iov.Base).ToRange(n)
+		if !ok {
+			err = linuxerr.EFAULT
+			break
+		}
+		ranges = append(ranges, ar)
+		limit -= n
+	}
+	return usermem.IOSequence{
+		IO:    uio,
+		Addrs: hostarch.AddrRangeSeqFromSlice(ranges),
+	}, err
+}
 
 // fuseIoctl forwards an ioctl(2) syscall over conn via FUSE_IOCTL. When
 // unrestricted is true, FUSE_IOCTL_UNRESTRICTED is set and FUSE_IOCTL_RETRY
@@ -73,19 +101,13 @@ func fuseIoctl(ctx context.Context, conn *connection, nodeID, fh uint64, uio use
 	for {
 		var inBuf []byte
 		if inSize > 0 {
+			src, seqErr := ioctlIOSequence(uio, inIovs, inSize)
 			inBuf = make([]byte, inSize)
-			var off uint64
-			for _, iov := range inIovs {
-				if iov.Len == 0 {
-					continue
-				}
-				if _, ok := hostarch.Addr(iov.Base).AddLength(iov.Len); !ok {
-					return 0, linuxerr.EFAULT
-				}
-				if _, err := uio.CopyIn(ctx, hostarch.Addr(iov.Base), inBuf[off:off+iov.Len], usermem.IOOpts{}); err != nil {
-					return 0, err
-				}
-				off += iov.Len
+			if _, err := src.CopyIn(ctx, inBuf); err != nil {
+				return 0, err
+			}
+			if seqErr != nil {
+				return 0, seqErr
 			}
 		}
 
@@ -173,22 +195,12 @@ func fuseIoctl(ctx context.Context, conn *connection, nodeID, fh uint64, uio use
 			return 0, linuxerr.EIO
 		}
 		if len(trailing) > 0 {
-			rem := trailing
-			for _, iov := range outIovs {
-				if len(rem) == 0 {
-					break
-				}
-				if iov.Len == 0 {
-					continue
-				}
-				toCopy := min(uint64(len(rem)), iov.Len)
-				if _, ok := hostarch.Addr(iov.Base).AddLength(toCopy); !ok {
-					return 0, linuxerr.EFAULT
-				}
-				if _, err := uio.CopyOut(ctx, hostarch.Addr(iov.Base), rem[:toCopy], usermem.IOOpts{}); err != nil {
-					return 0, err
-				}
-				rem = rem[toCopy:]
+			dst, seqErr := ioctlIOSequence(uio, outIovs, uint64(len(trailing)))
+			if _, err := dst.CopyOut(ctx, trailing); err != nil {
+				return 0, err
+			}
+			if seqErr != nil {
+				return 0, seqErr
 			}
 		}
 
@@ -197,15 +209,12 @@ func fuseIoctl(ctx context.Context, conn *connection, nodeID, fh uint64, uio use
 		// register width, so userspace receives untranslatable values unchanged
 		// without triggering syscall restart on ERESTART* codes.
 		if out.Result < 0 {
-			// enoioctlcmd is the kernel-internal "unsupported ioctl" errno,
-			// which ioctl(2) reports as ENOTTY.
-			const enoioctlcmd = unix.Errno(515)
-			errno := unix.Errno(-int64(out.Result))
-			if errno == unix.ENOSYS || errno == enoioctlcmd {
+			errNo := unix.Errno(-int64(out.Result))
+			if errNo == unix.ENOSYS || errNo == errno.ENOIOCTLCMD {
 				return 0, linuxerr.ENOTTY
 			}
-			if syserr.IsValid(errno) {
-				return 0, linuxerr.ErrorFromUnix(errno)
+			if syserr.IsValid(errNo) {
+				return 0, linuxerr.ErrorFromUnix(errNo)
 			}
 		}
 		return uintptr(int64(out.Result)), nil

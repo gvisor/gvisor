@@ -857,7 +857,9 @@ func (conn *connection) write(ctx context.Context, src usermem.IOSequence) (int6
 	if !fut.validReplyLen(&hdr) {
 		// Reject the reply before allocating fut.data. As in Linux, complete
 		// the request with EIO and fail the server's write with EINVAL.
-		_ = conn.sendError(ctx, -int32(unix.EIO), hdr.Unique)
+		if err := conn.sendError(ctx, -int32(unix.EIO), hdr.Unique); err != nil {
+			return 0, err
+		}
 		return 0, linuxerr.EINVAL
 	}
 	delete(conn.completions, hdr.Unique)
