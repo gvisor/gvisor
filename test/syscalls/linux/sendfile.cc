@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/sendfile.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -620,14 +621,23 @@ TEST(SendFileTest, SendFileToSelf) {
   char c = 0x01;
   ASSERT_THAT(WriteFd(fd.get(), &c, 1), SyscallSucceedsWithValue(1));
 
-  // Arbitrarily chosen to make sendfile() take long enough that the sentry
-  // watchdog usually fires unless it's reset by sendfile() between iterations
-  // of the buffered copy. See b/172076632.
-  constexpr size_t kSendfileSize = 0xa00000;
+  // sendfile() reads from offset 0 and writes at the file offset, which is 1,
+  // so each byte that it writes is input for a later read.
+  constexpr off_t kSendfileSize = 4096;
 
   off_t offset = 0;
   ASSERT_THAT(sendfile(fd.get(), fd.get(), &offset, kSendfileSize),
               SyscallSucceedsWithValue(kSendfileSize));
+  EXPECT_EQ(offset, kSendfileSize);
+
+  struct stat st;
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, kSendfileSize + 1);
+
+  std::vector<char> buf(kSendfileSize + 1);
+  ASSERT_THAT(pread(fd.get(), buf.data(), buf.size(), 0),
+              SyscallSucceedsWithValue(buf.size()));
+  EXPECT_EQ(buf, std::vector<char>(buf.size(), c));
 }
 
 // NOTE(b/237442794): Regression test. Make sure sendfile works with a count
