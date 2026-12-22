@@ -40,6 +40,7 @@ go_test(
     deps = [
         "//pkg/ext4/ext4backend",
         "//pkg/ext4/ext4test",
+        "//pkg/sentry/fsimpl/ext4/vfsbackend",
         "//runsc/specutils",
         "@com_github_moby_sys_capability//:go_default_library",
     ],

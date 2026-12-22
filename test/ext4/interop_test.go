@@ -24,6 +24,7 @@ import (
 	"github.com/moby/sys/capability"
 	"gvisor.dev/gvisor/pkg/ext4/ext4backend"
 	"gvisor.dev/gvisor/pkg/ext4/ext4test"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/ext4/vfsbackend"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -95,6 +96,20 @@ func TestPkgExt4VsLinuxInterop(t *testing.T) {
 		Impl:         ext4backend.New(),
 		Oracle:       linux,
 		ExpectedCaps: ext4backend.ImplementedCaps,
+	}
+	runner.RunAll(t)
+}
+
+// TestVFSExt4VsLinuxInterop runs the full compatibility suite (including
+// differential POSIX scenarios, bidirectional dirty JBD2 replay, and journal
+// differential fuzzing) comparing pkg/sentry/fsimpl/ext4 directly against the
+// host Linux ext4 kernel oracle.
+func TestVFSExt4VsLinuxInterop(t *testing.T) {
+	linux := &LinuxBackend{}
+	runner := &ext4test.SuiteRunner{
+		Impl:         vfsbackend.New(),
+		Oracle:       linux,
+		ExpectedCaps: vfsbackend.ImplementedCaps,
 	}
 	runner.RunAll(t)
 }
