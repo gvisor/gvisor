@@ -49,6 +49,7 @@ go_library(
         "directory.go",
         "ext4.go",
         "filesystem.go",
+        "filesystem_write.go",
         "fstree.go",
         "inode.go",
         "inode_ops.go",
@@ -92,7 +93,10 @@ go_test(
     name = "ext4_test",
     size = "small",
     srcs = [
+        "bench_test.go",
+        "ext4_test.go",
         "mount_ro_test.go",
+        "overlay_test.go",
     ],
     embed = [":ext4"],
     deps = [
@@ -112,6 +116,7 @@ go_test(
         "//pkg/sentry/socket/unix/transport",
         "//pkg/sentry/vfs",
         "//pkg/state",
+        "//pkg/sync",
         "//pkg/usermem",
         "@org_golang_x_sys//unix:go_default_library",
     ],
@@ -126,20 +131,8 @@ go_test(
     data = [
         "//pkg/ext4/ext4test:testdata",
     ],
-    embed = [":ext4"],
     deps = [
-        "//pkg/abi/linux",
-        "//pkg/context",
-        "//pkg/errors",
-        "//pkg/errors/linuxerr",
-        "//pkg/ext4",
         "//pkg/ext4/ext4test",
-        "//pkg/fspath",
-        "//pkg/sentry/contexttest",
-        "//pkg/sentry/kernel/auth",
-        "//pkg/sentry/pgalloc",
-        "//pkg/sentry/vfs",
-        "//pkg/usermem",
-        "@org_golang_x_sys//unix:go_default_library",
+        "//pkg/sentry/fsimpl/ext4/vfsbackend",
     ],
 )
