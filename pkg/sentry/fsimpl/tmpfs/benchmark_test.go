@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -27,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 // Differences from stat_benchmark:
@@ -254,6 +256,66 @@ func BenchmarkTmpfsMountStat(b *testing.B) {
 			b.StopTimer()
 		})
 	}
+}
+
+// BenchmarkTmpfsPRead measures pread(2) on tmpfs files. Each goroutine reads
+// its own file, so the goroutines share only the mount and the filesystem.
+func BenchmarkTmpfsPRead(b *testing.B) {
+	const readSize = 64
+	ctx := contexttest.Context(b)
+	creds := auth.CredentialsFromContext(ctx)
+
+	vfsObj := vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		b.Fatalf("VFS init: %v", err)
+	}
+	vfsObj.MustRegisterFilesystemType("tmpfs", tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+		AllowUserMount: true,
+	})
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{}, nil)
+	if err != nil {
+		b.Fatalf("failed to create tmpfs root mount: %v", err)
+	}
+	defer mntns.DecRef(ctx)
+	root := mntns.Root(ctx)
+	defer root.DecRef(ctx)
+
+	fds := make([]*vfs.FileDescription, runtime.GOMAXPROCS(0))
+	for i := range fds {
+		fd, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse(fmt.Sprintf("%s.%d", filename, i)),
+		}, &vfs.OpenOptions{
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+			Mode:  0644,
+		})
+		if err != nil {
+			b.Fatalf("failed to create file: %v", err)
+		}
+		defer fd.DecRef(ctx)
+		if _, err := fd.Write(ctx, usermem.BytesIOSequence(make([]byte, readSize)), vfs.WriteOptions{}); err != nil {
+			b.Fatalf("write failed: %v", err)
+		}
+		fds[i] = fd
+	}
+
+	var next atomic.Int32
+	runtime.GC()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		fd := fds[int(next.Add(1)-1)%len(fds)]
+		buf := make([]byte, readSize)
+		dst := usermem.BytesIOSequence(buf)
+		for pb.Next() {
+			if n, err := fd.PRead(ctx, dst, 0, vfs.ReadOptions{}); err != nil || n != readSize {
+				b.Errorf("pread got (%d, %v), want (%d, nil)", n, err, readSize)
+				return
+			}
+		}
+	})
+	// Don't include deferred cleanup in benchmark time.
+	b.StopTimer()
 }
 
 func init() {

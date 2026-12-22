@@ -15,8 +15,11 @@
 package vfs
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"math/bits"
+	"reflect"
 	"runtime"
 	"testing"
 	"time"
@@ -254,6 +257,134 @@ func (s *mountTestSystem) mountState(mnt *Mount) (bool, *Mount) {
 	s.vfs.lockMounts()
 	defer s.vfs.unlockMounts(s.ctx)
 	return mnt.umounted, mnt.parent()
+}
+
+func TestMountFlagsBits(t *testing.T) {
+	// Mount.flags also holds ST_RDONLY, which is not a MountFlags field.
+	seen := uint32(linux.ST_RDONLY)
+	var all MountFlags
+	for i := range reflect.TypeFor[MountFlags]().NumField() {
+		name := reflect.TypeFor[MountFlags]().Field(i).Name
+		var flags MountFlags
+		reflect.ValueOf(&flags).Elem().Field(i).SetBool(true)
+		reflect.ValueOf(&all).Elem().Field(i).SetBool(true)
+
+		b := flags.bits()
+		if bits.OnesCount32(b) != 1 {
+			t.Errorf("%s: bits() = %#x, want exactly one bit", name, b)
+		}
+		if b&seen != 0 {
+			t.Errorf("%s: bits() = %#x overlaps the bits %#x of other flags", name, b, seen)
+		}
+		seen |= b
+		if got := mountFlagsFromBits(b); got != flags {
+			t.Errorf("%s: mountFlagsFromBits(%#x) = %+v, want %+v", name, b, got, flags)
+		}
+	}
+	for _, flags := range []MountFlags{{}, all} {
+		if got := mountFlagsFromBits(flags.bits()); got != flags {
+			t.Errorf("mountFlagsFromBits(%#x) = %+v, want %+v", flags.bits(), got, flags)
+		}
+	}
+}
+
+// testConcurrentRemounts remounts the root mount of a new VFS with each of opts
+// in turn, while other goroutines call check in a loop.
+func testConcurrentRemounts(t *testing.T, opts [2]MountOptions, check func(mnt *Mount) error) {
+	s := newMountTestSystem(t)
+	defer s.destroy()
+	mnt := s.root.Mount()
+	pop := &PathOperation{Root: s.root, Start: s.root}
+	if err := s.vfs.RemountAt(s.ctx, s.creds, pop, &opts[1]); err != nil {
+		t.Fatalf("RemountAt() failed: %v", err)
+	}
+
+	// busy asks the other goroutines to pause, so that their writes cannot
+	// block a remount forever.
+	var busy, done atomicbitops.Bool
+	var started, wg sync.WaitGroup
+	defer wg.Wait()
+	defer done.Store(true)
+	for range 4 {
+		started.Add(1)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			started.Done()
+			for !done.Load() {
+				if busy.Load() {
+					runtime.Gosched()
+					continue
+				}
+				if err := check(mnt); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	started.Wait()
+	for i := range 4000 {
+		for {
+			err := s.vfs.RemountAt(s.ctx, s.creds, pop, &opts[i%2])
+			if err == nil {
+				break
+			}
+			// A remount to read-only fails with EBUSY if a write is in progress.
+			if !linuxerr.Equals(linuxerr.EBUSY, err) {
+				t.Fatalf("RemountAt() failed: %v", err)
+			}
+			busy.Store(true)
+			runtime.Gosched()
+		}
+		busy.Store(false)
+	}
+}
+
+func TestConcurrentRemountAndFlagReads(t *testing.T) {
+	// Every option differs between set and clear.
+	set := MountOptions{
+		Flags:    MountFlags{NoExec: true, NoATime: true, NoDev: true, NoSUID: true},
+		ReadOnly: true,
+	}
+	var clear MountOptions
+	setBits := uint64(set.Flags.bits() | linux.ST_RDONLY)
+	testConcurrentRemounts(t, [2]MountOptions{set, clear}, func(mnt *Mount) error {
+		if got := mnt.Flags(); got != set.Flags && got != clear.Flags {
+			return fmt.Errorf("Flags() = %+v, want %+v or %+v", got, set.Flags, clear.Flags)
+		}
+		if got := mnt.MountFlags(); got != setBits && got != 0 {
+			return fmt.Errorf("MountFlags() = %#x, want %#x or 0", got, setBits)
+		}
+		if got := mnt.Options(); got != set && got != clear {
+			return fmt.Errorf("Options() = {Flags: %+v, ReadOnly: %t}, want all options set or all clear", got.Flags, got.ReadOnly)
+		}
+		// ReadOnly must not race with the remounts, but any result is possible.
+		mnt.ReadOnly()
+		return nil
+	})
+}
+
+// A mount must never be both writable and executable if each remount sets either
+// ReadOnly or NoExec.
+func TestConcurrentRemountWriteXorExec(t *testing.T) {
+	testConcurrentRemounts(t, [2]MountOptions{
+		{ReadOnly: true},
+		{Flags: MountFlags{NoExec: true}},
+	}, func(mnt *Mount) error {
+		if got := mnt.Options(); !got.ReadOnly && !got.Flags.NoExec {
+			return errors.New("Options() has neither ReadOnly nor NoExec")
+		}
+		if err := mnt.CheckBeginWrite(); err != nil {
+			return nil
+		}
+		defer mnt.EndWrite()
+		// The mount cannot become read-only before EndWrite.
+		if !mnt.Flags().NoExec {
+			return errors.New("Flags() does not have NoExec during a write")
+		}
+		return nil
+	})
 }
 
 func TestMountPromiseResolvedAfterRegister(t *testing.T) {
@@ -812,8 +943,8 @@ func TestCheckBeginWriteWaitsForUndoableReadOnly(t *testing.T) {
 		t.Run(fmt.Sprintf("undo=%t", undo), func(t *testing.T) {
 			var mnt Mount
 			mnt.readOnlySeq.BeginWrite()
-			if err := mnt.setReadOnlyLocked(true); err != nil {
-				t.Fatalf("setReadOnlyLocked(true) failed: %v", err)
+			if err := mnt.blockWritesLocked(); err != nil {
+				t.Fatalf("blockWritesLocked() failed: %v", err)
 			}
 			errc := make(chan error, 1)
 			go func() {
@@ -839,10 +970,14 @@ func TestCheckBeginWriteWaitsForUndoableReadOnly(t *testing.T) {
 				t.Fatalf("CheckBeginWrite returned %v before the change was kept or undone", err)
 			case <-time.After(10 * time.Millisecond):
 			}
+			// A change that can be undone is not visible.
+			if mnt.ReadOnly() {
+				t.Error("ReadOnly() is true before the change was kept")
+			}
 			// Writers of other read-only mounts do not wait.
 			var other Mount
-			if err := other.setReadOnlyLocked(true); err != nil {
-				t.Fatalf("setReadOnlyLocked(true) failed: %v", err)
+			if err := other.blockWritesLocked(); err != nil {
+				t.Fatalf("blockWritesLocked() failed: %v", err)
 			}
 			if err := other.CheckBeginWrite(); err != linuxerr.EROFS {
 				t.Fatalf("CheckBeginWrite of another mount: got %v, want %v", err, linuxerr.EROFS)
@@ -850,7 +985,7 @@ func TestCheckBeginWriteWaitsForUndoableReadOnly(t *testing.T) {
 			var want error = linuxerr.EROFS
 			wantWriters := int64(math.MinInt64)
 			if undo {
-				mnt.setReadOnlyLocked(false)
+				mnt.unblockWritesLocked()
 				want = nil
 				wantWriters = 1
 			}
@@ -862,5 +997,60 @@ func TestCheckBeginWriteWaitsForUndoableReadOnly(t *testing.T) {
 				t.Errorf("writers: got %#x, want %#x", got, wantWriters)
 			}
 		})
+	}
+}
+
+// TestReadOnlyAgreesWithWrites checks that when a write operation finds that
+// SetMountAttrAt made the mount read-only, ReadOnly agrees.
+func TestReadOnlyAgreesWithWrites(t *testing.T) {
+	s := newMountTestSystem(t)
+	defer s.destroy()
+	// SetMountAttrAt changes a parent before its child, so the innermost mount
+	// changes last.
+	innermost := s.root.Mount()
+	for range 100 {
+		mp := newMountTestDentry()
+		innermost = s.mount(innermost, mp, false /* locked */)
+		mp.DecRef(s.ctx)
+	}
+
+	const rounds = 1000
+	writable := make(chan struct{})
+	readOnly := make(chan bool)
+	go func() {
+		for range writable {
+			for innermost.CheckBeginWrite() == nil {
+				innermost.EndWrite()
+			}
+			// The mount stays read-only until this is received.
+			readOnly <- innermost.ReadOnly()
+		}
+	}()
+	pop := &PathOperation{Root: s.root, Start: s.root}
+	set := &MountOptions{ReadOnly: true}
+	clear := &MountOptions{}
+	disagreed := 0
+	defer close(writable)
+	for range rounds {
+		writable <- struct{}{}
+		for {
+			err := s.vfs.SetMountAttrAt(s.ctx, s.creds, pop, set, clear, 0 /* propFlag */, true /* recursive */)
+			if err == nil {
+				break
+			}
+			// The change fails with EBUSY if a write is in progress.
+			if !linuxerr.Equals(linuxerr.EBUSY, err) {
+				t.Fatalf("SetMountAttrAt() failed to set read-only: %v", err)
+			}
+		}
+		if !<-readOnly {
+			disagreed++
+		}
+		if err := s.vfs.SetMountAttrAt(s.ctx, s.creds, pop, clear, set, 0 /* propFlag */, true /* recursive */); err != nil {
+			t.Fatalf("SetMountAttrAt() failed to clear read-only: %v", err)
+		}
+	}
+	if disagreed != 0 {
+		t.Errorf("ReadOnly() was false after a write failed with EROFS in %d of %d rounds", disagreed, rounds)
 	}
 }

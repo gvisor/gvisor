@@ -154,6 +154,7 @@ go_test(
         "//pkg/sentry/contexttest",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/vfs",
+        "//pkg/usermem",
     ],
 )
 

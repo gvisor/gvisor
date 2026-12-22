@@ -871,7 +871,7 @@ func (i *inode) Readlink(ctx context.Context, mnt *vfs.Mount) (string, error) {
 			return "", err
 		}
 		i.link = string(res.data[res.hdr.SizeBytes():])
-		if !mnt.Options().ReadOnly {
+		if !mnt.ReadOnly() {
 			i.attrTime = ktime.ZeroTime
 		}
 	}
