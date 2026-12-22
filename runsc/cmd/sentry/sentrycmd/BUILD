@@ -58,6 +58,8 @@ go_test(
     size = "small",
     srcs = ["chroot_test.go"],
     embed = [":sentrycmd"],
+    # The test re-executes into a new user namespace to bind mount and chroot.
+    namespaces = True,
     deps = [
         "//runsc/config",
         "//runsc/specutils",

@@ -53,23 +53,32 @@ def test_requirements(cpus = None, memory_mib = None):
             fail("%s must be a positive int, got: %r" % (name, value))
     return struct(cpus = cpus, memory_mib = memory_mib)
 
-def with_test_requirements(kwargs, requirements = None, privileged = False):
+def with_test_requirements(kwargs, requirements = None, namespaces = False, privileged = False):
     """Adds runtime requirements of a test to its rule arguments.
 
     The requirements apply only to the test action, so build actions keep the
     platform defaults. Execution properties already in kwargs take precedence.
 
+    Request the narrowest of namespaces and privileged that the test needs,
+    and write the reason next to the request; see README.md.
+
     Args:
       kwargs: the test rule arguments. This function does not change them.
       requirements: the result of test_requirements, or None.
-      privileged: the test runs as root on its own kernel, so that it can
-        create namespaces and change system state. The kernel has IPv6
-        enabled.
+      namespaces: the test runs as an unprivileged user in a Firecracker VM,
+        so that it can create user namespaces and other namespaces in them.
+        The VM has IPv6 enabled.
+        Sets GVISOR_TEST_REQUIRE_NAMESPACES=1.
+        A small test without a timeout gets a moderate timeout; see README.md.
+      privileged: implies namespaces, but the test runs as root, so that it
+        can change system state.
+        Sets GVISOR_TEST_REQUIRE_ROOT=1.
 
     Returns:
       A copy of kwargs that includes the requirements.
     """
     props = {}
+    env = []
     if requirements and requirements.cpus != None:
         # https://www.buildbuddy.io/docs/rbe-platforms/#runner-resource-allocation
         # A Firecracker VM gets this many vCPUs, plus any executor
@@ -89,21 +98,49 @@ def with_test_requirements(kwargs, requirements = None, privileged = False):
         # https://github.com/buildbuddy-io/buildbuddy/blob/662525e20/enterprise/server/tasksize/tasksize.go#L658-L688
         # https://github.com/buildbuddy-io/buildbuddy/blob/662525e20/server/util/platform/platform.go#L783-L797
         props["test.EstimatedMemory"] = str(requirements.memory_mib * 1024 * 1024)
-    if privileged:
+    if namespaces or privileged:
+        # OCI containers can forbid namespaces; see README.md.
         # https://www.buildbuddy.io/docs/rbe-microvms/
         # https://www.buildbuddy.io/docs/rbe-platforms/#action-isolation-and-hermeticity-properties
+        # https://github.com/buildbuddy-io/buildbuddy/blob/512156d03/enterprise/server/remote_execution/execution_experiments/execution_experiments.go#L56
         props["test.workload-isolation-type"] = "firecracker"
 
+        # Firecracker runs the action as root with all capabilities unless
+        # this property names another user. A numeric ID does not have to
+        # exist in the container image. Do not use 65534 (nobody): runsc and
+        # some tests use it as the ID of an unmapped user.
         # https://www.buildbuddy.io/docs/rbe-platforms/#runner-container-support
-        props["test.dockerUser"] = "root"
+        # https://github.com/buildbuddy-io/buildbuddy/blob/512156d03/enterprise/server/remote_execution/containers/firecracker/firecracker.go#L833-L838
+        # https://github.com/buildbuddy-io/buildbuddy/blob/512156d03/enterprise/server/vmexec/vmexec.go#L766-L778
+        # https://github.com/buildbuddy-io/buildbuddy/blob/512156d03/enterprise/server/remote_execution/commandutil/commandutil_unix.go#L131-L140
+        props["test.dockerUser"] = "root" if privileged else "1000:1000"
 
-        # Firecracker otherwise boots with ipv6.disable=1. This property is
-        # not documented.
+        # Firecracker otherwise boots with ipv6.disable=1. Enable IPv6 so
+        # that tests see IPv6 loopback as they do in OCI containers. This
+        # property is not documented.
         # https://github.com/buildbuddy-io/buildbuddy/blob/662525e20/server/util/platform/platform.go#L188-L191
         props["test.network-enable-ipv6"] = "true"
 
+        # TODO(https://github.com/buildbuddy-io/buildbuddy/issues/14636):
+        # Remove when the action timeout stops counting image pull and VM
+        # boot. The executor starts the action timeout before it boots the
+        # VM.
+        if kwargs.get("timeout") == None and kwargs.get("size") == "small":
+            kwargs = kwargs | {"timeout": "moderate"}
+
+        env.append("GVISOR_TEST_REQUIRE_NAMESPACES=1")
+
+    if privileged:
+        env.append("GVISOR_TEST_REQUIRE_ROOT=1")
+
         # The VM runs only this test action, so the test runner may let
         # native tests keep the VM's root user.
+        env.append("GVISOR_TEST_DEDICATED_KERNEL=1")
+
+    if env:
+        if "test.env-overrides" in kwargs.get("exec_properties", {}):
+            fail("exec_properties must not set test.env-overrides with namespaces or privileged")
+
         # https://www.buildbuddy.io/docs/rbe-platforms/#action-command-modification
-        props["test.env-overrides"] = "GVISOR_TEST_DEDICATED_KERNEL=1"
+        props["test.env-overrides"] = ",".join(env)
     return kwargs | {"exec_properties": props | kwargs.get("exec_properties", {})}
