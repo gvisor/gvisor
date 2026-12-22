@@ -51,7 +51,8 @@ const ImplementedCaps = ext4test.CapSuperblockCsum |
 	ext4test.CapExtentWrite |
 	ext4test.CapTruncateOrphan |
 	ext4test.CapDirLinear |
-	ext4test.CapNamespace
+	ext4test.CapNamespace |
+	ext4test.CapXattr
 
 // Backend implements ext4test.Backend, ext4test.DeviceRunner, and
 // ext4test.PrimitiveOracle for pkg/ext4.Image.
@@ -440,6 +441,22 @@ func (c *chmodApplier) apply(di *ext4.DiskInode) error {
 	return nil
 }
 
+// checkUserXattrInode enforces Linux's xattr_permission rule that user.*
+// extended attributes are only allowed on regular files and directories.
+func checkUserXattrInode(img *ext4.Image, ino uint32, name string) error {
+	if !strings.HasPrefix(name, "user.") {
+		return nil
+	}
+	di, err := img.ReadInode(ino)
+	if err != nil {
+		return err
+	}
+	if !di.IsRegular() && !di.IsDir() {
+		return linuxerr.EPERM
+	}
+	return nil
+}
+
 func execOpOnImage(img *ext4.Image, op ext4test.Op, now time.Time, heldOrphanInos *[]uint32) error {
 	switch op.Kind {
 	case ext4test.OpWriteFile:
@@ -592,6 +609,26 @@ func execOpOnImage(img *ext4.Image, op ext4test.Op, now time.Time, heldOrphanIno
 		}
 		_, _, err = img.CreateSymlink(parentIno, base, op.Target, 0, 0, now)
 		return err
+
+	case ext4test.OpSetXattr:
+		ino, err := resolvePathIno(img, op.Path)
+		if err != nil {
+			return err
+		}
+		if err := checkUserXattrInode(img, ino, op.Name); err != nil {
+			return err
+		}
+		return img.SetXattr(ino, op.Name, string(op.Data), op.Flags, now)
+
+	case ext4test.OpRemoveXattr:
+		ino, err := resolvePathIno(img, op.Path)
+		if err != nil {
+			return err
+		}
+		if err := checkUserXattrInode(img, ino, op.Name); err != nil {
+			return err
+		}
+		return img.RemoveXattr(ino, op.Name, now)
 
 	case ext4test.OpChmod:
 		ino, err := resolvePathFollow(img, op.Path)
@@ -862,6 +899,22 @@ func walkImageDir(img *ext4.Image, dirIno uint32, prefix string, out *[]imgWalkE
 		case unix.S_IFDIR:
 			if err := walkImageDir(img, di.Ino, rel, out); err != nil {
 				return err
+			}
+		}
+		if names, err := img.ListXattr(di.Ino); err == nil && len(names) > 0 {
+			xattrs := make(map[string]string)
+			for _, name := range names {
+				if !strings.HasPrefix(name, "user.") {
+					continue
+				}
+				val, err := img.GetXattr(di.Ino, name)
+				if err != nil {
+					return fmt.Errorf("GetXattr(%d, %s): %w", di.Ino, name, err)
+				}
+				xattrs[name] = hex.EncodeToString([]byte(val))
+			}
+			if len(xattrs) > 0 {
+				es.Xattrs = xattrs
 			}
 		}
 		*out = append(*out, imgWalkEntry{rel: rel, ino: di.Ino, snap: es})
