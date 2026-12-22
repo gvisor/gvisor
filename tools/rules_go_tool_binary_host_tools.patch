@@ -1,0 +1,16 @@
+# Runs binary_wrapper.sh, the Bash script that builds the rules_go builder, on an
+# execution platform with host tools.
+# TODO(https://github.com/bazel-contrib/rules_go/pull/4864): Remove when a
+# release builds it without a shell.
+
+--- a/go/private/rules/binary.bzl
++++ b/go/private/rules/binary.bzl
+@@ -683,6 +683,8 @@
+ 
+ go_tool_binary = rule(
+     implementation = _go_tool_binary_impl,
++    # Bazel does not check the visibility of a constraint value here.
++    exec_compatible_with = ["@@//tools/bazeldefs:has_host_tools"],
+     attrs = {
+         "srcs": attr.label_list(
+             allow_files = True,

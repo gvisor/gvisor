@@ -92,7 +92,9 @@ PosixErrorOr<bool> RSeqSupported() {
   }
 }
 
-constexpr char kRseqBinary[] = "test/syscalls/linux/rseq/rseq";
+// LINT.IfChange
+constexpr char kRseqBinary[] = "test/syscalls/linux/rseq/rseq_binary.elf";
+// LINT.ThenChange(rseq/BUILD)
 
 void RunChildTest(std::string test_case, int want_status) {
   std::string path = RunfilePath(kRseqBinary);

@@ -13,9 +13,9 @@
 // limitations under the License.
 
 // This binary reads a tar stream on stdin and writes a zstd output to stdout.
-// It is intended to be used as `compressor` for a pkg_tar rule.
-// pkg_tar doesn't support zstd by default, and shelling out to the host's
-// zstd CLI results in non-deterministic output.
+// It is the `compressor` of the release archives, which tools/release.bzl
+// defines. Shelling out to the host's zstd CLI results in non-deterministic
+// output.
 //
 // The parameters that work best for the release are also non-standard (but
 // picked to still work with a default-implementation decoder).

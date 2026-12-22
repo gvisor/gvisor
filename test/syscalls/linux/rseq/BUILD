@@ -2,28 +2,33 @@
 # depend on libc, which might use rseq itself.
 
 load("//tools:arch.bzl", "select_arch")
-load("//tools:defs.bzl", "cc_flags_supplier", "cc_library", "cc_toolchain")
+load("//tools:defs.bzl", "cc_flags_supplier", "cc_library", "cc_toolchain", "host_tools_genrule")
 
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
 )
 
-genrule(
+# Runs the C compiler from Bash.
+# TODO(https://github.com/gvisor/gvisor/pull/16597): build with
+# freestanding_cc_binary.
+host_tools_genrule(
     name = "rseq_binary",
     srcs = [
         "critical.h",
         "critical_amd64.S",
         "critical_arm64.S",
         "rseq.cc",
-        "syscalls.h",
         "start_amd64.S",
         "start_arm64.S",
+        "syscalls.h",
         "test.h",
         "types.h",
         "uapi.h",
     ],
-    outs = ["rseq"],
+    # LINT.IfChange
+    outs = ["rseq_binary.elf"],
+    # LINT.ThenChange(../rseq.cc)
     cmd = "$(CC) " +
           "$(CC_FLAGS) " +
           "-I. " +
@@ -36,7 +41,7 @@ genrule(
           "-ffreestanding " +
           "-fno-exceptions " +
           "-o " +
-          "$(execpath rseq) " +
+          "$@ " +
           select_arch(
               amd64 = "$(execpath critical_amd64.S) $(execpath start_amd64.S) ",
               arm64 = "$(execpath critical_arm64.S) $(execpath start_arm64.S) ",

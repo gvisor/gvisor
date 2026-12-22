@@ -2994,7 +2994,7 @@ cc_binary(
     name = "rseq_test",
     testonly = 1,
     srcs = ["rseq.cc"],
-    data = ["//test/syscalls/linux/rseq"],
+    data = ["//test/syscalls/linux/rseq:rseq_binary"],
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [

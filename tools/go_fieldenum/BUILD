@@ -7,6 +7,7 @@ licenses(["notice"])
 go_binary(
     name = "fieldenum",
     srcs = ["main.go"],
+    pure = True,
     visibility = ["//:sandbox"],
 )
 

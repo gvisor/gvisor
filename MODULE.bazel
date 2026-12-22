@@ -10,6 +10,19 @@ bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "buildifier_prebuilt", version = "10.3.0.2")
 
 bazel_dep(name = "cpplint", version = "2.0.2", dev_dependency = True)
+single_version_override(
+    module_name = "cpplint",
+    patch_strip = 1,
+    patches = [
+        # Sets stamp = 0. cpplint does not need stamping, but it inherits
+        # build --stamp from .bazelrc, and rules_python writes the build data of
+        # a stamped binary with Bash.
+        # TODO(https://github.com/bazel-contrib/rules_python/commit/fc37a8922):
+        # Remove with the update to rules_python 2.6.0, which has this change.
+        "//tools:cpplint_nostamp.patch",
+    ],
+    version = "2.0.2",
+)
 
 bazel_dep(name = "bazel_lib", version = "3.4.0")
 bazel_dep(name = "yq.bzl", version = "0.4.0")
@@ -27,6 +40,14 @@ bazel_dep(name = "grpc", version = "1.86.1", repo_name = "com_github_grpc_grpc")
 
 # Select gRPC's c-ares configuration header without a shell.
 bazel_dep(name = "c-ares", version = "1.34.9.bcr.1", repo_name = None)
+
+# Configure make without a shell. Older versions of these rules run the compiler
+# with /bin/sh. Where there is none, they report no error, but configure make as
+# if the C library had none of the functions and headers that they check.
+# https://github.com/periareon/rules_cc_autoconf/commit/8e7ad85a7
+# TODO(https://github.com/bazelbuild/bazel-central-registry/pull/12623):
+# Remove with the update to make 4.4.1.bcr.4, which needs this version.
+bazel_dep(name = "rules_cc_autoconf", version = "0.36.0", repo_name = None)
 bazel_dep(name = "protobuf", version = "37.0", repo_name = "com_google_protobuf")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "abseil-cpp", version = "20260817.0", repo_name = "com_google_absl")
@@ -42,29 +63,76 @@ bazel_dep(name = "cel-spec", version = "0.25.1")
 governance = use_extension("//governance/tools/maintainers:repositories.bzl", "governance")
 use_repo(governance, "governance_areas")
 
-# Protobuf 37 separates the C++ reflection headers used by gRPC 1.86.
 single_version_override(
     module_name = "grpc",
     patch_strip = 1,
-    patches = ["//tools:grpc_upb_reflection_cc.patch"],
+    patches = [
+        # Adds dependencies on reflection_cc: gRPC 1.86 includes C++ reflection
+        # headers that Protobuf 37 moved to that target.
+        # https://github.com/protocolbuffers/protobuf/commit/bbe3b9e4f
+        # TODO(https://github.com/grpc/grpc/pull/44031): Remove with the update
+        # to gRPC 1.86.1.bcr.1, which has this change.
+        "//tools:grpc_upb_reflection_cc.patch",
+        # Links each protoc plugin to its public name, instead of copying it
+        # with a genrule that needs Bash.
+        # TODO(https://github.com/grpc/grpc/pull/43825): Remove when a release
+        # has this change.
+        "//tools:grpc_plugin_symlink.patch",
+    ],
     version = "1.86.1",
 )
 
-# TODO(https://github.com/protocolbuffers/protobuf/commit/b1f8a6e38): Remove
-# when the release generates stage-1 upb sources without Bash.
 single_version_override(
     module_name = "protobuf",
     patch_strip = 1,
-    patches = ["//tools:protobuf-upb-stage1.patch"],
+    patches = [
+        # Generates the stage-1 upb sources with protoc directly, instead of
+        # with a genrule that needs Bash.
+        # TODO(https://github.com/protocolbuffers/protobuf/commit/b1f8a6e38):
+        # Remove with the update to Protobuf 38, which has this change.
+        "//tools:protobuf-upb-stage1.patch",
+        # Skips the version check of protoc, a Bash script, for the protoc of the
+        # protobuf module itself. Its version is always correct: it is built
+        # from the module, or downloaded by its SHA-256.
+        # TODO(https://github.com/protocolbuffers/protobuf/issues/27307):
+        # Remove when a release has this change.
+        "//tools:protobuf_authenticity.patch",
+    ],
     version = "37.0",
+)
+
+single_version_override(
+    module_name = "make",
+    patch_strip = 1,
+    patches = [
+        # Sets allow_symlink = True on the copy_file target that makes config.h,
+        # because copy_file runs Bash to make a copy, but not to make a symlink.
+        # rules_foreign_cc builds TLDK with this make.
+        # TODO(https://github.com/bazelbuild/bazel-central-registry/pull/12623):
+        # Remove with the update to make 4.4.1.bcr.4, which has this change.
+        "//tools:make_config_h_symlink.patch",
+    ],
+    version = "4.4.1.bcr.1",
 )
 
 single_version_override(
     module_name = "rules_go",
     patch_strip = 1,
     patches = [
+        # Links all objects of the static libraries in cdeps. Nothing refers to
+        # the DPDK drivers of the plugin stack, which register themselves in
+        # constructors, so the linker would omit them.
+        # https://github.com/bazel-contrib/rules_go/issues/1486
         "//tools:rules_cgo.patch",
+        # Adds export data (.x) and archives (.a) to the outputs of tool and
+        # proto libraries, and to GoArchive for transitive dependencies. The
+        # nogo aspect reads types and compiled code from them.
         "//tools:rules_go_export.patch",
+        # Runs binary_wrapper.sh, the Bash script that builds the rules_go
+        # builder, on an execution platform with host tools.
+        # TODO(https://github.com/bazel-contrib/rules_go/pull/4864): Remove
+        # when a release builds it without a shell.
+        "//tools:rules_go_tool_binary_host_tools.patch",
     ],
     version = "0.66.0",
 )
@@ -72,16 +140,26 @@ single_version_override(
 single_version_override(
     module_name = "google_benchmark",
     patch_strip = 1,
-    patches = ["//tools:benchmark-umbrella-exports.patch"],
+    patches = [
+        # Marks the includes of benchmark.h as exports, so that Include Cleaner
+        # accepts benchmark.h for the names that they declare.
+        # TODO(https://github.com/google/benchmark/commit/0a78b5d20): Remove
+        # when a release has this change.
+        "//tools:benchmark-umbrella-exports.patch",
+    ],
 )
 
 ### LLVM
-# TODO(https://github.com/hermeticbuild/hermetic-llvm/commit/c2688aeec):
-# Drop this patch once the musl mirrors are in a module release.
 single_version_override(
     module_name = "llvm",
     patch_strip = 1,
-    patches = ["//tools:llvm-musl-mirror.patch"],
+    patches = [
+        # Adds mirrors of the musl source archive, because musl.libc.org is
+        # sometimes unreachable.
+        # https://github.com/hermeticbuild/hermetic-llvm/commit/c2688aeec
+        # TODO(https://github.com/gvisor/gvisor/pull/16597): remove.
+        "//tools:llvm-musl-mirror.patch",
+    ],
 )
 
 # The NVIDIA ABI parser only inspects gVisor's supported CPU architectures.
@@ -133,7 +211,12 @@ http_archive(
     build_file = "//external/tools/plugin-stack:upstream/tldk/BUILD",
     patch_args = ["-p1"],
     patches = [
+        # Builds only the static library, with the tools, DPDK sources and
+        # jobserver that Bazel supplies. The makefiles of TLDK would download
+        # and patch DPDK themselves.
         "//external/tools/plugin-stack:tldk-build.patch",
+        # Replaces the use of glibc internals, because the static plugin stack
+        # links musl.
         "//external/tools/plugin-stack:tldk-musl.patch",
     ],
     sha256 = "00bc2824cbc3024c4e5514ebac7ecab6598dd60e444af9dfeece079bc5b96980",
@@ -141,20 +224,37 @@ http_archive(
     urls = ["https://github.com/alipay/tldk/archive/cec8ff773c2ee609a1fcbc389aecb4dbb4e3bb88.tar.gz"],
 )
 
-# TLDK's DPDK 18.11 patch adds virtio-user's fd and vhost_fd arguments for
-# the sandbox's packet socket and /dev/vhost-net. Port those arguments before
-# upgrading DPDK.
 http_archive(
     name = "plugin_dpdk",
     build_file = "//external/tools/plugin-stack:upstream/dpdk/BUILD",
     patch_args = ["-p1"],
     patches = [
+        # Rounds the IPv6 fragment size down to 8 bytes. Without this,
+        # fragmentation fails for an MTU of 1500.
+        # https://github.com/DPDK/dpdk/commit/7a838c879
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0001-ip_frag-fix-IPv6-when-MTU-sizes-not-aligned-to-8.patch",
+        # Declares vhost_msg_strings extern in a header. Without this, the link
+        # fails with multiple definitions.
+        # https://github.com/DPDK/dpdk/commit/198cce711
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0002-net-virtio-fix-build.patch",
+        # Disables a GCC warning about pointers to packed members, which DPDK
+        # makes an error. TLDK applies this to its DPDK; a Clang build does not
+        # need it.
+        # https://github.com/DPDK/dpdk/commit/a385972c3
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0003-PATCH-mk-disable-warning-for-packed-member-pointer.patch",
+        # Changes DPDK for TLDK as a plugin stack. This includes the fd and
+        # vhost_fd arguments of virtio-user, for the packet socket and the
+        # /dev/vhost-net of the sandbox. Port these before a DPDK upgrade.
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0004-TLDK-v2-compatible-with-tldk-working-as-plugin-stack.patch",
+        # Copies the VFIO container file descriptor out of a multi-process
+        # reply before DPDK frees the reply.
+        # https://github.com/DPDK/dpdk/commit/d6298844d
         "@libpluginstack//:dpdk/dpdk-v18.11_patches/0005-vfio-fix-use-after-free-with-multiprocess.patch",
+        # Runs the linker and objdump that Bazel selects, where DPDK runs "ld"
+        # and "objdump" from the host.
         "//external/tools/plugin-stack:dpdk-build.patch",
+        # Replaces the use of glibc features that musl does not have, because
+        # the static plugin stack links musl.
         "//external/tools/plugin-stack:dpdk-musl.patch",
     ],
     sha256 = "0026a9bc67f37f07969101bdf72fd5921169b4744f765118e5db57cace645bee",
@@ -272,6 +372,10 @@ register_toolchains(
     "@qemu_user_toolchains//:qemu_linux_riscv64_on_linux_aarch64",
     "@qemu_user_toolchains//:qemu_linux_riscv64_on_linux_x86_64",
     "@qemu_user_toolchains//:qemu_linux_x86_64_on_linux_aarch64",
+    # Without this one, Bazel would precompile the seccomp filters under QEMU on
+    # an executor of the other architecture instead of natively: see
+    # tools/bazeldefs/BUILD. Last, because it matches all platforms.
+    "//tools/bazeldefs:no_emulator",
 )
 
 ### Docker integration test images
@@ -758,6 +862,12 @@ img_pull(
 ### Toolchains
 register_toolchains("@llvm//toolchain:all")
 
+# Ahead of the default test toolchain of Bazel: see tools/bazeldefs/BUILD.
+register_toolchains(
+    "//tools/bazeldefs:test_toolchain_amd64",
+    "//tools/bazeldefs:test_toolchain_arm64",
+)
+
 ### Go
 go_sdk = use_extension("@io_bazel_rules_go//go:extensions.bzl", "go_sdk")
 go_sdk.from_file(
@@ -765,7 +875,15 @@ go_sdk.from_file(
     go_mod = "//:go.mod",
     patch_strip = 1,
     patches = [
+        # Lets the linker set the initial GOMAXPROCS, so that runsc does not
+        # read /proc/self/cgroup and /proc/self/mountinfo when it starts. That
+        # is slow on a machine with many mounts.
+        # https://github.com/golang/go/issues/77911
         "//tools:go_static_gomaxprocs.patch",
+        # Caches the sorted result of Scope.Names in go/types, because nogo
+        # calls it often.
+        # TODO(https://github.com/golang/go/commit/8002a0da7): Remove with the
+        # update to Go 1.28, which has this change.
         "//tools:go_types_memoize.patch",
     ],
 )
@@ -1325,7 +1443,11 @@ go_deps.gazelle_override(
 )
 go_deps.module_override(
     patch_strip = 1,
-    patches = ["//tools:protobuf.disable-binary-reading-on-init.patch"],
+    patches = [
+        # Stops the package from hashing its own binary at startup, to start
+        # runsc 1 ms sooner. The hash only makes the text output unstable.
+        "//tools:protobuf.disable-binary-reading-on-init.patch",
+    ],
     path = "google.golang.org/protobuf",
 )
 go_deps.gazelle_override(

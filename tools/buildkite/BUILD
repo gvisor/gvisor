@@ -16,6 +16,10 @@ py_library(
 py_binary(
     name = "buildkite",
     srcs = ["buildkite.py"],
+    # rules_python writes the build data of a stamped binary with Bash.
+    # TODO(https://github.com/bazel-contrib/rules_python/commit/fc37a8922):
+    # Remove with the update to rules_python 2.6.0, which has this change.
+    stamp = 0,
 )
 
 py_test(

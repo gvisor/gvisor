@@ -1,0 +1,14 @@
+# Sets allow_symlink = True on the copy_file target that makes config.h,
+# because copy_file runs Bash to make a copy, but not to make a symlink.
+# rules_foreign_cc builds TLDK with this make.
+# TODO(https://github.com/bazelbuild/bazel-central-registry/pull/12623):
+# Remove with the update to make 4.4.1.bcr.4, which has this change.
+
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -419,4 +419,5 @@
+         "//conditions:default": ":config_h_posix",
+     }),
+     out = "src/config.h",
++    allow_symlink = True,
+ )

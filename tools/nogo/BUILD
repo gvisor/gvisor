@@ -1,5 +1,6 @@
 load("//tools:defs.bzl", "bzl_library", "go_binary", "go_reset_target", "select_goarch", "select_goos")
-load("//tools/nogo:defs.bzl", "nogo_objdump", "nogo_stdlib", "nogo_target")
+load("//tools/bazeldefs:host_tools_rules.bzl", "nogo_objdump")
+load("//tools/nogo:defs.bzl", "nogo_stdlib", "nogo_target")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -34,6 +35,10 @@ go_reset_target(
     visibility = ["//visibility:public"],
 )
 
+# Builds cmd/objdump with a Bash command line, which gives go build an
+# absolute GOCACHE.
+# TODO(https://github.com/bazel-contrib/rules_go/pull/4772): use the objdump
+# of the Go SDK.
 nogo_objdump(
     name = "objdump",
 )
@@ -48,5 +53,5 @@ go_reset_target(
 bzl_library(
     name = "defs_bzl",
     srcs = ["defs.bzl"],
-    visibility = ["//visibility:private"],
+    visibility = ["//tools/bazeldefs:__pkg__"],
 )

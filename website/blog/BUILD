@@ -1,4 +1,5 @@
-load("//website:defs.bzl", "doc", "docs")
+load("//tools/bazeldefs:host_tools_rules.bzl", "docs")
+load("//website:defs.bzl", "doc")
 
 package(
     default_applicable_licenses = ["//:license"],

@@ -5,8 +5,8 @@ and C++ headers. Protobuf 37 moved def.hpp and message.hpp to reflection_cc:
 https://github.com/protocolbuffers/protobuf/commit/bbe3b9e4f
 
 Keep the C dependencies and add the C++ target to each library using it.
-TODO: Remove this patch when upgrading to a gRPC release that supports
-Protobuf 37 and declares these C++ dependencies.
+TODO(https://github.com/grpc/grpc/pull/44031): Remove with the update to gRPC
+1.86.1.bcr.1, which has this change.
 
 diff --git a/BUILD b/BUILD
 --- a/BUILD
