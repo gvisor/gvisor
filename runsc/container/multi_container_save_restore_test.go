@@ -1813,6 +1813,83 @@ func testMultiContainerCheckpointRestoreStartSubcontainer(t *testing.T, conf *co
 	}
 }
 
+// TestCheckpointRestoreUnrelatedContainer checks that containers that the
+// checkpoint does not wait for are rejected, and that the containers in the
+// checkpoint can still be restored after that.
+func TestCheckpointRestoreUnrelatedContainer(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	setupTestRootDir(t, conf)
+	conf.RestoreSpecValidation = config.RestoreSpecValidationEnforce
+	dir := checkpointDir(t)
+
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd, sleepCmd)
+	for i, name := range []string{"root", "api", "worker"} {
+		podSpecs[i].Annotations[specutils.ContainerdContainerNameAnnotation] = name
+	}
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{}); err != nil {
+		t.Fatalf("error checkpointing: %v", err)
+	}
+
+	sbID := testutil.RandomContainerID()
+	unrelatedSpecs, _ := createSpecs(sleepCmd, sleepCmd)
+	unrelated := unrelatedSpecs[1]
+	unrelated.Annotations[specutils.ContainerdContainerNameAnnotation] = "metrics"
+	for _, spec := range []*specs.Spec{podSpecs[1], podSpecs[2], unrelated} {
+		spec.Annotations[specutils.ContainerdSandboxIDAnnotation] = sbID
+	}
+	restore := func(spec *specs.Spec, id string) (*Container, error) {
+		t.Helper()
+		bundle, cleanupBundle, err := testutil.SetupBundleDir(spec)
+		if err != nil {
+			t.Fatalf("error setting up bundle: %v", err)
+		}
+		t.Cleanup(cleanupBundle)
+		c, err := New(conf, Args{ID: id, Spec: spec, BundleDir: bundle, CheckpointDirPath: dir})
+		if err != nil {
+			t.Fatalf("error creating container %q: %v", id, err)
+		}
+		t.Cleanup(func() { c.Destroy() })
+		return c, c.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+	}
+	mustRestore := func(spec *specs.Spec, id string) *Container {
+		t.Helper()
+		c, err := restore(spec, id)
+		if err != nil {
+			t.Fatalf("error restoring container %q: %v", specutils.ContainerName(spec), err)
+		}
+		return c
+	}
+	mustReject := func(spec *specs.Spec) {
+		t.Helper()
+		c, err := restore(spec, testutil.RandomContainerID())
+		if err == nil {
+			t.Errorf("restoring container %q succeeded, want error", specutils.ContainerName(spec))
+		}
+		if err := c.Destroy(); err != nil {
+			t.Errorf("error destroying container %q: %v", specutils.ContainerName(spec), err)
+		}
+	}
+
+	root := mustRestore(podSpecs[0], sbID)
+	mustReject(unrelated)
+	api := mustRestore(podSpecs[1], testutil.RandomContainerID())
+	mustReject(podSpecs[1])
+	worker := mustRestore(podSpecs[2], testutil.RandomContainerID())
+	if err := root.WaitRestore(); err != nil {
+		t.Fatalf("error waiting for restore: %v", err)
+	}
+	for _, c := range []*Container{root, api, worker} {
+		if _, err := executeCombinedOutput(conf, c, nil, "/bin/true"); err != nil {
+			t.Errorf("error executing in container %q: %v", specutils.ContainerName(c.Spec), err)
+		}
+	}
+}
+
 // restoreNoRootContainer restores imagePath into a new sandbox sbID with no root
 // container, then restores subSpecs in checkpoint order.
 func restoreNoRootContainer(t *testing.T, conf *config.Config, imagePath, sbID string, subSpecs []*specs.Spec) (*Container, []*Container) {

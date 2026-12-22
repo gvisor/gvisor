@@ -1359,6 +1359,9 @@ type AsyncPagesFileLoad struct {
 	// no other read is in flight.
 	throttled atomicbitops.Bool
 
+	// If canceled is true, the async page loader goroutine stops loading.
+	canceled atomicbitops.Bool
+
 	// lfStatus communicates MemoryFile.LoadFrom() state to the async page
 	// loader goroutine.
 	lfStatus syncevent.Waiter
@@ -1590,6 +1593,15 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 // It is idempotent.
 func (apfl *AsyncPagesFileLoad) Unthrottle() {
 	if apfl.throttled.Swap(false) {
+		apfl.lfStatus.Notify(aplLFPending)
+	}
+}
+
+// Cancel makes page loading fail with ECANCELED, unless it is already done. It
+// does not wait for that: the doneCallback passed to StartAsyncPagesFileLoad
+// reports the end of page loading. Cancel is idempotent.
+func (apfl *AsyncPagesFileLoad) Cancel() {
+	if !apfl.canceled.Swap(true) {
 		apfl.lfStatus.Notify(aplLFPending)
 	}
 }
@@ -1954,6 +1966,12 @@ func (apfl *AsyncPagesFileLoad) main() {
 	}
 
 	for {
+		if apfl.canceled.Load() {
+			apfl.mu.Lock()
+			apfl.errVal.Store(linuxerr.ECANCELED)
+			apfl.mu.Unlock()
+			return
+		}
 		// Enqueue as many reads as possible.
 		if !apfl.canEnqueue() {
 			panic("main loop invariant failed")
