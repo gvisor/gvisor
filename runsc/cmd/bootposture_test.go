@@ -62,12 +62,17 @@ type postureCase struct {
 
 // TestBootPosture checks the Sentry process (`boot`)'s security posture.
 func TestBootPosture(t *testing.T) {
+	needsRoot(t)
+	// Under the race detector, this skip makes cmd_bootposture_root_test a no-op.
 	if sync.RaceEnabled {
 		t.Skip("Skipping test when running with race detector (gotsan); dynamically linked binary cannot re-exec in minimal chroot")
 	}
 	if missing := sandboxposture.UnsupportedFeatures(); len(missing) > 0 {
-		t.Skipf("This kernel cannot report %s, so a collected posture would not be exhaustive", strings.Join(missing, ", "))
+		skipUnlessRequired(t, "This kernel cannot report %s, so a collected posture would not be exhaustive", strings.Join(missing, ", "))
 	}
+	// TODO: The kvm and coretags cases always skip on the BuildBuddy
+	// executors, which have no /dev/kvm and no core scheduling with active
+	// SMT. Run them on hosts that have these.
 	for _, tc := range []postureCase{
 		{name: "default", directfs: true, network: config.NetworkSandbox},
 		{name: "hostinet", directfs: true, network: config.NetworkHost},
@@ -128,7 +133,7 @@ func testBootPosture(t *testing.T, tc postureCase) {
 	conf.IgnoreCgroups = true
 
 	if isHostNetwork && !ownNetNS {
-		t.Skip("This process has no network namespace of its own; a host-network sandbox cannot be checked from it")
+		testutil.SkipWithoutNamespaces(t, "This process has no network namespace of its own; a host-network sandbox cannot be checked from it")
 	}
 
 	if !tc.directfs {
@@ -139,7 +144,7 @@ func testBootPosture(t *testing.T, tc postureCase) {
 			t.Fatalf("Checking whether UID 65534 is mapped: %v", err)
 		}
 		if !mapped {
-			t.Skip("UID 65534 is not mapped in this user namespace")
+			skipUnlessRequired(t, "UID 65534 is not mapped in this user namespace")
 		}
 		// Check if the Sentry binary is runnable by `nobody`.
 		sentryPath, err := gvisorbinaries.GvisorSentry.Path()
