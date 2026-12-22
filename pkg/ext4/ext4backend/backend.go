@@ -53,7 +53,8 @@ const ImplementedCaps = ext4test.CapSuperblockCsum |
 	ext4test.CapDirLinear |
 	ext4test.CapNamespace |
 	ext4test.CapXattr |
-	ext4test.CapHTreeRead
+	ext4test.CapHTreeRead |
+	ext4test.CapHTreeWrite
 
 // Backend implements ext4test.Backend, ext4test.DeviceRunner, and
 // ext4test.PrimitiveOracle for pkg/ext4.Image.
