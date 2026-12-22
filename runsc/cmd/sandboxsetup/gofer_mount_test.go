@@ -24,6 +24,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -130,7 +131,7 @@ func TestSafeSetupAndMoveMountDanglingSymlink(t *testing.T) {
 	srcFD, err := unix.OpenTree(unix.AT_FDCWD, src, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
 	if err != nil {
 		if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
-			t.Skipf("open_tree unavailable: %v", err)
+			testutil.SkipWithoutNamespaces(t, "open_tree unavailable: %v", err)
 		}
 		t.Fatalf("unix.OpenTree(%q) failed: %v", src, err)
 	}

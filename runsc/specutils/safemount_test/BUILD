@@ -10,6 +10,8 @@ go_test(
     size = "small",
     srcs = ["safemount_test.go"],
     data = [":safemount_runner"],
+    # The test creates user and mount namespaces.
+    namespaces = True,
     deps = [
         "//pkg/test/testutil",
         "@org_golang_x_sys//unix:go_default_library",
