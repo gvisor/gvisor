@@ -87,6 +87,19 @@ const (
 	connDirectionStateAll       connDirectionState = connDirectionStateOpen | connDirectionStateRcvClosed | connDirectionStateSndClosed
 )
 
+// hangupEvents returns the hangup events that the closed directions in s
+// make ready.
+func (s connDirectionState) hangupEvents() waiter.EventMask {
+	var events waiter.EventMask
+	if s&connDirectionStateRcvClosed != 0 {
+		events |= waiter.EventRdHUp
+	}
+	if s == connDirectionStateAll {
+		events |= waiter.EventHUp
+	}
+	return events
+}
+
 // connected returns true when s is one of the states representing an
 // endpoint connected to a peer.
 func (s EndpointState) connected() bool {
@@ -1015,6 +1028,9 @@ func (e *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 			if e.RcvBufUsed > 0 || e.RcvClosed {
 				result |= waiter.ReadableEvents
 			}
+			// Every path that sets RcvClosed also records it in the
+			// direction state, but an endpoint restored from a checkpoint
+			// that an older Sentry saved may not have it recorded.
 			if e.RcvClosed {
 				e.updateConnDirectionState(connDirectionStateRcvClosed)
 			}
@@ -1022,12 +1038,7 @@ func (e *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 		}
 	}
 
-	// Determine whether endpoint is half-closed with rcv shutdown
-	if e.connDirectionState() == connDirectionStateRcvClosed {
-		result |= waiter.EventRdHUp
-	}
-
-	return result
+	return result | e.connDirectionState().hangupEvents()
 }
 
 // Purging pending rcv segments is only necessary on RST.
@@ -2739,6 +2750,7 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 			// Mark read side as closed.
 			e.rcvQueueMu.Lock()
 			e.RcvClosed = true
+			e.updateConnDirectionState(connDirectionStateRcvClosed)
 			rcvBufUsed := e.RcvBufUsed
 			e.rcvQueueMu.Unlock()
 			// If we're fully closed and we have unread data we need to abort
@@ -2749,13 +2761,7 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 			}
 			// Wake up any readers that maybe waiting for the stream to become
 			// readable.
-			events := waiter.ReadableEvents
-			if e.shutdownFlags&tcpip.ShutdownWrite == 0 {
-				// If ShutdownWrite is not set, write end won't close and
-				// we end up with a half-closed connection
-				events |= waiter.EventRdHUp
-			}
-			e.waiterQueue.Notify(events)
+			e.waiterQueue.Notify(waiter.ReadableEvents | e.connDirectionState().hangupEvents())
 		}
 
 		// Close for write.
@@ -2794,7 +2800,7 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 
 			// Wake up any writers that maybe waiting for the stream to become
 			// writable.
-			e.waiterQueue.Notify(waiter.WritableEvents)
+			e.waiterQueue.Notify(waiter.WritableEvents | e.connDirectionState().hangupEvents())
 		}
 
 		return nil
@@ -3231,6 +3237,7 @@ func (e *Endpoint) updateSndBufferUsage(v int) {
 //
 // +checklocks:e.mu
 func (e *Endpoint) readyToRead(s *segment) {
+	events := waiter.ReadableEvents
 	e.rcvQueueMu.Lock()
 	if s != nil {
 		e.RcvBufUsed += s.payloadSize()
@@ -3241,9 +3248,11 @@ func (e *Endpoint) readyToRead(s *segment) {
 		}
 	} else {
 		e.RcvClosed = true
+		e.updateConnDirectionState(connDirectionStateRcvClosed)
+		events |= e.connDirectionState().hangupEvents()
 	}
 	e.rcvQueueMu.Unlock()
-	e.waiterQueue.Notify(waiter.ReadableEvents)
+	e.waiterQueue.Notify(events)
 }
 
 // coalesceLocked appends the payload of s to the last segment in the receive

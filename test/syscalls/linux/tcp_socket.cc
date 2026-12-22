@@ -54,6 +54,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -1199,6 +1200,88 @@ TEST_P(TcpSocketTest, SendProgressesAfterRcvBufShrinkWithUnreadData) {
     received += n;
   }
   sender.Join();
+}
+
+// The epoll tests below add the socket to the epoll instance before the
+// shutdown. epoll_wait reports the socket only if the shutdown notifies the
+// epoll interest, because epoll_wait checks only the interests that were
+// notified.
+
+// The peer's write shutdown notifies an epoll interest in EPOLLRDHUP alone.
+TEST_P(TcpSocketTest, PeerWriteShutdownNotifiesRdHupOnlyEpoll) {
+  FileDescriptor epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), accepted_.get(), EPOLLRDHUP, 0));
+  ASSERT_THAT(shutdown(connected_.get(), SHUT_WR), SyscallSucceeds());
+
+  struct epoll_event ev;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, -1),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(ev.events, EPOLLRDHUP);
+}
+
+// A read shutdown notifies an epoll interest in EPOLLRDHUP alone.
+TEST_P(TcpSocketTest, ReadShutdownNotifiesRdHupOnlyEpoll) {
+  FileDescriptor epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), accepted_.get(), EPOLLRDHUP, 0));
+  ASSERT_THAT(shutdown(accepted_.get(), SHUT_RD), SyscallSucceeds());
+
+  struct epoll_event ev;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, -1),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(ev.events, EPOLLRDHUP);
+}
+
+// shutdown(SHUT_RDWR) reports EPOLLRDHUP and EPOLLHUP.
+TEST_P(TcpSocketTest, ReadWriteShutdownNotifiesRdHupAndHup) {
+  FileDescriptor epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), accepted_.get(), EPOLLRDHUP, 0));
+  ASSERT_THAT(shutdown(accepted_.get(), SHUT_RDWR), SyscallSucceeds());
+
+  struct epoll_event ev;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, -1),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(ev.events, EPOLLRDHUP | EPOLLHUP);
+}
+
+// A write shutdown after the peer's write shutdown (LAST-ACK) notifies an
+// epoll interest in hangups alone, and reports EPOLLRDHUP and EPOLLHUP.
+TEST_P(TcpSocketTest, WriteShutdownAfterPeerFinNotifiesHup) {
+  FileDescriptor epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), accepted_.get(), EPOLLRDHUP, 0));
+  ASSERT_THAT(shutdown(connected_.get(), SHUT_WR), SyscallSucceeds());
+
+  struct epoll_event ev;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, -1),
+              SyscallSucceedsWithValue(1));
+  ASSERT_EQ(ev.events, EPOLLRDHUP);
+
+  FileDescriptor hup_epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(hup_epfd.get(), accepted_.get(), 0, 0));
+  ASSERT_THAT(shutdown(accepted_.get(), SHUT_WR), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(epoll_wait)(hup_epfd.get(), &ev, 1, -1),
+              SyscallSucceedsWithValue(1));
+  // The peer may have acknowledged the FIN already, so the socket may be
+  // closed, and gVisor reports EPOLLERR for closed sockets.
+  EXPECT_EQ(ev.events & EPOLLHUP, EPOLLHUP);
+
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, -1),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(ev.events & (EPOLLRDHUP | EPOLLHUP), EPOLLRDHUP | EPOLLHUP);
+}
+
+// The peer's write shutdown after a write shutdown (FIN-WAIT-2 to TIME-WAIT)
+// reports EPOLLRDHUP and EPOLLHUP.
+TEST_P(TcpSocketTest, PeerFinAfterWriteShutdownNotifiesRdHupAndHup) {
+  FileDescriptor epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), accepted_.get(), EPOLLRDHUP, 0));
+  ASSERT_THAT(shutdown(accepted_.get(), SHUT_WR), SyscallSucceeds());
+  ASSERT_THAT(shutdown(connected_.get(), SHUT_WR), SyscallSucceeds());
+
+  struct epoll_event ev;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, -1),
+              SyscallSucceedsWithValue(1));
+  // gVisor reports EPOLLERR in TIME-WAIT.
+  EXPECT_EQ(ev.events & (EPOLLRDHUP | EPOLLHUP), EPOLLRDHUP | EPOLLHUP);
 }
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, TcpSocketTest,
