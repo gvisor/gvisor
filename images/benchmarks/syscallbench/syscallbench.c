@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <getopt.h>
 #include <linux/audit.h>
+#include <linux/bpf_common.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <stdio.h>

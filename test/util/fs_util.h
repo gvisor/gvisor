@@ -16,11 +16,20 @@
 #define GVISOR_TEST_UTIL_FS_UTIL_H_
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+#include <functional>
+#include <initializer_list>
+#include <ios>
+#include <ostream>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "absl/strings/string_view.h"

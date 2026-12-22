@@ -17,10 +17,15 @@
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
+#include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
 
 namespace gvisor {
