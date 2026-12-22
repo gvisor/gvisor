@@ -1,0 +1,38 @@
+# Skips the version check of protoc, a Bash script, for the protoc of the
+# protobuf module itself. Its version is always correct: it is built from the
+# module, or downloaded by its SHA-256.
+# TODO(https://github.com/protocolbuffers/protobuf/issues/27307):
+# Remove when a release has this change.
+
+diff --git a/bazel/private/oss/toolchains/prebuilt/protoc_authenticity.bzl b/bazel/private/oss/toolchains/prebuilt/protoc_authenticity.bzl
+--- a/bazel/private/oss/toolchains/prebuilt/protoc_authenticity.bzl
++++ b/bazel/private/oss/toolchains/prebuilt/protoc_authenticity.bzl
+@@ -9,8 +9,16 @@
+ 
+ load("//bazel/common:proto_common.bzl", "proto_common")
+ load("//bazel/private:toolchain_helpers.bzl", "toolchains")
++load("//toolchain:platforms.bzl", "PROTOBUF_PLATFORMS")
+ load(":tool_integrity.bzl", "RELEASE_VERSION")
+ 
++# The repositories that provide the protoc of this protobuf module: its own, which
++# builds protoc from source, and those that download a release by its SHA-256.
++_MODULE_PROTOC_REPOS = [Label("//:protoc").repo_name] + [
++    Label("@prebuilt_protoc.{}//:protoc".format(platform.replace("-", "_"))).repo_name
++    for platform in PROTOBUF_PLATFORMS
++]
++
+ def _protoc_authenticity_impl(ctx):
+     # When this flag is disabled, then users have no way to replace the protoc binary with their own toolchain registration.
+     # Therefore there's no validation to perform.
+@@ -20,6 +28,11 @@ def _protoc_authenticity_impl(ctx):
+     if not toolchain:
+         fail("Protocol compiler toolchain could not be resolved.")
+     proto_lang_toolchain_info = toolchain.proto
++
++    # Only a protoc from another repository can have a different version. Do not
++    # register the action for the others: it needs Bash.
++    if proto_lang_toolchain_info.proto_compiler.executable.owner.repo_name in _MODULE_PROTOC_REPOS:
++        return [OutputGroupInfo(_validation = depset())]
+     validation_output = ctx.actions.declare_file("validation_output.txt")
+ 
+     ctx.actions.run_shell(

@@ -1,3 +1,4 @@
+load("@//tools/bazeldefs:host_tools.bzl", "NEEDS_HOST_TOOLS")
 load("@bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
 load("@bazel_skylib//rules/directory:glob.bzl", "directory_glob")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
@@ -79,10 +80,13 @@ make(
         "OBJDUMP": "$(execpath @llvm//tools:llvm-objdump)",
         "RTE_TARGET": "x86_64-native-linuxapp-$(C_COMPILER)",
     },
+    # rules_foreign_cc runs make and its own build script with Bash and
+    # coreutils. A build of TLDK and DPDK with cc_library would not need them;
+    # none is in progress.
     exec_compatible_with = [
         "@platforms//cpu:x86_64",
         "@platforms//os:linux",
-    ],
+    ] + NEEDS_HOST_TOOLS,
     # DPDK executes build helpers on hosts without a musl interpreter.
     features = select({
         ":musl": ["fully_static_link"],

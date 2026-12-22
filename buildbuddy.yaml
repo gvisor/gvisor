@@ -13,6 +13,12 @@ actions:
           bazel query --ignore_dev_dependency --lockfile_mode=off
           'deps(//:release)' --output=label_kind >/dev/null
 
+  - name: Check the targets that need host tools (BuildBuddy)
+    arch: amd64
+    triggers: *triggers
+    steps:
+      - run: python3 tools/host_tools/host_tools.py
+
   # The coordinator runs Bazel on AMD64. Each action selects its own Linux
   # execution and target architecture.
   # https://github.com/aya-rs/bpf-linker/pull/566

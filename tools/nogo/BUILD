@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "bzl_library", "go_binary", "go_reset_target", "select_goarch", "select_goos")
+load("//tools:defs.bzl", "NEEDS_HOST_TOOLS", "bzl_library", "go_binary", "go_reset_target", "select_goarch", "select_goos")
 load("//tools/nogo:defs.bzl", "nogo_objdump", "nogo_stdlib", "nogo_target")
 
 package(
@@ -36,6 +36,11 @@ go_reset_target(
 
 nogo_objdump(
     name = "objdump",
+    # Builds cmd/objdump with a Bash command line, which gives go build an
+    # absolute GOCACHE.
+    # TODO(https://github.com/bazel-contrib/rules_go/pull/4772): use the objdump
+    # of the Go SDK.
+    exec_compatible_with = NEEDS_HOST_TOOLS,
 )
 
 # As above.

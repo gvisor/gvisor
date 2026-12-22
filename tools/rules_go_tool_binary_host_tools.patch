@@ -1,0 +1,16 @@
+# Builds the rules_go builder, which binary_wrapper.sh starts with Bash, on an
+# execution platform with host tools.
+# TODO(https://github.com/bazel-contrib/rules_go/pull/4864): Remove when a
+# release builds it without a shell.
+
+--- a/go/private/sdk_build_defs.bzl
++++ b/go/private/sdk_build_defs.bzl
+@@ -69,7 +69,7 @@
+     go_tool_binary(
+         name = "builder",
+         srcs = ["@io_bazel_rules_go//go/tools/builders:builder_srcs"],
+-        exec_compatible_with = exec_compatible_with,
++        exec_compatible_with = exec_compatible_with + ["@@//tools/bazeldefs:has_host_tools"],
+         ldflags = "-X main.rulesGoStdlibPrefix={}".format(RULES_GO_STDLIB_PREFIX),
+         # The .exe suffix is required on Windows and harmless on other platforms.
+         # Output attributes are not configurable, so we use it everywhere.

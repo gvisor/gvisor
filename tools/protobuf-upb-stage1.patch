@@ -1,3 +1,8 @@
+# Generates the stage-1 upb sources with protoc directly, instead of with a
+# genrule that needs Bash.
+# TODO(https://github.com/protocolbuffers/protobuf/commit/b1f8a6e38):
+# Remove with the update to Protobuf 38, which has this change.
+
 diff --git a/upb_generator/bootstrap_compiler.bzl b/upb_generator/bootstrap_compiler.bzl
 index 8ca48a16c9ce3..0cdf7f94dca8a 100644
 --- a/upb_generator/bootstrap_compiler.bzl

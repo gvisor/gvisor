@@ -1,6 +1,6 @@
 """Wrappers for website documentation."""
 
-load("//tools:defs.bzl", "short_path")
+load("//tools:defs.bzl", "NEEDS_HOST_TOOLS", "short_path")
 
 # DocInfo is a provider which simple adds sufficient metadata to the source
 # files (and additional data files) so that a jeyll header can be constructed
@@ -185,12 +185,23 @@ body_classes: {body_classes}"""
         files = depset([tarball]),
     )]
 
-docs = rule(
+_docs = rule(
     implementation = _docs_impl,
-    doc = "Construct a site tarball from doc dependencies.",
     attrs = {
         "deps": attr.label_list(
             doc = "All document dependencies.",
         ),
     },
 )
+
+def docs(exec_compatible_with = [], **kwargs):
+    """Constructs a site tarball from doc dependencies.
+
+    Args:
+      exec_compatible_with: additional constraints on the execution platform.
+      **kwargs: other arguments of the rule: name, deps and common attributes.
+    """
+
+    # Runs a generated Bash script that runs grep, awk, sed and tar.
+    # TODO(https://github.com/gvisor/gvisor/pull/18665): remove.
+    _docs(exec_compatible_with = exec_compatible_with + NEEDS_HOST_TOOLS, **kwargs)

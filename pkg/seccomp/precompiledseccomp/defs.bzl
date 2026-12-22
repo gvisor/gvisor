@@ -151,6 +151,10 @@ def precompiled_seccomp_rules(
             srcs = [generator_src, out + ".gen_stubbed.go"],
             deps = base_gen_bin_deps,
             embedsrcs = embedsrcs,
+            # The stub runs on the execution platform, which may have no C
+            # library, so it must not use cgo, even with --config=race.
+            pure = True,
+            race = "off",
         )
 
     # Compile the real generator for the target platform and the stub for the

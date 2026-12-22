@@ -1,5 +1,6 @@
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("//images:defs.bzl", "docker_image")
-load("//tools:defs.bzl", "bzl_library", "pkg_tar")
+load("//tools:defs.bzl", "NEEDS_HOST_TOOLS", "bzl_library", "pkg_tar")
 load("//tools/yamltest:defs.bzl", "yaml_test")
 load("//website:defs.bzl", "doc", "docs")
 
@@ -67,6 +68,9 @@ genrule(
           "cp $(execpath //website/cmd/server) $$T/output/server && " +
           "tar -zcf $@ -C $$T/output . && " +
           "rm -rf $$T",
+    # Runs tar and Docker from Bash.
+    # TODO(https://github.com/gvisor/gvisor/pull/18665): remove.
+    exec_compatible_with = NEEDS_HOST_TOOLS,
     tags = [
         "local",
         "manual",
@@ -103,6 +107,9 @@ genrule(
           "done && " +
           "tar -C $$T -czf $@ . && " +
           "rm -rf $$T",
+    # Runs cat and tar from Bash.
+    # TODO(https://github.com/gvisor/gvisor/pull/18665): remove.
+    exec_compatible_with = NEEDS_HOST_TOOLS,
 )
 
 # config is "mostly" static content. These are parts of the site that are
@@ -200,11 +207,19 @@ docs(
 )
 
 # Generate JSON for system call tables
-genrule(
+run_binary(
     name = "syscalljson",
     outs = ["syscalls.json"],
-    cmd = "$(execpath //runsc/cmd/sentry:gvisor_sentry) -- help syscalls -format json -filename $@",
-    tools = ["//runsc/cmd/sentry:gvisor_sentry"],
+    args = [
+        "--",
+        "help",
+        "syscalls",
+        "-format",
+        "json",
+        "-filename",
+        "$(execpath syscalls.json)",
+    ],
+    tool = "//runsc/cmd/sentry:gvisor_sentry",
 )
 
 # Generate markdown from the json dump.
@@ -216,6 +231,9 @@ genrule(
           "$(execpath //website/cmd/syscalldocs) -in $< -out $$T && " +
           "tar -C $$T -czf $@ . && " +
           "rm -rf $$T",
+    # Runs tar from Bash.
+    # TODO(https://github.com/gvisor/gvisor/pull/18665): remove.
+    exec_compatible_with = NEEDS_HOST_TOOLS,
     tools = ["//website/cmd/syscalldocs"],
 )
 

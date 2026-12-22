@@ -6,11 +6,19 @@ load("@io_bazel_rules_go//go:def.bzl", "GoArchive", "GoInfo", "GoLibrary", _go_b
 load("@io_bazel_rules_go//proto:def.bzl", _go_grpc_library = "go_grpc_library", _go_proto_library = "go_proto_library")
 load("@with_cfg.bzl//:with_cfg.bzl", "with_cfg")
 load("//tools/bazeldefs:defs.bzl", "MUSL_PLATFORM_BY_ARCH", "select_arch", "select_system")
+load("//tools/bazeldefs:host_tools.bzl", "NEEDS_HOST_TOOLS")
 
 gazelle = _gazelle
 
 go_reset_target = _go_reset_target
-go_cov = native.genrule
+
+def go_cov(exec_compatible_with = [], **kwargs):
+    # Runs Bash scripts, which build a Go toolchain with make.bash or build
+    # with it.
+    # TODO(https://github.com/gvisor/gvisor/pull/16507): build the coverage
+    # binaries with rules_go.
+    native.genrule(exec_compatible_with = exec_compatible_with + NEEDS_HOST_TOOLS, **kwargs)
+
 go_export = _run_binary
 cov_available = True
 
