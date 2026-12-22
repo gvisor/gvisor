@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -37,8 +38,9 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// mountOverlay mounts an overlayfs under dir and returns its mount point. It
-// skips the test when overlayfs cannot be mounted (e.g. no privileges).
+// mountOverlay mounts an overlayfs under dir and returns its mount point. When
+// overlayfs cannot be mounted (e.g. no privileges), it skips the test, or fails
+// it if the test requires namespaces.
 func mountOverlay(t *testing.T, dir string) string {
 	t.Helper()
 	lower := filepath.Join(dir, "lower")
@@ -52,7 +54,7 @@ func mountOverlay(t *testing.T, dir string) string {
 	}
 	data := "lowerdir=" + lower + ",upperdir=" + upper + ",workdir=" + work
 	if err := unix.Mount("overlay", merged, "overlay", 0, data); err != nil {
-		t.Skipf("cannot mount overlayfs: %v", err)
+		testutil.SkipWithoutNamespaces(t, "cannot mount overlayfs: %v", err)
 	}
 	t.Cleanup(func() { unix.Unmount(merged, unix.MNT_DETACH) })
 	var statfs unix.Statfs_t
@@ -60,7 +62,7 @@ func mountOverlay(t *testing.T, dir string) string {
 		t.Fatalf("Statfs(%q): %v", merged, err)
 	}
 	if statfs.Type != unix.OVERLAYFS_SUPER_MAGIC {
-		t.Skipf("overlayfs at %q reports filesystem type %#x, want OVERLAYFS_SUPER_MAGIC", merged, statfs.Type)
+		testutil.SkipWithoutNamespaces(t, "overlayfs at %q reports filesystem type %#x, want OVERLAYFS_SUPER_MAGIC", merged, statfs.Type)
 	}
 	return merged
 }
