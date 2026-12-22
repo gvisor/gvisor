@@ -81,7 +81,7 @@ type MknodOptions struct {
 }
 
 // MountFlags contains flags as specified for mount(2), e.g. MS_NOEXEC.
-// MS_RDONLY is not part of MountFlags because it's tracked in Mount.writers.
+// MS_RDONLY is not part of MountFlags, because a change to read-only can fail.
 //
 // +stateify savable
 type MountFlags struct {
