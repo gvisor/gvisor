@@ -127,8 +127,24 @@ func (fd *directoryFD) lockIndex() directoryFDlockNameIndex {
 	return directoryFDlockNameIndex(fd.filesystem().depthIndex())
 }
 
+// maxCachedDirentsPerDir caps the size of a directory's shared d.dirents
+// cache so large listings do not pin unbounded memory on live directories
+// (open directoryFDs still retain their own fd.dirents snapshot).
+const maxCachedDirentsPerDir = 64
+
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *directoryFD) Release(ctx context.Context) {
+}
+
+// clearDirentsLocked drops cached directory entries for d without mutating any
+// slice already snapshotted by an open directoryFD.
+//
+// Preconditions: either d.fs.renameMu is locked for writing, or d.fs.renameMu
+// is locked for reading and d.dirMu is locked for writing.
+func (d *dentry) clearDirentsLocked() {
+	d.dirents = nil
+	d.direntsCopiedUp = false
+	d.hasDirents.Store(false)
 }
 
 // IterDirents implements vfs.FileDescriptionImpl.IterDirents.
@@ -184,8 +200,8 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 // itself, since callers of copy-up may already hold d.dirMu.
 //
 // Preconditions:
-//   - filesystem.renameMu must be locked.
-//   - d.dirMu must be locked.
+//   - filesystem.renameMu must be locked (for writing, or for reading with
+//     d.dirMu locked for writing).
 //   - d.isDir().
 func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 	// d.copiedUp never changes from 1 to 0, so if it is 1 here, the upper
@@ -195,6 +211,29 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 		return d.dirents, nil
 	}
 
+	dirents, copiedUp, err := d.readDirentsLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Cache small listings for reuse across concurrent/successive opens.
+	if len(dirents) <= maxCachedDirentsPerDir {
+		d.dirents = dirents
+		d.direntsCopiedUp = copiedUp
+		d.hasDirents.Store(true)
+	}
+	return dirents, nil
+}
+
+// readDirentsLocked reads and merges d's directory entries from its layers
+// without modifying d.dirents.
+//
+// Preconditions:
+//   - filesystem.renameMu must be locked (for writing, or for reading with
+//     d.dirMu locked for writing).
+//   - d.isDir().
+func (d *dentry) readDirentsLocked(ctx context.Context) ([]vfs.Dirent, bool, error) {
+	copiedUp := d.isCopiedUp()
 	parent := genericParentOrSelf(d)
 	dirents := []vfs.Dirent{
 		{
@@ -285,13 +324,9 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 		return true
 	})
 	if readdirErr != nil {
-		return nil, readdirErr
+		return nil, false, readdirErr
 	}
-
-	// Cache dirents for future directoryFDs.
-	d.dirents = dirents
-	d.direntsCopiedUp = copiedUp
-	return dirents, nil
+	return dirents, copiedUp, nil
 }
 
 // Seek implements vfs.FileDescriptionImpl.Seek.

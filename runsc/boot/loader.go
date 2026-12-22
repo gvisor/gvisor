@@ -55,6 +55,7 @@ import (
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/overlay"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/user"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -677,6 +678,11 @@ func New(args Args) (*Loader, error) {
 		metric.StopProfilingMetrics()
 	}
 	pkgstate.EnableGraphEngine(args.Conf.StateEngine == config.StateEngineGraph)
+	// When a global --dcache budget is configured (>= 0), disable per-mount
+	// overlay caching so overlaid submounts (including overlays mounted after
+	// checkpoint restore) cannot pin lower dentries or directfs host FDs
+	// outside the global cache budget.
+	overlay.SetDentryCacheDisabled(args.Conf.DCache >= 0)
 
 	// We initialize the rand package now to make sure /dev/urandom is pre-opened
 	// on kernels that do not support getrandom(2).
