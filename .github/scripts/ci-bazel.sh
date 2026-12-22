@@ -64,10 +64,6 @@ excluded_targets=(
   -//pkg/sentry/devices/nvproxy:nvproxy_driver_parity_test   # TODO: Declare the NVIDIA driver archives (gVisor #18332).
   -//runsc/sandbox:sandbox_test                              # TODO: Declare the sandbox test capabilities.
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18712): Re-enable this
-  # after the test restores its network namespace only when unshare succeeds.
-  # Remote workers forbid new network namespaces, so the test skips there.
-  -//runsc/specutils:specutils_test
   # TODO(https://github.com/gvisor/gvisor/pull/16597): Re-enable
   # RSEQ after the fixture is built with freestanding_cc_binary.
   -//test/syscalls/linux:rseq_test
