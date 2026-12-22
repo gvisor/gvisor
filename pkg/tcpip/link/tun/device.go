@@ -162,6 +162,12 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 					// Race detected: NIC got deleted in between.
 					continue
 				}
+				// As in Linux, a TUN device cannot be attached as a TAP
+				// device and vice versa.
+				if endpoint.isTap != flags.TAP {
+					endpoint.DecRef(ctx)
+					return nil, linuxerr.EINVAL
+				}
 				return endpoint, nil
 			}
 		}
@@ -198,7 +204,7 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 				// Race detected: A NIC has been created in between.
 				continue
 			}
-			return nil, linuxerr.EEXIST
+			return nil, linuxerr.EBUSY
 		default:
 			endpoint.DecRef(ctx)
 			return nil, linuxerr.EINVAL
@@ -206,12 +212,15 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 	}
 }
 
-// MTU returns the tun endpoint MTU (maximum transmission unit).
+// MaxWriteSize returns the maximum write length in bytes for d: the endpoint
+// MTU plus any packet information and Ethernet headers that the device flags
+// require.
 //
 // +checklocksexclude:d.mu
-func (d *Device) MTU() (uint32, error) {
+func (d *Device) MaxWriteSize() (int64, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
+	flags := d.flags
 	d.mu.RUnlock()
 	if endpoint == nil {
 		return 0, linuxerr.EBADFD
@@ -219,7 +228,14 @@ func (d *Device) MTU() (uint32, error) {
 	if !endpoint.IsAttached() {
 		return 0, linuxerr.EIO
 	}
-	return endpoint.MTU(), nil
+	size := int64(endpoint.MTU())
+	if !flags.NoPacketInfo {
+		size += PacketInfoHeaderSize
+	}
+	if flags.TAP {
+		size += header.EthernetMinimumSize
+	}
+	return size, nil
 }
 
 // Write takes ownership of data and injects one inbound packet into the network

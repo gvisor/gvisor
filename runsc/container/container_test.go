@@ -705,8 +705,8 @@ func TestGetNetworkConfig(t *testing.T) {
 				t.Fatalf("network config loopback links: got %d, want %d", got, want)
 			}
 			want := []netip.Prefix{
-				netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8),
-				netip.PrefixFrom(netip.IPv6Loopback(), 128),
+				netip.MustParsePrefix("127.0.0.1/8"),
+				netip.MustParsePrefix("::1/128"),
 			}
 			if got := networkArgs.LoopbackLinks[0].Addresses; !slices.Equal(got, want) {
 				t.Errorf("network config loopback addresses: got %v, want %v", got, want)
@@ -7662,5 +7662,21 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 		if got := c.GoferMountConfs[i].SuppressDirectFS; got != w {
 			t.Errorf("GoferMountConfs[%d].SuppressDirectFS = %t, want %t", i, got, w)
 		}
+	}
+}
+
+// TestSubcontainerCgroupIgnored checks that --ignore-cgroups skips the
+// subcontainer cgroup.
+func TestSubcontainerCgroupIgnored(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("true")
+	spec.Annotations = map[string]string{
+		specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeContainer,
+		specutils.ContainerdSandboxIDAnnotation:     "sandbox",
+	}
+	spec.Linux = &specs.Linux{CgroupsPath: "/" + testutil.RandomID("ignored")}
+	c := &Container{ID: "sub"}
+	cg, err := c.setupCgroupForSubcontainer(&config.Config{IgnoreCgroups: true}, spec)
+	if cg != nil || err != nil {
+		t.Errorf("setupCgroupForSubcontainer with --ignore-cgroups: got (%v, %v), want (nil, nil)", cg, err)
 	}
 }

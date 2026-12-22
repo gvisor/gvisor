@@ -1212,6 +1212,32 @@ func TestTPUProxyEnabled(t *testing.T) {
 	}
 }
 
+func TestValidateDevicesTPUVFIO(t *testing.T) {
+	ctrl := specs.LinuxDevice{Path: "/dev/vfio/vfio", Type: "c", Major: 10, Minor: 196}
+	nullDev := specs.LinuxDevice{Path: "/dev/null", Type: "c", Major: 1, Minor: 3}
+	dev0 := specs.LinuxDevice{Path: "/dev/vfio/0", Type: "c", Major: 244, Minor: 0}
+	dev1 := specs.LinuxDevice{Path: "/dev/vfio/1", Type: "c", Major: 244, Minor: 1}
+	dev4 := specs.LinuxDevice{Path: "/dev/vfio/4", Type: "c", Major: 244, Minor: 4}
+
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, ctrl}, []specs.LinuxDevice{dev4, ctrl}); err != nil {
+		t.Errorf("validateDevices(shifted /dev/vfio/0 -> /dev/vfio/4) failed: %v", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev1, ctrl}, []specs.LinuxDevice{dev4, ctrl}); err == nil || !strings.Contains(err.Error(), "length mismatch") {
+		t.Errorf("validateDevices(total length mismatch) = %v, want length mismatch error", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev1, ctrl}, []specs.LinuxDevice{dev4, nullDev, ctrl}); err == nil {
+		t.Error("validateDevices(TPU VFIO count mismatch) succeeded, want error")
+	} else if !strings.Contains(err.Error(), "TPU VFIO device count mismatch") || !strings.Contains(err.Error(), "/dev/vfio/0") {
+		t.Errorf("validateDevices(TPU VFIO count mismatch) = %v, want TPU VFIO count mismatch with unstripped devices", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev0, ctrl}, []specs.LinuxDevice{dev1, dev4, ctrl}); err == nil || !strings.Contains(err.Error(), "duplicate TPU VFIO device") {
+		t.Errorf("validateDevices(duplicate old TPU VFIO device) = %v, want duplicate TPU VFIO device error", err)
+	}
+	if err := validateDevices("Devices", "c0", []specs.LinuxDevice{dev0, dev1, ctrl}, []specs.LinuxDevice{dev4, dev4, ctrl}); err == nil || !strings.Contains(err.Error(), "duplicate TPU VFIO device") {
+		t.Errorf("validateDevices(duplicate new TPU VFIO device) = %v, want duplicate TPU VFIO device error", err)
+	}
+}
+
 // TestCopySpec checks that spec copies hold the given spec, and that the copy
 // is actually sealed (i.e. read-only).
 func TestCopySpec(t *testing.T) {

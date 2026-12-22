@@ -1,7 +1,7 @@
 """Defines a rule for syscall test targets."""
 
 load("@bazel_skylib//rules:native_binary.bzl", "native_test")
-load("//tools:defs.bzl", "default_platform", "platform_capabilities", "platforms", "save_restore_platforms")
+load("//tools:defs.bzl", "default_platform", "kcfi_executable", "platform_capabilities", "platforms", "save_restore_platforms", "with_test_requirements")
 
 # Maps platform names to a GVISOR_PLATFORM_SUPPORT environment variable consumed by platform_util.cc
 _platform_support_env_vars = {
@@ -39,6 +39,7 @@ def _syscall_test(
         in_sandbox_cgroup = "v1",
         requires_atime = False,
         add_host_random = False,
+        requirements = None,
         args = [],
         **kwargs):
     limit_ephemeral_ports = limit_ephemeral_ports and (network == "host" or platform == "native")
@@ -152,8 +153,26 @@ def _syscall_test(
     if platform == "ptrace":
         runner_args.append("--trace")
 
+    # Run the test binary built through kcfi_transition. All variants of a test
+    # share one kcfi_executable target.
+    kcfi_name = test.split(":")[1] + "_kcfi"
+    if not native.existing_rule(kcfi_name):
+        kcfi_executable(
+            name = kcfi_name,
+            binary = test,
+            testonly = True,
+        )
+    kcfi_test = ":" + kcfi_name
+
+    # Native, ptrace and systrap tests create namespaces.
+    kwargs = with_test_requirements(
+        kwargs,
+        requirements = requirements,
+        privileged = platform in ("native", "ptrace", "systrap"),
+    )
+
     runner = Label("//test/runner:runner")
-    launch_args = ["--syscall-test", "$(rootpath %s)" % runner, "$(rootpath %s)" % test]
+    launch_args = ["--syscall-test", "$(rootpath %s)" % runner, "$(rootpath %s)" % kcfi_test]
 
     # Native always uses a host directory; FUSE variants use guest tmpfs.
     if requires_atime and (platform == "native" or not use_tmpfs):
@@ -164,7 +183,7 @@ def _syscall_test(
         src = Label("//test/runner/setup_container"),
         out = name,
         args = launch_args + runner_args + args,
-        data = [runner, test],
+        data = [runner, kcfi_test],
         tags = tags,
         **kwargs,
     )
@@ -232,6 +251,7 @@ def syscall_test_variants(
       in_sandbox_cgroup: cgroup version to use inside the sandbox.
       **kwargs: Additional test arguments; requires_atime enables host atime updates.
         add_host_random binds the host random device at /dev/random.
+        requirements is the result of test_requirements.
     """
     for platform, platform_tags in all_platforms():
         # Add directfs to the default platform variant.
@@ -421,6 +441,7 @@ def syscall_test(
       in_sandbox_cgroup: cgroup version to use inside the sandbox.
       **kwargs: Additional test arguments; requires_atime enables host atime updates.
         add_host_random binds the host random device at /dev/random.
+        requirements is the result of test_requirements.
     """
     if not tags:
         tags = []
