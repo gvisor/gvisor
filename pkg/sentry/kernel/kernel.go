@@ -445,7 +445,7 @@ type Kernel struct {
 	// +checklocks:extMu
 	containerNames map[string]string
 
-	// procData stores the initial procfs settings by container ID.
+	// procData stores per-container procfs state by container ID.
 	//
 	// +checklocks:extMu
 	procData map[string]containerProcData
@@ -2872,8 +2872,8 @@ func (k *Kernel) setContainerEnvLocked(cid string, env []string) {
 	k.procData[cid] = data
 }
 
-// SetContainerGVisorMarkerFile records whether the container's initial /proc
-// exposes the gVisor marker file.
+// SetContainerGVisorMarkerFile records whether new procfs mounts in the
+// container should expose the gVisor marker file.
 func (k *Kernel) SetContainerGVisorMarkerFile(cid string, enabled bool) {
 	k.extMu.Lock()
 	defer k.extMu.Unlock()

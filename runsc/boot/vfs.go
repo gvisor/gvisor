@@ -506,10 +506,6 @@ type containerMounter struct {
 	// process.
 	cgroupsMounted bool
 
-	// gvisorMarkerFile indicates whether the container's initial /proc exposes
-	// the gVisor marker file.
-	gvisorMarkerFile bool
-
 	// rootfsUpperTarFD is the file descriptor to the tar file containing the rootfs
 	// upper layer changes.
 	rootfsUpperTarFD *fd.FD
@@ -594,33 +590,6 @@ func (c *containerMounter) mountAll(rootCtx context.Context, rootCreds *auth.Cre
 	// Mount submounts.
 	if err := c.mountSubmounts(rootCtx, spec, conf, mns, rootCreds, rootProcArgs.StartupTimeline); err != nil {
 		return nil, fmt.Errorf("mounting submounts: %w", err)
-	}
-	if conf.GVisorMarkerFile {
-		// Derive the marker policy from the filesystem visible at /proc so
-		// symlinked mount destinations and stacked mounts are resolved.
-		mnsRoot := mns.Root(rootCtx)
-		pop := vfs.PathOperation{
-			Root:               mnsRoot,
-			Start:              mnsRoot,
-			Path:               fspath.Parse("/proc"),
-			FollowFinalSymlink: true,
-		}
-		if vd, err := c.l.k.VFS().GetDentryAt(rootCtx, rootCreds, &pop, &vfs.GetDentryOptions{}); err == nil {
-			if vd.Mount().Filesystem().FilesystemType().Name() == proc.Name && vd.Dentry() == vd.Mount().Root() {
-				markerPop := vfs.PathOperation{
-					Root:         vd,
-					Start:        vd,
-					Path:         fspath.Parse("gvisor/kernel_is_gvisor"),
-					ResolveFlags: linux.RESOLVE_NO_XDEV | linux.RESOLVE_NO_SYMLINKS,
-				}
-				if markerVD, err := c.l.k.VFS().GetDentryAt(rootCtx, rootCreds, &markerPop, &vfs.GetDentryOptions{}); err == nil {
-					c.gvisorMarkerFile = true
-					markerVD.DecRef(rootCtx)
-				}
-			}
-			vd.DecRef(rootCtx)
-		}
-		mnsRoot.DecRef(rootCtx)
 	}
 	rootProcArgs.StartupTimeline.Reached("submounts mounted")
 	cu.Release()

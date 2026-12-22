@@ -2052,7 +2052,7 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 		info.procArgs.StartupTimeline.Reached("OCI seccomp filters applied")
 	}
 
-	l.k.SetContainerGVisorMarkerFile(info.cid, mntr.gvisorMarkerFile)
+	l.k.SetContainerGVisorMarkerFile(info.cid, info.conf.GVisorMarkerFile)
 	cu.Release()
 	return tg, ttyFile, nil
 }

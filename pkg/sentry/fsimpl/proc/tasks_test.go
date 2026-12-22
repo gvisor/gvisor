@@ -182,8 +182,8 @@ func TestUserMountMarkerPolicy(t *testing.T) {
 	k.RegisterContainerName("retired", "app")
 	k.SetContainerGVisorMarkerFile("retired", true)
 	k.RegisterContainerName("old", "app")
-	k.SetContainerGVisorMarkerFile("old", true)
 	k.SetContainerEnv("old", []string{"FOO=original"})
+	k.SetContainerGVisorMarkerFile("old", true)
 	k.RemoveContainerProcData("retired")
 	if got := k.SpecEnvironByName("app"); len(got) != 1 || got[0] != "FOO=original" {
 		t.Fatalf("replacement environment: got %q, want [FOO=original]", got)
