@@ -1,3 +1,8 @@
+# Caches the sorted result of Scope.Names in go/types, because nogo calls it
+# often.
+# TODO(https://github.com/golang/go/commit/8002a0da7): Remove with the update to
+# Go 1.28, which has this change.
+
 diff --git a/src/go/types/scope.go b/src/go/types/scope.go
 index e3fb7b6eff..683f844b42 100644
 --- a/src/go/types/scope.go

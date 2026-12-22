@@ -8,11 +8,16 @@ https://www.buildbuddy.io/docs/rbe-platforms/#execution-properties
 """
 
 # A multi-architecture Ubuntu image, so that executors of all architectures
-# have the same userspace.
+# have the same userspace. Only tests and the actions of the targets and
+# rules in host_tools.bzl run on it.
 # https://www.buildbuddy.io/docs/rbe-platforms/#runner-container-support
 _CONTAINER_IMAGE = "docker://docker.io/library/ubuntu@sha256:b8b6ee6aa931ecd9d0d952abc34dc0e5f7c6a30c6bb71b079fe399fde0329c02"
 
-def remote_linux_platform(name, arch, parent, **kwargs):
+# A multi-architecture image that has only /tmp: see host_tools.bzl.
+# https://github.com/tamird/rbe-image/blob/9ac13cd6a/image/BUILD.bazel
+_HERMETIC_CONTAINER_IMAGE = "docker://ghcr.io/tamird/rbe-image@sha256:5eeb21a126e75b95a3ad822021a7a2d6f6e1f8b069610740edff4f603dde9919"
+
+def remote_linux_platform(name, arch, parent, hermetic = False, **kwargs):
     """Defines a Linux remote execution platform.
 
     Actions run in OCI containers. A test can request a different isolation
@@ -22,6 +27,8 @@ def remote_linux_platform(name, arch, parent, **kwargs):
       name: the platform name.
       arch: the executor architecture: "amd64" or "arm64".
       parent: the platform that supplies the constraint values.
+      hermetic: run actions in an image that has no programs or libraries.
+        Only actions that need no host tools can run there.
       **kwargs: additional platform arguments.
     """
     native.platform(
@@ -30,10 +37,16 @@ def remote_linux_platform(name, arch, parent, **kwargs):
             # https://www.buildbuddy.io/docs/rbe-platforms/#action-scheduling-properties
             "Arch": arch,
             "OSFamily": "linux",
-            "container-image": _CONTAINER_IMAGE,
+            "container-image": _HERMETIC_CONTAINER_IMAGE if hermetic else _CONTAINER_IMAGE,
             # https://www.buildbuddy.io/docs/rbe-platforms/#action-isolation-and-hermeticity-properties
             "workload-isolation-type": "oci",
         },
+        constraint_values = [
+            Label(":no_host_tools"),
+            # Tools built for this platform link musl statically, since its
+            # image has no C library.
+            Label("@llvm//constraints/libc:musl"),
+        ] if hermetic else [],
         parents = [parent],
         **kwargs,
     )

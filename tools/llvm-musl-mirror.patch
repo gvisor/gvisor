@@ -1,3 +1,8 @@
+# Adds mirrors of the musl source archive, because musl.libc.org is sometimes
+# unreachable.
+# https://github.com/hermeticbuild/hermetic-llvm/commit/c2688aeec
+# TODO(https://github.com/gvisor/gvisor/pull/16597): remove.
+
 diff --git a/runtimes/musl/extension/musl.bzl b/runtimes/musl/extension/musl.bzl
 index 216464c8d..c89233863 100644
 --- a/runtimes/musl/extension/musl.bzl

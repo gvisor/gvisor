@@ -1,8 +1,8 @@
 # Remote execution
 
-`--config=remote_amd64` and `--config=remote_arm64` make matching BuildBuddy
-Linux executors available to Bazel. They require a BuildBuddy account
-with remote execution access and an API key.
+`--config=remote_amd64` and `--config=remote_arm64` make BuildBuddy Linux
+executors available to Bazel, and prefer those of the named architecture.
+They require a BuildBuddy account with remote execution access and an API key.
 Install the [BuildBuddy CLI](https://www.buildbuddy.io/cli/) and authenticate
 from this repository:
 
@@ -16,8 +16,8 @@ The CLI saves the selected API key for this repository. Alternatively, supply
 
 BuildBuddy's [managed Linux coordinators][remote-runner] run on AMD64.
 The `--arch=amd64` option selects the coordinator that runs Bazel.
-The gVisor `--config=remote_arm64` option selects ARM64 remote executors
-and the ARM64 test target platform. From the repository root, run the
+The gVisor `--config=remote_arm64` option prefers ARM64 remote executors
+and selects the ARM64 test target platform. From the repository root, run the
 CI script with a narrow target pattern while iterating:
 
 ```sh
@@ -42,6 +42,12 @@ config also sets the matching Linux target platform. For a direct
 `bazel build`, also pass `--platforms=//tools/bazeldefs:rbe_linux_arm64` or
 `--platforms=//tools/bazeldefs:rbe_linux_amd64` to select the target. BuildBuddy
 uses the execution platform's `Arch` property to route actions.
+
+With these configs, actions other than tests run on an execution platform
+whose image has no files except `/tmp`, unless their target or rule is in
+`HOST_TOOLS`. See `host_tools.bzl`. Bazel runs tests with Bash, so the target
+platforms in this package, which `bazel test` uses with these configs, have
+the `has_host_tools` constraint value.
 
 Compilation and ordinary tests use OCI workers. Native, ptrace and
 systrap syscall tests request Firecracker and IPv6 on their test
