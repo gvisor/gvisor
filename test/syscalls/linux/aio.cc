@@ -14,9 +14,11 @@
 
 #include <fcntl.h>
 #include <linux/aio_abi.h>
+#include <linux/capability.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -31,20 +33,24 @@
 #include <ctime>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/strings/str_cat.h"
 #include "test/syscalls/linux/file_base.h"
 #include "test/util/cleanup.h"
+#include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/proc_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 using ::testing::_;
 
@@ -341,6 +347,173 @@ TEST_F(AIOTest, CloneVm) {
               SyscallSucceedsWithValue(child));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << " status " << status;
+}
+
+// Submits an IOCB_CMD_PREAD of each fd in fds into the matching element of
+// bufs, using AIO context ctx. Each iocb gets its index in fds as aio_data. If
+// resfd is not -1, each completion also signals the eventfd resfd.
+void SubmitPReads(aio_context_t ctx, const std::vector<int>& fds,
+                  std::vector<std::string>& bufs, int resfd = -1) {
+  std::vector<struct iocb> cbs(fds.size());
+  std::vector<struct iocb*> cbps(fds.size());
+  for (size_t i = 0; i < fds.size(); ++i) {
+    cbs[i] = {};
+    cbs[i].aio_data = i;
+    cbs[i].aio_fildes = fds[i];
+    cbs[i].aio_lio_opcode = IOCB_CMD_PREAD;
+    cbs[i].aio_buf = reinterpret_cast<uint64_t>(bufs[i].data());
+    cbs[i].aio_nbytes = bufs[i].size();
+    if (resfd != -1) {
+      cbs[i].aio_flags = IOCB_FLAG_RESFD;
+      cbs[i].aio_resfd = resfd;
+    }
+    cbps[i] = &cbs[i];
+  }
+  const int ret = SubmitCtx(ctx, cbps.size(), cbps.data());
+  TEST_PCHECK(ret >= 0);
+  TEST_CHECK(ret == static_cast<int>(cbps.size()));
+}
+
+// Returns true if the kernel supports AIO on /proc/sys files. Linux supports
+// it since 5.10.
+PosixErrorOr<bool> ProcSysAIOSupported() {
+  if (IsRunningOnGvisor()) {
+    return true;
+  }
+  ASSIGN_OR_RETURN_ERRNO(const KernelVersion version, GetKernelVersion());
+  return version.major > 5 || (version.major == 5 && version.minor >= 10);
+}
+
+// Waits up to timeout for the reads that SubmitPReads submitted, and returns
+// the data that each read returned.
+PosixErrorOr<std::vector<std::string>> GetPReadResults(
+    aio_context_t ctx, const std::vector<std::string>& bufs,
+    struct timespec timeout = {.tv_sec = 10, .tv_nsec = 0}) {
+  std::vector<struct io_event> events(bufs.size());
+  int n = RetryEINTR(syscall)(__NR_io_getevents, ctx, events.size(),
+                              events.size(), events.data(), &timeout);
+  if (n < 0) {
+    return PosixError(errno, "io_getevents");
+  }
+  if (n != static_cast<int>(bufs.size())) {
+    return PosixError(EINVAL, absl::StrCat("io_getevents returned ", n));
+  }
+  std::vector<std::string> results(bufs.size());
+  for (const auto& event : events) {
+    if (event.data >= bufs.size()) {
+      return PosixError(EINVAL, absl::StrCat("bad aio_data ", event.data));
+    }
+    if (event.res < 0) {
+      return PosixError(-event.res, absl::StrCat("read ", event.data));
+    }
+    results[event.data] = bufs[event.data].substr(0, event.res);
+  }
+  return results;
+}
+
+// Number of reads that each submitting thread submits. Many reads make the
+// tests likely to detect reads that run after the thread changes its
+// namespaces or exits.
+constexpr int kReadsPerThread = 64;
+
+// Reads of /proc/sys/kernel/{hostname,domainname} and the data that they must
+// return.
+struct UTSReads {
+  std::vector<int> fds;
+  std::vector<std::string> want;
+};
+
+UTSReads MakeUTSReads(int hostname_fd, int domainname_fd,
+                      const std::string& hostname,
+                      const std::string& domainname) {
+  UTSReads reads;
+  for (int i = 0; i < kReadsPerThread / 2; ++i) {
+    reads.fds.push_back(hostname_fd);
+    reads.want.push_back(hostname);
+    reads.fds.push_back(domainname_fd);
+    reads.want.push_back(domainname);
+  }
+  return reads;
+}
+
+constexpr char kSubmitterHostname[] = "aio-submitter-host";
+constexpr char kSubmitterDomainname[] = "aio-submitter-domain";
+
+// Tests that reads of /proc/sys/kernel/{hostname,domainname} return the names
+// of the UTS namespace of the submitting thread at submission time, after the
+// thread changes its UTS namespace and exits.
+TEST_F(AIOTest, ProcSysUTSReadUsesSubmitterNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(ProcSysAIOSupported()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  ASSERT_THAT(SetupContext(128), SyscallSucceeds());
+  // Open the files in the original UTS namespace.
+  FileDescriptor hostname_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/sys/kernel/hostname", O_RDONLY));
+  FileDescriptor domainname_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/sys/kernel/domainname", O_RDONLY));
+  FileDescriptor orig_utsns_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/uts", O_RDONLY));
+  const std::string orig_hostname =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/kernel/hostname"));
+  const std::string orig_domainname =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/kernel/domainname"));
+  const UTSReads reads = MakeUTSReads(hostname_fd.get(), domainname_fd.get(),
+                                      absl::StrCat(kSubmitterHostname, "\n"),
+                                      absl::StrCat(kSubmitterDomainname, "\n"));
+
+  for (int i = 0; i < 20; ++i) {
+    std::vector<std::string> bufs(reads.fds.size(), std::string(128, '\0'));
+    ScopedThread([&] {
+      // unshare(CLONE_NEWUTS) changes the UTS namespace of this thread only.
+      TEST_PCHECK(unshare(CLONE_NEWUTS) == 0);
+      TEST_PCHECK(sethostname(kSubmitterHostname, strlen(kSubmitterHostname)) ==
+                  0);
+      TEST_PCHECK(setdomainname(kSubmitterDomainname,
+                                strlen(kSubmitterDomainname)) == 0);
+      SubmitPReads(ctx_, reads.fds, bufs);
+      // Return to the original UTS namespace before the thread exits.
+      TEST_PCHECK(setns(orig_utsns_fd.get(), CLONE_NEWUTS) == 0);
+    }).Join();
+    ASSERT_THAT(GetPReadResults(ctx_, bufs),
+                IsPosixErrorOkAndHolds(reads.want));
+  }
+  // The calling thread's UTS namespace is unchanged.
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/kernel/hostname")),
+            orig_hostname);
+  EXPECT_EQ(
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/kernel/domainname")),
+      orig_domainname);
+}
+
+// Tests that reads of /proc/sys/kernel/{hostname,domainname} complete before
+// io_submit(2) returns.
+TEST_F(AIOTest, ProcSysUTSReadCompletesInSubmit) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(ProcSysAIOSupported()));
+
+  ASSERT_THAT(SetupContext(128), SyscallSucceeds());
+  FileDescriptor hostname_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/sys/kernel/hostname", O_RDONLY));
+  FileDescriptor domainname_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/sys/kernel/domainname", O_RDONLY));
+  const UTSReads reads = MakeUTSReads(
+      hostname_fd.get(), domainname_fd.get(),
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/kernel/hostname")),
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/kernel/domainname")));
+  FileDescriptor efd =
+      ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_NONBLOCK | EFD_CLOEXEC));
+
+  std::vector<std::string> bufs(reads.fds.size(), std::string(128, '\0'));
+  SubmitPReads(ctx_, reads.fds, bufs, efd.get());
+  // Each read signaled the eventfd (IOCB_FLAG_RESFD) before io_submit(2)
+  // returned.
+  uint64_t count = 0;
+  ASSERT_THAT(read(efd.get(), &count, sizeof(count)),
+              SyscallSucceedsWithValue(sizeof(count)));
+  EXPECT_EQ(count, reads.fds.size());
+  // Each completion is available without waiting.
+  ASSERT_THAT(GetPReadResults(ctx_, bufs, {.tv_sec = 0, .tv_nsec = 0}),
+              IsPosixErrorOkAndHolds(reads.want));
 }
 
 // Tests that AIO context can be remapped to a different address.
