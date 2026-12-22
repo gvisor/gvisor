@@ -1,4 +1,5 @@
 load("//tools:defs.bzl", "bzl_library")
+load("//tools/versionfile:defs.bzl", "version_file")
 load(":exec.bzl", "remote_linux_platform")
 
 package(
@@ -96,11 +97,10 @@ config_setting(
     ],
 )
 
-genrule(
+version_file(
     name = "version",
-    outs = ["version.txt"],
-    cmd = "cat bazel-out/stable-status.txt | grep STABLE_VERSION | cut -d' ' -f2- | sed 's/^[^[:digit:]]*//g' >$@",
-    stamp = 1,
+    out = "version.txt",
+    format = "{VERSION}\n",
     tags = [
         "manual",
         "nobuilder",
