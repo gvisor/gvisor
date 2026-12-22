@@ -38,6 +38,7 @@ type testDeviceInfo struct {
 }
 
 func TestFindAllTPUs(t *testing.T) {
+	needsRoot(t)
 	testDeviceDir, err := os.MkdirTemp("", "spec-test")
 	if err != nil {
 		t.Fatalf("failed to create temp dir: %v", err)
@@ -63,7 +64,7 @@ func TestFindAllTPUs(t *testing.T) {
 		devPath := path.Join(testDeviceDir, dev.path)
 		rdev := makedev(uint32(dev.major), uint32(dev.minor))
 		if err := syscall.Mknod(devPath, syscall.S_IFCHR|0666, int(rdev)); err != nil {
-			t.Skipf("failed to mknod %q: %v. This test may require root privileges to run.", devPath, err)
+			skipUnlessRequired(t, "failed to mknod %q: %v. This test may require root privileges to run.", devPath, err)
 		}
 	}
 
