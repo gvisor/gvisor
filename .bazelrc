@@ -95,6 +95,15 @@ common:remote --experimental_remote_downloader=grpcs://remote.buildbuddy.io
 common:remote --remote_cache=grpcs://remote.buildbuddy.io
 common:remote --remote_executor=grpcs://remote.buildbuddy.io
 
+# Give a timed-out remote action 15s to stop before the executor kills it, as
+# Bazel does for local actions (--local_termination_grace_seconds). In this
+# time, a Go test reaches its -test.timeout, which rules_go sets to the test
+# timeout, and prints the stacks of all goroutines; the syscall test runner
+# prints the sandbox stacks. Firecracker executors do not send SIGTERM at the
+# timeout.
+# https://github.com/buildbuddy-io/buildbuddy/blob/981cf4d29/server/util/platform/platform.go#L339-L342
+common:remote --remote_exec_header=x-buildbuddy-platform.termination-grace-period=15s
+
 # Use the Linux execution platform's standard system paths.
 common:remote --action_env=PATH=/bin:/usr/bin
 
