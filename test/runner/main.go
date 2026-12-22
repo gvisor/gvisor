@@ -113,6 +113,17 @@ func getSetupContainerPath() string {
 func runscCommand(args ...string) *exec.Cmd {
 	cmd := exec.Command(specutils.ExePath, args...)
 	cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
+	if *save {
+		// In a race build, each multithreaded Go process sleeps for
+		// atexit_sleep_ms (1000 by default) before it exits successfully, and
+		// each save/restore cycle ends several processes. Inherited settings
+		// come last, so they take precedence.
+		gorace := "atexit_sleep_ms=0"
+		if inherited, ok := os.LookupEnv("GORACE"); ok {
+			gorace += " " + inherited
+		}
+		cmd.Env = append(cmd.Env, "GORACE="+gorace)
+	}
 	return cmd
 }
 
