@@ -23,7 +23,6 @@ import (
 	"math"
 	"os"
 	"path"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -966,17 +965,11 @@ func (fd *controlFDLisa) Connect(sockType uint32) (int, error) {
 		return -1, unix.EPERM
 	}
 
-	// TODO(gvisor.dev/issue/1003): Due to different app vs replacement
-	// mappings, the app path may have fit in the sockaddr, but we can't fit
-	// hostPath in our sockaddr. We'd need to redirect through a shorter path
-	// in order to actually connect to this socket.
-	hostPath := fd.Node().FilePath()
-	if len(hostPath) >= linux.UnixPathMax {
-		return -1, unix.EINVAL
-	}
-
 	if !isSockTypeSupported(sockType) {
 		return -1, unix.ENXIO
+	}
+	if err := fd.checkHostPath(); err != nil {
+		return -1, err
 	}
 
 	sock, err := unix.Socket(unix.AF_UNIX, int(sockType), 0)
@@ -984,12 +977,37 @@ func (fd *controlFDLisa) Connect(sockType uint32) (int, error) {
 		return -1, err
 	}
 
-	sa := unix.SockaddrUnix{Name: hostPath}
+	// The working directory is /proc/self/fd, so this refers to the socket file
+	// of fd.hostFD.
+	sa := unix.SockaddrUnix{Name: strconv.Itoa(fd.hostFD)}
 	if err := unix.Connect(sock, &sa); err != nil {
 		unix.Close(sock)
 		return -1, err
 	}
 	return sock, nil
+}
+
+// checkHostPath returns an error if the calling thread cannot reach the file of
+// fd.hostFD through its host path. A lookup through /proc/self/fd skips the
+// permission checks (including ACLs) on the directories of that path.
+func (fd *controlFDLisa) checkHostPath() error {
+	pathFD, err := unix.Open(fd.Node().FilePath(), unix.O_PATH|openFlags, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(pathFD)
+	got, err := fstatTo(pathFD)
+	if err != nil {
+		return err
+	}
+	want, err := fstatTo(fd.hostFD)
+	if err != nil {
+		return err
+	}
+	if got.Ino != want.Ino || got.DevMajor != want.DevMajor || got.DevMinor != want.DevMinor {
+		return unix.ECONNREFUSED
+	}
+	return nil
 }
 
 // ConnectWithCreds implements lisafs.ControlFDImpl.ConnectWithCreds.
@@ -1157,14 +1175,9 @@ func (fd *controlFDLisa) BindAt(name string, sockType uint32, mode linux.FileMod
 		return nil, lisafs.Statx{}, nil, -1, unix.EPERM
 	}
 
-	// Because there is no "bindat" syscall in Linux, we must create an
-	// absolute path to the socket we are creating,
-	socketPath := filepath.Join(fd.Node().FilePath(), name)
-
-	// TODO(gvisor.dev/issue/1003): Due to different app vs replacement
-	// mappings, the app path may have fit in the sockaddr, but we can't fit
-	// hostPath in our sockaddr. We'd need to redirect through a shorter path
-	// in order to actually connect to this socket.
+	// There is no "bindat" syscall in Linux. The working directory is
+	// /proc/self/fd, so this refers to name in the directory of fd.hostFD.
+	socketPath := strconv.Itoa(fd.hostFD) + "/" + name
 	if len(socketPath) >= linux.UnixPathMax {
 		log.Warningf("BindAt called with name too long: %q (len=%d)", socketPath, len(socketPath))
 		return nil, lisafs.Statx{}, nil, -1, unix.EINVAL
@@ -1175,8 +1188,6 @@ func (fd *controlFDLisa) BindAt(name string, sockType uint32, mode linux.FileMod
 		return nil, lisafs.Statx{}, nil, -1, unix.ENXIO
 	}
 
-	// Create and bind the socket using the sockPath which may be a
-	// symlink.
 	sockFD, err := unix.Socket(unix.AF_UNIX, int(sockType), 0)
 	if err != nil {
 		return nil, lisafs.Statx{}, nil, -1, err
