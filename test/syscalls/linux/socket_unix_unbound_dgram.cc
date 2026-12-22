@@ -173,7 +173,18 @@ TEST_P(UnboundDgramUnixSocketPairTest, SendtoBackpressure) {
   ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, 0),
               SyscallSucceedsWithValue(1));
   EXPECT_TRUE(ev.events & EPOLLOUT);
-  EXPECT_THAT(send_packet(), SyscallSucceedsWithValue(kSize));
+  ASSERT_THAT(send_packet(), SyscallSucceedsWithValue(kSize));
+
+  // Closing the receiver also frees space for the sender.
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, 0),
+              SyscallSucceedsWithValue(0));
+  ASSERT_THAT(close(sockets->release_first_fd()), SyscallSucceeds());
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLOUT);
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, 0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_TRUE(ev.events & EPOLLOUT);
 }
 
 TEST_P(UnboundDgramUnixSocketPairTest, ZeroWriteAllowed) {
