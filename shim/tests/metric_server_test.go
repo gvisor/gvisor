@@ -59,24 +59,31 @@ func startMetricServer(t *testing.T, rootDir, metricSock, logDir string) {
 	}
 	logFile.Close()
 
+	waitErr := make(chan error, 1)
+	go func() {
+		waitErr <- cmd.Wait()
+	}()
 	t.Cleanup(func() {
-		if cmd.Process != nil {
-			cmd.Process.Kill()
-		}
+		cmd.Process.Kill()
+		<-waitErr
 	})
 
-	// Wait for the metric server to start (wait for the socket file to appear).
-	deadline := time.Now().Add(5 * time.Second)
-	started := false
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(metricSock); err == nil {
-			started = true
+	// Wait for the metric server to create its socket or exit.
+	for {
+		select {
+		case err := <-waitErr:
+			waitErr <- err
+			t.Fatalf("metric server exited before it created its socket: %v", err)
+		default:
+		}
+		_, err := os.Stat(metricSock)
+		if err == nil {
 			break
 		}
+		if !os.IsNotExist(err) {
+			t.Fatalf("failed to stat metric server socket: %v", err)
+		}
 		time.Sleep(100 * time.Millisecond)
-	}
-	if !started {
-		t.Fatalf("metric server did not start in time")
 	}
 }
 
