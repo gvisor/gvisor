@@ -625,7 +625,7 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 			}
 
 			if opts.FileExec {
-				if fd.Mount().Options().Flags.NoExec {
+				if fd.Mount().Flags().NoExec {
 					return nil, linuxerr.EACCES
 				}
 

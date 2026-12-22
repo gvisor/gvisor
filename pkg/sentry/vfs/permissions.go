@@ -110,10 +110,11 @@ func GenericCheckPermissions(creds *auth.Credentials, ats AccessTypes, mode linu
 // FilesystemImpl.AccessAt implementations should call CheckMountAccess after
 // checking the file's own permission bits.
 func CheckMountAccess(rp *ResolvingPath, ats AccessTypes, mode linux.FileMode) error {
-	if ats.MayExec() && mode.FileType() == linux.ModeRegular && rp.Mount().Options().Flags.NoExec {
+	opts := rp.Mount().Options()
+	if ats.MayExec() && mode.FileType() == linux.ModeRegular && opts.Flags.NoExec {
 		return linuxerr.EACCES
 	}
-	if ats.MayWrite() && rp.Mount().ReadOnly() {
+	if ats.MayWrite() && opts.ReadOnly {
 		return linuxerr.EROFS
 	}
 	return nil
