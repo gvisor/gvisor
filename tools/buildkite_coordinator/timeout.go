@@ -38,17 +38,6 @@ const (
 	// before it is deleted.
 	untimedInstanceMaxAge = 10 * time.Minute
 
-	// jobTimeout is the maximum time an instance is allowed to spend per job.
-	// An instance will be killed if it exceeds the timeout.
-	//
-	// jobTimeout should be kept <= BucketTokenLifetime otherwise bucket tokens
-	// may expire before the job is complete.
-	jobTimeout = time.Hour
-
-	// setupGracePeriod is the grace period added to a timeout specified by a
-	// Buildkite job to account for agent setup, etc.
-	setupGracePeriod = 10 * time.Minute
-
 	// deleteTimeout bounds a single attempt to delete a timed-out instance.
 	deleteTimeout = 5 * time.Minute
 

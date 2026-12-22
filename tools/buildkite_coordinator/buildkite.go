@@ -744,26 +744,6 @@ func (s *BuildkiteStack) jobEnv(ctx context.Context, jobID JobUUID) (map[string]
 	return job.Env, nil
 }
 
-// jobTimeout returns the Buildkite timeout of the given job, if it has one specified.
-//
-// Note that this value can be set by the PR author and should be treated as untrusted.
-func (s *BuildkiteStack) jobTimeout(ctx context.Context, jobID JobUUID) (*time.Duration, error) {
-	env, err := s.jobEnv(ctx, jobID)
-	if err != nil {
-		return nil, err
-	}
-	timeoutRaw, ok := env["BUILDKITE_TIMEOUT"]
-	if !ok {
-		return nil, nil
-	}
-	minutes, err := strconv.Atoi(timeoutRaw)
-	if err != nil {
-		return nil, nil
-	}
-	timeout := time.Duration(minutes) * time.Minute
-	return &timeout, nil
-}
-
 // reserveJobs reserves the given jobs for reservationExpiry, and returns the
 // ones that were successfully reserved.
 func (s *BuildkiteStack) reserveJobs(ctx context.Context, jobIDs []JobUUID) ([]JobUUID, error) {
