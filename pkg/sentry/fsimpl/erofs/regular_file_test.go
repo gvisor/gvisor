@@ -19,7 +19,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"os"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -31,7 +30,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
-	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -60,36 +58,15 @@ func newTestImage(features uint32, file erofs.InodeCompact) []byte {
 // openTestFile mounts image and opens its file "file".
 func openTestFile(t *testing.T, image []byte) *regularFileFD {
 	t.Helper()
-	f, err := os.CreateTemp(t.TempDir(), "image")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.Write(image); err != nil {
-		f.Close()
-		t.Fatal(err)
-	}
-	imageFD, err := unix.Dup(int(f.Fd()))
-	f.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx := contexttest.Context(t)
-	mf := pgalloc.MemoryFileFromContext(ctx)
-	vfsObj := &vfs.VirtualFilesystem{}
-	if err := vfsObj.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
-	vfsObj.MustRegisterFilesystemType(Name, &FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
-	mntns, err := vfsObj.NewMountNamespace(ctx, auth.CredentialsFromContext(ctx), "", Name, &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{Data: fmt.Sprintf("ifd=%d", imageFD)}}, nil)
+	vfsObj := newTestVFS(t, ctx)
+	creds := auth.CredentialsFromContext(ctx)
+	rootVD := mountEROFS(t, ctx, vfsObj, creds, image)
+	vfsfd, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse("file")}, &vfs.OpenOptions{Flags: linux.O_RDONLY})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rootVD := mntns.Root(ctx)
-	vfsfd, err := vfsObj.OpenAt(ctx, auth.CredentialsFromContext(ctx), &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse("file")}, &vfs.OpenOptions{Flags: linux.O_RDONLY})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { vfsfd.DecRef(ctx); rootVD.DecRef(ctx); mntns.DecRef(ctx); vfsObj.Release(ctx); mf.Destroy() })
+	t.Cleanup(func() { vfsfd.DecRef(ctx) })
 	return vfsfd.Impl().(*regularFileFD)
 }
 
@@ -306,52 +283,14 @@ func TestChunkReadAndMMap(t *testing.T) {
 
 func TestMountFailureClosesImageFD(t *testing.T) {
 	ctx := contexttest.Context(t)
-	mf := pgalloc.MemoryFileFromContext(ctx)
-	defer mf.Destroy()
-
-	vfsObj := &vfs.VirtualFilesystem{}
-	if err := vfsObj.Init(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer vfsObj.Release(ctx)
-	vfsObj.MustRegisterFilesystemType(Name, &FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	vfsObj := newTestVFS(t, ctx)
+	creds := auth.CredentialsFromContext(ctx)
 
 	rootImage := newTestImage(0, erofs.InodeCompact{Format: erofs.InodeDataLayoutFlatInline << erofs.InodeDataLayoutBit})
-	rootFile, err := os.CreateTemp(t.TempDir(), "root-image")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rootFile.Write(rootImage); err != nil {
-		rootFile.Close()
-		t.Fatal(err)
-	}
-	rootImageFD, err := unix.Dup(int(rootFile.Fd()))
-	rootFile.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	mntns, err := vfsObj.NewMountNamespace(ctx, auth.CredentialsFromContext(ctx), "", Name, &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{Data: fmt.Sprintf("ifd=%d", rootImageFD)}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mntns.DecRef(ctx)
-	rootVD := mntns.Root(ctx)
-	defer rootVD.DecRef(ctx)
+	rootVD := mountEROFS(t, ctx, vfsObj, creds, rootImage)
 
 	t.Run("MountAtNonexistentTarget", func(t *testing.T) {
-		f, err := os.CreateTemp(t.TempDir(), "image")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.Write(rootImage); err != nil {
-			f.Close()
-			t.Fatal(err)
-		}
-		imageFD, err := unix.Dup(int(f.Fd()))
-		f.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
+		imageFD := writeImageFD(t, rootImage)
 
 		pop := vfs.PathOperation{
 			Root:  rootVD,
@@ -365,7 +304,7 @@ func TestMountFailureClosesImageFD(t *testing.T) {
 				Data:          fmt.Sprintf("ifd=%d", imageFD),
 			},
 		}
-		if _, err := vfsObj.MountAt(ctx, auth.CredentialsFromContext(ctx), "", &pop, Name, &opts); err == nil {
+		if _, err := vfsObj.MountAt(ctx, creds, "", &pop, Name, &opts); err == nil {
 			t.Fatal("MountAt succeeded on nonexistent target, want error")
 		}
 		if _, err := unix.FcntlInt(uintptr(imageFD), unix.F_GETFD, 0); err != unix.EBADF {
@@ -380,21 +319,9 @@ func TestMountFailureClosesImageFD(t *testing.T) {
 		badRoot := erofs.InodeCompact{Format: 7 << erofs.InodeDataLayoutBit, Mode: linux.S_IFDIR | 0755, Size: 16, Nlink: 2}
 		badRoot.MarshalUnsafe(badRootImage[rootNid<<erofs.InodeSlotBits:])
 
-		f, err := os.CreateTemp(t.TempDir(), "bad-root-image")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.Write(badRootImage); err != nil {
-			f.Close()
-			t.Fatal(err)
-		}
-		imageFD, err := unix.Dup(int(f.Fd()))
-		f.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
+		imageFD := writeImageFD(t, badRootImage)
 
-		if _, err := vfsObj.NewMountNamespace(ctx, auth.CredentialsFromContext(ctx), "", Name, &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{Data: fmt.Sprintf("ifd=%d", imageFD)}}, nil); err == nil {
+		if _, err := vfsObj.NewMountNamespace(ctx, creds, "", Name, &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{Data: fmt.Sprintf("ifd=%d", imageFD)}}, nil); err == nil {
 			t.Fatal("NewMountNamespace succeeded with invalid root inode format, want error")
 		}
 		if _, err := unix.FcntlInt(uintptr(imageFD), unix.F_GETFD, 0); err != unix.EBADF {

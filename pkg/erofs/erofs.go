@@ -599,6 +599,18 @@ func (i *Image) Inode(nid uint64) (Inode, error) {
 		return Inode{}, linuxerr.ENOTSUP
 	}
 
+	if inode.IsCharDev() || inode.IsBlockDev() {
+		if dataLayout := inode.DataLayout(); dataLayout != InodeDataLayoutFlatPlain {
+			log.Warningf("Unsupported data layout 0x%x at device inode (nid=%d)", dataLayout, nid)
+			return Inode{}, linuxerr.ENOTSUP
+		}
+		// Device special files have no data, so the EROFS format stores their
+		// device ID in place of the block address, encoded as by
+		// linux.MakeDeviceID.
+		inode.rdev = rawBlockAddr
+		return inode, nil
+	}
+
 	blockSize := uint64(i.BlockSize())
 	inode.blocks = (inode.size + (blockSize - 1)) / blockSize
 
@@ -672,6 +684,10 @@ type Inode struct {
 	uid       uint32
 	gid       uint32
 	nlink     uint32
+
+	// rdev is the device ID of a device special file, encoded as by
+	// linux.MakeDeviceID, or 0 for other file types.
+	rdev uint32
 }
 
 // bitRange returns the bits within the range [bit, bit+bits) in value.
@@ -752,6 +768,12 @@ func (i *Inode) MtimeNsec() uint32 {
 // Mode returns the file type and permissions.
 func (i *Inode) Mode() uint16 {
 	return i.mode
+}
+
+// Rdev returns the device ID of a device special file, encoded as by
+// linux.MakeDeviceID, or 0 for other file types.
+func (i *Inode) Rdev() uint32 {
+	return i.rdev
 }
 
 // UID returns the user ID of the owner.
