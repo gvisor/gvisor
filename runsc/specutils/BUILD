@@ -50,6 +50,8 @@ go_test(
         "specutils_test.go",
     ],
     embed = [":specutils"],
+    # TestApplyNSRestoresThreadNamespace creates user and network namespaces.
+    namespaces = True,
     deps = [
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//runsc/config",
