@@ -256,27 +256,17 @@ func (s *Stack) SetInterface(ctx context.Context, msg *nlmsg.Message) *syserr.Er
 	return s.setLinkLocked(ctx, tcpip.NICID(ifinfomsg.Index), attrs, ifinfomsg.Flags, ifinfomsg.Change, dstNs)
 }
 
-// If the linkAttrs map contains IFLA_NET_NS_FD, locks the source and
-// destination stacks and returns the destination netns, which must
-// be passed into unlockSrcAndDst by the caller.
+// resolveNetNS returns the network namespace that the IFLA_NET_NS_FD
+// attribute in linkAttrs names, with a reference that the caller must drop. It
+// returns nil if linkAttrs has no IFLA_NET_NS_FD attribute.
 //
-// If instead the linkAttrs map does not contain IFLA_NET_NS_FD, or if it
-// points to the same netns as the source stack, only locks the source stack
-// and returns nil.
-//
-// If the netns fd is invalid, or the calling context lacks CAP_NET_ADMIN,
-// returns an error.
-func (s *Stack) lockSrcAndDst(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesView) (*inet.Namespace, *syserr.Error) {
-	if linkAttrs == nil {
-		s.linkMu.Lock()
-		return nil, nil
-	}
+// If the netns fd is invalid, or the calling context lacks CAP_NET_ADMIN in the
+// namespace, it returns an error.
+func (s *Stack) resolveNetNS(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesView) (*inet.Namespace, *syserr.Error) {
 	v, ok := linkAttrs[linux.IFLA_NET_NS_FD]
 	if !ok {
-		s.linkMu.Lock()
 		return nil, nil
 	}
-
 	fd, ok := v.Uint32()
 	if !ok {
 		return nil, syserr.ErrInvalidArgument
@@ -293,49 +283,70 @@ func (s *Stack) lockSrcAndDst(ctx context.Context, linkAttrs map[uint16]nlmsg.By
 		ns.DecRef(ctx)
 		return nil, syserr.ErrNotPermittedNet
 	}
+	return ns, nil
+}
 
-	dst := ns.Stack().(*Stack)
-	if s == dst {
-		ns.DecRef(ctx)
-		s.linkMu.Lock()
-		return nil, nil
+// stackOf returns the stack of ns, or s if ns is nil.
+func (s *Stack) stackOf(ns *inet.Namespace) *Stack {
+	if ns == nil {
+		return s
 	}
-	// No failures from this point on, ns.DecRef() is called in unlockSrcAndDst().
+	return ns.Stack().(*Stack)
+}
 
-	if s.id < dst.id {
-		s.linkMu.Lock()
-		dst.linkMu.NestedLock(netstackLinkLockDeststack)
-	} else {
-		dst.linkMu.Lock()
-		s.linkMu.NestedLock(netstackLinkLockDeststack)
+// lockLinks locks the linkMu of a and b in stack ID order. a and b can be the
+// same stack.
+func lockLinks(a, b *Stack) {
+	if a == b {
+		a.linkMu.Lock()
+		return
 	}
+	if a.id > b.id {
+		a, b = b, a
+	}
+	a.linkMu.Lock()
+	b.linkMu.NestedLock(netstackLinkLockDeststack)
+}
+
+// unlockLinks unlocks the linkMu of a and b that lockLinks locked.
+func unlockLinks(a, b *Stack) {
+	if a == b {
+		a.linkMu.Unlock()
+		return
+	}
+	if a.id > b.id {
+		a, b = b, a
+	}
+	b.linkMu.NestedUnlock(netstackLinkLockDeststack)
+	a.linkMu.Unlock()
+}
+
+// lockSrcAndDst locks s and the stack of the network namespace that the
+// IFLA_NET_NS_FD attribute in linkAttrs names, and returns that namespace, or
+// nil if linkAttrs has no IFLA_NET_NS_FD. The caller must pass the namespace to
+// unlockSrcAndDst.
+//
+// If the netns fd is invalid, or the calling context lacks CAP_NET_ADMIN,
+// lockSrcAndDst returns an error.
+func (s *Stack) lockSrcAndDst(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesView) (*inet.Namespace, *syserr.Error) {
+	ns, err := s.resolveNetNS(ctx, linkAttrs)
+	if err != nil {
+		return nil, err
+	}
+	lockLinks(s, s.stackOf(ns))
 	return ns, nil
 }
 
 func (s *Stack) unlockSrcAndDst(ctx context.Context, ns *inet.Namespace) {
-	if ns == nil {
-		s.linkMu.Unlock()
-		return
+	unlockLinks(s, s.stackOf(ns))
+	if ns != nil {
+		ns.DecRef(ctx)
 	}
-	dst := ns.Stack().(*Stack)
-	if s == dst {
-		// This cannot happen because lockSrcAndDst() returns nil in this case.
-		panic("unlockSrcAndDst called with dst == src")
-	}
-
-	if s.id < dst.id {
-		dst.linkMu.NestedUnlock(netstackLinkLockDeststack)
-		s.linkMu.Unlock()
-	} else {
-		s.linkMu.NestedUnlock(netstackLinkLockDeststack)
-		dst.linkMu.Unlock()
-	}
-	ns.DecRef(ctx)
 }
 
 // setLinkLocked applies the link attributes and flags of an RTM_NEWLINK
 // request to the device with ID id, and moves the device to dstNs if dstNs is
-// not nil.
+// not nil and is not the namespace of s.
 //
 // flags and change are the ifi_flags and ifi_change fields of the request; see
 // combineLinkFlags. Like Linux's do_setlink, setLinkLocked changes the
@@ -343,12 +354,17 @@ func (s *Stack) unlockSrcAndDst(ctx context.Context, ns *inet.Namespace) {
 //
 // precondition: s.linkMu is held. If dstNs is not nil, the linkMu of the stack
 // of dstNs is also held.
-func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map[uint16]nlmsg.BytesView, flags, change uint32, dstNs *inet.Namespace) (retErr *syserr.Error) {
+func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map[uint16]nlmsg.BytesView, flags, change uint32, dstNs *inet.Namespace) *syserr.Error {
 	src := s
 	changed := false
 	nicInfo, ok := src.Stack.SingleNICInfo(id)
 	if !ok {
 		return syserr.ErrUnknownNICID
+	}
+	// Check the attributes before any change, so that a request with an
+	// invalid attribute does not move the device.
+	if err := checkLinkAttrs(linkAttrs); err != nil {
+		return err
 	}
 	// Reject an unsupported flag change before any other attribute is applied.
 	setFlags := flags != 0 || change != 0
@@ -361,10 +377,15 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 		}
 	}
 
-	dst := src
-	if dstNs != nil {
-		dst = dstNs.Stack().(*Stack)
-	}
+	dst := src.stackOf(dstNs)
+	// Announce the device if the request changed it, even if a later change
+	// fails. After a move, src and id are the stack and the ID of the device
+	// in dst.
+	defer func() {
+		if changed {
+			src.sendChangeEvent(ctx, id)
+		}
+	}()
 	if dst != src {
 		// The device keeps its name in the move if the name is free in
 		// dst. Otherwise it gets the IFLA_IFNAME name, if any, in the move.
@@ -394,13 +415,8 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 		}
 
 		src.sendDeleteEvent(ctx, oldID, nicInfo) // inform about exit from old ns
-		changed = true                           // inform about entry into new ns
-		// dst announces the device even if a change below fails.
-		defer func() {
-			if retErr != nil {
-				dst.sendChangeEvent(ctx, id)
-			}
-		}()
+		src = dst
+		changed = true // inform about entry into new ns
 
 		nicInfo, ok = dst.Stack.SingleNICInfo(id)
 		if !ok {
@@ -414,17 +430,16 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 		if change != 0 && change&linux.IFF_UP == 0 {
 			want &^= linux.IFF_UP
 		}
-		src = dst
 
 		// TODO (b/465141970): Once we support IFLA_LINK_NETNSID, we need to call sendChangeEvent on
 		// the peer interface if this interface is part of a veth pair.
 	}
 
 	attrsChanged, err := src.applyLinkAttrsLocked(id, nicInfo, linkAttrs)
+	changed = changed || attrsChanged
 	if err != nil {
 		return err
 	}
-	changed = changed || attrsChanged
 
 	// Apply the administrative up/down change after the attribute changes
 	// above. Skip it, like the attribute changes do, when the interface is
@@ -439,64 +454,62 @@ func (s *Stack) setLinkLocked(ctx context.Context, id tcpip.NICID, linkAttrs map
 
 	// Apply enslavement (IFLA_MASTER) after the up/down change.
 	masterChanged, err := src.applyLinkMasterLocked(id, linkAttrs)
-	if err != nil {
-		return err
-	}
 	changed = changed || masterChanged
+	return err
+}
 
-	if changed {
-		src.sendChangeEvent(ctx, id)
+// checkLinkAttrs checks the format of the IFLA_ADDRESS, IFLA_MTU, and
+// IFLA_MASTER attributes in linkAttrs.
+func checkLinkAttrs(linkAttrs map[uint16]nlmsg.BytesView) *syserr.Error {
+	if v, ok := linkAttrs[linux.IFLA_ADDRESS]; ok && len(v) != tcpip.LinkAddressSize {
+		return syserr.ErrInvalidArgument
+	}
+	for _, t := range []uint16{linux.IFLA_MTU, linux.IFLA_MASTER} {
+		if v, ok := linkAttrs[t]; ok {
+			if _, ok := v.Uint32(); !ok {
+				return syserr.ErrInvalidArgument
+			}
+		}
 	}
 	return nil
 }
 
-// applyLinkAttrsLocked applies the IFLA_ADDRESS, IFLA_IFNAME, and IFLA_MTU
-// attributes in linkAttrs to the device with ID id, whose current state is
-// nicInfo. It reports whether it changed the device. It sends no netlink event.
+// applyLinkAttrsLocked applies the IFLA_ADDRESS, IFLA_MTU, and IFLA_IFNAME
+// attributes in linkAttrs, in this order, to the device with ID id, whose
+// current state is nicInfo. It ignores an empty IFLA_IFNAME. It reports whether
+// it changed the device, also if it fails after a change. It sends no netlink
+// event.
 //
-// precondition: s.linkMu is held.
+// preconditions:
+//   - s.linkMu is held.
+//   - checkLinkAttrs(linkAttrs) returned nil.
 func (s *Stack) applyLinkAttrsLocked(id tcpip.NICID, nicInfo *stack.NICInfo, linkAttrs map[uint16]nlmsg.BytesView) (bool, *syserr.Error) {
 	changed := false
-	for t, v := range linkAttrs {
-		switch t {
-		case linux.IFLA_MASTER:
-			// applyLinkMasterLocked applies IFLA_MASTER.
-		case linux.IFLA_ADDRESS:
-			if len(v) != tcpip.LinkAddressSize {
-				return false, syserr.ErrInvalidArgument
-			}
-			addr := tcpip.LinkAddress(v)
-			if nicInfo.LinkAddress == addr {
-				continue
-			}
+	if v, ok := linkAttrs[linux.IFLA_ADDRESS]; ok {
+		if addr := tcpip.LinkAddress(v); nicInfo.LinkAddress != addr {
 			if err := s.Stack.SetNICAddress(id, addr); err != nil {
-				return false, syserr.TranslateNetstackError(err)
+				return changed, syserr.TranslateNetstackError(err)
 			}
 			changed = true
-		case linux.IFLA_IFNAME:
-			if nicInfo.Name == v.String() {
-				continue
-			}
-			if err := s.Stack.SetNICName(id, v.String()); err != nil {
-				return false, syserr.TranslateNetstackError(err)
-			}
-			changed = true
-		case linux.IFLA_MTU:
-			mtu, ok := v.Uint32()
-			if !ok {
-				return false, syserr.ErrInvalidArgument
-			}
-			if nicInfo.MTU == mtu {
-				continue
-			}
-			if err := s.Stack.SetNICMTU(id, mtu); err != nil {
-				return false, syserr.TranslateNetstackError(err)
-			}
-			changed = true
-		case linux.IFLA_TXQLEN:
-			// TODO(b/340388892): support IFLA_TXQLEN.
 		}
 	}
+	if v, ok := linkAttrs[linux.IFLA_MTU]; ok {
+		if mtu, _ := v.Uint32(); nicInfo.MTU != mtu {
+			if err := s.Stack.SetNICMTU(id, mtu); err != nil {
+				return changed, syserr.TranslateNetstackError(err)
+			}
+			changed = true
+		}
+	}
+	if v, ok := linkAttrs[linux.IFLA_IFNAME]; ok {
+		if name := v.String(); name != "" && nicInfo.Name != name {
+			if err := s.Stack.SetNICName(id, name); err != nil {
+				return changed, syserr.TranslateNetstackError(err)
+			}
+			changed = true
+		}
+	}
+	// TODO(b/340388892): support IFLA_TXQLEN.
 	return changed, nil
 }
 
@@ -529,6 +542,9 @@ func (s *Stack) applyLinkMasterLocked(id tcpip.NICID, linkAttrs map[uint16]nlmsg
 //
 // precondition: s.linkMu is held.
 func (s *Stack) configureNewLinkLocked(id tcpip.NICID, linkAttrs map[uint16]nlmsg.BytesView) *syserr.Error {
+	if err := checkLinkAttrs(linkAttrs); err != nil {
+		return err
+	}
 	nicInfo, ok := s.Stack.SingleNICInfo(id)
 	if !ok {
 		return syserr.ErrUnknownNICID
@@ -767,13 +783,16 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 		linkInfoData  map[uint16]nlmsg.BytesView
 		ifinfomsg     linux.InterfaceInfoMessage
 		peerLinkAttrs map[uint16]nlmsg.BytesView
+		hasPeerAttrs  bool
 	)
 
 	peerName := ""
 	ifname := ""
 
 	if v, ok := linkAttrs[linux.IFLA_IFNAME]; ok {
-		ifname = v.String()
+		if ifname = v.String(); ifname == "" {
+			return syserr.ErrInvalidArgument
+		}
 	}
 	if value, ok := linkInfoAttrs[linux.IFLA_INFO_DATA]; ok {
 		linkInfoData, ok = nlmsg.AttrsView(value).Parse()
@@ -789,21 +808,42 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 			if !ok {
 				return syserr.ErrInvalidArgument
 			}
+			hasPeerAttrs = true
 			if v, ok = peerLinkAttrs[linux.IFLA_IFNAME]; ok {
-				peerName = v.String()
+				if peerName = v.String(); peerName == "" {
+					return syserr.ErrInvalidArgument
+				}
 			}
 		}
 	}
 
-	dstNs, sysErr := s.lockSrcAndDst(ctx, linkAttrs)
+	// Create the device in the namespace that the request names.
+	dstNs, sysErr := s.resolveNetNS(ctx, linkAttrs)
 	if sysErr != nil {
 		return sysErr
 	}
-	// Create the device in the namespace that the request names.
-	dst := s
 	if dstNs != nil {
-		dst = dstNs.Stack().(*Stack)
+		defer dstNs.DecRef(ctx)
 	}
+	dst := s.stackOf(dstNs)
+	// Create the peer in the namespace that the peer attributes name. Without
+	// peer attributes, the peer goes to the namespace of the device.
+	peerStack := dst
+	if hasPeerAttrs {
+		peerNs, sysErr := s.resolveNetNS(ctx, peerLinkAttrs)
+		if sysErr != nil {
+			return sysErr
+		}
+		if peerNs != nil {
+			defer peerNs.DecRef(ctx)
+		}
+		peerStack = s.stackOf(peerNs)
+	}
+	// Hold both locks until both ends are announced, so that no other link
+	// operation sees one end without the other.
+	lockLinks(dst, peerStack)
+	defer unlockLinks(dst, peerStack)
+
 	ep, peerEP := veth.NewPair(defaultMTU, veth.DefaultBacklogSize)
 	id := dst.Stack.NextNICID()
 	if ifname == "" {
@@ -817,26 +857,13 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 	})
 	if err != nil {
 		peerEP.Close()
-		s.unlockSrcAndDst(ctx, dstNs)
 		return syserr.TranslateNetstackError(err)
 	}
 	if err := dst.configureNewLinkLocked(id, linkAttrs); err != nil {
 		peerEP.Close()
-		s.unlockSrcAndDst(ctx, dstNs)
 		return err
 	}
-	s.unlockSrcAndDst(ctx, dstNs)
 
-	// Create the peer in the namespace that the peer attributes name.
-	peerDstNs, sysErr := s.lockSrcAndDst(ctx, peerLinkAttrs)
-	if sysErr != nil {
-		peerEP.Close()
-		return sysErr
-	}
-	peerStack := s
-	if peerDstNs != nil {
-		peerStack = peerDstNs.Stack().(*Stack)
-	}
 	peerID := peerStack.Stack.NextNICID()
 	if peerName == "" {
 		peerName = peerStack.allocDeviceName("veth")
@@ -848,22 +875,17 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 	})
 	if err != nil {
 		peerEP.Close()
-		s.unlockSrcAndDst(ctx, peerDstNs)
 		return syserr.TranslateNetstackError(err)
 	}
 	if err := peerStack.configureNewLinkLocked(peerID, peerLinkAttrs); err != nil {
 		peerEP.Close()
-		s.unlockSrcAndDst(ctx, peerDstNs)
 		return err
 	}
 
 	// Announce the pair only when both ends exist, so that a failed request
-	// announces neither end. Each stack's linkMu orders its events.
+	// announces neither end.
 	peerStack.sendChangeEvent(ctx, peerID)
-	s.unlockSrcAndDst(ctx, peerDstNs)
-	dst.linkMu.Lock()
 	dst.sendChangeEvent(ctx, id)
-	dst.linkMu.Unlock()
 	return nil
 }
 
@@ -876,15 +898,13 @@ func (s *Stack) newBridge(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesV
 
 	// A bridge cannot move to another namespace, so create it in the
 	// namespace that the request names.
-	dst := s
-	if dstNs != nil {
-		dst = dstNs.Stack().(*Stack)
-	}
+	dst := s.stackOf(dstNs)
 	ifname := ""
 	if v, ok := linkAttrs[linux.IFLA_IFNAME]; ok {
-		ifname = v.String()
-	}
-	if ifname == "" {
+		if ifname = v.String(); ifname == "" {
+			return syserr.ErrInvalidArgument
+		}
+	} else {
 		ifname = dst.allocDeviceName("bridge")
 	}
 	ep := stack.NewBridgeEndpoint(defaultMTU)

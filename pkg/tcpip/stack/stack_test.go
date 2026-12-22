@@ -6322,36 +6322,55 @@ func TestSetNICStackNameCollision(t *testing.T) {
 	}
 }
 
-func TestSetNICStackRejectsLoopback(t *testing.T) {
-	src := stack.New(stack.Options{})
-	defer src.Destroy()
-	dst := stack.New(stack.Options{})
-	defer dst.Destroy()
-	if err := src.CreateNICWithOptions(1, loopback.New(), stack.NICOptions{Name: "lo"}); err != nil {
-		t.Fatalf("src.CreateNICWithOptions(lo): %s", err)
+// TestSetNICStackRejectsLoopbackAndBridge checks that loopback and bridge
+// devices cannot move.
+func TestSetNICStackRejectsLoopbackAndBridge(t *testing.T) {
+	for _, dev := range []struct {
+		name string
+		ep   func() stack.LinkEndpoint
+	}{
+		{"loopback", func() stack.LinkEndpoint { return loopback.New() }},
+		{"bridge", func() stack.LinkEndpoint { return stack.NewBridgeEndpoint(defaultMTU) }},
+	} {
+		t.Run(dev.name, func(t *testing.T) {
+			src := stack.New(stack.Options{})
+			defer src.Destroy()
+			dst := stack.New(stack.Options{})
+			defer dst.Destroy()
+			if err := src.CreateNICWithOptions(1, dev.ep(), stack.NICOptions{Name: dev.name}); err != nil {
+				t.Fatalf("src.CreateNICWithOptions: %s", err)
+			}
+			if _, err := src.SetNICStack(1, dst, "dev1"); err == nil {
+				t.Fatal("src.SetNICStack(1, dst, \"dev1\") = nil, want *tcpip.ErrNotSupported")
+			} else if _, ok := err.(*tcpip.ErrNotSupported); !ok {
+				t.Fatalf("src.SetNICStack(1, dst, \"dev1\") = %T (%v), want *tcpip.ErrNotSupported", err, err)
+			}
+			if !src.HasNIC(1) {
+				t.Error("src.HasNIC(1) = false after rejected move, want true")
+			}
+		})
 	}
-	if _, err := src.SetNICStack(1, dst, "lo1"); err == nil {
-		t.Fatal("src.SetNICStack(lo) = nil, want *tcpip.ErrNotSupported")
-	} else if _, ok := err.(*tcpip.ErrNotSupported); !ok {
-		t.Fatalf("src.SetNICStack(lo) = %T (%v), want *tcpip.ErrNotSupported", err, err)
+}
+
+// newRollbackStacks returns a source stack with the device "veth0" (ID 1) and
+// a destination stack. The device runs ep.onDetach when its NIC detaches it.
+func newRollbackStacks(t *testing.T, mac tcpip.LinkAddress, srcOpts stack.Options) (src, dst *stack.Stack, ep *raceLinkEndpoint) {
+	t.Helper()
+	src = stack.New(srcOpts)
+	t.Cleanup(src.Destroy)
+	dst = stack.New(stack.Options{})
+	t.Cleanup(dst.Destroy)
+	ep = &raceLinkEndpoint{LinkEndpoint: ethernet.New(channel.New(1, 1500, mac))}
+	if err := src.CreateNICWithOptions(1, ep, stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
+		t.Fatalf("src.CreateNICWithOptions: %s", err)
 	}
-	if !src.HasNIC(1) {
-		t.Error("src.HasNIC(1) = false after rejected move, want true")
-	}
+	return src, dst, ep
 }
 
 func TestSetNICStackRollback(t *testing.T) {
 	for _, adminDown := range []bool{false, true} {
 		t.Run(fmt.Sprintf("adminDown=%t", adminDown), func(t *testing.T) {
-			src := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
-			defer src.Destroy()
-			dst := stack.New(stack.Options{})
-			defer dst.Destroy()
-
-			ep := &raceLinkEndpoint{LinkEndpoint: ethernet.New(channel.New(1, 1500, "\x02\x02\x03\x04\x05\x31"))}
-			if err := src.CreateNICWithOptions(1, ep, stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
-				t.Fatalf("src.CreateNICWithOptions: %s", err)
-			}
+			src, dst, ep := newRollbackStacks(t, "\x02\x02\x03\x04\x05\x31", stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
 			if err := src.AddProtocolAddress(1, tcpip.ProtocolAddress{
 				Protocol:          ipv4.ProtocolNumber,
 				AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 98, 0, 1}), 24),
@@ -6397,15 +6416,7 @@ func TestSetNICStackRollback(t *testing.T) {
 	// A device that goes back to src stays disabled while src has external
 	// networking paused.
 	t.Run("externalNetworkingPaused", func(t *testing.T) {
-		src := stack.New(stack.Options{})
-		defer src.Destroy()
-		dst := stack.New(stack.Options{})
-		defer dst.Destroy()
-
-		ep := &raceLinkEndpoint{LinkEndpoint: ethernet.New(channel.New(1, 1500, "\x02\x02\x03\x04\x05\x33"))}
-		if err := src.CreateNICWithOptions(1, ep, stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
-			t.Fatalf("src.CreateNICWithOptions: %s", err)
-		}
+		src, dst, ep := newRollbackStacks(t, "\x02\x02\x03\x04\x05\x33", stack.Options{})
 		src.DisableAllNonLoopbackNICs()
 		ep.onDetach = func() {
 			if err := dst.CreateNICWithOptions(1, channel.New(1, 1500, ""), stack.NICOptions{Name: "veth0"}); err != nil {
@@ -6427,15 +6438,7 @@ func TestSetNICStackRollback(t *testing.T) {
 	// If the device cannot go back to src either, SetNICStack closes it. Its
 	// close action does not remove the other device that took its ID in src.
 	t.Run("rollbackFails", func(t *testing.T) {
-		src := stack.New(stack.Options{})
-		defer src.Destroy()
-		dst := stack.New(stack.Options{})
-		defer dst.Destroy()
-
-		ep := &raceLinkEndpoint{LinkEndpoint: ethernet.New(channel.New(1, 1500, "\x02\x02\x03\x04\x05\x32"))}
-		if err := src.CreateNICWithOptions(1, ep, stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
-			t.Fatalf("src.CreateNICWithOptions: %s", err)
-		}
+		src, dst, ep := newRollbackStacks(t, "\x02\x02\x03\x04\x05\x32", stack.Options{})
 		ep.onDetach = func() {
 			if err := dst.CreateNICWithOptions(1, channel.New(1, 1500, ""), stack.NICOptions{Name: "veth0"}); err != nil {
 				t.Errorf("dst.CreateNICWithOptions(veth0): %s", err)
