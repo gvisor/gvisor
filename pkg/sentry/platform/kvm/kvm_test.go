@@ -1141,21 +1141,35 @@ func TestGetLast(t *testing.T) {
 	// are queued. Only the state says that the thread is in guest mode, because
 	// a signal could end real guest mode at any time.
 	t.Run("OwnedGuestIgnoresWaiters", func(t *testing.T) {
-		m, tid := setup(t, 2)
-		own := getPut(m)
-		m.vCPUsByTID.CompareAndSwap(tid, own, nil)
-		own.state.Store(tid<<vCPUTIDShift | vCPUGuest)
-		m.availableWaiters.Add(1)
-		got := m.getLast(own)
-		m.availableWaiters.Add(-1)
-		// Clear vCPUGuest, or Destroy waits for a guest exit.
-		own.state.Store(tid<<vCPUTIDShift | vCPUReady)
-		if got != own {
-			m.Put(got)
-			t.Errorf("getLast returned vCPU %d, want %d", got.id, own.id)
-			return
+		for _, tc := range []struct {
+			name    string
+			waiters func(*machine) *atomicbitops.Int32
+		}{
+			{"User", func(m *machine) *atomicbitops.Int32 { return &m.availableWaiters }},
+			{"Reserved", func(m *machine) *atomicbitops.Int32 { return &m.reservedWaiters }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m, tid := setup(t, 2)
+				own := getPut(m)
+				m.vCPUsByTID.CompareAndSwap(tid, own, nil)
+				own.state.Store(tid<<vCPUTIDShift | vCPUGuest)
+				tc.waiters(m).Add(1)
+				got := m.getLast(own)
+				state := got.state.Load()
+				tc.waiters(m).Add(-1)
+				// Clear vCPUGuest, or Destroy waits for a guest exit.
+				own.state.Store(tid<<vCPUTIDShift | vCPUReady)
+				if got != own {
+					m.Put(got)
+					t.Errorf("getLast returned vCPU %d, want %d", got.id, own.id)
+					return
+				}
+				if want := tid<<vCPUTIDShift | vCPUUser | vCPUGuest; state != want {
+					t.Errorf("getLast returned vCPU in state %#x, want %#x", state, want)
+				}
+				runtime.UnlockOSThread() // Undo the thread lock from getLast.
+			})
 		}
-		runtime.UnlockOSThread() // Undo the thread lock from getLast.
 	})
 
 	t.Run("OwnedByOtherThread", func(t *testing.T) {
@@ -1166,6 +1180,94 @@ func TestGetLast(t *testing.T) {
 			t.Fatalf("both threads got vCPU %d", own.id)
 		}
 		checkGetLast(t, m, other, own)
+	})
+
+	t.Run("OwnedByOtherThreadWithWaiters", func(t *testing.T) {
+		t.Run("Guest", func(t *testing.T) {
+			m, tid := setup(t, 2)
+			own := getPut(m)
+			other := getPutOnOtherThread(t, m)
+			if other == own {
+				t.Fatalf("both threads got vCPU %d", own.id)
+			}
+			own.state.Store(tid<<vCPUTIDShift | vCPUGuest)
+			m.availableWaiters.Add(1)
+			// Holding acquireMu verifies that the vCPUsByTID fast path reclaims
+			// own without falling through to getSlow.
+			m.acquireMu.Lock()
+			got := m.getLast(other)
+			m.acquireMu.Unlock()
+			state := got.state.Load()
+			m.availableWaiters.Add(-1)
+			// Clear vCPUGuest, or Destroy waits for a guest exit.
+			own.state.Store(tid<<vCPUTIDShift | vCPUReady)
+			if got != own {
+				m.Put(got)
+				t.Errorf("getLast returned vCPU %d, want %d", got.id, own.id)
+				return
+			}
+			if want := tid<<vCPUTIDShift | vCPUUser | vCPUGuest; state != want {
+				t.Errorf("getLast returned vCPU in state %#x, want %#x", state, want)
+			}
+			runtime.UnlockOSThread() // Undo the thread lock from getLast.
+		})
+
+		t.Run("Ready", func(t *testing.T) {
+			m, _ := setup(t, 2)
+			other := getPut(m)
+			ready := make(chan *vCPU)
+			start := make(chan bool, 1)
+			type result struct {
+				cpu   *vCPU
+				state uint64
+				tid   uint64
+			}
+			done := make(chan result, 1)
+			exited := make(chan struct{})
+			go func() {
+				defer close(exited)
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
+				own := getPut(m)
+				ready <- own
+				if !<-start {
+					return
+				}
+				got := m.getLast(other)
+				state := got.state.Load()
+				tid := uint64(unix.Gettid())
+				done <- result{cpu: got, state: state, tid: tid}
+				m.Put(got)
+			}()
+			t.Cleanup(func() {
+				close(start)
+				<-exited
+			})
+			own := <-ready
+			if other == own {
+				t.Fatalf("both threads got vCPU %d", own.id)
+			}
+			m.availableWaiters.Add(1)
+			defer m.availableWaiters.Add(-1)
+			// Holding acquireMu blocks getSlow so a fast-path reuse would
+			// return immediately instead of yielding.
+			m.acquireMu.Lock()
+			start <- true
+			select {
+			case res := <-done:
+				m.acquireMu.Unlock()
+				t.Fatalf("getLast reused vCPU %d on fast path while waiters were queued", res.cpu.id)
+			case <-time.After(10 * time.Millisecond):
+			}
+			m.acquireMu.Unlock()
+			res := <-done
+			if res.cpu != own {
+				t.Errorf("getLast returned vCPU %d, want %d", res.cpu.id, own.id)
+			}
+			if res.state&vCPUUser == 0 || res.state>>vCPUTIDShift != res.tid {
+				t.Errorf("getLast returned vCPU in state %#x, want vCPUUser set and TID %d", res.state, res.tid)
+			}
+		})
 	})
 
 	// With one user vCPU, each thread steals it from the other.

@@ -657,7 +657,7 @@ func (m *machine) Destroy() {
 // reserved vCPU from getForPageTables. So if Get() returns with the current
 // context in guest, the vCPU of it must be the same as what Get() returns.
 func (m *machine) Get() *vCPU {
-	return m.get(false /* reserved */)
+	return m.get(nil /* last */, false /* reserved */)
 }
 
 // getLast is equivalent to Get, but avoids the m.vCPUsByTID lookup if the
@@ -668,17 +668,7 @@ func (m *machine) Get() *vCPU {
 // only a thread itself assigns its TID to a user vCPU. Thus, if last.state
 // contains the current TID, m.vCPUsByTID maps the current TID to last.
 func (m *machine) getLast(last *vCPU) *vCPU {
-	if last != nil {
-		runtime.LockOSThread()
-		// As in get, leave vCPUReady vCPUs to queued callers.
-		allowReadyReuse := m.availableWaiters.Load() == 0 && m.reservedWaiters.Load() == 0
-		if tryReuseExactTID(last, hosttid.Current(), allowReadyReuse) {
-			getVCPUCounter.Increment(&getVCPUAcquisitionFastReused)
-			return last
-		}
-		runtime.UnlockOSThread()
-	}
-	return m.Get()
+	return m.get(last, false /* reserved */)
 }
 
 // tryReuseExactTID attempts to mark c as owned in user mode by tid. It retries
@@ -756,16 +746,22 @@ func (m *machine) tryAcquireLocked(tid, owned uint64, reserved bool) (*vCPU, *me
 	return nil, nil, idleGuest
 }
 
-// get implements Get and getForPageTables. If reserved is true, get can return
-// a reserved vCPU.
-func (m *machine) get(reserved bool) *vCPU {
+// get acquires an available vCPU and returns with the OS thread locked. If
+// last is non-nil, it must not be a reserved vCPU, and get tries it before
+// looking up the current thread in m.vCPUsByTID. If reserved is true, get can
+// return a reserved vCPU.
+func (m *machine) get(last *vCPU, reserved bool) *vCPU {
 	runtime.LockOSThread()
 	tid := hosttid.Current()
 
 	// Check for an exact match. When waiters are queued, still reclaim if this
-	// thread is in guest mode on c, but yield a vCPUReady vCPU to the slow
-	// path so busy threads do not starve queued callers.
+	// thread is in guest mode on the vCPU, but yield a vCPUReady vCPU to the
+	// slow path so busy threads do not starve queued callers.
 	allowReadyReuse := m.availableWaiters.Load() == 0 && m.reservedWaiters.Load() == 0
+	if last != nil && tryReuseExactTID(last, tid, allowReadyReuse) {
+		getVCPUCounter.Increment(&getVCPUAcquisitionFastReused)
+		return last
+	}
 	if c := m.vCPUsByTID.Load(tid); c != nil && tryReuseExactTID(c, tid, allowReadyReuse) {
 		getVCPUCounter.Increment(&getVCPUAcquisitionFastReused)
 		return c
@@ -774,9 +770,15 @@ func (m *machine) get(reserved bool) *vCPU {
 	// Avoid concurrent scans when task goroutines migrate between host
 	// threads. Unlock before contending so a locked goroutine doesn't pin a P.
 	runtime.UnlockOSThread()
+	return m.getSlow(reserved)
+}
+
+// getSlow acquires a vCPU under m.acquireMu and returns with the OS thread
+// locked. If reserved is true, getSlow can return a reserved vCPU.
+func (m *machine) getSlow(reserved bool) *vCPU {
 	m.acquireMu.Lock()
 	runtime.LockOSThread()
-	tid = hosttid.Current()
+	tid := hosttid.Current()
 	if c := m.vCPUsByTID.Load(tid); c != nil && tryReuseExactTID(c, tid, true /* allowReadyReuse */) {
 		m.acquireMu.Unlock()
 		getVCPUCounter.Increment(&getVCPUAcquisitionReused)
@@ -964,7 +966,7 @@ func (m *machine) Put(c *vCPU) {
 // This will return with the OS thread locked. The caller must release the vCPU
 // with putForPageTables.
 func (m *machine) getForPageTables() *vCPU {
-	return m.get(true /* reserved */)
+	return m.get(nil /* last */, true /* reserved */)
 }
 
 // putForPageTables puts a vCPU returned by getForPageTables.
