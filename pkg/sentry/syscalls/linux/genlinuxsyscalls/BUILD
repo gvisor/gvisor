@@ -8,5 +8,6 @@ package(
 go_binary(
     name = "genlinuxsyscalls",
     srcs = ["genlinuxsyscalls.go"],
+    pure = True,
     visibility = ["//pkg/sentry/syscalls/linux:__pkg__"],
 )

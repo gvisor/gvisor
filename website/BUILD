@@ -1,7 +1,9 @@
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
 load("//images:defs.bzl", "docker_image")
-load("//tools:defs.bzl", "bzl_library", "pkg_tar")
+load("//tools:defs.bzl", "bzl_library", "host_tools_genrule", "pkg_tar")
+load("//tools/bazeldefs:host_tools_rules.bzl", "docs")
 load("//tools/yamltest:defs.bzl", "yaml_test")
-load("//website:defs.bzl", "doc", "docs")
+load("//website:defs.bzl", "doc")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -32,7 +34,9 @@ docker_image(
 # works much more reliably than depending on the container_image rules from
 # bazel itself, which are convoluted and seem to have a hard time even finding
 # the toolchain.
-genrule(
+# Runs tar and Docker from Bash.
+# TODO(https://github.com/gvisor/gvisor/pull/18665): remove.
+host_tools_genrule(
     name = "files",
     srcs = [
         ":config",
@@ -87,7 +91,9 @@ pkg_tar(
 )
 
 # main.scss requires front-matter to be processed.
-genrule(
+# Runs cat and tar from Bash.
+# TODO(https://github.com/gvisor/gvisor/pull/18665): remove.
+host_tools_genrule(
     name = "css",
     srcs = glob([
         "css/**",
@@ -200,18 +206,28 @@ docs(
 )
 
 # Generate JSON for system call tables
-genrule(
+run_binary(
     name = "syscalljson",
     outs = ["syscalls.json"],
-    cmd = "$(execpath //runsc/cmd/sentry:gvisor_sentry) -- help syscalls -format json -filename $@",
-    tools = ["//runsc/cmd/sentry:gvisor_sentry"],
+    args = [
+        "--",
+        "help",
+        "syscalls",
+        "-format",
+        "json",
+        "-filename",
+        "$(execpath syscalls.json)",
+    ],
+    tool = "//runsc/cmd/sentry:gvisor_sentry",
 )
 
 # Generate markdown from the json dump.
-genrule(
+# Runs tar from Bash.
+# TODO(https://github.com/gvisor/gvisor/pull/18665): remove.
+host_tools_genrule(
     name = "syscallmd",
     srcs = [":syscalljson"],
-    outs = ["syscallsmd"],
+    outs = ["syscallmd.tar.gz"],
     cmd = "T=$$(mktemp -d) && " +
           "$(execpath //website/cmd/syscalldocs) -in $< -out $$T && " +
           "tar -C $$T -czf $@ . && " +
@@ -222,7 +238,7 @@ genrule(
 bzl_library(
     name = "defs_bzl",
     srcs = ["defs.bzl"],
-    visibility = ["//visibility:private"],
+    visibility = ["//tools/bazeldefs:__pkg__"],
 )
 
 yaml_test(

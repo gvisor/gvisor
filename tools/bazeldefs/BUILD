@@ -1,5 +1,7 @@
 load("//tools:defs.bzl", "bzl_library")
-load(":exec.bzl", "remote_linux_platform")
+load(":defs.bzl", "native_toolchain")
+load(":exec.bzl", "linux_architecture")
+load(":host_tools.bzl", "HOST_TOOLS_MARKERS", "host_tools_genrule")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -8,17 +10,66 @@ package(
 )
 
 [
-    remote_linux_platform(
-        name = "rbe_linux_" + arch,
-        arch = arch,
-        parent = ":linux_" + arch,
-        visibility = ["//visibility:public"],
+    linux_architecture(
+        name = arch,
+        cpu = cpu,
     )
-    for arch in [
-        "amd64",
-        "arm64",
-    ]
+    for arch, cpu in {
+        "amd64": "x86_64",
+        "arm64": "aarch64",
+    }.items()
 ]
+
+# The implementation of native_toolchain_amd64 and native_toolchain_arm64.
+native_toolchain(name = "native_toolchain")
+
+# Whether an execution platform has programs and libraries of its own, such
+# as Bash and the C library.
+constraint_setting(
+    name = "host_tools",
+    default_constraint_value = ":has_host_tools",
+)
+
+constraint_value(
+    name = "has_host_tools",
+    constraint_setting = ":host_tools",
+    # READ GUIDANCE IN host_tools.bzl IF BAZEL SAYS THAT THIS IS NOT VISIBLE.
+    # Outside this package, targets get it from the macros in host_tools.bzl.
+    visibility = ["//visibility:private"],
+)
+
+constraint_value(
+    name = "no_host_tools",
+    constraint_setting = ":host_tools",
+)
+
+# Bazel fails here for each entry of HOST_TOOLS in host_tools.bzl that has no
+# target "<name>_is_in_HOST_TOOLS": <name> does not use a macro for host tools,
+# or does not exist. Remove the entry.
+filegroup(
+    name = "HOST_TOOLS_has_no_unused_entries",
+    srcs = HOST_TOOLS_MARKERS,
+)
+
+bzl_library(
+    name = "host_tools_bzl",
+    srcs = ["host_tools.bzl"],
+    visibility = ["//visibility:private"],
+)
+
+bzl_library(
+    name = "host_tools_rules_bzl",
+    srcs = [
+        "foreign_cc.bzl",
+        "host_tools_rules.bzl",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":host_tools_bzl",
+        "//tools/nogo:defs_bzl",
+        "//website:defs_bzl",
+    ],
+)
 
 bzl_library(
     name = "exec_bzl",
@@ -43,6 +94,7 @@ bzl_library(
     srcs = ["defs.bzl"],
     visibility = ["//visibility:private"],
     deps = [
+        ":host_tools_bzl",
         "@bazel_skylib//rules/directory:providers",
         "@rules_cc//cc/common",
     ],
@@ -52,27 +104,10 @@ bzl_library(
     name = "go_bzl",
     srcs = ["go.bzl"],
     visibility = ["//visibility:private"],
-    deps = [":defs_bzl"],
-)
-
-# Keep Go's pure/cgo mode in its build settings, not the target platform:
-# Bazel 9 also uses target constraints to select a test execution platform.
-platform(
-    name = "linux_amd64",
-    constraint_values = [
-        "@platforms//cpu:x86_64",
-        "@platforms//os:linux",
+    deps = [
+        ":defs_bzl",
+        ":host_tools_bzl",
     ],
-    visibility = ["//visibility:public"],
-)
-
-platform(
-    name = "linux_arm64",
-    constraint_values = [
-        "@platforms//cpu:aarch64",
-        "@platforms//os:linux",
-    ],
-    visibility = ["//visibility:public"],
 )
 
 config_setting(
@@ -96,7 +131,9 @@ config_setting(
     ],
 )
 
-genrule(
+# Runs cat, grep, cut and sed from Bash.
+# TODO(https://github.com/gvisor/gvisor/pull/18880): remove.
+host_tools_genrule(
     name = "version",
     outs = ["version.txt"],
     cmd = "cat bazel-out/stable-status.txt | grep STABLE_VERSION | cut -d' ' -f2- | sed 's/^[^[:digit:]]*//g' >$@",

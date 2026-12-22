@@ -1,6 +1,5 @@
 load("@rules_pkg//pkg:mappings.bzl", "pkg_files", "strip_prefix")
-load("@rules_pkg//pkg:zip.bzl", "pkg_zip")
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "pkg_zip")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -9,8 +8,10 @@ package(
 
 pkg_files(
     name = "builtin_header_files",
-    srcs = ["@llvm-project//clang:builtin_headers_gen"],
-    strip_prefix = strip_prefix.from_root("clang/staging"),
+    # Not builtin_headers_gen, which copies these files with Bash.
+    srcs = ["@llvm-project//clang:builtin_headers_files"],
+    prefix = "include",
+    strip_prefix = strip_prefix.from_root("clang/lib/Headers"),
 )
 
 # Keep the headers with the parser's LLVM source, including when run_differ

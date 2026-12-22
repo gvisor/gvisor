@@ -11,5 +11,6 @@ go_binary(
         "hostlayoutgen.go",
         "hostlayoutgen_template.go",
     ],
+    pure = True,
     visibility = ["//visibility:public"],
 )

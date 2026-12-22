@@ -1,3 +1,8 @@
+# Links all objects of the static libraries in cdeps. Nothing refers to the
+# DPDK drivers of the plugin stack, which register themselves in constructors,
+# so the linker would omit them.
+# https://github.com/bazel-contrib/rules_go/issues/1486
+
 diff --git a/go/private/rules/cgo.bzl b/go/private/rules/cgo.bzl
 index 541b2fec..dc12ed51 100644
 --- a/go/private/rules/cgo.bzl

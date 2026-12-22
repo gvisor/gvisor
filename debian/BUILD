@@ -1,6 +1,6 @@
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("//tools:arch.bzl", "select_arch")
-load("//tools:defs.bzl", "pkg_deb", "pkg_tar", "version")
+load("//tools:defs.bzl", "host_tools_genrule", "pkg_deb", "pkg_tar", "version")
 load("//tools:release.bzl", "SIDECARS", "release_archives", "release_layout", "release_tars")
 
 package(
@@ -35,10 +35,12 @@ pkg_tar(
     ],
 )
 
-genrule(
+# Runs cat and printf from Bash.
+# TODO(https://github.com/gvisor/gvisor/pull/18880): remove.
+host_tools_genrule(
     name = "generate-changelog",
     srcs = [version],
-    outs = ["changelog"],
+    outs = ["generate-changelog.txt"],
     cmd = "VERSION=$$(cat $(SRCS)); printf 'runsc (%s) unstable; urgency=medium\\n\\n  * See https://gvisor.dev/docs/ for release details.\\n\\n -- The gVisor Authors <gvisor-dev@googlegroups.com>  Thu, 01 Jan 1970 00:00:00 +0000\\n' \"$$VERSION\" > \"$@\"",
 )
 
@@ -48,7 +50,7 @@ pkg_deb(
         amd64 = "amd64",
         arm64 = "arm64",
     ),
-    changelog = ":changelog",
+    changelog = ":generate-changelog",
     conffiles = [
         "/etc/containerd/runsc.toml",
     ],

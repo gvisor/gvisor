@@ -64,7 +64,7 @@ COVERAGE_SRCS = [
 
 COVERAGE_CMD = (
     "\"$(execpath //tools:build_cover.sh)\" " +
-    "\"$(execpath %s)\" " +
+    "\"$@\" " +
     "\"$(execpath //:gopath)\" " +
     "\"$(execpath //:go.mod)\" " +
     "\"$(execpath //:go.sum)\" " +
@@ -76,8 +76,8 @@ COVERAGE_CMD = (
 go_cov(
     name = "gvisor_sentry_coverage",
     srcs = COVERAGE_SRCS,
-    outs = ["gvisor_sentry_cov"],
-    cmd = COVERAGE_CMD % ("//runsc/cmd/sentry:gvisor_sentry_cov", "false"),
+    outs = ["gvisor_sentry_coverage.bin"],
+    cmd = COVERAGE_CMD % "false",
     tags = ["manual"],
     visibility = ["//debian:__pkg__"],
 )
@@ -85,8 +85,8 @@ go_cov(
 go_cov(
     name = "gvisor_sentry_race_coverage",
     srcs = COVERAGE_SRCS,
-    outs = ["gvisor_sentry_race_cov"],
-    cmd = COVERAGE_CMD % ("//runsc/cmd/sentry:gvisor_sentry_race_cov", "true"),
+    outs = ["gvisor_sentry_race_coverage.bin"],
+    cmd = COVERAGE_CMD % "true",
     tags = ["manual"],
     visibility = ["//debian:__pkg__"],
 )

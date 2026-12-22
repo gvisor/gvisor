@@ -192,10 +192,10 @@ go_cov(
         "//tools:build_cover.sh",
         "//tools:go_cover_toolchain",
     ],
-    outs = ["runsc_cov"],
+    outs = ["runsc_coverage.bin"],
     cmd =
         "\"$(execpath //tools:build_cover.sh)\" " +
-        "\"$(execpath //runsc:runsc_cov)\" " +
+        "\"$@\" " +
         "\"$(execpath //:gopath)\" " +
         "\"$(execpath //:go.mod)\" " +
         "\"$(execpath //:go.sum)\" " +
@@ -216,10 +216,10 @@ go_cov(
         "//tools:build_cover.sh",
         "//tools:go_cover_toolchain",
     ],
-    outs = ["runsc_race_cov"],
+    outs = ["runsc_race_coverage.bin"],
     cmd =
         "\"$(execpath //tools:build_cover.sh)\" " +
-        "\"$(execpath //runsc:runsc_race_cov)\" " +
+        "\"$@\" " +
         "\"$(execpath //:gopath)\" " +
         "\"$(execpath //:go.mod)\" " +
         "\"$(execpath //:go.sum)\" " +

@@ -1,3 +1,6 @@
+# Stops the package from hashing its own binary at startup, to start runsc 1 ms
+# sooner. The hash only makes the text output unstable.
+
 diff --git a/internal/detrand/rand.go b/internal/detrand/rand.go
 index 49c8676..d62c007 100644
 --- a/internal/detrand/rand.go
