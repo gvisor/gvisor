@@ -38,12 +38,10 @@ const (
 	// before it is deleted.
 	untimedInstanceMaxAge = 10 * time.Minute
 
-	// jobTimeout is the maximum time an instance is allowed to spend per job.
-	// An instance will be killed if it exceeds the timeout.
-	//
-	// jobTimeout should be kept <= BucketTokenLifetime otherwise bucket tokens
-	// may expire before the job is complete.
-	jobTimeout = time.Hour
+	// defaultJobTimeout is the maximum time an instance is allowed to spend on
+	// a job that does not specify a Buildkite timeout. An instance will be
+	// killed if it exceeds the timeout.
+	defaultJobTimeout = time.Hour
 
 	// setupGracePeriod is the grace period added to a timeout specified by a
 	// Buildkite job to account for agent setup, etc.
@@ -55,7 +53,62 @@ const (
 	// deleteRetryInterval is how long to wait before retrying a failed
 	// deletion.
 	deleteRetryInterval = 5 * time.Minute
+
+	// jobTimeoutFetchAttempts, jobTimeoutFetchTimeout and
+	// jobTimeoutFetchRetryInterval control fetching a job's Buildkite timeout.
+	jobTimeoutFetchAttempts      = 3
+	jobTimeoutFetchTimeout       = 5 * time.Second
+	jobTimeoutFetchRetryInterval = time.Second
 )
+
+// fetchJobTimeout returns the Buildkite timeout that fetch gets, or 0 if fetch
+// returns nil because the job does not specify one. It tries
+// jobTimeoutFetchAttempts times, each bounded by jobTimeoutFetchTimeout.
+func fetchJobTimeout(ctx context.Context, fetch func(context.Context) (*time.Duration, error)) (time.Duration, error) {
+	var err error
+	for attempt := 0; attempt < jobTimeoutFetchAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return 0, errors.Join(err, ctx.Err())
+			case <-time.After(jobTimeoutFetchRetryInterval):
+			}
+		}
+		fetchCtx, cancel := context.WithTimeout(ctx, jobTimeoutFetchTimeout)
+		var t *time.Duration
+		t, err = fetch(fetchCtx)
+		cancel()
+		if err == nil {
+			if t == nil {
+				return 0, nil
+			}
+			return *t, nil
+		}
+	}
+	return 0, err
+}
+
+// maxJobTimeout returns the maximum job timeout of a trusted or untrusted job,
+// given the configured maximum. Untrusted jobs get at most defaultJobTimeout so
+// that PR authors cannot hold scarce VMs, such as GPU VMs, for longer.
+func maxJobTimeout(trusted bool, configured time.Duration) time.Duration {
+	if trusted {
+		return configured
+	}
+	return min(configured, defaultJobTimeout)
+}
+
+// jobTimeout returns the maximum time an instance is allowed to spend on a
+// job whose Buildkite timeout is bkTimeout. bkTimeout is 0 if the job does not
+// specify one. The result is at most maxTimeout, which must be at least
+// setupGracePeriod.
+func jobTimeout(bkTimeout, maxTimeout time.Duration) time.Duration {
+	if bkTimeout <= 0 {
+		return min(defaultJobTimeout, maxTimeout)
+	}
+	// Clamp before adding the grace period so that the sum cannot overflow.
+	return min(bkTimeout, maxTimeout-setupGracePeriod) + setupGracePeriod
+}
 
 // pendingTimer is a slot that represents a single instance's pending
 // timer info.

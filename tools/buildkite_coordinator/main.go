@@ -142,6 +142,11 @@ func newServer(ctx context.Context) *server {
 	if err != nil {
 		log.Fatalf("Failed to create artifact token issuer: %v", err)
 	}
+	// Fail now, not on each job, if Google Cloud does not allow tokens that
+	// last as long as the longest job.
+	if err := artifactTokenController.CheckLifetime(ctx, cfg.maxJobTimeout); err != nil {
+		log.Fatalf("Failed to get an artifact token that lasts %v: %v", cfg.maxJobTimeout, err)
+	}
 
 	// Fetch the maintainers list. Note that this will also be refreshed
 	// periodically while the server is running.
@@ -245,22 +250,23 @@ func (s *server) handleAgentRequestJob(w http.ResponseWriter, r *http.Request) {
 	})
 	defer restoreJobToPoolCleanup.Clean()
 
-	// Try to get the job's timeout from Buildkite. Otherwise, default to jobTimeout.
-	timeout := jobTimeout
-	bkTimeout, err := s.stack.jobTimeout(r.Context(), jobAssignment.jobUUID)
+	// The Buildkite timeout is set by the pipeline, which the PR author
+	// controls, so maxJobTimeout bounds it.
+	trusted := s.pool.trusted(jobAssignment.metadata)
+	bkTimeout, err := fetchJobTimeout(r.Context(), func(ctx context.Context) (*time.Duration, error) {
+		return s.stack.jobTimeout(ctx, jobAssignment.jobUUID)
+	})
 	if err != nil {
-		log.Printf("Warning: failed to fetch job timeout for job %v in Buildkite: %v", jobAssignment.jobUUID, err)
-	} else if bkTimeout != nil && *bkTimeout > time.Duration(0) {
-		// Add a small grace period to the Buildkite timeout to account for agent
-		// setup, etc.
-		timeout = *bkTimeout + setupGracePeriod
+		// Do not run the job with a timeout that may be too short.
+		log.Printf("Failed to fetch job timeout for job %v in Buildkite: %v", jobAssignment.jobUUID, err)
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+		return
 	}
-	// Clamp the buildkite-specified timeout to jobTimeout
-	timeout = min(timeout, jobTimeout)
+	timeout := jobTimeout(bkTimeout, maxJobTimeout(trusted, s.cfg.maxJobTimeout))
 
 	var unaccountCleanup *cleanup.Cleanup
 	var onEnd func(context.Context)
-	if !s.pool.trusted(jobAssignment.metadata) {
+	if !trusted {
 		// Account for the job for this author.
 		author := jobAssignment.metadata.author
 		now := time.Now()
@@ -298,8 +304,7 @@ func (s *server) handleAgentRequestJob(w http.ResponseWriter, r *http.Request) {
 		defer c.Clean()
 		unaccountCleanup = &c
 		onEnd = func(ctx context.Context) {
-			unused := toMinutes(timeout) - toMinutes(time.Since(now))
-			if unused > 0 {
+			if unused := unusedMinutes(timeout, time.Since(now)); unused > 0 {
 				if err := s.rc.UnaccountForTime(ctx, author, now, time.Duration(unused)*time.Minute); err != nil {
 					log.Printf("Warning: failed to refund %d unused compute-minutes for author %v: %v", unused, author, err)
 				}
