@@ -999,7 +999,6 @@ TEST(RobustFutexTest, PthreadMutexAttr) {
     for (int i = 0; i < kNumMutexes; i++) {
       TEST_PCHECK(pthread_mutex_lock(&mtxs[i]) == 0);
     }
-    pthread_exit(NULL);
   });
 
   // Wait for thread.
