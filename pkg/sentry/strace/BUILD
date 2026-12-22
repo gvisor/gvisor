@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library", "proto_library")
+load("//tools:defs.bzl", "go_library", "go_test", "proto_library")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -42,6 +42,13 @@ go_library(
         "//pkg/sentry/socket/unix",
         "//pkg/sentry/syscalls/linux",
     ],
+)
+
+go_test(
+    name = "strace_test",
+    size = "small",
+    srcs = ["strace_test.go"],
+    embed = [":strace"],
 )
 
 proto_library(

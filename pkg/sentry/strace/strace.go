@@ -375,8 +375,8 @@ func capData(t *kernel.Task, hdrAddr, dataAddr hostarch.Addr) string {
 
 // pre fills in the pre-execution arguments for a system call. If an argument
 // cannot be interpreted before the system call is executed, then a hex value
-// will be used. Note that a full output slice will always be provided, that is
-// len(return) == len(args).
+// will be used. The returned slice has an entry for each argument that
+// i.format describes, up to len(args) entries.
 func (i *SyscallInfo) pre(t *kernel.Task, args arch.SyscallArguments, maximumBlobSize uint) []string {
 	var output []string
 
@@ -551,70 +551,94 @@ func (i *SyscallInfo) post(t *kernel.Task, args arch.SyscallArguments, rval uint
 	}
 }
 
-// printEntry prints the given system call entry.
+// maxLogArgs is the largest number of arguments that pre returns. The format
+// tables below have an entry for each number of arguments from 0 to
+// maxLogArgs, so that len(output) is always a valid index.
+const maxLogArgs = len(arch.SyscallArguments{})
+
+// enterFormats[n] is the log format of the entry of a system call with n
+// arguments. Its operands are the task name, the system call name and the
+// arguments.
+var enterFormats = [maxLogArgs + 1]string{
+	"%s E %s()",
+	"%s E %s(%s)",
+	"%s E %s(%s, %s)",
+	"%s E %s(%s, %s, %s)",
+	"%s E %s(%s, %s, %s, %s)",
+	"%s E %s(%s, %s, %s, %s, %s)",
+	"%s E %s(%s, %s, %s, %s, %s, %s)",
+}
+
+// exitFormats[n] is the log format of the successful exit of a system call
+// with n arguments. Its operands are the task name, the system call name, the
+// arguments, the return value two times and the elapsed time.
+var exitFormats = [maxLogArgs + 1]string{
+	"%s X %s() = %d (%#x) (%v)",
+	"%s X %s(%s) = %d (%#x) (%v)",
+	"%s X %s(%s, %s) = %d (%#x) (%v)",
+	"%s X %s(%s, %s, %s) = %d (%#x) (%v)",
+	"%s X %s(%s, %s, %s, %s) = %d (%#x) (%v)",
+	"%s X %s(%s, %s, %s, %s, %s) = %d (%#x) (%v)",
+	"%s X %s(%s, %s, %s, %s, %s, %s) = %d (%#x) (%v)",
+}
+
+// exitErrorFormats[n] is the log format of the failed exit of a system call
+// with n arguments. Its operands are the task name, the system call name, the
+// arguments, the errno, the error and the elapsed time.
+var exitErrorFormats = [maxLogArgs + 1]string{
+	"%s X %s() = -1 errno=%d (%s) (%v)",
+	"%s X %s(%s) = -1 errno=%d (%s) (%v)",
+	"%s X %s(%s, %s) = -1 errno=%d (%s) (%v)",
+	"%s X %s(%s, %s, %s) = -1 errno=%d (%s) (%v)",
+	"%s X %s(%s, %s, %s, %s) = -1 errno=%d (%s) (%v)",
+	"%s X %s(%s, %s, %s, %s, %s) = -1 errno=%d (%s) (%v)",
+	"%s X %s(%s, %s, %s, %s, %s, %s) = -1 errno=%d (%s) (%v)",
+}
+
+// logOperands returns the task name, the system call name and the arguments
+// in a slice with room for extra more operands.
+func logOperands(taskName, name string, output []string, extra int) []any {
+	v := make([]any, 0, 2+len(output)+extra)
+	v = append(v, taskName, name)
+	for _, o := range output {
+		v = append(v, o)
+	}
+	return v
+}
+
+// enterLog returns the log format and operands of the entry of system call
+// name with the arguments output.
+func enterLog(taskName, name string, output []string) (string, []any) {
+	return enterFormats[len(output)], logOperands(taskName, name, output, 0)
+}
+
+// exitLog returns the log format and operands of the exit of system call name
+// with the arguments output. If err is nil, the system call returned retval;
+// else it failed with err and errno.
+func exitLog(taskName, name string, output []string, elapsed time.Duration, retval uintptr, err error, errno int) (string, []any) {
+	v := logOperands(taskName, name, output, 3)
+	if err != nil {
+		return exitErrorFormats[len(output)], append(v, errno, err, elapsed)
+	}
+	return exitFormats[len(output)], append(v, retval, retval, elapsed)
+}
+
+// printEnter prints the given system call entry.
 func (i *SyscallInfo) printEnter(t *kernel.Task, args arch.SyscallArguments) []string {
 	output := i.pre(t, args, LogMaximumSize)
-
-	switch len(output) {
-	case 0:
-		t.Infof("%s E %s()", t.Name(), i.name)
-	case 1:
-		t.Infof("%s E %s(%s)", t.Name(), i.name,
-			output[0])
-	case 2:
-		t.Infof("%s E %s(%s, %s)", t.Name(), i.name,
-			output[0], output[1])
-	case 3:
-		t.Infof("%s E %s(%s, %s, %s)", t.Name(), i.name,
-			output[0], output[1], output[2])
-	case 4:
-		t.Infof("%s E %s(%s, %s, %s, %s)", t.Name(), i.name,
-			output[0], output[1], output[2], output[3])
-	case 5:
-		t.Infof("%s E %s(%s, %s, %s, %s, %s)", t.Name(), i.name,
-			output[0], output[1], output[2], output[3], output[4])
-	case 6:
-		t.Infof("%s E %s(%s, %s, %s, %s, %s, %s)", t.Name(), i.name,
-			output[0], output[1], output[2], output[3], output[4], output[5])
-	}
-
+	format, v := enterLog(t.Name(), i.name, output)
+	t.Infof(format, v...)
 	return output
 }
 
 // printExit prints the given system call exit.
 func (i *SyscallInfo) printExit(t *kernel.Task, elapsed time.Duration, output []string, args arch.SyscallArguments, retval uintptr, err error, errno int) {
-	var rval string
 	if err == nil {
 		// Fill in the output after successful execution.
 		i.post(t, args, retval, output, LogMaximumSize)
-		rval = fmt.Sprintf("%d (%#x) (%v)", retval, retval, elapsed)
-	} else {
-		rval = fmt.Sprintf("%d errno=%d (%s) (%v)", -1, errno, err, elapsed)
 	}
-
-	switch len(output) {
-	case 0:
-		t.Infof("%s X %s() = %s", t.Name(), i.name,
-			rval)
-	case 1:
-		t.Infof("%s X %s(%s) = %s", t.Name(), i.name,
-			output[0], rval)
-	case 2:
-		t.Infof("%s X %s(%s, %s) = %s", t.Name(), i.name,
-			output[0], output[1], rval)
-	case 3:
-		t.Infof("%s X %s(%s, %s, %s) = %s", t.Name(), i.name,
-			output[0], output[1], output[2], rval)
-	case 4:
-		t.Infof("%s X %s(%s, %s, %s, %s) = %s", t.Name(), i.name,
-			output[0], output[1], output[2], output[3], rval)
-	case 5:
-		t.Infof("%s X %s(%s, %s, %s, %s, %s) = %s", t.Name(), i.name,
-			output[0], output[1], output[2], output[3], output[4], rval)
-	case 6:
-		t.Infof("%s X %s(%s, %s, %s, %s, %s, %s) = %s", t.Name(), i.name,
-			output[0], output[1], output[2], output[3], output[4], output[5], rval)
-	}
+	format, v := exitLog(t.Name(), i.name, output, elapsed, retval, err, errno)
+	t.Infof(format, v...)
 }
 
 // sendEnter sends the syscall enter to event log.

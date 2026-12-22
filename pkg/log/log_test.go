@@ -16,9 +16,11 @@ package log
 
 import (
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 type testWriter struct {
@@ -72,23 +74,92 @@ func TestDropMessages(t *testing.T) {
 	}
 }
 
+// debugfFromHelper logs through bl at depth 1, so the line gives the location
+// of the call to debugfFromHelper.
+func debugfFromHelper(bl *BasicLogger) {
+	bl.DebugfAtDepth(1, "testing...")
+}
+
+// callerLine returns the "file:line" of the line before the caller's line.
+func callerLine() string {
+	_, file, line, _ := runtime.Caller(1)
+	return fmt.Sprintf("%s:%d]", file[strings.LastIndexByte(file, '/')+1:], line-1)
+}
+
 func TestCaller(t *testing.T) {
 	tw := &testWriter{}
 	e := GoogleEmitter{Writer: &Writer{Next: tw}}
-	bl := &BasicLogger{
-		Emitter: e,
-		Level:   Debug,
+	direct := &BasicLogger{Emitter: e, Level: Debug}
+	multi := &BasicLogger{Emitter: &MultiEmitter{e}, Level: Debug}
+	// Log from each call site two times, to check the cached location too.
+	for range 2 {
+		for _, tc := range []struct {
+			name string
+			log  func() string
+		}{
+			{"Debugf", func() string {
+				direct.Debugf("testing...")
+				return callerLine()
+			}},
+			{"DebugfAtDepth", func() string {
+				debugfFromHelper(direct)
+				return callerLine()
+			}},
+			{"MultiEmitter", func() string {
+				multi.Debugf("testing...")
+				return callerLine()
+			}},
+			{"MultiEmitter DebugfAtDepth", func() string {
+				debugfFromHelper(multi)
+				return callerLine()
+			}},
+		} {
+			tw.clear()
+			want := tc.log()
+			if len(tw.lines) != 1 || !strings.Contains(tw.lines[0], " "+want+" ") {
+				t.Errorf("%s wrote %q, want location %q", tc.name, tw.lines, want)
+			}
+		}
 	}
-	bl.Debugf("testing...\n") // Just for file + line.
-	if len(tw.lines) != 1 {
-		t.Errorf("expected 1 line, got %d", len(tw.lines))
-	}
-	if !strings.Contains(tw.lines[0], "log_test.go") {
-		t.Errorf("expected log_test.go, got %q", tw.lines[0])
+}
+
+func TestGoogleEmitterFormat(t *testing.T) {
+	defer func(p int) { pid = p }(pid)
+	for _, tc := range []struct {
+		pid       int
+		level     Level
+		timestamp time.Time
+		format    string
+		args      []any
+	}{
+		{1, Debug, time.Date(2026, 1, 2, 3, 4, 5, 6000, time.UTC), "hello %d, %s", []any{1, "world"}},
+		{42, Info, time.Date(2026, 12, 31, 23, 59, 59, 999999999, time.UTC), "no args", nil},
+		{1234567, Warning, time.Date(2026, 10, 10, 10, 10, 10, 0, time.UTC), "%v\n", []any{[]int{1, 2}}},
+		{12345678, Level(7), time.Date(2026, 5, 6, 0, 0, 0, 123456000, time.UTC), "%q", []any{"x"}},
+		{7, Info, time.Date(2026, 3, 1, 23, 2, 3, 4000, time.FixedZone("UTC-7", -7*60*60)), "zone", nil},
+	} {
+		pid = tc.pid
+		tw := &testWriter{}
+		e := GoogleEmitter{Writer: &Writer{Next: tw}}
+		e.Emit(0, tc.level, tc.timestamp, tc.format, tc.args...)
+		_, file, line, _ := runtime.Caller(0)
+		file = file[strings.LastIndexByte(file, '/')+1:]
+		line-- // Emit is on the previous line.
+
+		prefix := map[Level]byte{Debug: 'D', Info: 'I', Warning: 'W'}[tc.level]
+		if prefix == 0 {
+			prefix = '?'
+		}
+		ts := tc.timestamp
+		want := fmt.Sprintf("%c%02d%02d %02d:%02d:%02d.%06d % 7d %s:%d] %s\n", prefix, int(ts.Month()), ts.Day(), ts.Hour(), ts.Minute(), ts.Second(), ts.Nanosecond()/1000, tc.pid, file, line, fmt.Sprintf(tc.format, tc.args...))
+		if len(tw.lines) != 1 || tw.lines[0] != want {
+			t.Errorf("Emit(%q) wrote %q, want %q", tc.format, tw.lines, []string{want})
+		}
 	}
 }
 
 func BenchmarkGoogleLogging(b *testing.B) {
+	b.ReportAllocs()
 	tw := &testWriter{
 		limit: 1, // Only record one message.
 	}
