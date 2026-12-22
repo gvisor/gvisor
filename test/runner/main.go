@@ -41,8 +41,10 @@ import (
 	"gvisor.dev/gvisor/pkg/hostos"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
+	sentrytime "gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	runscconfig "gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 	"gvisor.dev/gvisor/test/runner/gtest"
 	"gvisor.dev/gvisor/test/trace/config"
@@ -83,9 +85,31 @@ var (
 	inSandboxCgroup  = flag.String("in-sandbox-cgroup", "v1", "cgroup setup to use inside the sandbox (v1 or v2)")
 )
 
+var (
+	// clockSource is the --clock-source of runsc.
+	clockSource = runscconfig.ClockSourceAuto
+
+	// expectedClockSource is the clock source that runsc must select for
+	// clockSource. It is never runscconfig.ClockSourceAuto.
+	expectedClockSource runscconfig.ClockSource
+)
+
+func init() {
+	flag.Var(&clockSource, "clock-source", "how the sandbox reads the time (auto, counter or host)")
+}
+
 const (
 	// Environment variable used by platform_util.cc to determine platform capabilities.
 	platformSupportEnvVar = "GVISOR_PLATFORM_SUPPORT"
+
+	// Environment variable that tells whether the host VDSO reads
+	// CLOCK_MONOTONIC without system calls: "true" or "false". It is not set
+	// if this is not known.
+	hostVDSOReadsClockEnvVar = "GVISOR_HOST_VDSO_READS_CLOCK"
+
+	// Environment variable that tells which clock source the sandbox must
+	// use: "counter" or "host".
+	clockSourceEnvVar = "GVISOR_CLOCK_SOURCE"
 
 	// checkpointFile is the name of the checkpoint/save state file.
 	checkpointFile = "checkpoint.img"
@@ -512,6 +536,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 	if *inSandboxCgroup != "" {
 		args = append(args, "-in-sandbox-cgroup="+*inSandboxCgroup)
 	}
+	args = append(args, "-clock-source="+clockSource.String())
 
 	testLogDir := ""
 	runscLogDir := ""
@@ -1091,6 +1116,7 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 	)
 	env := append(os.Environ(), platformVar+"="+*platform, networkVar+"="+*network, runtimeVar+"=runsc")
 	env = addHostKernelVersionEnv(env)
+	env = append(env, clockEnv()...)
 	if *platformSupport != "" {
 		env = append(env, fmt.Sprintf("%s=%s", platformSupportEnvVar, *platformSupport))
 	}
@@ -1212,12 +1238,31 @@ func matchString(a, b string) (bool, error) {
 	return a == b, nil
 }
 
+// clockEnv returns the values of clockSourceEnvVar and, if it is known,
+// hostVDSOReadsClockEnvVar.
+//
+// Preconditions: main has set expectedClockSource.
+func clockEnv() []string {
+	env := []string{fmt.Sprintf("%s=%s", clockSourceEnvVar, expectedClockSource)}
+	if reads, known := sentrytime.HostVDSOReadsClock(); known {
+		env = append(env, fmt.Sprintf("%s=%t", hostVDSOReadsClockEnvVar, reads))
+	}
+	return env
+}
+
 func main() {
 	flag.Parse()
 	if flag.NArg() != 1 {
 		fatalf("test must be provided")
 	}
 	testBin := flag.Args()[0] // Only argument.
+
+	// runsc resolves clockSource itself. Resolve it here too, so that the
+	// tests can check that runsc selects the correct clock source.
+	if clockSource == runscconfig.ClockSourceAuto && *platform == runscconfig.PlatformAuto {
+		fatalf("--clock-source=auto requires a platform other than %s", runscconfig.PlatformAuto)
+	}
+	expectedClockSource = clockSource.Resolve(*platform, sentrytime.HostVDSOReadsClock)
 
 	log.SetLevel(log.Info)
 	if *debug {
