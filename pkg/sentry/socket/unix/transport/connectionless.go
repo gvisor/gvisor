@@ -16,6 +16,7 @@ package transport
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -31,6 +32,23 @@ import (
 // +stateify savable
 type connectionlessEndpoint struct {
 	baseEndpoint
+
+	// All destinations share the same sender accounting.
+	sendBuffer *datagramSendBuffer
+}
+
+// Queued datagrams can outlive their sender. Keep only the state needed
+// to report writability and wake the sender when a destination drains.
+//
+// +stateify savable
+type datagramSendBuffer struct {
+	used    atomicbitops.Int64
+	limit   atomicbitops.Int64
+	waiters *waiter.Queue
+}
+
+func (b *datagramSendBuffer) notify() {
+	b.waiters.Notify(waiter.WritableEvents)
 }
 
 var (
@@ -41,6 +59,8 @@ var (
 // NewConnectionless creates a new unbound dgram endpoint.
 func NewConnectionless(ctx context.Context) Endpoint {
 	ep := &connectionlessEndpoint{baseEndpoint: baseEndpoint{WaitQueue: &waiter.Queue{}}}
+	ep.sendBuffer = &datagramSendBuffer{waiters: ep.WaitQueue}
+	ep.sendBuffer.limit.Store(defaultBufferSize)
 	q := queue{readerWaiters: ep.WaitQueue, writerWaiters: &waiter.Queue{}, limit: defaultBufferSize}
 	q.InitRefs()
 	ep.receiver = &queueReceiver{readQueue: &q}
@@ -119,7 +139,14 @@ func (e *connectionlessEndpoint) SendMsg(ctx context.Context, data [][]byte, c C
 		e.Unlock()
 		return 0, nil, syserr.ErrClosedForSend
 	}
-	n, notify, err := peer.Send(ctx, data, c, Address{Addr: e.path})
+	var n int64
+	var notify bool
+	from := Address{Addr: e.path}
+	if dst, ok := peer.(*queueSender); ok && e.peer == nil {
+		n, notify, err = dst.writeQueue.enqueue(ctx, data, c, from, false /* discardEmpty */, false /* truncate */, e.sendBuffer)
+	} else {
+		n, notify, err = peer.Send(ctx, data, c, from)
+	}
 	e.Unlock()
 
 	var notifyFn func()
@@ -216,8 +243,7 @@ func (e *connectionlessEndpoint) Readiness(mask waiter.EventMask) waiter.EventMa
 		ready |= waiter.ReadableEvents
 	}
 
-	// An unconnected socket can send to a destination supplied by sendto.
-	if mask&waiter.WritableEvents != 0 && (e.peer == nil || e.peer.Writable()) {
+	if mask&waiter.WritableEvents != 0 && e.writable() {
 		ready |= waiter.WritableEvents
 	}
 
@@ -233,6 +259,15 @@ func (e *connectionlessEndpoint) Readiness(mask waiter.EventMask) waiter.EventMa
 	}
 
 	return ready
+}
+
+// +checklocks:e.endpointMutex
+func (e *connectionlessEndpoint) writable() bool {
+	// A later connect does not drain datagrams already sent with sendto.
+	if !e.sendShutdown && !bufferWritable(e.sendBuffer.used.Load(), e.sendBuffer.limit.Load()) {
+		return false
+	}
+	return e.peer == nil || e.peer.Writable()
 }
 
 // State implements socket.Socket.State.
@@ -255,10 +290,13 @@ func (e *connectionlessEndpoint) OnSetSendBufferSize(v int64) (newSz int64) {
 	e.Lock()
 	defer e.Unlock()
 	if e.Connected() {
-		return e.baseEndpoint.peer.SetSendBufferSize(v)
+		v = e.peer.SetSendBufferSize(v)
 	}
+	e.sendBuffer.limit.Store(v)
 	return v
 }
 
 // WakeupWriters implements tcpip.SocketOptionsHandler.WakeupWriters.
-func (e *connectionlessEndpoint) WakeupWriters() {}
+func (e *connectionlessEndpoint) WakeupWriters() {
+	e.sendBuffer.notify()
+}

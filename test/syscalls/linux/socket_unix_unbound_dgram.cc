@@ -14,6 +14,7 @@
 
 #include <poll.h>
 #include <stdio.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -26,6 +27,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
@@ -112,6 +114,66 @@ TEST_P(UnboundDgramUnixSocketPairTest, Sendto) {
   ASSERT_THAT(ReadFd(sockets->first_fd(), received_data, sizeof(received_data)),
               SyscallSucceedsWithValue(sizeof(received_data)));
   EXPECT_EQ(0, memcmp(sent_data, received_data, sizeof(received_data)));
+}
+
+TEST_P(UnboundDgramUnixSocketPairTest, SendtoBackpressure) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  const int rx = sockets->first_fd();
+  const int tx = sockets->second_fd();
+  ASSERT_THAT(bind(rx, sockets->first_addr(), sockets->first_addr_size()),
+              SyscallSucceeds());
+  constexpr int kSize = 32 * 1024;
+  ASSERT_THAT(setsockopt(tx, SOL_SOCKET, SO_SNDBUF, &kSize, sizeof(kSize)),
+              SyscallSucceeds());
+
+  FileDescriptor epfd(epoll_create1(0));
+  ASSERT_THAT(epfd.get(), SyscallSucceeds());
+  struct epoll_event ev = {};
+  ev.events = EPOLLOUT | EPOLLET;
+  ASSERT_THAT(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, tx, &ev), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, 0),
+              SyscallSucceedsWithValue(1));
+  ASSERT_TRUE(ev.events & EPOLLOUT);
+
+  char buf[kSize] = {};
+  auto send_packet = [&] {
+    return RetryEINTR(sendto)(tx, buf, sizeof(buf), MSG_DONTWAIT,
+                              sockets->first_addr(),
+                              sockets->first_addr_size());
+  };
+  // One packet puts the sender above the writable threshold even
+  // though the receiver still has room.
+  ASSERT_THAT(send_packet(), SyscallSucceedsWithValue(kSize));
+  struct pollfd pfd = {tx, POLLOUT, 0};
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+
+  int sent = 1;
+  while (true) {
+    const ssize_t n = send_packet();
+    if (n < 0) {
+      ASSERT_EQ(errno, EAGAIN);
+      break;
+    }
+    ASSERT_EQ(n, kSize);
+    ++sent;
+    ASSERT_LT(sent, 32);
+  }
+  ASSERT_THAT(RetryEINTR(recv)(rx, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT),
+              SyscallSucceedsWithValue(kSize));
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, 0),
+              SyscallSucceedsWithValue(0));
+
+  for (int i = 0; i < sent; ++i) {
+    ASSERT_THAT(RetryEINTR(recv)(rx, buf, sizeof(buf), MSG_DONTWAIT),
+                SyscallSucceedsWithValue(kSize));
+  }
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLOUT);
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, 0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_TRUE(ev.events & EPOLLOUT);
+  EXPECT_THAT(send_packet(), SyscallSucceedsWithValue(kSize));
 }
 
 TEST_P(UnboundDgramUnixSocketPairTest, ZeroWriteAllowed) {
