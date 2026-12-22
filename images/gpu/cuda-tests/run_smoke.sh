@@ -19,4 +19,6 @@ set -euxo pipefail
 cd /
 nvcc cuda_malloc.cu -o cuda_malloc
 ./cuda_malloc
+nvcc cuda_fork.cu -o cuda_fork
+./cuda_fork
 echo 'All tests passed'
