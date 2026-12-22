@@ -1144,7 +1144,7 @@ func (fd *FileDescription) GetFilePrivileges(ctx context.Context) (auth.FilePriv
 	}
 
 	filePrivs := auth.FilePrivileges{SetUserID: auth.NoID, SetGroupID: auth.NoID, HasCaps: false}
-	if fd.Mount().Options().Flags.NoSUID {
+	if fd.Mount().Flags().NoSUID {
 		return filePrivs, nil
 	}
 

@@ -953,6 +953,7 @@ cc_binary(
     srcs = [
         "exec.cc",
         "exec.h",
+        "suid_dumpable.h",
     ],
     data = [
         ":exec_assert_closed_workload",
@@ -1925,7 +1926,11 @@ cc_binary(
 cc_binary(
     name = "mount_test",
     testonly = 1,
-    srcs = ["mount.cc"],
+    srcs = [
+        "mount.cc",
+        "suid_dumpable.h",
+    ],
+    data = [":exec_check_creds"],
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
