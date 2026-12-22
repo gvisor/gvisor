@@ -24,7 +24,11 @@ go_library(
         "calibrated_clock.go",
         "clock_id.go",
         "clocks.go",
+        "host_clocks.go",
         "host_tsc.go",
+        "host_vdso_amd64.s",
+        "host_vdso_arm64.s",
+        "host_vdso_unsafe.go",
         "muldiv_amd64.s",
         "muldiv_arm64.s",
         "parameters.go",
@@ -41,11 +45,14 @@ go_library(
     ],
     visibility = ["//:sandbox"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/atomicbitops",
+        "//pkg/bpf",
         "//pkg/errors/linuxerr",
         "//pkg/gohacks",
         "//pkg/log",
         "//pkg/metric",
+        "//pkg/seccomp",
         "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
@@ -55,11 +62,17 @@ go_test(
     name = "time_test",
     srcs = [
         "calibrated_clock_test.go",
+        "host_vdso_amd64_test.s",
+        "host_vdso_arm64_test.s",
+        "host_vdso_test.go",
         "parameters_test.go",
         "sampler_test.go",
         "tsc_offset_test.go",
         "vdso_test.go",
     ],
+    # TODO(https://github.com/gvisor/gvisor/pull/15370): Set
+    # architectures = LINUX_TEST_ARCHITECTURES, because the clock code has
+    # separate assembly for amd64 and arm64.
     embed = [":time"],
     deps = [
         "//pkg/abi/linux",
@@ -71,6 +84,9 @@ go_test(
 go_test(
     name = "vdso_test",
     srcs = ["vdso_test.go"],
+    # TODO(https://github.com/gvisor/gvisor/pull/15370): Set
+    # architectures = LINUX_TEST_ARCHITECTURES, because the VDSO call has
+    # separate assembly for amd64 and arm64.
     embed = [":time"],
     pure = True,
     tags = ["nogotsan"],
