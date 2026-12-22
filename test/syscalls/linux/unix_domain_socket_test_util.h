@@ -15,6 +15,8 @@
 #ifndef GVISOR_TEST_SYSCALLS_UNIX_DOMAIN_SOCKET_TEST_UTIL_H_
 #define GVISOR_TEST_SYSCALLS_UNIX_DOMAIN_SOCKET_TEST_UTIL_H_
 
+#include <sys/socket.h>
+
 #include <string>
 
 #include "test/util/socket_util.h"

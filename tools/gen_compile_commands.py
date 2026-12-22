@@ -95,6 +95,9 @@ def main():
       "build",
       "--aspects=//tools:cc_compile_inputs.bzl%cc_compile_inputs",
       "--output_groups=cc_compile_inputs",
+      # Ignore clang-tidy findings. A header that clang-tidy cannot check is
+      # still an analysis error: see tools/clang_tidy/clang_tidy.bzl.
+      "--norun_validations",
       *targets,
   )
   execroot = pathlib.Path(

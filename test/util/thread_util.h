@@ -16,6 +16,7 @@
 #define GVISOR_TEST_UTIL_THREAD_UTIL_H_
 
 #include <pthread.h>
+#include <sched.h>
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
