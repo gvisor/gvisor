@@ -15,13 +15,16 @@
 package ext4_test
 
 import (
+	"os"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/ext4"
 	"gvisor.dev/gvisor/pkg/ext4/ext4test"
 )
 
-const implementedCaps = ext4test.CapSuperblockCsum | ext4test.CapWireCodecs
+const implementedCaps = ext4test.CapSuperblockCsum |
+	ext4test.CapWireCodecs |
+	ext4test.CapFormat
 
 type pkgExt4Backend struct{}
 
@@ -41,8 +44,20 @@ func (*pkgExt4Backend) DXHash(uint8, [4]uint32, string) (uint32, uint32) {
 	return 0, 0
 }
 
-func (*pkgExt4Backend) Format(*testing.T, string, uint64) error {
-	return ext4test.ErrNotImplemented
+func (*pkgExt4Backend) Format(_ *testing.T, imgPath string, sizeBytes uint64) error {
+	f, err := os.OpenFile(imgPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	err = ext4.FormatFile(f, ext4.FormatOptions{SizeBytes: sizeBytes})
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+func (*pkgExt4Backend) FormatDevice(_ *testing.T, dev ext4.BlockDevice, sizeBytes uint64) error {
+	return ext4.FormatDevice(dev, ext4.FormatOptions{SizeBytes: sizeBytes})
 }
 
 func (*pkgExt4Backend) ExecOps(*testing.T, string, ext4test.MountOptions, []ext4test.Op) (ext4test.ExecResult, error) {
