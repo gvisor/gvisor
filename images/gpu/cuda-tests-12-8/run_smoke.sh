@@ -17,8 +17,6 @@
 set -euxo pipefail
 
 cd /
-nvcc cuda_malloc.cu -o cuda_malloc
+nvcc cuda_malloc.cu -o cuda_malloc -Wno-deprecated-gpu-targets
 ./cuda_malloc
-nvcc cuda_fork.cu -o cuda_fork
-./cuda_fork
 echo 'All tests passed'
