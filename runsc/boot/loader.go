@@ -1190,11 +1190,6 @@ func (l *Loader) Destroy() {
 	for _, m := range l.sharedMounts {
 		m.DecRef(ctx)
 	}
-	// Release PID namespaces held by containers that were never destroyed
-	// individually, e.g. the root container.
-	for _, ep := range l.processes {
-		ep.releasePIDNamespace(ctx)
-	}
 	if l.cgroup2Mount != nil {
 		l.cgroup2Mount.DecRef(ctx)
 		l.cgroup2Mount = nil
@@ -1213,6 +1208,18 @@ func (l *Loader) Destroy() {
 	// long-running control operations that are in flight, e.g.
 	// profiling operations.
 	l.ctrl.stop()
+
+	// Release PID namespaces held by containers that were never destroyed
+	// individually, e.g. the root container. Then forget all processes, so
+	// that a gofer monitor that wakes after this point does not signal tasks
+	// of the released kernel. This must be done after the control server
+	// stops, since pending RPCs such as Wait can still look up processes.
+	l.mu.Lock()
+	for _, ep := range l.processes {
+		ep.releasePIDNamespace(ctx)
+	}
+	clear(l.processes)
+	l.mu.Unlock()
 
 	// Wait for the last checkpoint resume to stop using the kernel before
 	// releasing it. Resume hooks run as sandbox tasks, so they have already
@@ -1974,7 +1981,16 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	if len(info.goferFDs) < 1 {
 		return nil, nil, fmt.Errorf("rootfs gofer FD not found")
 	}
-	l.startGoferMonitor(info)
+	monitorFD, err := dupGoferFDToMonitor(info)
+	if err != nil {
+		return nil, nil, err
+	}
+	closeMonitor := cleanup.Make(func() {
+		if monitorFD >= 0 {
+			closeMonitorFD(monitorFD)
+		}
+	})
+	defer closeMonitor.Clean()
 
 	if l.root.cid == l.sandboxID {
 		if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
@@ -2048,36 +2064,66 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 		info.procArgs.StartupTimeline.Reached("OCI seccomp filters applied")
 	}
 
+	closeMonitor.Release()
+	if monitorFD >= 0 {
+		l.startGoferMonitor(info.cid, tg, monitorFD)
+	}
 	return tg, ttyFile, nil
 }
 
-// startGoferMonitor runs a goroutine to monitor gofer's health. It polls on
-// the gofer FD looking for disconnects, and kills the container processes if
-// the gofer connection disconnects.
-func (l *Loader) startGoferMonitor(info *containerInfo) {
-	// We need to pick a suitable gofer connection that is expected to be alive
-	// for the entire container lifecycle. Only the following can be used:
+// dupGoferFDToMonitor returns a duplicate of a gofer FD that stays connected
+// for the entire lifecycle of the container in info, or -1 if there is no such
+// FD. The caller owns the duplicate.
+//
+// The gofer client owns the original FD and closes it when the connection
+// fails, so its number can later refer to another file.
+func dupGoferFDToMonitor(info *containerInfo) (int, error) {
+	// Only the following gofer connections stay connected for the entire
+	// container lifecycle:
 	// 1. Rootfs gofer connection
 	// 2. Device gofer connection
 	//
 	// Note that other gofer mounts are allowed to be unmounted and disconnected.
-	goferFD := -1
+	goferFD := info.devGoferFD
 	if info.goferMountConfs[0].ShouldUseLisafs() {
-		goferFD = info.goferFDs[0].FD()
-	} else if info.devGoferFD != nil {
-		goferFD = info.devGoferFD.FD()
+		goferFD = info.goferFDs[0]
 	}
-	if goferFD < 0 {
-		log.Warningf("could not find a suitable gofer FD to monitor")
-		return
+	if goferFD == nil {
+		log.Warningf("could not find a suitable gofer FD to monitor for container %q", info.cid)
+		return -1, nil
 	}
-	go l.monitorGofer(info.cid, goferFD)
+	monitorFD, err := unix.Dup(goferFD.FD())
+	if err != nil {
+		return -1, fmt.Errorf("duplicating gofer FD %d to monitor: %w", goferFD.FD(), err)
+	}
+	return monitorFD, nil
 }
 
-// monitorGofer waits for goferFD to disconnect and kills cid's processes if
-// any task in cid has not yet begun exiting. It returns true if SIGKILL was
-// sent (for testing).
-func (l *Loader) monitorGofer(cid string, goferFD int) bool {
+// closeMonitorFD closes a duplicate of a gofer FD.
+func closeMonitorFD(fd int) {
+	if err := unix.Close(fd); err != nil {
+		log.Warningf("closing gofer monitor FD %d: %v", fd, err)
+	}
+}
+
+// startGoferMonitor runs a goroutine to monitor gofer's health. It polls on
+// goferFD looking for disconnects, and kills the processes of container cid if
+// the gofer connection disconnects while tg is the init process of cid.
+//
+// startGoferMonitor takes ownership of goferFD, and allocates no FD.
+func (l *Loader) startGoferMonitor(cid string, tg *kernel.ThreadGroup, goferFD int) {
+	go func() {
+		defer closeMonitorFD(goferFD)
+		l.monitorGofer(cid, tg, goferFD)
+	}()
+}
+
+// monitorGofer waits for goferFD to disconnect. Then, if tg is still the init
+// process of container cid and any task in cid has not yet begun exiting, it
+// kills cid's processes. It returns true if SIGKILL was sent (for testing).
+//
+// +checklocksexclude:l.mu
+func (l *Loader) monitorGofer(cid string, tg *kernel.ThreadGroup, goferFD int) bool {
 	log.Debugf("Monitoring gofer health for container %q", cid)
 	events := []unix.PollFd{
 		{
@@ -2094,9 +2140,12 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
 	}
 
-	tg, err := l.threadGroupFromID(execID{cid: cid})
-	if tg == nil {
-		log.Debugf("Gofer socket disconnected for container %q, no running thread group (%v); skipping SIGKILL", cid, err)
+	// Hold l.mu until the signal is sent, so that neither cid nor the Loader
+	// can be destroyed in between.
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if cur, err := l.tryThreadGroupFromIDLocked(execID{cid: cid}); cur == nil || cur != tg {
+		log.Debugf("Gofer socket disconnected for container %q, which no longer runs the monitored process (%v); skipping SIGKILL", cid, err)
 		return false
 	}
 	if !l.k.HasNonExitingContainerTasks(cid) {
