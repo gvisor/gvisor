@@ -50,8 +50,11 @@ go_test(
         "gofer_mount_test.go",
     ],
     embed = [":sandboxsetup"],
+    # The tests re-execute into a new user namespace to mount file systems.
+    namespaces = True,
     deps = [
         "//pkg/cpuid",
+        "//pkg/test/testutil",
         "//runsc/config",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
