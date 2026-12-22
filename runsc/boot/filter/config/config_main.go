@@ -292,7 +292,8 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		seccomp.EqualTo(unix.MSG_DONTWAIT | unix.MSG_NOSIGNAL),
 	},
 	unix.SYS_SHUTDOWN: seccomp.Or{
-		// Used by fs/host to shutdown host sockets.
+		// Used by fs/host to shutdown host sockets, and by unet to shutdown
+		// listening sockets.
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.EqualTo(unix.SHUT_RD)},
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.EqualTo(unix.SHUT_WR)},
 		// Used by unet to shutdown connections.

@@ -138,6 +138,42 @@ func TestServerClose(t *testing.T) {
 	}
 }
 
+func TestServerCloseResetsPendingConnection(t *testing.T) {
+	name, err := randomFilename()
+	if err != nil {
+		t.Fatalf("Unable to generate file, got err %v expected nil", err)
+	}
+
+	ss, err := BindAndListen(name, false)
+	if err != nil {
+		t.Fatalf("Bind failed, got err %v expected nil", err)
+	}
+
+	// Connect, but do not accept the connection.
+	client, err := Connect(name, false)
+	if err != nil {
+		t.Fatalf("Connect failed, got err %v expected nil", err)
+	}
+	defer client.Close()
+
+	if err := ss.Close(); err != nil {
+		t.Fatalf("Close failed, got err %v expected nil", err)
+	}
+
+	// The client must see the end of the connection.
+	fds := []unix.PollFd{{Fd: int32(client.FD()), Events: unix.POLLIN}}
+	n, err := unix.Poll(fds, 10000)
+	if err != nil {
+		t.Fatalf("Poll failed, got err %v expected nil", err)
+	}
+	if n == 0 {
+		t.Fatalf("Client got no event after the server closed")
+	}
+	if _, err := client.Read(make([]byte, 1)); err == nil {
+		t.Errorf("Read succeeded, expected non-nil err")
+	}
+}
+
 func socketPair(t *testing.T, packet bool) (*Socket, *Socket) {
 	name, err := randomFilename()
 	if err != nil {

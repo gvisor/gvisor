@@ -113,6 +113,11 @@ func (s *Socket) finish() error {
 
 // Close closes the socket.
 func (s *Socket) Close() error {
+	return s.close(unix.SHUT_RDWR)
+}
+
+// close shuts down the socket with shutdown(2) mode how, and then closes it.
+func (s *Socket) close(how int) error {
 	// Set the FD in the socket to -1, to ensure that all future calls to
 	// FD/Release get nothing and Close calls return immediately.
 	fd := int(s.fd.Swap(-1))
@@ -122,7 +127,7 @@ func (s *Socket) Close() error {
 	}
 
 	// Shutdown the socket to cancel any pending accepts.
-	s.shutdown(fd)
+	s.shutdown(fd, how)
 
 	if err := s.finish(); err != nil {
 		return err
@@ -421,9 +426,8 @@ func (s *Socket) Read(p []byte) (int, error) {
 	return r.ReadVec([][]byte{p})
 }
 
-func (s *Socket) shutdown(fd int) error {
-	// Shutdown the socket to cancel any pending accepts.
-	return unix.Shutdown(fd, unix.SHUT_RDWR)
+func (s *Socket) shutdown(fd, how int) error {
+	return unix.Shutdown(fd, how)
 }
 
 // Shutdown closes the socket for read and write.
@@ -434,7 +438,7 @@ func (s *Socket) Shutdown() error {
 	}
 	defer s.gate.Leave()
 
-	return s.shutdown(fd)
+	return s.shutdown(fd, unix.SHUT_RDWR)
 }
 
 // ServerSocket is a bound unix domain socket.
@@ -529,7 +533,11 @@ func (s *ServerSocket) Accept() (*Socket, error) {
 //
 // This must only be called once.
 func (s *ServerSocket) Close() error {
-	return s.socket.Close()
+	// Shut down only the read side. On Linux 5.15, shutdown(SHUT_RDWR) changes
+	// the state of a listening socket, and close(2) then discards the queued
+	// connections without a reset: their clients wait forever. See
+	// https://github.com/torvalds/linux/commit/f9390b249, which is in Linux 5.16.
+	return s.socket.close(unix.SHUT_RD)
 }
 
 // FD returns the socket's file descriptor.
