@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -371,6 +372,9 @@ func TestMountPasstResolvConf(t *testing.T) {
 }
 
 func TestSetupRootlessNet(t *testing.T) {
+	// The fake passt binaries answer --version, so a slow host must not make
+	// them time out.
+	t.Cleanup(sandbox.SetPasstVersionTimeoutForTesting(time.Hour))
 	passtBin := writeFakePasstScript(t, "passt", "2026_01_01.abcdef0")
 	oldPasstBin := writeFakePasstScript(t, "old-passt", "2024_02_20.1e6f92b")
 	rootWithResolv := writeResolvConfRoot(t, "nameserver 127.0.0.1\n")

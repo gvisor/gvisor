@@ -5,6 +5,8 @@ package(
     licenses = ["notice"],
 )
 
+# gazelle:exclude namespace_test.go
+
 go_library(
     name = "specutils",
     srcs = [
@@ -54,6 +56,20 @@ go_test(
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//runsc/config",
         "//runsc/flag",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "namespace_test",
+    size = "small",
+    srcs = ["namespace_test.go"],
+    # The test creates user and network namespaces.
+    namespaces = True,
+    deps = [
+        ":specutils",
+        "//pkg/test/testutil",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
