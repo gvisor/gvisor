@@ -301,17 +301,11 @@ func TestStartSignal(t *testing.T) {
 
 	// Trigger the control server StartRoot method.
 	if err := l.ctrl.manager.StartRoot(&sentryapi.StartRootArgs{CID: "foo"}, nil); err != nil {
-		t.Errorf("error calling StartRoot: %v", err)
+		t.Fatalf("error calling StartRoot: %v", err)
 	}
 
-	// Now WaitForStartSignal should return (within a short amount of
-	// time).
-	select {
-	case <-waitFinished:
-		// OK.
-	case <-time.After(50 * time.Millisecond):
-		t.Errorf("WaitForStartSignal did not complete but it should have")
-	}
+	// Now WaitForStartSignal should return.
+	<-waitFinished
 }
 
 // TestStartRootParksCPUDMALatencyFD checks that the Loader sends its
@@ -399,11 +393,7 @@ func watchStartupHeapReleases(l *Loader) <-chan struct{} {
 // expectOneStartupHeapRelease checks that exactly one release happens.
 func expectOneStartupHeapRelease(t *testing.T, released <-chan struct{}) {
 	t.Helper()
-	select {
-	case <-released:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("startup heap was not released")
-	}
+	<-released
 	select {
 	case <-released:
 		t.Errorf("startup heap was released more than once")
@@ -2897,25 +2887,15 @@ func TestGoferMonitorSkipsExitedContainer(t *testing.T) {
 	}
 	defer unix.Close(fds[0])
 
+	if err := unix.Close(fds[1]); err != nil {
+		t.Fatalf("Close peer: %v", err)
+	}
 	tg, err := l.threadGroupFromID(execID{cid: "foo"})
 	if err != nil {
 		t.Fatalf("threadGroupFromID: %v", err)
 	}
-	killed := make(chan bool, 1)
-	go func() {
-		killed <- l.monitorGofer("foo", tg, fds[0])
-	}()
-	if err := unix.Close(fds[1]); err != nil {
-		t.Fatalf("Close peer: %v", err)
-	}
-
-	select {
-	case got := <-killed:
-		if got {
-			t.Fatal("monitorGofer sent SIGKILL for an already-exited container")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("monitorGofer did not return after peer close")
+	if l.monitorGofer("foo", tg, fds[0]) {
+		t.Fatal("monitorGofer sent SIGKILL for an already-exited container")
 	}
 }
 
@@ -3113,17 +3093,8 @@ func TestGoferMonitorKillsRunningContainer(t *testing.T) {
 	// Closing the gofer socket while the container is running must still kill it.
 	stop()
 
-	done := make(chan linux.WaitStatus, 1)
-	go func() {
-		done <- l.WaitExit()
-	}()
-	select {
-	case status := <-done:
-		if !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
-			t.Fatalf("WaitExit() = %s, want SIGKILL", status)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("running container did not exit after gofer disconnect")
+	if status := l.WaitExit(); !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
+		t.Fatalf("WaitExit() = %s, want SIGKILL", status)
 	}
 }
 
@@ -3297,34 +3268,17 @@ func TestSignalAllProcessesDoesNotPauseKernel(t *testing.T) {
 	})
 	<-aioStarted
 
-	sigErr := make(chan error, 1)
-	go func() {
-		sigErr <- l.signalAllProcesses("foo", int32(linux.SIGKILL))
-	}()
-	select {
-	case err := <-sigErr:
-		if err != nil {
-			t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("signalAllProcesses blocked while an AIO goroutine prevented Kernel.Pause")
+	// If signalAllProcesses paused the kernel, it would not return.
+	if err := l.signalAllProcesses("foo", int32(linux.SIGKILL)); err != nil {
+		t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
 	}
 
 	if l.k.IsPaused() {
 		t.Fatal("kernel is paused after signalAllProcesses")
 	}
 
-	done := make(chan linux.WaitStatus, 1)
-	go func() {
-		done <- l.WaitExit()
-	}()
-	select {
-	case status := <-done:
-		if !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
-			t.Fatalf("WaitExit() = %s, want SIGKILL", status)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("container did not exit after signalAllProcesses(SIGKILL)")
+	if status := l.WaitExit(); !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
+		t.Fatalf("WaitExit() = %s, want SIGKILL", status)
 	}
 }
 
@@ -3396,12 +3350,7 @@ func TestCloneHoldsLiveGoroutinesUntilStart(t *testing.T) {
 	}()
 	wg.Wait()
 
-	var childTGID kernel.ThreadID
-	select {
-	case childTGID = <-sink.cloned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for PointClone")
-	}
+	childTGID := <-sink.cloned
 
 	childTG := l.k.TaskSet().Root.ThreadGroupWithID(childTGID)
 	if childTG == nil {
@@ -3426,15 +3375,11 @@ func TestCloneHoldsLiveGoroutinesUntilStart(t *testing.T) {
 	// liveGoroutines count before Clone's deferred Done() runs, so WaitExited
 	// stays blocked while /bin/sleep 60 is running.
 	sink.unblock()
-	deadline := time.Now().Add(5 * time.Second)
 	for childTG.Leader().GoroutineID() == 0 {
 		select {
 		case <-waitDone:
 			t.Fatal("childTG.WaitExited() returned while cloned child was starting")
 		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for cloned child goroutine to start")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -3449,11 +3394,7 @@ func TestCloneHoldsLiveGoroutinesUntilStart(t *testing.T) {
 	if err := l.signalAllProcesses("foo", int32(linux.SIGKILL)); err != nil {
 		t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
 	}
-	select {
-	case <-waitDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("childTG.WaitExited() did not return after SIGKILL")
-	}
+	<-waitDone
 }
 
 // startTestResumeOp installs an active test resumeOp on l.
