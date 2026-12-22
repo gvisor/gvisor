@@ -176,6 +176,7 @@ go_test(
     name = "boot_test",
     size = "small",
     srcs = [
+        "clocks_test.go",
         "compat_test.go",
         "fdparking_test.go",
         "fscheckpoint_test.go",
@@ -215,6 +216,7 @@ go_test(
         "//pkg/sentry/seccheck/points:points_go_proto",
         "//pkg/sentry/socket/netstack",
         "//pkg/sentry/state",
+        "//pkg/sentry/time",
         "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
         "//pkg/sync",
