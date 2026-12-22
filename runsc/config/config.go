@@ -165,6 +165,10 @@ type Config struct {
 	// TCPDelayedACK controls whether netstack TCP delays ACKs.
 	TCPDelayedACK TCPDelayedACK `flag:"tcp-delayed-ack"`
 
+	// TCPTimeWaitTimeout is the duration netstack TCP sockets stay in
+	// TIME_WAIT before closing.
+	TCPTimeWaitTimeout time.Duration `flag:"tcp-time-wait-timeout"`
+
 	// TXChecksumOffload indicates that TX Checksum Offload is enabled.
 	TXChecksumOffload bool `flag:"tx-checksum-offload"`
 
@@ -648,6 +652,9 @@ func (c *Config) Validate() error {
 	}
 	if c.NumNetworkChannels <= 0 {
 		return fmt.Errorf("num_network_channels must be > 0, got: %d", c.NumNetworkChannels)
+	}
+	if c.TCPTimeWaitTimeout < 0 {
+		return fmt.Errorf("tcp-time-wait-timeout must be >= 0, got: %v", c.TCPTimeWaitTimeout)
 	}
 	if c.PauseExternalNetworking && c.Network != NetworkSandbox {
 		return fmt.Errorf("pause-external-networking flag is only supported with sandbox networking")

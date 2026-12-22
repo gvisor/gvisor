@@ -217,30 +217,33 @@ func handleConnected(ep *Endpoint) {
 	case err != nil:
 		// Send any active resets if required.
 		ep.resetConnectionLocked(err)
-		fallthrough
-	case ep.EndpointState() == StateClose:
-		ep.mu.Unlock()
-		ep.drainClosingSegmentQueue()
-		ep.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
-		return
 	case ep.EndpointState() == StateTimeWait:
-		startTimeWait(ep)
+		if dur := ep.getTimeWaitDuration(); dur != 0 {
+			startTimeWait(ep, dur)
+			ep.mu.Unlock()
+			return
+		}
+		ep.transitionToStateCloseLocked()
+	case ep.EndpointState() != StateClose:
+		ep.mu.Unlock()
+		return
 	}
 	ep.mu.Unlock()
+	ep.drainClosingSegmentQueue()
+	ep.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
 }
 
-// startTimeWait starts a new goroutine to handle TIME-WAIT.
+// startTimeWait starts the TIME-WAIT timer for ep.
 //
 // +checklocks:ep.mu
-func startTimeWait(ep *Endpoint) {
+func startTimeWait(ep *Endpoint, dur time.Duration) {
 	// Disable close timer as we are now entering real TIME_WAIT.
 	if ep.finWait2Timer != nil {
 		ep.finWait2Timer.Stop()
 	}
 	// Wake up any waiters before we start TIME-WAIT.
 	ep.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
-	timeWaitDuration := ep.getTimeWaitDuration()
-	ep.timeWaitTimer = ep.stack.Clock().AfterFunc(timeWaitDuration, ep.timeWaitTimerExpired)
+	ep.timeWaitTimer = ep.stack.Clock().AfterFunc(dur, ep.timeWaitTimerExpired)
 }
 
 // handleTimeWait is responsible for TCP processing for an endpoint in TIME-WAIT
