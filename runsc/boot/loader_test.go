@@ -15,14 +15,17 @@
 package boot
 
 import (
+	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/rand"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	runtimedebug "runtime/debug"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -51,6 +54,7 @@ import (
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/capabilitytest"
 	"gvisor.dev/gvisor/pkg/unet"
@@ -61,6 +65,7 @@ import (
 	"gvisor.dev/gvisor/runsc/flag"
 	fsgofer "gvisor.dev/gvisor/runsc/gofer/fs"
 	"gvisor.dev/gvisor/runsc/specutils"
+	"gvisor.dev/gvisor/runsc/version"
 )
 
 func ipv4LoopbackPrefix(last byte) netip.Prefix {
@@ -910,6 +915,37 @@ func TestNetworkConfig(t *testing.T) {
 	}
 	if diff := cmp.Diff(args.LoopbackLinks, networkArgs.LoopbackLinks, cmpopts.EquateComparable(netip.Prefix{}, netip.Addr{})); diff != "" {
 		t.Errorf("Network config content mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestSetNetworkArgsOnlyBeforeStart checks that SetNetworkArgs stores the
+// network arguments only before a start or restore claims the sandbox.
+func TestSetNetworkArgsOnlyBeforeStart(t *testing.T) {
+	for _, tc := range []struct {
+		state loaderState
+		want  bool
+	}{
+		{state: created, want: true},
+		{state: starting},
+		{state: started},
+		{state: restoringUnstarted},
+		{state: restoringStarted},
+		{state: restoreFailed},
+		{state: restored},
+	} {
+		t.Run(tc.state.String(), func(t *testing.T) {
+			l := &Loader{state: tc.state}
+			cm := &containerManager{l: l}
+			args := &sentryapi.CreateLinksAndRoutesArgs{
+				LoopbackLinks: []sentryapi.LoopbackLink{{Name: "lo"}},
+			}
+			if err := cm.SetNetworkArgs(args, nil); err != nil {
+				t.Fatalf("SetNetworkArgs() = %v, want nil", err)
+			}
+			if got := l.networkArgs != nil; got != tc.want {
+				t.Errorf("SetNetworkArgs() stored network args = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -2284,10 +2320,9 @@ func TestStartSubcontainerHostFSAccessRejected(t *testing.T) {
 	rootConf.DirectFS = false
 	rootConf.DisableSeccomp = false
 	l := &Loader{
-		root:          containerInfo{conf: rootConf, spec: testSpec()},
-		hostFS:        filter.HostFSNone,
-		processes:     map[execID]*execProcess{{cid: "sub"}: {}},
-		failedToStart: map[string]struct{}{},
+		root:      containerInfo{conf: rootConf, spec: testSpec()},
+		hostFS:    filter.HostFSNone,
+		processes: map[execID]*execProcess{{cid: "sub"}: {}},
 	}
 	subConf := testConfig()
 	subConf.DirectFS = true
@@ -2295,11 +2330,8 @@ func TestStartSubcontainerHostFSAccessRejected(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "directfs is disabled for the sandbox") {
 		t.Fatalf("startSubcontainer() = %v, want directfs disabled error", err)
 	}
-	l.mu.Lock()
-	_, failed := l.failedToStart["sub"]
-	l.mu.Unlock()
-	if !failed {
-		t.Errorf("failedToStart does not record rejected subcontainer")
+	if got, want := l.containerRuntimeState("sub"), sentryapi.RuntimeStateStopped; got != want {
+		t.Errorf("runtime state of rejected subcontainer = %v, want %v", got, want)
 	}
 }
 
@@ -2344,6 +2376,12 @@ func TestHostFSAccessForSave(t *testing.T) {
 		{
 			name:     "created fails",
 			state:    created,
+			directFS: true,
+			wantErr:  true,
+		},
+		{
+			name:     "starting fails",
+			state:    starting,
 			directFS: true,
 			wantErr:  true,
 		},
@@ -3502,6 +3540,648 @@ func TestWaitRestoreIfInProgressBlocksOnRestoringStarted(t *testing.T) {
 			t.Fatalf("waitRestoreIfInProgress() = %v, want nil", err)
 		}
 	})
+}
+
+// TestStartRootClaimsStart checks that once StartRoot accepts a start, a
+// second StartRoot and a Restore are rejected, even before the start is done.
+func TestStartRootClaimsStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := &Loader{state: created}
+		cm := &containerManager{
+			startChan:       make(chan struct{}),
+			startResultChan: make(chan error),
+			l:               l,
+		}
+
+		startErr := make(chan error, 1)
+		go func() {
+			startErr <- cm.StartRoot(&sentryapi.StartRootArgs{}, nil)
+		}()
+		// Wait until the first StartRoot sends the start signal.
+		<-cm.startChan
+
+		if err := cm.StartRoot(&sentryapi.StartRootArgs{}, nil); err == nil {
+			t.Errorf("second StartRoot() = nil, want error")
+		}
+		if err := cm.Restore(&sentryapi.RestoreOpts{}, nil); err == nil {
+			t.Errorf("Restore() after StartRoot() = nil, want error")
+		}
+
+		cm.startResultChan <- nil
+		if err := <-startErr; err != nil {
+			t.Errorf("first StartRoot() = %v, want nil", err)
+		}
+	})
+}
+
+// TestRestoreRecordsEarlyFailureBeforeUnlock checks that when Restore fails
+// before the restore starts, no other call can see the created state between
+// the state check and the failure.
+func TestRestoreRecordsEarlyFailureBeforeUnlock(t *testing.T) {
+	l := &Loader{state: created}
+	l.restoreDone = sync.NewCond(&l.mu)
+	cm := &containerManager{l: l}
+
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("cannot create socket pair: %v", err)
+	}
+	goferEnd := os.NewFile(uintptr(fds[1]), "gofer")
+	defer goferEnd.Close()
+	sentryEnd := os.NewFile(uintptr(fds[0]), "sentry")
+	defer sentryEnd.Close()
+
+	restoreErr := make(chan error, 1)
+	go func() {
+		opts := sentryapi.RestoreOpts{UseCheckpointGofer: true}
+		opts.Files = []*os.File{sentryEnd}
+		restoreErr <- cm.Restore(&opts, &sentryapi.RestoreReply{})
+	}()
+	// Wait until Restore asks the checkpoint gofer to open the state file.
+	// Restore has then checked the state.
+	if _, err := goferEnd.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("cannot read the request of Restore: %v", err)
+	}
+	// Hold lifecycleCPUs.mu until the state is checked below. If Restore
+	// releases the restore CPUs between unlocking l.mu and recording the
+	// failure, it blocks there, and the check sees the created state.
+	l.lifecycleCPUs.mu.Lock()
+	// Make Restore fail.
+	goferEnd.Close()
+	l.mu.Lock()
+	state := l.state
+	l.mu.Unlock()
+	l.lifecycleCPUs.mu.Unlock()
+
+	if state != restoreFailed {
+		t.Errorf("state after Restore released l.mu = %s, want %s", state, restoreFailed)
+	}
+	if err := <-restoreErr; err == nil {
+		t.Errorf("Restore() = nil, want error")
+	}
+}
+
+// newTestStateFile returns a state file that has the given metadata and no
+// kernel state.
+func newTestStateFile(t *testing.T, metadata map[string]string) *os.File {
+	t.Helper()
+	var content bytes.Buffer
+	w, err := statefile.NewWriter(&content, nil, metadata)
+	if err != nil {
+		t.Fatalf("statefile.NewWriter() = %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("cannot close statefile writer: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "state")
+	if err := os.WriteFile(path, content.Bytes(), 0600); err != nil {
+		t.Fatalf("cannot write state file: %v", err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("cannot open state file: %v", err)
+	}
+	t.Cleanup(func() { f.Close() })
+	return f
+}
+
+// closeRestorer releases the files of a restore that waits for containers.
+func closeRestorer(r *restorer) {
+	r.stateFile.Close()
+	r.mainMF.Destroy()
+}
+
+// emitterFunc is a log.Emitter that calls a function with each format string.
+type emitterFunc func(format string)
+
+// Emit implements log.Emitter.Emit.
+func (f emitterFunc) Emit(_ int, _ log.Level, _ time.Time, format string, _ ...any) {
+	f(format)
+}
+
+// isLocked returns whether mu is locked.
+func isLocked(mu *sync.Mutex) bool {
+	if mu.TryLock() {
+		mu.Unlock()
+		return false
+	}
+	return true
+}
+
+// TestRestorePublishesPreparedRestore checks that Restore pauses the kernel
+// and adds the root container to the restore before another call can see that
+// the sandbox waits for more containers.
+func TestRestorePublishesPreparedRestore(t *testing.T) {
+	spec := testSpec()
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	containerSpecs, err := specutils.ConvertSpecsToString(map[string]*specs.Spec{"root": spec, "sub": spec})
+	if err != nil {
+		t.Fatalf("ConvertSpecsToString() = %v", err)
+	}
+	opts := sentryapi.RestoreOpts{}
+	opts.Files = []*os.File{newTestStateFile(t, map[string]string{
+		ContainerCountKey: "2",
+		ContainerSpecsKey: containerSpecs,
+		VersionKey:        version.Version(),
+	})}
+
+	// appendContainer logs this message in the goroutine that calls Restore.
+	// The state is published when l.mu is unlocked, so what is done at a
+	// message with l.mu locked is done before that.
+	const restoredFormat = "Restored container %d of %d"
+	var added, locked, paused bool
+	var reply sentryapi.RestoreReply
+	err = func() error {
+		defer log.SetTarget(log.Log().Emitter)
+		log.SetTarget(emitterFunc(func(format string) {
+			if format == restoredFormat {
+				added = true
+				locked = isLocked(&l.mu)
+				paused = l.k.IsPaused()
+			}
+		}))
+		return l.ctrl.manager.Restore(&opts, &reply)
+	}()
+	if err != nil {
+		t.Fatalf("Restore() = %v, want nil", err)
+	}
+
+	if !added {
+		t.Fatalf("Restore did not log %q", restoredFormat)
+	}
+	if !locked {
+		t.Errorf("Restore added the root container without l.mu locked")
+	}
+	if !paused {
+		t.Errorf("Restore added the root container before it paused the kernel")
+	}
+	if reply.KernelStarted {
+		t.Errorf("Restore() started the kernel before all containers were restored")
+	}
+	cm := l.ctrl.manager
+	cm.l.mu.Lock()
+	state := cm.l.state
+	r := cm.restorer
+	cm.l.mu.Unlock()
+	if state != restoringUnstarted {
+		t.Errorf("state = %s, want %s", state, restoringUnstarted)
+	}
+	if r == nil {
+		t.Fatalf("Restore() did not publish the restorer")
+	}
+	defer closeRestorer(r)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.containers) != 1 || r.containers[0] != &l.root {
+		t.Errorf("containers = %v, want only the root container", r.containers)
+	}
+}
+
+// TestRestoreEarlyFailureClosesDeviceFile checks that Restore closes the
+// device file if it fails after it takes the file.
+func TestRestoreEarlyFailureClosesDeviceFile(t *testing.T) {
+	// The finalizer of an fd.FD closes the file. Stop the garbage collector,
+	// so that only Restore can close it.
+	defer runtimedebug.SetGCPercent(runtimedebug.SetGCPercent(-1))
+
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	r, device, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("cannot create pipe: %v", err)
+	}
+	defer r.Close()
+
+	opts := sentryapi.RestoreOpts{HaveDeviceFile: true}
+	// The metadata has no container count, so Restore fails.
+	opts.Files = []*os.File{newTestStateFile(t, nil), device}
+	err = l.ctrl.manager.Restore(&opts, &sentryapi.RestoreReply{})
+	device.Close()
+	if err == nil || !strings.Contains(err.Error(), "container count not present") {
+		t.Fatalf("Restore() = %v, want error for the missing container count", err)
+	}
+	expectEOF(t, r)
+}
+
+// TestRejectedRestoreSubcontainer checks that a RestoreSubcontainer call that
+// is rejected changes nothing but the runtime state of its own container,
+// unless the restore waits for that container.
+func TestRejectedRestoreSubcontainer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// state is the state of the sandbox when the call adds its container.
+		state loaderState
+		total int
+		// cid and containerName are those of the rejected container.
+		cid           string
+		containerName string
+		// invalid is true if the call has invalid arguments.
+		invalid     bool
+		wantState   loaderState
+		wantRuntime sentryapi.ContainerRuntimeState
+	}{
+		{
+			name:          "duplicate name",
+			state:         restoringUnstarted,
+			total:         3,
+			cid:           "late",
+			containerName: "other",
+			wantState:     restoringUnstarted,
+			wantRuntime:   sentryapi.RuntimeStateStopped,
+		},
+		{
+			name:          "invalid arguments",
+			state:         restoringUnstarted,
+			total:         3,
+			cid:           "late",
+			containerName: "late",
+			invalid:       true,
+			wantState:     restoreFailed,
+			wantRuntime:   sentryapi.RuntimeStateStopped,
+		},
+		{
+			name:          "container not in the checkpoint",
+			state:         restoringUnstarted,
+			total:         3,
+			cid:           "late",
+			containerName: "unrelated",
+			wantState:     restoringUnstarted,
+			wantRuntime:   sentryapi.RuntimeStateStopped,
+		},
+		{
+			name:          "container not in the checkpoint, invalid arguments",
+			state:         restoringUnstarted,
+			total:         3,
+			cid:           "late",
+			containerName: "unrelated",
+			invalid:       true,
+			wantState:     restoringUnstarted,
+			wantRuntime:   sentryapi.RuntimeStateStopped,
+		},
+		{
+			name:        "unnamed container not in the checkpoint",
+			state:       restoringUnstarted,
+			total:       3,
+			cid:         "late",
+			wantState:   restoringUnstarted,
+			wantRuntime: sentryapi.RuntimeStateStopped,
+		},
+		{
+			name:          "extra container",
+			state:         restoringUnstarted,
+			total:         2,
+			cid:           "late",
+			containerName: "late",
+			wantState:     restoringUnstarted,
+			wantRuntime:   sentryapi.RuntimeStateStopped,
+		},
+		{
+			name:        "extra container, invalid arguments",
+			state:       restoringUnstarted,
+			total:       2,
+			cid:         "late",
+			invalid:     true,
+			wantState:   restoringUnstarted,
+			wantRuntime: sentryapi.RuntimeStateStopped,
+		},
+		{
+			name:          "CID of a restored container, invalid arguments",
+			state:         restoringUnstarted,
+			total:         3,
+			cid:           "other-cid",
+			containerName: "late",
+			invalid:       true,
+			wantState:     restoringUnstarted,
+			wantRuntime:   sentryapi.RuntimeStateCreating,
+		},
+		{
+			name:          "restore failed",
+			state:         restoreFailed,
+			total:         3,
+			cid:           "late",
+			containerName: "late",
+			wantState:     restoreFailed,
+			wantRuntime:   sentryapi.RuntimeStateStopped,
+		},
+		{
+			name:          "sandbox started",
+			state:         restoringStarted,
+			total:         2,
+			cid:           "late",
+			containerName: "late",
+			wantState:     restoringStarted,
+			wantRuntime:   sentryapi.RuntimeStateStopped,
+		},
+		{
+			name:          "sandbox started, CID of a restored container",
+			state:         restoringStarted,
+			total:         2,
+			cid:           "other-cid",
+			containerName: "other",
+			wantState:     restoringStarted,
+			wantRuntime:   sentryapi.RuntimeStateCreating,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ids := map[string]string{"root": "root-cid", "other": "other-cid"}
+			containerSpecs := map[string]*specs.Spec{"root": testSpec(), "other": testSpec()}
+			l := &Loader{
+				state:          tc.state,
+				containerIDs:   maps.Clone(ids),
+				containerSpecs: maps.Clone(containerSpecs),
+				root:           containerInfo{conf: testConfig()},
+				processes: map[execID]*execProcess{
+					{cid: "root-cid"}:  {},
+					{cid: "other-cid"}: {},
+					{cid: "late"}:      {},
+				},
+			}
+			l.restoreDone = sync.NewCond(&l.mu)
+			cm := &containerManager{l: l}
+			r := &restorer{
+				cm:              cm,
+				totalContainers: tc.total,
+				checkpointedSpecs: map[string]*specs.Spec{
+					"root": testSpec(), "other": testSpec(), "late": testSpec(),
+				},
+				containers: []*containerInfo{
+					{cid: "root-cid", containerName: "root"},
+					{cid: "other-cid", containerName: "other"},
+				},
+			}
+			l.mu.Lock()
+			cm.restorer = r
+			l.mu.Unlock()
+
+			goferFile, err := os.Open("/dev/null")
+			if err != nil {
+				t.Fatalf("cannot open /dev/null: %v", err)
+			}
+			defer goferFile.Close()
+			spec := testSpec()
+			spec.Process.Terminal = true
+			if tc.containerName != "" {
+				spec.Annotations = map[string]string{specutils.ContainerdContainerNameAnnotation: tc.containerName}
+			}
+			args := &sentryapi.StartArgs{Spec: spec, Conf: testConfig(), CID: tc.cid}
+			args.Files = []*os.File{goferFile}
+			if tc.invalid {
+				args.Conf = nil
+			}
+			if err := cm.RestoreSubcontainer(args, &sentryapi.RestoreReply{}); err == nil {
+				t.Errorf("RestoreSubcontainer() = nil, want error")
+			}
+
+			if got := l.containerRuntimeState(tc.cid); got != tc.wantRuntime {
+				t.Errorf("runtime state of %q = %v, want %v", tc.cid, got, tc.wantRuntime)
+			}
+			if len(r.containers) != 2 {
+				t.Errorf("restorer has %d containers, want 2", len(r.containers))
+			}
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if l.state != tc.wantState {
+				t.Errorf("state = %s, want %s", l.state, tc.wantState)
+			}
+			if !maps.Equal(l.containerIDs, ids) {
+				t.Errorf("containerIDs = %v, want %v", l.containerIDs, ids)
+			}
+			if !maps.Equal(l.containerSpecs, containerSpecs) {
+				t.Errorf("containerSpecs changed: got %v, want %v", l.containerSpecs, containerSpecs)
+			}
+		})
+	}
+}
+
+// TestRestoreSubcontainerNotInCheckpoint checks that a container that is not in
+// the checkpoint is rejected only if the spec validation is enforced, and that
+// a container which was rejected can still be restored.
+func TestRestoreSubcontainerNotInCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		validation config.RestoreSpecValidationPolicy
+		wantErr    bool
+	}{
+		{validation: config.RestoreSpecValidationIgnore},
+		{validation: config.RestoreSpecValidationWarning},
+		{validation: config.RestoreSpecValidationEnforce, wantErr: true},
+	} {
+		t.Run(tc.validation.String(), func(t *testing.T) {
+			conf := testConfig()
+			conf.RestoreSpecValidation = tc.validation
+			l := &Loader{
+				state:          restoringUnstarted,
+				root:           containerInfo{conf: conf},
+				containerIDs:   map[string]string{"root": "root-cid"},
+				containerSpecs: map[string]*specs.Spec{"root": testSpec()},
+				processes:      map[execID]*execProcess{{cid: "root-cid"}: {}, {cid: "sub"}: {}},
+			}
+			l.restoreDone = sync.NewCond(&l.mu)
+			cm := &containerManager{l: l}
+			r := &restorer{
+				cm:                cm,
+				totalContainers:   3,
+				containers:        []*containerInfo{{cid: "root-cid", containerName: "root"}},
+				checkpointedSpecs: map[string]*specs.Spec{"root": testSpec(), "api": testSpec(), "worker": testSpec()},
+			}
+			l.mu.Lock()
+			cm.restorer = r
+			l.mu.Unlock()
+			defer func() {
+				for _, container := range r.containers {
+					for _, goferFD := range container.goferFDs {
+						goferFD.Close()
+					}
+				}
+			}()
+
+			goferFile, err := os.Open("/dev/null")
+			if err != nil {
+				t.Fatalf("cannot open /dev/null: %v", err)
+			}
+			defer goferFile.Close()
+			restore := func(containerName string) error {
+				spec := testSpec()
+				spec.Process.Terminal = true
+				spec.Annotations = map[string]string{specutils.ContainerdContainerNameAnnotation: containerName}
+				args := &sentryapi.StartArgs{Spec: spec, Conf: conf, CID: "sub"}
+				args.Files = []*os.File{goferFile}
+				return cm.RestoreSubcontainer(args, &sentryapi.RestoreReply{})
+			}
+
+			err = restore("unrelated")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("RestoreSubcontainer() = %v, want error = %t", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				if got, want := l.containerRuntimeState("sub"), sentryapi.RuntimeStateStopped; got != want {
+					t.Errorf("runtime state after the rejected call = %v, want %v", got, want)
+				}
+				if err := restore("api"); err != nil {
+					t.Fatalf("RestoreSubcontainer() = %v after a rejected call, want nil", err)
+				}
+			}
+			if len(r.containers) != 2 {
+				t.Errorf("restorer has %d containers, want 2", len(r.containers))
+			}
+			if got, want := l.containerRuntimeState("sub"), sentryapi.RuntimeStateCreating; got != want {
+				t.Errorf("runtime state = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestRestoreMissingSpecs checks that a checkpoint with fewer specs than
+// containers fails to restore at once if the spec validation is enforced: no
+// containers can complete such a restore.
+func TestRestoreMissingSpecs(t *testing.T) {
+	for _, tc := range []struct {
+		validation config.RestoreSpecValidationPolicy
+		wantState  loaderState
+	}{
+		{validation: config.RestoreSpecValidationIgnore, wantState: restoringUnstarted},
+		{validation: config.RestoreSpecValidationWarning, wantState: restoringUnstarted},
+		{validation: config.RestoreSpecValidationEnforce, wantState: restoreFailed},
+	} {
+		t.Run(tc.validation.String(), func(t *testing.T) {
+			conf := testConfig()
+			conf.RestoreSpecValidation = tc.validation
+			spec := testSpec()
+			l, cleanup, err := createLoader(conf, spec)
+			if err != nil {
+				t.Fatalf("error creating loader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			containerSpecs, err := specutils.ConvertSpecsToString(map[string]*specs.Spec{l.root.containerName: spec, "api": spec})
+			if err != nil {
+				t.Fatalf("ConvertSpecsToString() = %v", err)
+			}
+			opts := sentryapi.RestoreOpts{}
+			opts.Files = []*os.File{newTestStateFile(t, map[string]string{
+				ContainerCountKey: "3",
+				ContainerSpecsKey: containerSpecs,
+				VersionKey:        version.Version(),
+			})}
+			wantErr := tc.wantState == restoreFailed
+			if err := l.ctrl.manager.Restore(&opts, &sentryapi.RestoreReply{}); (err != nil) != wantErr {
+				t.Errorf("Restore() = %v, want error = %t", err, wantErr)
+			}
+			cm := l.ctrl.manager
+			cm.l.mu.Lock()
+			state := cm.l.state
+			r := cm.restorer
+			cm.l.mu.Unlock()
+			if r != nil {
+				defer closeRestorer(r)
+			}
+			if state != tc.wantState {
+				t.Errorf("state = %s, want %s", state, tc.wantState)
+			}
+			if !wantErr {
+				return
+			}
+			// The order of the other containers does not matter.
+			for _, name := range []string{"x", "api"} {
+				if err := l.createSubcontainer(name, nil); err != nil {
+					t.Fatalf("createSubcontainer(%q) = %v", name, err)
+				}
+				sub := testSpec()
+				sub.Annotations = map[string]string{specutils.ContainerdContainerNameAnnotation: name}
+				args := &sentryapi.StartArgs{Spec: sub, Conf: conf, CID: name}
+				if err := l.ctrl.manager.RestoreSubcontainer(args, &sentryapi.RestoreReply{}); err == nil {
+					t.Errorf("RestoreSubcontainer(%q) = nil, want error", name)
+				}
+				if got, want := l.containerRuntimeState(name), sentryapi.RuntimeStateStopped; got != want {
+					t.Errorf("runtime state of %q = %v, want %v", name, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestRestoreSubcontainerTooLate checks the runtime state of a container for
+// which RestoreSubcontainer finds no restore in progress.
+func TestRestoreSubcontainerTooLate(t *testing.T) {
+	for _, tc := range []struct {
+		state loaderState
+		want  sentryapi.ContainerRuntimeState
+	}{
+		// The container can still start.
+		{state: created, want: sentryapi.RuntimeStateCreating},
+		{state: starting, want: sentryapi.RuntimeStateCreating},
+		{state: started, want: sentryapi.RuntimeStateCreating},
+		// The restore ended without the container.
+		{state: restored, want: sentryapi.RuntimeStateStopped},
+		{state: restoreFailed, want: sentryapi.RuntimeStateStopped},
+	} {
+		t.Run(tc.state.String(), func(t *testing.T) {
+			l := &Loader{
+				state:     tc.state,
+				processes: map[execID]*execProcess{{cid: "sub"}: {}},
+			}
+			cm := &containerManager{l: l}
+			if err := cm.RestoreSubcontainer(&sentryapi.StartArgs{CID: "sub"}, &sentryapi.RestoreReply{}); err == nil {
+				t.Errorf("RestoreSubcontainer() = nil, want error")
+			}
+			if got := l.containerRuntimeState("sub"); got != tc.want {
+				t.Errorf("runtime state = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCreateForgetsFailedStart checks that a new container is not reported as
+// failed because of an earlier container with the same ID.
+func TestCreateForgetsFailedStart(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	l.mu.Lock()
+	l.state = restored
+	l.mu.Unlock()
+
+	restore := func() {
+		t.Helper()
+		if err := l.ctrl.manager.RestoreSubcontainer(&sentryapi.StartArgs{CID: "sub"}, &sentryapi.RestoreReply{}); err == nil {
+			t.Errorf("RestoreSubcontainer() = nil, want error")
+		}
+	}
+	if err := l.createSubcontainer("sub", nil); err != nil {
+		t.Fatalf("createSubcontainer() = %v", err)
+	}
+	restore()
+	if got, want := l.containerRuntimeState("sub"), sentryapi.RuntimeStateStopped; got != want {
+		t.Errorf("runtime state after rejected restore = %v, want %v", got, want)
+	}
+	if err := l.destroySubcontainer("sub"); err != nil {
+		t.Fatalf("destroySubcontainer() = %v", err)
+	}
+	// Calls for the destroyed container must not affect a new one.
+	restore()
+	if err := l.startSubcontainer(testSpec(), testConfig(), "sub", nil, nil, nil, nil, nil, nil); err == nil {
+		t.Errorf("startSubcontainer() = nil, want error")
+	}
+	if err := l.createSubcontainer("sub", nil); err != nil {
+		t.Fatalf("second createSubcontainer() = %v", err)
+	}
+	if got, want := l.containerRuntimeState("sub"), sentryapi.RuntimeStateCreating; got != want {
+		t.Errorf("runtime state after second create = %v, want %v", got, want)
+	}
 }
 
 // TestRejectedCallClosesFDParkingSocket checks that `StartRoot` and `Restore`
