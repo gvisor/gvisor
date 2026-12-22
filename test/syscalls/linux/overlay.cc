@@ -1905,7 +1905,132 @@ TEST_F(OverlayDirTest, DirInodePersistent) {
 // Rename tests
 // ============================================================================
 
+#ifndef RENAME_WHITEOUT
+#define RENAME_WHITEOUT (1 << 2)
+#endif
+
+// dpkg rolls back a replacement by renaming its backup hard link over the
+// original file. Neither name should be removed.
+TEST(OverlayTest, RenameHardLinkToSameFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  // Keep gofer-backed layers when available. As in SgidBitIsCopiedUp, use
+  // tmpfs on native Linux and when the test directory is itself on overlayfs.
+  const bool native = GvisorPlatform() == Platform::kNative;
+  auto base = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  Cleanup tmpfs_mount;
+  if (native || ASSERT_NO_ERRNO_AND_VALUE(IsOverlayfs(base.path()))) {
+    tmpfs_mount = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount(kTmpfs, base.path(), kTmpfs, 0, "", MNT_DETACH));
+  }
+  auto lower = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base.path()));
+  auto upper = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base.path()));
+  SKIP_IF(!SupportsOverlayUpperXattrs(upper.path()));
+  auto work = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base.path()));
+  auto merged = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(base.path()));
+  // On Linux, a hard link to a file copied up from the lower layer is the
+  // same overlay inode only if overlayfs can decode file handles, which needs
+  // CAP_DAC_READ_SEARCH in the initial user namespace. Without it the renames
+  // below fail with ESTALE, so the native file starts in the upper layer.
+  if (!native) {
+    ASSERT_NO_ERRNO(CreateWithContents(JoinPath(lower.path(), "file"), "data"));
+  }
+  const std::string opts =
+      absl::StrCat("lowerdir=", lower.path(), ",upperdir=", upper.path(),
+                   ",workdir=", work.path(), OverlayXattrOpt(upper.path()));
+  auto overlay_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("overlay", merged.path(), "overlay", 0, opts, MNT_DETACH));
+
+  const std::string file = JoinPath(merged.path(), "file");
+  const std::string backup = JoinPath(merged.path(), "backup");
+  if (native) {
+    ASSERT_NO_ERRNO(CreateWithContents(file, "data"));
+  }
+  ASSERT_THAT(link(file.c_str(), backup.c_str()), SyscallSucceeds());
+  const auto before = ASSERT_NO_ERRNO_AND_VALUE(Stat(file));
+  ASSERT_THAT(rename(backup.c_str(), file.c_str()), SyscallSucceeds());
+  ASSERT_THAT(rename(file.c_str(), backup.c_str()), SyscallSucceeds());
+  for (const unsigned int flags : {RENAME_EXCHANGE, RENAME_WHITEOUT}) {
+    SCOPED_TRACE(flags);
+    ASSERT_THAT(
+        renameat2(AT_FDCWD, file.c_str(), AT_FDCWD, backup.c_str(), flags),
+        SyscallSucceeds());
+  }
+
+  for (const auto* path : {&file, &backup}) {
+    SCOPED_TRACE(*path);
+    const auto after = ASSERT_NO_ERRNO_AND_VALUE(Stat(*path));
+    EXPECT_EQ(after.st_dev, before.st_dev);
+    EXPECT_EQ(after.st_ino, before.st_ino);
+    EXPECT_EQ(after.st_nlink, 2);
+    EXPECT_THAT(GetContents(*path), IsPosixErrorOkAndHolds("data"));
+  }
+}
+
 class OverlayRenameTest : public OverlayOnTmpfsTest {};
+
+// Renaming one hard link over another requires search permission but not
+// permission to remove either name. RENAME_NOREPLACE still takes precedence.
+TEST_F(OverlayRenameTest, HardLinkRenamePermissions) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  const uid_t uid = absl::GetFlag(FLAGS_scratch_uid);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", uid)));
+
+  ASSERT_NO_ERRNO(MountOverlay());
+  ASSERT_NO_ERRNO(CreateWithContents(MergedPath("file"), ""));
+  ASSERT_NO_ERRNO(CreateWithContents(MergedPath("other"), ""));
+  ASSERT_THAT(link(MergedPath("file").c_str(), MergedPath("alias").c_str()),
+              SyscallSucceeds());
+
+  for (mode_t mode : {0555, 01777}) {
+    SCOPED_TRACE(mode);
+    ASSERT_NO_ERRNO(Chmod(o_.merged, mode));
+    const int denied = mode == 0555 ? EACCES : EPERM;
+    const int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+      TEST_PCHECK(chdir(o_.merged.c_str()) == 0);
+      TEST_PCHECK(syscall(SYS_setresuid, uid, uid, uid) == 0);
+      TEST_CHECK_ERRNO(rename("file", "other"), denied);
+      TEST_CHECK_ERRNO(rename("missing", "alias"), ENOENT);
+      TEST_CHECK_ERRNO(rename("file/", "alias"), ENOTDIR);
+      TEST_CHECK_ERRNO(
+          renameat2(AT_FDCWD, "file", AT_FDCWD, "alias", RENAME_NOREPLACE),
+          EEXIST);
+      TEST_PCHECK(rename("file", "alias") == 0);
+      TEST_PCHECK(rename("file", "file") == 0);
+    }));
+    EXPECT_EQ(status, 0);
+  }
+}
+
+// Renaming needs write and search permission on each parent directory from the
+// same source. Here the mode bits grant only write, and CAP_DAC_READ_SEARCH
+// grants only search.
+TEST_F(OverlayRenameTest, ParentWriteAndSearchCheckedTogether) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_DAC_OVERRIDE)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_DAC_READ_SEARCH)));
+
+  ASSERT_NO_ERRNO(MountOverlay());
+  const std::string dir = MergedPath("dir");
+  const std::string write_only = MergedPath("write_only");
+  ASSERT_THAT(mkdir(dir.c_str(), 0755), SyscallSucceeds());
+  ASSERT_THAT(mkdir(write_only.c_str(), 0755), SyscallSucceeds());
+  const std::string outside = JoinPath(dir, "outside");
+  const std::string inside = JoinPath(write_only, "inside");
+  ASSERT_NO_ERRNO(CreateWithContents(outside, "outside"));
+  ASSERT_NO_ERRNO(CreateWithContents(inside, "inside"));
+  ASSERT_NO_ERRNO(Chmod(write_only, 0200));
+
+  {
+    AutoCapability cap(CAP_DAC_OVERRIDE, false);
+    // The source parent, then the destination parent, lacks permission.
+    EXPECT_THAT(rename(inside.c_str(), JoinPath(dir, "moved").c_str()),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(rename(outside.c_str(), JoinPath(write_only, "moved").c_str()),
+                SyscallFailsWithErrno(EACCES));
+  }
+  EXPECT_THAT(GetContents(inside), IsPosixErrorOkAndHolds("inside"));
+  EXPECT_THAT(GetContents(outside), IsPosixErrorOkAndHolds("outside"));
+}
 
 // A regular file on the lower layer is copied up and renamed, leaving a
 // whiteout hiding the lower file.
