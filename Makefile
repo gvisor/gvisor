@@ -325,7 +325,9 @@ syscall-tests:
 # `make syscall-test-boot-log` prints the newest runsc boot log written by a
 # syscall test, so you can inspect a sentry panic or crash. Optionally filter by
 # TEST=, a substring of the test name, e.g.
-# `make syscall-test-boot-log TEST=uidgid`.
+# `make syscall-test-boot-log TEST=uidgid`. The test must keep its logs as
+# files: give `--nozip_undeclared_test_outputs`, and `--test_arg=--keep-logs`
+# if it passes.
 syscall-test-boot-log: ## Print the path to the newest runsc boot log. Usage: make syscall-test-boot-log [TEST=<name>].
 	@find $(HOME)/.cache/bazel/*/*/execroot/_main/bazel-out/*/testlogs/test/syscalls/*$(TEST)*/test.outputs \
 	  -name 'runsc.log.*.boot.txt' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-
