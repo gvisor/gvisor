@@ -15,6 +15,7 @@
 package kernel
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -394,6 +395,37 @@ func TestTimekeeperMonotonicRawDisabled(t *testing.T) {
 	// MonotonicRaw aliases Monotonic: both start at zero.
 	if now, err := tk.GetTime(sentrytime.MonotonicRaw); err != nil || now != 0 {
 		t.Errorf("GetTime(MonotonicRaw) got (%d, %v) want (0, nil)", now, err)
+	}
+}
+
+// TestTimekeeperHostClocks tests that with HostClocks, the VDSO parameters
+// make the VDSO make system calls for every clock.
+func TestTimekeeperHostClocks(t *testing.T) {
+	for _, monotonicRawEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("monotonicRawEnabled=%t", monotonicRawEnabled), func(t *testing.T) {
+			tk, params := stateTestClocklessTimekeeper(t)
+			tk.SetClocks(sentrytime.NewHostClocks(monotonicRawEnabled), params)
+			defer tk.Destroy()
+
+			p := readVDSOParams(t, params)
+			if p.monotonicReady != 0 || p.realtimeReady != 0 || p.monotonicRawReady != 0 {
+				t.Errorf("VDSO parameters got ready (monotonic %d, realtime %d, monotonic raw %d), want all 0", p.monotonicReady, p.realtimeReady, p.monotonicRawReady)
+			}
+			// The alias reads CLOCK_MONOTONIC, which is not ready.
+			wantAlias := uint64(1)
+			if monotonicRawEnabled {
+				wantAlias = 0
+			}
+			if p.monotonicRawAlias != wantAlias {
+				t.Errorf("monotonicRawAlias got %d, want %d", p.monotonicRawAlias, wantAlias)
+			}
+
+			for _, c := range []sentrytime.ClockID{sentrytime.Realtime, sentrytime.Monotonic, sentrytime.MonotonicRaw, sentrytime.Boottime} {
+				if _, err := tk.GetTime(c); err != nil {
+					t.Errorf("GetTime(%v) failed: %v", c, err)
+				}
+			}
+		})
 	}
 }
 
