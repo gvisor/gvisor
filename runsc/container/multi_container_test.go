@@ -3388,6 +3388,43 @@ func TestMultiContainerGoferKilled(t *testing.T) {
 	}
 }
 
+// TestMultiContainerGoferExitsAfterDestroy checks that the gofer of a
+// subcontainer exits by itself when the sandbox destroys the subcontainer.
+func TestMultiContainerGoferExitsAfterDestroy(t *testing.T) {
+	rootDir, cleanup, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatalf("error creating root dir: %v", err)
+	}
+	defer cleanup()
+
+	conf := testutil.TestConfig(t)
+	conf.RootDir = rootDir
+
+	specs, ids := createSpecs(sleepCmd, sleepCmd)
+	containers, cleanup, err := startContainers(conf, specs, ids)
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+
+	c := containers[1]
+	expectedPL := []*controlapi.Process{
+		newProcessBuilder().PID(2).Cmd("sleep").Process(),
+	}
+	if err := waitForProcessList(c, expectedPL); err != nil {
+		t.Fatalf("failed to wait for sleep to start: %v", err)
+	}
+
+	// Destroy the subcontainer in the sandbox only: Container.Destroy would
+	// also kill the gofer.
+	if err := c.Sandbox.DestroyContainer(c.ID); err != nil {
+		t.Fatalf("DestroyContainer(%q): %v", c.ID, err)
+	}
+	if err := blockUntilWaitable(c.GoferPid.Load()); err != nil {
+		t.Fatalf("error waiting for gofer to exit: %v", err)
+	}
+}
+
 func TestMultiContainerLoadSandbox(t *testing.T) {
 	specs, ids := createSpecs(sleepCmd, sleepCmd, sleepCmd)
 
