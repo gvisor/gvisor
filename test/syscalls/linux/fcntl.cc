@@ -175,8 +175,15 @@ class FcntlSignalTest : public ::testing::Test {
     ASSERT_THAT(write(pipe_write_fd_, "test", 4), SyscallSucceedsWithValue(4));
   }
 
+  // Waits until a signal arrives, then waits up to timeout for more signals,
+  // up to max_expected_signals. The first signal must arrive, so that wait has
+  // no time limit. A delay can only make the check for more signals less
+  // likely to see them.
   void WaitForSignalDelivery(absl::Duration timeout) {
-    absl::Time wait_start = absl::Now();
+    while (num_signals_received_ == 0) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    const absl::Time wait_start = absl::Now();
     while (num_signals_received_ < max_expected_signals &&
            absl::Now() - wait_start < timeout) {
       absl::SleepFor(absl::Milliseconds(10));

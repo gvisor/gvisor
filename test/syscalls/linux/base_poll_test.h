@@ -16,52 +16,17 @@
 #define GVISOR_TEST_SYSCALLS_BASE_POLL_TEST_H_
 
 #include <signal.h>
-#include <sys/syscall.h>
-#include <sys/types.h>
-#include <syscall.h>
-#include <time.h>
-#include <unistd.h>
 
-#include <memory>
+#include <functional>
 
 #include "gtest/gtest.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
-#include "test/util/logging.h"
-#include "test/util/signal_util.h"
-#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
 
-// TimerThread is a cancelable timer.
-class TimerThread {
- public:
-  TimerThread(absl::Time deadline, pid_t tgid, pid_t tid)
-      : thread_([=] {
-          mu_.lock();
-          mu_.AwaitWithDeadline(absl::Condition(&cancel_), deadline);
-          if (!cancel_) {
-            TEST_PCHECK(tgkill(tgid, tid, SIGALRM) == 0);
-          }
-          mu_.unlock();
-        }) {}
-
-  ~TimerThread() { Cancel(); }
-
-  void Cancel() {
-    absl::MutexLock ml(mu_);
-    cancel_ = true;
-  }
-
- private:
-  mutable absl::Mutex mu_;
-  bool cancel_ ABSL_GUARDED_BY(mu_) = false;
-
-  // Must be last to ensure that the destructor for the thread is run before
-  // any other member of the object is destroyed.
-  ScopedThread thread_;
-};
+// A timeout that cannot expire while a test runs.
+constexpr absl::Duration kNeverExpires = absl::Hours(24);
 
 // Base test fixture for poll, select, ppoll, and pselect tests.
 //
@@ -72,25 +37,15 @@ class BasePollTest : public ::testing::Test {
   BasePollTest();
   ~BasePollTest() override;
 
-  // Sets a timer that will send a signal to the calling thread after
-  // `duration`.
-  void SetTimer(absl::Duration duration);
+  // Runs f in a new thread, sends SIGALRM to that thread once it blocks, and
+  // returns when f does. f must not be able to sleep before the call under
+  // test.
+  void SignalOnceBlocked(std::function<void()> f);
 
-  // Returns true if the timer has fired.
-  bool TimerFired() const;
-
-  // Stops the pending timer (if any) and clear the "fired" state.
-  void ClearTimer();
+  // Returns true if the SIGALRM handler has run in this test.
+  bool SignalHandled() const;
 
  private:
-  // Thread that implements the timer. If the timer is stopped, timer_ is null.
-  //
-  // We have to use a thread for this purpose because tests using this fixture
-  // expect to be interrupted by the timer signal, but itimers/alarm(2) send
-  // thread-group-directed signals, which may be handled by any thread in the
-  // test process.
-  std::unique_ptr<TimerThread> timer_;
-
   // The original SIGALRM handler, to restore in destructor.
   struct sigaction original_alarm_sa_;
 };

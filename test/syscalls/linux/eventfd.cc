@@ -32,8 +32,9 @@
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
+#include "test/util/save_util.h"
 #include "test/util/test_util.h"
-#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -156,8 +157,6 @@ TEST(EventfdTest, BigRead) {
 }
 
 TEST(EventfdTest, NotifyNonZero) {
-  // Waits will time out at 10 seconds.
-  constexpr int kEpollTimeoutMs = 10000;
   // Create an eventfd descriptor.
   FileDescriptor efd =
       ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(7, EFD_NONBLOCK | EFD_SEMAPHORE));
@@ -167,29 +166,30 @@ TEST(EventfdTest, NotifyNonZero) {
   ASSERT_NO_ERRNO(
       RegisterEpollFD(epollfd.get(), efd.get(), EPOLLIN | EPOLLET, efd.get()));
 
+  // A restore reports readiness again, which would end the second wait early.
+  const DisableSave ds;
+
   // Use epoll to get a value from efd.
   struct epoll_event out_ev;
-  int wait_out = epoll_wait(epollfd.get(), &out_ev, 1, kEpollTimeoutMs);
+  int wait_out = epoll_wait(epollfd.get(), &out_ev, 1, kInfiniteTimeout);
   EXPECT_EQ(wait_out, 1);
   EXPECT_EQ(efd.get(), out_ev.data.fd);
   uint64_t val = 0;
   ASSERT_THAT(read(efd.get(), &val, sizeof(val)), SyscallSucceeds());
   EXPECT_EQ(val, 1);
 
-  // Start a thread that, after this thread blocks on epoll_wait, will write to
-  // efd. This is racy -- it's possible that this write will happen after
-  // epoll_wait times out.
-  ScopedThread t([&efd] {
-    sleep(5);
-    uint64_t val = 1;
-    EXPECT_THAT(write(efd.get(), &val, sizeof(val)),
-                SyscallSucceedsWithValue(sizeof(val)));
+  // efd is still readable, but only a write makes epoll_wait return again.
+  const BlockedThread waiter = StartBlockedThread([&] {
+    struct epoll_event event;
+    ASSERT_THAT(
+        RetryEINTR(epoll_wait)(epollfd.get(), &event, 1, kInfiniteTimeout),
+        SyscallSucceedsWithValue(1));
+    EXPECT_EQ(efd.get(), event.data.fd);
   });
-
-  // epoll_wait should return once the thread writes.
-  wait_out = epoll_wait(epollfd.get(), &out_ev, 1, kEpollTimeoutMs);
-  EXPECT_EQ(wait_out, 1);
-  EXPECT_EQ(efd.get(), out_ev.data.fd);
+  val = 1;
+  EXPECT_THAT(write(efd.get(), &val, sizeof(val)),
+              SyscallSucceedsWithValue(sizeof(val)));
+  waiter.thread->Join();
 
   val = 0;
   ASSERT_THAT(read(efd.get(), &val, sizeof(val)), SyscallSucceeds());

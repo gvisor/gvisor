@@ -20,6 +20,7 @@
 #include <netinet/ip.h>
 #include <netinet/ip6.h>
 #include <netinet/ip_icmp.h>
+#include <netinet/tcp.h>
 #include <netinet/udp.h>
 #include <poll.h>
 #include <sys/select.h>
@@ -36,6 +37,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
+#include <iostream>
 #include <memory>
 #include <stack>
 #include <string>
@@ -1080,6 +1083,50 @@ sockaddr_storage InetLoopbackAddr(int family) {
   return addr;
 }
 
+PosixError WaitForTCPState(int fd, std::initializer_list<uint8_t> states) {
+  while (true) {
+    struct tcp_info info;
+    socklen_t len = sizeof(info);
+    if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) != 0) {
+      return PosixError(errno, "getsockopt(TCP_INFO)");
+    }
+    for (const uint8_t state : states) {
+      if (info.tcpi_state == state) {
+        return NoError();
+      }
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+}
+
+PosixErrorOr<int16_t> WaitForAllEvents(int fd, int16_t events, int16_t want) {
+  int16_t last = 0;
+  while (true) {
+    struct pollfd pfd = {
+        .fd = fd,
+        .events = events,
+    };
+    if (RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout) < 0) {
+      return PosixError(errno, "poll");
+    }
+    if ((pfd.revents & want) == want) {
+      return pfd.revents;
+    }
+    if (pfd.revents & POLLNVAL) {
+      return PosixError(EBADF, "poll");
+    }
+    if (pfd.revents != last) {
+      // If the test times out here, this shows which event is missing.
+      last = pfd.revents;
+      std::cerr << absl::StreamFormat("fd %d: poll reported %#x, want %#x\n",
+                                      fd, last, want);
+    }
+    // poll returns at once while it has an event to report, so wait between
+    // calls.
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+}
+
 void SetupTimeWaitClose(const TestAddress* listener,
                         const TestAddress* connector, bool reuse,
                         bool accept_close, sockaddr_storage* listen_addr,
@@ -1147,12 +1194,11 @@ void SetupTimeWaitClose(const TestAddress* listener,
   // shutdown to trigger TIME_WAIT.
   ASSERT_THAT(shutdown(active_closefd.get(), SHUT_WR), SyscallSucceeds());
   {
-    constexpr int kTimeout = 10000;
     pollfd pfd = {
         .fd = passive_closefd.get(),
         .events = POLLIN,
     };
-    ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
     ASSERT_EQ(pfd.revents, POLLIN);
   }
   // Send/recv some data to be sure that the fin packet has been acked.
@@ -1163,18 +1209,17 @@ void SetupTimeWaitClose(const TestAddress* listener,
               SyscallSucceedsWithValue(sizeof(c)));
   ASSERT_THAT(shutdown(passive_closefd.get(), SHUT_WR), SyscallSucceeds());
   {
-    constexpr int kTimeout = 10000;
     constexpr int16_t want_events = POLLHUP;
     pollfd pfd = {
         .fd = active_closefd.get(),
         .events = want_events,
     };
-    ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
   }
 
-  // This sleep is needed to reduce flake to ensure that the passive-close
-  // ensures the state transitions to CLOSE from LAST_ACK.
-  absl::SleepFor(absl::Seconds(1));
+  // Wait until the passive-close end leaves LAST_ACK, so that closing it frees
+  // its address.
+  ASSERT_NO_ERRNO(WaitForTCPState(passive_closefd.get(), {TCP_CLOSE}));
 }
 
 constexpr char kRangeFile[] = "/proc/sys/net/ipv4/ip_local_port_range";

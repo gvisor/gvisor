@@ -49,8 +49,6 @@
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 #include "test/util/cgroup_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
@@ -640,8 +638,7 @@ TEST(CPUAcctCgroup, HierarchicalAccounting) {
   // The test starts in the root cgroup, so its CPU usage should be accounted
   // there. Since the granularity of cpuacct.usage is unspecified and the test
   // may not have run for very long yet, wait for it to be accounted.
-  ASSERT_NO_ERRNO(
-      root.PollControlFileForChange("cpuacct.usage", absl::Seconds(5)));
+  ASSERT_NO_ERRNO(root.PollControlFileForChange("cpuacct.usage"));
   EXPECT_THAT(root.ReadIntegerControlFile("cpuacct.usage"),
               IsPosixErrorOkAndHolds(Gt(0)));
 
@@ -653,8 +650,7 @@ TEST(CPUAcctCgroup, HierarchicalAccounting) {
   const int64_t before_move =
       ASSERT_NO_ERRNO_AND_VALUE(root.ReadIntegerControlFile("cpuacct.usage"));
   ASSERT_NO_ERRNO(child.Enter(getpid()));
-  ASSERT_NO_ERRNO(
-      child.PollControlFileForChange("cpuacct.usage", absl::Seconds(5)));
+  ASSERT_NO_ERRNO(child.PollControlFileForChange("cpuacct.usage"));
 
   EXPECT_THAT(child.ReadIntegerControlFile("cpuacct.usage"),
               IsPosixErrorOkAndHolds(Gt(0)));
@@ -666,8 +662,7 @@ TEST(CPUAcctCgroup, HierarchicalAccounting) {
 
   // Root should continue to gain usage after the move since child is a
   // subcgroup.
-  ASSERT_NO_ERRNO(
-      child.PollControlFileForChange("cpuacct.usage", absl::Seconds(5)));
+  ASSERT_NO_ERRNO(child.PollControlFileForChange("cpuacct.usage"));
   EXPECT_THAT(root.ReadIntegerControlFile("cpuacct.usage"),
               IsPosixErrorOkAndHolds(Ge(after_move)));
 }
@@ -681,8 +676,7 @@ TEST(CPUAcctCgroup, IndirectCharge) {
   Cgroup child2a = ASSERT_NO_ERRNO_AND_VALUE(child2.CreateChild("child2a"));
 
   ASSERT_NO_ERRNO(child1.Enter(getpid()));
-  ASSERT_NO_ERRNO(
-      child1.PollControlFileForChange("cpuacct.usage", absl::Seconds(5)));
+  ASSERT_NO_ERRNO(child1.PollControlFileForChange("cpuacct.usage"));
 
   // Only root and child1 should have usage.
   for (auto const& cg : {root, child1}) {
@@ -695,8 +689,7 @@ TEST(CPUAcctCgroup, IndirectCharge) {
   }
 
   ASSERT_NO_ERRNO(child2a.Enter(getpid()));
-  ASSERT_NO_ERRNO(
-      child2a.PollControlFileForChange("cpuacct.usage", absl::Seconds(5)));
+  ASSERT_NO_ERRNO(child2a.PollControlFileForChange("cpuacct.usage"));
 
   const int64_t snapshot_root =
       ASSERT_NO_ERRNO_AND_VALUE(root.ReadIntegerControlFile("cpuacct.usage"));
@@ -707,8 +700,7 @@ TEST(CPUAcctCgroup, IndirectCharge) {
   const int64_t snapshot_child2a = ASSERT_NO_ERRNO_AND_VALUE(
       child2a.ReadIntegerControlFile("cpuacct.usage"));
 
-  ASSERT_NO_ERRNO(
-      child2a.PollControlFileForChange("cpuacct.usage", absl::Seconds(5)));
+  ASSERT_NO_ERRNO(child2a.PollControlFileForChange("cpuacct.usage"));
 
   // Root, child2 and child2a should've accumulated new usage. Child1 should
   // not.
@@ -736,16 +728,13 @@ TEST(CPUAcctCgroup, NoDoubleAccounting) {
   Cgroup b = ASSERT_NO_ERRNO_AND_VALUE(parent.CreateChild("b"));
 
   ASSERT_NO_ERRNO(a.Enter(getpid()));
-  ASSERT_NO_ERRNO(
-      a.PollControlFileForChange("cpuacct.usage", absl::Seconds(5)));
+  ASSERT_NO_ERRNO(a.PollControlFileForChange("cpuacct.usage"));
 
   ASSERT_NO_ERRNO(b.Enter(getpid()));
-  ASSERT_NO_ERRNO(
-      b.PollControlFileForChange("cpuacct.usage", absl::Seconds(5)));
+  ASSERT_NO_ERRNO(b.PollControlFileForChange("cpuacct.usage"));
 
   ASSERT_NO_ERRNO(root.Enter(getpid()));
-  ASSERT_NO_ERRNO(
-      root.PollControlFileForChange("cpuacct.usage", absl::Seconds(5)));
+  ASSERT_NO_ERRNO(root.PollControlFileForChange("cpuacct.usage"));
 
   // The usage for parent, a & b should now be frozen, since they no longer have
   // any tasks. Root will continue to accumulate usage.
@@ -1116,8 +1105,8 @@ TEST(PIDsCgroup, LimitEnforced) {
               IsPosixErrorOkAndHolds(baseline + 1));
 
   // Exit the first thread and try create a thread again, which should succeed.
-  ASSERT_NO_ERRNO(child.PollControlFileForChangeAfter(
-      "pids.current", absl::Seconds(30), [&t1]() { t1.Join(); }));
+  ASSERT_NO_ERRNO(child.PollControlFileForChangeAfter("pids.current",
+                                                      [&t1]() { t1.Join(); }));
   ASSERT_THAT(child.ReadIntegerControlFile("pids.current"),
               IsPosixErrorOkAndHolds(baseline));
   NoopThreads t2(1);
