@@ -3383,73 +3383,69 @@ func (s *sock) recvErr(t *kernel.Task, dst usermem.IOSequence) (int, int, linux.
 //
 // +checklocksexclude:s.readMu
 // +checklocksexclude:s.mu
-func (s *sock) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDeadline bool, deadline ktime.Time, senderRequested bool, _ uint64) (n int, msgFlags int, senderAddr linux.SockAddr, senderAddrLen uint32, controlMessages socket.ControlMessages, err *syserr.Error) {
+func (s *sock) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDeadline bool, deadline ktime.Time, senderRequested bool, _ uint64) (int, int, linux.SockAddr, uint32, socket.ControlMessages, *syserr.Error) {
 	if flags&linux.MSG_ERRQUEUE != 0 {
 		return s.recvErr(t, dst)
 	}
 
 	trunc := flags&linux.MSG_TRUNC != 0
 	peek := flags&linux.MSG_PEEK != 0
-	dontWait := flags&linux.MSG_DONTWAIT != 0
-	waitAll := flags&linux.MSG_WAITALL != 0
 	if senderRequested && !s.isPacketBased() {
 		// Stream sockets ignore the sender address.
 		senderRequested = false
 	}
-	n, msgFlags, senderAddr, senderAddrLen, controlMessages, err = s.nonBlockingRead(t, dst, peek, trunc, senderRequested)
-
-	if s.isPacketBased() && err == syserr.ErrClosedForReceive && flags&linux.MSG_DONTWAIT != 0 {
-		// In this situation we should return EAGAIN.
-		return 0, 0, nil, 0, socket.ControlMessages{}, syserr.ErrTryAgain
-	}
-
-	if err != nil && (err != syserr.ErrWouldBlock || dontWait) {
-		// Read failed and we should not retry.
-		return 0, 0, nil, 0, socket.ControlMessages{}, err
-	}
-
-	if err == nil && (dontWait || !waitAll || s.isPacketBased() || int64(n) >= dst.NumBytes()) {
-		// We got all the data we need.
-		return
-	}
-
-	// Don't overwrite any data we received.
-	dst = dst.DropFirst(n)
-
-	// A connected UDP socket can receive an ICMP error without receiving data.
-	e, ch := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventErr)
-	s.EventRegister(&e)
-	defer s.EventUnregister(&e)
-
-	for {
-		var rn int
-		rn, msgFlags, senderAddr, senderAddrLen, controlMessages, err = s.nonBlockingRead(t, dst, peek, trunc, senderRequested)
-		n += rn
-		if err != nil && err != syserr.ErrWouldBlock {
-			// Always stop on errors other than would block as we generally
-			// won't be able to get any more data. Eat the error if we got
-			// any data.
-			if n > 0 {
-				err = nil
-			}
-			return
+	var (
+		msgFlags        int
+		senderAddr      linux.SockAddr
+		senderAddrLen   uint32
+		controlMessages socket.ControlMessages
+	)
+	recvOnce := func(rest usermem.IOSequence, done int64) (int64, *syserr.Error) {
+		n, f, addr, addrLen, cm, err := s.nonBlockingRead(t, rest, peek, trunc, senderRequested)
+		// These come from the last read that returned data. EOF or an error
+		// after some data does not replace them.
+		if n != 0 || done == 0 {
+			msgFlags, senderAddr, senderAddrLen, controlMessages = f, addr, addrLen, cm
 		}
-		if err == nil && (s.isPacketBased() || !waitAll || int64(rn) >= dst.NumBytes()) {
-			// We got all the data we need.
-			return
-		}
-		dst = dst.DropFirst(rn)
-
-		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
-			if n > 0 {
-				return n, msgFlags, senderAddr, senderAddrLen, controlMessages, nil
-			}
-			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-				return 0, 0, nil, 0, socket.ControlMessages{}, syserr.ErrTryAgain
-			}
-			return 0, 0, nil, 0, socket.ControlMessages{}, syserr.FromError(err)
-		}
+		return int64(n), err
 	}
+
+	n, firstErr := recvOnce(dst, 0)
+	if flags&linux.MSG_DONTWAIT != 0 {
+		if firstErr == syserr.ErrClosedForReceive && s.isPacketBased() {
+			// In this situation we should return EAGAIN.
+			firstErr = syserr.ErrTryAgain
+		}
+		return int(n), msgFlags, senderAddr, senderAddrLen, controlMessages, firstErr
+	}
+	bio := socket.BlockingIO{
+		// A connected UDP socket can receive an ICMP error without receiving data.
+		Mask: waiter.ReadableEvents | waiter.EventErr,
+		// Each peek returns data from the start of the queue, so it cannot
+		// continue an earlier one.
+		All: flags&linux.MSG_WAITALL != 0 && !peek && !s.isPacketBased(),
+		Stop: func(waiter.Waitable) bool {
+			// A TCP endpoint that reports EventErr receives no more data, but
+			// can still have data to read. Other endpoints have no partial
+			// transfers.
+			if s.Endpoint.Readiness(waiter.EventErr)&waiter.EventErr == 0 {
+				return false
+			}
+			queued, err := s.Endpoint.GetSockOptInt(tcpip.ReceiveQueueSizeOption)
+			return err != nil || queued == 0
+		},
+		HaveDeadline: haveDeadline,
+		Deadline:     deadline,
+	}
+	total, err := bio.Finish(t, s, dst, n, firstErr.ToError(), func(rest usermem.IOSequence, done int64) (int64, error) {
+		n, err := recvOnce(rest, done)
+		return n, err.ToError()
+	})
+	if total == 0 && err != nil {
+		return 0, 0, nil, 0, socket.ControlMessages{}, syserr.FromError(err)
+	}
+	// A partial read succeeds.
+	return int(total), msgFlags, senderAddr, senderAddrLen, controlMessages, nil
 }
 
 // SendMsg implements the linux syscall sendmsg(2) for sockets backed by
@@ -3481,49 +3477,31 @@ func (s *sock) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags 
 		ControlMessages: s.linuxToNetstackControlMessages(controlMessages),
 	}
 
-	r := src.Reader(t)
-	var (
-		total int64
-		entry waiter.Entry
-		ch    <-chan struct{}
-	)
-	for {
-		n, err := s.Endpoint.Write(r, opts)
-		total += n
-		if flags&linux.MSG_DONTWAIT != 0 {
-			return int(total), syserr.TranslateNetstackError(err)
-		}
-		block := true
-		switch err.(type) {
-		case nil:
-			block = total != src.NumBytes()
-		case *tcpip.ErrWouldBlock:
-		default:
-			block = false
-		}
-		if block {
-			if ch == nil {
-				// We'll have to block. Register for notification and keep trying to
-				// send all the data.
-				entry, ch = waiter.NewChannelEntry(waiter.WritableEvents)
-				s.EventRegister(&entry)
-				defer s.EventUnregister(&entry)
-			} else {
-				// Don't wait immediately after registration in case more data
-				// became available between when we last checked and when we setup
-				// the notification.
-				if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
-					if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-						return int(total), syserr.ErrTryAgain
-					}
-					// handleIOError will consume errors from t.Block if needed.
-					return int(total), syserr.FromError(err)
-				}
-			}
-			continue
-		}
-		return int(total), syserr.TranslateNetstackError(err)
+	// Write can read more bytes than it sends if another sender takes the space,
+	// so each attempt reads again from the first byte that is not sent.
+	sendOnce := func(rest usermem.IOSequence) (int64, *syserr.Error) {
+		n, err := s.Endpoint.Write(rest.Reader(t), opts)
+		return n, syserr.TranslateNetstackError(err)
 	}
+	n, firstErr := sendOnce(src)
+	// ErrNoPortAvailable is EAGAIN too, but no event follows when a port becomes
+	// available. Only the first attempt can return it, because it binds the
+	// endpoint.
+	if flags&linux.MSG_DONTWAIT != 0 || firstErr == syserr.ErrNoPortAvailable {
+		return int(n), firstErr
+	}
+	bio := socket.BlockingIO{
+		Mask:         waiter.WritableEvents,
+		All:          true,
+		Stop:         socket.SendEnded,
+		HaveDeadline: haveDeadline,
+		Deadline:     deadline,
+	}
+	total, err := bio.Finish(t, s, src, n, firstErr.ToError(), func(rest usermem.IOSequence, _ int64) (int64, error) {
+		n, err := sendOnce(rest)
+		return n, err.ToError()
+	})
+	return int(total), syserr.FromError(err)
 }
 
 // Ioctl implements vfs.FileDescriptionImpl.
