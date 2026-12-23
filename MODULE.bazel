@@ -756,7 +756,10 @@ img_pull(
 )
 
 ### Toolchains
-register_toolchains("@llvm//toolchain:all")
+register_toolchains(
+    "//tools/bazeldefs:all",
+    "@llvm//toolchain:all",
+)
 
 ### Go
 go_sdk = use_extension("@io_bazel_rules_go//go:extensions.bzl", "go_sdk")

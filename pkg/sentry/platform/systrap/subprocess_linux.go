@@ -30,17 +30,20 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 )
 
+// errRseqRegistered is returned when a new stub process inherits a registered
+// rseq area. The stub unmaps the area, and the host kernel sends SIGSEGV to
+// the stub each time that it fails to update the area.
+var errRseqRegistered = errors.New("stub process inherited a registered rseq area; start the process with GLIBC_TUNABLES=glibc.pthread.rseq=0 (append it with ':' to other glibc tunables)")
+
 // createStub creates a fresh stub processes.
 //
 // Precondition: the runtime OS thread must be locked.
 func createStub() (*thread, error) {
-	// When creating the new child process, we specify SIGKILL as the
-	// signal to deliver when the child exits. We never expect a subprocess
-	// to exit; they are pooled and reused. This is done to ensure that if
-	// a subprocess is OOM-killed, this process (and all other stubs,
-	// transitively) will be killed as well. It's simply not possible to
-	// safely handle a single stub getting killed: the exact state of
-	// execution is unknown and not recoverable.
+	// The new child process sends SIGCHLD to this process when it exits.
+	// Subprocesses are pooled and reused, so they do not exit normally. If
+	// a subprocess dies, for example because the OOM killer kills it,
+	// subprocess.alive finds out, and the platform stops using the
+	// subprocess.
 	t, err := attachedThread(unix.CLONE_FILES|uintptr(unix.SIGCHLD), &archState)
 	if err != nil {
 		return nil, err
@@ -114,11 +117,25 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 		if err := t.attach(); err != nil {
 			return nil, err
 		}
+		// This runs only before the Sentry installs its seccomp
+		// filters, so they need not allow
+		// PTRACE_GET_RSEQ_CONFIGURATION.
+		registered, err := t.rseqRegistered()
+		if err == nil && registered {
+			err = errRseqRegistered
+		}
+		if err != nil {
+			// createStub sets the exit signal to SIGCHLD, so
+			// the exit of the stub does not affect this process.
+			t.killAndReap()
+			return nil, err
+		}
 		t.grabInitRegs()
-		_, err := t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_MUNMAP,
+		_, err = t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_MUNMAP,
 			arch.SyscallArgument{Value: stubROMapEnd},
 			arch.SyscallArgument{Value: maximumUserAddress - stubROMapEnd})
 		if err != nil {
+			t.killAndReap()
 			return nil, err
 		}
 
@@ -216,7 +233,8 @@ func (t *thread) createStub() (*thread, error) {
 	// the detach in t.syscall, does the PDEATHSIG setup and then stops
 	// itself with SIGSTOP.
 	//
-	// See above re: SIGKILL.
+	// See above re: SIGCHLD. CLONE_PARENT makes this process the parent of
+	// the new child.
 	cloneRegs := createSyscallRegs(&regs, unix.SYS_CLONE,
 		arch.SyscallArgument{Value: uintptr(unix.CLONE_FILES | unix.CLONE_PARENT | uintptr(unix.SIGCHLD))})
 	_, childPID, err := t.syscall(&cloneRegs)
