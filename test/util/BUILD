@@ -311,6 +311,7 @@ cc_library(
     hdrs = ["test_util.h"],
     defines = select_system(),
     deps = coreutil() + select_gtest() + [
+        ":cleanup",
         ":fs_util",
         ":logging",
         ":posix_error",
