@@ -24,10 +24,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cenkalti/backoff"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"gvisor.dev/gvisor/pkg/fd"
@@ -153,6 +155,47 @@ func TestBasic(t *testing.T) {
 	// Check that no more points were received.
 	if want, got := 1, server.Count(); want != got {
 		t.Errorf("wrong number of points, want: %d, got: %d", want, got)
+	}
+}
+
+// TestStopWhileWriting verifies that a point that races with Stop is not sent
+// to another file that reuses the FD number of the endpoint.
+func TestStopWhileWriting(t *testing.T) {
+	const flags = unix.SOCK_SEQPACKET | unix.SOCK_NONBLOCK
+	info := &pb.ExitNotifyParentInfo{ExitStatus: 123}
+	for range 5000 {
+		fds, err := unix.Socketpair(unix.AF_UNIX, flags, 0)
+		if err != nil {
+			t.Fatalf("Socketpair: %v", err)
+		}
+		r, err := new(nil, fd.New(fds[0]))
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		var reused atomic.Bool
+		var writers sync.WaitGroup
+		for range 4 {
+			writers.Go(func() {
+				for !reused.Load() {
+					_ = r.ExitNotifyParent(nil, seccheck.FieldSet{}, info)
+				}
+			})
+		}
+		r.Stop()
+		others, err := unix.Socketpair(unix.AF_UNIX, flags, 0)
+		if err != nil {
+			t.Fatalf("Socketpair: %v", err)
+		}
+		reused.Store(true)
+		writers.Wait()
+		for i := range others {
+			if n, err := unix.Read(others[i], make([]byte, 1024)); err != unix.EAGAIN {
+				t.Fatalf("Read of an unrelated socket after Stop: got (%d, %v), want EAGAIN", n, err)
+			}
+		}
+		for _, fd := range []int{fds[1], others[0], others[1]} {
+			_ = unix.Close(fd)
+		}
 	}
 }
 
