@@ -43,8 +43,12 @@ type hostConnection struct {
 	// conn holds shared FUSE connection state (protocol version, limits, etc).
 	conn *connection
 
-	// hostFD is the host file descriptor for the FUSE connection.
+	// hostFD is the host file descriptor for the FUSE connection. It is a
+	// SOCK_SEQPACKET Unix domain socket.
 	hostFD int32
+
+	// readers contains the goroutine that runs readLoop.
+	readers sync.WaitGroup
 
 	// writeMu serializes write operations on hostFD.
 	writeMu sync.Mutex
@@ -67,7 +71,27 @@ func newHostConnection(conn *connection, hostFD int32) *hostConnection {
 // host FD and dispatches them to waiting callers. Must be called after the
 // FUSE_INIT handshake completes.
 func (hc *hostConnection) startReader() {
-	go hc.readLoop()
+	hc.readers.Add(1)
+	go func() {
+		defer hc.readers.Done()
+		hc.readLoop()
+	}()
+}
+
+// parseHostReplyHeader returns the header of the reply in buf. It returns false
+// if buf does not contain the number of bytes that the header specifies.
+func parseHostReplyHeader(buf []byte) (linux.FUSEHeaderOut, bool) {
+	var hdr linux.FUSEHeaderOut
+	if len(buf) < int(linux.SizeOfFUSEHeaderOut) {
+		log.Warningf("fuse host connection: short read %d bytes, need at least %d", len(buf), linux.SizeOfFUSEHeaderOut)
+		return hdr, false
+	}
+	hdr.UnmarshalUnsafe(buf[:linux.SizeOfFUSEHeaderOut])
+	if hdr.Len < linux.SizeOfFUSEHeaderOut || uint64(hdr.Len) > uint64(len(buf)) {
+		log.Warningf("fuse host connection: response says %d bytes but read %d, need at least %d", hdr.Len, len(buf), linux.SizeOfFUSEHeaderOut)
+		return hdr, false
+	}
+	return hdr, true
 }
 
 // readLoop reads FUSE responses from the host FD and dispatches them to the
@@ -83,18 +107,9 @@ func (hc *hostConnection) readLoop() {
 			hc.abortPending()
 			return
 		}
-		if n < int(linux.SizeOfFUSEHeaderOut) {
+		hdr, ok := parseHostReplyHeader(respBuf[:n])
+		if !ok {
 			respBufPool.Put(bufp)
-			log.Warningf("fuse host connection: short read %d bytes, need at least %d", n, linux.SizeOfFUSEHeaderOut)
-			continue
-		}
-
-		var hdr linux.FUSEHeaderOut
-		hdr.UnmarshalUnsafe(respBuf[:linux.SizeOfFUSEHeaderOut])
-
-		if hdr.Len > uint32(n) {
-			respBufPool.Put(bufp)
-			log.Warningf("fuse host connection: response says %d bytes but only read %d", hdr.Len, n)
 			continue
 		}
 
@@ -234,9 +249,14 @@ func (hc *hostConnection) CallAsync(ctx context.Context, r *Request) error {
 }
 
 // release implements fuseConn.release.
+//
+// Preconditions: hc.conn.mu must be unlocked.
 func (hc *hostConnection) release(ctx context.Context) {
 	hc.conn.DecRef(ctx)
+	// Shutdown wakes readLoop and any blocked writer. Close hostFD only after
+	// readLoop returns, because another file can reuse the FD number.
 	unix.Shutdown(int(hc.hostFD), unix.SHUT_RDWR)
+	hc.readers.Wait()
 	hc.writeMu.Lock()
 	defer hc.writeMu.Unlock()
 	if !hc.closed {
@@ -287,12 +307,10 @@ func (hc *hostConnection) InitSend(creds *auth.Credentials, pid uint32, hasSysAd
 	if err != nil {
 		return err
 	}
-	if n < int(linux.SizeOfFUSEHeaderOut) {
+	hdr, ok := parseHostReplyHeader(respBuf[:n])
+	if !ok {
 		return linuxerr.EIO
 	}
-
-	var hdr linux.FUSEHeaderOut
-	hdr.UnmarshalUnsafe(respBuf[:linux.SizeOfFUSEHeaderOut])
 
 	res := &Response{
 		opcode: linux.FUSE_INIT,

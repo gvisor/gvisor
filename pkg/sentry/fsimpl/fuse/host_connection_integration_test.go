@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 )
@@ -321,11 +322,9 @@ func newTestHostFUSEConnection(t *testing.T, backDir string) (*hostConnection, c
 	hc := newHostConnection(conn, int32(fds[0]))
 
 	cleanup := func() {
-		// Shutdown wakes goroutines blocked in read() on either end.
-		unix.Shutdown(fds[1], unix.SHUT_RDWR)
-		unix.Shutdown(fds[0], unix.SHUT_RDWR)
+		// This closes fds[0], and wakes the server if it is blocked in read().
+		hc.release(context.Background())
 		<-serverDone
-		unix.Close(fds[0])
 		unix.Close(fds[1])
 	}
 	return hc, serverDone, cleanup
@@ -542,10 +541,9 @@ func newTestHostFUSEConnectionWithReply(t *testing.T, backDir string, reply *lin
 	hc := newHostConnection(conn, int32(fds[0]))
 
 	cleanup := func() {
-		unix.Shutdown(fds[1], unix.SHUT_RDWR)
-		unix.Shutdown(fds[0], unix.SHUT_RDWR)
+		// This closes fds[0], and wakes the server if it is blocked in read().
+		hc.release(context.Background())
 		<-serverDone
-		unix.Close(fds[0])
 		unix.Close(fds[1])
 	}
 	return hc, server, cleanup
