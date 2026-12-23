@@ -139,10 +139,10 @@ func (t *Task) endInternalStopLocked() {
 	}
 	t.Debugf("Leaving internal stop %#v", t.stop)
 	t.stop = nil
-	// t.canReceiveSignalLocked() skips stopped tasks, so we may need to handle
-	// signals that were sent while we were stopped.
+	// Signals sent while t was stopped may not have notified t, so we may need
+	// to handle them now.
 	if (t.pendingSignals.pendingSet.RacyLoad()|t.tg.pendingSignals.pendingSet.RacyLoad())&^t.signalMask.RacyLoad() != 0 {
-		t.interrupt()
+		t.notifySignalLocked()
 	}
 	t.endStopLocked()
 }
