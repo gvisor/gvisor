@@ -237,6 +237,11 @@ def go_test(name, static = False, pure = False, library = None, **kwargs):
         kwargs["static"] = "on"
     if library:
         kwargs["embed"] = [library]
+
+    # Tests can create stub processes, which inherit and then unmap the rseq
+    # area that glibc registers in a binary with cgo. glibc reads this only when
+    # the process starts.
+    kwargs["env"] = {"GLIBC_TUNABLES": "glibc.pthread.rseq=0"} | kwargs.pop("env", {})
     base_gotags = kwargs.pop("gotags", [])
     kwargs["gotags"] = select({
         "//tools:debug": base_gotags + ["debug"],
