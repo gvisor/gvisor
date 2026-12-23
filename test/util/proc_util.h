@@ -17,6 +17,7 @@
 
 #include <sys/types.h>
 
+#include <atomic>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -110,6 +111,25 @@ bool StackTHPDisabled(std::vector<ProcSmapsEntry>);
 
 // Returns true if THP is disabled for current process.
 bool IsTHPDisabled();
+
+// Returns the state field of /proc/[tgid]/task/[tid]/stat, such as 'R' or
+// 'S'. Fails with ESRCH if the thread does not exist.
+PosixErrorOr<char> ProcTaskState(pid_t tgid, pid_t tid);
+
+// Waits until thread tid of thread group tgid is in an interruptible sleep:
+// state 'S'. Any interruptible sleep matches, so the caller must make sure
+// that the call under test is the only place where the thread can sleep. The
+// function keeps waiting while the thread is stopped ('T' or 't'). There is
+// no time limit. Fails with ESRCH if the thread exits first, so that a caller
+// does not wait for a thread that can no longer block.
+PosixError WaitUntilInterruptibleSleep(pid_t tgid, pid_t tid);
+
+// Like WaitUntilInterruptibleSleep(tgid, tid), but first waits until tid is not
+// zero. A thread can store gettid() in tid just before the call under test.
+// While tid is zero, fails with ESRCH only if the leader of thread group tgid
+// exits, so the thread must set tid before it can exit.
+PosixError WaitUntilInterruptibleSleep(pid_t tgid,
+                                       const std::atomic<pid_t>& tid);
 
 // Printer for ProcMapsEntry.
 inline std::ostream& operator<<(std::ostream& os, const ProcMapsEntry& entry) {
