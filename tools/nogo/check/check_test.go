@@ -22,6 +22,7 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -129,6 +130,45 @@ func TestDeclaredFactsErrors(t *testing.T) {
 				t.Errorf("checkPackage() error = %v, want package path %q", err, dep.Path())
 			}
 		})
+	}
+}
+
+func TestUnusedChecklocksDirectives(t *testing.T) {
+	source := filepath.Join(t.TempDir(), "sample.go")
+	if err := os.WriteFile(source, []byte(`package sample
+type item struct{ value int }
+func consume(*int) {}
+func f(s *item) {
+	defer consume(&s.value) // +checklocksforce
+	_ = s.value // +checklocksignore
+}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	i := &importer{
+		fset:      token.NewFileSet(),
+		cache:     make(map[string]*importerEntry),
+		analyzers: make(map[*analysis.Analyzer]analyzer),
+	}
+	for a, runner := range allAnalyzers {
+		if a.Name == "checklocks" {
+			register(i.analyzers, runner)
+		}
+	}
+	_, findings, _, err := i.checkPackage("sample", []string{source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[int]string)
+	for _, f := range findings {
+		got[f.Position.Line] = f.Message
+	}
+	want := map[int]string{
+		5: "unused line checklocksforce",
+		6: "unused line checklocksignore",
+	}
+	if len(findings) != len(want) || !maps.Equal(got, want) {
+		t.Fatalf("findings = %v, want %v", findings, want)
 	}
 }
 
