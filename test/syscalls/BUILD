@@ -136,16 +136,12 @@ syscall_test(
 syscall_test(
     add_fusefs = True,
     add_overlay = True,
-    # FIXME(b/323000153): Flaky with fuse + S/R.
-    save = False,
     test = "//test/syscalls/linux:chroot_test",
 )
 
 syscall_test(
     add_fusefs = True,
     add_overlay = True,
-    # FIXME(b/323000153): Flaky with fuse + S/R.
-    save = False,
     test = "//test/syscalls/linux:pivot_root_test",
     use_tmpfs = True,
 )
