@@ -84,7 +84,6 @@ type testContext struct {
 	writeFDs []int
 	ep       stack.LinkEndpoint
 	ch       chan packetInfo
-	done     chan struct{}
 }
 
 func newContext(t *testing.T, opt *Options) *testContext {
@@ -95,11 +94,6 @@ func newContext(t *testing.T, opt *Options) *testContext {
 	secondFDPair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
 	if err != nil {
 		t.Fatalf("Socketpair failed: %v", err)
-	}
-
-	done := make(chan struct{}, 2)
-	opt.ClosedFunc = func(tcpip.Error) {
-		done <- struct{}{}
 	}
 
 	opt.FDs = []int{firstFDPair[1], secondFDPair[1]}
@@ -114,7 +108,6 @@ func newContext(t *testing.T, opt *Options) *testContext {
 		writeFDs: opt.FDs,
 		ep:       ep,
 		ch:       make(chan packetInfo, 100),
-		done:     done,
 	}
 
 	ep.Attach(c)
@@ -126,8 +119,7 @@ func (c *testContext) cleanup() {
 	for _, fd := range c.readFDs {
 		unix.Close(fd)
 	}
-	<-c.done
-	<-c.done
+	c.ep.Wait()
 	for _, fd := range c.writeFDs {
 		unix.Close(fd)
 	}
@@ -630,7 +622,7 @@ func TestRecvMMsgDispatchAfterRelease(t *testing.T) {
 	defer d.release()
 	defer sink.releasePackets()
 	var processors processorManager
-	processors.start(1, false, sink)
+	processors.start(1, false, sink, nil)
 
 	// The first dispatch sends 1 packet, filling up one message header.
 	// The second dispatch sends 2 packets, filling up two message headers.
@@ -806,7 +798,7 @@ func TestDispatchPacketFormat(t *testing.T) {
 			}
 			defer d.release()
 			var m processorManager
-			m.start(1, false, sink)
+			m.start(1, false, sink, nil)
 			if ok, err := d.dispatch(&m); !ok || err != nil {
 				t.Fatalf("d.dispatch() = %v, %v", ok, err)
 			}
@@ -1117,8 +1109,9 @@ func TestDetachedReceiveBatch(t *testing.T) {
 	<-reader.delivered
 	ep.Attach(nil)
 	close(reader.resume)
-	for range 3 {
-		<-reader.released
+	ep.Wait()
+	if got := len(reader.released); got != 3 {
+		t.Errorf("%d packets released when Wait returned, want 3", got)
 	}
 	if got := len(sink.pkts); got != 1 {
 		t.Errorf("delivered %d packets across detach, want only the first", got)
