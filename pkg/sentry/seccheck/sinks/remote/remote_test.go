@@ -22,12 +22,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cenkalti/backoff"
+	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"gvisor.dev/gvisor/pkg/fd"
@@ -153,6 +156,63 @@ func TestBasic(t *testing.T) {
 	// Check that no more points were received.
 	if want, got := 1, server.Count(); want != got {
 		t.Errorf("wrong number of points, want: %d, got: %d", want, got)
+	}
+}
+
+// TestStopWhileWriting verifies that a point that races with Stop is not sent
+// to another file that reuses the FD number of the endpoint.
+func TestStopWhileWriting(t *testing.T) {
+	const flags = unix.SOCK_SEQPACKET | unix.SOCK_NONBLOCK
+	info := &pb.ExitNotifyParentInfo{ExitStatus: 123}
+	fdReused := false
+	for range 200 {
+		fds, err := unix.Socketpair(unix.AF_UNIX, flags, 0)
+		if err != nil {
+			t.Fatalf("Socketpair: %v", err)
+		}
+		r, err := new(nil, fd.New(fds[0]))
+		if err != nil {
+			t.Fatalf("new: %v", err)
+		}
+		var reused atomic.Bool
+		send := func() {
+			if err := r.ExitNotifyParent(nil, seccheck.FieldSet{}, info); err != nil {
+				t.Errorf("ExitNotifyParent: %v", err)
+			}
+		}
+		var writers, started sync.WaitGroup
+		for range 4 {
+			started.Add(1)
+			writers.Go(func() {
+				send()
+				started.Done()
+				for !reused.Load() {
+					send()
+				}
+			})
+		}
+		started.Wait()
+		r.Stop()
+		others, err := unix.Socketpair(unix.AF_UNIX, flags, 0)
+		if err != nil {
+			t.Fatalf("Socketpair: %v", err)
+		}
+		reused.Store(true)
+		fdReused = fdReused || slices.Contains(others[:], fds[0])
+		writers.Wait()
+		for i := range others {
+			if n, err := unix.Read(others[i], make([]byte, 1024)); err != unix.EAGAIN {
+				t.Fatalf("Read of an unrelated socket after Stop: got (%d, %v), want EAGAIN", n, err)
+			}
+		}
+		for _, fd := range []int{fds[1], others[0], others[1]} {
+			if err := unix.Close(fd); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}
+	}
+	if !fdReused {
+		t.Error("no new socket got the FD number of a stopped endpoint")
 	}
 }
 

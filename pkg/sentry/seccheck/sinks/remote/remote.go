@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/seccheck"
 	pb "gvisor.dev/gvisor/pkg/sentry/seccheck/points/points_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/seccheck/sinks/remote/wire"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 const name = "remote"
@@ -52,6 +53,10 @@ func init() {
 // delaying/hanging indefinitely the application.
 type remote struct {
 	endpoint *fd.FD
+
+	// endpointMu is held for writing to close endpoint, and for reading while
+	// its FD number is in use, because another file can reuse the number.
+	endpointMu sync.RWMutex
 
 	droppedCount atomicbitops.Uint32
 
@@ -202,6 +207,8 @@ func (r *remote) Stop() {
 	if r.endpoint != nil {
 		// It's possible to race with Point firing, but in the worst case they will
 		// simply fail to be delivered.
+		r.endpointMu.Lock()
+		defer r.endpointMu.Unlock()
 		r.endpoint.Close()
 	}
 }
@@ -222,8 +229,10 @@ func (r *remote) write(msg proto.Message, msgType pb.MessageType) {
 
 	backoff := r.initialBackoff
 	for i := 0; ; i++ {
+		r.endpointMu.RLock()
 		// The flags must match the sendmsg(2) rule of the sentry's seccomp filters.
 		_, err := unix.SendmsgBuffers(r.endpoint.FD(), [][]byte{hdrOut[:], out}, nil /* oob */, nil /* to */, unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
+		r.endpointMu.RUnlock()
 		if err == nil {
 			// Write succeeded, we're done!
 			return

@@ -19,6 +19,7 @@ go_library(
         "//pkg/sentry/seccheck",
         "//pkg/sentry/seccheck/points:points_go_proto",
         "//pkg/sentry/seccheck/sinks/remote/wire",
+        "//pkg/sync",
         "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
@@ -42,5 +43,6 @@ go_test(
         "@com_github_cenkalti_backoff//:go_default_library",
         "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_google_protobuf//types/known/anypb:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
