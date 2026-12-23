@@ -14,10 +14,12 @@
 
 #include "test/util/proc_util.h"
 
+#include <fcntl.h>
 #include <sched.h>
 #include <stdint.h>
 #include <sys/prctl.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -35,9 +37,13 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/optional.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -373,6 +379,43 @@ bool StackTHPDisabled(std::vector<ProcSmapsEntry> maps) {
 bool IsTHPDisabled() {
   auto maps = ReadProcSelfSmaps();
   return StackTHPDisabled(maps.ValueOrDie());
+}
+
+PosixError WaitUntilInterruptibleSleep(pid_t tgid, pid_t tid) {
+  // Each read of /proc is a syscall, and the wait can take many reads.
+  const DisableSave ds;
+  const std::string path = absl::StrCat("/proc/", tgid, "/task/", tid, "/stat");
+  PosixErrorOr<FileDescriptor> fd = Open(path, O_RDONLY);
+  if (!fd.ok()) {
+    if (fd.error().errno_value() == ENOENT) {
+      return PosixError(ESRCH, absl::StrCat(path, " does not exist"));
+    }
+    return fd.error();
+  }
+  while (true) {
+    // The format is "pid (comm) state ...". This is enough for these fields. A
+    // read at offset 0 returns the current state.
+    char buf[128];
+    const ssize_t n = pread(fd.ValueOrDie().get(), buf, sizeof(buf), 0);
+    if (n < 0) {
+      return PosixError(errno, absl::StrCat("pread ", path));
+    }
+    const absl::string_view stat(buf, n);
+    // comm can contain ')', but the fields after it cannot.
+    const size_t paren = stat.rfind(')');
+    if (paren == absl::string_view::npos || paren + 2 >= stat.size()) {
+      return PosixError(EINVAL, absl::StrCat("malformed stat: ", stat));
+    }
+    switch (stat[paren + 2]) {
+      case 'S':
+        return NoError();
+      case 'Z':
+      case 'X':
+        return PosixError(ESRCH, absl::StrCat("thread ", tid, " has exited"));
+    }
+    // Leave the CPU to the thread that this function waits for.
+    absl::SleepFor(absl::Milliseconds(1));
+  }
 }
 
 std::string LimitTypeToString(LimitType type) {

@@ -21,7 +21,6 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
-	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/socket"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -90,42 +89,13 @@ func read(t *kernel.Task, file *vfs.FileDescription, dst usermem.IOSequence, opt
 	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		return n, err
 	}
-
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
-	if !allowBlock {
+	bio, ok := blockPolicy(t, file, false /* write */)
+	if !ok {
 		return n, err
 	}
-
-	// Register for notifications.
-	w, ch := waiter.NewChannelEntry(eventMaskRead)
-	if err := file.EventRegister(&w); err != nil {
-		return n, err
-	}
-
-	total := n
-	for {
-		// Shorten dst to reflect bytes previously read.
-		dst = dst.DropFirst(int(n))
-
-		// Issue the request and break out if it completes with anything other than
-		// "would block".
-		n, err = file.Read(t, dst, opts)
-		total += n
-		if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			break
-		}
-
-		// Wait for a notification that we should retry.
-		if err = t.BlockWithDeadline(ch, hasDeadline, deadline); err != nil {
-			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-				err = linuxerr.ErrWouldBlock
-			}
-			break
-		}
-	}
-	file.EventUnregister(&w)
-
-	return total, err
+	return bio.Finish(t, file, dst, n, err, func(dst usermem.IOSequence, _ int64) (int64, error) {
+		return file.Read(t, dst, opts)
+	})
 }
 
 // Pread64 implements Linux syscall pread64(2).
@@ -241,40 +211,13 @@ func pread(t *kernel.Task, file *vfs.FileDescription, dst usermem.IOSequence, of
 	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		return n, err
 	}
-
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
-	if !allowBlock {
+	bio, ok := blockPolicy(t, file, false /* write */)
+	if !ok {
 		return n, err
 	}
-
-	// Register for notifications.
-	w, ch := waiter.NewChannelEntry(eventMaskRead)
-	if err := file.EventRegister(&w); err != nil {
-		return n, err
-	}
-	total := n
-	for {
-		// Shorten dst to reflect bytes previously read.
-		dst = dst.DropFirst(int(n))
-
-		// Issue the request and break out if it completes with anything other than
-		// "would block".
-		n, err = file.PRead(t, dst, offset+total, opts)
-		total += n
-		if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			break
-		}
-
-		// Wait for a notification that we should retry.
-		if err = t.BlockWithDeadline(ch, hasDeadline, deadline); err != nil {
-			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-				err = linuxerr.ErrWouldBlock
-			}
-			break
-		}
-	}
-	file.EventUnregister(&w)
-	return total, err
+	return bio.Finish(t, file, dst, n, err, func(dst usermem.IOSequence, done int64) (int64, error) {
+		return file.PRead(t, dst, offset+done, opts)
+	})
 }
 
 // Write implements Linux syscall write(2).
@@ -334,41 +277,13 @@ func write(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, op
 	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		return n, err
 	}
-
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
-	if !allowBlock {
+	bio, ok := blockPolicy(t, file, true /* write */)
+	if !ok {
 		return n, err
 	}
-
-	// Register for notifications.
-	w, ch := waiter.NewChannelEntry(eventMaskWrite)
-	if err := file.EventRegister(&w); err != nil {
-		return n, err
-	}
-
-	total := n
-	for {
-		// Shorten src to reflect bytes previously written.
-		src = src.DropFirst(int(n))
-
-		// Issue the request and break out if it completes with anything other than
-		// "would block".
-		n, err = file.Write(t, src, opts)
-		total += n
-		if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			break
-		}
-
-		// Wait for a notification that we should retry.
-		if err = t.BlockWithDeadline(ch, hasDeadline, deadline); err != nil {
-			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-				err = linuxerr.ErrWouldBlock
-			}
-			break
-		}
-	}
-	file.EventUnregister(&w)
-	return total, err
+	return bio.Finish(t, file, src, n, err, func(src usermem.IOSequence, _ int64) (int64, error) {
+		return file.Write(t, src, opts)
+	})
 }
 
 // Pwrite64 implements Linux syscall pwrite64(2).
@@ -484,58 +399,46 @@ func pwrite(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, o
 	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		return n, err
 	}
-
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
-	if !allowBlock {
+	bio, ok := blockPolicy(t, file, true /* write */)
+	if !ok {
 		return n, err
 	}
-
-	// Register for notifications.
-	w, ch := waiter.NewChannelEntry(eventMaskWrite)
-	if err := file.EventRegister(&w); err != nil {
-		return n, err
-	}
-
-	total := n
-	for {
-		// Shorten src to reflect bytes previously written.
-		src = src.DropFirst(int(n))
-
-		// Issue the request and break out if it completes with anything other than
-		// "would block".
-		n, err = file.PWrite(t, src, offset+total, opts)
-		total += n
-		if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			break
-		}
-
-		// Wait for a notification that we should retry.
-		if err = t.BlockWithDeadline(ch, hasDeadline, deadline); err != nil {
-			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-				err = linuxerr.ErrWouldBlock
-			}
-			break
-		}
-	}
-	file.EventUnregister(&w)
-	return total, err
+	return bio.Finish(t, file, src, n, err, func(src usermem.IOSequence, done int64) (int64, error) {
+		return file.PWrite(t, src, offset+done, opts)
+	})
 }
 
-func blockPolicy(t *kernel.Task, file *vfs.FileDescription) (allowBlock bool, deadline ktime.Time, hasDeadline bool) {
+// blockPolicy returns how a read, or a write if write is true, waits on file. ok
+// is false if it must not block.
+func blockPolicy(
+	t *kernel.Task,
+	file *vfs.FileDescription,
+	write bool,
+) (bio socket.BlockingIO, ok bool) {
 	if file.StatusFlags()&linux.O_NONBLOCK != 0 {
-		return false, ktime.Time{}, false
+		return socket.BlockingIO{}, false
+	}
+	bio.Mask = eventMaskRead
+	if write {
+		bio.Mask = eventMaskWrite
 	}
 	// Sockets support read/write timeouts.
 	if s, ok := file.Impl().(socket.Socket); ok {
 		dl := s.RecvTimeout()
+		if write {
+			dl = s.SendTimeout()
+			// Other files, such as pipes, have no pending error to keep.
+			bio.Stop = socket.SendEnded
+		}
 		if dl < 0 {
-			return false, ktime.Time{}, false
+			return socket.BlockingIO{}, false
 		}
 		if dl > 0 {
-			return true, t.Kernel().MonotonicClock().Now().Add(time.Duration(dl) * time.Nanosecond), true
+			bio.HaveDeadline = true
+			bio.Deadline = t.Kernel().MonotonicClock().Now().Add(time.Duration(dl) * time.Nanosecond)
 		}
 	}
-	return true, ktime.Time{}, false
+	return bio, true
 }
 
 // Lseek implements Linux syscall lseek(2).
