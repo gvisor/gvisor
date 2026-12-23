@@ -58,12 +58,12 @@ func (ri *replicaInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kern
 }
 
 // Valid implements kernfs.Inode.Valid.
-func (ri *replicaInode) Valid(context.Context, *kernfs.Dentry, string) bool {
+func (ri *replicaInode) Valid(context.Context, *kernfs.Dentry, string) (bool, error) {
 	// Return valid if the replica still exists.
 	ri.root.mu.Lock()
 	defer ri.root.mu.Unlock()
 	_, ok := ri.root.replicas[ri.t.n]
-	return ok
+	return ok, nil
 }
 
 // Stat implements kernfs.Inode.Stat.

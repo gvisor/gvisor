@@ -265,7 +265,7 @@ func (r *Response) UnmarshalPayload(m marshal.Marshallable) error {
 	wantDataLen := uint32(m.SizeBytes())
 
 	if haveDataLen < wantDataLen {
-		log.Warningf("fusefs: Payload too small. Minimum data length required: %d, but got data length %d", wantDataLen, haveDataLen)
+		log.Infof("fusefs: Payload too small. Minimum data length required: %d, but got data length %d", wantDataLen, haveDataLen)
 		return linuxerr.EINVAL
 	}
 
