@@ -37,6 +37,7 @@
 #include "gtest/gtest.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -272,10 +273,17 @@ TEST_F(ForkTest, Alarm) {
   pid_t child = Fork();
 
   if (child == 0) {
+    // Block SIGALRM outside sigsuspend, so that it cannot arrive between the
+    // check of alarmed and the wait.
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGALRM);
+    sigset_t old_mask;
+    TEST_PCHECK(sigprocmask(SIG_BLOCK, &mask, &old_mask) == 0);
+    sigdelset(&old_mask, SIGALRM);
     alarm(1);
-    sleep(3);
-    if (!alarmed) {
-      Exit(1);
+    while (!alarmed) {
+      sigsuspend(&old_mask);
     }
     Exit(0);
   }
@@ -387,9 +395,14 @@ TEST_F(ForkTest, Affinity) {
   // sched_setaffinity is a no-op on platform/KVM.
   SKIP_IF(GvisorPlatform() == Platform::kKVM);
   // Make a non-default cpumask.
-  cpu_set_t parent_mask;
-  EXPECT_THAT(sched_getaffinity(/*pid=*/0, sizeof(cpu_set_t), &parent_mask),
+  cpu_set_t original_mask;
+  ASSERT_THAT(sched_getaffinity(/*pid=*/0, sizeof(cpu_set_t), &original_mask),
               SyscallSucceeds());
+  const Cleanup restore_mask([&original_mask] {
+    EXPECT_THAT(sched_setaffinity(/*pid=*/0, sizeof(cpu_set_t), &original_mask),
+                SyscallSucceeds());
+  });
+  cpu_set_t parent_mask = original_mask;
   // Knock out the lowest bit.
   for (unsigned int n = 0; n < CPU_SETSIZE; n++) {
     if (CPU_ISSET(n, &parent_mask)) {

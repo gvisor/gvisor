@@ -18,6 +18,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -105,6 +106,37 @@ func TestPrintCheckpointDir(t *testing.T) {
 				if _, err := os.Stat(emptyDir + ext); !os.IsNotExist(err) {
 					t.Errorf("unexpected %s created for empty checkpoint dir (err=%v)", emptyDir+ext, err)
 				}
+			}
+		})
+	}
+}
+
+func TestFindWarningsLateWatchdog(t *testing.T) {
+	const (
+		late    = "W1223 22:05:44.000000       1 watchdog.go:300] Watchdog.Start() not called within 30s"
+		started = "I1223 22:05:45.000000       1 watchdog.go:221] Starting watchdog, period: 45s, timeout: 3m0s, action: logWarning"
+		quoted  = `panic: unexpected log entry "` + started + `"`
+	)
+	for _, tc := range []struct {
+		name string
+		log  []string
+		want []string
+	}{
+		{name: "never started", log: []string{late}, want: []string{late}},
+		{name: "started", log: []string{late, started}},
+		{name: "start quoted in a panic", log: []string{late, quoted}, want: []string{quoted, late}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "boot.txt")
+			if err := os.WriteFile(path, []byte(strings.Join(tc.log, "\n")), 0644); err != nil {
+				t.Fatalf("os.WriteFile: %v", err)
+			}
+			got, err := findWarnings(path)
+			if err != nil {
+				t.Fatalf("findWarnings: %v", err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("findWarnings: got %q, want %q", got, tc.want)
 			}
 		})
 	}
