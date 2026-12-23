@@ -480,6 +480,7 @@ go_test(
         "//pkg/state",
         "//pkg/sync",
         "//pkg/tcpip",
+        "//pkg/usermem",
         "@org_golang_google_protobuf//proto:go_default_library",
     ],
 )
