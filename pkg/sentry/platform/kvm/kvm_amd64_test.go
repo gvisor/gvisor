@@ -499,6 +499,8 @@ func (m *testMemoryManager) AddressSpace() platform.AddressSpace {
 
 func TestNonCanonicalSwitchPreservesTLBFlush(t *testing.T) {
 	kvmTest(t, func(k *KVM) {
+		// Wait for all vCPUs, so that the loop below checks all of them.
+		k.BlockBeforeSeccomp()
 		rawAS, err := k.NewAddressSpace(platform.AddressSpaceOptions{})
 		if err != nil {
 			t.Fatalf("NewAddressSpace failed: %v", err)
