@@ -75,7 +75,7 @@ func CopyFile(dst, src string) error {
 // are symlinks, they are evaluated relative to 'root' to ensure the end
 // result is the same as if the process was running inside the container.
 func ResolveSymlinks(root, rel string) (string, error) {
-	path, _, err := resolveSymlinks(root, rel)
+	path, _, err := resolveSymlinks(root, rel, nil /* placed */)
 	return path, err
 }
 
@@ -84,21 +84,23 @@ func ResolveSymlinks(root, rel string) (string, error) {
 func ResolveSymlinksWithHops(root, rel string) (string, []string, error) {
 	var symlinks []string
 	remaining := uint(255)
-	path, _, err := resolveSymlinksImpl(root, root, rel, &remaining, &symlinks)
+	path, _, err := resolveSymlinksImpl(root, root, rel, nil /* placed */, &remaining, &symlinks)
 	return path, symlinks, err
 }
 
 // resolveSymlinks is like ResolveSymlinks. It also returns the Lstat result of
-// the resolved path, or nil if the path does not exist or is root.
-func resolveSymlinks(root, rel string) (string, os.FileInfo, error) {
+// the resolved path, or nil if the path does not exist or is root. The walk
+// enters the mounts in placed as if they were at their destinations in root,
+// and the returned path is in root too: placed.locate gives the actual path.
+func resolveSymlinks(root, rel string, placed placedMounts) (string, os.FileInfo, error) {
 	remaining := uint(255)
-	return resolveSymlinksImpl(root, root, rel, &remaining, nil)
+	return resolveSymlinksImpl(root, root, rel, placed, &remaining, nil)
 }
 
 // resolveSymlinksImpl follows at most *remaining symlinks in total, so that
 // symlinks that name other symlinks several times cannot make it take
 // exponential time.
-func resolveSymlinksImpl(root, base, rel string, remaining *uint, symlinks *[]string) (string, os.FileInfo, error) {
+func resolveSymlinksImpl(root, base, rel string, placed placedMounts, remaining *uint, symlinks *[]string) (string, os.FileInfo, error) {
 	var lastFI os.FileInfo
 	rel = filepath.Clean(rel)
 	for _, name := range strings.Split(rel, string(filepath.Separator)) {
@@ -114,7 +116,7 @@ func resolveSymlinksImpl(root, base, rel string, remaining *uint, symlinks *[]st
 			lastFI = nil
 			continue
 		}
-		fi, err := os.Lstat(path)
+		fi, err := os.Lstat(placed.locate(path))
 		if err != nil {
 			if !os.IsNotExist(err) {
 				return "", nil, err
@@ -133,14 +135,14 @@ func resolveSymlinksImpl(root, base, rel string, remaining *uint, symlinks *[]st
 			if symlinks != nil {
 				*symlinks = append(*symlinks, filepath.Join("/", strings.TrimPrefix(path, root)))
 			}
-			link, err := os.Readlink(path)
+			link, err := os.Readlink(placed.locate(path))
 			if err != nil {
 				return "", nil, err
 			}
 			if filepath.IsAbs(link) {
 				base = root
 			}
-			base, lastFI, err = resolveSymlinksImpl(root, base, link, remaining, symlinks)
+			base, lastFI, err = resolveSymlinksImpl(root, base, link, placed, remaining, symlinks)
 			if err != nil {
 				return "", nil, err
 			}
