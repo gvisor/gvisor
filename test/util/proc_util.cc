@@ -22,15 +22,18 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
@@ -38,6 +41,7 @@
 #include "absl/types/optional.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -540,6 +544,76 @@ std::ostream& operator<<(std::ostream& os,
     }
   }
   return os;
+}
+
+PosixErrorOr<absl::btree_map<std::string, std::string>> ParseProcStatus(
+    absl::string_view status_str) {
+  absl::btree_map<std::string, std::string> fields;
+  for (absl::string_view const line :
+       absl::StrSplit(status_str, '\n', absl::SkipWhitespace())) {
+    const std::pair<absl::string_view, absl::string_view> kv =
+        absl::StrSplit(line, absl::MaxSplits(":\t", 1));
+    if (kv.first.empty()) {
+      return PosixError(
+          EINVAL, absl::StrCat("failed to parse key in line \"", line, "\""));
+    }
+    std::string key(kv.first);
+    if (fields.count(key)) {
+      return PosixError(EINVAL,
+                        absl::StrCat("duplicate key \"", kv.first, "\""));
+    }
+    std::string value(kv.second);
+    absl::StripLeadingAsciiWhitespace(&value);
+    fields.emplace(std::move(key), std::move(value));
+  }
+  return fields;
+}
+
+PosixErrorOr<uint64_t> ProcStatusSignalMask(
+    const absl::btree_map<std::string, std::string>& status,
+    const std::string& field) {
+  auto it = status.find(field);
+  if (it == status.end()) {
+    return PosixError(EINVAL, absl::StrCat("no \"", field, "\" line"));
+  }
+  if (it->second.size() != 16) {
+    return PosixError(EINVAL, absl::StrCat(field, " value \"", it->second,
+                                           "\" is not a 16-digit hex mask"));
+  }
+  uint64_t mask;
+  if (!absl::SimpleHexAtoi(it->second, &mask)) {
+    return PosixError(EINVAL, absl::StrCat("failed to parse ", field,
+                                           " value \"", it->second, "\""));
+  }
+  return mask;
+}
+
+PosixError WaitForTask(pid_t pid, pid_t tid, int unblocked_sig,
+                       absl::string_view state) {
+  // Each read of /proc can save in save/restore tests. Do not save while
+  // polling.
+  DisableSave ds;
+  std::string const path =
+      absl::StrCat("/proc/", pid, "/task/", tid, "/status");
+  while (true) {
+    ASSIGN_OR_RETURN_ERRNO(std::string const contents, GetContents(path));
+    ASSIGN_OR_RETURN_ERRNO(auto const status, ParseProcStatus(contents));
+    ASSIGN_OR_RETURN_ERRNO(uint64_t const blocked,
+                           ProcStatusSignalMask(status, "SigBlk"));
+    auto const it = status.find("State");
+    if (it == status.end()) {
+      return PosixError(EINVAL, "no \"State\" line");
+    }
+    if (absl::StartsWith(it->second, "Z") ||
+        absl::StartsWith(it->second, "X")) {
+      return PosixError(ESRCH, absl::StrCat("task ", tid, " has exited"));
+    }
+    if ((blocked & (uint64_t{1} << (unblocked_sig - 1))) == 0 &&
+        absl::StartsWith(it->second, state)) {
+      return NoError();
+    }
+    sched_yield();
+  }
 }
 
 }  // namespace testing
