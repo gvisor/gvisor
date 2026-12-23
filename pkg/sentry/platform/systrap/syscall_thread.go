@@ -22,15 +22,14 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
-	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
-	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
@@ -108,9 +107,6 @@ type syscallThread struct {
 	// file.
 	stackRange memmap.FileRange
 
-	// sentryAddr is the address of the shared memory region in the Sentry
-	// address space.
-	sentryAddr uintptr
 	// stubAddr is the address of the shared memory region in the stub
 	// address space.
 	stubAddr uintptr
@@ -128,79 +124,33 @@ type syscallThread struct {
 	seccompNotifyResp linux.SeccompNotifResp
 }
 
-func (t *syscallThread) init(seccompNotify bool) error {
+// init maps the syscall message and installs the seccomp listener. It adds the
+// release of both to cu, which must run after the stub exits.
+func (t *syscallThread) init(seccompNotify bool, cu *cleanup.Cleanup) error {
 	// Allocate a new shared memory message.
-	opts := pgalloc.AllocOpts{
-		Kind: usage.System,
-		Dir:  pgalloc.TopDown,
-	}
-	fr, err := t.subproc.memoryFile.Allocate(uint64(syscallThreadMessageSize), opts)
+	fr, sentryAddr, err := mapSharedMemory(t.subproc.memoryFile, syscallThreadMessageSize, cu)
 	if err != nil {
-		t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
 		return err
 	}
-
 	t.stackRange = fr
+	t.initRequestReplyAddresses(sentryAddr)
+
 	t.stubAddr = stubSysmsgStack + sysmsg.PerThreadMemSize*uintptr(t.thread.sysmsgStackID)
-	err = t.mapMessageIntoStub()
-	if err != nil {
-		t.destroy()
+	if err := t.mapMessageIntoStub(); err != nil {
 		return err
 	}
 
 	if seccompNotify && seccompNotifyIsSupported {
-		if err = t.installSeccompNotify(); err != nil {
-			t.destroy()
+		if err := t.installSeccompNotify(cu); err != nil {
 			return fmt.Errorf("failed to install seccomp notify rules: %w", err)
 		}
 	}
-
-	// Map the stack into the sentry.
-	sentryAddr, errno := hostsyscall.RawSyscall6(
-		unix.SYS_MMAP,
-		0,
-		syscallThreadMessageSize,
-		unix.PROT_WRITE|unix.PROT_READ,
-		unix.MAP_SHARED|unix.MAP_FILE,
-		uintptr(t.subproc.memoryFile.FD()), uintptr(fr.Start))
-	if errno != 0 {
-		t.destroy()
-		return fmt.Errorf("mmap failed: %v", errno)
-	}
-	t.sentryAddr = sentryAddr
-
-	t.initRequestReplyAddresses(sentryAddr)
 	return nil
-}
-
-func (t *syscallThread) destroy() {
-	closeSeccompNotifyFD(&t.seccompNotify)
-	if t.sentryAddr != 0 {
-		errno := hostsyscall.RawSyscallErrno(
-			unix.SYS_MUNMAP,
-			t.sentryAddr,
-			syscallThreadMessageSize,
-			0)
-		if errno != 0 {
-			panic(fmt.Sprintf("mumap failed: %v", errno))
-		}
-	}
-	if t.stubAddr != 0 {
-		_, err := t.thread.syscallIgnoreInterrupt(&t.thread.initRegs, unix.SYS_MUNMAP,
-			arch.SyscallArgument{Value: t.stubAddr},
-			arch.SyscallArgument{Value: syscallThreadMessageSize})
-		if err != nil {
-			t.thread.Warningf("Cannot unmap the syscall thread message from the stub, keeping %v and stack ID %d out of use: %v", t.stackRange, t.thread.sysmsgStackID, err)
-			return
-		}
-	}
-	t.subproc.memoryFile.DecRef(t.stackRange)
-	t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
 }
 
 var seccompNotifySyncWakeUpLogOnce sync.Once
 
-func (t *syscallThread) installSeccompNotify() error {
+func (t *syscallThread) installSeccompNotify(cu *cleanup.Cleanup) error {
 	fd, err := t.thread.syscallIgnoreInterrupt(&t.thread.initRegs, seccomp.SYS_SECCOMP,
 		arch.SyscallArgument{Value: uintptr(linux.SECCOMP_SET_MODE_FILTER)},
 		arch.SyscallArgument{Value: uintptr(linux.SECCOMP_FILTER_FLAG_NEW_LISTENER)},
@@ -213,6 +163,7 @@ func (t *syscallThread) installSeccompNotify() error {
 		return err
 	}
 	t.seccompNotify.Store(owned)
+	cu.Add(func() { closeSeccompNotifyFD(&t.seccompNotify) })
 	errno := hostsyscall.RawSyscallErrno(unix.SYS_IOCTL, uintptr(owned), linux.SECCOMP_IOCTL_NOTIF_SET_FLAGS, linux.SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
 	if errno != 0 {
 		seccompNotifySyncWakeUpLogOnce.Do(func() {

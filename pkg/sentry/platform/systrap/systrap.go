@@ -113,6 +113,9 @@ var (
 	// stubInitialized controls one-time stub initialization.
 	stubInitialized sync.Once
 
+	// stubErr is the error from one-time stub initialization, if any.
+	stubErr error
+
 	// latencyMonitoring controls one-time initialization of the fastpath
 	// control goroutine.
 	latencyMonitoring sync.Once
@@ -314,7 +317,6 @@ func New(opts platform.Options) (*Systrap, error) {
 	}
 	opts.StartupTimer.Reached("systrap memory file created")
 
-	var stubErr error
 	stubInitialized.Do(func() {
 		// Configure address space parameters for the current host's
 		// VA width. Must be called before any Context64 is created.
@@ -388,7 +390,8 @@ func (*Systrap) MaxUserAddress() hostarch.Addr {
 	return hostarch.Addr(maxStubUserAddress)
 }
 
-// NewAddressSpace returns a new subprocess.
+// NewAddressSpace returns a subprocess from the global pool, or a new one if the
+// pool is empty.
 //
 // In mm.Fork, the child process's AddressSpace and MemoryManager must be
 // synchronized to ensure a consistent view of syscall patching. Even though a
@@ -404,6 +407,11 @@ func (*Systrap) MaxUserAddress() hostarch.Addr {
 // process/thread inherits an accurate value with a completely patchable
 // address space.
 func (p *Systrap) NewAddressSpace(opts platform.AddressSpaceOptions) (platform.AddressSpace, error) {
+	if sp := globalPool.fetchAvailable(); sp != nil {
+		sp.InitRefs()
+		sp.usertrap = usertrap.New(opts.DisableSyscallPatching)
+		return sp, nil
+	}
 	return newSubprocess(globalPool.source.createStub, p.memoryFile, true /* usesSeccomNotify */, opts.DisableSyscallPatching)
 }
 

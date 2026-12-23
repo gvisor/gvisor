@@ -23,7 +23,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
 
@@ -183,15 +182,10 @@ func enableCpuidFault() {
 //
 // See createStub for more information.
 //
-// Precondition: the runtime OS thread must be locked.
-func probeSeccomp() bool {
-	// Create a completely new, destroyable process.
-	t, err := attachedThread(0, seccomp.ReturnError)
-	if err != nil {
-		panic(fmt.Sprintf("seccomp probe failed: %v", err))
-	}
-	defer t.destroy()
-
+// Preconditions:
+//   - The runtime OS thread must be locked.
+//   - t is a disposable stub with the default action seccomp.ReturnError.
+func (t *thread) probeSeccomp() bool {
 	// Set registers to the yield system call. This call is not allowed
 	// by the filters specified in stubfilter.Program.
 	regs := createSyscallRegs(&t.initRegs, unix.SYS_SCHED_YIELD)

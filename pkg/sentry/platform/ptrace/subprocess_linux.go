@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/platform/internal/rseq"
 	"gvisor.dev/gvisor/pkg/sentry/platform/ptrace/stubfilter"
 )
 
@@ -45,8 +46,12 @@ func createStub() (*thread, error) {
 	// ptrace emulation check. This simplifies using SYSEMU, since seccomp
 	// will never run for emulation. Seccomp will only run for injected
 	// system calls, and thus we can use RET_KILL as our violation action.
+	latestSeccomp, err := probeStub()
+	if err != nil {
+		return nil, fmt.Errorf("probing a disposable stub: %w", err)
+	}
 	var defaultAction seccomp.Action
-	if probeSeccomp() {
+	if latestSeccomp {
 		log.Infof("Latest seccomp behavior found (kernel >= 4.8 likely)")
 		defaultAction = seccomp.KillThread
 	} else {
@@ -66,6 +71,26 @@ func createStub() (*thread, error) {
 	// In addition, we set the PTRACE_O_TRACEEXIT option to log more
 	// information about a stub process when it receives a fatal signal.
 	return attachedThread(uintptr(unix.SIGKILL)|unix.CLONE_FILES, defaultAction)
+}
+
+// probeStub creates a disposable stub process, whose exit does not affect this
+// process, to check that stubs of the current thread can run. It returns the
+// result of thread.probeSeccomp.
+//
+// Precondition: the runtime OS thread must be locked.
+func probeStub() (bool, error) {
+	t, err := attachedThread(0, seccomp.ReturnError)
+	if err != nil {
+		return false, err
+	}
+	defer t.destroy()
+	// The next stub of this thread inherits the same rseq registration. Later
+	// stubs inherit from stubs. This runs only before the Sentry installs its
+	// seccomp filters, so they need not allow PTRACE_GET_RSEQ_CONFIGURATION.
+	if err := rseq.CheckStub(t.tid); err != nil {
+		return false, err
+	}
+	return t.probeSeccomp(), nil
 }
 
 // attachedThread returns a new attached thread.

@@ -27,7 +27,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/hostsyscall"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -60,22 +60,14 @@ func (s *subprocess) getThreadContextFromID(cid uint64) *sysmsg.ThreadContext {
 	return (*sysmsg.ThreadContext)(unsafe.Pointer(tcSlot))
 }
 
-func mmapContextQueueForSentry(memoryFile *pgalloc.MemoryFile, opts pgalloc.AllocOpts) (memmap.FileRange, *contextQueue) {
-	fr, err := memoryFile.Allocate(uint64(stubContextQueueRegionLen), opts)
+func mmapContextQueueForSentry(
+	memoryFile *pgalloc.MemoryFile,
+	cu *cleanup.Cleanup,
+) (memmap.FileRange, *contextQueue) {
+	fr, addr, err := mapSharedMemory(memoryFile, stubContextQueueRegionLen, cu)
 	if err != nil {
-		panic("failed to allocate a new subprocess context memory region")
+		panic(fmt.Sprintf("failed to create the context queue region: %v", err))
 	}
-	addr, errno := hostsyscall.RawSyscall6(
-		unix.SYS_MMAP,
-		0,
-		uintptr(fr.Length()),
-		unix.PROT_WRITE|unix.PROT_READ,
-		unix.MAP_SHARED|unix.MAP_FILE,
-		uintptr(memoryFile.FD()), uintptr(fr.Start))
-	if errno != 0 {
-		panic(fmt.Sprintf("mmap failed for subprocess context memory region: %v", errno))
-	}
-
 	return fr, (*contextQueue)(unsafe.Pointer(addr))
 }
 
@@ -120,7 +112,7 @@ func (s *subprocess) alive() bool {
 	if errno == 0 && siginfo.PID() == 0 {
 		return true
 	}
-	if errno == 0 && siginfo.Code != linux.CLD_EXITED && siginfo.Code != linux.CLD_KILLED {
+	if errno == 0 && siginfo.Code != linux.CLD_EXITED && siginfo.Code != linux.CLD_KILLED && siginfo.Code != linux.CLD_DUMPED {
 		return true
 	}
 

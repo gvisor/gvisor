@@ -182,7 +182,7 @@ func enableCpuidFault() {
 //
 // On arm64, the support of PTRACE_SYSEMU was added in the 5.3 kernel, so
 // probeSeccomp can always return true.
-func probeSeccomp() bool {
+func (t *thread) probeSeccomp() bool {
 	return true
 }
 

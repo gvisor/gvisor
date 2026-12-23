@@ -20,8 +20,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
-	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
-	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 func TestVerifySeccompNotifyFDListener(t *testing.T) {
@@ -139,17 +137,7 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 	}}
 	dead.dead.Store(true)
 	first := &dead.syscallThread.seccompNotify
-	// The second owner is a syscall thread that `destroy` can clean up.
-	fr, err := s.memoryFile.Allocate(uint64(syscallThreadMessageSize), pgalloc.AllocOpts{Kind: usage.System})
-	if err != nil {
-		t.Fatalf("cannot allocate a syscall message: %v", err)
-	}
-	second := syscallThread{
-		subproc:       &subprocess{memoryFile: s.memoryFile},
-		thread:        &thread{},
-		stackRange:    fr,
-		seccompNotify: atomicbitops.FromInt32(-1),
-	}
+	second := atomicbitops.FromInt32(-1)
 
 	// A duplicate of the listener has no owner.
 	dup, err := unix.FcntlInt(owned, unix.F_DUPFD_CLOEXEC, 0)
@@ -186,7 +174,7 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 		_ = unix.Close(dup)
 		t.Fatalf("ownSeccompNotifyFD(%d) failed after release of the first owner: %v", dup, err)
 	}
-	second.seccompNotify.Store(fd)
+	second.Store(fd)
 	dead.release()
 	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != nil {
 		t.Errorf("FD %d after a second release of the first owner: got error %v, want nil", dup, err)
@@ -195,9 +183,8 @@ func TestSeccompListenerSingleOwner(t *testing.T) {
 		t.Errorf("ownSeccompNotifyFD(%d) = %d after a second release of the first owner, want error", dup, fd)
 	}
 
-	// `destroy` closes the listener of the syscall thread.
-	second.destroy()
+	closeSeccompNotifyFD(&second)
 	if _, err := unix.FcntlInt(uintptr(dup), unix.F_GETFD, 0); err != unix.EBADF {
-		t.Errorf("FD %d after destroy of the second owner: got error %v, want %v", dup, err, unix.EBADF)
+		t.Errorf("FD %d after closeSeccompNotifyFD of the second owner: got error %v, want %v", dup, err, unix.EBADF)
 	}
 }

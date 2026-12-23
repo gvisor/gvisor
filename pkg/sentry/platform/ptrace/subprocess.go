@@ -467,6 +467,7 @@ func (t *thread) syscall(regs *arch.Registers) (uintptr, error) {
 		} else {
 			// Some other signal caused a thread stop; ignore.
 			if sig != unix.SIGSTOP && sig != unix.SIGCHLD {
+				t.panicOnFault(sig)
 				log.Warningf("The thread %d:%d has been interrupted by %d", t.tgid, t.tid, sig)
 			}
 			continue
@@ -479,6 +480,26 @@ func (t *thread) syscall(regs *arch.Registers) (uintptr, error) {
 	}
 
 	return syscallReturnValue(regs)
+}
+
+// panicOnFault panics if t stopped for a fault signal that the host kernel
+// generated, which repeats each time that t resumes.
+func (t *thread) panicOnFault(sig unix.Signal) {
+	switch sig {
+	case unix.SIGSEGV, unix.SIGBUS, unix.SIGILL, unix.SIGFPE:
+	default:
+		return
+	}
+	var si linux.SignalInfo
+	if err := t.getSignalInfo(&si); err != nil {
+		t.dumpAndPanic(fmt.Sprintf("cannot get signal info of thread %d:%d: %v", t.tgid, t.tid, err))
+	}
+	// Only the host kernel and the threads of the stub process can send a
+	// positive si_code, and the stub filters let stub threads send only
+	// SIGSTOP. An action-optional machine check does not repeat.
+	if si.Code > 0 && !(sig == unix.SIGBUS && si.Code == linux.BUS_MCEERR_AO) {
+		t.dumpAndPanic(fmt.Sprintf("injected system call in thread %d:%d faulted: signal %d, code %d, address %#x", t.tgid, t.tid, sig, si.Code, si.Addr()))
+	}
 }
 
 // syscallIgnoreInterrupt ignores interrupts on the system call thread and
