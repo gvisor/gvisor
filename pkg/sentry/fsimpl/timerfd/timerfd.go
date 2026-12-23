@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -49,17 +50,47 @@ type TimerFileDescription struct {
 	// call to PRead, or SetTime. val must be accessed using atomic memory
 	// operations.
 	val atomicbitops.Uint64
+
+	// set contains the timer fd until it is released. set is immutable.
+	set *Set
 }
 
 var _ vfs.FileDescriptionImpl = (*TimerFileDescription)(nil)
 var _ ktime.Listener = (*TimerFileDescription)(nil)
 
-// New returns a new timer fd.
-func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, clock ktime.SampledClock, flags uint32) (*vfs.FileDescription, error) {
+// Set is a set of timer fds. It holds no references on them.
+//
+// +stateify savable
+type Set struct {
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
+	fds map[*TimerFileDescription]struct{}
+}
+
+// PauseTimers pauses the Timers of all timer fds in s.
+func (s *Set) PauseTimers() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for tfd := range s.fds {
+		tfd.timer.Pause()
+	}
+}
+
+// ResumeTimers resumes the Timers of all timer fds in s.
+func (s *Set) ResumeTimers() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for tfd := range s.fds {
+		tfd.timer.Resume()
+	}
+}
+
+// New returns a new timer fd, which is in set until it is released.
+func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, clock ktime.SampledClock, flags uint32, set *Set) (*vfs.FileDescription, error) {
 	vd := vfsObj.NewAnonVirtualDentry("[timerfd]")
 	defer vd.DecRef(ctx)
-	tfd := &TimerFileDescription{clock: clock}
-	tfd.timer = ktime.NewSampledTimer(clock, tfd)
+	tfd := &TimerFileDescription{clock: clock, set: set}
 	if err := tfd.vfsfd.Init(tfd, flags, auth.CredentialsFromContext(ctx), vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
 		DenyPRead:         true,
@@ -67,6 +98,13 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, clock ktime.Sampled
 	}); err != nil {
 		return nil, err
 	}
+	tfd.timer = ktime.NewSampledTimer(clock, tfd)
+	set.mu.Lock()
+	defer set.mu.Unlock()
+	if set.fds == nil {
+		set.fds = make(map[*TimerFileDescription]struct{})
+	}
+	set.fds[tfd] = struct{}{}
 	return &tfd.vfsfd, nil
 }
 
@@ -132,18 +170,11 @@ func (tfd *TimerFileDescription) Epollable() bool {
 	return true
 }
 
-// PauseTimer pauses the associated Timer.
-func (tfd *TimerFileDescription) PauseTimer() {
-	tfd.timer.Pause()
-}
-
-// ResumeTimer resumes the associated Timer.
-func (tfd *TimerFileDescription) ResumeTimer() {
-	tfd.timer.Resume()
-}
-
 // Release implements vfs.FileDescriptionImpl.Release.
 func (tfd *TimerFileDescription) Release(context.Context) {
+	tfd.set.mu.Lock()
+	delete(tfd.set.fds, tfd)
+	tfd.set.mu.Unlock()
 	tfd.timer.Destroy()
 }
 
