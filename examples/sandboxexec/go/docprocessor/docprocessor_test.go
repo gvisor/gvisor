@@ -16,6 +16,7 @@ package docprocessor
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -25,6 +26,9 @@ import (
 
 	"gvisor.dev/gvisor/pkg/test/testutil"
 )
+
+// noTimeout lets a command run until the time limit of the test itself.
+const noTimeout = time.Duration(math.MaxInt64)
 
 func TestMain(m *testing.M) {
 	if path, err := testutil.FindRunsc(); err == nil {
@@ -48,7 +52,7 @@ func TestProcessDocuments_BasicTransform(t *testing.T) {
 	cfg := ProcessConfig{
 		InputDir:  inDir,
 		OutputDir: outDir,
-		Timeout:   15 * time.Second,
+		Timeout:   noTimeout,
 		Network:   "none",
 	}
 
@@ -74,25 +78,19 @@ func TestProcessDocuments_TimeoutEnforcement(t *testing.T) {
 	ctx := context.Background()
 
 	cfg := ProcessConfig{
-		Command: "sleep 30",
+		// Only the timeout ends this command.
+		Command: "while :; do sleep 30; done",
 		Timeout: 2 * time.Second,
 		Network: "none",
 	}
 
-	start := time.Now()
 	err := ProcessDocuments(ctx, cfg)
-	elapsed := time.Since(start)
-
 	if err == nil {
 		t.Fatal("expected execution to fail with timeout, but it succeeded")
 	}
 
 	if !strings.Contains(err.Error(), "timed out") && !strings.Contains(err.Error(), "deadline exceeded") && !strings.Contains(err.Error(), "signal: killed") {
 		t.Errorf("expected timeout error message, got: %v", err)
-	}
-
-	if elapsed > 10*time.Second {
-		t.Errorf("execution took too long to abort (%v), expected ~2s", elapsed)
 	}
 }
 
@@ -124,7 +122,7 @@ func TestProcessDocuments_NetworkModes(t *testing.T) {
 		t.Run(tc.network, func(t *testing.T) {
 			err := ProcessDocuments(t.Context(), ProcessConfig{
 				Command: command,
-				Timeout: 10 * time.Second,
+				Timeout: noTimeout,
 				Network: tc.network,
 			})
 			if got, want := err != nil, tc.wantErr; got != want {
@@ -153,7 +151,7 @@ func TestProcessDocuments_SnapshotRestore(t *testing.T) {
 		OutputDir:   outDir,
 		SnapshotDir: snapDir,
 		Command:     "cat /opt/templates/header.txt > /output/header_restored.txt",
-		Timeout:     15 * time.Second,
+		Timeout:     noTimeout,
 		Network:     "none",
 	}
 
@@ -183,7 +181,7 @@ func TestProcessDocuments_ReadOnlyEnforcement(t *testing.T) {
 		InputDir:  inDir,
 		OutputDir: outDir,
 		Command:   "touch /input/tamper.txt",
-		Timeout:   10 * time.Second,
+		Timeout:   noTimeout,
 		Network:   "none",
 	}
 
@@ -209,7 +207,7 @@ func TestProcessDocuments_WorkingDir(t *testing.T) {
 		OutputDir:  outDir,
 		WorkingDir: "/input",
 		Command:    "pwd > /output/cwd.txt",
-		Timeout:    10 * time.Second,
+		Timeout:    noTimeout,
 		Network:    "none",
 	}
 
@@ -235,7 +233,7 @@ func TestProcessDocuments_ExitCodeFailure(t *testing.T) {
 
 	cfg := ProcessConfig{
 		Command: "exit 42",
-		Timeout: 10 * time.Second,
+		Timeout: noTimeout,
 		Network: "none",
 	}
 

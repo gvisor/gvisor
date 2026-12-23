@@ -3762,20 +3762,40 @@ int64_t ParseCpuUsageUsec(const Cgroup& cg) {
   return -1;
 }
 
-// PollCpuUsageUsecGreaterThan polls until the CPU usage exceeds the given
-// target. This handles test flakiness in gVisor: CPU clocks are not updated
-// perfectly synchronously upon task completion. Instead, a background timer
-// samples running tasks every ~10ms (linux.ClockTick). Tests that race to
-// assert CPU usage immediately after a workload finishes natively via KVM can
-// incorrectly read zero if the tick hasn't fired yet.
+// PollCpuUsageUsecGreaterThan polls until the CPU usage exceeds target. A task
+// in cg must use CPU time meanwhile: gVisor samples the running tasks, so it
+// can miss any fixed amount of work. Returns -1 if the usage cannot be read.
 int64_t PollCpuUsageUsecGreaterThan(const Cgroup& cg, int64_t target) {
-  int64_t usage = ParseCpuUsageUsec(cg);
-  absl::Time deadline = absl::Now() + absl::Seconds(10);
-  while (usage <= target && absl::Now() < deadline) {
+  while (true) {
+    const int64_t usage = ParseCpuUsageUsec(cg);
+    if (usage < 0 || usage > target) {
+      return usage;
+    }
     absl::SleepFor(absl::Milliseconds(15));
-    usage = ParseCpuUsageUsec(cg);
   }
-  return usage;
+}
+
+// ForkCpuBurner forks a child that uses CPU time without a break after SIGCONT.
+// It returns when the child is stopped. The Cleanup kills and reaps the child.
+PosixErrorOr<Cleanup> ForkCpuBurner(pid_t* child) {
+  const pid_t pid = fork();
+  if (pid == 0) {
+    TEST_PCHECK(raise(SIGSTOP) == 0);
+    volatile uint64_t x = 0;
+    while (true) {
+      x++;
+    }
+  }
+  RETURN_ERROR_IF_SYSCALL_FAIL(pid);
+  Cleanup reap([pid] {
+    EXPECT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
+    EXPECT_THAT(RetryEINTR(waitpid)(pid, /*wstatus=*/nullptr, 0),
+                SyscallSucceedsWithValue(pid));
+  });
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      RetryEINTR(waitpid)(pid, /*wstatus=*/nullptr, WUNTRACED));
+  *child = pid;
+  return reap;
 }
 
 TEST_F(Cgroup2Test, CpuStat) {
@@ -3790,34 +3810,11 @@ TEST_F(Cgroup2Test, CpuStat) {
       ASSERT_NO_ERRNO_AND_VALUE(child.ReadControlFile("cpu.stat"));
   EXPECT_THAT(stat_before, HasSubstr("usage_usec "));
 
-  int fds_start[2];
-  ASSERT_THAT(pipe(fds_start), SyscallSucceeds());
-
-  pid_t pid = fork();
-  ASSERT_THAT(pid, SyscallSucceeds());
-  if (pid == 0) {
-    close(fds_start[1]);
-    char c;
-    if (read(fds_start[0], &c, 1) != 1) _exit(1);
-    close(fds_start[0]);
-    volatile int x = 0;
-    for (int i = 0; i < 50000000; ++i) {
-      x++;
-    }
-    _exit(0);
-  }
-  close(fds_start[0]);
+  pid_t pid;
+  const Cleanup reap = ASSERT_NO_ERRNO_AND_VALUE(ForkCpuBurner(&pid));
   ASSERT_NO_ERRNO(child.Enter(pid));
-  char c = 'g';
-  ASSERT_THAT(write(fds_start[1], &c, 1), SyscallSucceeds());
-  close(fds_start[1]);
-
-  int status;
-  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceeds());
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-
-  int64_t usage_usec = PollCpuUsageUsecGreaterThan(child, 0);
-  EXPECT_GT(usage_usec, 0);
+  ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
+  EXPECT_GT(PollCpuUsageUsecGreaterThan(child, 0), 0);
 }
 
 TEST_F(Cgroup2Test, CpuStatMigration) {
@@ -3829,97 +3826,31 @@ TEST_F(Cgroup2Test, CpuStatMigration) {
   Cgroup cg_a = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("cg_a"));
   Cgroup cg_b = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("cg_b"));
 
-  int fds_start[2];
-  int fds_phase1[2];
-  int fds_proceed[2];
-  ASSERT_THAT(pipe(fds_start), SyscallSucceeds());
-  ASSERT_THAT(pipe(fds_phase1), SyscallSucceeds());
-  ASSERT_THAT(pipe(fds_proceed), SyscallSucceeds());
-
-  pid_t pid = fork();
-  if (pid == 0) {
-    close(fds_start[1]);
-    close(fds_phase1[0]);
-    close(fds_proceed[1]);
-
-    char c;
-    if (read(fds_start[0], &c, 1) != 1) _exit(1);
-    close(fds_start[0]);
-
-    // Burn some CPU in cg_a.
-    volatile int x = 0;
-    for (int i = 0; i < 50000000; ++i) {
-      x++;
-    }
-    c = '1';
-    if (write(fds_phase1[1], &c, 1) != 1) _exit(1);
-    close(fds_phase1[1]);
-
-    if (read(fds_proceed[0], &c, 1) != 1) _exit(1);
-    close(fds_proceed[0]);
-
-    // Burn some CPU in cg_b.
-    for (int i = 0; i < 50000000; ++i) {
-      x++;
-    }
-    _exit(0);
-  }
-  ASSERT_THAT(pid, SyscallSucceeds());
-  close(fds_start[0]);
-  close(fds_phase1[1]);
-  close(fds_proceed[0]);
-
+  pid_t pid;
+  const Cleanup reap = ASSERT_NO_ERRNO_AND_VALUE(ForkCpuBurner(&pid));
   ASSERT_NO_ERRNO(cg_a.Enter(pid));
-  // Commence first loop in the child.
-  char c = 'g';
-  ASSERT_THAT(write(fds_start[1], &c, 1), SyscallSucceeds());
-  close(fds_start[1]);
-  // Loop ended, child burned cpu in cg_a.
-  ASSERT_THAT(read(fds_phase1[0], &c, 1), SyscallSucceeds());
-  close(fds_phase1[0]);
+  ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
+  constexpr int64_t kUsageUsec = 100000;
+  ASSERT_GT(PollCpuUsageUsecGreaterThan(cg_a, kUsageUsec), kUsageUsec);
 
-  int64_t usage_a_before_migration = PollCpuUsageUsecGreaterThan(cg_a, 0);
-  EXPECT_GT(usage_a_before_migration, 0);
+  // Stop the child, so that it uses no CPU time during the migration.
+  ASSERT_THAT(kill(pid, SIGSTOP), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, /*wstatus=*/nullptr, WUNTRACED),
+              SyscallSucceedsWithValue(pid));
+  const int64_t usage_a_before_migration = ParseCpuUsageUsec(cg_a);
+  ASSERT_NO_ERRNO(cg_b.Enter(pid));
 
-  ASSERT_NO_ERRNO(cg_b.Enter(pid));  // Move to cg_b, loop yet to run.
-
-  int64_t usage_b_post_migration = ParseCpuUsageUsec(cg_b);
-  int64_t usage_a_post_migration = ParseCpuUsageUsec(cg_a);
+  // The usage stays in cg_a.
+  const int64_t usage_b_post_migration = ParseCpuUsageUsec(cg_b);
+  const int64_t usage_a_post_migration = ParseCpuUsageUsec(cg_a);
   EXPECT_GE(usage_b_post_migration, 0);
-  EXPECT_LT(usage_b_post_migration, 30000);  // Bounded setup (< 30 ms).
+  EXPECT_LT(usage_b_post_migration, kUsageUsec);
   EXPECT_GE(usage_a_post_migration, usage_a_before_migration);
 
-  // Commence second loop in the child.
-  c = '2';
-  ASSERT_THAT(write(fds_proceed[1], &c, 1), SyscallSucceeds());
-  close(fds_proceed[1]);
-
-  int status;
-  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceeds());
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-
-  int64_t usage_b_final =
-      PollCpuUsageUsecGreaterThan(cg_b, usage_b_post_migration);
-  int64_t usage_a_final = ParseCpuUsageUsec(cg_a);
-  EXPECT_GT(usage_b_final, usage_b_post_migration);
-  EXPECT_EQ(usage_a_final, usage_a_post_migration);
-}
-
-// BurnCpuMs busy-loops, consuming CPU, for at least ms milliseconds of wall
-// time. The loop never blocks, so the CPU time consumed tracks wall time. Safe
-// to call in a forked child: it only touches CLOCK_MONOTONIC.
-void BurnCpuMs(int ms) {
-  struct timespec start;
-  clock_gettime(CLOCK_MONOTONIC, &start);
-  volatile uint64_t x = 0;
-  for (;;) {
-    for (int i = 0; i < 200000; ++i) x++;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t el_ms = (now.tv_sec - start.tv_sec) * 1000 +
-                    (now.tv_nsec - start.tv_nsec) / 1000000;
-    if (el_ms >= ms) break;
-  }
+  ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
+  EXPECT_GT(PollCpuUsageUsecGreaterThan(cg_b, usage_b_post_migration),
+            usage_b_post_migration);
+  EXPECT_EQ(ParseCpuUsageUsec(cg_a), usage_a_post_migration);
 }
 
 // cpu.stat of a cgroup must include live tasks residing in descendant cgroups
@@ -3936,39 +3867,14 @@ TEST_F(Cgroup2Test, CpuStatCountsControllerlessDescendants) {
   // controller is the nearest one.
   Cgroup sub = ASSERT_NO_ERRNO_AND_VALUE(a.CreateChild("sub"));
 
-  int start[2], stop[2];
-  ASSERT_THAT(pipe(start), SyscallSucceeds());
-  ASSERT_THAT(pipe(stop), SyscallSucceeds());
-
-  pid_t pid = fork();
-  if (pid == 0) {
-    close(start[1]);
-    close(stop[1]);
-    char ch;
-    if (read(start[0], &ch, 1) != 1) _exit(1);
-    int flags = fcntl(stop[0], F_GETFL);
-    fcntl(stop[0], F_SETFL, flags | O_NONBLOCK);
-    for (;;) {
-      BurnCpuMs(50);
-      if (read(stop[0], &ch, 1) == 0 || errno != EAGAIN) break;
-    }
-    _exit(0);
-  }
-  ASSERT_THAT(pid, SyscallSucceeds());
-  close(start[0]);
-  close(stop[0]);
-
+  pid_t pid;
+  const Cleanup reap = ASSERT_NO_ERRNO_AND_VALUE(ForkCpuBurner(&pid));
   ASSERT_NO_ERRNO(sub.Enter(pid));
-  char ch = 'g';
-  ASSERT_THAT(write(start[1], &ch, 1), SyscallSucceeds());
+  ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
 
   // a's cpu.stat must reflect the task burning in sub.
   int64_t usage = PollCpuUsageUsecGreaterThan(a, 100000);
   EXPECT_GT(usage, 100000);
-
-  close(stop[1]);
-  int status;
-  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceeds());
 }
 
 // Migrating a task between two cgroups that share the same nearest cpu
@@ -3985,33 +3891,10 @@ TEST_F(Cgroup2Test, CpuStatSameInstanceMigrationKeepsUsage) {
   Cgroup x = ASSERT_NO_ERRNO_AND_VALUE(a.CreateChild("x"));
   Cgroup y = ASSERT_NO_ERRNO_AND_VALUE(a.CreateChild("y"));
 
-  int start[2], stop[2];
-  ASSERT_THAT(pipe(start), SyscallSucceeds());
-  ASSERT_THAT(pipe(stop), SyscallSucceeds());
-
-  // The child burns continuously so a's usage keeps growing while we poll; a
-  // frozen counter could stall exactly on the poll target and never exceed it.
-  pid_t pid = fork();
-  if (pid == 0) {
-    close(start[1]);
-    close(stop[1]);
-    char ch;
-    if (read(start[0], &ch, 1) != 1) _exit(1);
-    int flags = fcntl(stop[0], F_GETFL);
-    fcntl(stop[0], F_SETFL, flags | O_NONBLOCK);
-    for (;;) {
-      BurnCpuMs(50);
-      if (read(stop[0], &ch, 1) == 0 || errno != EAGAIN) break;
-    }
-    _exit(0);
-  }
-  ASSERT_THAT(pid, SyscallSucceeds());
-  close(start[0]);
-  close(stop[0]);
-
+  pid_t pid;
+  const Cleanup reap = ASSERT_NO_ERRNO_AND_VALUE(ForkCpuBurner(&pid));
   ASSERT_NO_ERRNO(x.Enter(pid));
-  char ch = 'g';
-  ASSERT_THAT(write(start[1], &ch, 1), SyscallSucceeds());
+  ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
 
   int64_t usage_before = PollCpuUsageUsecGreaterThan(a, 100000);
   EXPECT_GT(usage_before, 100000);
@@ -4021,10 +3904,6 @@ TEST_F(Cgroup2Test, CpuStatSameInstanceMigrationKeepsUsage) {
 
   int64_t usage_after = ParseCpuUsageUsec(a);
   EXPECT_GE(usage_after, usage_before);
-
-  close(stop[1]);
-  int status;
-  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceeds());
 }
 
 // Disabling +cpu on a cgroup must reparent the disabled controller's
@@ -4040,46 +3919,21 @@ TEST_F(Cgroup2Test, CpuStatDisableReparentsUsage) {
   ASSERT_NO_ERRNO(a.WriteControlFile("cgroup.subtree_control", "+cpu"));
   Cgroup b = ASSERT_NO_ERRNO_AND_VALUE(a.CreateChild("b"));
 
-  int start[2], stop[2];
-  ASSERT_THAT(pipe(start), SyscallSucceeds());
-  ASSERT_THAT(pipe(stop), SyscallSucceeds());
-
-  // The child burns continuously so b's usage keeps growing while we poll; a
-  // frozen counter could stall exactly on the poll target and never exceed it.
-  pid_t pid = fork();
-  if (pid == 0) {
-    close(start[1]);
-    close(stop[1]);
-    char ch;
-    if (read(start[0], &ch, 1) != 1) _exit(1);
-    int flags = fcntl(stop[0], F_GETFL);
-    fcntl(stop[0], F_SETFL, flags | O_NONBLOCK);
-    for (;;) {
-      BurnCpuMs(50);
-      if (read(stop[0], &ch, 1) == 0 || errno != EAGAIN) break;
-    }
-    _exit(0);
-  }
-  ASSERT_THAT(pid, SyscallSucceeds());
-  close(start[0]);
-  close(stop[0]);
-
+  pid_t pid;
+  Cleanup reap = ASSERT_NO_ERRNO_AND_VALUE(ForkCpuBurner(&pid));
   ASSERT_NO_ERRNO(b.Enter(pid));
-  char ch = 'g';
-  ASSERT_THAT(write(start[1], &ch, 1), SyscallSucceeds());
+  ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
 
   // Confirm substantial usage on b's live, growing counter.
   int64_t live = PollCpuUsageUsecGreaterThan(b, 100000);
   EXPECT_GT(live, 100000);
 
   // Stop and reap the child so its usage is committed to b's controller.
-  close(stop[1]);
-  int status;
-  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceeds());
+  reap.Release()();
 
   // a's recursive cpu.stat includes b's committed usage.
-  int64_t usage_before = PollCpuUsageUsecGreaterThan(a, 0);
-  EXPECT_GT(usage_before, 0);
+  const int64_t usage_before = ParseCpuUsageUsec(a);
+  ASSERT_GE(usage_before, live);
 
   // Disabling +cpu destroys b's controller; its usage must survive on a.
   ASSERT_NO_ERRNO(a.WriteControlFile("cgroup.subtree_control", "-cpu"));
