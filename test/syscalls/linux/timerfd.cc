@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -26,6 +27,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -353,6 +355,94 @@ TEST(TimerfdClockRealtimeTest, ClockAbsoluteRealtimeCancelOnSet) {
   ASSERT_THAT(ReadFd(tfd.get(), &val, sizeof(uint64_t)),
               SyscallSucceedsWithValue(sizeof(uint64_t)));
   EXPECT_EQ(1, val);
+}
+
+// Creates a nonblocking timer fd, arms it with `its`, and saves once, while the
+// only reference to it is in a message in the receive queue of `sock`.
+void SaveInFlight(const struct itimerspec& its, FileDescriptor& sock) {
+  {
+    const DisableSave ds;
+    int socks[2];
+    ASSERT_THAT(socketpair(AF_UNIX, SOCK_STREAM, 0, socks), SyscallSucceeds());
+    const FileDescriptor sender(socks[0]);
+    sock.reset(socks[1]);
+    const FileDescriptor tfd =
+        ASSERT_NO_ERRNO_AND_VALUE(TimerfdCreate(CLOCK_MONOTONIC, TFD_NONBLOCK));
+    ASSERT_THAT(timerfd_settime(tfd.get(), 0, &its, nullptr),
+                SyscallSucceeds());
+    char buf = 'a';
+    ASSERT_NO_FATAL_FAILURE(SendSingleFD(sender.get(), tfd.get(), &buf, 1));
+  }
+  MaybeSave();
+}
+
+// Receives a timer fd from `sock`.
+void ReceiveTimerfd(const FileDescriptor& sock, FileDescriptor& tfd) {
+  int fd;
+  char buf;
+  ASSERT_NO_FATAL_FAILURE(RecvSingleFD(sock.get(), &fd, &buf, 1));
+  tfd.reset(fd);
+}
+
+constexpr int kInfiniteTimeout = -1;
+constexpr struct itimerspec kDisarmed = {};
+constexpr struct itimerspec kOneHour = {.it_value = {.tv_sec = 3600}};
+
+// The tests below disable save after the timer fd was saved in flight. A save
+// after it is received would save it in the FD table.
+
+TEST(TimerfdInFlightTest, Close) {
+  FileDescriptor sock;
+  ASSERT_NO_FATAL_FAILURE(SaveInFlight(kOneHour, sock));
+  const DisableSave ds;
+  sock.reset();
+}
+
+TEST(TimerfdInFlightTest, Gettime) {
+  FileDescriptor sock, tfd;
+  ASSERT_NO_FATAL_FAILURE(SaveInFlight(kOneHour, sock));
+  const DisableSave ds;
+  ASSERT_NO_FATAL_FAILURE(ReceiveTimerfd(sock, tfd));
+  struct itimerspec its;
+  ASSERT_THAT(timerfd_gettime(tfd.get(), &its), SyscallSucceeds());
+  EXPECT_GT(absl::DurationFromTimespec(its.it_value), absl::ZeroDuration());
+  EXPECT_LE(absl::DurationFromTimespec(its.it_value), absl::Hours(1));
+}
+
+TEST(TimerfdInFlightTest, Settime) {
+  FileDescriptor sock, tfd;
+  ASSERT_NO_FATAL_FAILURE(SaveInFlight(kDisarmed, sock));
+  const DisableSave ds;
+  ASSERT_NO_FATAL_FAILURE(ReceiveTimerfd(sock, tfd));
+  const struct itimerspec its = {.it_value =
+                                     absl::ToTimespec(absl::Milliseconds(1))};
+  ASSERT_THAT(timerfd_settime(tfd.get(), 0, &its, nullptr), SyscallSucceeds());
+  struct pollfd pfd = {.fd = tfd.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, /*nfds=*/1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
+  uint64_t val;
+  ASSERT_THAT(ReadFd(tfd.get(), &val, sizeof(val)),
+              SyscallSucceedsWithValue(sizeof(val)));
+  EXPECT_EQ(val, 1);
+}
+
+// A timer that was armed before the save continues to expire after it.
+TEST(TimerfdInFlightTest, Expires) {
+  FileDescriptor sock, tfd;
+  const struct timespec period = absl::ToTimespec(absl::Milliseconds(100));
+  ASSERT_NO_FATAL_FAILURE(
+      SaveInFlight({.it_interval = period, .it_value = period}, sock));
+  const DisableSave ds;
+  ASSERT_NO_FATAL_FAILURE(ReceiveTimerfd(sock, tfd));
+  // Consume the expirations so far, which can be from before the save.
+  uint64_t val;
+  ASSERT_THAT(ReadFd(tfd.get(), &val, sizeof(val)),
+              ::testing::AnyOf(SyscallSucceedsWithValue(sizeof(val)),
+                               SyscallFailsWithErrno(EAGAIN)));
+  struct pollfd pfd = {.fd = tfd.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, /*nfds=*/1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLIN);
 }
 
 }  // namespace

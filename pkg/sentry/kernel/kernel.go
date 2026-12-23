@@ -178,6 +178,7 @@ type Kernel struct {
 	// See InitKernelArgs for the meaning of these fields.
 	featureSet           cpuid.FeatureSet
 	timekeeper           *Timekeeper
+	timerFDs             timerfd.Set
 	tasks                *TaskSet
 	rootUserNamespace    *auth.UserNamespace
 	rootNetworkNamespace *inet.Namespace
@@ -770,8 +771,8 @@ func (k *Kernel) quiescePausedAnd(ctx context.Context, f func() error) error {
 	defer fdnotifier.Resume()
 
 	// Stop time.
-	k.pauseTimeLocked(ctx)
-	defer k.resumeTimeLocked(ctx)
+	k.pauseTimeLocked()
+	defer k.resumeTimeLocked()
 
 	// Evict all evictable MemoryFile allocations.
 	k.mf.StartEvictions()
@@ -1694,7 +1695,7 @@ func (k *Kernel) Start() error {
 	// If k was created by LoadKernelFrom, timers were stopped during
 	// Kernel.SaveTo and need to be resumed. If k was created by NewKernel,
 	// this is a no-op.
-	k.resumeTimeLocked(k.SupervisorContext())
+	k.resumeTimeLocked()
 	k.tasks.mu.RLock()
 	ts := make([]*Task, 0, len(k.tasks.Root.tids))
 	for t := range k.tasks.Root.tids {
@@ -1711,6 +1712,11 @@ func (k *Kernel) Start() error {
 	return nil
 }
 
+// TimerFDs returns the set of all timer fds.
+func (k *Kernel) TimerFDs() *timerfd.Set {
+	return &k.timerFDs
+}
+
 // pauseTimeLocked pauses all Timers and Timekeeper updates.
 //
 // Preconditions: Any task goroutines running in k must be stopped.
@@ -1718,7 +1724,7 @@ func (k *Kernel) Start() error {
 // +checklocks:k.extMu
 // +checklocksexclude:k.runningTasksMu
 // +checklocksexclude:k.tasks.mu
-func (k *Kernel) pauseTimeLocked(ctx context.Context) {
+func (k *Kernel) pauseTimeLocked() {
 	// Since all task goroutines have been stopped by precondition, the CPU clock
 	// ticker should stop on its own; wait for it to do so, waking it up from
 	// sleeping between ticks if necessary.
@@ -1732,11 +1738,11 @@ func (k *Kernel) pauseTimeLocked(ctx context.Context) {
 	}
 	k.runningTasksMu.Unlock()
 
-	// By precondition, nothing else can be interacting with PIDNamespace.tids
-	// or FDTable.files, so we can iterate them without synchronization. (We
-	// can't hold the TaskSet mutex when pausing thread group timers because
-	// thread group timers call ThreadGroup.SendSignal, which takes the TaskSet
-	// mutex, while holding the Timer mutex.)
+	// By precondition, nothing else can be interacting with PIDNamespace.tids,
+	// so we can iterate it without synchronization. (We can't hold the TaskSet
+	// mutex when pausing thread group timers because thread group timers call
+	// ThreadGroup.SendSignal, which takes the TaskSet mutex, while holding the
+	// Timer mutex.)
 	for t := range k.tasks.Root.tids {
 		if t == t.tg.leader {
 			t.tg.itimerRealTimer.Pause()
@@ -1746,17 +1752,8 @@ func (k *Kernel) pauseTimeLocked(ctx context.Context) {
 			}
 			t.tg.timerMu.Unlock()
 		}
-		// This means we'll iterate FDTables shared by multiple tasks repeatedly,
-		// but ktime.Timer.Pause is idempotent so this is harmless.
-		if t.fdTable != nil {
-			t.fdTable.forEach(ctx, func(_ int32, fd *vfs.FileDescription, _ FDFlags) bool { // +checklocksignore
-				if tfd, ok := fd.Impl().(*timerfd.TimerFileDescription); ok {
-					tfd.PauseTimer()
-				}
-				return true
-			})
-		}
 	}
+	k.timerFDs.PauseTimers()
 	k.timekeeper.Pause()
 }
 
@@ -1767,7 +1764,7 @@ func (k *Kernel) pauseTimeLocked(ctx context.Context) {
 // Preconditions: Any task goroutines running in k must be stopped.
 //
 // +checklocks:k.extMu
-func (k *Kernel) resumeTimeLocked(ctx context.Context) {
+func (k *Kernel) resumeTimeLocked() {
 	// The CPU clock ticker will automatically resume as task goroutines resume
 	// execution.
 
@@ -1781,15 +1778,8 @@ func (k *Kernel) resumeTimeLocked(ctx context.Context) {
 			}
 			t.tg.timerMu.Unlock()
 		}
-		if t.fdTable != nil {
-			t.fdTable.forEach(ctx, func(_ int32, fd *vfs.FileDescription, _ FDFlags) bool { // +checklocksignore
-				if tfd, ok := fd.Impl().(*timerfd.TimerFileDescription); ok {
-					tfd.ResumeTimer()
-				}
-				return true
-			})
-		}
 	}
+	k.timerFDs.ResumeTimers()
 }
 
 // +checklocksexclude:k.runningTasksMu
