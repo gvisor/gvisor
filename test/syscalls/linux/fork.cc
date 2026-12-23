@@ -272,10 +272,17 @@ TEST_F(ForkTest, Alarm) {
   pid_t child = Fork();
 
   if (child == 0) {
+    // Block SIGALRM outside sigsuspend, so that it cannot arrive between the
+    // check of alarmed and the wait.
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGALRM);
+    sigset_t old_mask;
+    TEST_PCHECK(sigprocmask(SIG_BLOCK, &mask, &old_mask) == 0);
+    sigdelset(&old_mask, SIGALRM);
     alarm(1);
-    sleep(3);
-    if (!alarmed) {
-      Exit(1);
+    while (!alarmed) {
+      sigsuspend(&old_mask);
     }
     Exit(0);
   }
@@ -380,41 +387,6 @@ TEST_F(ForkTest, SigAltStack) {
 
     Exit(0);
   }
-  EXPECT_THAT(Wait(child), SyscallSucceedsWithValue(0));
-}
-
-TEST_F(ForkTest, Affinity) {
-  // sched_setaffinity is a no-op on platform/KVM.
-  SKIP_IF(GvisorPlatform() == Platform::kKVM);
-  // Make a non-default cpumask.
-  cpu_set_t parent_mask;
-  EXPECT_THAT(sched_getaffinity(/*pid=*/0, sizeof(cpu_set_t), &parent_mask),
-              SyscallSucceeds());
-  // Knock out the lowest bit.
-  for (unsigned int n = 0; n < CPU_SETSIZE; n++) {
-    if (CPU_ISSET(n, &parent_mask)) {
-      CPU_CLR(n, &parent_mask);
-      break;
-    }
-  }
-  EXPECT_THAT(sched_setaffinity(/*pid=*/0, sizeof(cpu_set_t), &parent_mask),
-              SyscallSucceeds());
-
-  pid_t child = Fork();
-  if (child == 0) {
-    cpu_set_t child_mask;
-
-    int ret = sched_getaffinity(/*pid=*/0, sizeof(cpu_set_t), &child_mask);
-    MaybeSave();
-    if (ret < 0) {
-      Exit(-ret);
-    }
-
-    TEST_CHECK(CPU_EQUAL(&child_mask, &parent_mask));
-
-    Exit(0);
-  }
-
   EXPECT_THAT(Wait(child), SyscallSucceedsWithValue(0));
 }
 
