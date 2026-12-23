@@ -15,28 +15,29 @@
 #include "test/syscalls/linux/base_poll_test.h"
 
 #include <signal.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
-#include <syscall.h>
 #include <unistd.h>
 
-#include <memory>
+#include <functional>
+#include <future>  // NOLINT: std::promise
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/memory/memory.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 #include "test/util/logging.h"
+#include "test/util/proc_util.h"
+#include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
 
-static volatile int timer_fired = 0;
-static void SigAlarmHandler(int, siginfo_t*, void*) { timer_fired = 1; }
+static volatile sig_atomic_t signal_handled = 0;
+static void SigAlarmHandler(int, siginfo_t*, void*) { signal_handled = 1; }
 
 BasePollTest::BasePollTest() {
+  signal_handled = 0;
   // Register our SIGALRM handler, but save the original so we can restore in
   // the destructor.
   struct sigaction sa = {};
@@ -46,25 +47,23 @@ BasePollTest::BasePollTest() {
 }
 
 BasePollTest::~BasePollTest() {
-  ClearTimer();
   TEST_PCHECK(sigaction(SIGALRM, &original_alarm_sa_, nullptr) == 0);
 }
 
-void BasePollTest::SetTimer(absl::Duration duration) {
-  pid_t tgid = getpid();
-  pid_t tid = gettid();
-  ClearTimer();
-
-  // Create a new timer thread.
-  timer_ = std::make_unique<TimerThread>(absl::Now() + duration, tgid, tid);
+void BasePollTest::SignalOnceBlocked(std::function<void()> f) {
+  // A save restarts the blocked call, so the signal could arrive while the
+  // thread is not blocked.
+  const DisableSave ds;
+  std::promise<pid_t> tid;
+  const auto thread = StartBlockedThread([&] {
+    tid.set_value(gettid());
+    f();
+  });
+  EXPECT_THAT(tgkill(getpid(), tid.get_future().get(), SIGALRM),
+              SyscallSucceeds());
 }
 
-bool BasePollTest::TimerFired() const { return timer_fired; }
-
-void BasePollTest::ClearTimer() {
-  timer_.reset();
-  timer_fired = 0;
-}
+bool BasePollTest::SignalHandled() const { return signal_handled != 0; }
 
 }  // namespace testing
 }  // namespace gvisor

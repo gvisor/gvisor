@@ -16,20 +16,25 @@
 #include <signal.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <ctime>
+#include <future>  // NOLINT: std::promise
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/base_poll_test.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/save_util.h"
 #include "test/util/signal_util.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -84,12 +89,12 @@ TEST_F(PpollTest, ZeroTimeout) {
 // If random S/R interrupts the ppoll, SIGALRM may be delivered before ppoll
 // restarts, causing the ppoll to hang forever.
 TEST_F(PpollTest, NoTimeout) {
-  // When there's no timeout, ppoll may never return so set a timer.
-  SetTimer(absl::Milliseconds(100));
-  // See that we get interrupted by the timer.
-  ASSERT_THAT(syscallPpoll(nullptr, 0, nullptr, nullptr, 0),
-              SyscallFailsWithErrno(EINTR));
-  EXPECT_TRUE(TimerFired());
+  // When there's no timeout, only a signal ends the call.
+  SignalOnceBlocked([&] {
+    EXPECT_THAT(syscallPpoll(nullptr, 0, nullptr, nullptr, 0),
+                SyscallFailsWithErrno(EINTR));
+    EXPECT_TRUE(SignalHandled());
+  });
 }
 
 TEST_F(PpollTest, InvalidTimeoutNegative) {
@@ -115,46 +120,79 @@ TEST_F(PpollTest, InvalidMaskSize) {
 // Verify that signals blocked by the ppoll mask (that would otherwise be
 // allowed) do not interrupt ppoll.
 TEST_F(PpollTest, SignalMaskBlocksSignal) {
-  absl::Duration duration(absl::Seconds(30));
-  struct timespec timeout = absl::ToTimespec(duration);
-  absl::Duration timer_duration(absl::Seconds(10));
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
 
-  // Call with a mask that blocks SIGALRM. See that ppoll is not interrupted
-  // (i.e. returns 0) and that upon completion, the timer has fired.
   sigset_t mask;
   ASSERT_THAT(sigprocmask(0, nullptr, &mask), SyscallSucceeds());
-  TEST_PCHECK(sigaddset(&mask, SIGALRM) == 0);
-  SetTimer(timer_duration);
-  MaybeSave();
-  ASSERT_FALSE(TimerFired());
-  ASSERT_THAT(syscallPpoll(nullptr, 0, &timeout, &mask, kSigsetSize),
-              SyscallSucceeds());
-  EXPECT_TRUE(TimerFired());
-  EXPECT_EQ(absl::DurationFromTimespec(timeout), absl::Duration());
+  ASSERT_THAT(sigaddset(&mask, SIGALRM), SyscallSucceeds());
+
+  // A save restarts the blocked call, and the restart can run the handler
+  // early.
+  const DisableSave ds;
+  std::promise<pid_t> tid_promise;
+  const auto thread = StartBlockedThread([&] {
+    tid_promise.set_value(gettid());
+    struct pollfd poll_fd = {.fd = rfd.get(), .events = POLLIN};
+    EXPECT_THAT(syscallPpoll(&poll_fd, /*nfds=*/1, /*timeout_ts=*/nullptr,
+                             &mask, kSigsetSize),
+                SyscallSucceedsWithValue(1));
+    // The return from ppoll restores the mask, which allows the signal.
+    EXPECT_TRUE(SignalHandled());
+  });
+  const pid_t tid = tid_promise.get_future().get();
+  EXPECT_THAT(tgkill(getpid(), tid, SIGALRM), SyscallSucceeds());
+
+  // The signal must not end the call. If it does, this usually sees that the
+  // thread has exited.
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid));
+  EXPECT_FALSE(SignalHandled());
+
+  // Only data ends the call.
+  EXPECT_THAT(WriteFd(wfd.get(), "a", 1), SyscallSucceedsWithValue(1));
+}
+
+// Verify that a pending signal that the ppoll mask blocks does not end ppoll
+// before its timeout.
+TEST_F(PpollTest, SignalMaskBlocksPendingSignal) {
+  {
+    // Block SIGALRM, so that it stays pending.
+    const auto cleanup =
+        ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, SIGALRM));
+    ASSERT_THAT(tgkill(getpid(), gettid(), SIGALRM), SyscallSucceeds());
+
+    sigset_t mask;
+    ASSERT_THAT(sigprocmask(0, nullptr, &mask), SyscallSucceeds());
+    struct timespec timeout = absl::ToTimespec(absl::Milliseconds(10));
+    ASSERT_THAT(syscallPpoll(nullptr, 0, &timeout, &mask, kSigsetSize),
+                SyscallSucceedsWithValue(0));
+    EXPECT_FALSE(SignalHandled());
+    EXPECT_EQ(absl::DurationFromTimespec(timeout), absl::ZeroDuration());
+  }
+  EXPECT_TRUE(SignalHandled());
 }
 
 // Verify that signals allowed by the ppoll mask (that would otherwise be
 // blocked) interrupt ppoll.
 TEST_F(PpollTest, SignalMaskAllowsSignal) {
-  absl::Duration duration(absl::Seconds(30));
-  struct timespec timeout = absl::ToTimespec(duration);
-  absl::Duration timer_duration(absl::Seconds(10));
-
   sigset_t mask;
   ASSERT_THAT(sigprocmask(0, nullptr, &mask), SyscallSucceeds());
 
-  // Block SIGALRM.
-  auto cleanup =
+  // Block SIGALRM. The thread below inherits this mask.
+  const auto cleanup =
       ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, SIGALRM));
 
   // Call with a mask that unblocks SIGALRM. See that ppoll is interrupted.
-  SetTimer(timer_duration);
-  MaybeSave();
-  ASSERT_FALSE(TimerFired());
-  ASSERT_THAT(syscallPpoll(nullptr, 0, &timeout, &mask, kSigsetSize),
-              SyscallFailsWithErrno(EINTR));
-  EXPECT_TRUE(TimerFired());
-  EXPECT_GT(absl::DurationFromTimespec(timeout), absl::Duration());
+  struct timespec timeout = absl::ToTimespec(kNeverExpires);
+  SignalOnceBlocked([&] {
+    EXPECT_FALSE(SignalHandled());
+    EXPECT_THAT(syscallPpoll(nullptr, 0, &timeout, &mask, kSigsetSize),
+                SyscallFailsWithErrno(EINTR));
+    EXPECT_TRUE(SignalHandled());
+  });
+  EXPECT_GT(absl::DurationFromTimespec(timeout), absl::ZeroDuration());
 }
 
 }  // namespace

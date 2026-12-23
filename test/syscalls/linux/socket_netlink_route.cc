@@ -71,7 +71,6 @@
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
-#include "test/util/timer_util.h"
 
 // Tests for NETLINK_ROUTE sockets.
 
@@ -699,7 +698,8 @@ TEST(NetlinkRouteTest, LinkChangeMulticast) {
     bool notified = false;
     unsigned int change = 0;
     struct pollfd pfd = {.fd = listener.get(), .events = POLLIN};
-    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+                SyscallSucceedsWithValue(1));
     ASSERT_NO_ERRNO(NetlinkResponse(
         listener,
         [&](const struct nlmsghdr* hdr) {
@@ -4080,10 +4080,8 @@ TEST(NetlinkRouteTest, VethOperStateUpWhenBothEndsUp) {
   // Linux's workqueue updates IFLA_OPERSTATE after carrier changes, so an
   // IFF_UP acknowledgement can precede IF_OPER_UP.
   // https://github.com/torvalds/linux/blob/e5f0a698b/Documentation/networking/operstates.rst#L132-L147
-  MonotonicTimer timer;
-  timer.Start();
-  uint8_t operstate = IF_OPER_UNKNOWN;
-  do {
+  while (true) {
+    uint8_t operstate = IF_OPER_UNKNOWN;
     bool found = false;
     ASSERT_NO_ERRNO(NetlinkRequestResponse(
         fd, &get, sizeof(get),
@@ -4102,8 +4100,7 @@ TEST(NetlinkRouteTest, VethOperStateUpWhenBothEndsUp) {
       break;
     }
     absl::SleepFor(absl::Milliseconds(10));
-  } while (timer.Duration() < absl::Seconds(5));
-  EXPECT_EQ(operstate, IF_OPER_UP);
+  }
 }
 
 TEST(NetlinkRouteTest, VethAddShortPeerIfInfoMsg) {
@@ -4246,14 +4243,13 @@ PosixErrorOr<bool> Bindable(const struct sockaddr_in6& addr) {
 // Waits until a socket can bind to addr. On Linux, duplicate address detection
 // takes a few seconds. gVisor does not run it.
 PosixError WaitBindable(const struct sockaddr_in6& addr) {
-  for (int i = 0; i < 100; ++i) {
+  while (true) {
     ASSIGN_OR_RETURN_ERRNO(bool bindable, Bindable(addr));
     if (bindable) {
       return NoError();
     }
     absl::SleepFor(absl::Milliseconds(100));
   }
-  return PosixError(ETIMEDOUT, "address did not become bindable");
 }
 
 // Like Linux, bringing a veth interface up assigns it an EUI-64 IPv6 link-local
@@ -5096,8 +5092,7 @@ TEST(NetlinkRouteTest, LinkMulticastGroupBasic) {
     SCOPED_TRACE(std::string(tc.name) + " " + tc.event_name);
 
     struct pollfd pfd = {.fd = tc.nlsk->get(), .events = POLLIN};
-    constexpr int kPollTimeoutMs = 1000;
-    int poll_ret = RetryEINTR(poll)(&pfd, 1, kPollTimeoutMs);
+    int poll_ret = RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout);
     ASSERT_EQ(poll_ret, 1);
 
     bool got_msg = false;
@@ -6047,15 +6042,14 @@ TEST(NetlinkRouteTest, LinkMulticastGroupNamespaced) {
   EXPECT_NO_ERRNO(NetlinkRequestAckOrError(control_nlsk, kSeq, &set_netns_req,
                                            set_netns_req.hdr.nlmsg_len));
 
-  constexpr int kPollTimeoutMs = 1000;
   bool got_msg = false;
   // We expect an RTM_DELINK message for veth2 in the outer netns socket.
-  // But an RTM_NEWLINK is also expected for veth1 because its peer was moved.
-  // Hence the two attempts. N.B. gVisor does not send the RTM_NEWLINK because
+  // But an RTM_NEWLINK can also come first, for veth1 because its peer was
+  // moved. Hence the loop. N.B. gVisor does not send the RTM_NEWLINK because
   // IFLA_LINK_NETNSID is not yet supported.
-  for (int i = 0; i < 2; ++i) {
+  while (!got_msg) {
     struct pollfd pfd = {.fd = outer_nlsk.get(), .events = POLLIN};
-    ASSERT_EQ(RetryEINTR(poll)(&pfd, 1, kPollTimeoutMs), 1)
+    ASSERT_EQ(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout), 1)
         << "outer_nlsk: Did not get veth2 DELLINK";
 
     ASSERT_NO_ERRNO(NetlinkResponse(
@@ -6069,14 +6063,12 @@ TEST(NetlinkRouteTest, LinkMulticastGroupNamespaced) {
           got_msg = true;
         },
         /*expect_nlmsgerr=*/false));
-    if (got_msg) break;
   }
-  EXPECT_TRUE(got_msg) << "outer_nlsk: Did not get veth2 DELLINK";
 
   // We expect an RTM_NEWLINK message for veth2 in the inner netns socket.
   {
     struct pollfd pfd = {.fd = inner_nlsk.get(), .events = POLLIN};
-    ASSERT_EQ(RetryEINTR(poll)(&pfd, 1, kPollTimeoutMs), 1)
+    ASSERT_EQ(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout), 1)
         << "inner_nlsk: Did not get veth2 NEWLINK";
 
     bool got_msg = false;
@@ -6267,9 +6259,8 @@ TEST(NetlinkRouteTest, LinkMulticastGroupUserToUserSend) {
   ASSERT_THAT(RetryEINTR(sendmsg)(nlsk_send.get(), &msg, 0), SyscallSucceeds());
 
   // And verify we received a response from the kernel.
-  constexpr int kPollTimeoutMs = 1000;
   struct pollfd pfd = {.fd = nlsk_send.get(), .events = POLLIN};
-  ASSERT_EQ(RetryEINTR(poll)(&pfd, 1, kPollTimeoutMs), 1)
+  ASSERT_EQ(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout), 1)
       << "nlsk_send: Did not get the expected unicast from the kernel.";
   bool got_msg = false;
   ASSERT_NO_ERRNO(NetlinkResponse(
@@ -6296,12 +6287,13 @@ TEST(NetlinkRouteTest, LinkMulticastGroupUserToUserSend) {
   });
 
   // Verify that the RTM_SETLINK we sent was also received by the RTMGRP_LINK
-  // subscriber. We also expect an RTM_NEWLINK message from the kernel. Hence
-  // the two attempts.
+  // subscriber. An RTM_NEWLINK message from the kernel can also come first.
+  // Hence the loop.
   bool got_user_msg = false;
-  for (int i = 0; i < 2; ++i) {
+  while (!got_user_msg) {
     struct pollfd pfd2 = {.fd = nlsk_recv.get(), .events = POLLIN};
-    if (RetryEINTR(poll)(&pfd2, 1, kPollTimeoutMs) < 1) break;
+    ASSERT_THAT(RetryEINTR(poll)(&pfd2, 1, kInfiniteTimeout),
+                SyscallSucceedsWithValue(1));
 
     char control[CMSG_SPACE(sizeof(struct ucred))] = {};
     constexpr size_t kBufferSize = 4096;
@@ -6351,8 +6343,6 @@ TEST(NetlinkRouteTest, LinkMulticastGroupUserToUserSend) {
       got_user_msg = true;
     }
   }
-  EXPECT_TRUE(got_user_msg) << "RTMGRP_LINK subscriber did not receive the "
-                               "expected RTM_SETLINK message.";
 }
 
 TEST(NetlinkRouteTest, LinkMulticastGroupCapNetAdmin) {
@@ -6438,31 +6428,39 @@ TEST(NetlinkRouteTest, LinkMulticastGroupNoSelfBroadcast) {
   ASSERT_THAT(RetryEINTR(sendmsg)(nlsk_send.get(), &msg, 0), SyscallSucceeds());
 
   // The sender should only receive the kernel's response, not its own
-  // broadcast.
-  constexpr int kPollTimeoutMs = 500;
+  // broadcast. Wait for the response, then check that nothing else arrives.
+  const auto check_message = [](const struct nlmsghdr* hdr) {
+    ASSERT_NE(hdr->nlmsg_type, RTM_GETLINK);  // No self-broadcast.
+  };
   bool got_response = false;
-  for (int i = 0; i < 2; ++i) {
+  while (!got_response) {
     struct pollfd pfd = {.fd = nlsk_send.get(), .events = POLLIN};
-    if (RetryEINTR(poll)(&pfd, 1, kPollTimeoutMs) != 1) {
-      break;
-    }
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+                SyscallSucceedsWithValue(1));
     ASSERT_NO_ERRNO(NetlinkResponse(
         nlsk_send,
         [&](const struct nlmsghdr* hdr) {
-          ASSERT_NE(hdr->nlmsg_type, RTM_GETLINK);  // No self-broadcast.
+          check_message(hdr);
           if (hdr->nlmsg_type == RTM_NEWLINK) {
             got_response = true;
           }
         },
         /*expect_nlmsgerr=*/false));
   }
-  EXPECT_TRUE(got_response) << "Did not get a response from the kernel.";
+  {
+    constexpr int kNoMessageTimeoutMs = 500;
+    struct pollfd pfd = {.fd = nlsk_send.get(), .events = POLLIN};
+    if (RetryEINTR(poll)(&pfd, 1, kNoMessageTimeoutMs) == 1) {
+      ASSERT_NO_ERRNO(
+          NetlinkResponse(nlsk_send, check_message, /*expect_nlmsgerr=*/false));
+    }
+  }
 
   // Whereas the bystander RTMGRP_LINK subscriber should get the broadcast.
   bool got_broadcast = false;
   {
     struct pollfd pfd = {.fd = nlsk_recv.get(), .events = POLLIN};
-    ASSERT_EQ(RetryEINTR(poll)(&pfd, 1, kPollTimeoutMs), 1)
+    ASSERT_EQ(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout), 1)
         << "RTMGRP_LINK subscriber did not get the broadcast.";
     ASSERT_NO_ERRNO(NetlinkResponse(
         nlsk_recv,

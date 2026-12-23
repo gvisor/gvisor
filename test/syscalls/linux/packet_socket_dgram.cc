@@ -81,7 +81,8 @@ using ::testing::Eq;
 
 constexpr std::string_view kMessage = "soweoneul malhaebwa";
 constexpr in_port_t kPort = 0x409c;  // htons(40000)
-constexpr int kTimeoutMS = 60 * 1000;
+// How long a test waits to show that no packet arrives.
+constexpr int kNoPacketTimeoutMS = 60 * 1000;
 
 //
 // "Cooked" tests. Cooked AF_PACKET sockets do not contain link layer
@@ -117,7 +118,7 @@ TEST(BasicCookedPacketTest, WrongType) {
   struct pollfd pfd = {};
   pfd.fd = sock.get();
   pfd.events = POLLIN;
-  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, kTimeoutMS),
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, kNoPacketTimeoutMS),
               SyscallSucceedsWithValue(0));
 }
 
@@ -180,7 +181,7 @@ void ReceiveMessage(int sock, int ifindex) {
   struct pollfd pfd = {};
   pfd.fd = sock;
   pfd.events = POLLIN;
-  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, kTimeoutMS),
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Read and verify the data.
@@ -316,11 +317,11 @@ TEST_P(CookedPacketTest, Send) {
   struct pollfd pfd = {};
   pfd.fd = udp_sock.get();
   pfd.events = POLLIN;
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kTimeoutMS),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   pfd.fd = socket_;
   pfd.events = POLLIN;
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kTimeoutMS),
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Receive on the packet socket.
@@ -443,7 +444,7 @@ TEST_P(CookedPacketTest, BindDrop) {
   struct pollfd pfd = {};
   pfd.fd = socket_;
   pfd.events = POLLIN;
-  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, kTimeoutMS),
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, kNoPacketTimeoutMS),
               SyscallSucceedsWithValue(0));
 }
 
@@ -514,7 +515,7 @@ TEST_P(CookedPacketTest, ReceiveOutbound) {
   struct pollfd pfd = {};
   pfd.fd = socket_;
   pfd.events = POLLIN;
-  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, kTimeoutMS),
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Now read and check that the packet is the one we just sent.

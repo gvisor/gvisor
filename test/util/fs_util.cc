@@ -417,21 +417,13 @@ PosixError DirContains(absl::string_view path,
 PosixError EventuallyDirContains(absl::string_view path,
                                  const std::vector<std::string>& expect,
                                  const std::vector<std::string>& exclude) {
-  constexpr int kRetryCount = 100;
-  const absl::Duration kRetryDelay = absl::Milliseconds(100);
-
-  for (int i = 0; i < kRetryCount; ++i) {
-    auto res = DirContains(path, expect, exclude);
-    if (res.ok()) {
-      return res;
+  while (true) {
+    PosixError err = DirContains(path, expect, exclude);
+    if (err.errno_value() != ENOENT) {
+      return err;
     }
-    if (i < kRetryCount - 1) {
-      // Sleep if this isn't the final iteration.
-      absl::SleepFor(kRetryDelay);
-    }
+    absl::SleepFor(absl::Milliseconds(100));
   }
-  return PosixError(ETIMEDOUT,
-                    "Timed out while waiting for directory to contain files ");
 }
 
 PosixError RecursivelyDelete(absl::string_view path, int* undeleted_dirs,

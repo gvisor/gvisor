@@ -361,7 +361,8 @@ TEST(SymlinkTest, FollowUpdatesATime) {
   // Lstat the symlink again, and check that atime is updated.
   struct stat st_after_follow;
   ASSERT_THAT(lstat(link.c_str(), &st_after_follow), SyscallSucceeds());
-  EXPECT_LT(st_before_follow.st_atime, st_after_follow.st_atime);
+  EXPECT_LT(absl::TimeFromTimespec(st_before_follow.st_atim),
+            absl::TimeFromTimespec(st_after_follow.st_atim));
 }
 
 TEST(SymlinkTest, SymlinkAtEmptyPath) {
