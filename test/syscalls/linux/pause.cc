@@ -77,10 +77,15 @@ TEST(PauseTest, OnlyReturnsWhenSignalHandled) {
   ASSERT_THAT(tgkill(getpid(), child_tid, SIGUSR1), SyscallSucceeds());
   absl::SleepFor(absl::Seconds(3));
 
-  // The child should be woken by SIGUSR2.
+  // The child should be woken by SIGUSR2. A signal that arrives before the
+  // child is in pause() does not wake it, so send the signal until it wakes.
   sent_signal.store(SIGUSR2);
-  ASSERT_THAT(tgkill(getpid(), child_tid, SIGUSR2), SyscallSucceeds());
-  absl::SleepFor(absl::Seconds(3));
+  while (waking_signal.load() == 0) {
+    ASSERT_THAT(
+        tgkill(getpid(), child_tid, SIGUSR2),
+        ::testing::AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(ESRCH)));
+    absl::SleepFor(absl::Milliseconds(10));
+  }
 
   EXPECT_EQ(SIGUSR2, waking_signal.load());
 }
