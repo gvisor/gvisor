@@ -76,6 +76,11 @@ func (p *PtraceRegs) StackPointer() uint64 {
 	return p.Sp
 }
 
+// SetInstructionPointer sets the instruction pointer to the specified value.
+func (p *PtraceRegs) SetInstructionPointer(ip uint64) {
+	p.Pc = ip
+}
+
 // SetStackPointer sets the stack pointer to the specified value.
 func (p *PtraceRegs) SetStackPointer(sp uint64) {
 	p.Sp = sp

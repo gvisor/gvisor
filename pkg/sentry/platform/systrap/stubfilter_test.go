@@ -752,20 +752,8 @@ func newTestStubFrom(t *testing.T, create func() (*thread, error)) *thread {
 	t.Cleanup(func() {
 		// The stub may be in any state, including ptrace exit stop
 		// (that `thread.wait` may already have consumed) or reaped,
-		// so do not use `thread.destroy`. Resume before each wait,
-		// as stopped stubs may have no new event.
-		unix.Kill(int(th.tgid), unix.SIGKILL)
-		for {
-			unix.PtraceCont(int(th.tid), 0)
-			var status unix.WaitStatus
-			_, err := unix.Wait4(int(th.tid), &status, unix.WALL, nil)
-			if err == unix.EINTR {
-				continue
-			}
-			if err != nil || status.Exited() || status.Signaled() {
-				return
-			}
-		}
+		// so do not use `thread.destroy`.
+		th.killAndReap()
 	})
 	return th
 }
@@ -789,29 +777,33 @@ func TestInjectedSyscallRejected(t *testing.T) {
 	}
 }
 
-// TestInjectedSyscallOtherSIGSYS checks that `SIGSYS` from another sender
-// (tgkill) is correctly dropped.
-func TestInjectedSyscallOtherSIGSYS(t *testing.T) {
-	th := newTestStub(t)
-	if err := unix.Tgkill(int(th.tgid), int(th.tid), unix.SIGSYS); err != nil {
-		t.Fatalf("cannot send SIGSYS: %v", err)
-	}
-	pid, err := th.syscallIgnoreInterrupt(&th.initRegs, unix.SYS_GETPID)
-	if err != nil {
-		t.Fatalf("cannot inject getpid after a SIGSYS from tgkill: %v", err)
-	}
-	if want := uintptr(th.tgid); pid != want {
-		t.Errorf("injected getpid: got %d, want %d", pid, want)
-	}
-	// The SIGSYS must have been delivered (and dropped) during the system call.
-	fields := procStatus(t, fmt.Sprint(th.tid))
-	for _, k := range []string{"SigPnd", "ShdPnd"} {
-		mask, err := strconv.ParseUint(fields[k], 16, 64)
-		if err != nil {
-			t.Fatalf("cannot parse %s: %v", k, err)
-		}
-		if mask&(1<<(unix.SIGSYS-1)) != 0 {
-			t.Errorf("SIGSYS is still pending in %s", k)
-		}
+// TestInjectedSyscallOtherSignal checks that a signal from another sender
+// (tgkill) is dropped and does not fail an injected system call.
+func TestInjectedSyscallOtherSignal(t *testing.T) {
+	for _, sig := range []unix.Signal{unix.SIGSYS, unix.SIGSEGV} {
+		t.Run(unix.SignalName(sig), func(t *testing.T) {
+			th := newTestStub(t)
+			if err := unix.Tgkill(int(th.tgid), int(th.tid), sig); err != nil {
+				t.Fatalf("cannot send signal: %v", err)
+			}
+			pid, err := th.syscallIgnoreInterrupt(&th.initRegs, unix.SYS_GETPID)
+			if err != nil {
+				t.Fatalf("cannot inject getpid after a signal from tgkill: %v", err)
+			}
+			if want := uintptr(th.tgid); pid != want {
+				t.Errorf("injected getpid: got %d, want %d", pid, want)
+			}
+			// The signal must have been delivered (and dropped) during the system call.
+			fields := procStatus(t, fmt.Sprint(th.tid))
+			for _, k := range []string{"SigPnd", "ShdPnd"} {
+				mask, err := strconv.ParseUint(fields[k], 16, 64)
+				if err != nil {
+					t.Fatalf("cannot parse %s: %v", k, err)
+				}
+				if mask&(1<<(sig-1)) != 0 {
+					t.Errorf("signal is still pending in %s", k)
+				}
+			}
+		})
 	}
 }
