@@ -27,6 +27,7 @@ go_library(
         "//pkg/abi/linux",
         "//pkg/aio",
         "//pkg/atomicbitops",
+        "//pkg/fsutil",
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/memutil",

@@ -15,8 +15,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/falloc.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -26,6 +28,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cstdint>
 #include <ctime>
 
 #include "gmock/gmock.h"
@@ -37,10 +41,14 @@
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/logging.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -261,6 +269,81 @@ TEST_F(AllocateTest, FallocateOtherFDs) {
   EXPECT_THAT(fallocate(pipefds[1], 0, 0, 10), SyscallFailsWithErrno(ESPIPE));
   close(pipefds[0]);
   close(pipefds[1]);
+}
+
+// Long enough that a signal can arrive while fallocate(2) runs.
+constexpr off_t kSignalTestLength = 8 << 20;
+
+// Caught signals do not interrupt fallocate(2) on tmpfs, even if their default
+// action terminates the process.
+TEST(FallocateSignalTest, TmpfsNotInterruptedByCaughtSignal) {
+  if (!IsRunningOnGvisor()) {
+    // Linux before 6.11 fails with EINTR for any pending signal.
+    const KernelVersion version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    SKIP_IF(version.major < 6 || (version.major == 6 && version.minor < 11));
+  }
+
+  const FileDescriptor fd(memfd_create("fallocate", MFD_CLOEXEC));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+  // The value of each signal points to this struct.
+  struct Handled {
+    // The signal handler writes to this eventfd.
+    const FileDescriptor event;
+    // The number of handled signals. Only this thread, which runs the signal
+    // handler, accesses it.
+    volatile sig_atomic_t count;
+  };
+  Handled handled = {
+      .event = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD()),
+      .count = 0,
+  };
+  struct sigaction sa = {};
+  sa.sa_flags = SA_SIGINFO;
+  sa.sa_sigaction = +[](int, siginfo_t* info, void*) {
+    Handled& handled = *static_cast<Handled*>(info->si_value.sival_ptr);
+    handled.count = handled.count + 1;
+    const uint64_t val = 1;
+    TEST_PCHECK(write(handled.event.get(), &val, sizeof(val)) == sizeof(val));
+  };
+  const auto cleanup_sa =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGTERM, sa));
+  const auto cleanup_mask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, SIGTERM));
+
+  // Send signals to this thread while it calls fallocate(2). Send each signal
+  // only after the handler ran for the previous one, so that the signals do
+  // not keep this thread from making progress.
+  const pthread_t target = pthread_self();
+  std::atomic<bool> done(false);
+  ScopedThread signaler([&] {
+    while (!done.load()) {
+      const sigval value = {.sival_ptr = &handled};
+      TEST_CHECK(pthread_sigqueue(target, SIGTERM, value) == 0);
+      uint64_t val;
+      TEST_PCHECK(ReadFd(handled.event.get(), &val, sizeof(val)) ==
+                  sizeof(val));
+    }
+  });
+  const auto cleanup_signaler = Cleanup([&] {
+    done.store(true);
+    signaler.Join();
+  });
+
+  // Count only the calls during which the handler ran: the signaler can send
+  // any number of signals before the first call. Save/restore tests can save at
+  // each syscall, so require fewer calls there.
+  const int min_signaled_calls = IsRunningWithSaveRestore() ? 5 : 20;
+  for (int signaled_calls = 0; signaled_calls < min_signaled_calls;) {
+    const sig_atomic_t count_before = handled.count;
+    // Do not retry on EINTR: that is the failure that this test checks for.
+    ASSERT_THAT(syscall(__NR_fallocate, fd.get(), 0, 0, kSignalTestLength),
+                SyscallSucceeds());
+    if (handled.count != count_before) {
+      signaled_calls++;
+    }
+    ASSERT_THAT(ftruncate(fd.get(), 0), SyscallSucceeds());
+  }
 }
 
 }  // namespace

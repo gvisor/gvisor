@@ -125,14 +125,27 @@ func (t *Task) killedLocked() bool {
 	return linux.SignalSet(t.pendingSignals.pendingSet.RacyLoad())&linux.SignalSetOf(linux.SIGKILL) != 0
 }
 
-// FatalSignalPending returns true if t has a SIGKILL pending, or an unblocked
-// pending signal whose delivery will terminate t's thread group. In Linux,
-// kernel/signal.c:complete_signal() converts the latter into SIGKILL when the
-// signal is sent, so FatalSignalPending is analogous to Linux's
-// fatal_signal_pending().
+// FatalSignalPending implements context.Blocker.FatalSignalPending.
 //
 // Preconditions: The caller must be running on the task goroutine.
 func (t *Task) FatalSignalPending() bool {
+	if t.fatalSignalPending() {
+		return true
+	}
+	// Indicate that t's task goroutine is still responsive (i.e. reset the
+	// watchdog timer).
+	t.touchGostateTime()
+	return false
+}
+
+// fatalSignalPending returns true if t has a SIGKILL pending, or an unblocked
+// pending signal whose delivery will terminate t's thread group. In Linux,
+// kernel/signal.c:complete_signal() converts the latter into SIGKILL when the
+// signal is sent, so fatalSignalPending is analogous to Linux's
+// fatal_signal_pending().
+//
+// Preconditions: The caller must be running on the task goroutine.
+func (t *Task) fatalSignalPending() bool {
 	if t.killed() {
 		return true
 	}
