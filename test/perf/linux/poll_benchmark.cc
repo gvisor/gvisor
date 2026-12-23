@@ -13,6 +13,8 @@
 // limitations under the License.
 
 #include <sys/poll.h>
+#include <sys/timerfd.h>
+#include <time.h>
 
 #include <cstdint>
 #include <utility>
@@ -79,6 +81,41 @@ void BM_PollAllEvents(benchmark::State& state) {
 }
 
 BENCHMARK(BM_PollAllEvents)->Range(/*start=*/2, /*limit=*/1024);
+
+// Polls state.range(1) timer fds that are disarmed (state.range(0) == 0), or
+// armed to expire in one hour, with a relative expiration time on
+// CLOCK_MONOTONIC (state.range(0) == 1) or an absolute expiration time on
+// CLOCK_REALTIME (state.range(0) == 2).
+void BM_PollTimerfd(benchmark::State& state) {
+  const int fds_per_poll = state.range(1);
+  const bool realtime = state.range(0) == 2;
+  const int clock = realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC;
+  const int flags = realtime ? TFD_TIMER_ABSTIME : 0;
+  struct itimerspec its = {.it_value = {.tv_sec = 3600}};
+  if (realtime) {
+    struct timespec now;
+    ASSERT_THAT(clock_gettime(CLOCK_REALTIME, &now), SyscallSucceeds());
+    its.it_value.tv_sec += now.tv_sec;
+    its.it_value.tv_nsec = now.tv_nsec;
+  }
+  std::vector<FileDescriptor> timer_fds;
+  std::vector<pollfd> poll_fds;
+  for (int i = 0; i < fds_per_poll; ++i) {
+    FileDescriptor tfd(timerfd_create(clock, 0));
+    ASSERT_THAT(tfd.get(), SyscallSucceeds());
+    if (state.range(0) != 0) {
+      ASSERT_THAT(timerfd_settime(tfd.get(), flags, &its, nullptr),
+                  SyscallSucceeds());
+    }
+    poll_fds.push_back(pollfd{.fd = tfd.get(), .events = POLLIN});
+    timer_fds.push_back(std::move(tfd));
+  }
+  for (auto _ : state) {
+    EXPECT_EQ(poll(poll_fds.data(), poll_fds.size(), 0), 0);
+  }
+}
+
+BENCHMARK(BM_PollTimerfd)->ArgsProduct({{0, 1, 2}, {2, 64, 1024}});
 
 }  // namespace
 

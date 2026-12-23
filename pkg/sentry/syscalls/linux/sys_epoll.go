@@ -181,10 +181,13 @@ func waitEpoll(t *kernel.Task, epfd int32, eventsAddr hostarch.Addr, maxEvents i
 				haveDeadline = true
 			}
 			if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
-				if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-					err = nil
+				if !linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+					return 0, nil, err
 				}
-				return 0, nil, err
+				// Read once more, to report events that happened no later
+				// than the timeout.
+				ep.UpdateEvents()
+				timeoutInNanos = 0
 			}
 		}
 	}

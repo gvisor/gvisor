@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -24,16 +25,23 @@
 #include <sys/eventfd.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <ios>
+#include <string>
+#include <tuple>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
+#include "test/syscalls/linux/base_poll_test.h"
+#include "test/util/cleanup.h"
 #include "test/util/epoll_util.h"
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
@@ -1034,6 +1042,113 @@ TEST(EpollTest, ExclusiveInterestReportsEPOLLIN) {
               SyscallSucceedsWithValue(1));
   EXPECT_EQ(result.events, static_cast<uint32_t>(EPOLLIN));
   EXPECT_EQ(result.data.u64, kMagicConstant);
+}
+
+// A syscall that waits until an epoll instance has an event, and returns the
+// number of ready fds.
+struct WaitOp {
+  const char* name;
+  int (*call)(const FileDescriptor& ep, absl::Duration timeout);
+};
+
+constexpr WaitOp kWaitOps[] = {
+    {
+        .name = "EpollWait",
+        .call =
+            [](const FileDescriptor& ep, absl::Duration timeout) {
+              struct epoll_event event;
+              const int ret = epoll_wait(ep.get(), &event, 1,
+                                         absl::ToInt64Milliseconds(timeout));
+              if (ret == 1) {
+                EXPECT_EQ(event.events, EPOLLIN);
+              }
+              return ret;
+            },
+    },
+    {
+        .name = "EpollPwait",
+        .call =
+            [](const FileDescriptor& ep, absl::Duration timeout) {
+              struct epoll_event event;
+              const int ret =
+                  epoll_pwait(ep.get(), &event, 1,
+                              absl::ToInt64Milliseconds(timeout), nullptr);
+              if (ret == 1) {
+                EXPECT_EQ(event.events, EPOLLIN);
+              }
+              return ret;
+            },
+    },
+    {
+        .name = "Poll",
+        .call =
+            [](const FileDescriptor& ep, absl::Duration timeout) {
+              struct pollfd pfd = {.fd = ep.get(), .events = POLLIN};
+              const int ret = poll(&pfd, 1, absl::ToInt64Milliseconds(timeout));
+              EXPECT_EQ(pfd.revents, ret == 1 ? POLLIN : 0);
+              return ret;
+            },
+    },
+};
+
+// Tests parameterized by the clock of a timer fd and the syscall that waits for
+// an epoll instance that watches the timer fd.
+class EpollTimerTest
+    : public ::testing::TestWithParam<std::tuple<TimerClock, WaitOp>> {
+ public:
+  static std::string Name(const ::testing::TestParamInfo<ParamType>& info) {
+    const auto& [clock, op] = info.param;
+    return absl::StrCat(clock.name, op.name);
+  }
+};
+
+// The syscall reports an event that happens no later than the timeout.
+TEST_P(EpollTimerTest, ExpiresAtTimeout) {
+  const auto& [clock, op] = GetParam();
+  TimerExpiresAtTimeoutTest(
+      clock.id,
+      [call = op.call](const FileDescriptor& tfd, absl::Duration timeout) {
+        const FileDescriptor ep = EXPECT_NO_ERRNO_AND_VALUE(NewEpollFD());
+        EXPECT_NO_ERRNO(RegisterEpollFD(ep.get(), tfd.get(), EPOLLIN, 0));
+        return call(ep, timeout);
+      });
+}
+
+INSTANTIATE_TEST_SUITE_P(AllClocksAndOps, EpollTimerTest,
+                         ::testing::Combine(::testing::ValuesIn(kTimerClocks),
+                                            ::testing::ValuesIn(kWaitOps)),
+                         EpollTimerTest::Name);
+
+// A level-triggered epoll instance reports a timer fd that expires at the
+// timeout of epoll_wait, when the ready list of the epoll instance is empty
+// before the wait.
+TEST(EpollTest, LevelTriggeredTimerExpiresAtTimeout) {
+  constexpr int kIterations = 25;
+  constexpr absl::Duration kTimeout = absl::Milliseconds(1);
+  const FileDescriptor tfd(timerfd_create(CLOCK_MONOTONIC, 0));
+  ASSERT_THAT(tfd.get(), SyscallSucceeds());
+  const FileDescriptor ep = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(ep.get(), tfd.get(), EPOLLIN, 0));
+  const DisableSave ds;  // Timing-related.
+  // See TimerExpiresAtTimeoutTest.
+  const Cleanup unpin = ASSERT_NO_ERRNO_AND_VALUE(PinToCurrentCPU());
+  const struct itimerspec its = {.it_value = absl::ToTimespec(kTimeout)};
+  for (int i = 0; i < kIterations; i++) {
+    ASSERT_THAT(timerfd_settime(tfd.get(), 0, &its, nullptr),
+                SyscallSucceeds());
+    struct epoll_event event;
+    ASSERT_THAT(
+        epoll_wait(ep.get(), &event, 1, absl::ToInt64Milliseconds(kTimeout)),
+        SyscallSucceedsWithValue(1))
+        << "iteration " << i;
+    ASSERT_EQ(event.events, EPOLLIN);
+    uint64_t val;
+    ASSERT_THAT(read(tfd.get(), &val, sizeof(val)),
+                SyscallSucceedsWithValue(sizeof(val)));
+    // Empty the ready list.
+    ASSERT_THAT(epoll_wait(ep.get(), &event, 1, 0),
+                SyscallSucceedsWithValue(0));
+  }
 }
 
 }  // namespace

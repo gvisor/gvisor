@@ -13,8 +13,11 @@
 // limitations under the License.
 
 #include <sys/epoll.h>
+#include <sys/timerfd.h>
+#include <time.h>
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -78,6 +81,32 @@ void BM_EpollAllEvents(benchmark::State& state) {
 }
 
 BENCHMARK(BM_EpollAllEvents)->Range(2, 1024);
+
+// Calls epoll_wait on an epoll instance that watches state.range(1) timer fds.
+// The timer fds are disarmed if state.range(0) is 0, and armed to expire in one
+// hour otherwise.
+void BM_EpollTimerfd(benchmark::State& state) {
+  const FileDescriptor epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  std::vector<FileDescriptor> timerfds;
+  for (int i = 0; i < state.range(1); i++) {
+    FileDescriptor tfd(timerfd_create(CLOCK_MONOTONIC, 0));
+    ASSERT_THAT(tfd.get(), SyscallSucceeds());
+    if (state.range(0) != 0) {
+      const struct itimerspec its = {.it_value = {.tv_sec = 3600}};
+      ASSERT_THAT(timerfd_settime(tfd.get(), 0, &its, nullptr),
+                  SyscallSucceeds());
+    }
+    ASSERT_NO_ERRNO(RegisterEpollFD(epollfd.get(), tfd.get(), EPOLLIN, 0));
+    timerfds.push_back(std::move(tfd));
+  }
+
+  struct epoll_event result;
+  for (auto _ : state) {
+    EXPECT_EQ(0, epoll_wait(epollfd.get(), &result, 1, 0));
+  }
+}
+
+BENCHMARK(BM_EpollTimerfd)->ArgsProduct({{0, 1}, {1, 64, 1024}});
 
 }  // namespace
 

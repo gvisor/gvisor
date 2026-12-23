@@ -52,6 +52,7 @@ type TimerFileDescription struct {
 }
 
 var _ vfs.FileDescriptionImpl = (*TimerFileDescription)(nil)
+var _ vfs.EventUpdater = (*TimerFileDescription)(nil)
 var _ ktime.Listener = (*TimerFileDescription)(nil)
 
 // New returns a new timer fd.
@@ -130,6 +131,11 @@ func (tfd *TimerFileDescription) EventUnregister(e *waiter.Entry) {
 // Epollable implements FileDescriptionImpl.Epollable.
 func (tfd *TimerFileDescription) Epollable() bool {
 	return true
+}
+
+// UpdateEvents implements vfs.EventUpdater.UpdateEvents.
+func (tfd *TimerFileDescription) UpdateEvents() {
+	tfd.timer.Update()
 }
 
 // PauseTimer pauses the associated Timer.

@@ -145,20 +145,37 @@ func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.
 
 	haveTimeout := timeout >= 0
 
-	for n == 0 {
+	timedOut := false
+
+	for n == 0 && !timedOut {
 		var err error
 		// Wait for a notification.
 		timeout, err = t.BlockWithTimeout(ch, haveTimeout, timeout)
 		if err != nil {
-			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-				err = nil
+			if !linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+				return timeout, 0, err
 			}
-			return timeout, 0, err
+			// Get notifications of events that happened no later than
+			// the timeout.
+			for i := range state {
+				if state[i].file == nil {
+					continue
+				}
+				if u, ok := state[i].file.Impl().(vfs.EventUpdater); ok {
+					u.UpdateEvents()
+				}
+			}
+			select {
+			case <-ch:
+				timedOut = true
+			default:
+				return timeout, 0, nil
+			}
 		}
 
 		// We got notified, count how many files are ready. If none,
 		// then this was a spurious notification, and we just go back
-		// to sleep with the remaining timeout.
+		// to sleep with the remaining timeout, unless it expired.
 		for i := range state {
 			if state[i].file == nil {
 				continue

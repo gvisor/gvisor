@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -17,6 +17,25 @@ go_library(
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/ktime",
         "//pkg/sentry/vfs",
+        "//pkg/usermem",
+        "//pkg/waiter",
+    ],
+)
+
+go_test(
+    name = "timerfd_test",
+    size = "small",
+    srcs = ["timerfd_test.go"],
+    embed = [":timerfd"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/atomicbitops",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/sentry/contexttest",
+        "//pkg/sentry/ktime",
+        "//pkg/sentry/vfs",
+        "//pkg/sync",
         "//pkg/usermem",
         "//pkg/waiter",
     ],
