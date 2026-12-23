@@ -1343,7 +1343,7 @@ TEST(IOUringTest, READVInterruptedFUSERead) {
 
   constexpr absl::string_view kData = "io_uring FUSE read";
   // The result of the server's reply to the first FUSE_READ request.
-  std::optional<PosixError> read_reply;
+  std::optional<PosixErrorOr<void>> read_reply;
   ScopedThread server([&, server_fd = dev.release()] {
     RunFuseServer(
         server_fd, stop_fd.get(), [&](int fd, const fuse_in_header& in) {
@@ -1422,7 +1422,7 @@ TEST(IOUringTest, READVInterruptedFUSERead) {
   server.Join();
 
   ASSERT_TRUE(read_reply.has_value()) << "res=" << res;
-  if (read_reply->errno_value() == ENOENT) {
+  if (!read_reply->ok() && read_reply->error().errno_value() == ENOENT) {
     // The checkpoint abandoned the FUSE request before the server replied.
     EXPECT_EQ(res, -EINTR);
   } else {

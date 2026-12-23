@@ -38,8 +38,8 @@ PosixErrorOr<FileDescriptor> NewEpollFD(int size) {
   return FileDescriptor(fd);
 }
 
-PosixError RegisterEpollFD(int epoll_fd, int target_fd, int events,
-                           uint64_t data) {
+PosixErrorOr<void> RegisterEpollFD(int epoll_fd, int target_fd, int events,
+                                   uint64_t data) {
   struct epoll_event event;
   event.events = events;
   event.data.u64 = data;

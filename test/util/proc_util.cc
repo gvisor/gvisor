@@ -164,7 +164,7 @@ PosixErrorOr<std::vector<ProcSmapsEntry>> ParseProcSmaps(
   bool have_private_clean_kb = false;
   bool have_private_dirty_kb = false;
 
-  auto const finish_entry = [&] {
+  auto const finish_entry = [&]() -> PosixErrorOr<void> {
     if (entry) {
       if (!have_size_kb) {
         return PosixError(EINVAL, "smaps entry is missing Size");
@@ -204,7 +204,8 @@ PosixErrorOr<std::vector<ProcSmapsEntry>> ParseProcSmaps(
   // captured by reference by the following lambdas.
   std::vector<absl::string_view> key_value;
 
-  auto const on_required_field_kb = [&](size_t* field, bool* have_field) {
+  auto const on_required_field_kb =
+      [&](size_t* field, bool* have_field) -> PosixErrorOr<void> {
     if (*have_field) {
       return PosixError(
           EINVAL,
@@ -215,7 +216,8 @@ PosixErrorOr<std::vector<ProcSmapsEntry>> ParseProcSmaps(
     return NoError();
   };
 
-  auto const on_optional_field_kb = [&](absl::optional<size_t>* field) {
+  auto const on_optional_field_kb =
+      [&](absl::optional<size_t>* field) -> PosixErrorOr<void> {
     if (*field) {
       return PosixError(
           EINVAL,

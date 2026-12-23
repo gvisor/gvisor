@@ -23,7 +23,7 @@ PosixErrorOr<int> PortAvailable(int port, AddressFamily family, SocketType type,
   return internal::TryPortAvailable(port, family, type, reuse_addr);
 }
 
-PosixError FreeAvailablePort(int port) { return NoError(); }
+PosixErrorOr<void> FreeAvailablePort(int port) { return NoError(); }
 
 }  // namespace testing
 }  // namespace gvisor

@@ -53,8 +53,8 @@ auto WriteFuseReply(int fd, uint64_t unique, const void* payload, size_t size,
 
 }  // namespace
 
-PosixError FuseWriteReply(int fd, uint64_t unique, const void* payload,
-                          size_t size, int error) {
+PosixErrorOr<void> FuseWriteReply(int fd, uint64_t unique, const void* payload,
+                                  size_t size, int error) {
   if (WriteFuseReply(fd, unique, payload, size, error) < 0) {
     return PosixError(errno, "writev");
   }

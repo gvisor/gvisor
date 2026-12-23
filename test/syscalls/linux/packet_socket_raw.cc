@@ -108,7 +108,7 @@ class RawPacketTest : public ::testing::TestWithParam<int> {
   int s_;
 
   // The function to restore the original system configuration.
-  std::function<PosixError()> restore_config_;
+  std::function<PosixErrorOr<void>()> restore_config_;
 };
 
 void RawPacketTest::SetUp() {

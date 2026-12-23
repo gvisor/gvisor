@@ -30,10 +30,6 @@ namespace gvisor {
 namespace testing {
 
 std::string PosixError::ToString() const {
-  if (ok()) {
-    return "No Error";
-  }
-
   std::string ret;
 
   char strerrno_buf[1024] = {};
