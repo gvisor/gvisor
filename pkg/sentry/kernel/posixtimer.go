@@ -81,8 +81,8 @@ func (it *IntervalTimer) timerSettingChanged() {
 	if it.target == nil {
 		return
 	}
-	sh := it.target.tg.signalLock()
-	defer sh.mu.Unlock()
+	it.target.tg.signalLock()
+	defer it.target.tg.signalHandlers.mu.Unlock()
 	it.sigorphan = true
 	it.overrunCur = 0
 	it.overrunLast = 0
@@ -124,8 +124,8 @@ func (it *IntervalTimer) NotifyTimer(exp uint64) {
 		return
 	}
 
-	sh := it.target.tg.signalLock()
-	defer sh.mu.Unlock()
+	it.target.tg.signalLock()
+	defer it.target.tg.signalHandlers.mu.Unlock()
 
 	if it.sigpending {
 		it.overrunCur += exp
@@ -145,10 +145,7 @@ func (it *IntervalTimer) NotifyTimer(exp uint64) {
 	si.SetTimerID(it.id)
 	si.SetSigval(it.sigval)
 	// si_overrun is set when the signal is dequeued.
-	//
-	// signalLock returned it.target.tg's current handler with sh.mu held;
-	// checklocks does not relate that result to the thread-group field.
-	if err := it.target.sendSignalTimerLocked(si, it.group, false /* forced */, it); err != nil { // +checklocksignore
+	if err := it.target.sendSignalTimerLocked(si, it.group, false /* forced */, it); err != nil {
 		it.signalRejectedLocked()
 	}
 }

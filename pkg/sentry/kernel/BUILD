@@ -443,6 +443,7 @@ go_test(
         "pending_signals_test.go",
         "seccomp_cache_test.go",
         "table_test.go",
+        "task_signals_benchmark_test.go",
         "task_signals_test.go",
         "task_syscall_benchmark_test.go",
         "task_test.go",
@@ -480,6 +481,7 @@ go_test(
         "//pkg/state",
         "//pkg/sync",
         "//pkg/tcpip",
+        "//pkg/waiter",
         "@org_golang_google_protobuf//proto:go_default_library",
     ],
 )
