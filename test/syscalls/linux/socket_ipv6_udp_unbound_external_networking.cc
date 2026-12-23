@@ -128,9 +128,9 @@ TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest, TestJoinLeaveMulticast) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  EXPECT_THAT(
-      RecvTimeout(receiver->get(), recv_buf, sizeof(recv_buf), 1 /*timeout*/),
-      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  EXPECT_THAT(RecvTimeout(receiver->get(), recv_buf, sizeof(recv_buf),
+                          kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 
@@ -242,7 +242,7 @@ TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest, AddV4MembershipToV6Socket) {
   // ...and check that it was received.
   char recv_buf[sizeof(send_buf)] = {};
   ASSERT_THAT(
-      RecvTimeout(recv->get(), recv_buf, sizeof(recv_buf), 1 /*timeout*/),
+      RecvTimeout(recv->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
       IsPosixErrorOkAndHolds(sizeof(recv_buf)));
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 
@@ -356,7 +356,7 @@ TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest,
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
   ASSERT_THAT(
-      RecvTimeout(recv->get(), recv_buf, sizeof(recv_buf), 1 /*timeout*/),
+      RecvTimeout(recv->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
       IsPosixErrorOkAndHolds(sizeof(recv_buf)));
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 

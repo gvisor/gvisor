@@ -104,12 +104,12 @@ TEST_F(SelectTest, ZeroTimeout) {
 // If random S/R interrupts the select, SIGALRM may be delivered before select
 // restarts, causing the select to hang forever.
 TEST_F(SelectTest, NoTimeout) {
-  // When there's no timeout, select may never return so set a timer.
-  SetTimer(absl::Milliseconds(100));
-  // See that we get interrupted by the timer.
-  ASSERT_THAT(select(1, nullptr, nullptr, nullptr, nullptr),
-              SyscallFailsWithErrno(EINTR));
-  EXPECT_TRUE(TimerFired());
+  // When there's no timeout, only a signal ends the call.
+  SignalOnceBlocked([&] {
+    EXPECT_THAT(select(1, nullptr, nullptr, nullptr, nullptr),
+                SyscallFailsWithErrno(EINTR));
+    EXPECT_TRUE(SignalHandled());
+  });
 }
 
 TEST_F(SelectTest, InvalidTimeoutNegative) {
@@ -124,13 +124,13 @@ TEST_F(SelectTest, InvalidTimeoutNegative) {
 // If random S/R interrupts the select, SIGALRM may be delivered before select
 // restarts, causing the select to hang forever.
 TEST_F(SelectTest, InterruptedBySignal) {
-  absl::Duration duration(absl::Seconds(5));
-  struct timeval timeout = absl::ToTimeval(duration);
-  SetTimer(absl::Milliseconds(100));
-  ASSERT_FALSE(TimerFired());
-  ASSERT_THAT(select(1, nullptr, nullptr, nullptr, &timeout),
-              SyscallFailsWithErrno(EINTR));
-  EXPECT_TRUE(TimerFired());
+  struct timeval timeout = absl::ToTimeval(kNeverExpires);
+  SignalOnceBlocked([&] {
+    EXPECT_FALSE(SignalHandled());
+    EXPECT_THAT(select(1, nullptr, nullptr, nullptr, &timeout),
+                SyscallFailsWithErrno(EINTR));
+    EXPECT_TRUE(SignalHandled());
+  });
   // Ignore timeout as its value is now undefined.
 }
 

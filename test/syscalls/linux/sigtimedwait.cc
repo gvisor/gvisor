@@ -24,14 +24,12 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/signal_util.h"
 #include "test/util/test_util.h"
-#include "test/util/thread_util.h"
 #include "test/util/timer_util.h"
 
 namespace gvisor {
@@ -122,8 +120,7 @@ TEST(SigtimedwaitTest, KillGeneratedSIGCHLD) {
   sigset_t mask;
   sigemptyset(&mask);
   sigaddset(&mask, SIGCHLD);
-  struct timespec ts = {5, 0};
-  EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, &ts),
+  EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, nullptr),
               SyscallSucceedsWithValue(SIGCHLD));
 }
 
@@ -141,8 +138,7 @@ TEST(SigtimedwaitTest, ChildExitGeneratedSIGCHLD) {
   sigset_t mask;
   sigemptyset(&mask);
   sigaddset(&mask, SIGCHLD);
-  struct timespec ts = {5, 0};
-  EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, &ts),
+  EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, nullptr),
               SyscallSucceedsWithValue(SIGCHLD));
 }
 
@@ -164,8 +160,7 @@ TEST(SigtimedwaitTest, ChildExitGeneratedSIGCHLDWithHandler) {
   sigset_t mask;
   sigemptyset(&mask);
   sigaddset(&mask, SIGCHLD);
-  struct timespec ts = {5, 0};
-  EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, &ts),
+  EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, nullptr),
               SyscallSucceedsWithValue(SIGCHLD));
 
   int status;
@@ -197,7 +192,6 @@ TEST(SigtimedwaitTest, SIGKILLUncaught) {
   // handler to receive Task.exitStatus in the parent, but with that much
   // test complexity, it is cleaner to simply use a pipe to notify the parent
   // that we survived.
-  constexpr auto kSigtimedwaitSetupTime = absl::Seconds(2);
 
   int pipe_fds[2];
   ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
@@ -223,7 +217,7 @@ TEST(SigtimedwaitTest, SIGKILLUncaught) {
   wfd.reset();
 
   // Wait for child to block in sigtimedwait, then kill it.
-  absl::SleepFor(kSigtimedwaitSetupTime);
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(pid, pid));
 
   // Sending SIGKILL will attempt to enqueue the signal twice: once in the
   // normal signal sending path, and once to all Tasks in the ThreadGroup when
@@ -249,67 +243,57 @@ TEST(SigtimedwaitTest, SIGKILLUncaught) {
 }
 
 TEST(SigtimedwaitTest, IgnoredUnmaskedSignal) {
-  constexpr int kSigno = SIGUSR1;
-  constexpr auto kSigtimedwaitSetupTime = absl::Seconds(2);
-  constexpr auto kSigtimedwaitTimeout = absl::Seconds(5);
-  ASSERT_GT(kSigtimedwaitTimeout, kSigtimedwaitSetupTime);
+  constexpr int kIgnored = SIGUSR1;
+  constexpr int kControl = SIGUSR2;
+  // If both signals are pending, sigtimedwait returns the lower one.
+  static_assert(kIgnored < kControl);
 
-  // Ensure that kSigno is ignored, and unmasked on this thread.
+  // The thread below inherits the signal mask.
   struct sigaction sa = {};
   sa.sa_handler = SIG_IGN;
   const auto scoped_sigaction =
-      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(kSigno, sa));
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(kIgnored, sa));
+  const auto unblock_ignored =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, kIgnored));
+  const auto block_control =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, kControl));
   sigset_t mask;
   sigemptyset(&mask);
-  sigaddset(&mask, kSigno);
-  auto scoped_sigmask =
-      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, mask));
+  sigaddset(&mask, kIgnored);
+  sigaddset(&mask, kControl);
 
-  // Create a thread which will send us kSigno while we are blocked in
-  // sigtimedwait.
-  pid_t tid = gettid();
-  ScopedThread sigthread([&] {
-    absl::SleepFor(kSigtimedwaitSetupTime);
-    EXPECT_THAT(tgkill(getpid(), tid, kSigno), SyscallSucceeds());
+  // sigtimedwait should not observe kIgnored since it is ignored and already
+  // unmasked, causing it to be dropped before it is enqueued. Only kControl
+  // ends the wait.
+  const BlockedThread waiter = StartBlockedThread([&] {
+    EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, nullptr),
+                SyscallSucceedsWithValue(kControl));
   });
-
-  // sigtimedwait should not observe kSigno since it is ignored and already
-  // unmasked, causing it to be dropped before it is enqueued.
-  struct timespec timeout_ts = absl::ToTimespec(kSigtimedwaitTimeout);
-  EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, &timeout_ts),
-              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(tgkill(getpid(), waiter.tid, kIgnored), SyscallSucceeds());
+  EXPECT_THAT(tgkill(getpid(), waiter.tid, kControl), SyscallSucceeds());
 }
 
 TEST(SigtimedwaitTest, IgnoredMaskedSignal) {
   constexpr int kSigno = SIGUSR1;
-  constexpr auto kSigtimedwaitSetupTime = absl::Seconds(2);
-  constexpr auto kSigtimedwaitTimeout = absl::Seconds(5);
-  ASSERT_GT(kSigtimedwaitTimeout, kSigtimedwaitSetupTime);
-
-  // Ensure that kSigno is ignored, and masked on this thread.
+  // Ensure that kSigno is ignored, and masked on the thread below, which
+  // inherits the signal mask.
   struct sigaction sa = {};
   sa.sa_handler = SIG_IGN;
   const auto scoped_sigaction =
       ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(kSigno, sa));
+  const auto scoped_sigmask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, kSigno));
   sigset_t mask;
   sigemptyset(&mask);
   sigaddset(&mask, kSigno);
-  auto scoped_sigmask =
-      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, mask));
-
-  // Create a thread which will send us kSigno while we are blocked in
-  // sigtimedwait.
-  pid_t tid = gettid();
-  ScopedThread sigthread([&] {
-    absl::SleepFor(kSigtimedwaitSetupTime);
-    EXPECT_THAT(tgkill(getpid(), tid, kSigno), SyscallSucceeds());
-  });
 
   // sigtimedwait should observe kSigno since it is normally masked, causing it
   // to be enqueued despite being ignored.
-  struct timespec timeout_ts = absl::ToTimespec(kSigtimedwaitTimeout);
-  EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, &timeout_ts),
-              SyscallSucceedsWithValue(kSigno));
+  const BlockedThread waiter = StartBlockedThread([&] {
+    EXPECT_THAT(RetryEINTR(sigtimedwait)(&mask, nullptr, nullptr),
+                SyscallSucceedsWithValue(kSigno));
+  });
+  EXPECT_THAT(tgkill(getpid(), waiter.tid, kSigno), SyscallSucceeds());
 }
 
 }  // namespace

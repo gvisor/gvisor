@@ -92,7 +92,7 @@ TEST_F(UnixStreamListenerCloseTest, PendingConnectionGetsECONNRESET) {
               SyscallSucceeds());
 
   struct epoll_event events[1];
-  ASSERT_THAT(epoll_wait(epoll_fd, events, 1, 1000),
+  ASSERT_THAT(epoll_wait(epoll_fd, events, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Verify EPOLLERR is set (in addition to EPOLLHUP).

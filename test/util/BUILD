@@ -88,6 +88,7 @@ cc_library(
         ":posix_error",
         ":save_util",
         ":test_util",
+        ":thread_util",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings",
@@ -102,10 +103,12 @@ cc_test(
     size = "small",
     srcs = ["proc_util_test.cc"],
     deps = select_gtest() + [
+        ":file_descriptor",
         ":posix_error",
         ":proc_util",
         ":test_main",
         ":test_util",
+        ":thread_util",
     ],
 )
 
@@ -440,7 +443,6 @@ cc_library(
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/time",
     ],
 )
 

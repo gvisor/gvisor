@@ -437,11 +437,12 @@ IsPosixErrorOkAndHolds(InnerMatcher&& inner_matcher) {
   POSIX_ERROR_IMPL_ASSIGN_OR_RETURN_(      \
       POSIX_ERROR_IMPL_CONCAT_(_status_or_value, __LINE__), lhs, rexpr)
 
-#define RETURN_IF_ERRNO(s) \
-  do {                     \
-    if (!s.ok()) {         \
-      return s.error();    \
-    }                      \
+#define RETURN_IF_ERRNO(s)           \
+  do {                               \
+    const auto& _errno_result = (s); \
+    if (!_errno_result.ok()) {       \
+      return _errno_result.error();  \
+    }                                \
   } while (false);
 
 #define ASSERT_NO_ERRNO_AND_VALUE(expr)   \
