@@ -116,8 +116,8 @@ type graphDecodeState struct {
 	shapeCache [128]traversalKey
 
 	// valueScratch holds storage for values loaded by Source.LoadValueTo,
-	// by type.
-	valueScratch map[*typeInfo]unsafe.Pointer
+	// by type. An entry points to nil while its type has no storage to reuse.
+	valueScratch map[*typeInfo]*unsafe.Pointer
 
 	stats graphStats
 }
