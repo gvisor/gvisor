@@ -15,6 +15,8 @@
 package connection_test
 
 import (
+	"fmt"
+	"math"
 	"reflect"
 	"testing"
 
@@ -508,6 +510,244 @@ func TestUnlinkCloseRace(t *testing.T) {
 			t.Errorf("OpenAt on child under unlinked node got err = %v, want %v (EINVAL)", err, unix.EINVAL)
 		}
 	})
+}
+
+// getdentsControlFD implements lisafs.ControlFDImpl for a directory that
+// contains one dirent for each name in names. Reads of the directory fail with
+// err after they record all the dirents.
+type getdentsControlFD struct {
+	testControlFD
+	names []string
+	err   error
+}
+
+// Open implements lisafs.ControlFDImpl.Open.
+func (fd *getdentsControlFD) Open(flags uint32) (*lisafs.OpenFD, int, error) {
+	openFD := &getdentsOpenFD{names: fd.names, err: fd.err}
+	openFD.Init(fd.FD(), flags, openFD)
+	return openFD.FD(), -1, nil
+}
+
+// getdentsOpenFD implements lisafs.OpenFDImpl for a getdentsControlFD.
+type getdentsOpenFD struct {
+	lisafs.OpenFD
+	lisafs.OpenFDImpl
+	names []string
+	err   error
+}
+
+// FD implements lisafs.OpenFDImpl.FD.
+func (fd *getdentsOpenFD) FD() *lisafs.OpenFD {
+	return &fd.OpenFD
+}
+
+// Close implements lisafs.OpenFDImpl.Close.
+func (fd *getdentsOpenFD) Close() {}
+
+// Getdent64 implements lisafs.OpenFDImpl.Getdent64. It records all the
+// dirents of the directory on each call, ignores count, and returns fd.err.
+func (fd *getdentsOpenFD) Getdent64(count uint32, seek0 bool, recordDirent func(lisafs.Dirent64)) error {
+	for _, name := range fd.names {
+		recordDirent(lisafs.Dirent64{Name: lisafs.SizedString(name)})
+	}
+	return fd.err
+}
+
+// getdentsConnImpl is a testConnImpl with a configurable max message size. Its
+// root is a getdentsControlFD.
+type getdentsConnImpl struct {
+	testConnImpl
+	maxMessageSize uint32
+	names          []string
+	err            error
+}
+
+// Mount implements lisafs.ConnectionImpl.Mount.
+//
+// +checklocksread:c.server.renameMu
+// +checklocksexclude:c.fdsMu
+func (g *getdentsConnImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
+	root := &getdentsControlFD{names: g.names, err: g.err}
+	mountNode.IncRef()
+	root.Init(c, mountNode, linux.ModeDirectory, root)
+	return root.FD(), lisafs.Statx{Mode: uint16(linux.S_IFDIR)}, -1, nil
+}
+
+// MaxMessageSize implements lisafs.ConnectionImpl.MaxMessageSize.
+func (g *getdentsConnImpl) MaxMessageSize() uint32 {
+	return g.maxMessageSize
+}
+
+// SupportedMessages implements lisafs.ConnectionImpl.SupportedMessages.
+func (*getdentsConnImpl) SupportedMessages() []lisafs.MID {
+	return []lisafs.MID{
+		lisafs.Mount,
+		lisafs.Channel,
+		lisafs.OpenAt,
+		lisafs.Close,
+		lisafs.Getdents64,
+	}
+}
+
+// direntNames returns n distinct names of nameLen bytes each.
+func direntNames(n, nameLen int) []string {
+	names := make([]string, n)
+	for i := range names {
+		names[i] = fmt.Sprintf("%0*d", nameLen, i)
+	}
+	return names
+}
+
+// getdentsRespSize returns the payload size of the Getdents64 response that
+// contains one dirent for each name in names.
+func getdentsRespSize(names []string) uint32 {
+	resp := lisafs.Getdents64Resp{Dirents: make([]lisafs.Dirent64, len(names))}
+	for i, name := range names {
+		resp.Dirents[i].Name = lisafs.SizedString(name)
+	}
+	return uint32(resp.SizeBytes())
+}
+
+// TestGetdents64ResponseBounds tests that Getdents64Handler returns all the
+// dirents that the implementation records when they fit in one message, and
+// fails with EIO when they do not.
+func TestGetdents64ResponseBounds(t *testing.T) {
+	getdentsHandlers := make([]lisafs.RPCHandler, lisafs.Getdents64+1)
+	getdentsHandlers[lisafs.Error] = lisafs.ErrorHandler
+	getdentsHandlers[lisafs.Mount] = lisafs.MountHandler
+	getdentsHandlers[lisafs.Channel] = lisafs.ChannelHandler
+	getdentsHandlers[lisafs.OpenAt] = lisafs.OpenAtHandler
+	getdentsHandlers[lisafs.Close] = lisafs.CloseHandler
+	getdentsHandlers[lisafs.Getdents64] = lisafs.Getdents64Handler
+
+	// initialBufSize is the size of the payload buffer that Getdents64Handler
+	// requests before it records the first dirent. bufGrowth is the minimum
+	// number of bytes that it adds each time it requests a larger buffer.
+	const (
+		bufGrowth      = 10 * 280
+		initialBufSize = 2 + bufGrowth
+	)
+
+	// few fits in a buffer smaller than initialBufSize.
+	few := direntNames(2, 484)
+	// many needs several requests for a larger buffer.
+	many := direntNames(40, 250)
+	// longFirst starts with a dirent larger than initialBufSize.
+	longFirst := direntNames(1, 2*initialBufSize)
+	// longLast fills most of the initial buffer, then ends with a dirent larger
+	// than bufGrowth.
+	longLast := append(direntNames(10, 250), direntNames(1, 2*bufGrowth)...)
+
+	for _, tc := range []struct {
+		name           string
+		names          []string
+		maxMessageSize uint32
+		// readErr is the error that the implementation returns after it records
+		// the dirents.
+		readErr error
+		wantErr error
+	}{
+		{
+			name:           "ExactFitBelowInitialBufSize",
+			names:          few,
+			maxMessageSize: getdentsRespSize(few),
+		},
+		{
+			name:           "OneByteOverBelowInitialBufSize",
+			names:          few,
+			maxMessageSize: getdentsRespSize(few) - 1,
+			wantErr:        unix.EIO,
+		},
+		{
+			name:           "ExactFitAfterGrowth",
+			names:          many,
+			maxMessageSize: getdentsRespSize(many),
+		},
+		{
+			name:           "OneByteOverAfterGrowth",
+			names:          many,
+			maxMessageSize: getdentsRespSize(many) - 1,
+			wantErr:        unix.EIO,
+		},
+		{
+			name:           "FarOverMaxMessageSize",
+			names:          direntNames(2000, 250),
+			maxMessageSize: 2 * initialBufSize,
+			wantErr:        unix.EIO,
+		},
+		{
+			name:           "LongFirstDirent",
+			names:          longFirst,
+			maxMessageSize: 4 * getdentsRespSize(longFirst),
+		},
+		{
+			name:           "LongDirentAfterGrowth",
+			names:          longLast,
+			maxMessageSize: 4 * getdentsRespSize(longLast),
+		},
+		{
+			name:           "MaxDirentCount",
+			names:          direntNames(math.MaxUint16, 5),
+			maxMessageSize: 4 << 20,
+		},
+		{
+			name:           "DirentCountOverflow",
+			names:          direntNames(math.MaxUint16+1, 5),
+			maxMessageSize: 4 << 20,
+			wantErr:        unix.EIO,
+		},
+		{
+			name:           "ReadErrorAfterFit",
+			names:          few,
+			maxMessageSize: getdentsRespSize(few),
+			readErr:        unix.ENOMEM,
+			wantErr:        unix.ENOMEM,
+		},
+		{
+			name:           "ReadErrorAfterSizeOverflow",
+			names:          few,
+			maxMessageSize: getdentsRespSize(few) - 1,
+			readErr:        unix.ENOMEM,
+			wantErr:        unix.EIO,
+		},
+		{
+			name:           "ReadErrorAfterDirentCountOverflow",
+			names:          direntNames(math.MaxUint16+1, 5),
+			maxMessageSize: 4 << 20,
+			readErr:        unix.ENOMEM,
+			wantErr:        unix.EIO,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			impl := &getdentsConnImpl{maxMessageSize: tc.maxMessageSize, names: tc.names, err: tc.readErr}
+			runServerClientWithImpl(t, getdentsHandlers, impl, func(c *lisafs.Client, root lisafs.Inode) {
+				ctx := context.Background()
+				rootFD := c.NewFD(root.ControlFD)
+				openFDID, _, err := rootFD.OpenAt(ctx, unix.O_RDONLY)
+				if err != nil {
+					t.Fatalf("OpenAt failed: %v", err)
+				}
+				defer c.CloseFD(ctx, openFDID, true /* flush */)
+				openFD := c.NewFD(openFDID)
+
+				dirents, err := openFD.Getdents64(ctx, math.MaxInt32)
+				if err != tc.wantErr {
+					t.Fatalf("Getdents64 got err = %v, want %v", err, tc.wantErr)
+				}
+				if err != nil {
+					return
+				}
+				if len(dirents) != len(tc.names) {
+					t.Fatalf("Getdents64 returned %d dirents, want %d", len(dirents), len(tc.names))
+				}
+				for i, dirent := range dirents {
+					if got := string(dirent.Name); got != tc.names[i] {
+						t.Fatalf("dirent %d has name %q, want %q", i, got, tc.names[i])
+					}
+				}
+			})
+		})
+	}
 }
 
 // BenchmarkSendRecv exists to compete against p9's BenchmarkSendRecvChannel.
