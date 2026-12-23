@@ -24,19 +24,24 @@ import (
 
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/sandboxexec/sandbox"
+	"gvisor.dev/gvisor/test/busybox"
 )
 
 // Benchmarks for the sandboxexec package. sandboxexec starts a detached
-// sandbox running `sleep infinity` (New), runs commands inside it (Exec), and
-// kills and deletes the sandbox when finished (Close). These benchmarks measure
-// New, Exec, and Close individually, as well as a full New + Exec + Close
-// cycle (EndToEnd).
+// sandbox (New), runs commands inside it (Exec), and kills and deletes the
+// sandbox when finished (Close). These benchmarks measure New, Exec, and Close
+// individually, as well as a full New + Exec + Close cycle (EndToEnd).
 //
-// These benchmarks use the default sandboxexec options. sandboxexec does not
-// expose the gVisor platform, so the sandbox always runs on the default runsc
-// platform.
+// These benchmarks use the default sandboxexec options, except for busyboxBin.
+// sandboxexec does not expose the gVisor platform, so the sandbox always runs
+// on the default runsc platform.
 
 const readyMsg = "ready"
+
+// busyboxBin gives a sandbox BusyBox programs at /bin in place of the host's
+// binary and library directories, so that `echo` in the sandbox does not come
+// from the machine that runs the benchmarks.
+var busyboxBin sandbox.Option
 
 func TestMain(m *testing.M) {
 	// Benchmark this build's runsc binary rather than one on PATH.
@@ -46,6 +51,21 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	os.Setenv(sandbox.RunscPathEnvVar, path)
+	bin, err := busybox.Dir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to find BusyBox programs: %v\n", err)
+		os.Exit(1)
+	}
+	binMount := sandbox.WithMount(sandbox.Mount{
+		Type:        sandbox.MountTypeBind,
+		Source:      bin,
+		Destination: "/bin",
+		ReadOnly:    true,
+	})
+	busyboxBin = func(o *sandbox.Options) {
+		sandbox.WithoutHostBinaryMounts()(o)
+		binMount(o)
+	}
 	os.Exit(m.Run())
 }
 
@@ -75,7 +95,7 @@ func BenchmarkSandboxexecNew(b *testing.B) {
 		var sb *sandbox.Sandbox
 		var err error
 		elapsed := testutil.Measure(b, func() {
-			sb, err = sandbox.New(ctx)
+			sb, err = sandbox.New(ctx, busyboxBin)
 		})
 		if err != nil {
 			b.Fatalf("New: %v", err)
@@ -92,7 +112,7 @@ func BenchmarkSandboxexecNew(b *testing.B) {
 // sandbox.Exec running `echo ready` inside that running sandbox (`runsc exec`).
 func BenchmarkSandboxexecExec(b *testing.B) {
 	ctx := context.Background()
-	sb, err := sandbox.New(ctx)
+	sb, err := sandbox.New(ctx, busyboxBin)
 	if err != nil {
 		b.Fatalf("New: %v", err)
 	}
@@ -122,7 +142,7 @@ func BenchmarkSandboxexecClose(b *testing.B) {
 	b.ResetTimer()
 	var samples []time.Duration
 	for i := 0; i < b.N; i++ {
-		sb, err := sandbox.New(ctx)
+		sb, err := sandbox.New(ctx, busyboxBin)
 		if err != nil {
 			b.Fatalf("New: %v", err)
 		}
@@ -148,7 +168,7 @@ func BenchmarkSandboxexecEndToEnd(b *testing.B) {
 		var newErr, execErr, closeErr error
 		elapsed := testutil.Measure(b, func() {
 			var sb *sandbox.Sandbox
-			if sb, newErr = sandbox.New(ctx); newErr != nil {
+			if sb, newErr = sandbox.New(ctx, busyboxBin); newErr != nil {
 				return
 			}
 			res, execErr = sb.Exec(ctx, []string{"echo", readyMsg})

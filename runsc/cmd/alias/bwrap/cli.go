@@ -518,7 +518,7 @@ func (c *bwrapConfig) parseUserns(args []string, i int) (int, error) {
 // unimplemented (see pkg/sentry/fsimpl/host/tty.go).
 //
 // --die-with-parent is a no-op because the sandbox init process is a
-// /bin/sleep placeholder (see sandboxexec/sandbox/oci.go) and COMMAND runs as
+// placeholder (see sandboxexec/sandbox/init.go) and COMMAND runs as
 // an exec inside it, so there is no parent-child relationship for
 // PR_SET_PDEATHSIG to act on. do() instead bounds the sandbox lifetime with
 // sandbox.Close(), which does not run if runsc is SIGKILLed.
@@ -528,7 +528,7 @@ func (c *bwrapConfig) parseNoopZeroArg(args []string, i int) (int, error) {
 	return i + 1, nil
 }
 
-// parseAsPID1 handles --as-pid-1. The /bin/sleep placeholder is PID 1 of the
+// parseAsPID1 handles --as-pid-1. The init placeholder is PID 1 of the
 // sandbox and COMMAND runs as an exec inside it, so do() runs COMMAND in a new
 // PID namespace where it is PID 1. The Sentry always gives the sandbox its own
 // PID namespace, so this does not require --unshare-pid.
