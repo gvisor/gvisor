@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cstdint>
 #include <memory>
 
 #include "gmock/gmock.h"
@@ -30,6 +29,7 @@
 #include "absl/flags/flag.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
@@ -223,54 +223,88 @@ void SleepIgnoreStopped(absl::Duration d) {
   }
 }
 
+// A stop does not make nanosleep(2) longer: the sleep neither starts again nor
+// excludes the time of the stop.
 TEST(SigstopTest, RestartSyscall) {
-  pid_t pid;
-  constexpr absl::Duration kStopDelay = absl::Seconds(5);
-  constexpr absl::Duration kStartupDelay = absl::Seconds(5);
-  constexpr int64_t kSleepDelay = 15;
-  constexpr int64_t kErrorDelay = 3;
-
+  constexpr absl::Duration kSleep = absl::Seconds(1);
   const DisableSave ds;  // Timing-related.
 
-  pid = fork();
-  if (pid == 0) {
-    struct timespec ts = {.tv_sec = kSleepDelay};
-    struct timespec start, finish;
-    TEST_CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
-    TEST_CHECK(nanosleep(&ts, nullptr) == 0);
-    TEST_CHECK(clock_gettime(CLOCK_MONOTONIC, &finish) == 0);
-    // Check that time spent stopped is counted as time spent sleeping.
-    TEST_CHECK(finish.tv_sec - start.tv_sec >= kSleepDelay);
-    TEST_CHECK(finish.tv_sec - start.tv_sec < kSleepDelay + kErrorDelay);
-    _exit(kChildMainThreadExitCode);
+  // Delays in the test can also make the sleep longer, so repeat it until it
+  // is short enough once. A sleep that the stop makes longer never is.
+  while (true) {
+    int fds[2];
+    ASSERT_THAT(pipe(fds), SyscallSucceeds());
+    const FileDescriptor reader(fds[0]);
+    FileDescriptor writer(fds[1]);
+    const pid_t pid = fork();
+    if (pid == 0) {
+      const struct timespec sleep = absl::ToTimespec(kSleep);
+      struct timespec times[2];
+      TEST_PCHECK(clock_gettime(CLOCK_MONOTONIC, &times[0]) == 0);
+      TEST_PCHECK(nanosleep(&sleep, nullptr) == 0);
+      TEST_PCHECK(clock_gettime(CLOCK_MONOTONIC, &times[1]) == 0);
+      TEST_PCHECK(write(writer.get(), times, sizeof(times)) == sizeof(times));
+      _exit(0);
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+    writer.reset();
+
+    // Let the child start to sleep, then stop it for a part of its sleep.
+    absl::SleepFor(kSleep / 4);
+    ASSERT_THAT(kill(pid, SIGSTOP), SyscallSucceeds());
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, WUNTRACED),
+                SyscallSucceedsWithValue(pid));
+    const bool stopped = WIFSTOPPED(status);
+    struct timespec stop_begin, stop_end;
+    ASSERT_THAT(clock_gettime(CLOCK_MONOTONIC, &stop_begin), SyscallSucceeds());
+    absl::SleepFor(kSleep / 2);
+    ASSERT_THAT(clock_gettime(CLOCK_MONOTONIC, &stop_end), SyscallSucceeds());
+    if (stopped) {
+      ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
+      ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+                  SyscallSucceedsWithValue(pid));
+    }
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+
+    struct timespec times[2];
+    ASSERT_THAT(ReadFd(reader.get(), times, sizeof(times)),
+                SyscallSucceedsWithValue(sizeof(times)));
+    const absl::Time start = absl::TimeFromTimespec(times[0]);
+    const absl::Time finish = absl::TimeFromTimespec(times[1]);
+    ASSERT_GE(finish - start, kSleep);
+    const absl::Time stopped_by = absl::TimeFromTimespec(stop_begin);
+    const absl::Time resumed = absl::TimeFromTimespec(stop_end);
+    // Count only a sleep that the stop interrupted. With start <= stopped_by, a
+    // sleep that begins after SIGCONT is too long to pass, because it ends at
+    // resumed + kSleep or later.
+    if (stopped && start <= stopped_by && finish > resumed &&
+        finish - start < kSleep + (resumed - stopped_by)) {
+      break;
+    }
   }
-  ASSERT_THAT(pid, SyscallSucceeds());
+}
 
-  // Wait for the child subprocess to start sleeping before stopping it.
-  absl::SleepFor(kStartupDelay);
-  ASSERT_THAT(kill(pid, SIGSTOP), SyscallSucceeds());
+// SIGKILL discards a continue that wait(2) has not reported.
+TEST(SigstopTest, KillDiscardsUnreportedContinue) {
+  pid_t const child = fork();
+  if (child == 0) {
+    TEST_PCHECK(raise(SIGSTOP) == 0);
+    while (true) {
+      pause();
+    }
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
   int status;
-  EXPECT_THAT(RetryEINTR(waitpid)(pid, &status, WUNTRACED),
-              SyscallSucceedsWithValue(pid));
-  EXPECT_TRUE(WIFSTOPPED(status));
-  EXPECT_EQ(SIGSTOP, WSTOPSIG(status));
-
-  // Sleep for shorter than the sleep in the child subprocess.
-  absl::SleepFor(kStopDelay);
-  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, WNOHANG),
-              SyscallSucceedsWithValue(0));
-
-  // Resume the child.
-  ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
-
-  EXPECT_THAT(RetryEINTR(waitpid)(pid, &status, WCONTINUED),
-              SyscallSucceedsWithValue(pid));
-  EXPECT_TRUE(WIFCONTINUED(status));
-
-  // Expect it to die.
-  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0), SyscallSucceeds());
-  ASSERT_TRUE(WIFEXITED(status));
-  ASSERT_EQ(WEXITSTATUS(status), kChildMainThreadExitCode);
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, WUNTRACED),
+              SyscallSucceedsWithValue(child));
+  ASSERT_TRUE(WIFSTOPPED(status)) << "status " << status;
+  ASSERT_THAT(kill(child, SIGCONT), SyscallSucceeds());
+  ASSERT_THAT(kill(child, SIGKILL), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, WCONTINUED),
+              SyscallSucceedsWithValue(child));
+  EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+      << "status " << status;
 }
 
 void RunChild() {

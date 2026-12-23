@@ -17,6 +17,7 @@
 
 #include <sys/types.h>
 
+#include <cstdint>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -24,6 +25,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/algorithm/container.h"
+#include "absl/container/btree_map.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/optional.h"
@@ -268,6 +270,24 @@ std::ostream& operator<<(std::ostream& os,
 inline void PrintTo(const std::vector<ProcLimitsEntry>& vec, std::ostream* os) {
   *os << vec;
 }
+
+// Parses the contents of a /proc/[pid]/status file into a collection of
+// key-value pairs.
+PosixErrorOr<absl::btree_map<std::string, std::string>> ParseProcStatus(
+    absl::string_view status_str);
+
+// Returns the 64-bit signal mask rendered in the given /proc/[pid]/status
+// field.
+PosixErrorOr<uint64_t> ProcStatusSignalMask(
+    const absl::btree_map<std::string, std::string>& status,
+    const std::string& field);
+
+// Waits until task tid of process pid does not block unblocked_sig, and its
+// state in /proc/[pid]/task/[tid]/status starts with state. An empty state
+// matches all states. Fails with ESRCH if the task has exited.
+PosixError WaitForTask(pid_t pid, pid_t tid, int unblocked_sig,
+                       absl::string_view state);
+
 }  // namespace testing
 }  // namespace gvisor
 

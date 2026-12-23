@@ -571,6 +571,14 @@ type threadGroupNode struct {
 	// mutex *or* locking the signal mutex.
 	tasks taskList
 
+	// signalTarget is the task in tasks at which the search for a task to
+	// receive a signal sent to the thread group starts, or nil if the search
+	// starts at the first task. signalTarget becomes the task that the search
+	// finds, and the next task when the task is reaped.
+	//
+	// signalTarget is protected by the signal mutex.
+	signalTarget *Task
+
 	// tasksCount is the number of tasks in the thread group that have not yet
 	// been reaped; equivalently, tasksCount is the number of tasks in tasks.
 	//

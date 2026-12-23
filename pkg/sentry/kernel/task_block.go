@@ -157,11 +157,10 @@ func (t *Task) BlockOn(w waiter.Waitable, mask waiter.EventMask) bool {
 	return err == nil
 }
 
-// BlockKillable blocks t until an event is received from C, t has a fatal
-// signal pending (see FatalSignalPending), or t is required to enter a stop
-// (e.g. because the sandbox is being checkpointed). Unlike Block, other
-// interrupts, such as those resulting from the delivery of non-fatal signals,
-// do not end the block.
+// BlockKillable blocks t until an event is received from C, t is killed, or t
+// is required to enter a stop (e.g. because the sandbox is being
+// checkpointed). Other interrupts do not end the block. While blocked, t is in
+// TaskGoroutineBlockedUninterruptible.
 //
 // Preconditions: The caller must be running on the task goroutine.
 func (t *Task) BlockKillable(C <-chan struct{}) error {
@@ -171,11 +170,11 @@ func (t *Task) BlockKillable(C <-chan struct{}) error {
 			t.unsetInterrupted()
 			consumed = true
 		}
-		if t.StopRequested() || t.FatalSignalPending() {
+		if t.StopRequested() || t.killed() {
 			t.interruptSelf()
 			return linuxerr.ErrInterrupted
 		}
-		if err := t.block(C, nil); err == nil {
+		if err := t.blockAs(C, nil, TaskGoroutineBlockedUninterruptible); err == nil {
 			if consumed {
 				t.interruptSelf()
 			}
@@ -197,6 +196,16 @@ func (t *Task) StopRequested() bool {
 //
 // Preconditions: The caller must be running on the task goroutine.
 func (t *Task) block(C <-chan struct{}, timerChan <-chan struct{}) error {
+	return t.blockAs(C, timerChan, TaskGoroutineBlockedInterruptible)
+}
+
+// blockAs is like block, but t is in the given state while it blocks.
+//
+// Preconditions:
+//   - The caller must be running on the task goroutine.
+//   - state is TaskGoroutineBlockedInterruptible or
+//     TaskGoroutineBlockedUninterruptible.
+func (t *Task) blockAs(C <-chan struct{}, timerChan <-chan struct{}, state TaskGoroutineState) error {
 	// This function is very hot; skip this check outside of +race builds.
 	if sync.RaceEnabled {
 		t.assertTaskGoroutine()
@@ -210,8 +219,8 @@ func (t *Task) block(C <-chan struct{}, timerChan <-chan struct{}) error {
 	}
 
 	// Deactivate our address space, we don't need it.
-	t.prepareSleep()
-	defer t.completeSleep()
+	t.prepareSleep(state)
+	defer t.completeSleep(state)
 
 	// If the request is not completed, but the timer has already expired,
 	// then ensure that we run through a scheduler cycle. This is because
@@ -246,16 +255,18 @@ func (t *Task) block(C <-chan struct{}, timerChan <-chan struct{}) error {
 	}
 }
 
-// prepareSleep is called immediately before the task goroutine blocks.
-func (t *Task) prepareSleep() {
+// prepareSleep is called immediately before the task goroutine blocks in
+// Task.blockAs.
+func (t *Task) prepareSleep(state TaskGoroutineState) {
 	t.assertTaskGoroutine()
 	t.p.PrepareSleep()
-	t.accountTaskGoroutineEnter(TaskGoroutineBlockedInterruptible)
+	t.accountTaskGoroutineEnter(state)
 }
 
-// completeSleep is called immediately after the task goroutine unblocks.
-func (t *Task) completeSleep() {
-	t.accountTaskGoroutineLeave(TaskGoroutineBlockedInterruptible)
+// completeSleep is called immediately after the task goroutine unblocks in
+// Task.blockAs.
+func (t *Task) completeSleep(state TaskGoroutineState) {
+	t.accountTaskGoroutineLeave(state)
 }
 
 // Interrupted implements context.Context.Interrupted.
