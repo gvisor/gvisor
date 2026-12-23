@@ -1261,10 +1261,6 @@ TEST_P(UdpSocketTest, ReadShutdownSameSocketResetsShutdownState) {
 }
 
 TEST_P(UdpSocketTest, ReadShutdown) {
-  // TODO(gvisor.dev/issue/1202): Calling recv() after shutdown without
-  // MSG_DONTWAIT blocks indefinitely.
-  SKIP_IF(IsRunningWithHostinet());
-
   ASSERT_NO_ERRNO(BindLoopback());
 
   char received[512] = {};
@@ -1289,9 +1285,6 @@ TEST_P(UdpSocketTest, ReadShutdown) {
 }
 
 TEST_P(UdpSocketTest, ReadShutdownDifferentThread) {
-  // TODO(gvisor.dev/issue/1202): Calling recv() after shutdown without
-  // MSG_DONTWAIT blocks indefinitely.
-  SKIP_IF(IsRunningWithHostinet());
   ASSERT_NO_ERRNO(BindLoopback());
 
   char received[512] = {};
@@ -2524,9 +2517,6 @@ TEST_P(UdpSocketTest, ReadShutdownOnBoundSocket) {
 }
 
 TEST_P(UdpSocketTest, ReconnectDoesNotClearReadShutdown) {
-  // TODO(gvisor.dev/issue/1202): Reconnecting the UDP socket after shutdown
-  // fails on hostinet.
-  SKIP_IF(IsRunningWithHostinet());
   ASSERT_NO_ERRNO(BindLoopback());
   ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
   ASSERT_THAT(shutdown(sock_.get(), SHUT_RD), SyscallSucceeds());
@@ -2541,9 +2531,6 @@ TEST_P(UdpSocketTest, ReconnectDoesNotClearReadShutdown) {
 }
 
 TEST_P(UdpSocketTest, ReconnectDoesNotClearWriteShutdown) {
-  // TODO(gvisor.dev/issue/1202): Reconnecting the UDP socket after shutdown
-  // fails on hostinet.
-  SKIP_IF(IsRunningWithHostinet());
   ASSERT_NO_ERRNO(BindLoopback());
   ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
 
