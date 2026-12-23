@@ -91,7 +91,7 @@ func read(t *kernel.Task, file *vfs.FileDescription, dst usermem.IOSequence, opt
 		return n, err
 	}
 
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
+	allowBlock, deadline, hasDeadline := blockPolicy(t, file, false)
 	if !allowBlock {
 		return n, err
 	}
@@ -242,7 +242,7 @@ func pread(t *kernel.Task, file *vfs.FileDescription, dst usermem.IOSequence, of
 		return n, err
 	}
 
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
+	allowBlock, deadline, hasDeadline := blockPolicy(t, file, false)
 	if !allowBlock {
 		return n, err
 	}
@@ -335,7 +335,7 @@ func write(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, op
 		return n, err
 	}
 
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
+	allowBlock, deadline, hasDeadline := blockPolicy(t, file, true)
 	if !allowBlock {
 		return n, err
 	}
@@ -347,7 +347,20 @@ func write(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, op
 	}
 
 	total := n
+	_, isSocket := file.Impl().(socket.Socket)
 	for {
+		// A partial write to a socket returns the bytes written and leaves the
+		// socket error for the next call, so check before another attempt.
+		if total != 0 && isSocket {
+			// Readiness can return events that are not in its argument: TCP
+			// endpoints always add EventRdHUp when the peer has closed its side.
+			// That does not end a write.
+			const errMask = waiter.EventErr | waiter.EventHUp
+			if file.Readiness(errMask)&errMask != 0 {
+				break
+			}
+		}
+
 		// Shorten src to reflect bytes previously written.
 		src = src.DropFirst(int(n))
 
@@ -357,6 +370,13 @@ func write(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, op
 		total += n
 		if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 			break
+		}
+
+		// A partial write does not mean that the socket has no space, for
+		// example if the host limits the size of one write. Block only if
+		// nothing was written.
+		if n != 0 && isSocket {
+			continue
 		}
 
 		// Wait for a notification that we should retry.
@@ -485,7 +505,7 @@ func pwrite(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, o
 		return n, err
 	}
 
-	allowBlock, deadline, hasDeadline := blockPolicy(t, file)
+	allowBlock, deadline, hasDeadline := blockPolicy(t, file, true)
 	if !allowBlock {
 		return n, err
 	}
@@ -521,13 +541,18 @@ func pwrite(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, o
 	return total, err
 }
 
-func blockPolicy(t *kernel.Task, file *vfs.FileDescription) (allowBlock bool, deadline ktime.Time, hasDeadline bool) {
+// blockPolicy returns whether a read, or a write if write is true, on file may
+// block, and until when.
+func blockPolicy(t *kernel.Task, file *vfs.FileDescription, write bool) (allowBlock bool, deadline ktime.Time, hasDeadline bool) {
 	if file.StatusFlags()&linux.O_NONBLOCK != 0 {
 		return false, ktime.Time{}, false
 	}
 	// Sockets support read/write timeouts.
 	if s, ok := file.Impl().(socket.Socket); ok {
 		dl := s.RecvTimeout()
+		if write {
+			dl = s.SendTimeout()
+		}
 		if dl < 0 {
 			return false, ktime.Time{}, false
 		}

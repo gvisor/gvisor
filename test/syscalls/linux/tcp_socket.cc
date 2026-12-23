@@ -17,6 +17,7 @@
 #ifdef __linux__
 #include <linux/capability.h>
 #include <linux/filter.h>
+#include <signal.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/types.h>
@@ -33,16 +34,21 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
+#include <functional>
+#include <future>  // NOLINT
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>  // NOLINT
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -59,6 +65,8 @@
 #include "test/util/logging.h"
 #ifdef __linux__
 #include "test/util/memory_util.h"
+#include "test/util/proc_util.h"
+#include "test/util/signal_util.h"
 #endif  // __linux__
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -68,6 +76,11 @@
 #include "test/util/timer_util.h"
 
 using ::testing::AnyOf;
+
+// glibc defines TCP_INQ only since version 2.29.
+#ifndef TCP_INQ
+#define TCP_INQ 36
+#endif
 
 namespace gvisor {
 namespace testing {
@@ -173,13 +186,12 @@ static void FillSocketBuffers(int sender, int receiver) {
   ASSERT_THAT(fcntl(sender, F_SETFL, orig_opts), SyscallSucceeds());
 }
 
-// Fixture for tests parameterized by the address family to use (AF_INET and
-// AF_INET6) when creating sockets.
-class TcpSocketTest : public ::testing::TestWithParam<int> {
+// Base of the fixtures that use a listening socket and two connected sockets.
+class TcpSocketTestBase : public ::testing::Test {
  protected:
-  // Creates three sockets that will be used by test cases -- a listener, one
-  // that connects, and the accepted one.
-  void SetUp() override;
+  // Creates three sockets of the given address family that will be used by test
+  // cases -- a listener, one that connects, and the accepted one.
+  void CreateSockets(int family);
 
   // Listening socket.
   FileDescriptor listener_;
@@ -194,16 +206,16 @@ class TcpSocketTest : public ::testing::TestWithParam<int> {
   int sendbuf_size_ = -1;
 };
 
-void TcpSocketTest::SetUp() {
+void TcpSocketTestBase::CreateSockets(int family) {
   listener_ =
-      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(family, SOCK_STREAM, IPPROTO_TCP));
 
   connected_ =
-      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(family, SOCK_STREAM, IPPROTO_TCP));
 
   // Initialize address to the loopback one.
   sockaddr_storage addr =
-      ASSERT_NO_ERRNO_AND_VALUE(InetLoopbackAddrZeroPort(GetParam()));
+      ASSERT_NO_ERRNO_AND_VALUE(InetLoopbackAddrZeroPort(family));
   socklen_t addrlen = sizeof(addr);
 
   // Bind to some port then start listening.
@@ -230,6 +242,14 @@ void TcpSocketTest::SetUp() {
   accepted_ =
       ASSERT_NO_ERRNO_AND_VALUE(Accept(listener_.get(), nullptr, nullptr));
 }
+
+// Fixture for tests parameterized by the address family to use (AF_INET and
+// AF_INET6) when creating sockets.
+class TcpSocketTest : public TcpSocketTestBase,
+                      public ::testing::WithParamInterface<int> {
+ protected:
+  void SetUp() override { CreateSockets(GetParam()); }
+};
 
 TEST_P(TcpSocketTest, ConnectedAcceptedPeerAndLocalAreReciprocals) {
   struct FdAndAddrs {
@@ -541,6 +561,207 @@ TEST_P(TcpSocketTest, BlockingLargeSend) {
   EXPECT_EQ(read_bytes, size);
 }
 
+// Sets the sizes of the send buffer of snd and the receive buffer of rcv, and
+// returns a number of bytes that does not fit in them together. Without fixed
+// sizes, the system can grow the buffers while a call sends data.
+PosixErrorOr<size_t> FixBuffers(int snd, int rcv) {
+  size_t total = 0;
+  for (const auto& [fd, opt] :
+       {std::pair(snd, SO_SNDBUF), std::pair(rcv, SO_RCVBUF)}) {
+    int size = 128 << 10;
+    RETURN_ERROR_IF_SYSCALL_FAIL(
+        setsockopt(fd, SOL_SOCKET, opt, &size, sizeof(size)));
+    // The system can choose a different size.
+    socklen_t len = sizeof(size);
+    RETURN_ERROR_IF_SYSCALL_FAIL(getsockopt(fd, SOL_SOCKET, opt, &size, &len));
+    total += size;
+  }
+  // A buffer can hold slightly more than its size.
+  return 2 * total;
+}
+
+// Splits buf into iovecs of uneven sizes.
+std::array<struct iovec, 5> UnevenIovecs(const void* buf, size_t len) {
+  char* const base = static_cast<char*>(const_cast<void*>(buf));
+  const size_t third = len / 3;
+  const size_t sizes[] = {1, third, 7, third, len - 2 * third - 8};
+  std::array<struct iovec, 5> iovs;
+  size_t off = 0;
+  for (size_t i = 0; i < iovs.size(); i++) {
+    iovs[i] = {.iov_base = base + off, .iov_len = sizes[i]};
+    off += sizes[i];
+  }
+  return iovs;
+}
+
+// A syscall that sends len bytes of buf to fd.
+struct SendOp {
+  const char* name;
+  ssize_t (*call)(int fd, const void* buf, size_t len);
+};
+
+constexpr SendOp kSendOps[] = {
+    {
+        "Write",
+        [](int fd, const void* buf, size_t len) { return write(fd, buf, len); },
+    },
+    {
+        "Send",
+        [](int fd, const void* buf, size_t len) {
+          return send(fd, buf, len, 0);
+        },
+    },
+    {
+        "Writev",
+        [](int fd, const void* buf, size_t len) {
+          const auto iovs = UnevenIovecs(buf, len);
+          return writev(fd, iovs.data(), iovs.size());
+        },
+    },
+    {
+        "Sendmsg",
+        [](int fd, const void* buf, size_t len) {
+          auto iovs = UnevenIovecs(buf, len);
+          const struct msghdr msg = {
+              .msg_iov = iovs.data(),
+              .msg_iovlen = iovs.size(),
+          };
+          return sendmsg(fd, &msg, 0);
+        },
+    },
+};
+
+constexpr const char* FamilyName(int family) {
+  return family == AF_INET ? "IPv4" : "IPv6";
+}
+
+// Tests of blocking sends, parameterized by address family and send syscall.
+class TcpSocketSendTest
+    : public TcpSocketTestBase,
+      public ::testing::WithParamInterface<std::tuple<int, SendOp>> {
+ public:
+  static std::string Name(const ::testing::TestParamInfo<ParamType>& info) {
+    const auto& [family, op] = info.param;
+    return absl::StrCat(FamilyName(family), op.name);
+  }
+
+ protected:
+  void SetUp() override {
+    const auto& [family, op] = GetParam();
+    CreateSockets(family);
+  }
+
+  ssize_t Send(int fd, const void* buf, size_t len) {
+    const auto& [family, op] = GetParam();
+    return op.call(fd, buf, len);
+  }
+
+  // Fills buf, which does not fit in the socket buffers, and tests that one
+  // call sends all len bytes.
+  void TestOneCall(void* buf, size_t len);
+};
+
+void TcpSocketSendTest::TestOneCall(void* buf, size_t len) {
+  // The period is not a factor of a buffer or page size, so data that is lost,
+  // repeated or in the wrong order does not match.
+  constexpr size_t kPeriod = 251;
+  char* const data = static_cast<char*>(buf);
+  for (size_t i = 0; i < len; i++) {
+    data[i] = static_cast<char>(i % kPeriod);
+  }
+  const DisableSave ds;
+  size_t read_bytes = 0;
+  ScopedThread t([&]() {
+    // Close the socket if a check fails, so that the send does not block.
+    const FileDescriptor fd(std::move(accepted_));
+    std::vector<char> rbuf(1 << 16);
+    while (true) {
+      ssize_t n;
+      ASSERT_THAT(n = RetryEINTR(read)(fd.get(), rbuf.data(), rbuf.size()),
+                  SyscallSucceeds());
+      if (n == 0) {
+        break;
+      }
+      ASSERT_LE(read_bytes + n, len);
+      ASSERT_EQ(memcmp(rbuf.data(), data + read_bytes, n), 0)
+          << "in " << n << " bytes at " << read_bytes;
+      read_bytes += n;
+    }
+  });
+  EXPECT_THAT(Send(connected_.get(), buf, len), SyscallSucceedsWithValue(len));
+  ASSERT_THAT(close(connected_.release()), SyscallSucceeds());
+  t.Join();
+  EXPECT_EQ(read_bytes, len);
+}
+
+// Test that blocking calls on two threads send all of their bytes.
+TEST_P(TcpSocketSendTest, ConcurrentLargeCalls) {
+  const size_t size =
+      ASSERT_NO_ERRNO_AND_VALUE(FixBuffers(connected_.get(), accepted_.get()));
+  const DisableSave ds;
+  std::array<size_t, 2> received = {};
+  {
+    ScopedThread reader([&]() {
+      // Close the socket if a check fails, so that the sends do not block.
+      const FileDescriptor fd(std::move(accepted_));
+      std::vector<char> rbuf(1 << 16);
+      while (true) {
+        ssize_t n;
+        ASSERT_THAT(n = RetryEINTR(read)(fd.get(), rbuf.data(), rbuf.size()),
+                    SyscallSucceeds());
+        if (n == 0) {
+          break;
+        }
+        const size_t ones = std::count(rbuf.begin(), rbuf.begin() + n, 1);
+        received[0] += n - ones;
+        received[1] += ones;
+      }
+    });
+    auto send = [&](char value) {
+      const std::vector<char> buf(size, value);
+      EXPECT_THAT(Send(connected_.get(), buf.data(), buf.size()),
+                  SyscallSucceedsWithValue(buf.size()));
+    };
+    {
+      ScopedThread sender([&]() { send(0); });
+      send(1);
+    }
+    ASSERT_THAT(shutdown(connected_.get(), SHUT_WR), SyscallSucceeds());
+  }
+  EXPECT_THAT(received, ::testing::Each(size));
+}
+
+TEST_P(TcpSocketSendTest, BlockingLargeOneCall) {
+  std::vector<char> buf(
+      ASSERT_NO_ERRNO_AND_VALUE(FixBuffers(connected_.get(), accepted_.get())));
+  TestOneCall(buf.data(), buf.size());
+}
+
+// Test that a blocking call that times out after it sent some bytes returns the
+// number of bytes sent.
+TEST_P(TcpSocketSendTest, TimeoutPartial) {
+  const struct timeval tv = {.tv_sec = 0, .tv_usec = 10000};
+  ASSERT_THAT(
+      setsockopt(connected_.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+  const std::vector<char> buf(
+      ASSERT_NO_ERRNO_AND_VALUE(FixBuffers(connected_.get(), accepted_.get())));
+  const DisableSave ds;
+  ssize_t n;
+  ASSERT_THAT(n = Send(connected_.get(), buf.data(), buf.size()),
+              SyscallSucceeds());
+  EXPECT_GT(n, 0);
+  EXPECT_LT(n, static_cast<ssize_t>(buf.size()));
+}
+
+INSTANTIATE_TEST_SUITE_P(AllInetTests, TcpSocketSendTest,
+                         ::testing::Combine(::testing::Values(AF_INET,
+                                                              AF_INET6),
+                                            ::testing::ValuesIn(kSendOps)),
+                         TcpSocketSendTest::Name);
+
+// These tests use /proc, signals, mappings or socket options that other systems
+// that build this file do not have.
 #ifdef __linux__
 // Test that send and recv work on a buffer split across more than UIO_MAXIOV
 // mappings.
@@ -559,6 +780,423 @@ TEST_P(TcpSocketTest, FragmentedSendRecv) {
               SyscallSucceeds());
   EXPECT_THAT(RetryEINTR(recv)(accepted_.get(), m.ptr(), size, 0),
               SyscallSucceeds());
+}
+
+void NopHandler(int) {}
+
+// Test that one blocking call sends all bytes of a buffer that does not fit in
+// the socket buffers and is split across more than UIO_MAXIOV mappings.
+TEST_P(TcpSocketSendTest, FragmentedBlocking) {
+  const size_t size = std::max<size_t>(
+      ASSERT_NO_ERRNO_AND_VALUE(FixBuffers(connected_.get(), accepted_.get())),
+      2 * (UIO_MAXIOV + 1) * kPageSize);
+  Mapping m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(size, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  // Alternate protections so that each page is its own mapping.
+  for (size_t i = 0; i < size; i += 2 * kPageSize) {
+    ASSERT_THAT(mprotect(static_cast<char*>(m.ptr()) + i, kPageSize,
+                         PROT_READ | PROT_WRITE | PROT_EXEC),
+                SyscallSucceeds());
+  }
+  TestOneCall(m.ptr(), size);
+}
+
+// Test that a blocking call that a RST ends after it sent some bytes returns
+// the number of bytes sent, and leaves the error for SO_ERROR.
+TEST_P(TcpSocketSendTest, ResetPartial) {
+  const std::vector<char> buf(
+      ASSERT_NO_ERRNO_AND_VALUE(FixBuffers(connected_.get(), accepted_.get())));
+  const DisableSave ds;
+  std::promise<pid_t> tid;
+  ssize_t n;
+  ScopedThread t([&]() {
+    tid.set_value(gettid());
+    n = Send(connected_.get(), buf.data(), buf.size());
+  });
+  EXPECT_NO_ERRNO(
+      WaitUntilInterruptibleSleep(getpid(), tid.get_future().get()));
+  // The peer has unread data, so close sends a RST.
+  ASSERT_THAT(close(accepted_.release()), SyscallSucceeds());
+  t.Join();
+  EXPECT_GT(n, 0);
+  EXPECT_LT(n, static_cast<ssize_t>(buf.size()));
+  int err;
+  socklen_t len = sizeof(err);
+  ASSERT_THAT(getsockopt(connected_.get(), SOL_SOCKET, SO_ERROR, &err, &len),
+              SyscallSucceeds());
+  EXPECT_EQ(err, ECONNRESET);
+}
+
+// Tests of blocking sends that a signal interrupts, parameterized by address
+// family, send syscall and sa_flags.
+class TcpSocketSendSignalTest
+    : public TcpSocketTestBase,
+      public ::testing::WithParamInterface<std::tuple<int, SendOp, int>> {
+ public:
+  static std::string Name(const ::testing::TestParamInfo<ParamType>& info) {
+    const auto& [family, op, sa_flags] = info.param;
+    return absl::StrCat(FamilyName(family), op.name,
+                        sa_flags == 0 ? "" : "Restart");
+  }
+
+ protected:
+  void SetUp() override {
+    const auto& [family, op, sa_flags] = GetParam();
+    CreateSockets(family);
+  }
+};
+
+// Test that a signal that interrupts a blocking call after it sent some bytes
+// makes it return the number of bytes sent.
+TEST_P(TcpSocketSendSignalTest, Partial) {
+  const auto& [family, op, sa_flags] = GetParam();
+  const auto restore =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, NopHandler, sa_flags));
+  const std::vector<char> buf(
+      ASSERT_NO_ERRNO_AND_VALUE(FixBuffers(connected_.get(), accepted_.get())));
+  const DisableSave ds;
+  std::promise<pid_t> tid_promise;
+  ssize_t n;
+  int err;
+  ScopedThread t([&, call = op.call]() {
+    tid_promise.set_value(gettid());
+    n = call(connected_.get(), buf.data(), buf.size());
+    err = errno;
+  });
+  const pid_t tid = tid_promise.get_future().get();
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid));
+  EXPECT_THAT(tgkill(getpid(), tid, SIGUSR1), SyscallSucceeds());
+  t.Join();
+  EXPECT_GT(n, 0) << "errno " << err;
+  EXPECT_LT(n, static_cast<ssize_t>(buf.size()));
+}
+
+INSTANTIATE_TEST_SUITE_P(AllInetTests, TcpSocketSendSignalTest,
+                         ::testing::Combine(::testing::Values(AF_INET,
+                                                              AF_INET6),
+                                            ::testing::ValuesIn(kSendOps),
+                                            ::testing::Values(0, SA_RESTART)),
+                         TcpSocketSendSignalTest::Name);
+
+// Starts recv(MSG_WAITALL) for 3 bytes with 1 byte queued on receiver, waits
+// until it blocks, then calls event. Returns the result of recv.
+ssize_t BlockedRecvWaitAll(const FileDescriptor& sender,
+                           const FileDescriptor& receiver,
+                           std::function<void(pid_t)> event) {
+  EXPECT_THAT(send(sender.get(), "a", 1, 0), SyscallSucceedsWithValue(1));
+  struct pollfd pfd = {.fd = receiver.get(), .events = POLLIN};
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
+  std::promise<pid_t> tid_promise;
+  ssize_t n;
+  ScopedThread t([&]() {
+    char buf[3];
+    tid_promise.set_value(gettid());
+    n = recv(receiver.get(), buf, sizeof(buf), MSG_WAITALL);
+  });
+  const pid_t tid = tid_promise.get_future().get();
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(getpid(), tid));
+  event(tid);
+  t.Join();
+  return n;
+}
+
+// Closes fd, which sends a RST.
+void CloseWithReset(FileDescriptor& fd) {
+  constexpr struct linger kReset = {.l_onoff = 1, .l_linger = 0};
+  ASSERT_THAT(
+      setsockopt(fd.get(), SOL_SOCKET, SO_LINGER, &kReset, sizeof(kReset)),
+      SyscallSucceeds());
+  ASSERT_THAT(close(fd.release()), SyscallSucceeds());
+}
+
+// Sends a byte and a FIN in one segment.
+void SendByteWithFIN(const FileDescriptor& fd) {
+  constexpr int kOne = 1;
+  ASSERT_THAT(setsockopt(fd.get(), SOL_TCP, TCP_CORK, &kOne, sizeof(kOne)),
+              SyscallSucceeds());
+  ASSERT_THAT(send(fd.get(), "b", 1, 0), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(shutdown(fd.get(), SHUT_WR), SyscallSucceeds());
+}
+
+TEST_P(TcpSocketTest, WaitAllSignal) {
+  const auto restore = ASSERT_NO_ERRNO_AND_VALUE(
+      ScopedSigaction(SIGUSR1, NopHandler, SA_RESTART));
+  const DisableSave ds;
+  EXPECT_EQ(BlockedRecvWaitAll(connected_, accepted_,
+                               [](pid_t tid) {
+                                 ASSERT_THAT(tgkill(getpid(), tid, SIGUSR1),
+                                             SyscallSucceeds());
+                               }),
+            1);
+}
+
+TEST_P(TcpSocketTest, WaitAllShutdownRead) {
+  const DisableSave ds;
+  EXPECT_EQ(BlockedRecvWaitAll(connected_, accepted_,
+                               [&](pid_t) {
+                                 ASSERT_THAT(shutdown(accepted_.get(), SHUT_RD),
+                                             SyscallSucceeds());
+                               }),
+            1);
+}
+
+TEST_P(TcpSocketTest, WaitAllEOF) {
+  const DisableSave ds;
+  EXPECT_EQ(BlockedRecvWaitAll(connected_, accepted_,
+                               [&](pid_t) {
+                                 ASSERT_THAT(
+                                     shutdown(connected_.get(), SHUT_WR),
+                                     SyscallSucceeds());
+                               }),
+            1);
+}
+
+TEST_P(TcpSocketTest, WaitAllUrgent) {
+  // Netstack does not support urgent data.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+  const DisableSave ds;
+  EXPECT_EQ(BlockedRecvWaitAll(connected_, accepted_,
+                               [&](pid_t) {
+                                 ASSERT_THAT(
+                                     send(connected_.get(), "c", 1, MSG_OOB),
+                                     SyscallSucceedsWithValue(1));
+                               }),
+            1);
+}
+
+TEST_P(TcpSocketTest, WaitAllReset) {
+  const DisableSave ds;
+  EXPECT_EQ(BlockedRecvWaitAll(connected_, accepted_,
+                               [&](pid_t) { CloseWithReset(connected_); }),
+            1);
+  // The partial count leaves the error for the next call.
+  char c;
+  EXPECT_THAT(recv(accepted_.get(), &c, 1, 0),
+              SyscallFailsWithErrno(ECONNRESET));
+}
+
+// Test that recv(MSG_WAITALL) returns the data that arrives with the FIN, also
+// after shutdown(SHUT_WR), when the FIN makes the socket report POLLHUP.
+TEST_P(TcpSocketTest, WaitAllDataWithFIN) {
+  const DisableSave ds;
+  EXPECT_EQ(BlockedRecvWaitAll(connected_, accepted_,
+                               [&](pid_t) { SendByteWithFIN(connected_); }),
+            2);
+}
+
+TEST_P(TcpSocketTest, WaitAllDataWithFINAfterShutdownWrite) {
+  const DisableSave ds;
+  ASSERT_THAT(shutdown(accepted_.get(), SHUT_WR), SyscallSucceeds());
+  EXPECT_EQ(BlockedRecvWaitAll(connected_, accepted_,
+                               [&](pid_t) { SendByteWithFIN(connected_); }),
+            2);
+}
+
+// Test that recv(MSG_WAITALL) returns the data that arrives before a RST.
+TEST_P(TcpSocketTest, WaitAllDataThenReset) {
+  const DisableSave ds;
+  EXPECT_EQ(BlockedRecvWaitAll(connected_, accepted_,
+                               [&](pid_t) {
+                                 ASSERT_THAT(send(connected_.get(), "b", 1, 0),
+                                             SyscallSucceedsWithValue(1));
+                                 CloseWithReset(connected_);
+                               }),
+            2);
+}
+
+// Test that a recv(MSG_PEEK | MSG_WAITALL) that times out returns each queued
+// byte once.
+TEST_P(TcpSocketTest, WaitAllPeek) {
+  constexpr struct timeval kTimeout = {.tv_sec = 0, .tv_usec = 10000};
+  ASSERT_THAT(setsockopt(accepted_.get(), SOL_SOCKET, SO_RCVTIMEO, &kTimeout,
+                         sizeof(kTimeout)),
+              SyscallSucceeds());
+  ASSERT_THAT(send(connected_.get(), "ab", 2, 0), SyscallSucceedsWithValue(2));
+  struct pollfd pfd = {.fd = accepted_.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
+  char buf[8];
+  EXPECT_THAT(recv(accepted_.get(), buf, sizeof(buf), MSG_PEEK | MSG_WAITALL),
+              SyscallSucceedsWithValue(2));
+}
+
+// Returns whether msg has a control message of level and type.
+bool HasCmsg(struct msghdr* msg, int level, int type) {
+  for (struct cmsghdr* cmsg = CMSG_FIRSTHDR(msg); cmsg != nullptr;
+       cmsg = CMSG_NXTHDR(msg, cmsg)) {
+    if (cmsg->cmsg_level == level && cmsg->cmsg_type == type) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Reads 1 byte of a 2-byte recvmsg(flags) on fd, and returns whether the
+// result has a control message of level and type.
+bool RecvOneWithCmsg(int fd, int flags, int level, int type) {
+  char buf[2];
+  char control[256];
+  struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+  struct msghdr msg = {
+      .msg_iov = &iov,
+      .msg_iovlen = 1,
+      .msg_control = control,
+      .msg_controllen = sizeof(control),
+  };
+  EXPECT_THAT(RetryEINTR(recvmsg)(fd, &msg, flags),
+              SyscallSucceedsWithValue(1));
+  return HasCmsg(&msg, level, type);
+}
+
+// Tests of reads that return less than the buffer size, parameterized by
+// address family and recv flags.
+class TcpSocketShortRecvTest
+    : public TcpSocketTestBase,
+      public ::testing::WithParamInterface<std::tuple<int, int>> {
+ public:
+  static std::string Name(const ::testing::TestParamInfo<ParamType>& info) {
+    const auto& [family, flags] = info.param;
+    return absl::StrCat(FamilyName(family), flags == 0 ? "" : "WaitAll");
+  }
+
+ protected:
+  void SetUp() override {
+    const auto& [family, flags] = GetParam();
+    CreateSockets(family);
+  }
+
+  int flags() {
+    const auto& [family, flags] = GetParam();
+    return flags;
+  }
+};
+
+// Test that a recvmsg that returns 1 of 2 bytes has TCP_INQ. With MSG_WAITALL,
+// SO_RCVTIMEO ends the call.
+TEST_P(TcpSocketShortRecvTest, Inq) {
+  int one = 1;
+  ASSERT_THAT(setsockopt(accepted_.get(), SOL_TCP, TCP_INQ, &one, sizeof(one)),
+              SyscallSucceeds());
+  struct timeval tv = {.tv_sec = 0, .tv_usec = 10000};
+  ASSERT_THAT(
+      setsockopt(accepted_.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+  ASSERT_THAT(send(connected_.get(), "a", 1, 0), SyscallSucceedsWithValue(1));
+  struct pollfd pfd = {.fd = accepted_.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
+  EXPECT_TRUE(RecvOneWithCmsg(accepted_.get(), flags(), SOL_TCP, TCP_INQ));
+}
+
+// Test that a recvmsg that EOF ends after 1 byte has SO_TIMESTAMP.
+TEST_P(TcpSocketShortRecvTest, TimestampEOF) {
+  // TODO(b/78348848): SO_TIMESTAMP isn't implemented for TCP sockets.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+  int one = 1;
+  ASSERT_THAT(
+      setsockopt(accepted_.get(), SOL_SOCKET, SO_TIMESTAMP, &one, sizeof(one)),
+      SyscallSucceeds());
+  // Linux can enable packet timestamps after setsockopt returns.
+  while (true) {
+    ASSERT_THAT(send(connected_.get(), "a", 1, 0), SyscallSucceedsWithValue(1));
+    const bool has_timestamp =
+        RecvOneWithCmsg(accepted_.get(), 0, SOL_SOCKET, SO_TIMESTAMP);
+    ASSERT_FALSE(HasFailure());
+    if (has_timestamp) {
+      break;
+    }
+  }
+  ASSERT_THAT(send(connected_.get(), "a", 1, 0), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(shutdown(connected_.get(), SHUT_WR), SyscallSucceeds());
+  struct pollfd pfd = {.fd = accepted_.get(), .events = POLLRDHUP};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
+  EXPECT_TRUE(
+      RecvOneWithCmsg(accepted_.get(), flags(), SOL_SOCKET, SO_TIMESTAMP));
+}
+
+// Test that recvmsg(MSG_OOB) sets MSG_OOB in msg_flags.
+TEST_P(TcpSocketShortRecvTest, OOBFlag) {
+  // Netstack does not support urgent data.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+  ASSERT_THAT(send(connected_.get(), "a", 1, MSG_OOB),
+              SyscallSucceedsWithValue(1));
+  struct pollfd pfd = {.fd = accepted_.get(), .events = POLLPRI};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
+  char buf[2];
+  struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+  struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+  ASSERT_THAT(RetryEINTR(recvmsg)(accepted_.get(), &msg, MSG_OOB | flags()),
+              SyscallSucceedsWithValue(1));
+  EXPECT_NE(msg.msg_flags & MSG_OOB, 0) << msg.msg_flags;
+}
+
+// Test that a read stops at the urgent mark.
+TEST_P(TcpSocketShortRecvTest, UrgentMark) {
+  // Netstack does not support urgent data.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+  ASSERT_THAT(send(connected_.get(), "ab", 2, 0), SyscallSucceedsWithValue(2));
+  ASSERT_THAT(send(connected_.get(), "c", 1, MSG_OOB),
+              SyscallSucceedsWithValue(1));
+  ASSERT_THAT(send(connected_.get(), "de", 2, 0), SyscallSucceedsWithValue(2));
+  ASSERT_THAT(shutdown(connected_.get(), SHUT_WR), SyscallSucceeds());
+  struct pollfd pfd = {.fd = accepted_.get(), .events = POLLRDHUP};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
+  char buf[4];
+  EXPECT_THAT(recv(accepted_.get(), buf, sizeof(buf), flags()),
+              SyscallSucceedsWithValue(2));
+  EXPECT_THAT(recv(accepted_.get(), buf, sizeof(buf), flags()),
+              SyscallSucceedsWithValue(2));
+}
+
+INSTANTIATE_TEST_SUITE_P(AllInetTests, TcpSocketShortRecvTest,
+                         ::testing::Combine(::testing::Values(AF_INET,
+                                                              AF_INET6),
+                                            ::testing::Values(0, MSG_WAITALL)),
+                         TcpSocketShortRecvTest::Name);
+
+// Test that a splice from a pipe to a socket does not lock the pipe while it
+// waits for space in the socket.
+TEST_P(TcpSocketTest, SpliceToFullSocketPollPipe) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  ASSERT_THAT(fcntl(wfd.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
+  // A save restarts the blocked call.
+  const DisableSave ds;
+  std::promise<pid_t> tid;
+  ScopedThread t([&]() {
+    std::vector<char> buf(1 << 16);
+    tid.set_value(gettid());
+    // Splice until the socket has no space and the splice blocks. The
+    // socket fills while the pipe has data, so a write to the socket can be
+    // short. The RST below ends the splice.
+    while (true) {
+      // The pipe is non-blocking, so the splice is the only blocking call.
+      if (write(wfd.get(), buf.data(), buf.size()) < 0 && errno != EAGAIN) {
+        ADD_FAILURE() << "write: " << strerror(errno);
+        break;
+      }
+      const ssize_t n =
+          splice(rfd.get(), nullptr, connected_.get(), nullptr, buf.size(), 0);
+      if (n < 0) {
+        break;
+      }
+    }
+  });
+  EXPECT_NO_ERRNO(
+      WaitUntilInterruptibleSleep(getpid(), tid.get_future().get()));
+  // If the splice locks the pipe while it waits, poll waits for the lock
+  // until the splice ends, and only the RST below can end it.
+  struct pollfd pfd = {.fd = wfd.get(), .events = POLLOUT};
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceeds());
+  // The receiver has unread data, so close sends a RST.
+  ASSERT_THAT(close(accepted_.release()), SyscallSucceeds());
+  t.Join();
 }
 #endif  // __linux__
 
@@ -872,10 +1510,6 @@ TEST_P(TcpSocketTest, IntegerOptGetsockoptSmallBuffer) {
     }
   }
 }
-
-#ifndef TCP_INQ
-#define TCP_INQ 36
-#endif
 
 TEST_P(TcpSocketTest, TcpInqSetSockOpt) {
   char buf[1024];

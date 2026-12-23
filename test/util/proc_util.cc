@@ -35,9 +35,12 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/optional.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -373,6 +376,47 @@ bool StackTHPDisabled(std::vector<ProcSmapsEntry> maps) {
 bool IsTHPDisabled() {
   auto maps = ReadProcSelfSmaps();
   return StackTHPDisabled(maps.ValueOrDie());
+}
+
+namespace {
+
+// Returns the state field of /proc/[tgid]/task/[tid]/stat, such as 'R' or 'S'.
+// Fails with ESRCH if the thread does not exist or has exited.
+PosixErrorOr<char> LiveTaskState(pid_t tgid, pid_t tid) {
+  const std::string path = absl::StrCat("/proc/", tgid, "/task/", tid, "/stat");
+  PosixErrorOr<std::string> stat = GetContents(path);
+  if (!stat.ok()) {
+    if (stat.error().errno_value() == ENOENT) {
+      return PosixError(ESRCH, absl::StrCat(path, " does not exist"));
+    }
+    return stat.error();
+  }
+  // The format is "pid (comm) state ...", and comm can contain ')'.
+  const std::string& contents = stat.ValueOrDie();
+  const size_t paren = contents.rfind(')');
+  if (paren == std::string::npos || paren + 2 >= contents.size()) {
+    return PosixError(EINVAL, absl::StrCat("malformed stat: ", contents));
+  }
+  const char state = contents[paren + 2];
+  if (state == 'Z' || state == 'X') {
+    return PosixError(ESRCH, absl::StrCat("thread ", tid, " has exited"));
+  }
+  return state;
+}
+
+}  // namespace
+
+PosixError WaitUntilInterruptibleSleep(pid_t tgid, pid_t tid) {
+  // Each read of /proc is a syscall, and the wait can take many reads.
+  const DisableSave ds;
+  while (true) {
+    ASSIGN_OR_RETURN_ERRNO(const char state, LiveTaskState(tgid, tid));
+    if (state == 'S') {
+      return NoError();
+    }
+    // Leave the CPU to the thread that this function waits for.
+    absl::SleepFor(absl::Milliseconds(1));
+  }
 }
 
 std::string LimitTypeToString(LimitType type) {
