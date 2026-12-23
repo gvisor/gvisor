@@ -22,6 +22,11 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <sstream>
+#include <string>
+#include <thread>  // NOLINT
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -132,6 +137,48 @@ TEST(SchedSetschedulerTest, BasicSetGet) {
   int policy = sched_getscheduler(0);
   EXPECT_THAT(policy, SyscallSucceeds());
   EXPECT_EQ(policy, SCHED_BATCH);
+}
+
+// Returns the policy field (field 41) of /proc/thread-self/stat.
+PosixErrorOr<int> ProcStatPolicy() {
+  std::ifstream in("/proc/thread-self/stat");
+  if (!in.is_open()) {
+    return PosixError(errno, "open /proc/thread-self/stat");
+  }
+  std::string stat((std::istreambuf_iterator<char>(in)),
+                   std::istreambuf_iterator<char>());
+  // comm (field 2) may contain spaces, so start after its closing ')'. The
+  // next field is state (field 3).
+  size_t comm_end = stat.rfind(')');
+  if (comm_end == std::string::npos) {
+    return PosixError(EINVAL, "no comm in /proc/thread-self/stat: " + stat);
+  }
+  std::istringstream fields(stat.substr(comm_end + 1));
+  std::string field;
+  for (int i = 3; i <= 41; i++) {
+    if (!(fields >> field)) {
+      return PosixError(
+          EINVAL, "fewer than 41 fields in /proc/thread-self/stat: " + stat);
+    }
+  }
+  std::istringstream value(field);
+  int policy;
+  if (!(value >> policy) || !value.eof()) {
+    return PosixError(EINVAL, "policy field is not an integer: " + field);
+  }
+  return policy;
+}
+
+TEST(SchedSetschedulerTest, ProcStatReportsPolicy) {
+  // Use a separate thread: without CAP_SYS_NICE a thread may not be able to
+  // leave SCHED_IDLE, so the test thread must keep its original policy.
+  std::thread([] {
+    struct sched_param param = {};
+    for (int policy : {SCHED_BATCH, SCHED_IDLE}) {
+      ASSERT_THAT(sched_setscheduler(0, policy, &param), SyscallSucceeds());
+      EXPECT_THAT(ProcStatPolicy(), IsPosixErrorOkAndHolds(policy));
+    }
+  }).join();
 }
 
 TEST(SchedAttrTest, InvalidPIDReturnsEINVAL) {
