@@ -213,11 +213,10 @@ func saveOptsFromSpec(spec *specs.Spec, fds []*fd.FD, useCheckpointGofer bool) (
 
 func newProcInternalData(conf *config.Config, spec *specs.Spec, containerName string) *proc.InternalData {
 	data := &proc.InternalData{
-		UseDefaultGVisorMarkerFile: true,
-		OverrideProcs:              procFiles(conf),
-		SaveTriggerEnabled:         specutils.AnnotationToBool(spec, annotationCheckpointEnable),
-		FSCheckpointEnabled:        specutils.AnnotationToBool(spec, annotationFSCheckpointEnable),
-		ContainerName:              containerName,
+		OverrideProcs:       procFiles(conf),
+		SaveTriggerEnabled:  specutils.AnnotationToBool(spec, annotationCheckpointEnable),
+		FSCheckpointEnabled: specutils.AnnotationToBool(spec, annotationFSCheckpointEnable),
+		ContainerName:       containerName,
 	}
 	if spec.Process != nil {
 		data.ContainerUID = auth.KUID(spec.Process.User.UID)

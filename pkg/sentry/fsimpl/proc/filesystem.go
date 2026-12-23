@@ -52,8 +52,7 @@ func parseIDName(name string) (int32, bool) {
 //
 // +stateify savable
 type FilesystemType struct {
-	// GVisorMarkerFile is the default for mounts without InternalData and
-	// mounts that set InternalData.UseDefaultGVisorMarkerFile.
+	// GVisorMarkerFile enables gvisor/kernel_is_gvisor on every procfs mount.
 	GVisorMarkerFile bool
 }
 
@@ -118,9 +117,7 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 	if opts.InternalData != nil {
 		internalData = *opts.InternalData.(*InternalData)
 	}
-	if opts.InternalData == nil || internalData.UseDefaultGVisorMarkerFile {
-		internalData.GVisorMarkerFile = ft.GVisorMarkerFile
-	}
+	internalData.GVisorMarkerFile = ft.GVisorMarkerFile || internalData.GVisorMarkerFile
 
 	inode, err := procfs.newTasksInode(ctx, k, pidns, &internalData)
 	if err != nil {
@@ -190,13 +187,9 @@ type InternalData struct {
 	// filesystem checkpoint by writing to /proc/gvisor/fscheckpoint.
 	FSCheckpointEnabled bool
 
-	// GVisorMarkerFile indicates whether a file named gvisor/kernel_is_gvisor
-	// should exist in the procfs.
+	// GVisorMarkerFile enables gvisor/kernel_is_gvisor on this mount even
+	// when FilesystemType.GVisorMarkerFile is false.
 	GVisorMarkerFile bool
-
-	// UseDefaultGVisorMarkerFile uses the filesystem type's marker setting
-	// instead of GVisorMarkerFile, leaving the other mount options intact.
-	UseDefaultGVisorMarkerFile bool
 
 	// ContainerName is the container this procfs belongs to. ContainerUID and
 	// ContainerGID are the IDs of its initial process.

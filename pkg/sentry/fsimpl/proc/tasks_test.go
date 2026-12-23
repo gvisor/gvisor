@@ -183,8 +183,10 @@ func TestMarkerFilePolicy(t *testing.T) {
 	}{
 		{name: "disabled"},
 		{name: "enabled", enabled: true, want: true},
-		{name: "explicit-off", enabled: true, opts: vfs.GetFilesystemOptions{InternalData: &InternalData{}}},
-		{name: "explicit-on", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{GVisorMarkerFile: true}}, want: true},
+		{name: "both-off", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{}}},
+		{name: "sandbox-only", enabled: true, opts: vfs.GetFilesystemOptions{InternalData: &InternalData{}}, want: true},
+		{name: "mount-only", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{GVisorMarkerFile: true}}, want: true},
+		{name: "both-on", enabled: true, opts: vfs.GetFilesystemOptions{InternalData: &InternalData{GVisorMarkerFile: true}}, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			k, err := testutil.Boot()
