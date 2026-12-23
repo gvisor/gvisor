@@ -427,14 +427,14 @@ TEST(UnixSocketPeerCredRaceTest, SendCredsRacesWithPeerReap) {
   // Used by sender threads to signal errors to the main thread
   std::atomic<int> sender_errno(0);
 
-  std::array<std::unique_ptr<ScopedThread>, kCredRaceSenders> senders;
+  std::array<std::unique_ptr<ScopedThread<>>, kCredRaceSenders> senders;
 
   // Declared after senders so that it is destroyed before the senders
   // are joined.
   Cleanup stop_senders([&] { pids_w.reset(); });
 
   for (auto& sender : senders) {
-    sender = std::make_unique<ScopedThread>([&] {
+    sender = std::make_unique<ScopedThread<>>([&] {
       pid_t pid;
       while (RetryEINTR(read)(pids_r.get(), &pid, sizeof(pid)) == sizeof(pid)) {
         int err;

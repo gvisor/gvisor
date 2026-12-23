@@ -3275,7 +3275,7 @@ class BlockingChild {
 
   // Must be last to ensure that the destructor for the thread is run before
   // any other member of the object is destroyed.
-  ScopedThread thread_;
+  ScopedThread<> thread_;
 };
 
 TEST(ProcTask, NewThreadAppears) {

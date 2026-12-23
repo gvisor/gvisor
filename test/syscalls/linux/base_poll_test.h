@@ -60,7 +60,7 @@ class TimerThread {
 
   // Must be last to ensure that the destructor for the thread is run before
   // any other member of the object is destroyed.
-  ScopedThread thread_;
+  ScopedThread<> thread_;
 };
 
 // Base test fixture for poll, select, ppoll, and pselect tests.

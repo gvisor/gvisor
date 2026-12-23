@@ -747,7 +747,7 @@ tpacket_req MakeRingReq(uint32_t blocks) {
 void RunWithBarrier(const std::vector<std::function<void()>>& fns) {
   const int count = static_cast<int>(fns.size());
   std::atomic<int> ready{0};
-  std::deque<ScopedThread> threads;
+  std::deque<ScopedThread<>> threads;
   for (const auto& fn : fns) {
     threads.emplace_back([&ready, count, &fn] {
       ready.fetch_add(1);

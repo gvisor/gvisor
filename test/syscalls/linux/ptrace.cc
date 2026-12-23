@@ -2713,7 +2713,7 @@ TEST(PtraceTest, ExecvePtraceLockStress) {
   const DisableSave ds;  // Too many threads
   constexpr int kThreadCount = 20;
   constexpr int kAttachAttempts = 100;
-  std::unique_ptr<ScopedThread> threads[kThreadCount];
+  std::unique_ptr<ScopedThread<>> threads[kThreadCount];
 
   int sockets[2];
   ASSERT_THAT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), SyscallSucceeds());
@@ -2739,7 +2739,7 @@ TEST(PtraceTest, ExecvePtraceLockStress) {
   ASSERT_EQ(ReadFd(sockets[1], &done, 1), 1);  // wait till tracee is ready
 
   for (int i = 0; i < kThreadCount; i++) {
-    threads[i] = std::make_unique<ScopedThread>([&]() {
+    threads[i] = std::make_unique<ScopedThread<>>([&]() {
       for (int j = 0; j < kAttachAttempts; j++) {
         if (ptrace(PTRACE_ATTACH, tracee_pid, 0, 0) == 0) {
           waitpid(tracee_pid, nullptr, 0);

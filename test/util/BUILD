@@ -334,6 +334,16 @@ cc_library(
     deps = [":logging"],
 )
 
+cc_test(
+    name = "thread_util_test",
+    size = "small",
+    srcs = ["thread_util_test.cc"],
+    deps = select_gtest() + [
+        ":test_main",
+        ":thread_util",
+    ],
+)
+
 cc_library(
     name = "time_util",
     testonly = 1,
