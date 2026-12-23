@@ -41,8 +41,8 @@ type eventFile struct {
 }
 
 // Valid implements kernfs.Inode.Valid.
-func (f *eventFile) Valid(ctx context.Context, parent *kernfs.Dentry, name string) bool {
-	return !f.c.deleted.Load()
+func (f *eventFile) Valid(ctx context.Context, parent *kernfs.Dentry, name string) (bool, error) {
+	return !f.c.deleted.Load(), nil
 }
 
 func (fs *filesystem) newEventFile(ctx context.Context, uid auth.KUID, gid auth.KGID, c *cgroup, data vfs.DynamicBytesSource, ctrl controller) *eventFile {

@@ -264,8 +264,8 @@ func (s *fdSymlink) Getlink(ctx context.Context, mnt *vfs.Mount) (vfs.VirtualDen
 // Valid implements kernfs.Inode.Valid.
 //
 // +checklocksexclude:s.task.mu
-func (s *fdSymlink) Valid(ctx context.Context, parent *kernfs.Dentry, name string) bool {
-	return taskFDExists(ctx, s.fs, s.task, s.fd)
+func (s *fdSymlink) Valid(ctx context.Context, parent *kernfs.Dentry, name string) (bool, error) {
+	return taskFDExists(ctx, s.fs, s.task, s.fd), nil
 }
 
 // fdInfoDirInode represents the inode for /proc/[pid]/fdinfo directory.
@@ -445,6 +445,6 @@ func (d *fdInfoData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 // Valid implements kernfs.Inode.Valid.
 //
 // +checklocksexclude:d.task.mu
-func (d *fdInfoData) Valid(ctx context.Context, parent *kernfs.Dentry, name string) bool {
-	return taskFDExists(ctx, d.fs, d.task, d.fd)
+func (d *fdInfoData) Valid(ctx context.Context, parent *kernfs.Dentry, name string) (bool, error) {
+	return taskFDExists(ctx, d.fs, d.task, d.fd), nil
 }

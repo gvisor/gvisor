@@ -37,8 +37,12 @@ type cgroupInterfaceFile struct {
 }
 
 // Valid implements kernfs.Inode.Valid.
-func (f *cgroupInterfaceFile) Valid(ctx context.Context, parent *kernfs.Dentry, name string) bool {
-	return !f.c.deleted.Load()
+func (f *cgroupInterfaceFile) Valid(
+	ctx context.Context,
+	parent *kernfs.Dentry,
+	name string,
+) (bool, error) {
+	return !f.c.deleted.Load(), nil
 }
 
 // SetStat implements kernfs.Inode.SetStat.

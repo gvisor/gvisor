@@ -689,45 +689,52 @@ func (i *inode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentr
 	return &fd.vfsfd, nil
 }
 
-func (i *inode) Valid(ctx context.Context, parent *kernfs.Dentry, name string) bool {
+// Valid implements kernfs.Inode.Valid.
+func (i *inode) Valid(ctx context.Context, parent *kernfs.Dentry, name string) (bool, error) {
 	now := i.fs.clock.Now()
 	if entryTime := SeqAtomicLoadTime(&i.entryTimeSeq, &i.entryTime); entryTime.After(now) {
-		return true
+		return true, nil
 	}
 
 	i.attrMu.Lock()
 	defer i.attrMu.Unlock()
 	if i.entryTime.After(now) {
-		return true
+		return true, nil
 	}
 
 	in := linux.FUSELookupIn{Name: linux.CString(name)}
 	req := i.fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), parent.Inode().(*inode).nodeID, linux.FUSE_LOOKUP, &in)
 	res, err := i.fs.conn.Call(ctx, req)
-	if err != nil {
-		return false
+	if err == nil {
+		err = res.Error()
 	}
-	if res.Error() != nil {
-		return false
+	if err != nil {
+		if linuxerr.Equals(linuxerr.EINTR, err) || linuxerr.Equals(linuxerr.ERESTARTSYS, err) || linuxerr.Equals(linuxerr.ENOMEM, err) {
+			// The lookup was interrupted (by a fatal signal or a checkpoint), or
+			// the server ran out of memory. Neither says whether the entry still
+			// exists.
+			return false, err
+		}
+		return false, nil
 	}
 	var out linux.FUSEEntryOut
 	if res.UnmarshalPayload(&out) != nil {
-		return false
+		return false, nil
 	}
 	if i.nodeID != out.NodeID {
-		return false
+		return false, nil
 	}
 	// Don't enforce fuse_invalid_attr() => fuse_valid_type(),
 	// fuse_valid_size() since inode.updateAttrs() and its callers
 	// don't. But do enforce fuse_stale_inode():
 	if i.generation != out.Generation {
-		return false
+		return false, nil
 	}
 	if (i.mode.RacyLoad()^out.Attr.Mode)&linux.S_IFMT != 0 {
-		return false
+		return false, nil
 	}
 	i.updateEntryTime(int64(out.EntryValid), int64(out.EntryValidNSec))
-	return true
+	return true, nil
 }
 
 // Lookup implements kernfs.Inode.Lookup.
