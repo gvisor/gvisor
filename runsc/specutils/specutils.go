@@ -415,6 +415,12 @@ type ResolvedMount struct {
 	// NonDir is true if the gofer serves the mount and its target is not a
 	// directory.
 	NonDir bool `json:"nonDir,omitempty"`
+
+	// StagedPath is the path, in the root of the gofer, at which the gofer
+	// mounted the source, if that is outside the container root: the mount is
+	// staged, or it is in a staged mount. It is empty if the gofer mounted the
+	// source at the destination. The Sentry does not need it.
+	StagedPath string `json:"-"`
 }
 
 // ReadMounts reads the resolved mounts from a file.

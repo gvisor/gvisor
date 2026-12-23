@@ -506,7 +506,10 @@ func TestConnectionConfigs(t *testing.T) {
 		mountConfs []specutils.GoferMountConf
 		ioFDs      []int
 		devIoFD    int
-		want       []wantCfg
+		// root is the served container root; empty means "/".
+		root        string
+		stagedPaths []string
+		want        []wantCfg
 	}{
 		{
 			name: "no suppression",
@@ -603,6 +606,30 @@ func TestConnectionConfigs(t *testing.T) {
 			},
 		},
 		{
+			name: "staged mount",
+			spec: &specs.Spec{
+				Mounts: []specs.Mount{
+					{Type: "bind", Source: "/a", Destination: "/a"},
+					{Type: "bind", Source: "/b", Destination: "/b"},
+				},
+			},
+			mountConfs: []specutils.GoferMountConf{
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
+				{Lower: specutils.Lisafs, Upper: specutils.NoOverlay},
+			},
+			ioFDs:       []int{10, 11, 12},
+			devIoFD:     20,
+			root:        "/root",
+			stagedPaths: []string{"", "/1"},
+			want: []wantCfg{
+				{ioFD: 10, mountPath: "/root"},
+				{ioFD: 11, mountPath: "/root/a"},
+				{ioFD: 12, mountPath: "/1"},
+				{ioFD: 20, mountPath: "/root/dev", devGofer: true},
+			},
+		},
+		{
 			name: "overlaid rootfs is readonly",
 			spec: &specs.Spec{Root: &specs.Root{Readonly: false}},
 			mountConfs: []specutils.GoferMountConf{
@@ -621,7 +648,15 @@ func TestConnectionConfigs(t *testing.T) {
 				devIoFD:    tc.devIoFD,
 				mountConfs: tc.mountConfs,
 			}
-			got := g.connectionConfigs(tc.spec, "/root")
+			root := tc.root
+			if root == "" {
+				root = "/"
+			}
+			stagedPaths := tc.stagedPaths
+			if stagedPaths == nil {
+				stagedPaths = make([]string, len(tc.spec.Mounts))
+			}
+			got := g.connectionConfigs(tc.spec, root, stagedPaths)
 			if len(got) != len(tc.want) {
 				t.Fatalf("connectionConfigs() returned %d entries (%+v), want %d (%+v)", len(got), got, len(tc.want), tc.want)
 			}
