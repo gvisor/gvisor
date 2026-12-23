@@ -136,20 +136,33 @@ TEST_P(UnboundDgramUnixSocketPairTest, SendtoBackpressure) {
   ASSERT_TRUE(ev.events & EPOLLOUT);
 
   char buf[kSize] = {};
-  auto send_packet = [&] {
-    return RetryEINTR(sendto)(tx, buf, sizeof(buf), MSG_DONTWAIT,
+  auto send_packet = [&](int size) {
+    return RetryEINTR(sendto)(tx, buf, size, MSG_DONTWAIT,
                               sockets->first_addr(),
                               sockets->first_addr_size());
   };
+  struct pollfd pfd = {tx, POLLOUT, 0};
+  // Draining a datagram wakes the sender even if it stayed writable.
+  for (int size : {0, 1024}) {
+    ASSERT_THAT(send_packet(size), SyscallSucceedsWithValue(size));
+    EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+    EXPECT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, 0),
+                SyscallSucceedsWithValue(0));
+    ASSERT_THAT(RetryEINTR(recv)(rx, buf, sizeof(buf), MSG_DONTWAIT),
+                SyscallSucceedsWithValue(size));
+    ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, 0),
+                SyscallSucceedsWithValue(1));
+    EXPECT_TRUE(ev.events & EPOLLOUT);
+  }
+
   // One packet puts the sender above the writable threshold even
   // though the receiver still has room.
-  ASSERT_THAT(send_packet(), SyscallSucceedsWithValue(kSize));
-  struct pollfd pfd = {tx, POLLOUT, 0};
+  ASSERT_THAT(send_packet(kSize), SyscallSucceedsWithValue(kSize));
   EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(0));
 
   int sent = 1;
   while (true) {
-    const ssize_t n = send_packet();
+    const ssize_t n = send_packet(kSize);
     if (n < 0) {
       ASSERT_EQ(errno, EAGAIN);
       break;
@@ -173,7 +186,7 @@ TEST_P(UnboundDgramUnixSocketPairTest, SendtoBackpressure) {
   ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, 1, 0),
               SyscallSucceedsWithValue(1));
   EXPECT_TRUE(ev.events & EPOLLOUT);
-  ASSERT_THAT(send_packet(), SyscallSucceedsWithValue(kSize));
+  ASSERT_THAT(send_packet(kSize), SyscallSucceedsWithValue(kSize));
 
   // Closing the receiver also frees space for the sender.
   ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(0));

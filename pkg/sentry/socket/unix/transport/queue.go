@@ -189,9 +189,7 @@ func (q *queue) enqueue(ctx context.Context, data [][]byte, c ControlMessages, f
 
 	notify = true
 	q.used += l
-	if l == 0 {
-		sender = nil
-	} else if sender != nil {
+	if sender != nil {
 		sender.used.Add(l)
 	}
 	if c.Rights != nil {

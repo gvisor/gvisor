@@ -401,15 +401,15 @@ type message struct {
 	Address Address
 }
 
-// releaseSender returns the sender to wake on a transition to writable.
+// releaseSender returns the sender to wake if it can write. A send to a
+// full destination can block even while the sender is writable.
 func (m *message) releaseSender() *datagramSendBuffer {
 	b := m.sender
 	if b == nil {
 		return nil
 	}
 	used := b.used.Add(-m.Length())
-	limit := b.limit.Load()
-	if !bufferWritable(used+m.Length(), limit) && bufferWritable(used, limit) {
+	if bufferWritable(used, b.limit.Load()) {
 		return b
 	}
 	return nil
