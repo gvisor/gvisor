@@ -510,6 +510,10 @@ syscall_test(
     # This fixed page-table leak workload makes millions of calls and does not
     # consume their trace output. Keep debug logs without per-syscall tracing.
     args = ["--strace=false"],
+    # On Linux, page-table pages stay allocated for some time after munmap:
+    # processes used less than 1 MB of page tables, but the kernel held up to
+    # 150 MB. The default VM of a test this size can run out of memory.
+    requirements = test_requirements(memory_mib = 1024),
     save = False,  # save tests incorrectly shorten timeout to "long"
     test = "//test/syscalls/linux:mmap_eternal_test",
 )
@@ -1488,7 +1492,6 @@ syscall_test(
 )
 
 syscall_test(
-    size = "small",
     # FIXME(b/323000153): These tests fail with S/R, fix them and then enable.
     save = False,
     test = "//test/syscalls/linux:close_range_test",
