@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <climits>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -629,6 +630,57 @@ TEST(IntervalTimerTest, NegativeInterval) {
   new_value.it_interval.tv_nsec = -2;
   new_value.it_value.tv_nsec = 1000000;
   EXPECT_THAT(timer.Set(0, new_value), PosixErrorIs(EINVAL, _));
+}
+
+TEST(IntervalTimerTest, SetLargestValidTimespecSucceeds) {
+  struct sigevent sev = {};
+  sev.sigev_notify = SIGEV_NONE;
+  const auto timer =
+      ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
+
+  // On Linux, a time of 9223372036 seconds or more becomes the largest time,
+  // 2^63 - 1 nanoseconds. A smaller interval reads back as set.
+  constexpr int kTimerSecs = 1000;
+  constexpr time_t kMaxSecs = 9223372036;
+  const struct timespec kLargest = {kMaxSecs, 854775807};
+  struct Case {
+    struct timespec value;
+    struct timespec interval;
+    struct timespec want_interval;
+  };
+  const Case kCases[] = {
+      {{kTimerSecs, 0}, {kMaxSecs - 1, 999999999}, {kMaxSecs - 1, 999999999}},
+      {{kTimerSecs, 0}, {kMaxSecs, 0}, kLargest},
+      {{kTimerSecs, 0}, {kMaxSecs, 999999999}, kLargest},
+      {{kTimerSecs, 0}, {LONG_MAX, 999999999}, kLargest},
+      {{kMaxSecs, 999999999}, {0, 0}, {0, 0}},
+  };
+  const int kFlags[] = {0, TIMER_ABSTIME};
+  for (const int flags : kFlags) {
+    for (const Case& c : kCases) {
+      SCOPED_TRACE(::testing::Message()
+                   << "flags=" << flags << " value={" << c.value.tv_sec << ", "
+                   << c.value.tv_nsec << "} interval={" << c.interval.tv_sec
+                   << ", " << c.interval.tv_nsec << "}");
+
+      struct itimerspec its = {};
+      its.it_value = c.value;
+      its.it_interval = c.interval;
+      // The largest time is far in the future on CLOCK_MONOTONIC. Make the
+      // other absolute times kTimerSecs from now.
+      if (flags == TIMER_ABSTIME && its.it_value.tv_sec < kMaxSecs) {
+        struct timespec now = {};
+        ASSERT_THAT(clock_gettime(CLOCK_MONOTONIC, &now), SyscallSucceeds());
+        its.it_value.tv_sec += now.tv_sec;
+      }
+      ASSERT_NO_ERRNO(timer.Set(flags, its));
+
+      const struct itimerspec cur = ASSERT_NO_ERRNO_AND_VALUE(timer.Get());
+      EXPECT_GT(cur.it_value.tv_sec, kTimerSecs / 2);
+      EXPECT_EQ(cur.it_interval.tv_sec, c.want_interval.tv_sec);
+      EXPECT_EQ(cur.it_interval.tv_nsec, c.want_interval.tv_nsec);
+    }
+  }
 }
 
 }  // namespace
