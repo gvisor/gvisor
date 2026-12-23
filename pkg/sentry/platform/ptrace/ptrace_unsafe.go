@@ -15,6 +15,7 @@
 package ptrace
 
 import (
+	"fmt"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -113,6 +114,29 @@ func (t *thread) getSignalInfo(si *linux.SignalInfo) error {
 		return errno
 	}
 	return nil
+}
+
+// rseqRegistered returns true if t has a registered rseq area. It returns
+// false if the host kernel cannot report rseq registration.
+func (t *thread) rseqRegistered() (bool, error) {
+	// struct ptrace_rseq_configuration, which starts with rseq_abi_pointer.
+	var conf [3]uint64
+	_, _, errno := unix.RawSyscall6(
+		unix.SYS_PTRACE,
+		unix.PTRACE_GET_RSEQ_CONFIGURATION,
+		uintptr(t.tid),
+		unsafe.Sizeof(conf),
+		uintptr(unsafe.Pointer(&conf)),
+		0, 0)
+	switch errno {
+	case 0:
+		return conf[0] != 0, nil
+	case unix.EIO:
+		// The host kernel is older than 5.13.
+		return false, nil
+	default:
+		return false, fmt.Errorf("PTRACE_GET_RSEQ_CONFIGURATION: %w", errno)
+	}
 }
 
 // clone creates a new thread from this one.

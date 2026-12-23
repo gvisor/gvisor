@@ -199,6 +199,10 @@ type subprocess struct {
 // syscall that the Sentry injects with ptrace.
 var errStubSeccompRejected = errors.New("seccomp says no")
 
+// errStubFault is returned when a stub thread gets a fault signal from the
+// host kernel while it executes a syscall that the Sentry injects.
+var errStubFault = errors.New("stub thread faulted")
+
 var seccompNotifyIsSupported = false
 
 func initSeccompNotify() {
@@ -439,6 +443,26 @@ func newSubprocess(create func() (*thread, error), memoryFile *pgalloc.MemoryFil
 	}
 
 	return sp, nil
+}
+
+// killAndReap kills the process of t and waits until it exits.
+//
+// Precondition: if t is traced, the caller runs on the tracer OS thread.
+func (t *thread) killAndReap() {
+	t.kill()
+	var status unix.WaitStatus
+	for {
+		// The process can be in a ptrace stop, such as the
+		// PTRACE_EVENT_EXIT stop, that a wait already reported.
+		hostsyscall.RawSyscallErrno(unix.SYS_PTRACE, unix.PTRACE_CONT, uintptr(t.tid), 0)
+		_, err := unix.Wait4(int(t.tid), &status, unix.WALL, nil)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil || status.Exited() || status.Signaled() {
+			return
+		}
+	}
 }
 
 // mapSharedRegions maps the shared regions that are used between the subprocess
@@ -838,6 +862,22 @@ func (t *thread) syscall(regs *arch.Registers) (rval, forkedPID uintptr, err err
 			}
 			if si.Code == linux.SYS_SECCOMP {
 				return 0, 0, errStubSeccompRejected
+			}
+		}
+		switch sig {
+		case unix.SIGSEGV, unix.SIGBUS, unix.SIGILL, unix.SIGFPE:
+			// A fault that the host kernel generated repeats each
+			// time that the thread resumes. Only the host kernel
+			// and the threads of the stub process can send a
+			// positive si_code, and the stub filters do not let
+			// stub threads send signals. An action-optional
+			// machine check does not repeat.
+			var si linux.SignalInfo
+			if err := t.getSignalInfo(&si); err != nil {
+				return 0, 0, fmt.Errorf("cannot get signal info: %w", err)
+			}
+			if si.Code > 0 && !(sig == unix.SIGBUS && si.Code == linux.BUS_MCEERR_AO) {
+				return 0, 0, fmt.Errorf("%w: thread %d:%d, signal %d, code %d, address %#x", errStubFault, t.tgid, t.tid, sig, si.Code, si.Addr())
 			}
 		}
 		// Some other signal caused a thread stop. Ignore.
