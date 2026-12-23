@@ -616,6 +616,12 @@ func (d *Dentry) isRegular() bool {
 
 // InotifyWithParent implements vfs.DentryImpl.InotifyWithParent.
 func (d *Dentry) InotifyWithParent(ctx context.Context, events, cookie uint32, et vfs.EventType) {
+	// Avoid locking ancestryMu if there are no watches to notify. This can miss
+	// a watch only if the watch is added or d is renamed during this call.
+	if parent := d.parent.Load(); d.inode.Watches().Size() == 0 && (parent == nil || parent.inode.Watches().Size() == 0) {
+		return
+	}
+
 	if d.isDir() {
 		events |= linux.IN_ISDIR
 	}
