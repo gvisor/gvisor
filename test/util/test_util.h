@@ -245,6 +245,9 @@ constexpr char kStarnix[] = "starnix";
 constexpr char kSystrap[] = "systrap";
 }  // namespace Platform
 
+// A poll(2)/epoll_wait(2) timeout that never expires.
+constexpr int kInfiniteTimeout = -1;
+
 bool IsRunningOnGvisor();
 bool IsRunningOnRunsc();
 const std::string GvisorPlatform();

@@ -55,6 +55,21 @@ func writev(fd int, srcs []unix.Iovec) (uint64, error) {
 	return uint64(n), nil
 }
 
+// hasQueuedData returns whether the host socket fd has data to read.
+func hasQueuedData(fd int) bool {
+	var val int32
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.TIOCINQ, uintptr(unsafe.Pointer(&val)))
+	return errno == 0 && val != 0
+}
+
+// atUrgentMark returns whether the next byte to read from the host socket fd is
+// the urgent byte.
+func atUrgentMark(fd int) bool {
+	var val int32
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCATMARK, uintptr(unsafe.Pointer(&val)))
+	return errno == 0 && val != 0
+}
+
 func ioctl(ctx context.Context, fd int, io usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
 	switch cmd := uintptr(args[1].Int()); cmd {
 	case unix.TIOCINQ, unix.TIOCOUTQ:
