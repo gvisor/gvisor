@@ -1811,7 +1811,7 @@ TEST(FcntlTest, SetFlSetOwnSetSigDoNotRace) {
     }
   };
 
-  std::list<ScopedThread> threads;
+  std::list<ScopedThread<>> threads;
   for (int i = 0; i < 10; i++) {
     threads.emplace_back(set_async);
     threads.emplace_back(reset_async);
