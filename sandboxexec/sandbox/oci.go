@@ -16,6 +16,7 @@ package sandbox
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -24,10 +25,6 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
-
-// defaultInitArgs is the placeholder init that keeps the sandbox alive for
-// Exec calls.
-var defaultInitArgs = []string{"/bin/sleep", "infinity"}
 
 // baseEnv is prepended to the process environment unless SkipBaseEnv is set.
 var baseEnv = []string{"PATH=/bin:/usr/bin:/usr/local/bin"}
@@ -289,7 +286,7 @@ func newSpec(cfg bundleConfig) (*specs.Spec, error) {
 		},
 		Process: &specs.Process{
 			User:         user,
-			Args:         defaultInitArgs,
+			Args:         initArgs,
 			Cwd:          cfg.WorkingDir,
 			Capabilities: cfg.Capabilities,
 		},
@@ -382,7 +379,21 @@ func newBundle(cfg bundleConfig) (string, error) {
 		return "", fmt.Errorf("failed to write config.json: %w", err)
 	}
 	if cfg.RootPath == "" {
-		if err := os.MkdirAll(filepath.Join(bundleDir, defaultRootfsDir), 0755); err != nil {
+		rootfs := filepath.Join(bundleDir, defaultRootfsDir)
+		// Keep the mode of a root that exists. Mkdir applies the umask, so
+		// set the mode of a new root explicitly: any user of the sandbox
+		// must be able to look up paths in it.
+		err := os.Mkdir(rootfs, 0755)
+		if err == nil {
+			if err = os.Chmod(rootfs, 0755); err != nil {
+				os.Remove(rootfs)
+			}
+		} else if errors.Is(err, os.ErrExist) {
+			if fi, statErr := os.Stat(rootfs); statErr == nil && fi.IsDir() {
+				err = nil
+			}
+		}
+		if err != nil {
 			os.Remove(configPath)
 			return "", fmt.Errorf("failed to create bundle directories: %w", err)
 		}

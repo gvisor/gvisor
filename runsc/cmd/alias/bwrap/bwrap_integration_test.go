@@ -988,7 +988,7 @@ func TestAsPID1(t *testing.T) {
 			wantPID1: true,
 		},
 		{
-			// Without --as-pid-1 the /bin/sleep placeholder is PID 1.
+			// Without --as-pid-1 the init placeholder is PID 1.
 			name: "NotPID1ByDefault",
 			bwrapArgs: []string{
 				"--unshare-user",

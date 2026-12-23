@@ -660,14 +660,25 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	// Launch the sandbox in detached mode via os/exec.
 	args := append(options.runscGlobalArgs(), globalFlags...)
 
+	var initProg *os.File
 	if isCheckpointRestore {
 		args = append(args, "restore", "--image-path", checkpointRestoreDir, "--detach", sb.id)
 	} else {
+		initProg, err = initFile(options.runtimeDir)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create init program: %w", err)
+		}
+		// runsc gives the descriptor to the sandbox before it returns.
+		defer initProg.Close()
 		args = append(args, "run")
 		args = append(args, runFlags...)
-		args = append(args, "--bundle", sb.bundleDir, "--detach", sb.id)
+		// ExtraFiles starts at descriptor 3 in the child.
+		args = append(args, "--exec-fd=3", "--bundle", sb.bundleDir, "--detach", sb.id)
 	}
 	cmd := runscCommand(ctx, sb.runscPath, args...)
+	if initProg != nil {
+		cmd.ExtraFiles = []*os.File{initProg}
+	}
 	// Capture runsc standard error output for diagnostic errors on launch failure.
 	var errFile *os.File
 	if f, err := os.CreateTemp("", "runsc-stderr-*"); err == nil {
