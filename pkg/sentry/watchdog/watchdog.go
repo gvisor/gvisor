@@ -217,7 +217,9 @@ func (w *Watchdog) Start() {
 	}
 	w.lastRun = w.k.CPUClockNow()
 
+	// LINT.IfChange
 	log.Infof("Starting watchdog, period: %v, timeout: %v, action: %v", w.period, w.TaskTimeout, w.TaskTimeoutAction)
+	// LINT.ThenChange(../../../test/runner/main.go)
 	go w.loop() // S/R-SAFE: watchdog is stopped during save and restarted after restore.
 	w.running = true
 }
@@ -258,7 +260,9 @@ func (w *Watchdog) waitForStart() {
 	metric.WeirdnessMetric.Increment(&metric.WeirdnessTypeWatchdogStuckStartup)
 
 	var buf bytes.Buffer
+	// LINT.IfChange
 	fmt.Fprintf(&buf, "Watchdog.Start() not called within %s", w.StartupTimeout)
+	// LINT.ThenChange(../../../test/runner/main.go)
 	var stuckTasks map[int64]struct{}
 	forceStackDump := false
 	w.doAction(w.StartupTimeoutAction, forceStackDump, stuckTasks, &buf)
