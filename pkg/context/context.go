@@ -43,8 +43,16 @@ type Blocker interface {
 	// Interrupted notes whether this context is Interrupted.
 	Interrupted() bool
 
-	// Killed returns true if this context is interrupted by a fatal signal.
+	// Killed returns true if this context has a pending SIGKILL. Other signals
+	// must not count: a page fault that fails because Killed returns true
+	// raises SIGSEGV, but the application can still handle another signal.
 	Killed() bool
+
+	// FatalSignalPending returns true if this context has a pending SIGKILL,
+	// or another pending signal whose delivery will terminate it without a core
+	// dump. Unlike with SIGKILL, the application can still handle or block the
+	// other signal before its delivery.
+	FatalSignalPending() bool
 
 	// BlockOn blocks until one of the previously registered events occurs,
 	// or some external interrupt (cancellation).
@@ -106,6 +114,11 @@ func (nt *NoTask) Interrupted() bool {
 
 // Killed implements Blocker.Killed.
 func (nt *NoTask) Killed() bool {
+	return false
+}
+
+// FatalSignalPending implements Blocker.FatalSignalPending.
+func (nt *NoTask) FatalSignalPending() bool {
 	return false
 }
 

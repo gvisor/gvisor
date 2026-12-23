@@ -513,6 +513,16 @@ func (fd *regularFileFD) Release(context.Context) {
 
 // Allocate implements vfs.FileDescriptionImpl.Allocate.
 func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint64) error {
+	const chunkSize = 4 << 30 // 4 GiB
+	return fd.allocate(ctx, mode, offset, length, chunkSize)
+}
+
+// allocate allocates pages in chunks of chunkSize bytes. chunkSize must be
+// page-aligned.
+func (fd *regularFileFD) allocate(
+	ctx context.Context,
+	mode, offset, length, chunkSize uint64,
+) error {
 	f := fd.inode().impl.(*regularFile)
 	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
 
@@ -528,9 +538,10 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 	// 1. Size limit may permit really large fallocate, which can take a long
 	//    time to execute on the host. This can cause watchdog to timeout and
 	//    crash the system. Watchdog needs petting.
-	// 2. Linux allocates folios iteratively while checking for interrupts. In
-	//    gVisor, we need to manually check for interrupts between chunks.
-	const chunkSize = 4 << 30 // 4 GiB
+	// 2. A fatal signal must stop a large fallocate. Check for one between
+	//    chunks. ctx.FatalSignalPending() also pets the watchdog. Other signals
+	//    do not stop fallocate, and stops (including checkpoints) wait until it
+	//    ends.
 	for curPgStart := hostarch.PageRoundDown(offset); curPgStart < pgEnd; {
 		curPgEnd := pgEnd
 		newSize := end
@@ -542,13 +553,10 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 		if err := f.allocateLocked(ctx, mode, newSize, end, required, memCgID); err != nil {
 			return err
 		}
-		// This loop can take a long time to process, so periodically check for
-		// interrupts. This also pets the watchdog.
-		if ctx.Interrupted() {
+		curPgStart = curPgEnd
+		if curPgStart < pgEnd && ctx.FatalSignalPending() {
 			return linuxerr.EINTR
 		}
-		// Advance curPgStart.
-		curPgStart = curPgEnd
 	}
 	f.inode.touchCMtimeLocked()
 	return nil

@@ -370,7 +370,8 @@ func TestDumpGoroutinesSignal(t *testing.T) {
 }
 
 // TestFatalSignalPending tests that FatalSignalPending reports the pending
-// signals that Linux's complete_signal() converts into SIGKILL.
+// signals that Linux's complete_signal() converts into SIGKILL, and that it
+// resets the watchdog timer if there are none.
 func TestFatalSignalPending(t *testing.T) {
 	const handler = 0x1000
 	for _, tc := range []struct {
@@ -399,7 +400,9 @@ func TestFatalSignalPending(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tg := &ThreadGroup{signalHandlers: NewSignalHandlers()}
-			task := &Task{}
+			k := &Kernel{}
+			k.cpuClock.Store(1)
+			task := &Task{k: k}
 			task.tg = tg
 			if tc.sig != 0 {
 				tg.signalHandlers.mu.Lock()
@@ -419,6 +422,10 @@ func TestFatalSignalPending(t *testing.T) {
 			}
 			if got := task.FatalSignalPending(); got != tc.want {
 				t.Errorf("FatalSignalPending() = %t, want %t", got, tc.want)
+			}
+			_, stateTime := task.TaskGoroutineStateTime()
+			if got, want := stateTime == k.CPUClockNow(), !tc.want; got != want {
+				t.Errorf("watchdog timer reset = %t, want %t", got, want)
 			}
 		})
 	}

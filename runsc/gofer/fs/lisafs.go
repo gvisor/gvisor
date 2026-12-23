@@ -1403,7 +1403,7 @@ func (fd *openFDLisa) Read(buf []byte, off uint64) (uint64, error) {
 
 // Allocate implements lisafs.OpenFDImpl.Allocate.
 func (fd *openFDLisa) Allocate(mode, off, length uint64) error {
-	return unix.Fallocate(fd.hostFD, uint32(mode), int64(off), int64(length))
+	return fsutil.Fallocate(fd.hostFD, uint32(mode), int64(off), int64(length))
 }
 
 // Flush implements lisafs.OpenFDImpl.Flush.
