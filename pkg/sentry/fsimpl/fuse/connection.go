@@ -78,6 +78,8 @@ func (dc *deviceConn) call(ctx context.Context, r *Request) (*Response, error) {
 func (dc *deviceConn) release(ctx context.Context) {}
 
 // interrupt implements fuseConn.interrupt.
+//
+// +checklocksexclude:dc.conn.mu
 func (dc *deviceConn) interrupt(fut *futureResponse) {
 	conn := dc.conn
 	conn.mu.Lock()
@@ -393,7 +395,7 @@ func (conn *connection) loadInitializedChan(_ goContext.Context, closed bool) {
 
 // newFUSEConnection creates a FUSE connection to fuseFD.
 // +checklocks:fuseFD.mu
-func newFUSEConnection(_ context.Context, fuseFD *DeviceFD, opts *filesystemOptions) (*connection, error) {
+func newFUSEConnection(_ context.Context, fuseFD *DeviceFD, opts *filesystemOptions) *connection {
 	// Mark the device as ready so it can be used.
 	// FIXME(gvisor.dev/issue/4813): fuseFD's fields are accessed without
 	// synchronization and without checking if fuseFD has already been used to
@@ -404,7 +406,7 @@ func newFUSEConnection(_ context.Context, fuseFD *DeviceFD, opts *filesystemOpti
 
 // newFUSEConnectionOpts creates a FUSE connection with the given options.
 // This is used by both the DeviceFD path and the host FD passthrough path.
-func newFUSEConnectionOpts(opts *filesystemOptions) (*connection, error) {
+func newFUSEConnectionOpts(opts *filesystemOptions) *connection {
 	conn := &connection{
 		completions:              make(map[linux.FUSEOpID]*futureResponse),
 		fullQueueCh:              make(chan struct{}, opts.maxActiveRequests),
@@ -418,7 +420,7 @@ func newFUSEConnectionOpts(opts *filesystemOptions) (*connection, error) {
 	}
 	conn.fuseConn = &deviceConn{conn: conn}
 	conn.InitRefs()
-	return conn, nil
+	return conn
 }
 
 func (conn *connection) DecRef(ctx context.Context) {

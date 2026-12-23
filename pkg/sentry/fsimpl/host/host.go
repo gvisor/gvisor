@@ -918,11 +918,6 @@ func (f *fileDescription) Release(context.Context) {
 }
 
 // HostFD returns the underlying host file descriptor number.
-func (f *fileDescription) HostFD() int {
-	return f.inode.hostFD
-}
-
-// HostFD returns the underlying host file descriptor number.
 func (i *inode) HostFD() int {
 	return i.hostFD
 }

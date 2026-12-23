@@ -15,18 +15,26 @@
 package fuse
 
 import (
+	"bytes"
+
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
+// hostReplySize is the size of the buffer for a reply. Each reply is one
+// message, so a longer reply is truncated. A buffer has space for at least one
+// page of data, because that is the smallest FUSE_READ request.
+var hostReplySize = max(linux.FUSE_MIN_READ_BUFFER, linux.SizeOfFUSEHeaderOut+uint32(hostarch.PageSize))
+
 var respBufPool = sync.Pool{
 	New: func() any {
-		b := make([]byte, linux.FUSE_MIN_READ_BUFFER)
+		b := make([]byte, hostReplySize)
 		return &b
 	},
 }
@@ -43,8 +51,12 @@ type hostConnection struct {
 	// conn holds shared FUSE connection state (protocol version, limits, etc).
 	conn *connection
 
-	// hostFD is the host file descriptor for the FUSE connection.
+	// hostFD is the host file descriptor for the FUSE connection. It is a
+	// SOCK_SEQPACKET Unix domain socket.
 	hostFD int32
+
+	// readers contains the goroutine that runs readLoop.
+	readers sync.WaitGroup
 
 	// writeMu serializes write operations on hostFD.
 	writeMu sync.Mutex
@@ -57,6 +69,7 @@ type hostConnection struct {
 
 // newHostConnection creates a hostConnection that communicates over hostFD.
 func newHostConnection(conn *connection, hostFD int32) *hostConnection {
+	conn.maxRead = min(conn.maxRead, hostReplySize-linux.SizeOfFUSEHeaderOut)
 	return &hostConnection{
 		conn:   conn,
 		hostFD: hostFD,
@@ -67,7 +80,26 @@ func newHostConnection(conn *connection, hostFD int32) *hostConnection {
 // host FD and dispatches them to waiting callers. Must be called after the
 // FUSE_INIT handshake completes.
 func (hc *hostConnection) startReader() {
-	go hc.readLoop()
+	hc.readers.Go(hc.readLoop)
+}
+
+// parseHostReplyHeader returns the header of the reply in buf. If buf does not
+// contain the number of bytes that the header specifies, the returned header
+// reports EIO to the caller of the request, and has no payload. If buf does not
+// contain a header, parseHostReplyHeader returns false.
+func parseHostReplyHeader(buf []byte) (linux.FUSEHeaderOut, bool) {
+	var hdr linux.FUSEHeaderOut
+	if len(buf) < int(linux.SizeOfFUSEHeaderOut) {
+		log.Warningf("fuse host connection: short read %d bytes, need at least %d", len(buf), linux.SizeOfFUSEHeaderOut)
+		return hdr, false
+	}
+	hdr.UnmarshalUnsafe(buf[:linux.SizeOfFUSEHeaderOut])
+	if hdr.Len < linux.SizeOfFUSEHeaderOut || uint64(hdr.Len) > uint64(len(buf)) {
+		log.Warningf("fuse host connection: response says %d bytes but read %d, need at least %d", hdr.Len, len(buf), linux.SizeOfFUSEHeaderOut)
+		hdr.Len = linux.SizeOfFUSEHeaderOut
+		hdr.Error = -int32(unix.EIO)
+	}
+	return hdr, true
 }
 
 // readLoop reads FUSE responses from the host FD and dispatches them to the
@@ -75,26 +107,19 @@ func (hc *hostConnection) startReader() {
 func (hc *hostConnection) readLoop() {
 	for {
 		bufp := respBufPool.Get().(*[]byte)
-		respBuf := (*bufp)[:linux.FUSE_MIN_READ_BUFFER]
+		respBuf := *bufp
 
 		n, err := unix.Read(int(hc.hostFD), respBuf)
 		if err != nil || n == 0 {
 			respBufPool.Put(bufp)
-			hc.abortPending()
+			// No goroutine reads replies from now on, so no request can
+			// succeed.
+			hc.conn.Abort(context.Background())
 			return
 		}
-		if n < int(linux.SizeOfFUSEHeaderOut) {
+		hdr, ok := parseHostReplyHeader(respBuf[:n])
+		if !ok {
 			respBufPool.Put(bufp)
-			log.Warningf("fuse host connection: short read %d bytes, need at least %d", n, linux.SizeOfFUSEHeaderOut)
-			continue
-		}
-
-		var hdr linux.FUSEHeaderOut
-		hdr.UnmarshalUnsafe(respBuf[:linux.SizeOfFUSEHeaderOut])
-
-		if hdr.Len > uint32(n) {
-			respBufPool.Put(bufp)
-			log.Warningf("fuse host connection: response says %d bytes but only read %d", hdr.Len, n)
 			continue
 		}
 
@@ -118,8 +143,7 @@ func (hc *hostConnection) readLoop() {
 		if ok {
 			delete(hc.conn.completions, hdr.Unique)
 			fut.hdr = &hdr
-			copy(fut.buf[:], respBuf[:hdr.Len])
-			fut.data = fut.buf[:hdr.Len]
+			fut.data = bytes.Clone(respBuf[:hdr.Len])
 			select {
 			case hc.conn.fullQueueCh <- struct{}{}:
 			default:
@@ -129,23 +153,6 @@ func (hc *hostConnection) readLoop() {
 		}
 		hc.conn.mu.Unlock()
 		respBufPool.Put(bufp)
-	}
-}
-
-// abortPending wakes all callers blocked on a response with closed channels.
-// Called when the reader goroutine exits due to an error or FD closure.
-func (hc *hostConnection) abortPending() {
-	hc.conn.mu.Lock()
-	defer hc.conn.mu.Unlock()
-	for id, fut := range hc.conn.completions {
-		delete(hc.conn.completions, id)
-		hc.conn.numActiveRequests--
-		fut.hdr = &linux.FUSEHeaderOut{
-			Len:    linux.SizeOfFUSEHeaderOut,
-			Error:  -int32(unix.ECONNABORTED),
-			Unique: id,
-		}
-		close(fut.ch)
 	}
 }
 
@@ -168,8 +175,10 @@ func (hc *hostConnection) call(ctx context.Context, r *Request) (*Response, erro
 
 	if err := hc.writeRequest(r); err != nil {
 		hc.conn.mu.Lock()
-		delete(hc.conn.completions, r.id)
-		hc.conn.numActiveRequests--
+		// Abort may have completed the request.
+		if hc.conn.completions[r.id] == fut {
+			hc.conn.releaseLocked(fut)
+		}
 		hc.conn.mu.Unlock()
 		return nil, linuxError(err)
 	}
@@ -181,6 +190,8 @@ func (hc *hostConnection) call(ctx context.Context, r *Request) (*Response, erro
 }
 
 // interrupt implements fuseConn.interrupt.
+//
+// +checklocksexclude:hc.conn.mu
 func (hc *hostConnection) interrupt(fut *futureResponse) {
 	hc.conn.mu.Lock()
 	ok := hc.conn.markInterruptedLocked(fut)
@@ -234,14 +245,24 @@ func (hc *hostConnection) CallAsync(ctx context.Context, r *Request) error {
 }
 
 // release implements fuseConn.release.
+//
+// +checklocksexclude:hc.conn.mu
+// +checklocksexclude:hc.writeMu
 func (hc *hostConnection) release(ctx context.Context) {
 	hc.conn.DecRef(ctx)
-	unix.Shutdown(int(hc.hostFD), unix.SHUT_RDWR)
+	// Shutdown wakes readLoop and any blocked writer. Close hostFD only after
+	// readLoop returns, because another file can reuse the FD number.
+	if err := unix.Shutdown(int(hc.hostFD), unix.SHUT_RDWR); err != nil {
+		log.Warningf("fuse host connection: shutdown failed: %v", err)
+	}
+	hc.readers.Wait()
 	hc.writeMu.Lock()
 	defer hc.writeMu.Unlock()
 	if !hc.closed {
 		hc.closed = true
-		unix.Close(int(hc.hostFD))
+		if err := unix.Close(int(hc.hostFD)); err != nil {
+			log.Warningf("fuse host connection: close failed: %v", err)
+		}
 	}
 }
 
@@ -287,12 +308,10 @@ func (hc *hostConnection) InitSend(creds *auth.Credentials, pid uint32, hasSysAd
 	if err != nil {
 		return err
 	}
-	if n < int(linux.SizeOfFUSEHeaderOut) {
+	hdr, ok := parseHostReplyHeader(respBuf[:n])
+	if !ok || hdr.Unique != req.id {
 		return linuxerr.EIO
 	}
-
-	var hdr linux.FUSEHeaderOut
-	hdr.UnmarshalUnsafe(respBuf[:linux.SizeOfFUSEHeaderOut])
 
 	res := &Response{
 		opcode: linux.FUSE_INIT,

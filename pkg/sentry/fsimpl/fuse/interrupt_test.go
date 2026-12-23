@@ -27,11 +27,7 @@ import (
 // newBareConnection returns a connection that isn't attached to a device.
 func newBareConnection(t *testing.T) *connection {
 	t.Helper()
-	conn, err := newFUSEConnectionOpts(&filesystemOptions{maxActiveRequests: 10})
-	if err != nil {
-		t.Fatalf("newFUSEConnectionOpts: %v", err)
-	}
-	return conn
+	return newFUSEConnectionOpts(&filesystemOptions{maxActiveRequests: 10})
 }
 
 func newTestRequest(conn *connection, opcode linux.FUSEOpcode) *Request {
