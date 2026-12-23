@@ -120,6 +120,7 @@ go_test(
         "read_test.go",
         "sandboxexec_test.go",
         "spec_test.go",
+        "stagedmount_test.go",
         "statefile_fixture_test.go",
         "statefile_test.go",
         "tar_test.go",
@@ -127,6 +128,7 @@ go_test(
     data = [
         "//:release",  # keep
         "//runsc",  # keep
+        "//test/cmd/test_app",
     ],
     embed = [":cmd"],
     # runsc's rootless path, which these tests run, re-executes into a new
@@ -181,6 +183,16 @@ go_test_run(
     # namespace. The no_directfs cases run only here: they run the Sentry as
     # UID 65534, which a user namespace made by an unprivileged user does not
     # map.
+    privileged = True,
+    test = ":cmd_test",
+)
+
+go_test_run(
+    name = "cmd_stagedmount_root_test",
+    size = "medium",
+    args = ["-test.run=^TestStagedMount"],
+    # As root in the initial user namespace, the gofer could create the
+    # mount point in the host's root. cmd_test checks it in a user namespace.
     privileged = True,
     test = ":cmd_test",
 )

@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -106,26 +107,32 @@ func TestChrootGofer(t *testing.T) {
 		t.Fatalf("docker run failed: %v", err)
 	}
 
-	// This where the root directory is mapped on the host and that's where the
-	// gofer must have chroot'd to.
-	root := "/root"
-
 	for _, goferPID := range findGoferPIDs(ctx, t, d) {
-		// Check that gofer is chroot'ed.
-		chroot, err := filepath.EvalSymlinks(procPath(strconv.Itoa(goferPID), "root"))
-		if err != nil {
-			t.Fatalf("error resolving /proc/<pid>/root symlink: %v", err)
-		}
-		if root != chroot {
-			t.Errorf("gofer chroot is wrong, want: %q, got: %q", root, chroot)
+		// The gofer's root directory is a private tmpfs. The container root is
+		// mounted at /root in it, and is the gofer's working directory.
+		procRoot := procPath(strconv.Itoa(goferPID), "root")
+		for name, want := range map[string]string{"root": "/", "cwd": "/root"} {
+			got, err := os.Readlink(procPath(strconv.Itoa(goferPID), name))
+			if err != nil {
+				t.Fatalf("error resolving /proc/<pid>/%s symlink: %v", name, err)
+			}
+			if got != want {
+				t.Errorf("gofer %s is wrong, want: %q, got: %q", name, want, got)
+			}
 		}
 
-		path, err := filepath.EvalSymlinks(procPath(strconv.Itoa(goferPID), "cwd"))
+		// The root link of a process that is not chroot'ed is also "/", so
+		// check that the root directory contains only what runsc puts there.
+		entries, err := os.ReadDir(procRoot)
 		if err != nil {
-			t.Fatalf("error resolving /proc/<pid>/cwd symlink: %v", err)
+			t.Fatalf("error listing %q: %v", procRoot, err)
 		}
-		if root != path {
-			t.Errorf("gofer current dir is wrong, want: %q, got: %q", root, path)
+		var got []string
+		for _, entry := range entries {
+			got = append(got, entry.Name())
+		}
+		if want := []string{"etc", "proc", "root"}; !slices.Equal(got, want) {
+			t.Errorf("gofer root directory contains %q, want %q", got, want)
 		}
 	}
 }
