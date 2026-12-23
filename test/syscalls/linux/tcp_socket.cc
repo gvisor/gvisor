@@ -73,7 +73,6 @@
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
-#include "test/util/timer_util.h"
 
 using ::testing::AnyOf;
 
@@ -86,8 +85,6 @@ namespace gvisor {
 namespace testing {
 
 namespace {
-
-constexpr int kTimeoutMillis = 10000;
 
 PosixErrorOr<sockaddr_storage> InetLoopbackAddrZeroPort(int family) {
   struct sockaddr_storage addr;
@@ -300,7 +297,8 @@ TEST_P(TcpSocketTest, ConnectOnEstablishedConnection) {
 TEST_P(TcpSocketTest, ShutdownWriteInTimeWait) {
   EXPECT_THAT(shutdown(accepted_.get(), SHUT_WR), SyscallSucceeds());
   EXPECT_THAT(shutdown(connected_.get(), SHUT_RDWR), SyscallSucceeds());
-  absl::SleepFor(absl::Seconds(1));  // Wait to enter TIME_WAIT.
+  // After a delay, the connection can leave TIME_WAIT for CLOSE.
+  ASSERT_NO_ERRNO(WaitForTCPState(accepted_.get(), {TCP_TIME_WAIT, TCP_CLOSE}));
   EXPECT_THAT(shutdown(accepted_.get(), SHUT_WR),
               SyscallFailsWithErrno(ENOTCONN));
 }
@@ -308,7 +306,7 @@ TEST_P(TcpSocketTest, ShutdownWriteInTimeWait) {
 TEST_P(TcpSocketTest, ShutdownWriteInFinWait1) {
   EXPECT_THAT(shutdown(accepted_.get(), SHUT_WR), SyscallSucceeds());
   EXPECT_THAT(shutdown(accepted_.get(), SHUT_WR), SyscallSucceeds());
-  absl::SleepFor(absl::Seconds(1));  // Wait to enter FIN-WAIT2.
+  ASSERT_NO_ERRNO(WaitForTCPState(accepted_.get(), {TCP_FIN_WAIT2}));
   EXPECT_THAT(shutdown(accepted_.get(), SHUT_WR), SyscallSucceeds());
 }
 
@@ -321,8 +319,12 @@ TEST_P(TcpSocketTest, DataCoalesced) {
   ASSERT_THAT(RetryEINTR(write)(connected_.get(), buf, sizeof(buf) / 2),
               SyscallSucceedsWithValue(sizeof(buf) / 2));
 
-  // Allow stack to process both packets.
-  absl::SleepFor(absl::Seconds(1));
+  // Wait until both packets are in the receive queue.
+  int queued = 0;
+  while (queued < static_cast<int>(sizeof(buf))) {
+    absl::SleepFor(absl::Milliseconds(1));
+    ASSERT_THAT(ioctl(accepted_.get(), FIONREAD, &queued), SyscallSucceeds());
+  }
 
   // Read in one shot.
   EXPECT_THAT(RetryEINTR(recv)(accepted_.get(), buf, sizeof(buf), 0),
@@ -657,7 +659,7 @@ TEST_P(TcpSocketSendTest, ConcurrentLargeCalls) {
       ScopedThread sender([&]() { send(0); });
       send(1);
     }
-    ASSERT_THAT(shutdown(connected_.get(), SHUT_WR), SyscallSucceeds());
+    ASSERT_THAT(close(connected_.release()), SyscallSucceeds());
   }
   EXPECT_THAT(received, ::testing::Each(size));
 }
@@ -798,6 +800,32 @@ TEST_P(TcpSocketSendTest, FragmentedBlocking) {
   TestOneCall(m.ptr(), m.len());
 }
 
+// Test that closing the FD of a socket does not end a call that blocks on it.
+TEST_P(TcpSocketSendTest, CloseWhileBlocked) {
+  const std::vector<char> buf(
+      ASSERT_NO_ERRNO_AND_VALUE(FixBuffers(connected_, accepted_)));
+  // A save restarts the blocked call, which then fails because the FD is
+  // closed.
+  const DisableSave ds;
+  const auto sender = StartBlockedThread([&, fd = connected_.get()] {
+    EXPECT_THAT(Send(fd, buf.data(), buf.size()),
+                SyscallSucceedsWithValue(buf.size()));
+  });
+  ASSERT_THAT(close(connected_.release()), SyscallSucceeds());
+
+  // The call completes when there is space. Then it releases the socket, which
+  // sends a FIN.
+  std::vector<char> rbuf(1 << 16);
+  while (true) {
+    ssize_t n;
+    ASSERT_THAT(n = RetryEINTR(read)(accepted_.get(), rbuf.data(), rbuf.size()),
+                SyscallSucceeds());
+    if (n == 0) {
+      break;
+    }
+  }
+}
+
 // Test that one recv(MSG_WAITALL) fills a fragmented buffer that does not start
 // at a page boundary.
 TEST_P(TcpSocketTest, FragmentedWaitAll) {
@@ -805,6 +833,21 @@ TEST_P(TcpSocketTest, FragmentedWaitAll) {
       ASSERT_NO_ERRNO_AND_VALUE(FragmentedMapping(connected_, accepted_));
   TestOneWaitAll(std::move(connected_), std::move(accepted_),
                  static_cast<char*>(m.ptr()) + 1, m.len() - 1);
+}
+
+// Test that closing the FD of a socket does not end a read that blocks on it.
+TEST_P(TcpSocketTest, CloseWhileReadBlocked) {
+  // A save restarts the blocked call, which then fails because the FD is
+  // closed.
+  const DisableSave ds;
+  const auto reader = StartBlockedThread([fd = connected_.get()] {
+    char c;
+    EXPECT_THAT(read(fd, &c, 1), SyscallSucceedsWithValue(1));
+  });
+  ASSERT_THAT(close(connected_.release()), SyscallSucceeds());
+  // The read completes when data arrives.
+  ASSERT_THAT(RetryEINTR(write)(accepted_.get(), "a", 1),
+              SyscallSucceedsWithValue(1));
 }
 
 // Closes fd, which sends a RST.
@@ -1244,10 +1287,8 @@ TEST_P(TcpSocketTest, SpliceToFullSocketPollPipe) {
   ASSERT_THAT(fcntl(wfd.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
   // A save restarts the blocked call.
   const DisableSave ds;
-  std::promise<pid_t> tid;
-  ScopedThread t([&]() {
-    std::vector<char> buf(1 << 16);
-    tid.set_value(gettid());
+  const auto splicer = StartBlockedThread([&] {
+    const std::vector<char> buf(1 << 16);
     // Splice until the socket has no space and the splice blocks. The
     // socket fills while the pipe has data, so a write to the socket can be
     // short. The RST below ends the splice.
@@ -1264,15 +1305,12 @@ TEST_P(TcpSocketTest, SpliceToFullSocketPollPipe) {
       }
     }
   });
-  EXPECT_NO_ERRNO(
-      WaitUntilInterruptibleSleep(getpid(), tid.get_future().get()));
   // If the splice locks the pipe while it waits, poll waits for the lock
   // until the splice ends, and only the RST below can end it.
   struct pollfd pfd = {.fd = wfd.get(), .events = POLLOUT};
   EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceeds());
   // The receiver has unread data, so close sends a RST.
   ASSERT_THAT(close(accepted_.release()), SyscallSucceeds());
-  t.Join();
 }
 #endif  // __linux__
 
@@ -1285,72 +1323,6 @@ TEST_P(TcpSocketTest, PollWithFullBufferBlocks) {
   EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, 10), SyscallSucceedsWithValue(0));
 }
 
-TEST_P(TcpSocketTest, ClosedWriteBlockingSocket) {
-  FillSocketBuffers(connected_.get(), accepted_.get());
-  constexpr int timeout = 3;
-  struct timeval tv = {.tv_sec = timeout, .tv_usec = 0};
-  EXPECT_THAT(
-      setsockopt(connected_.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)),
-      SyscallSucceeds());
-
-  struct timespec begin;
-  struct timespec end;
-  const DisableSave disable_save;  // Timing-related.
-  EXPECT_THAT(clock_gettime(CLOCK_MONOTONIC, &begin), SyscallSucceeds());
-
-  ScopedThread send_thread([this]() {
-    char send_byte;
-    // Expect the send() to be blocked until receive timeout.
-    ASSERT_THAT(
-        RetryEINTR(send)(connected_.get(), &send_byte, sizeof(send_byte), 0),
-        SyscallFailsWithErrno(EAGAIN));
-  });
-
-  // Wait for the thread to be blocked on write.
-  absl::SleepFor(absl::Milliseconds(250));
-  // Socket close does not have any effect on a blocked write.
-  ASSERT_THAT(close(connected_.release()), SyscallSucceeds());
-
-  send_thread.Join();
-
-  EXPECT_THAT(clock_gettime(CLOCK_MONOTONIC, &end), SyscallSucceeds());
-  // Check the lower bound on the timeout.  Checking for an upper bound is
-  // fragile because Linux can overrun the timeout due to scheduling delays.
-  EXPECT_GT(ms_elapsed(begin, end), timeout * 1000 - 1);
-}
-
-TEST_P(TcpSocketTest, ClosedReadBlockingSocket) {
-  constexpr int timeout = 3;
-  struct timeval tv = {.tv_sec = timeout, .tv_usec = 0};
-  EXPECT_THAT(
-      setsockopt(connected_.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
-      SyscallSucceeds());
-
-  struct timespec begin;
-  struct timespec end;
-  const DisableSave disable_save;  // Timing-related.
-  EXPECT_THAT(clock_gettime(CLOCK_MONOTONIC, &begin), SyscallSucceeds());
-
-  ScopedThread read_thread([this]() {
-    char read_byte;
-    // Expect the read() to be blocked until receive timeout.
-    ASSERT_THAT(read(connected_.get(), &read_byte, sizeof(read_byte)),
-                SyscallFailsWithErrno(EAGAIN));
-  });
-
-  // Wait for the thread to be blocked on read.
-  absl::SleepFor(absl::Milliseconds(250));
-  // Socket close does not have any effect on a blocked read.
-  ASSERT_THAT(close(connected_.release()), SyscallSucceeds());
-
-  read_thread.Join();
-
-  EXPECT_THAT(clock_gettime(CLOCK_MONOTONIC, &end), SyscallSucceeds());
-  // Check the lower bound on the timeout.  Checking for an upper bound is
-  // fragile because Linux can overrun the timeout due to scheduling delays.
-  EXPECT_GT(ms_elapsed(begin, end), timeout * 1000 - 1);
-}
-
 // Test that the exit of a process that holds the last reference to a socket
 // with SO_LINGER set does not linger.
 TEST_P(TcpSocketTest, NoLingerOnProcessExit) {
@@ -1358,7 +1330,9 @@ TEST_P(TcpSocketTest, NoLingerOnProcessExit) {
   // so the host kernel lingers.
   SKIP_IF(IsRunningWithHostinet());
 
-  constexpr int kLingerTimeout = 10;  // Seconds.
+  // Long enough that a delay cannot make close look like it lingered. If close
+  // does linger, the test hangs until the test runner's timeout.
+  constexpr int kLingerTimeout = 600;  // Seconds.
   struct linger sl = {
       .l_onoff = 1,
       .l_linger = kLingerTimeout,
@@ -1403,7 +1377,7 @@ TEST_P(TcpSocketTest, NoLingerOnProcessExit) {
   int n = -1;
   do {
     struct pollfd poll_fd = {accepted_.get(), POLLIN, 0};
-    ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kTimeoutMillis),
+    ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
                 SyscallSucceedsWithValue(1));
     ASSERT_THAT(n = RetryEINTR(read)(accepted_.get(), buf.data(), buf.size()),
                 SyscallSucceeds());
@@ -1690,16 +1664,14 @@ TEST_P(TcpSocketTest, Tiocinq) {
     // The remaining data should end up in the receive queue.
     constexpr absl::Duration kSleepFor = absl::Milliseconds(10);
     int inq = 0;
-    for (const auto start = absl::Now();
-         absl::Now() <= start + absl::Milliseconds(kTimeoutMillis);) {
+    for (;;) {
       ASSERT_THAT(ioctl(accepted_.get(), TIOCINQ, &inq), SyscallSucceeds());
+      ASSERT_LE(inq, size);
       if (size == inq) {
         break;
       }
       absl::SleepFor(kSleepFor);
     }
-
-    ASSERT_EQ(inq, size);
   }
 }
 
@@ -1716,8 +1688,6 @@ TEST_P(TcpSocketTest, TcpSCMPriority) {
   // With CONFIG_JUMP_LABEL, Linux schedules netstamp_work to enable packet
   // timestamps, so setsockopt may return before activation:
   // https://github.com/torvalds/linux/blob/fd73f4a66/net/core/dev.c#L2395-L2424
-  const auto deadline =
-      Now(CLOCK_MONOTONIC) + absl::Milliseconds(kTimeoutMillis);
   for (;;) {
     char buf[1024] = {};
     ASSERT_THAT(RetryEINTR(write)(connected_.get(), buf, sizeof(buf)),
@@ -1764,8 +1734,6 @@ TEST_P(TcpSocketTest, TcpSCMPriority) {
     if (!await_timestamp) {
       break;
     }
-    ASSERT_LT(Now(CLOCK_MONOTONIC), deadline)
-        << "SO_TIMESTAMP did not become available";
   }
 }
 
@@ -1777,7 +1745,7 @@ TEST_P(TcpSocketTest, TimeWaitPollHUP) {
         .fd = connected_.get(),
         .events = want_events,
     };
-    ASSERT_THAT(poll(&pfd, 1, kTimeoutMillis), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
   });
   shutdown(accepted_.get(), SHUT_RDWR);
   t.Join();
@@ -1788,7 +1756,7 @@ TEST_P(TcpSocketTest, TimeWaitPollHUP) {
       .fd = connected_.get(),
       .events = want_events,
   };
-  ASSERT_THAT(poll(&pfd, 1, kTimeoutMillis), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
 }
 
 // Tests that send will return EWOULDBLOCK initially with large buffer and will
@@ -1878,7 +1846,7 @@ TEST_P(TcpSocketTest, SendProgressesAfterRcvBufShrinkWithUnreadData) {
     int sent = 0;
     while (sent < kSendSize) {
       struct pollfd pfd = {.fd = accepted_.get(), .events = POLLOUT};
-      int ret = RetryEINTR(poll)(&pfd, 1, kTimeoutMillis);
+      int ret = RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout);
       if (ret <= 0) {
         ADD_FAILURE() << "sender: poll returned " << ret << " after " << sent
                       << " bytes";
@@ -1898,7 +1866,7 @@ TEST_P(TcpSocketTest, SendProgressesAfterRcvBufShrinkWithUnreadData) {
   int received = 0;
   while (received < kSendSize) {
     struct pollfd pfd = {.fd = connected_.get(), .events = POLLIN};
-    int ret = RetryEINTR(poll)(&pfd, 1, kTimeoutMillis);
+    int ret = RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout);
     ASSERT_GT(ret, 0) << "receiver: no data after " << received << " bytes";
     int n = RetryEINTR(recv)(connected_.get(), rbuf.data(),
                              kSendSize - received, MSG_DONTWAIT);
@@ -2067,13 +2035,13 @@ TEST_P(TcpSocketTest, PollAfterShutdown) {
     EXPECT_THAT(shutdown(connected_.get(), SHUT_WR),
                 SyscallSucceedsWithValue(0));
     struct pollfd poll_fd = {connected_.get(), POLLIN | POLLERR | POLLHUP, 0};
-    EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kTimeoutMillis),
+    EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
                 SyscallSucceedsWithValue(1));
   });
 
   EXPECT_THAT(shutdown(accepted_.get(), SHUT_WR), SyscallSucceedsWithValue(0));
   struct pollfd poll_fd = {accepted_.get(), POLLIN | POLLERR | POLLHUP, 0};
-  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kTimeoutMillis),
+  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 }
 
@@ -2114,9 +2082,8 @@ TEST_P(SimpleTcpSocketTest, PollAroundAccept) {
               SyscallSucceeds());
 
   // Now that a connection is pending, the listener is ready for a read.
-  ASSERT_THAT(
-      RetryEINTR(poll)(&poll_fd, /* nfds */ 1, /* infinite timeout */ -1),
-      SyscallSucceedsWithValue(1));
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, /* nfds */ 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
 
   // Accept the connection. This should make the listener no longer ready for a
   // read.
@@ -2204,7 +2171,7 @@ PosixErrorOr<FileDescriptor> nonBlockingConnectNoListener(
 
   // Wait for the connect to fail.
   struct pollfd poll_fd = {s.get(), POLLERR, 0};
-  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kTimeoutMillis),
+  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   return std::move(s);
 }
@@ -2263,22 +2230,21 @@ TEST_P(SimpleTcpSocketTest, ListenConnectParallel) {
   std::vector<std::unique_ptr<ScopedThread>> threads;
   threads.reserve(num_threads);
   for (int i = 0; i < num_threads; i++) {
-    threads.push_back(std::make_unique<ScopedThread>([&addr, &addrlen,
-                                                      family]() {
-      const FileDescriptor c = ASSERT_NO_ERRNO_AND_VALUE(
-          Socket(family, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+    threads.push_back(
+        std::make_unique<ScopedThread>([&addr, &addrlen, family]() {
+          const FileDescriptor c = ASSERT_NO_ERRNO_AND_VALUE(
+              Socket(family, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
 
-      // Now connect to the bound address and this should fail as nothing
-      // is listening on the bound address.
-      EXPECT_THAT(RetryEINTR(connect)(c.get(), AsSockAddr(&addr), addrlen),
-                  SyscallFailsWithErrno(EINPROGRESS));
-      // Wait for the connect to fail or succeed as it can race with the
-      // socket listening.
-      struct pollfd poll_fd = {c.get(), POLLERR | POLLOUT, 0};
-      const int timeout = GvisorPlatform() == Platform::kFuchsia ? -1 : 1000;
-      EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, timeout),
-                  SyscallSucceedsWithValue(1));
-    }));
+          // Now connect to the bound address and this should fail as nothing
+          // is listening on the bound address.
+          EXPECT_THAT(RetryEINTR(connect)(c.get(), AsSockAddr(&addr), addrlen),
+                      SyscallFailsWithErrno(EINPROGRESS));
+          // Wait for the connect to fail or succeed as it can race with the
+          // socket listening.
+          struct pollfd poll_fd = {c.get(), POLLERR | POLLOUT, 0};
+          EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
+                      SyscallSucceedsWithValue(1));
+        }));
   }
 }
 
@@ -2340,7 +2306,7 @@ TEST_P(SimpleTcpSocketTest, SelfConnectSendRecv) {
     // Too many syscalls.
     const DisableSave disable_save;
 
-    char readbuf[2500] = {};
+    char readbuf[2500];
     int n = -1;
     while (n != 0) {
       ASSERT_THAT(n = RetryEINTR(read)(s.get(), &readbuf, sizeof(readbuf)),
@@ -2493,7 +2459,7 @@ void NonBlockingConnect(int family, int16_t pollMask) {
               SyscallSucceeds());
 
   struct pollfd poll_fd = {s.get(), pollMask, 0};
-  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kTimeoutMillis),
+  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   int err;
@@ -2549,10 +2515,9 @@ TEST_P(SimpleTcpSocketTest, NonBlockingConnectRemoteClose) {
 
   EXPECT_THAT(close(t), SyscallSucceeds());
 
-  // Now polling on the FD with a timeout should return 0 corresponding to no
-  // FDs ready.
+  // The connection is established, so the socket becomes writable.
   struct pollfd poll_fd = {s.get(), POLLOUT, 0};
-  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kTimeoutMillis),
+  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   ASSERT_THAT(RetryEINTR(connect)(s.get(), AsSockAddr(&addr), addrlen),
@@ -2681,7 +2646,7 @@ TEST_P(SimpleTcpSocketTest, NonBlockingConnectRefused) {
   // We don't need to specify any events to get POLLHUP or POLLERR as these
   // are added before the poll.
   struct pollfd poll_fd = {s.get(), /*events=*/0, 0};
-  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kTimeoutMillis),
+  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // The ECONNREFUSED should cause us to be woken up with POLLHUP.
@@ -3283,7 +3248,9 @@ TEST_P(SimpleTcpSocketTest, CloseNonConnectedLingerOption) {
   FileDescriptor s =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
 
-  constexpr int kLingerTimeout = 10;  // Seconds.
+  // Long enough that a delay cannot make close look like it lingered. If close
+  // does linger, the test hangs until the test runner's timeout.
+  constexpr int kLingerTimeout = 600;  // Seconds.
 
   // Set the SO_LINGER option.
   struct linger sl = {
@@ -3598,7 +3565,7 @@ TEST_P(SimpleTcpSocketTest, SynRcvdOnListenerShutdown) {
           .fd = connecting_s.get(),
       };
       poll_fd.events = std::numeric_limits<decltype(poll_fd.events)>::max();
-      ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, 1000),
+      ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
                   SyscallSucceedsWithValue(1));
 
       int err;
@@ -3623,46 +3590,35 @@ TEST_P(SimpleTcpSocketTest, SynRcvdOnListenerShutdown) {
 
         const int revents = poll_fd.revents;
 
-        // It's possible the error arrived *after* poll returned. Fetch the
-        // signals again - this time with a zero timeout.
+        // The error can arrive after poll returns, and poll and getsockopt can
+        // see the error before the reset shuts the socket down. Fetch the
+        // signals again.
+#if defined(__Fuchsia__)
         EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, 0),
                     SyscallSucceedsWithValue(1));
-
-        EXPECT_EQ(poll_fd.revents,
         // TODO(https://fxbug.dev/42156248): Remove when other signals are
         // asserted together with POLLERR in Fuchsia.
-#if defined(__Fuchsia__)
-                  POLLOUT
+        EXPECT_EQ(poll_fd.revents, POLLOUT);
 #else
-                  []() {
-                    const int expected_revents = POLLIN | POLLOUT | POLLHUP |
-                                                 POLLRDNORM | POLLWRNORM |
-                                                 POLLRDHUP;
-                    // TODO(gvisor.dev/issue/6666): POLLERR is still present
-                    // after getsockopt(..., SO_ERROR, ...) call (unless
-                    // hostinet is used).
-                    if (IsRunningOnGvisor() && !IsRunningWithHostinet()) {
-                      return expected_revents | POLLPRI | POLLERR;
-                    }
-                    return expected_revents;
-                  }()
+        int16_t expected_revents =
+            POLLIN | POLLOUT | POLLHUP | POLLRDNORM | POLLWRNORM | POLLRDHUP;
+        // TODO(gvisor.dev/issue/6666): POLLERR is still present after
+        // getsockopt(..., SO_ERROR, ...) call (unless hostinet is used).
+        if (IsRunningOnGvisor() && !IsRunningWithHostinet()) {
+          expected_revents |= POLLPRI | POLLERR;
+        }
+        poll_fd.revents = ASSERT_NO_ERRNO_AND_VALUE(
+            WaitForAllEvents(poll_fd.fd, poll_fd.events, expected_revents));
+        EXPECT_EQ(poll_fd.revents, expected_revents);
 #endif
-        );
 
-        EXPECT_THAT(
-            // TODO(gvisor.dev/issue/6666): on Linux, POLLERR goes away
-            // after the getsockopt(..., SO_ERROR, ...) call, but not on
-            // gVisor (unless hostinet is used).
-            revents,
-            ::testing::AnyOf(
-                // If the error arrived after poll returned.
-                ::testing::Eq(POLLOUT | POLLWRNORM),
-                ::testing::Eq([expected_revents = poll_fd.revents]() -> int {
-                  if (IsRunningOnGvisor() && !IsRunningWithHostinet()) {
-                    return expected_revents;
-                  }
-                  return expected_revents | POLLERR;
-                }())));
+        // poll can return before or during the reset, so it reports a subset
+        // of the final signals and POLLERR.
+        // TODO(gvisor.dev/issue/6666): on Linux, POLLERR goes away after the
+        // getsockopt(..., SO_ERROR, ...) call, but not on gVisor (unless
+        // hostinet is used).
+        EXPECT_EQ(revents & ~(poll_fd.revents | POLLERR), 0)
+            << "revents: " << revents << ", final revents: " << poll_fd.revents;
       }
     });
   }
@@ -3790,7 +3746,6 @@ TEST_P(SimpleTcpSocketTest, SmallSegmentsQueuedWhileNotReading) {
   // Large enough to advertise a window for all kTotal bytes, small enough that
   // kWrites segments overflow it if each is charged its full overhead.
   constexpr int kRcvBuf = 64 << 10;
-  constexpr absl::Duration kQueueTimeout = absl::Seconds(5);
 
   FileDescriptor listener =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
@@ -3822,16 +3777,16 @@ TEST_P(SimpleTcpSocketTest, SmallSegmentsQueuedWhileNotReading) {
                 SyscallSucceedsWithValue(kMsgLen));
   }
 
-  int queued = 0;
-  const absl::Time deadline = absl::Now() + kQueueTimeout;
-  while (absl::Now() < deadline) {
+  // Wait until all the data is queued.
+  while (true) {
+    int queued;
     ASSERT_THAT(ioctl(client.get(), FIONREAD, &queued), SyscallSucceeds());
+    ASSERT_LE(queued, kTotal);
     if (queued == kTotal) {
       break;
     }
     absl::SleepFor(absl::Milliseconds(5));
   }
-  ASSERT_EQ(queued, kTotal);
 
   std::vector<char> received(kTotal);
   int received_len = 0;

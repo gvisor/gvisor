@@ -230,9 +230,10 @@ TEST_P(ProcessVMTest, TestReadvSubProcess) {
   TEST_CHECK_SUCCESS(pid);
   if (pid == 0) {
     // Child. This is the "remote" process.
-    // Wait for parent to read data.
-    sleep(10);  // NOLINT - SleepFor is not async-signal-safe.
-    _exit(0);
+    // Wait until the parent kills this process.
+    while (true) {
+      pause();
+    }
   }
 
   auto cleanup = absl::MakeCleanup([&] { kill(pid, SIGKILL); });
@@ -358,8 +359,10 @@ TEST(ProcessVMInvalidTest, NullLocalIovec) {
   struct iovec iov = {};
   pid_t child = fork();
   if (child == 0) {
-    sleep(10);  // NOLINT - SleepFor is not async-signal-safe.
-    _exit(0);
+    // Wait until the parent kills this process.
+    while (true) {
+      pause();
+    }
   }
 
   EXPECT_THAT(process_vm_readv(child, nullptr, 1, &iov, 1, 0),
@@ -380,8 +383,10 @@ TEST(ProcessVMInvalidTest, NULLRemoteIovec) {
   pid_t pid = fork();
   TEST_CHECK_SUCCESS(pid);
   if (pid == 0) {
-    sleep(10);  // NOLINT - SleepFor is not async-signal-safe.
-    _exit(0);
+    // Wait until the parent kills this process.
+    while (true) {
+      pause();
+    }
   }
   auto cleanup = absl::MakeCleanup([&] { kill(pid, SIGKILL); });
 
@@ -412,8 +417,10 @@ TEST(ProcessVMInvalidTest, GreaterThanIOV_MAX) {
   pid_t pid = fork();
   TEST_CHECK_SUCCESS(pid);
   if (pid == 0) {
-    sleep(10);  // NOLINT - SleepFor is not async-signal-safe.
-    _exit(0);
+    // Wait until the parent kills this process.
+    while (true) {
+      pause();
+    }
   }
   auto cleanup = absl::MakeCleanup([&] { kill(pid, SIGKILL); });
 

@@ -19,7 +19,6 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -29,6 +28,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <future>  // NOLINT: std::promise
 #include <numeric>
 #include <string>
 #include <tuple>
@@ -37,7 +37,6 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/strings/str_cat.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -46,24 +45,16 @@
 #include "test/util/fs_util.h"
 #include "test/util/logging.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/signal_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
-#include "test/util/timer_util.h"
 
 // This file contains tests specific to connecting to host UDS managed outside
 // the sandbox / test.
 //
-// A set of ultity sockets will be created externally in $TEST_UDS_TREE and
+// A set of utility sockets will be created externally in $TEST_UDS_TREE and
 // $TEST_UDS_ATTACH_TREE for these tests to interact with.
-
-#ifndef SYS_close_range
-#if defined(__x86_64__) || defined(__aarch64__)
-#define SYS_close_range 436
-#else
-#error "Unknown architecture"
-#endif
-#endif  // SYS_close_range
 
 namespace gvisor {
 namespace testing {
@@ -149,132 +140,28 @@ TEST_P(HostPipeTest, WriteLargerThanPipeBuffer) {
               SyscallSucceedsWithValue(buf.size()));
 }
 
-// How long a test waits for a call that returns at once on Linux, or once
-// another thread of the test acts. Calls that wait for a signal wait up to
-// kSignalWait.
-constexpr absl::Duration kPassingWait = absl::Seconds(3);
-constexpr absl::Duration kSignalWait = absl::Seconds(5);
-
-// FD of the "idle-release" FIFO, or -1. A write to it asks the host helper to
-// release calls that block on the "idle" FIFO (see createIdlePipe in
-// test/uds/uds.go).
-int release_fd = -1;
-
-// Opens release_fd if it is not open.
-void PrepareRelease() {
-  if (release_fd >= 0) {
-    return;
-  }
-  const char* tree = getenv("TEST_FIFO_TREE");
-  ASSERT_NE(tree, nullptr);
-  release_fd = open(JoinPath(tree, "idle-release").c_str(),
-                    O_WRONLY | O_NONBLOCK | O_CLOEXEC);
-  ASSERT_THAT(release_fd, SyscallSucceeds());
-}
-
-// Asks the host helper to release calls that block on the "idle" FIFO.
-void RequestRelease() {
-  const char request = 0;
-  EXPECT_THAT(write(release_fd, &request, 1), SyscallSucceedsWithValue(1));
-}
-
-// How long after a call's timeout the releaser asks the host to release the
-// call.
-constexpr absl::Duration kReleaseMargin = absl::Seconds(1);
-
-// Forks a process that asks the host to release a blocked call after delay,
-// unless it is killed first. Returns its PID, or -1. The request comes from
-// another process because, in runsc, a call that is blocked in the host can
-// hold this process's address space lock, and another thread of this process
-// that needs the lock then waits too.
-pid_t StartReleaser(absl::Duration delay) {
-  PrepareRelease();
-  if (release_fd < 0) {
-    return -1;
-  }
-  const pid_t pid = fork();
-  if (pid == 0) {
-    // Keep only the release FD, as FD 3, and close the copies of the test's
-    // other FDs, so that they do not keep a peer of a FIFO open.
-    TEST_PCHECK(dup2(release_fd, 3) == 3);
-    if (syscall(SYS_close_range, 4, ~0U, 0) != 0) {
-      // close_range is new in Linux 5.9.
-      for (int fd = 4; fd < 1024; fd++) {
-        close(fd);
-      }
-    }
-    absl::SleepFor(delay);
-    const char request = 0;
-    TEST_PCHECK(write(3, &request, 1) == 1);
-    _exit(0);
-  }
-  EXPECT_THAT(pid, SyscallSucceeds());
-  return pid;
-}
-
-// Runs f in a new thread and waits up to timeout for f to return. While it
-// waits, calls poke with the thread's TID every 100 ms. Returns whether f
-// returned in time. If it did not, lets the host release the call, and waits
-// for f to return.
-//
-// When f returns, the thread that runs f kills the releaser and then reads
-// the clock. The caller's thread cannot tell whether f was in time. It can
-// wait behind f (see StartReleaser), or be late for another reason. Then it
-// sees f return only after the host released the call. The releaser sends its
-// request kReleaseMargin after the timeout. So when the clock shows less than
-// the timeout, the releaser was killed before it sent its request, and the
-// call was not released. The clock is monotonic, so a step of the wall clock
-// does not change the result.
-bool ReturnsInTime(absl::Duration timeout, const std::function<void()>& f,
-                   const std::function<void(pid_t)>& poke) {
-  MonotonicTimer timer;
-  timer.Start();
-  const pid_t releaser = StartReleaser(timeout + kReleaseMargin);
-  if (releaser < 0) {
-    // Without a releaser, a call that blocks would hang the test.
-    ADD_FAILURE() << "cannot start the releaser";
-    return false;
-  }
-  std::atomic<pid_t> tid{0};
-  bool in_time = false;
+// Runs f in a new thread, and calls poke with the thread's TID every 100 ms
+// until f returns. A call that never returns makes the test hang until the
+// test runner's timeout.
+void RunPoking(const std::function<void()>& f,
+               const std::function<void(pid_t)>& poke) {
+  std::promise<pid_t> tid_promise;
   absl::Notification done;
   ScopedThread thread([&] {
-    tid = gettid();
+    tid_promise.set_value(gettid());
     f();
-    EXPECT_THAT(kill(releaser, SIGKILL), SyscallSucceeds());
-    in_time = timer.Duration() < timeout;
     done.Notify();
   });
-  while (!done.WaitForNotificationWithTimeout(absl::Milliseconds(100)) &&
-         timer.Duration() < timeout) {
-    if (pid_t t = tid.load(); t != 0) {
-      poke(t);
-    }
+  const pid_t tid = tid_promise.get_future().get();
+  while (!done.WaitForNotificationWithTimeout(absl::Milliseconds(100))) {
+    poke(tid);
   }
-  // Join the thread before reaping the releaser, so that the thread cannot
-  // send its signal to a PID that is free again. If f still blocks, Join
-  // waits until the host releases the call at the releaser's request.
-  thread.Join();
-  EXPECT_THAT(RetryEINTR(waitpid)(releaser, nullptr, 0),
-              SyscallSucceedsWithValue(releaser));
-  return in_time;
 }
 
-void NoPoke(pid_t) {}
-
-// Returns whether thread tid of this process is in an interruptible sleep:
-// state "S" in /proc/self/task/[tid]/stat.
+// Returns whether thread tid of this process is in an interruptible sleep.
 bool InInterruptibleSleep(pid_t tid) {
-  const PosixErrorOr<std::string> contents =
-      GetContents(absl::StrCat("/proc/self/task/", tid, "/stat"));
-  if (!contents.ok()) {
-    return false;
-  }
-  // The format is "pid (comm) state ...", and comm can contain ')'.
-  const std::string& stat = contents.ValueOrDie();
-  const size_t paren = stat.rfind(')');
-  return paren != std::string::npos && paren + 2 < stat.size() &&
-         stat[paren + 2] == 'S';
+  const PosixErrorOr<char> state = ProcTaskState(getpid(), tid);
+  return state.ok() && state.ValueOrDie() == 'S';
 }
 
 std::atomic<int> sigusr1_count;
@@ -287,64 +174,42 @@ void SignalThread(pid_t tid) {
               AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(ESRCH)));
 }
 
-// Installs a SIGUSR1 handler with flags sa_flags. The handler sets
-// increments sigusr1_count.
+// Installs a SIGUSR1 handler with flags sa_flags. The handler increments
+// sigusr1_count.
 PosixErrorOr<Cleanup> HandleSIGUSR1(int sa_flags) {
   sigusr1_count = 0;
-  struct sigaction sa = {};
-  sa.sa_handler = +[](int) { sigusr1_count++; };
-  sa.sa_flags = sa_flags;
-  return ScopedSigaction(SIGUSR1, sa);
+  return ScopedSigaction(SIGUSR1, +[](int) { sigusr1_count++; }, sa_flags);
 }
 
 // Installs a SIGUSR1 handler without SA_RESTART, so that the signal makes a
 // blocking call fail with EINTR, or return what it has done so far.
 PosixErrorOr<Cleanup> InterruptOnSIGUSR1() { return HandleSIGUSR1(0); }
 
-// How long ExpectSigkillEndsChild waits for its child to block.
-constexpr absl::Duration kChildBlockDelay = absl::Seconds(1);
-
-// Waits up to kPassingWait for waitpid(child, options) to report the child,
-// and stores its status. If it does not, asks the host to release the
-// child's call, then kills and reaps the child. Returns whether waitpid
-// reported the child in time.
-bool WaitForChild(pid_t child, int options, int* status) {
-  pid_t ret = 0;
-  const absl::Time deadline = absl::Now() + kPassingWait;
-  while ((ret = waitpid(child, status, options | WNOHANG)) == 0 &&
-         absl::Now() < deadline) {
-    absl::SleepFor(absl::Milliseconds(10));
-  }
-  if (ret != 0) {
-    EXPECT_THAT(ret, SyscallSucceedsWithValue(child));
-    return ret == child;
-  }
-  RequestRelease();
-  EXPECT_THAT(kill(child, SIGKILL), SyscallSucceeds());
-  EXPECT_THAT(RetryEINTR(waitpid)(child, status, 0),
+// Waits for waitpid(child, options) to report the child, and stores its
+// status.
+void WaitForChild(pid_t child, int options, int* status) {
+  EXPECT_THAT(RetryEINTR(waitpid)(child, status, options),
               SyscallSucceedsWithValue(child));
-  return false;
 }
 
 // Forks a child that runs f, which must block on the FIFO, and sends it
-// SIGKILL. Expects the child to die within kPassingWait, as on Linux.
+// SIGKILL. Expects the child to die, as on Linux.
 void ExpectSigkillEndsChild(const std::function<void()>& f) {
-  ASSERT_NO_FATAL_FAILURE(PrepareRelease());
   const pid_t child = fork();
   if (child == 0) {
     f();
     _exit(0);
   }
   ASSERT_THAT(child, SyscallSucceeds());
-  // Nothing shows that the child is blocked in the call, so give it time to
-  // get there. If SIGKILL arrives earlier, the test passes without testing
-  // the call; it can't fail because of that.
-  absl::SleepFor(kChildBlockDelay);
+  // Wait for the child to sleep. It can sleep briefly in an earlier call; then
+  // SIGKILL arrives before the call under test, and the test passes without
+  // testing it, but it can't fail because of that. Kill and reap the child
+  // even if the wait fails.
+  EXPECT_NO_ERRNO(WaitUntilInterruptibleSleep(child, child));
   ASSERT_THAT(kill(child, SIGKILL), SyscallSucceeds());
 
   int status = 0;
-  EXPECT_TRUE(WaitForChild(child, 0, &status))
-      << "SIGKILL did not end the child within kPassingWait";
+  WaitForChild(child, 0, &status);
   EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
       << "status " << status;
 }
@@ -353,14 +218,8 @@ void ExpectSigkillEndsChild(const std::function<void()>& f) {
 // pipe is full.
 void FillPipe(int fd) {
   std::vector<char> buf(kMoreThanPipeBuffer);
-  ASSERT_TRUE(ReturnsInTime(
-      kPassingWait,
-      [&] {
-        EXPECT_THAT(write(fd, buf.data(), buf.size()), SyscallSucceeds());
-        EXPECT_THAT(write(fd, buf.data(), 1), SyscallFailsWithErrno(EAGAIN));
-      },
-      NoPoke))
-      << "write() on an O_NONBLOCK FD blocked on a full FIFO";
+  EXPECT_THAT(write(fd, buf.data(), buf.size()), SyscallSucceeds());
+  EXPECT_THAT(write(fd, buf.data(), 1), SyscallFailsWithErrno(EAGAIN));
 }
 
 // Opens path for writing once a reader waits in open(2): Linux fails with
@@ -380,16 +239,10 @@ TEST_P(HostPipeTest, NonblockingReadOpenWithoutWriter) {
   ASSERT_NE(val, nullptr);
   const std::string path = JoinPath(val, "idle");
 
-  EXPECT_TRUE(ReturnsInTime(
-      kPassingWait,
-      [&] {
-        const FileDescriptor fd =
-            ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_NONBLOCK));
-        char c;
-        EXPECT_THAT(read(fd.get(), &c, 1), SyscallSucceedsWithValue(0));
-      },
-      NoPoke))
-      << "open(O_RDONLY|O_NONBLOCK) or read() blocked without a writer";
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_NONBLOCK));
+  char c;
+  EXPECT_THAT(read(fd.get(), &c, 1), SyscallSucceedsWithValue(0));
 }
 
 TEST_P(HostPipeTest, BlockingReadOpenInterruptedBySignal) {
@@ -399,13 +252,11 @@ TEST_P(HostPipeTest, BlockingReadOpenInterruptedBySignal) {
   const auto restore_sigaction =
       ASSERT_NO_ERRNO_AND_VALUE(InterruptOnSIGUSR1());
 
-  EXPECT_TRUE(ReturnsInTime(
-      kSignalWait,
+  RunPoking(
       [&] {
         EXPECT_THAT(Open(path, O_RDONLY), PosixErrorIs(EINTR, ::testing::_));
       },
-      SignalThread))
-      << "a signal did not interrupt open(O_RDONLY)";
+      SignalThread);
 }
 
 TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterOpens) {
@@ -415,14 +266,12 @@ TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterOpens) {
 
   // Keep the writer open until the open returns.
   FileDescriptor writer;
-  EXPECT_TRUE(ReturnsInTime(
-      kPassingWait, [&] { EXPECT_NO_ERRNO(Open(path, O_RDONLY)); },
-      [&](pid_t) {
-        if (writer.get() < 0) {
-          writer = TryOpenWriter(path);
-        }
-      }))
-      << "open(O_RDONLY) did not return after a writer opened";
+  RunPoking([&] { EXPECT_NO_ERRNO(Open(path, O_RDONLY)); },
+            [&](pid_t) {
+              if (writer.get() < 0) {
+                writer = TryOpenWriter(path);
+              }
+            });
 }
 
 TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterComesAndGoes) {
@@ -436,14 +285,12 @@ TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterComesAndGoes) {
   //
   // The writer opens only while the reader is in an interruptible sleep in
   // open(2), which is how a thread waits there for a peer. Linux fails the
-  // writer's open with ENXIO before that. In runsc it can succeed earlier,
-  // because the walk holds the FIFO open for reading on the host. The reader
-  // does not see a writer that opened and closed before the reader's open(2)
-  // opened its own host FD. The reader sleeps only after that.
+  // writer's open with ENXIO before that. In runsc, the reader sleeps only
+  // after it opened its own host FD, which then shows the writer's close.
+  // Exactly one writer opens, so a reader that misses it hangs the test.
   std::atomic<bool> in_open{false};
   bool opened = false;
-  EXPECT_TRUE(ReturnsInTime(
-      kPassingWait,
+  RunPoking(
       [&] {
         in_open = true;
         PosixErrorOr<FileDescriptor> reader = Open(path, O_RDONLY);
@@ -452,7 +299,7 @@ TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterComesAndGoes) {
         // The writer can still be open when open(2) returns, so wait for
         // POLLHUP.
         struct pollfd pfd = {.fd = fd.get(), .events = POLLIN};
-        EXPECT_THAT(poll(&pfd, 1, absl::ToInt64Milliseconds(kPassingWait)),
+        EXPECT_THAT(poll(&pfd, 1, kInfiniteTimeout),
                     SyscallSucceedsWithValue(1));
         EXPECT_EQ(pfd.revents, POLLHUP);
         char c;
@@ -462,9 +309,10 @@ TEST_P(HostPipeTest, BlockingReadOpenReturnsWhenWriterComesAndGoes) {
         if (opened || !in_open || !InInterruptibleSleep(tid)) {
           return;
         }
-        opened = TryOpenWriter(path).get() >= 0;
-      }))
-      << "open(O_RDONLY) did not return after a writer opened and closed";
+        if (TryOpenWriter(path).get() >= 0) {
+          opened = true;
+        }
+      });
   EXPECT_TRUE(opened) << "no writer opened while the reader slept in open(2)";
 }
 
@@ -478,23 +326,14 @@ TEST_P(HostPipeTest, BlockingReadOpenIgnoresWriterThatLeftBeforeOpen) {
   // While a reader holds the FIFO open, a writer opens and closes it, without
   // writing. A blocking open for reading that starts after that must wait for
   // a writer, until the signal interrupts it.
-  FileDescriptor reader;
-  ASSERT_TRUE(ReturnsInTime(
-      kPassingWait,
-      [&] {
-        reader = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_NONBLOCK));
-        ASSERT_NO_ERRNO(Open(path, O_WRONLY | O_NONBLOCK));
-      },
-      NoPoke))
-      << "open(O_RDONLY|O_NONBLOCK) blocked without a writer";
-  ASSERT_GE(reader.get(), 0);
-  EXPECT_TRUE(ReturnsInTime(
-      kSignalWait,
+  const FileDescriptor reader =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_NONBLOCK));
+  ASSERT_NO_ERRNO(Open(path, O_WRONLY | O_NONBLOCK));
+  RunPoking(
       [&] {
         EXPECT_THAT(Open(path, O_RDONLY), PosixErrorIs(EINTR, ::testing::_));
       },
-      SignalThread))
-      << "a signal did not interrupt open(O_RDONLY)";
+      SignalThread);
 }
 
 TEST_P(HostPipeTest, BlockingReadOpenRestartsAfterSignalWithSaRestart) {
@@ -510,8 +349,7 @@ TEST_P(HostPipeTest, BlockingReadOpenRestartsAfterSignalWithSaRestart) {
   constexpr int kSignals = 3;
   std::atomic<bool> in_open{false};
   FileDescriptor writer;
-  EXPECT_TRUE(ReturnsInTime(
-      kSignalWait,
+  RunPoking(
       [&] {
         in_open = true;
         EXPECT_NO_ERRNO(Open(path, O_RDONLY));
@@ -526,8 +364,7 @@ TEST_P(HostPipeTest, BlockingReadOpenRestartsAfterSignalWithSaRestart) {
         } else if (writer.get() < 0) {
           writer = TryOpenWriter(path);
         }
-      }))
-      << "open(O_RDONLY) did not return after the signals and a writer";
+      });
   EXPECT_GE(sigusr1_count, kSignals);
   EXPECT_GE(writer.get(), 0)
       << "no writer opened while the reader slept in open(2)";
@@ -537,7 +374,6 @@ TEST_P(HostPipeTest, BlockingReadOpenRestartsAfterStopAndContinue) {
   const char* val = getenv(GetParam().c_str());
   ASSERT_NE(val, nullptr);
   const std::string path = JoinPath(val, "idle");
-  ASSERT_NO_FATAL_FAILURE(PrepareRelease());
 
   // A child waits in open(O_RDONLY). SIGSTOP and SIGCONT must not end the
   // open: it returns the FD once a writer opens.
@@ -547,27 +383,32 @@ TEST_P(HostPipeTest, BlockingReadOpenRestartsAfterStopAndContinue) {
     _exit(0);
   }
   ASSERT_THAT(child, SyscallSucceeds());
-  // As in ExpectSigkillEndsChild, give the child time to block in the call.
-  absl::SleepFor(kChildBlockDelay);
+  // As in ExpectSigkillEndsChild, wait for the child to sleep in the call.
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(child, child));
 
   int status = 0;
   ASSERT_THAT(kill(child, SIGSTOP), SyscallSucceeds());
-  ASSERT_TRUE(WaitForChild(child, WUNTRACED, &status))
-      << "SIGSTOP did not stop the child within kPassingWait";
+  WaitForChild(child, WUNTRACED, &status);
   ASSERT_TRUE(WIFSTOPPED(status)) << "status " << status;
   ASSERT_THAT(kill(child, SIGCONT), SyscallSucceeds());
 
-  // Open a writer, and keep it open until the child exits.
-  const FileDescriptor writer = [&] {
-    FileDescriptor w;
-    const absl::Time deadline = absl::Now() + kPassingWait;
-    while ((w = TryOpenWriter(path)).get() < 0 && absl::Now() < deadline) {
-      absl::SleepFor(absl::Milliseconds(100));
+  // Open a writer, and keep it open until the child exits. If the child's
+  // open(2) failed, the child has exited, and no writer can open.
+  FileDescriptor writer;
+  bool exited = false;
+  while ((writer = TryOpenWriter(path)).get() < 0) {
+    const pid_t ret = waitpid(child, &status, WNOHANG);
+    ASSERT_THAT(ret, ::testing::AnyOf(SyscallSucceedsWithValue(0),
+                                      SyscallSucceedsWithValue(child)));
+    if (ret == child) {
+      exited = true;
+      break;
     }
-    return w;
-  }();
-  ASSERT_TRUE(WaitForChild(child, 0, &status))
-      << "open(O_RDONLY) did not return after SIGCONT and a writer";
+    absl::SleepFor(absl::Milliseconds(100));
+  }
+  if (!exited) {
+    WaitForChild(child, 0, &status);
+  }
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << "status " << status;
 }
@@ -594,8 +435,7 @@ TEST_P(HostPipeTest, BlockingReadOpenGetsDataOfEarlyWriter) {
     wrote = true;
   };
   write_byte();
-  EXPECT_TRUE(ReturnsInTime(
-      kPassingWait,
+  RunPoking(
       [&] {
         const FileDescriptor fd =
             ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
@@ -604,8 +444,7 @@ TEST_P(HostPipeTest, BlockingReadOpenGetsDataOfEarlyWriter) {
         EXPECT_EQ(c, 'x');
         EXPECT_THAT(read(fd.get(), &c, 1), SyscallSucceedsWithValue(0));
       },
-      [&](pid_t) { write_byte(); }))
-      << "open(O_RDONLY) did not return after a writer wrote and closed";
+      [&](pid_t) { write_byte(); });
 }
 
 TEST_P(HostPipeTest, SigkillEndsBlockingReadOpen) {
@@ -648,14 +487,8 @@ TEST_P(HostPipeTest, NonblockingReadWithoutData) {
   const FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDWR | O_NONBLOCK));
 
-  EXPECT_TRUE(ReturnsInTime(
-      kPassingWait,
-      [&] {
-        char c;
-        EXPECT_THAT(read(fd.get(), &c, 1), SyscallFailsWithErrno(EAGAIN));
-      },
-      NoPoke))
-      << "read() on an O_NONBLOCK FD blocked on an empty FIFO";
+  char c;
+  EXPECT_THAT(read(fd.get(), &c, 1), SyscallFailsWithErrno(EAGAIN));
 }
 
 TEST_P(HostPipeTest, BlockingReadInterruptedBySignal) {
@@ -666,14 +499,12 @@ TEST_P(HostPipeTest, BlockingReadInterruptedBySignal) {
   const auto restore_sigaction =
       ASSERT_NO_ERRNO_AND_VALUE(InterruptOnSIGUSR1());
 
-  EXPECT_TRUE(ReturnsInTime(
-      kSignalWait,
+  RunPoking(
       [&] {
         char c;
         EXPECT_THAT(read(fd.get(), &c, 1), SyscallFailsWithErrno(EINTR));
       },
-      SignalThread))
-      << "a signal did not interrupt read() on an empty FIFO";
+      SignalThread);
 }
 
 TEST_P(HostPipeTest, NonblockingWriteLargerThanPipeBuffer) {
@@ -686,15 +517,9 @@ TEST_P(HostPipeTest, NonblockingWriteLargerThanPipeBuffer) {
   // Nothing reads the FIFO, so the write fills the pipe and returns the
   // number of bytes that fit.
   std::vector<char> buf(kMoreThanPipeBuffer);
-  EXPECT_TRUE(ReturnsInTime(
-      kPassingWait,
-      [&] {
-        const ssize_t n = write(fd.get(), buf.data(), buf.size());
-        EXPECT_THAT(n, SyscallSucceeds());
-        EXPECT_LT(n, static_cast<ssize_t>(buf.size()));
-      },
-      NoPoke))
-      << "write() on an O_NONBLOCK FD blocked on a full FIFO";
+  const ssize_t n = write(fd.get(), buf.data(), buf.size());
+  EXPECT_THAT(n, SyscallSucceeds());
+  EXPECT_LT(n, static_cast<ssize_t>(buf.size()));
 }
 
 TEST_P(HostPipeTest, PollReader) {
@@ -702,15 +527,8 @@ TEST_P(HostPipeTest, PollReader) {
   ASSERT_NE(val, nullptr);
   const std::string path = JoinPath(val, "idle");
 
-  FileDescriptor reader;
-  ASSERT_TRUE(ReturnsInTime(
-      kPassingWait,
-      [&] {
-        reader = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_NONBLOCK));
-      },
-      NoPoke))
-      << "open(O_RDONLY|O_NONBLOCK) blocked without a writer";
-  ASSERT_GE(reader.get(), 0);
+  const FileDescriptor reader =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_NONBLOCK));
 
   // No writer has opened the FIFO yet.
   struct pollfd pfd = {.fd = reader.get(), .events = POLLIN};
@@ -723,13 +541,13 @@ TEST_P(HostPipeTest, PollReader) {
     ASSERT_THAT(write(writer.get(), "x", 1), SyscallSucceedsWithValue(1));
   }
   pfd.revents = 0;
-  EXPECT_THAT(poll(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
   EXPECT_EQ(pfd.revents, POLLIN | POLLHUP);
   char c;
   EXPECT_THAT(read(reader.get(), &c, 1), SyscallSucceedsWithValue(1));
   EXPECT_THAT(read(reader.get(), &c, 1), SyscallSucceedsWithValue(0));
   pfd.revents = 0;
-  EXPECT_THAT(poll(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
   EXPECT_EQ(pfd.revents, POLLHUP);
 }
 
@@ -740,14 +558,8 @@ TEST_P(HostPipeTest, NonblockingReadWithoutDataAfterSetfl) {
   const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDWR));
   ASSERT_THAT(fcntl(fd.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
 
-  EXPECT_TRUE(ReturnsInTime(
-      kPassingWait,
-      [&] {
-        char c;
-        EXPECT_THAT(read(fd.get(), &c, 1), SyscallFailsWithErrno(EAGAIN));
-      },
-      NoPoke))
-      << "read() blocked on an empty FIFO after F_SETFL O_NONBLOCK";
+  char c;
+  EXPECT_THAT(read(fd.get(), &c, 1), SyscallFailsWithErrno(EAGAIN));
 }
 
 TEST_P(HostPipeTest, BlockingWriteToFullPipeInterruptedBySignal) {
@@ -762,14 +574,12 @@ TEST_P(HostPipeTest, BlockingWriteToFullPipeInterruptedBySignal) {
   ASSERT_NO_FATAL_FAILURE(FillPipe(fd.get()));
   ASSERT_THAT(fcntl(fd.get(), F_SETFL, 0), SyscallSucceeds());
 
-  EXPECT_TRUE(ReturnsInTime(
-      kSignalWait,
+  RunPoking(
       [&] {
         char c = 0;
         EXPECT_THAT(write(fd.get(), &c, 1), SyscallFailsWithErrno(EINTR));
       },
-      SignalThread))
-      << "a signal did not interrupt write() on a full FIFO";
+      SignalThread);
 }
 
 TEST_P(HostPipeTest, BlockingWriteLargerThanPipeBufferInterruptedBySignal) {
@@ -783,16 +593,14 @@ TEST_P(HostPipeTest, BlockingWriteLargerThanPipeBufferInterruptedBySignal) {
   // Nothing reads the FIFO, so the write fills the pipe and waits. The
   // signal makes it return the number of bytes that fit.
   std::vector<char> buf(kMoreThanPipeBuffer);
-  EXPECT_TRUE(ReturnsInTime(
-      kSignalWait,
+  RunPoking(
       [&] {
         const ssize_t n = write(fd.get(), buf.data(), buf.size());
         EXPECT_GT(sigusr1_count, 0) << "write() returned before the signal";
         EXPECT_THAT(n, SyscallSucceeds());
         EXPECT_LT(n, static_cast<ssize_t>(buf.size()));
       },
-      SignalThread))
-      << "a signal did not interrupt write() on a full FIFO";
+      SignalThread);
 }
 
 TEST_P(HostPipeTest, WriteLargerThanPipeBufferToReaderInSandbox) {
@@ -800,15 +608,8 @@ TEST_P(HostPipeTest, WriteLargerThanPipeBufferToReaderInSandbox) {
   ASSERT_NE(val, nullptr);
   const std::string path = JoinPath(val, "idle");
 
-  FileDescriptor reader;
-  ASSERT_TRUE(ReturnsInTime(
-      kPassingWait,
-      [&] {
-        reader = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_NONBLOCK));
-      },
-      NoPoke))
-      << "open(O_RDONLY|O_NONBLOCK) blocked without a writer";
-  ASSERT_GE(reader.get(), 0);
+  const FileDescriptor reader =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_NONBLOCK));
   ASSERT_THAT(fcntl(reader.get(), F_SETFL, 0), SyscallSucceeds());
   FileDescriptor writer = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_WRONLY));
 

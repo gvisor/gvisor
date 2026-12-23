@@ -40,9 +40,6 @@
 namespace gvisor {
 namespace testing {
 
-// The amount of time to wait for something expected to occur.
-constexpr int kPositiveTimeoutSecs = 10;
-
 // The amount of time to wait for something unexpected to not occur.
 constexpr int kNegativeTimeoutSecs = 1;
 
@@ -215,9 +212,9 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackAddr) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
@@ -268,9 +265,9 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackNic) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
@@ -324,9 +321,9 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackIfaceIndexAndAddr) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
@@ -381,9 +378,9 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackIfAddr) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
@@ -438,9 +435,9 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackIfNic) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
@@ -498,9 +495,9 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackIfAddrConnect) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
@@ -558,9 +555,9 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackIfNicConnect) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
@@ -615,9 +612,9 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackIfAddrSelf) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket1->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket1->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
@@ -672,9 +669,9 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackIfNicSelf) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket1->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket1->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
@@ -849,9 +846,9 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackIfAddrSelfNoLoop) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket1->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket1->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
@@ -910,9 +907,9 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackIfNicSelfNoLoop) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket1->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket1->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
 
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
@@ -1126,7 +1123,7 @@ TEST_P(IPv4UDPUnboundSocketTest, TestMcastReceptionOnTwoSockets) {
     for (auto& sockets : socket_pairs) {
       char recv_buf[sizeof(send_buf)] = {};
       ASSERT_THAT(RecvTimeout(sockets->second_fd(), recv_buf, sizeof(recv_buf),
-                              kPositiveTimeoutSecs),
+                              kInfiniteTimeout),
                   IsPosixErrorOkAndHolds(sizeof(recv_buf)));
       EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
     }
@@ -1206,7 +1203,7 @@ TEST_P(IPv4UDPUnboundSocketTest, TestMcastReceptionWhenDroppingMemberships) {
     for (auto& sockets : socket_pairs) {
       char recv_buf[sizeof(send_buf)] = {};
       ASSERT_THAT(RecvTimeout(sockets->second_fd(), recv_buf, sizeof(recv_buf),
-                              kPositiveTimeoutSecs),
+                              kInfiniteTimeout),
                   IsPosixErrorOkAndHolds(sizeof(recv_buf)));
       EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
     }
@@ -1282,9 +1279,9 @@ TEST_P(IPv4UDPUnboundSocketTest, TestBindToMcastThenJoinThenReceive) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
 
@@ -1373,9 +1370,9 @@ TEST_P(IPv4UDPUnboundSocketTest, TestBindToMcastThenSend) {
 
   // Check that we received the packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
 
@@ -1417,9 +1414,9 @@ TEST_P(IPv4UDPUnboundSocketTest, TestBindToBcastThenReceive) {
 
   // Check that we received the multicast packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
 
@@ -1464,9 +1461,9 @@ TEST_P(IPv4UDPUnboundSocketTest, TestBindToBcastThenSend) {
 
   // Check that we received the packet.
   char recv_buf[sizeof(send_buf)] = {};
-  ASSERT_THAT(RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
-              IsPosixErrorOkAndHolds(sizeof(recv_buf)));
+  ASSERT_THAT(
+      RecvTimeout(socket2->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+      IsPosixErrorOkAndHolds(sizeof(recv_buf)));
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 }
 
@@ -1519,9 +1516,9 @@ TEST_P(IPv4UDPUnboundSocketTest, ReuseAddrDistribution) {
     // Verify that the most recent socket got the message. We don't expect any
     // of the other sockets to have received it, but we will check that later.
     char recv_buf[sizeof(send_buf)] = {};
-    EXPECT_THAT(RecvTimeout(last->get(), recv_buf, sizeof(recv_buf),
-                            kPositiveTimeoutSecs),
-                IsPosixErrorOkAndHolds(sizeof(send_buf)));
+    EXPECT_THAT(
+        RecvTimeout(last->get(), recv_buf, sizeof(recv_buf), kInfiniteTimeout),
+        IsPosixErrorOkAndHolds(sizeof(send_buf)));
     EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
   }
 
@@ -1879,10 +1876,10 @@ TEST_P(IPv4UDPUnboundSocketTest, ReuseAddrReusePortDistribution) {
   // (REUSEADDR).
   char recv_buf[kMessageSize] = {};
   EXPECT_THAT(RecvTimeout(receiver1->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
+                          kInfiniteTimeout),
               IsPosixErrorOkAndHolds(kMessageSize));
   EXPECT_THAT(RecvTimeout(receiver2->get(), recv_buf, sizeof(recv_buf),
-                          kPositiveTimeoutSecs),
+                          kInfiniteTimeout),
               IsPosixErrorOkAndHolds(kMessageSize));
 }
 
@@ -1945,9 +1942,8 @@ TEST_P(IPv4UDPUnboundSocketTest, SetAndReceiveIPPKTINFO) {
   received_msg.msg_controllen = CMSG_LEN(cmsg_data_len);
   received_msg.msg_control = received_cmsg_buf;
 
-  ASSERT_THAT(
-      RecvMsgTimeout(receiver->get(), &received_msg, kPositiveTimeoutSecs),
-      IsPosixErrorOkAndHolds(kDataLength));
+  ASSERT_THAT(RecvMsgTimeout(receiver->get(), &received_msg, kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(kDataLength));
 
   cmsghdr* cmsg = CMSG_FIRSTHDR(&received_msg);
   ASSERT_NE(cmsg, nullptr);
@@ -2028,9 +2024,8 @@ TEST_P(IPv4UDPUnboundSocketTest, SetAndReceiveIPReceiveOrigDstAddr) {
   received_msg.msg_controllen = CMSG_LEN(cmsg_data_len);
   received_msg.msg_control = received_cmsg_buf;
 
-  ASSERT_THAT(
-      RecvMsgTimeout(receiver->get(), &received_msg, kPositiveTimeoutSecs),
-      IsPosixErrorOkAndHolds(kDataLength));
+  ASSERT_THAT(RecvMsgTimeout(receiver->get(), &received_msg, kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(kDataLength));
 
   cmsghdr* cmsg = CMSG_FIRSTHDR(&received_msg);
   ASSERT_NE(cmsg, nullptr);
@@ -2319,7 +2314,7 @@ TEST_P(IPv4UDPUnboundSocketTest, IpMulticastIPPacketInfo) {
   recv_msg.msg_controllen = CMSG_LEN(cmsg_data_len);
   recv_msg.msg_control = recv_cmsg_buf;
   ASSERT_THAT(
-      RecvMsgTimeout(receiver_socket->get(), &recv_msg, kPositiveTimeoutSecs),
+      RecvMsgTimeout(receiver_socket->get(), &recv_msg, kInfiniteTimeout),
       IsPosixErrorOkAndHolds(sizeof(send_buf)));
   EXPECT_EQ(0, memcmp(send_buf, recv_buf, sizeof(send_buf)));
 

@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -23,10 +24,9 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -288,15 +288,12 @@ TEST_P(UnboundDgramUnixSocketPairTest, ShutdownWakesHangupOnlyPoller) {
               SyscallSucceeds());
 
   const int fd = sockets->second_fd();
-  struct pollfd pfd = {fd, 0, 0};
+  struct pollfd pfd = {.fd = fd};
   int ret = 0;
-  ScopedThread t([&] { ret = RetryEINTR(poll)(&pfd, 1, 3000); });
-  // Give the poller time to block; if the shutdown still wins the race, the
-  // test degrades to checking poll's entry-time readiness, which is
-  // separately covered by PollAfterFullShutdown.
-  absl::SleepFor(absl::Milliseconds(300));
+  auto poller = StartBlockedThread(
+      [&] { ret = RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout); });
   ASSERT_THAT(shutdown(fd, SHUT_RDWR), SyscallSucceeds());
-  t.Join();
+  poller->Join();
 
   EXPECT_EQ(ret, 1);
   EXPECT_EQ(pfd.revents, POLLHUP);
