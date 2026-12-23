@@ -249,7 +249,7 @@ void BM_ThreadSwitch(benchmark::State& state) {
 
   // Must come after threads, as the FDs must be closed before the children
   // will exit.
-  std::vector<std::unique_ptr<ScopedThread>> threads;
+  std::vector<std::unique_ptr<ScopedThread<>>> threads;
   std::vector<FileDescriptor> read_fds;
   std::vector<FileDescriptor> write_fds;
 
@@ -272,7 +272,7 @@ void BM_ThreadSwitch(benchmark::State& state) {
     const int write_index = (i + 1) % num_threads;
     const int write_fd = write_fds[write_index].release();
 
-    threads.emplace_back(std::make_unique<ScopedThread>([read_fd, write_fd] {
+    threads.emplace_back(std::make_unique<ScopedThread<>>([read_fd, write_fd] {
       FileDescriptor read(read_fd);
       FileDescriptor write(write_fd);
       SwitchChild(read.get(), write.get());
@@ -308,12 +308,12 @@ void BM_ThreadStart(benchmark::State& state) {
     state.PauseTiming();
 
     auto barrier = new absl::Barrier(num_threads + 1);
-    std::vector<std::unique_ptr<ScopedThread>> threads;
+    std::vector<std::unique_ptr<ScopedThread<>>> threads;
 
     state.ResumeTiming();
 
     for (int i = 0; i < num_threads; ++i) {
-      threads.emplace_back(std::make_unique<ScopedThread>([barrier] {
+      threads.emplace_back(std::make_unique<ScopedThread<>>([barrier] {
         if (barrier->Block()) {
           delete barrier;
         }

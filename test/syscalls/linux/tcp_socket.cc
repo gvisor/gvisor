@@ -1550,11 +1550,11 @@ TEST_P(SimpleTcpSocketTest, ListenConnectParallel) {
   });
 
   // Initiate connects in a separate thread.
-  std::vector<std::unique_ptr<ScopedThread>> threads;
+  std::vector<std::unique_ptr<ScopedThread<>>> threads;
   threads.reserve(num_threads);
   for (int i = 0; i < num_threads; i++) {
-    threads.push_back(std::make_unique<ScopedThread>([&addr, &addrlen,
-                                                      family]() {
+    threads.push_back(std::make_unique<ScopedThread<>>([&addr, &addrlen,
+                                                        family]() {
       const FileDescriptor c = ASSERT_NO_ERRNO_AND_VALUE(
           Socket(family, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
 
@@ -2797,7 +2797,7 @@ TEST_P(SimpleTcpSocketTest, OnlyAcknowledgeBacklogConnections) {
   // clients to be in the ESTABLISHED state than there are slots in the accept
   // queue.
 
-  std::array<std::optional<ScopedThread>, 100> threads;
+  std::array<std::optional<ScopedThread<>>, 100> threads;
   for (auto& thread : threads) {
     thread.emplace([]() {
       FileDescriptor bound_s = ASSERT_NO_ERRNO_AND_VALUE(

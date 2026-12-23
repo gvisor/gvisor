@@ -113,11 +113,11 @@ TEST(ArchPrctlTest, MultithreadedGetSetFS) {
 
   constexpr int kNumThreads = 4;
   std::vector<uintptr_t> thread_fs(kNumThreads, 0);
-  std::vector<std::unique_ptr<ScopedThread>> threads;
+  std::vector<std::unique_ptr<ScopedThread<>>> threads;
   threads.reserve(kNumThreads);
 
   for (int i = 0; i < kNumThreads; ++i) {
-    threads.push_back(std::make_unique<ScopedThread>([&thread_fs, i]() {
+    threads.push_back(std::make_unique<ScopedThread<>>([&thread_fs, i]() {
       uintptr_t fs = 0;
       ASSERT_THAT(arch_prctl(ARCH_GET_FS, reinterpret_cast<uintptr_t>(&fs)),
                   SyscallSucceeds());
@@ -256,12 +256,12 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
     return true;
   };
 
-  std::unique_ptr<ScopedThread> t1;
-  std::unique_ptr<ScopedThread> t2;
-  std::unique_ptr<ScopedThread> t3;
+  std::unique_ptr<ScopedThread<>> t1;
+  std::unique_ptr<ScopedThread<>> t2;
+  std::unique_ptr<ScopedThread<>> t3;
 
   // Thread 1 sets GS to page1, then changes to page1_new, and exits.
-  t1 = std::make_unique<ScopedThread>([&]() {
+  t1 = std::make_unique<ScopedThread<>>([&]() {
     ASSERT_THAT(arch_prctl(ARCH_SET_GS, reinterpret_cast<uintptr_t>(page1)),
                 SyscallSucceeds());
     ready_count.fetch_add(1, std::memory_order_release);
@@ -311,7 +311,7 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
 
   // Thread 2 sets GS to page2 and remains running while Thread 1 modifies and
   // exits.
-  t2 = std::make_unique<ScopedThread>([&]() {
+  t2 = std::make_unique<ScopedThread<>>([&]() {
     ASSERT_THAT(arch_prctl(ARCH_SET_GS, reinterpret_cast<uintptr_t>(page2)),
                 SyscallSucceeds());
     ready_count.fetch_add(1, std::memory_order_release);
@@ -374,7 +374,7 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
   });
 
   // Thread 3 never calls ARCH_SET_GS and verifies its GS remains default.
-  t3 = std::make_unique<ScopedThread>([&]() {
+  t3 = std::make_unique<ScopedThread<>>([&]() {
     ready_count.fetch_add(1, std::memory_order_release);
 
     // Phase 1: Untouched GS should equal orig_gs.
@@ -459,65 +459,66 @@ TEST(ArchPrctlTest, ConcurrentGetSetGS) {
               SyscallSucceeds());
 
   std::atomic<bool> start{false};
-  std::vector<std::unique_ptr<ScopedThread>> threads;
+  std::vector<std::unique_ptr<ScopedThread<>>> threads;
   threads.reserve(kNumThreads);
 
   for (int tid = 0; tid < kNumThreads; ++tid) {
-    threads.push_back(std::make_unique<ScopedThread>([&start, tid, orig_gs]() {
-      void* page = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
-                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-      ASSERT_NE(page, MAP_FAILED);
-      uint64_t* data = static_cast<uint64_t*>(page);
-      uintptr_t page_addr = reinterpret_cast<uintptr_t>(page);
+    threads.push_back(
+        std::make_unique<ScopedThread<>>([&start, tid, orig_gs]() {
+          void* page = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+          ASSERT_NE(page, MAP_FAILED);
+          uint64_t* data = static_cast<uint64_t*>(page);
+          uintptr_t page_addr = reinterpret_cast<uintptr_t>(page);
 
-      while (!start.load(std::memory_order_acquire)) {
-        absl::SleepFor(absl::Microseconds(50));
-      }
+          while (!start.load(std::memory_order_acquire)) {
+            absl::SleepFor(absl::Microseconds(50));
+          }
 
-      for (int iter = 0; iter < kIterations; ++iter) {
-        const uint64_t magic = (static_cast<uint64_t>(tid + 1) << 32) |
-                               static_cast<uint64_t>(iter + 1);
-        *data = magic;
+          for (int iter = 0; iter < kIterations; ++iter) {
+            const uint64_t magic = (static_cast<uint64_t>(tid + 1) << 32) |
+                                   static_cast<uint64_t>(iter + 1);
+            *data = magic;
 
-        EXPECT_THAT(arch_prctl(ARCH_SET_GS, page_addr), SyscallSucceeds());
+            EXPECT_THAT(arch_prctl(ARCH_SET_GS, page_addr), SyscallSucceeds());
 
-        uintptr_t read_gs = 0;
-        EXPECT_THAT(
-            arch_prctl(ARCH_GET_GS, reinterpret_cast<uintptr_t>(&read_gs)),
-            SyscallSucceeds());
-        EXPECT_EQ(read_gs, page_addr);
+            uintptr_t read_gs = 0;
+            EXPECT_THAT(
+                arch_prctl(ARCH_GET_GS, reinterpret_cast<uintptr_t>(&read_gs)),
+                SyscallSucceeds());
+            EXPECT_EQ(read_gs, page_addr);
 
-        uint64_t val = 0;
-        asm volatile("movq %%gs:0, %0" : "=r"(val));
-        EXPECT_EQ(val, magic);
+            uint64_t val = 0;
+            asm volatile("movq %%gs:0, %0" : "=r"(val));
+            EXPECT_EQ(val, magic);
 
-        // Perform syscalls to ensure kernel preserves GS across syscall
-        // handling.
-        EXPECT_GT(getpid(), 0);
-        EXPECT_EQ(RawGetpid(), getpid());
+            // Perform syscalls to ensure kernel preserves GS across syscall
+            // handling.
+            EXPECT_GT(getpid(), 0);
+            EXPECT_EQ(RawGetpid(), getpid());
 
-        // Verify GS is unchanged after syscalls.
-        val = 0;
-        asm volatile("movq %%gs:0, %0" : "=r"(val));
-        EXPECT_EQ(val, magic);
+            // Verify GS is unchanged after syscalls.
+            val = 0;
+            asm volatile("movq %%gs:0, %0" : "=r"(val));
+            EXPECT_EQ(val, magic);
 
-        // Write through %gs:0 and verify memory updated.
-        const uint64_t updated_magic = magic ^ 0xa5a5a5a5a5a5a5a5ULL;
-        asm volatile("movq %0, %%gs:0" : : "r"(updated_magic) : "memory");
-        EXPECT_EQ(*data, updated_magic);
+            // Write through %gs:0 and verify memory updated.
+            const uint64_t updated_magic = magic ^ 0xa5a5a5a5a5a5a5a5ULL;
+            asm volatile("movq %0, %%gs:0" : : "r"(updated_magic) : "memory");
+            EXPECT_EQ(*data, updated_magic);
 
-        // Non-canonical GS must fail and not corrupt current GS.
-        EXPECT_THAT(arch_prctl(ARCH_SET_GS, kNonCanonicalGsbase),
-                    SyscallFailsWithErrno(EPERM));
+            // Non-canonical GS must fail and not corrupt current GS.
+            EXPECT_THAT(arch_prctl(ARCH_SET_GS, kNonCanonicalGsbase),
+                        SyscallFailsWithErrno(EPERM));
 
-        val = 0;
-        asm volatile("movq %%gs:0, %0" : "=r"(val));
-        EXPECT_EQ(val, updated_magic);
-      }
+            val = 0;
+            asm volatile("movq %%gs:0, %0" : "=r"(val));
+            EXPECT_EQ(val, updated_magic);
+          }
 
-      EXPECT_THAT(arch_prctl(ARCH_SET_GS, orig_gs), SyscallSucceeds());
-      munmap(page, kPageSize);
-    }));
+          EXPECT_THAT(arch_prctl(ARCH_SET_GS, orig_gs), SyscallSucceeds());
+          munmap(page, kPageSize);
+        }));
   }
 
   start.store(true, std::memory_order_release);
@@ -812,11 +813,11 @@ TEST(ArchPrctlTest, MultithreadedMultiSyscallUnpatchStress) {
   std::atomic<bool> start{false};
   std::atomic<bool> stop{false};
   std::atomic<uint64_t> total_syscalls{0};
-  std::vector<std::unique_ptr<ScopedThread>> workers;
+  std::vector<std::unique_ptr<ScopedThread<>>> workers;
   workers.reserve(num_threads);
 
   for (int tid = 0; tid < num_threads; ++tid) {
-    workers.push_back(std::make_unique<ScopedThread>([&]() {
+    workers.push_back(std::make_unique<ScopedThread<>>([&]() {
       while (!start.load(std::memory_order_acquire)) {
         absl::SleepFor(absl::Microseconds(10));
       }
@@ -888,11 +889,11 @@ TEST(ArchPrctlTest, ConcurrentPatchAndUnpatchRace) {
   std::atomic<bool> start{false};
   std::atomic<bool> stop{false};
   constexpr int kNumWorkers = 8;
-  std::vector<std::unique_ptr<ScopedThread>> workers;
+  std::vector<std::unique_ptr<ScopedThread<>>> workers;
   workers.reserve(kNumWorkers);
 
   for (int tid = 0; tid < kNumWorkers; ++tid) {
-    workers.push_back(std::make_unique<ScopedThread>([&, tid]() {
+    workers.push_back(std::make_unique<ScopedThread<>>([&, tid]() {
       while (!start.load(std::memory_order_acquire)) {
         absl::SleepFor(absl::Microseconds(10));
       }

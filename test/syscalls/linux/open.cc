@@ -326,7 +326,7 @@ TEST_F(OpenTest, AppendOnly) {
 TEST_F(OpenTest, AppendConcurrentWrite) {
   constexpr int kThreadCount = 5;
   constexpr int kBytesPerThread = 10000;
-  std::unique_ptr<ScopedThread> threads[kThreadCount];
+  std::unique_ptr<ScopedThread<>> threads[kThreadCount];
 
   // In case of the uncached policy, we expect that a file system can be changed
   // externally, so we create a new inode each time when we open a file and we
@@ -341,7 +341,7 @@ TEST_F(OpenTest, AppendConcurrentWrite) {
   // Start kThreadCount threads which will write concurrently into the same
   // file.
   for (int i = 0; i < kThreadCount; i++) {
-    threads[i] = std::make_unique<ScopedThread>([filename]() {
+    threads[i] = std::make_unique<ScopedThread<>>([filename]() {
       const FileDescriptor fd =
           ASSERT_NO_ERRNO_AND_VALUE(Open(filename, O_RDWR | O_APPEND));
 
