@@ -75,8 +75,11 @@ func TestFSGofer(t *testing.T) {
 	}
 }
 
-func TestMountRejectDirOrSymlinkRoot(t *testing.T) {
-	dir := t.TempDir()
+func TestMountRoot(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("filepath.EvalSymlinks(t.TempDir()) failed: %v", err)
+	}
 	file := filepath.Join(dir, "file")
 	if err := os.WriteFile(file, []byte("hello"), 0644); err != nil {
 		t.Fatalf("os.WriteFile(%q) failed: %v", file, err)
@@ -84,6 +87,10 @@ func TestMountRejectDirOrSymlinkRoot(t *testing.T) {
 	link := filepath.Join(dir, "link")
 	if err := os.Symlink(file, link); err != nil {
 		t.Fatalf("os.Symlink(%q, %q) failed: %v", file, link, err)
+	}
+	dirLink := filepath.Join(dir, "dirlink")
+	if err := os.Symlink(dir, dirLink); err != nil {
+		t.Fatalf("os.Symlink(%q, %q) failed: %v", dir, dirLink, err)
 	}
 	dangling := filepath.Join(dir, "dangling")
 	if err := os.Symlink(filepath.Join(dir, "missing"), dangling); err != nil {
@@ -95,11 +102,13 @@ func TestMountRejectDirOrSymlinkRoot(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name    string
-		path    string
-		reject  bool
-		donate  bool
-		wantErr error
+		name   string
+		path   string
+		reject bool
+		donate bool
+		// noSymlinks sets Config.NoSymlinksInMountPath.
+		noSymlinks bool
+		wantErr    error
 	}{
 		{name: "reject dir", path: dir, reject: true, donate: true, wantErr: unix.EPERM},
 		{name: "reject symlink", path: link, reject: true, donate: true, wantErr: unix.EPERM},
@@ -108,6 +117,10 @@ func TestMountRejectDirOrSymlinkRoot(t *testing.T) {
 		{name: "allow fifo", path: fifo, reject: true},
 		{name: "dir when not rejecting", path: dir, reject: false},
 		{name: "symlink when not rejecting", path: link, reject: false},
+		{name: "symlink parent", path: filepath.Join(dirLink, "file"), donate: true},
+		{name: "reject symlink parent", path: filepath.Join(dirLink, "file"), noSymlinks: true, wantErr: unix.ENOTDIR},
+		{name: "dir without symlinks", path: dir, donate: true, noSymlinks: true},
+		{name: "regular file without symlinks", path: file, donate: true, noSymlinks: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			serverSock, clientSock, err := unet.SocketPair(false)
@@ -118,6 +131,7 @@ func TestMountRejectDirOrSymlinkRoot(t *testing.T) {
 			impl := fs.NewConnectionImpl(&fs.Config{
 				DonateMountPointFD:     tc.donate,
 				RejectDirOrSymlinkRoot: tc.reject,
+				NoSymlinksInMountPath:  tc.noSymlinks,
 			})
 			conn, err := server.CreateConnection(serverSock, tc.path, fs.ConnectionOpts(false), impl)
 			if err != nil {

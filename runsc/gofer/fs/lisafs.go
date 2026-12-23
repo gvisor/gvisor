@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -101,6 +102,56 @@ type Config struct {
 	// this connection's mount root is neither a directory nor a symlink, to
 	// guard against the path changing type before Mount opens it.
 	RejectDirOrSymlinkRoot bool
+
+	// WorkDir is the working directory of the gofer process. Host socket
+	// paths under WorkDir go to bind(2) and connect(2) relative to it, so
+	// that WorkDir does not count against the size of a socket address.
+	WorkDir string
+
+	// NoSymlinksInMountPath makes Mount fail if a parent directory in the
+	// path of the mount root is a symlink. Mount never follows a symlink at
+	// the mount root itself.
+	NoSymlinksInMountPath bool
+}
+
+// socketAddress returns the address to give to bind(2) or connect(2) for the
+// host socket at hostPath.
+func (c *Config) socketAddress(hostPath string) string {
+	if c.WorkDir == "" || c.WorkDir == "/" {
+		return hostPath
+	}
+	if rel, ok := strings.CutPrefix(hostPath, c.WorkDir+"/"); ok {
+		return rel
+	}
+	return hostPath
+}
+
+// openNoSymlinks opens the absolute, clean path p with flags, which must
+// include O_NOFOLLOW. It fails if a parent directory in p is a symlink.
+//
+// It is equivalent to openat2(2) with RESOLVE_NO_SYMLINKS. It uses openat(2),
+// because seccomp cannot check the flags of openat2(2), and the filter of a
+// gofer that serves no directory requires O_NOFOLLOW.
+func openNoSymlinks(p string, flags int) (int, error) {
+	if p == "/" {
+		return unix.Open(p, flags, 0)
+	}
+	dirFD, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|openFlags, 0)
+	if err != nil {
+		return -1, err
+	}
+	names := strings.Split(p[1:], "/")
+	for _, name := range names[:len(names)-1] {
+		next, err := unix.Openat(dirFD, name, unix.O_PATH|unix.O_DIRECTORY|openFlags, 0)
+		_ = unix.Close(dirFD)
+		if err != nil {
+			return -1, err
+		}
+		dirFD = next
+	}
+	fd, err := unix.Openat(dirFD, names[len(names)-1], flags, 0)
+	_ = unix.Close(dirFD)
+	return fd, err
 }
 
 var procSelfFD *rwfd.FD
@@ -157,6 +208,9 @@ var _ lisafs.ConnectionImpl = (*connectionImpl)(nil)
 func (i *connectionImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
 	mountPath := mountNode.FilePath()
 	rootHostFD, err := tryOpen(func(flags int) (int, error) {
+		if i.config.NoSymlinksInMountPath {
+			return openNoSymlinks(mountPath, flags)
+		}
 		return unix.Open(mountPath, flags, 0)
 	})
 	if err != nil {
@@ -333,11 +387,11 @@ func (fd *controlFDLisa) getWritableFD() (int, error) {
 //
 // +checklocksread:fd.ControlFD.conn.server.renameMu
 func (fd *controlFDLisa) getParentFD() (int, string, error) {
-	filePath := fd.Node().FilePath()
-	if filePath == "/" {
-		log.Warningf("getParentFD() call on the root")
+	if fd.isMountPoint {
+		log.Warningf("getParentFD() call on the mount point")
 		return -1, "", unix.EINVAL
 	}
+	filePath := fd.Node().FilePath()
 	// As a defense-in-depth measure, do not follow symlinks in the parent's path
 	// to prevent attackers from redirecting the parent to a different location.
 	// Unlike openat(2), openat2(2) fails with EINVAL when O_PATH is combined
@@ -970,8 +1024,8 @@ func (fd *controlFDLisa) Connect(sockType uint32) (int, error) {
 	// mappings, the app path may have fit in the sockaddr, but we can't fit
 	// hostPath in our sockaddr. We'd need to redirect through a shorter path
 	// in order to actually connect to this socket.
-	hostPath := fd.Node().FilePath()
-	if len(hostPath) >= linux.UnixPathMax {
+	addr := fd.Conn().Impl().(*connectionImpl).config.socketAddress(fd.Node().FilePath())
+	if len(addr) > linux.UnixPathMax {
 		return -1, unix.EINVAL
 	}
 
@@ -984,8 +1038,7 @@ func (fd *controlFDLisa) Connect(sockType uint32) (int, error) {
 		return -1, err
 	}
 
-	sa := unix.SockaddrUnix{Name: hostPath}
-	if err := unix.Connect(sock, &sa); err != nil {
+	if err := connectPath(sock, addr); err != nil {
 		unix.Close(sock)
 		return -1, err
 	}
@@ -1157,15 +1210,15 @@ func (fd *controlFDLisa) BindAt(name string, sockType uint32, mode linux.FileMod
 		return nil, lisafs.Statx{}, nil, -1, unix.EPERM
 	}
 
-	// Because there is no "bindat" syscall in Linux, we must create an
-	// absolute path to the socket we are creating,
-	socketPath := filepath.Join(fd.Node().FilePath(), name)
+	// Because there is no "bindat" syscall in Linux, we must create a path
+	// to the socket we are creating.
+	socketPath := fd.Conn().Impl().(*connectionImpl).config.socketAddress(filepath.Join(fd.Node().FilePath(), name))
 
 	// TODO(gvisor.dev/issue/1003): Due to different app vs replacement
 	// mappings, the app path may have fit in the sockaddr, but we can't fit
 	// hostPath in our sockaddr. We'd need to redirect through a shorter path
 	// in order to actually connect to this socket.
-	if len(socketPath) >= linux.UnixPathMax {
+	if len(socketPath) > linux.UnixPathMax {
 		log.Warningf("BindAt called with name too long: %q (len=%d)", socketPath, len(socketPath))
 		return nil, lisafs.Statx{}, nil, -1, unix.EINVAL
 	}
@@ -1192,7 +1245,7 @@ func (fd *controlFDLisa) BindAt(name string, sockType uint32, mode linux.FileMod
 		return nil, lisafs.Statx{}, nil, -1, err
 	}
 
-	if err := unix.Bind(sockFD, &unix.SockaddrUnix{Name: socketPath}); err != nil {
+	if err := bindPath(sockFD, socketPath); err != nil {
 		return nil, lisafs.Statx{}, nil, -1, err
 	}
 	cu.Add(func() {

@@ -51,12 +51,15 @@ var caps = []string{
 	"CAP_DAC_READ_SEARCH",
 	"CAP_FOWNER",
 	"CAP_FSETID",
-	"CAP_SYS_CHROOT",
 }
 
 var udsOpenCaps = []string{
 	"CAP_SETUID",
 	"CAP_SETGID",
+}
+
+var chrootCaps = []string{
+	"CAP_SYS_CHROOT",
 }
 
 // goferCaps is the minimal set of capabilities needed by the Gofer to operate
@@ -67,6 +70,16 @@ var goferCaps = &specs.LinuxCapabilities{
 	Permitted:   caps,
 	Inheritable: caps,
 	Ambient:     caps,
+}
+
+// goferChrootCaps is the set of capabilities that the Gofer also needs if it
+// runs without its own root directory.
+var goferChrootCaps = &specs.LinuxCapabilities{
+	Bounding:    chrootCaps,
+	Effective:   chrootCaps,
+	Permitted:   chrootCaps,
+	Inheritable: chrootCaps,
+	Ambient:     chrootCaps,
 }
 
 var goferUdsOpenCaps = &specs.LinuxCapabilities{
@@ -232,6 +245,9 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		util.Fatalf("preparing gofer extensions: %v", err)
 	}
 	capsToApply := goferCaps
+	if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
+		capsToApply = specutils.MergeCapabilities(capsToApply, goferChrootCaps)
+	}
 	if conf.GetHostUDS().AllowOpen() {
 		capsToApply = specutils.MergeCapabilities(capsToApply, goferUdsOpenCaps)
 	}
@@ -270,8 +286,10 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 
 	// Find what path is going to be served by this gofer.
 	root := spec.Root.Path
+	stageDir := ""
 	if !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
 		root = "/root"
+		stageDir = sandboxsetup.StagedMountsDir
 	}
 
 	// Resolve mount points paths, then replace mounts from our spec and send the
@@ -279,9 +297,22 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	//
 	// Note that all mount points have been mounted in the proper location in
 	// setupRootFS().
-	resolved, err := sandboxsetup.ResolveMounts(conf, spec.Mounts, root, g.mountConfs)
+	resolved, err := sandboxsetup.ResolveMounts(conf, spec.Mounts, root, stageDir, g.mountConfs)
 	if err != nil {
 		util.Fatalf("Failure to resolve mounts: %v", err)
+	}
+	// The gofer serves the container root at servedRoot after it changes its
+	// root directory to chrootDir. Staged mounts are outside the container
+	// root, so the gofer keeps the root that holds both. It does this also
+	// when no mount is staged, so that the paths it serves do not depend on
+	// the mounts.
+	chrootDir, servedRoot := root, "/"
+	if stageDir != "" {
+		chrootDir, servedRoot = "/", root
+	}
+	stagedPaths := make([]string, len(resolved))
+	for i, m := range resolved {
+		stagedPaths[i] = m.StagedPath
 	}
 	if err := specutils.ApplyResolvedMounts(spec, g.mountConfs, resolved); err != nil {
 		util.Fatalf("Failure to apply resolved mounts: %v", err)
@@ -349,13 +380,17 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		}
 	}
 
-	if err := unix.Chroot(root); err != nil {
-		util.Fatalf("failed to chroot to %q: %v", root, err)
+	if chrootDir != "/" {
+		if err := unix.Chroot(chrootDir); err != nil {
+			util.Fatalf("failed to chroot to %q: %v", chrootDir, err)
+		}
+		log.Infof("Process chroot'd to %q", chrootDir)
 	}
-	if err := unix.Chdir("/"); err != nil {
-		util.Fatalf("changing working dir: %v", err)
+	// The gofer gives host socket paths to bind(2) and connect(2) relative
+	// to its working directory (see fsgofer.Config.WorkDir).
+	if err := unix.Chdir(servedRoot); err != nil {
+		util.Fatalf("changing working dir to %q: %v", servedRoot, err)
 	}
-	log.Infof("Process chroot'd to %q", root)
 
 	// Drop all supplementary groups (syscall.Setgroups applies to every thread)
 	// so that an application with none matches ours and connects to host
@@ -383,7 +418,7 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	}
 	log.Debugf("Process running as uid=%d euid=%d gid=%d egid=%d groups=%v canSetGroups=%t", ruid, euid, rgid, egid, groups, canSetGroups)
 
-	cfgs := g.connectionConfigs(spec, root)
+	cfgs := g.connectionConfigs(spec, servedRoot, stagedPaths)
 
 	// Initialize filters.
 	procSelfFD := fsgofer.ProcSelfFD()
@@ -409,22 +444,34 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	}
 
 	udsCreateNarrowed := conf.GetHostUDS().AllowCreate() && !udsCreateEnabled
-	return g.serve(spec, conf, cfgs, hostFS, udsCreateNarrowed, ruid, euid, rgid, egid, groups, canSetGroups)
+	return g.serve(spec, conf, cfgs, servedRoot, hostFS, udsCreateNarrowed, ruid, euid, rgid, egid, groups, canSetGroups)
 }
 
 // connectionConfig is the configuration of a lisafs connection.
 type connectionConfig struct {
-	ioFD             int
+	ioFD int
+	// mountPath is the path of the mount root in the root directory of the
+	// gofer.
 	mountPath        string
 	readonly         bool
 	nonDir           bool
 	suppressDirectFS bool
-	mount            *specs.Mount
+	// mount is the mount of the spec, or nil for the container root and the
+	// dev gofer.
+	mount *specs.Mount
 	// devGofer is true only for the dev gofer connection, which serves
 	// host device files to the sentry's device proxies (e.g. nvproxy). A
 	// container mount whose destination happens to be "/dev" is not a dev
 	// gofer connection.
 	devGofer bool
+}
+
+// containerPath returns the path of the mount root in the container.
+func (cfg *connectionConfig) containerPath() string {
+	if cfg.mount == nil {
+		return "/"
+	}
+	return filepath.Join("/", cfg.mount.Destination)
 }
 
 // hostFSAccess returns the access to the host filesystem that the gofer needs
@@ -500,9 +547,11 @@ func rejectDirOrSymlinkRoot(cfg connectionConfig, directFS bool, hostFS filter.H
 }
 
 // connectionConfigs returns the configuration of each lisafs connection of
-// the gofer. root is the path of the root mount before the gofer changed its
-// root directory.
-func (g *Gofer) connectionConfigs(spec *specs.Spec, root string) []connectionConfig {
+// the gofer. root is the path of the container root in the root directory of
+// the gofer. stagedPaths holds, for each mount of spec, the path in the root
+// directory of the gofer at which the gofer mounted it, or "" if the gofer
+// mounted it at its destination in the container root.
+func (g *Gofer) connectionConfigs(spec *specs.Spec, root string, stagedPaths []string) []connectionConfig {
 	cfgs := make([]connectionConfig, 0, len(spec.Mounts)+1)
 
 	ioFDs := g.ioFDs
@@ -511,11 +560,11 @@ func (g *Gofer) connectionConfigs(spec *specs.Spec, root string) []connectionCon
 		// Start with root mount, then add any other additional mount as needed.
 		cfgs = append(cfgs, connectionConfig{
 			ioFD:             ioFDs[0],
-			mountPath:        "/", // fsgofer process is always chroot()ed. So serve root.
+			mountPath:        root,
 			readonly:         (spec.Root != nil && spec.Root.Readonly) || rootfsConf.ShouldUseOverlayfs(),
 			suppressDirectFS: rootfsConf.SuppressDirectFS,
 		})
-		log.Infof("Serving %q mapped to %q on FD %d (ro: %t)", "/", root, ioFDs[0], cfgs[0].readonly)
+		log.Infof("Serving %q on FD %d (ro: %t)", root, ioFDs[0], cfgs[0].readonly)
 		ioFDs = ioFDs[1:]
 	}
 
@@ -539,15 +588,19 @@ func (g *Gofer) connectionConfigs(spec *specs.Spec, root string) []connectionCon
 		ioFD := ioFDs[0]
 		ioFDs = ioFDs[1:]
 		readonly := specutils.IsReadonlyMount(m.Options) || mountConf.ShouldUseOverlayfs()
+		mountPath := stagedPaths[i]
+		if mountPath == "" {
+			mountPath = filepath.Join(root, m.Destination)
+		}
 		cfgs = append(cfgs, connectionConfig{
 			ioFD:             ioFD,
-			mountPath:        m.Destination,
+			mountPath:        mountPath,
 			readonly:         readonly,
 			nonDir:           mountConf.NonDir,
 			suppressDirectFS: mountConf.SuppressDirectFS,
 			mount:            m,
 		})
-		log.Infof("Serving %q mapped on FD %d (ro: %t)", m.Destination, ioFD, readonly)
+		log.Infof("Serving %q at %q on FD %d (ro: %t)", m.Destination, mountPath, ioFD, readonly)
 	}
 
 	if len(ioFDs) > 0 {
@@ -557,7 +610,7 @@ func (g *Gofer) connectionConfigs(spec *specs.Spec, root string) []connectionCon
 	if g.devIoFD >= 0 {
 		cfgs = append(cfgs, connectionConfig{
 			ioFD:      g.devIoFD,
-			mountPath: "/dev",
+			mountPath: filepath.Join(root, "dev"),
 			devGofer:  true,
 		})
 		log.Infof("Serving /dev mapped on FD %d (ro: false)", g.devIoFD)
@@ -566,7 +619,7 @@ func (g *Gofer) connectionConfigs(spec *specs.Spec, root string) []connectionCon
 }
 
 // serve serves the given lisafs connections until all of them are closed.
-func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionConfig, hostFS filter.HostFSAccess, udsCreateNarrowed bool, ruid int, euid int, rgid int, egid int, groups []int, canSetGroups bool) subcommands.ExitStatus {
+func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionConfig, workDir string, hostFS filter.HostFSAccess, udsCreateNarrowed bool, ruid int, euid int, rgid int, egid int, groups []int, canSetGroups bool) subcommands.ExitStatus {
 	// These are global fsgofer configurations.
 	fsgoferConf := &fsgofer.Config{
 		HostUDS:            conf.GetHostUDS(),
@@ -580,6 +633,11 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 		EGID:               egid,
 		Groups:             groups,
 		CanSetGroups:       canSetGroups,
+		WorkDir:            workDir,
+		// ResolveMounts resolved the symlinks in the paths of the mounts.
+		// Outside of test mode, the gofer's root directory holds more than
+		// the container root, so a symlink must not redirect a mount there.
+		NoSymlinksInMountPath: !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot,
 	}
 	narrowFsgoferConf := *fsgoferConf
 	narrowFsgoferConf.RejectDirOrSymlinkRoot = true
@@ -601,7 +659,7 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 		// The dev gofer connection is always served by the stock fsgofer.
 		if !cfg.devGofer {
 			for _, e := range extension.Registered() {
-				impl, opts, err := e.TryHandleMount(spec, cfg.mount, cfg.mountPath, cfg.readonly)
+				impl, opts, err := e.TryHandleMount(spec, cfg.mount, cfg.containerPath(), cfg.readonly)
 				if err != nil {
 					util.Fatalf("extension %s for %q: %v", e.Name(), cfg.mountPath, err)
 				}
