@@ -155,8 +155,13 @@ type endpoint struct {
 	// disabled.
 	gsoMaxSize uint32
 
-	// wg keeps track of running goroutines.
-	wg sync.WaitGroup `state:"nosave"`
+	// receiveLoops tracks the goroutines that read from the FDs.
+	receiveLoops sync.WaitGroup `state:"nosave"`
+
+	// workers tracks the goroutines that deliver packets to the stack when a
+	// channel has more than one processor. Otherwise the receive loop delivers
+	// them.
+	workers sync.WaitGroup `state:"nosave"`
 
 	// gsoKind is the supported kind of GSO.
 	gsoKind stack.SupportedGSO
@@ -515,9 +520,11 @@ func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
 			reader.Stop()
 		}
 		e.receivers = nil
-		// NOTE(gvisor.dev/issue/11456): Unlock e.mu before e.Wait().
+		// NOTE(gvisor.dev/issue/11456): Unlock e.mu before waiting.
 		e.mu.Unlock()
-		e.Wait()
+		// The workers can finish later, so that a slow call to the stack does
+		// not hold up the removal of the NIC. Wait waits for them.
+		e.receiveLoops.Wait()
 		return
 	}
 	defer e.mu.Unlock()
@@ -528,8 +535,8 @@ func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
 		// network setup attaches replacement links and starts new readers here.
 		for i, reader := range e.inboundDispatchers {
 			m := &e.receivers[i]
-			m.start(e.processorsPerChannel, e.groEnabled, dispatcher)
-			e.wg.Go(func() { // S/R-SAFE: See above.
+			m.start(e.processorsPerChannel, e.groEnabled, dispatcher, &e.workers)
+			e.receiveLoops.Go(func() { // S/R-SAFE: See above.
 				m.dispatchLoop(reader, e.closed)
 			})
 		}
@@ -582,9 +589,11 @@ func (e *endpoint) SetLinkAddress(addr tcpip.LinkAddress) {
 }
 
 // Wait implements stack.LinkEndpoint.Wait. It waits for the endpoint to stop
-// reading from its FD.
+// reading from its FDs and delivering packets. The stack can write to the FDs
+// while it handles a packet, so the FDs must stay open until Wait returns.
 func (e *endpoint) Wait() {
-	e.wg.Wait()
+	e.receiveLoops.Wait()
+	e.workers.Wait()
 }
 
 // virtioNetHdr is declared in linux/virtio_net.h.
