@@ -2024,9 +2024,9 @@ class FuseServerTest : public ::testing::Test {
     mount_point_ = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
     auto mount_opts =
         absl::StrFormat("fd=%d,user_id=0,group_id=0,rootmode=40000", fd_.get());
-    mount_ = ASSERT_NO_ERRNO_AND_VALUE(Mount("fuse", mount_point_.path(),
-                                             "fuse", MS_NODEV | MS_NOSUID,
-                                             mount_opts, 0 /* umountflags */));
+    mount_ = ASSERT_NO_ERRNO_AND_VALUE(Mount(
+        "fuse", mount_point_.path(), "fuse", MS_NODEV | MS_NOSUID, mount_opts,
+        /*umountflags=*/MNT_DETACH));
     ASSERT_NO_FATAL_FAILURE(FuseInit(fd_.get()));
   }
 
@@ -2431,6 +2431,232 @@ TEST_F(FuseCheckpointTest, SentRequestMultipleCheckpoints) {
 
   ASSERT_NO_FATAL_FAILURE(ReplyGetattr(fd_.get(), unique));
   EXPECT_EQ(client->Wait(), 0);
+}
+
+// Tests with a tmpfs mounted on a directory of the FUSE filesystem. The FUSE
+// server gives all entries a lifetime of zero, so each path walk to the
+// directory sends a FUSE_LOOKUP request to revalidate the cached entry. If the
+// entry is found to be invalid, the tmpfs is unmounted. An interrupted
+// revalidation must not have that effect.
+class FuseSubmountTest : public FuseCheckpointTest {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(FuseCheckpointTest::SetUp());
+    if (IsSkipped()) {
+      return;
+    }
+    submount_ = JoinPath(mount_point_.path(), "dir");
+    ASSERT_NO_FATAL_FAILURE(ServeDuring([&] {
+      ASSERT_THAT(mount("tmpfs", submount_.c_str(), "tmpfs", 0, nullptr),
+                  SyscallSucceeds());
+    }));
+  }
+
+  static constexpr uint32_t kDirMode = S_IFDIR | 0755;
+
+  // The reply to FUSE_LOOKUP requests for the directory.
+  static constexpr fuse_entry_out kDirEntry = {
+      .nodeid = 2,
+      .generation = 1,
+      .attr = {.ino = 2, .mode = kDirMode, .nlink = 2},
+  };
+
+  // Replies to a request. FUSE_LOOKUP requests fail with lookup_error unless
+  // it is 0.
+  static void Respond(int fd, const fuse_in_header& in, int lookup_error) {
+    switch (in.opcode) {
+      case FUSE_LOOKUP:
+        if (lookup_error != 0) {
+          FuseRespond(fd, in.unique, nullptr, 0, -lookup_error);
+        } else {
+          FuseRespond(fd, in.unique, &kDirEntry, sizeof(kDirEntry));
+        }
+        return;
+      case FUSE_GETATTR: {
+        const fuse_attr_out out = {
+            .attr = {.ino = in.nodeid, .mode = kDirMode, .nlink = 2},
+        };
+        FuseRespond(fd, in.unique, &out, sizeof(out));
+        return;
+      }
+      case FUSE_INTERRUPT:
+        // The server may ignore these.
+        return;
+      default:
+        FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+        return;
+    }
+  }
+
+  // Runs op in another thread, and serves FUSE requests until it returns.
+  void ServeDuring(const std::function<void()>& op, int lookup_error = 0) {
+    FileDescriptor server_fd = ASSERT_NO_ERRNO_AND_VALUE(fd_.Dup());
+    const FileDescriptor stop_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_CLOEXEC));
+    ScopedThread thread([&] {
+      op();
+      const uint64_t stop = 1;
+      EXPECT_THAT(RetryEINTR(write)(stop_fd.get(), &stop, sizeof(stop)),
+                  SyscallSucceedsWithValue(sizeof(stop)));
+    });
+    RunFuseServer(server_fd.release(), stop_fd.get(),
+                  [&](int fd, const fuse_in_header& in) {
+                    Respond(fd, in, lookup_error);
+                    return true;
+                  });
+    if (HasFatalFailure()) {
+      // Close the device to abort the requests of op, or it never returns.
+      fd_.reset();
+    }
+  }
+
+  // Serves FUSE requests until one with the given opcode arrives. That request
+  // is left without a reply, and its unique ID is stored in unique. Fails if
+  // the client exits before the request arrives.
+  void ServeUntil(const FuseClient& client, uint32_t opcode, uint64_t* unique) {
+    FileDescriptor server_fd = ASSERT_NO_ERRNO_AND_VALUE(fd_.Dup());
+    // A pidfd is readable once the process has exited. Not every C library has
+    // a wrapper for pidfd_open(2).
+    const int pidfd = syscall(__NR_pidfd_open, client.pid(), /*flags=*/0);
+    ASSERT_THAT(pidfd, SyscallSucceeds());
+    const FileDescriptor client_exit(pidfd);
+    std::optional<uint64_t> found;
+    ASSERT_NO_FATAL_FAILURE(
+        RunFuseServer(server_fd.release(), client_exit.get(),
+                      [&](int fd, const fuse_in_header& in) {
+                        if (in.opcode == opcode) {
+                          found = in.unique;
+                          return false;
+                        }
+                        Respond(fd, in, /*lookup_error=*/0);
+                        return true;
+                      }));
+    ASSERT_TRUE(found.has_value())
+        << "the client exited without a request with FUSE opcode " << opcode;
+    *unique = *found;
+  }
+
+  // Unmounts the tmpfs, which fails with EINVAL if it is no longer mounted.
+  void UnmountSubmount() {
+    ServeDuring(
+        [&] { EXPECT_THAT(umount(submount_.c_str()), SyscallSucceeds()); });
+  }
+
+  void ExpectSubmountIsGone() {
+    ServeDuring([&] {
+      EXPECT_THAT(umount(submount_.c_str()), SyscallFailsWithErrno(EINVAL));
+    });
+  }
+
+  std::string submount_;
+};
+
+struct RevalidationErrorParam {
+  std::string name;
+  int error;
+  bool still_mounted;
+};
+
+class FuseRevalidationErrorTest
+    : public FuseSubmountTest,
+      public ::testing::WithParamInterface<RevalidationErrorParam> {};
+
+// The tmpfs stays mounted if the server was interrupted or ran out of memory,
+// and is unmounted if the entry is gone.
+TEST_P(FuseRevalidationErrorTest, Stat) {
+  const RevalidationErrorParam& param = GetParam();
+  ASSERT_NO_FATAL_FAILURE(ServeDuring(
+      [&] {
+        struct stat st;
+        EXPECT_THAT(stat(submount_.c_str(), &st),
+                    SyscallFailsWithErrno(param.error));
+      },
+      param.error));
+  if (param.still_mounted) {
+    ASSERT_NO_FATAL_FAILURE(UnmountSubmount());
+  } else {
+    ASSERT_NO_FATAL_FAILURE(ExpectSubmountIsGone());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FuseSubmountTest, FuseRevalidationErrorTest,
+    ::testing::Values(
+        // A server replies with EINTR to a request that it stopped in response
+        // to FUSE_INTERRUPT.
+        RevalidationErrorParam{
+            .name = "EINTR",
+            .error = EINTR,
+            .still_mounted = true,
+        },
+        RevalidationErrorParam{
+            .name = "ENOMEM",
+            .error = ENOMEM,
+            .still_mounted = true,
+        },
+        RevalidationErrorParam{
+            .name = "ENOENT",
+            .error = ENOENT,
+            .still_mounted = false,
+        }),
+    [](const ::testing::TestParamInfo<RevalidationErrorParam>& info) {
+      return info.param.name;
+    });
+
+// A reply that is too short does not confirm the entry, so the tmpfs is
+// unmounted, and stat(2) looks up the directory again.
+TEST_F(FuseSubmountTest, ShortRevalidationReply) {
+  FuseClient client(submount_, FuseClient::Op::kStat);
+  uint64_t unique;
+  ASSERT_NO_FATAL_FAILURE(ServeUntil(client, FUSE_LOOKUP, &unique));
+
+  const PosixError reply =
+      FuseWriteReply(fd_.get(), unique, &kDirEntry, sizeof(kDirEntry) - 1);
+  // Linux reports the wrong size to the server.
+  // TODO(gvisor.dev/issue/18927): Expect the same error on gVisor.
+  if (!IsRunningOnGvisor() || !reply.ok()) {
+    EXPECT_THAT(reply, PosixErrorIs(EINVAL, ::testing::_));
+  }
+  ASSERT_NO_FATAL_FAILURE(ServeDuring([&] { EXPECT_EQ(client.Wait(), 0); }));
+
+  ASSERT_NO_FATAL_FAILURE(ExpectSubmountIsGone());
+}
+
+TEST_F(FuseSubmountTest, FatalSignalInterruptsRevalidation) {
+  FuseClient client(submount_, FuseClient::Op::kStat);
+  uint64_t unique;
+  ASSERT_NO_FATAL_FAILURE(ServeUntil(client, FUSE_LOOKUP, &unique));
+
+  ASSERT_THAT(kill(client.pid(), SIGKILL), SyscallSucceeds());
+  uint64_t interrupt;
+  ASSERT_NO_FATAL_FAILURE(ServeUntil(client, FUSE_INTERRUPT, &interrupt));
+  EXPECT_EQ(interrupt, unique | kFuseIntReqBit);
+  // On Linux, the client does not exit before the server replies.
+  ASSERT_NO_ERRNO(ReplyError(fd_.get(), unique, EINTR));
+  const int status = client.WaitStatus();
+  EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+      << "status=" << status;
+
+  ASSERT_NO_FATAL_FAILURE(UnmountSubmount());
+}
+
+TEST_F(FuseSubmountTest, CheckpointInterruptsRevalidation) {
+  FuseClient client(submount_, FuseClient::Op::kStat);
+  uint64_t unique;
+  ASSERT_NO_FATAL_FAILURE(ServeUntil(client, FUSE_LOOKUP, &unique));
+
+  Checkpoint();
+  const PosixError reply =
+      FuseWriteReply(fd_.get(), unique, &kDirEntry, sizeof(kDirEntry));
+  if (IsRunningWithSaveRestore()) {
+    // The request was abandoned, and the restarted stat(2) sends a new one.
+    EXPECT_THAT(reply, PosixErrorIs(ENOENT, ::testing::_));
+  } else {
+    EXPECT_NO_ERRNO(reply);
+  }
+  ASSERT_NO_FATAL_FAILURE(ServeDuring([&] { EXPECT_EQ(client.Wait(), 0); }));
+
+  ASSERT_NO_FATAL_FAILURE(UnmountSubmount());
 }
 
 }  // namespace
