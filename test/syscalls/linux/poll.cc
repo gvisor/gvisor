@@ -305,7 +305,6 @@ TEST_F(PollTest, PollLevelTriggered) {
               SyscallSucceedsWithValue(2));  // 2 bytes should be written.
 
   // Poll(2) should immediately return as there is data available to read.
-  constexpr int kInfiniteTimeout = -1;
   struct pollfd poll_fd = {fd1.get(), POLLIN, 0};
   ASSERT_THAT(RetryEINTR(poll)(&poll_fd, /*nfds=*/1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));  // 1 fd should be ready to read.

@@ -75,12 +75,10 @@ class Cgroup {
                                      int64_t value) const;
 
   // Waits for a control file's value to change.
-  PosixError PollControlFileForChange(absl::string_view name,
-                                      absl::Duration timeout) const;
+  PosixError PollControlFileForChange(absl::string_view name) const;
 
   // Waits for a control file's value to change after calling body.
   PosixError PollControlFileForChangeAfter(absl::string_view name,
-                                           absl::Duration timeout,
                                            std::function<void()> body) const;
 
   // Returns the thread ids of the leaders of thread groups managed by this
