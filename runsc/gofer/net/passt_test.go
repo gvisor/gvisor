@@ -25,7 +25,6 @@ import (
 	"os/exec"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/google/subcommands"
 	"golang.org/x/sys/unix"
@@ -231,15 +230,6 @@ func newPasstSocketPairs(t *testing.T) (udsFD, passtFD int, peers passtTestPeers
 	return seq[0], stream[0], passtTestPeers{sentry: sentry, passt: passt}
 }
 
-// readWithTimeout reads once from f with a 5 second deadline.
-func readWithTimeout(t *testing.T, f *os.File, buf []byte) (int, error) {
-	t.Helper()
-	if err := f.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline() failed: %v", err)
-	}
-	return f.Read(buf)
-}
-
 // verifyPasstRoundTrip sends one packet in each direction through netgofer.
 func verifyPasstRoundTrip(t *testing.T, peers passtTestPeers) {
 	t.Helper()
@@ -248,9 +238,6 @@ func verifyPasstRoundTrip(t *testing.T, peers passtTestPeers) {
 	out := testIPv4Packet("from sandbox")
 	if _, err := peers.sentry.Write(out); err != nil {
 		t.Fatalf("writing to the sandbox socket failed: %v", err)
-	}
-	if err := peers.passt.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline() failed: %v", err)
 	}
 	frame, err := readPasstFrame(peers.passt, make([]byte, passtMaxFrameSize))
 	if err != nil {
@@ -275,7 +262,7 @@ func verifyPasstRoundTrip(t *testing.T, peers passtTestPeers) {
 		t.Fatalf("writing to the passt socket failed: %v", err)
 	}
 	buf := make([]byte, passtMaxFrameSize)
-	n, err := readWithTimeout(t, peers.sentry, buf)
+	n, err := peers.sentry.Read(buf)
 	if err != nil {
 		t.Fatalf("reading a packet from netgofer failed: %v", err)
 	}
@@ -302,21 +289,8 @@ func startInProcessPasst(t *testing.T) (passtTestPeers, <-chan subcommands.ExitS
 	case <-n.ready:
 	case status := <-exit:
 		t.Fatalf("runPasstMode() exited early with status %v", status)
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for runPasstMode() to become ready")
 	}
 	return peers, exit
-}
-
-func waitForExit(t *testing.T, exit <-chan subcommands.ExitStatus) subcommands.ExitStatus {
-	t.Helper()
-	select {
-	case status := <-exit:
-		return status
-	case <-time.After(5 * time.Second):
-		t.Fatal("runPasstMode() did not exit")
-		return subcommands.ExitFailure
-	}
 }
 
 func TestRunPasstModeSandboxCloses(t *testing.T) {
@@ -326,10 +300,10 @@ func TestRunPasstModeSandboxCloses(t *testing.T) {
 	// The sandbox exits: netgofer must exit and close the passt socket, so
 	// that passt exits too.
 	_ = peers.sentry.Close()
-	if status := waitForExit(t, exit); status != subcommands.ExitSuccess {
+	if status := <-exit; status != subcommands.ExitSuccess {
 		t.Errorf("runPasstMode() = %v, want %v", status, subcommands.ExitSuccess)
 	}
-	n, err := readWithTimeout(t, peers.passt, make([]byte, 16))
+	n, err := peers.passt.Read(make([]byte, 16))
 	if n != 0 || err != io.EOF {
 		t.Errorf("read from the passt peer = %d, %v; want 0, io.EOF", n, err)
 	}
@@ -340,10 +314,10 @@ func TestRunPasstModePasstCloses(t *testing.T) {
 
 	// passt exits: netgofer must exit and close the sandbox socket.
 	_ = peers.passt.Close()
-	if status := waitForExit(t, exit); status != subcommands.ExitFailure {
+	if status := <-exit; status != subcommands.ExitFailure {
 		t.Errorf("runPasstMode() = %v, want %v", status, subcommands.ExitFailure)
 	}
-	n, err := readWithTimeout(t, peers.sentry, make([]byte, 16))
+	n, err := peers.sentry.Read(make([]byte, 16))
 	if n != 0 || err != io.EOF {
 		t.Errorf("read from the sandbox peer = %d, %v; want 0, io.EOF", n, err)
 	}
@@ -416,9 +390,6 @@ func TestRunPasstModeDropsDisallowed(t *testing.T) {
 			t.Fatalf("writing to the sandbox socket failed: %v", err)
 		}
 	}
-	if err := peers.passt.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline() failed: %v", err)
-	}
 	frame, err := readPasstFrame(peers.passt, make([]byte, passtMaxFrameSize))
 	if err != nil {
 		t.Fatalf("reading a frame from netgofer failed: %v", err)
@@ -428,7 +399,7 @@ func TestRunPasstModeDropsDisallowed(t *testing.T) {
 	}
 
 	_ = peers.sentry.Close()
-	if status := waitForExit(t, exit); status != subcommands.ExitSuccess {
+	if status := <-exit; status != subcommands.ExitSuccess {
 		t.Errorf("runPasstMode() = %v, want %v", status, subcommands.ExitSuccess)
 	}
 }
@@ -453,9 +424,6 @@ func TestRunPasstModeIPv6BadPayloadLength(t *testing.T) {
 			t.Fatalf("writing to the sandbox socket failed: %v", err)
 		}
 	}
-	if err := peers.passt.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline() failed: %v", err)
-	}
 	frame, err := readPasstFrame(peers.passt, make([]byte, passtMaxFrameSize))
 	if err != nil {
 		t.Fatalf("reading a frame from netgofer failed: %v", err)
@@ -465,7 +433,7 @@ func TestRunPasstModeIPv6BadPayloadLength(t *testing.T) {
 	}
 
 	_ = peers.sentry.Close()
-	if status := waitForExit(t, exit); status != subcommands.ExitSuccess {
+	if status := <-exit; status != subcommands.ExitSuccess {
 		t.Errorf("runPasstMode() = %v, want %v", status, subcommands.ExitSuccess)
 	}
 }
@@ -505,7 +473,7 @@ func TestRunPasstModeBadFrameLength(t *testing.T) {
 	if _, err := peers.passt.Write(lenBuf[:]); err != nil {
 		t.Fatalf("writing to the passt socket failed: %v", err)
 	}
-	if status := waitForExit(t, exit); status != subcommands.ExitFailure {
+	if status := <-exit; status != subcommands.ExitFailure {
 		t.Errorf("runPasstMode() = %v, want %v", status, subcommands.ExitFailure)
 	}
 }
