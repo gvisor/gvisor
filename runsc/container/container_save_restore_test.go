@@ -410,8 +410,8 @@ func TestMarkerFileAfterRestore(t *testing.T) {
 	testCheckpointRestore(t, conf, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone}, func(script string) *specs.Spec {
 		return testutil.NewSpecWithArgs("bash", "-c", script)
 	}, func(c *Container) {
-		// The restored container has a new ID. Its fresh procfs must still
-		// expose the marker from the original container.
+		// A fresh procfs after restore must preserve the marker setting from
+		// the checkpointed sandbox.
 		out, err := executeCombinedOutput(conf, c, nil, "/bin/sh", "-c", `mount -n -t proc proc /proc && cat /proc/gvisor/kernel_is_gvisor`)
 		if err != nil || string(out) != "gvisor\n" {
 			t.Errorf("reading marker on fresh procfs after restore: got (%q, %v), want (gvisor\\n, nil)", out, err)

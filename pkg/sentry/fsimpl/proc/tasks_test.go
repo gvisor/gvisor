@@ -174,58 +174,41 @@ func setupWithDataAndStack(t *testing.T, data *InternalData, netStack inet.Stack
 	return testutil.NewSystem(ctx, t, k.VFS(), mntns)
 }
 
-func TestUserMountMarkerPolicy(t *testing.T) {
-	s := setup(t)
-	defer s.Destroy()
-	k := kernel.KernelFromContext(s.Ctx)
-	// A replacement can reuse a container name before the old ID is removed.
-	k.RegisterContainerName("retired", "app")
-	k.SetContainerGVisorMarkerFile("retired", true)
-	k.RegisterContainerName("old", "app")
-	k.SetContainerEnv("old", []string{"FOO=original"})
-	k.SetContainerGVisorMarkerFile("old", true)
-	k.RemoveContainerProcData("retired")
-	if got := k.SpecEnvironByName("app"); len(got) != 1 || got[0] != "FOO=original" {
-		t.Fatalf("replacement environment: got %q, want [FOO=original]", got)
-	}
-	if k.ContainerGVisorMarkerFile("retired") {
-		t.Fatal("destroyed container retained its marker setting")
-	}
-	if got := k.ContainerName("retired"); got != "app" {
-		t.Fatalf("name for unreaped tasks: got %q, want app", got)
-	}
-	k.RegisterContainerName("sidecar-id", "sidecar")
-	k.SetContainerGVisorMarkerFile("sidecar-id", false)
-	// Restore can change container IDs and replace the initial environment.
-	k.RestoreContainerMapping(map[string]string{"app": "a", "sidecar": "b"})
-	k.SetContainerEnv("a", []string{"FOO=bar"})
+func TestMarkerFilePolicy(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		id   string
-		opts vfs.GetFilesystemOptions
-		want bool
+		name    string
+		enabled bool
+		opts    vfs.GetFilesystemOptions
+		want    bool
 	}{
-		{name: "old-id", id: "old"},
-		{name: "enabled", id: "a", want: true},
-		{name: "disabled", id: "b"},
-		{name: "unknown", id: "c"},
-		{name: "internal", id: "a", opts: vfs.GetFilesystemOptions{InternalMount: true}},
-		{name: "explicit-off", id: "a", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{}}},
-		{name: "explicit-on", id: "b", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{GVisorMarkerFile: true}}, want: true},
+		{name: "disabled"},
+		{name: "enabled", enabled: true, want: true},
+		{name: "explicit-off", enabled: true, opts: vfs.GetFilesystemOptions{InternalData: &InternalData{}}},
+		{name: "explicit-on", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{GVisorMarkerFile: true}}, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
-			task, err := testutil.CreateTask(s.Ctx, "mounter", tg, s.MntNs, s.Root, s.Root)
+			k, err := testutil.Boot()
 			if err != nil {
-				t.Fatalf("CreateTask: %v", err)
+				t.Fatalf("testutil.Boot: %v", err)
 			}
-			task.RestoreContainerID(tc.id)
-			ctx := task.AsyncContext()
-			opts := &vfs.MountOptions{GetFilesystemOptions: tc.opts}
-			if _, err := s.VFS.MountAt(ctx, s.Creds, "", s.PathOpAtRoot("/proc"), Name, opts); err != nil {
+			ctx := k.SupervisorContext()
+			creds := auth.CredentialsFromContext(ctx)
+			k.VFS().MustRegisterFilesystemType(Name, &FilesystemType{GVisorMarkerFile: tc.enabled}, &vfs.RegisterFilesystemTypeOptions{
+				AllowUserMount: true,
+			})
+			mntns, err := k.VFS().NewMountNamespace(ctx, creds, "", tmpfs.Name, &vfs.MountOptions{}, k)
+			if err != nil {
+				t.Fatalf("NewMountNamespace: %v", err)
+			}
+			s := testutil.NewSystem(ctx, t, k.VFS(), mntns)
+			defer s.Destroy()
+			if err := s.VFS.MkdirAt(ctx, creds, s.PathOpAtRoot("/proc"), &vfs.MkdirOptions{Mode: 0777}); err != nil {
+				t.Fatalf("MkdirAt(/proc): %v", err)
+			}
+			if _, err := s.VFS.MountAt(ctx, creds, "", s.PathOpAtRoot("/proc"), Name, &vfs.MountOptions{GetFilesystemOptions: tc.opts}); err != nil {
 				t.Fatalf("MountAt(/proc): %v", err)
 			}
-			_, err = s.VFS.StatAt(ctx, s.Creds, s.PathOpAtRoot("/proc/gvisor/kernel_is_gvisor"), &vfs.StatOptions{Mask: linux.STATX_ALL})
+			_, err = s.VFS.StatAt(ctx, creds, s.PathOpAtRoot("/proc/gvisor/kernel_is_gvisor"), &vfs.StatOptions{Mask: linux.STATX_ALL})
 			if tc.want && err != nil {
 				t.Errorf("stat marker: got %v, want nil", err)
 			} else if !tc.want && !linuxerr.Equals(linuxerr.ENOENT, err) {
