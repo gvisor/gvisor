@@ -162,6 +162,7 @@ go_test(
     name = "tmpfs_test",
     size = "small",
     srcs = [
+        "inotify_test.go",
         "pipe_test.go",
         "regular_file_test.go",
         "stat_test.go",
@@ -183,6 +184,8 @@ go_test(
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
+        "//pkg/sync",
         "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )

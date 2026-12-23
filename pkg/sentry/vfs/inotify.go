@@ -309,6 +309,7 @@ func (i *Inotify) newWatchLocked(d *Dentry, ws *Watches, mask uint32) *Watch {
 		ws.ws = make(map[uint64]*Watch)
 	}
 	ws.ws[i.id] = w
+	ws.size.Store(int32(len(ws.ws)))
 	return w
 }
 
@@ -398,13 +399,16 @@ type Watches struct {
 	//
 	// +checklocks:mu
 	ws map[uint64]*Watch
+
+	// size is len(ws). size is accessed using atomic memory operations, and is
+	// mutated only with mu locked.
+	size atomicbitops.Int32
 }
 
-// Size returns the number of watches held by w.
+// Size returns the number of watches held by w. It does not lock w.mu, so it
+// can miss a watch only if the call that adds the watch has not returned.
 func (w *Watches) Size() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return len(w.ws)
+	return int(w.size.Load())
 }
 
 // remove detaches this instance's watch and returns the number left. The
@@ -415,6 +419,7 @@ func (w *Watches) remove(i *Inotify) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.ws, i.id)
+	w.size.Store(int32(len(w.ws)))
 	return len(w.ws)
 }
 
@@ -422,6 +427,9 @@ func (w *Watches) remove(i *Inotify) int {
 // IN_EXCL_UNLINK are skipped if the event is coming from a child that has been
 // unlinked.
 func (w *Watches) Notify(ctx context.Context, name string, events, cookie uint32, et EventType, unlinked bool) {
+	if w.Size() == 0 {
+		return
+	}
 	var hasExpired bool
 	w.mu.RLock()
 	for _, watch := range w.ws {
@@ -472,6 +480,7 @@ func (w *Watches) HandleDeletion(ctx context.Context) {
 	w.mu.Lock()
 	ws = w.ws
 	w.ws = nil
+	w.size.Store(0)
 	w.mu.Unlock()
 
 	// Remove each watch from its owner's watch set, and generate a corresponding
