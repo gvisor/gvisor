@@ -38,6 +38,11 @@ type Extension interface {
 	// mount is nil for the root filesystem (root is not present in
 	// spec.Mounts). Per-sandbox config may be read from spec.Annotations.
 	//
+	// mountPath is the path of the mount in the container: "/" for the root
+	// filesystem, or the destination of mount. It is not the path of the
+	// mount in the root directory of the gofer, which lisafs.Node.FilePath
+	// gives for the nodes of the connection.
+	//
 	// All returned connections run on one shared lisafs.Server so server-side
 	// tree synchronization is preserved across stock and extension-backed
 	// mounts.

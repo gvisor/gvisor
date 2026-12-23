@@ -123,6 +123,7 @@ go_test(
         "read_test.go",
         "sandboxexec_test.go",
         "spec_test.go",
+        "stagedmount_test.go",
         "statefile_fixture_test.go",
         "statefile_test.go",
         "tar_test.go",
@@ -130,6 +131,7 @@ go_test(
     data = [
         "//:release",  # keep
         "//runsc",  # keep
+        "//test/cmd/test_app",
     ],
     embed = [":cmd"],
     # runsc's rootless path, which these tests run, re-executes into a new
@@ -190,6 +192,24 @@ go_test_run(
     # map.
     privileged = True,
     # TestBootPosture skips under the race detector.
+    target_compatible_with = select({
+        "//tools:gotsan": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    test = ":cmd_test",
+)
+
+go_test_run(
+    name = "cmd_stagedmount_root_test",
+    size = "medium",
+    # This test can take more than the 300 seconds of a medium test on the
+    # ARM64 executors.
+    timeout = "long",
+    args = ["-test.run=^TestStagedMount"],
+    # As root in the initial user namespace, the gofer could create the
+    # mount point in the host's root. cmd_test checks it in a user namespace.
+    privileged = True,
+    # TestStagedMount skips under the race detector.
     target_compatible_with = select({
         "//tools:gotsan": ["@platforms//:incompatible"],
         "//conditions:default": [],
