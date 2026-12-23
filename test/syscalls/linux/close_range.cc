@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstddef>
@@ -25,6 +26,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/base/macros.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 #include "test/util/temp_path.h"
@@ -403,34 +405,44 @@ TEST_F(CloseRangeTest, InvalidFlags) {
               SyscallFailsWithErrno(EINVAL));
 }
 
-// Test that calling close_range concurrently while creating new files yields
-// expected results.
+// Test that close_range with CLOSE_RANGE_UNSHARE works while other threads
+// open and close files in the shared FD table.
 TEST_F(CloseRangeTest, ConcurrentCalls) {
   SKIP_IF(!IsRunningOnGvisor() && close_range(1, 0, 0) < 0 && errno == ENOSYS);
   const int num_files_in_range = 10;
-  const unsigned int flags = CLOSE_RANGE_UNSHARE;
-  const int num_threads = 100;
-  std::unique_ptr<ScopedThread> threads[num_threads];
+  // last is above every open FD, so that close_range copies only the FDs
+  // below first to the new FD table.
+  const unsigned int last = 110;
+  const int num_writers = 2;
+  const int num_close_range_threads = 20;
 
   CreateFiles(num_files_in_range);
   OpenFilesRdwr();
 
-  auto cr_call = []() {
-    EXPECT_THAT(close_range(num_files_in_range / 2,
-                            num_files_in_range + num_threads, flags),
+  // The writers open and close files until stop is set, so that their system
+  // calls overlap the close_range calls.
+  std::atomic<bool> stop(false);
+  std::unique_ptr<ScopedThread> writers[num_writers];
+  // stop_writers is destroyed before writers, whose destructors join them.
+  auto stop_writers = Cleanup([&] { stop.store(true); });
+  for (auto& writer : writers) {
+    writer = std::make_unique<ScopedThread>([&] {
+      while (!stop.load()) {
+        const FileDescriptor fd =
+            ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/null", O_RDONLY));
+      }
+    });
+  }
+
+  // Each iteration runs two close_range calls at once, so that the unshares
+  // also overlap each other.
+  auto close_range_call = [&] {
+    EXPECT_THAT(close_range(num_files_in_range / 2, last, CLOSE_RANGE_UNSHARE),
                 SyscallSucceeds());
   };
-  auto open_file_call = []() {
-    auto file = NewTempAbsPath();
-    EXPECT_THAT(open(file.c_str(), O_CREAT, 0644), SyscallSucceeds());
-  };
-
-  for (int i = 0; i < num_threads; i++) {
-    if (i % 2 == 0) {
-      threads[i] = std::make_unique<ScopedThread>(cr_call);
-    } else {
-      threads[i] = std::make_unique<ScopedThread>(open_file_call);
-    }
+  for (int i = 0; i < num_close_range_threads / 2; i++) {
+    ScopedThread t1(close_range_call);
+    ScopedThread t2(close_range_call);
   }
 }
 

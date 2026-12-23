@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -795,12 +796,8 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			if err != nil {
 				return err
 			}
-			scanner := bufio.NewScanner(f)
-			for scanner.Scan() {
-				if line := scanner.Text(); isWarning(line) {
-					warningsFound = append(warningsFound, strings.TrimSpace(line))
-				}
-			}
+			warningsFound = append(warningsFound, findWarnings(f)...)
+			f.Close()
 		}
 		if len(warningsFound) > 0 {
 			return fmt.Errorf("warnings found: %s", warningsFound)
@@ -815,6 +812,28 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 
 // Regex matching some performance-related warnings that are safe to ignore in tests.
 var performanceWarningRegexp = regexp.MustCompile(`(?i).*(slows?|slowing).*(startup|teardown).*`)
+
+// findWarnings returns the lines of a runsc log for which isWarning returns
+// true, and the warnings of watchdogs that never started.
+func findWarnings(r io.Reader) []string {
+	var warnings []string
+	// The warning that a watchdog did not start in time, until the watchdog
+	// starts. A sandbox can start slowly on a loaded host.
+	var lateWatchdog []string
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := scanner.Text()
+		switch {
+		case hasWarningPrefix(line) && strings.Contains(line, "Watchdog.Start() not called within"):
+			lateWatchdog = append(lateWatchdog, strings.TrimSpace(line))
+		case strings.Contains(line, "Starting watchdog, period:"):
+			lateWatchdog = nil
+		case isWarning(line):
+			warnings = append(warnings, strings.TrimSpace(line))
+		}
+	}
+	return append(warnings, lateWatchdog...)
+}
 
 func isWarning(line string) bool {
 	if len(line) >= 5 && line[:5] == "panic" {

@@ -1120,6 +1120,7 @@ cc_binary(
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
         "//test/util:capability_util",
+        "//test/util:cleanup",
         "//test/util:file_descriptor",
         "//test/util:logging",
         "//test/util:memory_util",
@@ -2083,8 +2084,10 @@ cc_binary(
     deps = select_gtest() + [
         "//test/util:capability_util",
         "//test/util:cleanup",
+        "//test/util:eventfd_util",
         "//test/util:file_descriptor",
         "//test/util:fs_util",
+        "//test/util:fuse_util",
         "//test/util:logging",
         "//test/util:mount_util",
         "//test/util:multiprocess_util",

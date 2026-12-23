@@ -18,6 +18,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -105,6 +106,34 @@ func TestPrintCheckpointDir(t *testing.T) {
 				if _, err := os.Stat(emptyDir + ext); !os.IsNotExist(err) {
 					t.Errorf("unexpected %s created for empty checkpoint dir (err=%v)", emptyDir+ext, err)
 				}
+			}
+		})
+	}
+}
+
+func TestFindWarningsWatchdog(t *testing.T) {
+	const (
+		late        = "W1221 23:14:58.208677       1 log.go:381] Watchdog.Start() not called within 30s:"
+		lateRestore = "W1221 23:17:58.208677       1 log.go:381] Watchdog.Start() not called within 3m0s:"
+		start       = "I1221 23:15:02.114213       1 watchdog.go:220] Starting watchdog, period: 45s, timeout: 3m0s, action: panic"
+		other       = "W1221 23:15:03.000000       1 loader.go:1] some other warning"
+	)
+	for _, tc := range []struct {
+		name string
+		log  []string
+		want []string
+	}{
+		{name: "started in time", log: []string{start}},
+		{name: "started late", log: []string{late, start}},
+		{name: "never started", log: []string{late}, want: []string{late}},
+		{name: "started late before and after restore", log: []string{late, start, lateRestore, start}},
+		{name: "never started after restore", log: []string{late, start, lateRestore}, want: []string{lateRestore}},
+		{name: "other warning", log: []string{late, other, start}, want: []string{other}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := findWarnings(strings.NewReader(strings.Join(tc.log, "\n")))
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("findWarnings() = %q, want %q", got, tc.want)
 			}
 		})
 	}

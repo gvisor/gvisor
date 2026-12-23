@@ -15,8 +15,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/fuse.h>
 #include <linux/openat2.h>
 #include <stdio.h>
+#include <sys/eventfd.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -26,14 +28,18 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <utility>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/strings/str_format.h"
 #include "test/util/cleanup.h"
+#include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/fuse_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/mount_util.h"
@@ -43,9 +49,6 @@
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
-
-using ::testing::AnyOf;
-using ::testing::Matches;
 
 #ifndef SYS_openat2
 #if defined(__x86_64__)
@@ -380,115 +383,6 @@ TEST_F(Openat2Test, BeneathDotDotOverMountpoint) {
 
 // RESOLVE_NO_XDEV.
 
-TEST_F(Openat2Test, BeneathRaceWithMount) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  constexpr int numIterations = 50000;
-  std::atomic_bool done = false;
-
-  auto sub = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir_.path()));
-  auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir_.path()));
-  const std::string path =
-      JoinPath(Basename(sub.path()), "..", Basename(file.path()));
-
-  // Per-call checkpoints overwhelm the concurrent race; save after it finishes.
-  DisableSave ds;
-  auto t = ScopedThread([&done] {
-    // Race with a completely unrelated mount elsewhere on the system.
-    // This should still be rejected by RESOLVE_BENEATH.
-    auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-
-    while (!done.load()) {
-      // Mount, then unmount, in a loop
-      ASSERT_THAT(mount("tmpfs", dir.path().c_str(), "tmpfs", 0, ""),
-                  SyscallSucceeds());
-      ASSERT_THAT(umount(dir.path().c_str()), SyscallSucceeds());
-    }
-  });
-  auto cleanup = Cleanup([&] {
-    done.store(true);
-    t.Join();
-    ds.reset();
-    MaybeSave();
-    EXPECT_TRUE(SameFile(dirfd_.get(), dir_.path()));
-  });
-
-  for (int i = 0; i < numIterations; i++) {
-    auto result = OpenAt2(dirfd_.get(), path, O_RDONLY, 0, RESOLVE_BENEATH);
-    EXPECT_THAT(result, AnyOf(IsPosixErrorOkMatcher(), PosixErrorIs(EAGAIN)));
-
-    if (Matches(PosixErrorIs(EAGAIN))(result)) {
-      // Test condition: at least one call to openat2(RESOLVE_BENEATH) should
-      // give EAGAIN due to the mount race
-      return;
-    }
-  }
-  FAIL() << "No racing call to openat2() with RESOLVE_BENEATH gave EAGAIN";
-}
-
-TEST_F(Openat2Test, BeneathRaceWithRename) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  constexpr int numIterations = 50000;
-  std::atomic_bool done = false;
-
-  auto sub = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir_.path()));
-  auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir_.path()));
-  const std::string path =
-      JoinPath(Basename(sub.path()), "..", Basename(file.path()));
-
-  // Per-call checkpoints overwhelm the concurrent race; save after it finishes.
-  DisableSave ds;
-  auto t = ScopedThread([this, &done] {
-    const auto dirfd = dirfd_.get();
-
-    // Race with a completely unrelated rename elsewhere on the system.
-    // This should still be rejected by RESOLVE_BENEATH.
-    const auto file =
-        ASSERT_NO_ERRNO_AND_VALUE(OpenAt(dirfd, "0", O_RDONLY | O_CREAT, 0644));
-    auto cleanup = Cleanup([&dirfd] {
-      unlinkat(dirfd, "0", 0);
-      unlinkat(dirfd, "1", 0);
-    });
-
-    uint64_t i = 1;
-    while (!done.load()) {
-      // Rename between "0" and "1" alternately
-      const char* oldName;
-      const char* newName;
-      if (i % 2 == 1) {
-        oldName = "0";
-        newName = "1";
-      } else {
-        oldName = "1";
-        newName = "0";
-      }
-      ASSERT_THAT(renameat(dirfd, oldName, dirfd, newName), SyscallSucceeds());
-
-      i++;
-    }
-  });
-  auto cleanup = Cleanup([&] {
-    done.store(true);
-    t.Join();
-    ds.reset();
-    MaybeSave();
-    EXPECT_TRUE(SameFile(dirfd_.get(), dir_.path()));
-  });
-
-  for (int i = 0; i < numIterations; i++) {
-    auto result = OpenAt2(dirfd_.get(), path, O_RDONLY, 0, RESOLVE_BENEATH);
-    EXPECT_THAT(result, AnyOf(IsPosixErrorOkMatcher(), PosixErrorIs(EAGAIN)));
-
-    if (Matches(PosixErrorIs(EAGAIN))(result)) {
-      // Test condition: at least one call to openat2(RESOLVE_BENEATH) should
-      // give EAGAIN due to the rename race
-      return;
-    }
-  }
-  FAIL() << "No racing call to openat2() with RESOLVE_BENEATH gave EAGAIN";
-}
-
 TEST_F(Openat2Test, NoXDevWithoutCrossing) {
   auto sub = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir_.path()));
   auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(sub.path()));
@@ -798,112 +692,121 @@ TEST_F(Openat2Test, InRootWithNoXDev) {
               PosixErrorIs(EXDEV));
 }
 
-TEST_F(Openat2Test, InRootRaceWithMount) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+// Opens dir, the directory of dirfd, with a path that leaves a FUSE mount in
+// dir through "..". The FUSE server calls during_walk before it answers the
+// lookup that comes before the first "..", so that during_walk always runs in
+// the middle of the walk.
+PosixErrorOr<FileDescriptor> OpenAt2DuringWalk(
+    int dirfd, const std::string& dir, uint64_t resolve,
+    const std::function<void()>& during_walk) {
+  ASSIGN_OR_RETURN_ERRNO(auto mount_point, TempPath::CreateDirIn(dir));
+  ASSIGN_OR_RETURN_ERRNO(auto fuse_fd, Open("/dev/fuse", O_RDWR));
+  ASSIGN_OR_RETURN_ERRNO(
+      auto mount,
+      Mount("fuse", mount_point.path(), "fuse", MS_NODEV | MS_NOSUID,
+            absl::StrFormat("fd=%d,user_id=%d,group_id=%d,rootmode=40000",
+                            fuse_fd.get(), geteuid(), getegid()),
+            MNT_DETACH));
+  FuseInit(fuse_fd.get());
+  ASSIGN_OR_RETURN_ERRNO(auto stop_fd, NewEventFD(0, EFD_CLOEXEC));
 
-  constexpr int numIterations = 50000;
-  std::atomic_bool done = false;
-
-  // Per-call checkpoints overwhelm the concurrent race; save after it finishes.
-  DisableSave ds;
-  auto t = ScopedThread([&done] {
-    // Race with a completely unrelated mount elsewhere on the system.
-    // This should still be rejected by RESOLVE_IN_ROOT.
-    auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
-
-    while (!done.load()) {
-      // Mount, then unmount, in a loop
-      ASSERT_THAT(mount("tmpfs", dir.path().c_str(), "tmpfs", 0, ""),
-                  SyscallSucceeds());
-      ASSERT_THAT(umount(dir.path().c_str()), SyscallSucceeds());
-    }
+  std::atomic<int> lookups = 0;
+  ScopedThread server([&, server_fd = fuse_fd.release()] {
+    RunFuseServer(
+        server_fd, stop_fd.get(), [&](int fd, const fuse_in_header& in) {
+          constexpr uint64_t kSubdirNode = FUSE_ROOT_ID + 1;
+          if (in.opcode == FUSE_LOOKUP) {
+            lookups++;
+            during_walk();
+            fuse_entry_out out = {.nodeid = kSubdirNode};
+            out.attr = {.ino = kSubdirNode, .mode = S_IFDIR | 0755, .nlink = 2};
+            FuseRespond(fd, in.unique, &out, sizeof(out));
+          } else if (in.opcode == FUSE_GETATTR) {
+            fuse_attr_out out = {};
+            out.attr = {.ino = in.nodeid, .mode = S_IFDIR | 0755, .nlink = 2};
+            FuseRespond(fd, in.unique, &out, sizeof(out));
+          } else {
+            FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+          }
+          return true;
+        });
   });
-  auto cleanup = Cleanup([&] {
-    done.store(true);
-    t.Join();
-    ds.reset();
-    MaybeSave();
-    EXPECT_TRUE(SameFile(dirfd_.get(), dir_.path()));
+  Cleanup stop_server([&] {
+    const uint64_t stop = 1;
+    EXPECT_THAT(write(stop_fd.get(), &stop, sizeof(stop)),
+                SyscallSucceedsWithValue(sizeof(stop)));
   });
 
-  for (int i = 0; i < numIterations; i++) {
-    const auto result = OpenAt2(dirfd_.get(), "../../..",
-                                O_RDONLY | O_DIRECTORY, 0, RESOLVE_IN_ROOT);
-    EXPECT_THAT(result, AnyOf(IsPosixErrorOkMatcher(), PosixErrorIs(EAGAIN)));
-
-    if (Matches(PosixErrorIs(EAGAIN))(result)) {
-      // Test condition: at least one call to openat2(RESOLVE_IN_ROOT) should
-      // give EAGAIN due to the mount race
-      return;
-    } else {
-      const auto fd = result.ValueOrDie().get();
-      EXPECT_TRUE(SameFile(fd, dir_.path()));
-    }
-  }
-  FAIL() << "No racing call to openat2() with RESOLVE_IN_ROOT gave EAGAIN";
+  auto result = OpenAt2(
+      dirfd, JoinPath(Basename(mount_point.path()), "subdir", "..", ".."),
+      O_RDONLY | O_DIRECTORY, 0, resolve);
+  EXPECT_GT(lookups.load(), 0);
+  return result;
 }
 
-TEST_F(Openat2Test, InRootRaceWithRename) {
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-
-  constexpr int numIterations = 50000;
-  std::atomic_bool done = false;
-
-  // Per-call checkpoints overwhelm the concurrent race; save after it finishes.
-  DisableSave ds;
-  auto t = ScopedThread([this, &done] {
-    const auto dirfd = dirfd_.get();
-
-    // Race with a completely unrelated rename elsewhere on the system.
-    // This should still be rejected by RESOLVE_IN_ROOT.
-    const auto file =
-        ASSERT_NO_ERRNO_AND_VALUE(OpenAt(dirfd, "0", O_RDONLY | O_CREAT, 0644));
-    auto cleanup = Cleanup([&dirfd] {
-      unlinkat(dirfd, "0", 0);
-      unlinkat(dirfd, "1", 0);
-    });
-
-    uint64_t i = 1;
-    while (!done.load()) {
-      // Rename between "0" and "1" alternately
-      const char* oldName;
-      const char* newName;
-      if (i % 2 == 1) {
-        oldName = "0";
-        newName = "1";
-      } else {
-        oldName = "1";
-        newName = "0";
-      }
-      ASSERT_THAT(renameat(dirfd, oldName, dirfd, newName), SyscallSucceeds());
-
-      i++;
-    }
-  });
-  auto cleanup = Cleanup([&] {
-    done.store(true);
-    t.Join();
-    ds.reset();
-    MaybeSave();
-    EXPECT_TRUE(SameFile(dirfd_.get(), dir_.path()));
-  });
-
-  for (int i = 0; i < numIterations; i++) {
-    const auto result = OpenAt2(dirfd_.get(), "../../..",
-                                O_RDONLY | O_DIRECTORY, 0, RESOLVE_IN_ROOT);
-    EXPECT_THAT(result, AnyOf(IsPosixErrorOkMatcher(), PosixErrorIs(EAGAIN)));
-
-    if (Matches(PosixErrorIs(EAGAIN))(result)) {
-      // Test condition: at least one call to openat2(RESOLVE_IN_ROOT) should
-      // give EAGAIN due to the mount race
-      return;
-    } else {
-      const auto fd = result.ValueOrDie().get();
-      EXPECT_TRUE(SameFile(fd, dir_.path()));
-    }
+class Openat2RaceTest : public Openat2Test,
+                        public ::testing::WithParamInterface<uint64_t> {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(Openat2Test::SetUp());
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+    unrelated_ = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   }
-  FAIL() << "No racing call to openat2() with RESOLVE_IN_ROOT gave EAGAIN";
+
+  // The FUSE server runs in the sandbox, so its mount cannot be saved.
+  const DisableSave ds_;
+  TempPath unrelated_;
+};
+
+TEST_P(Openat2RaceTest, NoRace) {
+  PosixErrorOr<FileDescriptor> result = PosixError(EAGAIN);
+  do {
+    result = OpenAt2DuringWalk(dirfd_.get(), dir_.path(), GetParam(), [] {});
+    // On Linux, a mount or rename of any other process has the same effect as
+    // one of this process.
+  } while (!IsRunningOnGvisor() && !result.ok() &&
+           result.error().errno_value() == EAGAIN);
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(std::move(result));
+  EXPECT_TRUE(SameFile(fd.get(), dir_.path()));
 }
+
+// A mount operation during the walk makes ".." fail, even if it does not
+// change a mount on the path.
+TEST_P(Openat2RaceTest, Mount) {
+  const char* target = unrelated_.path().c_str();
+  EXPECT_THAT(
+      OpenAt2DuringWalk(dirfd_.get(), dir_.path(), GetParam(),
+                        [&] {
+                          ASSERT_THAT(mount("tmpfs", target, "tmpfs", 0, ""),
+                                      SyscallSucceeds());
+                          ASSERT_THAT(umount(target), SyscallSucceeds());
+                        }),
+      PosixErrorIs(EAGAIN));
+}
+
+// A rename during the walk makes ".." fail, even if it does not change a file
+// on the path.
+TEST_P(Openat2RaceTest, Rename) {
+  const std::string from = JoinPath(unrelated_.path(), "from");
+  const std::string to = JoinPath(unrelated_.path(), "to");
+  EXPECT_THAT(OpenAt2DuringWalk(
+                  dirfd_.get(), dir_.path(), GetParam(),
+                  [&] {
+                    // A walk can send more than one lookup.
+                    ASSERT_THAT(mkdir(from.c_str(), 0755), SyscallSucceeds());
+                    ASSERT_THAT(rename(from.c_str(), to.c_str()),
+                                SyscallSucceeds());
+                    ASSERT_THAT(rmdir(to.c_str()), SyscallSucceeds());
+                  }),
+              PosixErrorIs(EAGAIN));
+}
+
+INSTANTIATE_TEST_SUITE_P(All, Openat2RaceTest,
+                         ::testing::Values(RESOLVE_BENEATH, RESOLVE_IN_ROOT),
+                         [](const ::testing::TestParamInfo<uint64_t>& info) {
+                           return info.param == RESOLVE_BENEATH ? "Beneath"
+                                                                : "InRoot";
+                         });
 
 }  // namespace
 

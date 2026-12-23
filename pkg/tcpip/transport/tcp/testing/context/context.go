@@ -379,6 +379,24 @@ func (c *Context) GetPacketWithTimeout(timeout time.Duration) *buffer.View {
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	return c.getPacket(ctx)
+}
+
+// GetPacket waits for a packet from the link layer endpoint and verifies that
+// it is an IPv4 packet with the expected source and destination addresses.
+func (c *Context) GetPacket() *buffer.View {
+	c.t.Helper()
+
+	p := c.getPacket(context.Background())
+	if p == nil {
+		c.t.Fatalf("The link endpoint closed")
+	}
+	return p
+}
+
+func (c *Context) getPacket(ctx context.Context) *buffer.View {
+	c.t.Helper()
+
 	pkt := c.linkEP.ReadContext(ctx)
 	if pkt == nil {
 		return nil
@@ -386,21 +404,6 @@ func (c *Context) GetPacketWithTimeout(timeout time.Duration) *buffer.View {
 	defer pkt.DecRef()
 
 	return c.packetView(pkt)
-}
-
-// GetPacket reads a packet from the link layer endpoint and verifies
-// that it is an IPv4 packet with the expected source and destination
-// addresses.
-func (c *Context) GetPacket() *buffer.View {
-	c.t.Helper()
-
-	p := c.GetPacketWithTimeout(5 * time.Second)
-	if p == nil {
-		c.t.Fatalf("Packet wasn't written out")
-		return nil
-	}
-
-	return p
 }
 
 // GetPacketNonBlocking reads a packet from the link layer endpoint
@@ -694,17 +697,14 @@ func (c *Context) CreateV6Endpoint(v6only bool) {
 	c.EP.SocketOptions().SetV6Only(v6only)
 }
 
-// GetV6Packet reads a single packet from the link layer endpoint of the context
+// GetV6Packet waits for a packet from the link layer endpoint of the context
 // and asserts that it is an IPv6 Packet with the expected src/dest addresses.
 func (c *Context) GetV6Packet() *buffer.View {
 	c.t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	pkt := c.linkEP.ReadContext(ctx)
+	pkt := c.linkEP.ReadContext(context.Background())
 	if pkt == nil {
-		c.t.Fatalf("Packet wasn't written out")
-		return nil
+		c.t.Fatalf("The link endpoint closed")
 	}
 	defer pkt.DecRef()
 
@@ -838,13 +838,9 @@ func (c *Context) Connect(iss seqnum.Value, rcvWnd seqnum.Size, options []byte) 
 	)
 
 	// Wait for connection to be established.
-	select {
-	case <-notifyCh:
-		if err := c.EP.LastError(); err != nil {
-			c.t.Fatalf("Unexpected error when connecting: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		c.t.Fatalf("Timed out waiting for connection")
+	<-notifyCh
+	if err := c.EP.LastError(); err != nil {
+		c.t.Fatalf("Unexpected error when connecting: %v", err)
 	}
 	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateEstablished; got != want {
 		c.t.Fatalf("Unexpected endpoint state: want %v, got %v", want, got)
@@ -1117,13 +1113,9 @@ func (c *Context) CreateConnectedWithOptions(wantOptions header.TCPSynOptions, d
 	ackOptions := ackSeg.ParsedOptions()
 
 	// Wait for connection to be established.
-	select {
-	case <-notifyCh:
-		if err := c.EP.LastError(); err != nil {
-			c.t.Fatalf("Unexpected error when connecting: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		c.t.Fatalf("Timed out waiting for connection")
+	<-notifyCh
+	if err := c.EP.LastError(); err != nil {
+		c.t.Fatalf("Unexpected error when connecting: %v", err)
 	}
 	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateEstablished; got != want {
 		c.t.Fatalf("Unexpected endpoint state: want %v, got %v", want, got)
@@ -1194,15 +1186,10 @@ func (c *Context) AcceptWithOptions(wndScale int, synOptions header.TCPSynOption
 	c.EP, _, err = ep.Accept(nil)
 	if _, ok := err.(*tcpip.ErrWouldBlock); ok {
 		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				c.t.Fatalf("Accept failed: %v", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			c.t.Fatalf("Timed out waiting for accept")
+		<-ch
+		c.EP, _, err = ep.Accept(nil)
+		if err != nil {
+			c.t.Fatalf("Accept failed: %v", err)
 		}
 	}
 	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateEstablished; got != want {
