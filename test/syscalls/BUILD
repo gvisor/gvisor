@@ -1167,6 +1167,7 @@ syscall_test(
 
 syscall_test(
     size = "large",
+    add_hostinet = True,
     test = "//test/syscalls/linux:socket_stream_blocking_tcp_test",
 )
 

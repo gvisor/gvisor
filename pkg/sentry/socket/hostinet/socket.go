@@ -15,8 +15,6 @@
 package hostinet
 
 import (
-	"fmt"
-
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -269,7 +267,12 @@ func (s *Socket) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 	writer := hostfd.GetReadWriterAt(int32(s.fd), -1, opts.Flags)
 	defer hostfd.PutReadWriterAt(writer)
 	n, err := src.CopyInTo(ctx, writer)
-	return int64(n), err
+	if err == nil && n != 0 && n < src.NumBytes() && s.stype == linux.SOCK_STREAM {
+		// The host socket has no space for the remaining bytes. A blocking
+		// write(2) waits for space and writes them.
+		err = linuxerr.ErrWouldBlock
+	}
+	return n, err
 }
 
 // isOversizedPing implements ping_common_sendmsg's size check before accessing
@@ -648,7 +651,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 	var senderAddrBuf []byte
 	var controlBuf []byte
 	var msgFlags int
-	copyToDst := func() (int64, error) {
+	copyToDst := func(dst usermem.IOSequence) (int64, error) {
 		var n uint64
 		var err error
 		if dst.NumBytes() == 0 {
@@ -679,54 +682,83 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 		return dst.CopyOutFrom(t, recvmsgToBlocks)
 	}
 
-	var ch chan struct{}
-	n, err := copyToDst()
-
 	// recv*(MSG_ERRQUEUE) never blocks, even without MSG_DONTWAIT.
-	if flags&(unix.MSG_DONTWAIT|unix.MSG_ERRQUEUE) == 0 {
-		for linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			// We only expect blocking to come from the actual syscall, in which
-			// case it can't have returned any data.
-			if n != 0 {
-				panic(fmt.Sprintf("CopyOutFrom: got (%d, %v), wanted (0, %v)", n, err, err))
-			}
-			// Are we closed for reading? No sense in trying to read if so.
-			if s.recvClosed.Load() {
+	blocking := flags&(unix.MSG_DONTWAIT|unix.MSG_ERRQUEUE) == 0
+	// Like Linux, a blocking recv(MSG_WAITALL) on a stream socket returns
+	// only when it has filled dst, or at EOF or urgent data, or when it
+	// fails, is interrupted or times out.
+	waitAll := blocking && flags&(unix.MSG_WAITALL|unix.MSG_PEEK|unix.MSG_OOB) == unix.MSG_WAITALL && s.stype == linux.SOCK_STREAM
+	var (
+		n  int64
+		ch chan struct{}
+		// The flags, address and control messages of the last attempt that
+		// returned data.
+		retFlags      int
+		retSenderAddr []byte
+		retControlBuf []byte
+	)
+	for {
+		rn, err := copyToDst(dst)
+		n += rn
+		if rn != 0 || n == 0 {
+			retFlags, retSenderAddr, retControlBuf = msgFlags, senderAddrBuf, controlBuf
+		}
+		if rn != 0 {
+			dst = dst.DropFirst64(rn)
+		}
+		if err == nil {
+			if !waitAll || rn == 0 || dst.NumBytes() == 0 {
 				break
 			}
-			if ch != nil {
-				if err = t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
-					if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-						err = linuxerr.ErrWouldBlock
-					}
-					break
-				}
-			} else {
-				var e waiter.Entry
-				e, ch = waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventRdHUp | waiter.EventHUp | waiter.EventErr)
-				s.EventRegister(&e)
-				defer s.EventUnregister(&e)
+			// The host returned some of the bytes without EAGAIN, for
+			// example because of the iovec limit. Read the rest now.
+		} else if !blocking || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) ||
+			// Are we closed for reading? No sense in trying to read if so.
+			s.recvClosed.Load() {
+			if n != 0 {
+				break
 			}
-			n, err = copyToDst()
+			return 0, 0, nil, 0, socket.ControlMessages{}, syserr.FromError(err)
+		} else if ch == nil {
+			mask := waiter.ReadableEvents | waiter.EventRdHUp | waiter.EventHUp | waiter.EventErr
+			if waitAll {
+				// Urgent data ends the call.
+				mask |= waiter.EventPri
+			}
+			var e waiter.Entry
+			e, ch = waiter.NewChannelEntry(mask)
+			s.EventRegister(&e)
+			defer s.EventUnregister(&e)
+		} else if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+			if n != 0 {
+				break
+			}
+			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+				err = linuxerr.ErrWouldBlock
+			}
+			return 0, 0, nil, 0, socket.ControlMessages{}, syserr.FromError(err)
 		}
-	}
-	if err != nil {
-		return 0, 0, nil, 0, socket.ControlMessages{}, syserr.FromError(err)
+		// Like Linux, return the bytes read so far and leave a socket error
+		// for the next call. Do not read past urgent data.
+		const stopMask = waiter.EventErr | waiter.EventPri
+		if n != 0 && fdnotifier.NonBlockingPoll(int32(s.fd), stopMask)&stopMask != 0 {
+			break
+		}
 	}
 
 	// In some circumstances (like MSG_PEEK specified), the sender address
 	// field is purposefully ignored. recvMsgFromHost will return an empty
 	// senderAddrBuf in those cases.
 	var senderAddr linux.SockAddr
-	if senderRequested && len(senderAddrBuf) > 0 {
-		senderAddr = socket.UnmarshalSockAddr(s.family, senderAddrBuf)
+	if senderRequested && len(retSenderAddr) > 0 {
+		senderAddr = socket.UnmarshalSockAddr(s.family, retSenderAddr)
 	}
 
-	unixControlMessages, err := unix.ParseSocketControlMessage(controlBuf)
+	unixControlMessages, err := unix.ParseSocketControlMessage(retControlBuf)
 	if err != nil {
 		return 0, 0, nil, 0, socket.ControlMessages{}, syserr.FromError(err)
 	}
-	return int(n), msgFlags, senderAddr, uint32(len(senderAddrBuf)), parseUnixControlMessages(unixControlMessages), nil
+	return int(n), retFlags, senderAddr, uint32(len(retSenderAddr)), parseUnixControlMessages(unixControlMessages), nil
 }
 
 func parseUnixControlMessages(unixControlMessages []unix.SocketControlMessage) socket.ControlMessages {
@@ -826,6 +858,10 @@ const allowedSendMsgFlags = unix.MSG_DONTWAIT |
 
 // SendMsg implements socket.Socket.SendMsg.
 //
+// A blocking send on a stream socket returns only when it has sent all bytes,
+// or when it is interrupted, times out, or fails. Then it returns the number of
+// bytes sent so far, also with an error such as EPIPE, ECONNRESET or EFAULT.
+//
 // +checklocksexclude:s.persistentEventMu
 func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags int, haveDeadline bool, deadline ktime.Time, controlMessages socket.ControlMessages) (int, *syserr.Error) {
 	if s.family == linux.AF_PACKET {
@@ -869,16 +905,72 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 	// PackControlMessages will append up to space bytes to controlBuf.
 	controlBuf = control.PackControlMessages(t, controlMessages, controlBuf)
 
-	sendmsgFromBlocks := safemem.WriterFunc(func(srcs safemem.BlockSeq) (uint64, error) {
-		// Refuse to do anything if any part of src.Addrs was unusable.
-		if uint64(src.NumBytes()) != srcs.NumBytes() {
+	blocking := flags&unix.MSG_DONTWAIT == 0
+	stream := s.stype == linux.SOCK_STREAM
+	var (
+		total int64
+		ch    chan struct{}
+	)
+	for {
+		attempt := src
+		if blocking && stream {
+			// Do not walk the whole buffer at each wakeup.
+			attempt = src.TakeFirst64(maxBlockingStreamSend)
+		}
+		n, err := attempt.CopyInTo(t, s.sendmsgWriter(attempt.NumBytes(), to, controlBuf, flags))
+		total += n
+		if n != 0 {
+			src = src.DropFirst64(n)
+			// Send the address and control messages only with the first
+			// bytes.
+			to = nil
+			controlBuf = nil
+			flags &^= unix.MSG_FASTOPEN
+		}
+		if err == nil {
+			if n == 0 || src.NumBytes() == 0 || !stream || !blocking {
+				return int(total), nil
+			}
+			// The host sent some of the bytes without EAGAIN, for example
+			// because of the iovec limit. Send the rest now.
+		} else if !blocking || !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+			return int(total), syserr.FromError(err)
+		} else if ch == nil {
+			var e waiter.Entry
+			e, ch = waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp | waiter.EventErr)
+			s.EventRegister(&e)
+			defer s.EventUnregister(&e)
+		} else if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
+			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
+				err = linuxerr.ErrWouldBlock
+			}
+			return int(total), syserr.FromError(err)
+		}
+		// Like Linux, return the bytes sent so far and leave a socket error
+		// for the next call.
+		const errMask = waiter.EventErr | waiter.EventHUp
+		if total != 0 && fdnotifier.NonBlockingPoll(int32(s.fd), errMask)&errMask != 0 {
+			return int(total), nil
+		}
+	}
+}
+
+// maxBlockingStreamSend is the most bytes that a blocking SendMsg on a stream
+// socket sends with one host call.
+const maxBlockingStreamSend = 4 << 20
+
+// sendmsgWriter returns a writer that sends want bytes to s with one
+// non-blocking host call.
+func (s *Socket) sendmsgWriter(want int64, to, controlBuf []byte, flags int) safemem.Writer {
+	return safemem.WriterFunc(func(srcs safemem.BlockSeq) (uint64, error) {
+		// Refuse to do anything if any part of the source was unusable.
+		if uint64(want) != srcs.NumBytes() {
 			return 0, nil
 		}
 		if srcs.IsEmpty() && len(controlBuf) == 0 {
 			return 0, nil
 		}
 
-		// We always do a non-blocking send*().
 		sysflags := flags | unix.MSG_DONTWAIT
 
 		if srcs.NumBlocks() == 1 && len(controlBuf) == 0 {
@@ -893,7 +985,8 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 
 		numIovs := srcs.NumBlocks()
 		if s.stype == linux.SOCK_STREAM {
-			// The host rejects more than UIO_MAXIOV iovecs; a short write is fine.
+			// The host rejects more than UIO_MAXIOV iovecs. Send only the
+			// first ones; the result is a short write.
 			numIovs = min(numIovs, hostfd.MaxSendRecvMsgIov)
 		}
 		iovs := safemem.IovecsFromBlockSeqN(srcs, numIovs)
@@ -911,34 +1004,6 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 		}
 		return sendmsg(s.fd, &msg, sysflags)
 	})
-
-	var ch chan struct{}
-	n, err := src.CopyInTo(t, sendmsgFromBlocks)
-	if flags&unix.MSG_DONTWAIT == 0 {
-		for linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			// We only expect blocking to come from the actual syscall, in which
-			// case it can't have returned any data.
-			if n != 0 {
-				panic(fmt.Sprintf("CopyInTo: got (%d, %v), wanted (0, %v)", n, err, err))
-			}
-			if ch != nil {
-				if err = t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
-					if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-						err = linuxerr.ErrWouldBlock
-					}
-					break
-				}
-			} else {
-				var e waiter.Entry
-				e, ch = waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp | waiter.EventErr)
-				s.EventRegister(&e)
-				defer s.EventUnregister(&e)
-			}
-			n, err = src.CopyInTo(t, sendmsgFromBlocks)
-		}
-	}
-
-	return int(n), syserr.FromError(err)
 }
 
 func translateIOSyscallError(err error) error {
