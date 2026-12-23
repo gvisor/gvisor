@@ -276,6 +276,9 @@ selection=("$config" "--spawn_strategy=remote" "--build_tag_filters=$tag_filters
 startup_options=(--experimental_remote_repo_contents_cache)
 
 if [[ $mode == nondeterminism ]]; then
+  # The check compares execution logs, so it does not need the outputs. They can
+  # fill the runner's disk.
+  selection+=(--remote_download_outputs=minimal)
   printf -v command '%q ' "${startup_options[@]}" build "${selection[@]}" "$@" \
     -- "${excluded_targets[@]}"
   exec bb detect nondeterminism --bazel_command="$command"
