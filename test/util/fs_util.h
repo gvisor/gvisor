@@ -87,50 +87,52 @@ PosixErrorOr<struct stat> Lstat(absl::string_view path);
 PosixErrorOr<struct stat> Fstat(int fd);
 
 // Deletes the file or directory at path or returns an error.
-PosixError Delete(absl::string_view path);
+PosixErrorOr<void> Delete(absl::string_view path);
 
 // Changes the mode of a file or returns an error.
-PosixError Chmod(absl::string_view path, int mode);
+PosixErrorOr<void> Chmod(absl::string_view path, int mode);
 
 // Create a special or ordinary file.
-PosixError MknodAt(const FileDescriptor& dfd, absl::string_view path, int mode,
-                   dev_t dev);
+PosixErrorOr<void> MknodAt(const FileDescriptor& dfd, absl::string_view path,
+                           int mode, dev_t dev);
 
 // Unlink the file.
-PosixError Unlink(absl::string_view path);
-PosixError UnlinkAt(const FileDescriptor& dfd, absl::string_view path,
-                    int flags);
+PosixErrorOr<void> Unlink(absl::string_view path);
+PosixErrorOr<void> UnlinkAt(const FileDescriptor& dfd, absl::string_view path,
+                            int flags);
 
 // Truncates a file to the given length or returns an error.
-PosixError Truncate(absl::string_view path, int length);
+PosixErrorOr<void> Truncate(absl::string_view path, int length);
 
 // Returns true/false depending on whether or not the path is a directory or
 // returns an error.
 PosixErrorOr<bool> IsDirectory(absl::string_view path);
 
 // Makes a directory or returns an error.
-PosixError Mkdir(absl::string_view path, int mode = 0755);
+PosixErrorOr<void> Mkdir(absl::string_view path, int mode = 0755);
 
 // Removes a directory or returns an error.
-PosixError Rmdir(absl::string_view path);
+PosixErrorOr<void> Rmdir(absl::string_view path);
 
 // Attempts to set the contents of a file or returns an error.
-PosixError SetContents(absl::string_view path, absl::string_view contents);
+PosixErrorOr<void> SetContents(absl::string_view path,
+                               absl::string_view contents);
 
 // Creates a file with the given contents and mode or returns an error.
-PosixError CreateWithContents(absl::string_view path,
-                              absl::string_view contents, int mode = 0666);
+PosixErrorOr<void> CreateWithContents(absl::string_view path,
+                                      absl::string_view contents,
+                                      int mode = 0666);
 
 // Attempts to read the entire contents of the file into the provided string
 // buffer or returns an error.
-PosixError GetContents(absl::string_view path, std::string* output);
+PosixErrorOr<void> GetContents(absl::string_view path, std::string* output);
 
 // Attempts to read the entire contents of the file or returns an error.
 PosixErrorOr<std::string> GetContents(absl::string_view path);
 
 // Attempts to read the entire contents of the provided fd into the provided
 // string or returns an error.
-PosixError GetContentsFD(int fd, std::string* output);
+PosixErrorOr<void> GetContentsFD(int fd, std::string* output);
 
 // Attempts to read the entire contents of the provided fd or returns an error.
 PosixErrorOr<std::string> GetContentsFD(int fd);
@@ -145,7 +147,7 @@ PosixErrorOr<std::string> ReadLink(absl::string_view path);
 //
 // This method will return an error when it's unable to access the provided
 // path, or when the path is not a directory.
-PosixError WalkTree(
+PosixErrorOr<void> WalkTree(
     absl::string_view path, bool recursive,
     const std::function<void(absl::string_view, const struct stat&)>& cb);
 
@@ -158,24 +160,24 @@ PosixErrorOr<std::vector<std::string>> ListDir(absl::string_view abspath,
 
 // Check that a directory contains children nodes named in expect, and does not
 // contain any children nodes named in exclude.
-PosixError DirContains(absl::string_view path,
-                       const std::vector<std::string>& expect,
-                       const std::vector<std::string>& exclude);
+PosixErrorOr<void> DirContains(absl::string_view path,
+                               const std::vector<std::string>& expect,
+                               const std::vector<std::string>& exclude);
 
 // Same as DirContains, but adds a retry. Suitable for checking a directory
 // being modified asynchronously.
-PosixError EventuallyDirContains(absl::string_view path,
-                                 const std::vector<std::string>& expect,
-                                 const std::vector<std::string>& exclude);
+PosixErrorOr<void> EventuallyDirContains(
+    absl::string_view path, const std::vector<std::string>& expect,
+    const std::vector<std::string>& exclude);
 
 // Attempt to recursively delete a directory or file. Returns an error and
 // the number of undeleted directories and files. If either
 // undeleted_dirs or undeleted_files is nullptr then it will not be used.
-PosixError RecursivelyDelete(absl::string_view path, int* undeleted_dirs,
-                             int* undeleted_files);
+PosixErrorOr<void> RecursivelyDelete(absl::string_view path,
+                                     int* undeleted_dirs, int* undeleted_files);
 
 // Recursively create the directory provided or return an error.
-PosixError RecursivelyCreateDir(absl::string_view path);
+PosixErrorOr<void> RecursivelyCreateDir(absl::string_view path);
 
 // Makes a path absolute with respect to an optional base. If no base is
 // provided it will use the current working directory.
@@ -239,7 +241,8 @@ PosixErrorOr<bool> IsGoferfs(const std::string& path);
 // nosuid.
 PosixErrorOr<bool> IsNosuid(const std::string& path);
 
-PosixError CheckSameFile(const FileDescriptor& fd1, const FileDescriptor& fd2);
+PosixErrorOr<void> CheckSameFile(const FileDescriptor& fd1,
+                                 const FileDescriptor& fd2);
 
 namespace internal {
 // Not part of the public API.

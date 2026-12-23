@@ -105,8 +105,9 @@ void EndNest(LinkRequest* req, struct rtattr* nest) {
 
 // Creates a link of the given kind. If peer is not null, the link is a veth
 // pair and peer names the other end.
-PosixError NewLink(const FileDescriptor& fd, uint32_t seq, const char* kind,
-                   const char* name, const char* peer) {
+PosixErrorOr<void> NewLink(const FileDescriptor& fd, uint32_t seq,
+                           const char* kind, const char* name,
+                           const char* peer) {
   LinkRequest req = {};
   req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifm));
   req.hdr.nlmsg_type = RTM_NEWLINK;
@@ -129,8 +130,8 @@ PosixError NewLink(const FileDescriptor& fd, uint32_t seq, const char* kind,
 }
 
 // Sets one attribute of an existing link.
-PosixError SetLinkAttr(const FileDescriptor& fd, uint32_t seq, int index,
-                       int type, const void* data, int len) {
+PosixErrorOr<void> SetLinkAttr(const FileDescriptor& fd, uint32_t seq,
+                               int index, int type, const void* data, int len) {
   LinkRequest req = {};
   req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifm));
   req.hdr.nlmsg_type = RTM_NEWLINK;
@@ -169,9 +170,10 @@ class BridgeLocalDeliveryTest : public ::testing::Test {
 
     FileDescriptor nl =
         ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
-    PosixError err = NewLink(nl, kSeq, "bridge", "br0", nullptr);
+    PosixErrorOr<void> err = NewLink(nl, kSeq, "bridge", "br0", nullptr);
     // Native Linux kernels may not be built with CONFIG_BRIDGE.
-    SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
+    SKIP_IF(!IsRunningOnGvisor() && !err.ok() &&
+            err.error().errno_value() == EOPNOTSUPP);
     ASSERT_NO_ERRNO(err);
     ASSERT_NO_ERRNO(NewLink(nl, kSeq + 1, "veth", "pA", "oA"));
     ASSERT_NO_ERRNO(NewLink(nl, kSeq + 2, "veth", "pB", "oB"));
@@ -486,9 +488,10 @@ class BridgePortTypeTest : public ::testing::Test {
     ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
 
     nl_ = ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
-    PosixError err = NewLink(nl_, kSeq, "bridge", "br0", nullptr);
+    PosixErrorOr<void> err = NewLink(nl_, kSeq, "bridge", "br0", nullptr);
     // Native Linux kernels may not be built with CONFIG_BRIDGE.
-    SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
+    SKIP_IF(!IsRunningOnGvisor() && !err.ok() &&
+            err.error().errno_value() == EOPNOTSUPP);
     ASSERT_NO_ERRNO(err);
     br_ = if_nametoindex("br0");
     ASSERT_NE(br_, 0);
@@ -511,7 +514,7 @@ class BridgePortTypeTest : public ::testing::Test {
     return fd;
   }
 
-  PosixError SetMaster(const char* name) {
+  PosixErrorOr<void> SetMaster(const char* name) {
     const int index = if_nametoindex(name);
     if (index == 0) {
       return PosixError(errno, "if_nametoindex");

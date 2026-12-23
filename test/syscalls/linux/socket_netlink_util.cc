@@ -68,7 +68,8 @@ PosixErrorOr<uint32_t> NetlinkPortID(int fd) {
   return static_cast<uint32_t>(addr.nl_pid);
 }
 
-PosixError NetlinkRequest(const FileDescriptor& fd, void* request, size_t len) {
+PosixErrorOr<void> NetlinkRequest(const FileDescriptor& fd, void* request,
+                                  size_t len) {
   struct iovec iov = {};
   iov.iov_base = request;
   iov.iov_len = len;
@@ -82,7 +83,7 @@ PosixError NetlinkRequest(const FileDescriptor& fd, void* request, size_t len) {
   return NoError();
 }
 
-PosixError NetlinkRequestResponse(
+PosixErrorOr<void> NetlinkRequestResponse(
     const FileDescriptor& fd, void* request, size_t len,
     const std::function<void(const struct nlmsghdr* hdr)>& fn,
     bool expect_nlmsgerr) {
@@ -100,7 +101,7 @@ PosixError NetlinkRequestResponse(
   return NetlinkResponse(fd, fn, expect_nlmsgerr);
 }
 
-PosixError NetlinkResponse(
+PosixErrorOr<void> NetlinkResponse(
     const FileDescriptor& fd,
     const std::function<void(const struct nlmsghdr* hdr)>& fn,
     bool expect_nlmsgerr) {
@@ -153,7 +154,7 @@ PosixError NetlinkResponse(
   return NoError();
 }
 
-PosixError NetlinkRequestResponseSingle(
+PosixErrorOr<void> NetlinkRequestResponseSingle(
     const FileDescriptor& fd, void* request, size_t len,
     const std::function<void(const struct nlmsghdr* hdr)>& fn) {
   struct iovec iov = {};
@@ -191,8 +192,9 @@ PosixError NetlinkRequestResponseSingle(
   return NoError();
 }
 
-PosixError NetlinkRequestAckOrError(const FileDescriptor& fd, uint32_t seq,
-                                    void* request, size_t len) {
+PosixErrorOr<void> NetlinkRequestAckOrError(const FileDescriptor& fd,
+                                            uint32_t seq, void* request,
+                                            size_t len) {
   // Dummy negative number for no error message received.
   // We won't get a negative error number so there will be no confusion.
   int err = -42;
@@ -208,7 +210,10 @@ PosixError NetlinkRequestAckOrError(const FileDescriptor& fd, uint32_t seq,
         err = -msg->error;
       },
       true));
-  return PosixError(err);
+  if (err != 0) {
+    return PosixError(err);
+  }
+  return NoError();
 }
 
 const struct rtattr* FindRtAttr(const struct nlmsghdr* hdr,

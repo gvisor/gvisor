@@ -176,6 +176,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <initializer_list>
 #include <iterator>
 #include <string>
@@ -350,6 +351,11 @@ class ElementOfMatcher {
   Container const container_;
 };
 
+// Describes errno_value, which is 0 if a call returned -1 without an error.
+inline std::string ErrnoToString(int errno_value) {
+  return absl::StrCat(errno_value, " (", strerror(errno_value), ")");
+}
+
 template <typename E>
 class SyscallSuccessMatcher {
  public:
@@ -381,7 +387,7 @@ class SyscallSuccessMatcher {
         T const& rv,
         ::testing::MatchResultListener* const listener) const override {
       if (rv == static_cast<decltype(rv)>(-1) && errno != 0) {
-        *listener << "with errno " << PosixError(errno);
+        *listener << "with errno " << ErrnoToString(errno);
         return false;
       }
       bool match = matcher_.MatchAndExplain(rv, listener);
@@ -449,7 +455,7 @@ class SyscallFailureMatcher {
       return false;
     }
     int actual_errno = errno;
-    *listener << "with errno " << PosixError(actual_errno);
+    *listener << "with errno " << ErrnoToString(actual_errno);
     bool match = errno_matcher_.MatchAndExplain(actual_errno, listener);
     if (match) {
       MaybeSave();
@@ -482,11 +488,11 @@ class SpecificErrnoMatcher : public ::testing::MatcherInterface<int> {
   }
 
   void DescribeTo(::std::ostream* const os) const override {
-    *os << PosixError(expected_);
+    *os << ErrnoToString(expected_);
   }
 
   void DescribeNegationTo(::std::ostream* const os) const override {
-    *os << "not " << PosixError(expected_);
+    *os << "not " << ErrnoToString(expected_);
   }
 
  private:

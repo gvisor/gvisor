@@ -1889,7 +1889,7 @@ TEST(MMapDeathTest, TruncateAfterCOWBreak) {
   auto maybe_mapping = Mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE, fd.get(), 0);
   // Does FS support mmap?
-  SKIP_IF(maybe_mapping.error().errno_value() == ENODEV);
+  SKIP_IF(!maybe_mapping.ok() && maybe_mapping.error().errno_value() == ENODEV);
   auto const mapping = ASSERT_NO_ERRNO_AND_VALUE(std::move(maybe_mapping));
 
   // Write to this mapping, causing the page to be copied for write.
@@ -1920,7 +1920,7 @@ TEST(MMapNoFixtureTest, MapReadOnlyAfterCreateWriteOnly) {
   auto maybe_mapping =
       Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, ro_fd.get(), 0);
   // Does FS support mmap?
-  SKIP_IF(maybe_mapping.error().errno_value() == ENODEV);
+  SKIP_IF(!maybe_mapping.ok() && maybe_mapping.error().errno_value() == ENODEV);
   auto const mapping = ASSERT_NO_ERRNO_AND_VALUE(std::move(maybe_mapping));
 
   std::vector<char> buf(kPageSize);

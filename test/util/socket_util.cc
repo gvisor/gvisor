@@ -1049,7 +1049,8 @@ PosixErrorOr<uint16_t> AddrPort(int family, sockaddr_storage const& addr) {
   }
 }
 
-PosixError SetAddrPort(int family, sockaddr_storage* addr, uint16_t port) {
+PosixErrorOr<void> SetAddrPort(int family, sockaddr_storage* addr,
+                               uint16_t port) {
   switch (family) {
     case AF_INET:
       reinterpret_cast<sockaddr_in*>(addr)->sin_port = port;
@@ -1222,9 +1223,10 @@ PosixErrorOr<int> MaybeLimitEphemeralPorts() {
   return max - min;
 }
 
-PosixErrorOr<std::function<PosixError()>> AllowMartianPacketsOnLoopback() {
+PosixErrorOr<std::function<PosixErrorOr<void>()>>
+AllowMartianPacketsOnLoopback() {
   if (IsRunningOnGvisor()) {
-    return std::function<PosixError()>([]() { return NoError(); });
+    return std::function<PosixErrorOr<void>()>([]() { return NoError(); });
   }
 
   constexpr std::array<const char*, 2> files = {
@@ -1234,7 +1236,7 @@ PosixErrorOr<std::function<PosixError()>> AllowMartianPacketsOnLoopback() {
   std::stack<std::pair<const char*, char>> initial_configs;
 
   // Record and update the initial configurations.
-  PosixError err = [&]() -> PosixError {
+  PosixErrorOr<void> err = [&]() -> PosixErrorOr<void> {
     for (const char* f : files) {
       ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd, Open(f, O_RDWR));
       char initial_config;
@@ -1252,7 +1254,8 @@ PosixErrorOr<std::function<PosixError()>> AllowMartianPacketsOnLoopback() {
 
   // Only define the restore function after we're done updating the config to
   // capture the initialized initial_configs std::stack.
-  std::function<PosixError()> restore = [initial_configs]() mutable {
+  std::function<PosixErrorOr<void>()> restore =
+      [initial_configs]() mutable -> PosixErrorOr<void> {
     while (!initial_configs.empty()) {
       std::pair<const char*, char> cfg = initial_configs.top();
       initial_configs.pop();
@@ -1265,7 +1268,7 @@ PosixErrorOr<std::function<PosixError()>> AllowMartianPacketsOnLoopback() {
 
   if (!err.ok()) {
     restore().IgnoreError();
-    return err;
+    return err.error();
   }
 
   return restore;
