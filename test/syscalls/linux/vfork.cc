@@ -13,21 +13,25 @@
 // limitations under the License.
 
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
-#include <ctime>
+#include <new>
 #include <string>
 #include <utility>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
+#include "absl/strings/str_cat.h"
 #include "absl/time/time.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
@@ -37,8 +41,13 @@
 #include "test/util/test_util.h"
 #include "test/util/time_util.h"
 
-ABSL_FLAG(bool, vfork_test_child, false,
-          "If true, run the VforkTest child workload.");
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+
+ABSL_FLAG(int32_t, vfork_test_child_fd, -1,
+          "If not -1, run the VforkTest child workload, which exits once it "
+          "reads from this file descriptor.");
 
 namespace gvisor {
 namespace testing {
@@ -49,21 +58,20 @@ namespace {
 // TLS.
 //
 // Even with vfork(2), we must be careful to do little more in the child than
-// call execve(2). We use the simplest sleep function possible, though this is
-// still precarious, as we're officially only allowed to call execve(2) and
-// _exit(2).
-constexpr absl::Duration kChildDelay = absl::Seconds(10);
+// call execve(2). The children below make only simple system calls and store
+// to a shared atomic, though this is still precarious, as we're officially
+// only allowed to call execve(2) and _exit(2).
+
+// How long a vfork child waits before it records that it is done. A parent
+// that is wrongly not stopped runs in this time and sees that the child is not
+// done. A delay can only make the test detect such a bug less reliably, so it
+// cannot make a correct implementation fail.
+constexpr absl::Duration kBrokenParentDelay = absl::Seconds(1);
 
 // Exit code for successful child subprocesses. We don't want to use 0 since
 // it's too common, and an execve(2) failure causes the child to exit with the
 // errno, so kChildExitCode is chosen to be an unlikely errno:
 constexpr int kChildExitCode = 118;  // ENOTNAM: Not a XENIX named type file
-
-int64_t MonotonicNow() {
-  struct timespec now;
-  TEST_PCHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
-  return now.tv_sec * 1000000000ll + now.tv_nsec;
-}
 
 std::atomic<uint64_t> sigchld_count = 0;
 
@@ -73,26 +81,62 @@ void SigchldCountingHandler(int signo, siginfo_t* siginfo, void* uc) {
   }
 }
 
+// Returns an atomic in shared memory, so that a vfork child's store is visible
+// to the parent even if vfork copies the address space.
+std::atomic<int>* SharedFlag() {
+  void* const addr = mmap(nullptr, kPageSize, PROT_READ | PROT_WRITE,
+                          MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  TEST_PCHECK(addr != MAP_FAILED);
+  return new (addr) std::atomic<int>(0);
+}
+
+struct ReleasePipe {
+  int r;
+  int w;
+};
+
+// Returns a pipe whose write end is closed on execve(2).
+ReleasePipe NewReleasePipe() {
+  int fds[2];
+  TEST_PCHECK(pipe(fds) == 0);
+  TEST_PCHECK(fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0);
+  return {fds[0], fds[1]};
+}
+
+// Waits until the process that pidfd refers to exits. Safe to call in a vfork
+// child.
+void WaitForExit(int pidfd) {
+  struct pollfd pfd = {.fd = pidfd, .events = POLLIN};
+  while (poll(&pfd, 1, -1) < 0) {
+    if (errno != EINTR) {
+      _exit(errno);
+    }
+  }
+}
+
+int PidfdOpen(pid_t pid) {
+  const int pidfd = syscall(SYS_pidfd_open, pid, 0);
+  TEST_PCHECK(pidfd >= 0);
+  return pidfd;
+}
+
 TEST(VforkTest, ParentStopsUntilChildExits) {
   const auto test = [] {
     // N.B. Run the test in a single-threaded subprocess because
     // vfork is not safe in a multi-threaded process.
-
-    const int64_t start = MonotonicNow();
+    std::atomic<int>* const child_done = SharedFlag();
 
     pid_t pid = vfork();
     if (pid == 0) {
-      SleepSafe(kChildDelay);
+      SleepSafe(kBrokenParentDelay);
+      child_done->store(1);
       _exit(kChildExitCode);
     }
     TEST_PCHECK_MSG(pid > 0, "vfork failed");
     MaybeSave();
 
-    const int64_t end = MonotonicNow();
-
-    absl::Duration dur = absl::Nanoseconds(end - start);
-
-    TEST_CHECK(dur >= kChildDelay);
+    // The parent resumes only once the child has exited.
+    TEST_CHECK(child_done->load() == 1);
 
     int status = 0;
     TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0));
@@ -104,33 +148,30 @@ TEST(VforkTest, ParentStopsUntilChildExits) {
 }
 
 TEST(VforkTest, ParentStopsUntilChildExecves) {
-  ExecveArray const owned_child_argv = {"/proc/self/exe", "--vfork_test_child"};
+  const ReleasePipe release = NewReleasePipe();
+  const std::string fd_flag = absl::StrCat("--vfork_test_child_fd=", release.r);
+  ExecveArray const owned_child_argv = {"/proc/self/exe", fd_flag};
   char* const* const child_argv = owned_child_argv.get();
 
   const auto test = [&] {
-    const int64_t start = MonotonicNow();
+    std::atomic<int>* const child_done = SharedFlag();
 
     pid_t pid = vfork();
     if (pid == 0) {
-      SleepSafe(kChildDelay);
+      SleepSafe(kBrokenParentDelay);
+      child_done->store(1);
       execve(child_argv[0], child_argv, /* envp = */ nullptr);
       _exit(errno);
     }
-    // Don't attempt save/restore until after recording end_time,
-    // since the test expects an upper bound on the time spent
-    // stopped.
-    int saved_errno = errno;
-    const int64_t end = MonotonicNow();
-    errno = saved_errno;
     TEST_PCHECK_MSG(pid > 0, "vfork failed");
     MaybeSave();
 
-    absl::Duration dur = absl::Nanoseconds(end - start);
+    // The parent resumes only once the child has called execve.
+    TEST_CHECK(child_done->load() == 1);
 
-    // The parent should resume execution after execve, but before
-    // the post-execve test child exits.
-    TEST_CHECK(dur >= kChildDelay);
-    TEST_CHECK(dur <= 2 * kChildDelay);
+    // The post-execve child exits only after the parent resumes, so a parent
+    // that waits for the child to exit instead of execve hangs here.
+    TEST_PCHECK(write(release.w, "x", 1) == 1);
 
     int status = 0;
     TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0));
@@ -139,15 +180,21 @@ TEST(VforkTest, ParentStopsUntilChildExecves) {
   };
 
   EXPECT_THAT(InForkedProcess(test), IsPosixErrorOkAndHolds(0));
+  close(release.r);
+  close(release.w);
 }
 
 // A vfork child does not unstop the parent a second time when it exits after
 // exec.
 TEST(VforkTest, ExecedChildExitDoesntUnstopParent) {
-  ExecveArray const owned_child_argv = {"/proc/self/exe", "--vfork_test_child"};
+  const ReleasePipe release = NewReleasePipe();
+  const std::string fd_flag = absl::StrCat("--vfork_test_child_fd=", release.r);
+  ExecveArray const owned_child_argv = {"/proc/self/exe", fd_flag};
   char* const* const child_argv = owned_child_argv.get();
 
   const auto test = [&] {
+    std::atomic<int>* const child_done = SharedFlag();
+
     pid_t pid1 = vfork();
     if (pid1 == 0) {
       execve(child_argv[0], child_argv, /* envp = */ nullptr);
@@ -156,26 +203,25 @@ TEST(VforkTest, ExecedChildExitDoesntUnstopParent) {
     TEST_PCHECK_MSG(pid1 > 0, "vfork failed");
     MaybeSave();
 
-    // pid1 exec'd and is now sleeping.
-    SleepSafe(kChildDelay / 2);
-
-    const int64_t start = MonotonicNow();
+    // pid1 has exec'd and waits for release.w.
+    const int pidfd1 = PidfdOpen(pid1);
 
     pid_t pid2 = vfork();
     if (pid2 == 0) {
-      SleepSafe(kChildDelay);
+      // Make pid1 exit while the parent is stopped for this child.
+      if (write(release.w, "x", 1) != 1) {
+        _exit(errno);
+      }
+      WaitForExit(pidfd1);
+      SleepSafe(kBrokenParentDelay);
+      child_done->store(1);
       _exit(kChildExitCode);
     }
     TEST_PCHECK_MSG(pid2 > 0, "vfork failed");
     MaybeSave();
 
-    const int64_t end = MonotonicNow();
-
-    absl::Duration dur = absl::Nanoseconds(end - start);
-
-    // The parent should resume execution only after pid2 exits, not
-    // when pid1 exits.
-    TEST_CHECK(dur >= kChildDelay);
+    // The parent resumes only once pid2 has exited, not when pid1 exits.
+    TEST_CHECK(child_done->load() == 1);
 
     int status = 0;
     TEST_PCHECK(RetryEINTR(waitpid)(pid1, &status, 0));
@@ -188,6 +234,8 @@ TEST(VforkTest, ExecedChildExitDoesntUnstopParent) {
   };
 
   EXPECT_THAT(InForkedProcess(test), IsPosixErrorOkAndHolds(0));
+  close(release.r);
+  close(release.w);
 }
 
 TEST(VforkTest, SigchldReceivedDuringVforkIsDelivered) {
@@ -205,21 +253,30 @@ TEST(VforkTest, SigchldReceivedDuringVforkIsDelivered) {
         sigchld_count.load(std::memory_order_relaxed);
     std::atomic_signal_fence(std::memory_order_seq_cst);
 
-    // Create a non-vfork child that will exit after kChildDelay/2, sending
-    // SIGCHLD.
+    // Create a non-vfork child that exits once it reads from the pipe.
+    int release[2];
+    TEST_PCHECK(pipe(release) == 0);
     const pid_t pid1 = fork();
     if (pid1 == 0) {
-      SleepSafe(kChildDelay / 2);
+      close(release[1]);
+      char c;
+      TEST_PCHECK(RetryEINTR(read)(release[0], &c, 1) == 1);
       _exit(kChildExitCode);
     }
     TEST_PCHECK_MSG(pid1 > 0, "fork failed");
     MaybeSave();
+    close(release[0]);
+    const int pidfd1 = PidfdOpen(pid1);
 
-    // Create a vfork child that will exit after kChildDelay, so that SIGCHLD
-    // is sent for the first child while the parent is stopped for vfork.
+    // Create a vfork child that makes the first child exit and waits for it,
+    // so that SIGCHLD is sent for the first child while the parent is stopped
+    // for vfork.
     const pid_t pid2 = vfork();
     if (pid2 == 0) {
-      SleepSafe(kChildDelay);
+      if (write(release[1], "x", 1) != 1) {
+        _exit(errno);
+      }
+      WaitForExit(pidfd1);
       _exit(kChildExitCode);
     }
     TEST_PCHECK_MSG(pid2 > 0, "vfork failed");
@@ -245,8 +302,12 @@ TEST(VforkTest, SigchldReceivedDuringVforkIsDelivered) {
   EXPECT_THAT(InForkedProcess(test), IsPosixErrorOkAndHolds(0));
 }
 
-int RunChild() {
-  SleepSafe(kChildDelay);
+// Exits once it reads a byte from fd.
+int RunChild(int fd) {
+  char c;
+  if (RetryEINTR(read)(fd, &c, 1) != 1) {
+    return 1;
+  }
   return kChildExitCode;
 }
 
@@ -258,8 +319,9 @@ int RunChild() {
 int main(int argc, char** argv) {
   gvisor::testing::TestInit(&argc, &argv);
 
-  if (absl::GetFlag(FLAGS_vfork_test_child)) {
-    return gvisor::testing::RunChild();
+  const int child_fd = absl::GetFlag(FLAGS_vfork_test_child_fd);
+  if (child_fd != -1) {
+    return gvisor::testing::RunChild(child_fd);
   }
 
   return gvisor::testing::RunAllTests();

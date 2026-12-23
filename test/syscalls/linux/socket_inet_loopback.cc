@@ -49,6 +49,7 @@
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
+#include "test/util/timer_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -590,7 +591,6 @@ TEST_P(SocketInetLoopbackTest, TCPUnblockWaitOnLocalRdHUp) {
   SocketInetTestParam const& param = GetParam();
   TestAddress const& listener = param.listener;
   TestAddress const& connector = param.connector;
-  constexpr int kTimeout = 100000;
 
   // Setup listening socket
   FileDescriptor const listen_fd = ASSERT_NO_ERRNO_AND_VALUE(
@@ -655,7 +655,8 @@ TEST_P(SocketInetLoopbackTest, TCPUnblockWaitOnLocalRdHUp) {
       .fd = accepted.get(),
       .events = POLLIN | POLLRDHUP,
   };
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
   ASSERT_EQ(pfd.revents, POLLIN | POLLRDHUP);
 }
 
@@ -663,7 +664,6 @@ TEST_P(SocketInetLoopbackTest, TCPUnblockWaitOnRemoteRdHUp) {
   SocketInetTestParam const& param = GetParam();
   TestAddress const& listener = param.listener;
   TestAddress const& connector = param.connector;
-  constexpr int kTimeout = 10000;
 
   // Setup listening socket
   FileDescriptor const listen_fd = ASSERT_NO_ERRNO_AND_VALUE(
@@ -690,7 +690,7 @@ TEST_P(SocketInetLoopbackTest, TCPUnblockWaitOnRemoteRdHUp) {
         .fd = accepted.get(),
         .events = POLLIN | POLLRDHUP,
     };
-    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kTimeout),
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
                 SyscallSucceedsWithValue(1));
     ASSERT_EQ(pfd.revents, POLLIN | POLLRDHUP);
   });
@@ -789,15 +789,9 @@ TEST_P(SocketInetLoopbackTest, TCPInfoState) {
 
   ASSERT_THAT(close(accepted.release()), SyscallSucceeds());
 
-  struct pollfd pfd = {
-      .fd = conn_fd.get(),
-      .events = POLLIN | POLLRDHUP,
-  };
-  constexpr int kTimeout = 2000;
-  int n = poll(&pfd, 1, kTimeout);
-  ASSERT_GE(n, 0) << strerror(errno);
-  ASSERT_EQ(n, 1);
-  ASSERT_EQ(pfd.revents, POLLIN | POLLRDHUP);
+  ASSERT_THAT(
+      WaitForAllEvents(conn_fd.get(), POLLIN | POLLRDHUP, POLLIN | POLLRDHUP),
+      IsPosixErrorOkAndHolds(POLLIN | POLLRDHUP));
 
   ASSERT_THAT(state(conn_fd.get()), TCP_CLOSE_WAIT);
   ASSERT_THAT(close(conn_fd.release()), SyscallSucceeds());
@@ -842,16 +836,8 @@ void TestHangupDuringConnect(const SocketInetTestParam& param,
     hangup(listen_fd);
 
     // Wait for the connection to close.
-    struct pollfd pfd = {
-        .fd = client.get(),
-    };
-    constexpr int kTimeout = 2000;
-    // NB: poll indefinitely on Fuchsia to avoid timing out in Infra.
-    int n =
-        poll(&pfd, 1, GvisorPlatform() == Platform::kFuchsia ? -1 : kTimeout);
-    ASSERT_GE(n, 0) << strerror(errno);
-    ASSERT_EQ(n, 1);
-    ASSERT_EQ(pfd.revents, POLLHUP | POLLERR);
+    ASSERT_THAT(WaitForAllEvents(client.get(), /*events=*/0, POLLHUP | POLLERR),
+                IsPosixErrorOkAndHolds(POLLHUP | POLLERR));
     ASSERT_EQ(close(client.release()), 0) << strerror(errno);
   }
 }
@@ -870,8 +856,6 @@ TEST_P(SocketInetLoopbackTest, TCPListenShutdownDuringConnect) {
 
 void TestListenHangupConnectingRead(const SocketInetTestParam& param,
                                     void (*hangup)(FileDescriptor&)) {
-  constexpr int kTimeout = 2000;
-
   TestAddress const& listener = param.listener;
   TestAddress const& connector = param.connector;
 
@@ -912,18 +896,25 @@ void TestListenHangupConnectingRead(const SocketInetTestParam& param,
   // backlog of 1. See commit c609e6aae4efcf383fe86b195d1b060befcb3666 for more
   // explanation.
   //
-  // If we timeout connecting to loopback, we're on a kernel with no backlog.
+  // On a kernel with no backlog, the connection is never established and this
+  // poll never returns an event. Thus it needs a timeout.
   pollfd pfd = {
       .fd = established_client.get(),
       .events = POLLIN | POLLOUT,
   };
-  if (!poll(&pfd, 1, kTimeout)) {
-    // We're on one of those kernels. It should be impossible to establish the
-    // connection, so connect will always return EALREADY.
-    EXPECT_THAT(connect(established_client.get(), AsSockAddr(&conn_addr),
-                        connector.addr_len),
-                SyscallFailsWithErrno(EALREADY));
-    return;
+  constexpr int kNoBacklogProbeTimeoutMs = 2000;
+  if (!poll(&pfd, 1, kNoBacklogProbeTimeoutMs)) {
+    ret = connect(established_client.get(), AsSockAddr(&conn_addr),
+                  connector.addr_len);
+    if (ret != 0 && errno == EALREADY) {
+      // The connection is still not established. Either the kernel has no
+      // backlog, or the connection is slow. Neither case can test the hangup.
+      GTEST_SKIP() << "Connection not established within "
+                   << kNoBacklogProbeTimeoutMs << "ms; cannot test the hangup";
+    }
+    // The connection became established after the poll timed out, so the
+    // kernel has a backlog.
+    EXPECT_THAT(ret, AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EISCONN)));
   }
 
   // Ensure that the accept queue has the completed connection.
@@ -931,7 +922,7 @@ void TestListenHangupConnectingRead(const SocketInetTestParam& param,
       .fd = listen_fd.get(),
       .events = POLLIN,
   };
-  ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
   ASSERT_EQ(pfd.revents, POLLIN);
 
   FileDescriptor connecting_client = ASSERT_NO_ERRNO_AND_VALUE(
@@ -960,15 +951,9 @@ void TestListenHangupConnectingRead(const SocketInetTestParam& param,
   for (size_t i = 0; i < sockets.size(); i++) {
     SCOPED_TRACE(absl::StrCat("i=", i));
     auto [fd, expected_errno] = sockets[i];
-    pollfd pfd = {
-        .fd = fd,
-    };
     // When the listening socket is closed, the peer would reset the connection.
-    // NB: poll indefinitely on Fuchsia to avoid timing out in Infra.
-    EXPECT_THAT(
-        poll(&pfd, 1, GvisorPlatform() == Platform::kFuchsia ? -1 : kTimeout),
-        SyscallSucceedsWithValue(1));
-    EXPECT_EQ(pfd.revents, POLLHUP | POLLERR);
+    EXPECT_THAT(WaitForAllEvents(fd, /*events=*/0, POLLHUP | POLLERR),
+                IsPosixErrorOkAndHolds(POLLHUP | POLLERR));
     char c;
     EXPECT_THAT(read(fd, &c, sizeof(c)), SyscallFailsWithErrno(expected_errno));
   }
@@ -1038,16 +1023,10 @@ TEST_P(SocketInetLoopbackTest, TCPNonBlockingConnectClose) {
       continue;
     }
     FileDescriptor accepted(accepted_fd);
-    struct pollfd pfd = {
-        .fd = accepted.get(),
-        .events = POLLIN | POLLRDHUP,
-    };
-    // Use a large timeout to accommodate for retransmitted FINs.
-    constexpr int kTimeout = 120000;
-    int n = poll(&pfd, 1, kTimeout);
-    ASSERT_GE(n, 0) << strerror(errno);
-    ASSERT_EQ(n, 1);
-    ASSERT_EQ(pfd.revents, POLLIN | POLLRDHUP);
+    // Retransmitted FINs can delay the hangup.
+    ASSERT_THAT(WaitForAllEvents(accepted.get(), POLLIN | POLLRDHUP,
+                                 POLLIN | POLLRDHUP),
+                IsPosixErrorOkAndHolds(POLLIN | POLLRDHUP));
     ASSERT_THAT(close(accepted.release()), SyscallSucceeds());
   }
 }
@@ -1095,7 +1074,9 @@ TEST_P(SocketInetLoopbackTest, TCPBacklog) {
           .fd = conn_fd.get(),
           .events = POLLOUT,
       };
-      ret = poll(&pfd, 1, 3000);
+      // The first kBacklogSize connections must be established. Later ones
+      // may not be, so the test waits only so long for them.
+      ret = poll(&pfd, 1, i < kBacklogSize ? kInfiniteTimeout : 3000);
       if (ret == 0) break;
       EXPECT_THAT(ret, SyscallSucceedsWithValue(1));
     }
@@ -1117,8 +1098,13 @@ TEST_P(SocketInetLoopbackTest, TCPBacklog) {
     // be established from the client side, but the ACK of the handshake could
     // be dropped by the listener if the accept queue was filled up by the
     // previous connect.
+    // At least kBacklogSize connections must be accepted, as the check below
+    // shows. The test waits only so long for later ones.
     int ret;
-    ASSERT_THAT(ret = poll(&pfd, 1, 3000), SyscallSucceeds());
+    ASSERT_THAT(
+        ret = poll(&pfd, 1,
+                   client_conns - i < kBacklogSize ? kInfiniteTimeout : 3000),
+        SyscallSucceeds());
     if (ret == 0) break;
     if (pfd.revents == POLLIN) {
       // Accept the connection.
@@ -1194,12 +1180,11 @@ TEST_P(SocketInetLoopbackTest, TCPBacklogAcceptAll) {
   }
 
   auto accept_connection = [&]() {
-    constexpr int kTimeout = 2000;
     pollfd pfd = {
         .fd = listen_fd.get(),
         .events = POLLIN,
     };
-    ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
     ASSERT_EQ(pfd.revents, POLLIN);
     // Accept the connection.
     //
@@ -1224,15 +1209,11 @@ TEST_P(SocketInetLoopbackTest, TCPBacklogAcceptAll) {
   // re-send that ACK, to address that case).
   for (std::size_t i = 0; i < std::size(waiting_clients); i++) {
     SCOPED_TRACE(absl::StrCat("waiting clients i=", i));
-    constexpr int kTimeout = 2000;
     pollfd pfd = {
         .fd = waiting_clients[i].get(),
         .events = POLLOUT,
     };
-    // NB: poll indefinitely on Fuchsia to avoid timing out in Infra.
-    EXPECT_THAT(
-        poll(&pfd, 1, GvisorPlatform() == Platform::kFuchsia ? -1 : kTimeout),
-        SyscallSucceedsWithValue(1));
+    EXPECT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
     EXPECT_EQ(pfd.revents, POLLOUT);
     char c;
     EXPECT_THAT(RetryEINTR(send)(waiting_clients[i].get(), &c, sizeof(c), 0),
@@ -1286,16 +1267,15 @@ TEST_P(SocketInetLoopbackTest, TCPResetAfterClose) {
 
   int data = 1234;
 
-  // Now send data which should trigger a RST as the other end should
-  // have timed out and closed the socket.
-  EXPECT_THAT(RetryEINTR(send)(accepted.get(), &data, sizeof(data), 0),
+  // Data to the closed end makes it send a RST.
+  ASSERT_THAT(RetryEINTR(send)(accepted.get(), &data, sizeof(data), 0),
               SyscallSucceeds());
-  // Sleep for a short while to get a RST back.
-  absl::SleepFor(absl::Seconds(1));
 
-  // Try writing again and we should get an EPIPE back.
-  EXPECT_THAT(RetryEINTR(send)(accepted.get(), &data, sizeof(data), 0),
-              SyscallFailsWithErrno(EPIPE));
+  // Send until the RST arrives; then send fails with EPIPE.
+  while (RetryEINTR(send)(accepted.get(), &data, sizeof(data), 0) >= 0) {
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  EXPECT_EQ(errno, EPIPE) << strerror(errno);
 
   // Trying to read should return zero as the other end did send
   // us a FIN. We do it twice to verify that the RST does not cause an
@@ -1648,13 +1628,9 @@ TEST_P(SocketInetLoopbackTest, TCPAcceptAfterReset) {
   ASSERT_EQ(addrlen, listener.addr_len);
 
   // Wait for accept_fd to process the RST.
-  constexpr int kTimeout = 2000;
-  pollfd pfd = {
-      .fd = accept_fd.get(),
-      .events = POLLIN,
-  };
-  ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
-  ASSERT_EQ(pfd.revents, POLLIN | POLLHUP | POLLERR);
+  ASSERT_THAT(
+      WaitForAllEvents(accept_fd.get(), POLLIN, POLLIN | POLLHUP | POLLERR),
+      IsPosixErrorOkAndHolds(POLLIN | POLLHUP | POLLERR));
 
   {
     int err;
@@ -1721,12 +1697,15 @@ TEST_P(SocketInetLoopbackTest, TCPDeferAccept) {
                          &kTCPDeferAccept, sizeof(kTCPDeferAccept)),
               SyscallSucceeds());
 
-  // Connect to the listening socket.
+  // Connect to the listening socket. The TCP_DEFER_ACCEPT timeout starts when
+  // the listener receives the SYN, so it cannot expire before start +
+  // kTCPDeferAccept.
   FileDescriptor conn_fd = ASSERT_NO_ERRNO_AND_VALUE(
       Socket(connector.family(), SOCK_STREAM, IPPROTO_TCP));
 
   sockaddr_storage conn_addr = connector.addr;
   ASSERT_NO_ERRNO(SetAddrPort(connector.family(), &conn_addr, port));
+  const absl::Time start = Now(CLOCK_MONOTONIC);
   ASSERT_THAT(RetryEINTR(connect)(conn_fd.get(), AsSockAddr(&conn_addr),
                                   connector.addr_len),
               SyscallSucceeds());
@@ -1740,8 +1719,17 @@ TEST_P(SocketInetLoopbackTest, TCPDeferAccept) {
   opts |= O_NONBLOCK;
   ASSERT_THAT(fcntl(listen_fd.get(), F_SETFL, opts), SyscallSucceeds());
 
-  ASSERT_THAT(accept(listen_fd.get(), nullptr, nullptr),
-              SyscallFailsWithErrno(EWOULDBLOCK));
+  // If the accept happens after the TCP_DEFER_ACCEPT timeout can have expired,
+  // the connection may be acceptable already, and writing data no longer
+  // affects it.
+  const int accept_ret = accept(listen_fd.get(), nullptr, nullptr);
+  const int accept_errno = errno;
+  if (accept_ret >= 0) {
+    const FileDescriptor accepted(accept_ret);
+    ASSERT_GE(Now(CLOCK_MONOTONIC) - start, absl::Seconds(kTCPDeferAccept));
+    return;
+  }
+  ASSERT_EQ(accept_errno, EWOULDBLOCK) << strerror(accept_errno);
 
   // Set FD back to blocking.
   opts &= ~O_NONBLOCK;
@@ -1801,12 +1789,15 @@ TEST_P(SocketInetLoopbackTest, TCPDeferAcceptTimeout) {
                          &kTCPDeferAccept, sizeof(kTCPDeferAccept)),
               SyscallSucceeds());
 
-  // Connect to the listening socket.
+  // Connect to the listening socket. The TCP_DEFER_ACCEPT timeout starts when
+  // the listener receives the SYN, so it cannot expire before start +
+  // kTCPDeferAccept.
   FileDescriptor conn_fd = ASSERT_NO_ERRNO_AND_VALUE(
       Socket(connector.family(), SOCK_STREAM, IPPROTO_TCP));
 
   sockaddr_storage conn_addr = connector.addr;
   ASSERT_NO_ERRNO(SetAddrPort(connector.family(), &conn_addr, port));
+  const absl::Time start = Now(CLOCK_MONOTONIC);
   ASSERT_THAT(RetryEINTR(connect)(conn_fd.get(), AsSockAddr(&conn_addr),
                                   connector.addr_len),
               SyscallSucceeds());
@@ -1820,31 +1811,27 @@ TEST_P(SocketInetLoopbackTest, TCPDeferAcceptTimeout) {
   opts |= O_NONBLOCK;
   ASSERT_THAT(fcntl(listen_fd.get(), F_SETFL, opts), SyscallSucceeds());
 
-  // Verify that there is no acceptable connection before TCP_DEFER_ACCEPT
-  // timeout is hit.
-  const auto start = absl::Now();
+  // Verify that there is no acceptable connection before the TCP_DEFER_ACCEPT
+  // timeout expires. If the accept happens after the timeout can have expired,
+  // the connection may be acceptable already.
   absl::SleepFor(absl::Seconds(kTCPDeferAccept - 1));
-  const int result = accept(listen_fd.get(), nullptr, nullptr);
-  // It's possible that we ended up sleeping for longer than the
-  // TCP_DEFER_ACCEPT timeout. If this happens, skip this test.
-  if (absl::Now() >= start + absl::Seconds(kTCPDeferAccept)) {
-    GTEST_SKIP();
+  const int accept_ret = accept(listen_fd.get(), nullptr, nullptr);
+  const int accept_errno = errno;
+  if (accept_ret >= 0) {
+    const FileDescriptor accepted(accept_ret);
+    ASSERT_GE(Now(CLOCK_MONOTONIC) - start, absl::Seconds(kTCPDeferAccept));
+    return;
   }
-  ASSERT_THAT(result, SyscallFailsWithErrno(EWOULDBLOCK));
+  ASSERT_EQ(accept_errno, EWOULDBLOCK) << strerror(accept_errno);
 
   // Set FD back to blocking.
   opts &= ~O_NONBLOCK;
   ASSERT_THAT(fcntl(listen_fd.get(), F_SETFL, opts), SyscallSucceeds());
 
-  // Now sleep for a little over the TCP_DEFER_ACCEPT duration. When the timeout
-  // is hit a SYN-ACK should be retransmitted by the listener as a last ditch
-  // attempt to complete the connection with or without data.
-  absl::SleepFor(absl::Seconds(2));
-
-  // Verify that we have a connection that can be accepted even though no
-  // data was written.
-  auto accepted =
-      ASSERT_NO_ERRNO_AND_VALUE(Accept(listen_fd.get(), nullptr, nullptr));
+  // When the timeout expires, the listener retransmits the SYN-ACK as a last
+  // attempt to complete the connection with or without data. Verify that the
+  // connection becomes acceptable even though no data was written.
+  ASSERT_NO_ERRNO_AND_VALUE(Accept(listen_fd.get(), nullptr, nullptr));
 }
 
 INSTANTIATE_TEST_SUITE_P(All, SocketInetLoopbackTest,

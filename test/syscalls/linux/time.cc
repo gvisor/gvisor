@@ -23,7 +23,6 @@
 #include "gtest/gtest.h"
 #include "test/util/posix_error.h"
 #include "test/util/proc_util.h"
-#include "test/util/save_util.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -32,8 +31,6 @@ namespace testing {
 namespace {
 
 #if defined(__x86_64__) || defined(__i386__)
-constexpr long kFudgeSeconds = 5;
-
 // Mimics the time(2) wrapper from glibc prior to 2.15.
 time_t vsyscall_time(time_t* t) {
   constexpr uint64_t kVsyscallTimeEntry = 0xffffffffff600400;
@@ -43,26 +40,14 @@ time_t vsyscall_time(time_t* t) {
 TEST(TimeTest, VsyscallTime_Succeeds) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled()));
 
-  time_t t1, t2;
-
-  {
-    const DisableSave ds;  // Timing assertions.
-    EXPECT_THAT(time(&t1), SyscallSucceeds());
-    EXPECT_THAT(vsyscall_time(&t2), SyscallSucceeds());
-  }
-
-  // Time should be monotonic.
-  EXPECT_LE(static_cast<long>(t1), static_cast<long>(t2));
-
-  // Check that it's within kFudge seconds.
-  EXPECT_LE(static_cast<long>(t2), static_cast<long>(t1) + kFudgeSeconds);
-
-  // Redo with save.
+  time_t t1, t2, t3;
   EXPECT_THAT(time(&t1), SyscallSucceeds());
   EXPECT_THAT(vsyscall_time(&t2), SyscallSucceeds());
+  EXPECT_THAT(time(&t3), SyscallSucceeds());
 
-  // Time should be monotonic.
+  // The vsyscall reads the same clock, between the two time(2) calls.
   EXPECT_LE(static_cast<long>(t1), static_cast<long>(t2));
+  EXPECT_LE(static_cast<long>(t2), static_cast<long>(t3));
 }
 
 TEST(TimeTest, VsyscallTime_InvalidAddressSIGSEGV) {
@@ -80,23 +65,18 @@ int vsyscall_gettimeofday(struct timeval* tv, struct timezone* tz) {
 TEST(TimeTest, VsyscallGettimeofday_Succeeds) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled()));
 
-  struct timeval tv1, tv2;
-  struct timezone tz1, tz2;
-
-  {
-    const DisableSave ds;  // Timing assertions.
-    EXPECT_THAT(gettimeofday(&tv1, &tz1), SyscallSucceeds());
-    EXPECT_THAT(vsyscall_gettimeofday(&tv2, &tz2), SyscallSucceeds());
-  }
-
-  // See above.
-  EXPECT_LE(static_cast<long>(tv1.tv_sec), static_cast<long>(tv2.tv_sec));
-  EXPECT_LE(static_cast<long>(tv2.tv_sec),
-            static_cast<long>(tv1.tv_sec) + kFudgeSeconds);
-
-  // Redo with save.
+  struct timeval tv1, tv2, tv3;
+  struct timezone tz1, tz2, tz3;
   EXPECT_THAT(gettimeofday(&tv1, &tz1), SyscallSucceeds());
   EXPECT_THAT(vsyscall_gettimeofday(&tv2, &tz2), SyscallSucceeds());
+  EXPECT_THAT(gettimeofday(&tv3, &tz3), SyscallSucceeds());
+
+  // See above.
+  const auto usec = [](const struct timeval& tv) {
+    return int64_t{tv.tv_sec} * 1000000 + tv.tv_usec;
+  };
+  EXPECT_LE(usec(tv1), usec(tv2));
+  EXPECT_LE(usec(tv2), usec(tv3));
 }
 
 TEST(TimeTest, VsyscallGettimeofday_InvalidAddressSIGSEGV) {
