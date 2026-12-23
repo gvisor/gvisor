@@ -297,7 +297,7 @@ struct ElfBinary {
   }
 
   // Writes the header, phdrs, and data to fd.
-  PosixError Write(int fd) const {
+  PosixErrorOr<void> Write(int fd) const {
     int ret = WriteFd(fd, &header, sizeof(header));
     if (ret < 0) {
       return PosixError(errno, "failed to write header");
@@ -344,7 +344,7 @@ PosixErrorOr<TempPath> CreateElfWith(ElfBinary<Size> const& elf) {
 }
 
 // Wait for pid to stop, and assert that it stopped via SIGSTOP.
-PosixError WaitStopped(pid_t pid) {
+PosixErrorOr<void> WaitStopped(pid_t pid) {
   int status;
   int ret = RetryEINTR(waitpid)(pid, &status, 0);
   MaybeSave();

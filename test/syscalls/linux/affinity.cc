@@ -55,7 +55,7 @@ class AffinityTest : public ::testing::Test {
     EXPECT_LE(cpuset_size_, sizeof(cpu_set_t));
   }
 
-  static PosixError ClearLowestBit(cpu_set_t* mask, size_t cpus) {
+  static PosixErrorOr<void> ClearLowestBit(cpu_set_t* mask, size_t cpus) {
     const size_t mask_size = CPU_ALLOC_SIZE(cpus);
     for (size_t n = 0; n < cpus; ++n) {
       if (CPU_ISSET_S(n, mask_size, mask)) {
@@ -66,7 +66,9 @@ class AffinityTest : public ::testing::Test {
     return PosixError(EINVAL, "No bit to clear, mask is empty");
   }
 
-  PosixError ClearLowestBit() { return ClearLowestBit(&mask_, CPU_SETSIZE); }
+  PosixErrorOr<void> ClearLowestBit() {
+    return ClearLowestBit(&mask_, CPU_SETSIZE);
+  }
 
   // Stores the initial cpu mask for this process.
   cpu_set_t mask_ = {};

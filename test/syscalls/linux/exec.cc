@@ -1000,7 +1000,7 @@ TEST(ExecTest, Setpgid) {
 
 PosixErrorOr<TempPath> CreateSuidExecutable(std::string path) {
   std::string exec_blob;
-  PosixError perr = GetContents(path, &exec_blob);
+  PosixErrorOr<void> perr = GetContents(path, &exec_blob);
   RETURN_IF_ERRNO(perr);
 
   // Note that this wouldn't work if /tmp/ is mounted with nosuid.
@@ -1010,7 +1010,7 @@ PosixErrorOr<TempPath> CreateSuidExecutable(std::string path) {
 
 PosixErrorOr<TempPath> CreateSgidExecutable(std::string path) {
   std::string exec_blob;
-  PosixError perr = GetContents(path, &exec_blob);
+  PosixErrorOr<void> perr = GetContents(path, &exec_blob);
   RETURN_IF_ERRNO(perr);
 
   // Note that this wouldn't work if /tmp/ is mounted with nosuid.
@@ -1020,7 +1020,7 @@ PosixErrorOr<TempPath> CreateSgidExecutable(std::string path) {
 
 PosixErrorOr<TempPath> CreateExecuteOnlyExecutable(std::string path) {
   std::string exec_blob;
-  PosixError perr = GetContents(path, &exec_blob);
+  PosixErrorOr<void> perr = GetContents(path, &exec_blob);
   RETURN_IF_ERRNO(perr);
 
   return TempPath::CreateFileWith(GetShortTestTmpdir(), exec_blob, 0111);

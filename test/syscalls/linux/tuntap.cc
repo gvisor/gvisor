@@ -273,9 +273,11 @@ TEST_P(TuntapMTUTest, ChangeMTULimits) {
     req.mtu = test.first;
     const auto result =
         NetlinkRequestAckOrError(fd, req.hdr.nlmsg_seq, &req, sizeof(req));
-    EXPECT_EQ(result.errno_value(), test.second) << result;
     if (test.second == 0) {
+      EXPECT_NO_ERRNO(result);
       link.mtu = test.first;
+    } else {
+      EXPECT_THAT(result, PosixErrorIs(test.second));
     }
     EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName(link.name)).mtu,
               link.mtu);

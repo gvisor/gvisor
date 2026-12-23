@@ -464,7 +464,7 @@ PosixErrorOr<int> PortAvailable(int port, AddressFamily family, SocketType type,
 
 // FreeAvailablePort is used to return a port that was obtained by using
 // the PortAvailable helper with port 0.
-PosixError FreeAvailablePort(int port);
+PosixErrorOr<void> FreeAvailablePort(int port);
 
 // SendMsg converts a buffer to an iovec and adds it to msg before sending it.
 PosixErrorOr<int> SendMsg(int sock, msghdr* msg, char buf[], int buf_size);
@@ -584,7 +584,8 @@ inline const sockaddr* AsSockAddr(const sockaddr_un* s) {
 
 PosixErrorOr<uint16_t> AddrPort(int family, sockaddr_storage const& addr);
 
-PosixError SetAddrPort(int family, sockaddr_storage* addr, uint16_t port);
+PosixErrorOr<void> SetAddrPort(int family, sockaddr_storage* addr,
+                               uint16_t port);
 
 sockaddr_storage InetLoopbackAddr(int family);
 
@@ -602,7 +603,8 @@ PosixErrorOr<int> MaybeLimitEphemeralPorts();
 
 // AllowMartianPacketsOnLoopback tells the kernel to not drop martian packets,
 // and returns a function to restore the original configuration.
-PosixErrorOr<std::function<PosixError()>> AllowMartianPacketsOnLoopback();
+PosixErrorOr<std::function<PosixErrorOr<void>()>>
+AllowMartianPacketsOnLoopback();
 
 namespace internal {
 PosixErrorOr<int> TryPortAvailable(int port, AddressFamily family,

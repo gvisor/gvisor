@@ -309,7 +309,7 @@ PosixErrorOr<PidfdHelper> StartPidfdHelper(const char* name) {
 
 // WaitForZombie blocks until /proc/[pid]/stat reports that the thread with
 // TID pid is a zombie. It fails with ETIMEDOUT after kNotifyTimeoutMs.
-PosixError WaitForZombie(pid_t pid) {
+PosixErrorOr<void> WaitForZombie(pid_t pid) {
   const std::string path = absl::StrCat("/proc/", pid, "/stat");
   const absl::Time deadline =
       absl::Now() + absl::Milliseconds(kNotifyTimeoutMs);

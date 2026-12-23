@@ -15,6 +15,7 @@
 #ifndef GVISOR_TEST_UTIL_POSIX_ERROR_H_
 #define GVISOR_TEST_UTIL_POSIX_ERROR_H_
 
+#include <optional>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -30,11 +31,13 @@
 namespace gvisor {
 namespace testing {
 
+// PosixError is an errno and an optional message. It does not represent
+// success: functions that return no value on success return PosixErrorOr<void>,
+// which rejects an errno of 0.
+//
 // PosixError must be async-signal-safe.
 class ABSL_MUST_USE_RESULT PosixError {
  public:
-  PosixError() {}
-
   explicit PosixError(int errno_value) : errno_(errno_value) {}
 
   PosixError(int errno_value, std::string_view msg) : errno_(errno_value) {
@@ -48,12 +51,6 @@ class ABSL_MUST_USE_RESULT PosixError {
   PosixError(const PosixError&) = default;
   PosixError& operator=(const PosixError&) = default;
 
-  bool ok() const { return errno_ == 0; }
-
-  // Returns a reference to *this to make matchers compatible with
-  // PosixErrorOr.
-  const PosixError& error() const { return *this; }
-
   int errno_value() const { return errno_; }
   const char* message() const { return msg_; }
 
@@ -61,13 +58,8 @@ class ABSL_MUST_USE_RESULT PosixError {
   // including the printable representation of the errno and the error message.
   std::string ToString() const;
 
-  // Ignores any errors. This method does nothing except potentially suppress
-  // complaints from any tools that are checking that errors are not dropped on
-  // the floor.
-  void IgnoreError() const {}
-
  private:
-  int errno_ = 0;
+  int errno_;
   // std::string is not async-signal-safe. We must use a c string instead.
   char msg_[1024] = {};
 };
@@ -75,7 +67,6 @@ class ABSL_MUST_USE_RESULT PosixError {
 template <typename T>
 class ABSL_MUST_USE_RESULT PosixErrorOr {
  public:
-  // A PosixErrorOr will check fail if it is constructed with NoError().
   PosixErrorOr(const PosixError& error);
   PosixErrorOr(const T& value);
   PosixErrorOr(T&& value);
@@ -85,20 +76,17 @@ class ABSL_MUST_USE_RESULT PosixErrorOr {
   PosixErrorOr(const PosixErrorOr&) = default;
   PosixErrorOr& operator=(const PosixErrorOr&) = default;
 
-  // Conversion copy/move constructor, T must be convertible from U.
   template <typename U>
   friend class PosixErrorOr;
 
+  // Conversion constructor, T must be convertible from U.
   template <typename U>
   PosixErrorOr(PosixErrorOr<U> other);
-
-  template <typename U>
-  PosixErrorOr& operator=(PosixErrorOr<U> other);
 
   // Returns true if this PosixErrorOr contains some T.
   bool ok() const;
 
-  // Return a copy of the contained PosixError or NoError().
+  // Returns a copy of the contained PosixError, or CHECK-fails if this->ok().
   PosixError error() const;
 
   // Returns a reference to our current value, or CHECK-fails if !this->ok().
@@ -120,9 +108,7 @@ class ABSL_MUST_USE_RESULT PosixErrorOr {
 
 template <typename T>
 PosixErrorOr<T>::PosixErrorOr(const PosixError& error) : value_(error) {
-  TEST_CHECK_MSG(
-      !error.ok(),
-      "Constructing PosixErrorOr with NoError, eg. errno 0 is not allowed.");
+  TEST_CHECK(error.errno_value() != 0);
 }
 
 template <typename T>
@@ -131,39 +117,18 @@ PosixErrorOr<T>::PosixErrorOr(const T& value) : value_(value) {}
 template <typename T>
 PosixErrorOr<T>::PosixErrorOr(T&& value) : value_(std::move(value)) {}
 
-// Conversion copy/move constructor, T must be convertible from U.
 template <typename T>
 template <typename U>
-inline PosixErrorOr<T>::PosixErrorOr(PosixErrorOr<U> other) {
-  if (std::holds_alternative<U>(other.value_)) {
-    // T is convertible from U.
-    value_ = std::get<U>(std::move(other.value_));
-  } else if (std::holds_alternative<PosixError>(other.value_)) {
-    value_ = std::get<PosixError>(std::move(other.value_));
-  } else {
-    TEST_CHECK_MSG(false, "PosixErrorOr does not contain PosixError or value");
-  }
-}
-
-template <typename T>
-template <typename U>
-inline PosixErrorOr<T>& PosixErrorOr<T>::operator=(PosixErrorOr<U> other) {
-  if (std::holds_alternative<U>(other.value_)) {
-    // T is convertible from U.
-    value_ = std::get<U>(std::move(other.value_));
-  } else if (std::holds_alternative<PosixError>(other.value_)) {
-    value_ = std::get<PosixError>(std::move(other.value_));
-  } else {
-    TEST_CHECK_MSG(false, "PosixErrorOr does not contain PosixError or value");
-  }
-  return *this;
-}
+PosixErrorOr<T>::PosixErrorOr(PosixErrorOr<U> other)
+    : value_(std::visit(
+          [](auto&& value_or_error) -> std::variant<T, PosixError> {
+            return std::forward<decltype(value_or_error)>(value_or_error);
+          },
+          std::move(other.value_))) {}
 
 template <typename T>
 PosixError PosixErrorOr<T>::error() const {
-  if (!std::holds_alternative<PosixError>(value_)) {
-    return PosixError();
-  }
+  TEST_CHECK(std::holds_alternative<PosixError>(value_));
   return std::get<PosixError>(value_);
 }
 
@@ -196,19 +161,48 @@ T&& PosixErrorOr<T>::ValueOrDie() && {
   return std::move(std::get<T>(value_));
 }
 
+// PosixErrorOr<void> is either success, without a value, or a PosixError.
+template <>
+class ABSL_MUST_USE_RESULT PosixErrorOr<void> {
+ public:
+  // Constructs a successful result.
+  PosixErrorOr() = default;
+  PosixErrorOr(const PosixError& error) : error_(error) {
+    TEST_CHECK(error.errno_value() != 0);
+  }
+
+  bool ok() const { return !error_.has_value(); }
+
+  // Returns a copy of the contained PosixError, or CHECK-fails if this->ok().
+  PosixError error() const {
+    TEST_CHECK(error_.has_value());
+    return error_.value();
+  }
+
+  // Ignores any errors. This method does nothing except potentially suppress
+  // complaints from any tools that are checking that errors are not dropped on
+  // the floor.
+  void IgnoreError() const {}
+
+ private:
+  std::optional<PosixError> error_;
+};
+
 extern ::std::ostream& operator<<(::std::ostream& os, const PosixError& e);
 
 template <typename T>
 ::std::ostream& operator<<(::std::ostream& os, const PosixErrorOr<T>& e) {
-  os << e.error();
-  return os;
+  if (e.ok()) {
+    return os << "No Error";
+  }
+  return os << e.error();
 }
 
-// NoError is a PosixError that represents a successful state, i.e. No Error.
-inline PosixError NoError() { return PosixError(); }
+// Returns a successful result.
+inline PosixErrorOr<void> NoError() { return {}; }
 
 // Monomorphic implementation of matcher IsPosixErrorOk() for a given type T.
-// T can be PosixError, PosixErrorOr<>, or a reference to either of them.
+// T can be PosixErrorOr<> or a reference to it.
 template <typename T>
 class MonoPosixErrorIsOkMatcherImpl : public ::testing::MatcherInterface<T> {
  public:
@@ -322,8 +316,12 @@ class PosixErrorIsMatcherCommonImpl {
   bool MatchAndExplain(const PosixErrorOr<T>& error_or,
                        ::testing::MatchResultListener* result_listener) const {
     if (error_or.ok()) {
-      *result_listener << "has a value "
-                       << ::testing::PrintToString(error_or.ValueOrDie());
+      if constexpr (std::is_void_v<T>) {
+        *result_listener << "is OK";
+      } else {
+        *result_listener << "has a value "
+                         << ::testing::PrintToString(error_or.ValueOrDie());
+      }
       return false;
     }
 
@@ -437,12 +435,13 @@ IsPosixErrorOkAndHolds(InnerMatcher&& inner_matcher) {
   POSIX_ERROR_IMPL_ASSIGN_OR_RETURN_(      \
       POSIX_ERROR_IMPL_CONCAT_(_status_or_value, __LINE__), lhs, rexpr)
 
-#define RETURN_IF_ERRNO(s) \
-  do {                     \
-    if (!s.ok()) {         \
-      return s.error();    \
-    }                      \
-  } while (false);
+#define RETURN_IF_ERRNO(s)                         \
+  do {                                             \
+    if (const auto& _return_if_errno_result = (s); \
+        !_return_if_errno_result.ok()) {           \
+      return _return_if_errno_result.error();      \
+    }                                              \
+  } while (false)
 
 #define ASSERT_NO_ERRNO_AND_VALUE(expr)   \
   ({                                      \

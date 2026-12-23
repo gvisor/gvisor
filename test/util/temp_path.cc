@@ -93,7 +93,7 @@ std::string NextTempBasename() {
 PosixErrorOr<TempPath> TempPath::CreateFileWith(absl::string_view const parent,
                                                 absl::string_view const content,
                                                 mode_t const mode) {
-  return CreateIn(parent, [=](absl::string_view path) -> PosixError {
+  return CreateIn(parent, [=](absl::string_view path) -> PosixErrorOr<void> {
     // CreateWithContents will call open(O_WRONLY) with the given mode. If the
     // mode is not user-writable, save/restore cannot preserve the fd. Hence
     // the little permission dance that's done here.
@@ -112,7 +112,7 @@ PosixErrorOr<TempPath> TempPath::CreateDirWith(absl::string_view const parent,
 
 PosixErrorOr<TempPath> TempPath::CreateSymlinkTo(absl::string_view const parent,
                                                  std::string const& dest) {
-  return CreateIn(parent, [=](absl::string_view path) {
+  return CreateIn(parent, [=](absl::string_view path) -> PosixErrorOr<void> {
     int ret = symlink(dest.c_str(), std::string(path).c_str());
     if (ret != 0) {
       return PosixError(errno, "symlink failed");
