@@ -178,6 +178,53 @@ func TestBind(t *testing.T) {
 	}
 }
 
+func TestBindMissingDestination(t *testing.T) {
+	if err := testutil.ConfigureExePath(); err != nil {
+		t.Fatal(err)
+	}
+	stop := testutil.StartReaper()
+	defer stop()
+
+	workDir := t.TempDir()
+	const contents = "bind mount contents\n"
+	if err := os.WriteFile(filepath.Join(workDir, "input"), []byte(contents), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, unshareUser := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unshare-user=%t", unshareUser), func(t *testing.T) {
+			if !unshareUser && os.Getuid() != 0 {
+				t.Skip("runsc needs a user namespace when it does not run as root")
+			}
+			missing := "/" + testutil.RandomID("bwrap-test")
+			dst := filepath.Join(missing, "a", "b")
+			t.Cleanup(func() {
+				if _, err := os.Lstat(missing); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("os.Lstat(%q) err = %v, want %v", missing, err, os.ErrNotExist)
+					// Remove only empty directories.
+					for dir := dst; dir != "/"; dir = filepath.Dir(dir) {
+						os.Remove(dir)
+					}
+				}
+			})
+			args := []string{"--root", newRunRootDir(t), "bwrap"}
+			if unshareUser {
+				args = append(args, "--unshare-user")
+			}
+			args = append(args, "--ro-bind", "/", "/", "--ro-bind", workDir, dst,
+				"--", "/bin/cat", filepath.Join(dst, "input"))
+			cmd := exec.Command(specutils.ExePath, args...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("runsc bwrap failed: %v\nStderr: %s", err, stderr.String())
+			}
+			if got := stdout.String(); got != contents {
+				t.Errorf("bind mount contents = %q, want %q", got, contents)
+			}
+		})
+	}
+}
+
 func TestUserAndGroup(t *testing.T) {
 	if err := testutil.ConfigureExePath(); err != nil {
 		t.Fatalf("failed to configure exe path: %v", err)
