@@ -23,10 +23,13 @@
 #include <unistd.h>
 
 #include <memory>
+#include <string>
 
 #include "gtest/gtest.h"
+#include "absl/functional/function_ref.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
 #include "test/util/signal_util.h"
 #include "test/util/thread_util.h"
@@ -94,6 +97,48 @@ class BasePollTest : public ::testing::Test {
   // The original SIGALRM handler, to restore in destructor.
   struct sigaction original_alarm_sa_;
 };
+
+// A clock of a timer fd.
+struct TimerClock {
+  const char* name;
+  clockid_t id;
+};
+
+constexpr TimerClock kTimerClocks[] = {
+    {
+        .name = "Monotonic",
+        .id = CLOCK_MONOTONIC,
+    },
+    {
+        .name = "Boottime",
+        .id = CLOCK_BOOTTIME,
+    },
+    {
+        .name = "Realtime",
+        .id = CLOCK_REALTIME,
+    },
+};
+
+// Fixture for tests parameterized by the clock of a timer fd.
+class TimerClockTest : public ::testing::TestWithParam<TimerClock> {
+ public:
+  static std::string Name(const ::testing::TestParamInfo<ParamType>& info) {
+    return info.param.name;
+  }
+};
+
+// Many times: arms a timer fd on the given clock to expire after a timeout,
+// then calls wait(tfd, timeout) with the timer fd and the same timeout. The
+// expiration time is absolute on CLOCK_REALTIME, and relative on other clocks.
+// wait waits for the timer fd to become readable, and returns the number of
+// ready fds, or -1 and sets errno. The timeout of wait starts after the timer,
+// so the timer expires no later than the timeout, and wait must report it. The
+// calling thread stays on one CPU: on Linux, timers that are armed on different
+// CPUs can expire out of order.
+void TimerExpiresAtTimeoutTest(
+    clockid_t clock,
+    absl::FunctionRef<int(const FileDescriptor& tfd, absl::Duration timeout)>
+        wait);
 
 }  // namespace testing
 }  // namespace gvisor
