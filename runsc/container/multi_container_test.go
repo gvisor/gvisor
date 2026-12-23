@@ -1848,6 +1848,58 @@ func TestMultiContainerMountNonDir(t *testing.T) {
 	}
 }
 
+func TestMarkerFileSubcontainer(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		want    string
+	}{
+		{name: "sandbox-on", enabled: true, want: "present\npresent\n"},
+		{name: "sandbox-off", want: "absent\nabsent\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testutil.TestConfig(t)
+			conf.GVisorMarkerFile = tc.enabled
+			setupTestRootDir(t, conf)
+			sps, ids := createSpecs(sleepCmd, sleepCmd)
+			_, cleanupRoot, err := startContainers(conf, sps[:1], ids[:1])
+			if err != nil {
+				t.Fatalf("starting root container: %v", err)
+			}
+			defer cleanupRoot()
+
+			// Only the marker is sandbox-wide. The initial procfs must still
+			// use the child's checkpoint settings and environment owner.
+			subConf := *conf
+			subConf.GVisorMarkerFile = !tc.enabled
+			sps[1].Annotations[sentryapi.AnnotationFSCheckpointPrefix+"enable"] = "true"
+			sps[1].Process.User.UID = 1234
+			sps[1].Process.User.GID = 5678
+			subs, cleanupSub, err := startContainers(&subConf, sps[1:], ids[1:])
+			if err != nil {
+				t.Fatalf("starting subcontainer: %v", err)
+			}
+			defer cleanupSub()
+
+			const script = `
+				set -e
+				test -e /proc/gvisor/fscheckpoint || { echo 'missing child fscheckpoint'; exit 1; }
+				owner=$(stat -c '%u:%g' /proc/gvisor/spec_environ)
+				test "$owner" = 1234:5678 || { echo "unexpected spec_environ owner: $owner"; exit 1; }
+				marker() {
+					test -e /proc/gvisor/kernel_is_gvisor && echo present || echo absent
+				}
+				marker
+				mount -n -t proc proc /proc
+				marker`
+			out, err := executeCombinedOutput(&subConf, subs[0], nil, "/bin/sh", "-c", script)
+			if err != nil || string(out) != tc.want {
+				t.Errorf("subcontainer initial and fresh procfs (sandbox marker=%t): got (%q, %v), want (%q, nil)", tc.enabled, out, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestMultiContainerMount(t *testing.T) {
 	// 'src != dst' ensures that 'dst' doesn't exist in the host and must be
 	// properly mapped inside the container to work.
