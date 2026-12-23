@@ -54,7 +54,8 @@ const (
 
 	// TaskGoroutineBlockedUninterruptible indicates that the task goroutine is
 	// stopped outside of Task.block() and Task.doStop(), and hence cannot be
-	// woken by Task.interrupt().
+	// woken by Task.interrupt(), or is blocked in Task.BlockKillable(), and
+	// hence is woken by Task.interrupt() only to be killed or stopped.
 	TaskGoroutineBlockedUninterruptible
 
 	// TaskGoroutineStopped indicates that the task goroutine is blocked in
@@ -372,8 +373,8 @@ func (t *Task) StateStatus() string {
 	case TaskGoroutineBlockedInterruptible:
 		return "S (sleeping)"
 	case TaskGoroutineStopped:
-		sh := t.tg.signalLock()
-		defer sh.mu.Unlock()
+		t.tg.signalLock()
+		defer t.tg.signalHandlers.mu.Unlock()
 		switch t.stop.(type) {
 		case *groupStop:
 			return "T (stopped)"

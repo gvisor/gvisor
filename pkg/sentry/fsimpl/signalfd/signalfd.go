@@ -52,7 +52,7 @@ type SignalFileDescription struct {
 	// mu protects entry.
 	mu sync.Mutex `state:"nosave"`
 
-	// entry is the entry in the task signal queue.
+	// entry is the entry in the thread group signal queue.
 	entry waiter.Entry
 }
 
