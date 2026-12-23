@@ -73,11 +73,6 @@ TEST_P(SocketInetLoopbackIsolatedTest, TCPActiveCloseTimeWaitReuseTest) {
               SyscallFailsWithErrno(EADDRINUSE));
 }
 
-// These tests are disabled under random save as the restore run
-// results in the stack.Seed() being different which can cause
-// sequence number of final connect to be one that is considered
-// old and can cause the test to be flaky.
-//
 // Test re-binding of client and server bound addresses when the older
 // connection is in TIME_WAIT.
 TEST_P(SocketInetLoopbackIsolatedTest, TCPPassiveCloseNoTimeWaitTest) {
@@ -104,6 +99,15 @@ TEST_P(SocketInetLoopbackIsolatedTest, TCPPassiveCloseNoTimeWaitTest) {
 
 TEST_P(SocketInetLoopbackIsolatedTest, TCPPassiveCloseNoTimeWaitReuseTest) {
   SocketInetTestParam const& param = GetParam();
+
+  // Disable saves until the end of the test. The last connect reuses the
+  // addresses and ports of a connection in TIME_WAIT, which accepts a SYN only
+  // if its sequence number is higher than those of the old connection. A
+  // restore changes the secret that initial sequence numbers are derived from,
+  // so after it the new sequence number can be lower. The SYN is then dropped
+  // until TIME_WAIT ends.
+  const DisableSave ds;
+
   sockaddr_storage listen_addr, conn_bound_addr;
   listen_addr = param.listener.addr;
   SetupTimeWaitClose(&param.listener, &param.connector, true /*reuse*/,
