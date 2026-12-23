@@ -15,8 +15,6 @@
 package hostinet
 
 import (
-	"fmt"
-
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -268,8 +266,15 @@ func (s *Socket) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 
 	writer := hostfd.GetReadWriterAt(int32(s.fd), -1, opts.Flags)
 	defer hostfd.PutReadWriterAt(writer)
-	n, err := src.CopyInTo(ctx, writer)
-	return int64(n), err
+	if s.stype != linux.SOCK_STREAM {
+		return src.CopyInTo(ctx, writer)
+	}
+	n, err := src.TakeFirst64(maxHostStreamIO).CopyInTo(ctx, writer)
+	if err == nil && n != 0 && n < src.NumBytes() {
+		// A blocking write(2) continues after ErrWouldBlock.
+		err = linuxerr.ErrWouldBlock
+	}
+	return n, err
 }
 
 // isOversizedPing implements ping_common_sendmsg's size check before accessing
@@ -583,8 +588,11 @@ func (s *Socket) Shutdown(_ *kernel.Task, how int) *syserr.Error {
 	}
 	switch how {
 	case unix.SHUT_RD, unix.SHUT_RDWR:
-		// Mark the socket as closed for reading.
-		s.recvClosed.Store(true)
+		// Mark the socket as closed for reading. Packet sockets do not support
+		// shutdown.
+		if s.family != linux.AF_PACKET {
+			s.recvClosed.Store(true)
+		}
 		fallthrough
 	case unix.SHUT_WR:
 		return syserr.FromError(unix.Shutdown(s.fd, how))
@@ -593,36 +601,60 @@ func (s *Socket) Shutdown(_ *kernel.Task, how int) *syserr.Error {
 	}
 }
 
-func (s *Socket) recvMsgFromHost(iovs []unix.Iovec, flags int, senderRequested bool, controlLen uint64) (uint64, int, []byte, []byte, error) {
-	// We always do a non-blocking recv*().
-	sysflags := flags | unix.MSG_DONTWAIT
-
-	msg := unix.Msghdr{}
-	if len(iovs) > 0 {
-		msg.Iov = &iovs[0]
-		msg.Iovlen = uint64(len(iovs))
-	}
-	var senderAddrBuf []byte
-	if senderRequested {
-		senderAddrBuf = make([]byte, sizeofSockaddr)
-		msg.Name = &senderAddrBuf[0]
-		msg.Namelen = uint32(sizeofSockaddr)
-	}
-	var controlBuf []byte
-	if controlLen > 0 {
-		if controlLen > maxControlLen {
-			controlLen = maxControlLen
-		}
-		controlBuf = make([]byte, controlLen)
-		msg.Control = &controlBuf[0]
-		msg.Controllen = controlLen
-	}
-	n, err := recvmsg(s.fd, &msg, sysflags)
-	if err != nil {
-		return 0 /* n */, 0 /* mFlags */, nil /* senderAddrBuf */, nil /* controlBuf */, err
-	}
-	return n, int(msg.Flags), senderAddrBuf[:msg.Namelen], controlBuf[:msg.Controllen], err
+// recvResult is what recvmsg(2) returns besides the data.
+type recvResult struct {
+	flags      int
+	senderAddr []byte
+	control    []byte
 }
+
+// recvmsgReader returns a reader that receives up to want bytes from s with one
+// non-blocking host call, and stores the rest of its result in r.
+func (s *Socket) recvmsgReader(want int64, flags int, senderRequested bool, controlLen uint64, r *recvResult) safemem.Reader {
+	return safemem.ReaderFunc(func(dsts safemem.BlockSeq) (uint64, error) {
+		// Refuse to do anything if any part of the destination was unusable.
+		if uint64(want) != dsts.NumBytes() {
+			return 0, nil
+		}
+
+		numIovs := dsts.NumBlocks()
+		if s.stype == linux.SOCK_STREAM {
+			// The host rejects more than UIO_MAXIOV iovecs; a short read is fine.
+			numIovs = min(numIovs, hostfd.MaxSendRecvMsgIov)
+		}
+		msg := unix.Msghdr{}
+		if iovs := safemem.IovecsFromBlockSeqN(dsts, numIovs); len(iovs) > 0 {
+			msg.Iov = &iovs[0]
+			msg.Iovlen = uint64(len(iovs))
+		}
+		var senderAddr []byte
+		if senderRequested {
+			senderAddr = make([]byte, sizeofSockaddr)
+			msg.Name = &senderAddr[0]
+			msg.Namelen = uint32(len(senderAddr))
+		}
+		var control []byte
+		if controlLen > 0 {
+			control = make([]byte, min(controlLen, maxControlLen))
+			msg.Control = &control[0]
+			msg.Controllen = uint64(len(control))
+		}
+		n, err := recvmsg(s.fd, &msg, flags|unix.MSG_DONTWAIT)
+		if err != nil {
+			return 0, err
+		}
+		*r = recvResult{int(msg.Flags), senderAddr[:msg.Namelen], control[:msg.Controllen]}
+		return n, nil
+	})
+}
+
+// maxHostStreamIO is the most bytes that one host call transfers when the call
+// can be followed by more. Each call prepares the application memory for all
+// bytes that it offers to the host, also for those that the host does not take,
+// so offering all of a large buffer each time is slow. 4 MiB is the default
+// maximum size of a TCP send buffer (tcp_wmem), so a call that offers more
+// seldom transfers more.
+const maxHostStreamIO = 4 << 20
 
 const allowedRecvMsgFlags = unix.MSG_CTRUNC |
 	unix.MSG_DONTWAIT |
@@ -645,88 +677,106 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 		return 0, 0, nil, 0, socket.ControlMessages{}, syserr.ErrConnectionReset
 	}
 
-	var senderAddrBuf []byte
-	var controlBuf []byte
-	var msgFlags int
-	copyToDst := func() (int64, error) {
-		var n uint64
-		var err error
-		if dst.NumBytes() == 0 {
-			// We want to make the recvmsg(2) call to the host even if dst is empty
-			// to fetch control messages, sender address or errors if any occur.
-			n, msgFlags, senderAddrBuf, controlBuf, err = s.recvMsgFromHost(nil, flags, senderRequested, controlLen)
-			return int64(n), err
+	// A blocking recv(MSG_WAITALL) on a stream socket returns only when it has
+	// filled dst, or at EOF or urgent data, or when it fails, is interrupted or
+	// times out. Each peek returns data from the start of the queue, and there is
+	// at most one urgent byte, so neither can continue an earlier receive.
+	waitAll := flags&(unix.MSG_WAITALL|unix.MSG_DONTWAIT|unix.MSG_PEEK|unix.MSG_OOB) == unix.MSG_WAITALL && s.stype == linux.SOCK_STREAM
+
+	var result recvResult
+	recvOnce := func(rest usermem.IOSequence, done int64) (int64, error) {
+		if waitAll {
+			rest = rest.TakeFirst64(maxHostStreamIO)
 		}
+		var (
+			r   recvResult
+			n   int64
+			err error
+		)
+		reader := s.recvmsgReader(rest.NumBytes(), flags, senderRequested, controlLen, &r)
+		if rest.NumBytes() != 0 {
+			n, err = rest.CopyOutFrom(t, reader)
+		} else {
+			// CopyOutFrom does nothing if rest is empty, but a receive with an
+			// empty buffer still returns an address, control messages or an
+			// error, and with MSG_TRUNC the length of the datagram.
+			var received uint64
+			received, err = reader.ReadToBlocks(safemem.BlockSeq{})
+			n = int64(received)
+		}
+		// A receive that makes several host calls returns the bytes of all of
+		// them, but only one result: that of the last call that received data.
+		// EOF or an error after some data does not replace it.
+		if n != 0 || done == 0 {
+			result = r
+		}
+		return n, err
+	}
 
-		recvmsgToBlocks := safemem.ReaderFunc(func(dsts safemem.BlockSeq) (uint64, error) {
-			// Refuse to do anything if any part of dst.Addrs was unusable.
-			if uint64(dst.NumBytes()) != dsts.NumBytes() {
+	total, err := recvOnce(dst, 0)
+	// recv*(MSG_ERRQUEUE), and recv*(MSG_OOB) on a stream socket, never block,
+	// even without MSG_DONTWAIT.
+	neverBlock := unix.MSG_DONTWAIT | unix.MSG_ERRQUEUE
+	if s.stype == linux.SOCK_STREAM {
+		neverBlock |= unix.MSG_OOB
+	}
+	if flags&neverBlock == 0 {
+		bio := socket.BlockingIO{
+			Mask: waiter.ReadableEvents | waiter.EventRdHUp | waiter.EventHUp | waiter.EventErr,
+			All:  waitAll,
+			Stop: func(waiter.Waitable) bool {
+				// Do not read past urgent data. EventPri cannot tell: it is
+				// also set before the mark, and not after the urgent byte has
+				// been read.
+				if atUrgentMark(s.fd) {
+					return true
+				}
+				// The host also reports EventHUp, which does not end the call:
+				// there can be more data to read. Data that arrived before a
+				// socket error is read first. The ioctl is needed because after
+				// a reset, poll(2) reports POLLIN even if there is no data.
+				return s.Readiness(waiter.EventErr)&waiter.EventErr != 0 && !hasQueuedData(s.fd)
+			},
+			HaveDeadline: haveDeadline,
+			Deadline:     deadline,
+		}
+		if waitAll {
+			// Urgent data ends the call.
+			bio.Mask |= waiter.EventPri
+		}
+		total, err = bio.Finish(t, s, dst, total, err, func(rest usermem.IOSequence, done int64) (int64, error) {
+			// After shutdown(SHUT_RD), a non-blocking receive on a datagram
+			// socket without data returns EAGAIN, but a blocking one returns
+			// EOF. Load recvClosed first, so that EAGAIN means that all data
+			// that arrived before the shutdown has been read. On a stream
+			// socket the host returns EOF itself, and recvClosed can be stale:
+			// the host allows a new connection after some shutdowns.
+			closed := s.recvClosed.Load() && s.stype != linux.SOCK_STREAM
+			n, err := recvOnce(rest, done)
+			if closed && linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 				return 0, nil
 			}
-			if dsts.IsEmpty() {
-				return 0, nil
-			}
-
-			numIovs := dsts.NumBlocks()
-			if s.stype == linux.SOCK_STREAM {
-				// The host rejects more than UIO_MAXIOV iovecs; a short read is fine.
-				numIovs = min(numIovs, hostfd.MaxSendRecvMsgIov)
-			}
-			iovs := safemem.IovecsFromBlockSeqN(dsts, numIovs)
-			n, msgFlags, senderAddrBuf, controlBuf, err = s.recvMsgFromHost(iovs, flags, senderRequested, controlLen)
 			return n, err
 		})
-		return dst.CopyOutFrom(t, recvmsgToBlocks)
 	}
-
-	var ch chan struct{}
-	n, err := copyToDst()
-
-	// recv*(MSG_ERRQUEUE) never blocks, even without MSG_DONTWAIT.
-	if flags&(unix.MSG_DONTWAIT|unix.MSG_ERRQUEUE) == 0 {
-		for linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			// We only expect blocking to come from the actual syscall, in which
-			// case it can't have returned any data.
-			if n != 0 {
-				panic(fmt.Sprintf("CopyOutFrom: got (%d, %v), wanted (0, %v)", n, err, err))
-			}
-			// Are we closed for reading? No sense in trying to read if so.
-			if s.recvClosed.Load() {
-				break
-			}
-			if ch != nil {
-				if err = t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
-					if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-						err = linuxerr.ErrWouldBlock
-					}
-					break
-				}
-			} else {
-				var e waiter.Entry
-				e, ch = waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventRdHUp | waiter.EventHUp | waiter.EventErr)
-				s.EventRegister(&e)
-				defer s.EventUnregister(&e)
-			}
-			n, err = copyToDst()
-		}
-	}
-	if err != nil {
+	// A partial read succeeds.
+	if total == 0 && err != nil {
 		return 0, 0, nil, 0, socket.ControlMessages{}, syserr.FromError(err)
 	}
 
 	// In some circumstances (like MSG_PEEK specified), the sender address
-	// field is purposefully ignored. recvMsgFromHost will return an empty
-	// senderAddrBuf in those cases.
+	// field is purposefully ignored. recvmsgReader stores an empty senderAddr
+	// in those cases.
 	var senderAddr linux.SockAddr
-	if senderRequested && len(senderAddrBuf) > 0 {
-		senderAddr = socket.UnmarshalSockAddr(s.family, senderAddrBuf)
+	if senderRequested && len(result.senderAddr) > 0 {
+		senderAddr = socket.UnmarshalSockAddr(s.family, result.senderAddr)
 	}
 
-	unixControlMessages, err := unix.ParseSocketControlMessage(controlBuf)
+	unixControlMessages, err := unix.ParseSocketControlMessage(result.control)
 	if err != nil {
 		return 0, 0, nil, 0, socket.ControlMessages{}, syserr.FromError(err)
 	}
-	return int(n), msgFlags, senderAddr, uint32(len(senderAddrBuf)), parseUnixControlMessages(unixControlMessages), nil
+	return int(total), result.flags, senderAddr, uint32(len(result.senderAddr)), parseUnixControlMessages(unixControlMessages), nil
 }
 
 func parseUnixControlMessages(unixControlMessages []unix.SocketControlMessage) socket.ControlMessages {
@@ -869,16 +919,45 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 	// PackControlMessages will append up to space bytes to controlBuf.
 	controlBuf = control.PackControlMessages(t, controlMessages, controlBuf)
 
-	sendmsgFromBlocks := safemem.WriterFunc(func(srcs safemem.BlockSeq) (uint64, error) {
-		// Refuse to do anything if any part of src.Addrs was unusable.
-		if uint64(src.NumBytes()) != srcs.NumBytes() {
+	// A blocking send on a stream socket returns only when it has sent all
+	// bytes, or when it is interrupted, times out, or fails.
+	sendAll := flags&unix.MSG_DONTWAIT == 0 && s.stype == linux.SOCK_STREAM
+	sendOnce := func(rest usermem.IOSequence, done int64) (int64, error) {
+		if sendAll {
+			rest = rest.TakeFirst64(maxHostStreamIO)
+		}
+		if done != 0 {
+			// The first bytes took the address and the control messages.
+			return rest.CopyInTo(t, s.sendmsgWriter(rest.NumBytes(), nil, nil, flags&^unix.MSG_FASTOPEN))
+		}
+		return rest.CopyInTo(t, s.sendmsgWriter(rest.NumBytes(), to, controlBuf, flags))
+	}
+	total, err := sendOnce(src, 0)
+	if flags&unix.MSG_DONTWAIT == 0 {
+		bio := socket.BlockingIO{
+			Mask:         waiter.WritableEvents | waiter.EventHUp | waiter.EventErr,
+			All:          sendAll,
+			Stop:         socket.SendEnded,
+			HaveDeadline: haveDeadline,
+			Deadline:     deadline,
+		}
+		total, err = bio.Finish(t, s, src, total, err, sendOnce)
+	}
+	return int(total), syserr.FromError(err)
+}
+
+// sendmsgWriter returns a writer that sends want bytes to s with one
+// non-blocking host call.
+func (s *Socket) sendmsgWriter(want int64, to, controlBuf []byte, flags int) safemem.Writer {
+	return safemem.WriterFunc(func(srcs safemem.BlockSeq) (uint64, error) {
+		// Refuse to do anything if any part of the source was unusable.
+		if uint64(want) != srcs.NumBytes() {
 			return 0, nil
 		}
 		if srcs.IsEmpty() && len(controlBuf) == 0 {
 			return 0, nil
 		}
 
-		// We always do a non-blocking send*().
 		sysflags := flags | unix.MSG_DONTWAIT
 
 		if srcs.NumBlocks() == 1 && len(controlBuf) == 0 {
@@ -893,7 +972,8 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 
 		numIovs := srcs.NumBlocks()
 		if s.stype == linux.SOCK_STREAM {
-			// The host rejects more than UIO_MAXIOV iovecs; a short write is fine.
+			// The host rejects more than UIO_MAXIOV iovecs. Send only the
+			// first ones; the result is a short write.
 			numIovs = min(numIovs, hostfd.MaxSendRecvMsgIov)
 		}
 		iovs := safemem.IovecsFromBlockSeqN(srcs, numIovs)
@@ -911,34 +991,6 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 		}
 		return sendmsg(s.fd, &msg, sysflags)
 	})
-
-	var ch chan struct{}
-	n, err := src.CopyInTo(t, sendmsgFromBlocks)
-	if flags&unix.MSG_DONTWAIT == 0 {
-		for linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			// We only expect blocking to come from the actual syscall, in which
-			// case it can't have returned any data.
-			if n != 0 {
-				panic(fmt.Sprintf("CopyInTo: got (%d, %v), wanted (0, %v)", n, err, err))
-			}
-			if ch != nil {
-				if err = t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
-					if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-						err = linuxerr.ErrWouldBlock
-					}
-					break
-				}
-			} else {
-				var e waiter.Entry
-				e, ch = waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp | waiter.EventErr)
-				s.EventRegister(&e)
-				defer s.EventUnregister(&e)
-			}
-			n, err = src.CopyInTo(t, sendmsgFromBlocks)
-		}
-	}
-
-	return int(n), syserr.FromError(err)
 }
 
 func translateIOSyscallError(err error) error {

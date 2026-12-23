@@ -87,6 +87,32 @@ TEST_P(IPv4UDPUnboundSocketNogotsanTest, UDPBindPortExhaustion) {
   }
 }
 
+// Check that a send, which binds the socket, returns EAGAIN when out of local
+// ephemeral ports, also on a blocking socket.
+// We disable S/R because this test creates a large number of sockets.
+TEST_P(IPv4UDPUnboundSocketNogotsanTest, UDPSendPortExhaustion) {
+  auto receiver = ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
+  const int kClients = ASSERT_NO_ERRNO_AND_VALUE(MaybeLimitEphemeralPorts());
+  auto addr = V4Loopback();
+  ASSERT_THAT(bind(receiver->get(), AsSockAddr(&addr.addr), addr.addr_len),
+              SyscallSucceeds());
+  socklen_t addr_len = addr.addr_len;
+  ASSERT_THAT(getsockname(receiver->get(), AsSockAddr(&addr.addr), &addr_len),
+              SyscallSucceeds());
+
+  // Disable cooperative S/R as we are making too many syscalls.
+  DisableSave ds;
+  std::vector<std::unique_ptr<FileDescriptor>> sockets;
+  // The range has kClients + 1 ports, and the receiver uses one of them.
+  int ret = 0;
+  for (int i = 0; i <= kClients && ret == 0; i++) {
+    sockets.push_back(ASSERT_NO_ERRNO_AND_VALUE(NewSocket()));
+    ret = sendto(sockets.back()->get(), nullptr, 0, 0, AsSockAddr(&addr.addr),
+                 addr_len);
+  }
+  EXPECT_THAT(ret, SyscallFailsWithErrno(EAGAIN));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     IPv4UDPSockets, IPv4UDPUnboundSocketNogotsanTest,
     ::testing::ValuesIn(ApplyVec<SocketKind>(IPv4UDPUnboundSocket,
