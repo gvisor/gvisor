@@ -190,6 +190,32 @@ TEST_F(AffinityTest, NewThread) {
   });
 }
 
+TEST_F(AffinityTest, Fork) {
+  // sched_setaffinity() is a no-op on platform/KVM
+  SKIP_IF(GvisorPlatform() == Platform::kKVM);
+  ASSERT_NO_ERRNO(ClearLowestBit());
+  // The mask belongs to a thread, so a thread of its own keeps the mask of the
+  // test's thread unchanged.
+  ScopedThread([this] {
+    ASSERT_THAT(sched_setaffinity(/*pid=*/0, sizeof(mask_), &mask_),
+                SyscallSucceeds());
+    const pid_t child = fork();
+    if (child == 0) {
+      cpu_set_t child_mask;
+      TEST_PCHECK(
+          sched_getaffinity(/*pid=*/0, sizeof(child_mask), &child_mask) == 0);
+      TEST_CHECK(CPU_EQUAL(&child_mask, &mask_));
+      _exit(0);
+    }
+    ASSERT_THAT(child, SyscallSucceeds());
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+                SyscallSucceedsWithValue(child));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << "status = " << status;
+  });
+}
+
 TEST_F(AffinityTest, ConsistentWithProcCpuInfo) {
   // Count how many cpus are shown in /proc/cpuinfo.
   std::string cpuinfo = ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/cpuinfo"));
