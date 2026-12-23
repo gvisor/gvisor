@@ -180,7 +180,7 @@ static const char* required_fields[] = {
 
 // Takes the subprocess command line and pid.
 // If it returns !OK, WithSubprocess returns immediately.
-using SubprocessCallback = std::function<PosixError(int)>;
+using SubprocessCallback = std::function<PosixErrorOr<void>(int)>;
 
 std::vector<std::string> saved_argv;  // NOLINT
 
@@ -199,9 +199,9 @@ void CompareProcessState(absl::string_view state, int pid) {
 }
 
 // Run callbacks while a subprocess is running, zombied, and/or exited.
-PosixError WithSubprocess(SubprocessCallback const& running,
-                          SubprocessCallback const& zombied,
-                          SubprocessCallback const& exited) {
+PosixErrorOr<void> WithSubprocess(SubprocessCallback const& running,
+                                  SubprocessCallback const& zombied,
+                                  SubprocessCallback const& exited) {
   int pipe_fds[2] = {};
   if (pipe(pipe_fds) < 0) {
     return PosixError(errno, "pipe");
@@ -283,11 +283,12 @@ PosixError WithSubprocess(SubprocessCallback const& running,
 }
 
 // Access the file returned by name when a subprocess is running.
-PosixError AccessWhileRunning(std::function<std::string(int pid)> name,
-                              int flags, std::function<void(int fd)> access) {
+PosixErrorOr<void> AccessWhileRunning(std::function<std::string(int pid)> name,
+                                      int flags,
+                                      std::function<void(int fd)> access) {
   FileDescriptor fd;
   return WithSubprocess(
-      [&](int pid) -> PosixError {
+      [&](int pid) -> PosixErrorOr<void> {
         // Running.
         ASSIGN_OR_RETURN_ERRNO(fd, Open(name(pid), flags));
 
@@ -298,16 +299,17 @@ PosixError AccessWhileRunning(std::function<std::string(int pid)> name,
 }
 
 // Access the file returned by name when the a subprocess is zombied.
-PosixError AccessWhileZombied(std::function<std::string(int pid)> name,
-                              int flags, std::function<void(int fd)> access) {
+PosixErrorOr<void> AccessWhileZombied(std::function<std::string(int pid)> name,
+                                      int flags,
+                                      std::function<void(int fd)> access) {
   FileDescriptor fd;
   return WithSubprocess(
-      [&](int pid) -> PosixError {
+      [&](int pid) -> PosixErrorOr<void> {
         // Running.
         ASSIGN_OR_RETURN_ERRNO(fd, Open(name(pid), flags));
         return NoError();
       },
-      [&](int pid) -> PosixError {
+      [&](int pid) -> PosixErrorOr<void> {
         // Zombied.
         access(fd.get());
         return NoError();
@@ -316,17 +318,18 @@ PosixError AccessWhileZombied(std::function<std::string(int pid)> name,
 }
 
 // Access the file returned by name when the a subprocess is exited.
-PosixError AccessWhileExited(std::function<std::string(int pid)> name,
-                             int flags, std::function<void(int fd)> access) {
+PosixErrorOr<void> AccessWhileExited(std::function<std::string(int pid)> name,
+                                     int flags,
+                                     std::function<void(int fd)> access) {
   FileDescriptor fd;
   return WithSubprocess(
-      [&](int pid) -> PosixError {
+      [&](int pid) -> PosixErrorOr<void> {
         // Running.
         ASSIGN_OR_RETURN_ERRNO(fd, Open(name(pid), flags));
         return NoError();
       },
       nullptr,
-      [&](int pid) -> PosixError {
+      [&](int pid) -> PosixErrorOr<void> {
         // Exited.
         access(fd.get());
         return NoError();
@@ -2544,7 +2547,7 @@ TEST(ProcPidStatusTest, StateRunning) {
 TEST(ProcPidStatusTest, StateSleeping) {
   // Starts a child process that blocks and checks that State is sleeping.
   auto res = WithSubprocess(
-      [&](int pid) -> PosixError {
+      [&](int pid) -> PosixErrorOr<void> {
         // Because this test is timing based we will disable cooperative saving
         // and the test itself also has random saving disabled.
         const DisableSave ds;
@@ -2862,7 +2865,7 @@ TEST(ProcPidCmdline, SubprocessForkSameCmdline) {
   proc_cmdline_parent = ParseNulTerminatedStrings(
       ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/self/cmdline")));
   auto res = WithSubprocess(
-      [&](int pid) -> PosixError {
+      [&](int pid) -> PosixErrorOr<void> {
         ASSIGN_OR_RETURN_ERRNO(
             auto raw_cmdline,
             GetContents(absl::StrCat("/proc/", pid, "/cmdline")));
@@ -2880,13 +2883,13 @@ TEST(ProcPidCmdline, SubprocessForkSameCmdline) {
 TEST(ProcPidCmdline, SubprocessSeekCmdline) {
   FileDescriptor fd;
   ASSERT_NO_ERRNO(WithSubprocess(
-      [&](int pid) -> PosixError {
+      [&](int pid) -> PosixErrorOr<void> {
         // Running. Open /proc/pid/cmdline.
         ASSIGN_OR_RETURN_ERRNO(
             fd, Open(absl::StrCat("/proc/", pid, "/cmdline"), O_RDONLY));
         return NoError();
       },
-      [&](int pid) -> PosixError {
+      [&](int pid) -> PosixErrorOr<void> {
         // Zombie, but seek should still succeed.
         int ret = lseek(fd.get(), 0x801, 0);
         if (ret < 0) {
@@ -2894,7 +2897,7 @@ TEST(ProcPidCmdline, SubprocessSeekCmdline) {
         }
         return NoError();
       },
-      [&](int pid) -> PosixError {
+      [&](int pid) -> PosixErrorOr<void> {
         // Exited.
         int ret = lseek(fd.get(), 0x801, 0);
         if (ret < 0) {
@@ -3170,9 +3173,9 @@ TEST(ProcPidFile, SubprocessExited) {
               SyscallFailsWithErrno(ESRCH));
 }
 
-PosixError DirContains(absl::string_view path,
-                       const std::vector<std::string>& expect,
-                       const std::vector<std::string>& exclude) {
+PosixErrorOr<void> DirContains(absl::string_view path,
+                               const std::vector<std::string>& expect,
+                               const std::vector<std::string>& exclude) {
   ASSIGN_OR_RETURN_ERRNO(auto listing, ListDir(path, false));
 
   for (auto& expected_entry : expect) {
@@ -3193,9 +3196,9 @@ PosixError DirContains(absl::string_view path,
   return NoError();
 }
 
-PosixError EventuallyDirContains(absl::string_view path,
-                                 const std::vector<std::string>& expect,
-                                 const std::vector<std::string>& exclude) {
+PosixErrorOr<void> EventuallyDirContains(
+    absl::string_view path, const std::vector<std::string>& expect,
+    const std::vector<std::string>& exclude) {
   constexpr int kRetryCount = 100;
   const absl::Duration kRetryDelay = absl::Milliseconds(100);
 
@@ -3340,7 +3343,7 @@ TEST(ProcTask, ChildTaskDir) {
                               TaskFiles({child1.Tid()}), {}));
 }
 
-PosixError VerifyPidDir(std::string path) {
+PosixErrorOr<void> VerifyPidDir(std::string path) {
   return DirContains(path, {"exe", "fd", "io", "maps", "ns", "stat", "status"},
                      {});
 }
@@ -4525,7 +4528,7 @@ TEST(ProcPid, FdOwnerFollowsSetuid) {
 TEST(Proc, GetdentsEnoent) {
   FileDescriptor fd;
   ASSERT_NO_ERRNO(WithSubprocess(
-      [&](int pid) -> PosixError {
+      [&](int pid) -> PosixErrorOr<void> {
         // Running.
         ASSIGN_OR_RETURN_ERRNO(fd, Open(absl::StrCat("/proc/", pid, "/task"),
                                         O_RDONLY | O_DIRECTORY));

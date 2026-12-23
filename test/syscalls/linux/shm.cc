@@ -60,7 +60,7 @@ PosixErrorOr<char*> Shmat(int shmid, const void* shmaddr, int shmflg) {
   return reinterpret_cast<char*>(addr);
 }
 
-PosixError Shmdt(const char* shmaddr) {
+PosixErrorOr<void> Shmdt(const char* shmaddr) {
   const int ret = shmdt(shmaddr);
   if (ret == -1) {
     return PosixError(errno, "shmdt() failed");

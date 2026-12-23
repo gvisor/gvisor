@@ -189,7 +189,7 @@ class GetdentsTest : public ::testing::Test {
   }
 
   // Seek to the start of the directory.
-  PosixError SeekStart() {
+  PosixErrorOr<void> SeekStart() {
     constexpr off_t kStartOfFile = 0;
     off_t offset = lseek(fd_.get(), kStartOfFile, SEEK_SET);
     if (offset < 0) {
@@ -203,10 +203,10 @@ class GetdentsTest : public ::testing::Test {
   }
 
   // Call getdents multiple times, reading all dirents and calling f on each.
-  // f has the type signature PosixError f(T*).
+  // f has the type signature PosixErrorOr<void> f(T*).
   // If f returns a non-OK error, so does ReadDirents.
   template <typename F>
-  PosixError ReadDirents(DirentBufferType* dirents, F const& f) {
+  PosixErrorOr<void> ReadDirents(DirentBufferType* dirents, F const& f) {
     int n;
     do {
       dirents->Reset();
@@ -564,7 +564,8 @@ TYPED_TEST(GetdentsTest, BoundaryStraddling) {
   }
 
   EXPECT_NO_ERRNO(this->ReadDirents(
-      &dirents, [&](typename TestFixture::LinuxDirentType* d) {
+      &dirents,
+      [&](typename TestFixture::LinuxDirentType* d) -> PosixErrorOr<void> {
         std::string name(d->d_name);
         if (name.empty()) {
           ADD_FAILURE() << "found phantom empty-name entry";

@@ -232,9 +232,9 @@ class SimpleSubprocess {
   pid_t pid() const { return pid_; }
 
   // Sends the child process the given value, receives an errno in response, and
-  // returns a PosixError corresponding to the received errno.
+  // returns the corresponding PosixError, or NoError() if the errno is 0.
   template <typename T>
-  PosixError Cmd(T val) {
+  PosixErrorOr<void> Cmd(T val) {
     if (WriteFd(sockfd_, &val, sizeof(val)) < 0) {
       return PosixError(errno, "write failed");
     }
@@ -242,12 +242,15 @@ class SimpleSubprocess {
   }
 
  private:
-  PosixError RecvErrno() {
+  PosixErrorOr<void> RecvErrno() {
     int resp_errno;
     if (ReadFd(sockfd_, &resp_errno, sizeof(resp_errno)) < 0) {
       return PosixError(errno, "read failed");
     }
-    return PosixError(resp_errno);
+    if (resp_errno != 0) {
+      return PosixError(resp_errno);
+    }
+    return NoError();
   }
 
   pid_t pid_ = -1;
@@ -644,28 +647,27 @@ TEST(PtraceTest, PrctlSetPtracer) {
   // its ancestors (i.e. us), or PR_SET_PTRACER_ANY, then tracer can trace it
   // (but not us).
 
-  ASSERT_THAT(tracee.Cmd(tracer.pid()), PosixErrorIs(0));
-  EXPECT_THAT(tracer.Cmd(tracee.pid()), PosixErrorIs(0));
+  ASSERT_NO_ERRNO(tracee.Cmd(tracer.pid()));
+  EXPECT_NO_ERRNO(tracer.Cmd(tracee.pid()));
   EXPECT_THAT(tracer.Cmd(gettid()), PosixErrorIs(EPERM));
 
-  ASSERT_THAT(tracee.Cmd(gettid()), PosixErrorIs(0));
-  EXPECT_THAT(tracer.Cmd(tracee.pid()), PosixErrorIs(0));
+  ASSERT_NO_ERRNO(tracee.Cmd(gettid()));
+  EXPECT_NO_ERRNO(tracer.Cmd(tracee.pid()));
   EXPECT_THAT(tracer.Cmd(gettid()), PosixErrorIs(EPERM));
 
-  ASSERT_THAT(tracee.Cmd(static_cast<pid_t>(PR_SET_PTRACER_ANY)),
-              PosixErrorIs(0));
-  EXPECT_THAT(tracer.Cmd(tracee.pid()), PosixErrorIs(0));
+  ASSERT_NO_ERRNO(tracee.Cmd(static_cast<pid_t>(PR_SET_PTRACER_ANY)));
+  EXPECT_NO_ERRNO(tracer.Cmd(tracee.pid()));
   EXPECT_THAT(tracer.Cmd(gettid()), PosixErrorIs(EPERM));
 
   // If tracee invokes PR_SET_PTRACER with pid 0, then tracer can no longer
   // trace it.
-  ASSERT_THAT(tracee.Cmd(0), PosixErrorIs(0));
+  ASSERT_NO_ERRNO(tracee.Cmd(0));
   EXPECT_THAT(tracer.Cmd(tracee.pid()), PosixErrorIs(EPERM));
 
   // If we invoke PR_SET_PTRACER with tracer's pid, then it can trace us (but
   // not our descendants).
   ASSERT_THAT(prctl(PR_SET_PTRACER, tracer.pid()), SyscallSucceeds());
-  EXPECT_THAT(tracer.Cmd(gettid()), PosixErrorIs(0));
+  EXPECT_NO_ERRNO(tracer.Cmd(gettid()));
   EXPECT_THAT(tracer.Cmd(tracee.pid()), PosixErrorIs(EPERM));
 
   // If we invoke PR_SET_PTRACER with pid 0, then tracer can no longer trace us.
@@ -677,8 +679,8 @@ TEST(PtraceTest, PrctlSetPtracer) {
   pid_t const our_tid = gettid();
   ScopedThread([&] {
     ASSERT_THAT(prctl(PR_SET_PTRACER, tracer.pid()), SyscallSucceeds());
-    EXPECT_THAT(tracer.Cmd(gettid()), PosixErrorIs(0));
-    EXPECT_THAT(tracer.Cmd(our_tid), PosixErrorIs(0));
+    EXPECT_NO_ERRNO(tracer.Cmd(gettid()));
+    EXPECT_NO_ERRNO(tracer.Cmd(our_tid));
 
     ASSERT_THAT(prctl(PR_SET_PTRACER, 0), SyscallSucceeds());
     EXPECT_THAT(tracer.Cmd(gettid()), PosixErrorIs(EPERM));

@@ -37,7 +37,6 @@
 #include <csignal>
 #include <cstdint>
 #include <ctime>
-#include <functional>
 #include <optional>
 #include <string>
 #include <utility>
@@ -74,7 +73,6 @@ using ::testing::AnyOf;
 using ::testing::Contains;
 using ::testing::Eq;
 using ::testing::Not;
-using SubprocessCallback = std::function<void()>;
 
 // Tests Unix98 pseudoterminals.
 //
@@ -1902,63 +1900,49 @@ class JobControlTest : public ::testing::Test {
     }
   }
 
-  PosixError RunInChild(SubprocessCallback childFunc) {
-    pid_t child = fork();
-    if (!child) {
-      childFunc();
-      _exit(0);
-    }
-    int wstatus;
-    if (waitpid(child, &wstatus, 0) != child) {
-      return PosixError(
-          errno, absl::StrCat("child failed with wait status: ", wstatus));
-    }
-    return PosixError(wstatus, "process returned");
-  }
-
   // Master and replica ends of the PTY. Non-blocking.
   FileDescriptor master_;
   FileDescriptor replica_;
 };
 
 TEST_F(JobControlTest, SetTTYMaster) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(master_.get(), TIOCSCTTY, 0));
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, SetTTY) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(ioctl(replica_.get(), TIOCSCTTY, 0) >= 0);
     // The second attempt setting the same terminal has to be no-op.
     TEST_PCHECK(ioctl(replica_.get(), TIOCSCTTY, 0) >= 0);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, SetTTYNonLeader) {
   // Fork a process that won't be the session leader.
-  auto res =
-      RunInChild([=]() { TEST_PCHECK(ioctl(replica_.get(), TIOCSCTTY, 0)); });
-  ASSERT_NO_ERRNO(res);
+  auto res = InForkedProcess(
+      [=]() { TEST_PCHECK(ioctl(replica_.get(), TIOCSCTTY, 0)); });
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, SetTTYBadArg) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 1));
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, SetTTYDifferentSession) {
   SKIP_IF(ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 1));
 
@@ -1976,7 +1960,7 @@ TEST_F(JobControlTest, SetTTYDifferentSession) {
     TEST_PCHECK(waitpid(grandchild, &gcwstatus, 0) == grandchild);
     TEST_PCHECK(gcwstatus == 0);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, ReleaseTTY) {
@@ -1999,16 +1983,16 @@ TEST_F(JobControlTest, ReleaseUnsetTTY) {
 }
 
 TEST_F(JobControlTest, ReleaseWrongTTY) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
     TEST_PCHECK(ioctl(master_.get(), TIOCNOTTY) < 0 && errno == ENOTTY);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, ReleaseTTYNonLeader) {
-  auto ret = RunInChild([=]() {
+  auto ret = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
 
@@ -2022,11 +2006,11 @@ TEST_F(JobControlTest, ReleaseTTYNonLeader) {
     TEST_PCHECK(waitpid(grandchild, &wstatus, 0) == grandchild);
     TEST_PCHECK(wstatus == 0);
   });
-  ASSERT_NO_ERRNO(ret);
+  ASSERT_THAT(ret, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, ReleaseTTYDifferentSession) {
-  auto ret = RunInChild([=]() {
+  auto ret = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
 
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
@@ -2043,7 +2027,7 @@ TEST_F(JobControlTest, ReleaseTTYDifferentSession) {
     TEST_PCHECK(waitpid(grandchild, &wstatus, 0) == grandchild);
     TEST_PCHECK(wstatus == 0);
   });
-  ASSERT_NO_ERRNO(ret);
+  ASSERT_THAT(ret, IsPosixErrorOkAndHolds(0));
 }
 
 // Used by the child process spawned in ReleaseTTYSignals to track received
@@ -2144,7 +2128,7 @@ TEST_F(JobControlTest, ControllingProcessPersistsAfterChildExists) {
 
   // Fork a child, which does nothing and exits. We expect that this process
   // is still the controlling process, so is capable of receiving signals.
-  ASSERT_NO_ERRNO(RunInChild([=]() {}));
+  ASSERT_THAT(InForkedProcess([=]() {}), IsPosixErrorOkAndHolds(0));
 
   // Install handler for SIGINT.
   received2 = 0;
@@ -2184,7 +2168,7 @@ TEST_F(JobControlTest, ControllingProcessPersistsAfterChildExists) {
 }
 
 TEST_F(JobControlTest, GetForegroundProcessGroup) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     pid_t pid, foreground_pgid;
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 1));
@@ -2192,7 +2176,7 @@ TEST_F(JobControlTest, GetForegroundProcessGroup) {
     TEST_PCHECK((pid = getpid()) >= 0);
     TEST_PCHECK(pid == foreground_pgid);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 // Returns the tty_nr and tpgid fields of /proc/self/stat.
@@ -2223,7 +2207,7 @@ TEST_F(JobControlTest, ProcStatControllingTTY) {
   ASSERT_THAT(fstat(replica_.get(), &st), SyscallSucceeds());
   const int want_tty_nr = NewEncodeDev(st.st_rdev);
 
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
     auto fields = ProcSelfStatTTY();
@@ -2250,7 +2234,7 @@ TEST_F(JobControlTest, ProcStatControllingTTY) {
     TEST_PCHECK(!kill(child, SIGKILL));
     TEST_PCHECK(waitpid(child, nullptr, 0) == child);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 // Setting the master as the controlling terminal makes the replica the
@@ -2260,7 +2244,7 @@ TEST_F(JobControlTest, ProcStatControllingTTYMaster) {
   ASSERT_THAT(fstat(replica_.get(), &st), SyscallSucceeds());
   const int want_tty_nr = NewEncodeDev(st.st_rdev);
 
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(master_.get(), TIOCSCTTY, 0));
     auto fields = ProcSelfStatTTY();
@@ -2268,11 +2252,11 @@ TEST_F(JobControlTest, ProcStatControllingTTYMaster) {
     TEST_CHECK(fields.ValueOrDie().first == want_tty_nr);
     TEST_CHECK(fields.ValueOrDie().second == getpgid(0));
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, ProcStatNoControllingTTY) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     // A new session has no controlling terminal.
     TEST_PCHECK(setsid() >= 0);
     auto fields = ProcSelfStatTTY();
@@ -2280,7 +2264,7 @@ TEST_F(JobControlTest, ProcStatNoControllingTTY) {
     TEST_CHECK(fields.ValueOrDie().first == 0);
     TEST_CHECK(fields.ValueOrDie().second == -1);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, GetForegroundProcessGroupNonControlling) {
@@ -2291,7 +2275,7 @@ TEST_F(JobControlTest, GetForegroundProcessGroupNonControlling) {
 }
 
 TEST_F(JobControlTest, GetSessionId) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
 
@@ -2304,7 +2288,7 @@ TEST_F(JobControlTest, GetSessionId) {
     TEST_PCHECK(!ioctl(master_.get(), TIOCGSID, &master_sid));
     TEST_PCHECK(master_sid == sid);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, GetSessionIdNonControlling) {
@@ -2370,7 +2354,7 @@ TEST_F(JobControlTest, GetSessionIdMasterOutsideSession) {
 // the caller lead the session, so a non-leader member of the session can read
 // the session ID too.
 TEST_F(JobControlTest, GetSessionIdNonLeader) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
     pid_t sid = getsid(0);
@@ -2394,13 +2378,13 @@ TEST_F(JobControlTest, GetSessionIdNonLeader) {
     TEST_PCHECK(waitpid(grandchild, &gcwstatus, 0) == grandchild);
     TEST_PCHECK(gcwstatus == 0);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 // Giving up the controlling terminal clears the terminal's session, so
 // TIOCGSID fails on both ends afterwards.
 TEST_F(JobControlTest, GetSessionIdAfterRelease) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     // TIOCNOTTY sends SIGHUP to the foreground process group, which is ours.
     struct sigaction sa = {};
     sa.sa_handler = SIG_IGN;
@@ -2416,7 +2400,7 @@ TEST_F(JobControlTest, GetSessionIdAfterRelease) {
     TEST_PCHECK(ioctl(replica_.get(), TIOCGSID, &sid) < 0 && errno == ENOTTY);
     TEST_PCHECK(ioctl(master_.get(), TIOCGSID, &sid) < 0 && errno == ENOTTY);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 // This test:
@@ -2425,7 +2409,7 @@ TEST_F(JobControlTest, GetSessionIdAfterRelease) {
 // - sets that child as the foreground process group
 // - kills its child and sets itself as the foreground process group.
 TEST_F(JobControlTest, SetForegroundProcessGroup) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
 
@@ -2467,13 +2451,13 @@ TEST_F(JobControlTest, SetForegroundProcessGroup) {
     TEST_PCHECK((pgid = getpgid(0)) >= 0);
     TEST_PCHECK(!tcsetpgrp(replica_.get(), pgid));
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 // This test verifies if a SIGTTOU signal is sent to the calling process's group
 // when tcsetpgrp is called by a background process
 TEST_F(JobControlTest, SetForegroundProcessGroupSIGTTOUBackground) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
     pid_t grandchild = fork();
@@ -2494,13 +2478,13 @@ TEST_F(JobControlTest, SetForegroundProcessGroupSIGTTOUBackground) {
     TEST_PCHECK(tcgetpgrp(replica_.get()) == getpid());
     EXPECT_THAT(kill(grandchild, SIGKILL), SyscallSucceeds());
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 // This test verifies that a SIGTTOU signal is not delivered to
 // a background process which calls tcsetpgrp and is ignoring SIGTTOU
 TEST_F(JobControlTest, SetForegroundProcessGroupSIGTTOUIgnored) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
     pid_t grandchild = fork();
@@ -2523,13 +2507,13 @@ TEST_F(JobControlTest, SetForegroundProcessGroupSIGTTOUIgnored) {
     TEST_PCHECK(WSTOPSIG(wstatus) != SIGTTOU);
     TEST_PCHECK(WIFEXITED(wstatus));
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 // This test verifies that a SIGTTOU signal is not delivered to
 // a background process which calls tcsetpgrp and is blocking SIGTTOU
 TEST_F(JobControlTest, SetForegroundProcessGroupSIGTTOUBlocked) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
     pid_t grandchild = fork();
@@ -2559,7 +2543,7 @@ TEST_F(JobControlTest, SetForegroundProcessGroupSIGTTOUBlocked) {
     TEST_PCHECK(waitpid(grandchild, &wstatus, WSTOPPED) == grandchild);
     TEST_PCHECK(WSTOPSIG(wstatus) != SIGTTOU);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, SetForegroundProcessGroupWrongTTY) {
@@ -2569,18 +2553,18 @@ TEST_F(JobControlTest, SetForegroundProcessGroupWrongTTY) {
 }
 
 TEST_F(JobControlTest, SetForegroundProcessGroupNegPgid) {
-  auto ret = RunInChild([=]() {
+  auto ret = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
 
     pid_t pid = -1;
     TEST_PCHECK(ioctl(replica_.get(), TIOCSPGRP, &pid) && errno == EINVAL);
   });
-  ASSERT_NO_ERRNO(ret);
+  ASSERT_THAT(ret, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, SetForegroundProcessGroupEmptyProcessGroup) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
 
@@ -2599,11 +2583,11 @@ TEST_F(JobControlTest, SetForegroundProcessGroupEmptyProcessGroup) {
     TEST_PCHECK(ioctl(replica_.get(), TIOCSPGRP, &grandchild) != 0 &&
                 errno == ESRCH);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, SetForegroundProcessGroupDifferentSession) {
-  auto ret = RunInChild([=]() {
+  auto ret = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(!ioctl(replica_.get(), TIOCSCTTY, 0));
 
@@ -2639,17 +2623,17 @@ TEST_F(JobControlTest, SetForegroundProcessGroupDifferentSession) {
     TEST_PCHECK(WIFEXITED(wstatus));
     TEST_PCHECK(!WEXITSTATUS(wstatus));
   });
-  ASSERT_NO_ERRNO(ret);
+  ASSERT_THAT(ret, IsPosixErrorOkAndHolds(0));
 }
 
 TEST_F(JobControlTest, SetGetSession) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     pid_t sid = setsid();
     TEST_PCHECK(sid >= 0);
     TEST_PCHECK(getsid(0) == sid);
     TEST_PCHECK(getpid() == sid);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 }
 
 // Verify that we don't hang when creating a new session from an orphaned
@@ -2691,17 +2675,17 @@ TEST_F(JobControlTest, OrphanRegression) {
 //
 // Regression test for https://github.com/gvisor/gvisor/issues/9642.
 TEST_F(JobControlTest, ReuseControllingTTYAfterExit) {
-  auto res = RunInChild([=]() {
+  auto res = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(ioctl(replica_.get(), TIOCSCTTY, 0) >= 0);
   });
-  ASSERT_NO_ERRNO(res);
+  ASSERT_THAT(res, IsPosixErrorOkAndHolds(0));
 
-  auto res2 = RunInChild([=]() {
+  auto res2 = InForkedProcess([=]() {
     TEST_PCHECK(setsid() >= 0);
     TEST_PCHECK(ioctl(replica_.get(), TIOCSCTTY, 0) >= 0);
   });
-  ASSERT_NO_ERRNO(res2);
+  ASSERT_THAT(res2, IsPosixErrorOkAndHolds(0));
 }
 
 // TCSBRK ioctl should succeed on both master and replica PTY ends.

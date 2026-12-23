@@ -118,7 +118,7 @@ PosixErrorOr<PosixQueue> MqOpen(std::string name, int oflag, mode_t mode,
 }
 
 // MqUnlink wraps mq_unlink(2).
-PosixError MqUnlink(std::string name) {
+PosixErrorOr<void> MqUnlink(std::string name) {
   int err = mq_unlink(name.c_str());
   if (err == -1) {
     return PosixError(errno, absl::StrFormat("mq_unlink(%s)", name.c_str()));
@@ -127,7 +127,7 @@ PosixError MqUnlink(std::string name) {
 }
 
 // MqClose wraps mq_close(2).
-PosixError MqClose(mqd_t fd) {
+PosixErrorOr<void> MqClose(mqd_t fd) {
   int err = mq_close(fd);
   if (err == -1) {
     return PosixError(errno, absl::StrFormat("mq_close(%d)", fd));
