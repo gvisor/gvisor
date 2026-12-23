@@ -67,8 +67,8 @@ PosixErrorOr<TempPath> CreateDirectory(int count,
   return std::move(dir);
 }
 
-PosixError CleanupDirectory(const TempPath& dir,
-                            std::vector<std::string>* files) {
+PosixErrorOr<void> CleanupDirectory(const TempPath& dir,
+                                    std::vector<std::string>* files) {
   ASSIGN_OR_RETURN_ERRNO(FileDescriptor dfd,
                          Open(dir.path(), O_RDONLY | O_DIRECTORY));
 

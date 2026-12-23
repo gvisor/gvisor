@@ -37,7 +37,7 @@ class Cgroup {
   uint64_t id() const { return id_; }
 
   // Deletes the current cgroup represented by this object.
-  PosixError Delete();
+  PosixErrorOr<void> Delete();
 
   const std::string& Path() const { return cgroup_path_; }
 
@@ -67,21 +67,21 @@ class Cgroup {
   PosixErrorOr<int64_t> ReadIntegerControlFile(absl::string_view name) const;
 
   // Writes a string to a cgroup control file.
-  PosixError WriteControlFile(absl::string_view name,
-                              absl::string_view value) const;
+  PosixErrorOr<void> WriteControlFile(absl::string_view name,
+                                      absl::string_view value) const;
 
   // Writes an integer value to a cgroup control file.
-  PosixError WriteIntegerControlFile(absl::string_view name,
-                                     int64_t value) const;
+  PosixErrorOr<void> WriteIntegerControlFile(absl::string_view name,
+                                             int64_t value) const;
 
   // Waits for a control file's value to change.
-  PosixError PollControlFileForChange(absl::string_view name,
-                                      absl::Duration timeout) const;
+  PosixErrorOr<void> PollControlFileForChange(absl::string_view name,
+                                              absl::Duration timeout) const;
 
   // Waits for a control file's value to change after calling body.
-  PosixError PollControlFileForChangeAfter(absl::string_view name,
-                                           absl::Duration timeout,
-                                           std::function<void()> body) const;
+  PosixErrorOr<void> PollControlFileForChangeAfter(
+      absl::string_view name, absl::Duration timeout,
+      std::function<void()> body) const;
 
   // Returns the thread ids of the leaders of thread groups managed by this
   // cgroup.
@@ -91,17 +91,17 @@ class Cgroup {
 
   // ContainsCallingProcess checks whether the calling process is part of the
   // cgroup.
-  PosixError ContainsCallingProcess() const;
+  PosixErrorOr<void> ContainsCallingProcess() const;
 
   // ContainsCallingThread checks whether the calling thread is part of the
   // cgroup.
-  PosixError ContainsCallingThread() const;
+  PosixErrorOr<void> ContainsCallingThread() const;
 
   // Moves process with the specified pid to this cgroup.
-  PosixError Enter(pid_t pid) const;
+  PosixErrorOr<void> Enter(pid_t pid) const;
 
   // Moves thread with the specified pid to this cgroup.
-  PosixError EnterThread(pid_t pid) const;
+  PosixErrorOr<void> EnterThread(pid_t pid) const;
 
  private:
   Cgroup(absl::string_view path, absl::string_view mountpoint);
@@ -125,7 +125,7 @@ class Mounter {
 
   PosixErrorOr<Cgroup> MountCgroup2fs(const std::string& mopts = "");
 
-  PosixError Unmount(const Cgroup& c);
+  PosixErrorOr<void> Unmount(const Cgroup& c);
 
   void release(const Cgroup& c);
 

@@ -205,8 +205,8 @@ MountOptionals() {
     std::vector<std::string_view> tags = absl::StrSplit(e.optional, ' ');
 
     for (std::string_view tag : tags) {
-      PosixError err = ParseOptionalTag(tag, &opt);
-      if (!err.ok()) return err;
+      PosixErrorOr<void> err = ParseOptionalTag(tag, &opt);
+      if (!err.ok()) return err.error();
     }
     if (optionals.contains(e.mount_point)) {
       optionals[e.mount_point].push_back(opt);
@@ -217,14 +217,14 @@ MountOptionals() {
   return optionals;
 }
 
-PosixError ParseOptionalTag(std::string_view tag, MountOptional* opt) {
+PosixErrorOr<void> ParseOptionalTag(std::string_view tag, MountOptional* opt) {
   std::vector<absl::string_view> key_value =
       absl::StrSplit(absl::string_view(tag.data(), tag.size()), ':');
   if (key_value.size() == 1 && key_value[0] == "unbindable") {
     opt->unbindable = true;
-    return PosixError(0);
+    return NoError();
   }
-  if (key_value.size() != 2) return PosixError(0);
+  if (key_value.size() != 2) return NoError();
   if (key_value[0] == "shared") {
     if (!absl::SimpleAtoi(key_value[1], &opt->shared))
       return PosixError(EINVAL,
@@ -238,7 +238,7 @@ PosixError ParseOptionalTag(std::string_view tag, MountOptional* opt) {
       return PosixError(EINVAL,
                         "could not parse propagate_from in optional string");
   }
-  return PosixError(0);
+  return NoError();
 }
 
 }  // namespace testing

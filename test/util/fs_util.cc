@@ -53,7 +53,7 @@ namespace gvisor {
 namespace testing {
 
 namespace {
-PosixError WriteContentsToFD(int fd, absl::string_view contents) {
+PosixErrorOr<void> WriteContentsToFD(int fd, absl::string_view contents) {
   int written = 0;
   while (static_cast<absl::string_view::size_type>(written) < contents.size()) {
     int wrote = write(fd, contents.data() + written, contents.size() - written);
@@ -165,7 +165,7 @@ PosixErrorOr<bool> IsDirectory(absl::string_view path) {
   return false;
 }
 
-PosixError Delete(absl::string_view path) {
+PosixErrorOr<void> Delete(absl::string_view path) {
   int res = unlink(std::string(path).c_str());
   if (res < 0) {
     return PosixError(errno, absl::StrCat("unlink ", path));
@@ -174,7 +174,7 @@ PosixError Delete(absl::string_view path) {
   return NoError();
 }
 
-PosixError Truncate(absl::string_view path, int length) {
+PosixErrorOr<void> Truncate(absl::string_view path, int length) {
   int res = truncate(std::string(path).c_str(), length);
   if (res < 0) {
     return PosixError(errno,
@@ -184,7 +184,7 @@ PosixError Truncate(absl::string_view path, int length) {
   return NoError();
 }
 
-PosixError Chmod(absl::string_view path, int mode) {
+PosixErrorOr<void> Chmod(absl::string_view path, int mode) {
   int res = chmod(std::string(path).c_str(), mode);
   if (res < 0) {
     return PosixError(errno, absl::StrCat("chmod ", path));
@@ -193,8 +193,8 @@ PosixError Chmod(absl::string_view path, int mode) {
   return NoError();
 }
 
-PosixError MknodAt(const FileDescriptor& dfd, absl::string_view path, int mode,
-                   dev_t dev) {
+PosixErrorOr<void> MknodAt(const FileDescriptor& dfd, absl::string_view path,
+                           int mode, dev_t dev) {
   int res = mknodat(dfd.get(), std::string(path).c_str(), mode, dev);
   if (res < 0) {
     return PosixError(errno, absl::StrCat("mknod ", path));
@@ -203,7 +203,7 @@ PosixError MknodAt(const FileDescriptor& dfd, absl::string_view path, int mode,
   return NoError();
 }
 
-PosixError Unlink(absl::string_view path) {
+PosixErrorOr<void> Unlink(absl::string_view path) {
   int res = unlink(std::string(path).c_str());
   if (res < 0) {
     return PosixError(errno, absl::StrCat("unlink ", path));
@@ -211,8 +211,8 @@ PosixError Unlink(absl::string_view path) {
   return NoError();
 }
 
-PosixError UnlinkAt(const FileDescriptor& dfd, absl::string_view path,
-                    int flags) {
+PosixErrorOr<void> UnlinkAt(const FileDescriptor& dfd, absl::string_view path,
+                            int flags) {
   int res = unlinkat(dfd.get(), std::string(path).c_str(), flags);
   if (res < 0) {
     return PosixError(errno, absl::StrCat("unlink ", path));
@@ -221,7 +221,7 @@ PosixError UnlinkAt(const FileDescriptor& dfd, absl::string_view path,
   return NoError();
 }
 
-PosixError Mkdir(absl::string_view path, int mode) {
+PosixErrorOr<void> Mkdir(absl::string_view path, int mode) {
   int res = mkdir(std::string(path).c_str(), mode);
   if (res < 0) {
     return PosixError(errno,
@@ -231,7 +231,7 @@ PosixError Mkdir(absl::string_view path, int mode) {
   return NoError();
 }
 
-PosixError Rmdir(absl::string_view path) {
+PosixErrorOr<void> Rmdir(absl::string_view path) {
   int res = rmdir(std::string(path).c_str());
   if (res < 0) {
     return PosixError(errno, absl::StrCat("rmdir ", path));
@@ -240,7 +240,8 @@ PosixError Rmdir(absl::string_view path) {
   return NoError();
 }
 
-PosixError SetContents(absl::string_view path, absl::string_view contents) {
+PosixErrorOr<void> SetContents(absl::string_view path,
+                               absl::string_view contents) {
   ASSIGN_OR_RETURN_ERRNO(bool exists, Exists(path));
   if (!exists) {
     return PosixError(
@@ -253,14 +254,14 @@ PosixError SetContents(absl::string_view path, absl::string_view contents) {
 
 // Create a file with the given contents (if it does not already exist with the
 // given mode) and then set the contents.
-PosixError CreateWithContents(absl::string_view path,
-                              absl::string_view contents, int mode) {
+PosixErrorOr<void> CreateWithContents(absl::string_view path,
+                                      absl::string_view contents, int mode) {
   ASSIGN_OR_RETURN_ERRNO(
       auto fd, Open(std::string(path), O_WRONLY | O_CREAT | O_TRUNC, mode));
   return WriteContentsToFD(fd.get(), contents);
 }
 
-PosixError GetContents(absl::string_view path, std::string* output) {
+PosixErrorOr<void> GetContents(absl::string_view path, std::string* output) {
   ASSIGN_OR_RETURN_ERRNO(auto fd, Open(std::string(path), O_RDONLY));
   output->clear();
 
@@ -280,7 +281,7 @@ PosixErrorOr<std::string> GetContentsFD(int fd) {
   return ret;
 }
 
-PosixError GetContentsFD(int fd, std::string* output) {
+PosixErrorOr<void> GetContentsFD(int fd, std::string* output) {
   // Keep reading until we hit an EOF or an error.
   while (true) {
     char buf[16 * 1024] = {};  // Read in 16KB chunks.
@@ -311,7 +312,7 @@ PosixErrorOr<std::string> ReadLink(absl::string_view path) {
   return std::string(buf, ret);
 }
 
-PosixError WalkTree(
+PosixErrorOr<void> WalkTree(
     absl::string_view path, bool recursive,
     const std::function<void(absl::string_view, const struct stat&)>& cb) {
   DIR* dir = opendir(std::string(path).c_str());
@@ -392,9 +393,9 @@ PosixErrorOr<std::vector<std::string>> ListDir(absl::string_view abspath,
   return files;
 }
 
-PosixError DirContains(absl::string_view path,
-                       const std::vector<std::string>& expect,
-                       const std::vector<std::string>& exclude) {
+PosixErrorOr<void> DirContains(absl::string_view path,
+                               const std::vector<std::string>& expect,
+                               const std::vector<std::string>& exclude) {
   ASSIGN_OR_RETURN_ERRNO(auto listing, ListDir(path, false));
 
   for (auto& expected_entry : expect) {
@@ -414,9 +415,9 @@ PosixError DirContains(absl::string_view path,
   return NoError();
 }
 
-PosixError EventuallyDirContains(absl::string_view path,
-                                 const std::vector<std::string>& expect,
-                                 const std::vector<std::string>& exclude) {
+PosixErrorOr<void> EventuallyDirContains(
+    absl::string_view path, const std::vector<std::string>& expect,
+    const std::vector<std::string>& exclude) {
   constexpr int kRetryCount = 100;
   const absl::Duration kRetryDelay = absl::Milliseconds(100);
 
@@ -434,8 +435,9 @@ PosixError EventuallyDirContains(absl::string_view path,
                     "Timed out while waiting for directory to contain files ");
 }
 
-PosixError RecursivelyDelete(absl::string_view path, int* undeleted_dirs,
-                             int* undeleted_files) {
+PosixErrorOr<void> RecursivelyDelete(absl::string_view path,
+                                     int* undeleted_dirs,
+                                     int* undeleted_files) {
   ASSIGN_OR_RETURN_ERRNO(bool exists, Exists(path));
   if (!exists) {
     return PosixError(ENOENT, absl::StrCat(path, " does not exist"));
@@ -467,7 +469,7 @@ PosixError RecursivelyDelete(absl::string_view path, int* undeleted_dirs,
                   });
 }
 
-PosixError RecursivelyCreateDir(absl::string_view path) {
+PosixErrorOr<void> RecursivelyCreateDir(absl::string_view path) {
   if (path.empty() || path == "/") {
     return PosixError(EINVAL, "Cannot create root!");
   }
@@ -505,9 +507,7 @@ PosixErrorOr<std::string> MakeAbsolute(absl::string_view filename,
   if (!base.empty()) {
     actual_base = std::string(base);
   } else {
-    auto cwd_or = GetCWD();
-    RETURN_IF_ERRNO(cwd_or.error());
-    actual_base = cwd_or.ValueOrDie();
+    ASSIGN_OR_RETURN_ERRNO(actual_base, GetCWD());
   }
 
   // Reverse iterate removing trailing slashes, effectively right trim '/'.
@@ -747,7 +747,8 @@ PosixErrorOr<bool> IsGoferfs(const std::string& path) {
 }
 #endif  // __linux__
 
-PosixError CheckSameFile(const FileDescriptor& fd1, const FileDescriptor& fd2) {
+PosixErrorOr<void> CheckSameFile(const FileDescriptor& fd1,
+                                 const FileDescriptor& fd2) {
   struct stat stat_result1, stat_result2;
   int res = fstat(fd1.get(), &stat_result1);
   if (res < 0) {

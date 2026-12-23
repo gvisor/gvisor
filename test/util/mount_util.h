@@ -113,7 +113,7 @@ MountOptionals();
 
 // ParseOptionalTag is a helper that parses a single entry in a mount's
 // set of optional tags.
-PosixError ParseOptionalTag(std::string_view tag, MountOptional* opt);
+PosixErrorOr<void> ParseOptionalTag(std::string_view tag, MountOptional* opt);
 
 }  // namespace testing
 }  // namespace gvisor
