@@ -1215,14 +1215,15 @@ class FuseCreateTest : public ::testing::Test {
                                              mount_opts, /*umountflags=*/0));
     ASSERT_NO_FATAL_FAILURE(FuseInit(fd.get()));
     stop_fd_ = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_CLOEXEC));
-    server_ = std::make_unique<ScopedThread>([this, server_fd = fd.release()] {
-      RunFuseServer(server_fd, stop_fd_.get(),
-                    [this](int fd, const fuse_in_header& in) {
-                      absl::MutexLock lock(mu_);
-                      Respond(fd, in);
-                      return true;
-                    });
-    });
+    server_ =
+        std::make_unique<ScopedThread<>>([this, server_fd = fd.release()] {
+          RunFuseServer(server_fd, stop_fd_.get(),
+                        [this](int fd, const fuse_in_header& in) {
+                          absl::MutexLock lock(mu_);
+                          Respond(fd, in);
+                          return true;
+                        });
+        });
     // Refresh the root directory's attributes so its owner matches uid/gid
     // even in user namespaces where UID/GID 0 is unmapped.
     struct stat st = {};
@@ -1462,7 +1463,7 @@ class FuseCreateTest : public ::testing::Test {
   TempPath mount_point_;
   Cleanup mount_;
   FileDescriptor stop_fd_;
-  std::unique_ptr<ScopedThread> server_;
+  std::unique_ptr<ScopedThread<>> server_;
 
   absl::Mutex mu_;
   uint64_t next_node_id_ ABSL_GUARDED_BY(mu_) = 2;

@@ -364,12 +364,12 @@ TEST(Processes, ThousandsOfThreads) {
   const DisableSave ds;  // Too many syscalls.
   const int kThreadCount = 1000;
   const int kSyscallsPerThread = 1000;
-  std::unique_ptr<ScopedThread> threads[kThreadCount];
+  std::unique_ptr<ScopedThread<>> threads[kThreadCount];
   int pipe_fds[2];
   ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
 
   for (int i = 0; i < kThreadCount; i++) {
-    threads[i] = std::make_unique<ScopedThread>([&pipe_fds]() {
+    threads[i] = std::make_unique<ScopedThread<>>([&pipe_fds]() {
       char c;
       EXPECT_THAT(ReadFd(pipe_fds[0], &c, 1), SyscallSucceedsWithValue(0));
       for (int j = 0; j < kSyscallsPerThread; j++) {
