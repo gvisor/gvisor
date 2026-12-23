@@ -119,6 +119,61 @@ func TestSpecMountNormalization(t *testing.T) {
 	}
 }
 
+func TestSpecHostBinaryMounts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []sandbox.Option
+		want bool
+	}{
+		{name: "default", want: true},
+		{name: "without", opts: []sandbox.Option{sandbox.WithoutHostBinaryMounts()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := sandbox.DebugSpec(tc.opts...)
+			if err != nil {
+				t.Fatalf("DebugSpec failed: %v", err)
+			}
+			mounts := make(map[string]specs.Mount)
+			for _, m := range spec.Mounts {
+				mounts[m.Destination] = m
+			}
+			for _, dir := range []string{"/bin", "/usr", "/lib", "/lib64", "/etc/alternatives"} {
+				// Only the directories that exist on the host are mounted.
+				_, statErr := os.Stat(dir)
+				m, ok := mounts[dir]
+				if want := tc.want && statErr == nil; ok != want {
+					t.Errorf("mount of %s in spec: %t, want %t", dir, ok, want)
+				}
+				if !ok {
+					continue
+				}
+				wantOpts := []string{"rbind", "ro", "nosuid", "nodev"}
+				if dir == "/etc/alternatives" {
+					wantOpts = []string{"rbind", "ro"}
+				}
+				if m.Type != "bind" || m.Source != dir || !slices.Equal(m.Options, wantOpts) {
+					t.Errorf("mount of %s = %+v, want a bind of %s with options %v", dir, m, dir, wantOpts)
+				}
+			}
+		})
+	}
+}
+
+// TestSpecInit checks that the init process is the program that New passes
+// to runsc, so that the spec has no mount for it.
+func TestSpecInit(t *testing.T) {
+	spec, err := sandbox.DebugSpec(sandbox.WithoutHostBinaryMounts(), sandbox.WithoutLinuxSystemMounts())
+	if err != nil {
+		t.Fatalf("DebugSpec failed: %v", err)
+	}
+	if want := []string{"sandboxexec-init"}; !slices.Equal(spec.Process.Args, want) {
+		t.Errorf("spec.Process.Args = %q, want %q", spec.Process.Args, want)
+	}
+	if len(spec.Mounts) != 0 {
+		t.Errorf("spec.Mounts = %+v, want none", spec.Mounts)
+	}
+}
+
 func TestSpecEnv(t *testing.T) {
 	spec, err := sandbox.DebugSpec(sandbox.WithEnv("TEST_VAR=A", "TEST_VAR=B"))
 	if err != nil {
