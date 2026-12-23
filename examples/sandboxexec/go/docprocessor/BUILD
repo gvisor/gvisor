@@ -17,8 +17,13 @@ go_test(
     srcs = ["docprocessor_test.go"],
     data = ["//:release"],
     embed = [":docprocessor"],
-    # runsc creates namespaces and cgroups for its sandboxes.
-    privileged = True,
+    # As an unprivileged user, sandboxexec runs rootless runsc, which creates
+    # user namespaces.
+    namespaces = True,
     tags = ["nogotsan"],
-    deps = ["//pkg/test/testutil"],
+    deps = [
+        "//pkg/test/testutil",
+        "//sandboxexec/sandbox",
+        "//test/busybox",
+    ],
 )
