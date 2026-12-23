@@ -197,6 +197,7 @@ go_library(
         "//pkg/bitmap",
         "//pkg/context",
         "//pkg/errors/linuxerr",
+        "//pkg/fsutil",
         "//pkg/gohacks",
         "//pkg/goid",
         "//pkg/hostarch",
