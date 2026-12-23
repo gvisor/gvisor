@@ -16,6 +16,7 @@ package sandbox
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -24,10 +25,6 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
-
-// defaultInitArgs is the placeholder init that keeps the sandbox alive for
-// Exec calls.
-var defaultInitArgs = []string{"/bin/sleep", "infinity"}
 
 // baseEnv is prepended to the process environment unless SkipBaseEnv is set.
 var baseEnv = []string{"PATH=/bin:/usr/bin:/usr/local/bin"}
@@ -288,8 +285,11 @@ func newSpec(cfg bundleConfig) (*specs.Spec, error) {
 			Readonly: cfg.RootReadonly,
 		},
 		Process: &specs.Process{
-			User:         user,
-			Args:         defaultInitArgs,
+			User: user,
+			// runsc runs the file that initFile returns, so Args[0] does
+			// not select the program. It sets only /proc/[pid]/cmdline, not
+			// /proc/[pid]/comm.
+			Args:         []string{"sandboxexec-init"},
 			Cwd:          cfg.WorkingDir,
 			Capabilities: cfg.Capabilities,
 		},
@@ -347,6 +347,25 @@ func newSpec(cfg bundleConfig) (*specs.Spec, error) {
 	return spec, nil
 }
 
+// makeRootfs creates the directory dir. If it exists, makeRootfs keeps it and
+// its mode.
+func makeRootfs(dir string) error {
+	if err := os.Mkdir(dir, 0755); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+				return nil
+			}
+		}
+		return err
+	}
+	// Mkdir applies the umask, so set the mode explicitly: any user of the
+	// sandbox must be able to look up paths in the root.
+	if err := os.Chmod(dir, 0755); err != nil {
+		return errors.Join(err, os.Remove(dir))
+	}
+	return nil
+}
+
 // newBundle creates an OCI bundle on the fly with the given configuration and
 // returns its directory.
 func newBundle(cfg bundleConfig) (string, error) {
@@ -382,7 +401,7 @@ func newBundle(cfg bundleConfig) (string, error) {
 		return "", fmt.Errorf("failed to write config.json: %w", err)
 	}
 	if cfg.RootPath == "" {
-		if err := os.MkdirAll(filepath.Join(bundleDir, defaultRootfsDir), 0755); err != nil {
+		if err := makeRootfs(filepath.Join(bundleDir, defaultRootfsDir)); err != nil {
 			os.Remove(configPath)
 			return "", fmt.Errorf("failed to create bundle directories: %w", err)
 		}

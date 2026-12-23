@@ -32,6 +32,9 @@ import (
 // mounts do not include /tmp.
 var tmpfsMount = sandbox.Mount{Type: sandbox.MountTypeTmpfs, Source: "tmpfs", Destination: "/tmp"}
 
+// extraOptions are added to the options of each sandbox.
+var extraOptions []sandbox.Option
+
 // ProcessConfig holds the runtime configuration for a document transformation run.
 type ProcessConfig struct {
 	InputDir    string        // Host directory mounted read-only at /input.
@@ -106,6 +109,7 @@ func ProcessDocuments(ctx context.Context, cfg ProcessConfig) error {
 		}
 		opts = append(opts, sandbox.WithSnapshot(snap))
 	}
+	opts = append(opts, extraOptions...)
 
 	sb, err := sandbox.New(ctx, opts...)
 	if err != nil {
@@ -145,7 +149,7 @@ func WarmSnapshot(ctx context.Context, storageDir string) error {
 		return fmt.Errorf("failed to create snapshot storage: %w", err)
 	}
 
-	sb, err := sandbox.New(ctx, sandbox.WithMount(tmpfsMount))
+	sb, err := sandbox.New(ctx, append([]sandbox.Option{sandbox.WithMount(tmpfsMount)}, extraOptions...)...)
 	if err != nil {
 		return fmt.Errorf("failed to launch base sandbox: %w", err)
 	}
