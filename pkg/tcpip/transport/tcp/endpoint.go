@@ -3586,7 +3586,7 @@ func (e *Endpoint) computeTCPSendBufferSize() int64 {
 	// that the sender can send upto #SndCwnd segments and the send buffer
 	// size should be set to SndCwnd*MSS to accommodate sending of all the
 	// segments.
-	newSndBufSz := int64(numSeg * curMSS * packetOverheadFactor)
+	newSndBufSz := int64(numSeg) * int64(curMSS) * packetOverheadFactor
 	if newSndBufSz < curSndBufSz {
 		return curSndBufSz
 	}
