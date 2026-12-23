@@ -1,0 +1,33 @@
+Check that V8 reports a named JavaScript sample. The pinned test
+waits for the old LazyCompile label or an UNKNOWN row. The Clang
+image can account for all samples, so a correct profile can match
+neither condition. Keep work to sample after JIT optimization by
+carrying each batch's result into the next batch.
+
+https://github.com/tamird/gvisor/actions/runs/50920644286
+
+diff --git a/test/tick-processor/test-tick-processor-unknown.js b/test/tick-processor/test-tick-processor-unknown.js
+--- a/test/tick-processor/test-tick-processor-unknown.js
++++ b/test/tick-processor/test-tick-processor-unknown.js
+@@ -14,12 +14,13 @@
+-// Unknown checked for to prevent flakiness, if pattern is not found,
+-// then a large number of unknown ticks should be present
++// Match the JavaScript label emitted by V8 12.4. Feed each batch's result
++// into the next batch so the loop keeps running after JIT optimization.
+ base.runTest({
+-  pattern: /LazyCompile.*\[eval]:1|.*% {2}UNKNOWN/,
+-  code: `function f() {
+-           for (let i = 0; i < 1000000; i++) {
+-             i++;
++  pattern: /JS: [~*+]?f .*\[eval\]:/,
++  code: `let state = 1;
++         function f() {
++           for (let i = 0; i < 10000000; i++) {
++             state = Math.imul(state ^ i, 31);
+            }
+-           setImmediate(function() { f(); });
+-         };
++           setImmediate(f);
++         }
+          f();`,
+ });

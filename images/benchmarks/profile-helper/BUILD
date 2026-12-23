@@ -21,7 +21,7 @@ go_binary(
 
 executable_image(
     name = "profile_helper",
-    base = "@profile_helper_ubuntu",
+    base = "@test_ubuntu_jammy",
     executables = {"/usr/bin/profilehelper": ":profilehelper"},
     image_name = "benchmarks/profile-helper",
 )

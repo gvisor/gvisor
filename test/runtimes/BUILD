@@ -24,6 +24,8 @@ runtime_test(
 runtime_test(
     name = "nodejs22.2.0",
     exclude_file = "exclude/nodejs22.2.0.csv",
+    image_archive = "//images/runtimes/nodejs22.2.0:node_archive",
+    image_manifest = "//images/runtimes/nodejs22.2.0:node_manifest",
     lang = "nodejs",
     shard_count = most_shards,
 )

@@ -16,6 +16,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -30,6 +31,8 @@ import (
 var (
 	lang              = flag.String("lang", "", "language runtime to test")
 	image             = flag.String("image", "", "docker image with runtime tests")
+	imageArchive      = flag.String("image_archive", "", "Docker archive with runtime tests")
+	imageManifest     = flag.String("image_manifest", "", "OCI manifest for the Docker archive")
 	excludeFile       = flag.String("exclude_file", "", "file containing list of tests to exclude, in CSV format with fields: test name, bug id, comment")
 	onlyTests         = flag.String("tests", testutil.StringFromEnv("RUNTIME_TESTS_FILTER", ""), "if specified, runs only the given comma-separated list of test names, even those in --exclude_file")
 	batchSize         = flag.Int("batch", 50, "number of test cases run in one command")
@@ -45,6 +48,10 @@ func main() {
 	flag.Parse()
 	if *lang == "" || *image == "" {
 		fmt.Fprintf(os.Stderr, "lang and image flags must not be empty\n")
+		os.Exit(1)
+	}
+	if (*imageArchive == "") != (*imageManifest == "") {
+		fmt.Fprintln(os.Stderr, "image_archive and image_manifest must be set together")
 		os.Exit(1)
 	}
 	proctorSettings := lib.ProctorSettings{
@@ -72,5 +79,34 @@ func main() {
 			return tests[test]
 		}
 	}
-	os.Exit(lib.RunTests(*lang, fmt.Sprintf("runtimes/%s", *image), filter, *batchSize, *timeout, proctorSettings))
+	imageName := fmt.Sprintf("runtimes/%s", *image)
+	if *imageArchive != "" {
+		var err error
+		imageName, err = runtimeImageID(*imageManifest)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	os.Exit(lib.RunTests(*lang, imageName, *imageArchive, filter, *batchSize, *timeout, proctorSettings))
+}
+
+func runtimeImageID(manifestPath string) (string, error) {
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return "", fmt.Errorf("read runtime image manifest: %w", err)
+	}
+	var manifest struct {
+		Config struct {
+			Digest string `json:"digest"`
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return "", fmt.Errorf("parse runtime image manifest: %w", err)
+	}
+	imageID := manifest.Config.Digest
+	if !strings.HasPrefix(imageID, "sha256:") || len(imageID) != len("sha256:")+64 {
+		return "", fmt.Errorf("invalid runtime image config digest %q", imageID)
+	}
+	return imageID, nil
 }

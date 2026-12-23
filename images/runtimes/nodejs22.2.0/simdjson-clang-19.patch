@@ -1,0 +1,24 @@
+Dispatch these formatter calls through the derived type. The old
+amalgamation depends on Clang accepting a lookup on the CRTP base
+that misses the implementation supplied by the derived formatter.
+This is the corresponding fix from simdjson:
+https://github.com/simdjson/simdjson/commit/5d35e7ca1f1727ca57d31d4ae5f3954fe96337e3
+
+diff --git a/deps/simdjson/simdjson.h b/deps/simdjson/simdjson.h
+--- a/deps/simdjson/simdjson.h
++++ b/deps/simdjson/simdjson.h
+@@ -6281,3 +6281,3 @@
+   simdjson_inline void call_print_newline() {
+-      this->print_newline();
++      static_cast<formatter*>(this)->print_newline();
+   }
+@@ -6285,3 +6285,3 @@
+   simdjson_inline void call_print_indents(size_t depth) {
+-      this->print_indents(depth);
++      static_cast<formatter*>(this)->print_indents(depth);
+   }
+@@ -6289,3 +6289,3 @@
+   simdjson_inline void call_print_space() {
+-      this->print_space();
++      static_cast<formatter*>(this)->print_space();
+   }

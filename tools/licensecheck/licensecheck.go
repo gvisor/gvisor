@@ -18,16 +18,15 @@
 // bazel_deps, the http_archive/http_file repos declared in MODULE.bazel, and
 // the Go repos imported from the go_deps extension, unioned with go.mod's
 // requirements, plus the user-mode archives exposed by the QEMU toolchain.
-// Fetch downloads each dependency's license text from the Go module proxy
-// for Go modules and from GitHub for everything else, classifies
-// it, and records it in a YAML file. Verify checks that the YAML file has an
-// entry for every dependency, without fetching any licenses.
+// The Node runtime also contributes packages in its declared npm lockfiles. Fetch downloads dependency
+// license text from the Go module proxy, pinned npm archives, or GitHub,
+// classifies it, and records it in a YAML file. Verify checks that the YAML file
+// has an entry for every dependency, without fetching licenses.
 //
 // Entries whose license cannot be fetched automatically are maintained by
-// hand: Fetch preserves an existing entry whenever fetching fails. Explicit
-// license_source notices are re-fetched on
-// every audit and fail closed if the notice or its artifact binding is invalid.
-// Terms audited from the artifact itself are retained while its pin matches.
+// hand. npm entries must still match their locked artifact. Explicit
+// license_source notices are re-fetched on every audit and fail closed if
+// the notice or its artifact binding is invalid.
 package licensecheck
 
 import (
@@ -58,9 +57,10 @@ import (
 
 // Paths locates the audit's inputs and output, relative to the repo root.
 type Paths struct {
-	GoMod  string
-	YAML   string
-	Policy string
+	NodeNpmLock string // Exact lockfile supplied by Bazel runfiles.
+	GoMod       string
+	YAML        string
+	Policy      string
 
 	// BazelMod runs module queries. If nil, the checker uses bazel mod.
 	BazelMod BazelMod
@@ -74,6 +74,11 @@ type Entry struct {
 	Commit     string   `yaml:"commit"`
 	SHA256     string   `yaml:"sha256"`
 	License    Licenses `yaml:"license"`
+
+	// Integrity is the npm lock's SHA512 pin. SHA256 records the verified
+	// archive's digest; bundled packages share their containing archive's pin.
+	Integrity string `yaml:"integrity,omitempty"`
+
 	// LicenseSource pins the notice for an executable distributed by a
 	// differently licensed builder repository. It is bound to Version/SHA256.
 	LicenseSource string `yaml:"license_source,omitempty"`
@@ -106,23 +111,26 @@ const (
 
 // knownLicenses is the set of known license identifiers.
 var knownLicenses = map[License]struct{}{
-	apache2:     {},
-	apache2LLVM: {},
-	bsd2:        {},
-	bsd3:        {},
-	bsd4:        {},
-	cc0:         {},
-	gpl2:        {},
-	gpl3:        {},
-	isc:         {},
-	lgpl21:      {},
-	lgpl3:       {},
-	mit:         {},
-	mpl2:        {},
-	ncsa:        {},
-	spencer94:   {},
-	unlicense:   {},
-	noAssertion: {},
+	"0BSD":         {},
+	"Python-2.0":   {},
+	"Python-2.0.1": {},
+	apache2:        {},
+	apache2LLVM:    {},
+	bsd2:           {},
+	bsd3:           {},
+	bsd4:           {},
+	cc0:            {},
+	gpl2:           {},
+	gpl3:           {},
+	isc:            {},
+	lgpl21:         {},
+	lgpl3:          {},
+	mit:            {},
+	mpl2:           {},
+	ncsa:           {},
+	spencer94:      {},
+	unlicense:      {},
+	noAssertion:    {},
 }
 
 // Licenses is the sorted set of licenses that apply to a dependency. It
@@ -184,19 +192,22 @@ type depKind int
 const (
 	kindGoModule depKind = iota
 	kindArchive
+	kindNpm
 )
 
 // dep is a single external dependency.
 type dep struct {
-	name    string
-	kind    depKind
-	version string // kindGoModule.
-	url     string // kindArchive.
-	sha256  string // kindArchive: the hash Bazel pins for the archive.
+	name      string
+	kind      depKind
+	version   string // kindGoModule or kindNpm.
+	url       string // kindArchive or kindNpm.
+	sha256    string // kindArchive: the hash Bazel pins for the archive.
+	integrity string // kindNpm: the lock's SHA512 integrity value.
+	npmName   string // kindNpm: expected package.json name.
 }
 
 // source identifies the audited version of a dependency: the Go module
-// version, or the source archive URL.
+// version or the source archive URL.
 func (d dep) source() string {
 	if d.kind == kindGoModule {
 		return d.version
@@ -206,7 +217,7 @@ func (d dep) source() string {
 
 const (
 	yamlHeader = `# Licenses of gVisor's external dependencies, as declared in MODULE.bazel and
-# go.mod.
+# go.mod, and the npm locks in declared Node runtime sources.
 # Regenerate with: bazel run //tools/licensecheck/main:licensecheck -- --mode=fetch
 # In the Make builder, use: make license-check ARGS=--mode=fetch
 # Check completeness with: make license-check
@@ -247,6 +258,14 @@ func fetch(p Paths, deps []dep) error {
 	reviewed := make(map[string]Entry)
 	for _, d := range deps {
 		e := oldByName[d.name]
+		if d.kind == kindNpm && e.LicenseSource == "" && len(e.License) > 0 && d.canRetainNpm(e) {
+			// Reuse notices already reviewed for these exact archive bytes.
+			if problems := verifyProblems([]dep{d}, []Entry{e}); len(problems) != 0 {
+				return fmt.Errorf("re-audit the license of %s: %s", d.name, strings.Join(problems, "; "))
+			}
+			reviewed[d.name] = e
+			continue
+		}
 		// Discovery emits only known licenses. Check any other recorded
 		// terms before discovery can overwrite a reviewed or malformed entry.
 		if !slices.ContainsFunc(e.License, func(l License) bool {
@@ -298,7 +317,8 @@ func fetch(p Paths, deps []dep) error {
 				// Keep the explicit source so a later audit cannot silently
 				// fall back to the builder repository's license.
 				entries = append(entries, e)
-			} else if e, ok := oldByName[d.name]; ok && len(e.License) > 0 {
+			} else if e, ok := oldByName[d.name]; ok && len(e.License) > 0 &&
+				(d.kind != kindNpm || d.canRetainNpm(e)) {
 				fmt.Fprintf(os.Stderr, "%-60s %s (kept existing entry: %v)\n", d.name, e.License, r.err)
 				entries = append(entries, e)
 				continue
@@ -313,10 +333,11 @@ func fetch(p Paths, deps []dep) error {
 			Retrieved:     today,
 			Commit:        r.fetched.commit,
 			SHA256:        r.fetched.sha256,
+			Integrity:     d.integrity,
 			License:       r.fetched.license,
 			LicenseSource: oldByName[d.name].LicenseSource,
 		}
-		if o, ok := oldByName[d.name]; ok && o.Version == e.Version && o.SHA256 == e.SHA256 {
+		if o, ok := oldByName[d.name]; ok && o.Version == e.Version && o.SHA256 == e.SHA256 && o.Integrity == e.Integrity {
 			// Commit lookup is best-effort. A missing response does not
 			// invalidate known metadata for the same module archive.
 			if d.kind == kindGoModule && e.Commit == "" && e.SHA256 != "" {
@@ -401,6 +422,12 @@ func verifyProblems(deps []dep, entries []Entry) []string {
 			if d.sha256 != "" && e.SHA256 != d.sha256 {
 				problems = append(problems, fmt.Sprintf("%s was audited with sha256 %q, but is now pinned to %q", d.name, e.SHA256, d.sha256))
 			}
+			if e.Integrity != d.integrity {
+				problems = append(problems, fmt.Sprintf("%s was audited with integrity %q, but is now pinned to %q", d.name, e.Integrity, d.integrity))
+			}
+			if d.kind == kindNpm && !artifactSHA256RE.MatchString(e.SHA256) {
+				problems = append(problems, fmt.Sprintf("%s has no audited npm archive SHA256", d.name))
+			}
 			hasLicenseRef := false
 			for i, license := range e.License {
 				if _, ok := knownLicenses[license]; !ok {
@@ -422,8 +449,9 @@ func verifyProblems(deps []dep, entries []Entry) []string {
 				if e.LicenseSource != "" {
 					problems = append(problems, fmt.Sprintf("%s: LicenseRef cannot be combined with license_source", d.name))
 				}
-				if d.kind != kindArchive || !artifactSHA256RE.MatchString(d.sha256) {
-					problems = append(problems, fmt.Sprintf("%s: artifact audit requires a pinned SHA256", d.name))
+				if !(d.kind == kindArchive && artifactSHA256RE.MatchString(d.sha256) ||
+					d.kind == kindNpm && validNpmIntegrity(d.integrity)) {
+					problems = append(problems, fmt.Sprintf("%s: artifact audit requires a pinned SHA256 or npm SHA512", d.name))
 				}
 			}
 			if _, err := time.Parse(dateFormat, e.Retrieved); err != nil {
@@ -504,12 +532,18 @@ func enumerate(p Paths) ([]dep, error) {
 			if v, ok := goVersions[path]; !ok || semver.Compare(version, v) > 0 {
 				goVersions[path] = version
 			}
-		case "http_archive", "http_file", "llvm_project_archive":
+		case "http_archive", "http_file", "llvm_project_archive", "node_source":
 			d, err := repo.archiveDependency(r.name)
 			if err != nil {
 				return nil, err
 			}
 			deps = append(deps, d)
+		case "npm_cache_inputs":
+			npm, err := enumerateNodeNpm(repo, repos["@node_runtime_src"], p.NodeNpmLock)
+			if err != nil {
+				return nil, err
+			}
+			deps = append(deps, npm...)
 		case "local_repository", "new_local_repository":
 			// Local paths are part of the gVisor checkout, not external
 			// dependencies.
@@ -607,8 +641,9 @@ func (graph *modGraph) repoRefs(mod BazelMod) ([]repoRef, error) {
 	for _, u := range graph.ExtensionUsages {
 		switch {
 		case strings.HasPrefix(u.Key, "@@//:MODULE.bazel%") &&
-			(strings.HasSuffix(u.Key, " http_archive") || strings.HasSuffix(u.Key, " http_file")):
-			// http_archive/http_file declared directly in MODULE.bazel.
+			(strings.HasSuffix(u.Key, " http_archive") || strings.HasSuffix(u.Key, " http_file") ||
+				strings.HasSuffix(u.Key, " node_source") || strings.HasSuffix(u.Key, " npm_cache_inputs")):
+			// Source repositories declared directly in MODULE.bazel.
 		case u.Key == "@@llvm+//extensions:llvm.bzl%llvm":
 			// The public LLVM source extension supplies linked Clang libraries.
 		case strings.HasSuffix(u.Key, "%go_deps"):
@@ -812,6 +847,9 @@ type fetched struct {
 // fetchLicense returns the upstream commit, artifact hash, and licenses of a
 // dependency.
 func fetchLicense(d dep, previous Entry) (*fetched, error) {
+	if d.kind == kindNpm {
+		return fetchNpmLicense(d, previous, httpGet)
+	}
 	commit, err := licenseSourceCommit(d, previous)
 	if err != nil {
 		return nil, err
@@ -846,7 +884,11 @@ func licenseSourceCommit(d dep, e Entry) (string, error) {
 	if e.LicenseSource == "" {
 		return "", nil
 	}
-	if d.kind != kindArchive || !artifactSHA256RE.MatchString(d.sha256) || e.Version != d.source() || e.SHA256 != d.sha256 {
+	pinned := d.kind == kindArchive && artifactSHA256RE.MatchString(d.sha256) && e.SHA256 == d.sha256
+	if d.kind == kindNpm {
+		pinned = validNpmIntegrity(d.integrity) && e.Integrity == d.integrity && artifactSHA256RE.MatchString(e.SHA256)
+	}
+	if !pinned || e.Version != d.source() {
 		return "", errors.New("license_source artifact identity changed or is unpinned; audit the new artifact and refresh its notice source")
 	}
 	owner, repo, commit, err := parseGitHubURL(e.LicenseSource)
@@ -865,7 +907,7 @@ func licenseSourceCommit(d dep, e Entry) (string, error) {
 // Module ZIPs provide a directory listing and discover suffixed notices below.
 var licenseFileNames = []string{
 	"LICENSE", "LICENSE.txt", "LICENSE.md", "LICENSE.TXT", "LICENSE.MIT",
-	"LICENSE-APACHE-2.0.txt", "LICENCE", "COPYING", "License", "license.md",
+	"LICENSE-APACHE-2.0.txt", "LICENCE", "COPYING", "License", "license", "license.md",
 }
 
 var pseudoVersionRE = regexp.MustCompile(`\d{14}-([0-9a-f]{12})$`)
@@ -1063,7 +1105,8 @@ func classify(text string) (Licenses, error) {
 	if strings.Contains(t, "permission is hereby granted, free of charge") {
 		ids = append(ids, mit)
 	}
-	if strings.Contains(t, "redistribution and use in source and binary forms") {
+	if strings.Contains(t, "redistribution and use in source and binary forms") ||
+		strings.Contains(t, "redistribution and use of this software in source and binary forms") {
 		switch {
 		case strings.Contains(t, "all advertising materials"):
 			ids = append(ids, bsd4)

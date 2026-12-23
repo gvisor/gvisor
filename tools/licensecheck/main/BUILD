@@ -8,5 +8,11 @@ package(
 go_binary(
     name = "licensecheck",
     srcs = ["main.go"],
-    deps = ["//tools/licensecheck"],
+    data = [
+        "@node_runtime_src//:tools/doc/package-lock.json",
+    ],
+    deps = [
+        "//tools/licensecheck",
+        "@io_bazel_rules_go//go/runfiles",
+    ],
 )

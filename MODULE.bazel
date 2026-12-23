@@ -21,6 +21,7 @@ bazel_dep(name = "llvm", version = "0.8.27")
 bazel_dep(name = "libbpf", version = "1.7.0.bcr.1")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "rules_qemu", version = "0.3.0")
+bazel_dep(name = "rules_distroless", version = "0.9.4")
 bazel_dep(name = "rules_foreign_cc", version = "0.16.0")
 bazel_dep(name = "with_cfg.bzl", version = "1.1.0")
 bazel_dep(name = "grpc", version = "1.86.1", repo_name = "com_github_grpc_grpc")
@@ -112,7 +113,9 @@ http_archive(
 ### Python
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")
 python.defaults(python_version = "3.11")
+python.toolchain(python_version = "3.10")
 python.toolchain(python_version = "3.11")
+use_repo(python, node_runtime_python = "python_3_10_x86_64-unknown-linux-gnu")
 
 ### Linux headers
 # BPF programs use these Linux UAPI headers even when another project builds
@@ -127,6 +130,73 @@ root_kernel_headers.configure(default_version = "6.18")
 
 ### Repo rules
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+node_source = use_repo_rule("//images/runtimes/nodejs22.2.0:repositories.bzl", "node_source")
+
+node_source(
+    name = "node_runtime_src",
+    patches = [
+        "//images/runtimes/nodejs22.2.0:ada-iterator.patch",
+        "//images/runtimes/nodejs22.2.0:clang-amd64-atomics.patch",
+        "//images/runtimes/nodejs22.2.0:simdjson-clang-19.patch",
+        "//images/runtimes/nodejs22.2.0:v8-vector.patch",
+        "//images/runtimes/nodejs22.2.0:timeouts.patch",
+        "//images/runtimes/nodejs22.2.0:http10-close.patch",
+        "//images/runtimes/nodejs22.2.0:tls-loopback.patch",
+        "//images/runtimes/nodejs22.2.0:headers-timeout.patch",
+        "//images/runtimes/nodejs22.2.0:tick-processor.patch",
+    ],
+    sha256 = "889908a8828d1484910d7e659b6aa57ade8d528ff0e390e9a77ef659a7628474",
+    strip_prefix = "node-v22.2.0",
+    urls = ["https://nodejs.org/dist/v22.2.0/node-v22.2.0.tar.xz"],
+)
+
+node_doc_dependencies = use_repo_rule("//images/runtimes/nodejs22.2.0:repositories.bzl", "npm_cache_inputs")
+
+node_doc_dependencies(
+    name = "node_runtime_doc_deps",
+    lock = "@node_runtime_src//:tools/doc/package-lock.json",
+)
+
+http_file(
+    name = "node_runtime_dumb_init",
+    downloaded_file_path = "dumb-init",
+    executable = True,
+    sha256 = "e874b55f3279ca41415d290c512a7ba9d08f98041b28ae7c2acb19a545f1c4df",
+    urls = ["https://github.com/Yelp/dumb-init/releases/download/v1.2.5/dumb-init_1.2.5_x86_64"],
+)
+
+# V8 reads the GNU binutils output format when symbolizing native profiles.
+# Use packages from the same distribution as the runtime image.
+node_runtime_apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt")
+node_runtime_apt.sources_list(
+    architectures = ["amd64"],
+    components = ["main"],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+    types = ["deb"],
+    uris = ["https://snapshot.ubuntu.com/ubuntu/20260928T000000Z"],
+)
+node_runtime_apt.install(
+    dependency_set = "node_runtime_binutils",
+    # The profiler layer consumes the individual payloads, which
+    # rules_distroless exports for the explicitly selected packages.
+    packages = [
+        "binutils-common:amd64",
+        "binutils-x86-64-linux-gnu:amd64",
+        "libbinutils:amd64",
+        "libctf0:amd64",
+    ],
+    suites = [
+        "jammy",
+        "jammy-updates",
+        "jammy-security",
+    ],
+)
+use_repo(node_runtime_apt, "node_runtime_binutils")
 
 http_archive(
     name = "libpluginstack",
@@ -169,6 +239,13 @@ foreign_cc_tools.make(
     mode = "source",
     version = "4.4.1",
 )
+
+# configure_make resolves these toolchains even when the project provides its
+# own configure script and does not use Autotools or pkg-config.
+foreign_cc_tools.autoconf(mode = "noop")
+foreign_cc_tools.automake(mode = "noop")
+foreign_cc_tools.m4(mode = "noop")
+foreign_cc_tools.pkgconfig(mode = "noop")
 
 http_file(
     name = "buildkite_pipeline_schema",
@@ -424,9 +501,10 @@ img_pull(
     tag = "18.4",
 )
 
-# The profiling DaemonSet runs GNU rm --one-file-system on a host mount.
+# The profiling DaemonSet needs GNU rm, and the Node runtime uses Jammy's
+# glibc and Linux utilities.
 img_pull(
-    name = "profile_helper_ubuntu",
+    name = "test_ubuntu_jammy",
     digest = "sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11",
     layer_handling = "eager",
     platforms = [

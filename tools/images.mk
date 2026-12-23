@@ -74,7 +74,9 @@ BAZEL_IMAGE_CONTEXTS := \
   gpu_ollama_client=//images/gpu/ollama/client:client_context \
   compatibility_postgresql_postgresql=//images/compatibility:postgresql_context
 ifeq ($(ARCH),x86_64)
-BAZEL_IMAGE_CONTEXTS += benchmarks_syscallbench=//images/benchmarks/syscallbench:syscallbench_context
+BAZEL_IMAGE_CONTEXTS += \
+  benchmarks_syscallbench=//images/benchmarks/syscallbench:syscallbench_context \
+  runtimes_nodejs22.2.0=//images/runtimes/nodejs22.2.0:node_context
 endif
 BAZEL_IMAGES        := $(foreach entry,$(BAZEL_IMAGE_CONTEXTS),$(word 1,$(subst =, ,$(entry))))
 CUDA_CONTEXT_IMAGES := gpu_cuda-tests gpu_cuda-tests-12-8

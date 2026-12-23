@@ -1,0 +1,22 @@
+Include <vector> in the three V8 headers that use std::vector.
+The pinned V8 headers relied on transitive includes available in the
+GNU build. Include the header directly for the Bazel libc++ build.
+
+diff --git a/deps/v8/src/codegen/source-position.h b/deps/v8/src/codegen/source-position.h
+--- a/deps/v8/src/codegen/source-position.h
++++ b/deps/v8/src/codegen/source-position.h
+@@ -8 +8,2 @@
+ #include <iosfwd>
++#include <vector>
+diff --git a/deps/v8/src/interpreter/interpreter.h b/deps/v8/src/interpreter/interpreter.h
+--- a/deps/v8/src/interpreter/interpreter.h
++++ b/deps/v8/src/interpreter/interpreter.h
+@@ -8 +8,2 @@
+ #include <memory>
++#include <vector>
+diff --git a/deps/v8/src/strings/unicode.h b/deps/v8/src/strings/unicode.h
+--- a/deps/v8/src/strings/unicode.h
++++ b/deps/v8/src/strings/unicode.h
+@@ -8 +8,2 @@
+ #include <sys/types.h>
++#include <vector>
