@@ -425,9 +425,10 @@ type Cgroup interface {
 //	Name='foo/bar' and Parent[ctrl]="/user.slice", then it will map to
 //	/sys/fs/cgroup/<ctrl>/user.slice/foo/bar
 type cgroupV1 struct {
-	Name    string            `json:"name"`
-	Parents map[string]string `json:"parents"`
-	Own     map[string]bool   `json:"own"`
+	Name                     string            `json:"name"`
+	Parents                  map[string]string `json:"parents"`
+	Own                      map[string]bool   `json:"own"`
+	CPUAccountingUnavailable bool              `json:"cpu_accounting_unavailable,omitempty"`
 }
 
 // NewFromPath creates a new Cgroup instance from the specified relative path.
@@ -677,6 +678,9 @@ func (c *cgroupV1) Install(res *specs.LinuxResources) error {
 		if skip, err := createController(c, key); skip && ctrlr.optional() {
 			if err := ctrlr.skip(res); err != nil {
 				return err
+			}
+			if key == "cpuacct" {
+				c.CPUAccountingUnavailable = true
 			}
 			log.Infof("Skipping cgroup %q, err: %v", key, err)
 			continue
@@ -1251,4 +1255,16 @@ func rmdirBackOff() backoff.BackOff {
 	b.MaxInterval = 20 * time.Millisecond
 	b.MaxElapsedTime = 0
 	return b
+}
+
+// CPUAccountingAvailable distinguishes an optional v1 controller omitted during
+// setup from failures to read a CPU source that was configured.
+func CPUAccountingAvailable(cg Cgroup) bool {
+	if cg == nil {
+		return false
+	}
+	if v1, ok := cg.(*cgroupV1); ok {
+		return !v1.CPUAccountingUnavailable
+	}
+	return true
 }

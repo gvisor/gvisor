@@ -26,7 +26,6 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
-	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -156,6 +155,11 @@ type cgroupInode struct {
 	// id is the id of this cgroup.
 	id uint32
 
+	// creator pins a guest-created directory to its logical incarnation even
+	// when it is empty or the runtime CID changes. Nil for runtime creation.
+	// Immutable.
+	creator *kernel.ContainerCPUOwner
+
 	// controllers is the set of controllers for this cgroup. This is used to
 	// store controller-specific state per cgroup. The set of controllers should
 	// match the controllers for this hierarchy as tracked by the filesystem
@@ -172,23 +176,29 @@ type cgroupInode struct {
 
 var _ kernel.CgroupImpl = (*cgroupInode)(nil)
 
-func (fs *filesystem) newCgroupInode(ctx context.Context, creds *auth.Credentials, parent *cgroupInode, mode linux.FileMode) kernfs.Inode {
+func (fs *filesystem) newCgroupInode(ctx context.Context, creds *auth.Credentials, parent *cgroupInode, mode linux.FileMode) (kernfs.Inode, error) {
+	return fs.newCgroupInodeWithAllocator(ctx, creds, parent, mode, kernel.KernelFromContext(ctx).CgroupRegistry().NextCgroupID)
+}
+
+func (fs *filesystem) newCgroupInodeWithAllocator(ctx context.Context, creds *auth.Credentials, parent *cgroupInode, mode linux.FileMode, nextID func() (uint32, error)) (kernfs.Inode, error) {
+	cid, err := nextID()
+	if err != nil {
+		return nil, linuxerr.ENOSPC
+	}
 	c := &cgroupInode{
 		dir:         dir{fs: fs},
 		ts:          make(map[*kernel.Task]struct{}),
 		controllers: make(map[kernel.CgroupControllerType]controller),
 	}
 	c.dir.cgi = c
-
-	k := kernel.KernelFromContext(ctx)
-	r := k.CgroupRegistry()
-	// Assign id for the cgroup.
-	cid, err := r.NextCgroupID()
-	if err != nil {
-		log.Warningf("cgroupfs newCgroupInode: Failed to assign id to the cgroup: %v", err)
+	if parent != nil {
+		if t := kernel.TaskFromContext(ctx); t != nil {
+			c.creator = t.ContainerCPUOwner()
+		}
 	}
+
 	c.id = cid
-	r.AddCgroup(c)
+	kernel.KernelFromContext(ctx).CgroupRegistry().AddCgroup(c)
 
 	contents := make(map[string]kernfs.Inode)
 	contents["cgroup.procs"] = fs.newControllerWritableFile(ctx, creds, &cgroupProcsData{c}, false)
@@ -216,7 +226,7 @@ func (fs *filesystem) newCgroupInode(ctx context.Context, creds *auth.Credential
 
 	fs.numCgroups.Add(1)
 
-	return c
+	return c, nil
 }
 
 // HierarchyID implements kernel.CgroupImpl.HierarchyID.
@@ -232,6 +242,24 @@ func (c *cgroupInode) Name() string {
 // Controllers implements kernel.CgroupImpl.Controllers.
 func (c *cgroupInode) Controllers() []kernel.CgroupController {
 	return c.fs.kcontrollers
+}
+
+// HasContainerCPUOwner implements kernel.CgroupImpl.HasContainerCPUOwner.
+func (c *cgroupInode) HasContainerCPUOwner(owner *kernel.ContainerCPUOwner) bool {
+	if owner == nil {
+		return false
+	}
+	if c.creator == owner {
+		return true
+	}
+	c.fs.tasksMu.RLock()
+	defer c.fs.tasksMu.RUnlock()
+	for t := range c.ts {
+		if t.ContainerCPUOwner() == owner && t.ExitState() == kernel.TaskExitNone {
+			return true
+		}
+	}
+	return false
 }
 
 // tasks returns a snapshot of the tasks inside the cgroup.
@@ -393,6 +421,17 @@ func (c *cgroupInode) WriteControl(ctx context.Context, name string, value strin
 	}
 
 	return nil
+}
+
+// CgroupFromDentry avoids another path lookup when the resolved dentry's
+// identity must be preserved.
+func CgroupFromDentry(d *vfs.Dentry) (kernel.CgroupImpl, bool) {
+	kd, ok := d.Impl().(*kernfs.Dentry)
+	if !ok {
+		return nil, false
+	}
+	cg, ok := kd.Inode().(*cgroupInode)
+	return cg, ok
 }
 
 // ID implements kernel.CgroupImpl.ID.

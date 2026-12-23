@@ -315,12 +315,11 @@ type Task struct {
 	// k is the Kernel that this task belongs to. The k pointer is immutable.
 	k *Kernel
 
-	// containerID has no equivalent in Linux; it's used by runsc to track all
-	// tasks that belong to a given containers since cgroups aren't implemented.
-	// It's inherited by the children, is immutable, and may be empty.
-	//
-	// NOTE: cgroups can be used to track this when implemented.
+	// containerID tracks logical ownership independently of cgroup membership.
+	// Children inherit it; restore can remap it to a new runtime CID.
 	containerID string
+	// containerCPUOwner identifies the incarnation and is immutable.
+	containerCPUOwner *ContainerCPUOwner
 
 	// mu protects some of the following fields.
 	mu taskMutex `state:"nosave"`
