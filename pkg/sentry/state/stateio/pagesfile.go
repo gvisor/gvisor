@@ -24,6 +24,11 @@ const (
 	pagesFileFDMinReads             = 4
 	pagesFileFDDefaultMaxWriteBytes = 256 << 10
 	pagesFileFDDefaultMaxWrites     = 128
+
+	// pagesFileRangeBytes is the size of the smallest range of a MemoryFile
+	// that async page saving may write separately: pgalloc saves disk-backed
+	// MemoryFiles in 4 KiB blocks on hosts with larger pages.
+	pagesFileRangeBytes = 4096
 )
 
 // NewPagesFileFDReader returns a FDReader that reads a pages file from the
@@ -33,8 +38,9 @@ const (
 // - hostarch.PageSize <= maxReadBytes <= linux.MAX_RW_COUNT.
 // - maxParallel > 0.
 func NewPagesFileFDReader(fd int32, maxReadBytes uint64, maxParallel int) *FDReader {
-	// Provision one range per page of maxReadBytes, since this is the maximum
-	// number of ranges that async page loading will use.
+	// Provision one range per page of maxReadBytes. Reads of compact pages
+	// files could carry more, smaller ranges (see pagesFileRangeBytes), but
+	// larger reads delay the page faults that wait for them.
 	return NewFDReader(fd, maxReadBytes, int(maxReadBytes>>hostarch.PageShift), maxParallel)
 }
 
@@ -65,9 +71,9 @@ func NewPagesFileFDReaderDefault(fd int32, cpus int) *FDReader {
 // - hostarch.PageSize <= maxWriteBytes <= linux.MAX_RW_COUNT.
 // - maxParallel > 0.
 func NewPagesFileFDWriter(fd int32, maxWriteBytes uint64, maxParallel int) *FDWriter {
-	// Provision one range per page of maxWriteBytes, since this is the maximum
-	// number of ranges that async page saving will use.
-	return NewFDWriter(fd, maxWriteBytes, int(maxWriteBytes>>hostarch.PageShift), maxParallel)
+	// Provision one range per pagesFileRangeBytes of maxWriteBytes, since this
+	// is the maximum number of ranges that async page saving will use.
+	return NewFDWriter(fd, maxWriteBytes, int(maxWriteBytes/pagesFileRangeBytes), maxParallel)
 }
 
 // NewPagesFileFDWriterDefault returns a FDWriter that writes to the given host

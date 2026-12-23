@@ -30,6 +30,7 @@ go_library(
         "//pkg/control/server",
         "//pkg/coverage",
         "//pkg/fd",
+        "//pkg/hostarch",
         "//pkg/hostos",
         "//pkg/log",
         "//pkg/metric:metric_go_proto",
