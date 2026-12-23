@@ -1155,7 +1155,7 @@ TEST(Inotify, ConcurrentThreadsGeneratingEvents) {
   ASSERT_NO_ERRNO_AND_VALUE(
       InotifyAddWatch(fd.get(), root.path(), IN_ALL_EVENTS));
 
-  std::list<ScopedThread> threads;
+  std::list<ScopedThread<>> threads;
   for (int i = 0; i < 3; i++) {
     threads.emplace_back(test_thread);
   }
@@ -1309,7 +1309,7 @@ TEST(Inotify, ConcurrentReadsReturnEachEventOnce) {
   std::vector<std::vector<std::string>> names_read(kThreads);
   absl::Notification start;
   {
-    std::list<ScopedThread> threads;
+    std::list<ScopedThread<>> threads;
     for (int t = 0; t < kThreads; t++) {
       threads.emplace_back([&, t] {
         start.WaitForNotification();
@@ -2797,7 +2797,7 @@ TEST(InotifyTest, InotifyAndTargetDestructionDoNotDeadlock) {
     }
   };
 
-  std::list<ScopedThread> ts;
+  std::list<ScopedThread<>> ts;
   for (int i = 0; i < 3; i++) {
     ts.emplace_back(replace_fds);
   }
@@ -2852,7 +2852,7 @@ TEST(InotifyTest, AddRemoveUnlinkDoNotDeadlock) {
     }
   };
 
-  std::list<ScopedThread> ts;
+  std::list<ScopedThread<>> ts;
   for (int i = 0; i < 15; i++) {
     ts.emplace_back(add_remove_watches);
   }
