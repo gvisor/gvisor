@@ -1061,10 +1061,9 @@ std::vector<char> NlImmExpr::DefaultDropAll() {
   return NlImmExpr().Dreg(NFT_REG_VERDICT).VerdictCode(NF_DROP).VerdictBuild();
 }
 
-PosixError NetlinkNetfilterBatchRequestAckOrError(const FileDescriptor& fd,
-                                                  uint32_t seq_start,
-                                                  uint32_t seq_end,
-                                                  void* request, size_t len) {
+PosixErrorOr<void> NetlinkNetfilterBatchRequestAckOrError(
+    const FileDescriptor& fd, uint32_t seq_start, uint32_t seq_end,
+    void* request, size_t len) {
   // Test sanity checking. seq start/end bounds are inclusive.
   EXPECT_GT(seq_end, seq_start);
 
@@ -1113,7 +1112,10 @@ PosixError NetlinkNetfilterBatchRequestAckOrError(const FileDescriptor& fd,
     DrainNetlinkSocket(fd);
   }
 
-  return PosixError(err);
+  if (err != 0) {
+    return PosixError(err);
+  }
+  return NoError();
 }
 
 void DrainNetlinkSocket(const FileDescriptor& fd) {
@@ -1128,8 +1130,9 @@ void DrainNetlinkSocket(const FileDescriptor& fd) {
   }
 }
 
-PosixError DestroyNetfilterTable(FileDescriptor& fd,
-                                 absl::string_view table_name, int seq_num) {
+PosixErrorOr<void> DestroyNetfilterTable(FileDescriptor& fd,
+                                         absl::string_view table_name,
+                                         int seq_num) {
   std::vector<char> destroy_request_buffer =
       NlBatchReq()
           .SeqStart(seq_num)
@@ -1145,7 +1148,7 @@ PosixError DestroyNetfilterTable(FileDescriptor& fd,
                                                 destroy_request_buffer.size());
 }
 
-PosixError NetfilterFlushRuleset(const FileDescriptor& fd) {
+PosixErrorOr<void> NetfilterFlushRuleset(const FileDescriptor& fd) {
   const uint32_t seq = 10000;
   std::vector<char> flush_request =
       NlBatchReq()
@@ -1160,12 +1163,13 @@ PosixError NetfilterFlushRuleset(const FileDescriptor& fd) {
 
 // Helper function to send a dump request and process each streamed message;
 // `on_item` is called for each dumped message.
-PosixError NetlinkDumpRequest(
+PosixErrorOr<void> NetlinkDumpRequest(
     const FileDescriptor& fd, void* req, size_t req_len, uint32_t seq,
-    const std::function<PosixError(const struct nlmsghdr* hdr)>& on_item) {
-  PosixError parse_err;
+    const std::function<PosixErrorOr<void>(const struct nlmsghdr* hdr)>&
+        on_item) {
+  PosixErrorOr<void> parse_err;
 
-  PosixError err = NetlinkRequestResponse(
+  PosixErrorOr<void> err = NetlinkRequestResponse(
       fd, req, req_len,
       [&](const struct nlmsghdr* hdr) {
         if (!parse_err.ok()) {
@@ -1200,7 +1204,7 @@ PosixError NetlinkDumpRequest(
           return;
         }
 
-        PosixError item_err = on_item(hdr);
+        PosixErrorOr<void> item_err = on_item(hdr);
         if (!item_err.ok()) {
           parse_err = item_err;
         }
@@ -1239,9 +1243,9 @@ PosixErrorOr<std::vector<ElementDescriptor>> GetSetElements(
           .Build();
 
   // Process the dumped msgs.
-  PosixError err = NetlinkDumpRequest(
+  PosixErrorOr<void> err = NetlinkDumpRequest(
       fd, get_dump_request_buffer.data(), get_dump_request_buffer.size(), seq,
-      /*on_item=*/[&](const struct nlmsghdr* hdr) {
+      /*on_item=*/[&](const struct nlmsghdr* hdr) -> PosixErrorOr<void> {
         // Output stream MUST chunk successfully.
         EXPECT_TRUE(hdr->nlmsg_flags & NLM_F_MULTI);
 
@@ -1269,7 +1273,7 @@ PosixErrorOr<std::vector<ElementDescriptor>> GetSetElements(
       });
 
   if (!err.ok()) {
-    return err;
+    return err.error();
   }
   return actual_elements;
 }
@@ -1342,19 +1346,19 @@ PosixErrorOr<std::vector<ParsedRule>> GetRules(const FileDescriptor& fd,
   }
   std::vector<char> req_buf = req.Build();
 
-  PosixError err =
-      NetlinkDumpRequest(fd, req_buf.data(), req_buf.size(), seq,
-                         /*on_item=*/[&](const struct nlmsghdr* hdr) {
-                           auto parsed = ParseRule(hdr);
-                           if (!parsed.ok()) {
-                             return parsed.error();
-                           }
-                           rules.push_back(parsed.ValueOrDie());
-                           return NoError();
-                         });
+  PosixErrorOr<void> err = NetlinkDumpRequest(
+      fd, req_buf.data(), req_buf.size(), seq,
+      /*on_item=*/[&](const struct nlmsghdr* hdr) -> PosixErrorOr<void> {
+        auto parsed = ParseRule(hdr);
+        if (!parsed.ok()) {
+          return parsed.error();
+        }
+        rules.push_back(parsed.ValueOrDie());
+        return NoError();
+      });
 
   if (!err.ok()) {
-    return err;
+    return err.error();
   }
   return rules;
 }

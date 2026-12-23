@@ -44,7 +44,7 @@ PosixErrorOr<FileDescriptor> createdDeleted() {
 
   auto err = Unlink(path);
   if (!err.ok()) {
-    return err;
+    return err.error();
   }
   return fd;
 }

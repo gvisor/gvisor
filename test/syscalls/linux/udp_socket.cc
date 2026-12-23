@@ -80,13 +80,13 @@ class UdpSocketTest : public ::testing::TestWithParam<int> {
   void SetUp() override;
 
   // Binds the socket bind_ to the loopback and updates bind_addr_.
-  PosixError BindLoopback();
+  PosixErrorOr<void> BindLoopback();
 
   // Binds the socket bind_ to Any and updates bind_addr_.
-  PosixError BindAny();
+  PosixErrorOr<void> BindAny();
 
   // Binds given socket to address addr and updates.
-  PosixError BindSocket(int socket, struct sockaddr* addr);
+  PosixErrorOr<void> BindSocket(int socket, struct sockaddr* addr);
 
   // Return initialized Any address to port 0.
   struct sockaddr_storage InetAnyAddr();
@@ -173,19 +173,20 @@ void UdpSocketTest::SetUp() {
       ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_DGRAM, IPPROTO_UDP));
 }
 
-PosixError UdpSocketTest::BindLoopback() {
+PosixErrorOr<void> UdpSocketTest::BindLoopback() {
   bind_addr_storage_ = InetLoopbackAddr();
   struct sockaddr* bind_addr_ = AsSockAddr(&bind_addr_storage_);
   return BindSocket(bind_.get(), bind_addr_);
 }
 
-PosixError UdpSocketTest::BindAny() {
+PosixErrorOr<void> UdpSocketTest::BindAny() {
   bind_addr_storage_ = InetAnyAddr();
   struct sockaddr* bind_addr_ = AsSockAddr(&bind_addr_storage_);
   return BindSocket(bind_.get(), bind_addr_);
 }
 
-PosixError UdpSocketTest::BindSocket(int socket, struct sockaddr* addr) {
+PosixErrorOr<void> UdpSocketTest::BindSocket(int socket,
+                                             struct sockaddr* addr) {
   socklen_t len = sizeof(bind_addr_storage_);
 
   // Bind, then check that we get the right address.
@@ -198,7 +199,7 @@ PosixError UdpSocketTest::BindSocket(int socket, struct sockaddr* addr) {
         EINVAL,
         absl::StrFormat("getsockname len: %u expected: %u", len, addrlen_));
   }
-  return PosixError(0);
+  return NoError();
 }
 
 socklen_t UdpSocketTest::GetAddrLength() {

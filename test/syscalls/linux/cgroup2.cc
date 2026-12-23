@@ -147,7 +147,7 @@ class Cgroup2Test : public ::testing::Test {
       }
     }
     absl::Time deadline = absl::Now() + absl::Seconds(5);
-    PosixError err;
+    PosixErrorOr<void> err;
     while (true) {
       err = Rmdir(dir);
       if (err.ok()) {
@@ -209,7 +209,7 @@ class Cgroup2Test : public ::testing::Test {
     return *root_;
   }
 
-  PosixError RestoreOriginalCgroup() {
+  PosixErrorOr<void> RestoreOriginalCgroup() {
     return SetContents(original_cgroup_procs_, absl::StrCat(getpid()));
   }
 
@@ -819,9 +819,11 @@ TEST_F(Cgroup2Test, CpusetRejectsImpossibleCpu) {
        {std::pair{"singleton", impossible},
         std::pair{"range", absl::StrCat("0-", impossible)}}) {
     SCOPED_TRACE(value);
-    const PosixError error = c().WriteControlFile("cpuset.cpus", value);
-    RecordProperty(absl::StrCat(name, "_errno"), error.errno_value());
+    const PosixErrorOr<void> error = c().WriteControlFile("cpuset.cpus", value);
     EXPECT_FALSE(error.ok()) << "Accepted an impossible CPU";
+    if (!error.ok()) {
+      RecordProperty(absl::StrCat(name, "_errno"), error.error().errno_value());
+    }
     EXPECT_THAT(c().ReadControlFile("cpuset.cpus"),
                 IsPosixErrorOkAndHolds(before));
   }

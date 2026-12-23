@@ -54,7 +54,7 @@ Cgroup::Cgroup(absl::string_view path, absl::string_view mountpoint)
             << std::endl;
 }
 
-PosixError Cgroup::Delete() { return Rmdir(cgroup_path_); }
+PosixErrorOr<void> Cgroup::Delete() { return Rmdir(cgroup_path_); }
 
 PosixErrorOr<Cgroup> Cgroup::CreateChild(absl::string_view name) const {
   std::string path = JoinPath(Path(), name);
@@ -82,8 +82,8 @@ PosixErrorOr<int64_t> Cgroup::ReadIntegerControlFile(
   return val;
 }
 
-PosixError Cgroup::WriteControlFile(absl::string_view name,
-                                    absl::string_view value) const {
+PosixErrorOr<void> Cgroup::WriteControlFile(absl::string_view name,
+                                            absl::string_view value) const {
   ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd, Open(Relpath(name), O_WRONLY));
   RETURN_ERROR_IF_SYSCALL_FAIL(WriteFd(fd.get(), value.data(), value.size()));
   const std::string alias_path = absl::StrFormat("[cg#%d]/%s", id_, name);
@@ -92,8 +92,8 @@ PosixError Cgroup::WriteControlFile(absl::string_view name,
   return NoError();
 }
 
-PosixError Cgroup::WriteIntegerControlFile(absl::string_view name,
-                                           int64_t value) const {
+PosixErrorOr<void> Cgroup::WriteIntegerControlFile(absl::string_view name,
+                                                   int64_t value) const {
   return WriteControlFile(name, absl::StrCat(value));
 }
 
@@ -107,12 +107,12 @@ PosixErrorOr<absl::flat_hash_set<pid_t>> Cgroup::Tasks() const {
   return ParsePIDList(buf);
 }
 
-PosixError Cgroup::PollControlFileForChange(absl::string_view name,
-                                            absl::Duration timeout) const {
+PosixErrorOr<void> Cgroup::PollControlFileForChange(
+    absl::string_view name, absl::Duration timeout) const {
   return PollControlFileForChangeAfter(name, timeout, []() {});
 }
 
-PosixError Cgroup::PollControlFileForChangeAfter(
+PosixErrorOr<void> Cgroup::PollControlFileForChangeAfter(
     absl::string_view name, absl::Duration timeout,
     std::function<void()> body) const {
   const absl::Time deadline = absl::Now() + timeout;
@@ -149,7 +149,7 @@ PosixError Cgroup::PollControlFileForChangeAfter(
   }
 }
 
-PosixError Cgroup::ContainsCallingProcess() const {
+PosixErrorOr<void> Cgroup::ContainsCallingProcess() const {
   ASSIGN_OR_RETURN_ERRNO(const absl::flat_hash_set<pid_t> procs, Procs());
   ASSIGN_OR_RETURN_ERRNO(const absl::flat_hash_set<pid_t> tasks, Tasks());
   const pid_t pid = getpid();
@@ -165,7 +165,7 @@ PosixError Cgroup::ContainsCallingProcess() const {
   return NoError();
 }
 
-PosixError Cgroup::ContainsCallingThread() const {
+PosixErrorOr<void> Cgroup::ContainsCallingThread() const {
   ASSIGN_OR_RETURN_ERRNO(const absl::flat_hash_set<pid_t> tasks, Tasks());
   const pid_t tid = syscall(SYS_gettid);
   if (!tasks.contains(tid)) {
@@ -175,11 +175,11 @@ PosixError Cgroup::ContainsCallingThread() const {
   return NoError();
 }
 
-PosixError Cgroup::Enter(pid_t pid) const {
+PosixErrorOr<void> Cgroup::Enter(pid_t pid) const {
   return WriteIntegerControlFile("cgroup.procs", static_cast<int64_t>(pid));
 }
 
-PosixError Cgroup::EnterThread(pid_t pid) const {
+PosixErrorOr<void> Cgroup::EnterThread(pid_t pid) const {
   return WriteIntegerControlFile("tasks", static_cast<int64_t>(pid));
 }
 
@@ -231,7 +231,7 @@ PosixErrorOr<Cgroup> Mounter::MountCgroup2fs(const std::string& mopts) {
   return cg;
 }
 
-PosixError Mounter::Unmount(const Cgroup& c) {
+PosixErrorOr<void> Mounter::Unmount(const Cgroup& c) {
   auto mount = mounts_.find(c.id());
   auto mountpoint = mountpoints_.find(c.id());
 

@@ -234,17 +234,17 @@ PosixErrorOr<std::vector<ParsedRule>> GetRules(
 std::vector<char> BuildNetlinkElement(const ElementDescriptor& desc);
 
 // Helper function to generate a batch netfilter request.
-PosixError NetlinkNetfilterBatchRequestAckOrError(const FileDescriptor& fd,
-                                                  uint32_t seq_start,
-                                                  uint32_t seq_end,
-                                                  void* request, size_t len);
+PosixErrorOr<void> NetlinkNetfilterBatchRequestAckOrError(
+    const FileDescriptor& fd, uint32_t seq_start, uint32_t seq_end,
+    void* request, size_t len);
 
 // Helper function to delete a table.
-PosixError DestroyNetfilterTable(FileDescriptor& fd,
-                                 absl::string_view table_name, int seq_num);
+PosixErrorOr<void> DestroyNetfilterTable(FileDescriptor& fd,
+                                         absl::string_view table_name,
+                                         int seq_num);
 
 // Helper function to flush all rules.
-PosixError NetfilterFlushRuleset(const FileDescriptor& fd);
+PosixErrorOr<void> NetfilterFlushRuleset(const FileDescriptor& fd);
 
 // Helper function to drain leftover messages from a netlink socket.
 void DrainNetlinkSocket(const FileDescriptor& fd);
@@ -252,9 +252,10 @@ void DrainNetlinkSocket(const FileDescriptor& fd);
 // Helper function to send a dump request and process each streamed message.
 // `on_item` is called for each dumped message; returning an error halts the
 // dump.
-PosixError NetlinkDumpRequest(
+PosixErrorOr<void> NetlinkDumpRequest(
     const FileDescriptor& fd, void* req, size_t req_len, uint32_t seq,
-    const std::function<PosixError(const struct nlmsghdr* hdr)>& on_item);
+    const std::function<PosixErrorOr<void>(const struct nlmsghdr* hdr)>&
+        on_item);
 
 class NlBatchReq {
  public:

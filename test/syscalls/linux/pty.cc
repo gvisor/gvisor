@@ -1902,7 +1902,7 @@ class JobControlTest : public ::testing::Test {
     }
   }
 
-  PosixError RunInChild(SubprocessCallback childFunc) {
+  PosixErrorOr<void> RunInChild(SubprocessCallback childFunc) {
     pid_t child = fork();
     if (!child) {
       childFunc();
@@ -1910,10 +1910,13 @@ class JobControlTest : public ::testing::Test {
     }
     int wstatus;
     if (waitpid(child, &wstatus, 0) != child) {
-      return PosixError(
-          errno, absl::StrCat("child failed with wait status: ", wstatus));
+      return PosixError(errno, "waitpid");
     }
-    return PosixError(wstatus, "process returned");
+    if (wstatus != 0) {
+      return PosixError(
+          ECHILD, absl::StrCat("child failed with wait status: ", wstatus));
+    }
+    return NoError();
   }
 
   // Master and replica ends of the PTY. Non-blocking.

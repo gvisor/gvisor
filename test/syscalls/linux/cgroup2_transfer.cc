@@ -71,7 +71,8 @@ PosixErrorOr<Cgroup> MountV1WhenAvailable(Mounter& mounter,
 
 // The final v1 unmount also releases controller state asynchronously, so the
 // controller need not be available to v2 when unmount returns.
-PosixError WaitForV2Controller(const Cgroup& cg, absl::string_view controller) {
+PosixErrorOr<void> WaitForV2Controller(const Cgroup& cg,
+                                       absl::string_view controller) {
   MonotonicTimer timer;
   timer.Start();
   while (true) {
@@ -220,10 +221,10 @@ TEST_F(Cgroup2Test, KillWithV1MemoryMounted) {
   // The killed task may leave the cgroup asynchronously; retry the removal.
   MonotonicTimer timer;
   timer.Start();
-  PosixError err;
+  PosixErrorOr<void> err;
   while (true) {
     err = Rmdir(child_cg.Path());
-    if (err.ok() || err.errno_value() != EBUSY ||
+    if (err.ok() || err.error().errno_value() != EBUSY ||
         timer.Duration() >= absl::Seconds(5)) {
       break;
     }

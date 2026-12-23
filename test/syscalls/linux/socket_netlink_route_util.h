@@ -39,8 +39,9 @@ struct Link {
   std::string kind;
 };
 
-PosixError DumpLinks(const FileDescriptor& fd, uint32_t seq,
-                     const std::function<void(const struct nlmsghdr* hdr)>& fn);
+PosixErrorOr<void> DumpLinks(
+    const FileDescriptor& fd, uint32_t seq,
+    const std::function<void(const struct nlmsghdr* hdr)>& fn);
 
 PosixErrorOr<std::vector<Link>> DumpLinks();
 PosixErrorOr<std::vector<Link>> DumpLinks(const FileDescriptor& fd);
@@ -52,28 +53,32 @@ PosixErrorOr<Link> GetLinkByName(const std::string& name);
 PosixErrorOr<Link> LoopbackLink();
 
 // LinkAddLocalAddr adds a new IFA_LOCAL address to the interface.
-PosixError LinkAddLocalAddr(FileDescriptor& fd, int index, int family,
-                            int prefixlen, const void* addr, int addrlen);
+PosixErrorOr<void> LinkAddLocalAddr(FileDescriptor& fd, int index, int family,
+                                    int prefixlen, const void* addr,
+                                    int addrlen);
 
 // LinkAddExclusiveLocalAddr adds a new IFA_LOCAL address with NLM_F_EXCL flag
 // to the interface.
-PosixError LinkAddExclusiveLocalAddr(FileDescriptor& fd, int index, int family,
-                                     int prefixlen, const void* addr,
-                                     int addrlen);
+PosixErrorOr<void> LinkAddExclusiveLocalAddr(FileDescriptor& fd, int index,
+                                             int family, int prefixlen,
+                                             const void* addr, int addrlen);
 
 // LinkReplaceLocalAddr replaces an IFA_LOCAL address on the interface.
-PosixError LinkReplaceLocalAddr(FileDescriptor& fd, int index, int family,
-                                int prefixlen, const void* addr, int addrlen);
+PosixErrorOr<void> LinkReplaceLocalAddr(FileDescriptor& fd, int index,
+                                        int family, int prefixlen,
+                                        const void* addr, int addrlen);
 
 // LinkDelLocalAddr removes IFA_LOCAL attribute on the interface.
-PosixError LinkDelLocalAddr(FileDescriptor& fd, int index, int family,
-                            int prefixlen, const void* addr, int addrlen);
+PosixErrorOr<void> LinkDelLocalAddr(FileDescriptor& fd, int index, int family,
+                                    int prefixlen, const void* addr,
+                                    int addrlen);
 
 // LinkChangeFlags changes interface flags. E.g. IFF_UP.
-PosixError LinkChangeFlags(int index, unsigned int flags, unsigned int change);
+PosixErrorOr<void> LinkChangeFlags(int index, unsigned int flags,
+                                   unsigned int change);
 
 // LinkSetMacAddr sets IFLA_ADDRESS attribute of the interface.
-PosixError LinkSetMacAddr(int index, const void* addr, int addrlen);
+PosixErrorOr<void> LinkSetMacAddr(int index, const void* addr, int addrlen);
 
 // Returns the link kind (IFLA_INFO_KIND inside IFLA_LINKINFO) for the given
 // interface message, or an empty string if IFLA_LINKINFO/IFLA_INFO_KIND is
@@ -82,30 +87,31 @@ PosixErrorOr<std::string> LinkKind(const struct nlmsghdr* hdr,
                                    const struct ifinfomsg* msg);
 
 // AddRoute adds a route to the given dst subnet via the given interface.
-PosixError AddUnicastRoute(int interface, int family, int prefixlen,
-                           const void* dst, int dstlen);
+PosixErrorOr<void> AddUnicastRoute(int interface, int family, int prefixlen,
+                                   const void* dst, int dstlen);
 
 // DelRoute removes a route to the given dst subnet via the given interface.
-PosixError DelUnicastRoute(int interface, int family, int prefixlen,
-                           const void* dst, int dstlen);
+PosixErrorOr<void> DelUnicastRoute(int interface, int family, int prefixlen,
+                                   const void* dst, int dstlen);
 
 // ReplaceUnicastRouteViaGateway replaces the route to the given dst subnet via
 // the given interface with one through the on-link gateway gw, using the same
 // metric as AddUnicastRoute.
-PosixError ReplaceUnicastRouteViaGateway(int interface, int family,
-                                         int prefixlen, const void* dst,
-                                         const void* gw, int addrlen);
+PosixErrorOr<void> ReplaceUnicastRouteViaGateway(int interface, int family,
+                                                 int prefixlen, const void* dst,
+                                                 const void* gw, int addrlen);
 
 // AddExclusiveLookupInTableRule adds a PBR rule that performs a route lookup
 // against the given table, for all packets destined to the given subnet.
-PosixError AddExclusiveLookupInTableRule(int family, int table, int priority,
-                                         int prefixlen, const void* dst,
-                                         int dstlen);
+PosixErrorOr<void> AddExclusiveLookupInTableRule(int family, int table,
+                                                 int priority, int prefixlen,
+                                                 const void* dst, int dstlen);
 
 // DelLookupInTableRule deletes a PBR rule that performs a route lookup against
 // given table, for all packets destined to the given subnet.
-PosixError DelLookupInTableRule(int family, int table, int priority,
-                                int prefixlen, const void* dst, int dstlen);
+PosixErrorOr<void> DelLookupInTableRule(int family, int table, int priority,
+                                        int prefixlen, const void* dst,
+                                        int dstlen);
 
 }  // namespace testing
 }  // namespace gvisor

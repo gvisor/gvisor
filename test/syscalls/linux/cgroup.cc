@@ -770,8 +770,9 @@ TEST(CPUAcctCgroup, NoDoubleAccounting) {
 
 // WriteAndVerifyControlValue attempts to write val to a cgroup file at path,
 // and verify the value by reading it afterwards.
-PosixError WriteAndVerifyControlValue(const Cgroup& c, absl::string_view path,
-                                      int64_t val) {
+PosixErrorOr<void> WriteAndVerifyControlValue(const Cgroup& c,
+                                              absl::string_view path,
+                                              int64_t val) {
   RETURN_IF_ERRNO(c.WriteIntegerControlFile(path, val));
   ASSIGN_OR_RETURN_ERRNO(int64_t newval, c.ReadIntegerControlFile(path));
   if (newval != val) {

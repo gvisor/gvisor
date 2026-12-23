@@ -254,8 +254,8 @@ TEST(ChownTest, SetGroupIdBitDeniedWithoutCapFsetIdOrRelevantGroup) {
   });
 }
 
-using Chown =
-    std::function<PosixError(const std::string&, uid_t owner, gid_t group)>;
+using Chown = std::function<PosixErrorOr<void>(const std::string&, uid_t owner,
+                                               gid_t group)>;
 
 class ChownParamTest : public ::testing::TestWithParam<Chown> {};
 
@@ -365,7 +365,7 @@ TEST_P(ChownParamTest, ChownFileSucceedsAsRoot) {
   fileChowned.Notify();
 }
 
-PosixError errorFromReturn(const std::string& name, int ret) {
+PosixErrorOr<void> errorFromReturn(const std::string& name, int ret) {
   if (ret == -1) {
     return PosixError(errno, absl::StrCat(name, " failed"));
   }
@@ -375,29 +375,34 @@ PosixError errorFromReturn(const std::string& name, int ret) {
 INSTANTIATE_TEST_SUITE_P(
     ChownKinds, ChownParamTest,
     ::testing::Values(
-        [](const std::string& path, uid_t owner, gid_t group) -> PosixError {
+        [](const std::string& path, uid_t owner,
+           gid_t group) -> PosixErrorOr<void> {
           int rc = chown(path.c_str(), owner, group);
           MaybeSave();
           return errorFromReturn("chown", rc);
         },
-        [](const std::string& path, uid_t owner, gid_t group) -> PosixError {
+        [](const std::string& path, uid_t owner,
+           gid_t group) -> PosixErrorOr<void> {
           int rc = lchown(path.c_str(), owner, group);
           MaybeSave();
           return errorFromReturn("lchown", rc);
         },
-        [](const std::string& path, uid_t owner, gid_t group) -> PosixError {
+        [](const std::string& path, uid_t owner,
+           gid_t group) -> PosixErrorOr<void> {
           ASSIGN_OR_RETURN_ERRNO(auto fd, Open(path, O_RDWR));
           int rc = fchown(fd.get(), owner, group);
           MaybeSave();
           return errorFromReturn("fchown", rc);
         },
-        [](const std::string& path, uid_t owner, gid_t group) -> PosixError {
+        [](const std::string& path, uid_t owner,
+           gid_t group) -> PosixErrorOr<void> {
           ASSIGN_OR_RETURN_ERRNO(auto fd, Open(path, O_RDWR));
           int rc = fchownat(fd.get(), "", owner, group, AT_EMPTY_PATH);
           MaybeSave();
           return errorFromReturn("fchownat-fd", rc);
         },
-        [](const std::string& path, uid_t owner, gid_t group) -> PosixError {
+        [](const std::string& path, uid_t owner,
+           gid_t group) -> PosixErrorOr<void> {
           ASSIGN_OR_RETURN_ERRNO(auto dirfd, Open(std::string(Dirname(path)),
                                                   O_DIRECTORY | O_RDONLY));
           int rc = fchownat(dirfd.get(), std::string(Basename(path)).c_str(),
@@ -405,7 +410,8 @@ INSTANTIATE_TEST_SUITE_P(
           MaybeSave();
           return errorFromReturn("fchownat-dirfd", rc);
         },
-        [](const std::string& path, uid_t owner, gid_t group) -> PosixError {
+        [](const std::string& path, uid_t owner,
+           gid_t group) -> PosixErrorOr<void> {
           ASSIGN_OR_RETURN_ERRNO(auto dirfd, Open(std::string(Dirname(path)),
                                                   O_DIRECTORY | O_PATH));
           int rc = fchownat(dirfd.get(), std::string(Basename(path)).c_str(),

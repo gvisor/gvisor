@@ -3967,7 +3967,7 @@ TEST(NetlinkRouteTest, DeleteRouteRemovesFirstMatchOnly) {
 
   // Deletes 10.0.0.0/24 without naming an output interface, so that both
   // routes match the request.
-  auto del_route = [&]() -> PosixError {
+  auto del_route = [&]() -> PosixErrorOr<void> {
     struct request {
       struct nlmsghdr hdr;
       struct rtmsg rtm;
@@ -4154,6 +4154,7 @@ TEST(NetlinkRouteTest, VethAddRefusedPeerNetnsLeavesNothing) {
         VethRequest req =
             GetVethRequest(kSeq, "veth1", "veth2", outer_nsfd.get());
         TEST_CHECK(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len)
+                       .error()
                        .errno_value() == EPERM);
 
         TEST_CHECK(if_nametoindex("veth1") == 0);
@@ -4245,7 +4246,7 @@ PosixErrorOr<bool> Bindable(const struct sockaddr_in6& addr) {
 
 // Waits until a socket can bind to addr. On Linux, duplicate address detection
 // takes a few seconds. gVisor does not run it.
-PosixError WaitBindable(const struct sockaddr_in6& addr) {
+PosixErrorOr<void> WaitBindable(const struct sockaddr_in6& addr) {
   for (int i = 0; i < 100; ++i) {
     ASSIGN_OR_RETURN_ERRNO(bool bindable, Bindable(addr));
     if (bindable) {
@@ -4329,9 +4330,11 @@ TEST(NetlinkRouteTest, BridgeAddUnnamed) {
   FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
   BridgeRequest req = GetBridgeRequest(kSeq, "");
-  PosixError err = NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len);
+  PosixErrorOr<void> err =
+      NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len);
   // Native Linux kernels may not be built with CONFIG_BRIDGE.
-  SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
+  SKIP_IF(!IsRunningOnGvisor() && !err.ok() &&
+          err.error().errno_value() == EOPNOTSUPP);
   ASSERT_NO_ERRNO(err);
 
   for (const Link& link : ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(fd))) {
@@ -4368,10 +4371,11 @@ TEST(NetlinkRouteTest, LinkInfoKind) {
       NetlinkRequestAckOrError(fd, kSeq, &veth_req, veth_req.hdr.nlmsg_len));
 
   BridgeRequest br_req = GetBridgeRequest(kSeq + 1, "br0");
-  PosixError err =
+  PosixErrorOr<void> err =
       NetlinkRequestAckOrError(fd, kSeq + 1, &br_req, br_req.hdr.nlmsg_len);
   // Native Linux kernels may not be built with CONFIG_BRIDGE.
-  SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
+  SKIP_IF(!IsRunningOnGvisor() && !err.ok() &&
+          err.error().errno_value() == EOPNOTSUPP);
   ASSERT_NO_ERRNO(err);
 
   FileDescriptor sock =
@@ -4584,8 +4588,8 @@ TEST(NetlinkRouteTest, NewRouteLinkLocalGateway) {
       NetlinkRequestAckOrError(fd, kSeq + 1, &req, req.hdr.nlmsg_len));
 }
 
-PosixError AddNoDadAddr(FileDescriptor& fd, int index, int family,
-                        int prefixlen, const char* local) {
+PosixErrorOr<void> AddNoDadAddr(FileDescriptor& fd, int index, int family,
+                                int prefixlen, const char* local) {
   struct {
     struct nlmsghdr hdr;
     struct ifaddrmsg ifa;
