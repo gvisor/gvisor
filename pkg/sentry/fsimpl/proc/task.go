@@ -177,8 +177,8 @@ func (i *taskInode) UnregisterDentry(d *kernfs.Dentry) {
 // Valid implements kernfs.Inode.Valid. This inode remains valid as long
 // as the task is still running. When it's dead, another tasks with the same
 // PID could replace it.
-func (i *taskInode) Valid(ctx context.Context, parent *kernfs.Dentry, name string) bool {
-	return i.task.ExitState() != kernel.TaskExitDead
+func (i *taskInode) Valid(ctx context.Context, parent *kernfs.Dentry, name string) (bool, error) {
+	return i.task.ExitState() != kernel.TaskExitDead, nil
 }
 
 // Open implements kernfs.Inode.Open.
@@ -266,8 +266,11 @@ func (fs *filesystem) newTaskOwnedDir(ctx context.Context, task *kernel.Task, in
 	return &taskOwnedInode{Inode: dir, owner: task}
 }
 
-func (i *taskOwnedInode) Valid(ctx context.Context, parent *kernfs.Dentry, name string) bool {
-	return i.owner.ExitState() != kernel.TaskExitDead && i.Inode.Valid(ctx, parent, name)
+func (i *taskOwnedInode) Valid(ctx context.Context, parent *kernfs.Dentry, name string) (bool, error) {
+	if i.owner.ExitState() == kernel.TaskExitDead {
+		return false, nil
+	}
+	return i.Inode.Valid(ctx, parent, name)
 }
 
 // Stat implements kernfs.Inode.Stat.

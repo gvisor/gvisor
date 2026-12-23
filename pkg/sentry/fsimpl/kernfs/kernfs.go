@@ -822,9 +822,11 @@ type Inode interface {
 	// kept in the kernfs dentry tree.
 	Keep() bool
 
-	// Valid should return true if this inode is still valid, or needs to
-	// be resolved again by a call to Lookup.
-	Valid(ctx context.Context, parent *Dentry, name string) bool
+	// Valid returns whether this inode is still valid. If it returns false, the
+	// dentry is invalidated, which detaches any mounts on it, and the name is
+	// resolved again by a call to Lookup. If Valid can't tell, it returns an
+	// error, and the dentry does not change.
+	Valid(ctx context.Context, parent *Dentry, name string) (bool, error)
 
 	// Watches returns the set of inotify watches associated with this inode.
 	Watches() *vfs.Watches

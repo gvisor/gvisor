@@ -239,8 +239,8 @@ func (c *cgroup) Open(ctx context.Context, rp *vfs.ResolvingPath, kd *kernfs.Den
 }
 
 // Valid implements kernfs.Inode.Valid.
-func (c *cgroup) Valid(ctx context.Context, parent *kernfs.Dentry, name string) bool {
-	return !c.deleted.Load()
+func (c *cgroup) Valid(ctx context.Context, parent *kernfs.Dentry, name string) (bool, error) {
+	return !c.deleted.Load(), nil
 }
 
 // Lookup implements kernfs.Inode.Lookup.
