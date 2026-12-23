@@ -22,9 +22,7 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <cstdint>
 #include <cstdlib>
-#include <functional>
 #include <iostream>
 #include <vector>
 
@@ -136,7 +134,7 @@ SignalTestResult ItimerSignalTest(int id, clock_t main_clock,
   TEST_PCHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, socketfds) == 0);
 
   // Do the spinning in the workers.
-  std::function<void*(int)> work = [&](int socket_fd) {
+  auto work = [&](int socket_fd) {
     FileDescriptor fd(socket_fd);
 
     absl::Time finish = Now(worker_clock) + kTestDuration;
@@ -158,13 +156,11 @@ SignalTestResult ItimerSignalTest(int id, clock_t main_clock,
       RetryEINTR(write)(fd.get(), &c, 1);
     }
 
-    return reinterpret_cast<void*>(signal_test_num_samples.load());
+    return signal_test_num_samples.load();
   };
 
-  ScopedThread th1(
-      static_cast<std::function<void*()>>(std::bind(work, socketfds[0])));
-  ScopedThread th2(
-      static_cast<std::function<void*()>>(std::bind(work, socketfds[1])));
+  ScopedThread th1([&] { return work(socketfds[0]); });
+  ScopedThread th2([&] { return work(socketfds[1]); });
 
   absl::Time start = Now(main_clock);
   // Start the timer.
@@ -182,8 +178,8 @@ SignalTestResult ItimerSignalTest(int id, clock_t main_clock,
   SignalTestResult result;
 
   // Wait for the workers to be done and collect their sample counts.
-  result.worker_samples.push_back(reinterpret_cast<int64_t>(th1.Join()));
-  result.worker_samples.push_back(reinterpret_cast<int64_t>(th2.Join()));
+  result.worker_samples.push_back(th1.Join());
+  result.worker_samples.push_back(th2.Join());
   cleanup_itimer.Release()();
   result.expected_total = (Now(main_clock) - start) / kPeriod;
   result.main_thread_samples = signal_test_num_samples.load();
