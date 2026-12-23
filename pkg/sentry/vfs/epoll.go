@@ -16,6 +16,7 @@ package vfs
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -47,6 +48,18 @@ type EpollInstance struct {
 	// interest is the set of file descriptors that are registered with the
 	// EpollInstance for monitoring.
 	interest map[epollInterestKey]*epollInterest
+
+	// updaters contains the epollInterests in interest whose files are
+	// EventUpdaters, except EpollInstances. It is separate from interest so
+	// that UpdateEvents does not visit the other files. updaters is protected
+	// by interestMu.
+	updaters map[*epollInterest]EventUpdater
+
+	// updateSeq is advanced by each UpdateEvents that visits updaters. It is
+	// not saved because the sequence starts again after restore.
+	//
+	// +checklocks:interestMu
+	updateSeq EventUpdateSeq `state:"nosave"`
 
 	// readyMu protects ready, readySeq, epollInterest.ready, and
 	// epollInterest.epollInterestEntry. ready is analogous to Linux's struct
@@ -118,6 +131,63 @@ type epollInterest struct {
 	userData [2]int32
 }
 
+// EventUpdater is implemented by FileDescriptionImpls, such as timer fds, that
+// can have events that are due but not yet notified.
+type EventUpdater interface {
+	// UpdateEvents notifies the file's waiters of the events that were due when
+	// NextEventUpdateSeq returned seq. A task can call it many times for one
+	// file with the same seq, because poll arrays and epoll instances can
+	// contain a file many times. Each notification visits all waiters, so an
+	// implementation must notify them only once for each seq (see
+	// EventUpdateSeq.Advance).
+	UpdateEvents(seq EventUpdateSeq)
+}
+
+// EventUpdateSeq orders the starts of event updates. The zero value is before
+// all updates.
+type EventUpdateSeq uint64
+
+// lastEventUpdateSeq is the last value that NextEventUpdateSeq returned.
+var lastEventUpdateSeq atomicbitops.Uint64
+
+// NextEventUpdateSeq starts an event update. The caller passes the returned
+// value to UpdateEvents of each file.
+func NextEventUpdateSeq() EventUpdateSeq {
+	return EventUpdateSeq(lastEventUpdateSeq.Add(1))
+}
+
+// Advance returns whether a file whose last update started at s needs an update
+// for seq. If so, it sets s to the start of that update, which the caller must
+// then do. The file's lock that protects s must be locked until the update is
+// done, so that a later call returns false only after the update.
+func (s *EventUpdateSeq) Advance(seq EventUpdateSeq) bool {
+	if *s >= seq {
+		return false
+	}
+	*s = EventUpdateSeq(lastEventUpdateSeq.Load())
+	return true
+}
+
+// HasEventUpdaters returns whether UpdateEvents has files to update.
+func (ep *EpollInstance) HasEventUpdaters() bool {
+	ep.interestMu.Lock()
+	defer ep.interestMu.Unlock()
+	return len(ep.updaters) != 0
+}
+
+// UpdateEvents implements EventUpdater.UpdateEvents. It does not update files
+// that are registered with nested EpollInstances.
+func (ep *EpollInstance) UpdateEvents(seq EventUpdateSeq) {
+	ep.interestMu.Lock()
+	defer ep.interestMu.Unlock()
+	if !ep.updateSeq.Advance(seq) {
+		return
+	}
+	for _, updater := range ep.updaters {
+		updater.UpdateEvents(seq)
+	}
+}
+
 // NewEpollInstanceFD returns a FileDescription representing a new epoll
 // instance. A reference is taken on the returned FileDescription.
 func (vfs *VirtualFilesystem) NewEpollInstanceFD(ctx context.Context) (*FileDescription, error) {
@@ -150,6 +220,7 @@ func (ep *EpollInstance) Release(ctx context.Context) {
 		file.epollMu.Unlock()
 	}
 	ep.interest = nil
+	ep.updaters = nil
 }
 
 // Readiness implements waiter.Waitable.Readiness.
@@ -284,6 +355,14 @@ func (ep *EpollInstance) AddInterest(file *FileDescription, num int32, event lin
 		userData: event.Data,
 	}
 	ep.interest[key] = epi
+	if subep == nil {
+		if updater, ok := file.impl.(EventUpdater); ok {
+			if ep.updaters == nil {
+				ep.updaters = make(map[*epollInterest]EventUpdater)
+			}
+			ep.updaters[epi] = updater
+		}
+	}
 	wmask := waiter.EventMaskFromLinux(mask)
 	epi.waiter.Init(epi, wmask)
 	if err := file.EventRegister(&epi.waiter); err != nil {
@@ -436,6 +515,7 @@ func (epi *epollInterest) NotifyEvent(waiter.EventMask) {
 // Preconditions: ep.interestMu must be locked.
 func (ep *EpollInstance) removeLocked(epi *epollInterest) {
 	delete(ep.interest, epi.key)
+	delete(ep.updaters, epi)
 	epi.mask = 0
 	ep.readyMu.Lock()
 	if epi.ready {

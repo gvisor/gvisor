@@ -358,8 +358,7 @@ func ItimerspecFromSetting(now Time, s Setting) linux.Itimerspec {
 //
 // Settings may be created by successive calls to At with decreasing
 // values of now (i.e. time may appear to go backward). Supporting this is
-// required to support non-monotonic clocks, as well as allowing
-// Timer.clock.Now() to be called without holding Timer.mu.
+// required to support non-monotonic clocks.
 func (s Setting) At(now Time) (Setting, uint64) {
 	if !s.Enabled {
 		return s, 0

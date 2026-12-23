@@ -189,6 +189,7 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
+#include "test/util/cleanup.h"
 #include "test/util/fs_util.h"
 #include "test/util/logging.h"
 #include "test/util/posix_error.h"
@@ -281,6 +282,10 @@ inline int NumCPUs() { return std::thread::hardware_concurrency(); }
 
 // Converts cpu_set_t to a std::string for easy examination.
 std::string CPUSetToString(const cpu_set_t& set, size_t cpus = CPU_SETSIZE);
+
+// Restricts the calling thread to the CPU that it runs on. The returned
+// Cleanup restores the previous CPU affinity of the thread.
+PosixErrorOr<Cleanup> PinToCurrentCPU();
 
 struct OpenFd {
   // fd is the open file descriptor number.
