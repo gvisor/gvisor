@@ -310,7 +310,7 @@ def _nogo_aspect_impl(target, ctx):
         return [ctx.rule.attr.target[NogoInfo]]
 
     is_binary = ctx.rule.kind in ("go_binary", "go_non_executable_binary")
-    is_test = ctx.rule.kind in ("go_test", "_static_go_test")
+    is_test = ctx.rule.kind in ("go_test", "_musl_go_test")
     analyze_sources = is_binary or is_test or ctx.rule.kind in ("go_library", "go_tool_library")
     if analyze_sources:
         srcs = ctx.rule.files.srcs

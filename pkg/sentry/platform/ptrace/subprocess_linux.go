@@ -18,6 +18,7 @@
 package ptrace
 
 import (
+	"errors"
 	"fmt"
 
 	"golang.org/x/sys/unix"
@@ -30,6 +31,17 @@ import (
 )
 
 const syscallEvent unix.Signal = 0x80
+
+// errRseqRegistered is returned when a new stub process inherits a registered
+// rseq area. The stub unmaps the area, and the host kernel sends SIGSEGV to
+// the stub each time that it fails to update the area.
+var errRseqRegistered = errors.New("stub process inherited a registered rseq area; start the process with GLIBC_TUNABLES=glibc.pthread.rseq=0 (append it with ':' to other glibc tunables)")
+
+// errStubKept is returned when stub creation fails, but the stub process stays
+// stopped because its exit would kill this process. The stub gets SIGKILL
+// when the thread that created it exits (PTRACE_O_EXITKILL and
+// PR_SET_PDEATHSIG), so that thread must not exit.
+var errStubKept = errors.New("the stub process stays stopped, because its exit would kill this process")
 
 // createStub creates a fresh stub processes.
 //
@@ -45,8 +57,12 @@ func createStub() (*thread, error) {
 	// ptrace emulation check. This simplifies using SYSEMU, since seccomp
 	// will never run for emulation. Seccomp will only run for injected
 	// system calls, and thus we can use RET_KILL as our violation action.
+	latestSeccomp, err := probeSeccomp()
+	if err != nil {
+		return nil, fmt.Errorf("creating seccomp probe stub: %w", err)
+	}
 	var defaultAction seccomp.Action
-	if probeSeccomp() {
+	if latestSeccomp {
 		log.Infof("Latest seccomp behavior found (kernel >= 4.8 likely)")
 		defaultAction = seccomp.KillThread
 	} else {
@@ -127,6 +143,22 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 			return nil, fmt.Errorf("wait failed: expected SIGSTOP, got %v", sig)
 		}
 		t.attach()
+		// This runs only before the Sentry installs its seccomp
+		// filters, so they need not allow
+		// PTRACE_GET_RSEQ_CONFIGURATION.
+		registered, err := t.rseqRegistered()
+		if err == nil && registered {
+			err = errRseqRegistered
+		}
+		if err != nil {
+			if flags&unix.CSIGNAL == uintptr(unix.SIGKILL) {
+				// The exit of the stub would kill this
+				// process, so keep it.
+				return nil, errors.Join(err, errStubKept)
+			}
+			t.destroy()
+			return nil, err
+		}
 		t.grabInitRegs()
 
 		return t, nil

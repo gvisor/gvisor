@@ -184,11 +184,11 @@ func enableCpuidFault() {
 // See createStub for more information.
 //
 // Precondition: the runtime OS thread must be locked.
-func probeSeccomp() bool {
+func probeSeccomp() (bool, error) {
 	// Create a completely new, destroyable process.
 	t, err := attachedThread(0, seccomp.ReturnError)
 	if err != nil {
-		panic(fmt.Sprintf("seccomp probe failed: %v", err))
+		return false, err
 	}
 	defer t.destroy()
 
@@ -216,11 +216,11 @@ func probeSeccomp() bool {
 			if _, err := syscallReturnValue(&regs); err == nil {
 				// The seccomp errno mode ran first, and reset
 				// the error in the registers.
-				return false
+				return false, nil
 			}
 			// The seccomp hook did not run yet, and therefore it
 			// is safe to use RET_KILL mode for dispatched calls.
-			return true
+			return true, nil
 		}
 	}
 }
