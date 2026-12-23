@@ -420,6 +420,23 @@ TEST_F(PollTest, EventsFieldNotModifiedOnError) {
   EXPECT_EQ(poll_fd.events, POLLOUT);
 }
 
+using PollTimerTest = TimerClockTest;
+
+// poll reports an event that happens no later than the timeout.
+TEST_P(PollTimerTest, ExpiresAtTimeout) {
+  TimerExpiresAtTimeoutTest(
+      GetParam().id, [](const FileDescriptor& tfd, absl::Duration timeout) {
+        struct pollfd pfd = {.fd = tfd.get(), .events = POLLIN};
+        const int ret = poll(&pfd, 1, absl::ToInt64Milliseconds(timeout));
+        EXPECT_EQ(pfd.revents, ret == 1 ? POLLIN : 0);
+        return ret;
+      });
+}
+
+INSTANTIATE_TEST_SUITE_P(Clocks, PollTimerTest,
+                         ::testing::ValuesIn(kTimerClocks),
+                         PollTimerTest::Name);
+
 }  // namespace
 }  // namespace testing
 }  // namespace gvisor

@@ -182,43 +182,26 @@ func (t *SampledTimer) Clock() Clock {
 //
 // +checklocksexclude:t.mu
 func (t *SampledTimer) Get() (Time, Setting) {
-	// Optimistically read t.Clock().Now() before locking t.mu, as t.clock is
-	// unlikely to change.
-	unlockedClock := t.Clock()
-	now := unlockedClock.Now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.pauseState != timerUnpaused {
 		panic(fmt.Sprintf("SampledTimer(%p).Get called in pause state %v", t, t.pauseState))
 	}
-	if t.clock != unlockedClock {
-		now = t.clock.Now()
-	}
-	s, exp := t.setting.At(now)
-	t.setting = s
-	if exp > 0 {
-		t.listener.NotifyTimer(exp)
-	}
-	t.resetKickerLocked(now)
-	return now, s
+	now := t.clock.Now()
+	t.expireLocked(now)
+	return now, t.setting
 }
 
 // Set implements Timer.Set.
 //
 // +checklocksexclude:t.mu
 func (t *SampledTimer) Set(s Setting, f func()) (Time, Setting) {
-	// Optimistically read t.Clock().Now() before locking t.mu, as t.clock is
-	// unlikely to change.
-	unlockedClock := t.Clock()
-	now := unlockedClock.Now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.pauseState != timerUnpaused {
 		panic(fmt.Sprintf("SampledTimer(%p).Set called in pause state %v", t, t.pauseState))
 	}
-	if t.clock != unlockedClock {
-		now = t.clock.Now()
-	}
+	now := t.clock.Now()
 	oldS, oldExp := t.setting.At(now)
 	if oldExp > 0 {
 		t.listener.NotifyTimer(oldExp)
@@ -278,12 +261,12 @@ func (t *SampledTimer) SetWithClock(c SampledClock, s Setting, f func()) (Time, 
 //
 // +checklocksexclude:t.mu
 func (t *SampledTimer) SetClock(c SampledClock, s Setting) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	var now Time
 	if s.Enabled {
 		now = c.Now()
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.setting = s
 	if oldC := t.clock; oldC != c {
 		oldC.EventUnregister(&t.entry)
@@ -311,23 +294,43 @@ func (t *SampledTimer) runGoroutine() {
 	}
 }
 
+// Update records the expirations of t that are due and that t's goroutine has
+// not recorded yet. When Update returns, t's Listener has been notified of
+// them, unless t is paused, destroyed, or was restored but never resumed.
+//
+// +checklocksexclude:t.mu
+func (t *SampledTimer) Update() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// t.kicker may be nil if we were restored but never resumed.
+	if t.pauseState != timerUnpaused || t.kicker == nil || !t.setting.Enabled {
+		return
+	}
+	if now := t.clock.Now(); !now.Before(t.setting.Next) {
+		t.expireLocked(now)
+	}
+}
+
 // tick requests that the SampledTimer immediately check for expirations and
 // re-evaluate when it should next check for expirations.
 //
 // +checklocksexclude:t.mu
 func (t *SampledTimer) tick() {
-	// Optimistically read t.Clock().Now() before locking t.mu, as t.clock is
-	// unlikely to change.
-	unlockedClock := t.Clock()
-	now := unlockedClock.Now()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.pauseState != timerUnpaused {
 		return
 	}
-	if t.clock != unlockedClock {
-		now = t.clock.Now()
-	}
+	t.expireLocked(t.clock.Now())
+}
+
+// expireLocked records the expirations up to now, and sets when t's goroutine
+// next checks for expirations. now must be read with t.mu locked: an older time
+// would replace the wakeup that a concurrent call set, with one that is too
+// late.
+//
+// +checklocks:t.mu
+func (t *SampledTimer) expireLocked(now Time) {
 	s, exp := t.setting.At(now)
 	t.setting = s
 	if exp > 0 {

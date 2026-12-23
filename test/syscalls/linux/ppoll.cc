@@ -25,6 +25,7 @@
 #include "gtest/gtest.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/base_poll_test.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -156,6 +157,24 @@ TEST_F(PpollTest, SignalMaskAllowsSignal) {
   EXPECT_TRUE(TimerFired());
   EXPECT_GT(absl::DurationFromTimespec(timeout), absl::Duration());
 }
+
+using PpollTimerTest = TimerClockTest;
+
+// ppoll reports an event that happens no later than the timeout.
+TEST_P(PpollTimerTest, ExpiresAtTimeout) {
+  TimerExpiresAtTimeoutTest(
+      GetParam().id, [](const FileDescriptor& tfd, absl::Duration timeout) {
+        struct pollfd pfd = {.fd = tfd.get(), .events = POLLIN};
+        struct timespec ts = absl::ToTimespec(timeout);
+        const int ret = syscallPpoll(&pfd, 1, &ts, nullptr, 0);
+        EXPECT_EQ(pfd.revents, ret == 1 ? POLLIN : 0);
+        return ret;
+      });
+}
+
+INSTANTIATE_TEST_SUITE_P(Clocks, PpollTimerTest,
+                         ::testing::ValuesIn(kTimerClocks),
+                         PpollTimerTest::Name);
 
 }  // namespace
 }  // namespace testing
