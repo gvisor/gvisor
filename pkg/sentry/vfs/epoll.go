@@ -24,8 +24,12 @@ import (
 )
 
 // epollCycleMu serializes attempts to register EpollInstances with other
-// EpollInstances in order to check for cycles.
+// EpollInstances in order to check for cycles and chains that are too long.
 var epollCycleMu sync.Mutex
+
+// maxEpollChain is the maximum number of EpollInstances in a chain in which
+// each one is registered with the previous one.
+const maxEpollChain = 5
 
 // EpollInstance represents an epoll instance, as described by epoll(7).
 //
@@ -252,13 +256,14 @@ func (ep *EpollInstance) AddInterest(file *FileDescription, num int32, event lin
 		}
 	}
 
-	// Check for cyclic polling if necessary.
+	// Check for cyclic and too deep polling if necessary.
 	if subep != nil {
 		epollCycleMu.Lock()
 		// epollCycleMu must be locked for the rest of AddInterest to ensure
-		// that cyclic polling is not introduced after the check.
+		// that neither is introduced after the check.
 		defer epollCycleMu.Unlock()
-		if subep.mightPoll(ep) {
+		above := ep.chainAbove(make(map[*EpollInstance]int))
+		if above+subep.chainBelow(ep, make(map[*EpollInstance]int)) > maxEpollChain {
 			return linuxerr.ELOOP
 		}
 	}
@@ -309,29 +314,52 @@ func (ep *EpollInstance) AddInterest(file *FileDescription, num int32, event lin
 	return nil
 }
 
-func (ep *EpollInstance) mightPoll(ep2 *EpollInstance) bool {
-	return ep.mightPollRecursive(ep2, 4) // Linux: fs/eventpoll.c:EP_MAX_NESTS
+// chainAbove returns the number of EpollInstances in the longest chain that
+// ends with ep, in which each one is registered with the previous one. chains
+// contains the results of previous calls.
+//
+// Preconditions: epollCycleMu must be locked.
+func (ep *EpollInstance) chainAbove(chains map[*EpollInstance]int) int {
+	if n, ok := chains[ep]; ok {
+		return n
+	}
+	var parents []*EpollInstance
+	ep.vfsfd.epollMu.Lock()
+	for epi := range ep.vfsfd.epolls {
+		parents = append(parents, epi.epoll)
+	}
+	ep.vfsfd.epollMu.Unlock()
+	n := 0
+	for _, parent := range parents {
+		n = max(n, parent.chainAbove(chains))
+	}
+	chains[ep] = n + 1
+	return n + 1
 }
 
-func (ep *EpollInstance) mightPollRecursive(ep2 *EpollInstance, remainingRecursion int) bool {
+// chainBelow returns the number of EpollInstances in the longest chain that
+// starts with ep, in which each one is registered with the previous one. If a
+// chain contains target, chainBelow returns at least maxEpollChain. chains
+// contains the results of previous calls.
+//
+// Preconditions: epollCycleMu must be locked.
+func (ep *EpollInstance) chainBelow(target *EpollInstance, chains map[*EpollInstance]int) int {
+	if ep == target {
+		return maxEpollChain
+	}
+	if n, ok := chains[ep]; ok {
+		return n
+	}
 	ep.interestMu.Lock()
 	defer ep.interestMu.Unlock()
+	n := 0
 	for key := range ep.interest {
-		nextep, ok := key.file.impl.(*EpollInstance)
-		if !ok {
-			continue
-		}
-		if nextep == ep2 {
-			return true
-		}
-		if remainingRecursion == 0 {
-			return true
-		}
-		if nextep.mightPollRecursive(ep2, remainingRecursion-1) {
-			return true
+		if subep, ok := key.file.impl.(*EpollInstance); ok {
+			n = max(n, subep.chainBelow(target, chains))
 		}
 	}
-	return false
+	chains[ep] = n + 1
+	return n + 1
 }
 
 // ModifyInterest implements the semantics of EPOLL_CTL_MOD.
