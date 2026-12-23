@@ -97,6 +97,14 @@ const (
 	// AnnotationCPUFeatures is the annotation used to control cpu features
 	// that exposed to user apps.
 	AnnotationCPUFeatures = "dev.gvisor.internal.cpufeatures"
+
+	// AnnotationRetainMountNamespace retains a subcontainer's mount namespace
+	// until the container is destroyed so control operations can inspect its
+	// rootfs after exit.
+	//
+	// Usage:
+	//	"dev.gvisor.internal.retain-mount-namespace": "true"
+	AnnotationRetainMountNamespace = "dev.gvisor.internal.retain-mount-namespace"
 )
 
 // LINT.ThenChange(:Features)
@@ -1276,6 +1284,9 @@ func IsProcFDPath(path string) bool {
 // AnnotationToBool parses the annotation value as a bool. On failure, it logs a warning and
 // returns false.
 func AnnotationToBool(spec *specs.Spec, annotation string) bool {
+	if spec == nil {
+		return false
+	}
 	val, ok := spec.Annotations[annotation]
 	if !ok {
 		return false
@@ -1358,6 +1369,7 @@ func Features() *features.Features {
 		annotations["dev.gvisor.internal.seccomp.cont"] = "RuntimeDefault"
 		annotations[AnnotationTPU] = ""
 		annotations[AnnotationCPUFeatures] = ""
+		annotations[AnnotationRetainMountNamespace] = ""
 		// LINT.ThenChange(:features_annotations)
 		feat.Annotations = annotations
 
@@ -1375,6 +1387,7 @@ func Features() *features.Features {
 			"dev.gvisor.internal.seccomp.",
 			AnnotationTPU,
 			AnnotationCPUFeatures,
+			AnnotationRetainMountNamespace,
 		)
 		// LINT.ThenChange(:features_annotations)
 

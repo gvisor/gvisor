@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -2490,4 +2491,126 @@ func onlyPID(t *testing.T, c *Container) int {
 		t.Fatalf("got %d processes in %q, want 1: %v", len(pl), c.ID, pl)
 	}
 	return int(pl[0].PID)
+}
+
+// TestCheckpointRestoreNoRootContainerRetainMountNamespaceTarAfterExit verifies
+// that a subcontainer with AnnotationRetainMountNamespace survives both a
+// resuming checkpoint and a restore without leaking its mount namespace, can
+// still export its rootfs upper layer after exiting in both sandboxes, and
+// rejects checkpointing once exited while still retaining the mount namespace.
+func TestCheckpointRestoreNoRootContainerRetainMountNamespaceTarAfterExit(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	if err := conf.Overlay2.Set("root:memory"); err != nil {
+		t.Fatalf("Overlay2.Set(root:memory) failed: %v", err)
+	}
+	setupTestRootDir(t, conf)
+
+	dir := checkpointDir(t)
+	readyPath := filepath.Join(dir, "ready")
+	readyFile, err := createWriteableOutputFile(readyPath)
+	if err != nil {
+		t.Fatalf("createWriteableOutputFile(ready) failed: %v", err)
+	}
+	defer readyFile.Close()
+	goPath := filepath.Join(dir, "go")
+
+	script := fmt.Sprintf("mkdir -p /out && echo before > /out/before.txt && echo ready > %q && while [ ! -e %q ]; do sleep 0.1; done && echo after > /out/after.txt", readyPath, goPath)
+
+	sbID := testutil.RandomContainerID()
+	sb := startNoRootContainerSandbox(t, conf, sbID)
+	spec := noRootContainerSubSpec(sbID, "/bin/sh", "-c", script)
+	spec.Root.Readonly = false
+	spec.Annotations[specutils.AnnotationRetainMountNamespace] = "true"
+	spec.Annotations[specutils.ContainerdContainerNameAnnotation] = "retained"
+	origSub := startNoRootContainerSubWithSpec(t, conf, spec)
+
+	if err := waitForFileNotEmpty(readyFile); err != nil {
+		t.Fatalf("waitForFileNotEmpty(ready) failed: %v", err)
+	}
+
+	// Checkpoint with Resume: true to exercise both beforeSaveMountNamespaces and
+	// afterSaveMountNamespaces(true) while keeping origSub running.
+	if err := sb.Checkpoint(conf, dir, sandbox.CheckpointOpts{Resume: true}); err != nil {
+		t.Fatalf("sb.Checkpoint(Resume: true) failed: %v", err)
+	}
+
+	restoredID := testutil.RandomContainerID()
+	restoredSpec := noRootContainerSubSpec(restoredID, "/bin/sh", "-c", script)
+	restoredSpec.Root.Readonly = false
+	restoredSpec.Annotations[specutils.AnnotationRetainMountNamespace] = "true"
+	restoredSpec.Annotations[specutils.ContainerdContainerNameAnnotation] = "retained"
+	restoredSB, restoredSubs := restoreNoRootContainer(t, conf, dir, restoredID, []*specs.Spec{restoredSpec})
+	sub := restoredSubs[0]
+
+	// Signal both the resumed and restored subcontainers to write /out/after.txt
+	// and exit.
+	if err := os.WriteFile(goPath, []byte("go\n"), 0666); err != nil {
+		t.Fatalf("os.WriteFile(goPath) failed: %v", err)
+	}
+	if ws, err := origSub.Wait(); err != nil || ws != 0 {
+		t.Fatalf("resumed origSub.Wait() = (%v, %v), want (0, nil)", ws, err)
+	}
+	if ws, err := sub.Wait(); err != nil || ws != 0 {
+		t.Fatalf("restored sub.Wait() = (%v, %v), want (0, nil)", ws, err)
+	}
+
+	verifyUpperTar := func(label string, c *Container) {
+		t.Helper()
+		tarFile, err := os.CreateTemp(testutil.TmpDir(), label+"-exited-sub-tar-*.tar")
+		if err != nil {
+			t.Fatalf("os.CreateTemp(%s) failed: %v", label, err)
+		}
+		defer os.Remove(tarFile.Name())
+		if err := c.TarRootfsUpperLayer(tarFile); err != nil {
+			tarFile.Close()
+			t.Fatalf("%s TarRootfsUpperLayer() after exit failed: %v", label, err)
+		}
+		if err := tarFile.Close(); err != nil {
+			t.Fatalf("%s tarFile.Close() failed: %v", label, err)
+		}
+		for _, tc := range []struct {
+			path string
+			want string
+		}{
+			{path: "./out/before.txt", want: "before"},
+			{path: "./out/after.txt", want: "after"},
+		} {
+			out, err := exec.Command("tar", "-xOf", tarFile.Name(), tc.path).CombinedOutput()
+			if err != nil {
+				listing, listErr := exec.Command("tar", "-tf", tarFile.Name()).CombinedOutput()
+				t.Fatalf("%s extracting %s from tar failed: %v (output: %s, listing: %s, listErr: %v)", label, tc.path, err, out, listing, listErr)
+			}
+			if got := strings.TrimSpace(string(out)); got != tc.want {
+				t.Errorf("%s tar %s = %q, want %q", label, tc.path, got, tc.want)
+			}
+		}
+	}
+
+	// Verify the resumed sandbox re-acquired its retained mount namespace via
+	// afterSaveMountNamespaces(true) and can tar after exit.
+	verifyUpperTar("resumed", origSub)
+
+	// Checkpointing while an exited subcontainer still retains its mount
+	// namespace must fail instead of serializing an unowned mount namespace.
+	failDir := checkpointDir(t)
+	if err := restoredSB.Checkpoint(conf, failDir, sandbox.CheckpointOpts{}); err == nil {
+		t.Errorf("Checkpoint() with exited retained subcontainer succeeded, want error")
+	}
+
+	// TarRootfsUpperLayer still succeeds after exit (and after the aborted checkpoint).
+	verifyUpperTar("restored", sub)
+
+	// Destroying the subcontainer releases the retained mount namespace.
+	if err := sub.Destroy(); err != nil {
+		t.Fatalf("sub.Destroy() failed: %v", err)
+	}
+	afterDestroyTar, err := os.CreateTemp(testutil.TmpDir(), "restored-destroyed-sub-tar-*.tar")
+	if err != nil {
+		t.Fatalf("os.CreateTemp() failed: %v", err)
+	}
+	defer os.Remove(afterDestroyTar.Name())
+	defer afterDestroyTar.Close()
+	if err := restoredSB.Sandbox.TarRootfsUpperLayer(sub.ID, afterDestroyTar); err == nil {
+		t.Errorf("TarRootfsUpperLayer() after sub.Destroy() succeeded, want error")
+	}
 }

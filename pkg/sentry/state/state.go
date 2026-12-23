@@ -94,6 +94,16 @@ type SaveOpts struct {
 	// GraphEngine, when non-nil, overrides the process-wide state engine for
 	// this save operation.
 	GraphEngine *bool
+
+	// BeforeSave, if non-nil, is invoked after all tasks are paused and before
+	// Kernel.SaveTo runs. Returning an error aborts the save before writing
+	// state.
+	BeforeSave func() error
+
+	// AfterSave, if non-nil, is invoked after Kernel.SaveTo finishes (and before
+	// tasks are unpaused) whenever BeforeSave succeeded. resuming is true if
+	// the sandbox will resume after save.
+	AfterSave func(resuming bool)
 }
 
 // Close releases resources owned by opts.
@@ -145,6 +155,15 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 
 	w.Stop()
 	defer w.Start()
+
+	if opts.BeforeSave != nil {
+		if err := opts.BeforeSave(); err != nil {
+			return err
+		}
+		if opts.AfterSave != nil {
+			defer opts.AfterSave(opts.Resume)
+		}
+	}
 
 	// Supplement the metadata.
 	if opts.Metadata == nil {

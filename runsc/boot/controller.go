@@ -96,8 +96,9 @@ func (c *controller) registerHandlers() {
 	c.srv.Register(c.manager)
 	c.srv.Register(&control.Cgroups{Kernel: l.k})
 	c.srv.Register(&control.Fs{
-		Kernel:             l.k,
-		CheckDirectFSMount: l.checkDirectFSMount,
+		Kernel:                     l.k,
+		CheckDirectFSMount:         l.checkDirectFSMount,
+		MountNamespaceForContainer: l.mountNamespaceForContainer,
 	})
 	c.srv.Register(&control.Lifecycle{Kernel: l.k})
 	c.srv.Register(&control.Logging{})

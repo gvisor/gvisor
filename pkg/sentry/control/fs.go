@@ -44,6 +44,11 @@ type Fs struct {
 	// filesystem with the "directfs" option. If nil, directfs mounts are
 	// rejected.
 	CheckDirectFSMount func() error
+
+	// MountNamespaceForContainer, if non-nil, returns a referenced mount
+	// namespace for a non-empty container ID when its init process is no longer
+	// running (for example, an exited subcontainer that has not been destroyed).
+	MountNamespaceForContainer func(containerID string) (*vfs.MountNamespace, error)
 }
 
 // Returns a referenced mount namespace for the given container ID,
@@ -51,14 +56,24 @@ type Fs struct {
 // returned mntns when done.
 func (f *Fs) mountNamespaceForContainer(containerID string) (*vfs.MountNamespace, error) {
 	leader, err := findContainerInitProcess(f.Kernel, containerID)
-	if err != nil {
-		return nil, err
+	return f.resolveMountNamespace(containerID, leader, err)
+}
+
+func (f *Fs) resolveMountNamespace(containerID string, leader *kernel.Task, err error) (*vfs.MountNamespace, error) {
+	if err == nil {
+		if leader != nil {
+			if mntns := leader.MountNamespace(); mntns != nil && mntns.TryIncRef() {
+				return mntns, nil
+			}
+		}
+		err = fmt.Errorf("mount namespace for container %s has been destroyed", containerID)
 	}
-	mntns := leader.MountNamespace()
-	if mntns == nil || !mntns.TryIncRef() {
-		return nil, fmt.Errorf("mount namespace for container %s has been destroyed", containerID)
+	if containerID != "" && f.MountNamespaceForContainer != nil {
+		if mntns, fallbackErr := f.MountNamespaceForContainer(containerID); fallbackErr == nil {
+			return mntns, nil
+		}
 	}
-	return mntns, nil
+	return nil, err
 }
 
 // TarRootfsUpperLayer is a RPC stub which serializes the rootfs upper layer to

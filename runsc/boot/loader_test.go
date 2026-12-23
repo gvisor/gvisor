@@ -3662,3 +3662,91 @@ func TestRestoreTakesFDParkingSocket(t *testing.T) {
 	unix.Close(fds[1])
 	expectEOF(t, r)
 }
+
+func TestBeforeSaveMountNamespaces(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "60"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader() failed: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	startRes := make(chan error, 1)
+	go func() {
+		startRes <- <-l.ctrl.manager.startResultChan
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("l.Run() failed: %v", err)
+	}
+	if err := <-startRes; err != nil {
+		t.Fatalf("startResultChan = %v, want nil", err)
+	}
+
+	l.k.Pause()
+	defer l.k.Unpause()
+
+	ctx := l.k.SupervisorContext()
+	tg := l.k.GlobalInit()
+	origMntns := acquireThreadGroupMountNamespace(tg)
+	if origMntns == nil {
+		t.Fatalf("acquireThreadGroupMountNamespace(GlobalInit) = nil, want non-nil")
+	}
+	l.retainMountNamespace("consistent", tg, origMntns)
+
+	// When all live tasks in the thread group hold the retained mount namespace,
+	// beforeSaveMountNamespaces succeeds and afterSaveMountNamespaces(true)
+	// re-acquires the same namespace.
+	if err := l.beforeSaveMountNamespaces(); err != nil {
+		t.Fatalf("beforeSaveMountNamespaces() with consistent mount namespace failed: %v", err)
+	}
+	l.afterSaveMountNamespaces(true)
+	gotOrig, err := l.mountNamespaceForContainer("consistent")
+	if err != nil {
+		t.Fatalf("mountNamespaceForContainer(consistent) after resume failed: %v", err)
+	}
+	defer gotOrig.DecRef(ctx)
+	if gotOrig != origMntns {
+		t.Errorf("mountNamespaceForContainer(consistent) = %p, want %p", gotOrig, origMntns)
+	}
+
+	// Simulate a task that moved to a different mount namespace via
+	// unshare(CLONE_NEWNS): retainedMntns holds the sole reference to otherMntns
+	// while tg's live task holds origMntns.
+	otherMntns, err := l.k.VFS().NewMountNamespace(ctx, auth.NewRootCredentials(l.k.RootUserNamespace()), "rootfs", "tmpfs", &vfs.MountOptions{}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace() failed: %v", err)
+	}
+	l.retainMountNamespace("unshared", tg, otherMntns)
+
+	if err := l.beforeSaveMountNamespaces(); err == nil {
+		t.Fatalf("beforeSaveMountNamespaces() with unshared mount namespace succeeded, want error")
+	}
+
+	// Aborting beforeSaveMountNamespaces must not drop or destroy either
+	// retained mount namespace.
+	gotOther, err := l.mountNamespaceForContainer("unshared")
+	if err != nil {
+		t.Fatalf("mountNamespaceForContainer(unshared) after rejected save failed: %v", err)
+	}
+	if gotOther != otherMntns {
+		t.Errorf("mountNamespaceForContainer(unshared) = %p, want %p", gotOther, otherMntns)
+	}
+	gotOther.DecRef(ctx)
+
+	gotOrigAfterFail, err := l.mountNamespaceForContainer("consistent")
+	if err != nil {
+		t.Fatalf("mountNamespaceForContainer(consistent) after rejected save failed: %v", err)
+	}
+	if gotOrigAfterFail != origMntns {
+		t.Errorf("mountNamespaceForContainer(consistent) after rejected save = %p, want %p", gotOrigAfterFail, origMntns)
+	}
+	gotOrigAfterFail.DecRef(ctx)
+
+	l.releaseRetainedMountNamespace(ctx, "unshared")
+	if mntns, err := l.mountNamespaceForContainer("unshared"); err == nil {
+		mntns.DecRef(ctx)
+		t.Errorf("mountNamespaceForContainer(unshared) after release succeeded, want error")
+	}
+}
