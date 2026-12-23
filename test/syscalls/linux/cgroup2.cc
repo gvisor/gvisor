@@ -30,7 +30,6 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -53,6 +52,7 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -64,11 +64,13 @@
 #include "test/util/logging.h"
 #include "test/util/mount_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/save_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
 #include "test/util/time_util.h"
+#include "test/util/timer_util.h"
 
 #ifndef SYS_clone3
 #define SYS_clone3 435
@@ -117,6 +119,7 @@ namespace testing {
 namespace {
 
 using ::testing::Eq;
+using ::testing::Ge;
 using ::testing::HasSubstr;
 
 // Mounting cgroup2 requires CAP_SYS_ADMIN in the user namespace that owns the
@@ -146,16 +149,19 @@ class Cgroup2Test : public ::testing::Test {
         }
       }
     }
-    absl::Time deadline = absl::Now() + absl::Seconds(5);
-    PosixError err;
+    // rmdir fails with EBUSY until the cgroup's tasks are gone. If a test
+    // failed before it stopped its tasks, that may never happen, so give up
+    // after a time much longer than any delay.
+    MonotonicTimer timer;
+    timer.Start();
     while (true) {
-      err = Rmdir(dir);
+      const PosixError err = Rmdir(dir);
       if (err.ok()) {
         break;
       }
-      if (absl::Now() >= deadline) {
-        ASSERT_NO_ERRNO(err);
-        break;
+      ASSERT_EQ(err.errno_value(), EBUSY) << err;
+      if (timer.Duration() >= absl::Seconds(60)) {
+        ASSERT_NO_ERRNO(err) << dir;
       }
       absl::SleepFor(absl::Milliseconds(10));
     }
@@ -221,64 +227,34 @@ class Cgroup2Test : public ::testing::Test {
   // outstanding-credit accounting), so no extra margin is needed once a
   // read matches: poll(POLLPRI) blocks until the file's content changes,
   // then a fresh read is checked against want_str, repeating until it
-  // matches or the deadline passes.
-  void WaitForFrozen(const Cgroup& cg, int want) {
+  // matches.
+  PosixError WaitForFrozen(const Cgroup& cg, int want) {
     std::string want_str = absl::StrCat("frozen ", want);
     std::string events_path = cg.Relpath("cgroup.events");
-    FileDescriptor event_fd =
-        ASSERT_NO_ERRNO_AND_VALUE(Open(events_path, O_RDONLY));
-    absl::Time deadline = absl::Now() + absl::Seconds(2);
+    ASSIGN_OR_RETURN_ERRNO(FileDescriptor event_fd,
+                           Open(events_path, O_RDONLY));
     while (true) {
-      char buf[256];
-      lseek(event_fd.get(), 0, SEEK_SET);
-      int n = read(event_fd.get(), buf, sizeof(buf));
-      if (n > 0 && absl::StrContains(absl::string_view(buf, n), want_str)) {
-        return;
+      RETURN_ERROR_IF_SYSCALL_FAIL(lseek(event_fd.get(), 0, SEEK_SET));
+      ASSIGN_OR_RETURN_ERRNO(const std::string events,
+                             GetContentsFD(event_fd.get()));
+      if (absl::StrContains(events, want_str)) {
+        return NoError();
       }
-      absl::Duration remaining = deadline - absl::Now();
-      if (remaining <= absl::ZeroDuration()) {
-        EXPECT_THAT(cg.ReadControlFile("cgroup.events"),
-                    IsPosixErrorOkAndHolds(HasSubstr(want_str)));
-        return;
+      if (!absl::StrContains(events, "frozen ")) {
+        return PosixError(
+            EINVAL, absl::StrCat("no frozen field in cgroup.events: ", events));
       }
       struct pollfd pfd = {event_fd.get(), POLLPRI, 0};
-      poll(&pfd, 1, /*timeout=*/absl::ToInt64Milliseconds(remaining));
-    }
-  }
-
-  // WaitUntilBlockedInPoll waits, with a bounded 2-second deadline, for pid's
-  // /proc/<pid>/stat state field to report 'S' (interruptible sleep) --
-  // the state the sentry synchronously flips to the moment a task blocks
-  // inside a syscall like poll() (Task.prepareSleep(), which registers the
-  // waiter before blocking) -- instead of assuming a fixed sleep after some
-  // other signal (e.g. a pipe write from the target process) is enough time
-  // for it to have actually reached and blocked in the syscall.
-  //
-  // /proc/<pid>/stat's format is "pid (comm) state ...", and comm can itself
-  // contain spaces or parentheses, so the state field is found by looking
-  // past the last ')' rather than by naively splitting on spaces.
-  bool WaitUntilBlockedInPoll(pid_t pid) {
-    absl::Time deadline = absl::Now() + absl::Seconds(2);
-    while (true) {
-      auto contents = GetContents(absl::StrCat("/proc/", pid, "/stat"));
-      if (contents.ok()) {
-        absl::string_view stat = contents.ValueOrDie();
-        size_t close_paren = stat.rfind(')');
-        if (close_paren != absl::string_view::npos &&
-            close_paren + 2 < stat.size() && stat[close_paren + 2] == 'S') {
-          return true;
-        }
+      if (RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout) < 0) {
+        return PosixError(errno, "poll cgroup.events");
       }
-      if (absl::Now() >= deadline) {
-        return false;
-      }
-      absl::SleepFor(absl::Milliseconds(10));
     }
   }
 
   void ExpectInotifyEvent(const FileDescriptor& fd) {
     struct pollfd pfd = {fd.get(), POLLIN, 0};
-    ASSERT_GT(poll(&pfd, 1, 5000), 0);
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+                SyscallSucceedsWithValue(1));
     char buf[4096];
     EXPECT_GT(read(fd.get(), buf, sizeof(buf)), 0);
   }
@@ -314,15 +290,27 @@ class Cgroup2Test : public ::testing::Test {
     EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
   }
 
-  // ReadMarker returns true if a progress marker becomes readable on fd within
-  // timeout_ms. Poll-based, so it never blocks on an empty pipe.
-  bool ReadMarker(int fd, int timeout_ms) {
-    struct pollfd pfd = {fd, POLLIN, 0};
-    if (poll(&pfd, 1, timeout_ms) <= 0) {
+  // ReadMarker returns whether a progress marker becomes readable on fd within
+  // timeout_ms, which can be kInfiniteTimeout. Fails if the writer closed the
+  // pipe.
+  PosixErrorOr<bool> ReadMarker(int fd, int timeout_ms) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    const int ready = RetryEINTR(poll)(&pfd, /*nfds=*/1, timeout_ms);
+    if (ready < 0) {
+      return PosixError(errno, "poll");
+    }
+    if (ready == 0) {
       return false;
     }
     char buf[64];
-    return read(fd, buf, sizeof(buf)) > 0;
+    const ssize_t n = read(fd, buf, sizeof(buf));
+    if (n < 0) {
+      return PosixError(errno, "read");
+    }
+    if (n == 0) {
+      return PosixError(EPIPE, "the writer closed the pipe");
+    }
+    return true;
   }
 
   // DrainMarkers consumes any currently-available progress markers on fd
@@ -1456,7 +1444,7 @@ TEST_F(Cgroup2Test, CgroupDotEventsFrozenPollWakesOnBothTransitions) {
         _exit(1);
       }
       struct pollfd pfd = {event_fd, POLLPRI, 0};
-      int ret = poll(&pfd, 1, /*timeout=*/5000);
+      int ret = poll(&pfd, 1, kInfiniteTimeout);
       char result = (ret == 1 && (pfd.revents & POLLPRI)) ? 1 : 0;
       // Consume the readiness so the next poll() call detects the next
       // transition rather than immediately re-observing this one.
@@ -1482,7 +1470,7 @@ TEST_F(Cgroup2Test, CgroupDotEventsFrozenPollWakesOnBothTransitions) {
   // syscall before freezing: the 0->1 transition.
   char buf;
   ASSERT_THAT(read(ready_r.get(), &buf, 1), SyscallSucceedsWithValue(1));
-  ASSERT_TRUE(WaitUntilBlockedInPoll(poller_pid));
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(poller_pid, poller_pid));
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "1"));
 
   char result;
@@ -1496,7 +1484,7 @@ TEST_F(Cgroup2Test, CgroupDotEventsFrozenPollWakesOnBothTransitions) {
   // confirm via /proc that it has actually blocked before thawing: the 1->0
   // transition.
   ASSERT_THAT(read(ready_r.get(), &buf, 1), SyscallSucceedsWithValue(1));
-  ASSERT_TRUE(WaitUntilBlockedInPoll(poller_pid));
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(poller_pid, poller_pid));
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "0"));
 
   ASSERT_THAT(read(result_r.get(), &result, 1), SyscallSucceedsWithValue(1));
@@ -1862,46 +1850,26 @@ TEST_F(Cgroup2Test, FreezeStopsAndResumesProgress) {
   ASSERT_NO_ERRNO(child.Enter(pid));
   ASSERT_THAT(write(go_w.get(), "x", 1), SyscallSucceeds());
 
-  // poll-based helpers avoid blocking on an empty pipe.
-  auto read_marker = [&](int timeout_ms) -> bool {
-    struct pollfd pfd = {prog_r.get(), POLLIN, 0};
-    if (poll(&pfd, 1, timeout_ms) <= 0) {
-      return false;
-    }
-    char buf[64];
-    return read(prog_r.get(), buf, sizeof(buf)) > 0;
-  };
-  auto drain = [&]() {
-    while (true) {
-      struct pollfd pfd = {prog_r.get(), POLLIN, 0};
-      if (poll(&pfd, 1, 0) <= 0) {
-        break;
-      }
-      char buf[4096];
-      if (read(prog_r.get(), buf, sizeof(buf)) <= 0) {
-        break;
-      }
-    }
-  };
-
   // The child is running and making progress.
-  ASSERT_TRUE(read_marker(5000));
+  ASSERT_THAT(ReadMarker(prog_r.get(), kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(true));
 
   // Freeze: the child must stop making progress.
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "1"));
-  WaitForFrozen(child, 1);
+  ASSERT_NO_ERRNO(WaitForFrozen(child, 1));
 
   // Drain any markers buffered before the child parked.
-  drain();
+  DrainMarkers(prog_r.get());
 
   // No new markers arrive while frozen (~50 missed 10ms iterations).
-  EXPECT_FALSE(read_marker(500));
+  EXPECT_THAT(ReadMarker(prog_r.get(), 500), IsPosixErrorOkAndHolds(false));
 
   // Thaw: progress resumes.
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "0"));
   EXPECT_THAT(child.ReadControlFile("cgroup.freeze"),
               IsPosixErrorOkAndHolds(HasSubstr("0")));
-  EXPECT_TRUE(read_marker(5000));
+  EXPECT_THAT(ReadMarker(prog_r.get(), kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(true));
 
   ASSERT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
   int status;
@@ -1940,7 +1908,7 @@ TEST_F(Cgroup2Test, FrozenProcessKillableBySIGKILL) {
 
   // Freeze and wait for the effective state to actually take hold.
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "1"));
-  WaitForFrozen(child, 1);
+  ASSERT_NO_ERRNO(WaitForFrozen(child, 1));
 
   // A frozen task must still die on SIGKILL.
   ASSERT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
@@ -2006,7 +1974,7 @@ TEST_F(Cgroup2Test, FrozenProcessWakesAndDiesOnDefaultFatalSignal) {
 
   // Freeze and wait for the effective state to actually take hold.
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "1"));
-  WaitForFrozen(child, 1);
+  ASSERT_NO_ERRNO(WaitForFrozen(child, 1));
 
   // A frozen task must wake and die on a default-disposition SIGTERM, with
   // an exit status that reflects SIGTERM specifically, not SIGKILL.
@@ -2119,7 +2087,7 @@ TEST_F(Cgroup2Test, FrozenProcessDefersNonFatalSignalUntilThaw) {
 
   // Freeze and wait for the effective state to actually take hold.
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "1"));
-  WaitForFrozen(child, 1);
+  ASSERT_NO_ERRNO(WaitForFrozen(child, 1));
 
   ASSERT_THAT(kill(pid, SIGUSR1), SyscallSucceeds());
 
@@ -2133,10 +2101,11 @@ TEST_F(Cgroup2Test, FrozenProcessDefersNonFatalSignalUntilThaw) {
 
   // Thaw. The still-pending SIGUSR1 must now be dequeued and delivered.
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "0"));
-  WaitForFrozen(child, 0);
+  ASSERT_NO_ERRNO(WaitForFrozen(child, 0));
 
   pfd = {.fd = handled_r.get(), .events = POLLIN};
-  ASSERT_THAT(poll(&pfd, 1, /*timeout=*/5000), SyscallSucceedsWithValue(1))
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1))
       << "SIGUSR1 handler did not run after thaw";
   char token;
   EXPECT_THAT(read(handled_r.get(), &token, 1), SyscallSucceedsWithValue(1));
@@ -2211,32 +2180,19 @@ TEST_F(Cgroup2Test,
 
   // Freeze and wait for the effective state to actually take hold.
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "1"));
-  WaitForFrozen(child, 1);
+  ASSERT_NO_ERRNO(WaitForFrozen(child, 1));
 
   // Queue the lower-numbered, non-fatal signal first, then the
   // higher-numbered, fatal-by-default one.
   ASSERT_THAT(kill(pid, SIGUSR1), SyscallSucceeds());
   ASSERT_THAT(kill(pid, SIGTERM), SyscallSucceeds());
 
-  // The frozen process must still die on SIGTERM. Poll with WNOHANG on a
-  // bounded deadline instead of a blocking waitpid: if the fatal-signal gate
+  // The frozen process must still die on SIGTERM. If the fatal-signal gate
   // regresses to only inspecting the lowest-numbered pending signal, this
-  // process never dies while frozen, and a blocking wait would hang forever.
+  // process never dies while frozen, and the wait hangs.
   int status = 0;
-  bool exited = false;
-  const absl::Time deadline = absl::Now() + absl::Seconds(10);
-  while (absl::Now() < deadline) {
-    pid_t ret = waitpid(pid, &status, WNOHANG);
-    if (ret == pid) {
-      exited = true;
-      break;
-    }
-    ASSERT_EQ(ret, 0) << "waitpid failed: " << strerror(errno);
-    absl::SleepFor(absl::Milliseconds(50));
-  }
-  ASSERT_TRUE(exited) << "frozen process did not die on SIGTERM within the "
-                         "deadline -- a lower-numbered pending SIGUSR1 is "
-                         "likely blocking the fatal-signal gate";
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+              SyscallSucceedsWithValue(pid));
   EXPECT_TRUE(WIFSIGNALED(status));
   EXPECT_EQ(WTERMSIG(status), SIGTERM);
 }
@@ -2294,7 +2250,7 @@ TEST_F(Cgroup2Test, FrozenProcessDefersCoreDumpSignalUntilThaw) {
 
     ASSERT_NO_ERRNO(child.Enter(pid));
     ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "1"));
-    WaitForFrozen(child, 1);
+    ASSERT_NO_ERRNO(WaitForFrozen(child, 1));
 
     ASSERT_THAT(kill(pid, SIGQUIT), SyscallSucceeds());
 
@@ -2308,23 +2264,10 @@ TEST_F(Cgroup2Test, FrozenProcessDefersCoreDumpSignalUntilThaw) {
       absl::SleepFor(absl::Milliseconds(50));
     }
 
-    // Thaw: the queued SIGQUIT should now kill it. Poll with WNOHANG on a
-    // bounded deadline rather than a blocking waitpid, so a regression here
-    // fails loudly instead of hanging the test.
+    // Thaw: the queued SIGQUIT should now kill it.
     ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "0"));
-    bool exited = false;
-    const absl::Time dead_deadline = absl::Now() + absl::Seconds(10);
-    while (absl::Now() < dead_deadline) {
-      pid_t ret = waitpid(pid, &status, WNOHANG);
-      if (ret == pid) {
-        exited = true;
-        break;
-      }
-      ASSERT_EQ(ret, 0) << "waitpid failed: " << strerror(errno);
-      absl::SleepFor(absl::Milliseconds(50));
-    }
-    ASSERT_TRUE(exited) << "process did not die on the queued SIGQUIT after "
-                           "thaw within the deadline";
+    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+                SyscallSucceedsWithValue(pid));
     EXPECT_TRUE(WIFSIGNALED(status));
     EXPECT_EQ(WTERMSIG(status), SIGQUIT);
   }
@@ -2362,24 +2305,13 @@ TEST_F(Cgroup2Test, FrozenProcessDefersCoreDumpSignalUntilThaw) {
 
     ASSERT_NO_ERRNO(child.Enter(pid));
     ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "1"));
-    WaitForFrozen(child, 1);
+    ASSERT_NO_ERRNO(WaitForFrozen(child, 1));
 
     ASSERT_THAT(kill(pid, SIGTERM), SyscallSucceeds());
 
     int status = 0;
-    bool exited = false;
-    const absl::Time deadline = absl::Now() + absl::Seconds(10);
-    while (absl::Now() < deadline) {
-      pid_t ret = waitpid(pid, &status, WNOHANG);
-      if (ret == pid) {
-        exited = true;
-        break;
-      }
-      ASSERT_EQ(ret, 0) << "waitpid failed: " << strerror(errno);
-      absl::SleepFor(absl::Milliseconds(50));
-    }
-    ASSERT_TRUE(exited) << "SIGTERM did not kill the frozen process within "
-                           "the deadline";
+    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+                SyscallSucceedsWithValue(pid));
     EXPECT_TRUE(WIFSIGNALED(status));
     EXPECT_EQ(WTERMSIG(status), SIGTERM);
   }
@@ -2423,7 +2355,7 @@ TEST_F(Cgroup2Test, FrozenCgroupNotThawedBySIGCONT) {
 
   // Freeze and wait for the effective state to actually take hold.
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "1"));
-  WaitForFrozen(child, 1);
+  ASSERT_NO_ERRNO(WaitForFrozen(child, 1));
 
   ASSERT_THAT(kill(pid, SIGCONT), SyscallSucceeds());
 
@@ -2438,7 +2370,7 @@ TEST_F(Cgroup2Test, FrozenCgroupNotThawedBySIGCONT) {
 
   // The explicit thaw path must still work afterward.
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "0"));
-  WaitForFrozen(child, 0);
+  ASSERT_NO_ERRNO(WaitForFrozen(child, 0));
 
   // Let the child exit normally.
   go_w.reset();
@@ -2544,17 +2476,19 @@ TEST_F(Cgroup2Test, FreezeAncestorStopsDescendantTasks) {
   // The process lives in the descendant cgroup.
   ASSERT_NO_ERRNO(child.Enter(pid));
   ASSERT_THAT(write(go_w.get(), "x", 1), SyscallSucceeds());
-  ASSERT_TRUE(ReadMarker(prog_r.get(), 5000));
+  ASSERT_THAT(ReadMarker(prog_r.get(), kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(true));
 
   // Freeze the ANCESTOR: the descendant's process must stop.
   ASSERT_NO_ERRNO(parent.WriteControlFile("cgroup.freeze", "1"));
-  WaitForFrozen(child, 1);
+  ASSERT_NO_ERRNO(WaitForFrozen(child, 1));
   DrainMarkers(prog_r.get());
-  EXPECT_FALSE(ReadMarker(prog_r.get(), 500));
+  EXPECT_THAT(ReadMarker(prog_r.get(), 500), IsPosixErrorOkAndHolds(false));
 
   // Thaw the ancestor: the descendant's process resumes.
   ASSERT_NO_ERRNO(parent.WriteControlFile("cgroup.freeze", "0"));
-  EXPECT_TRUE(ReadMarker(prog_r.get(), 5000));
+  EXPECT_THAT(ReadMarker(prog_r.get(), kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(true));
 
   ASSERT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
   int status;
@@ -2647,26 +2581,30 @@ TEST_F(Cgroup2Test, FreezeThawPropagatesThroughGrandchildTree) {
   ASSERT_NO_ERRNO(b.Enter(b_pid));
   ASSERT_THAT(write(a_go_w.get(), "x", 1), SyscallSucceeds());
   ASSERT_THAT(write(b_go_w.get(), "x", 1), SyscallSucceeds());
-  ASSERT_TRUE(ReadMarker(a_prog_r.get(), 5000));
-  ASSERT_TRUE(ReadMarker(b_prog_r.get(), 5000));
+  ASSERT_THAT(ReadMarker(a_prog_r.get(), kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(true));
+  ASSERT_THAT(ReadMarker(b_prog_r.get(), kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(true));
 
   // Freeze the whole tree and wait (via WaitForFrozen) for both tasks to
   // actually settle. As noted above, whichever of a_pid/b_pid parks first
   // here is a real race this test doesn't control -- and doesn't need to.
   ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.freeze", "1"));
-  WaitForFrozen(a, 1);
-  WaitForFrozen(b, 1);
-  WaitForFrozen(c(), 1);
+  ASSERT_NO_ERRNO(WaitForFrozen(a, 1));
+  ASSERT_NO_ERRNO(WaitForFrozen(b, 1));
+  ASSERT_NO_ERRNO(WaitForFrozen(c(), 1));
   DrainMarkers(a_prog_r.get());
   DrainMarkers(b_prog_r.get());
-  EXPECT_FALSE(ReadMarker(a_prog_r.get(), 500));
-  EXPECT_FALSE(ReadMarker(b_prog_r.get(), 500));
+  EXPECT_THAT(ReadMarker(a_prog_r.get(), 500), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(ReadMarker(b_prog_r.get(), 500), IsPosixErrorOkAndHolds(false));
 
   // Thaw: both tasks must resume.
   ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.freeze", "0"));
-  WaitForFrozen(c(), 0);
-  ASSERT_TRUE(ReadMarker(a_prog_r.get(), 5000));
-  ASSERT_TRUE(ReadMarker(b_prog_r.get(), 5000));
+  ASSERT_NO_ERRNO(WaitForFrozen(c(), 0));
+  ASSERT_THAT(ReadMarker(a_prog_r.get(), kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(true));
+  ASSERT_THAT(ReadMarker(b_prog_r.get(), kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(true));
 }
 
 // FrozenProcessAlreadyGroupStoppedCountsAsFrozenImmediately regresses
@@ -2702,11 +2640,11 @@ TEST_F(Cgroup2Test, FrozenProcessAlreadyGroupStoppedCountsAsFrozenImmediately) {
   ASSERT_NO_ERRNO(cg.Enter(pid));
 
   // pid is already group-stopped when freeze is ordered here. It must not
-  // block settling -- WaitForFrozen's 2-second deadline would mask a
-  // regression back to waiting on pid to reach *frozenStop, which it never
-  // will while stopped.
+  // block settling: a regression back to waiting on pid to reach
+  // *frozenStop, which it never will while stopped, makes WaitForFrozen
+  // hang.
   ASSERT_NO_ERRNO(cg.WriteControlFile("cgroup.freeze", "1"));
-  WaitForFrozen(cg, 1);
+  ASSERT_NO_ERRNO(WaitForFrozen(cg, 1));
 }
 
 // CloneIntoFrozenCgroupStartsFrozen verifies that a task born (via
@@ -2748,13 +2686,14 @@ TEST_F(Cgroup2Test, CloneIntoFrozenCgroupStartsFrozen) {
   });
 
   // The child was born frozen: no progress markers appear.
-  EXPECT_FALSE(ReadMarker(prog_r.get(), 500));
+  EXPECT_THAT(ReadMarker(prog_r.get(), 500), IsPosixErrorOkAndHolds(false));
   EXPECT_THAT(frozen_cg.ReadControlFile("cgroup.events"),
               IsPosixErrorOkAndHolds(HasSubstr("frozen 1")));
 
   // Thaw: the child now runs for the first time.
   ASSERT_NO_ERRNO(frozen_cg.WriteControlFile("cgroup.freeze", "0"));
-  EXPECT_TRUE(ReadMarker(prog_r.get(), 5000));
+  EXPECT_THAT(ReadMarker(prog_r.get(), kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(true));
 
   ASSERT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
   int status;
@@ -2814,17 +2753,18 @@ TEST_F(Cgroup2Test, CloneIntoFrozenCgroupRepeatedStartsAllFrozen) {
   // Every child was born frozen: none produce a progress marker, and the
   // cgroup settles into "frozen 1" once all of them have parked.
   for (auto& prog_r : prog_rs) {
-    EXPECT_FALSE(ReadMarker(prog_r.get(), 200));
+    EXPECT_THAT(ReadMarker(prog_r.get(), 200), IsPosixErrorOkAndHolds(false));
   }
-  WaitForFrozen(frozen_cg, 1);
+  ASSERT_NO_ERRNO(WaitForFrozen(frozen_cg, 1));
   for (auto& prog_r : prog_rs) {
-    EXPECT_FALSE(ReadMarker(prog_r.get(), 0));
+    EXPECT_THAT(ReadMarker(prog_r.get(), 0), IsPosixErrorOkAndHolds(false));
   }
 
   // Thaw: every child now runs for the first time.
   ASSERT_NO_ERRNO(frozen_cg.WriteControlFile("cgroup.freeze", "0"));
   for (auto& prog_r : prog_rs) {
-    EXPECT_TRUE(ReadMarker(prog_r.get(), 5000));
+    EXPECT_THAT(ReadMarker(prog_r.get(), kInfiniteTimeout),
+                IsPosixErrorOkAndHolds(true));
   }
 }
 
@@ -2872,17 +2812,19 @@ TEST_F(Cgroup2Test, MigrateIntoFrozenFreezesAndOutResumes) {
   // Start out running in the unfrozen cgroup.
   ASSERT_NO_ERRNO(normal_cg.Enter(pid));
   ASSERT_THAT(write(go_w.get(), "x", 1), SyscallSucceeds());
-  ASSERT_TRUE(ReadMarker(prog_r.get(), 5000));
+  ASSERT_THAT(ReadMarker(prog_r.get(), kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(true));
 
   // Migrate into the frozen cgroup: the task must stop.
   ASSERT_NO_ERRNO(frozen_cg.Enter(pid));
-  WaitForFrozen(frozen_cg, 1);
+  ASSERT_NO_ERRNO(WaitForFrozen(frozen_cg, 1));
   DrainMarkers(prog_r.get());
-  EXPECT_FALSE(ReadMarker(prog_r.get(), 500));
+  EXPECT_THAT(ReadMarker(prog_r.get(), 500), IsPosixErrorOkAndHolds(false));
 
   // Migrate back out to the unfrozen cgroup: the task must resume.
   ASSERT_NO_ERRNO(normal_cg.Enter(pid));
-  EXPECT_TRUE(ReadMarker(prog_r.get(), 5000));
+  EXPECT_THAT(ReadMarker(prog_r.get(), kInfiniteTimeout),
+              IsPosixErrorOkAndHolds(true));
 
   ASSERT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
   int status;
@@ -2951,21 +2893,16 @@ TEST_F(Cgroup2Test, MemoryCurrent) {
   // Loop to wait past the sentry's internal 10ms memory usage stats update
   // throttle window (f.nextCommitScan in pgalloc.go).
   uint64_t usage_after = 0;
-  const absl::Time deadline = absl::Now() + absl::Seconds(10);
   while (true) {
     absl::SleepFor(absl::Milliseconds(15));
     usage_after =
         ASSERT_NO_ERRNO_AND_VALUE(c().ReadIntegerControlFile("memory.current"));
+    // The usage can briefly overshoot, so wait until it is in range.
     if (usage_after >= usage + kMemSize - kMemFloorSlack &&
         usage_after <= usage + kMemSize + kMemCeilingSlack) {
       break;
     }
-    if (absl::Now() >= deadline) {
-      break;
-    }
   }
-  EXPECT_GE(usage_after, usage + kMemSize - kMemFloorSlack);
-  EXPECT_LE(usage_after, usage + kMemSize + kMemCeilingSlack);
 }
 
 TEST_F(Cgroup2Test, MemoryFilesNotOnRoot) {
@@ -3019,23 +2956,17 @@ TEST_F(Cgroup2Test, MemoryIsChargedToNearestAncestorWithController) {
   // Loop to wait past the sentry's internal 10ms memory usage stats update
   // throttle window (f.nextCommitScan in pgalloc.go).
   uint64_t usage_child = 0;
-  const absl::Time deadline = absl::Now() + absl::Seconds(10);
   while (true) {
     absl::SleepFor(absl::Milliseconds(15));
     usage_child = ASSERT_NO_ERRNO_AND_VALUE(
         child.ReadIntegerControlFile("memory.current"));
+    // `child` must reflect base_usage_child + kMemSize approximately. The
+    // usage can briefly overshoot, so wait until it is in range.
     if (usage_child >= base_usage_child + kMemSize - kMemFloorSlack &&
         usage_child <= base_usage_child + kMemSize + kMemCeilingSlack) {
       break;
     }
-    if (absl::Now() >= deadline) {
-      break;
-    }
   }
-
-  // `child` should now reflect base_usage_child + kMemSize approximately.
-  EXPECT_GE(usage_child, base_usage_child + kMemSize - kMemFloorSlack);
-  EXPECT_LE(usage_child, base_usage_child + kMemSize + kMemCeilingSlack);
 
   // Move to `child` and remove `grandchild`.
   // Note: we can't move back to `c()` because it has `+memory` in
@@ -3746,20 +3677,21 @@ TEST_F(Cgroup2Test, MountInfoRootIsCgroupNamespaceRelative) {
   umount2(ns_mp.c_str(), MNT_DETACH);
 }
 
-int64_t ParseCpuUsageUsec(const Cgroup& cg) {
-  PosixErrorOr<std::string> stat_or = cg.ReadControlFile("cpu.stat");
-  if (!stat_or.ok()) return -1;
-  for (absl::string_view line : absl::StrSplit(stat_or.ValueOrDie(), '\n')) {
-    line = absl::StripAsciiWhitespace(line);
-    constexpr absl::string_view kUsagePrefix = "usage_usec ";
-    if (absl::StartsWith(line, kUsagePrefix)) {
-      int64_t usage_usec = -1;
-      if (absl::SimpleAtoi(line.substr(kUsagePrefix.size()), &usage_usec)) {
-        return usage_usec;
-      }
+PosixErrorOr<int64_t> ParseCpuUsageUsec(const Cgroup& cg) {
+  ASSIGN_OR_RETURN_ERRNO(const std::string stat,
+                         cg.ReadControlFile("cpu.stat"));
+  for (absl::string_view line : absl::StrSplit(stat, '\n')) {
+    if (!absl::ConsumePrefix(&line, "usage_usec ")) {
+      continue;
     }
+    int64_t usage_usec;
+    if (!absl::SimpleAtoi(line, &usage_usec) || usage_usec < 0) {
+      break;
+    }
+    return usage_usec;
   }
-  return -1;
+  return PosixError(EINVAL, absl::StrCat("no valid usage_usec in cpu.stat: ",
+                                         stat.substr(0, 512)));
 }
 
 // PollCpuUsageUsecGreaterThan polls until the CPU usage exceeds the given
@@ -3768,15 +3700,87 @@ int64_t ParseCpuUsageUsec(const Cgroup& cg) {
 // samples running tasks every ~10ms (linux.ClockTick). Tests that race to
 // assert CPU usage immediately after a workload finishes natively via KVM can
 // incorrectly read zero if the tick hasn't fired yet.
-int64_t PollCpuUsageUsecGreaterThan(const Cgroup& cg, int64_t target) {
-  int64_t usage = ParseCpuUsageUsec(cg);
-  absl::Time deadline = absl::Now() + absl::Seconds(10);
-  while (usage <= target && absl::Now() < deadline) {
+//
+// Something in cg must use CPU during the poll: a counter that no longer grows
+// can stay at or below the target forever.
+PosixErrorOr<int64_t> PollCpuUsageUsecGreaterThan(const Cgroup& cg,
+                                                  int64_t target) {
+  while (true) {
+    ASSIGN_OR_RETURN_ERRNO(const int64_t usage, ParseCpuUsageUsec(cg));
+    if (usage > target) {
+      return usage;
+    }
     absl::SleepFor(absl::Milliseconds(15));
-    usage = ParseCpuUsageUsec(cg);
   }
-  return usage;
 }
+
+// BurnCpuUntilEOF busy-loops, consuming CPU, until the write end of the pipe
+// whose read end is fd closes. fd must be non-blocking. Safe to call in a
+// forked child.
+void BurnCpuUntilEOF(int fd) {
+  volatile uint64_t x = 0;
+  while (true) {
+    for (int i = 0; i < 200000; ++i) x++;
+    char c;
+    const ssize_t n = read(fd, &c, 1);
+    if (n == 0) return;
+    TEST_PCHECK(n < 0 && errno == EAGAIN);
+  }
+}
+
+// A forked child that burns CPU from Start until Stop.
+class CpuBurner {
+ public:
+  CpuBurner() {
+    int fds[2];
+    TEST_PCHECK(pipe(fds) == 0);
+    const FileDescriptor rfd(fds[0]);
+    wfd_.reset(fds[1]);
+    pid_ = fork();
+    TEST_PCHECK(pid_ >= 0);
+    if (pid_ == 0) {
+      wfd_.CloseSignalSafe();
+      char c;
+      const ssize_t n = read(rfd.get(), &c, 1);
+      TEST_PCHECK(n >= 0);
+      if (n > 0) {
+        TEST_PCHECK(fcntl(rfd.get(), F_SETFL, O_NONBLOCK) == 0);
+        BurnCpuUntilEOF(rfd.get());
+      }
+      _exit(0);
+    }
+  }
+
+  CpuBurner(const CpuBurner&) = delete;
+  CpuBurner& operator=(const CpuBurner&) = delete;
+
+  ~CpuBurner() { Stop(); }
+
+  pid_t pid() const { return pid_; }
+
+  void Start() {
+    ASSERT_THAT(write(wfd_.get(), "g", 1), SyscallSucceedsWithValue(1));
+  }
+
+  // Ends and reaps the child, if that has not happened yet.
+  void Stop() {
+    if (wfd_.get() < 0) {
+      return;
+    }
+    wfd_.reset();
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(pid_, &status, 0),
+                SyscallSucceedsWithValue(pid_));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << "status " << status;
+  }
+
+ private:
+  // The write end of the child's pipe. A byte starts the loop, and EOF ends
+  // the child.
+  FileDescriptor wfd_;
+  pid_t pid_;
+};
 
 TEST_F(Cgroup2Test, CpuStat) {
   std::string controllers =
@@ -3790,34 +3794,13 @@ TEST_F(Cgroup2Test, CpuStat) {
       ASSERT_NO_ERRNO_AND_VALUE(child.ReadControlFile("cpu.stat"));
   EXPECT_THAT(stat_before, HasSubstr("usage_usec "));
 
-  int fds_start[2];
-  ASSERT_THAT(pipe(fds_start), SyscallSucceeds());
-
-  pid_t pid = fork();
-  ASSERT_THAT(pid, SyscallSucceeds());
-  if (pid == 0) {
-    close(fds_start[1]);
-    char c;
-    if (read(fds_start[0], &c, 1) != 1) _exit(1);
-    close(fds_start[0]);
-    volatile int x = 0;
-    for (int i = 0; i < 50000000; ++i) {
-      x++;
-    }
-    _exit(0);
-  }
-  close(fds_start[0]);
-  ASSERT_NO_ERRNO(child.Enter(pid));
-  char c = 'g';
-  ASSERT_THAT(write(fds_start[1], &c, 1), SyscallSucceeds());
-  close(fds_start[1]);
-
-  int status;
-  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceeds());
-  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
-
-  int64_t usage_usec = PollCpuUsageUsecGreaterThan(child, 0);
-  EXPECT_GT(usage_usec, 0);
+  CpuBurner burner;
+  ASSERT_NO_ERRNO(child.Enter(burner.pid()));
+  ASSERT_NO_FATAL_FAILURE(burner.Start());
+  const int64_t usage_usec =
+      ASSERT_NO_ERRNO_AND_VALUE(PollCpuUsageUsecGreaterThan(child, 0));
+  ASSERT_NO_FATAL_FAILURE(burner.Stop());
+  EXPECT_THAT(ParseCpuUsageUsec(child), IsPosixErrorOkAndHolds(Ge(usage_usec)));
 }
 
 TEST_F(Cgroup2Test, CpuStatMigration) {
@@ -3830,96 +3813,99 @@ TEST_F(Cgroup2Test, CpuStatMigration) {
   Cgroup cg_b = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("cg_b"));
 
   int fds_start[2];
+  int fds_stop1[2];
   int fds_phase1[2];
   int fds_proceed[2];
+  int fds_stop2[2];
   ASSERT_THAT(pipe(fds_start), SyscallSucceeds());
+  ASSERT_THAT(pipe2(fds_stop1, O_NONBLOCK), SyscallSucceeds());
   ASSERT_THAT(pipe(fds_phase1), SyscallSucceeds());
   ASSERT_THAT(pipe(fds_proceed), SyscallSucceeds());
+  ASSERT_THAT(pipe2(fds_stop2, O_NONBLOCK), SyscallSucceeds());
 
   pid_t pid = fork();
   if (pid == 0) {
     close(fds_start[1]);
+    close(fds_stop1[1]);
     close(fds_phase1[0]);
     close(fds_proceed[1]);
+    close(fds_stop2[1]);
 
     char c;
     if (read(fds_start[0], &c, 1) != 1) _exit(1);
-    close(fds_start[0]);
-
     // Burn some CPU in cg_a.
-    volatile int x = 0;
-    for (int i = 0; i < 50000000; ++i) {
-      x++;
-    }
+    BurnCpuUntilEOF(fds_stop1[0]);
     c = '1';
     if (write(fds_phase1[1], &c, 1) != 1) _exit(1);
-    close(fds_phase1[1]);
 
     if (read(fds_proceed[0], &c, 1) != 1) _exit(1);
-    close(fds_proceed[0]);
-
     // Burn some CPU in cg_b.
-    for (int i = 0; i < 50000000; ++i) {
-      x++;
-    }
+    BurnCpuUntilEOF(fds_stop2[0]);
     _exit(0);
   }
   ASSERT_THAT(pid, SyscallSucceeds());
   close(fds_start[0]);
+  close(fds_stop1[0]);
   close(fds_phase1[1]);
   close(fds_proceed[0]);
+  close(fds_stop2[0]);
+  FileDescriptor start(fds_start[1]);
+  FileDescriptor stop1(fds_stop1[1]);
+  FileDescriptor phase1(fds_phase1[0]);
+  FileDescriptor proceed(fds_proceed[1]);
+  FileDescriptor stop2(fds_stop2[1]);
+  // Closing the pipes makes the child exit.
+  auto reap_child = Cleanup([&] {
+    start.reset();
+    stop1.reset();
+    phase1.reset();
+    proceed.reset();
+    stop2.reset();
+    EXPECT_THAT(RetryEINTR(waitpid)(pid, nullptr, 0),
+                SyscallSucceedsWithValue(pid));
+  });
 
   ASSERT_NO_ERRNO(cg_a.Enter(pid));
-  // Commence first loop in the child.
+  // Commence first loop in the child, and end it once cg_a shows usage.
   char c = 'g';
-  ASSERT_THAT(write(fds_start[1], &c, 1), SyscallSucceeds());
-  close(fds_start[1]);
-  // Loop ended, child burned cpu in cg_a.
-  ASSERT_THAT(read(fds_phase1[0], &c, 1), SyscallSucceeds());
-  close(fds_phase1[0]);
+  ASSERT_THAT(write(start.get(), &c, 1), SyscallSucceeds());
+  const int64_t usage_a_before_migration =
+      ASSERT_NO_ERRNO_AND_VALUE(PollCpuUsageUsecGreaterThan(cg_a, 0));
+  stop1.reset();
+  ASSERT_THAT(read(phase1.get(), &c, 1), SyscallSucceedsWithValue(1));
 
-  int64_t usage_a_before_migration = PollCpuUsageUsecGreaterThan(cg_a, 0);
-  EXPECT_GT(usage_a_before_migration, 0);
-
+  // The child uses no CPU while it waits in read for the second loop. Until
+  // then, it can still use CPU after the migration. Save and restore wake the
+  // child, so do not save until the read of cg_b.
+  DisableSave ds;
+  ASSERT_NO_ERRNO(WaitUntilInterruptibleSleep(pid, pid));
   ASSERT_NO_ERRNO(cg_b.Enter(pid));  // Move to cg_b, loop yet to run.
 
-  int64_t usage_b_post_migration = ParseCpuUsageUsec(cg_b);
-  int64_t usage_a_post_migration = ParseCpuUsageUsec(cg_a);
-  EXPECT_GE(usage_b_post_migration, 0);
+  const int64_t usage_b_post_migration =
+      ASSERT_NO_ERRNO_AND_VALUE(ParseCpuUsageUsec(cg_b));
+  ds.reset();
+  const int64_t usage_a_post_migration =
+      ASSERT_NO_ERRNO_AND_VALUE(ParseCpuUsageUsec(cg_a));
   EXPECT_LT(usage_b_post_migration, 30000);  // Bounded setup (< 30 ms).
   EXPECT_GE(usage_a_post_migration, usage_a_before_migration);
 
-  // Commence second loop in the child.
+  // Commence second loop in the child, and end it once cg_b shows more usage.
   c = '2';
-  ASSERT_THAT(write(fds_proceed[1], &c, 1), SyscallSucceeds());
-  close(fds_proceed[1]);
+  ASSERT_THAT(write(proceed.get(), &c, 1), SyscallSucceeds());
+  ASSERT_NO_ERRNO(PollCpuUsageUsecGreaterThan(cg_b, usage_b_post_migration));
+  start.reset();
+  stop1.reset();
+  phase1.reset();
+  proceed.reset();
+  stop2.reset();
+  reap_child.Release();
 
   int status;
-  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0), SyscallSucceeds());
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
-  int64_t usage_b_final =
-      PollCpuUsageUsecGreaterThan(cg_b, usage_b_post_migration);
-  int64_t usage_a_final = ParseCpuUsageUsec(cg_a);
-  EXPECT_GT(usage_b_final, usage_b_post_migration);
-  EXPECT_EQ(usage_a_final, usage_a_post_migration);
-}
-
-// BurnCpuMs busy-loops, consuming CPU, for at least ms milliseconds of wall
-// time. The loop never blocks, so the CPU time consumed tracks wall time. Safe
-// to call in a forked child: it only touches CLOCK_MONOTONIC.
-void BurnCpuMs(int ms) {
-  struct timespec start;
-  clock_gettime(CLOCK_MONOTONIC, &start);
-  volatile uint64_t x = 0;
-  for (;;) {
-    for (int i = 0; i < 200000; ++i) x++;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t el_ms = (now.tv_sec - start.tv_sec) * 1000 +
-                    (now.tv_nsec - start.tv_nsec) / 1000000;
-    if (el_ms >= ms) break;
-  }
+  EXPECT_THAT(ParseCpuUsageUsec(cg_a),
+              IsPosixErrorOkAndHolds(usage_a_post_migration));
 }
 
 // cpu.stat of a cgroup must include live tasks residing in descendant cgroups
@@ -3936,39 +3922,12 @@ TEST_F(Cgroup2Test, CpuStatCountsControllerlessDescendants) {
   // controller is the nearest one.
   Cgroup sub = ASSERT_NO_ERRNO_AND_VALUE(a.CreateChild("sub"));
 
-  int start[2], stop[2];
-  ASSERT_THAT(pipe(start), SyscallSucceeds());
-  ASSERT_THAT(pipe(stop), SyscallSucceeds());
-
-  pid_t pid = fork();
-  if (pid == 0) {
-    close(start[1]);
-    close(stop[1]);
-    char ch;
-    if (read(start[0], &ch, 1) != 1) _exit(1);
-    int flags = fcntl(stop[0], F_GETFL);
-    fcntl(stop[0], F_SETFL, flags | O_NONBLOCK);
-    for (;;) {
-      BurnCpuMs(50);
-      if (read(stop[0], &ch, 1) == 0 || errno != EAGAIN) break;
-    }
-    _exit(0);
-  }
-  ASSERT_THAT(pid, SyscallSucceeds());
-  close(start[0]);
-  close(stop[0]);
-
-  ASSERT_NO_ERRNO(sub.Enter(pid));
-  char ch = 'g';
-  ASSERT_THAT(write(start[1], &ch, 1), SyscallSucceeds());
+  CpuBurner burner;
+  ASSERT_NO_ERRNO(sub.Enter(burner.pid()));
+  ASSERT_NO_FATAL_FAILURE(burner.Start());
 
   // a's cpu.stat must reflect the task burning in sub.
-  int64_t usage = PollCpuUsageUsecGreaterThan(a, 100000);
-  EXPECT_GT(usage, 100000);
-
-  close(stop[1]);
-  int status;
-  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceeds());
+  EXPECT_NO_ERRNO(PollCpuUsageUsecGreaterThan(a, 100000));
 }
 
 // Migrating a task between two cgroups that share the same nearest cpu
@@ -3985,46 +3944,17 @@ TEST_F(Cgroup2Test, CpuStatSameInstanceMigrationKeepsUsage) {
   Cgroup x = ASSERT_NO_ERRNO_AND_VALUE(a.CreateChild("x"));
   Cgroup y = ASSERT_NO_ERRNO_AND_VALUE(a.CreateChild("y"));
 
-  int start[2], stop[2];
-  ASSERT_THAT(pipe(start), SyscallSucceeds());
-  ASSERT_THAT(pipe(stop), SyscallSucceeds());
+  CpuBurner burner;
+  ASSERT_NO_ERRNO(x.Enter(burner.pid()));
+  ASSERT_NO_FATAL_FAILURE(burner.Start());
 
-  // The child burns continuously so a's usage keeps growing while we poll; a
-  // frozen counter could stall exactly on the poll target and never exceed it.
-  pid_t pid = fork();
-  if (pid == 0) {
-    close(start[1]);
-    close(stop[1]);
-    char ch;
-    if (read(start[0], &ch, 1) != 1) _exit(1);
-    int flags = fcntl(stop[0], F_GETFL);
-    fcntl(stop[0], F_SETFL, flags | O_NONBLOCK);
-    for (;;) {
-      BurnCpuMs(50);
-      if (read(stop[0], &ch, 1) == 0 || errno != EAGAIN) break;
-    }
-    _exit(0);
-  }
-  ASSERT_THAT(pid, SyscallSucceeds());
-  close(start[0]);
-  close(stop[0]);
-
-  ASSERT_NO_ERRNO(x.Enter(pid));
-  char ch = 'g';
-  ASSERT_THAT(write(start[1], &ch, 1), SyscallSucceeds());
-
-  int64_t usage_before = PollCpuUsageUsecGreaterThan(a, 100000);
-  EXPECT_GT(usage_before, 100000);
+  const int64_t usage_before =
+      ASSERT_NO_ERRNO_AND_VALUE(PollCpuUsageUsecGreaterThan(a, 100000));
 
   // Migrate to a sibling that shares a's controller.
-  ASSERT_NO_ERRNO(y.Enter(pid));
+  ASSERT_NO_ERRNO(y.Enter(burner.pid()));
 
-  int64_t usage_after = ParseCpuUsageUsec(a);
-  EXPECT_GE(usage_after, usage_before);
-
-  close(stop[1]);
-  int status;
-  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceeds());
+  EXPECT_THAT(ParseCpuUsageUsec(a), IsPosixErrorOkAndHolds(Ge(usage_before)));
 }
 
 // Disabling +cpu on a cgroup must reparent the disabled controller's
@@ -4040,52 +3970,25 @@ TEST_F(Cgroup2Test, CpuStatDisableReparentsUsage) {
   ASSERT_NO_ERRNO(a.WriteControlFile("cgroup.subtree_control", "+cpu"));
   Cgroup b = ASSERT_NO_ERRNO_AND_VALUE(a.CreateChild("b"));
 
-  int start[2], stop[2];
-  ASSERT_THAT(pipe(start), SyscallSucceeds());
-  ASSERT_THAT(pipe(stop), SyscallSucceeds());
-
-  // The child burns continuously so b's usage keeps growing while we poll; a
-  // frozen counter could stall exactly on the poll target and never exceed it.
-  pid_t pid = fork();
-  if (pid == 0) {
-    close(start[1]);
-    close(stop[1]);
-    char ch;
-    if (read(start[0], &ch, 1) != 1) _exit(1);
-    int flags = fcntl(stop[0], F_GETFL);
-    fcntl(stop[0], F_SETFL, flags | O_NONBLOCK);
-    for (;;) {
-      BurnCpuMs(50);
-      if (read(stop[0], &ch, 1) == 0 || errno != EAGAIN) break;
-    }
-    _exit(0);
-  }
-  ASSERT_THAT(pid, SyscallSucceeds());
-  close(start[0]);
-  close(stop[0]);
-
-  ASSERT_NO_ERRNO(b.Enter(pid));
-  char ch = 'g';
-  ASSERT_THAT(write(start[1], &ch, 1), SyscallSucceeds());
+  CpuBurner burner;
+  ASSERT_NO_ERRNO(b.Enter(burner.pid()));
+  ASSERT_NO_FATAL_FAILURE(burner.Start());
 
   // Confirm substantial usage on b's live, growing counter.
-  int64_t live = PollCpuUsageUsecGreaterThan(b, 100000);
-  EXPECT_GT(live, 100000);
+  const int64_t live =
+      ASSERT_NO_ERRNO_AND_VALUE(PollCpuUsageUsecGreaterThan(b, 100000));
 
   // Stop and reap the child so its usage is committed to b's controller.
-  close(stop[1]);
-  int status;
-  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceeds());
+  ASSERT_NO_FATAL_FAILURE(burner.Stop());
 
   // a's recursive cpu.stat includes b's committed usage.
-  int64_t usage_before = PollCpuUsageUsecGreaterThan(a, 0);
-  EXPECT_GT(usage_before, 0);
+  const int64_t usage_before = ASSERT_NO_ERRNO_AND_VALUE(ParseCpuUsageUsec(a));
+  EXPECT_GE(usage_before, live);
 
   // Disabling +cpu destroys b's controller; its usage must survive on a.
   ASSERT_NO_ERRNO(a.WriteControlFile("cgroup.subtree_control", "-cpu"));
 
-  int64_t usage_after = ParseCpuUsageUsec(a);
-  EXPECT_GE(usage_after, usage_before);
+  EXPECT_THAT(ParseCpuUsageUsec(a), IsPosixErrorOkAndHolds(Ge(usage_before)));
 }
 
 // With nsdelegate, cgroup namespace roots are delegation boundaries: only

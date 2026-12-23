@@ -117,8 +117,6 @@ TEST_P(IPv4UDPUnboundSocketNetlinkTest, JoinSubnet) {
 // not have a route to it.
 TEST_P(IPv4UDPUnboundSocketNetlinkTest, ReuseAddrSubnetDirectedBroadcast) {
   constexpr uint16_t kPort = 9876;
-  // Wait up to 20 seconds for the data.
-  constexpr int kPollTimeoutMs = 20000;
   // Number of sockets per socket type.
   constexpr int kNumSocketsPerType = 2;
 
@@ -206,7 +204,7 @@ TEST_P(IPv4UDPUnboundSocketNetlinkTest, ReuseAddrSubnetDirectedBroadcast) {
       auto& r_sock = socks[r];
 
       struct pollfd poll_fd = {r_sock->get(), POLLIN, 0};
-      EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPollTimeoutMs),
+      EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
                   SyscallSucceedsWithValue(1))
           << "write socks[" << w << "] & read socks[" << r << "]";
 

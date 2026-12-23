@@ -254,8 +254,8 @@ PosixError LoopbackDatagramRoundTrip() {
     return PosixError(errno, "sendto");
   }
   struct pollfd pfd = {.fd = rcv.get(), .events = POLLIN};
-  if (RetryEINTR(poll)(&pfd, 1, 5000) != 1) {
-    return PosixError(ETIMEDOUT, "datagram not received");
+  if (RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout) != 1) {
+    return PosixError(errno, "poll");
   }
   return NoError();
 }
@@ -374,10 +374,6 @@ TEST(NetdeviceTest, DownedLoopbackDropsDatagrams) {
   ASSERT_THAT(bind(rcv.get(), AsSockAddr(&addr), addrlen), SyscallSucceeds());
   ASSERT_THAT(getsockname(rcv.get(), AsSockAddr(&addr), &addrlen),
               SyscallSucceeds());
-  const struct timeval timeout = {.tv_sec = 5};
-  ASSERT_THAT(
-      setsockopt(rcv.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)),
-      SyscallSucceeds());
 
   FileDescriptor snd =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
@@ -443,7 +439,8 @@ TEST(NetdeviceTest, DownedLoopbackDelaysTcpConnect) {
   EXPECT_THAT(RetryEINTR(poll)(&pfd, 1, 200), SyscallSucceedsWithValue(0));
 
   ASSERT_NO_ERRNO(SetLoopbackUp(true));
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 10000), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
   int err = -1;
   socklen_t errlen = sizeof(err);
   ASSERT_THAT(getsockopt(conn.get(), SOL_SOCKET, SO_ERROR, &err, &errlen),
@@ -482,10 +479,10 @@ TEST(NetdeviceTest, SetInterfaceFlagsNotifiesLinkGroup) {
   // Linux may send more than one RTM_NEWLINK, e.g. for the later operstate
   // change.
   bool got_up = false;
-  for (int i = 0; i < 4 && !got_up; ++i) {
+  while (!got_up) {
     struct pollfd pfd = {.fd = nlsk.get(), .events = POLLIN};
-    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1))
-        << "no RTM_NEWLINK with IFF_UP";
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+                SyscallSucceedsWithValue(1));
     ASSERT_NO_ERRNO(NetlinkResponse(
         nlsk,
         [&](const struct nlmsghdr* hdr) {
@@ -502,7 +499,6 @@ TEST(NetdeviceTest, SetInterfaceFlagsNotifiesLinkGroup) {
         },
         /*expect_nlmsgerr=*/false));
   }
-  EXPECT_TRUE(got_up);
 }
 
 TEST(NetdeviceTest, SetInterfaceFlagsErrors) {
@@ -620,7 +616,8 @@ TEST(NetdeviceTest, SetInterfaceFlagsMulticast) {
   EXPECT_EQ(ifr.ifr_flags & (IFF_UP | IFF_MULTICAST), IFF_UP | IFF_MULTICAST);
 
   struct pollfd pfd = {.fd = nlsk.get(), .events = POLLIN};
-  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
   bool notified = false;
   unsigned int change = 0;
   ASSERT_NO_ERRNO(NetlinkResponse(
