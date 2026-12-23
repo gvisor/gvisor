@@ -89,6 +89,21 @@ config_setting(
     ],
 )
 
+[
+    config_setting(
+        name = "linux_%s_cgo" % arch,
+        constraint_values = [
+            "@platforms//cpu:" + cpu,
+            "@platforms//os:linux",
+        ],
+        flag_values = {"@io_bazel_rules_go//go/config:pure": "false"},
+    )
+    for arch, cpu in {
+        "amd64": "x86_64",
+        "arm64": "aarch64",
+    }.items()
+]
+
 config_setting(
     name = "riscv64",
     constraint_values = [
@@ -108,3 +123,24 @@ genrule(
     ],
     visibility = ["//:sandbox"],
 )
+
+# Static Go tests with cgo target a musl platform. The default test toolchain
+# needs an executor with the same libc, but static tests run on any executor
+# with the same CPU.
+[
+    toolchain(
+        name = "static_test_%s" % cpu,
+        exec_compatible_with = [
+            "@platforms//cpu:" + cpu,
+            "@platforms//os:linux",
+        ],
+        target_compatible_with = [
+            "@llvm//constraints/libc:musl",
+            "@platforms//cpu:" + cpu,
+            "@platforms//os:linux",
+        ],
+        toolchain = "@bazel_tools//tools/test:empty_toolchain",
+        toolchain_type = "@bazel_tools//tools/test:default_test_toolchain_type",
+    )
+    for cpu in ("aarch64", "x86_64")
+]

@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/platform/internal/rseq"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/stubfilter"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 )
@@ -34,25 +35,12 @@ import (
 //
 // Precondition: the runtime OS thread must be locked.
 func createStub() (*thread, error) {
-	// When creating the new child process, we specify SIGKILL as the
-	// signal to deliver when the child exits. We never expect a subprocess
-	// to exit; they are pooled and reused. This is done to ensure that if
-	// a subprocess is OOM-killed, this process (and all other stubs,
-	// transitively) will be killed as well. It's simply not possible to
-	// safely handle a single stub getting killed: the exact state of
-	// execution is unknown and not recoverable.
-	t, err := attachedThread(unix.CLONE_FILES|uintptr(unix.SIGCHLD), &archState)
-	if err != nil {
-		return nil, err
-	}
-	// On ARM, disable pointer authentication. This will be inherited by future
-	// stub processes.
-	//
-	// TODO(gvisor.dev/issue/13542): Preserve PAC keys across checkpoint/restore.
-	if err := t.disablePointerAuth(); err != nil {
-		return nil, err
-	}
-	return t, nil
+	// The new child process sends SIGCHLD to this process when it exits.
+	// Subprocesses are pooled and reused, so they do not exit normally. If
+	// a subprocess dies, for example because the OOM killer kills it,
+	// subprocess.alive finds out, and the platform stops using the
+	// subprocess.
+	return attachedThread(unix.CLONE_FILES|uintptr(unix.SIGCHLD), &archState)
 }
 
 // attachedThread returns a new attached thread.
@@ -106,19 +94,10 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 			tgid: int32(pid),
 			tid:  int32(pid),
 		}
-		if sig, err := t.wait(stopped); err != nil {
-			return nil, fmt.Errorf("wait failed: %w", err)
-		} else if sig != unix.SIGSTOP {
-			return nil, fmt.Errorf("wait failed: expected SIGSTOP, got %v", sig)
-		}
-		if err := t.attach(); err != nil {
-			return nil, err
-		}
-		t.grabInitRegs()
-		_, err := t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_MUNMAP,
-			arch.SyscallArgument{Value: stubROMapEnd},
-			arch.SyscallArgument{Value: maximumUserAddress - stubROMapEnd})
-		if err != nil {
+		if err := t.initStub(); err != nil {
+			// createStub sets the exit signal to SIGCHLD, so
+			// the exit of the stub does not affect this process.
+			t.killAndReap()
 			return nil, err
 		}
 
@@ -169,6 +148,38 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 	panic("unreachable")
 }
 
+// initStub waits until t, the first thread of a new stub process, stops itself.
+// Then it attaches to t and initializes the process.
+//
+// Precondition: the runtime OS thread must be locked.
+func (t *thread) initStub() error {
+	if sig, err := t.wait(stopped); err != nil {
+		return fmt.Errorf("wait failed: %w", err)
+	} else if sig != unix.SIGSTOP {
+		return fmt.Errorf("wait failed: expected SIGSTOP, got %v", sig)
+	}
+	if err := t.attach(); err != nil {
+		return err
+	}
+	// This runs only before the Sentry installs its seccomp filters, so they
+	// need not allow PTRACE_GET_RSEQ_CONFIGURATION.
+	if err := rseq.CheckStub(t.tid); err != nil {
+		return err
+	}
+	t.grabInitRegs()
+	if _, err := t.syscallIgnoreInterrupt(&t.initRegs, unix.SYS_MUNMAP,
+		arch.SyscallArgument{Value: stubROMapEnd},
+		arch.SyscallArgument{Value: maximumUserAddress - stubROMapEnd},
+	); err != nil {
+		return err
+	}
+	// On ARM, disable pointer authentication. This will be inherited by future
+	// stub processes.
+	//
+	// TODO(gvisor.dev/issue/13542): Preserve PAC keys across checkpoint/restore.
+	return t.disablePointerAuth()
+}
+
 // detachForked waits for the first stop of a process that a traced thread
 // created, and detaches from the process without a signal.
 // If the first stop is not for `SIGSTOP`, the process is killed.
@@ -216,7 +227,8 @@ func (t *thread) createStub() (*thread, error) {
 	// the detach in t.syscall, does the PDEATHSIG setup and then stops
 	// itself with SIGSTOP.
 	//
-	// See above re: SIGKILL.
+	// See above re: SIGCHLD. CLONE_PARENT makes this process the parent of
+	// the new child.
 	cloneRegs := createSyscallRegs(&regs, unix.SYS_CLONE,
 		arch.SyscallArgument{Value: uintptr(unix.CLONE_FILES | unix.CLONE_PARENT | uintptr(unix.SIGCHLD))})
 	_, childPID, err := t.syscall(&cloneRegs)
@@ -250,6 +262,7 @@ func (s *subprocess) createStub() (*thread, error) {
 		return nil, fmt.Errorf("createStub: failed to get clone")
 	}
 	if err := childT.attach(); err != nil {
+		childT.killAndReap()
 		return nil, err
 	}
 	childT.grabInitRegs()

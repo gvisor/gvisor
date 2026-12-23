@@ -32,6 +32,10 @@ go_test(
         "//examples/seccheck:server_cc",
     ],
     embed = [":remote"],
+    # Bazel builds `data` for the platform of the test, which is musl for a
+    # static test. `server_cc` does not compile for musl, where `stdin` is a
+    # macro, because a protobuf field has this name.
+    static = False,
     deps = [
         "//pkg/fd",
         "//pkg/sentry/seccheck",

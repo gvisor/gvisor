@@ -67,9 +67,15 @@ def go_proto_library(name, **kwargs):
 def go_grpc_and_proto_libraries(name, **kwargs):
     _go_proto_or_grpc_library(_go_grpc_library, name, **kwargs)
 
-_static_go_test = with_cfg(_go_test).set(
+# Only tests with cgo switch to musl. The others keep the platform of the build,
+# because a second platform would build their dependencies again. Bazel uses the
+# first of `platforms`.
+_musl_go_test = with_cfg(_go_test).prepend(
     "platforms",
-    select({arch: [platform] for arch, platform in MUSL_PLATFORM_BY_ARCH.items()}),
+    select({
+        Label("//tools/bazeldefs:linux_%s_cgo" % arch.name): [platform]
+        for arch, platform in MUSL_PLATFORM_BY_ARCH.items()
+    } | {"//conditions:default": []}),
 ).build()[0]
 
 def go_binary(name, static = False, pure = None, x_defs = None, static_gomaxprocs = 0, **kwargs):
@@ -97,6 +103,12 @@ def go_binary(name, static = False, pure = None, x_defs = None, static_gomaxproc
 
     if static:
         kwargs["static"] = "on"
+    else:
+        # A dynamic program for musl needs a loader that most hosts do not have.
+        kwargs["static"] = select({
+            "@llvm//constraints/libc:musl": "on",
+            "//conditions:default": "auto",
+        })
     if pure != None:
         kwargs["pure"] = "on" if pure else "off"
     gc_goopts = select({
@@ -221,20 +233,27 @@ def go_library(name, bazel_cgo = False, bazel_cdeps = [], bazel_clinkopts = [], 
         **kwargs,
     )
 
-def go_test(name, static = False, pure = False, library = None, **kwargs):
+def go_test(name, static = True, pure = False, library = None, **kwargs):
     """Build a go test.
 
     Args:
         name: name of the output binary.
-        static: build a static binary.
+        static: in Linux builds with cgo, build a static test that links musl,
+            as runsc does. This changes the target platform of the test, so
+            Bazel also builds `data` for musl. Set to False if a program in
+            `data` does not build for musl.
         pure: should it be built without cgo.
         library: the library to embed.
         **kwargs: rest of the arguments to pass to _go_test.
     """
     if pure:
         kwargs["pure"] = "on"
-    if static:
-        kwargs["static"] = "on"
+    elif static:
+        kwargs["static"] = select({
+            "//tools/bazeldefs:linux_amd64_cgo": "on",
+            "//tools/bazeldefs:linux_arm64_cgo": "on",
+            "//conditions:default": "auto",
+        })
     if library:
         kwargs["embed"] = [library]
     base_gotags = kwargs.pop("gotags", [])
@@ -245,7 +264,7 @@ def go_test(name, static = False, pure = False, library = None, **kwargs):
         "//tools:lockdep": ["lockdep"],
         "//conditions:default": [],
     })
-    test_rule = _static_go_test if static and not pure else _go_test
+    test_rule = _musl_go_test if static and not pure else _go_test
     test_rule(
         name = name,
         **kwargs,
