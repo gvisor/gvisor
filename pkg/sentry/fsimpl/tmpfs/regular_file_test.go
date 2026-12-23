@@ -593,7 +593,7 @@ func TestAllocateGrowSealedPreservesPages(t *testing.T) {
 	// growth, so chunk 1 has newSize <= rf.size < end and only the full-end
 	// check rejects before reserving or filling chunk 1. Cap maxSizeInPages so
 	// a regression fails with ENOSPC rather than allocating 4 GiB.
-	const chunkSize = uint64(4 << 30)
+	const chunkSize = uint64(allocateChunkSize)
 	fs.maxSizeInPages = 16
 	rf.dataMu.Lock()
 	rf.seals = 0
@@ -623,6 +623,71 @@ func TestAllocateGrowSealedPreservesPages(t *testing.T) {
 	}
 	if got := rf.pages.Load(); got != 1 {
 		t.Errorf("rf.pages after in-bounds Allocate = %d, want 1", got)
+	}
+}
+
+// interruptedContext is a context.Context with a pending interrupt.
+type interruptedContext struct {
+	context.Context
+}
+
+// Interrupted implements context.Context.Interrupted.
+func (interruptedContext) Interrupted() bool {
+	return true
+}
+
+// fatalSignalContext is a context.Context with a pending fatal signal other
+// than SIGKILL.
+type fatalSignalContext struct {
+	interruptedContext
+}
+
+// FatalSignalPending implements context.Context.FatalSignalPending.
+func (fatalSignalContext) FatalSignalPending() bool {
+	return true
+}
+
+// TestAllocateSignals tests that only a pending fatal signal stops fallocate in
+// more than one chunk, and that it stops after a chunk.
+func TestAllocateSignals(t *testing.T) {
+	pageSize := uint64(hostarch.PageSize)
+	for _, tc := range []struct {
+		name     string
+		ctx      func(context.Context) context.Context
+		wantErr  error
+		wantSize uint64
+	}{
+		{
+			name:     "non-fatal signal",
+			ctx:      func(ctx context.Context) context.Context { return interruptedContext{ctx} },
+			wantSize: 2 * pageSize,
+		},
+		{
+			name:     "fatal signal",
+			ctx:      func(ctx context.Context) context.Context { return fatalSignalContext{interruptedContext{ctx}} },
+			wantErr:  linuxerr.EINTR,
+			wantSize: pageSize,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			fd, cleanup, err := newFileFD(ctx, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cleanup()
+
+			if err := fd.Impl().(*regularFileFD).allocate(tc.ctx(ctx), 0, 0, 2*pageSize, pageSize); err != tc.wantErr {
+				t.Fatalf("allocate: got %v, want %v", err, tc.wantErr)
+			}
+			stat, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_SIZE | linux.STATX_BLOCKS})
+			if err != nil {
+				t.Fatalf("fd.Stat: %v", err)
+			}
+			if stat.Size != tc.wantSize || stat.Blocks*512 != tc.wantSize {
+				t.Errorf("stat = (size=%d, blocks=%d), want (%d, %d)", stat.Size, stat.Blocks, tc.wantSize, tc.wantSize/512)
+			}
+		})
 	}
 }
 

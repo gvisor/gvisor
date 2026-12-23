@@ -15,8 +15,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/falloc.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -26,6 +28,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cstdint>
 #include <ctime>
 
 #include "gmock/gmock.h"
@@ -37,10 +41,14 @@
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
+#include "test/util/logging.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -261,6 +269,66 @@ TEST_F(AllocateTest, FallocateOtherFDs) {
   EXPECT_THAT(fallocate(pipefds[1], 0, 0, 10), SyscallFailsWithErrno(ESPIPE));
   close(pipefds[0]);
   close(pipefds[1]);
+}
+
+// Long enough that a signal can arrive while fallocate(2) runs.
+constexpr off_t kSignalTestLength = 8 << 20;
+
+// Caught signals do not interrupt fallocate(2) on tmpfs, even if their default
+// action terminates the process.
+TEST(FallocateSignalTest, TmpfsNotInterruptedByCaughtSignal) {
+  if (!IsRunningOnGvisor()) {
+    // Linux before 6.11 fails with EINTR for any pending signal.
+    const KernelVersion version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    SKIP_IF(version.major < 6 || (version.major == 6 && version.minor < 11));
+  }
+
+  const FileDescriptor fd(memfd_create("fallocate", MFD_CLOEXEC));
+  ASSERT_THAT(fd.get(), SyscallSucceeds());
+
+  // The signal handler writes to this eventfd. The value of each signal is the
+  // file descriptor of the eventfd.
+  const FileDescriptor handled = ASSERT_NO_ERRNO_AND_VALUE(NewEventFD());
+  struct sigaction sa = {};
+  sa.sa_flags = SA_SIGINFO;
+  sa.sa_sigaction = +[](int, siginfo_t* info, void*) {
+    const uint64_t val = 1;
+    TEST_PCHECK(write(info->si_value.sival_int, &val, sizeof(val)) ==
+                sizeof(val));
+  };
+  const auto cleanup_sa =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGTERM, sa));
+  const auto cleanup_mask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, SIGTERM));
+
+  // Send signals to this thread while it calls fallocate(2). Send each signal
+  // only after the handler ran for the previous one, so that the signals do
+  // not keep this thread from making progress.
+  const pthread_t target = pthread_self();
+  std::atomic<bool> done(false);
+  std::atomic<int> signals(0);
+  ScopedThread signaler([&] {
+    while (!done.load()) {
+      const sigval value = {.sival_int = handled.get()};
+      TEST_CHECK(pthread_sigqueue(target, SIGTERM, value) == 0);
+      uint64_t val;
+      TEST_PCHECK(ReadFd(handled.get(), &val, sizeof(val)) == sizeof(val));
+      signals.fetch_add(1);
+    }
+  });
+  const auto cleanup_signaler = Cleanup([&] {
+    done.store(true);
+    signaler.Join();
+  });
+
+  // Save/restore tests can save at each syscall, so handle fewer signals there.
+  const int min_signals = IsRunningWithSaveRestore() ? 5 : 20;
+  while (signals.load() < min_signals) {
+    // Do not retry on EINTR: that is the failure that this test checks for.
+    ASSERT_THAT(syscall(__NR_fallocate, fd.get(), 0, 0, kSignalTestLength),
+                SyscallSucceeds());
+    ASSERT_THAT(ftruncate(fd.get(), 0), SyscallSucceeds());
+  }
 }
 
 }  // namespace
