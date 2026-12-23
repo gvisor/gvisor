@@ -986,12 +986,11 @@ void TestRawSocketMaybeBindReceive(bool do_bind) {
   auto test_recv = [&](const char* scope, uint32_t expected_destination) {
     SCOPED_TRACE(scope);
 
-    constexpr int kInfinitePollTimeout = -1;
     pollfd pfd = {
         .fd = raw_sock.get(),
         .events = POLLIN,
     };
-    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfinitePollTimeout),
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kInfiniteTimeout),
                 SyscallSucceedsWithValue(1));
 
     struct ipv4_udp_packet {
