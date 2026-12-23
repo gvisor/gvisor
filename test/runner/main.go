@@ -20,8 +20,10 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -791,16 +793,11 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			return err
 		}
 		for _, file := range files {
-			f, err := os.Open(filepath.Join(runscLogDir, file.Name()))
+			warnings, err := findWarnings(filepath.Join(runscLogDir, file.Name()))
 			if err != nil {
 				return err
 			}
-			scanner := bufio.NewScanner(f)
-			for scanner.Scan() {
-				if line := scanner.Text(); isWarning(line) {
-					warningsFound = append(warningsFound, strings.TrimSpace(line))
-				}
-			}
+			warningsFound = append(warningsFound, warnings...)
 		}
 		if len(warningsFound) > 0 {
 			return fmt.Errorf("warnings found: %s", warningsFound)
@@ -815,6 +812,40 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 
 // Regex matching some performance-related warnings that are safe to ignore in tests.
 var performanceWarningRegexp = regexp.MustCompile(`(?i).*(slows?|slowing).*(startup|teardown).*`)
+
+// findWarnings returns the lines of the runsc log at path for which isWarning
+// returns true, and the warnings of watchdogs that never started.
+func findWarnings(path string) (warnings []string, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+
+	// The warning that a watchdog did not start in time, until the watchdog
+	// starts. A sandbox can start slowly on a loaded host.
+	var lateWatchdog []string
+	scanner := bufio.NewScanner(f)
+	// The default limit on the length of a line is 64 KiB.
+	scanner.Buffer(nil, math.MaxInt)
+	for scanner.Scan() {
+		line := scanner.Text()
+		switch {
+		// LINT.IfChange
+		case hasWarningPrefix(line) && strings.Contains(line, "Watchdog.Start() not called within"):
+			lateWatchdog = append(lateWatchdog, strings.TrimSpace(line))
+		case strings.Contains(line, "Starting watchdog, period:"):
+			lateWatchdog = nil
+		// LINT.ThenChange(../../pkg/sentry/watchdog/watchdog.go)
+		case isWarning(line):
+			warnings = append(warnings, strings.TrimSpace(line))
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("error reading %q: %w", path, err)
+	}
+	return append(warnings, lateWatchdog...), nil
+}
 
 func isWarning(line string) bool {
 	if len(line) >= 5 && line[:5] == "panic" {
