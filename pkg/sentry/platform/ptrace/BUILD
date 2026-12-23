@@ -51,6 +51,7 @@ go_library(
         "//pkg/sentry/hostmm",
         "//pkg/sentry/memmap",
         "//pkg/sentry/platform",
+        "//pkg/sentry/platform/internal/rseq",
         "//pkg/sentry/platform/interrupt",
         "//pkg/sentry/platform/ptrace/stubfilter",
         "//pkg/sighandling",
@@ -62,7 +63,17 @@ go_library(
 go_test(
     name = "ptrace_test",
     size = "small",
-    srcs = ["stubfilter_test.go"],
+    srcs = [
+        "fault_test.go",
+        "rseq_test.go",
+        "stubfilter_test.go",
+    ],
     embed = [":ptrace"],
-    deps = ["//pkg/sentry/platform/ptrace/stubfilter"],
+    deps = [
+        "//pkg/seccomp",
+        "//pkg/sentry/platform/internal/rseq",
+        "//pkg/sentry/platform/internal/rseqtest",
+        "//pkg/sentry/platform/ptrace/stubfilter",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )

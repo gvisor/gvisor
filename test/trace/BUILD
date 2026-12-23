@@ -17,6 +17,10 @@ go_test(
         "//test/trace/workload",
     ],
     embed = [":trace"],
+    # Bazel builds `data` for the platform of the test, which is musl for a
+    # static test. `workload` does not compile for musl, because it includes a
+    # header that only glibc has.
+    static = False,
     deps = [
         "//pkg/sentry/seccheck",
         "//pkg/sentry/seccheck/points:points_go_proto",

@@ -23,9 +23,5 @@ def benchmark_test(name, tags = [], use_for_pgo = True, **kwargs):
     go_test(
         name,
         tags = tags,
-        # Benchmark test binaries are built inside a bazel docker container in
-        # OSS but are executed directly on the host. Use static binaries to
-        # avoid hitting glibc incompatibility.
-        static = True,
         **kwargs,
     )
