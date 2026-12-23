@@ -31,11 +31,13 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/pipe"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
+	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/ports"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
@@ -260,7 +262,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"max_user_namespaces": fs.newInode(ctx, root, 0644, &maxUserNamespacesData{}),
 		}
 	case "net/ipv4":
-		return map[string]kernfs.Inode{
+		files := map[string]kernfs.Inode{
 			"ip_forward":          fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}),
 			"ip_local_port_range": fs.newInode(ctx, root, 0644, &portRange{stack: stack}),
 			"tcp_recovery":        fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
@@ -272,10 +274,9 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			// netstack, most of these files are configuration related. We use the
 			// value closest to the actual netstack behavior or any empty file, all
 			// of these files will have mode 0444 (read-only for all users).
-			"ip_local_reserved_ports": fs.newInode(ctx, root, 0444, newStaticFile("")),
-			"ipfrag_time":             fs.newInode(ctx, root, 0444, newStaticFile("30")),
-			"ip_nonlocal_bind":        fs.newInode(ctx, root, 0444, newStaticFile("0")),
-			"ip_no_pmtu_disc":         fs.newInode(ctx, root, 0444, newStaticFile("1")),
+			"ipfrag_time":      fs.newInode(ctx, root, 0444, newStaticFile("30")),
+			"ip_nonlocal_bind": fs.newInode(ctx, root, 0444, newStaticFile("0")),
+			"ip_no_pmtu_disc":  fs.newInode(ctx, root, 0444, newStaticFile("1")),
 
 			// tcp_allowed_congestion_control tell the user what they are able to
 			// do as an unprivledged process so we leave it empty.
@@ -308,6 +309,17 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"tcp_syn_retries":           fs.newInode(ctx, root, 0444, newStaticFile("3")),
 			"tcp_timestamps":            fs.newInode(ctx, root, 0444, newStaticFile("1")),
 		}
+		if _, ok := stack.(*netstack.Stack); ok {
+			for _, name := range []string{"ip_local_reserved_ports", "ping_group_range"} {
+				f := &ipv4SysctlFile{name: name}
+				f.Init(ctx, root, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), nil, 0644)
+				f.SetDataSourceProvider(f)
+				files[name] = f
+			}
+		} else {
+			files["ip_local_reserved_ports"] = fs.newInode(ctx, root, 0444, newStaticFile("\n"))
+		}
+		return files
 	case "net/ipv4/conf/all", "net/ipv4/conf/default":
 		// route_localnet toggles acceptance of martian loopback packets on
 		// non-loopback NICs (kube-proxy enables this). It is backed by the
@@ -772,6 +784,144 @@ func (rl *routeLocalnetData) Write(ctx context.Context, _ *vfs.FileDescription, 
 		return 0, err
 	}
 	return n, nil
+}
+
+// +stateify savable
+type ipv4SysctlFile struct {
+	kernfs.DynamicBytesFile
+
+	name string
+}
+
+// getSysctlNetNS returns a reference to the caller's network namespace, if any.
+// Supervisor and process creation contexts use the root network stack.
+func getSysctlNetNS(ctx context.Context) *inet.Namespace {
+	if t := kernel.TaskFromContext(ctx); t != nil {
+		return t.GetNetworkNamespace()
+	}
+	k := kernel.KernelFromContext(ctx)
+	if k == nil {
+		return nil
+	}
+	ns := k.RootNetworkNamespace()
+	ns.IncRef()
+	return ns
+}
+
+// For a 0644 network sysctl, Linux's test_perm and net_ctl_permissions
+// grant writes to global effective root or a network namespace admin.
+func mayWriteNetSysctl(creds *auth.Credentials, owner *auth.UserNamespace) bool {
+	return creds.EffectiveKUID == auth.RootKUID || creds.HasCapabilityIn(linux.CAP_NET_ADMIN, owner)
+}
+
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+func (f *ipv4SysctlFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayExec() {
+		return linuxerr.EACCES
+	}
+	if !ats.MayWrite() {
+		return nil
+	}
+	ns := getSysctlNetNS(ctx)
+	if ns == nil {
+		return linuxerr.ENODEV
+	}
+	defer ns.DecRef(ctx)
+	if !mayWriteNetSysctl(creds, ns.UserNamespace()) {
+		return linuxerr.EACCES
+	}
+	return nil
+}
+
+// DataSource binds the open file to the opener's network namespace.
+func (f *ipv4SysctlFile) DataSource(ctx context.Context) (vfs.DynamicBytesSource, error) {
+	ns := getSysctlNetNS(ctx)
+	if ns == nil {
+		return nil, linuxerr.ENODEV
+	}
+	defer ns.DecRef(ctx)
+	stack, ok := ns.Stack().(*netstack.Stack)
+	if !ok {
+		return nil, linuxerr.ENODEV
+	}
+	switch f.name {
+	case "ip_local_reserved_ports":
+		return &reservedPortsData{manager: stack.Stack.PortManager, owner: ns.UserNamespace()}, nil
+	case "ping_group_range":
+		return &pingGroupRangeData{stack: stack, owner: ns.UserNamespace()}, nil
+	default:
+		panic("unexpected IPv4 sysctl " + f.name)
+	}
+}
+
+// +stateify savable
+type pingGroupRangeData struct {
+	stack *netstack.Stack `state:"wait"`
+	owner *auth.UserNamespace
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (d *pingGroupRangeData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	ns := auth.CredentialsFromContext(ctx).UserNamespace
+	low, high := d.stack.PingGroupRange()
+	_, err := fmt.Fprintf(buf, "%d\t%d\n", low.In(ns).OrOverflow(), high.In(ns).OrOverflow())
+	return err
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (d *pingGroupRangeData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	creds := auth.CredentialsFromContext(ctx)
+	if !mayWriteNetSysctl(creds, d.owner) {
+		return 0, linuxerr.EPERM
+	}
+	if offset != 0 || src.NumBytes() >= int64(hostarch.PageSize) {
+		return 0, linuxerr.EINVAL
+	}
+	if src.NumBytes() == 0 {
+		return 0, nil
+	}
+	buf := make([]byte, src.NumBytes())
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	if err := d.stack.SetPingGroupRange(creds.UserNamespace, string(buf)); err != nil {
+		return 0, err
+	}
+	return src.NumBytes(), nil
+}
+
+// +stateify savable
+type reservedPortsData struct {
+	manager *ports.PortManager
+	owner   *auth.UserNamespace
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (d *reservedPortsData) Generate(_ context.Context, buf *bytes.Buffer) error {
+	buf.WriteString(d.manager.ReservedPorts())
+	buf.WriteByte('\n')
+	return nil
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (d *reservedPortsData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if !mayWriteNetSysctl(auth.CredentialsFromContext(ctx), d.owner) {
+		return 0, linuxerr.EPERM
+	}
+	if offset != 0 || src.NumBytes() >= int64(hostarch.PageSize) {
+		return 0, linuxerr.EINVAL
+	}
+	if src.NumBytes() == 0 {
+		return 0, nil
+	}
+	buf := make([]byte, src.NumBytes())
+	if _, err := src.CopyIn(ctx, buf); err != nil {
+		return 0, err
+	}
+	if err := d.manager.SetReservedPorts(string(buf)); err != nil {
+		return 0, linuxerr.EINVAL
+	}
+	return src.NumBytes(), nil
 }
 
 // portRange implements vfs.WritableDynamicBytesSource for
