@@ -871,10 +871,15 @@ func (cm *containerManager) ProcfsDump(_ *struct{}, out *[]procfs.ProcessProcfsD
 
 // DrainDentryCache drains unused dentries without changing cache policy or
 // pausing guest tasks.
+//
+// +checklocksexclude:cm.l.imageMu
+// +checklocksexclude:cm.l.mu
 func (cm *containerManager) DrainDentryCache(args *sentryapi.DrainDentryCacheArgs, _ *struct{}) error {
 	if !path.IsAbs(args.Path) || strings.ContainsRune(args.Path, 0) || len(args.Path) >= linux.PATH_MAX {
 		return fmt.Errorf("a valid absolute path shorter than PATH_MAX must be provided")
 	}
+	cm.l.imageMu.RLock()
+	defer cm.l.imageMu.RUnlock()
 	cm.l.mu.Lock()
 	defer cm.l.mu.Unlock()
 	ep, ok := cm.l.processes[execID{cid: args.ContainerID}]
@@ -906,12 +911,17 @@ func (cm *containerManager) DrainDentryCache(args *sentryapi.DrainDentryCacheArg
 const initTID kernel.ThreadID = 1
 
 // Mount mounts a filesystem in a container.
+//
+// +checklocksexclude:cm.l.imageMu
+// +checklocksexclude:cm.l.mu
 func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error {
 	log.Debugf("containerManager.Mount, cid: %s, args: %+v", args.ContainerID, args)
 
 	var cu cleanup.Cleanup
 	defer cu.Clean()
 
+	cm.l.imageMu.RLock()
+	defer cm.l.imageMu.RUnlock()
 	cm.l.mu.Lock()
 	defer cm.l.mu.Unlock()
 	eid := execID{cid: args.ContainerID}
@@ -963,6 +973,9 @@ func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error 
 
 	ctx := t.Kernel().SupervisorContext()
 	root := t.FSContext().RootDirectory()
+	if !root.Ok() {
+		return fmt.Errorf("container %q init process has exited", args.ContainerID)
+	}
 	defer root.DecRef(ctx)
 
 	pop := vfs.PathOperation{

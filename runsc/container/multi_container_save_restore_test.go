@@ -1820,6 +1820,29 @@ func restoreNoRootContainer(t *testing.T, conf *config.Config, imagePath, sbID s
 	return restoreSandbox(t, conf, imagePath, noRootContainerSandboxSpec(), sbID, true /* noRootContainer */, false /* background */, subSpecs)
 }
 
+// createForRestore creates a container to restore from imagePath.
+func createForRestore(
+	t *testing.T,
+	conf *config.Config,
+	imagePath string,
+	spec *specs.Spec,
+	id string,
+	noRootContainer bool,
+) *Container {
+	t.Helper()
+	bundle, cleanupBundle, err := testutil.SetupBundleDir(spec)
+	if err != nil {
+		t.Fatalf("error setting up bundle: %v", err)
+	}
+	t.Cleanup(cleanupBundle)
+	c, err := New(conf, Args{ID: id, Spec: spec, BundleDir: bundle, CheckpointDirPath: imagePath, NoRootContainer: noRootContainer})
+	if err != nil {
+		t.Fatalf("error creating container %q: %v", id, err)
+	}
+	t.Cleanup(func() { c.Destroy() })
+	return c
+}
+
 // restoreSandbox restores imagePath into a new sandbox sbID created from
 // sbSpec, then restores subSpecs in checkpoint order.
 func restoreSandbox(t *testing.T, conf *config.Config, imagePath string, sbSpec *specs.Spec, sbID string, noRootContainer, background bool, subSpecs []*specs.Spec) (*Container, []*Container) {
@@ -1827,16 +1850,7 @@ func restoreSandbox(t *testing.T, conf *config.Config, imagePath string, sbSpec 
 
 	restoreOne := func(spec *specs.Spec, id string, noRootContainer bool) *Container {
 		t.Helper()
-		bundle, cleanupBundle, err := testutil.SetupBundleDir(spec)
-		if err != nil {
-			t.Fatalf("error setting up bundle: %v", err)
-		}
-		t.Cleanup(cleanupBundle)
-		c, err := New(conf, Args{ID: id, Spec: spec, BundleDir: bundle, CheckpointDirPath: imagePath, NoRootContainer: noRootContainer})
-		if err != nil {
-			t.Fatalf("error creating container %q: %v", id, err)
-		}
-		t.Cleanup(func() { c.Destroy() })
+		c := createForRestore(t, conf, imagePath, spec, id, noRootContainer)
 		if err := c.Restore(conf, imagePath, sandbox.DirectIOOff, background, nil /* networkArgs */); err != nil {
 			t.Fatalf("error restoring container %q: %v", id, err)
 		}
@@ -1971,12 +1985,13 @@ func TestCheckpointRestoreNoRootContainer(t *testing.T) {
 }
 
 // TestCheckpointRestoreAfterChurn checks that containers restore after others
-// were destroyed, with and without names and with and without a root
-// container.
+// were destroyed, did not start or failed to start, with and without names and
+// with and without a root container.
 func TestCheckpointRestoreAfterChurn(t *testing.T) {
 	for _, noRootContainer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("noRootContainer=%t", noRootContainer), func(t *testing.T) {
 			conf := testutil.TestConfig(t)
+			conf.OCISeccomp = true
 			setupTestRootDir(t, conf)
 
 			sbSpec := noRootContainerSandboxSpec()
@@ -2044,6 +2059,11 @@ func TestCheckpointRestoreAfterChurn(t *testing.T) {
 			}
 			oldRestarted := startNoRootContainerSubWithSpec(t, conf, restartSpec())
 			restarted := startNoRootContainerSubWithSpec(t, conf, restartSpec())
+			// A restore could not tell them apart. The sandbox survives the error.
+			const wantErr = "two containers have the same name"
+			if err := sb.Checkpoint(conf, t.TempDir(), sandbox.CheckpointOpts{}); err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Fatalf("checkpoint with two containers of the same name returned %v, want %q", err, wantErr)
+			}
 			if err := oldRestarted.Destroy(); err != nil {
 				t.Fatalf("error destroying container: %v", err)
 			}
@@ -2053,6 +2073,32 @@ func TestCheckpointRestoreAfterChurn(t *testing.T) {
 				t.Fatalf("error destroying container: %v", err)
 			}
 			c := startNoRootContainerSub(t, conf, sbID, nil /* pidnsPath */)
+			// These containers have no process, so the restore must not wait for them.
+			createNoRootContainerSubWithSpec(t, conf, noRootContainerSubSpec(sbID, sleepCmd...))
+			badSeccomp := noRootContainerSubSpec(sbID, sleepCmd...)
+			badSeccomp.Linux = &specs.Linux{Seccomp: &specs.LinuxSeccomp{DefaultAction: "invalid"}}
+			for _, failed := range []struct {
+				spec    *specs.Spec
+				wantErr string
+			}{
+				{
+					spec:    noRootContainerSubSpec(sbID, "/does-not-exist"),
+					wantErr: "failed to load /does-not-exist",
+				},
+				{
+					spec:    noRootContainerSubSpec(sbID, "not-in-path"),
+					wantErr: `"not-in-path"`,
+				},
+				{
+					spec:    badSeccomp,
+					wantErr: "invalid action",
+				},
+			} {
+				cont := createNoRootContainerSubWithSpec(t, conf, failed.spec)
+				if err := cont.Start(conf); err == nil || !strings.Contains(err.Error(), failed.wantErr) {
+					t.Fatalf("starting a container returned %v, want %q", err, failed.wantErr)
+				}
+			}
 			sb, subs := roundTrip(sb, []*Container{named, restarted, b, c})
 
 			// Names given after a restore do not collide with restored ones.
@@ -2061,6 +2107,57 @@ func TestCheckpointRestoreAfterChurn(t *testing.T) {
 				t.Fatalf("error destroying container: %v", err)
 			}
 			roundTrip(sb, []*Container{subs[0], subs[1], subs[3], d})
+		})
+	}
+}
+
+// TestRestoreDestroyedContainer checks that a restore fails if one of its
+// containers was destroyed while it waited for another, also if a new container
+// has the ID of the destroyed one.
+func TestRestoreDestroyedContainer(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			conf := testutil.TestConfig(t)
+			setupTestRootDir(t, conf)
+			dir := checkpointDir(t)
+
+			names := []string{"first", "second"}
+			subSpec := func(sbID, name string) *specs.Spec {
+				spec := noRootContainerSubSpec(sbID, sleepCmd...)
+				spec.Annotations[specutils.ContainerdContainerNameAnnotation] = name
+				return spec
+			}
+			sbID := testutil.RandomContainerID()
+			sb := startNoRootContainerSandbox(t, conf, sbID)
+			for _, name := range names {
+				startNoRootContainerSubWithSpec(t, conf, subSpec(sbID, name))
+			}
+			checkpointNoRootContainer(t, conf, sb, dir, sandbox.CheckpointOpts{})
+
+			newSbID := testutil.RandomContainerID()
+			restore := func(c *Container) error {
+				return c.Restore(conf, dir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+			}
+			newSb := createForRestore(t, conf, dir, noRootContainerSandboxSpec(), newSbID, true /* noRootContainer */)
+			if err := restore(newSb); err != nil {
+				t.Fatalf("error restoring sandbox: %v", err)
+			}
+			firstID := testutil.RandomContainerID()
+			first := createForRestore(t, conf, dir, subSpec(newSbID, names[0]), firstID, false /* noRootContainer */)
+			if err := restore(first); err != nil {
+				t.Fatalf("error restoring the first container: %v", err)
+			}
+			if err := first.Destroy(); err != nil {
+				t.Fatalf("error destroying the first container: %v", err)
+			}
+			if replace {
+				createForRestore(t, conf, dir, subSpec(newSbID, names[0]), firstID, false /* noRootContainer */)
+			}
+			second := createForRestore(t, conf, dir, subSpec(newSbID, names[1]), testutil.RandomContainerID(), false /* noRootContainer */)
+			const wantErr = "was destroyed during the restore"
+			if err := restore(second); err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Errorf("restoring the last container returned %v, want %q", err, wantErr)
+			}
 		})
 	}
 }

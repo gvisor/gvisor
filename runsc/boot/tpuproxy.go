@@ -39,13 +39,16 @@ const (
 
 // setTPUDeviceRemapMetadata records the set of accessible TPUs for remapping
 // after restore.
-func (l *Loader) setTPUDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
+func (l *Loader) setTPUDeviceRemapMetadata(
+	saveOpts *state.SaveOpts,
+	containerSpecs map[string]*specs.Spec,
+) error {
 	guestByHost := vfio.GuestGroupByHostGroup(l.k.VFS())
 	if len(guestByHost) == 0 && !vfio.AnyDevicesOpen(l.k.VFS()) {
 		return nil
 	}
 	ctx := l.k.SupervisorContext()
-	ids, err := getTPUDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs(), guestByHost)
+	ids, err := getTPUDeviceRemapIDs(ctx, l.k, containerSpecs, guestByHost)
 	if err != nil {
 		return fmt.Errorf("failed to get TPU device IDs: %w", err)
 	}
@@ -63,14 +66,17 @@ func (l *Loader) setTPUDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
 	return nil
 }
 
-// +checklocks:l.mu
-func (r *restorer) prepareTPURestoreContextLocked(ctx context.Context, l *Loader) (context.Context, error) {
+func (r *restorer) prepareTPURestoreContext(
+	ctx context.Context,
+	l *Loader,
+	containerSpecs map[string]*specs.Spec,
+) (context.Context, error) {
 	if idsJSON, ok := r.metadata[tpuDeviceRemapIDsKey]; ok {
 		var oldIDs []vfio.TPUDeviceRemapID
 		if err := json.Unmarshal([]byte(idsJSON), &oldIDs); err != nil {
 			return ctx, fmt.Errorf("failed to unmarshal checkpointed TPU device IDs: %w", err)
 		}
-		newIDs, err := getTPUDeviceRemapIDs(ctx, l.k, l.containerSpecs, nil)
+		newIDs, err := getTPUDeviceRemapIDs(ctx, l.k, containerSpecs, nil)
 		if err != nil {
 			return ctx, fmt.Errorf("failed to get TPU device IDs: %w", err)
 		}

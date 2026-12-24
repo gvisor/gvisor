@@ -640,6 +640,21 @@ func startNoRootContainerSubWithArgs(t *testing.T, conf *config.Config, sbID str
 func startNoRootContainerSubWithSpec(t *testing.T, conf *config.Config, spec *specs.Spec) *Container {
 	t.Helper()
 
+	cont := createNoRootContainerSubWithSpec(t, conf, spec)
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+	return cont
+}
+
+// createNoRootContainerSubWithSpec creates a container but does not start it.
+func createNoRootContainerSubWithSpec(
+	t *testing.T,
+	conf *config.Config,
+	spec *specs.Spec,
+) *Container {
+	t.Helper()
+
 	bundle, cleanupBundle, err := testutil.SetupBundleDir(spec)
 	if err != nil {
 		t.Fatalf("error setting up container bundle: %v", err)
@@ -651,9 +666,6 @@ func startNoRootContainerSubWithSpec(t *testing.T, conf *config.Config, spec *sp
 		t.Fatalf("error creating container: %v", err)
 	}
 	t.Cleanup(func() { cont.Destroy() })
-	if err := cont.Start(conf); err != nil {
-		t.Fatalf("error starting container: %v", err)
-	}
 	return cont
 }
 
@@ -3729,6 +3741,55 @@ func TestMultiContainerEvent(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestMultiContainerEventSameName checks that the cgroup v2 CPU usage of a
+// container is reported although another container has or had its name.
+func TestMultiContainerEventSameName(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV2
+	setupTestRootDir(t, conf)
+
+	// The loop is long enough for the sentry, which accounts CPU time in whole
+	// ticks, to report usage.
+	quick := []string{"/bin/sh", "-c", "i=0; while [ \"$i\" -lt 50000 ]; do i=$((i+1)); done"}
+	podSpecs, ids := createSpecs(sleepCmd, quick, sleepCmd)
+	for _, spec := range podSpecs {
+		spec.Mounts = append(spec.Mounts, specs.Mount{
+			Destination: "/sys/fs/cgroup",
+			Type:        "cgroup",
+		})
+	}
+	for _, spec := range podSpecs[1:] {
+		spec.Annotations[specutils.ContainerdContainerNameAnnotation] = "restarted"
+	}
+	containers, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+
+	// Without cgroups, the usage of a container that exited is not reported, so
+	// this also checks that the usage comes from them.
+	root, exited, replacement := containers[0], containers[1], containers[2]
+	if ws, err := exited.Wait(); err != nil || ws != 0 {
+		t.Fatalf("Container.Wait() = %v, %v, want 0, nil", ws, err)
+	}
+	checkUsage := func(when string) {
+		t.Helper()
+		evt, err := root.Event()
+		if err != nil {
+			t.Fatalf("Container.Event() %s: %v", when, err)
+		}
+		if usage, ok := evt.ContainerUsage[exited.ID]; !ok || usage == 0 {
+			t.Errorf("CPU usage %s = %v, want a positive value for %q", when, evt.ContainerUsage, exited.ID)
+		}
+	}
+	checkUsage("with two containers of one name")
+	if err := replacement.Destroy(); err != nil {
+		t.Fatalf("error destroying container: %v", err)
+	}
+	checkUsage("after the replacement was destroyed")
 }
 
 func TestCgroupV2ReadControlFile(t *testing.T) {
