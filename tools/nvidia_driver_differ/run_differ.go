@@ -16,6 +16,7 @@
 package main
 
 import (
+	"context"
 	_ "embed" // Necessary to use go:embed.
 	"flag"
 	"fmt"
@@ -60,7 +61,7 @@ func createParserBinary() (string, error) {
 }
 
 // Main is the main function for the NVIDIA driver differ.
-func Main() error {
+func Main(ctx context.Context) error {
 	// Read driver version from command line
 	baseVersion, err := nvconf.DriverVersionFrom(*baseVersionString)
 	if err != nil {
@@ -107,12 +108,12 @@ func Main() error {
 
 	// Run driver_ast_parser on .cc files for both versions
 	log.Infof("Parsing driver version %s", baseVersion)
-	baseDefs, err := runner.ParseDriver(baseVersion)
+	baseDefs, err := runner.ParseDriver(ctx, baseVersion)
 	if err != nil {
 		return fmt.Errorf("failed to run driver_ast_parser on base version: %w", err)
 	}
 	log.Infof("Parsing driver version %s", nextVersion)
-	nextDefs, err := runner.ParseDriver(nextVersion)
+	nextDefs, err := runner.ParseDriver(ctx, nextVersion)
 	if err != nil {
 		return fmt.Errorf("failed to run driver_ast_parser on next version: %w", err)
 	}
@@ -241,7 +242,7 @@ func Main() error {
 
 func main() {
 	flag.Parse()
-	if err := Main(); err != nil {
+	if err := Main(context.Background()); err != nil {
 		log.Warningf("Error: %v", err)
 		os.Exit(1)
 	}

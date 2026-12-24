@@ -75,6 +75,15 @@ exceptions:
       test containers and is not linked into released gVisor binaries.
       Its source archive and GPLv2 license are retained with the build inputs,
       and the test image includes the license text.
+  - dependency: nvidia_driver_sources
+    license:
+      - GPL-2.0-only
+      - MIT
+    exception_rationale: >-
+      Headers that the NVIDIA ABI test compares with nvproxy's definitions.
+      COPYING puts the files under MIT, and linked kernel modules under MIT or
+      GPLv2. The test only parses the headers. gVisor does not build a kernel
+      module from them, and does not link or distribute them.
   - dependency: plugin_dpdk
     license:
       - BSD-3-Clause
