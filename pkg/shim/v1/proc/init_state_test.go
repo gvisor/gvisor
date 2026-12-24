@@ -54,6 +54,7 @@ func (c *closerIO) Set(*exec.Cmd) {}
 // TestCreatedStateStartFailureWithoutIO verifies that a failed start does not
 // panic when p.io is nil, as Init.Create leaves it for a terminal.
 func TestCreatedStateStartFailureWithoutIO(t *testing.T) {
+	t.Parallel()
 	p := New("id", &runsccmd.Runsc{Command: "/nonexistent-runsc"}, stdio.Stdio{Terminal: true})
 	p.Platform = fakePlatform{}
 	p.Sandbox = false
@@ -72,6 +73,7 @@ func TestCreatedStateStartFailureWithoutIO(t *testing.T) {
 // TestCreatedStateStartFailureClosesIO verifies that the failure path still
 // closes the IO when it exists.
 func TestCreatedStateStartFailureClosesIO(t *testing.T) {
+	t.Parallel()
 	p := New("id", &runsccmd.Runsc{Command: "/nonexistent-runsc"}, stdio.Stdio{})
 	p.Platform = fakePlatform{}
 	p.Sandbox = false
@@ -92,6 +94,7 @@ func TestCreatedStateStartFailureClosesIO(t *testing.T) {
 // TestCreatedStateStartFailureSandbox verifies that a sandbox is left in the
 // created state on start failure, so that it can still be deleted.
 func TestCreatedStateStartFailureSandbox(t *testing.T) {
+	t.Parallel()
 	p := New("id", &runsccmd.Runsc{Command: "/nonexistent-runsc"}, stdio.Stdio{Terminal: true})
 	p.Platform = fakePlatform{}
 	p.Sandbox = true

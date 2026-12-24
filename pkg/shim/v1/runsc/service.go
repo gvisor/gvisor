@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -43,7 +42,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/stdio"
 	"github.com/containerd/containerd/v2/pkg/sys/reaper"
 	"github.com/containerd/errdefs"
-	errgrpc "github.com/containerd/errdefs/pkg/errgrpc"
+	"github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/log"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
@@ -1030,14 +1029,17 @@ func (g *GvisorTaskServer) Wait(ctx context.Context, req *pb.WaitRequest) (*pb.W
 //
 // +checklocksexclude:g.s.mu
 func (g *GvisorTaskServer) State(ctx context.Context, req *pb.StateRequest) (*pb.StateResponse, error) {
-	if c, err := g.s.getContainer(req.GetId()); err == nil {
-		if p, err := c.Process(""); err == nil {
-			if initProc, ok := p.(*proc.Init); ok {
-				if err := initProc.RuntimeCall(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
-					_, err := setDebug(runtime, req.GetDebug()).State(ctx, c.ID)
-					return err
-				}); err != nil {
-					log.L.Debugf("State with debug failed: %v", err)
+	// This call only writes the debug logs that the client asked for.
+	if debug := req.GetDebug(); debug != nil {
+		if c, err := g.s.getContainer(req.GetId()); err == nil {
+			if p, err := c.Process(""); err == nil {
+				if initProc, ok := p.(*proc.Init); ok {
+					if err := initProc.RuntimeCall(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
+						_, err := setDebug(runtime, debug).State(ctx, c.ID)
+						return err
+					}); err != nil {
+						log.L.Debugf("State with debug failed: %v", err)
+					}
 				}
 			}
 		}
@@ -1075,18 +1077,15 @@ func (g *GvisorTaskServer) State(ctx context.Context, req *pb.StateRequest) (*pb
 func (g *GvisorTaskServer) Version(ctx context.Context, req *pb.VersionRequest) (*pb.VersionResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	command := runsccmd.DefaultCommand
-	if configured := g.s.versionCommand.Load(); configured != nil && *configured != "" {
-		command = *configured
+	var runsc runsccmd.Runsc
+	if configured := g.s.versionCommand.Load(); configured != nil {
+		runsc.Command = *configured
 	}
-	cmd := exec.CommandContext(ctx, command, "-version")
-	cmd.WaitDelay = 5 * time.Second
-	out, err := cmd.CombinedOutput()
+	version, err := runsc.Version(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get runsc version: %w, output: %s", err, string(out))
+		return nil, err
 	}
-	versionStr := strings.TrimSpace(string(out))
-	return &pb.VersionResponse{Version: versionStr}, nil
+	return &pb.VersionResponse{Version: version}, nil
 }
 
 func setDebug(r *runsccmd.Runsc, d *pb.Debug) *runsccmd.Runsc {
