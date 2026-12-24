@@ -183,6 +183,253 @@ func TestCommandWaitDelayUnblocksWait(t *testing.T) {
 	}
 }
 
+// TestErrContainerNotFound verifies which errors of State and Delete wrap
+// ErrContainerNotFound.
+func TestErrContainerNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// output is what the fake runsc prints before it fails. If it is
+		// empty, the runsc binary does not exist.
+		output string
+		want   bool
+	}{
+		{name: "NoContainer", output: "loading container: file does not exist", want: true},
+		{name: "OtherError", output: "loading container: permission denied"},
+		{name: "NoRunsc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &Runsc{Command: filepath.Join(t.TempDir(), "fake-runsc")}
+			if tc.output != "" {
+				if err := os.WriteFile(r.Command, []byte(fmt.Sprintf("#!/bin/sh\necho %q >&2\nexit 1\n", tc.output)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, stateErr := r.State(t.Context(), "cid")
+			for name, err := range map[string]error{"State": stateErr, "Delete": r.Delete(t.Context(), "cid", nil)} {
+				if err == nil {
+					t.Errorf("%s succeeded", name)
+				}
+				if got := errors.Is(err, ErrContainerNotFound); got != tc.want {
+					t.Errorf("%s = %v, wraps ErrContainerNotFound: %t, want %t", name, err, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// brokenIO is an IO whose CloseAfterStart fails.
+type brokenIO struct {
+	runc.IO
+	// stdinOnly is set if the IO leaves stdout and stderr alone.
+	stdinOnly bool
+	cmd       *exec.Cmd
+}
+
+func (b *brokenIO) Set(cmd *exec.Cmd) {
+	b.cmd = cmd
+	b.IO.Set(cmd)
+	if b.stdinOnly {
+		cmd.Stdout, cmd.Stderr = nil, nil
+	}
+}
+
+func (*brokenIO) CloseAfterStart() error { return unix.EIO }
+
+// TestCloseAfterStartError checks that a command does not run on if
+// CloseAfterStart fails.
+func TestCloseAfterStartError(t *testing.T) {
+	fake := filepath.Join(t.TempDir(), "fake-runsc")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec sleep infinity\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	null, err := runc.NewNullIO()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	r := &Runsc{Command: fake}
+	for name, call := range map[string]func(runc.IO) error{
+		"Start": func(cio runc.IO) error { return r.Start(t.Context(), "cid", cio) },
+		"Run": func(cio runc.IO) error {
+			_, err := r.Run(t.Context(), "cid", "bundle", &CreateOpts{IO: cio})
+			return err
+		},
+	} {
+		for _, stdinOnly := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/StdinOnly=%t", name, stdinOnly), func(t *testing.T) {
+				cio := &brokenIO{IO: null, stdinOnly: stdinOnly}
+				if err := call(cio); !errors.Is(err, unix.EIO) {
+					t.Fatalf("%s = %v, want %v", name, err, unix.EIO)
+				}
+				if cio.cmd.ProcessState == nil {
+					t.Fatal("the command was not waited for")
+				}
+			})
+		}
+	}
+}
+
+// TestCommandErrorWrapsCause verifies that a command that fails after its
+// context ended returns an error that wraps the cause of the context and keeps
+// the output of the command, and that a command that fails on its own returns
+// neither the cause nor a context error.
+func TestCommandErrorWrapsCause(t *testing.T) {
+	const output = "container does not exist"
+	for _, tc := range []struct {
+		name string
+		// withIO is set if the output of the command goes to its IO, and so not
+		// to the error.
+		withIO bool
+		call   func(context.Context, *Runsc, runc.IO) error
+	}{
+		{
+			name: "State",
+			call: func(ctx context.Context, r *Runsc, _ runc.IO) error {
+				_, err := r.State(ctx, "cid")
+				return err
+			},
+		},
+		{
+			name: "Checkpoint",
+			call: func(ctx context.Context, r *Runsc, _ runc.IO) error { return r.Checkpoint(ctx, "cid", nil) },
+		},
+		{
+			name: "Update",
+			call: func(ctx context.Context, r *Runsc, _ runc.IO) error {
+				return r.Update(ctx, "cid", &specs.LinuxResources{})
+			},
+		},
+		{
+			name: "Kill",
+			call: func(ctx context.Context, r *Runsc, _ runc.IO) error { return r.Kill(ctx, "cid", 9, nil) },
+		},
+		{
+			name: "Create",
+			call: func(ctx context.Context, r *Runsc, _ runc.IO) error { return r.Create(ctx, "cid", "bundle", nil) },
+		},
+		{
+			name:   "CreateWithIO",
+			withIO: true,
+			call: func(ctx context.Context, r *Runsc, cio runc.IO) error {
+				return r.Create(ctx, "cid", "bundle", &CreateOpts{IO: cio})
+			},
+		},
+		{
+			name: "Start",
+			call: func(ctx context.Context, r *Runsc, _ runc.IO) error { return r.Start(ctx, "cid", nil) },
+		},
+		{
+			name:   "StartWithIO",
+			withIO: true,
+			call:   func(ctx context.Context, r *Runsc, cio runc.IO) error { return r.Start(ctx, "cid", cio) },
+		},
+		{
+			name: "Exec",
+			call: func(ctx context.Context, r *Runsc, _ runc.IO) error {
+				return r.Exec(ctx, "cid", specs.Process{}, nil)
+			},
+		},
+		{
+			name:   "ExecWithIO",
+			withIO: true,
+			call: func(ctx context.Context, r *Runsc, cio runc.IO) error {
+				return r.Exec(ctx, "cid", specs.Process{}, &ExecOpts{IO: cio})
+			},
+		},
+		{
+			name:   "Run",
+			withIO: true,
+			call: func(ctx context.Context, r *Runsc, cio runc.IO) error {
+				status, err := r.Run(ctx, "cid", "bundle", &CreateOpts{IO: cio})
+				if err == nil && status != 0 {
+					// Run returns the exit status of the container, which is
+					// not an error.
+					return fmt.Errorf("exit status %d", status)
+				}
+				return err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []struct {
+				name string
+				// script follows the output of the fake runsc. started is a
+				// FIFO.
+				script func(started string) string
+				// endBefore and endDuring are set if the context ends before
+				// the command starts, or while it runs.
+				endBefore, endDuring bool
+			}{
+				{
+					name:      "EndedBeforeStart",
+					script:    func(string) string { return "exit 0" },
+					endBefore: true,
+				},
+				{
+					name:      "EndedWhileRunning",
+					script:    func(started string) string { return fmt.Sprintf("echo started > %q\nexec sleep infinity", started) },
+					endDuring: true,
+				},
+				{
+					name:   "Failed",
+					script: func(string) string { return "exit 1" },
+				},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					dir := t.TempDir()
+					started := filepath.Join(dir, "started")
+					if err := unix.Mkfifo(started, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					fake := filepath.Join(dir, "fake-runsc")
+					if err := os.WriteFile(fake, []byte(fmt.Sprintf("#!/bin/sh\necho %q >&2\n%s\n", output, mode.script(started))), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					cio, err := runc.NewNullIO()
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer cio.Close()
+
+					ctx, cancel := context.WithCancelCause(t.Context())
+					defer cancel(nil)
+					cause := errors.New("caller canceled")
+					if mode.endBefore {
+						cancel(cause)
+					}
+					if mode.endDuring {
+						go func() {
+							// The read returns after the fake runsc writes to
+							// the FIFO.
+							if _, err := os.ReadFile(started); err != nil {
+								t.Errorf("read of %s: %v", started, err)
+							}
+							cancel(cause)
+						}()
+					}
+					err = tc.call(ctx, &Runsc{Command: fake}, cio)
+					if err == nil {
+						t.Fatal("the command succeeded")
+					}
+					ended := mode.endBefore || mode.endDuring
+					if errors.Is(err, cause) != ended {
+						t.Errorf("error = %v, want one that wraps %q: %t", err, cause, ended)
+					}
+					if _, ok := errors.AsType[*KilledError](err); ok != mode.endDuring {
+						t.Errorf("error = %v, is a KilledError: %t, want %t", err, ok, mode.endDuring)
+					}
+					if !ended && errors.Is(err, context.Canceled) {
+						t.Errorf("error = %v, want no context error", err)
+					}
+					if !mode.endBefore && !tc.withIO && !strings.Contains(err.Error(), output) {
+						t.Errorf("error = %v, want one that contains %q", err, output)
+					}
+				})
+			}
+		})
+	}
+}
+
 // pollingMonitor is a ProcessMonitor that polls for process exit instead of
 // blocking a thread in wait4(2).
 type pollingMonitor struct{}
