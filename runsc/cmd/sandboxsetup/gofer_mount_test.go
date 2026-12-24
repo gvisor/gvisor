@@ -15,11 +15,14 @@
 package sandboxsetup
 
 import (
+	"encoding/json"
 	"errors"
 	"math/bits"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"syscall"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -255,72 +258,61 @@ func TestLockedMountFlags(t *testing.T) {
 		flags       uint32
 		statfsFlags int64
 		want        uint32
-		wantAttr    uint64
 	}{
 		{
-			name:     "strictatime mount kept",
-			want:     unix.MS_STRICTATIME,
-			wantAttr: unix.MOUNT_ATTR_STRICTATIME,
+			name: "strictatime mount kept",
+			want: unix.MS_STRICTATIME,
 		},
 		{
 			name:        "relatime mount kept",
 			statfsFlags: unix.ST_RELATIME,
 			want:        unix.MS_RELATIME,
-			wantAttr:    unix.MOUNT_ATTR_RELATIME,
 		},
 		{
 			name:        "noatime mount kept",
 			statfsFlags: unix.ST_NOATIME,
 			want:        unix.MS_NOATIME,
-			wantAttr:    unix.MOUNT_ATTR_NOATIME,
 		},
 		{
 			name:        "nodiratime without atime flag keeps noatime",
 			flags:       unix.MS_BIND | unix.MS_REC | unix.MS_NOSUID | unix.MS_NODIRATIME,
 			statfsFlags: unix.ST_NOATIME,
 			want:        unix.MS_NOATIME,
-			wantAttr:    unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NOATIME | unix.MOUNT_ATTR_NODIRATIME,
 		},
 		{
 			name:        "strictatime replaces relatime",
 			flags:       unix.MS_STRICTATIME,
 			statfsFlags: unix.ST_RELATIME,
 			want:        0,
-			wantAttr:    unix.MOUNT_ATTR_STRICTATIME,
 		},
 		{
 			name:        "strictatime replaces noatime",
 			flags:       unix.MS_STRICTATIME,
 			statfsFlags: unix.ST_NOATIME,
 			want:        0,
-			wantAttr:    unix.MOUNT_ATTR_STRICTATIME,
 		},
 		{
 			name:        "relatime replaces noatime",
 			flags:       unix.MS_RELATIME,
 			statfsFlags: unix.ST_NOATIME,
 			want:        0,
-			wantAttr:    unix.MOUNT_ATTR_RELATIME,
 		},
 		{
 			name:        "noatime replaces relatime",
 			flags:       unix.MS_NOATIME,
 			statfsFlags: unix.ST_RELATIME,
 			want:        0,
-			wantAttr:    unix.MOUNT_ATTR_NOATIME,
 		},
 		{
 			name:        "other flags kept with explicit atime",
 			flags:       unix.MS_STRICTATIME,
 			statfsFlags: unix.ST_RDONLY | unix.ST_NOEXEC | unix.ST_NODEV | unix.ST_NODIRATIME | unix.ST_RELATIME,
 			want:        unix.MS_RDONLY | unix.MS_NOEXEC | unix.MS_NODEV | unix.MS_NODIRATIME,
-			wantAttr:    unix.MOUNT_ATTR_RDONLY | unix.MOUNT_ATTR_NOEXEC | unix.MOUNT_ATTR_NODEV | unix.MOUNT_ATTR_NODIRATIME | unix.MOUNT_ATTR_STRICTATIME,
 		},
 		{
 			name:        "ST_NOSUID not kept",
 			statfsFlags: unix.ST_NOSUID,
 			want:        unix.MS_STRICTATIME,
-			wantAttr:    unix.MOUNT_ATTR_STRICTATIME,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -331,13 +323,230 @@ func TestLockedMountFlags(t *testing.T) {
 			if n := bits.OnesCount32((tc.flags | got) & atimeMask); n != 1 {
 				t.Errorf("flags %#x | locked %#x has %d atime flags, want 1", tc.flags, got, n)
 			}
-			attrSet, attrClr := msFlagsToMountAttr(tc.flags | got)
-			if attrSet != tc.wantAttr {
-				t.Errorf("msFlagsToMountAttr(%#x) attrSet = %#x, want %#x", tc.flags|got, attrSet, tc.wantAttr)
-			}
-			if attrClr != unix.MOUNT_ATTR__ATIME {
-				t.Errorf("msFlagsToMountAttr(%#x) attrClr = %#x, want %#x", tc.flags|got, attrClr, unix.MOUNT_ATTR__ATIME)
+		})
+	}
+}
+
+func TestMsFlagsToMountAttr(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		flags   uint32
+		wantSet uint64
+		wantClr uint64
+	}{
+		{
+			name:    "no atime option",
+			flags:   unix.MS_BIND | unix.MS_REC | unix.MS_RDONLY | unix.MS_NOSUID | unix.MS_NODEV | unix.MS_NOEXEC,
+			wantSet: unix.MOUNT_ATTR_RDONLY | unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NODEV | unix.MOUNT_ATTR_NOEXEC,
+		},
+		{
+			name:    "nodiratime",
+			flags:   unix.MS_NODIRATIME,
+			wantSet: unix.MOUNT_ATTR_NODIRATIME,
+		},
+		{
+			name:    "noatime",
+			flags:   unix.MS_NOATIME,
+			wantSet: unix.MOUNT_ATTR_NOATIME,
+			wantClr: unix.MOUNT_ATTR__ATIME,
+		},
+		{
+			name:    "relatime",
+			flags:   unix.MS_RELATIME,
+			wantSet: unix.MOUNT_ATTR_RELATIME,
+			wantClr: unix.MOUNT_ATTR__ATIME,
+		},
+		{
+			name:    "strictatime",
+			flags:   unix.MS_STRICTATIME,
+			wantSet: unix.MOUNT_ATTR_STRICTATIME,
+			wantClr: unix.MOUNT_ATTR__ATIME,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attrSet, attrClr := msFlagsToMountAttr(tc.flags)
+			if attrSet != tc.wantSet || attrClr != tc.wantClr {
+				t.Errorf("msFlagsToMountAttr(%#x) = (%#x, %#x), want (%#x, %#x)", tc.flags, attrSet, attrClr, tc.wantSet, tc.wantClr)
 			}
 		})
+	}
+}
+
+// setupMountsEnv holds the JSON-encoded lockedAtimeMount that the child of
+// TestSetupMountsLockedAtime sets up.
+const setupMountsEnv = "SANDBOXSETUP_TEST_LOCKED_ATIME_MOUNT"
+
+type lockedAtimeMount struct {
+	Root  string
+	Mount specs.Mount
+	// WantFlags has the ST_* flags that the mount gets in addition to those
+	// that it keeps from the source.
+	WantFlags int64
+	// WantRecursive is true if the submount gets WantFlags too.
+	WantRecursive bool
+}
+
+// TestSetupMountsLockedAtime sets up mounts in a new user namespace, where
+// Linux does not let a process change the atime mode of an inherited mount. The
+// source has a submount with another atime mode, which must not change either.
+func TestSetupMountsLockedAtime(t *testing.T) {
+	if env, ok := os.LookupEnv(setupMountsEnv); ok {
+		var m lockedAtimeMount
+		if err := json.Unmarshal([]byte(env), &m); err != nil {
+			t.Fatal(err)
+		}
+		confs := []specutils.GoferMountConf{{}, {Lower: specutils.Lisafs, Upper: specutils.NoOverlay}}
+		// Clone the source as the gofer-to-host RPC does. The clone keeps the
+		// locked attributes.
+		opener := func(m *specs.Mount, _ uint32) (*os.File, error) {
+			fd, err := unix.OpenTree(unix.AT_FDCWD, m.Source, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_RECURSIVE)
+			return os.NewFile(uintptr(fd), m.Source), err
+		}
+		if err := SetupMounts(&config.Config{}, []specs.Mount{m.Mount}, m.Root, "/proc", confs, opener); err != nil {
+			t.Fatalf("SetupMounts(%+v) failed: %v", m.Mount, err)
+		}
+		for _, path := range []string{"", "submount"} {
+			dst := filepath.Join(m.Root, m.Mount.Destination, path)
+			var got, want unix.Statfs_t
+			if err := unix.Statfs(dst, &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Statfs(filepath.Join(m.Mount.Source, path), &want); err != nil {
+				t.Fatal(err)
+			}
+			const (
+				kept  = unix.ST_RDONLY | unix.ST_NOATIME | unix.ST_NODIRATIME | unix.ST_RELATIME
+				added = unix.ST_NOSUID | unix.ST_NODEV
+			)
+			wantFlags := want.Flags&kept | added
+			if path == "" || m.WantRecursive {
+				wantFlags |= m.WantFlags
+			}
+			if got := got.Flags & (kept | added); got != wantFlags {
+				t.Errorf("%q has flags %#x, want %#x", dst, got, wantFlags)
+			}
+		}
+		return
+	}
+
+	if os.Geteuid() != 0 {
+		t.Skip("Test requires root to mount tmpfs")
+	}
+	// Without mount_setattr, SetupMounts cannot make ID-mapped mounts or change
+	// the flags of submounts.
+	if err := unix.MountSetattr(-1, "", 0, &unix.MountAttr{}); errors.Is(err, unix.ENOSYS) {
+		t.Skip("Test requires mount_setattr")
+	}
+	testName := t.Name()
+	for _, tc := range []struct {
+		name          string
+		sourceFlags   uintptr
+		options       []string
+		wantFlags     int64
+		wantRecursive bool
+	}{
+		{
+			name:        "default",
+			sourceFlags: unix.MS_RELATIME,
+			options:     []string{"rbind"},
+		},
+		{
+			name:        "read-only source",
+			sourceFlags: unix.MS_RELATIME | unix.MS_RDONLY,
+			options:     []string{"rbind"},
+		},
+		{
+			name:        "relatime over noatime",
+			sourceFlags: unix.MS_NOATIME,
+			options:     []string{"rbind", "relatime"},
+		},
+		{
+			name:        "noatime over relatime",
+			sourceFlags: unix.MS_RELATIME,
+			options:     []string{"rbind", "noatime"},
+		},
+		{
+			name:        "strictatime over relatime",
+			sourceFlags: unix.MS_RELATIME,
+			options:     []string{"rbind", "strictatime"},
+		},
+		{
+			name:        "nodiratime over relatime",
+			sourceFlags: unix.MS_RELATIME,
+			options:     []string{"rbind", "nodiratime"},
+		},
+		{
+			name:        "read-only relatime over noatime",
+			sourceFlags: unix.MS_NOATIME,
+			options:     []string{"rbind", "ro", "relatime"},
+			wantFlags:   unix.ST_RDONLY,
+		},
+		{
+			name:          "recursive read-only relatime over noatime",
+			sourceFlags:   unix.MS_NOATIME,
+			options:       []string{"rbind", "rro", "relatime"},
+			wantFlags:     unix.ST_RDONLY,
+			wantRecursive: true,
+		},
+	} {
+		for _, idMapped := range []bool{false, true} {
+			name := tc.name
+			if idMapped {
+				name += " ID-mapped"
+			}
+			t.Run(name, func(t *testing.T) {
+				source := t.TempDir()
+				submount := filepath.Join(source, "submount")
+				for _, path := range []string{source, submount} {
+					if err := os.MkdirAll(path, 0755); err != nil {
+						t.Fatal(err)
+					}
+					if err := unix.Mount("tmpfs", path, "tmpfs", unix.MS_NOATIME, ""); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() {
+						if err := unix.Unmount(path, unix.MNT_DETACH); err != nil {
+							t.Error(err)
+						}
+					})
+				}
+				if err := unix.Mount("", source, "", unix.MS_REMOUNT|unix.MS_BIND|tc.sourceFlags, ""); err != nil {
+					t.Fatal(err)
+				}
+				m := lockedAtimeMount{
+					Root: t.TempDir(),
+					Mount: specs.Mount{
+						Type:        "bind",
+						Source:      source,
+						Destination: "/mount",
+						Options:     tc.options,
+					},
+					WantFlags: tc.wantFlags,
+					// The options of an ID-mapped rbind mount apply to its
+					// submounts.
+					WantRecursive: tc.wantRecursive || idMapped,
+				}
+				if idMapped {
+					mappings := []specs.LinuxIDMapping{{Size: 1}}
+					m.Mount.UIDMappings = mappings
+					m.Mount.GIDMappings = mappings
+				}
+				env, err := json.Marshal(m)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^"+testName+"$")
+				cmd.Env = append(os.Environ(), setupMountsEnv+"="+string(env))
+				mappings := []syscall.SysProcIDMap{{Size: 1}}
+				cmd.SysProcAttr = &syscall.SysProcAttr{
+					Cloneflags:  unix.CLONE_NEWUSER | unix.CLONE_NEWNS,
+					UidMappings: mappings,
+					GidMappings: mappings,
+				}
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Errorf("child failed: %v\n%s", err, out)
+				}
+			})
+		}
 	}
 }
