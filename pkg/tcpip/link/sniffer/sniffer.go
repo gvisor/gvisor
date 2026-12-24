@@ -22,9 +22,11 @@ package sniffer
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
+	"os"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -45,7 +47,9 @@ var LogPackets atomicbitops.Uint32 = atomicbitops.FromUint32(1)
 // +stateify savable
 type Endpoint struct {
 	nested.Endpoint
-	writer     io.Writer
+	writer io.Writer
+	// closer is the writer if the endpoint owns it, or else nil.
+	closer     io.Closer
 	maxPCAPLen uint32
 	logPrefix  string
 }
@@ -100,7 +104,9 @@ func zoneOffset() (int32, error) {
 	return int32(offset), nil
 }
 
-func writePCAPHeader(w io.Writer, maxLen uint32) error {
+// WritePCAPHeader writes the header of a pcap file whose packets are truncated
+// to maxLen bytes.
+func WritePCAPHeader(w io.Writer, maxLen uint32) error {
 	offset, err := zoneOffset()
 	if err != nil {
 		return err
@@ -129,7 +135,7 @@ func writePCAPHeader(w io.Writer, maxLen uint32) error {
 // less than or equal to snapLen will be saved in their entirety. Longer
 // packets will be truncated to snapLen.
 func NewWithWriter(lower stack.LinkEndpoint, writer io.Writer, snapLen uint32) (*Endpoint, error) {
-	if err := writePCAPHeader(writer, snapLen); err != nil {
+	if err := WritePCAPHeader(writer, snapLen); err != nil {
 		return nil, err
 	}
 	sniffer := &Endpoint{
@@ -138,6 +144,29 @@ func NewWithWriter(lower stack.LinkEndpoint, writer io.Writer, snapLen uint32) (
 	}
 	sniffer.Endpoint.Init(lower, sniffer)
 	return sniffer, nil
+}
+
+// NewWithPCAPFile is like NewWithWriter, but it does not write the pcap header,
+// and the endpoint owns file and closes it in Close. Endpoints can write to the
+// same capture if each has its own duplicate of the file descriptor.
+func NewWithPCAPFile(lower stack.LinkEndpoint, file *os.File, snapLen uint32) *Endpoint {
+	sniffer := &Endpoint{
+		writer:     file,
+		closer:     file,
+		maxPCAPLen: snapLen,
+	}
+	sniffer.Endpoint.Init(lower, sniffer)
+	return sniffer
+}
+
+// Close implements stack.LinkEndpoint.
+func (e *Endpoint) Close() {
+	e.Endpoint.Close()
+	if e.closer != nil {
+		if err := e.closer.Close(); err != nil {
+			log.Warningf("Failed to close packet capture: %v", err)
+		}
+	}
 }
 
 // DeliverNetworkPacket implements the stack.NetworkDispatcher interface. It is
@@ -168,7 +197,9 @@ func (e *Endpoint) DumpPacket(dir Direction, protocol tcpip.NetworkProtocolNumbe
 		if err != nil {
 			panic(err)
 		}
-		if _, err := e.writer.Write(b); err != nil {
+		// Close does not wait for packets that are being sent or delivered.
+		// Do not capture them.
+		if _, err := e.writer.Write(b); err != nil && !errors.Is(err, os.ErrClosed) {
 			panic(err)
 		}
 	}
