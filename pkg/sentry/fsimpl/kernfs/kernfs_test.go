@@ -251,7 +251,7 @@ func (fst fsType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesyst
 	fs.VFSFilesystem().Init(vfsObj, &fst, fs)
 	root := fst.rootFn(ctx, creds, fs)
 	var d kernfs.Dentry
-	d.Init(&fs.Filesystem, root)
+	d.InitRoot(&fs.Filesystem, root)
 	return fs.VFSFilesystem(), d.VFSDentry(), nil
 }
 
@@ -654,6 +654,28 @@ func TestEvictCachedDentries(t *testing.T) {
 	defer newFile1.DecRef(sys.Ctx)
 	if newFile1.Dentry() == file1.Dentry() {
 		t.Errorf("dir1/file1 lookup returned the evicted dentry")
+	}
+}
+
+// The last mount of a filesystem can be rooted below the filesystem's root.
+func TestUnmountReleasesNonRootDentry(t *testing.T) {
+	// Repeat because the outcome can depend on map iteration order.
+	for range 50 {
+		sys := newTestSystem(t, func(ctx context.Context, creds *auth.Credentials, fs *filesystem) kernfs.Inode {
+			fs.MaxCachedDentries = 100
+			return fs.newReadonlyDir(ctx, creds, 0755, map[string]kernfs.Inode{
+				"dir1": fs.newReadonlyDir(ctx, creds, 0755, nil),
+			})
+		})
+		dir1 := sys.GetDentryOrDie(sys.PathOpAtRoot("dir1"))
+		mnt := sys.VFS.NewDisconnectedMount(dir1.Mount().Filesystem(), dir1.Dentry(), &vfs.MountOptions{})
+		dir1.DecRef(sys.Ctx)
+		sys.Destroy()
+
+		mnt.DecRef(sys.Ctx)
+		if !dir1.Dentry().IsDead() {
+			t.Fatalf("dir1 dentry is alive after its filesystem was released")
+		}
 	}
 }
 
