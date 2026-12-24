@@ -303,6 +303,69 @@ func TestCubicRTOPreservesPriorWindow(t *testing.T) {
 	}
 }
 
+// TestCubicEpoch tests that the CUBIC curve does not advance while the sender is
+// idle or while ACKs show that it does not use its window, but that it does
+// advance while ACKs cover only a part of a packet.
+func TestCubicEpoch(t *testing.T) {
+	const (
+		rtt      = 100 * time.Millisecond
+		interval = 5 * time.Second
+	)
+	type event int
+	const (
+		// unused and used are ACKs that cover no whole packet. They differ in
+		// whether the flight filled the window.
+		unused event = iota
+		used
+		// idle is the end of an idle period.
+		idle
+	)
+	for _, tc := range []struct {
+		name string
+		// events happen between two full flights. An interval passes before
+		// each event.
+		events []event
+		// counted is the number of intervals that advance the curve.
+		counted int
+	}{
+		{name: "UnusedWindow", events: []event{unused, unused}},
+		{name: "UsedWindow", events: []event{used, used}, counted: 2},
+		{name: "Idle", events: []event{idle}},
+		{name: "UnusedWindowThenIdle", events: []event{unused, idle}},
+		{name: "UsedWindowThenIdle", events: []event{used, idle}, counted: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := newTestCubic(t, clock, rtt)
+			c.s.ep.mu.Lock()
+			defer c.s.ep.mu.Unlock()
+			c.HandleLossDetected()
+			c.s.leaveRecovery()
+			flight := func() {
+				clock.Advance(rtt)
+				c.Update(c.s.SndCwnd, rtt, clock.NowMonotonic())
+			}
+			flight()
+			for _, event := range tc.events {
+				clock.Advance(interval)
+				switch event {
+				case unused, used:
+					c.s.cwndUseFull = event == used
+					c.Update(0, rtt, clock.NowMonotonic())
+				case idle:
+					c.HandleIdle()
+				default:
+					t.Fatalf("unknown event %d", event)
+				}
+			}
+			flight()
+			if got, want := clock.NowMonotonic().Sub(c.T), 2*rtt+time.Duration(tc.counted)*interval; got != want {
+				t.Errorf("the curve advanced by %s, want %s", got, want)
+			}
+		})
+	}
+}
+
 func TestCubicWindowRestartPreservesPeak(t *testing.T) {
 	for _, recovery := range []string{"fast", "timeout"} {
 		t.Run(recovery, func(t *testing.T) {
