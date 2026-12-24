@@ -7339,6 +7339,92 @@ func TestIPv6DisableAllSysctl(t *testing.T) {
 	}
 }
 
+// TestTCPBufferSysctls checks that the TCP buffer sysctls in the spec are set
+// when the container starts, and that omitted fields keep their defaults.
+func TestTCPBufferSysctls(t *testing.T) {
+	spec, conf := sleepSpecConf(t)
+	spec.Linux = &specs.Linux{Sysctl: map[string]string{
+		"net.ipv4.tcp_rmem": "8192 524288 268435456",
+		"net.ipv4.tcp_wmem": "8192",
+	}}
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+	c, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer c.Destroy()
+	if err := c.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	for name, want := range map[string]string{
+		"tcp_rmem": "8192 524288 268435456",
+		"tcp_wmem": "8192 1048576 4194304", // Netstack's default and maximum size.
+	} {
+		out, err := executeCombinedOutput(conf, c, nil, "/bin/cat", "/proc/sys/net/ipv4/"+name)
+		if err != nil {
+			t.Fatalf("reading %s: %v: %s", name, err, out)
+		}
+		if got := strings.Join(strings.Fields(string(out)), " "); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// TestMalformedTCPBufferSysctls checks that a container with a TCP buffer
+// sysctl that Linux rejects does not start.
+func TestMalformedTCPBufferSysctls(t *testing.T) {
+	const name = "net.ipv4.tcp_rmem"
+	for _, value := range []string{"large", "8192 524288 4294967296"} {
+		t.Run(value, func(t *testing.T) {
+			spec := testutil.NewSpecWithArgs("true")
+			spec.Linux = &specs.Linux{Sysctl: map[string]string{name: value}}
+			if err := run(spec, testutil.TestConfig(t)); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("run with %s=%q: got error %v, want an error that contains %q", name, value, err, name)
+			}
+		})
+	}
+}
+
+// TestUnusualTCPBufferSysctls checks that a container starts with TCP buffer
+// sysctls that Linux accepts but netstack cannot fully apply.
+func TestUnusualTCPBufferSysctls(t *testing.T) {
+	for _, test := range []struct{ name, value string }{
+		{"Empty", ""},
+		{"ExtraField", "8192 524288 268435456 1"},
+		{"MinAboveDefault", "8192 4096 268435456"},
+		{"MinAboveMax", "268435456"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			spec := testutil.NewSpecWithArgs("true")
+			spec.Linux = &specs.Linux{Sysctl: map[string]string{"net.ipv4.tcp_rmem": test.value}}
+			if err := run(spec, testutil.TestConfig(t)); err != nil {
+				t.Errorf("container did not start: %v", err)
+			}
+		})
+	}
+}
+
+// TestTCPBufferSysctlsHostNetwork checks that a container with TCP buffer
+// sysctls starts with host networking, which cannot apply them.
+func TestTCPBufferSysctlsHostNetwork(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("true")
+	spec.Linux = &specs.Linux{Sysctl: map[string]string{"net.ipv4.tcp_rmem": "8192 524288 268435456"}}
+	conf := testutil.TestConfig(t)
+	conf.Network = config.NetworkHost
+	if err := run(spec, conf); err != nil {
+		t.Errorf("container did not start: %v", err)
+	}
+}
+
 func TestReadFile(t *testing.T) {
 	conf := testutil.TestConfig(t)
 	spec, _ := sleepSpecConf(t)
