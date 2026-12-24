@@ -363,29 +363,23 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 		}
 	}
 
-	if !args.Defaultv4Gateway.Route.Empty() {
-		nicID, ok := nicids[args.Defaultv4Gateway.Name]
-		if !ok {
-			return fmt.Errorf("invalid interface name %q for default route", args.Defaultv4Gateway.Name)
+	var defaultRoutes []tcpip.Route
+	for _, r := range []*sentryapi.DefaultRoute{&args.Defaultv4Gateway, &args.Defaultv6Gateway} {
+		if r.Route.Empty() {
+			continue
 		}
-		route, err := toTcpipRoute(&args.Defaultv4Gateway.Route, nicID)
+		nicID, ok := nicids[r.Name]
+		if !ok {
+			return fmt.Errorf("invalid interface name %q for default route", r.Name)
+		}
+		route, err := toTcpipRoute(&r.Route, nicID)
 		if err != nil {
 			return err
 		}
-		routes = append(routes, route)
+		defaultRoutes = append(defaultRoutes, route)
 	}
-
-	if !args.Defaultv6Gateway.Route.Empty() {
-		nicID, ok := nicids[args.Defaultv6Gateway.Name]
-		if !ok {
-			return fmt.Errorf("invalid interface name %q for default route", args.Defaultv6Gateway.Name)
-		}
-		route, err := toTcpipRoute(&args.Defaultv6Gateway.Route, nicID)
-		if err != nil {
-			return err
-		}
-		routes = append(routes, route)
-	}
+	// The stack uses the first of the routes with the same prefix length.
+	routes = append(defaultRoutes, routes...)
 
 	log.Infof("Setting routes %+v", routes)
 	n.Stack.SetRouteTable(routes)

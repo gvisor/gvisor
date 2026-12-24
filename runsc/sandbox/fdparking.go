@@ -63,6 +63,10 @@ func slowLinkFiles(args *sentryapi.CreateLinksAndRoutesArgs) parkedFDs {
 	return files
 }
 
+// fdParkingTestEnv is empty in production and overridden in unit tests that
+// execute the test binary in place of the sidecar.
+var fdParkingTestEnv []string
+
 // startFDParking starts the FD parking sidecar of the sandbox in the
 // background. See `//runsc/fdparking`.
 //
@@ -141,6 +145,7 @@ func (s *Sandbox) spawnFDParking(socket *os.File, predicates []string, files par
 	}
 	pid, err := gvisorbinaries.FDParking.ForkExec(gvisorbinaries.Options{
 		Argv:  append([]string{gvisorbinaries.FDParking.Name, strconv.Itoa(len(files))}, predicates...),
+		Envv:  fdParkingTestEnv,
 		Files: fds,
 		// The sidecar must outlive this process and not die with its session.
 		SysProcAttr: &unix.SysProcAttr{Setsid: true},
