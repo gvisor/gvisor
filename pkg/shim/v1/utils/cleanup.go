@@ -33,9 +33,9 @@ func CleanupLockPath(root, id string) string {
 }
 
 type cleanupCall struct {
-	done  chan struct{}
-	err   error
-	retry bool // The lease owner was canceled before fn started.
+	done    chan struct{}
+	err     error
+	started bool // fn started.
 }
 
 // Cleanup bounds waits while sharing one in-flight operation per resource.
@@ -52,21 +52,20 @@ func (c *Cleanup) Run(ctx context.Context, key string, fn func() error) error {
 		}
 		c.mu.Lock()
 		call := c.pending[key]
-		if call == nil {
+		joined := call != nil
+		if !joined {
 			call = &cleanupCall{done: make(chan struct{})}
 			if c.pending == nil {
 				c.pending = make(map[string]*cleanupCall)
 			}
 			c.pending[key] = call
 			go func() {
-				started := false
 				err := runLockedCleanup(ctx, key, func() error {
-					started = true
+					call.started = true
 					return fn()
 				})
 				c.mu.Lock()
 				call.err = err
-				call.retry = !started && ctx.Err() != nil
 				delete(c.pending, key)
 				close(call.done)
 				c.mu.Unlock()
@@ -75,7 +74,9 @@ func (c *Cleanup) Run(ctx context.Context, key string, fn func() error) error {
 		c.mu.Unlock()
 		select {
 		case <-call.done:
-			if call.retry {
+			// An owner that failed before fn started, for example because its
+			// ctx ended, does not decide the result of the other callers.
+			if joined && !call.started {
 				continue
 			}
 			return call.err
