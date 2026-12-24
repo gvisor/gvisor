@@ -3115,17 +3115,7 @@ func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 	e.lastError = err
 	e.lastErrorMu.Unlock()
 
-	var recvErr bool
-	switch pkt.NetworkProtocolNumber {
-	case header.IPv4ProtocolNumber:
-		recvErr = e.SocketOptions().GetIPv4RecvError()
-	case header.IPv6ProtocolNumber:
-		recvErr = e.SocketOptions().GetIPv6RecvError()
-	default:
-		panic(fmt.Sprintf("unhandled network protocol number = %d", pkt.NetworkProtocolNumber))
-	}
-
-	if recvErr {
+	if e.SocketOptions().RecvErrorEnabled(pkt.NetworkProtocolNumber) {
 		e.SocketOptions().QueueErr(&tcpip.SockError{
 			Err:   err,
 			Cause: transErr,
