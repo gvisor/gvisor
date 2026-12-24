@@ -549,7 +549,11 @@ func TestRACKLossReducesThresholdOnce(t *testing.T) {
 			dut, conn, fd, mss := createSACKConnection(t)
 			dut.SetSockOpt(t, fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, []byte(cc))
 			sendAndReceive(t, dut, conn, numPktsForRTT, fd, mss, true /* sendACK */)
-			before := dut.GetSockOptTCPInfo(t, fd)
+			// A flight that fills the initial window grows it. The reduction
+			// below then shows, also if the sender inflates the window in
+			// recovery.
+			sendAndReceive(t, dut, conn, numPktsForRTT, fd, mss, false /* sendACK */)
+			before := ackAndGetTCPInfo(t, dut, conn, fd, *conn.RemoteSeqNum(t), nil)
 			logTCPInfo(t, "before the flight", before)
 
 			// A sender can derive the threshold from the amount of outstanding data.
