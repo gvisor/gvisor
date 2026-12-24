@@ -26,6 +26,7 @@ import (
 )
 
 func TestInitUpdateNilAny(t *testing.T) {
+	t.Parallel()
 	p := New("id", &runsccmd.Runsc{}, stdio.Stdio{})
 	p.initState = &runningState{p: p}
 	err := p.Update(t.Context(), nil)
@@ -35,6 +36,7 @@ func TestInitUpdateNilAny(t *testing.T) {
 }
 
 func TestInitUpdateInvalidJSON(t *testing.T) {
+	t.Parallel()
 	p := New("id", &runsccmd.Runsc{}, stdio.Stdio{})
 	p.initState = &runningState{p: p}
 	err := p.Update(t.Context(), &types.Any{Value: []byte(`{`)})
