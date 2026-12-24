@@ -321,10 +321,10 @@ func (h *handshake) synSentState(s *segment) tcpip.Error {
 	rcvSynOpts := parseSynSegmentOptions(s)
 
 	// Remember if the Timestamp option was negotiated.
-	h.ep.maybeEnableTimestamp(rcvSynOpts)
+	h.ep.setTimestamp(rcvSynOpts)
 
 	// Remember if the SACKPermitted option was negotiated.
-	h.ep.maybeEnableSACKPermitted(rcvSynOpts)
+	h.ep.setSACKPermitted(rcvSynOpts)
 
 	// Remember the sequence we'll ack from now on.
 	h.ackNum = s.sequenceNumber + 1
@@ -416,8 +416,15 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 			return nil
 		}
 		// This is a cookie that snuck its way in after we stopped using them.
-		h.mss = mssTable[data]
+		// Its SYN-ACK can have negotiated other options than the SYN-ACK of this
+		// handshake.
+		opts := synCookieOptions(s, data)
+		h.mss = opts.MSS
 		h.iss = iss
+		h.sndWndScale = opts.WS
+		h.sndWnd = s.window << max(opts.WS, 0)
+		h.ep.setTimestamp(opts)
+		h.ep.setSACKPermitted(opts)
 	}
 
 	// RFC 793, Section 3.9, page 69, states that in the SYN-RCVD state, a
