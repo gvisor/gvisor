@@ -13,6 +13,10 @@
 // limitations under the License.
 
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/magic.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -33,6 +37,7 @@
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -288,6 +293,32 @@ TEST(SysfsCPUTopologyTest, IDsAreConsistent) {
       }
     }
   }
+}
+
+TEST(SysfsCPUTopologyTest, NodeCPUEntriesLinkToCPUTopology) {
+  constexpr char kNode[] = "/sys/devices/system/node/node0";
+  const std::string list = absl::StrCat(kNode, "/cpulist");
+  SKIP_IF(!IsRunningOnGvisor() && access(list.c_str(), F_OK) < 0 &&
+          errno == ENOENT);
+  const std::set<int> cpus = ASSERT_NO_ERRNO_AND_VALUE(ReadCPUList(list));
+  // Linux can expose an online memory-only node with no CPU links.
+  SKIP_IF(!IsRunningOnGvisor() && cpus.empty());
+  ASSERT_FALSE(cpus.empty());
+  for (int cpu : cpus) {
+    SCOPED_TRACE(absl::StrCat("cpu", cpu));
+    const std::string target =
+        ASSERT_NO_ERRNO_AND_VALUE(ReadLink(absl::StrCat(kNode, "/cpu", cpu)));
+    EXPECT_EQ(target, absl::StrCat("../../cpu/cpu", cpu));
+  }
+
+  const std::string link = absl::StrCat(kNode, "/cpu", *cpus.begin());
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(link, O_PATH | O_NOFOLLOW));
+  const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(fd.get()));
+  ASSERT_TRUE(S_ISLNK(st.st_mode));
+  struct statfs fs;
+  ASSERT_THAT(fstatfs(fd.get(), &fs), SyscallSucceeds());
+  EXPECT_EQ(fs.f_type, SYSFS_MAGIC);
 }
 
 TEST(SysfsCPUTopologyTest, StableAcrossSaveRestore) {
