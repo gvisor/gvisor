@@ -81,6 +81,13 @@ func (pc *passContext) addForce(pos token.Pos) {
 
 // maybeFail checks a potential failure against a specific failure map.
 func (pc *passContext) maybeFail(pos token.Pos, fmtStr string, args ...any) {
+	if pc.probeFailed != nil {
+		_, exempt := pc.exemptions[pc.positionKey(pos)]
+		if !exempt && (enableWrappers || pos.IsValid()) {
+			*pc.probeFailed = true
+		}
+		return
+	}
 	if fd, ok := pc.failures[pc.positionKey(pos)]; ok {
 		msg := fmt.Sprintf(fmtStr, args...)
 		index := slices.IndexFunc(fd.wants, func(want string) bool {

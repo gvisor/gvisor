@@ -283,12 +283,10 @@ func (fd *recycledInoControlFD) Walk(name string) (*lisafs.ControlFD, lisafs.Sta
 	var childNode *lisafs.Node
 	parentNode := fd.Node()
 	parentNode.WithChildrenMu(func() {
-		// WithChildrenMu holds childrenMu throughout this callback; checklocks
-		// cannot propagate that lock state through the callback.
-		childNode = parentNode.LookupChildLocked(name) // +checklocksignore
+		childNode = parentNode.LookupChildLocked(name)
 		if childNode == nil {
 			childNode = &lisafs.Node{}
-			childNode.InitLocked(name, parentNode) // +checklocksignore
+			childNode.InitLocked(name, parentNode)
 		} else {
 			childNode.IncRef()
 		}

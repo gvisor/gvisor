@@ -44,6 +44,8 @@ var Analyzer = &analysis.Analyzer{
 	Requires: []*analysis.Analyzer{buildssa.Analyzer},
 	FactTypes: []analysis.Fact{
 		(*atomicAlignment)(nil),
+		(*callbackSlot)(nil),
+		(*callbackLock)(nil),
 		(*lockGuardFacts)(nil),
 		(*lockFunctionFacts)(nil),
 		(*lockTypeFacts)(nil),
@@ -78,7 +80,12 @@ type passContext struct {
 	forced           map[positionKey]struct{}
 	functions        map[*ssa.Function]struct{}
 	escapedFunctions map[*ssa.Function]struct{}
-	observations     map[types.Object]*objectObservations
+	callbackSlots    map[*ssa.Function]int
+	// probeFailed is set to true instead of a report, unless it is nil.
+	probeFailed *bool
+	// validAlone caches the results of checkAlone.
+	validAlone   map[*ssa.Function]bool
+	observations map[types.Object]*objectObservations
 }
 
 // observationsFor retrieves observations for the given object.
@@ -149,6 +156,8 @@ func run(pass *analysis.Pass) (any, error) {
 		forced:           make(map[positionKey]struct{}),
 		functions:        make(map[*ssa.Function]struct{}),
 		escapedFunctions: make(map[*ssa.Function]struct{}),
+		callbackSlots:    make(map[*ssa.Function]int),
+		validAlone:       make(map[*ssa.Function]bool),
 	}
 
 	// Find all line failure annotations.
@@ -196,6 +205,9 @@ func run(pass *analysis.Pass) (any, error) {
 		if obj == nil {
 			continue
 		}
+		// Export a callback fact even if this package has no callers.
+		pc.callbackSlot(fn)
+		pc.receiverCallbackLock(fn)
 		var lff lockFunctionFacts
 		pc.importLockFunctionFacts(obj.(*types.Func), &lff)
 
