@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -833,82 +834,83 @@ func TestStopNetgoferNonChildRecycledPID(t *testing.T) {
 	}
 }
 
-// startFakeNetgofer starts a child process standing in for netgofer and wires
-// up the Sandbox bookkeeping exactly as startProxy() does.
-func startFakeNetgofer(t *testing.T, s *Sandbox, args ...string) *exec.Cmd {
+// startFakeNetgofer starts a child process that stands in for netgofer, and
+// wires up the Sandbox bookkeeping exactly as startProxy() does. The child
+// exits on its own only after stdin is closed, and then writes
+// fakeNetgoferExiting to stdout.
+func startFakeNetgofer(t *testing.T, s *Sandbox) (pid int, stopped <-chan struct{}, stdin io.Closer, stdout io.Reader) {
 	t.Helper()
-	cmd := exec.Command(args[0], args[1:]...)
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("starting fake netgofer %v: %v", args, err)
-	}
-	stopped := make(chan struct{})
-	s.netgoferMu.Lock()
-	s.NetgoferPid.Store(cmd.Process.Pid)
-	s.netgoferIsChild = true
-	s.netgoferStopped = stopped
-	s.netgoferMu.Unlock()
-	s.reapNetgoferBackground(cmd.Process.Pid, stopped)
-	return cmd
-}
-
-func TestStopNetgoferChildExitsWithinGracePeriod(t *testing.T) {
-	s := &Sandbox{ID: "test-sandbox-id"}
-	// Hold stdin open so the child stays alive until stopNetgofer() is
-	// waiting on <-stopped, then close stdin to simulate netgofer observing its
-	// UDS peer closing and exiting on its own.
-	r, w, err := os.Pipe()
+	cmd := exec.Command("/proc/self/exe")
+	cmd.Env = append(os.Environ(), childRoleEnv+"="+roleNetgoferStop)
+	cmd.Stderr = os.Stderr
+	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
-		t.Fatalf("os.Pipe(): %v", err)
+		t.Fatal(err)
 	}
-	defer r.Close()
-	defer w.Close()
-
-	cmd := exec.Command("/bin/cat")
-	cmd.Stdin = r
+	t.Cleanup(func() { _ = stdinPipe.Close() })
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stdoutPipe.Close() })
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("starting fake netgofer: %v", err)
 	}
-	_ = r.Close()
-	pid := cmd.Process.Pid
-
-	stopped := make(chan struct{})
+	pid = cmd.Process.Pid
+	stoppedCh := make(chan struct{})
 	s.netgoferMu.Lock()
 	s.NetgoferPid.Store(pid)
 	s.netgoferIsChild = true
-	s.netgoferStopped = stopped
+	s.netgoferStopped = stoppedCh
 	s.netgoferMu.Unlock()
-	s.reapNetgoferBackground(pid, stopped)
-
-	// Close the pipe shortly after stopNetgofer() starts waiting, well within
-	// netgoferGracePeriod (100ms), so stopNetgofer() deterministically enters
-	// the `select { case <-stopped: ... }` block while NetgoferPid != 0.
-	go func() {
-		time.Sleep(10 * time.Millisecond)
-		_ = w.Close()
-	}()
-	s.stopNetgofer()
-
-	if got := s.NetgoferPid.Load(); got != 0 {
-		t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)
-	}
-	if err := unix.Kill(pid, 0); err != unix.ESRCH {
-		t.Errorf("unix.Kill(%d, 0) = %v, want ESRCH (process should be reaped)", pid, err)
-	}
+	s.reapNetgoferBackground(pid, stoppedCh)
+	return pid, stoppedCh, stdinPipe, stdoutPipe
 }
 
-func TestStopNetgoferChildKilledAfterGracePeriod(t *testing.T) {
-	s := &Sandbox{ID: "test-sandbox-id"}
-	// A netgofer that never exits on its own must be SIGKILLed.
-	cmd := startFakeNetgofer(t, s, "/bin/sleep", "600")
-	pid := cmd.Process.Pid
+func TestStopNetgoferChild(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		gracePeriod time.Duration
+		closeStdin  bool
+		wantStdout  string
+	}{
+		{
+			name: "ExitsWithinGracePeriod",
+			// Longer than any test timeout, so that a slow machine cannot
+			// make stopNetgoferAfter kill the child.
+			gracePeriod: 24 * time.Hour,
+			closeStdin:  true,
+			wantStdout:  fakeNetgoferExiting,
+		},
+		{
+			name:        "KilledAfterGracePeriod",
+			gracePeriod: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Sandbox{ID: "test-sandbox-id"}
+			pid, stopped, stdin, stdout := startFakeNetgofer(t, s)
+			if tc.closeStdin {
+				if err := stdin.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	s.stopNetgofer()
+			s.stopNetgoferAfter(tc.gracePeriod)
 
-	if got := s.NetgoferPid.Load(); got != 0 {
-		t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)
-	}
-	if err := unix.Kill(pid, 0); err != unix.ESRCH {
-		t.Errorf("unix.Kill(%d, 0) = %v, want ESRCH (process should have been killed and reaped)", pid, err)
+			// On a slow machine, stopNetgoferAfter can return before a killed
+			// child is reaped.
+			<-stopped
+			if got := s.NetgoferPid.Load(); got != 0 {
+				t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)
+			}
+			if err := unix.Kill(pid, 0); err != unix.ESRCH {
+				t.Errorf("unix.Kill(%d, 0) = %v, want ESRCH (process should be reaped)", pid, err)
+			}
+			if got, err := io.ReadAll(stdout); err != nil || string(got) != tc.wantStdout {
+				t.Errorf("fake netgofer wrote (%q, %v) to stdout, want (%q, nil)", got, err, tc.wantStdout)
+			}
+		})
 	}
 }
 
