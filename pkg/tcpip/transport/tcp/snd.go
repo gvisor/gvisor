@@ -87,12 +87,15 @@ type congestionControl interface {
 	HandleWindowRestart()
 
 	// Update is invoked when processing inbound acks. It's passed the
-	// number of packet's that were acked by the most recent cumulative
-	// acknowledgement.  rtt is the round-trip time, or is set to unknownRTT
-	// (above) to indicate the time is unknown. ackTime is the time the
-	// processed ACK arrived at the stack (its ingress timestamp), used for
-	// arrival-anchored timing such as CUBIC HyStart's ACK-train detection so
-	// that an ACK delayed inside the stack does not distort it.
+	// number of packets that were acked by the most recent cumulative
+	// acknowledgement. The number is 0 if sender.cwndLimited returns false, or
+	// if the acknowledgement covers only a part of a packet.
+	//
+	// rtt is the round-trip time, or is set to unknownRTT (above) to indicate
+	// the time is unknown. ackTime is the time the processed ACK arrived at the
+	// stack (its ingress timestamp), used for arrival-anchored timing such as
+	// CUBIC HyStart's ACK-train detection so that an ACK delayed inside the
+	// stack does not distort it.
 	Update(packetsAcked int, rtt time.Duration, ackTime tcpip.MonotonicTime)
 
 	// PostRecovery is invoked when the sender is exiting a fast retransmit/
@@ -131,6 +134,18 @@ type sender struct {
 	// partial-MSS segment, including a partial tail in a GSO packet. Minshall's
 	// variant of Nagle holds another small segment until this one is ACKed.
 	smallSegmentEnd seqnum.Value
+
+	// cwndUseEnd, cwndUsePeak and cwndUseFull record how much of the
+	// congestion window the sender used, until the peer acknowledges
+	// cwndUseEnd. cwndUsePeak is the largest number of outstanding packets.
+	// cwndUseFull is true if they filled the window.
+	//
+	// +checklocks:ep.mu
+	cwndUseEnd seqnum.Value
+	// +checklocks:ep.mu
+	cwndUsePeak int
+	// +checklocks:ep.mu
+	cwndUseFull bool
 
 	// lr is the loss recovery algorithm used by the sender.
 	lr lossRecovery
@@ -1100,6 +1115,7 @@ func (s *sender) disableZeroWindowProbing() {
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 	if dataSent {
+		s.recordWindowUse()
 		// We sent data, so we should stop the keepalive timer to ensure
 		// that no keepalives are sent while there is pending data.
 		s.ep.disableKeepaliveTimer()
@@ -1129,6 +1145,33 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 			}
 		}
 	}
+}
+
+// recordWindowUse records how much of the congestion window is in use after a
+// transmission.
+//
+// +checklocks:s.ep.mu
+func (s *sender) recordWindowUse() {
+	full := s.Outstanding >= s.SndCwnd
+	if full || !s.SndUna.LessThan(s.cwndUseEnd) || (!s.cwndUseFull && s.Outstanding > s.cwndUsePeak) {
+		s.cwndUseEnd = s.SndNxt
+		s.cwndUsePeak = s.Outstanding
+		s.cwndUseFull = full
+	}
+}
+
+// cwndLimited returns true if acknowledgements may grow the congestion window.
+// The application or the receive window can keep the sender below its window,
+// and the acknowledgements then do not show that the path can carry more (RFC
+// 9438, section 5.8). Slow start is less strict: a sender that uses more than
+// half of the window can still double what it sends.
+//
+// An acknowledgement gets credit for all of its packets or for none. One that
+// covers many packets can thus grow the window more than separate ones.
+//
+// +checklocks:s.ep.mu
+func (s *sender) cwndLimited() bool {
+	return s.cwndUseFull || (s.SndCwnd < s.Ssthresh && s.SndCwnd < 2*s.cwndUsePeak)
 }
 
 // sendData sends new data segments. It is called when data becomes available or
@@ -1762,7 +1805,11 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// If we are not in fast recovery then update the congestion
 		// window based on the number of acknowledged packets.
 		if !s.FastRecovery.Active {
-			s.cc.Update(originalOutstanding-s.Outstanding, bestRTT, rcvdSeg.rcvdTime)
+			packetsAcked := 0
+			if s.cwndLimited() {
+				packetsAcked = originalOutstanding - s.Outstanding
+			}
+			s.cc.Update(packetsAcked, bestRTT, rcvdSeg.rcvdTime)
 			if s.FastRecovery.Last.LessThan(s.SndUna) {
 				s.state = tcpip.Open
 				// Update RACK when we are exiting fast or RTO

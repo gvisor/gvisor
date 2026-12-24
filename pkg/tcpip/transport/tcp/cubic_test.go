@@ -303,6 +303,40 @@ func TestCubicRTOPreservesPriorWindow(t *testing.T) {
 	}
 }
 
+// TestCubicEpoch tests that the CUBIC curve does not advance while ACKs show
+// that the sender does not use its window, but that it does advance while ACKs
+// cover only a part of a packet.
+func TestCubicEpoch(t *testing.T) {
+	const rtt = 100 * time.Millisecond
+	// window returns the window after a pause in which two ACKs cover no whole
+	// packet.
+	window := func(pause time.Duration, used bool) int {
+		clock := faketime.NewManualClock()
+		c := newTestCubic(t, clock, rtt)
+		c.s.ep.mu.Lock()
+		defer c.s.ep.mu.Unlock()
+		c.HandleLossDetected()
+		c.s.leaveRecovery()
+		clock.Advance(rtt)
+		c.Update(c.s.SndCwnd, rtt, clock.NowMonotonic())
+		c.s.cwndUseFull = used
+		for range 2 {
+			clock.Advance(pause / 2)
+			c.Update(0, rtt, clock.NowMonotonic())
+		}
+		clock.Advance(rtt)
+		c.Update(c.s.SndCwnd, rtt, clock.NowMonotonic())
+		return c.s.SndCwnd
+	}
+	base := window(0, false /* used */)
+	if got := window(10*time.Second, false /* used */); got != base {
+		t.Errorf("window after 10 s in which it was not used = %d, want %d as without the pause", got, base)
+	}
+	if got := window(10*time.Second, true /* used */); got <= base {
+		t.Errorf("window after 10 s in which it was used = %d, want more than %d", got, base)
+	}
+}
+
 func TestCubicWindowRestartPreservesPeak(t *testing.T) {
 	for _, recovery := range []string{"fast", "timeout"} {
 		t.Run(recovery, func(t *testing.T) {
