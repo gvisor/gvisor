@@ -1884,7 +1884,7 @@ func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota bool) 
 // out of the `cgCPUNum` CPUs that `cg` can run on, along with the cgroup CPU
 // quota and period.
 // `limits`, if set, holds the application CPU limit, which `cg` does not have
-// yet.
+// yet. The limits of the ancestors of `cg` apply to the application too.
 func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFromQuota bool) (int, int64, int64, error) {
 	cpuNum := cgCPUNum
 	var cpuQuota, cpuPeriod int64
@@ -1897,13 +1897,16 @@ func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFr
 		} else if cpuQuota > 0 {
 			cpuPeriod = cgroup.DefaultCPUPeriod
 		}
-	} else if cg != nil {
+	}
+	if cg != nil {
 		var err error
-		if cpuQuota, err = cg.CPUQuota(); err != nil {
-			return 0, 0, 0, fmt.Errorf("getting raw cpu quota from cgroups: %v", err)
+		if limits != nil {
+			cpuQuota, cpuPeriod, err = cg.CapCPULimit(cpuQuota, cpuPeriod)
+		} else {
+			cpuQuota, cpuPeriod, err = cg.CPULimit()
 		}
-		if cpuPeriod, err = cg.CPUPeriod(); err != nil {
-			return 0, 0, 0, fmt.Errorf("getting raw cpu period from cgroups: %v", err)
+		if err != nil {
+			return 0, 0, 0, fmt.Errorf("getting CPU limit from cgroups: %w", err)
 		}
 	}
 	if cpuNumFromQuota && cpuQuota > 0 && cpuPeriod > 0 {

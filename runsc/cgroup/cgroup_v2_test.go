@@ -15,6 +15,7 @@
 package cgroup
 
 import (
+	"cmp"
 	"os"
 	"path/filepath"
 	"strings"
@@ -225,6 +226,8 @@ func TestLoadPathsCgroupv2(t *testing.T) {
 func TestGetLimits(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
+		leafMem        string // "max" if empty.
+		leafCPU        string // "max 100000" if empty.
 		mem            string
 		cpu            string
 		expMem         uint64
@@ -257,6 +260,45 @@ func TestGetLimits(t *testing.T) {
 			writeParentCPU: true,
 		},
 		{
+			name:           "get limit from mount point",
+			mem:            "150",
+			cpu:            "100 50",
+			limitPath:      ".",
+			path:           "pod/container",
+			expMem:         150,
+			expCPUQuota:    100,
+			expCPUPeriod:   50,
+			writeParentCPU: true,
+		},
+		{
+			// The ancestor has the higher quota, but the lower CPU limit.
+			name:           "ancestor limit is lower than leaf limit",
+			leafMem:        "300",
+			leafCPU:        "150 50",
+			mem:            "150",
+			cpu:            "200 100",
+			limitPath:      ".",
+			path:           "pod/container",
+			expMem:         150,
+			expCPUQuota:    200,
+			expCPUPeriod:   100,
+			writeParentCPU: true,
+		},
+		{
+			// The leaf has the higher quota, but the lower CPU limit.
+			name:           "leaf limit is lower than ancestor limit",
+			leafMem:        "150",
+			leafCPU:        "200 100",
+			mem:            "300",
+			cpu:            "150 50",
+			limitPath:      ".",
+			path:           "pod/container",
+			expMem:         150,
+			expCPUQuota:    200,
+			expCPUPeriod:   100,
+			writeParentCPU: true,
+		},
+		{
 			name:           "keep leaf period when parent cpu max is missing",
 			mem:            "150",
 			cpu:            "100 50",
@@ -285,10 +327,10 @@ func TestGetLimits(t *testing.T) {
 				Path:       tc.path,
 			}
 
-			if err := os.WriteFile(filepath.Join(dir, tc.path, "memory.max"), []byte("max"), 0o777); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, tc.path, "memory.max"), []byte(cmp.Or(tc.leafMem, "max")), 0o777); err != nil {
 				t.Fatalf("os.WriteFile(): %v", err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, tc.path, "cpu.max"), []byte("max 100000"), 0o777); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, tc.path, "cpu.max"), []byte(cmp.Or(tc.leafCPU, "max 100000")), 0o777); err != nil {
 				t.Fatalf("os.WriteFile(): %v", err)
 			}
 			if err := os.WriteFile(filepath.Join(dir, tc.limitPath, "memory.max"), []byte(tc.mem), 0o655); err != nil {
@@ -300,19 +342,12 @@ func TestGetLimits(t *testing.T) {
 				}
 			}
 
-			rawQuota, err := cg.CPUQuota()
+			quota, period, err := cg.CPULimit()
 			if err != nil {
-				t.Fatalf("cg.CPUQuota(): %v", err)
+				t.Fatalf("cg.CPULimit(): %v", err)
 			}
-			if rawQuota != tc.expCPUQuota {
-				t.Errorf("cg.CPUQuota() = %d, want %d", rawQuota, tc.expCPUQuota)
-			}
-			rawPeriod, err := cg.CPUPeriod()
-			if err != nil {
-				t.Fatalf("cg.CPUPeriod(): %v", err)
-			}
-			if rawPeriod != tc.expCPUPeriod {
-				t.Errorf("cg.CPUPeriod() = %d, want %d", rawPeriod, tc.expCPUPeriod)
+			if quota != tc.expCPUQuota || period != tc.expCPUPeriod {
+				t.Errorf("cg.CPULimit() = %d, %d, want %d, %d", quota, period, tc.expCPUQuota, tc.expCPUPeriod)
 			}
 			mem, err := cg.MemoryLimit()
 			if err != nil {
@@ -320,6 +355,64 @@ func TestGetLimits(t *testing.T) {
 			}
 			if mem != tc.expMem {
 				t.Errorf("cg.MemoryLimit() = %v, want %v", mem, tc.expMem)
+			}
+		})
+	}
+}
+
+func TestCapCPULimitCgroupv2(t *testing.T) {
+	dir := t.TempDir()
+	cg := cgroupV2{
+		Mountpoint: dir,
+		Path:       "pod/container",
+	}
+	if err := os.MkdirAll(cg.MakePath(""), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	for path, cpuMax := range map[string]string{
+		"pod": "100000 50000",
+		// The limit of the cgroup itself does not count.
+		"pod/container": "50000 100000",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, path, "cpu.max"), []byte(cpuMax), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name       string
+		quota      int64
+		wantQuota  int64
+		wantPeriod int64
+	}{
+		{
+			name:       "unlimited",
+			quota:      -1,
+			wantQuota:  100000,
+			wantPeriod: 50000,
+		},
+		{
+			name:       "higher than ancestor limit",
+			quota:      800000,
+			wantQuota:  100000,
+			wantPeriod: 50000,
+		},
+		{
+			// The quota is higher than that of the ancestor, but the CPU limit
+			// is lower.
+			name:       "lower than ancestor limit",
+			quota:      150000,
+			wantQuota:  150000,
+			wantPeriod: 100000,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const period = 100000
+			gotQuota, gotPeriod, err := cg.CapCPULimit(tc.quota, period)
+			if err != nil {
+				t.Fatalf("cg.CapCPULimit(%d, %d): %v", tc.quota, period, err)
+			}
+			if gotQuota != tc.wantQuota || gotPeriod != tc.wantPeriod {
+				t.Errorf("cg.CapCPULimit(%d, %d) = %d, %d, want %d, %d", tc.quota, period, gotQuota, gotPeriod, tc.wantQuota, tc.wantPeriod)
 			}
 		})
 	}
@@ -609,19 +702,12 @@ func TestUpdate(t *testing.T) {
 				t.Fatalf("Update(): %v", err)
 			}
 
-			cpuQuota, err := cg.CPUQuota()
+			cpuQuota, cpuPeriod, err := cg.CPULimit()
 			if err != nil {
-				t.Fatalf("CPUQuota(): %v", err)
+				t.Fatalf("CPULimit(): %v", err)
 			}
-			if cpuQuota != tc.wantCPUQuota {
-				t.Fatalf("After Update(), CPUQuota() = %d, want %d", cpuQuota, tc.wantCPUQuota)
-			}
-			cpuPeriod, err := cg.CPUPeriod()
-			if err != nil {
-				t.Fatalf("CPUPeriod(): %v", err)
-			}
-			if cpuPeriod != tc.wantCPUPeriod {
-				t.Fatalf("After Update(), CPUPeriod() = %d, want %d", cpuPeriod, tc.wantCPUPeriod)
+			if cpuQuota != tc.wantCPUQuota || cpuPeriod != tc.wantCPUPeriod {
+				t.Fatalf("After Update(), CPULimit() = %d, %d, want %d, %d", cpuQuota, cpuPeriod, tc.wantCPUQuota, tc.wantCPUPeriod)
 			}
 
 			mem, err := cg.MemoryLimit()
@@ -779,11 +865,8 @@ func TestNewSelf(t *testing.T) {
 		if got, want := cg.MakePath(""), leafDir; got != want {
 			t.Errorf("MakePath() = %q, want %q", got, want)
 		}
-		if quota, err := cg.CPUQuota(); err != nil || quota != 50000 {
-			t.Errorf("CPUQuota() = (%d, %v), want (50000, nil)", quota, err)
-		}
-		if period, err := cg.CPUPeriod(); err != nil || period != 100000 {
-			t.Errorf("CPUPeriod() = (%d, %v), want (100000, nil)", period, err)
+		if quota, period, err := cg.CPULimit(); err != nil || quota != 50000 || period != 100000 {
+			t.Errorf("CPULimit() = (%d, %d, %v), want (50000, 100000, nil)", quota, period, err)
 		}
 		if cpus, err := cg.NumCPU(); err != nil || cpus != 4 {
 			t.Errorf("NumCPU() = (%d, %v), want (4, nil)", cpus, err)
