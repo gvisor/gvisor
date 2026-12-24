@@ -18,7 +18,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
@@ -26,6 +28,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/containerd/console"
@@ -37,13 +40,19 @@ import (
 	"github.com/containerd/containerd/v2/pkg/stdio"
 	"github.com/containerd/containerd/v2/pkg/sys/reaper"
 	"github.com/containerd/errdefs"
+	runc "github.com/containerd/go-runc"
+	"github.com/containerd/ttrpc"
 	typeurl "github.com/containerd/typeurl/v2"
+	"github.com/google/go-cmp/cmp"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gvisor.dev/gvisor/pkg/shim/v1/extension"
 	"gvisor.dev/gvisor/pkg/shim/v1/proc"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
 	"gvisor.dev/gvisor/pkg/shim/v1/runtimeoptions"
+	"gvisor.dev/gvisor/pkg/shim/v1/taskserver"
 	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
 	"gvisor.dev/gvisor/pkg/shim/v1/utils"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -68,7 +77,9 @@ func TestCheckpointAPISerializesRuntimeCalls(t *testing.T) {
 				unexpected := filepath.Join(dir, "unexpected-command")
 				argsPath := filepath.Join(dir, "checkpoint-args")
 				command := filepath.Join(dir, "runsc")
-				script := "#!/bin/sh\nfor arg do\ncase \"$arg\" in\ncheckpoint|fscheckpoint)\nprintf '%s\\n' \"$@\" > " + strconv.Quote(argsPath) + "\n: > " + strconv.Quote(marker) + "\nexec cat " + strconv.Quote(gate) + " >/dev/null\n;;\nesac\ndone\n: > " + strconv.Quote(unexpected) + "\nexit 1\n"
+				// The script opens the gate before it creates the marker. After that,
+				// the test can close the gate, and an open would wait for a new writer.
+				script := "#!/bin/sh\nfor arg do\ncase \"$arg\" in\ncheckpoint|fscheckpoint)\nprintf '%s\\n' \"$@\" > " + strconv.Quote(argsPath) + "\nexec < " + strconv.Quote(gate) + "\n: > " + strconv.Quote(marker) + " || exit 1\nexec cat >/dev/null\n;;\nesac\ndone\n: > " + strconv.Quote(unexpected) + "\nexit 1\n"
 				if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -87,13 +98,21 @@ func TestCheckpointAPISerializesRuntimeCalls(t *testing.T) {
 				}
 				ownerCtx, cancelOwner := context.WithCancel(t.Context())
 				defer cancelOwner()
-				done := make(chan error, 1)
-				go func() { _, err := g.Checkpoint(ownerCtx, req); done <- err }()
-				wait := sync.OnceValue(func() error { return <-done })
+				// checkpointErr is the error of Checkpoint, set before returned
+				// is closed.
+				var checkpointErr error
+				returned := make(chan struct{})
+				go func() { _, checkpointErr = g.Checkpoint(ownerCtx, req); close(returned) }()
+				wait := func() error { <-returned; return checkpointErr }
 				t.Cleanup(func() { release(); _ = wait() })
 				for {
 					if _, err := os.Stat(marker); err == nil {
 						break
+					}
+					select {
+					case <-returned:
+						t.Fatalf("Checkpoint returned before runsc started: %v", checkpointErr)
+					default:
 					}
 					time.Sleep(time.Millisecond)
 				}
@@ -111,11 +130,11 @@ func TestCheckpointAPISerializesRuntimeCalls(t *testing.T) {
 				// expires.
 				for i, call := range calls {
 					ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-					start := time.Now()
 					err := call(ctx)
+					cause := context.Cause(ctx)
 					cancel()
-					if elapsed := time.Since(start); err == nil || elapsed < 40*time.Millisecond {
-						t.Fatalf("runtime call %d during checkpoint: %v after %v", i, err, elapsed)
+					if cause != context.DeadlineExceeded || !errors.Is(err, cause) {
+						t.Fatalf("runtime call %d during checkpoint: %v, want the expired deadline of its context (%v)", i, err, cause)
 					}
 				}
 				if _, err := os.Stat(unexpected); !errors.Is(err, os.ErrNotExist) {
@@ -186,45 +205,228 @@ func useReaper(t *testing.T) {
 	})
 }
 
-func TestVersionObservesCancellation(t *testing.T) {
-	useReaper(t)
-	command := filepath.Join(t.TempDir(), "runsc")
-	if err := os.WriteFile(command, []byte("#!/bin/sh\nexec sleep 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	s := &runscService{}
-	s.versionCommand.Store(&command)
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	if _, err := NewGvisorTaskServer(s).Version(ctx, &pb.VersionRequest{}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("canceled Version returned %v, want %v", err, context.DeadlineExceeded)
-	}
-	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("Version ignored caller cancellation for %v", elapsed)
+// TestTaskServerReturnsDeadlineExceeded checks that a task server client gets
+// DeadlineExceeded and the runsc failure when the request deadline stops runsc,
+// while the client's own context is live.
+func TestTaskServerReturnsDeadlineExceeded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(context.Context, *ttrpc.Client) error
+	}{
+		{
+			name: "Checkpoint",
+			call: func(ctx context.Context, client *ttrpc.Client) error {
+				return client.Call(ctx, "gvisor.task.TaskService", "Checkpoint", &pb.CheckpointRequest{Id: "test"}, &pb.CheckpointResponse{})
+			},
+		},
+		{
+			name: "State",
+			call: func(ctx context.Context, client *ttrpc.Client) error {
+				return client.Call(ctx, "gvisor.task.TaskService", "State", &pb.StateRequest{Id: "test"}, &pb.StateResponse{})
+			},
+		},
+		{
+			name: "StateWithDebug",
+			call: func(ctx context.Context, client *ttrpc.Client) error {
+				return client.Call(ctx, "gvisor.task.TaskService", "State", &pb.StateRequest{Id: "test", Debug: &pb.Debug{}}, &pb.StateResponse{})
+			},
+		},
+		{
+			name: "Wait",
+			call: func(ctx context.Context, client *ttrpc.Client) error {
+				return client.Call(ctx, "gvisor.task.TaskService", "Wait", &pb.WaitRequest{Id: "test"}, &pb.WaitResponse{})
+			},
+		},
+		{
+			name: "Version",
+			call: func(ctx context.Context, client *ttrpc.Client) error {
+				return client.Call(ctx, "gvisor.task.TaskService", "Version", &pb.VersionRequest{}, &pb.VersionResponse{})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			command := filepath.Join(dir, "runsc")
+			started := filepath.Join(dir, "started")
+			if err := os.WriteFile(command, []byte(fmt.Sprintf("#!/bin/sh\n: > %q\nexec sleep infinity\n", started)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			p := proc.New("test", &runsccmd.Runsc{Command: command, Root: dir}, stdio.Stdio{})
+			s := &runscService{containers: map[string]*Container{"test": {ID: "test", task: p}}}
+			s.versionCommand.Store(&command)
+			// The socket path must fit in sockaddr_un, so it does not use the
+			// test name.
+			socketDir, err := os.MkdirTemp("", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.RemoveAll(socketDir); err != nil {
+					t.Errorf("cannot remove the socket directory: %v", err)
+				}
+			})
+			server, err := taskserver.NewServer(socketDir, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.RegisterService(NewGvisorTaskServer(s))
+			served := make(chan error, 1)
+			// The cleanup function stops the server. t.Context() is canceled
+			// before it runs.
+			go func() { served <- server.Serve(context.Background()) }()
+			t.Cleanup(func() {
+				if err := server.Shutdown(context.Background()); err != nil {
+					t.Errorf("Shutdown: %v", err)
+				}
+				if err := <-served; !errors.Is(err, ttrpc.ErrServerClosed) {
+					t.Errorf("Serve = %v, want %v", err, ttrpc.ErrServerClosed)
+				}
+			})
+			conn, err := net.Dial("unix", server.Address())
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The client has no deadline, and sets a deadline in the request.
+			timeout := 100 * time.Millisecond
+			client := ttrpc.NewClient(conn, ttrpc.WithUnaryClientInterceptor(func(ctx context.Context, req *ttrpc.Request, resp *ttrpc.Response, _ *ttrpc.UnaryClientInfo, invoke ttrpc.Invoker) error {
+				req.TimeoutNano = timeout.Nanoseconds()
+				return invoke(ctx, req, resp)
+			}))
+			defer func() {
+				if err := client.Close(); err != nil {
+					t.Errorf("cannot close the client: %v", err)
+				}
+			}()
+			for {
+				err := tc.call(t.Context(), client)
+				if status.Code(err) != codes.DeadlineExceeded {
+					t.Fatalf("%s error = %v, want code %v", tc.name, err, codes.DeadlineExceeded)
+				}
+				if _, statErr := os.Stat(started); statErr == nil {
+					if want := fmt.Sprintf("killed %q", command); !strings.Contains(err.Error(), want) {
+						t.Fatalf("%s error = %v, want one that contains %q", tc.name, err, want)
+					}
+					return
+				}
+				// The deadline ended the call before runsc started.
+				timeout *= 2
+			}
+		})
 	}
 }
 
-// TestVersionWithReaper runs Version while a reaper reaps every child of the
-// process on SIGCHLD, as in the shim. A Version that does not wait through the
-// reaper fails with ECHILD when the reaper gets the exit status first.
-func TestVersionWithReaper(t *testing.T) {
+// TestStateWithDebugFailure checks that State still returns the state if only
+// the runsc command with the debug flags fails.
+func TestStateWithDebugFailure(t *testing.T) {
+	dir := t.TempDir()
+	command := filepath.Join(dir, "runsc")
+	if err := os.WriteFile(command, []byte(`#!/bin/sh
+for arg do
+if [ "$arg" = --debug ]; then exit 1; fi
+done
+echo '{"status":"running"}'
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := proc.New("test", &runsccmd.Runsc{Command: command, Root: dir}, stdio.Stdio{})
+	g := NewGvisorTaskServer(&runscService{containers: map[string]*Container{"test": {ID: "test", task: p}}})
+	resp, err := g.State(t.Context(), &pb.StateRequest{Id: "test", Debug: &pb.Debug{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "running"; resp.GetState() != want {
+		t.Errorf("State = %q, want %q", resp.GetState(), want)
+	}
+}
+
+// TestStateWithDebugBehindLock checks that State returns when the shim's time
+// limit ends while it waits for the lock, and does not wait for a second limit.
+// The clock is fake.
+func TestStateWithDebugBehindLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := proc.New("test", &runsccmd.Runsc{}, stdio.Stdio{})
+		g := NewGvisorTaskServer(&runscService{containers: map[string]*Container{"test": {ID: "test", task: p}}})
+		// The call that holds the lock starts at the same time as State and has
+		// the same limit.
+		deadlines := make(chan time.Time)
+		release := make(chan struct{})
+		defer close(release)
+		go func() {
+			if err := p.RuntimeCall(t.Context(), func(ctx context.Context, _ *runsccmd.Runsc) error {
+				deadline, _ := ctx.Deadline()
+				deadlines <- deadline
+				<-release
+				return nil
+			}); err != nil {
+				t.Errorf("RuntimeCall: %v", err)
+			}
+		}()
+		deadline := <-deadlines
+		_, err := g.State(t.Context(), &pb.StateRequest{Id: "test", Debug: &pb.Debug{}})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("State = %v, want %v", err, context.DeadlineExceeded)
+		}
+		if late := time.Since(deadline); late != 0 {
+			t.Errorf("State returned %v after the time limit", late)
+		}
+	})
+}
+
+func TestVersionObservesCancellation(t *testing.T) {
+	useReaper(t)
 	command := filepath.Join(t.TempDir(), "runsc")
-	if err := os.WriteFile(command, []byte("#!/bin/sh\necho runsc version test\n"), 0o755); err != nil {
+	if err := os.WriteFile(command, []byte("#!/bin/sh\nexec sleep infinity\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := &runscService{}
+	s.versionCommand.Store(&command)
+	// Version has its own time limit, so cancel instead of setting a deadline:
+	// only the caller can cause context.Canceled.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	time.AfterFunc(50*time.Millisecond, cancel)
+	if _, err := NewGvisorTaskServer(s).Version(ctx, &pb.VersionRequest{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Version returned %v, want %v", err, context.Canceled)
+	}
+}
+
+// recordingMonitor is a ProcessMonitor that records the arguments of the
+// commands that it waits for.
+type recordingMonitor struct {
+	runsccmd.ProcessMonitor
+	waited [][]string
+}
+
+// Wait implements runsccmd.ProcessMonitor.Wait.
+func (m *recordingMonitor) Wait(cmd *exec.Cmd, ec chan runc.Exit) (int, error) {
+	m.waited = append(m.waited, cmd.Args)
+	return m.ProcessMonitor.Wait(cmd, ec)
+}
+
+// TestVersionWithReaper checks that Version waits for runsc through the monitor
+// while a reaper reaps every child of the process on SIGCHLD, as in the shim.
+// Another wait fails with ECHILD if the reaper gets the exit status first.
+func TestVersionWithReaper(t *testing.T) {
+	const want = "runsc version test"
+	command := filepath.Join(t.TempDir(), "runsc")
+	if err := os.WriteFile(command, []byte("#!/bin/sh\necho "+want+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	s := &runscService{}
 	s.versionCommand.Store(&command)
 	useReaper(t)
+	monitor := &recordingMonitor{ProcessMonitor: runsccmd.Monitor}
+	runsccmd.Monitor = monitor
 
-	for i := 0; i < 100; i++ {
-		resp, err := NewGvisorTaskServer(s).Version(t.Context(), &pb.VersionRequest{})
-		if err != nil {
-			t.Fatalf("Version #%d: %v", i, err)
-		}
-		if want := "runsc version test"; resp.Version != want {
-			t.Fatalf("Version #%d = %q, want %q", i, resp.Version, want)
-		}
+	resp, err := NewGvisorTaskServer(s).Version(t.Context(), &pb.VersionRequest{})
+	if err != nil {
+		t.Fatalf("Version: %v", err)
+	}
+	if resp.Version != want {
+		t.Errorf("Version = %q, want %q", resp.Version, want)
+	}
+	if diff := cmp.Diff([][]string{{command, "-version"}}, monitor.waited); diff != "" {
+		t.Errorf("commands that the monitor waited for (-want +got):\n%s", diff)
 	}
 }
 
