@@ -9668,6 +9668,52 @@ func TestTCPUserTimeout(t *testing.T) {
 	}
 }
 
+// TestUserTimeoutKeepsRTO tests that a user timeout that is close shortens the
+// wait for the next retransmission, but not the RTO of later data.
+func TestUserTimeoutKeepsRTO(t *testing.T) {
+	clock := faketime.NewManualClock()
+	processed := make(chan struct{}, 1)
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    clock,
+		Probe:    func(*tcp.TCPEndpointState) { processed <- struct{}{} },
+	})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+
+	getRTO := func() time.Duration {
+		t.Helper()
+		var info tcpip.TCPInfoOption
+		if err := c.EP.GetSockOpt(&info); err != nil {
+			t.Fatalf("GetSockOpt failed: %s", err)
+		}
+		return info.RTO
+	}
+	rto := getRTO()
+	userTimeout := tcpip.TCPUserTimeoutOption(rto + rto/4)
+	if err := c.EP.SetSockOpt(&userTimeout); err != nil {
+		t.Fatalf("SetSockOpt(&%T(%s)) failed: %s", userTimeout, time.Duration(userTimeout), err)
+	}
+
+	data := []byte{1, 2}
+	for i := range data {
+		if _, err := c.EP.Write(bytes.NewReader(data[i:][:1]), tcpip.WriteOptions{}); err != nil {
+			t.Fatalf("Write failed: %s", err)
+		}
+		c.ReceiveAndCheckPacket(data, i, 1)
+	}
+	clock.Advance(rto)
+	c.ReceiveAndCheckPacket(data, 0, 1)
+
+	// There is no RTT sample, because the packet was sent twice.
+	c.SendAck(seqnum.Value(context.TestInitialSequenceNumber).Add(1), 1)
+	<-processed
+	if got, want := getRTO(), 2*rto; got != want {
+		t.Errorf("RTO after backoff = %s, want %s", got, want)
+	}
+}
+
 func TestKeepaliveWithUserTimeout(t *testing.T) {
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()

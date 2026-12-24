@@ -636,10 +636,11 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 		s.RTO = s.maxRTO
 	}
 
-	// Cap RTO to remaining time.
-	if s.RTO > remaining {
-		s.RTO = remaining
-	}
+	// Cap the timer to the remaining time, but keep the RTO: it still applies
+	// if the peer acknowledges data before the user timeout.
+	rto := s.RTO
+	s.RTO = min(rto, remaining)
+	defer func() { s.RTO = rto }()
 
 	if s.zeroWindowProbing && s.SndUna == s.SndNxt {
 		// The peer has acknowledged all transmitted data. Probe its window
@@ -1705,6 +1706,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// Remove all acknowledged data from the write list.
 		acked := s.SndUna.Size(ack)
 		s.SndUna = ack
+		// The user timeout limits how long the peer makes no progress. A
+		// sender that always has data in flight must not count the time since
+		// a retransmission that the peer has acknowledged.
+		s.firstRetransmittedSegXmitTime = tcpip.MonotonicTime{}
 		ackLeft := acked
 		originalOutstanding := s.Outstanding
 		for ackLeft > 0 {
@@ -1791,8 +1796,6 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// RFC 6298 Rule 5.3
 		if s.SndUna == s.SndNxt {
 			s.Outstanding = 0
-			// Reset firstRetransmittedSegXmitTime to the zero value.
-			s.firstRetransmittedSegXmitTime = tcpip.MonotonicTime{}
 			s.resendTimer.disable()
 			s.probeTimer.disable()
 		}
