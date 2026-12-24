@@ -2086,3 +2086,19 @@ func (e *endpoint) sendNDPNS(srcAddr, dstAddr, targetAddr netip.Addr, remoteLink
 	}
 	return err
 }
+
+// heldAddressEndpoints returns the addresses that ndp holds a reference on.
+//
+// +checklocksread:ndp.ep.mu.RWMutex
+func (ndp *ndpState) heldAddressEndpoints() []stack.AddressEndpoint {
+	var held []stack.AddressEndpoint
+	for _, state := range ndp.slaacPrefixes {
+		if ep := state.stableAddr.addressEndpoint; ep != nil {
+			held = append(held, ep)
+		}
+		for _, tempState := range state.tempAddrs {
+			held = append(held, tempState.addressEndpoint)
+		}
+	}
+	return held
+}
