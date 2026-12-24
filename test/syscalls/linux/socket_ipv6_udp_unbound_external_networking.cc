@@ -109,7 +109,12 @@ TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest, TestJoinLeaveMulticast) {
                          &group_req, sizeof(group_req)),
               SyscallSucceeds());
 
-  // Set the sender to the loopback interface.
+  // Binding ::1 selects the source address. Send on the interface where the
+  // receiver joined the multicast group.
+  ASSERT_THAT(setsockopt(sender->get(), IPPROTO_IPV6, IPV6_MULTICAST_IF,
+                         &group_req.ipv6mr_interface,
+                         sizeof(group_req.ipv6mr_interface)),
+              SyscallSucceeds());
   auto sender_addr = V6Loopback();
   ASSERT_THAT(
       bind(sender->get(), AsSockAddr(&sender_addr.addr), sender_addr.addr_len),
@@ -267,14 +272,12 @@ TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest, AddV4MembershipToV6Socket) {
 TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest, TestIPv6MulticastIf) {
   auto sock = ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
 
-  // Bind sock to the ethernet interface.
+  // Bind sock to the ethernet interface. Do not bind it to an address yet: a
+  // link-local address limits IPV6_MULTICAST_IF to its interface by itself.
   char ifname[IF_NAMESIZE];
   ASSERT_NE(if_indextoname(eth_if_idx(), ifname), nullptr);
   ASSERT_THAT(setsockopt(sock->get(), SOL_SOCKET, SO_BINDTODEVICE, ifname,
                          strlen(ifname) + 1),
-              SyscallSucceeds());
-  struct sockaddr_in6 bind_addr = eth_if_addr();
-  ASSERT_THAT(bind(sock->get(), AsSockAddr(&bind_addr), sizeof(bind_addr)),
               SyscallSucceeds());
 
   int mcast_idx;
@@ -305,6 +308,20 @@ TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest, TestIPv6MulticastIf) {
                 SyscallSucceeds());
     EXPECT_EQ(mcast_idx, expected);
   }
+
+  // A bind to the address of the device does not select an interface, and the
+  // device still limits the selection.
+  struct sockaddr_in6 bind_addr = eth_if_addr();
+  ASSERT_THAT(bind(sock->get(), AsSockAddr(&bind_addr), sizeof(bind_addr)),
+              SyscallSucceeds());
+  ASSERT_THAT(getsockopt(sock->get(), IPPROTO_IPV6, IPV6_MULTICAST_IF,
+                         &mcast_idx, &slen),
+              SyscallSucceeds());
+  EXPECT_EQ(mcast_idx, 0);
+  const int lo = lo_if_idx();
+  EXPECT_THAT(
+      setsockopt(sock->get(), IPPROTO_IPV6, IPV6_MULTICAST_IF, &lo, sizeof(lo)),
+      SyscallFailsWithErrno(EINVAL));
 }
 
 TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest,

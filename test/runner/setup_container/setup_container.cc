@@ -12,9 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arpa/inet.h>
 #include <linux/capability.h>
 #include <linux/if.h>
+#include <linux/if_addr.h>
+#include <linux/netlink.h>
 #include <linux/sockios.h>
+#include <netinet/in.h>
 #include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
@@ -32,6 +36,8 @@
 #include <ostream>
 #include <vector>
 
+#include "test/syscalls/linux/socket_netlink_route_util.h"
+#include "test/syscalls/linux/socket_netlink_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
@@ -168,18 +174,64 @@ PosixError SetupContainer() {
   return NoError();
 }
 
+// SetupUDPNetwork gives the current container an interface that is not
+// loopback, for tests that send broadcast and multicast packets. The interface
+// is a bridge, because a bridge needs no peer to be up.
+PosixError SetupUDPNetwork() {
+  constexpr char kName[] = "eth0";
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor sock, Socket(AF_INET, SOCK_DGRAM, 0));
+  if (ioctl(sock.get(), SIOCBRADDBR, kName) == -1) {
+    return PosixError(errno, "cannot create bridge eth0");
+  }
+  ASSIGN_OR_RETURN_ERRNO(const Link eth, GetLinkByName(kName));
+  RETURN_IF_ERRNO(LinkChangeFlags(eth.index, IFF_UP, IFF_UP));
+
+  in_addr addr4 = {}, multicast4 = {};
+  const in_addr broadcast4 = {.s_addr = INADDR_BROADCAST};
+  in6_addr addr6 = {}, multicast6 = {};
+  if (inet_pton(AF_INET, "192.0.2.1", &addr4) != 1 ||
+      inet_pton(AF_INET, "224.0.0.0", &multicast4) != 1 ||
+      inet_pton(AF_INET6, "2001:db8::1", &addr6) != 1 ||
+      inet_pton(AF_INET6, "ff05::1234", &multicast6) != 1) {
+    return PosixError(EINVAL, "cannot parse an address");
+  }
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor netlink,
+                         NetlinkBoundSocket(NETLINK_ROUTE));
+  RETURN_IF_ERRNO(LinkAddLocalAddr(netlink, eth.index, AF_INET,
+                                   /*prefixlen=*/24, &addr4, sizeof(addr4)));
+  // Duplicate address detection does not finish on a bridge without ports, and
+  // a socket cannot bind to the address before that.
+  RETURN_IF_ERRNO(LinkAddLocalAddr(netlink, eth.index, AF_INET6,
+                                   /*prefixlen=*/64, &addr6, sizeof(addr6),
+                                   IFA_F_NODAD));
+
+  // The IPv4 tests send broadcast and multicast packets without a device.
+  RETURN_IF_ERRNO(AddUnicastRoute(eth.index, AF_INET, /*prefixlen=*/32,
+                                  &broadcast4, sizeof(broadcast4)));
+  RETURN_IF_ERRNO(AddUnicastRoute(eth.index, AF_INET, /*prefixlen=*/4,
+                                  &multicast4, sizeof(multicast4)));
+
+  // Linux has no multicast route on loopback. The IPv6 tests join this group
+  // there. Linux does not deliver through a unicast route on loopback.
+  ASSIGN_OR_RETURN_ERRNO(const Link lo, LoopbackLink());
+  return AddLocalRoute(lo.index, AF_INET6, /*prefixlen=*/128, &multicast6,
+                       sizeof(multicast6));
+}
+
 }  // namespace testing
 }  // namespace gvisor
 
 using ::gvisor::testing::RunSyscallTest;
 using ::gvisor::testing::SetContents;
 using ::gvisor::testing::SetupContainer;
+using ::gvisor::testing::SetupUDPNetwork;
 
 // Binary setup_container initializes a test container, or prepares host atime
 // semantics before the runner creates containers, then execs the given binary.
 // Usage:
 //   ./setup_container test_binary [arguments forwarded to test_binary...]
 //   ./setup_container --limit-ephemeral-ports test_binary [arguments...]
+//   ./setup_container --udp-network test_binary [arguments...]
 //   ./setup_container --syscall-test runner test [--require-atime] [args...]
 int main(int argc, char* argv[], char* envp[]) {
   if (argc < 2) {
@@ -206,6 +258,16 @@ int main(int argc, char* argv[], char* envp[]) {
         SetContents("/proc/sys/net/ipv4/ip_local_port_range", "32768 32818");
     if (!err.ok() && err.errno_value() != EACCES) {
       std::cerr << "Cannot prepare test network: " << err << std::endl;
+      return 1;
+    }
+    command = 2;
+  } else if (strcmp(argv[1], "--udp-network") == 0) {
+    if (argc < 3) {
+      std::cerr << "Must provide arguments to exec." << std::endl;
+      return 2;
+    }
+    if (const auto err = SetupUDPNetwork(); !err.ok()) {
+      std::cerr << "Cannot prepare UDP test network: " << err << std::endl;
       return 1;
     }
     command = 2;

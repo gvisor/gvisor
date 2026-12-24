@@ -128,7 +128,8 @@ PosixError PopulateRuleNlmsghdr(NetlinkModification modification,
 // Adds or removes the specified address from the specified interface.
 PosixError LinkModifyLocalAddr(FileDescriptor& fd, int index, int family,
                                int prefixlen, const void* addr, int addrlen,
-                               NetlinkModification modification) {
+                               NetlinkModification modification,
+                               uint8_t ifa_flags = 0) {
   struct request {
     struct nlmsghdr hdr;
     struct ifaddrmsg ifaddr;
@@ -145,6 +146,7 @@ PosixError LinkModifyLocalAddr(FileDescriptor& fd, int index, int family,
   req.ifaddr.ifa_index = index;
   req.ifaddr.ifa_family = family;
   req.ifaddr.ifa_prefixlen = prefixlen;
+  req.ifaddr.ifa_flags = ifa_flags;
 
   struct rtattr* rta = reinterpret_cast<struct rtattr*>(
       reinterpret_cast<int8_t*>(&req) + NLMSG_ALIGN(req.hdr.nlmsg_len));
@@ -157,9 +159,10 @@ PosixError LinkModifyLocalAddr(FileDescriptor& fd, int index, int family,
 }
 
 // Adds or removes the specified route.
-PosixError ModifyUnicastRoute(int interface, int family, int prefixlen,
-                              const void* dst, int dstlen,
-                              NetlinkModification modification) {
+PosixError ModifyRoute(int interface, int family, int prefixlen,
+                       const void* dst, int dstlen,
+                       NetlinkModification modification,
+                       uint8_t rtm_type = RTN_UNICAST) {
   ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd, NetlinkBoundSocket(NETLINK_ROUTE));
 
   struct request {
@@ -177,7 +180,7 @@ PosixError ModifyUnicastRoute(int interface, int family, int prefixlen,
   req.hdr.nlmsg_seq = kSeq;
   req.route.rtm_dst_len = prefixlen;
   req.route.rtm_family = family;
-  req.route.rtm_type = RTN_UNICAST;
+  req.route.rtm_type = rtm_type;
 
   struct rtattr* rta_oif = reinterpret_cast<struct rtattr*>(
       reinterpret_cast<int8_t*>(&req) + NLMSG_ALIGN(req.hdr.nlmsg_len));
@@ -353,9 +356,10 @@ PosixErrorOr<Link> LoopbackLink() {
 }
 
 PosixError LinkAddLocalAddr(FileDescriptor& fd, int index, int family,
-                            int prefixlen, const void* addr, int addrlen) {
+                            int prefixlen, const void* addr, int addrlen,
+                            uint8_t ifa_flags) {
   return LinkModifyLocalAddr(fd, index, family, prefixlen, addr, addrlen,
-                             NetlinkModification::kAdd);
+                             NetlinkModification::kAdd, ifa_flags);
 }
 
 PosixError LinkAddExclusiveLocalAddr(FileDescriptor& fd, int index, int family,
@@ -426,14 +430,20 @@ PosixError LinkSetMacAddr(int index, const void* addr, int addrlen) {
 
 PosixError AddUnicastRoute(int interface, int family, int prefixlen,
                            const void* dst, int dstlen) {
-  return ModifyUnicastRoute(interface, family, prefixlen, dst, dstlen,
-                            NetlinkModification::kAdd);
+  return ModifyRoute(interface, family, prefixlen, dst, dstlen,
+                     NetlinkModification::kAdd);
 }
 
 PosixError DelUnicastRoute(int interface, int family, int prefixlen,
                            const void* dst, int dstlen) {
-  return ModifyUnicastRoute(interface, family, prefixlen, dst, dstlen,
-                            NetlinkModification::kDelete);
+  return ModifyRoute(interface, family, prefixlen, dst, dstlen,
+                     NetlinkModification::kDelete);
+}
+
+PosixError AddLocalRoute(int interface, int family, int prefixlen,
+                         const void* dst, int dstlen) {
+  return ModifyRoute(interface, family, prefixlen, dst, dstlen,
+                     NetlinkModification::kAdd, RTN_LOCAL);
 }
 
 PosixError ReplaceUnicastRouteViaGateway(int interface, int family,
