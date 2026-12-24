@@ -79,6 +79,10 @@ type lockState struct {
 	// loaded records evaluated values independently of subsequent stores.
 	loaded map[*ssa.UnOp]valueIdentity
 
+	// inCallback is set if the state includes the locks of a function that
+	// passes a callback.
+	inCallback bool
+
 	// defers are the stack of defers that have been pushed.
 	defers []*ssa.Defer
 
@@ -89,6 +93,8 @@ type lockState struct {
 
 // valueIDAllocator allocates deterministic unique numbers for SSA values.
 type valueIDAllocator struct {
+	// root's parameters already have unique names in the initial lock state.
+	root *ssa.Function
 	mu   sync.Mutex
 	ids  map[ssa.Value]uint64
 	next uint64
@@ -137,6 +143,7 @@ func (l *lockState) fork() *lockState {
 		memoryIDs:     l.memoryIDs,
 		valueIDs:      l.valueIDs,
 		loaded:        l.loaded,
+		inCallback:    l.inCallback,
 		defers:        l.defers,
 		refs:          l.refs,
 	}
@@ -610,6 +617,11 @@ func (l *lockState) valueAndObject(v ssa.Value) (string, types.Object) {
 	v = l.bound(v)
 	switch x := v.(type) {
 	case *ssa.Parameter:
+		// An unbound callback parameter is not a caller parameter with
+		// the same name. Explicit argument bindings were followed above.
+		if ids := l.valueIDs; ids != nil && x.Parent() != ids.root {
+			return fmt.Sprintf("{param:%s#%d}", x.Name(), ids.idFor(x)), x.Object()
+		}
 		return fmt.Sprintf("{param:%s}", x.Name()), x.Object()
 	case *ssa.Global:
 		return globalLockKey(x.Pkg.Pkg.Path(), x.Name()), x.Object()
@@ -652,6 +664,11 @@ func (l *lockState) valueAndObject(v ssa.Value) (string, types.Object) {
 		s, _ := l.valueAndObject(x.X)
 		return fmt.Sprintf("&(%s[%s])", s, l.indexKey(x.Index)), nil
 	case *ssa.Lookup:
+		if l.inCallback && x.Parent() != l.valueIDs.root {
+			// Writes to map entries are not tracked, so this entry can differ
+			// from the one that the caller locked. Use the identifier below.
+			break
+		}
 		s, _ := l.valueAndObject(x.X)
 		i, _ := l.valueAndObject(x.Index)
 		return fmt.Sprintf("%s[%s]", s, i), nil
