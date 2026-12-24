@@ -10,6 +10,7 @@ go_library(
     srcs = [
         "ns.go",
         "object.go",
+        "pid.go",
         "registry.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/sentry/kernel/ipc",
@@ -20,6 +21,7 @@ go_library(
         "//pkg/errors/linuxerr",
         "//pkg/log",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/kernel/mq",
         "//pkg/sentry/vfs",
         "//pkg/sync",
     ],

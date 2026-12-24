@@ -23,7 +23,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
-	"gvisor.dev/gvisor/pkg/sentry/kernel/mq"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -53,7 +52,7 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 	// the same ipc namespace, so instead of creating a new fs and root dentry,
 	// we retrieve them using IPCNamespace.PosixQueues and use them.
 
-	i := ipcNamespaceFromContext(ctx)
+	i := ipc.NamespaceFromContext(ctx)
 	if i == nil {
 		return nil, nil, fmt.Errorf("mqfs.FilesystemType.GetFilesystem: ipc namespace doesn't exist")
 	}
@@ -86,24 +85,4 @@ func (fs *filesystem) Release(ctx context.Context) {
 // MountOptions implements vfs.FilesystemImpl.MountOptions.
 func (fs *filesystem) MountOptions() string {
 	return ""
-}
-
-// ipcNamespace defines functions we need from kernel.IPCNamespace. We redefine
-// ipcNamespace along with ipcNamespaceFromContext to avoid circular dependency
-// with package sentry/kernel.
-type ipcNamespace interface {
-	// PosixQueues returns a POSIX message queue registry.
-	PosixQueues() *mq.Registry
-
-	// DecRef decrements ipcNamespace's number of references.
-	DecRef(ctx context.Context)
-}
-
-// ipcNamespaceFromContext returns the IPC namespace in which ctx is executing.
-// Copied from package sentry/kernel.
-func ipcNamespaceFromContext(ctx context.Context) ipcNamespace {
-	if v := ctx.Value(ipc.CtxIPCNamespace); v != nil {
-		return v.(ipcNamespace)
-	}
-	return nil
 }

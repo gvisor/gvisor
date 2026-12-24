@@ -14,9 +14,38 @@
 
 package ipc
 
+import (
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/mq"
+)
+
+// contextID is the ipc package's type for context.Context.Value keys.
 type contextID int
 
-// CtxIPCNamespace is the context.Value key used to retrieve an IPC namespace.
-// We define it here because it's needed in several packages, and is not
-// possible to use otherwise without causing a circular dependency.
-const CtxIPCNamespace contextID = iota
+const (
+	// CtxIPCNamespace is a Context.Value key for a Namespace.
+	CtxIPCNamespace contextID = iota
+
+	// CtxPID is a Context.Value key for a pointer to the PID of the current
+	// process.
+	CtxPID
+)
+
+// Namespace is the part of kernel.IPCNamespace that packages which kernel
+// depends on can use.
+type Namespace interface {
+	// PosixQueues returns a POSIX message queue registry.
+	PosixQueues() *mq.Registry
+
+	// DecRef drops a reference on the namespace.
+	DecRef(ctx context.Context)
+}
+
+// NamespaceFromContext returns the IPC namespace in which ctx is executing, or
+// nil if there is no such IPC namespace. It takes a reference on the namespace.
+func NamespaceFromContext(ctx context.Context) Namespace {
+	if v := ctx.Value(CtxIPCNamespace); v != nil {
+		return v.(Namespace)
+	}
+	return nil
+}
