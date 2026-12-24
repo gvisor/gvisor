@@ -172,6 +172,7 @@ func (s *AsyncFileServer) Open(req *OpenRequest, resp *OpenResponse) error {
 	handle := s.nextFileHandle
 	s.nextFileHandle++
 	if _, ok := s.files[handle]; ok {
+		s.filesMu.Unlock()
 		// This should only be possible due to wraparound, which shouldn't
 		// happen under normal operation.
 		log.Warningf("stateipc.AsyncFileServer(%s): server file handle reuse at handle %d", f.path, handle)
