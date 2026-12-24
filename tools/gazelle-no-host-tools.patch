@@ -1,0 +1,55 @@
+Fetch Go repositories on clients that have no env and test executables.
+
+Clear the environment of subprocesses with repository_ctx.execute instead of
+"env -i". Remove when Gazelle does the same:
+https://github.com/bazel-contrib/bazel-gazelle/issues/2499
+
+Detect existing build files without running "test". Remove with Gazelle 0.53.0:
+https://github.com/bazel-contrib/bazel-gazelle/pull/2405
+
+diff --git a/internal/common.bzl b/internal/common.bzl
+index 2e0d47d..145d835 100644
+--- a/internal/common.bzl
++++ b/internal/common.bzl
+@@ -14,22 +14,18 @@
+ 
+ def env_execute(ctx, arguments, environment = {}, **kwargs):
+     """Executes a command in for a repository rule.
+-    It prepends "env -i" to "arguments" before calling "ctx.execute".
+     Variables that aren't explicitly mentioned in "environment"
+     are removed from the environment. This should be preferred to "ctx.execute"
+     in most situations.
+     """
+     if ctx.os.name.startswith("windows"):
+         return ctx.execute(arguments, environment = environment, **kwargs)
+-    env_args = ["env", "-i"]
+-    environment = dict(environment)
+-    for var in ["TMP", "TMPDIR"]:
+-        if var in ctx.os.environ and not var in environment:
+-            environment[var] = ctx.os.environ[var]
+-    for k, v in environment.items():
+-        env_args.append("%s=%s" % (k, v))
+-    arguments = env_args + arguments
+-    return ctx.execute(arguments, **kwargs)
++    overrides = {
++        name: value if name in ("TMP", "TMPDIR") else None
++        for name, value in ctx.os.environ.items()
++    }
++    overrides.update(environment)
++    return ctx.execute(arguments, environment = overrides, **kwargs)
+ 
+ def executable_extension(ctx):
+     extension = ""
+diff --git a/internal/go_repository.bzl b/internal/go_repository.bzl
+index d21bd47..883b3f2 100644
+--- a/internal/go_repository.bzl
++++ b/internal/go_repository.bzl
+@@ -302,7 +302,7 @@ def _go_repository_impl(ctx):
+     existing_build_file = ""
+     for name in build_file_names:
+         path = ctx.path(name)
+-        if path.exists and not env_execute(ctx, ["test", "-f", path]).return_code:
++        if path.exists and not path.is_dir:
+             existing_build_file = name
+             break
+ 
