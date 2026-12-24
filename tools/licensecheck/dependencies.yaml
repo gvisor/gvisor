@@ -1168,6 +1168,12 @@
   commit: 2d4b4996f0bf52376704c49264164e166213159e
   sha256: dbad4a23abcca6171e47b79edc53bd6a41067a3b75f9e8b104656b459ff25046
   license: Apache-2.0
+- dependency: nvidia_driver_sources
+  version: https://github.com/NVIDIA/open-gpu-kernel-modules
+  retrieved: "2026-12-24"
+  license:
+    - GPL-2.0-only
+    - MIT
 - dependency: plugin_dpdk
   version: https://github.com/DPDK/dpdk/archive/refs/tags/v18.11.tar.gz
   retrieved: "2026-09-26"
