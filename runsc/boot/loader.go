@@ -55,6 +55,7 @@ import (
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/proc"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/user"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -98,6 +99,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/timing"
+	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/runsc/boot/filter"
 	pf "gvisor.dev/gvisor/runsc/boot/portforward"
 	"gvisor.dev/gvisor/runsc/boot/pprof"
@@ -1650,6 +1652,9 @@ func (l *Loader) run() error {
 			}
 			l.startupTimer.Reached("network configured")
 		}
+		if err := l.setTCPBufferSizes(); err != nil {
+			return err
+		}
 
 		// Finally done with all configuration. Setup filters before user code
 		// is loaded.
@@ -2488,6 +2493,54 @@ func (l *Loader) WaitExit() linux.WaitStatus {
 	l.k.WaitExited()
 
 	return l.k.GlobalInit().ExitStatus()
+}
+
+// setTCPBufferSizes applies the net.ipv4.tcp_rmem and net.ipv4.tcp_wmem sysctls
+// of the root container to the root network stack.
+func (l *Loader) setTCPBufferSizes() error {
+	linuxSpec := l.root.spec.Linux
+	if linuxSpec == nil {
+		return nil
+	}
+	s := l.k.RootNetworkNamespace().Stack()
+	for _, sysctl := range []struct {
+		name string
+		get  func() (inet.TCPBufferSize, error)
+		set  func(inet.TCPBufferSize) error
+	}{
+		{"net.ipv4.tcp_rmem", s.TCPReceiveBufferSize, s.SetTCPReceiveBufferSize},
+		{"net.ipv4.tcp_wmem", s.TCPSendBufferSize, s.SetTCPSendBufferSize},
+	} {
+		value, ok := linuxSpec.Sysctl[sysctl.name]
+		if !ok {
+			continue
+		}
+		if n := l.root.conf.Network; n == config.NetworkHost || n == config.NetworkPlugin {
+			// The Sentry cannot change the buffer sizes of these stacks.
+			log.Warningf("Ignoring sysctl %s=%q with network %q", sysctl.name, value, n)
+			continue
+		}
+		size, err := sysctl.get()
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", sysctl.name, err)
+		}
+		// As in a write to procfs, missing fields keep their values.
+		fields := []int32{int32(size.Min), int32(size.Default), int32(size.Max)}
+		if _, err := proc.ParseInt32Vec(l.k.SupervisorContext(), usermem.BytesIOSequence([]byte(value)), fields); err != nil {
+			return fmt.Errorf("parsing sysctl %s=%q: %w", sysctl.name, value, err)
+		}
+		size = inet.TCPBufferSize{
+			Min:     int(fields[0]),
+			Default: int(fields[1]),
+			Max:     int(fields[2]),
+		}
+		if err := sysctl.set(size); err != nil {
+			// Linux accepts sizes that netstack does not, such as a default that
+			// is larger than the maximum.
+			log.Warningf("Ignoring sysctl %s=%q: %v", sysctl.name, value, err)
+		}
+	}
+	return nil
 }
 
 func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *auth.UserNamespace, uid uniqueid.Provider) (*inet.Namespace, error) {
