@@ -1971,12 +1971,13 @@ func TestCheckpointRestoreNoRootContainer(t *testing.T) {
 }
 
 // TestCheckpointRestoreAfterChurn checks that containers restore after others
-// were destroyed, with and without names and with and without a root
-// container.
+// were destroyed, did not start or failed to start, with and without names and
+// with and without a root container.
 func TestCheckpointRestoreAfterChurn(t *testing.T) {
 	for _, noRootContainer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("noRootContainer=%t", noRootContainer), func(t *testing.T) {
 			conf := testutil.TestConfig(t)
+			conf.OCISeccomp = true
 			setupTestRootDir(t, conf)
 
 			sbSpec := noRootContainerSandboxSpec()
@@ -2044,6 +2045,11 @@ func TestCheckpointRestoreAfterChurn(t *testing.T) {
 			}
 			oldRestarted := startNoRootContainerSubWithSpec(t, conf, restartSpec())
 			restarted := startNoRootContainerSubWithSpec(t, conf, restartSpec())
+			// A restore could not tell them apart. The sandbox survives the error.
+			const wantErr = "two containers have the same name"
+			if err := sb.Checkpoint(conf, t.TempDir(), sandbox.CheckpointOpts{}); err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Fatalf("checkpoint with two containers of the same name returned %v, want %q", err, wantErr)
+			}
 			if err := oldRestarted.Destroy(); err != nil {
 				t.Fatalf("error destroying container: %v", err)
 			}
@@ -2053,6 +2059,32 @@ func TestCheckpointRestoreAfterChurn(t *testing.T) {
 				t.Fatalf("error destroying container: %v", err)
 			}
 			c := startNoRootContainerSub(t, conf, sbID, nil /* pidnsPath */)
+			// These containers have no process, so the restore must not wait for them.
+			createNoRootContainerSubWithSpec(t, conf, noRootContainerSubSpec(sbID, sleepCmd...))
+			badSeccomp := noRootContainerSubSpec(sbID, sleepCmd...)
+			badSeccomp.Linux = &specs.Linux{Seccomp: &specs.LinuxSeccomp{DefaultAction: "invalid"}}
+			for _, failed := range []struct {
+				spec    *specs.Spec
+				wantErr string
+			}{
+				{
+					spec:    noRootContainerSubSpec(sbID, "/does-not-exist"),
+					wantErr: "failed to load /does-not-exist",
+				},
+				{
+					spec:    noRootContainerSubSpec(sbID, "not-in-path"),
+					wantErr: `"not-in-path"`,
+				},
+				{
+					spec:    badSeccomp,
+					wantErr: "invalid action",
+				},
+			} {
+				cont := createNoRootContainerSubWithSpec(t, conf, failed.spec)
+				if err := cont.Start(conf); err == nil || !strings.Contains(err.Error(), failed.wantErr) {
+					t.Fatalf("starting a container returned %v, want %q", err, failed.wantErr)
+				}
+			}
 			sb, subs := roundTrip(sb, []*Container{named, restarted, b, c})
 
 			// Names given after a restore do not collide with restored ones.

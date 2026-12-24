@@ -34,7 +34,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateipc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
-	"gvisor.dev/gvisor/pkg/sentry/watchdog"
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -209,17 +208,9 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 	return nil
 }
 
-// Save saves the running system with the given options. If saveOpts.Resume is
-// true, the caller must call PostResume afterwards.
-func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	if err := preSave(k, saveOpts, execOpts); err != nil {
-		return err
-	}
-	return saveOpts.Save(k.SupervisorContext(), k, w)
-}
-
-// preSave is called before saving the kernel.
-func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
+// PreSave is called before saving the kernel. If o.Resume is true, the
+// caller must call PostResume after the save.
+func PreSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
 	if err := preSaveTPU(k); err != nil {
 		return err
 	}
@@ -251,7 +242,7 @@ func PostResume(k *kernel.Kernel, timeline *timing.Timeline) error {
 		// We can not invoke the save/restore binary on such a kernel.
 		return nil
 	}
-	// Undo preSave in reverse order.
+	// Undo PreSave in reverse order.
 	if err := postResumeCuda(k, timeline); err != nil {
 		return err
 	}
@@ -278,7 +269,7 @@ func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
 		// We can not invoke cuda-checkpoint on such a kernel.
 		return nil
 	}
-	// Undo preSave in reverse order.
+	// Undo PreSave in reverse order.
 	if err := postRestoreCuda(k, timeline); err != nil {
 		return err
 	}
