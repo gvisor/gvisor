@@ -684,13 +684,25 @@ type SockError struct {
 	NetProto NetworkProtocolNumber
 }
 
-// pruneErrQueue resets the queue.
+func (e *SockError) releasePayload() {
+	if e.Payload != nil {
+		e.Payload.Release()
+	}
+}
+
+// pruneErrQueue empties the queue and releases the payloads of its errors.
 //
 // +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) pruneErrQueue() {
+	// Detach the queue, because errors can still arrive if only one of the two
+	// options was disabled.
+	var pruned sockErrorList
 	so.errQueueMu.Lock()
-	so.errQueue.Reset()
+	pruned.PushBackList(&so.errQueue)
 	so.errQueueMu.Unlock()
+	for err := pruned.Front(); err != nil; err = err.Next() {
+		err.releasePayload()
+	}
 }
 
 // DequeueErr dequeues a socket extended error from the error queue and returns
@@ -718,14 +730,20 @@ func (so *SocketOptions) PeekErr() *SockError {
 	return so.errQueue.Front()
 }
 
-// QueueErr inserts the error at the back of the error queue.
-//
-// Preconditions: so.GetIPv4RecvError() or so.GetIPv6RecvError() is true.
+// QueueErr inserts the error at the back of the error queue. It drops the
+// error if neither IP_RECVERR nor IPV6_RECVERR is enabled.
 //
 // +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) QueueErr(err *SockError) {
 	so.errQueueMu.Lock()
 	defer so.errQueueMu.Unlock()
+	// The options can be disabled after the caller checked them. They are
+	// cleared before the queue is pruned, so an error that passes this check is
+	// pruned too.
+	if !so.GetIPv4RecvError() && !so.GetIPv6RecvError() {
+		err.releasePayload()
+		return
+	}
 	so.errQueue.PushBack(err)
 }
 

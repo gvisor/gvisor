@@ -2504,6 +2504,26 @@ func TestForwarder(t *testing.T) {
 	c.InjectPacket(flow.NetProto(), context.BuildUDPPacket(payload, flow, context.Incoming, testTOS, testTTL, false))
 }
 
+func TestDisableRecvErrorReleasesPayloads(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol})
+	defer c.Cleanup()
+	c.CreateEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber)
+
+	so := c.EP.SocketOptions()
+	so.SetIPv4RecvError(true)
+	// TestMain checks that the payloads are released.
+	queueErr := func() {
+		so.QueueLocalErr(&tcpip.ErrMessageTooLong{}, ipv4.ProtocolNumber, 0, tcpip.FullAddress{}, buffer.NewViewWithData([]byte{1}))
+	}
+	queueErr()
+	so.SetIPv4RecvError(false)
+	// An error can also arrive while the option is being disabled.
+	queueErr()
+	if err := so.PeekErr(); err != nil {
+		t.Errorf("got so.PeekErr() = %+v, want nil", err)
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
