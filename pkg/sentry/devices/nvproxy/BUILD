@@ -120,13 +120,34 @@ go_test(
     name = "nvproxy_driver_parity_test",
     size = "large",
     srcs = ["nvproxy_driver_parity_test.go"],
-    data = ["//tools/nvidia_driver_differ:driver_ast_parser"],
+    data = [
+        "//tools/nvidia_driver_differ:driver_ast_parser",
+        "@nvidia_driver_sources//:BUILD.bazel",
+        "@nvidia_driver_sources//:headers",
+    ],
+    env = {"NVIDIA_DRIVER_SOURCES": "$(rootpath @nvidia_driver_sources//:BUILD.bazel)"},
     deps = [
         ":nvproxy",
         "//pkg/abi/nvgpu",
         "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/test/testutil",
-        "//tools/gpu/drivers",
         "//tools/nvidia_driver_differ/parser",
+    ],
+)
+
+go_test(
+    name = "nvproxy_driver_checksum_test",
+    size = "large",
+    srcs = ["nvproxy_driver_checksum_test.go"],
+    # Wildcards must not select this test: it downloads about 20 GB of driver
+    # installers. The unit-tests configuration in .bazelrc selects it by name.
+    tags = [
+        "manual",
+        "requires-network",
+    ],
+    deps = [
+        ":nvproxy",
+        "//pkg/sentry/devices/nvproxy/nvconf",
+        "//tools/gpu/drivers",
     ],
 )
