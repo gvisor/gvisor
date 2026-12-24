@@ -285,7 +285,10 @@ type restorer struct {
 // restoreSubcontainer restores a subcontainer.
 // It returns whether this started the kernel.
 func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
-	containerName := r.registerContainer(l, spec, cid)
+	containerName, err := r.registerContainer(l, spec, cid)
+	if err != nil {
+		return false, err
+	}
 	info := &containerInfo{
 		cid:               cid,
 		containerName:     containerName,
@@ -304,27 +307,34 @@ func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l 
 // the lowest unnamed container name in the checkpoint that is not yet taken.
 //
 // +checklocksexclude:l.mu
-func (r *restorer) registerContainer(l *Loader, spec *specs.Spec, cid string) string {
+func (r *restorer) registerContainer(l *Loader, spec *specs.Spec, cid string) (string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	if _, err := l.findProcessLocked(execID{cid: cid}); err != nil {
+		return "", err
+	}
 	if specutils.ContainerName(spec) != "" {
-		return l.registerContainerLocked(spec, cid)
+		return l.registerContainerLocked(spec, cid), nil
+	}
+	taken, err := l.containerSpecsLocked()
+	if err != nil {
+		return "", err
 	}
 	var free []int
 	for name := range r.checkpointedSpecs {
 		if n, ok := unnamedContainerNumber(name); ok {
-			if _, taken := l.containerIDs[name]; !taken {
+			if _, ok := taken[name]; !ok {
 				free = append(free, n)
 			}
 		}
 	}
 	if len(free) == 0 {
-		return l.registerContainerLocked(spec, cid)
+		return l.registerContainerLocked(spec, cid), nil
 	}
 	containerName := unnamedContainerPrefix + strconv.Itoa(slices.Min(free))
 	l.registerContainerNameLocked(spec, cid, containerName)
-	return containerName
+	return containerName, nil
 }
 
 // restoreContainerInfo restores a container.
@@ -380,7 +390,11 @@ func (r *restorer) restore(l *Loader) error {
 
 	// Validate the container specs to ensure they did not meaningfully change
 	// between checkpoint and restore.
-	if err := specutils.RestoreValidateSpec(r.checkpointedSpecs, l.GetContainerSpecs(), l.root.conf); err != nil {
+	containerSpecs, err := l.GetContainerSpecs()
+	if err != nil {
+		return err
+	}
+	if err := specutils.RestoreValidateSpec(r.checkpointedSpecs, containerSpecs, l.root.conf); err != nil {
 		return fmt.Errorf("failed to handle restore spec validation: %w", err)
 	}
 	if l.root.conf.Network != config.NetworkSandbox && l.root.conf.Network != config.NetworkNone && l.root.conf.Network != config.NetworkHost {
@@ -476,6 +490,15 @@ func (r *restorer) restore(l *Loader) error {
 		l.mu.Unlock()
 	})
 	defer cu.Clean()
+	// A container could be destroyed while the restore waited for the others, and
+	// its ID can belong to a new one, which has another spec or none. The image
+	// can have tasks of the destroyed container, so do not go on without it. From
+	// here on, l.mu keeps the containers in place.
+	for _, cont := range r.containers {
+		if ep, ok := l.processes[execID{cid: cont.cid}]; !ok || ep.spec != cont.spec {
+			return fmt.Errorf("container %q (name: %q) was destroyed during the restore", cont.cid, cont.containerName)
+		}
+	}
 	if err := l.installSeccompFilters(hostFS); err != nil {
 		return err
 	}
@@ -547,11 +570,11 @@ func (r *restorer) restore(l *Loader) error {
 	}
 	cleanMnts.Release()
 
-	ctx, err = r.prepareNvproxyRestoreContextLocked(ctx, l)
+	ctx, err = r.prepareNvproxyRestoreContext(ctx, l, containerSpecs)
 	if err != nil {
 		return err
 	}
-	ctx, err = r.prepareTPURestoreContextLocked(ctx, l)
+	ctx, err = r.prepareTPURestoreContext(ctx, l, containerSpecs)
 	if err != nil {
 		return err
 	}
@@ -607,6 +630,11 @@ func (r *restorer) restore(l *Loader) error {
 	l.root.procArgs = kernel.CreateProcessArgs{}
 	l.sandboxID = l.root.cid
 
+	containerIDs := make(map[string]string, len(r.containers))
+	for _, cont := range r.containers {
+		containerIDs[cont.containerName] = cont.cid
+	}
+
 	// Update all tasks in the system with:
 	// 1. their respective new container IDs.
 	// 2. the new hostname and domainname.
@@ -614,9 +642,9 @@ func (r *restorer) restore(l *Loader) error {
 	for _, task := range l.k.TaskSet().Root.Tasks() {
 		oldCid := task.ContainerID()
 		name := l.k.ContainerName(oldCid)
-		newCid, ok := l.containerIDs[name]
+		newCid, ok := containerIDs[name]
 		if !ok {
-			return fmt.Errorf("unable to remap task with CID %q (name: %q). Available names: %v", task.ContainerID(), name, l.containerIDs)
+			return fmt.Errorf("unable to remap task with CID %q (name: %q). Available names: %v", task.ContainerID(), name, containerIDs)
 		}
 		task.RestoreContainerID(newCid)
 
@@ -629,10 +657,6 @@ func (r *restorer) restore(l *Loader) error {
 	}
 
 	// Rebuild `processes` map with containers' root process from the restored kernel.
-	specsByCID := make(map[string]*specs.Spec, len(l.containerIDs))
-	for name, cid := range l.containerIDs {
-		specsByCID[cid] = l.containerSpecs[name]
-	}
 	for _, tg := range l.k.RootPIDNamespace().ThreadGroups() {
 		// Find all container init processes. A process with no parent is not
 		// enough: in a sandbox with no root container, orphans have none.
@@ -643,7 +667,7 @@ func (r *restorer) restore(l *Loader) error {
 				return fmt.Errorf("unable to find container root process with CID %q, processes: %v", cid, l.processes)
 			}
 			proc.tg = tg
-			l.restoreNamespacePathsLocked(proc, specsByCID[cid], cid == l.root.cid)
+			l.restoreNamespacePathsLocked(proc, cid == l.root.cid)
 		}
 	}
 
@@ -659,10 +683,10 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	}
 
-	l.k.RestoreContainerMapping(l.containerIDs)
-	for cid, spec := range specsByCID {
-		if spec != nil && spec.Process != nil {
-			l.k.SetContainerEnv(cid, spec.Process.Env)
+	l.k.RestoreContainerMapping(containerIDs)
+	for eid, ep := range l.processes {
+		if ep.spec != nil && ep.spec.Process != nil {
+			l.k.SetContainerEnv(eid.cid, ep.spec.Process.Env)
 		}
 	}
 	l.k.SetSaver(l)
@@ -697,13 +721,13 @@ func (r *restorer) restore(l *Loader) error {
 // namespaces of the restored container proc by path.
 //
 // +checklocks:l.mu
-func (l *Loader) restoreNamespacePathsLocked(proc *execProcess, spec *specs.Spec, isRoot bool) {
-	if ns, ok := specutils.GetNS(specs.PIDNamespace, spec); ok && !isRoot && proc.pidns == nil {
+func (l *Loader) restoreNamespacePathsLocked(proc *execProcess, isRoot bool) {
+	if ns, ok := specutils.GetNS(specs.PIDNamespace, proc.spec); ok && !isRoot && proc.pidns == nil {
 		proc.pidnsPath = ns.Path
 		proc.pidns = proc.tg.PIDNamespace()
 		proc.pidns.IncRef()
 	}
-	if ns, ok := specutils.GetNS(specs.CgroupNamespace, spec); ok {
+	if ns, ok := specutils.GetNS(specs.CgroupNamespace, proc.spec); ok {
 		proc.cgroupnsPath = ns.Path
 	}
 }
@@ -902,6 +926,8 @@ func (l *Loader) save(o *controlapi.SaveOpts) error {
 }
 
 // saveWithOpts saves the kernel with the given options.
+//
+// +checklocksexclude:l.imageMu
 func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (err error) {
 	// Fully serialize save operations, including post-save cleanup. See
 	// Loader.saveMu.
@@ -942,7 +968,6 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	if saveOpts.Metadata == nil {
 		saveOpts.Metadata = make(map[string]string)
 	}
-	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(l.containerCount())
 
 	// Save runsc version.
 	saveOpts.Metadata[VersionKey] = version.Version()
@@ -956,25 +981,59 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	// Save the sandbox's CPU features.
 	saveOpts.Metadata[sentryapi.CPUFeaturesKey] = strings.Join(l.k.FeatureSet().FeatureNames(), ",")
 
-	// Save container specs.
-	specsStr, err := specutils.ConvertSpecsToString(l.GetContainerSpecs())
-	if err != nil {
-		return err
-	}
-	saveOpts.Metadata[ContainerSpecsKey] = specsStr
-
 	// Save start time of the runsc process.
 	saveOpts.StartTime = starttime.Get()
 
-	if err := l.setNvproxyDeviceRemapMetadata(saveOpts); err != nil {
+	// Check the names already here, so that PreSave does not stop devices for a
+	// save that can't succeed.
+	containerSpecs, err := l.GetContainerSpecs()
+	if err != nil {
 		return err
 	}
-	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
+	if err := l.setNvproxyDeviceRemapMetadata(saveOpts, containerSpecs); err != nil {
+		return err
+	}
+	if err := l.setTPUDeviceRemapMetadata(saveOpts, containerSpecs); err != nil {
 		return err
 	}
 
 	defer l.stopIfKilled()
-	return control.Save(l.k, l.watchdog, saveOpts, execOpts)
+	// PreSave can run a binary in a container. Do not lock imageMu yet, so that
+	// the container can still be destroyed if the binary hangs.
+	if err := control.PreSave(l.k, saveOpts, execOpts); err != nil {
+		return err
+	}
+
+	l.imageMu.Lock()
+	if err := l.setContainerMetadata(saveOpts); err != nil {
+		l.imageMu.Unlock()
+		// The sandbox keeps running, so undo PreSave.
+		return errors.Join(err, control.PostResume(l.k, nil /* timeline */))
+	}
+	defer l.imageMu.Unlock()
+	return saveOpts.Save(l.k.SupervisorContext(), l.k, l.watchdog)
+}
+
+// setContainerMetadata records the containers that a restore waits for. imageMu
+// keeps others from starting before the image is written. The device metadata
+// is older, because PreSave can close the devices that it needs: a container
+// that started since is missing from it, and one that was destroyed since is
+// still in it.
+//
+// +checklocks:l.imageMu
+// +checklocksexclude:l.mu
+func (l *Loader) setContainerMetadata(saveOpts *state.SaveOpts) error {
+	containerSpecs, err := l.GetContainerSpecs()
+	if err != nil {
+		return err
+	}
+	specsStr, err := specutils.ConvertSpecsToString(containerSpecs)
+	if err != nil {
+		return err
+	}
+	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(len(containerSpecs))
+	saveOpts.Metadata[ContainerSpecsKey] = specsStr
+	return nil
 }
 
 // resume runs post checkpoint resume work.

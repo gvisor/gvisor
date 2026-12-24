@@ -18,7 +18,6 @@ package boot
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"net/netip"
 	"os"
 	"runtime"
@@ -284,8 +283,23 @@ type Loader struct {
 	// (Kernel.BeforeResume) runs outside Kernel.extMu, so save N's cleanup can
 	// clear state that save N+1's in-progress Kernel.SaveTo has just set up.
 	//
-	// Lock order: saveMu is taken before mu.
+	// Lock order: saveMu is taken before imageMu.
 	saveMu sync.Mutex
+
+	// imageMu keeps container operations out of a kernel image. It is locked for
+	// writing while the image is written, and for reading by operations that
+	// start, destroy or change a running container. Otherwise, the image can
+	// contain a half-started container, or references that nothing releases
+	// after a restore.
+	//
+	// Do not hold it while waiting for a client or for a running application,
+	// for example to copy a file to a client's pipe: that could block saves
+	// forever, and a waiting save blocks all operations that take this lock.
+	// Waiting for killed tasks to exit is fine.
+	//
+	// Lock order: imageMu is taken before mu, so that calls that need only mu,
+	// such as state queries, do not wait for the image.
+	imageMu sync.RWMutex
 
 	// mu guards the fields below.
 	mu sync.Mutex
@@ -313,29 +327,11 @@ type Loader struct {
 	// +checklocks:mu
 	processes map[execID]*execProcess
 
-	// containerIDs store container names and IDs to assist with restore and container
-	// naming when user didn't provide one.
-	//
-	// Mapping: name -> cid.
-	// +checklocks:mu
-	containerIDs map[string]string
-
-	// containerSpecs stores container specs for each container in sandbox.
-	//
-	// Mapping: name -> spec.
-	// +checklocks:mu
-	containerSpecs map[string]*specs.Spec
-
 	// nextUnnamed is the number added to the name of the next container
 	// registered without a name.
 	//
 	// +checklocks:mu
 	nextUnnamed int
-
-	// failedToStart is a set of container IDs that failed to start.
-	//
-	// +checklocks:mu
-	failedToStart map[string]struct{}
 
 	// hostFS is the access to the host filesystem that the seccomp filters
 	// allow.
@@ -365,9 +361,11 @@ type Loader struct {
 	// so at most one resumeOp is active.
 	// +checklocks:mu
 	resumeOp *resumeOp
-	// resumeDisabled stops new checkpoint resume work during Destroy.
+	// destroyed is set by Destroy. It stops new checkpoint resume work and
+	// container starts.
+	//
 	// +checklocks:mu
-	resumeDisabled bool
+	destroyed bool
 
 	// savings contains the restore savings (eg CPU and wall time saved).
 	//
@@ -446,6 +444,19 @@ type execProcess struct {
 	// tg will be nil for containers that haven't started yet.
 	tg *kernel.ThreadGroup
 
+	// containerName is the name of the container. It is set together with spec.
+	//
+	// It is protected by Loader.mu, and has no annotation because an execProcess
+	// can't name its Loader.
+	containerName string
+
+	// spec is the spec of the container that this is the init process of. It is
+	// nil for an exec, and for a container that was not started or restored.
+	//
+	// It is protected by Loader.mu, and has no annotation because an execProcess
+	// can't name its Loader.
+	spec *specs.Spec
+
 	// tty will be nil if the process is not attached to a terminal.
 	tty *host.TTYFileDescription
 
@@ -453,13 +464,12 @@ type execProcess struct {
 	pidnsPath string
 
 	// pidns is the PID namespace that pidnsPath refers to. It is set together
-	// with pidnsPath and holds a reference that is released when this
-	// execProcess is removed from Loader.processes (or by Loader.Destroy).
+	// with pidnsPath and holds a reference that is released when the start of the
+	// container fails, or when this execProcess is removed from Loader.processes
+	// (or by Loader.Destroy).
 	//
 	// Containers joining a PID namespace look this up instead of deriving it
-	// from tg, which is nil until the container actually starts. Keeping the
-	// namespace here means the mapping stays valid even if the container that
-	// created it never starts, and that the namespace is not leaked.
+	// from tg.
 	//
 	// Invariant: pidns is non-nil whenever pidnsPath has been set.
 	pidns *kernel.PIDNamespace
@@ -471,6 +481,13 @@ type execProcess struct {
 	// TTY file is passed during container create and must be saved until
 	// container start.
 	hostTTY *fd.FD
+
+	// failedToStart is true if the process is the init process of a container
+	// that failed to start.
+	//
+	// It is protected by Loader.mu, and has no annotation because an execProcess
+	// can't name its Loader.
+	failedToStart bool
 }
 
 // releasePIDNamespace drops the PID namespace reference held by ep, if any.
@@ -729,9 +746,6 @@ func New(args Args) (*Loader, error) {
 		cpuQuota:              args.CPUQuota,
 		cpuPeriod:             args.CPUPeriod,
 		hostTHP:               args.HostTHP,
-		containerIDs:          make(map[string]string),
-		containerSpecs:        make(map[string]*specs.Spec),
-		failedToStart:         make(map[string]struct{}),
 		saveFDs:               args.SaveFDs,
 		saveCheckpointGofer:   args.SaveCheckpointGofer,
 		fsSaveFDs:             args.FSSaveFDs,
@@ -1199,8 +1213,9 @@ func (l *Loader) Destroy() {
 		l.cgroup2Mount.DecRef(ctx)
 		l.cgroup2Mount = nil
 	}
-	// Stop new checkpoint resumes, so that lastResume stays the last one.
-	l.resumeDisabled = true
+	// This also stops new checkpoint resumes, so that lastResume stays the last
+	// one.
+	l.destroyed = true
 	lastResume := l.resumeOp
 	l.mu.Unlock()
 
@@ -1668,7 +1683,7 @@ func (l *Loader) run() error {
 				tg  *kernel.ThreadGroup
 				err error
 			)
-			tg, ep.tty, err = l.createContainerProcess(&l.root)
+			tg, ep.tty, err = l.createContainerProcess(ep, &l.root)
 			if err != nil {
 				return err
 			}
@@ -1796,19 +1811,38 @@ func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
 // the newly created process. Used FDs are either closed or released. It's safe
 // for the caller to close any remaining files upon return.
 //
+// +checklocksexclude:l.imageMu
 // +checklocksexclude:l.mu
 func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf, rootfsUpperTarFD *fd.FD) error {
+	l.imageMu.RLock()
+	defer l.imageMu.RUnlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-
-	cu := cleanup.Make(func() {
-		l.failedToStart[cid] = struct{}{} // +checklocksignore: l.mu is locked above
-	})
-	defer cu.Clean()
 
 	ep := l.processes[execID{cid: cid}]
 	if ep == nil {
 		return fmt.Errorf("trying to start a deleted container %q", cid)
+	}
+	// The entry of a sandbox with no root container has no thread group.
+	if ep.tg != nil || cid == l.sandboxID {
+		return fmt.Errorf("container %q was already started", cid)
+	}
+	// If the start fails, reset ep, so that a retry begins with a new entry. Only
+	// the failure stays, and the TTY if the start did not take it. The runsc
+	// command does not retry, because the container is reported as stopped, but
+	// another client can.
+	cu := cleanup.Make(func() {
+		ep.releasePIDNamespace(l.k.SupervisorContext())
+		*ep = execProcess{hostTTY: ep.hostTTY, failedToStart: true}
+	})
+	defer cu.Clean()
+	ep.failedToStart = false
+
+	// Destroy released the PID namespaces and shared mounts that a start uses.
+	// It can run before a start that waited for a save, because the sandbox
+	// exits after a save that does not resume.
+	if l.destroyed {
+		return errLoaderDestroyed
 	}
 
 	if err := l.checkSubcontainerHostFSAccess(conf, spec, goferMountConfs, devGoferFD != nil, cid); err != nil {
@@ -1850,15 +1884,14 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 			log.Warningf("PID namespace %q not found, running in new PID namespace", ns.Path)
 			pidns = l.k.RootPIDNamespace().NewChild(l.k.SupervisorContext(), l.k, l.k.RootUserNamespace())
 		}
-		// Publish the namespace, not just the path, so that containers joining it
-		// do not depend on this container ever starting.
+		// Set the namespace together with the path, for containers joining it.
 		ep.pidnsPath = ns.Path
 		ep.pidns = pidns
 	} else {
 		pidns = l.k.RootPIDNamespace()
 	}
 
-	containerName := l.registerContainerLocked(spec, cid)
+	containerName := l.newContainerNameLocked(spec)
 	l.k.RegisterContainerName(cid, containerName)
 	info := &containerInfo{
 		cid:                cid,
@@ -1902,10 +1935,13 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		})
 	}
 
-	ep.tg, ep.tty, err = l.createContainerProcess(info)
+	ep.tg, ep.tty, err = l.createContainerProcess(ep, info)
 	if err != nil {
 		return err
 	}
+	// A restore waits for every container that was registered at the save, so
+	// register it only now that its process exists.
+	l.registerContainerNameLocked(spec, cid, containerName)
 
 	if seccheck.Global.Enabled(seccheck.PointContainerStart) {
 		evt := pb.Start{
@@ -1933,8 +1969,14 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	return nil
 }
 
+// createContainerProcess creates the init process of the container info, whose
+// entry in l.processes is ep.
+//
 // +checklocks:l.mu
-func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGroup, *host.TTYFileDescription, error) {
+func (l *Loader) createContainerProcess(
+	ep *execProcess,
+	info *containerInfo,
+) (*kernel.ThreadGroup, *host.TTYFileDescription, error) {
 	// Create the FD map, which will set stdin, stdout, and stderr.
 	ctx := info.procArgs.NewContext(l.k)
 	fdTable, ttyFile, err := createFDTable(ctx, info.spec.Process.Terminal, info.stdioFDs, info.passFDs, info.spec.Process.User, info.containerName)
@@ -1974,7 +2016,16 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	if len(info.goferFDs) < 1 {
 		return nil, nil, fmt.Errorf("rootfs gofer FD not found")
 	}
-	l.startGoferMonitor(info)
+	monitorFD, err := dupMonitoredGoferFD(info)
+	if err != nil {
+		return nil, nil, err
+	}
+	monitorCleanup := cleanup.Make(func() {
+		if monitorFD != nil {
+			_ = monitorFD.Close() // Nothing was written to it.
+		}
+	})
+	defer monitorCleanup.Clean()
 
 	if l.root.cid == l.sandboxID {
 		if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
@@ -2003,14 +2054,22 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	// We can share l.sharedMounts with containerMounter since l.mu is locked.
 	// Hence, mntr must only be used within this function (while l.mu is locked).
 	mntr := l.newContainerMounter(info)
-	if err := setupContainerVFS(ctx, info, mntr, &info.procArgs); err != nil {
-		return nil, nil, err
-	}
 	defer func() {
 		for cg := range info.procArgs.InitialCgroups {
 			cg.Dentry.DecRef(ctx)
 		}
 	}()
+	// A mount namespace that nothing releases would be in every later image, and
+	// its gofer mounts can't be restored without this container.
+	mountNSCleanup := cleanup.Make(func() {
+		if mountNS := info.procArgs.MountNamespace; mountNS != nil {
+			mountNS.DecRef(ctx)
+		}
+	})
+	defer mountNSCleanup.Clean()
+	if err := setupContainerVFS(ctx, info, mntr, &info.procArgs); err != nil {
+		return nil, nil, err
+	}
 
 	// Add the HOME environment variable if it is not already set.
 	info.procArgs.Envv, err = user.MaybeAddExecUserHome(ctx, info.procArgs.MountNamespace,
@@ -2028,17 +2087,22 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 		}
 	}
 
+	// Build the filter before the process exists, because nothing removes the
+	// process if a later step fails. Adding the filter can't fail: one filter
+	// is always smaller than the limit for all filters of a task.
+	filter, err := buildOCISeccompFilter(info.conf, info.spec)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	// Create and start the new process.
+	mountNSCleanup.Release() // CreateProcess takes the reference.
 	tg, _, err := l.k.CreateProcess(info.procArgs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating process: %w", err)
 	}
 
 	// Install seccomp filters with the new task if there are any.
-	filter, err := buildOCISeccompFilter(info.conf, info.spec)
-	if err != nil {
-		return nil, nil, err
-	}
 	if filter != nil {
 		task := tg.Leader()
 		// NOTE: It seems Flags are ignored by runc so we ignore them too.
@@ -2048,13 +2112,25 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 		info.procArgs.StartupTimeline.Reached("OCI seccomp filters applied")
 	}
 
+	// Start the monitor only now that nothing can fail. A retry of a failed start
+	// has the same execProcess, so a monitor that the failed start left behind
+	// could kill its processes.
+	if monitorFD != nil {
+		closeMonitorFD := monitorCleanup.Release()
+		go func() {
+			defer closeMonitorFD()
+			l.monitorGofer(info.cid, ep, monitorFD.FD())
+		}()
+	}
+
 	return tg, ttyFile, nil
 }
 
-// startGoferMonitor runs a goroutine to monitor gofer's health. It polls on
-// the gofer FD looking for disconnects, and kills the container processes if
-// the gofer connection disconnects.
-func (l *Loader) startGoferMonitor(info *containerInfo) {
+// dupMonitoredGoferFD returns a duplicate of the FD of a gofer connection that
+// lasts as long as the container, or nil if there is none. It must be called
+// before the mounts take the FDs: they can close them at any time, and another
+// file can then get the number.
+func dupMonitoredGoferFD(info *containerInfo) (*fd.FD, error) {
 	// We need to pick a suitable gofer connection that is expected to be alive
 	// for the entire container lifecycle. Only the following can be used:
 	// 1. Rootfs gofer connection
@@ -2069,15 +2145,23 @@ func (l *Loader) startGoferMonitor(info *containerInfo) {
 	}
 	if goferFD < 0 {
 		log.Warningf("could not find a suitable gofer FD to monitor")
-		return
+		return nil, nil
 	}
-	go l.monitorGofer(info.cid, goferFD)
+	dup, err := unix.Dup(goferFD)
+	if err != nil {
+		return nil, fmt.Errorf("duplicating the gofer FD to monitor: %w", err)
+	}
+	return fd.New(dup), nil
 }
 
 // monitorGofer waits for goferFD to disconnect and kills cid's processes if
-// any task in cid has not yet begun exiting. It returns true if SIGKILL was
-// sent (for testing).
-func (l *Loader) monitorGofer(cid string, goferFD int) bool {
+// any task in cid has not yet begun exiting. It does nothing if ep is not the
+// init process of cid anymore: a new container can have the ID of a destroyed
+// one. It returns true if SIGKILL was sent (for testing).
+//
+// +checklocksexclude:l.imageMu
+// +checklocksexclude:l.mu
+func (l *Loader) monitorGofer(cid string, ep *execProcess, goferFD int) bool {
 	log.Debugf("Monitoring gofer health for container %q", cid)
 	events := []unix.PollFd{
 		{
@@ -2094,9 +2178,18 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
 	}
 
-	tg, err := l.threadGroupFromID(execID{cid: cid})
-	if tg == nil {
-		log.Debugf("Gofer socket disconnected for container %q, no running thread group (%v); skipping SIGKILL", cid, err)
+	// Hold the locks until the signal is sent, so that it can't reach a new
+	// container with the same ID.
+	l.imageMu.RLock()
+	defer l.imageMu.RUnlock()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.processes[execID{cid: cid}] != ep {
+		log.Debugf("Gofer socket disconnected for destroyed container %q; skipping SIGKILL", cid)
+		return false
+	}
+	if ep.tg == nil {
+		log.Debugf("Gofer socket disconnected for container %q, no running thread group; skipping SIGKILL", cid)
 		return false
 	}
 	if !l.k.HasNonExitingContainerTasks(cid) {
@@ -2113,8 +2206,11 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 // destroySubcontainer stops a container if it is still running and cleans up
 // its filesystem.
 //
+// +checklocksexclude:l.imageMu
 // +checklocksexclude:l.mu
 func (l *Loader) destroySubcontainer(cid string) error {
+	l.imageMu.RLock()
+	defer l.imageMu.RUnlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -2149,7 +2245,6 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	}
 	// Cleanup the device gofer.
 	l.k.RemoveDevGofer(l.k.ContainerName(cid))
-	l.unregisterContainerLocked(cid)
 
 	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
 		l.removeContainerCgroup2(cid)
@@ -2159,17 +2254,21 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	return nil
 }
 
+// +checklocksexclude:l.imageMu
 // +checklocksexclude:l.mu
 func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
+	l.imageMu.RLock()
+	defer l.imageMu.RUnlock()
 	// Hold the lock for the entire operation to ensure that exec'd process is
 	// added to 'processes' in case it races with destroyContainer().
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: args.ContainerID})
+	ep, err := l.findProcessLocked(execID{cid: args.ContainerID})
 	if err != nil {
 		return 0, err
 	}
+	tg := ep.tg
 	if tg == nil {
 		return 0, fmt.Errorf("container %q not started", args.ContainerID)
 	}
@@ -2210,12 +2309,7 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 		}
 	}
 
-	containerName := l.k.ContainerName(args.ContainerID)
-	spec := l.containerSpecs[containerName]
-	if spec == nil {
-		return 0, fmt.Errorf("container %q spec not found", args.ContainerID)
-	}
-
+	spec := ep.spec
 	args.Limits, err = createLimitSet(spec, specutils.TPUProxyEnabled(spec, l.root.conf))
 	if err != nil {
 		return 0, fmt.Errorf("creating limits: %w", err)
@@ -2249,16 +2343,28 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 // +checklocksexclude:l.mu
 func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 	l.mu.Lock()
-	state := l.state
-	if state == restoringUnstarted {
-		log.Infof("Waiting for the container to restore, CID: %q", cid)
-		l.restoreDone.Wait()
+	eid := execID{cid: cid}
+	ep, err := l.findProcessLocked(eid)
+	if err != nil {
 		l.mu.Unlock()
-		log.Infof("Restore is completed, trying to wait for container %q again.", cid)
-		return l.waitContainer(cid, waitStatus)
+		// The container does not exist.
+		return err
 	}
+	if l.state == restoringUnstarted {
+		log.Infof("Waiting for the container to restore, CID: %q", cid)
+		for l.state == restoringUnstarted {
+			l.restoreDone.Wait()
+		}
+		// A new container can have the ID of a destroyed one.
+		if l.processes[eid] != ep {
+			l.mu.Unlock()
+			return fmt.Errorf("container %q was destroyed during the restore", cid)
+		}
+		log.Infof("Restore is completed, waiting for container %q.", cid)
+	}
+	state, tg := l.state, ep.tg
+	l.mu.Unlock()
 	if l.noRootContainer.enabled && cid == l.sandboxID {
-		l.mu.Unlock()
 		// Status 1 if restore failed, else 0 once the sandbox stops.
 		if state != restoreFailed {
 			l.noRootContainer.waitExit()
@@ -2271,12 +2377,6 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 			*waitStatus = 1
 		}
 		return nil
-	}
-	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
-	l.mu.Unlock()
-	if err != nil {
-		// The container does not exist.
-		return err
 	}
 	if tg == nil {
 		// The container has not been started.
@@ -2373,7 +2473,7 @@ func (l *Loader) waitRestoreIfInProgress() error {
 // +checklocksexclude:l.mu
 func (l *Loader) startAsyncResume() error {
 	l.mu.Lock()
-	if l.resumeDisabled {
+	if l.destroyed {
 		l.mu.Unlock()
 		return errLoaderDestroyed
 	}
@@ -2389,16 +2489,16 @@ func (l *Loader) startAsyncResume() error {
 func (l *Loader) waitResumeForSave() error {
 	l.mu.Lock()
 	op := l.resumeOp
-	disabled := l.resumeDisabled
+	disabled := l.destroyed
 	l.mu.Unlock()
 	if op != nil {
 		<-op.done
 		if op.err != nil {
 			return op.err
 		}
-		// Recheck resumeDisabled in case Destroy ran while waiting.
+		// Recheck destroyed in case Destroy ran while waiting.
 		l.mu.Lock()
-		disabled = l.resumeDisabled
+		disabled = l.destroyed
 		l.mu.Unlock()
 	}
 	if disabled {
@@ -2434,7 +2534,10 @@ func (l *Loader) waitPID(tgid kernel.ThreadID, cid string, waitStatus *uint32) e
 		*waitStatus = ws
 
 		l.mu.Lock()
-		delete(l.processes, eid)
+		// A new container can have the same ID, and a process with the same PID.
+		if ep, ok := l.processes[eid]; ok && ep.tg == execTG {
+			delete(l.processes, eid)
+		}
 		log.Debugf("updated processes (removal): %v", l.processes)
 		l.mu.Unlock()
 		return nil
@@ -3100,35 +3203,35 @@ const unnamedContainerPrefix = "__no_name_"
 
 // +checklocks:l.mu
 func (l *Loader) registerContainerLocked(spec *specs.Spec, cid string) string {
-	containerName := specutils.ContainerName(spec)
-	if len(containerName) == 0 {
-		containerName = unnamedContainerPrefix + strconv.Itoa(l.nextUnnamed)
-	}
+	containerName := l.newContainerNameLocked(spec)
 	l.registerContainerNameLocked(spec, cid, containerName)
 	return containerName
 }
 
-// registerContainerNameLocked registers container cid under containerName.
+// newContainerNameLocked returns the name in spec, or an unused name if it has
+// none.
+//
+// +checklocks:l.mu
+func (l *Loader) newContainerNameLocked(spec *specs.Spec) string {
+	if containerName := specutils.ContainerName(spec); containerName != "" {
+		return containerName
+	}
+	containerName := unnamedContainerPrefix + strconv.Itoa(l.nextUnnamed)
+	l.nextUnnamed++
+	return containerName
+}
+
+// registerContainerNameLocked registers container cid, which is in l.processes,
+// under containerName.
 //
 // +checklocks:l.mu
 func (l *Loader) registerContainerNameLocked(spec *specs.Spec, cid, containerName string) {
 	if n, ok := unnamedContainerNumber(containerName); ok && n >= l.nextUnnamed {
 		l.nextUnnamed = n + 1
 	}
-	l.containerIDs[containerName] = cid
-	l.containerSpecs[containerName] = spec
-}
-
-// unregisterContainerLocked forgets container cid, unless its name already
-// belongs to another container.
-//
-// +checklocks:l.mu
-func (l *Loader) unregisterContainerLocked(cid string) {
-	containerName := l.k.ContainerName(cid)
-	if l.containerIDs[containerName] == cid {
-		delete(l.containerIDs, containerName)
-		delete(l.containerSpecs, containerName)
-	}
+	ep := l.processes[execID{cid: cid}]
+	ep.containerName = containerName
+	ep.spec = spec
 }
 
 // unnamedContainerNumber returns the number in a name given to a container
@@ -3153,10 +3256,7 @@ func (l *Loader) containerRuntimeState(cid string) sentryapi.ContainerRuntimeSta
 		return sentryapi.RuntimeStateStopped
 	}
 	if exec.tg == nil {
-		if l.state == restoreFailed {
-			return sentryapi.RuntimeStateStopped
-		}
-		if _, ok := l.failedToStart[cid]; ok {
+		if l.state == restoreFailed || exec.failedToStart {
 			return sentryapi.RuntimeStateStopped
 		}
 		// Container has no thread group assigned, so it has not started yet.
@@ -3170,13 +3270,40 @@ func (l *Loader) containerRuntimeState(cid string) sentryapi.ContainerRuntimeSta
 	return sentryapi.RuntimeStateStopped
 }
 
-// GetContainerSpecs returns a copy of the container specs map.
+// errDuplicateContainerName is returned for containers that a checkpoint can't
+// tell apart.
+var errDuplicateContainerName = errors.New("two containers have the same name")
+
+// GetContainerSpecs returns the specs of all containers that were started or
+// restored, by container name. It fails if two of them have the same name.
 //
 // +checklocksexclude:l.mu
-func (l *Loader) GetContainerSpecs() map[string]*specs.Spec {
+func (l *Loader) GetContainerSpecs() (map[string]*specs.Spec, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return maps.Clone(l.containerSpecs)
+	return l.containerSpecsLocked()
+}
+
+// containerSpecsLocked returns the specs of all containers that were started or
+// restored, by container name. It fails if a name is not unique: a restore finds
+// the processes of a container by its name.
+//
+// +checklocks:l.mu
+func (l *Loader) containerSpecsLocked() (map[string]*specs.Spec, error) {
+	containerSpecs := make(map[string]*specs.Spec)
+	cids := make(map[string]string)
+	for eid, ep := range l.processes {
+		if ep.spec == nil {
+			continue
+		}
+		name := ep.containerName
+		if cid, ok := cids[name]; ok {
+			return nil, fmt.Errorf("%w: %q and %q are both named %q, delete one of them", errDuplicateContainerName, cid, eid.cid, name)
+		}
+		cids[name] = eid.cid
+		containerSpecs[name] = ep.spec
+	}
+	return containerSpecs, nil
 }
 
 // signalUnkillablePolicy maps the runsc config signal-unkillable policy

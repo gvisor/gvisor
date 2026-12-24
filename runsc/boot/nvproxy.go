@@ -48,12 +48,15 @@ const (
 // remapping after restore. This will constrain restore to needing the same
 // number of GPUs or more, so only do this if at least one GPU device file is
 // open, which is indicative of GPU usage.
-func (l *Loader) setNvproxyDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
+func (l *Loader) setNvproxyDeviceRemapMetadata(
+	saveOpts *state.SaveOpts,
+	containerSpecs map[string]*specs.Spec,
+) error {
 	if !nvproxy.AnyFrontendDevicesOpen(l.k.VFS()) {
 		return nil
 	}
 	ctx := l.k.SupervisorContext()
-	ids, err := getNvproxyDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs(), l.root.conf)
+	ids, err := getNvproxyDeviceRemapIDs(ctx, l.k, containerSpecs, l.root.conf)
 	if err != nil {
 		return fmt.Errorf("failed to get nvproxy device IDs: %w", err)
 	}
@@ -74,14 +77,17 @@ func (l *Loader) setNvproxyDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
 	return nil
 }
 
-// +checklocks:l.mu
-func (r *restorer) prepareNvproxyRestoreContextLocked(ctx context.Context, l *Loader) (context.Context, error) {
+func (r *restorer) prepareNvproxyRestoreContext(
+	ctx context.Context,
+	l *Loader,
+	containerSpecs map[string]*specs.Spec,
+) (context.Context, error) {
 	if idsJSON, ok := r.metadata[nvproxyDeviceRemapIDsKey]; ok {
 		var oldIDs []nvproxy.DeviceRemapID
 		if err := json.Unmarshal([]byte(idsJSON), &oldIDs); err != nil {
 			return ctx, fmt.Errorf("failed to unmarshal checkpointed nvproxy device IDs: %w", err)
 		}
-		newIDs, err := getNvproxyDeviceRemapIDs(ctx, l.k, l.containerSpecs, l.root.conf)
+		newIDs, err := getNvproxyDeviceRemapIDs(ctx, l.k, containerSpecs, l.root.conf)
 		if err != nil {
 			return ctx, fmt.Errorf("failed to get nvproxy device IDs: %w", err)
 		}
@@ -204,18 +210,21 @@ func nvidiaRegularDeviceMinorsFromGofer(ctx context.Context, devClient *devutil.
 //
 // +checklocks:l.mu
 func (l *Loader) createNvproxyDeviceFilesAfterRestore(ctx context.Context) {
-	for contName, spec := range l.containerSpecs {
+	for _, ep := range l.processes {
+		if ep.spec == nil {
+			continue
+		}
+		contName := ep.containerName
 		minorsMap := make(map[uint32]*devutil.GoferClient)
 		devClient := l.k.GetDevGoferClient(contName)
-		if _, err := collectContainerNvidiaRegularDevices(ctx, spec, l.root.conf, devClient, minorsMap); err != nil {
+		if _, err := collectContainerNvidiaRegularDevices(ctx, ep.spec, l.root.conf, devClient, minorsMap); err != nil {
 			log.Warningf("Failed to collect nvidia devices available to container %q after restore: %v", contName, err)
 			continue
 		}
 		if len(minorsMap) == 0 {
 			continue
 		}
-		ep, ok := l.processes[execID{cid: l.containerIDs[contName]}]
-		if !ok || ep.tg == nil {
+		if ep.tg == nil {
 			log.Warningf("Failed to find root process of container %q; not creating its nvidia device files", contName)
 			continue
 		}
