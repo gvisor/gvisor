@@ -17,6 +17,7 @@ package proc
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -36,15 +37,20 @@ const bufferSize = 32
 // inside the sandbox.
 var ExitCh = make(chan Exit, bufferSize)
 
+// lastRuntimeError returns the last error in the log of r as an error, or nil if
+// there is none. If the log cannot be read, it returns the reason. The result
+// wraps no other error: callers join it with the error of a runsc command, and
+// a missing log must not look like a missing runsc.
+//
 // TODO(mlaventure): move to runc package?
-func getLastRuntimeError(r *runsccmd.Runsc) (string, error) {
+func lastRuntimeError(r *runsccmd.Runsc) error {
 	if r.Log == "" {
-		return "", nil
+		return nil
 	}
 
 	f, err := os.OpenFile(r.Log, os.O_RDONLY, 0400)
 	if err != nil {
-		return "", err
+		return fmt.Errorf("open runsc log: %v", err)
 	}
 	defer f.Close()
 
@@ -60,14 +66,17 @@ func getLastRuntimeError(r *runsccmd.Runsc) (string, error) {
 	dec := json.NewDecoder(f)
 	for err = nil; err == nil; {
 		if err = dec.Decode(&log); err != nil && err != io.EOF {
-			return "", err
+			return fmt.Errorf("decode runsc log %s: %v", r.Log, err)
 		}
 		if log.Level == "error" {
 			errMsg = strings.TrimSpace(log.Msg)
 		}
 	}
 
-	return errMsg, nil
+	if errMsg == "" {
+		return nil
+	}
+	return fmt.Errorf("last error in runsc log: %s", errMsg)
 }
 
 func hasNoIO(r *CreateConfig) bool {

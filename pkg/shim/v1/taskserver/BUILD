@@ -30,6 +30,7 @@ go_library(
     srcs = ["server.go"],
     deps = [
         ":task_server_go_proto",
+        "@com_github_containerd_errdefs_pkg//errgrpc:go_default_library",
         "@com_github_containerd_ttrpc//:go_default_library",
     ],
 )

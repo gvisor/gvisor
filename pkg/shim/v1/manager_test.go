@@ -116,15 +116,30 @@ func TestManagerInfo(t *testing.T) {
 
 }
 
+// setStopContexts replaces deleteContext, cleanupContext and unmountRootfs for
+// the test.
+func setStopContexts(
+	t *testing.T,
+	del, cleanup func(context.Context) (context.Context, context.CancelFunc),
+	unmount func(string, int) error,
+) {
+	oldDelete, oldCleanup, oldUnmount := deleteContext, cleanupContext, unmountRootfs
+	t.Cleanup(func() { deleteContext, cleanupContext, unmountRootfs = oldDelete, oldCleanup, oldUnmount })
+	deleteContext, cleanupContext, unmountRootfs = del, cleanup, unmount
+}
+
+// expireSoon returns a context that ends after a short time.
+func expireSoon(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, 100*time.Millisecond)
+}
+
 func TestManagerStopBoundsWedgedRuntime(t *testing.T) {
 	for _, blocked := range []bool{false, true} {
 		t.Run(fmt.Sprintf("blocked-cleanup=%t", blocked), func(t *testing.T) {
-			oldTimeout, oldUnmount := stopRunscTimeout, unmountRootfs
-			stopRunscTimeout = 100 * time.Millisecond
 			dir := t.TempDir()
 			t.Chdir(dir)
 			fake := filepath.Join(dir, "fake-runsc")
-			if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec >/dev/null 2>&1\nexec sleep 60\n"), 0o755); err != nil {
+			if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec >/dev/null 2>&1\nexec sleep infinity\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			st := runsc.State{Options: runsc.Options{BinaryName: fake, Root: dir}, Rootfs: dir}
@@ -134,25 +149,30 @@ func TestManagerStopBoundsWedgedRuntime(t *testing.T) {
 			release, finished := make(chan struct{}), make(chan struct{})
 			mountErr := errors.New("injected-unmount-failure")
 			var calls atomic.Int32
-			unmountRootfs = func(path string, flags int) error {
+			// The time limit of a blocked cleanup ends when it blocks.
+			errCleanupTimeout := errors.New("injected-cleanup-timeout")
+			var endCleanup context.CancelCauseFunc
+			setStopContexts(t, expireSoon, func(ctx context.Context) (context.Context, context.CancelFunc) {
+				ctx, endCleanup = context.WithCancelCause(ctx)
+				return ctx, func() { endCleanup(nil) }
+			}, func(path string, flags int) error {
 				calls.Add(1)
 				defer close(finished)
 				if path != dir || flags != 0 {
 					return fmt.Errorf("unmount(%q, %d), want (%q, 0)", path, flags, dir)
 				}
 				if blocked {
+					endCleanup(errCleanupTimeout)
 					<-release
 				}
 				return mountErr
-			}
+			})
 			t.Cleanup(func() {
 				close(release)
 				if calls.Load() != 0 {
 					<-finished
 				}
-				stopRunscTimeout, unmountRootfs = oldTimeout, oldUnmount
 			})
-			start := time.Now()
 			status, err := (&manager{}).Stop(namespaces.WithNamespace(context.Background(), "test"), "test")
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("Stop error = %v, want deadline failure", err)
@@ -160,18 +180,15 @@ func TestManagerStopBoundsWedgedRuntime(t *testing.T) {
 			if calls.Load() != 1 {
 				t.Fatalf("timed-out Delete skipped cleanup: %d calls", calls.Load())
 			}
-			if !blocked && !errors.Is(err, mountErr) {
-				t.Fatalf("Stop lost cleanup error after Delete timeout: %v", err)
+			wantCleanupErr := mountErr
+			if blocked {
+				wantCleanupErr = errCleanupTimeout
+			}
+			if !errors.Is(err, wantCleanupErr) {
+				t.Fatalf("Stop error = %v, want also %v", err, wantCleanupErr)
 			}
 			if !status.ExitedAt.IsZero() || status.ExitStatus != 0 {
 				t.Fatalf("failed Stop reported success: %+v", status)
-			}
-			minimum := stopRunscTimeout
-			if blocked {
-				minimum *= 2
-			}
-			if elapsed := time.Since(start); elapsed < minimum || elapsed > 2*time.Second {
-				t.Fatalf("Stop returned after %v, want bounded runtime and cleanup waits", elapsed)
 			}
 		})
 	}
@@ -180,12 +197,10 @@ func TestManagerStopBoundsWedgedRuntime(t *testing.T) {
 func TestManagerStopPreservesCallerCancellation(t *testing.T) {
 	for _, deadline := range []bool{false, true} {
 		t.Run(fmt.Sprintf("deadline=%t", deadline), func(t *testing.T) {
-			oldTimeout, oldUnmount := stopRunscTimeout, unmountRootfs
-			stopRunscTimeout = time.Second
 			dir := t.TempDir()
 			t.Chdir(dir)
 			fake := filepath.Join(dir, "fake-runsc")
-			if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec >/dev/null 2>&1\nexec sleep 60\n"), 0o755); err != nil {
+			if err := os.WriteFile(fake, []byte("#!/bin/sh\nexec >/dev/null 2>&1\nexec sleep infinity\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			st := runsc.State{Options: runsc.Options{BinaryName: fake, Root: dir}, Rootfs: dir}
@@ -193,8 +208,7 @@ func TestManagerStopPreservesCallerCancellation(t *testing.T) {
 				t.Fatal(err)
 			}
 			var calls atomic.Int32
-			unmountRootfs = func(string, int) error { calls.Add(1); return nil }
-			t.Cleanup(func() { stopRunscTimeout, unmountRootfs = oldTimeout, oldUnmount })
+			setStopContexts(t, context.WithCancel, context.WithCancel, func(string, int) error { calls.Add(1); return nil })
 			ctx := namespaces.WithNamespace(context.Background(), "test")
 			want := errors.New("caller canceled teardown")
 			var cancel context.CancelFunc
@@ -208,21 +222,15 @@ func TestManagerStopPreservesCallerCancellation(t *testing.T) {
 				cancel = func() { timer.Stop(); cancelCause(want) }
 			}
 			defer cancel()
-			start := time.Now()
 			status, err := (&manager{}).Stop(ctx, "test")
 			if !errors.Is(err, want) || calls.Load() != 0 || !status.ExitedAt.IsZero() {
 				t.Fatalf("caller cancellation = %+v, %v, cleanup calls %d", status, err, calls.Load())
-			}
-			if time.Since(start) > 2*time.Second {
-				t.Fatal("Stop ignored caller cancellation")
 			}
 		})
 	}
 }
 
 func TestManagerStopBoundsBlockedUnmountAndReportsFailure(t *testing.T) {
-	oldTimeout, oldUnmount := stopRunscTimeout, unmountRootfs
-	stopRunscTimeout = 200 * time.Millisecond
 	dir := t.TempDir()
 	t.Chdir(dir)
 	fake := filepath.Join(dir, "successful-runsc")
@@ -236,20 +244,31 @@ func TestManagerStopBoundsBlockedUnmountAndReportsFailure(t *testing.T) {
 	release, finished := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	var finishOnce sync.Once
-	unmountRootfs = func(path string, flags int) error {
+	// The time limit of the first cleanup ends when it blocks. The second one
+	// waits for the first.
+	var endCleanup context.CancelCauseFunc
+	setStopContexts(t, context.WithCancel, func(ctx context.Context) (context.Context, context.CancelFunc) {
+		ctx, endCleanup = context.WithCancelCause(ctx)
+		return ctx, func() { endCleanup(nil) }
+	}, func(path string, flags int) error {
 		calls.Add(1)
 		defer finishOnce.Do(func() { close(finished) })
 		if path != dir || flags != 0 {
 			return fmt.Errorf("unmount(%q, %d), want (%q, 0)", path, flags, dir)
 		}
+		endCleanup(context.DeadlineExceeded)
 		<-release
 		return nil
-	}
+	})
 	unblock := sync.OnceFunc(func() { close(release) })
-	t.Cleanup(func() { unblock(); <-finished; stopRunscTimeout, unmountRootfs = oldTimeout, oldUnmount })
+	t.Cleanup(func() {
+		unblock()
+		if calls.Load() != 0 {
+			<-finished
+		}
+	})
 	ctx := namespaces.WithNamespace(context.Background(), "test")
 	for range 2 {
-		start := time.Now()
 		status, err := (&manager{}).Stop(ctx, "test")
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("Stop error = %v, want unmount timeout", err)
@@ -257,15 +276,14 @@ func TestManagerStopBoundsBlockedUnmountAndReportsFailure(t *testing.T) {
 		if !status.ExitedAt.IsZero() || status.ExitStatus != 0 {
 			t.Fatalf("failed Stop reported success: %+v", status)
 		}
-		if time.Since(start) > 2*time.Second {
-			t.Fatal("Stop waited indefinitely for unmount")
-		}
+		cleanupContext = expireSoon
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("Stop retries started %d blocked workers, want one", calls.Load())
 	}
 	unblock()
 	<-finished
+	cleanupContext = context.WithCancel
 	if _, err := (&manager{}).Stop(ctx, "test"); err != nil {
 		t.Fatalf("Stop retry after unmount recovery: %v", err)
 	}
