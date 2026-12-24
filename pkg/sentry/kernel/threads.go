@@ -25,18 +25,13 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
-// TasksLimit is the maximum number of threads for untrusted application.
-// Linux doesn't really limit this directly, rather it is limited by total
-// memory size, stacks allocated and a global maximum. There's no real reason
-// for us to limit it either, (esp. since threads are backed by go routines),
-// and we would expect to hit resource limits long before hitting this number.
-// However, for correctness, we still check that the user doesn't exceed this
-// number.
-//
-// Note that because of the way futexes are implemented, there *are* in fact
-// serious restrictions on valid thread IDs. They are limited to 2^30 - 1
-// (kernel/fork.c:MAX_THREADS).
-const TasksLimit = (1 << 16)
+const (
+	// TasksLimit is the largest pid_max on 64-bit Linux.
+	TasksLimit = 1 << 22
+	// ReservedPIDs is the first PID eligible for reuse after wraparound.
+	ReservedPIDs     = 300
+	defaultTaskLimit = 1 << 16
+)
 
 // ThreadID is a generic thread identifier.
 //
@@ -65,6 +60,12 @@ type TaskSet struct {
 	// Root is the root PID namespace, in which all tasks in the TaskSet are
 	// visible. The Root pointer is immutable.
 	Root *PIDNamespace
+
+	// PIDMax is the exclusive upper bound for newly allocated IDs.
+	PIDMax atomicbitops.Int32
+
+	// ThreadsMax bounds tasks that have not yet been reaped.
+	ThreadsMax atomicbitops.Int32
 
 	// sessions is the set of all sessions.
 	sessions sessionList
@@ -114,6 +115,8 @@ type TaskSet struct {
 // newTaskSet returns a new, empty TaskSet.
 func newTaskSet(pidns *PIDNamespace) *TaskSet {
 	ts := &TaskSet{Root: pidns}
+	ts.PIDMax.Store(defaultTaskLimit)
+	ts.ThreadsMax.Store(defaultTaskLimit)
 	ts.zeroLiveTasksCond.L = &ts.mu
 	pidns.owner = ts
 	return ts
