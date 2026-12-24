@@ -1774,6 +1774,7 @@ func (e *Endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 		return 0, err
 	}
 
+	e.snd.restartIdleWindow()
 	e.sendData(nextSeg)
 	return int64(n), nil
 }
