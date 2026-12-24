@@ -1077,10 +1077,6 @@ func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesA
 				}
 			}
 		}
-		if networkArgs.PCAP {
-			// Skip PCAP fd.
-			fdIdx++
-		}
 		link.PreConfigured = true
 	}
 
