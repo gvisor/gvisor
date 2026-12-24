@@ -3445,6 +3445,7 @@ cc_library(
         "socket_ip_tcp_generic.h",
     ],
     deps = select_gtest() + [
+        "//test/util:epoll_util",
         "//test/util:file_descriptor",
         "//test/util:posix_error",
         "//test/util:save_util",
