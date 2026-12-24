@@ -77,7 +77,8 @@ type lockState struct {
 	valueIDs *valueIDAllocator
 
 	// loaded records evaluated values independently of subsequent stores.
-	loaded map[*ssa.UnOp]valueIdentity
+	// The keys are *ssa.UnOp and *ssa.Lookup instructions.
+	loaded map[ssa.Value]valueIdentity
 
 	// defers are the stack of defers that have been pushed.
 	defers []*ssa.Defer
@@ -89,9 +90,13 @@ type lockState struct {
 
 // valueIDAllocator allocates deterministic unique numbers for SSA values.
 type valueIDAllocator struct {
-	mu   sync.Mutex
-	ids  map[ssa.Value]uint64
-	next uint64
+	// root's parameters already have unique names in the initial lock state.
+	root *ssa.Function
+	// sizes has the integer sizes of the target architecture.
+	sizes types.Sizes
+	mu    sync.Mutex
+	ids   map[ssa.Value]uint64
+	next  uint64
 }
 
 func (a *valueIDAllocator) idFor(v ssa.Value) uint64 {
@@ -115,7 +120,7 @@ func newLockState() *lockState {
 		stored:        make(map[string]valueIdentity),
 		memoryIDs:     new(atomic.Uint64),
 		valueIDs:      &valueIDAllocator{ids: make(map[ssa.Value]uint64)},
-		loaded:        make(map[*ssa.UnOp]valueIdentity),
+		loaded:        make(map[ssa.Value]valueIdentity),
 		defers:        make([]*ssa.Defer, 0),
 		refs:          &refs,
 	}
@@ -295,10 +300,70 @@ func (l *lockState) store(addr ssa.Value, v ssa.Value) {
 		l.storeValue(addrKey, valueIdentity{key: key, object: obj}, v.Type())
 		return
 	}
-	if _, ok := v.Type().Underlying().(*types.Array); ok {
+	if canBeArray(v.Type()) {
 		l.forgetContents(addrKey)
 	}
 	l.stored[addrKey] = valueIdentity{key: key, object: obj, boolean: boolean && known, knownBoolean: known}
+}
+
+// elementKey identifies an element of an array, slice or map.
+func (l *lockState) elementKey(base, index ssa.Value) string {
+	baseKey, _ := l.valueAndObject(base)
+	key, _ := l.valueAndObject(index)
+	return fmt.Sprintf("%s[%s]", baseKey, key)
+}
+
+// entryKey identifies the storage of a map entry. SSA has no address for it.
+func (l *lockState) entryKey(m, index ssa.Value) string {
+	return fmt.Sprintf("&(%s)", l.elementKey(m, index))
+}
+
+// holdsReference reports whether a map entry of typ can lead to a lock. A mutex
+// in the entry itself cannot be locked, because the entry has no address.
+func holdsReference(typ types.Type) bool {
+	switch x := typ.Underlying().(type) {
+	case *types.Basic:
+		return x.Kind() == types.UnsafePointer
+	case *types.Array:
+		return holdsReference(x.Elem())
+	case *types.Struct:
+		for field := range x.Fields() {
+			if holdsReference(field.Type()) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+// updateMap records a write to a map entry. Two different index values can be
+// equal at run time, so the write can replace any known entry of the map.
+func (l *lockState) updateMap(inst *ssa.MapUpdate) {
+	if !holdsReference(inst.Value.Type()) {
+		return
+	}
+	mapKey, _ := l.valueAndObject(inst.Map)
+	l.forgetContents(mapKey)
+	key, obj := l.valueAndObject(inst.Value)
+	l.storeValue(l.entryKey(inst.Map, inst.Key), valueIdentity{key: key, object: obj}, inst.Value.Type())
+}
+
+// lookup snapshots a map entry when the instruction executes, like load.
+func (l *lockState) lookup(inst *ssa.Lookup) {
+	// The type of the map can be a type parameter, so use the result's type.
+	elem := inst.Type()
+	if inst.CommaOk {
+		elem = elem.(*types.Tuple).At(0).Type()
+	}
+	// updateMap does not track writes to the other maps.
+	value := valueIdentity{key: l.elementKey(inst.X, inst.Index)}
+	if holdsReference(elem) {
+		value = l.snapshot(l.entryKey(inst.X, inst.Index), nil, elem)
+	}
+	l.modify()
+	l.loaded[inst] = value
 }
 
 // fieldKey identifies field storage, independently of the value it contains.
@@ -306,20 +371,22 @@ func fieldKey(base string, field types.Object) string {
 	return fmt.Sprintf("&(%s.%s)", base, field.Name())
 }
 
-// forgetContents invalidates cached subobjects after a whole-value store.
-// Pointer referents have their own identities and are not part of the copy.
+// forgetContents gives known subobjects new identities after a whole-value store.
+// Pointer referents have their own identities and are not part of the copy. The
+// initial identity of a subobject without an entry is not in use, so it can name
+// the new contents.
 func (l *lockState) forgetContents(base string) {
 	l.modify()
-	maps.DeleteFunc(l.stored, func(key string, _ valueIdentity) bool {
-		for strings.HasPrefix(key, "&(") {
+	id := l.memoryIDs.Add(1)
+	for stored, value := range l.stored {
+		for key := stored; strings.HasPrefix(key, "&("); {
 			key = strings.TrimPrefix(key, "&(")
 			if strings.HasPrefix(key, base+".") || strings.HasPrefix(key, base+"[") {
-				return true
+				l.stored[stored] = valueIdentity{key: fmt.Sprintf("{memory:%d:%s}", id, stored), object: value.object}
+				break
 			}
 		}
-		return false
-	})
-	l.unknownMemory = true
+	}
 }
 
 // storeValue copies field contents, not their addresses: a copied pointer still
@@ -338,8 +405,7 @@ func (l *lockState) storeValue(dst string, value valueIdentity, typ types.Type) 
 // snapshot freezes value fields before later writes can change their source.
 // In particular, SSA represents a struct copy as a load followed by a store.
 func (l *lockState) snapshot(src string, obj types.Object, typ types.Type) valueIdentity {
-	switch st := typ.Underlying().(type) {
-	case *types.Struct:
+	if st, ok := typ.Underlying().(*types.Struct); ok {
 		value := valueIdentity{key: fmt.Sprintf("{memory:%d}", l.memoryIDs.Add(1)), object: obj}
 		for field := range st.Fields() {
 			contents := l.snapshot(fieldKey(src, field), field, field.Type())
@@ -347,14 +413,14 @@ func (l *lockState) snapshot(src string, obj types.Object, typ types.Type) value
 			l.stored[fieldKey(value.key, field)] = contents
 		}
 		return value
-	case *types.Array:
+	}
+	if canBeArray(typ) {
 		// Array elements are not tracked through copies. Keep the evaluated
 		// value distinct from mutable source storage nonetheless.
 		return valueIdentity{key: fmt.Sprintf("{memory:%d}", l.memoryIDs.Add(1)), object: obj}
-	default:
-		l.loadKeyAndObject(src, obj)
-		return l.stored[src]
 	}
+	l.loadKeyAndObject(src, obj)
+	return l.stored[src]
 }
 
 // localAddress reports whether every use of an address is visible to inline
@@ -421,12 +487,17 @@ func (l *lockState) booleanValue(v ssa.Value) (bool, bool) {
 	return false, false
 }
 
+// initialContents identifies what the address key held at function entry.
+func initialContents(key string, obj types.Object) valueIdentity {
+	return valueIdentity{key: fmt.Sprintf("*(%s)", key), object: obj}
+}
+
 // loadKeyAndObject resolves loads from both SSA addresses and guard paths.
 func (l *lockState) loadKeyAndObject(key string, obj types.Object) (string, types.Object) {
 	if value, ok := l.stored[key]; ok {
 		return value.key, value.object
 	}
-	value := valueIdentity{key: fmt.Sprintf("*(%s)", key), object: obj}
+	value := initialContents(key, obj)
 	if l.unknownMemory {
 		value.key = fmt.Sprintf("{memory:%d}", l.memoryIDs.Add(1))
 	}
@@ -463,12 +534,36 @@ func (l *lockState) intersect(other *lockState) {
 		return !ok || info.exclusive != otherInfo.exclusive
 	})
 	maps.DeleteFunc(l.aliases, func(key, value string) bool { return other.aliases[key] != value })
+	l.intersectValues(other)
+}
+
+// contains reports whether the address key is known to hold value.
+func (l *lockState) contains(key string, value valueIdentity) bool {
+	if stored, ok := l.stored[key]; ok {
+		return stored == value
+	}
+	return !l.unknownMemory && value == initialContents(key, value.object)
+}
+
+// intersectValues retains the known values shared by both paths.
+func (l *lockState) intersectValues(other *lockState) {
+	l.modify()
 	maps.DeleteFunc(l.bindings, func(key, value ssa.Value) bool { return other.bindings[key] != value })
 	// Once any memory facts disagree, missing entries cannot mean untouched
 	// initial contents. Cached reads that agree remain valid across the join.
-	l.unknownMemory = l.unknownMemory || other.unknownMemory || !maps.Equal(l.stored, other.stored)
-	maps.DeleteFunc(l.stored, func(key string, value valueIdentity) bool { return other.stored[key] != value })
-	maps.DeleteFunc(l.loaded, func(key *ssa.UnOp, value valueIdentity) bool { return other.loaded[key] != value })
+	disagree := l.unknownMemory || other.unknownMemory
+	for key, value := range other.stored {
+		disagree = disagree || !l.contains(key, value)
+	}
+	maps.DeleteFunc(l.stored, func(key string, value valueIdentity) bool {
+		if other.contains(key, value) {
+			return false
+		}
+		disagree = true
+		return true
+	})
+	l.unknownMemory = disagree
+	maps.DeleteFunc(l.loaded, func(key ssa.Value, value valueIdentity) bool { return other.loaded[key] != value })
 }
 
 // equivalent includes the facts and pending work that can affect analysis of
@@ -588,14 +683,143 @@ type elemType interface {
 	Elem() types.Type
 }
 
-// indexKey makes equal integer constants identify the same array element even
-// when SSA represents the index occurrences with separate Const objects.
-func (l *lockState) indexKey(v ssa.Value) string {
-	if c, ok := l.bound(v).(*ssa.Const); ok && c.Value != nil && c.Value.Kind() == constant.Int {
-		return c.Value.ExactString()
+// possibleTypes returns underlying types that include the type of each value of
+// typ, which can be a type parameter. It returns nil if there is no such list.
+func possibleTypes(typ types.Type) []types.Type {
+	constraint, ok := typ.Underlying().(*types.Interface)
+	if !ok {
+		return []types.Type{typ.Underlying()}
 	}
-	key, _ := l.valueAndObject(v)
-	return key
+	// A type argument satisfies every embedded element, so one is sufficient.
+	for embedded := range constraint.EmbeddedTypes() {
+		union, ok := embedded.(*types.Union)
+		if !ok {
+			if possible := possibleTypes(embedded); possible != nil {
+				return possible
+			}
+			continue
+		}
+		var all []types.Type
+		for term := range union.Terms() {
+			possible := possibleTypes(term.Type())
+			if possible == nil {
+				all = nil
+				break
+			}
+			all = append(all, possible...)
+		}
+		if all != nil {
+			return all
+		}
+	}
+	return nil
+}
+
+// canBeArray reports whether a value of typ, which can be a type parameter, can
+// be an array with elements that the code accesses.
+func canBeArray(typ types.Type) bool {
+	return slices.ContainsFunc(possibleTypes(typ), func(possible types.Type) bool {
+		_, ok := possible.(*types.Array)
+		return ok
+	})
+}
+
+// integerType returns the integer type that represents a value of an underlying
+// type, or nil. An address converts to uintptr without a change.
+func integerType(typ types.Type) *types.Basic {
+	switch x := typ.(type) {
+	case *types.Pointer:
+		return types.Typ[types.Uintptr]
+	case *types.Basic:
+		if x.Kind() == types.UnsafePointer {
+			return types.Typ[types.Uintptr]
+		}
+		if x.Info()&types.IsInteger != 0 {
+			return x
+		}
+	}
+	return nil
+}
+
+// A conversionRule reports whether the analysis can ignore a conversion
+// between two integer types.
+type conversionRule func(sizes types.Sizes, from, to *types.Basic) bool
+
+// preservesValue accepts a conversion that keeps every value.
+func preservesValue(sizes types.Sizes, from, to *types.Basic) bool {
+	fromSize, toSize := sizes.Sizeof(from), sizes.Sizeof(to)
+	fromUnsigned := from.Info()&types.IsUnsigned != 0
+	toUnsigned := to.Info()&types.IsUnsigned != 0
+	if fromUnsigned == toUnsigned {
+		return fromSize <= toSize
+	}
+	return fromUnsigned && fromSize < toSize
+}
+
+// preservesIndex accepts a conversion that keeps the value of every valid slice
+// or array index. A conversion to a type at least as large as int only changes
+// the sign, and an access panics for both the negative and the large value.
+func preservesIndex(sizes types.Sizes, from, to *types.Basic) bool {
+	toSize := sizes.Sizeof(to)
+	return preservesValue(sizes, from, to) ||
+		toSize >= sizes.Sizeof(types.Typ[types.Int]) && toSize >= sizes.Sizeof(from)
+}
+
+// conversionOperand returns the operand of a conversion that can change the
+// representation of a value, or nil.
+func conversionOperand(v ssa.Value) ssa.Value {
+	switch x := v.(type) {
+	case *ssa.Convert:
+		return x.X
+	case *ssa.MultiConvert:
+		return x.X
+	default:
+		return nil
+	}
+}
+
+// withoutConversions removes the outer conversions of v that rule accepts for
+// every type that a type parameter can stand for.
+func (l *lockState) withoutConversions(v ssa.Value, rule conversionRule) ssa.Value {
+	v = l.bound(v)
+	if x, ok := v.(*ssa.ChangeType); ok {
+		return l.withoutConversions(x.X, rule)
+	}
+	operand := conversionOperand(v)
+	if operand == nil {
+		return v
+	}
+	operand = l.withoutConversions(operand, rule)
+	if types.Identical(operand.Type(), v.Type()) {
+		return operand
+	}
+	fromTypes, toTypes := possibleTypes(operand.Type()), possibleTypes(v.Type())
+	if fromTypes == nil || toTypes == nil {
+		return v
+	}
+	for _, fromType := range fromTypes {
+		for _, toType := range toTypes {
+			from, to := integerType(fromType), integerType(toType)
+			if from == nil || to == nil || !rule(l.valueIDs.sizes, from, to) {
+				return v
+			}
+		}
+	}
+	return operand
+}
+
+// conversionName identifies the target type of a conversion to a basic type or
+// to a comparable type parameter. It returns "" for other types: a conversion to
+// a slice allocates memory each time.
+func conversionName(to types.Type) string {
+	if param, ok := types.Unalias(to).(*types.TypeParam); ok && types.Comparable(to) {
+		return "type parameter " + param.Obj().Name()
+	}
+	if basic, ok := to.Underlying().(*types.Basic); ok {
+		// Typ has one name for types with an alias, such as uint8 and byte.
+		return types.Typ[basic.Kind()].Name()
+	}
+	return ""
 }
 
 // valueAndObject returns a string for a given value, along with a source level
@@ -605,11 +829,21 @@ func (l *lockState) indexKey(v ssa.Value) string {
 // of parameters, free variables and globals. During resolution, stored values
 // may be transferred, as well as bound free variables.
 //
+// The analysis takes values with the same string as equal, so values that can
+// differ need different strings, except as the README notes. Equal values with
+// different strings can cause a false report, or hide a write or a second lock
+// through the other value.
+//
 // Nil may not be passed here.
 func (l *lockState) valueAndObject(v ssa.Value) (string, types.Object) {
-	v = l.bound(v)
+	v = l.withoutConversions(v, preservesValue)
 	switch x := v.(type) {
 	case *ssa.Parameter:
+		// An unbound callback parameter is not a caller parameter with
+		// the same name. Explicit argument bindings were followed above.
+		if ids := l.valueIDs; ids != nil && x.Parent() != ids.root {
+			return fmt.Sprintf("{param:%s#%d}", x.Name(), ids.idFor(x)), x.Object()
+		}
 		return fmt.Sprintf("{param:%s}", x.Name()), x.Object()
 	case *ssa.Global:
 		return globalLockKey(x.Pkg.Pkg.Path(), x.Name()), x.Object()
@@ -617,12 +851,20 @@ func (l *lockState) valueAndObject(v ssa.Value) (string, types.Object) {
 		// FreeVar does not have a corresponding source-level object
 		// that we can return here.
 		return fmt.Sprintf("{freevar:%s}", x.Name()), nil
-	case *ssa.Convert:
-		// Just disregard conversion.
-		return l.valueAndObject(x.X)
-	case *ssa.ChangeType:
-		// Ditto, disregard.
-		return l.valueAndObject(x.X)
+	case *ssa.Const:
+		// Each occurrence of a constant can be a separate Const. Value is nil
+		// for a zero value that is not a constant in Go, such as nil.
+		if x.Value != nil {
+			return x.Value.ExactString(), nil
+		}
+	case *ssa.Convert, *ssa.MultiConvert:
+		// Equal operands give equal results. The operand can be a slice whose
+		// elements changed since an earlier conversion. That is not tracked,
+		// because it would require a new identity for each m[string(b)].
+		if name := conversionName(x.Type()); name != "" {
+			s, _ := l.valueAndObject(conversionOperand(x))
+			return fmt.Sprintf("{%s(%s)}", name, s), nil
+		}
 	case *ssa.UnOp:
 		if value, ok := l.loaded[x]; ok {
 			return value.key, value.object
@@ -646,16 +888,17 @@ func (l *lockState) valueAndObject(v ssa.Value) (string, types.Object) {
 		s, _ := l.valueAndObject(x.X)
 		return fieldKey(s, fieldObj), fieldObj
 	case *ssa.Index:
-		s, _ := l.valueAndObject(x.X)
-		return fmt.Sprintf("%s[%s]", s, l.indexKey(x.Index)), nil
+		return l.elementKey(x.X, l.withoutConversions(x.Index, preservesIndex)), nil
 	case *ssa.IndexAddr:
-		s, _ := l.valueAndObject(x.X)
-		return fmt.Sprintf("&(%s[%s])", s, l.indexKey(x.Index)), nil
+		return fmt.Sprintf("&(%s)", l.elementKey(x.X, l.withoutConversions(x.Index, preservesIndex))), nil
 	case *ssa.Lookup:
-		s, _ := l.valueAndObject(x.X)
-		i, _ := l.valueAndObject(x.Index)
-		return fmt.Sprintf("%s[%s]", s, i), nil
+		if value, ok := l.loaded[x]; ok {
+			return value.key, value.object
+		}
 	case *ssa.Extract:
+		if lookup, ok := x.Tuple.(*ssa.Lookup); ok && x.Index == 0 {
+			return l.valueAndObject(lookup)
+		}
 		s, _ := l.valueAndObject(x.Tuple)
 		return fmt.Sprintf("%s[%d]", s, x.Index), nil
 	}
