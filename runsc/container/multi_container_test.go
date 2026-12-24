@@ -640,6 +640,17 @@ func startNoRootContainerSubWithArgs(t *testing.T, conf *config.Config, sbID str
 func startNoRootContainerSubWithSpec(t *testing.T, conf *config.Config, spec *specs.Spec) *Container {
 	t.Helper()
 
+	cont := createNoRootContainerSubWithSpec(t, conf, spec)
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+	return cont
+}
+
+// createNoRootContainerSubWithSpec creates a container but does not start it.
+func createNoRootContainerSubWithSpec(t *testing.T, conf *config.Config, spec *specs.Spec) *Container {
+	t.Helper()
+
 	bundle, cleanupBundle, err := testutil.SetupBundleDir(spec)
 	if err != nil {
 		t.Fatalf("error setting up container bundle: %v", err)
@@ -651,9 +662,6 @@ func startNoRootContainerSubWithSpec(t *testing.T, conf *config.Config, spec *sp
 		t.Fatalf("error creating container: %v", err)
 	}
 	t.Cleanup(func() { cont.Destroy() })
-	if err := cont.Start(conf); err != nil {
-		t.Fatalf("error starting container: %v", err)
-	}
 	return cont
 }
 
