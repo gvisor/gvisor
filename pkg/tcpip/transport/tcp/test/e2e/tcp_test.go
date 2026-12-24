@@ -5430,6 +5430,141 @@ func TestMaxRetransmitsTimeout(t *testing.T) {
 	}
 }
 
+// TestIdleRestart tests that the first flight after a pause in sending data
+// longer than the retransmission timeout is at most the initial window, also if
+// the sender acknowledged data from the peer during the pause, or if a closed
+// receive window caused the pause (RFC 5681, section 4.1).
+func TestIdleRestart(t *testing.T) {
+	const (
+		mss = 32
+		// The sender doubles its window while it sends the first flight.
+		window = 2 * tcp.InitialCwnd
+	)
+	for _, tc := range []struct {
+		name string
+		// quarters is the length of the pause in quarters of the RTO.
+		quarters int
+		// peerSends is true if the peer sends data in each quarter.
+		peerSends bool
+		// windowClosed is true if the application writes at the start of the
+		// pause, but the peer accepts no data until the end.
+		windowClosed bool
+		wantFlight   int
+	}{
+		{name: "Quiet", quarters: 8, wantFlight: tcp.InitialCwnd},
+		{name: "PeerSends", quarters: 8, peerSends: true, wantFlight: tcp.InitialCwnd},
+		{name: "ShortPause", quarters: 3, peerSends: true, wantFlight: window},
+		{name: "WindowClosedShortPause", quarters: 3, windowClosed: true, wantFlight: window},
+		{name: "WindowClosed", quarters: 5, windowClosed: true, wantFlight: tcp.InitialCwnd},
+		// The time between probes grows with each probe, but the RTO does not.
+		{name: "WindowClosedRepeatedProbes", quarters: 13, windowClosed: true, wantFlight: tcp.InitialCwnd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      header.IPv4MinimumSize + header.TCPMinimumSize + mss,
+				Clock:    clock,
+			})
+			defer c.Cleanup()
+			c.CreateConnected(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, -1 /* epRcvBuf */)
+
+			// Pause returns when the processors have handled all queued work.
+			settle := func() {
+				c.Stack().Pause()
+				c.Stack().Resume()
+			}
+			info := func() tcpip.TCPInfoOption {
+				t.Helper()
+				var info tcpip.TCPInfoOption
+				if err := c.EP.GetSockOpt(&info); err != nil {
+					t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+				}
+				return info
+			}
+			write := func(p []byte) {
+				t.Helper()
+				if n, err := c.EP.Write(bytes.NewReader(p), tcpip.WriteOptions{}); err != nil || n != int64(len(p)) {
+					t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(p))
+				}
+				settle()
+			}
+			// drain returns the number of packets that the sender sent.
+			drain := func() int {
+				n := 0
+				for pkt := c.GetPacketNonBlocking(); pkt != nil; pkt = c.GetPacketNonBlocking() {
+					pkt.Release()
+					n++
+				}
+				return n
+			}
+
+			first := make([]byte, tcp.InitialCwnd*mss)
+			second := make([]byte, window*mss)
+			peerSeq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			// peerSend sends a segment that acknowledges the first flight.
+			peerSend := func(payload []byte, rcvWnd seqnum.Size) {
+				c.SendPacket(payload, &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  peerSeq,
+					AckNum:  c.IRS.Add(1 + seqnum.Size(len(first))),
+					RcvWnd:  rcvWnd,
+				})
+				peerSeq.UpdateForward(seqnum.Size(len(payload)))
+				settle()
+			}
+
+			write(first)
+			if got, want := drain(), tcp.InitialCwnd; got != want {
+				t.Fatalf("first flight = %d segments, want %d", got, want)
+			}
+			clock.Advance(10 * time.Millisecond)
+			if tc.windowClosed {
+				peerSend(nil, 0)
+				write(second)
+			} else {
+				peerSend(nil, 30000)
+			}
+			warm := info()
+			if got, want := warm.SndCwnd, uint32(window); got != want {
+				t.Fatalf("cwnd after the first flight = %d, want %d", got, want)
+			}
+
+			for range tc.quarters {
+				if tc.peerSends {
+					peerSend([]byte{0}, 30000)
+				}
+				clock.Advance(warm.RTO / 4)
+				settle()
+			}
+			// The sender sends ACKs, or a window probe after one RTO.
+			if got, want := drain() != 0, tc.peerSends || (tc.windowClosed && tc.quarters >= 4); got != want {
+				t.Fatalf("sender sent packets in the pause = %t, want %t", got, want)
+			}
+			resuming := info()
+			if got, want := resuming.SndCwnd, warm.SndCwnd; got != want {
+				t.Errorf("cwnd before the sender resumes = %d, want %d", got, want)
+			}
+			if got, want := resuming.RTO, warm.RTO; got != want {
+				t.Errorf("RTO before the sender resumes = %s, want %s", got, want)
+			}
+
+			// The peer does not acknowledge the second flight, so the sender
+			// stops at its congestion window.
+			if tc.windowClosed {
+				peerSend(nil, 30000)
+			} else {
+				write(second)
+			}
+			if got, want := drain(), tc.wantFlight; got != want {
+				t.Errorf("flight after the pause = %d segments, want %d", got, want)
+			}
+		})
+	}
+}
+
 // TestMaxRTO tests if the retransmit interval caps to MaxRTO.
 func TestMaxRTO(t *testing.T) {
 	c := context.New(t, e2e.DefaultMTU)
@@ -9666,6 +9801,87 @@ func TestTCPUserTimeout(t *testing.T) {
 	if got := c.Stack().Stats().TCP.CurrentConnected.Value(); got != 0 {
 		t.Errorf("got stats.TCP.CurrentConnected.Value() = %d, want = 0", got)
 	}
+}
+
+// TestUserTimeoutWithClosedWindow checks the user timeout of a sender that probes
+// a closed window, when the time that is left after a probe is shorter than the
+// RTO.
+func TestUserTimeoutWithClosedWindow(t *testing.T) {
+	// remaining is the time from the first probe to the user timeout.
+	const remaining = tcp.MinRTO / 2
+
+	// advance moves the clock and returns the number of packets that the sender
+	// sent.
+	advance := func(c *context.Context, clock *faketime.ManualClock, d time.Duration) int {
+		clock.Advance(d)
+		// Pause returns when the processors have handled all queued work.
+		c.Stack().Pause()
+		c.Stack().Resume()
+		sent := 0
+		for v := c.GetPacketNonBlocking(); v != nil; v = c.GetPacketNonBlocking() {
+			v.Release()
+			sent++
+		}
+		return sent
+	}
+	setUserTimeout := func(t *testing.T, c *context.Context, d time.Duration) {
+		t.Helper()
+		opt := tcpip.TCPUserTimeoutOption(d)
+		if err := c.EP.SetSockOpt(&opt); err != nil {
+			t.Fatalf("SetSockOpt(TCPUserTimeoutOption(%s)): %s", d, err)
+		}
+	}
+	// probe returns a connection that has just sent its first window probe.
+	probe := func(t *testing.T) (*context.Context, *faketime.ManualClock) {
+		t.Helper()
+		clock := faketime.NewManualClock()
+		c := context.NewWithOpts(t, context.Options{
+			EnableV4: true,
+			MTU:      e2e.DefaultMTU,
+			Clock:    clock,
+		})
+		t.Cleanup(c.Cleanup)
+		c.CreateConnected(context.TestInitialSequenceNumber, 0 /* rcvWnd */, -1 /* epRcvBuf */)
+
+		var info tcpip.TCPInfoOption
+		if err := c.EP.GetSockOpt(&info); err != nil {
+			t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+		}
+		setUserTimeout(t, c, info.RTO+remaining)
+		if _, err := c.EP.Write(strings.NewReader("data"), tcpip.WriteOptions{}); err != nil {
+			t.Fatalf("Write failed: %s", err)
+		}
+		if got, want := advance(c, clock, info.RTO), 1; got != want {
+			t.Fatalf("sent %d packets in one RTO, want %d", got, want)
+		}
+		return c, clock
+	}
+
+	t.Run("Expires", func(t *testing.T) {
+		c, clock := probe(t)
+		timeouts := c.Stack().Stats().TCP.EstablishedTimedout
+		advance(c, clock, remaining-time.Nanosecond)
+		if got, want := timeouts.Value(), uint64(0); got != want {
+			t.Fatalf("EstablishedTimedout = %d before the user timeout, want %d", got, want)
+		}
+		advance(c, clock, time.Nanosecond)
+		if got, want := timeouts.Value(), uint64(1); got != want {
+			t.Fatalf("EstablishedTimedout = %d at the user timeout, want %d", got, want)
+		}
+	})
+
+	// The short interval that the user timeout caused must not become the start
+	// of the backoff.
+	t.Run("Removed", func(t *testing.T) {
+		c, clock := probe(t)
+		setUserTimeout(t, c, 0)
+		if got, want := advance(c, clock, remaining), 1; got != want {
+			t.Fatalf("sent %d packets, want %d", got, want)
+		}
+		if got, want := advance(c, clock, tcp.MinRTO), 0; got != want {
+			t.Errorf("sent %d packets in one RTO after a probe, want %d", got, want)
+		}
+	})
 }
 
 func TestKeepaliveWithUserTimeout(t *testing.T) {
