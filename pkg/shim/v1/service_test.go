@@ -28,6 +28,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/shim"
 	"github.com/containerd/containerd/v2/pkg/shutdown"
 	"gvisor.dev/gvisor/pkg/shim/v1/extension"
+	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
 )
 
 type mockPublisher struct{}
@@ -76,6 +77,11 @@ func TestShutdownSocketCleanup(t *testing.T) {
 
 	ctx, sd := shutdown.WithShutdown(context.Background())
 
+	// NewShimRedirector installs a monitor that relies on the SIGCHLD handler
+	// of the shim. This binary has none, so with that monitor the runsc calls
+	// of later tests would never return.
+	monitor := runsccmd.Monitor
+	t.Cleanup(func() { runsccmd.Monitor = monitor })
 	p := &mockPublisher{}
 	srv, err := NewShimRedirector(ctx, p, sd)
 	if err != nil {
