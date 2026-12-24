@@ -15,7 +15,6 @@
 package tcp
 
 import (
-	"container/heap"
 	"fmt"
 	"io"
 	"math"
@@ -1035,16 +1034,6 @@ func (e *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 	return result
 }
 
-// Purging pending rcv segments is only necessary on RST.
-func (e *Endpoint) purgePendingRcvQueue() {
-	if e.rcv != nil {
-		for e.rcv.pendingRcvdSegments.Len() > 0 {
-			s := heap.Pop(&e.rcv.pendingRcvdSegments).(*segment)
-			s.DecRef()
-		}
-	}
-}
-
 // +checklocks:e.mu
 func (e *Endpoint) purgeReadQueue() {
 	if e.rcv != nil {
@@ -1305,6 +1294,9 @@ func (e *Endpoint) cleanupEndpointLocked(keepPort bool) {
 	}
 
 	e.purgeWriteQueue()
+	if e.rcv != nil {
+		e.rcv.purgePendingSegments()
+	}
 	// Only purge the read queue here if the socket is fully closed by the
 	// user.
 	if e.closed {
