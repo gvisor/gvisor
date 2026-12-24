@@ -1359,6 +1359,21 @@ TEST_F(PtyTest, VEOLTermination) {
   ExpectFinished(replica_);
 }
 
+TEST_F(PtyTest, TermiosECHOCTL) {
+  constexpr char kInput[] = "a\x01\x1b\tz\n";
+  TestCanonicalIO(kInput, kInput, "a^A^[\tz\r\n");
+
+  struct kernel_termios t = DefaultTermios();
+  t.c_lflag &= ~ECHOCTL;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+  TestCanonicalIO(kInput, kInput, "a\x01\x1b\tz\r\n");
+}
+
+TEST_F(PtyTest, NonCanonicalECHOCTL) {
+  DisableCanonical();
+  TestCanonicalIO("\r\n\x7f", "\n\n\x7f", "\r\n^J^?");
+}
+
 // Tests that sending "backspace" to the master fd will be handled properly
 // in canonical mode
 TEST_F(PtyTest, CanonInputBackspace) {
