@@ -16,13 +16,14 @@ package kernel
 
 import (
 	"math"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/bitmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
-type descriptorBucket [fdsPerBucket]descriptorAtomicPtr
-type descriptorBucketSlice []descriptorBucketAtomicPtr
+type descriptorBucket [fdsPerBucket]atomic.Pointer[descriptor]
+type descriptorBucketSlice []atomic.Pointer[descriptorBucket]
 
 // descriptorTable is a two level table. The first level is a slice of
 // *descriptorBucket where each bucket is a slice of *descriptor.
@@ -30,7 +31,7 @@ type descriptorBucketSlice []descriptorBucketAtomicPtr
 // All objects are updated atomically.
 type descriptorTable struct {
 	// slice points to the current descriptor buckets. Writers must hold FDTable.mu.
-	slice descriptorBucketSliceAtomicPtr `state:".(map[int32]*descriptor)"`
+	slice atomic.Pointer[descriptorBucketSlice] `state:".(map[int32]*descriptor)"`
 }
 
 // initNoLeakCheck initializes the table without enabling leak checking.
@@ -121,7 +122,7 @@ func (f *FDTable) swap(fd int32, file *vfs.FileDescription, flags FDFlags) *vfs.
 				newLen = int(MaxFdLimit)
 			}
 		}
-		newSlice := append(*slicePtr, make([]descriptorBucketAtomicPtr, newLen-length)...)
+		newSlice := append(*slicePtr, make([]atomic.Pointer[descriptorBucket], newLen-length)...)
 		slicePtr = &newSlice
 		f.slice.Store(slicePtr)
 	}
