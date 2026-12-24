@@ -5430,6 +5430,135 @@ func TestMaxRetransmitsTimeout(t *testing.T) {
 	}
 }
 
+// TestIdleRestart tests that the first flight after a pause in sending data
+// longer than the retransmission timeout is at most the initial window, also if
+// the sender acknowledged data from the peer during the pause, or if a closed
+// receive window caused the pause (RFC 5681, section 4.1).
+func TestIdleRestart(t *testing.T) {
+	const (
+		mss = 32
+		// The sender doubles its window while it sends the first flight.
+		window = 2 * tcp.InitialCwnd
+	)
+	for _, tc := range []struct {
+		name string
+		// quarters is the length of the pause in quarters of the RTO.
+		quarters int
+		// peerSends is true if the peer sends data in each quarter.
+		peerSends bool
+		// windowClosed is true if the application writes at the start of the
+		// pause, but the peer accepts no data until the end.
+		windowClosed bool
+		wantFlight   int
+	}{
+		{name: "Quiet", quarters: 8, wantFlight: tcp.InitialCwnd},
+		{name: "PeerSends", quarters: 8, peerSends: true, wantFlight: tcp.InitialCwnd},
+		{name: "ShortPause", quarters: 3, peerSends: true, wantFlight: window},
+		// The zero-window probe doubles the RTO, so the pause must be longer.
+		{name: "WindowClosed", quarters: 10, windowClosed: true, wantFlight: tcp.InitialCwnd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      header.IPv4MinimumSize + header.TCPMinimumSize + mss,
+				Clock:    clock,
+			})
+			defer c.Cleanup()
+			c.CreateConnected(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, -1 /* epRcvBuf */)
+
+			// Pause returns when the processors have handled all queued work.
+			settle := func() {
+				c.Stack().Pause()
+				c.Stack().Resume()
+			}
+			info := func() tcpip.TCPInfoOption {
+				t.Helper()
+				var info tcpip.TCPInfoOption
+				if err := c.EP.GetSockOpt(&info); err != nil {
+					t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+				}
+				return info
+			}
+			write := func(p []byte) {
+				t.Helper()
+				if n, err := c.EP.Write(bytes.NewReader(p), tcpip.WriteOptions{}); err != nil || n != int64(len(p)) {
+					t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(p))
+				}
+				settle()
+			}
+			// drain returns the number of packets that the sender sent.
+			drain := func() int {
+				n := 0
+				for pkt := c.GetPacketNonBlocking(); pkt != nil; pkt = c.GetPacketNonBlocking() {
+					pkt.Release()
+					n++
+				}
+				return n
+			}
+
+			first := make([]byte, tcp.InitialCwnd*mss)
+			second := make([]byte, window*mss)
+			peerSeq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			// peerSend sends a segment that acknowledges the first flight.
+			peerSend := func(payload []byte, rcvWnd seqnum.Size) {
+				c.SendPacket(payload, &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  peerSeq,
+					AckNum:  c.IRS.Add(1 + seqnum.Size(len(first))),
+					RcvWnd:  rcvWnd,
+				})
+				peerSeq.UpdateForward(seqnum.Size(len(payload)))
+				settle()
+			}
+
+			write(first)
+			if got, want := drain(), tcp.InitialCwnd; got != want {
+				t.Fatalf("first flight = %d segments, want %d", got, want)
+			}
+			clock.Advance(10 * time.Millisecond)
+			if tc.windowClosed {
+				peerSend(nil, 0)
+				write(second)
+			} else {
+				peerSend(nil, 30000)
+			}
+			warm := info()
+			if got, want := warm.SndCwnd, uint32(window); got != want {
+				t.Fatalf("cwnd after the first flight = %d, want %d", got, want)
+			}
+
+			for range tc.quarters {
+				if tc.peerSends {
+					peerSend([]byte{0}, 30000)
+				}
+				clock.Advance(warm.RTO / 4)
+				settle()
+			}
+			// The sender sends ACKs or window probes in the pause.
+			if got, want := drain() != 0, tc.peerSends || tc.windowClosed; got != want {
+				t.Fatalf("sender sent packets in the pause = %t, want %t", got, want)
+			}
+			if got, want := info().SndCwnd, warm.SndCwnd; got != want {
+				t.Errorf("cwnd before the sender resumes = %d, want %d", got, want)
+			}
+
+			// The peer does not acknowledge the second flight, so the sender
+			// stops at its congestion window.
+			if tc.windowClosed {
+				peerSend(nil, 30000)
+			} else {
+				write(second)
+			}
+			if got, want := drain(), tc.wantFlight; got != want {
+				t.Errorf("flight after the pause = %d segments, want %d", got, want)
+			}
+		})
+	}
+}
+
 // TestMaxRTO tests if the retransmit interval caps to MaxRTO.
 func TestMaxRTO(t *testing.T) {
 	c := context.New(t, e2e.DefaultMTU)
