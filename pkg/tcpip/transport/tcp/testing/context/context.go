@@ -1231,7 +1231,7 @@ func (c *Context) PassiveConnect(maxPayload, wndScale int, synOptions header.TCP
 // response is equal to the MTU - (tcphdr len + iphdr len).
 //
 // wndScale is the expected window scale in the SYN-ACK and synOptions.WS is the
-// value of the window scaling option to be sent in the SYN. If synOptions.WS >
+// value of the window scaling option to be sent in the SYN. If synOptions.WS >=
 // 0 then we send the WindowScale option.
 func (c *Context) PassiveConnectWithOptions(maxPayload, wndScale int, synOptions header.TCPSynOptions, delay time.Duration) *RawEndpoint {
 	c.t.Helper()
@@ -1240,7 +1240,7 @@ func (c *Context) PassiveConnectWithOptions(maxPayload, wndScale int, synOptions
 	offset += header.EncodeMSSOption(uint32(maxPayload), opts)
 
 	if synOptions.WS >= 0 {
-		offset += header.EncodeWSOption(3, opts[offset:])
+		offset += header.EncodeWSOption(synOptions.WS, opts[offset:])
 	}
 	if synOptions.TS {
 		offset += header.EncodeTSOption(synOptions.TSVal, synOptions.TSEcr, opts[offset:])

@@ -1362,14 +1362,6 @@ func (e *Endpoint) childReceiveBufferSettings() (rcvBufSize int64, rcvBufLocked 
 	return rcvBufSize, rcvBufLocked
 }
 
-// synCookieReceiveWindow computes the initial receive window to advertise in a
-// SYN-cookie SYN-ACK. SYN cookies do not negotiate window scaling (WS=-1), so
-// the window is computed unscaled (scale 0) from the listener's current
-// receive buffer size and route MSS to match the child created on the ACK.
-func (e *Endpoint) synCookieReceiveWindow(route *stack.Route) seqnum.Size {
-	return seqnum.Size(e.initialReceiveWindowFor(route, int(e.ops.GetReceiveBufferSize()), 0 /* rcvWndScale */))
-}
-
 // ModerateRecvBuf adjusts the receive buffer and the advertised window
 // based on the number of bytes copied to userspace.
 //
@@ -3374,12 +3366,12 @@ func (e *Endpoint) updateRecentTimestamp(tsVal uint32, maxSentAck seqnum.Value, 
 	}
 }
 
-// maybeEnableTimestamp marks the timestamp option enabled for this endpoint if
-// the SYN options indicate that timestamp option was negotiated. It also
-// initializes the recentTS with the value provided in synOpts.TSval.
-func (e *Endpoint) maybeEnableTimestamp(synOpts header.TCPSynOptions) {
+// setTimestamp enables the timestamp option for this endpoint if the SYN
+// options offer it, and disables it otherwise. If it is enabled, setTimestamp
+// also initializes recentTS with synOpts.TSVal.
+func (e *Endpoint) setTimestamp(synOpts header.TCPSynOptions) {
+	e.SendTSOk = synOpts.TS
 	if synOpts.TS {
-		e.SendTSOk = true
 		e.setRecentTimestamp(synOpts.TSVal)
 	}
 }
@@ -3396,12 +3388,13 @@ func (e *Endpoint) elapsed(now tcpip.MonotonicTime, tsEcr uint32) time.Duration 
 	return e.TSOffset.Elapsed(now, tsEcr)
 }
 
-// maybeEnableSACKPermitted marks the SACKPermitted option enabled for this endpoint
-// if the SYN options indicate that the SACK option was negotiated and the TCP
-// stack is configured to enable TCP SACK option.
-func (e *Endpoint) maybeEnableSACKPermitted(synOpts header.TCPSynOptions) {
-	if synOpts.SACKPermitted && e.protocol.sackPermitted() {
-		e.SACKPermitted = true
+// setSACKPermitted enables SACK for this endpoint if the SYN options offer it
+// and the stack permits it. Otherwise, it disables SACK and RACK, which cannot
+// detect losses without SACK.
+func (e *Endpoint) setSACKPermitted(synOpts header.TCPSynOptions) {
+	e.SACKPermitted = synOpts.SACKPermitted && e.protocol.sackPermitted()
+	e.tcpRecovery = 0
+	if e.SACKPermitted {
 		e.stack.TransportProtocolOption(ProtocolNumber, &e.tcpRecovery)
 	}
 }
