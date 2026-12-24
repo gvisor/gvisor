@@ -313,7 +313,7 @@ type Loader struct {
 	// +checklocks:mu
 	processes map[execID]*execProcess
 
-	// retainedMntnsMu guards retainedMntns.
+	// retainedMntnsMu guards retainedMntns and savingRetainedMntns.
 	//
 	// Lock order: l.mu -> retainedMntnsMu -> TaskSet.mu -> Task.mu.
 	// Must not be held across blocking operations (such as WaitExited) or DecRef.
@@ -325,6 +325,14 @@ type Loader struct {
 	//
 	// +checklocks:retainedMntnsMu
 	retainedMntns map[string]*retainedMountNamespace
+
+	// savingRetainedMntns is true between beforeSaveMountNamespaces and
+	// afterSaveMountNamespaces so concurrent container starts do not take
+	// external mount namespace references while Kernel.SaveTo serializes
+	// nsfs.Inode refcounts.
+	//
+	// +checklocks:retainedMntnsMu
+	savingRetainedMntns bool
 
 	// containerIDs store container names and IDs to assist with restore and container
 	// naming when user didn't provide one.
@@ -1926,9 +1934,7 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		return err
 	}
 	if specutils.AnnotationToBool(spec, specutils.AnnotationRetainMountNamespace) {
-		if mntns := acquireThreadGroupMountNamespace(ep.tg); mntns != nil {
-			l.retainMountNamespace(cid, ep.tg, mntns)
-		}
+		l.retainMountNamespace(cid, ep.tg)
 	}
 
 	if seccheck.Global.Enabled(seccheck.PointContainerStart) {
@@ -2239,14 +2245,26 @@ func hasConsistentMountNamespace(tg *kernel.ThreadGroup, target *vfs.MountNamesp
 }
 
 // +checklocksexclude:l.retainedMntnsMu
-func (l *Loader) retainMountNamespace(cid string, tg *kernel.ThreadGroup, mntns *vfs.MountNamespace) {
+func (l *Loader) retainMountNamespace(cid string, tg *kernel.ThreadGroup) {
 	l.retainedMntnsMu.Lock()
-	if l.retainedMntns == nil {
-		l.retainedMntns = make(map[string]*retainedMountNamespace)
-	}
 	var old *vfs.MountNamespace
 	if prev := l.retainedMntns[cid]; prev != nil {
 		old = prev.mntns
+	}
+	var mntns *vfs.MountNamespace
+	if !l.savingRetainedMntns {
+		mntns = acquireThreadGroupMountNamespace(tg)
+		if mntns == nil {
+			delete(l.retainedMntns, cid)
+			l.retainedMntnsMu.Unlock()
+			if old != nil {
+				old.DecRef(l.k.SupervisorContext())
+			}
+			return
+		}
+	}
+	if l.retainedMntns == nil {
+		l.retainedMntns = make(map[string]*retainedMountNamespace)
 	}
 	l.retainedMntns[cid] = &retainedMountNamespace{
 		tg:    tg,
@@ -2322,6 +2340,7 @@ func (l *Loader) beforeSaveMountNamespaces() error {
 		l.retainedMntnsMu.Unlock()
 		return err
 	}
+	l.savingRetainedMntns = true
 	var toRelease []*vfs.MountNamespace
 	for _, r := range l.retainedMntns {
 		if r.mntns != nil {
@@ -2338,16 +2357,18 @@ func (l *Loader) beforeSaveMountNamespaces() error {
 	return nil
 }
 
-// afterSaveMountNamespaces re-acquires retained mount namespace references
-// while tasks are still paused when resuming after save.
+// afterSaveMountNamespaces clears the save window and, when resuming after
+// save, re-acquires retained mount namespace references while tasks are still
+// paused.
 //
 // +checklocksexclude:l.retainedMntnsMu
 func (l *Loader) afterSaveMountNamespaces(resuming bool) {
+	l.retainedMntnsMu.Lock()
+	defer l.retainedMntnsMu.Unlock()
+	l.savingRetainedMntns = false
 	if !resuming {
 		return
 	}
-	l.retainedMntnsMu.Lock()
-	defer l.retainedMntnsMu.Unlock()
 	for _, r := range l.retainedMntns {
 		if r.mntns == nil && r.tg != nil {
 			r.mntns = acquireThreadGroupMountNamespace(r.tg)

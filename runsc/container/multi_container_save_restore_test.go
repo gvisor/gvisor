@@ -2692,8 +2692,8 @@ func TestCheckpointRejectedWithRetainedSubcontainerAndHook(t *testing.T) {
 
 		// Preflight check must reject before pre-save runs the save hook.
 		if _, err := os.Stat(hookLog); !errors.Is(err, os.ErrNotExist) {
-			got, _ := os.ReadFile(hookLog)
-			t.Fatalf("hook log after rejected checkpoint = %q (stat err: %v), want hook not invoked", got, err)
+			got, readErr := os.ReadFile(hookLog)
+			t.Fatalf("hook log after rejected checkpoint = %q (stat err: %v, read err: %v), want hook not invoked", got, err, readErr)
 		}
 		if ws, err := execute(conf, live, "/bin/true"); err != nil || ws != 0 {
 			t.Fatalf("live container exec after rejected checkpoint = (%v, %v), want (0, nil)", ws, err)

@@ -704,9 +704,7 @@ func (l *Loader) restoreNamespacePathsLocked(cid string, proc *execProcess, spec
 		proc.pidns.IncRef()
 	}
 	if !isRoot && specutils.AnnotationToBool(spec, specutils.AnnotationRetainMountNamespace) {
-		if mntns := acquireThreadGroupMountNamespace(proc.tg); mntns != nil {
-			l.retainMountNamespace(cid, proc.tg, mntns)
-		}
+		l.retainMountNamespace(cid, proc.tg)
 	}
 	if ns, ok := specutils.GetNS(specs.CgroupNamespace, spec); ok {
 		proc.cgroupnsPath = ns.Path

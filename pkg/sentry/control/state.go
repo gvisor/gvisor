@@ -234,6 +234,19 @@ type preSaveState struct {
 	cudaDone       bool
 }
 
+func (ps *preSaveState) undoCuda() error {
+	wasPaused := ps.k.IsPaused()
+	if wasPaused {
+		ps.k.Unpause()
+		if ps.k.IsPaused() {
+			ps.k.Pause()
+			return fmt.Errorf("cannot undo CUDA checkpoint: kernel is double paused")
+		}
+		defer ps.k.Pause()
+	}
+	return postResumeCuda(ps.k, nil /* timeline */)
+}
+
 // undo reverses any preSave steps that succeeded, in reverse order.
 func (ps *preSaveState) undo() error {
 	if ps == nil || ps.k.TaskSet().IsExiting() {
@@ -241,22 +254,8 @@ func (ps *preSaveState) undo() error {
 	}
 	var errs []error
 	if ps.cudaDone {
-		wasPaused := ps.k.IsPaused()
-		if wasPaused {
-			ps.k.Unpause()
-			if ps.k.IsPaused() {
-				ps.k.Pause()
-				errs = append(errs, fmt.Errorf("cannot undo CUDA checkpoint: kernel is double paused"))
-			} else {
-				if err := postResumeCuda(ps.k, nil /* timeline */); err != nil {
-					errs = append(errs, err)
-				}
-				ps.k.Pause()
-			}
-		} else {
-			if err := postResumeCuda(ps.k, nil /* timeline */); err != nil {
-				errs = append(errs, err)
-			}
+		if err := ps.undoCuda(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if ps.execDone {

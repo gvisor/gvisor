@@ -3702,22 +3702,31 @@ func TestBeforeSaveMountNamespaces(t *testing.T) {
 	if origMntns == nil {
 		t.Fatalf("acquireThreadGroupMountNamespace(GlobalInit) = nil, want non-nil")
 	}
-	l.retainMountNamespace("consistent", tg, origMntns)
+	defer origMntns.DecRef(ctx)
+	l.retainMountNamespace("consistent", tg)
 
 	// When all live tasks in the thread group hold the retained mount namespace,
-	// beforeSaveMountNamespaces succeeds and afterSaveMountNamespaces(true)
-	// re-acquires the same namespace.
+	// beforeSaveMountNamespaces succeeds, concurrent retainMountNamespace calls
+	// during the save window do not acquire a reference, and
+	// afterSaveMountNamespaces(true) re-acquires references for both entries.
 	if err := l.beforeSaveMountNamespaces(); err != nil {
 		t.Fatalf("beforeSaveMountNamespaces() with consistent mount namespace failed: %v", err)
 	}
-	l.afterSaveMountNamespaces(true)
-	gotOrig, err := l.mountNamespaceForContainer("consistent")
-	if err != nil {
-		t.Fatalf("mountNamespaceForContainer(consistent) after resume failed: %v", err)
+	l.retainMountNamespace("concurrent", tg)
+	if mntns, err := l.mountNamespaceForContainer("concurrent"); err == nil {
+		mntns.DecRef(ctx)
+		t.Fatalf("mountNamespaceForContainer(concurrent) during save window succeeded, want error")
 	}
-	defer gotOrig.DecRef(ctx)
-	if gotOrig != origMntns {
-		t.Errorf("mountNamespaceForContainer(consistent) = %p, want %p", gotOrig, origMntns)
+	l.afterSaveMountNamespaces(true)
+	for _, cid := range []string{"consistent", "concurrent"} {
+		got, err := l.mountNamespaceForContainer(cid)
+		if err != nil {
+			t.Fatalf("mountNamespaceForContainer(%s) after resume failed: %v", cid, err)
+		}
+		got.DecRef(ctx)
+		if got != origMntns {
+			t.Errorf("mountNamespaceForContainer(%s) = %p, want %p", cid, got, origMntns)
+		}
 	}
 
 	// Simulate a task that moved to a different mount namespace via
@@ -3727,7 +3736,12 @@ func TestBeforeSaveMountNamespaces(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMountNamespace() failed: %v", err)
 	}
-	l.retainMountNamespace("unshared", tg, otherMntns)
+	l.retainedMntnsMu.Lock()
+	l.retainedMntns["unshared"] = &retainedMountNamespace{
+		tg:    tg,
+		mntns: otherMntns,
+	}
+	l.retainedMntnsMu.Unlock()
 
 	if err := l.beforeSaveMountNamespaces(); err == nil {
 		t.Fatalf("beforeSaveMountNamespaces() with unshared mount namespace succeeded, want error")
