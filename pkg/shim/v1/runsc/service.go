@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -43,7 +42,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/stdio"
 	"github.com/containerd/containerd/v2/pkg/sys/reaper"
 	"github.com/containerd/errdefs"
-	errgrpc "github.com/containerd/errdefs/pkg/errgrpc"
+	"github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/log"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
@@ -1075,18 +1074,15 @@ func (g *GvisorTaskServer) State(ctx context.Context, req *pb.StateRequest) (*pb
 func (g *GvisorTaskServer) Version(ctx context.Context, req *pb.VersionRequest) (*pb.VersionResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	command := runsccmd.DefaultCommand
-	if configured := g.s.versionCommand.Load(); configured != nil && *configured != "" {
-		command = *configured
+	var runsc runsccmd.Runsc
+	if configured := g.s.versionCommand.Load(); configured != nil {
+		runsc.Command = *configured
 	}
-	cmd := exec.CommandContext(ctx, command, "-version")
-	cmd.WaitDelay = 5 * time.Second
-	out, err := cmd.CombinedOutput()
+	version, err := runsc.Version(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get runsc version: %w, output: %s", err, string(out))
+		return nil, err
 	}
-	versionStr := strings.TrimSpace(string(out))
-	return &pb.VersionResponse{Version: versionStr}, nil
+	return &pb.VersionResponse{Version: version}, nil
 }
 
 func setDebug(r *runsccmd.Runsc, d *pb.Debug) *runsccmd.Runsc {

@@ -22,15 +22,43 @@ import (
 	"gvisor.dev/gvisor/pkg/shim/v1/utils"
 )
 
-func (p *Init) abortFuse() error {
+// abortFuse aborts the FUSE connections of the container if FuseAbort is set.
+func (p *Init) abortFuse() {
 	if !p.FuseAbort {
-		return nil
+		return
 	}
-	if err := utils.AbortContainerFuse(p.K8sPodUID, p.Bundle, p.id); err != nil {
+	if err := p.abortContainerFuse(p.K8sPodUID, p.Bundle, p.id); err != nil {
 		log.L.Warningf("Failed to abort FUSE connections for container %q: %v", p.id, err)
-		return err
 	}
-	return nil
+}
+
+// abortFuseAfter aborts the FUSE connections of the container if FuseAbort is
+// set, and within d neither ctx ends nor the returned function is called. A
+// blocked FUSE request can keep the sandbox from pausing, which blocks a runsc
+// call until the requests fail. The returned function waits for an abort that
+// has started.
+func (p *Init) abortFuseAfter(ctx context.Context, d time.Duration, operation string) func() {
+	if !p.FuseAbort {
+		return func() {}
+	}
+	returned := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-time.After(d):
+			log.L.Warningf("runsc %s of container %q takes longer than %v, aborting FUSE connections", operation, p.id, d)
+			p.abortFuse()
+		case <-ctx.Done():
+			// The end of ctx kills runsc, but the call can return much later
+			// if another process holds the output of runsc open.
+		case <-returned:
+		}
+	}()
+	return func() {
+		close(returned)
+		<-stopped
+	}
 }
 
 func (p *Init) isExited() bool {
@@ -91,9 +119,7 @@ func (p *Init) monitorGofer(ctx context.Context) {
 	}
 
 	log.L.Warningf("Container %q wedged in Kernel.Pause following gofer death (PID=%d); aborting FUSE connections", p.id, goferPid)
-	if err := p.abortFuse(); err != nil {
-		log.L.Warningf("abortFuse failed during gofer death escalation for container %q: %v", p.id, err)
-	}
+	p.abortFuse()
 
 	select {
 	case <-p.waitBlock:
