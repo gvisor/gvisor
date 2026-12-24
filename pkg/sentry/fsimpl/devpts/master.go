@@ -195,8 +195,19 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		_, err := nP.CopyOut(t, args[2].Pointer())
 		return 0, err
 	case linux.TIOCSPTLCK:
-		// For now just pretend we implement pty locking.
+		var lock primitive.Int32
+		if _, err := lock.CopyIn(t, args[2].Pointer()); err != nil {
+			return 0, err
+		}
+		mfd.t.locked.Store(lock != 0)
 		return 0, nil
+	case linux.TIOCGPTLCK:
+		var lock primitive.Int32
+		if mfd.t.locked.Load() {
+			lock = 1
+		}
+		_, err := lock.CopyOut(t, args[2].Pointer())
+		return 0, err
 	case linux.TIOCGWINSZ:
 		return 0, mfd.t.ld.windowSize(t, args)
 	case linux.TIOCSWINSZ:
@@ -287,14 +298,15 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 			Flags: flags & ^uint32(linux.O_CLOEXEC),
 		}
 		var replica *vfs.FileDescription
-		if dom := t.LandlockDomain(); dom == nil {
-			replica, err = mfd.t.OpenTTY(t, ptsMnt, replicaD.Dentry(), opts)
-		} else if flags&linux.O_PATH != 0 {
-			// A task restricted by Landlock gets an ordinary O_PATH file for
-			// the replica, as open(2) gives, which needs no Landlock right.
-			// Only O_PATH and O_NOFOLLOW are kept: O_CLOEXEC applies to the
-			// new descriptor below, and other flags, such as O_DIRECTORY, are
-			// ignored.
+		if flags&linux.O_PATH != 0 {
+			// Linux opens the peer with dentry_open() (drivers/tty/pty.c
+			// ptm_open_peer(), L626), which for O_PATH does not call the
+			// tty's open (fs/open.c do_dentry_open(), L915-918). So the
+			// replica gets an ordinary O_PATH file, as open(2) gives: the
+			// pty lock does not apply, it does not become the controlling
+			// terminal, and it needs no Landlock right. Only O_PATH and
+			// O_NOFOLLOW are kept: O_CLOEXEC applies to the new descriptor
+			// below, and other flags, such as O_DIRECTORY, are ignored.
 			replica, err = t.Kernel().VFS().OpenAt(t, t.Credentials(), &vfs.PathOperation{
 				Root:  replicaD,
 				Start: replicaD,
@@ -302,9 +314,11 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 				Flags: flags & (linux.O_PATH | linux.O_NOFOLLOW),
 			})
 		} else {
-			// The replica is checked as reached through the devpts mount.
-			if err := dom.CheckOpenAccessFS(t, replicaD, false /* isDir */, &opts, nil /* deferred */); err != nil {
-				return 0, err
+			if dom := t.LandlockDomain(); dom != nil {
+				// The replica is checked as reached through the devpts mount.
+				if err := dom.CheckOpenAccessFS(t, replicaD, false /* isDir */, &opts, nil /* deferred */); err != nil {
+					return 0, err
+				}
 			}
 			replica, err = mfd.t.OpenTTY(t, ptsMnt, replicaD.Dentry(), opts)
 		}
