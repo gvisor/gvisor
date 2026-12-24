@@ -513,6 +513,11 @@ func (s *sock) Release(ctx context.Context) {
 
 	s.Endpoint.Close()
 
+	// Drop queued errors. A TCP endpoint can outlive its socket, so also stop
+	// it from queueing more.
+	s.Endpoint.SocketOptions().SetIPv4RecvError(false)
+	s.Endpoint.SocketOptions().SetIPv6RecvError(false)
+
 	// SO_LINGER option is valid only for TCP. For other socket types
 	// return after endpoint close.
 	if family, skType, _ := s.Type(); skType == linux.SOCK_STREAM && (family == linux.AF_INET || family == linux.AF_INET6) {
