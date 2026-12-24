@@ -17,10 +17,10 @@ package runsc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -43,7 +43,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/stdio"
 	"github.com/containerd/containerd/v2/pkg/sys/reaper"
 	"github.com/containerd/errdefs"
-	errgrpc "github.com/containerd/errdefs/pkg/errgrpc"
+	"github.com/containerd/errdefs/pkg/errgrpc"
 	"github.com/containerd/log"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
@@ -214,6 +214,25 @@ func (s *runscService) getContainer(id string) (*Container, error) {
 		return nil, errgrpc.ToGRPCf(errdefs.ErrNotFound, "container not created")
 	}
 	return c, nil
+}
+
+// getInit returns the init process of the container by id.
+//
+// +checklocksexclude:s.mu
+func (s *runscService) getInit(id string) (*proc.Init, error) {
+	c, err := s.getContainer(id)
+	if err != nil {
+		return nil, err
+	}
+	p, err := c.Process("")
+	if err != nil {
+		return nil, err
+	}
+	initProc, ok := p.(*proc.Init)
+	if !ok {
+		return nil, fmt.Errorf("process is not init process")
+	}
+	return initProc, nil
 }
 
 // Create creates a new initial process and container with the underlying OCI
@@ -943,17 +962,9 @@ func NewGvisorTaskServer(s extension.TaskServiceExt) *GvisorTaskServer {
 //
 // +checklocksexclude:g.s.mu
 func (g *GvisorTaskServer) Checkpoint(ctx context.Context, req *pb.CheckpointRequest) (*pb.CheckpointResponse, error) {
-	c, err := g.s.getContainer(req.GetId())
+	initProc, err := g.s.getInit(req.GetId())
 	if err != nil {
 		return nil, err
-	}
-	p, err := c.Process("")
-	if err != nil {
-		return nil, err
-	}
-	initProc, ok := p.(*proc.Init)
-	if !ok {
-		return nil, fmt.Errorf("process is not init process")
 	}
 
 	opts := &runsccmd.CheckpointOpts{
@@ -973,9 +984,9 @@ func (g *GvisorTaskServer) Checkpoint(ctx context.Context, req *pb.CheckpointReq
 	if err := initProc.Checkpoint(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
 		runtime = setDebug(runtime, req.GetDebug())
 		if req.GetFsCheckpoint() {
-			return runtime.FSCheckpoint(ctx, c.ID, opts)
+			return runtime.FSCheckpoint(ctx, initProc.ID(), opts)
 		}
-		return runtime.Checkpoint(ctx, c.ID, opts)
+		return runtime.Checkpoint(ctx, initProc.ID(), opts)
 	}); err != nil {
 		return nil, err
 	}
@@ -987,17 +998,9 @@ func (g *GvisorTaskServer) Checkpoint(ctx context.Context, req *pb.CheckpointReq
 //
 // +checklocksexclude:g.s.mu
 func (g *GvisorTaskServer) Wait(ctx context.Context, req *pb.WaitRequest) (*pb.WaitResponse, error) {
-	c, err := g.s.getContainer(req.GetId())
+	initProc, err := g.s.getInit(req.GetId())
 	if err != nil {
 		return nil, err
-	}
-	p, err := c.Process("")
-	if err != nil {
-		return nil, err
-	}
-	initProc, ok := p.(*proc.Init)
-	if !ok {
-		return nil, fmt.Errorf("process is not init process")
 	}
 
 	// Set debug options on the runtime for this execution
@@ -1018,7 +1021,7 @@ func (g *GvisorTaskServer) Wait(ctx context.Context, req *pb.WaitRequest) (*pb.W
 		opts.FSRestore = true
 	}
 
-	exitStatus, err := runsc.WaitWithOptions(ctx, c.ID, opts)
+	exitStatus, err := runsc.WaitWithOptions(ctx, initProc.ID(), opts)
 	if err != nil {
 		return nil, err
 	}
@@ -1026,20 +1029,29 @@ func (g *GvisorTaskServer) Wait(ctx context.Context, req *pb.WaitRequest) (*pb.W
 	return &pb.WaitResponse{ExitStatus: int32(exitStatus)}, nil
 }
 
+// debugState runs runsc state only to write the debug logs that debug asks for.
+//
+// +checklocksexclude:g.s.mu
+func (g *GvisorTaskServer) debugState(ctx context.Context, id string, debug *pb.Debug) error {
+	initProc, err := g.s.getInit(id)
+	if err != nil {
+		return err
+	}
+	return initProc.RuntimeState(ctx, setDebug(initProc.Runtime(), debug))
+}
+
 // State implements taskServer.GvisorTaskServiceExt.
 //
 // +checklocksexclude:g.s.mu
 func (g *GvisorTaskServer) State(ctx context.Context, req *pb.StateRequest) (*pb.StateResponse, error) {
-	if c, err := g.s.getContainer(req.GetId()); err == nil {
-		if p, err := c.Process(""); err == nil {
-			if initProc, ok := p.(*proc.Init); ok {
-				if err := initProc.RuntimeCall(ctx, func(ctx context.Context, runtime *runsccmd.Runsc) error {
-					_, err := setDebug(runtime, req.GetDebug()).State(ctx, c.ID)
-					return err
-				}); err != nil {
-					log.L.Debugf("State with debug failed: %v", err)
-				}
+	if debug := req.GetDebug(); debug != nil {
+		if err := g.debugState(ctx, req.GetId(), debug); err != nil {
+			// If runsc failed by itself, the query below can still succeed.
+			// After the end of a time limit, it would wait for another one.
+			if _, ok := errors.AsType[*runsccmd.ExitError](err); !ok {
+				return nil, err
 			}
+			log.L.Debugf("State with debug failed: %v", err)
 		}
 	}
 
@@ -1075,18 +1087,15 @@ func (g *GvisorTaskServer) State(ctx context.Context, req *pb.StateRequest) (*pb
 func (g *GvisorTaskServer) Version(ctx context.Context, req *pb.VersionRequest) (*pb.VersionResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	command := runsccmd.DefaultCommand
-	if configured := g.s.versionCommand.Load(); configured != nil && *configured != "" {
-		command = *configured
+	var runsc runsccmd.Runsc
+	if configured := g.s.versionCommand.Load(); configured != nil {
+		runsc.Command = *configured
 	}
-	cmd := exec.CommandContext(ctx, command, "-version")
-	cmd.WaitDelay = 5 * time.Second
-	out, err := cmd.CombinedOutput()
+	version, err := runsc.Version(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get runsc version: %w, output: %s", err, string(out))
+		return nil, err
 	}
-	versionStr := strings.TrimSpace(string(out))
-	return &pb.VersionResponse{Version: versionStr}, nil
+	return &pb.VersionResponse{Version: version}, nil
 }
 
 func setDebug(r *runsccmd.Runsc, d *pb.Debug) *runsccmd.Runsc {
