@@ -1229,7 +1229,6 @@ func TestCrictlSandboxPosture(t *testing.T) {
 		GoDebug:              sandboxposture.GoDebug(conf.Platform, conf.ProfileEnable),
 		Cgroup:               true,
 		ExtraFDClasses:       extraFDs,
-		CgoEnabled:           config.CgoEnabled,
 		ChildOfRef:           true,
 		Ref:                  ref,
 	})

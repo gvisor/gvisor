@@ -208,7 +208,6 @@ func testBootPosture(t *testing.T, tc postureCase) {
 		GoDebug:              sandboxposture.GoDebug(conf.Platform, conf.ProfileEnable),
 		Cgroup:               !conf.IgnoreCgroups,
 		ExtraFDClasses:       tc.extraFDClasses,
-		CgoEnabled:           config.CgoEnabled,
 		CoreTags:             conf.EnableCoreTags,
 		// We call container.New directly below, so we are the sandbox parent
 		// (unlike when the containerd shim is in the middle).
