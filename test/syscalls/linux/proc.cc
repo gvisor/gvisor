@@ -19,6 +19,7 @@
 #include <features.h>
 #include <limits.h>
 #include <linux/capability.h>
+#include <linux/futex.h>
 #include <linux/limits.h>
 #include <linux/magic.h>
 #include <linux/prctl.h>
@@ -2975,6 +2976,86 @@ TEST(ProcPidSymlink, SubprocessExited) {
 
   EXPECT_THAT(ReadlinkWhileExited("ns/user", buf, sizeof(buf)),
               SyscallFailsWithErrno(ESRCH));
+}
+
+// Runs as PID 1 of a new PID namespace. The leader exits first with a full
+// robust futex list, so that in gVisor the other thread releases the thread
+// group while the leader is still exiting.
+void ExitInitWithRobustList(int ready_fd, int go_fd) {
+  alignas(16) static char stack[64 << 10];
+  TEST_PCHECK(clone(
+                  +[](void*) {
+                    while (true) {
+                      pause();
+                    }
+                    return 0;
+                  },
+                  stack + sizeof(stack),
+                  CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+                      CLONE_THREAD | CLONE_SYSVSEM,
+                  nullptr) > 0);
+
+  static struct {
+    struct robust_list list;
+    uint32_t futex;
+  } entries[ROBUST_LIST_LIMIT - 1];
+  static struct robust_list_head head;
+  struct robust_list* next = &head.list;
+  for (auto& entry : entries) {
+    entry.list.next = next;
+    entry.futex = 1 | FUTEX_WAITERS;
+    next = &entry.list;
+  }
+  head.list.next = next;
+  head.futex_offset =
+      reinterpret_cast<char*>(&entries[0].futex) -
+      reinterpret_cast<char*>(&entries[0].list);
+  TEST_PCHECK(syscall(SYS_set_robust_list, &head, sizeof(head)) == 0);
+
+  char c = 0;
+  TEST_PCHECK(WriteFd(ready_fd, &c, 1) == 1);
+  TEST_PCHECK(ReadFd(go_fd, &c, 1) == 1);
+  syscall(SYS_exit_group, 0);
+}
+
+TEST(ProcPidSymlink, PIDNamespaceOfExitingInit) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;  // Too many syscalls.
+
+  for (int i = 0; i < 10; ++i) {
+    int ready[2], go[2];
+    ASSERT_THAT(pipe(ready), SyscallSucceeds());
+    ASSERT_THAT(pipe(go), SyscallSucceeds());
+    const FileDescriptor ready_rd(ready[0]), ready_wr(ready[1]);
+    const FileDescriptor go_rd(go[0]), go_wr(go[1]);
+
+    const pid_t child = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+    if (child == 0) {
+      ExitInitWithRobustList(ready_wr.get(), go_rd.get());
+    }
+    ASSERT_THAT(child, SyscallSucceeds());
+
+    char c = 0;
+    ASSERT_THAT(ReadFd(ready_rd.get(), &c, 1), SyscallSucceedsWithValue(1));
+    const std::string path = absl::StrCat("/proc/", child, "/ns/pid");
+    char buf[64];
+    EXPECT_THAT(readlink(path.c_str(), buf, sizeof(buf)), SyscallSucceeds());
+
+    // Read the link until the child is a zombie.
+    ASSERT_THAT(WriteFd(go_wr.get(), &c, 1), SyscallSucceedsWithValue(1));
+    siginfo_t info = {};
+    while (info.si_pid == 0) {
+      EXPECT_THAT(readlink(path.c_str(), buf, sizeof(buf)),
+                  AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(ENOENT),
+                        SyscallFailsWithErrno(EACCES)));
+      ASSERT_THAT(waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT),
+                  SyscallSucceeds());
+    }
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+                SyscallSucceedsWithValue(child));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+  }
 }
 
 // /proc/PID/exe points to the correct binary.
