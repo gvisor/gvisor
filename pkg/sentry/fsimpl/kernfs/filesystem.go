@@ -1214,7 +1214,10 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	defer parent.dirMu.Unlock()
 
 	mntns := vfs.MountNamespaceFromContext(ctx)
-	defer mntns.DecRef(ctx)
+	// The Sentry has no mount namespace if the sandbox has no root container.
+	if mntns != nil {
+		defer mntns.DecRef(ctx)
+	}
 	vfsd := child.VFSDentry()
 	if err := virtfs.PrepareDeleteDentry(mntns, vfsd); err != nil {
 		return err // +checklocksforce: vfsd is not locked.

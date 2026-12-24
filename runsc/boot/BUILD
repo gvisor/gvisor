@@ -207,6 +207,7 @@ go_test(
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/devices/tpuproxy/vfio",
         "//pkg/sentry/fscheckpoint",
+        "//pkg/sentry/fsimpl/cgroup2fs",
         "//pkg/sentry/fsimpl/gofer",
         "//pkg/sentry/fsimpl/sys",
         "//pkg/sentry/kernel",
