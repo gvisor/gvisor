@@ -70,6 +70,7 @@ const (
 
 	// Child roles. The passt roles act as the passt binary that startPasst
 	// runs. roleNetgofer acts as the netgofer binary that startProxy runs.
+	// roleNetgoferStop acts as a running netgofer that stopNetgofer stops.
 	rolePasstOK      = "passt-ok"      // Writes a greeting to the socket and exits.
 	rolePasstDaemon  = "passt-daemon"  // Like passt-ok, but leaves a daemon running.
 	rolePasstFail    = "passt-fail"    // Prints an error and exits with status 1.
@@ -77,6 +78,7 @@ const (
 	rolePasstVersion = "passt-version" // Prints childVersionEnv for --version.
 	roleDaemon       = "daemon"        // The daemon that passt-daemon starts.
 	roleNetgofer     = "netgofer"
+	roleNetgoferStop = "netgofer-stop"
 
 	// fakePasstVersionHang, as childVersionEnv, makes passt-version hang.
 	fakePasstVersionHang = "hang"
@@ -90,6 +92,10 @@ const (
 
 	// fakeNetgoferAck is written by the fake netgofer to the sentry socket.
 	fakeNetgoferAck = "netgofer-passt-ok"
+
+	// fakeNetgoferExiting is written by netgofer-stop to stdout before it
+	// exits on its own.
+	fakeNetgoferExiting = "netgofer-exiting"
 
 	// Exceeds Linux PID_MAX_LIMIT (4194304) so it cannot collide with a live PID.
 	unusedPID = 99999999
@@ -140,6 +146,16 @@ func runChild(role string) {
 	switch role {
 	case roleNetgofer:
 		runFakeNetgofer()
+	case roleNetgoferStop:
+		// Netgofer exits when the sandbox closes its end of the socket.
+		// Stdin stands in for that socket.
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+			childFatalf("reading stdin: %v", err)
+		}
+		if _, err := os.Stdout.WriteString(fakeNetgoferExiting); err != nil {
+			childFatalf("writing stdout: %v", err)
+		}
+		os.Exit(0)
 	case roleDaemon:
 		runFakePasstDaemon()
 	}
