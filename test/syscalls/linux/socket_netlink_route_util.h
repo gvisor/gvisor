@@ -51,9 +51,11 @@ PosixErrorOr<Link> GetLinkByName(const std::string& name);
 // Returns the loopback link on the system. ENOENT if not found.
 PosixErrorOr<Link> LoopbackLink();
 
-// LinkAddLocalAddr adds a new IFA_LOCAL address to the interface.
+// LinkAddLocalAddr adds a new IFA_LOCAL address to the interface, with the
+// given ifaddrmsg.ifa_flags.
 PosixError LinkAddLocalAddr(FileDescriptor& fd, int index, int family,
-                            int prefixlen, const void* addr, int addrlen);
+                            int prefixlen, const void* addr, int addrlen,
+                            uint8_t ifa_flags = 0);
 
 // LinkAddExclusiveLocalAddr adds a new IFA_LOCAL address with NLM_F_EXCL flag
 // to the interface.
@@ -88,6 +90,10 @@ PosixError AddUnicastRoute(int interface, int family, int prefixlen,
 // DelRoute removes a route to the given dst subnet via the given interface.
 PosixError DelUnicastRoute(int interface, int family, int prefixlen,
                            const void* dst, int dstlen);
+
+// AddLocalRoute adds a route of type RTN_LOCAL to the main table.
+PosixError AddLocalRoute(int interface, int family, int prefixlen,
+                         const void* dst, int dstlen);
 
 // ReplaceUnicastRouteViaGateway replaces the route to the given dst subnet via
 // the given interface with one through the on-link gateway gw, using the same
