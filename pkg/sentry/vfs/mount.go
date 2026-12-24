@@ -1549,6 +1549,11 @@ func (mnt *Mount) DecRef(ctx context.Context) {
 }
 
 func (mnt *Mount) destroy(ctx context.Context) {
+	// unlockMounts drops references in no particular order. Drop the filesystem
+	// reference after it: a dentry that is released after its filesystem can
+	// enter the filesystem's dentry cache, which nothing evicts anymore.
+	defer mnt.fs.DecRef(ctx)
+
 	mnt.vfs.lockMounts()
 	defer mnt.vfs.unlockMounts(ctx)
 	if mnt.parent() != nil {
@@ -1580,7 +1585,6 @@ func (mnt *Mount) destroy(ctx context.Context) {
 	if mnt.root != nil {
 		mnt.vfs.delayDecRef(mnt.root)
 	}
-	mnt.vfs.delayDecRef(mnt.fs)
 }
 
 // RefType implements refs.CheckedObject.Type.
