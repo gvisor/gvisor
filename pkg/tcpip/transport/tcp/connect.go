@@ -123,19 +123,13 @@ type handshake struct {
 	retransmitTimer *backoffTimer `state:"nosave"`
 }
 
-// timerHandler returns a clock callback for the handshake backoff timer.
-func timerHandler(e *Endpoint, f func() tcpip.Error) func() {
-	return func() { e.handleTimer(f) }
-}
-
-// handleTimer invokes f with the endpoint mutex held. A timer error closes
-// the connection and notifies waiters. Otherwise, schedule pending segments.
+// finishTimer releases the endpoint mutex at the end of a timer callback. A
+// timer error closes the connection and notifies waiters. Otherwise, schedule
+// pending segments.
 //
-// The caller holds no sender RTT mutex. checklocks cannot express that
-// exclusion on the sender captured by f.
-func (e *Endpoint) handleTimer(f func() tcpip.Error) {
-	e.mu.Lock()
-	if err := f(); err != nil {
+// +checklocksrelease:e.mu
+func (e *Endpoint) finishTimer(err tcpip.Error) {
+	if err != nil {
 		e.lastErrorMu.Lock()
 		// If the handler timed out and we have a lastError recorded (maybe due
 		// to an ICMP message received), promote it to be the hard error.
@@ -176,7 +170,7 @@ func (e *Endpoint) newHandshake() (h *handshake) {
 	e.h = h
 	// By the time handshake is created, e.ID is already initialized.
 	e.TSOffset = e.protocol.tsOffset(e.ID.Local.Addr(), e.ID.Remote.Addr())
-	timer, err := newBackoffTimer(h.ep.stack.Clock(), InitialRTO, MaxRTO, timerHandler(e, h.retransmitHandlerLocked))
+	timer, err := newBackoffTimer(h.ep.stack.Clock(), InitialRTO, MaxRTO, h.handleRetransmitTimer)
 	if err != nil {
 		panic(fmt.Sprintf("newBackOffTimer(_, %s, %s, _) failed: %s", InitialRTO, MaxRTO, err))
 	}
@@ -605,6 +599,14 @@ func (h *handshake) start() {
 		df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
 		expOptVal: h.ep.getExperimentOptionValue(h.ep.route),
 	}, synOpts)
+}
+
+// handleRetransmitTimer is the clock callback of h.retransmitTimer.
+//
+// +checklocksexclude:h.ep.mu
+func (h *handshake) handleRetransmitTimer() {
+	h.ep.mu.Lock()
+	h.ep.finishTimer(h.retransmitHandlerLocked())
 }
 
 // retransmitHandler handles retransmissions of un-acked SYNs.
@@ -1407,6 +1409,18 @@ func (e *Endpoint) handleSegmentLocked(s *segment) (cont bool, err tcpip.Error) 
 	}
 
 	return true, nil
+}
+
+// handleKeepaliveTimer is the clock callback of e.keepalive.timer.
+//
+// +checklocksexclude:e.mu
+func (e *Endpoint) handleKeepaliveTimer() {
+	e.mu.Lock()
+	var err tcpip.Error
+	if e.keepalive.timer.consumeClockWake() {
+		err = e.keepaliveTimerExpired()
+	}
+	e.finishTimer(err)
 }
 
 // keepaliveTimerExpired is called when the keepaliveTimer fires. We send TCP

@@ -72,18 +72,12 @@ type timer struct {
 	callback func()
 }
 
-// init registers expired to run under e.mu when the logical deadline is due.
-func (t *timer) init(e *Endpoint, expired func() tcpip.Error) {
+// init makes the clock call wake at each clock wakeup. wake must lock the
+// endpoint mutex and then call consumeClockWake.
+func (t *timer) init(clock tcpip.Clock, wake func()) {
 	t.state = timerStateDisabled
-	t.clock = e.stack.Clock()
-	t.callback = func() {
-		e.handleTimer(func() tcpip.Error {
-			if t.consumeClockWake() {
-				return expired()
-			}
-			return nil
-		})
-	}
+	t.clock = clock
+	t.callback = wake
 }
 
 // cleanup frees all resources associated with the timer.
