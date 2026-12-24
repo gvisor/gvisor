@@ -289,6 +289,26 @@ TEST(SymlinkTest, SymlinkAtDirWithOpath) {
               SyscallSucceeds());
 }
 
+TEST(SymlinkTest, ReadlinkAtEmptyPath) {
+  char buf;
+  EXPECT_THAT(readlink("", &buf, 1), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(readlink("/", &buf, 1), SyscallFailsWithErrno(EINVAL));
+
+  auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_PATH));
+  EXPECT_THAT(readlinkat(fd.get(), "", &buf, 1), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(readlink(file.path().c_str(), &buf, 1),
+              SyscallFailsWithErrno(EINVAL));
+
+  auto link = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateSymlinkTo(GetAbsoluteTestTmpdir(), "x"));
+  auto linkfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(link.path(), O_PATH | O_NOFOLLOW));
+  ASSERT_THAT(readlinkat(linkfd.get(), "", &buf, 1),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(buf, 'x');
+}
+
 TEST(SymlinkTest, ReadlinkAtDirWithOpath) {
   auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   const std::string filepath = NewTempAbsPathInDir(dir.path());
