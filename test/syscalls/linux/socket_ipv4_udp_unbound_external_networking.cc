@@ -48,6 +48,7 @@ void IPv4UDPUnboundExternalNetworkingSocketTest::SetUp() {
   ASSERT_THAT(getifaddrs(&ifaddr), SyscallSucceeds());
   auto cleanup = absl::MakeCleanup([ifaddr] { freeifaddrs(ifaddr); });
 
+  std::optional<std::pair<int, sockaddr_in>> lo_if, eth_if;
   for (const ifaddrs* ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
     ASSERT_NE(ifa->ifa_name, nullptr);
     ASSERT_NE(ifa->ifa_addr, nullptr);
@@ -56,12 +57,7 @@ void IPv4UDPUnboundExternalNetworkingSocketTest::SetUp() {
       continue;
     }
 
-    std::optional<std::pair<int, sockaddr_in>>& if_pair = *[this, ifa]() {
-      if (strcmp(ifa->ifa_name, "lo") == 0) {
-        return &lo_if_;
-      }
-      return &eth_if_;
-    }();
+    auto& if_pair = strcmp(ifa->ifa_name, "lo") == 0 ? lo_if : eth_if;
 
     const int if_index =
         ASSERT_NO_ERRNO_AND_VALUE(InterfaceIndex(ifa->ifa_name));
@@ -78,12 +74,10 @@ void IPv4UDPUnboundExternalNetworkingSocketTest::SetUp() {
         if_index, *reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr));
   }
 
-  if (!(eth_if_.has_value() && lo_if_.has_value())) {
-    // FIXME(b/137899561): Linux instance for syscall tests sometimes misses its
-    // IPv4 address on eth0.
-    GTEST_SKIP() << " eth_if_.has_value()=" << eth_if_.has_value()
-                 << " lo_if_.has_value()=" << lo_if_.has_value();
-  }
+  ASSERT_TRUE(eth_if.has_value());
+  ASSERT_TRUE(lo_if.has_value());
+  eth_if_ = *eth_if;
+  lo_if_ = *lo_if;
 }
 
 TestAddress V4EmptyAddress() {
@@ -1037,7 +1031,7 @@ TEST_P(IPv4UDPUnboundExternalNetworkingSocketTest,
   // TODO(https://gvisor.dev/issue/6686): gVisor is a strong host, preventing
   // the packet from being sent from the loopback device using the ethernet
   // device's address.
-  if (IsRunningOnGvisor()) {
+  if (IsRunningOnGvisor() && !IsRunningWithHostinet()) {
     EXPECT_EQ(GetAddrStr(AsSockAddr(&src_addr.addr)),
               GetAddr4Str(&lo_if_addr().sin_addr));
   } else {
@@ -1099,7 +1093,7 @@ TEST_P(IPv4UDPUnboundExternalNetworkingSocketTest,
     for (const ip_mreqn& iface : ifaces) {
       // FIXME(b/137790511): Disallow mismatching IP_MULTICAST_IF and
       // SO_BINDTODEVICE.
-      if (IsRunningOnGvisor()) {
+      if (IsRunningOnGvisor() && !IsRunningWithHostinet()) {
         EXPECT_THAT(setsockopt(sender->get(), IPPROTO_IP, IP_MULTICAST_IF,
                                &iface, sizeof(iface)),
                     SyscallSucceeds())
