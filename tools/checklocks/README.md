@@ -246,29 +246,32 @@ until that caller returns. Arguments retain their values from call or defer
 registration, while closures can observe and modify captured variables when they
 execute.
 
-However, if a closure is passed to another function, the anonymous function
-backing that closure will be analyzed assuming no available lock state. For
-example, the following will report violations:
+If a write replaces a pointer, a lock on the old object does not protect the new
+one. checklocks tracks writes to variables, fields, slice and array elements, and
+map entries. A write to a map entry can replace each entry of that map, because
+two keys can be equal. checklocks does not detect a write through an alias, such
+as a different slice index or a second pointer to the same struct, or a write in
+a function that it does not analyze inline.
 
-```go
-func runFunc(f func()) {
-  f()
-}
+A closure or bound method passed to a package-level function can also use the
+caller's locks, if checklocks can prove from the body of that function that it
+only reads data and calls the parameter, directly or through another such
+function. For example, `slices.ContainsFunc(keys, e.hasKeyLocked)` can call a
+method that requires `e.mu` if the caller holds it. Each invocation must return
+with the same locks in the same modes, because the function can call the callback
+zero or more times.
 
-func foo(ts *testStruct) {
-  x := func() {
-    ts.guardedField = 1
-  }
-  ts.mu.Lock()
-  runFunc(x) // We can't know what will happen with x.
-  ts.mu.Unlock()
-}
-```
+If the function does anything else, such as save the callback, write to memory
+(as `slices.SortFunc` does), start a goroutine or call another function, then the
+callback is checked without the caller's locks. A named function can declare its
+own lock requirements when a closure cannot. checklocks checks these requirements
+at the call site, but it cannot resolve a lock on an argument that the callback
+gets from the function.
 
-Since x cannot be annotated, this may require use of the force annotation used
-below. However, if anonymous functions and closures require annotations, there
-may be an opportunity to split them into named functions for improved analysis
-and debuggability, and avoid the need to use force annotations.
+A method that only locks one field of its receiver, defers the matching unlock,
+and calls a callback that has no parameters and no results exports that lock to
+its callers, also in other packages. The callback must preserve the lock and its
+mode, and the lock is not held after the method returns.
 
 ### Mixed Atomic Access and Lock Enforcement
 
