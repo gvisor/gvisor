@@ -17,6 +17,7 @@ package network
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/test/dockerutil"
@@ -63,16 +64,39 @@ func runStaticServer(b *testing.B, serverOpts dockerutil.RunOpts, serverCmd []st
 		b.Fatalf("waiting for %s on port %d: %v", serverOpts.Image, port, err)
 	}
 
-	// Run the client.
-	b.ResetTimer()
-	out, err := client.Run(ctx, dockerutil.RunOpts{
+	runHTTPBenchmark(ctx, b, client, server, port, hey)
+}
+
+// runHTTPBenchmark runs hey in client against port of server, and reports its
+// results. The benchmark timer covers the time from the start of the hey
+// container to its exit.
+func runHTTPBenchmark(
+	ctx context.Context,
+	b *testing.B,
+	client, server *dockerutil.Container,
+	port int,
+	hey *tools.Hey,
+) {
+	b.Helper()
+	if err := client.Create(ctx, dockerutil.RunOpts{
 		Image:      "benchmarks/hey",
 		Links:      []string{server.MakeLink("server")},
 		CpusetCpus: harness.ClientCPUSet(),
-	}, hey.MakeCmd("server", port)...)
-	if err != nil {
-		b.Fatalf("run failed with: %v", err)
+	}, hey.MakeCmd("server", port)...); err != nil {
+		b.Fatalf("failed to create the hey container: %v", err)
 	}
+	b.ResetTimer()
+	if err := client.Start(ctx); err != nil {
+		b.Fatalf("failed to start hey: %v", err)
+	}
+	waitErr := client.Wait(ctx)
 	b.StopTimer()
-	hey.Report(b, out)
+	stdout, stderr, outputErr := client.OutputStreams(ctx)
+	if stderr != "" {
+		b.Logf("hey stderr: %s", stderr)
+	}
+	if err := errors.Join(waitErr, outputErr); err != nil {
+		b.Fatalf("hey failed: %v\nstdout: %s", err, stdout)
+	}
+	hey.Report(b, stdout)
 }

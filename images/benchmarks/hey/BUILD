@@ -11,6 +11,7 @@ go_binary(
     embed = ["@com_github_rakyll_hey//:go_default_library"],
     pure = True,
     static = True,
+    visibility = ["//test/benchmarks/tools:__pkg__"],
 )
 
 executable_image(
