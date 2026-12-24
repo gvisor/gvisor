@@ -77,7 +77,8 @@ type lockState struct {
 	valueIDs *valueIDAllocator
 
 	// loaded records evaluated values independently of subsequent stores.
-	loaded map[*ssa.UnOp]valueIdentity
+	// The keys are *ssa.UnOp and *ssa.Lookup instructions.
+	loaded map[ssa.Value]valueIdentity
 
 	// defers are the stack of defers that have been pushed.
 	defers []*ssa.Defer
@@ -89,6 +90,8 @@ type lockState struct {
 
 // valueIDAllocator allocates deterministic unique numbers for SSA values.
 type valueIDAllocator struct {
+	// root's parameters already have unique names in the initial lock state.
+	root *ssa.Function
 	mu   sync.Mutex
 	ids  map[ssa.Value]uint64
 	next uint64
@@ -115,7 +118,7 @@ func newLockState() *lockState {
 		stored:        make(map[string]valueIdentity),
 		memoryIDs:     new(atomic.Uint64),
 		valueIDs:      &valueIDAllocator{ids: make(map[ssa.Value]uint64)},
-		loaded:        make(map[*ssa.UnOp]valueIdentity),
+		loaded:        make(map[ssa.Value]valueIdentity),
 		defers:        make([]*ssa.Defer, 0),
 		refs:          &refs,
 	}
@@ -301,6 +304,33 @@ func (l *lockState) store(addr ssa.Value, v ssa.Value) {
 	l.stored[addrKey] = valueIdentity{key: key, object: obj, boolean: boolean && known, knownBoolean: known}
 }
 
+// entryKey identifies the storage of a map entry. SSA has no address for it.
+func (l *lockState) entryKey(m, index ssa.Value) string {
+	mapKey, _ := l.valueAndObject(m)
+	key, _ := l.valueAndObject(index)
+	return fmt.Sprintf("&(%s[%s])", mapKey, key)
+}
+
+// updateMap records a write to a map entry. Two different index values can be
+// equal at run time, so the write can replace any known entry of the map.
+func (l *lockState) updateMap(inst *ssa.MapUpdate) {
+	mapKey, _ := l.valueAndObject(inst.Map)
+	l.forgetContents(mapKey)
+	key, obj := l.valueAndObject(inst.Value)
+	l.storeValue(l.entryKey(inst.Map, inst.Key), valueIdentity{key: key, object: obj}, inst.Value.Type())
+}
+
+// lookup snapshots a map entry when the instruction executes, like load.
+func (l *lockState) lookup(inst *ssa.Lookup) {
+	m, ok := inst.X.Type().Underlying().(*types.Map)
+	if !ok {
+		return // A string index.
+	}
+	value := l.snapshot(l.entryKey(inst.X, inst.Index), nil, m.Elem())
+	l.modify()
+	l.loaded[inst] = value
+}
+
 // fieldKey identifies field storage, independently of the value it contains.
 func fieldKey(base string, field types.Object) string {
 	return fmt.Sprintf("&(%s.%s)", base, field.Name())
@@ -421,12 +451,17 @@ func (l *lockState) booleanValue(v ssa.Value) (bool, bool) {
 	return false, false
 }
 
+// initialContents identifies what the address key held at function entry.
+func initialContents(key string, obj types.Object) valueIdentity {
+	return valueIdentity{key: fmt.Sprintf("*(%s)", key), object: obj}
+}
+
 // loadKeyAndObject resolves loads from both SSA addresses and guard paths.
 func (l *lockState) loadKeyAndObject(key string, obj types.Object) (string, types.Object) {
 	if value, ok := l.stored[key]; ok {
 		return value.key, value.object
 	}
-	value := valueIdentity{key: fmt.Sprintf("*(%s)", key), object: obj}
+	value := initialContents(key, obj)
 	if l.unknownMemory {
 		value.key = fmt.Sprintf("{memory:%d}", l.memoryIDs.Add(1))
 	}
@@ -463,12 +498,36 @@ func (l *lockState) intersect(other *lockState) {
 		return !ok || info.exclusive != otherInfo.exclusive
 	})
 	maps.DeleteFunc(l.aliases, func(key, value string) bool { return other.aliases[key] != value })
+	l.intersectValues(other)
+}
+
+// contains reports whether the address key is known to hold value.
+func (l *lockState) contains(key string, value valueIdentity) bool {
+	if stored, ok := l.stored[key]; ok {
+		return stored == value
+	}
+	return !l.unknownMemory && value == initialContents(key, value.object)
+}
+
+// intersectValues retains the known values shared by both paths.
+func (l *lockState) intersectValues(other *lockState) {
+	l.modify()
 	maps.DeleteFunc(l.bindings, func(key, value ssa.Value) bool { return other.bindings[key] != value })
 	// Once any memory facts disagree, missing entries cannot mean untouched
 	// initial contents. Cached reads that agree remain valid across the join.
-	l.unknownMemory = l.unknownMemory || other.unknownMemory || !maps.Equal(l.stored, other.stored)
-	maps.DeleteFunc(l.stored, func(key string, value valueIdentity) bool { return other.stored[key] != value })
-	maps.DeleteFunc(l.loaded, func(key *ssa.UnOp, value valueIdentity) bool { return other.loaded[key] != value })
+	disagree := l.unknownMemory || other.unknownMemory
+	for key, value := range other.stored {
+		disagree = disagree || !l.contains(key, value)
+	}
+	maps.DeleteFunc(l.stored, func(key string, value valueIdentity) bool {
+		if other.contains(key, value) {
+			return false
+		}
+		disagree = true
+		return true
+	})
+	l.unknownMemory = disagree
+	maps.DeleteFunc(l.loaded, func(key ssa.Value, value valueIdentity) bool { return other.loaded[key] != value })
 }
 
 // equivalent includes the facts and pending work that can affect analysis of
@@ -610,6 +669,11 @@ func (l *lockState) valueAndObject(v ssa.Value) (string, types.Object) {
 	v = l.bound(v)
 	switch x := v.(type) {
 	case *ssa.Parameter:
+		// An unbound callback parameter is not a caller parameter with
+		// the same name. Explicit argument bindings were followed above.
+		if l.valueIDs != nil && x.Parent() != l.valueIDs.root {
+			return fmt.Sprintf("{param:%s#%d}", x.Name(), l.valueIDs.idFor(x)), x.Object()
+		}
 		return fmt.Sprintf("{param:%s}", x.Name()), x.Object()
 	case *ssa.Global:
 		return globalLockKey(x.Pkg.Pkg.Path(), x.Name()), x.Object()
@@ -652,10 +716,13 @@ func (l *lockState) valueAndObject(v ssa.Value) (string, types.Object) {
 		s, _ := l.valueAndObject(x.X)
 		return fmt.Sprintf("&(%s[%s])", s, l.indexKey(x.Index)), nil
 	case *ssa.Lookup:
-		s, _ := l.valueAndObject(x.X)
-		i, _ := l.valueAndObject(x.Index)
-		return fmt.Sprintf("%s[%s]", s, i), nil
+		if value, ok := l.loaded[x]; ok {
+			return value.key, value.object
+		}
 	case *ssa.Extract:
+		if lookup, ok := x.Tuple.(*ssa.Lookup); ok && x.Index == 0 {
+			return l.valueAndObject(lookup)
+		}
 		s, _ := l.valueAndObject(x.Tuple)
 		return fmt.Sprintf("%s[%d]", s, x.Index), nil
 	}
