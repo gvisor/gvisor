@@ -942,7 +942,6 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	if saveOpts.Metadata == nil {
 		saveOpts.Metadata = make(map[string]string)
 	}
-	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(l.containerCount())
 
 	// Save runsc version.
 	saveOpts.Metadata[VersionKey] = version.Version()
@@ -956,13 +955,6 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	// Save the sandbox's CPU features.
 	saveOpts.Metadata[sentryapi.CPUFeaturesKey] = strings.Join(l.k.FeatureSet().FeatureNames(), ",")
 
-	// Save container specs.
-	specsStr, err := specutils.ConvertSpecsToString(l.GetContainerSpecs())
-	if err != nil {
-		return err
-	}
-	saveOpts.Metadata[ContainerSpecsKey] = specsStr
-
 	// Save start time of the runsc process.
 	saveOpts.StartTime = starttime.Get()
 
@@ -974,7 +966,27 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	}
 
 	defer l.stopIfKilled()
-	return control.Save(l.k, l.watchdog, saveOpts, execOpts)
+	// PreSave can run a binary in a container. Do not lock imageMu yet, so that
+	// the container can still be destroyed if the binary hangs.
+	if err := control.PreSave(l.k, saveOpts, execOpts); err != nil {
+		return err
+	}
+
+	l.imageMu.Lock()
+	defer l.imageMu.Unlock()
+
+	// Collect these under imageMu, so that they include every container that is
+	// in the image. The device metadata above does not include a container that
+	// started after it was collected: PreSave can close the devices that it
+	// needs.
+	saveOpts.Metadata[ContainerCountKey] = strconv.Itoa(l.containerCount())
+	specsStr, err := specutils.ConvertSpecsToString(l.GetContainerSpecs())
+	if err != nil {
+		return err
+	}
+	saveOpts.Metadata[ContainerSpecsKey] = specsStr
+
+	return saveOpts.Save(l.k.SupervisorContext(), l.k, l.watchdog)
 }
 
 // resume runs post checkpoint resume work.
