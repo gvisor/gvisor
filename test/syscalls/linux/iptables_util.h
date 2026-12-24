@@ -17,6 +17,8 @@
 
 #include <vector>
 
+#include "test/util/posix_error.h"
+
 namespace gvisor {
 namespace testing {
 
@@ -31,6 +33,15 @@ std::vector<char> MakeUserChainTargetReplacePayload4();
 // header (an XT_ERROR_TARGET whose errorname is "my_chain"), which gVisor
 // unmarshals as a UserChainTarget.
 std::vector<char> MakeUserChainTargetReplacePayload6();
+
+// Inserts `rule` at the start of the builtin chain `hook` of the nat table,
+// reads the table back, and then restores the original table. `level` is
+// SOL_IP or SOL_IPV6. `rule` is a complete entry: an ipt_entry or ip6t_entry
+// with its target.
+//
+// Returns the entry that the kernel reports at the start of the chain.
+PosixErrorOr<std::vector<char>> NatRuleRoundTrip(int sock, int level, int hook,
+                                                 const std::vector<char>& rule);
 
 }  // namespace testing
 }  // namespace gvisor

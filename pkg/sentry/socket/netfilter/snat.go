@@ -227,7 +227,7 @@ func (*snatTargetMakerR2) marshal(target target) []byte {
 	st := target.(*snatTarget)
 	nt := linux.XTNATTargetV2{
 		Target: linux.XTEntryTarget{
-			TargetSize: linux.SizeOfXTNATTargetV1,
+			TargetSize: linux.SizeOfXTNATTargetV2,
 			Revision:   2,
 		},
 	}

@@ -20,12 +20,10 @@ network driver and the bridge network driver are tested and supported.
 
 ### Limitations
 
--   `dockerd` inside gVisor needs to be executed with flags `--iptables=false
-    --ip6tables=false` and additional network setup is needed, check
-    [images/basic/docker/start-dockerd.sh](https://github.com/gvisor/gvisor/blob/master/images/basic/docker/start-dockerd.sh)
-    for reference. With iptables disabled, `docker run --expose=` does not
-    expose the port; if a nested container needs to expose ports, inside gVisor
-    use `docker run --network=host`.
+-   gVisor does not enable nftables by default. If the `iptables` command in
+    the image is the nf_tables variant, select `iptables-legacy` instead. The
+    `docker:dind` image does this automatically.
+-   `dockerd --userland-proxy=false` is not supported.
 
 ### Configuration Reference
 
