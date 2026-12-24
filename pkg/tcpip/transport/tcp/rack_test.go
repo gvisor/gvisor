@@ -388,7 +388,7 @@ func TestRACKInitialDSACKWindow(t *testing.T) {
 			// The first DSACK must expand the reordering window regardless
 			// of where the connection starts in sequence space.
 			ctx.snd.rc.DSACKSeen = true
-			ctx.snd.rc.updateRACKReorderWindow()
+			ctx.snd.rc.updateRACKReorderWindow(false /* exitedRecovery */)
 			if got, want := ctx.snd.rc.ReoWnd, 50*time.Millisecond; got != want {
 				t.Errorf("first DSACK window = %s, want %s", got, want)
 			}
@@ -398,7 +398,7 @@ func TestRACKInitialDSACKWindow(t *testing.T) {
 
 			// Another DSACK in the same round cannot expand it again.
 			ctx.snd.rc.DSACKSeen = true
-			ctx.snd.rc.updateRACKReorderWindow()
+			ctx.snd.rc.updateRACKReorderWindow(false /* exitedRecovery */)
 			if got, want := ctx.snd.rc.ReoWnd, 50*time.Millisecond; got != want {
 				t.Errorf("same-round DSACK window = %s, want %s", got, want)
 			}
@@ -407,7 +407,7 @@ func TestRACKInitialDSACKWindow(t *testing.T) {
 			// including when that boundary wraps through zero.
 			ctx.snd.SndUna = ctx.snd.SndNxt
 			ctx.snd.rc.DSACKSeen = true
-			ctx.snd.rc.updateRACKReorderWindow()
+			ctx.snd.rc.updateRACKReorderWindow(false /* exitedRecovery */)
 			if got, want := ctx.snd.rc.ReoWnd, 75*time.Millisecond; got != want {
 				t.Errorf("next-round DSACK window = %s, want %s", got, want)
 			}
@@ -471,7 +471,7 @@ func TestRACKReorderingWindowSaturation(t *testing.T) {
 		ctx.snd.SndUna = ctx.snd.SndNxt
 		ctx.snd.SndNxt.UpdateForward(1)
 		ctx.snd.rc.DSACKSeen = true
-		ctx.snd.rc.updateRACKReorderWindow()
+		ctx.snd.rc.updateRACKReorderWindow(false /* exitedRecovery */)
 
 		mult := min(round+1, math.MaxUint8)
 		window := min(time.Duration(mult)*(rtt/4), rtt)
@@ -482,8 +482,7 @@ func TestRACKReorderingWindowSaturation(t *testing.T) {
 			// The next DSACK must refresh persistence even though its
 			// multiplier is already saturated.
 			ctx.snd.rc.DSACKSeen = false
-			ctx.snd.rc.exitRecovery()
-			ctx.snd.rc.updateRACKReorderWindow()
+			ctx.snd.rc.updateRACKReorderWindow(true /* exitedRecovery */)
 		}
 	}
 	if got, want := ctx.snd.rc.RTTSeq, ctx.snd.SndNxt; got != want {

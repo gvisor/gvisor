@@ -1201,6 +1201,131 @@ func TestRACKCheckReorderWindow(t *testing.T) {
 	}
 }
 
+// TestRACKReorderingWindowPersistence tests that a reordering window widened by
+// a DSACK ages with each completed loss recovery, not with each ACK (RFC 8985,
+// section 6.2, step 4).
+func TestRACKReorderingWindowPersistence(t *testing.T) {
+	const (
+		rtt = 100 * time.Millisecond
+		// persist is the number of recoveries for which a DSACK widens the
+		// window.
+		persist = 16
+	)
+	clock := faketime.NewManualClock()
+	var state tcp.TCPSenderState
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      mtu,
+		Clock:    clock,
+		Probe:    func(s *tcp.TCPEndpointState) { state = s.Sender },
+	})
+	defer c.Cleanup()
+	e2e.SetStackSACKPermitted(t, c, true)
+	e2e.CreateConnectedWithSACKPermittedOption(c)
+	c.EP.SocketOptions().SetDelayOption(false)
+
+	// Pause returns when the processors have handled all queued segments.
+	settle := func() {
+		c.Stack().Pause()
+		c.Stack().Resume()
+	}
+	ack := func(offset int, sacks ...header.SACKBlock) {
+		c.SendAckWithSACK(seqnum.Value(context.TestInitialSequenceNumber).Add(1), offset, sacks)
+		settle()
+	}
+	// block covers the segments [first, last) of the data.
+	block := func(first, last int) header.SACKBlock {
+		start := c.IRS.Add(1)
+		return header.SACKBlock{
+			Start: start.Add(seqnum.Size(first * maxPayload)),
+			End:   start.Add(seqnum.Size(last * maxPayload)),
+		}
+	}
+	data := make([]byte, (1+tcp.InitialCwnd+persist+4+2)*maxPayload)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	sent := 0 // In segments.
+	send := func(n int) {
+		t.Helper()
+		for range n {
+			offset := sent * maxPayload
+			if n, err := c.EP.Write(bytes.NewReader(data[offset:][:maxPayload]), tcpip.WriteOptions{}); err != nil || n != maxPayload {
+				t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, maxPayload)
+			}
+			c.ReceiveAndCheckPacket(data, offset, maxPayload)
+			sent++
+		}
+	}
+	check := func(event string, wantPersist int8) {
+		t.Helper()
+		if r := state.RACKState; r.ReoWndIncr != 2 || r.ReoWndPersist != wantPersist {
+			t.Errorf("after %s: multiplier = %d, persistence = %d, want 2, %d", event, r.ReoWndIncr, r.ReoWndPersist, wantPersist)
+		}
+	}
+	// repair loses the first segment of a flight and receives its fast
+	// retransmission.
+	repair := func(flight int) (first int) {
+		t.Helper()
+		first = sent
+		send(flight)
+		clock.Advance(rtt)
+		for last := first + 2; last <= sent; last++ {
+			ack(first*maxPayload, block(first+1, last))
+		}
+		if !state.FastRecovery.Active {
+			t.Fatal("three SACKs did not start fast recovery")
+		}
+		c.ReceiveAndCheckPacket(data, first*maxPayload, maxPayload)
+		return first
+	}
+
+	// The window cannot exceed the smoothed RTT, so take an RTT sample.
+	send(1)
+	clock.Advance(rtt)
+	ack(sent * maxPayload)
+
+	// The first recovery halves the congestion window. The second flight must
+	// fit in the rest.
+	first := repair(tcp.InitialCwnd)
+	ack(sent*maxPayload, block(first, first+1))
+	check("a DSACK that ends a recovery", persist)
+
+	for range persist {
+		send(1)
+		clock.Advance(rtt)
+		ack(sent * maxPayload)
+	}
+	check("ACKs outside recovery", persist)
+	if got, want := state.RACKState.ReoWnd, rtt/2; got != want {
+		t.Errorf("window after ACKs outside recovery = %s, want %s", got, want)
+	}
+
+	repair(4)
+	ack(sent * maxPayload)
+	check("a fast recovery", persist-1)
+
+	// Two segments always fit in the congestion window, which the recoveries
+	// reduced.
+	first = sent
+	send(2)
+	for timeouts := c.Stack().Stats().TCP.Timeouts; timeouts.Value() == 0; {
+		clock.Advance(rtt)
+		settle()
+	}
+	// This SACK shows no loss, so the sender stays in timeout recovery.
+	ack(first*maxPayload, block(first+1, first+2))
+	var info tcpip.TCPInfoOption
+	if err := c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	if got, want := info.CcState, tcpip.RTORecovery; got != want {
+		t.Fatalf("state after a SACK in timeout recovery = %d, want %d", got, want)
+	}
+	ack(sent * maxPayload)
+	check("a timeout recovery", persist-2)
+}
+
 func TestRACKWithDuplicateACK(t *testing.T) {
 	c := context.New(t, uint32(mtu))
 	defer c.Cleanup()
