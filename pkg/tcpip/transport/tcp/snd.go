@@ -135,12 +135,12 @@ type sender struct {
 	// lr is the loss recovery algorithm used by the sender.
 	lr lossRecovery
 
-	// firstRetransmittedSegXmitTime is the baseline for the user timeout.
-	// If unset, use the oldest outstanding segment's transmit time on an
-	// RTO, or the current time on entry to zero-window probing.
+	// userTimeoutStart is the time from which the user timeout runs: the first
+	// expiry of resendTimer since the peer last made progress. It is unset if
+	// the timer has not expired since then.
 	//
 	// +checklocks:ep.mu
-	firstRetransmittedSegXmitTime tcpip.MonotonicTime
+	userTimeoutStart tcpip.MonotonicTime
 
 	// zeroWindowProbing is set if the sender is currently probing
 	// for zero receive window.
@@ -165,7 +165,9 @@ type sender struct {
 	// +checklocks:ep.mu
 	writeList protectedWriteList
 
-	// resendTimer is used for RTOs.
+	// resendTimer is used for RTOs and zero-window probes. armResendTimer is
+	// the only place that enables it, so that when it is armed, it expires no
+	// later than a user timeout that runs.
 	resendTimer timer `state:"nosave"`
 
 	// rtt.TCPRTTState.SRTT and rtt.TCPRTTState.RTTVar are the "smoothed
@@ -579,6 +581,29 @@ func (s *sender) resendSegment() {
 	}
 }
 
+// untilUserTimeout returns the time left until the user timeout. The result is
+// not positive if the timeout has passed, and is the maximum duration if there
+// is no user timeout or it does not run yet.
+//
+// +checklocks:s.ep.mu
+func (s *sender) untilUserTimeout() time.Duration {
+	userTimeout := s.ep.userTimeout
+	if userTimeout == 0 || s.userTimeoutStart == (tcpip.MonotonicTime{}) {
+		return math.MaxInt64
+	}
+	return s.userTimeoutStart.Add(userTimeout).Sub(s.ep.stack.Clock().NowMonotonic())
+}
+
+// armResendTimer sets resendTimer to expire after the RTO, or at the user
+// timeout if that is earlier. If the user timeout has passed, the timer expires
+// at once. The RTO does not change, because it still applies if the peer
+// acknowledges data before the user timeout.
+//
+// +checklocks:s.ep.mu
+func (s *sender) armResendTimer() {
+	s.resendTimer.enable(min(s.RTO, s.untilUserTimeout()))
+}
+
 // retransmitTimerExpired is called when the retransmit timer expires, and
 // unacknowledged segments are assumed lost, and thus need to be resent.
 // Returns true if the connection is still usable, or false if the connection
@@ -600,31 +625,19 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.6.1.
 	s.rc.tlpRxtOut = false
 
-	// Give up if we've waited more than a minute since the last resend or
-	// if a user time out is set and we have exceeded the user specified
-	// timeout since the first retransmission.
-	uto := s.ep.userTimeout
-
-	if s.firstRetransmittedSegXmitTime == (tcpip.MonotonicTime{}) {
-		// We store the original xmitTime of the segment that we are
-		// about to retransmit as the retransmission time. This is
-		// required as by the time the retransmitTimer has expired the
-		// segment has already been sent and unacked for the RTO at the
-		// time the segment was sent.
-		s.firstRetransmittedSegXmitTime = s.writeList.Front().xmitTime
+	// The user timeout runs from the first expiry, which must not close the
+	// connection even if the RTO is longer than the user timeout: the peer had
+	// no chance yet to answer a retransmission or a window probe.
+	if s.userTimeoutStart == (tcpip.MonotonicTime{}) {
+		s.userTimeoutStart = s.ep.stack.Clock().NowMonotonic()
 	}
 
-	elapsed := s.ep.stack.Clock().NowMonotonic().Sub(s.firstRetransmittedSegXmitTime)
-	remaining := s.maxRTO
-	if uto != 0 {
-		// Cap to the user specified timeout if one is specified.
-		remaining = uto - elapsed
-	}
-
+	// Give up at the user timeout, or after too many unanswered probes.
+	//
 	// Always honor the user-timeout irrespective of whether the zero
 	// window probes were acknowledged.
 	// net/ipv4/tcp_timer.c::tcp_probe_timer()
-	if remaining <= 0 || s.unackZeroWindowProbes >= s.maxRetries {
+	if s.untilUserTimeout() <= 0 || s.unackZeroWindowProbes >= s.maxRetries {
 		s.ep.stack.Stats().TCP.EstablishedTimedout.Increment()
 		return &tcpip.ErrTimeout{}
 	}
@@ -634,11 +647,6 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// Cap the RTO as per RFC 1122 4.2.3.1, RFC 6298 5.5
 	if s.RTO > s.maxRTO {
 		s.RTO = s.maxRTO
-	}
-
-	// Cap RTO to remaining time.
-	if s.RTO > remaining {
-		s.RTO = remaining
 	}
 
 	if s.zeroWindowProbing && s.SndUna == s.SndNxt {
@@ -694,7 +702,8 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 
 	// RFC 1122 4.2.2.17: Start sending zero window probes when we still see a
 	// zero receive window after retransmission interval and we have data to
-	// send.
+	// send. A FIN does not need window space, so it is sent again instead.
+	s.zeroWindowProbing = s.SndWnd == 0 && s.writeNext.payloadSize() != 0
 	if s.zeroWindowProbing {
 		s.sendZeroWindowProbe()
 		// RFC 1122 4.2.2.17: A TCP MAY keep its offered receive window closed
@@ -703,6 +712,7 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 		// MUST allow the connection to stay open.
 		return nil
 	}
+	s.unackZeroWindowProbes = 0
 
 	seg := s.writeNext
 	// RFC 1122 4.2.3.5: Close the connection when the number of
@@ -995,6 +1005,8 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 				// OK to send, at least 1 MSS sized segment fits
 				// in the receiver's advertised window.
 			default:
+				// TODO(gvisor.dev/issue/18616): Retransmit the part of the
+				// oldest segment that fits in the window.
 				return false
 			}
 		}
@@ -1071,7 +1083,7 @@ func (s *sender) sendZeroWindowProbe() {
 	s.sendSegmentFromPacketBuffer(pkt, header.TCPFlagAck, s.SndUna-1)
 
 	// Rearm the timer to continue probing.
-	s.resendTimer.enable(s.RTO)
+	s.armResendTimer()
 }
 
 // +checklocks:s.ep.mu
@@ -1080,19 +1092,20 @@ func (s *sender) enableZeroWindowProbing() {
 	// probe's deadline across writes, but rearm the timer if an ACK
 	// stopped it after acknowledging all outstanding data.
 	if !s.zeroWindowProbing || !s.resendTimer.enabled() {
-		s.resendTimer.enable(s.RTO)
+		s.armResendTimer()
 	}
 	s.zeroWindowProbing = true
-	if s.firstRetransmittedSegXmitTime == (tcpip.MonotonicTime{}) {
-		s.firstRetransmittedSegXmitTime = s.ep.stack.Clock().NowMonotonic()
-	}
 }
 
 // +checklocks:s.ep.mu
 func (s *sender) disableZeroWindowProbing() {
 	s.zeroWindowProbing = false
 	s.unackZeroWindowProbes = 0
-	s.firstRetransmittedSegXmitTime = tcpip.MonotonicTime{}
+	// An open window is progress only for unsent data. If sent data is still
+	// unacknowledged, the user timeout continues to run.
+	if s.SndUna == s.SndNxt {
+		s.userTimeoutStart = tcpip.MonotonicTime{}
+	}
 	s.resendTimer.disable()
 }
 
@@ -1121,12 +1134,11 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 			// Schedule PTO after transmitting new data that wasn't itself a TLP probe.
 			s.schedulePTO()
 		} else if !s.resendTimer.enabled() {
+			// Unacknowledged data always needs a timer. Outstanding can be
+			// zero here: a timeout clears it, and the receive window may not
+			// let the sender retransmit.
 			s.probeTimer.disable()
-			if s.Outstanding > 0 {
-				// Enable the resend timer if it's not enabled yet and there is
-				// outstanding data.
-				s.resendTimer.enable(s.RTO)
-			}
+			s.armResendTimer()
 		}
 	}
 }
@@ -1691,6 +1703,12 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			}
 		}
 
+		// The user timeout limits how long the peer makes no progress. A
+		// sender that always has data in flight must not count the time since
+		// a retransmission that the peer has acknowledged. Stop the user
+		// timeout before arming a timer, which would honor it.
+		s.userTimeoutStart = tcpip.MonotonicTime{}
+
 		if s.shouldSchedulePTO() {
 			// Schedule PTO upon receiving an ACK that cumulatively acknowledges data.
 			// See https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.5.1.
@@ -1699,7 +1717,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			// When an ack is received we must rearm the timer.
 			// RFC 6298 5.3
 			s.probeTimer.disable()
-			s.resendTimer.enable(s.RTO)
+			s.armResendTimer()
 		}
 
 		// Remove all acknowledged data from the write list.
@@ -1791,8 +1809,6 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// RFC 6298 Rule 5.3
 		if s.SndUna == s.SndNxt {
 			s.Outstanding = 0
-			// Reset firstRetransmittedSegXmitTime to the zero value.
-			s.firstRetransmittedSegXmitTime = tcpip.MonotonicTime{}
 			s.resendTimer.disable()
 			s.probeTimer.disable()
 		}
@@ -1856,14 +1872,14 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 		switch {
 		case err != nil:
 			if !s.resendTimer.enabled() {
-				s.resendTimer.enable(s.RTO)
+				s.armResendTimer()
 			}
 		case s.FastRecovery.Active && s.ep.SACKPermitted && seg.xmitCount > 1 && seg == s.writeList.Front():
 			// Allow a full RTO after retransmitting the oldest outstanding
 			// data (RFC 6298, section 5). Retransmitting later holes in SACK
 			// recovery must not postpone the oldest segment's deadline.
 			s.probeTimer.disable()
-			s.resendTimer.enable(s.RTO)
+			s.armResendTimer()
 		}
 	}
 
