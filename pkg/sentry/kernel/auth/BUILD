@@ -8,17 +8,6 @@ package(
 )
 
 go_template_instance(
-    name = "atomicptr_credentials",
-    out = "atomicptr_credentials_unsafe.go",
-    package = "auth",
-    suffix = "Credentials",
-    template = "//pkg/sync/atomicptr:generic_atomicptr",
-    types = {
-        "Value": "Credentials",
-    },
-)
-
-go_template_instance(
     name = "id_map_range",
     out = "id_map_range.go",
     package = "auth",
@@ -64,7 +53,6 @@ declare_rwmutex(
 go_library(
     name = "auth",
     srcs = [
-        "atomicptr_credentials_unsafe.go",
         "auth.go",
         "capability_set.go",
         "context.go",
