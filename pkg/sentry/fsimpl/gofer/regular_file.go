@@ -493,7 +493,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 		rw.off += n
 		rw.d.inode.dataMu.Lock()
 		defer rw.d.inode.dataMu.Unlock()
-		if rw.off > rw.d.inode.size.Load() {
+		if n > 0 && rw.off > rw.d.inode.size.Load() {
 			rw.d.inode.size.Store(rw.off)
 			// The remote file's size will implicitly be extended to the correct
 			// value when we write back to it.
@@ -566,7 +566,7 @@ func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, erro
 		}
 	}
 exitLoop:
-	if rw.off > rw.d.inode.size.Load() {
+	if done > 0 && rw.off > rw.d.inode.size.Load() {
 		rw.d.inode.size.Store(rw.off)
 		// The remote file's size will implicitly be extended to the correct
 		// value when we write back to it.

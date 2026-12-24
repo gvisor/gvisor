@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <iterator>
@@ -630,6 +631,26 @@ TEST_F(WriteTest, WriteExtendsPastEOF) {
   ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
   EXPECT_EQ(st.st_size,
             static_cast<off_t>(initial_data.size() + additional.size()));
+}
+
+TEST_F(WriteTest, FailedWriteDoesNotExtendFile) {
+  // Avoid SIGXFSZ before the write reaches the filesystem.
+  struct rlimit lim;
+  ASSERT_THAT(getrlimit(RLIMIT_FSIZE, &lim), SyscallSucceeds());
+  SKIP_IF(lim.rlim_cur != RLIM_INFINITY);
+
+  TempPath tmpfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(tmpfile.path().c_str(), O_RDWR));
+
+  const off_t off = lseek(fd.get(), INT64_MAX, SEEK_SET);
+  SKIP_IF(off == -1 && errno == EINVAL);
+  ASSERT_THAT(off, SyscallSucceedsWithValue(INT64_MAX));
+  ASSERT_THAT(write(fd.get(), "x", 1), SyscallFails());
+
+  struct stat st;
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, 0);
 }
 
 // Test pwrite at offset beyond EOF creates a hole.
