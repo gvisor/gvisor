@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -2284,10 +2286,9 @@ func TestStartSubcontainerHostFSAccessRejected(t *testing.T) {
 	rootConf.DirectFS = false
 	rootConf.DisableSeccomp = false
 	l := &Loader{
-		root:          containerInfo{conf: rootConf, spec: testSpec()},
-		hostFS:        filter.HostFSNone,
-		processes:     map[execID]*execProcess{{cid: "sub"}: {}},
-		failedToStart: map[string]struct{}{},
+		root:      containerInfo{conf: rootConf, spec: testSpec()},
+		hostFS:    filter.HostFSNone,
+		processes: map[execID]*execProcess{{cid: "sub"}: {}},
 	}
 	subConf := testConfig()
 	subConf.DirectFS = true
@@ -2296,7 +2297,7 @@ func TestStartSubcontainerHostFSAccessRejected(t *testing.T) {
 		t.Fatalf("startSubcontainer() = %v, want directfs disabled error", err)
 	}
 	l.mu.Lock()
-	_, failed := l.failedToStart["sub"]
+	failed := l.processes[execID{cid: "sub"}].failedToStart
 	l.mu.Unlock()
 	if !failed {
 		t.Errorf("failedToStart does not record rejected subcontainer")
@@ -2895,9 +2896,12 @@ func TestGoferMonitorSkipsExitedContainer(t *testing.T) {
 	}
 	defer unix.Close(fds[0])
 
+	l.mu.Lock()
+	ep := l.processes[execID{cid: "foo"}]
+	l.mu.Unlock()
 	killed := make(chan bool, 1)
 	go func() {
-		killed <- l.monitorGofer("foo", fds[0])
+		killed <- l.monitorGofer("foo", ep, fds[0])
 	}()
 	if err := unix.Close(fds[1]); err != nil {
 		t.Fatalf("Close peer: %v", err)
@@ -2941,6 +2945,24 @@ func TestGoferMonitorKillsRunningContainer(t *testing.T) {
 	}
 	if l.k.HasNonExitingContainerTasks("unknown") {
 		t.Fatal(`HasNonExitingContainerTasks("unknown") = true, want false`)
+	}
+
+	// The gofer of an earlier container with the same ID must not kill it.
+	tg, err := l.threadGroupFromID(execID{cid: "foo"})
+	if err != nil {
+		t.Fatalf("threadGroupFromID: %v", err)
+	}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	defer unix.Close(fds[0])
+	if err := unix.Close(fds[1]); err != nil {
+		t.Fatalf("Close peer: %v", err)
+	}
+	destroyed := &execProcess{tg: tg}
+	if l.monitorGofer("foo", destroyed, fds[0]) {
+		t.Fatal("monitorGofer sent SIGKILL to a new container with the ID of a destroyed one")
 	}
 
 	// Closing the gofer socket while the container is running must still kill it.
@@ -3255,7 +3277,7 @@ func TestWaitResumeDestroyKeepsPriorError(t *testing.T) {
 	op.finish(wantErr)
 
 	l.mu.Lock()
-	l.resumeDisabled = true
+	l.destroyed = true
 	l.mu.Unlock()
 	if err := l.waitResume(); err != wantErr {
 		t.Fatalf("waitResume() = %v, want %v", err, wantErr)
@@ -3269,7 +3291,7 @@ func TestWaitResumeDestroyKeepsPriorError(t *testing.T) {
 func TestWaitResumeDestroyWhenNoResumes(t *testing.T) {
 	l := &Loader{}
 	l.mu.Lock()
-	l.resumeDisabled = true
+	l.destroyed = true
 	l.mu.Unlock()
 	if err := l.waitResume(); err != nil {
 		t.Fatalf("waitResume() = %v, want nil", err)
@@ -3305,7 +3327,7 @@ func TestWaitResumeForSaveDestroyedWhileWaiting(t *testing.T) {
 
 		// Simulate Destroy while save is queued, then finish op with nil.
 		l.mu.Lock()
-		l.resumeDisabled = true
+		l.destroyed = true
 		l.mu.Unlock()
 		op.finish(nil /* err */)
 
@@ -3376,6 +3398,470 @@ func TestResumeCheckpointGenRace(t *testing.T) {
 	}
 	if got := l.k.CheckpointGen().Count; got != iterations {
 		t.Fatalf("CheckpointGen().Count = %d, want %d", got, iterations)
+	}
+}
+
+// firstWriteHook is an io.Writer that discards its input. It calls f on the
+// first write.
+type firstWriteHook struct {
+	once sync.Once
+	f    func()
+}
+
+func (w *firstWriteHook) Write(p []byte) (int, error) {
+	w.once.Do(w.f)
+	return len(p), nil
+}
+
+// TestContainerOperationsWaitForSave checks that operations that start, destroy
+// or change a container do not run while the kernel is saved.
+func TestContainerOperationsWaitForSave(t *testing.T) {
+	// The operations fail, because this container does not exist.
+	const cid = "bar"
+	for _, tc := range []struct {
+		name    string
+		op      func(l *Loader) error
+		wantErr string
+	}{
+		{
+			name: "start",
+			op: func(l *Loader) error {
+				return l.startSubcontainer(&specs.Spec{}, l.root.conf, cid, nil, nil, nil, nil, nil, nil)
+			},
+			wantErr: `trying to start a deleted container "bar"`,
+		},
+		{
+			name:    "destroy",
+			op:      func(l *Loader) error { return l.destroySubcontainer(cid) },
+			wantErr: `container "bar" not found`,
+		},
+		{
+			name: "exec",
+			op: func(l *Loader) error {
+				_, err := l.executeAsync(&control.ExecArgs{ContainerID: cid})
+				return err
+			},
+			wantErr: `container "bar" not found`,
+		},
+		{
+			name: "mount",
+			op: func(l *Loader) error {
+				return l.ctrl.manager.Mount(&sentryapi.MountArgs{ContainerID: cid}, nil)
+			},
+			wantErr: "container bar is deleted",
+		},
+		{
+			name: "drain dentry cache",
+			op: func(l *Loader) error {
+				return l.ctrl.manager.DrainDentryCache(&sentryapi.DrainDentryCacheArgs{ContainerID: cid, Path: "/"}, nil)
+			},
+			wantErr: `container "bar" is deleted`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, stop := startTestLoader(t)
+			defer stop()
+
+			done := make(chan error, 1)
+			saveOpts := state.SaveOpts{
+				Resume: true,
+				Destination: &firstWriteHook{f: func() {
+					go func() { done <- tc.op(l) }()
+					// A slow machine can only hide a failure here, not cause one.
+					select {
+					case err := <-done:
+						t.Error("the operation finished during the save")
+						// The result is checked after the save.
+						done <- err
+					case <-time.After(100 * time.Millisecond):
+					}
+					// The waiting operation must not block queries.
+					_ = l.containerRuntimeState(cid)
+				}},
+			}
+			defer func() {
+				if err := saveOpts.Close(); err != nil {
+					t.Errorf("saveOpts.Close(): %v", err)
+				}
+			}()
+			if err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{}); err != nil {
+				t.Fatalf("saveWithOpts(): %v", err)
+			}
+			if err := <-done; err == nil || err.Error() != tc.wantErr {
+				t.Errorf("the operation returned %v, want %q", err, tc.wantErr)
+			}
+			if err := l.waitResume(); err != nil {
+				t.Errorf("waitResume(): %v", err)
+			}
+		})
+	}
+}
+
+// TestSaveMetadataIncludesLateContainer checks that the metadata of a save
+// includes a container that was added while the save waited for an operation.
+func TestSaveMetadataIncludesLateContainer(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	const cid = "bar"
+	wantCount := strconv.Itoa(l.containerCount() + 1)
+	saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+	defer func() {
+		if err := saveOpts.Close(); err != nil {
+			t.Errorf("saveOpts.Close(): %v", err)
+		}
+	}()
+
+	l.imageMu.RLock()
+	saveErr := make(chan error, 1)
+	go func() {
+		saveErr <- l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+	}()
+	// This goroutine holds imageMu, so it must not try to lock it again. The
+	// checklocks build tag makes that panic.
+	canRLock := func() bool {
+		ok := make(chan bool)
+		go func() {
+			locked := l.imageMu.TryRLock()
+			if locked {
+				l.imageMu.RUnlock()
+			}
+			ok <- locked
+		}()
+		return <-ok
+	}
+	// Wait until the save waits for imageMu: a waiting writer blocks new readers.
+	for canRLock() {
+		select {
+		case err := <-saveErr:
+			l.imageMu.RUnlock()
+			t.Fatalf("saveWithOpts() returned without locking imageMu: %v", err)
+		default:
+		}
+	}
+	if err := l.createSubcontainer(cid, nil); err != nil {
+		l.imageMu.RUnlock()
+		t.Fatalf("createSubcontainer(): %v", err)
+	}
+	name := l.registerContainer(&specs.Spec{}, cid)
+	l.imageMu.RUnlock()
+
+	if err := <-saveErr; err != nil {
+		t.Fatalf("saveWithOpts(): %v", err)
+	}
+	if err := l.waitResume(); err != nil {
+		t.Errorf("waitResume(): %v", err)
+	}
+	if got := saveOpts.Metadata[ContainerCountKey]; got != wantCount {
+		t.Errorf("container count in the metadata = %q, want %q", got, wantCount)
+	}
+	savedSpecs, err := specutils.GetSpecsFromString(saveOpts.Metadata[ContainerSpecsKey])
+	if err != nil {
+		t.Fatalf("GetSpecsFromString(): %v", err)
+	}
+	if _, ok := savedSpecs[name]; !ok {
+		t.Errorf("specs in the metadata = %v, want an entry for %q", savedSpecs, name)
+	}
+}
+
+// saveContainerSpecs saves the kernel of l and resumes it. It returns the
+// container specs in the metadata, after checking them against the count.
+func saveContainerSpecs(t *testing.T, l *Loader) (map[string]*specs.Spec, error) {
+	t.Helper()
+	saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+	defer func() {
+		if err := saveOpts.Close(); err != nil {
+			t.Errorf("saveOpts.Close(): %v", err)
+		}
+	}()
+	if err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{}); err != nil {
+		return nil, err
+	}
+	if err := l.waitResume(); err != nil {
+		t.Errorf("waitResume(): %v", err)
+	}
+	savedSpecs, err := specutils.GetSpecsFromString(saveOpts.Metadata[ContainerSpecsKey])
+	if err != nil {
+		t.Fatalf("GetSpecsFromString(): %v", err)
+	}
+	if got, want := saveOpts.Metadata[ContainerCountKey], strconv.Itoa(len(savedSpecs)); got != want {
+		t.Errorf("container count in the metadata = %q, want the number of specs, %q", got, want)
+	}
+	return savedSpecs, nil
+}
+
+// TestSaveMetadataExcludesContainerWithoutProcess checks that the metadata of a
+// save does not include a container that did not start.
+func TestSaveMetadataExcludesContainerWithoutProcess(t *testing.T) {
+	const cid = "bar"
+	for _, tc := range []struct {
+		name  string
+		start bool
+	}{
+		{name: "created", start: false},
+		{name: "failed to start", start: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, stop := startTestLoader(t)
+			defer stop()
+
+			if err := l.createSubcontainer(cid, nil); err != nil {
+				t.Fatalf("createSubcontainer(): %v", err)
+			}
+			if tc.start {
+				const wantErr = "importing fds"
+				if err := l.startSubcontainer(testSpec(), l.root.conf, cid, nil, nil, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), wantErr) {
+					t.Fatalf("startSubcontainer() = %v, want %q", err, wantErr)
+				}
+			}
+			savedSpecs, err := saveContainerSpecs(t, l)
+			if err != nil {
+				t.Fatalf("saveWithOpts(): %v", err)
+			}
+			if _, ok := savedSpecs[l.root.containerName]; !ok || len(savedSpecs) != 1 {
+				t.Errorf("specs in the metadata = %v, want only %q", savedSpecs, l.root.containerName)
+			}
+		})
+	}
+}
+
+// TestSaveDuplicateContainerName checks that a save fails while two containers
+// have the same name, and has the spec of the container that is left after one
+// of them was destroyed.
+func TestSaveDuplicateContainerName(t *testing.T) {
+	const (
+		name   = "restarted"
+		oldCID = "old"
+		newCID = "new"
+	)
+	for _, tc := range []struct {
+		destroy string
+		want    string
+	}{
+		{destroy: oldCID, want: newCID},
+		{destroy: newCID, want: oldCID},
+	} {
+		t.Run("destroy "+tc.destroy, func(t *testing.T) {
+			l, stop := startTestLoader(t)
+			defer stop()
+
+			for _, cid := range []string{oldCID, newCID} {
+				if err := l.createSubcontainer(cid, nil); err != nil {
+					t.Fatalf("createSubcontainer(%q): %v", cid, err)
+				}
+				l.registerContainer(&specs.Spec{
+					Hostname:    cid,
+					Annotations: map[string]string{specutils.ContainerdContainerNameAnnotation: name},
+				}, cid)
+			}
+			if _, err := saveContainerSpecs(t, l); !errors.Is(err, errDuplicateContainerName) {
+				t.Fatalf("saveWithOpts() = %v, want %v", err, errDuplicateContainerName)
+			}
+			if err := l.destroySubcontainer(tc.destroy); err != nil {
+				t.Fatalf("destroySubcontainer(%q): %v", tc.destroy, err)
+			}
+			savedSpecs, err := saveContainerSpecs(t, l)
+			if err != nil {
+				t.Fatalf("saveWithOpts() after destroy: %v", err)
+			}
+			if spec, ok := savedSpecs[name]; !ok || spec.Hostname != tc.want {
+				t.Errorf("spec of %q in the metadata = %+v, want the one of container %q", name, spec, tc.want)
+			}
+		})
+	}
+}
+
+// TestCreateAfterFailedStart checks that a new container is not reported as
+// failed because of an earlier container with its ID.
+func TestCreateAfterFailedStart(t *testing.T) {
+	const cid = "bar"
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	if err := l.createSubcontainer(cid, nil); err != nil {
+		t.Fatalf("createSubcontainer(): %v", err)
+	}
+	const wantErr = "importing fds"
+	if err := l.startSubcontainer(testSpec(), l.root.conf, cid, nil, nil, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("startSubcontainer() = %v, want %q", err, wantErr)
+	}
+	if got, want := l.containerRuntimeState(cid), sentryapi.RuntimeStateStopped; got != want {
+		t.Errorf("runtime state after the failed start = %v, want %v", got, want)
+	}
+	if err := l.destroySubcontainer(cid); err != nil {
+		t.Fatalf("destroySubcontainer(): %v", err)
+	}
+	if err := l.createSubcontainer(cid, nil); err != nil {
+		t.Fatalf("createSubcontainer() after destroy: %v", err)
+	}
+	if got, want := l.containerRuntimeState(cid), sentryapi.RuntimeStateCreating; got != want {
+		t.Errorf("runtime state of the new container = %v, want %v", got, want)
+	}
+}
+
+// TestRetryFailedStart checks that neither the gofer of a failed start nor what
+// it left in the entry of the container affects a retry.
+func TestRetryFailedStart(t *testing.T) {
+	const cid = "bar"
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	if err := l.createSubcontainer(cid, nil); err != nil {
+		t.Fatalf("createSubcontainer(): %v", err)
+	}
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/cat"}
+	spec.Linux = &specs.Linux{Namespaces: []specs.LinuxNamespace{{Type: specs.PIDNamespace}}}
+
+	pipe := func() (*os.File, *os.File) {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("Pipe: %v", err)
+		}
+		t.Cleanup(func() {
+			// The test may have closed them.
+			_ = r.Close()
+			_ = w.Close()
+		})
+		return r, w
+	}
+	stdinR, stdinW := pipe()
+	stdoutR, stdoutW := pipe()
+	start := func(goferFD *fd.FD, mountConf specutils.GoferMountConf) error {
+		stdioFDs, err := fd.NewFromFiles([]*os.File{stdinR, stdoutW, os.Stderr})
+		if err != nil {
+			t.Fatalf("NewFromFiles: %v", err)
+		}
+		// A start only takes some of the FDs if it fails.
+		defer func() {
+			for _, f := range stdioFDs {
+				_ = f.Close()
+			}
+		}()
+		return l.startSubcontainer(spec, l.root.conf, cid, stdioFDs, []*fd.FD{goferFD}, nil, nil, []specutils.GoferMountConf{mountConf}, nil)
+	}
+
+	// This start fails before it mounts anything, so the test still has the gofer
+	// connection and keeps it open.
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	failedGoferFD, failedGofer := fd.New(fds[0]), fd.New(fds[1])
+	defer func() {
+		_ = failedGoferFD.Close()
+		_ = failedGofer.Close() // Usually closed below.
+	}()
+	wantErr := "creating mount namespace: root gofer mount config"
+	if err := start(failedGoferFD, specutils.GoferMountConf{Lower: specutils.Lisafs, NonDir: true}); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("startSubcontainer() = %v, want %q", err, wantErr)
+	}
+	l.mu.Lock()
+	ep := *l.processes[execID{cid: cid}]
+	l.mu.Unlock()
+	if want := (execProcess{failedToStart: true}); ep != want {
+		t.Errorf("the failed start left %+v, want %+v", ep, want)
+	}
+
+	goferFD, stopGofer, err := startGofer(spec.Root.Path, l.root.conf)
+	if err != nil {
+		t.Fatalf("startGofer: %v", err)
+	}
+	defer stopGofer()
+	mountConf := specutils.GoferMountConf{Lower: specutils.Lisafs}
+	if err := start(fd.New(goferFD), mountConf); err != nil {
+		t.Fatalf("startSubcontainer() after a failed start: %v", err)
+	}
+	wantErr = "was already started"
+	if err := start(fd.New(-1), mountConf); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Errorf("startSubcontainer() of a running container = %v, want %q", err, wantErr)
+	}
+	if err := l.startSubcontainer(spec, l.root.conf, l.sandboxID, nil, nil, nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Errorf("startSubcontainer() of the sandbox = %v, want %q", err, wantErr)
+	}
+
+	// The container must outlive the gofer of the failed start. A slow machine
+	// can only hide a failure here, not cause one.
+	if err := failedGofer.Close(); err != nil {
+		t.Fatalf("closing the gofer of the failed start: %v", err)
+	}
+	// Only the container may have this end, so that reads end with it.
+	if err := stdoutW.Close(); err != nil {
+		t.Fatalf("closing stdout: %v", err)
+	}
+	for i := range 1000 {
+		want := [1]byte{byte(i)}
+		if _, err := stdinW.Write(want[:]); err != nil {
+			t.Fatalf("write %d to the container: %v", i, err)
+		}
+		var got [1]byte
+		if _, err := io.ReadFull(stdoutR, got[:]); err != nil {
+			t.Fatalf("read %d from the container: %v", i, err)
+		}
+		if got != want {
+			t.Fatalf("read %d from the container = %v, want %v", i, got, want)
+		}
+	}
+	if err := stdinW.Close(); err != nil {
+		t.Fatalf("closing stdin: %v", err)
+	}
+	var ws uint32
+	if err := l.waitContainer(cid, &ws); err != nil {
+		t.Fatalf("waitContainer(): %v", err)
+	}
+	if ws != 0 {
+		t.Errorf("wait status = %#x, want 0", ws)
+	}
+}
+
+// TestWaitContainerReplacedDuringRestore checks that a wait for a container
+// that was destroyed during the restore does not wait for a new container with
+// its ID, and that a wait for an unknown container fails at once.
+func TestWaitContainerReplacedDuringRestore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const cid = "bar"
+		l := &Loader{processes: map[execID]*execProcess{{cid: cid}: {}}}
+		l.restoreDone = sync.NewCond(&l.mu)
+		l.mu.Lock()
+		l.state = restoringUnstarted
+		l.mu.Unlock()
+
+		var unknownWS uint32
+		if err, wantErr := l.waitContainer("unknown", &unknownWS), "not found"; err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("waitContainer() of an unknown container = %v, want %q", err, wantErr)
+		}
+
+		waitErr := make(chan error, 1)
+		go func() {
+			var ws uint32
+			waitErr <- l.waitContainer(cid, &ws)
+		}()
+		synctest.Wait()
+
+		l.mu.Lock()
+		l.processes[execID{cid: cid}] = &execProcess{}
+		l.state = restored
+		l.mu.Unlock()
+		l.restoreDone.Broadcast()
+		const wantErr = "was destroyed during the restore"
+		if err := <-waitErr; err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("waitContainer() = %v, want %q", err, wantErr)
+		}
+	})
+}
+
+// TestStartSubcontainerAfterDestroy checks that a container does not start with
+// the resources that Destroy released.
+func TestStartSubcontainerAfterDestroy(t *testing.T) {
+	const cid = "bar"
+	l := &Loader{
+		processes: map[execID]*execProcess{{cid: cid}: {}},
+	}
+	l.mu.Lock()
+	l.destroyed = true
+	l.mu.Unlock()
+	if err := l.startSubcontainer(&specs.Spec{}, nil, cid, nil, nil, nil, nil, nil, nil); err != errLoaderDestroyed {
+		t.Errorf("startSubcontainer() = %v, want %v", err, errLoaderDestroyed)
 	}
 }
 

@@ -135,13 +135,16 @@ func (cm *containerManager) getCPUUsageFromCgroups() (map[string]uint64, error) 
 	defer cm.l.mu.Unlock()
 
 	isV2 := cm.l.k.Cgroup2FS().EverMounted()
-	for name, cid := range cm.l.containerIDs {
+	for eid, ep := range cm.l.processes {
+		if ep.spec == nil {
+			continue
+		}
 		// Before the introduction of cgroup v2, the container name, not the ID, was incorrectly used in
 		// the cgroup path. For avoiding behavior changes when cgroup v1 is in use, we use the container
 		// ID only for cgroup v2.
-		id := name
+		id := ep.containerName
 		if isV2 {
-			id = cid
+			id = eid.cid
 		}
 		file := controlapi.CgroupControlFile{
 			Controller: "cpuacct",
