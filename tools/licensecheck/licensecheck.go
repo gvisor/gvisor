@@ -504,7 +504,7 @@ func enumerate(p Paths) ([]dep, error) {
 			if v, ok := goVersions[path]; !ok || semver.Compare(version, v) > 0 {
 				goVersions[path] = version
 			}
-		case "http_archive", "http_file", "llvm_project_archive":
+		case "http_archive", "http_file", "llvm_project_archive", "nvidia_driver_sources":
 			d, err := repo.archiveDependency(r.name)
 			if err != nil {
 				return nil, err
@@ -609,6 +609,8 @@ func (graph *modGraph) repoRefs(mod BazelMod) ([]repoRef, error) {
 		case strings.HasPrefix(u.Key, "@@//:MODULE.bazel%") &&
 			(strings.HasSuffix(u.Key, " http_archive") || strings.HasSuffix(u.Key, " http_file")):
 			// http_archive/http_file declared directly in MODULE.bazel.
+		case strings.HasPrefix(u.Key, "@@//:MODULE.bazel%") && strings.HasSuffix(u.Key, " nvidia_driver_sources"):
+			// Many archives of one GitHub repository, with the same license.
 		case u.Key == "@@llvm+//extensions:llvm.bzl%llvm":
 			// The public LLVM source extension supplies linked Clang libraries.
 		case strings.HasSuffix(u.Key, "%go_deps"):
