@@ -2504,6 +2504,60 @@ func TestForwarder(t *testing.T) {
 	c.InjectPacket(flow.NetProto(), context.BuildUDPPacket(payload, flow, context.Incoming, testTOS, testTTL, false))
 }
 
+func TestDisableRecvErrorReleasesPayloads(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		disable       func(*tcpip.SocketOptions, bool)
+		disabledProto tcpip.NetworkProtocolNumber
+		enabledProto  tcpip.NetworkProtocolNumber
+	}{
+		{
+			name:          "IPv4",
+			disable:       (*tcpip.SocketOptions).SetIPv4RecvError,
+			disabledProto: ipv4.ProtocolNumber,
+			enabledProto:  ipv6.ProtocolNumber,
+		},
+		{
+			name:          "IPv6",
+			disable:       (*tcpip.SocketOptions).SetIPv6RecvError,
+			disabledProto: ipv6.ProtocolNumber,
+			enabledProto:  ipv4.ProtocolNumber,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol})
+			defer c.Cleanup()
+			c.CreateEndpoint(ipv6.ProtocolNumber, udp.ProtocolNumber)
+
+			so := c.EP.SocketOptions()
+			so.SetIPv4RecvError(true)
+			so.SetIPv6RecvError(true)
+			// TestMain checks that the payloads are released.
+			queueErr := func(netProto tcpip.NetworkProtocolNumber) {
+				so.QueueLocalErr(&tcpip.ErrMessageTooLong{}, netProto, 0, tcpip.FullAddress{}, buffer.NewViewWithData([]byte{1}))
+			}
+			queueErr(test.disabledProto)
+			queueErr(test.enabledProto)
+			// Like Linux, disabling one option drops the errors of both protocols.
+			test.disable(so, false)
+			if err := so.PeekErr(); err != nil {
+				t.Errorf("after disabling the option, got so.PeekErr() = %+v, want nil", err)
+			}
+			// An error can also arrive while the option is being disabled.
+			queueErr(test.disabledProto)
+			if err := so.PeekErr(); err != nil {
+				t.Errorf("with the option disabled, got so.PeekErr() = %+v, want nil", err)
+			}
+			queueErr(test.enabledProto)
+			err := so.DequeueErr()
+			if err == nil {
+				t.Fatal("got so.DequeueErr() = nil, want the error of the enabled protocol")
+			}
+			err.Payload.Release()
+		})
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
