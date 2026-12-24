@@ -605,10 +605,26 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 		maxBytes = canonMaxBytes
 	}
 
+	// With EXTPROC, the external processor handles echo.
+	echoEnabled := l.termios.LEnabled(linux.ECHO) && !l.termios.LEnabled(linux.EXTPROC)
 	var ret int
 	var notifyEcho bool
 	for len(buf) > 0 && len(q.readBuf) < canonMaxBytes {
 		size := l.peek(buf)
+		// VSTART and VSTOP match individual bytes, even with IUTF8.
+		for i, c := range buf[:size] {
+			if l.termios.IsFlowControl(c) {
+				size = i
+				break
+			}
+		}
+		if size == 0 {
+			// Consume the character without echoing it. Stopping and
+			// restarting output is not yet implemented.
+			buf = buf[1:]
+			ret++
+			continue
+		}
 		cBytes := append([]byte{}, buf[:size]...)
 		// We're guaranteed that cBytes has at least one element.
 		original := cBytes[0]
@@ -694,7 +710,7 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 				}
 
 				q.readBuf = q.readBuf[:len(q.readBuf)-cnt]
-				if l.termios.LEnabled(linux.ECHO) {
+				if echoEnabled {
 					if l.termios.LEnabled(linux.ECHOPRT) {
 						// Not implemented
 					} else if killType == linux.VERASE && !l.termios.LEnabled(linux.ECHOE) {
@@ -755,8 +771,7 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 
 		q.readBuf = append(q.readBuf, cBytes...)
 
-		// Anything written to the readBuf will have to be echoed.
-		if l.termios.LEnabled(linux.ECHO) {
+		if echoEnabled {
 			echo := cBytes
 			c := cBytes[0]
 			// Echo a newline literally if it ends a canonical line or came from CR.

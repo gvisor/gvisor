@@ -1369,6 +1369,27 @@ TEST_F(PtyTest, TermiosECHOCTL) {
   TestCanonicalIO(kInput, kInput, "a\x01\x1b\tz\r\n");
 }
 
+TEST_F(PtyTest, EchoControlWithIXON) {
+  constexpr char kInput[] = "a\x13\x11\x01\x02z\n";
+  TestCanonicalIO(kInput, "a\x01\x02z\n", "a^A^Bz\r\n");
+
+  struct kernel_termios t = DefaultTermios();
+  t.c_cc[VSTOP] = ControlCharacter('A');
+  t.c_cc[VSTART] = ControlCharacter('B');
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+  TestCanonicalIO(kInput, "a\x13\x11z\n", "a^S^Qz\r\n");
+
+  // A flow control byte can occur inside a UTF-8 character.
+  t.c_iflag |= IUTF8;
+  t.c_cc[VSTART] = 0xa9;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+  TestCanonicalIO("a\xc3\xa9z\n", "a\xc3z\n", "a\xc3z\r\n");
+
+  t.c_iflag &= ~IXON;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+  TestCanonicalIO(kInput, kInput, "a^S^Q^A^Bz\r\n");
+}
+
 TEST_F(PtyTest, NonCanonicalECHOCTL) {
   DisableCanonical();
   TestCanonicalIO("\r\n\x7f", "\n\n\x7f", "\r\n^J^?");

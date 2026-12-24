@@ -141,6 +141,12 @@ func (t *KernelTermios) IsEOF(c byte) bool {
 	return c == t.ControlCharacters[VEOF] && t.ControlCharacters[VEOF] != disabledChar
 }
 
+// IsFlowControl returns whether c is an active start or stop character.
+func (t *KernelTermios) IsFlowControl(c byte) bool {
+	return c != disabledChar && (c == t.ControlCharacters[VSTOP] || c == t.ControlCharacters[VSTART]) &&
+		t.IEnabled(IXON) && !t.LEnabled(EXTPROC)
+}
+
 // Input flags.
 const (
 	IGNBRK  = 0000001
