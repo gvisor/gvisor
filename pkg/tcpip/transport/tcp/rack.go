@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 )
 
@@ -96,8 +97,11 @@ func (rc *rackControl) init(snd *sender, iss seqnum.Value) {
 // update will update the RACK related fields when an ACK has been received.
 // See: https://www.rfc-editor.org/rfc/rfc8985.html#section-6.2
 //
+// priorMinRTT is RACK.min_RTT before the current ACK. The ACK can also cover
+// segments sent earlier, whose longer RTTs do not make this delivery spurious.
+//
 // +checklocks:rc.snd.ep.mu
-func (rc *rackControl) update(seg *segment, ackSeg *segment) {
+func (rc *rackControl) update(seg *segment, ackSeg *segment, priorMinRTT time.Duration) {
 	// Compute the RTT sample against the time the ACK was received at ingress
 	// (ackSeg.rcvdTime), not the current clock. The two differ when the ACK was
 	// delayed inside the stack before being processed (e.g. it sat in the
@@ -122,7 +126,7 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 				return
 			}
 		}
-		if rtt < rc.minRTT {
+		if rtt < priorMinRTT {
 			return
 		}
 	}
@@ -158,14 +162,15 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 //     RACK.fack is (selectively or cumulatively) acknowledged, it has been
 //     delivered out of order. The sender sets RACK.reord to TRUE if such segment
 //     is identified.
-func (rc *rackControl) detectReorder(seg *segment) {
+//
+// priorFACK is RACK.fack before the current ACK. One ACK can acknowledge
+// segments on both sides of a hole, which says nothing about their order.
+func (rc *rackControl) detectReorder(seg *segment, priorFACK seqnum.Value) {
 	endSeq := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
 	if rc.FACK.LessThan(endSeq) {
 		rc.FACK = endSeq
-		return
 	}
-
-	if endSeq.LessThan(rc.FACK) && seg.xmitCount == 1 {
+	if endSeq.LessThan(priorFACK) && seg.xmitCount == 1 {
 		rc.Reord = true
 	}
 }
@@ -375,7 +380,7 @@ func (rc *rackControl) updateRACKReorderWindow() {
 			return
 		}
 
-		if snd.SackedOut >= nDupAckThreshold {
+		if snd.sackedDupThreshold() {
 			rc.ReoWnd = 0
 			return
 		}
@@ -391,6 +396,41 @@ func (rc *rackControl) updateRACKReorderWindow() {
 	if srtt < rc.ReoWnd {
 		rc.ReoWnd = srtt
 	}
+}
+
+// sackedDupThreshold returns true if the peer selectively acknowledged at least
+// nDupAckThreshold packets of the data in flight.
+//
+// +checklocks:s.ep.mu
+func (s *sender) sackedDupThreshold() bool {
+	mss := seqnum.Size(s.MaxPayloadSize)
+	if s.ep.scoreboard.Sacked() > (nDupAckThreshold-1)*mss {
+		return true
+	}
+	maxEnd, ok := s.ep.scoreboard.maxEnd()
+	if !ok {
+		return false
+	}
+	// Packets can be smaller than the MSS, so count them.
+	packets := 0
+	for seg := s.writeList.Front(); seg != nil && seg.sequenceNumber.LessThan(maxEnd); seg = seg.Next() {
+		// With GSO, a segment can contain many packets.
+		block := seg.sackBlock()
+		for start := block.Start; start.LessThan(block.End); start = start.Add(mss) {
+			end := start.Add(mss)
+			if block.End.LessThan(end) {
+				end = block.End
+			}
+			if !s.ep.scoreboard.IsSACKED(header.SACKBlock{Start: start, End: end}) {
+				continue
+			}
+			packets++
+			if packets == nDupAckThreshold {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (rc *rackControl) exitRecovery() {

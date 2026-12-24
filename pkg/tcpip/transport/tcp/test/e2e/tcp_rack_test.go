@@ -93,6 +93,13 @@ func TestRACKUpdate(t *testing.T) {
 
 // TestRACKDetectReorder tests that RACK detects packet reordering.
 func TestRACKDetectReorder(t *testing.T) {
+	t.Run("ACK", func(t *testing.T) { testRACKDetectReorder(t, false /* sack */) })
+	t.Run("SACK", func(t *testing.T) { testRACKDetectReorder(t, true /* sack */) })
+}
+
+// testRACKDetectReorder delivers a packet late. The peer reports it with a SACK
+// block below an older one if sack is true, or else with a cumulative ACK.
+func testRACKDetectReorder(t *testing.T, sack bool) {
 	clock := faketime.NewManualClock()
 	states := make(chan tcp.TCPSenderState, 3)
 	probe := func(state *tcp.TCPEndpointState) {
@@ -122,7 +129,7 @@ func TestRACKDetectReorder(t *testing.T) {
 
 	e2e.SetStackSACKPermitted(t, c, true)
 	e2e.CreateConnectedWithSACKAndTS(c)
-	data := make([]byte, 3*maxPayload)
+	data := make([]byte, 5*maxPayload)
 	for i := range data {
 		data[i] = byte(i)
 	}
@@ -147,7 +154,7 @@ func TestRACKDetectReorder(t *testing.T) {
 		t.Fatalf("RACK RTT = %s, want %s", got, want)
 	}
 
-	// Send two packets, then selectively acknowledge only the second.
+	// Send four packets, then selectively acknowledge only the last.
 	r.Reset(data[maxPayload:])
 	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
 		t.Fatalf("Write failed: %s", err)
@@ -156,7 +163,7 @@ func TestRACKDetectReorder(t *testing.T) {
 		c.ReceiveAndCheckPacketWithOptions(data, offset, maxPayload, e2e.TSOptionSize)
 	}
 	clock.Advance(rtt)
-	start := c.IRS.Add(2*maxPayload + 1)
+	start := c.IRS.Add(4*maxPayload + 1)
 	end := start.Add(maxPayload)
 	c.SendAckWithSACK(seq, maxPayload, []header.SACKBlock{{start, end}})
 	state = nextState()
@@ -170,13 +177,18 @@ func TestRACKDetectReorder(t *testing.T) {
 		t.Fatalf("reordering window = %s, want a positive window", got)
 	}
 
-	// ACK the missing packet within the reordering window, before it is
+	// Report a missing packet within the reordering window, before it is
 	// retransmitted. Step 3 detects this as reordering without a DSACK:
 	// https://www.rfc-editor.org/rfc/rfc8985.html#section-6.2
-	c.SendAck(seq, len(data))
+	if sack {
+		late := c.IRS.Add(2*maxPayload + 1)
+		c.SendAckWithSACK(seq, maxPayload, []header.SACKBlock{{late, late.Add(maxPayload)}, {start, end}})
+	} else {
+		c.SendAck(seq, len(data))
+	}
 	state = nextState()
 	if got, want := state.RACKState.FACK, end; got != want {
-		t.Fatalf("FACK after cumulative ACK = %v, want %v", got, want)
+		t.Fatalf("FACK after late delivery = %v, want %v", got, want)
 	}
 	if !state.RACKState.Reord {
 		t.Fatal("RACK did not detect reordering of the never-retransmitted packet")
@@ -1246,50 +1258,105 @@ func TestRACKWithDuplicateACK(t *testing.T) {
 	}
 }
 
-// TestRACKUpdateSackedOut tests the sacked out field is updated when a SACK
-// is received.
-func TestRACKUpdateSackedOut(t *testing.T) {
-	probeDone := make(chan struct{})
-	ackNum := 0
-	probe := func(state *tcp.TCPEndpointState) {
-		// Validate that the endpoint Sender.SackedOut is what we expect.
-		if state.Sender.SackedOut != 2 && ackNum == 0 {
-			t.Fatalf("SackedOut got updated to wrong value got: %v want: 2", state.Sender.SackedOut)
-		}
+// TestRACKDupThreshold tests that an ACK with three SACKed packets starts fast
+// recovery without a reordering delay, in the first recovery and in later ones.
+func TestRACKDupThreshold(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// delivered is the number of packets before the lost one. The ACK
+		// that has the SACK block also acknowledges them.
+		delivered int
+		losses    int
+		gso       bool
+	}{
+		{name: "SACK", losses: 2},
+		{name: "SACKWithGSO", losses: 2, gso: true},
+		{name: "ACKAndSACK", losses: 1, delivered: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			processed := make(chan struct{}, 1)
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      mtu,
+				Clock:    clock,
+				Probe:    func(*tcp.TCPEndpointState) { processed <- struct{}{} },
+			})
+			defer c.Cleanup()
+			c.SetGSOEnabled(test.gso)
+			// The congestion window must hold a full flight after a recovery.
+			cc := tcpip.CongestionControlOption("cubic")
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &cc); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, &%T(%s)): %s", tcp.ProtocolNumber, cc, cc, err)
+			}
+			e2e.SetStackSACKPermitted(t, c, true)
+			e2e.CreateConnectedWithSACKAndTS(c)
 
-		if !state.Sender.FastRecovery.Active && state.Sender.SackedOut != 0 && ackNum == 1 {
-			t.Fatalf("SackedOut got updated to wrong value got: %v want: 0", state.Sender.SackedOut)
-		}
+			const (
+				rtt    = 100 * time.Millisecond
+				sacked = 3
+			)
+			seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			flight := (test.delivered + 1 + sacked) * maxPayload
+			data := make([]byte, maxPayload+test.losses*flight)
+			for i := range data {
+				data[i] = byte(i)
+			}
+			write := func(offset, size int) {
+				t.Helper()
+				if _, err := c.EP.Write(bytes.NewReader(data[offset:][:size]), tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write failed: %s", err)
+				}
+				packet := maxPayload
+				if test.gso {
+					packet = size
+				}
+				for ; size > 0; size -= packet {
+					c.ReceiveAndCheckPacketWithOptions(data, offset, packet, e2e.TSOptionSize)
+					offset += packet
+				}
+			}
+			// Wait for each ACK, so that the clock does not advance before the
+			// endpoint processes it.
+			sendAck := func(offset int, blocks ...header.SACKBlock) {
+				t.Helper()
+				c.SendAckWithSACK(seq, offset, blocks)
+				<-processed
+			}
+			// The reordering window is zero until the sender knows the RTT.
+			write(0, maxPayload)
+			clock.Advance(rtt)
+			sendAck(maxPayload)
+			for offset := maxPayload; offset < len(data); offset += flight {
+				lost := offset + test.delivered*maxPayload
+				if test.delivered != 0 {
+					write(offset, test.delivered*maxPayload)
+				}
+				write(lost, maxPayload)
+				write(lost+maxPayload, sacked*maxPayload)
+				clock.Advance(rtt)
 
-		if ackNum > 0 {
-			close(probeDone)
-		}
-		ackNum++
+				start := c.IRS.Add(1 + seqnum.Size(lost+maxPayload))
+				sendAck(lost, header.SACKBlock{Start: start, End: start.Add(sacked * maxPayload)})
+				// The clock does not advance, so no timer can send this.
+				c.ReceiveAndCheckPacketWithOptions(data, lost, maxPayload, e2e.TSOptionSize)
+				clock.Advance(rtt)
+				sendAck(offset + flight)
+			}
+		})
 	}
-
-	c := context.NewWithProbe(t, uint32(mtu), probe)
-	defer c.Cleanup()
-
-	e2e.SendAndReceiveWithSACK(t, c, maxPayload, 8 /* numPackets */, true /* enableRACK */)
-
-	// ACK for [3-5] packets.
-	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
-	start := c.IRS.Add(seqnum.Size(1 + 3*maxPayload))
-	bytesRead := 2 * maxPayload
-	end := start.Add(seqnum.Size(bytesRead))
-	c.SendAckWithSACK(seq, bytesRead, []header.SACKBlock{{start, end}})
-
-	bytesRead += 3 * maxPayload
-	c.SendAck(seq, bytesRead)
-
-	// Wait for the probe function to finish processing the ACK before the
-	// test completes.
-	<-probeDone
 }
 
 // TestRACKWithWindowFull tests that RACK honors the receive window size.
 func TestRACKWithWindowFull(t *testing.T) {
-	c := context.New(t, uint32(mtu))
+	clock := faketime.NewManualClock()
+	processed := make(chan struct{}, 1)
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      mtu,
+		Clock:    clock,
+		Probe:    func(*tcp.TCPEndpointState) { processed <- struct{}{} },
+	})
 	defer c.Cleanup()
 
 	e2e.SetStackSACKPermitted(t, c, true)
@@ -1315,7 +1382,9 @@ func TestRACKWithWindowFull(t *testing.T) {
 		bytesRead += maxPayload
 	}
 
-	// Expect retransmission of last packet due to TLP.
+	// Expect retransmission of last packet due to TLP. Without an RTT sample,
+	// the probe timeout is one second.
+	clock.Advance(time.Second)
 	c.ReceiveAndCheckPacketWithOptions(data, (numPkts-1)*maxPayload, maxPayload, e2e.TSOptionSize)
 
 	// SACK for first and last packet.
@@ -1324,22 +1393,27 @@ func TestRACKWithWindowFull(t *testing.T) {
 	dsackStart := c.IRS.Add(seqnum.Size(1 + (numPkts-1)*maxPayload))
 	dsackEnd := dsackStart.Add(seqnum.Size(maxPayload))
 	c.SendAckWithSACK(seq, 2*maxPayload, []header.SACKBlock{{dsackStart, dsackEnd}, {start, end}})
+	<-processed
 
 	var info tcpip.TCPInfoOption
 	if err := c.EP.GetSockOpt(&info); err != nil {
 		t.Fatalf("GetSockOpt failed: %v", err)
 	}
 	// Wait for RTT to trigger recovery.
-	time.Sleep(info.RTT)
+	clock.Advance(info.RTT)
 
 	// Expect retransmission of #2 packet.
 	c.ReceiveAndCheckPacketWithOptions(data, 2*maxPayload, maxPayload, e2e.TSOptionSize)
 
 	// Send ACK for #2 packet.
 	c.SendAck(seq, 3*maxPayload)
+	<-processed
 
 	// Expect retransmission of #3 packet.
 	c.ReceiveAndCheckPacketWithOptions(data, 3*maxPayload, maxPayload, e2e.TSOptionSize)
+	if got, want := c.Stack().Stats().TCP.Timeouts.Value(), uint64(0); got != want {
+		t.Errorf("got stats.TCP.Timeouts.Value() = %d, want = %d", got, want)
+	}
 
 	// Send ACK with zero window size.
 	c.SendPacket(nil, &context.Headers{
@@ -1350,6 +1424,8 @@ func TestRACKWithWindowFull(t *testing.T) {
 		AckNum:  c.IRS.Add(1 + 4*maxPayload),
 		RcvWnd:  0,
 	})
+	<-processed
+	clock.Advance(info.RTT)
 
 	// No packet should be received as the receive window size is zero.
 	c.CheckNoPacket("unexpected packet received after userTimeout has expired")
