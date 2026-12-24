@@ -1889,7 +1889,9 @@ func (fs *filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.StatOptions) (linux.Statx, error) {
 	if rp.Done() && opts.Sync == linux.AT_STATX_DONT_SYNC {
 		var stat linux.Statx
-		rp.Start().Impl().(*dentry).statTo(&stat)
+		if err := rp.Start().Impl().(*dentry).statTo(&opts, &stat); err != nil {
+			return linux.Statx{}, err
+		}
 		rp.AddMountRootAttr(rp.Start(), &stat)
 		return stat, nil
 	}
@@ -1905,7 +1907,9 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	// InteropModeShared, including the returned one, we can return cached
 	// metadata here regardless of fs.opts.interop.
 	var stat linux.Statx
-	d.statTo(&stat)
+	if err := d.statTo(&opts, &stat); err != nil {
+		return linux.Statx{}, err
+	}
 	rp.AddMountRootAttr(&d.vfsd, &stat)
 	return stat, nil
 }

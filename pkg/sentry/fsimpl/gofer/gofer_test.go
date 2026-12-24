@@ -17,9 +17,12 @@ package gofer
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -215,6 +218,9 @@ type recycledInoConnImpl struct {
 	mu         sync.Mutex
 	rootStat   lisafs.Statx
 	targetStat lisafs.Statx
+
+	// rootHostFD is the host FD that Mount donates for directfs, or -1.
+	rootHostFD int
 }
 
 func (s *recycledInoConnImpl) getTargetStat() lisafs.Statx {
@@ -235,7 +241,7 @@ func (s *recycledInoConnImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node
 	mountNode.IncRef()
 	fd := &recycledInoControlFD{connImpl: s, isRoot: true, stat: s.rootStat}
 	fd.Init(c, mountNode, linux.ModeDirectory, fd)
-	return fd.FD(), s.rootStat, -1, nil
+	return fd.FD(), s.rootStat, s.rootHostFD, nil
 }
 
 func (s *recycledInoConnImpl) MaxMessageSize() uint32 {
@@ -344,6 +350,11 @@ func mountTestLisafsFS(t *testing.T, targetStat lisafs.Statx) (context.Context, 
 
 func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts string) (context.Context, *auth.Credentials, *recycledInoConnImpl, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
 	t.Helper()
+	return mountTestFS(t, targetStat, -1 /* rootHostFD */, extraOpts)
+}
+
+func mountTestFS(t *testing.T, targetStat lisafs.Statx, rootHostFD int, extraOpts string) (context.Context, *auth.Credentials, *recycledInoConnImpl, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
+	t.Helper()
 	ctx := contexttest.Context(t)
 	creds := auth.CredentialsFromContext(ctx)
 
@@ -364,6 +375,7 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 			Ino:      1,
 		},
 		targetStat: targetStat,
+		rootHostFD: rootHostFD,
 	}
 	conn, err := srv.CreateConnection(serverSock, "/", lisafs.ConnectionOpts{WalkStatSupported: true}, connImpl)
 	if err != nil {
@@ -498,6 +510,225 @@ func TestOpenAtRecycledInoTypeChange(t *testing.T) {
 	}
 	if got := regInode.size.Load(); got != 256 {
 		t.Fatalf("regInode.size = %d, want 256", got)
+	}
+}
+
+// observeHostStatx returns the sync type of each hostStatx call that asks for the
+// creation time, and the number of all hostStatx calls.
+func observeHostStatx(t *testing.T) (btimeSyncs *[]uint32, total *int) {
+	btimeSyncs, total = new([]uint32), new(int)
+	hostStatxObserver = func(flags, mask int) {
+		*total++
+		if mask&unix.STATX_BTIME != 0 {
+			*btimeSyncs = append(*btimeSyncs, uint32(flags)&linux.AT_STATX_SYNC_TYPE)
+		}
+	}
+	t.Cleanup(func() { hostStatxObserver = nil })
+	return btimeSyncs, total
+}
+
+func mountTestDirectfs(t *testing.T, dir, extraOpts string) (context.Context, *auth.Credentials, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
+	t.Helper()
+	selfFD, err := unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open /proc/self/fd: %v", err)
+	}
+	prev := procSelfFD
+	SetProcSelfFD(selfFD)
+	t.Cleanup(func() {
+		SetProcSelfFD(prev)
+		_ = unix.Close(selfFD)
+	})
+	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("open %s: %v", dir, err)
+	}
+	ctx, creds, _, vfsObj, root := mountTestFS(t, lisafs.Statx{}, dirFD, "directfs"+extraOpts)
+	return ctx, creds, vfsObj, root
+}
+
+// TestDirectfsReadsBtimeOnRequest checks which host statx(2) calls ask for the
+// creation time.
+func TestDirectfsReadsBtimeOnRequest(t *testing.T) {
+	const (
+		asStat    = linux.AT_STATX_SYNC_AS_STAT
+		forceSync = linux.AT_STATX_FORCE_SYNC
+		dontSync  = linux.AT_STATX_DONT_SYNC
+	)
+	for _, tc := range []struct {
+		name      string
+		noBtime   bool
+		mountOpts string
+		// syncs has the sync type of each request. wantSyncs has the sync types
+		// of the host calls that they cause.
+		syncs     []uint32
+		wantSyncs []uint32
+	}{
+		{
+			name:      "shared refreshes",
+			syncs:     []uint32{asStat, forceSync, asStat, dontSync},
+			wantSyncs: []uint32{asStat, forceSync, asStat},
+		},
+		{
+			name:      "shared first lookup keeps the sync type",
+			syncs:     []uint32{dontSync},
+			wantSyncs: []uint32{dontSync},
+		},
+		{
+			name:      "exclusive caches the time",
+			mountOpts: ",cache=fscache",
+			syncs:     []uint32{asStat, forceSync, asStat, dontSync},
+			wantSyncs: []uint32{asStat},
+		},
+		{
+			name:      "exclusive caches a missing time",
+			noBtime:   true,
+			mountOpts: ",cache=fscache",
+			syncs:     []uint32{dontSync, dontSync, asStat, forceSync, dontSync},
+			wantSyncs: []uint32{dontSync, dontSync, asStat},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, name := t.TempDir(), "target"
+			if tc.noBtime {
+				// procfs has no creation times.
+				dir, name = "/proc/sys/kernel", "ostype"
+			} else if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			var hostStat unix.Statx_t
+			if err := unix.Statx(unix.AT_FDCWD, filepath.Join(dir, name), 0, unix.STATX_BTIME, &hostStat); err != nil {
+				t.Fatalf("host statx: %v", err)
+			}
+			hasBtime := hostStat.Mask&unix.STATX_BTIME != 0
+			if tc.noBtime && hasBtime {
+				t.Skip("procfs has creation times")
+			}
+
+			btimeSyncs, total := observeHostStatx(t)
+			ctx, creds, vfsObj, root := mountTestDirectfs(t, dir, tc.mountOpts)
+			pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(name)}
+			fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+			if err != nil {
+				t.Fatalf("OpenAt: %v", err)
+			}
+			defer fd.DecRef(ctx)
+			// The dentry is cached now, so a shared mount revalidates it here.
+			if _, err := vfsObj.StatAt(ctx, creds, &pop, &vfs.StatOptions{Mask: linux.STATX_BASIC_STATS}); err != nil {
+				t.Fatalf("StatAt(STATX_BASIC_STATS): %v", err)
+			}
+			if _, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_BASIC_STATS}); err != nil {
+				t.Fatalf("Stat(STATX_BASIC_STATS): %v", err)
+			}
+			if *total == 0 {
+				t.Fatalf("observed no host statx calls")
+			}
+			if n := len(*btimeSyncs); n != 0 {
+				t.Errorf("directfs asked for the creation time %d times without a request", n)
+			}
+
+			*btimeSyncs = nil
+			for i, syncType := range tc.syncs {
+				st, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_BTIME, Sync: syncType})
+				if err != nil {
+					t.Fatalf("Stat %d: %v", i, err)
+				}
+				if got := st.Mask&linux.STATX_BTIME != 0; got != hasBtime {
+					t.Errorf("Stat %d: has a creation time = %t, want %t", i, got, hasBtime)
+				}
+				if got, want := st.Btime.ToNsec(), dentryTimestampFromUnix(hostStat.Btime); hasBtime && got != want {
+					t.Errorf("Stat %d: creation time = %d, want %d", i, got, want)
+				}
+			}
+			if !slices.Equal(*btimeSyncs, tc.wantSyncs) {
+				t.Errorf("host calls for the creation time have sync types %#x, want %#x", *btimeSyncs, tc.wantSyncs)
+			}
+		})
+	}
+}
+
+// TestDirectfsRestoresBtimeOfDeletedDirectory checks the creation time of an open
+// deleted directory after restore, which recreates the directory.
+func TestDirectfsRestoresBtimeOfDeletedDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mountOpts string
+		// requested is true if the application requests the creation time before
+		// the checkpoint.
+		requested bool
+		// wantDir is the host directory that has the expected creation time.
+		wantDir string
+	}{
+		{name: "shared", requested: true, wantDir: "recreated"},
+		{name: "exclusive", mountOpts: ",cache=fscache", wantDir: "original"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			btimes := make(map[string]unix.StatxTimestamp)
+			for _, name := range []string{"original", "recreated"} {
+				path := filepath.Join(dir, name)
+				if err := os.Mkdir(path, 0755); err != nil {
+					t.Fatalf("Mkdir: %v", err)
+				}
+				var stat unix.Statx_t
+				if err := unix.Statx(unix.AT_FDCWD, path, 0, unix.STATX_BTIME, &stat); err != nil {
+					t.Fatalf("host statx: %v", err)
+				}
+				if stat.Mask&unix.STATX_BTIME == 0 {
+					t.Skip("the host filesystem has no creation times")
+				}
+				btimes[name] = stat.Btime
+				// Host timestamps can have the resolution of a timer tick.
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			btimeSyncs, _ := observeHostStatx(t)
+			ctx, creds, vfsObj, root := mountTestDirectfs(t, dir, tc.mountOpts)
+			pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("original")}
+			fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_DIRECTORY})
+			if err != nil {
+				t.Fatalf("OpenAt: %v", err)
+			}
+			defer fd.DecRef(ctx)
+			if tc.requested {
+				if _, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_BTIME}); err != nil {
+					t.Fatalf("Stat before the checkpoint: %v", err)
+				}
+			}
+			d := fd.Dentry().Impl().(*dentry)
+			d.setDeleted()
+			d.inode.fs.savedDentryRW = make(map[*dentry]savedDentryRW)
+			if err := d.prepareSaveDead(ctx); err != nil {
+				t.Fatalf("prepareSaveDead: %v", err)
+			}
+			// The handles stay open in this test, so restore must not open them.
+			d.inode.fs.savedDentryRW = nil
+
+			*btimeSyncs = nil
+			newFD, err := unix.Open(filepath.Join(dir, "recreated"), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			di := d.inode.impl.(*directfsInode)
+			_ = unix.Close(di.controlFD)
+			if err := di.restoreFile(ctx, newFD, &vfs.CompleteRestoreOptions{}, d); err != nil {
+				t.Fatalf("restoreFile: %v", err)
+			}
+			if n := len(*btimeSyncs); n != 0 {
+				t.Errorf("restore asked for the creation time %d times", n)
+			}
+			// With AT_STATX_DONT_SYNC, a stale cached creation time is visible.
+			st, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_BTIME, Sync: linux.AT_STATX_DONT_SYNC})
+			if err != nil {
+				t.Fatalf("Stat: %v", err)
+			}
+			if st.Mask&linux.STATX_BTIME == 0 {
+				t.Fatalf("Stat has no creation time")
+			}
+			if got, want := st.Btime.ToNsec(), dentryTimestampFromUnix(btimes[tc.wantDir]); got != want {
+				t.Errorf("creation time = %d, want %d", got, want)
+			}
+		})
 	}
 }
 
