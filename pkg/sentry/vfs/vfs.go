@@ -38,6 +38,7 @@
 package vfs
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -657,6 +658,10 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 	}
 }
 
+// ErrNotSymlink distinguishes a non-symlink from a symlink whose readlink
+// operation returns EINVAL.
+var ErrNotSymlink = errors.New("not a symbolic link")
+
 // ReadlinkAt returns the target of the symbolic link at the given path.
 func (vfs *VirtualFilesystem) ReadlinkAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation) (string, error) {
 	if pop.scoped() {
@@ -673,6 +678,12 @@ func (vfs *VirtualFilesystem) ReadlinkAt(ctx context.Context, creds *auth.Creden
 		target, err := rp.mount.fs.impl.ReadlinkAt(ctx, rp)
 		if err == nil {
 			return target, nil
+		}
+		if err == ErrNotSymlink {
+			if !pop.Path.Absolute && !pop.Path.HasComponents() {
+				return "", linuxerr.ENOENT
+			}
+			return "", linuxerr.EINVAL
 		}
 		if !rp.handleError(ctx, err) {
 			return "", err

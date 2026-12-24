@@ -1211,17 +1211,6 @@ func readlinkat(t *kernel.Task, dirfd int32, pathAddr, bufAddr hostarch.Addr, si
 
 	target, err := t.Kernel().VFS().ReadlinkAt(t, t.Credentials(), &tpop.pop)
 	if err != nil {
-		// With an empty path, Linux returns ENOENT for a non-symlink.
-		// Preserve EINVAL from the filesystem for an actual symlink.
-		if !path.Absolute && !path.HasComponents() && linuxerr.Equals(linuxerr.EINVAL, err) {
-			stat, statErr := t.Kernel().VFS().StatAt(t, t.Credentials(), &tpop.pop, &vfs.StatOptions{
-				Mask: linux.STATX_TYPE,
-				Sync: linux.AT_STATX_DONT_SYNC,
-			})
-			if statErr == nil && stat.Mask&linux.STATX_TYPE != 0 && stat.Mode&linux.FileTypeMask != linux.ModeSymlink {
-				return 0, nil, linuxerr.ENOENT
-			}
-		}
 		return 0, nil, err
 	}
 

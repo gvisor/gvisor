@@ -281,7 +281,7 @@ type FilesystemImpl interface {
 	//
 	// Errors:
 	//
-	//	- If the file at rp is not a symbolic link, ReadlinkAt returns EINVAL.
+	//	- If the file at rp is not a symbolic link, ReadlinkAt returns ErrNotSymlink.
 	ReadlinkAt(ctx context.Context, rp *ResolvingPath) (string, error)
 
 	// RenameAt renames the file named oldName in directory oldParentVD to rp.
