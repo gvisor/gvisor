@@ -81,10 +81,10 @@ type Container struct {
 }
 
 // shimLog is the output of the shim's logger once a container with a shim log
-// file (log_path) is created. With shim grouping, one shim serves every
-// container of a pod, so shimLog writes to the logger's original output and to
-// the log file of every container the shim serves, from the creation of the
-// container to its deletion. See shimLogWriter.release for the last one.
+// file (log_path) is created. One shim serves every container of a pod, so
+// shimLog writes to the logger's original output and to the log file of every
+// container the shim serves, from the creation of the container to its
+// deletion. See shimLogWriter.release for the last one.
 var shimLog shimLogWriter
 
 // installShimLog makes shimLog the output of the shim's logger.
@@ -162,8 +162,8 @@ func (w *shimLogWriter) add(path string) error {
 // The last open log file is kept open until another one is added, or until
 // the shim exits. A shim keeps logging after its last container is deleted,
 // as it shuts down, and those messages belong in that container's file. This
-// also means that without grouping, where a shim serves a single container,
-// its log file stays open for the life of the shim.
+// also means that when a shim serves a single container, its log file stays
+// open for the life of the shim.
 //
 // +checklocksexclude:w.mu
 func (w *shimLogWriter) release(path string) {
@@ -459,9 +459,9 @@ func (c *Container) Delete(ctx context.Context, r *task.DeleteRequest) (extensio
 	return p, nil
 }
 
-// releaseLog stops writing the shim's log to the container's log file. With
-// shim grouping, the shim outlives the containers of the pod that are deleted
-// before the last one.
+// releaseLog stops writing the shim's log to the container's log file. The
+// shim of a pod outlives the containers of the pod that are deleted before the
+// last one.
 func (c *Container) releaseLog() {
 	if c.logPath == "" {
 		return
