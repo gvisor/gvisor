@@ -33,7 +33,8 @@ func openFDs(t *testing.T) int {
 
 // TestGetLastRuntimeErrorNoFDLeak verifies that getLastRuntimeError closes the
 // log file it opens. It runs on every failed runsc command, so a leak here
-// exhausts the fd table of a long-lived shim.
+// exhausts the fd table of a long-lived shim. It does not run in parallel,
+// because parallel tests change the number of open fds.
 func TestGetLastRuntimeErrorNoFDLeak(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "log.json")
 	content := `{"level":"info","msg":"starting","time":"2026-01-01T00:00:00Z"}
@@ -70,6 +71,7 @@ func TestGetLastRuntimeErrorNoFDLeak(t *testing.T) {
 
 // TestGetLastRuntimeErrorNoLog verifies the empty-log short circuit.
 func TestGetLastRuntimeErrorNoLog(t *testing.T) {
+	t.Parallel()
 	msg, err := getLastRuntimeError(&runsccmd.Runsc{})
 	if err != nil {
 		t.Fatalf("getLastRuntimeError: %v", err)

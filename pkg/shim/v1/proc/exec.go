@@ -17,6 +17,7 @@ package proc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -110,7 +111,7 @@ func (e *execProcess) setExited(status int) {
 }
 
 func (e *execProcess) Delete(ctx context.Context) error {
-	ctx, unlock, err := lockRuntimeFor(&e.mu, ctx, runscTimeout)
+	ctx, unlock, err := lockRuntimeFor(&e.mu, ctx, e.parent.timeouts.runsc)
 	if err != nil {
 		return err
 	}
@@ -162,7 +163,7 @@ func (e *execProcess) resize(ws console.WinSize) error {
 }
 
 func (e *execProcess) Kill(ctx context.Context, sig uint32, _ bool) error {
-	ctx, unlock, err := lockRuntimeFor(&e.mu, ctx, runscTimeout)
+	ctx, unlock, err := lockRuntimeFor(&e.mu, ctx, e.parent.timeouts.runsc)
 	if err != nil {
 		return err
 	}
@@ -179,7 +180,12 @@ func (e *execProcess) kill(ctx context.Context, sig uint32, _ bool) error {
 
 	opts := runsccmd.KillOpts{Pid: internalPid}
 	if err := e.parent.runtime.Kill(ctx, e.parent.id, int(sig), &opts); err != nil {
-		return fmt.Errorf("%s: %w", err.Error(), errdefs.ErrNotFound)
+		// runsc fails if the process is gone, and containerd ignores only
+		// ErrNotFound.
+		if _, ok := errors.AsType[*runsccmd.ExitError](err); ok {
+			err = fmt.Errorf("%w: %w", err, errdefs.ErrNotFound)
+		}
+		return fmt.Errorf("OCI runtime exec kill failed: %w", err)
 	}
 	return nil
 }
@@ -193,7 +199,7 @@ func (e *execProcess) Stdio() stdio.Stdio {
 }
 
 func (e *execProcess) Start(ctx context.Context) error {
-	ctx, unlock, err := lockRuntimeFor(&e.mu, ctx, runscLongOperationTimeout)
+	ctx, unlock, err := lockRuntimeFor(&e.mu, ctx, e.parent.timeouts.longRunsc)
 	if err != nil {
 		return err
 	}

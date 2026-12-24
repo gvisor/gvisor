@@ -26,11 +26,32 @@ func (p *Init) abortFuse() error {
 	if !p.FuseAbort {
 		return nil
 	}
-	if err := utils.AbortContainerFuse(p.K8sPodUID, p.Bundle, p.id); err != nil {
+	if err := p.abortContainerFuse(p.K8sPodUID, p.Bundle, p.id); err != nil {
 		log.L.Warningf("Failed to abort FUSE connections for container %q: %v", p.id, err)
 		return err
 	}
 	return nil
+}
+
+// abortFuseAfter aborts the FUSE connections of the container if FuseAbort is
+// set and the returned function is not called within d. A blocked FUSE request
+// can keep the sandbox from pausing, which blocks a runsc call until the
+// requests fail. The returned function waits for an abort that has started.
+func (p *Init) abortFuseAfter(d time.Duration, operation string) func() {
+	if !p.FuseAbort {
+		return func() {}
+	}
+	aborted := make(chan struct{})
+	timer := time.AfterFunc(d, func() {
+		defer close(aborted)
+		log.L.Warningf("runsc %s of container %q takes longer than %v, aborting FUSE connections", operation, p.id, d)
+		_ = p.abortFuse()
+	})
+	return func() {
+		if !timer.Stop() {
+			<-aborted
+		}
+	}
 }
 
 func (p *Init) isExited() bool {
