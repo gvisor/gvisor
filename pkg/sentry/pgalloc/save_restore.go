@@ -654,10 +654,14 @@ type AsyncPagesFileSave struct {
 	mu apfsMutex
 
 	// saveOff is the offset in the pages file at which the next page to be
-	// inserted into unsaved will be saved. saveOff is protected by mu.
+	// inserted into unsaved will be saved.
+	//
+	// +checklocks:mu
 	saveOff uint64
 
-	// unsaved tracks pages that have not been saved. unsaved is protected by mu.
+	// unsaved tracks pages that have not been saved.
+	//
+	// +checklocks:mu
 	unsaved ringdeque.Deque[apsRange]
 
 	// stStatus communicates state from MemoryFile.SaveTo() and its callers to
@@ -667,8 +671,9 @@ type AsyncPagesFileSave struct {
 	// Padding before fields used mostly by the async page saver goroutine:
 	_ [hostarch.CacheLineSize]byte
 
-	// bytesSaved is the number of write-completed bytes. bytesSaved is
-	// protected by statsMu.
+	// bytesSaved is the number of write-completed bytes.
+	//
+	// +checklocks:mu
 	bytesSaved uint64
 
 	// When async page saving is enabled, MemoryFile.SaveTo() enqueues writes
@@ -677,17 +682,27 @@ type AsyncPagesFileSave struct {
 	// in close proximity, unsaved may become empty, causing writing to stall
 	// and observed write throughput to drop. To differentiate this case from
 	// write throughput being limited by I/O limitations, separately record and
-	// report throughput for when the I/O queue is full (qavail == 0).
-	//
+	// report throughput for when the I/O queue is full (qavail == 0) in
+	// bytesFull, timeFullStart and durFull.
+
 	// bytesFull is the number of write-completed bytes while the I/O queue was
-	// full. timeFullStart was the value of gohacks.Nanotime() when the I/O
-	// queue last became full; if it is currently not full, timeFullStart is
-	// MaxInt64. durFull is the duration elapsed while the I/O queue was full,
-	// not counting time elapsed since timeFullStart. These fields are
-	// protected by statsMu.
-	bytesFull     uint64
+	// full.
+	//
+	// +checklocks:mu
+	bytesFull uint64
+
+	// timeFullStart was the value of gohacks.Nanotime() when the I/O queue
+	// last became full. If it is currently not full, timeFullStart is
+	// MaxInt64.
+	//
+	// +checklocks:mu
 	timeFullStart int64
-	durFull       time.Duration
+
+	// durFull is the duration elapsed while the I/O queue was full, not
+	// counting time elapsed since timeFullStart.
+	//
+	// +checklocks:mu
+	durFull time.Duration
 
 	// Following fields are exclusive to the async page saver goroutine.
 
@@ -805,6 +820,8 @@ func (apfs *AsyncPagesFileSave) MemoryFilesDone() {
 // PagesFileOffset returns the offset into the pages file of the next page to
 // be written.
 func (apfs *AsyncPagesFileSave) PagesFileOffset() uint64 {
+	apfs.mu.Lock()
+	defer apfs.mu.Unlock()
 	return apfs.saveOff
 }
 
@@ -1219,29 +1236,11 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	// Register this MemoryFile with async page loading if a pages file has
 	// been provided.
 	var amfl *asyncMemoryFileLoad
-	if opts.PagesFile != nil {
-		var df stateio.DestinationFile
-		if opts.PagesFile.ar.NeedRegisterDestinationFD() {
-			var err error
-			df, err = opts.PagesFile.ar.RegisterDestinationFD(int32(f.file.Fd()), fileSize, f.getClientFileRangeSettings(fileSize))
-			if err != nil {
-				return fmt.Errorf("failed to register MemoryFile with pages file: %w", err)
-			}
-		}
-		amfl = &asyncMemoryFileLoad{
-			f:            f,
-			pf:           opts.PagesFile,
-			df:           df,
-			doneCallback: opts.DoneCallback,
-			timeline:     mfTimeline.Transfer(),
-		}
-		amfl.pf.amflsMu.Lock()
-		if err := amfl.pf.err(); err != nil {
-			amfl.pf.amflsMu.Unlock()
+	if pf := opts.PagesFile; pf != nil {
+		amfl, err = pf.addMemoryFile(f, fileSize, opts.DoneCallback, mfTimeline)
+		if err != nil {
 			return err
 		}
-		amfl.pf.amfls.PushBack(amfl)
-		amfl.pf.amflsMu.Unlock()
 		f.asyncPageLoad.Store(amfl)
 		opts.DoneCallback = nil
 		defer func() {
@@ -1352,7 +1351,8 @@ type AsyncPagesFileLoad struct {
 	errVal atomic.Value
 
 	// priority contains possibly-unstarted ranges with at least one waiter.
-	// priority is protected by mu.
+	//
+	// +checklocks:mu
 	priority ringdeque.Deque[aplFileRange]
 
 	// If throttled is true, a read of pages without waiters starts only when
@@ -1367,33 +1367,49 @@ type AsyncPagesFileLoad struct {
 	_ [hostarch.CacheLineSize]byte
 
 	// amfls tracks MemoryFiles that are currently loading from the pages file.
-	// amfls is protected by amflsMu.
-	amflsMu amflsMutex
+	//
+	// +checklocks:amflsMu
 	amfls   asyncMemoryFileLoadList
+	amflsMu amflsMutex
 
-	// numWaiters is the current number of waiting waiters. numWaiters is
-	// protected by mu.
+	// numWaiters is the current number of waiting waiters.
+	//
+	// +checklocks:mu
 	numWaiters int
 
 	// totalWaiters is the number of waiters that have ever waited for pages
-	// from this pages file. totalWaiters is protected by mu.
+	// from this pages file.
+	//
+	// +checklocks:mu
 	totalWaiters int
 
 	// timeStartWaiters was the value of gohacks.Nanotime() when numWaiters
 	// most recently transitioned from 0 to 1. If numWaiters is 0,
-	// timeStartWaiters is MaxInt64. timeStartWaiters is protected by mu.
+	// timeStartWaiters is MaxInt64.
+	//
+	// +checklocks:mu
 	timeStartWaiters int64
 
-	// nsWaitedOne is the duration for which at least one waiter was waiting
-	// for a load. nsWaitedTotal is the duration for which waiters were waiting
-	// for loads, summed across all waiters. bytesWaited is the number of bytes
-	// for which at least one waiter waited. These fields are protected by mu.
-	durWaitedOne   time.Duration
+	// durWaitedOne is the duration for which at least one waiter was waiting
+	// for a load.
+	//
+	// +checklocks:mu
+	durWaitedOne time.Duration
+
+	// durWaitedTotal is the duration for which waiters were waiting for loads,
+	// summed across all waiters.
+	//
+	// +checklocks:mu
 	durWaitedTotal time.Duration
-	bytesWaited    uint64
+
+	// bytesWaited is the number of bytes for which at least one waiter waited.
+	//
+	// +checklocks:mu
+	bytesWaited uint64
 
 	// bytesLoaded is the number of bytes that have been loaded so far.
-	// bytesLoaded is protected by mu.
+	//
+	// +checklocks:mu
 	bytesLoaded uint64
 
 	// Following fields are exclusive to the async page loader goroutine.
@@ -1401,7 +1417,7 @@ type AsyncPagesFileLoad struct {
 	timeline     *timing.Timeline // immutable
 	doneCallback func(error)      // immutable
 
-	// ar is the pages file. ar is immutable.
+	// ar is the pages file. ar is immutable. Only closeReader closes it.
 	ar stateio.AsyncReader
 
 	// maxReadBytes is hostarch.PageRoundDown(ar.MaxReadBytes()), cached to
@@ -1446,6 +1462,44 @@ func (apfl *AsyncPagesFileLoad) err() error {
 	return nil
 }
 
+// addMemoryFile registers f, whose file has size fileSize, for loading from
+// apfl. If a page read has already failed, addMemoryFile returns that error.
+// timeline is transferred only if addMemoryFile succeeds.
+func (apfl *AsyncPagesFileLoad) addMemoryFile(f *MemoryFile, fileSize uint64, doneCallback func(error), timeline *timing.Lease) (*asyncMemoryFileLoad, error) {
+	// Keep amflsMu locked from the check for an error to the last use of ar; see
+	// closeReader.
+	apfl.amflsMu.Lock()
+	defer apfl.amflsMu.Unlock()
+	if err := apfl.err(); err != nil {
+		return nil, err
+	}
+	var df stateio.DestinationFile
+	if apfl.ar.NeedRegisterDestinationFD() {
+		var err error
+		df, err = apfl.ar.RegisterDestinationFD(int32(f.file.Fd()), fileSize, f.getClientFileRangeSettings(fileSize))
+		if err != nil {
+			return nil, fmt.Errorf("failed to register MemoryFile with pages file: %w", err)
+		}
+	}
+	amfl := &asyncMemoryFileLoad{
+		f:            f,
+		pf:           apfl,
+		df:           df,
+		doneCallback: doneCallback,
+		timeline:     timeline.Transfer(),
+	}
+	apfl.amfls.PushBack(amfl)
+	return amfl, nil
+}
+
+// closeReader closes ar. stateio.AsyncReader does not allow other calls during
+// or after Close, and addMemoryFile uses ar with amflsMu locked.
+//
+// +checklocks:apfl.amflsMu
+func (apfl *AsyncPagesFileLoad) closeReader() error {
+	return apfl.ar.Close()
+}
+
 // asyncMemoryFileLoad holds async page loading state for a single MemoryFile.
 type asyncMemoryFileLoad struct {
 	// Immutable fields:
@@ -1460,14 +1514,23 @@ type asyncMemoryFileLoad struct {
 
 	// unloaded tracks pages in the MemoryFile that have not been loaded.
 	// unloaded is protected by pf.mu.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate unloaded. checklocks can't tell that
+	// pf of an element of AsyncPagesFileLoad.amfls is that AsyncPagesFileLoad.
 	unloaded aplUnloadedSet
 
 	// lfDone is true if MemoryFile.LoadFrom() has finished inserting into
 	// unloaded. lfDone is protected by pf.mu.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate lfDone. checklocks can't tell that pf
+	// of an element of AsyncPagesFileLoad.amfls is that AsyncPagesFileLoad.
 	lfDone bool
 
 	// asyncMemoryFileLoadEntry links into pf.amfls. asyncMemoryFileLoadEntry
 	// is protected by pf.amflsMu.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate asyncMemoryFileLoadEntry. The list
+	// that uses it is generated code that does not know pf.
 	asyncMemoryFileLoadEntry
 
 	// Padding before state exclusive to the async page loader goroutine:
@@ -1503,7 +1566,10 @@ type aplWaiter struct {
 	timeStart int64
 
 	// pending is the number of unloaded bytes that this waiter is waiting for.
-	// pending is protected by aplShared.mu.
+	// pending is protected by the mu of the AsyncPagesFileLoad that loads them.
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate pending. aplWaiter has no reference to
+	// the AsyncPagesFileLoad.
 	pending uint64
 }
 
@@ -1652,9 +1718,9 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 		ulFR := ulseg.Range()
 		ullen := ulFR.Length()
 		if len(ul.waiters) == 0 {
-			apfl.bytesWaited += ullen
+			apfl.bytesWaited += ullen // +checklocksignore=must be locked when accessing bytesWaited: MutateRange calls this with apfl.mu locked.
 			if !ul.started {
-				apfl.priority.PushBack(aplFileRange{amfl, ulFR})
+				apfl.priority.PushBack(aplFileRange{amfl, ulFR}) // +checklocksignore=must be locked when accessing priority: MutateRange calls this with apfl.mu locked.
 			}
 			if logAwaitedLoads {
 				log.Infof("MemoryFile(%p): prioritize %v", amfl.f, ulFR)
@@ -1857,8 +1923,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 		decRefs = decRefs[:0]
 	}
 	defer func() {
+		apfl.amflsMu.Lock()
 		// Close ar first since this synchronously stops inflight I/O.
-		if err := apfl.ar.Close(); err != nil {
+		if err := apfl.closeReader(); err != nil {
 			// Completed reads are complete irrespective of err, so log err
 			// rather than propagating it.
 			log.Warningf("Async page loading: stateio.AsyncReader.Close failed: %v", err)
@@ -1868,7 +1935,6 @@ func (apfl *AsyncPagesFileLoad) main() {
 		// Leave all segments in asyncMemoryFileLoad.unloaded so that new
 		// callers of awaitLoad() will still observe the correct (permanently
 		// unloaded) segments.
-		apfl.amflsMu.Lock()
 		apfl.mu.Lock()
 		for amfl := apfl.amfls.Front(); amfl != nil; amfl = amfl.Next() {
 			for ulseg := amfl.unloaded.FirstSegment(); ulseg.Ok(); ulseg = ulseg.NextSegment() {
