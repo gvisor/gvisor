@@ -16,6 +16,7 @@ package stateipc
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"io/fs"
 	"math/bits"
@@ -80,6 +81,32 @@ func (s *testWriteServer) OpenWrite(path string) (stateio.AsyncWriter, error) {
 		return stateio.NewIOWriter(&s.buf, s.maxWriteBytes, 2 /* maxRanges */, testParallel), nil
 	}
 	return nil, fs.ErrNotExist
+}
+
+func TestOpenHandleInUse(t *testing.T) {
+	server, err := NewAsyncFileServer(&testReadServer{path: "testfile", maxReadBytes: 1})
+	if err != nil {
+		t.Fatalf("failed to create AsyncFileServer: %v", err)
+	}
+	req := OpenRequest{Path: "testfile", Mode: OpenModeRead}
+	var first, second OpenResponse
+	if err := server.Open(&req, &first); err != nil {
+		t.Fatalf("first Open failed: %v", err)
+	}
+	defer first.FilePayload.Files[0].Close()
+
+	// Simulate the wraparound of nextFileHandle to an open file.
+	server.filesMu.Lock()
+	server.nextFileHandle = first.Handle
+	server.filesMu.Unlock()
+	if err := server.Open(&req, &second); !errors.Is(err, errServerHandleInUse) {
+		t.Fatalf("second Open = %v with handle %d, want %v", err, second.Handle, errServerHandleInUse)
+	}
+	if !server.filesMu.TryLock() {
+		t.Fatal("failed Open left filesMu locked")
+	}
+	server.filesMu.Unlock() // +checklocksforce: TryLock.
+	server.Stop()
 }
 
 func TestRead(t *testing.T) {

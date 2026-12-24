@@ -15,6 +15,7 @@
 package stateipc
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"math/bits"
@@ -28,6 +29,8 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sync"
 )
+
+var errServerHandleInUse = errors.New("next server file handle is in use")
 
 // AsyncFileServer is a URPC handler that serves files to a stateipc client.
 type AsyncFileServer struct {
@@ -172,10 +175,11 @@ func (s *AsyncFileServer) Open(req *OpenRequest, resp *OpenResponse) error {
 	handle := s.nextFileHandle
 	s.nextFileHandle++
 	if _, ok := s.files[handle]; ok {
+		s.filesMu.Unlock()
 		// This should only be possible due to wraparound, which shouldn't
 		// happen under normal operation.
 		log.Warningf("stateipc.AsyncFileServer(%s): server file handle reuse at handle %d", f.path, handle)
-		return fmt.Errorf("all server file handles in use")
+		return errServerHandleInUse
 	}
 	s.files[handle] = f
 	resp.Handle = handle
@@ -474,7 +478,7 @@ func (f *readFile) registerClientFD(req *RegisterClientFileRequest, fd int32, ma
 		// This should only be possible due to wraparound, which shouldn't
 		// happen under normal operation.
 		log.Warningf("stateipc.readFile(%s): destination file handle reuse at handle %d", f.path, handle)
-		return 0, fmt.Errorf("all destination file handles in use")
+		return 0, errors.New("next destination file handle is in use")
 	}
 	if log.IsLogging(log.Debug) {
 		log.Debugf("stateipc.readFile(%s): registered destination file handle %d, size %d", f.path, handle, req.Size)
@@ -681,7 +685,7 @@ func (f *writeFile) registerClientFD(req *RegisterClientFileRequest, fd int32, m
 		// This should only be possible due to wraparound, which shouldn't
 		// happen under normal operation.
 		log.Warningf("stateipc.writeFile(%s): source file handle reuse at handle %d", f.path, handle)
-		return 0, fmt.Errorf("all source file handles in use")
+		return 0, errors.New("next source file handle is in use")
 	}
 	if log.IsLogging(log.Debug) {
 		log.Debugf("stateipc.writeFile(%s): registered source file handle %d, size %d", f.path, handle, req.Size)
