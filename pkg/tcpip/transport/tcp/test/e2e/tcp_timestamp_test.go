@@ -16,6 +16,7 @@ package tcp_timestamp_test
 
 import (
 	"bytes"
+	"math"
 	"math/rand"
 	"net/netip"
 	"os"
@@ -27,7 +28,9 @@ import (
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
+	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
@@ -128,15 +131,55 @@ func TestTimeStampEnabledConnect(t *testing.T) {
 	}
 }
 
-// TestTimeStampZeroWindowProbe tests that the ACK of a zero-window probe at
-// RCV.NXT echoes the probe's TSval, as RFC 7323 section 4.3 rule 2 requires.
-func TestTimeStampZeroWindowProbe(t *testing.T) {
-	c := context.New(t, e2e.DefaultMTU)
-	defer c.Cleanup()
+// TestOldTimestamp tests which segments with an older timestamp than the most
+// recent one are accepted.
+func TestOldTimestamp(t *testing.T) {
+	const recent = 1 << 31
+	for _, tc := range []struct {
+		name     string
+		recent   uint32
+		tsVal    uint32
+		idle     time.Duration
+		accepted bool
+		tsEcr    uint32
+	}{
+		{name: "one tick", recent: recent, tsVal: recent - 1, accepted: true, tsEcr: recent},
+		{name: "two ticks", recent: recent, tsVal: recent - 2, tsEcr: recent},
+		{name: "half of the range", recent: recent, tsVal: recent - math.MaxInt32, tsEcr: recent},
+		{name: "across zero", recent: 1, tsVal: math.MaxUint32, tsEcr: 1},
+		{name: "recent is zero", recent: 0, tsVal: math.MaxUint32, accepted: true, tsEcr: math.MaxUint32},
+		{name: "before expiry", recent: recent, tsVal: recent - 2, idle: 24*24*time.Hour - 1, tsEcr: recent},
+		{name: "after expiry", recent: recent, tsVal: recent - 2, idle: 24 * 24 * time.Hour, accepted: true, tsEcr: recent - 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    clock,
+			})
+			defer c.Cleanup()
+			rep := c.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{TS: true, TSVal: tc.recent})
+			clock.Advance(tc.idle)
 
+			data := []byte{1, 2, 3}
+			seq := rep.NextSeqNum
+			rep.SendPacketWithTS(data, tc.tsVal)
+			if !tc.accepted {
+				rep.NextSeqNum = seq
+			}
+			rep.VerifyACKWithTS(tc.tsEcr)
+		})
+	}
+}
+
+// connectWithClosedWindow creates and connects c.EP, and fills its receive
+// window. The most recent timestamp of the connection is tsVal.
+func connectWithClosedWindow(t *testing.T, c *context.Context, tsVal uint32) *context.RawEndpoint {
+	t.Helper()
 	// The endpoint advertises half of its receive buffer, so a single
 	// rcvBufSize segment closes the window while leaving room in the buffer
-	// for the probe to be queued.
+	// for a zero-window probe to be queued.
 	const rcvBufSize = 4096
 	rcvBufOpt := tcpip.TCPReceiveBufferSizeRangeOption{Min: 1, Default: rcvBufSize * 2, Max: rcvBufSize * 2}
 	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBufOpt); err != nil {
@@ -147,17 +190,195 @@ func TestTimeStampZeroWindowProbe(t *testing.T) {
 	rep := createConnectedWithTimestampOption(c)
 
 	// Fill the receive window without reading from the endpoint.
-	tsVal := rep.TSVal + 100
 	rep.SendPacketWithTS(make([]byte, rcvBufSize), tsVal)
 	ack := rep.VerifyAndReturnACKWithTS(tsVal)
+	defer ack.Release()
 	checker.IPv4(t, ack, checker.TCP(checker.TCPWindow(0)))
-	ack.Release()
+	return rep
+}
+
+// TestForgedTimestamp tests that a segment with an ACK number that the peer
+// cannot send does not change the recent timestamp. Otherwise the endpoint would
+// reject the next segments of the peer.
+func TestForgedTimestamp(t *testing.T) {
+	const recent = 1000
+	for _, ack := range []struct {
+		name  string
+		delta seqnum.Size
+	}{
+		{name: "old", delta: math.MaxUint32},
+		{name: "future", delta: 1},
+	} {
+		t.Run(ack.name, func(t *testing.T) {
+			t.Run("pure ACK", func(t *testing.T) {
+				c := context.New(t, e2e.DefaultMTU)
+				defer c.Cleanup()
+				rep := c.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{TS: true, TSVal: recent})
+
+				ackNum := rep.AckNum
+				rep.AckNum = ackNum.Add(ack.delta)
+				rep.SendPacketWithTS(nil, recent+math.MaxInt32)
+				rep.AckNum = ackNum
+				rep.SendPacketWithTS([]byte{1}, recent+1)
+				rep.VerifyACKWithTS(recent + 1)
+			})
+			t.Run("zero window probe", func(t *testing.T) {
+				c := context.New(t, e2e.DefaultMTU)
+				defer c.Cleanup()
+				rep := connectWithClosedWindow(t, c, recent)
+
+				rcvNxt := rep.NextSeqNum
+				ackNum := rep.AckNum
+				rep.AckNum = ackNum.Add(ack.delta)
+				rep.SendPacketWithTS([]byte{1}, recent+math.MaxInt32)
+				rep.AckNum = ackNum
+				rep.NextSeqNum = rcvNxt
+				rep.VerifyACKWithTS(recent)
+			})
+		})
+	}
+}
+
+// TestOldTimestampDuplicateACK tests which duplicate ACKs with an old timestamp
+// add to the SACK scoreboard.
+func TestOldTimestampDuplicateACK(t *testing.T) {
+	const recent = 1 << 31
+	const rto = 200
+	for _, tc := range []struct {
+		name        string
+		age         uint32
+		windowDelta int
+		ackDelta    seqnum.Size
+		flags       header.TCPFlags
+		accepted    bool
+	}{
+		{name: "within RTO", age: rto, accepted: true},
+		{name: "beyond RTO", age: rto + 1},
+		{name: "smaller window", age: rto, windowDelta: -1},
+		{name: "larger window", age: rto, windowDelta: 1},
+		{name: "new ACK number", age: rto, ackDelta: 1},
+		{name: "FIN", age: rto, flags: header.TCPFlagFin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    faketime.NewManualClock(),
+			})
+			defer c.Cleanup()
+			// The clock never advances, so the RTO is the minimum.
+			minRTO := tcpip.TCPMinRTOOption(rto * time.Millisecond)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, &%T(%d)): %s", tcp.ProtocolNumber, minRTO, minRTO, err)
+			}
+			// Without RACK, three SACK blocks start fast recovery at once.
+			recovery := tcpip.TCPRecovery(0)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &recovery); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, &%T(%d)): %s", tcp.ProtocolNumber, recovery, recovery, err)
+			}
+			rep := c.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{TS: true, TSVal: recent, SACKPermitted: true})
+
+			const payload = 100
+			write := func() {
+				t.Helper()
+				if _, err := c.EP.Write(bytes.NewReader(make([]byte, payload)), tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write failed: %s", err)
+				}
+				c.GetPacket().Release()
+			}
+			// The endpoint starts fast recovery only after it got an ACK for
+			// data.
+			write()
+			rep.AckNum = rep.AckNum.Add(payload)
+			rep.SendPacketWithTS(nil, recent)
+			for i := 0; i < 6; i++ {
+				write()
+			}
+
+			options := make([]byte, header.TCPOptionsMaximumSize)
+			n := header.EncodeNOP(options)
+			n += header.EncodeNOP(options[n:])
+			n += header.EncodeTSOption(recent-tc.age, rep.RecentTS, options[n:])
+			n += header.EncodeNOP(options[n:])
+			n += header.EncodeNOP(options[n:])
+			// Every second segment is lost.
+			n += header.EncodeSACKBlocks([]header.SACKBlock{
+				{Start: rep.AckNum.Add(1 * payload), End: rep.AckNum.Add(2 * payload)},
+				{Start: rep.AckNum.Add(3 * payload), End: rep.AckNum.Add(4 * payload)},
+				{Start: rep.AckNum.Add(5 * payload), End: rep.AckNum.Add(6 * payload)},
+			}, options[n:])
+			rep.WndSize += seqnum.Size(tc.windowDelta)
+			rep.AckNum = rep.AckNum.Add(tc.ackDelta)
+			rep.Flags |= tc.flags
+			rep.SendPacket(nil, options[:n])
+
+			// The endpoint retransmits the first segment, or answers a
+			// segment that it rejects.
+			pkt := c.GetPacket()
+			defer pkt.Release()
+			checker.IPv4(t, pkt, checker.TCP(checker.TCPAckNum(uint32(rep.NextSeqNum))))
+			retransmitted := len(header.TCP(header.IPv4(pkt.AsSlice()).Payload()).Payload()) != 0
+			if retransmitted != tc.accepted {
+				t.Errorf("got retransmitted = %t, want %t", retransmitted, tc.accepted)
+			}
+		})
+	}
+}
+
+// TestOldTimestampReset tests that a RST closes the connection if its timestamp
+// is old. A RST does not get to the timestamp check of other segments; this
+// test guards against moving that check to a place where it does.
+func TestOldTimestampReset(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	const recent = 1 << 31
+	rep := c.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{TS: true, TSVal: recent})
+
+	flags := rep.Flags
+	rep.Flags = header.TCPFlagRst
+	rep.SendPacketWithTS(nil, recent-1<<30)
+
+	// The endpoint would answer this segment with an ACK if it was still open.
+	rep.Flags = flags
+	rep.SendPacketWithTS([]byte{1}, recent)
+	pkt := c.GetPacket()
+	defer pkt.Release()
+	checker.IPv4(t, pkt, checker.TCP(checker.TCPFlagsMatch(header.TCPFlagRst, header.TCPFlagRst)))
+}
+
+// TestOldTimestampDuplicateData tests that a segment with an old timestamp that
+// starts with received data is dropped, also if new data follows, and that the
+// received data is reported as a duplicate.
+func TestOldTimestampDuplicateData(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	rep := c.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{TS: true, TSVal: 1000, SACKPermitted: true})
+
+	data := []byte{1, 2, 3}
+	start := rep.NextSeqNum
+	rep.SendPacketWithTS(data, 2000)
+	rep.VerifyACKWithTS(2000)
+
+	end := rep.NextSeqNum
+	rep.NextSeqNum = start
+	rep.SendPacketWithTS(append(data, 4), 1000)
+	rep.NextSeqNum = end
+	rep.VerifyACKHasSACK([]header.SACKBlock{{Start: start, End: end}})
+}
+
+// TestTimeStampZeroWindowProbe tests that the ACK of a zero-window probe at
+// RCV.NXT echoes the probe's TSval, as RFC 7323 section 4.3 rule 2 requires.
+func TestTimeStampZeroWindowProbe(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	const recent = 1000
+	rep := connectWithClosedWindow(t, c, recent)
 
 	// Send a one byte zero-window probe at RCV.NXT with a newer TSval.
 	rcvNxt := rep.NextSeqNum
-	tsVal += 100
+	const tsVal = recent + 100
 	rep.SendPacketWithTS([]byte{1}, tsVal)
-	ack = c.GetPacket()
+	ack := c.GetPacket()
 	defer ack.Release()
 	checker.IPv4(t, ack,
 		checker.TCP(
