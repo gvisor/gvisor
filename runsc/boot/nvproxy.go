@@ -53,7 +53,11 @@ func (l *Loader) setNvproxyDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
 		return nil
 	}
 	ctx := l.k.SupervisorContext()
-	ids, err := getNvproxyDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs(), l.root.conf)
+	containerSpecs, err := l.GetContainerSpecs()
+	if err != nil {
+		return err
+	}
+	ids, err := getNvproxyDeviceRemapIDs(ctx, l.k, containerSpecs, l.root.conf)
 	if err != nil {
 		return fmt.Errorf("failed to get nvproxy device IDs: %w", err)
 	}
@@ -81,7 +85,11 @@ func (r *restorer) prepareNvproxyRestoreContextLocked(ctx context.Context, l *Lo
 		if err := json.Unmarshal([]byte(idsJSON), &oldIDs); err != nil {
 			return ctx, fmt.Errorf("failed to unmarshal checkpointed nvproxy device IDs: %w", err)
 		}
-		newIDs, err := getNvproxyDeviceRemapIDs(ctx, l.k, l.containerSpecs, l.root.conf)
+		containerSpecs, err := l.containerSpecsLocked()
+		if err != nil {
+			return ctx, err
+		}
+		newIDs, err := getNvproxyDeviceRemapIDs(ctx, l.k, containerSpecs, l.root.conf)
 		if err != nil {
 			return ctx, fmt.Errorf("failed to get nvproxy device IDs: %w", err)
 		}
@@ -204,18 +212,21 @@ func nvidiaRegularDeviceMinorsFromGofer(ctx context.Context, devClient *devutil.
 //
 // +checklocks:l.mu
 func (l *Loader) createNvproxyDeviceFilesAfterRestore(ctx context.Context) {
-	for contName, spec := range l.containerSpecs {
+	for _, ep := range l.processes {
+		if ep.spec == nil {
+			continue
+		}
+		contName := ep.containerName
 		minorsMap := make(map[uint32]*devutil.GoferClient)
 		devClient := l.k.GetDevGoferClient(contName)
-		if _, err := collectContainerNvidiaRegularDevices(ctx, spec, l.root.conf, devClient, minorsMap); err != nil {
+		if _, err := collectContainerNvidiaRegularDevices(ctx, ep.spec, l.root.conf, devClient, minorsMap); err != nil {
 			log.Warningf("Failed to collect nvidia devices available to container %q after restore: %v", contName, err)
 			continue
 		}
 		if len(minorsMap) == 0 {
 			continue
 		}
-		ep, ok := l.processes[execID{cid: l.containerIDs[contName]}]
-		if !ok || ep.tg == nil {
+		if ep.tg == nil {
 			log.Warningf("Failed to find root process of container %q; not creating its nvidia device files", contName)
 			continue
 		}

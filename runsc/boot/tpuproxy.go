@@ -45,7 +45,11 @@ func (l *Loader) setTPUDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
 		return nil
 	}
 	ctx := l.k.SupervisorContext()
-	ids, err := getTPUDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs(), guestByHost)
+	containerSpecs, err := l.GetContainerSpecs()
+	if err != nil {
+		return err
+	}
+	ids, err := getTPUDeviceRemapIDs(ctx, l.k, containerSpecs, guestByHost)
 	if err != nil {
 		return fmt.Errorf("failed to get TPU device IDs: %w", err)
 	}
@@ -70,7 +74,11 @@ func (r *restorer) prepareTPURestoreContextLocked(ctx context.Context, l *Loader
 		if err := json.Unmarshal([]byte(idsJSON), &oldIDs); err != nil {
 			return ctx, fmt.Errorf("failed to unmarshal checkpointed TPU device IDs: %w", err)
 		}
-		newIDs, err := getTPUDeviceRemapIDs(ctx, l.k, l.containerSpecs, nil)
+		containerSpecs, err := l.containerSpecsLocked()
+		if err != nil {
+			return ctx, err
+		}
+		newIDs, err := getTPUDeviceRemapIDs(ctx, l.k, containerSpecs, nil)
 		if err != nil {
 			return ctx, fmt.Errorf("failed to get TPU device IDs: %w", err)
 		}
