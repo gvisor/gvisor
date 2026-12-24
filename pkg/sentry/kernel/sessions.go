@@ -303,23 +303,10 @@ func (tg *ThreadGroup) createSession() (SessionID, error) {
 	// Get the ID for this thread in the current namespace.
 	id := tg.pidns.tgids[tg]
 
-	// Check if this ThreadGroup already leads a Session, or
-	// if the proposed group is already taken.
-	for s := tg.pidns.owner.sessions.Front(); s != nil; s = s.Next() {
-		if s.leader.pidns != tg.pidns {
-			continue
-		}
-		if s.leader == tg {
-			return -1, linuxerr.EPERM
-		}
-		if s.id == SessionID(id) {
-			return -1, linuxerr.EPERM
-		}
-		for pg := s.processGroups.Front(); pg != nil; pg = pg.Next() {
-			if pg.id == ProcessGroupID(id) {
-				return -1, linuxerr.EPERM
-			}
-		}
+	// Check if the proposed group is already taken. A Session leader cannot
+	// leave the group with its ID, so this also rejects Session leaders.
+	if _, ok := tg.pidns.processGroups[ProcessGroupID(id)]; ok {
+		return -1, linuxerr.EPERM
 	}
 
 	// Create a new Session, with a single reference.
@@ -405,18 +392,8 @@ func (tg *ThreadGroup) CreateProcessGroup() error {
 	}
 
 	// Per above, check for a Session leader or existing group.
-	for s := tg.pidns.owner.sessions.Front(); s != nil; s = s.Next() {
-		if s.leader.pidns != tg.pidns {
-			continue
-		}
-		if s.leader == tg {
-			return linuxerr.EPERM
-		}
-		for pg := s.processGroups.Front(); pg != nil; pg = pg.Next() {
-			if pg.id == ProcessGroupID(id) {
-				return linuxerr.EPERM
-			}
-		}
+	if _, ok := tg.pidns.processGroups[ProcessGroupID(id)]; ok {
+		return linuxerr.EPERM
 	}
 
 	// Create a new ProcessGroup, belonging to the current Session.
