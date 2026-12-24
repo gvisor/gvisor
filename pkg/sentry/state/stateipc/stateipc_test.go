@@ -19,6 +19,7 @@ import (
 	"io"
 	"io/fs"
 	"math/bits"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,6 +81,32 @@ func (s *testWriteServer) OpenWrite(path string) (stateio.AsyncWriter, error) {
 		return stateio.NewIOWriter(&s.buf, s.maxWriteBytes, 2 /* maxRanges */, testParallel), nil
 	}
 	return nil, fs.ErrNotExist
+}
+
+func TestOpenHandleInUse(t *testing.T) {
+	server, err := NewAsyncFileServer(&testReadServer{path: "testfile", maxReadBytes: 1})
+	if err != nil {
+		t.Fatalf("failed to create AsyncFileServer: %v", err)
+	}
+	req := OpenRequest{Path: "testfile", Mode: OpenModeRead}
+	var first, second OpenResponse
+	if err := server.Open(&req, &first); err != nil {
+		t.Fatalf("first Open failed: %v", err)
+	}
+	defer first.FilePayload.Files[0].Close()
+
+	// Simulate the wraparound of nextFileHandle to an open file.
+	server.filesMu.Lock()
+	server.nextFileHandle = first.Handle
+	server.filesMu.Unlock()
+	if err, want := server.Open(&req, &second), "all server file handles in use"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("second Open = %v with handle %d, want an error that contains %q", err, second.Handle, want)
+	}
+	if !server.filesMu.TryLock() {
+		t.Fatal("failed Open left filesMu locked")
+	}
+	server.filesMu.Unlock() // +checklocksforce: TryLock.
+	server.Stop()
 }
 
 func TestRead(t *testing.T) {
