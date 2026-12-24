@@ -445,6 +445,15 @@ type Kernel struct {
 	// +checklocks:extMu
 	containerEnvs map[string][]string
 
+	// containerCgroup2Paths stores the path of the cgroup v2 that was created
+	// for each container. A container without its own cgroup has no entry. The
+	// path has the ID that the container had when it started.
+	//
+	// Mapping: cid -> path.
+	//
+	// +checklocks:extMu
+	containerCgroup2Paths map[string]string
+
 	// Lock order: checkpointMu precedes CheckpointWait.mu.
 	checkpointMu sync.Mutex `state:"nosave"`
 
@@ -2822,14 +2831,21 @@ func (k *Kernel) RestoreContainerMapping(containerIDs map[string]string) {
 	defer k.extMu.Unlock()
 
 	newContainerEnvs := make(map[string][]string, len(k.containerEnvs))
-	for oldCID, env := range k.containerEnvs {
-		if name, ok := k.containerNames[oldCID]; ok {
-			if newCID, ok := containerIDs[name]; ok {
-				newContainerEnvs[newCID] = env
-			}
+	newContainerCgroup2Paths := make(map[string]string, len(k.containerCgroup2Paths))
+	for oldCID, name := range k.containerNames {
+		newCID, ok := containerIDs[name]
+		if !ok {
+			continue
+		}
+		if env, ok := k.containerEnvs[oldCID]; ok {
+			newContainerEnvs[newCID] = env
+		}
+		if path, ok := k.containerCgroup2Paths[oldCID]; ok {
+			newContainerCgroup2Paths[newCID] = path
 		}
 	}
 	k.containerEnvs = newContainerEnvs
+	k.containerCgroup2Paths = newContainerCgroup2Paths
 
 	// Delete mapping from old session and replace with new values.
 	k.containerNames = make(map[string]string)
@@ -2853,6 +2869,27 @@ func (k *Kernel) SetContainerEnv(cid string, env []string) {
 		k.containerEnvs = make(map[string][]string)
 	}
 	k.containerEnvs[cid] = slices.Clone(env)
+}
+
+// SetContainerCgroup2Path stores the path of the cgroup v2 that was created for
+// a given container ID.
+func (k *Kernel) SetContainerCgroup2Path(cid, path string) {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	if k.containerCgroup2Paths == nil {
+		k.containerCgroup2Paths = make(map[string]string)
+	}
+	k.containerCgroup2Paths[cid] = path
+}
+
+// TakeContainerCgroup2Path removes and returns the path that
+// SetContainerCgroup2Path stored for a given container ID, if any.
+func (k *Kernel) TakeContainerCgroup2Path(cid string) (string, bool) {
+	k.extMu.Lock()
+	defer k.extMu.Unlock()
+	path, ok := k.containerCgroup2Paths[cid]
+	delete(k.containerCgroup2Paths, cid)
+	return path, ok
 }
 
 // SpecEnviron returns the environment variables for a given container ID.

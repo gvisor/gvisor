@@ -3410,6 +3410,27 @@ func TestSaveWithOptsAfterRestoreFailed(t *testing.T) {
 	}
 }
 
+// TestDestroySubcontainerAfterFailedRestore checks that a container can be
+// destroyed if the restore failed before it loaded the kernel.
+func TestDestroySubcontainerAfterFailedRestore(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	const cid = "bar"
+	origK := l.k
+	l.mu.Lock()
+	l.root.conf.InSandboxCgroup = config.InSandboxCgroupV2
+	l.state = restoreFailed
+	l.processes[execID{cid: cid}] = &execProcess{}
+	l.k = &kernel.Kernel{Platform: origK.Platform}
+	l.mu.Unlock()
+	defer func() { l.k = origK }()
+
+	if err := l.destroySubcontainer(cid); err != nil {
+		t.Errorf("destroySubcontainer(%q) = %v, want nil", cid, err)
+	}
+}
+
 // testCtrlStopper signals when the control server begins stopping.
 type testCtrlStopper struct {
 	stopped chan struct{}
