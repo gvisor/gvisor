@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -26,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/memutil"
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs" // Required by Kernel.Init.
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -118,6 +120,13 @@ func Boot() (*kernel.Kernel, error) {
 		AllowUserList:  true,
 	})
 
+	hostFS, err := host.NewFilesystem(k.VFS())
+	if err != nil {
+		return nil, fmt.Errorf("creating hostfs: %v", err)
+	}
+	defer hostFS.DecRef(k.SupervisorContext())
+	k.SetHostMount(k.VFS().NewDisconnectedMount(hostFS, nil, &vfs.MountOptions{Internal: true}))
+
 	ls, err := limits.NewLinuxLimitSet()
 	if err != nil {
 		return nil, err
@@ -126,6 +135,23 @@ func Boot() (*kernel.Kernel, error) {
 	k.TestOnlySetGlobalInit(tg)
 
 	return k, nil
+}
+
+// BootWithoutTasks boots a kernel for a test that creates no tasks, and releases
+// it when the test ends.
+func BootWithoutTasks(t testing.TB) *kernel.Kernel {
+	t.Helper()
+	k, err := Boot()
+	if err != nil {
+		t.Fatalf("Boot() failed: %v", err)
+	}
+	t.Cleanup(func() {
+		// The exit of its last task releases a thread group, but the global init
+		// has no tasks.
+		k.GlobalInit().Release(k.SupervisorContext())
+		k.Release()
+	})
+	return k
 }
 
 // CreateTask creates a new bare bones task for tests.

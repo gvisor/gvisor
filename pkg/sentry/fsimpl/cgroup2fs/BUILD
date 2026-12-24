@@ -59,6 +59,16 @@ go_test(
     ],
 )
 
+go_test(
+    name = "find_cgroup_test",
+    size = "small",
+    srcs = ["find_cgroup_test.go"],
+    deps = [
+        "//pkg/refs",
+        "//pkg/sentry/fsimpl/testutil",
+    ],
+)
+
 declare_rwmutex(
     name = "tree_mutex",
     out = "tree_mutex.go",
