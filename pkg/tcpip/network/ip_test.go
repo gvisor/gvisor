@@ -1193,6 +1193,18 @@ func TestIPv6ReceiveControl(t *testing.T) {
 			trunc:          0,
 		},
 		{
+			name:          "Address unreachable",
+			expectedCount: 1,
+			typ:           header.ICMPv6DstUnreachable,
+			code:          header.ICMPv6AddressUnreachable,
+			transErr: transportError{
+				origin: tcpip.SockExtErrorOriginICMP6,
+				typ:    uint8(header.ICMPv6DstUnreachable),
+				code:   uint8(header.ICMPv6AddressUnreachable),
+				kind:   stack.DestinationHostUnreachableTransportError,
+			},
+		},
+		{
 			name:           "Truncated DstPortUnreachable (partial offending packet's IP header)",
 			expectedCount:  0,
 			fragmentOffset: nil,
