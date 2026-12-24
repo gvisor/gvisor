@@ -15,6 +15,7 @@
 package control
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -113,6 +114,91 @@ func TestSaveGraphEngineOverride(t *testing.T) {
 			}
 			if !hdr.Object || hdr.Graph != tc.override {
 				t.Errorf("saved header = %+v, want Object=true Graph=%v", hdr, tc.override)
+			}
+		})
+	}
+}
+
+func TestSaveBeforeSaveFailureUndoesPreSave(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		prePaused bool
+		resume    bool
+	}{
+		{
+			name:      "running_no_resume",
+			prePaused: false,
+			resume:    false,
+		},
+		{
+			name:      "paused_with_resume",
+			prePaused: true,
+			resume:    true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k, err := testutil.Boot()
+			if err != nil {
+				t.Fatalf("testutil.Boot() failed: %v", err)
+			}
+			defer k.Timekeeper().Destroy()
+			k.GlobalInit().Release(k.SupervisorContext())
+			k.TestOnlySetGlobalInit(nil)
+			w := watchdog.New(k, watchdog.Opts{TaskTimeout: time.Minute})
+			defer w.Stop()
+
+			if tc.prePaused {
+				k.Pause()
+				defer k.Unpause()
+			}
+
+			statePath := filepath.Join(t.TempDir(), "checkpoint.img")
+			outFile, err := os.Create(statePath)
+			if err != nil {
+				t.Fatalf("os.Create(%s) failed: %v", statePath, err)
+			}
+			defer outFile.Close()
+
+			opts := &controlapi.SaveOpts{
+				FilePayload: urpc.FilePayload{
+					Files: []*os.File{outFile},
+				},
+				Resume:             tc.resume,
+				CudaCheckpointPath: "/bin/true",
+			}
+			saveOpts, err := ConvertToStateSaveOpts(opts)
+			if err != nil {
+				t.Fatalf("ConvertToStateSaveOpts() failed: %v", err)
+			}
+			defer saveOpts.Close()
+
+			wantErr := errors.New("rejected before save")
+			afterSaveCalled := false
+			saveOpts.BeforeSave = func() error {
+				if !k.IsPaused() {
+					t.Errorf("BeforeSave() called while kernel is not paused")
+				}
+				return wantErr
+			}
+			saveOpts.AfterSave = func(bool) {
+				afterSaveCalled = true
+			}
+
+			err = Save(k, w, saveOpts, &opts.ExecOpts)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("Save() = %v, want %v", err, wantErr)
+			}
+			if afterSaveCalled {
+				t.Errorf("AfterSave() was called after BeforeSave() failed")
+			}
+			if k.TaskSet().IsExiting() {
+				t.Errorf("TaskSet().IsExiting() = true after rejected save, want false")
+			}
+			if got := k.IsPaused(); got != tc.prePaused {
+				t.Errorf("IsPaused() after rejected save = %v, want %v", got, tc.prePaused)
+			}
+			if got := k.PopCheckpointState(cudaCheckpointPathKey); got != nil {
+				t.Errorf("PopCheckpointState(cudaCheckpointPathKey) = %v, want nil (preSaveCuda not undone)", got)
 			}
 		})
 	}

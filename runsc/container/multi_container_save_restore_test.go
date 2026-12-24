@@ -18,6 +18,7 @@
 package container
 
 import (
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -32,6 +33,7 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	fspb "gvisor.dev/gvisor/pkg/sentry/fscheckpoint/fscheckpoint_proto_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
@@ -2613,4 +2615,227 @@ func TestCheckpointRestoreNoRootContainerRetainMountNamespaceTarAfterExit(t *tes
 	if err := restoredSB.Sandbox.TarRootfsUpperLayer(sub.ID, afterDestroyTar); err == nil {
 		t.Errorf("TarRootfsUpperLayer() after sub.Destroy() succeeded, want error")
 	}
+}
+
+// TestCheckpointRejectedWithRetainedSubcontainerAndHook verifies that rejecting
+// a checkpoint due to an exited opted-in subcontainer leaves a live sibling
+// container and its save/restore hook usable, both when the subcontainer exited
+// before checkpoint (preflight rejection) and when it exits during pre-save
+// (paused BeforeSave rejection with pre-save rollback).
+func TestCheckpointRejectedWithRetainedSubcontainerAndHook(t *testing.T) {
+	verifyTarContains := func(t *testing.T, c *Container, member, want string) {
+		t.Helper()
+		tarFile, err := os.CreateTemp(testutil.TmpDir(), "rejected-ckpt-tar-*.tar")
+		if err != nil {
+			t.Fatalf("os.CreateTemp() failed: %v", err)
+		}
+		defer os.Remove(tarFile.Name())
+		if err := c.TarRootfsUpperLayer(tarFile); err != nil {
+			tarFile.Close()
+			t.Fatalf("TarRootfsUpperLayer() failed: %v", err)
+		}
+		if err := tarFile.Close(); err != nil {
+			t.Fatalf("tarFile.Close() failed: %v", err)
+		}
+		out, err := exec.Command("tar", "-xOf", tarFile.Name(), member).CombinedOutput()
+		if err != nil {
+			t.Fatalf("extracting %s from tar failed: %v (output: %s)", member, err, out)
+		}
+		if got := strings.TrimSpace(string(out)); got != want {
+			t.Errorf("tar %s = %q, want %q", member, got, want)
+		}
+	}
+
+	t.Run("already_exited", func(t *testing.T) {
+		conf := testutil.TestConfig(t)
+		if err := conf.Overlay2.Set("root:memory"); err != nil {
+			t.Fatalf("Overlay2.Set(root:memory) failed: %v", err)
+		}
+		conf.FileAccessMounts = config.FileAccessShared
+		setupTestRootDir(t, conf)
+
+		hookDir := checkpointDir(t)
+		hookLog := filepath.Join(hookDir, "hook.log")
+		hookPath := filepath.Join(hookDir, "hook.sh")
+		hookScript := fmt.Sprintf("#!/bin/sh\necho \"${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}\" >> %q\n", hookLog)
+		if err := os.WriteFile(hookPath, []byte(hookScript), 0777); err != nil {
+			t.Fatalf("os.WriteFile(hookPath) failed: %v", err)
+		}
+
+		sbID := testutil.RandomContainerID()
+		sb := startNoRootContainerSandbox(t, conf, sbID)
+
+		liveSpec := noRootContainerSubSpec(sbID, "/bin/sleep", "1000")
+		liveSpec.Mounts = append(liveSpec.Mounts, specs.Mount{Source: hookDir, Destination: hookDir, Type: "bind"})
+		liveSpec.Annotations[specutils.ContainerdContainerNameAnnotation] = "live"
+		live := startNoRootContainerSubWithSpec(t, conf, liveSpec)
+
+		subSpec := noRootContainerSubSpec(sbID, "/bin/sh", "-c", "mkdir -p /out && echo done > /out/done.txt")
+		subSpec.Root.Readonly = false
+		subSpec.Annotations[specutils.AnnotationRetainMountNamespace] = "true"
+		subSpec.Annotations[specutils.ContainerdContainerNameAnnotation] = "retained"
+		retained := startNoRootContainerSubWithSpec(t, conf, subSpec)
+
+		if ws, err := retained.Wait(); err != nil || ws != 0 {
+			t.Fatalf("retained.Wait() = (%v, %v), want (0, nil)", ws, err)
+		}
+
+		opts := sandbox.CheckpointOpts{
+			Resume:                     false,
+			SaveRestoreExecArgv:        hookPath,
+			SaveRestoreExecTimeout:     controlapi.DefaultSaveRestoreExecTimeout,
+			SaveRestoreExecContainerID: live.ID,
+		}
+		if err := sb.Checkpoint(conf, checkpointDir(t), opts); err == nil {
+			t.Fatalf("Checkpoint() with exited retained subcontainer succeeded, want error")
+		}
+
+		// Preflight check must reject before pre-save runs the save hook.
+		if _, err := os.Stat(hookLog); !errors.Is(err, os.ErrNotExist) {
+			got, _ := os.ReadFile(hookLog)
+			t.Fatalf("hook log after rejected checkpoint = %q (stat err: %v), want hook not invoked", got, err)
+		}
+		if ws, err := execute(conf, live, "/bin/true"); err != nil || ws != 0 {
+			t.Fatalf("live container exec after rejected checkpoint = (%v, %v), want (0, nil)", ws, err)
+		}
+		verifyTarContains(t, retained, "./out/done.txt", "done")
+
+		if err := retained.Destroy(); err != nil {
+			t.Fatalf("retained.Destroy() failed: %v", err)
+		}
+
+		opts.Resume = true
+		if err := sb.Checkpoint(conf, checkpointDir(t), opts); err != nil {
+			t.Fatalf("retry Checkpoint(Resume: true) failed: %v", err)
+		}
+		if err := sb.WaitResume(); err != nil {
+			t.Fatalf("WaitResume() failed: %v", err)
+		}
+		got, err := os.ReadFile(hookLog)
+		if err != nil {
+			t.Fatalf("os.ReadFile(%q) failed: %v", hookLog, err)
+		}
+		if string(got) != "save\nresume\n" {
+			t.Fatalf("hook log after retry = %q, want %q", got, "save\nresume\n")
+		}
+	})
+
+	t.Run("exits_during_pre_save", func(t *testing.T) {
+		conf := testutil.TestConfig(t)
+		if err := conf.Overlay2.Set("root:memory"); err != nil {
+			t.Fatalf("Overlay2.Set(root:memory) failed: %v", err)
+		}
+		conf.FileAccessMounts = config.FileAccessShared
+		setupTestRootDir(t, conf)
+
+		hookDir := checkpointDir(t)
+		hookLog := filepath.Join(hookDir, "hook.log")
+		readyPath := filepath.Join(hookDir, "ready")
+		readyFile, err := createWriteableOutputFile(readyPath)
+		if err != nil {
+			t.Fatalf("createWriteableOutputFile(ready) failed: %v", err)
+		}
+		defer readyFile.Close()
+		exitTrigger := filepath.Join(hookDir, "exit_trigger")
+		reapedPath := filepath.Join(hookDir, "reaped")
+		t.Cleanup(func() {
+			_ = os.WriteFile(exitTrigger, []byte("cleanup\n"), 0666)
+		})
+
+		hookPath := filepath.Join(hookDir, "hook.sh")
+		hookScript := fmt.Sprintf(`#!/bin/sh
+echo "${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}" >> %q
+if [ "${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}" = "save" ] && [ ! -e %q ]; then
+	: > %q
+	while [ ! -e %q ]; do sleep 0.05; done
+fi
+`, hookLog, reapedPath, exitTrigger, reapedPath)
+		if err := os.WriteFile(hookPath, []byte(hookScript), 0777); err != nil {
+			t.Fatalf("os.WriteFile(hookPath) failed: %v", err)
+		}
+
+		sbID := testutil.RandomContainerID()
+		sb := startNoRootContainerSandbox(t, conf, sbID)
+
+		liveSpec := noRootContainerSubSpec(sbID, "/bin/sleep", "1000")
+		liveSpec.Mounts = append(liveSpec.Mounts, specs.Mount{Source: hookDir, Destination: hookDir, Type: "bind"})
+		liveSpec.Annotations[specutils.ContainerdContainerNameAnnotation] = "live"
+		live := startNoRootContainerSubWithSpec(t, conf, liveSpec)
+
+		subScript := fmt.Sprintf("mkdir -p /out && echo ready > %q && while [ ! -e %q ]; do sleep 0.05; done && echo after > /out/after.txt", readyPath, exitTrigger)
+		subSpec := noRootContainerSubSpec(sbID, "/bin/sh", "-c", subScript)
+		subSpec.Root.Readonly = false
+		subSpec.Mounts = append(subSpec.Mounts, specs.Mount{Source: hookDir, Destination: hookDir, Type: "bind"})
+		subSpec.Annotations[specutils.AnnotationRetainMountNamespace] = "true"
+		subSpec.Annotations[specutils.ContainerdContainerNameAnnotation] = "retained"
+		retained := startNoRootContainerSubWithSpec(t, conf, subSpec)
+
+		if err := waitForFileNotEmpty(readyFile); err != nil {
+			t.Fatalf("waitForFileNotEmpty(ready) failed: %v", err)
+		}
+
+		waitDone := make(chan error, 1)
+		go func() {
+			ws, err := retained.Wait()
+			if err != nil {
+				waitDone <- fmt.Errorf("retained.Wait() failed: %w", err)
+				return
+			}
+			if ws != 0 {
+				waitDone <- fmt.Errorf("retained.Wait() = %v, want 0", ws)
+				return
+			}
+			if err := os.WriteFile(reapedPath, []byte("reaped\n"), 0666); err != nil {
+				waitDone <- fmt.Errorf("os.WriteFile(reapedPath) failed: %w", err)
+				return
+			}
+			waitDone <- nil
+		}()
+
+		opts := sandbox.CheckpointOpts{
+			Resume:                     false,
+			SaveRestoreExecArgv:        hookPath,
+			SaveRestoreExecTimeout:     controlapi.DefaultSaveRestoreExecTimeout,
+			SaveRestoreExecContainerID: live.ID,
+		}
+		if err := sb.Checkpoint(conf, checkpointDir(t), opts); err == nil {
+			t.Fatalf("Checkpoint() when retained subcontainer exited during pre-save succeeded, want error")
+		}
+		if err := <-waitDone; err != nil {
+			t.Fatal(err)
+		}
+
+		// BeforeSave rejected under pause after the save hook ran, so rollback
+		// must have invoked the resume hook before returning.
+		got, err := os.ReadFile(hookLog)
+		if err != nil {
+			t.Fatalf("os.ReadFile(%q) failed: %v", hookLog, err)
+		}
+		if string(got) != "save\nresume\n" {
+			t.Fatalf("hook log after rejected checkpoint = %q, want %q", got, "save\nresume\n")
+		}
+		if ws, err := execute(conf, live, "/bin/true"); err != nil || ws != 0 {
+			t.Fatalf("live container exec after rejected checkpoint = (%v, %v), want (0, nil)", ws, err)
+		}
+		verifyTarContains(t, retained, "./out/after.txt", "after")
+
+		if err := retained.Destroy(); err != nil {
+			t.Fatalf("retained.Destroy() failed: %v", err)
+		}
+
+		opts.Resume = true
+		if err := sb.Checkpoint(conf, checkpointDir(t), opts); err != nil {
+			t.Fatalf("retry Checkpoint(Resume: true) failed: %v", err)
+		}
+		if err := sb.WaitResume(); err != nil {
+			t.Fatalf("WaitResume() failed: %v", err)
+		}
+		got, err = os.ReadFile(hookLog)
+		if err != nil {
+			t.Fatalf("os.ReadFile(%q) failed: %v", hookLog, err)
+		}
+		if string(got) != "save\nresume\nsave\nresume\n" {
+			t.Fatalf("hook log after retry = %q, want %q", got, "save\nresume\nsave\nresume\n")
+		}
+	})
 }

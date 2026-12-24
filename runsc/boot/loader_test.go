@@ -3684,8 +3684,17 @@ func TestBeforeSaveMountNamespaces(t *testing.T) {
 		t.Fatalf("startResultChan = %v, want nil", err)
 	}
 
+	paused := false
+	defer func() {
+		if paused {
+			l.k.Unpause()
+		}
+		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.WaitExit()
+	}()
+
 	l.k.Pause()
-	defer l.k.Unpause()
+	paused = true
 
 	ctx := l.k.SupervisorContext()
 	tg := l.k.GlobalInit()

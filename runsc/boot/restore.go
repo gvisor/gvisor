@@ -978,6 +978,10 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 		return err
 	}
 
+	if err := l.checkRetainedMountNamespacesForSave(); err != nil {
+		return err
+	}
+
 	saveOpts.BeforeSave = l.beforeSaveMountNamespaces
 	saveOpts.AfterSave = l.afterSaveMountNamespaces
 

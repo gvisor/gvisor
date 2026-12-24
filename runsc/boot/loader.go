@@ -2285,20 +2285,42 @@ func (l *Loader) releaseAllRetainedMountNamespaces(ctx context.Context) {
 	}
 }
 
+// checkRetainedMountNamespacesLocked verifies that every retained mount
+// namespace is still shared by all live tasks in its thread group.
+//
+// +checklocks:l.retainedMntnsMu
+func (l *Loader) checkRetainedMountNamespacesLocked() error {
+	for cid, r := range l.retainedMntns {
+		if r.mntns == nil {
+			continue
+		}
+		if !hasConsistentMountNamespace(r.tg, r.mntns) {
+			return fmt.Errorf("cannot save sandbox: container %q retains a mount namespace not shared by all its live tasks", cid)
+		}
+	}
+	return nil
+}
+
+// checkRetainedMountNamespacesForSave performs a preflight check before
+// pre-save hooks run so checkpointing fails fast if a retained mount namespace
+// is already unsaveable. beforeSaveMountNamespaces re-checks under task pause.
+//
+// +checklocksexclude:l.retainedMntnsMu
+func (l *Loader) checkRetainedMountNamespacesForSave() error {
+	l.retainedMntnsMu.Lock()
+	defer l.retainedMntnsMu.Unlock()
+	return l.checkRetainedMountNamespacesLocked()
+}
+
 // beforeSaveMountNamespaces drops Loader's extra references on retained mount
 // namespaces before Kernel.SaveTo serializes nsfs.Inode refcounts.
 //
 // +checklocksexclude:l.retainedMntnsMu
 func (l *Loader) beforeSaveMountNamespaces() error {
 	l.retainedMntnsMu.Lock()
-	for cid, r := range l.retainedMntns {
-		if r.mntns == nil {
-			continue
-		}
-		if !hasConsistentMountNamespace(r.tg, r.mntns) {
-			l.retainedMntnsMu.Unlock()
-			return fmt.Errorf("cannot save sandbox: container %q retains a mount namespace not shared by all its live tasks", cid)
-		}
+	if err := l.checkRetainedMountNamespacesLocked(); err != nil {
+		l.retainedMntnsMu.Unlock()
+		return err
 	}
 	var toRelease []*vfs.MountNamespace
 	for _, r := range l.retainedMntns {

@@ -49,10 +49,10 @@ type tpuTaskInfo struct {
 	rspReadFd  int32
 }
 
-func preSaveTPU(k *kernel.Kernel) error {
+func preSaveTPU(k *kernel.Kernel) (bool, error) {
 	tpuTasks := findTPUTasks(k)
 	if len(tpuTasks) == 0 {
-		return nil
+		return false, nil
 	}
 
 	var tasks []*kernel.Task
@@ -62,9 +62,9 @@ func preSaveTPU(k *kernel.Kernel) error {
 	k.AddStateToCheckpoint(tpuTasksStateKey, tasks)
 
 	if err := controlTPUTasks(k, tpu_pb.ControlAction_ACTION_CHECKPOINT, tpuTasks); err != nil {
-		return fmt.Errorf("TPU checkpoint failed: %w", err)
+		return false, fmt.Errorf("TPU checkpoint failed: %w", err)
 	}
-	return nil
+	return true, nil
 }
 
 func postRestoreTPU(k *kernel.Kernel) error {

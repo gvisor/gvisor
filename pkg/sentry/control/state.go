@@ -212,28 +212,113 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 // Save saves the running system with the given options. If saveOpts.Resume is
 // true, the caller must call PostResume afterwards.
 func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	if err := preSave(k, saveOpts, execOpts); err != nil {
+	ps, err := preSave(k, saveOpts, execOpts)
+	if err != nil {
 		return err
 	}
-	return saveOpts.Save(k.SupervisorContext(), k, w)
+	if err := saveOpts.Save(k.SupervisorContext(), k, w); err != nil {
+		if undoErr := ps.undo(); undoErr != nil {
+			return errors.Join(err, fmt.Errorf("undoing pre-save preparation: %w", undoErr))
+		}
+		return err
+	}
+	return nil
 }
 
-// preSave is called before saving the kernel.
-func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	if err := preSaveTPU(k); err != nil {
-		return err
-	}
+type preSaveState struct {
+	k              *kernel.Kernel
+	tpuDone        bool
+	execConfigured bool
+	prevExecConfig *kernel.SaveRestoreExecConfig
+	execDone       bool
+	cudaDone       bool
+}
 
-	if execOpts.Argv != "" {
+// undo reverses any preSave steps that succeeded, in reverse order.
+func (ps *preSaveState) undo() error {
+	if ps == nil || ps.k.TaskSet().IsExiting() {
+		return nil
+	}
+	var errs []error
+	if ps.cudaDone {
+		wasPaused := ps.k.IsPaused()
+		if wasPaused {
+			ps.k.Unpause()
+			if ps.k.IsPaused() {
+				ps.k.Pause()
+				errs = append(errs, fmt.Errorf("cannot undo CUDA checkpoint: kernel is double paused"))
+			} else {
+				if err := postResumeCuda(ps.k, nil /* timeline */); err != nil {
+					errs = append(errs, err)
+				}
+				ps.k.Pause()
+			}
+		} else {
+			if err := postResumeCuda(ps.k, nil /* timeline */); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if ps.execDone {
+		if ps.k.IsPaused() {
+			errs = append(errs, fmt.Errorf("cannot run save/restore resume hook: kernel is paused"))
+		} else if err := SaveRestoreExec(ps.k, SaveRestoreExecResume); err != nil {
+			errs = append(errs, fmt.Errorf("failed to wait for save/restore binary: %w", err))
+		}
+	}
+	if ps.execConfigured {
+		ps.k.SaveRestoreExecConfig = ps.prevExecConfig
+	}
+	if ps.tpuDone {
+		if ps.k.IsPaused() {
+			errs = append(errs, fmt.Errorf("cannot undo TPU checkpoint: kernel is paused"))
+		} else if err := postResumeTPU(ps.k); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// preSave is called before saving the kernel. If a step fails after earlier
+// steps succeeded, preSave rolls back the completed steps before returning.
+func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (*preSaveState, error) {
+	ps := &preSaveState{k: k}
+	tpuDone, err := preSaveTPU(k)
+	if err != nil {
+		return nil, err
+	}
+	ps.tpuDone = tpuDone
+
+	if execOpts != nil && execOpts.Argv != "" {
+		ps.prevExecConfig = k.SaveRestoreExecConfig
 		argv := strings.Split(execOpts.Argv, " ")
 		if err := ConfigureSaveRestoreExec(k, argv, execOpts.Timeout, execOpts.ContainerID); err != nil {
-			return fmt.Errorf("failed to configure save/restore binary: %w", err)
+			err = fmt.Errorf("failed to configure save/restore binary: %w", err)
+			if undoErr := ps.undo(); undoErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("undoing pre-save preparation: %w", undoErr))
+			}
+			return nil, err
 		}
+		ps.execConfigured = true
 		if err := SaveRestoreExec(k, SaveRestoreExecSave); err != nil {
-			return fmt.Errorf("failed to exec save/restore binary: %w", err)
+			err = fmt.Errorf("failed to exec save/restore binary: %w", err)
+			if undoErr := ps.undo(); undoErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("undoing pre-save preparation: %w", undoErr))
+			}
+			return nil, err
 		}
+		ps.execDone = true
 	}
-	return preSaveCuda(k, o)
+
+	cudaDone, err := preSaveCuda(k, o)
+	if err != nil {
+		if undoErr := ps.undo(); undoErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("undoing pre-save preparation: %w", undoErr))
+		}
+		return nil, err
+	}
+	ps.cudaDone = cudaDone
+	return ps, nil
 }
 
 // PostResume is called after resuming the kernel.
