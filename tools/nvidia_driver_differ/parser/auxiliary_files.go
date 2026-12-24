@@ -15,46 +15,91 @@
 package parser
 
 import (
+	"archive/tar"
+	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
-	"os/exec"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 )
 
-// ErrDriverSourceNotFound is returned when the driver source code cannot be found.
-var ErrDriverSourceNotFound = errors.New("driver source not found")
+// LINT.IfChange
 
-// GitRepoURL is the URL for the NVIDIA open-gpu-kernel-modules repo.
-const GitRepoURL = "https://github.com/NVIDIA/open-gpu-kernel-modules.git"
+// sourceArchiveURL is the format of the URL of the source archive of a driver version.
+const sourceArchiveURL = "https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/%s.tar.gz"
 
-// CloneDriverSource clones the given driver version into the given directory.
-func CloneDriverSource(dir string, version nvconf.DriverVersion) (*DriverSourceDir, error) {
-	// git clone -b $VERSION --depth 1 https://github.com/NVIDIA/open-gpu-kernel-modules.git $PATH
-	args := []string{
-		"clone",
-		"-b",
-		version.String(),
-		"--depth",
-		"1",
-		GitRepoURL,
-		path.Join(dir, version.String()),
-	}
-	cmd := exec.Command("git", args...)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		if strings.Contains(string(out), "not found in upstream origin") {
-			return nil, fmt.Errorf("%w: %s", ErrDriverSourceNotFound, string(out))
-		}
-		return nil, fmt.Errorf("failed to clone %s: %w\n%s", version, err, string(out))
-	}
-	return &DriverSourceDir{
+// LINT.ThenChange(../driver_sources.bzl)
+
+// DownloadDriverSource downloads the headers of the given driver version into the given directory.
+func DownloadDriverSource(
+	ctx context.Context,
+	dir string,
+	version nvconf.DriverVersion,
+) (_ *DriverSourceDir, retErr error) {
+	source := &DriverSourceDir{
 		ParentDirectory: dir,
 		Version:         version,
-	}, nil
+	}
+	sourcePath := filepath.Join(dir, source.Name())
+	if err := os.Mkdir(sourcePath, 0755); err != nil {
+		return nil, err
+	}
+	// The root rejects archive entries whose path leaves the directory.
+	root, err := os.OpenRoot(sourcePath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { retErr = errors.Join(retErr, root.Close()) }()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf(sourceArchiveURL, version), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to download the source of driver %s: %w", version, err)
+	}
+	defer func() { retErr = errors.Join(retErr, resp.Body.Close()) }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("failed to download the source of driver %s: HTTP %s", version, resp.Status)
+	}
+	gzipReader, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decompress the source of driver %s: %w", version, err)
+	}
+	for tarReader := tar.NewReader(gzipReader); ; {
+		header, err := tarReader.Next()
+		if err == io.EOF {
+			return source, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to read the source of driver %s: %w", version, err)
+		}
+		// All entries are in one top-level directory.
+		_, name, _ := strings.Cut(header.Name, "/")
+		if header.Typeflag != tar.TypeReg || path.Ext(name) != ".h" {
+			continue
+		}
+		if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
+			return nil, err
+		}
+		file, err := root.Create(name)
+		if err != nil {
+			return nil, err
+		}
+		_, err = io.Copy(file, tarReader)
+		if err := errors.Join(err, file.Close()); err != nil {
+			return nil, fmt.Errorf("failed to extract %s from the source of driver %s: %w", name, version, err)
+		}
+	}
 }
 
 // CreateIncludeFiles creates the necessary include files for the given driver version, and returns
