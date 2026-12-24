@@ -78,12 +78,8 @@ void IPv4UDPUnboundExternalNetworkingSocketTest::SetUp() {
         if_index, *reinterpret_cast<const sockaddr_in*>(ifa->ifa_addr));
   }
 
-  if (!(eth_if_.has_value() && lo_if_.has_value())) {
-    // FIXME(b/137899561): Linux instance for syscall tests sometimes misses its
-    // IPv4 address on eth0.
-    GTEST_SKIP() << " eth_if_.has_value()=" << eth_if_.has_value()
-                 << " lo_if_.has_value()=" << lo_if_.has_value();
-  }
+  ASSERT_TRUE(eth_if_.has_value());
+  ASSERT_TRUE(lo_if_.has_value());
 }
 
 TestAddress V4EmptyAddress() {
@@ -1037,7 +1033,7 @@ TEST_P(IPv4UDPUnboundExternalNetworkingSocketTest,
   // TODO(https://gvisor.dev/issue/6686): gVisor is a strong host, preventing
   // the packet from being sent from the loopback device using the ethernet
   // device's address.
-  if (IsRunningOnGvisor()) {
+  if (IsRunningOnGvisor() && !IsRunningWithHostinet()) {
     EXPECT_EQ(GetAddrStr(AsSockAddr(&src_addr.addr)),
               GetAddr4Str(&lo_if_addr().sin_addr));
   } else {
@@ -1099,7 +1095,7 @@ TEST_P(IPv4UDPUnboundExternalNetworkingSocketTest,
     for (const ip_mreqn& iface : ifaces) {
       // FIXME(b/137790511): Disallow mismatching IP_MULTICAST_IF and
       // SO_BINDTODEVICE.
-      if (IsRunningOnGvisor()) {
+      if (IsRunningOnGvisor() && !IsRunningWithHostinet()) {
         EXPECT_THAT(setsockopt(sender->get(), IPPROTO_IP, IP_MULTICAST_IF,
                                &iface, sizeof(iface)),
                     SyscallSucceeds())
