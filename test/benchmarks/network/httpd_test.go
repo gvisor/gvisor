@@ -25,7 +25,7 @@ import (
 
 // Payloads are declared in //images/benchmarks:http_payload_layer.
 var httpdDocs = map[string]string{
-	"notfound": "notfound",
+	"notfound": tools.MissingDoc,
 	"1Kb":      "latin1k.txt",
 	"10Kb":     "latin10k.txt",
 	"100Kb":    "latin100k.txt",
