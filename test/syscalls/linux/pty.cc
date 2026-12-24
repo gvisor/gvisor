@@ -1390,6 +1390,24 @@ TEST_F(PtyTest, EchoControlWithIXON) {
   TestCanonicalIO(kInput, kInput, "a^S^Q^A^Bz\r\n");
 }
 
+TEST_F(PtyTest, LiteralNextWithIXON) {
+  // Ctrl-V quotes exactly one byte, even across writes.
+  ASSERT_THAT(WriteFd(master_.get(), "a\x16", 2), SyscallSucceedsWithValue(2));
+  TestCanonicalIO("\x13\x16\x11\x11z\n", "a\x13\x11z\n", "a^\b^S^\b^Qz\r\n");
+  TestCanonicalIO("a\x16\nz\n", "a\nz\n", "a^\b^Jz\r\n");
+
+  struct kernel_termios t = DefaultTermios();
+  t.c_lflag &= ~IEXTEN;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+  TestCanonicalIO("a\x16\x11z\n", "a\x16z\n", "a^Vz\r\n");
+
+  t.c_lflag |= IEXTEN;
+  t.c_iflag |= IUTF8;
+  t.c_cc[VLNEXT] = 0xa9;
+  ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
+  TestCanonicalIO("a\xc3\xa9\x11z\n", "a\xc3\x11z\n", "a\xc3^\b^Qz\r\n");
+}
+
 TEST_F(PtyTest, NonCanonicalECHOCTL) {
   DisableCanonical();
   TestCanonicalIO("\r\n\x7f", "\n\n\x7f", "\r\n^J^?");
