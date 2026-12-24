@@ -948,7 +948,9 @@ func createSocket(iface net.Interface, ifaceLink netlink.Link, enableGSO bool) (
 		sz, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
 
 		if sz < bufSize {
+			// LINT.IfChange
 			log.Warningf("PERF: Failed to increase rcv buffer to %d on SOCK_RAW on %s. Current buffer %d: %v", bufSize, iface.Name, sz, err)
+			// LINT.ThenChange(../../test/runner/main.go)
 		}
 	}
 
@@ -956,7 +958,9 @@ func createSocket(iface net.Interface, ifaceLink netlink.Link, enableGSO bool) (
 		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, bufSize)
 		sz, _ := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF)
 		if sz < bufSize {
+			// LINT.IfChange
 			log.Warningf("PERF: Failed to increase snd buffer to %d on SOCK_RAW on %s. Current buffer %d: %v", bufSize, iface.Name, sz, err)
+			// LINT.ThenChange(../../test/runner/main.go)
 		}
 	}
 
