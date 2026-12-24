@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,12 +50,37 @@ const (
 	statusRunning = "running"
 )
 
-var (
-	runscTimeout              = 30 * time.Second
-	runscLongOperationTimeout = 5 * time.Minute
-	errRunscTimeout           = fmt.Errorf("runsc operation timed out: %w", context.DeadlineExceeded)
-	unmountRootfs             = mount.UnmountAll
-)
+var errRunscTimeout = fmt.Errorf("runsc operation timed out: %w", context.DeadlineExceeded)
+
+// timeouts holds the time limits of the runsc calls of a process. Each FUSE limit
+// must be shorter than runsc.
+type timeouts struct {
+	// runsc bounds a runsc call and the wait for the runtime lock before it.
+	runsc time.Duration
+	// longRunsc bounds runsc calls that can take long, such as create,
+	// restore and checkpoint, and the wait for the runtime lock before them.
+	longRunsc time.Duration
+	// fuseWatchdog is how long a runsc state or delete call can take before
+	// the shim aborts the FUSE connections. See abortFuseAfter.
+	fuseWatchdog time.Duration
+	// fuseKill, fuseKillSIGKILL and fuseKillAll are like fuseWatchdog for a
+	// runsc kill call: for most signals, for SIGKILL, and for a kill of all
+	// processes.
+	fuseKill        time.Duration
+	fuseKillSIGKILL time.Duration
+	fuseKillAll     time.Duration
+}
+
+func defaultTimeouts() timeouts {
+	return timeouts{
+		runsc:           30 * time.Second,
+		longRunsc:       5 * time.Minute,
+		fuseWatchdog:    time.Second,
+		fuseKill:        2 * time.Second,
+		fuseKillSIGKILL: time.Second,
+		fuseKillAll:     500 * time.Millisecond,
+	}
+}
 
 // Init represents an initial process for a container.
 type Init struct {
@@ -103,6 +129,13 @@ type Init struct {
 	ioDone         chan struct{}
 	ioCloseOnce    sync.Once
 	rootfsCleanup  utils.Cleanup
+
+	// timeouts holds the time limits of the process and its execs.
+	timeouts timeouts
+	// unmountRootfs unmounts the rootfs of the container on deletion.
+	unmountRootfs func(target string, flags int) error
+	// abortContainerFuse aborts the FUSE connections of the container.
+	abortContainerFuse func(podUID, bundleDir, containerID string) error
 }
 
 // NewRunsc returns a new runsc instance for a process.
@@ -124,13 +157,16 @@ func NewRunsc(root, path, namespace, runtime string, config map[string]string, s
 // New returns a new init process.
 func New(id string, runtime *runsccmd.Runsc, stdio stdio.Stdio) *Init {
 	p := &Init{
-		id:           id,
-		runtime:      runtime,
-		stdio:        stdio,
-		status:       0,
-		waitBlock:    make(chan struct{}),
-		sandboxPidfd: -1,
-		ioDone:       make(chan struct{}),
+		id:                 id,
+		runtime:            runtime,
+		stdio:              stdio,
+		status:             0,
+		waitBlock:          make(chan struct{}),
+		sandboxPidfd:       -1,
+		ioDone:             make(chan struct{}),
+		timeouts:           defaultTimeouts(),
+		unmountRootfs:      mount.UnmountAll,
+		abortContainerFuse: utils.AbortContainerFuse,
 	}
 	p.initState = &createdState{p: p}
 	return p
@@ -138,7 +174,7 @@ func New(id string, runtime *runsccmd.Runsc, stdio stdio.Stdio) *Init {
 
 // Create the process with the provided config.
 func (p *Init) Create(ctx context.Context, r *CreateConfig) (err error) {
-	ctx, cancelRuntime := context.WithTimeoutCause(ctx, runscLongOperationTimeout, errRunscTimeout)
+	ctx, cancelRuntime := context.WithTimeoutCause(ctx, p.timeouts.longRunsc, errRunscTimeout)
 	defer cancelRuntime()
 
 	var socket *runc.Socket
@@ -172,7 +208,7 @@ func (p *Init) Create(ctx context.Context, r *CreateConfig) (err error) {
 		opts.UserLog = p.UserLog
 	}
 	if err := p.runtime.Create(ctx, r.ID, r.Bundle, opts); err != nil {
-		return p.runtimeError(err, "OCI runtime create failed")
+		return fmt.Errorf("OCI runtime create failed: %w", errors.Join(err, lastRuntimeError(p.runtime)))
 	}
 	pid, err := runc.ReadPidFile(pidFile)
 	if err != nil {
@@ -221,28 +257,58 @@ func (p *Init) pinSandboxPidfd(ctx context.Context) {
 		log.G(ctx).WithError(err).Warnf("Cannot pin sandbox process %d; timed-out sandbox termination will fail closed", p.pid)
 		return
 	}
-	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", p.pid))
-	args := strings.Split(string(cmdline), "\x00")
-	matchingBundle := false
-	for _, arg := range args {
-		if bundle, ok := strings.CutPrefix(arg, "--bundle="); ok {
-			expected, expectedErr := os.Stat(p.Bundle)
-			actual, actualErr := os.Stat(bundle)
-			matchingBundle = expectedErr == nil && actualErr == nil && os.SameFile(expected, actual)
-			break
-		}
-	}
-	matchingExe := p.sandboxExecutableMatches()
-	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-	n, pollErr := unix.Poll(poll, 0)
-	if err != nil || pollErr != nil || n != 0 || filepath.Base(args[0]) != "runsc-sandbox" || !matchingBundle || !matchingExe {
-		_ = unix.Close(fd)
-		log.G(ctx).Warnf("Cannot verify sandbox process %d for container %q; timed-out sandbox termination will fail closed", p.pid, p.id)
+	if err := p.verifySandbox(fd); err != nil {
+		err = errors.Join(err, unix.Close(fd))
+		log.G(ctx).WithError(err).Warnf("Cannot verify sandbox process %d for container %q; timed-out sandbox termination will fail closed", p.pid, p.id)
 		return
 	}
 	p.sandboxPidfdMu.Lock()
 	p.sandboxPidfd = fd
 	p.sandboxPidfdMu.Unlock()
+}
+
+// verifySandbox returns an error unless p.pid is the sandbox process of the
+// container. fd is a pidfd of p.pid.
+func (p *Init) verifySandbox(fd int) error {
+	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", p.pid))
+	if err != nil {
+		return err
+	}
+	args := strings.Split(string(cmdline), "\x00")
+	if filepath.Base(args[0]) != "runsc-sandbox" {
+		return fmt.Errorf("argv[0] is %q", args[0])
+	}
+	const bundleFlag = "--bundle="
+	i := slices.IndexFunc(args, func(arg string) bool { return strings.HasPrefix(arg, bundleFlag) })
+	if i < 0 {
+		return fmt.Errorf("no %s argument", bundleFlag)
+	}
+	bundle := strings.TrimPrefix(args[i], bundleFlag)
+	actual, err := os.Stat(bundle)
+	if err != nil {
+		return err
+	}
+	expected, err := os.Stat(p.Bundle)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(expected, actual) {
+		return fmt.Errorf("bundle is %q, want %q", bundle, p.Bundle)
+	}
+	if !p.sandboxExecutableMatches() {
+		return errors.New("executable does not match")
+	}
+	// This must follow every read of /proc/<pid>. A live process after the
+	// reads proves that the reads saw this process, not a later one with the
+	// same PID.
+	exited, err := pidfdExited(fd)
+	if err != nil {
+		return err
+	}
+	if exited {
+		return errors.New("process exited")
+	}
+	return nil
 }
 
 func (p *Init) sandboxExecutableMatches() bool {
@@ -278,7 +344,7 @@ func (p *Init) sandboxExecutableMatches() bool {
 // Client cancellation is observed while waiting, so abandoned ttrpc handlers
 // cannot pile up behind one wedged sandbox.
 func (p *Init) lockRuntime(parent context.Context) (context.Context, func(), error) {
-	return p.lockRuntimeFor(parent, runscTimeout)
+	return p.lockRuntimeFor(parent, p.timeouts.runsc)
 }
 
 func (p *Init) lockRuntimeFor(parent context.Context, timeout time.Duration) (context.Context, func(), error) {
@@ -291,18 +357,30 @@ type runtimeMutex struct {
 	token chan struct{}
 }
 
-func (m *runtimeMutex) acquire(ctx context.Context) error {
+func (m *runtimeMutex) init() {
 	m.once.Do(func() { m.token = make(chan struct{}, 1) })
+}
+
+// acquire locks m, or returns the cause of ctx if ctx ends first.
+func (m *runtimeMutex) acquire(ctx context.Context) error {
+	m.init()
 	select {
 	case m.token <- struct{}{}:
-		return nil
+		err := context.Cause(ctx)
+		if err != nil {
+			// ctx ended too, and select chose this case at random. The
+			// operation must not start, so give the token back.
+			<-m.token
+		}
+		return err
 	case <-ctx.Done():
-		return ctx.Err()
+		return context.Cause(ctx)
 	}
 }
 
 func (m *runtimeMutex) Lock() {
-	_ = m.acquire(context.Background())
+	m.init()
+	m.token <- struct{}{}
 }
 
 func (m *runtimeMutex) Unlock() {
@@ -312,12 +390,6 @@ func (m *runtimeMutex) Unlock() {
 func lockRuntimeFor(mu *runtimeMutex, parent context.Context, timeout time.Duration) (context.Context, func(), error) {
 	ctx, cancel := context.WithTimeoutCause(parent, timeout, errRunscTimeout)
 	if err := mu.acquire(ctx); err != nil {
-		cause := context.Cause(ctx)
-		cancel()
-		return nil, nil, cause
-	}
-	if err := context.Cause(ctx); err != nil {
-		mu.Unlock() // +checklocksforce: semaphore acquisition succeeded above.
 		cancel()
 		return nil, nil, err
 	}
@@ -368,51 +440,39 @@ func (p *Init) Status(ctx context.Context) (string, error) {
 }
 
 func (p *Init) state(ctx context.Context) (string, error) {
-	if p.FuseAbort {
-		if p.isExited() {
-			return statusStopped, nil
-		}
-		// State itself can hang if the sandbox is wedged in Kernel.Pause because of
-		// FUSE connections. Ensure we timeout to abort the FUSE connections.
-		stateCtx, stateCancel := context.WithTimeout(ctx, 1*time.Second)
-		c, err := p.runtime.State(stateCtx, p.id)
-		stateCancel()
-		if err != nil {
-			if errors.Is(stateCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-				log.L.Warningf("State query for container %q wedged in Kernel.Pause, aborting FUSE", p.id)
-				p.abortFuse()
-				// Retry state query once with a fresh context now that FUSE connections are aborted.
-				retryCtx, retryCancel := context.WithTimeout(ctx, 1*time.Second)
-				c, retryErr := p.runtime.State(retryCtx, p.id)
-				retryCancel()
-				if retryErr == nil {
-					return p.convertStatus(c.Status), nil
-				}
-				if strings.Contains(retryErr.Error(), "does not exist") {
-					return statusStopped, nil
-				}
-				return "", p.runtimeError(retryErr, "OCI runtime state failed")
-			}
-			if strings.Contains(err.Error(), "does not exist") {
-				return statusStopped, nil
-			}
-			return "", p.runtimeError(err, "OCI runtime state failed")
-		}
-		return p.convertStatus(c.Status), nil
+	if p.FuseAbort && p.isExited() {
+		return statusStopped, nil
 	}
-	c, err := p.runtime.State(ctx, p.id)
+	c, err := p.runtimeState(ctx, p.runtime)
+	if errors.Is(err, runsccmd.ErrContainerNotFound) {
+		return statusStopped, nil
+	}
 	if err != nil {
-		if strings.Contains(err.Error(), "does not exist") {
-			return statusStopped, nil
-		}
-		return "", p.runtimeError(err, "OCI runtime state failed")
+		return "", fmt.Errorf("OCI runtime state failed: %w", errors.Join(err, lastRuntimeError(p.runtime)))
 	}
 	return p.convertStatus(c.Status), nil
 }
 
+// runtimeState runs the state command of runtime for the container. If a FUSE
+// request blocks the command, it aborts the FUSE connections.
+func (p *Init) runtimeState(ctx context.Context, runtime *runsccmd.Runsc) (*runc.Container, error) {
+	disarm := p.abortFuseAfter(ctx, p.timeouts.fuseWatchdog, "state")
+	defer disarm()
+	return runtime.State(ctx, p.id)
+}
+
+// RuntimeState runs the state command of runtime, which can have other debug
+// options than the runtime of p, under the process lifecycle lock.
+func (p *Init) RuntimeState(ctx context.Context, runtime *runsccmd.Runsc) error {
+	return p.RuntimeCall(ctx, func(ctx context.Context, _ *runsccmd.Runsc) error {
+		_, err := p.runtimeState(ctx, runtime)
+		return err
+	})
+}
+
 // Start starts the init process.
 func (p *Init) Start(ctx context.Context) error {
-	ctx, unlock, err := p.lockRuntimeFor(ctx, runscLongOperationTimeout)
+	ctx, unlock, err := p.lockRuntimeFor(ctx, p.timeouts.longRunsc)
 	if err != nil {
 		return err
 	}
@@ -428,7 +488,7 @@ func (p *Init) start(ctx context.Context, restoreConf *extension.RestoreConfig) 
 	}
 	if restoreConf == nil {
 		if err := p.runtime.Start(ctx, p.id, cio); err != nil {
-			return p.runtimeError(err, "OCI runtime start failed")
+			return fmt.Errorf("OCI runtime start failed: %w", errors.Join(err, lastRuntimeError(p.runtime)))
 		}
 	} else {
 		if err := p.runtime.Restore(ctx, p.id, cio, &runsccmd.RestoreOpts{
@@ -437,7 +497,7 @@ func (p *Init) start(ctx context.Context, restoreConf *extension.RestoreConfig) 
 			Direct:     restoreConf.Direct,
 			Background: restoreConf.Background,
 		}); err != nil {
-			return p.runtimeError(err, "OCI runtime restore failed")
+			return fmt.Errorf("OCI runtime restore failed: %w", errors.Join(err, lastRuntimeError(p.runtime)))
 		}
 	}
 	go func() {
@@ -461,7 +521,7 @@ func (p *Init) start(ctx context.Context, restoreConf *extension.RestoreConfig) 
 
 // Restore restores the container from a snapshot.
 func (p *Init) Restore(ctx context.Context, conf *extension.RestoreConfig) error {
-	ctx, unlock, err := p.lockRuntimeFor(ctx, runscLongOperationTimeout)
+	ctx, unlock, err := p.lockRuntimeFor(ctx, p.timeouts.longRunsc)
 	if err != nil {
 		return err
 	}
@@ -479,12 +539,12 @@ func (p *Init) CheckpointSandbox(ctx context.Context, opts *runsccmd.CheckpointO
 
 // Checkpoint serializes a checkpoint operation with lifecycle changes.
 func (p *Init) Checkpoint(ctx context.Context, call func(context.Context, *runsccmd.Runsc) error) error {
-	return p.runtimeCall(ctx, runscLongOperationTimeout, call)
+	return p.runtimeCall(ctx, p.timeouts.longRunsc, call)
 }
 
 // RuntimeCall runs a bounded operation under the process lifecycle lock.
 func (p *Init) RuntimeCall(ctx context.Context, call func(context.Context, *runsccmd.Runsc) error) error {
-	return p.runtimeCall(ctx, runscTimeout, call)
+	return p.runtimeCall(ctx, p.timeouts.runsc, call)
 }
 
 func (p *Init) runtimeCall(ctx context.Context, timeout time.Duration, call func(context.Context, *runsccmd.Runsc) error) error {
@@ -536,68 +596,45 @@ func (p *Init) Delete(ctx context.Context) error {
 }
 
 func (p *Init) delete(ctx context.Context) error {
-	killErr := p.killAllLocked(ctx)
-	if cause := context.Cause(ctx); cause != nil {
-		p.closeIO()
-		if killErr != nil {
-			p.killSandboxAfterTimeout(cause, "Delete")
-		}
-		return cause
-	}
+	killErr := p.killRuntime(ctx, int(unix.SIGKILL), true)
+	p.killSandboxAfterTimeout(killErr, "Delete")
 	if err := p.waitForIO(ctx); err != nil {
 		p.closeIO()
-		return err
-	}
-	if cause := context.Cause(ctx); cause != nil {
-		p.closeIO()
-		return cause
+		return fmt.Errorf("failed to delete task: %w", errors.Join(err, killErr))
 	}
 
-	var err error
-	if p.FuseAbort {
-		// Arm watchdog for delete operation for FUSE mounts. They have been
-		// observed to wedge in Kernel.Pause.
-		watchdogCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
-		err = p.runtime.Delete(watchdogCtx, p.id, nil)
-		cancel()
-		if err != nil && errors.Is(watchdogCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-			log.L.Warningf("Container %q delete wedged in Kernel.Pause, aborting FUSE connections", p.id)
-			p.abortFuse()
-			err = p.runtime.Delete(ctx, p.id, nil)
-		}
-	} else {
-		err = p.runtime.Delete(ctx, p.id, nil)
-	}
-	if err != nil && errors.Is(context.Cause(ctx), errRunscTimeout) {
-		p.closeIO()
-		p.killSandboxAfterTimeout(context.Cause(ctx), "Delete")
-	}
-	if err != nil {
+	disarm := p.abortFuseAfter(ctx, p.timeouts.fuseWatchdog, "delete")
+	err := p.runtime.Delete(ctx, p.id, nil)
+	disarm()
+	if err == nil || errors.Is(err, runsccmd.ErrContainerNotFound) {
 		// ignore errors if a runtime has already deleted the process
 		// but we still hold metadata and pipes
 		//
 		// this is common during a checkpoint, runc will delete the container state
 		// after a checkpoint and the container will no longer exist within runc
-		if strings.Contains(err.Error(), "does not exist") {
-			err = nil
-		} else {
-			err = p.runtimeError(err, "failed to delete task")
+		err = nil
+		if killErr != nil {
+			// The container has usually stopped before.
+			log.L.Warningf("Ignoring error killing container %q: %v", p.id, killErr)
 		}
+		p.closeSandboxPidfd()
+	} else {
+		p.killSandboxAfterTimeout(err, "Delete")
+		err = fmt.Errorf("failed to delete task: %w", errors.Join(err, killErr, lastRuntimeError(p.runtime)))
 	}
 	p.closeIO()
-	if err == nil {
-		p.closeSandboxPidfd()
-	}
-	unmount, rootfs := unmountRootfs, p.Rootfs
-	if err2 := p.rootfsCleanup.Run(ctx, utils.CleanupLockPath(p.runtime.Root, p.id), func() error { return unmount(rootfs, 0) }); err2 != nil {
-		log.G(ctx).WithError(err2).Warn("failed to cleanup rootfs mount")
-		if err == nil {
-			err = fmt.Errorf("failed rootfs umount: %w", err2)
+	unmount, rootfs := p.unmountRootfs, p.Rootfs
+	return errors.Join(err, func() error {
+		if err := p.rootfsCleanup.Run(ctx, utils.CleanupLockPath(p.runtime.Root, p.id), func() error { return unmount(rootfs, 0) }); err != nil {
+			return fmt.Errorf("cleanup rootfs mount: %w", err)
 		}
-	}
-	return err
+		return nil
+	}())
 }
 
+// waitForIO waits until the IO of the container is complete. It returns the
+// cause of ctx if ctx has ended, even if the IO is complete too, because the
+// caller cannot run another runsc command then.
 func (p *Init) waitForIO(ctx context.Context) error {
 	p.ioWaitOnce.Do(func() {
 		go func() {
@@ -607,10 +644,9 @@ func (p *Init) waitForIO(ctx context.Context) error {
 	})
 	select {
 	case <-p.ioDone:
-		return nil
 	case <-ctx.Done():
-		return context.Cause(ctx)
 	}
+	return context.Cause(ctx)
 }
 
 func (p *Init) closeIO() {
@@ -624,8 +660,13 @@ func (p *Init) closeIO() {
 	})
 }
 
-func (p *Init) killSandboxAfterTimeout(cause error, operation string) {
-	if !p.Sandbox || !errors.Is(cause, errRunscTimeout) {
+// killSandboxAfterTimeout kills the sandbox process if err, the error of a runsc
+// call, says that the call exceeded the shim's own time limit. A caller that
+// gave up does not prove that the sandbox is stuck.
+func (p *Init) killSandboxAfterTimeout(err error, operation string) {
+	// If the limit ended between two runsc commands, no command was stuck.
+	killed, ok := errors.AsType[*runsccmd.KilledError](err)
+	if !p.Sandbox || !ok || !errors.Is(killed, errRunscTimeout) {
 		return
 	}
 	p.sandboxPidfdMu.Lock()
@@ -637,7 +678,7 @@ func (p *Init) killSandboxAfterTimeout(cause error, operation string) {
 		log.L.WithError(err).Errorf("Failed to terminate unresponsive sandbox %q after %s timed out", p.id, operation)
 		return
 	}
-	log.L.Errorf("Terminated unresponsive sandbox %q after its %s exceeded %v", p.id, operation, runscTimeout)
+	log.L.Errorf("Terminated unresponsive sandbox %q after its %s exceeded %v", p.id, operation, p.timeouts.runsc)
 	p.closeSandboxPidfdLocked()
 }
 
@@ -648,9 +689,28 @@ func (p *Init) closeExitedSandboxPidfd() {
 	if p.sandboxPidfd < 0 {
 		return
 	}
-	poll := []unix.PollFd{{Fd: int32(p.sandboxPidfd), Events: unix.POLLIN}}
-	if n, err := unix.Poll(poll, 0); err == nil && n != 0 {
+	exited, err := pidfdExited(p.sandboxPidfd)
+	if err != nil {
+		log.L.WithError(err).Warnf("Cannot tell whether the sandbox of container %q exited", p.id)
+		return
+	}
+	if exited {
 		p.closeSandboxPidfdLocked()
+	}
+}
+
+// pidfdExited returns whether the process of the pidfd fd has exited.
+func pidfdExited(fd int) (bool, error) {
+	poll := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for {
+		n, err := unix.Poll(poll, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("poll pidfd: %w", err)
+		}
+		return n != 0, nil
 	}
 }
 
@@ -695,22 +755,13 @@ func (p *Init) Kill(ctx context.Context, signal uint32, all bool) error {
 	defer unlock()
 
 	err = p.initState.Kill(ctx, signal, all)
-	if err != nil {
-		p.killSandboxAfterExplicitKillTimeout(context.Cause(ctx), signal, all)
+	if unix.Signal(signal) == unix.SIGKILL && all {
+		p.killSandboxAfterTimeout(err, "explicit SIGKILL --all")
 	}
 	return err
 }
 
-func (p *Init) killSandboxAfterExplicitKillTimeout(cause error, signal uint32, all bool) {
-	if unix.Signal(signal) != unix.SIGKILL || !all {
-		return
-	}
-	p.killSandboxAfterTimeout(cause, "explicit SIGKILL --all")
-}
-
 func (p *Init) kill(ctx context.Context, signal uint32, all bool) error {
-	ctx, cancel := context.WithTimeout(ctx, runscTimeout)
-	defer cancel()
 	var (
 		killErr error
 		backoff = 100 * time.Millisecond
@@ -722,34 +773,9 @@ func (p *Init) kill(ctx context.Context, signal uint32, all bool) error {
 		timeout = 10 * time.Second
 	}
 	for start := time.Now(); time.Since(start) < timeout; {
-		var (
-			state string
-			err   error
-		)
-		if p.FuseAbort {
-			// State itself can hang if the sandbox is wedged in Kernel.Pause because of
-			// FUSE connections. Ensure we timeout to abort the FUSE connections.
-			stateCtx, stateCancel := context.WithTimeout(ctx, 1*time.Second)
-			state, err = p.initState.State(stateCtx)
-			stateCancel()
-			if err != nil && errors.Is(stateCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-				log.L.Warningf("State query for container %q wedged in Kernel.Pause; aborting FUSE connections", p.id)
-				p.abortFuse()
-				if p.Sandbox && unix.Signal(signal) == unix.SIGKILL && all {
-					// A timed-out state query cannot prove that the sandbox has exited.
-					err := p.killRuntime(ctx, int(signal), &runsccmd.KillOpts{All: true})
-					if err != nil && ctx.Err() != nil {
-						return context.Cause(ctx)
-					}
-					return err
-				}
-				state = statusStopped
-			}
-		} else {
-			state, err = p.initState.State(ctx)
-		}
-		if err != nil && state != statusStopped {
-			return p.runtimeError(err, "OCI runtime state failed")
+		state, err := p.initState.State(ctx)
+		if err != nil {
+			return err
 		}
 		// For runsc, signal only works when container is running state.
 		// If the container is not in running state, directly return
@@ -757,18 +783,18 @@ func (p *Init) kill(ctx context.Context, signal uint32, all bool) error {
 		if state == statusStopped {
 			return fmt.Errorf("no such process: %w", errdefs.ErrNotFound)
 		}
-		killErr = p.killRuntime(ctx, int(signal), &runsccmd.KillOpts{All: all})
+		killErr = p.killRuntime(ctx, int(signal), all)
 		if killErr == nil {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			return context.Cause(ctx)
+			return fmt.Errorf("OCI runtime kill failed: %w", errors.Join(context.Cause(ctx), killErr, lastRuntimeError(p.runtime)))
 		case <-time.After(backoff):
 		}
 		backoff *= 2
 	}
-	return p.runtimeError(killErr, "kill timeout")
+	return fmt.Errorf("kill timeout: %w", errors.Join(killErr, lastRuntimeError(p.runtime)))
 }
 
 // KillAll kills all processes belonging to the init process. If
@@ -780,42 +806,23 @@ func (p *Init) KillAll(context context.Context) {
 		return
 	}
 	defer unlock()
-	_ = p.killAllLocked(ctx)
-}
-
-func (p *Init) killAllLocked(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, runscTimeout)
-	defer cancel()
-	if err := p.killRuntime(ctx, int(unix.SIGKILL), &runsccmd.KillOpts{All: true}); err != nil {
+	if err := p.killRuntime(ctx, int(unix.SIGKILL), true); err != nil {
 		log.L.Warningf("Ignoring error killing container %q: %v", p.id, err)
-		return err
 	}
-	return nil
 }
 
-func (p *Init) killRuntime(ctx context.Context, signal int, opts *runsccmd.KillOpts) error {
-	if p.FuseAbort {
-		// Increase the timeout for FUSE abort cases so we can attempt to kill the container
-		// gracefully with SIGTERM.
-		timeout := 2 * time.Second
-		if signal == int(unix.SIGKILL) {
-			timeout = 1 * time.Second
-		}
-		// If all is set, we need to kill all processes in the container.
-		if opts != nil && opts.All {
-			timeout = 500 * time.Millisecond
-		}
-		watchdogCtx, cancel := context.WithTimeout(ctx, timeout)
-		err := p.runtime.Kill(watchdogCtx, p.id, signal, opts)
-		cancel()
-		if err != nil && errors.Is(watchdogCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-			log.L.Warningf("Container %q kill (signal %d) wedged in Kernel.Pause, aborting FUSE connections", p.id, signal)
-			p.abortFuse()
-			return p.runtime.Kill(ctx, p.id, signal, opts)
-		}
-		return err
+func (p *Init) killRuntime(ctx context.Context, signal int, all bool) error {
+	limit := p.timeouts.fuseKill
+	switch {
+	case all:
+		limit = p.timeouts.fuseKillAll
+	case signal == int(unix.SIGKILL):
+		limit = p.timeouts.fuseKillSIGKILL
 	}
-	return p.runtime.Kill(ctx, p.id, signal, opts)
+	disarm := p.abortFuseAfter(ctx, limit, "kill")
+	err := p.runtime.Kill(ctx, p.id, signal, &runsccmd.KillOpts{All: all})
+	disarm()
+	return err
 }
 
 // Stdin returns the stdin of the process.
@@ -899,22 +906,6 @@ func (p *Init) stats(ctx context.Context, id string) (*runc.Stats, error) {
 // Stdio returns the stdio of the process.
 func (p *Init) Stdio() stdio.Stdio {
 	return p.stdio
-}
-
-func (p *Init) runtimeError(rErr error, msg string) error {
-	if rErr == nil {
-		return nil
-	}
-
-	rMsg, err := getLastRuntimeError(p.runtime)
-	switch {
-	case err != nil:
-		return fmt.Errorf("%s: %w (unable to retrieve OCI runtime error: %v)", msg, rErr, err)
-	case rMsg == "":
-		return fmt.Errorf("%s: %w", msg, rErr)
-	default:
-		return fmt.Errorf("%s: %s", msg, rMsg)
-	}
 }
 
 func (p *Init) convertStatus(status string) string {
