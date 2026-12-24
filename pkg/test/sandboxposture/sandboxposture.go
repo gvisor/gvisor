@@ -1240,6 +1240,14 @@ const sentryBootstrapGOMAXPROCS = 8
 // `GOMAXPROCS`.
 const EnvGOMAXPROCSFromCPUNum = envGOMAXPROCSPrefix + "<--cpu-num>"
 
+// mallocArenaMaxRegExp matches the limit of glibc's malloc arenas. The limit
+// depends on the CPU affinity of runsc, which can differ from that of the test.
+var mallocArenaMaxRegExp = regexp.MustCompile(`^MALLOC_ARENA_MAX=[1-9]\d*$`)
+
+// envMallocArenaMax is the normalized `Attrs.Environ` entry for
+// `MALLOC_ARENA_MAX`.
+const envMallocArenaMax = "MALLOC_ARENA_MAX=<from-cpus>"
+
 func argValue(argv []string, flag string) string {
 	for i, arg := range argv {
 		if v, ok := strings.CutPrefix(arg, flag+"="); ok {
@@ -1297,6 +1305,8 @@ func collectAttrs(p, ref *proc, status, refStatus map[string]string, userNS stri
 		}
 		if e == wantGOMAXPROCS {
 			e = EnvGOMAXPROCSFromCPUNum
+		} else if mallocArenaMaxRegExp.MatchString(e) {
+			e = envMallocArenaMax
 		}
 		a.Environ = append(a.Environ, e)
 	}

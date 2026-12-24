@@ -1175,6 +1175,10 @@ func checkNotDirectories(files []*os.File) error {
 	return nil
 }
 
+// glibcArenasPerCPU is the number of malloc arenas per CPU that glibc allows by
+// default on 64-bit architectures.
+const glibcArenasPerCPU = 8
+
 type sandboxProcessEnvOptions struct {
 	sentryUsesCgo bool
 }
@@ -1199,6 +1203,10 @@ func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []str
 		// the glibc rseq, because they unmap everything from a process
 		// address space.
 		env = append(env, "GLIBC_TUNABLES=glibc.pthread.rseq=0")
+		// If no limit is set, glibc reads the number of CPUs from sysfs when
+		// it needs another arena. The Sentry's seccomp filters do not allow
+		// that.
+		env = append(env, fmt.Sprintf("MALLOC_ARENA_MAX=%d", glibcArenasPerCPU*runtime.NumCPU()))
 	}
 	return env
 }
@@ -1331,8 +1339,8 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	// runsc cannot tell whether the Sentry sidecar uses cgo, so assume it
 	// does if runsc does: race builds pair a race runsc with a race Sentry.
 	// Caveats: a cgo runsc booting a pure Sentry (e.g. a cgo test binary)
-	// sets GLIBC_TUNABLES needlessly, which is harmless. A pure runsc
-	// booting a cgo Sentry other than the plugin stack does not set it,
+	// sets the glibc variables needlessly, which is harmless. A pure runsc
+	// booting a cgo Sentry other than the plugin stack does not set them,
 	// so that Sentry's stubs would crash; no build pairs them today.
 	sentryUsesCgo := config.CgoEnabled
 	if conf.Network == config.NetworkPlugin {
