@@ -18,25 +18,13 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
-	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
-	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 // TestFDsToHostFilesClosesRemainingFDs verifies that when a host FD can't be
 // imported, the FDs after it are closed rather than leaked.
 func TestFDsToHostFilesClosesRemainingFDs(t *testing.T) {
-	k, err := testutil.Boot()
-	if err != nil {
-		t.Fatalf("Boot failed: %v", err)
-	}
-	ctx := k.SupervisorContext()
-	hostFS, err := host.NewFilesystem(k.VFS())
-	if err != nil {
-		t.Fatalf("host.NewFilesystem failed: %v", err)
-	}
-	defer hostFS.DecRef(ctx)
-	k.SetHostMount(k.VFS().NewDisconnectedMount(hostFS, nil, &vfs.MountOptions{}))
+	ctx := testutil.BootWithoutTasks(t).SupervisorContext()
 
 	// Directories can't be imported. host.NewFD closes dir when it fails.
 	dir, err := unix.Open(t.TempDir(), unix.O_RDONLY|unix.O_DIRECTORY, 0)

@@ -24,13 +24,7 @@ import (
 )
 
 func TestUsageCollect(t *testing.T) {
-	k, err := testutil.Boot()
-	if err != nil {
-		t.Fatalf("testutil.Boot() failed: %v", err)
-	}
-	defer k.Timekeeper().Destroy()
-	k.GlobalInit().Release(k.SupervisorContext())
-	k.TestOnlySetGlobalInit(nil)
+	k := testutil.BootWithoutTasks(t)
 
 	mf := k.MemoryFile()
 	fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Mode: pgalloc.AllocateAndCommit})

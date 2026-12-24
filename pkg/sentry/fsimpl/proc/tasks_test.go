@@ -922,10 +922,7 @@ func TestSysFsAIO(t *testing.T) {
 // TestCPUInfo checks that /proc/cpuinfo is generated from the kernel state and
 // reports the CPU frequency recorded at mount.
 func TestCPUInfo(t *testing.T) {
-	k, err := testutil.Boot()
-	if err != nil {
-		t.Fatalf("Error creating kernel: %v", err)
-	}
+	k := testutil.BootWithoutTasks(t)
 	ctx := k.SupervisorContext()
 
 	d := newCPUInfoData(k)

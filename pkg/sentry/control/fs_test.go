@@ -237,13 +237,7 @@ func TestFsMountCheckDirectFS(t *testing.T) {
 		t.Errorf("Mount with nil CheckDirectFSMount = %v, want error containing %q", err, "not permitted")
 	}
 
-	k, err := testutil.Boot()
-	if err != nil {
-		t.Fatalf("testutil.Boot() failed: %v", err)
-	}
-	defer k.Timekeeper().Destroy()
-	k.GlobalInit().Release(k.SupervisorContext())
-	k.TestOnlySetGlobalInit(nil)
+	k := testutil.BootWithoutTasks(t)
 
 	for _, tc := range []struct {
 		name       string
