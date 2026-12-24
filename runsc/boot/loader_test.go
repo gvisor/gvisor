@@ -44,6 +44,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -3408,6 +3409,68 @@ func TestSaveWithOptsAfterRestoreFailed(t *testing.T) {
 	if err != wantErr {
 		t.Fatalf("mid-restoreFailed saveWithOpts() = %v, want %v", err, wantErr)
 	}
+}
+
+// TestDestroySubcontainerAfterFailedRestore checks that a container can be
+// destroyed if the restore failed before it loaded the kernel.
+func TestDestroySubcontainerAfterFailedRestore(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	const cid = "bar"
+	origK := l.k
+	l.mu.Lock()
+	l.root.conf.InSandboxCgroup = config.InSandboxCgroupV2
+	l.state = restoreFailed
+	l.processes[execID{cid: cid}] = &execProcess{}
+	l.k = &kernel.Kernel{Platform: origK.Platform}
+	l.mu.Unlock()
+	defer func() { l.k = origK }()
+
+	if err := l.destroySubcontainer(cid); err != nil {
+		t.Errorf("destroySubcontainer(%q) = %v, want nil", cid, err)
+	}
+}
+
+// TestContainerCgroup2InUse checks that a container cannot get the cgroup of a
+// restored container that had the same ID before the checkpoint.
+func TestContainerCgroup2InUse(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	const (
+		cid      = "bar"
+		restored = "baz"
+	)
+	if err := l.k.SetContainerCgroup2Path(restored, cid); err != nil {
+		t.Fatalf("SetContainerCgroup2Path(%q, %q): %v", restored, cid, err)
+	}
+	setup := func() error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		done, err := l.setupContainerCgroup2(&containerInfo{
+			cid:  cid,
+			spec: &specs.Spec{Mounts: []specs.Mount{{Type: cgroup2fs.Name}}},
+		})
+		if err == nil {
+			done()
+		}
+		return err
+	}
+	if err := setup(); err == nil {
+		t.Errorf("setupContainerCgroup2(%q) succeeded, but container %q owns the cgroup", cid, restored)
+	}
+	// The failed container must not remove the cgroup of the other one.
+	l.removeContainerCgroup2(cid)
+	if err := setup(); err == nil {
+		t.Errorf("setupContainerCgroup2(%q) succeeded after the failed container was removed", cid)
+	}
+
+	l.removeContainerCgroup2(restored)
+	if err := setup(); err != nil {
+		t.Errorf("setupContainerCgroup2(%q) after container %q was removed: %v", cid, restored, err)
+	}
+	l.removeContainerCgroup2(cid)
 }
 
 // testCtrlStopper signals when the control server begins stopping.

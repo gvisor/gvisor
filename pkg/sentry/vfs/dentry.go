@@ -221,11 +221,15 @@ func (d *Dentry) OnZeroWatches(ctx context.Context) {
 // PrepareDeleteDentry must be called before attempting to delete the file
 // represented by d. If PrepareDeleteDentry succeeds, the caller must call
 // AbortDeleteDentry or CommitDeleteDentry depending on the deletion's outcome.
+//
+// mntns is nil if the caller has no mount namespace, so that no mount point can
+// prevent the deletion.
+//
 // +checklocksacquire:d.mu
 func (vfs *VirtualFilesystem) PrepareDeleteDentry(mntns *MountNamespace, d *Dentry) error {
 	vfs.lockMounts()
 	defer vfs.unlockMounts(context.Background())
-	if mntns.mountpoints[d] != 0 {
+	if mntns != nil && mntns.mountpoints[d] != 0 {
 		return linuxerr.EBUSY // +checklocksforce: inconsistent return.
 	}
 	d.mu.Lock()
