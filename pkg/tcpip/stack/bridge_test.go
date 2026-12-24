@@ -726,6 +726,35 @@ func TestBridgeDropsShortLinkHeader(t *testing.T) {
 	}
 }
 
+// TestBridgeKeepsGROSegmentSize checks that a forwarded packet that holds
+// several TCP segments still has their size.
+func TestBridgeKeepsGROSegmentSize(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		dst  tcpip.LinkAddress
+	}{
+		{name: "learned", dst: dispatchRemoteAddr},
+		{name: "flooded", dst: dispatchUnknownAddr},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := newDispatchTestContext(t, true /* classifying */)
+			pkt := makeEthernetFrame(dispatchSrcAddr, test.dst, header.IPv4ProtocolNumber, nil)
+			defer pkt.DecRef()
+			const want = 1448
+			pkt.GROSegmentSize = want
+			c.ch1.InjectInbound(header.IPv4ProtocolNumber, pkt)
+			fwd := c.ch2.Read()
+			if fwd == nil {
+				t.Fatal("frame was not forwarded to port 2")
+			}
+			defer fwd.DecRef()
+			if got := fwd.GROSegmentSize; got != want {
+				t.Errorf("fwd.GROSegmentSize = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
