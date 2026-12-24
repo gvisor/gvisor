@@ -333,3 +333,43 @@ func TestNDPTemporarySLAACLifetimesAfterRestore(t *testing.T) {
 		})
 	}
 }
+
+// TestNDPSLAACReferencesAfterRestore checks that NDP can release its references
+// on stable and temporary addresses after a restore.
+func TestNDPSLAACReferencesAfterRestore(t *testing.T) {
+	const nicID = 1
+	const lifetimeSeconds = 100
+	disp, e, s, _ := newNDPStackForRestore(t, ipv6.NDPConfigurations{
+		HandleRAs:                  ipv6.HandlingRAsAlwaysEnabled,
+		AutoGenGlobalAddresses:     true,
+		AutoGenTempGlobalAddresses: true,
+	})
+	prefix, _, stableAddr := prefixSubnetAddr(0, linkAddr1)
+	e.InjectInbound(header.IPv6ProtocolNumber, raBufWithPI(llAddr2, 0, prefix, false, true, lifetimeSeconds, lifetimeSeconds))
+	addrs := s.NICInfo()[nicID].ProtocolAddresses
+	if len(addrs) != 2 || !containsV6Addr(addrs, stableAddr) {
+		t.Fatalf("got addresses %+v, want %s and a temporary address", addrs, stableAddr)
+	}
+
+	s, clock := restoreNDPStack(t, s, disp, 0 /* delay */)
+	for _, addr := range addrs {
+		if !containsV6Addr(s.NICInfo()[nicID].ProtocolAddresses, addr.AddressWithPrefix) {
+			t.Errorf("address %s is missing after restore", addr.AddressWithPrefix)
+		}
+	}
+	clock.Advance(lifetimeSeconds * time.Second)
+
+	networkEP, err := s.GetNetworkEndpoint(nicID, header.IPv6ProtocolNumber)
+	if err != nil {
+		t.Fatalf("GetNetworkEndpoint(%d, IPv6): %s", nicID, err)
+	}
+	for _, addr := range addrs {
+		// An expired address would be acquired again if it still had a
+		// reference. Its kind would then be PermanentExpired.
+		addressEP := networkEP.(stack.AddressableEndpoint).AcquireAssignedAddress(addr.AddressWithPrefix.Addr(), true /* allowTemp */, stack.NeverPrimaryEndpoint, false /* readOnly */)
+		if got, want := addressEP.GetKind(), stack.Temporary; got != want {
+			t.Errorf("got kind %d for expired address %s, want %d", got, addr.AddressWithPrefix, want)
+		}
+		addressEP.DecRef()
+	}
+}

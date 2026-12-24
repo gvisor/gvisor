@@ -761,6 +761,30 @@ func (a *AddressableEndpointState) Cleanup() {
 	}
 }
 
+// Restore drops the saved references on addresses that no longer have a holder.
+// Routes hold such references, and they are not saved.
+//
+// held has an entry for each reference that the restored caller holds. The
+// caller must not let others acquire addresses until Restore returns.
+func (a *AddressableEndpointState) Restore(held []AddressEndpoint) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	want := make(map[*addressState]int64)
+	for _, ep := range held {
+		want[ep.(*addressState)]++
+	}
+	for _, addrState := range a.endpoints {
+		n := want[addrState]
+		if addrState.GetKind().IsPermanent() {
+			n++
+		}
+		for refs := addrState.refs.ReadRefs(); refs > n; refs-- {
+			a.decAddressRefLocked(addrState)
+		}
+	}
+}
+
 var _ AddressEndpoint = (*addressState)(nil)
 
 // addressState holds state for an address.
