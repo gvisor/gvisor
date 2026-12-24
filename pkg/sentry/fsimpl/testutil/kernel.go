@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/memutil"
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs" // Required by Kernel.Init.
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -117,6 +118,13 @@ func Boot() (*kernel.Kernel, error) {
 		AllowUserMount: true,
 		AllowUserList:  true,
 	})
+
+	hostFS, err := host.NewFilesystem(k.VFS())
+	if err != nil {
+		return nil, fmt.Errorf("creating hostfs: %v", err)
+	}
+	defer hostFS.DecRef(k.SupervisorContext())
+	k.SetHostMount(k.VFS().NewDisconnectedMount(hostFS, nil, &vfs.MountOptions{Internal: true}))
 
 	ls, err := limits.NewLinuxLimitSet()
 	if err != nil {
