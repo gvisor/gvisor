@@ -660,6 +660,9 @@ func TestRestoreRetransmitTimer(t *testing.T) {
 		// expireBeforeSave is set if the timer fires once before save, so
 		// that it is backed off at save.
 		expireBeforeSave bool
+		// userTimeout is set if the endpoint has a user timeout that is longer
+		// than one RTO, but shorter than the RTO after one expiry.
+		userTimeout bool
 		// silentPeer is set if the peer does not answer the probe that the
 		// endpoint sends at restore.
 		silentPeer bool
@@ -707,6 +710,18 @@ func TestRestoreRetransmitTimer(t *testing.T) {
 			rcvWnd:           30000,
 			data:             data,
 			expireBeforeSave: true,
+			want:             sendsSegment,
+			wantSeq:          1,
+			wantPayloadLen:   len(data),
+			wantFlags:        header.TCPFlagAck,
+		},
+		{
+			// The time before save does not count toward the user timeout.
+			name:             "RetransmitBackedOffUserTimeout",
+			rcvWnd:           30000,
+			data:             data,
+			expireBeforeSave: true,
+			userTimeout:      true,
 			want:             sendsSegment,
 			wantSeq:          1,
 			wantPayloadLen:   len(data),
@@ -806,6 +821,12 @@ func TestRestoreRetransmitTimer(t *testing.T) {
 				t.Fatalf("GetSockOpt(TCPInfoOption): %v", err)
 			}
 			rto := info.RTO
+			if tc.userTimeout {
+				opt := tcpip.TCPUserTimeoutOption(3 * rto / 2)
+				if err := c.EP.SetSockOpt(&opt); err != nil {
+					t.Fatalf("SetSockOpt(&%T(%s)): %v", opt, time.Duration(opt), err)
+				}
+			}
 			if tc.expireBeforeSave {
 				c.Stack().Clock().(*faketime.ManualClock).Advance(rto)
 				rto *= 2
@@ -928,6 +949,92 @@ func TestRestoreRetransmitTimer(t *testing.T) {
 					checker.Payload(tc.data),
 				),
 			)
+		})
+	}
+}
+
+// TestRestoreKeepalive checks that a restored idle connection sends keepalives,
+// and that keepalives and time from before save do not count toward a timeout.
+func TestRestoreKeepalive(t *testing.T) {
+	const (
+		interval = time.Second
+		// probes is the number of unanswered keepalives, one per interval,
+		// before the connection times out.
+		probes = 2
+	)
+	for _, tc := range []struct {
+		name        string
+		count       int
+		userTimeout time.Duration
+	}{
+		{name: "Count", count: probes},
+		{name: "UserTimeout", count: 10 * probes, userTimeout: (probes + 1) * interval},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testcontext.NewWithOpts(t, testcontext.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    faketime.NewManualClock(),
+			})
+			defer c.Cleanup()
+			c.Stack().SetAllowLiveTCPMigration(true)
+			c.Stack().SetRemoveConf(true)
+			c.CreateConnected(testcontext.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+
+			idleOpt := tcpip.KeepaliveIdleOption(interval)
+			intervalOpt := tcpip.KeepaliveIntervalOption(interval)
+			userTimeoutOpt := tcpip.TCPUserTimeoutOption(tc.userTimeout)
+			for _, opt := range []tcpip.SettableSocketOption{&idleOpt, &intervalOpt, &userTimeoutOpt} {
+				if err := c.EP.SetSockOpt(opt); err != nil {
+					t.Fatalf("SetSockOpt(%#v): %s", opt, err)
+				}
+			}
+			if err := c.EP.SetSockOptInt(tcpip.KeepaliveCountOption, tc.count); err != nil {
+				t.Fatalf("SetSockOptInt(KeepaliveCountOption, %d): %s", tc.count, err)
+			}
+			c.EP.SocketOptions().SetKeepAlive(true)
+
+			// The peer does not answer a keepalive before save.
+			c.Stack().Clock().(*faketime.ManualClock).Advance(interval)
+			b := c.GetPacketNonBlocking()
+			if b == nil {
+				t.Fatal("no keepalive before save")
+			}
+			b.Release()
+
+			restoredStack, ep := saveAndRestore(t, c)
+			clock := restoredStack.Clock().(*faketime.ManualClock)
+			timeouts := restoredStack.Stats().TCP.EstablishedTimedout
+			for i := range probes {
+				clock.Advance(interval - time.Nanosecond)
+				if pkt := ep.Read(); pkt != nil {
+					pkt.DecRef()
+					t.Fatalf("segment sent before keepalive %d", i)
+				}
+				clock.Advance(time.Nanosecond)
+				if got := timeouts.Value(); got != 0 {
+					t.Fatalf("connection timed out instead of sending keepalive %d", i)
+				}
+				pkt := ep.Read()
+				if pkt == nil {
+					t.Fatalf("keepalive %d not sent", i)
+				}
+				v := pkt.ToView()
+				pkt.DecRef()
+				checker.IPv4(t, v,
+					checker.PayloadLen(header.TCPMinimumSize),
+					checker.TCP(
+						checker.DstPort(testcontext.TestPort),
+						checker.TCPSeqNum(uint32(c.IRS)),
+						checker.TCPFlags(header.TCPFlagAck),
+					),
+				)
+				v.Release()
+			}
+			clock.Advance(interval)
+			if got := timeouts.Value(); got != 1 {
+				t.Errorf("got %d established connection timeouts after %d keepalives, want 1", got, probes)
+			}
 		})
 	}
 }

@@ -278,12 +278,20 @@ func (e *Endpoint) Restore(_ *stack.Stack) {
 			// drain all the segments in the queue after restore.
 			e.snd.corkTimer.enable(MinRTO)
 		}
+		// ACKs that arrived after save are lost, so the peer may have made
+		// progress or answered keepalives. Do not count the time and the
+		// unanswered keepalives before save toward a timeout.
+		e.snd.userTimeoutStart = tcpip.MonotonicTime{}
+		e.rcv.lastRcvdAckTime = e.stack.Clock().NowMonotonic()
+		if epState != StateTimeWait {
+			e.resetKeepaliveTimer(true /* receivedData */)
+		}
 		// Rearm the retransmission timer, which also drives zero-window
 		// probing and stands in for any RACK timer that was pending at save.
 		if e.snd.writeNext != nil && e.snd.SndWnd == 0 {
 			e.snd.enableZeroWindowProbing()
 		} else if e.snd.SndUna != e.snd.SndNxt {
-			e.snd.resendTimer.enable(e.snd.RTO)
+			e.snd.armResendTimer()
 		}
 		if e.snd.resendTimer.enabled() {
 			// The sender waits on the peer's ACKs, and ACKs that arrived
