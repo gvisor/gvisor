@@ -85,7 +85,10 @@ func TestSaveGraphEngineOverride(t *testing.T) {
 				t.Fatalf("ConvertToStateSaveOpts() failed: %v", err)
 			}
 			defer saveOpts.Close()
-			if err := Save(k, w, saveOpts, &opts.ExecOpts); err != nil {
+			if err := PreSave(k, saveOpts, &opts.ExecOpts); err != nil {
+				t.Fatalf("PreSave() failed: %v", err)
+			}
+			if err := saveOpts.Save(k.SupervisorContext(), k, w); err != nil {
 				t.Fatalf("Save() failed: %v", err)
 			}
 			if err := PostResume(k, nil /* timeline */); err != nil {

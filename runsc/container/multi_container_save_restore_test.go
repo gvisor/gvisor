@@ -1971,8 +1971,8 @@ func TestCheckpointRestoreNoRootContainer(t *testing.T) {
 }
 
 // TestCheckpointRestoreAfterChurn checks that containers restore after others
-// were destroyed, with and without names and with and without a root
-// container.
+// were destroyed or only created, with and without names and with and without a
+// root container.
 func TestCheckpointRestoreAfterChurn(t *testing.T) {
 	for _, noRootContainer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("noRootContainer=%t", noRootContainer), func(t *testing.T) {
@@ -2053,6 +2053,8 @@ func TestCheckpointRestoreAfterChurn(t *testing.T) {
 				t.Fatalf("error destroying container: %v", err)
 			}
 			c := startNoRootContainerSub(t, conf, sbID, nil /* pidnsPath */)
+			// This container never starts, so the restore must not wait for it.
+			createNoRootContainerSubWithSpec(t, conf, noRootContainerSubSpec(sbID, sleepCmd...))
 			sb, subs := roundTrip(sb, []*Container{named, restarted, b, c})
 
 			// Names given after a restore do not collide with restored ones.
