@@ -16,6 +16,7 @@ package parser
 
 import (
 	"bytes"
+	"context"
 	_ "embed" // Necessary to use go:embed.
 	"encoding/json"
 	"errors"
@@ -186,9 +187,23 @@ func (r *Runner) runParserConfig(config []ClangASTConfig) (*OutputJSON, error) {
 	return allDefs, nil
 }
 
-// ParseDriver checks out the git repo for the given version, and runs the driver_ast_parser on the
-// source code.
-func (r *Runner) ParseDriver(version nvconf.DriverVersion) (*OutputJSON, error) {
+// ParseDriver downloads the source code of the given version, and runs the driver_ast_parser on it.
+func (r *Runner) ParseDriver(ctx context.Context, version nvconf.DriverVersion) (*OutputJSON, error) {
+	dir, err := os.MkdirTemp(r.dir, "driver_source_*")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temporary directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+
+	source, err := DownloadDriverSource(ctx, dir, version)
+	if err != nil {
+		return nil, err
+	}
+	return r.ParseSource(*source)
+}
+
+// ParseSource runs the driver_ast_parser on the given source code.
+func (r *Runner) ParseSource(source DriverSourceDir) (*OutputJSON, error) {
 	// Create a temp directory to run the parser in.
 	// This is needed to set up compile_commands.json, since it needs to be named that exactly.
 	dir, err := os.MkdirTemp(r.dir, "run_differ_*")
@@ -197,12 +212,7 @@ func (r *Runner) ParseDriver(version nvconf.DriverVersion) (*OutputJSON, error) 
 	}
 	defer os.RemoveAll(dir)
 
-	source, err := CloneDriverSource(dir, version)
-	if err != nil {
-		return nil, fmt.Errorf("failed to clone git repo: %w", err)
-	}
-
-	config, err := CreateIncludeFiles(dir, *source, r.nonUVMIoctls, r.uvmIoctls, r.uvmConstants)
+	config, err := CreateIncludeFiles(dir, source, r.nonUVMIoctls, r.uvmIoctls, r.uvmConstants)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create include files: %w", err)
 	}

@@ -214,7 +214,7 @@ the list of all top-level structs.
 
 ### C++ Clang parser
 
-After gathering a list of struct names to verify, this tool can locally clone
+After gathering a list of struct names to verify, this tool can download
 the code for both versions A and B. From here, Clang's C++ AST Matcher API can
 be used to generate an AST and find the struct definitions given the name.
 
@@ -360,10 +360,11 @@ Beyond the nvproxy changes and C++ Clang parser, there are a few other details
 to work out.
 
 The first is actually getting the driver source code locally for Clang to parse
-through. This can be done by cloning from the NVIDIA driver's GitHub repo:
+through. This can be done by downloading the archive of the version's tag from
+the NVIDIA driver's GitHub repo:
 
-```bash
-git clone -b $VERSION --depth 1 https://github.com/NVIDIA/open-gpu-kernel-modules.git $SAVE_PATH
+```
+https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/$VERSION.tar.gz
 ```
 
 Next, the parser needs some source file to analyze and parse through. As
@@ -438,7 +439,7 @@ Altogether, the differ will behave as follows:
 3.  Save the list of structs to a temporary JSON file.
 4.  For each version:
     1.  Create a temporary directory.
-    2.  Clone the git repo for the current version.
+    2.  Download the source of the current version.
     3.  Match the list of header file paths to create `non_uvm_source_file.cc`
         and `uvm_source_file.cc`.
     4.  Create `compile_commands.json`.

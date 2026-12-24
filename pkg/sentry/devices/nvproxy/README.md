@@ -96,10 +96,13 @@ Warning: This tool is for assistance and does not guarantee completeness. You
 must still perform manual verification and testing. GPU tests are run against
 all supported driver versions during Buildkite presubmits.
 
-To verify changes in nvproxy, you can run the `nvproxy_driver_parity_test` test,
-which compares `nvproxy`'s struct definitions with driver struct definitions:
+To verify changes in nvproxy, add the SHA-256 of the driver's source archive to
+`tools/nvidia_driver_differ/driver_sources.bzl`, or `None` if NVIDIA did not
+publish the source. Then run the `nvproxy_driver_parity_test` test, which
+compares `nvproxy`'s struct definitions with driver struct definitions:
 
 ```bash
+curl -sSfL https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/<NEW_VERSION>.tar.gz | sha256sum
 bazel test pkg/sentry/devices/nvproxy:nvproxy_driver_parity_test
 ```
 
