@@ -15,6 +15,7 @@
 package cgroup
 
 import (
+	"cmp"
 	"os"
 	"path/filepath"
 	"strings"
@@ -225,6 +226,8 @@ func TestLoadPathsCgroupv2(t *testing.T) {
 func TestGetLimits(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
+		leafMem        string // "max" if empty.
+		leafCPU        string // "max 100000" if empty.
 		mem            string
 		cpu            string
 		expMem         uint64
@@ -257,6 +260,45 @@ func TestGetLimits(t *testing.T) {
 			writeParentCPU: true,
 		},
 		{
+			name:           "get limit from mount point",
+			mem:            "150",
+			cpu:            "100 50",
+			limitPath:      ".",
+			path:           "pod/container",
+			expMem:         150,
+			expCPUQuota:    100,
+			expCPUPeriod:   50,
+			writeParentCPU: true,
+		},
+		{
+			// The ancestor has the higher quota, but the lower CPU limit.
+			name:           "ancestor limit is lower than leaf limit",
+			leafMem:        "300",
+			leafCPU:        "150 50",
+			mem:            "150",
+			cpu:            "200 100",
+			limitPath:      ".",
+			path:           "pod/container",
+			expMem:         150,
+			expCPUQuota:    200,
+			expCPUPeriod:   100,
+			writeParentCPU: true,
+		},
+		{
+			// The leaf has the higher quota, but the lower CPU limit.
+			name:           "leaf limit is lower than ancestor limit",
+			leafMem:        "150",
+			leafCPU:        "200 100",
+			mem:            "300",
+			cpu:            "150 50",
+			limitPath:      ".",
+			path:           "pod/container",
+			expMem:         150,
+			expCPUQuota:    200,
+			expCPUPeriod:   100,
+			writeParentCPU: true,
+		},
+		{
 			name:           "keep leaf period when parent cpu max is missing",
 			mem:            "150",
 			cpu:            "100 50",
@@ -285,10 +327,10 @@ func TestGetLimits(t *testing.T) {
 				Path:       tc.path,
 			}
 
-			if err := os.WriteFile(filepath.Join(dir, tc.path, "memory.max"), []byte("max"), 0o777); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, tc.path, "memory.max"), []byte(cmp.Or(tc.leafMem, "max")), 0o777); err != nil {
 				t.Fatalf("os.WriteFile(): %v", err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, tc.path, "cpu.max"), []byte("max 100000"), 0o777); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, tc.path, "cpu.max"), []byte(cmp.Or(tc.leafCPU, "max 100000")), 0o777); err != nil {
 				t.Fatalf("os.WriteFile(): %v", err)
 			}
 			if err := os.WriteFile(filepath.Join(dir, tc.limitPath, "memory.max"), []byte(tc.mem), 0o655); err != nil {
