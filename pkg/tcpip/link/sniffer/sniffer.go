@@ -22,6 +22,7 @@ package sniffer
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net/netip"
@@ -118,6 +119,36 @@ func writePCAPHeader(w io.Writer, maxLen uint32) error {
 	})
 }
 
+// A PCAP is a packet capture that several link endpoints can share.
+type PCAP struct {
+	writer  io.Writer
+	snapLen uint32
+}
+
+// NewPCAP writes the pcap file header to writer and returns a capture that
+// saves at most snapLen bytes of each packet.
+//
+// NewPCAP takes ownership of writer: it closes writer on failure. On success,
+// writer stays open for the endpoints of the capture.
+func NewPCAP(writer io.WriteCloser, snapLen uint32) (*PCAP, error) {
+	if err := writePCAPHeader(writer, snapLen); err != nil {
+		return nil, errors.Join(err, writer.Close())
+	}
+	return &PCAP{writer: writer, snapLen: snapLen}, nil
+}
+
+// Wrap returns an endpoint that writes the packets that traverse lower to the
+// capture, as described in NewWithWriter. If the capture has more than one
+// endpoint, its writer must support concurrent calls to Write.
+func (p *PCAP) Wrap(lower stack.LinkEndpoint) *Endpoint {
+	sniffer := &Endpoint{
+		writer:     p.writer,
+		maxPCAPLen: p.snapLen,
+	}
+	sniffer.Endpoint.Init(lower, sniffer)
+	return sniffer
+}
+
 // NewWithWriter creates a new sniffer link-layer endpoint. It wraps around
 // another endpoint and logs packets as they traverse the endpoint.
 //
@@ -132,12 +163,8 @@ func NewWithWriter(lower stack.LinkEndpoint, writer io.Writer, snapLen uint32) (
 	if err := writePCAPHeader(writer, snapLen); err != nil {
 		return nil, err
 	}
-	sniffer := &Endpoint{
-		writer:     writer,
-		maxPCAPLen: snapLen,
-	}
-	sniffer.Endpoint.Init(lower, sniffer)
-	return sniffer, nil
+	pcap := PCAP{writer: writer, snapLen: snapLen}
+	return pcap.Wrap(lower), nil
 }
 
 // DeliverNetworkPacket implements the stack.NetworkDispatcher interface. It is
