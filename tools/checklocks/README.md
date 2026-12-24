@@ -246,29 +246,49 @@ until that caller returns. Arguments retain their values from call or defer
 registration, while closures can observe and modify captured variables when they
 execute.
 
-However, if a closure is passed to another function, the anonymous function
-backing that closure will be analyzed assuming no available lock state. For
-example, the following will report violations:
+If a write replaces a pointer, a lock on the old object does not protect the new
+one. checklocks tracks writes to variables, fields, and slice and array
+elements, also in a closure that the code calls directly. It does not track
+writes to map entries, or writes by `copy` and `append`. It does not detect a
+write through an alias, such as a different slice index or a second pointer to
+the same struct, or a write in a function that it does not analyze inline. After
+such a write, it takes the new object for the old one.
 
-```go
-func runFunc(f func()) {
-  f()
-}
+A closure or bound method passed to a package-level function can also use the
+caller's locks, if checklocks can prove from the body of that function that it
+only reads data and calls the parameter, directly or through another such
+function. For example, `slices.ContainsFunc(keys, e.hasKeyLocked)` can call a
+method that requires `e.mu` if the caller holds it. Each invocation must return
+with the same locks in the same modes, because the function can call the
+callback zero or more times. The parameter must have an unnamed type, such as
+`func(int) bool`: checklocks does not follow a closure or bound method that is
+converted to a named function type.
 
-func foo(ts *testStruct) {
-  x := func() {
-    ts.guardedField = 1
-  }
-  ts.mu.Lock()
-  runFunc(x) // We can't know what will happen with x.
-  ts.mu.Unlock()
-}
-```
+checklocks first checks a closure or bound method without the caller's locks,
+and uses these locks only if that check fails. So it does not detect that a
+callback locks a mutex that the caller already holds.
 
-Since x cannot be annotated, this may require use of the force annotation used
-below. However, if anonymous functions and closures require annotations, there
-may be an opportunity to split them into named functions for improved analysis
-and debuggability, and avoid the need to use force annotations.
+Any closure in the same function, or in a function that encloses it, can run
+before a callback. If such a closure writes to a variable or a field, the
+callback cannot use a lock through the value from before the write, or through a
+copy of it. A write through a pointer, such as `*p = 1`, can change any variable
+or field. A callback also cannot use a lock through a map entry that it looks up
+itself, because writes to map entries are not tracked. The code after the call
+does not take account of what a callback writes, except in an outer callback
+that uses its caller's locks.
+
+If the function does anything else, such as save the callback, write to memory
+(as `slices.SortFunc` does), start a goroutine or call another function, then
+the callback is checked without the caller's locks.
+
+A named function can declare its own lock requirements when a closure cannot,
+but checklocks does not check them if the function is passed to another
+function.
+
+A method that only locks one field of its receiver, defers the matching unlock,
+and calls a callback that has no parameters and no results exports that lock to
+its callers, also in other packages. The callback must preserve the lock and its
+mode, and the lock is not held after the method returns.
 
 ### Mixed Atomic Access and Lock Enforcement
 
