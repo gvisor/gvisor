@@ -151,6 +151,7 @@ type Cgroup2FS interface {
 	RootCgroup() Cgroup2
 
 	// FindCgroup returns the cgroup v2 node at the specified root-relative path.
+	// The caller gets no reference, so the cgroup can be removed at any time.
 	FindCgroup(ctx context.Context, path string) (Cgroup2, error)
 
 	// LockTree locks the cgroup2fs tree for writing.
