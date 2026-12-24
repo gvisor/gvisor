@@ -84,9 +84,6 @@ type handshake struct {
 	// rcvWnd is the receive window, as defined in RFC 793.
 	rcvWnd seqnum.Size
 
-	// sndWnd is the send window, as defined in RFC 793.
-	sndWnd seqnum.Size
-
 	// mss is the maximum segment size received from the peer.
 	mss uint16
 
@@ -113,9 +110,10 @@ type handshake struct {
 	// sendSYNOpts is the cached values for the SYN options to be sent.
 	sendSYNOpts header.TCPSynOptions
 
-	// sampleRTTWithTSOnly is true when the segment was retransmitted or we can't
-	// tell; then RTT can only be sampled when the incoming segment has timestamp
-	// options enabled.
+	// sampleRTTWithTSOnly is true when the final ACK can answer another segment
+	// than the one sent at startTime: that segment was retransmitted, or the ACK
+	// is for a SYN cookie. Then RTT can only be sampled when the incoming segment
+	// has timestamp options enabled.
 	sampleRTTWithTSOnly bool
 
 	// retransmitTimer is used to retransmit SYN/SYN-ACK with exponential backoff
@@ -321,10 +319,10 @@ func (h *handshake) synSentState(s *segment) tcpip.Error {
 	rcvSynOpts := parseSynSegmentOptions(s)
 
 	// Remember if the Timestamp option was negotiated.
-	h.ep.maybeEnableTimestamp(rcvSynOpts)
+	h.ep.setTimestamp(rcvSynOpts)
 
 	// Remember if the SACKPermitted option was negotiated.
-	h.ep.maybeEnableSACKPermitted(rcvSynOpts)
+	h.ep.setSACKPermitted(rcvSynOpts)
 
 	// Remember the sequence we'll ack from now on.
 	h.ackNum = s.sequenceNumber + 1
@@ -403,6 +401,7 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 	//   - We receive the ACK based on S.
 	//
 	// If we receive a SYN cookie ACK, just use the cookie seqnum.
+	var cookieOpts *header.TCPSynOptions
 	if !h.checkAck(s) && h.listenEP != nil {
 		iss := s.ackNumber - 1
 		data, ok := h.listenEP.listenCtx.isCookieValid(s.id, iss, s.sequenceNumber-1)
@@ -416,8 +415,8 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 			return nil
 		}
 		// This is a cookie that snuck its way in after we stopped using them.
-		h.mss = mssTable[data]
-		h.iss = iss
+		opts := synCookieOptions(s, data)
+		cookieOpts = &opts
 	}
 
 	// RFC 793, Section 3.9, page 69, states that in the SYN-RCVD state, a
@@ -480,20 +479,43 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 			return nil
 		}
 
-		// If the timestamp option is negotiated and the segment does
-		// not carry a timestamp option then the segment must be dropped
-		// as per https://tools.ietf.org/html/rfc7323#section-3.2.
-		if h.ep.SendTSOk && !s.parsedOptions.TS {
-			h.ep.stack.Stats().DroppedPackets.Increment()
-			return nil
-		}
-
 		// Drop the ACK if the accept queue is full.
 		// https://github.com/torvalds/linux/blob/7acac4b3196/net/ipv4/tcp_ipv4.c#L1523
 		// We could abort the connection as well with a tunable as in
 		// https://github.com/torvalds/linux/blob/7acac4b3196/net/ipv4/tcp_minisocks.c#L788
 		if listenEP := h.listenEP; listenEP != nil && listenEP.acceptQueueIsFull() {
 			listenEP.stack.Stats().DroppedPackets.Increment()
+			return nil
+		}
+
+		// The SYN-ACK with the cookie can have negotiated other options than the
+		// SYN-ACK of this handshake. Replace them only now, because a SYN-ACK
+		// that is retransmitted after a dropped ACK must match the SYN-ACK of
+		// this handshake.
+		if cookieOpts != nil {
+			h.iss = s.ackNumber - 1
+			h.mss = cookieOpts.MSS
+			h.sampleRTTWithTSOnly = true
+			h.sndWndScale = cookieOpts.WS
+			h.ep.setTimestamp(*cookieOpts)
+			h.ep.setSACKPermitted(*cookieOpts)
+			// The SYN-ACK with the cookie offered the window scale of the listener.
+			// This endpoint has another one if receive buffer auto-tuning was
+			// switched after the listener was created. As for a cookie that the
+			// listener handles, the peer still applies another scale if the
+			// receive buffer settings changed after that SYN-ACK.
+			//
+			// The window depends on the scale, so replace it too. Use the whole
+			// buffer, as that SYN-ACK did: the available space excludes s.
+			h.rcvWndScale = h.listenEP.rcvWndScaleForHandshake()
+			h.rcvWnd = seqnum.Size(h.ep.initialReceiveWindowFor(h.ep.route, int(h.ep.ops.GetReceiveBufferSize()), int(h.effectiveRcvWndScale())))
+		}
+
+		// If the timestamp option is negotiated and the segment does
+		// not carry a timestamp option then the segment must be dropped
+		// as per https://tools.ietf.org/html/rfc7323#section-3.2.
+		if h.ep.SendTSOk && !s.parsedOptions.TS {
+			h.ep.stack.Stats().DroppedPackets.Increment()
 			return nil
 		}
 
@@ -521,11 +543,6 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 // +checklocksexclude:h.ep.segmentQueue.mu
 // +checklocksexclude:h.ep.pendingProcessingMu
 func (h *handshake) handleSegment(s *segment) tcpip.Error {
-	h.sndWnd = s.window
-	if !s.flags.Contains(header.TCPFlagSyn) && h.sndWndScale > 0 {
-		h.sndWnd <<= uint8(h.sndWndScale)
-	}
-
 	switch h.state {
 	case handshakeSynRcvd:
 		return h.synRcvdState(s)
@@ -669,10 +686,16 @@ func (h *handshake) transitionToStateEstablishedLocked(s *segment) {
 		h.retransmitTimer.stop()
 	}
 
+	// The window in a segment with SYN is never scaled (RFC 7323, section 2.2).
+	sndWnd := s.window
+	if !s.flags.Contains(header.TCPFlagSyn) && h.sndWndScale > 0 {
+		sndWnd <<= uint8(h.sndWndScale)
+	}
+
 	// Transfer handshake state to TCP connection. We disable
 	// receive window scaling if the peer doesn't support it
 	// (indicated by a negative send window scale).
-	initSender(h.ep, h.iss, h.ackNum-1, h.sndWnd, h.mss, h.sndWndScale)
+	initSender(h.ep, h.iss, h.ackNum-1, sndWnd, h.mss, h.sndWndScale)
 
 	// Use the final handshake ACK's ingress time (s.rcvdTime) rather than the
 	// current clock to seed the initial RTT/RTO. If the ACK was delayed inside
