@@ -398,7 +398,7 @@ func TestFindAllocatable64K(t *testing.T) {
 			}
 			f.chunks.Store(&chunks)
 			for _, es := range test.existing {
-				f.forEachChunk(memmap.FileRange{es.start, es.end}, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+				for chunk, chunkFR := range f.chunksIn(memmap.FileRange{es.start, es.end}) {
 					unwaste, unfree := &f.unwasteSmall, &f.unfreeSmall
 					if chunk.huge {
 						unwaste, unfree = &f.unwasteHuge, &f.unfreeHuge
@@ -417,8 +417,7 @@ func TestFindAllocatable64K(t *testing.T) {
 					f.memAcct.InsertRange(chunkFR, memAcctInfo{
 						wasteOrReleasing: es.state != existingUsed,
 					})
-					return true
-				})
+				}
 			}
 
 			// Perform the test allocation.
