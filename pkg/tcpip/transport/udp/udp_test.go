@@ -2504,6 +2504,72 @@ func TestForwarder(t *testing.T) {
 	c.InjectPacket(flow.NetProto(), context.BuildUDPPacket(payload, flow, context.Incoming, testTOS, testTTL, false))
 }
 
+func TestDisableRecvErrorReleasesPayloads(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		disable  func(*tcpip.SocketOptions)
+		disabled []tcpip.NetworkProtocolNumber
+		enabled  []tcpip.NetworkProtocolNumber
+	}{
+		{
+			name:     "IPv4",
+			disable:  func(so *tcpip.SocketOptions) { so.SetIPv4RecvError(false) },
+			disabled: []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber},
+			enabled:  []tcpip.NetworkProtocolNumber{ipv6.ProtocolNumber},
+		},
+		{
+			name:     "IPv6",
+			disable:  func(so *tcpip.SocketOptions) { so.SetIPv6RecvError(false) },
+			disabled: []tcpip.NetworkProtocolNumber{ipv6.ProtocolNumber},
+			enabled:  []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber},
+		},
+		{
+			name:     "Both",
+			disable:  (*tcpip.SocketOptions).DisableRecvError,
+			disabled: []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber, ipv6.ProtocolNumber},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol})
+			defer c.Cleanup()
+			c.CreateEndpoint(ipv6.ProtocolNumber, udp.ProtocolNumber)
+
+			so := c.EP.SocketOptions()
+			so.SetIPv4RecvError(true)
+			so.SetIPv6RecvError(true)
+			// TestMain checks that the payloads are released.
+			queueErr := func(netProto tcpip.NetworkProtocolNumber) {
+				so.QueueLocalErr(&tcpip.ErrMessageTooLong{}, netProto, 0, tcpip.FullAddress{}, buffer.NewViewWithData([]byte{1}))
+			}
+			queueErr(ipv4.ProtocolNumber)
+			queueErr(ipv6.ProtocolNumber)
+			// Disabling one option drops the errors of both protocols.
+			test.disable(so)
+			if err := so.PeekErr(); err != nil {
+				t.Errorf("after disabling the option, got so.PeekErr() = %+v, want nil", err)
+			}
+			// An error can also arrive while the option is being disabled.
+			for _, netProto := range test.disabled {
+				queueErr(netProto)
+				if err := so.PeekErr(); err != nil {
+					t.Errorf("with the option for protocol %d disabled, got so.PeekErr() = %+v, want nil", netProto, err)
+				}
+			}
+			for _, netProto := range test.enabled {
+				queueErr(netProto)
+				err := so.DequeueErr()
+				if err == nil {
+					t.Fatalf("got so.DequeueErr() = nil, want an error of protocol %d", netProto)
+				}
+				if err.NetProto != netProto {
+					t.Errorf("got so.DequeueErr().NetProto = %d, want %d", err.NetProto, netProto)
+				}
+				err.Payload.Release()
+			}
+		})
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
