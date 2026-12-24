@@ -115,6 +115,7 @@ type endpoint struct {
 // Restore implements stack.RestorableNetworkEndpoint.
 func (e *endpoint) Restore() {
 	e.mu.Lock()
+	e.addressableEndpointState.Restore(nil /* held */)
 	e.igmp.restore()
 	e.mu.Unlock()
 

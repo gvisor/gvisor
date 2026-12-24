@@ -6262,3 +6262,66 @@ func TestSetNICNameSaveRestore(t *testing.T) {
 		t.Errorf("restored FindNICNameFromID(%d) = %q, want %q", nicID, got, renamedName)
 	}
 }
+
+// TestRestoreDropsRouteReferences checks that an address can be released after
+// a restore if a route held it at the checkpoint.
+func TestRestoreDropsRouteReferences(t *testing.T) {
+	const nicID = 1
+	for _, test := range []struct {
+		name          string
+		proto         tcpip.NetworkProtocolNumber
+		local, remote netip.Addr
+	}{
+		{name: "IPv4", proto: ipv4.ProtocolNumber, local: netip.MustParseAddr("10.0.0.1"), remote: netip.MustParseAddr("10.0.0.2")},
+		{name: "IPv6", proto: ipv6.ProtocolNumber, local: netip.MustParseAddr("fd00::1"), remote: netip.MustParseAddr("fd00::2")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+			})
+			defer s.Destroy()
+			linkEP := channel.New(0 /* size */, defaultMTU, "" /* linkAddr */)
+			linkEP.LinkEPCapabilities |= stack.CapabilitySaveRestore
+			if err := s.CreateNICWithOptions(nicID, linkEP, stack.NICOptions{Name: "tun0", Kind: "tun"}); err != nil {
+				t.Fatalf("CreateNICWithOptions(%d): %s", nicID, err)
+			}
+			prefix := netip.PrefixFrom(test.local, test.local.BitLen()-8)
+			protocolAddr := tcpip.ProtocolAddress{Protocol: test.proto, AddressWithPrefix: prefix}
+			if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: prefix.Masked(), NIC: nicID}})
+			route, err := s.FindRoute(nicID, test.local, test.remote, test.proto, false /* multicastLoop */)
+			if err != nil {
+				t.Fatalf("FindRoute(%d, %s, %s): %s", nicID, test.local, test.remote, err)
+			}
+			defer route.Release()
+
+			var buf bytes.Buffer
+			if _, err := state.Save(context.Background(), &buf, s); err != nil {
+				t.Fatalf("state.Save: %s", err)
+			}
+			restored := stack.New(stack.Options{})
+			defer restored.Destroy()
+			if _, err := state.Load(context.Background(), &buf, restored); err != nil {
+				t.Fatalf("state.Load: %s", err)
+			}
+			restored.Restore()
+
+			if err := restored.RemoveAddress(nicID, test.local); err != nil {
+				t.Fatalf("RemoveAddress(%d, %s): %s", nicID, test.local, err)
+			}
+			networkEP, err := restored.GetNetworkEndpoint(nicID, test.proto)
+			if err != nil {
+				t.Fatalf("GetNetworkEndpoint(%d, %d): %s", nicID, test.proto, err)
+			}
+			// The removed address would be acquired again if it still had a
+			// reference. Its kind would then be PermanentExpired.
+			addressEP := networkEP.(stack.AddressableEndpoint).AcquireAssignedAddress(test.local, true /* allowTemp */, stack.NeverPrimaryEndpoint, false /* readOnly */)
+			defer addressEP.DecRef()
+			if got, want := addressEP.GetKind(), stack.Temporary; got != want {
+				t.Errorf("got kind %d for removed address %s, want %d", got, test.local, want)
+			}
+		})
+	}
+}
