@@ -62,9 +62,10 @@ void WriteIoctlProto(gvisor::Ioctl& ioctl) {
     InitializeSocket();
   }
 
-  static thread_local std::vector<char> buffer;
   uint64_t size = ioctl.ByteSizeLong();
-  buffer.resize(size + sizeof(size));
+  // Do not make this buffer thread_local. Exit handlers can issue ioctls, and
+  // they run after the thread_local objects of the main thread are destroyed.
+  std::vector<char> buffer(size + sizeof(size));
 
   // Write size of the proto message first.
   memcpy(buffer.data(), &size, sizeof(size));
