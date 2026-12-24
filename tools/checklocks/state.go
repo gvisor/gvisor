@@ -89,6 +89,8 @@ type lockState struct {
 
 // valueIDAllocator allocates deterministic unique numbers for SSA values.
 type valueIDAllocator struct {
+	// root's parameters already have unique names in the initial lock state.
+	root *ssa.Function
 	mu   sync.Mutex
 	ids  map[ssa.Value]uint64
 	next uint64
@@ -421,12 +423,17 @@ func (l *lockState) booleanValue(v ssa.Value) (bool, bool) {
 	return false, false
 }
 
+// initialContents identifies what the address key held at function entry.
+func initialContents(key string, obj types.Object) valueIdentity {
+	return valueIdentity{key: fmt.Sprintf("*(%s)", key), object: obj}
+}
+
 // loadKeyAndObject resolves loads from both SSA addresses and guard paths.
 func (l *lockState) loadKeyAndObject(key string, obj types.Object) (string, types.Object) {
 	if value, ok := l.stored[key]; ok {
 		return value.key, value.object
 	}
-	value := valueIdentity{key: fmt.Sprintf("*(%s)", key), object: obj}
+	value := initialContents(key, obj)
 	if l.unknownMemory {
 		value.key = fmt.Sprintf("{memory:%d}", l.memoryIDs.Add(1))
 	}
@@ -463,11 +470,35 @@ func (l *lockState) intersect(other *lockState) {
 		return !ok || info.exclusive != otherInfo.exclusive
 	})
 	maps.DeleteFunc(l.aliases, func(key, value string) bool { return other.aliases[key] != value })
+	l.intersectValues(other)
+}
+
+// contains reports whether the address key is known to hold value.
+func (l *lockState) contains(key string, value valueIdentity) bool {
+	if stored, ok := l.stored[key]; ok {
+		return stored == value
+	}
+	return !l.unknownMemory && value == initialContents(key, value.object)
+}
+
+// intersectValues retains the known values shared by both paths.
+func (l *lockState) intersectValues(other *lockState) {
+	l.modify()
 	maps.DeleteFunc(l.bindings, func(key, value ssa.Value) bool { return other.bindings[key] != value })
 	// Once any memory facts disagree, missing entries cannot mean untouched
 	// initial contents. Cached reads that agree remain valid across the join.
-	l.unknownMemory = l.unknownMemory || other.unknownMemory || !maps.Equal(l.stored, other.stored)
-	maps.DeleteFunc(l.stored, func(key string, value valueIdentity) bool { return other.stored[key] != value })
+	disagree := l.unknownMemory || other.unknownMemory
+	for key, value := range other.stored {
+		disagree = disagree || !l.contains(key, value)
+	}
+	maps.DeleteFunc(l.stored, func(key string, value valueIdentity) bool {
+		if other.contains(key, value) {
+			return false
+		}
+		disagree = true
+		return true
+	})
+	l.unknownMemory = disagree
 	maps.DeleteFunc(l.loaded, func(key *ssa.UnOp, value valueIdentity) bool { return other.loaded[key] != value })
 }
 
@@ -610,6 +641,11 @@ func (l *lockState) valueAndObject(v ssa.Value) (string, types.Object) {
 	v = l.bound(v)
 	switch x := v.(type) {
 	case *ssa.Parameter:
+		// An unbound callback parameter is not a caller parameter with
+		// the same name. Explicit argument bindings were followed above.
+		if l.valueIDs != nil && x.Parent() != l.valueIDs.root {
+			return fmt.Sprintf("{param:%s#%d}", x.Name(), l.valueIDs.idFor(x)), x.Object()
+		}
 		return fmt.Sprintf("{param:%s}", x.Name()), x.Object()
 	case *ssa.Global:
 		return globalLockKey(x.Pkg.Pkg.Path(), x.Name()), x.Object()
