@@ -116,9 +116,8 @@ func semTimedOp(t *kernel.Task, id ipc.ID, ops []linux.Sembuf, haveTimeout bool,
 		return linuxerr.EINVAL
 	}
 	creds := auth.CredentialsFromContext(t)
-	pid := t.Kernel().RootPIDNamespace().IDOfThreadGroup(t.ThreadGroup())
 	for {
-		ch, num, err := set.ExecuteOps(t, ops, creds, int32(pid))
+		ch, num, err := set.ExecuteOps(t, ops, creds, t.ThreadGroup().IPCPID())
 		if ch == nil || err != nil {
 			return err
 		}
@@ -294,8 +293,7 @@ func setVal(t *kernel.Task, id ipc.ID, num int32, val int16) error {
 		return linuxerr.EINVAL
 	}
 	creds := auth.CredentialsFromContext(t)
-	pid := t.Kernel().RootPIDNamespace().IDOfThreadGroup(t.ThreadGroup())
-	return set.SetVal(t, num, val, creds, int32(pid))
+	return set.SetVal(t, num, val, creds, t.ThreadGroup().IPCPID())
 }
 
 func setValAll(t *kernel.Task, id ipc.ID, array hostarch.Addr) error {
@@ -309,8 +307,7 @@ func setValAll(t *kernel.Task, id ipc.ID, array hostarch.Addr) error {
 		return err
 	}
 	creds := auth.CredentialsFromContext(t)
-	pid := t.Kernel().RootPIDNamespace().IDOfThreadGroup(t.ThreadGroup())
-	return set.SetValAll(t, vals, creds, int32(pid))
+	return set.SetValAll(t, vals, creds, t.ThreadGroup().IPCPID())
 }
 
 func getVal(t *kernel.Task, id ipc.ID, num int32) (int16, error) {
@@ -345,16 +342,7 @@ func getPID(t *kernel.Task, id ipc.ID, num int32) (int32, error) {
 		return 0, linuxerr.EINVAL
 	}
 	creds := auth.CredentialsFromContext(t)
-	gpid, err := set.GetPID(num, creds)
-	if err != nil {
-		return 0, err
-	}
-	// Convert pid from init namespace to the caller's namespace.
-	tg := t.PIDNamespace().ThreadGroupWithID(kernel.ThreadID(gpid))
-	if tg == nil {
-		return 0, nil
-	}
-	return int32(tg.ID()), nil
+	return set.GetPID(num, creds, t.ThreadGroup().IPCPID())
 }
 
 func getZCnt(t *kernel.Task, id ipc.ID, num int32) (uint16, error) {

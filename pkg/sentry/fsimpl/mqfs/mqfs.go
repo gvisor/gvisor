@@ -102,7 +102,7 @@ type ipcNamespace interface {
 // ipcNamespaceFromContext returns the IPC namespace in which ctx is executing.
 // Copied from package sentry/kernel.
 func ipcNamespaceFromContext(ctx context.Context) ipcNamespace {
-	if v := ctx.Value(ipc.CtxIPCNamespace); v != nil {
+	if v := ctx.Value(ipc.CtxIPCNamespace{}); v != nil {
 		return v.(ipcNamespace)
 	}
 	return nil

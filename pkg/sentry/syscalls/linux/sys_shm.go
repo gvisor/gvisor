@@ -34,7 +34,7 @@ func Shmget(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	exclusive := flag&linux.IPC_EXCL == linux.IPC_EXCL
 	mode := linux.FileMode(flag & 0777)
 
-	pid := int32(t.ThreadGroup().ID())
+	pid := t.ThreadGroup().IPCPID()
 	r := t.IPCNamespace().ShmRegistry()
 	segment, err := r.FindOrCreate(t, pid, key, size, mode, private, create, exclusive)
 	if err != nil {
