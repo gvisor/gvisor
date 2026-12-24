@@ -54,6 +54,7 @@ func newRACKTestContext(clock tcpip.Clock, resolution time.Duration) *rackTestCo
 	}
 	ctx.snd.writeList.set = make(map[*segment]struct{})
 	ctx.snd.reorderTimer = newTestTimer(clock, func() {})
+	ctx.snd.resendTimer = newTestTimer(clock, func() {})
 	ctx.snd.rc.init(&ctx.snd, 0)
 	return ctx
 }
@@ -76,6 +77,7 @@ func (ctx *rackTestContext) addSegment(seq seqnum.Value, xmitTime tcpip.Monotoni
 
 func (ctx *rackTestContext) cleanup() {
 	ctx.snd.reorderTimer.cleanup()
+	ctx.snd.resendTimer.cleanup()
 	for _, seg := range ctx.segs {
 		seg.DecRef()
 	}

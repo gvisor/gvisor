@@ -126,3 +126,153 @@ func TestTCPUserTimeout(t *testing.T) {
 		}
 	}
 }
+
+// TestKeepaliveUserTimeout checks that TCP_USER_TIMEOUT replaces the limit of
+// TCP_KEEPCNT unanswered keepalive probes.
+func TestKeepaliveUserTimeout(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		userTimeout time.Duration
+		wantProbes  int
+	}{
+		{name: "ProbeCount", wantProbes: 1},
+		{name: "UserTimeout", userTimeout: 6 * time.Second, wantProbes: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dut := testbench.NewDUT(t)
+			listener, port := dut.CreateListener(t, unix.SOCK_STREAM, unix.IPPROTO_TCP, 1)
+			defer dut.Close(t, listener)
+			conn := dut.Net.NewTCPIPv4(t, testbench.TCP{DstPort: &port}, testbench.TCP{SrcPort: &port})
+			defer conn.Close(t)
+			conn.Connect(t)
+			fd, _ := dut.Accept(t, listener)
+			defer dut.Close(t, fd)
+
+			dut.SetSockOptInt(t, fd, unix.SOL_TCP, unix.TCP_KEEPIDLE, 1)
+			dut.SetSockOptInt(t, fd, unix.SOL_TCP, unix.TCP_KEEPINTVL, 1)
+			dut.SetSockOptInt(t, fd, unix.SOL_TCP, unix.TCP_KEEPCNT, 1)
+			dut.SetSockOptInt(t, fd, unix.SOL_TCP, unix.TCP_USER_TIMEOUT, int32(tt.userTimeout.Milliseconds()))
+			dut.SetSockOptInt(t, fd, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1)
+
+			probe := testbench.TCP{
+				Flags:  testbench.TCPFlags(header.TCPFlagAck),
+				SeqNum: testbench.Uint32(uint32(*conn.RemoteSeqNum(t) - 1)),
+			}
+			for i := range tt.wantProbes {
+				if _, err := conn.Expect(t, probe, 4*time.Second); err != nil {
+					t.Fatalf("keepalive probe %d: %s", i, err)
+				}
+			}
+			dut.PollOne(t, fd, unix.POLLERR, tt.userTimeout+4*time.Second)
+			if got, want := unix.Errno(dut.GetSockOptInt(t, fd, unix.SOL_SOCKET, unix.SO_ERROR)), unix.ETIMEDOUT; got != want {
+				t.Errorf("SO_ERROR = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestUserTimeoutAfterProgress checks that a retransmission that the peer has
+// acknowledged does not count toward a later TCP_USER_TIMEOUT, although the
+// sender had data in flight all the time.
+func TestUserTimeoutAfterProgress(t *testing.T) {
+	dut := testbench.NewDUT(t)
+	listener, port := dut.CreateListener(t, unix.SOCK_STREAM, unix.IPPROTO_TCP, 1)
+	defer dut.Close(t, listener)
+	conn := dut.Net.NewTCPIPv4(t, testbench.TCP{DstPort: &port}, testbench.TCP{SrcPort: &port})
+	defer conn.Close(t)
+	conn.Connect(t)
+	fd, _ := dut.Accept(t, listener)
+	defer dut.Close(t, fd)
+	const userTimeout = 3 * time.Second
+	dut.SetSockOptInt(t, fd, unix.SOL_TCP, unix.TCP_USER_TIMEOUT, int32(userTimeout.Milliseconds()))
+	dut.SetSockOptInt(t, fd, unix.SOL_TCP, unix.TCP_NODELAY, 1)
+
+	first := uint32(*conn.RemoteSeqNum(t))
+	payload := []byte("x")
+	// A retransmission can carry more than one byte.
+	expect := func(n uint32) {
+		t.Helper()
+		if _, err := conn.Expect(t, testbench.TCP{SeqNum: testbench.Uint32(first + n)}, userTimeout); err != nil {
+			t.Fatalf("waiting for byte %d: %s", n, err)
+		}
+	}
+	dut.Send(t, fd, payload, 0)
+	expect(0)
+	dut.Send(t, fd, payload, 0)
+	expect(1)
+	// Wait for the retransmission timer.
+	expect(0)
+	retransmitted := time.Now()
+
+	// Acknowledge each byte only after the next one arrives.
+	last := uint32(1)
+	for time.Since(retransmitted) < userTimeout {
+		conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), AckNum: testbench.Uint32(first + last)})
+		last++
+		dut.Send(t, fd, payload, 0)
+		expect(last)
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// The next loss must lead to a retransmission, not to a timeout.
+	expect(last - 1)
+	if got := unix.Errno(dut.GetSockOptInt(t, fd, unix.SOL_SOCKET, unix.SO_ERROR)); got != 0 {
+		t.Errorf("SO_ERROR = %v, want 0", got)
+	}
+}
+
+// TestUserTimeoutShorterThanRTO checks that TCP_USER_TIMEOUT runs from the
+// first retransmission or window probe. The connection must not time out before
+// the peer can answer it.
+func TestUserTimeoutShorterThanRTO(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		zeroWindow bool
+	}{
+		{name: "Retransmission"},
+		{name: "WindowProbe", zeroWindow: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dut := testbench.NewDUT(t)
+			listener, port := dut.CreateListener(t, unix.SOCK_STREAM, unix.IPPROTO_TCP, 1)
+			defer dut.Close(t, listener)
+			conn := dut.Net.NewTCPIPv4(t, testbench.TCP{DstPort: &port}, testbench.TCP{SrcPort: &port})
+			defer conn.Close(t)
+			conn.Connect(t)
+			fd, _ := dut.Accept(t, listener)
+			defer dut.Close(t, fd)
+			// The RTO is at least 200 ms.
+			dut.SetSockOptInt(t, fd, unix.SOL_TCP, unix.TCP_USER_TIMEOUT, 100)
+
+			payload := []byte("x")
+			first := uint32(*conn.RemoteSeqNum(t))
+			resent := first
+			if tt.zeroWindow {
+				// Some Linux versions ignore a window that shrinks, unless the
+				// segment follows earlier data. When the DUT has read the last
+				// data, it also knows the window.
+				for _, window := range []uint16{65535, 0} {
+					conn.Send(t, testbench.TCP{
+						Flags:      testbench.TCPFlags(header.TCPFlagAck | header.TCPFlagPsh),
+						WindowSize: testbench.Uint16(window),
+					}, &testbench.Payload{Bytes: payload})
+				}
+				dut.Recv(t, fd, int32(2*len(payload)), unix.MSG_WAITALL)
+				resent = first - 1
+			}
+			dut.Send(t, fd, payload, 0)
+			if !tt.zeroWindow {
+				if _, err := conn.Expect(t, testbench.TCP{SeqNum: testbench.Uint32(first)}, time.Second); err != nil {
+					t.Fatalf("waiting for the data: %s", err)
+				}
+			}
+			if _, err := conn.Expect(t, testbench.TCP{SeqNum: testbench.Uint32(resent)}, 4*time.Second); err != nil {
+				t.Fatalf("waiting for the retransmission or window probe: %s", err)
+			}
+			dut.PollOne(t, fd, unix.POLLERR, 4*time.Second)
+			if got, want := unix.Errno(dut.GetSockOptInt(t, fd, unix.SOL_SOCKET, unix.SO_ERROR)), unix.ETIMEDOUT; got != want {
+				t.Errorf("SO_ERROR = %v, want %v", got, want)
+			}
+		})
+	}
+}

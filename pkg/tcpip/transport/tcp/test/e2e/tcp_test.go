@@ -9575,7 +9575,12 @@ func TestTCPCloseWithData(t *testing.T) {
 }
 
 func TestTCPUserTimeout(t *testing.T) {
-	c := context.New(t, e2e.DefaultMTU)
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    clock,
+	})
 	defer c.Cleanup()
 
 	initRTO := 1 * time.Second
@@ -9585,14 +9590,10 @@ func TestTCPUserTimeout(t *testing.T) {
 	}
 	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
 
-	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.EventHUp)
-	c.WQ.EventRegister(&waitEntry)
-	defer c.WQ.EventUnregister(&waitEntry)
-
 	origEstablishedTimedout := c.Stack().Stats().TCP.EstablishedTimedout.Value()
 
-	// Ensure that on the next retransmit timer fire, the user timeout has
-	// expired.
+	// The user timeout is shorter than the RTO, but it runs only from the first
+	// retransmission.
 	userTimeout := initRTO / 2
 	v := tcpip.TCPUserTimeoutOption(userTimeout)
 	if err := c.EP.SetSockOpt(&v); err != nil {
@@ -9609,25 +9610,24 @@ func TestTCPUserTimeout(t *testing.T) {
 
 	next := uint32(c.IRS) + 1
 	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
-	b := c.GetPacket()
-	defer b.Release()
-	checker.IPv4(t, b,
-		checker.PayloadLen(len(view)+header.TCPMinimumSize),
-		checker.TCP(
-			checker.DstPort(context.TestPort),
-			checker.TCPSeqNum(next),
-			checker.TCPAckNum(uint32(iss)),
-			checker.TCPFlagsMatch(header.TCPFlagAck, ^header.TCPFlagPsh),
-		),
-	)
-
-	// Wait for the retransmit timer to be fired and the user timeout to cause
-	// close of the connection.
-	select {
-	case <-notifyCh:
-	case <-time.After(2 * initRTO):
-		t.Fatalf("connection still alive after %s, should have been closed after %s", 2*initRTO, userTimeout)
+	// Receive the data and one retransmission.
+	for _, wait := range []time.Duration{0, initRTO} {
+		clock.Advance(wait)
+		b := c.GetPacket()
+		defer b.Release()
+		checker.IPv4(t, b,
+			checker.PayloadLen(len(view)+header.TCPMinimumSize),
+			checker.TCP(
+				checker.DstPort(context.TestPort),
+				checker.TCPSeqNum(next),
+				checker.TCPAckNum(uint32(iss)),
+				checker.TCPFlagsMatch(header.TCPFlagAck, ^header.TCPFlagPsh),
+			),
+		)
 	}
+
+	// The user timeout closes the connection.
+	clock.Advance(userTimeout)
 
 	// No packet should be received as the connection should be silently
 	// closed due to timeout.
@@ -9647,7 +9647,7 @@ func TestTCPUserTimeout(t *testing.T) {
 		RcvWnd:  30000,
 	})
 
-	b = c.GetPacket()
+	b := c.GetPacket()
 	defer b.Release()
 	checker.IPv4(t, b, checker.TCP(
 		checker.DstPort(context.TestPort),
@@ -9668,8 +9668,315 @@ func TestTCPUserTimeout(t *testing.T) {
 	}
 }
 
+// TestUserTimeoutDeadline tests that the user timeout runs from the first
+// retransmission or window probe since the peer made progress. An ACK without
+// new data must not postpone it, although such an ACK can restart the
+// retransmission timer. The user timeout must not change the RTO.
+func TestUserTimeoutDeadline(t *testing.T) {
+	const (
+		rto = time.Second
+		// ackDelay is shorter than each RTO and user timeout.
+		ackDelay = 10 * time.Millisecond
+		// tailLossProbeTimeout is the timeout of RFC 8985 section 7.2 for more
+		// than one segment in flight: twice the smoothed RTT plus 2 ms.
+		tailLossProbeTimeout = 2*tcp.MinSRTT + 2*time.Millisecond
+
+		segments = 4
+		rcvWnd   = 30000
+		// windowProbe stands for a zero-window probe in a list of segments.
+		windowProbe = -1
+		// fin stands for a FIN after the last segment.
+		fin = -2
+	)
+	type ack struct {
+		// acked is the number of segments that the peer acknowledges.
+		acked  int
+		rcvWnd seqnum.Size
+		// sacked is the first segment of a SACK block that extends to the last
+		// segment. Zero means no block.
+		sacked int
+	}
+	// The endpoint must do nothing until the end of wait. Then the peer sends
+	// ack, if it is set, the application shuts down the write side, if shutdown
+	// is set, and the endpoint sends the segments in wantSent.
+	type step struct {
+		wait     time.Duration
+		ack      *ack
+		shutdown bool
+		wantSent []int
+	}
+	for _, tc := range []struct {
+		name        string
+		userTimeout time.Duration
+		// rack enables RACK, which sends tail loss probes and repairs losses
+		// after an ACK.
+		rack bool
+		// zeroWindow closes the peer's window before segment 1 is sent.
+		zeroWindow bool
+		// steps start when the endpoint has segments 1 to 3 to send. The
+		// connection must time out at the end of closeAfter, which follows the
+		// last step.
+		steps      []step
+		closeAfter time.Duration
+	}{
+		{
+			name:        "ShorterThanRTO",
+			userTimeout: rto / 2,
+			steps:       []step{{wait: rto, wantSent: []int{1}}},
+			closeAfter:  rto / 2,
+		},
+		{
+			// There is no RTT sample from segments that were sent twice, so the
+			// RTO stays backed off when the peer makes progress.
+			name:        "ShorterThanBackedOffRTO",
+			userTimeout: 5 * rto / 2,
+			steps: []step{
+				{wait: rto, wantSent: []int{1}},
+				{wait: ackDelay, ack: &ack{acked: 2, rcvWnd: rcvWnd}, wantSent: []int{2, 3}},
+				{wait: 2 * rto, wantSent: []int{2}},
+				{wait: ackDelay, ack: &ack{acked: 3, rcvWnd: rcvWnd}, wantSent: []int{3}},
+				{wait: 4 * rto, wantSent: []int{3}},
+			},
+			closeAfter: 5 * rto / 2,
+		},
+		{
+			// Segment 3 is sent long before the peer stops making progress.
+			name:        "TailLostAfterProgress",
+			userTimeout: 5 * rto / 2,
+			steps: []step{
+				{wait: 3 * rto / 4, ack: &ack{acked: 2, rcvWnd: rcvWnd}},
+				{wait: 3 * rto / 4, ack: &ack{acked: 3, rcvWnd: rcvWnd}},
+				{wait: rto, wantSent: []int{3}},
+				{wait: 2 * rto, wantSent: []int{3}},
+			},
+			closeAfter: rto / 2,
+		},
+		{
+			name:        "ZeroWindowShorterThanRTO",
+			userTimeout: rto / 2,
+			zeroWindow:  true,
+			steps:       []step{{wait: rto, wantSent: []int{windowProbe}}},
+			closeAfter:  rto / 2,
+		},
+		{
+			// Nothing is queued when the window closes, so the retransmission
+			// timer keeps its deadline. Its expiry sends a probe, because the
+			// window has no space for a retransmission.
+			name:        "WindowClosedInFlight",
+			userTimeout: rto / 2,
+			steps: []step{
+				{wait: ackDelay, ack: &ack{acked: 1, rcvWnd: 0}},
+				{wait: rto - ackDelay, wantSent: []int{windowProbe}},
+			},
+			closeAfter: rto / 2,
+		},
+		{
+			// The window is too small for a segment. The timer must continue to
+			// run although it cannot send anything.
+			name:        "WindowShrunkInFlight",
+			userTimeout: 5 * rto / 2,
+			steps: []step{
+				{wait: ackDelay, ack: &ack{acked: 1, rcvWnd: 1}},
+				{wait: rto - ackDelay},
+			},
+			closeAfter: 5 * rto / 2,
+		},
+		{
+			// The ACK turns the retransmission timer into a probe timer.
+			name:        "WindowClosedAfterRetransmission",
+			userTimeout: 3 * rto / 2,
+			steps: []step{
+				{wait: rto, wantSent: []int{1}},
+				{wait: ackDelay, ack: &ack{acked: 1, rcvWnd: 0}},
+			},
+			closeAfter: 3*rto/2 - ackDelay,
+		},
+		{
+			// The window stays closed when the peer acknowledges all data. A
+			// FIN needs no window space, so it is retransmitted, not replaced
+			// by a probe.
+			name:        "FINAfterWindowClosed",
+			userTimeout: 3 * rto / 2,
+			steps: []step{
+				{wait: rto, wantSent: []int{1}},
+				{wait: ackDelay, ack: &ack{acked: 1, rcvWnd: 0}},
+				{wait: ackDelay, ack: &ack{acked: segments, rcvWnd: 0}, shutdown: true, wantSent: []int{fin}},
+				{wait: 2 * rto, wantSent: []int{fin}},
+			},
+			closeAfter: 3 * rto / 2,
+		},
+		{
+			// The peer opens its window again, but does not acknowledge the
+			// retransmission.
+			name:        "WindowReopenedAfterRetransmission",
+			userTimeout: 3 * rto / 2,
+			steps: []step{
+				{wait: rto, wantSent: []int{1}},
+				{wait: ackDelay, ack: &ack{acked: 1, rcvWnd: 0}},
+				{wait: ackDelay, ack: &ack{acked: 1, rcvWnd: rcvWnd}},
+			},
+			closeAfter: 3*rto/2 - 2*ackDelay,
+		},
+		{
+			// RACK repairs segment 2, which was sent before segment 3. The SACK
+			// of that repair shows that the retransmission of segment 1, the
+			// oldest one, was lost too.
+			name:        "OldestRepairedByRACK",
+			userTimeout: 3 * rto / 2,
+			rack:        true,
+			steps: []step{
+				{wait: tailLossProbeTimeout, wantSent: []int{3}},
+				{wait: rto, wantSent: []int{1}},
+				{wait: ackDelay, ack: &ack{acked: 1, rcvWnd: rcvWnd, sacked: 3}, wantSent: []int{2}},
+				{wait: ackDelay, ack: &ack{acked: 1, rcvWnd: rcvWnd, sacked: 2}, wantSent: []int{1}},
+			},
+			closeAfter: 3*rto/2 - 2*ackDelay,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    clock,
+			})
+			defer c.Cleanup()
+			minRTO := tcpip.TCPMinRTOOption(rto)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, &%T(%s)): %s", tcp.ProtocolNumber, minRTO, rto, err)
+			}
+			e2e.SetStackSACKPermitted(t, c, true)
+			var recovery int
+			if tc.rack {
+				recovery = int(tcpip.TCPRACKLossDetection)
+			}
+			e2e.SetStackTCPRecovery(t, c, recovery)
+			peer := e2e.CreateConnectedWithSACKPermittedOption(c)
+
+			var info tcpip.TCPInfoOption
+			if err := c.EP.GetSockOpt(&info); err != nil {
+				t.Fatalf("GetSockOpt failed: %s", err)
+			}
+			mss := int(info.SndMss)
+			seq := func(segment int) seqnum.Value {
+				return peer.AckNum.Add(seqnum.Size(segment * mss))
+			}
+			sendAck := func(a ack) {
+				var options []byte
+				if a.sacked != 0 {
+					options = make([]byte, 12)
+					n := header.EncodeNOP(options)
+					n += header.EncodeNOP(options[n:])
+					header.EncodeSACKBlocks([]header.SACKBlock{{Start: seq(a.sacked), End: seq(segments)}}, options[n:])
+				}
+				c.SendPacket(nil, &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  peer.NextSeqNum,
+					AckNum:  seq(a.acked),
+					RcvWnd:  a.rcvWnd,
+					TCPOpts: options,
+				})
+				// Wait until the stack has processed the ACK.
+				c.Stack().Pause()
+				c.Stack().Resume()
+			}
+			una := 0
+			checkSent := func(want []int) {
+				t.Helper()
+				var got []int
+				for v := c.GetPacketNonBlocking(); v != nil; v = c.GetPacketNonBlocking() {
+					h := header.TCP(header.IPv4(v.AsSlice()).Payload())
+					start, size := seqnum.Value(h.SequenceNumber()), len(h.Payload())
+					flags := h.Flags()
+					v.Release()
+					switch {
+					case size == 1 && start == seq(una)-1:
+						got = append(got, windowProbe)
+					case size == 0 && start == seq(segments) && flags.Contains(header.TCPFlagFin):
+						got = append(got, fin)
+					case size == mss && int(seq(0).Size(start))%mss == 0:
+						got = append(got, int(seq(0).Size(start))/mss)
+					default:
+						t.Fatalf("unexpected segment: %d bytes at offset %d", size, seq(0).Size(start))
+					}
+				}
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Fatalf("sent segments mismatch (-want +got):\n%s", diff)
+				}
+			}
+			write := func(n int) {
+				t.Helper()
+				if _, err := c.EP.Write(bytes.NewReader(make([]byte, n*mss)), tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write failed: %s", err)
+				}
+			}
+			// waitIdle advances the clock by d and checks that the endpoint did
+			// nothing before the last nanosecond.
+			waitIdle := func(d time.Duration) {
+				t.Helper()
+				clock.Advance(d - time.Nanosecond)
+				checkSent(nil)
+				if err := c.EP.LastError(); err != nil {
+					t.Fatalf("connection closed too early: %s", err)
+				}
+				clock.Advance(time.Nanosecond)
+			}
+
+			// Segment 0 gives RACK an RTT sample: it ignores the ACK of a
+			// retransmission that arrives earlier than the minimum RTT.
+			write(1)
+			checkSent([]int{0})
+			clock.Advance(tcp.MinSRTT)
+			una = 1
+			firstAck := ack{acked: una, rcvWnd: rcvWnd}
+			wantSent := []int{1, 2, 3}
+			if tc.zeroWindow {
+				firstAck.rcvWnd = 0
+				wantSent = nil
+			}
+			sendAck(firstAck)
+
+			userTimeout := tcpip.TCPUserTimeoutOption(tc.userTimeout)
+			if err := c.EP.SetSockOpt(&userTimeout); err != nil {
+				t.Fatalf("SetSockOpt(&%T(%s)) failed: %s", userTimeout, tc.userTimeout, err)
+			}
+			write(segments - una)
+			checkSent(wantSent)
+
+			for _, step := range tc.steps {
+				waitIdle(step.wait)
+				if step.ack != nil {
+					una = step.ack.acked
+					sendAck(*step.ack)
+				}
+				if step.shutdown {
+					if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
+						t.Fatalf("Shutdown failed: %s", err)
+					}
+				}
+				checkSent(step.wantSent)
+				if err := c.EP.LastError(); err != nil {
+					t.Fatalf("connection closed instead of sending %d: %s", step.wantSent, err)
+				}
+			}
+			waitIdle(tc.closeAfter)
+			checkSent(nil)
+			if diff := cmp.Diff(tcpip.Error(&tcpip.ErrTimeout{}), c.EP.LastError()); diff != "" {
+				t.Errorf("error at the user timeout mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestKeepaliveWithUserTimeout(t *testing.T) {
-	c := context.New(t, e2e.DefaultMTU)
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    clock,
+	})
 	defer c.Cleanup()
 
 	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
@@ -9705,6 +10012,7 @@ func TestKeepaliveWithUserTimeout(t *testing.T) {
 	ept.CheckReadError(t, &tcpip.ErrWouldBlock{})
 
 	// Now receive 1 keepalives, but don't ACK it.
+	clock.Advance(keepAliveIdle)
 	b := c.GetPacket()
 	defer b.Release()
 	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
@@ -9717,10 +10025,8 @@ func TestKeepaliveWithUserTimeout(t *testing.T) {
 		),
 	)
 
-	// Sleep for a little over the KeepAlive interval to make sure
-	// the timer has time to fire after the last ACK and close the
-	// close the socket.
-	time.Sleep(keepAliveInterval + keepAliveInterval/2)
+	// The next expiry of the keepalive timer closes the socket.
+	clock.Advance(keepAliveInterval)
 
 	// The connection should be closed with a timeout.
 	// Send an ACK to trigger a RST from the stack as the endpoint should
