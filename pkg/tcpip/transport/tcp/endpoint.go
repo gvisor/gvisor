@@ -3366,10 +3366,20 @@ func (e *Endpoint) rcvWndScaleForHandshake() int {
 	return FindWndScale(seqnum.Size(e.maxReceiveBufferSize()))
 }
 
+// timestampTooOld returns whether tsVal is more than slack ticks older than
+// RecentTS.
+func (e *Endpoint) timestampTooOld(tsVal uint32, slack int32) bool {
+	recent := e.recentTimestamp()
+	// Some peers send zero in the handshake and use a real clock afterwards, so
+	// a zero RecentTS says nothing about their clock. After 24 days, the clock
+	// can have wrapped around (RFC 7323 section 5.5).
+	return int32(recent-tsVal) > slack && recent != 0 && e.stack.Clock().NowMonotonic().Sub(e.recentTSTime) < 24*24*time.Hour
+}
+
 // updateRecentTimestamp updates the recent timestamp using the algorithm
 // described in https://tools.ietf.org/html/rfc7323#section-4.3
 func (e *Endpoint) updateRecentTimestamp(tsVal uint32, maxSentAck seqnum.Value, segSeq seqnum.Value) {
-	if e.SendTSOk && seqnum.Value(e.recentTimestamp()).LessThan(seqnum.Value(tsVal)) && segSeq.LessThanEq(maxSentAck) {
+	if e.SendTSOk && tsVal != e.recentTimestamp() && segSeq.LessThanEq(maxSentAck) && !e.timestampTooOld(tsVal, 0 /* slack */) {
 		e.setRecentTimestamp(tsVal)
 	}
 }

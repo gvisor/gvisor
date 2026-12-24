@@ -17,6 +17,7 @@ package tcp
 import (
 	"container/heap"
 	"math"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -575,6 +576,34 @@ func (r *receiver) handleRcvdSegmentClosing(s *segment, state EndpointState, clo
 	return false, nil
 }
 
+// failsPAWS returns whether the timestamp of s shows that s is an old duplicate
+// whose sequence number is only acceptable because sequence numbers wrapped
+// around (Protection Against Wrapped Sequences, RFC 7323 section 5).
+//
+// The peer's clock can go back by one tick, for example when it sends from more
+// than one CPU.
+//
+// +checklocks:r.ep.mu
+func (r *receiver) failsPAWS(s *segment) bool {
+	if !r.ep.SendTSOk || !s.parsedOptions.TS || !r.ep.timestampTooOld(s.parsedOptions.TSVal, 1 /* slack */) {
+		return false
+	}
+	// The network can change the order of two duplicate ACKs. The older one
+	// changes nothing except the SACK scoreboard, which loss recovery needs.
+	// Timestamps are usually in milliseconds.
+	//
+	// Linux also accepts an ACK with a smaller window, and ignores that window.
+	// The sender here stores the window of each ACK, so an old one must not get
+	// there.
+	snd := r.ep.snd
+	reorderedDupACK := s.logicalLen() == 0 &&
+		s.sequenceNumber == r.RcvNxt &&
+		s.ackNumber == snd.SndUna &&
+		s.window == snd.SndWnd &&
+		time.Duration(r.ep.recentTimestamp()-s.parsedOptions.TSVal)*time.Millisecond <= snd.RTO
+	return !reorderedDupACK
+}
+
 // handleRcvdSegment handles TCP segments directed at the connection managed by
 // r as they arrive. It is called by the protocol main loop.
 // +checklocks:r.ep.mu
@@ -592,15 +621,15 @@ func (r *receiver) handleRcvdSegment(s *segment) (drop bool, err tcpip.Error) {
 		duplicate = header.SACKBlock{Start: segSeq, End: segSeq.Add(min(s.logicalLen(), segSeq.Size(r.RcvNxt)))}
 	}
 
-	// If the sequence number range is outside the acceptable range, just
-	// send an ACK and stop further processing of the segment.
-	// This is according to RFC 793, page 68.
-	if !r.acceptable(segSeq, segLen) {
+	// If the sequence number range is outside the acceptable range, or the
+	// timestamp is too old, just send an ACK and stop further processing of the
+	// segment. This is according to RFC 793, page 68, and RFC 7323 section 5.3.
+	if !r.acceptable(segSeq, segLen) || r.failsPAWS(s) {
 		// A zero-window probe at RCV.NXT is not acceptable, but RFC 7323
 		// section 4.3 rule 2 still updates TS.Recent from it so the ACK
 		// echoes the probe's TSval.
-		if segSeq == r.RcvNxt && r.ep.SendTSOk && s.parsedOptions.TS {
-			r.ep.updateRecentTimestamp(s.parsedOptions.TSVal, r.ep.snd.MaxSentAck, segSeq)
+		if segSeq == r.RcvNxt {
+			r.ep.snd.updateRecentTimestamp(s)
 		}
 		if duplicate.Start != duplicate.End {
 			r.ep.snd.sendDSACK(duplicate)
@@ -721,7 +750,7 @@ func (r *receiver) handleTimeWaitSegment(s *segment) (resetTimeWait bool, newSyn
 	// on receiving RST, which is also default Linux behavior.
 	// On Linux the RST can be ignored by setting sysctl net.ipv4.tcp_rfc1337.
 	//
-	// As we do not yet support PAWS, we are being conservative in ignoring
+	// As we do not support PAWS in TIME_WAIT, we are being conservative in ignoring
 	// RSTs by default.
 	if s.flags.Contains(header.TCPFlagRst) {
 		return false, false
