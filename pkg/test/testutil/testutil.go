@@ -607,7 +607,8 @@ func WaitForHTTP(ip string, port int, timeout time.Duration) error {
 // fork, so a Reaper never sees such a child before it is in owned.
 var (
 	ownedMu sync.Mutex
-	owned   = make(map[int]struct{})
+	// +checklocks:ownedMu
+	owned = make(map[int]struct{})
 )
 
 // StartCmd starts cmd so that no Reaper reaps it. The caller must wait for
@@ -691,8 +692,11 @@ func RunTestsAsRoot(t *testing.T, tests ...string) {
 
 // Reaper reaps child processes, except those started by StartCmd.
 type Reaper struct {
-	// mu protects ch, which will be nil if the reaper is not running.
 	mu sync.Mutex
+
+	// ch is nil if the reaper is not running.
+	//
+	// +checklocks:mu
 	ch chan os.Signal
 }
 

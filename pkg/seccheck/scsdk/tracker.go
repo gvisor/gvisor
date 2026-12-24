@@ -121,7 +121,9 @@ type EnrichedExecveEvent struct {
 
 // ProcessTracker manages the lifecycle of process metadata across Seccheck events.
 type ProcessTracker struct {
-	mu        sync.RWMutex
+	mu sync.RWMutex
+
+	// +checklocks:mu
 	processes map[ProcessKey]*ProcessInfo
 }
 

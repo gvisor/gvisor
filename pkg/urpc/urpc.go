@@ -594,7 +594,7 @@ type Client struct {
 	//
 	// The pointer must be set at initialization and must not be replaced.
 	// The socket must be closed manually by calling Close.
-	Socket *unet.Socket
+	Socket *unet.Socket // +checklocksignore=may require checklocks annotation: The field is immutable; mu only serializes Call and Close.
 
 	// CheckFiles, if not nil, is called with the files of each call, possibly
 	// none, before they are sent. If it returns an error, the call is not sent
@@ -602,12 +602,12 @@ type Client struct {
 	// so it must not use the client.
 	//
 	// It must not be changed after the first call.
-	CheckFiles func([]*os.File) error
+	CheckFiles func([]*os.File) error // +checklocksignore=may require checklocks annotation: The field is set before the first call; mu serializes the calls that read it.
 
 	// OnLargeMessage, if not nil, is called when the reception of a result
 	// passes `largeMessageBytes`, before the rest of the result is
 	// received and decoded. Must be set before the first call.
-	OnLargeMessage func()
+	OnLargeMessage func() // +checklocksignore=may require checklocks annotation: The field is set before the first call; mu serializes the calls that invoke it.
 }
 
 // NewClient returns a new client.

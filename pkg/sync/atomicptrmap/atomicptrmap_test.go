@@ -331,7 +331,8 @@ type benchmarkableMap interface {
 // rwMutexMap implements benchmarkableMap for a RWMutex-protected Go map.
 type rwMutexMap struct {
 	mu sync.RWMutex
-	m  map[int64]*testValue
+	// +checklocks:mu
+	m map[int64]*testValue
 }
 
 func (m *rwMutexMap) Load(key int64) *testValue {

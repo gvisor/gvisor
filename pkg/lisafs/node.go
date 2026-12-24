@@ -93,7 +93,10 @@ type Node struct {
 	// is no longer owned by parent.
 	//
 	// linked is protected by parent.childrenMu.
-	linked bool
+	//
+	// TODO(gvisor.dev/issue/18960): Annotate linked. Its guard belongs to the
+	// Node whose set of children contains this Node.
+	linked bool // +checklocksignore=may require checklocks annotation: The guard is the childrenMu of parent, not of this Node.
 
 	controlFDsMu sync.Mutex
 

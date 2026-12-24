@@ -66,28 +66,37 @@ const (
 // CollectionStats contains statistics about the profiling metrics collection
 // process itself.
 type CollectionStats struct {
-	// mu protects the fields below.
 	mu sync.Mutex `json:"-"`
 
 	// CollectionRate is the rate at which the metrics are meant to be
 	// collected.
+	//
+	// +checklocks:mu
 	CollectionRateNanos uint64 `json:"collection_rate_nanos"`
 
 	// CheapStartNanos is the time at which the collector started in nanoseconds,
 	// as returned by CheapNowNano.
+	//
+	// +checklocks:mu
 	CheapStartNanos uint64 `json:"cheap_start_nanos"`
 
 	// CheapLastCollectionNanos is the time at which the last collection was
 	// meant to be performed, in nanoseconds as returned by CheapNowNano.
+	//
+	// +checklocks:mu
 	CheapLastCollectionNanos uint64 `json:"cheap_last_collection_nanos"`
 
 	// TotalSnapshots is the total number of snapshots successfully taken.
+	//
+	// +checklocks:mu
 	TotalSnapshots uint64 `json:"total_snapshots"`
 
 	// TotalSleepTimingError is the running sum of absolute difference in timing
 	// between when the collector was meant to start collecting a metric snapshot
 	// vs when it actually collected it. It should be divided by TotalSnapshots
 	// to get the average sleep timing error.
+	//
+	// +checklocks:mu
 	TotalSleepTimingErrorNanos uint64 `json:"total_sleep_timing_error_nanos"`
 
 	// TotalCollectionTimingError is the running sum of time spent doing actual
@@ -99,14 +108,20 @@ type CollectionStats struct {
 	// not actually being the case.
 	// It should be divided by TotalSnapshots to get the average
 	// per-collection-cycle collection timing error.
+	//
+	// +checklocks:mu
 	TotalCollectionTimingErrorNanos uint64 `json:"total_collection_timing_error_nanos"`
 
 	// NumBackoffSleeps is the number of times the collector had to back off
 	// because the writer was too slow.
+	//
+	// +checklocks:mu
 	NumBackoffSleeps uint64 `json:"num_backoff_sleeps"`
 
 	// TotalBackoffSleep is the running sum of time the collector had to back
 	// off because the writer was too slow.
+	//
+	// +checklocks:mu
 	TotalBackoffSleepNanos uint64 `json:"total_backoff_sleep_nanos"`
 }
 
