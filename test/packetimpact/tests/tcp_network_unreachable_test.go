@@ -58,6 +58,7 @@ func TestTCPSynSentUnreachable(t *testing.T) {
 			// Create the DUT and connection.
 			dut := testbench.NewDUT(t)
 			clientFD, clientPort := dut.CreateBoundSocket(t, unix.SOCK_STREAM|unix.SOCK_NONBLOCK, unix.IPPROTO_TCP, dut.Net.RemoteIPv4)
+			defer dut.Close(t, clientFD)
 			port := uint16(9001)
 			conn := dut.Net.NewTCPIPv4(t, testbench.TCP{SrcPort: &port, DstPort: &clientPort}, testbench.TCP{SrcPort: &clientPort, DstPort: &port})
 			defer conn.Close(t)
@@ -165,45 +166,57 @@ func TestTCPEstablishedUnreachable(t *testing.T) {
 // an ICMP destination unreachable message is sent in response to the initial
 // SYN.
 func TestTCPSynSentUnreachable6(t *testing.T) {
-	// Create the DUT and connection.
-	dut := testbench.NewDUT(t)
-	clientFD, clientPort := dut.CreateBoundSocket(t, unix.SOCK_STREAM|unix.SOCK_NONBLOCK, unix.IPPROTO_TCP, dut.Net.RemoteIPv6)
-	conn := dut.Net.NewTCPIPv6(t, testbench.TCP{DstPort: &clientPort}, testbench.TCP{SrcPort: &clientPort})
-	defer conn.Close(t)
+	for _, tt := range []struct {
+		desc      string
+		code      header.ICMPv6Code
+		wantErrno unix.Errno
+	}{
+		{desc: "net_unreachable", code: header.ICMPv6NetworkUnreachable, wantErrno: unix.ENETUNREACH},
+		{desc: "address_unreachable", code: header.ICMPv6AddressUnreachable, wantErrno: unix.EHOSTUNREACH},
+	} {
+		t.Run(tt.desc, func(t *testing.T) {
+			// Create the DUT and connection.
+			dut := testbench.NewDUT(t)
+			clientFD, clientPort := dut.CreateBoundSocket(t, unix.SOCK_STREAM|unix.SOCK_NONBLOCK, unix.IPPROTO_TCP, dut.Net.RemoteIPv6)
+			defer dut.Close(t, clientFD)
+			conn := dut.Net.NewTCPIPv6(t, testbench.TCP{DstPort: &clientPort}, testbench.TCP{SrcPort: &clientPort})
+			defer conn.Close(t)
 
-	// Bring the DUT to SYN-SENT state with a non-blocking connect.
-	sa := unix.SockaddrInet6{
-		Port:   int(conn.SrcPort()),
-		ZoneId: dut.Net.RemoteDevID,
-	}
-	sa.Addr = dut.Net.LocalIPv6.As16()
-	if _, err := dut.ConnectWithErrno(context.Background(), t, clientFD, &sa); err != unix.EINPROGRESS {
-		t.Errorf("got connect() = %v, want EINPROGRESS", err)
-	}
+			// Bring the DUT to SYN-SENT state with a non-blocking connect.
+			sa := unix.SockaddrInet6{
+				Port:   int(conn.SrcPort()),
+				ZoneId: dut.Net.RemoteDevID,
+			}
+			sa.Addr = dut.Net.LocalIPv6.As16()
+			if _, err := dut.ConnectWithErrno(context.Background(), t, clientFD, &sa); err != unix.EINPROGRESS {
+				t.Errorf("got connect() = %v, want EINPROGRESS", err)
+			}
 
-	// Get the SYN.
-	tcp, err := conn.Expect(t, &testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagSyn)}, time.Second)
-	if err != nil {
-		t.Fatalf("expected SYN: %s", err)
-	}
+			// Get the SYN.
+			tcp, err := conn.Expect(t, &testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagSyn)}, time.Second)
+			if err != nil {
+				t.Fatalf("expected SYN: %s", err)
+			}
 
-	// Send a host unreachable message.
-	icmpPayload := testbench.Layers{tcp.Prev(), tcp}
-	bytes, err := icmpPayload.ToBytes()
-	if err != nil {
-		t.Fatalf("got icmpPayload.ToBytes() = (_, %s), want = (_, nil)", err)
-	}
+			// Quote the SYN in a destination unreachable message.
+			icmpPayload := testbench.Layers{tcp.Prev(), tcp}
+			bytes, err := icmpPayload.ToBytes()
+			if err != nil {
+				t.Fatalf("got icmpPayload.ToBytes() = (_, %s), want = (_, nil)", err)
+			}
 
-	layers := conn.CreateFrame(t, nil)
-	layers[len(layers)-1] = &testbench.ICMPv6{
-		Type:    testbench.ICMPv6Type(header.ICMPv6DstUnreachable),
-		Code:    testbench.ICMPv6Code(header.ICMPv6NetworkUnreachable),
-		Payload: bytes,
-	}
-	conn.SendFrameStateless(t, layers)
+			layers := conn.CreateFrame(t, nil)
+			layers[len(layers)-1] = &testbench.ICMPv6{
+				Type:    testbench.ICMPv6Type(header.ICMPv6DstUnreachable),
+				Code:    testbench.ICMPv6Code(tt.code),
+				Payload: bytes,
+			}
+			conn.SendFrameStateless(t, layers)
 
-	if err := getConnectError(t, &dut, clientFD); err != unix.ENETUNREACH {
-		t.Errorf("got connect() = %v, want EHOSTUNREACH", err)
+			if err := getConnectError(t, &dut, clientFD); err != tt.wantErrno {
+				t.Errorf("got connect() = %v, want %v", err, tt.wantErrno)
+			}
+		})
 	}
 }
 
