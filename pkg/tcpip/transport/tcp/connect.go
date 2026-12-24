@@ -1144,7 +1144,6 @@ func (e *Endpoint) resetConnectionLocked(err tcpip.Error) {
 	// Don't purge read queues here. If there's buffered data, it's still allowed
 	// to be read.
 	e.purgeWriteQueue()
-	e.purgePendingRcvQueue()
 	e.cleanupLocked()
 	e.setEndpointState(StateError)
 }
@@ -1387,6 +1386,24 @@ func (e *Endpoint) handleSegmentLocked(s *segment) (cont bool, err tcpip.Error) 
 		}
 		if drop {
 			return true, nil
+		}
+
+		// The ACK of our FIN counts even if the receiver could not consume the
+		// segment, because it is above a gap. Without finSent, an ACK of data
+		// would be mistaken for an ACK of the FIN.
+		if e.snd.finSent && s.ackNumber == e.snd.SndNxt {
+			switch e.EndpointState() {
+			case StateFinWait1:
+				e.setEndpointState(StateFinWait2)
+				e.maybeStartFinWait2TimerLocked()
+				// Wake up a lingering close, which waits until our FIN
+				// is acknowledged.
+				e.waiterQueue.Notify(waiter.EventInternal)
+			case StateClosing:
+				e.setEndpointState(StateTimeWait)
+			case StateLastAck:
+				e.transitionToStateCloseLocked()
+			}
 		}
 
 		// Now check if the received segment has caused us to transition

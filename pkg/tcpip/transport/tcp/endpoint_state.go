@@ -162,7 +162,6 @@ func (e *Endpoint) closeEndpointAtRestore() {
 	e.purgeReadQueue()
 	if epState.connected() {
 		e.purgeWriteQueue()
-		e.purgePendingRcvQueue()
 		e.cleanupLocked()
 	}
 	e.state.Store(uint32(StateError))
