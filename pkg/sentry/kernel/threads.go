@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -389,64 +390,6 @@ func (ns *PIDNamespace) IDOfThreadGroup(tg *ThreadGroup) ThreadID {
 	return id
 }
 
-// pidNamespacedIDsLocked returns a PID-namespaced snapshot of thread IDs
-// for tg's PID namespace and every ancestor.
-//
-// Preconditions: tg.pidns.owner.mu must be locked (for reading or writing).
-func (tg *ThreadGroup) pidNamespacedIDsLocked() map[*PIDNamespace]ThreadID {
-	ids := make(map[*PIDNamespace]ThreadID)
-	for ns := tg.pidns; ns != nil; ns = ns.parent {
-		id, ok := ns.tgids[tg]
-		if !ok {
-			// If tg is visible in its own pid ns, it must be visible in all ancestors
-			// as per the pid ns invariant.
-			panic("thread group not visible in its own or an ancestor PID namespace")
-		}
-		ids[ns] = id
-	}
-	return ids
-}
-
-// PIDNamespacedIDs returns a snapshot mapping each PID namespace in which t's
-// thread group is visible (its PID namespace and every ancestor) to the thread
-// group's ID (PID) in that namespace.
-//
-// The returned map is intended to be indexed by a PID namespace to which the
-// caller holds a reference. Because the returned map does not hold references
-// on its own, the other keys in the map *MUST NOT* be dereferenced.
-//
-// Preconditions: t MUST not be reaped for the duration of this method.
-// Generally, t should be the current task from a syscall context.
-func (t *Task) PIDNamespacedIDs() map[*PIDNamespace]ThreadID {
-	tg := t.ThreadGroup()
-	tg.pidns.owner.mu.RLock()
-	defer tg.pidns.owner.mu.RUnlock()
-
-	return tg.pidNamespacedIDsLocked()
-}
-
-// PIDNamespacedIDs returns a snapshot mapping each PID namespace in which tid's
-// ThreadGroup is visible (tid's PID namespace and every ancestor) to tg's ID (PID)
-// in that namespace.
-//
-// tid is looked up in ns.
-//
-// The returned map is intended to be indexed by a PID namespace to which the
-// caller holds a reference. Because the returned map does not hold references
-// on its own, the other keys in the map *MUST NOT* be dereferenced.
-//
-// If no thread group tid exists in ns, the nil map is returned.
-func (ns *PIDNamespace) PIDNamespacedIDs(tid ThreadID) map[*PIDNamespace]ThreadID {
-	ns.owner.mu.RLock()
-	defer ns.owner.mu.RUnlock()
-	tg := ns.threadGroupWithIDLocked(tid)
-	if tg == nil {
-		return nil
-	}
-
-	return tg.pidNamespacedIDsLocked()
-}
-
 // Tasks returns a snapshot of the tasks in ns.
 func (ns *PIDNamespace) Tasks() []*Task {
 	return ns.TasksAppend(nil)
@@ -534,6 +477,10 @@ type threadGroupNode struct {
 	// Useful to avoid using locks when determining a thread group leader's own
 	// TID.
 	pidWithinNS atomicbitops.Int32
+
+	// ipcPID is the identity of the thread group, and can outlive it. ipcPID is
+	// immutable once the thread group has a leader.
+	ipcPID *ipc.PID
 
 	// eventQueue is notified whenever a event of interest to Task.Wait occurs
 	// in a child of this thread group, or a ptrace tracee of a task in this
@@ -664,6 +611,11 @@ func (tg *ThreadGroup) WithTaskSetRLock(f func()) {
 // If tg's leader is dead, ID returns 0.
 func (tg *ThreadGroup) ID() ThreadID {
 	return ThreadID(tg.pidWithinNS.Load())
+}
+
+// IPCPID returns the identity of tg. It is valid even after tg is reaped.
+func (tg *ThreadGroup) IPCPID() *ipc.PID {
+	return tg.ipcPID
 }
 
 // A taskNode defines the relationship between a task and the rest of the

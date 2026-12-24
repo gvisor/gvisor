@@ -126,12 +126,12 @@ type Queue struct {
 	// sendPID is the PID of the process that performed the last msgsnd.
 	//
 	// +checklocks:mu
-	sendPID int32
+	sendPID *ipc.PID
 
 	// receivePID is the PID of the process that performed the last msgrcv.
 	//
 	// +checklocks:mu
-	receivePID int32
+	receivePID *ipc.PID
 }
 
 // Message represents a message exchanged through a Queue via msgsnd(2) and
@@ -289,7 +289,7 @@ func (r *Registry) MsgInfo(ctx context.Context) *linux.MsgInfo {
 // +checklocksexclude:q.mu
 // +checklocksexclude:q.receivers.mu
 // +checklocksexclude:q.senders.mu
-func (q *Queue) Send(ctx context.Context, m Message, wait bool, pid int32) error {
+func (q *Queue) Send(ctx context.Context, m Message, wait bool, pid *ipc.PID) error {
 	// Try to perform a non-blocking send using queue.append. If EWOULDBLOCK
 	// is returned, start the blocking procedure. Otherwise, return normally.
 	creds := auth.CredentialsFromContext(ctx)
@@ -329,7 +329,7 @@ func (q *Queue) Send(ctx context.Context, m Message, wait bool, pid int32) error
 //
 // +checklocksexclude:q.mu
 // +checklocksexclude:q.receivers.mu
-func (q *Queue) push(ctx context.Context, m Message, creds *auth.Credentials, pid int32) error {
+func (q *Queue) push(ctx context.Context, m Message, creds *auth.Credentials, pid *ipc.PID) error {
 	if m.Type <= 0 {
 		return linuxerr.EINVAL
 	}
@@ -394,7 +394,7 @@ func (q *Queue) push(ctx context.Context, m Message, creds *auth.Credentials, pi
 // +checklocksexclude:q.mu
 // +checklocksexclude:q.receivers.mu
 // +checklocksexclude:q.senders.mu
-func (q *Queue) Receive(ctx context.Context, mType int64, maxSize uint64, flags, pid int32) (*Message, error) {
+func (q *Queue) Receive(ctx context.Context, mType int64, maxSize uint64, flags int32, pid *ipc.PID) (*Message, error) {
 	if maxSize > math.MaxInt64 {
 		return nil, linuxerr.EINVAL
 	}
@@ -435,7 +435,7 @@ func (q *Queue) Receive(ctx context.Context, mType int64, maxSize uint64, flags,
 //
 // +checklocksexclude:q.mu
 // +checklocksexclude:q.senders.mu
-func (q *Queue) pop(ctx context.Context, creds *auth.Credentials, mType int64, maxSize uint64, flags, pid int32) (*Message, error) {
+func (q *Queue) pop(ctx context.Context, creds *auth.Credentials, mType int64, maxSize uint64, flags int32, pid *ipc.PID) (*Message, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -603,6 +603,7 @@ func (q *Queue) stat(ctx context.Context, ats vfs.AccessTypes) (*linux.MsqidDS, 
 		return nil, linuxerr.EACCES
 	}
 
+	reader := ipc.PIDFromContext(ctx)
 	return &linux.MsqidDS{
 		MsgPerm: linux.IPCPerm{
 			Key:  uint32(q.obj.Key),
@@ -619,8 +620,8 @@ func (q *Queue) stat(ctx context.Context, ats vfs.AccessTypes) (*linux.MsqidDS, 
 		MsgCbytes: q.byteCount,
 		MsgQnum:   q.messageCount,
 		MsgQbytes: q.maxBytes,
-		MsgLspid:  q.sendPID,
-		MsgLrpid:  q.receivePID,
+		MsgLspid:  q.sendPID.SeenBy(reader),
+		MsgLrpid:  q.receivePID.SeenBy(reader),
 	}, nil
 }
 

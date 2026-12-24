@@ -20,3 +20,7 @@ type contextID int
 // We define it here because it's needed in several packages, and is not
 // possible to use otherwise without causing a circular dependency.
 const CtxIPCNamespace contextID = iota
+
+// CtxPID is the context.Value key used to retrieve the PID of the current
+// process.
+const CtxPID contextID = CtxIPCNamespace + 1

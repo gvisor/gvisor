@@ -247,6 +247,30 @@ TEST(ShmTest, IpcStat) {
   EXPECT_EQ(attr.shm_nattch, 0);
 }
 
+TEST(ShmTest, IpcStatPidsAcrossPidNamespaces) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+
+  const ShmSegment shm = ASSERT_NO_ERRNO_AND_VALUE(
+      Shmget(IPC_PRIVATE, kAllocSize, IPC_CREAT | 0600));
+
+  const pid_t child = ASSERT_NO_ERRNO_AND_VALUE(InForkedPidNamespace([&] {
+    void* addr = shmat(shm.id(), nullptr, 0);
+    TEST_PCHECK(addr != reinterpret_cast<void*>(-1));
+    TEST_PCHECK(shmdt(addr) == 0);
+
+    struct shmid_ds attr;
+    TEST_PCHECK(shmctl(shm.id(), IPC_STAT, &attr) == 0);
+    // The creator is not visible in the namespace of the child.
+    TEST_CHECK(attr.shm_cpid == 0);
+    TEST_CHECK(attr.shm_lpid == getpid());
+  }));
+
+  struct shmid_ds attr;
+  ASSERT_NO_ERRNO(Shmctl(shm.id(), IPC_STAT, &attr));
+  EXPECT_EQ(attr.shm_cpid, getpid());
+  EXPECT_EQ(attr.shm_lpid, child);
+}
+
 TEST(ShmTest, ShmStat) {
   // This test relies on the segment we create to be the first one on the
   // system, causing it to occupy slot 1. We can't reasonably expect this on a

@@ -16,6 +16,7 @@ package kernel
 
 import (
 	"fmt"
+	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -26,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -527,6 +529,12 @@ func (ts *TaskSet) assignTIDsLocked(t *Task) error {
 		return err
 	}
 	t.tg.pidWithinNS.Store(int32(t.tg.pidns.tgids[t.tg]))
+	if t.tg.leader == nil {
+		// New thread group.
+		for _, a := range slices.Backward(allocatedTIDs) {
+			t.tg.ipcPID = ipc.NewPID(t.tg.ipcPID, a.ns.inode.Ino(), int32(a.tid))
+		}
+	}
 	return nil
 }
 
