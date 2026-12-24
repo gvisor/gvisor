@@ -31,6 +31,7 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	fspb "gvisor.dev/gvisor/pkg/sentry/fscheckpoint/fscheckpoint_proto_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
@@ -1711,6 +1712,67 @@ func TestMultiContainerCheckpointRestoreJoinCgroupNamespace(t *testing.T) {
 	}
 	if got, want := cgroupNamespace(joined[0]), cgroupNamespace(restored[1]); got != want {
 		t.Errorf("new container is in cgroup namespace %q, want the restored container's %q", got, want)
+	}
+}
+
+// TestMultiContainerCheckpointRestoreCgroupV2Destroy checks that destroying a
+// restored container removes its cgroup.
+func TestMultiContainerCheckpointRestoreCgroupV2Destroy(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV2
+	setupTestRootDir(t, conf)
+
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("error chmoding file: %q, %v", dir, err)
+	}
+
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+	mnt := specs.Mount{Destination: "/sys/fs/cgroup", Type: "cgroup"}
+	podSpecs[1].Mounts = append(podSpecs[1].Mounts, mnt)
+	createSharedMount(mnt, "test-mount", podSpecs...)
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{}); err != nil {
+		t.Fatalf("error checkpointing: %v", err)
+	}
+
+	newIDs := []string{testutil.RandomContainerID(), testutil.RandomContainerID()}
+	podSpecs[1].Annotations[specutils.ContainerdSandboxIDAnnotation] = newIDs[0]
+	restored, cleanupRestored, err := restoreContainers(conf, podSpecs, newIDs, dir)
+	if err != nil {
+		t.Fatalf("error restoring containers: %v", err)
+	}
+	defer cleanupRestored()
+
+	readCgroup := func(path string) error {
+		_, err := restored[0].Sandbox.CgroupsReadControlFile(controlapi.CgroupControlFile{
+			Controller: "cgroup",
+			Path:       path,
+			Name:       "cgroup.controllers",
+		})
+		return err
+	}
+	// A restore does not rename the cgroup.
+	containerCgroup := "/" + ids[1]
+	if err := readCgroup(containerCgroup); err != nil {
+		t.Fatalf("error reading the restored container's cgroup: %v", err)
+	}
+	if err := restored[1].Destroy(); err != nil {
+		t.Fatalf("error destroying container: %v", err)
+	}
+	if err := readCgroup(containerCgroup); err == nil {
+		t.Errorf("the restored container's cgroup is still present after destroy")
+	}
+	if err := readCgroup("/"); err != nil {
+		t.Errorf("error reading the root cgroup after destroy: %v", err)
 	}
 }
 
