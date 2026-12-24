@@ -148,3 +148,69 @@ func TestAddressableEndpointStateDisabled(t *testing.T) {
 		})
 	}
 }
+
+func TestAddressableEndpointStateRestore(t *testing.T) {
+	var networkEP fakeNetworkEndpoint
+	if err := networkEP.Enable(); err != nil {
+		t.Fatalf("networkEP.Enable(): %s", err)
+	}
+	var s stack.AddressableEndpointState
+	s.Init(&networkEP, stack.AddressableEndpointStateOptions{})
+	defer s.Cleanup()
+
+	routeAddr := netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 0, 0, 1}), 32)
+	heldAddr := netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 0, 0, 2}), 32)
+	tempAddr := netip.AddrFrom4([4]byte{1, 0, 0, 3})
+	expiredAddr := netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 0, 0, 4}), 32)
+	acquire := func(addr netip.Addr) stack.AddressEndpoint {
+		return s.AcquireAssignedAddress(addr, true /* allowTemp */, stack.NeverPrimaryEndpoint, false /* readOnly */)
+	}
+
+	// Only the reference on heldAddr has a holder after restore.
+	if _, err := s.AddAndAcquirePermanentAddress(routeAddr, stack.AddressProperties{}); err != nil {
+		t.Fatalf("s.AddAndAcquirePermanentAddress(%s, {}): %s", routeAddr, err)
+	}
+	held, err := s.AddAndAcquirePermanentAddress(heldAddr, stack.AddressProperties{})
+	if err != nil {
+		t.Fatalf("s.AddAndAcquirePermanentAddress(%s, {}): %s", heldAddr, err)
+	}
+	if acquire(tempAddr) == nil {
+		t.Fatalf("failed to acquire temporary address %s", tempAddr)
+	}
+	if _, err := s.AddAndAcquirePermanentAddress(expiredAddr, stack.AddressProperties{}); err != nil {
+		t.Fatalf("s.AddAndAcquirePermanentAddress(%s, {}): %s", expiredAddr, err)
+	}
+	if err := s.RemovePermanentAddress(expiredAddr.Addr()); err != nil {
+		t.Fatalf("s.RemovePermanentAddress(%s): %s", expiredAddr.Addr(), err)
+	}
+
+	s.Restore([]stack.AddressEndpoint{held})
+
+	ep := acquire(expiredAddr.Addr())
+	if got, want := ep.GetKind(), stack.Temporary; got != want {
+		t.Errorf("got kind %d for expired address %s, want %d", got, expiredAddr.Addr(), want)
+	}
+	ep.DecRef()
+	if ep := s.AcquireAssignedAddress(tempAddr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); ep != nil {
+		t.Errorf("temporary address %s still exists after restore", tempAddr)
+	}
+	for _, tc := range []struct {
+		addr netip.Addr
+		// want is the kind of the address that is acquired after a removal. It
+		// is PermanentExpired if a reference kept the removed address.
+		want stack.AddressKind
+	}{
+		{addr: routeAddr.Addr(), want: stack.Temporary},
+		{addr: heldAddr.Addr(), want: stack.PermanentExpired},
+	} {
+		if err := s.RemovePermanentAddress(tc.addr); err != nil {
+			t.Fatalf("s.RemovePermanentAddress(%s): %s", tc.addr, err)
+		}
+		ep := acquire(tc.addr)
+		if got := ep.GetKind(); got != tc.want {
+			t.Errorf("got kind %d for removed address %s, want %d", got, tc.addr, tc.want)
+		}
+		ep.DecRef()
+	}
+	held.DecRef()
+}
