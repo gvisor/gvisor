@@ -1052,8 +1052,12 @@ func (e *Endpoint) sendEmptyRaw(flags header.TCPFlags, seq, ack seqnum.Value, rc
 //
 // +checklocks:e.mu
 func (e *Endpoint) currentSACKBlocks(flags header.TCPFlags) []header.SACKBlock {
-	if e.EndpointState() == StateEstablished && e.rcv.pendingRcvdSegments.Len() > 0 && flags.Contains(header.TCPFlagAck) {
-		return e.sack.Blocks[:e.sack.NumBlocks]
+	switch e.EndpointState() {
+	case StateEstablished, StateFinWait1, StateFinWait2:
+		// The peer can still send data.
+		if e.rcv.pendingRcvdSegments.Len() > 0 && flags.Contains(header.TCPFlagAck) {
+			return e.sack.Blocks[:e.sack.NumBlocks]
+		}
 	}
 	return nil
 }

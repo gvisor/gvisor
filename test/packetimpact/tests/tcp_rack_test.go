@@ -252,6 +252,92 @@ func getRTTAndRTO(t *testing.T, dut testbench.DUT, acceptFd int32) (rtt, rto tim
 	return time.Duration(info.RTT) * time.Microsecond, time.Duration(info.RTO) * time.Microsecond
 }
 
+// TestDSACKAboveGap checks the two SACK blocks described in RFC 2883 §4.1.3:
+// the duplicated data is reported first, followed by the queued range that
+// contains it. The cumulative ACK cannot advance until the gap is filled.
+func TestDSACKAboveGap(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		state uint32
+	}{
+		{name: "ESTABLISHED", state: linux.TCP_ESTABLISHED},
+		{name: "FIN-WAIT-1", state: linux.TCP_FIN_WAIT1},
+		{name: "FIN-WAIT-2", state: linux.TCP_FIN_WAIT2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dut, conn, fd, _ := createSACKConnection(t)
+			if !header.ParseSynOptions(conn.SynAck(t).Options, true /* isAck */).SACKPermitted {
+				t.Fatal("SYN-ACK did not permit SACK")
+			}
+			const stream = "abcdefghijklmnop"
+			base := *conn.LocalSeqNum(t)
+			// If ackNum is nil, acknowledge everything that the DUT sent.
+			var ackNum *uint32
+			if tt.state != linux.TCP_ESTABLISHED {
+				dut.Shutdown(t, fd, unix.SHUT_WR)
+				fin, err := conn.Expect(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagFin | header.TCPFlagAck)}, time.Second)
+				if err != nil {
+					t.Fatalf("waiting for FIN: %v", err)
+				}
+				if tt.state == linux.TCP_FIN_WAIT1 {
+					ackNum = fin.SeqNum
+				} else {
+					conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck)})
+				}
+			}
+			send := func(start, end int) {
+				t.Helper()
+				conn.Send(t, testbench.TCP{
+					SeqNum: testbench.Uint32(uint32(base.Add(seqnum.Size(start)))),
+					AckNum: ackNum,
+					Flags:  testbench.TCPFlags(header.TCPFlagAck),
+				}, &testbench.Payload{Bytes: []byte(stream[start:end])})
+			}
+			expectACK := func(next int, want ...header.SACKBlock) {
+				t.Helper()
+				ack, err := conn.Expect(t, testbench.TCP{
+					AckNum: testbench.Uint32(uint32(base.Add(seqnum.Size(next)))),
+					Flags:  testbench.TCPFlags(header.TCPFlagAck),
+				}, time.Second)
+				if err != nil {
+					t.Fatalf("waiting for ACK at offset %d: %v", next, err)
+				}
+				if got := header.ParseTCPOptions(ack.Options).SACKBlocks; !slices.Equal(got, want) {
+					t.Errorf("ACK at offset %d has SACK blocks %v, want %v (base %d)", next, got, want, base)
+				}
+			}
+			older := header.SACKBlock{Start: base.Add(8), End: base.Add(12)}
+			newer := header.SACKBlock{Start: base.Add(14), End: base.Add(16)}
+			send(8, 12)
+			expectACK(0, older)
+			if got := uint32(dut.GetSockOptTCPInfo(t, fd).State); got != tt.state {
+				t.Fatalf("TCP state = %d, want %d", got, tt.state)
+			}
+			send(8, 12)
+			expectACK(0, older, older)
+			send(9, 11)
+			expectACK(0, header.SACKBlock{Start: base.Add(9), End: base.Add(11)}, older)
+			send(14, 16)
+			expectACK(0, newer, older)
+			// The range that contains the duplicate moves to the front.
+			send(8, 12)
+			expectACK(0, older, older, newer)
+			send(0, 8)
+			expectACK(12, newer)
+			send(12, 14)
+			expectACK(len(stream))
+
+			// The application must receive the stream exactly once.
+			if got := dut.Recv(t, fd, int32(len(stream)), unix.MSG_WAITALL); string(got) != stream {
+				t.Errorf("recv = %q, want %q", got, stream)
+			}
+			if _, got, err := dut.RecvWithErrno(t.Context(), t, fd, 1, unix.MSG_DONTWAIT); err != unix.EAGAIN {
+				t.Errorf("recv after stream = %q, %v, want %v", got, err, unix.EAGAIN)
+			}
+		})
+	}
+}
+
 func sendAndReceive(t *testing.T, dut testbench.DUT, conn testbench.TCPIPv4, numPkts int, acceptFd int32, payloadSize int, sendACK bool) time.Time {
 	t.Helper()
 	seqNum1 := *conn.RemoteSeqNum(t)
