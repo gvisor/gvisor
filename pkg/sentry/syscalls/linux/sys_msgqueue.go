@@ -55,7 +55,6 @@ func Msgsnd(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	}
 
 	wait := flag&linux.IPC_NOWAIT != linux.IPC_NOWAIT
-	pid := int32(t.ThreadGroup().ID())
 
 	buf := linux.MsgBuf{
 		Text: make([]byte, size),
@@ -73,7 +72,7 @@ func Msgsnd(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		Type: int64(buf.Type),
 		Text: buf.Text,
 	}
-	return 0, nil, queue.Send(t, msg, wait, pid)
+	return 0, nil, queue.Send(t, msg, wait)
 }
 
 // Msgrcv implements msgrcv(2).
@@ -117,8 +116,7 @@ func receive(t *kernel.Task, id ipc.ID, mType int64, maxSize uint64, flags int32
 	if err != nil {
 		return nil, err
 	}
-	pid := int32(t.ThreadGroup().ID())
-	return queue.Receive(t, mType, maxSize, flags, pid)
+	return queue.Receive(t, mType, maxSize, flags)
 }
 
 // Msgctl implements msgctl(2).

@@ -126,12 +126,12 @@ type Queue struct {
 	// sendPID is the PID of the process that performed the last msgsnd.
 	//
 	// +checklocks:mu
-	sendPID int32
+	sendPID ipc.PID
 
 	// receivePID is the PID of the process that performed the last msgrcv.
 	//
 	// +checklocks:mu
-	receivePID int32
+	receivePID ipc.PID
 }
 
 // Message represents a message exchanged through a Queue via msgsnd(2) and
@@ -289,13 +289,13 @@ func (r *Registry) MsgInfo(ctx context.Context) *linux.MsgInfo {
 // +checklocksexclude:q.mu
 // +checklocksexclude:q.receivers.mu
 // +checklocksexclude:q.senders.mu
-func (q *Queue) Send(ctx context.Context, m Message, wait bool, pid int32) error {
+func (q *Queue) Send(ctx context.Context, m Message, wait bool) error {
 	// Try to perform a non-blocking send using queue.append. If EWOULDBLOCK
 	// is returned, start the blocking procedure. Otherwise, return normally.
 	creds := auth.CredentialsFromContext(ctx)
 
 	// Fast path: first attempt a non-blocking push.
-	if err := q.push(ctx, m, creds, pid); err != linuxerr.EWOULDBLOCK {
+	if err := q.push(ctx, m, creds); err != linuxerr.EWOULDBLOCK {
 		return err
 	}
 
@@ -313,7 +313,7 @@ func (q *Queue) Send(ctx context.Context, m Message, wait bool, pid int32) error
 	// Note: we need to check again before blocking the first time since space
 	// may have become available.
 	for {
-		if err := q.push(ctx, m, creds, pid); err != linuxerr.EWOULDBLOCK {
+		if err := q.push(ctx, m, creds); err != linuxerr.EWOULDBLOCK {
 			return err
 		}
 		if err := ctx.Block(ch); err != nil {
@@ -329,7 +329,7 @@ func (q *Queue) Send(ctx context.Context, m Message, wait bool, pid int32) error
 //
 // +checklocksexclude:q.mu
 // +checklocksexclude:q.receivers.mu
-func (q *Queue) push(ctx context.Context, m Message, creds *auth.Credentials, pid int32) error {
+func (q *Queue) push(ctx context.Context, m Message, creds *auth.Credentials) error {
 	if m.Type <= 0 {
 		return linuxerr.EINVAL
 	}
@@ -376,7 +376,7 @@ func (q *Queue) push(ctx context.Context, m Message, creds *auth.Credentials, pi
 
 	q.byteCount += uint64(len(m.Text))
 	q.messageCount++
-	q.sendPID = pid
+	q.sendPID = ipc.PIDFromContext(ctx)
 	q.sendTime = ktime.NowFromContext(ctx)
 
 	// Notify receivers about the new message.
@@ -394,14 +394,19 @@ func (q *Queue) push(ctx context.Context, m Message, creds *auth.Credentials, pi
 // +checklocksexclude:q.mu
 // +checklocksexclude:q.receivers.mu
 // +checklocksexclude:q.senders.mu
-func (q *Queue) Receive(ctx context.Context, mType int64, maxSize uint64, flags, pid int32) (*Message, error) {
+func (q *Queue) Receive(
+	ctx context.Context,
+	mType int64,
+	maxSize uint64,
+	flags int32,
+) (*Message, error) {
 	if maxSize > math.MaxInt64 {
 		return nil, linuxerr.EINVAL
 	}
 	creds := auth.CredentialsFromContext(ctx)
 
 	// Fast path: first attempt a non-blocking pop.
-	if msg, err := q.pop(ctx, creds, mType, maxSize, flags, pid); err != linuxerr.EWOULDBLOCK {
+	if msg, err := q.pop(ctx, creds, mType, maxSize, flags); err != linuxerr.EWOULDBLOCK {
 		return msg, err
 	}
 
@@ -419,7 +424,7 @@ func (q *Queue) Receive(ctx context.Context, mType int64, maxSize uint64, flags,
 	// Note: we need to check again before blocking the first time since a
 	// message may have become available.
 	for {
-		if msg, err := q.pop(ctx, creds, mType, maxSize, flags, pid); err != linuxerr.EWOULDBLOCK {
+		if msg, err := q.pop(ctx, creds, mType, maxSize, flags); err != linuxerr.EWOULDBLOCK {
 			return msg, err
 		}
 		if err := ctx.Block(ch); err != nil {
@@ -435,7 +440,13 @@ func (q *Queue) Receive(ctx context.Context, mType int64, maxSize uint64, flags,
 //
 // +checklocksexclude:q.mu
 // +checklocksexclude:q.senders.mu
-func (q *Queue) pop(ctx context.Context, creds *auth.Credentials, mType int64, maxSize uint64, flags, pid int32) (*Message, error) {
+func (q *Queue) pop(
+	ctx context.Context,
+	creds *auth.Credentials,
+	mType int64,
+	maxSize uint64,
+	flags int32,
+) (*Message, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
@@ -490,7 +501,7 @@ func (q *Queue) pop(ctx context.Context, creds *auth.Credentials, mType int64, m
 
 		q.byteCount -= uint64(len(msg.Text))
 		q.messageCount--
-		q.receivePID = pid
+		q.receivePID = ipc.PIDFromContext(ctx)
 		q.receiveTime = ktime.NowFromContext(ctx)
 
 		// Notify senders about available space.
@@ -603,6 +614,7 @@ func (q *Queue) stat(ctx context.Context, ats vfs.AccessTypes) (*linux.MsqidDS, 
 		return nil, linuxerr.EACCES
 	}
 
+	reader := ipc.PIDFromContext(ctx)
 	return &linux.MsqidDS{
 		MsgPerm: linux.IPCPerm{
 			Key:  uint32(q.obj.Key),
@@ -619,8 +631,8 @@ func (q *Queue) stat(ctx context.Context, ats vfs.AccessTypes) (*linux.MsqidDS, 
 		MsgCbytes: q.byteCount,
 		MsgQnum:   q.messageCount,
 		MsgQbytes: q.maxBytes,
-		MsgLspid:  q.sendPID,
-		MsgLrpid:  q.receivePID,
+		MsgLspid:  q.sendPID.SeenBy(reader),
+		MsgLrpid:  q.receivePID.SeenBy(reader),
 	}, nil
 }
 
