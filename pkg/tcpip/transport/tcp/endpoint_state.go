@@ -165,6 +165,7 @@ func (e *Endpoint) closeEndpointAtRestore() {
 		e.purgePendingRcvQueue()
 		e.cleanupLocked()
 	}
+	e.setHardErrorLocked(&tcpip.ErrConnectionAborted{})
 	e.state.Store(uint32(StateError))
 	e.closeNoShutdownLocked()
 	tcpip.DeleteDanglingEndpoint(e)

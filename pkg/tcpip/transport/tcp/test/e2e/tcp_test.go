@@ -364,8 +364,21 @@ func TestConnectICMPError(t *testing.T) {
 	waitFor("queued ICMP error", func() bool { return ep.SocketOptions().PeekErr() != nil })
 	resumeHandshake()
 	wg.Wait()
+	// The queued error keeps EventErr set after LastError returns the error.
+	const events = waiter.EventErr | waiter.EventHUp
+	for i, want := range []tcpip.Error{&tcpip.ErrHostUnreachable{}, nil} {
+		if d := cmp.Diff(want, ep.LastError()); d != "" {
+			t.Errorf("ep.LastError() call %d mismatch (-want +got):\n%s", i+1, d)
+		}
+		if got, want := ep.Readiness(events), waiter.EventMask(events); got != want {
+			t.Errorf("ep.Readiness(%#x) = %#x, want %#x", events, got, want)
+		}
+	}
 	sockErr := ep.SocketOptions().DequeueErr()
 	defer sockErr.Payload.Release()
+	if got, want := ep.Readiness(events), waiter.EventMask(waiter.EventHUp); got != want {
+		t.Errorf("ep.Readiness(%#x) without errors = %#x, want %#x", events, got, want)
+	}
 	if got, want := sockErr.Offender.Port, uint16(context.StackPort); got != want {
 		t.Errorf("ICMP error local port = %d, want %d", got, want)
 	}
@@ -378,14 +391,6 @@ func TestConnectICMPError(t *testing.T) {
 	syn := c.GetPacket()
 	defer syn.Release()
 	checker.IPv4(t, syn, checker.TCP(checker.TCPFlags(header.TCPFlagSyn)))
-
-	tcpEP := ep.(*tcp.Endpoint)
-	tcpEP.LockUser()
-	softError := tcpEP.LastErrorLocked()
-	tcpEP.UnlockUser()
-	if d := cmp.Diff(&tcpip.ErrHostUnreachable{}, softError); d != "" {
-		t.Errorf("ep.LastErrorLocked() mismatch (-want +got):\n%s", d)
-	}
 
 	select {
 	case <-notifyCh:
@@ -545,6 +550,9 @@ func TestHandshakeTimeoutConnectedCount(t *testing.T) {
 	case *tcpip.ErrTimeout:
 	default:
 		t.Fatalf("Connect didn't timeout: %v", err)
+	}
+	if err := c.EP.LastError(); err != nil {
+		t.Errorf("second LastError() = %s, want nil", err)
 	}
 	if got, want := c.Stack().Stats().TCP.CurrentConnected.Value(), uint64(0); got != want {
 		t.Fatalf("got stats.TCP.CurrentConnected.Value() = %d, want = %d", got, want)
