@@ -83,6 +83,10 @@ type segment struct {
 	// acked indicates if the segment has already been SACKed.
 	acked bool
 
+	// sackedOut indicates that the segment is SACKed and no longer counts in
+	// TCPSenderState.Outstanding.
+	sackedOut bool
+
 	// dataMemSize is the memory used by pkt initially. The value is used for
 	// memory accounting in the receive buffer instead of pkt.MemSize() because
 	// packet contents can be modified, so relying on the computed memory size
@@ -162,6 +166,9 @@ func (s *segment) clone() *segment {
 	t.rcvdTime = s.rcvdTime
 	t.xmitTime = s.xmitTime
 	t.xmitCount = s.xmitCount
+	t.acked = s.acked
+	t.sackedOut = s.sackedOut
+	t.lost = s.lost
 	t.ep = s.ep
 	t.qFlags = s.qFlags
 	t.dataMemSize = s.dataMemSize

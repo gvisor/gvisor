@@ -158,14 +158,15 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 //     RACK.fack is (selectively or cumulatively) acknowledged, it has been
 //     delivered out of order. The sender sets RACK.reord to TRUE if such segment
 //     is identified.
-func (rc *rackControl) detectReorder(seg *segment) {
+//
+// priorFACK is RACK.fack before the current ACK. One ACK can acknowledge
+// segments on both sides of a hole, which says nothing about their order.
+func (rc *rackControl) detectReorder(seg *segment, priorFACK seqnum.Value) {
 	endSeq := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
 	if rc.FACK.LessThan(endSeq) {
 		rc.FACK = endSeq
-		return
 	}
-
-	if endSeq.LessThan(rc.FACK) && seg.xmitCount == 1 {
+	if endSeq.LessThan(priorFACK) && seg.xmitCount == 1 {
 		rc.Reord = true
 	}
 }
@@ -375,7 +376,7 @@ func (rc *rackControl) updateRACKReorderWindow() {
 			return
 		}
 
-		if snd.SackedOut >= nDupAckThreshold {
+		if snd.sackedDupThreshold() {
 			rc.ReoWnd = 0
 			return
 		}
@@ -391,6 +392,31 @@ func (rc *rackControl) updateRACKReorderWindow() {
 	if srtt < rc.ReoWnd {
 		rc.ReoWnd = srtt
 	}
+}
+
+// sackedDupThreshold returns true if the peer selectively acknowledged at least
+// nDupAckThreshold packets of the data in flight.
+//
+// +checklocks:s.ep.mu
+func (s *sender) sackedDupThreshold() bool {
+	switch sacked := s.ep.scoreboard.Sacked(); {
+	case sacked == 0:
+		return false
+	case sacked > (nDupAckThreshold-1)*seqnum.Size(s.MaxPayloadSize):
+		return true
+	}
+	// Packets can be smaller than the MSS, so count them.
+	packets := 0
+	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
+		if !seg.acked {
+			continue
+		}
+		packets += s.pCount(seg, s.MaxPayloadSize)
+		if packets >= nDupAckThreshold {
+			return true
+		}
+	}
+	return false
 }
 
 func (rc *rackControl) exitRecovery() {

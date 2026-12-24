@@ -1222,3 +1222,136 @@ func TestMain(m *testing.M) {
 	refs.DoLeakCheck()
 	os.Exit(code)
 }
+
+// TestOutstandingAfterSACK tests that each acknowledged packet leaves the count
+// of outstanding packets exactly once, also if a SACK reported it before.
+func TestOutstandingAfterSACK(t *testing.T) {
+	type sackRange struct{ first, end int }
+	// A step writes packets or sends an ACK for all packets below ack.
+	type step struct {
+		// wait lets the reordering timer expire first.
+		wait  bool
+		write int
+		ack   int
+		sack  []sackRange
+	}
+	// The first of three packets is late. All packets fill the congestion window.
+	fullWindow := []step{{write: 3}, {write: 8}, {ack: 1, sack: []sackRange{{2, 4}}}, {ack: 4}}
+	for _, test := range []struct {
+		name     string
+		gso      bool
+		recovery tcpip.TCPRecovery
+		// The steps start after one acknowledged packet.
+		steps []step
+		// timeout is the number of steps before a retransmission timeout.
+		timeout int
+		// want is the number of packets that are still outstanding.
+		want int
+		// wantCwnd is zero if a loss limits the congestion window.
+		wantCwnd int
+	}{
+		{
+			name:     "late packet",
+			recovery: tcpip.TCPRACKLossDetection,
+			steps:    fullWindow,
+			wantCwnd: tcp.InitialCwnd + 4,
+			want:     8,
+		},
+		{
+			name:     "late packet of GSO segment",
+			gso:      true,
+			recovery: tcpip.TCPRACKLossDetection,
+			steps:    fullWindow,
+			wantCwnd: tcp.InitialCwnd + 4,
+			want:     8,
+		},
+		{
+			name:     "late packet without RACK",
+			steps:    fullWindow,
+			wantCwnd: tcp.InitialCwnd + 4,
+			want:     8,
+		},
+		{
+			name:     "retransmission in recovery that the ACK ends",
+			recovery: tcpip.TCPRACKLossDetection,
+			steps: []step{
+				{write: 3},
+				{ack: 1, sack: []sackRange{{3, 4}}},
+				{wait: true, write: 1},
+				{ack: 4},
+			},
+			want: 1,
+		},
+		{
+			name: "SACK after timeout",
+			steps: []step{
+				{write: 5},
+				{ack: 2},
+				{ack: 2, sack: []sackRange{{4, 5}}},
+				{ack: 3, sack: []sackRange{{4, 5}}},
+				{ack: 5},
+			},
+			timeout: 1,
+			want:    1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			states := make(chan tcp.TCPSenderState, 1)
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      mtu,
+				Clock:    clock,
+				Probe:    func(state *tcp.TCPEndpointState) { states <- state.Sender },
+			})
+			defer c.Cleanup()
+			c.SetGSOEnabled(test.gso)
+			e2e.SetStackSACKPermitted(t, c, true)
+			e2e.SetStackTCPRecovery(t, c, int(test.recovery))
+			e2e.CreateConnectedWithSACKAndTS(c)
+
+			data := make([]byte, 12*maxPayload)
+			for i := range data {
+				data[i] = byte(i)
+			}
+			seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			at := func(packets int) seqnum.Value { return c.IRS.Add(1 + seqnum.Size(packets*maxPayload)) }
+			var state tcp.TCPSenderState
+			written := 0
+			for i, step := range append([]step{{write: 1}, {ack: 1}}, test.steps...) {
+				if step.wait {
+					clock.Advance(time.Millisecond)
+				}
+				if step.write != 0 {
+					if _, err := c.EP.Write(bytes.NewReader(data[written*maxPayload:][:step.write*maxPayload]), tcpip.WriteOptions{}); err != nil {
+						t.Fatalf("Write failed: %s", err)
+					}
+					written += step.write
+					clock.Advance(time.Millisecond)
+				} else {
+					var blocks []header.SACKBlock
+					for _, r := range step.sack {
+						blocks = append(blocks, header.SACKBlock{Start: at(r.first), End: at(r.end)})
+					}
+					c.SendAckWithSACK(seq, step.ack*maxPayload, blocks)
+					state = <-states
+				}
+				if test.timeout != 0 && i == 1+test.timeout {
+					for sent := 1; sent < written; sent++ {
+						c.ReceiveAndCheckPacketWithOptions(data, sent*maxPayload, maxPayload, e2e.TSOptionSize)
+					}
+					clock.Advance(state.RTO)
+					c.ReceiveAndCheckPacketWithOptions(data, maxPayload, maxPayload, e2e.TSOptionSize)
+				} else if i == 0 {
+					c.ReceiveAndCheckPacketWithOptions(data, 0, maxPayload, e2e.TSOptionSize)
+				}
+			}
+			if got, want := state.Outstanding, test.want; got != want {
+				t.Errorf("outstanding packets = %d, want %d", got, want)
+			}
+			if got, want := state.SndCwnd, test.wantCwnd; want != 0 && got != want {
+				t.Errorf("congestion window = %d, want %d", got, want)
+			}
+		})
+	}
+}

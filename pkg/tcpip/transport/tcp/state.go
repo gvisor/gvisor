@@ -239,10 +239,6 @@ type TCPSenderState struct {
 	// acknowledged.
 	Outstanding int
 
-	// SackedOut is the number of packets which have been selectively
-	// acked.
-	SackedOut int
-
 	// SndWnd is the send window size in bytes.
 	SndWnd seqnum.Size
 

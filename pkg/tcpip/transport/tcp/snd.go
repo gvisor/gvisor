@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -412,7 +411,6 @@ func (s *sender) updateMaxPayloadSize(mtu, count int) {
 		m = 1
 	}
 
-	oldMSS := s.MaxPayloadSize
 	s.MaxPayloadSize = m
 	if s.ep.gso.Type != stack.GSONone {
 		s.ep.gso.MSS = uint16(m)
@@ -443,16 +441,11 @@ func (s *sender) updateMaxPayloadSize(mtu, count int) {
 			break
 		}
 
-		if nextSeg == s.writeNext && seg.payloadSize() > m {
+		if seg.payloadSize() > m {
 			// We found a segment exceeding the MTU. Rewind
 			// writeNext and try to retransmit it.
 			nextSeg = seg
-		}
-
-		if s.ep.SACKPermitted && s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
-			// Update sackedOut for new maximum payload size.
-			s.SackedOut -= s.pCount(seg, oldMSS)
-			s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
+			break
 		}
 	}
 
@@ -1162,7 +1155,11 @@ func (s *sender) sendData() {
 		}
 		if s.isAssignedSequenceNumber(seg) && s.ep.SACKPermitted && s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
 			// Move writeNext along so that we don't try and scan data that
-			// has already been SACKED.
+			// has already been SACKED. The retransmission timeout cleared
+			// Outstanding, and this segment is not added again.
+			if s.state == tcpip.RTORecovery {
+				seg.sackedOut = true
+			}
 			s.updateWriteNext(seg.Next())
 			continue
 		}
@@ -1186,7 +1183,6 @@ func (s *sender) enterRecovery() {
 	// We inflate the cwnd by 3 to account for the 3 packets which triggered
 	// the 3 duplicate ACKs and are now not in flight.
 	s.SndCwnd = s.Ssthresh + 3
-	s.SackedOut = 0
 	s.DupAckCount = 0
 	s.FastRecovery.First = s.SndUna
 	s.FastRecovery.Last = s.SndNxt - 1
@@ -1249,6 +1245,7 @@ func (s *sender) SetPipe() {
 		// With GSO each segment can be much larger than SMSS. So check the segment
 		// in SMSS sized ranges.
 		segEnd := s1.sequenceNumber.Add(seqnum.Size(s1.payloadSize()))
+		s1.sackedOut = true
 		for startSeq := s1.sequenceNumber; startSeq.LessThan(segEnd); startSeq = startSeq.Add(smss) {
 			endSeq := startSeq.Add(smss)
 			if segEnd.LessThan(endSeq) {
@@ -1266,6 +1263,7 @@ func (s *sender) SetPipe() {
 			if s.ep.scoreboard.IsSACKED(sb) {
 				continue
 			}
+			s1.sackedOut = false
 
 			// SetPipe():
 			//
@@ -1389,32 +1387,43 @@ func (s *sender) isDupAck(seg *segment) bool {
 // steps 2 and 3.
 //
 // +checklocks:s.ep.mu
-func (s *sender) walkSACK(rcvdSeg *segment, hasDSACK bool) {
-	s.rc.setDSACKSeen(hasDSACK)
-	sackBlocks := rcvdSeg.parsedOptions.SACKBlocks
-	if hasDSACK {
-		sackBlocks = sackBlocks[1:]
-	}
-	if len(sackBlocks) == 0 {
-		return
-	}
-
+func (s *sender) walkSACK(rcvdSeg *segment, sackBlocks []header.SACKBlock, priorFACK seqnum.Value) {
 	// Sort the SACK blocks. The first block is the most recent unacked
-	// block. The following blocks can be in arbitrary order.
-	sackBlocks = slices.Clone(sackBlocks)
-	sort.Slice(sackBlocks, func(i, j int) bool {
-		return sackBlocks[j].Start.LessThan(sackBlocks[i].Start)
+	// block. The following blocks can be in arbitrary order. The loop below
+	// walks the segments only once, in sequence order.
+	slices.SortFunc(sackBlocks, func(a, b header.SACKBlock) int {
+		return int(int32(a.Start - b.Start))
 	})
 
 	seg := s.writeList.Front()
 	for _, sb := range sackBlocks {
 		for seg != nil && seg.sequenceNumber.LessThan(sb.End) && seg.xmitCount != 0 {
-			if sb.Start.LessThanEq(seg.sequenceNumber) && !seg.acked {
-				s.rc.update(seg, rcvdSeg)
-				s.rc.detectReorder(seg)
-				seg.acked = true
-				s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
+			segEnd := seg.sackBlock().End
+			if seg.acked || segEnd.LessThanEq(sb.Start) {
+				seg = seg.Next()
+				continue
 			}
+			// With GSO, a segment can contain many packets. Split it where the
+			// block starts and ends, so that each segment is SACKed completely
+			// or not at all. Split only between packets, so that there are
+			// never more segments than packets.
+			if seg.sequenceNumber.LessThan(sb.Start) {
+				packets := (int(seg.sequenceNumber.Size(sb.Start))-1)/s.MaxPayloadSize + 1
+				s.splitSeg(seg, packets*s.MaxPayloadSize)
+				seg = seg.Next()
+				continue
+			}
+			if sb.End.LessThan(segEnd) {
+				packets := int(seg.sequenceNumber.Size(sb.End)) / s.MaxPayloadSize
+				if packets == 0 {
+					// The next block can cover a later part of the segment.
+					break
+				}
+				s.splitSeg(seg, packets*s.MaxPayloadSize)
+			}
+			s.rc.update(seg, rcvdSeg)
+			s.rc.detectReorder(seg, priorFACK)
+			seg.acked = true
 			seg = seg.Next()
 		}
 	}
@@ -1577,6 +1586,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		s.ep.updateRecentTimestamp(rcvdSeg.parsedOptions.TSVal, s.MaxSentAck, rcvdSeg.sequenceNumber)
 	}
 
+	priorFACK := s.rc.FACK
 	// Insert SACKBlock information into our scoreboard.
 	hasDSACK := false
 	if s.ep.SACKPermitted {
@@ -1588,20 +1598,29 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			n := max(1, uint64(block.End-block.Start)/uint64(s.MaxPayloadSize))
 			s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(n)
 		}
-		for _, sb := range rcvdSeg.parsedOptions.SACKBlocks {
-			// Only insert the SACK block if the following holds
+		var validBlocks [header.TCPMaxSACKBlocks]header.SACKBlock
+		sackBlocks := validBlocks[:0]
+		for i, sb := range rcvdSeg.parsedOptions.SACKBlocks {
+			if hasDSACK && i == 0 {
+				continue
+			}
+			// Only use the SACK block if the following holds
 			// true:
 			//  * SACK block acks data after the ack number in the
 			//    current segment.
 			//  * SACK block represents a sequence
 			//    between sndUna and sndNxt (i.e. data that is
 			//    currently unacked and in-flight).
-			//  * SACK block that has not been SACKed already.
+			//  * SACK block is not empty or reversed.
 			//
 			// NOTE: This check specifically excludes DSACK blocks
 			// which have start/end before sndUna and are used to
 			// indicate spurious retransmissions.
-			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
+			if !rcvdSeg.ackNumber.LessThan(sb.Start) || !s.SndUna.LessThan(sb.Start) || !sb.Start.LessThan(sb.End) || !sb.End.LessThanEq(s.SndNxt) {
+				continue
+			}
+			sackBlocks = append(sackBlocks, sb)
+			if !s.ep.scoreboard.IsSACKED(sb) {
 				s.ep.scoreboard.Insert(sb)
 				rcvdSeg.hasNewSACKInfo = true
 			}
@@ -1621,7 +1640,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		//		RACK.fack, then the corresponding packet has been
 		//		reordered and RACK.reord is set to TRUE.
 		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
-			s.walkSACK(rcvdSeg, hasDSACK)
+			s.rc.setDSACKSeen(hasDSACK)
+			s.walkSACK(rcvdSeg, sackBlocks, priorFACK)
 		}
 		s.SetPipe()
 	}
@@ -1634,6 +1654,14 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// this fast recovery session.
 		if (ack-1).InRange(s.SndUna, s.SndNxt) && s.FastRecovery.Last.LessThan(ack) {
 			s.leaveRecovery()
+			// SetPipe does not count each segment once: a lost one can
+			// count zero times, and a retransmitted one twice.
+			s.Outstanding = 0
+			for seg := s.writeList.Front(); seg != nil && seg != s.writeNext; seg = seg.Next() {
+				if !seg.sackedOut {
+					s.Outstanding += s.pCount(seg, s.MaxPayloadSize)
+				}
+			}
 		}
 	} else {
 		// Detect loss by counting the duplicates and enter recovery.
@@ -1722,7 +1750,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 				prevCount := s.pCount(seg, s.MaxPayloadSize)
 				seg.TrimFront(ackLeft)
 				seg.sequenceNumber.UpdateForward(ackLeft)
-				s.Outstanding -= prevCount - s.pCount(seg, s.MaxPayloadSize)
+				if !seg.sackedOut {
+					s.Outstanding -= prevCount - s.pCount(seg, s.MaxPayloadSize)
+				}
 				break
 			}
 
@@ -1733,18 +1763,15 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			// Update the RACK fields if SACK is enabled.
 			if s.ep.SACKPermitted && !seg.acked && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
 				s.rc.update(seg, rcvdSeg)
-				s.rc.detectReorder(seg)
+				s.rc.detectReorder(seg, priorFACK)
 			}
 
 			s.writeList.Remove(seg)
 
-			// If SACK is enabled then only reduce outstanding if
-			// the segment was not previously SACKED as these have
-			// already been accounted for in SetPipe().
-			if !s.ep.SACKPermitted || !s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
+			// A segment leaves Outstanding only once. Without a recovery,
+			// that is here also for a SACKed segment.
+			if !seg.sackedOut {
 				s.Outstanding -= s.pCount(seg, s.MaxPayloadSize)
-			} else {
-				s.SackedOut -= s.pCount(seg, s.MaxPayloadSize)
 			}
 			seg.DecRef()
 			ackLeft -= datalen
@@ -1849,6 +1876,7 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 	seg.xmitTime = s.ep.stack.Clock().NowMonotonic()
 	seg.xmitCount++
 	seg.lost = false
+	seg.sackedOut = false
 
 	err := s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber)
 
