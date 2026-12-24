@@ -89,6 +89,8 @@ type lockState struct {
 
 // valueIDAllocator allocates deterministic unique numbers for SSA values.
 type valueIDAllocator struct {
+	// root's parameters already have unique names in the initial lock state.
+	root *ssa.Function
 	mu   sync.Mutex
 	ids  map[ssa.Value]uint64
 	next uint64
@@ -463,6 +465,12 @@ func (l *lockState) intersect(other *lockState) {
 		return !ok || info.exclusive != otherInfo.exclusive
 	})
 	maps.DeleteFunc(l.aliases, func(key, value string) bool { return other.aliases[key] != value })
+	l.intersectValues(other)
+}
+
+// intersectValues retains the known values shared by both paths.
+func (l *lockState) intersectValues(other *lockState) {
+	l.modify()
 	maps.DeleteFunc(l.bindings, func(key, value ssa.Value) bool { return other.bindings[key] != value })
 	// Once any memory facts disagree, missing entries cannot mean untouched
 	// initial contents. Cached reads that agree remain valid across the join.
@@ -610,6 +618,11 @@ func (l *lockState) valueAndObject(v ssa.Value) (string, types.Object) {
 	v = l.bound(v)
 	switch x := v.(type) {
 	case *ssa.Parameter:
+		// An unbound callback parameter is not a caller parameter with
+		// the same name. Explicit argument bindings were followed above.
+		if l.valueIDs != nil && x.Parent() != l.valueIDs.root {
+			return fmt.Sprintf("{param:%s#%d}", x.Name(), l.valueIDs.idFor(x)), x.Object()
+		}
 		return fmt.Sprintf("{param:%s}", x.Name()), x.Object()
 	case *ssa.Global:
 		return globalLockKey(x.Pkg.Pkg.Path(), x.Name()), x.Object()
