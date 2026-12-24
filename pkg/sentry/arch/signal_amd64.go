@@ -86,6 +86,18 @@ type UContext64 struct {
 	Sigset   linux.SignalSet
 }
 
+// RecordFault records the cause of a fault that raises a signal, as Linux's
+// trap handlers set thread.trap_nr. The signal frames that follow report it in
+// Trapno. pageFault is true if the fault was a page fault. The sentry does not
+// know the other vectors yet (gvisor.dev/issue/159), so they are recorded as
+// 0.
+func (c *Context64) RecordFault(pageFault bool) {
+	c.trapNo = 0
+	if pageFault {
+		c.trapNo = linux.X86_TRAP_PF
+	}
+}
+
 // SignalSetup implements Context.SignalSetup. (Compare to Linux's
 // arch/x86/kernel/signal.c:__setup_rt_frame().)
 func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.SignalInfo, alt *linux.SignalStack, sigset linux.SignalSet, featureSet cpuid.FeatureSet) error {
@@ -143,13 +155,16 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 		uc.Flags |= _UC_FP_XSTATE
 	}
 
-	// TODO(gvisor.dev/issue/159): Set SignalContext64.Err, Trapno, and Cr2
-	// based on the fault that caused the signal. For now, leave Err and
-	// Trapno unset and assume CR2 == info.Addr() for SIGSEGVs and
-	// SIGBUSes.
+	// TODO(gvisor.dev/issue/159): Set SignalContext64.Err and Cr2 based on
+	// the fault that caused the signal. For now, leave Err unset and assume
+	// CR2 == info.Addr() for SIGSEGVs and SIGBUSes.
 	if linux.Signal(info.Signo) == linux.SIGSEGV || linux.Signal(info.Signo) == linux.SIGBUS {
 		uc.MContext.Cr2 = info.Addr()
 	}
+	// As Linux does, report the vector of the last fault. Some applications,
+	// such as SQL Server's SQLPAL, read it to tell a page fault that they
+	// handle from a fatal fault (gvisor.dev/issue/11112).
+	uc.MContext.Trapno = c.trapNo
 
 	// "... the value (%rsp+8) is always a multiple of 16 (...) when
 	// control is transferred to the function entry point." - AMD64 ABI
