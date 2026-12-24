@@ -17,7 +17,6 @@
 package control
 
 import (
-	"maps"
 	"math"
 	"time"
 
@@ -30,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/ipc"
 	"gvisor.dev/gvisor/pkg/sentry/socket"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -50,9 +50,8 @@ type SCMCredentials interface {
 type scmCredentials struct {
 	// Add any new fields here to scmCredentials.Equals().
 
-	// pids snapshots the peer's PID in every PID namespace in which it is
-	// visible, captured when the credentials were created.
-	pids map[*kernel.PIDNamespace]kernel.ThreadID
+	// pid identifies the peer.
+	pid ipc.PID
 
 	kuid auth.KUID
 	kgid auth.KGID
@@ -73,17 +72,17 @@ func NewSCMCredentials(t *kernel.Task, cred linux.ControlMessageCredentials) (SC
 	if kernel.ThreadID(cred.PID) != t.ThreadGroup().ID() && !t.HasCapabilityIn(linux.CAP_SYS_ADMIN, t.PIDNamespace().UserNamespace()) {
 		return nil, linuxerr.EPERM
 	}
-	namespacedIDs := t.PIDNamespace().PIDNamespacedIDs(kernel.ThreadID(cred.PID))
-	if namespacedIDs == nil {
+	tg := t.PIDNamespace().ThreadGroupWithID(kernel.ThreadID(cred.PID))
+	if tg == nil {
 		return nil, linuxerr.ESRCH
 	}
-	return &scmCredentials{namespacedIDs, kuid, kgid}, nil
+	return &scmCredentials{tg.IPCPID(), kuid, kgid}, nil
 }
 
 // Equals implements transport.CredentialsControlMessage.Equals.
 func (c *scmCredentials) Equals(oc transport.CredentialsControlMessage) bool {
 	if oc, _ := oc.(*scmCredentials); oc != nil {
-		return c.kuid == oc.kuid && c.kgid == oc.kgid && maps.Equal(c.pids, oc.pids)
+		return c.kuid == oc.kuid && c.kgid == oc.kgid && c.pid == oc.pid
 	}
 	return false
 }
@@ -170,10 +169,8 @@ func (c *scmCredentials) Credentials(t *kernel.Task) (kernel.ThreadID, auth.UID,
 	// corresponding values as per the receiving process's user and group ID
 	// mappings." - user_namespaces(7)
 	//
-	// If t.PIDNamespace() is not present in c.pids, that means the peer
-	// is not visible to the caller's PID namespace. In this case, returning
-	// 0 is appropriate.
-	pid := c.pids[t.PIDNamespace()]
+	// The PID is 0 if the peer is not visible in t's PID namespace.
+	pid := kernel.ThreadID(c.pid.SeenBy(t.ThreadGroup().IPCPID()))
 	uid := c.kuid.In(t.UserNamespace()).OrOverflow()
 	gid := c.kgid.In(t.UserNamespace()).OrOverflow()
 
@@ -647,7 +644,7 @@ func MakeCreds(t *kernel.Task) SCMCredentials {
 		return nil
 	}
 	tcred := t.Credentials()
-	return &scmCredentials{t.PIDNamespacedIDs(), tcred.EffectiveKUID, tcred.EffectiveKGID}
+	return &scmCredentials{t.ThreadGroup().IPCPID(), tcred.EffectiveKUID, tcred.EffectiveKGID}
 }
 
 // New creates default control messages if needed.

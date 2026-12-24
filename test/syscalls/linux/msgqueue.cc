@@ -35,6 +35,7 @@
 #include "absl/time/time.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/signal_util.h"
@@ -831,6 +832,43 @@ TEST(MsgqueueTest, MsgCtlIpcStat) {
   EXPECT_EQ(ds.msg_qbytes, msgMnb);
   EXPECT_EQ(ds.msg_lspid, pid);
   EXPECT_EQ(ds.msg_lrpid, pid);
+}
+
+// Test the PIDs in IPC_STAT when the processes are in different PID namespaces.
+TEST(MsgqueueTest, MsgCtlIpcStatPidsAcrossPidNamespaces) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+
+  Queue queue = ASSERT_NO_ERRNO_AND_VALUE(Msgget(IPC_PRIVATE, 0600));
+
+  const pid_t sender = ASSERT_NO_ERRNO_AND_VALUE(InForkedPidNamespace([&] {
+    msgbuf buf = {
+        .mtype = 1,
+        .mtext = "A message.",
+    };
+    TEST_PCHECK(msgsnd(queue.get(), &buf, sizeof(buf.mtext), 0) == 0);
+
+    struct msqid_ds ds;
+    TEST_PCHECK(msgctl(queue.get(), IPC_STAT, &ds) == 0);
+    TEST_CHECK(ds.msg_lspid == getpid());
+    TEST_CHECK(ds.msg_lrpid == 0);
+  }));
+
+  const pid_t receiver = ASSERT_NO_ERRNO_AND_VALUE(InForkedPidNamespace([&] {
+    msgbuf buf;
+    TEST_PCHECK(msgrcv(queue.get(), &buf, sizeof(buf.mtext), 0, 0) ==
+                sizeof(buf.mtext));
+
+    struct msqid_ds ds;
+    TEST_PCHECK(msgctl(queue.get(), IPC_STAT, &ds) == 0);
+    // The sender is not visible in the namespace of the receiver.
+    TEST_CHECK(ds.msg_lspid == 0);
+    TEST_CHECK(ds.msg_lrpid == getpid());
+  }));
+
+  struct msqid_ds ds;
+  ASSERT_THAT(msgctl(queue.get(), IPC_STAT, &ds), SyscallSucceeds());
+  EXPECT_EQ(ds.msg_lspid, sender);
+  EXPECT_EQ(ds.msg_lrpid, receiver);
 }
 
 // Test msgctl with IPC_STAT option on a write-only queue.

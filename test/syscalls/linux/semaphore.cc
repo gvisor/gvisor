@@ -41,6 +41,7 @@
 #include "absl/time/time.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/test_util.h"
@@ -571,6 +572,36 @@ TEST(SemaphoreTest, SemCtlGetPidFork) {
               SyscallSucceedsWithValue(child_pid));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << " status " << status;
+
+  // The PID remains after the child is reaped.
+  EXPECT_THAT(semctl(sem.get(), 0, GETPID),
+              SyscallSucceedsWithValue(child_pid));
+}
+
+TEST(SemaphoreTest, SemCtlGetPidAcrossPidNamespaces) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+
+  AutoSem sem(semget(IPC_PRIVATE, 1, 0600 | IPC_CREAT));
+  ASSERT_THAT(sem.get(), SyscallSucceeds());
+  ASSERT_THAT(semctl(sem.get(), 0, SETVAL, 0), SyscallSucceeds());
+
+  const pid_t child = ASSERT_NO_ERRNO_AND_VALUE(InForkedPidNamespace([&] {
+    // This process is not visible in the namespace of the child.
+    TEST_PCHECK(semctl(sem.get(), 0, GETPID) == 0);
+
+    struct sembuf increment = {
+        .sem_num = 0,
+        .sem_op = 1,
+        .sem_flg = 0,
+    };
+    TEST_PCHECK(semop(sem.get(), &increment, 1) == 0);
+    TEST_PCHECK(semctl(sem.get(), 0, GETPID) == getpid());
+  }));
+  EXPECT_THAT(semctl(sem.get(), 0, GETPID), SyscallSucceedsWithValue(child));
+
+  // Both children are PID 1, but in different namespaces.
+  ASSERT_NO_ERRNO(InForkedPidNamespace(
+      [&] { TEST_PCHECK(semctl(sem.get(), 0, GETPID) == 0); }));
 }
 
 TEST(SemaphoreTest, SemIpcSet) {
