@@ -102,8 +102,11 @@ def with_test_requirements(kwargs, requirements = None, privileged = False):
         # https://github.com/buildbuddy-io/buildbuddy/blob/662525e20/server/util/platform/platform.go#L188-L191
         props["test.network-enable-ipv6"] = "true"
 
+        # LINT.IfChange
         # The VM runs only this test action, so the test runner may let
         # native tests keep the VM's root user.
         # https://www.buildbuddy.io/docs/rbe-platforms/#action-command-modification
         props["test.env-overrides"] = "GVISOR_TEST_DEDICATED_KERNEL=1"
+        # LINT.ThenChange(../../runsc/cgroup/memory_limit_test.go)
+
     return kwargs | {"exec_properties": props | kwargs.get("exec_properties", {})}
