@@ -23,7 +23,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -53,13 +52,6 @@ func TestPrefixFromIPNetMappedAddress(t *testing.T) {
 			t.Fatalf("prefixFromIPNet = (%v, nil), want an error for an IPv6 mapped prefix", got)
 		}
 	})
-}
-
-func init() {
-	// Reserve the initial thread for main so namespace tests use threads that
-	// can exit if namespace restoration fails. Locking during init pins main
-	// to this thread: https://pkg.go.dev/runtime#LockOSThread.
-	runtime.LockOSThread()
 }
 
 func fdbasedLinkEqual(a, b sentryapi.FDBasedLink) bool {
@@ -129,89 +121,6 @@ func loopbackLinksEqual(a, b []sentryapi.LoopbackLink) bool {
 		}
 	}
 	return true
-}
-
-func requireRoot(t *testing.T) {
-	t.Helper()
-	if os.Getuid() != 0 {
-		t.Skip("Skipping integration test: must run as root")
-	}
-}
-
-func setupTestNamespace(t *testing.T) {
-	t.Helper()
-
-	// Network namespaces are per-thread. Pin before saving or changing one.
-	runtime.LockOSThread()
-	restoreFailed := false
-	t.Cleanup(func() {
-		if !restoreFailed {
-			runtime.UnlockOSThread()
-		}
-	})
-	origNs, err := unix.Open("/proc/thread-self/ns/net", unix.O_RDONLY, 0)
-	if err != nil {
-		t.Fatalf("Failed to get current netns: %v", err)
-	}
-
-	t.Cleanup(func() { unix.Close(origNs) })
-
-	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
-		t.Fatalf("Failed to unshare netns: %v", err)
-	}
-
-	t.Cleanup(func() {
-		if err := unix.Setns(origNs, unix.CLONE_NEWNET); err != nil {
-			// Let the test goroutine exit with the thread locked rather than
-			// returning a thread in the wrong namespace to the runtime.
-			restoreFailed = true
-			t.Errorf("Failed to restore original netns: %v", err)
-		}
-	})
-}
-
-func createVethPair(t *testing.T, name string) netlink.Link {
-	t.Helper()
-
-	veth := &netlink.Veth{
-		LinkAttrs: netlink.LinkAttrs{
-			Name: name,
-		},
-		PeerName: name + "-peer",
-	}
-
-	if err := netlink.LinkAdd(veth); err != nil {
-		t.Fatalf("Failed to create veth pair: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := netlink.LinkDel(veth); err != nil {
-			t.Errorf("Failed to delete veth pair: %v", err)
-		}
-	})
-
-	link, err := netlink.LinkByName(name)
-	if err != nil {
-		t.Fatalf("Failed to get veth link: %v", err)
-	}
-	return link
-}
-
-func setupVethInterface(t *testing.T, name string, prefix netip.Prefix) netlink.Link {
-	t.Helper()
-
-	setupTestNamespace(t)
-	link := createVethPair(t, name)
-
-	if err := netlink.LinkSetUp(link); err != nil {
-		t.Fatalf("Failed to bring up interface: %v", err)
-	}
-
-	addr := &netlink.Addr{IPNet: prefixIPNet(prefix)}
-	if err := netlink.AddrAdd(link, addr); err != nil {
-		t.Fatalf("Failed to add address: %v", err)
-	}
-
-	return link
 }
 
 func addRoute(t *testing.T, dst netip.Prefix, gw netip.Addr) {
@@ -599,6 +508,196 @@ func TestCollectLinksAndRoutes_MultipleInterfaces(t *testing.T) {
 	if !loopbackLinksEqual(args.LoopbackLinks, defaultLoopbackLinks()) {
 		t.Errorf("LoopbackLinks mismatch:\ngot  %+v\nwant %+v", args.LoopbackLinks, defaultLoopbackLinks())
 	}
+
+	if got, err := primaryInterface(&args); err != nil || got != wantGW.Name {
+		t.Errorf("primaryInterface() = (%q, %v), want (%q, nil)", got, err, wantGW.Name)
+	}
+}
+
+func TestCollectLinksAndRoutes_DefaultRoutes(t *testing.T) {
+	requireRoot(t)
+	const lo, eth0, eth1 = "lo", "testveth0", "testveth1"
+	type route struct {
+		link string
+		// host is the last byte of the gateway address, or 0 for no gateway.
+		host   byte
+		metric int
+	}
+	for _, tc := range []struct {
+		name string
+		// routes are in the order in which they are added.
+		routes []route
+		want   route
+		// wantOthers are the default routes that remain in the links.
+		wantOthers []route
+	}{
+		{
+			name:   "no gateway",
+			routes: []route{{link: eth1, metric: 100}},
+			want:   route{link: eth1},
+		},
+		{
+			// Netavark gives the default route of each network metric 100.
+			name:       "same metric on two links",
+			routes:     []route{{link: eth0, host: 1, metric: 100}, {link: eth1, host: 1, metric: 100}},
+			want:       route{link: eth0, host: 1},
+			wantOthers: []route{{link: eth1, host: 1}},
+		},
+		{
+			name:       "lower metric on the second link",
+			routes:     []route{{link: eth0, host: 1, metric: 200}, {link: eth1, host: 1, metric: 100}},
+			want:       route{link: eth1, host: 1},
+			wantOthers: []route{{link: eth0, host: 1}},
+		},
+		{
+			name:       "different metrics on one link",
+			routes:     []route{{link: eth0, host: 1, metric: 300}, {link: eth0, host: 3, metric: 100}, {link: eth0, host: 4, metric: 200}},
+			want:       route{link: eth0, host: 3},
+			wantOthers: []route{{link: eth0, host: 4}, {link: eth0, host: 1}},
+		},
+		{
+			name:       "gateway before no gateway",
+			routes:     []route{{link: eth0, metric: 200}, {link: eth1, host: 1, metric: 100}},
+			want:       route{link: eth1, host: 1},
+			wantOthers: []route{{link: eth0}},
+		},
+		{
+			name:       "no gateway before gateway",
+			routes:     []route{{link: eth0, host: 1, metric: 200}, {link: eth1, metric: 100}},
+			want:       route{link: eth1},
+			wantOthers: []route{{link: eth0, host: 1}},
+		},
+		{
+			name:       "loopback",
+			routes:     []route{{link: lo, metric: 200}, {link: eth0, host: 1, metric: 100}},
+			want:       route{link: eth0, host: 1},
+			wantOthers: []route{{link: lo}},
+		},
+	} {
+		for _, family := range []struct {
+			name     string
+			any      netip.Prefix
+			prefixes map[string]netip.Prefix
+		}{
+			{
+				name: "IPv4",
+				any:  netip.PrefixFrom(netip.IPv4Unspecified(), 0),
+				prefixes: map[string]netip.Prefix{
+					eth0: netip.MustParsePrefix("10.0.0.2/24"),
+					eth1: netip.MustParsePrefix("10.0.1.2/24"),
+				},
+			},
+			{
+				name: "IPv6",
+				any:  netip.PrefixFrom(netip.IPv6Unspecified(), 0),
+				prefixes: map[string]netip.Prefix{
+					eth0: netip.MustParsePrefix("fd00::2/64"),
+					eth1: netip.MustParsePrefix("fd01::2/64"),
+				},
+			},
+		} {
+			toDefaultRoute := func(r route) sentryapi.DefaultRoute {
+				d := sentryapi.DefaultRoute{Name: r.link, Route: sentryapi.Route{Destination: family.any}}
+				if r.host != 0 {
+					addr := family.prefixes[r.link].Addr().AsSlice()
+					addr[len(addr)-1] = r.host
+					d.Route.Gateway, _ = netip.AddrFromSlice(addr)
+				}
+				return d
+			}
+			t.Run(tc.name+"/"+family.name, func(t *testing.T) {
+				setupTestNamespace(t)
+				setupLoopback(t)
+				loIface, err := net.InterfaceByName(lo)
+				if err != nil {
+					t.Fatal(err)
+				}
+				indexes := map[string]int{lo: loIface.Index}
+				for _, name := range []string{eth0, eth1} {
+					link := createVethPair(t, name)
+					indexes[name] = link.Attrs().Index
+					peer, err := netlink.LinkByName(name + "-peer")
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, l := range []netlink.Link{link, peer} {
+						if err := netlink.LinkSetUp(l); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if err := netlink.AddrAdd(link, &netlink.Addr{
+						IPNet: prefixIPNet(family.prefixes[name]),
+						Flags: unix.IFA_F_NODAD,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, r := range tc.routes {
+					hostRoute := &netlink.Route{
+						LinkIndex: indexes[r.link],
+						Dst:       prefixIPNet(family.any),
+						Priority:  r.metric,
+					}
+					if gw := toDefaultRoute(r).Route.Gateway; gw.IsValid() {
+						hostRoute.Gw = gw.AsSlice()
+					} else {
+						hostRoute.Scope = netlink.SCOPE_LINK
+					}
+					// Unlike RouteAdd, this accepts more than one route with the
+					// same metric. Linux combines such IPv6 routes into one route
+					// with many next hops.
+					if err := netlink.RouteAddEcmp(hostRoute); err != nil {
+						t.Fatalf("adding %+v: %v", hostRoute, err)
+					}
+				}
+
+				for _, mode := range []config.XDPMode{config.XDPModeOff, config.XDPModeNS} {
+					args, err := collectLinksAndRoutes(&config.Config{XDP: config.XDP{Mode: mode}}, false, false)
+					if err != nil {
+						t.Fatalf("collectLinksAndRoutes failed: %v", err)
+					}
+					got, other := args.Defaultv4Gateway, args.Defaultv6Gateway
+					if family.any.Addr().Is6() {
+						got, other = other, got
+					}
+					if want := toDefaultRoute(tc.want); got != want {
+						t.Errorf("XDP mode %v: got default route %+v, want %+v", mode, got, want)
+					}
+					if !other.Route.Empty() {
+						t.Errorf("XDP mode %v: got default route %+v for the other IP version", mode, other)
+					}
+					var gotOthers, wantOthers []sentryapi.DefaultRoute
+					addOthers := func(name string, routes []sentryapi.Route) {
+						for _, r := range routes {
+							if r.Destination.Bits() == 0 {
+								gotOthers = append(gotOthers, sentryapi.DefaultRoute{Name: name, Route: r})
+							}
+						}
+					}
+					for _, l := range args.LoopbackLinks {
+						addOthers(l.Name, l.Routes)
+					}
+					for _, l := range args.FDBasedLinks {
+						addOthers(l.Name, l.Routes)
+					}
+					for _, l := range args.XDPLinks {
+						addOthers(l.Name, l.Routes)
+					}
+					for _, r := range tc.wantOthers {
+						wantOthers = append(wantOthers, toDefaultRoute(r))
+					}
+					if !slices.Equal(gotOthers, wantOthers) {
+						t.Errorf("XDP mode %v: got default routes %+v in the links, want %+v", mode, gotOthers, wantOthers)
+					}
+					if mode == config.XDPModeOff {
+						if got, err := primaryInterface(&args); err != nil || got != tc.want.link {
+							t.Errorf("primaryInterface() = (%q, %v), want (%q, nil)", got, err, tc.want.link)
+						}
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestCollectLinksAndRoutes_IPv6Disabled(t *testing.T) {
@@ -948,14 +1047,9 @@ func TestDialExternalUDS(t *testing.T) {
 		}
 	}
 
-	var peer net.Conn
-	select {
-	case peer = <-accepted:
-		if peer == nil {
-			t.Fatal("ln.Accept() failed")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for the peer to accept the connection")
+	peer := <-accepted
+	if peer == nil {
+		t.Fatal("ln.Accept() failed")
 	}
 	defer peer.Close()
 
@@ -966,9 +1060,6 @@ func TestDialExternalUDS(t *testing.T) {
 		t.Fatalf("f.Write(%q) failed: %v", wantOutbound, err)
 	}
 	got := make([]byte, 64)
-	if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("peer.SetReadDeadline() failed: %v", err)
-	}
 	n, err := peer.Read(got)
 	if err != nil {
 		t.Fatalf("peer.Read() failed: %v", err)
@@ -1105,6 +1196,16 @@ func TestPrimaryInterface(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "default route on a loopback link",
+			args: &sentryapi.CreateLinksAndRoutesArgs{
+				Defaultv4Gateway: sentryapi.DefaultRoute{Name: "lo"},
+				Defaultv6Gateway: sentryapi.DefaultRoute{Name: "eth1"},
+				LoopbackLinks:    []sentryapi.LoopbackLink{{Name: "lo"}},
+				FDBasedLinks:     []sentryapi.FDBasedLink{{Name: "eth0"}, {Name: "eth1"}},
+			},
+			want: "eth1",
+		},
+		{
 			name: "no gateway with eth0 fallback",
 			args: &sentryapi.CreateLinksAndRoutesArgs{
 				FDBasedLinks: []sentryapi.FDBasedLink{{Name: "eth0"}, {Name: "eth1"}},
@@ -1174,11 +1275,11 @@ func TestLoopbackLinkNetgoferProxyLoopback(t *testing.T) {
 		prefixIPNet(netip.MustParsePrefix("::1/128")),
 	}
 
-	baseLink, err := loopbackLink(&config.Config{Netgofer: config.NetgoferModeProxy}, *loIface, addrs, false)
+	baseLink, _, err := loopbackLink(&config.Config{Netgofer: config.NetgoferModeProxy}, *loIface, addrs, false)
 	if err != nil {
 		t.Fatalf("loopbackLink(NetgoferModeProxy) failed: %v", err)
 	}
-	got, err := loopbackLink(&config.Config{Netgofer: config.NetgoferModeProxyLoopback}, *loIface, addrs, false)
+	got, _, err := loopbackLink(&config.Config{Netgofer: config.NetgoferModeProxyLoopback}, *loIface, addrs, false)
 	if err != nil {
 		t.Fatalf("loopbackLink(NetgoferModeProxyLoopback) failed: %v", err)
 	}

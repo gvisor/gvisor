@@ -113,36 +113,19 @@ func TestConcurrentExportSavings(t *testing.T) {
 				})
 			}
 			// The RPCs use real socket I/O, so synctest cannot establish durable
-			// blocking here. Channels order the test; this timeout only bounds failure.
-			watchdog := time.After(5 * time.Second)
+			// blocking here. Channels order the test, and only the timeout of the
+			// whole test bounds a failure.
 			for range 2 {
-				select {
-				case <-entered:
-				case <-watchdog:
-					t.Fatal("concurrent exports did not reach GetSavings")
-				}
+				<-entered // GetSavings of each export.
 			}
-			cached := make(chan [2]time.Duration, 1)
-			wg.Go(func() {
-				cpu, wall := s.TimeSaved()
-				cached <- [2]time.Duration{cpu, wall}
-			})
-			select {
-			case got := <-cached:
-				if got != [2]time.Duration{} {
-					t.Fatalf("TimeSaved before RPC completion = %v, want zero pair", got)
-				}
-			case <-watchdog:
-				t.Fatal("TimeSaved blocked behind the savings RPCs")
+			// This must not block behind the savings RPCs.
+			if cpu, wall := s.TimeSaved(); cpu != 0 || wall != 0 {
+				t.Fatalf("TimeSaved before RPC completion = (%v, %v), want zero pair", cpu, wall)
 			}
 			unblock()
 			if tc.delayedZero {
 				// Cache the nonzero response before the older zero reply arrives.
-				select {
-				case <-exportDone:
-				case <-watchdog:
-					t.Fatal("nonzero savings export did not complete")
-				}
+				<-exportDone
 				unblockZero()
 			}
 			wg.Wait()

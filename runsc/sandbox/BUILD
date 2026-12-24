@@ -75,12 +75,17 @@ go_test(
     srcs = [
         "fdparking_test.go",
         "metrics_test.go",
+        "netns_test.go",
         "network_test.go",
         "passt_test.go",
         "sandbox_test.go",
     ],
     data = ["//runsc/fdparking:fdparking_binary"],
     embed = [":sandbox"],
+    # The tests put a thread in a new network namespace, and then back in the
+    # original one. This needs CAP_SYS_ADMIN over both, so the capabilities of a
+    # new user namespace are not enough.
+    privileged = True,
     deps = [
         "//pkg/control/server",
         "//pkg/prometheus",
@@ -95,6 +100,26 @@ go_test(
         "//runsc/gvisorbinaries",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@com_github_vishvananda_netlink//:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+# The code that is built only with the xdp tag.
+go_test(
+    name = "sandbox_xdp_test",
+    size = "small",
+    srcs = [
+        "netns_test.go",
+        "xdp_test.go",
+    ],
+    embed = [":sandbox"],
+    gotags = ["xdp"],
+    # See sandbox_test.
+    privileged = True,
+    deps = [
+        "//runsc/boot/sentryapi",
+        "//runsc/config",
         "@com_github_vishvananda_netlink//:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
