@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -3255,7 +3256,7 @@ func TestWaitResumeDestroyKeepsPriorError(t *testing.T) {
 	op.finish(wantErr)
 
 	l.mu.Lock()
-	l.resumeDisabled = true
+	l.destroyed = true
 	l.mu.Unlock()
 	if err := l.waitResume(); err != wantErr {
 		t.Fatalf("waitResume() = %v, want %v", err, wantErr)
@@ -3269,7 +3270,7 @@ func TestWaitResumeDestroyKeepsPriorError(t *testing.T) {
 func TestWaitResumeDestroyWhenNoResumes(t *testing.T) {
 	l := &Loader{}
 	l.mu.Lock()
-	l.resumeDisabled = true
+	l.destroyed = true
 	l.mu.Unlock()
 	if err := l.waitResume(); err != nil {
 		t.Fatalf("waitResume() = %v, want nil", err)
@@ -3305,7 +3306,7 @@ func TestWaitResumeForSaveDestroyedWhileWaiting(t *testing.T) {
 
 		// Simulate Destroy while save is queued, then finish op with nil.
 		l.mu.Lock()
-		l.resumeDisabled = true
+		l.destroyed = true
 		l.mu.Unlock()
 		op.finish(nil /* err */)
 
@@ -3376,6 +3377,213 @@ func TestResumeCheckpointGenRace(t *testing.T) {
 	}
 	if got := l.k.CheckpointGen().Count; got != iterations {
 		t.Fatalf("CheckpointGen().Count = %d, want %d", got, iterations)
+	}
+}
+
+// firstWriteHook is an io.Writer that discards its input. It calls f on the
+// first write.
+type firstWriteHook struct {
+	once sync.Once
+	f    func()
+}
+
+func (w *firstWriteHook) Write(p []byte) (int, error) {
+	w.once.Do(w.f)
+	return len(p), nil
+}
+
+// TestContainerOperationsWaitForSave checks that operations that start, destroy
+// or change a container do not run while the kernel is saved.
+func TestContainerOperationsWaitForSave(t *testing.T) {
+	// The operations fail, because this container does not exist.
+	const cid = "bar"
+	for _, tc := range []struct {
+		name    string
+		op      func(l *Loader) error
+		wantErr string
+	}{
+		{
+			name: "start",
+			op: func(l *Loader) error {
+				return l.startSubcontainer(&specs.Spec{}, l.root.conf, cid, nil, nil, nil, nil, nil, nil)
+			},
+			wantErr: `trying to start a deleted container "bar"`,
+		},
+		{
+			name:    "destroy",
+			op:      func(l *Loader) error { return l.destroySubcontainer(cid) },
+			wantErr: `container "bar" not found`,
+		},
+		{
+			name: "exec",
+			op: func(l *Loader) error {
+				_, err := l.executeAsync(&control.ExecArgs{ContainerID: cid})
+				return err
+			},
+			wantErr: `container "bar" not found`,
+		},
+		{
+			name: "mount",
+			op: func(l *Loader) error {
+				return l.ctrl.manager.Mount(&sentryapi.MountArgs{ContainerID: cid}, nil)
+			},
+			wantErr: "container bar is deleted",
+		},
+		{
+			name: "drain dentry cache",
+			op: func(l *Loader) error {
+				return l.ctrl.manager.DrainDentryCache(&sentryapi.DrainDentryCacheArgs{ContainerID: cid, Path: "/"}, nil)
+			},
+			wantErr: `container "bar" is deleted`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, stop := startTestLoader(t)
+			defer stop()
+
+			done := make(chan error, 1)
+			saveOpts := state.SaveOpts{
+				Resume: true,
+				Destination: &firstWriteHook{f: func() {
+					go func() { done <- tc.op(l) }()
+					// A slow machine can only hide a failure here, not cause one.
+					select {
+					case err := <-done:
+						t.Error("the operation finished during the save")
+						// The result is checked after the save.
+						done <- err
+					case <-time.After(100 * time.Millisecond):
+					}
+					// The waiting operation must not block queries.
+					_ = l.containerRuntimeState(cid)
+				}},
+			}
+			defer func() {
+				if err := saveOpts.Close(); err != nil {
+					t.Errorf("saveOpts.Close(): %v", err)
+				}
+			}()
+			err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+			if err != nil {
+				t.Fatalf("saveWithOpts(): %v", err)
+			}
+			if err := <-done; err == nil || err.Error() != tc.wantErr {
+				t.Errorf("the operation returned %v, want %q", err, tc.wantErr)
+			}
+			if err := l.waitResume(); err != nil {
+				t.Errorf("waitResume(): %v", err)
+			}
+		})
+	}
+}
+
+// TestSaveMetadataIncludesLateContainer checks that the metadata of a save
+// includes a container that was added while the save waited for an operation.
+func TestSaveMetadataIncludesLateContainer(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	const cid = "bar"
+	wantCount := strconv.Itoa(l.containerCount() + 1)
+	saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+	defer func() {
+		if err := saveOpts.Close(); err != nil {
+			t.Errorf("saveOpts.Close(): %v", err)
+		}
+	}()
+
+	l.imageMu.RLock()
+	saveErr := make(chan error, 1)
+	go func() {
+		saveErr <- l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{})
+	}()
+	// This goroutine holds imageMu, so it must not try to lock it again. The
+	// checklocks build tag makes that panic.
+	canRLock := func() bool {
+		ok := make(chan bool)
+		go func() {
+			locked := l.imageMu.TryRLock()
+			if locked {
+				l.imageMu.RUnlock()
+			}
+			ok <- locked
+		}()
+		return <-ok
+	}
+	// Wait until the save waits for imageMu: a waiting writer blocks new readers.
+	for canRLock() {
+		select {
+		case err := <-saveErr:
+			l.imageMu.RUnlock()
+			t.Fatalf("saveWithOpts() returned without locking imageMu: %v", err)
+		default:
+		}
+	}
+	createErr := l.createSubcontainer(cid, nil)
+	name := l.registerContainer(&specs.Spec{}, cid)
+	l.imageMu.RUnlock()
+
+	if err := <-saveErr; err != nil {
+		t.Fatalf("saveWithOpts(): %v", err)
+	}
+	if err := l.waitResume(); err != nil {
+		t.Errorf("waitResume(): %v", err)
+	}
+	if createErr != nil {
+		t.Fatalf("createSubcontainer(): %v", createErr)
+	}
+	if got := saveOpts.Metadata[ContainerCountKey]; got != wantCount {
+		t.Errorf("container count in the metadata = %q, want %q", got, wantCount)
+	}
+	savedSpecs, err := specutils.GetSpecsFromString(saveOpts.Metadata[ContainerSpecsKey])
+	if err != nil {
+		t.Fatalf("GetSpecsFromString(): %v", err)
+	}
+	if _, ok := savedSpecs[name]; !ok {
+		t.Errorf("specs in the metadata = %v, want an entry for %q", savedSpecs, name)
+	}
+}
+
+// TestSaveMetadataExcludesCreatedContainer checks that the metadata of a save
+// does not include a container that was created but not started.
+func TestSaveMetadataExcludesCreatedContainer(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+
+	wantCount := strconv.Itoa(l.containerCount())
+	if err := l.createSubcontainer("bar", nil); err != nil {
+		t.Fatalf("createSubcontainer(): %v", err)
+	}
+	saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
+	defer func() {
+		if err := saveOpts.Close(); err != nil {
+			t.Errorf("saveOpts.Close(): %v", err)
+		}
+	}()
+	if err := l.saveWithOpts(&saveOpts, &controlapi.SaveRestoreExecOpts{}); err != nil {
+		t.Fatalf("saveWithOpts(): %v", err)
+	}
+	if err := l.waitResume(); err != nil {
+		t.Errorf("waitResume(): %v", err)
+	}
+	if got := saveOpts.Metadata[ContainerCountKey]; got != wantCount {
+		t.Errorf("container count in the metadata = %q, want %q", got, wantCount)
+	}
+}
+
+// TestStartSubcontainerAfterDestroy checks that a container does not start with
+// the resources that Destroy released.
+func TestStartSubcontainerAfterDestroy(t *testing.T) {
+	const cid = "bar"
+	l := &Loader{
+		processes:     map[execID]*execProcess{{cid: cid}: {}},
+		failedToStart: make(map[string]struct{}),
+	}
+	l.mu.Lock()
+	l.destroyed = true
+	l.mu.Unlock()
+	if err := l.startSubcontainer(&specs.Spec{}, nil, cid, nil, nil, nil, nil, nil, nil); err != errLoaderDestroyed {
+		t.Errorf("startSubcontainer() = %v, want %v", err, errLoaderDestroyed)
 	}
 }
 

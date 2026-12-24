@@ -875,6 +875,8 @@ func (cm *containerManager) DrainDentryCache(args *sentryapi.DrainDentryCacheArg
 	if !path.IsAbs(args.Path) || strings.ContainsRune(args.Path, 0) || len(args.Path) >= linux.PATH_MAX {
 		return fmt.Errorf("a valid absolute path shorter than PATH_MAX must be provided")
 	}
+	cm.l.imageMu.RLock()
+	defer cm.l.imageMu.RUnlock()
 	cm.l.mu.Lock()
 	defer cm.l.mu.Unlock()
 	ep, ok := cm.l.processes[execID{cid: args.ContainerID}]
@@ -912,6 +914,8 @@ func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error 
 	var cu cleanup.Cleanup
 	defer cu.Clean()
 
+	cm.l.imageMu.RLock()
+	defer cm.l.imageMu.RUnlock()
 	cm.l.mu.Lock()
 	defer cm.l.mu.Unlock()
 	eid := execID{cid: args.ContainerID}
