@@ -1220,28 +1220,33 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	// been provided.
 	var amfl *asyncMemoryFileLoad
 	if opts.PagesFile != nil {
+		// A failed read closes the pages file, possibly before this call.
+		// Hold amflsMu from the check for that error until amfl is in the
+		// list, so that Close can't run in between.
+		pf := opts.PagesFile
+		pf.amflsMu.Lock()
+		if err := pf.err(); err != nil {
+			pf.amflsMu.Unlock()
+			return err
+		}
 		var df stateio.DestinationFile
-		if opts.PagesFile.ar.NeedRegisterDestinationFD() {
+		if pf.ar.NeedRegisterDestinationFD() {
 			var err error
-			df, err = opts.PagesFile.ar.RegisterDestinationFD(int32(f.file.Fd()), fileSize, f.getClientFileRangeSettings(fileSize))
+			df, err = pf.ar.RegisterDestinationFD(int32(f.file.Fd()), fileSize, f.getClientFileRangeSettings(fileSize))
 			if err != nil {
+				pf.amflsMu.Unlock()
 				return fmt.Errorf("failed to register MemoryFile with pages file: %w", err)
 			}
 		}
 		amfl = &asyncMemoryFileLoad{
 			f:            f,
-			pf:           opts.PagesFile,
+			pf:           pf,
 			df:           df,
 			doneCallback: opts.DoneCallback,
 			timeline:     mfTimeline.Transfer(),
 		}
-		amfl.pf.amflsMu.Lock()
-		if err := amfl.pf.err(); err != nil {
-			amfl.pf.amflsMu.Unlock()
-			return err
-		}
-		amfl.pf.amfls.PushBack(amfl)
-		amfl.pf.amflsMu.Unlock()
+		pf.amfls.PushBack(amfl)
+		pf.amflsMu.Unlock()
 		f.asyncPageLoad.Store(amfl)
 		opts.DoneCallback = nil
 		defer func() {
@@ -1367,7 +1372,9 @@ type AsyncPagesFileLoad struct {
 	_ [hostarch.CacheLineSize]byte
 
 	// amfls tracks MemoryFiles that are currently loading from the pages file.
-	// amfls is protected by amflsMu.
+	// amfls is protected by amflsMu, which is also held during
+	// ar.RegisterDestinationFD() and ar.Close(), since they can't run
+	// concurrently.
 	amflsMu amflsMutex
 	amfls   asyncMemoryFileLoadList
 
@@ -1858,6 +1865,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 	}
 	defer func() {
 		// Close ar first since this synchronously stops inflight I/O.
+		apfl.amflsMu.Lock()
 		if err := apfl.ar.Close(); err != nil {
 			// Completed reads are complete irrespective of err, so log err
 			// rather than propagating it.
@@ -1868,7 +1876,6 @@ func (apfl *AsyncPagesFileLoad) main() {
 		// Leave all segments in asyncMemoryFileLoad.unloaded so that new
 		// callers of awaitLoad() will still observe the correct (permanently
 		// unloaded) segments.
-		apfl.amflsMu.Lock()
 		apfl.mu.Lock()
 		for amfl := apfl.amfls.Front(); amfl != nil; amfl = amfl.Next() {
 			for ulseg := amfl.unloaded.FirstSegment(); ulseg.Ok(); ulseg = ulseg.NextSegment() {
