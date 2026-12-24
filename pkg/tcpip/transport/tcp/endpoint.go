@@ -1069,6 +1069,7 @@ func (e *Endpoint) purgeWriteQueue() {
 		defer e.sndQueueInfo.sndQueueMu.Unlock()
 		e.snd.updateWriteNext(nil)
 		for s := e.snd.writeList.Front(); s != nil; s = e.snd.writeList.Front() {
+			e.snd.setOutstanding(s, 0)
 			e.snd.writeList.Remove(s)
 			s.DecRef()
 		}
@@ -2690,7 +2691,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		if e.gso.Type != stack.GSONone {
 			e.gso.MSS = uint16(e.snd.MaxPayloadSize)
 		}
-		e.snd.updateMaxPayloadSize(int(e.route.MTU()), 0)
+		e.snd.updateMaxPayloadSize(int(e.route.MTU()), false /* packetTooBig */)
 		e.scoreboard.smss = uint16(e.snd.MaxPayloadSize)
 		e.setEndpointState(StateEstablished)
 		// Set the new auto tuned send buffer size after entering
@@ -3181,7 +3182,7 @@ func (e *Endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketB
 			e.mu.Lock()
 			defer e.mu.Unlock()
 			if e.snd != nil {
-				e.snd.updateMaxPayloadSize(newMTU, 1 /* count */)
+				e.snd.updateMaxPayloadSize(newMTU, true /* packetTooBig */)
 			}
 		}
 	}

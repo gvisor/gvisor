@@ -945,7 +945,7 @@ func saveAndRestore(t *testing.T, c *testcontext.Context) (*stack.Stack, *channe
 	if _, err := state.Load(t.Context(), &buf, restoredStack); err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	ep := channel.New(10, e2e.DefaultMTU, "")
+	ep := channel.New(100, e2e.DefaultMTU, "")
 	if err := restoredStack.CreateNIC(1, ep); err != nil {
 		t.Fatalf("CreateNIC failed: %v", err)
 	}
@@ -1344,34 +1344,50 @@ func TestRestoreProbeKeepsCongestionWindow(t *testing.T) {
 	// endpoint sends as much as its congestion window allows. The restored
 	// endpoint has 5 segments of room if it kept the congestion window.
 	restoredStack.Clock().(*faketime.ManualClock).Advance(rto * 3 / 4)
-	ack := stack.NewPacketBuffer(stack.PacketBufferOptions{
-		Payload: c.BuildSegment(nil, &testcontext.Headers{
-			SrcPort: testcontext.TestPort,
-			DstPort: c.Port,
-			Flags:   header.TCPFlagAck,
-			SeqNum:  iss.Add(1),
-			AckNum:  c.IRS.Add(1).Add(first),
-			RcvWnd:  30000,
-		}),
-	})
-	ep.InjectInbound(ipv4.ProtocolNumber, ack)
-	ack.DecRef()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	pkt := ep.ReadContext(ctx)
-	if pkt == nil {
-		t.Fatal("no new data after the window opened, the congestion window was reset")
+	sendAck := func(acked seqnum.Size) {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: c.BuildSegment(nil, &testcontext.Headers{
+				SrcPort: testcontext.TestPort,
+				DstPort: c.Port,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  iss.Add(1),
+				AckNum:  c.IRS.Add(1).Add(acked),
+				RcvWnd:  30000,
+			}),
+		})
+		defer pkt.DecRef()
+		ep.InjectInbound(ipv4.ProtocolNumber, pkt)
 	}
-	defer pkt.DecRef()
-	v := pkt.ToView()
-	defer v.Release()
-	checker.IPv4(t, v,
-		checker.TCP(
-			checker.DstPort(testcontext.TestPort),
-			checker.TCPSeqNum(uint32(c.IRS.Add(1).Add(first+15*mss))),
-		),
-	)
+	sent := first + 15*mss
+	receive := func(packets int) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		for i := 0; i < packets; i++ {
+			pkt := ep.ReadContext(ctx)
+			if pkt == nil {
+				t.Fatalf("got %d packets, want %d", i, packets)
+			}
+			v := pkt.ToView()
+			pkt.DecRef()
+			checker.IPv4(t, v,
+				checker.TCP(
+					checker.DstPort(testcontext.TestPort),
+					checker.TCPSeqNum(uint32(c.IRS.Add(1).Add(sent))),
+				),
+			)
+			v.Release()
+			sent += mss
+		}
+	}
+	sendAck(first)
+	receive(int(info.SndCwnd) - 15)
+
+	// This ACK covers data that was in flight at save. In slow start, it doubles
+	// the congestion window, and no packet may stay in the count of outstanding
+	// packets.
+	sendAck(sent)
+	receive(2 * int(info.SndCwnd))
 }
 
 // TestTCPMigrationGSOChange checks that a connected endpoint that restores

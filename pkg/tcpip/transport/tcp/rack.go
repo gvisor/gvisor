@@ -93,11 +93,12 @@ func (rc *rackControl) init(snd *sender, iss seqnum.Value) {
 	rc.snd = snd
 }
 
-// update will update the RACK related fields when an ACK has been received.
+// update will update the RACK related fields when an ACK has been received that
+// covers seg up to endSeq.
 // See: https://www.rfc-editor.org/rfc/rfc8985.html#section-6.2
 //
 // +checklocks:rc.snd.ep.mu
-func (rc *rackControl) update(seg *segment, ackSeg *segment) {
+func (rc *rackControl) update(seg *segment, endSeq seqnum.Value, ackSeg *segment) {
 	// Compute the RTT sample against the time the ACK was received at ingress
 	// (ackSeg.rcvdTime), not the current clock. The two differ when the ACK was
 	// delayed inside the stack before being processed (e.g. it sat in the
@@ -140,7 +141,6 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 	// Update rc.xmitTime and rc.endSequence to the transmit time and
 	// ending sequence number of the packet which has been acknowledged
 	// most recently.
-	endSeq := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
 	if rc.XmitTime.Before(seg.xmitTime) || (seg.xmitTime == rc.XmitTime && rc.EndSequence.LessThan(endSeq)) {
 		rc.XmitTime = seg.xmitTime
 		rc.EndSequence = endSeq
@@ -158,14 +158,15 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 //     RACK.fack is (selectively or cumulatively) acknowledged, it has been
 //     delivered out of order. The sender sets RACK.reord to TRUE if such segment
 //     is identified.
-func (rc *rackControl) detectReorder(seg *segment) {
-	endSeq := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
+//
+// The current ACK covers seg up to endSeq. priorFACK is RACK.fack before the
+// current ACK. One ACK can acknowledge segments on both sides of a hole, which
+// says nothing about their order.
+func (rc *rackControl) detectReorder(seg *segment, endSeq, priorFACK seqnum.Value) {
 	if rc.FACK.LessThan(endSeq) {
 		rc.FACK = endSeq
-		return
 	}
-
-	if endSeq.LessThan(rc.FACK) && seg.xmitCount == 1 {
+	if endSeq.LessThan(priorFACK) && seg.xmitCount == 1 {
 		rc.Reord = true
 	}
 }
@@ -228,7 +229,7 @@ func (s *sender) probeTimerExpired() tcpip.Error {
 	if s.writeNext != nil && s.writeNext.xmitCount == 0 && s.Outstanding < s.SndCwnd {
 		dataSent = s.maybeSendSegment(s.writeNext, int(s.ep.scoreboard.SMSS()), s.SndUna.Add(s.SndWnd))
 		if dataSent {
-			s.Outstanding += s.pCount(s.writeNext, s.MaxPayloadSize)
+			s.setOutstanding(s.writeNext, s.pCount(s.writeNext, s.MaxPayloadSize))
 			s.updateWriteNext(s.writeNext.Next())
 		}
 	}
@@ -375,7 +376,7 @@ func (rc *rackControl) updateRACKReorderWindow() {
 			return
 		}
 
-		if snd.SackedOut >= nDupAckThreshold {
+		if snd.sackedDupThreshold() {
 			rc.ReoWnd = 0
 			return
 		}
@@ -391,6 +392,31 @@ func (rc *rackControl) updateRACKReorderWindow() {
 	if srtt < rc.ReoWnd {
 		rc.ReoWnd = srtt
 	}
+}
+
+// sackedDupThreshold returns true if the peer selectively acknowledged at least
+// nDupAckThreshold packets of the data in flight.
+//
+// +checklocks:s.ep.mu
+func (s *sender) sackedDupThreshold() bool {
+	switch sacked := s.ep.scoreboard.Sacked(); {
+	case sacked == 0:
+		return false
+	case sacked > (nDupAckThreshold-1)*seqnum.Size(s.MaxPayloadSize):
+		return true
+	}
+	// Packets can be smaller than the MSS, so count them.
+	packets := 0
+	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
+		if !seg.acked {
+			continue
+		}
+		packets += s.pCount(seg, s.MaxPayloadSize)
+		if packets >= nDupAckThreshold {
+			return true
+		}
+	}
+	return false
 }
 
 func (rc *rackControl) exitRecovery() {
@@ -533,7 +559,7 @@ func (rc *rackControl) recover(retransmitHead bool) {
 			break
 		}
 		dataSent = true
-		snd.Outstanding += snd.pCount(seg, snd.MaxPayloadSize)
+		snd.setOutstanding(seg, seg.outstanding+snd.pCount(seg, snd.MaxPayloadSize))
 	}
 
 	snd.postXmit(dataSent, true /* shouldScheduleProbe */)
