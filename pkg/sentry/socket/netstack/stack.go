@@ -1414,9 +1414,6 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 			}
 			dst = value
 		case linux.RTA_SRC:
-			if len(value) < 1 {
-				return tcpip.Route{}, syserr.ErrInvalidArgument
-			}
 			src = value
 		case linux.RTA_OIF:
 			oif := nlmsg.BytesView(value)
@@ -1444,8 +1441,17 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 	switch rtMsg.Family {
 	case linux.AF_INET:
 		dest = header.IPv4EmptySubnet
+		if src != nil && len(src) < header.IPv4AddressSize {
+			return tcpip.Route{}, syserr.ErrRange
+		}
 	case linux.AF_INET6:
 		dest = header.IPv6EmptySubnet
+		if src != nil && len(src)*8 < int(rtMsg.SrcLen) {
+			return tcpip.Route{}, syserr.ErrInvalidArgument
+		}
+		if rtMsg.SrcLen != 0 && msg.Header().Type == linux.RTM_NEWROUTE {
+			return tcpip.Route{}, syserr.ErrInvalidArgument
+		}
 	default:
 		return tcpip.Route{}, syserr.ErrNotSupported
 	}
@@ -1494,10 +1500,6 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 	}
 	if addr, ok := netip.AddrFromSlice(gateway); ok {
 		localRoute.Gateway = addr
-	}
-
-	if addr, ok := netip.AddrFromSlice(src); ok {
-		localRoute.SourceHint = addr
 	}
 
 	return localRoute, nil
