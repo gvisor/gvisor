@@ -110,22 +110,10 @@ func runRuby(b *testing.B, hey *tools.Hey) {
 	if err := harness.WaitUntilContainerServing(ctx, clientMachine, rubyApp, port); err != nil {
 		b.Fatalf("failed to wait until  serving: %v", err)
 	}
-	heyCmd := hey.MakeCmd("ruby", port)
-
 	// the client should run on Native.
-	b.ResetTimer()
 	client := clientMachine.GetNativeContainer(ctx, b)
 	defer client.CleanUp(ctx)
-	out, err := client.Run(ctx, dockerutil.RunOpts{
-		Image:      "benchmarks/hey",
-		Links:      []string{rubyApp.MakeLink("ruby")},
-		CpusetCpus: harness.ClientCPUSet(),
-	}, heyCmd...)
-	if err != nil {
-		b.Fatalf("hey container failed: %v logs: %s", err, out)
-	}
-	b.StopTimer()
-	hey.Report(b, out)
+	runHTTPBenchmark(ctx, b, client, rubyApp, port, hey)
 }
 
 func TestMain(m *testing.M) {

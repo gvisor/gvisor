@@ -25,7 +25,7 @@ import (
 
 // Payloads are declared in //images/benchmarks:http_payload_layer.
 var httpdDocs = map[string]string{
-	"notfound": "notfound",
+	"notfound": tools.MissingDoc,
 	"1Kb":      "latin1k.txt",
 	"10Kb":     "latin10k.txt",
 	"100Kb":    "latin100k.txt",
@@ -129,7 +129,17 @@ func runHttpd(b *testing.B, hey *tools.Hey) {
 		"-c",
 		// With the image's 25 event MPM threads idle, factor 40 permits
 		// 1025 connections, above the maximum client concurrency of 1000.
-		"mkdir -p /tmp/html; cp -r /local/* /tmp/html/.; apache2 -X -c 'AsyncRequestWorkerFactor 40'",
+		//
+		// A thread that accepts a connection waits up to 20 seconds for its
+		// request (RequestReadTimeout in the image's httpd.conf), and hey opens
+		// some connections that it does not use. The kernel hides these from
+		// httpd for 30 seconds (TCP_DEFER_ACCEPT), but not if the listen queue
+		// is full and it uses SYN cookies. The default queue of 511 is too
+		// short for 1000 clients: 25 unused connections then stop httpd for
+		// these 20 seconds, sometimes again and again, and some requests fail.
+		// For the defaults of httpd, see
+		// https://github.com/apache/httpd/blob/2.4.69/include/mpm_common.h#L62-L72.
+		"mkdir -p /tmp/html; cp -r /local/* /tmp/html/.; apache2 -X -c 'AsyncRequestWorkerFactor 40' -c 'ListenBacklog 1024'",
 	}
 	runStaticServer(b, httpdRunOpts, httpdCmd, port, hey)
 }

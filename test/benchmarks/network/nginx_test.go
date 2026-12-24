@@ -25,7 +25,7 @@ import (
 
 // See //images/benchmarks:nginx for the served files.
 var nginxDocs = map[string]string{
-	"notfound": "notfound",
+	"notfound": tools.MissingDoc,
 	"1Kb":      "latin1k.txt",
 	"10Kb":     "latin10k.txt",
 	"100Kb":    "latin100k.txt",
@@ -134,18 +134,36 @@ func benchmarkNginxContinuous(b *testing.B, concurrency []int, sizes []string) {
 	}
 }
 
-// runNginx configures the static serving methods to run httpd.
+// runNginx configures the static serving methods to run nginx.
 func runNginx(b *testing.B, hey *tools.Hey, tmpfs bool) {
 	// nginx runs on port 80.
 	port := 80
 	nginxRunOpts := dockerutil.RunOpts{Image: "benchmarks/nginx"}
 
-	nginxCmd := []string{"nginx", "-c", "/etc/nginx/nginx_gofer.conf"}
+	conf := "/etc/nginx/nginx_gofer.conf"
+	copyDocs := ""
 	if tmpfs {
-		nginxCmd = []string{"sh", "-c", "mkdir -p /tmp/html && cp -a /local/* /tmp/html && nginx -c /etc/nginx/nginx.conf"}
+		conf = "/etc/nginx/nginx.conf"
+		copyDocs = "mkdir -p /tmp/html && cp -a /local/* /tmp/html && "
 	}
+	// The defaults of nginx are too low for the 1000 clients of these benchmarks:
+	//   - If at most 1/16 of worker_connections, 512 by default, are free, it
+	//     closes connections that wait for a request, new ones too. See
+	//     https://github.com/nginx/nginx/blob/release-1.25.1/src/core/ngx_connection.c#L1371-L1404.
+	//   - It accepts only one connection each time it handles events. Some
+	//     clients then wait for most of the run, and fewer than 1000 load the
+	//     server. See https://nginx.org/en/docs/ngx_core_module.html#multi_accept.
+	//   - Each client can need two files, its connection and the document, and
+	//     the limit on open files can be 1024.
+	//
+	// The configurations in the image keep the defaults, because nginx allocates
+	// memory for all worker_connections when it starts, and other benchmarks
+	// measure that.
+	const events = "events { worker_connections 2048; multi_accept on; }"
+	nginxCmd := []string{"sh", "-c", "ulimit -n 4096 && " + copyDocs +
+		"grep -qx 'events {}' " + conf + " && " +
+		"sed 's/^events {}$/" + events + "/' " + conf + " > /tmp/nginx.conf && nginx -c /tmp/nginx.conf"}
 
-	// Command copies nginxDocs to tmpfs serving directory and runs nginx.
 	runStaticServer(b, nginxRunOpts, nginxCmd, port, hey)
 }
 
