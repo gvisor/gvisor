@@ -14,6 +14,8 @@ cc_binary(
     srcs = ["setup_container.cc"],
     visibility = ["//:sandbox"],
     deps = [
+        "//test/syscalls/linux:socket_netlink_route_util",
+        "//test/syscalls/linux:socket_netlink_util",
         "//test/util:capability_util",
         "//test/util:file_descriptor",
         "//test/util:fs_util",
