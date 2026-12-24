@@ -985,6 +985,169 @@ func TestFinAckNotifiesInternalEvent(t *testing.T) {
 	}
 }
 
+// createFinWait1 returns a connection in FIN-WAIT-1 whose application only
+// called shutdown(SHUT_WR). A value is sent to processed after the endpoint
+// handles a segment.
+func createFinWait1(
+	t *testing.T,
+) (c *context.Context, clock *faketime.ManualClock, processed <-chan struct{}) {
+	t.Helper()
+	clock = faketime.NewManualClock()
+	ch := make(chan struct{}, 16)
+	c = context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    clock,
+		Probe:    func(*tcp.TCPEndpointState) { ch <- struct{}{} },
+	})
+	t.Cleanup(c.Cleanup)
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+	if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
+		t.Fatalf("Shutdown failed: %s", err)
+	}
+	fin := c.GetPacket()
+	defer fin.Release()
+	checker.IPv4(t, fin, checker.TCP(
+		checker.TCPSeqNum(uint32(c.IRS)+1),
+		checker.TCPFlags(header.TCPFlagAck|header.TCPFlagFin),
+	))
+	return c, clock, ch
+}
+
+// TestFinAckedAboveGap tests that the ACK of our FIN is not lost if it arrives
+// in a segment above a gap, so that the endpoint does not outlive a close. New
+// data or a FIN after a close resets the connection.
+func TestFinAckedAboveGap(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		closeFirst bool
+		payload    []byte
+		flags      header.TCPFlags
+		wantReset  bool
+	}{
+		{name: "WithoutData"},
+		{name: "WithData", payload: []byte("a")},
+		{name: "ClosedWithoutData", closeFirst: true},
+		{name: "ClosedWithData", closeFirst: true, payload: []byte("a"), wantReset: true},
+		{name: "ClosedWithFin", closeFirst: true, flags: header.TCPFlagFin, wantReset: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, clock, processed := createFinWait1(t)
+			if tt.closeFirst {
+				c.EP.Close()
+			}
+			c.SendPacket(tt.payload, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: c.Port,
+				Flags:   header.TCPFlagAck | tt.flags,
+				SeqNum:  seqnum.Value(context.TestInitialSequenceNumber).Add(2),
+				AckNum:  c.IRS.Add(2),
+				RcvWnd:  30000,
+			})
+			<-processed
+			if tt.wantReset {
+				rst := c.GetPacket()
+				defer rst.Release()
+				checker.IPv4(t, rst, checker.TCP(checker.TCPFlags(header.TCPFlagAck|header.TCPFlagRst)))
+				return
+			}
+			if got, want := tcp.EndpointState(c.EP.State()), tcp.StateFinWait2; got != want {
+				t.Errorf("after the ACK of the FIN: got State() = %s, want %s", got, want)
+			}
+
+			c.EP.Close()
+			clock.Advance(tcp.DefaultTCPLingerTimeout)
+			if got, want := tcp.EndpointState(c.EP.State()), tcp.StateClose; got != want {
+				t.Errorf("after the linger timeout: got State() = %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// TestPeerFinInFinWait1 tests that the peer's FIN closes the connection if it
+// arrives before missing data or after duplicate data, whichever segment
+// acknowledges our FIN.
+func TestPeerFinInFinWait1(t *testing.T) {
+	type segment struct {
+		payload string
+		flags   header.TCPFlags
+		// offset is relative to the first sequence number that the peer
+		// can send.
+		offset seqnum.Size
+		// acksFin is whether the segment acknowledges our FIN.
+		acksFin bool
+		// wantAck is the offset that the reply acknowledges.
+		wantAck seqnum.Size
+	}
+	for _, tt := range []struct {
+		name     string
+		segments []segment
+		want     tcp.EndpointState
+	}{
+		{
+			name: "AboveGapFinAcks",
+			segments: []segment{
+				{flags: header.TCPFlagFin, offset: 1, acksFin: true, wantAck: 0},
+				{payload: "a", wantAck: 2},
+			},
+			want: tcp.StateTimeWait,
+		},
+		{
+			name: "AboveGapDataAcks",
+			segments: []segment{
+				{flags: header.TCPFlagFin, offset: 1, wantAck: 0},
+				{payload: "a", acksFin: true, wantAck: 2},
+			},
+			want: tcp.StateTimeWait,
+		},
+		{
+			name: "AboveGapNoneAcks",
+			segments: []segment{
+				{flags: header.TCPFlagFin, offset: 1, wantAck: 0},
+				{payload: "a", wantAck: 2},
+			},
+			want: tcp.StateClosing,
+		},
+		{
+			name: "AfterDuplicateData",
+			segments: []segment{
+				{payload: "a", wantAck: 1},
+				{payload: "a", flags: header.TCPFlagFin, acksFin: true, wantAck: 2},
+			},
+			want: tcp.StateTimeWait,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _, processed := createFinWait1(t)
+			iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			for i, s := range tt.segments {
+				ackNum := c.IRS.Add(1)
+				if s.acksFin {
+					ackNum = c.IRS.Add(2)
+				}
+				c.SendPacket([]byte(s.payload), &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck | s.flags,
+					SeqNum:  iss.Add(s.offset),
+					AckNum:  ackNum,
+					RcvWnd:  30000,
+				})
+				<-processed
+				reply := c.GetPacket()
+				defer reply.Release()
+				tcpHdr := header.TCP(header.IPv4(reply.AsSlice()).Payload())
+				if got, want := seqnum.Value(tcpHdr.AckNumber()), iss.Add(s.wantAck); got != want {
+					t.Fatalf("reply to segment %d: got AckNumber() = %d, want %d", i, got, want)
+				}
+			}
+			if got := tcp.EndpointState(c.EP.State()); got != tt.want {
+				t.Errorf("got State() = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestCurrentConnectedIncrement tests increment of the current
 // established and connected counters.
 func TestCurrentConnectedIncrement(t *testing.T) {

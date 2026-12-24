@@ -247,6 +247,127 @@ func TestDSACKBelowCumulativeACK(t *testing.T) {
 	sendAndCheck(2, 6, 6, header.SACKBlock{Start: first.Add(2), End: first.Add(4)})
 }
 
+// TestPeerFIN checks that the DUT accepts a FIN that arrives before missing
+// data or after duplicate data.
+func TestPeerFIN(t *testing.T) {
+	const stream = "abcdefghijklmnop"
+	type segment struct {
+		// The segment contains stream[start:end].
+		start, end int
+		flags      header.TCPFlags
+		// wantAck is the offset that the DUT acknowledges.
+		wantAck int
+	}
+	for _, tt := range []struct {
+		name     string
+		segments []segment
+	}{
+		{
+			name: "AboveGapWithDuplicateData",
+			segments: []segment{
+				{start: 8, end: 16, wantAck: 0},
+				{start: 8, end: 16, flags: header.TCPFlagFin, wantAck: 0},
+				{start: 0, end: 8, wantAck: 17},
+			},
+		},
+		{
+			name: "AboveGapWithoutData",
+			segments: []segment{
+				{start: 8, end: 16, wantAck: 0},
+				{start: 16, end: 16, flags: header.TCPFlagFin, wantAck: 0},
+				{start: 0, end: 8, wantAck: 17},
+			},
+		},
+		{
+			name: "WithDuplicateData",
+			segments: []segment{
+				{start: 0, end: 16, wantAck: 16},
+				{start: 0, end: 16, flags: header.TCPFlagFin, wantAck: 17},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dut, conn, fd, _ := createSACKConnection(t)
+			base := *conn.LocalSeqNum(t)
+			for i, s := range tt.segments {
+				conn.Send(t, testbench.TCP{
+					SeqNum: testbench.Uint32(uint32(base.Add(seqnum.Size(s.start)))),
+					Flags:  testbench.TCPFlags(header.TCPFlagAck | s.flags),
+				}, &testbench.Payload{Bytes: []byte(stream[s.start:s.end])})
+				if _, err := conn.Expect(t, testbench.TCP{
+					AckNum: testbench.Uint32(uint32(base.Add(seqnum.Size(s.wantAck)))),
+					Flags:  testbench.TCPFlags(header.TCPFlagAck),
+				}, time.Second); err != nil {
+					t.Fatalf("waiting for ACK of %d after segment %d: %v", s.wantAck, i, err)
+				}
+			}
+
+			// The application must receive the stream exactly once.
+			if got := dut.Recv(t, fd, int32(len(stream)+1), unix.MSG_WAITALL); string(got) != stream {
+				t.Errorf("recv = %q, want %q", got, stream)
+			}
+			if got := dut.Recv(t, fd, 1, 0); len(got) != 0 {
+				t.Errorf("recv after stream = %q, want EOF", got)
+			}
+		})
+	}
+}
+
+// TestFINAcknowledgedAboveGap checks that the DUT accepts the acknowledgment of
+// its FIN from a segment that arrives before missing data.
+func TestFINAcknowledgedAboveGap(t *testing.T) {
+	dut, conn, fd, _ := createSACKConnection(t)
+	dut.Shutdown(t, fd, unix.SHUT_WR)
+	if _, err := conn.Expect(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagFin | header.TCPFlagAck)}, time.Second); err != nil {
+		t.Fatalf("waiting for FIN: %v", err)
+	}
+	next := *conn.LocalSeqNum(t)
+	conn.Send(t, testbench.TCP{
+		SeqNum: testbench.Uint32(uint32(next.Add(1))),
+		Flags:  testbench.TCPFlags(header.TCPFlagAck),
+	}, &testbench.Payload{Bytes: []byte("b")})
+	if _, err := conn.Expect(t, testbench.TCP{
+		AckNum: testbench.Uint32(uint32(next)),
+		Flags:  testbench.TCPFlags(header.TCPFlagAck),
+	}, time.Second); err != nil {
+		t.Fatalf("waiting for duplicate ACK: %v", err)
+	}
+	if got, want := uint32(dut.GetSockOptTCPInfo(t, fd).State), uint32(linux.TCP_FIN_WAIT2); got != want {
+		t.Errorf("TCP state = %d, want %d", got, want)
+	}
+}
+
+// TestFINAcknowledgedAboveGapAfterClose checks that a pure ACK above a gap does
+// not reset a closed connection: the DUT still acknowledges the peer's FIN.
+func TestFINAcknowledgedAboveGapAfterClose(t *testing.T) {
+	dut := testbench.NewDUT(t)
+	listenFd, remotePort := dut.CreateListener(t, unix.SOCK_STREAM, unix.IPPROTO_TCP, 1)
+	defer dut.Close(t, listenFd)
+	conn := dut.Net.NewTCPIPv4(t, testbench.TCP{DstPort: &remotePort}, testbench.TCP{SrcPort: &remotePort})
+	defer conn.Close(t)
+	conn.Connect(t)
+	fd, _ := dut.Accept(t, listenFd)
+	dut.Close(t, fd)
+	if _, err := conn.Expect(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagFin | header.TCPFlagAck)}, time.Second); err != nil {
+		t.Fatalf("waiting for FIN: %v", err)
+	}
+	next := *conn.LocalSeqNum(t)
+	conn.Send(t, testbench.TCP{
+		SeqNum: testbench.Uint32(uint32(next.Add(1))),
+		Flags:  testbench.TCPFlags(header.TCPFlagAck),
+	})
+	conn.Send(t, testbench.TCP{
+		SeqNum: testbench.Uint32(uint32(next)),
+		Flags:  testbench.TCPFlags(header.TCPFlagAck | header.TCPFlagFin),
+	})
+	if _, err := conn.Expect(t, testbench.TCP{
+		AckNum: testbench.Uint32(uint32(next.Add(1))),
+		Flags:  testbench.TCPFlags(header.TCPFlagAck),
+	}, time.Second); err != nil {
+		t.Errorf("waiting for ACK of the peer's FIN: %v", err)
+	}
+}
+
 func getRTTAndRTO(t *testing.T, dut testbench.DUT, acceptFd int32) (rtt, rto time.Duration) {
 	info := dut.GetSockOptTCPInfo(t, acceptFd)
 	return time.Duration(info.RTT) * time.Microsecond, time.Duration(info.RTO) * time.Microsecond
