@@ -2134,6 +2134,12 @@ func (s *Sandbox) StopNetgofer() {
 }
 
 func (s *Sandbox) stopNetgofer() {
+	s.stopNetgoferAfter(netgoferGracePeriod)
+}
+
+// stopNetgoferAfter waits for netgofer to exit, and kills it if it is still
+// running after gracePeriod.
+func (s *Sandbox) stopNetgoferAfter(gracePeriod time.Duration) {
 	s.netgoferMu.Lock()
 	netgoferPid := s.NetgoferPid.Load()
 	if netgoferPid == 0 {
@@ -2150,7 +2156,7 @@ func (s *Sandbox) stopNetgofer() {
 		select {
 		case <-stopped:
 			return
-		case <-time.After(netgoferGracePeriod):
+		case <-time.After(gracePeriod):
 		}
 
 		s.netgoferMu.Lock()
@@ -2176,7 +2182,7 @@ func (s *Sandbox) stopNetgofer() {
 		return
 	}
 
-	if err := specutils.WaitForNonChildExit(netgoferPid, 0, netgoferGracePeriod); err != nil {
+	if err := specutils.WaitForNonChildExit(netgoferPid, 0, gracePeriod); err != nil {
 		if isNetgoferProcess(netgoferPid, s.ID) {
 			log.Debugf("Killing netgofer %q PID %d", s.ID, netgoferPid)
 			_ = unix.Kill(netgoferPid, unix.SIGKILL)
@@ -2194,7 +2200,6 @@ func (s *Sandbox) stopNetgofer() {
 
 func (s *Sandbox) reapNetgoferBackground(pid int, stopped chan struct{}) {
 	go func() {
-		defer close(stopped)
 		// Wait for the child to exit WITHOUT reaping it from the kernel process
 		// table (WNOWAIT), so the PID cannot be recycled before we clear NetgoferPid.
 		for {
@@ -2206,6 +2211,9 @@ func (s *Sandbox) reapNetgoferBackground(pid int, stopped chan struct{}) {
 		}
 		s.netgoferMu.Lock()
 		defer s.netgoferMu.Unlock()
+		// Close stopped before the unlock, so that it is closed for everyone who
+		// sees that NetgoferPid is 0.
+		defer close(stopped)
 		if s.NetgoferPid.Load() == pid {
 			s.NetgoferPid.Store(0)
 		}
