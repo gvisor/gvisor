@@ -115,14 +115,31 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 			return fmt.Errorf("unknown bind value: %d", v)
 		}
 	}
+	// The PCAP file and the NAT blob follow the FDs of all links.
+	pcapIdx := wantFDs
 	if args.PCAP {
 		wantFDs++
 	}
+	natIdx := wantFDs
 	if args.NATBlob {
 		wantFDs++
 	}
 	if got := len(args.FilePayload.Files); got != wantFDs {
-		return fmt.Errorf("args.FilePayload.Files has %d FDs but we need %d entries based on FDBasedLinks, XDPLinks, and PCAP", got, wantFDs)
+		return fmt.Errorf("args.FilePayload.Files has %d FDs but we need %d entries based on FDBasedLinks, XDPLinks, PCAP, and NATBlob", got, wantFDs)
+	}
+
+	// All external links write to the same capture.
+	var pcap *sniffer.PCAP
+	if args.PCAP {
+		newFD, err := unix.Dup(int(args.FilePayload.Files[pcapIdx].Fd()))
+		if err != nil {
+			return fmt.Errorf("failed to dup pcap FD: %w", err)
+		}
+		const packetTruncateSize = 4096
+		pcap, err = sniffer.NewPCAP(os.NewFile(uintptr(newFD), "pcap-file"), packetTruncateSize)
+		if err != nil {
+			return fmt.Errorf("failed to create PCAP logger: %w", err)
+		}
 	}
 
 	nicids := make(map[string]tcpip.NICID)
@@ -206,17 +223,8 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 			}
 
 			// Setup packet logging if requested.
-			if args.PCAP {
-				newFD, err := unix.Dup(int(args.FilePayload.Files[fdOffset].Fd()))
-				if err != nil {
-					return fmt.Errorf("failed to dup pcap FD: %v", err)
-				}
-				const packetTruncateSize = 4096
-				linkEP, err = sniffer.NewWithWriter(linkEP, os.NewFile(uintptr(newFD), "pcap-file"), packetTruncateSize)
-				if err != nil {
-					return fmt.Errorf("failed to create PCAP logger: %v", err)
-				}
-				fdOffset++
+			if pcap != nil {
+				linkEP = pcap.Wrap(linkEP)
 			} else if args.LogPackets {
 				linkEP = sniffer.New(linkEP)
 			}
@@ -308,17 +316,8 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 			return err
 		}
 
-		if args.PCAP {
-			newFD, err := unix.Dup(int(args.FilePayload.Files[fdOffset].Fd()))
-			if err != nil {
-				return fmt.Errorf("failed to dup pcap FD: %v", err)
-			}
-			const packetTruncateSize = 4096
-			linkEP, err = sniffer.NewWithWriter(linkEP, os.NewFile(uintptr(newFD), "pcap-file"), packetTruncateSize)
-			if err != nil {
-				return fmt.Errorf("failed to create PCAP logger: %v", err)
-			}
-			fdOffset++
+		if pcap != nil {
+			linkEP = pcap.Wrap(linkEP)
 		} else if args.LogPackets {
 			linkEP = sniffer.New(linkEP)
 		}
@@ -393,7 +392,7 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 	// Set NAT table rules if necessary.
 	if args.NATBlob {
 		log.Infof("Replacing NAT table")
-		iptReplaceBlob, err := io.ReadAll(args.FilePayload.Files[fdOffset])
+		iptReplaceBlob, err := io.ReadAll(args.FilePayload.Files[natIdx])
 		if err != nil {
 			return fmt.Errorf("failed to read iptables blob: %v", err)
 		}
