@@ -331,6 +331,7 @@ func (fs *filesystem) FindCgroup(ctx context.Context, path string) (kernel.Cgrou
 	if err != nil {
 		return nil, err
 	}
+	defer d.DecRef(ctx)
 	cg, ok := d.Inode().(*cgroup)
 	if !ok {
 		return nil, linuxerr.ENOENT

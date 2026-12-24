@@ -21,6 +21,7 @@ go_library(
         "//pkg/hostarch",
         "//pkg/memutil",
         "//pkg/sentry/fsimpl/cgroup2fs",
+        "//pkg/sentry/fsimpl/host",
         "//pkg/sentry/fsimpl/tmpfs",
         "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
