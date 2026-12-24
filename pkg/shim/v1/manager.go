@@ -230,9 +230,6 @@ func (manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
 	if err := r.Delete(ctx, id, &runsccmd.DeleteOpts{
 		Force: true,
 	}); err != nil {
-		if cause := context.Cause(ctx); cause != nil {
-			err = cause
-		}
 		stopErr = fmt.Errorf("delete runsc container: %w", err)
 	}
 	// Runtime timeout must leave cleanup a budget; caller cancellation still wins.

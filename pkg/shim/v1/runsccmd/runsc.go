@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	runc "github.com/containerd/go-runc"
@@ -90,7 +91,7 @@ type Runsc struct {
 
 // List returns all containers created inside the provided runsc root directory.
 func (r *Runsc) List(context context.Context) ([]*runc.Container, error) {
-	data, stderr, err := cmdOutput(r.command(context, "list", "--format=json"), false)
+	data, stderr, err := cmdOutput(context, r.command(context, "list", "--format=json"), false)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", err, stderr)
 	}
@@ -103,7 +104,7 @@ func (r *Runsc) List(context context.Context) ([]*runc.Container, error) {
 
 // State returns the state for the container provided by id.
 func (r *Runsc) State(context context.Context, id string) (*runc.Container, error) {
-	data, stderr, err := cmdOutput(r.command(context, "state", id), false)
+	data, stderr, err := cmdOutput(context, r.command(context, "state", id), false)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", err, stderr)
 	}
@@ -158,47 +159,21 @@ func (o *CreateOpts) args() (out []string, err error) {
 // Create creates a new container and returns its pid if it was created successfully.
 func (r *Runsc) Create(context context.Context, id, bundle string, opts *CreateOpts) error {
 	args := []string{"create", "--bundle", bundle}
+	var cio runc.IO
 	if opts != nil {
+		cio = opts.IO
 		oargs, err := opts.args()
 		if err != nil {
 			return err
 		}
 		args = append(args, oargs...)
 	}
-	cmd := r.command(context, append(args, id)...)
-	if opts != nil && opts.IO != nil {
-		opts.Set(cmd)
-	}
-
-	if cmd.Stdout == nil && cmd.Stderr == nil {
-		out, _, err := cmdOutput(cmd, true)
-		if err != nil {
-			return fmt.Errorf("%w: %s", err, out)
-		}
-		return nil
-	}
-	ec, err := Monitor.Start(cmd)
-	if err != nil {
-		return err
-	}
-	if opts != nil && opts.IO != nil {
-		if c, ok := opts.IO.(runc.StartCloser); ok {
-			if err := c.CloseAfterStart(); err != nil {
-				return err
-			}
-		}
-	}
-	status, err := Monitor.Wait(cmd, ec)
-	if err == nil && status != 0 {
-		err = fmt.Errorf("%s did not terminate successfully", cmd.Args[0])
-	}
-
-	return err
+	return runOrError(context, r.command(context, append(args, id)...), cio)
 }
 
 // Pause will pause a running container.
 func (r *Runsc) Pause(context context.Context, id string) error {
-	if out, _, err := cmdOutput(r.command(context, "pause", id), true); err != nil {
+	if out, _, err := cmdOutput(context, r.command(context, "pause", id), true); err != nil {
 		return fmt.Errorf("unable to pause: %w: %s", err, out)
 	}
 	return nil
@@ -206,7 +181,7 @@ func (r *Runsc) Pause(context context.Context, id string) error {
 
 // Resume will resume a paused container.
 func (r *Runsc) Resume(context context.Context, id string) error {
-	if out, _, err := cmdOutput(r.command(context, "resume", id), true); err != nil {
+	if out, _, err := cmdOutput(context, r.command(context, "resume", id), true); err != nil {
 		return fmt.Errorf("unable to resume: %w: %s", err, out)
 	}
 	return nil
@@ -224,44 +199,12 @@ func (r *Runsc) Update(ctx context.Context, id string, resources *specs.LinuxRes
 	args := []string{"update", "--resources=-", id}
 	cmd := r.command(ctx, args...)
 	cmd.Stdin = buf
-	return r.runOrError(cmd)
+	return runOrError(ctx, cmd, nil)
 }
 
 // Start will start an already created container.
 func (r *Runsc) Start(context context.Context, id string, cio runc.IO) error {
-	return r.start(context, cio, r.command(context, "start", id))
-}
-
-func (r *Runsc) start(context context.Context, cio runc.IO, cmd *exec.Cmd) error {
-	if cio != nil {
-		cio.Set(cmd)
-	}
-
-	if cmd.Stdout == nil && cmd.Stderr == nil {
-		out, _, err := cmdOutput(cmd, true)
-		if err != nil {
-			return fmt.Errorf("%w: %s", err, out)
-		}
-		return nil
-	}
-
-	ec, err := Monitor.Start(cmd)
-	if err != nil {
-		return err
-	}
-	if cio != nil {
-		if c, ok := cio.(runc.StartCloser); ok {
-			if err := c.CloseAfterStart(); err != nil {
-				return err
-			}
-		}
-	}
-	status, err := Monitor.Wait(cmd, ec)
-	if err == nil && status != 0 {
-		err = fmt.Errorf("%s did not terminate successfully", cmd.Args[0])
-	}
-
-	return err
+	return runOrError(context, r.command(context, "start", id), cio)
 }
 
 // RestoreOpts is a set of options to runsc.Restore().
@@ -295,7 +238,7 @@ func (r *Runsc) Restore(context context.Context, id string, cio runc.IO, opts *R
 	if opts != nil {
 		args = append(args, opts.args()...)
 	}
-	return r.start(context, cio, r.command(context, append(args, id)...))
+	return runOrError(context, r.command(context, append(args, id)...), cio)
 }
 
 // CheckpointOpts is a set of options to runsc.Checkpoint().
@@ -371,7 +314,7 @@ func (r *Runsc) Checkpoint(context context.Context, id string, opts *CheckpointO
 	if opts != nil {
 		args = append(args, opts.checkpointArgs()...)
 	}
-	if out, _, err := cmdOutput(r.command(context, append(args, id)...), true); err != nil {
+	if out, _, err := cmdOutput(context, r.command(context, append(args, id)...), true); err != nil {
 		return fmt.Errorf("unable to checkpoint: %w: %s", err, out)
 	}
 	return nil
@@ -383,7 +326,7 @@ func (r *Runsc) FSCheckpoint(context context.Context, id string, opts *Checkpoin
 	if opts != nil {
 		args = append(args, opts.fsCheckpointArgs()...)
 	}
-	if out, _, err := cmdOutput(r.command(context, append(args, id)...), true); err != nil {
+	if out, _, err := cmdOutput(context, r.command(context, append(args, id)...), true); err != nil {
 		return fmt.Errorf("unable to fscheckpoint: %w: %s", err, out)
 	}
 	return nil
@@ -429,7 +372,7 @@ type waitResult struct {
 
 // Wait will wait for a running container, and return its exit status.
 func (r *Runsc) Wait(context context.Context, id string) (int, error) {
-	data, stderr, err := cmdOutput(r.command(context, "wait", id), false)
+	data, stderr, err := cmdOutput(context, r.command(context, "wait", id), false)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %s", err, stderr)
 	}
@@ -448,7 +391,7 @@ func (r *Runsc) WaitWithOptions(context context.Context, id string, opts *WaitOp
 		args = append(args, opts.args()...)
 		isCustomWait = opts.Checkpoint || opts.Restore || opts.FSCheckpoint || opts.FSRestore
 	}
-	data, stderr, err := cmdOutput(r.command(context, append(args, id)...), false)
+	data, stderr, err := cmdOutput(context, r.command(context, append(args, id)...), false)
 	if err != nil {
 		return 0, fmt.Errorf("%w: %s", err, stderr)
 	}
@@ -509,40 +452,16 @@ func (r *Runsc) Exec(context context.Context, id string, spec specs.Process, opt
 		return err
 	}
 	args := []string{"exec", "--process", f.Name()}
+	var cio runc.IO
 	if opts != nil {
+		cio = opts.IO
 		oargs, err := opts.args()
 		if err != nil {
 			return err
 		}
 		args = append(args, oargs...)
 	}
-	cmd := r.command(context, append(args, id)...)
-	if opts != nil && opts.IO != nil {
-		opts.Set(cmd)
-	}
-	if cmd.Stdout == nil && cmd.Stderr == nil {
-		out, _, err := cmdOutput(cmd, true)
-		if err != nil {
-			return fmt.Errorf("%w: %s", err, out)
-		}
-		return nil
-	}
-	ec, err := Monitor.Start(cmd)
-	if err != nil {
-		return err
-	}
-	if opts != nil && opts.IO != nil {
-		if c, ok := opts.IO.(runc.StartCloser); ok {
-			if err := c.CloseAfterStart(); err != nil {
-				return err
-			}
-		}
-	}
-	status, err := Monitor.Wait(cmd, ec)
-	if err == nil && status != 0 {
-		err = fmt.Errorf("%s did not terminate successfully", cmd.Args[0])
-	}
-	return err
+	return runOrError(context, r.command(context, append(args, id)...), cio)
 }
 
 // Run runs the create, start, delete lifecycle of the container and returns
@@ -560,11 +479,7 @@ func (r *Runsc) Run(context context.Context, id, bundle string, opts *CreateOpts
 	if opts != nil && opts.IO != nil {
 		opts.Set(cmd)
 	}
-	ec, err := Monitor.Start(cmd)
-	if err != nil {
-		return -1, err
-	}
-	return Monitor.Wait(cmd, ec)
+	return run(context, cmd, nil)
 }
 
 // DeleteOpts is a set of options to runsc.Delete().
@@ -585,7 +500,7 @@ func (r *Runsc) Delete(context context.Context, id string, opts *DeleteOpts) err
 	if opts != nil {
 		args = append(args, opts.args()...)
 	}
-	return r.runOrError(r.command(context, append(args, id)...))
+	return runOrError(context, r.command(context, append(args, id)...), nil)
 }
 
 // KillOpts specifies options for killing a container and its processes.
@@ -612,13 +527,13 @@ func (r *Runsc) Kill(context context.Context, id string, sig int, opts *KillOpts
 	if opts != nil {
 		args = append(args, opts.args()...)
 	}
-	return r.runOrError(r.command(context, append(args, id, strconv.Itoa(sig))...))
+	return runOrError(context, r.command(context, append(args, id, strconv.Itoa(sig))...), nil)
 }
 
 // Stats return the stats for a container like cpu, memory, and I/O.
 func (r *Runsc) Stats(context context.Context, id string) (*runc.Stats, error) {
 	cmd := r.command(context, "events", "--stats", id)
-	data, stderr, err := cmdOutput(cmd, false)
+	data, stderr, err := cmdOutput(context, cmd, false)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", err, stderr)
 	}
@@ -678,7 +593,7 @@ func (r *Runsc) Events(context context.Context, id string, interval time.Duratio
 
 // Ps runs `runsc ps` for the container, and returns an error if it fails.
 func (r *Runsc) Ps(context context.Context, id string) error {
-	_, stderr, err := cmdOutput(r.command(context, "ps", "--format", "json", id), false)
+	_, stderr, err := cmdOutput(context, r.command(context, "ps", "--format", "json", id), false)
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, stderr)
 	}
@@ -687,7 +602,7 @@ func (r *Runsc) Ps(context context.Context, id string) error {
 
 // Top returns the table that `runsc ps` prints.
 func (r *Runsc) Top(context context.Context, id string) (*runc.TopResults, error) {
-	data, stderr, err := cmdOutput(r.command(context, "ps", "--format", "table", id), false)
+	data, stderr, err := cmdOutput(context, r.command(context, "ps", "--format", "table", id), false)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", err, stderr)
 	}
@@ -697,6 +612,15 @@ func (r *Runsc) Top(context context.Context, id string) (*runc.TopResults, error
 		return nil, fmt.Errorf("%s: ", err)
 	}
 	return topResults, nil
+}
+
+// Version returns the output of `runsc -version`.
+func (r *Runsc) Version(context context.Context) (string, error) {
+	out, _, err := cmdOutput(context, r.command(context, "-version"), true)
+	if err != nil {
+		return "", fmt.Errorf("failed to get runsc version: %w: %s", err, out)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func (r *Runsc) args() []string {
@@ -728,27 +652,54 @@ func (r *Runsc) args() []string {
 	return args
 }
 
-// runOrError will run the provided command.
-//
-// If an error is encountered and neither Stdout or Stderr was set the error
-// will be returned in the format of <error>: <stderr>.
-func (r *Runsc) runOrError(cmd *exec.Cmd) error {
-	if cmd.Stdout != nil || cmd.Stderr != nil {
+// run starts cmd, closes the parent's copies of the files of cio if cio is a
+// runc.StartCloser, waits for cmd, and returns its exit status. ctx must be the
+// context of cmd. If cmd fails and ctx ended, the error wraps the cause of ctx,
+// because the end of ctx kills cmd, and the exit status alone does not tell why.
+func run(ctx context.Context, cmd *exec.Cmd, cio runc.IO) (int, error) {
+	status, err := func() (int, error) {
 		ec, err := Monitor.Start(cmd)
 		if err != nil {
-			return err
+			return -1, err
 		}
-		status, err := Monitor.Wait(cmd, ec)
-		if err == nil && status != 0 {
-			err = fmt.Errorf("%s did not terminate successfully", cmd.Args[0])
+		if c, ok := cio.(runc.StartCloser); ok {
+			if err := c.CloseAfterStart(); err != nil {
+				return -1, err
+			}
 		}
-		return err
+		return Monitor.Wait(cmd, ec)
+	}()
+	if cause := context.Cause(ctx); cause != nil {
+		if err != nil {
+			return status, fmt.Errorf("%w: %q: %v", cause, cmd.Args[0], err)
+		}
+		if status != 0 {
+			return status, fmt.Errorf("%w: %q ended with status %d", cause, cmd.Args[0], status)
+		}
 	}
-	out, _, err := cmdOutput(cmd, true)
-	if err != nil {
-		return fmt.Errorf("%w: %s", err, out)
+	return status, err
+}
+
+// runOrError runs cmd with cio, which can be nil. ctx must be the context of
+// cmd.
+//
+// If cmd fails and neither its Stdout nor its Stderr is set, the error has the
+// format <error>: <output>.
+func runOrError(ctx context.Context, cmd *exec.Cmd, cio runc.IO) error {
+	if cio != nil {
+		cio.Set(cmd)
 	}
-	return nil
+	if cmd.Stdout == nil && cmd.Stderr == nil {
+		if out, _, err := cmdOutput(ctx, cmd, true); err != nil {
+			return fmt.Errorf("%w: %s", err, out)
+		}
+		return nil
+	}
+	status, err := run(ctx, cmd, cio)
+	if err == nil && status != 0 {
+		err = fmt.Errorf("%s did not terminate successfully", cmd.Args[0])
+	}
+	return err
 }
 
 // waitDelay force-closes a command's pipes this long after it dies, so Wait
@@ -772,7 +723,9 @@ func (r *Runsc) command(context context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-func cmdOutput(cmd *exec.Cmd, combined bool) ([]byte, []byte, error) {
+// cmdOutput runs cmd and returns its stdout and stderr, or, if combined is set,
+// both of them as the first result. ctx must be the context of cmd.
+func cmdOutput(ctx context.Context, cmd *exec.Cmd, combined bool) ([]byte, []byte, error) {
 	stdout := getBuf()
 	defer putBuf(stdout)
 	cmd.Stdout = stdout
@@ -784,12 +737,7 @@ func cmdOutput(cmd *exec.Cmd, combined bool) ([]byte, []byte, error) {
 		defer putBuf(stderr)
 		cmd.Stderr = stderr
 	}
-	ec, err := Monitor.Start(cmd)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	status, err := Monitor.Wait(cmd, ec)
+	status, err := run(ctx, cmd, nil)
 	if err == nil && status != 0 {
 		err = fmt.Errorf("%q did not terminate successfully", cmd.Args[0])
 	}
