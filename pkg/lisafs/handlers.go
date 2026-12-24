@@ -242,6 +242,8 @@ func FStatHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, 
 			resp, err = t.impl.Stat()
 			return err
 		})
+	case *BoundSocketFD:
+		return 0, unix.EINVAL
 	default:
 		panic(fmt.Sprintf("unknown fd type %T", t))
 	}
