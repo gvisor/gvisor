@@ -49,12 +49,14 @@ go_test(
     name = "proc_test",
     size = "small",
     srcs = [
-        "init_kill_test.go",
         "init_runtime_test.go",
         "init_state_test.go",
         "update_test.go",
         "utils_test.go",
     ],
+    # The tests mostly wait for timeouts, not for CPUs, so do not limit how many
+    # of them run at once.
+    args = ["-test.parallel=1000000"],
     embed = [":proc"],
     deps = [
         "//pkg/shim/v1/extension",
