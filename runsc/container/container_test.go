@@ -7594,7 +7594,7 @@ func TestCreateGoferProcessEROFSFiles(t *testing.T) {
 			{Type: erofs.Name, Source: image("b"), Destination: "/b"},
 		},
 	}}
-	files, _, _, _, err := c.createGoferProcess(testutil.TestConfig(t), nil, &sentryapi.PodMountHints{}, false, nil, nil, nil)
+	files, _, _, _, err := c.createGoferProcess(testutil.TestConfig(t), c.Spec, nil, &sentryapi.PodMountHints{}, false, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("createGoferProcess() failed: %v", err)
 	}
@@ -7629,7 +7629,7 @@ func TestInitGoferConfsError(t *testing.T) {
 			{Type: "bind", Source: missing, Destination: "/b"},
 		},
 	}}
-	if err := c.initGoferConfs(ovl, &sentryapi.PodMountHints{}, nil); err == nil {
+	if err := c.initGoferConfs(c.Spec, ovl, &sentryapi.PodMountHints{}, nil); err == nil {
 		t.Fatalf("initGoferConfs() succeeded with a missing mount source")
 	}
 	if c.GoferMountConfs != nil {
@@ -7638,7 +7638,7 @@ func TestInitGoferConfsError(t *testing.T) {
 	if err := os.Mkdir(missing, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.initGoferConfs(ovl, &sentryapi.PodMountHints{}, nil); err != nil {
+	if err := c.initGoferConfs(c.Spec, ovl, &sentryapi.PodMountHints{}, nil); err != nil {
 		t.Fatalf("initGoferConfs() failed: %v", err)
 	}
 	if got, want := len(c.GoferMountConfs), 3; got != want {
@@ -7683,8 +7683,8 @@ func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
 		t.Fatalf("NewRootfsHint: %v", err)
 	}
 
-	c := &Container{Spec: childSpec}
-	if err := c.initGoferConfs(config.Overlay2{}, podHints, rootfsHint); err != nil {
+	var c Container
+	if err := c.initGoferConfs(childSpec, config.Overlay2{}, podHints, rootfsHint); err != nil {
 		t.Fatalf("initGoferConfs: %v", err)
 	}
 	want := []bool{true, true, false, false}

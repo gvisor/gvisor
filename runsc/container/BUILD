@@ -104,6 +104,7 @@ go_test(
         "//pkg/sync",
         "//pkg/test/testutil",
         "//pkg/unet",
+        "//pkg/urpc",
         "//runsc/boot/procfs",
         "//runsc/boot/sentryapi",
         "//runsc/cgroup",

@@ -83,6 +83,7 @@ func TestModify(t *testing.T) {
 		c.changeStatus(Paused)
 		c.Spec.Linux.Resources = cpuRes(50000)
 		c.Sandbox.Restored = true
+		c.Sandbox.DeferCheckpoint = true
 		return nil
 	}); err != nil {
 		t.Fatalf("modify() failed: %v", err)
@@ -99,9 +100,15 @@ func TestModify(t *testing.T) {
 		if !stale.Sandbox.Restored {
 			t.Errorf("Restored not set in modify() of a stale copy")
 		}
+		if !stale.Sandbox.DeferCheckpoint {
+			t.Errorf("DeferCheckpoint not set in modify() of a stale copy")
+		}
 		return nil
 	}); err != nil {
 		t.Fatalf("modify() failed: %v", err)
+	}
+	if !load().Sandbox.DeferCheckpoint {
+		t.Error("stale writer cleared the saved DeferCheckpoint flag")
 	}
 
 	// A failed modification is not saved.
