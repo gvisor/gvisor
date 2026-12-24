@@ -25,7 +25,7 @@ import (
 
 // See //images/benchmarks:nginx for the served files.
 var nginxDocs = map[string]string{
-	"notfound": "notfound",
+	"notfound": tools.MissingDoc,
 	"1Kb":      "latin1k.txt",
 	"10Kb":     "latin10k.txt",
 	"100Kb":    "latin100k.txt",

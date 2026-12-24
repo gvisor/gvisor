@@ -38,5 +38,7 @@ go_test(
         "meminfo_test.go",
         "sysbench_test.go",
     ],
+    data = ["//images/benchmarks/hey"],
     embed = [":tools"],
+    deps = ["//pkg/test/testutil"],
 )
