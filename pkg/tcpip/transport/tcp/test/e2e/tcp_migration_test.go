@@ -24,6 +24,7 @@ import (
 	"time"
 	"unsafe"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
@@ -945,7 +946,7 @@ func saveAndRestore(t *testing.T, c *testcontext.Context) (*stack.Stack, *channe
 	if _, err := state.Load(t.Context(), &buf, restoredStack); err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	ep := channel.New(10, e2e.DefaultMTU, "")
+	ep := channel.New(256, e2e.DefaultMTU, "")
 	if err := restoredStack.CreateNIC(1, ep); err != nil {
 		t.Fatalf("CreateNIC failed: %v", err)
 	}
@@ -1290,88 +1291,96 @@ func drainSent(t *testing.T, c *testcontext.Context, n int) seqnum.Size {
 	return size
 }
 
-// TestRestoreProbeKeepsCongestionWindow checks that the probe counts as a send,
-// so that the endpoint keeps its congestion window when the reply to the probe
-// comes more than an RTO after the last data that it sent.
+// TestRestoreProbeKeepsCongestionWindow checks that an endpoint with data in
+// flight at save keeps its congestion window when the reply to the probe comes
+// more than an RTO after the last data that it sent.
 func TestRestoreProbeKeepsCongestionWindow(t *testing.T) {
-	data := make([]byte, 100000)
-	c := testcontext.NewWithOpts(t, testcontext.Options{
-		EnableV4: true,
-		MTU:      e2e.DefaultMTU,
-		Clock:    faketime.NewManualClock(),
-	})
-	defer c.Cleanup()
-	c.Stack().SetAllowLiveTCPMigration(true)
-	c.Stack().SetRemoveConf(true)
+	// flight is the number of segments in flight at save.
+	const flight = 14
+	for _, tc := range []struct {
+		name string
+		// acked is the number of segments of the flight that the reply
+		// acknowledges.
+		acked int
+		// wantSent is the number of segments that the endpoint sends after
+		// the reply. The congestion window is 21 segments at save, and slow
+		// start adds one for each acknowledged segment.
+		wantSent int
+	}{
+		{name: "WindowUpdate", acked: 0, wantSent: 21 - flight},
+		{name: "FlightAcknowledged", acked: flight, wantSent: 21 + flight},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testcontext.NewWithOpts(t, testcontext.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    faketime.NewManualClock(),
+			})
+			defer c.Cleanup()
+			c.Stack().SetAllowLiveTCPMigration(true)
+			c.Stack().SetRemoveConf(true)
 
-	c.CreateConnected(testcontext.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
-	if _, err := c.EP.Write(bytes.NewReader(data), tcpip.WriteOptions{}); err != nil {
-		t.Fatalf("Write failed: %v", err)
-	}
-	// The initial window is InitialCwnd segments. Acknowledge it, which grows
-	// the congestion window, and advertise a window of 15 segments, so that
-	// exactly 15 segments are outstanding at save.
-	first := drainSent(t, c, tcp.InitialCwnd)
-	mss := first / tcp.InitialCwnd
-	iss := seqnum.Value(testcontext.TestInitialSequenceNumber)
-	c.SendPacket(nil, &testcontext.Headers{
-		SrcPort: testcontext.TestPort,
-		DstPort: c.Port,
-		Flags:   header.TCPFlagAck,
-		SeqNum:  iss.Add(1),
-		AckNum:  c.IRS.Add(1).Add(first),
-		RcvWnd:  15 * mss,
-	})
-	if second := drainSent(t, c, 15); second != 15*mss {
-		t.Fatalf("sent %d bytes after the ACK, want %d", second, 15*mss)
-	}
-	var info tcpip.TCPInfoOption
-	if err := c.EP.GetSockOpt(&info); err != nil {
-		t.Fatalf("GetSockOpt(TCPInfoOption): %v", err)
-	}
-	if info.SndCwnd <= 10 {
-		t.Fatalf("SndCwnd = %d before save, want more than the initial window", info.SndCwnd)
-	}
-	rto := info.RTO
-	// Stay below the RTO, so the timer does not fire before save, but make
-	// the last send older than one RTO when the restored endpoint sends.
-	c.Stack().Clock().(*faketime.ManualClock).Advance(rto / 2)
+			c.CreateConnected(testcontext.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+			if _, err := c.EP.Write(bytes.NewReader(make([]byte, 100000)), tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write failed: %v", err)
+			}
+			mss := drainSent(t, c, tcp.InitialCwnd) / tcp.InitialCwnd
+			iss := seqnum.Value(testcontext.TestInitialSequenceNumber)
+			// reply builds an ACK for the given number of segments.
+			reply := func(acked, window seqnum.Size) buffer.Buffer {
+				return c.BuildSegment(nil, &testcontext.Headers{
+					SrcPort: testcontext.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  iss.Add(1),
+					AckNum:  c.IRS.Add(1 + acked*mss),
+					RcvWnd:  window * mss,
+				})
+			}
+			inject := func(s *stack.Stack, inbound func(tcpip.NetworkProtocolNumber, *stack.PacketBuffer), segment buffer.Buffer) {
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: segment})
+				defer pkt.DecRef()
+				inbound(ipv4.ProtocolNumber, pkt)
+				// Pause returns when the processors have handled the segment.
+				s.Pause()
+				s.Resume()
+			}
 
-	restoredStack, ep := saveAndRestore(t, c)
-	checkRestoreProbe(t, ep, c.IRS.Add(1).Add(first), iss.Add(1))
+			// Acknowledge the initial window, which doubles the congestion
+			// window, and let the receive window limit the next flight.
+			inject(c.Stack(), c.InjectInbound, reply(tcp.InitialCwnd, 1+flight))
+			drainSent(t, c, 1+flight)
+			// This ACK ends the RTT measurement. The endpoint sends nothing, so
+			// it takes no RTT sample from the reply after restore, and that
+			// reply does not make the RTO longer than the pause.
+			const acked = tcp.InitialCwnd + 1
+			inject(c.Stack(), c.InjectInbound, reply(acked, flight))
+			if b := c.GetPacketNonBlocking(); b != nil {
+				b.Release()
+				t.Fatal("endpoint sent data beyond the receive window")
+			}
+			var info tcpip.TCPInfoOption
+			if err := c.EP.GetSockOpt(&info); err != nil {
+				t.Fatalf("GetSockOpt(TCPInfoOption): %v", err)
+			}
+			if got, want := info.SndCwnd, uint32(21); got != want {
+				t.Fatalf("SndCwnd = %d before save, want %d", got, want)
+			}
+			// Stay below the RTO, so the timer does not fire before save, but
+			// make the last send older than one RTO when the restored endpoint
+			// sends.
+			c.Stack().Clock().(*faketime.ManualClock).Advance(info.RTO / 2)
 
-	// Open the peer's window without acknowledging new data, so that the
-	// endpoint sends as much as its congestion window allows. The restored
-	// endpoint has 5 segments of room if it kept the congestion window.
-	restoredStack.Clock().(*faketime.ManualClock).Advance(rto * 3 / 4)
-	ack := stack.NewPacketBuffer(stack.PacketBufferOptions{
-		Payload: c.BuildSegment(nil, &testcontext.Headers{
-			SrcPort: testcontext.TestPort,
-			DstPort: c.Port,
-			Flags:   header.TCPFlagAck,
-			SeqNum:  iss.Add(1),
-			AckNum:  c.IRS.Add(1).Add(first),
-			RcvWnd:  30000,
-		}),
-	})
-	ep.InjectInbound(ipv4.ProtocolNumber, ack)
-	ack.DecRef()
+			restoredStack, ep := saveAndRestore(t, c)
+			checkRestoreProbe(t, ep, c.IRS.Add(1+acked*mss), iss.Add(1))
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	pkt := ep.ReadContext(ctx)
-	if pkt == nil {
-		t.Fatal("no new data after the window opened, the congestion window was reset")
+			restoredStack.Clock().(*faketime.ManualClock).Advance(info.RTO * 3 / 4)
+			inject(restoredStack, ep.InjectInbound, reply(acked+seqnum.Size(tc.acked), 40))
+			if got := ep.Drain(); got != tc.wantSent {
+				t.Errorf("sent %d segments after the reply, want %d", got, tc.wantSent)
+			}
+		})
 	}
-	defer pkt.DecRef()
-	v := pkt.ToView()
-	defer v.Release()
-	checker.IPv4(t, v,
-		checker.TCP(
-			checker.DstPort(testcontext.TestPort),
-			checker.TCPSeqNum(uint32(c.IRS.Add(1).Add(first+15*mss))),
-		),
-	)
 }
 
 // TestTCPMigrationGSOChange checks that a connected endpoint that restores

@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/test/packetimpact/testbench"
 )
 
@@ -80,18 +81,23 @@ func TestTCPInfoOptions(t *testing.T) {
 	}
 }
 
-func TestTCPInfo(t *testing.T) {
-	// Create a socket, listen, TCP connect, and accept.
+func connect(t *testing.T) (testbench.DUT, testbench.TCPIPv4, int32) {
+	t.Helper()
 	dut := testbench.NewDUT(t)
 	listenFD, remotePort := dut.CreateListener(t, unix.SOCK_STREAM, unix.IPPROTO_TCP, 1)
-	defer dut.Close(t, listenFD)
+	t.Cleanup(func() { dut.Close(t, listenFD) })
 
 	conn := dut.Net.NewTCPIPv4(t, testbench.TCP{DstPort: &remotePort}, testbench.TCP{SrcPort: &remotePort})
-	defer conn.Close(t)
+	t.Cleanup(func() { conn.Close(t) })
 	conn.Connect(t)
 
 	acceptFD, _ := dut.Accept(t, listenFD)
-	defer dut.Close(t, acceptFD)
+	t.Cleanup(func() { dut.Close(t, acceptFD) })
+	return dut, conn, acceptFD
+}
+
+func TestTCPInfo(t *testing.T) {
+	dut, conn, acceptFD := connect(t)
 
 	// Send and receive sample data.
 	sampleData := []byte("Sample Data")
@@ -149,5 +155,68 @@ func TestTCPInfo(t *testing.T) {
 	}
 	if info.SndCwnd != 1 {
 		t.Errorf("expected send congestion window to be 1, got: %d", info.SndCwnd)
+	}
+}
+
+// TestIdleRestart checks that a pause in sending data longer than the
+// retransmission timeout reduces the congestion window to the initial window,
+// also if the DUT acknowledged data from the peer during the pause.
+func TestIdleRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		peerSends bool
+	}{
+		{name: "Quiet"},
+		{name: "PeerSends", peerSends: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dut, conn, fd := connect(t)
+			// send sends n bytes from the DUT and receives them.
+			send := func(n uint32) {
+				t.Helper()
+				if got := dut.Send(t, fd, make([]byte, n), 0); got != int32(n) {
+					t.Fatalf("Send = %d, want %d", got, n)
+				}
+				for end := conn.RemoteSeqNum(t).Add(seqnum.Size(n)); conn.RemoteSeqNum(t).LessThan(end); {
+					if _, err := conn.Expect(t, testbench.TCP{}, time.Second); err != nil {
+						t.Fatalf("expected data: %s", err)
+					}
+				}
+			}
+			// ack acknowledges all data on a segment that carries one byte. The
+			// DUT has processed the acknowledgement when it can read the byte.
+			ack := func() {
+				t.Helper()
+				conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck)}, &testbench.Payload{Bytes: []byte{'x'}})
+				if got := dut.Recv(t, fd, 1, 0); string(got) != "x" {
+					t.Fatalf("Recv = %q, want %q", got, "x")
+				}
+			}
+
+			info := dut.GetSockOptTCPInfo(t, fd)
+			initial := info.SndCwnd
+			for info.SndCwnd < 2*initial {
+				send(info.SndCwnd * info.SndMss)
+				ack()
+				info = dut.GetSockOptTCPInfo(t, fd)
+			}
+
+			// A sender can halve its window for each RTO of the pause.
+			rto := time.Duration(info.RTO) * time.Microsecond
+			for range 24 {
+				time.Sleep(rto / 4)
+				if tc.peerSends {
+					ack()
+				}
+			}
+
+			// The ACK for the first segment after the pause can grow the window
+			// by one.
+			send(1)
+			ack()
+			if got, limit := dut.GetSockOptTCPInfo(t, fd).SndCwnd, initial+1; got > limit {
+				t.Errorf("congestion window after the pause = %d, want at most %d (%d before the pause)", got, limit, info.SndCwnd)
+			}
+		})
 	}
 }
