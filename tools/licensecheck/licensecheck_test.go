@@ -15,19 +15,17 @@
 package licensecheck
 
 import (
-	"bytes"
 	_ "embed"
 	"errors"
-	"io"
+	"fmt"
 	"io/fs"
-	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
-
-	"gvisor.dev/gvisor/pkg/zip"
+	"testing/fstest"
 )
 
 // Verbatim notices from the modules that exposed incomplete discovery:
@@ -42,204 +40,198 @@ var (
 	udiffMIT string
 )
 
-func TestParseGitHubCodeloadURL(t *testing.T) {
+func TestArchive(t *testing.T) {
+	const (
+		mirror = "https://bcr.cloudflaremirrors.com/github.com/a/b/v1.tar.gz"
+		origin = "https://github.com/a/b/v1.tar.gz"
+		sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	)
 	for _, test := range []struct {
-		url  string
-		want [3]string
+		name, repo string
+		want       dep
+		wantErr    string
 	}{
 		{
-			url:  "https://codeload.github.com/torvalds/linux/tar.gz/fd73f4a6659897191fa0d40695fe370925dd3780",
-			want: [3]string{"torvalds", "linux", "fd73f4a6659897191fa0d40695fe370925dd3780"},
+			name: "module",
+			repo: `{"canonicalName": "b+", "moduleKey": "b@1", "attribute": [
+				{"name": "url", "stringValue": ""},
+				{"name": "urls", "stringListValue": ["` + mirror + `", "` + origin + `"]},
+				{"name": "sha256", "stringValue": ""},
+				{"name": "integrity", "stringValue": "sha256-ASNFZ4mrze8BI0VniavN7wEjRWeJq83vASNFZ4mrze8="}]}`,
+			want: dep{name: "b", version: origin, sha256: sha256, repo: "b+"},
 		},
 		{
-			url:  "https://codeload.github.com/example/project/tar.gz/refs/heads/release/v1",
-			want: [3]string{"example", "project", "refs/heads/release/v1"},
+			name: "extension repo",
+			repo: `{"canonicalName": "llvm++llvm+llvm-project", "originalName": "llvm-project", "attribute": [
+				{"name": "url", "stringValue": "https://example.com/llvm.tar.zst"},
+				{"name": "sha256", "stringValue": "` + sha256 + `"}]}`,
+			want: dep{name: "llvm-project", version: "https://example.com/llvm.tar.zst", sha256: sha256, repo: "llvm++llvm+llvm-project"},
 		},
 		{
-			url:  "https://codeload.github.com/example/project/zip/refs/tags/v1.0",
-			want: [3]string{"example", "project", "refs/tags/v1.0"},
+			name:    "no URL",
+			repo:    `{"originalName": "b", "attribute": [{"name": "sha256", "stringValue": "` + sha256 + `"}]}`,
+			wantErr: "b has no URL",
 		},
-	} {
-		t.Run(test.url, func(t *testing.T) {
-			owner, repo, ref, err := parseGitHubURL(test.url)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := [3]string{owner, repo, ref}; got != test.want {
-				t.Errorf("parseGitHubURL = %q, want %q", got, test.want)
-			}
-		})
-	}
-}
-
-// The public LLVM source extension imports libraries separately from compiler
-// toolchains. Their archive identity comes from the generated repository rule.
-func TestLLVMSourceDependency(t *testing.T) {
-	const sourceURL = "https://github.com/hermeticbuild/llvm-redist/releases/download/llvmorg-23.1.2-r1/llvm-project-23.1.2.src.tar.zst"
-	const sourceSHA = "271da53a2feb0cb221a9276a14268a3b76ad802c7fc8fb1098291a43b06e4c56"
-	graph, err := parseModGraph(`{
-  "extensionUsages": [
-    {"key": "@@llvm+//extensions:llvm.bzl%llvm", "used_repos": ["llvm-project"]},
-    {"key": "@@llvm+//extensions:llvm_toolchain.bzl%llvm_toolchain", "used_repos": ["llvm_toolchain"]},
-    {"key": "@@another+//extensions:llvm.bzl%llvm", "used_repos": ["unrelated"]}
-  ]
-}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	refs, err := graph.repoRefs(func(subcommand string, args ...string) (string, error) {
-		t.Fatalf("unexpected bazel mod %s %v", subcommand, args)
-		return "", nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []repoRef{{"@llvm-project", "llvm-project"}}; !slices.Equal(refs, want) {
-		t.Fatalf("source repository selection = %v, want %v", refs, want)
-	}
-	for _, test := range []struct {
-		name, url, sha256, wantErr string
-	}{
-		{name: "pinned source", url: sourceURL, sha256: sourceSHA},
-		{name: "missing URL", sha256: sourceSHA, wantErr: "llvm_project_archive llvm-project has no URL"},
-		{name: "missing checksum", url: sourceURL, wantErr: "llvm_project_archive llvm-project has no SHA-256"},
+		{
+			name:    "no hash",
+			repo:    `{"originalName": "b", "attribute": [{"name": "url", "stringValue": "` + origin + `"}]}`,
+			wantErr: "b has no SHA-256",
+		},
+		{
+			name: "unsupported hash",
+			repo: `{"originalName": "b", "attribute": [
+				{"name": "url", "stringValue": "` + origin + `"},
+				{"name": "integrity", "stringValue": "sha384-AAAA"}]}`,
+			wantErr: "b has no SHA-256",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			// Missing attributes are omitted, as in show_repo output.
-			row := "## @llvm-project:\nllvm_project_archive(\n"
-			if test.url != "" {
-				row += "  url = \"" + test.url + "\",\n"
-			}
-			if test.sha256 != "" {
-				row += "  sha256 = \"" + test.sha256 + "\",\n"
-			}
-			repos, err := parseShowRepos(row + ")\n")
+			var bazel Bazel = func(string, ...string) (string, error) { return test.repo, nil }
+			repos, err := bazel.showRepos(nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			repo, ok := repos[refs[0].ref]
-			if !ok {
-				t.Fatalf("show_repo did not report selected repository %s", refs[0].ref)
-			}
-			got, err := repo.archiveDependency(refs[0].name)
+			got, err := repos[0].archive()
 			if test.wantErr != "" {
 				if err == nil || err.Error() != test.wantErr {
-					t.Fatalf("archiveDependency = %+v, %v, want error %q", got, err, test.wantErr)
+					t.Fatalf("archive() = %+v, %v, want error %q", got, err, test.wantErr)
 				}
 				return
 			}
-			want := dep{name: "llvm-project", kind: kindArchive, url: sourceURL, sha256: sourceSHA}
-			if err != nil || got != want {
-				t.Fatalf("archiveDependency = %+v, %v, want %+v", got, err, want)
+			if err != nil || got != test.want {
+				t.Fatalf("archive() = %+v, %v, want %+v", got, err, test.want)
 			}
 		})
 	}
 }
 
 func TestRejectPipExtension(t *testing.T) {
-	graph, err := parseModGraph(`{"extensionUsages":[{"key":"@@rules_python+//python/extensions:pip.bzl%pip","used_repos":["python_tools"]}]}`)
-	if err != nil {
-		t.Fatal(err)
+	var bazel Bazel = func(string, ...string) (string, error) {
+		return `{"extensionUsages":[{"key":"@@rules_python+//python/extensions:pip.bzl%pip","used_repos":["python_tools"]}]}`, nil
 	}
-	if _, err := graph.repoRefs(nil); err == nil || !strings.Contains(err.Error(), "requires wheel license auditing") {
-		t.Fatalf("repoRefs = %v, want unaudited pip extension error", err)
+	if _, err := enumerate(Paths{}, bazel); err == nil || !strings.Contains(err.Error(), "requires wheel license auditing") {
+		t.Fatalf("enumerate() = %v, want unaudited pip extension error", err)
 	}
 }
 
-func TestModuleLicenses(t *testing.T) {
-	const prefix = "example.com/module@v1.0.0/"
+func TestReadLicenses(t *testing.T) {
 	for _, test := range []struct {
 		name    string
 		files   map[string]string
+		source  string
+		archive bool // Not a Go module.
 		want    Licenses
 		wantErr string
 	}{
 		{
 			name: "split notices",
 			files: map[string]string{
-				prefix + "LICENSE-BSD": udiffBSD,
-				prefix + "LICENSE-MIT": udiffMIT,
+				"LICENSE-BSD": udiffBSD,
+				"LICENSE-MIT": udiffMIT,
 			},
 			want: Licenses{"BSD-3-Clause", "MIT"},
 		},
 		{
 			name: "source files alongside notices",
 			files: map[string]string{
-				prefix + "LICENSE":         udiffMIT,
-				prefix + "LICENSE.docs":    udiffBSD,
-				prefix + "license.go":      "package licensecheck\n",
-				prefix + "license_test.go": "package licensecheck\n",
+				"LICENSE":         udiffMIT,
+				"LICENSE.docs":    udiffBSD,
+				"license.go":      "package licensecheck\n",
+				"license_test.go": "package licensecheck\n",
 			},
 			want: Licenses{"BSD-3-Clause", "MIT"},
 		},
 		{
 			name: "unrecognized notice alongside known notice",
 			files: map[string]string{
-				prefix + "LICENSE":     "All rights reserved. Do not redistribute.",
-				prefix + "LICENSE-MIT": udiffMIT,
+				"LICENSE":     "All rights reserved. Do not redistribute.",
+				"LICENSE-MIT": udiffMIT,
 			},
 			wantErr: "LICENSE: cannot classify license text",
 		},
 		{
 			name:  "readme grant",
-			files: map[string]string{prefix + "README.md": overflowReadme},
+			files: map[string]string{"README.md": overflowReadme},
 			want:  Licenses{"MIT"},
+		},
+		{
+			name: "archive readme is not a grant",
+			files: map[string]string{
+				"README.md": "Bundled zlib-ng uses the Apache License, Version 2.0.",
+				"UNLICENSE": "This is free and unencumbered software released into the public domain.",
+			},
+			archive: true,
+			wantErr: "no license notice at the root",
+		},
+		{
+			name:    "selected archive readme",
+			files:   map[string]string{"README.md": overflowReadme},
+			source:  "README.md",
+			archive: true,
+			want:    Licenses{"MIT"},
 		},
 		{
 			name: "primary notices take precedence",
 			files: map[string]string{
-				prefix + "License_BSD": udiffBSD,
-				prefix + "README.md":   overflowReadme,
+				"License_BSD": udiffBSD,
+				"README.md":   overflowReadme,
 			},
 			want: Licenses{"BSD-3-Clause"},
 		},
 		{
 			name: "unrecognized primary notice",
 			files: map[string]string{
-				prefix + "COPYING":   "All rights reserved. Do not redistribute.",
-				prefix + "README.md": overflowReadme,
+				"COPYING":   "All rights reserved. Do not redistribute.",
+				"README.md": overflowReadme,
 			},
 			wantErr: "cannot classify license text",
 		},
 		{
 			name:    "readme reference is not a grant",
-			files:   map[string]string{prefix + "README": "See https://opensource.org/licenses/MIT for background."},
+			files:   map[string]string{"README": "See https://opensource.org/licenses/MIT for background."},
 			wantErr: "cannot classify license text",
 		},
 		{
 			name: "root membership",
 			files: map[string]string{
-				prefix + "source.go":               udiffMIT,
-				prefix + "nested/LICENSE":          udiffMIT,
-				"example.com/other@v1.0.0/LICENSE": udiffMIT,
+				"source.go":      udiffMIT,
+				"nested/LICENSE": udiffMIT,
 			},
-			wantErr: "no license notice at module root",
+			wantErr: "no license notice at the root",
+		},
+		{
+			name:   "selected notice of a dual license",
+			files:  map[string]string{"COPYING": udiffBSD, "LICENSE": udiffMIT},
+			source: "LICENSE",
+			want:   Licenses{"MIT"},
+		},
+		{
+			name:   "selected nested notice",
+			files:  map[string]string{"LICENSE": udiffMIT, "lib/NOTICE": udiffBSD},
+			source: "lib/NOTICE",
+			want:   Licenses{"BSD-3-Clause"},
+		},
+		{
+			name:    "missing selected notice",
+			files:   map[string]string{"LICENSE": udiffMIT},
+			source:  "COPYING",
+			wantErr: "file does not exist",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var body bytes.Buffer
-			z := zip.NewWriter(&body)
+			repo := make(fstest.MapFS)
 			for name, text := range test.files {
-				w, err := z.Create(name)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := w.Write([]byte(text)); err != nil {
-					t.Fatal(err)
-				}
+				repo[name] = &fstest.MapFile{Data: []byte(text)}
 			}
-			if err := z.Close(); err != nil {
-				t.Fatal(err)
-			}
-			got, err := moduleLicenses(body.Bytes(), prefix)
+			got, err := readLicenses(repo, test.source, !test.archive)
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
-					t.Fatalf("moduleLicenses = %v, %v, want error %q", got, err, test.wantErr)
+					t.Fatalf("readLicenses = %v, %v, want error %q", got, err, test.wantErr)
 				}
 				return
 			}
 			if err != nil || !slices.Equal(got, test.want) {
-				t.Fatalf("moduleLicenses = %v, %v, want %v", got, err, test.want)
+				t.Fatalf("readLicenses = %v, %v, want %v", got, err, test.want)
 			}
 		})
 	}
@@ -348,43 +340,61 @@ func TestClassify(t *testing.T) {
 	}
 }
 
-func TestVerifyProblems(t *testing.T) {
-	deps := []dep{
-		{name: "example.com/mod", kind: kindGoModule, version: "v1.2.0"},
-		{name: "some-archive", kind: kindArchive, url: "https://github.com/a/b/archive/refs/tags/v3.tar.gz", sha256: "cafe"},
+func TestCompare(t *testing.T) {
+	audited := []Entry{
+		{Dependency: "example.com/mod", Version: "v1.2.0", License: Licenses{mit}},
+		{Dependency: "some-archive", Version: "https://github.com/a/b/v3.tar.gz", SHA256: "cafe", License: Licenses{apache2}},
 	}
-	entries := []Entry{
-		{Dependency: "example.com/mod", Version: "v1.2.0", Retrieved: "2026-08-26", Commit: "abc", SHA256: "beef", License: Licenses{mit}},
-		{Dependency: "some-archive", Version: "https://github.com/a/b/archive/refs/tags/v3.tar.gz", Retrieved: "2026-08-26", Commit: "def", SHA256: "cafe", License: Licenses{apache2}},
-	}
-	if problems := verifyProblems(deps, entries); len(problems) != 0 {
-		t.Errorf("verifyProblems on up-to-date entries = %v, want none", problems)
-	}
-	// A version bump without re-fetching must be flagged, for both kinds.
-	deps[0].version = "v1.3.0"
-	deps[1].url = "https://github.com/a/b/archive/refs/tags/v4.tar.gz"
-	problems := verifyProblems(deps, entries)
-	if len(problems) != 2 ||
-		!strings.Contains(problems[0], `example.com/mod was audited at "v1.2.0", but is now "v1.3.0"`) ||
-		!strings.Contains(problems[1], "some-archive was audited at") {
-		t.Errorf("verifyProblems after version bump = %v, want two audited-at problems", problems)
-	}
-	// A changed archive pin (same URL) must also be flagged.
-	deps[0].version = "v1.2.0"
-	deps[1].url = "https://github.com/a/b/archive/refs/tags/v3.tar.gz"
-	deps[1].sha256 = "d00d"
-	problems = verifyProblems(deps, entries)
-	if len(problems) != 1 || !strings.Contains(problems[0], `some-archive was audited with sha256 "cafe", but is now pinned to "d00d"`) {
-		t.Errorf("verifyProblems after pin change = %v, want one sha256 problem", problems)
-	}
-	// Missing and stale entries are still flagged.
-	deps[0].version = "v1.2.0"
-	deps[1].name = "renamed-archive"
-	problems = verifyProblems(deps, entries)
-	if len(problems) != 2 ||
-		!strings.Contains(problems[0], "missing entry for renamed-archive") ||
-		!strings.Contains(problems[1], "stale entry for some-archive") {
-		t.Errorf("verifyProblems after rename = %v, want missing+stale", problems)
+	for _, test := range []struct {
+		name   string
+		change func([]Entry) []Entry
+		want   []string
+	}{
+		{
+			name:   "same",
+			change: func(entries []Entry) []Entry { return entries },
+		},
+		{
+			name: "version",
+			change: func(entries []Entry) []Entry {
+				entries[0].Version = "v1.1.0"
+				return entries
+			},
+			want: []string{`example.com/mod has version "v1.2.0", but is recorded as "v1.1.0"`},
+		},
+		{
+			name: "sha256",
+			change: func(entries []Entry) []Entry {
+				entries[1].SHA256 = "beef"
+				return entries
+			},
+			want: []string{`some-archive has sha256 "cafe", but is recorded with "beef"`},
+		},
+		{
+			name: "license",
+			change: func(entries []Entry) []Entry {
+				entries[1].License = Licenses{mit}
+				return entries
+			},
+			want: []string{"some-archive has license Apache-2.0, but is recorded with MIT"},
+		},
+		{
+			name: "renamed",
+			change: func(entries []Entry) []Entry {
+				entries[1].Dependency = "old-archive"
+				return entries
+			},
+			want: []string{
+				"missing entry for some-archive",
+				"stale entry for old-archive, which is no longer a dependency",
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := compare(test.change(slices.Clone(audited)), audited); !slices.Equal(got, test.want) {
+				t.Errorf("compare() = %q, want %q", got, test.want)
+			}
+		})
 	}
 }
 
@@ -491,74 +501,6 @@ func TestCheckPolicy(t *testing.T) {
 	}
 }
 
-func TestFetchArtifactAudit(t *testing.T) {
-	const (
-		commit = "778dd2254be47d7d9e039a8c412032ad18126941"
-		host   = "https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.1/codeql-bundle-linux64.tar.gz"
-		hash   = "1d380f79896ededc654c7b21fafb3360136f1aeb678ad4df4df9af3910c6b815"
-		source = "https://raw.githubusercontent.com/github/codeql-cli-binaries/" + commit + "/LICENSE.md"
-	)
-	cli := License("LicenseRef-CodeQL-Bundle-2.27.1")
-	for _, tc := range []struct {
-		name             string
-		licenses         Licenses
-		url, sha, notice string
-		duplicate        bool
-		wantErr          string
-	}{
-		{name: "custom bundle", licenses: Licenses{cli, mit}, url: host, sha: hash},
-		{name: "changed URL", licenses: Licenses{cli}, url: host + "?new", sha: hash, wantErr: "was audited at"},
-		{name: "changed SHA", licenses: Licenses{cli}, url: host, sha: strings.Repeat("a", 64), wantErr: "was audited with sha256"},
-		{name: "invalid SHA", licenses: Licenses{cli}, url: host, sha: "abcd", wantErr: "requires a pinned SHA256"},
-		{name: "invalid reference", licenses: Licenses{"LicenseRef-Code_QL"}, url: host, sha: hash, wantErr: "unknown license"},
-		{name: "misspelled reference", licenses: Licenses{"LicenceRef-CodeQL"}, url: host, sha: hash, wantErr: "unknown license"},
-		{name: "reference and source", licenses: Licenses{cli}, url: host, sha: hash, notice: source, wantErr: "LicenseRef cannot be combined with license_source"},
-		{name: "invalid explicit source", licenses: Licenses{cli}, url: host, sha: hash, notice: "https://example.com/LICENSE", wantErr: "license_source must identify"},
-		{name: "duplicate entries", licenses: Licenses{cli}, url: host, sha: hash, duplicate: true, wantErr: "duplicate entry"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := Paths{YAML: filepath.Join(t.TempDir(), "dependencies.yaml")}
-			e := Entry{Dependency: "bundle", Version: host, SHA256: hash, Retrieved: "2026-10-02", License: tc.licenses, LicenseSource: tc.notice}
-			if tc.notice != "" {
-				e.Commit = commit
-			}
-			entries := []Entry{e}
-			if tc.duplicate {
-				entries = append(entries, e)
-			}
-			if err := writeEntries(p.YAML, entries); err != nil {
-				t.Fatal(err)
-			}
-			before, err := os.ReadFile(p.YAML)
-			if err != nil {
-				t.Fatal(err)
-			}
-			previousHTTP := httpClient
-			t.Cleanup(func() { httpClient = previousHTTP })
-			httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				t.Errorf("unexpected repository request: %s", req.URL)
-				body := "Permission is hereby granted, free of charge"
-				if req.URL.Host == "api.github.com" {
-					body = commit
-				}
-				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
-			})}
-			d := dep{name: e.Dependency, kind: kindArchive, url: tc.url, sha256: tc.sha}
-			err = fetch(p, []dep{d})
-			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
-				t.Fatalf("fetch() = %v, want error containing %q", err, tc.wantErr)
-			}
-			after, err := os.ReadFile(p.YAML)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(before, after) {
-				t.Errorf("fetch changed the audit:\n%s", after)
-			}
-		})
-	}
-}
-
 func TestArtifactLicensePolicy(t *testing.T) {
 	e := Entry{Dependency: "bundle", License: Licenses{"LicenseRef-CodeQL-Bundle-2.27.1"}}
 	policy := &Policy{AllowedLicenses: []License{mit}}
@@ -571,251 +513,322 @@ func TestArtifactLicensePolicy(t *testing.T) {
 	}
 }
 
-func TestLicenseSourceIdentity(t *testing.T) {
-	const artifact = "https://github.com/example/builder/releases/download/v1/tool.tar.gz"
-	const commit = "0123456789abcdef0123456789abcdef01234567"
-	const source = "https://raw.githubusercontent.com/example/upstream/" + commit + "/COPYING"
-	const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	for _, test := range []struct {
-		name     string
-		url      string
-		hash     string
-		source   string
-		goModule bool
-		wantErr  bool
-	}{
-		{name: "pinned", url: artifact, hash: hash, source: source},
-		{name: "automatic", url: artifact, hash: hash},
-		{name: "changed artifact", url: artifact + "?changed", hash: hash, source: source, wantErr: true},
-		{name: "changed digest", url: artifact, hash: strings.Repeat("a", 64), source: source, wantErr: true},
-		{name: "unpinned artifact", url: artifact, source: source, wantErr: true},
-		{name: "mutable notice", url: artifact, hash: hash, source: strings.ReplaceAll(source, commit, "main"), wantErr: true},
-		{name: "notice traversal", url: artifact, hash: hash, source: strings.ReplaceAll(source, "/COPYING", "/../main/COPYING"), wantErr: true},
-		{name: "encoded traversal", url: artifact, hash: hash, source: strings.ReplaceAll(source, "/COPYING", "/%2e%2e/main/COPYING"), wantErr: true},
-		{name: "go module", url: artifact, hash: hash, source: source, goModule: true, wantErr: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			d := dep{name: "tool", kind: kindArchive, url: test.url, sha256: test.hash}
-			if test.goModule {
-				d.kind = kindGoModule
-			}
-			e := Entry{Version: artifact, SHA256: hash, LicenseSource: test.source}
-			got, err := licenseSourceCommit(d, e)
-			if (err != nil) != test.wantErr {
-				t.Fatalf("licenseSourceCommit = %q, %v; want error %t", got, err, test.wantErr)
-			}
-			if !test.wantErr && test.source != "" && got != commit {
-				t.Fatalf("licenseSourceCommit = %q, want %q", got, commit)
-			}
-		})
+// fakeBazel answers the queries of an audit for a workspace with one archive,
+// two Go modules and one QEMU emulator.
+func fakeBazel(outputBase string) Bazel {
+	const goRepo = `{"canonicalName": "gazelle++go_deps+%[1]s", "repoRuleName": "go_repository", "originalName": "%[1]s", "attribute": [
+		{"name": "importpath", "stringValue": "example.com/%[1]s"}, {"name": "version", "stringValue": "v1.1.0"}]}`
+	const archive = `{"canonicalName": %q, "repoRuleName": "http_archive", "originalName": %q, "attribute": [
+		{"name": "urls", "stringListValue": ["https://example.com/archive.tar.gz"]}, {"name": "sha256", "stringValue": "cafe"}]}`
+	answers := map[string]string{
+		"mod graph --depth=1 --extension_info=all --output=json": `{"extensionUsages": [
+			{"key": "@@//:MODULE.bazel%@bazel_tools//tools/build_defs/repo:http.bzl http_archive", "used_repos": ["archive"]},
+			{"key": "@@gazelle+//:extensions.bzl%go_deps", "used_repos": ["imported"]},
+			{"key": "@@rules_python+//python/extensions:python.bzl%python", "used_repos": ["toolchain"]},
+			{"key": "@@rules_qemu+//qemu/extension:qemu.bzl%qemu", "used_repos": ["qemu_user_toolchains"]}]}`,
+		"mod dump_repo_mapping ": `{"archive": "+http_archive+archive", "imported": "gazelle++go_deps+imported", "qemu_user_toolchains": "qemu+hub"}`,
+		"mod dump_repo_mapping gazelle++go_deps+imported": `{"imported": "gazelle++go_deps+imported", "indirect": "gazelle++go_deps+indirect",
+			"config": "gazelle++go_deps+config", "unrelated": "gazelle++go_deps+unrelated", "tools": "gazelle++other+tools"}`,
+		"mod dump_repo_mapping qemu+hub": `{"qemu_user_prebuilt_a": "qemu+a"}`,
+		"mod show_repo --output=streamed_jsonproto @archive @@qemu+a": fmt.Sprintf(archive, "+http_archive+archive", "archive") + "\n" +
+			fmt.Sprintf(archive, "qemu+a", "qemu_user_prebuilt_a"),
+		"mod show_repo --output=streamed_jsonproto @@gazelle++go_deps+config @@gazelle++go_deps+imported @@gazelle++go_deps+indirect @@gazelle++go_deps+unrelated": `{"canonicalName": "gazelle++go_deps+config", "repoRuleName": "config"}` +
+			fmt.Sprintf(goRepo, "imported") + fmt.Sprintf(goRepo, "indirect") + fmt.Sprintf(goRepo, "unrelated"),
+		"fetch --repo=@@+http_archive+archive --repo=@@gazelle++go_deps+imported --repo=@@gazelle++go_deps+indirect":                 "",
+		"fetch --repo=@@+http_archive+archive --repo=@@gazelle++go_deps+imported --repo=@@gazelle++go_deps+indirect --repo=@@qemu+a": "",
+		"info output_base": outputBase + "\n",
+	}
+	return func(command string, args ...string) (string, error) {
+		query := strings.Join(append([]string{command}, args...), " ")
+		answer, ok := answers[query]
+		if !ok {
+			return "", fmt.Errorf("unexpected query %q", query)
+		}
+		return answer, nil
 	}
 }
 
-func TestVerifyLicenseSource(t *testing.T) {
-	const commit = "0123456789abcdef0123456789abcdef01234567"
-	d := dep{name: "tool", kind: kindArchive, url: "https://example.com/tool.tar.gz", sha256: strings.Repeat("a", 64)}
-	e := Entry{Dependency: d.name, Version: d.url, SHA256: d.sha256, Retrieved: "2026-10-17", Commit: commit, License: Licenses{gpl2}, LicenseSource: "https://raw.githubusercontent.com/example/upstream/" + commit + "/COPYING"}
-	if problems := verifyProblems([]dep{d}, []Entry{e}); len(problems) != 0 {
-		t.Fatalf("verifyProblems = %v, want a valid explicit notice", problems)
-	}
-	e.Commit = strings.Repeat("b", 40)
-	if problems := verifyProblems([]dep{d}, []Entry{e}); len(problems) != 1 || !strings.Contains(problems[0], "license_source commit") {
-		t.Fatalf("verifyProblems = %v, want mismatched notice commit", problems)
-	}
-	e.LicenseSource = "https://raw.githubusercontent.com/example/upstream/main/COPYING"
-	if problems := verifyProblems([]dep{d}, []Entry{e}); len(problems) != 1 || !strings.Contains(problems[0], "pinned to a full commit") {
-		t.Fatalf("verifyProblems = %v, want unpinned notice error", problems)
-	}
-}
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
-
-func TestReadRepoMapping(t *testing.T) {
-	for _, tc := range []struct {
-		name, out, want string
-		err             error
-	}{
-		{name: "query error", err: errors.New("Bazel query failed"), want: "Bazel query failed"},
-		{name: "no mapping", out: "no json here", want: "no repository mapping JSON"},
-		{name: "invalid mapping", out: "{invalid json", want: "cannot parse repository mapping"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var mod BazelMod = func(string, ...string) (string, error) { return tc.out, tc.err }
-			if _, err := mod.readRepoMapping("hub"); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("readRepoMapping() error = %v, want %q", err, tc.want)
-			}
-		})
-	}
-}
-
-func TestEnumerateAndFetchQemuLicenseSource(t *testing.T) {
-	origHTTPClient := httpClient
-	defer func() {
-		httpClient = origHTTPClient
-	}()
-
-	const (
-		depName  = "qemu_user_prebuilt_linux_amd64_aarch64"
-		artifact = "https://github.com/hermeticbuild/rules_qemu/releases/download/v0.3.0/qemu.tar.zst"
-		sha      = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-		commit   = "0123456789abcdef0123456789abcdef01234567"
-		source   = "https://raw.githubusercontent.com/qemu/qemu/" + commit + "/COPYING"
-		gpl2Text = "GNU GENERAL PUBLIC LICENSE Version 2, June 1991"
-	)
-
-	dir := t.TempDir()
-	goModPath := filepath.Join(dir, "go.mod")
-	if err := os.WriteFile(goModPath, []byte("module gvisor.dev/gvisor\n\ngo 1.23\n"), 0644); err != nil {
+func TestEnumerateErrors(t *testing.T) {
+	goMod := filepath.Join(t.TempDir(), "go.mod")
+	if err := os.WriteFile(goMod, []byte("module example.com/root\nrequire example.com/indirect v1.0.0\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	yamlPath := filepath.Join(dir, "dependencies.yaml")
-	paths := Paths{GoMod: goModPath, YAML: yamlPath}
-
-	graphJSON := `{"dependencies":[],"extensionUsages":[{"key":"@@rules_qemu+//qemu/extension:qemu.bzl%qemu","used_repos":["qemu_user_toolchains"]}]}`
-	showRepoOut := "## @@rules_qemu++qemu+arm:\nhttp_archive(\n  urls = [\"" + artifact + "\"],\n  sha256 = \"" + sha + "\",\n)\n"
-
-	for _, tc := range []struct {
-		name    string
-		rootMap string
-		rootErr error
-		hubMap  string
-		hubErr  error
-		wantErr string
+	errQuery := errors.New("query failed")
+	for _, test := range []struct {
+		name string
+		// fail is a query that returns errQuery.
+		fail string
+		// old is replaced with new in every answer.
+		old, new string
+		wantErr  string
 	}{
 		{
-			name:    "root mapping error",
-			rootErr: errors.New("root dump failed"),
-			wantErr: "root dump failed",
+			name:    "root mapping query",
+			fail:    "mod dump_repo_mapping ",
+			wantErr: errQuery.Error(),
 		},
 		{
-			name:    "missing hub",
-			rootMap: `{}`,
+			name:    "invalid root mapping",
+			old:     `{"archive": "+http_archive+archive"`,
+			new:     `{"archive"`,
+			wantErr: "cannot parse repository mapping",
+		},
+		{
+			name:    "QEMU toolchain not imported",
+			old:     `"qemu_user_toolchains": "qemu+hub"`,
+			new:     `"other": "qemu+hub"`,
 			wantErr: "QEMU user toolchain repository is not imported",
 		},
 		{
-			name:    "hub mapping error",
-			rootMap: `{"qemu_user_toolchains":"rules_qemu++qemu+hub"}`,
-			hubErr:  errors.New("hub dump failed"),
-			wantErr: "hub dump failed",
+			name:    "QEMU mapping query",
+			fail:    "mod dump_repo_mapping qemu+hub",
+			wantErr: errQuery.Error(),
 		},
 		{
-			name:    "empty user archives",
-			rootMap: `{"qemu_user_toolchains":"rules_qemu++qemu+hub"}`,
-			hubMap:  `{"qemu_system_data_prebuilt_linux_amd64":"rules_qemu++qemu+fw"}`,
-			wantErr: "exposes no emulator archives",
+			name:    "no QEMU emulators",
+			old:     `"qemu_user_prebuilt_a": "qemu+a"`,
+			wantErr: "QEMU user toolchain exposes no emulator archives",
+		},
+		{
+			name:    "unsupported rule",
+			old:     `"repoRuleName": "http_archive"`,
+			new:     `"repoRuleName": "git_repository"`,
+			wantErr: "unsupported repository rule git_repository for archive",
+		},
+		{
+			name:    "no importpath",
+			old:     "example.com/imported",
+			wantErr: "go_repository gazelle++go_deps+imported has no importpath or version",
+		},
+		{
+			name:    "no version",
+			old:     "v1.1.0",
+			wantErr: "go_repository gazelle++go_deps+imported has no importpath or version",
+		},
+		{
+			name:    "aliased Go repo",
+			old:     `"imported": "gazelle++go_deps+imported", "qemu_user_toolchains"`,
+			new:     `"alias": "gazelle++go_deps+imported", "qemu_user_toolchains"`,
+			wantErr: "cannot resolve Go repo imported",
+		},
+		{
+			name:    "unreported Go repo",
+			old:     `"canonicalName": "gazelle++go_deps+imported"`,
+			new:     `"canonicalName": "gazelle++go_deps+unrelated"`,
+			wantErr: "bazel mod show_repo reported no go_repository for [gazelle++go_deps+imported]",
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := paths
-			p.BazelMod = func(subcommand string, args ...string) (string, error) {
-				switch subcommand {
-				case "graph":
-					return graphJSON, nil
-				case "dump_repo_mapping":
-					if args[0] == "" {
-						return tc.rootMap, tc.rootErr
-					}
-					return tc.hubMap, tc.hubErr
-				default:
-					return showRepoOut, nil
+		t.Run(test.name, func(t *testing.T) {
+			fake := fakeBazel(t.TempDir())
+			replaced := false
+			bazel := func(command string, args ...string) (string, error) {
+				if command+" "+strings.Join(args, " ") == test.fail {
+					return "", errQuery
 				}
+				answer, err := fake(command, args...)
+				if test.old != "" && strings.Contains(answer, test.old) {
+					replaced = true
+					answer = strings.ReplaceAll(answer, test.old, test.new)
+				}
+				return answer, err
 			}
-			if _, err := enumerate(p); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Fatalf("enumerate() = %v, want error containing %q", err, tc.wantErr)
+			got, err := enumerate(Paths{GoMod: goMod}, bazel)
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Errorf("enumerate() = %+v, %v, want error containing %q", got, err, test.wantErr)
+			}
+			if test.old != "" && !replaced {
+				t.Errorf("no answer contains %q", test.old)
 			}
 		})
 	}
+}
 
-	paths.BazelMod = func(subcommand string, args ...string) (string, error) {
-		switch subcommand {
-		case "graph":
-			return graphJSON, nil
-		case "dump_repo_mapping":
-			if args[0] == "" {
-				return `{"qemu_user_toolchains":"rules_qemu++qemu+hub"}`, nil
+func TestFetchAndVerify(t *testing.T) {
+	const url = "https://example.com/archive.tar.gz"
+	want := []Entry{
+		{Dependency: "archive", Version: url, SHA256: "cafe", License: Licenses{mit}, LicenseSource: "LICENSE"},
+		// go.mod requires v1.0.0 of both modules.
+		{Dependency: "example.com/imported", Version: "v1.1.0", License: Licenses{bsd3}},
+		{Dependency: "example.com/indirect", Version: "v1.1.0", License: Licenses{mit}},
+		{Dependency: "example.com/provided", Version: "v1.0.0", License: Licenses{apache2}, LicenseSource: "https://example.com/provided"},
+		{Dependency: "qemu_user_prebuilt_a", Version: url, SHA256: "cafe", License: Licenses{gpl2}, LicenseSource: "https://example.com/COPYING"},
+	}
+	for _, test := range []struct {
+		name string
+		// change edits the catalog before the audit.
+		change func([]Entry) []Entry
+		// verifyErr and fetchErr are empty if the mode must succeed.
+		verifyErr, fetchErr string
+		// kept is set if fetch must not repair the change.
+		kept bool
+	}{
+		{
+			name:   "current",
+			change: func(entries []Entry) []Entry { return entries },
+		},
+		{
+			name: "wrong license",
+			change: func(entries []Entry) []Entry {
+				entries[1].License = Licenses{mit}
+				return entries
+			},
+			verifyErr: "1 problems",
+		},
+		{
+			name:      "missing entry",
+			change:    func(entries []Entry) []Entry { return slices.Delete(entries, 2, 3) },
+			verifyErr: "1 problems",
+		},
+		{
+			name: "missing notice",
+			change: func(entries []Entry) []Entry {
+				entries[0].LicenseSource = "COPYING"
+				return entries
+			},
+			verifyErr: "1 problems",
+			fetchErr:  "1 problems",
+			kept:      true,
+		},
+		{
+			name: "reviewed version changed",
+			change: func(entries []Entry) []Entry {
+				entries[3].Version = "v0.9.0"
+				return entries
+			},
+			verifyErr: "1 problems",
+			fetchErr:  "1 problems",
+			kept:      true,
+		},
+		{
+			name: "reviewed sha256 changed",
+			change: func(entries []Entry) []Entry {
+				entries[4].SHA256 = "beef"
+				return entries
+			},
+			verifyErr: "1 problems",
+			fetchErr:  "1 problems",
+			kept:      true,
+		},
+		{
+			name:      "duplicate entry",
+			change:    func(entries []Entry) []Entry { return append(entries, entries[0]) },
+			verifyErr: "duplicate entry for archive",
+			fetchErr:  "duplicate entry for archive",
+			kept:      true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write := func(name, text string) string {
+				t.Helper()
+				path := filepath.Join(dir, name)
+				if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(text), 0644); err != nil {
+					t.Fatal(err)
+				}
+				return path
 			}
-			return `{"` + depName + `":"rules_qemu++qemu+arm"}`, nil
-		case "show_repo":
-			return showRepoOut, nil
-		default:
-			return "", errors.New("unexpected bazel mod query")
+			write("external/+http_archive+archive/LICENSE", udiffMIT)
+			write("external/gazelle++go_deps+imported/LICENSE", udiffBSD)
+			write("external/gazelle++go_deps+indirect/LICENSE", udiffMIT)
+			p := Paths{
+				GoMod:  write("go.mod", "module example.com/root\nrequire (\nexample.com/imported v1.0.0\nexample.com/indirect v1.0.0\nexample.com/provided v1.0.0\n)\n"),
+				YAML:   filepath.Join(dir, "dependencies.yaml"),
+				Policy: write("licensing.yaml", "allowed_licenses: [Apache-2.0, BSD-3-Clause, GPL-2.0-only, MIT]\n"),
+			}
+			before := test.change(slices.Clone(want))
+			if err := writeEntries(p.YAML, before); err != nil {
+				t.Fatal(err)
+			}
+			bazel := fakeBazel(dir)
+			check := func(mode string, err error, want string) {
+				t.Helper()
+				if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+					t.Errorf("%s = %v, want error containing %q", mode, err, want)
+				}
+			}
+			check("Verify()", Verify(p, bazel), test.verifyErr)
+			check("Fetch()", Fetch(p, bazel), test.fetchErr)
+			after, err := readEntries(p.YAML)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantAfter := want
+			if test.kept {
+				wantAfter = before
+			}
+			if !slices.EqualFunc(after, wantAfter, func(a, b Entry) bool { return reflect.DeepEqual(a, b) }) {
+				t.Errorf("Fetch() wrote %+v, want %+v", after, wantAfter)
+			}
+		})
+	}
+}
+
+// TestFirstFetch checks that a fetch without a catalog reports, for each
+// dependency that it cannot classify, the version and hash that its entry needs.
+func TestFirstFetch(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, fstest.MapFS{
+		"go.mod":                                     {Data: []byte("module example.com/root\nrequire (\nexample.com/imported v1.0.0\nexample.com/indirect v1.0.0\nexample.com/provided v1.0.0\n)\n")},
+		"external/+http_archive+archive/LICENSE":     {Data: []byte(udiffMIT)},
+		"external/gazelle++go_deps+imported/LICENSE": {Data: []byte(udiffBSD)},
+		"external/gazelle++go_deps+indirect/LICENSE": {Data: []byte(udiffMIT)},
+		"external/qemu+a/README":                     {Data: []byte("An emulator.")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const url = "https://example.com/archive.tar.gz"
+	p := Paths{
+		GoMod: filepath.Join(dir, "go.mod"),
+		YAML:  filepath.Join(dir, "dependencies.yaml"),
+	}
+	bazel := fakeBazel(dir)
+
+	_, problems, err := audit(p, bazel, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{
+		`example.com/provided: version "v1.0.0", sha256 "": no Bazel repo contains this Go module; set license_source`,
+		`qemu_user_prebuilt_a: version "` + url + `", sha256 "cafe": no license notice at the root; set license_source`,
+	}; !slices.Equal(problems, want) {
+		t.Errorf("audit() reported %q, want %q", problems, want)
+	}
+
+	if err := Fetch(p, bazel); err == nil || !strings.Contains(err.Error(), "2 problems") {
+		t.Errorf("Fetch() = %v, want 2 problems", err)
+	}
+	got, err := readEntries(p.YAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []Entry{
+		{Dependency: "archive", Version: url, SHA256: "cafe", License: Licenses{mit}},
+		{Dependency: "example.com/imported", Version: "v1.1.0", License: Licenses{bsd3}},
+		{Dependency: "example.com/indirect", Version: "v1.1.0", License: Licenses{mit}},
+	}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Fetch() wrote %+v, want %+v", got, want)
+	}
+}
+
+func TestValidateLicenses(t *testing.T) {
+	for _, test := range []struct {
+		licenses Licenses
+		wantErr  string
+	}{
+		{licenses: Licenses{"LicenseRef-CodeQL-Bundle-2.27.1", mit}},
+		{wantErr: "no license"},
+		{licenses: Licenses{"LicenseRef-Code_QL"}, wantErr: "unknown license"},
+		{licenses: Licenses{"LicenceRef-CodeQL"}, wantErr: "unknown license"},
+		{licenses: Licenses{mit, apache2}, wantErr: "not sorted and unique"},
+		{licenses: Licenses{mit, mit}, wantErr: "not sorted and unique"},
+	} {
+		err := test.licenses.validate()
+		if test.wantErr == "" && err != nil || test.wantErr != "" && (err == nil || !strings.Contains(err.Error(), test.wantErr)) {
+			t.Errorf("%v.validate() = %v, want error containing %q", test.licenses, err, test.wantErr)
 		}
-	}
-
-	seed := []Entry{{
-		Dependency:    depName,
-		Version:       artifact,
-		Retrieved:     "2026-10-17",
-		Commit:        commit,
-		SHA256:        sha,
-		License:       Licenses{gpl2},
-		LicenseSource: source,
-	}}
-	if err := writeEntries(yamlPath, seed); err != nil {
-		t.Fatal(err)
-	}
-
-	// Successful Fetch preserves LicenseSource and classifies the upstream notice.
-	httpClient = &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			if req.URL.String() != source {
-				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
-			}
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(strings.NewReader(gpl2Text)),
-			}, nil
-		}),
-	}
-	if err := Fetch(paths); err != nil {
-		t.Fatalf("Fetch() = %v, want nil", err)
-	}
-	got, err := readEntries(yamlPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || got[0].LicenseSource != source || !slices.Equal(got[0].License, Licenses{gpl2}) {
-		t.Fatalf("readEntries after Fetch = %+v, want preserved LicenseSource and GPL-2.0-only", got)
-	}
-
-	// Failing notice classification fails Fetch while keeping the explicit entry on disk.
-	httpClient = &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Body:       io.NopCloser(strings.NewReader("unrecognized license text")),
-			}, nil
-		}),
-	}
-	if err := Fetch(paths); err == nil {
-		t.Fatal("Fetch() succeeded on unclassified notice, want error")
-	}
-	got, err = readEntries(yamlPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 1 || got[0].LicenseSource != source {
-		t.Fatalf("readEntries after failed Fetch = %+v, want preserved explicit entry", got)
-	}
-
-	// HTTP failure on explicit notice also fails closed.
-	httpClient = &http.Client{
-		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
-		}),
-	}
-	if _, err := fetchLicense(dep{name: depName, kind: kindArchive, url: artifact, sha256: sha}, seed[0]); err == nil {
-		t.Fatal("fetchLicense() succeeded on 404 notice, want error")
-	}
-	// Invalid license_source fails before HTTP.
-	badEntry := seed[0]
-	badEntry.LicenseSource = "https://example.com/bad"
-	if _, err := fetchLicense(dep{name: depName, kind: kindArchive, url: artifact, sha256: sha}, badEntry); err == nil {
-		t.Fatal("fetchLicense() succeeded on invalid license_source, want error")
 	}
 }
 
@@ -833,10 +846,7 @@ func TestQemuUserRepoRefs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []repoRef{
-		{"@@rules_qemu++qemu+arm", "qemu_user_prebuilt_linux_amd64_aarch64"},
-		{"@@rules_qemu++qemu+x86", "qemu_user_prebuilt_linux_arm64_x86_64"},
-	}
+	want := []string{"@@rules_qemu++qemu+arm", "@@rules_qemu++qemu+x86"}
 	if !slices.Equal(got, want) {
 		t.Errorf("qemuUserRepoRefs() = %v, want %v", got, want)
 	}

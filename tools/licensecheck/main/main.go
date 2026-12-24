@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 
 	"gvisor.dev/gvisor/tools/licensecheck"
 )
@@ -39,19 +40,26 @@ func main() {
 		}
 	}
 	p := licensecheck.Paths{
-		GoMod:    *goMod,
-		YAML:     *yamlPath,
-		Policy:   *policy,
-		BazelMod: licensecheck.NewBazelMod(flag.Args()...),
+		GoMod:  *goMod,
+		YAML:   *yamlPath,
+		Policy: *policy,
 	}
+	client, options := flag.Args(), []string(nil)
+	if i := slices.Index(client, "--"); i >= 0 {
+		client, options = client[:i], client[i+1:]
+	}
+	if len(client) == 0 {
+		client = []string{"bazel"}
+	}
+	bazel := licensecheck.NewBazel(client, options)
 	var err error
 	switch *mode {
 	case "fetch":
-		err = licensecheck.Fetch(p)
+		err = licensecheck.Fetch(p, bazel)
 	case "verify":
-		err = licensecheck.Verify(p)
+		err = licensecheck.Verify(p, bazel)
 	default:
-		fmt.Fprintln(os.Stderr, "usage: licensecheck --mode=fetch|verify [-- bazel [startup options] mod [options]]")
+		fmt.Fprintln(os.Stderr, "usage: licensecheck --mode=fetch|verify [-- bazel [startup options] [-- command options]]")
 		os.Exit(2)
 	}
 	if err != nil {
