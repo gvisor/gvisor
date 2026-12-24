@@ -32,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 //go:linkname entersyscall runtime.entersyscall
@@ -112,6 +113,28 @@ func (a *atomicAddressSpace) set(as *addressSpace) {
 //go:nosplit
 func (a *atomicAddressSpace) get() *addressSpace {
 	return (*addressSpace)(atomic.LoadPointer(&a.pointer))
+}
+
+// atomicMachine is an atomic machine pointer.
+//
+// seccompMmapHandler loads it on a signal stack, where a function must not
+// check the stack bounds. The methods of atomic.Pointer are not go:nosplit, and
+// in race builds they do check them.
+type atomicMachine struct {
+	_       sync.NoCopy
+	pointer unsafe.Pointer
+}
+
+// Store sets the machine.
+func (a *atomicMachine) Store(m *machine) {
+	atomic.StorePointer(&a.pointer, unsafe.Pointer(m))
+}
+
+// Load returns the machine set by the most recent Store, or nil.
+//
+//go:nosplit
+func (a *atomicMachine) Load() *machine {
+	return (*machine)(atomic.LoadPointer(&a.pointer))
 }
 
 // notify notifies that the vCPU has transitioned modes.
