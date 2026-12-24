@@ -794,6 +794,10 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 		peerEP.Close()
 		return err
 	}
+	if peerLinkAttrs == nil {
+		// A peer without attributes of its own gets the MTU of the request.
+		peerEP.SetMTU(ep.MTU())
+	}
 	s.unlockSrcAndDst(ctx, dstNs)
 
 	peerDstNs, sysErr := peerStack.lockSrcAndDst(ctx, peerLinkAttrs)

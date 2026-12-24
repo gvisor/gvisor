@@ -183,18 +183,80 @@ func TestDestroyDevices(t *testing.T) {
 	}
 }
 
+// TestMTU checks that each end has its own MTU, also after save and restore.
 func TestMTU(t *testing.T) {
-	mtus := []uint32{100, 200}
-	e, e2 := veth.NewPair(1500, veth.DefaultBacklogSize)
-	defer e.Close()
-	defer e2.Close()
-	for _, mtu := range mtus {
-		e.SetMTU(mtu)
+	const (
+		initialMTU uint32 = 1500
+		firstMTU          = initialMTU + 1
+		secondMTU         = initialMTU + 2
+	)
+	first, second := veth.NewPair(initialMTU, veth.DefaultBacklogSize)
+	defer closeAndWait(first)
 
-		if want, v := mtu, e.MTU(); want != v {
-			t.Errorf("MTU() = %v, want %v", v, want)
-		}
+	first.SetMTU(firstMTU)
+	if got := second.MTU(); got != initialMTU {
+		t.Errorf("second.MTU() = %d after first.SetMTU, want %d", got, initialMTU)
 	}
+	second.SetMTU(secondMTU)
+	if got := first.MTU(); got != firstMTU {
+		t.Errorf("first.MTU() = %d after second.SetMTU, want %d", got, firstMTU)
+	}
+
+	first.Pause()
+	saved := [2]*veth.Endpoint{first, second}
+	var buf bytes.Buffer
+	if _, err := state.Save(t.Context(), &buf, &saved); err != nil {
+		t.Fatalf("state.Save failed: %v", err)
+	}
+	var loaded [2]*veth.Endpoint
+	if _, err := state.Load(t.Context(), &buf, &loaded); err != nil {
+		t.Fatalf("state.Load failed: %v", err)
+	}
+	if got, want := [2]uint32{loaded[0].MTU(), loaded[1].MTU()}, [2]uint32{firstMTU, secondMTU}; got != want {
+		t.Errorf("loaded MTUs = %v, want %v", got, want)
+	}
+}
+
+// TestDropFramesAbovePeerMTU checks that a frame that is too large for the
+// peer does not reach it, and that the frames around it do. A packet that holds
+// several TCP segments is not one frame, so its size does not matter.
+func TestDropFramesAbovePeerMTU(t *testing.T) {
+	const (
+		peerMTU = 1500
+		// The Ethernet header and one VLAN tag.
+		maxFrameSize = peerMTU + header.EthernetMinimumSize + 4
+	)
+	a, b := veth.NewPair(peerMTU, veth.DefaultBacklogSize)
+	defer closeAndWait(a)
+	a.SetMTU(maxFrameSize + 1)
+	d := newGatedDispatcher()
+	d.openGate()
+	b.Attach(d)
+
+	var pkts stack.PacketBufferList
+	for i, test := range []struct {
+		size           int
+		groSegmentSize uint16
+	}{
+		{size: maxFrameSize},
+		{size: maxFrameSize + 1},
+		{size: maxFrameSize + 1, groSegmentSize: 1},
+		{size: 1},
+	} {
+		data := make([]byte, test.size)
+		data[0] = byte(i)
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			Payload: buffer.MakeWithData(data),
+		})
+		pkt.GROSegmentSize = test.groSegmentSize
+		pkts.PushBack(pkt)
+	}
+	defer pkts.DecRef()
+	if n, err := a.WritePackets(pkts); err != nil || n != pkts.Len() {
+		t.Fatalf("WritePackets = (%d, %v), want (%d, nil)", n, err, pkts.Len())
+	}
+	// The last packet arrives after the others, so nothing is still queued.
+	waitDelivered(t, d, []byte{0, 2, 3})
 }
 
 func TestMain(m *testing.M) {
