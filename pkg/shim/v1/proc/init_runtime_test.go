@@ -202,6 +202,30 @@ func TestCreateWedgedRunscIsBounded(t *testing.T) {
 	requireBounded(t, start)
 }
 
+func TestCreateTerminalWithoutConsoleIsBounded(t *testing.T) {
+	p := newRuntimeWedgedInit(t)
+	if err := os.WriteFile(p.runtime.Command, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake runsc: %v", err)
+	}
+	p.Bundle = t.TempDir()
+	if err := os.WriteFile(filepath.Join(p.Bundle, "init.pid"), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+		t.Fatalf("write pid file: %v", err)
+	}
+	t.Cleanup(p.closeIO)
+	done := make(chan error, 1)
+	go func() {
+		done <- p.Create(context.Background(), &CreateConfig{ID: p.id, Bundle: p.Bundle, Terminal: true})
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errRunscTimeout) {
+			t.Fatalf("Create: got err %v, want %v", err, errRunscTimeout)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Create did not return when runsc never connected to the console socket")
+	}
+}
+
 func init() {
 	if os.Getenv("GVISOR_SHIM_TEST_RUNTIME_HELPER") == "1" {
 		if filepath.Base(os.Args[0]) == "runsc-sandbox" {

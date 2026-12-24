@@ -198,7 +198,7 @@ func (p *Init) Create(ctx context.Context, r *CreateConfig) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if socket != nil {
-		console, err := socket.ReceiveMaster()
+		console, err := receiveMaster(ctx, socket)
 		if err != nil {
 			return fmt.Errorf("failed to retrieve console master: %w", err)
 		}

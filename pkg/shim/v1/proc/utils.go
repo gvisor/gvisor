@@ -16,12 +16,16 @@
 package proc
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/containerd/console"
+	runc "github.com/containerd/go-runc"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
 )
 
@@ -72,4 +76,39 @@ func getLastRuntimeError(r *runsccmd.Runsc) (string, error) {
 
 func hasNoIO(r *CreateConfig) bool {
 	return r.Stdin == "" && r.Stdout == "" && r.Stderr == ""
+}
+
+// receiveMaster waits for the OCI runtime to send the pty master over socket.
+//
+// runc.Socket.ReceiveMaster blocks in Accept() and takes no context, so if the
+// runtime exits without connecting to the socket (e.g. --console-socket was
+// passed for a spec without process.terminal), it would block forever. Close
+// the socket when ctx is done to unblock it.
+func receiveMaster(ctx context.Context, socket *runc.Socket) (console.Console, error) {
+	type result struct {
+		console console.Console
+		err     error
+	}
+	path := socket.Path()
+	ch := make(chan result, 1)
+	go func() {
+		c, err := socket.ReceiveMaster()
+		ch <- result{c, err}
+	}()
+
+	select {
+	case r := <-ch:
+		return r.console, r.err
+	case <-ctx.Done():
+		socket.Close()
+		// Closing the socket stops Accept but not a read on an accepted
+		// connection, so don't wait for the receiver. Close any master that
+		// arrives late.
+		go func() {
+			if r := <-ch; r.err == nil {
+				r.console.Close()
+			}
+		}()
+		return nil, fmt.Errorf("stopped waiting for the OCI runtime to send the pty master on console socket %q: %w", path, context.Cause(ctx))
+	}
 }
