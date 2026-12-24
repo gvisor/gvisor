@@ -229,7 +229,6 @@ go_test(
         "//pkg/state",
         "//pkg/sync",
         "//pkg/tcpip",
-        "//pkg/tcpip/adapters/gonet",
         "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
         "//pkg/tcpip/link/channel",

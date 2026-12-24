@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package tcp_test
+package tcp
 
 import (
 	"bytes"
@@ -24,12 +24,10 @@ import (
 
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -57,7 +55,7 @@ func addNIC(t *testing.T, s *stack.Stack, addr netip.Addr) *channel.Endpoint {
 func newStack() *stack.Stack {
 	return stack.New(stack.Options{
 		NetworkProtocols:      []stack.NetworkProtocolFactory{ipv4.NewProtocol},
-		TransportProtocols:    []stack.TransportProtocolFactory{tcp.NewProtocol},
+		TransportProtocols:    []stack.TransportProtocolFactory{NewProtocol},
 		AllowLiveTCPMigration: true,
 	})
 }
@@ -96,32 +94,62 @@ func TestRestoreKeepalive(t *testing.T) {
 			defer cancel()
 
 			local, peer := newStack(), newStack()
+			defer local.Destroy()
+			defer peer.Destroy()
 			localLink, peerLink := addNIC(t, local, localAddr), addNIC(t, peer, peerAddr)
 			var cut atomic.Bool
 			var sent, ignored atomic.Int32
 			go forward(ctx, localLink, peerLink, &cut, &sent)
 			go forward(ctx, peerLink, localLink, &cut, &ignored)
 
-			ln, err := gonet.ListenTCP(peer, tcpip.FullAddress{Addr: peerAddr, Port: 80}, ipv4.ProtocolNumber)
-			if err != nil {
-				t.Fatalf("ListenTCP: %v", err)
+			var peerWQ waiter.Queue
+			ln, terr := peer.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &peerWQ)
+			if terr != nil {
+				t.Fatalf("NewEndpoint (listener): %v", terr)
 			}
 			defer ln.Close()
-			go ln.Accept()
+			if err := ln.Bind(tcpip.FullAddress{Addr: peerAddr, Port: 80}); err != nil {
+				t.Fatalf("Bind: %v", err)
+			}
+			if err := ln.Listen(1); err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			go func() {
+				entry, notify := waiter.NewChannelEntry(waiter.ReadableEvents)
+				peerWQ.EventRegister(&entry)
+				defer peerWQ.EventUnregister(&entry)
+				for {
+					acc, _, err := ln.Accept(nil)
+					if err == nil {
+						defer acc.Close()
+						<-ctx.Done()
+						return
+					}
+					if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+						return
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-notify:
+					}
+				}
+			}()
 
 			var wq waiter.Queue
-			ep, terr := local.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+			ep, terr := local.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &wq)
 			if terr != nil {
 				t.Fatalf("NewEndpoint: %v", terr)
 			}
+			defer ep.Close()
 			if err := ep.Connect(tcpip.FullAddress{Addr: peerAddr, Port: 80}); err != nil {
 				if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
 					t.Fatalf("Connect: %v", err)
 				}
 			}
-			for i := 0; tcp.EndpointState(ep.State()) != tcp.StateEstablished; i++ {
+			for i := 0; EndpointState(ep.State()) != StateEstablished; i++ {
 				if i == 200 {
-					t.Fatalf("not established, state %v", tcp.EndpointState(ep.State()))
+					t.Fatalf("not established, state %v", EndpointState(ep.State()))
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
@@ -150,6 +178,7 @@ func TestRestoreKeepalive(t *testing.T) {
 					t.Fatalf("Save: %v", err)
 				}
 				s = stack.New(stack.Options{AllowLiveTCPMigration: true})
+				defer s.Destroy()
 				if _, err := state.Load(ctx, &image, s); err != nil {
 					t.Fatalf("Load: %v", err)
 				}
@@ -158,10 +187,10 @@ func TestRestoreKeepalive(t *testing.T) {
 				go forward(ctx, link, peerLink, &cut, &sent)
 				s.Restore()
 			}
-			id := ep.(*tcp.Endpoint).TransportEndpointInfo.ID
+			id := ep.(*Endpoint).TransportEndpointInfo.ID
 			established := func() bool {
-				e, ok := s.FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, id, 1).(*tcp.Endpoint)
-				return ok && e.EndpointState() == tcp.StateEstablished
+				e, ok := s.FindTransportEndpoint(ipv4.ProtocolNumber, ProtocolNumber, id, 1).(*Endpoint)
+				return ok && e.EndpointState() == StateEstablished
 			}
 			if !established() {
 				t.Fatal("not established at the start")
