@@ -21,7 +21,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
-	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // ackFlags are reasons to send the next ACK sooner, like Linux's ICSK_ACK_*
@@ -366,7 +365,7 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 	// sequence numbers that have been consumed.
 	TrimSACKBlockList(&r.ep.sack, r.RcvNxt)
 
-	// Handle FIN or FIN-ACK.
+	// Handle FIN.
 	if s.flags.Contains(header.TCPFlagFin) {
 		r.RcvNxt++
 
@@ -387,13 +386,9 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 		case StateEstablished:
 			r.ep.setEndpointState(StateCloseWait)
 		case StateFinWait1:
-			if s.flags.Contains(header.TCPFlagAck) && r.ep.snd.finSent && s.ackNumber == r.ep.snd.SndNxt {
-				// FIN-ACK, transition to TIME-WAIT.
-				r.ep.setEndpointState(StateTimeWait)
-			} else {
-				// Simultaneous close, expecting a final ACK.
-				r.ep.setEndpointState(StateClosing)
-			}
+			// Expect the ACK of our FIN, which the current segment
+			// may carry.
+			r.ep.setEndpointState(StateClosing)
 		case StateFinWait2:
 			r.ep.setEndpointState(StateTimeWait)
 		}
@@ -416,27 +411,6 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 		}
 		r.pendingRcvdSegments = r.pendingRcvdSegments[:first]
 		r.ep.updateConnDirectionState(connDirectionStateRcvClosed)
-
-		return true
-	}
-
-	// Handle ACK (not FIN-ACK, which we handled above) during one of the
-	// shutdown states. These completions require that our FIN was sent;
-	// without finSent a data ACK would be mistaken for a FIN ACK.
-	if s.flags.Contains(header.TCPFlagAck) && r.ep.snd.finSent && s.ackNumber == r.ep.snd.SndNxt {
-		switch r.ep.EndpointState() {
-		case StateFinWait1:
-			r.ep.setEndpointState(StateFinWait2)
-			r.ep.maybeStartFinWait2TimerLocked()
-			// Wake up a lingering close, which waits until our FIN
-			// is acknowledged.
-			r.ep.waiterQueue.Notify(waiter.EventInternal)
-
-		case StateClosing:
-			r.ep.setEndpointState(StateTimeWait)
-		case StateLastAck:
-			r.ep.transitionToStateCloseLocked()
-		}
 	}
 
 	return true
@@ -630,6 +604,20 @@ func (r *receiver) handleRcvdSegment(s *segment) (drop bool, err tcpip.Error) {
 	// Defer segment processing if it can't be consumed now.
 	if !r.consumeSegment(s, segSeq, segLen, duplicate) {
 		if segLen > 0 || s.flags.Contains(header.TCPFlagFin) {
+			// Even if the data is already queued, a FIN may still be new.
+			if r.ep.SACKPermitted && !s.flags.Contains(header.TCPFlagFin) {
+				block := header.SACKBlock{Start: segSeq, End: segSeq.Add(segLen)}
+				for _, queued := range r.ep.sack.Blocks[:r.ep.sack.NumBlocks] {
+					if queued.Contains(block) {
+						// Put the containing block immediately after the D-SACK
+						// (RFC 2883 section 4), and do not queue another copy.
+						UpdateSACKBlocks(&r.ep.sack, block.Start, block.End, r.RcvNxt)
+						r.ep.snd.sendDSACK(block)
+						return false, nil
+					}
+				}
+			}
+
 			// We only store the segment if it's within our buffer
 			// size limit.
 			//
