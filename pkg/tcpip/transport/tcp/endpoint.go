@@ -318,14 +318,14 @@ func (sq *sndQueueInfo) CloneState(other *TCPSndBufState) {
 // in e.Readiness where acquiring it will result in a deadlock in epoll
 // implementation.
 //
-// The following three mutexes can be acquired independent of e.mu but if
+// The following mutexes can be acquired independent of e.mu but if
 // acquired with e.mu then e.mu must be acquired first.
 //
 // e.acceptMu -> Protects e.acceptQueue.
 // e.rcvQueueMu -> Protects e.rcvQueue's associated fields but not e.rcvQueue
 // itself.
 // e.sndQueueMu -> Protects the e.sndQueue and associated fields.
-// e.lastErrorMu -> Protects the lastError field.
+// e.lastErrorMu -> Protects the hardError and lastError fields.
 //
 // LOCKING/UNLOCKING of the endpoint.  The locking of an endpoint is different
 // based on the context in which the lock is acquired. In the syscall context
@@ -377,13 +377,12 @@ type Endpoint struct {
 	protocol    *protocol
 	waiterQueue *waiter.Queue `state:"wait"`
 
-	// hardError is meaningful only when state is stateError. It stores the
-	// error to be returned when read/write syscalls are called and the
-	// endpoint is in this state.
-	// +checklocks:mu
-	hardError tcpip.Error
-
 	lastErrorMu lastErrorMutex `state:"nosave"`
+
+	// hardError is the error that ended the connection. The first call that
+	// returns it to the application clears it.
+	// +checklocks:lastErrorMu
+	hardError tcpip.Error
 
 	// lastError is the last error reported by the endpoint.
 	// +checklocks:lastErrorMu
@@ -987,8 +986,15 @@ func (e *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 		// Ready for nothing.
 
 	case StateClose, StateError, StateTimeWait:
-		// Ready for anything.
-		result = mask
+		result = mask & (waiter.ReadableEvents | waiter.WritableEvents | waiter.EventHUp | waiter.EventRdHUp)
+		if mask&waiter.EventErr != 0 {
+			e.lastErrorMu.Lock()
+			hasError := e.hardError != nil
+			e.lastErrorMu.Unlock()
+			if hasError || e.SocketOptions().PeekErr() != nil {
+				result |= waiter.EventErr
+			}
+		}
 
 	case StateListen:
 		// Check if there's anything in the accepted queue.
@@ -1458,7 +1464,24 @@ func (e *Endpoint) SetOwner(owner tcpip.PacketOwner) {
 }
 
 // +checklocks:e.mu
+func (e *Endpoint) setHardErrorLocked(err tcpip.Error) {
+	e.lastErrorMu.Lock()
+	defer e.lastErrorMu.Unlock()
+	e.hardError = err
+}
+
+func (e *Endpoint) setLastError(err tcpip.Error) {
+	e.lastErrorMu.Lock()
+	defer e.lastErrorMu.Unlock()
+	e.lastError = err
+}
+
+// hardErrorLocked returns and clears the hard error.
+//
+// +checklocks:e.mu
 func (e *Endpoint) hardErrorLocked() tcpip.Error {
+	e.lastErrorMu.Lock()
+	defer e.lastErrorMu.Unlock()
 	err := e.hardError
 	e.hardError = nil
 	return err
@@ -1486,22 +1509,13 @@ func (e *Endpoint) LastError() tcpip.Error {
 	return e.lastErrorLocked()
 }
 
-// LastErrorLocked reads and clears lastError.
-// Only to be used in tests.
-// +checklocks:e.mu
-func (e *Endpoint) LastErrorLocked() tcpip.Error {
-	return e.lastErrorLocked()
-}
-
 // UpdateLastError implements tcpip.SocketOptionsHandler.UpdateLastError.
 //
 // +checklocksexclude:e.segmentQueue.mu
 // +checklocksexclude:e.pendingProcessingMu
 func (e *Endpoint) UpdateLastError(err tcpip.Error) {
 	e.LockUser()
-	e.lastErrorMu.Lock()
-	e.lastError = err
-	e.lastErrorMu.Unlock()
+	e.setLastError(err)
 	e.UnlockUser()
 }
 
@@ -1636,7 +1650,7 @@ func (e *Endpoint) checkReadLocked() tcpip.Error {
 func (e *Endpoint) isEndpointWritableLocked() (int, tcpip.Error) {
 	// The endpoint cannot be written to if it's not connected.
 	switch s := e.EndpointState(); {
-	case s == StateError:
+	case s == StateError || s == StateClose:
 		if err := e.hardErrorLocked(); err != nil {
 			return 0, err
 		}
@@ -3110,10 +3124,11 @@ func (e *Endpoint) enqueueSegment(s *segment) bool {
 }
 
 func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, pkt *stack.PacketBuffer) {
-	// Update last error first.
-	e.lastErrorMu.Lock()
-	e.lastError = err
-	e.lastErrorMu.Unlock()
+	connecting := e.EndpointState().connecting()
+	if !connecting {
+		// Update last error first.
+		e.setLastError(err)
+	}
 
 	var recvErr bool
 	switch pkt.NetworkProtocolNumber {
@@ -3146,8 +3161,17 @@ func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 		})
 	}
 
-	if e.EndpointState().connecting() {
+	if connecting {
 		e.mu.Lock()
+		// The handshake can end before this goroutine gets the lock. The error
+		// does not end an established connection, and a closed one ignores it.
+		if s := e.EndpointState(); !s.connecting() {
+			if s.connected() {
+				e.setLastError(err)
+			}
+			e.mu.Unlock()
+			return
+		}
 		if e.h != nil && e.h.listenEP != nil {
 			lEP := e.h.listenEP
 			// Remove from listening endpoints pending list.
@@ -3158,7 +3182,7 @@ func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 		}
 		e.stack.Stats().TCP.FailedConnectionAttempts.Increment()
 		e.cleanupFailedOpenLocked()
-		e.hardError = err
+		e.setHardErrorLocked(err)
 		e.setEndpointState(StateError)
 		e.mu.Unlock()
 		e.drainClosingSegmentQueue()

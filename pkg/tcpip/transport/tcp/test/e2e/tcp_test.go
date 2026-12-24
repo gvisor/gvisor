@@ -270,16 +270,24 @@ func TestGiveUpConnect(t *testing.T) {
 	}
 }
 
+// handshakeClock blocks each reader from the time that arm is closed until
+// resume is closed.
 type handshakeClock struct {
 	tcpip.Clock
 	arm    <-chan struct{}
 	resume <-chan struct{}
+	// paused, if not nil, receives a value from each reader that blocks.
+	paused chan<- struct{}
 }
 
 func (c *handshakeClock) NowMonotonic() tcpip.MonotonicTime {
 	select {
 	case <-c.arm:
-		<-c.resume
+		select {
+		case c.paused <- struct{}{}:
+			<-c.resume
+		case <-c.resume:
+		}
 	default:
 	}
 	return c.Clock.NowMonotonic()
@@ -364,8 +372,21 @@ func TestConnectICMPError(t *testing.T) {
 	waitFor("queued ICMP error", func() bool { return ep.SocketOptions().PeekErr() != nil })
 	resumeHandshake()
 	wg.Wait()
+	// The queued error keeps EventErr set after LastError returns the error.
+	const events = waiter.EventErr | waiter.EventHUp
+	for i, want := range []tcpip.Error{&tcpip.ErrHostUnreachable{}, nil} {
+		if d := cmp.Diff(want, ep.LastError()); d != "" {
+			t.Errorf("ep.LastError() call %d mismatch (-want +got):\n%s", i+1, d)
+		}
+		if got, want := ep.Readiness(events), waiter.EventMask(events); got != want {
+			t.Errorf("ep.Readiness(%#x) = %#x, want %#x", events, got, want)
+		}
+	}
 	sockErr := ep.SocketOptions().DequeueErr()
 	defer sockErr.Payload.Release()
+	if got, want := ep.Readiness(events), waiter.EventMask(waiter.EventHUp); got != want {
+		t.Errorf("ep.Readiness(%#x) without errors = %#x, want %#x", events, got, want)
+	}
 	if got, want := sockErr.Offender.Port, uint16(context.StackPort); got != want {
 		t.Errorf("ICMP error local port = %d, want %d", got, want)
 	}
@@ -378,14 +399,6 @@ func TestConnectICMPError(t *testing.T) {
 	syn := c.GetPacket()
 	defer syn.Release()
 	checker.IPv4(t, syn, checker.TCP(checker.TCPFlags(header.TCPFlagSyn)))
-
-	tcpEP := ep.(*tcp.Endpoint)
-	tcpEP.LockUser()
-	softError := tcpEP.LastErrorLocked()
-	tcpEP.UnlockUser()
-	if d := cmp.Diff(&tcpip.ErrHostUnreachable{}, softError); d != "" {
-		t.Errorf("ep.LastErrorLocked() mismatch (-want +got):\n%s", d)
-	}
 
 	select {
 	case <-notifyCh:
@@ -411,6 +424,78 @@ func TestConnectICMPError(t *testing.T) {
 		checker.TCPSeqNum(uint32(c.IRS+1)),
 		checker.TCPAckNum(0),
 		checker.TCPFlags(header.TCPFlagRst)))
+}
+
+// An ICMP error can arrive while the segment that completes the handshake is
+// being processed. It must not end the connection.
+func TestICMPErrorDuringHandshakeCompletion(t *testing.T) {
+	arm, resume, paused := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		EnableV6: true,
+		MTU:      e2e.DefaultMTU,
+		Clock: &handshakeClock{
+			Clock:  faketime.NewManualClock(),
+			arm:    arm,
+			resume: resume,
+			paused: paused,
+		},
+	})
+	defer c.Cleanup()
+
+	c.Create(-1 /* epRcvBuf */)
+	c.EP.SocketOptions().SetIPv4RecvError(true)
+	{
+		err := c.EP.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort})
+		if d := cmp.Diff(&tcpip.ErrConnectStarted{}, err); d != "" {
+			t.Fatalf("c.EP.Connect(...) mismatch (-want +got):\n%s", d)
+		}
+	}
+	syn := c.GetPacket()
+	defer syn.Release()
+	synTCP := header.TCP(header.IPv4(syn.AsSlice()).Payload())
+
+	// Queue the SYN-ACK before the clock is armed, because its receipt reads the
+	// clock. The first read after that is by the goroutine that processes the
+	// SYN-ACK: it holds the endpoint lock, and the state is still SYN-SENT.
+	tcpEP := c.EP.(*tcp.Endpoint)
+	tcpEP.StopWork()
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: synTCP.SourcePort(),
+		Flags:   header.TCPFlagSyn | header.TCPFlagAck,
+		SeqNum:  context.TestInitialSequenceNumber,
+		AckNum:  seqnum.Value(synTCP.SequenceNumber()).Add(1),
+		RcvWnd:  30000,
+	})
+	close(arm)
+	tcpEP.ResumeWork()
+	<-paused
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, syn, e2e.DefaultMTU)
+	})
+	// The state is read before the error is queued, and the endpoint lock is
+	// taken after that.
+	for c.EP.SocketOptions().PeekErr() == nil {
+		runtime.Gosched()
+	}
+	close(resume)
+	wg.Wait()
+	defer c.EP.SocketOptions().DequeueErr().Payload.Release()
+
+	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateEstablished; got != want {
+		t.Errorf("c.EP.State() = %s, want %s", got, want)
+	}
+	if got := c.Stack().Stats().TCP.FailedConnectionAttempts.Value(); got != 0 {
+		t.Errorf("stats.TCP.FailedConnectionAttempts = %d, want 0", got)
+	}
+	for i, want := range []tcpip.Error{&tcpip.ErrHostUnreachable{}, nil} {
+		if d := cmp.Diff(want, c.EP.LastError()); d != "" {
+			t.Errorf("c.EP.LastError() call %d mismatch (-want +got):\n%s", i+1, d)
+		}
+	}
 }
 
 func TestConnectIncrementActiveConnection(t *testing.T) {
@@ -545,6 +630,9 @@ func TestHandshakeTimeoutConnectedCount(t *testing.T) {
 	case *tcpip.ErrTimeout:
 	default:
 		t.Fatalf("Connect didn't timeout: %v", err)
+	}
+	if err := c.EP.LastError(); err != nil {
+		t.Errorf("second LastError() = %s, want nil", err)
 	}
 	if got, want := c.Stack().Stats().TCP.CurrentConnected.Value(), uint64(0); got != want {
 		t.Fatalf("got stats.TCP.CurrentConnected.Value() = %d, want = %d", got, want)

@@ -18,12 +18,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/netip"
 	"reflect"
 	"testing"
 	"time"
 	"unsafe"
 
+	"github.com/google/go-cmp/cmp"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
@@ -178,6 +180,15 @@ func TestTCPMigration(t *testing.T) {
 				t.Logf("Subtest %s: got state: %v, want state: %v", tc.name, got, want)
 				if got != want {
 					t.Fatalf("Unexpected restored endpoint state: want %v, got %v", want, got)
+				}
+				if got == tcp.StateError {
+					if got, want := restoredEP.Readiness(waiter.EventErr), waiter.EventMask(waiter.EventErr); got != want {
+						t.Errorf("Readiness = %#x, want %#x", got, want)
+					}
+					_, err := restoredEP.Read(io.Discard, tcpip.ReadOptions{})
+					if d := cmp.Diff(&tcpip.ErrConnectionAborted{}, err); d != "" {
+						t.Errorf("Read() mismatch (-want +got):\n%s", d)
+					}
 				}
 			}
 		})
