@@ -145,7 +145,14 @@ func (r *Registry) dissociateKeyLocked(s *Shm) {
 // FindOrCreate returns a reference on Shm.
 //
 // +checklocksexclude:r.reg.Mu
-func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, size uint64, mode linux.FileMode, private, create, exclusive bool) (*Shm, error) {
+func (r *Registry) FindOrCreate(
+	ctx context.Context,
+	pid ipc.PID,
+	key ipc.Key,
+	size uint64,
+	mode linux.FileMode,
+	private, create, exclusive bool,
+) (*Shm, error) {
 	if (create || private) && (size < linux.SHMMIN || size > linux.SHMMAX) {
 		// "A new segment was to be created and size is less than SHMMIN or
 		// greater than SHMMAX." - man shmget(2)
@@ -211,7 +218,14 @@ func (r *Registry) FindOrCreate(ctx context.Context, pid int32, key ipc.Key, siz
 // newShmLocked creates a new segment in the registry.
 //
 // +checklocks:r.reg.Mu
-func (r *Registry) newShmLocked(ctx context.Context, pid int32, key ipc.Key, creator *auth.Credentials, mode linux.FileMode, size uint64) (*Shm, error) {
+func (r *Registry) newShmLocked(
+	ctx context.Context,
+	pid ipc.PID,
+	key ipc.Key,
+	creator *auth.Credentials,
+	mode linux.FileMode,
+	size uint64,
+) (*Shm, error) {
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	if mf == nil {
 		panic(fmt.Sprintf("context.Context %T lacks non-nil value for key %T", ctx, pgalloc.CtxMemoryFile))
@@ -399,13 +413,13 @@ type Shm struct {
 	changeTime ktime.Time
 
 	// creatorPID is the PID of the process that created the segment. Immutable.
-	creatorPID int32
+	creatorPID ipc.PID
 
 	// lastAttachDetachPID is the pid of the process that issued the last shmat
 	// or shmdt syscall.
 	//
 	// +checklocks:mu
-	lastAttachDetachPID int32
+	lastAttachDetachPID ipc.PID
 
 	// pendingDestruction indicates the segment was marked as destroyed through
 	// shmctl(IPC_RMID). Its key is dissociated from the registry, but the segment
@@ -504,7 +518,7 @@ func (s *Shm) AddMapping(ctx context.Context, _ memmap.MappingSpace, _ hostarch.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.attachTime = ktime.NowFromContext(ctx)
-	if pid, ok := auth.ThreadGroupIDFromContext(ctx); ok {
+	if pid := ipc.PIDFromContext(ctx); pid != (ipc.PID{}) {
 		s.lastAttachDetachPID = pid
 	} else {
 		// AddMapping is called during a syscall, so ctx should always be a task
@@ -530,7 +544,7 @@ func (s *Shm) RemoveMapping(ctx context.Context, _ memmap.MappingSpace, _ hostar
 
 	// If called from a non-task context we also won't have a threadgroup
 	// id. Silently skip updating the lastAttachDetachPid in that case.
-	if pid, ok := auth.ThreadGroupIDFromContext(ctx); ok {
+	if pid := ipc.PIDFromContext(ctx); pid != (ipc.PID{}) {
 		s.lastAttachDetachPID = pid
 	} else {
 		log.Debugf("Couldn't obtain pid when removing mapping to %s, not updating the last detach pid.", s.debugLocked())
@@ -664,6 +678,7 @@ func (s *Shm) IPCStat(ctx context.Context) (*linux.ShmidDS, error) {
 		nattach--
 	}
 
+	reader := ipc.PIDFromContext(ctx)
 	ds := &linux.ShmidDS{
 		ShmPerm: linux.IPCPerm{
 			Key:  uint32(s.obj.Key),
@@ -678,8 +693,8 @@ func (s *Shm) IPCStat(ctx context.Context) (*linux.ShmidDS, error) {
 		ShmAtime:   s.attachTime.TimeT(),
 		ShmDtime:   s.detachTime.TimeT(),
 		ShmCtime:   s.changeTime.TimeT(),
-		ShmCpid:    s.creatorPID,
-		ShmLpid:    s.lastAttachDetachPID,
+		ShmCpid:    s.creatorPID.SeenBy(reader),
+		ShmLpid:    s.lastAttachDetachPID.SeenBy(reader),
 		ShmNattach: nattach,
 	}
 
