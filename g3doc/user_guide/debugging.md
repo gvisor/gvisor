@@ -149,7 +149,7 @@ sandbox process to a debugger. Here is an example:
 ```bash
  make test BAZEL_OPTIONS="-c dbg --define gotags=debug" \
  OPTIONS="--test_arg=--delay-for-debugger=5m --test_output=streamed" \
- TARGETS=//test/syscalls:mount_test_runsc_systrap
+ TARGETS=//test/syscalls:mount_test_runsc_systrap_directfs
 ```
 
 The `delay-for-debugger=5m` flag means the test runner will pause for 5 minutes
