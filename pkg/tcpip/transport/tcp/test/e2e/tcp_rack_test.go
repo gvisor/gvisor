@@ -460,6 +460,309 @@ func TestRACKRecoveryAfterRTOKeepsSsthresh(t *testing.T) {
 	}
 }
 
+// TestRACKPostRTOBurstLossRecovery verifies that after an RTO on a burst drop
+// with tail loss, a timestamped ACK for the RTO retransmission plus a SACK
+// recovers the remaining flight without stalling for additional RTOs.
+func TestRACKPostRTOBurstLossRecovery(t *testing.T) {
+	clock := faketime.NewManualClock()
+	states := make(chan tcp.TCPSenderState, 64)
+	probe := func(state *tcp.TCPEndpointState) {
+		select {
+		case states <- state.Sender:
+		default:
+		}
+	}
+	nextState := func() tcp.TCPSenderState {
+		t.Helper()
+		select {
+		case state := <-states:
+			return state
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for ACK processing")
+			return tcp.TCPSenderState{}
+		}
+	}
+
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      mtu,
+		Clock:    clock,
+		Probe:    probe,
+	})
+	defer c.Cleanup()
+
+	e2e.SetStackSACKPermitted(t, c, true)
+	e2e.CreateConnectedWithSACKAndTS(c)
+
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	peerTS := uint32(1)
+	sendAckWithTSAndSACK := func(bytesReceived int, tsEcr uint32, sackBlocks []header.SACKBlock) {
+		var options [40]byte
+		offset := 0
+		offset += header.EncodeNOP(options[offset:])
+		offset += header.EncodeNOP(options[offset:])
+		peerTS++
+		offset += header.EncodeTSOption(peerTS, tsEcr, options[offset:])
+		if len(sackBlocks) > 0 {
+			offset += header.EncodeNOP(options[offset:])
+			offset += header.EncodeNOP(options[offset:])
+			offset += header.EncodeSACKBlocks(sackBlocks, options[offset:])
+		}
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagAck,
+			SeqNum:  seq,
+			AckNum:  c.IRS.Add(1 + seqnum.Size(bytesReceived)),
+			RcvWnd:  30000,
+			TCPOpts: options[:offset],
+		})
+	}
+	parseTCP := func(v *buffer.View) (seqnum.Value, int, header.TCPOptions) {
+		ipHdr := header.IPv4(v.AsSlice())
+		tcpHdr := header.TCP(ipHdr.Payload())
+		return seqnum.Value(tcpHdr.SequenceNumber()), len(tcpHdr.Payload()), header.ParseTCPOptions(tcpHdr.Options())
+	}
+
+	// Warm up cwnd to >= 16 and establish minRTT = 2ms.
+	const (
+		warmupPkts = 8
+		flightPkts = 16
+		initialRTT = 2 * time.Millisecond
+	)
+	warmupData := make([]byte, warmupPkts*maxPayload)
+	var r bytes.Reader
+	r.Reset(warmupData)
+	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("warmup Write failed: %v", err)
+	}
+	var warmupTSVal uint32
+	for i := 0; i < warmupPkts; i++ {
+		v := c.GetPacketWithTimeout(2 * time.Second)
+		if v == nil {
+			t.Fatalf("timed out waiting for warmup packet %d", i)
+		}
+		_, _, opts := parseTCP(v)
+		warmupTSVal = opts.TSVal
+		v.Release()
+	}
+	clock.Advance(initialRTT)
+	for i := 1; i <= warmupPkts; i++ {
+		sendAckWithTSAndSACK(i*maxPayload, warmupTSVal, nil)
+		nextState()
+	}
+
+	// Send a 16-segment flight: drop seg 0..1, deliver seg 2..4, drop tail
+	// seg 5..15.
+	flightBase := c.IRS.Add(1 + seqnum.Size(warmupPkts*maxPayload))
+	flightData := make([]byte, flightPkts*maxPayload)
+	for i := range flightData {
+		flightData[i] = byte(i)
+	}
+	r.Reset(flightData)
+	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("flight Write failed: %v", err)
+	}
+	for i := 0; i < flightPkts; i++ {
+		v := c.GetPacketWithTimeout(2 * time.Second)
+		if v == nil {
+			t.Fatalf("timed out waiting for initial flight packet %d", i)
+		}
+		gotSeq, gotLen, _ := parseTCP(v)
+		v.Release()
+		wantSeq := flightBase.Add(seqnum.Size(i * maxPayload))
+		if gotSeq != wantSeq || gotLen != maxPayload {
+			t.Fatalf("initial flight packet %d = (seq %v, len %d), want (seq %v, len %d)", i, gotSeq, gotLen, wantSeq, maxPayload)
+		}
+	}
+
+	// Advance past PTO (tail loss probe of seg 15, dropped), then trigger RTO.
+	clock.Advance(10 * time.Millisecond)
+	if v := c.GetPacketWithTimeout(2 * time.Second); v == nil {
+		t.Fatal("timed out waiting for TLP probe")
+	} else {
+		v.Release()
+	}
+	// Synchronize on ep.mu so probeTimerExpired has finished arming resendTimer.
+	var info tcpip.TCPInfoOption
+	if err := c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption) failed: %v", err)
+	}
+	clock.Advance(info.RTO)
+	rtoPkt := c.GetPacketWithTimeout(2 * time.Second)
+	if rtoPkt == nil {
+		t.Fatal("timed out waiting for RTO retransmission of seg 0")
+	}
+	rtoSeq, rtoLen, rtoOpts := parseTCP(rtoPkt)
+	rtoPkt.Release()
+	if rtoSeq != flightBase || rtoLen != maxPayload {
+		t.Fatalf("RTO retransmission = (seq %v, len %d), want (seq %v, len %d)", rtoSeq, rtoLen, flightBase, maxPayload)
+	}
+	if got, want := c.Stack().Stats().TCP.Timeouts.Value(), uint64(1); got != want {
+		t.Fatalf("TCP.Timeouts after RTO = %d, want %d", got, want)
+	}
+
+	// Advance by 1ms (< minRTT = 2ms) and ACK seg 0 with its echoed timestamp
+	// plus SACK [seg 2..seg 4].
+	clock.Advance(time.Millisecond)
+	sackStart := flightBase.Add(seqnum.Size(2 * maxPayload))
+	sackEnd := flightBase.Add(seqnum.Size(5 * maxPayload))
+	sendAckWithTSAndSACK((warmupPkts+1)*maxPayload, rtoOpts.TSVal, []header.SACKBlock{{Start: sackStart, End: sackEnd}})
+	nextState()
+
+	// Receive and ACK all remaining segments without triggering any further RTO.
+	received := make([]bool, flightPkts)
+	received[0] = true
+	received[2] = true
+	received[3] = true
+	received[4] = true
+	cumAck := 1
+	for cumAck < flightPkts {
+		v := c.GetPacketWithTimeout(2 * time.Second)
+		if v == nil {
+			t.Fatalf("sender stalled at cumAck=%d/%d (Timeouts=%d)", cumAck, flightPkts, c.Stack().Stats().TCP.Timeouts.Value())
+		}
+		gotSeq, gotLen, opts := parseTCP(v)
+		v.Release()
+		if gotLen != maxPayload {
+			t.Fatalf("retransmitted packet len = %d, want %d", gotLen, maxPayload)
+		}
+		idx := int(flightBase.Size(gotSeq)) / maxPayload
+		if idx < 0 || idx >= flightPkts {
+			t.Fatalf("retransmitted packet seq %v out of flight range starting at %v", gotSeq, flightBase)
+		}
+		received[idx] = true
+		for cumAck < flightPkts && received[cumAck] {
+			cumAck++
+		}
+		var sacks []header.SACKBlock
+		for i := cumAck; i < flightPkts; {
+			if !received[i] {
+				i++
+				continue
+			}
+			j := i + 1
+			for j < flightPkts && received[j] {
+				j++
+			}
+			sacks = append(sacks, header.SACKBlock{
+				Start: flightBase.Add(seqnum.Size(i * maxPayload)),
+				End:   flightBase.Add(seqnum.Size(j * maxPayload)),
+			})
+			i = j
+		}
+		clock.Advance(time.Millisecond)
+		sendAckWithTSAndSACK((warmupPkts+cumAck)*maxPayload, opts.TSVal, sacks)
+		nextState()
+	}
+
+	if got, want := c.Stack().Stats().TCP.Timeouts.Value(), uint64(1); got != want {
+		t.Fatalf("TCP.Timeouts after draining flight = %d, want %d", got, want)
+	}
+}
+
+// TestRACKSameTickRetransmissionRTTSample tests that the ACK for a delayed
+// original transmission does not lower RACK.rtt when the retransmission was
+// sent in the same timestamp clock tick, so TSecr cannot tell them apart.
+func TestRACKSameTickRetransmissionRTTSample(t *testing.T) {
+	clock := faketime.NewManualClock()
+	states := make(chan tcp.TCPSenderState, 16)
+	probe := func(state *tcp.TCPEndpointState) {
+		select {
+		case states <- state.Sender:
+		default:
+		}
+	}
+	nextState := func() tcp.TCPSenderState {
+		t.Helper()
+		select {
+		case state := <-states:
+			return state
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for ACK processing")
+			return tcp.TCPSenderState{}
+		}
+	}
+
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      mtu,
+		Clock:    clock,
+		Probe:    probe,
+	})
+	defer c.Cleanup()
+
+	e2e.SetStackSACKPermitted(t, c, true)
+	e2e.CreateConnectedWithSACKAndTS(c)
+
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	peerTS := uint32(1)
+	sendAck := func(bytesReceived int, tsEcr uint32, sackBlocks []header.SACKBlock) {
+		var options [40]byte
+		offset := 0
+		offset += header.EncodeNOP(options[offset:])
+		offset += header.EncodeNOP(options[offset:])
+		peerTS++
+		offset += header.EncodeTSOption(peerTS, tsEcr, options[offset:])
+		if len(sackBlocks) > 0 {
+			offset += header.EncodeNOP(options[offset:])
+			offset += header.EncodeNOP(options[offset:])
+			offset += header.EncodeSACKBlocks(sackBlocks, options[offset:])
+		}
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagAck,
+			SeqNum:  seq,
+			AckNum:  c.IRS.Add(1 + seqnum.Size(bytesReceived)),
+			RcvWnd:  30000,
+			TCPOpts: options[:offset],
+		})
+	}
+	receive := func() (seqnum.Value, uint32) {
+		t.Helper()
+		v := c.GetPacketWithTimeout(2 * time.Second)
+		if v == nil {
+			t.Fatal("timed out waiting for packet")
+		}
+		defer v.Release()
+		tcpHdr := header.TCP(header.IPv4(v.AsSlice()).Payload())
+		return seqnum.Value(tcpHdr.SequenceNumber()), header.ParseTCPOptions(tcpHdr.Options()).TSVal
+	}
+
+	// Send two segments in the same timestamp clock tick.
+	var r bytes.Reader
+	r.Reset(make([]byte, 2*maxPayload))
+	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write failed: %v", err)
+	}
+	seg0Seq, tsVal := receive()
+	receive()
+
+	// SACK seg[1] 500us later.  This sets RACK.rtt to 500us and marks seg[0]
+	// lost, so RACK retransmits it within the same clock tick.
+	const rackRTT = 500 * time.Microsecond
+	clock.Advance(rackRTT)
+	seg1Start := c.IRS.Add(1 + maxPayload)
+	sendAck(0, tsVal, []header.SACKBlock{{Start: seg1Start, End: seg1Start.Add(maxPayload)}})
+	if got := nextState().RACKState.RTT; got != rackRTT {
+		t.Fatalf("RACKState.RTT after SACK = %v, want %v", got, rackRTT)
+	}
+	clock.Advance(200 * time.Microsecond)
+	if gotSeq, gotTSVal := receive(); gotSeq != seg0Seq || gotTSVal != tsVal {
+		t.Fatalf("retransmission (seq, TSVal) = (%v, %d), want (%v, %d)", gotSeq, gotTSVal, seg0Seq, tsVal)
+	}
+
+	// The delayed original arrives, and its cumulative ACK echoes the shared
+	// TSVal.  The sample measured from the retransmission is below the
+	// minimum RTT, so it must be ignored.
+	clock.Advance(100 * time.Microsecond)
+	sendAck(2*maxPayload, tsVal, nil)
+	if got := nextState().RACKState.RTT; got != rackRTT {
+		t.Errorf("RACKState.RTT after cumulative ACK = %v, want %v", got, rackRTT)
+	}
+}
+
 // TestNoTLPRecoveryOnDSACK tests the scenario where the sender speculates a
 // tail loss and sends a TLP. Everything is received and acked. The probe
 // segment is DSACKed. No fast recovery should be triggered in this case.
@@ -1318,12 +1621,26 @@ func TestRACKWithWindowFull(t *testing.T) {
 	// Expect retransmission of last packet due to TLP.
 	c.ReceiveAndCheckPacketWithOptions(data, (numPkts-1)*maxPayload, maxPayload, e2e.TSOptionSize)
 
-	// SACK for first and last packet.
+	// SACK for first and last packet, advertising a receive window of 2
+	// segments so RACK retransmits only #2 and #3 and holds #4..#8.
 	start := c.IRS.Add(seqnum.Size(maxPayload))
 	end := start.Add(seqnum.Size(maxPayload))
 	dsackStart := c.IRS.Add(seqnum.Size(1 + (numPkts-1)*maxPayload))
 	dsackEnd := dsackStart.Add(seqnum.Size(maxPayload))
-	c.SendAckWithSACK(seq, 2*maxPayload, []header.SACKBlock{{dsackStart, dsackEnd}, {start, end}})
+	var options [40]byte
+	offset := 0
+	offset += header.EncodeNOP(options[offset:])
+	offset += header.EncodeNOP(options[offset:])
+	offset += header.EncodeSACKBlocks([]header.SACKBlock{{dsackStart, dsackEnd}, {start, end}}, options[offset:])
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  seq,
+		AckNum:  c.IRS.Add(1 + 2*maxPayload),
+		RcvWnd:  2 * maxPayload,
+		TCPOpts: options[:offset],
+	})
 
 	var info tcpip.TCPInfoOption
 	if err := c.EP.GetSockOpt(&info); err != nil {
@@ -1332,13 +1649,8 @@ func TestRACKWithWindowFull(t *testing.T) {
 	// Wait for RTT to trigger recovery.
 	time.Sleep(info.RTT)
 
-	// Expect retransmission of #2 packet.
+	// Expect retransmission of #2 and #3 packets within the receive window.
 	c.ReceiveAndCheckPacketWithOptions(data, 2*maxPayload, maxPayload, e2e.TSOptionSize)
-
-	// Send ACK for #2 packet.
-	c.SendAck(seq, 3*maxPayload)
-
-	// Expect retransmission of #3 packet.
 	c.ReceiveAndCheckPacketWithOptions(data, 3*maxPayload, maxPayload, e2e.TSOptionSize)
 
 	// Send ACK with zero window size.
@@ -1352,7 +1664,7 @@ func TestRACKWithWindowFull(t *testing.T) {
 	})
 
 	// No packet should be received as the receive window size is zero.
-	c.CheckNoPacket("unexpected packet received after userTimeout has expired")
+	c.CheckNoPacket("unexpected packet received when receive window is zero")
 }
 
 func TestMain(m *testing.M) {

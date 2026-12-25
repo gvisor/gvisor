@@ -142,6 +142,13 @@ type sender struct {
 	// +checklocks:ep.mu
 	firstRetransmittedSegXmitTime tcpip.MonotonicTime
 
+	// rtoGen is incremented on each retransmit timeout to distinguish
+	// segments sent before the most recent RTO from those sent after it,
+	// even when the clock does not advance between transmission and RTO.
+	//
+	// +checklocks:ep.mu
+	rtoGen uint64
+
 	// zeroWindowProbing is set if the sender is currently probing
 	// for zero receive window.
 	//
@@ -675,6 +682,7 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// We'll keep on transmitting (or retransmitting) as we get acks for
 	// the data we transmit.
 	s.Outstanding = 0
+	s.rtoGen++
 
 	// Expunge all SACK information as per https://tools.ietf.org/html/rfc6675#section-5.1
 	//
@@ -1243,9 +1251,16 @@ func (s *sender) SetPipe() {
 	if !s.ep.SACKPermitted || !s.FastRecovery.Active {
 		return
 	}
+	rackEnabled := s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0
 	pipe := 0
 	smss := seqnum.Size(s.ep.scoreboard.SMSS())
 	for s1 := s.writeList.Front(); s1 != nil && s1.payloadSize() != 0 && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
+		if !s1.sequenceNumber.LessThan(s.SndNxt) {
+			break
+		}
+		if rackEnabled && (s1.lost || s1.rtoGen != s.rtoGen) {
+			continue
+		}
 		// With GSO each segment can be much larger than SMSS. So check the segment
 		// in SMSS sized ranges.
 		segEnd := s1.sequenceNumber.Add(seqnum.Size(s1.payloadSize()))
@@ -1260,10 +1275,14 @@ func (s *sender) SetPipe() {
 			// After initializing pipe to zero, the following steps are
 			// taken for each octet 'S1' in the sequence space between
 			// HighACK and HighData that has not been SACKed:
-			if !s1.sequenceNumber.LessThan(s.SndNxt) {
-				break
-			}
 			if s.ep.scoreboard.IsSACKED(sb) {
+				continue
+			}
+
+			if rackEnabled {
+				// UnSACKed segments that are not marked lost and were sent
+				// in the current RTO generation are in flight.
+				pipe++
 				continue
 			}
 
@@ -1809,7 +1828,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// if the time elapsed after the segments are sent is greater than the
 		// reorder window.
 		if numLost := s.rc.detectLoss(rcvdSeg.rcvdTime); numLost > 0 || s.FastRecovery.Active {
-			s.rc.recover(fastRetransmit)
+			s.rc.recover(fastRetransmit, numLost > 0)
 		}
 	}
 
@@ -1846,8 +1865,13 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 			s.ep.stack.Stats().TCP.SlowStartRetransmits.IncrementBy(packets)
 		}
 	}
-	seg.xmitTime = s.ep.stack.Clock().NowMonotonic()
+	now := s.ep.stack.Clock().NowMonotonic()
+	// An ACK's TSecr cannot tell this transmission from the previous one if
+	// both were sent in the same timestamp clock tick.
+	seg.tsAmbiguous = seg.xmitCount > 0 && s.ep.tsVal(seg.xmitTime) == s.ep.tsVal(now)
+	seg.xmitTime = now
 	seg.xmitCount++
+	seg.rtoGen = s.rtoGen
 	seg.lost = false
 
 	err := s.sendSegmentFromPacketBuffer(seg.pkt, seg.flags, seg.sequenceNumber)
