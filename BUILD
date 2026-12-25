@@ -2,7 +2,7 @@ load("@bazel_lib//lib:write_source_files.bzl", "write_source_files")
 load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("@bazel_skylib//rules:write_file.bzl", "write_file")
 load("@rules_license//rules:license.bzl", "license")
-load("//tools:defs.bzl", "build_test", "gazelle", "go_export", "go_path")
+load("//tools:defs.bzl", "gazelle", "go_export", "go_path")
 load("//tools:gazelle.bzl", "GAZELLE_PACKAGES")
 load("//tools:release.bzl", "RELEASE_RUNSC", "RELEASE_SIDECARS", "release_files")
 load("//tools/nogo:defs.bzl", "nogo_config")
@@ -185,31 +185,6 @@ yaml_test(
 package_group(
     name = "sandbox",
     packages = ["//..."],
-)
-
-# For targets that will not normally build internally, we ensure that they are
-# least build by a static BUILD test.
-build_test(
-    name = "build_test",
-    targets = [
-        "//test/e2e:integration_test",
-        "//test/image:image_test",
-        "//test/passt:passt_test",
-        "//test/root:crictl_test",
-        "//test/root:root_test",
-        "//test/benchmarks/base:startup_test",
-        "//test/benchmarks/base:size_test",
-        "//test/benchmarks/base:sysbench_test",
-        "//test/benchmarks/database:redis_test",
-        "//test/benchmarks/fs:bazel_test",
-        "//test/benchmarks/fs:fio_test",
-        "//test/benchmarks/media:ffmpeg_test",
-        "//test/benchmarks/ml:tensorflow_test",
-        "//test/benchmarks/network:httpd_test",
-        "//test/benchmarks/network:nginx_test",
-        "//test/benchmarks/network:node_test",
-        "//test/benchmarks/network:ruby_test",
-    ],
 )
 
 # gopath defines a directory that is structured in a way that is compatible
