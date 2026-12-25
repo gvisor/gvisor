@@ -14,6 +14,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <features.h>
 #include <linux/capability.h>
 #include <linux/futex.h>
 #include <linux/prctl.h>
@@ -22,22 +23,35 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdio.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+// Only some versions of glibc define the statx types in sys/stat.h.
+#if defined(__GLIBC__) && \
+    !(__GLIBC__ == 2 && (__GLIBC_MINOR__ == 28 || __GLIBC_MINOR__ == 29))
+#include <linux/stat.h>
+#endif
 
 #include <atomic>
 #include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <ios>
 #include <memory>
 #include <string>
 #include <utility>
@@ -50,6 +64,7 @@
 #include "absl/time/time.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
@@ -115,6 +130,11 @@
 // A flag for pidfd_open().
 #ifndef PIDFD_THREAD
 #define PIDFD_THREAD O_EXCL
+#endif
+
+// The filesystem magic number of pidfds.
+#ifndef PIDFS_MAGIC
+#define PIDFS_MAGIC 0x50494446
 #endif
 
 // A flag for pidfd_send_signal().
@@ -1526,6 +1546,668 @@ TEST(PidfdTest, PidfdGetfdNonDumpableExitingRace) {
       break;
     }
   }
+}
+
+// HavePidfs returns true if pidfds are pidfs inodes, which Linux added in 6.9.
+// gVisor follows the newest pidfs behavior.
+PosixErrorOr<bool> HavePidfs() {
+  if (IsRunningOnGvisor()) {
+    return true;
+  }
+  ASSIGN_OR_RETURN_ERRNO(KernelVersion version, GetKernelVersion());
+  return version.major > 6 || (version.major == 6 && version.minor >= 9);
+}
+
+// PidfsFileType returns the file type bits of a pidfd's mode. Linux 6.10 and
+// later report no file type, as lsof expects. Linux 6.9 reports a regular file.
+// gVisor follows the newer behavior.
+PosixErrorOr<mode_t> PidfsFileType() {
+  if (IsRunningOnGvisor()) {
+    return 0;
+  }
+  ASSIGN_OR_RETURN_ERRNO(KernelVersion version, GetKernelVersion());
+  if (version.major == 6 && version.minor == 9) {
+    return S_IFREG;
+  }
+  return 0;
+}
+
+// CanReadPidfdInode returns true if this task has read permission for the
+// inode of pidfd. The inode is owned by root of the initial user namespace
+// with mode 0700, so read access needs that root, or capabilities that
+// override file permissions in a user namespace that maps the inode's owner
+// and group.
+PosixErrorOr<bool> CanReadPidfdInode(int pidfd) {
+  const std::string path = absl::StrCat("/proc/self/fd/", pidfd);
+  if (faccessat(AT_FDCWD, path.c_str(), R_OK, AT_EACCESS) == 0) {
+    return true;
+  }
+  if (errno != EACCES) {
+    return PosixError(errno, "faccessat failed");
+  }
+  // Tests run as root on gVisor, so a denial there is a bug, not a reason to
+  // skip.
+  if (IsRunningOnGvisor()) {
+    return PosixError(EACCES, "faccessat denied root on gVisor");
+  }
+  return false;
+}
+
+// WaitForThreadExit blocks until thread_pidfd, a PIDFD_THREAD pidfd for a
+// non-leader thread, becomes readable. That happens when the thread exits, or
+// when it calls execve and so gives up its TID. It fails with ETIMEDOUT after
+// kNotifyTimeoutMs.
+PosixError WaitForThreadExit(int thread_pidfd) {
+  struct pollfd pfd = {
+      .fd = thread_pidfd,
+      .events = POLLIN,
+  };
+  const int ret = RetryEINTR(poll)(&pfd, 1, kNotifyTimeoutMs);
+  if (ret < 0) {
+    return PosixError(errno, "poll");
+  }
+  if (ret == 0) {
+    return PosixError(ETIMEDOUT, "thread pidfd did not become readable");
+  }
+  return NoError();
+}
+
+// PidnsInitInos creates a PID namespace with an init process, which has PID 1
+// in that namespace. It returns two pidfd inode numbers for init: first from
+// a pidfd that init opens for PID 1, then from a pidfd that init's parent
+// opens outside the namespace. Init is reaped before PidnsInitInos returns.
+PosixErrorOr<std::pair<ino_t, ino_t>> PidnsInitInos() {
+  int fds[2];
+  RETURN_ERROR_IF_SYSCALL_FAIL(pipe2(fds, O_CLOEXEC));
+  FileDescriptor read_end(fds[0]);
+  FileDescriptor write_end(fds[1]);
+
+  const pid_t child = fork();
+  if (child == 0) {
+    if (unshare(CLONE_NEWUSER | CLONE_NEWPID) != 0) {
+      _exit(1);
+    }
+    // unshare does not move this process into the new PID namespace. Its next
+    // child is PID 1, the init of the new namespace.
+    struct stat st;
+    const pid_t init = fork();
+    if (init == 0) {
+      const int pidfd = syscall(SYS_pidfd_open, 1, 0);
+      if (pidfd < 0 || fstat(pidfd, &st) != 0 ||
+          WriteFd(fds[1], &st.st_ino, sizeof(st.st_ino)) != sizeof(st.st_ino)) {
+        _exit(1);
+      }
+      _exit(0);
+    }
+    if (init < 0) {
+      _exit(1);
+    }
+    // init is not reaped until waitpid, so pidfd_open succeeds even if init
+    // has exited. init writes to the pipe before it exits, so its inode comes
+    // first.
+    const int pidfd = syscall(SYS_pidfd_open, init, 0);
+    int status;
+    if (pidfd < 0 || fstat(pidfd, &st) != 0 ||
+        waitpid(init, &status, 0) != init || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0 ||
+        WriteFd(fds[1], &st.st_ino, sizeof(st.st_ino)) != sizeof(st.st_ino)) {
+      _exit(1);
+    }
+    _exit(0);
+  }
+  RETURN_ERROR_IF_SYSCALL_FAIL(child);
+  write_end.reset();
+
+  int status;
+  RETURN_ERROR_IF_SYSCALL_FAIL(RetryEINTR(waitpid)(child, &status, 0));
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    return PosixError(ECHILD, absl::StrCat("child failed, status ", status));
+  }
+  ino_t inos[2];
+  const ssize_t n = ReadFd(read_end.get(), inos, sizeof(inos));
+  if (n != sizeof(inos)) {
+    return PosixError(EIO, absl::StrCat("read returned ", n));
+  }
+  return std::make_pair(inos[0], inos[1]);
+}
+
+// All pidfds for one process share one inode.
+TEST(PidfdTest, InodeSameForSameProcess) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto pidfd1 = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  const struct stat st1 = ASSERT_NO_ERRNO_AND_VALUE(Fstat(pidfd1.get()));
+  // The inode outlives the last pidfd, and survives save/restore.
+  pidfd1.reset();
+
+  MaybeSave();
+
+  auto pidfd2 = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  const struct stat st2 = ASSERT_NO_ERRNO_AND_VALUE(Fstat(pidfd2.get()));
+  EXPECT_EQ(st1.st_dev, st2.st_dev);
+  EXPECT_EQ(st1.st_ino, st2.st_ino);
+
+  // The /proc/self/fd path leads to the same inode.
+  const struct stat path_st = ASSERT_NO_ERRNO_AND_VALUE(
+      Stat(absl::StrCat("/proc/self/fd/", pidfd2.get())));
+  EXPECT_EQ(st1.st_dev, path_st.st_dev);
+  EXPECT_EQ(st1.st_ino, path_st.st_ino);
+
+  // A PIDFD_THREAD pidfd for the leader refers to the same PID.
+  auto thread_pidfd =
+      ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), PIDFD_THREAD));
+  const struct stat st3 = ASSERT_NO_ERRNO_AND_VALUE(Fstat(thread_pidfd.get()));
+  EXPECT_EQ(st1.st_dev, st3.st_dev);
+  EXPECT_EQ(st1.st_ino, st3.st_ino);
+}
+
+// Each process has its own inode, which no other process ever gets.
+TEST(PidfdTest, InodeUniquePerProcess) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto self_pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  const struct stat self_st =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(self_pidfd.get()));
+
+  // An open pidfd keeps its inode across save/restore, and processes created
+  // after the restore still get new inodes.
+  MaybeSave();
+  const struct stat restored_self_st =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(self_pidfd.get()));
+  EXPECT_EQ(self_st.st_dev, restored_self_st.st_dev);
+  EXPECT_EQ(self_st.st_ino, restored_self_st.st_ino);
+
+  // clone3 and pidfd_open give pidfds with the same inode.
+  pid_t child1;
+  auto clone_pidfd1 =
+      ASSERT_NO_ERRNO_AND_VALUE(Clone3Pidfd(child1, [] { pause(); }));
+  ScopedChildReaper reaper1(child1);
+  auto open_pidfd1 = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(child1, 0));
+  const struct stat st1 = ASSERT_NO_ERRNO_AND_VALUE(Fstat(clone_pidfd1.get()));
+  const struct stat open_st1 =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(open_pidfd1.get()));
+  EXPECT_EQ(self_st.st_dev, st1.st_dev);
+  EXPECT_NE(self_st.st_ino, st1.st_ino);
+  EXPECT_EQ(st1.st_ino, open_st1.st_ino);
+
+  // Reap child1. Its pidfd keeps the inode.
+  ASSERT_THAT(kill(child1, SIGKILL), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(waitpid)(child1, nullptr, 0),
+              SyscallSucceedsWithValue(child1));
+  reaper1.Release();
+  const struct stat reaped_st1 =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(clone_pidfd1.get()));
+  EXPECT_EQ(st1.st_ino, reaped_st1.st_ino);
+
+  // Close all pidfds for child1, so that nothing refers to its inode any more.
+  // Its inode number is not reused for the next process.
+  clone_pidfd1.reset();
+  open_pidfd1.reset();
+  pid_t child2;
+  auto pidfd2 = ASSERT_NO_ERRNO_AND_VALUE(Clone3Pidfd(child2, [] { pause(); }));
+  ScopedChildReaper reaper2(child2);
+  const struct stat st2 = ASSERT_NO_ERRNO_AND_VALUE(Fstat(pidfd2.get()));
+  EXPECT_NE(st1.st_ino, st2.st_ino);
+  EXPECT_NE(self_st.st_ino, st2.st_ino);
+}
+
+// A pidfd's inode does not depend on the PID namespace.
+TEST(PidfdTest, InodeIndependentOfPidNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+  // Reuse of a PID number within one namespace would need clone3 set_tid,
+  // which gVisor does not support. Instead, the inits of two PID namespaces
+  // both have PID 1.
+  const std::pair<ino_t, ino_t> init1 =
+      ASSERT_NO_ERRNO_AND_VALUE(PidnsInitInos());
+  const std::pair<ino_t, ino_t> init2 =
+      ASSERT_NO_ERRNO_AND_VALUE(PidnsInitInos());
+  // pidfds for an init, opened inside and outside its namespace, share an
+  // inode.
+  EXPECT_EQ(init1.first, init1.second);
+  EXPECT_EQ(init2.first, init2.second);
+  // The two inits have the same PID number but different inodes.
+  EXPECT_NE(init1.first, init2.first);
+}
+
+// A non-leader thread has its own pidfd inode.
+TEST(PidfdTest, InodeThreadPidfd) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto helper =
+      ASSERT_NO_ERRNO_AND_VALUE(StartPidfdHelper(kSubthreadExitsHelper));
+  pid_t subthread_tid;
+  ASSERT_THAT(
+      ReadFd(helper.status.get(), &subthread_tid, sizeof(subthread_tid)),
+      SyscallSucceedsWithValue(sizeof(subthread_tid)));
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(helper.pid, 0));
+  auto thread_pidfd1 =
+      ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(subthread_tid, PIDFD_THREAD));
+  auto thread_pidfd2 =
+      ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(subthread_tid, PIDFD_THREAD));
+  const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(pidfd.get()));
+  const struct stat thread_st1 =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(thread_pidfd1.get()));
+  const struct stat thread_st2 =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(thread_pidfd2.get()));
+  EXPECT_EQ(st.st_dev, thread_st1.st_dev);
+  EXPECT_NE(st.st_ino, thread_st1.st_ino);
+  // All PIDFD_THREAD pidfds for the thread share its inode.
+  EXPECT_EQ(thread_st1.st_ino, thread_st2.st_ino);
+
+  // Let the subthread exit. Its pidfd keeps the inode.
+  char c = 0;
+  ASSERT_THAT(WriteFd(helper.ctl.get(), &c, 1), SyscallSucceedsWithValue(1));
+  ASSERT_NO_ERRNO(WaitForThreadExit(thread_pidfd1.get()));
+  const struct stat exited_st =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(thread_pidfd1.get()));
+  EXPECT_EQ(thread_st1.st_ino, exited_st.st_ino);
+}
+
+// A process keeps its inode when a non-leader thread calls execve.
+TEST(PidfdTest, InodeProcessKeepsInodeAcrossSubthreadExec) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto helper =
+      ASSERT_NO_ERRNO_AND_VALUE(StartPidfdHelper(kSubthreadExecsHelper));
+  pid_t subthread_tid;
+  ASSERT_THAT(
+      ReadFd(helper.status.get(), &subthread_tid, sizeof(subthread_tid)),
+      SyscallSucceedsWithValue(sizeof(subthread_tid)));
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(helper.pid, 0));
+  auto thread_pidfd =
+      ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(subthread_tid, PIDFD_THREAD));
+  const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(pidfd.get()));
+  const struct stat thread_st =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(thread_pidfd.get()));
+
+  // Let the subthread call execve, and wait until it gives up its TID.
+  char c = 0;
+  ASSERT_THAT(WriteFd(helper.ctl.get(), &c, 1), SyscallSucceedsWithValue(1));
+  ASSERT_NO_ERRNO(WaitForThreadExit(thread_pidfd.get()));
+  // The process must still be alive, so the execve succeeded.
+  siginfo_t info = {};
+  ASSERT_THAT(waitid(P_PIDFD, pidfd.get(), &info, WEXITED | WNOHANG),
+              SyscallSucceeds());
+  EXPECT_EQ(info.si_pid, 0);
+
+  // pidfds opened before the execve keep their inodes.
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Fstat(pidfd.get())).st_ino, st.st_ino);
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(Fstat(thread_pidfd.get())).st_ino,
+            thread_st.st_ino);
+
+  // The subthread took over the process's PID, and with it the process's
+  // inode.
+  auto new_pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(helper.pid, 0));
+  const struct stat new_st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(new_pidfd.get()));
+  EXPECT_EQ(st.st_ino, new_st.st_ino);
+
+  auto new_thread_pidfd =
+      ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(helper.pid, PIDFD_THREAD));
+  const struct stat new_thread_st =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(new_thread_pidfd.get()));
+  EXPECT_EQ(st.st_ino, new_thread_st.st_ino);
+  // The subthread's old TID is gone, so its PIDFD_THREAD pidfd refers to a dead
+  // thread with a different inode.
+  EXPECT_NE(thread_st.st_ino, new_thread_st.st_ino);
+  EXPECT_THAT(PidfdSendSignal(thread_pidfd.get(), 0, nullptr, 0),
+              SyscallFailsWithErrno(ESRCH));
+}
+
+// A non-leader thread's execve does not give its inode to the process.
+TEST(PidfdTest, InodeSubthreadExecDoesNotPassThreadInode) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto helper =
+      ASSERT_NO_ERRNO_AND_VALUE(StartPidfdHelper(kSubthreadExecsHelper));
+  pid_t subthread_tid;
+  ASSERT_THAT(
+      ReadFd(helper.status.get(), &subthread_tid, sizeof(subthread_tid)),
+      SyscallSucceedsWithValue(sizeof(subthread_tid)));
+  // Only the subthread has a pidfd.
+  auto thread_pidfd =
+      ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(subthread_tid, PIDFD_THREAD));
+  const struct stat thread_st =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(thread_pidfd.get()));
+
+  char c = 0;
+  ASSERT_THAT(WriteFd(helper.ctl.get(), &c, 1), SyscallSucceedsWithValue(1));
+  ASSERT_NO_ERRNO(WaitForThreadExit(thread_pidfd.get()));
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(helper.pid, 0));
+  // The process must still be alive, so the execve succeeded.
+  siginfo_t info = {};
+  ASSERT_THAT(waitid(P_PIDFD, pidfd.get(), &info, WEXITED | WNOHANG),
+              SyscallSucceeds());
+  EXPECT_EQ(info.si_pid, 0);
+
+  // The thread pidfd refers to the dead subthread, and a pidfd opened later for
+  // the process has a different inode.
+  const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(pidfd.get()));
+  EXPECT_NE(thread_st.st_ino, st.st_ino);
+  EXPECT_THAT(PidfdSendSignal(thread_pidfd.get(), 0, nullptr, 0),
+              SyscallFailsWithErrno(ESRCH));
+}
+
+// pidfds have their own filesystem.
+TEST(PidfdTest, InodeFilesystem) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  struct statfs sfs;
+  ASSERT_THAT(fstatfs(pidfd.get(), &sfs), SyscallSucceeds());
+  EXPECT_EQ(sfs.f_type, PIDFS_MAGIC);
+
+  // Its device differs from that of other anonymous files.
+  FileDescriptor efd(eventfd(0, EFD_CLOEXEC));
+  ASSERT_THAT(efd.get(), SyscallSucceeds());
+  const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(pidfd.get()));
+  const struct stat efd_st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(efd.get()));
+  EXPECT_NE(st.st_dev, efd_st.st_dev);
+}
+
+// The inode's owner and mode match Linux.
+TEST(PidfdTest, InodeOwnerAndMode) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(pidfd.get()));
+  // Like other anonymous files, the inode is owned by root of the initial user
+  // namespace. An eventfd shows that owner as seen from this user namespace.
+  FileDescriptor efd(eventfd(0, EFD_CLOEXEC));
+  ASSERT_THAT(efd.get(), SyscallSucceeds());
+  const struct stat efd_st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(efd.get()));
+  EXPECT_EQ(st.st_uid, efd_st.st_uid);
+  EXPECT_EQ(st.st_gid, efd_st.st_gid);
+
+  const mode_t want = S_IRWXU | ASSERT_NO_ERRNO_AND_VALUE(PidfsFileType());
+  EXPECT_EQ(st.st_mode, want)
+      << std::oct << "got 0" << st.st_mode << ", want 0" << want;
+}
+
+// Attribute changes and fallocate on a pidfd fail.
+TEST(PidfdTest, InodeSetattr) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+
+  // Linux 6.17 and later fail with EOPNOTSUPP. Linux 6.9 to 6.16 fail mode and
+  // owner changes and fallocate with EPERM. gVisor follows the newer behavior.
+  int want_errno = EOPNOTSUPP;
+  if (!IsRunningOnGvisor()) {
+    KernelVersion version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    if (version.major == 6 && version.minor < 17) {
+      want_errno = EPERM;
+    }
+  }
+  EXPECT_THAT(fchmod(pidfd.get(), 0777), SyscallFailsWithErrno(want_errno));
+  EXPECT_THAT(fchown(pidfd.get(), geteuid(), getegid()),
+              SyscallFailsWithErrno(want_errno));
+  // pidfds are opened O_RDWR, so ftruncate and fallocate reach the inode.
+  EXPECT_EQ(fcntl(pidfd.get(), F_GETFL) & O_ACCMODE, O_RDWR);
+  EXPECT_THAT(ftruncate(pidfd.get(), 0), SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(fallocate(pidfd.get(), 0, 0, 1),
+              SyscallFailsWithErrno(want_errno));
+}
+
+// statx reports all basic fields for a pidfd.
+TEST(PidfdTest, InodeStatx) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  struct statx stx = {};
+  ASSERT_THAT(statx(pidfd.get(), "", AT_EMPTY_PATH, STATX_BASIC_STATS, &stx),
+              SyscallSucceeds());
+  EXPECT_EQ(stx.stx_mask & STATX_BASIC_STATS, STATX_BASIC_STATS);
+  EXPECT_EQ(static_cast<mode_t>(stx.stx_mode & S_IFMT),
+            ASSERT_NO_ERRNO_AND_VALUE(PidfsFileType()));
+  // The size and block count are 0.
+  EXPECT_EQ(stx.stx_size, 0u);
+  EXPECT_EQ(stx.stx_blocks, 0u);
+}
+
+// File locks on pidfds for the same process conflict.
+TEST(PidfdTest, InodeFileLocks) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  // Create the child first, so that it does not share the pidfds below. A
+  // shared open file description would keep their locks after close.
+  pid_t child;
+  auto child_pidfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Clone3Pidfd(child, [] { pause(); }));
+  ScopedChildReaper reaper(child);
+  auto pidfd1 = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  auto pidfd2 = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+
+  // pidfd1 and pidfd2 share an inode, so their flocks conflict. A pidfd for
+  // another process has its own inode, so it does not conflict.
+  ASSERT_THAT(flock(pidfd1.get(), LOCK_EX), SyscallSucceeds());
+  EXPECT_THAT(flock(pidfd2.get(), LOCK_EX | LOCK_NB),
+              SyscallFailsWithErrno(EWOULDBLOCK));
+  EXPECT_THAT(flock(child_pidfd.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
+  ASSERT_THAT(flock(pidfd1.get(), LOCK_UN), SyscallSucceeds());
+  EXPECT_THAT(flock(pidfd2.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
+
+  // Open file description record locks conflict the same way.
+  struct flock fl = {};
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  ASSERT_THAT(fcntl(pidfd1.get(), F_OFD_SETLK, &fl), SyscallSucceeds());
+  EXPECT_THAT(fcntl(pidfd2.get(), F_OFD_SETLK, &fl),
+              SyscallFailsWithErrno(EAGAIN));
+  EXPECT_THAT(fcntl(child_pidfd.get(), F_OFD_SETLK, &fl), SyscallSucceeds());
+  struct flock got = {};
+  got.l_type = F_WRLCK;
+  got.l_whence = SEEK_SET;
+  ASSERT_THAT(fcntl(pidfd2.get(), F_OFD_GETLK, &got), SyscallSucceeds());
+  EXPECT_EQ(got.l_type, F_WRLCK);
+  EXPECT_EQ(got.l_pid, -1);
+  // Closing a pidfd releases its locks.
+  pidfd1.reset();
+  EXPECT_THAT(fcntl(pidfd2.get(), F_OFD_SETLK, &fl), SyscallSucceeds());
+}
+
+// Opening a pidfd generates inotify events on its inode, like an open by path.
+TEST(PidfdTest, InodeInotifyOpen) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  // Watching the inode needs permission to read it.
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanReadPidfdInode(pidfd.get())));
+  FileDescriptor inotify_fd(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  ASSERT_THAT(inotify_fd.get(), SyscallSucceeds());
+  const int wd = inotify_add_watch(
+      inotify_fd.get(), absl::StrCat("/proc/self/fd/", pidfd.get()).c_str(),
+      IN_OPEN | IN_CLOSE);
+  ASSERT_THAT(wd, SyscallSucceeds());
+
+  // A second pidfd for the process generates IN_OPEN, and closing it generates
+  // IN_CLOSE_WRITE, because pidfds are opened O_RDWR.
+  struct inotify_event event = {};
+  auto pidfd2 = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  ASSERT_THAT(ReadFd(inotify_fd.get(), &event, sizeof(event)),
+              SyscallSucceedsWithValue(sizeof(event)));
+  EXPECT_EQ(event.wd, wd);
+  EXPECT_EQ(event.mask, IN_OPEN);
+  pidfd2.reset();
+  ASSERT_THAT(ReadFd(inotify_fd.get(), &event, sizeof(event)),
+              SyscallSucceedsWithValue(sizeof(event)));
+  EXPECT_EQ(event.wd, wd);
+  EXPECT_EQ(event.mask, IN_CLOSE_WRITE);
+  EXPECT_THAT(ReadFd(inotify_fd.get(), &event, sizeof(event)),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// A pidfd cannot be executed.
+TEST(PidfdTest, InodeExecveat) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  char* const argv[] = {nullptr};
+  EXPECT_THAT(syscall(SYS_execveat, pidfd.get(), "", argv, argv, AT_EMPTY_PATH),
+              SyscallFailsWithErrno(EACCES));
+
+  // The failed exec generates no inotify events on the inode.
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanReadPidfdInode(pidfd.get())));
+  FileDescriptor inotify_fd(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  ASSERT_THAT(inotify_fd.get(), SyscallSucceeds());
+  ASSERT_THAT(
+      inotify_add_watch(inotify_fd.get(),
+                        absl::StrCat("/proc/self/fd/", pidfd.get()).c_str(),
+                        IN_ALL_EVENTS),
+      SyscallSucceeds());
+  EXPECT_THAT(syscall(SYS_execveat, pidfd.get(), "", argv, argv, AT_EMPTY_PATH),
+              SyscallFailsWithErrno(EACCES));
+  struct inotify_event event = {};
+  EXPECT_THAT(ReadFd(inotify_fd.get(), &event, sizeof(event)),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
+// Root can open a pidfd's /proc/self/fd path to get another pidfd for the
+// same process.
+TEST(PidfdTest, InodeReopen) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(pidfd.get()));
+  const std::string path = absl::StrCat("/proc/self/fd/", pidfd.get());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanReadPidfdInode(pidfd.get())));
+  const int reopened_fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+  ASSERT_THAT(reopened_fd, SyscallSucceeds());
+  // The second pidfd works and refers to the same process.
+  FileDescriptor reopened(reopened_fd);
+  const struct stat reopened_st =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(reopened.get()));
+  EXPECT_EQ(st.st_dev, reopened_st.st_dev);
+  EXPECT_EQ(st.st_ino, reopened_st.st_ino);
+  EXPECT_THAT(PidfdSendSignal(reopened.get(), 0, nullptr, 0),
+              SyscallSucceeds());
+
+  // Opening with O_TRUNC fails like other attribute changes (see
+  // InodeSetattr).
+  int want_errno = EOPNOTSUPP;
+  if (!IsRunningOnGvisor()) {
+    KernelVersion version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    if (version.major == 6 && version.minor < 17) {
+      want_errno = EPERM;
+    }
+  }
+  EXPECT_THAT(open(path.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC),
+              SyscallFailsWithErrno(want_errno));
+}
+
+// Reopening a non-leader's PIDFD_THREAD pidfd gives a pidfd without
+// PIDFD_THREAD that still refers to the thread.
+TEST(PidfdTest, InodeReopenThreadPidfd) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto helper =
+      ASSERT_NO_ERRNO_AND_VALUE(StartPidfdHelper(kSubthreadExitsHelper));
+  pid_t subthread_tid;
+  ASSERT_THAT(
+      ReadFd(helper.status.get(), &subthread_tid, sizeof(subthread_tid)),
+      SyscallSucceedsWithValue(sizeof(subthread_tid)));
+  auto thread_pidfd =
+      ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(subthread_tid, PIDFD_THREAD));
+  const struct stat thread_st =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(thread_pidfd.get()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanReadPidfdInode(thread_pidfd.get())));
+  const int reopened_fd =
+      open(absl::StrCat("/proc/self/fd/", thread_pidfd.get()).c_str(),
+           O_RDONLY | O_CLOEXEC);
+  ASSERT_THAT(reopened_fd, SyscallSucceeds());
+  FileDescriptor reopened(reopened_fd);
+  // The second pidfd refers to the same thread.
+  const struct stat reopened_st =
+      ASSERT_NO_ERRNO_AND_VALUE(Fstat(reopened.get()));
+  EXPECT_EQ(thread_st.st_ino, reopened_st.st_ino);
+
+  // Without PIDFD_THREAD it signals the thread's process.
+  EXPECT_THAT(PidfdSendSignal(reopened.get(), 0, nullptr, 0),
+              SyscallSucceeds());
+  // waitid finds no child through it, because the thread's PID is not a
+  // process ID.
+  siginfo_t info = {};
+  EXPECT_THAT(waitid(P_PIDFD, reopened.get(), &info, WEXITED | WNOHANG),
+              SyscallFailsWithErrno(ECHILD));
+  // pidfd_getfd and setns accept it.
+  EXPECT_NO_ERRNO(PidfdGetfd(reopened.get(), STDOUT_FILENO, 0));
+  // setns needs privilege over the UTS namespace, which this task may lack.
+  // The thread shares this task's UTS namespace, so setns with a pidfd for this
+  // process shows the expected result.
+  auto self_pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  if (setns(self_pidfd.get(), CLONE_NEWUTS) == 0) {
+    EXPECT_THAT(setns(reopened.get(), CLONE_NEWUTS), SyscallSucceeds());
+  } else {
+    const int self_errno = errno;
+    EXPECT_THAT(setns(reopened.get(), CLONE_NEWUTS),
+                SyscallFailsWithErrno(self_errno));
+  }
+
+  // The reopened pidfd becomes readable when the thread exits, although its
+  // process is alive.
+  struct pollfd pfd = {
+      .fd = reopened.get(),
+      .events = POLLIN,
+  };
+  EXPECT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(0));
+  char c = 0;
+  ASSERT_THAT(WriteFd(helper.ctl.get(), &c, 1), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, kNotifyTimeoutMs),
+              SyscallSucceedsWithValue(1));
+  EXPECT_TRUE(pfd.revents & POLLIN);
+}
+
+// A task without root cannot open or watch a pidfd's /proc/self/fd path.
+TEST(PidfdTest, InodeDeniedToNonRoot) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HavePidfs()));
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  const std::string path = absl::StrCat("/proc/self/fd/", pidfd.get());
+  FileDescriptor inotify_fd(inotify_init1(IN_CLOEXEC));
+  ASSERT_THAT(inotify_fd.get(), SyscallSucceeds());
+  if (!ASSERT_NO_ERRNO_AND_VALUE(CanReadPidfdInode(pidfd.get()))) {
+    // This task already lacks permission, for example as a non-root user or in
+    // a user namespace that does not map root.
+    EXPECT_THAT(open(path.c_str(), O_RDONLY | O_CLOEXEC),
+                SyscallFailsWithErrno(EACCES));
+    EXPECT_THAT(inotify_add_watch(inotify_fd.get(), path.c_str(), IN_OPEN),
+                SyscallFailsWithErrno(EACCES));
+    return;
+  }
+
+  // This task has permission, so a child drops to an unprivileged user.
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  // The child must still be able to open its own /proc/self/fd entries, so
+  // that the EACCES comes from the pidfd's inode.
+  auto null_fd = ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/null", O_RDONLY));
+  const std::string null_path = absl::StrCat("/proc/self/fd/", null_fd.get());
+  constexpr int kUnmappedUserExit = 42;
+  const int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([&] {
+    if (syscall(SYS_setresuid, 65534, 65534, 65534) != 0) {
+      // EINVAL means that the user namespace does not map the user.
+      TEST_PCHECK(errno == EINVAL);
+      _exit(kUnmappedUserExit);
+    }
+    const int null_fd2 = open(null_path.c_str(), O_RDONLY);
+    TEST_PCHECK(null_fd2 >= 0);
+    TEST_PCHECK(close(null_fd2) == 0);
+    TEST_CHECK(open(path.c_str(), O_RDONLY) == -1);
+    TEST_PCHECK(errno == EACCES);
+    TEST_CHECK(inotify_add_watch(inotify_fd.get(), path.c_str(), IN_OPEN) ==
+               -1);
+    TEST_PCHECK(errno == EACCES);
+    // A pidfd that the unprivileged child opens itself is also owned by root.
+    const int own_pidfd = syscall(SYS_pidfd_open, getpid(), 0);
+    TEST_PCHECK(own_pidfd >= 0);
+    struct stat st;
+    TEST_PCHECK(fstat(own_pidfd, &st) == 0);
+    TEST_CHECK(st.st_uid == 0 && st.st_gid == 0);
+  }));
+  if (WIFEXITED(status) && WEXITSTATUS(status) == kUnmappedUserExit) {
+    GTEST_SKIP() << "This user namespace does not map an unprivileged user";
+  }
+  EXPECT_EQ(status, 0);
+}
+
+// /proc/self/fd shows a pidfd as anon_inode:[pidfd], which lsof expects.
+TEST(PidfdTest, ProcFdLink) {
+  auto pidfd = ASSERT_NO_ERRNO_AND_VALUE(PidfdOpen(getpid(), 0));
+  std::string want = "anon_inode:[pidfd]";
+  // Linux 6.9 uses "pidfd:[<inode>]" instead.
+  if (!IsRunningOnGvisor()) {
+    KernelVersion version = ASSERT_NO_ERRNO_AND_VALUE(GetKernelVersion());
+    if (version.major == 6 && version.minor == 9) {
+      const struct stat st = ASSERT_NO_ERRNO_AND_VALUE(Fstat(pidfd.get()));
+      want = absl::StrCat("pidfd:[", st.st_ino, "]");
+    }
+  }
+  EXPECT_THAT(ReadLink(absl::StrCat("/proc/self/fd/", pidfd.get())),
+              IsPosixErrorOkAndHolds(want));
 }
 
 }  // namespace
