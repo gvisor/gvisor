@@ -47,6 +47,8 @@ const (
 	UVM_UNSET_ACCESSED_BY                 = 47
 	UVM_MIGRATE                           = 51
 	UVM_MIGRATE_RANGE_GROUP               = 53
+	UVM_ENABLE_SYSTEM_WIDE_ATOMICS        = 54
+	UVM_DISABLE_SYSTEM_WIDE_ATOMICS       = 55
 	UVM_TOOLS_INIT_EVENT_TRACKER          = 56
 	UVM_TOOLS_SET_NOTIFICATION_THRESHOLD  = 57
 	UVM_TOOLS_EVENT_QUEUE_ENABLE_EVENTS   = 58
@@ -460,6 +462,40 @@ func (p *UVM_UNREGISTER_GPU_PARAMS) GetStatus() uint32 {
 
 // SetStatus implements HasStatus.SetStatus.
 func (p *UVM_UNREGISTER_GPU_PARAMS) SetStatus(status uint32) {
+	p.RMStatus = status
+}
+
+// +marshal
+type UVM_ENABLE_SYSTEM_WIDE_ATOMICS_PARAMS struct {
+	_        structs.HostLayout
+	GPUUUID  NvUUID
+	RMStatus uint32
+}
+
+// GetStatus implements HasStatus.GetStatus.
+func (p *UVM_ENABLE_SYSTEM_WIDE_ATOMICS_PARAMS) GetStatus() uint32 {
+	return p.RMStatus
+}
+
+// SetStatus implements HasStatus.SetStatus.
+func (p *UVM_ENABLE_SYSTEM_WIDE_ATOMICS_PARAMS) SetStatus(status uint32) {
+	p.RMStatus = status
+}
+
+// +marshal
+type UVM_DISABLE_SYSTEM_WIDE_ATOMICS_PARAMS struct {
+	_        structs.HostLayout
+	GPUUUID  NvUUID
+	RMStatus uint32
+}
+
+// GetStatus implements HasStatus.GetStatus.
+func (p *UVM_DISABLE_SYSTEM_WIDE_ATOMICS_PARAMS) GetStatus() uint32 {
+	return p.RMStatus
+}
+
+// SetStatus implements HasStatus.SetStatus.
+func (p *UVM_DISABLE_SYSTEM_WIDE_ATOMICS_PARAMS) SetStatus(status uint32) {
 	p.RMStatus = status
 }
 
