@@ -183,7 +183,11 @@ type InodeAttrs struct {
 	nlink     atomicbitops.Uint32
 	blockSize atomicbitops.Uint32
 
-	// Timestamps, all nsecs from the Unix epoch.
+	// TimestampsInSeconds stores timestamps as whole seconds since the Unix
+	// epoch instead of nanoseconds. Set it before Init and never change it
+	// afterwards. Converting through nanoseconds would limit the date range.
+	TimestampsInSeconds bool
+
 	atime atomicbitops.Int64
 	mtime atomicbitops.Int64
 	ctime atomicbitops.Int64
@@ -212,7 +216,7 @@ func (a *InodeAttrs) InitWithIDs(ctx context.Context, uid auth.KUID, gid auth.KG
 	a.gid.Store(uint32(gid))
 	a.nlink.Store(nlink)
 	a.blockSize.Store(uint32(hostarch.PageSize))
-	now := ktime.NowFromContext(ctx).Nanoseconds()
+	now := a.now(ctx)
 	a.atime.Store(now)
 	a.mtime.Store(now)
 	a.ctime.Store(now)
@@ -253,6 +257,25 @@ func (a *InodeAttrs) Links() uint32 {
 	return a.nlink.Load()
 }
 
+// now returns the current time in the inode's timestamp units.
+func (a *InodeAttrs) now(ctx context.Context) int64 {
+	t := ktime.NowFromContext(ctx)
+	if a.TimestampsInSeconds {
+		return t.Seconds()
+	}
+	return t.Nanoseconds()
+}
+
+func (a *InodeAttrs) timestamp(ts linux.StatxTimestamp, now int64) int64 {
+	if ts.Nsec == linux.UTIME_NOW {
+		return now
+	}
+	if a.TimestampsInSeconds {
+		return ts.Sec
+	}
+	return ts.ToNsec()
+}
+
 // TouchAtime updates a.atime to the current time.
 func (a *InodeAttrs) TouchAtime(ctx context.Context, mnt *vfs.Mount) {
 	if opts := mnt.Options(); opts.Flags.NoATime || opts.ReadOnly {
@@ -261,15 +284,20 @@ func (a *InodeAttrs) TouchAtime(ctx context.Context, mnt *vfs.Mount) {
 	if err := mnt.CheckBeginWrite(); err != nil {
 		return
 	}
-	a.atime.Store(ktime.NowFromContext(ctx).Nanoseconds())
+	a.atime.Store(a.now(ctx))
 	mnt.EndWrite()
+}
+
+// inodeAttrs returns the attributes even when the inode overrides SetStat.
+func (a *InodeAttrs) inodeAttrs() *InodeAttrs {
+	return a
 }
 
 // TouchCMtime updates a.{c/m}time to the current time. The caller should
 // synchronize calls to this so that ctime and mtime are updated to the same
 // value.
 func (a *InodeAttrs) TouchCMtime(ctx context.Context) {
-	now := ktime.NowFromContext(ctx).Nanoseconds()
+	now := a.now(ctx)
 	a.mtime.Store(now)
 	a.ctime.Store(now)
 }
@@ -288,15 +316,22 @@ func (a *InodeAttrs) Stat(context.Context, *vfs.Filesystem, vfs.StatOptions) (li
 	stat.GID = a.gid.Load()
 	stat.Nlink = a.nlink.Load()
 	stat.Blksize = a.blockSize.Load()
-	stat.Atime = linux.NsecToStatxTimestamp(a.atime.Load())
-	stat.Mtime = linux.NsecToStatxTimestamp(a.mtime.Load())
-	stat.Ctime = linux.NsecToStatxTimestamp(a.ctime.Load())
+	if a.TimestampsInSeconds {
+		stat.Atime.Sec = a.atime.Load()
+		stat.Mtime.Sec = a.mtime.Load()
+		stat.Ctime.Sec = a.ctime.Load()
+	} else {
+		stat.Atime = linux.NsecToStatxTimestamp(a.atime.Load())
+		stat.Mtime = linux.NsecToStatxTimestamp(a.mtime.Load())
+		stat.Ctime = linux.NsecToStatxTimestamp(a.ctime.Load())
+	}
 	return stat, nil
 }
 
 // SetStat implements Inode.SetStat.
 func (a *InodeAttrs) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *auth.Credentials, opts vfs.SetStatOptions) error {
-	if opts.Stat.Mask == 0 {
+	// chown(-1, -1) still clears privilege bits and updates ctime.
+	if opts.Stat.Mask == 0 && !opts.ClearPrivs {
 		return nil
 	}
 
@@ -314,14 +349,7 @@ func (a *InodeAttrs) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *aut
 		return err
 	}
 
-	stat := opts.Stat
-	if stat.Mask&linux.STATX_UID != 0 {
-		a.uid.Store(stat.UID)
-	}
-	if stat.Mask&linux.STATX_GID != 0 {
-		a.gid.Store(stat.GID)
-	}
-
+	stat := &opts.Stat
 	clearSID := opts.ClearPrivs
 	if stat.Mask&linux.STATX_MODE != 0 {
 		for {
@@ -344,24 +372,35 @@ func (a *InodeAttrs) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *aut
 		for {
 			old := a.mode.Load()
 			newMode := vfs.ClearSUIDAndSGID(old)
-			if swapped := a.mode.CompareAndSwap(old, newMode); swapped {
+			if old == newMode {
+				break
+			}
+			// If chown would change the mode, it also requires permission
+			// to do so. Check against the original owner before changing
+			// either ID. This check does not apply to truncate.
+			if stat.Mask&linux.STATX_SIZE == 0 && !vfs.CanActAsOwner(creds, a.UID()) {
+				return linuxerr.EPERM
+			}
+			if a.mode.CompareAndSwap(old, newMode) {
 				break
 			}
 		}
 	}
 
-	now := ktime.NowFromContext(ctx).Nanoseconds()
+	if stat.Mask&linux.STATX_UID != 0 {
+		a.uid.Store(stat.UID)
+	}
+	if stat.Mask&linux.STATX_GID != 0 {
+		a.gid.Store(stat.GID)
+	}
+
+	now := a.now(ctx)
+	a.ctime.Store(now)
 	if stat.Mask&linux.STATX_ATIME != 0 {
-		if stat.Atime.Nsec == linux.UTIME_NOW {
-			stat.Atime = linux.NsecToStatxTimestamp(now)
-		}
-		a.atime.Store(stat.Atime.ToNsec())
+		a.atime.Store(a.timestamp(stat.Atime, now))
 	}
 	if stat.Mask&linux.STATX_MTIME != 0 {
-		if stat.Mtime.Nsec == linux.UTIME_NOW {
-			stat.Mtime = linux.NsecToStatxTimestamp(now)
-		}
-		a.mtime.Store(stat.Mtime.ToNsec())
+		a.mtime.Store(a.timestamp(stat.Mtime, now))
 	}
 
 	return nil

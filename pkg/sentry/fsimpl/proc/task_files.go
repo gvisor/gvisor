@@ -1695,9 +1695,7 @@ func (fd *namespaceFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.St
 
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
 func (fd *namespaceFD) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
-	vfs := fd.vfsfd.VirtualDentry().Mount().Filesystem()
-	creds := auth.CredentialsFromContext(ctx)
-	return fd.inode.SetStat(ctx, vfs, creds, opts)
+	return kernfs.SetStatOnMount(ctx, fd.vfsfd.Mount(), fd.inode, auth.CredentialsFromContext(ctx), &opts)
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.

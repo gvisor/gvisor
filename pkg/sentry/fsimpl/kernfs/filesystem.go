@@ -1244,6 +1244,36 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	return nil
 }
 
+// SetStatOnMount updates inode through mnt. The same inode may be reachable
+// through both writable and read-only mounts, including via open FDs.
+// Path-based truncation uses SetStatAt's ordered permission and Landlock
+// checks. The VFS checks the FD's truncate right at the file description.
+func SetStatOnMount(ctx context.Context, mnt *vfs.Mount, inode Inode, creds *auth.Credentials, opts *vfs.SetStatOptions) error {
+	// truncate checks the file type before taking a mount write reference.
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
+		switch inode.Mode().FileType() {
+		case linux.ModeDirectory:
+			return linuxerr.EISDIR
+		case linux.ModeRegular:
+		default:
+			return linuxerr.EINVAL
+		}
+	}
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
+	if opts.Stat.Mask == 0 {
+		// Some synthetic inodes reject all explicit attribute changes.
+		// chown(-1, -1) sets no fields, but has effects on stored metadata.
+		if a, ok := inode.(interface{ inodeAttrs() *InodeAttrs }); ok && opts.ClearPrivs {
+			return a.inodeAttrs().SetStat(ctx, mnt.Filesystem(), creds, *opts)
+		}
+		return nil
+	}
+	return inode.SetStat(ctx, mnt.Filesystem(), creds, *opts)
+}
+
 // SetStatAt implements vfs.FilesystemImpl.SetStatAt.
 func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
 	fs.mu.RLock()
@@ -1253,11 +1283,10 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 		fs.mu.RUnlock()
 		return err
 	}
-	if opts.Stat.Mask == 0 {
+	if opts.Stat.Mask == 0 && !opts.ClearPrivs {
 		fs.mu.RUnlock()
 		return nil
 	}
-	var mnt *vfs.Mount
 	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
 		if d.isDir() {
 			fs.mu.RUnlock()
@@ -1278,20 +1307,17 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 				return err
 			}
 		}
-		mnt = rp.Mount()
+		mnt := rp.Mount()
 		if err := mnt.CheckBeginWrite(); err != nil {
 			fs.mu.RUnlock()
 			return err
 		}
-		if err := rp.CheckLandlockSetStat(ctx, d.VFSDentry(), linux.ModeRegular, &opts); err != nil {
-			mnt.EndWrite()
-			fs.mu.RUnlock()
-			return err
+		if err = rp.CheckLandlockSetStat(ctx, d.VFSDentry(), linux.ModeRegular, &opts); err == nil {
+			err = d.inode.SetStat(ctx, fs.VFSFilesystem(), rp.Credentials(), opts)
 		}
-	}
-	err = d.inode.SetStat(ctx, fs.VFSFilesystem(), rp.Credentials(), opts)
-	if mnt != nil {
 		mnt.EndWrite()
+	} else {
+		err = SetStatOnMount(ctx, rp.Mount(), d.inode, rp.Credentials(), &opts)
 	}
 	fs.mu.RUnlock()
 	if err != nil {

@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/poll.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -512,6 +513,93 @@ TEST(BasicPtyTest, NewInstance) {
   std::string spath = absl::StrCat(dir.path(), "/", n);
   FileDescriptor replica =
       ASSERT_NO_ERRNO_AND_VALUE(Open(spath, O_RDWR | O_NOCTTY));
+}
+
+TEST(BasicPtyTest, ChownUnchangedIDs) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(Mount(
+      "devpts_test", dir.path(), "devpts", 0, "newinstance,ptmxmode=0666", 0));
+  FileDescriptor master = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(JoinPath(dir.path(), "ptmx"), O_RDWR | O_NOCTTY));
+  const int index = ASSERT_NO_ERRNO_AND_VALUE(ReplicaID(master));
+  const std::string path = absl::StrCat(dir.path(), "/", index);
+  FileDescriptor replica =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDWR | O_NOCTTY));
+
+  for (bool by_fd : {false, true}) {
+    SCOPED_TRACE(by_fd ? "fchown" : "chown");
+    ASSERT_THAT(fchmod(replica.get(), S_ISUID | 0600), SyscallSucceeds());
+    const auto before = ASSERT_NO_ERRNO_AND_VALUE(Fstat(replica.get()));
+    ASSERT_NE(before.st_mode & S_ISUID, 0);
+
+    // Allow the coarse filesystem clock to advance past the chmod.
+    absl::SleepFor(absl::Milliseconds(20));
+    if (by_fd) {
+      ASSERT_THAT(fchown(replica.get(), -1, -1), SyscallSucceeds());
+    } else {
+      ASSERT_THAT(chown(path.c_str(), -1, -1), SyscallSucceeds());
+    }
+    const auto after = ASSERT_NO_ERRNO_AND_VALUE(Stat(path));
+    ASSERT_EQ(after.st_dev, before.st_dev);
+    ASSERT_EQ(after.st_ino, before.st_ino);
+    EXPECT_EQ(after.st_uid, before.st_uid);
+    EXPECT_EQ(after.st_gid, before.st_gid);
+    EXPECT_EQ(after.st_mode, before.st_mode & ~S_ISUID);
+    EXPECT_EQ(absl::TimeFromTimespec(after.st_atim),
+              absl::TimeFromTimespec(before.st_atim));
+    EXPECT_EQ(absl::TimeFromTimespec(after.st_mtim),
+              absl::TimeFromTimespec(before.st_mtim));
+    EXPECT_GT(absl::TimeFromTimespec(after.st_ctim),
+              absl::TimeFromTimespec(before.st_ctim));
+  }
+
+  // Remounting read-only also affects descriptors opened before the remount.
+  ASSERT_THAT(mount("", dir.path().c_str(), nullptr,
+                    MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+  const auto before = ASSERT_NO_ERRNO_AND_VALUE(Stat(path));
+  EXPECT_THAT(chown(path.c_str(), -1, -1), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(fchown(master.get(), -1, -1), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(fchown(replica.get(), -1, -1), SyscallFailsWithErrno(EROFS));
+  const auto after = ASSERT_NO_ERRNO_AND_VALUE(Fstat(replica.get()));
+  EXPECT_EQ(absl::TimeFromTimespec(after.st_ctim),
+            absl::TimeFromTimespec(before.st_ctim));
+}
+
+TEST(BasicPtyTest, ChownClearingSetIDRequiresOwnership) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_CHOWN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_FOWNER)));
+  const uid_t other = geteuid() == 0 ? 1 : 0;
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", other)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(Mount(
+      "devpts_test", dir.path(), "devpts", 0, "newinstance,ptmxmode=0666", 0));
+  const std::string path = JoinPath(dir.path(), "ptmx");
+  FileDescriptor master =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDWR | O_NOCTTY));
+  ASSERT_THAT(fchown(master.get(), other, -1), SyscallSucceeds());
+  {
+    AutoCapability fowner(CAP_FOWNER, false);
+    ASSERT_THAT(fchown(master.get(), -1, -1), SyscallSucceeds());
+  }
+
+  ASSERT_THAT(fchmod(master.get(), S_ISUID | 0600), SyscallSucceeds());
+  const auto before = ASSERT_NO_ERRNO_AND_VALUE(Fstat(master.get()));
+  ASSERT_NE(before.st_mode & S_ISUID, 0);
+  // CAP_CHOWN alone does not authorize the implicit mode change.
+  AutoCapability fowner(CAP_FOWNER, false);
+  EXPECT_THAT(chown(path.c_str(), -1, -1), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(fchown(master.get(), -1, -1), SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(fchown(master.get(), geteuid(), -1),
+              SyscallFailsWithErrno(EPERM));
+  const auto after = ASSERT_NO_ERRNO_AND_VALUE(Stat(path));
+  EXPECT_EQ(after.st_uid, other);
+  EXPECT_EQ(after.st_mode, before.st_mode);
+  EXPECT_EQ(absl::TimeFromTimespec(after.st_ctim),
+            absl::TimeFromTimespec(before.st_ctim));
 }
 
 struct SetModeTestCase {
