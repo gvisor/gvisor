@@ -1371,10 +1371,10 @@
   sha256: d20c951960ed77cb7b341c2a59488534e494d5ad1d30c4818c736d57772a9fef
   license: Apache-2.0
 - dependency: rules_python
-  version: https://github.com/bazel-contrib/rules_python/releases/download/2.4.5/rules_python-2.4.5.tar.gz
-  retrieved: "2026-10-29"
-  commit: 1a96d8178c22f0787fe35d37c1d9978ca6271f9b
-  sha256: 05088402fa356af097064dbccd7082a061171ef39fbd748fab946e9775f46a16
+  version: https://github.com/bazel-contrib/rules_python/releases/download/2.5.2/rules_python-2.5.2.tar.gz
+  retrieved: "2026-12-21"
+  commit: 0efa53f123715ab68cab13ad4435966f863a5cd9
+  sha256: 44e988b012873b47c710f53bfcd561e023f90417eb2991da61cf9205e2f16f6a
   license: Apache-2.0
 - dependency: rules_qemu
   version: https://github.com/hermeticbuild/rules_qemu/releases/download/v0.3.0/rules_qemu-v0.3.0.tar.gz
