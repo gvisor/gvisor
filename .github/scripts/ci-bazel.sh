@@ -64,10 +64,6 @@ excluded_targets=(
   -//pkg/sentry/devices/nvproxy:nvproxy_driver_parity_test   # TODO: Declare the NVIDIA driver archives (gVisor #18332).
   -//runsc/sandbox:sandbox_test                              # TODO: Declare the sandbox test capabilities.
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18712): Re-enable this
-  # after the test restores its network namespace only when unshare succeeds.
-  # Remote workers forbid new network namespaces, so the test skips there.
-  -//runsc/specutils:specutils_test
   # TODO(https://github.com/gvisor/gvisor/pull/16597): Re-enable
   # RSEQ after the fixture is built with freestanding_cc_binary.
   -//test/syscalls/linux:rseq_test
@@ -97,11 +93,6 @@ excluded_targets=(
 # https://app.buildbuddy.io/invocation/301abc77-6768-4241-9be3-68a2a568780f
 # https://app.buildbuddy.io/invocation/70b63763-ab4d-4d32-a3af-2663eb6009c2
 runtime_failures=(
-  # TODO(https://github.com/gvisor/gvisor/pull/18816): Re-enable this after
-  # the metric server tests unmount runsc's null network namespace. Their
-  # temporary directory cleanup fails with EBUSY.
-  -//shim/tests:shim_test
-
   # TODO(https://github.com/gvisor/gvisor/pull/18811): Re-enable this after
   # MmapCopy sets PACKET_COPY_THRESH. Without it, Linux does not queue the
   # oversized packet, and recvfrom blocks until the test times out.

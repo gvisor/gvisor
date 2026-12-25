@@ -639,6 +639,18 @@ func RunCmd(cmd *exec.Cmd) error {
 	return WaitCmd(cmd)
 }
 
+// SkipWithoutNamespaces skips t because the test cannot create the
+// namespaces that it needs, or cannot use a kernel feature in them. If
+// GVISOR_TEST_REQUIRE_NAMESPACES is 1, the test environment promises
+// namespaces and these features, so it fails t instead.
+func SkipWithoutNamespaces(t testing.TB, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("GVISOR_TEST_REQUIRE_NAMESPACES") == "1" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // RunTestsAsRoot runs the named tests of the current test binary as root in a
 // new user namespace, and fails unless each of them passes. It skips when the
 // caller is already root, because the tests then run directly, and when the
@@ -672,7 +684,7 @@ func RunTestsAsRoot(t *testing.T, tests ...string) {
 	cmd.Stderr = &out
 	if err := StartCmd(cmd); err != nil {
 		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSPC) {
-			t.Skipf("unprivileged user namespaces are not available: %v", err)
+			SkipWithoutNamespaces(t, "unprivileged user namespaces are not available: %v", err)
 		}
 		t.Fatalf("failed to start the tests as root: %v", err)
 	}

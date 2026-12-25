@@ -116,23 +116,6 @@ func TestDeleteRunningRequiresForce(t *testing.T) {
 
 const sandboxProcessEnv = "RUNSC_CMD_TEST_SANDBOX_PROCESS"
 
-func TestMain(m *testing.M) {
-	if os.Getenv(sandboxProcessEnv) == "1" {
-		for {
-			if err := unix.Pause(); err != unix.EINTR {
-				fmt.Fprintf(os.Stderr, "unix.Pause() = %v, want EINTR\n", err)
-				os.Exit(1)
-			}
-		}
-	}
-	if err := specutils.MaybeRunAsRoot(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error running as root: %v", err)
-		os.Exit(123)
-	}
-	ownNetNS = runInOwnNetNS()
-	os.Exit(m.Run())
-}
-
 // startSandboxProcess starts a child with no sandbox control server. The
 // caller can observe whether a runsc command killed it before test cleanup.
 func startSandboxProcess(t *testing.T) (int, <-chan struct{}) {
