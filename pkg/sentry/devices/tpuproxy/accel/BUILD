@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(default_applicable_licenses = ["//:license"])
@@ -72,4 +72,17 @@ go_template_instance(
         "Value": "pinnedAccelMem",
         "Functions": "devAddrSetFuncs",
     },
+)
+
+go_test(
+    name = "accel_pagetable_test",
+    srcs = ["accel_pagetable_test.go"],
+    embed = [":accel"],
+    deps = [
+        "//pkg/hostarch",
+        "//pkg/memutil",
+        "//pkg/sentry/mm",
+        "//pkg/sentry/pgalloc",
+        "//pkg/sentry/usage",
+    ],
 )

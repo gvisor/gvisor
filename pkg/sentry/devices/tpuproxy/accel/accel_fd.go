@@ -194,6 +194,10 @@ func (devAddrSetFuncs) ClearValue(val *pinnedAccelMem) {
 }
 
 func (devAddrSetFuncs) Merge(r1 DevAddrRange, v1 pinnedAccelMem, r2 DevAddrRange, v2 pinnedAccelMem) (pinnedAccelMem, bool) {
+	// Must belong to the same page table.
+	if v1.pageTableIndex != v2.pageTableIndex {
+		return pinnedAccelMem{}, false
+	}
 	// Do we have the same backing file?
 	if v1.pinnedRange.File != v2.pinnedRange.File {
 		return pinnedAccelMem{}, false
