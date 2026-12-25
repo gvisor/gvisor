@@ -34,11 +34,11 @@
 #include "gtest/gtest.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/file_base.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/file_time_util.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/posix_error.h"
@@ -664,7 +664,10 @@ TEST_F(OpenTest, TruncateNoSizeChangeUpdatesTimestamps) {
            (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
   };
 
-  absl::SleepFor(absl::Milliseconds(10));
+  // Wait, so that the times that change below are later than the old ones. The
+  // last file has the latest time.
+  ASSERT_NO_ERRNO(WaitForFileTimeAfter(
+      GetAbsoluteTestTmpdir(), absl::TimeFromTimespec(before3.st_ctim)));
 
   // Test 1: open(O_TRUNC) on zero-length file.
   const FileDescriptor fd1 =
@@ -722,7 +725,10 @@ TEST_F(OpenTest, TruncateSizeChangeUpdatesTimestamps) {
            (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
   };
 
-  absl::SleepFor(absl::Milliseconds(10));
+  // Wait, so that the times that change below are later than the old ones. The
+  // last file has the latest time.
+  ASSERT_NO_ERRNO(WaitForFileTimeAfter(
+      GetAbsoluteTestTmpdir(), absl::TimeFromTimespec(before3.st_ctim)));
 
   // Test 1: open(O_TRUNC) on non-zero-length file.
   const FileDescriptor fd1 =

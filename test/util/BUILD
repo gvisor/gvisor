@@ -113,6 +113,20 @@ cc_library(
 )
 
 cc_library(
+    name = "file_time_util",
+    testonly = 1,
+    srcs = ["file_time_util.cc"],
+    hdrs = ["file_time_util.h"],
+    deps = [
+        ":posix_error",
+        ":temp_path",
+        ":test_util",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
+    ],
+)
+
+cc_library(
     name = "fs_util",
     testonly = 1,
     srcs = ["fs_util.cc"],
@@ -340,6 +354,7 @@ cc_library(
     srcs = ["time_util.cc"],
     hdrs = ["time_util.h"],
     deps = [
+        ":logging",
         "@com_google_absl//absl/time",
     ],
 )
