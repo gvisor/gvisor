@@ -15,14 +15,16 @@
 package hostcpu
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 )
 
 func TestMaxValueInLinuxBitmap(t *testing.T) {
 	for _, test := range []struct {
 		str string
-		max uint64
+		max uint32
 	}{
 		{"0", 0},
 		{"0\n", 0},
@@ -40,13 +42,19 @@ func TestMaxValueInLinuxBitmap(t *testing.T) {
 }
 
 func TestMaxValueInLinuxBitmapErrors(t *testing.T) {
-	for _, str := range []string{"", "\n"} {
-		t.Run(fmt.Sprintf("%q", str), func(t *testing.T) {
-			max, err := maxValueInLinuxBitmap(str)
-			if err == nil {
-				t.Errorf("maxValueInLinuxBitmap: got (%d, nil), wanted (_, error)", max)
+	for _, test := range []struct {
+		str  string
+		want error
+	}{
+		{"", strconv.ErrSyntax},
+		{"\n", strconv.ErrSyntax},
+		{"0-4294967296", strconv.ErrRange},
+	} {
+		t.Run(fmt.Sprintf("%q", test.str), func(t *testing.T) {
+			max, err := maxValueInLinuxBitmap(test.str)
+			if !errors.Is(err, test.want) {
+				t.Errorf("maxValueInLinuxBitmap: got (%d, %v), wanted (_, %v)", max, err, test.want)
 			}
-			t.Log(err)
 		})
 	}
 }

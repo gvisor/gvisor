@@ -18,8 +18,10 @@
 package portforward_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,15 +33,21 @@ import (
 	"time"
 
 	"github.com/moby/sys/capability"
-	"golang.org/x/sync/errgroup"
 
-	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/test/dockerutil"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
+
+// LINT.IfChange(ready)
+
+// readyPrefix comes before the local port in the message that port-forward
+// prints when it listens.
+const readyPrefix = "Forwarding local port "
+
+// LINT.ThenChange(../../runsc/cmd/portforward.go:ready)
 
 func TestPortForwardLocalMode(t *testing.T) {
 	ctx := t.Context()
@@ -84,33 +92,32 @@ func TestPortForwardLocalMode(t *testing.T) {
 		if !bytes.Contains(exitErr.Stderr, []byte("bind: address already in use")) {
 			t.Errorf("stderr = %q, want a bind error", exitErr.Stderr)
 		}
-		if bytes.Contains(stdout, []byte("Forwarding local port")) {
+		if bytes.Contains(stdout, []byte(readyPrefix)) {
 			t.Errorf("unexpected readiness message on stdout: %q", stdout)
 		}
 	})
 
-	localPort, err := getUnusedPort()
+	pf := exec.CommandContext(ctx, specutils.ExePath, argsForPort(0)...)
+	pf.Stderr = os.Stderr
+	pfStdout, err := pf.StdoutPipe()
 	if err != nil {
-		t.Fatalf("failed to pick unused port: %v", err)
+		t.Fatalf("failed to create stdout pipe: %v", err)
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	pf, err := startPortForwardPorcess(ctx, argsForPort(localPort))
+	if err := pf.Start(); err != nil {
+		t.Fatalf("failed to start port-forward: %v", err)
+	}
+	pfOutput := bufio.NewReader(pfStdout)
+	ready, err := pfOutput.ReadString('\n')
 	if err != nil {
-		t.Fatalf("failed to create port forward process: %v", err)
+		t.Fatalf("port-forward did not become ready: %v; stdout: %q", errors.Join(err, pf.Wait()), ready)
 	}
-
-	var g errgroup.Group
-	g.Go(func() error {
-		// To end this test, we kill the portforward process, which will result in a "signal: killed"
-		// error. Just ignore this error.
-		if err := pf.Wait(); err != nil && !strings.Contains(err.Error(), "signal: killed") {
-			return fmt.Errorf("portforward command: err: %v process error: %v out: %s", err, pf.Error(), pf.Output())
-		}
-		return nil
-	})
-	cu := cleanup.Make(pf.Kill)
-	defer cu.Clean()
+	var localPort uint16
+	if _, err := fmt.Sscanf(ready, readyPrefix+"%d to", &localPort); err != nil {
+		t.Fatalf("failed to parse readiness message %q: %v", ready, err)
+	}
+	if localPort == 0 {
+		t.Fatalf("readiness message %q has port 0, want the port of the listener", ready)
+	}
 
 	client := dockerutil.MakeNativeContainer(ctx, t)
 	defer client.CleanUp(ctx)
@@ -121,18 +128,21 @@ func TestPortForwardLocalMode(t *testing.T) {
 	}, "redis-cli", "--verbose", "-p", fmt.Sprintf("%d", localPort), "-i", "1", "-r", "5", "ping")
 
 	if err != nil {
-		t.Logf("portforward command: err: %v out: %s", pf.Error(), pf.Output())
 		t.Fatalf("failed to run client: %v out: %s", err, out)
 	}
 
 	if !strings.Contains(out, "PONG") {
-		t.Logf("portforward command: err: %v out: %s", pf.Error(), pf.Output())
 		t.Fatalf("could not reach redis server: %s", out)
 	}
 
-	cu.Clean()
-	if err := g.Wait(); err != nil {
-		t.Fatalf("failed to kill portforward process: %v", err)
+	// port-forward exits when the container stops.
+	if err := server.Kill(ctx); err != nil {
+		t.Fatalf("failed to kill redis server: %v", err)
+	}
+	// Wait closes the pipe, so read all output first.
+	output, err := io.ReadAll(pfOutput)
+	if err := errors.Join(err, pf.Wait()); err != nil {
+		t.Fatalf("port-forward failed after the container stopped: %v; stdout: %q", err, output)
 	}
 }
 
@@ -208,21 +218,14 @@ func TestPortForwardStreamMode(t *testing.T) {
 		t.Fatalf("port-forward to port 0 succeeded, want failure; out: %s", pfZero.Output())
 	}
 	zeroOut := pfZero.Output()
+	// LINT.IfChange(zero_port)
 	if !strings.Contains(zeroOut, "invalid port 0") {
 		t.Fatalf("port-forward output does not report an invalid port; out: %s", zeroOut)
 	}
+	// LINT.ThenChange(../../runsc/cmd/portforward.go:zero_port)
 	if strings.Contains(zeroOut, "connection refused") {
 		t.Fatalf("port 0 was forwarded to the sandbox; out: %s", zeroOut)
 	}
-}
-
-func getUnusedPort() (int, error) {
-	l, err := net.Listen("tcp", ":0")
-	if err != nil {
-		return 0, err
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
 func waitForReply(ctx context.Context, server *dockerutil.Container, want string, command ...string) error {
@@ -251,10 +254,6 @@ func newPortForwardStreamProcess(ctx context.Context, c *dockerutil.Container, u
 		return nil, err
 	}
 	args := []string{"-root", rootDir, "-alsologtostderr", "port-forward", "-stream", uds, c.ID(), fmt.Sprintf("%d", containerPort)}
-	return startPortForwardPorcess(ctx, args)
-}
-
-func startPortForwardPorcess(ctx context.Context, args []string) (*portForwardProcess, error) {
 	cmd := exec.CommandContext(ctx, specutils.ExePath, args...)
 	ret := &portForwardProcess{cmd: cmd}
 	ret.cmd.Stdout = &ret.buf
@@ -265,17 +264,9 @@ func startPortForwardPorcess(ctx context.Context, args []string) (*portForwardPr
 	return ret, nil
 }
 
-func (p *portForwardProcess) Close() error {
-	return p.cmd.Wait()
-}
-
 func (p *portForwardProcess) Wait() error { return p.cmd.Wait() }
 
-func (p *portForwardProcess) Kill() { p.cmd.Process.Kill() }
-
 func (p *portForwardProcess) Output() string { return p.buf.String() }
-
-func (p *portForwardProcess) Error() error { return p.cmd.Err }
 
 func TestMain(m *testing.M) {
 	config.RegisterFlags(flag.CommandLine)

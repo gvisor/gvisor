@@ -109,13 +109,11 @@ go_test(
     ],
     visibility = ["//:sandbox"],
     deps = [
-        "//pkg/cleanup",
         "//pkg/test/dockerutil",
         "//pkg/test/testutil",
         "//runsc/config",
         "//runsc/flag",
         "//runsc/specutils",
         "@com_github_moby_sys_capability//:go_default_library",
-        "@org_golang_x_sync//errgroup:go_default_library",
     ],
 )
