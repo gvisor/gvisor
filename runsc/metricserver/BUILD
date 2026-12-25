@@ -43,6 +43,7 @@ go_test(
     embed = [":metricserver"],
     deps = [
         "//pkg/metric:metric_go_proto",
+        "//pkg/prometheus",
         "//runsc/container",
         "//runsc/sandbox",
         "//runsc/specutils",
