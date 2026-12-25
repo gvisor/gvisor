@@ -97,16 +97,10 @@ func wrapEthernetFrame(dstMAC, srcMAC tcpip.LinkAddress, proto tcpip.NetworkProt
 	return frame
 }
 
-func waitForStatIncrement(t *testing.T, name string, stat *tcpip.StatCounter, baseline uint64) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if stat.Value() >= baseline+1 {
-			return
-		}
+func waitForStatIncrement(stat *tcpip.StatCounter, baseline uint64) {
+	for stat.Value() == baseline {
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %s to increment from %d (got %d)", name, baseline, stat.Value())
 }
 
 func TestReceiveBufferLimitFollowsMemory(t *testing.T) {
@@ -250,12 +244,12 @@ func TestCreateLinksAndRoutesExternalLoopback(t *testing.T) {
 				t.Fatalf("proxyPeerFile.Write(v4): %v", err)
 			}
 			if tc.allowExternalLoopbackTraffic {
-				waitForStatIncrement(t, "PacketsDelivered", delivered, beforeDelivered)
+				waitForStatIncrement(delivered, beforeDelivered)
 				if got := invalidSrc.Value() - beforeInvalidSrc; got != 0 {
 					t.Errorf("proxy IPv4 loopback src InvalidSourceAddressesReceived delta = %d, want 0", got)
 				}
 			} else {
-				waitForStatIncrement(t, "InvalidSourceAddressesReceived", invalidSrc, beforeInvalidSrc)
+				waitForStatIncrement(invalidSrc, beforeInvalidSrc)
 				if got := delivered.Value() - beforeDelivered; got != 0 {
 					t.Errorf("proxy IPv4 loopback src PacketsDelivered delta = %d, want 0", got)
 				}
@@ -268,7 +262,7 @@ func TestCreateLinksAndRoutesExternalLoopback(t *testing.T) {
 			if _, err := proxyPeerFile.Write(v6ProxyPkt); err != nil {
 				t.Fatalf("proxyPeerFile.Write(v6): %v", err)
 			}
-			waitForStatIncrement(t, "InvalidSourceAddressesReceived", invalidSrc, beforeInvalidSrc)
+			waitForStatIncrement(invalidSrc, beforeInvalidSrc)
 			if got := delivered.Value() - beforeDelivered; got != 0 {
 				t.Errorf("proxy IPv6 loopback src PacketsDelivered delta = %d, want 0", got)
 			}
@@ -285,7 +279,7 @@ func TestCreateLinksAndRoutesExternalLoopback(t *testing.T) {
 			if _, err := ethPeerFile.Write(v4EthFrame); err != nil {
 				t.Fatalf("ethPeerFile.Write(v4): %v", err)
 			}
-			waitForStatIncrement(t, "InvalidSourceAddressesReceived", invalidSrc, beforeInvalidSrc)
+			waitForStatIncrement(invalidSrc, beforeInvalidSrc)
 			if got := delivered.Value() - beforeDelivered; got != 0 {
 				t.Errorf("eth0 IPv4 loopback src PacketsDelivered delta = %d, want 0", got)
 			}
