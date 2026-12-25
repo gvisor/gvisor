@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/lisafs"
@@ -212,9 +213,11 @@ func TestXattrCacheList(t *testing.T) {
 }
 
 type recycledInoConnImpl struct {
-	mu         sync.Mutex
-	rootStat   lisafs.Statx
-	targetStat lisafs.Statx
+	mu             sync.Mutex
+	rootStat       lisafs.Statx
+	targetStat     lisafs.Statx
+	liveTargetStat bool
+	walkStatCalls  int
 }
 
 func (s *recycledInoConnImpl) getTargetStat() lisafs.Statx {
@@ -270,6 +273,9 @@ func (fd *recycledInoControlFD) Stat() (lisafs.Statx, error) {
 	if fd.isRoot {
 		return fd.connImpl.rootStat, nil
 	}
+	if fd.connImpl.liveTargetStat {
+		return fd.connImpl.getTargetStat(), nil
+	}
 	return fd.stat, nil
 }
 
@@ -301,6 +307,9 @@ func (fd *recycledInoControlFD) Walk(name string) (*lisafs.ControlFD, lisafs.Sta
 }
 
 func (fd *recycledInoControlFD) WalkStat(path lisafs.StringArray, recordStat func(lisafs.Statx)) error {
+	fd.connImpl.mu.Lock()
+	fd.connImpl.walkStatCalls++
+	fd.connImpl.mu.Unlock()
 	curIsRoot := fd.isRoot
 	for i, comp := range path {
 		if i == 0 && comp == "" {
@@ -345,6 +354,8 @@ func mountTestLisafsFS(t *testing.T, targetStat lisafs.Statx) (context.Context, 
 func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts string) (context.Context, *auth.Credentials, *recycledInoConnImpl, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
 	t.Helper()
 	ctx := contexttest.Context(t)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	t.Cleanup(func() { mf.Destroy() })
 	creds := auth.CredentialsFromContext(ctx)
 
 	serverSock, clientSock, err := unet.SocketPair(false)
@@ -813,5 +824,85 @@ func TestCompleteRestoreDirectFSNoProcSelfFD(t *testing.T) {
 	err := fs.CompleteRestore(ctx, vfs.CompleteRestoreOptions{})
 	if err == nil || !strings.Contains(err.Error(), "SetProcSelfFD") {
 		t.Fatalf("CompleteRestore() = %v, want SetProcSelfFD error", err)
+	}
+}
+
+func TestStatDentryInteropShared(t *testing.T) {
+	ctx, creds, connImpl, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode:     linux.S_IFREG | 0644,
+		DevMajor: 0,
+		DevMinor: 1,
+		Ino:      42,
+		Size:     10,
+	})
+	connImpl.liveTargetStat = true
+
+	vd, err := vfsObj.GetDentryAt(ctx, creds, &vfs.PathOperation{
+		Root:  root,
+		Start: root,
+		Path:  fspath.Parse("target"),
+	}, &vfs.GetDentryOptions{})
+	if err != nil {
+		t.Fatalf("GetDentryAt: %v", err)
+	}
+	defer vd.DecRef(ctx)
+
+	connImpl.setTargetStat(lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode:     linux.S_IFREG | 0644,
+		DevMajor: 0,
+		DevMinor: 1,
+		Ino:      42,
+		Size:     64,
+	})
+
+	pop := &vfs.PathOperation{Root: root, Start: vd}
+	cached, err := vfsObj.StatAt(ctx, creds, pop, &vfs.StatOptions{
+		Mask: linux.STATX_SIZE,
+		Sync: linux.AT_STATX_DONT_SYNC,
+	})
+	if err != nil || cached.Size != 10 {
+		t.Fatalf("StatAt(AT_STATX_DONT_SYNC) = (size=%d, err=%v), want (10, nil)", cached.Size, err)
+	}
+
+	refreshed, err := vfsObj.StatAt(ctx, creds, pop, &vfs.StatOptions{
+		Mask: linux.STATX_SIZE,
+	})
+	if err != nil || refreshed.Size != 64 {
+		t.Fatalf("StatAt(default sync) = (size=%d, err=%v), want (64, nil)", refreshed.Size, err)
+	}
+
+	// Trailing slash (Path.Dir == true) with AT_STATX_DONT_SYNC uses the
+	// cached StatAt path without issuing a WalkStat RPC, while still enforcing
+	// ENOTDIR on non-directories.
+	connImpl.mu.Lock()
+	beforeWalkStat := connImpl.walkStatCalls
+	connImpl.mu.Unlock()
+	if _, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{
+		Root:  root,
+		Start: root,
+		Path:  fspath.Parse("/"),
+	}, &vfs.StatOptions{
+		Mask: linux.STATX_TYPE,
+		Sync: linux.AT_STATX_DONT_SYNC,
+	}); err != nil {
+		t.Fatalf("StatAt(/, AT_STATX_DONT_SYNC): %v", err)
+	}
+	if _, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{
+		Root:  root,
+		Start: vd,
+		Path:  fspath.Path{Dir: true},
+	}, &vfs.StatOptions{
+		Mask: linux.STATX_TYPE,
+		Sync: linux.AT_STATX_DONT_SYNC,
+	}); !errors.Is(err, linuxerr.ENOTDIR) {
+		t.Fatalf("StatAt(file, Dir=true, AT_STATX_DONT_SYNC) = %v, want ENOTDIR", err)
+	}
+	connImpl.mu.Lock()
+	afterWalkStat := connImpl.walkStatCalls
+	connImpl.mu.Unlock()
+	if afterWalkStat != beforeWalkStat {
+		t.Errorf("StatAt(AT_STATX_DONT_SYNC) issued %d WalkStat RPCs, want 0", afterWalkStat-beforeWalkStat)
 	}
 }

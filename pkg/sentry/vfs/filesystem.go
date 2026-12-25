@@ -400,10 +400,6 @@ type FilesystemImpl interface {
 	// StatAt returns metadata for the file at rp. On success, StatAt must
 	// call rp.AddMountRootAttr() with the resolved Dentry on the returned
 	// Statx.
-	//
-	// If rp.Done() (i.e. rp refers to the dentry rp.Start()) and opts.Sync ==
-	// linux.AT_STATX_DONT_SYNC, StatAt cannot take locks preceding
-	// memmap.MappingIdentity locks.
 	StatAt(ctx context.Context, rp *ResolvingPath, opts StatOptions) (linux.Statx, error)
 
 	// StatFSAt returns metadata for the filesystem containing the file at rp.
@@ -596,6 +592,18 @@ type FilesystemImpl interface {
 	//
 	// Preconditions: d is a dentry of this filesystem.
 	CachedChild(d *Dentry, name string) *Dentry
+
+	// StatDentry returns metadata for the file represented by d. The caller is
+	// responsible for the fields that depend on a Mount, which are
+	// STATX_ATTR_MOUNT_ROOT and STATX_MNT_ID.
+	//
+	// If opts.Sync == linux.AT_STATX_DONT_SYNC, StatDentry cannot take locks
+	// preceding memmap.MappingIdentity locks.
+	//
+	// Preconditions:
+	//   - d is a dentry of this filesystem.
+	//   - The caller holds a reference on d.
+	StatDentry(ctx context.Context, d *Dentry, opts StatOptions) (linux.Statx, error)
 
 	// MountOptions returns mount options for the current filesystem. This
 	// should only return options specific to the filesystem (i.e. don't return

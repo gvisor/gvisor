@@ -273,8 +273,8 @@ type SetXattrOptions struct {
 }
 
 // StatOptions contains options to VirtualFilesystem.StatAt(),
-// FilesystemImpl.StatAt(), FileDescription.Stat(), and
-// FileDescriptionImpl.Stat().
+// FilesystemImpl.StatAt(), FilesystemImpl.StatDentry(),
+// FileDescription.Stat(), and FileDescriptionImpl.Stat().
 //
 // +stateify savable
 type StatOptions struct {
