@@ -7441,7 +7441,7 @@ func executeHandshake(t *testing.T, c *context.Context, srcPort uint16, synCooki
 	}
 
 	if synCookieInUse {
-		// When cookies are in use window scaling is disabled.
+		// Without timestamps, a SYN cookie cannot preserve the window shift.
 		tcpCheckers = append(tcpCheckers, checker.TCPSynOptions(header.TCPSynOptions{
 			WS:  -1,
 			MSS: c.MSSWithoutOptions(),
@@ -7495,7 +7495,7 @@ func executeV6Handshake(t *testing.T, c *context.Context, srcPort uint16, synCoo
 	}
 
 	if synCookieInUse {
-		// When cookies are in use window scaling is disabled.
+		// Without timestamps, a SYN cookie cannot preserve the window shift.
 		tcpCheckers = append(tcpCheckers, checker.TCPSynOptions(header.TCPSynOptions{
 			WS:  -1,
 			MSS: c.MSSWithoutOptionsV6(),
@@ -10403,8 +10403,10 @@ func TestTimestampSynCookies(t *testing.T) {
 	}
 	defer ep.Close()
 
-	tcpOpts := [12]byte{header.TCPOptionNOP, header.TCPOptionNOP}
-	header.EncodeTSOption(42, 0, tcpOpts[2:])
+	const peerShift = 3
+	synOpts := [16]byte{header.TCPOptionNOP, header.TCPOptionNOP}
+	header.EncodeTSOption(42, 0, synOpts[2:])
+	header.EncodeWSOption(peerShift, synOpts[12:])
 	if err := ep.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
 		t.Fatalf("Bind failed: %s", err)
 	}
@@ -10418,24 +10420,28 @@ func TestTimestampSynCookies(t *testing.T) {
 		Flags:   header.TCPFlagSyn,
 		RcvWnd:  seqnum.Size(512),
 		SeqNum:  iss,
-		TCPOpts: tcpOpts[:],
+		TCPOpts: synOpts[:],
 	})
-	// Get the TSVal of SYN-ACK.
 	b := c.GetPacket()
 	defer b.Release()
 	tcpHdr := header.TCP(header.IPv4(b.AsSlice()).Payload())
 	c.IRS = seqnum.Value(tcpHdr.SequenceNumber())
-	initialTSVal := tcpHdr.ParsedOptions().TSVal
+	offered := header.ParseSynOptions(tcpHdr.Options(), true /* isAck */)
+	if offered.WS < 0 {
+		t.Fatal("SYN-ACK does not offer window scaling")
+	}
 
-	header.EncodeTSOption(420, initialTSVal, tcpOpts[2:])
+	const peerWindowField = 2
+	tcpOpts := synOpts[:12]
+	header.EncodeTSOption(420, offered.TSVal, tcpOpts[2:])
 	c.SendPacket(nil, &context.Headers{
 		SrcPort: context.TestPort,
 		DstPort: context.StackPort,
 		Flags:   header.TCPFlagAck,
-		RcvWnd:  seqnum.Size(512),
+		RcvWnd:  peerWindowField,
 		SeqNum:  iss + 1,
 		AckNum:  c.IRS + 1,
-		TCPOpts: tcpOpts[:],
+		TCPOpts: tcpOpts,
 	})
 	// Register before trying to accept, so that a connection that becomes
 	// ready after the attempt still wakes the wait below.
@@ -10463,19 +10469,22 @@ func TestTimestampSynCookies(t *testing.T) {
 	// Advance the clock again so that we expect the next TSVal to change.
 	const elapsed = time.Second
 	clock.Advance(elapsed)
-	data := []byte{1, 2, 3}
-	var r bytes.Reader
-	r.Reset(data)
-	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+	// Queue one more byte than the peer advertised in its final ACK.
+	const peerWindow = peerWindowField << peerShift
+	if _, err := c.EP.Write(bytes.NewReader(make([]byte, peerWindow+1)), tcpip.WriteOptions{}); err != nil {
 		t.Fatalf("Write failed: %s", err)
 	}
 
-	// The SYN-ACK may be one tick behind the endpoint clock to encode SACK.
 	p := c.GetPacket()
 	defer p.Release()
-	dataTSVal := header.TCP(header.IPv4(p.AsSlice()).Payload()).ParsedOptions().TSVal
-	if got, want := dataTSVal-initialTSVal, uint32(elapsed/time.Millisecond); got != want && got != want+1 {
-		t.Fatalf("timestamp advanced by %d ticks, want %d or %d", got, want, want+1)
+	dataHdr := header.TCP(header.IPv4(p.AsSlice()).Payload())
+	if got, want := len(dataHdr.Payload()), peerWindow; got != want {
+		t.Errorf("sent %d bytes within the peer's window, want %d", got, want)
+	}
+	// The SYN-ACK timestamp can be up to 31 ticks behind the endpoint
+	// clock because it carries five bits of negotiated options.
+	if got, want := dataHdr.ParsedOptions().TSVal-offered.TSVal, uint32(elapsed/time.Millisecond); got < want || got > want+31 {
+		t.Fatalf("timestamp advanced by %d ticks, want [%d, %d]", got, want, want+31)
 	}
 }
 
@@ -10630,17 +10639,227 @@ func TestReleaseDanglingEndpoints(t *testing.T) {
 //     issue a SYN/ACK with seqnum S'.
 //   - We receive an ACK based on S.
 //   - We respond with an RST because we expected an ACK based on S'.
+//
+// The connection must use the options that the SYN/ACK with cookie S offered.
+// Without timestamps, that is neither window scaling nor SACK.
 func TestLateSynCookieAck(t *testing.T) {
+	const peerScale = 3
+	for _, tt := range []struct {
+		name       string
+		syn        header.TCPSynOptions
+		retransmit header.TCPSynOptions
+	}{
+		{
+			name:       "NoTimestamps",
+			syn:        header.TCPSynOptions{WS: peerScale, SACKPermitted: true},
+			retransmit: header.TCPSynOptions{WS: peerScale, SACKPermitted: true},
+		},
+		{
+			name:       "NoOptionsInRetransmit",
+			syn:        header.TCPSynOptions{WS: peerScale, SACKPermitted: true, TS: true},
+			retransmit: header.TCPSynOptions{WS: -1},
+		},
+		{
+			name:       "TimestampsOnlyInRetransmit",
+			syn:        header.TCPSynOptions{WS: peerScale, SACKPermitted: true},
+			retransmit: header.TCPSynOptions{WS: peerScale, SACKPermitted: true, TS: true},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testLateSynCookieAck(t, tt.syn, tt.retransmit)
+		})
+	}
+}
+
+// TestDroppedLateSynCookieAck tests that the ACK of a SYN cookie does not change
+// a handshake that a retransmitted SYN started, unless the ACK completes it. The
+// SYN-ACK that is retransmitted after the ACK is dropped keeps its sequence
+// number and its options.
+func TestDroppedLateSynCookieAck(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		deferAccept     time.Duration
+		fillAcceptQueue bool
+	}{
+		{name: "DeferAccept", deferAccept: tcp.InitialRTO},
+		{name: "AcceptQueueFull", fillAcceptQueue: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				EnableV6: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    clock,
+			})
+			defer c.Cleanup()
+			alwaysUseCookies := func(enable tcpip.TCPAlwaysUseSynCookies) {
+				t.Helper()
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &enable); err != nil {
+					t.Fatalf("SetTransportProtocolOption(%d, &%T(%t)): %s", tcp.ProtocolNumber, enable, enable, err)
+				}
+			}
+
+			wq := &waiter.Queue{}
+			ep, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, wq)
+			if err != nil {
+				t.Fatalf("NewEndpoint failed: %s", err)
+			}
+			defer ep.Close()
+			deferAccept := tcpip.TCPDeferAcceptOption(tt.deferAccept)
+			if err := ep.SetSockOpt(&deferAccept); err != nil {
+				t.Fatalf("SetSockOpt(&%T(%s)): %s", deferAccept, tt.deferAccept, err)
+			}
+			if err := ep.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+				t.Fatalf("Bind failed: %s", err)
+			}
+			const backlog = 2
+			if err := ep.Listen(backlog); err != nil {
+				t.Fatalf("Listen failed: %s", err)
+			}
+			we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+			wq.EventRegister(&we)
+			defer wq.EventUnregister(&we)
+			accept := func() {
+				t.Helper()
+				for {
+					accepted, _, err := ep.Accept(nil)
+					if err == nil {
+						accepted.Close()
+						return
+					}
+					if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+						t.Fatalf("Accept failed: %s", err)
+					}
+					<-ch
+				}
+			}
+
+			const iss = seqnum.Value(context.TestInitialSequenceNumber)
+			type synACK struct {
+				Seq  uint32
+				Opts header.TCPSynOptions
+			}
+			getSynACK := func() synACK {
+				t.Helper()
+				v := c.GetPacket()
+				defer v.Release()
+				checker.IPv4(t, v, checker.TCP(
+					checker.TCPFlags(header.TCPFlagSyn|header.TCPFlagAck),
+					checker.TCPAckNum(uint32(iss)+1),
+				))
+				tcpHdr := header.TCP(header.IPv4(v.AsSlice()).Payload())
+				return synACK{
+					Seq:  tcpHdr.SequenceNumber(),
+					Opts: header.ParseSynOptions(tcpHdr.Options(), true /* isAck */),
+				}
+			}
+			sendSYN := func(port uint16, opts []byte) synACK {
+				t.Helper()
+				c.SendPacket(nil, &context.Headers{
+					SrcPort: port,
+					DstPort: context.StackPort,
+					Flags:   header.TCPFlagSyn,
+					SeqNum:  iss,
+					TCPOpts: opts,
+				})
+				return getSynACK()
+			}
+			sendACK := func(port uint16, cookie synACK) {
+				var opts [12]byte
+				header.EncodeTSOption(2 /* tsVal */, cookie.Opts.TSVal, opts[:])
+				header.AddTCPOptionPadding(opts[:], header.TCPOptionTSLength)
+				c.SendPacket(nil, &context.Headers{
+					SrcPort: port,
+					DstPort: context.StackPort,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  iss + 1,
+					AckNum:  seqnum.Value(cookie.Seq) + 1,
+					RcvWnd:  30000,
+					TCPOpts: opts[:],
+				})
+				// Wait until the processors have handled the ACK.
+				c.Stack().Pause()
+				c.Stack().Resume()
+			}
+
+			var synOpts [16]byte
+			n := header.EncodeWSOption(3 /* ws */, synOpts[:])
+			n += header.EncodeSACKPermittedOption(synOpts[n:])
+			n += header.EncodeTSOption(1 /* tsVal */, 0 /* tsEcr */, synOpts[n:])
+			header.AddTCPOptionPadding(synOpts[:], n)
+
+			alwaysUseCookies(true)
+			cookie := sendSYN(context.TestPort, synOpts[:])
+			alwaysUseCookies(false)
+			handshake := sendSYN(context.TestPort, nil /* opts */)
+			if cookie.Seq == handshake.Seq || cookie.Opts.TS == handshake.Opts.TS {
+				t.Fatalf("got the same SYN-ACK %+v with and without a cookie", cookie)
+			}
+			if tt.fillAcceptQueue {
+				alwaysUseCookies(true)
+				for i := range uint16(backlog) {
+					port := context.TestPort + 1 + i
+					sendACK(port, sendSYN(port, synOpts[:]))
+				}
+			}
+
+			sendACK(context.TestPort, cookie)
+			// The second retransmission is the first one after deferAccept.
+			clock.Advance(3 * tcp.InitialRTO)
+			if diff := cmp.Diff(handshake, getSynACK()); diff != "" {
+				t.Errorf("retransmitted SYN-ACK mismatch (-want +got):\n%s", diff)
+			}
+
+			// Another ACK of the cookie completes the handshake.
+			if tt.fillAcceptQueue {
+				for range backlog {
+					accept()
+				}
+			}
+			sendACK(context.TestPort, cookie)
+			accept()
+		})
+	}
+}
+
+func testLateSynCookieAck(t *testing.T, syn, retransmit header.TCPSynOptions) {
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
-	stats := c.Stack().Stats()
+
+	// Without fast retransmission, lost data must stay lost.
+	minRTO := tcpip.TCPMinRTOOption(time.Minute)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(%s)): %s", tcp.ProtocolNumber, minRTO, time.Duration(minRTO), err)
+	}
+
 	wq := &waiter.Queue{}
 	ep, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, wq)
 	if err != nil {
 		t.Fatalf("NewEndpoint failed: %s", err)
 	}
+	defer ep.Close()
 
-	initial := stats.TCP.CurrentEstablished.Value()
+	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+	wq.EventRegister(&we)
+	defer wq.EventUnregister(&we)
+	accept := func() tcpip.Endpoint {
+		t.Helper()
+		for {
+			accepted, _, err := ep.Accept(nil)
+			if err == nil {
+				return accepted
+			}
+			if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+				t.Fatalf("Accept failed: %s", err)
+			}
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no connection to accept")
+			}
+		}
+	}
 
 	if err := ep.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
 		t.Fatalf("Bind failed: %s", err)
@@ -10677,16 +10896,36 @@ func TestLateSynCookieAck(t *testing.T) {
 	s1ReplyHdr := header.TCP(header.IPv4(s1Reply.AsSlice()).Payload())
 
 	// Send S2.
-	c.SendPacket(nil, &context.Headers{
-		SrcPort: context.TestPort,
-		DstPort: context.StackPort,
-		Flags:   header.TCPFlagSyn,
-		SeqNum:  iss,
-	})
+	sendS2 := func(opts header.TCPSynOptions) {
+		var buf [header.TCPOptionsMaximumSize]byte
+		n := 0
+		if opts.WS >= 0 {
+			n += header.EncodeWSOption(opts.WS, buf[n:])
+		}
+		if opts.SACKPermitted {
+			n += header.EncodeSACKPermittedOption(buf[n:])
+		}
+		if opts.TS {
+			n += header.EncodeTSOption(1 /* tsVal */, 0 /* tsEcr */, buf[n:])
+		}
+		n += header.AddTCPOptionPadding(buf[:], n)
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: context.StackPort,
+			Flags:   header.TCPFlagSyn,
+			SeqNum:  iss,
+			TCPOpts: buf[:n],
+		})
+	}
+	sendS2(syn)
 	// Receive the SYN-ACK reply.
 	s2CookieReply := c.GetPacket()
 	defer s2CookieReply.Release()
 	s2CookieReplyHdr := header.TCP(header.IPv4(s2CookieReply.AsSlice()).Payload())
+	offered := header.ParseSynOptions(s2CookieReplyHdr.Options(), true /* isAck */)
+	if got := offered.WS >= 0; got != syn.TS {
+		t.Fatalf("SYN/ACK with a cookie offers window scaling = %t, want %t", got, syn.TS)
+	}
 
 	// Finish the S1 handshake.
 	ackHeaders := &context.Headers{
@@ -10698,24 +10937,11 @@ func TestLateSynCookieAck(t *testing.T) {
 	}
 	c.SendPacket(nil, ackHeaders)
 
-	// Wait for S1's connection to move from the SYN to the accept queue.
-	metricPollFn := func() error {
-		if got, want := stats.TCP.CurrentEstablished.Value(), initial+1; got != want {
-			return fmt.Errorf("connection never established: got stats.TCP.CurrentEstablished.Value() = %d, want = %d", got, want)
-		}
-		return nil
-	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	// Wait for S1's connection to leave the SYN queue.
+	defer accept().Close()
 
 	// Retransmit S2.
-	c.SendPacket(nil, &context.Headers{
-		SrcPort: context.TestPort,
-		DstPort: context.StackPort,
-		Flags:   header.TCPFlagSyn,
-		SeqNum:  iss,
-	})
+	sendS2(retransmit)
 	// Receive the SYN-ACK reply.
 	s2QueueReply := c.GetPacket()
 	defer s2QueueReply.Release()
@@ -10725,23 +10951,85 @@ func TestLateSynCookieAck(t *testing.T) {
 	}
 
 	// Finish S2's handshake using the cookie.
+	const windowField = 2
+	peerWindow := windowField
+	var ackOpts []byte
+	if syn.TS {
+		peerWindow <<= syn.WS
+		ackOpts = make([]byte, header.TCPOptionTSLength+2)
+		header.EncodeTSOption(2 /* tsVal */, offered.TSVal, ackOpts)
+		header.AddTCPOptionPadding(ackOpts, header.TCPOptionTSLength)
+	}
 	ackHeaders = &context.Headers{
 		SrcPort: context.TestPort,
 		DstPort: context.StackPort,
 		Flags:   header.TCPFlagAck,
 		SeqNum:  iss + 1,
 		AckNum:  seqnum.Value(s2CookieReplyHdr.SequenceNumber()) + 1,
+		RcvWnd:  windowField,
+		TCPOpts: ackOpts,
 	}
 	c.SendPacket(nil, ackHeaders)
 
-	// Verify that we've completed two connections.
-	metricPollFn = func() error {
-		if got, want := stats.TCP.CurrentEstablished.Value(), initial+2; got != want {
-			return fmt.Errorf("got stats.TCP.CurrentEstablished.Value() = %d, want = %d", got, want)
+	accepted := accept()
+	defer accepted.Close()
+
+	// Leave a gap before the data of the peer. The ACK reports the data only if
+	// SACK is enabled.
+	c.SendPacket([]byte{1}, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: context.StackPort,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  iss + 2,
+		AckNum:  ackHeaders.AckNum,
+		RcvWnd:  windowField,
+		TCPOpts: ackOpts,
+	})
+	dupACK := c.GetPacket()
+	defer dupACK.Release()
+	dupACKOpts := header.ParseTCPOptions(header.TCP(header.IPv4(dupACK.AsSlice()).Payload()).Options())
+	if got := dupACKOpts.TS; got != syn.TS {
+		t.Errorf("ACK has timestamps = %t, want %t", got, syn.TS)
+	}
+	if got := len(dupACKOpts.SACKBlocks) != 0; got != syn.TS {
+		t.Errorf("ACK has SACK blocks = %t, want %t", got, syn.TS)
+	}
+
+	// Write one byte more than the window that the peer advertised.
+	if _, err := accepted.Write(bytes.NewReader(make([]byte, peerWindow+1)), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write failed: %s", err)
+	}
+	data := c.GetPacket()
+	defer data.Release()
+	if got, want := len(header.TCP(header.IPv4(data.AsSlice()).Payload()).Payload()), peerWindow; got != want {
+		t.Errorf("sent %d bytes, want the peer's window of %d", got, want)
+	}
+	if syn.TS {
+		return
+	}
+
+	// Acknowledge this data to get the last byte.
+	ackHeaders.AckNum += seqnum.Value(peerWindow)
+	c.SendPacket(nil, ackHeaders)
+	lost := c.GetPacket()
+	defer lost.Release()
+
+	// Without SACK, three duplicate ACKs indicate a loss.
+	for range 3 {
+		c.SendPacket(nil, ackHeaders)
+	}
+	retransmitted := c.GetPacket()
+	defer retransmitted.Release()
+	if got, want := header.TCP(header.IPv4(retransmitted.AsSlice()).Payload()).SequenceNumber(), uint32(ackHeaders.AckNum); got != want {
+		t.Errorf("retransmitted sequence number %d, want %d", got, want)
+	}
+	// A tail loss probe also sends this segment, but does not count here.
+	if err := testutil.Poll(func() error {
+		if got, want := c.Stack().Stats().TCP.FastRetransmit.Value(), uint64(1); got != want {
+			return fmt.Errorf("got stats.TCP.FastRetransmit.Value() = %d, want = %d", got, want)
 		}
 		return nil
-	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	}, time.Second); err != nil {
 		t.Error(err)
 	}
 }

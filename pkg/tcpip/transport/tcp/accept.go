@@ -35,6 +35,14 @@ const (
 	// like TS_OPT_SACK in Linux's net/ipv4/syncookies.c.
 	cookieTimestampSACK = 1
 
+	// cookieTimestampWSShift is the position in the SYN-ACK timestamp of four
+	// bits that record the peer's window scale plus one, or zero if the peer did
+	// not offer window scaling.
+	cookieTimestampWSShift = 1
+
+	// cookieTimestampMask covers all options in the SYN-ACK timestamp.
+	cookieTimestampMask = 0x1f
+
 	// tsLen is the length, in bits, of the timestamp in the SYN cookie.
 	tsLen = 8
 
@@ -66,6 +74,31 @@ func encodeMSS(mss uint16) uint32 {
 		}
 	}
 	return 0
+}
+
+// synCookieOptions recovers the options of the SYN that caused a SYN-ACK with a
+// cookie from the ACK of this SYN-ACK and the MSS index in the cookie.
+func synCookieOptions(ack *segment, mssIndex uint32) header.TCPSynOptions {
+	opts := header.TCPSynOptions{
+		MSS: mssTable[mssIndex],
+		WS:  -1,
+	}
+	// When syn cookies are in use we enable timestamp only
+	// if the ack specifies the timestamp option assuming
+	// that the other end did in fact negotiate the
+	// timestamp option in the original SYN.
+	if ack.parsedOptions.TS {
+		opts.TS = true
+		opts.TSVal = ack.parsedOptions.TSVal
+		opts.TSEcr = ack.parsedOptions.TSEcr
+		// Recover the other options from TSEcr. The cookie does not authenticate
+		// them: the peer can request them here just as in its SYN, subject to the
+		// stack setting.
+		options := ack.parsedOptions.TSEcr & cookieTimestampMask
+		opts.SACKPermitted = options&cookieTimestampSACK != 0
+		opts.WS = int(options>>cookieTimestampWSShift) - 1
+	}
+	return opts
 }
 
 // listenContext holds the parameters for accepting connections and generating
@@ -209,8 +242,8 @@ func (l *listenContext) createConnectingEndpoint(s *segment, route *stack.Route,
 	n.amss = calculateAdvertisedMSS(n.userMSS, n.route)
 	n.setEndpointState(StateConnecting)
 
-	n.maybeEnableTimestamp(rcvdSynOpts)
-	n.maybeEnableSACKPermitted(rcvdSynOpts)
+	n.setTimestamp(rcvdSynOpts)
+	n.setSACKPermitted(rcvdSynOpts)
 
 	n.initGSO()
 
@@ -470,11 +503,8 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 		}
 		defer route.Release()
 
-		// Send SYN without window scaling because we currently
-		// don't encode this information in the cookie.
-		//
-		// Enable Timestamp option if the original syn did have
-		// the timestamp option specified.
+		// The final ACK echoes only the timestamp, so without that option
+		// the SYN-ACK cannot offer window scaling or SACK.
 		//
 		// Use the user supplied MSS on the listening socket for
 		// new connections, if available.
@@ -487,13 +517,18 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 		if opts.TS {
 			offset := e.protocol.tsOffset(net.DestinationAddress(), net.SourceAddress())
 			now := e.stack.Clock().NowMonotonic()
-			synOpts.TSVal = offset.TSVal(now)
+			options := uint32(opts.WS+1) << cookieTimestampWSShift
+			if opts.WS >= 0 {
+				synOpts.WS = e.rcvWndScaleForHandshake()
+			}
 			synOpts.SACKPermitted = opts.SACKPermitted && e.protocol.sackPermitted()
+			if synOpts.SACKPermitted {
+				options |= cookieTimestampSACK
+			}
 			// Like Linux's cookie_init_timestamp(), round down so the
 			// timestamp on the first data packet cannot go backward.
-			if (synOpts.TSVal&cookieTimestampSACK != 0) != synOpts.SACKPermitted {
-				synOpts.TSVal--
-			}
+			tsVal := offset.TSVal(now)
+			synOpts.TSVal = tsVal - (tsVal-options)&cookieTimestampMask
 		}
 		cookie := ctx.createCookie(s.id, s.sequenceNumber, encodeMSS(opts.MSS))
 		fields := tcpFields{
@@ -503,7 +538,7 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 			flags:     header.TCPFlagSyn | header.TCPFlagAck,
 			seq:       cookie,
 			ack:       s.sequenceNumber + 1,
-			rcvWnd:    e.synCookieReceiveWindow(route),
+			rcvWnd:    seqnum.Size(e.initialReceiveWindowFor(route, int(e.ops.GetReceiveBufferSize()), max(synOpts.WS, 0))),
 			df:        e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe,
 			expOptVal: e.getExperimentOptionValue(route),
 		}
@@ -568,26 +603,7 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 
 		e.stack.Stats().TCP.ListenOverflowSynCookieRcvd.Increment()
 		// Create newly accepted endpoint and deliver it.
-		rcvdSynOptions := header.TCPSynOptions{
-			MSS: mssTable[data],
-			// Disable Window scaling as original SYN is
-			// lost.
-			WS: -1,
-		}
-
-		// When syn cookies are in use we enable timestamp only
-		// if the ack specifies the timestamp option assuming
-		// that the other end did in fact negotiate the
-		// timestamp option in the original SYN.
-		if s.parsedOptions.TS {
-			rcvdSynOptions.TS = true
-			rcvdSynOptions.TSVal = s.parsedOptions.TSVal
-			rcvdSynOptions.TSEcr = s.parsedOptions.TSEcr
-			// Like Linux's cookie_timestamp_decode(), recover SACK from
-			// TSEcr. The cookie does not authenticate it: the peer can
-			// request SACK here just as in its SYN, subject to the stack setting.
-			rcvdSynOptions.SACKPermitted = s.parsedOptions.TSEcr&cookieTimestampSACK != 0
-		}
+		rcvdSynOptions := synCookieOptions(s, data)
 
 		route, err := ctx.findReplyRoute(s)
 		if err != nil {
@@ -632,15 +648,22 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 		net := s.pkt.Network()
 		n.TSOffset = n.protocol.tsOffset(net.DestinationAddress(), net.SourceAddress())
 
+		// If the listener's receive buffer size changed after the SYN-ACK, this
+		// scale can differ from the one that the peer applies to our windows.
+		rcvWndScale := 0
+		if rcvdSynOptions.WS >= 0 {
+			rcvWndScale = e.rcvWndScaleForHandshake()
+		}
+
 		// Switch state to connected.
 		n.isConnectNotified = true
 		h := handshake{
 			ep:                  n,
 			iss:                 iss,
 			ackNum:              irs + 1,
-			rcvWnd:              seqnum.Size(n.initialReceiveWindowFor(n.route, n.receiveBufferAvailable(), 0 /* rcvWndScale */)),
-			sndWnd:              s.window,
-			rcvWndScale:         e.rcvWndScaleForHandshake(),
+			rcvWnd:              seqnum.Size(n.initialReceiveWindowFor(n.route, n.receiveBufferAvailable(), rcvWndScale)),
+			sndWnd:              s.window << max(rcvdSynOptions.WS, 0),
+			rcvWndScale:         rcvWndScale,
 			sndWndScale:         rcvdSynOptions.WS,
 			mss:                 rcvdSynOptions.MSS,
 			sampleRTTWithTSOnly: true,

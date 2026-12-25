@@ -321,10 +321,10 @@ func (h *handshake) synSentState(s *segment) tcpip.Error {
 	rcvSynOpts := parseSynSegmentOptions(s)
 
 	// Remember if the Timestamp option was negotiated.
-	h.ep.maybeEnableTimestamp(rcvSynOpts)
+	h.ep.setTimestamp(rcvSynOpts)
 
 	// Remember if the SACKPermitted option was negotiated.
-	h.ep.maybeEnableSACKPermitted(rcvSynOpts)
+	h.ep.setSACKPermitted(rcvSynOpts)
 
 	// Remember the sequence we'll ack from now on.
 	h.ackNum = s.sequenceNumber + 1
@@ -403,6 +403,7 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 	//   - We receive the ACK based on S.
 	//
 	// If we receive a SYN cookie ACK, just use the cookie seqnum.
+	var cookieOpts *header.TCPSynOptions
 	if !h.checkAck(s) && h.listenEP != nil {
 		iss := s.ackNumber - 1
 		data, ok := h.listenEP.listenCtx.isCookieValid(s.id, iss, s.sequenceNumber-1)
@@ -416,8 +417,8 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 			return nil
 		}
 		// This is a cookie that snuck its way in after we stopped using them.
-		h.mss = mssTable[data]
-		h.iss = iss
+		opts := synCookieOptions(s, data)
+		cookieOpts = &opts
 	}
 
 	// RFC 793, Section 3.9, page 69, states that in the SYN-RCVD state, a
@@ -480,20 +481,33 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 			return nil
 		}
 
-		// If the timestamp option is negotiated and the segment does
-		// not carry a timestamp option then the segment must be dropped
-		// as per https://tools.ietf.org/html/rfc7323#section-3.2.
-		if h.ep.SendTSOk && !s.parsedOptions.TS {
-			h.ep.stack.Stats().DroppedPackets.Increment()
-			return nil
-		}
-
 		// Drop the ACK if the accept queue is full.
 		// https://github.com/torvalds/linux/blob/7acac4b3196/net/ipv4/tcp_ipv4.c#L1523
 		// We could abort the connection as well with a tunable as in
 		// https://github.com/torvalds/linux/blob/7acac4b3196/net/ipv4/tcp_minisocks.c#L788
 		if listenEP := h.listenEP; listenEP != nil && listenEP.acceptQueueIsFull() {
 			listenEP.stack.Stats().DroppedPackets.Increment()
+			return nil
+		}
+
+		// The SYN-ACK with the cookie can have negotiated other options than the
+		// SYN-ACK of this handshake. Replace them only now, because a SYN-ACK
+		// that is retransmitted after a dropped ACK must match the SYN-ACK of
+		// this handshake.
+		if cookieOpts != nil {
+			h.iss = s.ackNumber - 1
+			h.mss = cookieOpts.MSS
+			h.sndWndScale = cookieOpts.WS
+			h.sndWnd = s.window << max(cookieOpts.WS, 0)
+			h.ep.setTimestamp(*cookieOpts)
+			h.ep.setSACKPermitted(*cookieOpts)
+		}
+
+		// If the timestamp option is negotiated and the segment does
+		// not carry a timestamp option then the segment must be dropped
+		// as per https://tools.ietf.org/html/rfc7323#section-3.2.
+		if h.ep.SendTSOk && !s.parsedOptions.TS {
+			h.ep.stack.Stats().DroppedPackets.Increment()
 			return nil
 		}
 
