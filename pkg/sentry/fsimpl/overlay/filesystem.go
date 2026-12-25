@@ -37,7 +37,26 @@ func isWhiteout(stat *linux.Statx) bool {
 
 // DrainDentryCache implements vfs.FilesystemImpl.DrainDentryCache.
 func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
-	return linuxerr.EOPNOTSUPP
+	fs.evictAllCachedDentries(ctx)
+	drainLayer := func(vd vfs.VirtualDentry) error {
+		if !vd.Ok() {
+			return nil
+		}
+		err := vd.Mount().Filesystem().Impl().DrainDentryCache(ctx)
+		if linuxerr.Equals(linuxerr.EOPNOTSUPP, err) {
+			return nil
+		}
+		return err
+	}
+	if err := drainLayer(fs.opts.UpperRoot); err != nil {
+		return err
+	}
+	for _, lowerRoot := range fs.opts.LowerRoots {
+		if err := drainLayer(lowerRoot); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Sync implements vfs.FilesystemImpl.Sync.
@@ -73,9 +92,8 @@ func putDentrySlice(ds *[]*dentry) {
 	dentrySlicePool.Put(ds)
 }
 
-// renameMuRUnlockAndCheckDrop calls fs.renameMu.RUnlock(), then calls
-// dentry.checkDropLocked on all dentries in *dsp with fs.renameMu locked for
-// writing.
+// renameMuRUnlockAndCheckDrop calls fs.renameMu.RUnlock(), then reconciles
+// zero-reference dentries in *dsp via onZeroRefs.
 //
 // dsp is a pointer-to-pointer since defer evaluates its arguments immediately,
 // but dentry slices are allocated lazily, and it's much easier to say "defer
@@ -90,21 +108,10 @@ func (fs *filesystem) renameMuRUnlockAndCheckDrop(ctx context.Context, dsp **[]*
 		return
 	}
 	ds := **dsp
-	// Only go through calling dentry.checkDropLocked() (which requires
-	// re-locking renameMu) if we actually have any dentries with zero refs.
-	checkAny := false
-	for i := range ds {
-		if ds[i].refs.Load() == 0 {
-			checkAny = true
-			break
+	for _, d := range ds {
+		if d.refs.Load() == 0 {
+			d.onZeroRefs(ctx)
 		}
-	}
-	if checkAny {
-		fs.renameMu.NestedLock(idx)
-		for _, d := range ds {
-			d.checkDropLocked(ctx)
-		}
-		fs.renameMu.NestedUnlock(idx)
 	}
 	putDentrySlice(*dsp)
 }
@@ -116,8 +123,14 @@ func (fs *filesystem) renameMuUnlockAndCheckDrop(ctx context.Context, ds **[]*de
 		fs.renameMu.NestedUnlock(idx)
 		return
 	}
+	shouldEvict := false
 	for _, d := range **ds {
-		d.checkDropLocked(ctx)
+		if fs.checkDropLocked(ctx, d, false /* destroyParents */) {
+			shouldEvict = true
+		}
+	}
+	if shouldEvict {
+		fs.evictCachedDentriesLocked(ctx, false /* evictAll */)
 	}
 	fs.renameMu.NestedUnlock(idx)
 	putDentrySlice(*ds)
@@ -186,6 +199,9 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 //   - d.dirMu must be locked.
 func (fs *filesystem) getChildLocked(ctx context.Context, parent *dentry, name string, ds **[]*dentry) (*dentry, lookupLayer, error) {
 	if child, ok := parent.children[name]; ok {
+		if child.cached.Load() {
+			child.markCacheUsed()
+		}
 		return child, child.topLookupLayer(), nil
 	}
 	child, topLookupLayer, err := fs.lookupLocked(ctx, parent, name)
@@ -242,7 +258,7 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 		// The link count of the topmost lower file decides
 		// child.landlockLinked. Not all layers report it.
 		statMask := mask | linux.STATX_INO
-		if topLookupLayer == lookupLayerNone && !isUpper && fs.opts.UpperRoot.Ok() {
+		if topLookupLayer == lookupLayerNone && (isUpper || fs.opts.UpperRoot.Ok()) {
 			statMask |= linux.STATX_NLINK
 		}
 		stat, err := vfsObj.StatAt(ctx, fs.creds, childPop, &vfs.StatOptions{
@@ -314,7 +330,10 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 			child.devMajor = atomicbitops.FromUint32(stat.DevMajor)
 			child.devMinor = atomicbitops.FromUint32(stat.DevMinor)
 			child.ino = atomicbitops.FromUint64(stat.Ino)
-			child.landlockLinked = statMask&linux.STATX_NLINK != 0 && !isDir && stat.Mask&linux.STATX_NLINK != 0 && stat.Nlink > 1
+			child.landlockLinked = !isUpper && fs.opts.UpperRoot.Ok() && !isDir && stat.Mask&linux.STATX_NLINK != 0 && stat.Nlink > 1
+			if isUpper && !isDir && stat.Mask&linux.STATX_NLINK != 0 && stat.Nlink > 1 {
+				child.upperHardLinked.Store(true)
+			}
 		}
 
 		// For non-directory files, only the topmost layer that contains a file
@@ -612,7 +631,7 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, ct 
 		return err
 	}
 
-	parent.dirents = nil
+	parent.clearDirentsLocked()
 	ev := linux.IN_CREATE
 	if ct != createNonDirectory {
 		ev |= linux.IN_ISDIR
@@ -781,6 +800,7 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 			}
 			return err
 		}
+		old.upperHardLinked.Store(true)
 		old.watches.Notify(withDropList(ctx, ds), "", linux.IN_ATTRIB, 0 /* cookie */, vfs.InodeEvent, false /* unlinked */)
 		return nil
 	})
@@ -1054,6 +1074,7 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 		}); err != nil {
 			return nil, err
 		}
+		d.openDirFDs.Add(1)
 		return &fd.vfsfd, nil
 	}
 
@@ -1157,7 +1178,7 @@ func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.Resolving
 	// Finally construct the overlay FD. Below this point, we don't perform
 	// cleanup (the file was created successfully even if we can no longer open
 	// it for some reason).
-	parent.dirents = nil
+	parent.clearDirentsLocked()
 	// Like any layer open, the open of the new upper file needs the rights
 	// that fs's creator's domain grants. A denied open leaves the new file in
 	// place, so watchers are still told about it.
@@ -1573,8 +1594,16 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		// exchanged as well; the counts on each parent are unchanged.
 		oldParent.children[oldName] = replaced
 		newParent.children[newName] = renamed
-		oldParent.dirents = nil
-		newParent.dirents = nil
+		oldParent.clearDirentsLocked()
+		newParent.clearDirentsLocked()
+		if oldParent != newParent {
+			if renamed.isDir() {
+				renamed.clearDirentsWithClass(dirLockD1Replaced)
+			}
+			if replaced.isDir() {
+				replaced.clearDirentsWithClass(dirLockD1Replaced)
+			}
+		}
 		vfsObj.CommitRenameExchangeDentry(&handle, &renamed.vfsd, replacedVFSD)
 
 		// gVisor does not support redirect_dir, so merge directories must be
@@ -1619,7 +1648,10 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		ds = appendDentry(ds, replaced)
 	}
 	if oldParent != newParent {
-		newParent.dirents = nil
+		newParent.clearDirentsLocked()
+		if renamed.isDir() {
+			renamed.clearDirentsWithClass(dirLockD1Replaced)
+		}
 		// This can't drop the last reference on oldParent because one is held
 		// by oldParentVD, so lock recursion is impossible.
 		oldParent.DecRef(ctx)
@@ -1631,7 +1663,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		newParent.children = make(map[string]*dentry)
 	}
 	newParent.children[newName] = renamed
-	oldParent.dirents = nil
+	oldParent.clearDirentsLocked()
 	toDecRef = vfsObj.CommitRenameReplaceDentry(ctx, &handle, &renamed.vfsd, replacedVFSD)
 
 	// Determine if the renamed file exists on any lower layers of oldParent;
@@ -1799,12 +1831,12 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	delete(parent.children, name)
 	fs.releaseDirIno(child.dirInoHash)
 	ds = appendDentry(ds, child)
-	parent.dirents = nil
+	parent.clearDirentsLocked()
 	nctx := withDropList(ctx, &ds)
 	// Linux sends the parent's IN_DELETE|IN_ISDIR at rmdir() time, but
 	// defers the child's IN_DELETE_SELF/IN_IGNORED until the last ref is
 	// dropped. Emit the child notifications now only when no extra refs
-	// remain; otherwise defer to destroyLocked().
+	// remain; otherwise defer to destroyClaimedLocked().
 	if child.refs.Load() == 0 {
 		child.watches.HandleDeletion(nctx)
 	}
@@ -2129,7 +2161,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	}
 	ds = appendDentry(ds, child)
 	vfs.InotifyRemoveChild(withDropList(ctx, &ds), &child.watches, &parent.watches, name)
-	parent.dirents = nil
+	parent.clearDirentsLocked()
 	return nil
 }
 

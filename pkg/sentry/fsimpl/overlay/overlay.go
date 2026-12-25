@@ -28,6 +28,7 @@
 //		        *** "memmap.Mappable locks taken by Translate" below this point
 //		        dentry.dataMu
 //		      filesystem.ancestryMu
+//		      filesystem.cacheMu
 //		      vfs.Filesystem.landlockMu (taken by vfs.Filesystem.ShareLandlockObject)
 //
 // Locking dentry.dirMu in multiple dentries requires that parent dentries are
@@ -59,6 +60,29 @@ import (
 
 // Name is the default filesystem name.
 const Name = "overlay"
+
+// defaultMaxCachedDentries is the default maximum number of zero-reference
+// dentries retained in filesystem.cachedDentries.
+const defaultMaxCachedDentries = 1000
+
+// disableDentryCache disables per-mount overlay dentry caching when the
+// runtime configures a global --dcache budget (>= 0) across mounts.
+var disableDentryCache atomicbitops.Bool
+
+// SetDentryCacheDisabled enables or disables per-mount overlay dentry caching.
+// When a global --dcache budget is configured, overlay caching is disabled so
+// overlaid submounts cannot pin lower-layer dentries (and host control FDs on
+// directfs) outside the global cache budget.
+func SetDentryCacheDisabled(disabled bool) {
+	disableDentryCache.Store(disabled)
+}
+
+func defaultCacheLimit() uint64 {
+	if disableDentryCache.Load() {
+		return 0
+	}
+	return defaultMaxCachedDentries
+}
 
 // FilesystemType implements vfs.FilesystemType.
 //
@@ -178,6 +202,15 @@ type filesystem struct {
 	// analogous to Linux's super_block.s_stack_depth. stackDepth is immutable.
 	stackDepth int
 
+	// released is non-zero once Release has begun tearing down the filesystem.
+	// Placed with immutable mount-time fields away from cacheMu/cachedDentries
+	// to avoid false sharing on the DecRef fast path.
+	released atomicbitops.Uint32 `state:"nosave"`
+
+	// maxCachedDentries is the maximum number of dentries retained in
+	// cachedDentries. maxCachedDentries is immutable after mount.
+	maxCachedDentries uint64
+
 	// landlock maps the layer files that overlay files' Landlock identities
 	// follow to the overlay files' Landlock objects. See
 	// dentry.LandlockSlot.
@@ -205,6 +238,15 @@ type filesystem struct {
 	// if the filesystem of any layer detaches the LandlockObjects of deleted
 	// files before a checkpoint. landlockDetachDeleted is immutable.
 	landlockDetachDeleted bool
+
+	// cacheMu serializes cachedDentries, cachedDentriesLen, and dentry.cached
+	// transitions. It is never held across renameMu, dirMu, copyMu, or layer
+	// DecRef calls.
+	cacheMu cacheMutex `state:"nosave"`
+	// +checklocks:cacheMu
+	cachedDentries dentryList `state:"nosave"`
+	// +checklocks:cacheMu
+	cachedDentriesLen uint64 `state:"nosave"`
 
 	// restoredDentries holds live dentries decoded during state.Load until
 	// CompleteRestore drains it.
@@ -559,16 +601,17 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 
 	fs := &filesystem{
-		opts:            fsopts,
-		creds:           creds.Fork(),
-		xattrPrefix:     xattrPrefix,
-		xattrOpaque:     xattrPrefix + "opaque",
-		dirDevMinor:     dirDevMinor,
-		lowerDevMinors:  make(map[layerDevNumber]uint32),
-		dirInoCache:     make(map[layerDevNoAndIno]uint64),
-		maxFilenameLen:  linux.NAME_MAX,
-		stackDepth:      stackDepth,
-		creatorLandlock: creatorLandlock,
+		opts:              fsopts,
+		creds:             creds.Fork(),
+		xattrPrefix:       xattrPrefix,
+		xattrOpaque:       xattrPrefix + "opaque",
+		dirDevMinor:       dirDevMinor,
+		lowerDevMinors:    make(map[layerDevNumber]uint32),
+		dirInoCache:       make(map[layerDevNoAndIno]uint64),
+		maxFilenameLen:    linux.NAME_MAX,
+		stackDepth:        stackDepth,
+		creatorLandlock:   creatorLandlock,
+		maxCachedDentries: defaultCacheLimit(),
 	}
 	if fsopts.UpperRoot.Ok() {
 		fs.landlockDetachDeleted = layerDetachesDeleted(fsopts.UpperRoot)
@@ -768,6 +811,9 @@ func clonePrivateMount(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds
 
 // Release implements vfs.FilesystemImpl.Release.
 func (fs *filesystem) Release(ctx context.Context) {
+	fs.released.Store(1)
+	fs.evictAllCachedDentries(ctx)
+
 	vfsObj := fs.vfsfs.VirtualFilesystem()
 	vfsObj.PutAnonBlockDevMinor(fs.dirDevMinor)
 	for _, lowerDevMinor := range fs.lowerDevMinors {
@@ -880,7 +926,13 @@ type dentry struct {
 	// group, and POSIX ACLs of the file in the topmost layer (and
 	// therefore the overlay file as well), and are used for permission checks
 	// on this dentry. These fields are protected by copyMu.
-	mode       atomicbitops.Uint32
+	mode atomicbitops.Uint32
+
+	// cached is true if this dentry is currently linked into fs.cachedDentries.
+	// Transitions are serialized by fs.cacheMu and Dekker-paired with refs on
+	// the DecRef fast path.
+	cached atomicbitops.Bool `state:"nosave"`
+
 	accessACL  atomic.Pointer[vfs.PosixACL] `state:".(*vfs.PosixACL)"`
 	defaultACL atomic.Pointer[vfs.PosixACL] `state:".(*vfs.PosixACL)"`
 	uid        atomicbitops.Uint32
@@ -889,6 +941,22 @@ type dentry struct {
 	// copiedUp is 1 if this dentry has been copied-up (i.e. upperVD.Ok()) and
 	// 0 otherwise.
 	copiedUp atomicbitops.Uint32
+
+	// cacheUsed is the CLOCK second-chance reference bit for cachedDentries.
+	cacheUsed atomicbitops.Bool `state:"nosave"`
+
+	// upperHardLinked is true if this dentry may share an upper-layer inode
+	// with another overlay dentry (hard link). Such dentries are not retained
+	// in cachedDentries at zero references so metadata updates through one
+	// alias cannot leave stale cached metadata on another.
+	upperHardLinked atomicbitops.Bool
+
+	// openDirFDs is the number of open directoryFDs referencing this directory.
+	openDirFDs atomicbitops.Int32
+
+	// hasDirents is a best-effort atomic mirror of dirents != nil so DecRef
+	// can stay lock-free when no dirents are cached.
+	hasDirents atomicbitops.Bool `state:"nosave"`
 
 	// parent is the dentry corresponding to this dentry's parent directory.
 	// name is this dentry's name in parent. If this dentry is a filesystem
@@ -994,6 +1062,10 @@ type dentry struct {
 	// that lookups of files that no Landlock check visits cost nothing extra.
 	landlockLower atomic.Pointer[vfs.LandlockKeySlot] `state:"nosave"`
 	landlockUpper atomic.Pointer[vfs.LandlockKeySlot] `state:"nosave"`
+
+	// dentryEntry links d into fs.cachedDentries while d.cached is true.
+	// Protected by fs.cacheMu.
+	dentryEntry `state:"nosave"`
 }
 
 // newDentry creates a new dentry. The dentry initially has no references; it
@@ -1013,7 +1085,7 @@ func (fs *filesystem) newDentry() *dentry {
 // IncRef implements vfs.DentryImpl.IncRef.
 func (d *dentry) IncRef() {
 	// d.refs may be 0 if d.fs.renameMu is locked, which serializes against
-	// d.checkDropLocked().
+	// d.checkDropLocked() and evictCachedDentriesLocked().
 	r := d.refs.Add(1)
 	if d.LogRefs() {
 		refs.LogIncRef(d, r)
@@ -1046,56 +1118,339 @@ func (d *dentry) DecRef(ctx context.Context) {
 		refs.LogDecRef(d, r)
 	}
 	if r == 0 {
-		idx := d.fs.renameLockIndex()
-		d.fs.renameMu.NestedLock(idx)
-		d.checkDropLocked(ctx)
-		d.fs.renameMu.NestedUnlock(idx)
+		// Fast path: if d is already cached and still eligible to stay cached,
+		// avoid acquiring fs.cacheMu and fs.renameMu. Dekker-paired with
+		// removeFromCacheLocked (called under fs.cacheMu), which clears
+		// d.cached before rechecking d.refs or claiming d under renameMu.
+		if d.cached.Load() &&
+			d.fs.released.Load() == 0 &&
+			!d.vfsd.IsDead() &&
+			!d.vfsd.IsEvictable() &&
+			!d.upperHardLinked.Load() &&
+			!d.hasDirents.Load() &&
+			d.watches.Size() == 0 {
+			d.markCacheUsed()
+			return
+		}
+		d.onZeroRefs(ctx)
 	} else if r < 0 {
 		panic("overlay.dentry.DecRef() called without holding a reference")
 	}
 }
 
-func (d *dentry) decRefLocked(ctx context.Context) {
+// markCacheUsed sets the CLOCK second-chance bit without dirtying the cache
+// line when it is already set.
+//
+// +checkescape
+func (d *dentry) markCacheUsed() {
+	if !d.cacheUsed.Load() {
+		d.cacheUsed.Store(true)
+	}
+}
+
+// +checklocks:fs.renameMu
+func (fs *filesystem) decRefLocked(ctx context.Context, d *dentry, destroyParents bool) bool {
 	r := d.refs.Add(-1)
 	if d.LogRefs() {
 		refs.LogDecRef(d, r)
 	}
 	if r == 0 {
-		d.checkDropLocked(ctx)
+		return fs.checkDropLocked(ctx, d, destroyParents)
 	} else if r < 0 {
 		panic("overlay.dentry.decRefLocked() called without holding a reference")
 	}
+	return false
+}
+
+// insertIntoCacheLocked links an uncached dentry into fs.cachedDentries and
+// returns whether cachedDentriesLen now exceeds maxCachedDentries.
+//
+// +checklocks:fs.cacheMu
+// +checkescape
+func (fs *filesystem) insertIntoCacheLocked(d *dentry) bool {
+	if d.cached.Load() {
+		panic("overlay.filesystem.insertIntoCacheLocked() called on already cached dentry")
+	}
+	d.cacheUsed.Store(false)
+	fs.cachedDentries.PushFront(d)
+	fs.cachedDentriesLen++
+	d.cached.Store(true)
+	return fs.cachedDentriesLen > fs.maxCachedDentries
+}
+
+// removeFromCacheLocked removes d from fs.cachedDentries if present.
+//
+// +checklocks:fs.cacheMu
+// +checkescape
+func (fs *filesystem) removeFromCacheLocked(d *dentry) bool {
+	if !d.cached.Load() {
+		return false
+	}
+	fs.cachedDentries.Remove(d)
+	fs.cachedDentriesLen--
+	d.cached.Store(false)
+	return true
+}
+
+// rotateInCacheLocked gives a cached dentry a CLOCK second chance by clearing
+// its reference bit and moving it to the front of fs.cachedDentries.
+//
+// +checklocks:fs.cacheMu
+// +checkescape
+func (fs *filesystem) rotateInCacheLocked(d *dentry) {
+	if !d.cached.Load() {
+		panic("overlay.filesystem.rotateInCacheLocked() called on uncached dentry")
+	}
+	d.cacheUsed.Store(false)
+	fs.cachedDentries.Remove(d)
+	fs.cachedDentries.PushFront(d)
+}
+
+// canCacheLocked returns whether d (known to have refs == 0 and !IsDead())
+// should be retained in fs.cachedDentries.
+//
+// +checklocks:fs.cacheMu
+func (fs *filesystem) canCacheLocked(d *dentry) bool {
+	return fs.released.Load() == 0 &&
+		d.parent.Load() != nil &&
+		!d.vfsd.IsEvictable() &&
+		!d.upperHardLinked.Load() &&
+		fs.maxCachedDentries > 0
+}
+
+// tryCacheLocked caches d if it is eligible and returns (done, shouldEvict).
+// When done is false, d must be claimed and destroyed under fs.renameMu.
+//
+// +checklocks:fs.cacheMu
+func (fs *filesystem) tryCacheLocked(d *dentry) (done bool, shouldEvict bool) {
+	isDead := d.vfsd.IsDead()
+	if !isDead && d.watches.Size() > 0 {
+		removed := fs.removeFromCacheLocked(d)
+		if removed && d.refs.Load() == 0 && d.watches.Size() == 0 {
+			// Re-evaluate if the last watch dropped concurrently with removal.
+			return fs.tryCacheLocked(d)
+		}
+		return true, false
+	}
+	if !isDead && fs.canCacheLocked(d) {
+		if d.cached.Load() {
+			d.markCacheUsed()
+			return true, fs.cachedDentriesLen > fs.maxCachedDentries
+		}
+		return true, fs.insertIntoCacheLocked(d)
+	}
+	return false, false
+}
+
+// onZeroRefs reconciles a dentry whose reference count has reached 0 without
+// requiring the caller to hold fs.renameMu. Cacheable dentries are inserted
+// into fs.cachedDentries under fs.cacheMu alone; fs.renameMu is only acquired
+// when eviction or destruction is needed.
+//
+// Preconditions: the caller must not hold fs.renameMu or fs.cacheMu.
+func (d *dentry) onZeroRefs(ctx context.Context) {
+	fs := d.fs
+	if d.hasDirents.Load() {
+		dirIdx := d.dirLockIndex(dirLockD1)
+		d.dirMu.NestedLock(dirIdx)
+		if d.refs.Load() == 0 {
+			d.clearDirentsLocked()
+		}
+		d.dirMu.NestedUnlock(dirIdx)
+	}
+	// Fast path for monotonic non-cacheable states: skip fs.cacheMu (and avoid
+	// holding fs.cacheMu across d.vfsd.mu during delete/rename RPCs).
+	if fs.maxCachedDentries > 0 && fs.released.Load() == 0 && !d.vfsd.IsDead() && !d.vfsd.IsEvictable() && !d.upperHardLinked.Load() {
+		fs.cacheMu.Lock()
+		if d.refs.Load() != 0 {
+			fs.cacheMu.Unlock()
+			return
+		}
+		done, shouldEvict := fs.tryCacheLocked(d)
+		fs.cacheMu.Unlock()
+		if done {
+			if shouldEvict {
+				fs.evictCachedDentries(ctx, false /* evictAll */)
+			}
+			return
+		}
+	}
+
+	idx := fs.renameLockIndex()
+	fs.renameMu.NestedLock(idx)
+	if fs.checkDropLocked(ctx, d, false /* destroyParents */) {
+		fs.evictCachedDentriesLocked(ctx, false /* evictAll */)
+	}
+	fs.renameMu.NestedUnlock(idx)
 }
 
 // checkDropLocked should be called after d's reference count becomes 0 or it
-// becomes deleted.
+// becomes deleted. It returns true if cachedDentriesLen now exceeds
+// maxCachedDentries.
 //
-// Preconditions: d.fs.renameMu must be locked for writing.
-func (d *dentry) checkDropLocked(ctx context.Context) {
+// +checklocks:fs.renameMu
+func (fs *filesystem) checkDropLocked(ctx context.Context, d *dentry, destroyParents bool) bool {
 	// Dentries with a positive reference count must be retained. (The only way
 	// to obtain a reference on a dentry with zero references is via path
 	// resolution, which requires renameMu, so if d.refs is zero then it will
 	// remain zero while we hold renameMu for writing.) Dentries with a
 	// negative reference count have already been destroyed.
+	if fs.maxCachedDentries == 0 {
+		if d.refs.Load() != 0 {
+			return false
+		}
+		if !d.vfsd.IsDead() && d.watches.Size() > 0 {
+			return false
+		}
+		d.refs.Store(-1)
+		return fs.destroyClaimedLocked(ctx, d, destroyParents)
+	}
+
+	if d.refs.Load() == 0 && d.hasDirents.Load() {
+		d.clearDirentsWithClass(dirLockD1)
+	}
+	fs.cacheMu.Lock()
 	if d.refs.Load() != 0 {
-		return
+		fs.cacheMu.Unlock()
+		return false
 	}
 
-	// Make sure that we do not lose watches on dentries that have not been
-	// deleted. Note that overlayfs never calls VFS.InvalidateDentry(), so
-	// d.vfsd.IsDead() indicates that d was deleted.
-	if !d.vfsd.IsDead() && d.watches.Size() > 0 {
-		return
+	if !destroyParents {
+		if done, shouldEvict := fs.tryCacheLocked(d); done {
+			fs.cacheMu.Unlock()
+			return shouldEvict
+		}
+	} else if !d.vfsd.IsDead() && d.watches.Size() > 0 {
+		fs.removeFromCacheLocked(d)
+		fs.cacheMu.Unlock()
+		return false
 	}
 
-	// Refs is still zero; destroy it.
-	d.destroyLocked(ctx)
+	// Refs is still zero and d cannot be cached; claim and destroy it.
+	fs.removeFromCacheLocked(d)
+	d.refs.Store(-1)
+	fs.cacheMu.Unlock()
+	return fs.destroyClaimedLocked(ctx, d, destroyParents)
 }
 
-// destroyLocked destroys the dentry.
+// evictCachedDentries acquires fs.renameMu for writing and evicts dentries
+// from fs.cachedDentries until cachedDentriesLen <= maxCachedDentries (or
+// until empty when evictAll is true).
+func (fs *filesystem) evictCachedDentries(ctx context.Context, evictAll bool) {
+	idx := fs.renameLockIndex()
+	fs.renameMu.NestedLock(idx)
+	fs.evictCachedDentriesLocked(ctx, evictAll)
+	fs.renameMu.NestedUnlock(idx)
+}
+
+// evictAllCachedDentries drains all zero-reference entries from
+// fs.cachedDentries.
+func (fs *filesystem) evictAllCachedDentries(ctx context.Context) {
+	fs.evictCachedDentries(ctx, true /* evictAll */)
+}
+
+// evictCachedDentriesLocked runs a second-chance (CLOCK) sweep over
+// fs.cachedDentries, scrubbing revived entries and evicting victims until
+// cachedDentriesLen <= maxCachedDentries (or empty when evictAll is true).
+//
+// +checklocks:fs.renameMu
+func (fs *filesystem) evictCachedDentriesLocked(ctx context.Context, evictAll bool) {
+	const maxEvictBatch = 64
+	var victims [maxEvictBatch]*dentry
+
+	// Amortize exclusive renameMu acquisitions on scans exceeding
+	// maxCachedDentries by evicting a small batch when maxCachedDentries >= 16.
+	// Smaller limits evict down to maxCachedDentries exactly.
+	target := uint64(0)
+	if !evictAll {
+		batch := min(uint64(maxEvictBatch), fs.maxCachedDentries/16)
+		if batch < 1 {
+			batch = 1
+		}
+		target = fs.maxCachedDentries - (batch - 1)
+	}
+
+	firstPass := true
+	for {
+		nVictims := 0
+		var rotations, maxRotations uint64
+		maxRotationsSet := false
+
+		fs.cacheMu.Lock()
+		for nVictims < len(victims) {
+			if !evictAll {
+				if firstPass && nVictims == 0 && fs.cachedDentriesLen <= fs.maxCachedDentries {
+					break
+				}
+				if fs.cachedDentriesLen <= target && (!firstPass || nVictims > 0) {
+					break
+				}
+				if !firstPass && fs.cachedDentriesLen <= fs.maxCachedDentries {
+					break
+				}
+				if !maxRotationsSet {
+					maxRotations = fs.cachedDentriesLen
+					maxRotationsSet = true
+				}
+			}
+			victim := fs.cachedDentries.Back()
+			if victim == nil {
+				break
+			}
+			if victim.refs.Load() != 0 {
+				fs.removeFromCacheLocked(victim)
+				// Recheck after clearing victim.cached to close the Dekker
+				// window against a concurrent DecRef fast path. Since renameMu
+				// is locked for writing, refs cannot transition 0 -> 1 here.
+				if victim.refs.Load() != 0 {
+					continue
+				}
+				// Dekker window fired: victim is already unlinked with
+				// refs == 0. Claim and destroy directly without rotating.
+				if !victim.vfsd.IsDead() && victim.watches.Size() > 0 {
+					continue
+				}
+				victim.refs.Store(-1)
+				victims[nVictims] = victim
+				nVictims++
+				rotations = 0
+				maxRotationsSet = false
+				continue
+			}
+			isDead := victim.vfsd.IsDead()
+			if !isDead && victim.watches.Size() > 0 {
+				fs.removeFromCacheLocked(victim)
+				continue
+			}
+			if !evictAll && rotations < maxRotations && victim.cacheUsed.Load() && !isDead && fs.canCacheLocked(victim) {
+				fs.rotateInCacheLocked(victim)
+				rotations++
+				continue
+			}
+			fs.removeFromCacheLocked(victim)
+			victim.refs.Store(-1)
+			victims[nVictims] = victim
+			nVictims++
+			rotations = 0
+			maxRotationsSet = false
+		}
+		fs.cacheMu.Unlock()
+
+		if nVictims == 0 {
+			return
+		}
+		for i := 0; i < nVictims; i++ {
+			fs.destroyClaimedLocked(ctx, victims[i], evictAll /* destroyParents */)
+			victims[i] = nil
+		}
+		firstPass = false
+	}
+}
+
+// destroyLocked claims and destroys an unpublished dentry with refs == 0.
 //
 // Preconditions:
-//   - d.fs.renameMu must be locked for writing.
+//   - d has not been published (d.parent == nil, !d.cached).
 //   - d.refs == 0.
 func (d *dentry) destroyLocked(ctx context.Context) {
 	switch d.refs.Load() {
@@ -1107,7 +1462,27 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 	default:
 		panic("overlay.dentry.destroyLocked() called with references on the dentry")
 	}
+	if d.parent.Load() != nil {
+		panic("overlay.dentry.destroyLocked() called on published dentry")
+	}
+	if d.upperVD.Ok() {
+		d.upperVD.DecRef(ctx)
+	}
+	for _, lowerVD := range d.lowerVDs {
+		lowerVD.DecRef(ctx)
+	}
+	d.watches.HandleDeletion(ctx)
+	refs.Unregister(d)
+}
 
+// destroyClaimedLocked destroys a dentry that has already been removed from
+// fs.cachedDentries and marked refs == -1. It returns whether dropping the
+// parent reference caused cachedDentriesLen to exceed maxCachedDentries.
+//
+// Preconditions: d.refs == -1 and !d.cached.
+//
+// +checklocks:fs.renameMu
+func (fs *filesystem) destroyClaimedLocked(ctx context.Context, d *dentry, destroyParents bool) bool {
 	if d.upperVD.Ok() {
 		d.upperVD.DecRef(ctx)
 	}
@@ -1117,6 +1492,7 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 
 	d.watches.HandleDeletion(ctx)
 
+	shouldEvict := false
 	if parent := d.parent.Load(); parent != nil {
 		dirIdx := parent.dirLockIndex(dirLockD1)
 		parent.dirMu.NestedLock(dirIdx)
@@ -1125,10 +1501,11 @@ func (d *dentry) destroyLocked(ctx context.Context) {
 		}
 		parent.dirMu.NestedUnlock(dirIdx)
 		// Drop the reference held by d on its parent without recursively
-		// locking d.fs.renameMu.
-		parent.decRefLocked(ctx)
+		// locking fs.renameMu.
+		shouldEvict = fs.decRefLocked(ctx, parent, destroyParents)
 	}
 	refs.Unregister(d)
+	return shouldEvict
 }
 
 // RefType implements refs.CheckedObject.Type.
@@ -1326,10 +1703,7 @@ func (d *dentry) OnZeroWatches(ctx context.Context) {
 		*ds = appendDentry(*ds, d)
 		return
 	}
-	idx := d.fs.renameLockIndex()
-	d.fs.renameMu.NestedLock(idx)
-	d.checkDropLocked(ctx)
-	d.fs.renameMu.NestedUnlock(idx)
+	d.onZeroRefs(ctx)
 }
 
 // iterLayers invokes yield on each layer comprising d, from top to bottom. If

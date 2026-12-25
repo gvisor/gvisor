@@ -129,6 +129,32 @@ func (fd *directoryFD) lockIndex() directoryFDlockNameIndex {
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *directoryFD) Release(ctx context.Context) {
+	d := fd.dentry()
+	if d.openDirFDs.Add(-1) == 0 && d.hasDirents.Load() {
+		dirIdx := d.dirLockIndex(dirLockD1)
+		d.dirMu.NestedLock(dirIdx)
+		if d.openDirFDs.Load() == 0 {
+			d.clearDirentsLocked()
+		}
+		d.dirMu.NestedUnlock(dirIdx)
+	}
+}
+
+// clearDirentsLocked drops cached directory entries for d without mutating any
+// slice already snapshotted by an open directoryFD.
+//
+// Preconditions: d.dirMu must be locked for writing.
+func (d *dentry) clearDirentsLocked() {
+	d.dirents = nil
+	d.direntsCopiedUp = false
+	d.hasDirents.Store(false)
+}
+
+func (d *dentry) clearDirentsWithClass(class dirlockNameIndex) {
+	dirIdx := d.dirLockIndex(class)
+	d.dirMu.NestedLock(dirIdx)
+	d.clearDirentsLocked()
+	d.dirMu.NestedUnlock(dirIdx)
 }
 
 // IterDirents implements vfs.FileDescriptionImpl.IterDirents.
@@ -291,6 +317,7 @@ func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 	// Cache dirents for future directoryFDs.
 	d.dirents = dirents
 	d.direntsCopiedUp = copiedUp
+	d.hasDirents.Store(true)
 	return dirents, nil
 }
 
