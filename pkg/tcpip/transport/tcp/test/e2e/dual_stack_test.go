@@ -298,15 +298,10 @@ func testV4Accept(t *testing.T, c *context.Context) {
 	nep, _, err := c.EP.Accept(nil)
 	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
 		// Wait for connection to be established.
-		select {
-		case <-ch:
-			nep, _, err = c.EP.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %v", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
+		<-ch
+		nep, _, err = c.EP.Accept(nil)
+		if err != nil {
+			t.Fatalf("Accept failed: %v", err)
 		}
 	}
 
@@ -434,15 +429,10 @@ func TestV6AcceptOnV6(t *testing.T) {
 	_, _, err := c.EP.Accept(&addr)
 	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
 		// Wait for connection to be established.
-		select {
-		case <-ch:
-			_, _, err = c.EP.Accept(&addr)
-			if err != nil {
-				t.Fatalf("Accept failed: %v", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
+		<-ch
+		_, _, err = c.EP.Accept(&addr)
+		if err != nil {
+			t.Fatalf("Accept failed: %v", err)
 		}
 	}
 
@@ -521,15 +511,10 @@ func testV4ListenClose(t *testing.T, c *context.Context) {
 	nep, _, err := c.EP.Accept(nil)
 	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
 		// Wait for connection to be established.
-		select {
-		case <-ch:
-			nep, _, err = c.EP.Accept(nil)
-			if err != nil {
-				t.Fatalf("Accept failed: %v", err)
-			}
-
-		case <-time.After(10 * time.Second):
-			t.Fatalf("Timed out waiting for accept")
+		<-ch
+		nep, _, err = c.EP.Accept(nil)
+		if err != nil {
+			t.Fatalf("Accept failed: %v", err)
 		}
 	}
 	nep.Close()

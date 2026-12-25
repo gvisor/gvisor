@@ -1122,11 +1122,11 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 			s.schedulePTO()
 		} else if !s.resendTimer.enabled() {
 			s.probeTimer.disable()
-			if s.Outstanding > 0 {
-				// Enable the resend timer if it's not enabled yet and there is
-				// outstanding data.
-				s.resendTimer.enable(s.RTO)
-			}
+			// Enable the resend timer if it's not enabled yet. Outstanding
+			// estimates the segments in flight and can be 0 while data is
+			// unacknowledged, so do not use it to decide whether to arm the
+			// timer.
+			s.resendTimer.enable(s.RTO)
 		}
 	}
 }

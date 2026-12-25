@@ -33,7 +33,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
-	"gvisor.dev/gvisor/pkg/test/testutil"
 )
 
 const (
@@ -428,7 +427,7 @@ func TestSACKRecovery(t *testing.T) {
 	//
 	// We increase the MTU by e2e.MaxTCPOptionSize bytes to account for SACK
 	// and Timestamp options.
-	c := context.NewWithProbe(t, uint32(header.TCPMinimumSize+header.IPv4MinimumSize+e2e.MaxTCPOptionSize+maxPayload), probe)
+	c := e2e.NewManualContext(t, uint32(header.TCPMinimumSize+header.IPv4MinimumSize+e2e.MaxTCPOptionSize+maxPayload), probe)
 	defer c.Cleanup()
 
 	e2e.SetStackSACKPermitted(t, c, true)
@@ -465,7 +464,7 @@ func TestSACKRecovery(t *testing.T) {
 		// acknowledge any of them just yet, so that we can measure the
 		// congestion window.
 		for j := 0; j < expected; j++ {
-			c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, tsOptionSize)
+			c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, maxPayload, tsOptionSize)
 			bytesRead += maxPayload
 		}
 
@@ -485,9 +484,9 @@ func TestSACKRecovery(t *testing.T) {
 	}
 
 	// Receive the retransmitted packet.
-	c.ReceiveAndCheckPacketWithOptions(data, rtxOffset, maxPayload, tsOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, rtxOffset, maxPayload, tsOptionSize)
 
-	metricPollFn := func() error {
+	checkMetrics := func() error {
 		tcpStats := c.Stack().Stats().TCP
 		stats := []struct {
 			stat *tcpip.StatCounter
@@ -507,7 +506,8 @@ func TestSACKRecovery(t *testing.T) {
 		return nil
 	}
 
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 
@@ -557,22 +557,22 @@ func TestSACKRecovery(t *testing.T) {
 	// rtxOffset will be considered lost due to the SACK blocks sent.
 	// Receive the retransmit due to partial ack.
 
-	c.ReceiveAndCheckPacketWithOptions(data, rtxOffset, maxPayload, tsOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, rtxOffset, maxPayload, tsOptionSize)
 	// Receive the 2 extra packets that should have been retransmitted as
 	// those should be considered lost and immediately retransmitted based
 	// on the SACK information in the previous ACK sent above.
 	for i := 0; i < 2; i++ {
-		c.ReceiveAndCheckPacketWithOptions(data, rtxOffset+maxPayload*(i+1), maxPayload, tsOptionSize)
+		c.ReceiveNowAndCheckPacketWithOptions(data, rtxOffset+maxPayload*(i+1), maxPayload, tsOptionSize)
 	}
 
 	// Now we should get 9 more new unsent packets as the cwnd is 323 and
 	// outstanding is 311.
 	for i := 0; i < 9; i++ {
-		c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, tsOptionSize)
+		c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, maxPayload, tsOptionSize)
 		bytesRead += maxPayload
 	}
 
-	metricPollFn = func() error {
+	checkMetrics = func() error {
 		// In SACK recovery only the first segment is fast retransmitted when
 		// entering recovery.
 		if got, want := c.Stack().Stats().TCP.FastRetransmit.Value(), uint64(1); got != want {
@@ -592,7 +592,8 @@ func TestSACKRecovery(t *testing.T) {
 		}
 		return nil
 	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 
@@ -613,7 +614,7 @@ func TestSACKRecovery(t *testing.T) {
 		// acknowledge any of them just yet, so that we can measure the
 		// congestion window.
 		for j := 0; j < expected; j++ {
-			c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, tsOptionSize)
+			c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, maxPayload, tsOptionSize)
 			bytesRead += maxPayload
 		}
 		// Check we don't receive any more packets on this iteration.
@@ -643,7 +644,7 @@ func TestSACKRecovery(t *testing.T) {
 func TestRecoveryEntry(t *testing.T) {
 	for _, algorithm := range []string{"reno", "cubic"} {
 		t.Run(algorithm, func(t *testing.T) {
-			c := context.New(t, uint32(mtu))
+			c := e2e.NewManualContext(t, mtu, nil /* probe */)
 			defer c.Cleanup()
 
 			cc := tcpip.CongestionControlOption(algorithm)
@@ -670,9 +671,9 @@ func TestRecoveryEntry(t *testing.T) {
 			c.SendAckWithSACK(seq, maxPayload, []header.SACKBlock{{p3Start, p3End}, {p4Start, p4End}, {p5Start, p5End}})
 
 			// Expect #2 to be retransmitted.
-			c.ReceiveAndCheckPacketWithOptions(data, maxPayload, maxPayload, tsOptionSize)
+			c.ReceiveNowAndCheckPacketWithOptions(data, maxPayload, maxPayload, tsOptionSize)
 
-			metricPollFn := func() error {
+			checkMetrics := func() error {
 				tcpStats := c.Stack().Stats().TCP
 				stats := []struct {
 					stat *tcpip.StatCounter
@@ -694,7 +695,8 @@ func TestRecoveryEntry(t *testing.T) {
 				}
 				return nil
 			}
-			if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+			c.DrainProcessors()
+			if err := checkMetrics(); err != nil {
 				t.Error(err)
 			}
 
@@ -709,7 +711,7 @@ func TestRecoveryEntry(t *testing.T) {
 			var sackBlocks []header.SACKBlock
 			bytesRead := numPackets * maxPayload
 			for i := 0; i < 4; i++ {
-				c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, tsOptionSize)
+				c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, maxPayload, tsOptionSize)
 				if i > 0 {
 					pStart := c.IRS.Add(1 + seqnum.Size(bytesRead))
 					sackBlocks = append(sackBlocks, header.SACKBlock{pStart, pStart.Add(maxPayload)})
@@ -725,7 +727,7 @@ func TestRecoveryEntry(t *testing.T) {
 			c.ReceiveAndCheckPacketWithOptions(data, 5*maxPayload, maxPayload, tsOptionSize)
 			c.SendAck(seq, bytesRead)
 
-			metricPollFn = func() error {
+			checkMetrics = func() error {
 				tcpStats := c.Stack().Stats().TCP
 				stats := []struct {
 					stat *tcpip.StatCounter
@@ -747,7 +749,8 @@ func TestRecoveryEntry(t *testing.T) {
 				}
 				return nil
 			}
-			if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+			c.DrainProcessors()
+			if err := checkMetrics(); err != nil {
 				t.Error(err)
 			}
 
@@ -756,7 +759,7 @@ func TestRecoveryEntry(t *testing.T) {
 			if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
 				t.Fatalf("Write after recovery: %s", err)
 			}
-			c.ReceiveAndCheckPacketWithOptions(data, bytesRead, maxPayload, tsOptionSize)
+			c.ReceiveNowAndCheckPacketWithOptions(data, bytesRead, maxPayload, tsOptionSize)
 			c.SendAck(seq, len(data))
 		})
 	}
@@ -765,7 +768,7 @@ func TestRecoveryEntry(t *testing.T) {
 func verifySpuriousRecoveryMetric(t *testing.T, c *context.Context, numSpuriousRecovery, numSpuriousRTO uint64) {
 	t.Helper()
 
-	metricPollFn := func() error {
+	checkMetrics := func() error {
 		tcpStats := c.Stack().Stats().TCP
 		stats := []struct {
 			stat *tcpip.StatCounter
@@ -783,7 +786,8 @@ func verifySpuriousRecoveryMetric(t *testing.T, c *context.Context, numSpuriousR
 		return nil
 	}
 
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+	c.DrainProcessors()
+	if err := checkMetrics(); err != nil {
 		t.Error(err)
 	}
 }
@@ -840,12 +844,9 @@ func testSpuriousRecoveryWithRTO(t *testing.T, timestamps bool, ackOptions func(
 	// Only one data ACK is injected. The probe runs after the sender processes it.
 	observed := make(chan *tcp.TCPEndpointState, 1)
 	probe := func(s *tcp.TCPEndpointState) {
-		select {
-		case observed <- s:
-		default:
-		}
+		e2e.TrySend(observed, s)
 	}
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	e2e.SetStackSACKPermitted(t, c, true)
@@ -865,7 +866,7 @@ func testSpuriousRecoveryWithRTO(t *testing.T, timestamps bool, ackOptions func(
 		if n, err := c.EP.Write(bytes.NewReader(piece), tcpip.WriteOptions{}); err != nil || n != int64(len(piece)) {
 			t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(piece))
 		}
-		b := c.GetPacket()
+		b := c.GetPacketNow()
 		defer b.Release()
 		tcpHdr := header.TCP(header.IPv4(b.AsSlice()).Payload())
 		if got := len(tcpHdr.Payload()); got != len(piece) {
@@ -905,19 +906,15 @@ func testSpuriousRecoveryWithRTO(t *testing.T, timestamps bool, ackOptions func(
 		RcvWnd:  30000,
 		TCPOpts: options,
 	})
-	select {
-	case s := <-observed:
-		if got := s.Sender.SndUna; got != ack {
-			t.Fatalf("probe SndUna = %d, want ACK %d", got, ack)
-		}
-		if wantSpurious && s.Sender.RetransmitTS == 0 {
-			t.Error("RetransmitTS was not recorded")
-		}
-		if got := s.Sender.SpuriousRecovery; got != wantSpurious {
-			t.Errorf("SpuriousRecovery = %t, want %t", got, wantSpurious)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for the ACK probe")
+	s := e2e.ProbeResult(t, c, observed)
+	if got := s.Sender.SndUna; got != ack {
+		t.Fatalf("probe SndUna = %d, want ACK %d", got, ack)
+	}
+	if wantSpurious && s.Sender.RetransmitTS == 0 {
+		t.Error("RetransmitTS was not recorded")
+	}
+	if got := s.Sender.SpuriousRecovery; got != wantSpurious {
+		t.Errorf("SpuriousRecovery = %t, want %t", got, wantSpurious)
 	}
 	want := uint64(0)
 	if wantSpurious {
@@ -968,7 +965,7 @@ func TestEifelRetransmissionTimestamps(t *testing.T) {
 			}
 			readTS := func(offset uint32) uint32 {
 				t.Helper()
-				v := c.GetPacket()
+				v := c.GetPacketNow()
 				defer v.Release()
 				h := header.TCP(header.IPv4(v.AsSlice()).Payload())
 				checkReceivedPacket(t, c, h, offset, v, data)
@@ -1007,8 +1004,7 @@ func TestEifelRetransmissionTimestamps(t *testing.T) {
 			peer.SendPacket(nil, timestampOption(peer.TSVal+1, echo))
 			// Drain the ACK before reading the counter, whether or not TCP sends
 			// another packet in response.
-			c.Stack().Pause()
-			c.Stack().Resume()
+			c.DrainProcessors()
 			if got := c.Stack().Stats().TCP.SpuriousRTORecovery.Value(); got != want {
 				t.Errorf("original %d, repair %d, echo %d: spurious RTOs = %d, want %d", original, repair, echo, got, want)
 			}
@@ -1018,7 +1014,7 @@ func TestEifelRetransmissionTimestamps(t *testing.T) {
 
 func TestSACKDetectSpuriousRecoveryWithDupACK(t *testing.T) {
 	numAck := 0
-	probeDone := make(chan struct{})
+	probeDone := make(chan struct{}, 1)
 	probe := func(s *tcp.TCPEndpointState) {
 		if numAck < 3 {
 			numAck++
@@ -1026,15 +1022,15 @@ func TestSACKDetectSpuriousRecoveryWithDupACK(t *testing.T) {
 		}
 
 		if s.Sender.RetransmitTS == 0 {
-			t.Fatalf("RetransmitTS did not get updated, got: 0 want > 0")
+			t.Errorf("RetransmitTS did not get updated, got: 0 want > 0")
 		}
 		if !s.Sender.SpuriousRecovery {
-			t.Fatalf("Spurious recovery was not detected")
+			t.Errorf("Spurious recovery was not detected")
 		}
-		close(probeDone)
+		e2e.TrySend(probeDone, struct{}{})
 	}
 
-	c := context.NewWithProbe(t, uint32(mtu), probe)
+	c := e2e.NewManualContext(t, mtu, probe)
 	defer c.Cleanup()
 
 	e2e.SetStackSACKPermitted(t, c, true)
@@ -1054,7 +1050,7 @@ func TestSACKDetectSpuriousRecoveryWithDupACK(t *testing.T) {
 	var options []byte
 	var bytesRead uint32
 	for i := 0; i < numPackets; i++ {
-		b := c.GetPacket()
+		b := c.GetPacketNow()
 		defer b.Release()
 		tcpHdr := header.TCP(header.IPv4(b.AsSlice()).Payload())
 		checkReceivedPacket(t, c, tcpHdr, bytesRead, b, data)
@@ -1081,7 +1077,7 @@ func TestSACKDetectSpuriousRecoveryWithDupACK(t *testing.T) {
 	c.SendAck(seq, 0 /* bytesReceived */)
 
 	// Receive the retransmitted packet after three duplicate ACKs.
-	c.ReceiveAndCheckPacketWithOptions(data, 0, maxPayload, tsOptionSize)
+	c.ReceiveNowAndCheckPacketWithOptions(data, 0, maxPayload, tsOptionSize)
 
 	info := tcpip.TCPInfoOption{}
 	if err := c.EP.GetSockOpt(&info); err != nil {
@@ -1104,15 +1100,13 @@ func TestSACKDetectSpuriousRecoveryWithDupACK(t *testing.T) {
 		TCPOpts: options,
 	})
 
-	// Wait for the probe function to finish processing the
-	// ACK before the test completes.
-	<-probeDone
+	e2e.ProbeResult(t, c, probeDone)
 
 	verifySpuriousRecoveryMetric(t, c, 1 /* numSpuriousRecovery */, 0 /* numSpuriousRTO */)
 }
 
 func TestNoSpuriousRecoveryWithDSACK(t *testing.T) {
-	c := context.New(t, uint32(mtu))
+	c := e2e.NewManualContext(t, mtu, nil /* probe */)
 	defer c.Cleanup()
 	e2e.SetStackSACKPermitted(t, c, true)
 	e2e.CreateConnectedWithSACKAndTS(c)
@@ -1171,8 +1165,7 @@ func TestSACKRetransmissionTimer(t *testing.T) {
 	}
 	ack := func(blocks ...header.SACKBlock) {
 		c.SendAckWithSACK(peer.NextSeqNum, mss, blocks)
-		c.Stack().Pause()
-		c.Stack().Resume()
+		c.DrainProcessors()
 	}
 	block := func(start, end int) header.SACKBlock {
 		return header.SACKBlock{

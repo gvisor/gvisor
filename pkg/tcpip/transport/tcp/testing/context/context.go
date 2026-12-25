@@ -19,6 +19,8 @@ package context
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net/netip"
 	"testing"
 	"time"
@@ -28,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
+	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
@@ -135,6 +138,13 @@ type Options struct {
 	// Clock that is used by Stack.
 	Clock tcpip.Clock
 
+	// AckDelay is the time that the peer waits before it sends each ACK. It
+	// needs a manual clock.
+	AckDelay time.Duration
+
+	// SecureRNG, if not nil, is the stack's secure random number generator.
+	SecureRNG io.Reader
+
 	// Probe is a probe function to attach to the stack.
 	Probe tcp.TCPProbeFunc
 
@@ -163,6 +173,9 @@ type Context struct {
 	t      *testing.T
 	linkEP *channel.Endpoint
 	s      *stack.Stack
+	clock  tcpip.Clock
+
+	ackDelay time.Duration
 
 	// IRS holds the initial sequence number in the SYN sent by endpoint in
 	// case of an active connect or the sequence number sent by the endpoint
@@ -222,10 +235,14 @@ func NewWithOpts(t *testing.T, opts Options) *Context {
 	if opts.MTU == 0 {
 		panic("MTU must be greater than 0")
 	}
+	if _, ok := opts.Clock.(*faketime.ManualClock); opts.AckDelay != 0 && !ok {
+		t.Fatal("AckDelay needs a manual clock")
+	}
 
 	stackOpts := stack.Options{
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolProbe(opts.Probe)},
 		Clock:              opts.Clock,
+		SecureRNG:          opts.SecureRNG,
 	}
 	if opts.EnableV4 {
 		stackOpts.NetworkProtocols = append(stackOpts.NetworkProtocols, ipv4.NewProtocol)
@@ -324,9 +341,86 @@ func NewWithOpts(t *testing.T, opts Options) *Context {
 	return &Context{
 		t:           t,
 		s:           s,
+		clock:       opts.Clock,
+		ackDelay:    opts.AckDelay,
 		linkEP:      ep,
 		WindowScale: uint8(tcp.FindWndScale(recvBufferSize)),
 	}
+}
+
+// DrainProcessors returns after the TCP processors have handled every queued
+// segment. If the clock is a manual clock, DrainProcessors also waits for the
+// timers that are due now, and for the segments that those timers queue.
+//
+// DrainProcessors does not handle the segments of an endpoint that is held with
+// LockUser; UnlockUser handles them. It pauses the stack, which drops the
+// pending probes of a restored stack.
+func (c *Context) DrainProcessors() {
+	c.s.Pause()
+	c.s.Resume()
+	if clock, ok := c.clock.(*faketime.ManualClock); ok {
+		clock.Advance(0)
+		c.s.Pause()
+		c.s.Resume()
+	}
+}
+
+// PacketQueued reports whether the stack has written a packet that the test
+// has not read.
+func (c *Context) PacketQueued() bool {
+	return c.linkEP.NumQueued() > 0
+}
+
+// AdvanceUntil advances the manual clock in 10ms steps until cond returns nil.
+// Before each call to cond, the TCP processors handle every queued segment.
+// AdvanceUntil fails the test if cond is not met within a minute of clock
+// time.
+func (c *Context) AdvanceUntil(cond func() error) {
+	c.t.Helper()
+	if _, ok := c.clock.(*faketime.ManualClock); !ok {
+		c.t.Fatal("AdvanceUntil needs a manual clock")
+	}
+	const step = 10 * time.Millisecond
+	const limit = time.Minute
+	for elapsed := time.Duration(0); ; elapsed += step {
+		c.DrainProcessors()
+		err := cond()
+		if err == nil {
+			return
+		}
+		if elapsed >= limit {
+			c.t.Fatalf("after %s: %s", limit, err)
+		}
+		c.Wait(step)
+	}
+}
+
+// waitForPacket advances a manual clock until the stack sends a packet. With
+// another clock, it does nothing.
+func (c *Context) waitForPacket() {
+	c.t.Helper()
+	if _, ok := c.clock.(*faketime.ManualClock); !ok {
+		return
+	}
+	c.AdvanceUntil(func() error {
+		if !c.PacketQueued() {
+			return fmt.Errorf("no packet was sent")
+		}
+		return nil
+	})
+}
+
+// Wait lets d pass on the stack's clock. If the clock is a manual clock, Wait
+// first lets the TCP processors handle every queued segment, then advances the
+// clock by d.
+func (c *Context) Wait(d time.Duration) {
+	clock, ok := c.clock.(*faketime.ManualClock)
+	if !ok {
+		time.Sleep(d)
+		return
+	}
+	c.DrainProcessors()
+	clock.Advance(d)
 }
 
 // Cleanup closes the context endpoint if required.
@@ -352,35 +446,43 @@ func (c *Context) Stack() *stack.Stack {
 	return c.s
 }
 
-// CheckNoPacketTimeout verifies that no packet is received during the time
-// specified by wait.
+// CheckNoPacketTimeout lets wait pass on the stack's clock, then fails the
+// test with errMsg if the stack has sent a packet.
 func (c *Context) CheckNoPacketTimeout(errMsg string, wait time.Duration) {
 	c.t.Helper()
+	c.Wait(wait)
+	c.CheckNoPacketNow(errMsg)
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), wait)
-	defer cancel()
-	if pkt := c.linkEP.ReadContext(ctx); pkt != nil {
+// CheckNoPacketNow lets the TCP processors handle every queued segment, then
+// fails the test with errMsg if the stack has sent a packet.
+func (c *Context) CheckNoPacketNow(errMsg string) {
+	c.t.Helper()
+	c.DrainProcessors()
+	if pkt := c.linkEP.Read(); pkt != nil {
 		pkt.DecRef()
 		c.t.Fatal(errMsg)
 	}
 }
 
-// CheckNoPacket verifies that no packet is received for 1 second.
+// CheckNoPacket is CheckNoPacketTimeout with a wait of 1 second.
 func (c *Context) CheckNoPacket(errMsg string) {
+	c.t.Helper()
 	c.CheckNoPacketTimeout(errMsg, 1*time.Second)
 }
 
-// GetPacketWithTimeout reads a packet from the link layer endpoint and verifies
+// GetPacket waits for a packet from the link layer endpoint and verifies
 // that it is an IPv4 packet with the expected source and destination
-// addresses. If no packet is received in the specified timeout it will return
-// nil.
-func (c *Context) GetPacketWithTimeout(timeout time.Duration) *buffer.View {
+// addresses. If the clock is a manual clock, GetPacket advances it until the
+// stack sends a packet, so the packet can be a retransmission that a timer
+// sent. Use GetPacketNow for a packet that the stack must send immediately.
+func (c *Context) GetPacket() *buffer.View {
 	c.t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	pkt := c.linkEP.ReadContext(ctx)
+	c.waitForPacket()
+	pkt := c.linkEP.ReadContext(context.Background())
 	if pkt == nil {
+		c.t.Fatalf("Packet wasn't written out")
 		return nil
 	}
 	defer pkt.DecRef()
@@ -388,19 +490,23 @@ func (c *Context) GetPacketWithTimeout(timeout time.Duration) *buffer.View {
 	return c.packetView(pkt)
 }
 
-// GetPacket reads a packet from the link layer endpoint and verifies
-// that it is an IPv4 packet with the expected source and destination
-// addresses.
-func (c *Context) GetPacket() *buffer.View {
+// GetPacketNow is like GetPacket, but it does not change the clock. It lets
+// the TCP processors handle every queued segment, then fails the test if the
+// stack has not sent a packet.
+func (c *Context) GetPacketNow() *buffer.View {
 	c.t.Helper()
+	c.requirePacketNow()
+	return c.GetPacket()
+}
 
-	p := c.GetPacketWithTimeout(5 * time.Second)
-	if p == nil {
-		c.t.Fatalf("Packet wasn't written out")
-		return nil
+// requirePacketNow lets the TCP processors handle every queued segment, then
+// fails the test if the stack has not sent a packet.
+func (c *Context) requirePacketNow() {
+	c.t.Helper()
+	c.DrainProcessors()
+	if !c.PacketQueued() {
+		c.t.Fatal("no packet was sent")
 	}
-
-	return p
 }
 
 // GetPacketNonBlocking reads a packet from the link layer endpoint
@@ -598,7 +704,11 @@ func (c *Context) SendAck(seq seqnum.Value, bytesReceived int) {
 }
 
 // SendAckWithSACK sends an ACK packet which includes the sackBlocks specified.
+// It first lets the AckDelay option pass on the stack's clock.
 func (c *Context) SendAckWithSACK(seq seqnum.Value, bytesReceived int, sackBlocks []header.SACKBlock) {
+	if c.ackDelay != 0 {
+		c.Wait(c.ackDelay)
+	}
 	options := make([]byte, 40)
 	offset := 0
 	if len(sackBlocks) > 0 {
@@ -634,7 +744,23 @@ func (c *Context) ReceiveAndCheckPacket(data []byte, offset, size int) {
 func (c *Context) ReceiveAndCheckPacketWithOptions(data []byte, offset, size, optlen int) {
 	c.t.Helper()
 
-	v := c.GetPacket()
+	c.checkPacketWithOptions(c.GetPacket(), data, offset, size, optlen)
+}
+
+// ReceiveNowAndCheckPacketWithOptions is like
+// ReceiveAndCheckPacketWithOptions, but it reads the packet with
+// GetPacketNow.
+func (c *Context) ReceiveNowAndCheckPacketWithOptions(data []byte, offset, size, optlen int) {
+	c.t.Helper()
+
+	c.checkPacketWithOptions(c.GetPacketNow(), data, offset, size, optlen)
+}
+
+// checkPacketWithOptions verifies that the payload of v matches the slice of
+// data indicated by offset and size, and then releases v.
+func (c *Context) checkPacketWithOptions(v *buffer.View, data []byte, offset, size, optlen int) {
+	c.t.Helper()
+
 	defer v.Release()
 	checker.IPv4(c.t, v,
 		checker.PayloadLen(size+header.TCPMinimumSize+optlen),
@@ -694,14 +820,16 @@ func (c *Context) CreateV6Endpoint(v6only bool) {
 	c.EP.SocketOptions().SetV6Only(v6only)
 }
 
-// GetV6Packet reads a single packet from the link layer endpoint of the context
-// and asserts that it is an IPv6 Packet with the expected src/dest addresses.
+// GetV6Packet waits for a single packet from the link layer endpoint of the
+// context and asserts that it is an IPv6 Packet with the expected src/dest
+// addresses. If the clock is a manual clock, GetV6Packet advances it until the
+// stack sends a packet, so the packet can be a retransmission that a timer
+// sent. Use GetV6PacketNow for a packet that the stack must send immediately.
 func (c *Context) GetV6Packet() *buffer.View {
 	c.t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	pkt := c.linkEP.ReadContext(ctx)
+	c.waitForPacket()
+	pkt := c.linkEP.ReadContext(context.Background())
 	if pkt == nil {
 		c.t.Fatalf("Packet wasn't written out")
 		return nil
@@ -718,6 +846,15 @@ func (c *Context) GetV6Packet() *buffer.View {
 	checker.IPv6(c.t, v, checker.SrcAddr(StackV6Addr), checker.DstAddr(TestV6Addr))
 	cu.Release()
 	return v
+}
+
+// GetV6PacketNow is like GetV6Packet, but it does not change the clock. It
+// lets the TCP processors handle every queued segment, then fails the test if
+// the stack has not sent a packet.
+func (c *Context) GetV6PacketNow() *buffer.View {
+	c.t.Helper()
+	c.requirePacketNow()
+	return c.GetV6Packet()
 }
 
 // SendV6Packet builds and sends an IPv6 Packet via the link layer endpoint of
@@ -838,13 +975,9 @@ func (c *Context) Connect(iss seqnum.Value, rcvWnd seqnum.Size, options []byte) 
 	)
 
 	// Wait for connection to be established.
-	select {
-	case <-notifyCh:
-		if err := c.EP.LastError(); err != nil {
-			c.t.Fatalf("Unexpected error when connecting: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		c.t.Fatalf("Timed out waiting for connection")
+	<-notifyCh
+	if err := c.EP.LastError(); err != nil {
+		c.t.Fatalf("Unexpected error when connecting: %v", err)
 	}
 	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateEstablished; got != want {
 		c.t.Fatalf("Unexpected endpoint state: want %v, got %v", want, got)
@@ -1067,8 +1200,8 @@ func (c *Context) CreateConnectedWithOptions(wantOptions header.TCPSynOptions, d
 	c.IRS = seqnum.Value(tcpSeg.SequenceNumber())
 	iss := seqnum.Value(TestInitialSequenceNumber)
 	if delay > 0 {
-		// Sleep so that RTT is increased.
-		time.Sleep(delay)
+		// Wait so that RTT is increased.
+		c.Wait(delay)
 	}
 	c.SendPacket(nil, &Headers{
 		SrcPort: tcpSeg.DestinationPort(),
@@ -1117,13 +1250,9 @@ func (c *Context) CreateConnectedWithOptions(wantOptions header.TCPSynOptions, d
 	ackOptions := ackSeg.ParsedOptions()
 
 	// Wait for connection to be established.
-	select {
-	case <-notifyCh:
-		if err := c.EP.LastError(); err != nil {
-			c.t.Fatalf("Unexpected error when connecting: %v", err)
-		}
-	case <-time.After(1 * time.Second):
-		c.t.Fatalf("Timed out waiting for connection")
+	<-notifyCh
+	if err := c.EP.LastError(); err != nil {
+		c.t.Fatalf("Unexpected error when connecting: %v", err)
 	}
 	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateEstablished; got != want {
 		c.t.Fatalf("Unexpected endpoint state: want %v, got %v", want, got)
@@ -1194,15 +1323,10 @@ func (c *Context) AcceptWithOptions(wndScale int, synOptions header.TCPSynOption
 	c.EP, _, err = ep.Accept(nil)
 	if _, ok := err.(*tcpip.ErrWouldBlock); ok {
 		// Wait for connection to be established.
-		select {
-		case <-ch:
-			c.EP, _, err = ep.Accept(nil)
-			if err != nil {
-				c.t.Fatalf("Accept failed: %v", err)
-			}
-
-		case <-time.After(1 * time.Second):
-			c.t.Fatalf("Timed out waiting for accept")
+		<-ch
+		c.EP, _, err = ep.Accept(nil)
+		if err != nil {
+			c.t.Fatalf("Accept failed: %v", err)
 		}
 	}
 	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateEstablished; got != want {
@@ -1323,7 +1447,7 @@ func (c *Context) PassiveConnectWithOptions(maxPayload, wndScale int, synOptions
 
 	// Send ACK, delay if needed.
 	if delay > 0 {
-		time.Sleep(delay)
+		c.Wait(delay)
 	}
 	c.SendPacket(nil, ackHeaders)
 
