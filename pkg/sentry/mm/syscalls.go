@@ -292,9 +292,11 @@ func (mm *MemoryManager) MapStack(ctx context.Context) (hostarch.AddrRange, erro
 	szaddr := hostarch.Addr(sz)
 	ctx.Debugf("Allocating stack with size of %v bytes", sz)
 
-	// Determine the stack's desired location. Unlike Linux, address
-	// randomization can't be disabled.
-	stackEnd := mm.layout.MaxAddr - hostarch.Addr(rand.Int63n(int64(mm.layout.MaxStackRand))).RoundDown()
+	// Determine the stack's desired location.
+	stackEnd := mm.layout.MaxAddr
+	if mm.layout.Randomized() {
+		stackEnd -= hostarch.Addr(rand.Int63n(int64(mm.layout.MaxStackRand))).RoundDown()
+	}
 	if stackEnd < szaddr {
 		return hostarch.AddrRange{}, linuxerr.ENOMEM
 	}
@@ -1665,6 +1667,11 @@ func (mm *MemoryManager) EnableMembarrierRSeq() {
 // previously been called.
 func (mm *MemoryManager) IsMembarrierRSeqEnabled() bool {
 	return mm.membarrierRSeqEnabled.Load() != 0
+}
+
+// IsLayoutRandomized implements platform.MemoryManager.IsLayoutRandomized.
+func (mm *MemoryManager) IsLayoutRandomized() bool {
+	return mm.layout.Randomized()
 }
 
 // FindVMAByName finds a vma with the specified name and returns its start address and offset.

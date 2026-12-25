@@ -172,7 +172,7 @@ func TestInvalidateUnsavableMappingsDeduplicates(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewMemoryManager: %v", err)
 		}
-		if _, err := m.SetMmapLayout(&arch.Context64{}, lim); err != nil {
+		if _, err := m.SetMmapLayout(&arch.Context64{}, lim, true /* randomize */); err != nil {
 			m.DecUsers(ctx)
 			t.Fatalf("SetMmapLayout: %v", err)
 		}

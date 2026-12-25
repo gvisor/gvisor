@@ -69,6 +69,12 @@ cc_binary(
 )
 
 cc_binary(
+    name = "personality_workload",
+    testonly = 1,
+    srcs = ["personality_workload.cc"],
+)
+
+cc_binary(
     name = "exec_large_stack_workload",
     testonly = 1,
     srcs = ["exec_large_stack_workload.cc"],
@@ -2297,14 +2303,20 @@ cc_binary(
     name = "personality_test",
     testonly = 1,
     srcs = ["personality.cc"],
+    data = [":personality_workload"],
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
+        "//test/util:capability_util",
+        "//test/util:file_descriptor",
+        "//test/util:fs_util",
         "//test/util:logging",
         "//test/util:multiprocess_util",
         "//test/util:posix_error",
+        "//test/util:temp_path",
         "//test/util:test_main",
         "//test/util:test_util",
+        "@com_google_absl//absl/strings",
     ],
 )
 

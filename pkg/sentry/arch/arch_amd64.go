@@ -213,13 +213,17 @@ func (c *Context64) Width() uint {
 	return 8
 }
 
-// mmapRand returns a random adjustment for randomizing an mmap layout.
+// mmapRand returns a random adjustment for randomizing an mmap layout. It
+// returns 0 if max is 0.
 func mmapRand(max uint64) hostarch.Addr {
+	if max == 0 {
+		return 0
+	}
 	return hostarch.Addr(rand.Int63n(int64(max))).RoundDown()
 }
 
 // NewMmapLayout implements Context.NewMmapLayout consistently with Linux.
-func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (MmapLayout, error) {
+func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet, randomize bool) (MmapLayout, error) {
 	min, ok := min.RoundUp()
 	if !ok {
 		return MmapLayout{}, unix.EINVAL
@@ -261,6 +265,9 @@ func (c *Context64) NewMmapLayout(min, max hostarch.Addr, r *limits.LimitSet) (M
 		}
 	}
 
+	if !randomize {
+		maxRand = 0
+	}
 	rnd := mmapRand(uint64(maxRand))
 	l := MmapLayout{
 		MinAddr: min,
@@ -300,6 +307,9 @@ func (c *Context64) PIELoadAddress(l MmapLayout) hostarch.Addr {
 		base = l.TopDownBase / 3 * 2
 	}
 
+	if !l.Randomized() {
+		return base
+	}
 	return base + mmapRand(maxMmapRand64)
 }
 

@@ -172,6 +172,7 @@ func (r *runExecveAfterExecveCredsLock) execute(t *Task) taskRunState {
 		NoNewPrivs:          t.GetNoNewPrivs(),
 		StopPrivGain:        stopPrivGain,
 		AllowSUID:           t.Kernel().AllowSUID,
+		Personality:         t.Personality(),
 	}
 
 	if seccheck.Global.Enabled(seccheck.PointExecve) {
@@ -349,6 +350,10 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	if r.secureExec {
 		t.SetParentDeathSignal(0)
 	}
+
+	// Install the personality that the loader used to choose the address
+	// space layout.
+	t.personality.Store(r.image.execPersonality)
 
 	// Update dumpability using just the old creds, see fs/exec.c:begin_new_exec().
 	oldCreds := t.creds.Load()
