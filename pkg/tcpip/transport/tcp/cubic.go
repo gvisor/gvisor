@@ -62,6 +62,10 @@ type cubicState struct {
 	// cwndEpoch is cwnd at the start of the current epoch (RFC 9438 section 4.2).
 	cwndEpoch float64
 
+	// lastUpdate is the ingress time of the last ACK processed in congestion
+	// avoidance.
+	lastUpdate tcpip.MonotonicTime
+
 	// numCongestionEvents tracks the number of congestion events since last
 	// RTO.
 	numCongestionEvents int
@@ -237,6 +241,22 @@ func (c *cubicState) Update(packetsAcked int, rtt time.Duration, ackTime tcpip.M
 		if packetsAcked == 0 {
 			return
 		}
+	}
+	since := c.lastUpdate
+	c.lastUpdate = ackTime
+	if packetsAcked == 0 && !c.s.cwndLimited() {
+		// Exclude the time since the previous ACK from the epoch, because
+		// the window could not grow (RFC 9438 section 4.2). Otherwise the
+		// curve continues to rise, and the window jumps when the sender uses
+		// it again. An idle time before a flight that fills the window still
+		// counts.
+		if since.Before(c.T) {
+			since = c.T
+		}
+		if since.Before(ackTime) {
+			c.T = c.T.Add(ackTime.Sub(since))
+		}
+		return
 	}
 	c.s.rtt.Lock()
 	srtt := c.s.rtt.TCPRTTState.SRTT

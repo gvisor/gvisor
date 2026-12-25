@@ -635,6 +635,107 @@ func TestSACKRecovery(t *testing.T) {
 	}
 }
 
+// TestSACKRecoveryWindowUse tests that data sent during SACK recovery counts as
+// use of the congestion window: the ACK that ends recovery grows the window.
+func TestSACKRecoveryWindowUse(t *testing.T) {
+	const (
+		mss    = 32
+		flight = 5
+	)
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      header.IPv4MinimumSize + header.TCPMinimumSize + e2e.MaxTCPOptionSize + mss,
+		Clock:    clock,
+	})
+	defer c.Cleanup()
+	e2e.SetStackSACKPermitted(t, c, true)
+	e2e.SetStackTCPRecovery(t, c, 0)
+	algorithm := tcpip.CongestionControlOption("reno")
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &algorithm); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%s): %s", algorithm, err)
+	}
+	e2e.CreateConnectedWithSACKAndTS(c)
+
+	acked := 0 // In segments.
+	// sendACK advertises a receive window of the given number of segments, and
+	// reports the segments [acked+2, sackEnd) as received if sackEnd is not 0.
+	sendACK := func(window, sackEnd int) {
+		var options []byte
+		ackNum := c.IRS.Add(1 + seqnum.Size(acked*mss))
+		if sackEnd != 0 {
+			options = make([]byte, 12)
+			n := header.EncodeNOP(options)
+			n += header.EncodeNOP(options[n:])
+			header.EncodeSACKBlocks([]header.SACKBlock{{
+				Start: ackNum.Add(2 * mss),
+				End:   c.IRS.Add(1 + seqnum.Size(sackEnd*mss)),
+			}}, options[n:])
+		}
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagAck,
+			SeqNum:  seqnum.Value(context.TestInitialSequenceNumber).Add(1),
+			AckNum:  ackNum,
+			RcvWnd:  seqnum.Size(window * mss),
+			TCPOpts: options,
+		})
+		c.Stack().Pause()
+		c.Stack().Resume()
+	}
+	data := make([]byte, (1+2*flight)*mss)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	write := func(p []byte) {
+		t.Helper()
+		if n, err := c.EP.Write(bytes.NewReader(p), tcpip.WriteOptions{}); err != nil || n != int64(len(p)) {
+			t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(p))
+		}
+	}
+	receive := func(first, last int) {
+		t.Helper()
+		for i := first; i < last; i++ {
+			c.ReceiveAndCheckPacketWithOptions(data, i*mss, mss, e2e.TSOptionSize)
+		}
+	}
+
+	// The receive window limits the first flight to half of the congestion
+	// window.
+	write(data[:mss])
+	receive(0, 1)
+	acked = 1
+	sendACK(flight, 0)
+	write(data[mss:])
+	receive(1, 1+flight)
+
+	// Lose the first two segments of the flight.
+	for sackEnd := acked + 3; sackEnd <= 1+flight; sackEnd++ {
+		sendACK(flight, sackEnd)
+	}
+	receive(1, 3)
+
+	// The larger receive window lets recovery fill the congestion window with
+	// new data.
+	sendACK(2*flight, 0)
+	receive(1+flight, 1+flight+3)
+
+	var info tcpip.TCPInfoOption
+	if err := c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	threshold := info.SndSsthresh
+	acked = 1 + flight
+	sendACK(2*flight, 0)
+	if err := c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	if got := info.SndCwnd; got <= threshold {
+		t.Errorf("cwnd after recovery = %d, want more than the slow-start threshold %d", got, threshold)
+	}
+}
+
 // TestRecoveryEntry tests the following two properties of entering recovery:
 //   - Fast SACK recovery is entered when SND.UNA is considered lost by the SACK
 //     scoreboard but dupack count is still below threshold.

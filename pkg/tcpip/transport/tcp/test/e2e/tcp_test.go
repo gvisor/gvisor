@@ -164,6 +164,138 @@ func testCubicWindowGrowthAfterPacketLoss(t *testing.T, recovery string, segment
 	}
 }
 
+// TestCongestionWindowUse tests that only a sender that uses its congestion
+// window can grow it.
+func TestCongestionWindowUse(t *testing.T) {
+	const mss = 32
+	// A step sends new segments and then acknowledges all segments before ack.
+	type step struct{ send, ack int }
+	// flight sends n segments and acknowledges each one separately.
+	flight := func(n int) []step {
+		steps := []step{{send: n}}
+		for i := range n {
+			steps = append(steps, step{ack: i + 1})
+		}
+		return steps
+	}
+	for _, cc := range []string{"cubic", "reno"} {
+		for _, tc := range []struct {
+			name string
+			// loss is true if a fast recovery ends slow start before the
+			// first step.
+			loss  bool
+			steps []step
+			// wantGrowth is the change of the window over all steps.
+			wantGrowth int
+		}{
+			{
+				name:  "HalfFlight",
+				steps: flight(tcp.InitialCwnd / 2),
+			},
+			{
+				// Slow start doubles the flight, not the window.
+				name:       "MoreThanHalfFlight",
+				steps:      flight(tcp.InitialCwnd/2 + 1),
+				wantGrowth: 2,
+			},
+			{
+				name:       "FullFlight",
+				steps:      flight(tcp.InitialCwnd),
+				wantGrowth: tcp.InitialCwnd,
+			},
+			{
+				// The second ACK ends the full flight, but the sender has
+				// nothing to send. The next ACK is for a flight that used
+				// 14 of 15 segments.
+				name:       "ACKWithoutTransmission",
+				steps:      []step{{send: 10, ack: 5}, {send: 9, ack: 10}, {ack: 19}},
+				wantGrowth: 19,
+			},
+			{
+				name: "SmallFlightsAfterLoss",
+				loss: true,
+				steps: func() (steps []step) {
+					for i := range 32 {
+						steps = append(steps, step{send: 1, ack: i + 1})
+					}
+					return steps
+				}(),
+			},
+		} {
+			t.Run(cc+"/"+tc.name, func(t *testing.T) {
+				clock := faketime.NewManualClock()
+				c := context.NewWithOpts(t, context.Options{
+					EnableV4: true,
+					MTU:      header.IPv4MinimumSize + header.TCPMinimumSize + mss,
+					Clock:    clock,
+				})
+				defer c.Cleanup()
+				algorithm := tcpip.CongestionControlOption(cc)
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &algorithm); err != nil {
+					t.Fatalf("SetTransportProtocolOption(%s): %s", cc, err)
+				}
+				c.CreateConnected(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, -1 /* epRcvBuf */)
+				c.EP.SocketOptions().SetDelayOption(false)
+
+				var data []byte
+				send := func(n int) {
+					t.Helper()
+					offset := len(data)
+					for range n * mss {
+						data = append(data, byte(len(data)))
+					}
+					if got, err := c.EP.Write(bytes.NewReader(data[offset:]), tcpip.WriteOptions{}); err != nil || got != int64(n*mss) {
+						t.Fatalf("Write = (%d, %v), want (%d, nil)", got, err, n*mss)
+					}
+					for ; offset < len(data); offset += mss {
+						c.ReceiveAndCheckPacket(data, offset, mss)
+					}
+				}
+				ack := func(bytes int) {
+					c.SendAck(seqnum.Value(context.TestInitialSequenceNumber).Add(1), bytes)
+					// Pause returns when the processors have handled the ACK.
+					c.Stack().Pause()
+					c.Stack().Resume()
+				}
+				window := func() int {
+					t.Helper()
+					var info tcpip.TCPInfoOption
+					if err := c.EP.GetSockOpt(&info); err != nil {
+						t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+					}
+					return int(info.SndCwnd)
+				}
+				if tc.loss {
+					// The sender ignores duplicate ACKs before the first
+					// cumulative one.
+					send(1)
+					ack(mss)
+					send(tcp.InitialCwnd)
+					for range 3 {
+						ack(mss)
+					}
+					c.ReceiveAndCheckPacket(data, mss, mss)
+					ack(len(data))
+				}
+
+				start, before := len(data), window()
+				for _, step := range tc.steps {
+					if step.send != 0 {
+						send(step.send)
+					}
+					if step.ack != 0 {
+						clock.Advance(10 * time.Millisecond)
+						ack(start + step.ack*mss)
+					}
+				}
+				if got, want := window(), before+tc.wantGrowth; got != want {
+					t.Errorf("cwnd = %d after the flights, want %d (%d before them)", got, want, before)
+				}
+			})
+		}
+	}
+}
+
 // endpointTester provides helper functions to test a tcpip.Endpoint.
 type endpointTester struct {
 	ep tcpip.Endpoint
