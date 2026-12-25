@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <iterator>
@@ -5901,6 +5902,289 @@ PosixErrorOr<std::pair<int, int>> UpVethPair() {
   RETURN_IF_ERRNO(LinkChangeFlags(veth2, IFF_UP, IFF_UP));
   return std::make_pair(veth1, veth2);
 }
+
+constexpr char kLoopbackDevice[] = "lo";
+constexpr char kVethDevice[] = "veth1";
+constexpr char kNoDevice[] = "";
+
+PosixError SetBoundDevice(const FileDescriptor& sock,
+                          const std::string& device) {
+  RETURN_ERROR_IF_SYSCALL_FAIL(setsockopt(sock.get(), SOL_SOCKET,
+                                          SO_BINDTODEVICE, device.c_str(),
+                                          device.size() + 1));
+  return NoError();
+}
+
+// Returns the device that the socket is bound to, or kNoDevice.
+PosixErrorOr<std::string> GetBoundDevice(const FileDescriptor& sock) {
+  char name[IFNAMSIZ];
+  socklen_t len = sizeof(name);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockopt(sock.get(), SOL_SOCKET, SO_BINDTODEVICE, name, &len));
+  return std::string(name, strnlen(name, len));
+}
+
+// Sends a byte from one end of a connection to the other.
+void SendByte(const FileDescriptor& from, const FileDescriptor& to) {
+  constexpr char kSent = 'x';
+  ASSERT_THAT(WriteFd(from.get(), &kSent, sizeof(kSent)),
+              SyscallSucceedsWithValue(sizeof(kSent)));
+  char received;
+  ASSERT_THAT(ReadFd(to.get(), &received, sizeof(received)),
+              SyscallSucceedsWithValue(sizeof(received)));
+  EXPECT_EQ(received, kSent);
+}
+
+// When a test sets the first device of its listener.
+enum class SetDeviceTime {
+  kBeforeBind,
+  kBeforeListen,
+  kAfterListen,
+};
+
+// The test runs in a network namespace that has a loopback device and one end
+// of a veth pair. The other end is in the network namespace of the peer. The
+// parameter is the family of the listener and the time to set its device. An
+// IPv6 listener also accepts the IPv4 connections of the tests.
+class TCPListenBoundDeviceTest
+    : public ::testing::TestWithParam<std::tuple<int, SetDeviceTime>> {
+ protected:
+  void SetUp() override {
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+    SKIP_IF(IsRunningWithHostinet());
+
+    original_ns_ = ASSERT_NO_ERRNO_AND_VALUE(CurrentNetns());
+    ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+    peer_ns_ = ASSERT_NO_ERRNO_AND_VALUE(CurrentNetns());
+    ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceeds());
+    ns_ = ASSERT_NO_ERRNO_AND_VALUE(CurrentNetns());
+
+    constexpr char kPeerDevice[] = "veth2";
+    const FileDescriptor netlink =
+        ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+    VethRequest req =
+        GetVethRequest(kSeq, kVethDevice, kPeerDevice, peer_ns_.get());
+    ASSERT_NO_ERRNO(
+        NetlinkRequestAckOrError(netlink, kSeq, &req, req.hdr.nlmsg_len));
+    const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+    ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
+    ASSERT_NO_ERRNO(UpWithAddress(kVethDevice, kVethAddress));
+    ASSERT_THAT(setns(peer_ns_.get(), CLONE_NEWNET), SyscallSucceeds());
+    ASSERT_NO_ERRNO(UpWithAddress(kPeerDevice, "192.0.2.2"));
+    ASSERT_THAT(setns(ns_.get(), CLONE_NEWNET), SyscallSucceeds());
+
+    ASSERT_NO_ERRNO(Listen());
+  }
+
+  void TearDown() override {
+    if (original_ns_.get() >= 0) {
+      EXPECT_THAT(setns(original_ns_.get(), CLONE_NEWNET), SyscallSucceeds());
+    }
+  }
+
+  static PosixErrorOr<FileDescriptor> ListenerSocket() {
+    const auto& [family, set_device_time] = GetParam();
+    return Socket(family, SOCK_STREAM, IPPROTO_TCP);
+  }
+
+  // Binds the socket to the wildcard address and the port.
+  static PosixError Bind(const FileDescriptor& sock, in_port_t port) {
+    const auto& [family, set_device_time] = GetParam();
+    sockaddr_storage addr = {.ss_family = static_cast<sa_family_t>(family)};
+    RETURN_IF_ERRNO(SetAddrPort(family, &addr, port));
+    RETURN_ERROR_IF_SYSCALL_FAIL(
+        bind(sock.get(), AsSockAddr(&addr),
+             family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)));
+    return NoError();
+  }
+
+  // Connects to the listener through the device, which is kLoopbackDevice or
+  // kVethDevice.
+  PosixErrorOr<FileDescriptor> Connect(const std::string& device) {
+    return device == kLoopbackDevice ? ConnectFrom(ns_, "127.0.0.1")
+                                     : ConnectFrom(peer_ns_, kVethAddress);
+  }
+
+  // Connects to the listener at the address of kVethDevice, from the network
+  // namespace of the listener.
+  PosixErrorOr<FileDescriptor> ConnectLocallyToVethAddress() {
+    return ConnectFrom(ns_, kVethAddress);
+  }
+
+  // A listener whose device was set to kVethDevice.
+  FileDescriptor listener_;
+  // In network byte order, like the ports of AddrPort and SetAddrPort.
+  in_port_t port_ = 0;
+
+  static constexpr char kVethAddress[] = "192.0.2.1";
+
+ private:
+  PosixErrorOr<FileDescriptor> ConnectFrom(const FileDescriptor& ns,
+                                           const char* address) {
+    const sockaddr_in addr = {
+        .sin_family = AF_INET,
+        .sin_port = port_,
+        .sin_addr = {.s_addr = inet_addr(address)},
+    };
+    // A socket stays in the network namespace in which it was created.
+    RETURN_ERROR_IF_SYSCALL_FAIL(setns(ns.get(), CLONE_NEWNET));
+    PosixErrorOr<FileDescriptor> sock =
+        Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    RETURN_ERROR_IF_SYSCALL_FAIL(setns(ns_.get(), CLONE_NEWNET));
+    RETURN_IF_ERRNO(sock);
+    RETURN_ERROR_IF_SYSCALL_FAIL(
+        connect(sock.ValueOrDie().get(), AsSockAddr(&addr), sizeof(addr)));
+    return sock;
+  }
+
+  static PosixErrorOr<FileDescriptor> CurrentNetns() {
+    return Open("/proc/thread-self/ns/net", O_RDONLY);
+  }
+
+  static PosixError UpWithAddress(const char* device, const char* address) {
+    const int index = if_nametoindex(device);
+    if (index == 0) {
+      return PosixError(errno, device);
+    }
+    ASSIGN_OR_RETURN_ERRNO(FileDescriptor netlink,
+                           NetlinkBoundSocket(NETLINK_ROUTE));
+    const in_addr addr = {.s_addr = inet_addr(address)};
+    RETURN_IF_ERRNO(LinkAddLocalAddr(netlink, index, AF_INET, /*prefixlen=*/24,
+                                     &addr, sizeof(addr)));
+    return LinkChangeFlags(index, IFF_UP, IFF_UP);
+  }
+
+  PosixError Listen() {
+    const auto& [family, set_device_time] = GetParam();
+    ASSIGN_OR_RETURN_ERRNO(listener_, ListenerSocket());
+    if (set_device_time == SetDeviceTime::kBeforeBind) {
+      RETURN_IF_ERRNO(SetBoundDevice(listener_, kVethDevice));
+    }
+    RETURN_IF_ERRNO(Bind(listener_, /*port=*/0));
+    if (set_device_time == SetDeviceTime::kBeforeListen) {
+      RETURN_IF_ERRNO(SetBoundDevice(listener_, kVethDevice));
+    }
+    RETURN_ERROR_IF_SYSCALL_FAIL(listen(listener_.get(), SOMAXCONN));
+    if (set_device_time == SetDeviceTime::kAfterListen) {
+      RETURN_IF_ERRNO(SetBoundDevice(listener_, kVethDevice));
+    }
+    sockaddr_storage addr;
+    socklen_t len = sizeof(addr);
+    RETURN_ERROR_IF_SYSCALL_FAIL(
+        getsockname(listener_.get(), AsSockAddr(&addr), &len));
+    ASSIGN_OR_RETURN_ERRNO(port_, AddrPort(family, addr));
+    return NoError();
+  }
+
+  // Veth links are not savable.
+  const DisableSave ds_;
+  FileDescriptor original_ns_;
+  FileDescriptor peer_ns_;
+  FileDescriptor ns_;
+};
+
+TEST_P(TCPListenBoundDeviceTest, AcceptsOnlyFromDevice) {
+  EXPECT_THAT(Connect(kLoopbackDevice), PosixErrorIs(ECONNREFUSED));
+  const FileDescriptor client = ASSERT_NO_ERRNO_AND_VALUE(Connect(kVethDevice));
+  const FileDescriptor accepted =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener_.get(), nullptr, nullptr));
+  EXPECT_THAT(GetBoundDevice(accepted), IsPosixErrorOkAndHolds(kVethDevice));
+}
+
+TEST_P(TCPListenBoundDeviceTest, ChangeAppliesToNewConnections) {
+  const FileDescriptor veth_client =
+      ASSERT_NO_ERRNO_AND_VALUE(Connect(kVethDevice));
+  ASSERT_NO_ERRNO(SetBoundDevice(listener_, kLoopbackDevice));
+  // The connection from before the change keeps its device.
+  const FileDescriptor veth_accepted =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener_.get(), nullptr, nullptr));
+
+  EXPECT_THAT(Connect(kVethDevice), PosixErrorIs(ECONNREFUSED));
+  const FileDescriptor loopback_client =
+      ASSERT_NO_ERRNO_AND_VALUE(Connect(kLoopbackDevice));
+  const FileDescriptor loopback_accepted =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener_.get(), nullptr, nullptr));
+  EXPECT_THAT(GetBoundDevice(loopback_accepted),
+              IsPosixErrorOkAndHolds(kLoopbackDevice));
+
+  EXPECT_THAT(GetBoundDevice(veth_accepted),
+              IsPosixErrorOkAndHolds(kVethDevice));
+  ASSERT_NO_FATAL_FAILURE(SendByte(veth_client, veth_accepted));
+}
+
+// A connection within the network namespace counts as arrived on the device
+// that has the destination address, although the loopback device carries it.
+TEST_P(TCPListenBoundDeviceTest, LocalConnectionArrivesOnDeviceOfAddress) {
+  const FileDescriptor client =
+      ASSERT_NO_ERRNO_AND_VALUE(ConnectLocallyToVethAddress());
+  const FileDescriptor accepted =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener_.get(), nullptr, nullptr));
+  EXPECT_THAT(GetBoundDevice(accepted), IsPosixErrorOkAndHolds(kVethDevice));
+  ASSERT_NO_FATAL_FAILURE(SendByte(client, accepted));
+  ASSERT_NO_FATAL_FAILURE(SendByte(accepted, client));
+}
+
+// A socket whose device already has a listener for the port stays bound and can
+// listen when that listener is gone.
+TEST_P(TCPListenBoundDeviceTest, ListenAgainAfterPortInUse) {
+  FileDescriptor sock = ASSERT_NO_ERRNO_AND_VALUE(ListenerSocket());
+  ASSERT_NO_ERRNO(SetBoundDevice(sock, kLoopbackDevice));
+  ASSERT_NO_ERRNO(Bind(sock, port_));
+  ASSERT_NO_ERRNO(SetBoundDevice(sock, kVethDevice));
+  ASSERT_THAT(listen(sock.get(), SOMAXCONN), SyscallFailsWithErrno(EADDRINUSE));
+  listener_ = std::move(sock);
+  ASSERT_THAT(listen(listener_.get(), SOMAXCONN), SyscallSucceeds());
+  EXPECT_NO_ERRNO(Connect(kVethDevice));
+}
+
+// A listener with a more specific address does not get the connections that
+// arrive on another device.
+TEST_P(TCPListenBoundDeviceTest, SpecificListenerOnOtherDevice) {
+  const FileDescriptor specific =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  ASSERT_NO_ERRNO(SetBoundDevice(specific, kLoopbackDevice));
+  const sockaddr_in addr = {
+      .sin_family = AF_INET,
+      .sin_port = port_,
+      .sin_addr = {.s_addr = inet_addr(kVethAddress)},
+  };
+  ASSERT_THAT(bind(specific.get(), AsSockAddr(&addr), sizeof(addr)),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(specific.get(), SOMAXCONN), SyscallSucceeds());
+
+  const FileDescriptor client = ASSERT_NO_ERRNO_AND_VALUE(Connect(kVethDevice));
+  EXPECT_NO_ERRNO(Accept(listener_.get(), nullptr, nullptr));
+}
+
+TEST_P(TCPListenBoundDeviceTest, ClearAcceptsFromAllDevices) {
+  ASSERT_NO_ERRNO(SetBoundDevice(listener_, kNoDevice));
+  for (const char* device : {kLoopbackDevice, kVethDevice}) {
+    const FileDescriptor client = ASSERT_NO_ERRNO_AND_VALUE(Connect(device));
+    const FileDescriptor accepted =
+        ASSERT_NO_ERRNO_AND_VALUE(Accept(listener_.get(), nullptr, nullptr));
+    EXPECT_THAT(GetBoundDevice(accepted), IsPosixErrorOkAndHolds(kNoDevice));
+  }
+}
+
+// The listener holds its port only on its current device.
+TEST_P(TCPListenBoundDeviceTest, PortFollowsDevice) {
+  const auto bind_to_loopback = [&]() -> PosixError {
+    ASSIGN_OR_RETURN_ERRNO(const FileDescriptor sock, ListenerSocket());
+    RETURN_IF_ERRNO(SetBoundDevice(sock, kLoopbackDevice));
+    return Bind(sock, port_);
+  };
+  EXPECT_NO_ERRNO(bind_to_loopback());
+  ASSERT_NO_ERRNO(SetBoundDevice(listener_, kNoDevice));
+  EXPECT_THAT(bind_to_loopback(), PosixErrorIs(EADDRINUSE));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    NetlinkRouteTest, TCPListenBoundDeviceTest,
+    ::testing::Combine(::testing::Values(AF_INET, AF_INET6),
+                       ::testing::Values(SetDeviceTime::kBeforeBind,
+                                         SetDeviceTime::kBeforeListen,
+                                         SetDeviceTime::kAfterListen)));
 
 // A new route to a destination that already has a route through another
 // interface is announced without NLM_F_EXCL (fib_table_insert,
