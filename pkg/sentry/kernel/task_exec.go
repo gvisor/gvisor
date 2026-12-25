@@ -342,8 +342,10 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 		return flags.CloseOnExec
 	})
 
-	// Handle the robust futex list.
+	// Handle the robust futex list and clear_child_tid before releasing the old
+	// MM.
 	t.exitRobustList()
+	t.clearTID()
 
 	// Parent should not signal the now privileged task, undocumented Linux behavior.
 	if r.secureExec {
