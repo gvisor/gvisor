@@ -1131,6 +1131,23 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 	}
 }
 
+// restartIdleWindow reduces the congestion window to min(IW, cwnd) per RFC 5681,
+// page 10. "A TCP SHOULD set cwnd to no more than RW before beginning
+// transmission if the TCP has not sent data in the interval exceeding the
+// retransmission timeout."
+//
+// A sender with data in flight is not idle: it waits for its peer, and the
+// retransmission timer limits how long.
+//
+// +checklocks:s.ep.mu
+func (s *sender) restartIdleWindow() {
+	if s.SndUna == s.SndNxt && s.SndCwnd > InitialCwnd &&
+		s.ep.stack.Clock().NowMonotonic().Sub(s.LastSendTime) > s.RTO {
+		s.SndCwnd = InitialCwnd
+		s.cc.HandleWindowRestart()
+	}
+}
+
 // sendData sends new data segments. It is called when data becomes available or
 // when the send window opens up.
 // +checklocks:s.ep.mu
@@ -1141,17 +1158,6 @@ func (s *sender) sendData() {
 		limit = int(s.ep.gso.MaxSize - header.TCPTotalHeaderMaximumSize - 1)
 	}
 	end := s.SndUna.Add(s.SndWnd)
-
-	// Reduce the congestion window to min(IW, cwnd) per RFC 5681, page 10.
-	// "A TCP SHOULD set cwnd to no more than RW before beginning
-	// transmission if the TCP has not sent data in the interval exceeding
-	// the retrasmission timeout."
-	if !s.FastRecovery.Active && s.state != tcpip.RTORecovery && s.ep.stack.Clock().NowMonotonic().Sub(s.LastSendTime) > s.RTO {
-		if s.SndCwnd > InitialCwnd {
-			s.SndCwnd = InitialCwnd
-			s.cc.HandleWindowRestart()
-		}
-	}
 
 	var dataSent bool
 	for seg := s.writeNext; seg != nil && s.Outstanding < s.SndCwnd; seg = seg.Next() {
@@ -1655,6 +1661,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	if s.zeroWindowProbing && rcvdSeg.window > 0 &&
 		(ack == s.SndUna || (ack-1).InRange(s.SndUna, s.SndNxt)) {
 		s.disableZeroWindowProbing()
+		// If the closed window stopped all transmission, the pause ends now.
+		// Check before this segment acknowledges data: a sender that waited
+		// for that acknowledgement was not idle.
+		s.restartIdleWindow()
 	}
 
 	// On receiving the ACK for the zero window probe, account for it and
@@ -1847,6 +1857,9 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 		}
 	}
 	seg.xmitTime = s.ep.stack.Clock().NowMonotonic()
+	if seg.payloadSize() != 0 {
+		s.LastSendTime = seg.xmitTime
+	}
 	seg.xmitCount++
 	seg.lost = false
 
@@ -1874,9 +1887,9 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 // flags and sequence number.
 // +checklocks:s.ep.mu
 func (s *sender) sendSegmentFromPacketBuffer(pkt *stack.PacketBuffer, flags header.TCPFlags, seq seqnum.Value) tcpip.Error {
-	s.LastSendTime = s.ep.stack.Clock().NowMonotonic()
+	now := s.ep.stack.Clock().NowMonotonic()
 	if seq == s.RTTMeasureSeqNum {
-		s.RTTMeasureTime = s.LastSendTime
+		s.RTTMeasureTime = now
 	}
 
 	rcvNxt, rcvWnd := s.ep.rcv.getSendParams()
@@ -1901,7 +1914,7 @@ func (s *sender) sendSegmentFromPacketBuffer(pkt *stack.PacketBuffer, flags head
 	// received is taken to be a response.
 	//
 	// TODO: Like Linux, do not count zero window probes.
-	if hasData && s.LastSendTime.Before(s.ep.rcv.responseDeadline) {
+	if hasData && now.Before(s.ep.rcv.responseDeadline) {
 		s.ep.rcv.pingpong = true
 	}
 	return nil
@@ -1911,9 +1924,8 @@ func (s *sender) sendSegmentFromPacketBuffer(pkt *stack.PacketBuffer, flags head
 //
 // +checklocks:s.ep.mu
 func (s *sender) sendEmptyAck(seq seqnum.Value, sackBlocks []header.SACKBlock) tcpip.Error {
-	s.LastSendTime = s.ep.stack.Clock().NowMonotonic()
 	if seq == s.RTTMeasureSeqNum {
-		s.RTTMeasureTime = s.LastSendTime
+		s.RTTMeasureTime = s.ep.stack.Clock().NowMonotonic()
 	}
 
 	rcvNxt, rcvWnd := s.ep.rcv.getSendParams()
@@ -1934,14 +1946,12 @@ func (s *sender) sendEmptyAck(seq seqnum.Value, sackBlocks []header.SACKBlock) t
 // rate-limits such replies. A peer that checks the sequence number before it
 // processes the ACK field drops the probe without reading its ACK, window and
 // SACK fields, so the probe does not change what the receiver acknowledged or
-// advertised. Like any ACK, the probe counts as a send for the idle restart
-// check. The probe is not counted as a zero-window probe, so a lost probe does
-// not use up a retry. A reply from a peer with a zero window shows that the
+// advertised. The probe is not counted as a zero-window probe, so a lost probe
+// does not use up a retry. A reply from a peer with a zero window shows that the
 // peer is alive, so it counts as the answer to an unanswered zero-window probe.
 //
 // +checklocks:s.ep.mu
 func (s *sender) sendAckProbe() {
-	s.LastSendTime = s.ep.stack.Clock().NowMonotonic()
 	r := s.ep.rcv
 	// Round up, so that a peer that reads the window of a segment that it
 	// cannot accept does not see the right edge of the window retract.

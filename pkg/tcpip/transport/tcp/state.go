@@ -216,7 +216,8 @@ type TCPRTTState struct {
 //
 // +stateify savable
 type TCPSenderState struct {
-	// LastSendTime is the timestamp at which we sent the last segment.
+	// LastSendTime is the time at which the sender last sent queued data,
+	// including retransmissions. Empty segments and probes do not change it.
 	LastSendTime tcpip.MonotonicTime
 
 	// DupAckCount is the number of Duplicate ACKs received. It is used for

@@ -371,6 +371,7 @@ packetimpact_testbench(
     deps = [
         "//pkg/abi/linux",
         "//pkg/tcpip/header",
+        "//pkg/tcpip/seqnum",
         "//test/packetimpact/testbench",
         "@org_golang_x_sys//unix:go_default_library",
     ],
