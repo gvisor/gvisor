@@ -127,7 +127,7 @@ func (k *Kill) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 }
 
 func parseSignal(s string) (unix.Signal, error) {
-	n, err := strconv.Atoi(s)
+	n, err := strconv.ParseInt(s, 10, 32)
 	if err == nil {
 		sig := unix.Signal(n)
 		for _, msig := range signalMap {

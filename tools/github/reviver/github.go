@@ -147,11 +147,7 @@ func parseIssueNo(url string) (int, error) {
 		return 0, nil
 	}
 
-	id, err := strconv.ParseInt(strings.TrimRight(idStr, "/"), 10, 64)
-	if err != nil {
-		return 0, err
-	}
-	return int(id), nil
+	return strconv.Atoi(strings.TrimRight(idStr, "/"))
 }
 
 func processAllPages(fn func(github.ListOptions) (*github.Response, error)) error {
