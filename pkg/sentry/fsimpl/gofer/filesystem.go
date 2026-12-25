@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
@@ -52,6 +53,19 @@ func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
 
 // Sync implements vfs.FilesystemImpl.Sync.
 func (fs *filesystem) Sync(ctx context.Context) error {
+	err := fs.syncHandles(ctx)
+	// Closed files may already have been evicted from the dentry cache.
+	// Flush their filesystem too, but preserve the first error.
+	if fs.client != nil && fs.client.IsSupported(lisafs.SyncFS) {
+		if syncErr := fs.client.SyncFilesystem(ctx); err == nil {
+			err = syncErr
+		}
+	}
+	return err
+}
+
+// syncHandles flushes local state for files that the sentry still holds.
+func (fs *filesystem) syncHandles(ctx context.Context) error {
 	// Snapshot current syncable dentries and special file FDs.
 	fs.syncMu.Lock()
 	ds := make([]*dentry, 0, fs.syncableDentries.Len())
@@ -78,7 +92,7 @@ func (fs *filesystem) Sync(ctx context.Context) error {
 	// Sync syncable dentries.
 	for _, d := range ds {
 		if err := d.syncCachedFile(ctx, true /* forFilesystemSync */, false /* dataOnly */); err != nil {
-			ctx.Infof("gofer.filesystem.Sync: dentry.syncCachedFile failed: %v", err)
+			ctx.Infof("gofer.filesystem.syncHandles: dentry.syncCachedFile failed: %v", err)
 			if retErr == nil {
 				retErr = err
 			}
@@ -89,7 +103,7 @@ func (fs *filesystem) Sync(ctx context.Context) error {
 	// handles (so they won't be synced by the above).
 	for _, sffd := range sffds {
 		if err := sffd.sync(ctx, true /* forFilesystemSync */, false /* dataOnly */); err != nil {
-			ctx.Infof("gofer.filesystem.Sync: specialFileFD.sync failed: %v", err)
+			ctx.Infof("gofer.filesystem.syncHandles: specialFileFD.sync failed: %v", err)
 			if retErr == nil {
 				retErr = err
 			}

@@ -103,11 +103,10 @@ func (fs *filesystem) getDirectfsRootDentry(ctx context.Context, rootHostFD int,
 	return dentry, nil
 }
 
-// directfsInode is a host inode implementation. It represents a inode
-// backed by a host file descriptor. All operations are directly performed on
-// the host. A gofer is only involved for path-based syscalls on sockets and
-// for xattr syscalls on sockets and symlinks, which reject their O_PATH
-// control FDs.
+// directfsInode represents an inode backed by a host file descriptor.
+// The gofer handles path-based syscalls on sockets and xattr syscalls on
+// sockets and symlinks, which reject their O_PATH control FDs. Filesystem-wide
+// sync also goes through the gofer, using its mount root FD.
 //
 // +stateify savable
 type directfsInode struct {
