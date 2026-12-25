@@ -788,6 +788,35 @@ func verifySpuriousRecoveryMetric(t *testing.T, c *context.Context, numSpuriousR
 	}
 }
 
+// verifyRecoveryUndo verifies the congestion control state after a spurious
+// recovery ends.
+func verifyRecoveryUndo(t *testing.T, c *context.Context, wantSsthresh, wantCwnd int) {
+	t.Helper()
+
+	pollFn := func() error {
+		info := tcpip.TCPInfoOption{}
+		if err := c.EP.GetSockOpt(&info); err != nil {
+			return fmt.Errorf("c.EP.GetSockOpt(&%T) = %s", info, err)
+		}
+		if got, want := info.CcState, tcpip.Open; got != want {
+			return fmt.Errorf("got info.CcState = %v, want = %v", got, want)
+		}
+		// The RFC 4015 Eifel response restores Ssthresh to the pipe
+		// estimate from before the recovery.
+		if got, want := info.SndSsthresh, uint32(wantSsthresh); got != want {
+			return fmt.Errorf("Ssthresh was not restored on spurious recovery exit: got info.SndSsthresh = %d, want = %d", got, want)
+		}
+		// SndCwnd is FlightSize + min(bytes_acked, IW).
+		if got, want := info.SndCwnd, uint32(wantCwnd); got != want {
+			return fmt.Errorf("SndCwnd was not reset on spurious recovery exit: got info.SndCwnd = %d, want = %d", got, want)
+		}
+		return nil
+	}
+	if err := testutil.Poll(pollFn, 1*time.Second); err != nil {
+		t.Error(err)
+	}
+}
+
 func checkReceivedPacket(t *testing.T, c *context.Context, tcpHdr header.TCP, bytesRead uint32, b *buffer.View, data []byte) {
 	payloadLen := uint32(len(tcpHdr.Payload()))
 	checker.IPv4(t, b,
@@ -930,6 +959,15 @@ func testSpuriousRecoveryWithRTO(t *testing.T, timestamps bool, ackOptions func(
 	if got := stats.SpuriousRTORecovery.Value(); got != want {
 		t.Errorf("SpuriousRTORecovery counter = %d, want %d", got, want)
 	}
+	if !wantSpurious {
+		return
+	}
+
+	// Acknowledge all outstanding data to exit RTO recovery and verify
+	// that the RFC 4015 Eifel response restored the congestion control
+	// state. Ssthresh was never reduced, so it stays unlimited.
+	c.SendAck(seqnum.Value(context.TestInitialSequenceNumber).Add(1), numPackets*maxPayload)
+	verifyRecoveryUndo(t, c, tcp.InitialSsthresh, numPackets-1)
 }
 
 func TestEifelRetransmissionTimestamps(t *testing.T) {
@@ -1020,6 +1058,12 @@ func TestSACKDetectSpuriousRecoveryWithDupACK(t *testing.T) {
 	numAck := 0
 	probeDone := make(chan struct{})
 	probe := func(s *tcp.TCPEndpointState) {
+		select {
+		case <-probeDone:
+			// Ignore the ACK that ends recovery.
+			return
+		default:
+		}
 		if numAck < 3 {
 			numAck++
 			return
@@ -1109,6 +1153,12 @@ func TestSACKDetectSpuriousRecoveryWithDupACK(t *testing.T) {
 	<-probeDone
 
 	verifySpuriousRecoveryMetric(t, c, 1 /* numSpuriousRecovery */, 0 /* numSpuriousRTO */)
+
+	// Acknowledge all outstanding data to exit SACK recovery and verify
+	// that the RFC 4015 Eifel response restored the congestion control
+	// state. Two of the acknowledged packets were already SACKed.
+	c.SendAck(seq, numPackets*maxPayload)
+	verifyRecoveryUndo(t, c, tcp.InitialCwnd, numPackets-1-2)
 }
 
 func TestNoSpuriousRecoveryWithDSACK(t *testing.T) {
@@ -1221,4 +1271,344 @@ func TestMain(m *testing.M) {
 	time.Sleep(1 * time.Second)
 	refs.DoLeakCheck()
 	os.Exit(code)
+}
+
+// eifelTest is a connection with SACK, timestamps and Reno on a manual clock.
+// Its sender state is reported on observed after every segment it processes.
+type eifelTest struct {
+	t        *testing.T
+	c        *context.Context
+	clock    *faketime.ManualClock
+	peer     *context.RawEndpoint
+	observed chan tcp.TCPSenderState
+	// data is what the test writes, one full-sized packet at a time.
+	data []byte
+	// peerTS is the timestamp of the peer's last ACK.
+	peerTS uint32
+}
+
+// newEifelTest connects, with or without RACK, and prepares the given number
+// of full-sized packets of data to write.
+func newEifelTest(t *testing.T, packets int, rack bool) *eifelTest {
+	t.Helper()
+	e := &eifelTest{
+		t:        t,
+		clock:    faketime.NewManualClock(),
+		observed: make(chan tcp.TCPSenderState, 32),
+		data:     make([]byte, packets*maxPayload),
+		peerTS:   10,
+	}
+	for i := range e.data {
+		e.data[i] = byte(i)
+	}
+	e.c = context.NewWithOpts(t, context.Options{
+		MTU: mtu, EnableV4: true, Clock: e.clock,
+		Probe: func(s *tcp.TCPEndpointState) { e.observed <- s.Sender },
+	})
+	t.Cleanup(e.c.Cleanup)
+	e2e.SetStackSACKPermitted(t, e.c, true)
+	if !rack {
+		e2e.SetStackTCPRecovery(t, e.c, 0)
+	}
+	cc := tcpip.CongestionControlOption("reno")
+	if err := e.c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &cc); err != nil {
+		t.Fatal(err)
+	}
+	e.peer = e2e.CreateConnectedWithSACKAndTS(e.c)
+	e.clock.Advance(time.Duration(uint32(1000)-e.peer.RecentTS) * time.Millisecond)
+	return e
+}
+
+func (e *eifelTest) info() tcpip.TCPInfoOption {
+	e.t.Helper()
+	var info tcpip.TCPInfoOption
+	if err := e.c.EP.GetSockOpt(&info); err != nil {
+		e.t.Fatal(err)
+	}
+	return info
+}
+
+// write queues data[from:to].
+func (e *eifelTest) write(from, to int) {
+	e.t.Helper()
+	if n, err := e.c.EP.Write(bytes.NewReader(e.data[from:to]), tcpip.WriteOptions{}); err != nil || int(n) != to-from {
+		e.t.Fatalf("write = (%d,%v), want (%d,nil)", n, err, to-from)
+	}
+}
+
+// packet receives the full-sized packet that starts at offset and returns its
+// timestamp.
+func (e *eifelTest) packet(offset int) uint32 {
+	e.t.Helper()
+	v := e.c.GetPacket()
+	defer v.Release()
+	h := header.TCP(header.IPv4(v.AsSlice()).Payload())
+	checkReceivedPacket(e.t, e.c, h, uint32(offset), v, e.data)
+	if len(h.Payload()) != maxPayload || !h.ParsedOptions().TS {
+		e.t.Fatalf("offset %d: payload=%d TS=%t", offset, len(h.Payload()), h.ParsedOptions().TS)
+	}
+	return h.ParsedOptions().TSVal
+}
+
+// expire fires the retransmission timer and returns the timestamp of the
+// resent packet, which starts at offset.
+func (e *eifelTest) expire(offset int) uint32 {
+	e.t.Helper()
+	e.clock.Advance(e.info().RTO + time.Millisecond)
+	return e.packet(offset)
+}
+
+// ack acknowledges the first n bytes with the timestamp echo and the SACK
+// blocks, and returns the sender state once it has processed that ACK.
+func (e *eifelTest) ack(n int, echo uint32, sacked ...header.SACKBlock) tcp.TCPSenderState {
+	e.t.Helper()
+	e.peerTS++
+	opts := timestampOption(e.peerTS, echo)
+	if len(sacked) > 0 {
+		var sack [header.TCPOptionsMaximumSize]byte
+		l := header.EncodeNOP(sack[:])
+		l += header.EncodeNOP(sack[l:])
+		l += header.EncodeSACKBlocks(sacked, sack[l:])
+		opts = append(opts, sack[:l]...)
+	}
+	want := e.c.IRS.Add(1 + seqnum.Size(n))
+	e.c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort, DstPort: e.c.Port, Flags: header.TCPFlagAck,
+		SeqNum: e.peer.NextSeqNum, AckNum: want, RcvWnd: 30000, TCPOpts: opts,
+	})
+	deadline := time.NewTimer(time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case s := <-e.observed:
+			if s.SndUna == want {
+				return s
+			}
+		case <-deadline.C:
+			e.t.Fatal("ACK was not processed")
+		}
+	}
+}
+
+// TestEifelFiniteApplicationFlight times out an application-limited flight
+// of three packets, after a genuine timeout set ssthresh to 2 and cwnd grew
+// back past 3. When the ACK echoes the original transmission, the RFC 4015
+// Eifel response restores ssthresh to max(FlightSize, ssthresh) = 3, which
+// is neither cwnd nor the old ssthresh. In repair_ack the ACKs echo the
+// retransmissions, so the timeout is genuine and ssthresh stays at 2.
+func TestEifelFiniteApplicationFlight(t *testing.T) {
+	for _, scenario := range []string{"original_ack", "repair_ack"} {
+		t.Run(scenario, func(t *testing.T) {
+			e := newEifelTest(t, 16, false /* rack */)
+			stats := e.c.Stack().Stats().TCP
+			sent := 0
+			// send writes count packets and returns the last one's timestamp.
+			send := func(count int) uint32 {
+				t.Helper()
+				end := sent + count*maxPayload
+				if end > len(e.data) {
+					t.Fatal("packet budget exceeded")
+				}
+				e.write(sent, end)
+				var ts uint32
+				for ; sent < end; sent += maxPayload {
+					ts = e.packet(sent)
+				}
+				return ts
+			}
+			// ack also checks what the ACK leaves in flight.
+			ack := func(n int, echo uint32) tcp.TCPSenderState {
+				t.Helper()
+				s := e.ack(n, echo)
+				if want := (sent - n) / maxPayload; s.SndNxt != e.c.IRS.Add(1+seqnum.Size(sent)) || s.Outstanding != want {
+					t.Fatalf("wrong remaining flight: UNA=%d NXT=%d outstanding=%d want=%d", s.SndUna, s.SndNxt, s.Outstanding, want)
+				}
+				return s
+			}
+			// rto also checks that the timer really expired.
+			rto := func(offset int, original uint32, wantTimeouts uint64) uint32 {
+				t.Helper()
+				repair := e.expire(offset)
+				if repair <= original || e.info().CcState != tcpip.RTORecovery || stats.Timeouts.Value() != wantTimeouts {
+					t.Fatalf("missing real timeout: original=%d repair=%d state=%v timeouts=%d", original, repair, e.info().CcState, stats.Timeouts.Value())
+				}
+				return repair
+			}
+
+			// A genuine timeout sets a finite ssthresh.
+			original := send(1)
+			repair := rto(0, original, 1)
+			state := ack(sent, repair)
+			if state.Ssthresh != 2 || state.SpuriousRecovery || e.info().CcState != tcpip.Open {
+				t.Fatalf("genuine recovery: threshold=%d spurious=%t state=%v", state.Ssthresh, state.SpuriousRecovery, e.info().CcState)
+			}
+			// Grow cwnd past 3 through Reno congestion avoidance.
+			for round := 0; state.SndCwnd <= 3 && round < 4; round++ {
+				e.clock.Advance(time.Millisecond)
+				ts := send(state.SndCwnd)
+				e.clock.Advance(time.Millisecond)
+				state = ack(sent, ts)
+			}
+			if state.SndCwnd <= 3 || state.Ssthresh != 2 || e.info().CcState != tcpip.Open {
+				t.Fatalf("precondition: cwnd=%d threshold=%d state=%v", state.SndCwnd, state.Ssthresh, e.info().CcState)
+			}
+			before := state
+			offset := sent
+			e.clock.Advance(time.Millisecond)
+			original = send(3)
+			if got := e.info().SndCwnd; got != uint32(before.SndCwnd) {
+				t.Fatalf("window changed before RTO: %d", got)
+			}
+			// Nothing else is in flight, so these three packets are an
+			// application-limited flight: less than cwnd, more than
+			// ssthresh. ACK only the first, to meet RFC 3522 step 5
+			// without a prior DSACK.
+			repair = rto(offset, original, 2)
+			echo, wantSpurious, wantSsthresh := original, uint64(1), 3
+			if scenario == "repair_ack" {
+				echo, wantSpurious, wantSsthresh = repair, 0, 2
+			}
+			ack(offset+maxPayload, echo)
+			if stats.SpuriousRecovery.Value() != wantSpurious || stats.SpuriousRTORecovery.Value() != wantSpurious || e.info().CcState != tcpip.RTORecovery {
+				t.Fatalf("wrong partial recovery path: spurious=%d RTOspurious=%d state=%v", stats.SpuriousRecovery.Value(), stats.SpuriousRTORecovery.Value(), e.info().CcState)
+			}
+			// Go-back-N resends the rest of the flight, and repair_ack
+			// echoes the last resend. In original_ack, a sender that
+			// implements RFC 4015 step (8) does not resend, so check a
+			// resend only if there is one.
+			for resent := offset + maxPayload; resent < sent; resent += maxPayload {
+				if scenario == "repair_ack" {
+					if echo = e.packet(resent); echo < repair {
+						t.Fatalf("resend timestamp %d precedes the first repair's %d", echo, repair)
+					}
+				} else if v := e.c.GetPacketNonBlocking(); v != nil {
+					h := header.TCP(header.IPv4(v.AsSlice()).Payload())
+					checkReceivedPacket(t, e.c, h, uint32(resent), v, e.data)
+					v.Release()
+				}
+			}
+			state = ack(sent, echo)
+			if stats.SpuriousRecovery.Value() != wantSpurious || stats.SpuriousRTORecovery.Value() != wantSpurious || e.info().CcState != tcpip.Open {
+				t.Fatalf("wrong recovery path: spurious=%d RTOspurious=%d state=%v", stats.SpuriousRecovery.Value(), stats.SpuriousRTORecovery.Value(), e.info().CcState)
+			}
+			if state.Ssthresh != wantSsthresh {
+				t.Errorf("ssthresh after the application-limited flight = %d, want %d (cwnd was %d)", state.Ssthresh, wantSsthresh, before.SndCwnd)
+			}
+		})
+	}
+}
+
+// TestEifelGenuineLossInSpuriousRecovery finds a timeout spurious while
+// another packet is lost: in "timeout" a second timeout resends it, in "rack"
+// RACK detects it from a SACK on the ACK that shows the timeout spurious, and
+// in "rack_before_eifel" RACK detects it from an earlier duplicate ACK. The
+// response to that genuine loss must stand when recovery ends.
+func TestEifelGenuineLossInSpuriousRecovery(t *testing.T) {
+	for _, scenario := range []string{"timeout", "rack", "rack_before_eifel"} {
+		t.Run(scenario, func(t *testing.T) {
+			e := newEifelTest(t, 4, scenario != "timeout" /* rack */)
+			// drain discards the go-back-N resends that follow an ACK.
+			drain := func() {
+				for v := e.c.GetPacketNonBlocking(); v != nil; v = e.c.GetPacketNonBlocking() {
+					v.Release()
+				}
+			}
+
+			// The last two packets go out 1 ms after the first two, so that
+			// RACK can tell that the third was sent after the second.
+			e.write(0, 2*maxPayload)
+			original := e.packet(0)
+			e.packet(maxPayload)
+			e.clock.Advance(time.Millisecond)
+			e.write(2*maxPayload, len(e.data))
+			e.packet(2 * maxPayload)
+			e.packet(3 * maxPayload)
+			var sacked []header.SACKBlock
+			if scenario != "timeout" {
+				// RACK probes the last packet before the timeout. The SACK
+				// below covers the third packet, sent only once, so RACK
+				// marks the second packet lost.
+				e.expire(3 * maxPayload)
+				sacked = []header.SACKBlock{{Start: e.c.IRS.Add(1 + 2*maxPayload), End: e.c.IRS.Add(1 + 3*maxPayload)}}
+			}
+			e.expire(0)
+			stats := e.c.Stack().Stats().TCP
+			spurious := stats.SpuriousRTORecovery
+			if scenario == "rack_before_eifel" {
+				// RACK enters recovery on a duplicate ACK, before any ACK
+				// shows the timeout spurious.
+				if s := e.ack(0, e.peer.RecentTS, sacked...); !s.FastRecovery.Active || s.SpuriousRecovery {
+					t.Fatalf("after the duplicate ACK: recovery = %t, spurious = %t, want true, false", s.FastRecovery.Active, s.SpuriousRecovery)
+				}
+				// The verdict comes during RACK's recovery.
+				spurious = stats.SpuriousRecovery
+			}
+			e.ack(maxPayload, original, sacked...)
+			if got := spurious.Value(); got != 1 {
+				t.Fatalf("spurious recoveries = %d, want 1", got)
+			}
+			var repair uint32
+			wantTimeouts := uint64(1)
+			if scenario == "timeout" {
+				// The second packet is lost, so a second timeout resends it.
+				drain()
+				repair = e.expire(maxPayload)
+				wantTimeouts = 2
+			} else {
+				repair = e.packet(maxPayload)
+				drain()
+			}
+			state := e.ack(len(e.data), repair)
+			if e.info().CcState != tcpip.Open || stats.Timeouts.Value() != wantTimeouts {
+				t.Fatalf("recovery did not end as expected: state=%v timeouts=%d, want %d", e.info().CcState, stats.Timeouts.Value(), wantTimeouts)
+			}
+			// Reno's loss and timeout responses set ssthresh to
+			// max(FlightSize/2, 2).
+			if state.Ssthresh != 2 {
+				t.Errorf("ssthresh after a genuine loss = %d, want 2", state.Ssthresh)
+			}
+		})
+	}
+}
+
+// TestTailLossProbeResponseIsKept repairs a lost tail packet with a tail loss
+// probe, after the peer has sent a DSACK. The RFC 4015 Eifel response must not
+// reverse the probe's loss response (RFC 8985 section 7.4.2).
+func TestTailLossProbeResponseIsKept(t *testing.T) {
+	e := newEifelTest(t, 5, true /* rack */)
+
+	// The ACK for the first packet also reports a duplicate of it: a DSACK.
+	e.write(0, maxPayload)
+	first := e.packet(0)
+	e.clock.Advance(10 * time.Millisecond)
+	e.ack(maxPayload, first, header.SACKBlock{Start: e.c.IRS.Add(1), End: e.c.IRS.Add(1 + maxPayload)})
+	stats := e.c.Stack().Stats().TCP
+	if stats.SegmentsAckedWithDSACK.Value() != 1 {
+		t.Fatalf("precondition: DSACKs = %d, want 1", stats.SegmentsAckedWithDSACK.Value())
+	}
+	// Send three more. The first two arrive, and the tail is lost.
+	e.write(maxPayload, 4*maxPayload)
+	e.packet(maxPayload)
+	second := e.packet(2 * maxPayload)
+	e.packet(3 * maxPayload)
+	e.clock.Advance(10 * time.Millisecond)
+	e.ack(3*maxPayload, second)
+	// The probe resends the tail and repairs the loss.
+	e.clock.Advance(500 * time.Millisecond)
+	probe := e.packet(3 * maxPayload)
+	e.clock.Advance(10 * time.Millisecond)
+	e.ack(4*maxPayload, probe)
+	// The response waits for an ACK beyond the probe (RFC 8985 section
+	// 7.4.2). Send one more packet and ACK it too.
+	e.write(4*maxPayload, len(e.data))
+	last := e.packet(4 * maxPayload)
+	e.clock.Advance(10 * time.Millisecond)
+	state := e.ack(len(e.data), last)
+	if e.info().CcState != tcpip.Open || stats.Timeouts.Value() != 0 {
+		t.Fatalf("precondition: state=%v timeouts=%d, want Open and 0", e.info().CcState, stats.Timeouts.Value())
+	}
+	// Reno's loss response sets ssthresh to max(FlightSize/2, 2).
+	if state.Ssthresh != 2 {
+		t.Errorf("ssthresh after a loss repaired by a tail loss probe = %d, want 2", state.Ssthresh)
+	}
 }
