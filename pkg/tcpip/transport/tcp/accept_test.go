@@ -17,15 +17,18 @@ package tcp
 import (
 	"context"
 	"net/netip"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -466,4 +469,321 @@ func TestListenerOnSetReceiveBufferSizePublishesAtomically(t *testing.T) {
 	connectAndCheck(40000, raisedBufSize)
 	listener.SocketOptions().SetReceiveBufferSize(reducedBufSize, true /* notify */)
 	connectAndCheck(40001, reducedBufSize)
+}
+
+// TestQueuedSegmentAfterDeviceChange tests what happens to a segment that is in
+// the queue of a listener when the listener moves to another device.
+func TestQueuedSegmentAfterDeviceChange(t *testing.T) {
+	const (
+		nicID      tcpip.NICID = 1
+		otherNICID tcpip.NICID = 2
+		clientPort uint16      = 40000
+		listenPort uint16      = 8080
+	)
+	local := netip.AddrFrom4([4]byte{192, 0, 2, 1})
+	remote := netip.AddrFrom4([4]byte{192, 0, 2, 2})
+
+	for _, test := range []struct {
+		name string
+		// newListener is true if another listener has the port on the device on
+		// which the segment arrived.
+		newListener bool
+		// segments are the flags of the queued segments.
+		segments []header.TCPFlags
+		// want are the flags of the only reply.
+		want header.TCPFlags
+	}{
+		{
+			name:        "NewListener",
+			newListener: true,
+			segments:    []header.TCPFlags{header.TCPFlagSyn},
+			want:        header.TCPFlagSyn | header.TCPFlagAck,
+		},
+		{
+			name:     "NoListener",
+			segments: []header.TCPFlags{header.TCPFlagRst, header.TCPFlagSyn},
+			want:     header.TCPFlagRst | header.TCPFlagAck,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			link := channel.New(16, 1500, "")
+			s := stack.New(stack.Options{
+				Clock:              faketime.NewManualClock(),
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+			})
+			t.Cleanup(func() {
+				s.Destroy()
+				link.Close()
+			})
+			if err := s.CreateNIC(nicID, link); err != nil {
+				t.Fatalf("CreateNIC(%d): %s", nicID, err)
+			}
+			if err := s.CreateNIC(otherNICID, channel.New(1, 1500, "")); err != nil {
+				t.Fatalf("CreateNIC(%d): %s", otherNICID, err)
+			}
+			protocolAddr := tcpip.ProtocolAddress{
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: netip.PrefixFrom(local, 24),
+			}
+			if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(%d, %+v): %s", nicID, protocolAddr, err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+
+			listen := func() *Endpoint {
+				t.Helper()
+				ep, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+				if err != nil {
+					t.Fatalf("NewEndpoint: %s", err)
+				}
+				t.Cleanup(ep.Close)
+				if err := ep.SocketOptions().SetBindToDevice(int32(nicID)); err != nil {
+					t.Fatalf("SetBindToDevice(%d): %s", nicID, err)
+				}
+				if err := ep.Bind(tcpip.FullAddress{Port: listenPort}); err != nil {
+					t.Fatalf("Bind: %s", err)
+				}
+				if err := ep.Listen(4); err != nil {
+					t.Fatalf("Listen: %s", err)
+				}
+				return ep.(*Endpoint)
+			}
+			listener := listen()
+
+			// SetBindToDevice takes the lock of the endpoint, and nothing stays
+			// in the queue when the lock is free. So take the segments out of the
+			// queue, and put them back after the change.
+			listener.LockUser()
+			for _, flags := range test.segments {
+				b := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize)
+				ip := header.IPv4(b)
+				ip.Encode(&header.IPv4Fields{
+					TotalLength: uint16(len(b)),
+					TTL:         64,
+					Protocol:    uint8(ProtocolNumber),
+					SrcAddr:     remote,
+					DstAddr:     local,
+				})
+				ip.SetChecksum(^ip.CalculateChecksum())
+				tcp := header.TCP(ip.Payload())
+				tcp.Encode(&header.TCPFields{
+					SrcPort:    clientPort,
+					DstPort:    listenPort,
+					DataOffset: header.TCPMinimumSize,
+					Flags:      flags,
+					WindowSize: 65535,
+				})
+				tcp.SetChecksum(^tcp.CalculateChecksum(header.PseudoHeaderChecksum(ProtocolNumber, remote, local, header.TCPMinimumSize)))
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					Payload: buffer.MakeWithData(b),
+				})
+				link.InjectInbound(ipv4.ProtocolNumber, pkt)
+				pkt.DecRef()
+			}
+			var queued []*segment
+			for s := listener.segmentQueue.dequeue(); s != nil; s = listener.segmentQueue.dequeue() {
+				queued = append(queued, s)
+			}
+			listener.UnlockUser()
+			if got, want := len(queued), len(test.segments); got != want {
+				t.Fatalf("got %d queued segments, want %d", got, want)
+			}
+
+			if err := listener.SocketOptions().SetBindToDevice(int32(otherNICID)); err != nil {
+				t.Fatalf("SetBindToDevice(%d): %s", otherNICID, err)
+			}
+			var newListener *Endpoint
+			if test.newListener {
+				newListener = listen()
+			}
+			listener.LockUser()
+			for _, s := range queued {
+				if !listener.enqueueSegment(s) {
+					t.Error("enqueueSegment() = false, want true")
+				}
+				s.DecRef()
+			}
+			listener.UnlockUser()
+
+			pkt := link.ReadContext(t.Context())
+			if pkt == nil {
+				t.Fatal("got no reply")
+			}
+			defer pkt.DecRef()
+			if got := header.TCP(pkt.TransportHeader().Slice()); got.Flags() != test.want || got.AckNumber() != 1 {
+				t.Errorf("got reply with flags = %s, ack = %d, want flags = %s, ack = 1", got.Flags(), got.AckNumber(), test.want)
+			}
+			if test.newListener {
+				// The reply is sent before the handshake is recorded, but both
+				// happen under the lock.
+				newListener.mu.Lock()
+				defer newListener.mu.Unlock()
+				newListener.acceptMu.Lock()
+				defer newListener.acceptMu.Unlock()
+				if got := len(newListener.acceptQueue.pendingEndpoints); got != 1 {
+					t.Errorf("new listener has %d pending handshakes, want 1", got)
+				}
+			}
+		})
+	}
+}
+
+// TestListenPortInUse tests that a dual-stack endpoint that cannot listen,
+// because another listener has the IPv4 port, stays bound and gets no segments.
+func TestListenPortInUse(t *testing.T) {
+	const (
+		nicID      tcpip.NICID = 1
+		clientPort uint16      = 40000
+		listenPort uint16      = 8080
+	)
+	localV4 := netip.AddrFrom4([4]byte{192, 0, 2, 1})
+	remoteV4 := netip.AddrFrom4([4]byte{192, 0, 2, 2})
+	localV6 := netip.MustParseAddr("2001:db8::1")
+	remoteV6 := netip.MustParseAddr("2001:db8::2")
+
+	link := channel.New(16, 1500, "")
+	s := stack.New(stack.Options{
+		Clock:              faketime.NewManualClock(),
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Destroy()
+		link.Close()
+	})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC(%d): %s", nicID, err)
+	}
+	for _, protocolAddr := range []tcpip.ProtocolAddress{
+		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(localV4, 24)},
+		{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: netip.PrefixFrom(localV6, 64)},
+	} {
+		if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%d, %+v): %s", nicID, protocolAddr, err)
+		}
+	}
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4EmptySubnet, NIC: nicID},
+		{Destination: header.IPv6EmptySubnet, NIC: nicID},
+	})
+
+	bind := func(netProto tcpip.NetworkProtocolNumber) *Endpoint {
+		t.Helper()
+		ep, err := s.NewEndpoint(ProtocolNumber, netProto, &waiter.Queue{})
+		if err != nil {
+			t.Fatalf("NewEndpoint(_, %d, _): %s", netProto, err)
+		}
+		t.Cleanup(ep.Close)
+		ep.SocketOptions().SetReuseAddress(true)
+		if err := ep.Bind(tcpip.FullAddress{Port: listenPort}); err != nil {
+			t.Fatalf("Bind: %s", err)
+		}
+		return ep.(*Endpoint)
+	}
+	dualStack, v4 := bind(ipv6.ProtocolNumber), bind(ipv4.ProtocolNumber)
+	if err := v4.Listen(4); err != nil {
+		t.Fatalf("Listen: %s", err)
+	}
+
+	sendSYN := func(netProto tcpip.NetworkProtocolNumber) {
+		src, dst := remoteV4, localV4
+		ipSize := header.IPv4MinimumSize
+		if netProto == ipv6.ProtocolNumber {
+			src, dst = remoteV6, localV6
+			ipSize = header.IPv6MinimumSize
+		}
+		b := make([]byte, ipSize+header.TCPMinimumSize)
+		if netProto == ipv6.ProtocolNumber {
+			header.IPv6(b).Encode(&header.IPv6Fields{
+				PayloadLength:     header.TCPMinimumSize,
+				TransportProtocol: ProtocolNumber,
+				HopLimit:          64,
+				SrcAddr:           src,
+				DstAddr:           dst,
+			})
+		} else {
+			ip := header.IPv4(b)
+			ip.Encode(&header.IPv4Fields{
+				TotalLength: uint16(len(b)),
+				TTL:         64,
+				Protocol:    uint8(ProtocolNumber),
+				SrcAddr:     src,
+				DstAddr:     dst,
+			})
+			ip.SetChecksum(^ip.CalculateChecksum())
+		}
+		tcp := header.TCP(b[ipSize:])
+		tcp.Encode(&header.TCPFields{
+			SrcPort:    clientPort,
+			DstPort:    listenPort,
+			DataOffset: header.TCPMinimumSize,
+			Flags:      header.TCPFlagSyn,
+			WindowSize: 65535,
+		})
+		tcp.SetChecksum(^tcp.CalculateChecksum(header.PseudoHeaderChecksum(ProtocolNumber, src, dst, header.TCPMinimumSize)))
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(b)})
+		defer pkt.DecRef()
+		link.InjectInbound(netProto, pkt)
+	}
+
+	// While v4 cannot queue a segment, the delivery of a SYN to it keeps its
+	// registration locked, so no endpoint can register for the IPv4 port. Another
+	// goroutine holds the lock, because this one takes locks that precede it.
+	locked, unlock := make(chan struct{}), make(chan struct{})
+	go func() {
+		v4.segmentQueue.mu.Lock()
+		defer v4.segmentQueue.mu.Unlock()
+		close(locked)
+		<-unlock
+	}()
+	<-locked
+	delivered := make(chan struct{})
+	go func() {
+		defer close(delivered)
+		sendSYN(ipv4.ProtocolNumber)
+	}()
+	for v4.stats.SegmentsReceived.Value() == 0 {
+		runtime.Gosched()
+	}
+	listenErr := make(chan tcpip.Error, 1)
+	go func() {
+		listenErr <- dualStack.Listen(4)
+	}()
+	// If Listen registers for the IPv6 port before it finds the conflict, it
+	// waits there, and the endpoint can get a SYN.
+	id := stack.TransportEndpointID{
+		Local:  netip.AddrPortFrom(localV6, listenPort),
+		Remote: netip.AddrPortFrom(remoteV6, clientPort),
+	}
+	for len(listenErr) == 0 && s.FindTransportEndpoint(ipv6.ProtocolNumber, ProtocolNumber, id, nicID) == nil {
+		runtime.Gosched()
+	}
+	sendSYN(ipv6.ProtocolNumber)
+	close(unlock)
+	<-delivered
+	if err := <-listenErr; !cmp.Equal(err, tcpip.Error(&tcpip.ErrPortInUse{})) {
+		t.Errorf("Listen() = %v, want %s", err, &tcpip.ErrPortInUse{})
+	}
+
+	// There is one reply to each SYN.
+	for i := 0; i < 2; i++ {
+		pkt := link.ReadContext(t.Context())
+		if pkt == nil {
+			t.Fatal("got no reply")
+		}
+		want := header.TCPFlagSyn | header.TCPFlagAck
+		if pkt.NetworkProtocolNumber == ipv6.ProtocolNumber {
+			want = header.TCPFlagRst | header.TCPFlagAck
+		}
+		if got := header.TCP(pkt.TransportHeader().Slice()).Flags(); got != want {
+			t.Errorf("got reply with flags = %s on protocol %d, want %s", got, pkt.NetworkProtocolNumber, want)
+		}
+		pkt.DecRef()
+	}
+
+	v4.Close()
+	if err := dualStack.Listen(4); err != nil {
+		t.Errorf("Listen after the other listener closed: %s", err)
+	}
 }

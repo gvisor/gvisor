@@ -363,7 +363,15 @@ func (pm *PortManager) reserveSpecificPortLocked(res Reservation, portSpecified 
 		}
 	}
 
-	// Reserve port on all network protocols.
+	pm.addReservationLocked(res)
+	return true
+}
+
+// addReservationLocked reserves the port on all given protocols, without a
+// check for conflicts.
+//
+// +checklocks:pm.mu
+func (pm *PortManager) addReservationLocked(res Reservation) {
 	flagBits := res.Flags.Bits()
 	dst := res.Dest
 	for _, network := range res.Networks {
@@ -387,8 +395,20 @@ func (pm *PortManager) reserveSpecificPortLocked(res Reservation, portSpecified 
 		destToCntr[dst] = counter
 		devToDest[res.BindToDevice] = destToCntr
 	}
+}
 
-	return true
+// MovePort moves a reservation to another device. It always succeeds: a socket
+// can change its device while another socket holds the same port on the new
+// device.
+//
+// +checklocksexclude:pm.mu
+func (pm *PortManager) MovePort(res Reservation, bindToDevice tcpip.NICID) {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+
+	pm.releasePortLocked(res)
+	res.BindToDevice = bindToDevice
+	pm.addReservationLocked(res)
 }
 
 // ReserveTuple adds a port reservation for the tuple on all given protocol.

@@ -518,3 +518,39 @@ func TestEmptyRange(t *testing.T) {
 		t.Fatalf("pickEphemeralPort with no ports = (%d, %v), want (0, ErrNoPortAvailable)", port, err)
 	}
 }
+
+func TestMovePort(t *testing.T) {
+	const port = 24
+	pm := NewPortManager()
+	rng := cryptorand.RNGFrom(cryptorand.Reader)
+	reservation := func(device tcpip.NICID) Reservation {
+		return Reservation{
+			Networks:     []tcpip.NetworkProtocolNumber{fakeNetworkNumber},
+			Transport:    fakeTransNumber,
+			Local:        netip.AddrPortFrom(anyIPAddress, port),
+			BindToDevice: device,
+		}
+	}
+	reserve := func(device tcpip.NICID, want tcpip.Error) {
+		t.Helper()
+		_, err := pm.ReservePort(rng, reservation(device), nil /* testPort */)
+		if diff := cmp.Diff(want, err); diff != "" {
+			t.Fatalf("pm.ReservePort(device %d) mismatch (-want +got):\n%s", device, diff)
+		}
+	}
+
+	reserve(0, nil)
+	reserve(2, &tcpip.ErrPortInUse{})
+	pm.MovePort(reservation(0), 1)
+	reserve(1, &tcpip.ErrPortInUse{})
+	reserve(2, nil)
+
+	// Two reservations can meet on a device. Each keeps the port in use.
+	pm.MovePort(reservation(1), 2)
+	reserve(1, nil)
+	pm.ReleasePort(reservation(1))
+	pm.ReleasePort(reservation(2))
+	reserve(2, &tcpip.ErrPortInUse{})
+	pm.ReleasePort(reservation(2))
+	reserve(0, nil)
+}

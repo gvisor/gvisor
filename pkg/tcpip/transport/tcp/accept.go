@@ -293,6 +293,7 @@ func (e *Endpoint) propagateInheritableOptionsLocked(n *Endpoint) {
 	n.userTimeout = e.userTimeout
 	n.portFlags = e.portFlags
 	n.boundBindToDevice = e.boundBindToDevice
+	n.ops.SetBindToDeviceNoNotify(int32(e.boundBindToDevice))
 	n.boundPortFlags = e.boundPortFlags
 	n.userMSS = e.userMSS
 	n.ops.SetMark(e.ops.GetMark())
@@ -378,10 +379,14 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 	if s.id.Local.Addr().Unmap().Is4() {
 		netProtos = []tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber, header.IPv6ProtocolNumber}
 	}
+	// The demuxer checks the device, but the device can change while the segment
+	// is in the queue of the listener. The segment then belongs to the listener
+	// that the demuxer now selects, if there is one.
+	wrongDevice := e.boundBindToDevice != 0 && !e.stack.IsInputNIC(e.boundBindToDevice, s.pkt.NICID, s.id.Local.Addr())
 	for _, netProto := range netProtos {
 		if newEP := e.stack.FindTransportEndpoint(netProto, ProtocolNumber, s.id, s.pkt.NICID); newEP != nil && newEP != e {
 			tcpEP := newEP.(*Endpoint)
-			if state := tcpEP.EndpointState(); !state.connecting() && !state.connected() {
+			if state := tcpEP.EndpointState(); !state.connecting() && !state.connected() && !(wrongDevice && state == StateListen) {
 				continue
 			}
 			if !tcpEP.enqueueSegment(s) {
@@ -396,10 +401,15 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 		}
 	}
 
+	if s.flags.Contains(header.TCPFlagRst) {
+		e.stack.Stats().DroppedPackets.Increment()
+		return nil
+	}
+
 	e.rcvQueueMu.Lock()
 	rcvClosed := e.RcvClosed
 	e.rcvQueueMu.Unlock()
-	if rcvClosed || s.flags.Contains(header.TCPFlagSyn|header.TCPFlagAck) {
+	if rcvClosed || wrongDevice || s.flags.Contains(header.TCPFlagSyn|header.TCPFlagAck) {
 		// If the endpoint is shutdown, reply with reset.
 		//
 		// RFC 793 section 3.4 page 35 (figure 12) outlines that a RST
@@ -410,10 +420,6 @@ func (e *Endpoint) handleListenSegment(s *segment) tcpip.Error {
 
 	ctx := e.listenCtx
 	switch {
-	case s.flags.Contains(header.TCPFlagRst):
-		e.stack.Stats().DroppedPackets.Increment()
-		return nil
-
 	case s.flags.Contains(header.TCPFlagSyn):
 		if e.acceptQueueIsFull() {
 			e.stack.Stats().TCP.ListenOverflowSynDrop.Increment()
