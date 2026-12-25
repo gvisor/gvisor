@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -41,8 +40,7 @@ import (
 // PortForward implements subcommands.Command for the "portforward" command.
 type PortForward struct {
 	containerLoader
-	portNum int
-	stream  string
+	stream string
 }
 
 // Name implements subcommands.Command.Name.
@@ -122,35 +120,30 @@ func (p *PortForward) Execute(ctx context.Context, f *flag.FlagSet, args ...any)
 		util.Fatalf("invalid port string %q", portStr)
 	}
 
-	localPort, err := strconv.Atoi(ports[0])
+	localPort, err := strconv.ParseUint(ports[0], 10, 16)
 	if err != nil {
 		util.Fatalf("invalid port string %q: %v", portStr, err)
 	}
-	portNum, err := strconv.Atoi(ports[1])
+	portNum, err := parseContainerPort(ports[1])
 	if err != nil {
-		util.Fatalf("invalid port string %q: %v", portStr, err)
-	}
-	if portNum <= 0 || portNum > math.MaxUint16 {
-		util.Fatalf("invalid port %d: %v", portNum, err)
+		util.Fatalf("%v", err)
 	}
 
 	// Start port forwarding with the local port.
-	l, err := net.Listen("tcp", ":"+strconv.Itoa(localPort))
+	l, err := net.Listen("tcp", fmt.Sprintf(":%d", localPort))
 	if err != nil {
 		return util.Errorf("port forwarding: %v", err)
 	}
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(ctx)
-	wg.Add(1)
-	go func(localPort, portNum int) {
+	wg.Go(func() {
 		defer cancel()
-		defer wg.Done()
 		// Print message to local user.
 		fmt.Printf("Forwarding local port %d to %d...\n", localPort, portNum)
-		if err := localForward(ctx, c, l, uint16(portNum)); err != nil {
+		if err := localForward(ctx, c, l, portNum); err != nil {
 			log.Warningf("port forwarding: %v", err)
 		}
-	}(localPort, portNum)
+	})
 
 	// Exit port forwarding if the container exits.
 	go func() {
@@ -218,16 +211,23 @@ func localForward(ctx context.Context, c *container.Container, l net.Listener, c
 	}
 }
 
+// parseContainerPort parses a port to forward to. The port cannot be 0.
+func parseContainerPort(s string) (uint16, error) {
+	port, err := strconv.ParseUint(s, 10, 16)
+	if err != nil {
+		return 0, fmt.Errorf("invalid container port: %w", err)
+	}
+	if port == 0 {
+		return 0, fmt.Errorf("invalid container port %q: %w", s, strconv.ErrRange)
+	}
+	return uint16(port), nil
+}
+
 // doStream does the stream version of the port-forward command.
 func (p *PortForward) doStream(ctx context.Context, port string, c *container.Container) error {
-	var err error
-	p.portNum, err = strconv.Atoi(port)
+	portNum, err := parseContainerPort(port)
 	if err != nil {
-		return fmt.Errorf("invalid port string %q: %v", port, err)
-	}
-
-	if p.portNum <= 0 || p.portNum > math.MaxUint16 {
-		return fmt.Errorf("invalid port %d: %v", p.portNum, err)
+		return err
 	}
 
 	f, err := openStream(p.stream)
@@ -237,7 +237,7 @@ func (p *PortForward) doStream(ctx context.Context, port string, c *container.Co
 	defer f.Close()
 
 	if err := c.PortForward(&sentryapi.PortForwardOpts{
-		Port:        uint16(p.portNum),
+		Port:        portNum,
 		ContainerID: c.ID,
 		FilePayload: urpc.FilePayload{Files: []*os.File{f}},
 	}); err != nil {

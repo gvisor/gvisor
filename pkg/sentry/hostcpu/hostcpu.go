@@ -45,12 +45,12 @@ func MaxPossibleCPU() (uint32, error) {
 	if err != nil {
 		return 0, fmt.Errorf("invalid %s (%q): %v", path, str, err)
 	}
-	return uint32(i), nil
+	return i, nil
 }
 
 // maxValueInLinuxBitmap returns the maximum value specified in str, which is a
 // string emitted by Linux's lib/bitmap.c:bitmap_print_to_pagebuf(list=true).
-func maxValueInLinuxBitmap(str string) (uint64, error) {
+func maxValueInLinuxBitmap(str string) (uint32, error) {
 	str = strings.TrimSpace(str)
 	// Find the last decimal number in str.
 	idx := strings.LastIndexFunc(str, func(c rune) bool {
@@ -59,9 +59,9 @@ func maxValueInLinuxBitmap(str string) (uint64, error) {
 	if idx != -1 {
 		str = str[idx+1:]
 	}
-	i, err := strconv.ParseUint(str, 10, 64)
+	i, err := strconv.ParseUint(str, 10, 32)
 	if err != nil {
 		return 0, err
 	}
-	return i, nil
+	return uint32(i), nil
 }

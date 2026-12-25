@@ -959,11 +959,11 @@ func RangeToBits(str string) ([]byte, error) {
 		}
 		ranges := strings.SplitN(r, "-", 2)
 		if len(ranges) > 1 {
-			start, err := strconv.ParseUint(ranges[0], 10, 32)
+			start, err := strconv.ParseInt(ranges[0], 10, 32)
 			if err != nil {
 				return nil, err
 			}
-			end, err := strconv.ParseUint(ranges[1], 10, 32)
+			end, err := strconv.ParseInt(ranges[1], 10, 32)
 			if err != nil {
 				return nil, err
 			}
@@ -974,7 +974,7 @@ func RangeToBits(str string) ([]byte, error) {
 				bits.SetBit(bits, int(i), 1)
 			}
 		} else {
-			val, err := strconv.ParseUint(ranges[0], 10, 32)
+			val, err := strconv.ParseInt(ranges[0], 10, 32)
 			if err != nil {
 				return nil, err
 			}
