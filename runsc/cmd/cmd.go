@@ -17,6 +17,7 @@ package cmd
 
 import (
 	"fmt"
+	"strconv"
 
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
@@ -48,4 +49,22 @@ func (c *containerLoader) loadContainer(conf *config.Config, f *flag.FlagSet, lo
 	}
 	c.cachedContainer = cont
 	return c.cachedContainer, nil
+}
+
+// int32Flag is a flag.Value for an int32. It rejects numbers that do not fit.
+type int32Flag int32
+
+// String implements flag.Value.String.
+func (i *int32Flag) String() string {
+	return strconv.FormatInt(int64(*i), 10)
+}
+
+// Set implements flag.Value.Set.
+func (i *int32Flag) Set(s string) error {
+	v, err := strconv.ParseInt(s, 0, 32)
+	if err != nil {
+		return err
+	}
+	*i = int32Flag(v)
+	return nil
 }

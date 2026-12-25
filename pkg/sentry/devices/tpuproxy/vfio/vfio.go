@@ -255,7 +255,7 @@ func RegisterTPUDeviceWithGuest(vfsObj *vfs.VirtualFilesystem, minor, hostGroupN
 	}
 	if err := vfsObj.RegisterDevice(vfs.CharDevice, major, minor, dev, &vfs.RegisterDeviceOptions{
 		GroupName: tpuDeviceGroupName,
-		Pathname:  path.Join("vfio", strconv.Itoa(int(hostGroupNum))),
+		Pathname:  path.Join("vfio", strconv.FormatUint(uint64(hostGroupNum), 10)),
 		FilePerms: 0666,
 	}); err != nil {
 		return 0, 0, err

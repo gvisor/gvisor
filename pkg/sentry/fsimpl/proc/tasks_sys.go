@@ -953,11 +953,12 @@ func (pr *portRange) Write(ctx context.Context, _ *vfs.FileDescription, src user
 	}
 
 	// Port numbers must be uint16s.
-	if ports[0] < 0 || ports[1] < 0 || ports[0] > math.MaxUint16 || ports[1] > math.MaxUint16 {
+	start, end := ports[0], ports[1]
+	if start < 0 || end < 0 || start > math.MaxUint16 || end > math.MaxUint16 {
 		return 0, linuxerr.EINVAL
 	}
 
-	if err := pr.stack.SetPortRange(uint16(ports[0]), uint16(ports[1])); err != nil {
+	if err := pr.stack.SetPortRange(uint16(start), uint16(end)); err != nil {
 		return 0, err
 	}
 	return n, nil
