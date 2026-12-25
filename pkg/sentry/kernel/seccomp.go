@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 const (
@@ -53,6 +54,10 @@ type SyscallFilter struct {
 	// fixed holds the actions that depend on the syscall number only.
 	// It may be nil.
 	fixed *fixedSyscallActions
+
+	// If the seccomp filter has a notify listener attached, listenerInfo
+	// contains information about the listener.
+	listenerInfo *SeccompListenerInfo
 }
 
 // fixedSyscallActions maps syscall numbers to seccomp actions for one
@@ -69,9 +74,10 @@ type fixedSyscallActions struct {
 }
 
 // NewSyscallFilter returns a filter that evaluates `program` for all
-// syscalls.
-func NewSyscallFilter(program bpf.Program) SyscallFilter {
-	return SyscallFilter{program: program}
+// syscalls. A seccomp user notification listener `listenerInfo` is optionally
+// registered if non-nil.
+func NewSyscallFilter(program bpf.Program, listenerInfo *SeccompListenerInfo) SyscallFilter {
+	return SyscallFilter{program: program, listenerInfo: listenerInfo}
 }
 
 // NewSyscallFilterWithFixedActions returns a filter for architecture
@@ -209,6 +215,26 @@ type taskSeccomp struct {
 	cacheAuditNumber uint32
 }
 
+// addRefs adjusts the refcounts contained within a taskSeccomp object by a
+// (possibly negative) delta.
+//
+// ts may be nil.
+//
+// Preconditions: if delta < 0, neither the signal mutex nor TaskSet.mu may
+// be locked.
+func (ts *taskSeccomp) addRefs(delta int64) {
+	if ts == nil {
+		return
+	}
+	for _, f := range ts.filters {
+		// Currently, the only sub-component inside of a taskSeccomp struct that
+		// keeps track of a refcount is the seccomp listener object.
+		if f.listenerInfo != nil {
+			f.listenerInfo.addRefs(delta)
+		}
+	}
+}
+
 // dataAsBPFInput returns a serialized BPF program, only valid on the current task
 // goroutine.
 //
@@ -235,9 +261,14 @@ func seccompSiginfo(t *Task, errno, sysno int32, ip hostarch.Addr) *linux.Signal
 // of syscall sysno at instruction pointer ip. (These parameters must be passed
 // in because vsyscalls do not use the values in t.Arch().)
 //
+// checkSeccompSyscall returns the action that the caller must take. If the
+// action is SECCOMP_RET_USER_NOTIF, it also returns the listener of the filter
+// that returned this action. This listener is nil if that filter has no
+// listener.
+//
 // Preconditions: The caller must be running on the task goroutine.
-func (t *Task) checkSeccompSyscall(sysno int32, args arch.SyscallArguments, ip hostarch.Addr, recheckAfterTrace bool) linux.BPFAction {
-	result := linux.BPFAction(t.evaluateSyscallFilters(sysno, args, ip))
+func (t *Task) checkSeccompSyscall(sysno int32, args arch.SyscallArguments, ip hostarch.Addr, recheckAfterTrace bool) (linux.BPFAction, *SeccompListenerInfo) {
+	result, listenerInfo := t.evaluateSyscallFilters(sysno, args, ip)
 	// Extract the action using SECCOMP_RET_ACTION_FULL rather than
 	// SECCOMP_RET_ACTION: SECCOMP_RET_ACTION (0x7fff0000) would truncate
 	// SECCOMP_RET_KILL_PROCESS (0x80000000) to SECCOMP_RET_KILL_THREAD.
@@ -273,18 +304,24 @@ func (t *Task) checkSeccompSyscall(sysno int32, args arch.SyscallArguments, ip h
 		// If there is no tracer present, -ENOSYS is returned to userland and
 		// the system call is not executed."
 		if recheckAfterTrace {
-			return linux.SECCOMP_RET_ALLOW
+			return linux.SECCOMP_RET_ALLOW, nil
 		}
 		if !t.ptraceSeccomp(result.Data()) {
 			// This useless-looking temporary is needed because Go.
 			tmp := uintptr(unix.ENOSYS)
 			t.Arch().SetReturn(-tmp)
-			return linux.SECCOMP_RET_ERRNO
+			return linux.SECCOMP_RET_ERRNO, nil
 		}
+
+	case linux.SECCOMP_RET_USER_NOTIF:
+		// "Forward the system call to an attached user-space supervisor
+		// process to allow that process to decide what to do with the system
+		// call." - seccomp(2)
+		return action, listenerInfo
 
 	case linux.SECCOMP_RET_LOG:
 		t.Debugf("Syscall %d: logged by seccomp", sysno)
-		return linux.SECCOMP_RET_ALLOW
+		return linux.SECCOMP_RET_ALLOW, nil
 
 	case linux.SECCOMP_RET_ALLOW:
 		// "Results in the system call being executed."
@@ -301,27 +338,15 @@ func (t *Task) checkSeccompSyscall(sysno int32, args arch.SyscallArguments, ip h
 
 	default:
 		// consistent with Linux
-		return linux.SECCOMP_RET_KILL_THREAD
+		return linux.SECCOMP_RET_KILL_THREAD, nil
 	}
-	return action
+	return action, nil
 }
 
-func (t *Task) evaluateSyscallFilters(sysno int32, args arch.SyscallArguments, ip hostarch.Addr) uint32 {
-	ret := uint32(linux.SECCOMP_RET_ALLOW)
-	ts := t.seccomp.Load()
-	if ts == nil {
-		return ret
-	}
-	arch := t.image.st.AuditNumber
-	if arch == ts.cacheAuditNumber && sysno >= 0 && sysno <= sentry.MaxSyscallNum {
-		if cached := ts.cache[sysno]; cached != noBPFAction {
-			return uint32(cached)
-		}
-	}
-
+func (t *Task) newSeccompData(sysno int32, args arch.SyscallArguments, ip hostarch.Addr) linux.SeccompData {
 	data := linux.SeccompData{
 		Nr:                 sysno,
-		Arch:               arch,
+		Arch:               t.image.st.AuditNumber,
 		InstructionPointer: uint64(ip),
 	}
 	// data.args is []uint64 and args is []arch.SyscallArgument (uintptr), so
@@ -332,15 +357,37 @@ func (t *Task) evaluateSyscallFilters(sysno int32, args arch.SyscallArguments, i
 		}
 		data.Args[i] = arg.Uint64()
 	}
+	return data
+}
+
+func (t *Task) evaluateSyscallFilters(sysno int32, args arch.SyscallArguments, ip hostarch.Addr) (linux.BPFAction, *SeccompListenerInfo) {
+	ret := linux.BPFAction(linux.SECCOMP_RET_ALLOW)
+	var listenerInfo *SeccompListenerInfo
+	ts := t.seccomp.Load()
+	if ts == nil {
+		return ret, listenerInfo
+	}
+	arch := t.image.st.AuditNumber
+	if arch == ts.cacheAuditNumber && sysno >= 0 && sysno <= sentry.MaxSyscallNum {
+		if cached := ts.cache[sysno]; cached != noBPFAction {
+			return linux.BPFAction(cached), listenerInfo
+		}
+	}
+
+	data := t.newSeccompData(sysno, args, ip)
 	input := dataAsBPFInput(t, &data)
 
 	// "Every filter successfully installed will be evaluated (in reverse
 	// order) for each system call the task makes." - kernel/seccomp.c
 	for i := len(ts.filters) - 1; i >= 0; i-- {
-		thisRet, err := ts.filters[i].Evaluate(input)
+		filter := ts.filters[i]
+		thisRetRaw, err := filter.Evaluate(input)
+		thisRet := linux.BPFAction(thisRetRaw)
+		thisListenerInfo := filter.listenerInfo
 		if err != nil {
 			t.Debugf("seccomp-bpf filter %d returned error: %v", i, err)
-			thisRet = uint32(linux.SECCOMP_RET_KILL_THREAD)
+			thisRet = linux.BPFAction(linux.SECCOMP_RET_KILL_THREAD)
+			thisListenerInfo = nil
 		}
 		// "If multiple filters exist, the return value for the evaluation of a
 		// given system call will always use the highest precedent value." -
@@ -362,10 +409,11 @@ func (t *Task) evaluateSyscallFilters(sysno int32, args arch.SyscallArguments, i
 		// KILL_THREAD.
 		if int32(thisRet&linux.SECCOMP_RET_ACTION_FULL) < int32(ret&linux.SECCOMP_RET_ACTION_FULL) {
 			ret = thisRet
+			listenerInfo = thisListenerInfo
 		}
 	}
 
-	return ret
+	return ret, listenerInfo
 }
 
 // checkFilterCacheability executes `program` on the given `input`, and
@@ -378,6 +426,12 @@ func checkFilterCacheability(program bpf.Program, input bpf.Input, metrics *bpf.
 		if accessed && offset >= seccompCacheableInputSize {
 			return 0, false
 		}
+	}
+	if linux.BPFAction(metrics.ReturnValue)&linux.SECCOMP_RET_ACTION_FULL == linux.SECCOMP_RET_USER_NOTIF {
+		// Avoid caching RET_USER_NOTIF results. We could technically cache these,
+		// but we would need to store the listener alongside the cached actions in
+		// `taskSeccomp.cache`, which is likely not worth the memory cost.
+		return 0, false
 	}
 	return metrics.ReturnValue, true
 }
@@ -436,6 +490,37 @@ func (ts *taskSeccomp) populateCache(t *Task) {
 //
 // Preconditions: The caller must be running on the task goroutine.
 func (t *Task) AppendSyscallFilter(f SyscallFilter, syncAll bool) error {
+	_, err := t.appendSyscallFilter(f, syncAll, nil /* listenerFile */)
+	return err
+}
+
+// AppendSyscallFilterWithListenerFD adds f as a system call filter and adds
+// listenerFile to t's fd table.
+//
+// It returns the allocated fd number.
+//
+// Preconditions: The caller must be running on the task goroutine.
+func (t *Task) AppendSyscallFilterWithListenerFD(f SyscallFilter, listenerFile *vfs.FileDescription) (int32, error) {
+	return t.appendSyscallFilter(f, false /* syncAll */, listenerFile)
+}
+
+// appendSyscallFilter adds f as a system call filter.
+//
+// If listenerFile is not nil, appendSyscallFilter adds listenerFile to t's fd
+// table and returns the allocated fd number.
+//
+// Preconditions: The caller must be running on the task goroutine.
+func (t *Task) appendSyscallFilter(f SyscallFilter, syncAll bool, listenerFile *vfs.FileDescription) (int32, error) {
+	// replacedSeccomps keeps track of all the taskSeccomp objects we
+	// replace during this function so we can free them after releasing
+	// the signal mutex.
+	var replacedSeccomps []*taskSeccomp
+	defer func() {
+		for _, ts := range replacedSeccomps {
+			ts.addRefs(-1)
+		}
+	}()
+
 	// While syscallFilters are an atomic.Value we must take the mutex to prevent
 	// our read-copy-update from happening while another task is syncing syscall
 	// filters to us, this keeps the filters in a consistent state.
@@ -450,46 +535,76 @@ func (t *Task) AppendSyscallFilter(f SyscallFilter, syncAll bool) error {
 
 	if ts := t.seccomp.Load(); ts != nil {
 		for _, existing := range ts.filters {
+			if f.listenerInfo != nil && existing.listenerInfo.hasListener() {
+				// An attempt was made to install a seccomp user notify filter on
+				// top of an existing seccomp user notify filter.
+				return 0, linuxerr.EBUSY
+			}
 			totalLength += existing.ProgramLength() + 4
 		}
 		newSeccomp.filters = append(newSeccomp.filters, ts.filters...)
 	}
 
 	if totalLength > maxSyscallFilterInstructions {
-		return linuxerr.ENOMEM
+		return 0, linuxerr.ENOMEM
+	}
+
+	// Add the listener fd after all the fallible steps (to avoid leaving it
+	// behind if we bail)
+	var listenFD int32
+	if listenerFile != nil {
+		var err error
+		listenFD, err = t.NewFDFrom(0, listenerFile, FDFlags{CloseOnExec: true})
+		if err != nil {
+			return 0, err
+		}
 	}
 
 	newSeccomp.filters = append(newSeccomp.filters, f)
 	newSeccomp.populateCache(t)
-	t.seccomp.Store(newSeccomp)
+	newSeccomp.addRefs(1)
+	oldSeccomp := t.seccomp.Swap(newSeccomp)
+	replacedSeccomps = append(replacedSeccomps, oldSeccomp)
 
 	if syncAll {
 		currentNoNewPrivs := t.GetNoNewPrivs()
 		for ot := t.tg.tasks.Front(); ot != nil; ot = ot.Next() {
-			if ot != t {
+			if ot != t && ot.ExitState() == TaskExitNone {
 				// Disallow threads from getting around the NoNewPrivs restriction through a NoNewPrivs
 				// sibling that does a tsync.
 				if currentNoNewPrivs {
 					ot.SetNoNewPrivs()
 				}
-				ot.seccomp.Store(newSeccomp)
+				newSeccomp.addRefs(1)
+				oldSeccomp := ot.seccomp.Swap(newSeccomp)
+				replacedSeccomps = append(replacedSeccomps, oldSeccomp)
 			}
 		}
 	}
 
-	return nil
+	return listenFD, nil
 }
 
 // AppendSyscallFilterAndTsync adds the program p and syncs it to all other tasks in the thread
 // group. Unlike AppendSyscallFilter, it serializes with a concurrent execve.
 //
+// If listenerFile is not nil, the returned SyscallControl arranges for listenerFile to be added
+// to t's fd table and for the new fd number to be returned from the syscall.
+//
 // Preconditions: Must be called from a system call handler on the task goroutine.
-func (t *Task) AppendSyscallFilterAndTsync(p bpf.Program) *SyscallControl {
+func (t *Task) AppendSyscallFilterAndTsync(p bpf.Program, listenerInfo *SeccompListenerInfo, listenerFile *vfs.FileDescription) *SyscallControl {
 	// Serialize with execve(2) to ensure that a sibling doesn't change its creds or NoNewPrivs
 	// while we're syncing the seccomp filter, see kernel/seccomp.c:seccomp_sync_threads().
 	t.execveCredsMutexStartLock(t.tg)
+	if listenerFile != nil {
+		// Take a new reference on listenerFile to keep around until
+		// execute()
+		listenerFile.IncRef()
+	}
 	r := runSeccompAfterExecveCredsLock{
-		program: p,
+		program:      p,
+		listenerInfo: listenerInfo,
+		listenerFile: listenerFile,
 	}
 	return &SyscallControl{next: &r, ignoreReturn: false}
 }
@@ -499,10 +614,16 @@ func (t *Task) AppendSyscallFilterAndTsync(p bpf.Program) *SyscallControl {
 //
 // +stateify savable
 type runSeccompAfterExecveCredsLock struct {
-	program bpf.Program
+	program      bpf.Program
+	listenerInfo *SeccompListenerInfo
+	listenerFile *vfs.FileDescription
 }
 
 func (r *runSeccompAfterExecveCredsLock) execute(t *Task) taskRunState {
+	if r.listenerFile != nil {
+		defer r.listenerFile.DecRef(t)
+	}
+
 	if t.killed() {
 		// execveCredsMutexUnlock() will not pass us the lock after we were killed, so there is no
 		// race in loading execveCredsMutexOwner without a lock.
@@ -513,9 +634,11 @@ func (r *runSeccompAfterExecveCredsLock) execute(t *Task) taskRunState {
 	}
 
 	defer t.execveCredsMutexUnlock()
-	if err := t.AppendSyscallFilter(NewSyscallFilter(r.program), true); err != nil {
+	listenFD, err := t.appendSyscallFilter(NewSyscallFilter(r.program, r.listenerInfo), true /* syncAll */, r.listenerFile)
+	if err != nil {
 		return t.doSyscallError(err)
 	}
+	t.Arch().SetReturn(uintptr(listenFD))
 	return (*runSyscallExit)(nil)
 }
 

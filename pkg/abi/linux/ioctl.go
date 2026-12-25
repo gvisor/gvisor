@@ -145,6 +145,12 @@ func IOWR(typ, nr, size uint32) uint32 {
 	return IOC(IOC_READ|IOC_WRITE, typ, nr, size)
 }
 
+// IOC_TYPE outputs the result of the IOC_TYPE macro in
+// include/uapi/asm-generic/ioctl.h.
+func IOC_TYPE(nr uint32) uint32 {
+	return (nr >> IOC_TYPESHIFT) & ((1 << IOC_TYPEBITS) - 1)
+}
+
 // IOC_NR outputs the result of IOC_NR macro in
 // include/uapi/asm-generic/ioctl.h.
 func IOC_NR(nr uint32) uint32 {

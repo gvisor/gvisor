@@ -144,6 +144,13 @@ declare_mutex(
     prefix = "cgroupMounts",
 )
 
+declare_mutex(
+    name = "seccomp_listener_mutex",
+    out = "seccomp_listener_mutex.go",
+    package = "kernel",
+    prefix = "seccompListener",
+)
+
 go_template_instance(
     name = "pending_signals_list",
     out = "pending_signals_list.go",
@@ -189,6 +196,30 @@ go_template_instance(
     types = {
         "Element": "*Task",
         "Linker": "*Task",
+    },
+)
+
+go_template_instance(
+    name = "seccomp_notification_list",
+    out = "seccomp_notification_list.go",
+    package = "kernel",
+    prefix = "seccompNotification",
+    template = "//pkg/ilist:generic_list",
+    types = {
+        "Element": "*SeccompNotification",
+        "Linker": "*SeccompNotification",
+    },
+)
+
+go_template_instance(
+    name = "seccomp_addfd_list",
+    out = "seccomp_addfd_list.go",
+    package = "kernel",
+    prefix = "seccompAddFD",
+    template = "//pkg/ilist:generic_list",
+    types = {
+        "Element": "*SeccompAddFD",
+        "Linker": "*SeccompAddFD",
     },
 )
 
@@ -287,6 +318,10 @@ go_library(
         "running_tasks_mutex.go",
         "seccheck.go",
         "seccomp.go",
+        "seccomp_addfd_list.go",
+        "seccomp_listener_mutex.go",
+        "seccomp_notification_list.go",
+        "seccomp_notify.go",
         "session_list.go",
         "session_refs.go",
         "sessions.go",
