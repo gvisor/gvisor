@@ -53,6 +53,8 @@ go_library(
     force_add_state_pkg = True,
     visibility = ["//runsc:__subpackages__"],
     deps = [
+        "//pkg/abi/linux",
+        "//pkg/bpf",
         "//pkg/cleanup",
         "//pkg/cpuid",
         "//pkg/lisafs",
@@ -135,6 +137,7 @@ go_test(
     privileged = True,
     deps = [
         "//pkg/abi/linux",
+        "//pkg/bpf",
         "//pkg/control/server",
         "//pkg/log",
         "//pkg/sentry/control/controlapi",
