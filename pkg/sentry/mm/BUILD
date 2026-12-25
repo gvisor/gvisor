@@ -85,18 +85,6 @@ go_template_instance(
 )
 
 go_template_instance(
-    name = "io_list",
-    out = "io_list.go",
-    package = "mm",
-    prefix = "io",
-    template = "//pkg/ilist:generic_list",
-    types = {
-        "Element": "*ioResult",
-        "Linker": "*ioResult",
-    },
-)
-
-go_template_instance(
     name = "aio_mappable_refs",
     out = "aio_mappable_refs.go",
     package = "mm",
@@ -128,9 +116,9 @@ go_library(
         "aio_context_state.go",
         "aio_manager_mutex.go",
         "aio_mappable_refs.go",
+        "aio_ring_unsafe.go",
         "debug.go",
         "io.go",
-        "io_list.go",
         "lifecycle.go",
         "mapping_mutex.go",
         "metadata.go",
@@ -185,6 +173,8 @@ go_test(
     srcs = ["mm_test.go"],
     embed = [":mm"],
     deps = [
+        "//pkg/abi/linux",
+        "//pkg/atomicbitops",
         "//pkg/context",
         "//pkg/errors",
         "//pkg/errors/linuxerr",
