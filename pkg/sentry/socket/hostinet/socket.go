@@ -736,39 +736,57 @@ func parseUnixControlMessages(unixControlMessages []unix.SocketControlMessage) s
 		case linux.SOL_SOCKET:
 			switch unixCmsg.Header.Type {
 			case linux.SO_TIMESTAMP:
-				controlMessages.IP.HasTimestamp = true
-				ts := linux.Timeval{}
+				var ts linux.Timeval
+				if len(unixCmsg.Data) < ts.SizeBytes() {
+					continue
+				}
 				ts.UnmarshalUnsafe(unixCmsg.Data)
+				controlMessages.IP.HasTimestamp = true
 				controlMessages.IP.Timestamp = ts.ToTime()
 			}
 
 		case linux.SOL_IP:
 			switch unixCmsg.Header.Type {
 			case linux.IP_TOS:
-				controlMessages.IP.HasTOS = true
 				var tos primitive.Uint8
+				if len(unixCmsg.Data) < tos.SizeBytes() {
+					continue
+				}
 				tos.UnmarshalUnsafe(unixCmsg.Data)
+				controlMessages.IP.HasTOS = true
 				controlMessages.IP.TOS = uint8(tos)
 
 			case linux.IP_TTL:
-				controlMessages.IP.HasTTL = true
 				var ttl primitive.Uint32
+				if len(unixCmsg.Data) < ttl.SizeBytes() {
+					continue
+				}
 				ttl.UnmarshalUnsafe(unixCmsg.Data)
+				controlMessages.IP.HasTTL = true
 				controlMessages.IP.TTL = uint32(ttl)
 
 			case linux.IP_PKTINFO:
-				controlMessages.IP.HasIPPacketInfo = true
 				var packetInfo linux.ControlMessageIPPacketInfo
+				if len(unixCmsg.Data) < packetInfo.SizeBytes() {
+					continue
+				}
 				packetInfo.UnmarshalUnsafe(unixCmsg.Data)
+				controlMessages.IP.HasIPPacketInfo = true
 				controlMessages.IP.PacketInfo = packetInfo
 
 			case linux.IP_RECVORIGDSTADDR:
 				var addr linux.SockAddrInet
+				if len(unixCmsg.Data) < addr.SizeBytes() {
+					continue
+				}
 				addr.UnmarshalUnsafe(unixCmsg.Data)
 				controlMessages.IP.OriginalDstAddress = &addr
 
 			case unix.IP_RECVERR:
 				var errCmsg linux.SockErrCMsgIPv4
+				if len(unixCmsg.Data) < errCmsg.SizeBytes() {
+					continue
+				}
 				errCmsg.UnmarshalBytes(unixCmsg.Data)
 				controlMessages.IP.SockErr = &errCmsg
 			}
@@ -776,30 +794,45 @@ func parseUnixControlMessages(unixControlMessages []unix.SocketControlMessage) s
 		case linux.SOL_IPV6:
 			switch unixCmsg.Header.Type {
 			case linux.IPV6_TCLASS:
-				controlMessages.IP.HasTClass = true
 				var tclass primitive.Uint32
+				if len(unixCmsg.Data) < tclass.SizeBytes() {
+					continue
+				}
 				tclass.UnmarshalUnsafe(unixCmsg.Data)
+				controlMessages.IP.HasTClass = true
 				controlMessages.IP.TClass = uint32(tclass)
 
 			case linux.IPV6_PKTINFO:
-				controlMessages.IP.HasIPv6PacketInfo = true
 				var packetInfo linux.ControlMessageIPv6PacketInfo
+				if len(unixCmsg.Data) < packetInfo.SizeBytes() {
+					continue
+				}
 				packetInfo.UnmarshalUnsafe(unixCmsg.Data)
+				controlMessages.IP.HasIPv6PacketInfo = true
 				controlMessages.IP.IPv6PacketInfo = packetInfo
 
 			case linux.IPV6_HOPLIMIT:
-				controlMessages.IP.HasHopLimit = true
 				var hoplimit primitive.Uint32
+				if len(unixCmsg.Data) < hoplimit.SizeBytes() {
+					continue
+				}
 				hoplimit.UnmarshalUnsafe(unixCmsg.Data)
+				controlMessages.IP.HasHopLimit = true
 				controlMessages.IP.HopLimit = uint32(hoplimit)
 
 			case linux.IPV6_RECVORIGDSTADDR:
 				var addr linux.SockAddrInet6
+				if len(unixCmsg.Data) < addr.SizeBytes() {
+					continue
+				}
 				addr.UnmarshalUnsafe(unixCmsg.Data)
 				controlMessages.IP.OriginalDstAddress = &addr
 
 			case unix.IPV6_RECVERR:
 				var errCmsg linux.SockErrCMsgIPv6
+				if len(unixCmsg.Data) < errCmsg.SizeBytes() {
+					continue
+				}
 				errCmsg.UnmarshalBytes(unixCmsg.Data)
 				controlMessages.IP.SockErr = &errCmsg
 			}
@@ -807,9 +840,12 @@ func parseUnixControlMessages(unixControlMessages []unix.SocketControlMessage) s
 		case linux.SOL_TCP:
 			switch unixCmsg.Header.Type {
 			case linux.TCP_INQ:
-				controlMessages.IP.HasInq = true
 				var inq primitive.Int32
+				if len(unixCmsg.Data) < inq.SizeBytes() {
+					continue
+				}
 				inq.UnmarshalUnsafe(unixCmsg.Data)
+				controlMessages.IP.HasInq = true
 				controlMessages.IP.Inq = int32(inq)
 			}
 		}
