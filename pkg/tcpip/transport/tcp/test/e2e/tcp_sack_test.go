@@ -94,6 +94,31 @@ func TestReceiverDSACK(t *testing.T) {
 	}
 }
 
+// TestReceiverDSACKMemory checks that a duplicate of queued data does not use
+// more of the receive buffer.
+func TestReceiverDSACKMemory(t *testing.T) {
+	pending := make(chan int, 2)
+	c := context.NewWithProbe(t, e2e.DefaultMTU, func(s *tcp.TCPEndpointState) {
+		pending <- s.Receiver.PendingBufUsed
+	})
+	defer c.Cleanup()
+	rep := c.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{SACKPermitted: true})
+
+	// Leave a gap.
+	rep.NextSeqNum++
+	seq := rep.NextSeqNum
+	rep.SendPacket([]byte("data"), nil /* opts */)
+	first := <-pending
+	if first == 0 {
+		t.Fatal("data above a gap is not queued")
+	}
+	rep.NextSeqNum = seq
+	rep.SendPacket([]byte("data"), nil /* opts */)
+	if got := <-pending; got != first {
+		t.Errorf("PendingBufUsed = %d after a duplicate, want %d", got, first)
+	}
+}
+
 // TestSackPermittedConnect establishes a connection with the SACK option
 // enabled.
 func TestSackPermittedConnect(t *testing.T) {
