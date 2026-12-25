@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -30,6 +31,7 @@
 #include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
+#include "test/util/timer_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -118,6 +120,17 @@ class PersistentListenerConnectStressTest : public SocketPairTest {
 
 TEST_P(PersistentListenerConnectStressTest, ShutdownCloseFirst) {
   const int nports = ASSERT_NO_ERRNO_AND_VALUE(MaybeLimitEphemeralPorts());
+
+  // Linux never reuses a port in TIME-WAIT if the connection got its last
+  // timestamp in the first second after boot. It stores the time of the coarse
+  // clock in seconds, and 0 means that there was no timestamp. The test can run
+  // in a VM that just started, so wait for that second to end. With hostinet,
+  // the clock starts later than the clock of the host, so this wait is long
+  // enough there too.
+  while (Now(CLOCK_MONOTONIC_COARSE) < absl::FromUnixSeconds(1)) {
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+
   for (int i = 0; i < nports * 2; i++) {
     SCOPED_TRACE(i);
     std::unique_ptr<SocketPair> sockets =

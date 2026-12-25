@@ -30,8 +30,6 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
@@ -39,6 +37,7 @@
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
+#include "test/util/time_util.h"
 
 ABSL_FLAG(int32_t, scratch_uid, 65534, "scratch UID");
 ABSL_FLAG(int32_t, scratch_gid, 65534, "scratch GID");
@@ -188,7 +187,7 @@ TEST(ShmTest, IpcStat) {
   const TempPath keyfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
   const key_t key = ftok(keyfile.path().c_str(), 1);
 
-  const time_t start = time(nullptr);
+  const time_t start = CoarseTime();
 
   const ShmSegment shm =
       ASSERT_NO_ERRNO_AND_VALUE(Shmget(key, kAllocSize, IPC_CREAT | 0777));
@@ -220,10 +219,9 @@ TEST(ShmTest, IpcStat) {
 
   EXPECT_EQ(attr.shm_nattch, 0);
 
-  // The timestamps only have a resolution of seconds; slow down so we actually
-  // see the timestamps change.
-  absl::SleepFor(absl::Seconds(1));
-  const time_t pre_attach = time(nullptr);
+  // The timestamps only have a resolution of seconds; wait for the next second
+  // so we actually see the timestamps change.
+  const time_t pre_attach = WaitForCoarseTimeAfter(attr.shm_ctime);
 
   const char* addr = ASSERT_NO_ERRNO_AND_VALUE(Shmat(shm.id(), nullptr, 0));
   ASSERT_NO_ERRNO(Shmctl(shm.id(), IPC_STAT, &attr));
@@ -234,8 +232,7 @@ TEST(ShmTest, IpcStat) {
   EXPECT_EQ(attr.shm_lpid, pid);
   EXPECT_EQ(attr.shm_nattch, 1);
 
-  absl::SleepFor(absl::Seconds(1));
-  const time_t pre_detach = time(nullptr);
+  const time_t pre_detach = WaitForCoarseTimeAfter(attr.shm_atime);
 
   ASSERT_NO_ERRNO(Shmdt(addr));
   ASSERT_NO_ERRNO(Shmctl(shm.id(), IPC_STAT, &attr));

@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <ctime>
 #include <map>
 #include <utility>
 #include <vector>
@@ -41,6 +42,7 @@
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
+#include "test/util/time_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -763,10 +765,7 @@ TEST(MsgqueueTest, InterruptSend) {
 
 // Test msgctl with IPC_STAT option.
 TEST(MsgqueueTest, MsgCtlIpcStat) {
-  // The timestamps only have a resolution of seconds; slow down so we actually
-  // see the timestamps change.
-  auto start = absl::Now();
-  absl::SleepFor(absl::Milliseconds(1010));
+  const time_t start = CoarseTime();
 
   Queue queue(msgget(IPC_PRIVATE, 0600));
   ASSERT_THAT(queue.get(), SyscallSucceeds());
@@ -787,7 +786,7 @@ TEST(MsgqueueTest, MsgCtlIpcStat) {
 
   EXPECT_EQ(ds.msg_stime, 0);
   EXPECT_EQ(ds.msg_rtime, 0);
-  EXPECT_GE(ds.msg_ctime, absl::ToTimeT(start));
+  EXPECT_GE(ds.msg_ctime, start);
 
   EXPECT_EQ(ds.msg_cbytes, 0);
   EXPECT_EQ(ds.msg_qnum, 0);
@@ -795,8 +794,7 @@ TEST(MsgqueueTest, MsgCtlIpcStat) {
   EXPECT_EQ(ds.msg_lspid, 0);
   EXPECT_EQ(ds.msg_lrpid, 0);
 
-  auto pre_send = absl::Now();
-  absl::SleepFor(absl::Milliseconds(1010));
+  const time_t pre_send = CoarseTime();
 
   msgbuf buf{1, "A message."};
   ASSERT_THAT(msgsnd(queue.get(), &buf, sizeof(buf.mtext), 0),
@@ -804,9 +802,9 @@ TEST(MsgqueueTest, MsgCtlIpcStat) {
 
   ASSERT_THAT(msgctl(queue.get(), IPC_STAT, &ds), SyscallSucceeds());
 
-  EXPECT_GE(ds.msg_stime, absl::ToTimeT(pre_send));
+  EXPECT_GE(ds.msg_stime, pre_send);
   EXPECT_EQ(ds.msg_rtime, 0);
-  EXPECT_GE(ds.msg_ctime, absl::ToTimeT(start));
+  EXPECT_GE(ds.msg_ctime, start);
 
   EXPECT_EQ(ds.msg_cbytes, msgSize);
   EXPECT_EQ(ds.msg_qnum, 1);
@@ -814,17 +812,16 @@ TEST(MsgqueueTest, MsgCtlIpcStat) {
   EXPECT_EQ(ds.msg_lspid, pid);
   EXPECT_EQ(ds.msg_lrpid, 0);
 
-  auto pre_receive = absl::Now();
-  absl::SleepFor(absl::Milliseconds(1010));
+  const time_t pre_receive = CoarseTime();
 
   ASSERT_THAT(msgrcv(queue.get(), &buf, sizeof(buf.mtext), 0, 0),
               SyscallSucceedsWithValue(msgSize));
 
   ASSERT_THAT(msgctl(queue.get(), IPC_STAT, &ds), SyscallSucceeds());
 
-  EXPECT_GE(ds.msg_stime, absl::ToTimeT(pre_send));
-  EXPECT_GE(ds.msg_rtime, absl::ToTimeT(pre_receive));
-  EXPECT_GE(ds.msg_ctime, absl::ToTimeT(start));
+  EXPECT_GE(ds.msg_stime, pre_send);
+  EXPECT_GE(ds.msg_rtime, pre_receive);
+  EXPECT_GE(ds.msg_ctime, start);
 
   EXPECT_EQ(ds.msg_cbytes, 0);
   EXPECT_EQ(ds.msg_qnum, 0);

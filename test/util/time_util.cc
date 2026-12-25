@@ -15,12 +15,14 @@
 #include "test/util/time_util.h"
 
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
-#include <ctime>
 
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/logging.h"
 
 namespace gvisor {
 namespace testing {
@@ -37,6 +39,22 @@ void SleepSafe(absl::Duration duration) {
     if (ret == 0 || (ret <= 0 && errno != EINTR)) {
       break;
     }
+  }
+}
+
+time_t CoarseTime() {
+  struct timespec ts;
+  TEST_PCHECK(clock_gettime(CLOCK_REALTIME_COARSE, &ts) == 0);
+  return ts.tv_sec;
+}
+
+time_t WaitForCoarseTimeAfter(time_t t) {
+  while (true) {
+    const time_t now = CoarseTime();
+    if (now > t) {
+      return now;
+    }
+    absl::SleepFor(absl::Milliseconds(10));
   }
 }
 

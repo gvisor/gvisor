@@ -30,12 +30,12 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/file_base.h"
 #include "test/util/cleanup.h"
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/file_time_util.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
@@ -109,7 +109,9 @@ TEST_F(AllocateTest, FallocateTimestamps) {
   struct stat before;
   ASSERT_THAT(fstat(test_file_fd_.get(), &before), SyscallSucceeds());
 
-  absl::SleepFor(absl::Milliseconds(10));
+  // Wait, so that the times that change below are later than the old ones.
+  ASSERT_NO_ERRNO(WaitForFileTimeAfter(Dirname(test_file_name_),
+                                       absl::TimeFromTimespec(before.st_ctim)));
 
   ASSERT_THAT(fallocate(test_file_fd_.get(), 0, 0, 10), SyscallSucceeds());
 
@@ -136,7 +138,9 @@ TEST_F(AllocateTest, FallocateKeepSize) {
   ASSERT_THAT(fstat(test_file_fd_.get(), &before), SyscallSucceeds());
   EXPECT_EQ(before.st_size, 0);
 
-  absl::SleepFor(absl::Milliseconds(10));
+  // Wait, so that the times that change below are later than the old ones.
+  ASSERT_NO_ERRNO(WaitForFileTimeAfter(Dirname(test_file_name_),
+                                       absl::TimeFromTimespec(before.st_ctim)));
 
   int ret = fallocate(test_file_fd_.get(), FALLOC_FL_KEEP_SIZE, 0, 10);
   if (ret != 0 && errno == EOPNOTSUPP) {
