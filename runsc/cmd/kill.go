@@ -33,8 +33,8 @@ import (
 type Kill struct {
 	containerLoader
 	all  bool
-	pid  int
-	pgid int
+	pid  int32
+	pgid int32
 }
 
 // Name implements subcommands.Command.Name.
@@ -55,8 +55,8 @@ func (*Kill) Usage() string {
 // SetFlags implements subcommands.Command.SetFlags.
 func (k *Kill) SetFlags(f *flag.FlagSet) {
 	f.BoolVar(&k.all, "all", false, "send the specified signal to all processes inside the container")
-	f.IntVar(&k.pid, "pid", 0, "send the specified signal to a specific process. pid is relative to the root PID namespace")
-	f.IntVar(&k.pgid, "pgid", 0, "send the specified signal to all processes in the given process group. pgid is relative to the root PID namespace")
+	f.Var((*int32Flag)(&k.pid), "pid", "send the specified signal to a specific process. pid is relative to the root PID namespace")
+	f.Var((*int32Flag)(&k.pgid), "pgid", "send the specified signal to all processes in the given process group. pgid is relative to the root PID namespace")
 }
 
 // FetchSpec implements util.SubCommand.FetchSpec.
@@ -111,11 +111,11 @@ func (k *Kill) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	}
 
 	if k.pid != 0 {
-		if err := c.SignalProcess(sig, int32(k.pid)); err != nil {
+		if err := c.SignalProcess(sig, k.pid); err != nil {
 			util.Fatalf("failed to signal pid %d: %v", k.pid, err)
 		}
 	} else if k.pgid != 0 {
-		if err := c.SignalProcessGroup(sig, int32(k.pgid)); err != nil {
+		if err := c.SignalProcessGroup(sig, k.pgid); err != nil {
 			util.Fatalf("failed to signal process group %d: %v", k.pgid, err)
 		}
 	} else {
@@ -127,7 +127,7 @@ func (k *Kill) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 }
 
 func parseSignal(s string) (unix.Signal, error) {
-	n, err := strconv.Atoi(s)
+	n, err := strconv.ParseInt(s, 10, 32)
 	if err == nil {
 		sig := unix.Signal(n)
 		for _, msig := range signalMap {

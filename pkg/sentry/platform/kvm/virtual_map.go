@@ -81,11 +81,11 @@ func applyVirtualRegions(fn func(vr virtualRegion) bool) error {
 				// This should not happen: kernel bug?
 				return fmt.Errorf("badly formed line: %v", string(b))
 			}
-			start, err := strconv.ParseUint(string(m[1]), 16, 64)
+			start, err := strconv.ParseUint(string(m[1]), 16, strconv.IntSize)
 			if err != nil {
 				return fmt.Errorf("bad start address: %v", string(b))
 			}
-			end, err := strconv.ParseUint(string(m[2]), 16, 64)
+			end, err := strconv.ParseUint(string(m[2]), 16, strconv.IntSize)
 			if err != nil {
 				return fmt.Errorf("bad end address: %v", string(b))
 			}
@@ -93,7 +93,7 @@ func applyVirtualRegions(fn func(vr virtualRegion) bool) error {
 			write := m[3][1] == 'w'
 			execute := m[3][2] == 'x'
 			shared := m[3][3] == 's'
-			offset, err := strconv.ParseUint(string(m[4]), 16, 64)
+			offset, err := strconv.ParseUint(string(m[4]), 16, strconv.IntSize)
 			if err != nil {
 				return fmt.Errorf("bad offset: %v", string(b))
 			}

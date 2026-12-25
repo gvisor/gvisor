@@ -870,14 +870,15 @@ func (r *restorer) computeTSCOffset() (uint64, bool) {
 // elapsed cycle count does not fit in 64 bits.
 func tscOffsetFromSnapshot(baseCycle, baseFreq, baseRealtime, curCycle, curRealtime uint64) (uint64, bool) {
 	const nsPerSec = 1_000_000_000
-	deltaNs := int64(curRealtime) - int64(baseRealtime)
-	if deltaNs < 0 {
+	var deltaNs uint64
+	if curRealtime < baseRealtime {
 		log.Warningf("Realtime clock (%d ns) is behind the snapshot realtime (%d ns), assuming no time passed", curRealtime, baseRealtime)
-		deltaNs = 0
+	} else {
+		deltaNs = curRealtime - baseRealtime
 	}
 	// deltaNs * baseFreq overflows 64 bits after only a few seconds, so
 	// compute it with a 128-bit intermediate.
-	hi, lo := bits.Mul64(uint64(deltaNs), baseFreq)
+	hi, lo := bits.Mul64(deltaNs, baseFreq)
 	if hi >= nsPerSec {
 		log.Warningf("Elapsed TSC cycles overflow: %d ns at %d Hz", deltaNs, baseFreq)
 		return 0, false

@@ -948,6 +948,8 @@ func parseUint(s string, base, bitSize int) (uint64, error) {
 // AllowedCPUs/AllowedMemoryNodes unit property value).
 // Copied from runc.
 func RangeToBits(str string) ([]byte, error) {
+	// Bit numbers must fit in an int, also if it has 32 bits.
+	const bitSize = 31
 	bits := &big.Int{}
 
 	for _, r := range strings.Split(str, ",") {
@@ -959,11 +961,11 @@ func RangeToBits(str string) ([]byte, error) {
 		}
 		ranges := strings.SplitN(r, "-", 2)
 		if len(ranges) > 1 {
-			start, err := strconv.ParseUint(ranges[0], 10, 32)
+			start, err := strconv.ParseUint(ranges[0], 10, bitSize)
 			if err != nil {
 				return nil, err
 			}
-			end, err := strconv.ParseUint(ranges[1], 10, 32)
+			end, err := strconv.ParseUint(ranges[1], 10, bitSize)
 			if err != nil {
 				return nil, err
 			}
@@ -974,7 +976,7 @@ func RangeToBits(str string) ([]byte, error) {
 				bits.SetBit(bits, int(i), 1)
 			}
 		} else {
-			val, err := strconv.ParseUint(ranges[0], 10, 32)
+			val, err := strconv.ParseUint(ranges[0], 10, bitSize)
 			if err != nil {
 				return nil, err
 			}

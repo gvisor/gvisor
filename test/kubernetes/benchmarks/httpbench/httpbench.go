@@ -365,14 +365,14 @@ func getMeasurements(data string, onlyReport []MetricType, wantPercentiles []int
 	totalRequestsFound := false
 	for _, line := range strings.Split(data, "\n") {
 		if match := wrk2TotalRequestsRe.FindStringSubmatch(line); match != nil {
-			gotRequests, err := strconv.ParseInt(strings.ReplaceAll(match[1], ",", ""), 10, 64)
+			gotRequests, err := strconv.Atoi(strings.ReplaceAll(match[1], ",", ""))
 			if err != nil {
 				return 0, nil, fmt.Errorf("failed to parse %q from line %q: %v", match[1], line, err)
 			}
 			if totalRequestsFound {
 				return 0, nil, fmt.Errorf("found multiple lines matching 'total requests' regex: %d vs %d (%q)", totalRequests, gotRequests, line)
 			}
-			totalRequests = int(gotRequests)
+			totalRequests = gotRequests
 			totalRequestsFound = true
 			continue
 		}
