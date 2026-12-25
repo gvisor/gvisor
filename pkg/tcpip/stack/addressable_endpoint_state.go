@@ -45,6 +45,11 @@ type AddressableEndpointState struct {
 	endpoints map[netip.Addr]*addressState `state:"wait"`
 	// +checklocks:mu
 	primary []*addressState
+	// subnetEndpoints holds the endpoints whose prefix length is less than their
+	// address length.
+	//
+	// +checklocks:mu
+	subnetEndpoints []*addressState
 }
 
 // AddressableEndpointStateOptions contains options used to configure an
@@ -137,7 +142,7 @@ func (a *AddressableEndpointState) releaseAddressState(addrState *addressState) 
 }
 
 // releaseAddressStateLocked removes addrState from a's address state
-// (primary and endpoints list).
+// (primary, subnetEndpoints and endpoints list).
 //
 // +checklocks:a.mu
 func (a *AddressableEndpointState) releaseAddressStateLocked(addrState *addressState) {
@@ -147,6 +152,16 @@ func (a *AddressableEndpointState) releaseAddressStateLocked(addrState *addressS
 			a.primary = append(a.primary[:i], a.primary[i+1:]...)
 			oldPrimary[len(oldPrimary)-1] = nil
 			break
+		}
+	}
+	if addrState.addr.Bits() < addrState.addr.Addr().BitLen() {
+		oldSubnetEndpoints := a.subnetEndpoints
+		for i, s := range a.subnetEndpoints {
+			if s == addrState {
+				a.subnetEndpoints = append(a.subnetEndpoints[:i], a.subnetEndpoints[i+1:]...)
+				oldSubnetEndpoints[len(oldSubnetEndpoints)-1] = nil
+				break
+			}
 		}
 	}
 	delete(a.endpoints, addrState.addr.Addr())
@@ -270,6 +285,9 @@ func (a *AddressableEndpointState) addAndAcquireAddressLocked(addr netip.Prefix,
 		}
 		addrState.refs.InitRefs()
 		a.endpoints[addr.Addr()] = addrState
+		if addr.Bits() < addr.Addr().BitLen() {
+			a.subnetEndpoints = append(a.subnetEndpoints, addrState)
+		}
 		// We never promote an address to temporary - it can only be added as such.
 		// If we are actually adding a permanent address, it is promoted below.
 		addrState.kind = Temporary
@@ -532,8 +550,10 @@ func (a *AddressableEndpointState) acquirePrimaryAddressRLocked(remoteAddr, srcH
 // considered assigned to the addressable endpoint.
 //
 // If the address is an exact match with an existing address, that address is
-// returned. Otherwise, if f is provided, f is called with each address and
-// the address that f returns true for is returned.
+// returned. Otherwise, if f is provided, the address that f returns true for is
+// returned. f is called only for addresses whose prefix length is less than
+// their address length. An address with a full-length prefix covers only
+// itself, which the exact lookup checks first.
 //
 // If there is no matching address, a temporary address will be returned if
 // allowTemp is true.
@@ -559,7 +579,7 @@ func (a *AddressableEndpointState) AcquireAssignedAddressOrMatching(localAddr ne
 		}
 
 		if f != nil {
-			for _, addrState := range a.endpoints {
+			for _, addrState := range a.subnetEndpoints {
 				if addrState.IsAssigned(allowTemp) && f(addrState) {
 					if !readOnly && !addrState.TryIncRef() {
 						continue
