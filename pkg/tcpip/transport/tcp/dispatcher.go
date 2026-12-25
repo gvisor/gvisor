@@ -297,7 +297,9 @@ func handleListen(ep *Endpoint) {
 
 		if err := ep.handleListenSegment(s); err != nil {
 			if warnRateLimiter.Allow() {
+				// LINT.IfChange
 				log.Warningf("tcp.Endpoint.handleListenSegment() failed for packet [nic=%d, source=%s, dest=%s, protocol=%d]: %v", s.pkt.NICID, s.pkt.Network().SourceAddress(), s.pkt.Network().DestinationAddress(), s.pkt.NetworkProtocolNumber, err)
+				// LINT.ThenChange(../../../../test/runner/main.go)
 			}
 		}
 		s.DecRef()

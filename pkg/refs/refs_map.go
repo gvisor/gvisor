@@ -155,7 +155,9 @@ func doLeakCheck() {
 	leaked := len(liveObjects)
 	if leaked > 0 {
 		n := 0
+		// LINT.IfChange
 		msg := fmt.Sprintf("Leak checking detected %d leaked objects:\n", leaked)
+		// LINT.ThenChange(../../test/runner/main.go)
 		for obj := range liveObjects {
 			skip := false
 			if o, ok := obj.(leakCheckDisabled); ok {

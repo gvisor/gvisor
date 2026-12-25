@@ -89,7 +89,9 @@ func muldiv64(value, multiplier, divisor uint64) (uint64, bool)
 func (p Parameters) ComputeTime(nowCycles TSCValue) (int64, bool) {
 	diffCycles := nowCycles - p.BaseCycles
 	if diffCycles < 0 {
+		// LINT.IfChange
 		log.Warningf("now cycles %v < base cycles %v", nowCycles, p.BaseCycles)
+		// LINT.ThenChange(../../../test/runner/main.go)
 		diffCycles = 0
 	}
 
@@ -238,6 +240,8 @@ func logErrorAdjustment(clock ClockID, errorNS ReferenceNS, orig, adjusted Param
 		log.Infof("Clock(%v): error: %v ns, adjusted frequency from %v Hz to %v Hz", clock, errorNS, orig.Frequency, adjusted.Frequency)
 	default:
 		// More than 5 milliseconds. This is getting interesting. Log at warning.
+		// LINT.IfChange
 		log.Warningf("Clock(%v): error: %v ns, adjusted frequency from %v Hz to %v Hz", clock, errorNS, orig.Frequency, adjusted.Frequency)
+		// LINT.ThenChange(../../../test/runner/main.go)
 	}
 }
