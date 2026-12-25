@@ -152,6 +152,12 @@ type FileDescriptionOptions struct {
 	// If DenySpliceIn is true, splice into descriptor isn't allowed.
 	DenySpliceIn bool
 
+	// If SyncAIO is true, AIO requests on the file description are performed
+	// synchronously, in the context of the submitting task. Reads, writes
+	// and syncs of such file descriptions must not block in a way that a
+	// signal can interrupt.
+	SyncAIO bool
+
 	// If SpecialFile is true, this file description is for a special file.
 	// Currently, the only difference for special files is that they can be
 	// opened for writing through read-only mounts.
