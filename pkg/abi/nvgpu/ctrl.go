@@ -15,6 +15,7 @@
 package nvgpu
 
 import (
+	"encoding/binary"
 	"structs"
 )
 
@@ -123,6 +124,13 @@ type NV0000_CTRL_GPU_ATTACH_IDS_PARAMS struct {
 	FailedID uint32
 }
 
+// Flags for NV0000_CTRL_GPU_GET_UUID_FROM_GPU_ID_PARAMS.Flags, from
+// src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000gpu.h. The binary SHA-1
+// format has NV_UUID_LEN bytes.
+const (
+	NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID_FLAGS_FORMAT_BINARY = 0x00000002
+)
+
 // +marshal
 type NV0000_CTRL_GPU_GET_UUID_FROM_GPU_ID_PARAMS struct {
 	_          structs.HostLayout
@@ -202,6 +210,10 @@ const (
 	NV0000_CTRL_OS_UNIX_IMPORT_OBJECTS_TO_FD_MAX_OBJECTS = 128
 	NV0000_CTRL_CMD_OS_UNIX_MEMACCT_CURRENT_PROCESS      = -1
 )
+
+// NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_TYPE_NONE is the type of an object
+// that NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD did not import.
+const NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_TYPE_NONE = 0
 
 // +marshal
 type NV0000_CTRL_OS_UNIX_GET_EXPORT_OBJECT_INFO_PARAMS struct {
@@ -286,6 +298,19 @@ func (p *NV0000_CTRL_OS_UNIX_IMPORT_OBJECT_FROM_FD_PARAMS) SetFrontendFD(fd int3
 	p.FD = fd
 }
 
+// ImportedObjects implements HasImportedObjects.ImportedObjects.
+func (p *NV0000_CTRL_OS_UNIX_IMPORT_OBJECT_FROM_FD_PARAMS) ImportedObjects() (Handle, []Handle) {
+	// Object.Data has the handles of the device, the parent and the object.
+	parent := Handle{Val: binary.NativeEndian.Uint32(p.Object.Data[4:])}
+	object := Handle{Val: binary.NativeEndian.Uint32(p.Object.Data[8:])}
+	return parent, []Handle{object}
+}
+
+// ObjectsFreedOnFailure implements HasImportedObjects.ObjectsFreedOnFailure.
+func (p *NV0000_CTRL_OS_UNIX_IMPORT_OBJECT_FROM_FD_PARAMS) ObjectsFreedOnFailure() []Handle {
+	return nil
+}
+
 // +marshal
 type NV0000_CTRL_OS_UNIX_EXPORT_OBJECTS_TO_FD_PARAMS struct {
 	_          structs.HostLayout
@@ -318,6 +343,26 @@ type NV0000_CTRL_OS_UNIX_IMPORT_OBJECTS_FROM_FD_PARAMS struct {
 	ObjectTypes [NV0000_CTRL_OS_UNIX_IMPORT_OBJECTS_TO_FD_MAX_OBJECTS]uint8
 	NumObjects  uint16
 	Index       uint16
+}
+
+// ImportedObjects implements HasImportedObjects.ImportedObjects.
+func (p *NV0000_CTRL_OS_UNIX_IMPORT_OBJECTS_FROM_FD_PARAMS) ImportedObjects() (Handle, []Handle) {
+	var objects []Handle
+	for i := 0; i < int(p.NumObjects) && i < len(p.Objects); i++ {
+		if p.ObjectTypes[i] != NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECT_TYPE_NONE {
+			objects = append(objects, p.Objects[i])
+		}
+	}
+	return p.HParent, objects
+}
+
+// ObjectsFreedOnFailure implements HasImportedObjects.ObjectsFreedOnFailure.
+// It returns all the handles of the request: the driver frees the object of
+// each handle that comes before the one that it could not import. See
+// cliresCtrlCmdOsUnixImportObjectsFromFd_IMPL() in
+// src/nvidia/arch/nvalloc/unix/src/os.c.
+func (p *NV0000_CTRL_OS_UNIX_IMPORT_OBJECTS_FROM_FD_PARAMS) ObjectsFreedOnFailure() []Handle {
+	return p.Objects[:min(int(p.NumObjects), len(p.Objects))]
 }
 
 // GetFrontendFD implements HasFrontendFD.GetFrontendFD.
@@ -728,6 +773,106 @@ const (
 	NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION              = 0x208001b2
 	NV2080_CTRL_CMD_GPU_EXEC_REG_OPS                     = 0x20800122
 )
+
+// From src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h:
+const (
+	NV2080_CTRL_GPU_GET_PIDS_MAX_COUNT     = 950
+	NV2080_CTRL_GPU_GET_PIDS_ID_TYPE_CLASS = 0
+	NV2080_CTRL_GPU_GET_PID_INFO_MAX_COUNT = 200
+)
+
+// NV2080_CTRL_GPU_GET_PIDS_PARAMS is the parameter type for
+// NV2080_CTRL_CMD_GPU_GET_PIDS, from
+// src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h.
+//
+// +marshal
+type NV2080_CTRL_GPU_GET_PIDS_PARAMS struct {
+	_           structs.HostLayout
+	IDType      uint32
+	ID          uint32
+	PIDTblCount uint32
+	PIDTbl      [NV2080_CTRL_GPU_GET_PIDS_MAX_COUNT]uint32
+}
+
+// NV2080_CTRL_SMC_SUBSCRIPTION_INFO is from
+// src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h.
+//
+// +marshal
+type NV2080_CTRL_SMC_SUBSCRIPTION_INFO struct {
+	_                 structs.HostLayout
+	ComputeInstanceID uint32
+	GPUInstanceID     uint32
+}
+
+// NV2080_CTRL_GPU_PID_INFO is from
+// src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h.
+//
+// +marshal
+type NV2080_CTRL_GPU_PID_INFO struct {
+	_      structs.HostLayout
+	PID    uint32
+	Index  uint32
+	Result uint32
+	_      uint32
+	// Data is the union NV2080_CTRL_GPU_PID_INFO_DATA. Its only member is
+	// NV2080_CTRL_GPU_PID_INFO_VIDEO_MEMORY_USAGE_DATA, which has the
+	// fields memPrivate, memSharedOwned, memSharedDuped and the same three
+	// for protected memory.
+	Data            [6]uint64
+	SMCSubscription NV2080_CTRL_SMC_SUBSCRIPTION_INFO
+}
+
+// NV2080_CTRL_GPU_GET_PID_INFO_PARAMS is the parameter type for
+// NV2080_CTRL_CMD_GPU_GET_PID_INFO, from
+// src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h.
+//
+// +marshal
+type NV2080_CTRL_GPU_GET_PID_INFO_PARAMS struct {
+	_                structs.HostLayout
+	PIDInfoListCount uint32
+	_                uint32
+	PIDInfoList      [NV2080_CTRL_GPU_GET_PID_INFO_MAX_COUNT]NV2080_CTRL_GPU_PID_INFO
+}
+
+// NV0000_CTRL_CLIENT_SET_INHERITED_SHARE_POLICY_PARAMS is the parameter type
+// for NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY, from
+// src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000client.h.
+//
+// +marshal
+type NV0000_CTRL_CLIENT_SET_INHERITED_SHARE_POLICY_PARAMS struct {
+	_           structs.HostLayout
+	SharePolicy RS_SHARE_POLICY
+}
+
+// OtherClients implements HasOtherClients.OtherClients. The driver does not
+// look up the target client of a policy that revokes; see
+// cliresCtrlCmdClientShareObject_IMPL() in
+// src/nvidia/src/kernel/rmapi/client_resource.c.
+func (p *NV0000_CTRL_CLIENT_SET_INHERITED_SHARE_POLICY_PARAMS) OtherClients() []Handle {
+	if p.SharePolicy.Action&RS_SHARE_ACTION_FLAG_REVOKE != 0 {
+		return nil
+	}
+	return p.SharePolicy.OtherClients()
+}
+
+// NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS is the parameter type for
+// NV2080_CTRL_CMD_GR_CTXSW_ZCULL_BIND, from
+// src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gr.h.
+//
+// +marshal
+type NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS struct {
+	_         structs.HostLayout
+	HClient   Handle
+	HChannel  Handle
+	VMemPtr   uint64
+	ZcullMode uint32
+	Pad       [4]byte
+}
+
+// OtherClients implements HasOtherClients.OtherClients.
+func (p *NV2080_CTRL_GR_CTXSW_ZCULL_BIND_PARAMS) OtherClients() []Handle {
+	return []Handle{p.HClient}
+}
 
 // From src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gr.h:
 const (

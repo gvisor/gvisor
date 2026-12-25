@@ -181,6 +181,11 @@ type NV0005_ALLOC_PARAMETERS struct {
 	Data          P64 // actually FD for NV01_EVENT_OS_EVENT, see src/nvidia/src/kernel/rmapi/event.c:eventConstruct_IMPL() => src/nvidia/arch/nvalloc/unix/src/os.c:osUserHandleToKernelPtr()
 }
 
+// OtherClients implements HasOtherClients.OtherClients.
+func (p *NV0005_ALLOC_PARAMETERS) OtherClients() []Handle {
+	return []Handle{p.HParentClient}
+}
+
 // From src/common/sdk/nvidia/inc/class/cl208f.h
 const (
 	NV20_SUBDEVICE_DIAG = 0x0000208f
@@ -399,6 +404,11 @@ type NV83DE_ALLOC_PARAMETERS struct {
 	HDebuggerClient_Obsolete Handle
 	HAppClient               Handle
 	HClass3DObject           Handle
+}
+
+// OtherClients implements HasOtherClients.OtherClients.
+func (p *NV83DE_ALLOC_PARAMETERS) OtherClients() []Handle {
+	return []Handle{p.HAppClient}
 }
 
 // NV_CTXSHARE_ALLOCATION_PARAMETERS is the alloc params type for
@@ -941,4 +951,9 @@ type NVB2CC_ALLOC_PARAMETERS struct {
 	_              structs.HostLayout
 	HClientTarget  Handle
 	HContextTarget Handle
+}
+
+// OtherClients implements HasOtherClients.OtherClients.
+func (p *NVB2CC_ALLOC_PARAMETERS) OtherClients() []Handle {
+	return []Handle{p.HClientTarget}
 }
