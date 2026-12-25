@@ -110,6 +110,7 @@ go_test(
         "exec_test.go",
         "features_test.go",
         "gofer_test.go",
+        "install_sidecars_test.go",
         "install_test.go",
         "list_test.go",
         "mitigate_test.go",
