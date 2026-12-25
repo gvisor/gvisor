@@ -17,6 +17,8 @@
 #ifdef __linux__
 #include <linux/capability.h>
 #include <linux/filter.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
 #include <sys/epoll.h>
 #include <sys/mman.h>
 #include <sys/types.h>
@@ -3138,6 +3140,37 @@ TEST_P(SimpleTcpSocketTest, SmallSegmentsQueuedWhileNotReading) {
   for (int i = 0; i < kWrites; i++) {
     ASSERT_EQ(all.substr(i * kMsgLen, kMsgLen), kMsg) << "message " << i;
   }
+}
+
+// An AF_PACKET address must not bind a TCP socket to the port that matches its
+// protocol number.
+TEST_P(SimpleTcpSocketTest, BindPacketAddressFails) {
+  const FileDescriptor s =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+
+  // Use a sockaddr_storage, which is long enough for every address family.
+  struct sockaddr_storage storage = {};
+  struct sockaddr_ll* addr = reinterpret_cast<struct sockaddr_ll*>(&storage);
+  addr->sll_family = AF_PACKET;
+  addr->sll_protocol = htons(ETH_P_IP);
+
+  // The result does not depend on the hardware address length.
+  for (int halen : {0, ETH_ALEN}) {
+    addr->sll_halen = halen;
+    EXPECT_THAT(bind(s.get(), AsSockAddr(&storage), sizeof(storage)),
+                SyscallFailsWithErrno(EAFNOSUPPORT))
+        << "sll_halen " << halen;
+  }
+
+  struct sockaddr_storage got = {};
+  socklen_t got_len = sizeof(got);
+  ASSERT_THAT(getsockname(s.get(), AsSockAddr(&got), &got_len),
+              SyscallSucceeds());
+  const uint16_t port =
+      GetParam() == AF_INET
+          ? reinterpret_cast<struct sockaddr_in*>(&got)->sin_port
+          : reinterpret_cast<struct sockaddr_in6*>(&got)->sin6_port;
+  EXPECT_EQ(port, 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, SimpleTcpSocketTest,
