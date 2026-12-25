@@ -352,23 +352,40 @@ func (w peekWriter) Write(p []byte) (int, error) {
 }
 
 func TestPeekAcrossDequeue(t *testing.T) {
+	for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV6} {
+		t.Run(flow.String(), func(t *testing.T) {
+			testPeekAcrossDequeue(t, flow)
+		})
+	}
+}
+
+func testPeekAcrossDequeue(t *testing.T, flow context.TestFlow) {
 	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol})
 	defer c.Cleanup()
-	c.CreateEndpointForFlow(context.UnicastV4, udp.ProtocolNumber)
+	c.CreateEndpointForFlow(flow, udp.ProtocolNumber)
 	if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
 		t.Fatalf("Bind: %s", err)
 	}
 
 	payload := []byte("abcdef")
-	packet := context.BuildUDPPacket(payload, context.UnicastV4, context.Incoming, testTOS, testTTL, false)
+	packet := context.BuildUDPPacket(payload, flow, context.Incoming, testTOS, testTTL, false)
 	const tag = 0x1234
-	options := header.IPv4OptionsSerializer{&header.IPv4SerializableExperimentOption{Tag: tag}}
-	packet = slices.Insert(packet, header.IPv4MinimumSize, make([]byte, options.Length())...)
-	ip := header.IPv4(packet)
-	ip.SetHeaderLength(header.IPv4MinimumSize + options.Serialize(packet[header.IPv4MinimumSize:]))
-	ip.SetTotalLength(uint16(len(packet)))
-	ip.SetChecksum(0)
-	ip.SetChecksum(^ip.CalculateChecksum())
+	if flow.IsV4() {
+		options := header.IPv4OptionsSerializer{&header.IPv4SerializableExperimentOption{Tag: tag}}
+		packet = slices.Insert(packet, header.IPv4MinimumSize, make([]byte, options.Length())...)
+		ip := header.IPv4(packet)
+		ip.SetHeaderLength(header.IPv4MinimumSize + options.Serialize(packet[header.IPv4MinimumSize:]))
+		ip.SetTotalLength(uint16(len(packet)))
+		ip.SetChecksum(0)
+		ip.SetChecksum(^ip.CalculateChecksum())
+	} else {
+		ext := header.IPv6ExtHdrSerializer{&header.IPv6ExperimentExtHdr{Value: tag}}
+		packet = slices.Insert(packet, header.IPv6MinimumSize, make([]byte, ext.Length())...)
+		ip := header.IPv6(packet)
+		next, _ := ext.Serialize(udp.ProtocolNumber, packet[header.IPv6MinimumSize:])
+		ip.SetNextHeader(next)
+		ip.SetPayloadLength(uint16(len(packet) - header.IPv6MinimumSize))
+	}
 
 	split := len(packet) - 3
 	buf := buffer.MakeWithData(packet[:split])
@@ -376,7 +393,7 @@ func TestPeekAcrossDequeue(t *testing.T) {
 	buf.Merge(&tail)
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buf})
 	defer pkt.DecRef()
-	c.LinkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
+	c.LinkEP.InjectInbound(flow.NetProto(), pkt)
 
 	// Dequeue while the first reader is still copying the first fragment.
 	var peeked, consumed bytes.Buffer

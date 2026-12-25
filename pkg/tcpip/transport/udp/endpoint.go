@@ -265,6 +265,18 @@ func (e *endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult
 	}
 
 	p := e.rcvList.Front()
+	var experiment uint16
+	if opts.NeedReceivedExperimentOption {
+		// PullUp may change the views. Under rcvMu, only an earlier peek
+		// can hold a reference besides the queue's.
+		if p.pkt.ReadRefs() == 1 {
+			experiment, _ = p.pkt.ExperimentOptionValue()
+		} else {
+			pkt := p.pkt.Clone()
+			experiment, _ = pkt.ExperimentOptionValue()
+			pkt.DecRef()
+		}
+	}
 	if opts.Peek {
 		p.pkt.IncRef()
 	} else {
@@ -323,15 +335,12 @@ func (e *endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult
 
 	// Read Result
 	res := tcpip.ReadResult{
-		Total:           p.pkt.Data().Size(),
-		ControlMessages: cm,
+		Total:                    p.pkt.Data().Size(),
+		ControlMessages:          cm,
+		ReceivedExperimentOption: experiment,
 	}
 	if opts.NeedRemoteAddr {
 		res.RemoteAddr = p.senderAddress
-	}
-	if opts.NeedReceivedExperimentOption {
-		expOptVal, _ := p.pkt.ExperimentOptionValue()
-		res.ReceivedExperimentOption = expOptVal
 	}
 
 	n, err := p.pkt.Data().ReadTo(dst, true /* peek */)
@@ -1039,19 +1048,19 @@ func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketB
 	e.rcvList.PushBack(packet)
 	e.rcvBufSize += packet.pkt.MemSize()
 
-	// Save any useful information from the network header to the packet.
-	packet.tosOrTClass, _ = pkt.Network().TOS()
-	switch pkt.NetworkProtocolNumber {
-	case header.IPv4ProtocolNumber:
-		packet.ttlOrHopLimit = header.IPv4(pkt.NetworkHeader().Slice()).TTL()
-	case header.IPv6ProtocolNumber:
-		packet.ttlOrHopLimit = header.IPv6(pkt.NetworkHeader().Slice()).HopLimit()
+	// Reuse netHdr. Pulling up the header after Clone would copy the shared chunk.
+	packet.tosOrTClass, _ = netHdr.TOS()
+	switch h := netHdr.(type) {
+	case header.IPv4:
+		packet.ttlOrHopLimit = h.TTL()
+	case header.IPv6:
+		packet.ttlOrHopLimit = h.HopLimit()
 	}
 
 	// TODO(gvisor.dev/issue/3556): r.LocalAddress may be a multicast or broadcast
 	// address. packetInfo.LocalAddr should hold a unicast address that can be
 	// used to respond to the incoming packet.
-	localAddr := pkt.Network().DestinationAddress()
+	localAddr := netHdr.DestinationAddress()
 	packet.packetInfo.LocalAddr = localAddr
 	packet.packetInfo.DestinationAddr = localAddr
 	packet.packetInfo.NIC = pkt.NICID
