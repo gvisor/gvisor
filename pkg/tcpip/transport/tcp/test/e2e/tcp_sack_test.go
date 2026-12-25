@@ -851,6 +851,10 @@ func testSpuriousRecoveryWithRTO(t *testing.T, timestamps bool, ackOptions func(
 	e2e.SetStackSACKPermitted(t, c, true)
 	c.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{SACKPermitted: true, TS: timestamps})
 	c.EP.SocketOptions().SetDelayOption(false)
+	cubic := tcpip.CongestionControlOption("cubic")
+	if err := c.EP.SetSockOpt(&cubic); err != nil {
+		t.Fatalf("c.EP.SetSockOpt(&%T) = %s", cubic, err)
+	}
 
 	const numPackets = 5
 	data := make([]byte, numPackets*maxPayload)
@@ -915,6 +919,10 @@ func testSpuriousRecoveryWithRTO(t *testing.T, timestamps bool, ackOptions func(
 		}
 		if got := s.Sender.SpuriousRecovery; got != wantSpurious {
 			t.Errorf("SpuriousRecovery = %t, want %t", got, wantSpurious)
+		}
+		// Only a spurious timeout gives back the threshold it reduced.
+		if got := s.Sender.Ssthresh == tcp.InitialSsthresh; got != wantSpurious {
+			t.Errorf("slow start threshold = %d, restored = %t, want %t", s.Sender.Ssthresh, got, wantSpurious)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for the ACK probe")

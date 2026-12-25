@@ -760,3 +760,121 @@ func TestCongestionControlSwitchACKCredit(t *testing.T) {
 		}
 	})
 }
+
+// TestHyStartDelayPasses tests that slow start resumes only if the delay
+// increase that ended it passes within maxDelayExitRounds and without a loss.
+func TestHyStartDelayPasses(t *testing.T) {
+	const rtt = 20 * time.Millisecond
+	for _, test := range []struct {
+		name   string
+		raised int
+		event  func(*cubicState)
+		after  time.Duration
+		resume bool
+	}{
+		{name: "passes", raised: 1, after: rtt, resume: true},
+		{name: "passes_in_last_round", raised: maxDelayExitRounds - 1, after: rtt, resume: true},
+		{name: "passes_too_late", raised: maxDelayExitRounds, after: rtt},
+		{name: "falls_but_stays_raised", raised: 1, after: rtt + minRTTThresh},
+		{name: "loss", raised: 1, event: (*cubicState).HandleLossDetected, after: rtt},
+		{name: "timeout", raised: 1, event: (*cubicState).HandleRTOExpired, after: rtt},
+		{name: "idle", raised: 1, event: (*cubicState).HandleWindowRestart, after: rtt},
+		{name: "sender_ran_out_of_data", raised: 1, event: func(c *cubicState) {
+			c.s.Outstanding = 0
+			c.Update(1, 2*rtt, c.LastAck)
+			c.s.Outstanding = c.s.SndCwnd
+		}, after: rtt},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := newTestCubic(t, clock, rtt)
+			c.s.ep.mu.Lock()
+			defer c.s.ep.mu.Unlock()
+
+			// round delivers one round of nRTTSample ACKs.
+			round := func(rtt time.Duration) {
+				c.s.Outstanding = c.s.SndCwnd
+				c.s.SndNxt = c.s.SndNxt.Add(2000)
+				c.s.SndUna = c.EndSeq.Add(1)
+				for range nRTTSample {
+					// Space the ACKs so that they are not a train.
+					clock.Advance(2 * ackDelta)
+					c.Update(1, rtt, clock.NowMonotonic())
+				}
+			}
+
+			round(rtt)
+			wMax, wLastMax := c.WMax, c.WLastMax
+			round(2 * rtt)
+			if c.s.Ssthresh == InitialSsthresh {
+				t.Fatal("a raised RTT did not end slow start")
+			}
+			for range test.raised {
+				round(2 * rtt)
+			}
+			if c.s.Ssthresh == InitialSsthresh {
+				t.Fatal("slow start resumed while the RTT was raised")
+			}
+			if test.event != nil {
+				test.event(c)
+			}
+			round(test.after)
+			if got := c.s.Ssthresh == InitialSsthresh; got != test.resume {
+				t.Fatalf("slow start resumed = %t, want %t", got, test.resume)
+			}
+			if !test.resume {
+				return
+			}
+			if c.WMax != wMax || c.WLastMax != wLastMax {
+				t.Errorf("(WMax, WLastMax) = (%f, %f), want (%f, %f)", c.WMax, c.WLastMax, wMax, wLastMax)
+			}
+			before := c.s.SndCwnd
+			round(rtt)
+			if got, want := c.s.SndCwnd-before, int(nRTTSample); got != want {
+				t.Errorf("growth after slow start resumed = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+// TestCubicUndoSpuriousRTO tests that a spurious timeout gives back what it
+// reduced, except the window, and that a later loss discards the saved state.
+func TestCubicUndoSpuriousRTO(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		timeouts int
+		loss     bool
+		want     int
+	}{
+		{name: "one_timeout", timeouts: 1, want: 100},
+		{name: "backed_off_timeouts", timeouts: 3, want: 100},
+		{name: "loss_after_timeout", timeouts: 1, loss: true, want: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := newTestCubic(t, faketime.NewManualClock(), 20*time.Millisecond)
+			c.s.ep.mu.Lock()
+			defer c.s.ep.mu.Unlock()
+			c.s.SndCwnd, c.s.Ssthresh = 100, 80
+			c.WMax, c.WLastMax = 120, 110
+			for range test.timeouts {
+				c.HandleRTOExpired()
+			}
+			if test.loss {
+				c.HandleLossDetected()
+			}
+			c.HandleSpuriousRTO()
+			if got := c.s.Ssthresh; got != test.want {
+				t.Errorf("slow start threshold = %d, want %d", got, test.want)
+			}
+			if got, want := c.s.SndCwnd, 1; got != want {
+				t.Errorf("window = %d, want %d", got, want)
+			}
+			if test.loss {
+				return
+			}
+			if c.WMax != 120 || c.WLastMax != 110 {
+				t.Errorf("(WMax, WLastMax) = (%f, %f), want (120, 110)", c.WMax, c.WLastMax)
+			}
+		})
+	}
+}

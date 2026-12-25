@@ -81,6 +81,10 @@ type congestionControl interface {
 	// HandleRTOExpired is invoked when the retransmit timer expires.
 	HandleRTOExpired()
 
+	// HandleSpuriousRTO is invoked when the last RTO proves to have been
+	// spurious (RFC 3522): nothing was lost.
+	HandleSpuriousRTO()
+
 	// HandleWindowRestart is invoked when the sender reduces its window
 	// after an idle period (RFC 5681 section 4.1). Linux tcp_cwnd_restart()
 	// notifies congestion control with CA_EVENT_CWND_RESTART.
@@ -1543,6 +1547,7 @@ func (s *sender) detectSpuriousRecovery(hasDSACK bool, tsEchoReply uint32) {
 	// number of timeout recoveries.
 	if s.state == tcpip.RTORecovery {
 		s.ep.stack.Stats().TCP.SpuriousRTORecovery.Increment()
+		s.cc.HandleSpuriousRTO()
 	}
 }
 
