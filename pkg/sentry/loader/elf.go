@@ -531,6 +531,7 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 	}
 
 	// Map PT_LOAD segments.
+	phdrAddr := offset
 	for _, phdr := range info.phdrs {
 		switch phdr.Type {
 		case elf.PT_LOAD:
@@ -544,16 +545,13 @@ func loadParsedELF(ctx context.Context, m *mm.MemoryManager, fd *vfs.FileDescrip
 				ctx.Infof("Failed to map PT_LOAD segment: %+v", phdr)
 				return loadedELF{}, err
 			}
-		}
-	}
 
-	// This assumes that the first segment contains the ELF headers. This
-	// may not be true in a malformed ELF, but Linux makes the same
-	// assumption.
-	phdrAddr, ok := start.AddLength(info.phdrOff)
-	if !ok {
-		ctx.Warningf("ELF start address %#x + phdr offset %#x overflows", start, info.phdrOff)
-		phdrAddr = 0
+			// AT_PHDR points into the load segment containing the program
+			// header table, which need not be the first segment.
+			if phdr.Off <= info.phdrOff && info.phdrOff-phdr.Off < phdr.Filesz {
+				phdrAddr = offset + hostarch.Addr(phdr.Vaddr) + hostarch.Addr(info.phdrOff-phdr.Off)
+			}
+		}
 	}
 
 	return loadedELF{

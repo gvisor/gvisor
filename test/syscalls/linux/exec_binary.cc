@@ -737,6 +737,46 @@ TEST(ElfTest, OutOfBoundsPhdrs) {
   EXPECT_THAT(execve_errno, AnyOf(Eq(ENOEXEC), Eq(EIO)));
 }
 
+void CheckPhdrAddress(pid_t child, uint64_t expected) {
+  auto auxv = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(absl::StrCat("/proc/", child, "/auxv"), O_RDONLY));
+  for (;;) {
+    Elf64_auxv_t entry;
+    ASSERT_THAT(ReadFd(auxv.get(), &entry, sizeof(entry)),
+                SyscallSucceedsWithValue(sizeof(entry)));
+    ASSERT_NE(entry.a_type, AT_NULL);
+    if (entry.a_type == AT_PHDR) {
+      EXPECT_EQ(entry.a_un.a_val, expected);
+      return;
+    }
+  }
+}
+
+// The program header table is in the second PT_LOAD, at a different
+// virtual address from the first segment's base plus e_phoff.
+TEST(ElfTest, ProgramHeadersInSecondLoad) {
+  auto elf = StandardElf();
+  elf.phdrs.emplace_back();
+  elf.UpdateOffsets();
+
+  auto& headers = elf.phdrs.back();
+  headers.p_type = PT_LOAD;
+  headers.p_flags = PF_R;
+  headers.p_offset = elf.header.e_phoff;
+  headers.p_vaddr = 0x80000 + headers.p_offset;
+  headers.p_filesz = elf.header.e_phnum * elf.header.e_phentsize;
+  headers.p_memsz = headers.p_filesz;
+
+  TempPath file = ASSERT_NO_ERRNO_AND_VALUE(CreateElfWith(elf));
+  pid_t child;
+  int execve_errno;
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(
+      ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
+  ASSERT_EQ(execve_errno, 0);
+  ASSERT_NO_ERRNO(WaitStopped(child));
+  CheckPhdrAddress(child, headers.p_vaddr);
+}
+
 // Claim there is a phdr beyond the end of the file, but don't include it.
 TEST(ElfTest, MissingPhdr) {
   ElfBinary<64> elf = StandardElf();
@@ -835,6 +875,7 @@ TEST(ElfTest, PIE) {
   EXPECT_EQ(iov.iov_len, sizeof(regs));
 
   const uint64_t load_addr = IP_REG(regs) & ~(kPageSize - 1);
+  CheckPhdrAddress(child, load_addr + elf.header.e_phoff);
 
   EXPECT_THAT(
       child,
