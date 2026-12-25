@@ -91,20 +91,8 @@ doc = rule(
 )
 
 def _docs_impl(ctx):
-    # Tarball is the actual output.
-    tarball = ctx.actions.declare_file(ctx.label.name + ".tgz")
-
-    # But we need an intermediate builder to translate the files.
-    builder = ctx.actions.declare_file("%s-builder" % ctx.label.name)
-    builder_content = [
-        "#!/bin/bash",
-        "set -euo pipefail",
-        "declare -r T=$(mktemp -d)",
-        "function cleanup {",
-        "    rm -rf $T",
-        "}",
-        "trap cleanup EXIT",
-    ]
+    output = ctx.actions.declare_directory(ctx.label.name)
+    files = []
     for dep in ctx.attr.deps:
         doc = dep[DocInfo]
 
@@ -126,14 +114,13 @@ editpath: {editpath}
 authors: {authors}
 layout: {layout}
 include_in_menu: {include_in_menu}
-body_classes: {body_classes}"""
+body_classes: {body_classes}""".format(**{k: getattr(doc, k) for k in dir(doc)})
 
         for f in dep.files.to_list():
             # Is this a markdown file? If not, then we ensure that it ends up
             # in the same path as the permalink for relative addressing.
             if not f.basename.endswith(".md"):
-                builder_content.append("mkdir -p $T/%s" % doc.permalink)
-                builder_content.append("cp %s $T/%s" % (f.path, doc.permalink))
+                files.append({"dest": doc.permalink + f.basename, "src": f.path})
                 continue
 
             # Is this a post? If yes, then we must put this in the _posts
@@ -142,55 +129,39 @@ body_classes: {body_classes}"""
             dest = f.short_path
             if doc.layout == "post":
                 dest = "_posts/" + f.basename
-            builder_content.append("echo Processing %s... >&2" % f.short_path)
-            builder_content.append("mkdir -p $T/$(dirname %s)" % dest)
+            files.append({
+                "dest": dest,
+                "header": header,
+                "page": True,
+                "src": f.path,
+            })
 
-            # Construct the header dynamically. We include the title field from
-            # the markdown itself, as this is the g3doc format required. The
-            # title will be injected by the web layout however, so we don't
-            # want this to appear in the document.
-            args = dict([(k, getattr(doc, k)) for k in dir(doc)])
-            builder_content.append("title=\"$(grep -E '^# ' %s | head -n 1 | cut -d'#' -f2- || true)\"" % f.path)
-            builder_content.append("cat >$T/%s <<EOF" % dest)
-            builder_content.append("---")
-            builder_content.append("title: \"$title\"")
-            builder_content.append("excerpt_separator: '<!--/excerpt-->'")
-            builder_content.append(header.format(**args))
-            builder_content.append("---")
-            builder_content.append("EOF")
-
-            # To generate the final page, we need to strip out the title (which
-            # was pulled above to generate the annotation in the frontmatter,
-            # and substitute the [TOC] tag with the {% toc %} plugin tag. Note
-            # that the pipeline here is almost important, as the grep will
-            # return non-zero if the file is empty, but we ignore that within
-            # the pipeline.
-            builder_content.append("awk '!found && /^# / {found=1; next} 1' %s | sed -e 's|^\\[TOC\\]$|- TOC\\n{:toc}|' >>$T/%s" %
-                                   (f.path, dest))
-
-    builder_content.append("declare -r filename=$(readlink -m %s)" % tarball.path)
-    builder_content.append("(cd $T && tar -zcf \"${filename}\" .)\n")
-    ctx.actions.write(builder, "\n".join(builder_content), is_executable = True)
-
-    # Generate the tarball.
+    manifest = ctx.actions.declare_file(ctx.label.name + ".json")
+    ctx.actions.write(manifest, json.encode(files))
     ctx.actions.run(
-        inputs = depset(ctx.files.deps),
-        outputs = [tarball],
+        inputs = depset([manifest], transitive = [dep.files for dep in ctx.attr.deps]),
+        outputs = [output],
         mnemonic = "GvisorWebsiteDocs",
-        progress_message = "Generating %s" % ctx.label,
-        executable = builder,
+        progress_message = "Generating %{label}",
+        executable = ctx.executable._docgen,
+        arguments = ["-manifest", manifest.path, "-out", output.path],
         toolchain = None,
     )
     return [DefaultInfo(
-        files = depset([tarball]),
+        files = depset([output]),
     )]
 
 docs = rule(
     implementation = _docs_impl,
-    doc = "Construct a site tarball from doc dependencies.",
+    doc = "Render site inputs from doc dependencies.",
     attrs = {
         "deps": attr.label_list(
             doc = "All document dependencies.",
+        ),
+        "_docgen": attr.label(
+            default = "//website/cmd/docgen",
+            cfg = "exec",
+            executable = True,
         ),
     },
 )
