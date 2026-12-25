@@ -27,6 +27,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	metricpb "gvisor.dev/gvisor/pkg/metric/metric_go_proto"
+	"gvisor.dev/gvisor/pkg/prometheus"
 	"gvisor.dev/gvisor/runsc/container"
 	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -368,6 +369,68 @@ func TestSufficientlyEqualStats(t *testing.T) {
 			gotReverse := sufficientlyEqualStats(test.b, test.a)
 			if gotReverse != got {
 				t.Errorf("sufficientlyEqualStats(a, b) = %v yet sufficientlyEqualStats(b, a) = %v", got, gotReverse)
+			}
+		})
+	}
+}
+
+func TestContentType(t *testing.T) {
+	m := &metricServer{
+		rootDir: t.TempDir(),
+		promWriterPool: sync.Pool{
+			New: func() any { return &prometheus.ReusableWriter[*httpResponseWriter]{} },
+		},
+	}
+	const filterQuery = "runsc-sandbox-metrics-filter=%3Chtml%3E"
+	for _, tc := range []struct {
+		name    string
+		handler func(w *httpResponseWriter, req *http.Request) httpResult
+		target  string
+		want    string
+	}{
+		{
+			name:    "Index",
+			handler: m.serveIndex,
+			target:  "/",
+			want:    "text/html; charset=utf-8",
+		},
+		{
+			name:    "PID",
+			handler: m.servePID,
+			target:  "/runsc-metrics/pid",
+			want:    "text/plain; charset=utf-8",
+		},
+		{
+			name:    "MetricsFilter",
+			handler: m.serveMetrics,
+			target:  "/metrics?" + filterQuery,
+			want:    "text/plain; charset=utf-8",
+		},
+		{
+			name:    "MetricsFilterInPath",
+			handler: m.serveIndex,
+			target:  "/metrics%3F" + filterQuery,
+			want:    "text/plain; charset=utf-8",
+		},
+		{
+			name:    "HeapProfile",
+			handler: m.profileHeap,
+			target:  "/runsc-metrics/profile-heap",
+			want:    "application/octet-stream",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			logRequest(tc.handler)(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.target, nil))
+			resp := w.Result()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("status = %s, want 200", resp.Status)
+			}
+			if got := resp.Header.Get("Content-Type"); got != tc.want {
+				t.Errorf("Content-Type = %q, want %q", got, tc.want)
+			}
+			if got, want := resp.Header.Get("X-Content-Type-Options"), "nosniff"; got != want {
+				t.Errorf("X-Content-Type-Options = %q, want %q", got, want)
 			}
 		})
 	}

@@ -38,6 +38,7 @@ func (m *metricServer) profileCPU(w *httpResponseWriter, req *http.Request) http
 		return httpResult{http.StatusServiceUnavailable, errors.New("server is shutting down already")}
 	}
 	m.mu.Unlock()
+	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 	if err := pprof.StartCPUProfile(w); err != nil {
 		// We cannot return this as an error, because we've already sent the HTTP 200 OK status.
@@ -77,6 +78,7 @@ func (m *metricServer) profileHeap(w *httpResponseWriter, req *http.Request) htt
 		return httpResult{http.StatusServiceUnavailable, errors.New("server is shutting down already")}
 	}
 	m.mu.Unlock()
+	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 	runtime.GC() // Run GC just before looking at the heap to get a clean view.
 	if err := pprof.Lookup("heap").WriteTo(w, 0); err != nil {
