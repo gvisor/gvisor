@@ -434,3 +434,28 @@ func TestHugeMountOption(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidRootFileType(t *testing.T) {
+	ctx := contexttest.Context(t)
+	creds := auth.CredentialsFromContext(ctx)
+
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS init: %v", err)
+	}
+	vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
+
+	for _, fileType := range []uint16{linux.S_IFLNK, linux.S_IFIFO, linux.S_IFCHR, linux.S_IFBLK, linux.S_IFSOCK} {
+		t.Run(fmt.Sprintf("%#o", fileType), func(t *testing.T) {
+			mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{
+				GetFilesystemOptions: vfs.GetFilesystemOptions{
+					InternalData: FilesystemOpts{RootFileType: fileType},
+				},
+			}, nil)
+			if err == nil {
+				mntns.DecRef(ctx)
+				t.Fatalf("NewMountNamespace with root file type %#o succeeded, want error", fileType)
+			}
+		})
+	}
+}

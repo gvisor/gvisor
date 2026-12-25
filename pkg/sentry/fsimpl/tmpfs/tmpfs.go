@@ -153,12 +153,8 @@ func (FilesystemType) Release(ctx context.Context) {}
 // +stateify savable
 type FilesystemOpts struct {
 	// RootFileType is the FileType of the filesystem root. Valid values
-	// are: S_IFDIR, S_IFREG, and S_IFLNK. Defaults to S_IFDIR.
+	// are: S_IFDIR and S_IFREG. Defaults to S_IFDIR.
 	RootFileType uint16
-
-	// RootSymlinkTarget is the target of the root symlink. Only valid if
-	// RootFileType == S_IFLNK.
-	RootSymlinkTarget string
 
 	// FilesystemType allows setting a different FilesystemType for this
 	// tmpfs filesystem. This allows tmpfs to "impersonate" other
@@ -442,12 +438,6 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			return nil, nil, err
 		}
 		root = fs.newDentry(inode)
-	case linux.S_IFLNK:
-		inode, err := fs.newSymlink(rootKUID, rootKGID, rootMode, tmpfsOpts.RootSymlinkTarget, nil /* parentDir */)
-		if err != nil {
-			return nil, nil, err
-		}
-		root = fs.newDentry(inode)
 	case linux.S_IFDIR:
 		dirInode, err := fs.newDirectory(rootKUID, rootKGID, rootMode, nil /* parentDir */)
 		if err != nil {
@@ -482,7 +472,8 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 func (fs *filesystem) Release(ctx context.Context) {
 	fs.vfsfs.VirtualFilesystem().PutAnonBlockDevMinor(fs.devMinor)
 	fs.mu.Lock()
-	if fs.root.inode.isDir() {
+	// fs.root is nil if GetFilesystem failed before it created the root.
+	if fs.root != nil && fs.root.inode.isDir() {
 		fs.root.releaseChildrenLocked(ctx)
 	}
 	if fs.ovlWhiteout != nil {
