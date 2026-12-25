@@ -36,12 +36,14 @@
 #include <sys/xattr.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -2284,6 +2286,266 @@ TEST_F(OverlayWhiteoutTest, RmdirUpperOnlyDoesNotMakeWhiteout) {
   ASSERT_THAT(rmdir(overlay_path.c_str()), SyscallSucceeds());
 
   EXPECT_THAT(Exists(UpperPath("dir")), IsPosixErrorOkAndHolds(false));
+}
+
+// OverlayFullUpperTest puts the upper and work directories on a tmpfs with a
+// small inode limit, so that tests can fill it up.
+class OverlayFullUpperTest : public OverlayWhiteoutTest {
+ protected:
+  static constexpr int kMaxInodes = 64;
+
+  void SetUp() override {
+    OverlayWhiteoutTest::SetUp();
+    if (IsSkipped() || HasFatalFailure()) {
+      return;
+    }
+    const std::string upper_fs = JoinPath(o_.base.path(), "upper_fs");
+    ASSERT_NO_ERRNO(Mkdir(upper_fs));
+    upper_fs_mount_ = ASSERT_NO_ERRNO_AND_VALUE(
+        Mount(kTmpfs, upper_fs, kTmpfs, 0,
+              absl::StrCat("nr_inodes=", kMaxInodes), MNT_DETACH));
+    o_.upper = JoinPath(upper_fs, "upper");
+    o_.work = JoinPath(upper_fs, "work");
+    ASSERT_NO_ERRNO(Mkdir(o_.upper));
+    ASSERT_NO_ERRNO(Mkdir(o_.work));
+  }
+
+  void TearDown() override {
+    // Unmount the overlay before the tmpfs that holds its upper layer.
+    Cleanup overlay_mount = std::move(o_.overlay_mount);
+  }
+
+  // Creates files in the overlay until its upper layer has no free inodes.
+  void FillUpper() {
+    for (int i = 0;; i++) {
+      ASSERT_LT(i, kMaxInodes);
+      const std::string path = MergedPath(absl::StrCat("fill", i));
+      int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+      if (fd < 0) {
+        ASSERT_EQ(errno, ENOSPC);
+        return;
+      }
+      ASSERT_THAT(close(fd), SyscallSucceeds());
+    }
+  }
+
+  // Frees one inode on the upper layer.
+  void FreeUpperInode() {
+    ASSERT_THAT(unlink(MergedPath("fill0").c_str()), SyscallSucceeds());
+  }
+
+  // Returns the names in the upper layer directory rel.
+  std::vector<std::string> UpperEntries(absl::string_view rel = "") {
+    return ListDir(UpperPath(rel), true).ValueOrDie();
+  }
+
+  // Returns names with name removed.
+  static std::vector<std::string> Without(std::vector<std::string> names,
+                                          absl::string_view name) {
+    names.erase(std::remove(names.begin(), names.end(), name), names.end());
+    return names;
+  }
+
+  Cleanup upper_fs_mount_;
+};
+
+// Unlinking a file present in both upper and lower fails cleanly if the upper
+// layer can't create a whiteout.
+TEST_F(OverlayFullUpperTest, UnlinkUpperAndLower) {
+  ASSERT_NO_ERRNO(CreateWithContents(LowerPath("file"), "lower"));
+  ASSERT_NO_ERRNO(CreateWithContents(UpperPath("file"), "upper"));
+  ASSERT_NO_ERRNO(MountOverlay());
+  ASSERT_NO_FATAL_FAILURE(FillUpper());
+  const std::vector<std::string> upper_entries = UpperEntries();
+
+  const std::string overlay_path = MergedPath("file");
+  ASSERT_THAT(unlink(overlay_path.c_str()), SyscallFailsWithErrno(ENOSPC));
+  EXPECT_THAT(GetContents(overlay_path), IsPosixErrorOkAndHolds("upper"));
+  EXPECT_THAT(UpperEntries(), UnorderedElementsAreArray(upper_entries));
+
+  ASSERT_NO_FATAL_FAILURE(FreeUpperInode());
+  ASSERT_THAT(unlink(overlay_path.c_str()), SyscallSucceeds());
+  EXPECT_THAT(Exists(overlay_path), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(GetContents(LowerPath("file")), IsPosixErrorOkAndHolds("lower"));
+  EXPECT_THAT(IsWhiteout(UpperPath("file")), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(UpperEntries(),
+              UnorderedElementsAreArray(Without(upper_entries, "fill0")));
+}
+
+// Same as UnlinkUpperAndLower, but the file is copied up and held open.
+TEST_F(OverlayFullUpperTest, UnlinkOpenUpperAndLower) {
+  ASSERT_NO_ERRNO(CreateWithContents(LowerPath("file"), "lower"));
+  ASSERT_NO_ERRNO(MountOverlay());
+  const std::string overlay_path = MergedPath("file");
+  // Copy the file up and keep it open.
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(overlay_path, O_RDWR | O_TRUNC));
+  ASSERT_NO_FATAL_FAILURE(FillUpper());
+  const std::vector<std::string> upper_entries = UpperEntries();
+
+  ASSERT_THAT(unlink(overlay_path.c_str()), SyscallFailsWithErrno(ENOSPC));
+  EXPECT_THAT(Exists(overlay_path), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(UpperEntries(), UnorderedElementsAreArray(upper_entries));
+
+  ASSERT_NO_FATAL_FAILURE(FreeUpperInode());
+  ASSERT_THAT(unlink(overlay_path.c_str()), SyscallSucceeds());
+  EXPECT_THAT(Exists(overlay_path), IsPosixErrorOkAndHolds(false));
+}
+
+// Removing a directory present in both upper and lower fails cleanly if the
+// upper layer can't create a whiteout.
+TEST_F(OverlayFullUpperTest, RmdirUpperAndLower) {
+  ASSERT_NO_ERRNO(Mkdir(LowerPath("dir")));
+  ASSERT_NO_ERRNO(Mkdir(UpperPath("dir")));
+  ASSERT_NO_ERRNO(MountOverlay());
+  ASSERT_NO_FATAL_FAILURE(FillUpper());
+  const std::vector<std::string> upper_entries = UpperEntries();
+
+  const std::string overlay_path = MergedPath("dir");
+  ASSERT_THAT(rmdir(overlay_path.c_str()), SyscallFailsWithErrno(ENOSPC));
+  EXPECT_THAT(Exists(overlay_path), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(UpperEntries(), UnorderedElementsAreArray(upper_entries));
+
+  ASSERT_NO_FATAL_FAILURE(FreeUpperInode());
+  ASSERT_THAT(rmdir(overlay_path.c_str()), SyscallSucceeds());
+  EXPECT_THAT(Exists(overlay_path), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(Exists(LowerPath("dir")), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(IsWhiteout(UpperPath("dir")), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(UpperEntries(),
+              UnorderedElementsAreArray(Without(upper_entries, "fill0")));
+}
+
+// Renaming a file present in both upper and lower fails cleanly if the upper
+// layer can't create a whiteout at the origin.
+TEST_F(OverlayFullUpperTest, RenameUpperAndLower) {
+  ASSERT_NO_ERRNO(CreateWithContents(LowerPath("file"), "lower"));
+  ASSERT_NO_ERRNO(CreateWithContents(UpperPath("file"), "upper"));
+  ASSERT_NO_ERRNO(MountOverlay());
+  ASSERT_NO_FATAL_FAILURE(FillUpper());
+  const std::vector<std::string> upper_entries = UpperEntries();
+
+  const std::string old_path = MergedPath("file");
+  const std::string new_path = MergedPath("renamed");
+  ASSERT_THAT(rename(old_path.c_str(), new_path.c_str()),
+              SyscallFailsWithErrno(ENOSPC));
+  EXPECT_THAT(GetContents(old_path), IsPosixErrorOkAndHolds("upper"));
+  EXPECT_THAT(Exists(new_path), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(UpperEntries(), UnorderedElementsAreArray(upper_entries));
+
+  ASSERT_NO_FATAL_FAILURE(FreeUpperInode());
+  ASSERT_THAT(rename(old_path.c_str(), new_path.c_str()), SyscallSucceeds());
+  EXPECT_THAT(Exists(old_path), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(GetContents(new_path), IsPosixErrorOkAndHolds("upper"));
+  EXPECT_THAT(IsWhiteout(UpperPath("file")), IsPosixErrorOkAndHolds(true));
+  std::vector<std::string> want = Without(upper_entries, "fill0");
+  want.push_back("renamed");
+  EXPECT_THAT(UpperEntries(), UnorderedElementsAreArray(want));
+}
+
+// Same as RenameUpperAndLower, but the rename replaces an existing file.
+TEST_F(OverlayFullUpperTest, RenameUpperAndLowerOverExisting) {
+  ASSERT_NO_ERRNO(CreateWithContents(LowerPath("file"), "lower"));
+  ASSERT_NO_ERRNO(CreateWithContents(UpperPath("file"), "upper"));
+  ASSERT_NO_ERRNO(CreateWithContents(UpperPath("target"), "target"));
+  ASSERT_NO_ERRNO(MountOverlay());
+  ASSERT_NO_FATAL_FAILURE(FillUpper());
+  const std::vector<std::string> upper_entries = UpperEntries();
+
+  const std::string old_path = MergedPath("file");
+  const std::string new_path = MergedPath("target");
+  ASSERT_THAT(rename(old_path.c_str(), new_path.c_str()),
+              SyscallFailsWithErrno(ENOSPC));
+  EXPECT_THAT(GetContents(old_path), IsPosixErrorOkAndHolds("upper"));
+  EXPECT_THAT(GetContents(new_path), IsPosixErrorOkAndHolds("target"));
+  EXPECT_THAT(UpperEntries(), UnorderedElementsAreArray(upper_entries));
+
+  ASSERT_NO_FATAL_FAILURE(FreeUpperInode());
+  ASSERT_THAT(rename(old_path.c_str(), new_path.c_str()), SyscallSucceeds());
+  EXPECT_THAT(Exists(old_path), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(GetContents(new_path), IsPosixErrorOkAndHolds("upper"));
+  EXPECT_THAT(IsWhiteout(UpperPath("file")), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(UpperEntries(),
+              UnorderedElementsAreArray(Without(upper_entries, "fill0")));
+}
+
+// Unlinking a lower-only file fails cleanly if the upper layer can't create a
+// whiteout.
+TEST_F(OverlayFullUpperTest, UnlinkLowerOnly) {
+  ASSERT_NO_ERRNO(CreateWithContents(LowerPath("file"), "lower"));
+  ASSERT_NO_ERRNO(MountOverlay());
+  ASSERT_NO_FATAL_FAILURE(FillUpper());
+  const std::vector<std::string> upper_entries = UpperEntries();
+
+  const std::string overlay_path = MergedPath("file");
+  ASSERT_THAT(unlink(overlay_path.c_str()), SyscallFailsWithErrno(ENOSPC));
+  EXPECT_THAT(GetContents(overlay_path), IsPosixErrorOkAndHolds("lower"));
+  EXPECT_THAT(UpperEntries(), UnorderedElementsAreArray(upper_entries));
+
+  ASSERT_NO_FATAL_FAILURE(FreeUpperInode());
+  ASSERT_THAT(unlink(overlay_path.c_str()), SyscallSucceeds());
+  EXPECT_THAT(Exists(overlay_path), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(IsWhiteout(UpperPath("file")), IsPosixErrorOkAndHolds(true));
+}
+
+// Same as RenameUpperAndLower, but across directories.
+TEST_F(OverlayFullUpperTest, RenameUpperAndLowerAcrossDirectories) {
+  for (const char* dir : {"a", "b"}) {
+    ASSERT_NO_ERRNO(Mkdir(LowerPath(dir)));
+    ASSERT_NO_ERRNO(Mkdir(UpperPath(dir)));
+  }
+  ASSERT_NO_ERRNO(CreateWithContents(LowerPath("a/file"), "lower"));
+  ASSERT_NO_ERRNO(CreateWithContents(UpperPath("a/file"), "upper"));
+  ASSERT_NO_ERRNO(MountOverlay());
+  ASSERT_NO_FATAL_FAILURE(FillUpper());
+
+  const std::string old_path = MergedPath("a/file");
+  const std::string new_path = MergedPath("b/renamed");
+  ASSERT_THAT(rename(old_path.c_str(), new_path.c_str()),
+              SyscallFailsWithErrno(ENOSPC));
+  EXPECT_THAT(GetContents(old_path), IsPosixErrorOkAndHolds("upper"));
+  EXPECT_THAT(Exists(new_path), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(UpperEntries("a"), UnorderedElementsAreArray({"file"}));
+  EXPECT_THAT(UpperEntries("b"), ::testing::IsEmpty());
+
+  ASSERT_NO_FATAL_FAILURE(FreeUpperInode());
+  ASSERT_THAT(rename(old_path.c_str(), new_path.c_str()), SyscallSucceeds());
+  EXPECT_THAT(Exists(old_path), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(GetContents(new_path), IsPosixErrorOkAndHolds("upper"));
+  EXPECT_THAT(IsWhiteout(UpperPath("a/file")), IsPosixErrorOkAndHolds(true));
+  EXPECT_THAT(UpperEntries("a"), UnorderedElementsAreArray({"file"}));
+  EXPECT_THAT(UpperEntries("b"), UnorderedElementsAreArray({"renamed"}));
+}
+
+// Operations that don't need a whiteout succeed even if the upper layer is
+// full.
+TEST_F(OverlayFullUpperTest, NoWhiteoutNeeded) {
+  ASSERT_NO_ERRNO(CreateWithContents(UpperPath("upper_file"), "upper"));
+  ASSERT_NO_ERRNO(Mkdir(UpperPath("upper_dir")));
+  for (const char* name : {"x", "y"}) {
+    ASSERT_NO_ERRNO(CreateWithContents(LowerPath(name), "lower"));
+    ASSERT_NO_ERRNO(CreateWithContents(UpperPath(name), name));
+  }
+  ASSERT_NO_ERRNO(MountOverlay());
+  ASSERT_NO_FATAL_FAILURE(FillUpper());
+
+  ASSERT_THAT(
+      rename(MergedPath("upper_file").c_str(), MergedPath("renamed").c_str()),
+      SyscallSucceeds());
+  EXPECT_THAT(Exists(UpperPath("upper_file")), IsPosixErrorOkAndHolds(false));
+  EXPECT_THAT(GetContents(MergedPath("renamed")),
+              IsPosixErrorOkAndHolds("upper"));
+
+  ASSERT_THAT(rmdir(MergedPath("upper_dir").c_str()), SyscallSucceeds());
+  EXPECT_THAT(Exists(UpperPath("upper_dir")), IsPosixErrorOkAndHolds(false));
+
+  // gVisor only supports RENAME_EXCHANGE when running under runsc.
+  if (!IsRunningOnGvisor() || IsRunningOnRunsc()) {
+    ASSERT_THAT(renameat2(AT_FDCWD, MergedPath("x").c_str(), AT_FDCWD,
+                          MergedPath("y").c_str(), RENAME_EXCHANGE),
+                SyscallSucceeds());
+    EXPECT_THAT(GetContents(MergedPath("x")), IsPosixErrorOkAndHolds("y"));
+    EXPECT_THAT(GetContents(MergedPath("y")), IsPosixErrorOkAndHolds("x"));
+  }
 }
 
 // Removing an entry with a name of length NAME_MAX succeeds.
