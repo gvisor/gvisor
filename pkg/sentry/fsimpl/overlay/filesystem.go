@@ -1344,7 +1344,10 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		// overlay.
 		return nil
 	}
-	if err := oldParent.checkPermissions(creds, vfs.MayWrite); err != nil {
+	// As on Linux, check write and search permission together. Separate checks
+	// could be granted by different ACL entries or capabilities when none
+	// grants both.
+	if err := oldParent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
 		return err
 	}
 	if err := oldParent.mayDelete(creds, renamed); err != nil {
@@ -1357,7 +1360,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 				return err
 			}
 		}
-		if err := newParent.checkPermissions(creds, vfs.MayWrite); err != nil {
+		if err := newParent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
 			return err
 		}
 	}
