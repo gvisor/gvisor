@@ -5923,6 +5923,154 @@ func TestMountEROFSConfig(t *testing.T) {
 	}
 }
 
+// TestXattrsEROFS checks extended attributes in images made by mkfs.erofs.
+func TestXattrsEROFS(t *testing.T) {
+	skipIfNotAvailable(t, "mkfs.erofs")
+
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatalf("error finding test_app: %v", err)
+	}
+	// start starts a container with an image of sourceDir mounted at /mnt.
+	start := func(t *testing.T, conf *config.Config, spec *specs.Spec, sourceDir string, mountOptions ...string) *Container {
+		t.Helper()
+		image := filepath.Join(t.TempDir(), "image")
+		// Share the xattrs that more than 2 files carry.
+		if err := createImageEROFS(image, sourceDir, "-x 2"); err != nil {
+			t.Fatalf("error creating EROFS image: %v", err)
+		}
+		spec.Mounts = append(spec.Mounts, specs.Mount{
+			Source:      image,
+			Destination: "/mnt",
+			Type:        erofs.Name,
+			Options:     mountOptions,
+		})
+		_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+		if err != nil {
+			t.Fatalf("error setting up container: %v", err)
+		}
+		t.Cleanup(cleanup)
+		c, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+		if err != nil {
+			t.Fatalf("error creating container: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Destroy() })
+		if err := c.Start(conf); err != nil {
+			t.Fatalf("error starting container: %v", err)
+		}
+		return c
+	}
+
+	t.Run("mount", func(t *testing.T) {
+		const contents = "contents"
+		sourceDir := t.TempDir()
+		files := []struct{ path, name, value string }{
+			{path: ".", name: "user.test", value: "dir"},
+			{path: "file", name: "user.test", value: "file"},
+			{path: "shared1", name: "user.shared", value: "shared"},
+			{path: "shared2", name: "user.shared", value: "shared"},
+			{path: "shared3", name: "user.shared", value: "shared"},
+		}
+		for _, f := range files {
+			path := filepath.Join(sourceDir, f.path)
+			if f.path != "." {
+				if err := os.WriteFile(path, []byte(contents), 0644); err != nil {
+					t.Fatalf("os.WriteFile() failed: %v", err)
+				}
+			}
+			if err := unix.Setxattr(path, f.name, []byte(f.value), 0); err != nil {
+				if errors.Is(err, unix.EOPNOTSUPP) {
+					t.Skipf("user xattrs are not supported in %q", sourceDir)
+				}
+				t.Fatalf("unix.Setxattr(%q, %q) failed: %v", path, f.name, err)
+			}
+		}
+
+		spec, conf := sleepSpecConf(t)
+		c := start(t, conf, spec, sourceDir, "ro")
+		for _, f := range files {
+			path := filepath.Join("/mnt", f.path)
+			out, err := executeCombinedOutput(conf, c, nil, app, "getxattr", "--path="+path, "--name="+f.name)
+			if err != nil {
+				t.Fatalf("exec: getxattr %s %s, err: %v, out: %s", path, f.name, err, out)
+			}
+			if got, want := strings.TrimSpace(string(out)), base64.StdEncoding.EncodeToString([]byte(f.value)); got != want {
+				t.Errorf("got %s %q on %s, want %q", f.name, got, path, want)
+			}
+		}
+		if out, err := executeCombinedOutput(conf, c, nil, "/bin/cat", "/mnt/file"); err != nil {
+			t.Fatalf("exec: cat /mnt/file, err: %v, out: %s", err, out)
+		} else if string(out) != contents {
+			t.Errorf("got contents %q, want %q", out, contents)
+		}
+	})
+
+	t.Run("capability through overlay", func(t *testing.T) {
+		sourceDir := t.TempDir()
+		// Make the image root and binary traversable and executable by the
+		// unprivileged user regardless of the test process's umask, before
+		// setting the file capability.
+		if err := os.Chmod(sourceDir, 0755); err != nil {
+			t.Fatalf("os.Chmod(%q) failed: %v", sourceDir, err)
+		}
+		contents, err := os.ReadFile(app)
+		if err != nil {
+			t.Fatalf("os.ReadFile() failed: %v", err)
+		}
+		capApp := filepath.Join(sourceDir, "capapp")
+		if err := os.WriteFile(capApp, contents, 0755); err != nil {
+			t.Fatalf("os.WriteFile() failed: %v", err)
+		}
+		if err := os.Chmod(capApp, 0755); err != nil {
+			t.Fatalf("os.Chmod(%q) failed: %v", capApp, err)
+		}
+		netRaw := auth.CapabilitySetOf(linux.CAP_NET_RAW)
+		fileCaps := linux.VfsCapData{
+			MagicEtc:    linux.VFS_CAP_REVISION_2 | linux.VFS_CAP_FLAGS_EFFECTIVE,
+			PermittedLo: uint32(netRaw),
+		}
+		if err := unix.Setxattr(capApp, linux.XATTR_SECURITY_CAPABILITY, []byte(fileCaps.ToString()), 0); err != nil {
+			if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EPERM) {
+				t.Skipf("file capabilities are not supported in %q: %v", sourceDir, err)
+			}
+			t.Fatalf("unix.Setxattr(%q, %q) failed: %v", capApp, linux.XATTR_SECURITY_CAPABILITY, err)
+		}
+
+		spec, conf := sleepSpecConf(t)
+		if err := conf.Overlay2.Set("all:memory"); err != nil {
+			t.Fatalf("Overlay2.Set() failed: %v", err)
+		}
+		// The mount has no "ro" option, because read-only mounts get no overlay.
+		c := start(t, conf, spec, sourceDir)
+		// checkCaps checks that exec of capapp gains exactly CAP_NET_RAW.
+		checkCaps := func() {
+			t.Helper()
+			ws, err := c.executeSync(conf, &controlapi.ExecArgs{
+				Filename:     "/mnt/capapp",
+				Argv:         []string{"/mnt/capapp", "capability", fmt.Sprintf("--enabled=%d", uint64(netRaw)), fmt.Sprintf("--disabled=%d", ^uint64(netRaw))},
+				KUID:         65534,
+				KGID:         65534,
+				Capabilities: &auth.TaskCapabilities{BoundingCaps: netRaw},
+			})
+			if err != nil || ws != 0 {
+				t.Fatalf("exec: capapp capability, status: %v, err: %v", ws, err)
+			}
+		}
+		checkCaps()
+		// Copy capapp up by setting its atime, since a write would clear its
+		// capability.
+		if out, err := executeCombinedOutput(conf, c, nil, "/bin/touch", "-a", "-d", "@12345", "/mnt/capapp"); err != nil {
+			t.Fatalf("exec: touch /mnt/capapp, err: %v, out: %s", err, out)
+		}
+		if out, err := executeCombinedOutput(conf, c, nil, "/usr/bin/stat", "-c", "%X", "/mnt/capapp"); err != nil {
+			t.Fatalf("exec: stat /mnt/capapp, err: %v, out: %s", err, out)
+		} else if got := strings.TrimSpace(string(out)); got != "12345" {
+			t.Fatalf("got atime %s, want 12345", got)
+		}
+		checkCaps()
+	})
+}
+
 // createRootfsEROFS creates a rootfs directory and an EROFS rootfs image in
 // the directory dir, passing options to mkfs.erofs.
 func createRootfsEROFS(dir string, options ...string) (string, string, error) {

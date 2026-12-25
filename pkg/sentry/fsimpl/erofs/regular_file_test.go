@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/erofs"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -38,8 +39,9 @@ import (
 
 const testFileNid = 127
 
-// newTestImage returns a 10-block image whose root directory contains the
-// regular file "file", described by the compact inode file.
+// newTestImage returns a 10-block image whose root directory contains "file",
+// described by the compact inode file. It defaults a zero file.Mode to 0444
+// and an unset file type to a regular file.
 func newTestImage(features uint32, file erofs.InodeCompact) []byte {
 	const rootNid = 96
 	data := make([]byte, 10*hostarch.PageSize)
@@ -51,14 +53,19 @@ func newTestImage(features uint32, file erofs.InodeCompact) []byte {
 	dirent := erofs.Dirent{NidLow: testFileNid, NameOff: erofs.DirentSize, FileType: 1}
 	dirent.MarshalUnsafe(data[rootOff+erofs.InodeCompactSize:])
 	copy(data[rootOff+erofs.InodeCompactSize+erofs.DirentSize:], "file")
-	file.Mode = linux.S_IFREG | 0444
+	if file.Mode == 0 {
+		file.Mode = 0444
+	}
+	if file.Mode&linux.S_IFMT == 0 {
+		file.Mode |= linux.S_IFREG
+	}
 	file.Nlink = 1
 	file.MarshalUnsafe(data[testFileNid<<erofs.InodeSlotBits:])
 	return data
 }
 
-// openTestFile mounts image and opens its file "file".
-func openTestFile(t *testing.T, image []byte) *regularFileFD {
+// mountTestImage mounts image and returns its context, VFS, and root.
+func mountTestImage(t *testing.T, image []byte) (context.Context, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
 	t.Helper()
 	f, err := os.CreateTemp(t.TempDir(), "image")
 	if err != nil {
@@ -85,11 +92,19 @@ func openTestFile(t *testing.T, image []byte) *regularFileFD {
 		t.Fatal(err)
 	}
 	rootVD := mntns.Root(ctx)
+	t.Cleanup(func() { rootVD.DecRef(ctx); mntns.DecRef(ctx); vfsObj.Release(ctx); mf.Destroy() })
+	return ctx, vfsObj, rootVD
+}
+
+// openTestFile mounts image and opens its file "file".
+func openTestFile(t *testing.T, image []byte) *regularFileFD {
+	t.Helper()
+	ctx, vfsObj, rootVD := mountTestImage(t, image)
 	vfsfd, err := vfsObj.OpenAt(ctx, auth.CredentialsFromContext(ctx), &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse("file")}, &vfs.OpenOptions{Flags: linux.O_RDONLY})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { vfsfd.DecRef(ctx); rootVD.DecRef(ctx); mntns.DecRef(ctx); vfsObj.Release(ctx); mf.Destroy() })
+	t.Cleanup(func() { vfsfd.DecRef(ctx) })
 	return vfsfd.Impl().(*regularFileFD)
 }
 
