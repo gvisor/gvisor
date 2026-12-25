@@ -159,42 +159,6 @@ runtime_failures=(
   -//test/syscalls:socket_abstract_test_native
   -//test/syscalls:socket_filesystem_test_native
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18794): Re-enable these
-  # after the native test runner keeps its IDs on a dedicated kernel. As an
-  # unprivileged user in a user namespace, they hit EPERM and EINVAL on
-  # credential, mount and device operations, and fuse and kill time out.
-  -//test/syscalls:affinity_test_native
-  -//test/syscalls:capabilities_test_native
-  -//test/syscalls:cgroup2_transfer_test_native  # Cgroup mount returned EPERM.
-  -//test/syscalls:chown_test_native             # UID/GID changes returned EINVAL.
-  -//test/syscalls:dup_test_native
-  -//test/syscalls:exec_test_native
-  -//test/syscalls:fuse_test_native
-  -//test/syscalls:keys_test_native
-  -//test/syscalls:kill_test_native
-  -//test/syscalls:mknod_test_native             # mknod returned EPERM.
-  -//test/syscalls:mq_test_native
-  -//test/syscalls:msgqueue_test_native
-  -//test/syscalls:pidfd_test_native
-  -//test/syscalls:posix_acl_test_native
-  -//test/syscalls:prctl_setuid_test_native
-  -//test/syscalls:priority_test_native          # Priority changes returned EACCES.
-  -//test/syscalls:proc_test_native              # Reading a child fd returned EIO.
-  -//test/syscalls:ptrace_test_native
-  -//test/syscalls:pty_root_test_native
-  -//test/syscalls:rlimits_test_native
-  -//test/syscalls:semaphore_test_native
-  -//test/syscalls:shm_test_native
-  -//test/syscalls:socket_unix_pair_test_native
-  -//test/syscalls:sticky_test_native
-  -//test/syscalls:uidgid_test_native
-  -//test/syscalls:xattr_test_native
-
-  # TODO(https://github.com/gvisor/gvisor/pull/18798): Re-enable this after
-  # the test passes process_vm_readv flags at full width. On AMD64, the read
-  # returned EINVAL.
-  -//test/syscalls:exec_binary_test_native
-
   # TODO(https://github.com/gvisor/gvisor/pull/18809),
   # TODO(https://github.com/gvisor/gvisor/pull/18810): Re-enable this after
   # both changes. Linux 6.18 can give a newer mount namespace a lower ID, so
