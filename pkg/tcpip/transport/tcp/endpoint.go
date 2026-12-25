@@ -2115,6 +2115,43 @@ func (e *Endpoint) HasNIC(id int32) bool {
 	return id == 0 || e.stack.HasNIC(tcpip.NICID(id))
 }
 
+// OnSetBindToDevice implements tcpip.SocketOptionsHandler.OnSetBindToDevice.
+//
+// A bound or listening endpoint moves its port reservation and its
+// registration to the new device, so that it gets new connections only from
+// that device. A connection stays registered as it is.
+//
+// +checklocksexclude:e.segmentQueue.mu
+// +checklocksexclude:e.pendingProcessingMu
+func (e *Endpoint) OnSetBindToDevice(v int32, set func(int32)) tcpip.Error {
+	e.LockUser()
+	defer e.UnlockUser()
+
+	device := tcpip.NICID(v)
+	if state := e.EndpointState(); (state == StateBound || state == StateListen) && device != e.boundBindToDevice {
+		if e.isRegistered {
+			// Register first, so that a connection that both devices allow is
+			// never refused. This fails if another listener has the port on the
+			// new device and the two do not share it.
+			if err := e.stack.RegisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, device); err != nil {
+				return err
+			}
+			e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice)
+		}
+		e.stack.MovePort(ports.Reservation{
+			Networks:     e.boundNetProtos,
+			Transport:    ProtocolNumber,
+			Local:        netip.AddrPortFrom(e.boundAddr, e.TransportEndpointInfo.ID.Local.Port()),
+			Flags:        e.boundPortFlags,
+			BindToDevice: e.boundBindToDevice,
+			Dest:         e.boundDest,
+		}, device)
+		e.boundBindToDevice = device
+	}
+	set(v)
+	return nil
+}
+
 // SetSockOpt sets a socket option.
 //
 // +checklocksexclude:e.segmentQueue.mu
@@ -2894,7 +2931,11 @@ func (e *Endpoint) listen(backlog int) tcpip.Error {
 	e.setEndpointState(StateListen)
 	// Register the endpoint.
 	if err := e.stack.RegisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice); err != nil {
-		e.transitionToStateCloseLocked()
+		// Another listener has the port. The endpoint stays bound, so that the
+		// caller can listen again when the port is free. It was not reachable via
+		// the demuxer, so it has no segments, which a bound endpoint cannot
+		// process.
+		e.setEndpointState(StateBound)
 		return err
 	}
 
