@@ -1,0 +1,4 @@
+# Parse each header in hdrs and srcs as its own translation unit, so that each
+# header is self-contained. The clang_tidy aspect also checks the headers
+# through these compile actions: see tools/clang_tidy/clang_tidy.bzl.
+repo(features = ["parse_headers"])

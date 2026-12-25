@@ -268,11 +268,10 @@ tag_filters=$(IFS=,; echo "${excluded_tags[*]}")
 # executors' system.
 selection=("$config" "--spawn_strategy=remote" "--build_tag_filters=$tag_filters")
 
-# TODO(https://github.com/gvisor/gvisor/pull/18762): Move this option to
-# .bazelrc after tools/lint.sh runs clang-tidy as Bazel actions. With a remote
-# cache, the remote repository contents cache does not put cached external
-# repositories on disk, and tools/lint.sh reads clang-tidy from one, so
-# Buildkite, which has a remote cache and runs tools/lint.sh, cannot use it.
+# With a remote cache, the remote repository contents cache does not put cached
+# external repositories on disk. This option is not in .bazelrc because clangd
+# reads external headers from disk, through the compilation database that
+# tools/gen_compile_commands.py makes.
 startup_options=(--experimental_remote_repo_contents_cache)
 
 if [[ $mode == nondeterminism ]]; then

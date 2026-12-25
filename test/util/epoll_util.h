@@ -15,6 +15,8 @@
 #ifndef GVISOR_TEST_UTIL_EPOLL_UTIL_H_
 #define GVISOR_TEST_UTIL_EPOLL_UTIL_H_
 
+#include <cstdint>
+
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 

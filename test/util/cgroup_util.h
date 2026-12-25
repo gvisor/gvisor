@@ -17,11 +17,18 @@
 
 #include <unistd.h>
 
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
+
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "test/util/cleanup.h"
 #include "test/util/fs_util.h"
+#include "test/util/posix_error.h"
 #include "test/util/temp_path.h"
 
 namespace gvisor {

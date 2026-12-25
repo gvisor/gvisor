@@ -168,16 +168,21 @@
 #ifndef GVISOR_TEST_UTIL_TEST_UTIL_H_
 #define GVISOR_TEST_UTIL_TEST_UTIL_H_
 
+#include <sched.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <sys/types.h>
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <iterator>
+#include <ostream>
 #include <string>
 #include <thread>  // NOLINT: using std::thread::hardware_concurrency().
 #include <type_traits>
@@ -185,6 +190,8 @@
 #include <vector>
 
 #include "gmock/gmock.h"
+#include "gtest/gtest.h"
+#include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"

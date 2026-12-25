@@ -353,6 +353,9 @@ exports_files([
 ])
 
 exports_files(
-    [".clang-format"],
-    visibility = ["//tools:__pkg__"],
+    [
+        ".clang-format",
+        ".clang-tidy",
+    ],
+    visibility = ["//tools:__subpackages__"],
 )

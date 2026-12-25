@@ -134,6 +134,7 @@ cc_library(
         "//test/util:signal_util",
         "//test/util:test_util",
         "//test/util:thread_util",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
@@ -3652,6 +3653,7 @@ cc_library(
     ],
     deps = [
         ":ip_socket_test_util",
+        "//test/util:socket_util",
     ],
     alwayslink = 1,
 )
@@ -4257,6 +4259,7 @@ cc_library(
     hdrs = ["socket_inet_loopback_test_params.h"],
     deps = select_gtest() + [
         "//test/util:socket_util",
+        "@com_google_absl//absl/strings",
     ],
 )
 
