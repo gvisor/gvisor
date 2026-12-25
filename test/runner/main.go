@@ -28,6 +28,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -1222,6 +1223,23 @@ func main() {
 	log.SetLevel(log.Info)
 	if *debug {
 		log.SetLevel(log.Debug)
+	}
+
+	// Bazel sends SIGTERM when the test times out. While a sandboxed test case
+	// runs, runRunsc then prints the sandbox stacks; otherwise the signal ends
+	// the runner. A remote executor can stop the test without this signal, so
+	// send it at the test timeout too.
+	//
+	// TODO: Remove this when Firecracker executors forward signals:
+	// https://github.com/buildbuddy-io/buildbuddy/blob/981cf4d29/enterprise/server/remote_execution/containers/firecracker/firecracker.go#L4343-L4347
+	if v, ok := os.LookupEnv("TEST_TIMEOUT"); ok {
+		timeout, err := strconv.Atoi(v)
+		if err != nil || timeout <= 0 {
+			fatalf("invalid TEST_TIMEOUT %q: want a positive number of seconds", v)
+		}
+		time.AfterFunc(time.Duration(timeout)*time.Second, func() {
+			unix.Kill(unix.Getpid(), unix.SIGTERM)
+		})
 	}
 
 	if *hostNofile != 0 {
