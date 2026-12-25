@@ -975,9 +975,9 @@ type inode struct {
 	btime atomicbitops.Int64
 
 	// btimeValid is true if btime contains a valid value reported by the
-	// underlying filesystem. statx(STATX_BTIME) on filesystems that don't
-	// track creation time (e.g. NFSv4) won't set STATX_BTIME in the result
-	// mask, so we cache that information here to avoid exposing a zero btime.
+	// underlying filesystem. It is false if the filesystem does not track
+	// creation time, or if directfs did not read it yet (see
+	// directfsInode.loadBtime).
 	btimeValid atomicbitops.Bool
 
 	// File size, which differs from other metadata in two ways:
@@ -1511,7 +1511,16 @@ func (i *inode) landlockFileType() linux.FileMode {
 	return vfs.LandlockFileType(linux.FileMode(i.mode.Load()), i.rdevMajor, i.rdevMinor)
 }
 
-func (d *dentry) statTo(stat *linux.Statx) {
+// statTo writes the cached metadata of d to stat. directfs reads the creation
+// time only if opts requests it.
+func (d *dentry) statTo(opts *vfs.StatOptions, stat *linux.Statx) error {
+	if opts.Mask&linux.STATX_BTIME != 0 {
+		if di, ok := d.inode.impl.(*directfsInode); ok {
+			if err := di.loadBtime(opts.Sync); err != nil {
+				return err
+			}
+		}
+	}
 	stat.Mask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_UID | linux.STATX_GID | linux.STATX_ATIME | linux.STATX_MTIME | linux.STATX_CTIME | linux.STATX_INO | linux.STATX_SIZE | linux.STATX_BLOCKS
 	stat.Blksize = d.inode.blockSize.Load()
 	stat.Nlink = d.inode.nlink.Load()
@@ -1542,6 +1551,7 @@ func (d *dentry) statTo(stat *linux.Statx) {
 	stat.DevMinor = d.inode.devMinor
 	stat.RdevMajor = d.inode.rdevMajor
 	stat.RdevMinor = d.inode.rdevMinor
+	return nil
 }
 
 // Precondition: fs.renameMu is locked.
@@ -2697,7 +2707,9 @@ func (fd *fileDescription) Stat(ctx context.Context, opts vfs.StatOptions) (linu
 		}
 	}
 	var stat linux.Statx
-	d.statTo(&stat)
+	if err := d.statTo(&opts, &stat); err != nil {
+		return linux.Statx{}, err
+	}
 	return stat, nil
 }
 
