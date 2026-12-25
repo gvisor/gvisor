@@ -55,7 +55,7 @@ func Msgsnd(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	}
 
 	wait := flag&linux.IPC_NOWAIT != linux.IPC_NOWAIT
-	pid := int32(t.ThreadGroup().ID())
+	pid := t.ThreadGroup().IPCPID()
 
 	buf := linux.MsgBuf{
 		Text: make([]byte, size),
@@ -117,7 +117,7 @@ func receive(t *kernel.Task, id ipc.ID, mType int64, maxSize uint64, flags int32
 	if err != nil {
 		return nil, err
 	}
-	pid := int32(t.ThreadGroup().ID())
+	pid := t.ThreadGroup().IPCPID()
 	return queue.Receive(t, mType, maxSize, flags, pid)
 }
 

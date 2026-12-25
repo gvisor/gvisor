@@ -23,6 +23,8 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -190,6 +192,33 @@ PosixErrorOr<int> InForkedProcess(const std::function<void()>& fn) {
 }
 
 #ifdef __linux__
+PosixErrorOr<pid_t> InForkedPidNamespace(const std::function<void()>& fn) {
+  // glibc has no fork() with flags. Without a stack, clone(2) acts like fork.
+  const pid_t pid =
+      syscall(SYS_clone, CLONE_NEWUSER | CLONE_NEWPID | SIGCHLD, /*stack=*/0,
+              /*parent_tid=*/0, /*child_tid=*/0, /*tls=*/0);
+  if (pid == 0) {
+    fn();
+    TEST_CHECK_MSG(!::testing::Test::HasFailure(),
+                   "EXPECT*/ASSERT* failed. These are not async-signal-safe "
+                   "and must not be called from fn.");
+    _exit(0);
+  }
+  if (pid < 0) {
+    return PosixError(errno, "clone failed");
+  }
+
+  int status;
+  if (RetryEINTR(waitpid)(pid, &status, 0) < 0) {
+    return PosixError(errno, "waitpid failed");
+  }
+  MaybeSave();
+  if (status != 0) {
+    return PosixError(ECHILD, absl::StrCat("child has wait status ", status));
+  }
+  return pid;
+}
+
 PosixErrorOr<int> InForkedUserMountNamespace(
     const std::function<void()>& parent, const std::function<void()>& child) {
   std::string umap_str = absl::StrFormat("0 %lu 1", geteuid());

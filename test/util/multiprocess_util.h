@@ -130,6 +130,14 @@ inline PosixErrorOr<Cleanup> ForkAndExecveat(int32_t dirfd,
 PosixErrorOr<int> InForkedProcess(const std::function<void()>& fn);
 
 #ifdef __linux__
+// Calls fn in a child process that is PID 1 in a new PID namespace, and waits
+// for the child to exit. Returns the PID of the child in the PID namespace of
+// the caller, or an error if the child does not exit with status 0.
+//
+// The child is also in a new user namespace, so the caller needs no
+// capabilities. The constraints on fn are the same as for InForkedProcess.
+PosixErrorOr<pid_t> InForkedPidNamespace(const std::function<void()>& fn);
+
 // Sets up a new user and mount namespace in a forked subprocess using unshare,
 // then runs the parent function in the parent subprocess. Once that returns, it
 // runs the child function in the child process and returns the exit status of

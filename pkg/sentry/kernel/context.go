@@ -93,7 +93,7 @@ func UTSNamespaceFromContext(ctx context.Context) *UTSNamespace {
 // or nil if there is no such IPC namespace. It takes a reference on the
 // namespace.
 func IPCNamespaceFromContext(ctx context.Context) *IPCNamespace {
-	if v := ctx.Value(ipc.CtxIPCNamespace); v != nil {
+	if v := ctx.Value(ipc.CtxIPCNamespace{}); v != nil {
 		return v.(*IPCNamespace)
 	}
 	return nil
