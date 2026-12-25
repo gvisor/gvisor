@@ -668,6 +668,18 @@ func shouldEnableClockMonotonicRaw(spec *specs.Spec, conf *config.Config) bool {
 	return err == nil && caps&nvconf.CapProfiling != 0
 }
 
+// newClocks returns the clocks of the sandbox kernel. See config.ClockSource.
+func newClocks(spec *specs.Spec, conf *config.Config) time.Clocks {
+	monotonicRaw := shouldEnableClockMonotonicRaw(spec, conf)
+	if conf.ClockSource.Resolve(conf.Platform, time.HostVDSOReadsClock) == config.ClockSourceHost {
+		if conf.ClockSource == config.ClockSourceAuto {
+			log.Infof("The host VDSO makes system calls to read the time, so the sandbox reads the host clocks.")
+		}
+		return time.NewHostClocks(monotonicRaw)
+	}
+	return time.NewCalibratedClocks(monotonicRaw)
+}
+
 // New initializes a new kernel loader configured by spec.
 // New also handles setting up a kernel for restoring a container.
 func New(args Args) (*Loader, error) {
@@ -677,6 +689,10 @@ func New(args Args) (*Loader, error) {
 		metric.StopProfilingMetrics()
 	}
 	pkgstate.EnableGraphEngine(args.Conf.StateEngine == config.StateEngineGraph)
+
+	// Probe the host, if the clock source needs it, while the sandbox is set
+	// up. newClocks waits for the result.
+	go args.Conf.ClockSource.Resolve(args.Conf.Platform, time.HostVDSOReadsClock)
 
 	// We initialize the rand package now to make sure /dev/urandom is pre-opened
 	// on kernels that do not support getrandom(2).
@@ -878,7 +894,9 @@ func New(args Args) (*Loader, error) {
 	// Create timekeeper.
 	tk := kernel.NewTimekeeper()
 	params := kernel.NewVDSOParamPage(l.k.MemoryFile(), vdso.ParamsFileRange())
-	tk.SetClocks(time.NewCalibratedClocks(shouldEnableClockMonotonicRaw(args.Spec, args.Conf)), params)
+	clocks := newClocks(args.Spec, args.Conf)
+	args.StartupTimer.Reached("clocks created")
+	tk.SetClocks(clocks, params)
 	args.StartupTimer.Reached("timekeeper configured")
 
 	if err := enableStrace(args.Conf); err != nil {

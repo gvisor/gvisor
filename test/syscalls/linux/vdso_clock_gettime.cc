@@ -19,15 +19,20 @@
 #include <linux/filter.h>
 #include <linux/prctl.h>
 #include <linux/seccomp.h>
+#include <sched.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <iostream>
 #include <iterator>
 #include <string>
 
@@ -41,30 +46,76 @@
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
 
 namespace {
 
-std::string PrintClockId(::testing::TestParamInfo<clockid_t> info) {
-  switch (info.param) {
+std::string ClockName(clockid_t clock) {
+  switch (clock) {
+    case CLOCK_REALTIME:
+      return "CLOCK_REALTIME";
     case CLOCK_MONOTONIC:
       return "CLOCK_MONOTONIC";
+    case CLOCK_MONOTONIC_RAW:
+      return "CLOCK_MONOTONIC_RAW";
     case CLOCK_BOOTTIME:
       return "CLOCK_BOOTTIME";
     default:
-      return absl::StrCat(info.param);
+      return absl::StrCat(clock);
   }
+}
+
+std::string PrintClockId(::testing::TestParamInfo<clockid_t> info) {
+  return ClockName(info.param);
+}
+
+// The clocks that the VDSO reads.
+constexpr clockid_t kVDSOClocks[] = {CLOCK_REALTIME, CLOCK_MONOTONIC,
+                                     CLOCK_MONOTONIC_RAW, CLOCK_BOOTTIME};
+
+// Returns the clock source of the sandbox, "counter" or "host" (see runsc
+// --clock-source), or "" if it is not known.
+std::string ClockSource() {
+  const char* value = getenv("GVISOR_CLOCK_SOURCE");
+  return value == nullptr ? "" : value;
+}
+
+// Returns true if the sandbox computes the time from the cycle counter, or if
+// this is not known.
+bool CounterClockSource() { return ClockSource() != "host"; }
+
+// Returns true if the host VDSO reads CLOCK_MONOTONIC without system calls,
+// or if this is not known.
+bool HostVDSOReadsClock() {
+  const char* value = getenv("GVISOR_HOST_VDSO_READS_CLOCK");
+  return value == nullptr || strcmp(value, "false") != 0;
+}
+
+// Returns true if the clocks can go backward when a thread moves to another
+// CPU. This is so if the sandbox computes the time from the cycle counter, but
+// the host VDSO makes system calls: then the host kernel does not use the
+// cycle counter for its clocks, and the counter is possibly not synchronized
+// across CPUs.
+bool ClocksCanGoBackward() {
+  return IsRunningOnGvisor() && CounterClockSource() && !HostVDSOReadsClock();
+}
+
+// Returns true if the VDSO computes the time from a TSC that can be very
+// desynchronized from the Sentry's TSC. This is so on KVM; see
+// sentry/platform/kvm/kvm.vCPU.setSystemTime().
+bool VDSOUsesGuestTSC() {
+  return IsRunningOnGvisor() && GvisorPlatform() == Platform::kKVM &&
+         CounterClockSource();
 }
 
 class MonotonicVDSOClockTest : public ::testing::TestWithParam<clockid_t> {};
 
 TEST_P(MonotonicVDSOClockTest, IsCorrect) {
-  // The VDSO implementation of clock_gettime() uses the TSC. On KVM, sentry and
-  // application TSCs can be very desynchronized; see
-  // sentry/platform/kvm/kvm.vCPU.setSystemTime().
-  SKIP_IF(GvisorPlatform() == Platform::kKVM);
+  SKIP_IF(VDSOUsesGuestTSC());
+  SKIP_IF(ClocksCanGoBackward());
 
   // Check that when we alternate readings from the clock_gettime syscall and
   // the VDSO's implementation, we observe the combined sequence as being
@@ -174,14 +225,9 @@ NO_SANITIZE_CFI int CallVDSOClockGettime(int (*fn)(clockid_t, struct timespec*),
   return fn(clock, ts);
 }
 
-// Check that the VDSO reads the clock without making a system call.
-TEST(VDSOClockTest, NoSyscall) {
-  // On Linux, whether the VDSO makes a system call depends on the host's clock
-  // source.
-  SKIP_IF(!IsRunningOnGvisor());
-
-  // Call the VDSO directly, since libc may not use it (e.g. static glibc before
-  // 2.31).
+// Returns the clock_gettime function of the VDSO.
+using ClockGettimeFn = int (*)(clockid_t, struct timespec*);
+ClockGettimeFn VDSOClockGettime() {
 #if defined(__x86_64__)
   constexpr char kClockGettime[] = "__vdso_clock_gettime";
 #elif defined(__aarch64__)
@@ -189,30 +235,167 @@ TEST(VDSOClockTest, NoSyscall) {
 #else
 #error "Unknown architecture"
 #endif
-  using ClockGettimeFn = int (*)(clockid_t, struct timespec*);
-  const auto vdso_clock_gettime =
-      reinterpret_cast<ClockGettimeFn>(VDSOFunction(kClockGettime));
+  return reinterpret_cast<ClockGettimeFn>(VDSOFunction(kClockGettime));
+}
+
+class CrossThreadClockTest : public ::testing::TestWithParam<clockid_t> {};
+
+// Check that when two threads read the clock in turn, alternating between the
+// VDSO and the system call, we observe the combined sequence as being
+// nondecreasing. CLOCK_REALTIME can step backward, so it is not checked. The
+// threads spin while they wait for their turn, so they run on different CPUs if
+// there is more than one.
+TEST_P(CrossThreadClockTest, InTurn) {
+  SKIP_IF(VDSOUsesGuestTSC());
+  SKIP_IF(ClocksCanGoBackward());
+
+  // Call the VDSO directly, since libc may not use it.
+  const ClockGettimeFn vdso_clock_gettime = VDSOClockGettime();
+  ASSERT_NE(vdso_clock_gettime, nullptr);
+  const clockid_t clock = GetParam();
+  constexpr int kReads = 5000;
+  std::atomic<int> turn = 0;
+  std::atomic<int64_t> last = 0;
+  std::atomic<int> backward = 0;
+  std::atomic<int64_t> first_before = 0;
+  std::atomic<int64_t> first_after = 0;
+  auto read_in_turn = [&](int first_turn) {
+    for (int i = first_turn; i < kReads; i += 2) {
+      // Yield only after a long wait, since sched_yield is slower than a
+      // clock read.
+      for (int spins = 0; turn.load(std::memory_order_acquire) != i; spins++) {
+        if (spins >= (1 << 14)) {
+          sched_yield();
+        }
+      }
+      struct timespec ts;
+      if ((i / 2) % 2 == 0) {
+        TEST_CHECK(CallVDSOClockGettime(vdso_clock_gettime, clock, &ts) == 0);
+      } else {
+        TEST_PCHECK(syscall(SYS_clock_gettime, clock, &ts) == 0);
+      }
+      const int64_t now =
+          absl::ToInt64Nanoseconds(absl::DurationFromTimespec(ts));
+      const int64_t before = last.load(std::memory_order_relaxed);
+      if (now < before && backward.fetch_add(1) == 0) {
+        first_before.store(before);
+        first_after.store(now);
+      }
+      last.store(now, std::memory_order_relaxed);
+      turn.store(i + 1, std::memory_order_release);
+    }
+  };
+  ScopedThread thread([&] { read_in_turn(1); });
+  read_in_turn(0);
+  thread.Join();
+  EXPECT_EQ(backward.load(), 0)
+      << ClockName(clock) << " first: " << first_after.load() << " ns after "
+      << first_before.load() << " ns";
+}
+
+INSTANTIATE_TEST_SUITE_P(ClockGettime, CrossThreadClockTest,
+                         ::testing::Values(CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW,
+                                           CLOCK_BOOTTIME),
+                         PrintClockId);
+
+// Returns what the VDSO clock_gettime(clock) returns in a process in which the
+// clock_gettime system call fails with EPERM: 0 if the VDSO reads the clock
+// without the system call, or -EPERM.
+PosixErrorOr<int> VDSOClockGettimeWithoutSyscall(ClockGettimeFn fn,
+                                                 clockid_t clock) {
+  ASSIGN_OR_RETURN_ERRNO(int status, InForkedProcess([fn, clock] {
+                           BlockClockGettimeSyscall();
+                           struct timespec ts;
+                           // The VDSO returns -errno rather than setting errno.
+                           const int ret = CallVDSOClockGettime(fn, clock, &ts);
+                           _exit(ret == 0 ? 0 : ret == -EPERM ? 1 : 2);
+                         }));
+  if (!WIFEXITED(status) || WEXITSTATUS(status) > 1) {
+    return PosixError(EINVAL, absl::StrCat("wait status ", status));
+  }
+  return WEXITSTATUS(status) == 0 ? 0 : -EPERM;
+}
+
+// Check that the VDSO reads every clock without a system call if the sandbox
+// computes the time from the cycle counter.
+TEST(VDSOClockTest, NoSyscall) {
+  // On Linux, whether the VDSO makes a system call depends on the host's clock
+  // source.
+  SKIP_IF(!IsRunningOnGvisor() || ClockSource() != "counter");
+
+  const ClockGettimeFn vdso_clock_gettime = VDSOClockGettime();
   ASSERT_NE(vdso_clock_gettime, nullptr);
 
-  EXPECT_THAT(InForkedProcess([vdso_clock_gettime] {
+  // The VDSO makes a system call until the sandbox kernel has calibrated its
+  // clocks, shortly after it starts or restores. Wait until it reads every
+  // clock without one. If it never does, the test runner's timeout stops the
+  // test; the log then names the clock.
+  for (const clockid_t clock : kVDSOClocks) {
+    for (int attempts = 1;
+         ASSERT_NO_ERRNO_AND_VALUE(
+             VDSOClockGettimeWithoutSyscall(vdso_clock_gettime, clock)) != 0;
+         attempts++) {
+      if (attempts % 100 == 0) {
+        std::cerr << "The VDSO still makes a system call for "
+                  << ClockName(clock) << " after " << attempts << " attempts"
+                  << std::endl;
+      }
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+  }
+}
+
+// Check that the VDSO makes a system call for every clock if the sandbox reads
+// the host clocks.
+TEST(VDSOClockTest, SyscallForEveryClock) {
+  SKIP_IF(!IsRunningOnGvisor() || ClockSource() != "host");
+
+  const ClockGettimeFn vdso_clock_gettime = VDSOClockGettime();
+  ASSERT_NE(vdso_clock_gettime, nullptr);
+
+  // If the sandbox computed the time from the cycle counter, the VDSO would
+  // also make system calls until the clocks are calibrated, about two seconds
+  // after the first read of the time. Check for longer than that. If the
+  // calibration is late, the test checks less but does not fail.
+  const absl::Time end = absl::Now() + absl::Seconds(5);
+  do {
+    for (const clockid_t clock : kVDSOClocks) {
+      ASSERT_THAT(VDSOClockGettimeWithoutSyscall(vdso_clock_gettime, clock),
+                  IsPosixErrorOkAndHolds(-EPERM))
+          << ClockName(clock);
+    }
+    absl::SleepFor(absl::Milliseconds(100));
+  } while (absl::Now() < end);
+}
+
+#if defined(__x86_64__)
+
+using TimeFn = time_t (*)(time_t*);
+
+// Calls the VDSO time entry point directly without CFI checks. See
+// CallVDSOClockGettime.
+NO_SANITIZE_CFI time_t CallVDSOTime(TimeFn fn, time_t* t) { return fn(t); }
+
+// Check that the VDSO time() returns the time if the clock_gettime system call
+// fails.
+TEST(VDSOClockTest, TimeWithoutClockGettimeSyscall) {
+  const auto vdso_time = reinterpret_cast<TimeFn>(VDSOFunction("__vdso_time"));
+  ASSERT_NE(vdso_time, nullptr);
+
+  EXPECT_THAT(InForkedProcess([vdso_time] {
                 BlockClockGettimeSyscall();
-                // The VDSO makes a system call until the sandbox kernel has
-                // calibrated its clocks, shortly after it starts or restores.
-                for (int i = 0; i < 1000; i++) {
-                  struct timespec ts;
-                  // The VDSO returns -errno rather than setting errno.
-                  const int ret = CallVDSOClockGettime(vdso_clock_gettime,
-                                                       CLOCK_MONOTONIC, &ts);
-                  if (ret == 0) {
-                    _exit(0);
-                  }
-                  TEST_CHECK(ret == -EPERM);
-                  absl::SleepFor(absl::Milliseconds(10));
-                }
-                _exit(1);
+                const time_t before = syscall(SYS_time, nullptr);
+                time_t t;
+                const time_t ret = CallVDSOTime(vdso_time, &t);
+                const time_t after = syscall(SYS_time, nullptr);
+                TEST_CHECK(ret == t);
+                TEST_CHECK(before <= ret && ret <= after);
+                _exit(0);
               }),
               IsPosixErrorOkAndHolds(0));
 }
+
+#endif  // defined(__x86_64__)
 
 }  // namespace
 
