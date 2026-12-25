@@ -140,6 +140,9 @@ type RunOpts struct {
 var shardedTests sync.Map
 
 func ensureShouldRun(logger testutil.Logger) {
+	if nameShardingDisabled.Load() {
+		return
+	}
 	// Only apply sharding to test loggers (*testing.T / *testing.B) that support Skipf.
 	// Non-test loggers (like testutil.DefaultLogger used by test/runtimes/runner/lib/lib.go)
 	// launch shared containers and manage their own sharding, so they must not be skipped or panicked.
