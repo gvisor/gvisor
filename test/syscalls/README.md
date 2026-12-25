@@ -13,18 +13,22 @@ must be followed for new tests.
 
 ## Running the tests
 
-Each test file generates three different test targets that run in different
-environments:
+Each test file generates test targets that run in different environments,
+including:
 
 *   a `native` target that runs directly on the host machine
-*   a `runsc_systrap` target that runs inside runsc using the systrap platform
+*   `runsc_systrap_directfs` and `runsc_systrap_shared` targets that run inside
+    runsc using the systrap platform, with directfs or with shared file access
 *   a `runsc_ptrace` target that runs inside runsc using the ptrace platform
 *   a `runsc_kvm` target that runs inside runsc using the KVM platform.
 
-For example, the test in `access_test.cc` generates the following targets:
+Many tests also have targets for other configurations, such as `_overlay` and
+`_save`. For example, the test in `access_test.cc` generates the following
+targets, and more:
 
 *   `//test/syscalls:access_test_native`
-*   `//test/syscalls:access_test_runsc_systrap`
+*   `//test/syscalls:access_test_runsc_systrap_directfs`
+*   `//test/syscalls:access_test_runsc_systrap_shared`
 *   `//test/syscalls:access_test_runsc_ptrace`
 *   `//test/syscalls:access_test_runsc_kvm`
 
@@ -32,7 +36,8 @@ Any of these targets can be run directly via `bazel test`.
 
 ```bash
 $ bazel test //test/syscalls:access_test_native
-$ bazel test //test/syscalls:access_test_runsc_systrap
+$ bazel test //test/syscalls:access_test_runsc_systrap_directfs
+$ bazel test //test/syscalls:access_test_runsc_systrap_shared
 $ bazel test //test/syscalls:access_test_runsc_ptrace
 $ bazel test //test/syscalls:access_test_runsc_kvm
 ```
@@ -60,6 +65,35 @@ while to run.)
 ```bash
 # Run all tests on every platform:
 $ bazel test //test/syscalls/...
+```
+
+### Debug logs
+
+The `runsc` targets write Sentry debug logs to the test's undeclared outputs.
+Bazel puts them in `bazel-testlogs/<package>/<target>/test.outputs/outputs.zip`,
+or in files in that directory if you give `--nozip_undeclared_test_outputs`
+(`make syscall-test-boot-log` needs the files). The test runner deletes the logs
+of a passing test; give it `--keep-logs` to keep them.
+
+System call traces and packet logs are on for `runsc_ptrace` targets and off for
+the others. System call traces make each system call much slower, and packet
+logs write lines for each network packet, which makes the logs of network tests
+large. To change these settings, give the test runner flags with `--test_arg`:
+
+```bash
+# Log each system call, and keep the logs of passing tests:
+$ bazel test --test_arg=--strace --test_arg=--keep-logs \
+    //test/syscalls:access_test_runsc_systrap_directfs
+
+# Log each network packet:
+$ bazel test --test_arg=--log-packets //test/syscalls:tcp_socket_test_runsc_systrap_directfs
+
+# Turn off the Sentry debug logs:
+$ bazel test --test_arg=--debug=false //test/syscalls:access_test_runsc_systrap_directfs
+
+# Turn off the Sentry debug logs, system call traces and packet logs on ptrace:
+$ bazel test --test_arg=--debug=false --test_arg=--strace=false \
+    --test_arg=--log-packets=false //test/syscalls:access_test_runsc_ptrace
 ```
 
 ## Linux kernels used by CI

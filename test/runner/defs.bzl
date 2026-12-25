@@ -130,7 +130,6 @@ def _syscall_test(
         "--add-host-fifo=" + str(add_host_fifo),
         "--add-host-random=" + str(add_host_random),
         "--add-host-tty=" + str(add_host_tty),
-        "--strace=" + str(debug),
         "--debug=" + str(debug),
         "--container=" + str(container),
         "--one-sandbox=" + str(one_sandbox),
@@ -149,9 +148,12 @@ def _syscall_test(
     if limit_ephemeral_ports:
         runner_args.append("--limit-ephemeral-ports")
 
-    # Trace points are platform agnostic, so enable them for ptrace only.
+    # Trace points, system call traces and packet logs are platform agnostic,
+    # so enable them for ptrace only.
     if platform == "ptrace":
         runner_args.append("--trace")
+        if debug:
+            runner_args += ["--strace", "--log-packets"]
 
     # Run the test binary built through kcfi_transition. All variants of a test
     # share one kcfi_executable target.
@@ -237,7 +239,8 @@ def syscall_test_variants(
       one_sandbox: runs each unit test in a new sandbox instance.
       iouring: enable IO_URING support.
       allow_native: generate a native test variant.
-      debug: enable debug output.
+      debug: enable Sentry debug logs, and on ptrace, system call traces and
+        packet logs.
       container: Run the test in a container. If None, determined from other information.
       tags: starting test tags.
       leak_check: enables leak check.
@@ -428,7 +431,8 @@ def syscall_test(
       one_sandbox: runs each unit test in a new sandbox instance.
       iouring: enable IO_URING support.
       allow_native: generate a native test variant.
-      debug: enable debug output.
+      debug: enable Sentry debug logs, and on ptrace, system call traces and
+        packet logs.
       container: Run the test in a container. If None, determined from other information.
       tags: starting test tags.
       leak_check: enables leak check.
