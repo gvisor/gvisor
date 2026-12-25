@@ -2,6 +2,7 @@
 
 load("//tools:arch.bzl", "ARCHITECTURES", "arch_transition")
 load("//tools/bazeldefs:go.bzl", "go_binary_archive", "go_context", "go_embed_libraries", "go_has_source", "go_importpath", "go_rule", "go_source_files", "nogo_extra_proto_deps")
+load("//tools/bazeldefs:host_tools.bzl", "requires_host_tools")
 
 NogoConfigInfo = provider(
     "information about a nogo configuration",
@@ -87,6 +88,7 @@ trap 'rm -rf "$GOCACHE"' EXIT
 nogo_objdump = go_rule(
     rule,
     implementation = _nogo_objdump_impl,
+    exec_compatible_with = requires_host_tools(rule = "//tools/nogo:defs.bzl%nogo_objdump"),
 )
 
 # NogoStdlibInfo is the set of standard library facts.

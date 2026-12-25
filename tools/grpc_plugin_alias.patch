@@ -1,0 +1,23 @@
+--- a/bazel/grpc_build_system.bzl
++++ b/bazel/grpc_build_system.bzl
+@@ -212,16 +212,12 @@
+         binary = name + "_native",
+     )
+ 
+-    # In order to avoid warnings from Bazel, names of the rule and its output file must differ.
+-    native.genrule(
++    native.alias(
+         name = name,
+-        srcs = select({
+-            "@platforms//os:macos": [name + "_universal"],
+-            "//conditions:default": [name + "_native"],
++        actual = select({
++            "@platforms//os:macos": name + "_universal",
++            "//conditions:default": name + "_native",
+         }),
+-        outs = [name + "_binary"],
+-        cmd = "cp $< $@",
+-        executable = True,
+     )
+ 
+ def grpc_internal_proto_library(

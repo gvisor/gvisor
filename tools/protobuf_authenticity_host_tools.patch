@@ -1,0 +1,10 @@
+--- a/bazel/private/oss/toolchains/prebuilt/protoc_authenticity.bzl
++++ b/bazel/private/oss/toolchains/prebuilt/protoc_authenticity.bzl
+@@ -67,6 +67,7 @@
+         ),
+     }),
+     toolchains = toolchains.use_toolchain(toolchains.PROTO_TOOLCHAIN),
++    exec_compatible_with = ["@@//tools/bazeldefs:has_host_tools"],
+ )
+ 
+ def _fail_if_analyzed_impl(ctx):

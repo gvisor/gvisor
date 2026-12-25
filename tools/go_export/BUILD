@@ -8,6 +8,7 @@ package(
 go_binary(
     name = "assemble",
     srcs = ["main.go"],
+    pure = True,
     visibility = ["//:__pkg__"],
     deps = [
         "//pkg/zip",

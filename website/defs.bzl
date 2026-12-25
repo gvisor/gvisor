@@ -1,6 +1,6 @@
 """Wrappers for website documentation."""
 
-load("//tools:defs.bzl", "short_path")
+load("//tools:defs.bzl", "requires_host_tools", "short_path")
 
 # DocInfo is a provider which simple adds sufficient metadata to the source
 # files (and additional data files) so that a jeyll header can be constructed
@@ -193,4 +193,5 @@ docs = rule(
             doc = "All document dependencies.",
         ),
     },
+    exec_compatible_with = requires_host_tools(rule = "//website:defs.bzl%docs"),
 )

@@ -1,7 +1,3 @@
-# gVisor's nogo aspect imports Go types from .x files and inspects compiled
-# code in .a files. Keep both available on tool and proto libraries, and
-# propagate the export files of transitive dependencies through GoArchive.
-
 diff --git a/go/private/actions/archive.bzl b/go/private/actions/archive.bzl
 index ab56991c..ebe43ca2 100644
 --- a/go/private/actions/archive.bzl

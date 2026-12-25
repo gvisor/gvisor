@@ -122,15 +122,18 @@ common:remote --experimental_profile_include_primary_output
 common:remote --noexperimental_throttle_remote_action_building
 common:remote --jobs=400
 
-# remote selects no executors; remote_<arch> selects the executors'
-# architecture. It makes their Linux toolchains available for remote actions
-# and, since Bazel defaults the target platform to the client host, makes
-# tests target that platform too.
+# remote selects no executors; remote_<arch> makes the Linux executors of all
+# architectures available for remote actions, and test:remote_<arch> makes
+# tests target <arch>.
+#
+# An action runs on the first platform in the list that can run it. Thus, it
+# runs on the other architecture only if it cannot run on <arch>, and with host
+# tools only if it needs them: see tools/bazeldefs/host_tools.bzl.
 common:remote_amd64 --config=remote
-common:remote_amd64 --extra_execution_platforms=//tools/bazeldefs:rbe_linux_amd64
+common:remote_amd64 --extra_execution_platforms=//tools/bazeldefs:rbe_linux_amd64_hermetic,//tools/bazeldefs:rbe_linux_amd64,//tools/bazeldefs:rbe_linux_arm64_hermetic,//tools/bazeldefs:rbe_linux_arm64
 test:remote_amd64 --platforms=//tools/bazeldefs:rbe_linux_amd64
 common:remote_arm64 --config=remote
-common:remote_arm64 --extra_execution_platforms=//tools/bazeldefs:rbe_linux_arm64
+common:remote_arm64 --extra_execution_platforms=//tools/bazeldefs:rbe_linux_arm64_hermetic,//tools/bazeldefs:rbe_linux_arm64,//tools/bazeldefs:rbe_linux_amd64_hermetic,//tools/bazeldefs:rbe_linux_amd64
 test:remote_arm64 --platforms=//tools/bazeldefs:rbe_linux_arm64
 
 # Use prebuilt protoc to speed up builds.

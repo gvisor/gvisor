@@ -8,10 +8,10 @@ load("@bazel_skylib//rules:expand_template.bzl", _expand_template = "expand_temp
 load("@bazel_skylib//rules/directory:providers.bzl", "DirectoryInfo")
 load("@com_google_protobuf//bazel:proto_library.bzl", _proto_library = "proto_library")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
+load(":host_tools.bzl", "requires_host_tools")
 
 COPY_FILE_TOOLCHAINS = _COPY_FILE_TOOLCHAINS
 copy_file_action = _copy_file_action
-build_test = _build_test
 bzl_library = _bzl_library
 bool_flag = _bool_flag
 string_flag = _string_flag
@@ -22,9 +22,12 @@ most_shards = 8
 version = "//tools/bazeldefs:version"
 
 MUSL_PLATFORM_BY_ARCH = {
-    Label("//tools/bazeldefs:amd64"): Label("@llvm//platforms:linux_x86_64_musl"),
-    Label("//tools/bazeldefs:arm64"): Label("@llvm//platforms:linux_aarch64_musl"),
+    Label("//tools/bazeldefs:amd64"): Label("//tools/bazeldefs:linux_amd64_musl"),
+    Label("//tools/bazeldefs:arm64"): Label("//tools/bazeldefs:linux_arm64_musl"),
 }
+
+def build_test(exec_compatible_with = [], **kwargs):
+    _build_test(exec_compatible_with = exec_compatible_with + requires_host_tools(rule = "@bazel_skylib//rules:build_test.bzl%build_test"), **kwargs)
 
 def short_path(path):
     return path

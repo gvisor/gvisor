@@ -1,6 +1,3 @@
-# Build only TLDK’s static archive. Its DPDK sources and vendor patches
-# come from Bazel, and recursive builds share the selected tools and jobserver.
-
 diff --git a/Makefile b/Makefile
 --- a/Makefile
 +++ b/Makefile
