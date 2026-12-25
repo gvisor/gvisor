@@ -386,6 +386,139 @@ func TestRestoreFailBeforeStart(t *testing.T) {
 	}
 }
 
+// TestRestoreSubcontainerFailUnblocksStartAndDoesNotPoisonNewContainers checks
+// that a sub-container restore failure unblocks WaitForStartSignal, marks only
+// containers involved in the failed restore as stopped, allows DeliverToAllProcesses
+// signaling during cleanup, and leaves newly created sub-containers in Creating state.
+func TestRestoreSubcontainerFailUnblocksStartAndDoesNotPoisonNewContainers(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	const (
+		rootCID      = "foo"
+		failedSubCID = "sub-failed"
+		newSubCID    = "sub-new"
+	)
+	if err := l.createSubcontainer(failedSubCID, nil); err != nil {
+		t.Fatalf("createSubcontainer(%q) failed: %v", failedSubCID, err)
+	}
+
+	l.mu.Lock()
+	l.state = restoringUnstarted
+	l.mu.Unlock()
+
+	runErrCh := make(chan error, 1)
+	go func() {
+		l.WaitForStartSignal()
+		err := l.run()
+		l.ctrl.manager.startResultChan <- err
+		runErrCh <- err
+	}()
+
+	// Trigger a sub-container restore failure (missing spec).
+	if err := l.ctrl.manager.RestoreSubcontainer(&sentryapi.StartArgs{CID: failedSubCID}, &sentryapi.RestoreReply{}); err == nil {
+		t.Fatalf("RestoreSubcontainer with missing spec succeeded, want error")
+	}
+
+	select {
+	case runErr := <-runErrCh:
+		if runErr == nil {
+			t.Errorf("l.run() after failed restore succeeded, want error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("WaitForStartSignal did not unblock after restore failure")
+	}
+
+	for _, cid := range []string{rootCID, failedSubCID} {
+		if got := l.containerRuntimeState(cid); got != sentryapi.RuntimeStateStopped {
+			t.Errorf("containerRuntimeState(%q) = %v, want %v", cid, got, sentryapi.RuntimeStateStopped)
+		}
+		var ws uint32
+		wantWS := uint32(linux.WaitStatusExit(1))
+		if err := l.waitContainer(cid, &ws); err != nil || ws != wantWS {
+			t.Errorf("waitContainer(%q) = (%d, %v), want (%d, nil)", cid, ws, err, wantWS)
+		}
+		if err := l.signal(cid, 0, int32(linux.SIGKILL), sentryapi.DeliverToAllProcesses); err != nil {
+			t.Errorf("signal(%q, SIGKILL, DeliverToAllProcesses) = %v, want nil", cid, err)
+		}
+	}
+
+	if err := l.createSubcontainer(newSubCID, nil); err != nil {
+		t.Fatalf("createSubcontainer(%q) failed: %v", newSubCID, err)
+	}
+	if got := l.containerRuntimeState(newSubCID); got != sentryapi.RuntimeStateCreating {
+		t.Errorf("containerRuntimeState(%q) = %v, want %v", newSubCID, got, sentryapi.RuntimeStateCreating)
+	}
+	var newWS uint32
+	if err := l.waitContainer(newSubCID, &newWS); err == nil {
+		t.Errorf("waitContainer(%q) succeeded with status %d, want error for unstarted container", newSubCID, newWS)
+	}
+	if err := l.signal(newSubCID, 0, int32(linux.SIGKILL), sentryapi.DeliverToAllProcesses); err == nil || !strings.Contains(err.Error(), "not started") {
+		t.Errorf("signal(%q, SIGKILL, DeliverToAllProcesses) = %v, want error containing %q", newSubCID, err, "not started")
+	}
+	if err := l.ctrl.manager.StartSubcontainer(&sentryapi.StartArgs{
+		Spec: testSpec(),
+		Conf: testConfig(),
+		CID:  newSubCID,
+	}, &sentryapi.RestoreReply{}); err == nil || !strings.Contains(err.Error(), "restoreFailed") {
+		t.Errorf("StartSubcontainer(%q) = %v, want error containing %q", newSubCID, err, "restoreFailed")
+	}
+
+	if err := l.destroySubcontainer(failedSubCID); err != nil {
+		t.Fatalf("destroySubcontainer(%q) failed: %v", failedSubCID, err)
+	}
+	l.mu.Lock()
+	_, stillFailed := l.failedToStart[failedSubCID]
+	l.mu.Unlock()
+	if stillFailed {
+		t.Errorf("failedToStart still contains %q after destroySubcontainer", failedSubCID)
+	}
+}
+
+// TestRestoreFailAfterKernelReplacementWithNetworkHost checks that a restore
+// failure after l.k has been replaced with an uninitialized kernel does not
+// panic in Loader.run() under --network=host or in Loader.Destroy(), and that
+// a subsequent onStart() fails immediately instead of blocking.
+func TestRestoreFailAfterKernelReplacementWithNetworkHost(t *testing.T) {
+	conf := testConfig()
+	conf.Network = config.NetworkHost
+	l, cleanup, err := createLoader(conf, testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer cleanup()
+
+	// Simulate mid-restore state after restore.go releases the old kernel and
+	// replaces l.k with an uninitialized Kernel.
+	l.mu.Lock()
+	l.state = restoringUnstarted
+	p := l.k.Platform
+	l.k.Release()
+	l.kernelUninitialized = true
+	l.k = &kernel.Kernel{Platform: p}
+	l.mu.Unlock()
+
+	l.ctrl.manager.onRestoreFailed(fmt.Errorf("simulated mid-restore failure"))
+
+	// Unblocked WaitForStartSignal should return immediately without spawning a
+	// goroutine, and l.run() should return the restore error without panicking
+	// on host network configuration.
+	l.WaitForStartSignal()
+	if err := l.run(); err == nil || !strings.Contains(err.Error(), "simulated mid-restore failure") {
+		t.Errorf("l.run() = %v, want error containing %q", err, "simulated mid-restore failure")
+	}
+	if err := l.ctrl.manager.onStart(); err == nil {
+		t.Errorf("onStart() after onRestoreFailed succeeded, want error")
+	}
+
+	// Destroy must skip l.k.Release() on the uninitialized kernel without panicking.
+	l.Destroy()
+}
+
 // watchStartupHeapReleases replaces l.freeOSMemory. It returns a channel that
 // receives a value for each release.
 func watchStartupHeapReleases(l *Loader) <-chan struct{} {
