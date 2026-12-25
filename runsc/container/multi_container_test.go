@@ -3941,6 +3941,38 @@ func TestMultiContainerCgroupV2Destroy(t *testing.T) {
 	}
 }
 
+// Tests that a container with a cgroup can be destroyed in a sandbox with no
+// root container, and that the sandbox then takes another container.
+func TestNoRootContainerCgroupV2Destroy(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV2
+	_ = setupTestRootDir(t, conf)
+
+	sbID := testutil.RandomContainerID()
+	sb := startNoRootContainerSandbox(t, conf, sbID)
+	spec := noRootContainerSubSpec(sbID, sleepCmd...)
+	spec.Mounts = append(spec.Mounts, specs.Mount{
+		Destination: "/sys/fs/cgroup",
+		Type:        "cgroup",
+	})
+	cont := startNoRootContainerSubWithSpec(t, conf, spec)
+	file := controlapi.CgroupControlFile{
+		Controller: "cgroup",
+		Path:       path.Join("/", cont.ID),
+		Name:       "cgroup.controllers",
+	}
+	if _, err := sb.Sandbox.CgroupsReadControlFile(file); err != nil {
+		t.Fatalf("error reading %q of the container cgroup: %v", file.Name, err)
+	}
+	if err := cont.Destroy(); err != nil {
+		t.Fatalf("error destroying container: %v", err)
+	}
+	if _, err := sb.Sandbox.CgroupsReadControlFile(file); err == nil {
+		t.Errorf("container cgroup %q still present after destroy", file.Path)
+	}
+	_ = startNoRootContainerSubWithSpec(t, conf, spec)
+}
+
 // Tests that duplicate variables in the spec are merged into a single one.
 func TestDuplicateEnvVariable(t *testing.T) {
 	conf := testutil.TestConfig(t)
