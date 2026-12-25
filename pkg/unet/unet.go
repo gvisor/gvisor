@@ -19,6 +19,7 @@
 package unet
 
 import (
+	"encoding/binary"
 	"errors"
 
 	"golang.org/x/sys/unix"
@@ -252,7 +253,16 @@ func (c *ControlMessage) EnableFDs(count int) {
 	*c = make([]byte, unix.CmsgSpace(count*4))
 }
 
+// scmPIDFDThread is SCM_PIDFD_THREAD, which Linux sends when
+// SO_PASSPIDFD_THREAD is set. golang.org/x/sys/unix does not define it yet.
+const scmPIDFDThread = 0x5
+
 // ExtractFDs returns the list of FDs in the control message.
+//
+// Control messages other than SCM_RIGHTS, such as the SCM_CREDENTIALS that
+// Linux attaches when SO_PASSCRED is set, are ignored. The FD that Linux
+// installs for SCM_PIDFD or SCM_PIDFD_THREAD (SO_PASSPIDFD or
+// SO_PASSPIDFD_THREAD) is closed.
 //
 // Either this or CloseFDs should be used after EnableFDs.
 func (c *ControlMessage) ExtractFDs() ([]int, error) {
@@ -262,14 +272,25 @@ func (c *ControlMessage) ExtractFDs() ([]int, error) {
 	}
 	var fds []int
 	for _, msg := range msgs {
-		thisFds, err := unix.ParseUnixRights(&msg)
-		if err != nil {
-			// Different control message.
-			return nil, err
+		if msg.Header.Level != unix.SOL_SOCKET {
+			continue
 		}
-		for _, fd := range thisFds {
-			if fd >= 0 {
-				fds = append(fds, fd)
+		switch msg.Header.Type {
+		case unix.SCM_RIGHTS:
+			thisFds, err := unix.ParseUnixRights(&msg)
+			if err != nil {
+				return nil, err
+			}
+			for _, fd := range thisFds {
+				if fd >= 0 {
+					fds = append(fds, fd)
+				}
+			}
+		case unix.SCM_PIDFD, scmPIDFDThread:
+			if len(msg.Data) >= 4 {
+				if fd := int32(binary.NativeEndian.Uint32(msg.Data)); fd >= 0 {
+					unix.Close(int(fd))
+				}
 			}
 		}
 	}
