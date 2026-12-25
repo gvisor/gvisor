@@ -335,7 +335,7 @@ func (mm *MemoryManager) MUnmap(ctx context.Context, addr hostarch.Addr, length 
 		return linuxerr.EINVAL
 	}
 	ar, ok := addr.ToRange(uint64(la))
-	if !ok {
+	if !ok || ar.End > mm.layout.MaxAddr {
 		return linuxerr.EINVAL
 	}
 

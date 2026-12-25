@@ -16,6 +16,7 @@ package mm
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"testing"
@@ -1102,6 +1103,38 @@ func wantError(t *testing.T, want *errors.Error, op string, err error) {
 	t.Helper()
 	if !linuxerr.Equals(want, err) {
 		t.Errorf("%s got err %v want %v", op, err, want)
+	}
+}
+
+// TestMUnmapEndBeyondMaxAddr tests that MUnmap fails with EINVAL, without
+// unmapping anything, if the range ends after the last application address.
+func TestMUnmapEndBeyondMaxAddr(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:  pageSize,
+		Private: true,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	toMax := uint64(mm.layout.MaxAddr - addr)
+
+	for _, length := range []uint64{toMax + 1, toMax + pageSize, 1 << 63} {
+		wantError(t, linuxerr.EINVAL, fmt.Sprintf("MUnmap(%#x, %#x)", addr, length), mm.MUnmap(ctx, addr, length))
+		if got := mm.VirtualMemorySize(); got != pageSize {
+			t.Fatalf("after MUnmap(%#x, %#x): %d bytes are mapped, want %d", addr, length, got, pageSize)
+		}
+	}
+
+	// A range that ends at the last application address is valid.
+	if err := mm.MUnmap(ctx, addr, toMax); err != nil {
+		t.Errorf("MUnmap(%#x, %#x) got err %v want nil", addr, toMax, err)
+	}
+	if got := mm.VirtualMemorySize(); got != 0 {
+		t.Errorf("%d bytes are mapped after MUnmap, want 0", got)
 	}
 }
 

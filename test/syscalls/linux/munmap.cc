@@ -51,6 +51,15 @@ TEST_F(MunmapTest, LastPageRoundUp) {
               SyscallFailsWithErrno(EINVAL));
 }
 
+TEST_F(MunmapTest, EndBeyondAddressSpace) {
+  // The end of the range does not wrap around, but no user address space
+  // reaches it.
+  EXPECT_THAT(munmap(m_, size_t{1} << 63), SyscallFailsWithErrno(EINVAL));
+
+  // The mapping is still there. This crashes if it is not.
+  *static_cast<volatile char*>(m_) = 1;
+}
+
 }  // namespace
 
 }  // namespace testing
