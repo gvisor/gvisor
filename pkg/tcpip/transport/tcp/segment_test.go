@@ -21,6 +21,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -102,5 +103,70 @@ func TestReceiveMemoryAtBufferLimit(t *testing.T) {
 	q.dequeue().DecRef()
 	if got, want := ep.receiveBufferAvailable(), 1; got != want {
 		t.Errorf("available after releasing the segment: got %d, want %d", got, want)
+	}
+}
+
+func TestSplitSegPreservesLossAndAckState(t *testing.T) {
+	tests := []struct {
+		name  string
+		lost  bool
+		acked bool
+	}{
+		{name: "lost_only", lost: true, acked: false},
+		{name: "acked_only", lost: false, acked: true},
+		{name: "lost_and_acked", lost: true, acked: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			ctx := newRACKTestContext(clock, 0 /* resolution */)
+			defer ctx.cleanup()
+			ctx.snd.ep.mu.Lock()
+			defer ctx.snd.ep.mu.Unlock()
+			ctx.snd.MaxPayloadSize = 10
+
+			seg := newOutgoingSegment(
+				stack.TransportEndpointID{},
+				clock,
+				buffer.MakeWithView(buffer.NewViewSize(30)),
+				0,
+			)
+			seg.sequenceNumber = 100
+			seg.flags = header.TCPFlagAck | header.TCPFlagPsh
+			seg.lost = tc.lost
+			seg.acked = tc.acked
+			ctx.snd.writeList.PushBack(seg)
+			ctx.segs = append(ctx.segs, seg)
+
+			ctx.snd.splitSeg(seg, 10)
+			rem := seg.Next()
+			if rem == nil {
+				t.Fatal("splitSeg(seg, 10) left seg.Next() = nil, want non-nil remainder")
+			}
+			defer rem.DecRef()
+
+			if rem.lost != tc.lost {
+				t.Errorf("splitSeg(seg, 10) remainder lost = %t, want %t", rem.lost, tc.lost)
+			}
+			if rem.acked != tc.acked {
+				t.Errorf("splitSeg(seg, 10) remainder acked = %t, want %t", rem.acked, tc.acked)
+			}
+			if got := rem.payloadSize(); got != 20 {
+				t.Errorf("splitSeg(seg, 10) remainder payloadSize() = %d, want 20", got)
+			}
+			if wantSeq := seg.sequenceNumber.Add(10); rem.sequenceNumber != wantSeq {
+				t.Errorf("splitSeg(seg, 10) remainder sequenceNumber = %v, want %v", rem.sequenceNumber, wantSeq)
+			}
+			if !rem.flags.Contains(header.TCPFlagPsh) {
+				t.Errorf("splitSeg(seg, 10) remainder flags = %v, want TCPFlagPsh set", rem.flags)
+			}
+			if got := seg.payloadSize(); got != 10 {
+				t.Errorf("splitSeg(seg, 10) front payloadSize() = %d, want 10", got)
+			}
+			if seg.flags.Contains(header.TCPFlagPsh) {
+				t.Errorf("splitSeg(seg, 10) front flags = %v, want TCPFlagPsh cleared", seg.flags)
+			}
+		})
 	}
 }
