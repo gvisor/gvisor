@@ -65,6 +65,16 @@ func TestTSCOffsetFromSnapshot(t *testing.T) {
 			wantOK:       true,
 		},
 		{
+			name:         "ElapsedTimeExceedsInt64",
+			baseCycle:    0,
+			baseFreq:     1_000_000_000,
+			baseRealtime: 0,
+			curCycle:     0,
+			curRealtime:  1 << 63,
+			want:         1 << 63,
+			wantOK:       true,
+		},
+		{
 			// deltaNs * baseFreq overflows 64 bits here.
 			name:         "OneDay",
 			baseCycle:    1_000_000,
