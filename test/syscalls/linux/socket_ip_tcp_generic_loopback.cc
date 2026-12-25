@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <netinet/tcp.h>
+#include <sys/socket.h>
 
 #include <vector>
 
@@ -40,6 +41,11 @@ std::vector<SocketPairKind> GetSocketPairs() {
 INSTANTIATE_TEST_SUITE_P(
     AllTCPSockets, TCPSocketPairTest,
     ::testing::ValuesIn(IncludeReversals(GetSocketPairs())));
+
+INSTANTIATE_TEST_SUITE_P(
+    AllTCPSockets, TCPSocketPairShutdownTest,
+    ::testing::Combine(::testing::ValuesIn(IncludeReversals(GetSocketPairs())),
+                       ::testing::Values(SHUT_WR, SHUT_RDWR)));
 
 }  // namespace
 }  // namespace testing

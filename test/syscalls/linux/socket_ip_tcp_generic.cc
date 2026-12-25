@@ -19,6 +19,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -36,6 +37,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -225,7 +227,7 @@ TEST_P(TCPSocketPairTest, RSTSentOnCloseWithUnreadData) {
   ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kPositiveTimeoutMs),
               SyscallSucceedsWithValue(1));
 
-  // A shutdown with unread data will cause a RST to be sent instead
+  // A close with unread data will cause a RST to be sent instead
   // of a FIN, per RFC 2525 section 2.17; this is also what Linux does.
   ASSERT_THAT(RetryEINTR(read)(sockets->first_fd(), buf, sizeof(buf)),
               SyscallFailsWithErrno(ECONNRESET));
@@ -298,37 +300,133 @@ TEST_P(TCPSocketPairTest, RSTSentOnCloseWithUnreadDataAllowsReadBuffered) {
   ASSERT_THAT(RetryEINTR(read)(sockets->first_fd(), buf, sizeof(buf)),
               SyscallSucceedsWithValue(sizeof(buf)));
 
-  // A shutdown with unread data will cause a RST to be sent instead
+  // A close with unread data will cause a RST to be sent instead
   // of a FIN, per RFC 2525 section 2.17; this is also what Linux does.
   ASSERT_THAT(RetryEINTR(read)(sockets->first_fd(), buf, sizeof(buf)),
               SyscallFailsWithErrno(ECONNRESET));
 }
 
-// This test will verify that a clean shutdown (FIN) is performed when there
-// is unread data but only the write side is closed.
-TEST_P(TCPSocketPairTest, FINSentOnShutdownWrWithUnreadData) {
+// Verifies that poll(2) and epoll_wait(2) report a hangup when both directions
+// are closed, no matter which end closed the receive direction.
+TEST_P(TCPSocketPairShutdownTest, HangupAfterBothDirectionsClosed) {
+  const auto& [kind, how] = GetParam();
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(kind.Create());
+
+  // The socket is not ready yet, so only a notification makes epoll report it.
+  // Epoll always reports EPOLLHUP, so request no events.
+  const FileDescriptor epoll_fd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epoll_fd.get(), sockets->second_fd(),
+                                  /*events=*/0, /*data=*/0));
+
+  ASSERT_THAT(shutdown(sockets->second_fd(), how), SyscallSucceeds());
+
+  struct pollfd poll_fd = {
+      .fd = sockets->second_fd(),
+      .events = POLLRDHUP,
+  };
+  if (how == SHUT_WR) {
+    ASSERT_THAT(RetryEINTR(poll)(&poll_fd, /*nfds=*/1, /*timeout=*/0),
+                SyscallSucceedsWithValue(0));
+    // The FIN of the peer closes the receive direction.
+    ASSERT_THAT(shutdown(sockets->first_fd(), SHUT_WR), SyscallSucceeds());
+  }
+
+  struct epoll_event event;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epoll_fd.get(), &event, /*maxevents=*/1,
+                                     /*timeout=*/-1),
+              SyscallSucceedsWithValue(1));
+  // gVisor also reports an error in TIME-WAIT.
+  EXPECT_EQ(event.events & ~EPOLLERR, EPOLLHUP);
+
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, /*nfds=*/1, /*timeout=*/0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(poll_fd.revents & ~POLLERR, POLLHUP | POLLRDHUP);
+}
+
+// Verifies that the FIN of the peer alone is not a hangup, and that the
+// shutdown of the send direction after it is.
+TEST_P(TCPSocketPairShutdownTest, HangupAfterPeerShutdown) {
+  const auto& [kind, how] = GetParam();
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(kind.Create());
+
+  const FileDescriptor hup_epoll_fd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(hup_epoll_fd.get(), sockets->second_fd(),
+                                  /*events=*/0, /*data=*/0));
+  const FileDescriptor rdhup_epoll_fd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(rdhup_epoll_fd.get(), sockets->second_fd(),
+                                  EPOLLRDHUP, /*data=*/0));
+
+  ASSERT_THAT(shutdown(sockets->first_fd(), SHUT_WR), SyscallSucceeds());
+
+  struct epoll_event event;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(rdhup_epoll_fd.get(), &event,
+                                     /*maxevents=*/1, /*timeout=*/-1),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(event.events, EPOLLRDHUP);
+
+  ASSERT_THAT(shutdown(sockets->second_fd(), how), SyscallSucceeds());
+
+  ASSERT_THAT(RetryEINTR(epoll_wait)(hup_epoll_fd.get(), &event,
+                                     /*maxevents=*/1, /*timeout=*/-1),
+              SyscallSucceedsWithValue(1));
+  // gVisor also reports an error in TIME-WAIT.
+  EXPECT_EQ(event.events & ~EPOLLERR, EPOLLHUP);
+
+  struct pollfd poll_fd = {
+      .fd = sockets->second_fd(),
+      .events = POLLRDHUP,
+  };
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, /*nfds=*/1, /*timeout=*/0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(poll_fd.revents & ~POLLERR, POLLHUP | POLLRDHUP);
+}
+
+// Verifies that a shutdown of the receive direction alone notifies an epoll
+// item that waits only for EPOLLRDHUP, and that it is not a hangup.
+TEST_P(TCPSocketPairTest, RdHupAfterReadShutdown) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
-  char buf[10] = {};
-  ASSERT_THAT(RetryEINTR(write)(sockets->first_fd(), buf, sizeof(buf)),
-              SyscallSucceedsWithValue(sizeof(buf)));
+  const FileDescriptor epoll_fd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epoll_fd.get(), sockets->second_fd(),
+                                  EPOLLRDHUP, /*data=*/0));
 
-  // Wait until t_ sees the data on its side but don't read it.
-  struct pollfd poll_fd = {sockets->second_fd(), POLLIN | POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kPositiveTimeoutMs),
+  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_RD), SyscallSucceeds());
+
+  struct epoll_event event;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epoll_fd.get(), &event, /*maxevents=*/1,
+                                     /*timeout=*/-1),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(event.events, EPOLLRDHUP);
+}
+
+// Verifies that shutdown(2) with unread data sends a FIN, and leaves the data
+// for the application to read.
+TEST_P(TCPSocketPairShutdownTest, FINSentWithUnreadData) {
+  const auto& [kind, how] = GetParam();
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(kind.Create());
+
+  constexpr char kData[] = "unread";
+  ASSERT_THAT(RetryEINTR(write)(sockets->first_fd(), kData, sizeof(kData)),
+              SyscallSucceedsWithValue(sizeof(kData)));
+
+  // Wait until the second socket has the data, but don't read it.
+  struct pollfd receiver = {
+      .fd = sockets->second_fd(),
+      .events = POLLIN,
+  };
+  ASSERT_THAT(RetryEINTR(poll)(&receiver, /*nfds=*/1, /*timeout=*/-1),
               SyscallSucceedsWithValue(1));
 
-  // Now shutdown the write end leaving the read end open.
-  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+  ASSERT_THAT(shutdown(sockets->second_fd(), how), SyscallSucceeds());
 
-  // Wait for the other end to receive the FIN (up to 20 seconds).
-  struct pollfd poll_fd2 = {sockets->first_fd(), POLLIN | POLLHUP, 0};
-  ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kPositiveTimeoutMs),
-              SyscallSucceedsWithValue(1));
-
-  // Since we didn't shutdown the read end this will be a clean close.
-  ASSERT_THAT(RetryEINTR(read)(sockets->first_fd(), buf, sizeof(buf)),
+  // This waits for the FIN. A RST would fail the read with ECONNRESET.
+  char buf[sizeof(kData)];
+  EXPECT_THAT(RetryEINTR(read)(sockets->first_fd(), buf, sizeof(buf)),
               SyscallSucceedsWithValue(0));
+
+  ASSERT_THAT(RetryEINTR(read)(sockets->second_fd(), buf, sizeof(buf)),
+              SyscallSucceedsWithValue(sizeof(buf)));
+  EXPECT_STREQ(buf, kData);
 }
 
 // This test will verify that when data is received by a socket, even if it's
@@ -468,7 +566,7 @@ TEST_P(TCPSocketPairTest,
   ASSERT_THAT(RetryEINTR(poll)(&poll_fd2, 1, kPositiveTimeoutMs),
               SyscallSucceedsWithValue(1));  // The other end has closed.
 
-  // A shutdown with unread data will cause a RST to be sent instead
+  // A close with unread data will cause a RST to be sent instead
   // of a FIN, per RFC 2525 section 2.17; this is also what Linux does.
   ASSERT_THAT(RetryEINTR(read)(sockets->first_fd(), buf, sizeof(buf)),
               SyscallFailsWithErrno(ECONNRESET));
