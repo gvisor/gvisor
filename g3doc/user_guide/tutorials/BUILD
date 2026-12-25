@@ -74,6 +74,15 @@ doc(
 )
 
 doc(
+    name = "docker_in_gvisor_gpu",
+    src = "docker-in-gvisor-gpu.md",
+    category = "User Guide",
+    permalink = "/docs/tutorials/docker-in-gvisor-gpu/",
+    subcategory = "Tutorials",
+    weight = "50",
+)
+
+doc(
     name = "docker_in_gke_sandbox",
     src = "docker-in-gke-sandbox.md",
     category = "User Guide",
