@@ -109,7 +109,7 @@ TEST(UidGidTest, Getgroups) {
 
 // Checks that the calling process' real/effective/saved user IDs are
 // ruid/euid/suid respectively.
-PosixError CheckUIDs(uid_t ruid, uid_t euid, uid_t suid) {
+PosixErrorOr<void> CheckUIDs(uid_t ruid, uid_t euid, uid_t suid) {
   uid_t actual_ruid, actual_euid, actual_suid;
   int rc = getresuid(&actual_ruid, &actual_euid, &actual_suid);
   MaybeSave();
@@ -126,7 +126,7 @@ PosixError CheckUIDs(uid_t ruid, uid_t euid, uid_t suid) {
   return NoError();
 }
 
-PosixError CheckGIDs(gid_t rgid, gid_t egid, gid_t sgid) {
+PosixErrorOr<void> CheckGIDs(gid_t rgid, gid_t egid, gid_t sgid) {
   gid_t actual_rgid, actual_egid, actual_sgid;
   int rc = getresgid(&actual_rgid, &actual_egid, &actual_sgid);
   MaybeSave();

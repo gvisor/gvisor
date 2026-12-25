@@ -176,7 +176,7 @@ class MadviseDontneedHugePageSubrangeTest : public ::testing::Test {
     }
   }
 
-  PosixError GetAndFillHugePages(size_t length) {
+  PosixErrorOr<void> GetAndFillHugePages(size_t length) {
     void* memptr;
     if (int ret = posix_memalign(&memptr, kHugePageSize, length); ret != 0) {
       return PosixError(ret, "posix_memalign failed");
@@ -184,7 +184,7 @@ class MadviseDontneedHugePageSubrangeTest : public ::testing::Test {
     data_start_ = static_cast<char*>(memptr);
     data_len_ = length;
     memset(data_start_, kDataValue, data_len_);
-    return PosixError();
+    return NoError();
   }
 
   void TestMadvDontneedSubrange(size_t start_off, size_t end_off) {

@@ -51,8 +51,8 @@ enum class NetlinkModification {
 };
 
 // Populates |hdr| with appropriate values for the modification type.
-PosixError PopulateLinkAddrNlmsghdr(NetlinkModification modification,
-                                    struct nlmsghdr* hdr) {
+PosixErrorOr<void> PopulateLinkAddrNlmsghdr(NetlinkModification modification,
+                                            struct nlmsghdr* hdr) {
   switch (modification) {
     case NetlinkModification::kAdd:
       hdr->nlmsg_type = RTM_NEWADDR;
@@ -76,8 +76,8 @@ PosixError PopulateLinkAddrNlmsghdr(NetlinkModification modification,
 }
 
 // Populates |hdr| with appropriate values for the modification type.
-PosixError PopulateRouteNlmsghdr(NetlinkModification modification,
-                                 struct nlmsghdr* hdr) {
+PosixErrorOr<void> PopulateRouteNlmsghdr(NetlinkModification modification,
+                                         struct nlmsghdr* hdr) {
   switch (modification) {
     case NetlinkModification::kAdd:
       hdr->nlmsg_type = RTM_NEWROUTE;
@@ -101,8 +101,8 @@ PosixError PopulateRouteNlmsghdr(NetlinkModification modification,
 }
 
 // Populates |hdr| with appropriate values for the modification type.
-PosixError PopulateRuleNlmsghdr(NetlinkModification modification,
-                                struct nlmsghdr* hdr) {
+PosixErrorOr<void> PopulateRuleNlmsghdr(NetlinkModification modification,
+                                        struct nlmsghdr* hdr) {
   switch (modification) {
     case NetlinkModification::kAdd:
       hdr->nlmsg_type = RTM_NEWRULE;
@@ -126,9 +126,10 @@ PosixError PopulateRuleNlmsghdr(NetlinkModification modification,
 }
 
 // Adds or removes the specified address from the specified interface.
-PosixError LinkModifyLocalAddr(FileDescriptor& fd, int index, int family,
-                               int prefixlen, const void* addr, int addrlen,
-                               NetlinkModification modification) {
+PosixErrorOr<void> LinkModifyLocalAddr(FileDescriptor& fd, int index,
+                                       int family, int prefixlen,
+                                       const void* addr, int addrlen,
+                                       NetlinkModification modification) {
   struct request {
     struct nlmsghdr hdr;
     struct ifaddrmsg ifaddr;
@@ -136,7 +137,7 @@ PosixError LinkModifyLocalAddr(FileDescriptor& fd, int index, int family,
   };
 
   struct request req = {};
-  PosixError err = PopulateLinkAddrNlmsghdr(modification, &req.hdr);
+  PosixErrorOr<void> err = PopulateLinkAddrNlmsghdr(modification, &req.hdr);
   if (!err.ok()) {
     return err;
   }
@@ -157,9 +158,9 @@ PosixError LinkModifyLocalAddr(FileDescriptor& fd, int index, int family,
 }
 
 // Adds or removes the specified route.
-PosixError ModifyUnicastRoute(int interface, int family, int prefixlen,
-                              const void* dst, int dstlen,
-                              NetlinkModification modification) {
+PosixErrorOr<void> ModifyUnicastRoute(int interface, int family, int prefixlen,
+                                      const void* dst, int dstlen,
+                                      NetlinkModification modification) {
   ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd, NetlinkBoundSocket(NETLINK_ROUTE));
 
   struct request {
@@ -169,7 +170,7 @@ PosixError ModifyUnicastRoute(int interface, int family, int prefixlen,
   };
 
   struct request req = {};
-  PosixError err = PopulateRouteNlmsghdr(modification, &req.hdr);
+  PosixErrorOr<void> err = PopulateRouteNlmsghdr(modification, &req.hdr);
   if (!err.ok()) {
     return err;
   }
@@ -206,9 +207,10 @@ PosixError ModifyUnicastRoute(int interface, int family, int prefixlen,
 }
 
 // Adds or removes the specified route.
-PosixError ModifyLookupInTableRule(int family, int table, int priority,
-                                   int prefixlen, const void* dst, int dstlen,
-                                   NetlinkModification modification) {
+PosixErrorOr<void> ModifyLookupInTableRule(int family, int table, int priority,
+                                           int prefixlen, const void* dst,
+                                           int dstlen,
+                                           NetlinkModification modification) {
   ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd, NetlinkBoundSocket(NETLINK_ROUTE));
 
   struct request {
@@ -218,7 +220,7 @@ PosixError ModifyLookupInTableRule(int family, int table, int priority,
   };
 
   struct request req = {};
-  PosixError err = PopulateRuleNlmsghdr(modification, &req.hdr);
+  PosixErrorOr<void> err = PopulateRuleNlmsghdr(modification, &req.hdr);
   if (!err.ok()) {
     return err;
   }
@@ -249,7 +251,7 @@ PosixError ModifyLookupInTableRule(int family, int table, int priority,
 
 }  // namespace
 
-PosixError DumpLinks(
+PosixErrorOr<void> DumpLinks(
     const FileDescriptor& fd, uint32_t seq,
     const std::function<void(const struct nlmsghdr* hdr)>& fn) {
   struct request {
@@ -352,32 +354,36 @@ PosixErrorOr<Link> LoopbackLink() {
   return PosixError(ENOENT, "loopback link not found");
 }
 
-PosixError LinkAddLocalAddr(FileDescriptor& fd, int index, int family,
-                            int prefixlen, const void* addr, int addrlen) {
+PosixErrorOr<void> LinkAddLocalAddr(FileDescriptor& fd, int index, int family,
+                                    int prefixlen, const void* addr,
+                                    int addrlen) {
   return LinkModifyLocalAddr(fd, index, family, prefixlen, addr, addrlen,
                              NetlinkModification::kAdd);
 }
 
-PosixError LinkAddExclusiveLocalAddr(FileDescriptor& fd, int index, int family,
-                                     int prefixlen, const void* addr,
-                                     int addrlen) {
+PosixErrorOr<void> LinkAddExclusiveLocalAddr(FileDescriptor& fd, int index,
+                                             int family, int prefixlen,
+                                             const void* addr, int addrlen) {
   return LinkModifyLocalAddr(fd, index, family, prefixlen, addr, addrlen,
                              NetlinkModification::kAddExclusive);
 }
 
-PosixError LinkReplaceLocalAddr(FileDescriptor& fd, int index, int family,
-                                int prefixlen, const void* addr, int addrlen) {
+PosixErrorOr<void> LinkReplaceLocalAddr(FileDescriptor& fd, int index,
+                                        int family, int prefixlen,
+                                        const void* addr, int addrlen) {
   return LinkModifyLocalAddr(fd, index, family, prefixlen, addr, addrlen,
                              NetlinkModification::kReplace);
 }
 
-PosixError LinkDelLocalAddr(FileDescriptor& fd, int index, int family,
-                            int prefixlen, const void* addr, int addrlen) {
+PosixErrorOr<void> LinkDelLocalAddr(FileDescriptor& fd, int index, int family,
+                                    int prefixlen, const void* addr,
+                                    int addrlen) {
   return LinkModifyLocalAddr(fd, index, family, prefixlen, addr, addrlen,
                              NetlinkModification::kDelete);
 }
 
-PosixError LinkChangeFlags(int index, unsigned int flags, unsigned int change) {
+PosixErrorOr<void> LinkChangeFlags(int index, unsigned int flags,
+                                   unsigned int change) {
   ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd, NetlinkBoundSocket(NETLINK_ROUTE));
 
   struct request {
@@ -398,7 +404,7 @@ PosixError LinkChangeFlags(int index, unsigned int flags, unsigned int change) {
   return NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len);
 }
 
-PosixError LinkSetMacAddr(int index, const void* addr, int addrlen) {
+PosixErrorOr<void> LinkSetMacAddr(int index, const void* addr, int addrlen) {
   ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd, NetlinkBoundSocket(NETLINK_ROUTE));
 
   struct request {
@@ -424,21 +430,21 @@ PosixError LinkSetMacAddr(int index, const void* addr, int addrlen) {
   return NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len);
 }
 
-PosixError AddUnicastRoute(int interface, int family, int prefixlen,
-                           const void* dst, int dstlen) {
+PosixErrorOr<void> AddUnicastRoute(int interface, int family, int prefixlen,
+                                   const void* dst, int dstlen) {
   return ModifyUnicastRoute(interface, family, prefixlen, dst, dstlen,
                             NetlinkModification::kAdd);
 }
 
-PosixError DelUnicastRoute(int interface, int family, int prefixlen,
-                           const void* dst, int dstlen) {
+PosixErrorOr<void> DelUnicastRoute(int interface, int family, int prefixlen,
+                                   const void* dst, int dstlen) {
   return ModifyUnicastRoute(interface, family, prefixlen, dst, dstlen,
                             NetlinkModification::kDelete);
 }
 
-PosixError ReplaceUnicastRouteViaGateway(int interface, int family,
-                                         int prefixlen, const void* dst,
-                                         const void* gw, int addrlen) {
+PosixErrorOr<void> ReplaceUnicastRouteViaGateway(int interface, int family,
+                                                 int prefixlen, const void* dst,
+                                                 const void* gw, int addrlen) {
   ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd, NetlinkBoundSocket(NETLINK_ROUTE));
 
   struct request {
@@ -448,7 +454,7 @@ PosixError ReplaceUnicastRouteViaGateway(int interface, int family,
   };
 
   struct request req = {};
-  PosixError err =
+  PosixErrorOr<void> err =
       PopulateRouteNlmsghdr(NetlinkModification::kReplace, &req.hdr);
   if (!err.ok()) {
     return err;
@@ -476,15 +482,16 @@ PosixError ReplaceUnicastRouteViaGateway(int interface, int family,
   return NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len);
 }
 
-PosixError AddExclusiveLookupInTableRule(int family, int table, int priority,
-                                         int prefixlen, const void* dst,
-                                         int dstlen) {
+PosixErrorOr<void> AddExclusiveLookupInTableRule(int family, int table,
+                                                 int priority, int prefixlen,
+                                                 const void* dst, int dstlen) {
   return ModifyLookupInTableRule(family, table, priority, prefixlen, dst,
                                  dstlen, NetlinkModification::kAddExclusive);
 }
 
-PosixError DelLookupInTableRule(int family, int table, int priority,
-                                int prefixlen, const void* dst, int dstlen) {
+PosixErrorOr<void> DelLookupInTableRule(int family, int table, int priority,
+                                        int prefixlen, const void* dst,
+                                        int dstlen) {
   return ModifyLookupInTableRule(family, table, priority, prefixlen, dst,
                                  dstlen, NetlinkModification::kDelete);
 }

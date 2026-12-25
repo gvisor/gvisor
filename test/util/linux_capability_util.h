@@ -54,7 +54,7 @@ inline PosixErrorOr<bool> HaveCapability(int cap) {
 }
 
 // SetCapability sets the specified EFFECTIVE capability.
-inline PosixError SetCapability(int cap, bool set) {
+inline PosixErrorOr<void> SetCapability(int cap, bool set) {
   if (!cap_valid(cap)) {
     return PosixError(EINVAL, "Invalid capability");
   }
@@ -98,7 +98,7 @@ inline PosixErrorOr<CapSet> GetCapabilitySets() {
   return cs;
 }
 
-inline PosixError SetCapabilitySets(CapSet cs) {
+inline PosixErrorOr<void> SetCapabilitySets(CapSet cs) {
   struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
   struct __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {};
   caps[0].effective = cs.effective & 0xffffffff;
@@ -116,7 +116,7 @@ inline PosixError SetCapabilitySets(CapSet cs) {
 
 // DropPermittedCapability drops the specified PERMITTED. The EFFECTIVE
 // capabilities must be a subset of PERMITTED, so those are dropped as well.
-inline PosixError DropPermittedCapability(int cap) {
+inline PosixErrorOr<void> DropPermittedCapability(int cap) {
   if (!cap_valid(cap)) {
     return PosixError(EINVAL, "Invalid capability");
   }

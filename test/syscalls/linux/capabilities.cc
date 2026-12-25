@@ -86,7 +86,7 @@ PosixErrorOr<bool> AmbientCapIsSet(int cap) {
 }
 
 // Helper to raise a capability in the ambient set.
-PosixError AmbientCapRaise(int cap) {
+PosixErrorOr<void> AmbientCapRaise(int cap) {
   if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap, 0, 0) < 0) {
     return PosixError(errno, "prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE)");
   }
@@ -94,7 +94,7 @@ PosixError AmbientCapRaise(int cap) {
 }
 
 // Helper to lower a capability in the ambient set.
-PosixError AmbientCapLower(int cap) {
+PosixErrorOr<void> AmbientCapLower(int cap) {
   if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, cap, 0, 0) < 0) {
     return PosixError(errno, "prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER)");
   }
@@ -102,7 +102,7 @@ PosixError AmbientCapLower(int cap) {
 }
 
 // Helper to clear all ambient capabilities.
-PosixError AmbientCapClearAll() {
+PosixErrorOr<void> AmbientCapClearAll() {
   if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0) {
     return PosixError(errno, "prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)");
   }
@@ -132,7 +132,7 @@ PosixErrorOr<uint64_t> GetProcessAmbientCapabilitySet(pid_t pid) {
   snprintf(path, sizeof(path), "/proc/%d/status", pid);
 
   std::string contents;
-  PosixError perr = GetContents(path, &contents);
+  PosixErrorOr<void> perr = GetContents(path, &contents);
   RETURN_IF_ERRNO(perr);
 
   size_t pos = contents.find("CapAmb:\t");
@@ -400,7 +400,7 @@ TEST_F(AmbientCapabilitiesTest, AmbientClearedOnTransitionEvenWithKeepCaps) {
 
 PosixErrorOr<TempPath> CreateSuidToUserSleepExecutable(uid_t uid) {
   std::string exec_blob;
-  PosixError perr = GetContents("/bin/sleep", &exec_blob);
+  PosixErrorOr<void> perr = GetContents("/bin/sleep", &exec_blob);
   RETURN_IF_ERRNO(perr);
 
   auto temp_file_or =

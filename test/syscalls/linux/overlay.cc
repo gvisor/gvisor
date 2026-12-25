@@ -119,7 +119,7 @@ struct OverlayOnTmpfs {
     return JoinPath(merged, rel);
   }
 
-  PosixError MountOverlay(uint64_t mountflags = 0) {
+  PosixErrorOr<void> MountOverlay(uint64_t mountflags = 0) {
     std::string opts = absl::StrCat("lowerdir=", lower, ",upperdir=", upper,
                                     ",workdir=", work, OverlayXattrOpt(upper));
     ASSIGN_OR_RETURN_ERRNO(overlay_mount, Mount("overlay", merged, "overlay",
@@ -174,7 +174,7 @@ class OverlayOnTmpfsTest : public ::testing::Test {
   std::string MergedPath(absl::string_view rel) const {
     return o_.MergedPath(rel);
   }
-  PosixError MountOverlay(uint64_t mountflags = 0) {
+  PosixErrorOr<void> MountOverlay(uint64_t mountflags = 0) {
     return o_.MountOverlay(mountflags);
   }
 
@@ -214,9 +214,9 @@ PosixErrorOr<struct sockaddr_un> MakeUnixAddr(absl::string_view path) {
 
 // RecursivelyCollectSubPaths collects all directory entries recursively under
 // dir, stripping prefix from collected paths before inserting into paths.
-PosixError RecursivelyCollectSubPaths(absl::string_view prefix,
-                                      absl::string_view dir,
-                                      std::set<std::string>* paths) {
+PosixErrorOr<void> RecursivelyCollectSubPaths(absl::string_view prefix,
+                                              absl::string_view dir,
+                                              std::set<std::string>* paths) {
   ASSIGN_OR_RETURN_ERRNO(auto contents, ListDir(dir, true));
   for (const std::string& child : contents) {
     const std::string path = JoinPath(dir, child);
@@ -239,12 +239,12 @@ PosixErrorOr<FileDescriptor> OpenDeletedOverlayDirWithLowerFile(
   if (mkdir(o.LowerPath("dir").c_str(), 0755) != 0) {
     return PosixError(errno, "mkdir lower/dir");
   }
-  if (PosixError err = CreateWithContents(o.LowerPath("dir/file"), "");
+  if (PosixErrorOr<void> err = CreateWithContents(o.LowerPath("dir/file"), "");
       !err.ok()) {
-    return err;
+    return err.error();
   }
-  if (PosixError err = o.MountOverlay(); !err.ok()) {
-    return err;
+  if (PosixErrorOr<void> err = o.MountOverlay(); !err.ok()) {
+    return err.error();
   }
 
   const std::string dir = o.MergedPath("dir");
@@ -994,7 +994,7 @@ TEST(OverlayTest, OnGoferBehavior) {
     if (errno == EOPNOTSUPP) {
       xattr_supported = false;
     } else {
-      ASSERT_NO_ERRNO(PosixError(errno, "setxattr failed"));
+      FAIL() << PosixError(errno, "setxattr failed");
     }
   }
 

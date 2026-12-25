@@ -4823,11 +4823,12 @@ TEST_P(AddRuleWithExprTest, AddRuleWithExpr) {
                        .chain_type = test_chain_type,
                        .hook_num = GetParam().hook_num,
                        .family_name = GetParam().family_name});
-  PosixError result = NetlinkNetfilterBatchRequestAckOrError(
+  PosixErrorOr<void> result = NetlinkNetfilterBatchRequestAckOrError(
       fd, kSeq + 6, kSeq + 8, add_rule_request_buffer.data(),
       add_rule_request_buffer.size());
   if (!IsRunningOnGvisor() && GetParam().tolerate_eperm_in_userns &&
-      !in_initial_userns && result.errno_value() == EPERM) {
+      !in_initial_userns && !result.ok() &&
+      result.error().errno_value() == EPERM) {
     GTEST_SKIP() << "got EPERM in non-initial userns, cannot conclusively test "
                     "in this environment";
   }
@@ -7704,9 +7705,9 @@ TEST(NetlinkNetfilterTest, ValidateCompatAcrossJumps) {
 }
 
 // Runs extra_req in a batch creating table "t", chain "base", maps "vm"/"dm".
-static PosixError RunInMapTestTable(const FileDescriptor& fd, uint32_t seq,
-                                    bool include_anon,
-                                    const std::vector<char>& extra_req) {
+static PosixErrorOr<void> RunInMapTestTable(
+    const FileDescriptor& fd, uint32_t seq, bool include_anon,
+    const std::vector<char>& extra_req) {
   NlBatchReq batch;
   batch.SeqStart(seq)
       .Req(NlReq("newtable req ack")

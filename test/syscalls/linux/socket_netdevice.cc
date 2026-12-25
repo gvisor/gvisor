@@ -217,7 +217,7 @@ TEST(NetdeviceTest, InterfaceFlags) {
 }
 
 // Sets or clears IFF_UP on lo with SIOCSIFFLAGS.
-PosixError SetLoopbackUp(bool up) {
+PosixErrorOr<void> SetLoopbackUp(bool up) {
   ASSIGN_OR_RETURN_ERRNO(FileDescriptor sock, Socket(AF_INET, SOCK_DGRAM, 0));
   struct ifreq ifr = {};
   snprintf(ifr.ifr_name, IFNAMSIZ, "lo");
@@ -236,7 +236,7 @@ PosixError SetLoopbackUp(bool up) {
 }
 
 // Sends a datagram to a socket bound to 127.0.0.1 and receives it.
-PosixError LoopbackDatagramRoundTrip() {
+PosixErrorOr<void> LoopbackDatagramRoundTrip() {
   ASSIGN_OR_RETURN_ERRNO(FileDescriptor rcv, Socket(AF_INET, SOCK_DGRAM, 0));
   struct sockaddr_in addr = {};
   addr.sin_family = AF_INET;
