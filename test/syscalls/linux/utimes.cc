@@ -31,6 +31,7 @@
 #include "gtest/gtest.h"
 #include "absl/time/time.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/file_time_util.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/temp_path.h"
@@ -41,38 +42,25 @@ namespace testing {
 
 namespace {
 
-// TimeBoxed runs fn, setting before and after to (coarse realtime) times
-// guaranteed* to come before and after fn started and completed, respectively.
+// TimeBoxed runs fn, setting before and after to times that files got before fn
+// started and after it completed, give or take FileTimeSlack().
 //
 // fn may be called more than once if the clock is adjusted.
 void TimeBoxed(absl::Time* before, absl::Time* after,
                std::function<void()> const& fn) {
+  const std::string tmpdir = GetAbsoluteTestTmpdir();
   do {
-    // N.B. utimes and friends use CLOCK_REALTIME_COARSE for setting time (i.e.,
-    // current_kernel_time()). See fs/attr.c:notify_change.
-    //
-    // notify_change truncates the time to a multiple of s_time_gran, but most
-    // filesystems set it to 1, so we don't do any truncation.
-    struct timespec ts;
-    EXPECT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &ts), SyscallSucceeds());
-    // FIXME(b/132819225): gVisor filesystem timestamps inconsistently use the
-    // internal or host clock, which may diverge slightly. Allow some slack on
-    // times to account for the difference.
-    *before = absl::TimeFromTimespec(ts) - absl::Seconds(1);
-
+    *before = ASSERT_NO_ERRNO_AND_VALUE(FileTimeNow(tmpdir));
     fn();
+    *after = ASSERT_NO_ERRNO_AND_VALUE(FileTimeNow(tmpdir));
 
-    EXPECT_THAT(clock_gettime(CLOCK_REALTIME_COARSE, &ts), SyscallSucceeds());
-    *after = absl::TimeFromTimespec(ts) + absl::Seconds(1);
-
-    if (*after < *before) {
-      // Clock jumped backwards; retry.
-      //
-      // Technically this misses jumps small enough to keep after > before,
-      // which could lead to test failures, but that is very unlikely to happen.
-      continue;
-    }
+    // If the clock jumped backwards, retry.
+    //
+    // Technically this misses jumps small enough to keep after > before, which
+    // could lead to test failures, but that is very unlikely to happen.
   } while (*after < *before);
+  *before -= FileTimeSlack();
+  *after += FileTimeSlack();
 }
 
 void TestUtimesOnPath(std::string const& path) {
