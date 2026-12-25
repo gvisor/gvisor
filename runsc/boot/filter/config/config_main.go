@@ -85,6 +85,10 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 			seccomp.EqualTo(unix.F_SETFL),
 			seccomp.BitsAllowlist(linux.O_ACCMODE | linux.O_APPEND | linux.O_NONBLOCK | linux.O_DSYNC | linux.O_LARGEFILE | linux.O_NOFOLLOW | linux.O_NOATIME | linux.O_SYNC),
 		},
+		seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.F_GET_SEALS),
+		},
 	},
 	unix.SYS_FSTAT: seccomp.MatchAll{},
 	unix.SYS_FSTATFS: seccomp.PerArg{
