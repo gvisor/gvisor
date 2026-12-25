@@ -189,6 +189,26 @@ func (s *sender) shouldSchedulePTO() bool {
 		s.ep.scoreboard.Sacked() == 0
 }
 
+// rtoExpiration returns when the RTO would fire if its timer were armed: one
+// RTO after it was last started, which is the later of the transmission of
+// the oldest outstanding segment (RFC 6298 rules 5.1 and 5.5) and the last
+// ACK that advanced SND.UNA (rule 5.3). Linux, in tcp_rto_delta_us(),
+// approximates this with the oldest segment's transmission alone. It returns
+// false if no segment is outstanding.
+//
+// +checklocks:s.ep.mu
+func (s *sender) rtoExpiration() (tcpip.MonotonicTime, bool) {
+	oldest := s.writeList.Front()
+	if oldest == nil || oldest.xmitCount == 0 {
+		return tcpip.MonotonicTime{}, false
+	}
+	start := oldest.xmitTime
+	if s.rtoRestartTime.After(start) {
+		start = s.rtoRestartTime
+	}
+	return start.Add(s.RTO), true
+}
+
 // schedulePTO schedules the probe timeout as defined in
 // https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.5.1.
 //
@@ -207,14 +227,19 @@ func (s *sender) schedulePTO() {
 	}
 	s.rtt.Unlock()
 
+	// The PTO must not be later than the RTO would fire (RFC 8985 section
+	// 7.2). With the RTO timer disarmed, as on an idle connection or with a
+	// PTO already scheduled, re-arming the PTO on a send must not push it
+	// past that time either.
 	now := s.ep.stack.Clock().NowMonotonic()
+	expiration, ok := s.rtoExpiration()
 	if s.resendTimer.enabled() {
-		if now.Add(pto).After(s.resendTimer.target) {
-			pto = s.resendTimer.target.Sub(now)
-		}
-		s.resendTimer.disable()
+		expiration, ok = s.resendTimer.target, true
 	}
-
+	if ok && now.Add(pto).After(expiration) {
+		pto = expiration.Sub(now)
+	}
+	s.resendTimer.disable()
 	s.probeTimer.enable(pto)
 }
 
