@@ -1035,7 +1035,6 @@ func (e *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 	return result
 }
 
-// Purging pending rcv segments is only necessary on RST.
 func (e *Endpoint) purgePendingRcvQueue() {
 	if e.rcv != nil {
 		for e.rcv.pendingRcvdSegments.Len() > 0 {
@@ -1305,6 +1304,7 @@ func (e *Endpoint) cleanupEndpointLocked(keepPort bool) {
 	}
 
 	e.purgeWriteQueue()
+	e.purgePendingRcvQueue()
 	// Only purge the read queue here if the socket is fully closed by the
 	// user.
 	if e.closed {
