@@ -1,7 +1,8 @@
 # Remote execution
 
-`--config=remote_amd64` and `--config=remote_arm64` make matching BuildBuddy
-Linux executors available to Bazel. They require a BuildBuddy account
+`--config=remote_amd64` and `--config=remote_arm64` make BuildBuddy Linux
+executors of both architectures available to Bazel, and prefer the executors
+of the named architecture. They require a BuildBuddy account
 with remote execution access and an API key.
 Install the [BuildBuddy CLI](https://www.buildbuddy.io/cli/) and authenticate
 from this repository:
@@ -16,8 +17,8 @@ The CLI saves the selected API key for this repository. Alternatively, supply
 
 BuildBuddy's [managed Linux coordinators][remote-runner] run on AMD64.
 The `--arch=amd64` option selects the coordinator that runs Bazel.
-The gVisor `--config=remote_arm64` option selects ARM64 remote executors
-and the ARM64 test target platform. From the repository root, run the
+The gVisor `--config=remote_arm64` option prefers ARM64 remote executors
+and selects the ARM64 test target platform. From the repository root, run the
 CI script with a narrow target pattern while iterating:
 
 ```sh
