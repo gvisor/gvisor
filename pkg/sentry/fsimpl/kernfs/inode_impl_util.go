@@ -274,6 +274,23 @@ func (a *InodeAttrs) TouchCMtime(ctx context.Context) {
 	a.ctime.Store(now)
 }
 
+// TouchTimes updates the timestamps in mask, a mask of linux.STATX_ATIME,
+// linux.STATX_MTIME and linux.STATX_CTIME, to the current time. The caller
+// should synchronize calls to this so that the timestamps are updated to the
+// same value.
+func (a *InodeAttrs) TouchTimes(ctx context.Context, mask uint32) {
+	now := ktime.NowFromContext(ctx).Nanoseconds()
+	if mask&linux.STATX_ATIME != 0 {
+		a.atime.Store(now)
+	}
+	if mask&linux.STATX_MTIME != 0 {
+		a.mtime.Store(now)
+	}
+	if mask&linux.STATX_CTIME != 0 {
+		a.ctime.Store(now)
+	}
+}
+
 // Stat partially implements Inode.Stat. Note that this function doesn't provide
 // all the stat fields, and the embedder should consider extending the result
 // with filesystem-specific fields.

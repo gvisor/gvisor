@@ -65,7 +65,22 @@ func (i *rootInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.D
 
 // DecRef implements kernfs.Inode.DecRef.
 func (i *rootInode) DecRef(ctx context.Context) {
-	i.rootInodeRefs.DecRef(func() { i.Destroy(ctx) })
+	i.rootInodeRefs.DecRef(func() {
+		// The queues can no longer be found by name.
+		i.ForEachChild(func(_ string, child kernfs.Inode) {
+			child.(*queueInode).queue.Unlinked()
+		})
+		i.Destroy(ctx)
+	})
+}
+
+// Unlink implements kernfs.Inode.Unlink and overrides OrderedChildren.Unlink.
+func (i *rootInode) Unlink(ctx context.Context, name string, child kernfs.Inode) error {
+	if err := i.OrderedChildren.Unlink(ctx, name, child); err != nil {
+		return err
+	}
+	child.(*queueInode).queue.Unlinked()
+	return nil
 }
 
 // Rename implements Inode.Rename and overrides OrderedChildren.Rename. mqueue

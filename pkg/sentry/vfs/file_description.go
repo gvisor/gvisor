@@ -356,6 +356,21 @@ func (fd *FileDescription) SetStatusFlags(ctx context.Context, creds *auth.Crede
 	return nil
 }
 
+// SetNonblocking sets O_NONBLOCK in the status flags of fd if nonblocking is
+// true, and clears it otherwise. It does not change the other flags. It
+// returns true if O_NONBLOCK was set before.
+func (fd *FileDescription) SetNonblocking(nonblocking bool) bool {
+	fd.flagsMu.Lock()
+	defer fd.flagsMu.Unlock()
+	flags := fd.statusFlags.RacyLoad()
+	if nonblocking {
+		fd.statusFlags.Store(flags | linux.O_NONBLOCK)
+	} else {
+		fd.statusFlags.Store(flags &^ linux.O_NONBLOCK)
+	}
+	return flags&linux.O_NONBLOCK != 0
+}
+
 // IsReadable returns true if fd was opened for reading.
 func (fd *FileDescription) IsReadable() bool {
 	return fd.fmodeFlags&linux.FMODE_READ != 0

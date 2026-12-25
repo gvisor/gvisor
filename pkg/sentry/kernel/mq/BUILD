@@ -18,11 +18,24 @@ go_template_instance(
     },
 )
 
+go_template_instance(
+    name = "waiter_list",
+    out = "waiter_list.go",
+    package = "mq",
+    prefix = "waiter",
+    template = "//pkg/ilist:generic_list",
+    types = {
+        "Element": "*Waiter",
+        "Linker": "*Waiter",
+    },
+)
+
 go_library(
     name = "mq",
     srcs = [
         "message_list.go",
         "mq.go",
+        "waiter_list.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/sentry/kernel/mq",
     visibility = ["//pkg/sentry:internal"],
@@ -31,6 +44,7 @@ go_library(
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/limits",
         "//pkg/sentry/vfs",
         "//pkg/sync",
         "//pkg/waiter",

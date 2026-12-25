@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/mq"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -34,6 +35,9 @@ type queueInode struct {
 
 	// queue is the message queue backing this inode.
 	queue *mq.Queue
+
+	// timesMu serializes the updates of the timestamps by TouchTimes.
+	timesMu sync.Mutex `state:"nosave"`
 }
 
 var _ kernfs.Inode = (*queueInode)(nil)
@@ -53,6 +57,35 @@ func (q *queueInode) Keep() bool {
 	return true
 }
 
+// Open implements kernfs.Inode.Open.
+func (q *queueInode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	if !q.queue.FDOpened() {
+		return nil, linuxerr.ENOENT
+	}
+	fd := &statusFD{queue: q.queue}
+	if err := fd.InitWithImpl(fd, rp.Mount(), d, q.queue, q.Locks(), opts.Flags, rp.Credentials()); err != nil {
+		q.queue.FDReleased()
+		return nil, err
+	}
+	return fd.VFSFileDescription(), nil
+}
+
+// statusFD is a description of a queue opened with open(2). Reading it gives
+// the status of the queue.
+//
+// +stateify savable
+type statusFD struct {
+	kernfs.DynamicBytesFD
+
+	// queue is the queue that the description refers to. Immutable.
+	queue *mq.Queue
+}
+
+// Release implements vfs.FileDescriptionImpl.Release.
+func (fd *statusFD) Release(context.Context) {
+	fd.queue.FDReleased()
+}
+
 // queueFD implements vfs.FileDescriptionImpl for FD backed by a POSIX message
 // queue. It's mostly similar to DynamicBytesFD, but implements more operations.
 //
@@ -67,6 +100,26 @@ type queueFD struct {
 
 	// queue is a view into the queue backing this fd.
 	queue mq.View
+}
+
+// ViewOf returns the view into the message queue that fd refers to. It
+// returns false if fd is not a message queue description.
+func ViewOf(fd *vfs.FileDescription) (mq.View, bool) {
+	qfd, ok := fd.Impl().(*queueFD)
+	if !ok {
+		return nil, false
+	}
+	return qfd.queue, true
+}
+
+// TouchTimes updates the timestamps in mask, a mask of linux.STATX_ATIME,
+// linux.STATX_MTIME and linux.STATX_CTIME, of the queue that fd refers to. fd
+// must be a message queue description.
+func TouchTimes(ctx context.Context, fd *vfs.FileDescription, mask uint32) {
+	inode := fd.Impl().(*queueFD).inode.(*queueInode)
+	inode.timesMu.Lock()
+	defer inode.timesMu.Unlock()
+	inode.TouchTimes(ctx, mask)
 }
 
 // Init initializes a queueFD. Mostly copied from DynamicBytesFD.Init, but uses
@@ -107,7 +160,9 @@ func (fd *queueFD) PWrite(ctx context.Context, src usermem.IOSequence, offset in
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
-func (fd *queueFD) Release(context.Context) {}
+func (fd *queueFD) Release(context.Context) {
+	fd.inode.(*queueInode).queue.FDReleased()
+}
 
 // Stat implements vfs.FileDescriptionImpl.Stat.
 func (fd *queueFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, error) {

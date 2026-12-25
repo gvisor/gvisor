@@ -17,6 +17,7 @@ package mqfs
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/mq"
@@ -84,7 +85,7 @@ func NewRegistryImpl(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *
 }
 
 // Get implements mq.RegistryImpl.Get.
-func (r *RegistryImpl) Get(ctx context.Context, name string, access mq.AccessType, block bool, flags uint32, open bool) (*vfs.FileDescription, bool, error) {
+func (r *RegistryImpl) Get(ctx context.Context, name string, access mq.AccessType, flags uint32, open bool) (*vfs.FileDescription, bool, error) {
 	inode, err := r.root.Inode().(*rootInode).Lookup(ctx, name)
 	if err != nil {
 		return nil, false, nil
@@ -98,7 +99,11 @@ func (r *RegistryImpl) Get(ctx context.Context, name string, access mq.AccessTyp
 		return nil, true, nil
 	}
 
-	fd, err := r.newFD(ctx, qInode.queue, qInode, access, block, flags)
+	fd, err := r.newFD(ctx, qInode.queue, qInode, access, flags)
+	if linuxerr.Equals(linuxerr.ENOENT, err) {
+		// The queue was unlinked and released after the lookup.
+		return nil, false, nil
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -106,14 +111,19 @@ func (r *RegistryImpl) Get(ctx context.Context, name string, access mq.AccessTyp
 }
 
 // New implements mq.RegistryImpl.New.
-func (r *RegistryImpl) New(ctx context.Context, name string, q *mq.Queue, access mq.AccessType, block bool, perm linux.FileMode, flags uint32) (*vfs.FileDescription, error) {
+func (r *RegistryImpl) New(ctx context.Context, name string, q *mq.Queue, access mq.AccessType, perm linux.FileMode, flags uint32) (*vfs.FileDescription, error) {
 	root := r.root.Inode().(*rootInode)
 	qInode := r.fs.newQueueInode(ctx, auth.CredentialsFromContext(ctx), q, perm).(*queueInode)
-	err := root.Insert(name, qInode)
-	if err != nil {
+	// Count a description for q until newFD returns, so that a concurrent
+	// unlink(2) through a mount cannot release q before newFD counts its
+	// own. q is new, so FDOpened succeeds.
+	q.FDOpened()
+	defer q.FDReleased()
+	if err := root.Insert(name, qInode); err != nil {
+		q.Unlinked()
 		return nil, err
 	}
-	return r.newFD(ctx, q, qInode, access, block, flags)
+	return r.newFD(ctx, q, qInode, access, flags)
 }
 
 // Unlink implements mq.RegistryImpl.Unlink.
@@ -143,7 +153,7 @@ func (r *RegistryImpl) Destroy(ctx context.Context) {
 
 // newFD returns a new file description created using the given queue and
 // inode, after it checks the open against the caller's Landlock domain.
-func (r *RegistryImpl) newFD(ctx context.Context, q *mq.Queue, inode *queueInode, access mq.AccessType, block bool, flags uint32) (*vfs.FileDescription, error) {
+func (r *RegistryImpl) newFD(ctx context.Context, q *mq.Queue, inode *queueInode, access mq.AccessType, flags uint32) (*vfs.FileDescription, error) {
 	creds := auth.CredentialsFromContext(ctx)
 	var dentry kernfs.Dentry
 	dentry.Init(&r.fs.Filesystem, inode)
@@ -159,14 +169,18 @@ func (r *RegistryImpl) newFD(ctx context.Context, q *mq.Queue, inode *queueInode
 		return nil, err
 	}
 
-	view, err := mq.NewView(q, access, block)
+	view, err := mq.NewView(q, access)
 	if err != nil {
 		return nil, err
 	}
 
+	if !q.FDOpened() {
+		return nil, linuxerr.ENOENT
+	}
 	fd := &queueFD{queue: view}
 	err = fd.Init(r.mount, &dentry, inode.queue, inode.Locks(), flags, creds)
 	if err != nil {
+		q.FDReleased()
 		return nil, err
 	}
 	if truncateDenied {
