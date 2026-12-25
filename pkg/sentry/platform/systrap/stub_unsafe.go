@@ -154,12 +154,12 @@ func parseMaps(stubAreaStart, stubAreaEnd, minLen uintptr) ([]mapsRegion, error)
 			continue
 		}
 
-		start, err := strconv.ParseUint(addrRange[0], 16, 64)
+		start, err := strconv.ParseUint(addrRange[0], 16, strconv.IntSize)
 		if err != nil {
 			return nil, err
 		}
 
-		end, err := strconv.ParseUint(addrRange[1], 16, 64)
+		end, err := strconv.ParseUint(addrRange[1], 16, strconv.IntSize)
 		if err != nil {
 			return nil, err
 		}

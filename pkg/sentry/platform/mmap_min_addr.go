@@ -27,11 +27,11 @@ import (
 const systemMMapMinAddrSource = "/proc/sys/vm/mmap_min_addr"
 
 // systemMMapMinAddr is the system's minimum map address.
-var systemMMapMinAddr uint64
+var systemMMapMinAddr hostarch.Addr
 
 // SystemMMapMinAddr returns the minimum system address.
 func SystemMMapMinAddr() hostarch.Addr {
-	return hostarch.Addr(systemMMapMinAddr)
+	return systemMMapMinAddr
 }
 
 // MMapMinAddr is a size zero struct that implements MinUserAddress based on
@@ -53,17 +53,17 @@ func init() {
 	}
 
 	// Parse the result.
-	hostMMapMinAddr, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 64)
+	hostMMapMinAddr, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, strconv.IntSize)
 	if err != nil {
 		panic(fmt.Sprintf("couldn't parse %s from %s: %v", string(b), systemMMapMinAddrSource, err))
 	}
-	systemMMapMinAddr = pageRoundUpMMapMinAddr(hostMMapMinAddr)
+	systemMMapMinAddr = pageRoundUpMMapMinAddr(hostarch.Addr(hostMMapMinAddr))
 }
 
 // pageRoundUpMMapMinAddr returns addr rounded up to a page boundary, the lowest
 // address Linux can map. It returns addr if rounding overflows.
-func pageRoundUpMMapMinAddr(addr uint64) uint64 {
-	if rounded, ok := hostarch.PageRoundUp(addr); ok {
+func pageRoundUpMMapMinAddr(addr hostarch.Addr) hostarch.Addr {
+	if rounded, ok := addr.RoundUp(); ok {
 		return rounded
 	}
 	return addr

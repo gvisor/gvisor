@@ -113,6 +113,7 @@ go_test(
         "install_test.go",
         "list_test.go",
         "mitigate_test.go",
+        "parse_test.go",
         "passfd_test.go",
         "pidfile_test.go",
         "ps_test.go",
