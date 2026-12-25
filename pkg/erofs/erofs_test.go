@@ -22,6 +22,7 @@ import (
 	"os"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 )
@@ -563,5 +564,93 @@ func TestDeviceTable(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDeviceInodes(t *testing.T) {
+	page := uint32(hostarch.PageSize)
+	cases := []struct {
+		name       string
+		dataLayout uint16
+		mode       uint16
+		size       uint32
+		rawAddr    uint32
+		wantRdev   uint32
+		wantErr    error
+	}{
+		{name: "char", mode: linux.S_IFCHR | 0666, size: page, rawAddr: 0x103, wantRdev: 0x103},
+		{name: "block", mode: linux.S_IFBLK | 0666, size: page, rawAddr: math.MaxUint32, wantRdev: math.MaxUint32},
+		{name: "whiteout", mode: linux.S_IFCHR | 0666},
+		{name: "FIFO", mode: linux.S_IFIFO | 0666, size: page, rawAddr: 0x103},
+		{name: "regular", mode: linux.S_IFREG | 0644, size: page, rawAddr: 1},
+		{name: "inline device", dataLayout: InodeDataLayoutFlatInline, mode: linux.S_IFCHR | 0666, rawAddr: 0x103, wantErr: linuxerr.ENOTSUP},
+	}
+
+	data := make([]byte, 2*hostarch.PageSize)
+	sb := SuperBlock{
+		Magic:         SuperBlockMagicV1,
+		BlockSizeBits: uint8(hostarch.PageShift),
+		RootNid:       64,
+		Blocks:        2,
+	}
+	sb.MarshalUnsafe(data[SuperBlockOffset:])
+	for i, tc := range cases {
+		compactNid := uint64(64 + 4*i)
+		extNid := compactNid + 2
+		c := InodeCompact{
+			Format:       tc.dataLayout << InodeDataLayoutBit,
+			Mode:         tc.mode,
+			Size:         tc.size,
+			Nlink:        1,
+			RawBlockAddr: tc.rawAddr,
+		}
+		c.MarshalUnsafe(data[compactNid<<InodeSlotBits:])
+		e := InodeExtended{
+			Format:       InodeLayoutExtended | tc.dataLayout<<InodeDataLayoutBit,
+			Mode:         tc.mode,
+			Size:         uint64(tc.size),
+			Nlink:        1,
+			RawBlockAddr: tc.rawAddr,
+		}
+		e.MarshalUnsafe(data[extNid<<InodeSlotBits:])
+	}
+
+	img, err := OpenImage(tempFile(t, data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Close()
+
+	for i, tc := range cases {
+		for _, layout := range []struct {
+			name string
+			nid  uint64
+		}{
+			{name: "compact", nid: uint64(64 + 4*i)},
+			{name: "extended", nid: uint64(64 + 4*i + 2)},
+		} {
+			t.Run(layout.name+"/"+tc.name, func(t *testing.T) {
+				ino, err := img.Inode(layout.nid)
+				if err != tc.wantErr {
+					t.Fatalf("Inode() error = %v, want %v", err, tc.wantErr)
+				}
+				if err != nil {
+					return
+				}
+				if got := ino.Rdev(); got != tc.wantRdev {
+					t.Errorf("Rdev() = %#x, want %#x", got, tc.wantRdev)
+				}
+				if ino.IsCharDev() || ino.IsBlockDev() {
+					if ino.dataOff != 0 || ino.blocks != 0 {
+						t.Errorf("device inode has dataOff=%#x blocks=%d, want 0", ino.dataOff, ino.blocks)
+					}
+				}
+				if !ino.IsRegular() && ino.Size() > 0 {
+					if _, err := ino.MapBlocks(0); err != linuxerr.EINVAL {
+						t.Errorf("MapBlocks(0) error = %v, want EINVAL", err)
+					}
+				}
+			})
+		}
 	}
 }

@@ -599,6 +599,18 @@ func (i *Image) Inode(nid uint64) (Inode, error) {
 		return Inode{}, linuxerr.ENOTSUP
 	}
 
+	if inode.IsCharDev() || inode.IsBlockDev() {
+		if dataLayout := inode.DataLayout(); dataLayout != InodeDataLayoutFlatPlain {
+			log.Warningf("Unsupported data layout 0x%x at device inode (nid=%v)", dataLayout, nid)
+			return Inode{}, linuxerr.ENOTSUP
+		}
+		// Per Linux's fs/erofs/erofs_fs.h (union erofs_inode_i_u.rdev), device
+		// special files store their new_encode_dev-encoded device ID in place
+		// of the block address.
+		inode.rdev = rawBlockAddr
+		return inode, nil
+	}
+
 	blockSize := uint64(i.BlockSize())
 	inode.blocks = (inode.size + (blockSize - 1)) / blockSize
 
@@ -672,6 +684,10 @@ type Inode struct {
 	uid       uint32
 	gid       uint32
 	nlink     uint32
+
+	// rdev is the device ID of a device special file, encoded as by
+	// linux.MakeDeviceID, or 0 for other file types.
+	rdev uint32
 }
 
 // bitRange returns the bits within the range [bit, bit+bits) in value.
@@ -754,6 +770,12 @@ func (i *Inode) Mode() uint16 {
 	return i.mode
 }
 
+// Rdev returns the device ID of a device special file, encoded as by
+// linux.MakeDeviceID, or 0 for other file types.
+func (i *Inode) Rdev() uint32 {
+	return i.rdev
+}
+
 // UID returns the user ID of the owner.
 func (i *Inode) UID() uint32 {
 	return i.uid
@@ -785,10 +807,14 @@ type Extent struct {
 	Inline bool
 }
 
-// MapBlocks returns the extent containing offset off of this inode's data.
+// MapBlocks returns the extent containing offset off of this regular file's
+// data.
 //
 // Precondition: off < i.Size().
 func (i *Inode) MapBlocks(off uint64) (Extent, error) {
+	if !i.IsRegular() {
+		return Extent{}, linuxerr.EINVAL
+	}
 	var e Extent
 	switch dataLayout := i.DataLayout(); dataLayout {
 	case InodeDataLayoutFlatPlain:
