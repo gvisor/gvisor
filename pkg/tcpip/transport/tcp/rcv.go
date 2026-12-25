@@ -377,10 +377,6 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 			r.ep.snd.sendAck()
 		}
 
-		// Tell any readers that no more data will come.
-		r.closed = true
-		r.ep.readyToRead(nil)
-
 		// We just received a FIN, our next state depends on whether we sent a
 		// FIN already or not.
 		switch r.ep.EndpointState() {
@@ -397,6 +393,11 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 		case StateFinWait2:
 			r.ep.setEndpointState(StateTimeWait)
 		}
+
+		// Tell any readers that no more data will come. Do this after the
+		// state change, so that woken waiters see the new state.
+		r.closed = true
+		r.ep.readyToRead(nil)
 
 		// Flush out any pending segments, except the very first one if
 		// it happens to be the one we're handling now because the
@@ -415,7 +416,6 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 			r.pendingRcvdSegments[i] = nil
 		}
 		r.pendingRcvdSegments = r.pendingRcvdSegments[:first]
-		r.ep.updateConnDirectionState(connDirectionStateRcvClosed)
 
 		return true
 	}
