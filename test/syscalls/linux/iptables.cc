@@ -17,6 +17,7 @@
 #include <arpa/inet.h>
 #include <linux/capability.h>
 #include <linux/netfilter.h>
+#include <linux/netfilter/nf_nat.h>
 #include <linux/netfilter/x_tables.h>
 #include <linux/netfilter_ipv4.h>
 #include <net/if.h>
@@ -24,6 +25,7 @@
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
 #include <sched.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
@@ -32,6 +34,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -740,6 +743,92 @@ TEST(IPTablesBasic, UserChainTargetCrash) {
       setsockopt(sock.get(), SOL_IP, IPT_SO_SET_REPLACE, replace.data(),
                  replace.size()),
       AnyOf(SyscallFailsWithErrno(EINVAL), SyscallFailsWithErrno(ENOPROTOOPT)));
+}
+
+// A rule with an SNAT or DNAT target of revision 2.
+struct NatRule {
+  struct ipt_entry entry;
+  struct nat_target2 nat;
+};
+
+// Returns a rule that matches TCP and rewrites to a fixed address and port.
+NatRule MakeNatRule(const char* target_name, const struct in6_addr& addr) {
+  NatRule rule = {};
+  rule.entry.ip.proto = IPPROTO_TCP;
+  rule.entry.target_offset = offsetof(NatRule, nat);
+  rule.entry.next_offset = sizeof(rule);
+  rule.nat.target.u.user.target_size = sizeof(rule.nat);
+  snprintf(rule.nat.target.u.user.name, sizeof(rule.nat.target.u.user.name),
+           "%s", target_name);
+  rule.nat.target.u.user.revision = 2;
+  rule.nat.range.flags = NF_NAT_RANGE_MAP_IPS | NF_NAT_RANGE_PROTO_SPECIFIED;
+  rule.nat.range.min_addr.in6 = addr;
+  rule.nat.range.max_addr.in6 = addr;
+  rule.nat.range.min_proto.all = htons(8080);
+  rule.nat.range.max_proto.all = htons(8080);
+  return rule;
+}
+
+// Checks that the kernel returns `rule` unchanged after it is installed at the
+// start of the nat chain `hook`. Userspace compares these fields to find the
+// rule to check or delete.
+void TestNatRuleRoundTrip(int hook, const NatRule& rule) {
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_RAW, IPPROTO_RAW));
+  const char* data = reinterpret_cast<const char*>(&rule);
+  const PosixErrorOr<std::vector<char>> result = NatRuleRoundTrip(
+      sock.get(), SOL_IP, hook, std::vector<char>(data, data + sizeof(rule)));
+  // Linux fails with ENOENT or ENOPROTOOPT if the kernel lacks the nat table or
+  // the target, so skip natively in that case.
+  SKIP_IF(GvisorPlatform() == Platform::kNative && !result.ok() &&
+          (result.error().errno_value() == ENOENT ||
+           result.error().errno_value() == ENOPROTOOPT));
+  const std::vector<char> buf = ASSERT_NO_ERRNO_AND_VALUE(result);
+  NatRule got;
+  ASSERT_EQ(buf.size(), sizeof(got));
+  memcpy(&got, buf.data(), sizeof(got));
+
+  EXPECT_EQ(got.entry.ip.invflags, rule.entry.ip.invflags);
+  EXPECT_EQ(memcmp(&got.entry.ip, &rule.entry.ip, sizeof(rule.entry.ip)), 0);
+  EXPECT_EQ(got.entry.target_offset, rule.entry.target_offset);
+  EXPECT_EQ(got.entry.next_offset, rule.entry.next_offset);
+  EXPECT_EQ(got.nat.target.u.user.target_size,
+            rule.nat.target.u.user.target_size);
+  EXPECT_STREQ(got.nat.target.u.user.name, rule.nat.target.u.user.name);
+  EXPECT_EQ(got.nat.target.u.user.revision, rule.nat.target.u.user.revision);
+  EXPECT_EQ(memcmp(&got.nat.range, &rule.nat.range, sizeof(rule.nat.range)), 0);
+}
+
+TEST(IPTablesBasic, InvertedInputInterfaceRoundTrip) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  struct in6_addr addr = {};
+  ASSERT_EQ(inet_pton(AF_INET, "192.0.2.1", &addr), 1);
+  NatRule rule = MakeNatRule("DNAT", addr);
+  constexpr char kInterface[] = "docker0";
+  memcpy(rule.entry.ip.iniface, kInterface, sizeof(kInterface));
+  memset(rule.entry.ip.iniface_mask, 0xff, sizeof(kInterface));
+  rule.entry.ip.invflags = kInvertInputInterface;
+  TestNatRuleRoundTrip(NF_IP_PRE_ROUTING, rule);
+}
+
+TEST(IPTablesBasic, DNATRevision2RoundTrip) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  struct in6_addr addr = {};
+  ASSERT_EQ(inet_pton(AF_INET, "192.0.2.1", &addr), 1);
+  TestNatRuleRoundTrip(NF_IP_PRE_ROUTING, MakeNatRule("DNAT", addr));
+}
+
+TEST(IPTablesBasic, SNATRevision2RoundTrip) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  struct in6_addr addr = {};
+  ASSERT_EQ(inet_pton(AF_INET, "192.0.2.1", &addr), 1);
+  TestNatRuleRoundTrip(NF_IP_POST_ROUTING, MakeNatRule("SNAT", addr));
 }
 
 }  // namespace
