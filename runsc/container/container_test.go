@@ -7137,11 +7137,10 @@ func TestSpecValidationForCapabilities(t *testing.T) {
 	}
 }
 
-// TestSaveRestoreExecReconfigure checkpoints a sandbox twice with a
-// save/restore binary configured, and then checkpoints it again after a
-// restore. The hook configuration is stored in the kernel and outlives both a
-// single checkpoint and a restore, so every checkpoint must be able to
-// reconfigure it.
+// TestSaveRestoreExecReconfigure checks repeated checkpoints with a
+// save/restore binary, checkpointing after restore, and clearing the binary.
+// Each checkpoint uses the hook configured for that attempt on resume and
+// restore.
 func TestSaveRestoreExecReconfigure(t *testing.T) {
 	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
 	if err != nil {
@@ -7152,8 +7151,8 @@ func TestSaveRestoreExecReconfigure(t *testing.T) {
 		t.Fatalf("error chmoding dir: %q, %v", dir, err)
 	}
 
-	// The hook records the mode it was invoked with so that the test can tell
-	// whether it ran on every checkpoint.
+	// The hook records the mode it was invoked with so that the test can check
+	// the exact sequence of hook invocations.
 	hookLog := filepath.Join(dir, "hook.log")
 	hookPath := filepath.Join(dir, "hook.sh")
 	hook := fmt.Sprintf("#!/bin/sh\necho ${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE} >> %q\n", hookLog)
@@ -7173,17 +7172,12 @@ func TestSaveRestoreExecReconfigure(t *testing.T) {
 		return path
 	}
 	wantHookLog := func(want string) {
-		if err := testutil.Poll(func() error {
-			got, err := os.ReadFile(hookLog)
-			if err != nil {
-				return err
-			}
-			if string(got) != want {
-				return fmt.Errorf("save/restore binary invocations: got %q, want %q", got, want)
-			}
-			return nil
-		}, 30*time.Second); err != nil {
-			t.Fatal(err)
+		got, err := os.ReadFile(hookLog)
+		if err != nil {
+			t.Fatalf("error reading hook log: %v", err)
+		}
+		if string(got) != want {
+			t.Fatalf("save/restore binary invocations: got %q, want %q", got, want)
 		}
 	}
 
@@ -7217,12 +7211,15 @@ func TestSaveRestoreExecReconfigure(t *testing.T) {
 		}
 		// Wait for the resume hook before starting another checkpoint so that
 		// the save and resume hooks cannot run concurrently.
+		if err := cont.WaitResume(); err != nil {
+			t.Fatalf("error waiting for resume after checkpoint %d: %v", i+1, err)
+		}
 		wantHookLog(strings.Repeat("save\nresume\n", i+1))
 	}
 	cont.Destroy()
 
-	// Restore the last checkpoint and checkpoint it once more. The restored
-	// kernel still holds the configuration from before the checkpoint.
+	// Restore the hook-enabled checkpoint and checkpoint it once more. The
+	// restored kernel retains the hook configuration from that checkpoint.
 	spec2, _ := sleepSpecConf(t)
 	_, bundleDir2, cleanup2, err := testutil.SetupContainer(spec2, conf)
 	if err != nil {
@@ -7251,7 +7248,38 @@ func TestSaveRestoreExecReconfigure(t *testing.T) {
 	if err := cont2.Checkpoint(conf, imageDir("image-restored"), checkpointOpts); err != nil {
 		t.Fatalf("checkpoint after restore failed: %v", err)
 	}
-	wantHookLog("save\nresume\nsave\nresume\nrestore\nsave\nresume\n")
+	if err := cont2.WaitResume(); err != nil {
+		t.Fatalf("error waiting for resume after checkpoint following restore: %v", err)
+	}
+	const wantHooks = "save\nresume\nsave\nresume\nrestore\nsave\nresume\n"
+	wantHookLog(wantHooks)
+
+	hooklessImage := imageDir("image-hookless")
+	if err := cont2.Checkpoint(conf, hooklessImage, sandbox.CheckpointOpts{Resume: true}); err != nil {
+		t.Fatalf("hookless checkpoint failed: %v", err)
+	}
+	if err := cont2.WaitResume(); err != nil {
+		t.Fatalf("error waiting for resume after hookless checkpoint: %v", err)
+	}
+	wantHookLog(wantHooks)
+	cont2.Destroy()
+
+	cont3, err := New(conf, Args{
+		ID:        args.ID,
+		Spec:      spec2,
+		BundleDir: bundleDir2,
+	})
+	if err != nil {
+		t.Fatalf("error creating container for hookless restore: %v", err)
+	}
+	defer cont3.Destroy()
+	if err := cont3.Restore(conf, hooklessImage, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+		t.Fatalf("error restoring hookless image: %v", err)
+	}
+	if err := cont3.WaitRestore(); err != nil {
+		t.Fatalf("error waiting for hookless restore: %v", err)
+	}
+	wantHookLog(wantHooks)
 }
 
 func TestMarkerFile(t *testing.T) {

@@ -448,11 +448,17 @@ type Kernel struct {
 	// Lock order: checkpointMu precedes CheckpointWait.mu.
 	checkpointMu sync.Mutex `state:"nosave"`
 
-	// additionalCheckpointState stores additional state that needs
-	// to be checkpointed.
+	// cudaCheckpointState stores CUDA state that must be restored after a
+	// checkpoint.
 	//
 	// +checklocks:checkpointMu
-	additionalCheckpointState map[any]any
+	cudaCheckpointState *CUDACheckpointState
+
+	// tpuCheckpointTasks stores TPU tasks that must be restored after a
+	// checkpoint.
+	//
+	// +checklocks:checkpointMu
+	tpuCheckpointTasks []*Task
 
 	// saver implements the Saver interface, which (as of writing) supports
 	// asynchronous checkpointing.
