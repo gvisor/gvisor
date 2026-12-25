@@ -75,6 +75,9 @@ type Task struct {
 	// but since it's used to detect cases where non-task goroutines
 	// incorrectly access state owned by, or exclusive to, the task goroutine,
 	// goid is always accessed using atomic memory operations.
+	//
+	// Task.TestOnlyRunAsTaskGoroutine sets goid for a task that has no task
+	// goroutine.
 	goid atomicbitops.Int64 `state:"nosave"`
 
 	// runState is what the task goroutine is executing if it is not stopped.
