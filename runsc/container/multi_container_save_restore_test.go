@@ -31,6 +31,7 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/cleanup"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
 	fspb "gvisor.dev/gvisor/pkg/sentry/fscheckpoint/fscheckpoint_proto_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
@@ -111,6 +112,70 @@ func TestMultiContainerCheckpointRestore(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// TestMultiContainerCheckpointRestoreGoferKilled checks that when the gofer of
+// a restored subcontainer dies, only that subcontainer is killed.
+func TestMultiContainerCheckpointRestoreGoferKilled(t *testing.T) {
+	rootDir, cleanup, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatalf("error creating root dir: %v", err)
+	}
+	defer cleanup()
+	conf := testutil.TestConfig(t)
+	conf.RootDir = rootDir
+
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("error chmoding file: %q, %v", dir, err)
+	}
+
+	testSpecs, ids := createSpecs(sleepCmd, sleepCmd, sleepCmd)
+	conts, cleanup, err := startContainers(conf, testSpecs, ids)
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+	for i, c := range conts {
+		pl := []*controlapi.Process{newProcessBuilder().PID(int32(i + 1)).Cmd("sleep").Process()}
+		if err := waitForProcessList(c, pl); err != nil {
+			t.Fatalf("failed to wait for sleep to start in container %d: %v", i, err)
+		}
+	}
+	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelFlateBestSpeed}); err != nil {
+		t.Fatalf("error checkpointing container: %v", err)
+	}
+
+	newIDs := make([]string, 0, len(ids))
+	for range ids {
+		newIDs = append(newIDs, testutil.RandomContainerID())
+	}
+	for _, spec := range testSpecs[1:] {
+		spec.Annotations[specutils.ContainerdSandboxIDAnnotation] = newIDs[0]
+	}
+	conts2, cleanup2, err := restoreContainers(conf, testSpecs, newIDs, dir)
+	if err != nil {
+		t.Fatalf("error restoring containers: %v", err)
+	}
+	defer cleanup2()
+
+	c := conts2[2]
+	if err := unix.Kill(c.GoferPid.Load(), unix.SIGKILL); err != nil {
+		t.Fatalf("unix.Kill(%d, SIGKILL): %v", c.GoferPid.Load(), err)
+	}
+	if err := waitForProcessList(c, nil); err != nil {
+		t.Errorf("container %q was not stopped after gofer death: %v", c.ID, err)
+	}
+	for i, c := range conts2[:2] {
+		pl := []*controlapi.Process{newProcessBuilder().PID(int32(i + 1)).Cmd("sleep").Process()}
+		if err := waitForProcessList(c, pl); err != nil {
+			t.Errorf("container %d was affected by another container: %v", i, err)
+		}
 	}
 }
 

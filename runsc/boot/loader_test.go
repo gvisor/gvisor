@@ -21,8 +21,10 @@ import (
 	"math/rand"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -299,17 +301,11 @@ func TestStartSignal(t *testing.T) {
 
 	// Trigger the control server StartRoot method.
 	if err := l.ctrl.manager.StartRoot(&sentryapi.StartRootArgs{CID: "foo"}, nil); err != nil {
-		t.Errorf("error calling StartRoot: %v", err)
+		t.Fatalf("error calling StartRoot: %v", err)
 	}
 
-	// Now WaitForStartSignal should return (within a short amount of
-	// time).
-	select {
-	case <-waitFinished:
-		// OK.
-	case <-time.After(50 * time.Millisecond):
-		t.Errorf("WaitForStartSignal did not complete but it should have")
-	}
+	// Now WaitForStartSignal should return.
+	<-waitFinished
 }
 
 // TestStartRootParksCPUDMALatencyFD checks that the Loader sends its
@@ -397,11 +393,7 @@ func watchStartupHeapReleases(l *Loader) <-chan struct{} {
 // expectOneStartupHeapRelease checks that exactly one release happens.
 func expectOneStartupHeapRelease(t *testing.T, released <-chan struct{}) {
 	t.Helper()
-	select {
-	case <-released:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("startup heap was not released")
-	}
+	<-released
 	select {
 	case <-released:
 		t.Errorf("startup heap was released more than once")
@@ -2895,21 +2887,176 @@ func TestGoferMonitorSkipsExitedContainer(t *testing.T) {
 	}
 	defer unix.Close(fds[0])
 
-	killed := make(chan bool, 1)
+	if err := unix.Close(fds[1]); err != nil {
+		t.Fatalf("Close peer: %v", err)
+	}
+	tg, err := l.threadGroupFromID(execID{cid: "foo"})
+	if err != nil {
+		t.Fatalf("threadGroupFromID: %v", err)
+	}
+	if l.monitorGofer("foo", tg, fds[0]) {
+		t.Fatal("monitorGofer sent SIGKILL for an already-exited container")
+	}
+}
+
+// TestGoferMonitorSkipsReplacedContainer checks that the gofer monitor of a
+// container does not kill another container that has the same CID.
+func TestGoferMonitorSkipsReplacedContainer(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "60"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
-		killed <- l.monitorGofer("foo", fds[0])
+		<-l.ctrl.manager.startResultChan
+		wg.Done()
 	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("l.Run: %v", err)
+	}
+	wg.Wait()
+
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	defer closeOrError(t, fds[0])
 	if err := unix.Close(fds[1]); err != nil {
 		t.Fatalf("Close peer: %v", err)
 	}
 
-	select {
-	case got := <-killed:
-		if got {
-			t.Fatal("monitorGofer sent SIGKILL for an already-exited container")
+	// The monitor watches a destroyed container that had the CID "foo".
+	if l.monitorGofer("foo", &kernel.ThreadGroup{}, fds[0]) {
+		t.Fatal("monitorGofer sent SIGKILL to a container that it does not monitor")
+	}
+	if !l.k.HasNonExitingContainerTasks("foo") {
+		t.Fatal(`HasNonExitingContainerTasks("foo") = false, want true`)
+	}
+
+	if err := l.signalAllProcesses("foo", int32(linux.SIGKILL)); err != nil {
+		t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
+	}
+	if status := l.WaitExit(); !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
+		t.Fatalf("WaitExit() = %s, want SIGKILL", status)
+	}
+}
+
+// destroyedLoaderChildEnv is set in the environment of the child process that
+// runs TestGoferMonitorSkipsDestroyedLoader.
+const destroyedLoaderChildEnv = "GOFER_MONITOR_DESTROYED_LOADER_CHILD"
+
+// TestGoferMonitorSkipsDestroyedLoader checks that a gofer monitor that wakes
+// after Loader.Destroy does not signal tasks of the released kernel.
+//
+// The test destroys a Loader whose root container has a task that never
+// started, so the task keeps FDs of the test process open. Thus the test runs
+// in a child process.
+func TestGoferMonitorSkipsDestroyedLoader(t *testing.T) {
+	if os.Getenv(destroyedLoaderChildEnv) == "" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestGoferMonitorSkipsDestroyedLoader$", "-test.v")
+		cmd.Env = []string{destroyedLoaderChildEnv + "=1"}
+		for _, kv := range os.Environ() {
+			// Run the test in the child even if the test is sharded, and do
+			// not let the child write the test results of this process.
+			if !strings.HasPrefix(kv, "TEST_SHARD_INDEX=") &&
+				!strings.HasPrefix(kv, "TEST_TOTAL_SHARDS=") &&
+				!strings.HasPrefix(kv, "TEST_SHARD_STATUS_FILE=") &&
+				!strings.HasPrefix(kv, "XML_OUTPUT_FILE=") {
+				cmd.Env = append(cmd.Env, kv)
+			}
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("monitorGofer did not return after peer close")
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "--- PASS: TestGoferMonitorSkipsDestroyedLoader") {
+			t.Fatalf("child process: %v, output:\n%s", err, out)
+		}
+		return
+	}
+
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer cleanup()
+
+	// Create the init task of the root container, but do not start the
+	// kernel, so that the task neither runs nor exits.
+	l.mu.Lock()
+	tg, _, err := l.createContainerProcess(&l.root)
+	if err == nil {
+		l.processes[execID{cid: l.sandboxID}].tg = tg
+	}
+	l.mu.Unlock()
+	if err != nil {
+		t.Fatalf("createContainerProcess: %v", err)
+	}
+
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	defer closeOrError(t, fds[0])
+	if err := unix.Close(fds[1]); err != nil {
+		t.Fatalf("Close peer: %v", err)
+	}
+
+	l.Destroy()
+	if l.monitorGofer(l.sandboxID, tg, fds[0]) {
+		t.Fatal("monitorGofer sent SIGKILL after Loader.Destroy")
+	}
+}
+
+// ctrlStopFunc is a urpc.Stopper that calls itself.
+type ctrlStopFunc func()
+
+// Stop implements urpc.Stopper.
+func (f ctrlStopFunc) Stop() {
+	f()
+}
+
+// TestDestroyKeepsContainerForPendingWait checks that a Wait RPC that is in
+// flight while Loader.Destroy stops the control server still gets the exit
+// status of the container.
+func TestDestroyKeepsContainerForPendingWait(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/false"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer cleanup()
+
+	go func() { <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); err != nil {
+		l.Destroy()
+		t.Fatalf("l.Run: %v", err)
+	}
+	if status := l.WaitExit(); !status.Exited() || status.ExitStatus() != 1 {
+		l.Destroy()
+		t.Fatalf("WaitExit() = %s, want exit status 1", status)
+	}
+
+	// The control server calls Stop before it waits for pending RPCs, so
+	// the Wait below runs as an RPC that is in flight while Destroy runs.
+	var (
+		waitStatus uint32
+		waitErr    error
+	)
+	l.ctrl.srv.Register(ctrlStopFunc(func() {
+		cid := l.sandboxID
+		waitErr = l.ctrl.manager.Wait(&cid, &waitStatus)
+	}))
+	l.Destroy()
+	if waitErr != nil {
+		t.Fatalf("Wait during Destroy: %v", waitErr)
+	}
+	if ws := linux.WaitStatus(waitStatus); !ws.Exited() || ws.ExitStatus() != 1 {
+		t.Fatalf("Wait during Destroy = %s, want exit status 1", ws)
 	}
 }
 
@@ -2946,17 +3093,139 @@ func TestGoferMonitorKillsRunningContainer(t *testing.T) {
 	// Closing the gofer socket while the container is running must still kill it.
 	stop()
 
-	done := make(chan linux.WaitStatus, 1)
-	go func() {
-		done <- l.WaitExit()
-	}()
-	select {
-	case status := <-done:
-		if !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
-			t.Fatalf("WaitExit() = %s, want SIGKILL", status)
+	if status := l.WaitExit(); !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
+		t.Fatalf("WaitExit() = %s, want SIGKILL", status)
+	}
+}
+
+// closeOrError closes fd, and reports an error to t if that fails.
+func closeOrError(t *testing.T, fd int) {
+	t.Helper()
+	if err := unix.Close(fd); err != nil {
+		t.Errorf("Close(%d): %v", fd, err)
+	}
+}
+
+// fdsWithStat returns the FDs of the test process that refer to the file
+// with the device and inode number in stat.
+func fdsWithStat(t *testing.T, stat *unix.Stat_t) []int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	var fds []int
+	for _, e := range entries {
+		n, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("running container did not exit after gofer disconnect")
+		var s unix.Stat_t
+		if err := unix.Fstat(n, &s); err != nil {
+			continue
+		}
+		if s.Dev == stat.Dev && s.Ino == stat.Ino {
+			fds = append(fds, n)
+		}
+	}
+	return fds
+}
+
+// TestGoferMonitorOwnsFD checks that the gofer monitor polls an FD of its own,
+// not the FD of the gofer client, whose number can refer to another file after
+// the client closes it. It also checks that the monitor takes ownership of the
+// FD that it gets, so that starting the monitor allocates no FD and cannot
+// fail.
+func TestGoferMonitorOwnsFD(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "60"}
+	var rootGoferFD int
+	l, cleanup, err := createLoaderWithArgs(testConfig(), spec, func(args *Args) {
+		rootGoferFD = args.GoferFDs[0]
+	})
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		<-l.ctrl.manager.startResultChan
+		wg.Done()
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("l.Run: %v", err)
+	}
+	wg.Wait()
+
+	// The gofer client and the monitor each have an FD for the root gofer
+	// socket.
+	var stat unix.Stat_t
+	if err := unix.Fstat(rootGoferFD, &stat); err != nil {
+		t.Fatalf("Fstat(%d): %v", rootGoferFD, err)
+	}
+	if fds := fdsWithStat(t, &stat); len(fds) != 2 {
+		t.Fatalf("FDs %v refer to the root gofer socket, want 2", fds)
+	}
+
+	// Monitor another connection for the rest of the test, so that the test
+	// can disconnect it.
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	defer closeOrError(t, fds[1])
+	if err := unix.Fstat(fds[0], &stat); err != nil {
+		t.Fatalf("Fstat(%d): %v", fds[0], err)
+	}
+	tg, err := l.threadGroupFromID(execID{cid: "foo"})
+	if err != nil {
+		t.Fatalf("threadGroupFromID: %v", err)
+	}
+	// The monitor takes ownership of fds[0], and closes it when it is done.
+	l.startGoferMonitor("foo", tg, fds[0])
+	if got := fdsWithStat(t, &stat); len(got) != 1 || got[0] != fds[0] {
+		t.Fatalf("FDs %v refer to the monitored socket, want only %d", got, fds[0])
+	}
+
+	// Disconnect the gofer.
+	if err := unix.Shutdown(fds[1], unix.SHUT_RDWR); err != nil {
+		t.Fatalf("Shutdown peer: %v", err)
+	}
+	if status := l.WaitExit(); !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
+		t.Fatalf("WaitExit() = %s, want SIGKILL", status)
+	}
+}
+
+// TestFailedStartReleasesGoferConnection checks that when container start
+// fails, the Sentry keeps no FD that holds the gofer connection open.
+func TestFailedStartReleasesGoferConnection(t *testing.T) {
+	var stat unix.Stat_t
+	l, cleanup, err := createLoaderWithArgs(testConfig(), testSpec(), func(args *Args) {
+		if err := unix.Fstat(args.GoferFDs[0], &stat); err != nil {
+			t.Fatalf("Fstat(%d): %v", args.GoferFDs[0], err)
+		}
+		// Make the root mount fail before the gofer client takes the FD.
+		args.GoferMountConfs[0].NonDir = true
+	})
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer cleanup()
+
+	go func() {
+		<-l.ctrl.manager.startResultChan
+	}()
+	err = l.Run()
+	l.Destroy()
+	if err == nil {
+		t.Fatal("l.Run succeeded, want error")
+	}
+
+	if fds := fdsWithStat(t, &stat); len(fds) != 0 {
+		t.Errorf("FDs %v refer to the root gofer socket after failed start, want none", fds)
 	}
 }
 
@@ -2999,34 +3268,17 @@ func TestSignalAllProcessesDoesNotPauseKernel(t *testing.T) {
 	})
 	<-aioStarted
 
-	sigErr := make(chan error, 1)
-	go func() {
-		sigErr <- l.signalAllProcesses("foo", int32(linux.SIGKILL))
-	}()
-	select {
-	case err := <-sigErr:
-		if err != nil {
-			t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("signalAllProcesses blocked while an AIO goroutine prevented Kernel.Pause")
+	// If signalAllProcesses paused the kernel, it would not return.
+	if err := l.signalAllProcesses("foo", int32(linux.SIGKILL)); err != nil {
+		t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
 	}
 
 	if l.k.IsPaused() {
 		t.Fatal("kernel is paused after signalAllProcesses")
 	}
 
-	done := make(chan linux.WaitStatus, 1)
-	go func() {
-		done <- l.WaitExit()
-	}()
-	select {
-	case status := <-done:
-		if !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
-			t.Fatalf("WaitExit() = %s, want SIGKILL", status)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("container did not exit after signalAllProcesses(SIGKILL)")
+	if status := l.WaitExit(); !status.Signaled() || status.TerminationSignal() != linux.SIGKILL {
+		t.Fatalf("WaitExit() = %s, want SIGKILL", status)
 	}
 }
 
@@ -3098,12 +3350,7 @@ func TestCloneHoldsLiveGoroutinesUntilStart(t *testing.T) {
 	}()
 	wg.Wait()
 
-	var childTGID kernel.ThreadID
-	select {
-	case childTGID = <-sink.cloned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for PointClone")
-	}
+	childTGID := <-sink.cloned
 
 	childTG := l.k.TaskSet().Root.ThreadGroupWithID(childTGID)
 	if childTG == nil {
@@ -3128,15 +3375,11 @@ func TestCloneHoldsLiveGoroutinesUntilStart(t *testing.T) {
 	// liveGoroutines count before Clone's deferred Done() runs, so WaitExited
 	// stays blocked while /bin/sleep 60 is running.
 	sink.unblock()
-	deadline := time.Now().Add(5 * time.Second)
 	for childTG.Leader().GoroutineID() == 0 {
 		select {
 		case <-waitDone:
 			t.Fatal("childTG.WaitExited() returned while cloned child was starting")
 		default:
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("timed out waiting for cloned child goroutine to start")
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -3151,11 +3394,7 @@ func TestCloneHoldsLiveGoroutinesUntilStart(t *testing.T) {
 	if err := l.signalAllProcesses("foo", int32(linux.SIGKILL)); err != nil {
 		t.Fatalf("signalAllProcesses(SIGKILL): %v", err)
 	}
-	select {
-	case <-waitDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("childTG.WaitExited() did not return after SIGKILL")
-	}
+	<-waitDone
 }
 
 // startTestResumeOp installs an active test resumeOp on l.

@@ -507,10 +507,28 @@ func (r *restorer) restore(l *Loader) error {
 	})
 	defer cleanMnts.Clean()
 
+	// monitorFDs maps the CID of each container to a duplicate of the gofer
+	// FD to monitor for it. The monitor takes ownership of the duplicate when
+	// it starts after the restored kernel starts.
+	monitorFDs := make(map[string]int)
+	closeMonitors := cleanup.Make(func() {
+		for _, monitorFD := range monitorFDs {
+			closeMonitorFD(monitorFD)
+		}
+	})
+	defer closeMonitors.Clean()
+
 	for _, cont := range r.containers {
 		// The sandbox has no filesystem or stdios to restore.
 		if l.noRootContainer.enabled && cont.cid == l.root.cid {
 			continue
+		}
+		monitorFD, err := dupGoferFDToMonitor(cont)
+		if err != nil {
+			return err
+		}
+		if monitorFD >= 0 {
+			monitorFDs[cont.cid] = monitorFD
 		}
 		// TODO(b/298078576): Need to process hints here probably
 		mntr := l.newContainerMounter(cont)
@@ -647,6 +665,13 @@ func (r *restorer) restore(l *Loader) error {
 		}
 	}
 
+	monitorTGs := make(map[string]*kernel.ThreadGroup, len(monitorFDs))
+	for cid := range monitorFDs {
+		if proc := l.processes[execID{cid: cid}]; proc != nil {
+			monitorTGs[cid] = proc.tg
+		}
+	}
+
 	// Kill all processes that have been exec'd since they cannot be properly
 	// restored -- the caller is no longer connected.
 	log.Debugf("Killing any exec session that existed previously")
@@ -678,6 +703,10 @@ func (r *restorer) restore(l *Loader) error {
 	r.timer.Reached("Starting sandbox")
 	if err := r.cm.onStart(); err != nil {
 		return fmt.Errorf("restorer.readyToStart callback failed: %w", err)
+	}
+	closeMonitors.Release()
+	for cid, monitorFD := range monitorFDs {
+		l.startGoferMonitor(cid, monitorTGs[cid], monitorFD)
 	}
 
 	r.stateFile.Close()
