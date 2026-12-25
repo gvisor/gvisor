@@ -810,9 +810,12 @@ func BenchmarkSaveMounts(b *testing.B) {
 func TestCheckBeginWriteWaitsForUndoableReadOnly(t *testing.T) {
 	for _, undo := range []bool{false, true} {
 		t.Run(fmt.Sprintf("undo=%t", undo), func(t *testing.T) {
-			var mnt Mount
+			var vfsObj VirtualFilesystem
+			vfsObj.mountMu.Lock()
+			defer vfsObj.mountMu.Unlock()
+			mnt := Mount{vfs: &vfsObj}
 			mnt.readOnlySeq.BeginWrite()
-			if err := mnt.setReadOnlyLocked(true); err != nil {
+			if err := vfsObj.setReadOnlyLocked(&mnt, true); err != nil {
 				t.Fatalf("setReadOnlyLocked(true) failed: %v", err)
 			}
 			errc := make(chan error, 1)
@@ -840,8 +843,8 @@ func TestCheckBeginWriteWaitsForUndoableReadOnly(t *testing.T) {
 			case <-time.After(10 * time.Millisecond):
 			}
 			// Writers of other read-only mounts do not wait.
-			var other Mount
-			if err := other.setReadOnlyLocked(true); err != nil {
+			other := Mount{vfs: &vfsObj}
+			if err := vfsObj.setReadOnlyLocked(&other, true); err != nil {
 				t.Fatalf("setReadOnlyLocked(true) failed: %v", err)
 			}
 			if err := other.CheckBeginWrite(); err != linuxerr.EROFS {
@@ -850,7 +853,7 @@ func TestCheckBeginWriteWaitsForUndoableReadOnly(t *testing.T) {
 			var want error = linuxerr.EROFS
 			wantWriters := int64(math.MinInt64)
 			if undo {
-				mnt.setReadOnlyLocked(false)
+				vfsObj.setReadOnlyLocked(&mnt, false)
 				want = nil
 				wantWriters = 1
 			}

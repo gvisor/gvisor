@@ -54,10 +54,14 @@ func (fs *filesystem) Sync(ctx context.Context) error {
 //
 // stepLocked is loosely analogous to fs/namei.c:walk_component().
 //
-// Preconditions:
-//   - filesystem.mu must be locked.
-//   - !rp.Done().
-func stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry) (*dentry, bool, error) {
+// Preconditions: !rp.Done(), and d belongs to fs.
+//
+// +checklocksread:fs.mu
+func (fs *filesystem) stepLocked(
+	ctx context.Context,
+	rp *vfs.ResolvingPath,
+	d *dentry,
+) (*dentry, bool, error) {
 	dir, ok := d.inode.impl.(*directory)
 	if !ok {
 		return nil, false, linuxerr.ENOTDIR
@@ -84,7 +88,7 @@ func stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry) (*dentry,
 		rp.Advance()
 		return parent, false, nil
 	}
-	if len(name) > d.inode.fs.maxFilenameLen {
+	if len(name) > fs.maxFilenameLen {
 		return nil, false, linuxerr.ENAMETOOLONG
 	}
 	child, ok := dir.childMap[name]
@@ -112,12 +116,16 @@ func stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry) (*dentry,
 // walkParentDirLocked is loosely analogous to Linux's
 // fs/namei.c:path_parentat().
 //
-// Preconditions:
-//   - filesystem.mu must be locked.
-//   - !rp.Done().
-func walkParentDirLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry) (*directory, error) {
+// Preconditions: !rp.Done(), and d belongs to fs.
+//
+// +checklocksread:fs.mu
+func (fs *filesystem) walkParentDirLocked(
+	ctx context.Context,
+	rp *vfs.ResolvingPath,
+	d *dentry,
+) (*directory, error) {
 	for !rp.Final() {
-		next, _, err := stepLocked(ctx, rp, d)
+		next, _, err := fs.stepLocked(ctx, rp, d)
 		if err != nil {
 			return nil, err
 		}
@@ -134,12 +142,14 @@ func walkParentDirLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry) 
 //
 // resolveLocked is loosely analogous to Linux's fs/namei.c:path_lookupat().
 //
-// Preconditions: filesystem.mu must be locked.
-func resolveLocked(ctx context.Context, rp *vfs.ResolvingPath) (*dentry, error) {
+// Preconditions: rp.Start() belongs to fs.
+//
+// +checklocksread:fs.mu
+func (fs *filesystem) resolveLocked(ctx context.Context, rp *vfs.ResolvingPath) (*dentry, error) {
 	d := rp.Start().Impl().(*dentry)
 
 	for !rp.Done() {
-		next, _, err := stepLocked(ctx, rp, d)
+		next, _, err := fs.stepLocked(ctx, rp, d)
 		if err != nil {
 			return nil, err
 		}
@@ -153,10 +163,11 @@ func resolveLocked(ctx context.Context, rp *vfs.ResolvingPath) (*dentry, error) 
 }
 
 // doCreateAt checks that creating a file at rp is permitted, then invokes
-// create to do so. If checkFirst is not nil, doCreateAt calls it before it
-// checks that the caller may write the parent directory, so that the errors
-// of checkFirst take priority; for example, link(2) makes its Landlock check
-// before that permission check, as on Linux.
+// create to do so and inserts the dentry that create returns into the parent
+// directory. If checkFirst is not nil, doCreateAt calls it before it checks that
+// the caller may write the parent directory, so that the errors of checkFirst
+// take priority; for example, link(2) makes its Landlock check before that
+// permission check, as on Linux.
 //
 // doCreateAt is loosely analogous to a conjunction of Linux's
 // fs/namei.c:filename_create() and done_path_create().
@@ -164,10 +175,16 @@ func resolveLocked(ctx context.Context, rp *vfs.ResolvingPath) (*dentry, error) 
 // Preconditions:
 //   - !rp.Done().
 //   - For the final path component in rp, !rp.ShouldFollowSymlink().
-func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir bool, checkFirst func(parentDir *directory) error, create func(parentDir *directory, name string) error) error {
+func (fs *filesystem) doCreateAt(
+	ctx context.Context,
+	rp *vfs.ResolvingPath,
+	dir bool,
+	checkFirst func(parentDir *directory) error,
+	create func(parentDir *directory) (*dentry, error),
+) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	parentDir, err := walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
+	parentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
 	if err != nil {
 		return err
 	}
@@ -209,9 +226,11 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir
 	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
 		return err
 	}
-	if err := create(parentDir, name); err != nil {
+	child, err := create(parentDir)
+	if err != nil {
 		return err
 	}
+	fs.insertChildLocked(parentDir, child, name)
 
 	ev := linux.IN_CREATE
 	if dir {
@@ -226,7 +245,7 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir
 func (fs *filesystem) AccessAt(ctx context.Context, rp *vfs.ResolvingPath, creds *auth.Credentials, ats vfs.AccessTypes) error {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	d, err := resolveLocked(ctx, rp)
+	d, err := fs.resolveLocked(ctx, rp)
 	if err != nil {
 		return err
 	}
@@ -240,7 +259,7 @@ func (fs *filesystem) AccessAt(ctx context.Context, rp *vfs.ResolvingPath, creds
 func (fs *filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.GetDentryOptions) (*vfs.Dentry, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	d, err := resolveLocked(ctx, rp)
+	d, err := fs.resolveLocked(ctx, rp)
 	if err != nil {
 		return nil, err
 	}
@@ -265,7 +284,7 @@ func (fs *filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, op
 func (fs *filesystem) GetParentDentryAt(ctx context.Context, rp *vfs.ResolvingPath) (*vfs.Dentry, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	dir, err := walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
+	dir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
 	if err != nil {
 		return nil, err
 	}
@@ -285,51 +304,50 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 			return err
 		}
 		return rp.CheckLandlockLink(ctx, &parentDir.dentry.vfsd, &d.vfsd, i.landlockFileType())
-	}, func(parentDir *directory, name string) error {
+	}, func(parentDir *directory) (*dentry, error) {
 		d := vd.Dentry().Impl().(*dentry)
 		i := d.inode
 		if i.isDir() {
-			return linuxerr.EPERM
+			return nil, linuxerr.EPERM
 		}
 		if i.nlink.Load() == 0 {
-			return linuxerr.ENOENT
+			return nil, linuxerr.ENOENT
 		}
 		if i.nlink.Load() == maxLinks {
-			return linuxerr.EMLINK
+			return nil, linuxerr.EMLINK
 		}
-		i.incLinksLocked()
+		fs.incLinksLocked(i) // +checklocksignore=to call incLinksLocked, but not held: doCreateAt holds fs.mu while it calls this function.
 		i.watches.Notify(ctx, "", linux.IN_ATTRIB, 0, vfs.InodeEvent, false /* unlinked */)
-		parentDir.insertChildLocked(fs.newDentry(i), name)
-		return nil
+		return fs.newDentry(i), nil
 	})
 }
 
 // MkdirAt implements vfs.FilesystemImpl.MkdirAt.
 func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MkdirOptions) error {
-	return fs.doCreateAt(ctx, rp, true /* dir */, nil /* checkFirst */, func(parentDir *directory, name string) error {
+	return fs.doCreateAt(ctx, rp, true /* dir */, nil /* checkFirst */, func(parentDir *directory) (*dentry, error) {
 		if err := rp.CheckLandlockCreate(ctx, &parentDir.dentry.vfsd, linux.ModeDirectory); err != nil {
-			return err
+			return nil, err
 		}
 		creds := rp.Credentials()
 		if parentDir.inode.nlink.Load() == maxLinks {
-			return linuxerr.EMLINK
+			return nil, linuxerr.EMLINK
 		}
 		childDir, err := fs.newDirectory(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, parentDir)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		parentDir.inode.incLinksLocked() // from child's ".."
-		parentDir.inode.incRef()         // child directory holds a reference to parent
-		parentDir.insertChildLocked(&childDir.dentry, name)
-		return nil
+		// This link is from the child's "..".
+		fs.incLinksLocked(&parentDir.inode) // +checklocksignore=to call incLinksLocked, but not held: doCreateAt holds fs.mu while it calls this function.
+		parentDir.inode.incRef()            // child directory holds a reference to parent
+		return &childDir.dentry, nil
 	})
 }
 
 // MknodAt implements vfs.FilesystemImpl.MknodAt.
 func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MknodOptions) error {
-	return fs.doCreateAt(ctx, rp, false /* dir */, nil /* checkFirst */, func(parentDir *directory, name string) error {
+	return fs.doCreateAt(ctx, rp, false /* dir */, nil /* checkFirst */, func(parentDir *directory) (*dentry, error) {
 		if err := rp.CheckLandlockMknod(ctx, &parentDir.dentry.vfsd, &opts); err != nil {
-			return err
+			return nil, err
 		}
 		creds := rp.Credentials()
 		var childInode *inode
@@ -340,18 +358,16 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 		case linux.S_IFIFO:
 			childInode, err = fs.newNamedPipe(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, parentDir)
 		case linux.S_IFBLK, linux.S_IFCHR:
-			childInode, err = fs.newDeviceFileLocked(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.DevMajor, opts.DevMinor, parentDir)
+			childInode, err = fs.newDeviceFileLocked(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.DevMajor, opts.DevMinor, parentDir) // +checklocksignore=to call newDeviceFileLocked, but not held: doCreateAt holds fs.mu while it calls this function.
 		case linux.S_IFSOCK:
 			childInode, err = fs.newSocketFile(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.Endpoint, parentDir)
 		default:
-			return linuxerr.EINVAL
+			return nil, linuxerr.EINVAL
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		child := fs.newDentry(childInode)
-		parentDir.insertChildLocked(child, name)
-		return nil
+		return fs.newDentry(childInode), nil
 	})
 }
 
@@ -366,7 +382,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	// don't need fs.mu for writing.
 	if opts.Flags&linux.O_CREAT == 0 {
 		fs.mu.RLock()
-		d, err := resolveLocked(ctx, rp)
+		d, err := fs.resolveLocked(ctx, rp)
 		if err != nil {
 			fs.mu.RUnlock()
 			return nil, err
@@ -402,7 +418,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 		return start.open(ctx, rp, &opts, false /* afterCreate */)
 	}
 afterTrailingSymlink:
-	parentDir, err := walkParentDirLocked(ctx, rp, start)
+	parentDir, err := fs.walkParentDirLocked(ctx, rp, start)
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +431,7 @@ afterTrailingSymlink:
 		return nil, linuxerr.EISDIR
 	}
 	name := rp.Component()
-	child, followedSymlink, err := stepLocked(ctx, rp, &parentDir.dentry)
+	child, followedSymlink, err := fs.stepLocked(ctx, rp, &parentDir.dentry)
 	if followedSymlink {
 		if mustCreate {
 			// EEXIST must be returned if an existing symlink is opened with O_EXCL.
@@ -453,7 +469,7 @@ afterTrailingSymlink:
 			return nil, err
 		}
 		child := fs.newDentry(childInode)
-		parentDir.insertChildLocked(child, name)
+		fs.insertChildLocked(parentDir, child, name)
 		child.IncRef()
 		defer child.DecRef(ctx)
 		unlock()
@@ -559,7 +575,7 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 func (fs *filesystem) ReadlinkAt(ctx context.Context, rp *vfs.ResolvingPath) (string, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	d, err := resolveLocked(ctx, rp)
+	d, err := fs.resolveLocked(ctx, rp)
 	if err != nil {
 		return "", err
 	}
@@ -584,7 +600,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		}
 	}()
 	defer fs.mu.Unlock()
-	newParentDir, err := walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
+	newParentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
 	if err != nil {
 		return err
 	}
@@ -687,7 +703,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	// directory. All overlay whiteouts in fs share one inode, but each
 	// whiteout is a distinct file, so this check also treats hard links to a
 	// whiteout as distinct files.
-	if ok && renamed.inode == replaced.inode && (renamed == replaced || !renamed.inode.isOvlWhiteout()) {
+	if ok && renamed.inode == replaced.inode && (renamed == replaced || !fs.isOvlWhiteout(renamed.inode)) {
 		return nil
 	}
 	if err := oldParentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
@@ -764,23 +780,23 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 	vfsObj.RenameBegin(&handle)
 	if exchange {
-		oldParentDir.removeChildLocked(renamed)
-		newParentDir.removeChildLocked(replaced)
-		newParentDir.insertChildLocked(renamed, newName)
-		oldParentDir.insertChildLocked(replaced, oldName)
+		fs.removeChildLocked(oldParentDir, renamed)
+		fs.removeChildLocked(newParentDir, replaced)
+		fs.insertChildLocked(newParentDir, renamed, newName)
+		fs.insertChildLocked(oldParentDir, replaced, oldName)
 		vfsObj.CommitRenameExchangeDentry(&handle, &renamed.vfsd, replacedVFSD)
 		if oldParentDir != newParentDir {
 			// If exactly one of the exchanged files is a directory, its ".."
 			// entry (and the reference that it holds on its parent, see
 			// MkdirAt) moves from one parent directory to the other.
 			if renamed.inode.isDir() && !replaced.inode.isDir() {
-				oldParentDir.inode.decLinksLocked(ctx)
-				newParentDir.inode.incLinksLocked()
+				fs.decLinksLocked(ctx, &oldParentDir.inode)
+				fs.incLinksLocked(&newParentDir.inode)
 				oldParentDir.inode.decRef(ctx)
 				newParentDir.inode.incRef()
 			} else if !renamed.inode.isDir() && replaced.inode.isDir() {
-				newParentDir.inode.decLinksLocked(ctx)
-				oldParentDir.inode.incLinksLocked()
+				fs.decLinksLocked(ctx, &newParentDir.inode)
+				fs.incLinksLocked(&oldParentDir.inode)
 				newParentDir.inode.decRef(ctx)
 				oldParentDir.inode.incRef()
 			}
@@ -794,23 +810,23 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return nil
 	}
 	if replaced != nil {
-		newParentDir.removeChildLocked(replaced)
+		fs.removeChildLocked(newParentDir, replaced)
 		if replaced.inode.isDir() {
 			// Remove links for replaced/. and replaced/..
-			replaced.inode.decLinksLocked(ctx)
-			newParentDir.inode.decLinksLocked(ctx)
+			fs.decLinksLocked(ctx, replaced.inode)
+			fs.decLinksLocked(ctx, &newParentDir.inode)
 		}
-		replaced.inode.decLinksLocked(ctx)
+		fs.decLinksLocked(ctx, replaced.inode)
 	}
-	oldParentDir.removeChildLocked(renamed)
-	newParentDir.insertChildLocked(renamed, newName)
+	fs.removeChildLocked(oldParentDir, renamed)
+	fs.insertChildLocked(newParentDir, renamed, newName)
 	toDecRef = vfsObj.CommitRenameReplaceDentry(ctx, &handle, &renamed.vfsd, replacedVFSD)
 	oldParentDir.inode.touchCMtime()
 	if oldParentDir != newParentDir {
 		if renamed.inode.isDir() {
 			// Move link for renamed's ".." entry
-			oldParentDir.inode.decLinksLocked(ctx)
-			newParentDir.inode.incLinksLocked()
+			fs.decLinksLocked(ctx, &oldParentDir.inode)
+			fs.incLinksLocked(&newParentDir.inode)
 			// Move renamed's reference to parent.
 			oldParentDir.inode.decRef(ctx)
 			newParentDir.inode.incRef()
@@ -835,7 +851,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		}
 	}()
 	defer fs.mu.Unlock()
-	parentDir, err := walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
+	parentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
 	if err != nil {
 		return err
 	}
@@ -877,14 +893,14 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	if err := vfsObj.PrepareDeleteDentry(mntns, &child.vfsd); err != nil {
 		return err
 	}
-	parentDir.removeChildLocked(child)
+	fs.removeChildLocked(parentDir, child)
 	// Linux sends the parent's IN_DELETE|IN_ISDIR at rmdir() time, but
 	// defers the child's IN_DELETE_SELF/IN_IGNORED until the last ref is
 	// dropped. decLinksLocked() may emit the child notifications
 	// immediately when no extra refs remain, so notify the parent after it.
-	child.inode.decLinksLocked(ctx)     // link for child/.
-	child.inode.decLinksLocked(ctx)     // link for child
-	parentDir.inode.decLinksLocked(ctx) // link for child/..
+	fs.decLinksLocked(ctx, child.inode)      // link for child/.
+	fs.decLinksLocked(ctx, child.inode)      // link for child
+	fs.decLinksLocked(ctx, &parentDir.inode) // link for child/..
 	parentDir.inode.watches.Notify(ctx, name, linux.IN_DELETE|linux.IN_ISDIR, 0, vfs.InodeEvent, true /* unlinked */)
 	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	parentDir.inode.touchCMtime()
@@ -894,7 +910,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 // SetStatAt implements vfs.FilesystemImpl.SetStatAt.
 func (fs *filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetStatOptions) error {
 	fs.mu.RLock()
-	d, err := resolveLocked(ctx, rp)
+	d, err := fs.resolveLocked(ctx, rp)
 	if err != nil {
 		fs.mu.RUnlock()
 		return err
@@ -920,7 +936,7 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 		fs.mu.RLock()
 		defer fs.mu.RUnlock()
 		var err error
-		d, err = resolveLocked(ctx, rp)
+		d, err = fs.resolveLocked(ctx, rp)
 		if err != nil {
 			return linux.Statx{}, err
 		}
@@ -935,7 +951,7 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linux.Statfs, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	if _, err := resolveLocked(ctx, rp); err != nil {
+	if _, err := fs.resolveLocked(ctx, rp); err != nil {
 		return linux.Statfs{}, err
 	}
 	return fs.statFS(), nil
@@ -943,26 +959,24 @@ func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linu
 
 // SymlinkAt implements vfs.FilesystemImpl.SymlinkAt.
 func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, target string) error {
-	return fs.doCreateAt(ctx, rp, false /* dir */, nil /* checkFirst */, func(parentDir *directory, name string) error {
+	return fs.doCreateAt(ctx, rp, false /* dir */, nil /* checkFirst */, func(parentDir *directory) (*dentry, error) {
 		if err := rp.CheckLandlockCreate(ctx, &parentDir.dentry.vfsd, linux.ModeSymlink); err != nil {
-			return err
+			return nil, err
 		}
 		// Linux allocates a page to store symlink targets that have length larger
 		// than shortSymlinkLen. Targets are just stored as string here, but simulate
 		// the page accounting for it. See mm/shmem.c:shmem_symlink().
 		if len(target) >= shortSymlinkLen {
 			if !fs.accountPages(1) {
-				return linuxerr.ENOSPC
+				return nil, linuxerr.ENOSPC
 			}
 		}
 		creds := rp.Credentials()
 		childInode, err := fs.newSymlink(creds.FilesystemKUID, creds.FilesystemKGID, 0777, target, parentDir)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		child := fs.newDentry(childInode)
-		parentDir.insertChildLocked(child, name)
-		return nil
+		return fs.newDentry(childInode), nil
 	})
 }
 
@@ -978,7 +992,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		}
 	}()
 	defer fs.mu.Unlock()
-	parentDir, err := walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
+	parentDir, err := fs.walkParentDirLocked(ctx, rp, rp.Start().Impl().(*dentry))
 	if err != nil {
 		return err
 	}
@@ -1024,8 +1038,8 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	// count of the child is decremented, or else the watches may be dropped
 	// before these events are added.
 	vfs.InotifyRemoveChild(ctx, &child.inode.watches, &parentDir.inode.watches, name)
-	parentDir.removeChildLocked(child)
-	child.inode.decLinksLocked(ctx)
+	fs.removeChildLocked(parentDir, child)
+	fs.decLinksLocked(ctx, child.inode)
 	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	parentDir.inode.touchCMtime()
 	return nil
@@ -1035,7 +1049,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 func (fs *filesystem) BoundEndpointAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.BoundEndpointOptions) (transport.BoundEndpoint, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	d, err := resolveLocked(ctx, rp)
+	d, err := fs.resolveLocked(ctx, rp)
 	if err != nil {
 		return nil, err
 	}
@@ -1057,7 +1071,7 @@ func (fs *filesystem) BoundEndpointAt(ctx context.Context, rp *vfs.ResolvingPath
 func (fs *filesystem) ListXattrAt(ctx context.Context, rp *vfs.ResolvingPath, size uint64) ([]string, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	d, err := resolveLocked(ctx, rp)
+	d, err := fs.resolveLocked(ctx, rp)
 	if err != nil {
 		return nil, err
 	}
@@ -1068,7 +1082,7 @@ func (fs *filesystem) ListXattrAt(ctx context.Context, rp *vfs.ResolvingPath, si
 func (fs *filesystem) GetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.GetXattrOptions) (string, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	d, err := resolveLocked(ctx, rp)
+	d, err := fs.resolveLocked(ctx, rp)
 	if err != nil {
 		return "", err
 	}
@@ -1078,7 +1092,7 @@ func (fs *filesystem) GetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 // SetXattrAt implements vfs.FilesystemImpl.SetXattrAt.
 func (fs *filesystem) SetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.SetXattrOptions) error {
 	fs.mu.RLock()
-	d, err := resolveLocked(ctx, rp)
+	d, err := fs.resolveLocked(ctx, rp)
 	if err != nil {
 		fs.mu.RUnlock()
 		return err
@@ -1096,7 +1110,7 @@ func (fs *filesystem) SetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 // RemoveXattrAt implements vfs.FilesystemImpl.RemoveXattrAt.
 func (fs *filesystem) RemoveXattrAt(ctx context.Context, rp *vfs.ResolvingPath, name string) error {
 	fs.mu.RLock()
-	d, err := resolveLocked(ctx, rp)
+	d, err := fs.resolveLocked(ctx, rp)
 	if err != nil {
 		fs.mu.RUnlock()
 		return err
@@ -1115,7 +1129,7 @@ func (fs *filesystem) RemoveXattrAt(ctx context.Context, rp *vfs.ResolvingPath, 
 func (fs *filesystem) GetPosixACLAt(ctx context.Context, rp *vfs.ResolvingPath, t vfs.ACLType) (*vfs.PosixACL, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	d, err := resolveLocked(ctx, rp)
+	d, err := fs.resolveLocked(ctx, rp)
 	if err != nil {
 		return nil, err
 	}
@@ -1134,7 +1148,7 @@ func (fs *filesystem) GetPosixACLAt(ctx context.Context, rp *vfs.ResolvingPath, 
 func (fs *filesystem) SetPosixACLAt(ctx context.Context, rp *vfs.ResolvingPath, t vfs.ACLType, acl *vfs.PosixACL, clearSGID bool) (*vfs.PosixACL, linux.FileMode, error) {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	d, err := resolveLocked(ctx, rp)
+	d, err := fs.resolveLocked(ctx, rp)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -1147,7 +1161,7 @@ func (fs *filesystem) PrependPath(ctx context.Context, vfsroot, vd vfs.VirtualDe
 	d := vd.Dentry().Impl().(*dentry)
 	if d.parent.Load() == nil {
 		fs.ancestryMu.Lock()
-		name := d.name
+		name := d.name // +checklocksignore=must be locked when reading name: d belongs to fs, whose ancestryMu is locked.
 		fs.ancestryMu.Unlock()
 		if name != "" {
 			// This file must have been created by
