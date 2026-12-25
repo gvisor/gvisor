@@ -114,6 +114,18 @@ func (a *atomicAddressSpace) get() *addressSpace {
 	return (*addressSpace)(atomic.LoadPointer(&a.pointer))
 }
 
+// vCPUStateOffset is the byte offset of the lower 32 state bits within
+// vCPU.state. gVisor's KVM platform only supports little-endian amd64 and
+// arm64, so the lower 32 bits sit at offset 0.
+const vCPUStateOffset uintptr = 0
+
+// stateLower returns a pointer to the lower 32 bits of c.state for futex ops.
+//
+//go:nosplit
+func (c *vCPU) stateLower() *uint32 {
+	return (*uint32)(unsafe.Pointer(uintptr(unsafe.Pointer(&c.state)) + vCPUStateOffset))
+}
+
 // notify notifies that the vCPU has transitioned modes.
 //
 // This may be called by a signal handler and therefore throws on error.
@@ -122,7 +134,7 @@ func (a *atomicAddressSpace) get() *addressSpace {
 func (c *vCPU) notify() {
 	errno := hostsyscall.RawSyscallErrno( // escapes: no.
 		unix.SYS_FUTEX,
-		uintptr(unsafe.Pointer(&c.state)),
+		uintptr(unsafe.Pointer(c.stateLower())),
 		linux.FUTEX_WAKE|linux.FUTEX_PRIVATE_FLAG,
 		// Number of waiters.
 		math.MaxInt32)
@@ -137,12 +149,12 @@ func (c *vCPU) notify() {
 // appropriate action to cause a transition (e.g. interrupt injection).
 //
 // This panics on error.
-func (c *vCPU) waitUntilNot(state uint32) {
+func (c *vCPU) waitUntilNot(state uint64) {
 	_, _, errno := unix.Syscall6(
 		unix.SYS_FUTEX,
-		uintptr(unsafe.Pointer(&c.state)),
+		uintptr(unsafe.Pointer(c.stateLower())),
 		linux.FUTEX_WAIT|linux.FUTEX_PRIVATE_FLAG,
-		uintptr(state),
+		uintptr(uint32(state)),
 		0, 0, 0)
 	if errno != 0 && errno != unix.EINTR && errno != unix.EAGAIN {
 		panic("futex wait error")
