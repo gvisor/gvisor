@@ -17,6 +17,7 @@ package kernel
 import (
 	"context"
 
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
@@ -75,6 +76,16 @@ func (t *Task) saveFsContext() *FSContext {
 // loadFsContext is invoked by stateify.
 func (t *Task) loadFsContext(_ context.Context, fsContext *FSContext) {
 	t.fsContext.Store(fsContext)
+}
+
+// saveCreds is invoked by stateify.
+func (t *Task) saveCreds() *auth.Credentials {
+	return t.creds.Load()
+}
+
+// loadCreds is invoked by stateify.
+func (t *Task) loadCreds(_ context.Context, creds *auth.Credentials) {
+	t.creds.Store(creds)
 }
 
 // saveAppCPUClockLast is invoked by stateify.

@@ -18,6 +18,8 @@
 package futex
 
 import (
+	"sync/atomic"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -227,7 +229,7 @@ type Waiter struct {
 
 	// bucket is the bucket this waiter is queued in. If bucket is nil, the
 	// waiter is not waiting and is not in any bucket.
-	bucket AtomicPtrBucket
+	bucket atomic.Pointer[bucket]
 
 	// C is sent to when the Waiter is woken.
 	C chan struct{}
