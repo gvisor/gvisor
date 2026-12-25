@@ -135,6 +135,12 @@ func futexLockPI(t *kernel.Task, ts linux.Timespec, forever bool, addr hostarch.
 	}
 
 	t.Futex().WaitComplete(w, t)
+	if len(w.C) != 0 {
+		// A wake still pending after WaitComplete means UnlockPI made t the
+		// owner even though an interrupt or the timeout ended the Block, so
+		// the lock is held.
+		return nil
+	}
 	return linuxerr.ConvertIntr(err, linuxerr.ERESTARTSYS)
 }
 

@@ -50,6 +50,7 @@
 #include "test/util/memory_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
+#include "test/util/signal_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -849,6 +850,104 @@ TEST_P(PrivateAndSharedFutexTest, PIWaiters) {
               SyscallFailsWithErrno(EINVAL));
   EXPECT_THAT(futex_wake(is_priv, &a, 1), SyscallFailsWithErrno(EINVAL));
   ASSERT_THAT(futex_unlock_pi(is_priv, &a), SyscallSucceeds());
+}
+
+// A waiter whose FUTEX_LOCK_PI is interrupted by a signal while
+// FUTEX_UNLOCK_PI hands it the lock owns the lock when the call returns,
+// rather than restarting and failing with EDEADLK.
+TEST_P(PrivateAndSharedFutexTest, PIHandoffToInterruptedWaiter) {
+  DisableSave ds;  // Too many syscalls.
+
+  struct sigaction sa = {};
+  sa.sa_handler = +[](int) {};
+  sa.sa_flags = SA_RESTART;
+  const auto restore_sa =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+
+  const bool is_priv = IsPrivate();
+  for (int i = 0; i < 1000 && !HasFailure(); ++i) {
+    std::atomic<int> a(0);
+    std::atomic<bool> locked(false);
+    std::atomic<bool> go(false);
+    // The owner unlocks after a delay that sweeps across the signal's
+    // delivery, so some iterations hand the lock to an interrupted waiter.
+    const int delay = (i % 50) * 100;
+    ScopedThread owner([is_priv, delay, &a, &locked, &go] {
+      EXPECT_THAT(futex_lock_pi(is_priv, &a), SyscallSucceeds());
+      locked.store(true);
+      while (!go.load()) {
+      }
+      for (volatile int j = 0; j < delay; ++j) {
+      }
+      EXPECT_THAT(futex_unlock_pi(is_priv, &a), SyscallSucceeds());
+    });
+    while (!locked.load()) {
+    }
+    std::atomic<pid_t> waiter_tid(0);
+    std::atomic<bool> signaled(false);
+    ScopedThread waiter([is_priv, &a, &waiter_tid, &signaled] {
+      waiter_tid.store(gettid());
+      EXPECT_THAT(futex_lock_pi(is_priv, &a), SyscallSucceeds());
+      EXPECT_EQ(a.load() & FUTEX_TID_MASK, gettid());
+      // Stay alive until the signal is sent.
+      while (!signaled.load()) {
+      }
+      EXPECT_THAT(futex_unlock_pi(is_priv, &a), SyscallSucceeds());
+    });
+
+    // The waiter sets FUTEX_WAITERS when it queues.
+    const absl::Time deadline = absl::Now() + absl::Seconds(5);
+    while (!(a.load() & FUTEX_WAITERS) && absl::Now() < deadline) {
+      sched_yield();
+    }
+    EXPECT_TRUE(a.load() & FUTEX_WAITERS);
+    go.store(true);
+    EXPECT_THAT(syscall(SYS_tgkill, getpid(), waiter_tid.load(), SIGUSR1),
+                SyscallSucceeds());
+    signaled.store(true);
+  }
+}
+
+// A waiter whose FUTEX_LOCK_PI times out while FUTEX_UNLOCK_PI hands it the
+// lock owns the lock when the call returns, and a waiter that gets ETIMEDOUT
+// does not own it.
+TEST_P(PrivateAndSharedFutexTest, PIHandoffAtTimeout) {
+  DisableSave ds;  // Too many syscalls.
+
+  const bool is_priv = IsPrivate();
+  const int op = FUTEX_LOCK_PI | PrivateFlag();
+  for (int i = 0; i < 2000 && !HasFailure(); ++i) {
+    std::atomic<int> a(0);
+    ASSERT_THAT(futex_lock_pi(is_priv, &a), SyscallSucceeds());
+    const absl::Time deadline = absl::Now() + absl::Milliseconds(2);
+    ScopedThread waiter([is_priv, op, deadline, &a] {
+      const struct timespec ts = absl::ToTimespec(deadline);
+      const int ret = syscall(SYS_futex, &a, op, nullptr, &ts);
+      const int err = errno;
+      const bool owner = (a.load() & FUTEX_TID_MASK) == gettid();
+      if (ret == 0) {
+        EXPECT_TRUE(owner);
+      } else {
+        EXPECT_EQ(err, ETIMEDOUT);
+        EXPECT_FALSE(owner);
+      }
+      if (owner) {
+        EXPECT_THAT(futex_unlock_pi(is_priv, &a), SyscallSucceeds());
+      }
+    });
+
+    // The waiter sets FUTEX_WAITERS when it queues.
+    while (!(a.load() & FUTEX_WAITERS) && absl::Now() < deadline) {
+      sched_yield();
+    }
+    // Unlock at an offset swept from 100 us before to 95 us after the
+    // waiter's deadline.
+    const absl::Time unlock_at =
+        deadline + absl::Microseconds((i % 40 - 20) * 5);
+    while (absl::Now() < unlock_at) {
+    }
+    EXPECT_THAT(futex_unlock_pi(is_priv, &a), SyscallSucceeds());
+  }
 }
 
 TEST_P(PrivateAndSharedFutexTest, PITryLock) {
