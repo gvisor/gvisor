@@ -16,14 +16,15 @@ package cgroup2fs
 
 // Lock order:
 //
-// kernfs.filesystem.mu
-//   cgroup2fs.filesystem.treeMu
-//     kernfs.OrderedChildren.mu
-//     kernel.TaskSet.mu
-//       cgroup2fs.filesystem.tasksMu
-//         kernel.SignalHandlers.mu
-//           kernel.CgroupRegistry.mu
-//         kernel.Task.cgroup2Mu
+// kernel.Kernel.extMu
+//   kernfs.filesystem.mu
+//     cgroup2fs.filesystem.treeMu
+//       kernfs.OrderedChildren.mu
+//       kernel.TaskSet.mu
+//         cgroup2fs.filesystem.tasksMu
+//           kernel.SignalHandlers.mu
+//             kernel.CgroupRegistry.mu
+//           kernel.Task.cgroup2Mu
 //
 // The treeMu is an analogue to the kernel's cgroup_mutex, whereas
 // tasksMu is an analogue to the kernel's css_set_lock. The former
@@ -743,17 +744,26 @@ func (c *cgroup) Exit(ctx context.Context, t *kernel.Task) {
 	}
 }
 
+// canAcceptTaskLocked returns nil if c has not been deleted and satisfies the
+// no-internal-processes rule.
+// +checklocksread:c.fs.treeMu
+func (c *cgroup) canAcceptTaskLocked() error {
+	if c.deleted.Load() {
+		return linuxerr.ENOENT
+	}
+	if c.parent != nil && c.hasControllersEnabledLocked() {
+		return linuxerr.EBUSY
+	}
+	return nil
+}
+
 // CanCloneInto implements kernel.Cgroup2.CanCloneInto.
 // It is used to check permissions for CLONE_CGROUP_INTO. ns is the forking
 // task's cgroup namespace.
 // +checklocksread:c.fs.treeMu
 func (c *cgroup) CanCloneInto(ctx context.Context, creds *auth.Credentials, ns *kernel.CgroupNamespace) error {
-	if c.deleted.Load() {
-		return linuxerr.ENOENT
-	}
-
-	if c.parent != nil && c.hasControllersEnabledLocked() {
-		return linuxerr.EBUSY
+	if err := c.canAcceptTaskLocked(); err != nil {
+		return err
 	}
 
 	inode, err := c.OrderedChildren.Lookup(ctx, "cgroup.procs")
@@ -1262,7 +1272,9 @@ func (c *cgroup) setSubtreeControl(ctx context.Context, enable []kernel.Cgroup2C
 // kill() handles writes to cgroup.kill.
 func (c *cgroup) kill(ctx context.Context) error {
 	// cgroup-v2.rst says: "Killing a cgroup tree will deal with concurrent forks appropriately and
-	// is protected against migrations."
+	// is protected against migrations." Taking treeMu exclusively also serializes
+	// cgroup.kill against TaskSet.newTask callers that hold treeMu for reading
+	// through commitCgroupV2.
 	c.fs.treeMu.Lock()
 	defer c.fs.treeMu.Unlock()
 	if c.deleted.Load() {

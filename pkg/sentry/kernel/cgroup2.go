@@ -162,6 +162,16 @@ type Cgroup2FS interface {
 	// RUnlockTree is the inverse of RLockTree.
 	RUnlockTree()
 
+	// CanAcceptTaskLocked returns nil if cg belongs to this filesystem, has
+	// not been deleted, and satisfies the no-internal-processes rule. It
+	// returns EINVAL if cg is nil or does not belong to this filesystem,
+	// ENOENT if cg has been deleted, and EBUSY if cg is a non-root cgroup
+	// with subtree controllers enabled.
+	//
+	// Preconditions: Caller must hold the cgroup2 tree lock via RLockTree or
+	// LockTree.
+	CanAcceptTaskLocked(cg Cgroup2) error
+
 	// StealControllerLocked transfers ownership of the controller
 	// away from the v2 hierarchy if a v1 hierarchy mounts it. Callers
 	// must have called LockTree, and must not hold CgroupRegistry.mu:
