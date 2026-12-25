@@ -14,18 +14,21 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <string>
 #include <tuple>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/file_time_util.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -72,20 +75,16 @@ void CheckTimes(const TempPath& path, std::function<void()> fn,
   absl::Time atime, mtime, ctime;
   std::tie(atime, mtime, ctime) = GetTime(path);
 
-  // FIXME(b/132819225): gVisor filesystem timestamps inconsistently use the
-  // internal or host clock, which may diverge slightly. Allow some slack on
-  // times to account for the difference.
-  //
-  // Here we sleep for 1s so that initial creation of path doesn't fall within
-  // the before slack window.
-  absl::SleepFor(absl::Seconds(1));
-
-  const absl::Time before = absl::Now() - absl::Seconds(1);
+  // Wait, so that a time that fn changes is later than all the old times.
+  const std::string tmpdir = GetAbsoluteTestTmpdir();
+  const absl::Time before = ASSERT_NO_ERRNO_AND_VALUE(
+      WaitForFileTimeAfter(tmpdir, std::max({atime, mtime, ctime})));
 
   // Perform the op.
   fn();
 
-  const absl::Time after = absl::Now() + absl::Seconds(1);
+  const absl::Time after =
+      ASSERT_NO_ERRNO_AND_VALUE(FileTimeNow(tmpdir)) + FileTimeSlack();
 
   absl::Time atime2, mtime2, ctime2;
   std::tie(atime2, mtime2, ctime2) = GetTime(path);
@@ -115,16 +114,29 @@ void CheckTimes(const TempPath& path, std::function<void()> fn,
   }
 }
 
+absl::Time ClockTime(clockid_t clock) {
+  struct timespec ts;
+  EXPECT_THAT(clock_gettime(clock, &ts), SyscallSucceeds());
+  return absl::TimeFromTimespec(ts);
+}
+
 // File creation time is reflected in atime, mtime, and ctime.
 TEST(StatTimesTest, FileCreation) {
   const DisableSave ds;  // Timing-related test.
 
-  // Get a time for when the file is created.
-  //
-  // FIXME(b/132819225): See above.
-  const absl::Time before = absl::Now() - absl::Seconds(1);
+  // In gVisor, the times can come from the host. The clock of the Sentry
+  // differs slightly from the clock of the host, and the coarse clock of the
+  // host is late if its timer interrupt is late. The margin is much larger than
+  // both. It only makes sure that the times come from a realtime clock.
+  const absl::Duration margin =
+      IsRunningOnGvisor() ? absl::Hours(1) : absl::ZeroDuration();
+
+  // Linux takes the times from the coarse clock, or from the precise clock if
+  // the file system has fine-grained times. The coarse clock is never ahead of
+  // the precise clock.
+  const absl::Time before = ClockTime(CLOCK_REALTIME_COARSE) - margin;
   const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
-  const absl::Time after = absl::Now() + absl::Seconds(1);
+  const absl::Time after = ClockTime(CLOCK_REALTIME) + margin;
 
   absl::Time atime, mtime, ctime;
   std::tie(atime, mtime, ctime) = GetTime(file);

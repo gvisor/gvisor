@@ -151,6 +151,11 @@ class RawSocketTest : public ::testing::TestWithParam<std::tuple<int, int>> {
 
   // The loopback address.
   struct sockaddr_storage addr_;
+
+  // For UDP tests, a socket that is bound to the loopback address, and its
+  // port.
+  FileDescriptor udp_socket_;
+  uint16_t udp_port_ = 0;
 };
 
 void RawSocketTest::SetUp() {
@@ -170,6 +175,18 @@ void RawSocketTest::SetUp() {
     struct sockaddr_in6* sin6 = reinterpret_cast<struct sockaddr_in6*>(&addr_);
     sin6->sin6_family = AF_INET6;
     sin6->sin6_addr = in6addr_loopback;
+  }
+
+  if (Protocol() == IPPROTO_UDP) {
+    udp_socket_ =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(Family(), SOCK_DGRAM, IPPROTO_UDP));
+    ASSERT_THAT(bind(udp_socket_.get(), AsSockAddr(&addr_), AddrLen()),
+                SyscallSucceeds());
+    struct sockaddr_storage bound;
+    socklen_t bound_len = sizeof(bound);
+    ASSERT_THAT(getsockname(udp_socket_.get(), AsSockAddr(&bound), &bound_len),
+                SyscallSucceeds());
+    udp_port_ = Port(AsSockAddr(&bound));
   }
 }
 
@@ -679,7 +696,7 @@ TEST_P(RawSocketTest, SetSocketSendBuf) {
   ASSERT_EQ(quarter_sz, val);
 }
 
-void randomizePacket(char* buf, size_t len, int proto) {
+void randomizePacket(char* buf, size_t len, int proto, uint16_t udp_port) {
   RandomizeBuffer(buf, len);
   // When testing with TCP sockets, ensure the RST flag is set. This is to
   // prevent the TCP stack from generating RSTs packets for unknown endpoints.
@@ -692,6 +709,9 @@ void randomizePacket(char* buf, size_t len, int proto) {
   if (proto == IPPROTO_UDP && len >= sizeof(udphdr)) {
     udphdr* udp = reinterpret_cast<udphdr*>(buf);
     udp->len = htons(len);
+    // The random checksum can be valid. A valid packet to an unused port causes
+    // an ICMP error, which a connected raw socket reports in place of data.
+    udp->dest = htons(udp_port);
   }
 }
 
@@ -720,7 +740,7 @@ TEST_P(RawSocketTest, RecvBufLimitsEmptyRecvBuffer) {
   {
     // Send data of size min and verify that it's received.
     std::vector<char> buf(min);
-    randomizePacket(buf.data(), buf.size(), Protocol());
+    randomizePacket(buf.data(), buf.size(), Protocol(), udp_port_);
     ASSERT_NO_FATAL_FAILURE(SendBuf(buf.data(), buf.size()));
 
     // Receive the packet and make sure it's identical.
@@ -734,7 +754,7 @@ TEST_P(RawSocketTest, RecvBufLimitsEmptyRecvBuffer) {
     // Netstack accept a dgram that exceeds rcvBuf limits if the receive buffer
     // is currently empty.
     std::vector<char> buf(min + 1);
-    randomizePacket(buf.data(), buf.size(), Protocol());
+    randomizePacket(buf.data(), buf.size(), Protocol(), udp_port_);
     ASSERT_NO_FATAL_FAILURE(SendBuf(buf.data(), buf.size()));
     // Receive the packet and make sure it's identical.
     std::vector<char> recv_buf(buf.size() + HdrLen());
@@ -787,7 +807,7 @@ TEST_P(RawSocketTest, RecvBufLimits) {
 
   {
     std::vector<char> buf(min);
-    randomizePacket(buf.data(), buf.size(), Protocol());
+    randomizePacket(buf.data(), buf.size(), Protocol(), udp_port_);
 
     ASSERT_NO_FATAL_FAILURE(SendBuf(buf.data(), buf.size()));
     ASSERT_NO_FATAL_FAILURE(SendBuf(buf.data(), buf.size()));

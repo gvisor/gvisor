@@ -32,10 +32,10 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/file_time_util.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/mount_util.h"
@@ -846,7 +846,8 @@ TEST_P(PosixACLTest, SetACLUpdatesCTime) {
       Ent(kMask, kR, kUndef),
       Ent(kOther, kR, kUndef),
   });
-  absl::SleepFor(absl::Milliseconds(10));
+  ASSERT_NO_ERRNO(
+      WaitForFileTimeAfter(Dirname(file_), absl::TimeFromTimespec(old_ctime)));
   ASSERT_THAT(setxattr(file_.c_str(), kAccessACL, acl.data(), acl.size(), 0),
               SyscallSucceeds());
 
@@ -873,7 +874,8 @@ TEST_P(PosixACLTest, RemoveACLUpdatesCTime) {
   struct timespec old_ctime = st.st_ctim;
 
   // Remove the ACL
-  absl::SleepFor(absl::Milliseconds(10));
+  ASSERT_NO_ERRNO(
+      WaitForFileTimeAfter(Dirname(file_), absl::TimeFromTimespec(old_ctime)));
   ASSERT_THAT(removexattr(file_.c_str(), kAccessACL), SyscallSucceeds());
 
   // Fetch the new ctime
