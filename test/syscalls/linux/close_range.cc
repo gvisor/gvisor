@@ -410,7 +410,7 @@ TEST_F(CloseRangeTest, ConcurrentCalls) {
   const int num_files_in_range = 10;
   const unsigned int flags = CLOSE_RANGE_UNSHARE;
   const int num_threads = 100;
-  std::unique_ptr<ScopedThread> threads[num_threads];
+  std::unique_ptr<ScopedThread<>> threads[num_threads];
 
   CreateFiles(num_files_in_range);
   OpenFilesRdwr();
@@ -427,9 +427,9 @@ TEST_F(CloseRangeTest, ConcurrentCalls) {
 
   for (int i = 0; i < num_threads; i++) {
     if (i % 2 == 0) {
-      threads[i] = std::make_unique<ScopedThread>(cr_call);
+      threads[i] = std::make_unique<ScopedThread<>>(cr_call);
     } else {
-      threads[i] = std::make_unique<ScopedThread>(open_file_call);
+      threads[i] = std::make_unique<ScopedThread<>>(open_file_call);
     }
   }
 }

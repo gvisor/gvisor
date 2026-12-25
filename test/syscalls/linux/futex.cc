@@ -351,10 +351,10 @@ TEST_P(PrivateAndSharedFutexTest, WakeAll) {
 
   DisableSave ds;
   constexpr int kThreads = 5;
-  std::vector<std::unique_ptr<ScopedThread>> threads;
+  std::vector<std::unique_ptr<ScopedThread<>>> threads;
   threads.reserve(kThreads);
   for (int i = 0; i < kThreads; i++) {
-    threads.push_back(std::make_unique<ScopedThread>([&] {
+    threads.push_back(std::make_unique<ScopedThread<>>([&] {
       EXPECT_THAT(futex_wait(IsPrivate(), &a, kInitialValue),
                   SyscallSucceeds());
     }));
@@ -375,7 +375,7 @@ TEST_P(PrivateAndSharedFutexTest, WakeSome) {
   constexpr int kWokenThreads = 3;
   static_assert(kWokenThreads < kThreads,
                 "can't wake more threads than are created");
-  std::vector<std::unique_ptr<ScopedThread>> threads;
+  std::vector<std::unique_ptr<ScopedThread<>>> threads;
   threads.reserve(kThreads);
   std::vector<int> rets;
   rets.reserve(kThreads);
@@ -386,7 +386,7 @@ TEST_P(PrivateAndSharedFutexTest, WakeSome) {
     errs.push_back(0);
   }
   for (int i = 0; i < kThreads; i++) {
-    threads.push_back(std::make_unique<ScopedThread>([&, i] {
+    threads.push_back(std::make_unique<ScopedThread<>>([&, i] {
       rets[i] =
           futex_wait(IsPrivate(), &a, kInitialValue, kIneffectiveWakeTimeout);
       errs[i] = errno;
@@ -804,9 +804,9 @@ TEST_P(PrivateAndSharedFutexTest, PIConcurrency) {
   std::atomic<int> a(0);
   const bool is_priv = IsPrivate();
 
-  std::unique_ptr<ScopedThread> threads[100];
+  std::unique_ptr<ScopedThread<>> threads[100];
   for (size_t i = 0; i < std::size(threads); ++i) {
-    threads[i] = std::make_unique<ScopedThread>([is_priv, &a] {
+    threads[i] = std::make_unique<ScopedThread<>>([is_priv, &a] {
       for (size_t j = 0; j < 10; ++j) {
         ASSERT_THAT(futex_lock_pi(is_priv, &a), SyscallSucceeds());
         EXPECT_EQ(a.load() & FUTEX_TID_MASK, gettid());
@@ -906,9 +906,9 @@ TEST_P(PrivateAndSharedFutexTest, PITryLockConcurrency) {
   std::atomic<int> a(0);
   const bool is_priv = IsPrivate();
 
-  std::unique_ptr<ScopedThread> threads[10];
+  std::unique_ptr<ScopedThread<>> threads[10];
   for (size_t i = 0; i < std::size(threads); ++i) {
-    threads[i] = std::make_unique<ScopedThread>([is_priv, &a] {
+    threads[i] = std::make_unique<ScopedThread<>>([is_priv, &a] {
       for (size_t j = 0; j < 10;) {
         if (futex_trylock_pi(is_priv, &a) == 0) {
           ++j;

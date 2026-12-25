@@ -384,9 +384,10 @@ TEST(SemaphoreTest, SemOpRandom) {
   bool done = false;  // Tells waiters to stop after signal threads are done.
 
   // These threads will wait in a loop.
-  std::unique_ptr<ScopedThread> decs[5];
+  std::unique_ptr<ScopedThread<>> decs[5];
   for (auto& dec : decs) {
-    dec = std::make_unique<ScopedThread>([&sem, &mutex, &count, &seed, &done] {
+    dec = std::make_unique<ScopedThread<>>([&sem, &mutex, &count, &seed,
+                                            &done] {
       for (size_t i = 0; i < 500; ++i) {
         int16_t val;
         {
@@ -406,9 +407,9 @@ TEST(SemaphoreTest, SemOpRandom) {
   }
 
   // These threads will wait for zero in a loop.
-  std::unique_ptr<ScopedThread> zeros[5];
+  std::unique_ptr<ScopedThread<>> zeros[5];
   for (auto& zero : zeros) {
-    zero = std::make_unique<ScopedThread>([&sem, &mutex, &done] {
+    zero = std::make_unique<ScopedThread<>>([&sem, &mutex, &done] {
       for (size_t i = 0; i < 500; ++i) {
         {
           absl::MutexLock l(mutex);
@@ -425,9 +426,9 @@ TEST(SemaphoreTest, SemOpRandom) {
   }
 
   // These threads will signal in a loop.
-  std::unique_ptr<ScopedThread> incs[5];
+  std::unique_ptr<ScopedThread<>> incs[5];
   for (auto& inc : incs) {
-    inc = std::make_unique<ScopedThread>([&sem, &mutex, &count, &seed] {
+    inc = std::make_unique<ScopedThread<>>([&sem, &mutex, &count, &seed] {
       for (size_t i = 0; i < 500; ++i) {
         int16_t val;
         {

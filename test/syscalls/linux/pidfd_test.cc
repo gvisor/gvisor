@@ -1096,7 +1096,7 @@ TEST(PidfdTest, PidfdThreadTracksSingleThread) {
   std::atomic<bool> stop_sibling{false};
   std::atomic<pid_t> tid{-1};
 
-  auto t = std::make_unique<ScopedThread>([&]() {
+  auto t = std::make_unique<ScopedThread<>>([&]() {
     tid.store(syscall(SYS_gettid));
     while (!stop_sibling.load()) {
       sched_yield();
@@ -1437,10 +1437,10 @@ TEST(PidfdTest, SendSignalToStartingTaskRace) {
   // These threads will try to race with clone(CLONE_PIDFD)
   // to get at the pidfd FD before the corresponding task is
   // fully initialized.
-  std::unique_ptr<ScopedThread> signallers[4];
+  std::unique_ptr<ScopedThread<>> signallers[4];
   for (int i = 0; i < 4; ++i) {
-    signallers[i] =
-        std::make_unique<ScopedThread>([&shared_pidfd, &stop_signal_thread]() {
+    signallers[i] = std::make_unique<ScopedThread<>>(
+        [&shared_pidfd, &stop_signal_thread]() {
           while (!stop_signal_thread.load(std::memory_order_relaxed)) {
             int fd = shared_pidfd.load(std::memory_order_relaxed);
             if (fd != -1) {

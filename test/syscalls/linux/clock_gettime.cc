@@ -71,7 +71,7 @@ TEST(ClockGettime, CputimeId) {
   int64_t start = clock_gettime_nsecs(CLOCK_PROCESS_CPUTIME_ID);
 
   // Create a kNumThreads threads.
-  std::list<ScopedThread> threads;
+  std::list<ScopedThread<>> threads;
   for (int i = 0; i < kNumThreads; i++) {
     threads.emplace_back(
         [spin_time] { spin_ns(absl::ToInt64Nanoseconds(spin_time)); });
