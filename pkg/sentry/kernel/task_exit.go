@@ -341,6 +341,11 @@ func (*runExitMain) execute(t *Task) taskRunState {
 	t.unstopVforkParent()
 
 	t.FSContext().DecRef(t)
+	// Release the controlling terminal before the files. If the exit closes
+	// the last PTY master, the hangup then finds no session to signal.
+	if lastExiter {
+		t.tg.releaseTTYAtExit(t)
+	}
 	t.fdTable.DecRef(t)
 
 	// Detach task from all cgroups. This must happen before potentially the

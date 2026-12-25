@@ -202,16 +202,17 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 	case linux.TIOCSWINSZ:
 		return 0, mfd.t.ld.setWindowSize(t, args)
 	case linux.TIOCSCTTY:
-		// Make the given terminal the controlling terminal of the
-		// calling process.
+		// Make the replica the controlling terminal of the calling
+		// process.
 		steal := args[2].Int() == 1
-		return 0, t.ThreadGroup().SetControllingTTY(ctx, mfd.t.masterKTTY, steal, mfd.vfsfd.IsReadable())
+		return 0, t.ThreadGroup().SetControllingTTY(ctx, mfd.t.replicaKTTY, steal, mfd.vfsfd.IsReadable())
 	case linux.TIOCNOTTY:
-		// Release this process's controlling terminal.
-		return 0, t.ThreadGroup().ReleaseControllingTTY(ctx, mfd.t.masterKTTY)
+		// The master is never the controlling terminal.
+		return 0, linuxerr.ENOTTY
 	case linux.TIOCGPGRP:
-		// Get the foreground process group id.
-		pgid, err := t.ThreadGroup().ForegroundProcessGroupID(mfd.t.masterKTTY)
+		// Get the foreground process group id of the replica, which does
+		// not have to be the controlling terminal of the caller.
+		pgid, err := t.ThreadGroup().ForegroundProcessGroupID(mfd.t.replicaKTTY, false /* requireCtty */)
 		if err != nil {
 			return 0, err
 		}
@@ -224,7 +225,7 @@ func (mfd *masterFileDescription) Ioctl(ctx context.Context, io usermem.IO, sysn
 		if _, err := pgid.CopyIn(t, args[2].Pointer()); err != nil {
 			return 0, err
 		}
-		return 0, t.ThreadGroup().SetForegroundProcessGroupID(ctx, mfd.t.masterKTTY, kernel.ProcessGroupID(pgid))
+		return 0, t.ThreadGroup().SetForegroundProcessGroupID(ctx, mfd.t.replicaKTTY, kernel.ProcessGroupID(pgid))
 	case linux.TIOCGSID:
 		// Get the session id. N.B. TIOCGSID on the master returns the
 		// session of the replica end, and does not require the caller
