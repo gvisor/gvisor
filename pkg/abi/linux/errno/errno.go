@@ -179,6 +179,10 @@ const (
 	// user handler, and restarted otherwise.
 	ERESTARTNOHAND = 514
 
+	// ENOIOCTLCMD is returned internally by an ioctl handler to indicate that
+	// the ioctl command is not supported; ioctl(2) converts it to ENOTTY.
+	ENOIOCTLCMD = 515
+
 	// ERESTART_RESTARTBLOCK is returned by an interrupted syscall to indicate
 	// that it should be restarted using a custom function. The interrupted
 	// syscall must register a custom restart function by calling

@@ -105,6 +105,14 @@ type Request struct {
 	// killed before the request has been read by the server. Analogous to
 	// Linux's FR_FORCE.
 	force bool
+	// minReplyLen and maxReplyLen bound the allowed reply length in bytes,
+	// including FUSEHeaderOut, when maxReplyLen is non-zero: non-error replies
+	// must be in [minReplyLen, maxReplyLen] and error replies must be
+	// header-only. Zero maxReplyLen disables the check (minReplyLen has no
+	// effect unless maxReplyLen is set). Enforced by connection.write (the
+	// /dev/fuse device path) only.
+	minReplyLen uint32
+	maxReplyLen uint32
 }
 
 // newInterruptRequest creates a FUSE_INTERRUPT request for the request with
@@ -169,6 +177,10 @@ type futureResponse struct {
 	// unique is the unique ID of the corresponding request.
 	unique linux.FUSEOpID
 
+	// See Request.minReplyLen and Request.maxReplyLen.
+	minReplyLen uint32
+	maxReplyLen uint32
+
 	// If this request is async.
 	async bool
 
@@ -196,11 +208,24 @@ type futureResponse struct {
 // newFutureResponse creates a future response to a FUSE request.
 func newFutureResponse(req *Request) *futureResponse {
 	return &futureResponse{
-		opcode: req.hdr.Opcode,
-		ch:     make(chan struct{}),
-		unique: req.id,
-		async:  req.async,
+		opcode:      req.hdr.Opcode,
+		ch:          make(chan struct{}),
+		unique:      req.id,
+		async:       req.async,
+		minReplyLen: req.minReplyLen,
+		maxReplyLen: req.maxReplyLen,
 	}
+}
+
+// validReplyLen reports whether hdr.Len satisfies the reply-length bounds on f.
+func (f *futureResponse) validReplyLen(hdr *linux.FUSEHeaderOut) bool {
+	if f.maxReplyLen == 0 {
+		return true
+	}
+	if hdr.Error != 0 {
+		return hdr.Len == linux.SizeOfFUSEHeaderOut
+	}
+	return hdr.Len >= f.minReplyLen && hdr.Len <= f.maxReplyLen
 }
 
 // resolve blocks the task until the server responds to its corresponding request,

@@ -67,6 +67,7 @@ go_library(
         "inode.go",
         "inode_connection.go",
         "inode_refs.go",
+        "ioctl.go",
         "read_write.go",
         "register.go",
         "regular_file.go",
@@ -79,6 +80,7 @@ go_library(
     visibility = ["//pkg/sentry:internal"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/abi/linux/errno",
         "//pkg/atomicbitops",
         "//pkg/context",
         "//pkg/errors/linuxerr",
@@ -114,6 +116,7 @@ go_test(
         "host_connection_integration_test.go",
         "host_connection_test.go",
         "interrupt_test.go",
+        "ioctl_test.go",
         "read_write_test.go",
         "utils_test.go",
         "xattr_test.go",
@@ -121,6 +124,7 @@ go_test(
     embed = [":fuse"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/abi/linux/errno",
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/fspath",
