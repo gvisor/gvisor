@@ -23,6 +23,13 @@ Values under `[runsc_config]` can be used to set arbitrary flags to runsc.
 `flag = "value"` is converted to `--flag="value"` when runsc is invoked. Run
 `runsc flags` so see which flags are available
 
+On a host using cgroup v2, set the top-level `shim_cgroup` option to an
+existing group, such as `"/services/shims"`. Place that group outside the
+CRI service's unit if the shim must survive a restart of the service. A single
+name such as `"shim"` selects a sibling of the workload group under its pod.
+The operator must create that group before starting the pod. On a legacy or
+hybrid hierarchy, setting this option makes task creation fail.
+
 Next, containerd needs to be configured to send the configuration file to the
 shim.
 
