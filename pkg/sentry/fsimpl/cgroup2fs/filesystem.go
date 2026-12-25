@@ -162,7 +162,8 @@ func (fs *filesystem) MountRootPath(ctx context.Context, vd vfs.VirtualDentry) s
 // NewInternalMount returns a disconnected mount of the cgroup2fs singleton,
 // rooted at the true root of the hierarchy, for use by the sentry control
 // plane (e.g. to create per-container cgroups). The caller owns the returned
-// mount reference.
+// mount reference. An owner that is not saved must drop it before a checkpoint,
+// because the mount's references on the filesystem are saved.
 func NewInternalMount(k *kernel.Kernel) *vfs.Mount {
 	fs := k.Cgroup2FS().(*filesystem)
 	fs.mounted.Store(1)
@@ -180,18 +181,16 @@ func SetNSDelegate(k *kernel.Kernel, v bool) {
 	k.Cgroup2FS().(*filesystem).nsDelegate.Store(v)
 }
 
-// InitHierarchy initializes sandbox-wide cgroup2 state: creates an internal
-// mount of the cgroup2fs singleton, sets nsdelegate, and enables all supported
-// controllers for child cgroups in root's subtree_control. The caller owns the
-// returned mount reference.
-func InitHierarchy(ctx context.Context, k *kernel.Kernel) (*vfs.Mount, error) {
-	cg2Mount := NewInternalMount(k)
+// InitHierarchy initializes sandbox-wide cgroup2 state: marks the cgroup2fs
+// singleton as mounted, sets nsdelegate, and enables all supported controllers
+// for child cgroups in root's subtree_control.
+func InitHierarchy(ctx context.Context, k *kernel.Kernel) error {
+	k.Cgroup2FS().(*filesystem).mounted.Store(1)
 	SetNSDelegate(k, true)
 	if err := k.Cgroup2FS().RootCgroup().WriteControl(ctx, "cgroup.subtree_control", "+cpu +memory +pids +cpuset"); err != nil {
-		cg2Mount.DecRef(ctx)
-		return nil, fmt.Errorf("enabling root cgroup2 controllers: %w", err)
+		return fmt.Errorf("enabling root cgroup2 controllers: %w", err)
 	}
-	return cg2Mount, nil
+	return nil
 }
 
 // CgroupFromDentry returns the cgroup2 node backing d, if any.
@@ -332,6 +331,7 @@ func (fs *filesystem) FindCgroup(ctx context.Context, path string) (kernel.Cgrou
 	if err != nil {
 		return nil, err
 	}
+	defer d.DecRef(ctx)
 	cg, ok := d.Inode().(*cgroup)
 	if !ok {
 		return nil, linuxerr.ENOENT

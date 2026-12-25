@@ -168,11 +168,9 @@ go_test(
     ],
     embed = [":linux"],
     deps = [
-        "//pkg/sentry/fsimpl/host",
         "//pkg/sentry/fsimpl/testutil",
         "//pkg/sentry/kernel",
         "//pkg/sentry/seccheck",
-        "//pkg/sentry/vfs",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

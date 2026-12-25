@@ -299,13 +299,6 @@ type Loader struct {
 	// +checklocks:mu
 	sharedMounts map[string]*vfs.Mount
 
-	// cgroup2Mount is an internal mount of the cgroup2fs singleton used to
-	// manage per-container cgroups. It is only set when InSandboxCgroup is
-	// InSandboxCgroupV2.
-	//
-	// +checklocks:mu
-	cgroup2Mount *vfs.Mount
-
 	// processes maps containers init process and invocation of exec. Root
 	// processes are keyed with container ID and pid=0, while exec invocations
 	// have the corresponding pid set.
@@ -1195,10 +1188,6 @@ func (l *Loader) Destroy() {
 	for _, ep := range l.processes {
 		ep.releasePIDNamespace(ctx)
 	}
-	if l.cgroup2Mount != nil {
-		l.cgroup2Mount.DecRef(ctx)
-		l.cgroup2Mount = nil
-	}
 	// Stop new checkpoint resumes, so that lastResume stays the last one.
 	l.resumeDisabled = true
 	lastResume := l.resumeOp
@@ -1978,7 +1967,7 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 
 	if l.root.cid == l.sandboxID {
 		if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
-			if err := l.setupCgroup2(); err != nil {
+			if err := cgroup2fs.InitHierarchy(l.k.SupervisorContext(), l.k); err != nil {
 				return nil, nil, err
 			}
 		} else {
