@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
@@ -50,62 +51,6 @@ const (
 	atomicIOBytes = 4096
 )
 
-// waitReaders is a wrapper around Pipe.
-//
-// This is used for ctx.Block operations that require the synchronization of
-// readers and writers, along with the careful grabbing and releasing of locks.
-type waitReaders Pipe
-
-// Readiness implements waiter.Waitable.Readiness.
-func (wq *waitReaders) Readiness(mask waiter.EventMask) waiter.EventMask {
-	return ((*Pipe)(wq)).rwReadiness() & mask
-}
-
-// EventRegister implements waiter.Waitable.EventRegister.
-func (wq *waitReaders) EventRegister(e *waiter.Entry) error {
-	((*Pipe)(wq)).queue.EventRegister(e)
-
-	// Notify synchronously.
-	if ((*Pipe)(wq)).HasReaders() {
-		e.NotifyEvent(waiter.EventInternal)
-	}
-
-	return nil
-}
-
-// EventUnregister implements waiter.Waitable.EventUnregister.
-func (wq *waitReaders) EventUnregister(e *waiter.Entry) {
-	((*Pipe)(wq)).queue.EventUnregister(e)
-}
-
-// waitWriters is a wrapper around Pipe.
-//
-// This is used for ctx.Block operations that require the synchronization of
-// readers and writers, along with the careful grabbing and releasing of locks.
-type waitWriters Pipe
-
-// Readiness implements waiter.Waitable.Readiness.
-func (wq *waitWriters) Readiness(mask waiter.EventMask) waiter.EventMask {
-	return ((*Pipe)(wq)).rwReadiness() & mask
-}
-
-// EventRegister implements waiter.Waitable.EventRegister.
-func (wq *waitWriters) EventRegister(e *waiter.Entry) error {
-	((*Pipe)(wq)).queue.EventRegister(e)
-
-	// Notify synchronously.
-	if ((*Pipe)(wq)).HasWriters() {
-		e.NotifyEvent(waiter.EventInternal)
-	}
-
-	return nil
-}
-
-// EventUnregister implements waiter.Waitable.EventUnregister.
-func (wq *waitWriters) EventUnregister(e *waiter.Entry) {
-	((*Pipe)(wq)).queue.EventUnregister(e)
-}
-
 // Pipe is an encapsulation of a platform-independent pipe.
 // It manages a buffered byte queue shared between a reader/writer
 // pair.
@@ -119,6 +64,12 @@ type Pipe struct {
 	//
 	// This value is immutable.
 	isNamed bool
+
+	// openMu lets an open count itself and look for the other end in one step.
+	// Otherwise one end could open just as the other gives up, and be left
+	// alone. It is separate from mu because a splice can hold mu during slow
+	// I/O. Lock order: mu, then openMu.
+	openMu openMutex `state:"nosave"`
 
 	// The number of active readers for this pipe.
 	readers atomicbitops.Int32
@@ -354,23 +305,65 @@ func (p *Pipe) rebuildBufferViews() {
 func (p *Pipe) rOpen() (generation int32, hasWriter bool) {
 	defer p.queue.Notify(waiter.EventInternal)
 	if p.isNamed {
+		// Hold the main lock too, so that a writer's poll or write cannot see
+		// this reader before it has looked for a writer. Such a writer could
+		// close, and this reader would then wait for another one.
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		p.openMu.Lock()
+		defer p.openMu.Unlock()
 	}
 	p.readers.Add(1)
 	p.totalReaders.Add(1)
 	return p.writerGeneration.Load(), p.HasWriters()
 }
 
-// wOpen signals a new writer of the pipe.
-func (p *Pipe) wOpen() {
+// wOpen registers a writer and reports how many readers have ever opened the
+// pipe and whether one is present. If needReader is set and there is no reader,
+// it changes nothing and wakes nobody.
+func (p *Pipe) wOpen(needReader bool) (totalReaders int32, hasReader bool) {
 	p.mu.Lock()
-	p.writers.Add(1)
-	p.writerGeneration.Add(1)
+	p.openMu.Lock()
+	totalReaders, hasReader = p.totalReaders.Load(), p.HasReaders()
+	opened := hasReader || !needReader
+	if opened {
+		p.writers.Add(1)
+		p.writerGeneration.Add(1)
+	}
+	p.openMu.Unlock()
 	p.mu.Unlock()
 
-	// Notify for blocking openers.
-	p.queue.Notify(waiter.EventInternal)
+	if opened {
+		// Notify for blocking openers.
+		p.queue.Notify(waiter.EventInternal)
+	}
+	return totalReaders, hasReader
+}
+
+// waitForPeer blocks an open until the other end has been opened, even if it
+// has already closed again. peerOpens counts opens of the other end, and before
+// is its value when this end was opened. If a signal comes first, waitForPeer
+// removes this end from count and returns false.
+func (p *Pipe) waitForPeer(ctx context.Context, count, peerOpens *atomicbitops.Int32, before int32) bool {
+	e, ch := waiter.NewChannelEntry(waiter.EventInternal)
+	p.queue.EventRegister(&e)
+	defer p.queue.EventUnregister(&e)
+
+	interrupted := false
+	for {
+		// Decide under the lock. A peer that is opening now may already count
+		// on this end, so this end must not give up or close until it is done.
+		p.openMu.Lock()
+		opened := peerOpens.Load() != before
+		if interrupted && !opened {
+			count.Add(-1)
+		}
+		p.openMu.Unlock()
+		if opened || interrupted {
+			return opened
+		}
+		interrupted = ctx.Block(ch) != nil
+	}
 }
 
 // rClose signals that a reader has closed their end of the pipe.
