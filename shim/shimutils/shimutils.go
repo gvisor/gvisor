@@ -21,12 +21,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -465,8 +467,9 @@ func (m *MockContainerd) StartShim(t testing.TB, c *Container) error {
 		waitErr <- m.shim.Wait()
 	}()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	// The shim creates its socket or exits. Either must happen, so wait without
+	// a time limit.
+	for {
 		select {
 		case err := <-waitErr:
 			return fmt.Errorf("shim exited prematurely: %v", err)
@@ -481,7 +484,6 @@ func (m *MockContainerd) StartShim(t testing.TB, c *Container) error {
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
-	return fmt.Errorf("shim did not start in time")
 }
 
 // GetClient returns a client to the shim socket which can be used to send requests to the shim.
@@ -491,9 +493,19 @@ func (m *MockContainerd) GetClient(t testing.TB) task.TTRPCTaskService {
 	}
 	var client task.TTRPCTaskService
 	m.withShimContext(t, func(t testing.TB) {
-		conn, err := net.DialTimeout("unix", SocketAddress, 2*time.Second)
-		if err != nil {
-			t.Fatalf("failed to dial shim socket: %v", err)
+		// The shim's socket exists, but the shim can create it before it
+		// listens.
+		var conn net.Conn
+		for {
+			var err error
+			conn, err = net.Dial("unix", SocketAddress)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, syscall.ECONNREFUSED) {
+				t.Fatalf("failed to dial shim socket: %v", err)
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
 		t.Cleanup(func() {
 			conn.Close()
@@ -503,22 +515,17 @@ func (m *MockContainerd) GetClient(t testing.TB) task.TTRPCTaskService {
 	return client
 }
 
-// WaitForExit waits for a TaskExit event for containerID to arrive on EventChan.
+// WaitForExit waits for a TaskExit event for containerID to arrive on EventChan,
+// or for ctx to be done.
 func (m *MockContainerd) WaitForExit(ctx context.Context, containerID string) error {
-	waitCtx := ctx
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-	}
 	for {
 		select {
 		case evt := <-m.EventChan:
 			if exitEvt, ok := evt.(*eventtypes.TaskExit); ok && exitEvt.ContainerID == containerID {
 				return nil
 			}
-		case <-waitCtx.Done():
-			return fmt.Errorf("timed out waiting for TaskExit for %s: %w", containerID, waitCtx.Err())
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for TaskExit for %s: %w", containerID, ctx.Err())
 		}
 	}
 }

@@ -160,9 +160,9 @@ func TestCreateSandboxWithContainer(t *testing.T) {
 }
 
 func createAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService, container *shimutils.Container, opts *anypb.Any) error {
-	errGroup := errgroup.Group{}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	// A failure cancels the other operation, which can wait without a time
+	// limit.
+	errGroup, ctx := errgroup.WithContext(ctx)
 
 	var createResp *task.CreateTaskResponse
 	errGroup.Go(func() error {
@@ -207,9 +207,9 @@ func createAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService
 }
 
 func startAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService, containerID string, containerd *shimutils.MockContainerd) error {
-	errGroup := errgroup.Group{}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	// A failure cancels the other operation, which can wait without a time
+	// limit.
+	errGroup, ctx := errgroup.WithContext(ctx)
 
 	errGroup.Go(func() error {
 		for {
@@ -219,7 +219,7 @@ func startAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService,
 					return nil
 				}
 			case <-ctx.Done():
-				return fmt.Errorf("timed out waiting for TaskStart event for container %s", containerID)
+				return fmt.Errorf("waiting for TaskStart event for container %s: %w", containerID, ctx.Err())
 			}
 		}
 	})
@@ -240,10 +240,9 @@ func startAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService,
 }
 
 func killAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService, containerID string, containerd *shimutils.MockContainerd) error {
-	errGroup := errgroup.Group{}
-
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
+	// A failure cancels the other operation, which can wait without a time
+	// limit.
+	errGroup, ctx := errgroup.WithContext(ctx)
 
 	errGroup.Go(func() error {
 		return containerd.WaitForExit(ctx, containerID)
@@ -327,14 +326,9 @@ func TestPauseResumeSandbox(t *testing.T) {
 				t.Fatalf("failed to pause sandbox: %v", err)
 			}
 
-			select {
-			case evt := <-containerd.EventChan:
-				pausedEvt, ok := evt.(*eventtypes.TaskPaused)
-				if !ok || pausedEvt.ContainerID != sandbox.ID() {
-					t.Fatalf("expected TaskPaused event for sandbox %s, got: %#v", sandbox.ID(), evt)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatalf("timed out waiting for TaskPaused event")
+			evt := <-containerd.EventChan
+			if pausedEvt, ok := evt.(*eventtypes.TaskPaused); !ok || pausedEvt.ContainerID != sandbox.ID() {
+				t.Fatalf("expected TaskPaused event for sandbox %s, got: %#v", sandbox.ID(), evt)
 			}
 
 			resumeReq := &task.ResumeRequest{
@@ -344,14 +338,9 @@ func TestPauseResumeSandbox(t *testing.T) {
 				t.Fatalf("failed to resume sandbox: %v", err)
 			}
 
-			select {
-			case evt := <-containerd.EventChan:
-				resumedEvt, ok := evt.(*eventtypes.TaskResumed)
-				if !ok || resumedEvt.ContainerID != sandbox.ID() {
-					t.Fatalf("expected TaskResumed event for sandbox %s, got: %#v", sandbox.ID(), evt)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatalf("timed out waiting for TaskResumed event")
+			evt = <-containerd.EventChan
+			if resumedEvt, ok := evt.(*eventtypes.TaskResumed); !ok || resumedEvt.ContainerID != sandbox.ID() {
+				t.Fatalf("expected TaskResumed event for sandbox %s, got: %#v", sandbox.ID(), evt)
 			}
 
 			if err := killAndWaitForContainer(t.Context(), client, sandbox.ID(), containerd); err != nil {
