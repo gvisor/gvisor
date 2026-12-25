@@ -158,12 +158,17 @@ go_test(
     size = "small",
     srcs = [
         "dirty_set_test.go",
+        "file_range_set_test.go",
         "mmap_file_test.go",
     ],
     embed = [":fsutil"],
     deps = [
+        "//pkg/context",
         "//pkg/hostarch",
+        "//pkg/safecopy",
+        "//pkg/safemem",
         "//pkg/sentry/memmap",
+        "//pkg/sentry/pgalloc",
         "//pkg/sentry/usage",
         "@org_golang_x_sys//unix:go_default_library",
     ],

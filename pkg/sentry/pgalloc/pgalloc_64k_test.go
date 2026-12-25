@@ -447,3 +447,8 @@ func TestFindAllocatable64K(t *testing.T) {
 		})
 	}
 }
+
+func TestAllocateInitializerPrefix64K(t *testing.T) {
+	use64KPagesForTest(t)
+	testAllocateInitializerPrefix(t, false)
+}

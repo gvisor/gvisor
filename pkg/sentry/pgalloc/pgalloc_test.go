@@ -15,12 +15,15 @@
 package pgalloc
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
 
@@ -731,4 +734,212 @@ func TestZeroDiskBackedPanicsOnNonzeroUnwritablePage(t *testing.T) {
 		}
 	}()
 	zeroDiskBacked(fd, 0, m)
+}
+
+// newInitializerTestMemoryFile has no background releaser, so a freed range
+// remains available for deterministic tests of dirty-page reuse.
+func newInitializerTestMemoryFile(tb testing.TB) *MemoryFile {
+	tb.Helper()
+	f := &MemoryFile{
+		file: openSaveTestFile(tb, ""),
+		opts: MemoryFileOpts{DisableMemoryAccounting: true},
+	}
+	f.initFields()
+	tb.Cleanup(func() {
+		f.mu.Lock()
+		f.destroyed = true
+		f.releaserDestroyLocked()
+		f.mu.Unlock()
+	})
+	return f
+}
+
+func TestAllocateInitializerPrefix(t *testing.T) {
+	testAllocateInitializerPrefix(t, false)
+}
+
+func TestAllocateHugeInitializerPrefix(t *testing.T) {
+	if hostarch.HugePageSize > 2<<20 {
+		t.Skipf("huge page size %d exceeds the 2 MiB test budget", hostarch.HugePageSize)
+	}
+	testAllocateInitializerPrefix(t, true)
+}
+
+func testAllocateInitializerPrefix(t *testing.T, huge bool) {
+	t.Helper()
+	page := uint64(hostarch.PageSize)
+	length := 3 * page
+	if huge {
+		length = uint64(hostarch.HugePageSize)
+	}
+	for _, tc := range []struct {
+		name        string
+		initialized uint64
+		err         error
+	}{
+		{name: "complete", initialized: length},
+		{name: "partial page", initialized: page + 17, err: io.EOF},
+		{name: "no complete page", initialized: 17, err: io.ErrUnexpectedEOF},
+		{name: "complete page with error", initialized: page, err: io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newInitializerTestMemoryFile(t)
+			f.opts.ExpectHugepages = huge
+			old, err := f.Allocate(length, AllocOpts{Mode: AllocateAndWritePopulate, Huge: huge})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.forEachMappingSlice(old, func(bs []byte) {
+				for i := range bs {
+					bs[i] = 0xa5
+				}
+			})
+			f.DecRef(old)
+			payload := bytes.Repeat([]byte{0x37}, int(tc.initialized))
+			var done uint64
+			fr, err := f.Allocate(length, AllocOpts{
+				Mode: AllocateAndWritePopulate,
+				Huge: huge,
+				ReaderFunc: func(dsts safemem.BlockSeq) (uint64, error) {
+					// Exercise repeated successful partial initialization too.
+					next := min(tc.initialized-done, uint64(791))
+					n, copyErr := safemem.CopySeq(dsts.TakeFirst64(next), safemem.BlockSeqOf(safemem.BlockFromSafeSlice(payload[done:done+next])))
+					done += n
+					if copyErr != nil {
+						return n, copyErr
+					}
+					if done == tc.initialized {
+						return n, tc.err
+					}
+					return n, nil
+				},
+			})
+			if err != tc.err {
+				t.Fatalf("Allocate error = %v, want %v", err, tc.err)
+			}
+			if want := uint64(hostarch.Addr(tc.initialized).RoundDown()); fr.Length() != want {
+				t.Fatalf("returned length = %d, want %d", fr.Length(), want)
+			}
+			if fr.Length() != 0 {
+				if fr.Start != old.Start {
+					t.Fatal("test did not exercise dirty-range recycling")
+				}
+				f.forEachMappingSlice(fr, func(bs []byte) {
+					if !bytes.Equal(bs, bytes.Repeat([]byte{0x37}, len(bs))) {
+						t.Error("returned prefix contains uninitialized bytes")
+					}
+				})
+				f.DecRef(fr)
+			}
+			// A subsequent ordinary allocation must clear both an initialized
+			// prefix and any discarded, partially written dirty suffix.
+			zeroed, err := f.Allocate(length, AllocOpts{Mode: AllocateAndWritePopulate, Huge: huge})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if zeroed.Start != old.Start {
+				t.Fatal("test did not exercise zeroing of the dirty range")
+			}
+			f.forEachMappingSlice(zeroed, func(bs []byte) {
+				if !bytes.Equal(bs, make([]byte, len(bs))) {
+					t.Error("ordinary allocation exposed dirty bytes")
+				}
+			})
+			f.DecRef(zeroed)
+		})
+	}
+}
+
+// BenchmarkMemoryFilePrivateInitialization measures the cost of clearing
+// recycled destinations before copying into them.
+func BenchmarkMemoryFilePrivateInitialization(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		length  uint64
+		targets int
+	}{
+		{name: "page", length: uint64(hostarch.PageSize), targets: 1},
+		{name: "2MiB", length: 2 << 20, targets: 1},
+		{name: "stream-64MiB", length: 2 << 20, targets: 32},
+	} {
+		for _, policy := range []struct {
+			name        string
+			initialized bool
+		}{
+			{name: "zeroed"},
+			{name: "initialized", initialized: true},
+		} {
+			b.Run(tc.name+"/"+policy.name, func(b *testing.B) {
+				f := newInitializerTestMemoryFile(b)
+				baseOpts := AllocOpts{Mode: AllocateAndWritePopulate}
+				bytesPerOp := int(tc.length) * tc.targets
+				patterns := [...]byte{0x37, 0xc7}
+				sources := make([][len(patterns)]safemem.BlockSeq, tc.targets)
+				for i, pattern := range patterns {
+					data := bytes.Repeat([]byte{pattern}, bytesPerOp)
+					for target := range sources {
+						start := uint64(target) * tc.length
+						sources[target][i] = safemem.BlockSeqOf(safemem.BlockFromSafeSlice(data[start : start+tc.length]))
+					}
+				}
+
+				dirty := make([]memmap.FileRange, tc.targets)
+				for i := range dirty {
+					fr, err := f.Allocate(tc.length, baseOpts)
+					if err != nil {
+						b.Fatal(err)
+					}
+					dirty[i] = fr
+					f.forEachMappingSlice(fr, func(bs []byte) {
+						for i := range bs {
+							bs[i] = 0xa5
+						}
+					})
+				}
+
+				b.SetBytes(int64(bytesPerOp))
+				b.ReportAllocs()
+				pattern := 0
+				for b.Loop() {
+					for i, dst := range dirty {
+						// Keep the other destinations live so only dst can be recycled.
+						f.DecRef(dst)
+						reader := safemem.BlockSeqReader{Blocks: sources[i][pattern]}
+						read := reader.ReadToBlocks
+						opts := baseOpts
+						if policy.initialized {
+							opts.ReaderFunc = read
+						}
+						fr, err := f.Allocate(tc.length, opts)
+						if err != nil {
+							b.Fatal(err)
+						}
+						if fr != dst {
+							b.Fatalf("Allocate returned %v, want recycled range %v", fr, dst)
+						}
+						if !policy.initialized {
+							blocks, err := f.MapInternal(fr, hostarch.Write)
+							if err != nil {
+								b.Fatal(err)
+							}
+							if n, err := safemem.ReadFullToBlocks(read, blocks); n != tc.length || err != nil {
+								b.Fatalf("copy returned (%d, %v), want (%d, nil)", n, err, tc.length)
+							}
+						}
+					}
+					pattern ^= 1
+				}
+
+				want := []byte{patterns[pattern^1]}
+				for _, fr := range dirty {
+					f.forEachMappingSlice(fr, func(bs []byte) {
+						if bytes.Count(bs, want) != len(bs) {
+							b.Errorf("copy into %v did not overwrite the entire destination", fr)
+						}
+					})
+					f.DecRef(fr)
+				}
+			})
+		}
+	}
 }
