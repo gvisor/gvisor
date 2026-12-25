@@ -20,7 +20,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
-	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
@@ -54,12 +53,17 @@ func rmGetEventDataInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS41_PARA
 	return n, err
 }
 
-func rmControlInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *Params) (uintptr, error) {
+func rmControlInvokeNoCopyOut[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *Params) (uintptr, error) {
 	defer runtime.KeepAlive(ctrlParams) // since we convert to non-pointer-typed P64
 	origParams := ioctlParams.Params
 	ioctlParams.Params = p64FromPtr(unsafe.Pointer(ctrlParams))
 	n, err := frontendIoctlInvoke(fi, ioctlParams)
 	ioctlParams.Params = origParams
+	return n, err
+}
+
+func rmControlInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *Params) (uintptr, error) {
+	n, err := rmControlInvokeNoCopyOut(fi, ioctlParams, ctrlParams)
 	if err != nil {
 		return n, err
 	}
@@ -324,7 +328,7 @@ func ctrlDebugWriteMemory(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARA
 	// only the original osDescMem can permit writes to application memory.
 	writable := false
 	if mem, ok := memory.impl.(*osDescMem); ok {
-		writable = mem.pinnedWritable
+		writable = mem.pin.pinnedWritable
 	} else {
 		switch memory.class {
 		case nvgpu.NV01_MEMORY_SYSTEM,
@@ -655,7 +659,7 @@ func rmVidHeapControlAllocOSDescriptor(fi *frontendIoctlState, ioctlParams *nvgp
 	if status != nvgpu.NV_OK {
 		return 0, frontendFailWithStatus(fi, ioctlParams, status)
 	}
-	releaseObj := cleanup.Make(obj.Release(fi.ctx))
+	releaseObj := obj.makeReleaseCleanup(fi.ctx)
 	defer releaseObj.Clean()
 
 	origDescriptor := allocOSDescParams.Descriptor
