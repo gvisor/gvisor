@@ -60,6 +60,7 @@ var (
 	limitPorts         = flag.Bool("limit-ephemeral-ports", false, "constrain the private network namespace's ephemeral port range for exhaustion tests")
 	useTmpfs           = flag.Bool("use-tmpfs", false, "mounts tmpfs for /tmp")
 	fusefs             = flag.Bool("fusefs", false, "mounts a fusefs for /tmp")
+	fuseDebug          = flag.Bool("fuse-debug", false, "log each FUSE request and reply of the --fusefs server to the test log; this makes FUSE tests much slower")
 	fileAccess         = flag.String("file-access", "exclusive", "mounts root in exclusive or shared mode")
 	overlay            = flag.Bool("overlay", false, "wrap filesystem mounts with writable tmpfs overlay")
 	container          = flag.Bool("container", false, "run tests in their own namespaces (user ns, network ns, etc), pretending to be root. Implicitly enabled if network=host, or if using network namespaces")
@@ -1015,7 +1016,7 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 		}
 		cmdArgs := append([]string{testBin}, args...)
 		cmd := strings.Join(cmdArgs, " ")
-		spec = testutil.NewSpecWithArgs([]string{fuseServer, fmt.Sprintf("--debug=%t", *debug), fmt.Sprintf("--cmd=\"%s\"", cmd)}...)
+		spec = testutil.NewSpecWithArgs([]string{fuseServer, fmt.Sprintf("--debug=%t", *fuseDebug), fmt.Sprintf("--cmd=\"%s\"", cmd)}...)
 	} else {
 		spec = testutil.NewSpecWithArgs(append([]string{testBin}, args...)...)
 	}
