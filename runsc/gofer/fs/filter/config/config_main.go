@@ -87,13 +87,9 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		seccomp.EqualTo(0),
 		seccomp.EqualTo(0),
 	},
-	unix.SYS_GETPID:       seccomp.MatchAll{},
-	unix.SYS_GETRANDOM:    seccomp.MatchAll{},
-	unix.SYS_GETTID:       seccomp.MatchAll{},
-	unix.SYS_LGETXATTR:    seccomp.MatchAll{},
-	unix.SYS_LLISTXATTR:   seccomp.MatchAll{},
-	unix.SYS_LREMOVEXATTR: seccomp.MatchAll{},
-	unix.SYS_LSETXATTR:    seccomp.MatchAll{},
+	unix.SYS_GETPID:    seccomp.MatchAll{},
+	unix.SYS_GETRANDOM: seccomp.MatchAll{},
+	unix.SYS_GETTID:    seccomp.MatchAll{},
 	unix.SYS_MADVISE: seccomp.Or{
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_DONTNEED)},
 		seccomp.PerArg{seccomp.AnyValue{}, seccomp.AnyValue{}, seccomp.EqualTo(unix.MADV_FREE)},
@@ -222,6 +218,15 @@ var udsCreateSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule
 		seccomp.AnyValue{},
 		seccomp.EqualTo(unix.AT_EMPTY_PATH | unix.AT_SYMLINK_NOFOLLOW),
 	},
+	// Used during checkpoint/restore to check whether an existing host socket
+	// file has a POSIX ACL before replacing it. Restricting size to 0 probes
+	// existence without reading any xattr value.
+	unix.SYS_LGETXATTR: seccomp.PerArg{
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.EqualTo(0),
+	},
 	unix.SYS_LISTEN: seccomp.MatchAll{},
 	unix.SYS_UNLINKAT: seccomp.PerArg{
 		seccomp.NonNegativeFD{},
@@ -240,12 +245,12 @@ var hostFSReadSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRul
 		seccomp.NonNegativeFD{},
 		seccomp.AnyValue{},
 		seccomp.AnyValue{},
-		seccomp.AnyValue{},
+		seccomp.LessThanOrEqual(linux.XATTR_SIZE_MAX),
 	},
 	unix.SYS_FLISTXATTR: seccomp.PerArg{
 		seccomp.NonNegativeFD{},
 		seccomp.AnyValue{},
-		seccomp.AnyValue{},
+		seccomp.LessThanOrEqual(linux.XATTR_LIST_MAX),
 	},
 	unix.SYS_FSTATFS: seccomp.MatchAll{},
 	unix.SYS_FSYNC:   seccomp.MatchAll{},
@@ -330,8 +335,8 @@ func hostFSReadWriteExistingFilesSyscalls(procSelfFD uint32) seccomp.SyscallRule
 			seccomp.NonNegativeFD{},
 			seccomp.AnyValue{},
 			seccomp.AnyValue{},
-			seccomp.AnyValue{},
-			seccomp.AnyValue{},
+			seccomp.LessThanOrEqual(linux.XATTR_SIZE_MAX),
+			seccomp.BitsAllowlist(unix.XATTR_CREATE | unix.XATTR_REPLACE),
 		},
 		unix.SYS_PWRITE64: seccomp.MatchAll{},
 		unix.SYS_UTIMENSAT: seccomp.PerArg{

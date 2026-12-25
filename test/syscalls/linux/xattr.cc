@@ -710,6 +710,23 @@ TEST_F(XattrTest, LXattrOnSymlink) {
               SyscallFailsWithErrno(EPERM));
 }
 
+TEST_F(XattrTest, LXattrOnSymlinkOtherNamespaces) {
+  TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  TempPath link = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateSymlinkTo(dir.path(), test_file_name_));
+  const char* path = link.path().c_str();
+
+  EXPECT_THAT(lgetxattr(path, "security.test", nullptr, 0),
+              SyscallFailsWithErrno(AnyOf(ENODATA, EOPNOTSUPP)));
+  EXPECT_THAT(lgetxattr(path, "security.", nullptr, 0),
+              SyscallFailsWithErrno(AnyOf(EINVAL, ENODATA, EOPNOTSUPP)));
+  EXPECT_THAT(lgetxattr(path, "test", nullptr, 0),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(lsetxattr(path, "test", nullptr, 0, /*flags=*/0),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  EXPECT_THAT(lremovexattr(path, "test"), SyscallFailsWithErrno(EOPNOTSUPP));
+}
+
 TEST_F(XattrTest, LXattrOnNonsymlink) {
   const char* path = test_file_name_.c_str();
   const char name[] = "user.test";
