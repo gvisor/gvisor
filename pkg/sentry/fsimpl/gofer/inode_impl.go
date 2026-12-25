@@ -74,6 +74,23 @@ func (i *inode) isWriteHandleOk() bool {
 	}
 }
 
+// syncHandle returns the handle to sync for this inode, or noHandle if it has
+// no open handle.
+//
+// Prefer syncing write handles over read handles, since some remote filesystem
+// implementations may not sync changes made through write handles otherwise.
+//
+// Precondition: i.handleMu must be locked.
+func (i *inode) syncHandle() handle {
+	if i.isWriteHandleOk() {
+		return i.writeHandle()
+	}
+	if i.isReadHandleOk() {
+		return i.readHandle()
+	}
+	return noHandle
+}
+
 // Precondition: i.handleMu must be locked.
 func (i *inode) readHandle() handle {
 	switch it := i.impl.(type) {
