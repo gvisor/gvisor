@@ -51,6 +51,7 @@ go_test(
     deps = [
         "//pkg/buffer",
         "//pkg/refs",
+        "//pkg/tcpip",
         "//pkg/tcpip/faketime",
         "//pkg/tcpip/network/internal/testutil",
         "//pkg/tcpip/stack",

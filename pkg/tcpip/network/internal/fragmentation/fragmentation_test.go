@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/network/internal/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
@@ -630,6 +631,58 @@ type testTimeoutHandler struct {
 func (h *testTimeoutHandler) OnReassemblyTimeout(pkt *stack.PacketBuffer) {
 	if pkt != nil {
 		h.pkt = pkt.Clone()
+	}
+}
+
+// timerCountingClock counts the timers which have been created and not stopped.
+type timerCountingClock struct {
+	*faketime.ManualClock
+	pending int
+}
+
+func (c *timerCountingClock) AfterFunc(d time.Duration, f func()) tcpip.Timer {
+	c.pending++
+	return &countedTimer{Timer: c.ManualClock.AfterFunc(d, f), clock: c}
+}
+
+type countedTimer struct {
+	tcpip.Timer
+	clock *timerCountingClock
+}
+
+func (t *countedTimer) Stop() bool {
+	stopped := t.Timer.Stop()
+	if stopped {
+		t.clock.pending--
+	}
+	return stopped
+}
+
+func TestReleaseJobDoesNotLeakTimers(t *testing.T) {
+	const proto = 99
+
+	clock := &timerCountingClock{ManualClock: faketime.NewManualClock()}
+	f := NewFragmentation(minBlockSize, HighFragThreshold, LowFragThreshold, reassembleTimeout, clock, nil)
+	defer f.Release()
+
+	// Each completed datagram empties the reassembler list, so the next one
+	// schedules the release job again.
+	for id := uint32(0); id < 10; id++ {
+		for i, data := range []string{"0", "1"} {
+			p := pkt(1, data)
+			out, _, done, err := f.Process(FragmentID{ID: id}, uint16(i), uint16(i), i == 0, proto, p)
+			p.DecRef()
+			if err != nil {
+				t.Fatalf("f.Process: %s", err)
+			}
+			if done {
+				out.DecRef()
+			}
+		}
+	}
+
+	if clock.pending != 1 {
+		t.Errorf("got %d pending timers, want 1", clock.pending)
 	}
 }
 
