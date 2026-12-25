@@ -182,14 +182,10 @@ func (e *Endpoint) closeEndpointAtRestore() {
 // +checklocksexclude:e.pendingProcessingMu
 func (e *Endpoint) Restore(_ *stack.Stack) {
 	if !e.EndpointState().closed() {
-		e.keepalive.timer.init(e, e.keepaliveTimerExpired)
+		e.keepalive.timer.init(e.stack.Clock(), e.handleKeepaliveTimer)
 	}
-	if snd := e.snd; snd != nil {
-		snd.resendTimer.init(e, e.snd.retransmitTimerExpired)
-		snd.reorderTimer.init(e, e.snd.rc.reorderTimerExpired)
-		snd.probeTimer.init(e, e.snd.probeTimerExpired)
-		snd.corkTimer.init(e, e.snd.corkTimerExpired)
-		snd.ackTimer.init(e, e.snd.ackTimerExpired)
+	if e.snd != nil {
+		e.snd.initTimers()
 	}
 	e.ops.InitHandler(e, e.stack, GetTCPSendBufferLimits, GetTCPReceiveBufferLimits)
 	e.segmentQueue.thaw()
@@ -357,7 +353,7 @@ func (e *Endpoint) Restore(_ *stack.Stack) {
 				return
 			}
 			e.route = r
-			timer, err := newBackoffTimer(e.stack.Clock(), InitialRTO, MaxRTO, timerHandler(e, e.h.retransmitHandlerLocked))
+			timer, err := newBackoffTimer(e.stack.Clock(), InitialRTO, MaxRTO, e.h.handleRetransmitTimer)
 			if err != nil {
 				panic(fmt.Sprintf("newBackOffTimer(_, %s, %s, _) failed: %s", InitialRTO, MaxRTO, err))
 			}

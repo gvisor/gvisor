@@ -334,11 +334,7 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 		ep.snd.SndWndScale = uint8(sndWndScale)
 	}
 
-	ep.snd.resendTimer.init(ep.snd.ep, ep.snd.retransmitTimerExpired)
-	ep.snd.reorderTimer.init(ep.snd.ep, ep.snd.rc.reorderTimerExpired)
-	ep.snd.probeTimer.init(ep.snd.ep, ep.snd.probeTimerExpired)
-	ep.snd.corkTimer.init(ep.snd.ep, ep.snd.corkTimerExpired)
-	ep.snd.ackTimer.init(ep.snd.ep, ep.snd.ackTimerExpired)
+	ep.snd.initTimers()
 
 	ep.snd.updateMaxPayloadSize(int(ep.snd.ep.route.MTU()), 0)
 	// Initialize SACK Scoreboard after updating max payload size as we use
@@ -364,6 +360,46 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 		panic(fmt.Sprintf("unable to get maxRetries from stack: %s", err))
 	}
 	ep.snd.maxRetries = uint32(maxRetries)
+}
+
+// initTimers sets the clock callback of each sender timer. The timers are not
+// saved, so it also runs on restore.
+func (s *sender) initTimers() {
+	for _, t := range []*timer{
+		&s.resendTimer,
+		&s.reorderTimer,
+		&s.probeTimer,
+		&s.corkTimer,
+		&s.ackTimer,
+	} {
+		t.init(s.ep.stack.Clock(), func() { s.handleTimer(t) })
+	}
+}
+
+// handleTimer is the clock callback of t, one of the timers of s.
+//
+// +checklocksexclude:s.ep.mu
+// +checklocksexclude:s.rtt.rttMutex
+func (s *sender) handleTimer(t *timer) {
+	s.ep.mu.Lock()
+	var err tcpip.Error
+	if t.consumeClockWake() {
+		switch t {
+		case &s.resendTimer:
+			err = s.retransmitTimerExpired()
+		case &s.reorderTimer:
+			err = s.rc.reorderTimerExpired()
+		case &s.probeTimer:
+			err = s.probeTimerExpired()
+		case &s.corkTimer:
+			err = s.corkTimerExpired()
+		case &s.ackTimer:
+			err = s.ackTimerExpired()
+		default:
+			panic("unknown sender timer")
+		}
+	}
+	s.ep.finishTimer(err)
 }
 
 // initCongestionControl initializes the specified congestion control module and
