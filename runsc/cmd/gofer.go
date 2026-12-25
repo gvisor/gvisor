@@ -352,8 +352,10 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 	if err := unix.Chroot(root); err != nil {
 		util.Fatalf("failed to chroot to %q: %v", root, err)
 	}
-	if err := unix.Chdir("/"); err != nil {
-		util.Fatalf("changing working dir: %v", err)
+	// bind(2) and connect(2) take no directory FD, and /proc is not mounted in
+	// the chroot. So host UDS paths are relative to /proc/self/fd.
+	if err := unix.Fchdir(fsgofer.ProcSelfFD()); err != nil {
+		util.Fatalf("changing working dir to /proc/self/fd: %v", err)
 	}
 	log.Infof("Process chroot'd to %q", root)
 
