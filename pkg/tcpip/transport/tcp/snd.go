@@ -1559,6 +1559,7 @@ func (s *sender) inRecovery() bool {
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+	wasInRecovery := s.inRecovery()
 	bestRTT := unknownRTT
 
 	// Check if we can extract an RTT measurement from this ack. Measure against
@@ -1765,12 +1766,6 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			s.cc.Update(originalOutstanding-s.Outstanding, bestRTT, rcvdSeg.rcvdTime)
 			if s.FastRecovery.Last.LessThan(s.SndUna) {
 				s.state = tcpip.Open
-				// Update RACK when we are exiting fast or RTO
-				// recovery as described in the RFC
-				// draft-ietf-tcpm-rack-08 Section-7.2 Step 4.
-				if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
-					s.rc.exitRecovery()
-				}
 				s.reorderTimer.disable()
 			}
 		}
@@ -1803,7 +1798,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2
 		//	* Upon receiving an ACK:
 		//	* Step 4: Update RACK reordering window
-		s.rc.updateRACKReorderWindow()
+		// The window ages with each completed recovery.
+		s.rc.updateRACKReorderWindow(wasInRecovery && !s.inRecovery())
 
 		// After the reorder window is calculated, detect any loss by checking
 		// if the time elapsed after the segments are sent is greater than the
