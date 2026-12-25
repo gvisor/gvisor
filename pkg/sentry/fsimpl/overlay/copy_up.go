@@ -560,7 +560,7 @@ func (d *dentry) copyXattrsLocked(ctx context.Context) error {
 //
 // Preconditions:
 //   - filesystem.renameMu must be locked.
-//   - d.dirMu must be locked.
+//   - d.dirMu must be locked for writing.
 //   - d.isDir().
 func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) error {
 	return d.copyUpDescendantsAtDepthLocked(ctx, ds, 0)
