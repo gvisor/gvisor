@@ -21,6 +21,8 @@ startup --host_jvm_args=-Dbazel.DigestFunction=SHA256
 # With a private registry, pass --module_mirrors= to skip this public mirror.
 common --module_mirrors=https://bcr.cloudflaremirrors.com
 
+common --downloader_config=bazel_downloader.cfg
+
 # Start Python programs with the declared interpreter, without requiring a host
 # Python interpreter to bootstrap it.
 build --@rules_python//python/config_settings:bootstrap_impl=script
