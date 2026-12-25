@@ -26,6 +26,10 @@ import (
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
 func (fd *uvmFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
+	// The host driver's mmap handler (kernel-open/nvidia-uvm/uvm.c:uvm_mmap())
+	// sets VM_DONTCOPY on the mapping, so that children do not inherit it
+	// across fork.
+	opts.DontFork = true
 	// UVM_VALIDATE_VA_RANGE, and probably other ioctls, expect that
 	// application mmaps of /dev/nvidia-uvm are immediately visible to the
 	// driver.
