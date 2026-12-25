@@ -957,28 +957,27 @@ func RangeToBits(str string) ([]byte, error) {
 		if r == "" {
 			continue
 		}
-		ranges := strings.SplitN(r, "-", 2)
-		if len(ranges) > 1 {
-			start, err := strconv.ParseUint(ranges[0], 10, 32)
-			if err != nil {
-				return nil, err
-			}
-			end, err := strconv.ParseUint(ranges[1], 10, 32)
-			if err != nil {
-				return nil, err
-			}
-			if start > end {
-				return nil, errors.New("invalid range: " + r)
-			}
-			for i := start; i <= end; i++ {
-				bits.SetBit(bits, int(i), 1)
-			}
-		} else {
-			val, err := strconv.ParseUint(ranges[0], 10, 32)
-			if err != nil {
-				return nil, err
-			}
-			bits.SetBit(bits, int(val), 1)
+		first, last, ok := strings.Cut(r, "-")
+		if !ok {
+			last = first
+		}
+		start, err := strconv.ParseUint(first, 10, 32)
+		if err != nil {
+			return nil, err
+		}
+		end, err := strconv.ParseUint(last, 10, 32)
+		if err != nil {
+			return nil, err
+		}
+		// big.Int.SetBit takes an int, which can have only 32 bits.
+		if start > math.MaxInt32 || end > math.MaxInt32 {
+			return nil, fmt.Errorf("invalid range %q: %w", r, strconv.ErrRange)
+		}
+		if start > end {
+			return nil, errors.New("invalid range: " + r)
+		}
+		for i := start; i <= end; i++ {
+			bits.SetBit(bits, int(i), 1)
 		}
 	}
 

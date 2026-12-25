@@ -613,7 +613,7 @@ func (s *syscall) Execute(ctx context.Context, f *flag.FlagSet, _ ...any) subcom
 	}
 	var syscallArgs [maxSyscallArgs]uintptr
 	for i := 0; i < numArgs; i++ {
-		uintArg, err := strconv.ParseUint(f.Arg(i), 10, 64)
+		uintArg, err := strconv.ParseUint(f.Arg(i), 10, strconv.IntSize)
 		if err != nil {
 			fmt.Printf("not an integer: %q\n", f.Arg(i))
 			return subcommands.ExitUsageError
