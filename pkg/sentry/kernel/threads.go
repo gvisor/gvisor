@@ -267,6 +267,11 @@ func (ns *PIDNamespace) IncRef() {
 	ns.inode.IncRef()
 }
 
+// TryIncRef attempts to increment the namespace's refcount.
+func (ns *PIDNamespace) TryIncRef() bool {
+	return ns.inode.TryIncRef()
+}
+
 // DecRef decrements the namespace's refcount.
 func (ns *PIDNamespace) DecRef(ctx context.Context) {
 	ns.inode.DecRef(ctx)
@@ -709,9 +714,14 @@ func (t *Task) PIDNamespace() *PIDNamespace {
 	return t.tg.pidns
 }
 
-// GetPIDNamespace returns the PID namespace containing t.
+// GetPIDNamespace takes a reference on the PID namespace containing t and
+// returns it. It returns nil if the namespace has no references left.
 func (t *Task) GetPIDNamespace() *PIDNamespace {
-	t.tg.pidns.IncRef()
+	// t's thread group drops its reference while its last task exits, but t
+	// remains visible in the namespace until it is reaped.
+	if !t.tg.pidns.TryIncRef() {
+		return nil
+	}
 	return t.tg.pidns
 }
 
