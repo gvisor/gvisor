@@ -850,3 +850,67 @@ func TestSandboxNetworkNamespace(t *testing.T) {
 		})
 	}
 }
+
+func TestExternalFilestoreRejectsCheckpointGofer(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, checkpointGCSOptsFileName), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := &Sandbox{}
+	conf := &config.Config{FilestoreAdoptDir: t.TempDir()}
+	if err := s.setRestoreOpts(conf, dir, DirectIOOff, &sentryapi.RestoreOpts{}); err == nil || !strings.Contains(err.Error(), "local, full checkpoint") {
+		t.Fatalf("restore with checkpoint gofer: %v", err)
+	}
+	dest, err := os.CreateTemp(t.TempDir(), "snapshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.Close()
+	opts := CheckpointOpts{FilestoreSnapshotDir: filepath.Dir(dest.Name()), FilestoreSnapshotFiles: []*os.File{dest}}
+	if err := s.Checkpoint(&config.Config{}, "test", dir, opts); err == nil || !strings.Contains(err.Error(), "local, full checkpoint") {
+		t.Fatalf("save with checkpoint gofer: %v", err)
+	}
+}
+
+func TestPersistCheckpointRetainsArtifactsOnFailure(t *testing.T) {
+	for _, stage := range []string{"file-sync", "directory-open", "directory-sync"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			file, err := os.Create(filepath.Join(dir, "snapshot"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			if _, err := file.WriteString("recovery data"); err != nil {
+				t.Fatal(err)
+			}
+			dirs := []string{dir}
+			switch stage {
+			case "file-sync":
+				file.Close()
+			case "directory-open":
+				dirs = []string{filepath.Join(dir, "missing")}
+			case "directory-sync":
+				dirs = []string{"/proc"}
+			}
+			before, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := persistCheckpoint([]*os.File{file}, dirs); err == nil {
+				t.Fatal("persistence unexpectedly succeeded")
+			}
+			after, err := os.ReadDir("/proc/self/fd")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(after) != len(before) {
+				t.Errorf("FD count changed: %d -> %d", len(before), len(after))
+			}
+			data, err := os.ReadFile(file.Name())
+			if err != nil || string(data) != "recovery data" {
+				t.Fatalf("recovery artifact lost: %q, %v", data, err)
+			}
+		})
+	}
+}

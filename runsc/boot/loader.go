@@ -1560,6 +1560,7 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,
 			HostFS:                hostFS,
 			ProcSelfFD:            uint32(l.procSelfFD),
+			FilestoreReflink:      l.root.conf.FilestoreReflink == config.FilestoreReflinkEnabled,
 			ProfileEnable:         l.root.conf.ProfileEnable,
 			NVProxy:               nvproxyEnabled,
 			NVProxyCaps:           nvproxyCaps,

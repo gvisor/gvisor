@@ -195,6 +195,9 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 			c.Destroy()
 		})
 	} else {
+		if conf.FilestoreAdoptDir != "" {
+			return util.Errorf("--filestore-adopt-dir requires restore into a new container")
+		}
 		if len(r.passFDs) != 0 {
 			return util.Errorf("pass-fd must be supplied when creating the container, not when restoring an existing container")
 		}

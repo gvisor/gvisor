@@ -24,6 +24,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
@@ -90,6 +91,7 @@ type Options struct {
 	HostNetworkRawSockets bool
 	HostFS                HostFSAccess
 	ProcSelfFD            uint32
+	FilestoreReflink      bool
 	ProfileEnable         bool
 	NVProxy               bool
 	NVProxyCaps           nvconf.DriverCaps
@@ -134,6 +136,7 @@ func (opt Options) ConfigKey() string {
 	fmt.Fprintf(&sb, "HostNetwork=%t ", opt.HostNetwork)
 	fmt.Fprintf(&sb, "HostNetworkRawSockets=%t ", opt.HostNetworkRawSockets)
 	fmt.Fprintf(&sb, "HostFS=%v ", opt.HostFS)
+	fmt.Fprintf(&sb, "FilestoreReflink=%t ", opt.FilestoreReflink)
 	fmt.Fprintf(&sb, "ProfileEnable=%t ", opt.ProfileEnable)
 	fmt.Fprintf(&sb, "Instrumentation=%t ", isInstrumentationEnabled())
 	fmt.Fprintf(&sb, "NVProxy=%t ", opt.NVProxy)
@@ -156,6 +159,9 @@ func Warnings(opt Options) []string {
 		} else {
 			warnings = append(warnings, "host networking enabled: syscall filters less restrictive!")
 		}
+	}
+	if opt.FilestoreReflink {
+		warnings = append(warnings, "filestore reflink enabled: ioctl(FICLONE) permitted")
 	}
 	if opt.ProfileEnable {
 		warnings = append(warnings, "profile enabled: syscall filters less restrictive!")
@@ -218,6 +224,13 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 	// when not enabled.
 	s.Merge(instrumentationFilters())
 
+	if opt.FilestoreReflink {
+		s.Add(unix.SYS_IOCTL, seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.EqualTo(linux.FICLONE),
+			seccomp.NonNegativeFD{},
+		})
+	}
 	if opt.HostNetwork {
 		s.Merge(hostInetFilters(opt.HostNetworkRawSockets))
 	}
