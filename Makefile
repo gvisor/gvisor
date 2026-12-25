@@ -216,7 +216,8 @@ license-check: ARGS = --mode=verify
 license-check: ## Checks the license catalog; use ARGS=--mode=fetch to update it.
 	@$(call wrapper,$(BAZEL) run $(BASE_OPTIONS) $(BAZEL_OPTIONS) //tools/licensecheck/main:licensecheck \
 	  -- $(ARGS) \
-	  -- $(BAZEL) mod $(BASE_OPTIONS) $(BAZEL_OPTIONS))
+	  -- $(BAZEL) \
+	  -- $(BASE_OPTIONS) $(BAZEL_OPTIONS))
 .PHONY: license-check
 
 ##
