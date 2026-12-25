@@ -40,6 +40,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/ports"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
@@ -1535,6 +1536,114 @@ func TestAcceptedInheritsDelayOption(t *testing.T) {
 	}
 }
 
+// TestAcceptedInheritsDevice tests that a listener that changes its device
+// during a handshake drops a SYN cookie from the old device, but completes a
+// handshake for which it already has an endpoint.
+func TestAcceptedInheritsDevice(t *testing.T) {
+	const (
+		device      = 1
+		otherDevice = 2
+	)
+	for _, cookieEnabled := range []tcpip.TCPAlwaysUseSynCookies{false, true} {
+		for _, change := range []bool{false, true} {
+			t.Run(fmt.Sprintf("syn-cookies=%t/change=%t", cookieEnabled, change), func(t *testing.T) {
+				c := context.New(t, e2e.DefaultMTU)
+				defer c.Cleanup()
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &cookieEnabled); err != nil {
+					t.Fatalf("SetTransportProtocolOption(%d, %T) = %s", tcp.ProtocolNumber, cookieEnabled, err)
+				}
+				c.Create(-1)
+				if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+					t.Fatalf("Bind: %s", err)
+				}
+				if err := c.EP.Listen(10); err != nil {
+					t.Fatalf("Listen: %s", err)
+				}
+				if err := c.EP.SocketOptions().SetBindToDevice(device); err != nil {
+					t.Fatalf("SetBindToDevice(%d): %s", device, err)
+				}
+				we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+				c.WQ.EventRegister(&we)
+				defer c.WQ.EventUnregister(&we)
+
+				headers := context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: context.StackPort,
+					Flags:   header.TCPFlagSyn,
+					SeqNum:  context.TestInitialSequenceNumber,
+					RcvWnd:  30000,
+				}
+				c.SendPacket(nil, &headers)
+				synAck := c.GetPacket()
+				defer synAck.Release()
+				checker.IPv4(t, synAck, checker.TCP(checker.TCPFlags(header.TCPFlagSyn|header.TCPFlagAck)))
+
+				if change {
+					if err := c.EP.SocketOptions().SetBindToDevice(otherDevice); err != nil {
+						t.Fatalf("SetBindToDevice(%d): %s", otherDevice, err)
+					}
+				}
+				headers.Flags = header.TCPFlagAck
+				headers.SeqNum++
+				headers.AckNum = seqnum.Value(header.TCP(header.IPv4(synAck.AsSlice()).Payload()).SequenceNumber()) + 1
+				c.SendPacket(nil, &headers)
+
+				if change && bool(cookieEnabled) {
+					rst := c.GetPacket()
+					defer rst.Release()
+					checker.IPv4(t, rst, checker.TCP(checker.TCPFlags(header.TCPFlagRst)))
+					return
+				}
+				<-ch
+				ep, _, err := c.EP.Accept(nil)
+				if err != nil {
+					t.Fatalf("Accept: %s", err)
+				}
+				defer ep.Close()
+				if got := ep.SocketOptions().GetBindToDevice(); got != device {
+					t.Errorf("got accepted GetBindToDevice() = %d, want = %d", got, device)
+				}
+			})
+		}
+	}
+}
+
+// TestSetBindToDevicePortInUse tests that a listener cannot move to a device on
+// which another listener has the same port, and that it then stays as it was.
+func TestSetBindToDevicePortInUse(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	listen := func(device int32) tcpip.Endpoint {
+		ep, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+		if err != nil {
+			t.Fatalf("NewEndpoint: %s", err)
+		}
+		t.Cleanup(ep.Close)
+		if err := ep.SocketOptions().SetBindToDevice(device); err != nil {
+			t.Fatalf("SetBindToDevice(%d): %s", device, err)
+		}
+		if err := ep.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+			t.Fatalf("Bind on device %d: %s", device, err)
+		}
+		if err := ep.Listen(10); err != nil {
+			t.Fatalf("Listen on device %d: %s", device, err)
+		}
+		return ep
+	}
+	ep1, ep2 := listen(1), listen(2)
+	if diff := cmp.Diff(&tcpip.ErrPortInUse{}, ep1.SocketOptions().SetBindToDevice(2)); diff != "" {
+		t.Errorf("SetBindToDevice(2) mismatch (-want +got):\n%s", diff)
+	}
+	if got := ep1.SocketOptions().GetBindToDevice(); got != 1 {
+		t.Errorf("got GetBindToDevice() = %d, want = 1", got)
+	}
+	// Device 2 is free when its listener closes.
+	ep2.Close()
+	if err := ep1.SocketOptions().SetBindToDevice(2); err != nil {
+		t.Errorf("SetBindToDevice(2): %s", err)
+	}
+}
+
 // TestAcceptedCongestionControl distinguishes explicit listener selections from
 // defaults that can change after the listener is created.
 func TestAcceptedCongestionControl(t *testing.T) {
@@ -1942,13 +2051,17 @@ func TestListenShutdown(t *testing.T) {
 		t.Fatal("Shutdown failed:", err)
 	}
 
-	c.SendPacket(nil, &context.Headers{
-		SrcPort: context.TestPort,
-		DstPort: context.StackPort,
-		Flags:   header.TCPFlagSyn,
-		SeqNum:  100,
-		AckNum:  200,
-	})
+	// The listening endpoint does not reply to a reset, so the only reply is to
+	// the SYN.
+	for _, flags := range []header.TCPFlags{header.TCPFlagRst, header.TCPFlagSyn} {
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: context.StackPort,
+			Flags:   flags,
+			SeqNum:  100,
+			AckNum:  200,
+		})
+	}
 
 	// Expect the listening endpoint to reset the connection.
 
@@ -1957,6 +2070,7 @@ func TestListenShutdown(t *testing.T) {
 	checker.IPv4(t, v, checker.TCP(
 		checker.DstPort(context.TestPort),
 		checker.TCPFlags(header.TCPFlagAck|header.TCPFlagRst),
+		checker.TCPAckNum(101),
 	))
 }
 
@@ -11289,6 +11403,58 @@ func TestCloseWithPendingDataCwndFull(t *testing.T) {
 			checker.TCPFlags(header.TCPFlagAck|header.TCPFlagFin),
 		),
 	)
+}
+
+// otherDeviceEndpoint is a TransportEndpoint that fails the test when it gets
+// a packet or an error.
+type otherDeviceEndpoint struct {
+	t *testing.T
+}
+
+// HandlePacket implements stack.TransportEndpoint.HandlePacket.
+func (e *otherDeviceEndpoint) HandlePacket(stack.TransportEndpointID, *stack.PacketBuffer) {
+	e.t.Errorf("endpoint bound to another device got a packet")
+}
+
+// HandleError implements stack.TransportEndpoint.HandleError.
+func (e *otherDeviceEndpoint) HandleError(stack.TransportError, *stack.PacketBuffer) {
+	e.t.Errorf("endpoint bound to another device got an error")
+}
+
+// Abort implements stack.TransportEndpoint.Abort.
+func (*otherDeviceEndpoint) Abort() {}
+
+// Wait implements stack.TransportEndpoint.Wait.
+func (*otherDeviceEndpoint) Wait() {}
+
+// TestSYNSkipsEndpointBoundToOtherDevice checks that a SYN reaches the listener
+// when the endpoint that matches its 4-tuple is bound to another device.
+func TestSYNSkipsEndpointBoundToOtherDevice(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	c.Create(-1)
+	if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		t.Fatalf("Bind failed: %s", err)
+	}
+	if err := c.EP.Listen(10); err != nil {
+		t.Fatalf("Listen failed: %s", err)
+	}
+
+	// The packets arrive on NIC 1.
+	const otherNIC = 2
+	netProtos := []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber}
+	id := stack.TransportEndpointID{
+		Local:  netip.AddrPortFrom(context.StackAddr, context.StackPort),
+		Remote: netip.AddrPortFrom(context.TestAddr, context.TestPort),
+	}
+	ep := otherDeviceEndpoint{t: t}
+	if err := c.Stack().RegisterTransportEndpoint(netProtos, tcp.ProtocolNumber, id, &ep, ports.Flags{}, otherNIC); err != nil {
+		t.Fatalf("RegisterTransportEndpoint(%+v) = %s", id, err)
+	}
+	defer c.Stack().UnregisterTransportEndpoint(netProtos, tcp.ProtocolNumber, id, &ep, ports.Flags{}, otherNIC)
+
+	executeHandshake(t, c, context.TestPort, false /* synCookieInUse */)
 }
 
 func TestMain(m *testing.M) {
