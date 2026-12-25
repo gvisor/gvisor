@@ -12,9 +12,11 @@ go_library(
     ],
     visibility = ["//visibility:public"],
     deps = [
+        "//pkg/abi/linux",
         "//runsc/config",
         "//runsc/container",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 
@@ -26,7 +28,11 @@ go_test(
     ],
     embed = [":client"],
     deps = [
+        "//pkg/abi/linux",
+        "//pkg/control/server",
+        "//runsc/boot/sentryapi",
         "//runsc/config",
         "//runsc/container",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
