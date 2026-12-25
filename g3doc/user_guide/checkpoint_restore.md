@@ -50,6 +50,9 @@ runsc restore --image-path=<path> <container id>
 > Note: All top-level runsc flags needed when calling run must be provided to
 > `restore`.
 
+> Note: A checkpoint can be restored only by the same `runsc` version that
+> created it.
+
 ## Optimizations
 
 gVisor supports several performance optimizations during checkpoint and restore.

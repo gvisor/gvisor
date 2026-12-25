@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"html"
 	"io"
-	"math"
 	"reflect"
 	"strings"
 
@@ -236,23 +235,14 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 			return err
 		}
 		if !hdr.Object {
-			graph++ // Increment the graph.
-			if hdr.Length > 0 {
-				if _, err := fmt.Fprintf(w, "(%d bytes non-object data)\n", hdr.Length); err != nil {
-					return err
-				}
-				limit := int64(math.MaxInt64)
-				if hdr.Length < math.MaxInt64 {
-					limit = int64(hdr.Length)
-				}
-				if _, err := io.Copy(io.Discard, &io.LimitedReader{
-					R: r,
-					N: limit,
-				}); err != nil {
-					return err
-				}
+			// Data that is not an object follows the objects. Such data
+			// (for example, MemoryFile state) does not always start with a
+			// header, so hdr can come from that data, and no header after it
+			// is reliable. Stop here.
+			if _, err := fmt.Fprintf(w, "(non-object data follows)\n"); err != nil {
+				return err
 			}
-			continue
+			return nil
 		}
 		if hdr.Graph {
 			if hdr.Length > 4<<30 {
@@ -322,17 +312,20 @@ func (p *printer) printStream(w io.Writer, r io.Reader) (err error) {
 				return err
 			}
 		}
+		graph++
 	}
 
 	return nil
 }
 
 // PrintText reads the stream from r and prints text to w.
+// It stops at the first data that is not an object, so data can remain in r.
 func PrintText(w io.Writer, r io.Reader) error {
 	return (&printer{}).printStream(w, r)
 }
 
 // PrintHTML reads the stream from r and prints html to w.
+// It stops at the first data that is not an object, so data can remain in r.
 func PrintHTML(w io.Writer, r io.Reader) error {
 	return (&printer{html: true}).printStream(w, r)
 }

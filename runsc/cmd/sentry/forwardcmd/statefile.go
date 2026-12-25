@@ -498,25 +498,29 @@ func (s *Statefile) writeTo(output io.Writer, input *os.File) error {
 			return fmt.Errorf("error parsing statefile: %w", err)
 		}
 		defer rc.Close()
+		printState := pretty.PrintText
 		if s.html {
+			printState = pretty.PrintHTML
 			if _, err := fmt.Fprintf(output, "<html><body>\n"); err != nil {
 				return fmt.Errorf("error writing output: %w", err)
 			}
-			if err := pretty.PrintHTML(output, rc); err != nil {
-				return fmt.Errorf("error printing state: %w", err)
+		}
+		if err := printState(output, rc); err != nil {
+			return fmt.Errorf("error printing state: %w", err)
+		}
+		if key != nil {
+			// The printer stops before the end of the stream, and Verify
+			// requires the whole stream to be read.
+			if _, err := io.Copy(io.Discard, rc); err != nil {
+				return fmt.Errorf("error verifying statefile: %w", err)
 			}
 			if err := rc.Verify(); err != nil {
 				return fmt.Errorf("error verifying statefile: %w", err)
 			}
+		}
+		if s.html {
 			if _, err := fmt.Fprintf(output, "</body></html>\n"); err != nil {
 				return fmt.Errorf("error writing output: %w", err)
-			}
-		} else {
-			if err := pretty.PrintText(output, rc); err != nil {
-				return fmt.Errorf("error printing state: %w", err)
-			}
-			if err := rc.Verify(); err != nil {
-				return fmt.Errorf("error verifying statefile: %w", err)
 			}
 		}
 		return nil

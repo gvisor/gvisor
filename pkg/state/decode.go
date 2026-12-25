@@ -780,8 +780,8 @@ func ReadHeaderMode(r *wire.Reader) (Header, error) {
 // ReadHeader reads an object header.
 //
 // Each object written to the statefile is prefixed with a header. See
-// WriteHeader for more information; these functions are exported to allow
-// non-state writes to the file to play nice with debugging tools.
+// WriteHeader for more information; these functions are exported so that
+// writers and readers of raw data can frame it and tell it from objects.
 func ReadHeader(r *wire.Reader) (length uint64, object bool, err error) {
 	hdr, err := ReadHeaderMode(r)
 	return hdr.Length, hdr.Object, err

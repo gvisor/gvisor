@@ -971,6 +971,74 @@ func TestStatefileHTMLAndKeyVerification(t *testing.T) {
 			t.Errorf("failed crafted dump left output file behind: err=%v", err)
 		}
 	})
+
+	t.Run("key_verifies_data_after_objects", func(t *testing.T) {
+		dir := t.TempDir()
+		keyStr := "0123456789abcdef0123456789abcdef"
+
+		var payload bytes.Buffer
+		ww := wire.Writer{Writer: &payload}
+		if err := pkgstate.WriteHeader(&ww, 1, true); err != nil {
+			t.Fatalf("WriteHeader: %v", err)
+		}
+		s := wire.String("authenticated")
+		wire.Save(&ww, wire.Uint(1))
+		wire.Save(&ww, &s)
+		// Data that is not an object follows the object, as MemoryFile state
+		// does. It is larger than a chunk, so that its last chunk is read
+		// only after the printer stops.
+		var length [8]byte
+		data := bytes.Repeat([]byte{0xa5}, 2<<20)
+		binary.LittleEndian.PutUint64(length[:], uint64(len(data)))
+		payload.Write(length[:])
+		payload.Write(data)
+
+		img := filepath.Join(dir, "keyed.img")
+		f, err := os.Create(img)
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		w, err := statefile.NewWriter(f, []byte(keyStr), statefile.CompressionLevelNone.ToMetadata())
+		if err != nil {
+			f.Close()
+			t.Fatalf("NewWriter: %v", err)
+		}
+		if _, err := w.Write(payload.Bytes()); err != nil {
+			w.Close()
+			t.Fatalf("Write: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		raw, err := os.ReadFile(img)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+
+		if out, err := runRunsc("statefile", "-key="+keyStr, img); err != nil {
+			t.Fatalf("statefile dump with valid key failed: %v\n%s", err, out)
+		} else if !strings.Contains(string(out), "authenticated") {
+			t.Errorf("statefile dump missing object:\n%s", out)
+		}
+
+		corrupted := bytes.Clone(raw)
+		corrupted[len(corrupted)-sha256.Size-1] ^= 0xff
+		for _, tc := range []struct {
+			name string
+			data []byte
+		}{
+			{name: "corrupted", data: corrupted},
+			{name: "truncated", data: raw[:len(raw)-sha256.Size-1]},
+		} {
+			bad := filepath.Join(dir, tc.name+".img")
+			if err := os.WriteFile(bad, tc.data, 0644); err != nil {
+				t.Fatalf("WriteFile(%s): %v", bad, err)
+			}
+			if out, err := runRunsc("statefile", "-key="+keyStr, bad); err == nil {
+				t.Errorf("statefile dump of %s file unexpectedly succeeded:\n%s", tc.name, out)
+			}
+		}
+	})
 }
 
 func TestStatefileOutputRespectsUmask(t *testing.T) {
