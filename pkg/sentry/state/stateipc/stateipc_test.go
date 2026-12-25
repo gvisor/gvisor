@@ -82,6 +82,32 @@ func (s *testWriteServer) OpenWrite(path string) (stateio.AsyncWriter, error) {
 	return nil, fs.ErrNotExist
 }
 
+func TestOpenHandleInUse(t *testing.T) {
+	server, err := NewAsyncFileServer(&testReadServer{path: "testfile", maxReadBytes: 1})
+	if err != nil {
+		t.Fatalf("failed to create AsyncFileServer: %v", err)
+	}
+	req := OpenRequest{Path: "testfile", Mode: OpenModeRead}
+	var first, second OpenResponse
+	if err := server.Open(&req, &first); err != nil {
+		t.Fatalf("first Open failed: %v", err)
+	}
+	defer first.FilePayload.Files[0].Close()
+
+	// Simulate the wraparound of nextFileHandle to an open file.
+	server.filesMu.Lock()
+	server.nextFileHandle = first.Handle
+	server.filesMu.Unlock()
+	if err := server.Open(&req, &second); err == nil {
+		t.Fatalf("second Open succeeded with handle %d, want error", second.Handle)
+	}
+	if !server.filesMu.TryLock() {
+		t.Fatal("failed Open left filesMu locked")
+	}
+	server.filesMu.Unlock() // +checklocksforce: TryLock.
+	server.Stop()
+}
+
 func TestRead(t *testing.T) {
 	// Create random data.
 	const testPath = "testfile"
