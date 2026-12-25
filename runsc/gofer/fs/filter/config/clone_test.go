@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Instrumented builds deliberately permit unrestricted clone calls.
-//go:build !race && !msan && !asan
+// The rules for MSAN builds permit set_robust_list.
+//go:build !msan
 
 package config
 
@@ -25,7 +25,10 @@ import (
 	"gvisor.dev/gvisor/pkg/seccomp"
 )
 
-func TestCgoThreadClone(t *testing.T) {
+// TestCgoSyscalls verifies the syscalls which cgo adds to the rules, and that
+// a thread can be created only with the clone calls of the Go runtime and, if
+// cgo is enabled, of musl.
+func TestCgoSyscalls(t *testing.T) {
 	// musl pthread_create supplies TID and TLS pointers in both supported ABIs.
 	const pthreadFlags = unix.CLONE_VM | unix.CLONE_FS | unix.CLONE_FILES |
 		unix.CLONE_SIGHAND | unix.CLONE_THREAD | unix.CLONE_SYSVSEM |
@@ -40,16 +43,32 @@ func TestCgoThreadClone(t *testing.T) {
 		compiled := compileFilter(t, Options{CgoEnabled: cgo})
 		for _, tc := range []struct {
 			name    string
+			sysno   uintptr
 			args    [6]uint64
 			allowed bool
 		}{
-			{"Go thread", [6]uint64{goFlags, 0x1000}, true},
-			{"pthread", [6]uint64{pthreadFlags, 0x1000, 0x2000, 0x3000, 0x4000}, cgo},
-			{"process", [6]uint64{pthreadFlags &^ unix.CLONE_THREAD, 0x1000, 0x2000, 0x3000, 0x4000}, false},
-			{"namespace", [6]uint64{pthreadFlags | unix.CLONE_NEWUSER, 0x1000, 0x2000, 0x3000, 0x4000}, false},
-			{"exit signal", [6]uint64{pthreadFlags | uint64(unix.SIGCHLD), 0x1000, 0x2000, 0x3000, 0x4000}, false},
+			{"Go thread", unix.SYS_CLONE, [6]uint64{goFlags, 0x1000}, true},
+			{"pthread", unix.SYS_CLONE, [6]uint64{pthreadFlags, 0x1000, 0x2000, 0x3000, 0x4000}, cgo},
+			{"process", unix.SYS_CLONE, [6]uint64{pthreadFlags &^ unix.CLONE_THREAD, 0x1000, 0x2000, 0x3000, 0x4000}, false},
+			{"namespace", unix.SYS_CLONE, [6]uint64{pthreadFlags | unix.CLONE_NEWUSER, 0x1000, 0x2000, 0x3000, 0x4000}, false},
+			{"exit signal", unix.SYS_CLONE, [6]uint64{pthreadFlags | uint64(unix.SIGCHLD), 0x1000, 0x2000, 0x3000, 0x4000}, false},
+			// The syscalls with which glibc creates and registers threads.
+			{"clone3", unix.SYS_CLONE3, [6]uint64{0x1000, 88}, false},
+			{"rseq", unix.SYS_RSEQ, [6]uint64{0x1000, 32}, false},
+			{"set_robust_list", unix.SYS_SET_ROBUST_LIST, [6]uint64{0x1000, 24}, false},
+			{"brk", unix.SYS_BRK, [6]uint64{0x1000}, cgo},
+			{"mprotect PROT_READ|PROT_WRITE", unix.SYS_MPROTECT, [6]uint64{0x1000, 4096, unix.PROT_READ | unix.PROT_WRITE}, cgo || isInstrumentationEnabled()},
+			{"mprotect PROT_READ", unix.SYS_MPROTECT, [6]uint64{0x1000, 4096, unix.PROT_READ}, isInstrumentationEnabled()},
+			// The futex calls of the Go runtime set uaddr2 to 0. Those of musl
+			// leave any value in its register.
+			{"futex Go wait", unix.SYS_FUTEX, [6]uint64{0x1000, linux.FUTEX_WAIT | linux.FUTEX_PRIVATE_FLAG, 1}, true},
+			{"futex musl wait", unix.SYS_FUTEX, [6]uint64{0x1000, linux.FUTEX_WAIT | linux.FUTEX_PRIVATE_FLAG, 1, 0, 0x2000}, cgo},
+			{"futex musl wake", unix.SYS_FUTEX, [6]uint64{0x1000, linux.FUTEX_WAKE | linux.FUTEX_PRIVATE_FLAG, 1, 0x3000, 0x2000}, cgo},
+			{"futex musl non-private wait", unix.SYS_FUTEX, [6]uint64{0x1000, linux.FUTEX_WAIT, 1, 0, 0x2000}, cgo},
+			{"futex musl non-private wake", unix.SYS_FUTEX, [6]uint64{0x1000, linux.FUTEX_WAKE, 1, 0x3000, 0x2000}, cgo},
+			{"futex requeue", unix.SYS_FUTEX, [6]uint64{0x1000, linux.FUTEX_REQUEUE | linux.FUTEX_PRIVATE_FLAG, 1, 1, 0x2000}, false},
 		} {
-			if allowed := filterAllows(t, compiled, unix.SYS_CLONE, tc.args); allowed != tc.allowed {
+			if allowed := filterAllows(t, compiled, tc.sysno, tc.args); allowed != tc.allowed {
 				t.Errorf("cgo=%t %s: allowed=%t, want %t", cgo, tc.name, allowed, tc.allowed)
 			}
 		}

@@ -186,7 +186,6 @@ func testSandboxPostureDocker(t *testing.T, conf *config.Config, runOpts dockeru
 		GoDebug:              sandboxposture.GoDebug(conf.Platform, conf.ProfileEnable),
 		Cgroup:               !conf.IgnoreCgroups,
 		ExtraFDClasses:       extraFDClasses(conf),
-		CgoEnabled:           config.CgoEnabled,
 		CoreTags:             conf.EnableCoreTags,
 		NetNamespaceTarget:   netnsTarget,
 		ChildOfRef:           true, // Ref is shim
@@ -409,7 +408,6 @@ func TestSandboxPostureDo(t *testing.T) {
 		GoDebug:              sandboxposture.GoDebug(conf.Platform, conf.ProfileEnable),
 		Cgroup:               !conf.IgnoreCgroups,
 		ExtraFDClasses:       extraFDClasses(conf),
-		CgoEnabled:           config.CgoEnabled,
 		CoreTags:             conf.EnableCoreTags,
 		// The sandbox is a child of the `runsc do` process this test spawned,
 		// not of the test itself.
