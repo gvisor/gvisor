@@ -15,9 +15,11 @@
 package container
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
@@ -154,6 +156,63 @@ func TestModify(t *testing.T) {
 	}
 	if got := load().Status; got != Stopped {
 		t.Errorf("status after modify() of a stopped container = %v, want %v", got, Stopped)
+	}
+}
+
+// TestModifyReplacedContainer checks that modify fails and does not write the
+// state file if another container reused the ID.
+func TestModifyReplacedContainer(t *testing.T) {
+	rootDir := t.TempDir()
+	id := FullID{SandboxID: "sb", ContainerID: "sb"}
+	create := func(createdAt time.Time) *Container {
+		t.Helper()
+		c := &Container{
+			ID:         id.ContainerID,
+			Spec:       &specs.Spec{},
+			Status:     Running,
+			CreatedAt:  createdAt,
+			Sandbox:    &sandbox.Sandbox{ID: id.SandboxID},
+			Saver:      StateFile{RootDir: rootDir, ID: id},
+			allowWrite: true,
+		}
+		if err := c.Saver.LockForNew(); err != nil {
+			t.Fatal(err)
+		}
+		defer c.Saver.UnlockOrDie()
+		if err := c.saveLocked(); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	now := time.Now()
+	stale := create(now)
+	if err := stale.Saver.Destroy(); err != nil {
+		t.Fatal(err)
+	}
+	replacement := create(now.Add(time.Nanosecond))
+	want, err := os.ReadFile(replacement.Saver.statePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A failed attempt must not make the next one succeed.
+	for range 2 {
+		if err := stale.modify(func() error {
+			t.Error("modify() called fn for a replaced container")
+			return nil
+		}); err == nil {
+			t.Error("modify() of a replaced container succeeded, want an error")
+		}
+	}
+	got, err := os.ReadFile(replacement.Saver.statePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("state file of the new container changed: got %s, want %s", got, want)
+	}
+	if !replacement.Saver.unchangedLocked() {
+		t.Error("state file of the new container was replaced")
 	}
 }
 
