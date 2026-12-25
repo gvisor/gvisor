@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -1446,5 +1447,191 @@ func TestGetByteSlicePtrZeroed(t *testing.T) {
 			}
 		}
 		putByteSlicePtr(s)
+	}
+}
+
+// mapRecorder is a platform.AddressSpace that records the ranges mapped.
+type mapRecorder struct {
+	platform.NoAddressSpaceIO
+	maps []hostarch.AddrRange
+}
+
+func (r *mapRecorder) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	r.maps = append(r.maps, hostarch.AddrRange{addr, addr + hostarch.Addr(fr.Length())})
+	return nil
+}
+
+func (*mapRecorder) Unmap(hostarch.Addr, uint64)                                    {}
+func (*mapRecorder) Release()                                                       {}
+func (*mapRecorder) PreFork()                                                       {}
+func (*mapRecorder) PostFork()                                                      {}
+func (*mapRecorder) UserModifiedGS(context.Context, platform.MemoryManager) error   { return nil }
+func (*mapRecorder) PrepareForPtrace(context.Context, platform.MemoryManager) error { return nil }
+
+// useMapRecorder replaces mm's AddressSpace with a mapRecorder.
+func useMapRecorder(mm *MemoryManager) *mapRecorder {
+	as := &mapRecorder{}
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+	if mm.as != nil {
+		mm.as.Release()
+	}
+	mm.as = as
+	return as
+}
+
+func TestFaultMapsOnlyNewPages(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		file       bool
+		fork       bool
+		childExits bool
+		wantFaults int
+	}{
+		{name: "heap", wantFaults: 4},
+		{name: "private-file", file: true, wantFaults: 4},
+		{name: "cow", fork: true, wantFaults: 2},
+		{name: "cow-owned", fork: true, childExits: true, wantFaults: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+			as := useMapRecorder(mm)
+
+			opts := memmap.MMapOpts{
+				Length:   3 * uint64(hostarch.HugePageSize),
+				Private:  true,
+				Perms:    hostarch.NoAccess,
+				MaxPerms: hostarch.AnyAccess,
+			}
+			if test.file {
+				mf := pgalloc.MemoryFileFromContext(ctx)
+				fr, err := mf.Allocate(opts.Length, pgalloc.AllocOpts{})
+				if err != nil {
+					t.Fatalf("failed to allocate memory file range: %v", err)
+				}
+				mappable := NewSpecialMappable("test_mappable", mf, fr)
+				defer mappable.DecRef(ctx)
+				opts.MappingIdentity = mappable
+				opts.Mappable = mappable
+			}
+			addr, err := mm.MMap(ctx, opts)
+			if err != nil {
+				t.Fatalf("MMap got err %v want nil", err)
+			}
+			// base is a huge page boundary with mapped pages on both sides.
+			base, _ := addr.HugeRoundUp()
+			base += hostarch.Addr(hostarch.HugePageSize)
+			var touches []hostarch.Addr
+			if test.fork {
+				// Write the pages around base, then fork, so the writes below
+				// break copy-on-write.
+				touches = []hostarch.Addr{base - hostarch.Addr(hostarch.PageSize), base}
+				if err := mm.MProtect(touches[0], 2*uint64(hostarch.PageSize), hostarch.ReadWrite, false); err != nil {
+					t.Fatalf("MProtect got err %v want nil", err)
+				}
+				if _, err := mm.CopyOut(ctx, touches[0], make([]byte, 2*hostarch.PageSize), usermem.IOOpts{}); err != nil {
+					t.Fatalf("CopyOut got err %v want nil", err)
+				}
+				mm2, err := mm.Fork(ctx)
+				if err != nil {
+					t.Fatalf("Fork got err %v want nil", err)
+				}
+				if test.childExits {
+					mm2.DecUsers(ctx)
+				} else {
+					defer mm2.DecUsers(ctx)
+				}
+			} else {
+				// Grow a heap a page at a time, as glibc does for thread arenas.
+				for i := 0; i < 4; i++ {
+					touches = append(touches, base+hostarch.Addr(i)*hostarch.Addr(hostarch.PageSize))
+				}
+			}
+			var mapped []hostarch.AddrRange
+			faults := 0
+			for _, touch := range touches {
+				if !test.fork {
+					if err := mm.MProtect(touch, uint64(hostarch.PageSize), hostarch.ReadWrite, false); err != nil {
+						t.Fatalf("MProtect(%#x) got err %v want nil", touch, err)
+					}
+				}
+				if slices.ContainsFunc(mapped, func(m hostarch.AddrRange) bool { return m.Contains(touch) }) {
+					continue
+				}
+				faults++
+				as.maps = nil
+				if err := mm.HandleUserFault(ctx, touch, hostarch.Write, 0); err != nil {
+					t.Fatalf("HandleUserFault(%#x) got err %v want nil", touch, err)
+				}
+				covered := false
+				for _, m := range as.maps {
+					if m.Contains(touch) {
+						covered = true
+					}
+					for _, old := range mapped {
+						if m.Overlaps(old) {
+							t.Errorf("fault at %#x mapped %v again (already mapped %v)", touch, m, old)
+						}
+					}
+				}
+				if !covered {
+					t.Errorf("fault at %#x mapped %v, want a range containing it", touch, as.maps)
+				}
+				mapped = append(mapped, as.maps...)
+			}
+			if faults != test.wantFaults {
+				t.Errorf("got %d faults, want %d", faults, test.wantFaults)
+			}
+		})
+	}
+}
+
+func TestFaultMapsWholeMappablePMA(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	as := useMapRecorder(mm)
+
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	fr, err := mf.Allocate(3*pageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatalf("failed to allocate memory file range: %v", err)
+	}
+	mappable := NewSpecialMappable("test_mappable", mf, fr)
+	defer mappable.DecRef(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          3 * pageSize,
+		MappingIdentity: mappable,
+		Mappable:        mappable,
+		Perms:           hostarch.ReadWrite,
+		MaxPerms:        hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	ar := hostarch.AddrRange{addr, addr + hostarch.Addr(3*pageSize)}
+
+	// Leave pmas around a gap that are not mapped in the AddressSpace.
+	if err := mm.HandleUserFault(ctx, addr, hostarch.Write, 0); err != nil {
+		t.Fatalf("HandleUserFault got err %v want nil", err)
+	}
+	if err := mm.Decommit(addr+hostarch.Addr(pageSize), pageSize); err != nil {
+		t.Fatalf("Decommit got err %v want nil", err)
+	}
+	if err := mm.MProtect(addr, 3*pageSize, hostarch.NoAccess, false); err != nil {
+		t.Fatalf("MProtect got err %v want nil", err)
+	}
+	if err := mm.MProtect(addr, 3*pageSize, hostarch.ReadWrite, false); err != nil {
+		t.Fatalf("MProtect got err %v want nil", err)
+	}
+
+	as.maps = nil
+	if err := mm.HandleUserFault(ctx, addr+hostarch.Addr(pageSize), hostarch.Write, 0); err != nil {
+		t.Fatalf("HandleUserFault got err %v want nil", err)
+	}
+	if len(as.maps) != 1 || !as.maps[0].IsSupersetOf(ar) {
+		t.Errorf("fault mapped %v, want %v", as.maps, ar)
 	}
 }
