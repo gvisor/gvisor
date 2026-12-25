@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/aio"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -231,7 +232,7 @@ func (w *FDWriter) Wait(cs []Completion, minCompletions int) ([]Completion, erro
 		fd := int(w.fd.Load())
 		var err error
 		if w.allocate {
-			err = unix.Fallocate(fd, 0 /* mode */, w.fileSize, newSize-w.fileSize)
+			err = fsutil.Fallocate(fd, 0 /* mode */, w.fileSize, newSize-w.fileSize)
 			if err == unix.EOPNOTSUPP {
 				// Extending the file without allocating blocks still
 				// prevents writes from extending it.

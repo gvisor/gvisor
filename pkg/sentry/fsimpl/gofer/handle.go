@@ -17,6 +17,7 @@ package gofer
 import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
@@ -82,7 +83,7 @@ func (h *handle) allocate(ctx context.Context, mode, offset, length uint64) erro
 		return h.fdLisa.Allocate(ctx, mode, offset, length)
 	}
 	if h.fd >= 0 {
-		return unix.Fallocate(int(h.fd), uint32(mode), int64(offset), int64(length))
+		return fsutil.Fallocate(int(h.fd), uint32(mode), int64(offset), int64(length))
 	}
 	return nil
 }
