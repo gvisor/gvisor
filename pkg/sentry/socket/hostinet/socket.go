@@ -111,6 +111,7 @@ type Socket struct {
 	// concrete file anyway.
 	vfs.DentryMetadataFileDescriptionImpl
 	socket.SendReceiveTimeout
+	socket.SocketCookie
 
 	family   int            // Read-only.
 	stype    linux.SockType // Read-only.

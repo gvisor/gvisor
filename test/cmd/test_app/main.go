@@ -51,6 +51,7 @@ func main() {
 	subcommands.Register(new(execFromThread), "")
 	subcommands.Register(new(fdReceiver), "")
 	subcommands.Register(new(fdSender), "")
+	subcommands.Register(new(socketCookie), "")
 	subcommands.Register(new(forkBomb), "")
 	subcommands.Register(new(fsTreeCreator), "")
 	subcommands.Register(new(fsTreeVerify), "")
