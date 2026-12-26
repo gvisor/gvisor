@@ -15,6 +15,7 @@
 package sandbox
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -154,9 +155,9 @@ func hasFDBasedLink(args *sentryapi.CreateLinksAndRoutesArgs, name string) bool 
 }
 
 // primaryInterface returns the interface name that handles default traffic
-// and is present in FDBasedLinks. If a default gateway is configured on an
-// interface that is not in FDBasedLinks (e.g. an XDP link), or if IPv4 and
-// IPv6 default gateways point to different interfaces, an error is returned
+// and is present in FDBasedLinks. If a default route is configured on an
+// interface that is not in FDBasedLinks (e.g. an XDP link), or if the IPv4 and
+// IPv6 default routes point to different interfaces, an error is returned
 // rather than falling back so default traffic cannot silently bypass the UDS
 // link.
 func primaryInterface(args *sentryapi.CreateLinksAndRoutesArgs) (string, error) {
@@ -165,14 +166,23 @@ func primaryInterface(args *sentryapi.CreateLinksAndRoutesArgs) (string, error) 
 	}
 	v4Gw := args.Defaultv4Gateway.Name
 	v6Gw := args.Defaultv6Gateway.Name
+	for _, l := range args.LoopbackLinks {
+		// Traffic to a loopback link does not leave the sandbox.
+		if l.Name == v4Gw {
+			v4Gw = ""
+		}
+		if l.Name == v6Gw {
+			v6Gw = ""
+		}
+	}
 	if v4Gw != "" && !hasFDBasedLink(args, v4Gw) {
-		return "", fmt.Errorf("default IPv4 gateway interface %q is not an fd-based link", v4Gw)
+		return "", fmt.Errorf("default IPv4 route interface %q is not an fd-based link", v4Gw)
 	}
 	if v6Gw != "" && !hasFDBasedLink(args, v6Gw) {
-		return "", fmt.Errorf("default IPv6 gateway interface %q is not an fd-based link", v6Gw)
+		return "", fmt.Errorf("default IPv6 route interface %q is not an fd-based link", v6Gw)
 	}
 	if v4Gw != "" && v6Gw != "" && v4Gw != v6Gw {
-		return "", fmt.Errorf("default IPv4 gateway interface %q and default IPv6 gateway interface %q differ", v4Gw, v6Gw)
+		return "", fmt.Errorf("default IPv4 route interface %q and default IPv6 route interface %q differ", v4Gw, v6Gw)
 	}
 	if v4Gw != "" {
 		return v4Gw, nil
@@ -412,6 +422,7 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6, excludeRDMADevices 
 		AllowConnectedOnSave:         conf.AllowConnectedOnSave,
 		AllowExternalLoopbackTraffic: conf.Netgofer.AllowLoopback(),
 	}
+	var defaultRoutes []defaultRoute
 
 	for _, iface := range ifaces {
 		if rdmaLinks[iface.Name] {
@@ -430,11 +441,12 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6, excludeRDMADevices 
 
 		// We build our own loopback device.
 		if iface.Flags&net.FlagLoopback != 0 {
-			link, err := loopbackLink(conf, iface, allAddrs, disableIPv6)
+			link, defaults, err := loopbackLink(conf, iface, allAddrs, disableIPv6)
 			if err != nil {
 				return sentryapi.CreateLinksAndRoutesArgs{}, fmt.Errorf("getting loopback link for iface %q: %w", iface.Name, err)
 			}
 			args.LoopbackLinks = append(args.LoopbackLinks, link)
+			defaultRoutes = append(defaultRoutes, defaults...)
 			continue
 		}
 
@@ -482,25 +494,11 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6, excludeRDMADevices 
 
 		// Scrape the routes before removing the address, since that
 		// will remove the routes as well.
-		routes, defv4, defv6, err := routesForIface(iface, disableIPv6)
+		routes, defaults, err := routesForIface(iface, disableIPv6)
 		if err != nil {
 			return sentryapi.CreateLinksAndRoutesArgs{}, fmt.Errorf("getting routes for interface %q: %v", iface.Name, err)
 		}
-		if defv4 != nil {
-			if !args.Defaultv4Gateway.Route.Empty() {
-				return sentryapi.CreateLinksAndRoutesArgs{}, fmt.Errorf("more than one default route found, interface: %v, route: %v, default route: %+v", iface.Name, defv4, args.Defaultv4Gateway)
-			}
-			args.Defaultv4Gateway.Route = *defv4
-			args.Defaultv4Gateway.Name = iface.Name
-		}
-
-		if defv6 != nil {
-			if !args.Defaultv6Gateway.Route.Empty() {
-				return sentryapi.CreateLinksAndRoutesArgs{}, fmt.Errorf("more than one default route found, interface: %v, route: %v, default route: %+v", iface.Name, defv6, args.Defaultv6Gateway)
-			}
-			args.Defaultv6Gateway.Route = *defv6
-			args.Defaultv6Gateway.Name = iface.Name
-		}
+		defaultRoutes = append(defaultRoutes, defaults...)
 
 		// Get the link for the interface.
 		ifaceLink, err := netlink.LinkByName(iface.Name)
@@ -548,6 +546,7 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6, excludeRDMADevices 
 		}
 	}
 
+	setDefaultRoutes(&args, defaultRoutes)
 	return args, nil
 }
 
@@ -966,8 +965,14 @@ func createSocket(iface net.Interface, ifaceLink netlink.Link, enableGSO bool) (
 // loopbackLink returns the link with addresses and routes for a loopback
 // interface. It synthesizes subnet routes from the interface addresses and
 // also collects any additional routes configured on the loopback interface
-// (e.g. routes added by podman-network-create --route).
-func loopbackLink(conf *config.Config, iface net.Interface, addrs []net.Addr, disableIPv6 bool) (sentryapi.LoopbackLink, error) {
+// (e.g. routes added by podman-network-create --route). It returns the default
+// routes separately, like routesForIface.
+func loopbackLink(
+	conf *config.Config,
+	iface net.Interface,
+	addrs []net.Addr,
+	disableIPv6 bool,
+) (sentryapi.LoopbackLink, []defaultRoute, error) {
 	link := sentryapi.LoopbackLink{
 		Name:      iface.Name,
 		Multicast: iface.Flags&net.FlagMulticast != 0,
@@ -976,12 +981,12 @@ func loopbackLink(conf *config.Config, iface net.Interface, addrs []net.Addr, di
 	for _, addr := range addrs {
 		ipNet, ok := addr.(*net.IPNet)
 		if !ok {
-			return sentryapi.LoopbackLink{}, fmt.Errorf("address is not IPNet: %+v", addr)
+			return sentryapi.LoopbackLink{}, nil, fmt.Errorf("address is not IPNet: %+v", addr)
 		}
 
 		prefix, err := prefixFromIPNet(ipNet)
 		if err != nil {
-			return sentryapi.LoopbackLink{}, err
+			return sentryapi.LoopbackLink{}, nil, err
 		}
 		if disableIPv6 && prefix.Addr().Is6() {
 			continue
@@ -1010,86 +1015,117 @@ func loopbackLink(conf *config.Config, iface net.Interface, addrs []net.Addr, di
 	// the main routing table (e.g. custom routes added by
 	// podman-network-create --route). These are distinct from the
 	// address-derived routes above which live in the local table.
-	routes, _, _, err := routesForIface(iface, disableIPv6)
+	routes, defaults, err := routesForIface(iface, disableIPv6)
 	if err != nil {
-		return sentryapi.LoopbackLink{}, fmt.Errorf("getting routes for loopback %q: %w", iface.Name, err)
+		return sentryapi.LoopbackLink{}, nil, fmt.Errorf("getting routes for loopback %q: %w", iface.Name, err)
 	}
 	link.Routes = append(link.Routes, routes...)
 
-	return link, nil
+	return link, defaults, nil
+}
+
+// defaultRoute is a default route with its metric in the network namespace that
+// it comes from.
+type defaultRoute struct {
+	sentryapi.DefaultRoute
+	metric int
+}
+
+// setDefaultRoutes sets the default route of each IP version to the one with
+// the lowest metric. It adds the others to the routes of their links, ordered by
+// metric.
+//
+// If metrics are equal, the route of the first link wins. This is deliberate,
+// and differs from Linux, which prefers the IPv4 route added last. IPv4 and IPv6
+// then use the same link if both links have both, as primaryInterface requires,
+// and the choice does not depend on the order in which routes were added.
+func setDefaultRoutes(args *sentryapi.CreateLinksAndRoutesArgs, defaultRoutes []defaultRoute) {
+	slices.SortStableFunc(defaultRoutes, func(a, b defaultRoute) int {
+		return cmp.Compare(a.metric, b.metric)
+	})
+	linkRoutes := make(map[string]*[]sentryapi.Route)
+	for i := range args.LoopbackLinks {
+		linkRoutes[args.LoopbackLinks[i].Name] = &args.LoopbackLinks[i].Routes
+	}
+	for i := range args.FDBasedLinks {
+		linkRoutes[args.FDBasedLinks[i].Name] = &args.FDBasedLinks[i].Routes
+	}
+	for i := range args.XDPLinks {
+		linkRoutes[args.XDPLinks[i].Name] = &args.XDPLinks[i].Routes
+	}
+	for _, r := range defaultRoutes {
+		best := &args.Defaultv4Gateway
+		if r.Route.Destination.Addr().Is6() {
+			best = &args.Defaultv6Gateway
+		}
+		if best.Route.Empty() {
+			*best = r.DefaultRoute
+			continue
+		}
+		routes := linkRoutes[r.Name]
+		*routes = append(*routes, r.Route)
+	}
 }
 
 // routesForIface iterates over all routes for the given interface and converts
-// them to sentryapi.Routes. It also returns a default v4/v6 route if found.
-func routesForIface(iface net.Interface, disableIPv6 bool) ([]sentryapi.Route, *sentryapi.Route, *sentryapi.Route, error) {
-	link, err := netlink.LinkByIndex(iface.Index)
+// them to sentryapi.Routes. It returns the default routes separately.
+func routesForIface(
+	iface net.Interface,
+	disableIPv6 bool,
+) ([]sentryapi.Route, []defaultRoute, error) {
+	// A filter by link would drop the routes with more than one next hop.
+	rs, err := netlink.RouteList(nil, netlink.FAMILY_ALL)
 	if err != nil {
-		return nil, nil, nil, err
-	}
-	rs, err := netlink.RouteList(link, netlink.FAMILY_ALL)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("getting routes from %q: %v", iface.Name, err)
+		return nil, nil, fmt.Errorf("getting routes: %w", err)
 	}
 
-	var defv4, defv6 *sentryapi.Route
 	var routes []sentryapi.Route
+	var defaultRoutes []defaultRoute
 	for _, r := range rs {
-		mtu := uint32(r.MTU)
-		var gateway netip.Addr
-		if r.Gw != nil {
-			var ok bool
-			gateway, ok = netip.AddrFromSlice(r.Gw)
-			if !ok {
-				return nil, nil, nil, fmt.Errorf("invalid gateway address: %v for route: %+v", r.Gw, r)
-			}
+		hops := r.MultiPath
+		if len(hops) == 0 {
+			hops = []*netlink.NexthopInfo{{LinkIndex: r.LinkIndex, Gw: r.Gw}}
 		}
-
-		// Is it a default route?
-		if r.Dst == nil {
-			if r.Gw == nil {
-				return nil, nil, nil, fmt.Errorf("default route with no gateway %q: %+v", iface.Name, r)
+		for _, hop := range hops {
+			if hop.LinkIndex != iface.Index {
+				continue
 			}
-			// Create a catch all route to the gateway.
-			switch {
-			case gateway.Is4():
-				if defv4 != nil {
-					return nil, nil, nil, fmt.Errorf("more than one default route found %q, def: %+v, route: %+v", iface.Name, defv4, r)
-				}
-				defv4 = &sentryapi.Route{
-					Destination: netip.PrefixFrom(netip.IPv4Unspecified(), 0),
-					Gateway:     gateway,
-					MTU:         mtu,
-				}
-			case gateway.Is6():
-				if defv6 != nil {
-					return nil, nil, nil, fmt.Errorf("more than one default route found %q, def: %+v, route: %+v", iface.Name, defv6, r)
-				}
-
-				if !disableIPv6 {
-					defv6 = &sentryapi.Route{
-						Destination: netip.PrefixFrom(netip.IPv6Unspecified(), 0),
-						Gateway:     gateway,
-						MTU:         mtu,
-					}
+			var gateway netip.Addr
+			if hop.Gw != nil {
+				var ok bool
+				gateway, ok = netip.AddrFromSlice(hop.Gw)
+				if !ok {
+					return nil, nil, fmt.Errorf("invalid gateway address: %v for route: %+v", hop.Gw, r)
 				}
 			}
-			continue
-		}
 
-		dst, err := prefixFromIPNet(r.Dst)
-		if err != nil {
-			return nil, nil, nil, err
+			// Only routes that are not IP routes have no destination.
+			if r.Dst == nil {
+				return nil, nil, fmt.Errorf("route with no IP destination %q: %+v", iface.Name, r)
+			}
+			dst, err := prefixFromIPNet(r.Dst)
+			if err != nil {
+				return nil, nil, err
+			}
+			if disableIPv6 && dst.Addr().Is6() {
+				continue
+			}
+			route := sentryapi.Route{
+				Destination: dst.Masked(),
+				Gateway:     gateway,
+				MTU:         uint32(r.MTU),
+			}
+			if dst.Bits() == 0 {
+				defaultRoutes = append(defaultRoutes, defaultRoute{
+					DefaultRoute: sentryapi.DefaultRoute{Name: iface.Name, Route: route},
+					metric:       r.Priority,
+				})
+			} else {
+				routes = append(routes, route)
+			}
 		}
-		if disableIPv6 && dst.Addr().Is6() {
-			continue
-		}
-		routes = append(routes, sentryapi.Route{
-			Destination: dst.Masked(),
-			Gateway:     gateway,
-			MTU:         mtu,
-		})
 	}
-	return routes, defv4, defv6, nil
+	return routes, defaultRoutes, nil
 }
 
 func prefixIPNet(prefix netip.Prefix) *net.IPNet {

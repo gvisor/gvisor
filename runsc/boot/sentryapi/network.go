@@ -51,7 +51,8 @@ type Route struct {
 	MTU         uint32
 }
 
-// DefaultRoute represents a catch all route to the default gateway.
+// DefaultRoute represents a catch all route. It has no gateway if it sends the
+// traffic directly to the link.
 type DefaultRoute struct {
 	Route Route
 	Name  string
@@ -162,6 +163,8 @@ type CreateLinksAndRoutesArgs struct {
 	FDBasedLinks  []FDBasedLink
 	XDPLinks      []XDPLink
 
+	// Defaultv4Gateway and Defaultv6Gateway are preferred over the default
+	// routes in the links.
 	Defaultv4Gateway DefaultRoute
 	Defaultv6Gateway DefaultRoute
 

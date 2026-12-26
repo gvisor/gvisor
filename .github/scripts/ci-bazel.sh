@@ -62,7 +62,6 @@ excluded_targets=(
   -//test/runtimes/...               # TODO: Load runtime images from declared archives.
   -//test/tpu/...                    # TODO: Route to executors with TPU devices.
   -//pkg/sentry/devices/nvproxy:nvproxy_driver_parity_test   # TODO: Declare the NVIDIA driver archives (gVisor #18332).
-  -//runsc/sandbox:sandbox_test                              # TODO: Declare the sandbox test capabilities.
 
   # TODO(https://github.com/gvisor/gvisor/pull/18712): Re-enable this
   # after the test restores its network namespace only when unshare succeeds.

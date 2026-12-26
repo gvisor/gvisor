@@ -24,8 +24,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
-	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
@@ -87,10 +87,41 @@ func TestSlowLinkFiles(t *testing.T) {
 	}
 }
 
-// sidecarsOf returns the PIDs of the FD parking sidecars whose FD 3 is a
-// pidfd of the process `pid`. `binaryPath` is the resolved path of the
-// sidecar binary.
-func sidecarsOf(t *testing.T, pid int, binaryPath string) []string {
+const (
+	// roleFDParking, as childRoleEnv, makes the test binary record its arguments
+	// and then become the FD parking sidecar.
+	roleFDParking = "fd-parking"
+
+	// childArgsFileEnv is the path of the FIFO that gets the arguments.
+	childArgsFileEnv = "SANDBOX_TEST_CHILD_ARGS_FILE"
+
+	// childFDParkingEnv is the path of the sidecar binary.
+	childFDParkingEnv = "SANDBOX_TEST_CHILD_FD_PARKING"
+)
+
+func init() {
+	if os.Getenv(childRoleEnv) == roleFDParking {
+		runFDParking()
+	}
+}
+
+// runFDParking writes the arguments of this process to a FIFO, and then
+// replaces this process with the sidecar. The exec closes the FIFO.
+func runFDParking() {
+	args, err := os.OpenFile(os.Getenv(childArgsFileEnv), os.O_WRONLY, 0)
+	if err != nil {
+		childFatalf("opening the arguments FIFO: %v", err)
+	}
+	if _, err := args.WriteString(strings.Join(os.Args, "\x00")); err != nil {
+		childFatalf("writing the arguments: %v", err)
+	}
+	err = syscall.Exec(os.Getenv(childFDParkingEnv), os.Args, nil)
+	childFatalf("starting the sidecar: %v", err)
+}
+
+// sidecarsOf returns the PIDs of the processes other than this one whose FD 3
+// is a pidfd of the process `pid`.
+func sidecarsOf(t *testing.T, pid int) []string {
 	t.Helper()
 	infos, err := filepath.Glob("/proc/[0-9]*/fdinfo/3")
 	if err != nil {
@@ -102,28 +133,26 @@ func sidecarsOf(t *testing.T, pid int, binaryPath string) []string {
 		if err != nil || !strings.Contains(string(data), fmt.Sprintf("\nPid:\t%d\n", pid)) {
 			continue
 		}
-		dir := filepath.Dir(filepath.Dir(info))
-		exe, err := os.Readlink(filepath.Join(dir, "exe"))
-		if err != nil || strings.TrimSuffix(exe, " (deleted)") != binaryPath {
-			continue
+		if sidecar := filepath.Base(filepath.Dir(filepath.Dir(info))); sidecar != strconv.Itoa(os.Getpid()) {
+			pids = append(pids, sidecar)
 		}
-		pids = append(pids, filepath.Base(dir))
 	}
 	return pids
 }
 
-// expectOtherEndClosed checks that the other end of `socket` gets closed.
-func expectOtherEndClosed(t *testing.T, socket *os.File) {
+// waitOtherEndClosed waits until the other end of `socket` is closed.
+func waitOtherEndClosed(t *testing.T, socket *os.File) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		err := unix.Sendmsg(int(socket.Fd()), []byte{0}, nil, nil, unix.MSG_NOSIGNAL|unix.MSG_DONTWAIT)
-		if err == unix.EPIPE {
-			return
+	fds := []unix.PollFd{{Fd: int32(socket.Fd())}}
+	for {
+		_, err := unix.Poll(fds, -1)
+		if err == unix.EINTR {
+			continue
 		}
-		if time.Now().After(deadline) {
-			t.Errorf("other end of the socket is open: send error is %v, expected EPIPE", err)
-			return
+		if err != nil || fds[0].Revents != unix.POLLHUP {
+			t.Errorf("poll of the socket returned events %#x (error: %v), expected POLLHUP", fds[0].Revents, err)
 		}
+		return
 	}
 }
 
@@ -135,17 +164,18 @@ func TestStartFDParking(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cannot find the sidecar binary: %v", err)
 	}
-	if err := os.Symlink(path, filepath.Join(os.Getenv("GVISOR_SIDECAR_BINARIES_DIR"), filepath.Base(path))); err != nil && !errors.Is(err, os.ErrExist) {
+	path, err = filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("cannot resolve the sidecar binary: %v", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(exe, filepath.Join(os.Getenv("GVISOR_SIDECAR_BINARIES_DIR"), gvisorbinaries.FDParking.Name)); err != nil && !errors.Is(err, os.ErrExist) {
 		t.Fatalf("cannot add the sidecar binary: %v", err)
 	}
-	binary, err := gvisorbinaries.FDParking.Path()
-	if err != nil {
-		t.Fatalf("cannot find the added sidecar binary: %v", err)
-	}
-	resolvedBinary, err := filepath.EvalSymlinks(binary)
-	if err != nil {
-		t.Fatalf("cannot resolve the sidecar binary %q: %v", binary, err)
-	}
+	defer func() { fdParkingTestEnv = nil }()
 	const (
 		vm            = "anon_inode:kvm-vm"
 		idleCapDevice = "/dev/cpu_dma_latency"
@@ -169,112 +199,102 @@ func TestStartFDParking(t *testing.T) {
 			defer func() { cpuIdleStateCapEnabled = oldCap }()
 			cpuIdleStateCapEnabled = func(*specs.Spec, *config.Config) bool { return tc.idleCap }
 
-			// check returns false if the sidecar replaced its arguments,
-			// at the end of its grace period, before `check` read them.
-			check := func() bool {
-				sbx := exec.Command("sleep", "1000")
-				if err := sbx.Start(); err != nil {
-					t.Fatalf("cannot start sandbox stand-in: %v", err)
-				}
-				defer func() {
-					sbx.Process.Kill()
-					sbx.Wait()
-				}()
-				s := &Sandbox{}
-				s.Pid.Store(sbx.Process.Pid)
-
-				// The read ends see EOF once nothing holds the write ends.
-				pipe := func() (r, w *os.File) {
-					r, w, err := os.Pipe()
-					if err != nil {
-						t.Fatalf("cannot create pipe: %v", err)
-					}
-					t.Cleanup(func() {
-						r.Close()
-						w.Close()
-					})
-					return r, w
-				}
-				var held []*os.File
-				var files parkedFDs
-				for range tc.files {
-					r, w := pipe()
-					held = append(held, r)
-					files = append(files, w)
-				}
-				socket, wait := s.startFDParking(&config.Config{Platform: tc.platform}, &specs.Spec{}, files)
-				wait()
-				for _, f := range files {
-					f.Close()
-				}
-				if socket != nil {
-					defer socket.Close()
-				}
-				if got, want := socket != nil, len(tc.wantPredicates) > 0; got != want {
-					t.Fatalf("startFDParking returned a socket: %t, expected %t", got, want)
-				}
-				sidecars := sidecarsOf(t, sbx.Process.Pid, resolvedBinary)
-				if tc.files == 0 && len(tc.wantPredicates) == 0 {
-					if len(sidecars) != 0 {
-						t.Fatalf("sandbox has sidecars %v, expected none", sidecars)
-					}
-					return true
-				}
-				if len(sidecars) != 1 {
-					t.Fatalf("sandbox has %d sidecars (%v), expected 1", len(sidecars), sidecars)
-				}
-				if socket != nil {
-					if link, err := os.Readlink(filepath.Join("/proc", sidecars[0], "fd", "4")); err != nil || !strings.HasPrefix(link, "socket:[") {
-						t.Errorf("FD 4 of the sidecar is %q (error: %v), expected a socket", link, err)
-					}
-				}
-				cmdline, err := os.ReadFile(filepath.Join("/proc", sidecars[0], "cmdline"))
-				if err != nil {
-					t.Fatalf("cannot read sidecar cmdline: %v", err)
-				}
-				args := strings.Split(strings.TrimSuffix(string(cmdline), "\x00"), "\x00")
-				if len(args) < 2 || args[1] == "" {
-					return false
-				}
-				wantArgs := append([]string{"runsc-fd-parking", strconv.Itoa(tc.files)}, tc.wantPredicates...)
-				if !slices.Equal(args, wantArgs) {
-					t.Errorf("sidecar arguments are %q, expected %q", args, wantArgs)
-				}
-				if socket != nil {
-					// Using pipe as a stand-in because it matches none of the predicates.
-					r, w := pipe()
-					if err := unix.Sendmsg(int(socket.Fd()), []byte{0}, unix.UnixRights(int(w.Fd())), nil, 0); err != nil {
-						t.Fatalf("cannot send file: %v", err)
-					}
-					w.Close()
-					r.SetReadDeadline(time.Now().Add(5 * time.Second))
-					if _, err := r.Read(make([]byte, 1)); err != io.EOF {
-						t.Errorf("sent file that matches no predicate was not released: read error is %v, expected EOF", err)
-					}
-					expectOtherEndClosed(t, socket) // The sidecar and `startFDParking` close the other end.
-				}
-				for i, r := range held {
-					r.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-					if _, err := r.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
-						t.Errorf("file %d was released while the sandbox runs: read error is %v, expected deadline exceeded", i, err)
-					}
-				}
+			sbx := exec.Command("sleep", "1000")
+			if err := sbx.Start(); err != nil {
+				t.Fatalf("cannot start sandbox stand-in: %v", err)
+			}
+			defer func() {
 				sbx.Process.Kill()
 				sbx.Wait()
-				for i, r := range held {
-					r.SetReadDeadline(time.Now().Add(5 * time.Second))
-					if _, err := r.Read(make([]byte, 1)); err != io.EOF {
-						t.Errorf("file %d was not released after the sandbox exited: read error is %v, expected EOF", i, err)
-					}
+			}()
+			s := &Sandbox{}
+			s.Pid.Store(sbx.Process.Pid)
+
+			// The read ends see EOF once nothing holds the write ends.
+			pipe := func() (r, w *os.File) {
+				r, w, err := os.Pipe()
+				if err != nil {
+					t.Fatalf("cannot create pipe: %v", err)
 				}
-				return true
+				t.Cleanup(func() {
+					r.Close()
+					w.Close()
+				})
+				return r, w
 			}
-			for range 5 {
-				if check() {
-					return
+			var held []*os.File
+			var files parkedFDs
+			for range tc.files {
+				r, w := pipe()
+				held = append(held, r)
+				files = append(files, w)
+			}
+			argsFile := makeFIFO(t)
+			fdParkingTestEnv = []string{
+				childRoleEnv + "=" + roleFDParking,
+				childArgsFileEnv + "=" + argsFile,
+				childFDParkingEnv + "=" + path,
+			}
+			socket, wait := s.startFDParking(&config.Config{Platform: tc.platform}, &specs.Spec{}, files)
+			wait()
+			for _, f := range files {
+				f.Close()
+			}
+			if socket != nil {
+				defer socket.Close()
+			}
+			if got, want := socket != nil, len(tc.wantPredicates) > 0; got != want {
+				t.Fatalf("startFDParking returned a socket: %t, expected %t", got, want)
+			}
+			sidecars := sidecarsOf(t, sbx.Process.Pid)
+			if tc.files == 0 && len(tc.wantPredicates) == 0 {
+				if len(sidecars) != 0 {
+					t.Fatalf("sandbox has sidecars %v, expected none", sidecars)
+				}
+				return
+			}
+			if len(sidecars) != 1 {
+				t.Fatalf("sandbox has %d sidecars (%v), expected 1", len(sidecars), sidecars)
+			}
+			args, err := os.ReadFile(argsFile) // Returns once the sidecar runs.
+			if err != nil {
+				t.Fatalf("cannot read sidecar arguments: %v", err)
+			}
+			wantArgs := append([]string{"runsc-fd-parking", strconv.Itoa(tc.files)}, tc.wantPredicates...)
+			if got := strings.Split(string(args), "\x00"); !slices.Equal(got, wantArgs) {
+				t.Errorf("sidecar arguments are %q, expected %q", got, wantArgs)
+			}
+			if exe, err := os.Readlink(filepath.Join("/proc", sidecars[0], "exe")); err != nil || exe != path {
+				t.Fatalf("sidecar runs %q (error: %v), expected %q", exe, err, path)
+			}
+			if socket != nil {
+				if link, err := os.Readlink(filepath.Join("/proc", sidecars[0], "fd", "4")); err != nil || !strings.HasPrefix(link, "socket:[") {
+					t.Errorf("FD 4 of the sidecar is %q (error: %v), expected a socket", link, err)
+				}
+				// Using pipe as a stand-in because it matches none of the predicates.
+				r, w := pipe()
+				if err := unix.Sendmsg(int(socket.Fd()), []byte{0}, unix.UnixRights(int(w.Fd())), nil, 0); err != nil {
+					t.Fatalf("cannot send file: %v", err)
+				}
+				w.Close()
+				if _, err := r.Read(make([]byte, 1)); err != io.EOF {
+					t.Errorf("sent file that matches no predicate was not released: read error is %v, expected EOF", err)
+				}
+				waitOtherEndClosed(t, socket) // The sidecar and `startFDParking` close the other end.
+			}
+			for i, r := range held {
+				fds := []unix.PollFd{{Fd: int32(r.Fd()), Events: unix.POLLIN}}
+				if n, err := unix.Poll(fds, 0); n != 0 || err != nil {
+					t.Errorf("file %d was released while the sandbox runs: poll returned (%d, %v), events %#x", i, n, err, fds[0].Revents)
 				}
 			}
-			t.Fatalf("sidecar replaced its arguments before the test read them, 5 times")
+			sbx.Process.Kill()
+			sbx.Wait()
+			for i, r := range held {
+				if _, err := r.Read(make([]byte, 1)); err != io.EOF {
+					t.Errorf("file %d was not released after the sandbox exited: read error is %v, expected EOF", i, err)
+				}
+			}
 		})
 	}
 }
@@ -299,5 +319,5 @@ func TestStartFDParkingNoSidecar(t *testing.T) {
 		t.Fatalf("startFDParking returned no socket")
 	}
 	defer socket.Close()
-	expectOtherEndClosed(t, socket)
+	waitOtherEndClosed(t, socket)
 }

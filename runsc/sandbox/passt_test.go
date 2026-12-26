@@ -16,6 +16,7 @@ package sandbox
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -51,8 +52,8 @@ const (
 	// PID of its daemon.
 	childPIDFileEnv = "SANDBOX_TEST_CHILD_PID_FILE"
 
-	// childEOFFileEnv is the path of the file that the fake passt daemon
-	// creates when it reads EOF on the passt socket.
+	// childEOFFileEnv is the path of the FIFO that the fake passt daemon
+	// opens when it reads EOF on the passt socket.
 	childEOFFileEnv = "SANDBOX_TEST_CHILD_EOF_FILE"
 
 	// childVersionEnv is the version that the fake passt prints for
@@ -64,6 +65,10 @@ const (
 	// call _exit() without flushing buffered stdout).
 	childVersionPTYOnlyEnv = "SANDBOX_TEST_CHILD_VERSION_PTY_ONLY"
 
+	// childHangFileEnv is the path of the FIFO that a fake passt that does not
+	// exit opens.
+	childHangFileEnv = "SANDBOX_TEST_CHILD_HANG_FILE"
+
 	// childCgroupMarkerEnv is the path of a file that must exist when the fake
 	// passt starts (see joinCountingCgroup).
 	childCgroupMarkerEnv = "SANDBOX_TEST_CHILD_CGROUP_MARKER"
@@ -73,7 +78,7 @@ const (
 	rolePasstOK      = "passt-ok"      // Writes a greeting to the socket and exits.
 	rolePasstDaemon  = "passt-daemon"  // Like passt-ok, but leaves a daemon running.
 	rolePasstFail    = "passt-fail"    // Prints an error and exits with status 1.
-	rolePasstHang    = "passt-hang"    // Does not exit before the start timeout.
+	rolePasstHang    = "passt-hang"    // Does not exit.
 	rolePasstVersion = "passt-version" // Prints childVersionEnv for --version.
 	roleDaemon       = "daemon"        // The daemon that passt-daemon starts.
 	roleNetgofer     = "netgofer"
@@ -123,6 +128,10 @@ func TestMain(m *testing.M) {
 		_ = os.RemoveAll(sidecarDir)
 		fmt.Fprintf(os.Stderr, "setting up the fake netgofer failed: %v\n", err)
 		os.Exit(1)
+	}
+	// A slow machine must not make passt time out.
+	passtContext = func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		return context.WithCancel(ctx)
 	}
 	code := m.Run()
 	_ = os.RemoveAll(sidecarDir)
@@ -186,8 +195,7 @@ func runChild(role string) {
 		fmt.Fprintln(os.Stderr, "fake passt: setup failed")
 		os.Exit(1)
 	case rolePasstHang:
-		time.Sleep(30 * time.Second)
-		os.Exit(0)
+		fakePasstHang()
 	}
 	childFatalf("unknown role %q", role)
 }
@@ -246,7 +254,7 @@ func runFakePasstVersion() {
 	case fakePasstVersionEmpty:
 		os.Exit(0)
 	case fakePasstVersionHang:
-		time.Sleep(30 * time.Second)
+		fakePasstHang()
 	default:
 		fmt.Fprintln(os.Stderr, "fake passt: warning")
 		// Write directly to FD 1 (matching C stdio) so Go's netpoller does not
@@ -254,6 +262,16 @@ func runFakePasstVersion() {
 		_, _ = unix.Write(1, []byte(fmt.Sprintf("passt %s\nCopyright Red Hat\n", version)))
 	}
 	os.Exit(0)
+}
+
+// fakePasstHang opens the FIFO named by childHangFileEnv, and does not return.
+func fakePasstHang() {
+	if err := os.WriteFile(os.Getenv(childHangFileEnv), nil, 0600); err != nil {
+		childFatalf("opening the hang FIFO: %v", err)
+	}
+	for {
+		time.Sleep(time.Hour)
+	}
 }
 
 // startFakePasstDaemon starts the daemon of the fake passt with sock as FD 3.
@@ -281,14 +299,12 @@ func startFakePasstDaemon(sock *os.File) {
 }
 
 // runFakePasstDaemon reads the passt socket (FD 3) until the socket closes,
-// then creates the file named by childEOFFileEnv. The socket closes only
+// then opens the FIFO named by childEOFFileEnv. The socket closes only
 // after every copy of the netgofer end of the socket pair is closed.
 func runFakePasstDaemon() {
-	// Do not outlive a failed test.
-	time.AfterFunc(30*time.Second, func() { os.Exit(3) })
 	_, _ = io.Copy(io.Discard, os.NewFile(3, "passt"))
 	if err := os.WriteFile(os.Getenv(childEOFFileEnv), nil, 0600); err != nil {
-		childFatalf("writing the EOF file: %v", err)
+		childFatalf("opening the EOF FIFO: %v", err)
 	}
 	os.Exit(0)
 }
@@ -376,6 +392,37 @@ func useFakePasst(t *testing.T, role string, env ...string) string {
 		t.Fatalf("os.Executable() failed: %v", err)
 	}
 	return exe
+}
+
+// timeOutHangingPasst makes the time limit of passt expire once the fake passt
+// is in fakePasstHang. It returns the environment for useFakePasst.
+func timeOutHangingPasst(t *testing.T) string {
+	t.Helper()
+	fifo := makeFIFO(t)
+	old := passtContext
+	passtContext = func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(ctx)
+		go func() {
+			if _, err := os.ReadFile(fifo); err != nil {
+				t.Errorf("reading the hang FIFO: %v", err)
+			}
+			cancel()
+		}()
+		return ctx, cancel
+	}
+	t.Cleanup(func() { passtContext = old })
+	return childHangFileEnv + "=" + fifo
+}
+
+// makeFIFO returns the path of a new FIFO. os.ReadFile of it returns once
+// another process has opened it for writing, and closed it.
+func makeFIFO(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "fifo")
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		t.Fatalf("unix.Mkfifo(%q) failed: %v", path, err)
+	}
+	return path
 }
 
 func TestResolvePasstBinary(t *testing.T) {
@@ -534,11 +581,7 @@ func TestCheckPasstVersion(t *testing.T) {
 	})
 
 	t.Run("version command does not exit", func(t *testing.T) {
-		old := passtVersionTimeout
-		passtVersionTimeout = 250 * time.Millisecond
-		t.Cleanup(func() { passtVersionTimeout = old })
-
-		_, err := CheckPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"="+fakePasstVersionHang))
+		_, err := CheckPasstVersion(useFakePasst(t, rolePasstVersion, childVersionEnv+"="+fakePasstVersionHang, timeOutHangingPasst(t)))
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
 			t.Errorf("CheckPasstVersion() = %v, want error containing %q", err, "timed out")
 		}
@@ -592,11 +635,7 @@ func TestCheckPasstVersion(t *testing.T) {
 
 	t.Run("pty fallback times out", func(t *testing.T) {
 		requirePTMX(t)
-		old := passtVersionTimeout
-		passtVersionTimeout = 250 * time.Millisecond
-		t.Cleanup(func() { passtVersionTimeout = old })
-
-		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"="+fakePasstVersionHang)
+		exe := useFakePasst(t, rolePasstVersion, childVersionPTYOnlyEnv+"=1", childVersionEnv+"="+fakePasstVersionHang, timeOutHangingPasst(t))
 		_, err := CheckPasstVersion(exe)
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
 			t.Errorf("CheckPasstVersion() = %v, want error containing %q", err, "timed out")
@@ -858,25 +897,10 @@ func TestPasstLinksAndRoutes(t *testing.T) {
 	}
 }
 
-// readUntilEOF reads sock until EOF and returns the data. It fails the test
-// if EOF does not arrive.
+// readUntilEOF reads sock until EOF and returns the data.
 func readUntilEOF(t *testing.T, sock *os.File) string {
 	t.Helper()
-	dupFD, err := unix.FcntlInt(sock.Fd(), unix.F_DUPFD_CLOEXEC, 0)
-	if err != nil {
-		t.Fatalf("F_DUPFD_CLOEXEC failed: %v", err)
-	}
-	// Set O_NONBLOCK before os.NewFile so Go registers dupFD with the netpoller.
-	if err := unix.SetNonblock(dupFD, true); err != nil {
-		_ = unix.Close(dupFD)
-		t.Fatalf("SetNonblock failed: %v", err)
-	}
-	f := os.NewFile(uintptr(dupFD), "read-eof")
-	defer f.Close()
-	if err := f.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline failed: %v", err)
-	}
-	data, err := io.ReadAll(f)
+	data, err := io.ReadAll(sock)
 	if err != nil {
 		t.Fatalf("reading socket until EOF: %v", err)
 	}
@@ -911,11 +935,7 @@ func TestStartPasstTimeout(t *testing.T) {
 	if err := SetCloExeOnAllFDs(); err != nil {
 		t.Fatalf("SetCloExeOnAllFDs() failed: %v", err)
 	}
-	old := passtStartTimeout
-	passtStartTimeout = 250 * time.Millisecond
-	t.Cleanup(func() { passtStartTimeout = old })
-
-	sock, err := startPasst(useFakePasst(t, rolePasstHang), nil)
+	sock, err := startPasst(useFakePasst(t, rolePasstHang, timeOutHangingPasst(t)), nil)
 	if err == nil {
 		_ = sock.Close()
 		t.Fatal("startPasst() succeeded when passt did not exit, want timeout error")
@@ -1006,18 +1026,11 @@ func (c *peerUDSCapture) handle(args *sentryapi.CreateLinksAndRoutesArgs) error 
 	if err != nil {
 		return fmt.Errorf("F_DUPFD_CLOEXEC failed: %w", err)
 	}
-	// O_NONBLOCK registers the FD with Go's netpoller so SetReadDeadline works.
-	if err := unix.SetNonblock(dupFD, true); err != nil {
-		_ = unix.Close(dupFD)
-		return fmt.Errorf("SetNonblock failed: %w", err)
-	}
 	c.peer = os.NewFile(uintptr(dupFD), "peer-uds")
 	return nil
 }
 
 func (c *peerUDSCapture) readAck() (string, error) {
-	_ = c.peer.SetReadDeadline(time.Now().Add(5 * time.Second))
-	defer c.peer.SetReadDeadline(time.Time{})
 	buf := make([]byte, 128)
 	n, err := c.peer.Read(buf)
 	return string(buf[:n]), err
@@ -1085,7 +1098,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 
 	t.Run("attached", func(t *testing.T) {
 		tmp := t.TempDir()
-		eofFile := filepath.Join(tmp, "eof")
+		eofFile := makeFIFO(t)
 		pidFile := filepath.Join(tmp, "daemon.pid")
 		exe := useFakePasst(t, rolePasstDaemon, childEOFFileEnv+"="+eofFile, childPIDFileEnv+"="+pidFile)
 		sawEOF := false
@@ -1119,17 +1132,10 @@ func TestSetupNetworkPasst(t *testing.T) {
 		}
 		// The fake netgofer closed its passt socket. The fake passt daemon
 		// sees that only if runsc closed its own copy (DonateAndClose).
-		deadline := time.Now().Add(10 * time.Second)
-		for {
-			if _, err := os.Stat(eofFile); err == nil {
-				sawEOF = true
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("the fake passt daemon did not see the socket close: runsc may hold a copy of the netgofer passt socket")
-			}
-			time.Sleep(20 * time.Millisecond)
+		if _, err := os.ReadFile(eofFile); err != nil {
+			t.Fatalf("waiting for the fake passt daemon to see the socket close: %v", err)
 		}
+		sawEOF = true
 		capture.close()
 		s.stopNetgofer()
 		if s.NetgoferPid.Load() != 0 {

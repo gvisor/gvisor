@@ -125,6 +125,7 @@ func prepareRedirectInterfaceArgs(bind sentryapi.BindOpt, conf *config.Config, d
 
 	var args sentryapi.CreateLinksAndRoutesArgs
 	var netIface net.Interface
+	var defaultRoutes []defaultRoute
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 {
 			log.Infof("Skipping down interface: %+v", iface)
@@ -138,11 +139,12 @@ func prepareRedirectInterfaceArgs(bind sentryapi.BindOpt, conf *config.Config, d
 
 		// We build our own loopback device.
 		if iface.Flags&net.FlagLoopback != 0 {
-			link, err := loopbackLink(conf, iface, allAddrs, disableIPv6)
+			link, defaults, err := loopbackLink(conf, iface, allAddrs, disableIPv6)
 			if err != nil {
 				return sentryapi.CreateLinksAndRoutesArgs{}, net.Interface{}, fmt.Errorf("getting loopback link for iface %q: %w", iface.Name, err)
 			}
 			args.LoopbackLinks = append(args.LoopbackLinks, link)
+			defaultRoutes = append(defaultRoutes, defaults...)
 			continue
 		}
 
@@ -192,25 +194,11 @@ func prepareRedirectInterfaceArgs(bind sentryapi.BindOpt, conf *config.Config, d
 		}
 
 		// Scrape routes.
-		routes, defv4, defv6, err := routesForIface(iface, disableIPv6)
+		routes, defaults, err := routesForIface(iface, disableIPv6)
 		if err != nil {
 			return sentryapi.CreateLinksAndRoutesArgs{}, net.Interface{}, fmt.Errorf("getting routes for interface %q: %v", iface.Name, err)
 		}
-		if defv4 != nil {
-			if !args.Defaultv4Gateway.Route.Empty() {
-				return sentryapi.CreateLinksAndRoutesArgs{}, net.Interface{}, fmt.Errorf("more than one default route found, interface: %v, route: %v, default route: %+v", iface.Name, defv4, args.Defaultv4Gateway)
-			}
-			args.Defaultv4Gateway.Route = *defv4
-			args.Defaultv4Gateway.Name = iface.Name
-		}
-
-		if defv6 != nil {
-			if !args.Defaultv6Gateway.Route.Empty() {
-				return sentryapi.CreateLinksAndRoutesArgs{}, net.Interface{}, fmt.Errorf("more than one default route found, interface: %v, route: %v, default route: %+v", iface.Name, defv6, args.Defaultv6Gateway)
-			}
-			args.Defaultv6Gateway.Route = *defv6
-			args.Defaultv6Gateway.Name = iface.Name
-		}
+		defaultRoutes = append(defaultRoutes, defaults...)
 
 		// Get the link address of the interface.
 		ifaceLink, err := netlink.LinkByName(iface.Name)
@@ -241,6 +229,7 @@ func prepareRedirectInterfaceArgs(bind sentryapi.BindOpt, conf *config.Config, d
 	if len(args.XDPLinks) != 1 {
 		return sentryapi.CreateLinksAndRoutesArgs{}, net.Interface{}, fmt.Errorf("expected 1 XDP link, but found %d", len(args.XDPLinks))
 	}
+	setDefaultRoutes(&args, defaultRoutes)
 	return args, netIface, nil
 }
 

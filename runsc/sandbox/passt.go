@@ -89,12 +89,9 @@ var (
 		},
 	}
 
-	// passtStartTimeout bounds how long runsc waits for passt to initialize and
-	// daemonize.
-	passtStartTimeout = 30 * time.Second
-
-	// passtVersionTimeout bounds how long runsc waits for "passt --version".
-	passtVersionTimeout = 5 * time.Second
+	// passtContext limits the run time of passt. Unit tests override it, so that
+	// they do not depend on the speed of the machine.
+	passtContext = context.WithTimeout
 
 	// passtTestEnv is empty in production and overridden in unit tests that
 	// execute the test binary as a fake passt process.
@@ -102,6 +99,13 @@ var (
 )
 
 const (
+	// passtStartTimeout bounds how long runsc waits for passt to initialize and
+	// daemonize.
+	passtStartTimeout = 30 * time.Second
+
+	// passtVersionTimeout bounds how long runsc waits for "passt --version".
+	passtVersionTimeout = 5 * time.Second
+
 	// passtPrefixLen is the prefix length of the sandbox eth0 subnet.
 	passtPrefixLen = 24
 
@@ -250,7 +254,7 @@ func CheckPasstVersion(passtBinary string) (CheckedPasstBinary, error) {
 	if err != nil {
 		return CheckedPasstBinary{}, fmt.Errorf("%s: stat %q: %w", passtRequirement, passtBinary, err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), passtVersionTimeout)
+	ctx, cancel := passtContext(context.Background(), passtVersionTimeout)
 	defer cancel()
 
 	res, err := runPasstVersionSocket(ctx, passtBinary)
@@ -599,7 +603,7 @@ func startPasst(passtBinary string, cloneIntoCgroupFD *os.File) (*os.File, error
 	}
 	outW := os.NewFile(uintptr(outFDs[1]), "passt-output-w")
 
-	ctx, cancel := context.WithTimeout(context.Background(), passtStartTimeout)
+	ctx, cancel := passtContext(context.Background(), passtStartTimeout)
 	defer cancel()
 	cmd := passtCommand(ctx, passtBinary, passtArgs(3)...)
 	cmd.ExtraFiles = []*os.File{passtEnd}
