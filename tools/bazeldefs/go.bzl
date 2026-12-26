@@ -2,7 +2,7 @@
 
 load("@bazel_gazelle//:def.bzl", _gazelle = "gazelle")
 load("@bazel_lib//lib:run_binary.bzl", _run_binary = "run_binary")
-load("@io_bazel_rules_go//go:def.bzl", "GoArchive", "GoInfo", "GoLibrary", _go_binary = "go_binary", _go_context = "go_context", _go_cross_binary = "go_cross_binary", _go_library = "go_library", _go_path = "go_path", _go_reset_target = "go_reset_target", _go_rule = "go_rule", _go_test = "go_test")
+load("@io_bazel_rules_go//go:def.bzl", "GoArchive", "GoInfo", _go_binary = "go_binary", _go_context = "go_context", _go_cross_binary = "go_cross_binary", _go_library = "go_library", _go_path = "go_path", _go_reset_target = "go_reset_target", _go_rule = "go_rule", _go_test = "go_test")
 load("@io_bazel_rules_go//proto:def.bzl", _go_grpc_library = "go_grpc_library", _go_proto_library = "go_proto_library")
 load("@with_cfg.bzl//:with_cfg.bzl", "with_cfg")
 load("//tools/bazeldefs:defs.bzl", "MUSL_PLATFORM_BY_ARCH", "select_arch", "select_system")
@@ -143,7 +143,7 @@ def go_binary(name, static = False, pure = None, x_defs = None, static_gomaxproc
 
 def go_importpath(target):
     """Returns the importpath for the target."""
-    return target[GoLibrary].importpath
+    return target[GoArchive].data.importpath
 
 def go_source_files(target):
     """Returns the canonical source membership, including source-only embeds."""
@@ -178,9 +178,32 @@ go_library_srcs = rule(
     },
 )
 
-def go_binary_archive(target):
-    """Returns compiled Go archive metadata for a binary target."""
-    return target[GoArchive].data
+def go_archive(target):
+    """Returns the compiled Go archive of a library or binary target."""
+    return target[GoArchive].data.file
+
+def go_test_archive(target):
+    """Returns the compiled Go archive of the package that a test target tests."""
+
+    # GoArchive has the generated main package. The output group has the archive
+    # of the tested package first, and then that of the external test package.
+    return target[OutputGroupInfo].compilation_outputs.to_list()[0]
+
+def go_compiler_export(target, rule):  # buildifier: disable=unused-variable
+    """Returns the export data that the compiler wrote for the given target.
+
+    Nogo writes the export data of a package from its sources. This replaces it
+    for a target that does not expose all its sources to nogo.
+
+    Args:
+        target: the target that nogo analyzes.
+        rule: the rule of the target.
+
+    Returns:
+        A file, or None if nogo has all the sources. That is always so with
+        rules_go.
+    """
+    return None
 
 def go_binary_nogo_dep(name, noasan = False):  # buildifier: disable=unused-variable
     """Returns the target that nogo should analyze for the given go_binary.

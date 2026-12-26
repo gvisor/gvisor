@@ -28,9 +28,7 @@ import (
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
-	"golang.org/x/tools/go/gcexportdata"
 	"gvisor.dev/gvisor/pkg/zip"
-	"gvisor.dev/gvisor/tools/nogo/facts"
 	"gvisor.dev/gvisor/tools/nogo/flags"
 )
 
@@ -132,6 +130,46 @@ func TestDeclaredFactsErrors(t *testing.T) {
 	}
 }
 
+func TestVendoredImport(t *testing.T) {
+	// A file in the working directory must not look like a vendored package.
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir("vendor", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join("vendor", "dep.x"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	const root = "/src/"
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "not vendored", path: "dep"},
+		{name: "vendored", path: "vendor/dep"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filename := filepath.Join(t.TempDir(), "dep.go")
+			if err := os.WriteFile(filename, []byte("package dep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			i := &importer{
+				fset:    token.NewFileSet(),
+				sources: map[string][]string{tc.path: {filename}},
+				roots:   []string{root},
+				cache:   make(map[string]*importerEntry),
+				imports: make(map[string]*types.Package),
+			}
+			pkg, err := i.importPackage("dep", root+"user")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := pkg.Path(); got != tc.path {
+				t.Errorf("import resolved to %q, want %q", got, tc.path)
+			}
+		})
+	}
+}
+
 func TestDeprecatedImportedMethods(t *testing.T) {
 	for _, exported := range []bool{false, true} {
 		for _, indirect := range []bool{false, true} {
@@ -145,24 +183,27 @@ func TestDeprecatedImportedMethods(t *testing.T) {
 				if len(analyzers) == 0 {
 					t.Fatal("SA1019 is not registered")
 				}
-				i := &importer{
-					fset:      token.NewFileSet(),
-					sources:   make(map[string][]string),
-					cache:     make(map[string]*importerEntry),
-					imports:   make(map[string]*types.Package),
-					analyzers: analyzers,
+				newImporter := func() *importer {
+					return &importer{
+						fset:      token.NewFileSet(),
+						sources:   make(map[string][]string),
+						cache:     make(map[string]*importerEntry),
+						imports:   make(map[string]*types.Package),
+						analyzers: analyzers,
+					}
 				}
-				writePackage := func(path, source string) []string {
+				writeSource := func(source string) []string {
 					t.Helper()
 					filename := filepath.Join(t.TempDir(), "source.go")
 					if err := os.WriteFile(filename, []byte(source), 0600); err != nil {
 						t.Fatal(err)
 					}
-					i.sources[path] = []string{filename}
-					return i.sources[path]
+					return []string{filename}
 				}
+
+				i := newImporter()
 				const depPath = "gvisor.dev/gvisor/dep"
-				writePackage(depPath, `package dep
+				i.sources[depPath] = writeSource(`package dep
 
 type Value struct{}
 
@@ -170,51 +211,54 @@ type Value struct{}
 func (Value) Old() {}
 func (Value) New() {}
 `)
-				if exported {
-					pkg, err := i.importPackage(depPath, "")
-					if err != nil {
-						t.Fatal(err)
-					}
-					// Facts originate from source, but consumers normally use the
-					// compiled type information. Method identities must agree.
-					var typeData, factData bytes.Buffer
-					if err := gcexportdata.Write(&typeData, i.fset, pkg); err != nil {
-						t.Fatal(err)
-					}
-					if err := i.fastFacts(pkg).Serialize(&factData); err != nil {
-						t.Fatal(err)
-					}
-					i.imports = make(map[string]*types.Package)
-					pkg, err = gcexportdata.Read(&typeData, i.fset, i.imports, depPath)
-					if err != nil {
-						t.Fatal(err)
-					}
-					decoded := facts.NewPackage()
-					if err := decoded.ReadFrom(pkg, &factData); err != nil {
-						t.Fatal(err)
-					}
-					i.mu.Lock()
-					i.cache[depPath] = &importerEntry{pkg: pkg, facts: decoded}
-					i.mu.Unlock()
-				}
 				importPath, value := depPath, "dep.Value{}"
 				if indirect {
 					importPath, value = "gvisor.dev/gvisor/bridge", "bridge.Value()"
-					writePackage(importPath, fmt.Sprintf(`package bridge
+					i.sources[importPath] = writeSource(fmt.Sprintf(`package bridge
 import %q
 func Value() dep.Value { return dep.Value{} }
 `, depPath))
 				}
-				source := fmt.Sprintf(`package consumer
+				if exported {
+					// The consumer gets the types of its direct import only, but the
+					// facts of all dependencies. Method identities must agree.
+					savedImports, savedFacts := flags.ImportMap, flags.FactMap
+					t.Cleanup(func() { flags.ImportMap, flags.FactMap = savedImports, savedFacts })
+					flags.ImportMap, flags.FactMap = flags.StringMap{}, flags.StringMap{}
+					imports, facts := flags.StringMap{}, flags.StringMap{}
+					for path := range i.sources {
+						pkg, err := i.importPackage(path, "")
+						if err != nil {
+							t.Fatal(err)
+						}
+						if path == importPath {
+							imports[path] = filepath.Join(t.TempDir(), "export.x")
+							if err := writeExport(imports[path], i.fset, pkg); err != nil {
+								t.Fatal(err)
+							}
+						}
+						var data bytes.Buffer
+						if err := i.fastFacts(pkg).Serialize(&data); err != nil {
+							t.Fatal(err)
+						}
+						facts[path] = filepath.Join(t.TempDir(), "facts")
+						if err := os.WriteFile(facts[path], data.Bytes(), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					flags.ImportMap, flags.FactMap = imports, facts
+					i = newImporter()
+				}
+
+				source := writeSource(fmt.Sprintf(`package consumer
 import %q
 func use() {
     value := %s
     value.Old()
     value.New()
 }
-`, importPath, value)
-				const consumerPath = "gvisor.dev/gvisor/consumer"
-				_, findings, _, err := i.checkPackage(consumerPath, writePackage(consumerPath, source))
+`, importPath, value))
+				_, findings, _, err := i.checkPackage("gvisor.dev/gvisor/consumer", source)
 				if err != nil {
 					t.Fatal(err)
 				}
