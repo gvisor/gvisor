@@ -21,8 +21,10 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"math/bits"
 	"net/netip"
 	"os"
@@ -61,7 +63,7 @@ func main() {
 }
 
 // run is basically a main function that can return errors.
-func run() error {
+func run() (err error) {
 	flag.Parse()
 
 	input, err := openInput(*inFileName)
@@ -72,6 +74,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// Some filesystems report a failed write only on close.
+	defer func() { err = errors.Join(err, output.Close()) }()
 
 	// Write the pcap header.
 	ep, err := sniffer.NewWithWriter(nil, output, packetTruncateSize)
@@ -83,8 +87,20 @@ func run() error {
 
 	scanner := bufio.NewScanner(input)
 	for scanner.Scan() {
-		if err := processLine(ep, scanner); err != nil {
-			log.Infof("skipping line: %v: %q", err, scanner.Text())
+		line := scanner.Text()
+		if !snifferOutput.MatchString(line) {
+			continue
+		}
+		packet, err := parseLine(line)
+		if err != nil {
+			log.Infof("skipping line: %v: %q", err, line)
+			continue
+		}
+		// Inject packet into sniffer to generate pcap output.
+		err = ep.DumpPacket(packet.direction, header.IPv4ProtocolNumber, packet.buffer, &packet.timestamp)
+		packet.buffer.DecRef()
+		if err != nil {
+			return err
 		}
 	}
 
@@ -122,22 +138,25 @@ func openOutput(path string) (*os.File, error) {
 	return f, nil
 }
 
-func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
-	// Filter for sniffer output.
-	line := scanner.Text()
-	if !snifferOutput.MatchString(line) {
-		return nil
-	}
+// loggedPacket is a packet that is described by a line of sniffer output.
+type loggedPacket struct {
+	timestamp time.Time
+	direction sniffer.Direction
+	buffer    *stack.PacketBuffer
+}
 
+// parseLine parses a line of sniffer output. The caller owns a reference to the
+// buffer of the returned packet.
+func parseLine(line string) (*loggedPacket, error) {
 	// Timestamp has the form "I0829 21:58:10.197938".
 	tokens := strings.Fields(line)
 	if len(tokens) < 2 {
-		return fmt.Errorf("not enough tokens for timestamp")
+		return nil, fmt.Errorf("not enough tokens for timestamp")
 	}
 	tsStr := fmt.Sprintf("%s %s", tokens[0], tokens[1])
 	timestamp, err := time.Parse("I0102 15:04:05.000000", tsStr)
 	if err != nil {
-		return fmt.Errorf("couldn't parse timestamp: %w", err)
+		return nil, fmt.Errorf("couldn't parse timestamp: %w", err)
 	}
 
 	// Discard text leading up to "send" or "recv".
@@ -156,51 +175,54 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 	case "recv":
 		direction = sniffer.DirectionRecv
 	default:
-		return fmt.Errorf("unknown direction %q", tokens[0])
+		return nil, fmt.Errorf("unknown direction %q", tokens[0])
 	}
 	tokens = tokens[1:]
 
 	// Get the transport protocol. We only support TCP for now.
 	if len(tokens) == 0 {
-		return fmt.Errorf("not enough tokens for transport protocol")
+		return nil, fmt.Errorf("not enough tokens for transport protocol")
 	}
 	var transProto tcpip.TransportProtocolNumber
 	switch tokens[0] {
 	case "tcp":
 		transProto = header.TCPProtocolNumber
 	default:
-		return fmt.Errorf("unhandled protocol %s", tokens[0])
+		return nil, fmt.Errorf("unhandled protocol %s", tokens[0])
 	}
 	tokens = tokens[1:]
 
 	// The next few tokens look like "1.2.3.4:500 -> 6.7.8.9:1000".
 	srcIP, srcPort, err := consumeIPPort(&tokens)
 	if err != nil {
-		return fmt.Errorf("bad source: %w", err)
+		return nil, fmt.Errorf("bad source: %w", err)
 	}
 	if len(tokens) == 0 {
-		return fmt.Errorf("not enough tokens for '->'")
+		return nil, fmt.Errorf("not enough tokens for '->'")
 	}
 	if tokens[0] != "->" {
-		return fmt.Errorf("'->' was expected but not found")
+		return nil, fmt.Errorf("'->' was expected but not found")
 	}
 	tokens = tokens[1:]
 	dstIP, dstPort, err := consumeIPPort(&tokens)
 	if err != nil {
-		return fmt.Errorf("bad source: %w", err)
+		return nil, fmt.Errorf("bad destination: %w", err)
+	}
+	if srcIP.Is4() != dstIP.Is4() {
+		return nil, fmt.Errorf("source %s and destination %s have different IP versions", srcIP, dstIP)
 	}
 
 	// Packet length is of the form "len:200". It describes the
 	// payload length not including headers.
 	length, err := consumeFieldUint[uint16](&tokens, "len")
 	if err != nil {
-		return fmt.Errorf("bad length: %w", err)
+		return nil, fmt.Errorf("bad length: %w", err)
 	}
 
 	// Packet ID is of the form "id:0xa20f".
 	id, err := consumeFieldUint[uint16](&tokens, "id")
 	if err != nil {
-		return fmt.Errorf("bad id: %w", err)
+		return nil, fmt.Errorf("bad id: %w", err)
 	}
 
 	// TCP flags are trickier. If every flag is set, we'll see
@@ -210,11 +232,11 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 	// "seqnum:") to find them.
 	var ok bool
 	if len(tokens) == 0 {
-		return fmt.Errorf("not enough tokens for 'flags:'")
+		return nil, fmt.Errorf("not enough tokens for 'flags:'")
 	}
 	tokens[0], ok = strings.CutPrefix(tokens[0], "flags:")
 	if !ok {
-		return fmt.Errorf("missing \"flags:\"")
+		return nil, fmt.Errorf("missing \"flags:\"")
 	}
 	if len(tokens[0]) == 0 {
 		tokens = tokens[1:]
@@ -228,7 +250,7 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 		}
 	}
 	if flagsEnd == -1 {
-		return fmt.Errorf("bad flags/seqnum formatting")
+		return nil, fmt.Errorf("bad flags/seqnum formatting")
 	}
 	var flags header.TCPFlags
 	for _, token := range tokens[:flagsEnd] {
@@ -252,7 +274,7 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 			case 'C':
 				flags |= header.TCPFlagCwr
 			default:
-				return fmt.Errorf("unknown TCP flag %v", flag)
+				return nil, fmt.Errorf("unknown TCP flag %v", flag)
 			}
 		}
 	}
@@ -261,34 +283,34 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 	// Sequence number.
 	seqnum, err := consumeFieldUint[uint32](&tokens, "seqnum")
 	if err != nil {
-		return fmt.Errorf("bad sequence number: %w", err)
+		return nil, fmt.Errorf("bad sequence number: %w", err)
 	}
 
 	// Acknowledgement number.
 	ack, err := consumeFieldUint[uint32](&tokens, "ack")
 	if err != nil {
-		return fmt.Errorf("bad ack number: %w", err)
+		return nil, fmt.Errorf("bad ack number: %w", err)
 	}
 
 	// Window size.
 	window, err := consumeFieldUint[uint16](&tokens, "win")
 	if err != nil {
-		return fmt.Errorf("bad window size: %w", err)
+		return nil, fmt.Errorf("bad window size: %w", err)
 	}
 
 	// Checksum.
 	csum, err := consumeFieldUint[uint16](&tokens, "xsum")
 	if err != nil {
-		return fmt.Errorf("bad id: %w", err)
+		return nil, fmt.Errorf("bad id: %w", err)
 	}
 
 	// Options can be one of two types.
 	if len(tokens) == 0 {
-		return fmt.Errorf("not enough tokens for 'options:'")
+		return nil, fmt.Errorf("not enough tokens for 'options:'")
 	}
 	firstOpt, hasOptions := strings.CutPrefix(tokens[0], "options:{")
 	if !hasOptions {
-		return fmt.Errorf("bad \"options:\" field")
+		return nil, fmt.Errorf("bad \"options:\" field")
 	}
 	tokens[0] = firstOpt
 	var options any
@@ -296,47 +318,53 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 	case "MSS":
 		mss, err := consumeFieldUint[uint16](&tokens, "MSS")
 		if err != nil {
-			return fmt.Errorf("bad mss: %w", err)
+			return nil, fmt.Errorf("bad mss: %w", err)
 		}
-		windowScale, err := consumeFieldUint[uint16](&tokens, "WS")
-		if err != nil {
-			// -1 is special output for "no window scaling".
-			if len(tokens) == 0 || tokens[0] != "WS:-1" {
-				return fmt.Errorf("bad window scale: %w", err)
-			}
+		// -1 is special output for "no window scaling".
+		windowScale := -1
+		if len(tokens) != 0 && tokens[0] == "WS:-1" {
 			tokens = tokens[1:]
+		} else {
+			ws, err := consumeFieldUint[uint16](&tokens, "WS")
+			if err != nil {
+				return nil, fmt.Errorf("bad window scale: %w", err)
+			}
+			if ws > header.MaxWndScale {
+				return nil, fmt.Errorf("window scale %d is larger than %d", ws, header.MaxWndScale)
+			}
+			windowScale = int(ws)
 		}
 		timestamp, err := consumeFieldBool(&tokens, "TS")
 		if err != nil {
-			return fmt.Errorf("bad timestamp: %w", err)
+			return nil, fmt.Errorf("bad timestamp: %w", err)
 		}
 		tsVal, err := consumeFieldUint[uint32](&tokens, "TSVal")
 		if err != nil {
-			return fmt.Errorf("bad timestamp value: %w", err)
+			return nil, fmt.Errorf("bad timestamp value: %w", err)
 		}
 		tsEcr, err := consumeFieldUint[uint32](&tokens, "TSEcr")
 		if err != nil {
-			return fmt.Errorf("bad timestamp echo reply: %w", err)
+			return nil, fmt.Errorf("bad timestamp echo reply: %w", err)
 		}
 		sackPermitted, err := consumeFieldBool(&tokens, "SACKPermitted")
 		if err != nil {
-			return fmt.Errorf("bad SACKPermitted: %w", err)
+			return nil, fmt.Errorf("bad SACKPermitted: %w", err)
 		}
 		// "Flags:" can be ignored, as it's used internally only.
 		if len(tokens) == 0 || !strings.HasPrefix(tokens[0], "Flags:") {
-			return fmt.Errorf("bad \"Flags:\"")
+			return nil, fmt.Errorf("bad \"Flags:\"")
 		}
 		tokens = tokens[1:]
 		if len(tokens) == 0 {
-			return fmt.Errorf("not enough tokens for 'options:' closing brace")
+			return nil, fmt.Errorf("not enough tokens for 'options:' closing brace")
 		}
 		if tokens[0] != "}" {
-			return fmt.Errorf("'}' was expected but not found")
+			return nil, fmt.Errorf("'}' was expected but not found")
 		}
 		tokens = tokens[1:]
 		options = header.TCPSynOptions{
 			MSS:           mss,
-			WS:            int(windowScale),
+			WS:            windowScale,
 			TS:            timestamp,
 			TSVal:         tsVal,
 			TSEcr:         tsEcr,
@@ -345,20 +373,20 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 	case "TS":
 		timestamp, err := consumeFieldBool(&tokens, "TS")
 		if err != nil {
-			return fmt.Errorf("bad timestamp: %w", err)
+			return nil, fmt.Errorf("bad timestamp: %w", err)
 		}
 		tsVal, err := consumeFieldUint[uint32](&tokens, "TSVal")
 		if err != nil {
-			return fmt.Errorf("bad timestamp value: %w", err)
+			return nil, fmt.Errorf("bad timestamp value: %w", err)
 		}
 		tsEcr, err := consumeFieldUint[uint32](&tokens, "TSEcr")
 		if err != nil {
-			return fmt.Errorf("bad timestamp echo reply: %w", err)
+			return nil, fmt.Errorf("bad timestamp echo reply: %w", err)
 		}
 
 		// For now, just skip SACK blocks by looking for a "]".
 		if len(tokens) == 0 || !strings.HasPrefix(tokens[0], "SACKBlocks:[") {
-			return fmt.Errorf("bad missing SACKBlocks field")
+			return nil, fmt.Errorf("bad missing SACKBlocks field")
 		}
 		sackEnd := -1
 		for i, token := range tokens {
@@ -368,7 +396,7 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 			}
 		}
 		if sackEnd == -1 {
-			return fmt.Errorf("unterminated SACKBlocks field")
+			return nil, fmt.Errorf("unterminated SACKBlocks field")
 		}
 		tokens = tokens[sackEnd+1:]
 
@@ -380,19 +408,19 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 		}
 
 	default:
-		return fmt.Errorf("bad option: %q", firstOpt)
+		return nil, fmt.Errorf("bad option: %q", firstOpt)
 	}
 
 	// There may be a GSO field.
 	if len(tokens) != 0 {
 		if !strings.HasPrefix(tokens[0], "gso:") {
-			return fmt.Errorf("unknown option %q", tokens[0])
+			return nil, fmt.Errorf("unknown option %q", tokens[0])
 		}
 		// At time of writing there are 6 fields in this struct
 		// (GSOOptions). We don't need them, but we want to log if
 		// we've encountered something we don't understand.
 		if len(tokens) != 6 {
-			return fmt.Errorf("extra options")
+			return nil, fmt.Errorf("extra options")
 		}
 	}
 
@@ -462,15 +490,18 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 		WindowSize: window,
 	})
 	copy(tcpHdr[header.TCPMinimumSize:], optsBuf)
-	length += uint16(len(tcpHdr))
+	segmentSize := len(tcpHdr) + int(length)
 
 	// Build IP header.
 	var ipHdr []byte
 	if srcIP.Is4() {
-		length += header.IPv4MinimumSize
+		totalSize := header.IPv4MinimumSize + segmentSize
+		if totalSize > math.MaxUint16 {
+			return nil, fmt.Errorf("IPv4 total length %d is larger than %d", totalSize, math.MaxUint16)
+		}
 		hdr := make(header.IPv4, header.IPv4MinimumSize)
 		hdr.Encode(&header.IPv4Fields{
-			TotalLength: length,
+			TotalLength: uint16(totalSize),
 			ID:          id,
 			TTL:         10, // Made up.
 			TOS:         0,  // Made up.
@@ -482,10 +513,12 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 		})
 		ipHdr = hdr
 	} else {
-		length += header.IPv6MinimumSize
+		if segmentSize > header.IPv6MaximumPayloadSize {
+			return nil, fmt.Errorf("IPv6 payload length %d is larger than %d", segmentSize, header.IPv6MaximumPayloadSize)
+		}
 		hdr := make(header.IPv6, header.IPv6MinimumSize)
 		hdr.Encode(&header.IPv6Fields{
-			PayloadLength:     uint16(len(tcpHdr)),
+			PayloadLength:     uint16(segmentSize),
 			TransportProtocol: transProto,
 			SrcAddr:           netip.AddrFrom16(srcIP.As16()),
 			DstAddr:           netip.AddrFrom16(dstIP.As16()),
@@ -495,7 +528,7 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 	}
 
 	// Build PacketBuffer.
-	data := make([]byte, length)
+	data := make([]byte, len(ipHdr)+segmentSize)
 	copy(data, ipHdr)
 	copy(data[len(ipHdr):], tcpHdr)
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
@@ -504,11 +537,11 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 	pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
 	pkt.TransportProtocolNumber = header.TCPProtocolNumber
 
-	// Inject packet into sniffer to generate pcap output.
-	ep.DumpPacket(direction, header.IPv4ProtocolNumber, pkt, &timestamp)
-	pkt.DecRef()
-
-	return nil
+	return &loggedPacket{
+		timestamp: timestamp,
+		direction: direction,
+		buffer:    pkt,
+	}, nil
 }
 
 // consumeFieldUint returns the int value of a field of the form: "name:123" or
