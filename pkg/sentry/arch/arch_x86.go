@@ -215,33 +215,7 @@ func (s *State) PtraceGetRegs(dst io.Writer) (int, error) {
 }
 
 func (s *State) ptraceGetRegs() Registers {
-	regs := s.Regs
-	// As an optimization, Linux <4.7 implements 32-bit fs_base/gs_base
-	// addresses using reserved descriptors in the GDT instead of the MSRs,
-	// with selector values FS_TLS_SEL and GS_TLS_SEL respectively. These
-	// values are actually visible in struct user_regs_struct::fs/gs;
-	// arch/x86/kernel/ptrace.c:getreg() doesn't attempt to sanitize struct
-	// thread_struct::fsindex/gsindex.
-	//
-	// We always use fs == gs == 0 when fs_base/gs_base is in use, for
-	// simplicity.
-	//
-	// Luckily, Linux <4.7 silently ignores setting fs/gs to 0 via
-	// arch/x86/kernel/ptrace.c:set_segment_reg() when fs_base/gs_base is a
-	// 32-bit value and fsindex/gsindex indicates that this optimization is
-	// in use, as well as the reverse case of setting fs/gs to
-	// FS/GS_TLS_SEL when fs_base/gs_base is a 64-bit value. (We do the
-	// same in PtraceSetRegs.)
-	//
-	// TODO(gvisor.dev/issue/168): Remove this fixup since newer Linux
-	// doesn't have this behavior anymore.
-	if regs.Fs == 0 && regs.Fs_base <= 0xffffffff {
-		regs.Fs = _FS_TLS_SEL
-	}
-	if regs.Gs == 0 && regs.Gs_base <= 0xffffffff {
-		regs.Gs = _GS_TLS_SEL
-	}
-	return regs
+	return s.Regs
 }
 
 var ptraceRegistersSize = (*linux.PtraceRegs)(nil).SizeBytes()
@@ -297,8 +271,11 @@ func (s *State) PtraceSetRegs(src io.Reader) (int, error) {
 	if regs.Gs_base != s.Regs.Gs_base {
 		regs.Gs = 0
 	}
-	// Ignore "stale" TLS segment selectors for FS and GS. See comment in
-	// ptraceGetRegs.
+	// Tracers may write back FS_TLS_SEL or GS_TLS_SEL, which older Linux
+	// versions reported in fs and gs for 32-bit fs_base and gs_base values.
+	// gVisor does not support TLS segment descriptors (set_thread_area(2)), so
+	// such a selector can't refer to the base. Keep the base and ignore the
+	// selector when the base is in use.
 	if regs.Fs == _FS_TLS_SEL && regs.Fs_base != 0 {
 		regs.Fs = 0
 	}
