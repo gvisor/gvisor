@@ -149,7 +149,12 @@ func TestSaveBeforeSaveFailureUndoesPreSave(t *testing.T) {
 
 			if tc.prePaused {
 				k.Pause()
-				defer k.Unpause()
+				defer func() {
+					for k.IsPaused() {
+						k.Unpause()
+					}
+					clearDeferredPreSaveRollback(k)
+				}()
 			}
 
 			statePath := filepath.Join(t.TempDir(), "checkpoint.img")
@@ -197,8 +202,40 @@ func TestSaveBeforeSaveFailureUndoesPreSave(t *testing.T) {
 			if got := k.IsPaused(); got != tc.prePaused {
 				t.Errorf("IsPaused() after rejected save = %v, want %v", got, tc.prePaused)
 			}
+			if !tc.prePaused {
+				if got := k.PopCheckpointState(cudaCheckpointPathKey); got != nil {
+					t.Errorf("PopCheckpointState(cudaCheckpointPathKey) = %v, want nil (preSaveCuda not undone)", got)
+				}
+				return
+			}
+
+			// While the external pause is still held, CUDA rollback stays deferred
+			// and retrying Save is rejected until PostResume runs.
+			retryBeforeSaveCalled := false
+			saveOpts.BeforeSave = func() error {
+				retryBeforeSaveCalled = true
+				return nil
+			}
+			if err := Save(k, w, saveOpts, &opts.ExecOpts); err == nil {
+				t.Fatalf("retry Save() while CUDA rollback is deferred succeeded, want error")
+			}
+			if retryBeforeSaveCalled {
+				t.Fatalf("retry Save() reached BeforeSave while CUDA rollback is deferred")
+			}
+
+			k.Unpause()
+			if err := PostResume(k, nil /* timeline */); err != nil {
+				t.Fatalf("PostResume() failed: %v", err)
+			}
 			if got := k.PopCheckpointState(cudaCheckpointPathKey); got != nil {
-				t.Errorf("PopCheckpointState(cudaCheckpointPathKey) = %v, want nil (preSaveCuda not undone)", got)
+				t.Errorf("PopCheckpointState(cudaCheckpointPathKey) after PostResume = %v, want nil", got)
+			}
+			afterResumeErr := errors.New("reached before-save after resume")
+			saveOpts.BeforeSave = func() error {
+				return afterResumeErr
+			}
+			if err := Save(k, w, saveOpts, &opts.ExecOpts); !errors.Is(err, afterResumeErr) {
+				t.Fatalf("Save() after PostResume = %v, want %v", err, afterResumeErr)
 			}
 		})
 	}
@@ -249,13 +286,25 @@ func TestSaveBeforeSaveFailureUndoesPreSave(t *testing.T) {
 			t.Fatalf("IsPaused() after rejected save = false, want true")
 		}
 
-		// First resume leaves one pause held; CUDA cleanup must stay deferred.
+		// First resume leaves one pause held; CUDA cleanup must stay deferred and
+		// retrying Save while still paused must fail immediately.
 		k.Unpause()
 		if err := PostResume(k, nil /* timeline */); err != nil {
 			t.Fatalf("intermediate PostResume() failed: %v", err)
 		}
 		if !k.IsPaused() {
 			t.Fatalf("IsPaused() after first Unpause = false, want true")
+		}
+		retryBeforeSaveCalled := false
+		saveOpts.BeforeSave = func() error {
+			retryBeforeSaveCalled = true
+			return nil
+		}
+		if err := Save(k, w, saveOpts, &opts.ExecOpts); err == nil {
+			t.Fatalf("retry Save() after intermediate resume succeeded, want error")
+		}
+		if retryBeforeSaveCalled {
+			t.Fatalf("retry Save() after intermediate resume reached BeforeSave")
 		}
 
 		// Final resume unpauses completely and cleans up deferred CUDA state.
@@ -265,6 +314,13 @@ func TestSaveBeforeSaveFailureUndoesPreSave(t *testing.T) {
 		}
 		if got := k.PopCheckpointState(cudaCheckpointPathKey); got != nil {
 			t.Errorf("PopCheckpointState(cudaCheckpointPathKey) after final PostResume = %v, want nil", got)
+		}
+		afterResumeErr := errors.New("reached before-save after final resume")
+		saveOpts.BeforeSave = func() error {
+			return afterResumeErr
+		}
+		if err := Save(k, w, saveOpts, &opts.ExecOpts); !errors.Is(err, afterResumeErr) {
+			t.Fatalf("Save() after final PostResume = %v, want %v", err, afterResumeErr)
 		}
 	})
 }
