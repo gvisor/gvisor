@@ -190,8 +190,6 @@ syscall_test(
 )
 
 syscall_test(
-    # A failing case waits for the host to release the "idle" FIFO.
-    size = "large",
     add_host_fifo = True,
     one_sandbox = False,
     # Takes too long to run with S/R.
@@ -286,7 +284,6 @@ syscall_test(
 )
 
 syscall_test(
-    size = "medium",
     add_overlay = True,
     test = "//test/syscalls/linux:flock_test",
 )
@@ -1075,6 +1072,7 @@ syscall_test(
 syscall_test(
     size = "medium",
     add_hostinet = True,
+    limit_ephemeral_ports = True,
     shard_count = more_shards,
     # Takes too long under gotsan to run.
     tags = ["nogotsan"],
@@ -1167,6 +1165,7 @@ syscall_test(
 
 syscall_test(
     size = "large",
+    add_hostinet = True,
     test = "//test/syscalls/linux:socket_stream_blocking_tcp_test",
 )
 

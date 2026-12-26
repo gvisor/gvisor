@@ -320,11 +320,9 @@ TEST_P(SignalfdTest, Poll) {
   });
 
   // Start polling for the signal. We expect that it is not available at the
-  // outset, but then becomes available when the signal is sent. We give a
-  // timeout of 10000ms (or the delay above + 5 seconds of additional grace
-  // time).
+  // outset, but then becomes available when the signal is sent.
   struct pollfd poll_fd = {fd.get(), POLLIN, 0};
-  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, 10000),
+  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
 
   // Actually read the signal to prevent delivery.

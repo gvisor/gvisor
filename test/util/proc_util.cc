@@ -14,15 +14,19 @@
 
 #include "test/util/proc_util.h"
 
-#include <sched.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <sys/prctl.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <functional>
+#include <future>  // NOLINT: std::promise
 #include <iostream>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,10 +39,15 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/optional.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -373,6 +382,74 @@ bool StackTHPDisabled(std::vector<ProcSmapsEntry> maps) {
 bool IsTHPDisabled() {
   auto maps = ReadProcSelfSmaps();
   return StackTHPDisabled(maps.ValueOrDie());
+}
+
+namespace {
+
+// Opens /proc/[tgid]/task/[tid]/stat. Fails with ESRCH if the thread does not
+// exist.
+PosixErrorOr<FileDescriptor> OpenTaskStat(pid_t tgid, pid_t tid) {
+  const std::string path = absl::StrCat("/proc/", tgid, "/task/", tid, "/stat");
+  PosixErrorOr<FileDescriptor> fd = Open(path, O_RDONLY);
+  if (!fd.ok() && fd.error().errno_value() == ENOENT) {
+    return PosixError(ESRCH, absl::StrCat(path, " does not exist"));
+  }
+  return fd;
+}
+
+// Returns the current state field of an FD from OpenTaskStat(tgid, tid).
+PosixErrorOr<char> ReadTaskState(const FileDescriptor& fd, pid_t tid) {
+  // The format is "pid (comm) state ...". This is enough for these fields. A
+  // read at offset 0 returns the current state.
+  char buf[128];
+  const ssize_t n = pread(fd.get(), buf, sizeof(buf), 0);
+  if (n < 0) {
+    return PosixError(errno, absl::StrCat("pread of the stat of thread ", tid));
+  }
+  const absl::string_view stat(buf, n);
+  // comm can contain ')', but the fields after it cannot.
+  const size_t paren = stat.rfind(')');
+  if (paren == absl::string_view::npos || paren + 2 >= stat.size()) {
+    return PosixError(EINVAL, absl::StrCat("malformed stat: ", stat));
+  }
+  return stat[paren + 2];
+}
+
+}  // namespace
+
+PosixErrorOr<char> ProcTaskState(pid_t tgid, pid_t tid) {
+  ASSIGN_OR_RETURN_ERRNO(const FileDescriptor fd, OpenTaskStat(tgid, tid));
+  return ReadTaskState(fd, tid);
+}
+
+PosixError WaitUntilInterruptibleSleep(pid_t tgid, pid_t tid) {
+  // Each read of /proc is a syscall, and the wait can take many reads.
+  const DisableSave ds;
+  ASSIGN_OR_RETURN_ERRNO(const FileDescriptor fd, OpenTaskStat(tgid, tid));
+  while (true) {
+    ASSIGN_OR_RETURN_ERRNO(const char state, ReadTaskState(fd, tid));
+    if (state == 'S') {
+      return NoError();
+    }
+    if (state == 'Z' || state == 'X') {
+      return PosixError(ESRCH, absl::StrCat("thread ", tid, " has exited"));
+    }
+    // Leave the CPU to the thread that this function waits for.
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+}
+
+std::unique_ptr<ScopedThread> StartBlockedThread(std::function<void()> f) {
+  std::promise<pid_t> tid;
+  auto thread = std::make_unique<ScopedThread>([&tid, f = std::move(f)] {
+    tid.set_value(gettid());
+    f();
+  });
+  // Do not return early on failure: f can still be blocked, and only the caller
+  // can wake it.
+  EXPECT_NO_ERRNO(
+      WaitUntilInterruptibleSleep(getpid(), tid.get_future().get()));
+  return thread;
 }
 
 std::string LimitTypeToString(LimitType type) {
