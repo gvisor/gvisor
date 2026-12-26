@@ -12,28 +12,53 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Binary `fdtable_expander` successively forces the kernel to expand this
-// process's FD table through the sizes that `gvisor-sentry-prewarmer` is
-// meant to have already paid for:
-// - 64 slots (the kernel default, should be a no-op but who knows)
-// - 128
-// - 256
-// See `prewarmer.c` for the underlying kernel details that make this worth
-// testing.
+// Binary `fdtable_expander` duplicates FD 0 to the highest FD number that
+// `gvisor-sentry-prewarmer` makes room for. It prints the number of voluntary
+// context switches of the calling thread during that `dup3` call as
+// "nvcsw=N".
+//
+// Started directly, the `dup3` call grows the FD table of a multi-threaded
+// process, and the kernel waits for an RCU grace period, which is a voluntary
+// context switch. Started by the prewarmer, the FD table already holds the FD,
+// and the `dup3` call does not wait. See `prewarmer.c`.
 package main
 
 import (
 	"fmt"
 	"os"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 )
 
+// prewarmedFD must match `PREWARM_MIN_FD` in prewarmer.c.
+// LINT.IfChange
+const prewarmedFD = 255
+
+// LINT.ThenChange(prewarmer.c)
+
 func main() {
-	for _, target := range []int{63, 127, 255} {
-		if err := unix.Dup3(0, target, unix.O_CLOEXEC); err != nil {
-			fmt.Fprintf(os.Stderr, "fdtable_expander: dup3(0, %d) failed: %v\n", target, err)
+	// RUSAGE_THREAD counts the context switches of the calling thread.
+	runtime.LockOSThread()
+	// The first getrusage calls fault in the memory of before and after, so
+	// the measured getrusage calls do not sleep on a page fault.
+	var before, after unix.Rusage
+	for _, ru := range [...]*unix.Rusage{&before, &after, &before} {
+		if err := unix.Getrusage(unix.RUSAGE_THREAD, ru); err != nil {
+			fmt.Fprintf(os.Stderr, "fdtable_expander: getrusage: %v\n", err)
 			os.Exit(1)
 		}
 	}
+	// A raw system call does not tell the Go scheduler, so the scheduler
+	// cannot put this thread to sleep during the call.
+	_, _, errno := unix.RawSyscall(unix.SYS_DUP3, 0, prewarmedFD, unix.O_CLOEXEC)
+	if err := unix.Getrusage(unix.RUSAGE_THREAD, &after); err != nil {
+		fmt.Fprintf(os.Stderr, "fdtable_expander: getrusage: %v\n", err)
+		os.Exit(1)
+	}
+	if errno != 0 {
+		fmt.Fprintf(os.Stderr, "fdtable_expander: dup3(0, %d): %v\n", prewarmedFD, errno)
+		os.Exit(1)
+	}
+	fmt.Printf("nvcsw=%d\n", after.Nvcsw-before.Nvcsw)
 }
