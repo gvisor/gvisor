@@ -391,7 +391,7 @@ def go_library(name, srcs, deps = [], imports = [], stateify = True, force_add_s
                 **kwargs,
             )
 
-def go_test(name, nogo = True, privileged = False, **kwargs):
+def go_test(name, nogo = True, privileged = False, requirements = None, **kwargs):
     """Wraps the standard go_test.
 
     Args:
@@ -399,10 +399,11 @@ def go_test(name, nogo = True, privileged = False, **kwargs):
       nogo: enable nogo analysis.
       privileged: the test runs as root on its own kernel. See
         with_test_requirements.
+      requirements: the result of test_requirements, or None.
       **kwargs: standard go_test arguments.
     """
-    if privileged:
-        kwargs = with_test_requirements(kwargs, privileged = True)
+    if privileged or requirements:
+        kwargs = with_test_requirements(kwargs, requirements = requirements, privileged = privileged)
     _go_test(
         name = name,
         **kwargs,

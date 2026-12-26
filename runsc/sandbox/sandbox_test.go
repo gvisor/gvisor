@@ -103,15 +103,16 @@ func TestGetGCSURIFromImagePath(t *testing.T) {
 
 type fakeCgroup struct {
 	cgroup.Cgroup
-	numCPU       int
-	numCPUErr    error
-	cpuQuota     int64
-	cpuQuotaErr  error
-	cpuPeriod    int64
-	cpuPeriodErr error
-	quotaReads   int
-	periodReads  int
-	updates      []specs.LinuxCPU
+	numCPU        int
+	numCPUErr     error
+	cpuQuota      int64
+	cpuPeriod     int64
+	cpuLimitErr   error
+	cpuLimitReads int
+	// ancestorQuota and ancestorPeriod, if set, are lower than all other limits.
+	ancestorQuota  int64
+	ancestorPeriod int64
+	updates        []specs.LinuxCPU
 }
 
 func (f *fakeCgroup) Update(res *specs.LinuxResources) error {
@@ -123,14 +124,16 @@ func (f *fakeCgroup) NumCPU() (int, error) {
 	return f.numCPU, f.numCPUErr
 }
 
-func (f *fakeCgroup) CPUQuota() (int64, error) {
-	f.quotaReads++
-	return f.cpuQuota, f.cpuQuotaErr
+func (f *fakeCgroup) CPULimit() (int64, int64, error) {
+	f.cpuLimitReads++
+	return f.cpuQuota, f.cpuPeriod, f.cpuLimitErr
 }
 
-func (f *fakeCgroup) CPUPeriod() (int64, error) {
-	f.periodReads++
-	return f.cpuPeriod, f.cpuPeriodErr
+func (f *fakeCgroup) CapCPULimit(quota, period int64) (int64, int64, error) {
+	if f.ancestorQuota != 0 {
+		return f.ancestorQuota, f.ancestorPeriod, nil
+	}
+	return quota, period, nil
 }
 
 func TestCalculateCPUNum(t *testing.T) {
@@ -140,6 +143,8 @@ func TestCalculateCPUNum(t *testing.T) {
 		numCPUErr       error
 		cpuQuota        int64
 		cpuPeriod       int64
+		ancestorQuota   int64
+		ancestorPeriod  int64
 		limits          *CPULimits
 		cpuNumFromQuota bool
 		want            int
@@ -187,13 +192,26 @@ func TestCalculateCPUNum(t *testing.T) {
 			cpuNumFromQuota: true,
 			want:            3,
 		},
+		{
+			name:            "cgroup has lifecycle limit, ancestor limit is lower than application limit",
+			numCPU:          16,
+			cpuQuota:        -1,
+			cpuPeriod:       100000,
+			ancestorQuota:   100000,
+			ancestorPeriod:  50000,
+			limits:          &CPULimits{App: specs.LinuxCPU{Quota: new(int64(800000)), Period: new(uint64(100000))}},
+			cpuNumFromQuota: true,
+			want:            2,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cg := &fakeCgroup{
-				numCPU:    tc.numCPU,
-				numCPUErr: tc.numCPUErr,
-				cpuQuota:  tc.cpuQuota,
-				cpuPeriod: tc.cpuPeriod,
+				numCPU:         tc.numCPU,
+				numCPUErr:      tc.numCPUErr,
+				cpuQuota:       tc.cpuQuota,
+				cpuPeriod:      tc.cpuPeriod,
+				ancestorQuota:  tc.ancestorQuota,
+				ancestorPeriod: tc.ancestorPeriod,
 			}
 			gotNum, gotQuota, gotPeriod, err := calculateCPUNum(cg, cgroupCPUNum(cg), tc.limits, tc.cpuNumFromQuota)
 			if err != nil {
@@ -205,6 +223,9 @@ func TestCalculateCPUNum(t *testing.T) {
 			wantQuota, wantPeriod := tc.cpuQuota, tc.cpuPeriod
 			if tc.limits != nil {
 				wantQuota, wantPeriod = *tc.limits.App.Quota, int64(*tc.limits.App.Period)
+			}
+			if tc.ancestorQuota != 0 {
+				wantQuota, wantPeriod = tc.ancestorQuota, tc.ancestorPeriod
 			}
 			if gotQuota != wantQuota {
 				t.Errorf("calculateCPUNum() got cpuQuota = %d, want %d", gotQuota, wantQuota)
@@ -223,35 +244,17 @@ func TestCalculateCPUNum(t *testing.T) {
 		})
 	}
 
-	t.Run("CPUQuota error preserves cpuset bound", func(t *testing.T) {
-		quotaErr := &fakeCgroup{numCPU: 4, cpuQuotaErr: errors.New("cpu.max read error")}
-		if _, _, _, err := calculateCPUNum(quotaErr, 4, nil, true); err == nil {
-			t.Errorf("calculateCPUNum(quotaErr) succeeded, want error")
+	t.Run("CPULimit error preserves cpuset bound", func(t *testing.T) {
+		limitErr := &fakeCgroup{numCPU: 4, cpuLimitErr: errors.New("cpu.max read error")}
+		if _, _, _, err := calculateCPUNum(limitErr, 4, nil, true); err == nil {
+			t.Errorf("calculateCPUNum(limitErr) succeeded, want error")
 		}
-		got, err := CalculateCPUNum(quotaErr, nil, true)
+		got, err := CalculateCPUNum(limitErr, nil, true)
 		if err == nil {
-			t.Fatalf("CalculateCPUNum(quotaErr) succeeded, want error")
+			t.Fatalf("CalculateCPUNum(limitErr) succeeded, want error")
 		}
 		if got != 4 {
-			t.Errorf("CalculateCPUNum(quotaErr) = %d, want cpuset fallback 4", got)
-		}
-	})
-
-	t.Run("CPUPeriod error when quota is positive", func(t *testing.T) {
-		periodErr := &fakeCgroup{
-			numCPU:       6,
-			cpuQuota:     250000,
-			cpuPeriodErr: errors.New("cpu.cfs_period_us read error"),
-		}
-		if _, _, _, err := calculateCPUNum(periodErr, 6, nil, true); err == nil {
-			t.Errorf("calculateCPUNum(periodErr) succeeded, want error")
-		}
-		got, err := CalculateCPUNum(periodErr, nil, true)
-		if err == nil {
-			t.Fatalf("CalculateCPUNum(periodErr) succeeded, want error")
-		}
-		if got != 6 {
-			t.Errorf("CalculateCPUNum(periodErr) = %d, want cpuset fallback 6", got)
+			t.Errorf("CalculateCPUNum(limitErr) = %d, want cpuset fallback 4", got)
 		}
 	})
 
@@ -275,7 +278,7 @@ func TestCalculateCPUNum(t *testing.T) {
 		}
 	})
 
-	t.Run("CalculateCPUNum skips quota and period reads when cpuNumFromQuota is false", func(t *testing.T) {
+	t.Run("CalculateCPUNum skips CPU limit reads when cpuNumFromQuota is false", func(t *testing.T) {
 		cg := &fakeCgroup{numCPU: 6, cpuQuota: 200000, cpuPeriod: 100000}
 		got, err := CalculateCPUNum(cg, nil, false)
 		if err != nil {
@@ -284,8 +287,8 @@ func TestCalculateCPUNum(t *testing.T) {
 		if got != 6 {
 			t.Errorf("CalculateCPUNum(..., false) = %d, want 6", got)
 		}
-		if cg.quotaReads != 0 || cg.periodReads != 0 {
-			t.Errorf("CalculateCPUNum(..., false) read quota %d times and period %d times, want 0", cg.quotaReads, cg.periodReads)
+		if cg.cpuLimitReads != 0 {
+			t.Errorf("CalculateCPUNum(..., false) read the CPU limit %d times, want 0", cg.cpuLimitReads)
 		}
 	})
 }

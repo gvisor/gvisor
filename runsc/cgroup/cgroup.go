@@ -406,8 +406,12 @@ type Cgroup interface {
 	// devices are denied.
 	AllowDevices(rules []DeviceRule) error
 	CloneIntoCgroup() (*os.File, error)
-	CPUQuota() (int64, error)
-	CPUPeriod() (int64, error)
+	// CPULimit returns the CFS CPU quota and period, in microseconds, that
+	// apply to the cgroup. A quota of -1 means unlimited.
+	CPULimit() (int64, int64, error)
+	// CapCPULimit returns the limit that would apply to the cgroup if its own
+	// quota and period were the given ones.
+	CapCPULimit(quota, period int64) (int64, int64, error)
 	CPUUsage() (uint64, error)
 	NumCPU() (int, error)
 	MemoryLimit() (uint64, error)
@@ -834,31 +838,28 @@ func (c *cgroupV1) CloneIntoCgroup() (*os.File, error) {
 	return nil, errors.New("cgroup v2 required to use CLONE_INTO_CGROUP")
 }
 
-// CPUQuota returns the raw CFS CPU quota in microseconds.
-// A value of -1 means unlimited.
-func (c *cgroupV1) CPUQuota() (int64, error) {
+// CPULimit implements Cgroup.CPULimit. It ignores the limits of ancestors.
+func (c *cgroupV1) CPULimit() (int64, int64, error) {
 	path := c.MakePath("cpu")
 	quota, err := getInt(path, "cpu.cfs_quota_us")
-	if err != nil {
-		if os.IsNotExist(err) {
-			return -1, nil
-		}
-		return -1, err
+	if os.IsNotExist(err) {
+		quota = -1
+	} else if err != nil {
+		return -1, -1, err
 	}
-	return int64(quota), nil
+	period, err := getInt(path, "cpu.cfs_period_us")
+	if os.IsNotExist(err) {
+		period = -1
+	} else if err != nil {
+		return -1, -1, err
+	}
+	return int64(quota), int64(period), nil
 }
 
-// CPUPeriod returns the raw CFS CPU period in microseconds.
-func (c *cgroupV1) CPUPeriod() (int64, error) {
-	path := c.MakePath("cpu")
-	period, err := getInt(path, "cpu.cfs_period_us")
-	if err != nil {
-		if os.IsNotExist(err) {
-			return -1, nil
-		}
-		return -1, err
-	}
-	return int64(period), nil
+// CapCPULimit implements Cgroup.CapCPULimit. It ignores the limits of
+// ancestors.
+func (c *cgroupV1) CapCPULimit(quota, period int64) (int64, int64, error) {
+	return quota, period, nil
 }
 
 // CPUUsage returns the total CPU usage of the cgroup in nanoseconds.
