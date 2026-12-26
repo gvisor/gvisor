@@ -100,6 +100,7 @@ TEST(UnlinkTest, ParentDegradedPermissions) {
 
   auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn(dir.path()));
+  auto subdir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
 
   ASSERT_THAT(chmod(dir.path().c_str(), 0000), SyscallSucceeds());
 
@@ -108,11 +109,19 @@ TEST(UnlinkTest, ParentDegradedPermissions) {
   ASSERT_THAT(unlinkat(AT_FDCWD, file.path().c_str(), 0),
               SyscallFailsWithErrno(EACCES));
 
-  // Non-existent files also return EACCES.
+  // Without search permission, even a missing name returns EACCES.
   const std::string nonexist = JoinPath(dir.path(), "doesnotexist");
   ASSERT_THAT(stat(nonexist.c_str(), &st), SyscallFailsWithErrno(EACCES));
   ASSERT_THAT(unlinkat(AT_FDCWD, nonexist.c_str(), 0),
               SyscallFailsWithErrno(EACCES));
+
+  // Search permission is enough to determine that the name is missing.
+  ASSERT_THAT(chmod(dir.path().c_str(), 0555), SyscallSucceeds());
+  EXPECT_THAT(unlink(nonexist.c_str()), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(rmdir(nonexist.c_str()), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(unlink(file.path().c_str()), SyscallFailsWithErrno(EACCES));
+  EXPECT_THAT(rmdir(subdir.path().c_str()), SyscallFailsWithErrno(EACCES));
+  ASSERT_THAT(chmod(dir.path().c_str(), 0700), SyscallSucceeds());
 }
 
 TEST(UnlinkTest, AtBad) {
