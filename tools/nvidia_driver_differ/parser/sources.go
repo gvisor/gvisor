@@ -37,7 +37,7 @@ func (d DriverSourceDir) Name() string {
 
 // GlobDriverFiles returns all files in the given driver directory that match the given pattern.
 func (d *DriverSourceDir) GlobDriverFiles(pattern string) ([]string, error) {
-	files, err := filepath.Glob(fmt.Sprintf("%s/%s/%s", d.ParentDirectory, d.Name(), pattern))
+	files, err := filepath.Glob(filepath.Join(d.ParentDirectory, d.Name(), pattern))
 	if err != nil {
 		return nil, fmt.Errorf("failed to glob files: %w", err)
 	}
@@ -72,25 +72,25 @@ func (d *DriverSourceDir) GetNonUVMSourcePaths() ([]string, error) {
 // GetUVMSourcePaths returns the list of paths for uvm source files.
 func (d *DriverSourceDir) GetUVMSourcePaths() []string {
 	return []string{
-		fmt.Sprintf("%s/kernel-open/nvidia-uvm/uvm_ioctl.h", d.Name()),
-		fmt.Sprintf("%s/kernel-open/nvidia-uvm/uvm_linux_ioctl.h", d.Name()),
+		filepath.Join(d.ParentDirectory, d.Name(), "kernel-open/nvidia-uvm/uvm_ioctl.h"),
+		filepath.Join(d.ParentDirectory, d.Name(), "kernel-open/nvidia-uvm/uvm_linux_ioctl.h"),
 	}
 }
 
 // GetNonUVMIncludePaths returns the list of paths for non-uvm include files.
 func (d *DriverSourceDir) GetNonUVMIncludePaths() []string {
 	return []string{
-		fmt.Sprintf("%s/src/common/sdk/nvidia/inc", d.Name()),
-		fmt.Sprintf("%s/src/common/shared/inc", d.Name()),
-		fmt.Sprintf("%s/src/nvidia/arch/nvalloc/unix/include", d.Name()),
-		fmt.Sprintf("%s/kernel-open/common/inc", d.Name()),
+		filepath.Join(d.ParentDirectory, d.Name(), "src/common/sdk/nvidia/inc"),
+		filepath.Join(d.ParentDirectory, d.Name(), "src/common/shared/inc"),
+		filepath.Join(d.ParentDirectory, d.Name(), "src/nvidia/arch/nvalloc/unix/include"),
+		filepath.Join(d.ParentDirectory, d.Name(), "kernel-open/common/inc"),
 	}
 }
 
 // GetUVMIncludePaths returns the list of paths for uvm include files.
 func (d *DriverSourceDir) GetUVMIncludePaths() []string {
 	return []string{
-		fmt.Sprintf("%s/kernel-open/common/inc", d.Name()),
+		filepath.Join(d.ParentDirectory, d.Name(), "kernel-open/common/inc"),
 	}
 }
 
