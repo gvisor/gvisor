@@ -236,12 +236,9 @@ type TCPSenderState struct {
 	SndCAAckCount int
 
 	// Outstanding is the number of packets that have been sent but not yet
-	// acknowledged.
+	// acknowledged. It is the sum of the counts of all segments in the write
+	// list.
 	Outstanding int
-
-	// SackedOut is the number of packets which have been selectively
-	// acked.
-	SackedOut int
 
 	// SndWnd is the send window size in bytes.
 	SndWnd seqnum.Size

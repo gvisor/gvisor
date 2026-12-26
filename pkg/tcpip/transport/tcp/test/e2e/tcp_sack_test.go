@@ -1222,3 +1222,359 @@ func TestMain(m *testing.M) {
 	refs.DoLeakCheck()
 	os.Exit(code)
 }
+
+// TestOutstandingAfterSACK tests that each acknowledged packet leaves the count
+// of outstanding packets exactly once, also if a SACK reported it before.
+func TestOutstandingAfterSACK(t *testing.T) {
+	type sackRange struct{ first, end int }
+	// A step writes packets or sends an ACK for all packets below ack.
+	type step struct {
+		// wait lets the reordering timer expire first.
+		wait  bool
+		write int
+		ack   int
+		sack  []sackRange
+	}
+	// The first of three packets is late. All packets fill the congestion window.
+	fullWindow := []step{{write: 3}, {write: 8}, {ack: 1, sack: []sackRange{{2, 4}}}, {ack: 4}}
+	for _, test := range []struct {
+		name     string
+		gso      bool
+		recovery tcpip.TCPRecovery
+		// The steps start after one acknowledged packet.
+		steps []step
+		// timeout is the number of steps before a retransmission timeout.
+		timeout int
+		// want is the number of packets that are still outstanding.
+		want int
+		// wantCwnd is zero if a recovery limits the congestion window.
+		wantCwnd int
+	}{
+		{
+			name:     "late packet",
+			recovery: tcpip.TCPRACKLossDetection,
+			steps:    fullWindow,
+			wantCwnd: tcp.InitialCwnd + 4,
+			want:     8,
+		},
+		{
+			name:     "late packet of GSO segment",
+			gso:      true,
+			recovery: tcpip.TCPRACKLossDetection,
+			steps:    fullWindow,
+			wantCwnd: tcp.InitialCwnd + 4,
+			want:     8,
+		},
+		{
+			name:     "late packet without RACK",
+			steps:    fullWindow,
+			wantCwnd: tcp.InitialCwnd + 4,
+			want:     8,
+		},
+		{
+			name:     "retransmission in recovery that the ACK ends",
+			recovery: tcpip.TCPRACKLossDetection,
+			steps: []step{
+				{write: 3},
+				{ack: 1, sack: []sackRange{{3, 4}}},
+				{wait: true, write: 1},
+				{ack: 4},
+			},
+			want: 1,
+		},
+		{
+			name: "SACK after timeout",
+			steps: []step{
+				{write: 5},
+				{ack: 2},
+				{ack: 2, sack: []sackRange{{4, 5}}},
+				{ack: 3, sack: []sackRange{{4, 5}}},
+				{ack: 5},
+			},
+			timeout: 1,
+			want:    1,
+		},
+		{
+			name:     "ACK of all after timeout",
+			steps:    []step{{write: 8}, {ack: 9}},
+			timeout:  1,
+			wantCwnd: 5,
+		},
+		{
+			name:     "SACK and ACK of all after timeout",
+			steps:    []step{{write: 8}, {ack: 1, sack: []sackRange{{2, 9}}}, {ack: 9}},
+			timeout:  1,
+			wantCwnd: 2,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			states := make(chan tcp.TCPSenderState, 1)
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      mtu,
+				Clock:    clock,
+				Probe:    func(state *tcp.TCPEndpointState) { states <- state.Sender },
+			})
+			defer c.Cleanup()
+			c.SetGSOEnabled(test.gso)
+			e2e.SetStackSACKPermitted(t, c, true)
+			e2e.SetStackTCPRecovery(t, c, int(test.recovery))
+			e2e.CreateConnectedWithSACKAndTS(c)
+
+			data := make([]byte, 12*maxPayload)
+			for i := range data {
+				data[i] = byte(i)
+			}
+			seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			at := func(packets int) seqnum.Value { return c.IRS.Add(1 + seqnum.Size(packets*maxPayload)) }
+			var state tcp.TCPSenderState
+			written := 0
+			for i, step := range append([]step{{write: 1}, {ack: 1}}, test.steps...) {
+				if step.wait {
+					clock.Advance(time.Millisecond)
+				}
+				if step.write != 0 {
+					if _, err := c.EP.Write(bytes.NewReader(data[written*maxPayload:][:step.write*maxPayload]), tcpip.WriteOptions{}); err != nil {
+						t.Fatalf("Write failed: %s", err)
+					}
+					written += step.write
+					clock.Advance(time.Millisecond)
+				} else {
+					var blocks []header.SACKBlock
+					for _, r := range step.sack {
+						blocks = append(blocks, header.SACKBlock{Start: at(r.first), End: at(r.end)})
+					}
+					c.SendAckWithSACK(seq, step.ack*maxPayload, blocks)
+					state = <-states
+				}
+				if test.timeout != 0 && i == 1+test.timeout {
+					for sent := 1; sent < written; sent++ {
+						c.ReceiveAndCheckPacketWithOptions(data, sent*maxPayload, maxPayload, e2e.TSOptionSize)
+					}
+					clock.Advance(state.RTO)
+					c.ReceiveAndCheckPacketWithOptions(data, maxPayload, maxPayload, e2e.TSOptionSize)
+				} else if i == 0 {
+					c.ReceiveAndCheckPacketWithOptions(data, 0, maxPayload, e2e.TSOptionSize)
+				}
+			}
+			if got, want := state.Outstanding, test.want; got != want {
+				t.Errorf("outstanding packets = %d, want %d", got, want)
+			}
+			if got, want := state.SndCwnd, test.wantCwnd; want != 0 && got != want {
+				t.Errorf("congestion window = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+// TestOutstandingAfterMTUDecrease tests that packets that are too big for the
+// path count only once after the sender splits and retransmits them.
+func TestOutstandingAfterMTUDecrease(t *testing.T) {
+	const packets = 4
+	for _, test := range []struct {
+		name string
+		gso  bool
+		// sacked is the number of packets at the end that the peer SACKs.
+		sacked int
+	}{
+		{name: "packets"},
+		{name: "GSO segment", gso: true},
+		{name: "SACKed packet", sacked: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			states := make(chan tcp.TCPSenderState, 1)
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      mtu,
+				Clock:    clock,
+				Probe:    func(state *tcp.TCPEndpointState) { states <- state.Sender },
+			})
+			defer c.Cleanup()
+			c.SetGSOEnabled(test.gso)
+			e2e.SetStackSACKPermitted(t, c, true)
+			// RACK would start a recovery after the SACK.
+			e2e.SetStackTCPRecovery(t, c, 0)
+			e2e.CreateConnectedWithSACKAndTS(c)
+
+			data := make([]byte, packets*maxPayload)
+			for i := range data {
+				data[i] = byte(i)
+			}
+			if _, err := c.EP.Write(bytes.NewReader(data), tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write failed: %s", err)
+			}
+			first := c.GetPacket()
+			defer first.Release()
+			if !test.gso {
+				for packet := 1; packet < packets; packet++ {
+					c.ReceiveAndCheckPacketWithOptions(data, packet*maxPayload, maxPayload, e2e.TSOptionSize)
+				}
+			}
+			seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			unsacked := (packets - test.sacked) * maxPayload
+			if test.sacked != 0 {
+				start := c.IRS.Add(1)
+				c.SendAckWithSACK(seq, 0, []header.SACKBlock{{
+					Start: start.Add(seqnum.Size(unsacked)),
+					End:   start.Add(seqnum.Size(len(data))),
+				}})
+				<-states
+			}
+
+			const (
+				newMTU     = mtu - maxPayload/2
+				newPayload = maxPayload / 2
+			)
+			icmpMTU := buffer.NewViewWithData([]byte{0, 0, newMTU / 256, newMTU % 256})
+			defer icmpMTU.Release()
+			c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4FragmentationNeeded, icmpMTU, first, newMTU)
+			size := newPayload
+			if test.gso {
+				size = len(data)
+			}
+			for offset := 0; offset < unsacked; offset += size {
+				c.ReceiveAndCheckPacketWithOptions(data, offset, size, e2e.TSOptionSize)
+			}
+
+			clock.Advance(time.Millisecond)
+			c.SendAck(seq, newPayload)
+			state := <-states
+			if got, want := state.Outstanding, unsacked/newPayload-1; got != want {
+				t.Errorf("outstanding packets = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+// TestTimerAfterRecovery tests that the last segment is retransmitted until the
+// peer acknowledges it, also if it was sent during a recovery.
+func TestTimerAfterRecovery(t *testing.T) {
+	for _, fin := range []bool{false, true} {
+		t.Run(fmt.Sprintf("FIN=%t", fin), func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			states := make(chan tcp.TCPSenderState, 1)
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      mtu,
+				Clock:    clock,
+				Probe:    func(state *tcp.TCPEndpointState) { states <- state.Sender },
+			})
+			defer c.Cleanup()
+			e2e.SetStackSACKPermitted(t, c, true)
+			e2e.CreateConnectedWithSACKAndTS(c)
+
+			data := make([]byte, 7*maxPayload)
+			for i := range data {
+				data[i] = byte(i)
+			}
+			seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			sent := 0
+			write := func(packets int) {
+				t.Helper()
+				size := packets * maxPayload
+				if _, err := c.EP.Write(bytes.NewReader(data[sent:][:size]), tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write failed: %s", err)
+				}
+				for end := sent + size; sent < end; sent += maxPayload {
+					c.ReceiveAndCheckPacketWithOptions(data, sent, maxPayload, e2e.TSOptionSize)
+				}
+			}
+			const rtt = 100 * time.Millisecond
+			write(1)
+			clock.Advance(rtt)
+			c.SendAck(seq, maxPayload)
+			<-states
+
+			// The first of five packets is lost.
+			write(5)
+			clock.Advance(rtt)
+			c.SendAckWithSACK(seq, maxPayload, []header.SACKBlock{{
+				Start: c.IRS.Add(1 + 2*maxPayload),
+				End:   c.IRS.Add(1 + 6*maxPayload),
+			}})
+			if state := <-states; !state.FastRecovery.Active {
+				t.Fatal("no recovery after the SACK")
+			}
+			c.ReceiveAndCheckPacketWithOptions(data, maxPayload, maxPayload, e2e.TSOptionSize)
+
+			lastSeq := uint32(c.IRS.Add(1 + 6*maxPayload))
+			receiveLast := func() {
+				t.Helper()
+				v := c.GetPacket()
+				defer v.Release()
+				checks := []checker.TransportChecker{checker.TCPSeqNum(lastSeq)}
+				if fin {
+					checks = append(checks, checker.TCPFlagsMatch(header.TCPFlagFin, header.TCPFlagFin))
+				}
+				checker.IPv4(t, v, checker.TCP(checks...))
+			}
+			if fin {
+				if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
+					t.Fatalf("Shutdown failed: %s", err)
+				}
+				receiveLast()
+			} else {
+				write(1)
+			}
+			clock.Advance(rtt)
+			c.SendAck(seq, 6*maxPayload)
+			state := <-states
+			if state.FastRecovery.Active {
+				t.Fatal("recovery did not end")
+			}
+			if got, want := state.Outstanding, 1; got != want {
+				t.Errorf("outstanding packets = %d, want %d", got, want)
+			}
+
+			// The first retransmission is a tail loss probe, which is sent only
+			// once. The peer gets none of them.
+			for retransmission := 0; retransmission < 3; retransmission++ {
+				clock.Advance(time.Minute)
+				receiveLast()
+			}
+		})
+	}
+}
+
+// TestUserTimeoutAfterWindowShrinks tests that the sender keeps a timer for
+// unacknowledged data that no longer fits in the receive window.
+func TestUserTimeoutAfterWindowShrinks(t *testing.T) {
+	clock := faketime.NewManualClock()
+	states := make(chan tcp.TCPSenderState, 1)
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      mtu,
+		Clock:    clock,
+		Probe:    func(state *tcp.TCPEndpointState) { states <- state.Sender },
+	})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+	timeout := tcpip.TCPUserTimeoutOption(30 * time.Second)
+	if err := c.EP.SetSockOpt(&timeout); err != nil {
+		t.Fatalf("SetSockOpt(%#v): %s", timeout, err)
+	}
+
+	if _, err := c.EP.Write(bytes.NewReader(make([]byte, maxPayload)), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write failed: %s", err)
+	}
+	c.GetPacket().Release()
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  seqnum.Value(context.TestInitialSequenceNumber).Add(1),
+		AckNum:  c.IRS.Add(1),
+		RcvWnd:  maxPayload / 2,
+	})
+	<-states
+
+	for waited := time.Duration(0); waited <= 2*time.Duration(timeout); waited += time.Second {
+		clock.Advance(time.Second)
+	}
+	err := c.EP.LastError()
+	if _, ok := err.(*tcpip.ErrTimeout); !ok {
+		t.Errorf("LastError() = %v, want %v", err, &tcpip.ErrTimeout{})
+	}
+}
