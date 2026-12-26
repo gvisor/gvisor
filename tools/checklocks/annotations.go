@@ -79,10 +79,22 @@ func (pc *passContext) addForce(pos token.Pos) {
 	pc.forced[pc.positionKey(pos)] = struct{}{}
 }
 
+// A diagnostic is a failure that has been reported or was expected.
+type diagnostic struct {
+	pos token.Pos
+	msg string
+}
+
 // maybeFail checks a potential failure against a specific failure map.
 func (pc *passContext) maybeFail(pos token.Pos, fmtStr string, args ...any) {
+	msg := fmt.Sprintf(fmtStr, args...)
+	// Loop bodies and callbacks are visited again when they change facts.
+	d := diagnostic{pos, msg}
+	if _, ok := pc.reported[d]; ok {
+		return
+	}
+	pc.reported[d] = struct{}{}
 	if fd, ok := pc.failures[pc.positionKey(pos)]; ok {
-		msg := fmt.Sprintf(fmtStr, args...)
 		index := slices.IndexFunc(fd.wants, func(want string) bool {
 			return strings.Contains(msg, want)
 		})
@@ -97,7 +109,7 @@ func (pc *passContext) maybeFail(pos token.Pos, fmtStr string, args ...any) {
 	if !enableWrappers && !pos.IsValid() {
 		return // Ignored, implicit.
 	}
-	pc.pass.Reportf(pos, fmtStr, args...)
+	pc.pass.Reportf(pos, "%s", msg)
 }
 
 // checkFailure checks for the expected failure counts.

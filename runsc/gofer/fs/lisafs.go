@@ -283,9 +283,7 @@ func newControlFDLisa(hostFD int, parent *controlFDLisa, name string, mode linux
 		parentNode = parent.Node()
 	)
 	parentNode.WithChildrenMu(func() {
-		// TODO(gvisor.dev/issue/16868): Propagate WithChildrenMu's acquired lock
-		// into this callback.
-		childNode = parentNode.LookupChildLocked(name) // +checklocksignore
+		childNode = parentNode.LookupChildLocked(name)
 		if childNode == nil {
 			// Common case. Performance hack which is used to allocate the node and
 			// its control FD together in the heap. For a well-behaving client, there
@@ -298,7 +296,7 @@ func newControlFDLisa(hostFD int, parent *controlFDLisa, name string, mode linux
 			}{}
 			childFD = &temp.fd
 			childNode = &temp.node
-			childNode.InitLocked(name, parentNode) // +checklocksignore
+			childNode.InitLocked(name, parentNode)
 		} else {
 			childNode.IncRef()
 			childFD = &controlFDLisa{}

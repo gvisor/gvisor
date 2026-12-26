@@ -188,9 +188,6 @@ func (n *Node) LookupChildLocked(name string) *Node {
 
 // WithChildrenMu executes fn synchronously with n.childrenMu locked.
 //
-// TODO(gvisor.dev/issue/16868): Propagate locks acquired by a helper into
-// its callback.
-//
 // +checklocksexclude:n.childrenMu
 func (n *Node) WithChildrenMu(fn func()) {
 	n.childrenMu.Lock()
