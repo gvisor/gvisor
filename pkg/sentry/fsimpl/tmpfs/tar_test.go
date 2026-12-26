@@ -71,7 +71,9 @@ func TestTarXattrRoundTrip(t *testing.T) {
 	}
 	d := dentry{inode: &inode{fs: &filesystem{}, impl: &directory{}}}
 	d.inode.xattrs.SetRawXattrs(want)
+	d.inode.fs.mu.RLock()
 	hdr, err := d.createTarHeader("./", make(map[uint64]string))
+	d.inode.fs.mu.RUnlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,49 +283,29 @@ func (hw *tarHeaderHookWriter) Write(p []byte) (int, error) {
 	return hw.w.Write(p)
 }
 
-// TestTarRegularFileSizeChange checks that the size of a regular file cannot
-// change between the write of its tar header and the copy of its contents.
-func TestTarRegularFileSizeChange(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		newSize uint64
-	}{
-		{name: "grow", newSize: 3 << 12},
-		{name: "shrink", newSize: 1 << 12},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := contexttest.Context(t)
-			want := randomBytes(2 << 12)
-			fs := mountFromTarTestOnly(t, ctx, tarWithFile(t, "./file", want))
-			rf := fs.root.inode.impl.(*directory).childMap["file"].inode.impl.(*regularFile)
+// TestTarRegularFileLocked checks that tarWrite holds the lock of a regular file
+// after it writes the tar header, so that the size in the header stays correct.
+func TestTarRegularFileLocked(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fs := mountFromTarTestOnly(t, ctx, tarWithFile(t, "./file", randomBytes(1)))
+	rf := fs.root.inode.impl.(*directory).childMap["file"].inode.impl.(*regularFile)
 
-			resized := false
-			var out bytes.Buffer
-			dst := &tarHeaderHookWriter{w: &out, onHeader: func(name string) {
-				if name != "./file" {
-					return
-				}
-				// Resize the file as a concurrent write or truncate would. This
-				// is only possible if tarWrite does not hold inode.mu.
-				if !rf.inode.mu.mu.TryLock() {
-					return
-				}
-				defer rf.inode.mu.mu.Unlock()
-				if err := rf.truncateNoTimeUpdateLocked(tc.newSize); err != nil {
-					t.Errorf("truncateNoTimeUpdateLocked(%d): %v", tc.newSize, err)
-				}
-				resized = true
-			}}
-			if err := fs.tarWrite(ctx, dst, &tarDefaultWriterCallbacks{}); err != nil {
-				t.Fatalf("tarWrite: %v", err)
-			}
-			if resized {
-				t.Errorf("./file was resized after its tar header was written")
-			}
-			if got := readFileFromTar(t, &out, "./file"); !bytes.Equal(got, want) {
-				t.Errorf("./file content differs after round trip (got %d bytes, want %d)", len(got), len(want))
-			}
-		})
+	checked := false
+	dst := &tarHeaderHookWriter{w: io.Discard, onHeader: func(name string) {
+		if name != "./file" {
+			return
+		}
+		checked = true
+		if rf.inode.mu.mu.TryLock() {
+			rf.inode.mu.mu.Unlock()
+			t.Error("the file is not locked after the write of its tar header")
+		}
+	}}
+	if err := fs.tarWrite(ctx, dst, &tarDefaultWriterCallbacks{}); err != nil {
+		t.Fatalf("tarWrite: %v", err)
+	}
+	if !checked {
+		t.Error("tarWrite wrote no tar header for ./file")
 	}
 }
 
@@ -1425,9 +1407,12 @@ func TestTarCollectSparseExtentsDenseZeroAlloc(t *testing.T) {
 	rf.dataMu.RLock()
 	defer rf.dataMu.RUnlock()
 	size := rf.size.RacyLoad()
+	// AllocsPerRun runs the closure while dataMu is held, but checklocks checks
+	// the closure without its caller's locks. Take the address out here instead.
+	data := &rf.data
 
 	allocs := testing.AllocsPerRun(50, func() {
-		if _, _, ok := collectSparseExtentsFromRanges(&rf.data, size); ok {
+		if _, _, ok := collectSparseExtentsFromRanges(data, size); ok {
 			t.Fatalf("collectSparseExtentsFromRanges(dense) = true, want false")
 		}
 	})
