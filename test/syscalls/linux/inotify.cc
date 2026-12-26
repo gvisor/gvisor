@@ -701,6 +701,94 @@ TEST(Inotify, ReadingFileGeneratesAccessEvent) {
   ASSERT_THAT(events, Are({Event(IN_ACCESS, wd, Basename(file1.path()))}));
 }
 
+// Reads through a file descriptor report events to each watch that is added
+// after the file was opened, and to no watch that was removed.
+TEST(Inotify, WatchesOfOpenFileChange) {
+  const TempPath dir1 = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath dir2 = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      dir1.path(), "some content", TempPath::kDefaultFileMode));
+  const FileDescriptor file_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDONLY));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK));
+  char buf;
+
+  // There are no watches yet.
+  ASSERT_THAT(pread(file_fd.get(), &buf, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(DrainEvents(fd.get()), IsPosixErrorOkAndHolds(Are({})));
+
+  // Watch the file.
+  int wd = ASSERT_NO_ERRNO_AND_VALUE(
+      InotifyAddWatch(fd.get(), file.path(), IN_ACCESS));
+  MaybeSave();
+  ASSERT_THAT(pread(file_fd.get(), &buf, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(DrainEvents(fd.get()),
+              IsPosixErrorOkAndHolds(Are({Event(IN_ACCESS, wd)})));
+  ASSERT_THAT(inotify_rm_watch(fd.get(), wd), SyscallSucceeds());
+  ASSERT_THAT(pread(file_fd.get(), &buf, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(DrainEvents(fd.get()),
+              IsPosixErrorOkAndHolds(Are({Event(IN_IGNORED, wd)})));
+
+  // Watch the parent directory.
+  wd = ASSERT_NO_ERRNO_AND_VALUE(
+      InotifyAddWatch(fd.get(), dir1.path(), IN_ACCESS));
+  MaybeSave();
+  ASSERT_THAT(pread(file_fd.get(), &buf, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(DrainEvents(fd.get()),
+              IsPosixErrorOkAndHolds(
+                  Are({Event(IN_ACCESS, wd, Basename(file.path()))})));
+  ASSERT_THAT(inotify_rm_watch(fd.get(), wd), SyscallSucceeds());
+  EXPECT_THAT(DrainEvents(fd.get()),
+              IsPosixErrorOkAndHolds(Are({Event(IN_IGNORED, wd)})));
+
+  // Move the file into a directory that has a watch, and back out of it.
+  wd = ASSERT_NO_ERRNO_AND_VALUE(
+      InotifyAddWatch(fd.get(), dir2.path(), IN_ACCESS));
+  const std::string moved = JoinPath(dir2.path(), "moved");
+  ASSERT_THAT(rename(file.path().c_str(), moved.c_str()), SyscallSucceeds());
+  ASSERT_THAT(pread(file_fd.get(), &buf, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(DrainEvents(fd.get()),
+              IsPosixErrorOkAndHolds(Are({Event(IN_ACCESS, wd, "moved")})));
+  ASSERT_THAT(rename(moved.c_str(), file.path().c_str()), SyscallSucceeds());
+  ASSERT_THAT(pread(file_fd.get(), &buf, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(DrainEvents(fd.get()), IsPosixErrorOkAndHolds(Are({})));
+}
+
+TEST(Inotify, WatchesOfOpenProcFileChange) {
+  const std::string dir = absl::StrCat("/proc/self/task/", gettid());
+  const std::string path = JoinPath(dir, "comm");
+  const FileDescriptor file_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK));
+  char buf;
+
+  // There are no watches yet.
+  ASSERT_THAT(pread(file_fd.get(), &buf, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(DrainEvents(fd.get()), IsPosixErrorOkAndHolds(Are({})));
+
+  // Watch the parent directory, then also the file.
+  const int dir_wd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyAddWatch(fd.get(), dir, IN_ACCESS));
+  ASSERT_THAT(pread(file_fd.get(), &buf, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(DrainEvents(fd.get()),
+              IsPosixErrorOkAndHolds(Are({Event(IN_ACCESS, dir_wd, "comm")})));
+  const int file_wd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyAddWatch(fd.get(), path, IN_ACCESS));
+  ASSERT_THAT(pread(file_fd.get(), &buf, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(DrainEvents(fd.get()),
+              IsPosixErrorOkAndHolds(Are({Event(IN_ACCESS, dir_wd, "comm"),
+                                          Event(IN_ACCESS, file_wd)})));
+
+  // Watch only the file.
+  ASSERT_THAT(inotify_rm_watch(fd.get(), dir_wd), SyscallSucceeds());
+  ASSERT_THAT(pread(file_fd.get(), &buf, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_THAT(DrainEvents(fd.get()),
+              IsPosixErrorOkAndHolds(
+                  Are({Event(IN_IGNORED, dir_wd), Event(IN_ACCESS, file_wd)})));
+}
+
 TEST(Inotify, WritingFileGeneratesModifyEvent) {
   const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   const FileDescriptor fd =

@@ -609,6 +609,12 @@ func (d *dentry) DecRef(ctx context.Context) {
 
 // InotifyWithParent implements vfs.DentryImpl.InotifyWithParent.
 func (d *dentry) InotifyWithParent(ctx context.Context, events, cookie uint32, et vfs.EventType) {
+	// Avoid locking ancestryMu if there are no watches to notify. This can miss
+	// a watch only if the watch is added or d is renamed during this call.
+	if parent := d.parent.Load(); d.inode.watches.Size() == 0 && (parent == nil || parent.inode.watches.Size() == 0) {
+		return
+	}
+
 	if d.inode.isDir() {
 		events |= linux.IN_ISDIR
 	}
@@ -1082,7 +1088,7 @@ func (i *inode) isDir() bool {
 }
 
 func (i *inode) touchAtime(mnt *vfs.Mount) {
-	if mnt.Options().Flags.NoATime {
+	if opts := mnt.Options(); opts.Flags.NoATime || opts.ReadOnly {
 		return
 	}
 	if err := mnt.CheckBeginWrite(); err != nil {
