@@ -39,6 +39,8 @@ var fakeFlagValues = [...]string{
 	"/foo",
 	"wire",
 	"graph",
+	"eager",
+	"lazy",
 }
 
 func dupFlag(t *testing.T, cmd subcommands.Command, flagName string) *flag.Flag {
