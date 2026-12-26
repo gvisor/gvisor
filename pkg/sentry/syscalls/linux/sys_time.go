@@ -121,7 +121,9 @@ func getClock(t *kernel.Task, clockID int32) (ktime.Clock, error) {
 	}
 
 	switch clockID {
-	case linux.CLOCK_REALTIME, linux.CLOCK_REALTIME_COARSE:
+	case linux.CLOCK_REALTIME, linux.CLOCK_REALTIME_COARSE, linux.CLOCK_TAI:
+		// The sentry doesn't implement adjtimex(2), so the TAI offset
+		// from CLOCK_REALTIME remains zero.
 		return t.Kernel().RealtimeClock(), nil
 	case linux.CLOCK_MONOTONIC_RAW:
 		return t.Kernel().MonotonicRawClock(), nil
@@ -206,8 +208,8 @@ func ClockNanosleep(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 	// request. Resolve dynamic clock IDs only after checking the request.
 	if clockID >= 0 {
 		switch clockID {
-		case linux.CLOCK_REALTIME, linux.CLOCK_MONOTONIC, linux.CLOCK_BOOTTIME, linux.CLOCK_PROCESS_CPUTIME_ID:
-		case linux.CLOCK_REALTIME_ALARM, linux.CLOCK_BOOTTIME_ALARM, linux.CLOCK_TAI:
+		case linux.CLOCK_REALTIME, linux.CLOCK_MONOTONIC, linux.CLOCK_BOOTTIME, linux.CLOCK_PROCESS_CPUTIME_ID, linux.CLOCK_TAI:
+		case linux.CLOCK_REALTIME_ALARM, linux.CLOCK_BOOTTIME_ALARM:
 			// These clocks accept a sleep request, but getClock doesn't implement them.
 		case linux.CLOCK_MONOTONIC_RAW, linux.CLOCK_REALTIME_COARSE, linux.CLOCK_MONOTONIC_COARSE, linux.CLOCK_THREAD_CPUTIME_ID:
 			return 0, nil, linuxerr.EOPNOTSUPP
@@ -234,12 +236,12 @@ func ClockNanosleep(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 		return 0, nil, clockNanosleepUntil(t, c, ktime.FromTimespec(req), 0, false)
 	}
 
-	// As on Linux, measure relative CLOCK_REALTIME sleeps with
+	// Measure relative CLOCK_REALTIME and CLOCK_TAI sleeps with
 	// CLOCK_MONOTONIC, so that discontinuous changes to the realtime clock,
 	// such as its jump forward on restore, do not change their duration.
 	// glibc implements nanosleep(3), and thus sleep(3) and usleep(3), with
 	// relative CLOCK_REALTIME sleeps.
-	if clockID == linux.CLOCK_REALTIME {
+	if clockID == linux.CLOCK_REALTIME || clockID == linux.CLOCK_TAI {
 		c = t.Kernel().MonotonicClock()
 	}
 
