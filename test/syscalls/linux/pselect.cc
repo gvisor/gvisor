@@ -25,6 +25,7 @@
 #include "gtest/gtest.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/base_poll_test.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/signal_util.h"
@@ -193,6 +194,29 @@ TEST_F(PselectTest, SignalMaskAllowsSignal) {
   EXPECT_TRUE(TimerFired());
   EXPECT_GT(absl::DurationFromTimespec(timeout), absl::Duration());
 }
+
+using PselectTimerTest = TimerClockTest;
+
+// pselect6 reports an event that happens no later than the timeout.
+TEST_P(PselectTimerTest, ExpiresAtTimeout) {
+  TimerExpiresAtTimeoutTest(
+      GetParam().id, [](const FileDescriptor& tfd, absl::Duration timeout) {
+        fd_set read_set;
+        FD_ZERO(&read_set);
+        FD_SET(tfd.get(), &read_set);
+        struct timespec ts = absl::ToTimespec(timeout);
+        const int ret = syscallPselect6(tfd.get() + 1, &read_set, nullptr,
+                                        nullptr, &ts, nullptr);
+        if (ret >= 0) {
+          EXPECT_EQ(FD_ISSET(tfd.get(), &read_set) != 0, ret == 1);
+        }
+        return ret;
+      });
+}
+
+INSTANTIATE_TEST_SUITE_P(Clocks, PselectTimerTest,
+                         ::testing::ValuesIn(kTimerClocks),
+                         PselectTimerTest::Name);
 
 }  // namespace
 }  // namespace testing

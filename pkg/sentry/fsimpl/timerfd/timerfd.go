@@ -23,6 +23,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -49,9 +50,19 @@ type TimerFileDescription struct {
 	// call to PRead, or SetTime. val must be accessed using atomic memory
 	// operations.
 	val atomicbitops.Uint64
+
+	// updateMu makes UpdateEvents wait for a concurrent update.
+	updateMu sync.Mutex `state:"nosave"`
+
+	// updateSeq is advanced by each UpdateEvents that updates timer. It is not
+	// saved because the sequence starts again after restore.
+	//
+	// +checklocks:updateMu
+	updateSeq vfs.EventUpdateSeq `state:"nosave"`
 }
 
 var _ vfs.FileDescriptionImpl = (*TimerFileDescription)(nil)
+var _ vfs.EventUpdater = (*TimerFileDescription)(nil)
 var _ ktime.Listener = (*TimerFileDescription)(nil)
 
 // New returns a new timer fd.
@@ -130,6 +141,16 @@ func (tfd *TimerFileDescription) EventUnregister(e *waiter.Entry) {
 // Epollable implements FileDescriptionImpl.Epollable.
 func (tfd *TimerFileDescription) Epollable() bool {
 	return true
+}
+
+// UpdateEvents implements vfs.EventUpdater.UpdateEvents.
+func (tfd *TimerFileDescription) UpdateEvents(seq vfs.EventUpdateSeq) {
+	tfd.updateMu.Lock()
+	defer tfd.updateMu.Unlock()
+	// A timer with a short period is due again at each call.
+	if tfd.updateSeq.Advance(seq) {
+		tfd.timer.Update()
+	}
 }
 
 // PauseTimer pauses the associated Timer.

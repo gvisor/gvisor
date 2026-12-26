@@ -45,6 +45,7 @@
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
+#include "test/util/cleanup.h"
 #include "test/util/fs_util.h"
 #include "test/util/logging.h"
 #include "test/util/posix_error.h"
@@ -163,6 +164,26 @@ std::string CPUSetToString(const cpu_set_t& set, size_t cpus) {
   }
   absl::StrAppend(&str, "]");
   return str;
+}
+
+PosixErrorOr<Cleanup> PinToCurrentCPU() {
+  cpu_set_t old_set;
+  if (sched_getaffinity(0, sizeof(old_set), &old_set) != 0) {
+    return PosixError(errno, "sched_getaffinity");
+  }
+  const int cpu = sched_getcpu();
+  if (cpu < 0) {
+    return PosixError(errno, "sched_getcpu");
+  }
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+    return PosixError(errno, "sched_setaffinity");
+  }
+  return Cleanup([old_set] {
+    TEST_PCHECK(sched_setaffinity(0, sizeof(old_set), &old_set) == 0);
+  });
 }
 
 // An overloaded operator<< makes it easy to dump the value of an OpenFd.
