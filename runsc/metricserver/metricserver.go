@@ -61,7 +61,7 @@ const (
 // A single metrics server will export data about multiple sandboxes.
 type servedSandbox struct {
 	rootContainerID container.FullID
-	server          *metricServer
+	server          *metricServer // +checklocksignore=may require checklocks annotation: The field is immutable.
 
 	// extraLabels is initialized by load along with sandbox and is immutable
 	// thereafter. Metrics readers synchronize initialization by calling load.
@@ -112,6 +112,8 @@ type servedSandbox struct {
 	cleanupVerifier func()
 
 	// extra contains additional per-sandbox data.
+	//
+	// +checklocks:mu
 	extra sandboxData
 }
 
@@ -273,7 +275,7 @@ func querySandboxMetrics(ctx context.Context, sand *sandbox.Sandbox, verifier *p
 // metricServer implements the metric server.
 type metricServer struct {
 	rootDir                string
-	pid                    int
+	pid                    int // +checklocksignore=may require checklocks annotation: Run sets the field before it starts to serve requests.
 	allowUnknownRoot       bool
 	exposeProfileEndpoints bool
 	address                string

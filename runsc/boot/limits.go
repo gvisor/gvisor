@@ -38,6 +38,8 @@ var defaults defs
 type defs struct {
 	mu  sync.Mutex
 	set *limits.LimitSet
+
+	// +checklocks:mu
 	err error
 }
 

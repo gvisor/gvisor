@@ -208,7 +208,7 @@ func TestLocalHostSocketPartialWrite(t *testing.T) {
 }
 
 type netConnMockEndpoint struct {
-	conn net.Conn
+	conn net.Conn // +checklocksignore=may require checklocks annotation: The field is immutable; net.Conn is safe for concurrent use.
 	mu   sync.Mutex
 }
 

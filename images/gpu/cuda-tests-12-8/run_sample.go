@@ -90,7 +90,7 @@ type Command struct {
 
 	// Option fields.
 	// If non-nil, this data will be fed to the command's stdin.
-	Stdin []byte
+	Stdin []byte // +checklocksignore=may require checklocks annotation: The caller sets the field before Start.
 	// ForwardStdout and ForwardStderr control whether stdout/stderr are
 	// forwarded to the user's console.
 	ForwardStdout, ForwardStderr bool
@@ -104,15 +104,33 @@ type Command struct {
 	mu sync.Mutex
 
 	// started is `true` if the command has started.
+	//
+	// +checklocks:mu
 	started bool
 
-	// Sets of stdout/stderr/combined output lines.
-	stdoutLines, stderrLines, combined []string
+	// stdoutLines is the set of stdout lines.
+	//
+	// +checklocks:mu
+	stdoutLines []string
+
+	// stderrLines is the set of stderr lines.
+	//
+	// +checklocks:mu
+	stderrLines []string
+
+	// combined is the set of stdout and stderr lines.
+	//
+	// +checklocks:mu
+	combined []string
 
 	// waitErr is the error returned by `Cmd.Wait`.
+	//
+	// +checklocks:mu
 	waitErr error
 
 	// doneCh is closed when the command is done running.
+	//
+	// +checklocks:mu
 	doneCh chan struct{}
 }
 

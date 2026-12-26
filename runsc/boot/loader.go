@@ -249,7 +249,7 @@ type Loader struct {
 
 	// mountHints provides extra information about mounts for containers that
 	// apply to the entire pod.
-	mountHints *sentryapi.PodMountHints
+	mountHints *sentryapi.PodMountHints // +checklocksignore=may require checklocks annotation: The field is immutable after New.
 
 	// productName is the value to show in
 	// /sys/devices/virtual/dmi/id/product_name.
@@ -267,7 +267,7 @@ type Loader struct {
 	// lifecycleCPUs are the CPUs that checkpoint and restore can use.
 	lifecycleCPUs lifecycleCPUs
 
-	hostTHP HostTHP
+	hostTHP HostTHP // +checklocksignore=may require checklocks annotation: The field is immutable.
 
 	// startupHeapReleasePending is true while a goroutine waits to return
 	// the free Sentry heap memory to the host. See
@@ -353,7 +353,7 @@ type Loader struct {
 
 	// saveCheckpointGofer is true if saveFDs contains only one FD, which
 	// is a socket connected to a checkpoint gofer.
-	saveCheckpointGofer bool
+	saveCheckpointGofer bool // +checklocksignore=may require checklocks annotation: The field is immutable.
 
 	// restoreErr is the error that occurred during restore.
 	//
@@ -393,22 +393,17 @@ type Loader struct {
 
 	// fsSaveCheckpointGofer is true if fsSaveFDs contains only one FD, which
 	// is a socket connected to a checkpoint gofer.
-	fsSaveCheckpointGofer bool
+	fsSaveCheckpointGofer bool // +checklocksignore=may require checklocks annotation: The field is immutable.
 
 	// hostinetNetDevFile is the pre-opened /proc/net/dev file for hostinet restore.
-	//
-	// Restore initializes both hostinet files before taking mu.
-	// ConfigureNetwork transfers them while mu is held; restore closes
-	// any unconsumed files without mu. checklocks cannot express this
-	// phase-dependent ownership.
-	hostinetNetDevFile *os.File
+	hostinetNetDevFile *os.File // +checklocksignore=may require checklocks annotation: ConfigureNetwork takes the value with mu held; before and after that, only the restorer uses the field.
 
 	// hostinetNetSNMPFile is the pre-opened /proc/net/snmp file for hostinet restore.
-	hostinetNetSNMPFile *os.File
+	hostinetNetSNMPFile *os.File // +checklocksignore=may require checklocks annotation: ConfigureNetwork takes the value with mu held; before and after that, only the restorer uses the field.
 
 	// hostinetPortRange is read before restore installs seccomp filters. A nil
 	// value means no destination host configuration is awaiting transfer.
-	hostinetPortRange *[2]uint16
+	hostinetPortRange *[2]uint16 // +checklocksignore=may require checklocks annotation: ConfigureNetwork takes the value with mu held; before and after that, only the restorer uses the field.
 }
 
 // noRootContainer is the state of a sandbox with no root container.

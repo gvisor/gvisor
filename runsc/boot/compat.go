@@ -46,7 +46,7 @@ type compatEmitter struct {
 	sink *log.BasicLogger
 
 	// nameMap is fixed at construction.
-	nameMap strace.SyscallMap
+	nameMap strace.SyscallMap // +checklocksignore=may require checklocks annotation: The field is immutable.
 
 	mu sync.Mutex
 

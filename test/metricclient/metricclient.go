@@ -49,7 +49,9 @@ type MetricClient struct {
 	dialer  net.Dialer
 	client  http.Client
 	mu      sync.Mutex
-	server  *exec.Cmd
+
+	// +checklocks:mu
+	server *exec.Cmd
 }
 
 // NewMetricClient creates a new MetricClient that can talk to the metric server at address addr.
@@ -204,7 +206,7 @@ func (c *MetricClient) SpawnServer(ctx context.Context, baseConf *config.Config,
 	overriddenConf.RootDir = c.rootDir
 	c.server = exec.Command(metricServerBinPath, overriddenConf.ToFlags()...)
 	cu := cleanup.Make(func() {
-		c.server = nil
+		c.server = nil // +checklocksignore: cu is cleaned before c.mu is unlocked.
 	})
 	defer cu.Clean()
 	c.server.SysProcAttr = &unix.SysProcAttr{

@@ -32,7 +32,9 @@ import (
 // builds it one time.
 // kernel.SyscallFilter is immutable, so tasks can share it.
 var ociSeccompCache = struct {
-	mu      sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	filters map[[sha256.Size]byte]*kernel.SyscallFilter
 }{filters: make(map[[sha256.Size]byte]*kernel.SyscallFilter)}
 

@@ -162,7 +162,9 @@ type importer struct {
 
 	// importsMu protects imports.
 	importsMu sync.Mutex
-	imports   map[string]*types.Package // key is package path (see sources above).
+
+	// +checklocks:importsMu
+	imports map[string]*types.Package // key is package path (see sources above).
 }
 
 // loadBundles loads all bundle files.

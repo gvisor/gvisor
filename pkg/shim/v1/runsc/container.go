@@ -109,7 +109,7 @@ type shimLogFile struct {
 type shimLogWriter struct {
 	// base is the output of the shim's logger before shimLog replaced it. It
 	// is set once, by installShimLog, before shimLog is used.
-	base io.Writer
+	base io.Writer // +checklocksignore=may require checklocks annotation: installShimLog sets the field before other goroutines use the writer.
 
 	mu sync.Mutex
 

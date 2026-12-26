@@ -590,7 +590,7 @@ func (fd *controlFDLisa) WalkStat(path lisafs.StringArray, recordStat func(lisaf
 var (
 	logRejectedFifoOpenOnce     sync.Once
 	logRejectedUdsOpenOnce      sync.Once
-	logRejectedUdsCreateOnce    sync.Once
+	logRejectedUdsCreateOnce    sync.Once // +checklocksignore=may require checklocks annotation: sync.Once synchronizes itself.
 	logRejectedUdsConnectOnce   sync.Once
 	logRejectedCharDevOpenOnce  sync.Once
 	logRejectedBlockDevOpenOnce sync.Once

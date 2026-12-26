@@ -122,7 +122,7 @@ var (
 	// DefaultNvidiaMachineType is the default machine type for nvidia.
 	DefaultNvidiaMachineType = "n1-standard-4"
 	// TPUAcceleratorMachineTypeMap maps TPU types to the machine type to use.
-	TPUAcceleratorMachineTypeMap = map[AcceleratorType]string{
+	TPUAcceleratorMachineTypeMap = map[AcceleratorType]string{ // +checklocksignore=may require checklocks annotation: The variable never changes.
 		AcceleratorTypeV4PodTPU: "ct4p-hightpu-4t",
 	}
 )
@@ -183,7 +183,7 @@ type MachineInfo struct {
 const defaultMaxResourceUtilization = 0.8
 
 // KnownMachineTypes is a map of known GCE machine types to their info.
-var KnownMachineTypes = map[string]*MachineInfo{
+var KnownMachineTypes = map[string]*MachineInfo{ // +checklocksignore=may require checklocks annotation: The variable never changes.
 	"n1-standard-4":   {NumCores: 4, MemoryGiB: 15, IsVirtual: true},
 	"n2-standard-4":   {NumCores: 4, MemoryGiB: 16, IsVirtual: true},
 	"n2-standard-8":   {NumCores: 8, MemoryGiB: 32, IsVirtual: true},
@@ -226,6 +226,8 @@ type TestCluster struct {
 
 	// nodepools is a map of NodePools that exist in this cluster.
 	// It is nil by default and initialized lazily.
+	//
+	// +checklocks:nodepoolsMu
 	nodepools map[NodePoolType]*NodePool
 }
 

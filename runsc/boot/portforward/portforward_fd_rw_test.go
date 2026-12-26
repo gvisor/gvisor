@@ -380,7 +380,7 @@ type partialWriteFD struct {
 	vfs.NoLockFD
 	vfs.DentryMetadataFileDescriptionImpl
 
-	maxPerWrite int
+	maxPerWrite int // +checklocksignore=may require checklocks annotation: The field is immutable.
 	queue       waiter.Queue
 
 	mu sync.Mutex
