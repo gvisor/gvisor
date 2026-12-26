@@ -639,18 +639,22 @@ TEST_F(WriteTest, FailedWriteDoesNotExtendFile) {
   ASSERT_THAT(getrlimit(RLIMIT_FSIZE, &lim), SyscallSucceeds());
   SKIP_IF(lim.rlim_cur != RLIM_INFINITY);
 
-  TempPath tmpfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
-  FileDescriptor fd =
-      ASSERT_NO_ERRNO_AND_VALUE(Open(tmpfile.path().c_str(), O_RDWR));
+  for (int mode : {O_RDWR, O_WRONLY}) {
+    SCOPED_TRACE(mode == O_RDWR ? "O_RDWR" : "O_WRONLY");
+    // Use a fresh file so the O_WRONLY case has no cached read handle.
+    TempPath tmpfile(NewTempAbsPath());
+    FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(
+        Open(tmpfile.path(), O_CREAT | O_EXCL | mode, 0644));
 
-  const off_t off = lseek(fd.get(), INT64_MAX, SEEK_SET);
-  SKIP_IF(off == -1 && errno == EINVAL);
-  ASSERT_THAT(off, SyscallSucceedsWithValue(INT64_MAX));
-  ASSERT_THAT(write(fd.get(), "x", 1), SyscallFails());
+    const off_t off = lseek(fd.get(), INT64_MAX, SEEK_SET);
+    SKIP_IF(off == -1 && errno == EINVAL);
+    ASSERT_THAT(off, SyscallSucceedsWithValue(INT64_MAX));
+    ASSERT_THAT(write(fd.get(), "x", 1), SyscallFails());
 
-  struct stat st;
-  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
-  EXPECT_EQ(st.st_size, 0);
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_size, 0);
+  }
 }
 
 // Test pwrite at offset beyond EOF creates a hole.
