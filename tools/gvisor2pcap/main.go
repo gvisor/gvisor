@@ -21,6 +21,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"math/bits"
@@ -53,6 +54,9 @@ var (
 // Regular expression for matching sniffer output.
 var snifferOutput = regexp.MustCompile(`^.*sniffer\.go.*(send|recv).*$`)
 
+// errOutput means that the output file cannot be written.
+var errOutput = errors.New("failed to write output")
+
 func main() {
 	if err := run(); err != nil {
 		log.Warningf("%v", err)
@@ -83,7 +87,9 @@ func run() error {
 
 	scanner := bufio.NewScanner(input)
 	for scanner.Scan() {
-		if err := processLine(ep, scanner); err != nil {
+		if err := processLine(ep, scanner); errors.Is(err, errOutput) {
+			return err
+		} else if err != nil {
 			log.Infof("skipping line: %v: %q", err, scanner.Text())
 		}
 	}
@@ -122,6 +128,8 @@ func openOutput(path string) (*os.File, error) {
 	return f, nil
 }
 
+// processLine converts one line of the log. The error wraps errOutput if the
+// output cannot be written, and otherwise means that the line is not valid.
 func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 	// Filter for sniffer output.
 	line := scanner.Text()
@@ -505,9 +513,10 @@ func processLine(ep *sniffer.Endpoint, scanner *bufio.Scanner) error {
 	pkt.TransportProtocolNumber = header.TCPProtocolNumber
 
 	// Inject packet into sniffer to generate pcap output.
-	ep.DumpPacket(direction, header.IPv4ProtocolNumber, pkt, &timestamp)
-	pkt.DecRef()
-
+	defer pkt.DecRef()
+	if err := ep.DumpPacket(direction, header.IPv4ProtocolNumber, pkt, &timestamp); err != nil {
+		return errors.Join(errOutput, err)
+	}
 	return nil
 }
 

@@ -50,10 +50,14 @@ func TestGvisor2PCAP(t *testing.T) {
 	pkts := buildPackets()
 	defer pkts.Reset()
 	for _, pkt := range pkts.AsSlice() {
-		snfr.DumpPacket(sniffer.DirectionRecv, pkt.NetworkProtocolNumber, pkt, nil)
+		if err := snfr.DumpPacket(sniffer.DirectionRecv, pkt.NetworkProtocolNumber, pkt, nil); err != nil {
+			t.Fatalf("DumpPacket: %v", err)
+		}
 	}
 	for _, pkt := range pkts.AsSlice() {
-		snfr.DumpPacket(sniffer.DirectionSend, pkt.NetworkProtocolNumber, pkt, nil)
+		if err := snfr.DumpPacket(sniffer.DirectionSend, pkt.NetworkProtocolNumber, pkt, nil); err != nil {
+			t.Fatalf("DumpPacket: %v", err)
+		}
 	}
 
 	testBinary(t, tempIn, tempDir)
