@@ -372,8 +372,8 @@ func (t *Task) StateStatus() string {
 	case TaskGoroutineBlockedInterruptible:
 		return "S (sleeping)"
 	case TaskGoroutineStopped:
-		sh := t.tg.signalLock()
-		defer sh.mu.Unlock()
+		t.tg.signalLock()
+		defer t.tg.signalHandlers.mu.Unlock()
 		switch t.stop.(type) {
 		case *groupStop:
 			return "T (stopped)"
