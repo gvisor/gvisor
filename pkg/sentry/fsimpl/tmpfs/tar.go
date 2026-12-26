@@ -60,8 +60,7 @@ func (fs *filesystem) tarRead(ctx context.Context, src io.Reader, cb tarReaderCa
 // readFromTar creates the corresponding dentry and its children from the given
 // tar reader.
 //
-// Preconditions:
-//   - filesystem.mu must be locked.
+// +checklocks:fs.mu
 func (fs *filesystem) readFromTar(ctx context.Context, tr *tar.Reader, cb tarReaderCallbacks) error {
 	pathToInode := map[string]*inode{}
 	directoryToHeader := map[string]*tar.Header{}
@@ -163,6 +162,8 @@ func (i *inode) setXattrsFromPAXRecords(hdr *tar.Header) {
 
 // mkdirFromTar recursively creates a directory and its parent directories
 // using the provided headers.
+//
+// +checklocks:fs.mu
 func (fs *filesystem) mkdirFromTar(hdr *tar.Header, pathToInode map[string]*inode, pathToHeader map[string]*tar.Header) (*inode, error) {
 	path := hdr.Name
 	if ino, ok := pathToInode[hdr.Name]; ok {
@@ -214,11 +215,11 @@ func (fs *filesystem) mkdirFromTar(hdr *tar.Header, pathToInode map[string]*inod
 	}
 	childDir.inode.accessACL.Store(acl)
 	childDir.inode.defaultACL.Store(defaultACL)
-	parentDir.inode.incLinksLocked() // from child's ".."
-	parentDir.inode.incRef()         // child directory holds a reference to parent
+	fs.incLinksLocked(&parentDir.inode) // from child's ".."
+	parentDir.inode.incRef()            // child directory holds a reference to parent
 	childDir.inode.mtime.Store(hdr.ModTime.UnixNano())
 	childDir.inode.setXattrsFromPAXRecords(hdr)
-	parentDir.insertChildLocked(&childDir.dentry, name)
+	fs.insertChildLocked(parentDir, &childDir.dentry, name)
 	pathToInode[path] = childDir.dentry.inode
 	return childDir.dentry.inode, nil
 }
@@ -226,6 +227,8 @@ func (fs *filesystem) mkdirFromTar(hdr *tar.Header, pathToInode map[string]*inod
 // mknodFromTar creates a FIFO, block device, or character device file using
 // the provided header, or attaches the regular file already created for it in
 // headerToRegularFile.
+//
+// +checklocks:fs.mu
 func (fs *filesystem) mknodFromTar(hdr *tar.Header, pathToInode map[string]*inode, headerToRegularFile map[*tar.Header]*inode) error {
 	dir, name := filepath.Split(hdr.Name)
 	parentInode, ok := pathToInode[dir]
@@ -262,12 +265,14 @@ func (fs *filesystem) mknodFromTar(hdr *tar.Header, pathToInode map[string]*inod
 	childInode.mtime.Store(hdr.ModTime.UnixNano())
 	childInode.setXattrsFromPAXRecords(hdr)
 	child := fs.newDentry(childInode)
-	parentDir.insertChildLocked(child, name)
+	fs.insertChildLocked(parentDir, child, name)
 	pathToInode[hdr.Name] = childInode
 	return nil
 }
 
 // linkFromTar creates a hard link from the given tar header.
+//
+// +checklocks:fs.mu
 func (fs *filesystem) linkFromTar(hdr *tar.Header, pathToInode map[string]*inode) error {
 	dir, name := filepath.Split(hdr.Name)
 	parentInode, ok := pathToInode[dir]
@@ -285,14 +290,16 @@ func (fs *filesystem) linkFromTar(hdr *tar.Header, pathToInode map[string]*inode
 	if childInode.nlink.Load() == maxLinks {
 		return fmt.Errorf("maximum number of links reached for %s", hdr.Linkname)
 	}
-	childInode.incLinksLocked()
+	fs.incLinksLocked(childInode)
 	child := fs.newDentry(childInode)
-	parentDir.insertChildLocked(child, name)
+	fs.insertChildLocked(parentDir, child, name)
 	pathToInode[hdr.Name] = child.inode
 	return nil
 }
 
 // symlinkFromTar creates a symlink from the given tar header.
+//
+// +checklocks:fs.mu
 func (fs *filesystem) symlinkFromTar(hdr *tar.Header, pathToInode map[string]*inode) error {
 	dir, name := filepath.Split(hdr.Name)
 	parentInode, ok := pathToInode[dir]
@@ -326,7 +333,7 @@ func (fs *filesystem) symlinkFromTar(hdr *tar.Header, pathToInode map[string]*in
 	child.inode.defaultACL.Store(defaultACL)
 	child.inode.mtime.Store(hdr.ModTime.UnixNano())
 	child.inode.setXattrsFromPAXRecords(hdr)
-	parentDir.insertChildLocked(child, name)
+	fs.insertChildLocked(parentDir, child, name)
 	pathToInode[hdr.Name] = child.inode
 	return nil
 }
@@ -465,6 +472,8 @@ func (fs *filesystem) tarWrite(ctx context.Context, dst io.Writer, cb tarWriterC
 }
 
 // writeToTar recursively writes a dentry and its children to the tar archive.
+//
+// +checklocksread:d.inode.fs.mu
 func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, dst io.Writer, baseDir string, inoToPath map[uint64]string, cb tarWriterCallbacks) error {
 	path := baseDir
 	if d.name != "" {
@@ -510,7 +519,7 @@ func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, dst io.Writer, 
 	switch impl := d.inode.impl.(type) {
 	case *directory:
 		for _, child := range impl.childMap {
-			if err := child.writeToTar(ctx, tw, dst, path, inoToPath, cb); err != nil {
+			if err := child.writeToTar(ctx, tw, dst, path, inoToPath, cb); err != nil { // +checklocksignore=to call writeToTar, but not held: child belongs to the filesystem of d, whose mu is locked.
 				return err
 			}
 		}
@@ -526,6 +535,8 @@ func (d *dentry) writeToTar(ctx context.Context, tw *tar.Writer, dst io.Writer, 
 const tarOctalFieldLimit = 1 << 21
 
 // createTarHeader creates a tar header for the given dentry.
+//
+// +checklocksread:d.inode.fs.mu
 func (d *dentry) createTarHeader(path string, inoToPath map[uint64]string) (*tar.Header, error) {
 	if d.isSelfFilestoreWhiteout() {
 		// Skip the self filestore whiteout.
