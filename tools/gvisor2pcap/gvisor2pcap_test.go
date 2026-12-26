@@ -15,6 +15,8 @@
 package gvisor2pcap_test
 
 import (
+	"bytes"
+	"encoding/binary"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -23,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -50,10 +53,14 @@ func TestGvisor2PCAP(t *testing.T) {
 	pkts := buildPackets()
 	defer pkts.Reset()
 	for _, pkt := range pkts.AsSlice() {
-		snfr.DumpPacket(sniffer.DirectionRecv, pkt.NetworkProtocolNumber, pkt, nil)
+		if err := snfr.DumpPacket(sniffer.DirectionRecv, pkt.NetworkProtocolNumber, pkt, nil); err != nil {
+			t.Fatalf("DumpPacket: %v", err)
+		}
 	}
 	for _, pkt := range pkts.AsSlice() {
-		snfr.DumpPacket(sniffer.DirectionSend, pkt.NetworkProtocolNumber, pkt, nil)
+		if err := snfr.DumpPacket(sniffer.DirectionSend, pkt.NetworkProtocolNumber, pkt, nil); err != nil {
+			t.Fatalf("DumpPacket: %v", err)
+		}
 	}
 
 	testBinary(t, tempIn, tempDir)
@@ -228,6 +235,100 @@ func TestMalformedInput(t *testing.T) {
 	}
 }
 
+// Sizes in the pcap format.
+const (
+	pcapFileHeaderSize   = 24
+	pcapPacketHeaderSize = 16
+)
+
+// TestWriteError checks that gvisor2pcap fails if it can write the header of
+// the output, but not the first packet.
+func TestWriteError(t *testing.T) {
+	gvisor2pcap, err := testutil.FindFile("tools/gvisor2pcap/gvisor2pcap")
+	if err != nil {
+		t.Fatalf("couldn't get binary: %v", err)
+	}
+	packetLogFile, err := testutil.FindFile("tools/gvisor2pcap/wget.log")
+	if err != nil {
+		t.Fatalf("couldn't get log path: %v", err)
+	}
+
+	// Only the header fits in a file that is as large as the header and that is
+	// sealed against growth. A write beyond its end fails with EPERM.
+	fd, err := unix.MemfdCreate("out.pcap", unix.MFD_CLOEXEC|unix.MFD_ALLOW_SEALING)
+	if err != nil {
+		t.Fatalf("MemfdCreate: %v", err)
+	}
+	out := os.NewFile(uintptr(fd), "out.pcap")
+	defer func() {
+		if err := out.Close(); err != nil {
+			t.Errorf("couldn't close output: %v", err)
+		}
+	}()
+	if err := out.Truncate(pcapFileHeaderSize); err != nil {
+		t.Fatalf("couldn't resize output: %v", err)
+	}
+	if _, err := unix.FcntlInt(out.Fd(), unix.F_ADD_SEALS, unix.F_SEAL_GROW); err != nil {
+		t.Fatalf("couldn't seal output: %v", err)
+	}
+
+	cmd := exec.Command(gvisor2pcap, "--in", packetLogFile)
+	var stderr bytes.Buffer
+	cmd.Stdout = out
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	if cmd.ProcessState.ExitCode() != 1 {
+		t.Errorf("command %v = %v, want exit status 1; stderr: %s", cmd, err, &stderr)
+	}
+	if want := unix.EPERM.Error(); !strings.Contains(stderr.String(), want) {
+		t.Errorf("command %v did not report %q; stderr: %s", cmd, want, &stderr)
+	}
+	var magic [4]byte
+	if _, err := out.ReadAt(magic[:], 0); err != nil {
+		t.Fatalf("couldn't read output: %v", err)
+	}
+	if magic == [4]byte{} {
+		t.Errorf("command %v did not write the header; stderr: %s", cmd, &stderr)
+	}
+}
+
+// tcpPacket matches the sniffer output for a packet that gvisor2pcap converts.
+var tcpPacket = regexp.MustCompile(` (send|recv) tcp `)
+
+// countPackets returns the number of packets in a pcap file. It checks that the
+// length in each IP header is the original length of the packet in the file.
+func countPackets(t *testing.T, pcap []byte) int {
+	t.Helper()
+	if len(pcap) < pcapFileHeaderSize {
+		t.Fatalf("pcap file has %d bytes, want at least %d", len(pcap), pcapFileHeaderSize)
+	}
+	packets := 0
+	for rest := pcap[pcapFileHeaderSize:]; len(rest) != 0; packets++ {
+		if len(rest) < pcapPacketHeaderSize {
+			t.Fatalf("header of packet %d has %d bytes, want %d", packets, len(rest), pcapPacketHeaderSize)
+		}
+		size := pcapPacketHeaderSize + int(binary.LittleEndian.Uint32(rest[8:]))
+		if len(rest) < size {
+			t.Fatalf("packet %d has %d bytes, want %d", packets, len(rest), size)
+		}
+		packet := rest[pcapPacketHeaderSize:size]
+		var ipLen int
+		switch version := header.IPVersion(packet); {
+		case version == header.IPv4Version && len(packet) >= header.IPv4MinimumSize:
+			ipLen = int(header.IPv4(packet).TotalLength())
+		case version == header.IPv6Version && len(packet) >= header.IPv6MinimumSize:
+			ipLen = header.IPv6MinimumSize + int(header.IPv6(packet).PayloadLength())
+		default:
+			t.Fatalf("packet %d does not start with an IP header: %x", packets, packet)
+		}
+		if want := int(binary.LittleEndian.Uint32(rest[12:])); ipLen != want {
+			t.Errorf("packet %d has length %d in its IP header, want %d", packets, ipLen, want)
+		}
+		rest = rest[size:]
+	}
+	return packets
+}
+
 // testBinary runs gvisor2pcap with an input and checks that packets are either
 // handled or in the set of known unhandled packet types.
 func testBinary(t *testing.T, inputPath, outDir string) {
@@ -244,11 +345,21 @@ func testBinary(t *testing.T, inputPath, outDir string) {
 		t.Fatalf("couldn't start command %v: %v: %v", cmd, err, string(binaryOutput))
 	}
 
-	// Ensure we generated an output file.
-	if output, err := os.ReadFile(tempOut); err != nil {
-		t.Errorf("couldn't read output file %q: %v", tempOut, err)
-	} else if len(output) == 0 {
-		t.Errorf("generated no output in %q", tempOut)
+	// Ensure that the output has every packet that gvisor2pcap can convert.
+	input, err := os.ReadFile(inputPath)
+	if err != nil {
+		t.Fatalf("couldn't read input file %q: %v", inputPath, err)
+	}
+	output, err := os.ReadFile(tempOut)
+	if err != nil {
+		t.Fatalf("couldn't read output file %q: %v", tempOut, err)
+	}
+	want := len(tcpPacket.FindAll(input, -1))
+	if want == 0 {
+		t.Fatalf("input file %q has no TCP packets", inputPath)
+	}
+	if got := countPackets(t, output); got != want {
+		t.Errorf("got %d packets in %q, want %d", got, tempOut, want)
 	}
 
 	for _, line := range strings.Split(string(binaryOutput), "\n") {

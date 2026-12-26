@@ -29,6 +29,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/header/parse"
@@ -48,6 +49,19 @@ type Endpoint struct {
 	writer     io.Writer
 	maxPCAPLen uint32
 	logPrefix  string
+
+	// captureMu is locked for each write of a packet to writer, so that no write
+	// can start until the result of the previous one is known.
+	captureMu sync.Mutex `state:"nosave"`
+
+	// captureStopped is true after a write to writer has failed. A failed write
+	// can leave part of a packet in the file, so nothing may follow it.
+	// DumpPacket also reads it without captureMu, so that it does not copy packets
+	// that it cannot write.
+	//
+	// +checkatomic
+	// +checklocks:captureMu
+	captureStopped atomicbitops.Bool
 }
 
 var _ stack.GSOEndpoint = (*Endpoint)(nil)
@@ -121,9 +135,17 @@ func writePCAPHeader(w io.Writer, maxLen uint32) error {
 // NewWithWriter creates a new sniffer link-layer endpoint. It wraps around
 // another endpoint and logs packets as they traverse the endpoint.
 //
-// Each packet is written to writer in the pcap format in a single Write call
-// without synchronization. A sniffer created with this function will not emit
-// packets using the standard log package.
+// Each packet is written to writer in the pcap format in a single Write call.
+// The endpoint makes one call at a time, but does not synchronize with other
+// users of writer. If a write fails, the endpoint stops writing packets, but
+// still forwards them.
+//
+// Packets that traverse the endpoint concurrently can be written out of
+// timestamp order, because each timestamp is taken before waiting for the
+// writes of the other packets. A slow writer would otherwise delay it.
+//
+// LogPackets controls, independently of writer, whether packets are also logged
+// as text.
 //
 // snapLen is the maximum amount of a packet to be saved. Packets with a length
 // less than or equal to snapLen will be saved in their entirety. Longer
@@ -144,34 +166,63 @@ func NewWithWriter(lower stack.LinkEndpoint, writer io.Writer, snapLen uint32) (
 // called by the link-layer endpoint being wrapped when a packet arrives, and
 // logs the packet before forwarding to the actual dispatcher.
 func (e *Endpoint) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
-	e.DumpPacket(DirectionRecv, protocol, pkt, nil)
+	e.dumpForwardedPacket(DirectionRecv, protocol, pkt)
 	e.Endpoint.DeliverNetworkPacket(protocol, pkt)
+}
+
+// dumpForwardedPacket dumps a packet that traverses the endpoint. A failure to
+// capture a packet must not affect the traffic, so it is only logged.
+func (e *Endpoint) dumpForwardedPacket(
+	dir Direction,
+	protocol tcpip.NetworkProtocolNumber,
+	pkt *stack.PacketBuffer,
+) {
+	if err := e.DumpPacket(dir, protocol, pkt, nil); err != nil {
+		log.Warningf("Packet capture stopped: %v", err)
+	}
 }
 
 // DumpPacket logs a packet, depending on configuration, to stderr and/or a
 // pcap file. ts is an optional timestamp for the packet.
-func (e *Endpoint) DumpPacket(dir Direction, protocol tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer, ts *time.Time) {
+//
+// If the write to the pcap file fails, DumpPacket returns the error, and later
+// calls do not write to the file.
+func (e *Endpoint) DumpPacket(
+	dir Direction,
+	protocol tcpip.NetworkProtocolNumber,
+	pkt *stack.PacketBuffer,
+	ts *time.Time,
+) error {
 	if LogPackets.Load() == 1 {
 		LogPacket(e.logPrefix, dir, protocol, pkt)
 	}
-	if e.writer != nil {
-		packet := pcapPacket{
-			packet:        pkt,
-			maxCaptureLen: int(e.maxPCAPLen),
-		}
-		if ts == nil {
-			packet.timestamp = time.Now()
-		} else {
-			packet.timestamp = *ts
-		}
-		b, err := packet.MarshalBinary()
-		if err != nil {
-			panic(err)
-		}
-		if _, err := e.writer.Write(b); err != nil {
-			panic(err)
-		}
+	if e.writer == nil || e.captureStopped.Load() {
+		return nil
 	}
+	packet := pcapPacket{
+		packet:        pkt,
+		maxCaptureLen: int(e.maxPCAPLen),
+	}
+	if ts == nil {
+		packet.timestamp = time.Now()
+	} else {
+		packet.timestamp = *ts
+	}
+	b, err := packet.MarshalBinary()
+	if err != nil {
+		panic(err)
+	}
+	e.captureMu.Lock()
+	defer e.captureMu.Unlock()
+	// The write of another packet can have failed since the first check.
+	if e.captureStopped.Load() {
+		return nil
+	}
+	if _, err := e.writer.Write(b); err != nil {
+		e.captureStopped.Store(true)
+		return fmt.Errorf("writing to the pcap file: %w", err)
+	}
+	return nil
 }
 
 // WritePackets implements the stack.LinkEndpoint interface. It is called by
@@ -179,7 +230,7 @@ func (e *Endpoint) DumpPacket(dir Direction, protocol tcpip.NetworkProtocolNumbe
 // forwards the request to the lower endpoint.
 func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
 	for _, pkt := range pkts.AsSlice() {
-		e.DumpPacket(DirectionSend, pkt.NetworkProtocolNumber, pkt, nil)
+		e.dumpForwardedPacket(DirectionSend, pkt.NetworkProtocolNumber, pkt)
 	}
 	return e.Endpoint.WritePackets(pkts)
 }
