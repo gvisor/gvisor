@@ -678,7 +678,8 @@ type SockError struct {
 	Payload *buffer.View
 	// Dst is the original destination address of the errant packet.
 	Dst FullAddress
-	// Offender is the original sender address of the errant packet.
+	// Offender is the host that sent an ICMP error for UDP, and the original
+	// sender address of the errant packet for other protocols.
 	Offender FullAddress
 	// NetProto is the network protocol being used to transmit the packet.
 	NetProto NetworkProtocolNumber
