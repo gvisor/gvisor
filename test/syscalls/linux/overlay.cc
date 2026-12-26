@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
@@ -34,9 +35,11 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
@@ -63,6 +66,7 @@
 #include "test/util/socket_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 ABSL_FLAG(int32_t, scratch_uid, 65534, "scratch UID");
 
@@ -2039,6 +2043,59 @@ TEST_F(OverlayRenameTest, DirExchangeCopyUp) {
         << name;
     EXPECT_EQ(opaque, 'y') << name;
   }
+}
+
+// TIOCGPTPEER looks for "pts" beside the path that ptmx was opened through.
+// This works while the directory that holds both is renamed.
+TEST_F(OverlayRenameTest, DirRenameDuringTIOCGPTPEER) {
+  const DisableSave ds;  // Too many syscalls.
+
+  constexpr int kFiles = 100;
+  constexpr int kRenames = 200;
+
+  ASSERT_NO_ERRNO(MountOverlay());
+  // The directory exists only in the upper layer, so that Linux can rename it.
+  const std::string dir = MergedPath("dir");
+  const std::string other = MergedPath("other");
+  ASSERT_NO_ERRNO(Mkdir(dir));
+  // Each rename visits all the files in the directory.
+  for (int i = 0; i < kFiles; i++) {
+    ASSERT_NO_ERRNO(CreateWithContents(JoinPath(dir, absl::StrCat(i)), ""));
+  }
+  const std::string pts = JoinPath(dir, "pts");
+  const std::string ptmx = JoinPath(dir, "ptmx");
+  ASSERT_NO_ERRNO(Mkdir(pts));
+  ASSERT_NO_ERRNO(CreateWithContents(ptmx, ""));
+  const Cleanup pts_mount = ASSERT_NO_ERRNO_AND_VALUE(Mount(
+      "devpts", pts, "devpts", 0, "newinstance,ptmxmode=0666", MNT_DETACH));
+  const Cleanup ptmx_mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount(JoinPath(pts, "ptmx"), ptmx, "", MS_BIND, "", MNT_DETACH));
+
+  const FileDescriptor master =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(ptmx, O_RDWR | O_NOCTTY));
+  int unlock = 0;
+  ASSERT_THAT(ioctl(master.get(), TIOCSPTLCK, &unlock), SyscallSucceeds());
+
+  std::atomic<bool> started = false;
+  std::atomic<bool> done = false;
+  ScopedThread opener([&] {
+    do {
+      const int replica = ioctl(master.get(), TIOCGPTPEER, O_RDWR | O_NOCTTY);
+      EXPECT_THAT(replica, SyscallSucceeds());
+      if (replica >= 0) {
+        EXPECT_THAT(close(replica), SyscallSucceeds());
+      }
+      started = true;
+    } while (!done);
+  });
+  while (!started) {
+    sched_yield();
+  }
+  for (int i = 0; i < kRenames; i++) {
+    EXPECT_THAT(rename(dir.c_str(), other.c_str()), SyscallSucceeds());
+    EXPECT_THAT(rename(other.c_str(), dir.c_str()), SyscallSucceeds());
+  }
+  done = true;
 }
 
 // An upper directory may replace an empty directory on the lower layer.

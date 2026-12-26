@@ -1431,7 +1431,11 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	// If renamed is a directory, all of its descendants need to be copied-up
 	// before they're renamed on the upper layer.
 	if renamed.isDir() {
-		if err := renamed.copyUpDescendantsLocked(ctx, &ds); err != nil {
+		renamedDirIdx := renamed.dirLockIndex(dirLockD1Renamed)
+		renamed.dirMu.NestedLock(renamedDirIdx)
+		err := renamed.copyUpDescendantsLocked(ctx, &ds)
+		renamed.dirMu.NestedUnlock(renamedDirIdx)
+		if err != nil {
 			return err
 		}
 	}
