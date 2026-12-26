@@ -2504,6 +2504,171 @@ func TestForwarder(t *testing.T) {
 	c.InjectPacket(flow.NetProto(), context.BuildUDPPacket(payload, flow, context.Incoming, testTOS, testTTL, false))
 }
 
+const gsoTestMTU = 1500
+
+func newGSOTestContext(t *testing.T, flow context.TestFlow, opts context.Options) *context.Context {
+	opts.MTU = gsoTestMTU
+	opts.HandleLocal = true
+	c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol}, opts)
+	c.CreateEndpointForFlow(flow, udp.ProtocolNumber)
+	return c
+}
+
+func writeWithGSO(c *context.Context, flow context.TestFlow, payload []byte, gsoSize int) (int64, tcpip.Error) {
+	opts := getWriteOptionsForFlow(flow)
+	opts.ControlMessages.GSOSize = uint16(gsoSize)
+	return c.EP.Write(bytes.NewReader(payload), opts)
+}
+
+// expectDatagrams checks that c's link has exactly the given payloads, each in
+// an unfragmented packet with a valid checksum.
+func expectDatagrams(c *context.Context, want ...[]byte) {
+	c.T.Helper()
+	for i := 0; ; i++ {
+		pkt := c.LinkEP.Read()
+		if pkt == nil {
+			if i != len(want) {
+				c.T.Errorf("got %d packets, want %d", i, len(want))
+			}
+			return
+		}
+		u := header.UDP(pkt.TransportHeader().Slice())
+		got := pkt.Data().AsRange().ToSlice()
+		net := pkt.Network()
+		if len(u) < header.UDPMinimumSize || int(u.Length()) != len(u)+len(got) {
+			c.T.Errorf("packet %d is a fragment", i)
+		} else if !u.IsChecksumValid(net.SourceAddress(), net.DestinationAddress(), checksum.Checksum(got, 0)) {
+			c.T.Errorf("packet %d has a bad checksum", i)
+		} else if i < len(want) && !bytes.Equal(got, want[i]) {
+			c.T.Errorf("packet %d has the wrong %d byte payload, want %d bytes", i, len(got), len(want[i]))
+		}
+		pkt.DecRef()
+	}
+}
+
+func TestGSOSegmentMustFitInMTU(t *testing.T) {
+	for _, tc := range []struct {
+		flow       context.TestFlow
+		experiment bool
+		hdrLen     int
+	}{
+		{flow: context.UnicastV4, hdrLen: header.IPv4MinimumSize + header.UDPMinimumSize},
+		{flow: context.UnicastV6, hdrLen: header.IPv6MinimumSize + header.UDPMinimumSize},
+		{flow: context.UnicastV4, experiment: true, hdrLen: header.IPv4MinimumSize + header.IPv4OptionExperimentLength + header.UDPMinimumSize},
+		{flow: context.UnicastV6, experiment: true, hdrLen: header.IPv6MinimumSize + header.IPv6ExperimentHdrLength + header.UDPMinimumSize},
+	} {
+		t.Run(fmt.Sprintf("%s experiment=%t", tc.flow, tc.experiment), func(t *testing.T) {
+			c := newGSOTestContext(t, tc.flow, context.Options{EnableExperimentIPOption: tc.experiment})
+			defer c.Cleanup()
+			if tc.experiment {
+				c.EP.SocketOptions().SetExperimentOptionValue(0x1234)
+			}
+
+			size := gsoTestMTU - tc.hdrLen
+			payload := newRandomPayload(size + 7)
+			if n, err := writeWithGSO(c, tc.flow, payload, size); err != nil || n != int64(len(payload)) {
+				t.Fatalf("got Write(...) = (%d, %v), want (%d, nil)", n, err, len(payload))
+			}
+			expectDatagrams(c, payload[:size], payload[size:])
+
+			_, err := writeWithGSO(c, tc.flow, payload, size+1)
+			if _, ok := err.(*tcpip.ErrMessageTooLong); !ok {
+				t.Errorf("got Write(...) = %v, want %s", err, &tcpip.ErrMessageTooLong{})
+			}
+			expectDatagrams(c)
+		})
+	}
+}
+
+func TestGSOWriteCountsOneDatagram(t *testing.T) {
+	c := newGSOTestContext(t, context.UnicastV4, context.Options{})
+	defer c.Cleanup()
+	if _, err := writeWithGSO(c, context.UnicastV4, newRandomPayload(300), 100); err != nil {
+		t.Fatalf("Write failed: %s", err)
+	}
+	if got := c.Stack.Stats().UDP.PacketsSent.Value(); got != 1 {
+		t.Errorf("got UDP.PacketsSent = %d, want 1", got)
+	}
+}
+
+// refusingLinkEndpoint refuses writes with err once accept reaches zero.
+type refusingLinkEndpoint struct {
+	stack.LinkEndpoint
+	accept  int
+	err     tcpip.Error
+	refused int
+}
+
+func (l *refusingLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	if l.accept == 0 {
+		l.refused++
+		return 0, l.err
+	}
+	l.accept--
+	return l.LinkEndpoint.WritePackets(pkts)
+}
+
+func TestGSOWriteWithRefusedSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		err         tcpip.Error
+		recvErr     bool
+		wantFail    bool
+		wantRefused int
+	}{
+		{name: "full queue", err: &tcpip.ErrNoBufferSpace{}, wantRefused: 2},
+		{name: "full queue with IP_RECVERR", err: &tcpip.ErrNoBufferSpace{}, recvErr: true, wantFail: true, wantRefused: 1},
+		// The caller would retry on ErrWouldBlock with the payload already read.
+		{name: "would block", err: &tcpip.ErrWouldBlock{}, wantFail: true, wantRefused: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			link := &refusingLinkEndpoint{accept: 1, err: tc.err}
+			c := newGSOTestContext(t, context.UnicastV4, context.Options{
+				WrapLinkEndpoint: func(ep stack.LinkEndpoint) stack.LinkEndpoint {
+					link.LinkEndpoint = ep
+					return link
+				},
+			})
+			defer c.Cleanup()
+			c.EP.SocketOptions().SetIPv4RecvError(tc.recvErr)
+
+			payload := newRandomPayload(300)
+			n, err := writeWithGSO(c, context.UnicastV4, payload, 100)
+			if tc.wantFail {
+				if _, ok := err.(*tcpip.ErrNoBufferSpace); !ok || n != 0 {
+					t.Errorf("got Write(...) = (%d, %v), want (0, %s)", n, err, &tcpip.ErrNoBufferSpace{})
+				}
+			} else if err != nil || n != int64(len(payload)) {
+				t.Errorf("got Write(...) = (%d, %v), want (%d, nil)", n, err, len(payload))
+			}
+			if link.refused != tc.wantRefused {
+				t.Errorf("link refused %d packets, want %d", link.refused, tc.wantRefused)
+			}
+			expectDatagrams(c, payload[:100])
+		})
+	}
+}
+
+// noChecksumSetter sets SO_NO_CHECK when a packet reaches the link.
+type noChecksumSetter struct {
+	ep tcpip.Endpoint
+}
+
+func (n *noChecksumSetter) WriteNotify() {
+	n.ep.SocketOptions().SetNoChecksum(true)
+}
+
+func TestGSOWriteChecksumsEverySegment(t *testing.T) {
+	c := newGSOTestContext(t, context.UnicastV4, context.Options{})
+	defer c.Cleanup()
+	c.LinkEP.AddNotify(&noChecksumSetter{ep: c.EP})
+	payload := newRandomPayload(300)
+	if _, err := writeWithGSO(c, context.UnicastV4, payload, 100); err != nil {
+		t.Fatalf("Write failed: %s", err)
+	}
+	expectDatagrams(c, payload[:100], payload[100:200], payload[200:])
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
