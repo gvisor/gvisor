@@ -17,7 +17,6 @@ package tcp
 import (
 	"fmt"
 	"math"
-	"slices"
 	"sort"
 	"time"
 
@@ -1399,16 +1398,29 @@ func (s *sender) walkSACK(rcvdSeg *segment, hasDSACK bool) {
 		return
 	}
 
-	// Sort the SACK blocks. The first block is the most recent unacked
-	// block. The following blocks can be in arbitrary order.
-	sackBlocks = slices.Clone(sackBlocks)
+	// Only use blocks that handleRcvdSegment would also add to the
+	// scoreboard: non-empty blocks above the cumulative ACK and within sent
+	// data.  Sort them in ascending order to match writeList order.
+	valid := make([]header.SACKBlock, 0, len(sackBlocks))
+	for _, sb := range sackBlocks {
+		if sb.Start.LessThan(sb.End) && rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) {
+			valid = append(valid, sb)
+		}
+	}
+	sackBlocks = valid
 	sort.Slice(sackBlocks, func(i, j int) bool {
-		return sackBlocks[j].Start.LessThan(sackBlocks[i].Start)
+		return sackBlocks[i].Start.LessThan(sackBlocks[j].Start)
 	})
 
 	seg := s.writeList.Front()
 	for _, sb := range sackBlocks {
-		for seg != nil && seg.sequenceNumber.LessThan(sb.End) && seg.xmitCount != 0 {
+		for seg != nil && seg.xmitCount != 0 && seg.payloadSize() != 0 && seg.sequenceNumber.LessThan(sb.End) {
+			segEnd := seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize()))
+			if sb.End.LessThan(segEnd) {
+				// Stop without advancing seg when this SACK block only covers a
+				// prefix of seg, so a later SACK block can still inspect it.
+				break
+			}
 			if sb.Start.LessThanEq(seg.sequenceNumber) && !seg.acked {
 				s.rc.update(seg, rcvdSeg)
 				s.rc.detectReorder(seg)
