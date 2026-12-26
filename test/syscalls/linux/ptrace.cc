@@ -67,6 +67,7 @@
 #include "test/util/thread_util.h"
 #include "test/util/time_util.h"
 #include "test/util/timer_util.h"
+#include "test/util/uid_util.h"
 
 ABSL_FLAG(bool, ptrace_test_execve_child, false,
           "If true, run the "
@@ -390,6 +391,247 @@ TEST(PtraceTest, TracemeNonDumpableInUserns) {
               SyscallSucceedsWithValue(helper));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << "helper status: " << status;
+}
+
+// PTRACE_MODE_FSCREDS checks use the caller's filesystem UID and GID and
+// effective capabilities. PTRACE_MODE_REALCREDS checks use the caller's
+// real UID and GID and permitted capabilities. /proc/[pid]/mem uses
+// PTRACE_MODE_ATTACH_FSCREDS. The other /proc/[pid] files in these tests
+// use PTRACE_MODE_READ_FSCREDS. PTRACE_ATTACH uses
+// PTRACE_MODE_ATTACH_REALCREDS.
+//
+// A root caller can distinguish the modes. setfsuid(2) lowers the
+// filesystem UID without changing the real UID. A drop from the effective
+// capability set leaves the permitted set intact. A
+// PTRACE_MODE_REALCREDS check still passes for a root tracee. A
+// PTRACE_MODE_FSCREDS check fails. The filesystem IDs do not match the
+// tracee. The effective set is not a superset of the tracee's permitted
+// set.
+//
+// Caller credential changes run in a scoped thread or a forked child. The
+// changes do not disturb the test process's per-thread credentials.
+// setfsuid(2) and setfsgid(2) still mark the shared memory manager
+// non-dumpable. Each scoped-thread test restores dumpability before it
+// returns.
+
+// Forks a child that sleeps forever. The caller must kill the child with
+// KillAndWaitForTracee.
+pid_t ForkSleepingTraceeProcess() {
+  pid_t const pid = fork();
+  if (pid == 0) {
+    while (true) {
+      SleepSafe(absl::Seconds(1));
+    }
+  }
+  return pid;
+}
+
+void KillAndWaitForTracee(pid_t pid) {
+  EXPECT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
+  int status = 0;
+  EXPECT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+              SyscallSucceedsWithValue(pid));
+  EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL)
+      << " status " << status;
+}
+
+// Returns 0 if path can be opened for reading, or the errno if it cannot.
+int OpenErrno(const std::string& path) {
+  int const fd = open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return errno;
+  }
+  EXPECT_THAT(close(fd), SyscallSucceeds());
+  return 0;
+}
+
+// Returns 0 if path can be read as a symbolic link, or the errno if it
+// cannot.
+int ReadlinkErrno(const std::string& path) {
+  char buf[4096];
+  ssize_t const ret = readlink(path.c_str(), buf, sizeof(buf));
+  return ret < 0 ? errno : 0;
+}
+
+// setfsuid(2) and setfsgid(2) only apply to the calling task. Each call
+// returns the previous filesystem ID.
+uid_t Setfsuid(uid_t uid) { return syscall(SYS_setfsuid, uid); }
+gid_t Setfsgid(gid_t gid) { return syscall(SYS_setfsgid, gid); }
+
+// Restores dumpability on the calling thread's memory manager. Credential
+// changes in the scoped thread clear dumpability for the shared manager.
+void RestoreDumpable() {
+  EXPECT_THAT(prctl(PR_SET_DUMPABLE, 1), SyscallSucceeds());
+}
+
+TEST(PtraceTest, ProcMemUsesFsCreds) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsRoot()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_PTRACE)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_DAC_OVERRIDE)));
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", 1000)));
+  // Opening /proc/[pid]/mem performs an ATTACH check. Yama scope 3 denies
+  // the check even to a parent with CAP_SYS_PTRACE.
+  SKIP_IF(ASSERT_NO_ERRNO_AND_VALUE(YamaPtraceScope()) > 2);
+
+  pid_t const tracee_pid = ForkSleepingTraceeProcess();
+  ASSERT_THAT(tracee_pid, SyscallSucceeds());
+  std::string const mem_path = "/proc/" + std::to_string(tracee_pid) + "/mem";
+
+  ScopedThread thread([&] {
+    EXPECT_EQ(OpenErrno(mem_path), 0);
+
+    ASSERT_EQ(Setfsuid(1000), 0);
+    // setfsuid(2) drops file capabilities from the effective set. Restore
+    // CAP_DAC_OVERRIDE effective. Generic file permission checks then
+    // pass, and the PTRACE_MODE_ATTACH_FSCREDS check decides the result.
+    // It fails: the filesystem UID does not match the tracee, and the
+    // effective set lacks CAP_SYS_PTRACE.
+    EXPECT_NO_ERRNO(SetCapability(CAP_DAC_OVERRIDE, true));
+    {
+      AutoCapability cap(CAP_SYS_PTRACE, false);
+      EXPECT_EQ(OpenErrno(mem_path), EACCES);
+    }
+
+    ASSERT_EQ(Setfsuid(0), 1000);
+    EXPECT_EQ(OpenErrno(mem_path), 0);
+    RestoreDumpable();
+  });
+  thread.Join();
+
+  KillAndWaitForTracee(tracee_pid);
+}
+
+TEST(PtraceTest, ProcCwdUsesFsCreds) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsRoot()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_PTRACE)));
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", 1000)));
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/gid_map", 1000)));
+
+  pid_t const tracee_pid = ForkSleepingTraceeProcess();
+  ASSERT_THAT(tracee_pid, SyscallSucceeds());
+  std::string const cwd_path = "/proc/" + std::to_string(tracee_pid) + "/cwd";
+
+  ScopedThread thread([&] {
+    EXPECT_EQ(ReadlinkErrno(cwd_path), 0);
+
+    // CAP_SYS_PTRACE stays effective across setfsuid(2). The
+    // PTRACE_MODE_READ_FSCREDS check still passes.
+    ASSERT_EQ(Setfsuid(1000), 0);
+    EXPECT_EQ(ReadlinkErrno(cwd_path), 0);
+
+    {
+      AutoCapability cap(CAP_SYS_PTRACE, false);
+      EXPECT_EQ(ReadlinkErrno(cwd_path), EACCES);
+
+      // access(2) substitutes real-ID credentials for filesystem IDs in
+      // FSCREDS checks. The check passes. AT_EACCESS uses effective
+      // credentials instead. The effective set lacks CAP_SYS_PTRACE, so
+      // the check fails.
+      EXPECT_THAT(access(cwd_path.c_str(), F_OK), SyscallSucceeds());
+      EXPECT_THAT(faccessat(AT_FDCWD, cwd_path.c_str(), F_OK, AT_EACCESS),
+                  SyscallFailsWithErrno(EACCES));
+    }
+
+    ASSERT_EQ(Setfsuid(0), 1000);
+    EXPECT_EQ(ReadlinkErrno(cwd_path), 0);
+
+    // The mode also selects the filesystem GID. A filesystem GID mismatch
+    // denies access with no effective CAP_SYS_PTRACE.
+    ASSERT_EQ(Setfsgid(1000), 0);
+    {
+      AutoCapability cap(CAP_SYS_PTRACE, false);
+      EXPECT_EQ(ReadlinkErrno(cwd_path), EACCES);
+    }
+    ASSERT_EQ(Setfsgid(0), 1000);
+    EXPECT_EQ(ReadlinkErrno(cwd_path), 0);
+    RestoreDumpable();
+  });
+  thread.Join();
+
+  KillAndWaitForTracee(tracee_pid);
+}
+
+TEST(PtraceTest, ProcMapsUsesFsCreds) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsRoot()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_PTRACE)));
+
+  pid_t const tracee_pid = ForkSleepingTraceeProcess();
+  ASSERT_THAT(tracee_pid, SyscallSucceeds());
+  std::string const maps_path = "/proc/" + std::to_string(tracee_pid) + "/maps";
+
+  ScopedThread thread([&] {
+    EXPECT_EQ(OpenErrno(maps_path), 0);
+
+    // Keep caller and tracee IDs equal. Clear the effective capability
+    // set. Preserve the permitted set. The PTRACE_MODE_READ_FSCREDS check
+    // compares the tracee's permitted set against the effective set, so
+    // the open fails. A permitted-set check would pass.
+    CapSet const saved_caps = ASSERT_NO_ERRNO_AND_VALUE(GetCapabilitySets());
+    CapSet cleared_caps = saved_caps;
+    cleared_caps.effective = 0;
+    ASSERT_NO_ERRNO(SetCapabilitySets(cleared_caps));
+    EXPECT_EQ(OpenErrno(maps_path), EACCES);
+    ASSERT_NO_ERRNO(SetCapabilitySets(saved_caps));
+    EXPECT_EQ(OpenErrno(maps_path), 0);
+  });
+  thread.Join();
+
+  KillAndWaitForTracee(tracee_pid);
+}
+
+TEST(PtraceTest, PtraceAttachUsesRealCreds) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsRoot()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_PTRACE)));
+  SKIP_IF(!IsRunningOnGvisor() &&
+          !ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", 1000)));
+  // Yama scope 2 permits tracing only with CAP_SYS_PTRACE. The caller
+  // drops the capability.
+  SKIP_IF(ASSERT_NO_ERRNO_AND_VALUE(YamaPtraceScope()) > 1);
+
+  // PTRACE_ATTACH uses PTRACE_MODE_ATTACH_REALCREDS. The caller lowers its
+  // filesystem UID and drops effective CAP_SYS_PTRACE. A FSCREDS check
+  // would fail: the filesystem IDs do not match, and the effective set is
+  // not a superset. The REALCREDS check passes: the real UID matches, and
+  // the permitted set is unchanged. The caller forks the tracee, so Yama
+  // scope 1 permits the attach as a descendant trace.
+  pid_t const caller_pid = fork();
+  if (caller_pid == 0) {
+    // The tracee exits at pipe EOF. Process exit closes the caller's
+    // write end. Setup failures cannot leak the tracee.
+    int pipefd[2];
+    if (pipe(pipefd) != 0) _exit(20);
+    pid_t const tracee_pid = fork();
+    if (tracee_pid == 0) {
+      close(pipefd[1]);
+      char c;
+      ssize_t ret;
+      do {
+        ret = read(pipefd[0], &c, 1);
+      } while (ret > 0);
+      _exit(0);
+    }
+    if (tracee_pid < 0) _exit(20);
+    close(pipefd[0]);
+    if (Setfsuid(1000) != 0) _exit(21);
+    if (!SetCapability(CAP_SYS_PTRACE, false).ok()) _exit(22);
+    int const attach_ret = CheckPtraceAttach(tracee_pid);
+    close(pipefd[1]);
+    if (RetryEINTR(waitpid)(tracee_pid, nullptr, 0) != tracee_pid) _exit(23);
+    _exit(attach_ret == 0 ? 0 : 1);
+  }
+  ASSERT_THAT(caller_pid, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(caller_pid, &status, 0),
+              SyscallSucceedsWithValue(caller_pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << " caller status: " << status;
 }
 
 TEST(PtraceTest, TraceParentNotAllowed) {
