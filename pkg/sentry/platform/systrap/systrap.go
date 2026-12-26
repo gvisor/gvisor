@@ -113,6 +113,9 @@ var (
 	// stubInitialized controls one-time stub initialization.
 	stubInitialized sync.Once
 
+	// stubErr is the error from one-time stub initialization, if any.
+	stubErr error
+
 	// latencyMonitoring controls one-time initialization of the fastpath
 	// control goroutine.
 	latencyMonitoring sync.Once
@@ -314,7 +317,6 @@ func New(opts platform.Options) (*Systrap, error) {
 	}
 	opts.StartupTimer.Reached("systrap memory file created")
 
-	var stubErr error
 	stubInitialized.Do(func() {
 		// Configure address space parameters for the current host's
 		// VA width. Must be called before any Context64 is created.
