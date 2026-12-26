@@ -9,6 +9,7 @@ go_library(
     name = "fs",
     srcs = [
         "lisafs.go",
+        "sockaddr_unsafe.go",
     ],
     visibility = ["//runsc:__subpackages__"],
     deps = [
@@ -49,4 +50,12 @@ go_test(
         "//pkg/lisafs",
         "@org_golang_x_sys//unix:go_default_library",
     ],
+)
+
+go_test(
+    name = "sockaddr_test",
+    size = "small",
+    srcs = ["sockaddr_test.go"],
+    embed = [":fs"],
+    deps = ["@org_golang_x_sys//unix:go_default_library"],
 )
