@@ -79,9 +79,14 @@ func forward(ctx context.Context, from, to *channel.Endpoint, cut *atomic.Bool, 
 	}
 }
 
-// TestRestoreKeepalive checks that an idle connection with SO_KEEPALIVE set
-// (idle 1s, interval 1s, count 3) times out once its peer is gone, with and
-// without a save and restore in between.
+// TestRestoreKeepalive checks that a connection with SO_KEEPALIVE set
+// times out once its peer is gone, with and without a save and restore in
+// between. The save happens after two of the three allowed probes have
+// gone unanswered, so only one probe of budget remains afterwards. Idle
+// (2s) and interval (1s) differ, and the remaining probe count is
+// asserted, so a restore that dropped the saved unacked-probe count --
+// rearming the idle delay and sending a full set of three more probes --
+// fails this test instead of passing it.
 func TestRestoreKeepalive(t *testing.T) {
 	for _, restore := range []bool{false, true} {
 		name := "NoRestore"
@@ -154,7 +159,7 @@ func TestRestoreKeepalive(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 
-			idle, interval := tcpip.KeepaliveIdleOption(time.Second), tcpip.KeepaliveIntervalOption(time.Second)
+			idle, interval := tcpip.KeepaliveIdleOption(2*time.Second), tcpip.KeepaliveIntervalOption(time.Second)
 			if err := ep.SetSockOpt(&idle); err != nil {
 				t.Fatal(err)
 			}
@@ -170,6 +175,37 @@ func TestRestoreKeepalive(t *testing.T) {
 			// The peer goes away.
 			cut.Store(true)
 
+			unackedProbes := func(e *Endpoint) int {
+				e.keepalive.Lock()
+				defer e.keepalive.Unlock()
+				return e.keepalive.unacked
+			}
+
+			// Wait until two of the three allowed probes have gone
+			// unanswered: the first after the 2s idle delay, the second
+			// one 1s interval later. Checkpointing only now means the
+			// restore has an outstanding probe count to preserve.
+			for deadline := time.Now().Add(10 * time.Second); sent.Load() < 2; {
+				if time.Now().After(deadline) {
+					t.Fatalf("only %d probes sent in 10s, want 2", sent.Load())
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if got := sent.Load(); got != 2 {
+				t.Fatalf("%d probes sent before the checkpoint point, want exactly 2", got)
+			}
+			if got := unackedProbes(ep.(*Endpoint)); got != 2 {
+				t.Fatalf("unacked probes = %d before the checkpoint point, want 2", got)
+			}
+
+			// postProbes counts probes sent from the checkpoint point
+			// on. The restored stack gets its own counter so that the
+			// original stack, whose endpoint is still probing on its
+			// own link, cannot pollute it.
+			var restoredSent atomic.Int32
+			baseline := sent.Load()
+			postProbes := func() int32 { return sent.Load() - baseline }
+
 			s := local
 			if restore {
 				local.SetRemoveConf(true)
@@ -183,28 +219,39 @@ func TestRestoreKeepalive(t *testing.T) {
 					t.Fatalf("Load: %v", err)
 				}
 				link := addNIC(t, s, localAddr)
-				sent.Store(0)
-				go forward(ctx, link, peerLink, &cut, &sent)
+				go forward(ctx, link, peerLink, &cut, &restoredSent)
+				postProbes = restoredSent.Load
 				s.Restore()
 			}
 			id := ep.(*Endpoint).TransportEndpointInfo.ID
-			established := func() bool {
-				e, ok := s.FindTransportEndpoint(ipv4.ProtocolNumber, ProtocolNumber, id, 1).(*Endpoint)
-				return ok && e.EndpointState() == StateEstablished
+			e, ok := s.FindTransportEndpoint(ipv4.ProtocolNumber, ProtocolNumber, id, 1).(*Endpoint)
+			if !ok || e.EndpointState() != StateEstablished {
+				t.Fatal("not established at the checkpoint point")
 			}
-			if !established() {
-				t.Fatal("not established at the start")
+			if got := unackedProbes(e); got != 2 {
+				t.Fatalf("unacked probes = %d after restore, want the saved count of 2 preserved", got)
 			}
 
+			// One probe of budget remains: it goes out one interval
+			// after the checkpoint point, and the next expiry must
+			// time the connection out with ErrTimeout.
 			start := time.Now()
 			for time.Since(start) < 15*time.Second {
-				if !established() {
-					t.Logf("timed out after %v, %d packets sent", time.Since(start).Round(100*time.Millisecond), sent.Load())
+				if e.EndpointState() != StateEstablished {
+					if got := postProbes(); got != 1 {
+						t.Errorf("%d probes sent after the checkpoint point, want exactly 1 (the remaining budget)", got)
+					}
+					if err := e.LastError(); err == nil {
+						t.Errorf("LastError = nil after keepalive timeout, want ErrTimeout")
+					} else if _, ok := err.(*tcpip.ErrTimeout); !ok {
+						t.Errorf("LastError = %v after keepalive timeout, want ErrTimeout", err)
+					}
+					t.Logf("timed out after %v, %d probes sent after the checkpoint point", time.Since(start).Round(100*time.Millisecond), postProbes())
 					return
 				}
-				time.Sleep(50 * time.Millisecond)
+				time.Sleep(10 * time.Millisecond)
 			}
-			t.Errorf("still established after %v, %d packets sent, want a timeout after about 4s", time.Since(start).Round(time.Second), sent.Load())
+			t.Errorf("still established after %v, %d probes sent after the checkpoint point, want ErrTimeout after about 2s", time.Since(start).Round(time.Second), postProbes())
 		})
 	}
 }
