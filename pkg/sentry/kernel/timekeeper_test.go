@@ -34,10 +34,17 @@ import (
 // mockClocks is a sentrytime.Clocks that simply returns the times in the
 // struct.
 type mockClocks struct {
-	mu                  sync.Mutex
-	monotonic           int64
-	realtime            int64
-	monotonicRaw        int64
+	mu sync.Mutex
+
+	// +checklocks:mu
+	monotonic int64
+
+	// +checklocks:mu
+	realtime int64
+
+	// +checklocks:mu
+	monotonicRaw int64
+
 	monotonicRawEnabled bool
 }
 

@@ -2299,8 +2299,8 @@ func (k *Kernel) NetlinkPorts() *port.Manager {
 }
 
 var (
-	errSaved     = errors.New("sandbox has been successfully saved")
-	errAutoSaved = errors.New("sandbox has been successfully auto-saved")
+	errSaved     = errors.New("sandbox has been successfully saved")      // +checklocksignore=may require checklocks annotation: The variable never changes.
+	errAutoSaved = errors.New("sandbox has been successfully auto-saved") // +checklocksignore=may require checklocks annotation: The variable never changes.
 )
 
 // SaveStatus returns the sandbox save status. If it was saved successfully,

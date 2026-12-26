@@ -32,7 +32,7 @@ import (
 // The profile object must be instantied via NewProfile.
 type Profile struct {
 	// kernel is the kernel under profile. It's immutable.
-	kernel *kernel.Kernel
+	kernel *kernel.Kernel // +checklocksignore=may require checklocks annotation: The field is immutable; traceMu guards the trace state.
 
 	// cpuMu protects CPU profiling.
 	cpuMu sync.Mutex

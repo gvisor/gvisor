@@ -254,30 +254,40 @@ func (r *Registry) Impl() RegistryImpl {
 //
 // +stateify savable
 type Queue struct {
-	// mu protects all the fields below.
+	// mu protects the mutable fields below.
 	mu sync.Mutex `state:"nosave"`
 
 	// queue is the queue of waiters.
+	//
+	// +checklocks:mu
 	queue waiter.Queue
 
 	// messages is a list of messages currently in the queue.
+	//
+	// +checklocks:mu
 	messages msgList
 
 	// subscriber represents a task registered to receive async notification
 	// from this queue.
+	//
+	// +checklocks:mu
 	subscriber *Subscriber
 
 	// messageCount is the number of messages currently in the queue.
+	//
+	// +checklocks:mu
 	messageCount int64
 
 	// maxMessageCount is the maximum number of messages that the queue can
 	// hold.
-	maxMessageCount int64
+	maxMessageCount int64 // +checklocksignore=may require checklocks annotation: The field is immutable.
 
 	// maxMessageSize is the maximum size of a message held by the queue.
 	maxMessageSize uint64
 
 	// byteCount is the number of bytes of data in all messages in the queue.
+	//
+	// +checklocks:mu
 	byteCount uint64
 }
 

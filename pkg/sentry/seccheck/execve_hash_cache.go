@@ -58,8 +58,12 @@ type ExecveHashCache struct {
 	mu       sync.Mutex
 	capacity int
 	opts     ExecveHashOptions
-	entries  map[ExecveKey]*list.Element
-	lru      *list.List
+
+	// +checklocks:mu
+	entries map[ExecveKey]*list.Element
+
+	// +checklocks:mu
+	lru *list.List
 }
 
 // NewExecveHashCache constructs a new ExecveHashCache with the specified capacity and options.

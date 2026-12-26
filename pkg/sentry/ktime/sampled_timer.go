@@ -35,7 +35,7 @@ type SampledTimer struct {
 	clock    SampledClock
 
 	// listener is notified of expirations. listener is immutable.
-	listener Listener
+	listener Listener // +checklocksignore=may require checklocks annotation: The field is immutable.
 
 	mu sync.Mutex `state:"nosave"`
 

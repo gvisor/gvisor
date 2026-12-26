@@ -19,6 +19,15 @@ import (
 	"testing"
 )
 
+// cacheLens returns the lengths of c's map and of its LRU list.
+//
+// +checklocksexclude:c.mu
+func cacheLens(c *ExecveHashCache) (entries, lru int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries), c.lru.Len()
+}
+
 func TestExecveHashCache(t *testing.T) {
 	opts := ExecveHashOptions{SHA256: true, SHA1: true}
 	cache := NewExecveHashCache(DefaultExecveHashCacheCapacity, opts)
@@ -66,11 +75,12 @@ func TestExecveHashCache(t *testing.T) {
 		cache.Add(k, ExecveHashes{SHA256: []byte("dummy_hash_slice_thirty_two_bt")})
 	}
 
-	if len(cache.entries) > DefaultExecveHashCacheCapacity {
-		t.Fatalf("cache entries exceeded max size: %d > %d", len(cache.entries), DefaultExecveHashCacheCapacity)
+	entries, lru := cacheLens(cache)
+	if entries > DefaultExecveHashCacheCapacity {
+		t.Fatalf("cache entries exceeded max size: %d > %d", entries, DefaultExecveHashCacheCapacity)
 	}
-	if cache.lru.Len() > DefaultExecveHashCacheCapacity {
-		t.Fatalf("cache lru length exceeded max size: %d > %d", cache.lru.Len(), DefaultExecveHashCacheCapacity)
+	if lru > DefaultExecveHashCacheCapacity {
+		t.Fatalf("cache lru length exceeded max size: %d > %d", lru, DefaultExecveHashCacheCapacity)
 	}
 	// Since key1 was added first and then entries were pushed beyond size, key1 should be evicted.
 	if _, ok := cache.Lookup(key1); ok {
@@ -89,8 +99,8 @@ func TestExecveHashCacheConfigurable(t *testing.T) {
 		k := ExecveKey{MountID: 3, Ino: uint64(i), Size: 50, MtimeSec: 1, MtimeNsec: 0}
 		cache.Add(k, ExecveHashes{SHA256: []byte("dummy_hash_slice_thirty_two_bt")})
 	}
-	if len(cache.entries) > 3 || cache.lru.Len() > 3 {
-		t.Fatalf("cache exceeded configured capacity 3: entries=%d lru=%d", len(cache.entries), cache.lru.Len())
+	if entries, lru := cacheLens(cache); entries > 3 || lru > 3 {
+		t.Fatalf("cache exceeded configured capacity 3: entries=%d lru=%d", entries, lru)
 	}
 
 	// Verify disabled when capacity <= 0.
@@ -101,7 +111,7 @@ func TestExecveHashCacheConfigurable(t *testing.T) {
 
 	k0 := ExecveKey{MountID: 3, Ino: 999, Size: 50, MtimeSec: 1, MtimeNsec: 0}
 	disabledCache.Add(k0, ExecveHashes{SHA256: []byte("dummy_hash_slice_thirty_two_bt")})
-	if len(disabledCache.entries) != 0 || disabledCache.lru.Len() != 0 {
+	if entries, lru := cacheLens(disabledCache); entries != 0 || lru != 0 {
 		t.Fatalf("disabled cache should not add entries")
 	}
 	if _, ok := disabledCache.Lookup(k0); ok {
