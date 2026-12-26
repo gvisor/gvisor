@@ -974,24 +974,34 @@ func (s *Set) VisitRange(r Range, f func(seg Iterator) bool) {
 	}
 }
 
-// VisitFullRange is equivalent to VisitRange, except that if any key in r that
-// is visited before f returns false does not correspond to a segment,
-// VisitFullRange panics.
-func (s *Set) VisitFullRange(r Range, f func(seg Iterator) bool) {
-	pos := r.Start
-	seg := s.FindSegment(r.Start)
-	for {
-		if !seg.Ok() {
-			panic(fmt.Sprintf("missing segment at %v", pos))
+// SegmentsSpanning returns an iterator over the segments that collectively span
+// all keys in r, in order of ascending keys. Segments are not split, so the
+// first and last one may lie partially outside r. If iteration reaches a key in
+// r that does not correspond to a segment, it panics.
+//
+// N.B. The loop body must not invalidate iterators into s.
+//
+// The result type is iter.Seq[Iterator], spelled out because go_generics does
+// not support generic types.
+//
+// Preconditions: r.Length() > 0.
+func (s *Set) SegmentsSpanning(r Range) func(yield func(Iterator) bool) {
+	return func(yield func(Iterator) bool) {
+		pos := r.Start
+		seg := s.FindSegment(pos)
+		for {
+			if !seg.Ok() {
+				panic(fmt.Sprintf("missing segment at %v", pos))
+			}
+			if !yield(seg) {
+				return
+			}
+			pos = seg.End()
+			if r.End <= pos {
+				return
+			}
+			seg, _ = seg.NextNonEmpty()
 		}
-		if !f(seg) {
-			return
-		}
-		pos = seg.End()
-		if r.End <= pos {
-			return
-		}
-		seg, _ = seg.NextNonEmpty()
 	}
 }
 
