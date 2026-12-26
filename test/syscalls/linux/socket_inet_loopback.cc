@@ -3021,6 +3021,106 @@ TEST_F(SocketInetLoopbackTest, LoopbackAddressRangeConnect) {
   }
 }
 
+// Check that a socket that is not bound sends from 127.0.0.1, whichever address
+// in 127.0.0.0/8 it sends to.
+TEST(SocketInetLoopbackSourceTest, AddressRangeSource) {
+  constexpr in_addr_t kDestinations[] = {
+      INADDR_LOOPBACK,
+      INADDR_LOOPBACK + 1,    // 127.0.0.2
+      (in_addr_t)0x7f010101,  // 127.1.1.1
+  };
+  for (const int family : {AF_INET, AF_INET6}) {
+    for (const int type : {SOCK_STREAM, SOCK_DGRAM}) {
+      for (const in_addr_t destination : kDestinations) {
+        SCOPED_TRACE(absl::StrCat("family ", family, ", type ", type,
+                                  ", destination ", absl::Hex(destination)));
+        const FileDescriptor receiver =
+            ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, type, 0));
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(destination);
+        socklen_t addrlen = sizeof(addr);
+        ASSERT_THAT(bind(receiver.get(), AsSockAddr(&addr), addrlen),
+                    SyscallSucceeds());
+        ASSERT_THAT(getsockname(receiver.get(), AsSockAddr(&addr), &addrlen),
+                    SyscallSucceeds());
+        if (type == SOCK_STREAM) {
+          ASSERT_THAT(listen(receiver.get(), 1), SyscallSucceeds());
+        }
+
+        // An AF_INET6 socket reaches the receiver by its IPv4-mapped address.
+        sockaddr_storage to = {};
+        socklen_t to_len;
+        if (family == AF_INET) {
+          to_len = sizeof(addr);
+          memcpy(&to, &addr, to_len);
+        } else {
+          auto* to6 = reinterpret_cast<sockaddr_in6*>(&to);
+          to_len = sizeof(*to6);
+          to6->sin6_family = AF_INET6;
+          to6->sin6_port = addr.sin_port;
+          to6->sin6_addr.s6_addr[10] = 0xff;
+          to6->sin6_addr.s6_addr[11] = 0xff;
+          memcpy(&to6->sin6_addr.s6_addr[12], &addr.sin_addr,
+                 sizeof(addr.sin_addr));
+        }
+
+        const FileDescriptor sender =
+            ASSERT_NO_ERRNO_AND_VALUE(Socket(family, type, 0));
+        sockaddr_in from = {};
+        socklen_t fromlen = sizeof(from);
+        if (type == SOCK_STREAM) {
+          ASSERT_THAT(
+              RetryEINTR(connect)(sender.get(), AsSockAddr(&to), to_len),
+              SyscallSucceeds());
+          const FileDescriptor accepted = ASSERT_NO_ERRNO_AND_VALUE(
+              Accept(receiver.get(), AsSockAddr(&from), &fromlen));
+        } else {
+          char c = 'a';
+          ASSERT_THAT(RetryEINTR(sendto)(sender.get(), &c, sizeof(c), 0,
+                                         AsSockAddr(&to), to_len),
+                      SyscallSucceedsWithValue(sizeof(c)));
+          ASSERT_THAT(RetryEINTR(recvfrom)(receiver.get(), &c, sizeof(c), 0,
+                                           AsSockAddr(&from), &fromlen),
+                      SyscallSucceedsWithValue(sizeof(c)));
+        }
+        EXPECT_EQ(from.sin_addr.s_addr, htonl(INADDR_LOOPBACK));
+      }
+    }
+  }
+}
+
+// Check that a socket bound to an address in 127.0.0.0/8 sends from it.
+TEST(SocketInetLoopbackSourceTest, BoundAddressSource) {
+  const FileDescriptor receiver =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  sockaddr_in to = {};
+  to.sin_family = AF_INET;
+  to.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+  socklen_t to_len = sizeof(to);
+  ASSERT_THAT(bind(receiver.get(), AsSockAddr(&to), to_len), SyscallSucceeds());
+  ASSERT_THAT(getsockname(receiver.get(), AsSockAddr(&to), &to_len),
+              SyscallSucceeds());
+
+  const FileDescriptor sender =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  sockaddr_in bound = {};
+  bound.sin_family = AF_INET;
+  bound.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 2);
+  ASSERT_THAT(bind(sender.get(), AsSockAddr(&bound), sizeof(bound)),
+              SyscallSucceeds());
+  char c = 'a';
+  ASSERT_THAT(RetryEINTR(sendto)(sender.get(), &c, sizeof(c), 0,
+                                 AsSockAddr(&to), to_len),
+              SyscallSucceedsWithValue(sizeof(c)));
+  sockaddr_in from = {};
+  socklen_t fromlen = sizeof(from);
+  ASSERT_THAT(RetryEINTR(recvfrom)(receiver.get(), &c, sizeof(c), 0,
+                                   AsSockAddr(&from), &fromlen),
+              SyscallSucceedsWithValue(sizeof(c)));
+  EXPECT_EQ(from.sin_addr.s_addr, bound.sin_addr.s_addr);
+}
+
 TEST_P(SocketInetLoopbackTest, UdpIPV6Only) {
   TestAddress const& listener = V4Any();
   auto fd = ASSERT_NO_ERRNO_AND_VALUE(Socket(listener.family(), SOCK_DGRAM, 0));

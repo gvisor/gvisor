@@ -1730,6 +1730,31 @@ func (s *Stack) loopbackLocalRoute(localAddressNIC *nic, localAddr, remoteAddr n
 	return r
 }
 
+// loopbackSourceRLocked returns the source address for packets to remoteAddr, an
+// address in 127.0.0.0/8 which the stack owns.
+//
+// The loopback interface owns the whole subnet of each of its addresses. If
+// remoteAddr is not assigned itself, the source is the address whose subnet
+// contains it.
+//
+// +checklocksread:s.mu
+func (s *Stack) loopbackSourceRLocked(remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber) netip.Addr {
+	if s.loopbackNIC == nil {
+		return remoteAddr
+	}
+	for _, nic := range s.nics {
+		if nic != s.loopbackNIC && nic.hasAddress(netProto, remoteAddr) {
+			return remoteAddr
+		}
+	}
+	ep := s.loopbackNIC.getAddressOrCreateTempInner(netProto, remoteAddr, false /* createTemp */, NeverPrimaryEndpoint)
+	if ep == nil {
+		return remoteAddr
+	}
+	defer ep.DecRef()
+	return ep.AddressWithPrefix().Addr()
+}
+
 // findLocalRouteRLocked returns a local route.
 //
 // A local route is a route to some remote address which the stack owns. That
@@ -1739,6 +1764,10 @@ func (s *Stack) loopbackLocalRoute(localAddressNIC *nic, localAddr, remoteAddr n
 func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber) *Route {
 	if !localAddr.IsValid() {
 		localAddr = remoteAddr
+		// 127.0.0.1 is its own source, so avoid the lookup.
+		if remoteAddr != header.IPv4Loopback && header.IsV4LoopbackAddress(remoteAddr) {
+			localAddr = s.loopbackSourceRLocked(remoteAddr, netProto)
+		}
 	}
 
 	if localAddressNICID == 0 {
