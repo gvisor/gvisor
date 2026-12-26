@@ -392,3 +392,85 @@ func TestDotDotBeneathRaceWithRename(t *testing.T) {
 		}
 	})
 }
+
+func TestDentryFlags(t *testing.T) {
+	ctx := context.Background()
+	var vfsObj VirtualFilesystem
+
+	d := newDentryTestDentry().dentry()
+	if d.IsDead() || d.IsEvictable() {
+		t.Fatalf("fresh dentry flags: IsDead=%v IsEvictable=%v, want all false",
+			d.IsDead(), d.IsEvictable())
+	}
+
+	d.MarkEvictable()
+	if d.IsDead() || !d.IsEvictable() {
+		t.Fatalf("after MarkEvictable: IsDead=%v IsEvictable=%v, want false/true",
+			d.IsDead(), d.IsEvictable())
+	}
+
+	vfsObj.InvalidateDentry(ctx, d)
+	if !d.IsDead() || !d.IsEvictable() {
+		t.Fatalf("after InvalidateDentry: IsDead=%v IsEvictable=%v, want all true",
+			d.IsDead(), d.IsEvictable())
+	}
+
+	d2 := newDentryTestDentry().dentry()
+	vfsObj.InvalidateDentry(ctx, d2)
+	if !d2.IsDead() || d2.IsEvictable() {
+		t.Fatalf("after InvalidateDentry on non-evictable: IsDead=%v IsEvictable=%v, want true/false",
+			d2.IsDead(), d2.IsEvictable())
+	}
+
+	d2.MarkEvictable()
+	if !d2.IsDead() || !d2.IsEvictable() {
+		t.Fatalf("after MarkEvictable on dead dentry: IsDead=%v IsEvictable=%v, want all true",
+			d2.IsDead(), d2.IsEvictable())
+	}
+}
+
+var benchDentrySink bool
+
+func BenchmarkDentryIsDead(b *testing.B) {
+	d := newDentryTestDentry().dentry()
+	b.Run("Serial", func(b *testing.B) {
+		var sink bool
+		for i := 0; i < b.N; i++ {
+			sink = d.IsDead()
+		}
+		benchDentrySink = sink
+	})
+	b.Run("Parallel", func(b *testing.B) {
+		b.RunParallel(func(pb *testing.PB) {
+			var sink bool
+			for pb.Next() {
+				sink = d.IsDead()
+			}
+			if sink {
+				benchDentrySink = sink
+			}
+		})
+	})
+}
+
+func BenchmarkDentryIsEvictable(b *testing.B) {
+	d := newDentryTestDentry().dentry()
+	b.Run("Serial", func(b *testing.B) {
+		var sink bool
+		for i := 0; i < b.N; i++ {
+			sink = d.IsEvictable()
+		}
+		benchDentrySink = sink
+	})
+	b.Run("Parallel", func(b *testing.B) {
+		b.RunParallel(func(pb *testing.PB) {
+			var sink bool
+			for pb.Next() {
+				sink = d.IsEvictable()
+			}
+			if sink {
+				benchDentrySink = sink
+			}
+		})
+	})
+}

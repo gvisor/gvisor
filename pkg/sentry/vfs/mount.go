@@ -688,7 +688,7 @@ func (vfs *VirtualFilesystem) MoveMountAt(ctx context.Context, creds *auth.Crede
 func (vfs *VirtualFilesystem) lockMountpoint(vd VirtualDentry) (VirtualDentry, error) {
 	vd.dentry.mu.Lock()
 	for {
-		if vd.mount.umounted || vd.dentry.dead {
+		if vd.mount.umounted || vd.dentry.flags.RacyLoad()&dentryDead != 0 {
 			vd.dentry.mu.Unlock()
 			vfs.delayDecRef(vd)
 			return VirtualDentry{}, linuxerr.ENOENT

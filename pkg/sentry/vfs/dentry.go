@@ -64,16 +64,9 @@ type Dentry struct {
 	// mu synchronizes deletion/invalidation and mounting over this Dentry.
 	mu sync.Mutex `state:"nosave"`
 
-	// dead is true if the file represented by this Dentry has been deleted (by
-	// CommitDeleteDentry or CommitRenameReplaceDentry) or invalidated (by
-	// InvalidateDentry). dead is protected by mu.
-	dead bool
-
-	// evictable is set by the VFS layer or filesystems like overlayfs as a hint
-	// that this dentry will not be accessed hence forth. So filesystems that
-	// cache dentries locally can use this hint to release the dentry when all
-	// references are dropped. evictable is protected by mu.
-	evictable bool
+	// flags holds dentryDead and dentryEvictable bits. Mutations require mu;
+	// atomic loads are safe without mu.
+	flags atomicbitops.Uint32
 
 	// mounts is the number of Mounts for which this Dentry is Mount.point.
 	mounts atomicbitops.Uint32
@@ -82,6 +75,19 @@ type Dentry struct {
 	// This should be the last field in Dentry.
 	impl DentryImpl
 }
+
+const (
+	// dentryDead indicates the file represented by this Dentry has been deleted
+	// (by CommitDeleteDentry or CommitRenameReplaceDentry) or invalidated (by
+	// InvalidateDentry).
+	dentryDead = 1 << iota
+
+	// dentryEvictable is set by the VFS layer or filesystems like overlayfs as
+	// a hint that this dentry will not be accessed henceforth. So filesystems
+	// that cache dentries locally can use this hint to release the dentry when
+	// all references are dropped.
+	dentryEvictable
+)
 
 // Init must be called before first use of d.
 func (d *Dentry) Init(impl DentryImpl) {
@@ -174,23 +180,19 @@ func (d *Dentry) DecRef(ctx context.Context) {
 // IsDead returns true if d has been deleted or invalidated by its owning
 // filesystem.
 func (d *Dentry) IsDead() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.dead
+	return d.flags.Load()&dentryDead != 0
 }
 
 // IsEvictable returns true if d is evictable from filesystem dentry cache.
 func (d *Dentry) IsEvictable() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.evictable
+	return d.flags.Load()&dentryEvictable != 0
 }
 
 // MarkEvictable marks d as evictable.
 func (d *Dentry) MarkEvictable() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.evictable = true
+	d.flags.Store(d.flags.RacyLoad() | dentryEvictable)
 }
 
 func (d *Dentry) isMounted() bool {
@@ -246,7 +248,7 @@ func (vfs *VirtualFilesystem) AbortDeleteDentry(d *Dentry) {
 // mounted on d that the caller is responsible for DecRefing.
 // +checklocksrelease:d.mu
 func (vfs *VirtualFilesystem) CommitDeleteDentry(ctx context.Context, d *Dentry) []refs.RefCounter {
-	d.dead = true
+	d.flags.Store(d.flags.RacyLoad() | dentryDead)
 	d.mu.Unlock()
 	if d.isMounted() {
 		return vfs.forgetDeadMountpoint(ctx, d)
@@ -261,7 +263,7 @@ func (vfs *VirtualFilesystem) CommitDeleteDentry(ctx context.Context, d *Dentry)
 // mounted on d that the caller is responsible for DecRefing.
 func (vfs *VirtualFilesystem) InvalidateDentry(ctx context.Context, d *Dentry) []refs.RefCounter {
 	d.mu.Lock()
-	d.dead = true
+	d.flags.Store(d.flags.RacyLoad() | dentryDead)
 	d.mu.Unlock()
 	if d.isMounted() {
 		return vfs.forgetDeadMountpoint(ctx, d)
@@ -411,7 +413,7 @@ func (vfs *VirtualFilesystem) CommitRenameReplaceDentry(ctx context.Context, han
 	}
 	from.mu.Unlock()
 	if to != nil {
-		to.dead = true
+		to.flags.Store(to.flags.RacyLoad() | dentryDead)
 		to.mu.Unlock()
 		if to.isMounted() {
 			return vfs.forgetDeadMountpoint(ctx, to)
