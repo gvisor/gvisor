@@ -1381,6 +1381,20 @@ func (s *Stack) SetNICMTU(id tcpip.NICID, mtu uint32) tcpip.Error {
 	return nil
 }
 
+// SetNICMulticast sets whether a NIC reports multicast support. It does not
+// change reception of multicast packets.
+func (s *Stack) SetNICMulticast(id tcpip.NICID, multicast bool) tcpip.Error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	nic, ok := s.nics[id]
+	if !ok {
+		return &tcpip.ErrUnknownNICID{}
+	}
+	nic.multicast.Store(multicast)
+	return nil
+}
+
 // NICInfo captures the name and addresses assigned to a NIC.
 type NICInfo struct {
 	Name              string
@@ -1453,7 +1467,7 @@ func (s *Stack) nicInfo(nic *nic, id tcpip.NICID) *NICInfo {
 		Running:     nic.Enabled(),
 		Promiscuous: nic.Promiscuous(),
 		Loopback:    nic.IsLoopback(),
-		Multicast:   nic.multicast,
+		Multicast:   nic.multicast.Load(),
 	}
 
 	netStats := make(map[tcpip.NetworkProtocolNumber]NetworkEndpointStats)
@@ -2353,8 +2367,25 @@ func (s *Stack) Destroy() {
 	s.Wait()
 }
 
-// Pause pauses any protocol level background workers.
+func (s *Stack) pausableLinkEndpoints() []PausableLinkEndpoint {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var eps []PausableLinkEndpoint
+	for _, n := range s.nics {
+		if p, ok := n.NetworkLinkEndpoint.(PausableLinkEndpoint); ok {
+			eps = append(eps, p)
+		}
+	}
+	return eps
+}
+
+// Pause pauses the background workers of protocols and of link endpoints that
+// implement PausableLinkEndpoint. It pauses link endpoints first, so that they
+// do not deliver packets to paused protocols.
 func (s *Stack) Pause() {
+	for _, ep := range s.pausableLinkEndpoints() {
+		ep.Pause()
+	}
 	for _, p := range s.transportProtocols {
 		p.proto.Pause()
 	}
@@ -2497,9 +2528,13 @@ func (s *Stack) Resume() {
 	for _, e := range eps {
 		e.Resume()
 	}
-	// Now resume any protocol level background workers.
+	// Now resume any protocol level background workers, and then the
+	// link-layer background workers that deliver packets to them.
 	for _, p := range s.transportProtocols {
 		p.proto.Resume()
+	}
+	for _, ep := range s.pausableLinkEndpoints() {
+		ep.Resume()
 	}
 }
 
@@ -2661,6 +2696,25 @@ func (s *Stack) IsInGroup(nicID tcpip.NICID, multicastAddr netip.Addr) (bool, tc
 	return false, &tcpip.ErrUnknownNICID{}
 }
 
+// JoinedGroups returns the multicast groups of the given network protocol that
+// each NIC has joined, each mapped to the number of times it was joined.
+func (s *Stack) JoinedGroups(protocol tcpip.NetworkProtocolNumber) map[tcpip.NICID]map[netip.Addr]uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	groups := make(map[tcpip.NICID]map[netip.Addr]uint64)
+	for id, nic := range s.nics {
+		gep, ok := nic.getNetworkEndpoint(protocol).(GroupAddressableEndpoint)
+		if !ok {
+			continue
+		}
+		if g := gep.JoinedGroups(); len(g) != 0 {
+			groups[id] = g
+		}
+	}
+	return groups
+}
+
 // IPTables returns the stack's iptables.
 func (s *Stack) IPTables() *IPTables {
 	return s.tables
@@ -2690,11 +2744,15 @@ func (s *Stack) SetNFTables(nft NFTablesInterface) {
 }
 
 // LockNFTablesUpdate locks the stack's nftables update mutex for netlink batch modification.
+//
+// +checklocksacquire:s.nftablesUpdateMu
 func (s *Stack) LockNFTablesUpdate() {
 	s.nftablesUpdateMu.Lock()
 }
 
 // UnlockNFTablesUpdate unlocks the stack's nftables update mutex.
+//
+// +checklocksrelease:s.nftablesUpdateMu
 func (s *Stack) UnlockNFTablesUpdate() {
 	s.nftablesUpdateMu.Unlock()
 }
@@ -2926,7 +2984,7 @@ func (s *Stack) SetNICStack(id tcpip.NICID, peer *Stack) (tcpip.NICID, tcpip.Err
 	opts := NICOptions{
 		Name:      nic.Name(),
 		Kind:      nic.kind,
-		Multicast: nic.multicast,
+		Multicast: nic.multicast.Load(),
 		MinMTU:    nic.minMTU,
 		MaxMTU:    nic.maxMTU,
 	}
