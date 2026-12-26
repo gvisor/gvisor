@@ -61,11 +61,11 @@ var (
 	// MSAN indicates that this is an -msan build
 	MSAN bool
 
-	// ImportMap defines all binary input files.
+	// ImportMap defines all export data input files.
 	ImportMap = StringMap{}
 
-	// ArchiveMap defines all binary archive files.
-	ArchiveMap = StringMap{}
+	// StdlibExports is the directory of standard library export data.
+	StdlibExports string
 
 	// FactMap defines all fact input files.
 	FactMap = StringMap{}
@@ -85,8 +85,8 @@ func init() {
 	flag.StringVar(&BuildTags, "tags", "", "comma-separated build tags")
 	flag.BoolVar(&Race, "race", false, "-race build")
 	flag.BoolVar(&MSAN, "msan", false, "-msan build")
-	flag.Var(&ImportMap, "import", "map of import paths to binaries")
-	flag.Var(&ArchiveMap, "archive", "map of import paths to archives")
+	flag.Var(&ImportMap, "import", "map of import paths to export data")
+	flag.StringVar(&StdlibExports, "stdlib-exports", "", "directory of standard library export data")
 	flag.Var(&FactMap, "facts", "map of import paths to facts")
 	flag.Var(&Bundles, "bundle", "list of fact bundles")
 }
