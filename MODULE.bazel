@@ -64,7 +64,6 @@ single_version_override(
     patch_strip = 1,
     patches = [
         "//tools:rules_cgo.patch",
-        "//tools:rules_go_export.patch",
     ],
     version = "0.66.0",
 )
