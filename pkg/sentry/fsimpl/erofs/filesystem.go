@@ -332,6 +332,9 @@ func (fs *filesystem) ReadlinkAt(ctx context.Context, rp *vfs.ResolvingPath) (st
 		return "", err
 	}
 	defer d.DecRef(ctx)
+	if !d.inode.IsSymlink() {
+		return "", vfs.ErrNotSymlink
+	}
 	return d.inode.Readlink()
 }
 
