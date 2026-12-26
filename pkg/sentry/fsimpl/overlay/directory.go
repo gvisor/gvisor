@@ -118,8 +118,12 @@ type directoryFD struct {
 	vfs.DirectoryFileDescriptionDefaultImpl
 	vfs.DentryMetadataFileDescriptionImpl
 
-	mu      directoryFDMutex `state:"nosave"`
-	off     int64
+	mu directoryFDMutex `state:"nosave"`
+
+	// +checklocks:mu
+	off int64
+
+	// +checklocks:mu
 	dirents []vfs.Dirent
 }
 
@@ -187,6 +191,8 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 //   - filesystem.renameMu must be locked.
 //   - d.dirMu must be locked.
 //   - d.isDir().
+//
+// +checklocks:d.dirMu
 func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 	// d.copiedUp never changes from 1 to 0, so if it is 1 here, the upper
 	// layer is among the layers merged below.

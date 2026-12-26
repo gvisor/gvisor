@@ -176,8 +176,12 @@ type directoryFD struct {
 	fileDescription
 	vfs.DirectoryFileDescriptionDefaultImpl
 
-	mu      sync.Mutex `state:"nosave"`
-	off     int64
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
+	off int64
+
+	// +checklocks:mu
 	dirents []vfs.Dirent
 }
 

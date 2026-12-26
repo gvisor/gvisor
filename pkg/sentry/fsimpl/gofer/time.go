@@ -69,6 +69,8 @@ func (d *dentry) touchCMtime() {
 // Preconditions:
 //   - d.cachedMetadataAuthoritative() == true.
 //   - The caller has locked d.inode.metadataMu.
+//
+// +checklocks:d.inode.metadataMu
 func (d *dentry) touchCMtimeLocked() {
 	now := d.inode.fs.clock.Now().Nanoseconds()
 	d.inode.mtime.Store(now)

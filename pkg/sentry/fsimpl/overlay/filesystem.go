@@ -133,6 +133,8 @@ func (fs *filesystem) renameMuUnlockAndCheckDrop(ctx context.Context, ds **[]*de
 //   - fs.renameMu must be locked.
 //   - d.dirMu must be locked.
 //   - !rp.Done().
+//
+// +checklocks:d.dirMu
 func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry, ds **[]*dentry) (*dentry, lookupLayer, bool, error) {
 	if !d.isDir() {
 		return nil, lookupLayerNone, false, linuxerr.ENOTDIR
@@ -183,7 +185,9 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 
 // Preconditions:
 //   - fs.renameMu must be locked.
-//   - d.dirMu must be locked.
+//   - parent.dirMu must be locked.
+//
+// +checklocks:parent.dirMu
 func (fs *filesystem) getChildLocked(ctx context.Context, parent *dentry, name string, ds **[]*dentry) (*dentry, lookupLayer, error) {
 	if child, ok := parent.children[name]; ok {
 		return child, child.topLookupLayer(), nil
@@ -1091,6 +1095,8 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 // Preconditions:
 //   - parent.dirMu must be locked.
 //   - parent does not already contain a child named rp.Component().
+//
+// +checklocks:parent.dirMu
 func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.ResolvingPath, parent *dentry, opts *vfs.OpenOptions, ds **[]*dentry, haveUpperWhiteout bool) (*vfs.FileDescription, error) {
 	if !fs.opts.UpperRoot.Ok() {
 		// An overlay without an upper layer is a read-only filesystem.
@@ -1293,7 +1299,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		replacedLayer lookupLayer
 		whiteouts     map[string]bool
 	)
-	replaced, replacedLayer, err = fs.getChildLocked(ctx, newParent, newName, &ds)
+	replaced, replacedLayer, err = fs.getChildLocked(ctx, newParent, newName, &ds) // +checklocksforce: newParent.dirMu is locked above, as oldParent.dirMu if oldParent == newParent.
 	if err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
 		return err
 	}

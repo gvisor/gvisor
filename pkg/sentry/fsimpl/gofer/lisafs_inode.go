@@ -80,16 +80,19 @@ type lisafsInode struct {
 
 	// If this dentry represents a regular file or directory, readFDLisa is a
 	// LISAFS FD used for reads by all regularFileFDs/directoryFDs representing
-	// this dentry. readFDLisa is protected by dentry.handleMu.
+	// this dentry.
+	//
+	// +checklocks:inode.handleMu
 	readFDLisa lisafs.ClientFD `state:"nosave"`
 
 	// If this dentry represents a regular file, writeFDLisa is the LISAFS FD
 	// used for writes by all regularFileFDs representing this dentry.
 	// readFDLisa and writeFDLisa may or may not represent the same LISAFS FD.
 	// Once either transitions from closed (Ok() == false) to open
-	// (Ok() == true), it may be mutated with dentry.handleMu locked, but cannot
-	// be closed until the dentry is destroyei. writeFDLisa is protected by
-	// dentry.handleMu.
+	// (Ok() == true), it may be mutated with inode.handleMu locked, but cannot
+	// be closed until the inode is destroyed.
+	//
+	// +checklocks:inode.handleMu
 	writeFDLisa lisafs.ClientFD `state:"nosave"`
 }
 
@@ -253,6 +256,9 @@ func (i *lisafsInode) openHandle(ctx context.Context, flags uint32) (handle, err
 	}, nil
 }
 
+// Preconditions: i.handleMu must be locked.
+//
+// +checklocks:i.handleMu
 func (i *lisafsInode) updateHandles(ctx context.Context, h handle, readable, writable bool) {
 	// Switch to new LISAFS FDs. Note that the read, write and mmap host FDs are
 	// updated separately.
@@ -370,6 +376,9 @@ func chmod(ctx context.Context, controlFD lisafs.ClientFD, mode uint16) error {
 	return failureErr
 }
 
+// Precondition: i.handleMu must be locked.
+//
+// +checklocks:i.handleMu
 func (i *lisafsInode) destroy(ctx context.Context, d *dentry) {
 	if i.readFDLisa.Ok() && i.readFDLisa.ID() != i.writeFDLisa.ID() {
 		i.readFDLisa.Close(ctx, false /* flush */)
@@ -598,7 +607,10 @@ func (i *lisafsInode) openCreate(ctx context.Context, name string, flags uint32,
 const lisafsGetdentsCount = int32(64 * 1024)
 
 // Preconditions:
+//   - i.handleMu must be locked.
 //   - getDirents may not be called concurrently with another getDirents call.
+//
+// +checklocksread:i.handleMu
 func (i *lisafsInode) getDirentsLocked(ctx context.Context, recordDirent func(name string, key inoKey, dType uint8)) error {
 	// shouldSeek0 indicates whether the server should SEEK to 0 before reading
 	// directory entries.

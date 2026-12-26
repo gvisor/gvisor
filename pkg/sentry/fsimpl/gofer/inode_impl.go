@@ -19,7 +19,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/lisafs"
@@ -47,12 +46,14 @@ import (
 // of overhead to the type switch. So instead we panic with a constant string.
 
 // Precondition: i.handleMu must be locked.
+//
+// +checklocksread:i.handleMu
 func (i *inode) isReadHandleOk() bool {
 	switch it := i.impl.(type) {
 	case *lisafsInode:
-		return it.readFDLisa.Ok()
+		return it.readFDLisa.Ok() // +checklocksignore: it.inode is i.
 	case *directfsInode:
-		return it.readFD.RacyLoad() >= 0
+		return i.readFD.RacyLoad() >= 0
 	case nil: // synthetic inode
 		return false
 	default:
@@ -61,10 +62,12 @@ func (i *inode) isReadHandleOk() bool {
 }
 
 // Precondition: i.handleMu must be locked.
+//
+// +checklocksread:i.handleMu
 func (i *inode) isWriteHandleOk() bool {
 	switch it := i.impl.(type) {
 	case *lisafsInode:
-		return it.writeFDLisa.Ok()
+		return it.writeFDLisa.Ok() // +checklocksignore: it.inode is i.
 	case *directfsInode:
 		return i.writeFD.RacyLoad() >= 0
 	case nil: // synthetic inode
@@ -75,11 +78,13 @@ func (i *inode) isWriteHandleOk() bool {
 }
 
 // Precondition: i.handleMu must be locked.
+//
+// +checklocksread:i.handleMu
 func (i *inode) readHandle() handle {
 	switch it := i.impl.(type) {
 	case *lisafsInode:
 		return handle{
-			fdLisa: it.readFDLisa,
+			fdLisa: it.readFDLisa, // +checklocksignore: it.inode is i.
 			fd:     i.readFD.RacyLoad(),
 		}
 	case *directfsInode:
@@ -92,11 +97,13 @@ func (i *inode) readHandle() handle {
 }
 
 // Precondition: i.handleMu must be locked.
+//
+// +checklocksread:i.handleMu
 func (i *inode) writeHandle() handle {
 	switch it := i.impl.(type) {
 	case *lisafsInode:
 		return handle{
-			fdLisa: it.writeFDLisa,
+			fdLisa: it.writeFDLisa, // +checklocksignore: it.inode is i.
 			fd:     i.writeFD.RacyLoad(),
 		}
 	case *directfsInode:
@@ -137,10 +144,12 @@ func (d *dentry) openHandle(ctx context.Context, read, write, trunc bool) (handl
 // Preconditions:
 //   - i.handleMu must be locked.
 //   - !d.isSynthetic().
+//
+// +checklocks:i.handleMu
 func (i *inode) updateHandles(ctx context.Context, h handle, readable, writable bool) {
 	switch it := i.impl.(type) {
 	case *lisafsInode:
-		it.updateHandles(ctx, h, readable, writable)
+		it.updateHandles(ctx, h, readable, writable) // +checklocksignore: it.inode is i.
 	case *directfsInode:
 		// No update needed.
 	default:
@@ -151,6 +160,8 @@ func (i *inode) updateHandles(ctx context.Context, h handle, readable, writable 
 // Preconditions:
 //   - i.handleMu must be locked.
 //   - !d.isSynthetic().
+//
+// +checklocks:i.handleMu
 func (i *inode) closeHostFDs() {
 	// Close FDs, other than what is owned by i.mmapFile.
 	// We can use RacyLoad() because i.handleMu is locked.
@@ -162,9 +173,9 @@ func (i *inode) closeHostFDs() {
 	if writeFD := int(i.writeFD.RacyLoad()); writeFD >= 0 && readFD != writeFD && writeFD != realMmapFD {
 		_ = unix.Close(int(i.writeFD.RacyLoad()))
 	}
-	i.readFD = atomicbitops.FromInt32(-1)
-	i.writeFD = atomicbitops.FromInt32(-1)
-	i.mmapFD = atomicbitops.FromInt32(-1)
+	i.readFD.Store(-1)
+	i.writeFD.Store(-1)
+	i.mmapFD.Store(-1)
 
 	i.mmapFile.MappableRelease() // eventually closes realMmapFD
 
@@ -226,13 +237,15 @@ func (d *dentry) chmod(ctx context.Context, mode uint16) error {
 
 // Preconditions:
 //   - !d.isSynthetic().
-//   - i.handleMu is locked.
+//   - d.inode.handleMu is locked.
+//
+// +checklocksread:d.inode.handleMu
 func (d *dentry) setStatLocked(ctx context.Context, stat *linux.Statx) (uint32, error, error) {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
 		return it.controlFD.SetStat(ctx, stat)
 	case *directfsInode:
-		failureMask, failureErr := it.setStatLocked(stat)
+		failureMask, failureErr := it.setStatLocked(stat) // +checklocksignore: it.inode is d.inode.
 		return failureMask, failureErr, nil
 	default:
 		panic("unknown inode implementation")
@@ -240,10 +253,12 @@ func (d *dentry) setStatLocked(ctx context.Context, stat *linux.Statx) (uint32, 
 }
 
 // Precondition: i.handleMu must be locked.
+//
+// +checklocks:i.handleMu
 func (i *inode) destroyImpl(ctx context.Context, d *dentry) {
 	switch i := i.impl.(type) {
 	case *lisafsInode:
-		i.destroy(ctx, d)
+		i.destroy(ctx, d) // +checklocksignore: i.inode is the locked receiver.
 	case *directfsInode:
 		i.destroy(ctx)
 	case nil: // synthetic dentry
@@ -411,14 +426,16 @@ func (d *dentry) openCreate(ctx context.Context, name string, accessFlags uint32
 
 // Preconditions:
 //   - d.isDir().
-//   - i.handleMu must be locked.
+//   - d.inode.handleMu must be locked.
 //   - !d.isSynthetic().
+//
+// +checklocksread:d.inode.handleMu
 func (d *dentry) getDirentsLocked(ctx context.Context, recordDirent func(name string, key inoKey, dType uint8)) error {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.getDirentsLocked(ctx, recordDirent)
+		return it.getDirentsLocked(ctx, recordDirent) // +checklocksignore: it.inode is d.inode.
 	case *directfsInode:
-		return it.getDirentsLocked(recordDirent, d)
+		return it.getDirentsLocked(recordDirent, d) // +checklocksignore: it.inode is d.inode.
 	default:
 		panic("unknown inode implementation")
 	}
@@ -430,7 +447,7 @@ func (i *inode) flush(ctx context.Context) error {
 	defer i.handleMu.RUnlock()
 	switch it := i.impl.(type) {
 	case *lisafsInode:
-		return flush(ctx, it.writeFDLisa)
+		return flush(ctx, it.writeFDLisa) // +checklocksignore: it.inode is i.
 	case *directfsInode:
 		// Nothing to do here.
 		return nil
@@ -445,7 +462,7 @@ func (i *inode) allocate(ctx context.Context, mode, offset, length uint64) error
 	defer i.handleMu.RUnlock()
 	switch it := i.impl.(type) {
 	case *lisafsInode:
-		return it.writeFDLisa.Allocate(ctx, mode, offset, length)
+		return it.writeFDLisa.Allocate(ctx, mode, offset, length) // +checklocksignore: it.inode is i.
 	case *directfsInode:
 		return unix.Fallocate(int(i.writeFD.RacyLoad()), uint32(mode), int64(offset), int64(length))
 	default:

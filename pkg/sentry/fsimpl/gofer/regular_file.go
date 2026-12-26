@@ -45,8 +45,11 @@ func (i *inode) isRegularFile() bool {
 type regularFileFD struct {
 	fileDescription
 
-	// off is the file offset. off is protected by mu.
-	mu  sync.Mutex `state:"nosave"`
+	mu sync.Mutex `state:"nosave"`
+
+	// off is the file offset.
+	//
+	// +checklocks:mu
 	off int64
 }
 

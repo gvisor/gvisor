@@ -133,17 +133,25 @@ func (d *dentry) prepareSaveDead(ctx context.Context) error {
 			return err
 		}
 	}
-	if d.inode.isReadHandleOk() || d.inode.isWriteHandleOk() {
-		d.inode.fs.savedDentryRW[d] = savedDentryRW{
-			read:  d.inode.isReadHandleOk(),
-			write: d.inode.isWriteHandleOk(),
-		}
-	}
+	d.saveHandleModes()
 	if d.inode.fs.savedDeletedOpenDentries == nil {
 		d.inode.fs.savedDeletedOpenDentries = make(map[*dentry]struct{})
 	}
 	d.inode.fs.savedDeletedOpenDentries[d] = struct{}{}
 	return nil
+}
+
+// saveHandleModes records in d.inode.fs.savedDentryRW which handles d has open.
+func (d *dentry) saveHandleModes() {
+	d.inode.handleMu.RLock()
+	defer d.inode.handleMu.RUnlock()
+	rw := savedDentryRW{
+		read:  d.inode.isReadHandleOk(),
+		write: d.inode.isWriteHandleOk(),
+	}
+	if rw.read || rw.write {
+		d.inode.fs.savedDentryRW[d] = rw
+	}
 }
 
 // Preconditions:
@@ -186,12 +194,7 @@ func (d *dentry) prepareSaveRecursive(ctx context.Context, opts vfs.PrepareSaveO
 			return err
 		}
 	}
-	if d.inode.isReadHandleOk() || d.inode.isWriteHandleOk() {
-		d.inode.fs.savedDentryRW[d] = savedDentryRW{
-			read:  d.inode.isReadHandleOk(),
-			write: d.inode.isWriteHandleOk(),
-		}
-	}
+	d.saveHandleModes()
 	if hbep, ok := d.inode.endpoint.(transport.HostBoundEndpoint); ok && hbep.HasBoundSocketFD() {
 		if !d.inode.cachedMetadataAuthoritative() {
 			// The host file may have another mode or owner. Need to update.
@@ -254,9 +257,9 @@ func (fs *filesystem) afterLoad(ctx goContext.Context) {
 
 // afterLoad is invoked by stateify.
 func (i *inode) afterLoad(goContext.Context) {
-	i.readFD = atomicbitops.FromInt32(-1)
-	i.writeFD = atomicbitops.FromInt32(-1)
-	i.mmapFD = atomicbitops.FromInt32(-1)
+	i.readFD = atomicbitops.FromInt32(-1)  // +checklocksignore: nothing else uses i while it is restored.
+	i.writeFD = atomicbitops.FromInt32(-1) // +checklocksignore: nothing else uses i while it is restored.
+	i.mmapFD = atomicbitops.FromInt32(-1)  // +checklocksignore: nothing else uses i while it is restored.
 }
 
 // afterLoad is invoked by stateify.
@@ -332,7 +335,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	// ENXIO if another specialFileFD represents the read end of the same pipe.
 	// This is consistent with VFS1.
 	haveWriteOnlyPipes := false
-	for fd := fs.specialFileFDs.Front(); fd != nil; fd = fd.Next() {
+	for fd := fs.specialFileFDs.Front(); fd != nil; fd = fd.Next() { // +checklocksignore: tasks do not run during restore.
 		if fd.dentry().inode.fileType() == linux.S_IFIFO && !fd.vfsfd.IsReadable() {
 			haveWriteOnlyPipes = true
 			continue
@@ -342,7 +345,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 		}
 	}
 	if haveWriteOnlyPipes {
-		for fd := fs.specialFileFDs.Front(); fd != nil; fd = fd.Next() {
+		for fd := fs.specialFileFDs.Front(); fd != nil; fd = fd.Next() { // +checklocksignore: tasks do not run during restore.
 			if fd.dentry().inode.fileType() == linux.S_IFIFO && !fd.vfsfd.IsReadable() {
 				if err := fd.completeRestore(ctx); err != nil {
 					return err
