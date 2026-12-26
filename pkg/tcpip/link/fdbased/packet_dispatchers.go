@@ -162,6 +162,8 @@ func (b *iovecBuffer) release() {
 			b.views[i] = nil
 		}
 	}
+	// Don't keep the released views' chunks reachable.
+	clear(b.iovecs)
 }
 
 // readVDispatcher uses readv() system call to read inbound packets and

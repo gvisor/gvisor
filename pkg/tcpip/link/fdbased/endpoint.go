@@ -59,6 +59,9 @@ import (
 // NetworkDispatcher.
 type linkDispatcher interface {
 	Stop()
+	// Reset clears the stop left by the previous detach, so the reader can
+	// run again after the endpoint is re-attached.
+	Reset()
 	dispatch(*processorManager) (bool, tcpip.Error)
 	release()
 	close()
@@ -129,8 +132,7 @@ type endpoint struct {
 	// caps holds the endpoint capabilities.
 	caps stack.LinkEndpointCapabilities
 
-	// closed is a function to be called when the FD's peer (if any) closes
-	// its end of the communication pipe.
+	// closed is Options.ClosedFunc.
 	closed func(tcpip.Error) `state:"nosave"`
 
 	inboundDispatchers []linkDispatcher
@@ -199,8 +201,9 @@ type Options struct {
 	// ethernet frames instead of IP packets.
 	EthernetHeader bool
 
-	// ClosedFunc is a function to be called when an endpoint's peer (if
-	// any) closes its end of the communication pipe.
+	// ClosedFunc is called when a dispatch goroutine exits: on a read error,
+	// when the FD's peer closes, or when the endpoint is detached. The error
+	// is nil unless a read failed.
 	ClosedFunc func(tcpip.Error)
 
 	// Address is the link address for this endpoint. Only used if
@@ -528,6 +531,7 @@ func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
 		// network setup attaches replacement links and starts new readers here.
 		for i, reader := range e.inboundDispatchers {
 			m := &e.receivers[i]
+			reader.Reset()
 			m.start(e.processorsPerChannel, e.groEnabled, dispatcher)
 			e.wg.Go(func() { // S/R-SAFE: See above.
 				m.dispatchLoop(reader, e.closed)
@@ -910,15 +914,19 @@ func (e *endpoint) InjectOutbound(dest netip.Addr, packet *buffer.View) tcpip.Er
 // them to the network stack.
 func (m *processorManager) dispatchLoop(inboundDispatcher linkDispatcher, closed func(tcpip.Error)) {
 	defer m.close()
-	for {
-		cont, err := inboundDispatcher.dispatch(m)
-		if err != nil || !cont {
+	defer inboundDispatcher.release()
+	// The FD may stay readable, so check for a detach rather than wait for
+	// dispatch to see the stop event.
+	for !m.detached.Load() {
+		if cont, err := inboundDispatcher.dispatch(m); err != nil || !cont {
 			if closed != nil {
 				closed(err)
 			}
-			inboundDispatcher.release()
 			return
 		}
+	}
+	if closed != nil {
+		closed(nil)
 	}
 }
 
