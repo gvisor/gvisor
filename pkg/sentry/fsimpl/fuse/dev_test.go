@@ -17,13 +17,13 @@ package fuse
 import (
 	"fmt"
 	"math/rand"
+	"sync"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
-	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
-	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -40,7 +40,6 @@ func TestFUSECommunication(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
 
-	k := kernel.KernelFromContext(s.Ctx)
 	creds := auth.CredentialsFromContext(s.Ctx)
 
 	// Create test cases with different number of concurrent clients and servers.
@@ -94,45 +93,70 @@ func TestFUSECommunication(t *testing.T) {
 			if err != nil {
 				t.Fatalf("newTestConnection: %v", err)
 			}
+			conn.setInitialized()
 
-			clientsDone := make([]chan struct{}, testCase.NumClients)
-			serversDone := make([]chan struct{}, testCase.NumServers)
-			serversKill := make([]chan struct{}, testCase.NumServers)
-
-			// FUSE clients.
-			for i := 0; i < testCase.NumClients; i++ {
-				clientsDone[i] = make(chan struct{})
-				go func(i int) {
-					fuseClientRun(t, s, k, conn, creds, uint32(i), uint64(i), clientsDone[i])
-				}(i)
+			type client struct {
+				ctx  *blockContext
+				done chan struct{}
+			}
+			clients := make([]client, testCase.NumClients)
+			for i := range clients {
+				c := client{
+					ctx:  &blockContext{Context: s.Ctx, blocked: make(chan struct{})},
+					done: make(chan struct{}),
+				}
+				clients[i] = c
+				go func() {
+					defer close(c.done)
+					if err := fuseClientRun(c.ctx, conn, creds, uint32(i)); err != nil {
+						t.Errorf("client %d: %v", i, err)
+					}
+				}()
 			}
 
-			// FUSE servers.
-			for j := 0; j < testCase.NumServers; j++ {
-				serversDone[j] = make(chan struct{})
-				serversKill[j] = make(chan struct{}, 1) // The kill command shouldn't block.
-				go func(j int) {
-					fuseServerRun(t, s, k, fd, serversDone[j], serversKill[j])
-				}(j)
+			// Without a server, each client blocks: it waits for a reply, or for
+			// capacity to send its request.
+			for _, c := range clients {
+				select {
+				case <-c.ctx.blocked:
+				case <-c.done:
+				}
+			}
+			wantActive := min(uint64(testCase.NumClients), testCase.MaxActiveRequests)
+			checkActiveRequests(t, conn, wantActive)
+
+			killServers := make(chan struct{})
+			var servers sync.WaitGroup
+			for i := range testCase.NumServers {
+				servers.Go(func() {
+					if err := fuseServerRun(s.Ctx, fd, killServers); err != nil {
+						t.Errorf("server %d: %v", i, err)
+						// Wake the clients that wait for this server.
+						conn.Abort(s.Ctx)
+					}
+				})
 			}
 
-			// Tear down.
-			//
-			// Make sure all the clients are done.
-			for i := 0; i < testCase.NumClients; i++ {
-				<-clientsDone[i]
+			for _, c := range clients {
+				<-c.done
 			}
-
-			// Kill any server that is potentially waiting.
-			for j := 0; j < testCase.NumServers; j++ {
-				serversKill[j] <- struct{}{}
-			}
-
-			// Make sure all the servers are done.
-			for j := 0; j < testCase.NumServers; j++ {
-				<-serversDone[j]
-			}
+			close(killServers)
+			servers.Wait()
+			checkActiveRequests(t, conn, 0)
 		})
+	}
+}
+
+// checkActiveRequests checks the number of requests that wait for a reply.
+func checkActiveRequests(t *testing.T, conn *connection, want uint64) {
+	t.Helper()
+	conn.mu.Lock()
+	defer conn.mu.Unlock()
+	if got := conn.numActiveRequests; got != want {
+		t.Errorf("got %d active requests, want %d", got, want)
+	}
+	if got := uint64(len(conn.completions)); got != want {
+		t.Errorf("got %d requests in completions, want %d", got, want)
 	}
 }
 
@@ -209,40 +233,16 @@ func TestEpollAfterAbort(t *testing.T) {
 	}
 }
 
-// CallTest makes a request to the server and blocks the invoking
-// goroutine until a server responds with a response. Doesn't block
-// a kernel.Task. Analogous to Connection.Call but used for testing.
-func CallTest(conn *connection, t *kernel.Task, r *Request, i uint32) (*Response, error) {
-	conn.mu.Lock()
-
-	// Wait until we're certain that a new request can be processed.
-	for conn.numActiveRequests == conn.maxActiveRequests {
-		conn.mu.Unlock()
-		<-conn.fullQueueCh
-		conn.mu.Lock()
-	}
-
-	fut, err := conn.callFutureLocked(r) // No task given.
-	conn.mu.Unlock()
-
-	if err != nil {
-		return nil, err
-	}
-
-	// Resolve the response.
-	//
-	// Block without a task.
-	<-fut.ch
-
-	// A response is ready. Resolve and return it.
-	return fut.getResponse(), nil
-}
-
 // ReadTest is analogous to vfs.FileDescription.Read and reads from the FUSE
 // device. However, it does so by - not blocking the task that is calling - and
 // instead just waits on a channel. The behaviour is essentially the same as
 // DeviceFD.Read except it guarantees that the task is not blocked.
-func ReadTest(serverTask *kernel.Task, fd *vfs.FileDescription, inIOseq usermem.IOSequence, killServer chan struct{}) (int64, bool, error) {
+func ReadTest(
+	ctx context.Context,
+	fd *vfs.FileDescription,
+	inIOseq usermem.IOSequence,
+	killServer <-chan struct{},
+) (int64, bool, error) {
 	var err error
 	var n, total int64
 
@@ -251,10 +251,11 @@ func ReadTest(serverTask *kernel.Task, fd *vfs.FileDescription, inIOseq usermem.
 	// Register for notifications.
 	w, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
 	dev.EventRegister(&w)
+	defer dev.EventUnregister(&w)
 	for {
 		// Issue the request and break out if it completes with anything other than
 		// "would block".
-		n, err = dev.Read(serverTask, inIOseq, vfs.ReadOptions{})
+		n, err = dev.Read(ctx, inIOseq, vfs.ReadOptions{})
 		total += n
 		if err != linuxerr.ErrWouldBlock {
 			break
@@ -270,125 +271,80 @@ func ReadTest(serverTask *kernel.Task, fd *vfs.FileDescription, inIOseq usermem.
 		}
 	}
 
-	dev.EventUnregister(&w)
 	return total, false, err
 }
 
 // fuseClientRun emulates all the actions of a normal FUSE request. It creates
 // a header, a payload, calls the server, waits for the response, and processes
-// the response.
-func fuseClientRun(t *testing.T, s *testutil.System, k *kernel.Kernel, conn *connection, creds *auth.Credentials, pid uint32, inode uint64, clientDone chan struct{}) {
-	defer func() {
-		if !t.Failed() {
-			clientDone <- struct{}{}
-		}
-	}()
-
-	tc := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
-	clientTask, err := testutil.CreateTask(s.Ctx, fmt.Sprintf("fuse-client-%v", pid), tc, s.MntNs, s.Root, s.Root)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+// the response. It uses id as the PID and the inode ID.
+func fuseClientRun(
+	ctx context.Context,
+	conn *connection,
+	creds *auth.Credentials,
+	id uint32,
+) error {
 	testObj := primitive.Uint32(rand.Uint32())
-	req := conn.NewRequest(creds, pid, inode, echoTestOpcode, &testObj)
+	req := conn.NewRequest(creds, id, uint64(id), echoTestOpcode, &testObj, sizeOf(&testObj))
 
-	// Queue up a request.
-	// Analogous to Call except it doesn't block on the task.
-	resp, err := CallTest(conn, clientTask, req, pid)
+	resp, err := conn.Call(ctx, req)
 	if err != nil {
-		t.Fatalf("CallTaskNonBlock failed: %v", err)
+		return fmt.Errorf("call: %w", err)
 	}
-
-	if err = resp.Error(); err != nil {
-		t.Fatalf("Server responded with an error: %v", err)
+	if err := resp.Error(); err != nil {
+		return fmt.Errorf("server responded with an error: %w", err)
 	}
 
 	var respTestPayload primitive.Uint32
 	if err := resp.UnmarshalPayload(&respTestPayload); err != nil {
-		t.Fatalf("Unmarshalling payload error: %v", err)
+		return fmt.Errorf("UnmarshalPayload: %w", err)
 	}
-
 	if resp.hdr.Unique != req.hdr.Unique {
-		t.Fatalf("got response for another request. Expected response for req %v but got response for req %v",
-			req.hdr.Unique, resp.hdr.Unique)
+		return fmt.Errorf("got a response to request %d, want %d", resp.hdr.Unique, req.hdr.Unique)
 	}
-
 	if respTestPayload != testObj {
-		t.Fatalf("read incorrect data. Data expected: %d, but got %d", testObj, respTestPayload)
+		return fmt.Errorf("got payload %d, want %d", respTestPayload, testObj)
 	}
-
+	return nil
 }
 
-// fuseServerRun creates a task and emulates all the actions of a simple FUSE server
-// that simply reads a request and echos the same struct back as a response using the
-// appropriate headers.
-func fuseServerRun(t *testing.T, s *testutil.System, k *kernel.Kernel, fd *vfs.FileDescription, serverDone, killServer chan struct{}) {
-	defer func() {
-		if !t.Failed() {
-			serverDone <- struct{}{}
-		}
-	}()
-
-	// Create the tasks that the server will be using.
-	tc := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
-
-	var readPayload primitive.Uint32
-	serverTask, err := testutil.CreateTask(s.Ctx, "fuse-server", tc, s.MntNs, s.Root, s.Root)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Read the request.
+// fuseServerRun emulates all the actions of a simple FUSE server that simply
+// reads a request and echos the same struct back as a response using the
+// appropriate headers. It returns nil after killServer is closed.
+func fuseServerRun(ctx context.Context, fd *vfs.FileDescription, killServer <-chan struct{}) error {
 	for {
+		var readPayload primitive.Uint32
 		payloadLen := uint32(readPayload.SizeBytes())
 
 		// The read buffer must meet some certain size criteria.
-		buffSize := linux.SizeOfFUSEHeaderIn + payloadLen
-		if buffSize < linux.FUSE_MIN_READ_BUFFER {
-			buffSize = linux.FUSE_MIN_READ_BUFFER
-		}
-		inBuf := make([]byte, buffSize)
-		inIOseq := usermem.BytesIOSequence(inBuf)
-
-		n, serverKilled, err := ReadTest(serverTask, fd, inIOseq, killServer)
+		inBuf := make([]byte, max(linux.SizeOfFUSEHeaderIn+payloadLen, linux.FUSE_MIN_READ_BUFFER))
+		n, serverKilled, err := ReadTest(ctx, fd, usermem.BytesIOSequence(inBuf), killServer)
 		if err != nil {
-			t.Fatalf("Read failed :%v", err)
+			return fmt.Errorf("read: %w", err)
 		}
-
-		// The server should shut down. No new requests are going to be made.
 		if serverKilled {
-			break
+			return nil
 		}
-
-		if n <= 0 {
-			t.Fatalf("Read read no bytes")
+		if want := int64(linux.SizeOfFUSEHeaderIn + payloadLen); n != want {
+			return fmt.Errorf("read: got a request of %d bytes, want %d", n, want)
 		}
 
 		var readFUSEHeaderIn linux.FUSEHeaderIn
-		inBuf = readFUSEHeaderIn.UnmarshalUnsafe(inBuf)
-		readPayload.UnmarshalUnsafe(inBuf)
-
-		if readFUSEHeaderIn.Opcode != echoTestOpcode {
-			t.Fatalf("read incorrect data. Header: %v, Payload: %v", readFUSEHeaderIn, readPayload)
+		readPayload.UnmarshalUnsafe(readFUSEHeaderIn.UnmarshalUnsafe(inBuf))
+		if got := readFUSEHeaderIn.Opcode; got != echoTestOpcode {
+			return fmt.Errorf("read: got opcode %d, want %d", got, echoTestOpcode)
 		}
 
-		// Write the response.
+		// Echo the payload back.
 		outBuf := make([]byte, linux.SizeOfFUSEHeaderOut+payloadLen)
 		outHeader := linux.FUSEHeaderOut{
 			Len:    linux.SizeOfFUSEHeaderOut + payloadLen,
 			Error:  0,
 			Unique: readFUSEHeaderIn.Unique,
 		}
-
-		// Echo the payload back.
 		outHeader.MarshalUnsafe(outBuf[:linux.SizeOfFUSEHeaderOut])
 		readPayload.MarshalUnsafe(outBuf[linux.SizeOfFUSEHeaderOut:])
-		outIOseq := usermem.BytesIOSequence(outBuf)
-
-		_, err = fd.Write(s.Ctx, outIOseq, vfs.WriteOptions{})
-		if err != nil {
-			t.Fatalf("Write failed :%v", err)
+		if _, err := fd.Write(ctx, usermem.BytesIOSequence(outBuf), vfs.WriteOptions{}); err != nil {
+			return fmt.Errorf("write: %w", err)
 		}
 	}
 }

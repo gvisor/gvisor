@@ -93,6 +93,8 @@ func TestFUSEXattr(t *testing.T) {
 
 	go func() {
 		defer close(serverDone)
+		// If the server fails, so do the requests that wait for it.
+		defer conn.Abort(s.Ctx)
 		// Server loop.
 		for {
 			inBuf := make([]byte, linux.FUSE_MIN_READ_BUFFER)

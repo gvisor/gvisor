@@ -100,19 +100,17 @@ func TestConnectionAbort(t *testing.T) {
 	var futNormal []*futureResponse
 	testObj := primitive.Uint32(rand.Uint32())
 	for i := 0; i < int(numRequests); i++ {
-		req := conn.NewRequest(creds, uint32(i), uint64(i), 0, &testObj)
-		conn.mu.Lock()
-		fut, err := conn.callFutureLocked(req)
-		conn.mu.Unlock()
+		req := conn.NewRequest(creds, uint32(i), uint64(i), 0, &testObj, sizeRange{})
+		fut, err := conn.callFuture(s.Ctx, req)
 		if err != nil {
-			t.Fatalf("callFutureLocked failed: %v", err)
+			t.Fatalf("callFuture failed: %v", err)
 		}
 		futNormal = append(futNormal, fut)
 	}
 
 	// A caller waiting for INIT must wake and see the disconnection.
 	taskCtx := &interruptibleTaskContext{Context: s.Ctx, enteredBlock: make(chan (<-chan struct{}), 1)}
-	req := conn.NewRequest(creds, 0, 0, linux.FUSE_GETATTR, &testObj)
+	req := conn.NewRequest(creds, 0, 0, linux.FUSE_GETATTR, &testObj, sizeRange{})
 	done := make(chan error, 1)
 	go func() {
 		_, err := conn.Call(taskCtx, req)
@@ -204,7 +202,7 @@ func TestConnectionCallInterruptedByPause(t *testing.T) {
 	}
 
 	testObj := primitive.Uint32(42)
-	req := conn.NewRequest(creds, 1, 1, linux.FUSE_GETATTR, &testObj)
+	req := conn.NewRequest(creds, 1, 1, linux.FUSE_GETATTR, &testObj, sizeRange{})
 
 	callErrCh := make(chan error, 1)
 	go func() {
@@ -250,7 +248,7 @@ func TestConnectionCallInterruptedByPause(t *testing.T) {
 		enteredBlock: make(chan (<-chan struct{}), 1),
 		interruptCh:  make(chan struct{}),
 	}
-	req2 := conn.NewRequest(creds, 1, 1, linux.FUSE_GETATTR, &testObj)
+	req2 := conn.NewRequest(creds, 1, 1, linux.FUSE_GETATTR, &testObj, sizeRange{})
 	callErrCh2 := make(chan error, 1)
 	go func() {
 		_, err := conn.Call(taskCtx2, req2)

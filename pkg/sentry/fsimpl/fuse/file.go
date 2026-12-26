@@ -89,7 +89,7 @@ func (fd *fileDescription) Release(ctx context.Context) {
 		opcode = linux.FUSE_RELEASE
 	}
 	// As in Linux, FUSE_RELEASE is sent as a forced background request.
-	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, opcode, &in)
+	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, opcode, &in, sizeRange{})
 	req.force = true
 	fs.conn.CallAsync(ctx, req)
 }
@@ -112,7 +112,7 @@ func (fd *fileDescription) OnClose(ctx context.Context) error {
 		Fh:        fd.Fh,
 		LockOwner: 0, // TODO(gvisor.dev/issue/3245): file lock
 	}
-	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, linux.FUSE_FLUSH, &in)
+	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, linux.FUSE_FLUSH, &in, sizeRange{})
 	// As in Linux, FUSE_FLUSH must reach the server even if the calling task
 	// is killed.
 	req.force = true
@@ -204,7 +204,7 @@ func (fd *fileDescription) Sync(ctx context.Context, opts vfs.SyncOptions) error
 		FsyncFlags: syncFlags,
 	}
 	// Ignoring errors and FUSE server replies is analogous to Linux's behavior.
-	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, linux.FUSE_FSYNC, &in)
+	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, linux.FUSE_FSYNC, &in, sizeRange{})
 	// The reply will be ignored since no callback is defined in asyncCallBack().
 	fs.conn.CallAsync(ctx, req)
 	return nil

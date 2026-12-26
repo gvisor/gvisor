@@ -86,6 +86,8 @@ func TestFUSEReadError(t *testing.T) {
 
 	go func() {
 		defer close(serverDone)
+		// If the server fails, so do the requests that wait for it.
+		defer conn.Abort(s.Ctx)
 		for {
 			inBuf := make([]byte, linux.FUSE_MIN_READ_BUFFER)
 			inIOseq := usermem.BytesIOSequence(inBuf)

@@ -88,8 +88,12 @@ func (dir *directoryFD) IterDirents(ctx context.Context, callback vfs.IterDirent
 	}
 
 	// TODO(gVisor.dev/issue/3404): Support FUSE_READDIRPLUS.
+	res, err := dir.inode().callRaw(ctx, linux.FUSE_READDIR, &in, sizeRange{max: in.Size})
+	if err != nil {
+		return err
+	}
 	var out linux.FUSEDirents
-	if err := dir.inode().call(ctx, linux.FUSE_READDIR, &in, &out); err != nil {
+	if err := res.UnmarshalPayload(&out); err != nil {
 		return err
 	}
 
