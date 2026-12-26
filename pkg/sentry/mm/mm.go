@@ -63,7 +63,7 @@ type MemoryManager struct {
 	// mf is the cached result of mfp.MemoryFile().
 	//
 	// mf is immutable.
-	mf *pgalloc.MemoryFile `state:"nosave"`
+	mf *pgalloc.MemoryFile `state:"nosave"` // +checklocksignore=may require checklocks annotation: The field is immutable.
 
 	// haveASIO is the cached result of p.SupportsAddressSpaceIO(). Aside from
 	// eliminating an indirect call in the hot I/O path, this makes
@@ -166,7 +166,7 @@ type MemoryManager struct {
 	// compare Linux's MMF_HAS_PINNED.
 	//
 	// +checklocks:activeMu
-	hasPinned bool
+	hasPinned bool // +checklocksignore=may require checklocks annotation: The guard is activeMu alone; Pin and Fork also hold mappingMu.
 
 	// syscallPatchingDisabled indicates that the platform must not rewrite
 	// application syscall instructions, due to ptrace or application GS use.

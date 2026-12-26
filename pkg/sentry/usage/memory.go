@@ -243,7 +243,7 @@ type MemoryLocked struct {
 
 	// RTMemoryStats records the memory stats that need to be exposed through
 	// shared page.
-	*RTMemoryStats
+	*RTMemoryStats // +checklocksignore=may require checklocks annotation: The pointer is immutable and its fields are atomic.
 
 	// File is the backing file storing the memory stats.
 	File *os.File

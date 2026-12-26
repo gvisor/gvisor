@@ -126,7 +126,7 @@ type AIOContext struct {
 
 	// maxOutstanding is the maximum number of outstanding entries; this value
 	// is immutable.
-	maxOutstanding uint32
+	maxOutstanding uint32 // +checklocksignore=may require checklocks annotation: The field is immutable.
 
 	// outstanding is the number of requests outstanding; this will effectively
 	// be the number of entries in the result list or that are expected to be

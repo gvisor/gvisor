@@ -119,7 +119,7 @@ type MemoryFile struct {
 	// haveWaste is true if there may be at least one waste page in the
 	// MemoryFile.
 	//
-	// haveWaste is protected by mu.
+	// +checklocks:mu
 	haveWaste bool
 
 	// releaseCond is signaled (with mu locked) when haveWaste or destroyed
@@ -150,34 +150,45 @@ type MemoryFile struct {
 	// commitment would introduce additional page faults, which would be
 	// prohibitively expensive. Instead, we query the host kernel to determine
 	// which pages are committed.
-	//
+
 	// memAcct tracks memory accounting state, including commitment status, for
 	// each page. Non-empty gaps in memAcct represent pages known to be
 	// uncommitted (void, free, and sub-released pages).
 	//
+	// memAcct is protected by mu.
+	memAcct memAcctSet
+
 	// knownCommittedBytes is the number of bytes in the file known to be
 	// committed, i.e. the span of all segments in memAcct for which
 	// knownCommitted is true.
 	//
+	// knownCommittedBytes is protected by mu.
+	knownCommittedBytes uint64
+
 	// commitSeq is a sequence counter used to detect races between scans for
 	// committed pages and concurrent decommitment.
 	//
+	// commitSeq is protected by mu.
+	commitSeq uint64
+
 	// nextCommitScan is the next time at which UpdateUsage(nil) may scan the
 	// backing file for commitment information.
 	//
+	// +checklocks:mu
+	nextCommitScan time.Time
+
 	// ongoingCommitScan is true while UpdateUsage(nil) is in progress. Writing
-	// to it requires f.mu to be locked, but reading it does not.
+	// to it requires mu to be locked, but reading it does not.
 	//
+	// +checklocks:mu
+	// +checkatomic
+	ongoingCommitScan atomicbitops.Bool
+
 	// isSaving is true during f.SaveTo() to prevent concurrent calls to
 	// f.UpdateUsage() from marking pages as committed.
 	//
-	// All of these fields are protected by mu.
-	memAcct             memAcctSet
-	knownCommittedBytes uint64
-	commitSeq           uint64
-	nextCommitScan      time.Time
-	ongoingCommitScan   atomicbitops.Bool
-	isSaving            bool
+	// +checklocks:mu
+	isSaving bool
 
 	// evictable maps EvictableMemoryUsers to eviction state.
 	//
