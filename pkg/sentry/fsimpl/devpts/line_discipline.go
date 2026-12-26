@@ -95,6 +95,11 @@ type lineDiscipline struct {
 	// inQueue is the input queue of the terminal.
 	inQueue queue
 
+	// literalNext quotes the next input byte, which may arrive in a later write.
+	//
+	// +checklocks:inQueue.mu
+	literalNext bool
+
 	// outQueue is the output queue of the terminal.
 	outQueue queue
 
@@ -206,21 +211,7 @@ func (l *lineDiscipline) setTermios2(task *kernel.Task, args arch.SyscallArgumen
 	l.termiosMu.Lock()
 	oldCanonEnabled := l.termios.LEnabled(linux.ICANON)
 	l.termios = t
-
-	// If canonical mode is turned off, move bytes from inQueue's wait
-	// buffer to its read buffer. Anything already in the read buffer is
-	// now readable.
-	if oldCanonEnabled && !l.termios.LEnabled(linux.ICANON) {
-		l.inQueue.mu.Lock()
-		l.inQueue.pushWaitBufLocked(l)
-		l.inQueue.readable = len(l.inQueue.readBuf) > 0
-		l.inQueue.mu.Unlock()
-		l.termiosMu.Unlock()
-		l.replicaWaiter.Notify(waiter.ReadableEvents)
-	} else {
-		l.termiosMu.Unlock()
-	}
-
+	l.finishTermiosChange(oldCanonEnabled)
 	return 0, nil
 }
 
@@ -246,22 +237,32 @@ func (l *lineDiscipline) setTermios(task *kernel.Task, args arch.SyscallArgument
 	l.termiosMu.Lock()
 	oldCanonEnabled := l.termios.LEnabled(linux.ICANON)
 	l.termios.FromTermios(t)
-
-	// If canonical mode is turned off, move bytes from inQueue's wait
-	// buffer to its read buffer. Anything already in the read buffer is
-	// now readable.
-	if oldCanonEnabled && !l.termios.LEnabled(linux.ICANON) {
-		l.inQueue.mu.Lock()
-		l.inQueue.pushWaitBufLocked(l)
-		l.inQueue.readable = len(l.inQueue.readBuf) > 0
-		l.inQueue.mu.Unlock()
-		l.termiosMu.Unlock()
-		l.replicaWaiter.Notify(waiter.ReadableEvents)
-	} else {
-		l.termiosMu.Unlock()
-	}
-
+	l.finishTermiosChange(oldCanonEnabled)
 	return 0, nil
+}
+
+// finishTermiosChange updates the input queue and releases termiosMu.
+//
+// +checklocksrelease:l.termiosMu
+// +checklocksexclude:l.inQueue.mu
+// +checklocksexclude:l.outQueue.mu
+// +checklocksexclude:l.replicaWaiter.mu
+func (l *lineDiscipline) finishTermiosChange(oldCanonEnabled bool) {
+	leavingCanon := oldCanonEnabled && !l.termios.LEnabled(linux.ICANON)
+	if leavingCanon || l.termios.LEnabled(linux.EXTPROC) {
+		l.inQueue.mu.Lock()
+		l.literalNext = false
+		if leavingCanon {
+			// Make any unterminated line available to noncanonical readers.
+			l.inQueue.pushWaitBufLocked(l)
+			l.inQueue.readable = len(l.inQueue.readBuf) > 0
+		}
+		l.inQueue.mu.Unlock()
+	}
+	l.termiosMu.Unlock()
+	if leavingCanon {
+		l.replicaWaiter.Notify(waiter.ReadableEvents)
+	}
 }
 
 // +checklocksexclude:l.sizeMu
@@ -592,6 +593,7 @@ type inputQueueTransformer struct{}
 //
 // +checklocksread:l.termiosMu
 // +checklocks:q.mu
+// +checklocks:l.inQueue.mu
 // +checklocksexclude:l.outQueue.mu
 func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte) (int, bool) {
 	// If there's a line waiting to be read in canonical mode, don't write
@@ -605,13 +607,53 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 		maxBytes = canonMaxBytes
 	}
 
+	// With EXTPROC, the external processor handles echo.
+	echoEnabled := l.termios.LEnabled(linux.ECHO) && !l.termios.LEnabled(linux.EXTPROC)
+	var lnext byte
+	if l.termios.LEnabled(linux.ICANON|linux.IEXTEN) && !l.termios.LEnabled(linux.EXTPROC) {
+		lnext = l.termios.ControlCharacters[linux.VLNEXT]
+	}
 	var ret int
 	var notifyEcho bool
 	for len(buf) > 0 && len(q.readBuf) < canonMaxBytes {
+		if l.literalNext {
+			l.literalNext = false
+			// A quoted byte never ends the line. Reserve room for the terminator.
+			if len(q.readBuf) < canonMaxBytes-1 {
+				q.readBuf = append(q.readBuf, buf[0])
+			}
+			if echoEnabled {
+				l.echoInput([]byte{buf[0]}, false /* newline */)
+				notifyEcho = true
+			}
+			buf = buf[1:]
+			ret++
+			continue
+		}
 		size := l.peek(buf)
+		// VSTART, VSTOP and VLNEXT match individual bytes, even with IUTF8.
+		for i, c := range buf[:size] {
+			if l.termios.IsFlowControl(c) {
+				size = i
+				break
+			}
+			if lnext != 0 && c == lnext {
+				// Process VLNEXT separately, after signals and erase.
+				size = max(1, i)
+				break
+			}
+		}
+		if size == 0 {
+			// Consume the character without echoing it. Stopping and
+			// restarting output is not yet implemented.
+			buf = buf[1:]
+			ret++
+			continue
+		}
 		cBytes := append([]byte{}, buf[:size]...)
 		// We're guaranteed that cBytes has at least one element.
-		switch cBytes[0] {
+		original := cBytes[0]
+		switch original {
 		case '\r':
 			if l.termios.IEnabled(linux.IGNCR) {
 				buf = buf[size:]
@@ -693,7 +735,7 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 				}
 
 				q.readBuf = q.readBuf[:len(q.readBuf)-cnt]
-				if l.termios.LEnabled(linux.ECHO) {
+				if echoEnabled {
 					if l.termios.LEnabled(linux.ECHOPRT) {
 						// Not implemented
 					} else if killType == linux.VERASE && !l.termios.LEnabled(linux.ECHOE) {
@@ -701,19 +743,12 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 					} else if toErase == '\t' {
 						// Not implemented
 					} else {
-						const unicodeDelete byte = 0x7f
-						isCtrl := toErase < 0x20 || toErase == unicodeDelete
-						echoctl := l.termios.LEnabled(linux.ECHOCTL)
-
 						charsToDelete := 1
-						if isCtrl {
-							// echoctl controls how we echo control characters, which also determines how we delete them.
-							if echoctl {
-								// echoctl echoes control characters as ^X, so we need to erase two characters.
+						if isControl(toErase) {
+							// Only caret notation takes up two columns.
+							charsToDelete = 0
+							if l.termios.LEnabled(linux.ECHOCTL) {
 								charsToDelete = 2
-							} else {
-								// if echoctl is disabled, we don't echo control characters so we don't have to erase anything.
-								charsToDelete = 0
 							}
 						}
 						for i := 0; i < charsToDelete; i++ {
@@ -735,6 +770,17 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 			buf = buf[1:]
 			ret += 1
 			notifyEcho = true
+			continue
+		}
+
+		if lnext != 0 && cBytes[0] == lnext {
+			l.literalNext = true
+			if echoEnabled && l.termios.LEnabled(linux.ECHOCTL) {
+				l.outQueue.writeBytes([]byte{'^', '\b'}, l)
+				notifyEcho = true
+			}
+			buf = buf[size:]
+			ret += size
 			continue
 		}
 
@@ -761,9 +807,10 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 
 		q.readBuf = append(q.readBuf, cBytes...)
 
-		// Anything written to the readBuf will have to be echoed.
-		if l.termios.LEnabled(linux.ECHO) {
-			l.outQueue.writeBytes(cBytes, l)
+		if echoEnabled {
+			// Echo a newline literally if it ends a canonical line or came from CR.
+			newline := cBytes[0] == '\n' && (original == '\r' || l.termios.LEnabled(linux.ICANON))
+			l.echoInput(cBytes, newline)
 			notifyEcho = true
 		}
 
@@ -780,6 +827,19 @@ func (*inputQueueTransformer) transform(l *lineDiscipline, q *queue, buf []byte)
 	}
 
 	return ret, notifyEcho
+}
+
+// +checklocksread:l.termiosMu
+// +checklocksexclude:l.outQueue.mu
+func (l *lineDiscipline) echoInput(b []byte, newline bool) {
+	if c := b[0]; isControl(c) && c != '\t' && !newline && l.termios.LEnabled(linux.ECHOCTL) {
+		b = []byte{'^', c ^ 0x40}
+	}
+	l.outQueue.writeBytes(b, l)
+}
+
+func isControl(c byte) bool {
+	return c < 0x20 || c == 0x7f
 }
 
 // shouldDiscard returns whether c should be discarded. In canonical mode, if
