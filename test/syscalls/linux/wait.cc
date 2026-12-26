@@ -654,6 +654,31 @@ TEST_P(WaitSpecificChildTest, WALL) {
   EXPECT_NO_ERRNO(WaitForWithOptions(child, __WALL, 0));
 }
 
+// __WALL takes precedence over __WCLONE, so with both set any type of child
+// can be waited on.
+TEST_P(WaitSpecificChildTest, WALLAndWCLONE) {
+  // Skip the test on a Linux kernel where waitid(2) does not support __WALL.
+  // Always run it on gVisor, so that it fails if waitid(2) rejects __WALL.
+  if (Sysno() == SYS_waitid && !IsRunningOnGvisor()) {
+    int ret = waitid(P_ALL, 0, nullptr, WEXITED | WNOHANG | __WALL);
+    SKIP_IF(ret < 0 && errno == EINVAL);
+  }
+
+  pid_t child;
+  ASSERT_THAT(child = ForkAndExit(0, 0), SyscallSucceeds());
+
+  EXPECT_NO_ERRNO(WaitForWithOptions(child, __WALL | __WCLONE, 0));
+
+  uintptr_t stack;
+  ASSERT_THAT(stack = AllocStack(), SyscallSucceeds());
+  auto free =
+      Cleanup([stack] { ASSERT_THAT(FreeStack(stack), SyscallSucceeds()); });
+
+  ASSERT_THAT(child = CloneAndExit(0, stack, 0), SyscallSucceeds());
+
+  EXPECT_NO_ERRNO(WaitForWithOptions(child, __WALL | __WCLONE, 0));
+}
+
 // Return ECHILD for bad child.
 TEST_P(WaitSpecificChildTest, BadChild) {
   EXPECT_THAT(WaitFor(42, 0), PosixErrorIs(ECHILD, ::testing::_));
