@@ -97,6 +97,7 @@ type receiver struct {
 	responseDeadline tcpip.MonotonicTime
 }
 
+// +checklocks:ep.mu
 func newReceiver(ep *Endpoint, irs seqnum.Value, rcvWnd seqnum.Size, rcvWndScale uint8) *receiver {
 	now := ep.stack.Clock().NowMonotonic()
 	return &receiver{

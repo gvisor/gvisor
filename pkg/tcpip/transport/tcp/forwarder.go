@@ -31,8 +31,8 @@ import (
 type Forwarder struct {
 	stack *stack.Stack
 
-	maxInFlight int
-	handler     func(*ForwarderRequest)
+	maxInFlight int                     // +checklocksignore=may require checklocks annotation: The field is immutable; it is compared with the size of inFlight.
+	handler     func(*ForwarderRequest) // +checklocksignore=may require checklocks annotation: The field is immutable; HandlePacket starts it with mu held.
 
 	mu forwarderMutex
 	// +checklocks:mu
@@ -112,15 +112,18 @@ func (f *Forwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Packet
 type ForwarderRequest struct {
 	mu forwarderRequestMutex
 	// +checklocks:mu
-	forwarder  *Forwarder
-	segment    *segment
-	synOptions header.TCPSynOptions
+	forwarder *Forwarder
+
+	// +checklocks:mu
+	segment *segment
+
+	synOptions header.TCPSynOptions // +checklocksignore=may require checklocks annotation: The field is immutable; mu protects the segment that is used with it.
 }
 
 // ID returns the 4-tuple (src address, src port, dst address, dst port) that
 // represents the connection request.
 func (r *ForwarderRequest) ID() stack.TransportEndpointID {
-	return r.segment.id
+	return r.segment.id // +checklocksignore: Complete, which clears segment, must not run at the same time.
 }
 
 // Complete completes the request, and optionally sends a RST segment back to the

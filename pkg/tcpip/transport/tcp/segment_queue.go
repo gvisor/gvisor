@@ -21,7 +21,7 @@ type segmentQueue struct {
 	mu segmentQueueMutex `state:"nosave"`
 	// +checklocks:mu
 	list segmentList `state:"wait"`
-	ep   *Endpoint
+	ep   *Endpoint   // +checklocksignore=may require checklocks annotation: The field is set before the endpoint is published and does not change.
 	// +checklocks:mu
 	frozen bool
 	// memUsed is the total memory, as given by segMemSize, of the segments
