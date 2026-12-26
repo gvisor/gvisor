@@ -39,6 +39,7 @@
 #include <sys/un.h>
 #include <sys/vfs.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -562,6 +563,102 @@ TEST(MountTest, BindMountReadonly) {
               SyscallFailsWithErrno(EROFS));
   const struct stat s = ASSERT_NO_ERRNO_AND_VALUE(Stat(filename));
   EXPECT_EQ(s.st_size, strlen(msg));
+}
+
+// Expects that the attributes of the file at path, which fd refers to, can't be
+// changed because the file is on a read-only mount.
+void ExpectReadOnlyAttributes(const std::string& path, int fd) {
+  SCOPED_TRACE(path);
+  const struct stat before = ASSERT_NO_ERRNO_AND_VALUE(Fstat(fd));
+  const char* const p = path.c_str();
+  EXPECT_THAT(chmod(p, 0700), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(fchmod(fd, 0700), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(chown(p, geteuid(), getegid()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(fchown(fd, geteuid(), getegid()), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(chown(p, -1, -1), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(fchown(fd, -1, -1), SyscallFailsWithErrno(EROFS));
+
+  constexpr struct timespec kTimes[2] = {{1, 0}, {1, 0}};
+  EXPECT_THAT(utimensat(AT_FDCWD, p, kTimes, 0), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(futimens(fd, kTimes), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(utimensat(AT_FDCWD, p, nullptr, 0), SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(futimens(fd, nullptr), SyscallFailsWithErrno(EROFS));
+
+  // There is nothing to change if both times are omitted.
+  constexpr struct timespec kOmit[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}};
+  EXPECT_THAT(utimensat(AT_FDCWD, p, kOmit, 0), SyscallSucceeds());
+  EXPECT_THAT(futimens(fd, kOmit), SyscallSucceeds());
+
+  const struct stat after = ASSERT_NO_ERRNO_AND_VALUE(Fstat(fd));
+  EXPECT_EQ(after.st_mode, before.st_mode);
+  EXPECT_EQ(after.st_uid, before.st_uid);
+  EXPECT_EQ(after.st_gid, before.st_gid);
+  EXPECT_EQ(after.st_mtim.tv_sec, before.st_mtim.tv_sec);
+  EXPECT_EQ(after.st_mtim.tv_nsec, before.st_mtim.tv_nsec);
+}
+
+TEST(MountTest, ReadOnlyTmpfsAttributes) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "mode=0755", 0));
+  std::string const file = JoinPath(dir.path(), "file");
+  ASSERT_NO_ERRNO(Open(file, O_WRONLY | O_CREAT, 0644));
+  std::string const fifo = JoinPath(dir.path(), "fifo");
+  ASSERT_THAT(mkfifo(fifo.c_str(), 0644), SyscallSucceeds());
+
+  // Open the files before the mount becomes read-only.
+  FileDescriptor const dir_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_RDONLY | O_DIRECTORY));
+  FileDescriptor const file_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file, O_RDONLY));
+  FileDescriptor const fifo_fd = ASSERT_NO_ERRNO_AND_VALUE(Open(fifo, O_RDWR));
+  ASSERT_THAT(mount("", dir.path().c_str(), nullptr,
+                    MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  ExpectReadOnlyAttributes(dir.path(), dir_fd.get());
+  ExpectReadOnlyAttributes(file, file_fd.get());
+  ExpectReadOnlyAttributes(fifo, fifo_fd.get());
+  EXPECT_THAT(ftruncate(fifo_fd.get(), 0), SyscallFailsWithErrno(EINVAL));
+
+  FileDescriptor const path_fd = ASSERT_NO_ERRNO_AND_VALUE(Open(file, O_PATH));
+  EXPECT_THAT(fchmod(path_fd.get(), 0700), SyscallFailsWithErrno(EBADF));
+  EXPECT_THAT(fchown(path_fd.get(), -1, -1), SyscallFailsWithErrno(EBADF));
+
+  // The mount is checked before the ownership of the file. Change only this
+  // thread's credentials.
+  constexpr uid_t kOther = 65534;
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", kOther)));
+  ScopedThread([&] {
+    ASSERT_THAT(syscall(SYS_setresuid, -1, kOther, -1), SyscallSucceeds());
+    ASSERT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_FOWNER)));
+    // The parent directories may not be searchable by other users.
+    AutoCapability const search(CAP_DAC_READ_SEARCH, true);
+    ExpectReadOnlyAttributes(file, file_fd.get());
+  });
+}
+
+TEST(MountTest, ReadOnlyDevptsAttributes) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mnt = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), "devpts", 0, "newinstance,ptmxmode=0666", 0));
+  std::string const ptmx = JoinPath(dir.path(), "ptmx");
+  FileDescriptor const dir_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(dir.path(), O_RDONLY | O_DIRECTORY));
+  FileDescriptor const ptmx_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(ptmx, O_RDWR | O_NOCTTY));
+  ASSERT_THAT(mount("", dir.path().c_str(), nullptr,
+                    MS_REMOUNT | MS_BIND | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  ExpectReadOnlyAttributes(dir.path(), dir_fd.get());
+  ExpectReadOnlyAttributes(ptmx, ptmx_fd.get());
+  EXPECT_THAT(ftruncate(ptmx_fd.get(), 0), SyscallFailsWithErrno(EINVAL));
 }
 
 // Special files (such as FIFO) should be openable for writing even on a

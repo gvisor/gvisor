@@ -660,6 +660,15 @@ func (fd *FileDescription) SetStat(ctx context.Context, opts SetStatOptions) err
 		rp.Release(ctx)
 		return err
 	}
+	// Truncation needs no check here: a regular file that is open for writing
+	// keeps the mount writable, and other files can't be truncated. O_PATH FDs
+	// fail with EBADF on any mount.
+	if opts.Stat.Mask&linux.STATX_SIZE == 0 && fd.StatusFlags()&linux.O_PATH == 0 {
+		if err := fd.vd.mount.CheckBeginWrite(); err != nil {
+			return err
+		}
+		defer fd.vd.mount.EndWrite()
+	}
 	if err := fd.impl.SetStat(ctx, opts); err != nil {
 		return err
 	}

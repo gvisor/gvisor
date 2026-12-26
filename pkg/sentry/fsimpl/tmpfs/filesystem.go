@@ -899,6 +899,16 @@ func (fs *filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 		fs.mu.RUnlock()
 		return err
 	}
+	// For truncation, setStat checks the mount after the file type and
+	// permissions.
+	if opts.Stat.Mask&linux.STATX_SIZE == 0 {
+		mnt := rp.Mount()
+		if err := mnt.CheckBeginWrite(); err != nil {
+			fs.mu.RUnlock()
+			return err
+		}
+		defer mnt.EndWrite()
+	}
 	err = d.inode.setStat(ctx, rp.Credentials(), &opts, rp, &d.vfsd)
 	fs.mu.RUnlock()
 	if err != nil {

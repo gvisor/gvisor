@@ -1253,11 +1253,6 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 		fs.mu.RUnlock()
 		return err
 	}
-	if opts.Stat.Mask == 0 {
-		fs.mu.RUnlock()
-		return nil
-	}
-	var mnt *vfs.Mount
 	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
 		if d.isDir() {
 			fs.mu.RUnlock()
@@ -1278,21 +1273,24 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 				return err
 			}
 		}
-		mnt = rp.Mount()
-		if err := mnt.CheckBeginWrite(); err != nil {
-			fs.mu.RUnlock()
-			return err
-		}
+	}
+	mnt := rp.Mount()
+	if err := mnt.CheckBeginWrite(); err != nil {
+		fs.mu.RUnlock()
+		return err
+	}
+	defer mnt.EndWrite()
+	if opts.Stat.Mask == 0 {
+		fs.mu.RUnlock()
+		return nil
+	}
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
 		if err := rp.CheckLandlockSetStat(ctx, d.VFSDentry(), linux.ModeRegular, &opts); err != nil {
-			mnt.EndWrite()
 			fs.mu.RUnlock()
 			return err
 		}
 	}
 	err = d.inode.SetStat(ctx, fs.VFSFilesystem(), rp.Credentials(), opts)
-	if mnt != nil {
-		mnt.EndWrite()
-	}
 	fs.mu.RUnlock()
 	if err != nil {
 		return err
