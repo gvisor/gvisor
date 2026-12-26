@@ -371,6 +371,43 @@ func TestNormalizeHidesAMX(t *testing.T) {
 	}
 }
 
+func TestNormalizeHidesPKU(t *testing.T) {
+	pku := []Feature{X86FeaturePKU, X86FeatureOSPKE}
+	s := make(Static)
+	for _, f := range append([]Feature{X86FeatureXSAVE}, pku...) {
+		s.Add(f)
+	}
+	xsave := In{Eax: uint32(xSaveInfo)}
+	s.Set(xsave, Out{
+		Eax: uint32(XSAVEFeatureAVX | XSAVEFeaturePKRU),
+		Ebx: 2696,
+		Ecx: 2696,
+	})
+	avx := In{Eax: uint32(xSaveInfo), Ecx: 2}
+	s.Set(avx, Out{Eax: 256, Ebx: 576})
+	pkru := In{Eax: uint32(xSaveInfo), Ecx: pkruComponent}
+	s.Set(pkru, Out{Eax: 8, Ebx: 2688})
+
+	fs := s.ToFeatureSet()
+	for _, f := range pku {
+		if fs.HasFeature(f) {
+			t.Errorf("fs.HasFeature(%v) = true, want false", f)
+		}
+	}
+	if got, want := fs.Query(xsave).Eax, uint32(XSAVEFeatureAVX); got != want {
+		t.Errorf("fs.Query(%+v).Eax = %#x, want %#x", xsave, got, want)
+	}
+	if got, want := fs.ValidXCR0Mask(), uint64(XSAVEFeatureAVX); got != want {
+		t.Errorf("fs.ValidXCR0Mask() = %#x, want %#x", got, want)
+	}
+	if got, want := fs.Query(avx), (Out{Eax: 256, Ebx: 576}); got != want {
+		t.Errorf("fs.Query(%+v) = %+v, want %+v", avx, got, want)
+	}
+	if got := fs.Query(pkru); got != (Out{}) {
+		t.Errorf("fs.Query(%+v) = %+v, want zero", pkru, got)
+	}
+}
+
 func TestAMXExtendedStateSize(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

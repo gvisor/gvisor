@@ -103,6 +103,11 @@ func (s Static) normalize() {
 	for _, f := range []Feature{X86FeatureAMX_BF16, X86FeatureAMX_TILE, X86FeatureAMX_INT8} {
 		s.Remove(f)
 	}
+	// PKU/PKRU is not supported, so hide it from applications.
+	// TODO(gvisor.dev/issues/10087): Implement PKRU support.
+	for _, f := range []Feature{X86FeaturePKU, X86FeatureOSPKE} {
+		s.Remove(f)
+	}
 	fs := FeatureSet{s, hwCap{}}
 	if fs.HasFeature(X86FeatureXSAVE) {
 		in := In{Eax: uint32(xSaveInfo)}
@@ -113,8 +118,9 @@ func (s Static) normalize() {
 		// Override local FPU sizes, which must be fixed.
 		out.Ecx = max(out.Ecx, excludeAMXTileData(maxXsaveSize, amxTileDataOffset, amxTileDataSize))
 		out.Ebx = max(out.Ebx, excludeAMXTileData(xsaveSize, amxTileDataOffset, amxTileDataSize))
-		out.Eax &^= uint32(XCR0AmxCfgMask | XCR0AmxDataMask)
+		out.Eax &^= uint32(XCR0AmxCfgMask | XCR0AmxDataMask | XSAVEFeaturePKRU)
 		s[in] = out
+		delete(s, In{Eax: uint32(xSaveInfo), Ecx: pkruComponent})
 		delete(s, In{Eax: uint32(xSaveInfo), Ecx: amxTileCfgComponent})
 		delete(s, In{Eax: uint32(xSaveInfo), Ecx: amxTileDataComponent})
 	}
