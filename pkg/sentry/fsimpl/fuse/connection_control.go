@@ -82,19 +82,30 @@ func (conn *connection) InitSend(creds *auth.Credentials, pid uint32) error {
 //
 // +checklocks:conn.mu
 func (conn *connection) InitRecv(res *Response, hasSysAdminCap bool) error {
-	if err := res.Error(); err != nil {
+	initOut, err := parseInitReply(res)
+	if err != nil {
+		// The server cannot reply again, so fail the requests that wait for
+		// initialization.
+		conn.connInitError = true
+		conn.setInitializedLocked()
 		return err
 	}
+	return conn.initProcessReply(&initOut, hasSysAdminCap)
+}
 
+// parseInitReply returns the payload of a FUSE_INIT reply.
+func parseInitReply(res *Response) (linux.FUSEInitOut, error) {
+	if err := res.Error(); err != nil {
+		return linux.FUSEInitOut{}, err
+	}
 	if res.DataLen() < minInitSize {
-		return linuxerr.EINVAL
+		return linux.FUSEInitOut{}, linuxerr.EINVAL
 	}
 	initRes := fuseInitRes{initLen: res.DataLen()}
 	if err := res.UnmarshalPayload(&initRes); err != nil {
-		return err
+		return linux.FUSEInitOut{}, err
 	}
-
-	return conn.initProcessReply(&initRes.initOut, hasSysAdminCap)
+	return initRes.initOut, nil
 }
 
 // initProcessReply applies the limits and flags negotiated with the FUSE server.

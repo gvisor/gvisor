@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
@@ -222,7 +223,7 @@ func CallTest(conn *connection, t *kernel.Task, r *Request, i uint32) (*Response
 		conn.mu.Lock()
 	}
 
-	fut, err := conn.callFutureLocked(r) // No task given.
+	fut, err := conn.callFutureLocked(context.Background(), r) // No task given.
 	conn.mu.Unlock()
 
 	if err != nil {

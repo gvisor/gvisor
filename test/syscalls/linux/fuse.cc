@@ -16,12 +16,14 @@
 #include <features.h>
 #include <linux/capability.h>
 #include <linux/fuse.h>
+#include <linux/limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -29,6 +31,7 @@
 #include <sys/types.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 // Only some versions of glibc define the statx types in sys/stat.h.
@@ -68,6 +71,7 @@
 #include "test/util/fuse_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
@@ -2047,10 +2051,257 @@ class FuseServerTest : public ::testing::Test {
     return std::make_unique<FuseClient>(mount_point_.path(), op);
   }
 
+  // Calls op while a thread passes each request to respond, which replies to
+  // it on the FUSE device. Returns the result of op, and leaves its error in
+  // errno.
+  ssize_t CallWithServer(
+      std::function<void(int fd, const fuse_in_header& in)> respond,
+      std::function<ssize_t()> op) {
+    const FileDescriptor stop_fd =
+        TEST_CHECK_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_CLOEXEC));
+    ScopedThread server([&, server_fd = fd_.release()] {
+      RunFuseServer(server_fd, stop_fd.get(),
+                    [&](int fd, const fuse_in_header& in) {
+                      respond(fd, in);
+                      return true;
+                    });
+    });
+    const ssize_t ret = op();
+    const int err = errno;
+    const uint64_t stop = 1;
+    EXPECT_THAT(RetryEINTR(write)(stop_fd.get(), &stop, sizeof(stop)),
+                SyscallSucceedsWithValue(sizeof(stop)));
+    server.Join();
+    errno = err;
+    return ret;
+  }
+
   FileDescriptor fd_;
   TempPath mount_point_;
   Cleanup mount_;
 };
+
+// If the payload of a reply cannot be read, the reply fails, and so does the
+// request that it is for.
+TEST_F(FuseServerTest, UnreadableReplyFailsRequest) {
+  const DisableSave ds;
+  const Mapping unreadable =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+
+  std::unique_ptr<FuseClient> client;
+  uint64_t unique;
+  ASSERT_NO_FATAL_FAILURE(StartStatAndReadRequest(&client, &unique));
+
+  EXPECT_THAT(FuseWriteReply(fd_.get(), unique, unreadable.ptr(),
+                             sizeof(fuse_attr_out)),
+              PosixErrorIs(EFAULT, ::testing::_));
+  EXPECT_EQ(client->Wait(), EIO);
+}
+
+// The error in a reply is 0 or a negated error number. Another value is not a
+// reply to the request.
+TEST_F(FuseServerTest, InvalidReplyError) {
+  const DisableSave ds;
+  std::unique_ptr<FuseClient> client;
+  uint64_t unique;
+  ASSERT_NO_FATAL_FAILURE(StartStatAndReadRequest(&client, &unique));
+
+  // ReplyError negates its argument.
+  for (const int err : {-1, 512}) {
+    EXPECT_THAT(ReplyError(fd_.get(), unique, err),
+                PosixErrorIs(EINVAL, ::testing::_));
+  }
+  // A message with ID 0 is a notification, which has its type in the error
+  // field. gVisor does not support notifications.
+  if (IsRunningOnGvisor()) {
+    EXPECT_THAT(ReplyError(fd_.get(), /*unique=*/0, -FUSE_NOTIFY_INVAL_INODE),
+                PosixErrorIs(ENOENT, ::testing::_));
+  }
+  ASSERT_NO_FATAL_FAILURE(ReplyGetattr(fd_.get(), unique));
+  EXPECT_EQ(client->Wait(), 0);
+}
+
+// The target of a symbolic link must be shorter than a page.
+TEST_F(FuseServerTest, ReadlinkTargetIsLimited) {
+  const DisableSave ds;
+  const std::string target(kPageSize, 'a');
+  const std::string link = JoinPath(mount_point_.path(), "link");
+  std::vector<char> buf(target.size());
+
+  EXPECT_THAT(
+      CallWithServer(
+          [&](int fd, const fuse_in_header& in) {
+            if (in.opcode == FUSE_LOOKUP) {
+              fuse_entry_out out = {};
+              out.nodeid = 2;
+              out.entry_valid = 1000;
+              out.attr_valid = 1000;
+              out.attr.ino = out.nodeid;
+              out.attr.mode = S_IFLNK | 0777;
+              out.attr.nlink = 1;
+              FuseRespond(fd, in.unique, &out, sizeof(out));
+            } else if (in.opcode == FUSE_READLINK) {
+              const PosixError err =
+                  FuseWriteReply(fd, in.unique, target.data(), target.size());
+              // gVisor accepts the reply and then fails the request.
+              if (!IsRunningOnGvisor()) {
+                EXPECT_THAT(err, PosixErrorIs(EINVAL, ::testing::_));
+              } else {
+                EXPECT_NO_ERRNO(err);
+              }
+            } else if (in.opcode == FUSE_GETATTR && in.nodeid == FUSE_ROOT_ID) {
+              ReplyGetattr(fd, in.unique);
+            } else {
+              FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+            }
+          },
+          [&] { return readlink(link.c_str(), buf.data(), buf.size()); }),
+      SyscallFailsWithErrno(EIO));
+}
+
+// The server cannot reply to a request that it has not read.
+TEST_F(FuseServerTest, ReplyBeforeRead) {
+  const DisableSave ds;
+  std::unique_ptr<FuseClient> client;
+  uint64_t unique;
+  ASSERT_NO_FATAL_FAILURE(StartStatAndReadRequest(&client, &unique));
+  ASSERT_NO_FATAL_FAILURE(ReplyGetattr(fd_.get(), unique));
+  ASSERT_EQ(client->Wait(), 0);
+
+  client = StartClient(FuseClient::Op::kStat);
+  ASSERT_NO_FATAL_FAILURE(WaitForFuseRequest(fd_.get()));
+  // gVisor gives consecutive requests consecutive even IDs.
+  EXPECT_THAT(ReplyError(fd_.get(), unique + 2, EPERM),
+              PosixErrorIs(ENOENT, ::testing::_));
+
+  FuseRequest req;
+  ASSERT_NO_FATAL_FAILURE(ReadFuseRequest(fd_.get(), &req));
+  ASSERT_EQ(req.hdr()->opcode, FUSE_GETATTR);
+  if (IsRunningOnGvisor()) {
+    EXPECT_EQ(req.hdr()->unique, unique + 2);
+  }
+  ASSERT_NO_FATAL_FAILURE(ReplyGetattr(fd_.get(), req.hdr()->unique));
+  EXPECT_EQ(client->Wait(), 0);
+}
+
+// If the payload of the FUSE_INIT reply cannot be read, requests fail instead
+// of waiting for another reply.
+TEST(FuseTest, UnreadableInitReply) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  const DisableSave ds;
+  const Mapping unreadable =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+  const TempPath mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const auto mount_opts =
+      absl::StrFormat("fd=%d,user_id=0,group_id=0,rootmode=40000", fd.get());
+  const Cleanup mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("fuse", mount_point.path(), "fuse", MS_NODEV | MS_NOSUID,
+            mount_opts, /*umountflags=*/0));
+
+  FuseRequest req;
+  ASSERT_NO_FATAL_FAILURE(ReadFuseRequest(fd.get(), &req));
+  ASSERT_EQ(req.hdr()->opcode, FUSE_INIT);
+  EXPECT_THAT(FuseWriteReply(fd.get(), req.hdr()->unique, unreadable.ptr(),
+                             sizeof(fuse_init_out)),
+              PosixErrorIs(EFAULT, ::testing::_));
+
+  FuseClient client(mount_point.path(), FuseClient::Op::kStatfs);
+  EXPECT_EQ(client.Wait(), ECONNREFUSED);
+}
+
+struct XattrOp {
+  std::string name;
+  uint32_t opcode;
+  ssize_t (*call)(const char* path, void* buf, size_t size);
+  // The largest value or list that the system call returns.
+  uint32_t max_size;
+};
+
+class FuseXattrTest : public FuseServerTest,
+                      public ::testing::WithParamInterface<XattrOp> {
+ protected:
+  // Calls the operation with a buffer of size bytes, or without a buffer if
+  // size is 0. respond replies to the request, given the FUSE device and the
+  // unique ID of the request. Returns the result of the operation, and leaves
+  // its error in errno.
+  ssize_t Call(size_t size, std::function<void(int, uint64_t)> respond) {
+    std::vector<char> buf(size);
+    return CallWithServer(
+        [&](int fd, const fuse_in_header& in) {
+          if (in.opcode == GetParam().opcode) {
+            respond(fd, in.unique);
+          } else if (in.opcode == FUSE_GETATTR) {
+            ReplyGetattr(fd, in.unique);
+          } else {
+            FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+          }
+        },
+        [&] {
+          return GetParam().call(mount_point_.path().c_str(),
+                                 size == 0 ? nullptr : buf.data(), size);
+        });
+  }
+
+  const DisableSave ds_;
+};
+
+// The size that the server reports is limited to the largest size that the
+// system call can return.
+TEST_P(FuseXattrTest, SizeQueryIsLimited) {
+  EXPECT_THAT(
+      Call(/*size=*/0,
+           [](int fd, uint64_t unique) {
+             const fuse_getxattr_out out = {.size = GetParam().max_size + 1};
+             FuseRespond(fd, unique, &out, sizeof(out));
+           }),
+      SyscallSucceedsWithValue(GetParam().max_size));
+}
+
+// A reply that is longer than the buffer of the caller is an error of the
+// server. It is not ERANGE, which tells the caller to use a larger buffer.
+TEST_P(FuseXattrTest, ReplyLongerThanBuffer) {
+  constexpr absl::string_view kReply("a\0b\0", 4);
+  EXPECT_THAT(Call(kReply.size() - 1,
+                   [&](int fd, uint64_t unique) {
+                     const PosixError err = FuseWriteReply(
+                         fd, unique, kReply.data(), kReply.size());
+                     // gVisor accepts the reply and then fails the request.
+                     if (!IsRunningOnGvisor()) {
+                       EXPECT_THAT(err, PosixErrorIs(EINVAL, ::testing::_));
+                     } else {
+                       EXPECT_NO_ERRNO(err);
+                     }
+                   }),
+              SyscallFailsWithErrno(EIO));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    AllOps, FuseXattrTest,
+    ::testing::Values(
+        XattrOp{
+            .name = "getxattr",
+            .opcode = FUSE_GETXATTR,
+            .call =
+                +[](const char* path, void* buf, size_t size) {
+                  return getxattr(path, "user.test", buf, size);
+                },
+            .max_size = XATTR_SIZE_MAX,
+        },
+        XattrOp{
+            .name = "listxattr",
+            .opcode = FUSE_LISTXATTR,
+            .call =
+                +[](const char* path, void* buf, size_t size) {
+                  return listxattr(path, static_cast<char*>(buf), size);
+                },
+            .max_size = XATTR_LIST_MAX,
+        }),
+    [](const ::testing::TestParamInfo<XattrOp>& info) {
+      return info.param.name;
+    });
 
 class FuseInterruptTest : public FuseServerTest {
  protected:

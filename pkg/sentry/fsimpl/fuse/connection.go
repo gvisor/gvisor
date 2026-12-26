@@ -78,6 +78,8 @@ func (dc *deviceConn) call(ctx context.Context, r *Request) (*Response, error) {
 func (dc *deviceConn) release(ctx context.Context) {}
 
 // interrupt implements fuseConn.interrupt.
+//
+// +checklocksexclude:dc.conn.mu
 func (dc *deviceConn) interrupt(fut *futureResponse) {
 	conn := dc.conn
 	conn.mu.Lock()
@@ -199,7 +201,7 @@ type connection struct {
 	// +checklocks:mu
 	connected bool
 
-	// connInitError if FUSE_INIT encountered error (major version mismatch).
+	// connInitError if FUSE_INIT failed, or its reply was not valid.
 	// Only set in INIT.
 	//
 	// +checklocks:mu
@@ -393,7 +395,7 @@ func (conn *connection) loadInitializedChan(_ goContext.Context, closed bool) {
 
 // newFUSEConnection creates a FUSE connection to fuseFD.
 // +checklocks:fuseFD.mu
-func newFUSEConnection(_ context.Context, fuseFD *DeviceFD, opts *filesystemOptions) (*connection, error) {
+func newFUSEConnection(_ context.Context, fuseFD *DeviceFD, opts *filesystemOptions) *connection {
 	// Mark the device as ready so it can be used.
 	// FIXME(gvisor.dev/issue/4813): fuseFD's fields are accessed without
 	// synchronization and without checking if fuseFD has already been used to
@@ -404,7 +406,7 @@ func newFUSEConnection(_ context.Context, fuseFD *DeviceFD, opts *filesystemOpti
 
 // newFUSEConnectionOpts creates a FUSE connection with the given options.
 // This is used by both the DeviceFD path and the host FD passthrough path.
-func newFUSEConnectionOpts(opts *filesystemOptions) (*connection, error) {
+func newFUSEConnectionOpts(opts *filesystemOptions) *connection {
 	conn := &connection{
 		completions:              make(map[linux.FUSEOpID]*futureResponse),
 		fullQueueCh:              make(chan struct{}, opts.maxActiveRequests),
@@ -418,7 +420,7 @@ func newFUSEConnectionOpts(opts *filesystemOptions) (*connection, error) {
 	}
 	conn.fuseConn = &deviceConn{conn: conn}
 	conn.InitRefs()
-	return conn, nil
+	return conn
 }
 
 func (conn *connection) DecRef(ctx context.Context) {
@@ -484,13 +486,36 @@ func (conn *connection) Call(ctx context.Context, r *Request) (*Response, error)
 func (conn *connection) callFuture(ctx context.Context, r *Request) (*futureResponse, error) {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
+	return conn.callFutureLocked(ctx, r)
+}
 
-	// Is the queue full?
+// callFutureLocked is like callFuture. It can release and reacquire conn.mu.
+//
+// +checklocks:conn.mu
+func (conn *connection) callFutureLocked(ctx context.Context, r *Request) (*futureResponse, error) {
+	fut, err := conn.registerLocked(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	conn.queue.PushBack(r)
+
+	// Signal the readers that there is something to read.
+	conn.waitQueue.Notify(waiter.ReadableEvents)
+
+	return fut, nil
+}
+
+// registerLocked waits until r can become an active request, and returns the
+// future response for it. It can release and reacquire conn.mu.
+//
+// +checklocks:conn.mu
+func (conn *connection) registerLocked(ctx context.Context, r *Request) (*futureResponse, error) {
+	// Are there too many active requests?
 	//
-	// We must busy wait here until the request can be queued. We don't
-	// block on the fd.fullQueueCh with a lock - so after being signalled,
+	// We must busy wait here until the request can be registered. We don't
+	// block on conn.fullQueueCh with a lock - so after being signalled,
 	// before we acquire the lock, it is possible that a barging task enters
-	// and queues a request. As a result, upon acquiring the lock we must
+	// and registers a request. As a result, upon acquiring the lock we must
 	// again check if the room is available.
 	//
 	// This can potentially starve a request forever but this can only happen
@@ -500,8 +525,8 @@ func (conn *connection) callFuture(ctx context.Context, r *Request) (*futureResp
 	// Forced requests (e.g. FUSE_FLUSH and FUSE_RELEASE, which
 	// must reach the server even if the calling task is killed) aren't
 	// subject to this limit.
-	for !r.force && conn.numActiveRequests >= conn.maxActiveRequests {
-		log.Infof("Blocking request %v from being queued. Too many active requests: %v",
+	for conn.connected && !r.force && conn.numActiveRequests >= conn.maxActiveRequests {
+		log.Infof("Blocking request %v from being sent. Too many active requests: %v",
 			r.id, conn.numActiveRequests)
 		conn.mu.Unlock()
 		err := blockKillable(ctx, conn.fullQueueCh)
@@ -511,13 +536,6 @@ func (conn *connection) callFuture(ctx context.Context, r *Request) (*futureResp
 		}
 	}
 
-	return conn.callFutureLocked(r)
-}
-
-// callFutureLocked makes a request to the server and returns a future response.
-//
-// +checklocks:conn.mu
-func (conn *connection) callFutureLocked(r *Request) (*futureResponse, error) {
 	// Check connected again holding conn.mu.
 	if !conn.connected {
 		// we checked connected before,
@@ -525,14 +543,9 @@ func (conn *connection) callFutureLocked(r *Request) (*futureResponse, error) {
 		return nil, linuxerr.ECONNABORTED
 	}
 
-	conn.queue.PushBack(r)
 	conn.numActiveRequests++
 	fut := newFutureResponse(r)
 	conn.completions[r.id] = fut
-
-	// Signal the readers that there is something to read.
-	conn.waitQueue.Notify(waiter.ReadableEvents)
-
 	return fut, nil
 }
 
@@ -639,6 +652,21 @@ func (conn *connection) markInterruptedLocked(fut *futureResponse) bool {
 	return true
 }
 
+// newInterruptLocked returns a new FUSE_INTERRUPT request for fut, which stays
+// pending until fut.intrReq is cleared. It returns nil if one is pending
+// already, or if the server doesn't support interrupts.
+//
+// Preconditions: fut has been sent to the server and has not been answered.
+//
+// +checklocks:conn.mu
+func (conn *connection) newInterruptLocked(fut *futureResponse) *Request {
+	if conn.noInterrupt || fut.intrReq != nil {
+		return nil
+	}
+	fut.intrReq = newInterruptRequest(fut.unique)
+	return fut.intrReq
+}
+
 // queueInterruptLocked queues a FUSE_INTERRUPT request for fut, if one isn't
 // already queued.
 //
@@ -646,12 +674,10 @@ func (conn *connection) markInterruptedLocked(fut *futureResponse) bool {
 //
 // +checklocks:conn.mu
 func (conn *connection) queueInterruptLocked(fut *futureResponse) {
-	if conn.noInterrupt || fut.intrReq != nil {
-		return
+	if r := conn.newInterruptLocked(fut); r != nil {
+		conn.interrupts.PushBack(r)
+		conn.waitQueue.Notify(waiter.ReadableEvents)
 	}
-	fut.intrReq = newInterruptRequest(fut.unique)
-	conn.interrupts.PushBack(fut.intrReq)
-	conn.waitQueue.Notify(waiter.ReadableEvents)
 }
 
 // handleInterruptReplyLocked processes the FUSE server's reply to a
@@ -848,27 +874,33 @@ func (conn *connection) write(ctx context.Context, src usermem.IOSequence) (int6
 	}
 
 	fut, ok := conn.completions[hdr.Unique]
-	if !ok {
-		// Server sent us a response for a request we never sent, or for which
+	if !ok || !fut.sent {
+		// Server sent us a response for a request it has not read, or for which
 		// we already received a reply, or which was abandoned (e.g. aborted).
 		// As in Linux, return ENOENT, which FUSE servers expect in this case.
 		return 0, linuxerr.ENOENT
 	}
-	delete(conn.completions, hdr.Unique)
+	if !validReplyError(hdr.Error) {
+		return 0, linuxerr.EINVAL
+	}
 
-	// Copy over the header into the future response. The rest of the payload
-	// will be copied over to the FR's data in the next iteration.
-	fut.hdr = &hdr
-	fut.data = make([]byte, fut.hdr.Len)
-	copy(fut.data, conn.writeBuf[:])
-	if fut.hdr.Len > uint32(len(conn.writeBuf)) {
+	data := make([]byte, hdr.Len)
+	copy(data, conn.writeBuf[:])
+	if hdr.Len > uint32(len(conn.writeBuf)) {
 		src = src.DropFirst(len(conn.writeBuf))
-		n2, err := src.CopyIn(ctx, fut.data[len(conn.writeBuf):])
+		n2, err := src.CopyIn(ctx, data[len(conn.writeBuf):])
 		if err != nil {
+			// The server cannot reply again, so fail the request.
+			if err := conn.sendError(ctx, -int32(unix.EIO), hdr.Unique); err != nil {
+				log.Infof("fusefs: failed to process unreadable reply to request %d: %v", hdr.Unique, err)
+			}
 			return 0, err
 		}
 		n += n2
 	}
+	delete(conn.completions, hdr.Unique)
+	fut.hdr = &hdr
+	fut.data = data
 	if err := conn.sendResponse(ctx, fut); err != nil {
 		return 0, err
 	}

@@ -185,12 +185,9 @@ type futureResponse struct {
 	interrupted bool
 
 	// intrReq is the FUSE_INTERRUPT request for this request, if one is
-	// queued in connection.interrupts and has not been read by the server.
+	// pending: it waits in connection.interrupts for the server to read it, or
+	// for hostConnection.sendInterrupt to write it.
 	intrReq *Request
-
-	// buf is a fixed-size buffer for response data. The host connection
-	// path slices data from this buffer to avoid a per-response allocation.
-	buf [linux.FUSE_MIN_READ_BUFFER]byte
 }
 
 // newFutureResponse creates a future response to a FUSE request.
@@ -235,6 +232,12 @@ type Response struct {
 	opcode linux.FUSEOpcode
 	hdr    linux.FUSEHeaderOut
 	data   []byte
+}
+
+// validReplyError returns true if errno is 0 or a negated error number that a
+// server can send.
+func validReplyError(errno int32) bool {
+	return errno <= 0 && errno > -512
 }
 
 // Error returns the error of the FUSE call.

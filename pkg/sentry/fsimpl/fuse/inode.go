@@ -21,6 +21,7 @@ import (
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
@@ -870,7 +871,11 @@ func (i *inode) Readlink(ctx context.Context, mnt *vfs.Mount) (string, error) {
 		if err := res.Error(); err != nil {
 			return "", err
 		}
-		i.link = string(res.data[res.hdr.SizeBytes():])
+		link := res.data[res.hdr.SizeBytes():]
+		if len(link) >= int(hostarch.PageSize) {
+			return "", linuxerr.EIO
+		}
+		i.link = string(link)
 		if !mnt.Options().ReadOnly {
 			i.attrTime = ktime.ZeroTime
 		}
@@ -963,6 +968,39 @@ func (i *inode) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *auth.Cre
 	return i.setAttr(ctx, fs, creds, opts, fhOptions{useFh: false})
 }
 
+// readXattrs makes the FUSE_GETXATTR or FUSE_LISTXATTR request in, which asks
+// for at most size bytes, and returns the bytes in the reply. If size is 0, the
+// server replies with only the number of bytes that it has, and readXattrs
+// returns that number of zero bytes, up to maxSize.
+func (i *inode) readXattrs(
+	ctx context.Context,
+	opcode linux.FUSEOpcode,
+	in marshal.Marshallable,
+	size uint64,
+	maxSize uint32,
+) ([]byte, error) {
+	res, err := i.callRaw(ctx, opcode, in)
+	if err != nil {
+		return nil, err
+	}
+	if err := res.Error(); err != nil {
+		return nil, err
+	}
+
+	if size == 0 {
+		var out linux.FUSEGetXattrOut
+		if err := res.UnmarshalPayload(&out); err != nil {
+			return nil, err
+		}
+		return make([]byte, min(out.Size, maxSize)), nil
+	}
+
+	if uint64(res.DataLen()) > size {
+		return nil, linuxerr.EIO
+	}
+	return res.data[res.hdr.SizeBytes():], nil
+}
+
 // GetXattr implements kernfs.InodeWithXattrs.GetXattr.
 func (i *inode) GetXattr(ctx context.Context, opts vfs.GetXattrOptions) (string, error) {
 	in := linux.FUSEGetXattrIn{
@@ -971,28 +1009,8 @@ func (i *inode) GetXattr(ctx context.Context, opts vfs.GetXattrOptions) (string,
 		},
 		Name: linux.CString(opts.Name),
 	}
-
-	res, err := i.callRaw(ctx, linux.FUSE_GETXATTR, &in)
-	if err != nil {
-		return "", err
-	}
-	if err := res.Error(); err != nil {
-		return "", err
-	}
-
-	if opts.Size == 0 {
-		var out linux.FUSEGetXattrOut
-		if err := res.UnmarshalPayload(&out); err != nil {
-			return "", err
-		}
-		return string(make([]byte, out.Size)), nil
-	}
-
-	if len(res.data) <= res.hdr.SizeBytes() {
-		return "", nil
-	}
-
-	return string(res.data[res.hdr.SizeBytes():]), nil
+	value, err := i.readXattrs(ctx, linux.FUSE_GETXATTR, &in, opts.Size, linux.XATTR_SIZE_MAX)
+	return string(value), err
 }
 
 // SetXattr implements kernfs.InodeWithXattrs.SetXattr.
@@ -1011,39 +1029,21 @@ func (i *inode) SetXattr(ctx context.Context, opts vfs.SetXattrOptions) error {
 
 // ListXattr implements kernfs.InodeWithXattrs.ListXattr.
 func (i *inode) ListXattr(ctx context.Context, size uint64) ([]string, error) {
+	size = min(size, linux.XATTR_LIST_MAX)
 	in := linux.FUSEGetXattrHdr{
 		Size: uint32(size),
 	}
 
-	res, err := i.callRaw(ctx, linux.FUSE_LISTXATTR, &in)
+	payload, err := i.readXattrs(ctx, linux.FUSE_LISTXATTR, &in, size, linux.XATTR_LIST_MAX)
 	if err != nil {
 		return nil, err
 	}
-	if err := res.Error(); err != nil {
-		return nil, err
-	}
-
 	if size == 0 {
-		var out linux.FUSEGetXattrOut
-		if err := res.UnmarshalPayload(&out); err != nil {
-			return nil, err
-		}
-		if out.Size == 0 {
+		if len(payload) == 0 {
 			return nil, nil
 		}
-		if out.Size > linux.XATTR_LIST_MAX {
-			return nil, linuxerr.E2BIG
-		}
-		return []string{string(make([]byte, out.Size-1))}, nil
-	}
-
-	if len(res.data) <= res.hdr.SizeBytes() {
-		return nil, nil
-	}
-
-	payload := res.data[res.hdr.SizeBytes():]
-	if len(payload) > linux.XATTR_LIST_MAX {
-		return nil, linuxerr.E2BIG
+		// The caller adds a terminating zero byte to each name.
+		return []string{string(payload[:len(payload)-1])}, nil
 	}
 
 	var names []string

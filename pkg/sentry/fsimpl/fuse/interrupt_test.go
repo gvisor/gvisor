@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -27,11 +28,7 @@ import (
 // newBareConnection returns a connection that isn't attached to a device.
 func newBareConnection(t *testing.T) *connection {
 	t.Helper()
-	conn, err := newFUSEConnectionOpts(&filesystemOptions{maxActiveRequests: 10})
-	if err != nil {
-		t.Fatalf("newFUSEConnectionOpts: %v", err)
-	}
-	return conn
+	return newFUSEConnectionOpts(&filesystemOptions{maxActiveRequests: 10})
 }
 
 func newTestRequest(conn *connection, opcode linux.FUSEOpcode) *Request {
@@ -46,7 +43,7 @@ func newQueuedRequest(t *testing.T, conn *connection, opcode linux.FUSEOpcode) (
 	r := newTestRequest(conn, opcode)
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	fut, err := conn.callFutureLocked(r)
+	fut, err := conn.callFutureLocked(context.Background(), r)
 	if err != nil {
 		t.Fatalf("callFutureLocked: %v", err)
 	}
