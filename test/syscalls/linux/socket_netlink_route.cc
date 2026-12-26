@@ -1314,6 +1314,66 @@ TEST(NetlinkRouteTest, LinkedToNetns) {
                                    /*prefixlen=*/24, &addr, sizeof(addr)));
 }
 
+// Check the source address of a socket that is not bound and sends to an
+// address in 127.0.0.0/8, when the loopback interface has other addresses than
+// 127.0.0.1/8.
+TEST(NetlinkRouteTest, LoopbackSourceAddr) {
+  SKIP_IF(IsRunningWithHostinet());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  // Don't do cooperative save/restore because netstack state is not restored.
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
+  FileDescriptor nlsk =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  auto expect_source = [](const char* destination, const char* source) {
+    SCOPED_TRACE(destination);
+    const FileDescriptor s =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(1);
+    ASSERT_EQ(inet_pton(AF_INET, destination, &addr.sin_addr), 1);
+    ASSERT_THAT(connect(s.get(), AsSockAddr(&addr), sizeof(addr)),
+                SyscallSucceeds());
+    socklen_t addrlen = sizeof(addr);
+    ASSERT_THAT(getsockname(s.get(), AsSockAddr(&addr), &addrlen),
+                SyscallSucceeds());
+    char buf[INET_ADDRSTRLEN];
+    EXPECT_STREQ(inet_ntop(AF_INET, &addr.sin_addr, buf, sizeof(buf)), source);
+  };
+  expect_source("127.0.0.1", "127.0.0.1");
+  expect_source("127.0.0.2", "127.0.0.1");
+
+  // An assigned address is its own source.
+  in_addr addr;
+  ASSERT_EQ(inet_pton(AF_INET, "127.0.0.2", &addr), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(nlsk, lo.index, AF_INET, /*prefixlen=*/32,
+                                   &addr, sizeof(addr)));
+  expect_source("127.0.0.2", "127.0.0.2");
+  expect_source("127.0.0.3", "127.0.0.1");
+
+  // Without 127.0.0.1, another address is the source for the range.
+  ASSERT_EQ(inet_pton(AF_INET, "127.0.0.1", &addr), 1);
+  ASSERT_NO_ERRNO(LinkDelLocalAddr(nlsk, lo.index, AF_INET, /*prefixlen=*/8,
+                                   &addr, sizeof(addr)));
+  ASSERT_EQ(inet_pton(AF_INET, "127.0.0.5", &addr), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(nlsk, lo.index, AF_INET, /*prefixlen=*/8,
+                                   &addr, sizeof(addr)));
+  expect_source("127.0.0.3", "127.0.0.5");
+  expect_source("127.0.0.5", "127.0.0.5");
+}
+
 // GetRouteDump tests a RTM_GETROUTE + NLM_F_DUMP request.
 TEST(NetlinkRouteTest, GetRouteDump) {
   FileDescriptor fd =
