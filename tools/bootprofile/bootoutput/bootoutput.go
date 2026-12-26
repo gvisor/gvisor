@@ -59,6 +59,16 @@ func GoferProfile(sentryPath, cid string) string {
 
 // LINT.ThenChange(../../../runsc/profile/profile.go)
 
+// LINT.IfChange
+
+// GoferTimeline returns the path of the startup timeline that the gofer of
+// container cid writes when the Sentry writes its timeline to sentryPath.
+func GoferTimeline(sentryPath, cid string) string {
+	return sentryPath + ".gofer." + cid
+}
+
+// LINT.ThenChange(../../../runsc/container/container.go)
+
 // Flags is the content of FlagsFile.
 type Flags struct {
 	// Variant is the sandbox configuration label, such as "systrap_overlay".
@@ -82,6 +92,9 @@ type Timeline struct {
 	// Sentry is the startup timeline that `runsc boot` wrote to
 	// --boot-times-log.
 	Sentry *timing.ExportedTimeline `json:"timeline"`
+	// Gofer is the startup timeline that the gofer wrote to GoferTimeline. It
+	// shows how the gofer installed its seccomp filter.
+	Gofer *timing.ExportedTimeline `json:"gofer_timeline,omitempty"`
 }
 
 // Validate checks that t has all host times and a complete Sentry timeline

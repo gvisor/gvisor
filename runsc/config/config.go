@@ -244,6 +244,8 @@ type Config struct {
 
 	// BootTimesLog is the file to which the startup timeline of the sandbox
 	// (see timing.Timer.Export) is written, as JSON, when the sandbox starts.
+	// Each container's gofer writes its own timeline to BootTimesLog +
+	// ".gofer." + the container ID.
 	BootTimesLog string `flag:"boot-times-log"`
 
 	// ProfilingMetrics is a comma separated list of metric names which are

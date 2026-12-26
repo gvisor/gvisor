@@ -638,11 +638,16 @@ func bootMinimal(tb testing.TB, conf config.Config, root string, opts bootOpts) 
 	if err != nil {
 		tb.Fatalf("ReadExportedTimeline: %v", err)
 	}
+	goferTL, err := timing.ReadExportedTimeline(bootoutput.GoferTimeline(conf.BootTimesLog, cid))
+	if err != nil {
+		tb.Fatalf("reading the gofer startup timeline: %v", err)
+	}
 	res := &bootoutput.Timeline{
 		CreateExecStart: createExecStart,
 		StartExecStart:  startExecStart,
 		StartExecEnd:    startExecEnd,
 		Sentry:          tl,
+		Gofer:           goferTL,
 	}
 	if err := res.Validate(); err != nil {
 		tb.Fatal(err)

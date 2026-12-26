@@ -38,5 +38,5 @@ const (
 
 // Install installs seccomp filters.
 func Install(opt Options) error {
-	return goferfilter.Install(opt, GetPrecompiled, ListPrecompiled)
+	return goferfilter.Install(opt, GetPrecompiled, ListPrecompiled, nil /* timer */)
 }

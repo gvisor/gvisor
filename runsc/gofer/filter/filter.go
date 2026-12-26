@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
+	"gvisor.dev/gvisor/pkg/timing"
 )
 
 // ***   DEBUG TIP   ***
@@ -29,6 +30,17 @@ import (
 // change this to `true` to get a panic stack trace when there is a
 // violation.
 const debugFilter = false
+
+// LINT.IfChange
+
+// These midpoints show whether the process used a precompiled seccomp
+// filter or compiled one during startup.
+const (
+	midpointPrecompiledRendered = "precompiled seccomp program rendered"
+	midpointRulesComputed       = "seccomp rules computed"
+)
+
+// LINT.ThenChange(../../boot/filter/filter.go)
 
 // SelfPIDVarName is the variable name for the current process ID used in
 // precompiled seccomp filters.
@@ -53,10 +65,14 @@ type ConfigOptions interface {
 
 // Install installs seccomp filters for a gofer process using precompiled
 // programs when available.
+//
+// timer, if non-nil, records the same filter installation midpoints as the
+// Sentry's filter.Install. It may be nil.
 func Install[Opts ConfigOptions](
 	opt Opts,
 	getPrecompiled func(string) (precompiledseccomp.Program, bool),
 	listPrecompiled func() []string,
+	timer *timing.Timer,
 ) error {
 	for _, warning := range opt.Warnings() {
 		log.Warningf("*** SECCOMP WARNING: %s", warning)
@@ -68,6 +84,7 @@ func Install[Opts ConfigOptions](
 		log.Debugf("Loaded precompiled seccomp instructions for options %v, using variables: %v", key, vars)
 		insns, err := precompiled.RenderInstructions(vars)
 		if err == nil {
+			timer.Reached(midpointPrecompiledRendered)
 			return seccomp.SetFilter(insns)
 		}
 		if !errors.Is(err, precompiledseccomp.ErrSyscallVarsNotRenderable) {
@@ -90,6 +107,7 @@ func Install[Opts ConfigOptions](
 		}
 	}
 	rules, denyRules := opt.Rules()
+	timer.Reached(midpointRulesComputed)
 	program := &seccomp.Program{
 		RuleSets: []seccomp.RuleSet{
 			{
@@ -102,5 +120,5 @@ func Install[Opts ConfigOptions](
 		},
 		Options: seccompOpts,
 	}
-	return program.Install(nil /* timer */)
+	return program.Install(timer)
 }
