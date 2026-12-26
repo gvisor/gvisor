@@ -1242,6 +1242,18 @@ const sentryExeFD = 3
 
 // LINT.ThenChange(../prewarmer/prewarmer.c)
 
+// cpuQuotaFromResources returns res's quota and period, if both are set.
+func cpuQuotaFromResources(res *specs.LinuxResources) (cpuQuota, cpuPeriod int64, ok bool) {
+	if res == nil || res.CPU == nil || res.CPU.Quota == nil || res.CPU.Period == nil {
+		return 0, 0, false
+	}
+	cpuQuota, cpuPeriod = *res.CPU.Quota, int64(*res.CPU.Period)
+	if cpuQuota <= 0 || cpuPeriod <= 0 {
+		return 0, 0, false
+	}
+	return cpuQuota, cpuPeriod, true
+}
+
 // createSandboxProcess starts the sandbox as a subprocess by running the "boot"
 // command, passing in the bundle dir.
 func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
@@ -1906,7 +1918,13 @@ func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFr
 			return 0, 0, 0, fmt.Errorf("getting raw cpu period from cgroups: %v", err)
 		}
 	}
-	if cpuNumFromQuota && cpuQuota > 0 && cpuPeriod > 0 {
+	return limitCPUNumByQuota(cpuNum, cpuQuota, cpuPeriod, cpuNumFromQuota), cpuQuota, cpuPeriod, nil
+}
+
+// limitCPUNumByQuota lowers cpuNum to what the quota allows. Boot and update
+// share it so they agree.
+func limitCPUNumByQuota(cpuNum int, cpuQuota, cpuPeriod int64, enabled bool) int {
+	if enabled && cpuQuota > 0 && cpuPeriod > 0 {
 		// Dropping below 2 CPUs can trigger application to disable
 		// locks that can lead do hard to debug errors, so just
 		// leaving two cores as reasonable default.
@@ -1923,7 +1941,7 @@ func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFr
 			}
 		}
 	}
-	return cpuNum, cpuQuota, cpuPeriod, nil
+	return cpuNum
 }
 
 func rootMappedInContainer(IDMap []specs.LinuxIDMapping) bool {
@@ -3041,6 +3059,35 @@ func (s *Sandbox) Resume(cid string) error {
 		return fmt.Errorf("resuming container %q: %w", cid, err)
 	}
 	return nil
+}
+
+// SetCPUCount pushes the CPU count for res into the running sentry.
+func (s *Sandbox) SetCPUCount(conf *config.Config, res *specs.LinuxResources) error {
+	cg := s.CgroupJSON.Cgroup
+	if cg == nil {
+		return nil
+	}
+	cpuNum, err := cpuNumForUpdate(cg, conf, res)
+	if err != nil {
+		return err
+	}
+	log.Debugf("Sandbox %q: setting cpu count to %d", s.ID, cpuNum)
+	args := &sentryapi.SetCPUCountArgs{NumCPU: int32(cpuNum)}
+	if err := s.call(sentryapi.ContMgrSetCPUCount, args, nil); err != nil {
+		return fmt.Errorf("setting cpu count: %w", err)
+	}
+	return nil
+}
+
+// cpuNumForUpdate prefers res's quota over cg's: with pod-level resources the
+// quota is on the pod cgroup and cg has none.
+func cpuNumForUpdate(cg cgroup.Cgroup, conf *config.Config, res *specs.LinuxResources) (int, error) {
+	cpuQuota, cpuPeriod, ok := cpuQuotaFromResources(res)
+	if !ok {
+		cpuNum, _, _, err := calculateCPUNum(cg, cgroupCPUNum(cg), nil, conf.CPUNumFromQuota)
+		return cpuNum, err
+	}
+	return limitCPUNumByQuota(cgroupCPUNum(cg), cpuQuota, cpuPeriod, conf.CPUNumFromQuota), nil
 }
 
 // Usage sends the collect call for a container in the sandbox.

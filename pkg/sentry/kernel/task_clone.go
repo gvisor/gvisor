@@ -330,6 +330,8 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	}
 
 	numaPolicy, numaNodeMask := t.NumaPolicy()
+	// Read together so a concurrent grow can't pin a stale mask.
+	cpuMask, cpuMaskPinned := t.cpuMaskState()
 	cfg := &TaskConfig{
 		Kernel:           t.k,
 		ThreadGroup:      tg,
@@ -345,7 +347,8 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		NumaPolicy:       numaPolicy,
 		NumaNodeMask:     numaNodeMask,
 		NetworkNamespace: netns,
-		AllowedCPUMask:   t.CPUMask(),
+		AllowedCPUMask:   cpuMask,
+		CPUMaskPinned:    cpuMaskPinned,
 		UTSNamespace:     utsns,
 		IPCNamespace:     ipcns,
 		CgroupNamespace:  cgroupns,
