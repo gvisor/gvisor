@@ -602,9 +602,6 @@ func (t *Task) sendSignalTimerLocked(info *linux.SignalInfo, group bool, forced 
 			return linuxerr.EAGAIN
 		}
 		t.Debugf("Discarding duplicate signal %d", sig)
-		if timer != nil {
-			timer.signalRejectedLocked()
-		}
 		return nil
 	}
 
