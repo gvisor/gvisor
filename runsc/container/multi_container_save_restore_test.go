@@ -2798,11 +2798,30 @@ fi
 			SaveRestoreExecTimeout:     controlapi.DefaultSaveRestoreExecTimeout,
 			SaveRestoreExecContainerID: live.ID,
 		}
-		if err := sb.Checkpoint(conf, checkpointDir(t), opts); err == nil {
+		ckptErr := sb.Checkpoint(conf, checkpointDir(t), opts)
+		if ckptErr == nil {
 			t.Fatalf("Checkpoint() when retained subcontainer exited during pre-save succeeded, want error")
 		}
-		if err := <-waitDone; err != nil {
-			t.Fatal(err)
+		if _, statErr := os.Stat(exitTrigger); errors.Is(statErr, os.ErrNotExist) {
+			_ = os.WriteFile(exitTrigger, []byte("abort\n"), 0666)
+			select {
+			case <-waitDone:
+			case <-time.After(10 * time.Second):
+			}
+			t.Fatalf("save hook did not trigger retained subcontainer exit; checkpoint failed early: %v", ckptErr)
+		}
+		select {
+		case err := <-waitDone:
+			if err != nil {
+				t.Fatalf("wait for retained subcontainer failed (checkpoint err: %v): %v", ckptErr, err)
+			}
+		case <-time.After(10 * time.Second):
+			_ = os.WriteFile(exitTrigger, []byte("timeout\n"), 0666)
+			select {
+			case <-waitDone:
+			case <-time.After(5 * time.Second):
+			}
+			t.Fatalf("timed out waiting for retained subcontainer exit (checkpoint err: %v)", ckptErr)
 		}
 
 		// BeforeSave rejected under pause after the save hook ran, so rollback

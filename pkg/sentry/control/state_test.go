@@ -202,4 +202,69 @@ func TestSaveBeforeSaveFailureUndoesPreSave(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("nested_pause_defers_cuda_to_post_resume", func(t *testing.T) {
+		k, err := testutil.Boot()
+		if err != nil {
+			t.Fatalf("testutil.Boot() failed: %v", err)
+		}
+		defer k.Timekeeper().Destroy()
+		k.GlobalInit().Release(k.SupervisorContext())
+		k.TestOnlySetGlobalInit(nil)
+		w := watchdog.New(k, watchdog.Opts{TaskTimeout: time.Minute})
+		defer w.Stop()
+
+		statePath := filepath.Join(t.TempDir(), "checkpoint.img")
+		outFile, err := os.Create(statePath)
+		if err != nil {
+			t.Fatalf("os.Create(%s) failed: %v", statePath, err)
+		}
+		defer outFile.Close()
+
+		opts := &controlapi.SaveOpts{
+			FilePayload: urpc.FilePayload{
+				Files: []*os.File{outFile},
+			},
+			Resume:             false,
+			CudaCheckpointPath: "/bin/true",
+		}
+		saveOpts, err := ConvertToStateSaveOpts(opts)
+		if err != nil {
+			t.Fatalf("ConvertToStateSaveOpts() failed: %v", err)
+		}
+		defer saveOpts.Close()
+
+		wantErr := errors.New("rejected while double paused")
+		saveOpts.BeforeSave = func() error {
+			k.Pause()
+			k.Pause()
+			return wantErr
+		}
+
+		err = Save(k, w, saveOpts, &opts.ExecOpts)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Save() = %v, want %v", err, wantErr)
+		}
+		if !k.IsPaused() {
+			t.Fatalf("IsPaused() after rejected save = false, want true")
+		}
+
+		// First resume leaves one pause held; CUDA cleanup must stay deferred.
+		k.Unpause()
+		if err := PostResume(k, nil /* timeline */); err != nil {
+			t.Fatalf("intermediate PostResume() failed: %v", err)
+		}
+		if !k.IsPaused() {
+			t.Fatalf("IsPaused() after first Unpause = false, want true")
+		}
+
+		// Final resume unpauses completely and cleans up deferred CUDA state.
+		k.Unpause()
+		if err := PostResume(k, nil /* timeline */); err != nil {
+			t.Fatalf("final PostResume() failed: %v", err)
+		}
+		if got := k.PopCheckpointState(cudaCheckpointPathKey); got != nil {
+			t.Errorf("PopCheckpointState(cudaCheckpointPathKey) after final PostResume = %v, want nil", got)
+		}
+	})
 }

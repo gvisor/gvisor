@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/stateipc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -52,7 +53,20 @@ const (
 	SaveRestoreExecResume SaveRestoreExecMode = "resume"
 
 	saveRestoreExecEnvVar = "GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE"
+
+	// saveRestoreExecRollbackActiveKey marks that a rejected checkpoint left a
+	// save/restore hook rollback pending across a pause so the final PostResume
+	// runs the matching resume hook once before restoring SaveRestoreExecConfig.
+	saveRestoreExecRollbackActiveKey = "save-restore-exec-rollback-active"
+
+	// saveRestoreExecRollbackPrevKey stores the non-nil SaveRestoreExecConfig to
+	// restore once a deferred save/restore hook rollback completes.
+	saveRestoreExecRollbackPrevKey = "save-restore-exec-rollback-prev"
 )
+
+// saveRestoreExecMu guards Kernel.SaveRestoreExecConfig swaps and deferred
+// rollback markers against concurrent Resume/Save calls.
+var saveRestoreExecMu sync.Mutex
 
 // ErrInvalidFiles is returned when the file payload of an RPC does not hold
 // exactly one file.
@@ -216,6 +230,22 @@ func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, exec
 	if err != nil {
 		return err
 	}
+	if ps.execDone && saveOpts.BeforeSave != nil {
+		origBeforeSave := saveOpts.BeforeSave
+		defer func() {
+			saveOpts.BeforeSave = origBeforeSave
+		}()
+		saveOpts.BeforeSave = func() error {
+			err := origBeforeSave()
+			if err != nil {
+				// Arm deferred rollback while Save still holds the kernel paused so a
+				// concurrent Resume racing with Save's unpause cannot run the hook
+				// without restoring its prior configuration.
+				ps.armDeferredExecRollback()
+			}
+			return err
+		}
+	}
 	if err := saveOpts.Save(k.SupervisorContext(), k, w); err != nil {
 		if undoErr := ps.undo(); undoErr != nil {
 			return errors.Join(err, fmt.Errorf("undoing pre-save preparation: %w", undoErr))
@@ -226,12 +256,43 @@ func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, exec
 }
 
 type preSaveState struct {
-	k              *kernel.Kernel
-	tpuDone        bool
-	execConfigured bool
-	prevExecConfig *kernel.SaveRestoreExecConfig
-	execDone       bool
-	cudaDone       bool
+	k                 *kernel.Kernel
+	tpuDone           bool
+	execConfigured    bool
+	prevExecConfig    *kernel.SaveRestoreExecConfig
+	execDone          bool
+	execRollbackArmed bool
+	cudaDone          bool
+}
+
+func (ps *preSaveState) armDeferredExecRollback() {
+	if !ps.execDone || ps.execRollbackArmed {
+		return
+	}
+	saveRestoreExecMu.Lock()
+	if ps.prevExecConfig != nil {
+		ps.k.AddStateToCheckpoint(saveRestoreExecRollbackPrevKey, ps.prevExecConfig)
+	} else {
+		ps.k.PopCheckpointState(saveRestoreExecRollbackPrevKey)
+	}
+	ps.k.AddStateToCheckpoint(saveRestoreExecRollbackActiveKey, true)
+	saveRestoreExecMu.Unlock()
+	ps.execRollbackArmed = true
+}
+
+func popDeferredSaveRestoreExecRollback(k *kernel.Kernel) (*kernel.SaveRestoreExecConfig, bool) {
+	saveRestoreExecMu.Lock()
+	defer saveRestoreExecMu.Unlock()
+	if k.PopCheckpointState(saveRestoreExecRollbackActiveKey) == nil {
+		return nil, false
+	}
+	var prevExecConfig *kernel.SaveRestoreExecConfig
+	if prev := k.PopCheckpointState(saveRestoreExecRollbackPrevKey); prev != nil {
+		prevExecConfig = prev.(*kernel.SaveRestoreExecConfig)
+	}
+	cfg := k.SaveRestoreExecConfig
+	k.SaveRestoreExecConfig = prevExecConfig
+	return cfg, true
 }
 
 func (ps *preSaveState) undoCuda() error {
@@ -239,17 +300,30 @@ func (ps *preSaveState) undoCuda() error {
 	if wasPaused {
 		ps.k.Unpause()
 		if ps.k.IsPaused() {
+			// External pause is nested; leave CUDA checkpoint state in place so the
+			// final PostResume reactivates CUDA once all pauses are released.
 			ps.k.Pause()
-			return fmt.Errorf("cannot undo CUDA checkpoint: kernel is double paused")
+			return nil
 		}
 		defer ps.k.Pause()
 	}
 	return postResumeCuda(ps.k, nil /* timeline */)
 }
 
-// undo reverses any preSave steps that succeeded, in reverse order.
+// undo reverses any preSave steps that succeeded, in reverse order. When an
+// external pause prevents running guest rollback hooks immediately, the pending
+// rollback state is kept so the final PostResume executes it once.
 func (ps *preSaveState) undo() error {
-	if ps == nil || ps.k.TaskSet().IsExiting() {
+	if ps == nil {
+		return nil
+	}
+	if ps.k.TaskSet().IsExiting() {
+		if ps.execRollbackArmed {
+			saveRestoreExecMu.Lock()
+			ps.k.PopCheckpointState(saveRestoreExecRollbackActiveKey)
+			ps.k.PopCheckpointState(saveRestoreExecRollbackPrevKey)
+			saveRestoreExecMu.Unlock()
+		}
 		return nil
 	}
 	var errs []error
@@ -259,19 +333,21 @@ func (ps *preSaveState) undo() error {
 		}
 	}
 	if ps.execDone {
-		if ps.k.IsPaused() {
-			errs = append(errs, fmt.Errorf("cannot run save/restore resume hook: kernel is paused"))
-		} else if err := SaveRestoreExec(ps.k, SaveRestoreExecResume); err != nil {
-			errs = append(errs, fmt.Errorf("failed to wait for save/restore binary: %w", err))
+		ps.armDeferredExecRollback()
+		if !ps.k.IsPaused() {
+			if cfg, ok := popDeferredSaveRestoreExecRollback(ps.k); ok {
+				if err := saveRestoreExecWithConfig(ps.k, cfg, SaveRestoreExecResume); err != nil {
+					errs = append(errs, fmt.Errorf("failed to wait for save/restore binary: %w", err))
+				}
+			}
 		}
-	}
-	if ps.execConfigured {
+	} else if ps.execConfigured {
+		saveRestoreExecMu.Lock()
 		ps.k.SaveRestoreExecConfig = ps.prevExecConfig
+		saveRestoreExecMu.Unlock()
 	}
-	if ps.tpuDone {
-		if ps.k.IsPaused() {
-			errs = append(errs, fmt.Errorf("cannot undo TPU checkpoint: kernel is paused"))
-		} else if err := postResumeTPU(ps.k); err != nil {
+	if ps.tpuDone && !ps.k.IsPaused() {
+		if err := postResumeTPU(ps.k); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -289,7 +365,10 @@ func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveResto
 	ps.tpuDone = tpuDone
 
 	if execOpts != nil && execOpts.Argv != "" {
+		_, _ = popDeferredSaveRestoreExecRollback(k)
+		saveRestoreExecMu.Lock()
 		ps.prevExecConfig = k.SaveRestoreExecConfig
+		saveRestoreExecMu.Unlock()
 		argv := strings.Split(execOpts.Argv, " ")
 		if err := ConfigureSaveRestoreExec(k, argv, execOpts.Timeout, execOpts.ContainerID); err != nil {
 			err = fmt.Errorf("failed to configure save/restore binary: %w", err)
@@ -340,7 +419,11 @@ func PostResume(k *kernel.Kernel, timeline *timing.Timeline) error {
 		return err
 	}
 
-	if err := SaveRestoreExec(k, SaveRestoreExecResume); err != nil {
+	if cfg, ok := popDeferredSaveRestoreExecRollback(k); ok {
+		if err := saveRestoreExecWithConfig(k, cfg, SaveRestoreExecResume); err != nil {
+			return fmt.Errorf("failed to wait for save/restore binary: %w", err)
+		}
+	} else if err := SaveRestoreExec(k, SaveRestoreExecResume); err != nil {
 		return fmt.Errorf("failed to wait for save/restore binary: %w", err)
 	}
 
@@ -367,7 +450,11 @@ func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
 		return err
 	}
 
-	if err := SaveRestoreExec(k, SaveRestoreExecRestore); err != nil {
+	if cfg, ok := popDeferredSaveRestoreExecRollback(k); ok {
+		if err := saveRestoreExecWithConfig(k, cfg, SaveRestoreExecRestore); err != nil {
+			return fmt.Errorf("failed to wait for save/restore binary: %w", err)
+		}
+	} else if err := SaveRestoreExec(k, SaveRestoreExecRestore); err != nil {
 		return fmt.Errorf("failed to wait for save/restore binary: %w", err)
 	}
 
@@ -380,13 +467,20 @@ func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
 // Precondition: The kernel should be running; k.SetSaveRestoreExecConfig should
 // be setup with an argv, otherwise this function is a no-op.
 func SaveRestoreExec(k *kernel.Kernel, mode SaveRestoreExecMode) error {
-	if k.SaveRestoreExecConfig == nil {
+	saveRestoreExecMu.Lock()
+	cfg := k.SaveRestoreExecConfig
+	saveRestoreExecMu.Unlock()
+	return saveRestoreExecWithConfig(k, cfg, mode)
+}
+
+func saveRestoreExecWithConfig(k *kernel.Kernel, cfg *kernel.SaveRestoreExecConfig, mode SaveRestoreExecMode) error {
+	if cfg == nil {
 		return nil
 	}
 
-	leader := k.SaveRestoreExecConfig.LeaderTask
-	argv := k.SaveRestoreExecConfig.Argv
-	timeout := k.SaveRestoreExecConfig.Timeout
+	leader := cfg.LeaderTask
+	argv := cfg.Argv
+	timeout := cfg.Timeout
 	sctx := k.SupervisorContext()
 	contID := leader.ContainerID()
 	mntns := leader.MountNamespace()
@@ -476,11 +570,13 @@ func ConfigureSaveRestoreExec(k *kernel.Kernel, argv []string, timeout time.Dura
 	if err != nil {
 		return err
 	}
+	saveRestoreExecMu.Lock()
 	k.SaveRestoreExecConfig = &kernel.SaveRestoreExecConfig{
 		Argv:       argv,
 		Timeout:    timeout,
 		LeaderTask: leader,
 	}
+	saveRestoreExecMu.Unlock()
 	return nil
 }
 

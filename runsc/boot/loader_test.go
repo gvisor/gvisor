@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -114,6 +116,10 @@ func testSpec() *specs.Spec {
 // sandbox side of the connection, and a function that when called will stop the
 // gofer.
 func startGofer(root string, conf *config.Config) (int, func(), error) {
+	return startGoferWithReadonly(root, conf, true)
+}
+
+func startGoferWithReadonly(root string, conf *config.Config, readonly bool) (int, func(), error) {
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return 0, nil, err
@@ -132,7 +138,7 @@ func startGofer(root string, conf *config.Config) (int, func(), error) {
 		HostFifo:           conf.HostFifo,
 		DonateMountPointFD: conf.DirectFS,
 	})
-	c, err := server.CreateConnection(socket, root, fsgofer.ConnectionOpts(true), connImpl)
+	c, err := server.CreateConnection(socket, root, fsgofer.ConnectionOpts(readonly), connImpl)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -173,16 +179,23 @@ func createLoaderWithArgs(conf *config.Config, spec *specs.Spec, setArgs func(*A
 	defer cu.Clean()
 	defer errCu.Clean()
 	errCu.Add(func() { unix.Close(fd) })
-	goferRoots := []string{spec.Root.Path}
+	type goferRootSpec struct {
+		path     string
+		readonly bool
+	}
+	goferRoots := []goferRootSpec{{path: spec.Root.Path, readonly: spec.Root.Readonly}}
 	for _, m := range spec.Mounts {
 		if specutils.HasMountConfig(m) {
-			goferRoots = append(goferRoots, m.Source)
+			goferRoots = append(goferRoots, goferRootSpec{
+				path:     m.Source,
+				readonly: !slices.Contains(m.Options, "rw"),
+			})
 		}
 	}
 	for _, goferRoot := range goferRoots {
-		sandEnd, stopGofer, err := startGofer(goferRoot, conf)
+		sandEnd, stopGofer, err := startGoferWithReadonly(goferRoot.path, conf, goferRoot.readonly)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to start gofer for %q: %w", goferRoot, err)
+			return nil, nil, fmt.Errorf("failed to start gofer for %q: %w", goferRoot.path, err)
 		}
 		cu.Add(stopGofer)
 		errCu.Add(func() { unix.Close(sandEnd) })
@@ -3771,5 +3784,176 @@ func TestBeforeSaveMountNamespaces(t *testing.T) {
 	if mntns, err := l.mountNamespaceForContainer("unshared"); err == nil {
 		mntns.DecRef(ctx)
 		t.Errorf("mountNamespaceForContainer(unshared) after release succeeded, want error")
+	}
+}
+
+func TestSaveBeforeSaveFailureDefersResumeHookAcrossPause(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		withPrevConfig bool
+		operatorPauses int
+	}{
+		{
+			name:           "first_checkpoint_nested_pause",
+			withPrevConfig: false,
+			operatorPauses: 2,
+		},
+		{
+			name:           "restores_previous_config",
+			withPrevConfig: true,
+			operatorPauses: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hookDir := t.TempDir()
+			if err := os.Chmod(hookDir, 0777); err != nil {
+				t.Fatalf("os.Chmod(%q) failed: %v", hookDir, err)
+			}
+			hookLog := filepath.Join(hookDir, "hook.log")
+			if err := os.WriteFile(hookLog, nil, 0666); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", hookLog, err)
+			}
+			if err := os.Chmod(hookLog, 0666); err != nil {
+				t.Fatalf("os.Chmod(%q) failed: %v", hookLog, err)
+			}
+			hookPath := filepath.Join(hookDir, "hook.sh")
+			hookScript := "#!/bin/sh\necho \"${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}\" >> /mnt/hook.log\n"
+			if err := os.WriteFile(hookPath, []byte(hookScript), 0777); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", hookPath, err)
+			}
+			if err := os.Chmod(hookPath, 0777); err != nil {
+				t.Fatalf("os.Chmod(%q) failed: %v", hookPath, err)
+			}
+
+			conf := testConfig()
+			conf.FileAccessMounts = config.FileAccessShared
+			spec := testSpec()
+			spec.Process.Args = []string{"/bin/sleep", "60"}
+			spec.Mounts = append(spec.Mounts, specs.Mount{
+				Source:      hookDir,
+				Destination: "/mnt",
+				Type:        "bind",
+				Options:     []string{"rw"},
+			})
+
+			l, cleanup, err := createLoader(conf, spec)
+			if err != nil {
+				t.Fatalf("createLoader() failed: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			startRes := make(chan error, 1)
+			go func() {
+				startRes <- <-l.ctrl.manager.startResultChan
+			}()
+			if err := l.Run(); err != nil {
+				t.Fatalf("l.Run() failed: %v", err)
+			}
+			if err := <-startRes; err != nil {
+				t.Fatalf("startResultChan = %v, want nil", err)
+			}
+			defer func() {
+				for l.k.IsPaused() {
+					l.k.Unpause()
+				}
+				l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+				l.WaitExit()
+			}()
+
+			var prevCfg *kernel.SaveRestoreExecConfig
+			if tc.withPrevConfig {
+				prevCfg = &kernel.SaveRestoreExecConfig{
+					Argv:    []string{"/bin/true"},
+					Timeout: controlapi.DefaultSaveRestoreExecTimeout,
+				}
+				l.k.SaveRestoreExecConfig = prevCfg
+			}
+
+			statePath := filepath.Join(t.TempDir(), "checkpoint.img")
+			outFile, err := os.Create(statePath)
+			if err != nil {
+				t.Fatalf("os.Create(%q) failed: %v", statePath, err)
+			}
+			defer outFile.Close()
+
+			saveOpts := &state.SaveOpts{
+				Destination: outFile,
+				Resume:      false,
+			}
+			wantErr := errors.New("rejected while operator paused")
+			saveOpts.BeforeSave = func() error {
+				// Simulate an operator pausing the sandbox after the save hook ran and
+				// before the paused BeforeSave check rejects the checkpoint.
+				for range tc.operatorPauses {
+					l.k.Pause()
+				}
+				return wantErr
+			}
+			execOpts := &controlapi.SaveRestoreExecOpts{
+				Argv:    "/mnt/hook.sh",
+				Timeout: controlapi.DefaultSaveRestoreExecTimeout,
+			}
+
+			err = control.Save(l.k, l.watchdog, saveOpts, execOpts)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("control.Save() = %v, want %v", err, wantErr)
+			}
+			if !l.k.IsPaused() {
+				t.Fatalf("IsPaused() after rejected save = false, want true")
+			}
+
+			readHookLog := func() string {
+				t.Helper()
+				got, err := os.ReadFile(hookLog)
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) failed: %v", hookLog, err)
+				}
+				return string(got)
+			}
+			if got := readHookLog(); got != "save\n" {
+				t.Fatalf("hook log while operator pause is held = %q, want %q", got, "save\n")
+			}
+
+			// Intermediate resumes must keep the deferred resume hook pending.
+			for i := 0; i < tc.operatorPauses-1; i++ {
+				l.k.Unpause()
+				if err := control.PostResume(l.k, nil /* timeline */); err != nil {
+					t.Fatalf("intermediate PostResume() %d failed: %v", i+1, err)
+				}
+				if !l.k.IsPaused() {
+					t.Fatalf("IsPaused() after intermediate resume %d = false, want true", i+1)
+				}
+				if got := readHookLog(); got != "save\n" {
+					t.Fatalf("hook log after intermediate resume %d = %q, want %q", i+1, got, "save\n")
+				}
+			}
+
+			// Final resume runs the matching resume hook exactly once and restores
+			// the prior configuration (discarding it on a first checkpoint).
+			l.k.Unpause()
+			if err := control.PostResume(l.k, nil /* timeline */); err != nil {
+				t.Fatalf("final PostResume() failed: %v", err)
+			}
+			if got := readHookLog(); got != "save\nresume\n" {
+				t.Fatalf("hook log after final resume = %q, want %q", got, "save\nresume\n")
+			}
+			if l.k.SaveRestoreExecConfig != prevCfg {
+				t.Fatalf("SaveRestoreExecConfig after final resume = %p, want %p", l.k.SaveRestoreExecConfig, prevCfg)
+			}
+
+			// On a first checkpoint, a subsequent pause/resume must not re-run the
+			// discarded hook.
+			if !tc.withPrevConfig {
+				l.k.Pause()
+				l.k.Unpause()
+				if err := control.PostResume(l.k, nil /* timeline */); err != nil {
+					t.Fatalf("subsequent PostResume() failed: %v", err)
+				}
+				if got := readHookLog(); got != "save\nresume\n" {
+					t.Fatalf("hook log after subsequent pause/resume = %q, want %q", got, "save\nresume\n")
+				}
+			}
+		})
 	}
 }
