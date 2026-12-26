@@ -33,9 +33,7 @@ type namedPipe struct {
 // If parentDir is not nil, certain fields (such as setgid and default ACL) will be inherited
 // from parentDir.
 //
-// Preconditions:
-//   - fs.mu must be locked.
-//   - rp.Mount().CheckBeginWrite() has been called successfully.
+// Preconditions: rp.Mount().CheckBeginWrite() has been called successfully.
 func (fs *filesystem) newNamedPipe(kuid auth.KUID, kgid auth.KGID, mode linux.FileMode, parentDir *directory) (*inode, error) {
 	file := &namedPipe{pipe: pipe.NewVFSPipe(true /* isNamed */, pipe.DefaultPipeSize)}
 	err := file.inode.init(file, fs, kuid, kgid, linux.S_IFIFO|mode, parentDir)
