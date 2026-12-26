@@ -436,6 +436,20 @@ func (e *connectionedEndpoint) Connect(ctx context.Context, server BoundEndpoint
 	return server.BidirectionalConnect(ctx, e, returnConnect)
 }
 
+// listenOnHost makes the bound host socket fd listen, and then supplies its
+// readiness to queue.
+//
+// If only the second step fails, the host socket still listens, because the
+// host cannot undo that. The caller can call listenOnHost again or close fd.
+func listenOnHost(ctx context.Context, fd BoundSocketFD, backlog int, queue *waiter.Queue) error {
+	if err := fd.Listen(ctx, int32(backlog)); err != nil {
+		return err
+	}
+	// The host reports a hangup for a bound socket that does not listen, so do
+	// not watch fd before this point.
+	return fdnotifier.AddFD(fd.NotificationFD(), queue)
+}
+
 // Listen starts listening on the connection.
 func (e *connectionedEndpoint) Listen(ctx context.Context, backlog int) *syserr.Error {
 	if e.stype != linux.SOCK_STREAM && e.stype != linux.SOCK_SEQPACKET {
@@ -466,13 +480,7 @@ func (e *connectionedEndpoint) Listen(ctx context.Context, backlog int) *syserr.
 		return syserr.ErrInvalidEndpointState
 	}
 	if e.boundSocketFD != nil {
-		// Until listen, the bound host socket does not supply readiness.
-		fd := e.boundSocketFD.NotificationFD()
-		if err := fdnotifier.AddFD(fd, e.WaitQueue); err != nil {
-			return syserr.FromError(err)
-		}
-		if err := e.boundSocketFD.Listen(ctx, int32(backlog)); err != nil {
-			fdnotifier.RemoveFD(fd)
+		if err := listenOnHost(ctx, e.boundSocketFD, backlog, e.WaitQueue); err != nil {
 			return syserr.FromError(err)
 		}
 	}
@@ -726,13 +734,7 @@ func (e *connectionedEndpoint) RestoreBoundSocketFD(ctx context.Context, bsFD Bo
 		return syserr.ErrAlreadyBound.ToError()
 	}
 	if e.ListeningLocked() {
-		fd := bsFD.NotificationFD()
-		if err := fdnotifier.AddFD(fd, e.WaitQueue); err != nil {
-			bsFD.Close(ctx)
-			return err
-		}
-		if err := bsFD.Listen(ctx, int32(cap(e.acceptedChan))); err != nil {
-			fdnotifier.RemoveFD(fd)
+		if err := listenOnHost(ctx, bsFD, cap(e.acceptedChan), e.WaitQueue); err != nil {
 			bsFD.Close(ctx)
 			return err
 		}
