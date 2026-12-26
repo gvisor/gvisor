@@ -34,6 +34,8 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "test/util/epoll_util.h"
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
@@ -287,21 +289,7 @@ TEST(EpollTest, WaitThenUnblock) {
   EXPECT_THAT(pthread_detach(thread), SyscallSucceeds());
 }
 
-#ifndef ANDROID  // Android does not support pthread_cancel
-
 void sighandler(int s) {}
-
-void* signaler(void* arg) {
-  pthread_t* t = reinterpret_cast<pthread_t*>(arg);
-  // Repeatedly send the real-time signal until we are detached, because it's
-  // difficult to know exactly when epoll_wait on another thread (which this
-  // is intending to interrupt) has started blocking.
-  while (1) {
-    usleep(200000);
-    pthread_kill(*t, SIGRTMIN);
-  }
-  return nullptr;
-}
 
 TEST(EpollTest, UnblockWithSignal) {
   auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
@@ -319,19 +307,22 @@ TEST(EpollTest, UnblockWithSignal) {
   sigaddset(&unblock, SIGRTMIN);
   ASSERT_THAT(sigprocmask(SIG_UNBLOCK, &unblock, nullptr), SyscallSucceeds());
 
-  pthread_t thread;
   pthread_t cur = pthread_self();
-  ASSERT_THAT(pthread_create(&thread, nullptr, signaler, &cur),
-              SyscallSucceedsWithValue(0));
+  absl::Notification returned;
+  constexpr absl::Duration kSignalInterval = absl::Milliseconds(200);
+  // Repeatedly send the real-time signal until epoll_wait returns, because it
+  // is difficult to know exactly when epoll_wait has started blocking.
+  ScopedThread signaler([&] {
+    while (!returned.WaitForNotificationWithTimeout(kSignalInterval)) {
+      EXPECT_EQ(pthread_kill(cur, SIGRTMIN), 0);
+    }
+  });
 
   struct epoll_event result[kFDsPerEpoll];
   EXPECT_THAT(epoll_wait(epollfd.get(), result, kFDsPerEpoll, -1),
               SyscallFailsWithErrno(EINTR));
-  EXPECT_THAT(pthread_cancel(thread), SyscallSucceeds());
-  EXPECT_THAT(pthread_detach(thread), SyscallSucceeds());
+  returned.Notify();
 }
-
-#endif  // ANDROID
 
 TEST(EpollTest, TimeoutNoFds) {
   auto epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
