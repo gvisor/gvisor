@@ -277,6 +277,11 @@ type Loader struct {
 	// freeOSMemory is runtimedebug.FreeOSMemory, replaced in tests.
 	freeOSMemory func()
 
+	// restoreHeapReleaseMaxDelay is the longest time that the Sentry waits
+	// for a restored application to go idle before it returns its free heap
+	// memory to the host. Tests replace it.
+	restoreHeapReleaseMaxDelay gtime.Duration
+
 	// saveMu serializes save operations. Saves can be requested concurrently:
 	// autosave in save-resume mode is triggered by any task executing the
 	// trigger syscall, and checkpoints may be requested concurrently via the
@@ -714,8 +719,9 @@ func New(args Args) (*Loader, error) {
 
 	eid := execID{cid: args.ID}
 	l := &Loader{
-		sandboxID:    args.ID,
-		freeOSMemory: runtimedebug.FreeOSMemory,
+		sandboxID:                  args.ID,
+		freeOSMemory:               runtimedebug.FreeOSMemory,
+		restoreHeapReleaseMaxDelay: 5 * gtime.Second,
 		noRootContainer: noRootContainer{
 			enabled: args.NoRootContainer,
 			exit:    make(chan struct{}),
@@ -1602,15 +1608,16 @@ func (l *Loader) Run() error {
 const startupHeapReleaseIdleDelay = 250 * gtime.Millisecond
 
 // releaseStartupHeapWhenIdle returns the free Sentry heap memory to the host
-// when the application is next idle for startupHeapReleaseIdleDelay. If a
-// release is already pending, it does nothing.
-func (l *Loader) releaseStartupHeapWhenIdle() {
+// when the application is next idle for startupHeapReleaseIdleDelay. If
+// maxDelay is positive, the release happens no later than maxDelay after the
+// call. If a release is already pending, it does nothing.
+func (l *Loader) releaseStartupHeapWhenIdle(maxDelay gtime.Duration) {
 	if !l.startupHeapReleasePending.CompareAndSwap(false, true) {
 		return
 	}
 	k := l.k
 	go func() {
-		k.WaitForIdle(startupHeapReleaseIdleDelay)
+		k.WaitForIdle(startupHeapReleaseIdleDelay, maxDelay)
 		l.startupHeapReleasePending.Store(false)
 		l.freeOSMemory()
 	}()
@@ -1766,11 +1773,14 @@ func (l *Loader) run() error {
 	switch l.state {
 	case created:
 		l.state = started
-		l.releaseStartupHeapWhenIdle()
+		l.releaseStartupHeapWhenIdle(0)
 	case restoringUnstarted:
-		// A restored sandbox releases its startup heap once the restore is
-		// complete, in containerManager.onRestoreDone.
 		l.state = restoringStarted
+		// The state decoder's heap is free now and can be large. A restored
+		// application can stay busy, so the wait for it to go idle has a
+		// limit. containerManager.onRestoreDone requests a release again
+		// when the restore is complete.
+		l.releaseStartupHeapWhenIdle(l.restoreHeapReleaseMaxDelay)
 	default:
 		panic(fmt.Sprintf("state=%s in Loader.run() should be impossible", l.state))
 	}

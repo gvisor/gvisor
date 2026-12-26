@@ -431,26 +431,98 @@ func TestStartupHeapReleaseOnStart(t *testing.T) {
 }
 
 // TestStartupHeapReleaseOnRestore checks that the startup heap is released
-// once after a restore is complete.
+// once after the restored kernel starts and once after the restore is
+// complete.
 func TestStartupHeapReleaseOnRestore(t *testing.T) {
-	l, cleanup, err := createLoader(testConfig(), testSpec())
-	if err != nil {
-		t.Fatalf("error creating loader: %v", err)
-	}
-	defer l.Destroy()
-	defer cleanup()
-	released := watchStartupHeapReleases(l)
-	defer l.ctrl.srv.Stop(time.Hour)
+	for _, tc := range []struct {
+		name   string
+		paused bool
+	}{
+		{name: "idle"},
+		{
+			// A paused kernel is never idle, so only the maximum delay
+			// causes the first release.
+			name:   "not idle",
+			paused: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, cleanup, err := createLoader(testConfig(), testSpec())
+			if err != nil {
+				t.Fatalf("error creating loader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+			released := watchStartupHeapReleases(l)
+			defer l.ctrl.srv.Stop(time.Hour)
+			if tc.paused {
+				l.restoreHeapReleaseMaxDelay = 10 * time.Millisecond
+				l.k.Pause()
+			}
 
-	// Put the loader in the state that a restore leaves it in after the
-	// restored kernel starts (see containerManager.Restore and Loader.run).
-	l.mu.Lock()
-	l.state = restoringStarted
-	l.mu.Unlock()
-	l.ctrl.manager.onRestoreDone(sentryapi.Savings{})
-	// A second trigger while the release is pending doesn't add a release.
-	l.releaseStartupHeapWhenIdle()
-	expectOneStartupHeapRelease(t, released)
+			// Put the loader in the state that a restore leaves it in
+			// before the restored kernel starts (see
+			// containerManager.Restore).
+			l.mu.Lock()
+			l.state = restoringUnstarted
+			l.mu.Unlock()
+			go func() { <-l.ctrl.manager.startResultChan }()
+			if err := l.Run(); err != nil {
+				t.Fatalf("error starting restored kernel: %v", err)
+			}
+			expectOneStartupHeapRelease(t, released)
+			if tc.paused {
+				l.k.Unpause()
+			}
+
+			l.ctrl.manager.onRestoreDone(sentryapi.Savings{})
+			// A second trigger while the release is pending doesn't add a
+			// release.
+			l.releaseStartupHeapWhenIdle(0)
+			expectOneStartupHeapRelease(t, released)
+		})
+	}
+}
+
+// TestStartupHeapReleaseMaxDelay checks that the startup heap is released once
+// when the call has a maximum delay: at the maximum delay when the application
+// is not idle, and before it when the application is idle.
+func TestStartupHeapReleaseMaxDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		paused   bool
+		maxDelay time.Duration
+	}{
+		{
+			// A paused kernel is never idle, so only the maximum delay
+			// causes the release.
+			name:     "not idle",
+			paused:   true,
+			maxDelay: 10 * time.Millisecond,
+		},
+		{
+			// The release does not wait for the maximum delay.
+			name:     "idle",
+			maxDelay: time.Hour,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, cleanup, err := createLoader(testConfig(), testSpec())
+			if err != nil {
+				t.Fatalf("error creating loader: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+			released := watchStartupHeapReleases(l)
+
+			if tc.paused {
+				l.k.Pause()
+				defer l.k.Unpause()
+			}
+			l.releaseStartupHeapWhenIdle(tc.maxDelay)
+			expectOneStartupHeapRelease(t, released)
+		})
+	}
 }
 
 // Test that network=host with raw sockets enabled requires CAP_NET_RAW on the
