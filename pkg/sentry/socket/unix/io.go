@@ -18,6 +18,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
+	"gvisor.dev/gvisor/pkg/syserr"
 )
 
 // EndpointWriter implements safemem.Writer that writes to a transport.Endpoint.
@@ -73,6 +74,8 @@ type EndpointReader struct {
 	// endpoint.
 	Peek bool
 
+	nonBlockingDatagram bool
+
 	// MsgSize is the size of the message that was read from. For stream
 	// sockets, it is the amount read.
 	MsgSize int64
@@ -95,48 +98,43 @@ type EndpointReader struct {
 	// ReadToBlocks and should be called without mm.activeMu held (i.e.
 	// after CopyIn completes).
 	Notify func()
+
+	// EOF distinguishes a closed receive side from a zero-length message.
+	EOF bool
 }
 
 // Truncate calls RecvMsg on the endpoint without writing to a destination.
 func (r *EndpointReader) Truncate() error {
-	args := transport.RecvArgs{
-		Creds:     r.Creds,
-		NumRights: r.NumRights,
-		Peek:      r.Peek,
+	_, err := r.recv(nil)
+	if r.Notify != nil {
+		r.Notify()
+		r.Notify = nil
 	}
-	out, notify, err := r.Endpoint.RecvMsg(r.Ctx, [][]byte{}, args)
+	return err
+}
+
+// ReadToBlocks implements safemem.Reader.ReadToBlocks.
+func (r *EndpointReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
+	return safemem.FromVecReaderFunc{ReadVec: r.recv}.ReadToBlocks(dsts)
+}
+
+func (r *EndpointReader) recv(bufs [][]byte) (int64, error) {
+	args := transport.RecvArgs{
+		Creds:               r.Creds,
+		NumRights:           r.NumRights,
+		Peek:                r.Peek,
+		NonBlockingDatagram: r.nonBlockingDatagram,
+	}
+	out, notify, err := r.Endpoint.RecvMsg(r.Ctx, bufs, args)
 	r.MsgSize = out.MsgLen
 	r.Control = out.Control
 	r.ControlTrunc = out.ControlTrunc
 	r.UnusedRights = out.UnusedRights
 	r.From = out.Source
-	if notify != nil {
-		notify()
+	r.Notify = notify
+	r.EOF = err == syserr.ErrClosedForReceive
+	if err != nil && !r.EOF {
+		return int64(out.RecvLen), err.ToError()
 	}
-	if err != nil {
-		return err.ToError()
-	}
-	return nil
-}
-
-// ReadToBlocks implements safemem.Reader.ReadToBlocks.
-func (r *EndpointReader) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) {
-	return safemem.FromVecReaderFunc{func(bufs [][]byte) (int64, error) {
-		args := transport.RecvArgs{
-			Creds:     r.Creds,
-			NumRights: r.NumRights,
-			Peek:      r.Peek,
-		}
-		out, notify, err := r.Endpoint.RecvMsg(r.Ctx, bufs, args)
-		r.MsgSize = out.MsgLen
-		r.Control = out.Control
-		r.ControlTrunc = out.ControlTrunc
-		r.UnusedRights = out.UnusedRights
-		r.From = out.Source
-		r.Notify = notify
-		if err != nil {
-			return int64(out.RecvLen), err.ToError()
-		}
-		return int64(out.RecvLen), nil
-	}}.ReadToBlocks(dsts)
+	return int64(out.RecvLen), nil
 }

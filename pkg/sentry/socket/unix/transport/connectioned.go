@@ -247,12 +247,15 @@ func (e *connectionedEndpoint) Close(ctx context.Context) {
 	)
 	switch {
 	case e.Connected():
-		e.peer.CloseSend()
 		e.receiver.CloseRecv()
-		// Still have unread data? If yes, we set this into the write
-		// end so that the peer can get ECONNRESET) when it does read.
-		if e.receiver.RecvQueuedSize() > 0 {
+		unread := e.receiver.RecvQueuedSize() > 0
+		if unread {
 			e.peer.CloseUnread()
+		}
+		// A clean datagram close leaves the peer's receive queue open.
+		// An unread-data reset still takes precedence over EOF.
+		if _, isHost := e.peer.(HostReadiness); isHost || e.propagatesShutdown() || unread {
+			e.peer.CloseSend()
 		}
 		c = e.peer
 		r = e.receiver
@@ -589,13 +592,13 @@ func (e *connectionedEndpoint) isBoundSocketReadable() bool {
 	return fdnotifier.NonBlockingPoll(e.boundSocketFD.NotificationFD(), waiter.ReadableEvents)&waiter.ReadableEvents != 0
 }
 
-// Shutdown implements Endpoint.Shutdown. On Linux, shutting down the write
-// side closes the peer's read side only for stream and seqpacket sockets;
-// the peer of a datagram (or raw, which Linux treats as datagram)
-// socketpair is unaffected (see unix_shutdown() in net/unix/af_unix.c).
+func (e *connectionedEndpoint) propagatesShutdown() bool {
+	return e.stype == linux.SOCK_STREAM || e.stype == linux.SOCK_SEQPACKET
+}
+
+// Shutdown implements Endpoint.Shutdown.
 func (e *connectionedEndpoint) Shutdown(flags tcpip.ShutdownFlags) *syserr.Error {
-	closePeerRead := e.stype == linux.SOCK_STREAM || e.stype == linux.SOCK_SEQPACKET
-	return e.shutdown(flags, closePeerRead)
+	return e.shutdown(flags, e.propagatesShutdown())
 }
 
 // Readiness returns the current readiness of the connectionedEndpoint. For
