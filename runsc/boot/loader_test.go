@@ -3718,6 +3718,30 @@ func TestBeforeSaveMountNamespaces(t *testing.T) {
 	defer origMntns.DecRef(ctx)
 	l.retainMountNamespace("consistent", tg)
 
+	// An in-flight fallback control operation holding a retained mount namespace
+	// reference must cause checkpointing to fail (in both preflight and
+	// beforeSaveMountNamespaces) without dropping Loader's reference, and
+	// checkpointing must succeed once that fallback reference is released.
+	inFlightMntns, releaseInFlight, err := l.mountNamespaceForContainer("consistent")
+	if err != nil {
+		t.Fatalf("mountNamespaceForContainer(consistent) failed: %v", err)
+	}
+	if inFlightMntns != origMntns {
+		t.Errorf("mountNamespaceForContainer(consistent) = %p, want %p", inFlightMntns, origMntns)
+	}
+	if err := l.checkRetainedMountNamespacesForSave(); err == nil {
+		t.Fatalf("checkRetainedMountNamespacesForSave() with active fallback use succeeded, want error")
+	}
+	if err := l.beforeSaveMountNamespaces(); err == nil {
+		t.Fatalf("beforeSaveMountNamespaces() with active fallback use succeeded, want error")
+	}
+	releaseInFlight()
+	// Releasing twice must be a safe no-op.
+	releaseInFlight()
+	if err := l.checkRetainedMountNamespacesForSave(); err != nil {
+		t.Fatalf("checkRetainedMountNamespacesForSave() after fallback release failed: %v", err)
+	}
+
 	// When all live tasks in the thread group hold the retained mount namespace,
 	// beforeSaveMountNamespaces succeeds, concurrent retainMountNamespace calls
 	// during the save window do not acquire a reference, and
@@ -3726,17 +3750,17 @@ func TestBeforeSaveMountNamespaces(t *testing.T) {
 		t.Fatalf("beforeSaveMountNamespaces() with consistent mount namespace failed: %v", err)
 	}
 	l.retainMountNamespace("concurrent", tg)
-	if mntns, err := l.mountNamespaceForContainer("concurrent"); err == nil {
-		mntns.DecRef(ctx)
+	if _, release, err := l.mountNamespaceForContainer("concurrent"); err == nil {
+		release()
 		t.Fatalf("mountNamespaceForContainer(concurrent) during save window succeeded, want error")
 	}
 	l.afterSaveMountNamespaces(true)
 	for _, cid := range []string{"consistent", "concurrent"} {
-		got, err := l.mountNamespaceForContainer(cid)
+		got, release, err := l.mountNamespaceForContainer(cid)
 		if err != nil {
 			t.Fatalf("mountNamespaceForContainer(%s) after resume failed: %v", cid, err)
 		}
-		got.DecRef(ctx)
+		release()
 		if got != origMntns {
 			t.Errorf("mountNamespaceForContainer(%s) = %p, want %p", cid, got, origMntns)
 		}
@@ -3762,27 +3786,27 @@ func TestBeforeSaveMountNamespaces(t *testing.T) {
 
 	// Aborting beforeSaveMountNamespaces must not drop or destroy either
 	// retained mount namespace.
-	gotOther, err := l.mountNamespaceForContainer("unshared")
+	gotOther, releaseOther, err := l.mountNamespaceForContainer("unshared")
 	if err != nil {
 		t.Fatalf("mountNamespaceForContainer(unshared) after rejected save failed: %v", err)
 	}
 	if gotOther != otherMntns {
 		t.Errorf("mountNamespaceForContainer(unshared) = %p, want %p", gotOther, otherMntns)
 	}
-	gotOther.DecRef(ctx)
+	releaseOther()
 
-	gotOrigAfterFail, err := l.mountNamespaceForContainer("consistent")
+	gotOrigAfterFail, releaseOrigAfterFail, err := l.mountNamespaceForContainer("consistent")
 	if err != nil {
 		t.Fatalf("mountNamespaceForContainer(consistent) after rejected save failed: %v", err)
 	}
 	if gotOrigAfterFail != origMntns {
 		t.Errorf("mountNamespaceForContainer(consistent) after rejected save = %p, want %p", gotOrigAfterFail, origMntns)
 	}
-	gotOrigAfterFail.DecRef(ctx)
+	releaseOrigAfterFail()
 
 	l.releaseRetainedMountNamespace(ctx, "unshared")
-	if mntns, err := l.mountNamespaceForContainer("unshared"); err == nil {
-		mntns.DecRef(ctx)
+	if _, release, err := l.mountNamespaceForContainer("unshared"); err == nil {
+		release()
 		t.Errorf("mountNamespaceForContainer(unshared) after release succeeded, want error")
 	}
 }
@@ -4104,7 +4128,7 @@ func TestSaveFailureConcurrentResumeRunsHookOnce(t *testing.T) {
 			}()
 
 			prevCfg := &kernel.SaveRestoreExecConfig{
-				Argv:       []string{"/bin/true"},
+				Argv:       []string{"/mnt/hook.sh"},
 				Timeout:    controlapi.DefaultSaveRestoreExecTimeout,
 				LeaderTask: l.k.GlobalInit().Leader(),
 			}
@@ -4126,8 +4150,7 @@ func TestSaveFailureConcurrentResumeRunsHookOnce(t *testing.T) {
 			resumeDone := make(chan error, 1)
 			startConcurrentResume := func() {
 				go func() {
-					l.k.Unpause()
-					resumeDone <- control.PostResume(l.k, nil /* timeline */)
+					resumeDone <- control.Resume(l.k, nil /* timeline */)
 				}()
 			}
 

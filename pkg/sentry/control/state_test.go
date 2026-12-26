@@ -323,4 +323,65 @@ func TestSaveBeforeSaveFailureUndoesPreSave(t *testing.T) {
 			t.Fatalf("Save() after final PostResume = %v, want %v", err, afterResumeErr)
 		}
 	})
+
+	t.Run("resume_associated_before_unpause_skips_post_resume_after_rollback", func(t *testing.T) {
+		k, err := testutil.Boot()
+		if err != nil {
+			t.Fatalf("testutil.Boot() failed: %v", err)
+		}
+		defer k.Timekeeper().Destroy()
+		k.GlobalInit().Release(k.SupervisorContext())
+		k.TestOnlySetGlobalInit(nil)
+		w := watchdog.New(k, watchdog.Opts{TaskTimeout: time.Minute})
+		defer w.Stop()
+
+		statePath := filepath.Join(t.TempDir(), "checkpoint.img")
+		outFile, err := os.Create(statePath)
+		if err != nil {
+			t.Fatalf("os.Create(%s) failed: %v", statePath, err)
+		}
+		defer outFile.Close()
+
+		opts := &controlapi.SaveOpts{
+			FilePayload: urpc.FilePayload{
+				Files: []*os.File{outFile},
+			},
+			Resume:             false,
+			CudaCheckpointPath: "/bin/true",
+		}
+		saveOpts, err := ConvertToStateSaveOpts(opts)
+		if err != nil {
+			t.Fatalf("ConvertToStateSaveOpts() failed: %v", err)
+		}
+		defer saveOpts.Close()
+
+		// Simulate Resume snapshotting the active checkpoint before Unpause,
+		// unpausing, and then waiting while the failed checkpoint finishes its
+		// synchronous rollback and removes its preSaveByKernel entry.
+		wantErr := errors.New("rejected before save")
+		var active *preSaveState
+		saveOpts.BeforeSave = func() error {
+			k.Pause()
+			active = snapshotPreSave(k)
+			k.Unpause()
+			return wantErr
+		}
+
+		err = Save(k, w, saveOpts, &opts.ExecOpts)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Save() = %v, want %v", err, wantErr)
+		}
+		if active == nil {
+			t.Fatalf("snapshotPreSave() during BeforeSave = nil, want active preSaveState")
+		}
+		// Seed a sentinel CUDA state to verify postResumeAfterUnpause returns
+		// early without running PostResume a second time.
+		k.AddStateToCheckpoint(cudaCheckpointPathKey, "/nonexistent/cuda-checkpoint")
+		if err := postResumeAfterUnpause(k, nil /* timeline */, active); err != nil {
+			t.Fatalf("postResumeAfterUnpause() = %v, want nil", err)
+		}
+		if got := k.PopCheckpointState(cudaCheckpointPathKey); got == nil {
+			t.Errorf("postResumeAfterUnpause() unexpectedly ran PostResume after checkpoint rollback completed")
+		}
+	})
 }

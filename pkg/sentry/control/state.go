@@ -423,6 +423,41 @@ func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveResto
 	return ps, nil
 }
 
+func snapshotPreSave(k *kernel.Kernel) *preSaveState {
+	preSaveMu.Lock()
+	defer preSaveMu.Unlock()
+	return preSaveByKernel[k]
+}
+
+func postResumeAfterUnpause(k *kernel.Kernel, timeline *timing.Timeline, active *preSaveState) error {
+	if k.IsPaused() {
+		return nil
+	}
+	if k.TaskSet().IsExiting() {
+		clearDeferredPreSaveRollback(k)
+		return nil
+	}
+	if active != nil {
+		preSaveMu.Lock()
+		rolledBack := active.rolledBack
+		preSaveMu.Unlock()
+		if rolledBack {
+			return nil
+		}
+	}
+	return PostResume(k, timeline)
+}
+
+// Resume unpauses the kernel and runs PostResume. It associates the caller with
+// any active checkpoint before unpausing so that if a failed checkpoint's
+// rollback completes between Unpause and PostResume, Resume does not run a
+// second resume hook.
+func Resume(k *kernel.Kernel, timeline *timing.Timeline) error {
+	active := snapshotPreSave(k)
+	k.Unpause()
+	return postResumeAfterUnpause(k, timeline, active)
+}
+
 // PostResume is called after resuming the kernel.
 //
 // Precondition: The kernel should be running.

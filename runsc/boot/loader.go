@@ -313,7 +313,8 @@ type Loader struct {
 	// +checklocks:mu
 	processes map[execID]*execProcess
 
-	// retainedMntnsMu guards retainedMntns and savingRetainedMntns.
+	// retainedMntnsMu guards retainedMntns, savingRetainedMntns, and
+	// activeRetainedMntnsUses.
 	//
 	// Lock order: l.mu -> retainedMntnsMu -> TaskSet.mu -> Task.mu.
 	// Must not be held across blocking operations (such as WaitExited) or DecRef.
@@ -327,12 +328,18 @@ type Loader struct {
 	retainedMntns map[string]*retainedMountNamespace
 
 	// savingRetainedMntns is true between beforeSaveMountNamespaces and
-	// afterSaveMountNamespaces so concurrent container starts do not take
-	// external mount namespace references while Kernel.SaveTo serializes
-	// nsfs.Inode refcounts.
+	// afterSaveMountNamespaces so concurrent container starts and fallback
+	// control operations do not take external mount namespace references while
+	// Kernel.SaveTo serializes nsfs.Inode refcounts.
 	//
 	// +checklocks:retainedMntnsMu
 	savingRetainedMntns bool
+
+	// activeRetainedMntnsUses counts in-flight control operations holding a
+	// mount namespace reference obtained via mountNamespaceForContainer.
+	//
+	// +checklocks:retainedMntnsMu
+	activeRetainedMntnsUses int
 
 	// containerIDs store container names and IDs to assist with restore and container
 	// naming when user didn't provide one.
@@ -2303,11 +2310,16 @@ func (l *Loader) releaseAllRetainedMountNamespaces(ctx context.Context) {
 	}
 }
 
-// checkRetainedMountNamespacesLocked verifies that every retained mount
-// namespace is still shared by all live tasks in its thread group.
+// checkRetainedMountNamespacesLocked verifies that no fallback control
+// operation holds an external retained mount namespace reference and that every
+// retained mount namespace is still shared by all live tasks in its thread
+// group.
 //
 // +checklocks:l.retainedMntnsMu
 func (l *Loader) checkRetainedMountNamespacesLocked() error {
+	if l.activeRetainedMntnsUses > 0 {
+		return fmt.Errorf("cannot save sandbox: %d retained mount namespace control operation(s) in progress", l.activeRetainedMntnsUses)
+	}
 	for cid, r := range l.retainedMntns {
 		if r.mntns == nil {
 			continue
@@ -2377,21 +2389,36 @@ func (l *Loader) afterSaveMountNamespaces(resuming bool) {
 }
 
 // mountNamespaceForContainer returns a referenced mount namespace retained for
-// cid, if any. Caller must DecRef the returned namespace when done.
+// cid, if any, along with a release function that drops the reference and
+// marks the fallback use complete.
 //
 // +checklocksexclude:l.retainedMntnsMu
-func (l *Loader) mountNamespaceForContainer(cid string) (*vfs.MountNamespace, error) {
+func (l *Loader) mountNamespaceForContainer(cid string) (*vfs.MountNamespace, func(), error) {
 	l.retainedMntnsMu.Lock()
 	defer l.retainedMntnsMu.Unlock()
 
+	if l.savingRetainedMntns {
+		return nil, nil, fmt.Errorf("cannot access retained mount namespace for container %q while saving", cid)
+	}
 	r, ok := l.retainedMntns[cid]
 	if !ok || r.mntns == nil {
-		return nil, fmt.Errorf("mount namespace not retained for container %q", cid)
+		return nil, nil, fmt.Errorf("mount namespace not retained for container %q", cid)
 	}
 	if !r.mntns.TryIncRef() {
-		return nil, fmt.Errorf("mount namespace for container %q has been destroyed", cid)
+		return nil, nil, fmt.Errorf("mount namespace for container %q has been destroyed", cid)
 	}
-	return r.mntns, nil
+	l.activeRetainedMntnsUses++
+	mntns := r.mntns
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			mntns.DecRef(l.k.SupervisorContext())
+			l.retainedMntnsMu.Lock()
+			l.activeRetainedMntnsUses--
+			l.retainedMntnsMu.Unlock()
+		})
+	}
+	return mntns, release, nil
 }
 
 // +checklocksexclude:l.mu
