@@ -477,11 +477,15 @@ var _ = socket.Socket(&sock{})
 
 // New creates a new endpoint socket.
 func New(t *kernel.Task, family int, skType linux.SockType, protocol int, queue *waiter.Queue, endpoint tcpip.Endpoint) (*vfs.FileDescription, *syserr.Error) {
+	return newWithNamespace(t, t.NetworkNamespace(), family, skType, protocol, queue, endpoint)
+}
+
+// newWithNamespace creates a new endpoint socket that belongs to namespace.
+func newWithNamespace(t *kernel.Task, namespace *inet.Namespace, family int, skType linux.SockType, protocol int, queue *waiter.Queue, endpoint tcpip.Endpoint) (*vfs.FileDescription, *syserr.Error) {
 	mnt := t.Kernel().SocketMount()
 	d := sockfs.NewDentry(t, mnt)
 	defer d.DecRef(t)
 
-	namespace := t.NetworkNamespace()
 	s := &sock{
 		Queue:     queue,
 		family:    family,
@@ -635,7 +639,9 @@ func (s *sock) Accept(t *kernel.Task, peerRequested bool, flags int, blocking bo
 		}
 	}
 
-	ns, err := New(t, s.family, s.skType, s.protocol, wq, ep)
+	// The accepted socket belongs to the network namespace of the listener,
+	// not to the one of the task that accepts it.
+	ns, err := newWithNamespace(t, s.namespace, s.family, s.skType, s.protocol, wq, ep)
 	if err != nil {
 		return 0, nil, 0, err
 	}
@@ -1472,6 +1478,17 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 	}
 
 	switch name {
+	case linux.IPV6_TRANSPARENT:
+		// A shorter buffer gets the first outLen bytes of the int.
+		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetTransparent()))
+		b := t.CopyScratchBuffer(v.SizeBytes())
+		v.MarshalUnsafe(b)
+		if len(b) > outLen {
+			b = b[:outLen]
+		}
+		bP := primitive.ByteSlice(b)
+		return &bP, nil
+
 	case linux.IPV6_CHECKSUM:
 		if outLen < sizeOfInt32 {
 			return nil, syserr.ErrInvalidArgument
@@ -1806,6 +1823,19 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 		}
 
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetHeaderIncluded()))
+		return &v, nil
+
+	case linux.IP_TRANSPARENT:
+		// An empty buffer gets nothing, and a shorter one a single byte.
+		if outLen == 0 {
+			var b primitive.ByteSlice
+			return &b, nil
+		}
+		if outLen < sizeOfInt32 {
+			v := primitive.Uint8(boolToInt32(ep.SocketOptions().GetTransparent()))
+			return &v, nil
+		}
+		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetTransparent()))
 		return &v, nil
 
 	case linux.IP_RECVORIGDSTADDR:
@@ -2499,6 +2529,13 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 	}
 
 	switch name {
+	case linux.IPV6_TRANSPARENT:
+		if len(optVal) < sizeOfInt32 {
+			return syserr.ErrInvalidArgument
+		}
+		v := hostarch.ByteOrder.Uint32(optVal)
+		return s.setTransparent(t, ep, v != 0)
+
 	case linux.IPV6_CHECKSUM:
 		if len(optVal) < sizeOfInt32 {
 			return syserr.ErrInvalidArgument
@@ -2686,7 +2723,6 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 		linux.IPV6_2292DSTOPTS,
 		linux.IPV6_FLOWINFO,
 		linux.IPV6_RECVPATHMTU,
-		linux.IPV6_TRANSPARENT,
 		linux.IPV6_FREEBIND,
 		linux.IPV6_HOPOPTS,
 		linux.IPV6_RTHDRDSTOPTS,
@@ -2773,6 +2809,17 @@ func parseIntOrChar(buf []byte) (int32, *syserr.Error) {
 	}
 
 	return int32(buf[0]), nil
+}
+
+// setTransparent sets IP_TRANSPARENT, which IPV6_TRANSPARENT shares. Turning
+// it on needs CAP_NET_RAW or CAP_NET_ADMIN in the user namespace that owns the
+// network namespace of the socket; turning it off needs neither.
+func (s *sock) setTransparent(t *kernel.Task, ep commonEndpoint, v bool) *syserr.Error {
+	if v && !s.HasCapability(linux.CAP_NET_RAW, t) && !s.HasCapability(linux.CAP_NET_ADMIN, t) {
+		return syserr.ErrNotPermitted
+	}
+	ep.SocketOptions().SetTransparent(v)
+	return nil
 }
 
 // setSockOptIP implements the linux setsockopt(2) when the level is SOL_IP.
@@ -2928,6 +2975,13 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 		ep.SocketOptions().SetHeaderIncluded(v != 0)
 		return nil
 
+	case linux.IP_TRANSPARENT:
+		v, err := parseIntOrChar(optVal)
+		if err != nil {
+			return err
+		}
+		return s.setTransparent(t, ep, v != 0)
+
 	case linux.IP_RECVORIGDSTADDR:
 		if len(optVal) == 0 {
 			return nil
@@ -2984,7 +3038,6 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 		linux.IP_ROUTER_ALERT,
 		linux.IP_FREEBIND,
 		linux.IP_PASSSEC,
-		linux.IP_TRANSPARENT,
 		linux.IP_MINTTL,
 		linux.IP_NODEFRAG,
 		linux.IP_BIND_ADDRESS_NO_PORT,

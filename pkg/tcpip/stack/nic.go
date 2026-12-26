@@ -593,14 +593,17 @@ func (n *nic) getAddress(protocol tcpip.NetworkProtocolNumber, dst netip.Addr) A
 	return n.getAddressOrCreateTemp(protocol, dst, CanBePrimaryEndpoint, promiscuous)
 }
 
+// hasAddress reports whether n owns addr. A temporary endpoint does not make
+// the address one of the host's: the stack creates one for the source address
+// of a transparent socket, and packets to that address from other sockets must
+// still leave the host.
 func (n *nic) hasAddress(protocol tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
-	ep := n.getAddressOrCreateTempInner(protocol, addr, false, NeverPrimaryEndpoint)
-	if ep != nil {
-		ep.DecRef()
-		return true
+	ep, ok := n.getNetworkEndpoint(protocol).(AddressableEndpoint)
+	if !ok {
+		return false
 	}
-
-	return false
+	a := ep.AcquireAssignedAddress(addr, false /* allowTemp */, NeverPrimaryEndpoint, true /* readOnly */)
+	return a != nil && a.GetKind() != Temporary
 }
 
 // findEndpoint finds the endpoint, if any, with the given address.

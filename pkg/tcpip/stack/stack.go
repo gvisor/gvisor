@@ -1751,7 +1751,16 @@ func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, 
 				if isSubnetBroadcastOnNIC(nic, netProto, remoteAddr) {
 					break
 				}
-				if r := s.loopbackLocalRoute(s.loopbackNIC, localAddr, remoteAddr, netProto); r != nil {
+				// The loopback NIC accepts the packet because the route adds the
+				// source address to it, and here the source is the destination.
+				// When the source is another address, such as the address of
+				// another host that a transparent socket uses, the packet goes
+				// through the NIC that owns the destination, which accepts it.
+				localAddressNIC := s.loopbackNIC
+				if localAddr != remoteAddr {
+					localAddressNIC = nic
+				}
+				if r := s.loopbackLocalRoute(localAddressNIC, localAddr, remoteAddr, netProto); r != nil {
 					return r
 				}
 				break
@@ -2038,6 +2047,30 @@ func (s *Stack) CheckDuplicateAddress(nicID tcpip.NICID, protocol tcpip.NetworkP
 // does, returns the id of the NIC it's bound to. Returns 0 if the address
 // does not exist.
 func (s *Stack) CheckLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.NICID {
+	return s.checkLocalAddress(nicID, protocol, addr, true /* includeTemporary */)
+}
+
+// CheckLocalAddressForBind returns the NIC that owns addr. Temporary copies do
+// not make an address local for bind checks.
+func (s *Stack) CheckLocalAddressForBind(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr) tcpip.NICID {
+	return s.checkLocalAddress(nicID, protocol, addr, false /* includeTemporary */)
+}
+
+// CheckLocalAddressOnNIC reports whether addr is assigned to nicID. Temporary
+// copies do not make an address assigned to a NIC.
+func (s *Stack) CheckLocalAddressOnNIC(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	nic, ok := s.nics[nicID]
+	if !ok {
+		return false
+	}
+	kind, ok := nic.localAddressKind(protocol, addr)
+	return ok && kind.IsPermanent()
+}
+
+func (s *Stack) checkLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProtocolNumber, addr netip.Addr, includeTemporary bool) tcpip.NICID {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -2047,16 +2080,20 @@ func (s *Stack) CheckLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProto
 		if !ok {
 			return 0
 		}
+		if nic.Spoofing() {
+			return nic.id
+		}
 		// In IPv4, linux only checks the interface. If it matches, then it does
 		// not bother with the address.
 		// https://github.com/torvalds/linux/blob/15205c2829ca2cbb5ece5ceaafe1171a8470e62b/net/ipv4/igmp.c#L1829-L1837
 		if protocol == header.IPv4ProtocolNumber {
 			return nic.id
 		}
-		if nic.CheckLocalAddress(protocol, addr) {
-			return nic.id
+		kind, ok := nic.localAddressKind(protocol, addr)
+		if !ok || (!includeTemporary && !kind.IsPermanent()) {
+			return 0
 		}
-		return 0
+		return nic.id
 	}
 
 	// Go through all the NICs. Prefer a NIC that owns the address over one with
@@ -2072,6 +2109,9 @@ func (s *Stack) CheckLocalAddress(nicID tcpip.NICID, protocol tcpip.NetworkProto
 		}
 		if kind == Permanent {
 			return nic.id
+		}
+		if !includeTemporary && !kind.IsPermanent() {
+			continue
 		}
 		if fallback == 0 {
 			fallback = nic.id
