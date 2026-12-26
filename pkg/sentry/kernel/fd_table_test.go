@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
@@ -107,6 +108,62 @@ func TestFDTableMany(t *testing.T) {
 		fdTable.Remove(ctx, i)
 		if fds, err := fdTable.NewFDs(ctx, 0, []*vfs.FileDescription{fd}, FDFlags{}); err != nil || fds[0] != i {
 			t.Fatalf("Allocated %v FDs but wanted to allocate %v: %v", i, maxFD, err)
+		}
+	})
+}
+
+func TestFDTableNewFD(t *testing.T) {
+	runTest(t, func(ctx context.Context, table *FDTable, file *vfs.FileDescription, _ *limits.LimitSet) {
+		defer table.DecRef(ctx)
+		if fd, err := table.NewFD(ctx, -1, file, FDFlags{}); fd != -1 || !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Fatalf("NewFD(-1) = (%d, %v), want (-1, EINVAL)", fd, err)
+		}
+
+		const minFD = maxFD - 2
+		if _, err := table.NewFDAt(ctx, minFD, file, FDFlags{}); err != nil {
+			t.Fatalf("NewFDAt: %v", err)
+		}
+		flags := FDFlags{CloseOnExec: true}
+		fd, err := table.NewFD(ctx, minFD, file, flags)
+		if err != nil || fd != maxFD-1 {
+			t.Fatalf("NewFD(%d) = (%d, %v), want (%d, nil)", minFD, fd, err, maxFD-1)
+		}
+		got, gotFlags := table.Get(fd)
+		if got != nil {
+			got.DecRef(ctx)
+		}
+		if got != file || gotFlags != flags {
+			t.Fatalf("Get(%d) = (%p, %+v), want (%p, %+v)", fd, got, gotFlags, file, flags)
+		}
+		if fd, err := table.NewFD(ctx, maxFD-1, file, FDFlags{}); fd != -1 || !linuxerr.Equals(linuxerr.EMFILE, err) {
+			t.Fatalf("NewFD(%d) = (%d, %v), want (-1, EMFILE)", maxFD-1, fd, err)
+		}
+	})
+}
+
+func TestFDTableNewFDsRollback(t *testing.T) {
+	runTest(t, func(ctx context.Context, table *FDTable, first *vfs.FileDescription, _ *limits.LimitSet) {
+		second := newTestFD(ctx, first.Mount().Filesystem().VirtualFilesystem())
+		defer second.DecRef(ctx)
+		defer table.DecRef(ctx)
+
+		// Leave only the first of the two requested slots available.
+		if _, err := table.NewFDAt(ctx, maxFD-1, second, FDFlags{}); err != nil {
+			t.Fatalf("NewFDAt: %v", err)
+		}
+		firstRefs, secondRefs := first.ReadRefs(), second.ReadRefs()
+		fds, err := table.NewFDs(ctx, maxFD-2, []*vfs.FileDescription{first, second}, FDFlags{})
+		if fds != nil || !linuxerr.Equals(linuxerr.EMFILE, err) {
+			t.Fatalf("NewFDs = (%v, %v), want (nil, EMFILE)", fds, err)
+		}
+		if got := first.ReadRefs(); got != firstRefs {
+			t.Errorf("First file references after failed NewFDs = %d, want %d", got, firstRefs)
+		}
+		if got := second.ReadRefs(); got != secondRefs {
+			t.Errorf("Second file references after failed NewFDs = %d, want %d", got, secondRefs)
+		}
+		if fd, err := table.NewFD(ctx, maxFD-2, first, FDFlags{}); err != nil || fd != maxFD-2 {
+			t.Fatalf("NewFD after rollback = (%d, %v), want (%d, nil)", fd, err, maxFD-2)
 		}
 	})
 }
@@ -274,6 +331,20 @@ func BenchmarkFDLookupAndDecRef(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			tf, _ := fdTable.Get(fds[i%len(fds)])
 			tf.DecRef(ctx)
+		}
+	})
+}
+
+func BenchmarkNewFD(b *testing.B) {
+	runTest(b, func(ctx context.Context, table *FDTable, file *vfs.FileDescription, _ *limits.LimitSet) {
+		defer table.DecRef(ctx)
+		b.ReportAllocs()
+		for b.Loop() {
+			fd, err := table.NewFD(ctx, 0, file, FDFlags{})
+			if err != nil {
+				b.Fatalf("NewFD: %v", err)
+			}
+			table.Remove(ctx, fd).DecRef(ctx)
 		}
 	})
 }
