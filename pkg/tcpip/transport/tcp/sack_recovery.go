@@ -68,7 +68,7 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
 				return dataSent
 			}
 			dataSent = true
-			snd.Outstanding++
+			snd.setOutstanding(nextSeg, nextSeg.outstanding+1)
 			snd.updateWriteNext(nextSeg.Next())
 			continue
 		}
@@ -80,7 +80,7 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
 		// "The estimate of the amount of data outstanding in the network
 		// must be updated by incrementing pipe by the number of octets
 		// transmitted in (C.1)."
-		snd.Outstanding++
+		snd.setOutstanding(nextSeg, nextSeg.outstanding+1)
 		dataSent = true
 		snd.sendSegment(nextSeg)
 
