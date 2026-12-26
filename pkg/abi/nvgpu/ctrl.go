@@ -64,6 +64,12 @@ const (
 	NV0000_CTRL_CMD_CLIENT_SET_INHERITED_SHARE_POLICY = 0xd04
 )
 
+// +marshal
+type NV0000_CTRL_CLIENT_SET_INHERITED_SHARE_POLICY_PARAMS struct {
+	_           structs.HostLayout
+	SharePolicy RS_SHARE_POLICY
+}
+
 // From src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000event.h:
 const (
 	NV0000_CTRL_CMD_EVENT_SET_NOTIFICATION = 0x501
