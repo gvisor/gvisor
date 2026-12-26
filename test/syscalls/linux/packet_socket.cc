@@ -27,6 +27,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -39,6 +40,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/time/time.h"
 #include "test/syscalls/linux/ip_socket_test_util.h"
 #include "test/util/capability_util.h"
 #include "test/util/file_descriptor.h"
@@ -48,6 +50,7 @@
 #include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
+#include "test/util/timer_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -493,6 +496,26 @@ TEST_P(PacketSocketTest, SendWithoutTargetDevice) {
                      reinterpret_cast<const struct sockaddr*>(&no_dev_addr),
                      sizeof(no_dev_addr)),
               SyscallFailsWithErrno(ENXIO));
+}
+
+// Packet sockets do not support shutdown, so a read is not shut down.
+TEST_P(PacketSocketTest, ShutdownNotSupported) {
+  EXPECT_THAT(shutdown(socket_.get(), SHUT_RD),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+
+  // The read waits until the timeout.
+  constexpr absl::Duration kTimeout = absl::Milliseconds(100);
+  const struct timeval tv = absl::ToTimeval(kTimeout);
+  ASSERT_THAT(
+      setsockopt(socket_.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
+      SyscallSucceeds());
+  char c;
+  MonotonicTimer timer;
+  timer.Start();
+  EXPECT_THAT(RetryEINTR(recv)(socket_.get(), &c, sizeof(c), 0),
+              SyscallFailsWithErrno(EAGAIN));
+  // Allow for small differences between the clocks.
+  EXPECT_GE(timer.Duration(), kTimeout / 2);
 }
 
 INSTANTIATE_TEST_SUITE_P(AllPacketSocketTests, PacketSocketTest,

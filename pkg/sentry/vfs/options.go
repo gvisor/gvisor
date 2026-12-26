@@ -174,6 +174,12 @@ type OpenOptions struct {
 type ReadOptions struct {
 	// Flags contains flags as specified for preadv2(2).
 	Flags uint32
+
+	// Blocking is true if the caller has decided that the read mode of the file
+	// is blocking. The implementation still must not block, but if the file is
+	// shut down for reading and has no data, it must return EOF instead of
+	// ErrWouldBlock. If Blocking is false, the caller may still wait.
+	Blocking bool
 }
 
 // RenameOptions contains options to VirtualFilesystem.RenameAt() and
