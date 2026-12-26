@@ -284,8 +284,22 @@ type Loader struct {
 	// (Kernel.BeforeResume) runs outside Kernel.extMu, so save N's cleanup can
 	// clear state that save N+1's in-progress Kernel.SaveTo has just set up.
 	//
-	// Lock order: saveMu is taken before mu.
+	// Lock order: saveMu is taken before imageMu.
 	saveMu sync.Mutex
+
+	// imageMu keeps container operations out of a kernel image. It is locked for
+	// writing while the image is written, and for reading by operations that
+	// start, destroy or change a running container. Otherwise, the image can
+	// contain a half-started container, or references that nothing releases
+	// after a restore.
+	//
+	// Do not hold it while waiting for a client or for the application, for
+	// example to copy a file to a client's pipe: that could block saves forever,
+	// and a waiting save blocks all operations that take this lock.
+	//
+	// Lock order: imageMu is taken before mu, so that calls that need only mu,
+	// such as state queries, do not wait for the image.
+	imageMu sync.RWMutex
 
 	// mu guards the fields below.
 	mu sync.Mutex
@@ -365,9 +379,10 @@ type Loader struct {
 	// so at most one resumeOp is active.
 	// +checklocks:mu
 	resumeOp *resumeOp
-	// resumeDisabled stops new checkpoint resume work during Destroy.
+	// destroyed is set by Destroy. It stops new checkpoint resume work and
+	// container starts.
 	// +checklocks:mu
-	resumeDisabled bool
+	destroyed bool
 
 	// savings contains the restore savings (eg CPU and wall time saved).
 	//
@@ -1199,8 +1214,9 @@ func (l *Loader) Destroy() {
 		l.cgroup2Mount.DecRef(ctx)
 		l.cgroup2Mount = nil
 	}
-	// Stop new checkpoint resumes, so that lastResume stays the last one.
-	l.resumeDisabled = true
+	// This also stops new checkpoint resumes, so that lastResume stays the last
+	// one.
+	l.destroyed = true
 	lastResume := l.resumeOp
 	l.mu.Unlock()
 
@@ -1796,8 +1812,11 @@ func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
 // the newly created process. Used FDs are either closed or released. It's safe
 // for the caller to close any remaining files upon return.
 //
+// +checklocksexclude:l.imageMu
 // +checklocksexclude:l.mu
 func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf, rootfsUpperTarFD *fd.FD) error {
+	l.imageMu.RLock()
+	defer l.imageMu.RUnlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -1809,6 +1828,12 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	ep := l.processes[execID{cid: cid}]
 	if ep == nil {
 		return fmt.Errorf("trying to start a deleted container %q", cid)
+	}
+	// Destroy released the PID namespaces and shared mounts that a start uses.
+	// It can run before a start that waited for a save, because the sandbox
+	// exits after a save that does not resume.
+	if l.destroyed {
+		return errLoaderDestroyed
 	}
 
 	if err := l.checkSubcontainerHostFSAccess(conf, spec, goferMountConfs, devGoferFD != nil, cid); err != nil {
@@ -2113,8 +2138,11 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 // destroySubcontainer stops a container if it is still running and cleans up
 // its filesystem.
 //
+// +checklocksexclude:l.imageMu
 // +checklocksexclude:l.mu
 func (l *Loader) destroySubcontainer(cid string) error {
+	l.imageMu.RLock()
+	defer l.imageMu.RUnlock()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -2159,8 +2187,11 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	return nil
 }
 
+// +checklocksexclude:l.imageMu
 // +checklocksexclude:l.mu
 func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
+	l.imageMu.RLock()
+	defer l.imageMu.RUnlock()
 	// Hold the lock for the entire operation to ensure that exec'd process is
 	// added to 'processes' in case it races with destroyContainer().
 	l.mu.Lock()
@@ -2373,7 +2404,7 @@ func (l *Loader) waitRestoreIfInProgress() error {
 // +checklocksexclude:l.mu
 func (l *Loader) startAsyncResume() error {
 	l.mu.Lock()
-	if l.resumeDisabled {
+	if l.destroyed {
 		l.mu.Unlock()
 		return errLoaderDestroyed
 	}
@@ -2389,16 +2420,16 @@ func (l *Loader) startAsyncResume() error {
 func (l *Loader) waitResumeForSave() error {
 	l.mu.Lock()
 	op := l.resumeOp
-	disabled := l.resumeDisabled
+	disabled := l.destroyed
 	l.mu.Unlock()
 	if op != nil {
 		<-op.done
 		if op.err != nil {
 			return op.err
 		}
-		// Recheck resumeDisabled in case Destroy ran while waiting.
+		// Recheck destroyed in case Destroy ran while waiting.
 		l.mu.Lock()
-		disabled = l.resumeDisabled
+		disabled = l.destroyed
 		l.mu.Unlock()
 	}
 	if disabled {
