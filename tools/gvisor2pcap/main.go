@@ -73,11 +73,10 @@ func run() error {
 		return err
 	}
 
-	// Write the pcap header.
-	ep, err := sniffer.NewWithWriter(nil, output, packetTruncateSize)
-	if err != nil {
-		return fmt.Errorf("failed to create sniffer: %w", err)
+	if err := sniffer.WritePCAPHeader(output, packetTruncateSize); err != nil {
+		return fmt.Errorf("failed to write pcap header: %w", err)
 	}
+	ep := sniffer.NewWithWriter(nil, output, packetTruncateSize)
 	// Suppress text output.
 	sniffer.LogPackets.Store(0)
 

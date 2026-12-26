@@ -153,9 +153,9 @@ const NetworkCreateLinksAndRoutes = "Network.CreateLinksAndRoutes"
 
 // CreateLinksAndRoutesArgs are arguments to CreateLinkAndRoutes.
 type CreateLinksAndRoutesArgs struct {
-	// FilePayload contains the fds associated with the FDBasedLinks. The
-	// number of fd's should match the sum of the NumChannels field of the
-	// FDBasedLink entries below.
+	// FilePayload contains the FDs of all FDBasedLinks (NumChannels each) or
+	// XDPLinks, then the PCAP file if PCAP is set, then the NAT rules if
+	// NATBlob is set.
 	urpc.FilePayload
 
 	LoopbackLinks []LoopbackLink

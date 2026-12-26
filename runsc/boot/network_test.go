@@ -15,9 +15,13 @@
 package boot
 
 import (
+	"bytes"
+	"encoding/binary"
+	"io"
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"testing"
 	"time"
 
@@ -29,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -291,4 +296,142 @@ func TestCreateLinksAndRoutesExternalLoopback(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestPCAPMultipleLinks checks that all links write to the PCAP file that
+// follows their FDs, that the file has a single header, and that the links close
+// it when the stack is destroyed.
+func TestPCAPMultipleLinks(t *testing.T) {
+	// The file header starts with the magic number, a record header with the
+	// time in seconds.
+	const (
+		pcapMagic            = 0xa1b2c3d4
+		pcapHeaderSize       = 24
+		pcapRecordHeaderSize = 16
+		pcapRecordLenOffset  = 8
+	)
+
+	creator := &sandboxNetstackCreator{
+		clock: tcpip.NewStdClock(),
+		uid:   &testUniqueIDProvider{},
+	}
+	inetStack, err := creator.CreateStack()
+	if err != nil {
+		t.Fatalf("CreateStack(): %v", err)
+	}
+	s := inetStack.(*netstack.Stack).Stack
+
+	// A pipe lets the test block until a record arrives.
+	pcapReader, pcapWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("Pipe(): %v", err)
+	}
+	closeFile := func(f *os.File) {
+		if err := f.Close(); err != nil {
+			t.Errorf("closing %s: %v", f.Name(), err)
+		}
+	}
+	defer closeFile(pcapReader)
+	var linkEPs []stack.LinkEndpoint
+	func() {
+		defer closeFile(pcapWriter)
+		// The links write to the pipe until the stack is destroyed.
+		defer s.Destroy()
+
+		args := &sentryapi.CreateLinksAndRoutesArgs{PCAP: true}
+		type testLink struct {
+			name   string
+			peer   *os.File
+			packet []byte
+		}
+		var links []testLink
+		// Three links, so that counting one FD too many for each link runs past the
+		// end of the FDs.
+		for i, name := range []string{"eth0", "eth1", "eth2"} {
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
+			if err != nil {
+				t.Fatalf("Socketpair(%s): %v", name, err)
+			}
+			ep := os.NewFile(uintptr(fds[0]), name)
+			defer closeFile(ep)
+			peer := os.NewFile(uintptr(fds[1]), name+"-peer")
+			defer closeFile(peer)
+
+			subnet := byte(i + 1)
+			addr := netip.AddrFrom4([4]byte{192, 168, subnet, 1})
+			peerAddr := netip.AddrFrom4([4]byte{192, 168, subnet, 2})
+			mac := net.HardwareAddr{0x02, 0x00, 0x00, 0x00, subnet, 0x01}
+			peerMAC := tcpip.LinkAddress([]byte{0x02, 0x00, 0x00, 0x00, subnet, 0x02})
+			args.FilePayload.Files = append(args.FilePayload.Files, ep)
+			args.FDBasedLinks = append(args.FDBasedLinks, sentryapi.FDBasedLink{
+				Name:        name,
+				MTU:         1500,
+				LinkAddress: mac,
+				Addresses:   []netip.Prefix{netip.PrefixFrom(addr, 24)},
+				NumChannels: 1,
+			})
+			links = append(links, testLink{
+				name:   name,
+				peer:   peer,
+				packet: wrapEthernetFrame(tcpip.LinkAddress(mac), peerMAC, header.IPv4ProtocolNumber, buildICMPv4EchoPacket(peerAddr, addr)),
+			})
+		}
+		args.FilePayload.Files = append(args.FilePayload.Files, pcapWriter)
+
+		cm := &containerManager{l: &Loader{}}
+		if err := cm.SetNetworkArgs(args, nil); err != nil {
+			t.Fatalf("SetNetworkArgs(): %v", err)
+		}
+		var networkArgs sentryapi.CreateLinksAndRoutesArgs
+		if err := cm.GetNetworkConfig(nil, &networkArgs); err != nil {
+			t.Fatalf("GetNetworkConfig(): %v", err)
+		}
+		for _, f := range networkArgs.FilePayload.Files {
+			defer closeFile(f)
+		}
+		n := &Network{Stack: s}
+		if err := n.CreateLinksAndRoutes(&networkArgs, nil); err != nil {
+			t.Fatalf("CreateLinksAndRoutes(): %v", err)
+		}
+		for _, link := range links {
+			linkEPs = append(linkEPs, s.GetLinkEndpointByName(link.name))
+		}
+
+		var pcapHeader [pcapHeaderSize]byte
+		if _, err := io.ReadFull(pcapReader, pcapHeader[:]); err != nil {
+			t.Fatalf("reading the PCAP header: %v", err)
+		}
+		if got := binary.LittleEndian.Uint32(pcapHeader[:]); got != pcapMagic {
+			t.Fatalf("PCAP magic number = %#x, want %#x", got, pcapMagic)
+		}
+		for _, link := range links {
+			if _, err := link.peer.Write(link.packet); err != nil {
+				t.Fatalf("writing to the peer of %s: %v", link.name, err)
+			}
+			// The stack also sends packets of its own, such as echo replies.
+			for {
+				var recordHeader [pcapRecordHeaderSize]byte
+				if _, err := io.ReadFull(pcapReader, recordHeader[:]); err != nil {
+					t.Fatalf("reading a PCAP record header for %s: %v", link.name, err)
+				}
+				if binary.LittleEndian.Uint32(recordHeader[:]) == pcapMagic {
+					t.Fatal("the PCAP file has a second header")
+				}
+				record := make([]byte, binary.LittleEndian.Uint32(recordHeader[pcapRecordLenOffset:]))
+				if _, err := io.ReadFull(pcapReader, record); err != nil {
+					t.Fatalf("reading a PCAP record for %s: %v", link.name, err)
+				}
+				if bytes.Equal(record, link.packet[header.EthernetMinimumSize:]) {
+					break
+				}
+			}
+		}
+	}()
+
+	// The end of the pipe is reached only if nothing holds the capture open.
+	if _, err := io.Copy(io.Discard, pcapReader); err != nil {
+		t.Errorf("reading the PCAP file to its end: %v", err)
+	}
+	// The garbage collector must not close a file that a link left open.
+	runtime.KeepAlive(linkEPs)
 }
