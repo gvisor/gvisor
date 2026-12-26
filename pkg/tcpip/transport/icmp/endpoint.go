@@ -635,15 +635,20 @@ func (e *endpoint) bindLocked(addr tcpip.FullAddress) tcpip.Error {
 func (e *endpoint) isBroadcastOrMulticast(nicID tcpip.NICID, addr netip.Addr) bool {
 	return addr == header.IPv4Broadcast ||
 		header.IsV4MulticastAddress(addr) ||
-		header.IsV6MulticastAddress(addr) ||
 		e.stack.IsSubnetBroadcast(nicID, e.net.NetProto(), addr)
 }
 
 // Bind binds the endpoint to a specific local address and port.
 // Specifying a NIC is optional.
 func (e *endpoint) Bind(addr tcpip.FullAddress) tcpip.Error {
-	if addr.Addr.IsValid() && e.isBroadcastOrMulticast(addr.NIC, addr.Addr) {
-		return &tcpip.ErrBadLocalAddress{}
+	if addr.Addr.IsValid() {
+		// Linux returns EINVAL for IPv6 multicast, unlike other bad local addresses.
+		if header.IsV6MulticastAddress(addr.Addr) {
+			return &tcpip.ErrInvalidEndpointState{}
+		}
+		if e.isBroadcastOrMulticast(addr.NIC, addr.Addr) {
+			return &tcpip.ErrBadLocalAddress{}
+		}
 	}
 
 	e.mu.Lock()
