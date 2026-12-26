@@ -49,6 +49,10 @@ const (
 	// ackDelta is the maximum time between ACKs for them to be considered part
 	// of the same ACK Train during HyStart
 	ackDelta = 2 * time.Millisecond
+
+	// maxDelayExitRounds is how many rounds a delay increase that ended slow
+	// start has to pass in for slow start to resume.
+	maxDelayExitRounds = 20
 )
 
 // cubicState stores the variables related to TCP CUBIC congestion
@@ -65,6 +69,17 @@ type cubicState struct {
 	// numCongestionEvents tracks the number of congestion events since last
 	// RTO.
 	numCongestionEvents int
+
+	// delayExitRTT is nonzero after 'Delay increase' ended slow start, while
+	// that may still be undone. A round whose RTT is below it shows that the
+	// increase was not a standing queue.
+	delayExitRTT time.Duration
+
+	// delayExitRounds is the number of rounds completed since then.
+	delayExitRounds int
+
+	// delayExitWMax and delayExitWLastMax are WMax and WLastMax from before.
+	delayExitWMax, delayExitWLastMax float64
 
 	s *sender
 }
@@ -134,7 +149,9 @@ func (c *cubicState) startEpoch() {
 // that two detection algorithms run in parallel ('ACK train' and 'Delay
 // increase').  The RFC version includes only the latter algorithm and adds an
 // intermediate phase called Conservative Slow Start, which is not implemented
-// here.
+// here. Instead, checkDelayExit undoes a 'Delay increase' exit if the delay
+// passes: delay on a wireless path varies by more than the thresholds without
+// any queue at the bottleneck.
 //
 // +checklocks:c.s.ep.mu
 func (c *cubicState) updateHyStart(rtt time.Duration, ackTime tcpip.MonotonicTime) {
@@ -174,8 +191,45 @@ func (c *cubicState) updateHyStart(rtt time.Duration, ackTime tcpip.MonotonicTim
 		)
 		if c.CurrRTT >= (c.LastRTT + thresh) {
 			// Triggered HyStart safe exit threshold
+			if c.s.Ssthresh == InitialSsthresh {
+				// The ACK train did not end slow start on this same ACK. If
+				// it did, a lower RTT later must not undo that.
+				c.delayExitRTT = c.LastRTT + thresh
+				c.delayExitRounds = 0
+				c.delayExitWMax, c.delayExitWLastMax = c.WMax, c.WLastMax
+			}
 			c.s.Ssthresh = c.s.SndCwnd
 		}
+	}
+}
+
+// checkDelayExit resumes slow start if the delay increase that ended it has
+// passed.
+//
+// +checklocks:c.s.ep.mu
+func (c *cubicState) checkDelayExit(rtt time.Duration, ackTime tcpip.MonotonicTime) {
+	if rtt < 0 {
+		return
+	}
+	if c.EndSeq.LessThan(c.s.SndUna) {
+		c.beginHyStartRound(ackTime)
+		c.delayExitRounds++
+		if c.delayExitRounds > maxDelayExitRounds {
+			// The delay increase lasted.
+			c.delayExitRTT = 0
+			return
+		}
+	}
+	if ackTime.Sub(c.LastAck) < ackDelta {
+		// Keep following the ACK train in case slow start resumes.
+		c.LastAck = ackTime
+	}
+	c.CurrRTT = min(c.CurrRTT, rtt)
+	c.SampleCount++
+	if c.SampleCount >= nRTTSample && c.CurrRTT < c.delayExitRTT {
+		c.delayExitRTT = 0
+		c.s.Ssthresh = InitialSsthresh
+		c.WMax, c.WLastMax = c.delayExitWMax, c.delayExitWLastMax
 	}
 }
 
@@ -228,8 +282,18 @@ func (c *cubicState) updateSlowStart(packetsAcked int) int {
 // +checklocks:c.s.ep.mu
 // +checklocksexclude:c.s.rtt.rttMutex
 func (c *cubicState) Update(packetsAcked int, rtt time.Duration, ackTime tcpip.MonotonicTime) {
+	delayExit := c.delayExitRTT != 0
+	if delayExit {
+		if c.s.Outstanding+packetsAcked < c.s.SndCwnd/2 {
+			// The sender ran out of data, so a queue it had built has drained.
+			// A lower RTT no longer shows that there was none.
+			c.delayExitRTT = 0
+		} else {
+			c.checkDelayExit(rtt, ackTime)
+		}
+	}
 	slowStart := c.s.SndCwnd < c.s.Ssthresh
-	if c.s.Ssthresh == InitialSsthresh && slowStart {
+	if c.s.Ssthresh == InitialSsthresh && slowStart && !delayExit {
 		c.updateHyStart(rtt, ackTime)
 	}
 	if slowStart {
@@ -312,6 +376,8 @@ func (c *cubicState) getCwnd(packetsAcked, sndCwnd int, srtt time.Duration) int 
 //
 // +checklocks:c.s.ep.mu
 func (c *cubicState) HandleLossDetected() {
+	c.delayExitRTT = 0
+
 	// See: https://tools.ietf.org/html/rfc8312#section-4.5
 	c.numCongestionEvents++
 	c.T = c.s.ep.stack.Clock().NowMonotonic()
@@ -326,6 +392,7 @@ func (c *cubicState) HandleLossDetected() {
 //
 // +checklocks:c.s.ep.mu
 func (c *cubicState) HandleRTOExpired() {
+	c.delayExitRTT = 0
 	// See: https://tools.ietf.org/html/rfc8312#section-4.6
 	c.T = c.s.ep.stack.Clock().NowMonotonic()
 	c.numCongestionEvents = 0
@@ -365,6 +432,8 @@ func (c *cubicState) PostRecovery() {
 //
 // +checklocks:c.s.ep.mu
 func (c *cubicState) HandleWindowRestart() {
+	// The queue drained while idle, so a lower RTT no longer tells anything.
+	c.delayExitRTT = 0
 	if c.s.SndCwnd >= c.s.Ssthresh {
 		// Linux tcp_cwnd_restart() updates ssthresh and cubictcp_cwnd_event()
 		// shifts the epoch by the idle time on CA_EVENT_TX_START. Our sender
