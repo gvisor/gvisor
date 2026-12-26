@@ -154,7 +154,7 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 		putDentryReadWriter(rw)
 		if d.inode.fs.opts.interop != InteropModeShared {
 			// Compare Linux's mm/filemap.c:do_generic_file_read() => file_accessed().
-			d.touchAtimeLocked(fd.vfsfd.Mount())
+			d.touchAtime(fd.vfsfd.Mount())
 		}
 	} else {
 		rw := getDentryReadWriter(ctx, d, offset)
