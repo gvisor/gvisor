@@ -565,6 +565,66 @@ func TestAsyncLoadShortRead(t *testing.T) {
 	}
 }
 
+// registeringPageReader needs destinations to be registered before Close, like
+// the checkpoint gofer client.
+type registeringPageReader struct {
+	stateio.AsyncReader
+	closed bool
+}
+
+func (*registeringPageReader) NeedRegisterDestinationFD() bool { return true }
+
+func (r *registeringPageReader) RegisterDestinationFD(
+	int32,
+	uint64,
+	[]stateio.ClientFileRangeSetting,
+) (stateio.DestinationFile, error) {
+	if r.closed {
+		return nil, os.ErrClosed
+	}
+	return nil, nil
+}
+
+func (r *registeringPageReader) Close() error {
+	r.closed = true
+	return r.AsyncReader.Close()
+}
+
+// TestAsyncLoadAfterReadError checks that LoadFrom returns the error of an
+// earlier page read, not an error from using the pages file after its Close.
+func TestAsyncLoadAfterReadError(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	src := newSaveTestMemoryFile(t, "", false)
+	fr := allocateSaveTestPages(t, src)
+	pwritePage(t, src, fr, 0, 1)
+	meta, _ := saveTestPageFiles(t, src, false)
+	// The pages file is empty, so the read of the page is short.
+	reader := &registeringPageReader{AsyncReader: stateio.NewIOReader(bytes.NewReader(nil), page, 1, 1)}
+	done := make(chan error, 1)
+	loader, err := StartAsyncPagesFileLoad(reader, func(err error) { done <- err }, nil, AsyncPagesFileLoadOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(loader.MemoryFilesDone)
+
+	first := newSaveTestMemoryFile(t, "", false)
+	if err := first.LoadFrom(t.Context(), bytes.NewReader(meta), &LoadOpts{PagesFile: loader}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { first.DecRef(fr) })
+	// The loader reports its result after it closes the pages file.
+	if got, want := <-done, linuxerr.EIO; got != want {
+		t.Fatalf("page loader: got %v, want %v", got, want)
+	}
+
+	// Load no pages, because LoadFrom does not free them when it fails.
+	emptyMeta, _ := saveTestPageFiles(t, newSaveTestMemoryFile(t, "", false), false)
+	second := newSaveTestMemoryFile(t, "", false)
+	if got, want := second.LoadFrom(t.Context(), bytes.NewReader(emptyMeta), &LoadOpts{PagesFile: loader}), linuxerr.EIO; got != want {
+		t.Errorf("second LoadFrom: got %v, want %v", got, want)
+	}
+}
+
 type blockingPageReader struct {
 	stateio.AsyncReader
 	started chan struct{}
