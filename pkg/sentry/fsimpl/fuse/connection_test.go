@@ -102,7 +102,7 @@ func TestConnectionAbort(t *testing.T) {
 	for i := 0; i < int(numRequests); i++ {
 		req := conn.NewRequest(creds, uint32(i), uint64(i), 0, &testObj)
 		conn.mu.Lock()
-		fut, err := conn.callFutureLocked(req)
+		fut, err := conn.callFutureLocked(s.Ctx, req)
 		conn.mu.Unlock()
 		if err != nil {
 			t.Fatalf("callFutureLocked failed: %v", err)

@@ -105,6 +105,23 @@ type Request struct {
 	// killed before the request has been read by the server. Analogous to
 	// Linux's FR_FORCE.
 	force bool
+	// replySize is the range of the payload size of a reply without an error.
+	// The zero value means that such a reply has no payload.
+	replySize sizeRange
+}
+
+// sizeRange is a range of sizes, including both ends.
+//
+// +stateify savable
+type sizeRange struct {
+	min uint32
+	max uint32
+}
+
+// sizeOf returns the range that contains only the size of m.
+func sizeOf(m marshal.Marshallable) sizeRange {
+	size := uint32(m.SizeBytes())
+	return sizeRange{min: size, max: size}
 }
 
 // newInterruptRequest creates a FUSE_INTERRUPT request for the request with
@@ -172,34 +189,43 @@ type futureResponse struct {
 	// If this request is async.
 	async bool
 
+	// replySize is the replySize of the corresponding request.
+	replySize sizeRange
+
 	// The following fields implement the interrupt semantics described in
 	// Linux's Documentation/filesystems/fuse.rst ("Interrupting filesystem
 	// operations"). They are protected by connection.mu.
 
 	// sent is true if the request has been transferred to the FUSE server.
+	//
+	// sent has no annotation: a futureResponse does not refer to its connection.
 	sent bool
 
 	// interrupted is true if the task waiting on this request was
 	// interrupted by a signal. If the request has not yet been sent, a
 	// FUSE_INTERRUPT request is queued once it is.
+	//
+	// interrupted has no annotation: a futureResponse does not refer to its
+	// connection.
 	interrupted bool
 
 	// intrReq is the FUSE_INTERRUPT request for this request, if one is
-	// queued in connection.interrupts and has not been read by the server.
+	// pending: it waits in connection.interrupts for the server to read it, or
+	// for hostConnection.sendInterrupt to write it.
+	//
+	// intrReq has no annotation: a futureResponse does not refer to its
+	// connection.
 	intrReq *Request
-
-	// buf is a fixed-size buffer for response data. The host connection
-	// path slices data from this buffer to avoid a per-response allocation.
-	buf [linux.FUSE_MIN_READ_BUFFER]byte
 }
 
 // newFutureResponse creates a future response to a FUSE request.
 func newFutureResponse(req *Request) *futureResponse {
 	return &futureResponse{
-		opcode: req.hdr.Opcode,
-		ch:     make(chan struct{}),
-		unique: req.id,
-		async:  req.async,
+		opcode:    req.hdr.Opcode,
+		ch:        make(chan struct{}),
+		unique:    req.id,
+		async:     req.async,
+		replySize: req.replySize,
 	}
 }
 
@@ -235,6 +261,25 @@ type Response struct {
 	opcode linux.FUSEOpcode
 	hdr    linux.FUSEHeaderOut
 	data   []byte
+}
+
+// validReplyError returns true if the error in hdr is 0 or a negated error
+// number that a server can send. The numbers from 512 (ERESTARTSYS) are only for
+// use in a kernel. A message with ID 0 is a notification, which uses the field
+// for its type.
+func validReplyError(hdr *linux.FUSEHeaderOut) bool {
+	return hdr.Unique == 0 || (hdr.Error <= 0 && hdr.Error > -512)
+}
+
+// validReplySize returns true if the size in hdr is correct for a reply to a
+// request that has the given replySize. A reply with an error has no payload.
+func validReplySize(hdr *linux.FUSEHeaderOut, replySize sizeRange) bool {
+	if hdr.Error != 0 {
+		replySize = sizeRange{}
+	}
+	minLen := uint64(linux.SizeOfFUSEHeaderOut) + uint64(replySize.min)
+	maxLen := uint64(linux.SizeOfFUSEHeaderOut) + uint64(replySize.max)
+	return minLen <= uint64(hdr.Len) && uint64(hdr.Len) <= maxLen
 }
 
 // Error returns the error of the FUSE call.

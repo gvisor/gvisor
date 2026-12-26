@@ -62,6 +62,10 @@ var (
 	MaxUserCongestionThreshold uint16 = fuseDefaultCongestionThreshold
 )
 
+// initReplySize allows the reply of a server that implements an older version of
+// the protocol.
+var initReplySize = sizeRange{min: minInitSize, max: uint32((*linux.FUSEInitOut)(nil).SizeBytes())}
+
 // InitSend sends a FUSE_INIT request.
 func (conn *connection) InitSend(creds *auth.Credentials, pid uint32) error {
 	in := linux.FUSEInitIn{
@@ -73,6 +77,7 @@ func (conn *connection) InitSend(creds *auth.Credentials, pid uint32) error {
 	}
 
 	req := conn.NewRequest(creds, pid, 0, linux.FUSE_INIT, &in)
+	req.replySize = initReplySize
 	// Since there is no task to block on and FUSE_INIT is the request
 	// to unblock other requests, use context.Background().
 	return conn.CallAsync(context.Background(), req)
@@ -82,19 +87,30 @@ func (conn *connection) InitSend(creds *auth.Credentials, pid uint32) error {
 //
 // +checklocks:conn.mu
 func (conn *connection) InitRecv(res *Response, hasSysAdminCap bool) error {
-	if err := res.Error(); err != nil {
+	initOut, err := parseInitReply(res)
+	if err != nil {
+		// The server cannot reply again, so fail the requests that wait for
+		// initialization.
+		conn.connInitError = true
+		conn.setInitializedLocked()
 		return err
 	}
+	return conn.initProcessReply(&initOut, hasSysAdminCap)
+}
 
+// parseInitReply returns the payload of a FUSE_INIT reply.
+func parseInitReply(res *Response) (linux.FUSEInitOut, error) {
+	if err := res.Error(); err != nil {
+		return linux.FUSEInitOut{}, err
+	}
 	if res.DataLen() < minInitSize {
-		return linuxerr.EINVAL
+		return linux.FUSEInitOut{}, linuxerr.EINVAL
 	}
 	initRes := fuseInitRes{initLen: res.DataLen()}
 	if err := res.UnmarshalPayload(&initRes); err != nil {
-		return err
+		return linux.FUSEInitOut{}, err
 	}
-
-	return conn.initProcessReply(&initRes.initOut, hasSysAdminCap)
+	return initRes.initOut, nil
 }
 
 // initProcessReply applies the limits and flags negotiated with the FUSE server.
@@ -197,37 +213,28 @@ func (conn *connection) Abort(ctx context.Context) {
 	// Callers waiting for INIT will see that the connection is disconnected.
 	conn.setInitializedLocked()
 
-	for unique, fut := range conn.completions {
+	for _, fut := range conn.completions {
 		// Any pending interrupt was removed above.
 		fut.intrReq = nil
-		conn.sendError(ctx, -int32(unix.ECONNABORTED), unique)
+		conn.failRequest(ctx, fut, -int32(unix.ECONNABORTED))
 	}
 
-	// sendError signals fullQueueCh, so close it after completing requests.
+	// failRequest signals fullQueueCh, so close it after completing requests.
 	close(conn.fullQueueCh)
 
 	// TODO(gvisor.dev/issue/3528): Forget all pending forget reqs.
 }
 
-// sendError sends an error response to the waiting task (if any) by calling sendResponse().
+// failRequest completes the request of fut, which must be in conn.completions,
+// with the given negative error number.
 //
 // +checklocks:conn.mu
-func (conn *connection) sendError(ctx context.Context, errno int32, unique linux.FUSEOpID) error {
-	// Return the error to the calling task.
-	respHdr := linux.FUSEHeaderOut{
+func (conn *connection) failRequest(ctx context.Context, fut *futureResponse, errno int32) {
+	delete(conn.completions, fut.unique)
+	fut.hdr = &linux.FUSEHeaderOut{
 		Len:    linux.SizeOfFUSEHeaderOut,
 		Error:  errno,
-		Unique: unique,
+		Unique: fut.unique,
 	}
-
-	fut, ok := conn.completions[respHdr.Unique]
-	if !ok {
-		// A response for a request we never sent,
-		// or for which we already received a reply (e.g. aborted).
-		return linuxerr.EINVAL
-	}
-	delete(conn.completions, respHdr.Unique)
-
-	fut.hdr = &respHdr
-	return conn.sendResponse(ctx, fut)
+	conn.sendResponse(ctx, fut)
 }

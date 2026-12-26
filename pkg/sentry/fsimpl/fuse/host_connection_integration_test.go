@@ -15,14 +15,24 @@
 package fuse
 
 import (
+	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 // testFUSEServer implements a minimal FUSE protocol server over a socketpair.
@@ -40,6 +50,9 @@ type testFUSEServer struct {
 	gotInitFlags uint32
 	// initReply, when non-nil, overrides the FUSE_INIT reply.
 	initReply *linux.FUSEInitOut
+	// readReplySize, when not 0, is the number of bytes in each FUSE_READ
+	// reply, whatever the size in the request.
+	readReplySize uint32
 }
 
 func newTestFUSEServer(fd int, backDir string) *testFUSEServer {
@@ -191,7 +204,11 @@ func (s *testFUSEServer) handleRead(hdr *linux.FUSEHeaderIn, payload []byte) []b
 		return s.replyError(hdr, -int32(unix.EBADF))
 	}
 
-	data := make([]byte, in.Size)
+	size := in.Size
+	if s.readReplySize != 0 {
+		size = s.readReplySize
+	}
+	data := make([]byte, size)
 	n, err := f.ReadAt(data, int64(in.Offset))
 	if err != nil && n == 0 {
 		return s.dataReply(hdr, nil)
@@ -293,42 +310,29 @@ func statToFUSEAttr(stat unix.Stat_t, ino uint64) linux.FUSEAttr {
 	}
 }
 
-// newTestHostFUSEConnection creates a socketpair, starts a FUSE protocol
-// server on one end backed by backDir, and returns a hostConnection using
-// the other end. The connection is fully initialized via FUSE_INIT.
-func newTestHostFUSEConnection(t *testing.T, backDir string) (*hostConnection, chan struct{}, func()) {
+// newTestHostFUSEConnection returns a hostConnection to a FUSE server that is
+// backed by backDir. If initReply is not nil, the server sends it as the reply
+// to FUSE_INIT. The connection and the server are stopped at the end of the
+// test.
+func newTestHostFUSEConnection(
+	t *testing.T,
+	backDir string,
+	initReply *linux.FUSEInitOut,
+) (*hostConnection, *testFUSEServer) {
 	t.Helper()
 
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
-	if err != nil {
-		t.Fatalf("Socketpair: %v", err)
-	}
-
-	server := newTestFUSEServer(fds[1], backDir)
+	hc, serverFD := newTestHostConnectionPair(t, 65536)
+	server := newTestFUSEServer(serverFD, backDir)
+	server.initReply = initReply
 	serverDone := make(chan struct{})
 	go server.serve(t, serverDone)
-
-	fsopts := filesystemOptions{
-		maxActiveRequests: maxActiveRequestsDefault,
-		maxRead:           65536,
-	}
-	conn, err := newFUSEConnectionOpts(&fsopts)
-	if err != nil {
-		unix.Close(fds[0])
-		unix.Close(fds[1])
-		t.Fatalf("newFUSEConnectionOpts: %v", err)
-	}
-	hc := newHostConnection(conn, int32(fds[0]))
-
-	cleanup := func() {
-		// Shutdown wakes goroutines blocked in read() on either end.
-		unix.Shutdown(fds[1], unix.SHUT_RDWR)
-		unix.Shutdown(fds[0], unix.SHUT_RDWR)
+	t.Cleanup(func() {
+		// This wakes the server if it is blocked in read(). t.Context() is
+		// canceled before cleanup functions run.
+		hc.release(context.Background())
 		<-serverDone
-		unix.Close(fds[0])
-		unix.Close(fds[1])
-	}
-	return hc, serverDone, cleanup
+	})
+	return hc, server
 }
 
 // TestHostFUSEReadFile exercises a full FUSE read through the host passthrough
@@ -344,8 +348,7 @@ func TestHostFUSEReadFile(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	hc, _, cleanup := newTestHostFUSEConnection(t, backDir)
-	defer cleanup()
+	hc, _ := newTestHostFUSEConnection(t, backDir, nil)
 
 	creds := auth.CredentialsFromContext(s.Ctx)
 
@@ -360,7 +363,8 @@ func TestHostFUSEReadFile(t *testing.T) {
 	// FUSE_LOOKUP "testfile"
 	lookupIn := linux.FUSELookupIn{Name: linux.CString("testfile")}
 	lookupReq := hc.conn.NewRequest(creds, 1, linux.FUSE_ROOT_ID, linux.FUSE_LOOKUP, &lookupIn)
-	lookupResp, err := hc.Call(s.Ctx, lookupReq)
+	lookupReq.replySize = sizeOf((*linux.FUSEEntryOut)(nil))
+	lookupResp, err := hc.conn.Call(s.Ctx, lookupReq)
 	if err != nil {
 		t.Fatalf("LOOKUP Call: %v", err)
 	}
@@ -378,7 +382,8 @@ func TestHostFUSEReadFile(t *testing.T) {
 	// FUSE_OPEN
 	openIn := linux.FUSEOpenIn{Flags: uint32(linux.O_RDONLY)}
 	openReq := hc.conn.NewRequest(creds, 1, entryOut.NodeID, linux.FUSE_OPEN, &openIn)
-	openResp, err := hc.Call(s.Ctx, openReq)
+	openReq.replySize = sizeOf((*linux.FUSEOpenOut)(nil))
+	openResp, err := hc.conn.Call(s.Ctx, openReq)
 	if err != nil {
 		t.Fatalf("OPEN Call: %v", err)
 	}
@@ -397,7 +402,8 @@ func TestHostFUSEReadFile(t *testing.T) {
 		Size:   uint32(hostarch.PageSize),
 	}
 	readReq := hc.conn.NewRequest(creds, 1, entryOut.NodeID, linux.FUSE_READ, &readIn)
-	readResp, err := hc.Call(s.Ctx, readReq)
+	readReq.replySize.max = readIn.Size
+	readResp, err := hc.conn.Call(s.Ctx, readReq)
 	if err != nil {
 		t.Fatalf("READ Call: %v", err)
 	}
@@ -412,12 +418,96 @@ func TestHostFUSEReadFile(t *testing.T) {
 	// FUSE_RELEASE
 	releaseIn := linux.FUSEReleaseIn{Fh: openOut.Fh}
 	releaseReq := hc.conn.NewRequest(creds, 1, entryOut.NodeID, linux.FUSE_RELEASE, &releaseIn)
-	releaseResp, err := hc.Call(s.Ctx, releaseReq)
+	releaseResp, err := hc.conn.Call(s.Ctx, releaseReq)
 	if err != nil {
 		t.Fatalf("RELEASE Call: %v", err)
 	}
 	if releaseResp.Error() != nil {
 		t.Fatalf("RELEASE error: %v", releaseResp.Error())
+	}
+}
+
+// TestHostFUSELargeRead verifies the result of a read(2) that is larger than a
+// reply buffer.
+func TestHostFUSELargeRead(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	k := kernel.KernelFromContext(s.Ctx)
+	tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+	task, err := testutil.CreateTask(s.Ctx, "fuse-client", tg, s.MntNs, s.Root, s.Root)
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	backDir := t.TempDir()
+	data := make([]byte, 4*hostReplySize)
+	for i := range data {
+		data[i] = byte(i >> hostarch.PageShift)
+	}
+	if err := os.WriteFile(filepath.Join(backDir, "testfile"), data, 0644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	for _, tc := range []struct {
+		name          string
+		readReplySize uint32
+		// wantLen is the number of bytes that read(2) returns if wantErr is nil.
+		wantLen int
+		wantErr *errors.Error
+	}{
+		{name: "full replies", wantLen: len(data)},
+		{name: "short replies", readReplySize: 100, wantLen: 100},
+		{name: "long replies", readReplySize: hostReplySize - linux.SizeOfFUSEHeaderOut + 1, wantErr: linuxerr.EIO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
+			if err != nil {
+				t.Fatalf("Socketpair: %v", err)
+			}
+			defer closeFD(t, fds[0])
+			defer closeFD(t, fds[1])
+			serverDone := make(chan struct{})
+			server := newTestFUSEServer(fds[1], backDir)
+			server.readReplySize = tc.readReplySize
+			go server.serve(t, serverDone)
+
+			ctx := context.WithValue(s.Ctx, kernel.CtxTask, task)
+			creds := task.Credentials()
+			opts := &filesystemOptions{maxActiveRequests: maxActiveRequestsDefault, maxRead: math.MaxUint32}
+			fs, rootDentry, err := FilesystemType{}.getFilesystemHostFD(ctx, s.VFS, creds, task, int32(fds[0]), opts)
+			if err != nil {
+				t.Fatalf("getFilesystemHostFD: %v", err)
+			}
+			mnt := s.VFS.NewDisconnectedMount(fs, rootDentry, &vfs.MountOptions{})
+			rootDentry.DecRef(ctx)
+			fs.DecRef(ctx)
+			root := vfs.MakeVirtualDentry(mnt, rootDentry)
+			defer func() {
+				// This releases the connection, which stops the server.
+				mnt.DecRef(ctx)
+				<-serverDone
+			}()
+
+			pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("testfile")}
+			fd, err := s.VFS.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+			if err != nil {
+				t.Fatalf("OpenAt: %v", err)
+			}
+			defer fd.DecRef(ctx)
+			got := make([]byte, len(data))
+			n, err := fd.Read(ctx, usermem.BytesIOSequence(got), vfs.ReadOptions{})
+			if tc.wantErr != nil {
+				if !linuxerr.Equals(tc.wantErr, err) {
+					t.Fatalf("Read: got error %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Read: %v", err)
+			}
+			if want := data[:tc.wantLen]; !bytes.Equal(got[:n], want) {
+				t.Errorf("Read returned %d bytes that differ from the first %d bytes of the file", n, len(want))
+			}
+		})
 	}
 }
 
@@ -433,8 +523,7 @@ func TestHostFUSEWriteFile(t *testing.T) {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
-	hc, _, cleanup := newTestHostFUSEConnection(t, backDir)
-	defer cleanup()
+	hc, _ := newTestHostFUSEConnection(t, backDir, nil)
 
 	creds := auth.CredentialsFromContext(s.Ctx)
 
@@ -446,7 +535,8 @@ func TestHostFUSEWriteFile(t *testing.T) {
 	// FUSE_LOOKUP "testfile"
 	lookupIn := linux.FUSELookupIn{Name: linux.CString("testfile")}
 	lookupReq := hc.conn.NewRequest(creds, 1, linux.FUSE_ROOT_ID, linux.FUSE_LOOKUP, &lookupIn)
-	lookupResp, err := hc.Call(s.Ctx, lookupReq)
+	lookupReq.replySize = sizeOf((*linux.FUSEEntryOut)(nil))
+	lookupResp, err := hc.conn.Call(s.Ctx, lookupReq)
 	if err != nil {
 		t.Fatalf("LOOKUP Call: %v", err)
 	}
@@ -461,7 +551,8 @@ func TestHostFUSEWriteFile(t *testing.T) {
 	// FUSE_OPEN for writing
 	openIn := linux.FUSEOpenIn{Flags: uint32(linux.O_WRONLY)}
 	openReq := hc.conn.NewRequest(creds, 1, entryOut.NodeID, linux.FUSE_OPEN, &openIn)
-	openResp, err := hc.Call(s.Ctx, openReq)
+	openReq.replySize = sizeOf((*linux.FUSEOpenOut)(nil))
+	openResp, err := hc.conn.Call(s.Ctx, openReq)
 	if err != nil {
 		t.Fatalf("OPEN Call: %v", err)
 	}
@@ -484,7 +575,8 @@ func TestHostFUSEWriteFile(t *testing.T) {
 		Payload: writeData,
 	}
 	writeReq := hc.conn.NewRequest(creds, 1, entryOut.NodeID, linux.FUSE_WRITE, &writeIn)
-	writeResp, err := hc.Call(s.Ctx, writeReq)
+	writeReq.replySize = sizeOf((*linux.FUSEWriteOut)(nil))
+	writeResp, err := hc.conn.Call(s.Ctx, writeReq)
 	if err != nil {
 		t.Fatalf("WRITE Call: %v", err)
 	}
@@ -502,7 +594,13 @@ func TestHostFUSEWriteFile(t *testing.T) {
 	// FUSE_RELEASE
 	releaseIn := linux.FUSEReleaseIn{Fh: openOut.Fh}
 	releaseReq := hc.conn.NewRequest(creds, 1, entryOut.NodeID, linux.FUSE_RELEASE, &releaseIn)
-	hc.Call(s.Ctx, releaseReq)
+	releaseResp, err := hc.conn.Call(s.Ctx, releaseReq)
+	if err != nil {
+		t.Fatalf("RELEASE Call: %v", err)
+	}
+	if err := releaseResp.Error(); err != nil {
+		t.Fatalf("RELEASE error: %v", err)
+	}
 
 	// Verify the data reached the host filesystem.
 	got, err := os.ReadFile(filepath.Join(backDir, "testfile"))
@@ -512,43 +610,6 @@ func TestHostFUSEWriteFile(t *testing.T) {
 	if string(got) != string(writeData) {
 		t.Fatalf("backing file: got %q, want %q", string(got), string(writeData))
 	}
-}
-
-// newTestHostFUSEConnectionWithReply is newTestHostFUSEConnection with a
-// caller-provided FUSE_INIT reply, returning the server for inspection.
-func newTestHostFUSEConnectionWithReply(t *testing.T, backDir string, reply *linux.FUSEInitOut) (*hostConnection, *testFUSEServer, func()) {
-	t.Helper()
-
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
-	if err != nil {
-		t.Fatalf("Socketpair: %v", err)
-	}
-
-	server := newTestFUSEServer(fds[1], backDir)
-	server.initReply = reply
-	serverDone := make(chan struct{})
-	go server.serve(t, serverDone)
-
-	fsopts := filesystemOptions{
-		maxActiveRequests: maxActiveRequestsDefault,
-		maxRead:           65536,
-	}
-	conn, err := newFUSEConnectionOpts(&fsopts)
-	if err != nil {
-		unix.Close(fds[0])
-		unix.Close(fds[1])
-		t.Fatalf("newFUSEConnectionOpts: %v", err)
-	}
-	hc := newHostConnection(conn, int32(fds[0]))
-
-	cleanup := func() {
-		unix.Shutdown(fds[1], unix.SHUT_RDWR)
-		unix.Shutdown(fds[0], unix.SHUT_RDWR)
-		<-serverDone
-		unix.Close(fds[0])
-		unix.Close(fds[1])
-	}
-	return hc, server, cleanup
 }
 
 // TestHostFUSEBigWritesNotNegotiated verifies that the host passthrough
@@ -561,14 +622,13 @@ func TestHostFUSEBigWritesNotNegotiated(t *testing.T) {
 	defer s.Destroy()
 
 	backDir := t.TempDir()
-	hc, server, cleanup := newTestHostFUSEConnectionWithReply(t, backDir, &linux.FUSEInitOut{
+	hc, server := newTestHostFUSEConnection(t, backDir, &linux.FUSEInitOut{
 		Major:    linux.FUSE_KERNEL_VERSION,
 		Minor:    linux.FUSE_KERNEL_MINOR_VERSION,
 		MaxWrite: 1 << 20,
 		MaxPages: 256,
 		Flags:    linux.FUSE_MAX_PAGES | linux.FUSE_ATOMIC_O_TRUNC | linux.FUSE_BIG_WRITES,
 	})
-	defer cleanup()
 
 	creds := auth.CredentialsFromContext(s.Ctx)
 	if err := hc.InitSend(creds, 1, true); err != nil {

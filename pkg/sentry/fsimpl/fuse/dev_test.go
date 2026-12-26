@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
@@ -222,7 +223,7 @@ func CallTest(conn *connection, t *kernel.Task, r *Request, i uint32) (*Response
 		conn.mu.Lock()
 	}
 
-	fut, err := conn.callFutureLocked(r) // No task given.
+	fut, err := conn.callFutureLocked(context.Background(), r) // No task given.
 	conn.mu.Unlock()
 
 	if err != nil {
@@ -292,6 +293,7 @@ func fuseClientRun(t *testing.T, s *testutil.System, k *kernel.Kernel, conn *con
 
 	testObj := primitive.Uint32(rand.Uint32())
 	req := conn.NewRequest(creds, pid, inode, echoTestOpcode, &testObj)
+	req.replySize = sizeOf(&testObj)
 
 	// Queue up a request.
 	// Analogous to Call except it doesn't block on the task.
