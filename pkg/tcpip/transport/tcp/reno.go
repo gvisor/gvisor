@@ -125,6 +125,11 @@ func (r *renoState) HandleRTOExpired() {
 	r.s.SndCwnd = 1
 }
 
+// HandleSpuriousRTO implements congestionControl.HandleSpuriousRTO.
+func (r *renoState) HandleSpuriousRTO() {
+	// noop.
+}
+
 // PostRecovery implements congestionControl.PostRecovery.
 func (r *renoState) PostRecovery() {
 	// noop.
