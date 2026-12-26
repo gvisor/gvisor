@@ -83,6 +83,128 @@ func (mm *MemoryManager) existingVecPMAsLocked(ars hostarch.AddrRangeSeq, at hos
 	return true
 }
 
+// allocAnonPages allocates backing pages from mm.mf for allocAR inside a
+// private anonymous VMA.
+//
+// Preconditions:
+//   - allocAR.WellFormed(), allocAR.Length() > 0, and allocAR.IsPageAligned().
+//   - !huge || allocAR.IsHugePageAligned().
+//
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) allocAnonPages(allocAR hostarch.AddrRange, memCgID uint32, allocDir pgalloc.Direction, huge, callerIndirectCommit bool) (memmap.FileRange, error) {
+	if checkInvariants {
+		if !allocAR.WellFormed() || allocAR.Length() == 0 || !allocAR.IsPageAligned() {
+			panic(fmt.Sprintf("invalid allocAR: %v", allocAR))
+		}
+		if huge && !allocAR.IsHugePageAligned() {
+			panic(fmt.Sprintf("huge allocation with unaligned allocAR: %v", allocAR))
+		}
+	}
+	allocOpts := pgalloc.AllocOpts{
+		Kind:    usage.Anonymous,
+		MemCgID: memCgID,
+		Mode:    pgalloc.AllocateUncommitted,
+		Huge:    huge,
+		Dir:     allocDir,
+	}
+	// If the allocation is hugepage-backed and callerIndirectCommit is true,
+	// the caller will commit every allocated huge page. If the allocation is
+	// not hugepage-backed, the caller won't commit every allocated page since
+	// hugeMaskAR is ar expanded to huge alignment, unless only one page in
+	// optAR falls into the huge page.
+	if callerIndirectCommit && (huge || allocAR.Length() == hostarch.Addr(hostarch.PageSize)) {
+		allocOpts.Mode = pgalloc.AllocateCallerIndirectCommit
+	}
+	fr, err := mm.mf.Allocate(uint64(allocAR.Length()), allocOpts)
+	if err != nil {
+		return memmap.FileRange{}, err
+	}
+	if checkInvariants {
+		if !fr.WellFormed() || fr.Length() != uint64(allocAR.Length()) {
+			panic(fmt.Sprintf("Allocate(%v) returned invalid FileRange %v", allocAR.Length(), fr))
+		}
+	}
+	return fr, nil
+}
+
+// insertAnonPMALocked records RSS and inserts a freshly allocated private
+// anonymous pma at pgap covering allocAR.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) insertAnonPMALocked(pgap pmaGapIterator, vma *vma, allocAR hostarch.AddrRange, fr memmap.FileRange, huge bool) pmaIterator {
+	mm.addRSSLocked(allocAR)
+	return mm.pmas.Insert(pgap, allocAR, pma{
+		file:           mm.mf,
+		off:            fr.Start,
+		translatePerms: hostarch.AnyAccess,
+		effectivePerms: vma.effectivePerms,
+		maxPerms:       vma.maxPerms,
+		// Since we just allocated this memory and have the only reference, the
+		// new pma does not need copy-on-write.
+		private: true,
+		huge:    huge,
+	})
+}
+
+// preallocAnonPMALocked speculatively allocates backing pages for a single-page
+// fault in a private anonymous VMA without holding mm.activeMu, using pgapAR
+// observed under an earlier activeMu.RLock(). At most one thread preallocates a
+// given hugepage-aligned window at a time; competing threads receive ok=false.
+// If ok is true, the caller must clear mm.inflightPrealloc[slot] after
+// inserting the pma or abandoning fr.
+//
+// Preconditions:
+//   - ar.Length() == hostarch.PageSize and ar.IsPageAligned().
+//   - vseg.Range().Contains(ar.Start) and vseg.ValuePtr().mappable == nil.
+//   - pgapAR.Contains(ar.Start).
+//
+// +checklocksread:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) preallocAnonPMALocked(ctx context.Context, vseg vmaIterator, ar, pgapAR hostarch.AddrRange) (allocAR hostarch.AddrRange, fr memmap.FileRange, huge bool, slot uint, ok bool) {
+	if checkInvariants {
+		if !ar.WellFormed() || ar.Length() != hostarch.Addr(hostarch.PageSize) || !ar.IsPageAligned() {
+			panic(fmt.Sprintf("invalid ar: %v", ar))
+		}
+		if !vseg.Ok() || !vseg.Range().Contains(ar.Start) || vseg.ValuePtr().mappable != nil {
+			panic(fmt.Sprintf("invalid vseg %v for anon prealloc of %v", vseg, ar))
+		}
+		if !pgapAR.Contains(ar.Start) {
+			panic(fmt.Sprintf("pgapAR %v does not contain %v", pgapAR, ar))
+		}
+	}
+
+	allocAR = vseg.Range().Intersect(pgapAR).Intersect(hugepageAligned(ar))
+	if allocAR.Length() == 0 {
+		return hostarch.AddrRange{}, memmap.FileRange{}, false, 0, false
+	}
+
+	// Coalesce concurrent faults targeting the same hugepage-aligned window so
+	// at most one thread speculatively allocates for that window.
+	hugeBase := uint64(allocAR.Start.HugeRoundDown())
+	slot = uint((hugeBase >> hostarch.HugePageShift) & uint64(len(mm.inflightPrealloc)-1))
+	tag := hugeBase | 1
+	if !mm.inflightPrealloc[slot].CompareAndSwap(0, tag) {
+		return hostarch.AddrRange{}, memmap.FileRange{}, false, 0, false
+	}
+
+	vma := vseg.ValuePtr()
+	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	allocDir := mm.getAllocationDirection(ar, vma)
+	mayHuge := mm.mf.HugepagesEnabled() && !vma.growsDown && !vma.isStack
+	huge = mayHuge && allocAR.IsHugePageAligned()
+
+	var err error
+	fr, err = mm.allocAnonPages(allocAR, memCgID, allocDir, huge, true /* callerIndirectCommit */)
+	if err != nil {
+		// Release the slot and let activeMu-serialized getPMAsLocked either
+		// observe a racing thread's PMA or report the allocation error.
+		mm.inflightPrealloc[slot].Store(0)
+		return hostarch.AddrRange{}, memmap.FileRange{}, false, 0, false
+	}
+	return allocAR, fr, huge, slot, true
+}
+
 // getPMAsLocked ensures that pmas exist for all addresses in ar, and support
 // access of type at. It returns:
 //
@@ -319,44 +441,11 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 							}
 						}
 					}
-					allocOpts := pgalloc.AllocOpts{
-						Kind:    usage.Anonymous,
-						MemCgID: memCgID,
-						Mode:    pgalloc.AllocateUncommitted,
-						Huge:    huge,
-						Dir:     allocDir,
-					}
-					// If the allocation is hugepage-backed and
-					// callerIndirectCommit is true, the caller will commit every
-					// allocated huge page. If the allocation is not
-					// hugepage-backed, the caller won't commit every allocated
-					// page since hugeMaskAR is ar expanded to huge alignment,
-					// unless only one page in optAR falls into the huge page.
-					if callerIndirectCommit && (huge || allocAR.Length() == hostarch.Addr(hostarch.PageSize)) {
-						allocOpts.Mode = pgalloc.AllocateCallerIndirectCommit
-					}
-					fr, err := mm.mf.Allocate(uint64(allocAR.Length()), allocOpts)
+					fr, err := mm.allocAnonPages(allocAR, memCgID, allocDir, huge, callerIndirectCommit)
 					if err != nil {
 						return pstart, pgap, err
 					}
-					if checkInvariants {
-						if !fr.WellFormed() || fr.Length() != uint64(allocAR.Length()) {
-							panic(fmt.Sprintf("Allocate(%v) returned invalid FileRange %v", allocAR.Length(), fr))
-						}
-					}
-					mm.addRSSLocked(allocAR)
-					pseg, pgap = mm.pmas.Insert(pgap, allocAR, pma{
-						file:           mm.mf,
-						off:            fr.Start,
-						translatePerms: hostarch.AnyAccess,
-						effectivePerms: vma.effectivePerms,
-						maxPerms:       vma.maxPerms,
-						// Since we just allocated this memory and have the
-						// only reference, the new pma does not need
-						// copy-on-write.
-						private: true,
-						huge:    huge,
-					}).NextNonEmpty()
+					pseg, pgap = mm.insertAnonPMALocked(pgap, vma, allocAR, fr, huge).NextNonEmpty()
 					pstart = pmaIterator{} // iterators invalidated
 				} else {
 					// Other mappings get pmas by translating.
