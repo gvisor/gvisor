@@ -2677,82 +2677,21 @@ TEST(ProcPidStatTest, VmStats) {
   EXPECT_TRUE(IsDigits(swap_str.substr(0, swap_str.length() - 3))) << swap_str;
 }
 
-// Hold /proc/[pid]/stat open across reap; a successful read must not start
-// with pid 0.
-TEST(ProcPidStatTest, ReapedTaskNeverReportsPIDZero) {
-  const DisableSave ds;  // Too many syscalls.
-
-  std::atomic<bool> stop = false;
-  std::atomic<bool> reported_zero = false;
-  std::atomic<pid_t> current = 0;
-  auto scan = [&] {
-    while (!stop.load(std::memory_order_relaxed)) {
-      pid_t pid = current.load(std::memory_order_relaxed);
-      if (pid <= 0) {
-        continue;
-      }
-      auto contents = GetContents(absl::StrCat("/proc/", pid, "/stat"));
-      if (!contents.ok()) {
-        continue;
-      }
-      if (absl::StartsWith(contents.ValueOrDie(), "0 ")) {
-        reported_zero.store(true, std::memory_order_relaxed);
-      }
-    }
-  };
-  ScopedThread reader1(scan);
-  ScopedThread reader2(scan);
-  ScopedThread reader3(scan);
-  ScopedThread reader4(scan);
-  // Stop the readers before they are joined, including on a failed assertion.
-  auto stop_readers =
-      Cleanup([&] { stop.store(true, std::memory_order_relaxed); });
-
-  constexpr int kChildrenPerBatch = 64;
-  for (int batch = 0; batch < 32; ++batch) {
-    std::vector<pid_t> children;
-    std::vector<FileDescriptor> fds;
-    children.reserve(kChildrenPerBatch);
-    for (int i = 0; i < kChildrenPerBatch; ++i) {
-      pid_t child = fork();
-      if (child == 0) {
-        _exit(0);
-      }
-      ASSERT_THAT(child, SyscallSucceeds());
-      children.push_back(child);
-      current.store(child, std::memory_order_relaxed);
-      auto fd = Open(absl::StrCat("/proc/", child, "/stat"), O_RDONLY);
-      if (fd.ok()) {
-        fds.push_back(std::move(fd).ValueOrDie());
-      }
-    }
-    for (pid_t child : children) {
-      siginfo_t info = {};
-      ASSERT_THAT(RetryEINTR(waitid)(P_PID, child, &info, WEXITED | WNOWAIT),
-                  SyscallSucceeds());
-    }
-    for (pid_t child : children) {
-      ASSERT_THAT(RetryEINTR(waitpid)(child, nullptr, 0),
-                  SyscallSucceedsWithValue(child));
-    }
-    char buf[256];
-    for (auto& live : fds) {
-      const ssize_t n = pread(live.get(), buf, sizeof(buf) - 1, 0);
-      if (n < 0) {
-        EXPECT_TRUE(errno == ESRCH || errno == ENOENT) << errno;
-        continue;
-      }
-      buf[n] = '\0';
-      EXPECT_FALSE(absl::StartsWith(buf, "0 ")) << buf;
-    }
+// Test that /proc/[pid]/stat, if opened before the process is reaped, fails to
+// read after.
+TEST(ProcPidStatTest, ReapedTask) {
+  const pid_t child = fork();
+  if (child == 0) {
+    _exit(0);
   }
-
-  stop_readers.Release()();
-  reader1.Join();
-  reader2.Join();
-  reader3.Join();
-  reader4.Join();
-  EXPECT_FALSE(reported_zero.load(std::memory_order_relaxed));
+  ASSERT_THAT(child, SyscallSucceeds());
+  const FileDescriptor stat = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(absl::StrCat("/proc/", child, "/stat"), O_RDONLY));
+  ASSERT_THAT(RetryEINTR(waitpid)(child, nullptr, 0),
+              SyscallSucceedsWithValue(child));
+  char buf[256];
+  EXPECT_THAT(pread(stat.get(), buf, sizeof(buf), 0),
+              SyscallFailsWithErrno(ESRCH));
 }
 
 // Returns the value of a "<field>:\t<n> kB" entry in parsed /proc/self/status.
@@ -3395,126 +3334,86 @@ TEST(ProcTask, VerifyTaskChildren) {
   EXPECT_EQ(expectedContent, proc_children_file);
 }
 
-// A child reaped while this file is generated must be omitted, never TID 0.
-TEST(ProcTask, VerifyTaskChildrenNeverReportsZeroTID) {
-  const DisableSave ds;  // Too many syscalls.
-  const std::string path = JoinPath("/proc", absl::StrCat(getpid()), "task",
-                                    absl::StrCat(gettid()), "children");
-
+// Forks and reaps children while several threads call has_zero_tid in a loop,
+// each at least once, and returns whether a call returned true.
+PosixErrorOr<bool> SeesZeroTIDWhileReaping(
+    const std::function<bool()>& has_zero_tid) {
   std::atomic<bool> stop = false;
-  std::atomic<bool> reported_zero = false;
+  std::atomic<bool> seen = false;
   auto scan = [&] {
-    while (!stop.load(std::memory_order_relaxed)) {
-      auto contents = GetContents(path);
-      if (!contents.ok()) {
-        continue;
+    do {
+      if (has_zero_tid()) {
+        seen.store(true, std::memory_order_relaxed);
       }
-      for (absl::string_view tid :
-           absl::StrSplit(contents.ValueOrDie(), ' ', absl::SkipWhitespace())) {
-        if (tid == "0") {
-          reported_zero.store(true, std::memory_order_relaxed);
-        }
-      }
-    }
+    } while (!stop.load(std::memory_order_relaxed));
   };
-  ScopedThread reader1(scan);
-  ScopedThread reader2(scan);
-  ScopedThread reader3(scan);
-  ScopedThread reader4(scan);
-  // Stop the readers before they are joined, including on a failed assertion.
-  auto stop_readers =
-      Cleanup([&] { stop.store(true, std::memory_order_relaxed); });
+  {
+    ScopedThread reader1(scan);
+    ScopedThread reader2(scan);
+    ScopedThread reader3(scan);
+    ScopedThread reader4(scan);
+    // Stop the readers before they are joined, including after an error.
+    const auto stop_readers =
+        Cleanup([&] { stop.store(true, std::memory_order_relaxed); });
 
-  constexpr int kChildrenPerBatch = 64;
-  for (int batch = 0; batch < 32; ++batch) {
-    std::vector<pid_t> children;
-    children.reserve(kChildrenPerBatch);
-    for (int i = 0; i < kChildrenPerBatch; ++i) {
-      pid_t child = fork();
-      if (child == 0) {
-        _exit(0);
+    // If the Sentry does not check for reaped tasks, a thread sees a zero TID
+    // within 6 batches (in each of 80 runs).
+    constexpr int kBatches = 8;
+    constexpr int kChildrenPerBatch = 64;
+    for (int batch = 0; batch < kBatches; ++batch) {
+      std::vector<pid_t> children;
+      children.reserve(kChildrenPerBatch);
+      for (int i = 0; i < kChildrenPerBatch; ++i) {
+        const pid_t child = fork();
+        if (child == 0) {
+          _exit(0);
+        }
+        RETURN_ERROR_IF_SYSCALL_FAIL(child);
+        children.push_back(child);
       }
-      ASSERT_THAT(child, SyscallSucceeds());
-      children.push_back(child);
-    }
 
-    // Ensure all children are zombies, then reap the whole batch while readers
-    // repeatedly snapshot children and resolve each snapshot's TID.
-    for (pid_t child : children) {
-      siginfo_t info = {};
-      ASSERT_THAT(RetryEINTR(waitid)(P_PID, child, &info, WEXITED | WNOWAIT),
-                  SyscallSucceeds());
-    }
-    for (pid_t child : children) {
-      ASSERT_THAT(RetryEINTR(waitpid)(child, nullptr, 0),
-                  SyscallSucceedsWithValue(child));
+      // Wait until all children are zombies, then reap the whole batch, so that
+      // many tasks go away while a thread reads.
+      for (const pid_t child : children) {
+        siginfo_t info;
+        RETURN_ERROR_IF_SYSCALL_FAIL(
+            RetryEINTR(waitid)(P_PID, child, &info, WEXITED | WNOWAIT));
+      }
+      for (const pid_t child : children) {
+        RETURN_ERROR_IF_SYSCALL_FAIL(RetryEINTR(waitpid)(child, nullptr, 0));
+      }
     }
   }
-
-  stop_readers.Release()();
-  reader1.Join();
-  reader2.Join();
-  reader3.Join();
-  reader4.Join();
-  EXPECT_FALSE(reported_zero.load(std::memory_order_relaxed));
+  return seen.load(std::memory_order_relaxed);
 }
 
-// Concurrent readdir(/proc) while reaping must never list a "0" dirent.
+// Test that /proc/[pid]/task/[tid]/children omits children that are reaped
+// while the file is generated.
+TEST(ProcTask, VerifyTaskChildrenNeverReportsZeroTID) {
+  const DisableSave ds;  // Too many syscalls.
+  const std::string path =
+      absl::StrCat("/proc/", getpid(), "/task/", gettid(), "/children");
+  EXPECT_THAT(SeesZeroTIDWhileReaping([&] {
+                const auto contents = GetContents(path);
+                EXPECT_NO_ERRNO(contents);
+                return contents.ok() &&
+                       absl::c_linear_search(
+                           absl::StrSplit(contents.ValueOrDie(), ' '), "0");
+              }),
+              IsPosixErrorOkAndHolds(false));
+}
+
+// Test that a listing of /proc omits processes that are reaped while it is
+// generated.
 TEST(ProcTask, ProcRootNeverListsZeroTID) {
   const DisableSave ds;  // Too many syscalls.
-
-  std::atomic<bool> stop = false;
-  std::atomic<bool> listed_zero = false;
-  auto scan = [&] {
-    while (!stop.load(std::memory_order_relaxed)) {
-      auto contents = ListDir("/proc", false);
-      if (!contents.ok()) {
-        continue;
-      }
-      for (const auto& name : contents.ValueOrDie()) {
-        if (name == "0") {
-          listed_zero.store(true, std::memory_order_relaxed);
-        }
-      }
-    }
-  };
-  ScopedThread reader1(scan);
-  ScopedThread reader2(scan);
-  ScopedThread reader3(scan);
-  ScopedThread reader4(scan);
-  // Stop the readers before they are joined, including on a failed assertion.
-  auto stop_readers =
-      Cleanup([&] { stop.store(true, std::memory_order_relaxed); });
-
-  constexpr int kChildrenPerBatch = 64;
-  for (int batch = 0; batch < 32; ++batch) {
-    std::vector<pid_t> children;
-    children.reserve(kChildrenPerBatch);
-    for (int i = 0; i < kChildrenPerBatch; ++i) {
-      pid_t child = fork();
-      if (child == 0) {
-        _exit(0);
-      }
-      ASSERT_THAT(child, SyscallSucceeds());
-      children.push_back(child);
-    }
-    for (pid_t child : children) {
-      siginfo_t info = {};
-      ASSERT_THAT(RetryEINTR(waitid)(P_PID, child, &info, WEXITED | WNOWAIT),
-                  SyscallSucceeds());
-    }
-    for (pid_t child : children) {
-      ASSERT_THAT(RetryEINTR(waitpid)(child, nullptr, 0),
-                  SyscallSucceedsWithValue(child));
-    }
-  }
-
-  stop_readers.Release()();
-  reader1.Join();
-  reader2.Join();
-  reader3.Join();
-  reader4.Join();
-  EXPECT_FALSE(listed_zero.load(std::memory_order_relaxed));
+  EXPECT_THAT(SeesZeroTIDWhileReaping([] {
+                const auto names = ListDir("/proc", false);
+                EXPECT_NO_ERRNO(names);
+                return names.ok() &&
+                       absl::c_linear_search(names.ValueOrDie(), "0");
+              }),
+              IsPosixErrorOkAndHolds(false));
 }
 
 TEST(ProcTask, ImmutableTaskDirectories) {
