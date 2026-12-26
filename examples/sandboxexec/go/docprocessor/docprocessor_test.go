@@ -15,20 +15,46 @@ package docprocessor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/sandboxexec/sandbox"
+	"gvisor.dev/gvisor/test/busybox"
 )
+
+// testTimeout is the time limit of a sandbox that is expected to finish. It
+// is longer than the Bazel test timeout, so that only Bazel stops a test that
+// does not finish.
+const testTimeout = time.Hour
 
 func TestMain(m *testing.M) {
 	if path, err := testutil.FindRunsc(); err == nil {
 		os.Setenv("RUNSC_PATH", path)
+	}
+	// Give the sandboxes BusyBox programs at /bin in place of the host's
+	// binary and library directories, so that the commands do not come from
+	// the machine that runs the test.
+	bin, err := busybox.Dir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to find BusyBox programs: %v\n", err)
+		os.Exit(1)
+	}
+	extraOptions = []sandbox.Option{
+		sandbox.WithoutHostBinaryMounts(),
+		sandbox.WithMount(sandbox.Mount{
+			Type:        sandbox.MountTypeBind,
+			Source:      bin,
+			Destination: "/bin",
+			ReadOnly:    true,
+		}),
 	}
 	os.Exit(m.Run())
 }
@@ -48,7 +74,7 @@ func TestProcessDocuments_BasicTransform(t *testing.T) {
 	cfg := ProcessConfig{
 		InputDir:  inDir,
 		OutputDir: outDir,
-		Timeout:   15 * time.Second,
+		Timeout:   testTimeout,
 		Network:   "none",
 	}
 
@@ -72,28 +98,26 @@ func TestProcessDocuments_BasicTransform(t *testing.T) {
 
 func TestProcessDocuments_TimeoutEnforcement(t *testing.T) {
 	ctx := context.Background()
-
-	cfg := ProcessConfig{
-		Command: "sleep 30",
-		Timeout: 2 * time.Second,
-		Network: "none",
+	// A sandbox that starts slower than the timeout does not test the time
+	// limit of the command, so try again with a longer timeout.
+	for timeout := time.Second; timeout <= time.Minute; timeout *= 2 {
+		outDir := t.TempDir()
+		err := ProcessDocuments(ctx, ProcessConfig{
+			OutputDir: outDir,
+			Command:   "touch /output/started && sleep infinity",
+			Timeout:   timeout,
+			Network:   "none",
+		})
+		if _, statErr := os.Stat(filepath.Join(outDir, "started")); statErr != nil {
+			t.Logf("with timeout %v, the command did not start: %v", timeout, err)
+			continue
+		}
+		if want := fmt.Sprintf("execution timed out after %v", timeout); err == nil || err.Error() != want {
+			t.Fatalf("ProcessDocuments error = %v, want %q", err, want)
+		}
+		return
 	}
-
-	start := time.Now()
-	err := ProcessDocuments(ctx, cfg)
-	elapsed := time.Since(start)
-
-	if err == nil {
-		t.Fatal("expected execution to fail with timeout, but it succeeded")
-	}
-
-	if !strings.Contains(err.Error(), "timed out") && !strings.Contains(err.Error(), "deadline exceeded") && !strings.Contains(err.Error(), "signal: killed") {
-		t.Errorf("expected timeout error message, got: %v", err)
-	}
-
-	if elapsed > 10*time.Second {
-		t.Errorf("execution took too long to abort (%v), expected ~2s", elapsed)
-	}
+	t.Fatalf("the command did not start with any timeout")
 }
 
 func TestProcessDocuments_NetworkModes(t *testing.T) {
@@ -101,9 +125,28 @@ func TestProcessDocuments_NetworkModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var wg sync.WaitGroup
 	t.Cleanup(func() {
 		if err := listener.Close(); err != nil {
 			t.Error(err)
+		}
+		wg.Wait()
+	})
+	// Close each connection, so that the probe sees the end of the stream and
+	// exits.
+	wg.Go(func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				// The cleanup closes the listener.
+				if !errors.Is(err, net.ErrClosed) {
+					t.Error(err)
+				}
+				return
+			}
+			if err := conn.Close(); err != nil {
+				t.Error(err)
+			}
 		}
 	})
 
@@ -111,7 +154,7 @@ func TestProcessDocuments_NetworkModes(t *testing.T) {
 	// same host loopback endpoint must be unreachable with network=none.
 	const deniedExitCode = 42
 	command := fmt.Sprintf(
-		"bash -c 'if : 3<>/dev/tcp/127.0.0.1/%d; then exit 0; else exit %d; fi'",
+		"if nc 127.0.0.1 %d </dev/null; then exit 0; else exit %d; fi",
 		listener.Addr().(*net.TCPAddr).Port, deniedExitCode,
 	)
 	for _, tc := range []struct {
@@ -124,7 +167,7 @@ func TestProcessDocuments_NetworkModes(t *testing.T) {
 		t.Run(tc.network, func(t *testing.T) {
 			err := ProcessDocuments(t.Context(), ProcessConfig{
 				Command: command,
-				Timeout: 10 * time.Second,
+				Timeout: testTimeout,
 				Network: tc.network,
 			})
 			if got, want := err != nil, tc.wantErr; got != want {
@@ -153,7 +196,7 @@ func TestProcessDocuments_SnapshotRestore(t *testing.T) {
 		OutputDir:   outDir,
 		SnapshotDir: snapDir,
 		Command:     "cat /opt/templates/header.txt > /output/header_restored.txt",
-		Timeout:     15 * time.Second,
+		Timeout:     testTimeout,
 		Network:     "none",
 	}
 
@@ -183,7 +226,7 @@ func TestProcessDocuments_ReadOnlyEnforcement(t *testing.T) {
 		InputDir:  inDir,
 		OutputDir: outDir,
 		Command:   "touch /input/tamper.txt",
-		Timeout:   10 * time.Second,
+		Timeout:   testTimeout,
 		Network:   "none",
 	}
 
@@ -209,7 +252,7 @@ func TestProcessDocuments_WorkingDir(t *testing.T) {
 		OutputDir:  outDir,
 		WorkingDir: "/input",
 		Command:    "pwd > /output/cwd.txt",
-		Timeout:    10 * time.Second,
+		Timeout:    testTimeout,
 		Network:    "none",
 	}
 
@@ -235,7 +278,7 @@ func TestProcessDocuments_ExitCodeFailure(t *testing.T) {
 
 	cfg := ProcessConfig{
 		Command: "exit 42",
-		Timeout: 10 * time.Second,
+		Timeout: testTimeout,
 		Network: "none",
 	}
 

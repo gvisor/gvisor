@@ -241,6 +241,8 @@ type uds struct {
 	fileName   string
 	socketPath string
 	serverOnly bool
+	clientOnly bool
+	once       bool
 }
 
 // Name implements subcommands.Command.Name.
@@ -263,13 +265,19 @@ func (c *uds) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.fileName, "file", "", "name of output file")
 	f.StringVar(&c.socketPath, "socket", "", "path to socket")
 	f.BoolVar(&c.serverOnly, "server-only", false, "do not run the client")
+	f.BoolVar(&c.clientOnly, "client-only", false, "do not run the server; --file is not used")
+	f.BoolVar(&c.once, "once", false, "exit after one message")
 }
 
 // Execute implements subcommands.Command.Execute.
 func (c *uds) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
-	if c.fileName == "" || c.socketPath == "" {
+	if (c.fileName == "" && !c.clientOnly) || c.socketPath == "" {
 		log.Fatalf("Flags cannot be empty, given: fileName: %q, socketPath: %q", c.fileName, c.socketPath)
 		return subcommands.ExitFailure
+	}
+	if c.clientOnly {
+		client(c.socketPath, c.once)
+		return subcommands.ExitSuccess
 	}
 	outputFile, err := os.OpenFile(c.fileName, os.O_WRONLY|os.O_CREATE, 0666)
 	if err != nil {
@@ -284,12 +292,17 @@ func (c *uds) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcomm
 	}
 
 	if c.serverOnly {
-		server(listener, outputFile)
+		server(listener, outputFile, c.once)
 		return subcommands.ExitSuccess
 	}
-	go server(listener, outputFile)
+	go server(listener, outputFile, false /* once */)
+	client(c.socketPath, c.once)
+	return subcommands.ExitSuccess
+}
+
+func client(socketPath string, once bool) {
 	for i := 0; ; i++ {
-		conn, err := net.Dial("unix", c.socketPath)
+		conn, err := net.Dial("unix", socketPath)
 		if err != nil {
 			log.Fatal("error dialing:", err)
 		}
@@ -297,11 +310,14 @@ func (c *uds) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcomm
 			log.Fatal("error writing:", err)
 		}
 		conn.Close()
+		if once {
+			return
+		}
 		time.Sleep(100 * time.Millisecond)
 	}
 }
 
-func server(listener net.Listener, out *os.File) {
+func server(listener net.Listener, out *os.File, once bool) {
 	buf := make([]byte, 16)
 
 	for {
@@ -315,6 +331,9 @@ func server(listener net.Listener, out *os.File) {
 		}
 		data := buf[0:nr]
 		fmt.Fprint(out, string(data)+"\n")
+		if once {
+			return
+		}
 	}
 }
 

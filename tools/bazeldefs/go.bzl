@@ -2,6 +2,7 @@
 
 load("@bazel_gazelle//:def.bzl", _gazelle = "gazelle")
 load("@bazel_lib//lib:run_binary.bzl", _run_binary = "run_binary")
+load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("@io_bazel_rules_go//go:def.bzl", "GoArchive", "GoInfo", "GoLibrary", _go_binary = "go_binary", _go_context = "go_context", _go_cross_binary = "go_cross_binary", _go_library = "go_library", _go_path = "go_path", _go_reset_target = "go_reset_target", _go_rule = "go_rule", _go_test = "go_test")
 load("@io_bazel_rules_go//proto:def.bzl", _go_grpc_library = "go_grpc_library", _go_proto_library = "go_proto_library")
 load("@with_cfg.bzl//:with_cfg.bzl", "with_cfg")
@@ -248,6 +249,24 @@ def go_test(name, static = False, pure = False, library = None, **kwargs):
     test_rule = _static_go_test if static and not pure else _go_test
     test_rule(
         name = name,
+        **kwargs,
+    )
+
+def go_test_run(name, test, **kwargs):
+    """Runs the binary of a go_test as another test, without building it again.
+
+    Args:
+        name: the rule name.
+        test: the go_test target.
+        **kwargs: rest of the arguments to pass to native_test, such as args.
+    """
+    native_test(
+        name = name,
+        src = test,
+        out = name,
+        # go_test sets this so that the test runs in its package directory.
+        # https://github.com/bazel-contrib/rules_go/blob/10a759531/go/tools/bzltestutil/chdir/init.go#L77-L80
+        env = {"GO_TEST_RUN_FROM_BAZEL": "1"},
         **kwargs,
     )
 
