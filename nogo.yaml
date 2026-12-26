@@ -234,6 +234,11 @@ analyzers:
         # External libraries may not have binaries (e.g. stdlib testdata, etc.),
         # so these cases can be safely ignored.
         - "no such file or directory"
+  checkimports:
+    generated:
+      suppress:
+        # protoc-gen-go uses unsafe to embed descriptors in .pb.go files.
+        - '^package unsafe imported by [^/]+\.pb\.go; must end with _unsafe\.go$'
   checklinkname:
     external: # Enabled.
       suppress:
@@ -257,9 +262,10 @@ analyzers:
   SA1019: # Use of deprecated identifier.
     internal:
       suppress:
-        # Nogo's Go 1.27 compiler archives require NewReader before Read.
-        # Remove when the export-data producer switches to cmd/export:
-        # https://github.com/golang/tools/blob/v0.53.0/go/gcexportdata/gcexportdata.go
+        # Compiler archives have the only complete types of runtime/cgo and of
+        # rules that hide sources, and Read needs NewReader for them. Remove with
+        # support for Go 1.27, the last release whose archives Read can decode:
+        # https://go.dev/issue/79427.
         - '^golang\.org/x/tools/go/gcexportdata\.NewReader is deprecated:'
         # OCI prestart hooks remain supported for existing container configurations.
         - '^\(github\.com/opencontainers/runtime-spec/specs-go\.Hooks\)\.Prestart is deprecated:'

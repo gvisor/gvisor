@@ -132,6 +132,39 @@ func TestDeclaredFactsErrors(t *testing.T) {
 	}
 }
 
+func TestFindExport(t *testing.T) {
+	savedExports := flags.StdlibExports
+	t.Cleanup(func() { flags.StdlibExports = savedExports })
+	flags.StdlibExports = t.TempDir()
+
+	// Both packages have an archive, and neither has an export data file.
+	goroot := t.TempDir()
+	t.Setenv("GOROOT", goroot)
+	for _, path := range []string{"fmt", "runtime/cgo"} {
+		filename := filepath.Join(goroot, "pkg", installsuffix(), path+".a")
+		if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filename, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	i := &importer{}
+	if rc, err := i.findExport("fmt"); err == nil {
+		t.Errorf("findExport(fmt) found a file (close error: %v), want %v", rc.Close(), os.ErrNotExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("findExport(fmt) error = %v, want %v", err, os.ErrNotExist)
+	}
+	rc, err := i.findExport("runtime/cgo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestDeprecatedImportedMethods(t *testing.T) {
 	for _, exported := range []bool{false, true} {
 		for _, indirect := range []bool{false, true} {

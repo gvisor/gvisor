@@ -58,6 +58,17 @@ func findStdPkg(path string) (io.ReadCloser, error) {
 	return f, err
 }
 
+// cgoOnlyStdPackage returns whether path is a standard library package that nogo
+// does not analyze because it needs cgo. Of these, only runtime/cgo has an API.
+func cgoOnlyStdPackage(path string) bool {
+	switch path {
+	case "runtime/cgo", "runtime/race":
+		return true
+	default:
+		return false
+	}
+}
+
 // FilterStdPackages returns a package source map including only packages that
 // are also present in GOROOT.
 //
@@ -109,20 +120,15 @@ func FilterStdPackages(srcPkgs map[string][]string) (map[string][]string, error)
 
 	pkgs := make(map[string][]string)
 	for path := range pkgNames {
+		if cgoOnlyStdPackage(path) {
+			continue
+		}
 		pkg, ok := srcPkgs[path]
 		if !ok {
 			return nil, fmt.Errorf("package %q present in stdlib GOROOT but not in source", path)
 		}
 		pkgs[path] = pkg
 	}
-
-	// Drop runtime/cgo, which is only necessary for cgo even though
-	// shouldInclude matches it without cgo.
-	delete(pkgs, "runtime/cgo")
-
-	// Drop runtime/race (even in -race mode). It requires cgo but has no
-	// API, so it won't actually be imported anywhere.
-	delete(pkgs, "runtime/race")
 
 	return pkgs, nil
 }
