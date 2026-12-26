@@ -298,6 +298,7 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 		ep: ep,
 		TCPSenderState: TCPSenderState{
 			SndWnd:           sndWnd,
+			SndWL1:           irs,
 			SndCwnd:          InitialCwnd,
 			Ssthresh:         InitialSsthresh,
 			SndUna:           iss + 1,
@@ -1377,7 +1378,7 @@ func (s *sender) isDupAck(seg *segment) bool {
 		// the given connection (TCP.UNA from RFC793).
 		seg.ackNumber == s.SndUna &&
 		// (e) the advertised window in the incoming acknowledgment equals the
-		// advertised window in the last incoming acknowledgment.
+		// send window.
 		s.SndWnd == seg.window
 }
 
@@ -1555,10 +1556,11 @@ func (s *sender) inRecovery() bool {
 }
 
 // handleRcvdSegment is called when a segment is received; it is responsible for
-// updating the send-related state.
+// updating the send-related state. seq is the sequence number of rcvdSeg as it
+// arrived, before the receiver trimmed data that it already had.
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
-func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
+func (s *sender) handleRcvdSegment(rcvdSeg *segment, seq seqnum.Value) {
 	bestRTT := unknownRTT
 
 	// Check if we can extract an RTT measurement from this ack. Measure against
@@ -1645,16 +1647,23 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		s.detectTLPRecovery(ack, rcvdSeg)
 	}
 
-	// Stash away the current window size.
-	s.SndWnd = rcvdSeg.window
-
-	// Disable zero window probing if remote advertises a non-zero receive
-	// window. This can be with an ACK to the zero window probe (where the
-	// acknumber refers to the already acknowledged byte) OR to any previously
-	// unacknowledged segment.
-	if s.zeroWindowProbing && rcvdSeg.window > 0 &&
-		(ack == s.SndUna || (ack-1).InRange(s.SndUna, s.SndNxt)) {
-		s.disableZeroWindowProbing()
+	// Update the send window from a segment that acknowledges new data, or
+	// from a segment that acknowledges SND.UNA and has a SEG.SEQ that is not
+	// lower than SND.WL1. For the second kind, this is the test in RFC 9293
+	// section 3.10.7.4. RFC 9293 also applies that test to a segment that
+	// acknowledges new data, but a retransmission from the peer can have a
+	// SEG.SEQ lower than SND.WL1 and still carry the peer's newest window.
+	// The sender keeps no SND.WL2, because SND.WL2 is always equal to
+	// SND.UNA: each segment that moves SND.UNA forward also updates the
+	// window.
+	if (ack-1).InRange(s.SndUna, s.SndNxt) ||
+		(ack == s.SndUna && !seq.LessThan(s.SndWL1)) {
+		s.SndWnd = rcvdSeg.window
+		s.SndWL1 = seq
+		// Stop zero window probing when the peer opens its window.
+		if s.zeroWindowProbing && s.SndWnd > 0 {
+			s.disableZeroWindowProbing()
+		}
 	}
 
 	// On receiving the ACK for the zero window probe, account for it and

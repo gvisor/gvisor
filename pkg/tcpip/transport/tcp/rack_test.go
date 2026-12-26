@@ -121,7 +121,7 @@ func TestEifelDSACKHistory(t *testing.T) {
 						defer ack.DecRef()
 						ack.flags, ack.ackNumber = header.TCPFlagAck, s.SndUna
 						ack.parsedOptions = header.TCPOptions{TS: true, SACKBlocks: []header.SACKBlock{{Start: 1, End: 2}}}
-						s.handleRcvdSegment(ack)
+						s.handleRcvdSegment(ack, ack.sequenceNumber)
 					}
 					s.state = tcpip.RTORecovery
 					s.retransmitTS = 20

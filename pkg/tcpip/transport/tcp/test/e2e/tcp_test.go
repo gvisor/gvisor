@@ -3947,6 +3947,380 @@ func TestZeroWindowSend(t *testing.T) {
 	})
 }
 
+// sendWindowMSS is the MSS that the peer advertises.
+const sendWindowMSS = 1460
+
+// sendWindowTest holds an endpoint that is connected to a peer that
+// advertises an MSS of sendWindowMSS and no window scale. The clock moves only
+// when the test advances it.
+type sendWindowTest struct {
+	t     *testing.T
+	c     *context.Context
+	clock *faketime.ManualClock
+
+	// data is the byte stream that the endpoint sends. Offset 0 is the
+	// first byte after the SYN.
+	data []byte
+
+	// written is the number of bytes of data written to the endpoint.
+	written int
+
+	// peerSeq is the sequence number of the first byte that the peer
+	// sends.
+	peerSeq seqnum.Value
+}
+
+// newSendWindowTest connects an endpoint to a peer with initial sequence
+// number peerISS and window rcvWnd. The endpoint can write dataLen bytes.
+func newSendWindowTest(t *testing.T, peerISS seqnum.Value, rcvWnd seqnum.Size, dataLen int) *sendWindowTest {
+	t.Helper()
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+	t.Cleanup(c.Cleanup)
+	c.CreateConnectedWithRawOptions(peerISS, rcvWnd, -1 /* epRcvBuf */, []byte{
+		header.TCPOptionMSS, 4, byte(sendWindowMSS / 256), byte(sendWindowMSS % 256),
+	})
+	data := make([]byte, dataLen)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	return &sendWindowTest{
+		t:       t,
+		c:       c,
+		clock:   clock,
+		data:    data,
+		peerSeq: peerISS.Add(1),
+	}
+}
+
+// write writes the next n bytes of s.data to the endpoint.
+func (s *sendWindowTest) write(n int) {
+	s.t.Helper()
+	p := s.data[s.written:][:n]
+	if got, err := s.c.EP.Write(bytes.NewReader(p), tcpip.WriteOptions{}); err != nil || got != int64(n) {
+		s.t.Fatalf("Write(%d bytes) = %d, %v; want %d, nil", n, got, err, n)
+	}
+	s.written += n
+}
+
+// send sends a segment from the peer that holds payload, has sequence number
+// seq, acknowledges the first acked bytes of s.data and advertises window
+// wnd. It returns after the endpoint has processed the segment.
+func (s *sendWindowTest) send(payload []byte, seq seqnum.Value, acked int, wnd seqnum.Size) {
+	s.t.Helper()
+	s.c.SendPacket(payload, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: s.c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  seq,
+		AckNum:  s.c.IRS.Add(seqnum.Size(1 + acked)),
+		RcvWnd:  wnd,
+	})
+	s.drain()
+}
+
+// drain returns after the stack has processed all queued segments.
+func (s *sendWindowTest) drain() {
+	s.c.Stack().Pause()
+	s.c.Stack().Resume()
+}
+
+// receiveData checks that the endpoint has sent the segments that hold
+// s.data[offset:offset+n], each of sendWindowMSS bytes.
+func (s *sendWindowTest) receiveData(offset, n int) {
+	s.t.Helper()
+	s.drain()
+	for end := offset + n; offset < end; offset += sendWindowMSS {
+		v, got := s.nextDataSegment()
+		if v == nil {
+			s.t.Fatalf("no segment at offset %d, want %d bytes of data", offset, sendWindowMSS)
+		}
+		p := header.TCP(header.IPv4(v.AsSlice()).Payload()).Payload()
+		ok := got == offset && bytes.Equal(p, s.data[offset:][:sendWindowMSS])
+		l := len(p)
+		v.Release()
+		if !ok {
+			s.t.Fatalf("got a segment with %d bytes of data at offset %d, want the %d bytes of s.data at offset %d", l, got, sendWindowMSS, offset)
+		}
+	}
+}
+
+// nextDataSegment returns the next segment that the endpoint has sent that
+// holds data, and the offset of its sequence number in s.data. It discards
+// segments without data. It returns nil when no such segment was sent.
+func (s *sendWindowTest) nextDataSegment() (*buffer.View, int) {
+	s.t.Helper()
+	for {
+		v := s.c.GetPacketNonBlocking()
+		if v == nil {
+			return nil, 0
+		}
+		tcpHdr := header.TCP(header.IPv4(v.AsSlice()).Payload())
+		if len(tcpHdr.Payload()) == 0 {
+			v.Release()
+			continue
+		}
+		return v, int(int32(tcpHdr.SequenceNumber() - uint32(s.c.IRS.Add(1))))
+	}
+}
+
+// checkNoData checks that the endpoint has not sent data.
+func (s *sendWindowTest) checkNoData() {
+	s.t.Helper()
+	s.drain()
+	if v, offset := s.nextDataSegment(); v != nil {
+		n := len(header.TCP(header.IPv4(v.AsSlice()).Payload()).Payload())
+		v.Release()
+		s.t.Fatalf("got a segment with %d bytes of data at offset %d, want no data", n, offset)
+	}
+}
+
+// rto returns the endpoint's retransmission timeout.
+func (s *sendWindowTest) rto() time.Duration {
+	s.t.Helper()
+	var info tcpip.TCPInfoOption
+	if err := s.c.EP.GetSockOpt(&info); err != nil {
+		s.t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	return info.RTO
+}
+
+// checkZeroWindowProbe advances the clock by d and checks that the endpoint
+// then sends a zero-window probe: a segment with 1 byte at sequence offset
+// acked-1.
+func (s *sendWindowTest) checkZeroWindowProbe(d time.Duration, acked int) {
+	s.t.Helper()
+	s.clock.Advance(d)
+	v, offset := s.nextDataSegment()
+	if v == nil {
+		s.t.Fatal("no zero-window probe when the persist timer is due")
+	}
+	defer v.Release()
+	if n := len(header.TCP(header.IPv4(v.AsSlice()).Payload()).Payload()); n != 1 || offset != acked-1 {
+		s.t.Fatalf("got a segment with %d bytes of data at offset %d, want a zero-window probe with 1 byte at offset %d", n, offset, acked-1)
+	}
+}
+
+// TestSendWindowIgnoresStaleACK checks that a reordered ACK with a lower
+// SEG.ACK does not open a zero send window, that a zero-window reply to a probe
+// does not move the persist timer, and that a window update with the same
+// SEG.SEQ and SEG.ACK as the last window update opens the window.
+func TestSendWindowIgnoresStaleACK(t *testing.T) {
+	s := newSendWindowTest(t, context.TestInitialSequenceNumber, 3*sendWindowMSS, 4*sendWindowMSS)
+	s.write(4 * sendWindowMSS)
+	s.receiveData(0, 3*sendWindowMSS)
+
+	s.send(nil, s.peerSeq, 3*sendWindowMSS, 0)
+	s.checkNoData()
+
+	// An older ACK with the same right edge arrives late.
+	s.send(nil, s.peerSeq, 2*sendWindowMSS, sendWindowMSS)
+	s.checkNoData()
+	s.checkZeroWindowProbe(s.rto(), 3*sendWindowMSS)
+
+	// The peer answers the probe with a zero window half an RTO later. The
+	// next probe comes when the persist timer is due.
+	rto := s.rto()
+	s.clock.Advance(rto / 2)
+	s.send(nil, s.peerSeq, 3*sendWindowMSS, 0)
+	s.checkNoData()
+	s.checkZeroWindowProbe(rto-rto/2, 3*sendWindowMSS)
+
+	// The peer opens its window.
+	s.send(nil, s.peerSeq, 3*sendWindowMSS, sendWindowMSS)
+	s.receiveData(3*sendWindowMSS, sendWindowMSS)
+}
+
+// TestSendWindowNotShrunkByStaleACK checks that a window update with the
+// same SEG.ACK opens the send window while data is in flight, that a newer
+// segment or a segment with the same SEG.SEQ and SEG.ACK can shrink it, and
+// that a reordered ACK with a lower SEG.ACK does not reduce it.
+func TestSendWindowNotShrunkByStaleACK(t *testing.T) {
+	s := newSendWindowTest(t, context.TestInitialSequenceNumber, sendWindowMSS, 9*sendWindowMSS)
+	s.write(3 * sendWindowMSS)
+	s.receiveData(0, sendWindowMSS)
+
+	// The peer opens its window before the first segment arrives.
+	s.send(nil, s.peerSeq, 0, 5*sendWindowMSS)
+	s.receiveData(sendWindowMSS, 2*sendWindowMSS)
+
+	// The peer sends 1 byte, and then shrinks its window with a newer
+	// SEG.SEQ and the same SEG.ACK. Then it shrinks the window again with
+	// the same SEG.SEQ and SEG.ACK.
+	s.send([]byte{1}, s.peerSeq, 0, 5*sendWindowMSS)
+	s.send(nil, s.peerSeq.Add(1), 0, 4*sendWindowMSS)
+	s.send(nil, s.peerSeq.Add(1), 0, 3*sendWindowMSS)
+	s.write(sendWindowMSS)
+	s.checkNoData()
+
+	s.send(nil, s.peerSeq.Add(1), 3*sendWindowMSS, 6*sendWindowMSS)
+	s.receiveData(3*sendWindowMSS, sendWindowMSS)
+
+	// An older ACK with a smaller window arrives late.
+	s.send(nil, s.peerSeq.Add(1), 2*sendWindowMSS, sendWindowMSS)
+	s.write(5 * sendWindowMSS)
+	s.receiveData(4*sendWindowMSS, 5*sendWindowMSS)
+}
+
+// TestSendWindowIgnoresOlderSegmentSeq checks that a reordered segment with a
+// lower SEG.SEQ and the same SEG.ACK does not open a zero send window, and
+// does not restart the persist timer.
+func TestSendWindowIgnoresOlderSegmentSeq(t *testing.T) {
+	s := newSendWindowTest(t, context.TestInitialSequenceNumber, 3*sendWindowMSS, 4*sendWindowMSS)
+	s.write(4 * sendWindowMSS)
+	s.receiveData(0, 3*sendWindowMSS)
+
+	// The peer sends 1 byte, then shrinks its window to zero and sends an
+	// ACK. The ACK arrives first, and the byte arrives half an RTO later.
+	s.send(nil, s.peerSeq.Add(1), 3*sendWindowMSS, 0)
+	rto := s.rto()
+	s.clock.Advance(rto / 2)
+	s.send([]byte{1}, s.peerSeq, 3*sendWindowMSS, sendWindowMSS)
+	s.checkNoData()
+
+	// The probe comes one RTO after the window closed.
+	s.clock.Advance(rto - rto/2 - time.Nanosecond)
+	s.checkNoData()
+	s.checkZeroWindowProbe(time.Nanosecond, 3*sendWindowMSS)
+}
+
+// TestSendWindowFromRetransmittedSegment checks that the sender takes the
+// window from a segment that acknowledges new data, even when a
+// retransmission gives that segment a lower SEG.SEQ than the last window
+// update, and that a later segment that acknowledges less than SND.UNA does
+// not update the window, even with a higher SEG.SEQ.
+func TestSendWindowFromRetransmittedSegment(t *testing.T) {
+	s := newSendWindowTest(t, context.TestInitialSequenceNumber, 3*sendWindowMSS, 4*sendWindowMSS)
+	s.write(4 * sendWindowMSS)
+	s.receiveData(0, 3*sendWindowMSS)
+
+	// The peer sends 1 byte, which is lost, and then an ACK of the first
+	// segment. The peer then gets the other segments and fills its buffer,
+	// and its ACK of them is lost. The peer sends the byte again with an ACK
+	// of all data and a zero window.
+	s.send(nil, s.peerSeq.Add(1), sendWindowMSS, 2*sendWindowMSS)
+	s.send([]byte{1}, s.peerSeq, 3*sendWindowMSS, 0)
+	s.checkNoData()
+
+	// The network duplicates the first ACK, and the copy arrives late.
+	s.send(nil, s.peerSeq.Add(1), sendWindowMSS, 2*sendWindowMSS)
+	s.checkNoData()
+	s.checkZeroWindowProbe(s.rto(), 3*sendWindowMSS)
+}
+
+// TestSendWindowIgnoresACKBeyondSndNxt checks that a segment that
+// acknowledges data that the endpoint did not send does not update the send
+// window.
+func TestSendWindowIgnoresACKBeyondSndNxt(t *testing.T) {
+	s := newSendWindowTest(t, context.TestInitialSequenceNumber, 3*sendWindowMSS, 4*sendWindowMSS)
+	s.write(4 * sendWindowMSS)
+	s.receiveData(0, 3*sendWindowMSS)
+
+	s.send(nil, s.peerSeq, 3*sendWindowMSS, 0)
+	s.checkNoData()
+
+	s.send(nil, s.peerSeq, 3*sendWindowMSS+1, sendWindowMSS)
+	s.checkNoData()
+
+	// SEG.ACK is half of the sequence space away from SND.UNA and SND.NXT.
+	s.send(nil, s.peerSeq, 3*sendWindowMSS+(1<<31), sendWindowMSS)
+	s.checkNoData()
+	s.checkZeroWindowProbe(s.rto(), 3*sendWindowMSS)
+}
+
+// TestSendWindowAcrossSeqWraparound checks that the sender takes or ignores
+// window updates correctly from a peer whose sequence numbers wrap around: it
+// takes a window update that arrives before any ACK of data and a window
+// update with a SEG.SEQ that wrapped around to 0, and it ignores an older ACK
+// that arrives after them.
+func TestSendWindowAcrossSeqWraparound(t *testing.T) {
+	s := newSendWindowTest(t, 0xfffffffe, sendWindowMSS, 5*sendWindowMSS)
+
+	// The peer opens its window before the endpoint sends data.
+	s.send(nil, s.peerSeq, 0, 3*sendWindowMSS)
+	s.write(5 * sendWindowMSS)
+	s.receiveData(0, 3*sendWindowMSS)
+
+	// The peer's byte has SEG.SEQ 0xffffffff, and its next ACK has SEG.SEQ 0.
+	s.send([]byte{1}, s.peerSeq, 3*sendWindowMSS, 0)
+	s.checkNoData()
+	s.send(nil, s.peerSeq.Add(1), 3*sendWindowMSS, sendWindowMSS)
+	s.receiveData(3*sendWindowMSS, sendWindowMSS)
+
+	// The peer closes its window, and then a copy of its last ACK arrives
+	// late.
+	s.send(nil, s.peerSeq.Add(1), 4*sendWindowMSS, 0)
+	s.checkNoData()
+	s.send(nil, s.peerSeq.Add(1), 3*sendWindowMSS, sendWindowMSS)
+	s.checkNoData()
+	s.checkZeroWindowProbe(s.rto(), 4*sendWindowMSS)
+}
+
+// TestSendWindowIgnoresOverlappingOlderSegment checks that the sender compares
+// SEG.SEQ as the segment arrived when the segment overlaps data that the
+// endpoint already received: a reordered segment with a lower SEG.SEQ does not
+// open a zero send window, and a later segment with a higher SEG.SEQ does.
+func TestSendWindowIgnoresOverlappingOlderSegment(t *testing.T) {
+	s := newSendWindowTest(t, context.TestInitialSequenceNumber, 3*sendWindowMSS, 4*sendWindowMSS)
+	s.write(4 * sendWindowMSS)
+	s.receiveData(0, 3*sendWindowMSS)
+
+	// The peer sends 3 bytes with a window of 1 MSS, and the segment is
+	// delayed. The peer then shrinks its window to zero and sends the first
+	// 2 bytes again, 1 byte in each segment.
+	s.send([]byte{1}, s.peerSeq, 3*sendWindowMSS, 0)
+	s.send([]byte{2}, s.peerSeq.Add(1), 3*sendWindowMSS, 0)
+	s.checkNoData()
+
+	// The delayed segment arrives. The endpoint already has its first 2
+	// bytes.
+	s.send([]byte{1, 2, 3}, s.peerSeq, 3*sendWindowMSS, sendWindowMSS)
+	s.checkNoData()
+	s.checkZeroWindowProbe(s.rto(), 3*sendWindowMSS)
+
+	// The peer sends bytes 2 to 4 with a zero window, and then bytes 3 to 5
+	// with a window of 1 MSS. The endpoint already has the first 2 bytes of
+	// each segment. The second segment is newer than the first and opens
+	// the window.
+	s.send([]byte{2, 3, 4}, s.peerSeq.Add(1), 3*sendWindowMSS, 0)
+	s.checkNoData()
+	s.send([]byte{3, 4, 5}, s.peerSeq.Add(2), 3*sendWindowMSS, sendWindowMSS)
+	s.receiveData(3*sendWindowMSS, sendWindowMSS)
+}
+
+// TestSendWindowStaleACKBeforeDuplicateACKs checks that window updates are not
+// counted as duplicate ACKs, and that a reordered ACK with a lower SEG.ACK does
+// not change the window that duplicate ACKs are compared with, so that 3
+// duplicate ACKs start a fast retransmit.
+func TestSendWindowStaleACKBeforeDuplicateACKs(t *testing.T) {
+	s := newSendWindowTest(t, context.TestInitialSequenceNumber, 8*sendWindowMSS, 6*sendWindowMSS)
+	s.write(6 * sendWindowMSS)
+	s.receiveData(0, 6*sendWindowMSS)
+
+	s.send(nil, s.peerSeq, sendWindowMSS, 7*sendWindowMSS)
+	s.send(nil, s.peerSeq, 2*sendWindowMSS, 6*sendWindowMSS)
+	s.checkNoData()
+
+	// The peer's application reads, and the peer sends 3 window updates.
+	// They are not duplicate ACKs.
+	for wnd := 7; wnd <= 9; wnd++ {
+		s.send(nil, s.peerSeq, 2*sendWindowMSS, seqnum.Size(wnd*sendWindowMSS))
+		s.checkNoData()
+	}
+
+	// The first ACK arrives again, late. Then the third segment is lost, and
+	// the next 3 segments give 3 duplicate ACKs.
+	s.send(nil, s.peerSeq, sendWindowMSS, 7*sendWindowMSS)
+	for range 2 {
+		s.send(nil, s.peerSeq, 2*sendWindowMSS, 9*sendWindowMSS)
+		s.checkNoData()
+	}
+
+	// The third duplicate ACK starts a fast retransmit of the lost segment.
+	s.send(nil, s.peerSeq, 2*sendWindowMSS, 9*sendWindowMSS)
+	s.receiveData(2*sendWindowMSS, sendWindowMSS)
+}
+
 func TestScaledWindowConnect(t *testing.T) {
 	// This test ensures that window scaling is used when the peer
 	// does advertise it and connection is established with Connect().

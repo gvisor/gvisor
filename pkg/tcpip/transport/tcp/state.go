@@ -246,6 +246,11 @@ type TCPSenderState struct {
 	// SndWnd is the send window size in bytes.
 	SndWnd seqnum.Size
 
+	// SndWL1 is the sequence number of the last segment that updated
+	// SndWnd (SND.WL1 in RFC 9293). Until a segment after the handshake
+	// updates SndWnd, it is the peer's initial sequence number.
+	SndWL1 seqnum.Value
+
 	// SndUna is the next unacknowledged sequence number.
 	SndUna seqnum.Value
 

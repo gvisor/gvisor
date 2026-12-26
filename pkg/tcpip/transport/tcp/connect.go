@@ -1378,6 +1378,11 @@ func (e *Endpoint) handleSegmentLocked(s *segment) (cont bool, err tcpip.Error) 
 		// send window scale.
 		s.window <<= e.snd.SndWndScale
 
+		// The receiver can move the sequence number forward when it
+		// trims data that it already has. The sender needs SEG.SEQ as
+		// it arrived.
+		seq := s.sequenceNumber
+
 		// RFC 793, page 41 states that "once in the ESTABLISHED
 		// state all segments must carry current acknowledgment
 		// information."
@@ -1403,7 +1408,7 @@ func (e *Endpoint) handleSegmentLocked(s *segment) (cont bool, err tcpip.Error) 
 			return false, nil
 		}
 
-		e.snd.handleRcvdSegment(s)
+		e.snd.handleRcvdSegment(s, seq)
 	}
 
 	return true, nil
