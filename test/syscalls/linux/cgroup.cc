@@ -26,6 +26,8 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -528,6 +530,57 @@ TEST(Cgroup, NamedHierarchies) {
   EXPECT_TRUE(entries.contains("name=h2"));
   EXPECT_NO_ERRNO(c1.ContainsCallingProcess());
   EXPECT_NO_ERRNO(c2.ContainsCallingProcess());
+}
+
+TEST(Cgroup, NamedHierarchyFork) {
+  SKIP_IF(!CgroupsAvailable());
+
+  Mounter m(ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir()));
+  Cgroup root = ASSERT_NO_ERRNO_AND_VALUE(m.MountCgroupfs("none,name=h1"));
+  Cgroup sub = ASSERT_NO_ERRNO_AND_VALUE(root.CreateChild("sub"));
+  auto restore_parent = Cleanup([&] {
+    EXPECT_NO_ERRNO(root.Enter(getpid()));
+    EXPECT_NO_ERRNO(sub.Delete());
+  });
+  ASSERT_NO_ERRNO(sub.Enter(getpid()));
+
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+
+  pid_t child = fork();
+  if (child == 0) {
+    close(wfd.get());
+    char token;
+    (void)RetryEINTR(read)(rfd.get(), &token, sizeof(token));
+    _exit(0);
+  }
+  ASSERT_GT(child, 0);
+  auto reap_child = Cleanup([&] {
+    wfd.reset();
+    int status = 0;
+    EXPECT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+                SyscallSucceedsWithValue(child));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << "status=" << status;
+  });
+  rfd.reset();
+
+  absl::flat_hash_set<pid_t> procs = ASSERT_NO_ERRNO_AND_VALUE(sub.Procs());
+  EXPECT_THAT(procs, Contains(child));
+
+  absl::flat_hash_map<std::string, PIDCgroupEntry> entries =
+      ASSERT_NO_ERRNO_AND_VALUE(ProcPIDCgroupEntries(child));
+  ASSERT_TRUE(entries.contains("name=h1"));
+  EXPECT_EQ(entries.at("name=h1").path, "/sub");
+
+  ASSERT_NO_ERRNO(root.Enter(child));
+  procs = ASSERT_NO_ERRNO_AND_VALUE(sub.Procs());
+  EXPECT_THAT(procs, Not(Contains(child)));
+  absl::flat_hash_set<pid_t> root_procs =
+      ASSERT_NO_ERRNO_AND_VALUE(root.Procs());
+  EXPECT_THAT(root_procs, Contains(child));
 }
 
 TEST(Cgroup, NamedHierarchyRemount) {
