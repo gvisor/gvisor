@@ -43,11 +43,13 @@ var _ stack.QueueingDiscipline = (*discipline)(nil)
 // +stateify savable
 type discipline struct {
 	// Immutable configuration set by New.
-	lower  stack.LinkWriter
-	clock  tcpip.Clock `state:"nosave"`
-	rate   uint64      // max sustained throughput, bytes/sec
-	burst  uint32      // largest packet this TBF will pass, bytes
-	buffer int64       // nanoseconds needed to transmit burst bytes at rate
+	lower stack.LinkWriter
+	clock tcpip.Clock `state:"nosave"` // +checklocksignore=may require checklocks annotation: The field is immutable; dispatchLoop reads it while it drains the queue.
+	// max sustained throughput, bytes/sec.
+	rate  uint64 // +checklocksignore=may require checklocks annotation: The field is immutable; dispatchLoop reads it while it drains the queue.
+	burst uint32 // largest packet this TBF will pass, bytes
+	// nanoseconds needed to transmit burst bytes at rate.
+	buffer int64 // +checklocksignore=may require checklocks annotation: The field is immutable; dispatchLoop reads it while it drains the queue.
 
 	// Shutdown state.
 	wg     sync.WaitGroup `state:"nosave"`
@@ -62,11 +64,15 @@ type discipline struct {
 	// +checklocks:mu
 	queue qdisc.PacketBufferCircularList
 
-	// Dispatcher state: mutated only inside dispatchLoop and
-	// thus not protected by mu.
-	tokens         int64 // current bucket level, ns
-	timeCheckpoint tcpip.MonotonicTime
-	watchdog       tcpip.Timer `state:"nosave"`
+	// tokens is the current bucket level, in ns.
+	tokens int64 // +checklocksignore=may require checklocks annotation: Only the dispatchLoop goroutine uses the field.
+
+	// timeCheckpoint is the time when tokens was last updated.
+	timeCheckpoint tcpip.MonotonicTime // +checklocksignore=may require checklocks annotation: Only the dispatchLoop goroutine uses the field.
+
+	// watchdog wakes dispatchLoop when tokens is large enough to send again. Only
+	// the dispatchLoop goroutine uses it.
+	watchdog tcpip.Timer `state:"nosave"`
 }
 
 // len2TimeNS returns the number of ns to transmit len bytes at rate bytes/sec.

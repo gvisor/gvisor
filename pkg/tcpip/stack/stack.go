@@ -108,7 +108,7 @@ type Stack struct {
 	globalDisabledNetworkProtocols map[tcpip.NetworkProtocolNumber]struct{}
 
 	// nicIDGen is used to generate NIC IDs.
-	nicIDGen atomicbitops.Int32 `state:"nosave"`
+	nicIDGen atomicbitops.Int32 `state:"nosave"` // +checklocksignore=may require checklocks annotation: The field is atomic; readers of mu can allocate IDs concurrently.
 
 	// preservedNICs and preservedRoutes hold virtual NICs (such as tun/tap) and
 	// their routes across save and restore.
@@ -151,10 +151,14 @@ type Stack struct {
 
 	// restoredEndpoints is a list of endpoints that need to be restored if the
 	// stack is being restored.
+	//
+	// +checklocks:mu
 	restoredEndpoints []RestoredEndpoint
 
 	// resumableEndpoints is a list of endpoints that need to be resumed
 	// after save.
+	//
+	// +checklocks:mu
 	resumableEndpoints []ResumableEndpoint
 
 	// icmpRateLimiter is a global rate limiter for all ICMP messages generated
@@ -183,10 +187,14 @@ type Stack struct {
 
 	// sendBufferSize holds the min/default/max send buffer sizes for
 	// endpoints other than TCP.
+	//
+	// +checklocks:mu
 	sendBufferSize tcpip.SendBufferSizeOption
 
 	// receiveBufferSize holds the min/default/max receive buffer sizes for
 	// endpoints other than TCP.
+	//
+	// +checklocks:mu
 	receiveBufferSize tcpip.ReceiveBufferSizeOption
 
 	// tcpInvalidRateLimit is the maximal rate for sending duplicate
@@ -199,6 +207,8 @@ type Stack struct {
 	//
 	// This is required to prevent potential ACK loops.
 	// Setting this to 0 will disable all rate limiting.
+	//
+	// +checklocks:mu
 	tcpInvalidRateLimit time.Duration
 
 	// tsOffsetSecret is the secret key for generating timestamp offsets
@@ -208,19 +218,27 @@ type Stack struct {
 	// removeConf indicates whether to remove NICs and routes and terminate
 	// active connections before saving. This flag will be set to true only
 	// when resume is false.
+	//
+	// +checklocks:mu
 	removeConf bool `state:"nosave"`
 
 	// allowLiveTCPMigration allows TCP connection state to be migrated.
 	// If false, any connected TCP endpoints will be terminated
 	// during save/restore.
+	//
+	// +checklocks:mu
 	allowLiveTCPMigration bool `state:"nosave"`
 
 	// externalNetworkingDisabled indicates whether external networking is
 	// disabled. This means all non-loopback NICs are disabled.
+	//
+	// +checklocks:mu
 	externalNetworkingDisabled bool
 
 	// allowConnectedOnSave indicates whether connections should be
 	// allowed to remain connected during save.
+	//
+	// +checklocks:mu
 	allowConnectedOnSave bool
 }
 

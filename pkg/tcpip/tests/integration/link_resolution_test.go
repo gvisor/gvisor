@@ -1658,7 +1658,9 @@ func TestDAD(t *testing.T) {
 
 type settableLinkEndpoint struct {
 	stack.LinkEndpoint
-	mu   sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	addr tcpip.LinkAddress
 }
 

@@ -48,8 +48,9 @@ type fakeEndpoint struct {
 	bytesWritten int
 	// +checklocks:mu
 	packetsWritten int
-	packetsWanted  int // 0 disables the done signal
-	done           chan struct{}
+	// 0 disables the done signal.
+	packetsWanted int           // +checklocksignore=may require checklocks annotation: The field is immutable; it is compared with packetsWritten.
+	done          chan struct{} // +checklocksignore=may require checklocks annotation: The field is immutable; tests receive from the channel without mu.
 }
 
 // +checklocksexclude:e.mu

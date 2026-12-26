@@ -71,7 +71,7 @@ const (
 
 var martianPacketLogger = log.BasicRateLimitedLogger(time.Minute)
 
-var ipv4BroadcastAddr = tcpip.FullPrefix(header.IPv4Broadcast)
+var ipv4BroadcastAddr = tcpip.FullPrefix(header.IPv4Broadcast) // +checklocksignore=may require checklocks annotation: The variable never changes; the endpoint is enabled and disabled with mu held.
 
 var _ stack.LinkResolvableNetworkEndpoint = (*endpoint)(nil)
 var _ stack.ForwardingNetworkEndpoint = (*endpoint)(nil)

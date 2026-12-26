@@ -63,8 +63,14 @@ type Endpoint struct {
 	//	mu
 	//	  rxRingBuffer.dataMu
 	//	  txRingBuffer.dataMu
-	mu           sync.Mutex `state:"nosave"`
+	mu sync.Mutex `state:"nosave"`
+
+	// rxRingBuffer has no annotation: HandlePacket copies a packet into a frame
+	// without mu, because rxRingBuffer has its own locks. mu guards only the
+	// fields that ringBuffer names.
 	rxRingBuffer ringBuffer
+
+	// +checklocks:mu
 	txRingBuffer ringBuffer
 
 	// +checklocks:mu
@@ -78,14 +84,22 @@ type Endpoint struct {
 	// +checklocks:mu
 	stack *stack.Stack
 
-	packetEP  stack.MappablePacketEndpoint
-	reserve   uint32
-	version   int
+	// +checklocks:mu
+	packetEP stack.MappablePacketEndpoint
+
+	// +checklocks:mu
+	reserve uint32
+
+	// +checklocks:mu
+	version int
+
+	// +checklocks:mu
 	headerLen uint32
 
 	received atomicbitops.Uint32
 	dropped  atomicbitops.Uint32
 
+	// +checklocks:mu
 	wq *waiter.Queue
 }
 
@@ -484,6 +498,6 @@ func (m *Endpoint) marshalFrameHeader(version int, t time.Time, pktBuf buffer.Bu
 		}
 		hdr.MarshalBytes(view.AsSlice())
 	default:
-		panic(fmt.Sprintf("invalid version %d supplied to HandlePacket", m.version))
+		panic(fmt.Sprintf("invalid version %d supplied to HandlePacket", version))
 	}
 }

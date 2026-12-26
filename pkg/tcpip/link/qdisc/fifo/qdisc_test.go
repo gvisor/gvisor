@@ -39,8 +39,8 @@ type countWriter struct {
 	packetsWritten int
 
 	// packetsWanted and done are initialized before publication to the dispatcher.
-	packetsWanted int
-	done          chan struct{}
+	packetsWanted int           // +checklocksignore=may require checklocks annotation: The field is immutable; it is compared with packetsWritten.
+	done          chan struct{} // +checklocksignore=may require checklocks annotation: The field is immutable; mu only guards the count that decides when to close the channel.
 }
 
 // +checklocksexclude:cw.mu

@@ -53,11 +53,11 @@ var (
 
 	// ErrFragmentOverlap indicates that, during reassembly, a fragment overlaps
 	// with another one.
-	ErrFragmentOverlap = errors.New("overlapping fragments")
+	ErrFragmentOverlap = errors.New("overlapping fragments") // +checklocksignore=may require checklocks annotation: The variable never changes; reassembler.process returns it with reassembler.mu held.
 
 	// ErrFragmentConflict indicates that, during reassembly, some fragments are
 	// in conflict with one another.
-	ErrFragmentConflict = errors.New("conflicting fragments")
+	ErrFragmentConflict = errors.New("conflicting fragments") // +checklocksignore=may require checklocks annotation: The variable never changes; reassembler.process returns it with reassembler.mu held.
 )
 
 // FragmentID is the identifier for a fragment.
@@ -85,8 +85,8 @@ type FragmentID struct {
 // +stateify savable
 type Fragmentation struct {
 	mu        sync.Mutex `state:"nosave"`
-	highLimit int
-	lowLimit  int
+	highLimit int        // +checklocksignore=may require checklocks annotation: The field is immutable; it is compared with memSize.
+	lowLimit  int        // +checklocksignore=may require checklocks annotation: The field is immutable; it is compared with memSize.
 
 	// +checklocks:mu
 	reassemblers map[FragmentID]*reassembler
@@ -97,11 +97,14 @@ type Fragmentation struct {
 	// +checklocks:mu
 	memSize int
 
-	timeout        time.Duration
-	blockSize      uint16
-	clock          tcpip.Clock
-	releaseJob     *tcpip.Job
-	timeoutHandler TimeoutHandler
+	timeout   time.Duration // +checklocksignore=may require checklocks annotation: The field is immutable; releaseReassemblersLocked reads it.
+	blockSize uint16
+	clock     tcpip.Clock // +checklocksignore=may require checklocks annotation: The field is immutable; it is read where the reassemblers are created and released.
+
+	// +checklocks:mu
+	releaseJob *tcpip.Job
+
+	timeoutHandler TimeoutHandler // +checklocksignore=may require checklocks annotation: The field is immutable; release calls the handler with mu held.
 }
 
 // TimeoutHandler is consulted if a packet reassembly has timed out.
