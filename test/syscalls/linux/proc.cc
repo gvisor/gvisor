@@ -2303,31 +2303,6 @@ PosixErrorOr<std::string> ThreadName() {
   return std::string(thread_name);
 }
 
-// Parses the contents of a /proc/[pid]/status file into a collection of
-// key-value pairs.
-PosixErrorOr<absl::btree_map<std::string, std::string>> ParseProcStatus(
-    absl::string_view status_str) {
-  absl::btree_map<std::string, std::string> fields;
-  for (absl::string_view const line :
-       absl::StrSplit(status_str, '\n', absl::SkipWhitespace())) {
-    const std::pair<absl::string_view, absl::string_view> kv =
-        absl::StrSplit(line, absl::MaxSplits(":\t", 1));
-    if (kv.first.empty()) {
-      return PosixError(
-          EINVAL, absl::StrCat("failed to parse key in line \"", line, "\""));
-    }
-    std::string key(kv.first);
-    if (fields.count(key)) {
-      return PosixError(EINVAL,
-                        absl::StrCat("duplicate key \"", kv.first, "\""));
-    }
-    std::string value(kv.second);
-    absl::StripLeadingAsciiWhitespace(&value);
-    fields.emplace(std::move(key), std::move(value));
-  }
-  return fields;
-}
-
 TEST(ParseProcStatusTest, ParsesSimpleStatusFileWithMixedWhitespaceCorrectly) {
   EXPECT_THAT(
       ParseProcStatus(
@@ -2347,27 +2322,6 @@ TEST(ParseProcStatusTest, DetectsMissingTabs) {
   EXPECT_THAT(ParseProcStatus("Name:foo\nPid: 1\n"),
               IsPosixErrorOkAndHolds(UnorderedElementsAre(Pair("Name:foo", ""),
                                                           Pair("Pid: 1", ""))));
-}
-
-// Returns the 64-bit signal mask rendered in the given /proc/[pid]/status
-// field.
-PosixErrorOr<uint64_t> ProcStatusSignalMask(
-    const absl::btree_map<std::string, std::string>& status,
-    const std::string& field) {
-  auto it = status.find(field);
-  if (it == status.end()) {
-    return PosixError(EINVAL, absl::StrCat("no \"", field, "\" line"));
-  }
-  if (it->second.size() != 16) {
-    return PosixError(EINVAL, absl::StrCat(field, " value \"", it->second,
-                                           "\" is not a 16-digit hex mask"));
-  }
-  uint64_t mask;
-  if (!absl::SimpleHexAtoi(it->second, &mask)) {
-    return PosixError(EINVAL, absl::StrCat("failed to parse ", field,
-                                           " value \"", it->second, "\""));
-  }
-  return mask;
 }
 
 TEST(ProcPidStatusTest, HasBasicFields) {

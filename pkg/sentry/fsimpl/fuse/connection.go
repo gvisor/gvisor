@@ -570,14 +570,14 @@ func (conn *connection) waitForResponse(ctx context.Context, r *Request, fut *fu
 
 	conn.fuseConn.interrupt(fut)
 
-	killed := t.FatalSignalPending()
+	killed := t.Killed()
 	if !killed && !t.StopRequested() {
 		// Interrupted by a non-fatal signal. Only fatal signals (or stops) may
 		// interrupt the wait from now on.
 		if err = t.BlockKillable(fut.ch); err == nil {
 			return fut.getResponse(), nil
 		}
-		killed = t.FatalSignalPending()
+		killed = t.Killed()
 	}
 	if killed {
 		err = linuxerr.EINTR

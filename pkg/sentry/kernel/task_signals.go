@@ -247,12 +247,14 @@ func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction) taskRu
 	case SignalActionTerm, SignalActionCore:
 		// "Default action is to terminate the process." - signal(7)
 
+		signo := int32(t.uncaughtSignal(sig))
+
 		// Emit an event channel messages related to this uncaught signal.
 		ucs := &ucspb.UncaughtSignal{
 			Tid:          int32(t.Kernel().TaskSet().Root.IDOfTask(t)),
 			Pid:          int32(t.Kernel().TaskSet().Root.IDOfThreadGroup(t.ThreadGroup())),
 			Registers:    t.Arch().StateData().Proto(),
-			SignalNumber: info.Signo,
+			SignalNumber: signo,
 		}
 
 		// Attach an fault address if appropriate.
@@ -261,7 +263,7 @@ func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction) taskRu
 			ucs.FaultAddr = info.Addr()
 		}
 
-		t.Debugf("Signal %d, PID: %d, TID: %d, fault addr: %#x: terminating thread group", info.Signo, ucs.Pid, ucs.Tid, ucs.FaultAddr)
+		t.Debugf("Signal %d, PID: %d, TID: %d, fault addr: %#x: terminating thread group", signo, ucs.Pid, ucs.Tid, ucs.FaultAddr)
 		eventchannel.Emit(ucs)
 
 		t.PrepareGroupExit(linux.WaitStatusTerminationSignal(sig))
@@ -295,6 +297,24 @@ func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction) taskRu
 		panic(fmt.Sprintf("Unknown signal action %+v, %d?", info, computeAction(sig, act)))
 	}
 	return (*runInterrupt)(nil)
+}
+
+// uncaughtSignal returns the signal to report for the uncaught signal sig
+// that terminates t's thread group. If sig is a SIGKILL that the thread group
+// received because another signal was sent with t as its receiver,
+// uncaughtSignal returns the other signal. Otherwise, it returns sig.
+//
+// Preconditions: The caller must be running on the task goroutine.
+func (t *Task) uncaughtSignal(sig linux.Signal) linux.Signal {
+	if sig != linux.SIGKILL {
+		return sig
+	}
+	t.tg.signalHandlers.mu.Lock()
+	defer t.tg.signalHandlers.mu.Unlock()
+	if t.groupKillSignal != 0 {
+		return t.groupKillSignal
+	}
+	return sig
 }
 
 // deliverSignalToHandler changes the task's userspace state to enter the given
@@ -608,24 +628,99 @@ func (t *Task) sendSignalTimerLocked(info *linux.SignalInfo, group bool, forced 
 		return nil
 	}
 
+	// Wake signalfd waiters for any task in the thread group.
+	if t.tg.signalWaiters != 0 {
+		t.tg.signalQueue.Notify(waiter.EventMask(linux.MakeSignalSet(sig)))
+	}
+
+	// applySignalSideEffectsLocked has already killed the thread group.
+	if sig == linux.SIGKILL {
+		return nil
+	}
+
 	// Find a receiver to notify. Note that the task we choose to notify, if
 	// any, may not be the task that actually dequeues and handles the signal;
 	// e.g. a racing signal mask change may cause the notified task to become
 	// ineligible, or a racing sibling task may dequeue the signal first.
-	if t.canReceiveSignalLocked(sig) {
-		t.Debugf("Notified of signal %d", sig)
-		t.interrupt()
+	var receiver *Task
+	if t.wantsSignalLocked(sig) {
+		receiver = t
+	} else if group {
+		receiver = t.tg.findSignalReceiverLocked(sig)
+	}
+	if receiver == nil {
+		t.Debugf("No task notified of signal %d", sig)
 		return nil
 	}
-	if group {
-		if nt := t.tg.findSignalReceiverLocked(sig); nt != nil {
-			nt.Debugf("Notified of group signal %d", sig)
-			nt.interrupt()
-			return nil
-		}
+	if receiver != t {
+		t.tg.signalTarget = receiver
 	}
-	t.Debugf("No task notified of signal %d", sig)
+	if t.signalMayKillGroupLocked(sig) && receiver.realSignalMask&linux.SignalSetOf(sig) == 0 {
+		// Kill the thread group now, so that its tasks stop at once, even in
+		// operations that only SIGKILL interrupts. The thread group exits
+		// with sig as its termination signal.
+		receiver.Debugf("Signal %d: killing thread group", sig)
+		receiver.groupKillSignal = sig
+		t.tg.killGroupLocked(linux.WaitStatusTerminationSignal(sig))
+		return nil
+	}
+	// If sig would kill the thread group, receiver waits for sig in
+	// sigtimedwait(2), and dequeues sig instead of being killed.
+	receiver.Debugf("Notified of signal %d", sig)
+	receiver.notifySignalLocked() // +checklocksignore=to call notifySignalLocked, but not held: receiver is in t.tg, whose signal mutex is locked.
 	return nil
+}
+
+// notifySignalLocked interrupts t to handle a signal.
+//
+// +checklocks:t.tg.signalHandlers.mu
+func (t *Task) notifySignalLocked() {
+	t.signalNotified = true
+	t.interrupt()
+}
+
+// signalMayKillGroupLocked returns true if sig, which was just queued for t,
+// will terminate t's thread group when a task dequeues it, unless that task
+// waits for sig in sigtimedwait(2) and blocks sig outside of sigtimedwait(2).
+// This is the case if sig takes its default action and that action terminates
+// the thread group without a core dump, unless:
+//
+//   - t's thread group is already exiting.
+//   - t is traced, since the tracer may suppress sig.
+//   - t is an unkillable init process.
+//
+// +checklocks:t.tg.signalHandlers.mu
+func (t *Task) signalMayKillGroupLocked(sig linux.Signal) bool {
+	if computeAction(sig, t.tg.signalHandlers.actions[sig]) != SignalActionTerm || t.tg.exiting {
+		return false
+	}
+	return !t.hasTracer() && !t.isUnkillableInit()
+}
+
+// killGroupLocked requests that all tasks in tg exit, with status ws unless
+// tg is already exiting. Group stops, pending ptrace traps, and stop and
+// continue events that wait(2) has not reported no longer apply: the tasks
+// exit instead.
+//
+// +checklocks:tg.signalHandlers.mu
+func (tg *ThreadGroup) killGroupLocked(ws linux.WaitStatus) {
+	if !tg.exiting {
+		tg.exiting = true
+		tg.exitStatus = ws
+	}
+	tg.groupStopDequeued = false
+	tg.groupStopPendingCount = 0
+	tg.groupStopComplete = false
+	tg.groupStopWaitable = false
+	tg.groupContNotify = false
+	tg.groupContInterrupted = false
+	tg.groupContWaitable = false
+	for t := tg.tasks.Front(); t != nil; t = t.Next() {
+		t.groupStopPending = false
+		t.trapStopPending = false
+		t.trapNotifyPending = false
+		t.killLocked() // +checklocksignore=to call killLocked, but not held: t is in tg, whose signal mutex is locked.
+	}
 }
 
 // signalIgnoredLocked reports whether sig, sent to t, is discarded without
@@ -676,15 +771,7 @@ func (tg *ThreadGroup) applySignalSideEffectsLocked(sig linux.Signal) {
 		//
 		// Note that this differs from ThreadGroup.requestExit in that it
 		// ignores tg.execing.
-		if !tg.exiting {
-			tg.exiting = true
-			tg.exitStatus = linux.WaitStatusTerminationSignal(linux.SIGKILL)
-		}
-		for t := tg.tasks.Front(); t != nil; t = t.Next() {
-			// The list contains tasks in tg; checklocks cannot infer
-			// that t uses the signal mutex required by this helper.
-			t.killLocked() // +checklocksignore
-		}
+		tg.killGroupLocked(linux.WaitStatusTerminationSignal(linux.SIGKILL))
 	}
 }
 
@@ -710,47 +797,47 @@ func (tg *ThreadGroup) wakeFrozenTasksForFatalSignalLocked(sig linux.Signal) {
 	}
 }
 
-// canReceiveSignalLocked returns true if t should be interrupted to receive
-// the given signal. canReceiveSignalLocked is analogous to Linux's
-// kernel/signal.c:wants_signal(), but see below for divergences.
+// wantsSignalLocked returns true if t may receive sig, which is pending for t
+// or t's thread group.
 //
 // +checklocks:t.tg.signalHandlers.mu
-func (t *Task) canReceiveSignalLocked(sig linux.Signal) bool {
-	// Notify that the signal is queued.
-	t.signalQueue.Notify(waiter.EventMask(linux.MakeSignalSet(sig)))
-
-	//	- Do not choose tasks that are blocking the signal.
+func (t *Task) wantsSignalLocked(sig linux.Signal) bool {
+	// The exit path blocks all signals, so this also excludes exiting tasks.
 	if linux.SignalSetOf(sig)&linux.SignalSet(t.signalMask.RacyLoad()) != 0 {
 		return false
 	}
-	//	- No need to check Task.exitState, as the exit path sets every bit in the
-	//		signal mask when it transitions from TaskExitNone to TaskExitInitiated.
-	//	- No special case for SIGKILL: SIGKILL already interrupted all tasks in the
-	//		task group via applySignalSideEffects => killLocked.
-	//	- Do not choose stopped tasks, which cannot handle signals.
-	if t.stop != nil {
+	// Other stops end when the thread group is killed, and a handled signal
+	// waits until they end.
+	switch t.stop.(type) {
+	case *groupStop, *ptraceStop:
 		return false
 	}
-	//	- Do not choose tasks that have already been interrupted, as they may be
-	//		busy handling another signal.
-	if len(t.interruptChan) != 0 {
-		return false
+	switch t.TaskGoroutineState() {
+	case TaskGoroutineRunningSys, TaskGoroutineRunningApp:
+		return true
 	}
-	return true
+	// A task that is not running and must first handle another signal, a
+	// group stop, or a ptrace trap, may not reach sig for a long time.
+	return !t.signalNotified && !t.groupStopPending && !t.trapStopPending && !t.trapNotifyPending
 }
 
-// findSignalReceiverLocked returns a task in tg that should be interrupted to
-// receive the given signal. If no such task exists, findSignalReceiverLocked
-// returns nil.
-//
-// Linux actually records curr_target to balance the group signal targets.
+// findSignalReceiverLocked returns a task in tg that wantsSignalLocked(sig)
+// chooses, or nil if no such task exists. The search starts at
+// tg.signalTarget, or at the first task if tg.signalTarget is nil, and visits
+// each task once.
 //
 // +checklocks:tg.signalHandlers.mu
 func (tg *ThreadGroup) findSignalReceiverLocked(sig linux.Signal) *Task {
-	for t := tg.tasks.Front(); t != nil; t = t.Next() {
-		// t.tg is tg, but checklocks can't infer that from tg.tasks.
-		if t.canReceiveSignalLocked(sig) { // +checklocksignore
+	t := tg.signalTarget
+	if t == nil {
+		t = tg.tasks.Front()
+	}
+	for n := tg.tasksCount; n > 0; n-- {
+		if t.wantsSignalLocked(sig) { // +checklocksignore=to call wantsSignalLocked, but not held: t is in tg, whose signal mutex is locked.
 			return t
+		}
+		if t = t.Next(); t == nil {
+			t = tg.tasks.Front()
 		}
 	}
 	return nil
@@ -820,12 +907,12 @@ func (t *Task) setSignalMaskLocked(mask linux.SignalSet) {
 	// we have to pick a replacement.
 	blocked := mask &^ oldMask
 	blockedGroupPending := blocked & linux.SignalSet(t.tg.pendingSignals.pendingSet.RacyLoad())
-	if blockedGroupPending != 0 && t.interrupted() {
+	if blockedGroupPending != 0 && t.signalNotified {
 		linux.ForEachSignal(blockedGroupPending, func(sig linux.Signal) {
 			// ForEachSignal calls this synchronously, so the signal mutex is
 			// still held, but checklocks analyzes the closure without it.
 			if nt := t.tg.findSignalReceiverLocked(sig); nt != nil { // +checklocksignore
-				nt.interrupt()
+				nt.notifySignalLocked() // +checklocksignore=to call notifySignalLocked, but not held: nt is in t.tg, whose signal mutex is locked.
 				return
 			}
 		})
@@ -837,6 +924,7 @@ func (t *Task) setSignalMaskLocked(mask linux.SignalSet) {
 	unblocked := oldMask &^ mask
 	unblockedPending := unblocked & linux.SignalSet(t.pendingSignals.pendingSet.RacyLoad()|t.tg.pendingSignals.pendingSet.RacyLoad())
 	if unblockedPending != 0 {
+		t.signalNotified = true
 		t.interruptSelf()
 	}
 }
@@ -1383,6 +1471,7 @@ func (*runInterrupt) execute(t *Task) taskRunState {
 		return (*runInterrupt)(nil)
 	}
 
+	t.signalNotified = false
 	t.unsetInterrupted()
 	t.tg.signalHandlers.mu.Unlock()
 	return (*runApp)(nil)
@@ -1440,14 +1529,17 @@ func (*runInterruptAfterSignalDeliveryStop) execute(t *Task) taskRunState {
 	return t.deliverSignal(info, act)
 }
 
-// SignalRegister registers a waiter for pending signals.
+// SignalRegister registers a waiter for signals that become pending for t's
+// thread group or any task in it. The waiter must check t.PendingSignals, since
+// it is also notified of signals that are pending for other tasks.
 //
 // TODO(b/171089913): Fix signalfd semantics.
 // SignalRegister may be called from any goroutine.
 func (t *Task) SignalRegister(e *waiter.Entry) {
 	// The caller may race with an execve by t.tg. See Sigtimedwait.
 	sh := t.tg.signalLock()
-	t.signalQueue.EventRegister(e)
+	t.tg.signalQueue.EventRegister(e)
+	t.tg.signalWaiters++ // +checklocksignore=must be locked when accessing signalWaiters: signalLock locked the signal mutex of t.tg.
 	sh.mu.Unlock()
 }
 
@@ -1458,7 +1550,8 @@ func (t *Task) SignalRegister(e *waiter.Entry) {
 func (t *Task) SignalUnregister(e *waiter.Entry) {
 	// The caller may race with an execve by t.tg. See Sigtimedwait.
 	sh := t.tg.signalLock()
-	t.signalQueue.EventUnregister(e)
+	t.tg.signalQueue.EventUnregister(e)
+	t.tg.signalWaiters-- // +checklocksignore=must be locked when accessing signalWaiters: signalLock locked the signal mutex of t.tg.
 	sh.mu.Unlock()
 }
 

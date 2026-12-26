@@ -33,7 +33,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
-	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // TaskOrigin indicates how the task was initially created.
@@ -175,8 +174,23 @@ type Task struct {
 	// realSignalMask is the previous value of signalMask, which has temporarily
 	// been replaced by Task.sigtimedwait. Otherwise, realSignalMask is 0.
 	//
-	// realSignalMask is exclusive to the task goroutine.
+	// realSignalMask is owned by the task goroutine. Writing realSignalMask
+	// also requires locking the signal mutex, so reading it requires locking
+	// the signal mutex or running on the task goroutine.
 	realSignalMask linux.SignalSet
+
+	// If groupKillSignal is not 0, t's thread group was killed with SIGKILL
+	// because signal groupKillSignal was sent with t as its receiver.
+	//
+	// groupKillSignal is protected by the signal mutex.
+	groupKillSignal linux.Signal
+
+	// signalNotified is true from when t is interrupted to handle a signal
+	// until t finds no signal to handle. While signalNotified is true, a new
+	// signal for t's thread group goes to t only if t is running.
+	//
+	// signalNotified is protected by the signal mutex.
+	signalNotified bool
 
 	// If haveSavedSignalMask is true, savedSignalMask is the signal mask that
 	// should be applied after the task has either delivered one signal to a
@@ -193,13 +207,6 @@ type Task struct {
 	//
 	// signalStack is exclusive to the task goroutine.
 	signalStack linux.SignalStack
-
-	// signalQueue is a set of registered waiters for signal-related events.
-	//
-	// signalQueue is protected by the signalMutex. Note that the task does
-	// not implement all queue methods, specifically the readiness checks.
-	// The task only broadcast a notification on signal delivery.
-	signalQueue waiter.Queue
 
 	// If groupStopPending is true, the task should participate in a group
 	// stop in the interrupt path.

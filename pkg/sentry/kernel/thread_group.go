@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // A ThreadGroup is a logical grouping of tasks that has widespread
@@ -76,6 +77,15 @@ type ThreadGroup struct {
 	//
 	// pendingSignals is protected by the signal mutex.
 	pendingSignals pendingSignals
+
+	// signalQueue is notified when a signal becomes pending for the thread
+	// group or any task in it. See Task.SignalRegister.
+	signalQueue waiter.Queue
+
+	// signalWaiters is the number of waiters in signalQueue.
+	//
+	// +checklocks:signalHandlers.mu
+	signalWaiters int
 
 	// If groupStopDequeued is true, a task in the thread group has dequeued a
 	// stop signal, but has not yet initiated the group stop.
