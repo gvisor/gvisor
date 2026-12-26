@@ -40,4 +40,8 @@ adduser   --disabled-login  --disabled-password podman-testuser < /dev/null
 (
         cd /
         sudo -u podman-testuser podman run --rm --runtime "${podman_runtime}" alpine echo "Hello, world"
+        sudo -u podman-testuser podman build --no-cache --runtime "${podman_runtime}" - <<EOF
+FROM alpine
+RUN grep gvisor /proc/version
+EOF
 )
