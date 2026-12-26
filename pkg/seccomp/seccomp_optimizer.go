@@ -770,6 +770,8 @@ func OptimizeSyscalls(rule SyscallRule, c *OptimizedRuleCache) SyscallRule {
 // OptimizedRuleCache memoizes optimizeSyscallRule by the structure of the
 // un-optimized rule.
 type OptimizedRuleCache struct {
-	mu    sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	rules map[string]SyscallRule
 }
