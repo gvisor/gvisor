@@ -51,7 +51,10 @@ func parseIDName(name string) (int32, bool) {
 // FilesystemType is the factory class for procfs.
 //
 // +stateify savable
-type FilesystemType struct{}
+type FilesystemType struct {
+	// GVisorMarkerFile enables gvisor/kernel_is_gvisor on every procfs mount.
+	GVisorMarkerFile bool
+}
 
 // Name implements vfs.FilesystemType.Name.
 func (FilesystemType) Name() string {
@@ -110,14 +113,13 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 	procfs.NoNegativeDentries = true
 	procfs.VFSFilesystem().Init(vfsObj, &ft, procfs)
 
-	var internalData *InternalData
-	if opts.InternalData == nil {
-		internalData = &InternalData{}
-	} else {
-		internalData = opts.InternalData.(*InternalData)
+	var internalData InternalData
+	if opts.InternalData != nil {
+		internalData = *opts.InternalData.(*InternalData)
 	}
+	internalData.GVisorMarkerFile = ft.GVisorMarkerFile || internalData.GVisorMarkerFile
 
-	inode, err := procfs.newTasksInode(ctx, k, pidns, internalData)
+	inode, err := procfs.newTasksInode(ctx, k, pidns, &internalData)
 	if err != nil {
 		procfs.VFSFilesystem().DecRef(ctx)
 		return nil, nil, err
@@ -185,8 +187,8 @@ type InternalData struct {
 	// filesystem checkpoint by writing to /proc/gvisor/fscheckpoint.
 	FSCheckpointEnabled bool
 
-	// GVisorMarkerFile indicates whether a file named gvisor/kernel_is_gvisor
-	// should exist in the procfs.
+	// GVisorMarkerFile enables gvisor/kernel_is_gvisor on this mount even
+	// when FilesystemType.GVisorMarkerFile is false.
 	GVisorMarkerFile bool
 
 	// ContainerName is the container this procfs belongs to. ContainerUID and
