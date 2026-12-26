@@ -297,6 +297,14 @@ type connection struct {
 	// different inodes access this connection-wide capability concurrently.
 	noAccess atomicbitops.Bool
 
+	// noFsync records an ENOSYS reply to FUSE_FSYNC. FSYNC is not sent again on
+	// this connection.
+	noFsync atomicbitops.Bool
+
+	// noFsyncDir records an ENOSYS reply to FUSE_FSYNCDIR. FSYNCDIR is not sent
+	// again on this connection.
+	noFsyncDir atomicbitops.Bool
+
 	// noFlush records an ENOSYS reply to FUSE_FLUSH. FLUSH is not sent again
 	// on this connection.
 	noFlush atomicbitops.Bool

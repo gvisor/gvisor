@@ -260,7 +260,17 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		inode.fs.conn.attributeVersion.Add(1)
 	}
 	inode.touchCMtime()
+	// TODO(gvisor.dev/issue/18988): Sync if the file is open with O_SYNC or
+	// O_DSYNC.
 	return n, offset, err
+}
+
+// Sync implements vfs.FileDescriptionImpl.Sync.
+//
+// Writes go to the server before they return, so there is no cached data to
+// write back first.
+func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
+	return fd.sync(ctx, opts, linux.FUSE_FSYNC, &fd.inode().fs.conn.noFsync)
 }
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.

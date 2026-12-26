@@ -152,6 +152,12 @@ type FileDescriptionOptions struct {
 	// If DenySpliceIn is true, splice into descriptor isn't allowed.
 	DenySpliceIn bool
 
+	// If SyncAIO is true, AIO requests on the file description are performed
+	// synchronously, on the goroutine of the submitting task. If one returns a
+	// restart error and no partial result, io_submit(2) does not count the
+	// request as submitted.
+	SyncAIO bool
+
 	// If SpecialFile is true, this file description is for a special file.
 	// Currently, the only difference for special files is that they can be
 	// opened for writing through read-only mounts.

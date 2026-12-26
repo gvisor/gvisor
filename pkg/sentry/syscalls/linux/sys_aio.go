@@ -317,23 +317,24 @@ func submitCallback(t *kernel.Task, id uint64, cb *linux.IOCallback, cbAddr host
 		return err
 	}
 
-	if eventFD != nil {
-		// The request is set. Make sure there's a ref on the file.
-		//
-		// This is necessary when the callback executes on completion,
-		// which is also what will release this reference.
-		eventFD.IncRef()
+	if fd.Options().SyncAIO {
+		result, err := performAIO(t, fd, cb, ioseq)
+		if linuxerr.IsRestartError(err) {
+			aioCtx.CancelPendingRequest()
+			// The request was not submitted, so submit it again even after a
+			// signal handler without SA_RESTART.
+			return linuxerr.ERESTARTNOINTR
+		}
+		finishAIO(aioCtx, eventFD, cb, cbAddr, result, err)
+		return nil
 	}
 
-	// Perform the request asynchronously.
+	// The callback releases these references.
 	fd.IncRef()
-	t.QueueAIO(getAIOCallback(t, fd, eventFD, cbAddr, cb, ioseq, aioCtx))
-	return nil
-}
-
-func getAIOCallback(t *kernel.Task, fd, eventFD *vfs.FileDescription, cbAddr hostarch.Addr, cb *linux.IOCallback, ioseq usermem.IOSequence, aioCtx *mm.AIOContext) kernel.AIOCallback {
-	return func(ctx context.Context) {
-		// Release references after completing the callback.
+	if eventFD != nil {
+		eventFD.IncRef()
+	}
+	t.QueueAIO(func(ctx context.Context) {
 		defer fd.DecRef(ctx)
 		if eventFD != nil {
 			defer eventFD.DecRef(ctx)
@@ -343,37 +344,58 @@ func getAIOCallback(t *kernel.Task, fd, eventFD *vfs.FileDescription, cbAddr hos
 			aioCtx.CancelPendingRequest()
 			return
 		}
-		ev := &linux.IOEvent{
-			Data: cb.Data,
-			Obj:  uint64(cbAddr),
-		}
+		result, err := performAIO(ctx, fd, cb, ioseq)
+		finishAIO(aioCtx, eventFD, cb, cbAddr, result, err)
+	})
+	return nil
+}
 
-		var err error
-		switch cb.OpCode {
-		case linux.IOCB_CMD_PREAD, linux.IOCB_CMD_PREADV:
-			ev.Result, err = fd.PRead(ctx, ioseq, cb.Offset, vfs.ReadOptions{})
-		case linux.IOCB_CMD_PWRITE, linux.IOCB_CMD_PWRITEV:
-			ev.Result, err = fd.PWrite(ctx, ioseq, cb.Offset, vfs.WriteOptions{})
-		case linux.IOCB_CMD_FSYNC, linux.IOCB_CMD_FDSYNC:
-			err = fd.Sync(ctx)
-		}
+// performAIO performs the operation of cb on fd. It returns the number of bytes
+// that a read or write transferred.
+func performAIO(
+	ctx context.Context,
+	fd *vfs.FileDescription,
+	cb *linux.IOCallback,
+	ioseq usermem.IOSequence,
+) (int64, error) {
+	var n int64
+	var err error
+	switch cb.OpCode {
+	case linux.IOCB_CMD_PREAD, linux.IOCB_CMD_PREADV:
+		n, err = fd.PRead(ctx, ioseq, cb.Offset, vfs.ReadOptions{})
+	case linux.IOCB_CMD_PWRITE, linux.IOCB_CMD_PWRITEV:
+		n, err = fd.PWrite(ctx, ioseq, cb.Offset, vfs.WriteOptions{})
+	case linux.IOCB_CMD_FSYNC:
+		return 0, fd.Sync(ctx)
+	case linux.IOCB_CMD_FDSYNC:
+		return 0, fd.SyncData(ctx)
+	}
+	return n, HandleIOError(ctx, n != 0 /* partial */, err, linuxerr.EINTR, "aio", fd)
+}
 
-		// Update the result.
-		if err != nil {
-			err = HandleIOError(ctx, ev.Result != 0 /* partial */, err, nil /* never interrupted */, "aio", fd)
-			if err != nil {
-				ev.Result = -int64(kernel.ExtractErrno(err, 0))
-			}
-		}
+// finishAIO delivers the result of the request cb to aioCtx, and to eventFD if
+// it is not nil.
+func finishAIO(
+	aioCtx *mm.AIOContext,
+	eventFD *vfs.FileDescription,
+	cb *linux.IOCallback,
+	cbAddr hostarch.Addr,
+	result int64,
+	err error,
+) {
+	if err != nil {
+		result = -int64(kernel.ExtractErrno(err, 0))
+	}
+	aioCtx.FinishRequest(&linux.IOEvent{
+		Data:   cb.Data,
+		Obj:    uint64(cbAddr),
+		Result: result,
+	})
 
-		// Queue the result for delivery.
-		aioCtx.FinishRequest(ev)
-
-		// Notify the event file if one was specified. This needs to happen
-		// *after* queueing the result to avoid racing with the thread we may
-		// wake up.
-		if eventFD != nil {
-			eventFD.Impl().(*eventfd.EventFileDescription).Signal(1)
-		}
+	// Notify the event file if one was specified. This needs to happen
+	// *after* queueing the result to avoid racing with the thread we may
+	// wake up.
+	if eventFD != nil {
+		eventFD.Impl().(*eventfd.EventFileDescription).Signal(1)
 	}
 }

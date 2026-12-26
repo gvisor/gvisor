@@ -127,8 +127,7 @@ func (fd *fileDescription) OnClose(ctx context.Context) error {
 		return err
 	}
 	if err := res.Error(); err != nil {
-		// As in Linux, a server that does not implement FLUSH is not an
-		// error.
+		// A server that does not implement FLUSH has nothing to flush.
 		if linuxerr.Equals(linuxerr.ENOSYS, err) {
 			fs.conn.noFlush.Store(true)
 			return nil
@@ -183,31 +182,30 @@ func (fd *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions)
 	return inode.setAttr(ctx, fs, creds, opts, fhOptions{useFh: true, fh: fd.Fh})
 }
 
-// Sync implements vfs.FileDescriptionImpl.Sync.
-func (fd *fileDescription) Sync(ctx context.Context, opts vfs.SyncOptions) error {
-	inode := fd.inode()
-	inode.attrMu.Lock()
-	defer inode.attrMu.Unlock()
-	fs := inode.fs
-	// no need to proceed if FUSE server doesn't implement Open.
-	if fs.conn.noOpen {
-		return linuxerr.EINVAL
+// sync asks the server to sync fd and returns the server's result. unsupported
+// records an ENOSYS reply to opcode on fd's connection.
+func (fd *fileDescription) sync(
+	ctx context.Context,
+	opts vfs.SyncOptions,
+	opcode linux.FUSEOpcode,
+	unsupported *atomicbitops.Bool,
+) error {
+	if unsupported.Load() {
+		return nil
 	}
-
-	var syncFlags uint32
+	in := linux.FUSEFsyncIn{Fh: fd.Fh}
 	if opts.DataOnly {
-		syncFlags |= linux.FUSE_FSYNC_FDATASYNC
+		in.FsyncFlags |= linux.FUSE_FSYNC_FDATASYNC
 	}
-
-	in := linux.FUSEFsyncIn{
-		Fh:         fd.Fh,
-		FsyncFlags: syncFlags,
+	// This can take long, so don't lock inode.attrMu: other tasks, which can
+	// include the server, can use the inode in the meantime.
+	err := fd.inode().callNoReply(ctx, opcode, &in)
+	// A server that does not implement the request has nothing to sync.
+	if linuxerr.Equals(linuxerr.ENOSYS, err) {
+		unsupported.Store(true)
+		return nil
 	}
-	// Ignoring errors and FUSE server replies is analogous to Linux's behavior.
-	req := fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), inode.nodeID, linux.FUSE_FSYNC, &in)
-	// The reply will be ignored since no callback is defined in asyncCallBack().
-	fs.conn.CallAsync(ctx, req)
-	return nil
+	return err
 }
 
 // GetXattr implements vfs.FileDescriptionImpl.GetXattr.
