@@ -35,7 +35,6 @@ import (
 // treated as EOF (0 bytes read).
 func TestFUSEReadError(t *testing.T) {
 	s := setup(t)
-	defer s.Destroy()
 
 	k := kernel.KernelFromContext(s.Ctx)
 
@@ -78,91 +77,64 @@ func TestFUSEReadError(t *testing.T) {
 
 	conn.setInitialized()
 
-	killServer := make(chan struct{}, 1)
-	serverDone := make(chan struct{})
-
 	const fileData = "hello world\n"
 	readAttempt := 0
 
-	go func() {
-		defer close(serverDone)
-		for {
-			inBuf := make([]byte, linux.FUSE_MIN_READ_BUFFER)
-			inIOseq := usermem.BytesIOSequence(inBuf)
-
-			n, serverKilled, err := ReadTest(task, fd, inIOseq, killServer)
-			if err != nil {
-				t.Errorf("ReadTest failed: %v", err)
-				return
+	startDeviceServer(t, s, conn, fd, func(ctx context.Context, hdr linux.FUSEHeaderIn, _ []byte) error {
+		switch hdr.Opcode {
+		case linux.FUSE_LOOKUP:
+			out := linux.FUSEEntryOut{
+				NodeID:     2,
+				Generation: 1,
+				EntryValid: 3600,
+				AttrValid:  3600,
+				Attr: linux.FUSEAttr{
+					Ino:   2,
+					Size:  uint64(len(fileData)),
+					Mode:  linux.S_IFREG | 0644,
+					Nlink: 1,
+				},
 			}
-			if serverKilled {
-				return
+			replyBuf := make([]byte, out.SizeBytes())
+			out.MarshalBytes(replyBuf)
+			return sendDeviceReply(ctx, fd, hdr.Unique, 0, replyBuf)
+
+		case linux.FUSE_ACCESS, linux.FUSE_FLUSH, linux.FUSE_RELEASE:
+			return sendDeviceReply(ctx, fd, hdr.Unique, 0, nil)
+
+		case linux.FUSE_OPEN:
+			out := linux.FUSEOpenOut{
+				Fh: 1,
 			}
-			if n <= 0 {
-				t.Errorf("ReadTest read no bytes")
-				return
+			replyBuf := make([]byte, out.SizeBytes())
+			out.MarshalBytes(replyBuf)
+			return sendDeviceReply(ctx, fd, hdr.Unique, 0, replyBuf)
+
+		case linux.FUSE_GETATTR:
+			out := linux.FUSEAttrOut{
+				AttrValid: 3600,
+				Attr: linux.FUSEAttr{
+					Ino:   2,
+					Size:  uint64(len(fileData)),
+					Mode:  linux.S_IFREG | 0644,
+					Nlink: 1,
+				},
 			}
+			replyBuf := make([]byte, out.SizeBytes())
+			out.MarshalBytes(replyBuf)
+			return sendDeviceReply(ctx, fd, hdr.Unique, 0, replyBuf)
 
-			var hdr linux.FUSEHeaderIn
-			hdr.UnmarshalUnsafe(inBuf)
-
-			switch hdr.Opcode {
-			case linux.FUSE_LOOKUP:
-				out := linux.FUSEEntryOut{
-					NodeID:     2,
-					Generation: 1,
-					EntryValid: 3600,
-					AttrValid:  3600,
-					Attr: linux.FUSEAttr{
-						Ino:   2,
-						Size:  uint64(len(fileData)),
-						Mode:  linux.S_IFREG | 0644,
-						Nlink: 1,
-					},
-				}
-				replyBuf := make([]byte, out.SizeBytes())
-				out.MarshalBytes(replyBuf)
-				sendSuccessReply(s.Ctx, t, fd, hdr.Unique, replyBuf)
-
-			case linux.FUSE_ACCESS, linux.FUSE_FLUSH, linux.FUSE_RELEASE:
-				sendSuccessReply(s.Ctx, t, fd, hdr.Unique, nil)
-
-			case linux.FUSE_OPEN:
-				out := linux.FUSEOpenOut{
-					Fh: 1,
-				}
-				replyBuf := make([]byte, out.SizeBytes())
-				out.MarshalBytes(replyBuf)
-				sendSuccessReply(s.Ctx, t, fd, hdr.Unique, replyBuf)
-
-			case linux.FUSE_GETATTR:
-				out := linux.FUSEAttrOut{
-					AttrValid: 3600,
-					Attr: linux.FUSEAttr{
-						Ino:   2,
-						Size:  uint64(len(fileData)),
-						Mode:  linux.S_IFREG | 0644,
-						Nlink: 1,
-					},
-				}
-				replyBuf := make([]byte, out.SizeBytes())
-				out.MarshalBytes(replyBuf)
-				sendSuccessReply(s.Ctx, t, fd, hdr.Unique, replyBuf)
-
-			case linux.FUSE_READ:
-				readAttempt++
-				if readAttempt == 1 {
-					sendErrorReply(s.Ctx, t, fd, hdr.Unique, -int32(unix.EACCES))
-				} else {
-					sendSuccessReply(s.Ctx, t, fd, hdr.Unique, []byte(fileData))
-				}
-
-			default:
-				t.Errorf("Unexpected opcode: %v", hdr.Opcode)
-				sendErrorReply(s.Ctx, t, fd, hdr.Unique, -int32(unix.ENOSYS))
+		case linux.FUSE_READ:
+			readAttempt++
+			if readAttempt == 1 {
+				return sendDeviceReply(ctx, fd, hdr.Unique, -int32(unix.EACCES), nil)
 			}
+			return sendDeviceReply(ctx, fd, hdr.Unique, 0, []byte(fileData))
+
+		default:
+			return fmt.Errorf("unexpected opcode %d", hdr.Opcode)
 		}
-	}()
+	})
 
 	filePop := vfs.PathOperation{
 		Root:  s.Root,
@@ -173,13 +145,7 @@ func TestFUSEReadError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenAt(/fuse/testfile) failed: %v", err)
 	}
-	defer func() {
-		if fileFD != nil {
-			fileFD.DecRef(ctx)
-		}
-		killServer <- struct{}{}
-		<-serverDone
-	}()
+	defer fileFD.DecRef(ctx)
 
 	// First read: server responds with EACCES. The error must be propagated
 	// rather than treated as 0-byte EOF.
@@ -212,7 +178,4 @@ func TestFUSEReadError(t *testing.T) {
 	if got := string(buf[:n]); got != fileData {
 		t.Errorf("second Read() = %q, want %q", got, fileData)
 	}
-
-	fileFD.DecRef(ctx)
-	fileFD = nil
 }
