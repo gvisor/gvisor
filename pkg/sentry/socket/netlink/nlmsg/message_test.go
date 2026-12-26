@@ -21,10 +21,34 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/abi/linux/errno"
 	"gvisor.dev/gvisor/pkg/marshal"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 )
+
+func TestMessageSetDumpStatus(t *testing.T) {
+	for _, status := range []int32{0, -errno.EINVAL} {
+		ms := nlmsg.NewMessageSet(42, 7)
+		ms.Multi = true
+		ms.DumpStatus = status
+		msg, rest, ok := nlmsg.ParseMessage(ms.DoneMessage())
+		if !ok || len(rest) != 0 {
+			t.Fatalf("invalid NLMSG_DONE for status %d", status)
+		}
+		hdr := msg.Header()
+		if hdr.Type != linux.NLMSG_DONE || hdr.Flags != linux.NLM_F_MULTI || hdr.Seq != 7 || hdr.PortID != 42 {
+			t.Errorf("unexpected NLMSG_DONE header: %+v", hdr)
+		}
+		var got primitive.Int32
+		if attrs, ok := msg.GetData(&got); !ok || !attrs.Empty() || int32(got) != status {
+			t.Errorf("NLMSG_DONE payload = %v, want int32(%d)", msg.Buffer()[linux.NetlinkMessageHeaderSize:], status)
+		}
+		if len(ms.Messages) != 0 {
+			t.Error("NLMSG_DONE was appended to the data messages")
+		}
+	}
+}
 
 func TestParseMessage(t *testing.T) {
 	dummyNetlinkMsg := primitive.Uint16(0x3130)
