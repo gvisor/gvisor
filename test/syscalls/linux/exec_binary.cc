@@ -737,7 +737,7 @@ TEST(ElfTest, OutOfBoundsPhdrs) {
   EXPECT_THAT(execve_errno, AnyOf(Eq(ENOEXEC), Eq(EIO)));
 }
 
-void CheckPhdrAddress(pid_t child, uint64_t expected) {
+void CheckPhdrAddress(pid_t child, ::testing::Matcher<uint64_t> expected) {
   auto auxv = ASSERT_NO_ERRNO_AND_VALUE(
       Open(absl::StrCat("/proc/", child, "/auxv"), O_RDONLY));
   for (;;) {
@@ -746,7 +746,7 @@ void CheckPhdrAddress(pid_t child, uint64_t expected) {
                 SyscallSucceedsWithValue(sizeof(entry)));
     ASSERT_NE(entry.a_type, AT_NULL);
     if (entry.a_type == AT_PHDR) {
-      EXPECT_EQ(entry.a_un.a_val, expected);
+      EXPECT_THAT(entry.a_un.a_val, expected);
       return;
     }
   }
@@ -774,7 +774,15 @@ TEST(ElfTest, ProgramHeadersInSecondLoad) {
       ForkAndExec(file.path(), {file.path()}, {}, &child, &execve_errno));
   ASSERT_EQ(execve_errno, 0);
   ASSERT_NO_ERRNO(WaitStopped(child));
-  CheckPhdrAddress(child, headers.p_vaddr);
+  if (GvisorPlatform() == Platform::kNative) {
+    // Some Linux kernels compute AT_PHDR relative to the first PT_LOAD.
+    const auto& first = elf.phdrs[1];
+    const uint64_t base = first.p_vaddr - first.p_offset;
+    CheckPhdrAddress(child,
+                     AnyOf(Eq(headers.p_vaddr), Eq(base + elf.header.e_phoff)));
+  } else {
+    CheckPhdrAddress(child, headers.p_vaddr);
+  }
 }
 
 // Claim there is a phdr beyond the end of the file, but don't include it.
