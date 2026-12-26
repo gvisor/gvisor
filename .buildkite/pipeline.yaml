@@ -594,6 +594,16 @@ steps:
       kernel: "modern"
       queue: "default"
   - <<: *common
+    <<: *source_test
+    label: ":floppy_disk: ext4 interop tests"
+    command: make ext4-interop-tests
+    agents:
+      <<: *platform_specific_agents
+      <<: *ubuntu_agents
+      arch: "amd64"
+      kernel: "modern"
+      queue: "default"
+  - <<: *common
     <<: *docker
     <<: *source_test
     label: ":docker: Containerd 2.0.14 tests"
