@@ -168,6 +168,8 @@ type subprocess struct {
 	sysmsgThreadsMu sync.RWMutex
 	// sysmsgThreads is a collection of all active sysmsg threads in the
 	// subprocess.
+	//
+	// +checklocks:sysmsgThreadsMu
 	sysmsgThreads map[uint32]*sysmsgThread
 
 	// kickSysmsgMu protects numSysmsgThreads and sentry-side write access to
@@ -182,7 +184,7 @@ type subprocess struct {
 	// from sysmsgStackPool.
 	//
 	// +checklocks:kickSysmsgMu
-	numSysmsgStacksOutOfUse int
+	numSysmsgStacksOutOfUse int // +checklocksignore=may require checklocks annotation: The guard is kickSysmsgMu alone; aliveMu keeps the subprocess alive.
 
 	// contextQueue is a queue of all contexts that are ready to switch back to
 	// user mode.
@@ -251,7 +253,7 @@ func handlePtraceSyscallRequestError(req any, format string, values ...any) {
 	log.BugTracebackf("handlePtraceSyscallRequest failed: "+format, values...)
 }
 
-var syscallUserDispatchLogOnce sync.Once
+var syscallUserDispatchLogOnce sync.Once // +checklocksignore=may require checklocks annotation: sync.Once synchronizes itself.
 
 // handlePtraceSyscallRequest executes system calls that can't be run via
 // syscallThread without using ptrace. Look at the description of syscallThread

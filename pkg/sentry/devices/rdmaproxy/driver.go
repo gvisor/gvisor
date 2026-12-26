@@ -70,7 +70,9 @@ type UHWOutSizer interface {
 // driverRegistry holds Drivers registered by per-vendor packages keyed by
 // Driver.Name() (which must match the host PCI driver name).
 type driverRegistry struct {
-	mu      sync.RWMutex
+	mu sync.RWMutex
+
+	// +checklocks:mu
 	drivers map[string]Driver
 }
 
@@ -109,7 +111,7 @@ const GenericDriverName = "generic"
 // For iRDMA devices, we actually don't need a proxy to translate guest VAs in
 // driver payloads for CQ/QPs because iRDMA implements them as MRs, which are
 // already handled correctly by rdmaproxy core.
-var genericDriverAllowList = []string{"ice", "i40e", "idpf", "irdma"}
+var genericDriverAllowList = []string{"ice", "i40e", "idpf", "irdma"} // +checklocksignore=may require checklocks annotation: The variable never changes.
 
 // LookupDriver returns the driver serving host driver name. The driver
 // registered under exactly that name wins, so a vendor-specific plug-in takes

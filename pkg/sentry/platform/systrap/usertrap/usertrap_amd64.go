@@ -59,9 +59,9 @@ var (
 	// byte of a patchable syscall sequence.
 	movInstOpcode = uint8(0xb8)
 	// faultInst is the single byte invalid instruction.
-	faultInst = [1]byte{0x6}
+	faultInst = [1]byte{0x6} // +checklocksignore=may require checklocks annotation: The variable never changes.
 	// faultInstOffset is the offset of the syscall instruction.
-	faultInstOffset = uintptr(5)
+	faultInstOffset = uintptr(5) // +checklocksignore=may require checklocks annotation: The variable never changes.
 )
 
 // jmpInstLen is the length of binary code for "jmp *addr".
@@ -83,13 +83,21 @@ type syscallPatch struct {
 //
 // +stateify savable
 type State struct {
-	mu        sync.RWMutex `state:"nosave"`
-	nextTrap  uint32
+	mu sync.RWMutex `state:"nosave"`
+
+	// +checklocks:mu
+	nextTrap uint32
+
+	// +checklocks:mu
 	tableAddr hostarch.Addr
-	disabled  bool
+
+	// +checklocks:mu
+	disabled bool
 	// patches records the original syscall and trap at each patched address.
 	// Used to revert patches when patching is disabled dynamically, and to
 	// restart instructions if a thread faults on an instruction being unpatched.
+	//
+	// +checklocks:mu
 	patches map[hostarch.Addr]syscallPatch
 }
 
@@ -120,6 +128,7 @@ type header struct {
 	nextTrap uint32
 }
 
+// +checklocksread:s.mu
 func (s *State) trapAddr(trap uint32) hostarch.Addr {
 	return s.tableAddr + hostarch.Addr(trapSize*trap)
 }

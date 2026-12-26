@@ -59,8 +59,10 @@ const (
 // created here. Therefore we use the intermediary (master), which is created
 // on initialization of the platform.
 var globalPool struct {
-	mu        sync.Mutex
-	master    *subprocess
+	mu     sync.Mutex
+	master *subprocess
+
+	// +checklocks:mu
 	available []*subprocess
 }
 
@@ -88,6 +90,8 @@ type threadPool struct {
 	// This map is indexed by system TID (the calling thread); which will
 	// be the tracer for the given *thread, and therefore capable of using
 	// relevant ptrace calls.
+	//
+	// +checklocks:mu
 	threads map[int32]*thread
 }
 
@@ -155,6 +159,8 @@ type subprocess struct {
 
 	// contexts is the set of contexts for which it's possible that
 	// context.lastFaultSP == this subprocess.
+	//
+	// +checklocks:mu
 	contexts map[*context]struct{}
 }
 

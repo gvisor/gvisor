@@ -69,6 +69,8 @@ type machine struct {
 	// vCPUsByTID are the machine vCPUs.
 	//
 	// These are populated dynamically.
+	//
+	// +checklocks:mu
 	vCPUsByTID map[uint64]*vCPU
 
 	// vCPUsByID are the machine vCPUs, can be indexed by the vCPU's ID.
@@ -76,6 +78,8 @@ type machine struct {
 
 	// usedVCPUs is the number of vCPUs that have been used from the
 	// vCPUsByID pool.
+	//
+	// +checklocks:mu
 	usedVCPUs int
 
 	// maxVCPUs is the number of vCPUs in the machine, including the vCPUs
@@ -333,7 +337,7 @@ func newMachine(vm int, config *Config) (*machine, error) {
 	// Set the number of vCPUs.
 	m.initVCPUCounts()
 	log.Debugf("The maximum number of vCPUs is %d, %d of which can run application code.", m.maxVCPUs, m.userVCPUs)
-	m.vCPUsByTID = make(map[uint64]*vCPU)
+	m.vCPUsByTID = make(map[uint64]*vCPU) // +checklocksignore: m is not shared yet.
 	m.vCPUsByID = make([]*vCPU, m.maxVCPUs)
 	m.kernel.Init(m.maxVCPUs)
 
