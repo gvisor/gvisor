@@ -58,8 +58,8 @@ const (
 // Used as the upperbound of the config values.
 // Currently we do not support adjustment to them.
 var (
-	MaxUserBackgroundRequest   uint16 = fuseDefaultMaxBackground
-	MaxUserCongestionThreshold uint16 = fuseDefaultCongestionThreshold
+	MaxUserBackgroundRequest   uint16 = fuseDefaultMaxBackground       // +checklocksignore=may require checklocks annotation: The variable never changes.
+	MaxUserCongestionThreshold uint16 = fuseDefaultCongestionThreshold // +checklocksignore=may require checklocks annotation: The variable never changes.
 )
 
 // InitSend sends a FUSE_INIT request.

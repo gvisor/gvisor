@@ -83,7 +83,7 @@ func (r *fuseInitRes) SizeBytes() int {
 
 // Ordinary requests have even IDs, while interrupts IDs are odd.
 // Used to increment the unique ID for each FUSE request.
-var reqIDStep uint64 = 2
+var reqIDStep uint64 = 2 // +checklocksignore=may require checklocks annotation: The variable never changes.
 
 // Request represents a FUSE operation request that hasn't been sent to the
 // server yet.

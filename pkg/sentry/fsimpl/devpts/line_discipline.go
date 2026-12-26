@@ -110,7 +110,7 @@ type lineDiscipline struct {
 	// handling certain special characters like backspace.
 	//
 	// +checklocks:outQueue.mu
-	column int
+	column int // +checklocksignore=may require checklocks annotation: The guard is outQueue.mu alone; output processing also reads termios.
 
 	// numReplicas is the number of replica file descriptors.
 	//
@@ -129,7 +129,7 @@ type lineDiscipline struct {
 	replicaWaiter waiter.Queue
 
 	// terminal is the terminal linked to this lineDiscipline.
-	terminal *Terminal
+	terminal *Terminal // +checklocksignore=may require checklocks annotation: The field is immutable.
 
 	// packet indicates the master is in packet mode.
 	//

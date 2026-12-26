@@ -37,7 +37,7 @@ var ctrlNames = map[string]kernel.Cgroup2Ctrl{
 	"cpuset": kernel.Cgroup2CPUSet,
 }
 
-var ctrlTypeStr = map[kernel.Cgroup2Ctrl]string{
+var ctrlTypeStr = map[kernel.Cgroup2Ctrl]string{ // +checklocksignore=may require checklocks annotation: The variable never changes.
 	kernel.Cgroup2CPU:    "cpu",
 	kernel.Cgroup2Memory: "memory",
 	kernel.Cgroup2PIDs:   "pids",

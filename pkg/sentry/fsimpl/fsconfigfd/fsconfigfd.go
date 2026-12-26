@@ -52,7 +52,8 @@ type Fd struct {
 	contextMu sync.Mutex `state:"nosave"`
 
 	// The filesystem configuration context.
-	// context is protected by contextMu.
+	//
+	// +checklocks:contextMu
 	context fsContext
 }
 
@@ -238,7 +239,7 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsname string, file
 
 // clearFlags defines flags that, rather than themselves being flags, clear another flag.
 // clearFlags is immutable.
-var clearFlags = map[string]string{
+var clearFlags = map[string]string{ // +checklocksignore=may require checklocks annotation: The variable never changes.
 	"rw": "ro",
 }
 
@@ -420,7 +421,7 @@ func (fd *Fd) GetFilesystem() (*vfs.Filesystem, *vfs.Dentry, error) {
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *Fd) Release(ctx context.Context) {
-	fdContext, ok := fd.context.(*awaitingMountContext)
+	fdContext, ok := fd.context.(*awaitingMountContext) // +checklocksignore: nothing else uses fd when its last reference is dropped.
 	if ok {
 		// Destroy the created filesystem if the fd is dropped without
 		// calling fsmount(2).

@@ -153,7 +153,9 @@ type checkpointFD struct {
 
 	mu     sync.Mutex `state:"nosave"`
 	result string
-	off    int64
+
+	// +checklocks:mu
+	off int64
 }
 
 var _ vfs.FileDescriptionImpl = (*checkpointFD)(nil)
@@ -425,7 +427,9 @@ type fsCheckpointFile struct {
 	result      string `state:"nosave"` // immutable once state becomes fsSaveFinished
 	resultSaved string
 
-	mu  sync.Mutex `state:"nosave"`
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
 	off int64
 }
 

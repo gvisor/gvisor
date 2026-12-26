@@ -157,6 +157,8 @@ func (att *landlockAttachment) removeFromSlotsLocked(o *LandlockObject) {
 // d with initial reference count 1 and installs it in slot.
 //
 // Preconditions: fs.landlockMu must be locked and !fs.landlockDetached.
+//
+// +checklocks:fs.landlockMu
 func (fs *Filesystem) newLandlockObjectLocked(d *Dentry, slot LandlockSlot) *LandlockObject {
 	d.IncRef()
 	obj := &LandlockObject{
@@ -277,6 +279,8 @@ func (fs *Filesystem) detachDeletedLandlockObjects(ctx context.Context, deleted 
 // whose references the caller must drop after it unlocks fs.landlockMu.
 //
 // Preconditions: fs.landlockMu must be locked.
+//
+// +checklocks:fs.landlockMu
 func (fs *Filesystem) detachLandlockObjectsLocked(detach func(att *landlockAttachment) bool) []*Dentry {
 	var dentries []*Dentry
 	for obj := range fs.landlockObjects {

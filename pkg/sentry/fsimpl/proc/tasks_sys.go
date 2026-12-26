@@ -62,14 +62,14 @@ const (
 type lazySysDir struct {
 	kernfs.StaticDirectory
 
-	fs    *filesystem
-	k     *kernel.Kernel
-	creds *auth.Credentials
+	fs    *filesystem       // +checklocksignore=may require checklocks annotation: The field is immutable; populateMu only serializes populate.
+	k     *kernel.Kernel    // +checklocksignore=may require checklocks annotation: The field is immutable; populateMu only serializes populate.
+	creds *auth.Credentials // +checklocksignore=may require checklocks annotation: The field is immutable; populateMu only serializes populate.
 
 	// path is the path of the directory relative to /proc/sys.
 	// It identifies the children to create.
 	// See filesystem.sysDirChildren. Immutable.
-	path string
+	path string // +checklocksignore=may require checklocks annotation: The field is immutable; populateMu only serializes populate.
 
 	// populateMu serializes populate calls.
 	populateMu sync.Mutex `state:"nosave"`

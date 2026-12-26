@@ -86,6 +86,8 @@ type Filesystem struct {
 	// deferredDecRefs is a list of dentries waiting to be DecRef()ed. This is
 	// used to defer dentry destruction until mu can be acquired for
 	// writing. Protected by deferredDecRefsMu.
+	//
+	// +checklocks:deferredDecRefsMu
 	deferredDecRefs []refs.RefCounter
 
 	// mu synchronizes the lifetime of Dentries on this filesystem. Holding it
@@ -279,7 +281,9 @@ type Dentry struct {
 	// Note that holding fs.mu for writing is not sufficient;
 	// revalidateChildLocked(), which is a very hot path, may modify children with
 	// fs.mu acquired for reading only.
-	dirMu    sync.Mutex `state:"nosave"`
+	dirMu sync.Mutex `state:"nosave"`
+
+	// +checklocks:dirMu
 	children map[string]*Dentry
 
 	inode Inode
@@ -499,7 +503,7 @@ func (d *Dentry) evictLocked(ctx context.Context) {
 			for _, rc := range rcs {
 				d.fs.deferDecRef(rc)
 			}
-			delete(parent.children, d.name) // +checklocksignore: d.fs.mu is held for writing per precondition.
+			delete(parent.children, d.name) // +checklocksignore: parent.dirMu is locked above; d.fs.mu is held for writing per precondition.
 			parent.dirMu.Unlock()
 		}
 		d.destroy(ctx)
@@ -668,6 +672,8 @@ func (d *Dentry) insertChild(name string, child *Dentry) {
 //   - d must represent a directory inode.
 //   - d.dirMu must be locked.
 //   - d.fs.mu must be locked for at least reading.
+//
+// +checklocks:d.dirMu
 func (d *Dentry) insertChildLocked(name string, child *Dentry) {
 	if !d.isDir() {
 		panic(fmt.Sprintf("insertChildLocked called on non-directory Dentry: %+v.", d))

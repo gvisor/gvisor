@@ -69,7 +69,7 @@ type GenericDirectoryFD struct {
 	seekEnd SeekEndConfig
 
 	vfsfd    vfs.FileDescription
-	children *OrderedChildren
+	children *OrderedChildren // +checklocksignore=may require checklocks annotation: The field is immutable after Init; OrderedChildren has its own lock.
 
 	mu sync.Mutex `state:"nosave"`
 

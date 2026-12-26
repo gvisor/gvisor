@@ -57,7 +57,7 @@ type EventFileDescription struct {
 
 	// semMode specifies whether the event is in "semaphore" mode and is
 	// immutable after construction.
-	semMode bool
+	semMode bool // +checklocksignore=may require checklocks annotation: The field is immutable.
 
 	// hostfd is the backing host eventfd, or -1 if none is installed.
 	// A reference to vfsfd keeps an installed fd open after mu is released.
