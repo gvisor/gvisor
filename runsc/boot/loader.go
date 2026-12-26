@@ -897,8 +897,9 @@ func New(args Args) (*Loader, error) {
 	if args.TotalMem > 0 {
 		// Adjust the total memory returned by the Sentry so that applications that
 		// use /proc/meminfo can make allocations based on this limit.
-		usage.MinimumTotalMemoryBytes = args.TotalMem
-		usage.MaximumTotalMemoryBytes = args.TotalMem
+		// Max first, as in usage.SetTotalMemoryBytes.
+		usage.MaximumTotalMemoryBytes.Store(args.TotalMem)
+		usage.MinimumTotalMemoryBytes.Store(args.TotalMem)
 		log.Infof("Setting total memory to %.2f GB", float64(args.TotalMem)/(1<<30))
 	}
 
@@ -2583,7 +2584,7 @@ func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack,
 
 	// Like Linux's tcp_init(), limit receive buffers to 1/128 of memory, but
 	// not below the send buffer limit.
-	if mem := usage.MaximumTotalMemoryBytes; mem > 0 {
+	if mem := usage.MaximumTotalMemoryBytes.Load(); mem > 0 {
 		var opt tcpip.TCPReceiveBufferSizeRangeOption
 		if err := s.Stack.TransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
 			return nil, fmt.Errorf("TransportProtocolOption(%d, &%T): %s", tcp.ProtocolNumber, opt, err)

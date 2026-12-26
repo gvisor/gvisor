@@ -174,9 +174,9 @@ func newPipeFD(ctx context.Context, mode linux.FileMode) (*vfs.FileDescription, 
 // of the test.
 func setTotalMem(t *testing.T, mem uint64) {
 	t.Helper()
-	old := usage.MaximumTotalMemoryBytes
-	usage.MaximumTotalMemoryBytes = mem
-	t.Cleanup(func() { usage.MaximumTotalMemoryBytes = old })
+	old := usage.MaximumTotalMemoryBytes.Load()
+	usage.MaximumTotalMemoryBytes.Store(mem)
+	t.Cleanup(func() { usage.MaximumTotalMemoryBytes.Store(old) })
 }
 
 func TestParseSize(t *testing.T) {
@@ -195,7 +195,7 @@ func TestParseSize(t *testing.T) {
 		{"5t", (5 * 1024 * 1024 * 1024 * 1024), false, false},
 		{"5P", (5 * 1024 * 1024 * 1024 * 1024 * 1024), false, false},
 		{"5e", (5 * 1024 * 1024 * 1024 * 1024 * 1024 * 1024), false, false},
-		{"5%", (5 * (usage.MaximumTotalMemoryBytes / 100)), true, false},
+		{"5%", (5 * (usage.MaximumTotalMemoryBytes.Load() / 100)), true, false},
 		{"5e3", 0, false, true},
 		{"", 0, false, true},
 		{"9999999999999999P", 0, false, true},
@@ -234,7 +234,7 @@ func TestMountOptions(t *testing.T) {
 		{
 			name:       "default size",
 			opts:       "",
-			wantBlocks: (usage.MaximumTotalMemoryBytes / 2) >> hostarch.PageShift,
+			wantBlocks: (usage.MaximumTotalMemoryBytes.Load() / 2) >> hostarch.PageShift,
 			wantErr:    false,
 		},
 		{
@@ -274,7 +274,7 @@ func TestMountOptions(t *testing.T) {
 		{
 			name:       "huge always",
 			opts:       "huge=always",
-			wantBlocks: (usage.MaximumTotalMemoryBytes / 2) >> hostarch.PageShift,
+			wantBlocks: (usage.MaximumTotalMemoryBytes.Load() / 2) >> hostarch.PageShift,
 			wantErr:    false,
 		},
 		{

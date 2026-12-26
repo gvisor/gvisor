@@ -206,7 +206,7 @@ type FilesystemOpts struct {
 // values are equal. If there is no bound, the default size is effectively
 // unlimited.
 func getDefaultSizeLimit(disable bool) uint64 {
-	defaultSizeLimit := usage.MaximumTotalMemoryBytes / 2
+	defaultSizeLimit := usage.MaximumTotalMemoryBytes.Load() / 2
 
 	if disable || defaultSizeLimit == 0 {
 		// The size limit is used to populate statfs(2) results. If Linux tmpfs is
@@ -224,7 +224,7 @@ func getDefaultInodeLimit(disable bool) uint64 {
 		return 0
 	}
 
-	return (usage.MaximumTotalMemoryBytes >> hostarch.PageShift) / 2
+	return (usage.MaximumTotalMemoryBytes.Load() >> hostarch.PageShift) / 2
 }
 
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
@@ -1396,10 +1396,10 @@ func parseSize(s string) (uint64, bool, error) {
 		count = count << 10
 		s = s[:len(s)-1]
 	case '%':
-		if usage.MaximumTotalMemoryBytes == 0 {
+		if usage.MaximumTotalMemoryBytes.Load() == 0 {
 			return 0, false, fmt.Errorf("could not determine size limit as total system memory is unknown")
 		}
-		count *= usage.MaximumTotalMemoryBytes / 100
+		count *= usage.MaximumTotalMemoryBytes.Load() / 100
 		s = s[:len(s)-1]
 		percentageUsed = true
 	}

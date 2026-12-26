@@ -1242,6 +1242,15 @@ const sentryExeFD = 3
 
 // LINT.ThenChange(../prewarmer/prewarmer.c)
 
+// totalMemForLimit caps memLimit at host memory, since an unlimited cgroup
+// reports a huge value.
+func totalMemForLimit(memLimit, totalSysMem uint64) uint64 {
+	if memLimit < totalSysMem {
+		return memLimit
+	}
+	return totalSysMem
+}
+
 // createSandboxProcess starts the sandbox as a subprocess by running the "boot"
 // command, passing in the bundle dir.
 func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
@@ -1754,9 +1763,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		if err != nil {
 			return fmt.Errorf("getting memory limit from cgroups: %v", err)
 		}
-		if memLimit < mem {
-			mem = memLimit
-		}
+		mem = totalMemForLimit(memLimit, mem)
 	} else if res := args.Spec.Linux.Resources; res != nil && res.Memory != nil && res.Memory.Limit != nil && *res.Memory.Limit > 0 {
 		mem = min(mem, uint64(*res.Memory.Limit))
 	}
@@ -3039,6 +3046,22 @@ func (s *Sandbox) Resume(cid string) error {
 	log.Debugf("Resume sandbox %q", s.ID)
 	if err := s.call(sentryapi.ContMgrResume, nil, nil); err != nil {
 		return fmt.Errorf("resuming container %q: %w", cid, err)
+	}
+	return nil
+}
+
+// SetTotalMemory pushes a new memory limit into the running sentry. It takes
+// the requested limit, as runsc updates only the root container's cgroup.
+func (s *Sandbox) SetTotalMemory(memLimit uint64) error {
+	totalSysMem, err := hostos.TotalSystemMemory()
+	if err != nil {
+		return fmt.Errorf("getting total system memory: %w", err)
+	}
+	mem := totalMemForLimit(memLimit, totalSysMem)
+	log.Debugf("Sandbox %q: setting total memory to %d", s.ID, mem)
+	args := &sentryapi.SetTotalMemoryArgs{TotalMem: mem}
+	if err := s.call(sentryapi.ContMgrSetTotalMemory, args, nil); err != nil {
+		return fmt.Errorf("setting total memory: %w", err)
 	}
 	return nil
 }
