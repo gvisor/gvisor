@@ -1572,10 +1572,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		s.RTTMeasureSeqNum = s.SndNxt
 	}
 
-	// Update Timestamp if required. See RFC7323, section-4.3.
-	if s.ep.SendTSOk && rcvdSeg.parsedOptions.TS {
-		s.ep.updateRecentTimestamp(rcvdSeg.parsedOptions.TSVal, s.MaxSentAck, rcvdSeg.sequenceNumber)
-	}
+	s.updateRecentTimestamp(rcvdSeg)
 
 	// Insert SACKBlock information into our scoreboard.
 	hasDSACK := false
@@ -1957,6 +1954,19 @@ func (s *sender) maybeSendOutOfWindowAck(seg *segment) {
 	// an ACK for a packet w/ data.
 	if seg.payloadSize() > 0 || s.ep.allowOutOfWindowAck() {
 		s.sendAck()
+	}
+}
+
+// updateRecentTimestamp updates the recent timestamp from seg if required. See
+// RFC7323, section-4.3.
+//
+// +checklocks:s.ep.mu
+func (s *sender) updateRecentTimestamp(seg *segment) {
+	// A forged timestamp from the future would make the endpoint reject the
+	// segments of the real peer. An attacker that cannot see the connection must
+	// also guess the ACK number.
+	if seg.parsedOptions.TS && s.SndUna.LessThanEq(seg.ackNumber) && seg.ackNumber.LessThanEq(s.SndNxt) {
+		s.ep.updateRecentTimestamp(seg.parsedOptions.TSVal, s.MaxSentAck, seg.sequenceNumber)
 	}
 }
 
