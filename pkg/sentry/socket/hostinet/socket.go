@@ -838,6 +838,11 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 		return 0, syserr.ErrInvalidArgument
 	}
 
+	// We don't pass UDP_SEGMENT to the host, which would send one datagram.
+	if controlMessages.IP.HasGSOSize {
+		return 0, syserr.ErrInvalidArgument
+	}
+
 	if s.fd < 0 {
 		if s.stype == linux.SOCK_STREAM || s.stype == linux.SOCK_SEQPACKET {
 			t.SendSignal(kernel.SignalInfoNoInfo(linux.SIGPIPE, t, t))

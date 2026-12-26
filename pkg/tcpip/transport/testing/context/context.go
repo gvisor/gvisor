@@ -81,6 +81,9 @@ type Options struct {
 	// EnableExperimentIPOption indicates whether the NIC is responsible for
 	// passing the experiment IP option.
 	EnableExperimentIPOption bool
+
+	// WrapLinkEndpoint, if set, returns the link endpoint the NIC writes to.
+	WrapLinkEndpoint func(stack.LinkEndpoint) stack.LinkEndpoint
 }
 
 // New allocates and initializes a test context containing a configured stack.
@@ -117,6 +120,9 @@ func NewWithOptions(t *testing.T, transportProtocols []stack.TransportProtocolFa
 
 	if testing.Verbose() {
 		wep = sniffer.New(ep)
+	}
+	if options.WrapLinkEndpoint != nil {
+		wep = options.WrapLinkEndpoint(wep)
 	}
 	if err := s.CreateNICWithOptions(NICID, wep, stack.NICOptions{Name: "nic1", EnableExperimentIPOption: options.EnableExperimentIPOption}); err != nil {
 		t.Fatalf("CreateNIC(%d, _): %s", NICID, err)

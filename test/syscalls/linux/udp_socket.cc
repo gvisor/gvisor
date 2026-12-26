@@ -24,6 +24,7 @@
 #include <cstring>
 #include <ctime>
 #include <iterator>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +36,7 @@
 #include <linux/filter.h>
 #include <netinet/ip.h>
 #endif  // __linux__
+#include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -62,6 +64,10 @@
 
 namespace gvisor {
 namespace testing {
+
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
 
 namespace {
 
@@ -2086,6 +2092,190 @@ TEST_P(UdpSocketTest, SetPMTUD) {
   EXPECT_THAT(
       setsockopt(bind_.get(), SOL_IP, IP_MTU_DISCOVER, &invalid, length),
       SyscallFails());
+}
+
+// Sends len bytes counting up from 0 with a UDP_SEGMENT control message. The
+// message holds the first gso_len bytes of gso_size.
+ssize_t SendWithSegmentSize(int fd, size_t len, int gso_size,
+                            size_t gso_len = sizeof(uint16_t)) {
+  std::vector<char> data(len);
+  std::iota(data.begin(), data.end(), 0);
+  struct iovec iov = {.iov_base = data.data(), .iov_len = data.size()};
+  char control[CMSG_SPACE(sizeof(gso_size))] = {};
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = CMSG_SPACE(gso_len);
+  struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+  cmsg->cmsg_level = IPPROTO_UDP;
+  cmsg->cmsg_type = UDP_SEGMENT;
+  cmsg->cmsg_len = CMSG_LEN(gso_len);
+  memcpy(CMSG_DATA(cmsg), &gso_size, gso_len);
+  return sendmsg(fd, &msg, 0);
+}
+
+// UdpSegmentTest has sock_ connected to bind_ over loopback.
+class UdpSegmentTest : public UdpSocketTest {
+ protected:
+  void SetUp() override {
+    // hostinet sockets do not implement UDP_SEGMENT.
+    SKIP_IF(IsRunningWithHostinet());
+    ASSERT_NO_FATAL_FAILURE(UdpSocketTest::SetUp());
+    ASSERT_NO_ERRNO(BindLoopback());
+    ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  }
+
+  int SetSegmentSize(int size, socklen_t optlen = sizeof(int)) {
+    return setsockopt(sock_.get(), IPPROTO_UDP, UDP_SEGMENT, &size, optlen);
+  }
+
+  // Checks that bind_ receives the counting payload in datagrams of the given
+  // sizes and nothing else.
+  void ExpectDatagrams(const std::vector<int>& sizes) {
+    char next = 0;
+    for (int size : sizes) {
+      std::vector<char> want(size);
+      std::iota(want.begin(), want.end(), next);
+      next += size;
+      std::vector<char> got(size + 1);
+      ASSERT_THAT(RecvTimeout(bind_.get(), got.data(), got.size(), 1),
+                  IsPosixErrorOkAndHolds(size));
+      got.resize(size);
+      ASSERT_TRUE(got == want);
+    }
+    char buf;
+    EXPECT_THAT(RetryEINTR(recv)(bind_.get(), &buf, 1, MSG_DONTWAIT),
+                SyscallFailsWithErrno(EAGAIN));
+  }
+};
+
+TEST_P(UdpSegmentTest, OptionRoundTrips) {
+  int v = -1;
+  socklen_t optlen = sizeof(v);
+  ASSERT_THAT(getsockopt(sock_.get(), IPPROTO_UDP, UDP_SEGMENT, &v, &optlen),
+              SyscallSucceeds());
+  EXPECT_EQ(v, 0);
+
+  ASSERT_THAT(SetSegmentSize(1200), SyscallSucceeds());
+  ASSERT_THAT(getsockopt(sock_.get(), IPPROTO_UDP, UDP_SEGMENT, &v, &optlen),
+              SyscallSucceeds());
+  EXPECT_EQ(v, 1200);
+
+  // A short optlen gets that many bytes of the value.
+  v = 0;
+  optlen = sizeof(uint16_t);
+  ASSERT_THAT(getsockopt(sock_.get(), IPPROTO_UDP, UDP_SEGMENT, &v, &optlen),
+              SyscallSucceeds());
+  EXPECT_EQ(optlen, sizeof(uint16_t));
+  EXPECT_EQ(v, 1200);
+}
+
+TEST_P(UdpSegmentTest, InvalidSizesFail) {
+  EXPECT_THAT(SetSegmentSize(-1), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(SetSegmentSize(65536), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(SetSegmentSize(100, sizeof(uint16_t)),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(SendWithSegmentSize(sock_.get(), 200, 100, sizeof(int)),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_P(UdpSegmentTest, OptionSplitsWrites) {
+  ASSERT_THAT(SetSegmentSize(100), SyscallSucceeds());
+  std::vector<char> data(250);
+  std::iota(data.begin(), data.end(), 0);
+  ASSERT_THAT(write(sock_.get(), data.data(), data.size()),
+              SyscallSucceedsWithValue(data.size()));
+  ExpectDatagrams({100, 100, 50});
+}
+
+TEST_P(UdpSegmentTest, ControlMessageSplitsSends) {
+  ASSERT_THAT(SendWithSegmentSize(sock_.get(), 300, 100),
+              SyscallSucceedsWithValue(300));
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagrams({100, 100, 100}));
+  // A send no larger than a segment is one datagram.
+  ASSERT_THAT(SendWithSegmentSize(sock_.get(), 100, 100),
+              SyscallSucceedsWithValue(100));
+  ExpectDatagrams({100});
+}
+
+TEST_P(UdpSegmentTest, ControlMessageOverridesOption) {
+  ASSERT_THAT(SetSegmentSize(100), SyscallSucceeds());
+  ASSERT_THAT(SendWithSegmentSize(sock_.get(), 250, 0),
+              SyscallSucceedsWithValue(250));
+  ExpectDatagrams({250});
+}
+
+TEST_P(UdpSegmentTest, SegmentLimit) {
+  // Linux has allowed 64 or 128 segments depending on the version.
+  ASSERT_THAT(SendWithSegmentSize(sock_.get(), 64 * 10, 10),
+              SyscallSucceedsWithValue(64 * 10));
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagrams(std::vector<int>(64, 10)));
+  EXPECT_THAT(SendWithSegmentSize(sock_.get(), 129 * 10, 10),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_P(UdpSegmentTest, SegmentMustFitInMtu) {
+  if (GetParam() != AF_INET6) {
+    GTEST_SKIP() << "The loopback MTU is larger than any IPv4 write";
+  }
+  int rcvbuf = 1 << 20;
+  ASSERT_THAT(
+      setsockopt(bind_.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)),
+      SyscallSucceeds());
+  struct ifreq ifr = {};
+  strncpy(ifr.ifr_name, "lo", sizeof(ifr.ifr_name));
+  ASSERT_THAT(ioctl(sock_.get(), SIOCGIFMTU, &ifr), SyscallSucceeds());
+
+  // The IPv6 and UDP headers take 48 bytes.
+  const int max = ifr.ifr_mtu - 48;
+  ASSERT_THAT(SendWithSegmentSize(sock_.get(), max + 1, max),
+              SyscallSucceedsWithValue(max + 1));
+  ASSERT_NO_FATAL_FAILURE(ExpectDatagrams({max, 1}));
+  // Linux before 6.14 returns EINVAL.
+  EXPECT_THAT(SendWithSegmentSize(sock_.get(), max + 2, max + 1),
+              SyscallFailsWithErrno(IsRunningOnGvisor()
+                                        ? ::testing::Matcher<int>(EMSGSIZE)
+                                        : ::testing::AnyOf(EMSGSIZE, EINVAL)));
+}
+
+TEST_P(UdpSegmentTest, WriteMustFitInOnePacket) {
+  // The UDP header takes 8 bytes, and IPv4 counts its 20 byte header too.
+  const int max = GetParam() == AF_INET ? 65507 : 65527;
+  EXPECT_THAT(SendWithSegmentSize(sock_.get(), max, 1000),
+              SyscallSucceedsWithValue(max));
+  EXPECT_THAT(SendWithSegmentSize(sock_.get(), max + 1, 1000),
+              SyscallFailsWithErrno(EMSGSIZE));
+}
+
+TEST_P(UdpSegmentTest, NoCheckFailsOverIPv4) {
+  int v = 1;
+  ASSERT_THAT(setsockopt(sock_.get(), SOL_SOCKET, SO_NO_CHECK, &v, sizeof(v)),
+              SyscallSucceeds());
+  if (GetParam() == AF_INET) {
+    EXPECT_THAT(SendWithSegmentSize(sock_.get(), 300, 100),
+                SyscallFailsWithErrno(EINVAL));
+  } else {
+    EXPECT_THAT(SendWithSegmentSize(sock_.get(), 300, 100),
+                SyscallSucceedsWithValue(300));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(AllInetTests, UdpSegmentTest,
+                         ::testing::Values(AF_INET, AF_INET6));
+
+TEST_P(UdpSocketTest, SegmentIsUnavailableWithHostinet) {
+  SKIP_IF(!IsRunningWithHostinet());
+  int v = 100;
+  socklen_t optlen = sizeof(v);
+  EXPECT_THAT(setsockopt(sock_.get(), IPPROTO_UDP, UDP_SEGMENT, &v, optlen),
+              SyscallFailsWithErrno(ENOPROTOOPT));
+  EXPECT_THAT(getsockopt(sock_.get(), IPPROTO_UDP, UDP_SEGMENT, &v, &optlen),
+              SyscallFailsWithErrno(ENOPROTOOPT));
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  EXPECT_THAT(SendWithSegmentSize(sock_.get(), 300, 100),
+              SyscallFailsWithErrno(EINVAL));
 }
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, UdpSocketTest,

@@ -58,10 +58,15 @@ go_test(
     ],
     embed = [":stack"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/errors/linuxerr",
         "//pkg/sentry/inet",
+        "//pkg/sentry/ktime",
+        "//pkg/sentry/socket",
+        "//pkg/syserr",
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
+        "//pkg/usermem",
         "//pkg/waiter",
     ],
 )

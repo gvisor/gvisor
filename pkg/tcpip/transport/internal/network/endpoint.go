@@ -251,10 +251,26 @@ type WriteContext struct {
 	ttl   uint8
 	tos   uint8
 	df    bool
+
+	// expOptVal is the experiment option value of every packet, or zero.
+	expOptVal uint16
 }
 
 func (c *WriteContext) MTU() uint32 {
 	return c.route.MTU()
+}
+
+// ExperimentHeaderLength returns the length of the IPv4 option or IPv6
+// extension header that carries the experiment option value. MTU does not
+// leave room for it.
+func (c *WriteContext) ExperimentHeaderLength() int {
+	if c.expOptVal == 0 {
+		return 0
+	}
+	if c.route.NetProto() == header.IPv6ProtocolNumber {
+		return header.IPv6ExperimentHdrLength
+	}
+	return header.IPv4OptionExperimentLength
 }
 
 // Release releases held resources.
@@ -301,6 +317,42 @@ func (c *WriteContext) TryNewPacketBuffer(reserveHdrBytes int, data buffer.Buffe
 	return c.newPacketBufferLocked(reserveHdrBytes, data, mark)
 }
 
+// TryNewPacketBuffersFromPayloader returns packet buffers that each hold up to
+// segmentSize bytes of `payloader` if the endpoint's send buffer is not full.
+// Otherwise, data from `payloader` isn't read.
+//
+// Preconditions: segmentSize > 0.
+func (c *WriteContext) TryNewPacketBuffersFromPayloader(reserveHdrBytes int, payloader tcpip.Payloader, segmentSize int) ([]*stack.PacketBuffer, tcpip.Error) {
+	e := c.e
+
+	e.sendBufferSizeInUseMu.Lock()
+	defer e.sendBufferSizeInUseMu.Unlock()
+
+	if !e.hasSendSpaceRLocked() {
+		return nil, &tcpip.ErrWouldBlock{}
+	}
+	// read everything first so a failed read has nothing to uncharge
+	segments := make([]buffer.Buffer, 0, (payloader.Len()+segmentSize-1)/segmentSize)
+	for remaining := payloader.Len(); remaining > 0; remaining -= segmentSize {
+		var data buffer.Buffer
+		if _, err := data.WriteFromReader(payloader, int64(min(segmentSize, remaining))); err != nil {
+			data.Release()
+			for i := range segments {
+				segments[i].Release()
+			}
+			return nil, &tcpip.ErrBadBuffer{}
+		}
+		segments = append(segments, data)
+	}
+	// The segments may oversubscribe the send buffer like a single packet.
+	mark := e.ops.GetMark()
+	pkts := make([]*stack.PacketBuffer, 0, len(segments))
+	for _, data := range segments {
+		pkts = append(pkts, c.newPacketBufferLocked(reserveHdrBytes, data, mark))
+	}
+	return pkts, nil
+}
+
 // TryNewPacketBufferFromPayloader returns a new packet buffer if the endpoint's send buffer
 // is not full. Otherwise, data from `payloader` isn't read.
 func (c *WriteContext) TryNewPacketBufferFromPayloader(reserveHdrBytes int, payloader tcpip.Payloader) (*stack.PacketBuffer, tcpip.Error) {
@@ -332,12 +384,8 @@ func (c *WriteContext) newPacketBufferLocked(reserveHdrBytes int, data buffer.Bu
 	// This matches Linux behaviour:
 	// https://github.com/torvalds/linux/blob/38d741cb70b/include/net/sock.h#L2519
 	// https://github.com/torvalds/linux/blob/38d741cb70b/net/core/sock.c#L2588
-	var expOptVal uint16
-	if nic, err := c.e.stack.GetNICByID(c.route.OutgoingNIC()); err == nil && nic.GetExperimentIPOptionEnabled() {
-		expOptVal = c.e.ops.GetExperimentOptionValue()
-	}
-	if c.route.NetProto() == header.IPv6ProtocolNumber && expOptVal != 0 {
-		reserveHdrBytes += header.IPv6ExperimentHdrLength
+	if c.route.NetProto() == header.IPv6ProtocolNumber {
+		reserveHdrBytes += c.ExperimentHeaderLength()
 	}
 	pktSize := int64(reserveHdrBytes) + int64(data.Size())
 	e.sendBufferSizeInUse += pktSize
@@ -374,17 +422,12 @@ func (c *WriteContext) WritePacket(pkt *stack.PacketBuffer, headerIncluded bool)
 		return c.route.WriteHeaderIncludedPacket(pkt)
 	}
 
-	var expOptVal uint16
-	if nic, err := c.e.stack.GetNICByID(c.route.OutgoingNIC()); err == nil && nic.GetExperimentIPOptionEnabled() {
-		expOptVal = c.e.ops.GetExperimentOptionValue()
-	}
-
 	err := c.route.WritePacket(stack.NetworkHeaderParams{
 		Protocol:              c.e.transProto,
 		TTL:                   c.ttl,
 		TOS:                   c.tos,
 		DF:                    c.df,
-		ExperimentOptionValue: expOptVal,
+		ExperimentOptionValue: c.expOptVal,
 	}, pkt)
 
 	if _, ok := err.(*tcpip.ErrNoBufferSpace); ok {
@@ -606,12 +649,19 @@ func (e *Endpoint) AcquireContextForWrite(opts tcpip.WriteOptions) (WriteContext
 	// equivalent here.
 	df := e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe
 
+	// Read the option once so every packet of the write has the same header.
+	var expOptVal uint16
+	if nic, err := e.stack.GetNICByID(route.OutgoingNIC()); err == nil && nic.GetExperimentIPOptionEnabled() {
+		expOptVal = e.ops.GetExperimentOptionValue()
+	}
+
 	return WriteContext{
-		e:     e,
-		route: route,
-		ttl:   ttl,
-		tos:   tos,
-		df:    df,
+		e:         e,
+		route:     route,
+		ttl:       ttl,
+		tos:       tos,
+		df:        df,
+		expOptVal: expOptVal,
 	}, nil
 }
 
