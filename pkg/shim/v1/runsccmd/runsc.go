@@ -20,12 +20,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	runc "github.com/containerd/go-runc"
@@ -101,11 +103,12 @@ func (r *Runsc) List(context context.Context) ([]*runc.Container, error) {
 	return out, nil
 }
 
-// State returns the state for the container provided by id.
+// State returns the state for the container provided by id. If the container
+// does not exist, the error wraps ErrContainerNotFound.
 func (r *Runsc) State(context context.Context, id string) (*runc.Container, error) {
 	data, stderr, err := cmdOutput(r.command(context, "state", id), false)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s", err, stderr)
+		return nil, containerError(err, stderr)
 	}
 	var c runc.Container
 	if err := json.Unmarshal(data, &c); err != nil {
@@ -158,42 +161,16 @@ func (o *CreateOpts) args() (out []string, err error) {
 // Create creates a new container and returns its pid if it was created successfully.
 func (r *Runsc) Create(context context.Context, id, bundle string, opts *CreateOpts) error {
 	args := []string{"create", "--bundle", bundle}
+	var cio runc.IO
 	if opts != nil {
+		cio = opts.IO
 		oargs, err := opts.args()
 		if err != nil {
 			return err
 		}
 		args = append(args, oargs...)
 	}
-	cmd := r.command(context, append(args, id)...)
-	if opts != nil && opts.IO != nil {
-		opts.Set(cmd)
-	}
-
-	if cmd.Stdout == nil && cmd.Stderr == nil {
-		out, _, err := cmdOutput(cmd, true)
-		if err != nil {
-			return fmt.Errorf("%w: %s", err, out)
-		}
-		return nil
-	}
-	ec, err := Monitor.Start(cmd)
-	if err != nil {
-		return err
-	}
-	if opts != nil && opts.IO != nil {
-		if c, ok := opts.IO.(runc.StartCloser); ok {
-			if err := c.CloseAfterStart(); err != nil {
-				return err
-			}
-		}
-	}
-	status, err := Monitor.Wait(cmd, ec)
-	if err == nil && status != 0 {
-		err = fmt.Errorf("%s did not terminate successfully", cmd.Args[0])
-	}
-
-	return err
+	return runOrError(r.command(context, append(args, id)...), cio)
 }
 
 // Pause will pause a running container.
@@ -224,44 +201,12 @@ func (r *Runsc) Update(ctx context.Context, id string, resources *specs.LinuxRes
 	args := []string{"update", "--resources=-", id}
 	cmd := r.command(ctx, args...)
 	cmd.Stdin = buf
-	return r.runOrError(cmd)
+	return runOrError(cmd, nil)
 }
 
 // Start will start an already created container.
 func (r *Runsc) Start(context context.Context, id string, cio runc.IO) error {
-	return r.start(context, cio, r.command(context, "start", id))
-}
-
-func (r *Runsc) start(context context.Context, cio runc.IO, cmd *exec.Cmd) error {
-	if cio != nil {
-		cio.Set(cmd)
-	}
-
-	if cmd.Stdout == nil && cmd.Stderr == nil {
-		out, _, err := cmdOutput(cmd, true)
-		if err != nil {
-			return fmt.Errorf("%w: %s", err, out)
-		}
-		return nil
-	}
-
-	ec, err := Monitor.Start(cmd)
-	if err != nil {
-		return err
-	}
-	if cio != nil {
-		if c, ok := cio.(runc.StartCloser); ok {
-			if err := c.CloseAfterStart(); err != nil {
-				return err
-			}
-		}
-	}
-	status, err := Monitor.Wait(cmd, ec)
-	if err == nil && status != 0 {
-		err = fmt.Errorf("%s did not terminate successfully", cmd.Args[0])
-	}
-
-	return err
+	return runOrError(r.command(context, "start", id), cio)
 }
 
 // RestoreOpts is a set of options to runsc.Restore().
@@ -295,7 +240,7 @@ func (r *Runsc) Restore(context context.Context, id string, cio runc.IO, opts *R
 	if opts != nil {
 		args = append(args, opts.args()...)
 	}
-	return r.start(context, cio, r.command(context, append(args, id)...))
+	return runOrError(r.command(context, append(args, id)...), cio)
 }
 
 // CheckpointOpts is a set of options to runsc.Checkpoint().
@@ -503,53 +448,29 @@ func (r *Runsc) Exec(context context.Context, id string, spec specs.Process, opt
 		return err
 	}
 	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(spec)
-	f.Close()
-	if err != nil {
+	if err := errors.Join(json.NewEncoder(f).Encode(spec), f.Close()); err != nil {
 		return err
 	}
 	args := []string{"exec", "--process", f.Name()}
+	var cio runc.IO
 	if opts != nil {
+		cio = opts.IO
 		oargs, err := opts.args()
 		if err != nil {
 			return err
 		}
 		args = append(args, oargs...)
 	}
-	cmd := r.command(context, append(args, id)...)
-	if opts != nil && opts.IO != nil {
-		opts.Set(cmd)
-	}
-	if cmd.Stdout == nil && cmd.Stderr == nil {
-		out, _, err := cmdOutput(cmd, true)
-		if err != nil {
-			return fmt.Errorf("%w: %s", err, out)
-		}
-		return nil
-	}
-	ec, err := Monitor.Start(cmd)
-	if err != nil {
-		return err
-	}
-	if opts != nil && opts.IO != nil {
-		if c, ok := opts.IO.(runc.StartCloser); ok {
-			if err := c.CloseAfterStart(); err != nil {
-				return err
-			}
-		}
-	}
-	status, err := Monitor.Wait(cmd, ec)
-	if err == nil && status != 0 {
-		err = fmt.Errorf("%s did not terminate successfully", cmd.Args[0])
-	}
-	return err
+	return runOrError(r.command(context, append(args, id)...), cio)
 }
 
 // Run runs the create, start, delete lifecycle of the container and returns
 // its exit status after it has exited.
 func (r *Runsc) Run(context context.Context, id, bundle string, opts *CreateOpts) (int, error) {
 	args := []string{"run", "--bundle", bundle}
+	var cio runc.IO
 	if opts != nil {
+		cio = opts.IO
 		oargs, err := opts.args()
 		if err != nil {
 			return -1, err
@@ -557,14 +478,10 @@ func (r *Runsc) Run(context context.Context, id, bundle string, opts *CreateOpts
 		args = append(args, oargs...)
 	}
 	cmd := r.command(context, append(args, id)...)
-	if opts != nil && opts.IO != nil {
-		opts.Set(cmd)
+	if cio != nil {
+		cio.Set(cmd.Cmd)
 	}
-	ec, err := Monitor.Start(cmd)
-	if err != nil {
-		return -1, err
-	}
-	return Monitor.Wait(cmd, ec)
+	return runStatus(cmd, cio)
 }
 
 // DeleteOpts is a set of options to runsc.Delete().
@@ -579,13 +496,17 @@ func (o *DeleteOpts) args() (out []string) {
 	return out
 }
 
-// Delete deletes the container.
+// Delete deletes the container. If the container does not exist, the error wraps
+// ErrContainerNotFound.
 func (r *Runsc) Delete(context context.Context, id string, opts *DeleteOpts) error {
 	args := []string{"delete"}
 	if opts != nil {
 		args = append(args, opts.args()...)
 	}
-	return r.runOrError(r.command(context, append(args, id)...))
+	if out, _, err := cmdOutput(r.command(context, append(args, id)...), true); err != nil {
+		return containerError(err, out)
+	}
+	return nil
 }
 
 // KillOpts specifies options for killing a container and its processes.
@@ -604,7 +525,8 @@ func (o *KillOpts) args() (out []string) {
 	return out
 }
 
-// Kill sends the specified signal to the container.
+// Kill sends the specified signal to the container. If the process does not
+// exist, the error wraps ErrProcessNotFound.
 func (r *Runsc) Kill(context context.Context, id string, sig int, opts *KillOpts) error {
 	args := []string{
 		"kill",
@@ -612,7 +534,13 @@ func (r *Runsc) Kill(context context.Context, id string, sig int, opts *KillOpts
 	if opts != nil {
 		args = append(args, opts.args()...)
 	}
-	return r.runOrError(r.command(context, append(args, id, strconv.Itoa(sig))...))
+	out, _, err := cmdOutput(r.command(context, append(args, id, strconv.Itoa(sig))...), true)
+	if err == nil {
+		return nil
+	}
+	// For a process that does not exist, or whose PID now belongs to another
+	// container, only the text of the error of the sandbox reaches this process.
+	return notFoundError(err, out, ErrProcessNotFound, unix.ESRCH.Error(), "belongs to a different container")
 }
 
 // Stats return the stats for a container like cpu, memory, and I/O.
@@ -644,7 +572,7 @@ func (r *Runsc) Events(context context.Context, id string, interval time.Duratio
 	if err != nil {
 		return nil, err
 	}
-	ec, err := Monitor.Start(cmd)
+	ec, err := Monitor.Start(cmd.Cmd)
 	if err != nil {
 		rd.Close()
 		return nil, err
@@ -657,7 +585,7 @@ func (r *Runsc) Events(context context.Context, id string, interval time.Duratio
 		defer func() {
 			close(c)
 			rd.Close()
-			Monitor.Wait(cmd, ec)
+			Monitor.Wait(cmd.Cmd, ec)
 		}()
 		for {
 			var e runc.Event
@@ -694,9 +622,18 @@ func (r *Runsc) Top(context context.Context, id string) (*runc.TopResults, error
 
 	topResults, err := runc.ParsePSOutput(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s: ", err)
+		return nil, fmt.Errorf("parse runsc ps output: %w", err)
 	}
 	return topResults, nil
+}
+
+// Version returns the output of `runsc -version`.
+func (r *Runsc) Version(context context.Context) (string, error) {
+	out, _, err := cmdOutput(r.command(context, "-version"), true)
+	if err != nil {
+		return "", fmt.Errorf("failed to get runsc version: %w: %s", err, out)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func (r *Runsc) args() []string {
@@ -728,39 +665,178 @@ func (r *Runsc) args() []string {
 	return args
 }
 
-// runOrError will run the provided command.
+// ExitError is the error of a runsc command that failed by itself. A command
+// that did not start or that its context stopped has a different error.
+type ExitError struct {
+	Command string
+	Status  int
+}
+
+// Error implements error.Error.
+func (e *ExitError) Error() string {
+	return fmt.Sprintf("%q did not terminate successfully: exit status %d", e.Command, e.Status)
+}
+
+// KilledError is the error of a runsc command that was killed because its
+// context ended while it ran. It wraps the cause of the context.
+type KilledError struct {
+	Command string
+	Cause   error
+}
+
+// Error implements error.Error.
+func (e *KilledError) Error() string {
+	return fmt.Sprintf("killed %q: %v", e.Command, e.Cause)
+}
+
+// Unwrap returns the cause of the context.
+func (e *KilledError) Unwrap() error {
+	return e.Cause
+}
+
+// ErrContainerNotFound says that a container does not exist. It is not
+// os.ErrNotExist, which also says that the runsc binary does not exist.
+var ErrContainerNotFound = errors.New("container not found")
+
+// containerError is notFoundError for a command that fails if the container does
+// not exist. For such a container, runsc prints os.ErrNotExist, the error of
+// container.Load, and only that text reaches this process.
+func containerError(err error, output []byte) error {
+	return notFoundError(err, output, ErrContainerNotFound, os.ErrNotExist.Error())
+}
+
+// ErrProcessNotFound says that a process does not exist in a container.
+var ErrProcessNotFound = errors.New("process not found")
+
+// notFoundError returns err, the error of run for a command, with the output of
+// the command. The result also wraps notFound if the output contains one of
+// texts.
 //
-// If an error is encountered and neither Stdout or Stderr was set the error
-// will be returned in the format of <error>: <stderr>.
-func (r *Runsc) runOrError(cmd *exec.Cmd) error {
-	if cmd.Stdout != nil || cmd.Stderr != nil {
-		ec, err := Monitor.Start(cmd)
-		if err != nil {
-			return err
+// A command that was killed after it printed the text can still have work to
+// do, so only the error of a command that exited by itself counts. That is the
+// type of err itself: the cause of a context can wrap any error.
+func notFoundError(err error, output []byte, notFound error, texts ...string) error {
+	withOutput := fmt.Errorf("%w: %s", err, output)
+	if _, ok := err.(*ExitError); !ok {
+		return withOutput
+	}
+	for _, text := range texts {
+		if bytes.Contains(output, []byte(text)) {
+			return errors.Join(withOutput, notFound)
 		}
-		status, err := Monitor.Wait(cmd, ec)
-		if err == nil && status != 0 {
-			err = fmt.Errorf("%s did not terminate successfully", cmd.Args[0])
-		}
+	}
+	return withOutput
+}
+
+// run is runStatus with an ExitError for a command that fails by itself.
+func run(cmd *command, cio runc.IO) error {
+	status, err := runStatus(cmd, cio)
+	if err != nil {
 		return err
 	}
-	out, _, err := cmdOutput(cmd, true)
-	if err != nil {
-		return fmt.Errorf("%w: %s", err, out)
+	if status != 0 {
+		return &ExitError{Command: cmd.Args[0], Status: status}
 	}
 	return nil
+}
+
+// runStatus starts cmd, closes the parent's copies of the files of cio if cio is
+// a runc.StartCloser, waits for cmd and returns its exit status. If the end of
+// its context killed cmd, the error is a KilledError. If its context ended
+// before cmd started, the error wraps the cause of the context. The status is -1
+// if there is an error.
+func runStatus(cmd *command, cio runc.IO) (int, error) {
+	ec, err := Monitor.Start(cmd.Cmd)
+	if err != nil {
+		return -1, err
+	}
+	if c, ok := cio.(runc.StartCloser); ok {
+		if err := c.CloseAfterStart(); err != nil {
+			// Kill fails only if cmd has exited, and Wait can only add that
+			// cmd was killed.
+			_ = cmd.Process.Kill()
+			_, _ = Monitor.Wait(cmd.Cmd, ec)
+			return -1, err
+		}
+	}
+	status, err := Monitor.Wait(cmd.Cmd, ec)
+	if err != nil {
+		return -1, err
+	}
+	// For a command that SIGKILL ended, the status is 128 plus the signal from
+	// the reaper of the shim, and -1 from runc.Monitor.
+	if cmd.cancelCause != nil && (status == 128+int(unix.SIGKILL) || status == -1) {
+		return -1, &KilledError{Command: cmd.Args[0], Cause: cmd.cancelCause}
+	}
+	return status, nil
+}
+
+// runOrError runs cmd with cio, which can be nil.
+//
+// If cmd fails and neither its Stdout nor its Stderr is set, the error has the
+// format <error>: <output>.
+func runOrError(cmd *command, cio runc.IO) error {
+	if cio != nil {
+		cio.Set(cmd.Cmd)
+	}
+	if cmd.Stdout == nil && cmd.Stderr == nil {
+		if out, _, err := cmdOutputWithIO(cmd, cio, true); err != nil {
+			return fmt.Errorf("%w: %s", err, out)
+		}
+		return nil
+	}
+	return run(cmd, cio)
 }
 
 // waitDelay force-closes a command's pipes this long after it dies, so Wait
 // cannot stay blocked on fds a grandchild inherited.
 var waitDelay = 5 * time.Second
 
-func (r *Runsc) command(context context.Context, args ...string) *exec.Cmd {
-	command := r.Command
-	if command == "" {
-		command = DefaultCommand
+// command is a runsc command.
+type command struct {
+	*exec.Cmd
+	// cancelCause is the cause of the end of the command's context, if the
+	// command still ran then and was sent SIGKILL. The command can still have
+	// exited by itself just before the signal. It is set before Monitor.Wait
+	// returns.
+	cancelCause error
+}
+
+// causeContext is a context whose Err method returns the cause of its end.
+// exec.Cmd.Start returns Err if the context ended before the start.
+type causeContext struct {
+	context.Context
+}
+
+// Err implements context.Context.Err.
+func (c causeContext) Err() error {
+	return context.Cause(c.Context)
+}
+
+func (r *Runsc) command(ctx context.Context, args ...string) *command {
+	path := r.Command
+	if path == "" {
+		path = DefaultCommand
 	}
-	cmd := exec.CommandContext(context, command, append(r.args(), args...)...)
+	cmd := &command{Cmd: exec.CommandContext(causeContext{ctx}, path, append(r.args(), args...)...)}
+	// The exit status does not tell why the command was killed.
+	cmd.Cancel = func() error {
+		// Until the command is reaped, Kill succeeds even if it has exited.
+		// WNOWAIT leaves the command for Monitor to reap. If waitid(2) fails,
+		// the command is already reaped, and Kill returns os.ErrProcessDone.
+		var info unix.Siginfo
+		err := unix.Waitid(unix.P_PID, cmd.Process.Pid, &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
+		if err == nil && info.Signo != 0 {
+			return os.ErrProcessDone
+		}
+		if err := cmd.Process.Kill(); err != nil {
+			return err
+		}
+		cmd.cancelCause = context.Cause(ctx)
+		// This error makes Cmd.Wait return the result of the command, and not
+		// the error of the context if the command succeeded before the kill.
+		return os.ErrProcessDone
+	}
 	cmd.WaitDelay = waitDelay
 	cmd.SysProcAttr = &unix.SysProcAttr{
 		Setpgid: r.Setpgid,
@@ -772,7 +848,15 @@ func (r *Runsc) command(context context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-func cmdOutput(cmd *exec.Cmd, combined bool) ([]byte, []byte, error) {
+// cmdOutput runs cmd and returns its stdout and stderr, or, if combined is set,
+// both of them as the first result.
+func cmdOutput(cmd *command, combined bool) ([]byte, []byte, error) {
+	return cmdOutputWithIO(cmd, nil, combined)
+}
+
+// cmdOutputWithIO is cmdOutput for a cmd with the stdin of cio, which can be
+// nil.
+func cmdOutputWithIO(cmd *command, cio runc.IO, combined bool) ([]byte, []byte, error) {
 	stdout := getBuf()
 	defer putBuf(stdout)
 	cmd.Stdout = stdout
@@ -784,15 +868,7 @@ func cmdOutput(cmd *exec.Cmd, combined bool) ([]byte, []byte, error) {
 		defer putBuf(stderr)
 		cmd.Stderr = stderr
 	}
-	ec, err := Monitor.Start(cmd)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	status, err := Monitor.Wait(cmd, ec)
-	if err == nil && status != 0 {
-		err = fmt.Errorf("%q did not terminate successfully", cmd.Args[0])
-	}
+	err := run(cmd, cio)
 	// The buffers go back to the pool on return, so copy their contents out.
 	if stderr == nil {
 		return cloneBuf(stdout), nil, err

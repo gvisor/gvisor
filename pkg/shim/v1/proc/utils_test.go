@@ -15,6 +15,7 @@
 package proc
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,10 +32,11 @@ func openFDs(t *testing.T) int {
 	return len(entries)
 }
 
-// TestGetLastRuntimeErrorNoFDLeak verifies that getLastRuntimeError closes the
+// TestLastRuntimeErrorNoFDLeak verifies that lastRuntimeError closes the
 // log file it opens. It runs on every failed runsc command, so a leak here
-// exhausts the fd table of a long-lived shim.
-func TestGetLastRuntimeErrorNoFDLeak(t *testing.T) {
+// exhausts the fd table of a long-lived shim. It does not run in parallel,
+// because parallel tests change the number of open fds.
+func TestLastRuntimeErrorNoFDLeak(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "log.json")
 	content := `{"level":"info","msg":"starting","time":"2026-01-01T00:00:00Z"}
 {"level":"error","msg":"something failed","time":"2026-01-01T00:00:01Z"}
@@ -44,20 +46,16 @@ func TestGetLastRuntimeErrorNoFDLeak(t *testing.T) {
 	}
 	r := &runsccmd.Runsc{Log: logPath}
 
-	// Prime lazy initialization before sampling the fd count.
-	if _, err := getLastRuntimeError(r); err != nil {
-		t.Fatalf("getLastRuntimeError: %v", err)
-	}
+	// Prime lazy initialization before sampling the fd count. The loop below
+	// checks the result.
+	_ = lastRuntimeError(r)
 
 	before := openFDs(t)
 	const iterations = 64
 	for i := 0; i < iterations; i++ {
-		msg, err := getLastRuntimeError(r)
-		if err != nil {
-			t.Fatalf("getLastRuntimeError: %v", err)
-		}
-		if want := "something failed"; msg != want {
-			t.Fatalf("getLastRuntimeError() = %q, want %q", msg, want)
+		err := lastRuntimeError(r)
+		if want := "last error in runsc log: something failed"; err == nil || err.Error() != want {
+			t.Fatalf("lastRuntimeError() = %v, want %q", err, want)
 		}
 	}
 	after := openFDs(t)
@@ -68,13 +66,20 @@ func TestGetLastRuntimeErrorNoFDLeak(t *testing.T) {
 	}
 }
 
-// TestGetLastRuntimeErrorNoLog verifies the empty-log short circuit.
-func TestGetLastRuntimeErrorNoLog(t *testing.T) {
-	msg, err := getLastRuntimeError(&runsccmd.Runsc{})
-	if err != nil {
-		t.Fatalf("getLastRuntimeError: %v", err)
+// TestLastRuntimeErrorMissingLog verifies that a missing log is reported, but
+// does not look like another missing file.
+func TestLastRuntimeErrorMissingLog(t *testing.T) {
+	t.Parallel()
+	err := lastRuntimeError(&runsccmd.Runsc{Log: filepath.Join(t.TempDir(), "log.json")})
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("lastRuntimeError() = %v, want an error that does not wrap %v", err, os.ErrNotExist)
 	}
-	if msg != "" {
-		t.Errorf("getLastRuntimeError() = %q, want empty", msg)
+}
+
+// TestLastRuntimeErrorNoLog verifies the empty-log short circuit.
+func TestLastRuntimeErrorNoLog(t *testing.T) {
+	t.Parallel()
+	if err := lastRuntimeError(&runsccmd.Runsc{}); err != nil {
+		t.Errorf("lastRuntimeError() = %v, want nil", err)
 	}
 }
