@@ -929,6 +929,30 @@ func TestRACKWithReorder(t *testing.T) {
 	}
 }
 
+// TestRACKHoleIsNotReordering tests that an ACK which covers data on both sides
+// of a hole is not taken for reordering.
+func TestRACKHoleIsNotReordering(t *testing.T) {
+	dut, conn, fd, mss := createSACKConnection(t)
+	sendAndReceive(t, dut, conn, numPktsForRTT, fd, mss, true /* sendACK */)
+
+	start := *conn.RemoteSeqNum(t)
+	at := func(packets int) seqnum.Value { return start.Add(seqnum.Size(packets * mss)) }
+	sendAndReceive(t, dut, conn, 5, fd, mss, false /* sendACK */)
+	time.Sleep(simulatedRTT)
+
+	// Only the second packet is missing.
+	info := ackAndGetTCPInfo(t, dut, conn, fd, at(1), sackOption(at(2), at(5)))
+	if got, want := info.ReordSeen, uint32(0); got != want {
+		t.Errorf("reordering events = %d, want %d", got, want)
+	}
+	if _, err := conn.ExpectData(t, &testbench.TCP{SeqNum: testbench.Uint32(uint32(at(1)))}, &testbench.Payload{Bytes: make([]byte, mss)}, time.Second); err != nil {
+		t.Fatalf("missing packet was not retransmitted: %s", err)
+	}
+	if got, want := dut.GetSockOptTCPInfo(t, fd).CaState, uint8(linux.TCP_CA_Recovery); got != want {
+		t.Errorf("congestion state after retransmission = %d, want %d (recovery)", got, want)
+	}
+}
+
 // TestRACKWithLostRetransmission tests that RACK will not enter RTO when a
 // retransmitted segment is lost and enters fast recovery.
 func TestRACKWithLostRetransmission(t *testing.T) {

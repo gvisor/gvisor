@@ -83,6 +83,17 @@ type segment struct {
 	// acked indicates if the segment has already been SACKed.
 	acked bool
 
+	// outstanding is the number of packets that this segment adds to
+	// TCPSenderState.Outstanding. Only sender.setOutstanding and
+	// sender.splitSeg change it.
+	outstanding int
+
+	// packetOffset is the number of bytes between the start of the packet that
+	// carried the segment's first byte and that byte. It is not zero after an
+	// ACK or a split inside a packet. Only sender.advanceSeg and
+	// sender.sendSegment change it.
+	packetOffset int
+
 	// dataMemSize is the memory used by pkt initially. The value is used for
 	// memory accounting in the receive buffer instead of pkt.MemSize() because
 	// packet contents can be modified, so relying on the computed memory size
@@ -162,6 +173,9 @@ func (s *segment) clone() *segment {
 	t.rcvdTime = s.rcvdTime
 	t.xmitTime = s.xmitTime
 	t.xmitCount = s.xmitCount
+	t.acked = s.acked
+	t.lost = s.lost
+	t.packetOffset = s.packetOffset
 	t.ep = s.ep
 	t.qFlags = s.qFlags
 	t.dataMemSize = s.dataMemSize
