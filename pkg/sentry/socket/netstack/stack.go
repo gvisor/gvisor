@@ -1409,9 +1409,6 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 
 		switch ahdr.Type {
 		case linux.RTA_DST:
-			if len(value) < 1 {
-				return tcpip.Route{}, syserr.ErrInvalidArgument
-			}
 			dst = value
 		case linux.RTA_SRC:
 			if len(value) < 1 {
@@ -1429,9 +1426,6 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 			}
 			nic = outputInterface
 		case linux.RTA_GATEWAY:
-			if len(value) < 1 {
-				return tcpip.Route{}, syserr.ErrInvalidArgument
-			}
 			gateway = value
 		case linux.RTA_PRIORITY:
 		default:
@@ -1476,16 +1470,27 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 	} else if dst == nil && nic == 0 && msg.Header().Type == linux.RTM_NEWROUTE {
 		return tcpip.Route{}, syserr.ErrNoDevice
 	}
-	if dst != nil {
-		var padded [16]byte
-		if copy(padded[:addressSize], dst)*8 < int(rtMsg.DstLen) {
-			return tcpip.Route{}, syserr.ErrInvalidArgument
-		}
-		addr, ok := netip.AddrFromSlice(padded[:addressSize])
-		if !ok {
-			return tcpip.Route{}, syserr.ErrInvalidArgument
-		}
-		dest = netip.PrefixFrom(addr, int(rtMsg.DstLen)).Masked()
+	var padded [16]byte
+	if dst == nil {
+		dst = padded[:addressSize]
+	}
+	if rtMsg.Family == linux.AF_INET && len(dst) < addressSize {
+		return tcpip.Route{}, syserr.ErrRange
+	}
+	if int(rtMsg.DstLen) > addressSize*8 {
+		return tcpip.Route{}, syserr.ErrInvalidArgument
+	}
+	if len(dst)*8 < int(rtMsg.DstLen) {
+		return tcpip.Route{}, syserr.ErrInvalidArgument
+	}
+	copy(padded[:addressSize], dst)
+	addr, ok := netip.AddrFromSlice(padded[:addressSize])
+	if !ok {
+		return tcpip.Route{}, syserr.ErrInvalidArgument
+	}
+	dest = netip.PrefixFrom(addr, int(rtMsg.DstLen)).Masked()
+	if rtMsg.Family == linux.AF_INET && dest.Addr() != addr {
+		return tcpip.Route{}, syserr.ErrInvalidArgument
 	}
 
 	localRoute := tcpip.Route{
