@@ -264,6 +264,9 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 }
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
+//
+// TODO(gvisor.dev/issue/3234): Support mmap. Until then, return ENODEV like
+// Linux for files that don't support it. Some programs read the file instead.
 func (fd *regularFileFD) ConfigureMMap(ctx context.Context, opts *memmap.MMapOpts) error {
-	return linuxerr.ENOSYS
+	return linuxerr.ENODEV
 }
