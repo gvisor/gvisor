@@ -16,10 +16,12 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/limits.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/mman.h>
@@ -51,6 +53,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
 #include "test/util/cleanup.h"
+#include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
@@ -1751,6 +1754,62 @@ TEST_F(OverlayCopyUpTest, FileLocks) {
   rfile.reset();
   EXPECT_THAT(flock(wfile.get(), LOCK_EX | LOCK_NB), SyscallSucceeds());
 }
+
+enum class LowerFile {
+  kTmpfs,
+  // This file has its own readiness, and can be added to an epoll instance.
+  kProcHostname,
+};
+
+class OverlayReadinessTest : public OverlayCopyUpTest,
+                             public ::testing::WithParamInterface<LowerFile> {};
+
+// Overlay regular files are always ready, and cannot be added to an epoll
+// instance, whatever the files in the layers support.
+TEST_P(OverlayReadinessTest, RegularFile) {
+  const std::string name = "hostname";
+  switch (GetParam()) {
+    case LowerFile::kTmpfs:
+      ASSERT_NO_ERRNO(CreateWithContents(LowerPath(name), "data"));
+      break;
+    case LowerFile::kProcHostname:
+      // TODO(gvisor.dev/issue/19021): Unlike Linux, gVisor accepts procfs as
+      // an overlay layer. Use another lower file when it does not.
+      SKIP_IF(!IsRunningOnGvisor());
+      o_.lower = "/proc/sys/kernel";
+      break;
+  }
+  ASSERT_NO_ERRNO(MountOverlay());
+
+  const std::string path = MergedPath(name);
+  const FileDescriptor reader = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+  const FileDescriptor epoll = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  auto expect_default_readiness = [&] {
+    pollfd pfd = {.fd = reader.get(), .events = POLLIN | POLLOUT};
+    ASSERT_THAT(poll(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+    EXPECT_EQ(pfd.revents, POLLIN | POLLOUT);
+    epoll_event event = {.events = EPOLLIN};
+    EXPECT_THAT(epoll_ctl(epoll.get(), EPOLL_CTL_ADD, reader.get(), &event),
+                SyscallFailsWithErrno(EPERM));
+  };
+
+  const std::string upper = UpperPath(name);
+  ASSERT_THAT(Exists(upper), IsPosixErrorOkAndHolds(false));
+  expect_default_readiness();
+
+  const FileDescriptor writer = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_WRONLY));
+  ASSERT_THAT(Exists(upper), IsPosixErrorOkAndHolds(true));
+  expect_default_readiness();
+}
+
+INSTANTIATE_TEST_SUITE_P(LowerFiles, OverlayReadinessTest,
+                         ::testing::Values(LowerFile::kTmpfs,
+                                           LowerFile::kProcHostname),
+                         [](const ::testing::TestParamInfo<LowerFile>& info) {
+                           return info.param == LowerFile::kTmpfs
+                                      ? "Tmpfs"
+                                      : "ProcHostname";
+                         });
 
 // Mapped memory reflects file contents across copy up even when mapped before
 // copy up occurs.
