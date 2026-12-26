@@ -949,8 +949,8 @@ func getExitNotifyParentSeccheckInfo(t *Task) (seccheck.FieldSet, *pb.ExitNotify
 // ExitStatus returns t's exit status, which is only guaranteed to be
 // meaningful if t.ExitState() != TaskExitNone.
 func (t *Task) ExitStatus() linux.WaitStatus {
-	sh := t.tg.signalLock()
-	defer sh.mu.Unlock()
+	t.tg.signalLock()
+	defer t.tg.signalHandlers.mu.Unlock()
 	return t.exitStatus
 }
 
