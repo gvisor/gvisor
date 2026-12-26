@@ -22,6 +22,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sleep"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/hash/jenkins"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -77,8 +78,13 @@ type processorManager struct {
 	ready      []bool
 }
 
-// start creates the packet queues and starts their background workers.
-func (m *processorManager) start(count int, groEnabled bool, dispatcher stack.NetworkDispatcher) {
+// start creates the packet queues and starts their background workers in wg.
+func (m *processorManager) start(
+	count int,
+	groEnabled bool,
+	dispatcher stack.NetworkDispatcher,
+	wg *sync.WaitGroup,
+) {
 	m.processors = make([]processor, count)
 	m.seed = rand.Uint32()
 	m.ready = make([]bool, count)
@@ -92,7 +98,7 @@ func (m *processorManager) start(count int, groEnabled bool, dispatcher stack.Ne
 		p := &workers[i]
 		p.sleeper.AddWaker(&p.packetWaker)
 		p.sleeper.AddWaker(&p.closeWaker)
-		go p.start()
+		wg.Go(p.start) // S/R-SAFE: See endpoint.Attach.
 	}
 }
 

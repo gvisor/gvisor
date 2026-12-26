@@ -320,7 +320,9 @@ func (n *Netgofer) runProxyMode(conf *config.Config) subcommands.ExitStatus {
 		wgMu.Lock()
 		if stopping {
 			wgMu.Unlock()
-			r.Complete(true)
+			// Do not send a RST: nothing waits for this goroutine, so udsFD
+			// can already be closed.
+			r.Complete(false)
 			return
 		}
 		wg.Add(1)
