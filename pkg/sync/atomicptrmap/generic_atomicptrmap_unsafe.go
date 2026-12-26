@@ -112,7 +112,8 @@ type apmShard struct {
 }
 
 type apmShardMutationData struct {
-	dirtyMu  sync.Mutex // serializes slot transitions out of empty
+	dirtyMu sync.Mutex // serializes slot transitions out of empty
+	// +checklocks:dirtyMu
 	dirty    uintptr    // # slots with val != nil
 	count    uintptr    // # slots with val != nil and val != tombstone()
 	rehashMu sync.Mutex // serializes rehashing
