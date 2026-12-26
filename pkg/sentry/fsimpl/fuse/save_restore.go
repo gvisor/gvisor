@@ -60,6 +60,8 @@ func (*lostHostConn) call(context.Context, *Request) (*Response, error) {
 }
 
 // release implements fuseConn.release.
+//
+// +checklocksexclude:lc.conn.mu
 func (lc *lostHostConn) release(ctx context.Context) {
 	// Mirrors hostConnection.release; the host FD is already gone.
 	lc.conn.DecRef(ctx)

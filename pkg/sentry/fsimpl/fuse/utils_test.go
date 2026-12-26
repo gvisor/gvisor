@@ -61,10 +61,7 @@ func newTestConnection(system *testutil.System, maxActiveRequests uint64) (*conn
 		maxActiveRequests: maxActiveRequests,
 	}
 	fuseDev.mu.Lock()
-	conn, err := newFUSEConnection(system.Ctx, fuseDev, &fsopts)
-	if err != nil {
-		return nil, nil, err
-	}
+	conn := newFUSEConnection(system.Ctx, fuseDev, &fsopts)
 	fuseDev.conn = conn
 	fuseDev.mu.Unlock()
 
@@ -88,9 +85,5 @@ func newTestFilesystem(system *testutil.System, fd *vfs.FileDescription, maxActi
 
 	fuseFD.mu.Lock()
 	defer fuseFD.mu.Unlock()
-	fs, err := newFUSEFilesystem(system.Ctx, system.VFS, &FilesystemType{}, fuseFD, 0, &fsopts)
-	if err != nil {
-		return nil, err
-	}
-	return fs, nil
+	return newFUSEFilesystem(system.Ctx, system.VFS, &FilesystemType{}, fuseFD, 0, &fsopts), nil
 }

@@ -187,10 +187,6 @@ type futureResponse struct {
 	// intrReq is the FUSE_INTERRUPT request for this request, if one is
 	// queued in connection.interrupts and has not been read by the server.
 	intrReq *Request
-
-	// buf is a fixed-size buffer for response data. The host connection
-	// path slices data from this buffer to avoid a per-response allocation.
-	buf [linux.FUSE_MIN_READ_BUFFER]byte
 }
 
 // newFutureResponse creates a future response to a FUSE request.

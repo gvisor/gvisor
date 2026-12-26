@@ -16,58 +16,72 @@ package fuse
 
 import (
 	"bytes"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/state"
 )
 
-// newTestHostConnection creates a hostConnection backed by a socketpair.
-// Returns the hostConnection, the server-side FD, and a cleanup function.
-// The connection is pre-initialized and the reader goroutine is started.
-func newTestHostConnection(t *testing.T) (*hostConnection, int, func()) {
+// closeFD closes fd and reports a failure.
+func closeFD(t *testing.T, fd int) {
+	t.Helper()
+	if err := unix.Close(fd); err != nil {
+		t.Errorf("Close(%d): %v", fd, err)
+	}
+}
+
+// newTestHostConnectionPair creates a hostConnection backed by a socketpair,
+// and returns it with the FD of the server. The caller must release the
+// connection. The FD stays open until the end of the test.
+func newTestHostConnectionPair(t *testing.T, maxRead uint32) (*hostConnection, int) {
 	t.Helper()
 
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
 	if err != nil {
 		t.Fatalf("Socketpair: %v", err)
 	}
+	t.Cleanup(func() { closeFD(t, fds[1]) })
 
-	fsopts := filesystemOptions{
+	conn := newFUSEConnectionOpts(&filesystemOptions{
 		maxActiveRequests: maxActiveRequestsDefault,
-		maxRead:           4096,
-	}
-	conn, err := newFUSEConnectionOpts(&fsopts)
-	if err != nil {
-		unix.Close(fds[0])
-		unix.Close(fds[1])
-		t.Fatalf("newFUSEConnectionOpts: %v", err)
-	}
+		maxRead:           maxRead,
+	})
+	return newHostConnection(conn, int32(fds[0])), fds[1]
+}
 
+// newTestHostConnection returns a hostConnection that is initialized and has a
+// reader goroutine, and the FD of the server. Both are released at the end of
+// the test.
+func newTestHostConnection(t *testing.T) (*hostConnection, int) {
+	t.Helper()
+
+	hc, serverFD := newTestHostConnectionPair(t, 4096)
+	conn := hc.conn
 	conn.setInitialized()
 	conn.mu.Lock()
 	conn.connInitSuccess = true
 	conn.maxWrite = 4096
 	conn.mu.Unlock()
 
-	hc := newHostConnection(conn, int32(fds[0]))
 	hc.startReader()
-
-	cleanup := func() {
-		unix.Shutdown(fds[1], unix.SHUT_RDWR)
-		unix.Shutdown(fds[0], unix.SHUT_RDWR)
-		unix.Close(fds[0])
-		unix.Close(fds[1])
-	}
-	return hc, fds[1], cleanup
+	t.Cleanup(func() { hc.release(context.Background()) })
+	return hc, serverFD
 }
 
 // echoServer reads one FUSE request from serverFD and echoes the payload
@@ -151,8 +165,7 @@ func TestHostConnectionCall(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
 
-	hc, serverFD, cleanup := newTestHostConnection(t)
-	defer cleanup()
+	hc, serverFD := newTestHostConnection(t)
 
 	done := make(chan struct{})
 	go echoServer(t, serverFD, done)
@@ -188,24 +201,8 @@ func TestHostConnectionInit(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
 
-	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
-	if err != nil {
-		t.Fatalf("Socketpair: %v", err)
-	}
-	defer unix.Close(fds[1])
-	defer unix.Close(fds[0])
-	defer unix.Shutdown(fds[0], unix.SHUT_RDWR)
-	defer unix.Shutdown(fds[1], unix.SHUT_RDWR)
-
-	fsopts := filesystemOptions{
-		maxActiveRequests: maxActiveRequestsDefault,
-		maxRead:           4096,
-	}
-	conn, err := newFUSEConnectionOpts(&fsopts)
-	if err != nil {
-		t.Fatalf("newFUSEConnectionOpts: %v", err)
-	}
-	hc := newHostConnection(conn, int32(fds[0]))
+	hc, serverFD := newTestHostConnectionPair(t, 4096)
+	defer hc.release(s.Ctx)
 
 	const testMaxWrite uint32 = 65536
 
@@ -214,7 +211,7 @@ func TestHostConnectionInit(t *testing.T) {
 		defer close(done)
 
 		buf := make([]byte, linux.FUSE_MIN_READ_BUFFER)
-		n, err := unix.Read(fds[1], buf)
+		n, err := unix.Read(serverFD, buf)
 		if err != nil {
 			t.Errorf("server Read: %v", err)
 			return
@@ -244,7 +241,7 @@ func TestHostConnectionInit(t *testing.T) {
 		respHdr.MarshalUnsafe(respBuf[:linux.SizeOfFUSEHeaderOut])
 		initOut.MarshalUnsafe(respBuf[linux.SizeOfFUSEHeaderOut:])
 
-		if _, err := unix.Write(fds[1], respBuf); err != nil {
+		if _, err := unix.Write(serverFD, respBuf); err != nil {
 			t.Errorf("server Write: %v", err)
 		}
 	}()
@@ -256,6 +253,7 @@ func TestHostConnectionInit(t *testing.T) {
 
 	<-done
 
+	conn := hc.conn
 	if !conn.isInitialized() {
 		t.Fatal("connection not initialized after InitSend")
 	}
@@ -274,8 +272,7 @@ func TestHostConnectionCallAsync(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
 
-	hc, serverFD, cleanup := newTestHostConnection(t)
-	defer cleanup()
+	hc, serverFD := newTestHostConnection(t)
 
 	done := make(chan struct{})
 	go echoServerN(t, serverFD, 2, done)
@@ -315,8 +312,7 @@ func TestHostConnectionConcurrent(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
 
-	hc, serverFD, cleanup := newTestHostConnection(t)
-	defer cleanup()
+	hc, serverFD := newTestHostConnection(t)
 
 	const numRequests = 10
 
@@ -372,8 +368,7 @@ func TestHostConnectionNotConnected(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
 
-	hc, _, cleanup := newTestHostConnection(t)
-	defer cleanup()
+	hc, _ := newTestHostConnection(t)
 
 	// Disconnect the connection.
 	hc.conn.mu.Lock()
@@ -388,6 +383,278 @@ func TestHostConnectionNotConnected(t *testing.T) {
 	if !linuxerr.Equals(linuxerr.ENOTCONN, err) {
 		t.Fatalf("expected ENOTCONN, got %v", err)
 	}
+}
+
+// TestHostConnectionReleaseWaitsForReader verifies that release returns after
+// the reader goroutine, which reads from an FD number that can be reused.
+func TestHostConnectionReleaseWaitsForReader(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	hc, _ := newTestHostConnectionPair(t, 4096)
+	hc.startReader()
+
+	// Keep a reference, so that release does not abort the request. The reader
+	// aborts it before it returns.
+	hc.conn.IncRef()
+	defer hc.conn.DecRef(s.Ctx)
+	_, fut := registerOutstandingRequest(hc.conn, auth.CredentialsFromContext(s.Ctx))
+
+	hc.release(s.Ctx)
+	select {
+	case <-fut.ch:
+	default:
+		t.Error("release returned before the reader goroutine")
+	}
+}
+
+// writeReply writes a reply to serverFD. The header contains hdrLen, which can
+// be different from the length of the reply.
+func writeReply(t *testing.T, serverFD int, unique linux.FUSEOpID, hdrLen uint32, payload []byte) {
+	t.Helper()
+	hdr := linux.FUSEHeaderOut{Len: hdrLen, Unique: unique}
+	buf := make([]byte, linux.SizeOfFUSEHeaderOut)
+	hdr.MarshalUnsafe(buf)
+	if _, err := unix.Write(serverFD, append(buf, payload...)); err != nil {
+		t.Errorf("server Write: %v", err)
+	}
+}
+
+// nextDevMinor returns the device minor number that the next mount gets.
+func nextDevMinor(t *testing.T, vfsObj *vfs.VirtualFilesystem) uint32 {
+	t.Helper()
+	minor, err := vfsObj.GetAnonBlockDevMinor()
+	if err != nil {
+		t.Fatalf("GetAnonBlockDevMinor: %v", err)
+	}
+	vfsObj.PutAnonBlockDevMinor(minor)
+	return minor
+}
+
+// invalidReplyLengths returns header lengths that do not agree with a reply
+// that has a payload of payloadLen bytes.
+func invalidReplyLengths(payloadLen int) []uint32 {
+	return []uint32{
+		0,
+		linux.SizeOfFUSEHeaderOut - 1,
+		linux.SizeOfFUSEHeaderOut + uint32(payloadLen) + 1,
+		1 << 30,
+		math.MaxUint32,
+	}
+}
+
+func TestHostConnectionInvalidReplyLength(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	payload := make([]byte, (*primitive.Uint32)(nil).SizeBytes())
+	for _, hdrLen := range invalidReplyLengths(len(payload)) {
+		t.Run(fmt.Sprint(hdrLen), func(t *testing.T) {
+			hc, serverFD := newTestHostConnection(t)
+			var arg primitive.Uint32
+			req := hc.conn.NewRequest(auth.CredentialsFromContext(s.Ctx), 1, 1, echoTestOpcode, &arg)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				buf := make([]byte, linux.FUSE_MIN_READ_BUFFER)
+				if _, err := unix.Read(serverFD, buf); err != nil {
+					t.Errorf("server Read: %v", err)
+				}
+				// A message without a header does not end the connection.
+				if _, err := unix.Write(serverFD, []byte{0}); err != nil {
+					t.Errorf("server Write: %v", err)
+				}
+				writeReply(t, serverFD, req.id, hdrLen, payload)
+			}()
+
+			resp, err := hc.Call(s.Ctx, req)
+			<-done
+			if err != nil {
+				t.Fatalf("Call: %v", err)
+			}
+			if err := resp.Error(); !linuxerr.Equals(linuxerr.EIO, err) {
+				t.Errorf("got reply error %v, want %v", err, linuxerr.EIO)
+			}
+			if got := resp.DataLen(); got != 0 {
+				t.Errorf("got a payload of %d bytes, want none", got)
+			}
+		})
+	}
+}
+
+// TestHostConnectionServerStops verifies that requests fail after the server
+// stops sending replies, also if it still accepts requests.
+func TestHostConnectionServerStops(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	creds := auth.CredentialsFromContext(s.Ctx)
+
+	hc, serverFD := newTestHostConnection(t)
+	_, fut := registerOutstandingRequest(hc.conn, creds)
+	if err := unix.Shutdown(serverFD, unix.SHUT_WR); err != nil {
+		t.Fatalf("server Shutdown: %v", err)
+	}
+	<-fut.ch
+	if got, want := fut.hdr.Error, -int32(unix.ECONNABORTED); got != want {
+		t.Errorf("got error %d for the outstanding request, want %d", got, want)
+	}
+
+	var arg primitive.Uint32
+	if _, err := hc.Call(s.Ctx, hc.conn.NewRequest(creds, 1, 1, echoTestOpcode, &arg)); !linuxerr.Equals(linuxerr.ENOTCONN, err) {
+		t.Errorf("Call: got error %v, want %v", err, linuxerr.ENOTCONN)
+	}
+}
+
+// TestHostFDMountFailure verifies that a mount that fails releases its
+// resources and does not stop the sandbox.
+func TestHostFDMountFailure(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+	k := kernel.KernelFromContext(s.Ctx)
+	tc := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+	task, err := testutil.CreateTask(s.Ctx, "fuse-client", tc, s.MntNs, s.Root, s.Root)
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	socketpair := func(sockType int) func(t *testing.T) [2]int {
+		return func(t *testing.T) [2]int {
+			fds, err := unix.Socketpair(unix.AF_UNIX, sockType, 0)
+			if err != nil {
+				t.Fatalf("Socketpair: %v", err)
+			}
+			return fds
+		}
+	}
+	type testCase struct {
+		name string
+		fds  func(t *testing.T) [2]int
+		// serve handles FUSE_INIT if it is not nil.
+		serve func(t *testing.T, serverFD int, id linux.FUSEOpID)
+		want  *errors.Error
+	}
+	tests := []testCase{
+		{name: "stream socket", fds: socketpair(unix.SOCK_STREAM), want: linuxerr.EINVAL},
+		{name: "datagram socket", fds: socketpair(unix.SOCK_DGRAM), want: linuxerr.EINVAL},
+		{
+			name: "pipe",
+			fds: func(t *testing.T) (fds [2]int) {
+				if err := unix.Pipe(fds[:]); err != nil {
+					t.Fatalf("Pipe: %v", err)
+				}
+				return fds
+			},
+			want: linuxerr.EINVAL,
+		},
+		{
+			name: "short reply",
+			fds:  socketpair(unix.SOCK_SEQPACKET),
+			serve: func(t *testing.T, serverFD int, _ linux.FUSEOpID) {
+				if _, err := unix.Write(serverFD, []byte{0}); err != nil {
+					t.Errorf("server Write: %v", err)
+				}
+			},
+			want: linuxerr.EIO,
+		},
+		{
+			name: "reply to another request",
+			fds:  socketpair(unix.SOCK_SEQPACKET),
+			serve: func(t *testing.T, serverFD int, id linux.FUSEOpID) {
+				size := (*linux.FUSEInitOut)(nil).SizeBytes()
+				writeReply(t, serverFD, id+1, linux.SizeOfFUSEHeaderOut+uint32(size), make([]byte, size))
+			},
+			want: linuxerr.EIO,
+		},
+	}
+	payload := make([]byte, (*linux.FUSEInitOut)(nil).SizeBytes())
+	for _, hdrLen := range invalidReplyLengths(len(payload)) {
+		tests = append(tests, testCase{
+			name: fmt.Sprintf("reply length %d", hdrLen),
+			fds:  socketpair(unix.SOCK_SEQPACKET),
+			serve: func(t *testing.T, serverFD int, id linux.FUSEOpID) {
+				writeReply(t, serverFD, id, hdrLen, payload)
+			},
+			want: linuxerr.EIO,
+		})
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			fds := test.fds(t)
+			defer closeFD(t, fds[0])
+			defer closeFD(t, fds[1])
+
+			minor := nextDevMinor(t, s.VFS)
+			openFDs := countFDs(t, fds[0])
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if test.serve == nil {
+					return
+				}
+				buf := make([]byte, linux.FUSE_MIN_READ_BUFFER)
+				if _, err := unix.Read(fds[1], buf); err != nil {
+					t.Errorf("server Read: %v", err)
+					return
+				}
+				var hdr linux.FUSEHeaderIn
+				hdr.UnmarshalUnsafe(buf[:linux.SizeOfFUSEHeaderIn])
+				test.serve(t, fds[1], hdr.Unique)
+			}()
+
+			opts := &filesystemOptions{maxActiveRequests: maxActiveRequestsDefault, maxRead: 4096}
+			_, _, err := FilesystemType{}.getFilesystemHostFD(s.Ctx, s.VFS, auth.CredentialsFromContext(s.Ctx), task, int32(fds[0]), opts)
+			<-done
+			if !linuxerr.Equals(test.want, err) {
+				t.Errorf("getFilesystemHostFD: got error %v, want %v", err, test.want)
+			}
+			if got := countFDs(t, fds[0]); got != openFDs {
+				t.Errorf("got %d FDs for the host file after the failure, want %d", got, openFDs)
+			}
+			if got := nextDevMinor(t, s.VFS); got != minor {
+				t.Errorf("got next device minor number %d after the failure, want %d", got, minor)
+			}
+		})
+	}
+}
+
+// TestMountInvalidOptions verifies that a mount with invalid options does not
+// use up a device minor number.
+func TestMountInvalidOptions(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	minor := nextDevMinor(t, s.VFS)
+	_, _, err := FilesystemType{}.GetFilesystem(s.Ctx, s.VFS, auth.CredentialsFromContext(s.Ctx), "", vfs.GetFilesystemOptions{})
+	if !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("GetFilesystem: got error %v, want %v", err, linuxerr.EINVAL)
+	}
+	if got := nextDevMinor(t, s.VFS); got != minor {
+		t.Errorf("got next device minor number %d after the failure, want %d", got, minor)
+	}
+}
+
+// countFDs returns the number of FDs in this process that refer to the same
+// file as fd.
+func countFDs(t *testing.T, fd int) int {
+	t.Helper()
+	const fdDir = "/proc/self/fd"
+	want, err := os.Readlink(filepath.Join(fdDir, strconv.Itoa(fd)))
+	if err != nil {
+		t.Fatalf("Readlink: %v", err)
+	}
+	entries, err := os.ReadDir(fdDir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	count := 0
+	for _, entry := range entries {
+		// The FD that ReadDir used is closed, so an error is expected.
+		if got, err := os.Readlink(filepath.Join(fdDir, entry.Name())); err == nil && got == want {
+			count++
+		}
+	}
+	return count
 }
 
 // registerOutstandingRequest registers a request on conn as if it had been
@@ -411,8 +678,7 @@ func TestHostConnectionAbortedOnSave(t *testing.T) {
 	defer s.Destroy()
 	creds := auth.CredentialsFromContext(s.Ctx)
 
-	hc, serverFD, cleanup := newTestHostConnection(t)
-	defer cleanup()
+	hc, serverFD := newTestHostConnection(t)
 	conn := hc.conn
 	conn.hostTransport = true
 	id1, fut1 := registerOutstandingRequest(conn, creds)

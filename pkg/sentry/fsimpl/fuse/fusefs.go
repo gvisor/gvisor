@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
@@ -113,11 +114,6 @@ func (FilesystemType) Release(ctx context.Context) {}
 
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
 func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
-	devMinor, err := vfsObj.GetAnonBlockDevMinor()
-	if err != nil {
-		return nil, nil, err
-	}
-
 	fsopts, fd, err := parseOptions(ctx, creds, opts.Data)
 	if err != nil {
 		return nil, nil, err
@@ -136,16 +132,12 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	defer fuseFDGeneric.DecRef(ctx)
 	fuseFD, ok := fuseFDGeneric.Impl().(*DeviceFD)
 	if ok {
-		return fsType.getFilesystemDeviceFD(ctx, vfsObj, creds, kernelTask, fuseFD, devMinor, fsopts)
+		return fsType.getFilesystemDeviceFD(ctx, vfsObj, creds, kernelTask, fuseFD, fsopts)
 	}
 
-	// Check if this is a host FD. Try the file description first (for
-	// regular files, pipes), then the dentry inode (for sockets, which
-	// have a different file description type but the same host inode).
+	// Check if this is a host FD.
 	rawHostFD := -1
-	if hfd, ok := fuseFDGeneric.Impl().(vfs.HostFDProvider); ok {
-		rawHostFD = hfd.HostFD()
-	} else if d := fuseFDGeneric.Dentry(); d != nil {
+	if d := fuseFDGeneric.Dentry(); d != nil {
 		if kd, ok := d.Impl().(*kernfs.Dentry); ok {
 			if hfd, ok := kd.Inode().(vfs.HostFDProvider); ok {
 				rawHostFD = hfd.HostFD()
@@ -157,20 +149,27 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		return nil, nil, linuxerr.EINVAL
 	}
 
-	return fsType.getFilesystemHostFD(ctx, vfsObj, creds, kernelTask, int32(rawHostFD), devMinor, fsopts)
+	return fsType.getFilesystemHostFD(ctx, vfsObj, creds, kernelTask, int32(rawHostFD), fsopts)
 }
 
 // getFilesystemDeviceFD creates a FUSE filesystem backed by an in-sandbox
 // /dev/fuse DeviceFD.
-func (fsType FilesystemType) getFilesystemDeviceFD(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, kernelTask *kernel.Task, fuseFD *DeviceFD, devMinor uint32, fsopts *filesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
-	fuseFD.mu.Lock()
-	needsInit := fuseFD.conn == nil
-	fs, err := newFUSEFilesystem(ctx, vfsObj, &fsType, fuseFD, devMinor, fsopts)
+func (fsType FilesystemType) getFilesystemDeviceFD(
+	ctx context.Context,
+	vfsObj *vfs.VirtualFilesystem,
+	creds *auth.Credentials,
+	kernelTask *kernel.Task,
+	fuseFD *DeviceFD,
+	fsopts *filesystemOptions,
+) (*vfs.Filesystem, *vfs.Dentry, error) {
+	devMinor, err := vfsObj.GetAnonBlockDevMinor()
 	if err != nil {
-		log.Warningf("%s.NewFUSEFilesystem: failed with error: %v", fsType.Name(), err)
-		fuseFD.mu.Unlock()
 		return nil, nil, err
 	}
+	fuseFD.mu.Lock()
+	needsInit := fuseFD.conn == nil
+	// fs owns devMinor.
+	fs := newFUSEFilesystem(ctx, vfsObj, &fsType, fuseFD, devMinor, fsopts)
 	fuseFD.mu.Unlock()
 
 	// Send a FUSE_INIT request to the FUSE daemon server before returning.
@@ -178,6 +177,7 @@ func (fsType FilesystemType) getFilesystemDeviceFD(ctx context.Context, vfsObj *
 	if needsInit {
 		if err := fs.conn.InitSend(creds, uint32(kernelTask.ThreadID())); err != nil {
 			log.Warningf("%s.InitSend: failed with error: %v", fsType.Name(), err)
+			fs.VFSFilesystem().DecRef(ctx)
 			return nil, nil, err
 		}
 	}
@@ -188,7 +188,29 @@ func (fsType FilesystemType) getFilesystemDeviceFD(ctx context.Context, vfsObj *
 
 // getFilesystemHostFD creates a FUSE filesystem that communicates with a FUSE
 // server running on the host via a host file descriptor.
-func (fsType FilesystemType) getFilesystemHostFD(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, kernelTask *kernel.Task, hostFD int32, devMinor uint32, fsopts *filesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
+func (fsType FilesystemType) getFilesystemHostFD(
+	ctx context.Context,
+	vfsObj *vfs.VirtualFilesystem,
+	creds *auth.Credentials,
+	kernelTask *kernel.Task,
+	hostFD int32,
+	fsopts *filesystemOptions,
+) (*vfs.Filesystem, *vfs.Dentry, error) {
+	// Each request and reply is one message, and hostConnection.release uses
+	// shutdown(2) to wake a blocked read(2). The host import path refuses
+	// sockets that are not Unix domain sockets.
+	if sockType, err := unix.GetsockoptInt(int(hostFD), unix.SOL_SOCKET, unix.SO_TYPE); err != nil || sockType != unix.SOCK_SEQPACKET {
+		log.Warningf("%s.getFilesystemHostFD: host FD is not a SOCK_SEQPACKET socket: type %d, error %v", fsType.Name(), sockType, err)
+		return nil, nil, linuxerr.EINVAL
+	}
+
+	devMinor, err := vfsObj.GetAnonBlockDevMinor()
+	if err != nil {
+		return nil, nil, err
+	}
+	cu := cleanup.Make(func() { vfsObj.PutAnonBlockDevMinor(devMinor) })
+	defer cu.Clean()
+
 	// Dup the host FD so that the FUSE connection owns its own copy.
 	// The original may be shared with or closed by the host import path
 	// (e.g. socket endpoints take ownership of the FD).
@@ -197,22 +219,20 @@ func (fsType FilesystemType) getFilesystemHostFD(ctx context.Context, vfsObj *vf
 		log.Warningf("%s.getFilesystemHostFD: dup failed: %v", fsType.Name(), err)
 		return nil, nil, err
 	}
+	cu.Add(func() {
+		if err := unix.Close(dupFD); err != nil {
+			log.Warningf("%s.getFilesystemHostFD: close failed: %v", fsType.Name(), err)
+		}
+	})
 	// The host import path sets the FD to non-blocking for epoll-based I/O.
 	// The FUSE passthrough connection uses synchronous blocking I/O, so
 	// clear the non-blocking flag.
 	if err := unix.SetNonblock(dupFD, false); err != nil {
-		unix.Close(dupFD)
 		log.Warningf("%s.getFilesystemHostFD: SetNonblock failed: %v", fsType.Name(), err)
 		return nil, nil, err
 	}
 
-	conn, err := newFUSEConnectionOpts(fsopts)
-	if err != nil {
-		unix.Close(dupFD)
-		log.Warningf("%s.getFilesystemHostFD: newFUSEConnection failed: %v", fsType.Name(), err)
-		return nil, nil, err
-	}
-
+	conn := newFUSEConnectionOpts(fsopts)
 	hostConn := newHostConnection(conn, int32(dupFD))
 	conn.fuseConn = hostConn
 	conn.hostTransport = true
@@ -225,11 +245,14 @@ func (fsType FilesystemType) getFilesystemHostFD(ctx context.Context, vfsObj *vf
 	}
 	fs.LookupBeforeCreate = true
 	fs.VFSFilesystem().Init(vfsObj, &fsType, fs)
+	// fs owns devMinor, and dupFD through conn.
+	cu.Release()
 
 	rootUserNs := kernel.KernelFromContext(ctx).RootUserNamespace()
 	hasSysAdmin := creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, rootUserNs)
 	if err := hostConn.InitSend(creds, uint32(kernelTask.ThreadID()), hasSysAdmin); err != nil {
 		log.Warningf("%s.getFilesystemHostFD: InitSend failed: %v", fsType.Name(), err)
+		fs.VFSFilesystem().DecRef(ctx)
 		return nil, nil, err
 	}
 
@@ -349,14 +372,16 @@ func parseOptions(ctx context.Context, creds *auth.Credentials, data string) (*f
 
 // newFUSEFilesystem creates a new FUSE filesystem.
 // +checklocks:fuseFD.mu
-func newFUSEFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsType *FilesystemType, fuseFD *DeviceFD, devMinor uint32, opts *filesystemOptions) (*filesystem, error) {
+func newFUSEFilesystem(
+	ctx context.Context,
+	vfsObj *vfs.VirtualFilesystem,
+	fsType *FilesystemType,
+	fuseFD *DeviceFD,
+	devMinor uint32,
+	opts *filesystemOptions,
+) *filesystem {
 	if fuseFD.conn == nil {
-		conn, err := newFUSEConnection(ctx, fuseFD, opts)
-		if err != nil {
-			log.Warningf("fuse.NewFUSEFilesystem: NewFUSEConnection failed with error: %v", err)
-			return nil, linuxerr.EINVAL
-		}
-		fuseFD.conn = conn
+		fuseFD.conn = newFUSEConnection(ctx, fuseFD, opts)
 	}
 
 	fs := &filesystem{
@@ -367,7 +392,7 @@ func newFUSEFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsTyp
 	}
 	fs.LookupBeforeCreate = true
 	fs.VFSFilesystem().Init(vfsObj, fsType, fs)
-	return fs, nil
+	return fs
 }
 
 // Release implements vfs.FilesystemImpl.Release.
