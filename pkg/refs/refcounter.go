@@ -128,6 +128,8 @@ type stackKey [maxStackFrames]fileLine
 
 var stackCache = struct {
 	sync.Mutex
+
+	// +checklocks:Mutex
 	entries map[stackKey][]uintptr
 }{entries: map[stackKey][]uintptr{}}
 
