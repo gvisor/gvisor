@@ -643,7 +643,7 @@ func (r *restorer) restore(l *Loader) error {
 				return fmt.Errorf("unable to find container root process with CID %q, processes: %v", cid, l.processes)
 			}
 			proc.tg = tg
-			l.restoreNamespacePathsLocked(proc, specsByCID[cid], cid == l.root.cid)
+			l.restoreNamespacePathsLocked(cid, proc, specsByCID[cid], cid == l.root.cid)
 		}
 	}
 
@@ -697,11 +697,14 @@ func (r *restorer) restore(l *Loader) error {
 // namespaces of the restored container proc by path.
 //
 // +checklocks:l.mu
-func (l *Loader) restoreNamespacePathsLocked(proc *execProcess, spec *specs.Spec, isRoot bool) {
+func (l *Loader) restoreNamespacePathsLocked(cid string, proc *execProcess, spec *specs.Spec, isRoot bool) {
 	if ns, ok := specutils.GetNS(specs.PIDNamespace, spec); ok && !isRoot && proc.pidns == nil {
 		proc.pidnsPath = ns.Path
 		proc.pidns = proc.tg.PIDNamespace()
 		proc.pidns.IncRef()
+	}
+	if !isRoot && specutils.AnnotationToBool(spec, specutils.AnnotationRetainMountNamespace) {
+		l.retainMountNamespace(cid, proc.tg)
 	}
 	if ns, ok := specutils.GetNS(specs.CgroupNamespace, spec); ok {
 		proc.cgroupnsPath = ns.Path
@@ -972,6 +975,13 @@ func (l *Loader) saveWithOpts(saveOpts *state.SaveOpts, execOpts *controlapi.Sav
 	if err := l.setTPUDeviceRemapMetadata(saveOpts); err != nil {
 		return err
 	}
+
+	if err := l.checkRetainedMountNamespacesForSave(); err != nil {
+		return err
+	}
+
+	saveOpts.BeforeSave = l.beforeSaveMountNamespaces
+	saveOpts.AfterSave = l.afterSaveMountNamespaces
 
 	defer l.stopIfKilled()
 	return control.Save(l.k, l.watchdog, saveOpts, execOpts)

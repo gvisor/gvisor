@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -114,6 +116,10 @@ func testSpec() *specs.Spec {
 // sandbox side of the connection, and a function that when called will stop the
 // gofer.
 func startGofer(root string, conf *config.Config) (int, func(), error) {
+	return startGoferWithReadonly(root, conf, true)
+}
+
+func startGoferWithReadonly(root string, conf *config.Config, readonly bool) (int, func(), error) {
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return 0, nil, err
@@ -132,7 +138,7 @@ func startGofer(root string, conf *config.Config) (int, func(), error) {
 		HostFifo:           conf.HostFifo,
 		DonateMountPointFD: conf.DirectFS,
 	})
-	c, err := server.CreateConnection(socket, root, fsgofer.ConnectionOpts(true), connImpl)
+	c, err := server.CreateConnection(socket, root, fsgofer.ConnectionOpts(readonly), connImpl)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -173,16 +179,23 @@ func createLoaderWithArgs(conf *config.Config, spec *specs.Spec, setArgs func(*A
 	defer cu.Clean()
 	defer errCu.Clean()
 	errCu.Add(func() { unix.Close(fd) })
-	goferRoots := []string{spec.Root.Path}
+	type goferRootSpec struct {
+		path     string
+		readonly bool
+	}
+	goferRoots := []goferRootSpec{{path: spec.Root.Path, readonly: spec.Root.Readonly}}
 	for _, m := range spec.Mounts {
 		if specutils.HasMountConfig(m) {
-			goferRoots = append(goferRoots, m.Source)
+			goferRoots = append(goferRoots, goferRootSpec{
+				path:     m.Source,
+				readonly: !slices.Contains(m.Options, "rw"),
+			})
 		}
 	}
 	for _, goferRoot := range goferRoots {
-		sandEnd, stopGofer, err := startGofer(goferRoot, conf)
+		sandEnd, stopGofer, err := startGoferWithReadonly(goferRoot.path, conf, goferRoot.readonly)
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to start gofer for %q: %w", goferRoot, err)
+			return nil, nil, fmt.Errorf("failed to start gofer for %q: %w", goferRoot.path, err)
 		}
 		cu.Add(stopGofer)
 		errCu.Add(func() { unix.Close(sandEnd) })
@@ -3661,4 +3674,529 @@ func TestRestoreTakesFDParkingSocket(t *testing.T) {
 	expectOpen(t, r)
 	unix.Close(fds[1])
 	expectEOF(t, r)
+}
+
+func TestBeforeSaveMountNamespaces(t *testing.T) {
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "60"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader() failed: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	startRes := make(chan error, 1)
+	go func() {
+		startRes <- <-l.ctrl.manager.startResultChan
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("l.Run() failed: %v", err)
+	}
+	if err := <-startRes; err != nil {
+		t.Fatalf("startResultChan = %v, want nil", err)
+	}
+
+	paused := false
+	defer func() {
+		if paused {
+			l.k.Unpause()
+		}
+		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.WaitExit()
+	}()
+
+	l.k.Pause()
+	paused = true
+
+	ctx := l.k.SupervisorContext()
+	tg := l.k.GlobalInit()
+	origMntns := acquireThreadGroupMountNamespace(tg)
+	if origMntns == nil {
+		t.Fatalf("acquireThreadGroupMountNamespace(GlobalInit) = nil, want non-nil")
+	}
+	defer origMntns.DecRef(ctx)
+	l.retainMountNamespace("consistent", tg)
+
+	// An in-flight fallback control operation holding a retained mount namespace
+	// reference must cause checkpointing to fail (in both preflight and
+	// beforeSaveMountNamespaces) without dropping Loader's reference, and
+	// checkpointing must succeed once that fallback reference is released.
+	inFlightMntns, releaseInFlight, err := l.mountNamespaceForContainer("consistent")
+	if err != nil {
+		t.Fatalf("mountNamespaceForContainer(consistent) failed: %v", err)
+	}
+	if inFlightMntns != origMntns {
+		t.Errorf("mountNamespaceForContainer(consistent) = %p, want %p", inFlightMntns, origMntns)
+	}
+	if err := l.checkRetainedMountNamespacesForSave(); err == nil {
+		t.Fatalf("checkRetainedMountNamespacesForSave() with active fallback use succeeded, want error")
+	}
+	if err := l.beforeSaveMountNamespaces(); err == nil {
+		t.Fatalf("beforeSaveMountNamespaces() with active fallback use succeeded, want error")
+	}
+	releaseInFlight()
+	// Releasing twice must be a safe no-op.
+	releaseInFlight()
+	if err := l.checkRetainedMountNamespacesForSave(); err != nil {
+		t.Fatalf("checkRetainedMountNamespacesForSave() after fallback release failed: %v", err)
+	}
+
+	// When all live tasks in the thread group hold the retained mount namespace,
+	// beforeSaveMountNamespaces succeeds, concurrent retainMountNamespace calls
+	// during the save window do not acquire a reference, and
+	// afterSaveMountNamespaces(true) re-acquires references for both entries.
+	if err := l.beforeSaveMountNamespaces(); err != nil {
+		t.Fatalf("beforeSaveMountNamespaces() with consistent mount namespace failed: %v", err)
+	}
+	l.retainMountNamespace("concurrent", tg)
+	if _, release, err := l.mountNamespaceForContainer("concurrent"); err == nil {
+		release()
+		t.Fatalf("mountNamespaceForContainer(concurrent) during save window succeeded, want error")
+	}
+	l.afterSaveMountNamespaces(true)
+	for _, cid := range []string{"consistent", "concurrent"} {
+		got, release, err := l.mountNamespaceForContainer(cid)
+		if err != nil {
+			t.Fatalf("mountNamespaceForContainer(%s) after resume failed: %v", cid, err)
+		}
+		release()
+		if got != origMntns {
+			t.Errorf("mountNamespaceForContainer(%s) = %p, want %p", cid, got, origMntns)
+		}
+	}
+
+	// Simulate a task that moved to a different mount namespace via
+	// unshare(CLONE_NEWNS): retainedMntns holds the sole reference to otherMntns
+	// while tg's live task holds origMntns.
+	otherMntns, err := l.k.VFS().NewMountNamespace(ctx, auth.NewRootCredentials(l.k.RootUserNamespace()), "rootfs", "tmpfs", &vfs.MountOptions{}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace() failed: %v", err)
+	}
+	l.retainedMntnsMu.Lock()
+	l.retainedMntns["unshared"] = &retainedMountNamespace{
+		tg:    tg,
+		mntns: otherMntns,
+	}
+	l.retainedMntnsMu.Unlock()
+
+	if err := l.beforeSaveMountNamespaces(); err == nil {
+		t.Fatalf("beforeSaveMountNamespaces() with unshared mount namespace succeeded, want error")
+	}
+
+	// Aborting beforeSaveMountNamespaces must not drop or destroy either
+	// retained mount namespace.
+	gotOther, releaseOther, err := l.mountNamespaceForContainer("unshared")
+	if err != nil {
+		t.Fatalf("mountNamespaceForContainer(unshared) after rejected save failed: %v", err)
+	}
+	if gotOther != otherMntns {
+		t.Errorf("mountNamespaceForContainer(unshared) = %p, want %p", gotOther, otherMntns)
+	}
+	releaseOther()
+
+	gotOrigAfterFail, releaseOrigAfterFail, err := l.mountNamespaceForContainer("consistent")
+	if err != nil {
+		t.Fatalf("mountNamespaceForContainer(consistent) after rejected save failed: %v", err)
+	}
+	if gotOrigAfterFail != origMntns {
+		t.Errorf("mountNamespaceForContainer(consistent) after rejected save = %p, want %p", gotOrigAfterFail, origMntns)
+	}
+	releaseOrigAfterFail()
+
+	l.releaseRetainedMountNamespace(ctx, "unshared")
+	if _, release, err := l.mountNamespaceForContainer("unshared"); err == nil {
+		release()
+		t.Errorf("mountNamespaceForContainer(unshared) after release succeeded, want error")
+	}
+}
+
+func TestSaveBeforeSaveFailureDefersResumeHookAcrossPause(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		withPrevConfig bool
+		operatorPauses int
+	}{
+		{
+			name:           "first_checkpoint_nested_pause",
+			withPrevConfig: false,
+			operatorPauses: 2,
+		},
+		{
+			name:           "restores_previous_config",
+			withPrevConfig: true,
+			operatorPauses: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hookDir := t.TempDir()
+			if err := os.Chmod(hookDir, 0777); err != nil {
+				t.Fatalf("os.Chmod(%q) failed: %v", hookDir, err)
+			}
+			hookLog := filepath.Join(hookDir, "hook.log")
+			if err := os.WriteFile(hookLog, nil, 0666); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", hookLog, err)
+			}
+			if err := os.Chmod(hookLog, 0666); err != nil {
+				t.Fatalf("os.Chmod(%q) failed: %v", hookLog, err)
+			}
+			hookPath := filepath.Join(hookDir, "hook.sh")
+			hookScript := "#!/bin/sh\necho \"${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}\" >> /mnt/hook.log\n"
+			if err := os.WriteFile(hookPath, []byte(hookScript), 0777); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", hookPath, err)
+			}
+			if err := os.Chmod(hookPath, 0777); err != nil {
+				t.Fatalf("os.Chmod(%q) failed: %v", hookPath, err)
+			}
+
+			conf := testConfig()
+			conf.FileAccessMounts = config.FileAccessShared
+			spec := testSpec()
+			spec.Process.Args = []string{"/bin/sleep", "60"}
+			spec.Mounts = append(spec.Mounts, specs.Mount{
+				Source:      hookDir,
+				Destination: "/mnt",
+				Type:        "bind",
+				Options:     []string{"rw"},
+			})
+
+			l, cleanup, err := createLoader(conf, spec)
+			if err != nil {
+				t.Fatalf("createLoader() failed: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			startRes := make(chan error, 1)
+			go func() {
+				startRes <- <-l.ctrl.manager.startResultChan
+			}()
+			if err := l.Run(); err != nil {
+				t.Fatalf("l.Run() failed: %v", err)
+			}
+			if err := <-startRes; err != nil {
+				t.Fatalf("startResultChan = %v, want nil", err)
+			}
+			defer func() {
+				for l.k.IsPaused() {
+					l.k.Unpause()
+				}
+				l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+				l.WaitExit()
+			}()
+
+			prevHookLog := filepath.Join(hookDir, "prev_hook.log")
+			if err := os.WriteFile(prevHookLog, nil, 0666); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", prevHookLog, err)
+			}
+			if err := os.Chmod(prevHookLog, 0666); err != nil {
+				t.Fatalf("os.Chmod(%q) failed: %v", prevHookLog, err)
+			}
+			prevHookPath := filepath.Join(hookDir, "prev_hook.sh")
+			prevHookScript := "#!/bin/sh\necho \"${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}\" >> /mnt/prev_hook.log\n"
+			if err := os.WriteFile(prevHookPath, []byte(prevHookScript), 0777); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", prevHookPath, err)
+			}
+			if err := os.Chmod(prevHookPath, 0777); err != nil {
+				t.Fatalf("os.Chmod(%q) failed: %v", prevHookPath, err)
+			}
+			var prevCfg *kernel.SaveRestoreExecConfig
+			if tc.withPrevConfig {
+				prevCfg = &kernel.SaveRestoreExecConfig{
+					Argv:       []string{"/mnt/prev_hook.sh"},
+					Timeout:    controlapi.DefaultSaveRestoreExecTimeout,
+					LeaderTask: l.k.GlobalInit().Leader(),
+				}
+				l.k.SaveRestoreExecConfig = prevCfg
+			}
+
+			statePath := filepath.Join(t.TempDir(), "checkpoint.img")
+			outFile, err := os.Create(statePath)
+			if err != nil {
+				t.Fatalf("os.Create(%q) failed: %v", statePath, err)
+			}
+			defer outFile.Close()
+
+			saveOpts := &state.SaveOpts{
+				Destination: outFile,
+				Resume:      false,
+			}
+			wantErr := errors.New("rejected while operator paused")
+			saveOpts.BeforeSave = func() error {
+				// Simulate an operator pausing the sandbox after the save hook ran and
+				// before the paused BeforeSave check rejects the checkpoint.
+				for range tc.operatorPauses {
+					l.k.Pause()
+				}
+				return wantErr
+			}
+			execOpts := &controlapi.SaveRestoreExecOpts{
+				Argv:    "/mnt/hook.sh",
+				Timeout: controlapi.DefaultSaveRestoreExecTimeout,
+			}
+
+			err = control.Save(l.k, l.watchdog, saveOpts, execOpts)
+			if !errors.Is(err, wantErr) {
+				t.Fatalf("control.Save() = %v, want %v", err, wantErr)
+			}
+			if !l.k.IsPaused() {
+				t.Fatalf("IsPaused() after rejected save = false, want true")
+			}
+
+			readHookLog := func() string {
+				t.Helper()
+				got, err := os.ReadFile(hookLog)
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) failed: %v", hookLog, err)
+				}
+				return string(got)
+			}
+			if got := readHookLog(); got != "save\n" {
+				t.Fatalf("hook log while operator pause is held = %q, want %q", got, "save\n")
+			}
+
+			// Retrying checkpoint while the deferred resume hook is still pending
+			// must fail immediately without clearing the pending rollback or
+			// modifying SaveRestoreExecConfig.
+			for _, retry := range []struct {
+				name     string
+				execOpts *controlapi.SaveRestoreExecOpts
+			}{
+				{
+					name:     "with_hook",
+					execOpts: execOpts,
+				},
+				{
+					name:     "without_hook",
+					execOpts: &controlapi.SaveRestoreExecOpts{},
+				},
+			} {
+				retryBeforeSaveCalled := false
+				retrySaveOpts := &state.SaveOpts{
+					Destination: outFile,
+					Resume:      false,
+					BeforeSave: func() error {
+						retryBeforeSaveCalled = true
+						return nil
+					},
+				}
+				if err := control.Save(l.k, l.watchdog, retrySaveOpts, retry.execOpts); err == nil {
+					t.Fatalf("retry control.Save(%s) while rollback pending succeeded, want error", retry.name)
+				}
+				if retryBeforeSaveCalled {
+					t.Fatalf("retry control.Save(%s) reached BeforeSave while rollback pending", retry.name)
+				}
+				if !l.k.IsPaused() {
+					t.Fatalf("IsPaused() after rejected retry (%s) = false, want true", retry.name)
+				}
+				if got := readHookLog(); got != "save\n" {
+					t.Fatalf("hook log after rejected retry (%s) = %q, want %q", retry.name, got, "save\n")
+				}
+			}
+
+			// Intermediate resumes must keep the deferred resume hook pending.
+			for i := 0; i < tc.operatorPauses-1; i++ {
+				l.k.Unpause()
+				if err := control.PostResume(l.k, nil /* timeline */); err != nil {
+					t.Fatalf("intermediate PostResume() %d failed: %v", i+1, err)
+				}
+				if !l.k.IsPaused() {
+					t.Fatalf("IsPaused() after intermediate resume %d = false, want true", i+1)
+				}
+				if got := readHookLog(); got != "save\n" {
+					t.Fatalf("hook log after intermediate resume %d = %q, want %q", i+1, got, "save\n")
+				}
+			}
+
+			// Final resume runs the matching resume hook exactly once and restores
+			// the prior configuration (discarding it on a first checkpoint).
+			l.k.Unpause()
+			if err := control.PostResume(l.k, nil /* timeline */); err != nil {
+				t.Fatalf("final PostResume() failed: %v", err)
+			}
+			if got := readHookLog(); got != "save\nresume\n" {
+				t.Fatalf("hook log after final resume = %q, want %q", got, "save\nresume\n")
+			}
+			if l.k.SaveRestoreExecConfig != prevCfg {
+				t.Fatalf("SaveRestoreExecConfig after final resume = %p, want %p", l.k.SaveRestoreExecConfig, prevCfg)
+			}
+			if gotPrev, err := os.ReadFile(prevHookLog); err != nil {
+				t.Fatalf("os.ReadFile(%q) failed: %v", prevHookLog, err)
+			} else if len(gotPrev) != 0 {
+				t.Fatalf("previous hook log after deferred rollback = %q, want empty", string(gotPrev))
+			}
+
+			// On a first checkpoint, a subsequent pause/resume must not re-run the
+			// discarded hook.
+			if !tc.withPrevConfig {
+				l.k.Pause()
+				l.k.Unpause()
+				if err := control.PostResume(l.k, nil /* timeline */); err != nil {
+					t.Fatalf("subsequent PostResume() failed: %v", err)
+				}
+				if got := readHookLog(); got != "save\nresume\n" {
+					t.Fatalf("hook log after subsequent pause/resume = %q, want %q", got, "save\nresume\n")
+				}
+			}
+
+			// Once the deferred resume hook has run, subsequent checkpoints are no
+			// longer blocked by the pending-rollback check.
+			afterResumeErr := errors.New("reached before-save after resume")
+			afterResumeSaveOpts := &state.SaveOpts{
+				Destination: outFile,
+				Resume:      false,
+				BeforeSave: func() error {
+					return afterResumeErr
+				},
+			}
+			if err := control.Save(l.k, l.watchdog, afterResumeSaveOpts, &controlapi.SaveRestoreExecOpts{}); !errors.Is(err, afterResumeErr) {
+				t.Fatalf("control.Save() after final resume = %v, want %v", err, afterResumeErr)
+			}
+		})
+	}
+}
+
+func TestSaveFailureConcurrentResumeRunsHookOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failWrite bool
+	}{
+		{
+			name:      "before_save_rejected",
+			failWrite: false,
+		},
+		{
+			name:      "writer_failed_with_resume",
+			failWrite: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hookDir := t.TempDir()
+			if err := os.Chmod(hookDir, 0777); err != nil {
+				t.Fatalf("os.Chmod(%q) failed: %v", hookDir, err)
+			}
+			hookLog := filepath.Join(hookDir, "hook.log")
+			if err := os.WriteFile(hookLog, nil, 0666); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", hookLog, err)
+			}
+			if err := os.Chmod(hookLog, 0666); err != nil {
+				t.Fatalf("os.Chmod(%q) failed: %v", hookLog, err)
+			}
+			hookPath := filepath.Join(hookDir, "hook.sh")
+			hookScript := "#!/bin/sh\necho \"${GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE}\" >> /mnt/hook.log\n"
+			if err := os.WriteFile(hookPath, []byte(hookScript), 0777); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", hookPath, err)
+			}
+			if err := os.Chmod(hookPath, 0777); err != nil {
+				t.Fatalf("os.Chmod(%q) failed: %v", hookPath, err)
+			}
+
+			conf := testConfig()
+			conf.FileAccessMounts = config.FileAccessShared
+			spec := testSpec()
+			spec.Process.Args = []string{"/bin/sleep", "60"}
+			spec.Mounts = append(spec.Mounts, specs.Mount{
+				Source:      hookDir,
+				Destination: "/mnt",
+				Type:        "bind",
+				Options:     []string{"rw"},
+			})
+
+			l, cleanup, err := createLoader(conf, spec)
+			if err != nil {
+				t.Fatalf("createLoader() failed: %v", err)
+			}
+			defer l.Destroy()
+			defer cleanup()
+
+			startRes := make(chan error, 1)
+			go func() {
+				startRes <- <-l.ctrl.manager.startResultChan
+			}()
+			if err := l.Run(); err != nil {
+				t.Fatalf("l.Run() failed: %v", err)
+			}
+			if err := <-startRes; err != nil {
+				t.Fatalf("startResultChan = %v, want nil", err)
+			}
+			defer func() {
+				for l.k.IsPaused() {
+					l.k.Unpause()
+				}
+				l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+				l.WaitExit()
+			}()
+
+			prevCfg := &kernel.SaveRestoreExecConfig{
+				Argv:       []string{"/mnt/hook.sh"},
+				Timeout:    controlapi.DefaultSaveRestoreExecTimeout,
+				LeaderTask: l.k.GlobalInit().Leader(),
+			}
+			l.k.SaveRestoreExecConfig = prevCfg
+
+			statePath := filepath.Join(t.TempDir(), "checkpoint.img")
+			outFile, err := os.Create(statePath)
+			if err != nil {
+				t.Fatalf("os.Create(%q) failed: %v", statePath, err)
+			}
+			if tc.failWrite {
+				// Closing Destination causes statefile.NewWriter to fail after
+				// BeforeSave succeeds.
+				outFile.Close()
+			} else {
+				defer outFile.Close()
+			}
+
+			resumeDone := make(chan error, 1)
+			startConcurrentResume := func() {
+				go func() {
+					resumeDone <- control.Resume(l.k, nil /* timeline */)
+				}()
+			}
+
+			saveOpts := &state.SaveOpts{
+				Destination: outFile,
+				Resume:      tc.failWrite,
+			}
+			if tc.failWrite {
+				saveOpts.BeforeSave = func() error {
+					l.k.Pause()
+					return nil
+				}
+				saveOpts.AfterSave = func(bool) {
+					startConcurrentResume()
+				}
+			} else {
+				wantErr := errors.New("rejected before save")
+				saveOpts.BeforeSave = func() error {
+					l.k.Pause()
+					startConcurrentResume()
+					return wantErr
+				}
+			}
+
+			execOpts := &controlapi.SaveRestoreExecOpts{
+				Argv:    "/mnt/hook.sh",
+				Timeout: controlapi.DefaultSaveRestoreExecTimeout,
+			}
+
+			if err := control.Save(l.k, l.watchdog, saveOpts, execOpts); err == nil {
+				t.Fatalf("control.Save() succeeded, want error")
+			}
+			if err := <-resumeDone; err != nil {
+				t.Fatalf("concurrent PostResume() failed: %v", err)
+			}
+			if l.k.IsPaused() {
+				t.Fatalf("IsPaused() after concurrent resume = true, want false")
+			}
+			if got, err := os.ReadFile(hookLog); err != nil {
+				t.Fatalf("os.ReadFile(%q) failed: %v", hookLog, err)
+			} else if string(got) != "save\nresume\n" {
+				t.Fatalf("hook log after concurrent resume = %q, want %q", string(got), "save\nresume\n")
+			}
+			if l.k.SaveRestoreExecConfig != prevCfg {
+				t.Fatalf("SaveRestoreExecConfig = %p, want %p", l.k.SaveRestoreExecConfig, prevCfg)
+			}
+		})
+	}
 }

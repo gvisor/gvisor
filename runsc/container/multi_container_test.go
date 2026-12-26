@@ -1113,6 +1113,86 @@ func TestMultiContainerTarRootfsUpperLayer(t *testing.T) {
 	}
 }
 
+func TestNoRootContainerTarRootfsUpperLayerAfterExit(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	if err := conf.Overlay2.Set("root:memory"); err != nil {
+		t.Fatalf("Overlay2.Set(root:memory) failed: %v", err)
+	}
+	setupTestRootDir(t, conf)
+
+	sbID := testutil.RandomContainerID()
+	sb := startNoRootContainerSandbox(t, conf, sbID)
+
+	// Without AnnotationRetainMountNamespace, TarRootfsUpperLayer fails after exit.
+	defaultSpec := noRootContainerSubSpec(sbID, "/bin/sh", "-c", "mkdir -p /out && echo default > /out/result.txt")
+	defaultSpec.Root.Readonly = false
+	defaultSub := startNoRootContainerSubWithSpec(t, conf, defaultSpec)
+	if ws, err := defaultSub.Wait(); err != nil || ws != 0 {
+		t.Fatalf("defaultSub.Wait() = (%v, %v), want (0, nil)", ws, err)
+	}
+	defaultTar, err := os.CreateTemp(testutil.TmpDir(), "default-exited-sub-tar-*.tar")
+	if err != nil {
+		t.Fatalf("os.CreateTemp() failed: %v", err)
+	}
+	defer os.Remove(defaultTar.Name())
+	defer defaultTar.Close()
+	if err := defaultSub.TarRootfsUpperLayer(defaultTar); err == nil {
+		t.Errorf("TarRootfsUpperLayer() without %s succeeded after exit, want error", specutils.AnnotationRetainMountNamespace)
+	}
+	if err := defaultSub.Destroy(); err != nil {
+		t.Fatalf("defaultSub.Destroy() failed: %v", err)
+	}
+
+	spec := noRootContainerSubSpec(sbID, "/bin/sh", "-c", "mkdir -p /out && echo exited-ok > /out/result.txt")
+	spec.Root.Readonly = false
+	spec.Annotations[specutils.AnnotationRetainMountNamespace] = "true"
+	sub := startNoRootContainerSubWithSpec(t, conf, spec)
+
+	ws, err := sub.Wait()
+	if err != nil {
+		t.Fatalf("sub.Wait() failed: %v", err)
+	}
+	if ws != 0 {
+		t.Fatalf("sub.Wait() status = %v, want 0", ws)
+	}
+
+	tarFile, err := os.CreateTemp(testutil.TmpDir(), "exited-sub-tar-*.tar")
+	if err != nil {
+		t.Fatalf("os.CreateTemp() failed: %v", err)
+	}
+	defer os.Remove(tarFile.Name())
+	if err := sub.TarRootfsUpperLayer(tarFile); err != nil {
+		tarFile.Close()
+		t.Fatalf("sub.TarRootfsUpperLayer() after exit failed: %v", err)
+	}
+	if err := tarFile.Close(); err != nil {
+		t.Fatalf("tarFile.Close() failed: %v", err)
+	}
+
+	out, err := exec.Command("tar", "-xOf", tarFile.Name(), "./out/result.txt").CombinedOutput()
+	if err != nil {
+		listing, listErr := exec.Command("tar", "-tf", tarFile.Name()).CombinedOutput()
+		t.Fatalf("extracting ./out/result.txt from tar failed: %v (output: %s, listing: %s, listErr: %v)", err, out, listing, listErr)
+	}
+	if got, want := strings.TrimSpace(string(out)), "exited-ok"; got != want {
+		t.Errorf("tar ./out/result.txt = %q, want %q", got, want)
+	}
+
+	// Destroying the subcontainer releases the retained mount namespace.
+	if err := sub.Destroy(); err != nil {
+		t.Fatalf("sub.Destroy() failed: %v", err)
+	}
+	afterDestroyTar, err := os.CreateTemp(testutil.TmpDir(), "destroyed-sub-tar-*.tar")
+	if err != nil {
+		t.Fatalf("os.CreateTemp() failed: %v", err)
+	}
+	defer os.Remove(afterDestroyTar.Name())
+	defer afterDestroyTar.Close()
+	if err := sb.Sandbox.TarRootfsUpperLayer(sub.ID, afterDestroyTar); err == nil {
+		t.Errorf("TarRootfsUpperLayer() after sub.Destroy() succeeded, want error")
+	}
+}
+
 type execDesc struct {
 	c    *Container
 	cmd  []string

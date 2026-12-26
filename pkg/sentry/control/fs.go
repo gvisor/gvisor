@@ -44,21 +44,41 @@ type Fs struct {
 	// filesystem with the "directfs" option. If nil, directfs mounts are
 	// rejected.
 	CheckDirectFSMount func() error
+
+	// MountNamespaceForContainer, if non-nil, returns a referenced mount
+	// namespace for a non-empty container ID when its init process is no longer
+	// running (for example, an exited subcontainer that has not been destroyed),
+	// together with a release function that drops the reference when done.
+	MountNamespaceForContainer func(containerID string) (*vfs.MountNamespace, func(), error)
 }
 
 // Returns a referenced mount namespace for the given container ID,
-// or the root container if no ID is provided. Caller must DecRef the
-// returned mntns when done.
-func (f *Fs) mountNamespaceForContainer(containerID string) (*vfs.MountNamespace, error) {
+// or the root container if no ID is provided, along with a release function
+// that must be called once the caller is done with the namespace.
+func (f *Fs) mountNamespaceForContainer(containerID string) (*vfs.MountNamespace, func(), error) {
 	leader, err := findContainerInitProcess(f.Kernel, containerID)
-	if err != nil {
-		return nil, err
+	return f.resolveMountNamespace(containerID, leader, err)
+}
+
+func (f *Fs) resolveMountNamespace(containerID string, leader *kernel.Task, err error) (*vfs.MountNamespace, func(), error) {
+	ctx := f.Kernel.SupervisorContext()
+	if err == nil {
+		if leader != nil {
+			if mntns := leader.MountNamespace(); mntns != nil && mntns.TryIncRef() {
+				return mntns, func() { mntns.DecRef(ctx) }, nil
+			}
+		}
+		err = fmt.Errorf("mount namespace for container %s has been destroyed", containerID)
 	}
-	mntns := leader.MountNamespace()
-	if mntns == nil || !mntns.TryIncRef() {
-		return nil, fmt.Errorf("mount namespace for container %s has been destroyed", containerID)
+	if containerID != "" && f.MountNamespaceForContainer != nil {
+		if mntns, release, fallbackErr := f.MountNamespaceForContainer(containerID); fallbackErr == nil {
+			if release == nil {
+				release = func() { mntns.DecRef(ctx) }
+			}
+			return mntns, release, nil
+		}
 	}
-	return mntns, nil
+	return nil, nil, err
 }
 
 // TarRootfsUpperLayer is a RPC stub which serializes the rootfs upper layer to
@@ -71,11 +91,11 @@ func (f *Fs) TarRootfsUpperLayer(o *controlapi.TarRootfsUpperLayerOpts, _ *struc
 	defer outFD.Close()
 
 	ctx := f.Kernel.SupervisorContext()
-	mntns, err := f.mountNamespaceForContainer(o.ContainerID)
+	mntns, release, err := f.mountNamespaceForContainer(o.ContainerID)
 	if err != nil {
 		return err
 	}
-	defer mntns.DecRef(ctx)
+	defer release()
 
 	root := mntns.Root(ctx)
 	defer root.DecRef(ctx)
@@ -185,11 +205,11 @@ func (f *Fs) Read(o *ReadOpts, _ *struct{}) error {
 
 	output := o.FilePayload.Files[0]
 	ctx := f.Kernel.SupervisorContext()
-	mntns, err := f.mountNamespaceForContainer(o.ContainerID)
+	mntns, release, err := f.mountNamespaceForContainer(o.ContainerID)
 	if err != nil {
 		return err
 	}
-	defer mntns.DecRef(ctx)
+	defer release()
 
 	creds := auth.NewRootCredentials(f.Kernel.RootUserNamespace())
 	root := mntns.Root(ctx)
@@ -311,11 +331,11 @@ func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 	defer cu.Clean()
 
 	ctx := f.Kernel.SupervisorContext()
-	mntns, err := f.mountNamespaceForContainer(o.ContainerID)
+	mntns, release, err := f.mountNamespaceForContainer(o.ContainerID)
 	if err != nil {
 		return err
 	}
-	defer mntns.DecRef(ctx)
+	defer release()
 
 	creds := auth.NewRootCredentials(f.Kernel.RootUserNamespace())
 	root := mntns.Root(ctx)
@@ -414,11 +434,11 @@ func (f *Fs) Umount(o *UmountOpts, _ *struct{}) error {
 	}
 
 	ctx := f.Kernel.SupervisorContext()
-	mntns, err := f.mountNamespaceForContainer(o.ContainerID)
+	mntns, release, err := f.mountNamespaceForContainer(o.ContainerID)
 	if err != nil {
 		return err
 	}
-	defer mntns.DecRef(ctx)
+	defer release()
 
 	creds := auth.NewRootCredentials(f.Kernel.RootUserNamespace())
 	root := mntns.Root(ctx)

@@ -429,3 +429,122 @@ func TestFsRead(t *testing.T) {
 		})
 	}
 }
+
+func TestMountNamespaceForContainerFallback(t *testing.T) {
+	k, err := testutil.Boot()
+	if err != nil {
+		t.Fatalf("testutil.Boot() failed: %v", err)
+	}
+	defer k.Timekeeper().Destroy()
+
+	ctx := k.SupervisorContext()
+	creds := auth.CredentialsFromContext(ctx)
+	mntns, err := k.VFS().NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{}, k)
+	if err != nil {
+		t.Fatalf("NewMountNamespace() failed: %v", err)
+	}
+	defer mntns.DecRef(ctx)
+	liveMntns, err := k.VFS().NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{}, k)
+	if err != nil {
+		t.Fatalf("NewMountNamespace() failed: %v", err)
+	}
+	defer liveMntns.DecRef(ctx)
+	liveRoot := liveMntns.Root(ctx)
+	defer liveRoot.DecRef(ctx)
+
+	var fallbackCalls, releaseCalls int
+	fs := &Fs{
+		Kernel: k,
+		MountNamespaceForContainer: func(cid string) (*vfs.MountNamespace, func(), error) {
+			fallbackCalls++
+			if cid == "exited-sub" && mntns.TryIncRef() {
+				return mntns, func() {
+					mntns.DecRef(ctx)
+					releaseCalls++
+				}, nil
+			}
+			return nil, nil, errors.New("not retained")
+		},
+	}
+
+	got, release, err := fs.mountNamespaceForContainer("exited-sub")
+	if err != nil {
+		t.Fatalf("mountNamespaceForContainer(exited-sub) failed: %v", err)
+	}
+	if got != mntns {
+		t.Errorf("mountNamespaceForContainer(exited-sub) = %p, want %p", got, mntns)
+	}
+	release()
+	if fallbackCalls != 1 {
+		t.Errorf("fallbackCalls = %d, want 1", fallbackCalls)
+	}
+	if releaseCalls != 1 {
+		t.Errorf("releaseCalls = %d, want 1", releaseCalls)
+	}
+
+	// Empty container ID targets the root container and does not use fallback.
+	if _, _, err := fs.mountNamespaceForContainer(""); err == nil {
+		t.Errorf("mountNamespaceForContainer(\"\") succeeded, want error")
+	}
+	if fallbackCalls != 1 {
+		t.Errorf("fallbackCalls after empty cid = %d, want 1", fallbackCalls)
+	}
+
+	// Unknown container ID returns the findContainerInitProcess error.
+	if _, _, err := fs.mountNamespaceForContainer("missing-sub"); err == nil || !strings.Contains(err.Error(), "missing-sub") {
+		t.Errorf("mountNamespaceForContainer(missing-sub) err = %v, want error naming missing-sub", err)
+	}
+	if fallbackCalls != 2 {
+		t.Errorf("fallbackCalls after missing cid = %d, want 2", fallbackCalls)
+	}
+
+	// Live leader with a valid MountNamespace returns it directly without
+	// invoking MountNamespaceForContainer.
+	liveMntns.IncRef()
+	liveTask, err := testutil.CreateTask(ctx, "live-init", k.GlobalInit(), liveMntns, liveRoot, liveRoot)
+	if err != nil {
+		t.Fatalf("CreateTask(live-init) failed: %v", err)
+	}
+	got, release, err = fs.resolveMountNamespace("exited-sub", liveTask, nil)
+	if err != nil {
+		t.Fatalf("resolveMountNamespace(liveTask) failed: %v", err)
+	}
+	if got != liveMntns {
+		t.Errorf("resolveMountNamespace(liveTask) = %p, want %p", got, liveMntns)
+	}
+	release()
+	if fallbackCalls != 2 {
+		t.Errorf("fallbackCalls after live leader = %d, want 2", fallbackCalls)
+	}
+	if releaseCalls != 1 {
+		t.Errorf("releaseCalls after live leader = %d, want 1", releaseCalls)
+	}
+
+	// Leader with a nil MountNamespace falls through to MountNamespaceForContainer.
+	exitingTask, err := testutil.CreateTask(ctx, "exiting-init", k.GlobalInit(), nil, liveRoot, liveRoot)
+	if err != nil {
+		t.Fatalf("CreateTask(exiting-init) failed: %v", err)
+	}
+	got, release, err = fs.resolveMountNamespace("exited-sub", exitingTask, nil)
+	if err != nil {
+		t.Fatalf("resolveMountNamespace(exitingTask) failed: %v", err)
+	}
+	if got != mntns {
+		t.Errorf("resolveMountNamespace(exitingTask) = %p, want %p", got, mntns)
+	}
+	release()
+	if fallbackCalls != 3 {
+		t.Errorf("fallbackCalls after nil-mntns leader = %d, want 3", fallbackCalls)
+	}
+	if releaseCalls != 2 {
+		t.Errorf("releaseCalls after nil-mntns leader = %d, want 2", releaseCalls)
+	}
+
+	// Leader with a nil MountNamespace and no fallback match returns destroyed error.
+	if _, _, err := fs.resolveMountNamespace("missing-sub", exitingTask, nil); err == nil || !strings.Contains(err.Error(), "has been destroyed") {
+		t.Errorf("resolveMountNamespace(missing-sub, exitingTask) err = %v, want destroyed error", err)
+	}
+	if fallbackCalls != 4 {
+		t.Errorf("fallbackCalls after nil-mntns miss = %d, want 4", fallbackCalls)
+	}
+}

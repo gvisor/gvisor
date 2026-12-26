@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/stateipc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -52,6 +53,26 @@ const (
 	SaveRestoreExecResume SaveRestoreExecMode = "resume"
 
 	saveRestoreExecEnvVar = "GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE"
+)
+
+type preSavePhase int
+
+const (
+	preSaveInFlight preSavePhase = iota
+	preSaveDeferred
+	preSaveRollingBack
+)
+
+var (
+	// preSaveMu guards Kernel.SaveRestoreExecConfig swaps and preSaveByKernel.
+	preSaveMu sync.Mutex
+
+	// preSaveByKernel tracks active and deferred checkpoint pre-save rollbacks
+	// per kernel so failed checkpoints undo preparation at most once and
+	// concurrent retries cannot run while rollback is pending or in progress.
+	//
+	// +checklocks:preSaveMu
+	preSaveByKernel = make(map[*kernel.Kernel]*preSaveState)
 )
 
 // ErrInvalidFiles is returned when the file payload of an RPC does not hold
@@ -212,45 +233,291 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 // Save saves the running system with the given options. If saveOpts.Resume is
 // true, the caller must call PostResume afterwards.
 func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	if err := preSave(k, saveOpts, execOpts); err != nil {
+	ps, err := preSave(k, saveOpts, execOpts)
+	if err != nil {
 		return err
 	}
-	return saveOpts.Save(k.SupervisorContext(), k, w)
+	if err := saveOpts.Save(k.SupervisorContext(), k, w); err != nil {
+		if undoErr := ps.undo(); undoErr != nil {
+			return errors.Join(err, fmt.Errorf("undoing pre-save preparation: %w", undoErr))
+		}
+		return err
+	}
+	ps.complete()
+	return nil
 }
 
-// preSave is called before saving the kernel.
-func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) error {
-	if err := preSaveTPU(k); err != nil {
-		return err
+type preSaveState struct {
+	k              *kernel.Kernel
+	tpuDone        bool
+	execConfigured bool
+	execConfig     *kernel.SaveRestoreExecConfig
+	prevExecConfig *kernel.SaveRestoreExecConfig
+	execDone       bool
+	cudaDone       bool
+
+	// The fields below are guarded by preSaveMu.
+	phase      preSavePhase
+	done       chan struct{}
+	rolledBack bool
+}
+
+func (ps *preSaveState) hasGuestRollback() bool {
+	return ps.cudaDone || ps.execDone || ps.tpuDone
+}
+
+func (ps *preSaveState) complete() {
+	preSaveMu.Lock()
+	if preSaveByKernel[ps.k] == ps {
+		delete(preSaveByKernel, ps.k)
+	}
+	close(ps.done)
+	preSaveMu.Unlock()
+}
+
+func clearDeferredPreSaveRollback(k *kernel.Kernel) {
+	preSaveMu.Lock()
+	if ps := preSaveByKernel[k]; ps != nil && ps.phase == preSaveDeferred {
+		delete(preSaveByKernel, k)
+	}
+	preSaveMu.Unlock()
+}
+
+func runPreSaveRollback(k *kernel.Kernel, timeline *timing.Timeline, undoCuda bool, execCfg *kernel.SaveRestoreExecConfig, undoTPU bool) error {
+	var errs []error
+	if undoCuda {
+		if err := postResumeCuda(k, timeline); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if execCfg != nil {
+		if err := saveRestoreExecWithConfig(k, execCfg, SaveRestoreExecResume); err != nil {
+			errs = append(errs, fmt.Errorf("failed to wait for save/restore binary: %w", err))
+		}
+	}
+	if undoTPU {
+		if err := postResumeTPU(k); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// undo reverses any preSave steps that succeeded, in reverse order. When an
+// external pause prevents running guest rollback hooks immediately, the pending
+// rollback is deferred so the final PostResume executes it once.
+func (ps *preSaveState) undo() error {
+	if ps == nil {
+		return nil
+	}
+	if ps.k.TaskSet().IsExiting() {
+		ps.complete()
+		return nil
 	}
 
-	if execOpts.Argv != "" {
-		argv := strings.Split(execOpts.Argv, " ")
-		if err := ConfigureSaveRestoreExec(k, argv, execOpts.Timeout, execOpts.ContainerID); err != nil {
-			return fmt.Errorf("failed to configure save/restore binary: %w", err)
+	preSaveMu.Lock()
+	if ps.execConfigured && !ps.execDone {
+		ps.k.SaveRestoreExecConfig = ps.prevExecConfig
+		ps.execConfigured = false
+	}
+	if !ps.hasGuestRollback() {
+		if preSaveByKernel[ps.k] == ps {
+			delete(preSaveByKernel, ps.k)
 		}
-		if err := SaveRestoreExec(k, SaveRestoreExecSave); err != nil {
-			return fmt.Errorf("failed to exec save/restore binary: %w", err)
+		close(ps.done)
+		preSaveMu.Unlock()
+		return nil
+	}
+	if ps.k.IsPaused() {
+		ps.phase = preSaveDeferred
+		close(ps.done)
+		preSaveMu.Unlock()
+		return nil
+	}
+	ps.phase = preSaveRollingBack
+	var execCfg *kernel.SaveRestoreExecConfig
+	if ps.execDone {
+		execCfg = ps.execConfig
+		ps.k.SaveRestoreExecConfig = ps.prevExecConfig
+	}
+	undoCuda, undoTPU := ps.cudaDone, ps.tpuDone
+	preSaveMu.Unlock()
+
+	err := runPreSaveRollback(ps.k, nil /* timeline */, undoCuda, execCfg, undoTPU)
+
+	preSaveMu.Lock()
+	ps.rolledBack = true
+	if preSaveByKernel[ps.k] == ps {
+		delete(preSaveByKernel, ps.k)
+	}
+	close(ps.done)
+	preSaveMu.Unlock()
+	return err
+}
+
+// preSave is called before saving the kernel. If a step fails after earlier
+// steps succeeded, preSave rolls back the completed steps before returning.
+func preSave(k *kernel.Kernel, o *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (*preSaveState, error) {
+	preSaveMu.Lock()
+	if existing := preSaveByKernel[k]; existing != nil {
+		phase := existing.phase
+		preSaveMu.Unlock()
+		switch phase {
+		case preSaveDeferred:
+			return nil, fmt.Errorf("cannot checkpoint sandbox while rollback from a previous failed checkpoint is pending")
+		case preSaveRollingBack:
+			return nil, fmt.Errorf("cannot checkpoint sandbox while rollback from a previous failed checkpoint is in progress")
+		default:
+			return nil, fmt.Errorf("cannot checkpoint sandbox while another checkpoint is in progress")
 		}
 	}
-	return preSaveCuda(k, o)
+	ps := &preSaveState{
+		k:     k,
+		phase: preSaveInFlight,
+		done:  make(chan struct{}),
+	}
+	preSaveByKernel[k] = ps
+	preSaveMu.Unlock()
+
+	tpuDone, err := preSaveTPU(k)
+	if err != nil {
+		ps.complete()
+		return nil, err
+	}
+	ps.tpuDone = tpuDone
+
+	if execOpts != nil && execOpts.Argv != "" {
+		preSaveMu.Lock()
+		ps.prevExecConfig = k.SaveRestoreExecConfig
+		preSaveMu.Unlock()
+		argv := strings.Split(execOpts.Argv, " ")
+		if err := ConfigureSaveRestoreExec(k, argv, execOpts.Timeout, execOpts.ContainerID); err != nil {
+			err = fmt.Errorf("failed to configure save/restore binary: %w", err)
+			if undoErr := ps.undo(); undoErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("undoing pre-save preparation: %w", undoErr))
+			}
+			return nil, err
+		}
+		preSaveMu.Lock()
+		ps.execConfigured = true
+		ps.execConfig = k.SaveRestoreExecConfig
+		preSaveMu.Unlock()
+		if err := SaveRestoreExec(k, SaveRestoreExecSave); err != nil {
+			err = fmt.Errorf("failed to exec save/restore binary: %w", err)
+			if undoErr := ps.undo(); undoErr != nil {
+				return nil, errors.Join(err, fmt.Errorf("undoing pre-save preparation: %w", undoErr))
+			}
+			return nil, err
+		}
+		ps.execDone = true
+	}
+
+	cudaDone, err := preSaveCuda(k, o)
+	if err != nil {
+		if undoErr := ps.undo(); undoErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("undoing pre-save preparation: %w", undoErr))
+		}
+		return nil, err
+	}
+	ps.cudaDone = cudaDone
+	return ps, nil
+}
+
+func snapshotPreSave(k *kernel.Kernel) *preSaveState {
+	preSaveMu.Lock()
+	defer preSaveMu.Unlock()
+	return preSaveByKernel[k]
+}
+
+func postResumeAfterUnpause(k *kernel.Kernel, timeline *timing.Timeline, active *preSaveState) error {
+	if k.IsPaused() {
+		return nil
+	}
+	if k.TaskSet().IsExiting() {
+		clearDeferredPreSaveRollback(k)
+		return nil
+	}
+	if active != nil {
+		preSaveMu.Lock()
+		rolledBack := active.rolledBack
+		preSaveMu.Unlock()
+		if rolledBack {
+			return nil
+		}
+	}
+	return PostResume(k, timeline)
+}
+
+// Resume unpauses the kernel and runs PostResume. It associates the caller with
+// any active checkpoint before unpausing so that if a failed checkpoint's
+// rollback completes between Unpause and PostResume, Resume does not run a
+// second resume hook.
+func Resume(k *kernel.Kernel, timeline *timing.Timeline) error {
+	active := snapshotPreSave(k)
+	k.Unpause()
+	return postResumeAfterUnpause(k, timeline, active)
 }
 
 // PostResume is called after resuming the kernel.
 //
 // Precondition: The kernel should be running.
 func PostResume(k *kernel.Kernel, timeline *timing.Timeline) error {
-	if k.IsPaused() {
-		// The kernel is still paused (double-pause can happen with Docker which
-		// calls pause first and then checkpoint command). The final resume command
-		// will invoke save/restore binary if necessary.
-		return nil
+	for {
+		if k.IsPaused() {
+			// The kernel is still paused (double-pause can happen with Docker which
+			// calls pause first and then checkpoint command). The final resume command
+			// will invoke save/restore binary if necessary.
+			return nil
+		}
+		if k.TaskSet().IsExiting() {
+			// This can occur when kernel is saved with control.SaveOpts.Resume=false.
+			// We can not invoke the save/restore binary on such a kernel.
+			clearDeferredPreSaveRollback(k)
+			return nil
+		}
+
+		preSaveMu.Lock()
+		ps := preSaveByKernel[k]
+		if ps == nil {
+			preSaveMu.Unlock()
+			break
+		}
+		if ps.phase != preSaveDeferred {
+			// Wait for an in-flight checkpoint or rollback to finish or transition to
+			// deferred before deciding whether PostResume needs to act.
+			done := ps.done
+			preSaveMu.Unlock()
+			<-done
+			preSaveMu.Lock()
+			rolledBack := ps.rolledBack
+			preSaveMu.Unlock()
+			if rolledBack {
+				return nil
+			}
+			continue
+		}
+		ps.phase = preSaveRollingBack
+		ps.done = make(chan struct{})
+		var execCfg *kernel.SaveRestoreExecConfig
+		if ps.execDone {
+			execCfg = ps.execConfig
+			k.SaveRestoreExecConfig = ps.prevExecConfig
+		}
+		undoCuda, undoTPU := ps.cudaDone, ps.tpuDone
+		preSaveMu.Unlock()
+
+		err := runPreSaveRollback(k, timeline, undoCuda, execCfg, undoTPU)
+
+		preSaveMu.Lock()
+		ps.rolledBack = true
+		if preSaveByKernel[k] == ps {
+			delete(preSaveByKernel, k)
+		}
+		close(ps.done)
+		preSaveMu.Unlock()
+		return err
 	}
-	if k.TaskSet().IsExiting() {
-		// This can occur when kernel is saved with control.SaveOpts.Resume=false.
-		// We can not invoke the save/restore binary on such a kernel.
-		return nil
-	}
+
 	// Undo preSave in reverse order.
 	if err := postResumeCuda(k, timeline); err != nil {
 		return err
@@ -296,13 +563,20 @@ func PostRestore(k *kernel.Kernel, timeline *timing.Timeline) error {
 // Precondition: The kernel should be running; k.SetSaveRestoreExecConfig should
 // be setup with an argv, otherwise this function is a no-op.
 func SaveRestoreExec(k *kernel.Kernel, mode SaveRestoreExecMode) error {
-	if k.SaveRestoreExecConfig == nil {
+	preSaveMu.Lock()
+	cfg := k.SaveRestoreExecConfig
+	preSaveMu.Unlock()
+	return saveRestoreExecWithConfig(k, cfg, mode)
+}
+
+func saveRestoreExecWithConfig(k *kernel.Kernel, cfg *kernel.SaveRestoreExecConfig, mode SaveRestoreExecMode) error {
+	if cfg == nil {
 		return nil
 	}
 
-	leader := k.SaveRestoreExecConfig.LeaderTask
-	argv := k.SaveRestoreExecConfig.Argv
-	timeout := k.SaveRestoreExecConfig.Timeout
+	leader := cfg.LeaderTask
+	argv := cfg.Argv
+	timeout := cfg.Timeout
 	sctx := k.SupervisorContext()
 	contID := leader.ContainerID()
 	mntns := leader.MountNamespace()
@@ -392,11 +666,13 @@ func ConfigureSaveRestoreExec(k *kernel.Kernel, argv []string, timeout time.Dura
 	if err != nil {
 		return err
 	}
+	preSaveMu.Lock()
 	k.SaveRestoreExecConfig = &kernel.SaveRestoreExecConfig{
 		Argv:       argv,
 		Timeout:    timeout,
 		LeaderTask: leader,
 	}
+	preSaveMu.Unlock()
 	return nil
 }
 

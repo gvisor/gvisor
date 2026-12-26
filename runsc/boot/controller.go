@@ -96,8 +96,9 @@ func (c *controller) registerHandlers() {
 	c.srv.Register(c.manager)
 	c.srv.Register(&control.Cgroups{Kernel: l.k})
 	c.srv.Register(&control.Fs{
-		Kernel:             l.k,
-		CheckDirectFSMount: l.checkDirectFSMount,
+		Kernel:                     l.k,
+		CheckDirectFSMount:         l.checkDirectFSMount,
+		MountNamespaceForContainer: l.mountNamespaceForContainer,
 	})
 	c.srv.Register(&control.Lifecycle{Kernel: l.k})
 	c.srv.Register(&control.Logging{})
@@ -744,8 +745,7 @@ func (cm *containerManager) Pause(_, _ *struct{}) error {
 
 // Resume resumes all tasks.
 func (cm *containerManager) Resume(_, _ *struct{}) error {
-	cm.l.k.Unpause()
-	return control.PostResume(cm.l.k, nil)
+	return control.Resume(cm.l.k, nil)
 }
 
 // Wait waits for the init process in the given container.
