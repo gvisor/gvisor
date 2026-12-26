@@ -1367,6 +1367,37 @@ TEST_P(TcpSocketTest, PollAfterShutdown) {
               SyscallSucceedsWithValue(1));
 }
 
+// A write returns the error of a reset that arrives after the peer's FIN, and
+// clears it.
+TEST_P(TcpSocketTest, WriteClearsPollErrAfterResetInCloseWait) {
+  ASSERT_THAT(close(accepted_.release()), SyscallSucceeds());
+  struct pollfd poll_fd = {connected_.get(), POLLIN, 0};
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kTimeoutMillis),
+              SyscallSucceedsWithValue(1));
+
+  // The peer is closed, so it replies to data with a reset.
+  char c = 'x';
+  ASSERT_THAT(RetryEINTR(send)(connected_.get(), &c, sizeof(c), MSG_NOSIGNAL),
+              SyscallSucceedsWithValue(sizeof(c)));
+  poll_fd.events = 0;
+  ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kTimeoutMillis),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(poll_fd.revents, POLLHUP | POLLERR);
+
+  // The peer's FIN comes first, so a read reports the end of the stream.
+  EXPECT_THAT(RetryEINTR(read)(connected_.get(), &c, sizeof(c)),
+              SyscallSucceedsWithValue(0));
+  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, /*timeout=*/0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(poll_fd.revents, POLLHUP | POLLERR);
+
+  EXPECT_THAT(RetryEINTR(send)(connected_.get(), &c, sizeof(c), MSG_NOSIGNAL),
+              SyscallFailsWithErrno(EPIPE));
+  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, /*timeout=*/0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(poll_fd.revents, POLLHUP);
+}
+
 TEST_P(SimpleTcpSocketTest, PollAroundAccept) {
   const FileDescriptor listener =
       ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
@@ -1975,7 +2006,18 @@ TEST_P(SimpleTcpSocketTest, NonBlockingConnectRefused) {
               SyscallSucceedsWithValue(1));
 
   // The ECONNREFUSED should cause us to be woken up with POLLHUP.
-  EXPECT_NE(poll_fd.revents & (POLLHUP | POLLERR), 0);
+  EXPECT_EQ(poll_fd.revents, POLLHUP | POLLERR);
+
+  int err;
+  socklen_t optlen = sizeof(err);
+  ASSERT_THAT(getsockopt(s.get(), SOL_SOCKET, SO_ERROR, &err, &optlen),
+              SyscallSucceeds());
+  EXPECT_EQ(err, ECONNREFUSED);
+
+  // SO_ERROR clears the error, but the socket stays hung up.
+  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, /*timeout=*/0),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(poll_fd.revents, POLLHUP);
 
   // Avoiding triggering save in destructor of s.
   EXPECT_THAT(close(s.release()), SyscallSucceeds());
@@ -2924,35 +2966,15 @@ TEST_P(SimpleTcpSocketTest, SynRcvdOnListenerShutdown) {
 #if defined(__Fuchsia__)
                   POLLOUT
 #else
-                  []() {
-                    const int expected_revents = POLLIN | POLLOUT | POLLHUP |
-                                                 POLLRDNORM | POLLWRNORM |
-                                                 POLLRDHUP;
-                    // TODO(gvisor.dev/issue/6666): POLLERR is still present
-                    // after getsockopt(..., SO_ERROR, ...) call (unless
-                    // hostinet is used).
-                    if (IsRunningOnGvisor() && !IsRunningWithHostinet()) {
-                      return expected_revents | POLLPRI | POLLERR;
-                    }
-                    return expected_revents;
-                  }()
+                  POLLIN | POLLOUT | POLLHUP | POLLRDNORM | POLLWRNORM |
+                      POLLRDHUP
 #endif
         );
 
-        EXPECT_THAT(
-            // TODO(gvisor.dev/issue/6666): on Linux, POLLERR goes away
-            // after the getsockopt(..., SO_ERROR, ...) call, but not on
-            // gVisor (unless hostinet is used).
-            revents,
-            ::testing::AnyOf(
-                // If the error arrived after poll returned.
-                ::testing::Eq(POLLOUT | POLLWRNORM),
-                ::testing::Eq([expected_revents = poll_fd.revents]() -> int {
-                  if (IsRunningOnGvisor() && !IsRunningWithHostinet()) {
-                    return expected_revents;
-                  }
-                  return expected_revents | POLLERR;
-                }())));
+        // The error may have arrived after the first poll returned.
+        EXPECT_THAT(revents,
+                    ::testing::AnyOf(::testing::Eq(POLLOUT | POLLWRNORM),
+                                     ::testing::Eq(poll_fd.revents | POLLERR)));
       }
     });
   }
