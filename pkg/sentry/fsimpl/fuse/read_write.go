@@ -36,8 +36,9 @@ func (fs *filesystem) ReadInPages(ctx context.Context, fd *regularFileFD, off ui
 	// Round up to a multiple of page size.
 	readSize, _ := hostarch.PageRoundUp(uint64(size))
 
-	// One request cannot exceed either maxRead or maxPages.
-	maxPages := fs.conn.maxRead >> hostarch.PageShift
+	// One request cannot exceed either maxRead or maxPages, but reads at least
+	// one page, also if the max_read mount option is smaller than a page.
+	maxPages := max(fs.conn.maxRead>>hostarch.PageShift, 1)
 	if maxPages > uint32(fs.conn.maxPages) {
 		maxPages = uint32(fs.conn.maxPages)
 	}
@@ -71,11 +72,8 @@ func (fs *filesystem) ReadInPages(ctx context.Context, fd *regularFileFD, off ui
 		in.Size = pagesCanRead << hostarch.PageShift
 
 		// TODO(gvisor.dev/issue/3247): support async read.
-		res, err := fd.inode().callRaw(ctx, linux.FUSE_READ, &in)
+		res, err := fd.inode().callRaw(ctx, linux.FUSE_READ, &in, sizeRange{max: in.Size})
 		if err != nil {
-			return nil, 0, err
-		}
-		if err := res.Error(); err != nil {
 			return nil, 0, err
 		}
 
@@ -95,6 +93,10 @@ func (fs *filesystem) ReadInPages(ctx context.Context, fd *regularFileFD, off ui
 
 		outs = append(outs, out)
 		sizeRead += uint32(len(out))
+		// The next reply would not continue the data of a short one.
+		if len(out) < int(in.Size) {
+			break
+		}
 
 		pagesRead += pagesCanRead
 	}

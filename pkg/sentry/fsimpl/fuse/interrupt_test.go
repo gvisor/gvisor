@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -27,16 +28,12 @@ import (
 // newBareConnection returns a connection that isn't attached to a device.
 func newBareConnection(t *testing.T) *connection {
 	t.Helper()
-	conn, err := newFUSEConnectionOpts(&filesystemOptions{maxActiveRequests: 10})
-	if err != nil {
-		t.Fatalf("newFUSEConnectionOpts: %v", err)
-	}
-	return conn
+	return newFUSEConnectionOpts(&filesystemOptions{maxActiveRequests: 10})
 }
 
 func newTestRequest(conn *connection, opcode linux.FUSEOpcode) *Request {
 	payload := primitive.Uint32(0)
-	return conn.NewRequest(auth.NewAnonymousCredentials(), 1, 1, opcode, &payload)
+	return conn.NewRequest(auth.NewAnonymousCredentials(), 1, 1, opcode, &payload, sizeRange{})
 }
 
 // newQueuedRequest queues a new request on conn, as Call would, and returns
@@ -44,11 +41,9 @@ func newTestRequest(conn *connection, opcode linux.FUSEOpcode) *Request {
 func newQueuedRequest(t *testing.T, conn *connection, opcode linux.FUSEOpcode) (*Request, *futureResponse) {
 	t.Helper()
 	r := newTestRequest(conn, opcode)
-	conn.mu.Lock()
-	defer conn.mu.Unlock()
-	fut, err := conn.callFutureLocked(r)
+	fut, err := conn.callFuture(context.Background(), r)
 	if err != nil {
-		t.Fatalf("callFutureLocked: %v", err)
+		t.Fatalf("callFuture: %v", err)
 	}
 	return r, fut
 }
@@ -89,20 +84,21 @@ func TestHandleInterruptReply(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		unique  linux.FUSEOpID
-		size    uint32
 		wantErr error
 	}{
-		{"unknown request", fut.unique + 100, size, linuxerr.ENOENT},
-		{"unsent request", unsentFut.unique, size, linuxerr.ENOENT},
-		{"bad size", fut.unique, size + 8, linuxerr.EINVAL},
-		{"EAGAIN without interrupt", fut.unique, size, linuxerr.EINVAL},
+		{"unknown request", fut.unique + 100, linuxerr.ENOENT},
+		{"unsent request", unsentFut.unique, linuxerr.ENOENT},
+		{"EAGAIN without interrupt", fut.unique, linuxerr.EINVAL},
 	} {
-		if got, err := interruptReplyLocked(conn, tc.unique, unix.EAGAIN, tc.size); got != nil || err != tc.wantErr {
+		if got, err := interruptReplyLocked(conn, tc.unique, unix.EAGAIN, size); got != nil || err != tc.wantErr {
 			t.Errorf("%s: got (%v, %v), want (nil, %v)", tc.name, got, err, tc.wantErr)
 		}
 	}
 
 	fut.interrupted = true
+	if got, err := interruptReplyLocked(conn, fut.unique, unix.EAGAIN, size+8); got != nil || err != linuxerr.EINVAL {
+		t.Errorf("bad size: got (%v, %v), want (nil, %v)", got, err, linuxerr.EINVAL)
+	}
 	if got, err := interruptReplyLocked(conn, fut.unique, unix.EAGAIN, size); got != fut || err != nil {
 		t.Errorf("EAGAIN: got (%v, %v), want (%v, nil)", got, err, fut)
 	}
@@ -155,6 +151,15 @@ func TestAbandonRequest(t *testing.T) {
 			}
 			if conn.numActiveRequests != wantActive {
 				t.Errorf("numActiveRequests = %d, want %d", conn.numActiveRequests, wantActive)
+			}
+			woken := false
+			select {
+			case <-conn.fullQueueCh:
+				woken = true
+			default:
+			}
+			if woken != tc.wantReleased {
+				t.Errorf("request that waits for capacity woken = %t, want %t", woken, tc.wantReleased)
 			}
 			wantQueued := !tc.sent && !tc.wantReleased
 			if queued := conn.queue.Front() == r; queued != wantQueued {

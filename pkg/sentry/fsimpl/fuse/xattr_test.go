@@ -18,19 +18,16 @@ import (
 	"fmt"
 	"testing"
 
-	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
-	"gvisor.dev/gvisor/pkg/usermem"
 )
 
 func TestFUSEXattr(t *testing.T) {
 	s := setup(t)
-	defer s.Destroy()
 
 	k := kernel.KernelFromContext(s.Ctx)
 
@@ -81,116 +78,77 @@ func TestFUSEXattr(t *testing.T) {
 	// Unblock the connection so that VFS operations (which call conn.Call) can proceed.
 	conn.setInitialized()
 
-	// We will run the mock daemon in a goroutine.
-	// It will handle requests and we will signal it when we are done.
-	killServer := make(chan struct{}, 1)
-	serverDone := make(chan struct{})
-
 	// Target xattr details.
 	xattrName := "user.test"
 	xattrVal := "value.test"
 	newXattrVal := "value.new"
 
-	go func() {
-		defer close(serverDone)
-		// Server loop.
-		for {
-			inBuf := make([]byte, linux.FUSE_MIN_READ_BUFFER)
-			inIOseq := usermem.BytesIOSequence(inBuf)
+	startDeviceServer(t, s, conn, fd, func(ctx context.Context, hdr linux.FUSEHeaderIn, payload []byte) error {
+		switch hdr.Opcode {
+		case linux.FUSE_GETXATTR:
+			var getXattrHdr linux.FUSEGetXattrHdr
+			nameBuf := getXattrHdr.UnmarshalUnsafe(payload)
+			name, _ := readCString(nameBuf)
 
-			n, serverKilled, err := ReadTest(task, fd, inIOseq, killServer)
-			if err != nil {
-				t.Errorf("ReadTest failed: %v", err)
-				return
-			}
-			if serverKilled {
-				return
-			}
-			if n <= 0 {
-				t.Errorf("ReadTest read no bytes")
-				return
+			if name != xattrName {
+				return fmt.Errorf("GetXattr: expected name %q, got %q", xattrName, name)
 			}
 
-			var hdr linux.FUSEHeaderIn
-			payloadBuf := hdr.UnmarshalUnsafe(inBuf)
-
-			switch hdr.Opcode {
-			case linux.FUSE_GETXATTR:
-				var getXattrHdr linux.FUSEGetXattrHdr
-				nameBuf := getXattrHdr.UnmarshalUnsafe(payloadBuf)
-				name, _ := readCString(nameBuf)
-
-				if name != xattrName {
-					t.Errorf("GetXattr: expected name %q, got %q", xattrName, name)
-					sendErrorReply(s.Ctx, t, fd, hdr.Unique, -int32(unix.ENODATA))
-					continue
+			if getXattrHdr.Size == 0 {
+				out := linux.FUSEGetXattrOut{
+					Size: uint32(len(xattrVal)),
 				}
-
-				if getXattrHdr.Size == 0 {
-					out := linux.FUSEGetXattrOut{
-						Size: uint32(len(xattrVal)),
-					}
-					replyBuf := make([]byte, out.SizeBytes())
-					out.MarshalBytes(replyBuf)
-					sendSuccessReply(s.Ctx, t, fd, hdr.Unique, replyBuf)
-				} else {
-					sendSuccessReply(s.Ctx, t, fd, hdr.Unique, []byte(xattrVal))
-				}
-
-			case linux.FUSE_SETXATTR:
-				var setXattrHdr linux.FUSESetXattrHdr
-				restBuf := setXattrHdr.UnmarshalUnsafe(payloadBuf)
-				name, valBuf := readCString(restBuf)
-				val := valBuf[:setXattrHdr.Size]
-
-				if name != xattrName {
-					t.Errorf("SetXattr: expected name %q, got %q", xattrName, name)
-					sendErrorReply(s.Ctx, t, fd, hdr.Unique, -int32(unix.EINVAL))
-					continue
-				}
-				if string(val) != newXattrVal {
-					t.Errorf("SetXattr: expected value %q, got %q", newXattrVal, val)
-					sendErrorReply(s.Ctx, t, fd, hdr.Unique, -int32(unix.EINVAL))
-					continue
-				}
-
-				// Success reply.
-				sendSuccessReply(s.Ctx, t, fd, hdr.Unique, nil)
-
-			case linux.FUSE_LISTXATTR:
-				var listXattrHdr linux.FUSEGetXattrHdr
-				listXattrHdr.UnmarshalUnsafe(payloadBuf)
-
-				replyData := []byte(xattrName + "\x00")
-				if listXattrHdr.Size == 0 {
-					out := linux.FUSEGetXattrOut{
-						Size: uint32(len(replyData)),
-					}
-					replyBuf := make([]byte, out.SizeBytes())
-					out.MarshalBytes(replyBuf)
-					sendSuccessReply(s.Ctx, t, fd, hdr.Unique, replyBuf)
-				} else {
-					sendSuccessReply(s.Ctx, t, fd, hdr.Unique, replyData)
-				}
-
-			case linux.FUSE_REMOVEXATTR:
-				name, _ := readCString(payloadBuf)
-
-				if name != xattrName {
-					t.Errorf("RemoveXattr: expected name %q, got %q", xattrName, name)
-					sendErrorReply(s.Ctx, t, fd, hdr.Unique, -int32(unix.ENODATA))
-					continue
-				}
-
-				// Success reply.
-				sendSuccessReply(s.Ctx, t, fd, hdr.Unique, nil)
-
-			default:
-				t.Errorf("Unexpected opcode: %v", hdr.Opcode)
-				sendErrorReply(s.Ctx, t, fd, hdr.Unique, -int32(unix.ENOSYS))
+				replyBuf := make([]byte, out.SizeBytes())
+				out.MarshalBytes(replyBuf)
+				return sendDeviceReply(ctx, fd, hdr.Unique, 0, replyBuf)
 			}
+			return sendDeviceReply(ctx, fd, hdr.Unique, 0, []byte(xattrVal))
+
+		case linux.FUSE_SETXATTR:
+			var setXattrHdr linux.FUSESetXattrHdr
+			restBuf := setXattrHdr.UnmarshalUnsafe(payload)
+			name, valBuf := readCString(restBuf)
+			val := valBuf[:setXattrHdr.Size]
+
+			if name != xattrName {
+				return fmt.Errorf("SetXattr: expected name %q, got %q", xattrName, name)
+			}
+			if string(val) != newXattrVal {
+				return fmt.Errorf("SetXattr: expected value %q, got %q", newXattrVal, val)
+			}
+
+			// Success reply.
+			return sendDeviceReply(ctx, fd, hdr.Unique, 0, nil)
+
+		case linux.FUSE_LISTXATTR:
+			var listXattrHdr linux.FUSEGetXattrHdr
+			listXattrHdr.UnmarshalUnsafe(payload)
+
+			replyData := []byte(xattrName + "\x00")
+			if listXattrHdr.Size == 0 {
+				out := linux.FUSEGetXattrOut{
+					Size: uint32(len(replyData)),
+				}
+				replyBuf := make([]byte, out.SizeBytes())
+				out.MarshalBytes(replyBuf)
+				return sendDeviceReply(ctx, fd, hdr.Unique, 0, replyBuf)
+			}
+			return sendDeviceReply(ctx, fd, hdr.Unique, 0, replyData)
+
+		case linux.FUSE_REMOVEXATTR:
+			name, _ := readCString(payload)
+
+			if name != xattrName {
+				return fmt.Errorf("RemoveXattr: expected name %q, got %q", xattrName, name)
+			}
+
+			// Success reply.
+			return sendDeviceReply(ctx, fd, hdr.Unique, 0, nil)
+
+		default:
+			return fmt.Errorf("unexpected opcode %d", hdr.Opcode)
 		}
-	}()
+	})
 
 	// Perform operations and verify.
 
@@ -254,42 +212,6 @@ func TestFUSEXattr(t *testing.T) {
 	err = s.VFS.RemoveXattrAt(s.Ctx, task.Credentials(), &pop, xattrName)
 	if err != nil {
 		t.Fatalf("RemoveXattrAt failed: %v", err)
-	}
-
-	// Clean up.
-	killServer <- struct{}{}
-	<-serverDone
-}
-
-func sendErrorReply(ctx context.Context, t *testing.T, fd *vfs.FileDescription, unique linux.FUSEOpID, errno int32) {
-	outBuf := make([]byte, linux.SizeOfFUSEHeaderOut)
-	outHeader := linux.FUSEHeaderOut{
-		Len:    linux.SizeOfFUSEHeaderOut,
-		Error:  errno,
-		Unique: unique,
-	}
-	outHeader.MarshalUnsafe(outBuf)
-	outIOseq := usermem.BytesIOSequence(outBuf)
-	if _, err := fd.Write(ctx, outIOseq, vfs.WriteOptions{}); err != nil {
-		t.Errorf("Write error reply failed: %v", err)
-	}
-}
-
-func sendSuccessReply(ctx context.Context, t *testing.T, fd *vfs.FileDescription, unique linux.FUSEOpID, payload []byte) {
-	payloadLen := uint32(len(payload))
-	outBuf := make([]byte, linux.SizeOfFUSEHeaderOut+payloadLen)
-	outHeader := linux.FUSEHeaderOut{
-		Len:    linux.SizeOfFUSEHeaderOut + payloadLen,
-		Error:  0,
-		Unique: unique,
-	}
-	outHeader.MarshalUnsafe(outBuf[:linux.SizeOfFUSEHeaderOut])
-	if payloadLen > 0 {
-		copy(outBuf[linux.SizeOfFUSEHeaderOut:], payload)
-	}
-	outIOseq := usermem.BytesIOSequence(outBuf)
-	if _, err := fd.Write(ctx, outIOseq, vfs.WriteOptions{}); err != nil {
-		t.Errorf("Write success reply failed: %v", err)
 	}
 }
 
