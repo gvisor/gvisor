@@ -466,13 +466,12 @@ func (e *connectionedEndpoint) Listen(ctx context.Context, backlog int) *syserr.
 		return syserr.ErrInvalidEndpointState
 	}
 	if e.boundSocketFD != nil {
-		// Until listen, the bound host socket does not supply readiness.
-		fd := e.boundSocketFD.NotificationFD()
-		if err := fdnotifier.AddFD(fd, e.WaitQueue); err != nil {
+		// The bound host socket supplies readiness only once it listens. Until
+		// then, the host reports a hangup for it, so register it afterwards.
+		if err := e.boundSocketFD.Listen(ctx, int32(backlog)); err != nil {
 			return syserr.FromError(err)
 		}
-		if err := e.boundSocketFD.Listen(ctx, int32(backlog)); err != nil {
-			fdnotifier.RemoveFD(fd)
+		if err := fdnotifier.AddFD(e.boundSocketFD.NotificationFD(), e.WaitQueue); err != nil {
 			return syserr.FromError(err)
 		}
 	}
@@ -726,13 +725,12 @@ func (e *connectionedEndpoint) RestoreBoundSocketFD(ctx context.Context, bsFD Bo
 		return syserr.ErrAlreadyBound.ToError()
 	}
 	if e.ListeningLocked() {
-		fd := bsFD.NotificationFD()
-		if err := fdnotifier.AddFD(fd, e.WaitQueue); err != nil {
+		// Listen first, for the same reason as in Listen.
+		if err := bsFD.Listen(ctx, int32(cap(e.acceptedChan))); err != nil {
 			bsFD.Close(ctx)
 			return err
 		}
-		if err := bsFD.Listen(ctx, int32(cap(e.acceptedChan))); err != nil {
-			fdnotifier.RemoveFD(fd)
+		if err := fdnotifier.AddFD(bsFD.NotificationFD(), e.WaitQueue); err != nil {
 			bsFD.Close(ctx)
 			return err
 		}
