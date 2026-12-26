@@ -165,6 +165,17 @@ type sender struct {
 	// +checklocks:ep.mu
 	writeList protectedWriteList
 
+	// sent indexes the sent segments of writeList for SACK loss recovery.
+	// Use sentSegments to read it.
+	//
+	// +checklocks:ep.mu
+	sent sentIndex `state:"nosave"`
+
+	// sackRanges is scratch space for sackedRanges.
+	//
+	// +checklocks:ep.mu
+	sackRanges []header.SACKBlock `state:"nosave"`
+
 	// resendTimer is used for RTOs.
 	resendTimer timer `state:"nosave"`
 
@@ -737,6 +748,7 @@ func (s *sender) splitSeg(seg *segment, size int) {
 		return
 	}
 	// Split this segment up.
+	s.sentIndexChanged(seg)
 	nSeg := seg.clone()
 	nSeg.pkt.Data().TrimFront(size)
 	nSeg.sequenceNumber.UpdateForward(seqnum.Size(size))
@@ -770,6 +782,23 @@ func (s *sender) splitSeg(seg *segment, size int) {
 //
 // +checklocks:s.ep.mu
 func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRtx bool) {
+	// With GSO a sent segment can be much larger than SMSS, and the walk
+	// splits such segments as it passes them. Otherwise the index gives the
+	// answer if the hint is one of its segments.
+	if x := s.sentSegments(); x.big == 0 && !x.off && nextSegHint != nil {
+		if i := x.firstFrom(nextSegHint.sequenceNumber); i < x.len() && x.at(i) == nextSegHint {
+			if seg, hint, rescue, ok := s.nextSegIndexed(x, i); ok {
+				return seg, hint, rescue
+			}
+		}
+	}
+	return s.nextSegWalk(nextSegHint)
+}
+
+// nextSegWalk is NextSeg by a walk of the write list from nextSegHint.
+//
+// +checklocks:s.ep.mu
+func (s *sender) nextSegWalk(nextSegHint *segment) (nextSeg, hint *segment, rescueRtx bool) {
 	var s3 *segment
 	var s4 *segment
 	// Step 1.
@@ -867,6 +896,155 @@ func (s *sender) NextSeg(nextSegHint *segment) (nextSeg, hint *segment, rescueRt
 	return s4, nil, true
 }
 
+// nextSegIndexed is NextSeg from the from-th segment of x, when no segment of
+// x is larger than SMSS. It returns what nextSegWalk returns from that
+// segment, without passing over every sent segment. ok is false if the write
+// list is not sent data, then at most a FIN, then unsent data, or if the
+// SACKed ranges are not as sackedRanges expects; the caller walks then.
+//
+// +checklocks:s.ep.mu
+func (s *sender) nextSegIndexed(x *sentIndex, from int) (nextSeg, hint *segment, rescueRtx, ok bool) {
+	// last is the last sent segment: the last of x, or a segment without
+	// data after it.
+	n := x.len()
+	last := x.at(n - 1)
+	for seg := last.Next(); seg != nil && s.isAssignedSequenceNumber(seg) && seg.sequenceNumber.LessThan(s.SndNxt); seg = seg.Next() {
+		if seg.payloadSize() != 0 {
+			return nil, nil, false, false
+		}
+		last = seg
+	}
+	// unsent is whether a segment after the sent ones has not been sent.
+	unsent := last.Next() != nil
+	ranges, ok := s.sackedRanges()
+	if !ok {
+		return nil, nil, false, false
+	}
+	sacked := func(seq seqnum.Value) (int, bool) {
+		// The first range that ends above seq.
+		k := sort.Search(len(ranges), func(k int) bool {
+			return seq.LessThan(ranges[k].End)
+		})
+		return k, k < len(ranges) && ranges[k].Start.LessThanEq(seq)
+	}
+
+	// See RFC 6675 Section 4
+	//
+	//     1. If there exists a smallest unSACKED sequence number
+	//     'S2' that meets the following 3 criteria for determinig
+	//     loss, the sequence range of one segment of up to SMSS
+	//     octets starting with S2 MUST be returned.
+	//
+	//    (1.a) S2 is greater than HighRxt
+	//    (1.b) S2 is less than highest octet covered by
+	//    any received SACK.
+	//    (1.c) IsLost(S2) returns true.
+	//
+	// IsLost holds for every unSACKed sequence number below some point and
+	// for none above it. So only the first unSACKed segment that meets
+	// (1.a) and (1.b) can meet (1.c), and if it does not, it is the segment
+	// of rule (3).
+	var s3 *segment
+	meets := func(seq seqnum.Value) bool {
+		return s.FastRecovery.HighRxt.LessThan(seq) && seq.LessThan(s.ep.scoreboard.maxSACKED)
+	}
+	i := x.firstFrom(s.FastRecovery.HighRxt + 1)
+	if i < from {
+		i = from
+	}
+	for i < n {
+		seg := x.at(i)
+		if !meets(seg.sequenceNumber) {
+			break
+		}
+		k, ok := sacked(seg.sequenceNumber)
+		if !ok {
+			s3 = seg
+			break
+		}
+		// The first byte of every segment that starts in this range is
+		// SACKed.
+		i = max(i+1, x.firstFrom(ranges[k].End))
+	}
+	if s3 == nil {
+		// The segments without data.
+		for seg := x.at(n - 1); seg != last; {
+			seg = seg.Next()
+			if _, ok := sacked(seg.sequenceNumber); !ok && meets(seg.sequenceNumber) {
+				s3 = seg
+				break
+			}
+		}
+	}
+	if s3 != nil && s.ep.scoreboard.IsLost(s3.sequenceNumber) {
+		return s3, s3.Next(), false, true
+	}
+
+	// Step (2): "If no sequence number 'S2' per rule (1)
+	// exists but there exists available unsent data and the
+	// receiver's advertised window allows, the sequence
+	// range of one segment of up to SMSS octets of
+	// previously unsent data starting with sequence number
+	// HighData+1 MUST be returned."
+	for seg := s.writeNext; seg != nil; seg = seg.Next() {
+		if s.isAssignedSequenceNumber(seg) && seg.sequenceNumber.LessThan(s.SndNxt) {
+			continue
+		}
+		// We do not split the segment here to <= smss as it has
+		// potentially not been assigned a sequence number yet.
+		return seg, nil, false, true
+	}
+
+	// NextSeg():
+	//
+	// (3): If the conditions for rules (1) and (2)
+	// fail, but there exists an unSACKed sequence
+	// number S3 that meets the criteria for
+	// detecting loss given in steps 1.a and 1.b
+	// above (specifically excluding (1.c)) then one
+	// segment of upto SMSS octets starting with S3
+	// SHOULD be returned.
+	if s3 != nil {
+		if unsent {
+			return s3, nil, false, true
+		}
+		return s3, s3.Next(), false, true
+	}
+
+	// NextSeg():
+	//
+	//     (4) If the conditions for (1), (2) and (3) fail,
+	//     but there exists outstanding unSACKED data, we
+	//     provide the opportunity for a single "rescue"
+	//     retransmission per entry into loss recovery. If
+	//     HighACK is greater than RescueRxt (or RescueRxt
+	//     is undefined), then one segment of upto SMSS
+	//     octets that MUST include the highest outstanding
+	//     unSACKed sequence number SHOULD be returned, and
+	//     RescueRxt set to RecoveryPoint. HighRxt MUST NOT
+	//     be updated.
+	if !s.FastRecovery.RescueRxt.LessThan(s.SndUna - 1) {
+		return nil, nil, true, true
+	}
+	// The last sent segment whose first byte is not SACKed: first the
+	// segments without data, then those of x.
+	for seg := last; seg != x.at(n-1); seg = seg.Prev() {
+		if _, ok := sacked(seg.sequenceNumber); !ok {
+			return seg, nil, true, true
+		}
+	}
+	for i := n - 1; i >= from; {
+		seg := x.at(i)
+		k, ok := sacked(seg.sequenceNumber)
+		if !ok {
+			return seg, nil, true, true
+		}
+		// The last segment that starts below this range.
+		i = min(i-1, x.firstFrom(ranges[k].Start)-1)
+	}
+	return nil, nil, true, true
+}
+
 // maybeSendSegment tries to send the specified segment and either coalesces
 // other segments into this one or splits the specified segment based on the
 // lower of the specified limit value or the receivers window size specified by
@@ -901,6 +1079,7 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 					break
 				}
 				seg.merge(nSeg)
+				s.sentIndexRemove(nSeg)
 				s.writeList.Remove(nSeg)
 				nSeg.DecRef()
 			}
@@ -1042,6 +1221,7 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 	// retransmitting some previously sent data).
 	if s.SndNxt.LessThan(segEnd) {
 		s.SndNxt = segEnd
+		s.sentIndexAdd(seg)
 		if seg.payloadSize()%s.MaxPayloadSize != 0 {
 			s.smallSegmentEnd = segEnd
 		}
@@ -1243,48 +1423,23 @@ func (s *sender) SetPipe() {
 	if !s.ep.SACKPermitted || !s.FastRecovery.Active {
 		return
 	}
-	pipe := 0
-	smss := seqnum.Size(s.ep.scoreboard.SMSS())
-	for s1 := s.writeList.Front(); s1 != nil && s1.payloadSize() != 0 && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
-		// With GSO each segment can be much larger than SMSS. So check the segment
-		// in SMSS sized ranges.
-		segEnd := s1.sequenceNumber.Add(seqnum.Size(s1.payloadSize()))
-		for startSeq := s1.sequenceNumber; startSeq.LessThan(segEnd); startSeq = startSeq.Add(smss) {
-			endSeq := startSeq.Add(smss)
-			if segEnd.LessThan(endSeq) {
-				endSeq = segEnd
-			}
-			sb := header.SACKBlock{Start: startSeq, End: endSeq}
-			// SetPipe():
-			//
-			// After initializing pipe to zero, the following steps are
-			// taken for each octet 'S1' in the sequence space between
-			// HighACK and HighData that has not been SACKed:
-			if !s1.sequenceNumber.LessThan(s.SndNxt) {
-				break
-			}
-			if s.ep.scoreboard.IsSACKED(sb) {
-				continue
-			}
-
-			// SetPipe():
-			//
-			//    (a) If IsLost(S1) returns false, Pipe is incremened by 1.
-			//
-			// NOTE: here we mark the whole segment as lost. We do not try
-			// and test every byte in our write buffer as we maintain our
-			// pipe in terms of outstanding packets and not bytes.
-			if !s.ep.scoreboard.IsRangeLost(sb) {
-				pipe++
-			}
-			// SetPipe():
-			//    (b) If S1 <= HighRxt, Pipe is incremented by 1.
-			if s1.sequenceNumber.LessThanEq(s.FastRecovery.HighRxt) {
-				pipe++
-			}
-		}
-	}
-	s.Outstanding = pipe
+	// With GSO each segment can be much larger than SMSS, so pipe() counts
+	// pieces of up to SMSS bytes:
+	//
+	// SetPipe():
+	//
+	// After initializing pipe to zero, the following steps are
+	// taken for each octet 'S1' in the sequence space between
+	// HighACK and HighData that has not been SACKed:
+	//
+	//    (a) If IsLost(S1) returns false, Pipe is incremened by 1.
+	//
+	// NOTE: here we mark the whole segment as lost. We do not try
+	// and test every byte in our write buffer as we maintain our
+	// pipe in terms of outstanding packets and not bytes.
+	//
+	//    (b) If S1 <= HighRxt, Pipe is incremented by 1.
+	s.Outstanding = s.pipe()
 }
 
 // shouldEnterRecovery returns true if the sender should enter fast recovery
@@ -1720,6 +1875,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			datalen := seg.logicalLen()
 			if datalen > ackLeft {
 				prevCount := s.pCount(seg, s.MaxPayloadSize)
+				s.sentIndexChanged(seg)
 				seg.TrimFront(ackLeft)
 				seg.sequenceNumber.UpdateForward(ackLeft)
 				s.Outstanding -= prevCount - s.pCount(seg, s.MaxPayloadSize)
@@ -1736,6 +1892,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 				s.rc.detectReorder(seg)
 			}
 
+			s.sentIndexRemove(seg)
 			s.writeList.Remove(seg)
 
 			// If SACK is enabled then only reduce outstanding if
@@ -1994,6 +2151,7 @@ func (s *sender) corkTimerExpired() tcpip.Error {
 	if seg == nil {
 		return nil
 	}
+	s.sentIndexRenumbered(seg)
 	seg.sequenceNumber = s.SndNxt
 	seg.flags = header.TCPFlagAck | header.TCPFlagPsh
 	// Drain all the segments.
