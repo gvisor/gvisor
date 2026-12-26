@@ -297,6 +297,11 @@ func (e *Endpoint) Restore(_ *stack.Stack) {
 			e.protocol.restoreProbes = append(e.protocol.restoreProbes, e)
 			e.protocol.mu.Unlock()
 		}
+		// Restart the keepalive timer, which Restore only reinitialized
+		// above, so an idle connection probes its peer after a restore
+		// without waiting for a segment to arrive. resetKeepaliveTimer
+		// disables the timer when keepalive is off or data is unacked.
+		e.resetKeepaliveTimer(false /* receivedData */)
 		e.rcv.delayedACK = e.protocol.delayedACKEnabled()
 		if e.rcv.RcvNxt != e.snd.MaxSentAck {
 			// Rearm the timer for an ACK that was delayed at save.
