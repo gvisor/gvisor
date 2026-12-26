@@ -600,7 +600,7 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 	if err != nil {
 		return err
 	}
-	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+	if err := parent.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
 		return err
 	}
 	if err := rp.Mount().CheckBeginWrite(); err != nil {
@@ -655,12 +655,15 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 		return linuxerr.ENOTDIR
 	}
 
-	if vfs.LandlockDomainOf(rp.Credentials()) != nil {
-		// Look the child up before the Landlock check, so that a missing
-		// child fails with ENOENT rather than with the denial. Callers
-		// without a domain do not pay for the lookup.
+	// A missing child takes precedence over a permission denial. Otherwise
+	// leave the lookup to the host unless Landlock requires it.
+	permErr := parent.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec)
+	if permErr != nil || vfs.LandlockDomainOf(rp.Credentials()) != nil {
 		if _, err := fs.getChildLocked(ctx, parent, name, &ds); err != nil {
 			return err
+		}
+		if permErr != nil {
+			return permErr
 		}
 		removeAccessFS := uint64(linux.LANDLOCK_ACCESS_FS_REMOVE_FILE)
 		if dir {
