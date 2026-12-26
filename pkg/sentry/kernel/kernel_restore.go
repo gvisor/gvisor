@@ -21,6 +21,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -344,7 +345,8 @@ func (k *Kernel) loadMemoryFiles(ctx context.Context, r io.Reader) error {
 //   - Report errors as they occur.
 type AsyncMFLoader struct {
 	// privateMFsChan is used to tell the background goroutine about private
-	// MemoryFiles, once they are known. This channel is written to exactly once.
+	// MemoryFiles, once they are known. This channel is written to exactly once,
+	// or closed by Abort.
 	privateMFsChan chan privateMFsInfo
 
 	// Error fields are published by WaitGroup completion rather than a mutex:
@@ -432,7 +434,12 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
 		return
 	}
 	timeline.Reached("waiting for privateMF info")
-	info := <-mfl.privateMFsChan
+	info, ok := <-mfl.privateMFsChan
+	if !ok {
+		log.Infof("Loading of MemoryFiles aborted")
+		mfl.metadataErr = linuxerr.ECANCELED
+		return
+	}
 	timeline.Reached("received privateMFs info")
 	log.Infof("Loading metadata for %d private MemoryFiles", len(info.mfmap))
 	if err := loadPrivateMemoryFiles(ctx, pagesMetadata, info.mfmap, info.fsCheckpointed, &opts); err != nil {
@@ -462,6 +469,20 @@ func (mfl *AsyncMFLoader) KickoffPrivate(ctx context.Context, mfmap map[checkpoi
 		mfmap:          mfmap,
 		fsCheckpointed: FSCheckpointedMemoryFilesFromContext(ctx),
 	}
+}
+
+// Abort stops loading and waits until the background goroutines use neither the
+// main MemoryFile nor the pages file. The contents of the main MemoryFile are
+// then undefined, and the caller may destroy it.
+//
+// Preconditions: Neither KickoffPrivate nor Abort has been called.
+func (mfl *AsyncMFLoader) Abort() {
+	close(mfl.privateMFsChan)
+	mfl.mainMFStartWg.Wait()
+	if mfl.apfl != nil {
+		mfl.apfl.Cancel()
+	}
+	mfl.loadWg.Wait()
 }
 
 // Unthrottle allows page loading to use full I/O parallelism.
