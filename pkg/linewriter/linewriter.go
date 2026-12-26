@@ -33,8 +33,8 @@ type Writer struct {
 
 	// emit flushes individual lines and is fixed after construction.
 	// Write calls it synchronously with Mutex held, so it must not reenter
-	// this Writer. checklocks cannot recover that owner through the function.
-	emit func(p []byte)
+	// this Writer.
+	emit func(p []byte) // +checklocksignore=may require checklocks annotation: The field is immutable; Mutex serializes the calls.
 }
 
 // NewWriter creates a Writer which emits using emitter.
