@@ -31,6 +31,18 @@ import (
 // TTYB_DEFAULT_MEM_LIMIT.
 const waitBufMaxBytes = 131072
 
+// echoMaxBytes is how far echo output may take a queue's wait buffer past
+// waitBufMaxBytes. Echo beyond that is dropped, so a master that does not
+// read cannot make it grow without bound. Linux likewise keeps at most
+// N_TTY_BUF_SIZE bytes of pending echo and discards the rest
+// (n_tty.c:__process_echoes()).
+const echoMaxBytes = canonMaxBytes
+
+// eofMarker takes the place of the EOF character at the end of a line in
+// canonical mode, as __DISABLED_CHAR does in n_tty.c. A complete line that
+// ends with it ends with EOF.
+const eofMarker = 0
+
 // queue represents one of the input or output queues between a pty master and
 // replica. Bytes written to a queue are added to the read buffer until it is
 // full, at which point they are written to the wait buffer. Bytes are
@@ -66,6 +78,28 @@ type queue struct {
 	//
 	// +checklocks:mu
 	readable bool
+
+	// lineLens holds, in canonical mode, the length of each complete line at
+	// the start of readBuf, in order. A line ended by the EOF character ends
+	// with eofMarker instead, which read does not return. In canonical
+	// mode, readable is true exactly when lineLens is not empty. It
+	// corresponds to the line ends Linux marks in n_tty_data.read_flags.
+	// Only the input queue uses it.
+	//
+	// +checklocks:mu
+	lineLens []int
+
+	// canonLen is the sum of lineLens: the bytes of readBuf that belong to
+	// complete lines. Bytes after them form the line being edited.
+	//
+	// +checklocks:mu
+	canonLen int
+
+	// lnext indicates that the previous input character was VLNEXT, so the
+	// next one is taken literally. Only the input queue uses it.
+	//
+	// +checklocks:mu
+	lnext bool
 
 	// transformer processes bytes entering the queue. For example, its
 	// transform method might convert '\r' to '\n'.
@@ -105,7 +139,18 @@ func (q *queue) readableSize(t *kernel.Task, io usermem.IO, args arch.SyscallArg
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	size := primitive.Int32(0)
-	if q.readable {
+	if len(q.lineLens) > 0 {
+		// Canonical mode: only complete lines count, without their EOF
+		// markers, as in n_tty.c:inq_canon().
+		size = primitive.Int32(q.canonLen)
+		end := 0
+		for _, n := range q.lineLens {
+			end += n
+			if q.readBuf[end-1] == eofMarker {
+				size--
+			}
+		}
+	} else if q.readable {
 		size = primitive.Int32(len(q.readBuf))
 	}
 
@@ -145,35 +190,62 @@ func (q *queue) read(ctx context.Context, dst usermem.IOSequence, l *lineDiscipl
 		dst = dst.DropFirst(pktHdrLen)
 	}
 
+	if dst.NumBytes() == 0 {
+		return int64(pktHdrLen), false, false, nil
+	}
 	if dst.NumBytes() > canonMaxBytes {
 		dst = dst.TakeFirst(canonMaxBytes)
+	}
+	// In canonical mode, a read returns at most one line. Once it has
+	// returned the last byte of a line ended by EOF, it also consumes the
+	// EOF marker, as n_tty.c:canon_copy_from_read_buf() and
+	// canon_skip_eof() do.
+	var eofLen int
+	if len(q.lineLens) > 0 {
+		lineLen := q.lineLens[0]
+		if q.readBuf[lineLen-1] == eofMarker {
+			eofLen = 1
+		}
+		if dst.NumBytes() > int64(lineLen-eofLen) {
+			dst = dst.TakeFirst(lineLen - eofLen)
+		}
 	}
 
 	n, err := dst.CopyOutFrom(ctx, safemem.ReaderFunc(func(dst safemem.BlockSeq) (uint64, error) {
 		// CopyOutFrom invokes this callback synchronously with q.mu held.
 		// checklocks does not propagate that lock state into a passed callback.
 		src := safemem.BlockSeqOf(safemem.BlockFromSafeSlice(q.readBuf)) // +checklocksignore
-		n, err := safemem.CopySeq(dst, src)
-		if err != nil {
-			return 0, err
-		}
-		q.readBuf = q.readBuf[n:] // +checklocksignore
-
-		// If we read everything, this queue is no longer readable.
-		if len(q.readBuf) == 0 { // +checklocksignore
-			q.readable = false // +checklocksignore
-		}
-
-		return n, nil
+		return safemem.CopySeq(dst, src)
 	}))
-	if err != nil {
+	// CopyOutFrom may copy a prefix of dst and then fail. The bytes copied
+	// are consumed and reported; the rest stay queued.
+	if n == 0 && err != nil {
 		return 0, false, false, err
+	}
+	consumed := int(n)
+	if len(q.lineLens) > 0 {
+		if eofLen > 0 && consumed == q.lineLens[0]-eofLen {
+			consumed += eofLen
+		}
+		q.lineLens[0] -= consumed
+		q.canonLen -= consumed
+		if q.lineLens[0] == 0 {
+			q.lineLens = q.lineLens[1:]
+		}
+	}
+	q.readBuf = q.readBuf[consumed:]
+	// In canonical mode, the queue stays readable while a complete line is
+	// left. Otherwise it is readable while any byte is left.
+	if q == &l.inQueue && l.termios.LEnabled(linux.ICANON) {
+		q.readable = len(q.lineLens) > 0
+	} else {
+		q.readable = len(q.readBuf) > 0
 	}
 
 	// Move data from the queue's wait buffer to its read buffer.
 	nPushed, notifyEcho := q.pushWaitBufLocked(l)
 
-	return int64(n) + int64(pktHdrLen), nPushed > 0, notifyEcho, nil
+	return int64(n) + int64(pktHdrLen), nPushed > 0, notifyEcho, err
 }
 
 // write writes to q from userspace.
@@ -193,11 +265,15 @@ func (q *queue) write(ctx context.Context, src usermem.IOSequence, l *lineDiscip
 		// CopyInTo invokes this callback synchronously with q.mu held.
 		// checklocks does not propagate that lock state into a passed callback.
 		copyLen := src.NumBytes()
-		room := waitBufMaxBytes - q.waitBufLen // +checklocksignore
-		// If out of room, return EAGAIN.
-		if room == 0 && copyLen > 0 {
-			return 0, linuxerr.ErrWouldBlock
+		// If out of room, return EAGAIN. Echo may have taken the wait
+		// buffer past waitBufMaxBytes.
+		if q.waitBufLen >= waitBufMaxBytes { // +checklocksignore
+			if copyLen > 0 {
+				return 0, linuxerr.ErrWouldBlock
+			}
+			return 0, nil
 		}
+		room := waitBufMaxBytes - q.waitBufLen // +checklocksignore
 		// Cap the size of the wait buffer.
 		if copyLen > room {
 			copyLen = room
@@ -225,7 +301,8 @@ func (q *queue) write(ctx context.Context, src usermem.IOSequence, l *lineDiscip
 	return n, notifyEcho, nil
 }
 
-// writeBytes writes to q from b.
+// writeEcho writes echo output b to q, unless echo has already taken q's wait
+// buffer echoMaxBytes past its limit, in which case b is dropped.
 //
 // The returned boolean indicates whether to notify master readers of possible
 // echo output.
@@ -233,10 +310,13 @@ func (q *queue) write(ctx context.Context, src usermem.IOSequence, l *lineDiscip
 // +checklocksread:l.termiosMu
 // +checklocksexclude:q.mu
 // +checklocksexclude:l.outQueue.mu
-func (q *queue) writeBytes(b []byte, l *lineDiscipline) bool {
+func (q *queue) writeEcho(b []byte, l *lineDiscipline) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	if q.waitBufLen >= waitBufMaxBytes+echoMaxBytes {
+		return false
+	}
 	// Write to the wait buffer.
 	q.waitBufAppend(b)
 	_, notifyEcho := q.pushWaitBufLocked(l)
@@ -287,6 +367,9 @@ func (q *queue) pushWaitBufLocked(l *lineDiscipline) (int, bool) {
 //
 // +checklocks:q.mu
 func (q *queue) waitBufAppend(b []byte) {
+	if len(b) == 0 {
+		return
+	}
 	q.waitBuf = append(q.waitBuf, b)
 	q.waitBufLen += uint64(len(b))
 }
@@ -299,8 +382,19 @@ func (q *queue) waitBufAppend(b []byte) {
 func (q *queue) flush() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.readBuf = nil
-	q.readable = false
+	q.clearReadBufLocked()
 	q.waitBuf = nil
 	q.waitBufLen = 0
+}
+
+// clearReadBufLocked discards the processed input in the read buffer, as
+// n_tty.c:reset_buffer_flags() does.
+//
+// +checklocks:q.mu
+func (q *queue) clearReadBufLocked() {
+	q.readBuf = nil
+	q.readable = false
+	q.lineLens = nil
+	q.canonLen = 0
+	q.lnext = false
 }
