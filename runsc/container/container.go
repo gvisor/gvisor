@@ -241,6 +241,10 @@ func New(conf *config.Config, args Args) (*Container, error) {
 		}
 	}
 
+	if conf.FilestoreAdoptDir != "" && (args.CheckpointDirPath == "" || len(args.FSRestoreImagePaths) != 0 || args.NoRootContainer || !specutils.IsRootContainer(args.Spec)) {
+		return nil, fmt.Errorf("external filestores require a full checkpoint restore into a new root container")
+	}
+
 	if err := validateID(args.ID); err != nil {
 		return nil, err
 	}
@@ -1115,6 +1119,13 @@ func (c *Container) ForwardSignals(pid int32, fgProcess bool) func() {
 // Checkpoint sends the checkpoint call to the container.
 // The statefile will be written to f, the file at the specified image-path.
 func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandbox.CheckpointOpts) error {
+	return c.checkpoint(conf, imagePath, opts, c.Sandbox.Checkpoint)
+}
+
+// checkpoint owns the prepared filestore descriptors through capture and
+// persistence. save reports when responsibility passes to a potentially
+// destructive RPC, including the case where its response is lost.
+func (c *Container) checkpoint(conf *config.Config, imagePath string, opts sandbox.CheckpointOpts, save func(*config.Config, string, string, sandbox.CheckpointOpts) error) error {
 	log.Debugf("Checkpoint container, cid: %s", c.ID)
 	if err := c.requireStatus("checkpoint", Created, Running, Paused); err != nil {
 		return err
@@ -1124,7 +1135,40 @@ func (c *Container) Checkpoint(conf *config.Config, imagePath string, opts sandb
 		// for it to exit. The caller is expected to resume or delete it.
 		opts.SkipWaitForExit = true
 	}
-	return c.Sandbox.Checkpoint(conf, c.ID, imagePath, opts)
+	if opts.FilestoreSnapshotDir != "" {
+		if len(opts.SplitFSCheckpointPaths) != 0 {
+			return fmt.Errorf("external filestores do not support split filesystem checkpoint")
+		}
+		if !c.Sandbox.FilestoreReflink {
+			return fmt.Errorf("filestore snapshots require creating the sandbox with --filestore-reflink=enabled")
+		}
+		files, err := c.prepareFilestoreSnapshot(opts.FilestoreSnapshotDir)
+		if err != nil {
+			return err
+		}
+		opts.FilestoreSnapshotFiles = files
+		// Before the RPC, files are disposable. Once the RPC is attempted,
+		// the source may be gone even if the response is lost: retain every
+		// artifact, close all FDs, and report unconfirmed completion on error.
+		attempted := false
+		opts.SaveStarted = func() { attempted = true }
+		defer func() {
+			for _, file := range files {
+				file.Close()
+				if !attempted {
+					os.Remove(file.Name())
+				}
+			}
+		}()
+		if err := save(conf, c.ID, imagePath, opts); err != nil {
+			if attempted {
+				return fmt.Errorf("checkpoint completion/durability unconfirmed; artifacts retained in %q and %q: %w", imagePath, opts.FilestoreSnapshotDir, err)
+			}
+			return err
+		}
+		return nil
+	}
+	return save(conf, c.ID, imagePath, opts)
 }
 
 // FSSave sends the filesystem checkpointing call to the container.
@@ -1456,13 +1500,39 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 // specutils.MountConfs.
 //
 // Precondition: gofer process must be running.
-func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints, mountConfs []*specutils.GoferMountConf) ([]*os.File, error) {
+func (c *Container) createGoferFilestores(conf *config.Config, mountHints *sentryapi.PodMountHints, mountConfs []*specutils.GoferMountConf) ([]*os.File, error) {
+	ovlConf := conf.GetOverlay2()
 	var goferFilestores []*os.File
+	clean := cleanup.Make(func() {
+		for _, file := range goferFilestores {
+			file.Close()
+		}
+	})
+	defer clean.Clean()
 	// NOTE(gvisor.dev/issue/9834): Create the filestores in the gofer mount
 	// namespace, so that they don't prevent the host mount points from being
 	// unmounted from the host's mount namespace. We will use /proc/pid/root
 	// to access gofer's mount namespace. See proc_pid_root(5).
 	goferRootfs := fmt.Sprintf("/proc/%d/root", c.GoferPid.Load())
+
+	if conf.FilestoreAdoptDir != "" {
+		if !ovlConf.Medium().IsBackedByAnon() {
+			return nil, fmt.Errorf("filestore adoption requires an overlay2 directory")
+		}
+		names, err := c.filestoreSnapshotNames()
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range names {
+			f, err := cloneFilestore(conf.FilestoreAdoptDir, name, goferRootfs, ovlConf.Medium().HostFileDir())
+			if err != nil {
+				return nil, err
+			}
+			goferFilestores = append(goferFilestores, f)
+		}
+		clean.Release()
+		return goferFilestores, nil
+	}
 
 	// Handle rootfs first.
 	rootfsConf := c.GoferMountConfs[0]
@@ -1492,6 +1562,7 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
 		// running with seccomp filters that do not allow this.
 		hostmm.IMAWorkAroundForMemFile(filestore.Fd())
 	}
+	clean.Release()
 	return goferFilestores, nil
 }
 
@@ -1877,6 +1948,9 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		return nil, nil, nil, nil, fmt.Errorf("nvidia-container-runtime-hook cannot be used together with non-lisafs backed root mount")
 	}
 	if !shouldSpawnGofer(c.Spec, conf, c.GoferMountConfs) {
+		if conf.FilestoreAdoptDir != "" {
+			return nil, nil, nil, nil, fmt.Errorf("cannot adopt filestores without a gofer")
+		}
 		if !c.GoferMountConfs[0].ShouldUseErofs() {
 			panic("goferless mode is only possible with EROFS rootfs")
 		}
@@ -2212,7 +2286,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 			return nil, nil, nil, nil, fmt.Errorf("setting up nvproxy for gofer: %w", err)
 		}
 	}
-	goferFilestores, err = c.createGoferFilestores(conf.GetOverlay2(), mountHints, mountConfs)
+	goferFilestores, err = c.createGoferFilestores(conf, mountHints, mountConfs)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("creating gofer filestore files: %w", err)
 	}

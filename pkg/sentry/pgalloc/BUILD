@@ -229,6 +229,7 @@ go_test(
         "pagesize_arm64_test.go",
         "pgalloc_64k_test.go",
         "pgalloc_test.go",
+        "save_restore_external_test.go",
         "save_restore_test.go",
     ],
     embed = [":pgalloc"],
