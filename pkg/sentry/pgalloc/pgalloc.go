@@ -500,9 +500,10 @@ func (f *MemoryFile) initFields() {
 	f.chunks.Store(&chunks)
 }
 
-// Destroy releases all resources used by f.
+// Destroy releases all resources used by f, and stops accounting pages that
+// have not been freed.
 //
-// Preconditions: All pages allocated by f have been freed.
+// Preconditions: No page allocated by f is in use.
 //
 // Postconditions: None of f's methods may be called after Destroy.
 func (f *MemoryFile) Destroy() {
@@ -512,7 +513,7 @@ func (f *MemoryFile) Destroy() {
 	f.releaseCond.Signal()
 }
 
-// Preconditions: f.mu must be locked.
+// +checklocks:f.mu
 func (f *MemoryFile) releaserDestroyLocked() {
 	if !f.destroyed {
 		panic("destroyed is no longer set")
@@ -524,6 +525,10 @@ func (f *MemoryFile) releaserDestroyLocked() {
 				panic(fmt.Sprintf("failed to decommit entire memory file during destruction: %v", err))
 			}
 		}
+	}
+
+	for maseg := f.memAcct.FirstSegment(); maseg.Ok(); maseg = maseg.NextSegment() {
+		f.uncommitLocked(maseg)
 	}
 
 	f.file.Close()
@@ -1138,20 +1143,28 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.memAcct.MutateFullRange(fr, func(maseg memAcctIterator) bool {
-		ma := maseg.ValuePtr()
-		if ma.knownCommitted {
-			ma.knownCommitted = false
-			malen := maseg.Range().Length()
-			f.knownCommittedBytes -= malen
-			if !f.opts.DisableMemoryAccounting {
-				usage.MemoryAccounting.Dec(malen, ma.kind, ma.memCgID)
-			}
-		}
-		// Update commitSeq to invalidate any observations made by
-		// concurrent calls to f.updateUsageLocked().
-		ma.commitSeq = f.commitSeq
+		f.uncommitLocked(maseg) // +checklocksforce: Decommit holds f.mu.
 		return true
 	})
+}
+
+// uncommitLocked marks the pages of maseg as not known to be committed, and
+// stops accounting them.
+//
+// +checklocks:f.mu
+func (f *MemoryFile) uncommitLocked(maseg memAcctIterator) {
+	ma := maseg.ValuePtr()
+	if ma.knownCommitted {
+		ma.knownCommitted = false
+		malen := maseg.Range().Length()
+		f.knownCommittedBytes -= malen
+		if !f.opts.DisableMemoryAccounting {
+			usage.MemoryAccounting.Dec(malen, ma.kind, ma.memCgID)
+		}
+	}
+	// Update commitSeq to invalidate any observations made by concurrent calls
+	// to f.updateUsageLocked().
+	ma.commitSeq = f.commitSeq
 }
 
 func (f *MemoryFile) commitFile(fr memmap.FileRange) error {
