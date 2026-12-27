@@ -133,11 +133,22 @@ type endpoint struct {
 	// its end of the communication pipe.
 	closed func(tcpip.Error) `state:"nosave"`
 
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable after New; mu serializes Attach and Close.
 	inboundDispatchers []linkDispatcher
 
-	// Each receive loop creates its own processors with these settings.
+	// processorsPerChannel is the number of processors that each receive loop
+	// creates.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable; Attach reads it to start the processors.
 	processorsPerChannel int
-	groEnabled           bool
+
+	// groEnabled is true if these processors use GRO.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable; Attach reads it to start the processors.
+	groEnabled bool
 
 	mu endpointRWMutex `state:"nosave"`
 

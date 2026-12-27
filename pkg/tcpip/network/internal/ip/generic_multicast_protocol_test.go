@@ -37,7 +37,9 @@ var _ ip.MulticastGroupProtocol = (*mockMulticastGroupProtocol)(nil)
 type mockMulticastGroupProtocolProtectedFields struct {
 	sync.RWMutex
 
-	genericMulticastGroup    ip.GenericMulticastProtocolState
+	// +checklocks:RWMutex
+	genericMulticastGroup ip.GenericMulticastProtocolState
+
 	sendReportGroupAddrCount map[netip.Addr]int
 	sendLeaveGroupAddrCount  map[netip.Addr]int
 	makeQueuePackets         bool
