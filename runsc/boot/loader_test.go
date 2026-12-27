@@ -3749,12 +3749,40 @@ func TestBeforeSaveMountNamespaces(t *testing.T) {
 	if err := l.beforeSaveMountNamespaces(); err != nil {
 		t.Fatalf("beforeSaveMountNamespaces() with consistent mount namespace failed: %v", err)
 	}
+	if err := l.checkRetainedMountNamespacesForSave(); err == nil {
+		t.Fatalf("checkRetainedMountNamespacesForSave() during save window succeeded, want error")
+	}
 	l.retainMountNamespace("concurrent", tg)
 	if _, release, err := l.mountNamespaceForContainer("concurrent"); err == nil {
 		release()
 		t.Fatalf("mountNamespaceForContainer(concurrent) during save window succeeded, want error")
 	}
 	l.afterSaveMountNamespaces(true)
+	// Replacing an existing entry drops the prior reference cleanly and leaves
+	// externalRetainedMntnsRefs balanced at zero.
+	l.retainMountNamespace("consistent", tg)
+	if err := l.checkRetainedMountNamespacesForSave(); err != nil {
+		t.Fatalf("checkRetainedMountNamespacesForSave() after replacing retained entry failed: %v", err)
+	}
+	// A pending lifecycle DecRef must also block checkpointing until DecRef
+	// completes.
+	pendingMntns := acquireThreadGroupMountNamespace(tg)
+	if pendingMntns == nil {
+		t.Fatalf("acquireThreadGroupMountNamespace(GlobalInit) = nil, want non-nil")
+	}
+	l.retainedMntnsMu.Lock()
+	l.externalRetainedMntnsRefs++
+	l.retainedMntnsMu.Unlock()
+	if err := l.checkRetainedMountNamespacesForSave(); err == nil {
+		t.Fatalf("checkRetainedMountNamespacesForSave() with pending lifecycle DecRef succeeded, want error")
+	}
+	if err := l.beforeSaveMountNamespaces(); err == nil {
+		t.Fatalf("beforeSaveMountNamespaces() with pending lifecycle DecRef succeeded, want error")
+	}
+	l.decRefRetainedMountNamespaces(ctx, pendingMntns)
+	if err := l.checkRetainedMountNamespacesForSave(); err != nil {
+		t.Fatalf("checkRetainedMountNamespacesForSave() after pending lifecycle DecRef failed: %v", err)
+	}
 	for _, cid := range []string{"consistent", "concurrent"} {
 		got, release, err := l.mountNamespaceForContainer(cid)
 		if err != nil {

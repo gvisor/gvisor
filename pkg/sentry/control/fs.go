@@ -71,7 +71,7 @@ func (f *Fs) resolveMountNamespace(containerID string, leader *kernel.Task, err 
 		err = fmt.Errorf("mount namespace for container %s has been destroyed", containerID)
 	}
 	if containerID != "" && f.MountNamespaceForContainer != nil {
-		if mntns, release, fallbackErr := f.MountNamespaceForContainer(containerID); fallbackErr == nil {
+		if mntns, release, fallbackErr := f.MountNamespaceForContainer(containerID); fallbackErr == nil && mntns != nil {
 			if release == nil {
 				release = func() { mntns.DecRef(ctx) }
 			}

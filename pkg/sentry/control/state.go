@@ -429,25 +429,6 @@ func snapshotPreSave(k *kernel.Kernel) *preSaveState {
 	return preSaveByKernel[k]
 }
 
-func postResumeAfterUnpause(k *kernel.Kernel, timeline *timing.Timeline, active *preSaveState) error {
-	if k.IsPaused() {
-		return nil
-	}
-	if k.TaskSet().IsExiting() {
-		clearDeferredPreSaveRollback(k)
-		return nil
-	}
-	if active != nil {
-		preSaveMu.Lock()
-		rolledBack := active.rolledBack
-		preSaveMu.Unlock()
-		if rolledBack {
-			return nil
-		}
-	}
-	return PostResume(k, timeline)
-}
-
 // Resume unpauses the kernel and runs PostResume. It associates the caller with
 // any active checkpoint before unpausing so that if a failed checkpoint's
 // rollback completes between Unpause and PostResume, Resume does not run a
@@ -455,13 +436,17 @@ func postResumeAfterUnpause(k *kernel.Kernel, timeline *timing.Timeline, active 
 func Resume(k *kernel.Kernel, timeline *timing.Timeline) error {
 	active := snapshotPreSave(k)
 	k.Unpause()
-	return postResumeAfterUnpause(k, timeline, active)
+	return postResume(k, timeline, active)
 }
 
 // PostResume is called after resuming the kernel.
 //
 // Precondition: The kernel should be running.
 func PostResume(k *kernel.Kernel, timeline *timing.Timeline) error {
+	return postResume(k, timeline, nil)
+}
+
+func postResume(k *kernel.Kernel, timeline *timing.Timeline, active *preSaveState) error {
 	for {
 		if k.IsPaused() {
 			// The kernel is still paused (double-pause can happen with Docker which
@@ -477,6 +462,10 @@ func PostResume(k *kernel.Kernel, timeline *timing.Timeline) error {
 		}
 
 		preSaveMu.Lock()
+		if active != nil && active.rolledBack {
+			preSaveMu.Unlock()
+			return nil
+		}
 		ps := preSaveByKernel[k]
 		if ps == nil {
 			preSaveMu.Unlock()
@@ -484,16 +473,13 @@ func PostResume(k *kernel.Kernel, timeline *timing.Timeline) error {
 		}
 		if ps.phase != preSaveDeferred {
 			// Wait for an in-flight checkpoint or rollback to finish or transition to
-			// deferred before deciding whether PostResume needs to act.
+			// deferred before deciding whether PostResume needs to act. Track ps as
+			// active so the next iteration checks ps.rolledBack under the same lock
+			// as the registry lookup.
+			active = ps
 			done := ps.done
 			preSaveMu.Unlock()
 			<-done
-			preSaveMu.Lock()
-			rolledBack := ps.rolledBack
-			preSaveMu.Unlock()
-			if rolledBack {
-				return nil
-			}
 			continue
 		}
 		ps.phase = preSaveRollingBack

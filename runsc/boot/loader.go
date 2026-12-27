@@ -314,7 +314,7 @@ type Loader struct {
 	processes map[execID]*execProcess
 
 	// retainedMntnsMu guards retainedMntns, savingRetainedMntns, and
-	// activeRetainedMntnsUses.
+	// externalRetainedMntnsRefs.
 	//
 	// Lock order: l.mu -> retainedMntnsMu -> TaskSet.mu -> Task.mu.
 	// Must not be held across blocking operations (such as WaitExited) or DecRef.
@@ -335,11 +335,12 @@ type Loader struct {
 	// +checklocks:retainedMntnsMu
 	savingRetainedMntns bool
 
-	// activeRetainedMntnsUses counts in-flight control operations holding a
-	// mount namespace reference obtained via mountNamespaceForContainer.
+	// externalRetainedMntnsRefs counts retained mount namespace references
+	// currently held outside retainedMntns (either by in-flight control
+	// operations or pending DecRef calls).
 	//
 	// +checklocks:retainedMntnsMu
-	activeRetainedMntnsUses int
+	externalRetainedMntnsRefs int
 
 	// containerIDs store container names and IDs to assist with restore and container
 	// naming when user didn't provide one.
@@ -1247,6 +1248,7 @@ func (l *Loader) Destroy() {
 	// long-running control operations that are in flight, e.g.
 	// profiling operations.
 	l.ctrl.stop()
+	l.releaseAllRetainedMountNamespaces(ctx)
 
 	// Wait for the last checkpoint resume to stop using the kernel before
 	// releasing it. Resume hooks run as sandbox tasks, so they have already
@@ -2251,6 +2253,26 @@ func hasConsistentMountNamespace(tg *kernel.ThreadGroup, target *vfs.MountNamesp
 	return found && consistent
 }
 
+// decRefRetainedMountNamespaces drops references to mntnses outside
+// l.retainedMntnsMu while keeping them counted in l.externalRetainedMntnsRefs
+// until DecRef completes. Caller must have incremented
+// l.externalRetainedMntnsRefs by len(mntnses) while holding l.retainedMntnsMu.
+//
+// +checklocksexclude:l.retainedMntnsMu
+func (l *Loader) decRefRetainedMountNamespaces(ctx context.Context, mntnses ...*vfs.MountNamespace) {
+	if len(mntnses) == 0 {
+		return
+	}
+	defer func() {
+		l.retainedMntnsMu.Lock()
+		l.externalRetainedMntnsRefs -= len(mntnses)
+		l.retainedMntnsMu.Unlock()
+	}()
+	for _, mntns := range mntnses {
+		mntns.DecRef(ctx)
+	}
+}
+
 // +checklocksexclude:l.retainedMntnsMu
 func (l *Loader) retainMountNamespace(cid string, tg *kernel.ThreadGroup) {
 	l.retainedMntnsMu.Lock()
@@ -2259,27 +2281,28 @@ func (l *Loader) retainMountNamespace(cid string, tg *kernel.ThreadGroup) {
 		old = prev.mntns
 	}
 	var mntns *vfs.MountNamespace
+	keep := true
 	if !l.savingRetainedMntns {
 		mntns = acquireThreadGroupMountNamespace(tg)
-		if mntns == nil {
-			delete(l.retainedMntns, cid)
-			l.retainedMntnsMu.Unlock()
-			if old != nil {
-				old.DecRef(l.k.SupervisorContext())
-			}
-			return
+		keep = mntns != nil
+	}
+	if !keep {
+		delete(l.retainedMntns, cid)
+	} else {
+		if l.retainedMntns == nil {
+			l.retainedMntns = make(map[string]*retainedMountNamespace)
+		}
+		l.retainedMntns[cid] = &retainedMountNamespace{
+			tg:    tg,
+			mntns: mntns,
 		}
 	}
-	if l.retainedMntns == nil {
-		l.retainedMntns = make(map[string]*retainedMountNamespace)
-	}
-	l.retainedMntns[cid] = &retainedMountNamespace{
-		tg:    tg,
-		mntns: mntns,
+	if old != nil {
+		l.externalRetainedMntnsRefs++
 	}
 	l.retainedMntnsMu.Unlock()
 	if old != nil {
-		old.DecRef(l.k.SupervisorContext())
+		l.decRefRetainedMountNamespaces(l.k.SupervisorContext(), old)
 	}
 }
 
@@ -2290,42 +2313,50 @@ func (l *Loader) releaseRetainedMountNamespace(ctx context.Context, cid string) 
 	if r, ok := l.retainedMntns[cid]; ok {
 		mntns = r.mntns
 		delete(l.retainedMntns, cid)
+		if mntns != nil {
+			l.externalRetainedMntnsRefs++
+		}
 	}
 	l.retainedMntnsMu.Unlock()
 	if mntns != nil {
-		mntns.DecRef(ctx)
+		l.decRefRetainedMountNamespaces(ctx, mntns)
 	}
 }
 
 // +checklocksexclude:l.retainedMntnsMu
 func (l *Loader) releaseAllRetainedMountNamespaces(ctx context.Context) {
 	l.retainedMntnsMu.Lock()
-	retained := l.retainedMntns
-	l.retainedMntns = nil
-	l.retainedMntnsMu.Unlock()
-	for _, r := range retained {
+	var toRelease []*vfs.MountNamespace
+	for _, r := range l.retainedMntns {
 		if r.mntns != nil {
-			r.mntns.DecRef(ctx)
+			toRelease = append(toRelease, r.mntns)
 		}
 	}
+	l.retainedMntns = nil
+	l.externalRetainedMntnsRefs += len(toRelease)
+	l.retainedMntnsMu.Unlock()
+	l.decRefRetainedMountNamespaces(ctx, toRelease...)
 }
 
-// checkRetainedMountNamespacesLocked verifies that no fallback control
-// operation holds an external retained mount namespace reference and that every
-// retained mount namespace is still shared by all live tasks in its thread
-// group.
+// checkRetainedMountNamespacesLocked verifies that no save is already in
+// progress, no external retained mount namespace reference is still live or
+// releasing, and every retained mount namespace is still shared by all live
+// tasks in its container's init thread group.
 //
 // +checklocks:l.retainedMntnsMu
 func (l *Loader) checkRetainedMountNamespacesLocked() error {
-	if l.activeRetainedMntnsUses > 0 {
-		return fmt.Errorf("cannot save sandbox: %d retained mount namespace control operation(s) in progress", l.activeRetainedMntnsUses)
+	if l.savingRetainedMntns {
+		return fmt.Errorf("cannot save sandbox: retained mount namespace save already in progress")
+	}
+	if l.externalRetainedMntnsRefs > 0 {
+		return fmt.Errorf("cannot save sandbox: %d retained mount namespace reference(s) still in use or releasing", l.externalRetainedMntnsRefs)
 	}
 	for cid, r := range l.retainedMntns {
 		if r.mntns == nil {
 			continue
 		}
 		if !hasConsistentMountNamespace(r.tg, r.mntns) {
-			return fmt.Errorf("cannot save sandbox: container %q retains a mount namespace not shared by all its live tasks", cid)
+			return fmt.Errorf("cannot save sandbox: container %q retains a mount namespace not shared by all live tasks in its init thread group", cid)
 		}
 	}
 	return nil
@@ -2407,15 +2438,12 @@ func (l *Loader) mountNamespaceForContainer(cid string) (*vfs.MountNamespace, fu
 	if !r.mntns.TryIncRef() {
 		return nil, nil, fmt.Errorf("mount namespace for container %q has been destroyed", cid)
 	}
-	l.activeRetainedMntnsUses++
+	l.externalRetainedMntnsRefs++
 	mntns := r.mntns
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
-			mntns.DecRef(l.k.SupervisorContext())
-			l.retainedMntnsMu.Lock()
-			l.activeRetainedMntnsUses--
-			l.retainedMntnsMu.Unlock()
+			l.decRefRetainedMountNamespaces(l.k.SupervisorContext(), mntns)
 		})
 	}
 	return mntns, release, nil
