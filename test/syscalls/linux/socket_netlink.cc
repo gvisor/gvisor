@@ -185,6 +185,40 @@ TEST_P(NetlinkTest, GetReceiveTimeout) {
   EXPECT_EQ(tv.tv_usec, tv_to_set.tv_usec);
 }
 
+// A buffer that is too small for an int gets as many bytes as fit into it.
+TEST_P(NetlinkTest, ShortBufferTruncatesInt) {
+  const int protocol = GetParam();
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_NETLINK, SOCK_RAW, protocol));
+  ASSERT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_PASSCRED, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+
+  for (int option : {SO_PASSCRED, SO_SNDBUF, SO_RCVBUF}) {
+    SCOPED_TRACE(option);
+    int value = 0;
+    socklen_t value_len = sizeof(value);
+    ASSERT_THAT(getsockopt(fd.get(), SOL_SOCKET, option, &value, &value_len),
+                SyscallSucceeds());
+    ASSERT_EQ(value_len, sizeof(value));
+    EXPECT_GT(value, 0);
+
+    for (socklen_t len = 0; len < sizeof(value); len++) {
+      SCOPED_TRACE(len);
+      unsigned char want[sizeof(value)] = {0xa5, 0xa5, 0xa5, 0xa5};
+      memcpy(want, &value, len);
+
+      unsigned char get[sizeof(value)] = {0xa5, 0xa5, 0xa5, 0xa5};
+      socklen_t get_len = len;
+      ASSERT_THAT(getsockopt(fd.get(), SOL_SOCKET, option, get, &get_len),
+                  SyscallSucceeds());
+      EXPECT_EQ(get_len, len);
+      EXPECT_EQ(memcmp(get, want, sizeof(get)), 0);
+    }
+  }
+}
+
 INSTANTIATE_TEST_SUITE_P(ProtocolTest, NetlinkTest,
                          ::testing::Values(NETLINK_ROUTE,
                                            NETLINK_KOBJECT_UEVENT));
