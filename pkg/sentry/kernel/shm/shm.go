@@ -399,6 +399,9 @@ type Shm struct {
 	changeTime ktime.Time
 
 	// creatorPID is the PID of the process that created the segment. Immutable.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	creatorPID int32
 
 	// lastAttachDetachPID is the pid of the process that issued the last shmat

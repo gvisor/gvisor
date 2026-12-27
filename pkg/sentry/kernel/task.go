@@ -533,7 +533,9 @@ type Task struct {
 
 	// cgroupns is the task's cgroup namespace.
 	//
-	// cgroupns is protected by mu. cgroupns is owned by the task goroutine.
+	// cgroupns is owned by the task goroutine.
+	//
+	// +checklocks:mu
 	cgroupns *CgroupNamespace
 
 	// mountNamespace is the task's mount namespace.
@@ -571,6 +573,9 @@ type Task struct {
 
 	// cpu is the fake cpu number returned by getcpu(2). cpu is ignored
 	// entirely if Kernel.useHostCores is true.
+	//
+	// +checklocks:mu
+	// +checkatomic
 	cpu atomicbitops.Int32
 
 	// This is used to keep track of the scheduling policy for this task.

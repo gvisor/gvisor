@@ -37,8 +37,11 @@ type Agent struct {
 	desc  string
 	stopC chan struct{}
 	mu    sync.Mutex
-	buf   bytes.Buffer
-	wg    sync.WaitGroup
+
+	// +checklocks:mu
+	buf bytes.Buffer
+
+	wg sync.WaitGroup
 }
 
 // NewAgent creates a new Fdcollector agent.

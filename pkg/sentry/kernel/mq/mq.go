@@ -254,30 +254,41 @@ func (r *Registry) Impl() RegistryImpl {
 //
 // +stateify savable
 type Queue struct {
-	// mu protects all the fields below.
-	mu sync.Mutex `state:"nosave"`
-
-	// queue is the queue of waiters.
+	// queue is the queue of waiters. It has its own lock.
 	queue waiter.Queue
 
+	// mu protects the mutable fields below.
+	mu sync.Mutex `state:"nosave"`
+
 	// messages is a list of messages currently in the queue.
+	//
+	// +checklocks:mu
 	messages msgList
 
 	// subscriber represents a task registered to receive async notification
 	// from this queue.
+	//
+	// +checklocks:mu
 	subscriber *Subscriber
 
 	// messageCount is the number of messages currently in the queue.
+	//
+	// +checklocks:mu
 	messageCount int64
 
 	// maxMessageCount is the maximum number of messages that the queue can
 	// hold.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	maxMessageCount int64
 
 	// maxMessageSize is the maximum size of a message held by the queue.
 	maxMessageSize uint64
 
 	// byteCount is the number of bytes of data in all messages in the queue.
+	//
+	// +checklocks:mu
 	byteCount uint64
 }
 
@@ -417,15 +428,11 @@ func (q *Queue) Readiness(mask waiter.EventMask) waiter.EventMask {
 
 // EventRegister implements Waitable.EventRegister.
 func (q *Queue) EventRegister(e *waiter.Entry) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
 	q.queue.EventRegister(e)
 	return nil
 }
 
 // EventUnregister implements Waitable.EventUnregister.
 func (q *Queue) EventUnregister(e *waiter.Entry) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
 	q.queue.EventUnregister(e)
 }

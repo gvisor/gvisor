@@ -186,20 +186,6 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		ipcns.DecRef(t)
 	})
 
-	cgroupns := t.cgroupns
-	if args.Flags&linux.CLONE_NEWCGROUP != 0 {
-		// The new namespace is rooted at the calling task's current cgroup,
-		// even if the child is placed elsewhere via CLONE_INTO_CGROUP. See
-		// Linux's copy_cgroup_ns().
-		cgroupns = newCgroupNamespace(t.Cgroup2(), userns)
-		cgroupns.SetInode(nsfs.NewInode(t, t.k.nsfsMount, cgroupns))
-	} else {
-		cgroupns.IncRef()
-	}
-	cu.Add(func() {
-		cgroupns.DecRef(t)
-	})
-
 	netns := t.netns
 	if args.Flags&linux.CLONE_NEWNET != 0 {
 		netns = inet.NewNamespace(netns, userns)
@@ -218,7 +204,22 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	t.mu.Lock()
 	curImage := t.image
 	sessionKeyring := t.sessionKeyring
+	cgroupns := t.cgroupns
 	t.mu.Unlock()
+
+	if args.Flags&linux.CLONE_NEWCGROUP != 0 {
+		// The new namespace is rooted at the calling task's current cgroup,
+		// even if the child is placed elsewhere via CLONE_INTO_CGROUP. See
+		// Linux's copy_cgroup_ns().
+		cgroupns = newCgroupNamespace(t.Cgroup2(), userns)
+		cgroupns.SetInode(nsfs.NewInode(t, t.k.nsfsMount, cgroupns))
+	} else {
+		cgroupns.IncRef()
+	}
+	cu.Add(func() {
+		cgroupns.DecRef(t)
+	})
+
 	image, err := curImage.Fork(t, t.k, args.Flags&linux.CLONE_VM != 0)
 	if err != nil {
 		return 0, nil, err
