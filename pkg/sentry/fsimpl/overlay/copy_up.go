@@ -194,7 +194,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 				return err
 			}
 		}
-		if d.wrappedMappable != nil {
+		if d.isMappable.Load() != 0 {
 			// We may have memory mappings of the file on the lower layer.
 			// Switch to mapping the file on the upper layer instead.
 			mmapOpts = &memmap.MMapOpts{
@@ -585,8 +585,9 @@ func (d *dentry) copyUpTreeLocked(ctx context.Context, ds **[]*dentry) error {
 //
 // Preconditions:
 //   - filesystem.renameMu must be locked.
-//   - d.dirMu must be locked.
 //   - d.isDir().
+//
+// +checklocks:d.dirMu
 func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry, depth int) error {
 	dirents, err := d.getDirentsLocked(ctx)
 	if err != nil {

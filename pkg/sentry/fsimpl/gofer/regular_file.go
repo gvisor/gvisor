@@ -45,8 +45,11 @@ func (i *inode) isRegularFile() bool {
 type regularFileFD struct {
 	fileDescription
 
-	// off is the file offset. off is protected by mu.
-	mu  sync.Mutex `state:"nosave"`
+	mu sync.Mutex `state:"nosave"`
+
+	// off is the file offset.
+	//
+	// +checklocks:mu
 	off int64
 }
 
@@ -462,7 +465,8 @@ func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 
 // WriteFromBlocks implements safemem.Writer.WriteFromBlocks.
 //
-// Preconditions: rw.d.inode.metadataMu must be locked.
+// Precondition: rw.d.inode.metadataMu must be locked. This has no annotation,
+// because it is called through safemem.Writer, where checklocks cannot check it.
 func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error) {
 	if srcs.IsEmpty() {
 		return 0, nil

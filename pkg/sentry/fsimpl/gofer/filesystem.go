@@ -22,7 +22,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
@@ -1298,8 +1297,7 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 		// If no errors occurred so far then update file size in memory. This
 		// step is required even if !d.inode.cachedMetadataAuthoritative() because
 		// d.mappings has to be updated.
-		// d.metadataMu has already been acquired if trunc == true.
-		d.inode.updateSizeLocked(0)
+		d.inode.updateSizeLocked(0) // +checklocksforce: d.inode.metadataMu is locked if trunc is true.
 
 		if d.inode.cachedMetadataAuthoritative() {
 			d.touchCMtimeLocked()
@@ -1440,14 +1438,14 @@ func (d *dentry) createAndOpenChildLocked(ctx context.Context, rp *vfs.Resolving
 		if vfs.MayReadFileWithOpenFlags(opts.Flags) {
 			readable = true
 			if h.fd != -1 {
-				child.inode.readFD = atomicbitops.FromInt32(h.fd)
-				child.inode.mmapFD = atomicbitops.FromInt32(h.fd)
+				child.inode.readFD.Store(h.fd)
+				child.inode.mmapFD.Store(h.fd)
 				child.inode.mmapFile.SetFD(int(h.fd))
 			}
 		}
 		if vfs.MayWriteFileWithOpenFlags(opts.Flags) {
 			writable = true
-			child.inode.writeFD = atomicbitops.FromInt32(h.fd)
+			child.inode.writeFD.Store(h.fd)
 		}
 		child.inode.updateHandles(ctx, h, readable, writable)
 		child.inode.handleMu.Unlock()
