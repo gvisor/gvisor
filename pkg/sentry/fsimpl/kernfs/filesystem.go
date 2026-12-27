@@ -1155,7 +1155,7 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		dstDir.IncRef()        // child (src) takes a ref on the new parent.
 	}
 	genericSetParentAndName(fs, src, dstDir, newName)
-	if dstDir.children == nil {
+	if dstDir.children == nil { // +checklocksforce: dstDir.dirMu is locked above, as srcDir.dirMu if srcDir == dstDir.
 		dstDir.children = make(map[string]*Dentry)
 	}
 	replaced := dstDir.children[newName]

@@ -50,11 +50,14 @@ type Filesystem struct {
 	landlockMu sync.Mutex `state:"nosave"`
 
 	// landlockObjects contains every live LandlockObject of a file on this
-	// filesystem. landlockObjects is protected by landlockMu.
+	// filesystem.
+	//
+	// +checklocks:landlockMu
 	landlockObjects map[*LandlockObject]struct{}
 
 	// landlockDetached is true once detachLandlockObjects has run.
-	// landlockDetached is protected by landlockMu.
+	//
+	// +checklocks:landlockMu
 	landlockDetached bool
 
 	// landlockCheckedOps caches impl.LandlockCheckedOps() if impl implements
