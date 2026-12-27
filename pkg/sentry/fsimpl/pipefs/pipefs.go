@@ -102,7 +102,11 @@ type inode struct {
 	attrMu sync.Mutex `state:"nosave"`
 
 	ino uint64
+
+	// +checklocks:attrMu
 	uid auth.KUID
+
+	// +checklocks:attrMu
 	gid auth.KGID
 	// We use the creation timestamp for all of atime, mtime, and ctime.
 	ctime ktime.Time

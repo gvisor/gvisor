@@ -71,6 +71,9 @@ type queue struct {
 	// transform method might convert '\r' to '\n'.
 	//
 	// It is immutable after initialization.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable after newLineDiscipline.
 	transformer
 }
 

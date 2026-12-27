@@ -41,10 +41,16 @@ type pids struct {
 	detached atomicbitops.Bool
 
 	// mu protects the fields below.
-	mu        pidsMutex `state:"nosave"`
+	mu pidsMutex `state:"nosave"`
+
+	// +checklocks:mu
 	committed int64
-	max       int64
-	peak      int64
+
+	// +checklocks:mu
+	max int64
+
+	// +checklocks:mu
+	peak int64
 
 	localMaxHits atomicbitops.Uint64
 	hierMaxHits  atomicbitops.Uint64
