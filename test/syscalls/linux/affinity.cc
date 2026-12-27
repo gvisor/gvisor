@@ -44,15 +44,22 @@ namespace {
 class AffinityTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    EXPECT_THAT(
+    ASSERT_THAT(
         // Needs use the raw syscall to get the actual size.
         cpuset_size_ = syscall(SYS_sched_getaffinity, /*pid=*/0,
                                sizeof(cpu_set_t), &mask_),
         SyscallSucceeds());
     // Lots of tests rely on having more than 1 logical processor available.
-    EXPECT_GT(CPU_COUNT(&mask_), 1);
-    EXPECT_GT(cpuset_size_, 0);
-    EXPECT_LE(cpuset_size_, sizeof(cpu_set_t));
+    ASSERT_GT(CPU_COUNT(&mask_), 1);
+    ASSERT_GT(cpuset_size_, 0);
+    ASSERT_LE(cpuset_size_, sizeof(cpu_set_t));
+    // All tests run in the same thread, so the mask that a test sets would also
+    // apply to the tests after it.
+    restore_mask_ = Cleanup([initial_mask = mask_] {
+      EXPECT_THAT(
+          sched_setaffinity(/*pid=*/0, sizeof(initial_mask), &initial_mask),
+          SyscallSucceeds());
+    });
   }
 
   static PosixError ClearLowestBit(cpu_set_t* mask, size_t cpus) {
@@ -68,9 +75,12 @@ class AffinityTest : public ::testing::Test {
 
   PosixError ClearLowestBit() { return ClearLowestBit(&mask_, CPU_SETSIZE); }
 
-  // Stores the initial cpu mask for this process.
+  // The mask of this thread at the start of the test. Tests can change it.
   cpu_set_t mask_ = {};
   int cpuset_size_ = 0;
+
+ private:
+  Cleanup restore_mask_;
 };
 
 // sched_getaffinity(2) is implemented.
