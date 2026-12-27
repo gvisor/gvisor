@@ -161,11 +161,15 @@ func (p *PinnedDMABufs) Release(ctx context.Context) {
 // FD's MRs/CQs/QPs. Handles are scoped to the uverbs context (the underlying
 // host FD), so this state lives per-uverbsFD.
 type pinnedResources struct {
-	mu  sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	mrs map[uint32]*MirroredPages
 	// dmaBufs tracks CQ, QP, and SRQ mirrors together: object handles are
 	// unique within a uverbs context's IDR namespace, so their ids never
 	// collide.
+	//
+	// +checklocks:mu
 	dmaBufs map[uint32]*PinnedDMABufs
 }
 

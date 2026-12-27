@@ -168,6 +168,8 @@ type subprocess struct {
 	sysmsgThreadsMu sync.RWMutex
 	// sysmsgThreads is a collection of all active sysmsg threads in the
 	// subprocess.
+	//
+	// +checklocks:sysmsgThreadsMu
 	sysmsgThreads map[uint32]*sysmsgThread
 
 	// kickSysmsgMu protects numSysmsgThreads and sentry-side write access to
@@ -177,11 +179,14 @@ type subprocess struct {
 	// counter instead of using len(sysmsgThreads) because we need to synchronize
 	// how many threads get created _before_ the creation happens.
 	numSysmsgThreads int
+
 	// numSysmsgStacksOutOfUse counts the sysmsg stacks that stay out of use
 	// because they may still be mapped in the stub. Each one takes a stack ID
 	// from sysmsgStackPool.
 	//
 	// +checklocks:kickSysmsgMu
+	// +checklocksignore: The guard is kickSysmsgMu alone; aliveMu keeps the
+	// subprocess alive.
 	numSysmsgStacksOutOfUse int
 
 	// contextQueue is a queue of all contexts that are ready to switch back to
@@ -251,6 +256,7 @@ func handlePtraceSyscallRequestError(req any, format string, values ...any) {
 	log.BugTracebackf("handlePtraceSyscallRequest failed: "+format, values...)
 }
 
+// +checklocksignore: sync.Once synchronizes itself.
 var syscallUserDispatchLogOnce sync.Once
 
 // handlePtraceSyscallRequest executes system calls that can't be run via
