@@ -37,6 +37,8 @@ const (
 
 // perfCmdTimeout limits how long a command waits for perf to reply so a hung
 // perf process cannot stall a test forever.
+//
+// +checklocksignore: Tests change it only while no command runs.
 var perfCmdTimeout = 10 * time.Second
 
 // perfControl holds the two named pipes used by Linux perf record
