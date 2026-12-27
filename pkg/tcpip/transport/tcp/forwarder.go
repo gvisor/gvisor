@@ -31,8 +31,13 @@ import (
 type Forwarder struct {
 	stack *stack.Stack
 
+	// +checklocksignore: The field is immutable; it is compared with the
+	// size of inFlight.
 	maxInFlight int
-	handler     func(*ForwarderRequest)
+
+	// +checklocksignore: The field is immutable; HandlePacket starts it
+	// with mu held.
+	handler func(*ForwarderRequest)
 
 	mu forwarderMutex
 	// +checklocks:mu

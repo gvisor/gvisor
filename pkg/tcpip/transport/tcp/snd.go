@@ -1053,6 +1053,9 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 // zeroProbeJunk is data sent during zero window probes. Its value is
 // irrelevant; since the sequence number has already been acknowledged it will
 // be discarded. It's only here to avoid allocating.
+//
+// +checklocksignore: The variable never changes; the probe is sent with the
+// endpoint's mu held.
 var zeroProbeJunk = []byte{0}
 
 // +checklocks:s.ep.mu
