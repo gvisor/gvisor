@@ -373,8 +373,11 @@ func TestEffectiveLimitsInCgroupHierarchy(t *testing.T) {
 		}
 	}
 	cg := &cgroupSystemd{cgroupV2: cgroupV2{Mountpoint: root, Path: leaf}}
-	if got, err := cg.MemoryLimit(); err != nil || got != 1<<30 {
-		t.Errorf("MemoryLimit() = %d, %v, want 1 GiB", got, err)
+	if got, err := cg.MemoryLimit(); err != nil || got != 4<<30 {
+		t.Errorf("MemoryLimit() = %d, %v, want 4 GiB", got, err)
+	}
+	if got, err := EffectiveMemoryLimit(cg); err != nil || got != 1<<30 {
+		t.Errorf("EffectiveMemoryLimit() = %d, %v, want 1 GiB", got, err)
 	}
 	for _, tc := range []struct {
 		name                  string
@@ -391,6 +394,13 @@ func TestEffectiveLimitsInCgroupHierarchy(t *testing.T) {
 				t.Errorf("EffectiveCPUQuota() = %d/%d, %v, want %d/%d", quota, period, err, tc.wantQuota, tc.wantPeriod)
 			}
 		})
+	}
+}
+
+func TestParentPathsOutsideMount(t *testing.T) {
+	cg := &cgroupV2{Mountpoint: t.TempDir(), Path: "../x"}
+	for path := range cg.parentPaths {
+		t.Fatalf("parentPaths() visited %q outside the mount", path)
 	}
 }
 

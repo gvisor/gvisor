@@ -19,6 +19,12 @@ import (
 )
 
 const (
+	// CRISandboxCPULimitAppliedAnnotation and CRISandboxMemoryLimitAppliedAnnotation
+	// mark the limits that the shim copies from a CRI request. An OCI bundle
+	// author can set them to opt in to ancestor-aware sizing for that resource.
+	CRISandboxCPULimitAppliedAnnotation    = "dev.gvisor.spec.cri-sandbox-cpu-limit-applied"
+	CRISandboxMemoryLimitAppliedAnnotation = "dev.gvisor.spec.cri-sandbox-memory-limit-applied"
+
 	// ContainerdContainerTypeAnnotation is the OCI annotation set by
 	// containerd to indicate whether the container to create should have
 	// its own sandbox or a container within an existing sandbox.

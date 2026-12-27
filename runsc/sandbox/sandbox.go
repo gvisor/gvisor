@@ -1714,6 +1714,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	// sandbox that continues without a cgroup) get the fallback cap too.
 	bootstrapProcs := max(1, min(runtime.NumCPU(), sentryBootstrapGOMAXPROCS))
 
+	criCPULimitApplied := args.Spec.Annotations[specutils.CRISandboxCPULimitAppliedAnnotation] == "true"
 	cpuCgroup := s.CgroupJSON.Cgroup
 	if cpuCgroup == nil && conf.IgnoreCgroups {
 		cpuCgroup, err = cgroup.NewSelf()
@@ -1727,7 +1728,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		if s.CgroupJSON.Cgroup != nil {
 			cgCPUNum = cgroupCPUNum(cpuCgroup)
 		}
-		cpuNum, cpuQuota, cpuPeriod, err := calculateCPUNum(cpuCgroup, cgCPUNum, s.CPULimits, conf.CPUNumFromQuota)
+		cpuNum, cpuQuota, cpuPeriod, err := calculateCPUNum(cpuCgroup, cgCPUNum, s.CPULimits, conf.CPUNumFromQuota, criCPULimitApplied)
 		if err != nil {
 			if s.CgroupJSON.Cgroup != nil {
 				return err
@@ -1750,7 +1751,13 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(bootstrapProcs))
 
 	if s.CgroupJSON.Cgroup != nil {
-		memLimit, err := s.CgroupJSON.Cgroup.MemoryLimit()
+		memoryLimit := s.CgroupJSON.Cgroup.MemoryLimit
+		if args.Spec.Annotations[specutils.CRISandboxMemoryLimitAppliedAnnotation] == "true" {
+			memoryLimit = func() (uint64, error) {
+				return cgroup.EffectiveMemoryLimit(s.CgroupJSON.Cgroup)
+			}
+		}
+		memLimit, err := memoryLimit()
 		if err != nil {
 			return fmt.Errorf("getting memory limit from cgroups: %v", err)
 		}
@@ -1873,7 +1880,7 @@ func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota bool) 
 	if !cpuNumFromQuota {
 		return cgCPUNum, nil
 	}
-	cpuNum, _, _, err := calculateCPUNum(cg, cgCPUNum, limits, true)
+	cpuNum, _, _, err := calculateCPUNum(cg, cgCPUNum, limits, true, false)
 	if err != nil {
 		return cgCPUNum, err
 	}
@@ -1885,7 +1892,7 @@ func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota bool) 
 // and period to report in the guest cgroupfs.
 // `limits`, if set, holds the application CPU limit, which `cg` does not have
 // yet.
-func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFromQuota bool) (int, int64, int64, error) {
+func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFromQuota, criCPULimitApplied bool) (int, int64, int64, error) {
 	cpuNum := cgCPUNum
 	var cpuQuota, cpuPeriod int64
 	if limits != nil {
@@ -1899,16 +1906,23 @@ func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFr
 		}
 	} else if cg != nil {
 		var err error
-		if cpuQuota, cpuPeriod, err = cgroup.CPUQuotaAndPeriod(cg); err != nil {
-			return 0, 0, 0, fmt.Errorf("getting raw CPU quota and period from cgroup: %w", err)
+		if cpuQuota, err = cg.CPUQuota(); err != nil {
+			return 0, 0, 0, fmt.Errorf("getting raw CPU quota from cgroup: %w", err)
+		}
+		if cpuPeriod, err = cg.CPUPeriod(); err != nil {
+			return 0, 0, 0, fmt.Errorf("getting raw CPU period from cgroup: %w", err)
 		}
 	}
 	if !cpuNumFromQuota {
 		return cpuNum, cpuQuota, cpuPeriod, nil
 	}
-	effectiveQuota, effectivePeriod, err := cgroup.EffectiveCPUQuota(cg, cpuQuota, cpuPeriod)
-	if err != nil {
-		return 0, 0, 0, fmt.Errorf("getting CPU bandwidth from cgroups: %w", err)
+	effectiveQuota, effectivePeriod := cpuQuota, cpuPeriod
+	if criCPULimitApplied {
+		var err error
+		effectiveQuota, effectivePeriod, err = cgroup.EffectiveCPUQuota(cg, cpuQuota, cpuPeriod)
+		if err != nil {
+			return 0, 0, 0, fmt.Errorf("getting CPU bandwidth from cgroups: %w", err)
+		}
 	}
 	if effectiveQuota > 0 && effectivePeriod > 0 {
 		// Dropping below 2 CPUs can trigger application to disable

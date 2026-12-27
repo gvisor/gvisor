@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	cgroups "github.com/containerd/cgroups/v3"
 	"github.com/containerd/console"
 	apievents "github.com/containerd/containerd/api/events"
 	task "github.com/containerd/containerd/api/runtime/task/v3"
@@ -45,7 +46,6 @@ import (
 	"gvisor.dev/gvisor/pkg/shim/v1/runtimeoptions"
 	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
 	"gvisor.dev/gvisor/pkg/shim/v1/utils"
-	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -793,7 +793,7 @@ func TestContainerUpdateNilResources(t *testing.T) {
 }
 
 func TestNewInitCRISandboxLimits(t *testing.T) {
-	if !cgroup.IsOnlyV2() {
+	if cgroups.Mode() != cgroups.Unified {
 		t.Skip("requires cgroup v2")
 	}
 	pause := &specs.LinuxResources{CPU: &specs.LinuxCPU{Shares: new(uint64(2))}}
@@ -806,24 +806,43 @@ func TestNewInitCRISandboxLimits(t *testing.T) {
 		CPU:    &specs.LinuxCPU{Quota: new(int64(-1))},
 		Memory: &specs.LinuxMemory{Limit: new(int64(1 << 30))},
 	}
+	cpuOnly := &specs.LinuxResources{CPU: limited.CPU}
+	unified := &specs.LinuxResources{Unified: map[string]string{"cpu.max": "max 100000", "memory.max": "1073741824"}}
+	periodOnly := &specs.LinuxResources{CPU: &specs.LinuxCPU{Period: new(uint64(200000))}}
+	periodAndMemory := &specs.LinuxResources{CPU: periodOnly.CPU, Memory: limited.Memory}
+	explicitMemoryOnly := &specs.LinuxResources{Memory: explicit.Memory}
+	cpuAndExplicitMemory := &specs.LinuxResources{CPU: &specs.LinuxCPU{Quota: limited.CPU.Quota, Period: limited.CPU.Period}, Memory: explicit.Memory}
+	const systemdPath = "test.slice:cri-containerd:sandbox"
 	for _, tc := range []struct {
 		name          string
 		enabled       bool
-		cgroupfs      bool
-		systemdFlag   string
+		path          string
+		parent        string
 		containerType string
 		quota         string
+		period        string
+		memory        string
 		resources     *specs.LinuxResources
 		want          *specs.LinuxResources
+		cpuApplied    bool
+		memoryApplied bool
 	}{
-		{"default", false, false, "true", "sandbox", "66000", pause, pause},
-		{"opt-in", true, false, "true", "sandbox", "66000", pause, limited},
-		{"infer systemd from path", true, false, "", "sandbox", "66000", pause, limited},
-		{"systemd flag accepts 1", true, false, "1", "sandbox", "66000", pause, limited},
-		{"cgroupfs", true, true, "false", "sandbox", "66000", pause, pause},
-		{"workload container", true, false, "true", "container", "66000", pause, pause},
-		{"explicit limits", true, false, "true", "sandbox", "66000", explicit, explicit},
-		{"invalid quota", true, false, "true", "sandbox", "9223372036854775807", pause, memoryOnly},
+		{"default", false, systemdPath, "", "sandbox", "66000", "100000", "2147483648", pause, pause, false, false},
+		{"opt-in", true, systemdPath, "", "sandbox", "66000", "100000", "2147483648", pause, limited, true, true},
+		{"cgroupfs", true, "/k8s.io/sandbox", "", "sandbox", "66000", "100000", "2147483648", pause, pause, false, false},
+		{"preset parent", true, systemdPath, "/parent", "sandbox", "66000", "100000", "2147483648", pause, pause, false, false},
+		{"kubelet systemd pod", true, "kubepods-burstable-pod123.slice:cri-containerd:sandbox", "", "sandbox", "66000", "100000", "2147483648", pause, pause, false, false},
+		{"workload container", true, systemdPath, "", "container", "66000", "100000", "2147483648", pause, pause, false, false},
+		{"explicit limits", true, systemdPath, "", "sandbox", "66000", "100000", "2147483648", explicit, explicit, false, false},
+		{"explicit unified limits", true, systemdPath, "", "sandbox", "66000", "100000", "2147483648", unified, unified, false, false},
+		{"explicit period only", true, systemdPath, "", "sandbox", "66000", "100000", "2147483648", periodOnly, periodAndMemory, false, true},
+		{"explicit memory only", true, systemdPath, "", "sandbox", "66000", "100000", "2147483648", explicitMemoryOnly, cpuAndExplicitMemory, true, false},
+		{"zero CPU quota and period", true, systemdPath, "", "sandbox", "0", "0", "2147483648", pause, memoryOnly, false, true},
+		{"zero CPU quota", true, systemdPath, "", "sandbox", "0", "100000", "2147483648", pause, memoryOnly, false, true},
+		{"zero CPU period", true, systemdPath, "", "sandbox", "66000", "0", "2147483648", pause, memoryOnly, false, true},
+		{"zero memory", true, systemdPath, "", "sandbox", "66000", "100000", "0", pause, cpuOnly, true, false},
+		{"all zero", true, systemdPath, "", "sandbox", "0", "0", "0", pause, pause, false, false},
+		{"invalid quota", true, systemdPath, "", "sandbox", "9223372036854775807", "100000", "2147483648", pause, memoryOnly, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bundle := t.TempDir()
@@ -831,13 +850,13 @@ func TestNewInitCRISandboxLimits(t *testing.T) {
 				Annotations: map[string]string{
 					specutils.ContainerdContainerTypeAnnotation: tc.containerType,
 					"io.kubernetes.cri.sandbox-cpu-quota":       tc.quota,
-					"io.kubernetes.cri.sandbox-cpu-period":      "100000",
-					"io.kubernetes.cri.sandbox-memory":          "2147483648",
+					"io.kubernetes.cri.sandbox-cpu-period":      tc.period,
+					"io.kubernetes.cri.sandbox-memory":          tc.memory,
 				},
-				Linux: &specs.Linux{CgroupsPath: "test.slice:cri-containerd:sandbox", Resources: tc.resources},
+				Linux: &specs.Linux{CgroupsPath: tc.path, Resources: tc.resources},
 			}
-			if tc.cgroupfs {
-				spec.Linux.CgroupsPath = "/kubepods/pod123/sandbox"
+			if tc.parent != "" {
+				spec.Annotations[cgroupParentAnnotation] = tc.parent
 			}
 			if err := utils.WriteSpec(bundle, spec); err != nil {
 				t.Fatal(err)
@@ -845,15 +864,18 @@ func TestNewInitCRISandboxLimits(t *testing.T) {
 			opts := &Options{
 				ApplyCRISandboxLimits: tc.enabled,
 			}
-			if tc.systemdFlag != "" {
-				opts.RunscConfig = map[string]string{"systemd-cgroup": tc.systemdFlag}
-			}
 			if _, err := newInit(bundle, "test", nil, &proc.CreateConfig{ID: "test", Bundle: bundle}, opts, bundle); err != nil {
 				t.Fatalf("newInit: %v", err)
 			}
 			got, err := utils.ReadSpec(bundle)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if applied := got.Annotations[specutils.CRISandboxCPULimitAppliedAnnotation] == "true"; applied != tc.cpuApplied {
+				t.Errorf("CRI CPU limit applied annotation = %t, want %t", applied, tc.cpuApplied)
+			}
+			if applied := got.Annotations[specutils.CRISandboxMemoryLimitAppliedAnnotation] == "true"; applied != tc.memoryApplied {
+				t.Errorf("CRI memory limit applied annotation = %t, want %t", applied, tc.memoryApplied)
 			}
 			if diff := cmp.Diff(tc.want, got.Linux.Resources); diff != "" {
 				t.Errorf("unexpected OCI resources (-want +got):\n%s", diff)

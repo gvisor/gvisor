@@ -90,6 +90,7 @@ type Options struct {
 
 	// ApplyCRISandboxLimits applies CPU and memory limits from a direct CRI
 	// caller to the sandbox's systemd scope.
+	// Keep disabled for runtime handlers that kubelet uses.
 	ApplyCRISandboxLimits bool `toml:"apply_cri_sandbox_limits" json:"applyCRISandboxLimits"`
 
 	// RunscConfig is a key/value map of all runsc flags.

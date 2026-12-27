@@ -75,7 +75,8 @@ Set the `linux` object in `sandbox.json` for `crictl runp`. Use a
 }
 ```
 
-The shim sets the limits on the sandbox's systemd scope on cgroup v2.
+The shim adds the limits to the sandbox OCI spec.
+runsc applies them to the sandbox's systemd scope on cgroup v2.
 The CPU limit requires both a quota and a period. The shim uses the limits
 from sandbox creation. Keep this option disabled for handlers that kubelet
 uses. Kubelet sets and updates the limits on the parent Pod cgroup.
