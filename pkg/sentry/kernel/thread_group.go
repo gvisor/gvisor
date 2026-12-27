@@ -310,8 +310,12 @@ type ThreadGroup struct {
 	// precludes holding onto a sync.Mutex across taskRunStates, and execve(2) spans multiple
 	// taskRunStates, we implement locking by way of the ptraceExecveMutexStop internal stop.
 	// See Task.execveCredsMutexStartLock().
-	execveCredsMutexMu      sync.Mutex `state:"nosave"`
-	execveCredsMutexLocked  bool
+	execveCredsMutexMu sync.Mutex `state:"nosave"`
+
+	// +checklocks:execveCredsMutexMu
+	execveCredsMutexLocked bool
+
+	// +checklocks:execveCredsMutexMu
 	execveCredsMutexWaiters map[*Task]struct{}
 
 	// sigsegvLockCount is the number of times SigsegvLock() has been called

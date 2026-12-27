@@ -159,7 +159,9 @@ type Limit struct {
 //
 // +stateify savable
 type LimitSet struct {
-	mu   sync.Mutex `state:"nosave"`
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
 	data map[LimitType]Limit
 }
 
