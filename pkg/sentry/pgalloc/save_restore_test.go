@@ -17,6 +17,7 @@ package pgalloc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -30,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
 // openSaveTestFile returns a file in dir, or a memfd if dir is empty.
@@ -268,6 +270,64 @@ func TestSaveToPreservesContents(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// TestDestroyAfterFailedLoad checks that Destroy stops the accounting of all
+// pages if LoadFrom failed after it loaded only some of them.
+func TestDestroyAfterFailedLoad(t *testing.T) {
+	if err := usage.Init(); err != nil {
+		t.Fatalf("usage.Init: %v", err)
+	}
+	newMemoryFile := func() *MemoryFile {
+		file := openSaveTestFile(t, "")
+		f, err := NewMemoryFile(file, MemoryFileOpts{DelayedEviction: DelayedEvictionDisabled})
+		if err != nil {
+			t.Fatalf("NewMemoryFile: %v", errors.Join(err, file.Close()))
+		}
+		return f
+	}
+	saved := newMemoryFile()
+	defer saved.Destroy()
+	for _, kind := range []usage.MemoryKind{usage.Anonymous, usage.Tmpfs} {
+		fr, err := saved.Allocate(uint64(hostarch.PageSize), AllocOpts{Kind: kind})
+		if err != nil {
+			t.Fatalf("Allocate: %v", err)
+		}
+		defer saved.DecRef(fr)
+		pwritePage(t, saved, fr, 0, 1)
+	}
+	var checkpoint bytes.Buffer
+	if err := saved.SaveTo(t.Context(), &checkpoint, &SaveOpts{}); err != nil {
+		t.Fatalf("SaveTo: %v", err)
+	}
+	before, _ := usage.MemoryAccounting.Copy()
+
+	loaded := newMemoryFile()
+	// The last page is incomplete.
+	checkpoint.Truncate(checkpoint.Len() - 1)
+	if err := loaded.LoadFrom(t.Context(), &checkpoint, &LoadOpts{}); err == nil {
+		t.Error("LoadFrom succeeded for an incomplete checkpoint")
+	}
+	loaded.Destroy()
+	// A goroutine of loaded releases its resources.
+	for {
+		loaded.mu.Lock()
+		released := loaded.file == nil
+		loaded.mu.Unlock()
+		if released {
+			break
+		}
+		runtime.Gosched()
+	}
+	// The System usage is not compared, because released pages of other
+	// MemoryFiles can still leave it.
+	after, _ := usage.MemoryAccounting.Copy()
+	if got, want := after.Anonymous, before.Anonymous; got != want {
+		t.Errorf("Anonymous usage after Destroy = %d, want %d", got, want)
+	}
+	if got, want := after.Tmpfs, before.Tmpfs; got != want {
+		t.Errorf("Tmpfs usage after Destroy = %d, want %d", got, want)
 	}
 }
 

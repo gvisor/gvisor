@@ -107,7 +107,7 @@ func (cm *containerManager) Event(cid *string, out *sentryapi.EventOut) error {
 			// usage to the other containers. At least the sum of all
 			// containers will correctly account for the memory used by the
 			// sandbox.
-			if *cid == cm.l.sandboxID {
+			if *cid == cm.l.root.cid {
 				memUsage = 0
 			} else {
 				memUsage = totalUsage / uint64(numContainers-1)

@@ -230,14 +230,44 @@ func newProcInternalData(conf *config.Config, spec *specs.Spec, containerName st
 // all containers and triggers the full sandbox restore after the last
 // container is restored.
 type restorer struct {
+	// Lock order: mu is taken before Loader.mu.
 	mu sync.Mutex
+
+	// mainMFCleanup destroys mainMF. It is released when the new kernel takes
+	// mainMF.
+	//
+	// +checklocks:mu
+	mainMFCleanup cleanup.Cleanup
+
+	// loaderCleanup aborts asyncMFLoader. It is released when asyncMFLoader gets
+	// the private MemoryFiles, after which it finishes without help.
+	//
+	// +checklocks:mu
+	loaderCleanup cleanup.Cleanup
+
+	// stateFileCleanup closes stateFile. No other component takes stateFile.
+	//
+	// +checklocks:mu
+	stateFileCleanup cleanup.Cleanup
+
+	// deviceFileCleanup closes deviceFile. It is released when the platform
+	// takes deviceFile.
+	//
+	// +checklocks:mu
+	deviceFileCleanup cleanup.Cleanup
 
 	// totalContainers is the number of containers expected to be restored in
 	// the sandbox. Sandbox restore can only happen, after all containers have
 	// been restored.
+	//
+	// +checklocks:mu
 	totalContainers int
 
-	// containers is the list of containers restored so far.
+	// containers is the list of containers restored so far. The first one is
+	// the root container, whose FDs the Loader owns. The restorer owns the FDs of
+	// the others.
+	//
+	// +checklocks:mu
 	containers []*containerInfo
 
 	// stateFile is a reader for the statefile.
@@ -282,34 +312,132 @@ type restorer struct {
 	rootFsOutputTar *os.File
 }
 
-// restoreSubcontainer restores a subcontainer.
-// It returns whether this started the kernel.
-func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
-	containerName := r.registerContainer(l, spec, cid)
-	info := &containerInfo{
-		cid:               cid,
-		containerName:     containerName,
-		conf:              conf,
-		spec:              spec,
-		stdioFDs:          stdioFDs,
-		goferFDs:          goferFDs,
-		devGoferFD:        devGoferFD,
-		goferFilestoreFDs: goferFilestoreFDs,
-		goferMountConfs:   goferMountConfs,
-	}
-	return r.restoreContainerInfo(l, info)
+// clean releases what no other component has taken from r, after the restore
+// failed. It waits for reads of the checkpoint, which can be slow, so it must
+// run after the failure is recorded.
+//
+// +checklocks:r.mu
+// +checklocksexclude:r.cm.l.mu
+func (r *restorer) clean() {
+	r.closeSubcontainerFDs()
+	r.deviceFileCleanup.Clean()
+	r.stateFileCleanup.Clean()
+	// The loader uses mainMF until it is aborted.
+	r.loaderCleanup.Clean()
+	r.mainMFCleanup.Clean()
 }
 
-// registerContainer registers container cid. A container without a name gets
-// the lowest unnamed container name in the checkpoint that is not yet taken.
+// closeSubcontainerFDs closes the FDs of the subcontainers that no other
+// component has taken.
 //
+// +checklocks:r.mu
+func (r *restorer) closeSubcontainerFDs() {
+	for _, info := range r.containers {
+		if info != &r.cm.l.root {
+			info.closeFDs()
+		}
+	}
+}
+
+// checkWaitingFor returns the name of the container cid with the given spec if
+// the restore waits for it. If not, it records that the container failed to
+// start, unless r has it, and returns an error. It changes neither r nor the
+// restore.
+//
+// The state cannot change from restoringUnstarted while r.mu is locked, other
+// than by the caller.
+//
+// +checklocks:r.mu
 // +checklocksexclude:l.mu
-func (r *restorer) registerContainer(l *Loader, spec *specs.Spec, cid string) string {
+func (r *restorer) checkWaitingFor(l *Loader, cid string, spec *specs.Spec) (string, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	name, err := r.checkWaitingForLocked(l, cid, spec)
+	if err != nil {
+		l.recordFailedToRestoreLocked(cid)
+	}
+	return name, err
+}
+
+// +checklocks:r.mu
+// +checklocks:l.mu
+func (r *restorer) checkWaitingForLocked(l *Loader, cid string, spec *specs.Spec) (string, error) {
+	for _, container := range r.containers {
+		if container.cid == cid {
+			return "", fmt.Errorf("container CID %q already belongs to container %q", cid, container.containerName)
+		}
+	}
+	if l.state != restoringUnstarted {
+		return "", fmt.Errorf("sandbox is not being restored, cannot restore subcontainer: state=%s", l.state)
+	}
+	if len(r.containers) == r.totalContainers {
+		return "", fmt.Errorf("all %d containers in the checkpoint are already restored", r.totalContainers)
+	}
+	if _, err := l.findProcessLocked(execID{cid: cid}); err != nil {
+		return "", fmt.Errorf("trying to restore a deleted container: %w", err)
+	}
+	if spec == nil {
+		return "", errors.New("start arguments missing spec")
+	}
+	name := r.containerNameLocked(l, spec)
+	if _, ok := l.containerIDs[name]; ok {
+		return "", fmt.Errorf("container %q already restored", name)
+	}
+	if _, ok := r.checkpointedSpecs[name]; !ok && l.root.conf.RestoreSpecValidation == config.RestoreSpecValidationEnforce {
+		// The container would fail the spec validation. Keep its place for a
+		// container in the checkpoint.
+		return "", fmt.Errorf("checkpoint image does not contain spec for container: %q", name)
+	}
+	return name, nil
+}
+
+// addSubcontainer registers info with l and adds it to r, which then owns the
+// FDs of info.
+//
+// Preconditions: checkWaitingFor returned info.containerName since r.mu was
+// locked. DestroySubcontainer also locks r.mu, so the container still exists.
+//
+// +checklocks:r.mu
+// +checklocksexclude:l.mu
+func (r *restorer) addSubcontainer(l *Loader, info *containerInfo) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.registerContainerNameLocked(info.spec, info.cid, info.containerName)
+	// An earlier call for the container can have failed.
+	l.processes[execID{cid: info.cid}].failedToStart = false
+	r.appendContainer(info)
+}
+
+// removeSubcontainerLocked removes subcontainer cid, which is about to be destroyed,
+// from a restore that still waits for containers. Another container can then
+// take its place.
+//
+// +checklocks:r.mu
+// +checklocks:l.mu
+func (r *restorer) removeSubcontainerLocked(l *Loader, cid string) {
+	if l.state != restoringUnstarted {
+		return
+	}
+	i := slices.IndexFunc(r.containers, func(info *containerInfo) bool { return info.cid == cid })
+	if i <= 0 {
+		return // The restore does not have it, or it is the root container.
+	}
+	info := r.containers[i]
+	r.containers = slices.Delete(r.containers, i, i+1)
+	delete(l.containerIDs, info.containerName)
+	delete(l.containerSpecs, info.containerName)
+	info.closeFDs()
+}
+
+// containerNameLocked returns the name of a container with the given spec. A
+// container without a name gets the lowest unnamed container name in the
+// checkpoint that is not yet taken.
+//
+// +checklocks:l.mu
+func (r *restorer) containerNameLocked(l *Loader, spec *specs.Spec) string {
 	if specutils.ContainerName(spec) != "" {
-		return l.registerContainerLocked(spec, cid)
+		return l.containerNameLocked(spec)
 	}
 	var free []int
 	for name := range r.checkpointedSpecs {
@@ -320,28 +448,15 @@ func (r *restorer) registerContainer(l *Loader, spec *specs.Spec, cid string) st
 		}
 	}
 	if len(free) == 0 {
-		return l.registerContainerLocked(spec, cid)
+		return l.containerNameLocked(spec)
 	}
-	containerName := unnamedContainerPrefix + strconv.Itoa(slices.Min(free))
-	l.registerContainerNameLocked(spec, cid, containerName)
-	return containerName
+	return unnamedContainerPrefix + strconv.Itoa(slices.Min(free))
 }
 
-// restoreContainerInfo restores a container.
-// It returns whether this started the kernel.
-func (r *restorer) restoreContainerInfo(l *Loader, info *containerInfo) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	for _, container := range r.containers {
-		if container.containerName == info.containerName {
-			return false, fmt.Errorf("container %q already restored", info.containerName)
-		}
-		if container.cid == info.cid {
-			return false, fmt.Errorf("container CID %q already belongs to container %q", info.cid, container.containerName)
-		}
-	}
-
+// appendContainer adds info to the containers restored so far.
+//
+// +checklocks:r.mu
+func (r *restorer) appendContainer(info *containerInfo) {
 	r.containers = append(r.containers, info)
 
 	if log.IsLogging(log.Debug) {
@@ -351,17 +466,6 @@ func (r *restorer) restoreContainerInfo(l *Loader, info *containerInfo) (bool, e
 	}
 	log.Infof("Restored container %d of %d", len(r.containers), r.totalContainers)
 	r.timer.Reached(fmt.Sprintf("restore cont %d/%d", len(r.containers), r.totalContainers))
-
-	// Non-container-specific restore work:
-
-	if len(r.containers) == r.totalContainers {
-		// Trigger the restore if this is the last container.
-		if err := r.restore(l); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	return false, nil
 }
 
 type restoreMounts struct {
@@ -375,6 +479,10 @@ func (r *restoreMounts) String() string {
 	return fmt.Sprintf("fdmap: %#v, mfmap: %v, fsCheckpointedMfs: %v", r.fdmap, r.mfmap, r.fsCheckpointedMfs)
 }
 
+// restore restores and starts the sandbox. If it returns an error, the caller
+// must call r.clean.
+//
+// +checklocks:r.mu
 func (r *restorer) restore(l *Loader) error {
 	log.Infof("Starting to restore %d containers", len(r.containers))
 
@@ -402,10 +510,11 @@ func (r *restorer) restore(l *Loader) error {
 	r.timer.Reached("specs validated")
 
 	tscOffset, willJumpBackwards := r.computeTSCOffset()
-	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.selfMaps, l.sandboxID, r.timer, l.parkedFDs.add, tscOffset)
+	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.selfMaps, l.root.cid, r.timer, l.parkedFDs.add, tscOffset)
 	if err != nil {
 		return fmt.Errorf("creating platform: %v", err)
 	}
+	r.deviceFileCleanup.Release()
 	if _, ok := p.(platform.TSCAdjustablePlatform); !ok && willJumpBackwards {
 		log.Warningf("Platform %q does not support TSC offsetting; host TSC is behind snapshot base cycle, timestamps will go backwards", l.root.conf.Platform)
 	}
@@ -433,6 +542,7 @@ func (r *restorer) restore(l *Loader) error {
 		Platform: p,
 	}
 	l.k.SetMemoryFile(r.mainMF)
+	r.mainMFCleanup.Release()
 
 	if l.root.conf.ProfileEnable {
 		// pprof.Initialize opens /proc/self/maps, so has to be called before
@@ -492,6 +602,8 @@ func (r *restorer) restore(l *Loader) error {
 		for _, mf := range restoreMnts.mfmap {
 			if _, ok := cleanedMFs[mf]; !ok {
 				cleanedMFs[mf] = struct{}{}
+				// A split filesystem restore can still load mf, and Destroy must
+				// not be called before the load ends.
 				if !mf.IsAsyncLoading() {
 					mf.Destroy()
 				}
@@ -540,13 +652,6 @@ func (r *restorer) restore(l *Loader) error {
 		ctx = kernel.WithFSRestore(ctx, restoreMnts.fsCheckpointedMfs)
 	}
 
-	if r.asyncMFLoader != nil {
-		// Now that private memory files are known, kick off their loading in the
-		// background goroutine.
-		r.asyncMFLoader.KickoffPrivate(ctx, restoreMnts.mfmap)
-	}
-	cleanMnts.Release()
-
 	ctx, err = r.prepareNvproxyRestoreContextLocked(ctx, l)
 	if err != nil {
 		return err
@@ -555,6 +660,16 @@ func (r *restorer) restore(l *Loader) error {
 	if err != nil {
 		return err
 	}
+
+	// The page loader and the new kernel take restoreMnts from here on, so
+	// nothing may fail between this and loading the kernel.
+	if r.asyncMFLoader != nil {
+		// Now that private memory files are known, kick off their loading in the
+		// background goroutine.
+		r.asyncMFLoader.KickoffPrivate(ctx, restoreMnts.mfmap)
+		r.loaderCleanup.Release()
+	}
+	cleanMnts.Release()
 
 	// Load the state.
 	r.timer.Reached("loading kernel")
@@ -605,7 +720,6 @@ func (r *restorer) restore(l *Loader) error {
 	l.watchdog.Stop()
 	l.watchdog = dog
 	l.root.procArgs = kernel.CreateProcessArgs{}
-	l.sandboxID = l.root.cid
 
 	// Update all tasks in the system with:
 	// 1. their respective new container IDs.
@@ -680,7 +794,8 @@ func (r *restorer) restore(l *Loader) error {
 		return fmt.Errorf("restorer.readyToStart callback failed: %w", err)
 	}
 
-	r.stateFile.Close()
+	r.stateFileCleanup.Clean()
+	r.closeSubcontainerFDs()
 
 	// Transfer ownership of the `timer` to a new goroutine.
 	// This is because `timer.Log` blocks until all timed tasks are finished,
@@ -714,7 +829,7 @@ func (r *restorer) postRestore(k *kernel.Kernel, timeline *timing.Timeline, time
 	timeline.Reached("scheduled")
 
 	fail := func(err error) {
-		r.cm.onRestoreFailed(err)
+		r.cm.onRestoreFailed(restoringStarted, err)
 		log.Warningf("Killing the sandbox after restore failed: %v", err)
 		k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
 		r.cm.l.stopIfKilled()

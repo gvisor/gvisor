@@ -23,6 +23,7 @@ import (
 	"os"
 	"runtime"
 	runtimedebug "runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	gtime "time"
@@ -162,11 +163,38 @@ type containerInfo struct {
 	useCPUNums bool
 }
 
+// closeFDs closes the FDs that no other component has taken from c: taking an
+// FD releases or closes it.
+func (c *containerInfo) closeFDs() {
+	fds := slices.Concat(c.stdioFDs, c.goferFDs, c.goferFilestoreFDs, []*fd.FD{c.execFD, c.devGoferFD, c.rootfsUpperTarFD})
+	for _, f := range c.passFDs {
+		fds = append(fds, f.host)
+	}
+	for _, f := range fds {
+		closeFD(f, c.cid)
+	}
+}
+
+// closeFD closes f, an FD of container cid, unless f is nil or another component
+// has taken it.
+func closeFD(f *fd.FD, cid string) {
+	if f == nil || f.FD() < 0 {
+		return
+	}
+	if err := f.Close(); err != nil {
+		log.Warningf("Closing an FD of container %q: %v", cid, err)
+	}
+}
+
 type loaderState int
 
 const (
 	// created indicates that the Loader has been created, but not started yet.
 	created loaderState = iota
+	// starting indicates that StartRoot has claimed the start of the root
+	// container, and Loader.run has not finished starting it yet. The Loader
+	// stays in this state if the start fails.
+	starting
 	// started indicates that the Loader has been started. This means that the
 	// root container is running. Subsequent containers may still be unstarted.
 	started
@@ -187,6 +215,8 @@ func (s loaderState) String() string {
 	switch s {
 	case created:
 		return "created"
+	case starting:
+		return "starting"
 	case started:
 		return "started"
 	case restoringUnstarted:
@@ -210,7 +240,8 @@ type Loader struct {
 	// ctrl is the control server.
 	ctrl *controller
 
-	// root contains information about the root container in the sandbox.
+	// root contains information about the root container in the sandbox. Its cid
+	// is also the ID of the sandbox, and does not change.
 	root containerInfo
 
 	watchdog *watchdog.Watchdog
@@ -223,7 +254,7 @@ type Loader struct {
 	// should be called when a sandbox is destroyed.
 	stopProfiling func()
 
-	// startupTimertracks overall sandbox startup.
+	// startupTimer tracks overall sandbox startup.
 	// It is *not* owned by the Loader. See `Args.StartupTimer`.
 	startupTimer *timing.Timer
 
@@ -244,10 +275,9 @@ type Loader struct {
 	// restoreDone is used to wait for restore to complete. Note that this may be
 	// much after the sandbox has started because under some configurations, the
 	// restore is allowed to proceed in the background while the sandbox runs.
+	// It is also signaled when a container can no longer be restored, so that
+	// waiters for that container do not wait for the others.
 	restoreDone *sync.Cond
-
-	// sandboxID is the ID for the whole sandbox.
-	sandboxID string
 
 	noRootContainer noRootContainer
 
@@ -335,11 +365,6 @@ type Loader struct {
 	//
 	// +checklocks:mu
 	nextUnnamed int
-
-	// failedToStart is a set of container IDs that failed to start.
-	//
-	// +checklocks:mu
-	failedToStart map[string]struct{}
 
 	// hostFS is the access to the host filesystem that the seccomp filters
 	// allow.
@@ -473,8 +498,16 @@ type execProcess struct {
 
 	// hostTTY is present when creating a sub-container with terminal enabled.
 	// TTY file is passed during container create and must be saved until
-	// container start.
+	// container start, which takes the FD from it. Without a start, it is closed
+	// when the container is destroyed.
 	hostTTY *fd.FD
+
+	// failedToStart is true if the process is the init process of a container
+	// that failed to start.
+	//
+	// It is protected by Loader.mu. It has no annotation: execProcess does not
+	// refer to its Loader.
+	failedToStart bool
 }
 
 // releasePIDNamespace drops the PID namespace reference held by ep, if any.
@@ -601,6 +634,12 @@ type Args struct {
 	// StartupTimer tracks overall sandbox startup.
 	// The `Loader` records midpoints on it as it goes through loader creation
 	// and sandbox startup. The `Loader` does not take ownership of it.
+	//
+	// The goroutine that calls `Loader.StartControlServer` owns it until the
+	// control server starts serving. The RPC that restores the sandbox
+	// (Restore, or the last RestoreSubcontainer) may then use it until
+	// `containerManager.onStart` sends the start signal. After that, the
+	// goroutine that returns from `Loader.WaitForStartSignal` owns it again.
 	StartupTimer *timing.Timer
 }
 
@@ -722,7 +761,6 @@ func New(args Args) (*Loader, error) {
 
 	eid := execID{cid: args.ID}
 	l := &Loader{
-		sandboxID:    args.ID,
 		freeOSMemory: runtimedebug.FreeOSMemory,
 		noRootContainer: noRootContainer{
 			enabled: args.NoRootContainer,
@@ -739,7 +777,6 @@ func New(args Args) (*Loader, error) {
 		hostTHP:               args.HostTHP,
 		containerIDs:          make(map[string]string),
 		containerSpecs:        make(map[string]*specs.Spec),
-		failedToStart:         make(map[string]struct{}),
 		saveFDs:               args.SaveFDs,
 		saveCheckpointGofer:   args.SaveCheckpointGofer,
 		fsSaveFDs:             args.FSSaveFDs,
@@ -1074,8 +1111,10 @@ func New(args Args) (*Loader, error) {
 // StartControlServer starts serving control RPCs, including those that might
 // have been backlogged while the sandbox was booting.
 func (l *Loader) StartControlServer() {
-	l.ctrl.srv.StartServing()
+	// Record the midpoint before serving: once serving starts, this goroutine
+	// does not own startupTimer.
 	l.startupTimer.Reached("control server started")
+	l.ctrl.srv.StartServing()
 }
 
 // ConfigureNetwork implements inet.NetworkArgs.ConfigureNetwork.
@@ -1108,15 +1147,8 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 	if l.networkArgs == nil {
 		return nil
 	}
-	networkArgs := l.networkArgs
-
 	// Close the FDs after they are used to configure the stack.
-	defer func() {
-		for _, f := range networkArgs.FilePayload.Files {
-			f.Close()
-		}
-		networkArgs.FilePayload.Files = nil
-	}()
+	defer l.closeNetworkFilesLocked()
 
 	eps, ok := s.(*netstack.Stack)
 	if !ok {
@@ -1132,10 +1164,25 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 		Stack:  eps.Stack,
 		Kernel: l.k,
 	}
-	if err := n.CreateLinksAndRoutes(networkArgs, nil); err != nil {
+	if err := n.CreateLinksAndRoutes(l.networkArgs, nil); err != nil {
 		return err
 	}
 	return nil
+}
+
+// closeNetworkFilesLocked closes the files in l.networkArgs, if any.
+//
+// +checklocks:l.mu
+func (l *Loader) closeNetworkFilesLocked() {
+	if l.networkArgs == nil {
+		return
+	}
+	for _, f := range l.networkArgs.FilePayload.Files {
+		if err := f.Close(); err != nil {
+			log.Warningf("Closing a network file: %v", err)
+		}
+	}
+	l.networkArgs.FilePayload.Files = nil
 }
 
 // createProcessArgs creates args that can be used with kernel.CreateProcess.
@@ -1201,8 +1248,9 @@ func (l *Loader) Destroy() {
 	}
 	// Release PID namespaces held by containers that were never destroyed
 	// individually, e.g. the root container.
-	for _, ep := range l.processes {
+	for eid, ep := range l.processes {
 		ep.releasePIDNamespace(ctx)
+		closeFD(ep.hostTTY, eid.cid)
 	}
 	if l.cgroup2Mount != nil {
 		l.cgroup2Mount.DecRef(ctx)
@@ -1240,21 +1288,10 @@ func (l *Loader) Destroy() {
 	// In the success case, all FDs in l.root will only contain released/closed
 	// FDs whose ownership has been passed over to host FDs and gofer sessions.
 	// Close them here in case of failure.
-	for _, f := range l.root.stdioFDs {
-		_ = f.Close()
-	}
-	for _, f := range l.root.passFDs {
-		_ = f.host.Close()
-	}
-	for _, f := range l.root.goferFDs {
-		_ = f.Close()
-	}
-	for _, f := range l.root.goferFilestoreFDs {
-		_ = f.Close()
-	}
-	if l.root.devGoferFD != nil {
-		_ = l.root.devGoferFD.Close()
-	}
+	l.root.closeFDs()
+	l.mu.Lock()
+	l.closeNetworkFilesLocked()
+	l.mu.Unlock()
 	_ = l.selfMaps.Close()
 
 	l.stopProfiling()
@@ -1647,14 +1684,14 @@ func (l *Loader) run() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	eid := execID{cid: l.sandboxID}
+	eid := execID{cid: l.root.cid}
 	ep, ok := l.processes[eid]
 	if !ok {
-		return fmt.Errorf("trying to start deleted container %q", l.sandboxID)
+		return fmt.Errorf("trying to start deleted container %q", l.root.cid)
 	}
 
 	switch l.state {
-	case created:
+	case created, starting:
 		if l.root.conf.ProfileEnable {
 			pprof.Initialize()
 		}
@@ -1691,7 +1728,7 @@ func (l *Loader) run() error {
 
 			if seccheck.Global.Enabled(seccheck.PointContainerStart) {
 				evt := pb.Start{
-					Id:       l.sandboxID,
+					Id:       l.root.cid,
 					Cwd:      l.root.spec.Process.Cwd,
 					Args:     l.root.spec.Process.Args,
 					Terminal: l.root.spec.Process.Terminal,
@@ -1762,8 +1799,8 @@ func (l *Loader) run() error {
 			deliveryMode = sentryapi.DeliverToForegroundProcessGroup
 		}
 		log.Infof("Received external signal %d, mode: %s", sig, deliveryMode)
-		if err := l.signal(l.sandboxID, 0, int32(sig), deliveryMode); err != nil {
-			log.Warningf("error sending signal %d to container %q: %s", sig, l.sandboxID, err)
+		if err := l.signal(l.root.cid, 0, int32(sig), deliveryMode); err != nil {
+			log.Warningf("error sending signal %d to container %q: %s", sig, l.root.cid, err)
 		}
 	})
 	l.startupTimer.Reached("signal forwarding started")
@@ -1779,7 +1816,7 @@ func (l *Loader) run() error {
 	l.root.procArgs.StartupTimeline.End()
 	l.root.procArgs.StartupTimeline = nil
 	switch l.state {
-	case created:
+	case created, starting:
 		l.state = started
 		l.releaseStartupHeapWhenIdle()
 	case restoringUnstarted:
@@ -1816,15 +1853,12 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	cu := cleanup.Make(func() {
-		l.failedToStart[cid] = struct{}{} // +checklocksignore: l.mu is locked above
-	})
-	defer cu.Clean()
-
 	ep := l.processes[execID{cid: cid}]
 	if ep == nil {
 		return fmt.Errorf("trying to start a deleted container %q", cid)
 	}
+	cu := cleanup.Make(func() { ep.failedToStart = true })
+	defer cu.Clean()
 
 	if err := l.checkSubcontainerHostFSAccess(conf, spec, goferMountConfs, devGoferFD != nil, cid); err != nil {
 		return err
@@ -1853,7 +1887,7 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 				}
 				// The sandbox's entry has no thread group; its PID namespace
 				// is the root one.
-				if l.noRootContainer.enabled && eid.cid == l.sandboxID {
+				if l.noRootContainer.enabled && eid.cid == l.root.cid {
 					log.Debugf("Joining sandbox PID namespace named %q", ns.Path)
 					pidns = l.k.RootPIDNamespace()
 					pidns.IncRef()
@@ -1903,7 +1937,6 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 			return fmt.Errorf("terminal enabled but no TTY provided. Did you set --console-socket on create?")
 		}
 		info.stdioFDs = []*fd.FD{ep.hostTTY, ep.hostTTY, ep.hostTTY}
-		ep.hostTTY = nil
 	} else {
 		info.stdioFDs = stdioFDs
 	}
@@ -1991,19 +2024,10 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	}
 	l.startGoferMonitor(info)
 
-	if l.root.cid == l.sandboxID {
-		if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
-			if err := l.setupCgroup2(); err != nil {
-				return nil, nil, err
-			}
-		} else {
-			// Mounts cgroups for all the controllers.
-			if err := l.mountCgroupMounts(info.conf, info.procArgs.Credentials); err != nil {
-				return nil, nil, err
-			}
-		}
-	}
 	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
+		if err := l.setupCgroup2(); err != nil {
+			return nil, nil, err
+		}
 		// Create the container's cgroup and resolve its cgroup namespace
 		// before the container's mounts are set up, so that its
 		// /sys/fs/cgroup mount is rooted per the namespace.
@@ -2012,6 +2036,11 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 			return nil, nil, err
 		}
 		defer cgCleanup()
+	} else {
+		// Mounts cgroups for all the controllers.
+		if err := l.mountCgroupMounts(info.conf, info.procArgs.Credentials); err != nil {
+			return nil, nil, err
+		}
 	}
 	info.procArgs.StartupTimeline.Reached("cgroups mounted")
 
@@ -2125,14 +2154,12 @@ func (l *Loader) monitorGofer(cid string, goferFD int) bool {
 	return true
 }
 
-// destroySubcontainer stops a container if it is still running and cleans up
-// its filesystem.
+// destroySubcontainerLocked stops a container if it is still running and cleans up
+// its filesystem. No call may add the container to a restore meanwhile, see
+// containerManager.DestroySubcontainer.
 //
-// +checklocksexclude:l.mu
-func (l *Loader) destroySubcontainer(cid string) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
+// +checklocks:l.mu
+func (l *Loader) destroySubcontainerLocked(cid string) error {
 	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
 	if err != nil {
 		// Container doesn't exist.
@@ -2159,9 +2186,12 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	for key, ep := range l.processes {
 		if key.cid == cid {
 			ep.releasePIDNamespace(l.k.SupervisorContext())
+			closeFD(ep.hostTTY, cid)
 			delete(l.processes, key)
 		}
 	}
+	// End the waits for the container, which cannot be restored anymore.
+	l.restoreDone.Broadcast()
 	// Cleanup the device gofer.
 	l.k.RemoveDevGofer(l.k.ContainerName(cid))
 	l.unregisterContainerLocked(cid)
@@ -2263,18 +2293,29 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 //
 // +checklocksexclude:l.mu
 func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
+	// failedStatus is the status of a container that failed to start or restore.
+	failedStatus := uint32(linux.WaitStatusExit(1))
+	eid := execID{cid: cid}
 	l.mu.Lock()
-	state := l.state
-	if state == restoringUnstarted {
+	ep, err := l.findProcessLocked(eid)
+	if err != nil {
+		l.mu.Unlock()
+		// The container does not exist.
+		return err
+	}
+	for !ep.failedToStart && l.state == restoringUnstarted {
 		log.Infof("Waiting for the container to restore, CID: %q", cid)
 		l.restoreDone.Wait()
-		l.mu.Unlock()
-		log.Infof("Restore is completed, trying to wait for container %q again.", cid)
-		return l.waitContainer(cid, waitStatus)
+		// A new container can have the ID of a destroyed one.
+		if l.processes[eid] != ep {
+			l.mu.Unlock()
+			return fmt.Errorf("container %q was destroyed during the restore", cid)
+		}
 	}
-	if l.noRootContainer.enabled && cid == l.sandboxID {
-		l.mu.Unlock()
-		// Status 1 if restore failed, else 0 once the sandbox stops.
+	state, tg, failedToStart := l.state, ep.tg, ep.failedToStart
+	l.mu.Unlock()
+	if l.noRootContainer.enabled && cid == l.root.cid {
+		// A failure status if restore failed, else 0 once the sandbox stops.
 		if state != restoreFailed {
 			l.noRootContainer.waitExit()
 			l.mu.Lock()
@@ -2283,32 +2324,27 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 		}
 		*waitStatus = 0
 		if state == restoreFailed {
-			*waitStatus = 1
+			*waitStatus = failedStatus
 		}
 		return nil
 	}
-	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
-	l.mu.Unlock()
-	if err != nil {
-		// The container does not exist.
-		return err
-	}
 	if tg == nil {
 		// The container has not been started.
+		if failedToStart || state == restoreFailed {
+			// Return a non-zero exit status to indicate that the container failed and
+			// transitioned to the "stopped" state.
+			log.Warningf("Container %q failed to start or restore, returning from waitContainer with non-zero exit status", cid)
+			*waitStatus = failedStatus
+			return nil
+		}
 		switch state {
-		case created, started:
+		case created, starting, started:
 			// Note that state=started means the root container has been started,
 			// but other containers may not have started yet.
 			return fmt.Errorf("container %q not started", cid)
 		case restoringStarted, restored:
 			// The container has restored, we *should* have found the init process...
 			return fmt.Errorf("could not find init process of restored container %q in state %q", cid, state)
-		case restoreFailed:
-			// If restore failed, we should return the a non-zero exit status here to
-			// indicate that the container failed and transition to "stopped" state.
-			log.Warningf("Restore failed, returning from waitContainer with non-zero exit status")
-			*waitStatus = 1
-			return nil
 		case restoringUnstarted:
 			panic("impossible")
 		default:
@@ -2324,7 +2360,7 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 	// Check for leaks and write coverage report after the root container has
 	// exited. This guarantees that the report is written in cases where the
 	// sandbox is killed by a signal after the ContMgrWait request is completed.
-	if l.root.procArgs.ContainerID == cid {
+	if cid == l.root.cid {
 		// All sentry-created resources should have been released at this point.
 		_ = coverage.Report()
 	}
@@ -2335,7 +2371,7 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 func (l *Loader) waitRestore() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.state == created || l.state == started {
+	if l.state == created || l.state == starting || l.state == started {
 		return fmt.Errorf("sandbox is not being restored, cannot wait for restore: state=%s", l.state)
 	}
 	return l.waitRestoreLocked()
@@ -2374,7 +2410,7 @@ func (l *Loader) waitRestoreIfInProgress() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// Fail fast before restore starts under l.mu to avoid racing restoringStarted.
-	if l.state == created || l.state == restoringUnstarted {
+	if l.state == created || l.state == starting || l.state == restoringUnstarted {
 		return fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
 	}
 	return l.waitRestoreLocked()
@@ -3115,12 +3151,20 @@ const unnamedContainerPrefix = "__no_name_"
 
 // +checklocks:l.mu
 func (l *Loader) registerContainerLocked(spec *specs.Spec, cid string) string {
-	containerName := specutils.ContainerName(spec)
-	if len(containerName) == 0 {
-		containerName = unnamedContainerPrefix + strconv.Itoa(l.nextUnnamed)
-	}
+	containerName := l.containerNameLocked(spec)
 	l.registerContainerNameLocked(spec, cid, containerName)
 	return containerName
+}
+
+// containerNameLocked returns the name of a container with the given spec. A
+// container without a name gets the next unnamed container name.
+//
+// +checklocks:l.mu
+func (l *Loader) containerNameLocked(spec *specs.Spec) string {
+	if containerName := specutils.ContainerName(spec); containerName != "" {
+		return containerName
+	}
+	return unnamedContainerPrefix + strconv.Itoa(l.nextUnnamed)
 }
 
 // registerContainerNameLocked registers container cid under containerName.
@@ -3146,6 +3190,23 @@ func (l *Loader) unregisterContainerLocked(cid string) {
 	}
 }
 
+// recordFailedToRestoreLocked records that container cid failed to start, if it
+// exists and is not registered: a rejected call can name the CID of a container
+// that is destroyed or restored.
+//
+// +checklocks:l.mu
+func (l *Loader) recordFailedToRestoreLocked(cid string) {
+	for _, registered := range l.containerIDs {
+		if registered == cid {
+			return
+		}
+	}
+	if ep := l.processes[execID{cid: cid}]; ep != nil {
+		ep.failedToStart = true
+		l.restoreDone.Broadcast()
+	}
+}
+
 // unnamedContainerNumber returns the number in a name given to a container
 // that has none.
 func unnamedContainerNumber(containerName string) (int, bool) {
@@ -3168,10 +3229,7 @@ func (l *Loader) containerRuntimeState(cid string) sentryapi.ContainerRuntimeSta
 		return sentryapi.RuntimeStateStopped
 	}
 	if exec.tg == nil {
-		if l.state == restoreFailed {
-			return sentryapi.RuntimeStateStopped
-		}
-		if _, ok := l.failedToStart[cid]; ok {
+		if l.state == restoreFailed || exec.failedToStart {
 			return sentryapi.RuntimeStateStopped
 		}
 		// Container has no thread group assigned, so it has not started yet.
