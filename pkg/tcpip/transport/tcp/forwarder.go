@@ -76,8 +76,6 @@ func (f *Forwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Packet
 		return false
 	}
 
-	opts := parseSynSegmentOptions(s)
-
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -96,9 +94,9 @@ func (f *Forwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Packet
 	f.inFlight[id] = struct{}{}
 	s.IncRef()
 	go f.handler(&ForwarderRequest{ // S/R-SAFE: not used by Sentry.
-		forwarder:  f,
-		segment:    s,
-		synOptions: opts,
+		id:        id,
+		forwarder: f,
+		segment:   s,
 	})
 
 	return true
@@ -107,20 +105,26 @@ func (f *Forwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Packet
 // ForwarderRequest represents a connection request received by the forwarder
 // and passed to the client. Clients must eventually call Complete() on it, and
 // may optionally create an endpoint to represent it via CreateEndpoint.
-// Complete releases the SYN packet. Calls to ID and
-// ForwardedPacketExperimentOption must finish before Complete begins.
+// Complete releases the SYN packet. Calls to ForwardedPacketExperimentOption
+// must finish before Complete begins.
 type ForwarderRequest struct {
+	// id is a copy of segment.id that stays valid after Complete releases
+	// segment. It is immutable.
+	id stack.TransportEndpointID
+
 	mu forwarderRequestMutex
 	// +checklocks:mu
-	forwarder  *Forwarder
-	segment    *segment
-	synOptions header.TCPSynOptions
+	forwarder *Forwarder
+
+	// +checklocks:mu
+	segment *segment
 }
 
 // ID returns the 4-tuple (src address, src port, dst address, dst port) that
-// represents the connection request.
+// represents the connection request. It can be called at any time, also after
+// Complete.
 func (r *ForwarderRequest) ID() stack.TransportEndpointID {
-	return r.segment.id
+	return r.id
 }
 
 // Complete completes the request, and optionally sends a RST segment back to the
@@ -135,7 +139,7 @@ func (r *ForwarderRequest) Complete(sendReset bool) {
 
 	// Remove request from the forwarder.
 	r.forwarder.mu.Lock()
-	delete(r.forwarder.inFlight, r.segment.id)
+	delete(r.forwarder.inFlight, r.id)
 	r.forwarder.mu.Unlock()
 
 	if sendReset {
@@ -159,14 +163,7 @@ func (r *ForwarderRequest) CreateEndpoint(queue *waiter.Queue) (tcpip.Endpoint, 
 	}
 
 	f := r.forwarder
-	ep, err := f.performHandshake(r.segment, header.TCPSynOptions{
-		MSS:           r.synOptions.MSS,
-		WS:            r.synOptions.WS,
-		TS:            r.synOptions.TS,
-		TSVal:         r.synOptions.TSVal,
-		TSEcr:         r.synOptions.TSEcr,
-		SACKPermitted: r.synOptions.SACKPermitted,
-	}, queue)
+	ep, err := f.performHandshake(r.segment, queue)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +173,7 @@ func (r *ForwarderRequest) CreateEndpoint(queue *waiter.Queue) (tcpip.Endpoint, 
 
 // performHandshake performs a TCP 3-way handshake. On success, the new
 // established endpoint is returned.
-func (f *Forwarder) performHandshake(s *segment, opts header.TCPSynOptions, queue *waiter.Queue) (*Endpoint, tcpip.Error) {
+func (f *Forwarder) performHandshake(s *segment, queue *waiter.Queue) (*Endpoint, tcpip.Error) {
 	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.WritableEvents)
 	queue.EventRegister(&waitEntry)
 	defer queue.EventUnregister(&waitEntry)
@@ -186,6 +183,7 @@ func (f *Forwarder) performHandshake(s *segment, opts header.TCPSynOptions, queu
 	if err != nil {
 		return nil, err
 	}
+	opts := parseSynSegmentOptions(s)
 	child := f.listen.createConnectingEndpoint(s, route, opts, nil /* listener */, queue)
 	h, err := child.startPassiveHandshake(isn, s.sequenceNumber, opts, nil /* listener */, 0 /* deferAccept */)
 	if err != nil {
