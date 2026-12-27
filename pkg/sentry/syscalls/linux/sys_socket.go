@@ -498,26 +498,27 @@ func GetSockOpt(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uint
 // socket implementation.
 func getSockOpt(t *kernel.Task, s socket.Socket, level, name int, optValAddr hostarch.Addr, len int) (marshal.Marshallable, *syserr.Error) {
 	if level == linux.SOL_SOCKET {
-		switch name {
-		case linux.SO_TYPE, linux.SO_DOMAIN, linux.SO_PROTOCOL:
-			if len < sizeOfInt32 {
-				return nil, syserr.ErrInvalidArgument
+		// Options with an int are truncated if the buffer is too small.
+		truncated := func(v int) (marshal.Marshallable, *syserr.Error) {
+			if len >= sizeOfInt32 {
+				vP := primitive.Int32(v)
+				return &vP, nil
 			}
+			buf := make(primitive.ByteSlice, sizeOfInt32)
+			hostarch.ByteOrder.PutUint32(buf, uint32(v))
+			buf = buf[:len]
+			return &buf, nil
 		}
-
 		switch name {
 		case linux.SO_TYPE:
 			_, skType, _ := s.Type()
-			v := primitive.Int32(skType)
-			return &v, nil
+			return truncated(int(skType))
 		case linux.SO_DOMAIN:
 			family, _, _ := s.Type()
-			v := primitive.Int32(family)
-			return &v, nil
+			return truncated(family)
 		case linux.SO_PROTOCOL:
 			_, _, protocol := s.Type()
-			v := primitive.Int32(protocol)
-			return &v, nil
+			return truncated(protocol)
 		}
 	}
 

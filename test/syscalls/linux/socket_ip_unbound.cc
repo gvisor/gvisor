@@ -20,6 +20,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -464,6 +465,66 @@ TEST_P(IPUnboundSocketTest, SetReuseAddr) {
       SyscallSucceedsWithValue(0));
   EXPECT_EQ(get, kSockOptOn);
   EXPECT_EQ(get_sz, sizeof(get));
+}
+
+// A buffer that is too small for an int gets as many bytes as fit into it.
+TEST_P(IPUnboundSocketTest, ShortBufferTruncatesInt) {
+  auto socket = ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
+  ASSERT_THAT(setsockopt(socket->get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceedsWithValue(0));
+  if (GetParam().domain == AF_INET6) {
+    ASSERT_THAT(setsockopt(socket->get(), IPPROTO_IPV6, IPV6_V6ONLY,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceedsWithValue(0));
+  } else {
+    constexpr int kTtl = 42;
+    ASSERT_THAT(
+        setsockopt(socket->get(), IPPROTO_IP, IP_TTL, &kTtl, sizeof(kTtl)),
+        SyscallSucceedsWithValue(0));
+  }
+
+  for (socklen_t len = 0; len < sizeof(int); len++) {
+    SCOPED_TRACE(len);
+    unsigned char want[sizeof(int)] = {0xff, 0xff, 0xff, 0xff};
+    for (socklen_t i = 0; i < len; i++) want[i] = i == 0 ? 1 : 0;
+
+    unsigned char get[sizeof(int)] = {0xff, 0xff, 0xff, 0xff};
+    socklen_t get_len = len;
+    ASSERT_THAT(
+        getsockopt(socket->get(), SOL_SOCKET, SO_REUSEADDR, get, &get_len),
+        SyscallSucceedsWithValue(0));
+    EXPECT_EQ(get_len, len);
+    EXPECT_EQ(memcmp(get, want, sizeof(get)), 0);
+
+    memset(get, 0xff, sizeof(get));
+    ASSERT_THAT(getsockopt(socket->get(), SOL_SOCKET, SO_DOMAIN, get, &get_len),
+                SyscallSucceedsWithValue(0));
+    EXPECT_EQ(get_len, len);
+    unsigned char want_domain[sizeof(int)] = {0xff, 0xff, 0xff, 0xff};
+    const int domain = GetParam().domain;
+    memcpy(want_domain, &domain, len);
+    EXPECT_EQ(memcmp(get, want_domain, sizeof(get)), 0);
+
+    if (GetParam().domain == AF_INET6) {
+      memset(get, 0xff, sizeof(get));
+      ASSERT_THAT(
+          getsockopt(socket->get(), IPPROTO_IPV6, IPV6_V6ONLY, get, &get_len),
+          SyscallSucceedsWithValue(0));
+      EXPECT_EQ(get_len, len);
+      EXPECT_EQ(memcmp(get, want, sizeof(get)), 0);
+    } else if (!IsRunningWithHostinet()) {
+      // SOL_IP writes a small value as a single byte. hostinet truncates the
+      // int that it gets from the host instead.
+      memset(get, 0xff, sizeof(get));
+      ASSERT_THAT(getsockopt(socket->get(), IPPROTO_IP, IP_TTL, get, &get_len),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_EQ(get_len, len == 0 ? 0 : 1);
+      const unsigned char want_ttl[sizeof(int)] = {
+          static_cast<unsigned char>(len == 0 ? 0xff : 42), 0xff, 0xff, 0xff};
+      EXPECT_EQ(memcmp(get, want_ttl, sizeof(get)), 0);
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(

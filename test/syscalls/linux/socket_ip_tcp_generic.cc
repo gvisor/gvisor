@@ -94,6 +94,43 @@ TEST(TcpConnectTest, RefusalIsReportedOnce) {
   }
 }
 
+// Reading SO_ERROR clears it, also if the buffer is too small for all of it.
+TEST(TcpConnectTest, ShortReadClearsError) {
+  auto server = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_THAT(bind(server.get(), AsSockAddr(&addr), sizeof(addr)),
+              SyscallSucceeds());
+  socklen_t addr_len = sizeof(addr);
+  ASSERT_THAT(getsockname(server.get(), AsSockAddr(&addr), &addr_len),
+              SyscallSucceeds());
+
+  for (socklen_t len = 0; len < sizeof(int); len++) {
+    SCOPED_TRACE(len);
+    auto client = ASSERT_NO_ERRNO_AND_VALUE(
+        Socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0));
+    ASSERT_THAT(connect(client.get(), AsSockAddr(&addr), addr_len),
+                SyscallFailsWithErrno(EINPROGRESS));
+    pollfd failed = {client.get(), POLLERR, 0};
+    ASSERT_THAT(RetryEINTR(poll)(&failed, 1, kPositiveTimeoutMs),
+                SyscallSucceedsWithValue(1));
+    ASSERT_NE(failed.revents & POLLERR, 0);
+
+    int err = 0;
+    socklen_t size = len;
+    ASSERT_THAT(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &err, &size),
+                SyscallSucceeds());
+    EXPECT_EQ(size, len);
+    EXPECT_EQ(err, len == 0 ? 0 : ECONNREFUSED);
+
+    size = sizeof(err);
+    ASSERT_THAT(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &err, &size),
+                SyscallSucceeds());
+    EXPECT_EQ(err, 0) << strerror(err);
+  }
+}
+
 TEST(TcpConnectTest, RefusalPreservesOnlyRequestedSourcePort) {
   sockaddr_in server_addr = {};
   server_addr.sin_family = AF_INET;

@@ -75,40 +75,40 @@ var SockOpts = []SockOpt{
 	{linux.SOL_IP, linux.IP_TTL, sizeofInt32, true, true, true},
 	{linux.SOL_IP, linux.SO_ORIGINAL_DST, uint64(linux.SockAddrInetSize), true, false, false},
 
-	{linux.SOL_IPV6, linux.IPV6_CHECKSUM, sizeofInt32, true, true, false},
-	{linux.SOL_IPV6, linux.IPV6_MULTICAST_HOPS, sizeofInt32, true, true, false},
-	{linux.SOL_IPV6, linux.IPV6_RECVERR, sizeofInt32, true, true, false},
-	{linux.SOL_IPV6, linux.IPV6_RECVHOPLIMIT, sizeofInt32, true, true, false},
-	{linux.SOL_IPV6, linux.IPV6_RECVORIGDSTADDR, sizeofInt32, true, true, false},
-	{linux.SOL_IPV6, linux.IPV6_RECVPKTINFO, sizeofInt32, true, true, false},
-	{linux.SOL_IPV6, linux.IPV6_RECVTCLASS, sizeofInt32, true, true, false},
+	{linux.SOL_IPV6, linux.IPV6_CHECKSUM, sizeofInt32, true, true, true},
+	{linux.SOL_IPV6, linux.IPV6_MULTICAST_HOPS, sizeofInt32, true, true, true},
+	{linux.SOL_IPV6, linux.IPV6_RECVERR, sizeofInt32, true, true, true},
+	{linux.SOL_IPV6, linux.IPV6_RECVHOPLIMIT, sizeofInt32, true, true, true},
+	{linux.SOL_IPV6, linux.IPV6_RECVORIGDSTADDR, sizeofInt32, true, true, true},
+	{linux.SOL_IPV6, linux.IPV6_RECVPKTINFO, sizeofInt32, true, true, true},
+	{linux.SOL_IPV6, linux.IPV6_RECVTCLASS, sizeofInt32, true, true, true},
 	{linux.SOL_IPV6, linux.IPV6_TCLASS, sizeofInt32, true, true, true},
-	{linux.SOL_IPV6, linux.IPV6_UNICAST_HOPS, sizeofInt32, true, true, false},
-	{linux.SOL_IPV6, linux.IPV6_V6ONLY, sizeofInt32, true, true, false},
+	{linux.SOL_IPV6, linux.IPV6_UNICAST_HOPS, sizeofInt32, true, true, true},
+	{linux.SOL_IPV6, linux.IPV6_V6ONLY, sizeofInt32, true, true, true},
 	{linux.SOL_IPV6, linux.IP6T_ORIGINAL_DST, uint64(linux.SockAddrInet6Size), true, false, false},
 
-	{linux.SOL_SOCKET, linux.SO_ACCEPTCONN, sizeofInt32, true, true, false},
+	{linux.SOL_SOCKET, linux.SO_ACCEPTCONN, sizeofInt32, true, true, true},
 	{linux.SOL_SOCKET, linux.SO_BINDTODEVICE, 0, true, true, false},
-	{linux.SOL_SOCKET, linux.SO_BROADCAST, sizeofInt32, true, true, false},
-	{linux.SOL_SOCKET, linux.SO_ERROR, sizeofInt32, true, false, false},
-	{linux.SOL_SOCKET, linux.SO_KEEPALIVE, sizeofInt32, true, true, false},
+	{linux.SOL_SOCKET, linux.SO_BROADCAST, sizeofInt32, true, true, true},
+	{linux.SOL_SOCKET, linux.SO_ERROR, sizeofInt32, true, false, true},
+	{linux.SOL_SOCKET, linux.SO_KEEPALIVE, sizeofInt32, true, true, true},
 	{linux.SOL_SOCKET, linux.SO_LINGER, linux.SizeOfLinger, true, true, false},
-	{linux.SOL_SOCKET, linux.SO_NO_CHECK, sizeofInt32, true, true, false},
-	{linux.SOL_SOCKET, linux.SO_OOBINLINE, sizeofInt32, true, true, false},
-	{linux.SOL_SOCKET, linux.SO_PASSCRED, sizeofInt32, true, true, false},
-	{linux.SOL_SOCKET, linux.SO_RCVBUF, sizeofInt32, true, true, false},
+	{linux.SOL_SOCKET, linux.SO_NO_CHECK, sizeofInt32, true, true, true},
+	{linux.SOL_SOCKET, linux.SO_OOBINLINE, sizeofInt32, true, true, true},
+	{linux.SOL_SOCKET, linux.SO_PASSCRED, sizeofInt32, true, true, true},
+	{linux.SOL_SOCKET, linux.SO_RCVBUF, sizeofInt32, true, true, true},
 	{linux.SOL_SOCKET, linux.SO_RCVBUFFORCE, sizeofInt32, false, true, false},
-	{linux.SOL_SOCKET, linux.SO_RCVLOWAT, sizeofInt32, true, true, false},
-	{linux.SOL_SOCKET, linux.SO_REUSEADDR, sizeofInt32, true, true, false},
-	{linux.SOL_SOCKET, linux.SO_REUSEPORT, sizeofInt32, true, true, false},
-	{linux.SOL_SOCKET, linux.SO_SNDBUF, sizeofInt32, true, true, false},
-	{linux.SOL_SOCKET, linux.SO_TIMESTAMP, sizeofInt32, true, true, false},
+	{linux.SOL_SOCKET, linux.SO_RCVLOWAT, sizeofInt32, true, true, true},
+	{linux.SOL_SOCKET, linux.SO_REUSEADDR, sizeofInt32, true, true, true},
+	{linux.SOL_SOCKET, linux.SO_REUSEPORT, sizeofInt32, true, true, true},
+	{linux.SOL_SOCKET, linux.SO_SNDBUF, sizeofInt32, true, true, true},
+	{linux.SOL_SOCKET, linux.SO_TIMESTAMP, sizeofInt32, true, true, true},
 
 	{linux.SOL_TCP, linux.TCP_CONGESTION, 0 /* string */, true, true, false},
 	{linux.SOL_TCP, linux.TCP_CORK, sizeofInt32, true, true, true},
 	{linux.SOL_TCP, linux.TCP_DEFER_ACCEPT, sizeofInt32, true, true, true},
 	{linux.SOL_TCP, linux.TCP_INFO, uint64(linux.SizeOfTCPInfo), true, false, true},
-	{linux.SOL_TCP, linux.TCP_INQ, sizeofInt32, true, true, false},
+	{linux.SOL_TCP, linux.TCP_INQ, sizeofInt32, true, true, true},
 	{linux.SOL_TCP, linux.TCP_KEEPCNT, sizeofInt32, true, true, true},
 	{linux.SOL_TCP, linux.TCP_KEEPIDLE, sizeofInt32, true, true, true},
 	{linux.SOL_TCP, linux.TCP_KEEPINTVL, sizeofInt32, true, true, true},
@@ -178,7 +178,9 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level, name int, optValAddr hostarch
 	if s.fd < 0 {
 		// Reading SO_ERROR after EPOLLERR must still succeed.
 		if level == linux.SOL_SOCKET && name == linux.SO_ERROR {
-			v := primitive.Int32(int32(unix.ECONNRESET))
+			v := make(primitive.ByteSlice, sizeofInt32)
+			hostarch.ByteOrder.PutUint32(v, uint32(unix.ECONNRESET))
+			v = v[:min(optLen, len(v))]
 			return &v, nil
 		}
 		return nil, syserr.ErrConnectionAborted

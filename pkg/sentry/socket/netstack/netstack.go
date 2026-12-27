@@ -378,6 +378,16 @@ func truncateInt32Result(v primitive.Int32, outLen int) (marshal.Marshallable, *
 	return &bufP, nil
 }
 
+// truncateInt32ResultIP is like truncateInt32Result, but for SOL_IP options. If
+// the buffer is too small for an int32, a value that fits into a byte is
+// returned as a single byte.
+func truncateInt32ResultIP(v primitive.Int32, outLen int) (marshal.Marshallable, *syserr.Error) {
+	if outLen > 1 && outLen < sizeOfInt32 && v >= 0 && v <= 255 {
+		outLen = 1
+	}
+	return truncateInt32Result(v, outLen)
+}
+
 var errStackType = syserr.New("expected but did not receive a netstack.Stack", errno.EINVAL)
 
 // commonEndpoint represents the intersection of a tcpip.Endpoint and a
@@ -672,28 +682,22 @@ func (s *sock) GetSockOpt(t *kernel.Task, level, name int, outPtr hostarch.Addr,
 	// options where the implementation is not shared, as unix sockets need
 	// their own support for SO_TIMESTAMP.
 	if level == linux.SOL_SOCKET && name == linux.SO_TIMESTAMP {
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
 		val := primitive.Int32(0)
 		s.readMu.Lock()
 		defer s.readMu.Unlock()
 		if s.sockOptTimestamp {
 			val = 1
 		}
-		return &val, nil
+		return truncateInt32Result(val, outLen)
 	}
 	if level == linux.SOL_TCP && name == linux.TCP_INQ && socket.IsTCP(s) {
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
 		val := primitive.Int32(0)
 		s.readMu.Lock()
 		defer s.readMu.Unlock()
 		if s.sockOptInq {
 			val = 1
 		}
-		return &val, nil
+		return truncateInt32Result(val, outLen)
 	}
 
 	switch level {
@@ -1038,22 +1042,17 @@ func boolToInt32(v bool) int32 {
 
 // GetSockOptSocket handles linux getsockopt(2) when level is SOL_SOCKET.
 func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family int, _ linux.SockType, name, outLen int) (marshal.Marshallable, *syserr.Error) {
-	// TODO(b/124056281): Stop rejecting short optLen values in getsockopt.
 	switch name {
 	case linux.SO_ERROR:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		// Get the last error and convert it.
 		err := ep.SocketOptions().GetLastError()
 		if err == nil {
 			optP := primitive.Int32(0)
-			return &optP, nil
+			return truncateInt32Result(optP, outLen)
 		}
 
 		optP := primitive.Int32(syserr.TranslateNetstackError(err).ToLinux())
-		return &optP, nil
+		return truncateInt32Result(optP, outLen)
 
 	case linux.SO_PEERCRED:
 		if family != linux.AF_UNIX || outLen < unix.SizeofUcred {
@@ -1062,18 +1061,10 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 		return s.GetPeerCreds(t)
 
 	case linux.SO_PASSCRED:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetPassCred()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.SO_SNDBUF:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		size := ep.SocketOptions().GetSendBufferSize()
 
 		if size > math.MaxInt32 {
@@ -1081,13 +1072,9 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 		}
 
 		sizeP := primitive.Int32(size)
-		return &sizeP, nil
+		return truncateInt32Result(sizeP, outLen)
 
 	case linux.SO_RCVBUF:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		size := ep.SocketOptions().GetReceiveBufferSize()
 
 		if size > math.MaxInt32 {
@@ -1095,23 +1082,15 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 		}
 
 		sizeP := primitive.Int32(size)
-		return &sizeP, nil
+		return truncateInt32Result(sizeP, outLen)
 
 	case linux.SO_REUSEADDR:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReuseAddress()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.SO_REUSEPORT:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReusePort()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.SO_BINDTODEVICE:
 		v := ep.SocketOptions().GetBindToDevice()
@@ -1137,20 +1116,12 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 		return &name, nil
 
 	case linux.SO_BROADCAST:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetBroadcast()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.SO_KEEPALIVE:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetKeepAlive()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.SO_LINGER:
 		if outLen < linux.SizeOfLinger {
@@ -1185,44 +1156,24 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 		return &recvTimeout, nil
 
 	case linux.SO_OOBINLINE:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetOutOfBandInline()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.SO_NO_CHECK:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetNoChecksum()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.SO_ACCEPTCONN:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetAcceptConn()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.SO_RCVLOWAT:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(ep.SocketOptions().GetRcvlowat())
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.SO_MARK:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
-		v := primitive.Uint32(ep.SocketOptions().GetMark())
-		return &v, nil
+		v := primitive.Int32(ep.SocketOptions().GetMark())
+		return truncateInt32Result(v, outLen)
 	case linux.SO_PEEK_OFF:
 		// See SetSockOptSocket.
 		if socket.IsTCP(s) {
@@ -1473,31 +1424,19 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 
 	switch name {
 	case linux.IPV6_CHECKSUM:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v, err := ep.GetSockOptInt(tcpip.IPv6Checksum)
 		if err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
 
 		vP := primitive.Int32(v)
-		return &vP, nil
+		return truncateInt32Result(vP, outLen)
 
 	case linux.IPV6_V6ONLY:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetV6Only()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.IPV6_UNICAST_HOPS:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v, err := ep.GetSockOptInt(tcpip.IPv6HopLimitOption)
 		if err != nil {
 			return nil, syserr.TranslateNetstackError(err)
@@ -1512,15 +1451,11 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 			}
 		}
 
-		return &vP, nil
+		return truncateInt32Result(vP, outLen)
 
 	case linux.IPV6_RECVHOPLIMIT:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReceiveHopLimit()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.IPV6_PATHMTU:
 		// Not supported.
@@ -1548,35 +1483,19 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 		return &ibP, nil
 
 	case linux.IPV6_RECVTCLASS:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReceiveTClass()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 	case linux.IPV6_RECVERR:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetIPv6RecvError()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.IPV6_RECVORIGDSTADDR:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReceiveOriginalDstAddress()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.IPV6_RECVPKTINFO:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetIPv6ReceivePacketInfo()))
-		return &v, nil
+		return truncateInt32Result(v, outLen)
 
 	case linux.IP6T_ORIGINAL_DST:
 		if outLen < linux.SockAddrInet6Size {
@@ -1677,7 +1596,7 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		vP := primitive.Int32(v)
-		return &vP, nil
+		return truncateInt32Result(vP, outLen)
 	}
 	return nil, syserr.ErrProtocolNotAvailable
 }
@@ -1696,10 +1615,6 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 
 	switch name {
 	case linux.IP_TTL:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v, err := ep.GetSockOptInt(tcpip.IPv4TTLOption)
 		if err != nil {
 			return nil, syserr.TranslateNetstackError(err)
@@ -1714,28 +1629,20 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 			}
 		}
 
-		return &vP, nil
+		return truncateInt32ResultIP(vP, outLen)
 
 	case linux.IP_RECVTTL:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReceiveTTL()))
-		return &v, nil
+		return truncateInt32ResultIP(v, outLen)
 
 	case linux.IP_MULTICAST_TTL:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v, err := ep.GetSockOptInt(tcpip.MulticastTTLOption)
 		if err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
 
 		vP := primitive.Int32(v)
-		return &vP, nil
+		return truncateInt32ResultIP(vP, outLen)
 
 	case linux.IP_MULTICAST_IF:
 		if outLen < len(linux.InetAddr{}) {
@@ -1752,12 +1659,8 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 		return &a.(*linux.SockAddrInet).Addr, nil
 
 	case linux.IP_MULTICAST_LOOP:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetMulticastLoop()))
-		return &v, nil
+		return truncateInt32ResultIP(v, outLen)
 
 	case linux.IP_TOS:
 		// Length handling for parity with Linux.
@@ -1777,44 +1680,24 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 		return &vP, nil
 
 	case linux.IP_RECVTOS:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReceiveTOS()))
-		return &v, nil
+		return truncateInt32ResultIP(v, outLen)
 
 	case linux.IP_RECVERR:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetIPv4RecvError()))
-		return &v, nil
+		return truncateInt32ResultIP(v, outLen)
 
 	case linux.IP_PKTINFO:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReceivePacketInfo()))
-		return &v, nil
+		return truncateInt32ResultIP(v, outLen)
 
 	case linux.IP_HDRINCL:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetHeaderIncluded()))
-		return &v, nil
+		return truncateInt32ResultIP(v, outLen)
 
 	case linux.IP_RECVORIGDSTADDR:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReceiveOriginalDstAddress()))
-		return &v, nil
+		return truncateInt32ResultIP(v, outLen)
 
 	case linux.SO_ORIGINAL_DST:
 		if outLen < linux.SockAddrInetSize {
@@ -1909,10 +1792,6 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 		return &ret, nil
 
 	case linux.IP_MTU_DISCOVER:
-		if outLen < sizeOfInt32 {
-			return nil, syserr.ErrInvalidArgument
-		}
-
 		v, err := ep.GetSockOptInt(tcpip.MTUDiscoverOption)
 		if err != nil {
 			return nil, syserr.TranslateNetstackError(err)
@@ -1930,7 +1809,7 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 			panic(fmt.Errorf("unknown PMTUD option: %d", v))
 		}
 		vP := primitive.Int32(v)
-		return &vP, nil
+		return truncateInt32ResultIP(vP, outLen)
 	}
 	return nil, syserr.ErrProtocolNotAvailable
 }
