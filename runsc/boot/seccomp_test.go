@@ -96,7 +96,12 @@ func TestOCISeccompFilterCacheSkipsErrors(t *testing.T) {
 			t.Errorf("call %d with invalid profile: got filter %p, want error", i, f)
 		}
 	}
-	profile, _ := json.Marshal(bad.Linux.Seccomp)
+	profile, err := json.Marshal(bad.Linux.Seccomp)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	ociSeccompCache.mu.Lock()
+	defer ociSeccompCache.mu.Unlock()
 	if _, ok := ociSeccompCache.filters[sha256.Sum256(profile)]; ok {
 		t.Errorf("invalid profile was cached")
 	}

@@ -191,7 +191,9 @@ type dummyEventsServer struct {
 	t  testing.TB
 	ch chan any
 
-	mu     sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	events []any
 }
 

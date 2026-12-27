@@ -629,7 +629,9 @@ type blockingBuffer struct {
 	readCh chan struct{}
 
 	// mu protects buf.
-	mu  sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	buf bytes.Buffer
 }
 
@@ -857,7 +859,9 @@ func processTTY(t *testing.T, c *Container, pid int32) string {
 
 // lockedBuffer is a thread-safe bytes.Buffer.
 type lockedBuffer struct {
-	mu  sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	buf bytes.Buffer
 }
 

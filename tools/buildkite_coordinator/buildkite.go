@@ -160,6 +160,9 @@ type JobPool struct {
 	// jobsPerBuild determines how many jobs per build we aim to maintain JATs
 	// for.
 	// It is immutable.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	jobsPerBuild uint
 
 	// mu protects queues and trustedAuthors.
