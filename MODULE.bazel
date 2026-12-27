@@ -766,6 +766,10 @@ go_sdk.from_file(
     patch_strip = 1,
     patches = [
         "//tools:go_static_gomaxprocs.patch",
+        # Caches the sorted result of Scope.Names in go/types, because nogo
+        # calls it often.
+        # TODO(https://github.com/golang/go/commit/8002a0da7): Remove with the
+        # update to Go 1.28, which has this change.
         "//tools:go_types_memoize.patch",
     ],
 )

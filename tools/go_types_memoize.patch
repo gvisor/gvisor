@@ -1,45 +1,92 @@
+# Caches the sorted result of Scope.Names in go/types, because nogo calls it
+# often. As in unpatched Go, several goroutines can call Scope.Names at the same
+# time.
+# This is the go/types cache of https://github.com/golang/go/commit/8002a0da7. It
+# omits the new method Scope.Objects, the new name of the field elems, and the
+# same change to the compiler's copy of go/types.
+# TODO(https://github.com/golang/go/commit/8002a0da7): Remove with the update to
+# Go 1.28, which has this change.
+
 diff --git a/src/go/types/scope.go b/src/go/types/scope.go
-index e3fb7b6eff..683f844b42 100644
+index 3c59883..496351d 100644
 --- a/src/go/types/scope.go
 +++ b/src/go/types/scope.go
-@@ -27,6 +27,7 @@ type Scope struct {
- 	children []*Scope
- 	number   int               // parent.children[number-1] is this scope; 0 if there is no parent
- 	elems    map[string]Object // lazily allocated
-+	sorted   []string          // lazily allocated
- 	pos, end token.Pos         // scope extent; may be invalid
- 	comment  string            // for debugging only
- 	isFunc   bool              // set if this is a function scope (internal use only)
-@@ -35,7 +36,7 @@ type Scope struct {
+@@ -16,6 +16,7 @@ import (
+ 	"slices"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ )
+ 
+ // A Scope maintains a set of objects and links to its containing
+@@ -23,19 +24,20 @@ import (
+ // and looked up by name. The zero value for Scope is a ready-to-use
+ // empty scope.
+ type Scope struct {
+-	parent   *Scope
+-	children []*Scope
+-	number   int               // parent.children[number-1] is this scope; 0 if there is no parent
+-	elems    map[string]Object // lazily allocated
+-	pos, end token.Pos         // scope extent; may be invalid
+-	comment  string            // for debugging only
+-	isFunc   bool              // set if this is a function scope (internal use only)
++	parent      *Scope
++	children    []*Scope
++	number      int                      // parent.children[number-1] is this scope; 0 if there is no parent
++	elems       map[string]Object        // lazily allocated
++	pos, end    token.Pos                // scope extent; may be invalid
++	comment     string                   // for debugging only
++	isFunc      bool                     // set if this is a function scope (internal use only)
++	sortedNames atomic.Pointer[[]string] // lazy cache of Names(), cleared during mutation
+ }
+ 
  // NewScope returns a new, empty scope contained in the given parent
  // scope, if any. The comment is for debugging only.
  func NewScope(parent *Scope, pos, end token.Pos, comment string) *Scope {
 -	s := &Scope{parent, nil, 0, nil, pos, end, comment, false}
-+	s := &Scope{parent, nil, 0, nil, nil, pos, end, comment, false}
++	s := &Scope{parent: parent, pos: pos, end: end, comment: comment}
  	// don't add children to Universe scope!
  	if parent != nil && parent != Universe {
  		parent.children = append(parent.children, s)
-@@ -52,14 +53,16 @@ func (s *Scope) Len() int { return len(s.elems) }
+@@ -51,15 +53,26 @@ func (s *Scope) Parent() *Scope { return s.parent }
+ func (s *Scope) Len() int { return len(s.elems) }
  
  // Names returns the scope's element names in sorted order.
++// The caller must not mutate the array.
  func (s *Scope) Names() []string {
 -	names := make([]string, len(s.elems))
 -	i := 0
 -	for name := range s.elems {
 -		names[i] = name
 -		i++
-+	if len(s.sorted) != len(s.elems) {
-+		s.sorted = make([]string, len(s.elems))
++	// We cache the result to avoid allocation on
++	// each call, as this is a known hotspot.
++	ptr := s.sortedNames.Load()
++	if ptr == nil {
++		// cache miss
++		names := make([]string, len(s.elems))
 +		i := 0
 +		for name := range s.elems {
-+			s.sorted[i] = name
++			names[i] = name
 +			i++
 +		}
-+		slices.Sort(s.sorted)
++		slices.Sort(names)
++		ptr = &names
++
++		// Don't overwrite if another goroutine got there first.
++		s.sortedNames.CompareAndSwap(nil, &names)
  	}
 -	slices.Sort(names)
 -	return names
-+	return s.sorted
++	return *ptr
  }
  
  // NumChildren returns the number of scopes nested in s.
+@@ -126,6 +139,7 @@ func (s *Scope) insert(name string, obj Object) {
+ 	if s.elems == nil {
+ 		s.elems = make(map[string]Object)
+ 	}
++	s.sortedNames.Store(nil) // clear cache
+ 	s.elems[name] = obj
+ }
+ 
