@@ -128,7 +128,7 @@ type Container struct {
 	GoferPidIdentity uint64 `json:"goferPidIdentity,omitempty"`
 
 	// Sandbox is the sandbox this container is running in. It's set when the
-	// container is created and reset when the sandbox is destroyed.
+	// container is created.
 	Sandbox *sandbox.Sandbox `json:"sandbox"`
 
 	// CompatCgroup has the cgroup configuration for the container. For the single
@@ -298,13 +298,24 @@ func New(conf *config.Config, args Args) (*Container, error) {
 			},
 		},
 	}
-	// Clean up partially created containers on error. Log cleanup failures while
-	// preserving the original creation error so callers see why New failed.
+	// Lock the container metadata file to prevent concurrent creations of
+	// containers with the same id. If this fails, there is nothing to clean up:
+	// the ID may belong to an existing container.
+	if err := c.Saver.LockForNew(); err != nil {
+		return nil, fmt.Errorf("cannot lock container metadata file: %w", err)
+	}
+	defer c.Saver.UnlockOrDie()
+
+	// Clean up partially created containers on error. This runs before the lock
+	// is released, so that no other container has this ID yet. Log cleanup
+	// failures while preserving the original creation error so callers see why New
+	// failed.
 	var rootCgroup cgroup.Cgroup
 	cu := cleanup.Make(func() {
-		if err := c.Destroy(); err != nil {
+		if err := c.destroyLocked(); err != nil {
 			log.Warningf("destroying container after failed creation: %v", err)
 		}
+		c.Saver.setLoaded(nil)
 		// Failed sandbox creation has no Sandbox to retain the root cgroup.
 		// Stop the gofer above before removing the group it was running in.
 		if rootCgroup != nil {
@@ -314,16 +325,6 @@ func New(conf *config.Config, args Args) (*Container, error) {
 		}
 	})
 	defer cu.Clean()
-
-	// Lock the container metadata file to prevent concurrent creations of
-	// containers with the same id.
-	if err := c.Saver.LockForNew(); err != nil {
-		// As we have not allocated any resources yet, we revoke the clean-up operation.
-		// Otherwise, we may accidentally destroy an existing container.
-		cu.Release()
-		return nil, fmt.Errorf("cannot lock container metadata file: %w", err)
-	}
-	defer c.Saver.UnlockOrDie()
 
 	// If the metadata annotations indicate that this container should be started
 	// in an existing sandbox, we must do so. These are the possible metadata
@@ -570,40 +571,48 @@ func (c *Container) Start(conf *config.Config) error {
 }
 
 // finishSubcontainerStart applies the application CPU limit under the root
-// state-file lock so that it uses the latest limit set by Update.
+// state-file lock so that it uses the latest limit set by Update. If that fails,
+// it stops the sandbox under the same lock.
 func (c *Container) finishSubcontainerStart(kernelStarted bool) error {
 	root, err := Load(c.Saver.RootDir, FullID{SandboxID: c.Sandbox.ID, ContainerID: c.Sandbox.ID}, LoadOpts{Exact: true, SkipCheck: true})
 	if err == nil {
-		defer func() { _ = root.Saver.close() }()
-		if kernelStarted {
-			err = root.restoreAppCPULimit()
-		} else {
-			err = root.modify(func() error {
-				return root.Sandbox.MarkCreated()
-			})
+		defer root.Saver.close()
+		if err = root.Saver.lock(); err == nil {
+			defer root.Saver.UnlockOrDie()
+			err = root.reloadLocked()
 		}
 	}
-	if !kernelStarted && errors.Is(err, os.ErrNotExist) {
-		// The sandbox was deleted before creation finished.
+	// Two sandboxes with the same ID are started by different runsc processes, so
+	// their start times differ.
+	if err == nil && !root.Sandbox.StartTime.Equal(c.Sandbox.StartTime) {
+		err = errReplaced
+	}
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errReplaced) {
+		// The state file of a sandbox is deleted only after the sandbox has stopped.
+		// A new sandbox may now use the same ID and paths.
+		if kernelStarted {
+			return fmt.Errorf("sandbox %q was deleted: %w", c.Sandbox.ID, err)
+		}
 		return nil
 	}
+	wrap := func(err error) error {
+		return fmt.Errorf("cannot apply the application CPU limit for sandbox %q: %w", c.Sandbox.ID, err)
+	}
 	if err != nil {
-		return c.Sandbox.DestroyOverCPULimit(fmt.Errorf("cannot apply the application CPU limit for sandbox %q: %w", c.Sandbox.ID, err))
+		return c.Sandbox.DestroyOverCPULimit(wrap(err))
+	}
+	if kernelStarted {
+		err = root.Sandbox.RestoreAppCPULimit()
+	} else if err = root.Sandbox.MarkCreated(); err == nil {
+		err = root.saveLocked()
+	}
+	if err != nil {
+		// The copy in c may have PIDs of processes that have already stopped. Save
+		// the PIDs that this clears.
+		err = root.Sandbox.DestroyOverCPULimit(wrap(err))
+		return errors.Join(err, root.saveLocked())
 	}
 	return nil
-}
-
-// restoreAppCPULimit applies the latest saved CPU limit under the root
-// state-file lock. The change affects only the sandbox cgroup.
-func (c *Container) restoreAppCPULimit() error {
-	if err := c.Saver.lock(); err != nil {
-		return err
-	}
-	defer c.Saver.UnlockOrDie()
-	if err := c.reloadLocked(); err != nil {
-		return err
-	}
-	return c.Sandbox.RestoreAppCPULimit()
 }
 
 // Restore takes a container and replaces its kernel and file system
@@ -664,7 +673,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 			// poststart hooks or subsequent steps fail.
 			if err = c.saveLocked(); err != nil {
 				if c.Sandbox != nil {
-					c.Sandbox.StopNetgofer()
+					err = errors.Join(err, c.Sandbox.StopNetgofer())
 				}
 				return err
 			}
@@ -739,7 +748,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 	}
 	if err != nil {
 		if specutils.IsRootContainer(c.Spec) && c.Sandbox != nil {
-			c.Sandbox.StopNetgofer()
+			err = errors.Join(err, c.Sandbox.StopNetgofer())
 		}
 		// Errors reported by the sandbox mean that it was up at *some* point,
 		// even if it exited since.
@@ -766,7 +775,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 	if c.Spec.Hooks != nil {
 		if err := specutils.ExecuteHooks(c.Spec.Hooks.Poststart, c.State()); err != nil {
 			if specutils.IsRootContainer(c.Spec) && c.Sandbox != nil {
-				c.Sandbox.StopNetgofer()
+				return errors.Join(err, c.Sandbox.StopNetgofer())
 			}
 			return err
 		}
@@ -1216,7 +1225,11 @@ func (c *Container) HostPIDs() ([]int, error) {
 }
 
 // Destroy stops all processes and frees all resources associated with the
-// container.
+// container. If it cannot stop a process or remove the control socket or a
+// cgroup, it saves the container as stopped. Destroy can then be called again,
+// also after the container is loaded in another process, and finishes the steps
+// that are left. It does nothing if the container is already destroyed, or if it
+// cannot read the saved state.
 func (c *Container) Destroy() error {
 	c.requireAllowWrite()
 	log.Debugf("Destroy container, cid: %s", c.ID)
@@ -1226,83 +1239,91 @@ func (c *Container) Destroy() error {
 	}
 	defer func() {
 		c.Saver.UnlockOrDie()
-		_ = c.Saver.close()
+		c.Saver.close()
 	}()
 
-	// Stored for later use as stop() sets c.Sandbox to nil.
-	sb := c.Sandbox
-
-	// We must perform the following cleanup steps:
-	//	* stop the container and gofer processes,
-	//	* remove the container filesystem on the host, and
-	//	* delete the container metadata directory.
-	//
-	// It's possible for one or more of these steps to fail, but we should
-	// do our best to perform all of the cleanups. Hence, we keep a slice
-	// of errors return their concatenation.
-	var errs []string
-	if err := c.stop(); err != nil {
-		err = fmt.Errorf("stopping container: %v", err)
-		log.Warningf("%v", err)
-		errs = append(errs, err.Error())
+	if err := c.reloadLocked(); errors.Is(err, os.ErrNotExist) || errors.Is(err, errReplaced) {
+		// An earlier call, maybe in another process, finished. A new container may
+		// now use the same ID and paths.
+		c.changeStatus(Stopped)
+		return nil
+	} else if err != nil {
+		return err
 	}
+	return c.destroyLocked()
+}
 
-	if err := c.Saver.Destroy(); err != nil {
-		err = fmt.Errorf("deleting container state files: %v", err)
-		log.Warningf("%v", err)
-		errs = append(errs, err.Error())
+// destroyLocked implements Destroy. If the creation of the container failed
+// before it had a sandbox, a failure is not saved.
+//
+// Every step does nothing if its resource is gone. The resource itself tells
+// this, except that a process is gone if its PID is 0, because the PID can be
+// reused.
+//
+// Preconditions: c.Saver is locked, and c has the latest saved state, if any.
+func (c *Container) destroyLocked() error {
+	stopErr := c.stop()
+	c.changeStatus(Stopped)
+
+	// The errors below are only reported. The pod's volumes and annotations choose
+	// the paths of filestores, and a bad path, such as one below a regular file,
+	// must not make it impossible to delete the container.
+	var errs []error
+	removeFilestore := func(mountSrc string) {
+		filestorePath := sentryapi.SelfFilestorePath(mountSrc, c.sandboxID())
+		if err := os.Remove(filestorePath); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Errorf("failed to delete filestore file %q: %w", filestorePath, err))
+		}
 	}
-
 	// Clean up self-backed filestore files created in their respective mounts.
-	err := c.forEachSelfMount(func(mountSrc string) {
-		if sb != nil {
-			if hint := sb.MountHints.FindMount(mountSrc); hint != nil && hint.ShouldShareMount() {
+	if err := c.forEachSelfMount(func(mountSrc string) {
+		if c.Sandbox != nil {
+			if hint := c.Sandbox.MountHints.FindMount(mountSrc); hint != nil && hint.ShouldShareMount() {
 				// Don't delete filestore file for shared mounts. The sandbox owns a
 				// shared master mount which uses this filestore and is shared with
 				// multiple mount points.
 				return
 			}
 		}
-		filestorePath := sentryapi.SelfFilestorePath(mountSrc, c.sandboxID())
-		if err := os.Remove(filestorePath); err != nil && !os.IsNotExist(err) {
-			err = fmt.Errorf("failed to delete filestore file %q: %v", filestorePath, err)
-			log.Warningf("%v", err)
-			errs = append(errs, err.Error())
-		}
-	})
-	if err != nil {
-		err = fmt.Errorf("finding self-backed mounts: %w", err)
-		log.Warningf("%v", err)
-		errs = append(errs, err.Error())
+		removeFilestore(mountSrc)
+	}); err != nil {
+		errs = append(errs, fmt.Errorf("finding self-backed mounts: %w", err))
 	}
-	if sb != nil && sb.IsRootContainer(c.ID) {
+	if c.Sandbox != nil && c.Sandbox.IsRootContainer(c.ID) {
 		// When the root container is being destroyed, we can clean up filestores
 		// used by shared mounts.
-		for _, hint := range sb.MountHints.Mounts {
-			if !hint.ShouldShareMount() {
-				continue
-			}
-			// Assume this is a self-backed shared mount and try to delete the
-			// filestore. Subsequently ignore the ENOENT if the assumption is wrong.
-			filestorePath := sentryapi.SelfFilestorePath(hint.Mount.Source, c.sandboxID())
-			if err := os.Remove(filestorePath); err != nil && !os.IsNotExist(err) {
-				err = fmt.Errorf("failed to delete shared filestore file %q: %v", filestorePath, err)
-				log.Warningf("%v", err)
-				errs = append(errs, err.Error())
+		for _, hint := range c.Sandbox.MountHints.Mounts {
+			if hint.ShouldShareMount() {
+				// Assume this is a self-backed shared mount. If the assumption is
+				// wrong, the filestore does not exist.
+				removeFilestore(hint.Mount.Source)
 			}
 		}
 	}
 
-	c.changeStatus(Stopped)
+	err := stopErr
+	if err == nil {
+		if err = c.Saver.destroyLocked(); err != nil {
+			err = fmt.Errorf("deleting container state file: %w", err)
+		}
+	}
+	if err != nil {
+		// A container without a sandbox cannot be loaded, so do not save it.
+		if c.Sandbox != nil {
+			err = errors.Join(err, c.saveLocked())
+		}
+		err = errors.Join(append(errs, err)...)
+		log.Warningf("Container %q is partly destroyed: %v", c.ID, err)
+		return err
+	}
 
 	// Adjust oom_score_adj for the sandbox. This must be done after the container
-	// is stopped and the directory at c.Root is removed.
-	//
-	// Use 'sb' to tell whether it has been executed before because Destroy must
-	// be idempotent.
-	if sb != nil {
-		if err := adjustSandboxOOMScoreAdj(sb, c.Spec, c.Saver.RootDir, true); err != nil {
-			errs = append(errs, err.Error())
+	// is stopped and its state file is removed, because the score is computed from
+	// the state files that are left. It is computed again whenever a container
+	// starts or is destroyed.
+	if c.Sandbox != nil {
+		if err := adjustSandboxOOMScoreAdj(c.Sandbox, c.Spec, c.Saver.RootDir, true); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
@@ -1314,16 +1335,17 @@ func (c *Container) Destroy() error {
 	// is deleted but before the delete operation returns"
 	// Run it here to:
 	// 1) Conform to the OCI.
-	// 2) Make sure it only runs once, because the root has been deleted, the
-	// container can't be loaded again.
+	// 2) Make sure it only runs once, because the call that deletes the state
+	// file runs it.
 	if c.Spec.Hooks != nil {
 		specutils.ExecuteHooksBestEffort(c.Spec.Hooks.Poststop, c.State())
 	}
 
-	if len(errs) == 0 {
-		return nil
+	err = errors.Join(errs...)
+	if err != nil {
+		log.Warningf("Container %q is destroyed, but not all of its cleanup succeeded: %v", c.ID, err)
 	}
-	return fmt.Errorf("%s", strings.Join(errs, "\n"))
+	return err
 }
 
 func (c *Container) sandboxID() string {
@@ -1594,7 +1616,7 @@ func (c *Container) saveLocked() error {
 	c.requireAllowWrite()
 	log.Debugf("Save container, cid: %s", c.ID)
 	if err := c.Saver.SaveLocked(c); err != nil {
-		return fmt.Errorf("saving container metadata: %v", err)
+		return fmt.Errorf("saving container metadata: %w", err)
 	}
 	return nil
 }
@@ -1620,10 +1642,13 @@ func (c *Container) modify(fn func() error) error {
 	return c.saveLocked()
 }
 
+// errReplaced means that another process destroyed the container, and that its ID
+// was reused.
+var errReplaced = errors.New("destroyed, and its ID was reused")
+
 // reloadLocked sets the fields of c that runsc commands change after the
 // container is created to their saved values. Other saved fields are only
-// changed by the process that created the container, or only in memory, such
-// as process IDs when processes exit.
+// changed by the process that created the container.
 //
 // Preconditions: c.Saver is locked.
 func (c *Container) reloadLocked() error {
@@ -1634,17 +1659,26 @@ func (c *Container) reloadLocked() error {
 	if err := c.Saver.loadLocked(saved); err != nil {
 		return fmt.Errorf("loading container metadata: %w", err)
 	}
+	if !saved.CreatedAt.Equal(c.CreatedAt) {
+		c.Saver.setLoaded(nil)
+		return fmt.Errorf("container %q: %w", c.ID, errReplaced)
+	}
 	// Stopped is final, and c may know it from CheckStopped or Wait only.
 	if c.Status != Stopped {
 		c.Status = saved.Status
 	}
 	c.Spec = saved.Spec
+	// Without saved mount configurations, the start that began the gofer was not
+	// saved, so a saved PID of 0 does not mean that the gofer has stopped.
 	if c.GoferMountConfs == nil {
 		c.GoferPid.Store(saved.GoferPid.Load())
 		c.GoferPidIdentity = saved.GoferPidIdentity
 		c.GoferMountConfs = saved.GoferMountConfs
+	} else if !c.goferIsChild && saved.GoferMountConfs != nil && saved.GoferPid.Load() == 0 {
+		c.GoferPid.Store(0)
 	}
 	if c.Sandbox != nil && saved.Sandbox != nil {
+		c.Sandbox.ReloadPIDs(saved.Sandbox)
 		c.Sandbox.Creating = saved.Sandbox.Creating
 		c.Sandbox.CPULimits = saved.Sandbox.CPULimits
 		c.Sandbox.RegisteredMetrics = saved.Sandbox.RegisteredMetrics
@@ -1665,53 +1699,49 @@ func (c *Container) requireAllowWrite() {
 
 // stop stops the container (for regular containers) or the sandbox (for
 // root containers), and waits for the container or sandbox and the gofer
-// to stop.
+// to stop. A failed step does not prevent the later ones.
 func (c *Container) stop() error {
-	var parentCgroup cgroup.Cgroup
+	var errs []error
 
 	if c.Sandbox != nil {
 		log.Debugf("Destroying container, cid: %s", c.ID)
 		if err := c.Sandbox.DestroyContainer(c.ID); err != nil {
-			return fmt.Errorf("destroying container %q: %v", c.ID, err)
+			errs = append(errs, fmt.Errorf("destroying container %q: %w", c.ID, err))
 		}
-		// Only uninstall parentCgroup for sandbox stop.
-		if c.Sandbox.IsRootContainer(c.ID) {
-			parentCgroup = c.Sandbox.CgroupJSON.Cgroup
-		}
-		// Only set sandbox to nil after it has been told to destroy the container.
-		c.Sandbox = nil
 	}
 
 	// Try killing gofer if it does not exit with container.
 	if goferPid := c.GoferPid.Load(); goferPid != 0 {
 		log.Debugf("Killing gofer for container, cid: %s, PID: %d", c.ID, goferPid)
-		if err := specutils.KillProcess(goferPid, c.GoferPidIdentity); err != nil {
-			return fmt.Errorf("stopping gofer (PID %d): %w", goferPid, err)
-		}
-		if c.goferIsChild {
+		err := specutils.KillProcess(goferPid, c.GoferPidIdentity)
+		if err == nil && c.goferIsChild {
 			// Collect the zombie. The goroutine from c.Wait() may have done it
 			// already, so ignore ECHILD errors.
-			if _, err := unix.Wait4(goferPid, nil, 0, nil); err != nil && !errors.Is(err, unix.ECHILD) {
-				return fmt.Errorf("reaping gofer (PID %d): %w", goferPid, err)
+			if _, err = unix.Wait4(goferPid, nil, 0, nil); errors.Is(err, unix.ECHILD) {
+				err = nil
 			}
 		}
-		c.GoferPid.Store(0)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("stopping gofer (PID %d): %w", goferPid, err))
+		} else {
+			c.GoferPid.Store(0)
+		}
 	}
 
 	// Delete container cgroup if any.
 	if c.CompatCgroup.Cgroup != nil {
 		if err := c.CompatCgroup.Cgroup.Uninstall(); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("removing container cgroup: %w", err))
 		}
 	}
-	// Gofer is running inside parentCgroup, so Cgroup.Uninstall has to be called
-	// after the gofer has stopped.
-	if parentCgroup != nil {
-		if err := parentCgroup.Uninstall(); err != nil {
-			return err
+	// Only the root container removes the sandbox cgroup. The gofer is running
+	// inside it, so Uninstall has to be called after the gofer has stopped.
+	if c.Sandbox != nil && c.Sandbox.IsRootContainer(c.ID) && c.Sandbox.CgroupJSON.Cgroup != nil {
+		if err := c.Sandbox.CgroupJSON.Cgroup.Uninstall(); err != nil {
+			errs = append(errs, fmt.Errorf("removing sandbox cgroup: %w", err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // shouldCreateDeviceGofer indicates whether a device gofer connection should

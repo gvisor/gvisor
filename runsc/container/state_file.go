@@ -24,11 +24,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/gofrs/flock"
 	"golang.org/x/sys/unix"
 
 	"gvisor.dev/gvisor/pkg/log"
-	"gvisor.dev/gvisor/pkg/sync"
 )
 
 const stateFileExtension = "state"
@@ -90,6 +88,9 @@ func Load(rootDir string, id FullID, opts LoadOpts) (*Container, error) {
 		}
 		return nil, fmt.Errorf("reading container metadata file %q: %w", state.statePath(), err)
 	}
+	// The saved path may be wrong in this process, for example because it runs in
+	// another mount namespace.
+	c.Saver.RootDir = rootDir
 	c.Sandbox.SetRootDir(rootDir)
 
 	if opts.RootContainer && c.ID != c.Sandbox.ID {
@@ -298,6 +299,17 @@ func (f *FullID) validate() error {
 //
 // The lock file is located at: "${s.RootDir}/${containerd-id}_sand:{sandbox-id}.lock".
 // The state file is located at: "${s.RootDir}/${containerd-id}_sand:{sandbox-id}.state".
+//
+// These rules hold for both files:
+//   - The state file exists from the end of the creation of a container until
+//     Destroy has finished. While it exists, the container owns its ID.
+//   - Only the process that has locked the lock file, while that file is at its
+//     path, writes or deletes the state file or deletes the lock file.
+//   - The lock file is kept only for a state file: UnlockOrDie deletes it if
+//     there is no state file.
+//
+// A StateFile must not be used from several goroutines at the same time, except
+// to read the state file.
 type StateFile struct {
 	// RootDir is the directory containing the container metadata file.
 	RootDir string `json:"rootDir"`
@@ -310,8 +322,8 @@ type StateFile struct {
 	// be preserved across commands.
 	//
 
-	once  sync.Once    `nojson:"true"`
-	flock *flock.Flock `nojson:"true"`
+	// lockFile is the open lock file while this StateFile holds the lock.
+	lockFile *os.File `nojson:"true"`
 
 	// loaded is the state file as last loaded or saved.
 	// Stays open so that its inode number cannot be reused.
@@ -320,15 +332,56 @@ type StateFile struct {
 	loaded *os.File `nojson:"true"`
 }
 
-// lock globally locks all locking operations for the container.
+// lock acquires the lock, which excludes all other users of the container ID.
 func (s *StateFile) lock() error {
-	s.once.Do(func() {
-		s.flock = flock.New(s.lockPath())
-	})
-	if err := s.flock.Lock(); err != nil {
-		return fmt.Errorf("acquiring lock on %q: %v", s.flock, err)
+	if s.lockFile != nil {
+		panic("lock called with lock held")
 	}
-	return nil
+	path := s.lockPath()
+	for {
+		// Some file systems, such as NFS, require a writable file for LOCK_EX.
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
+		if err != nil {
+			return fmt.Errorf("opening lock file: %w", err)
+		}
+		current, err := flockCurrent(f, path)
+		if err != nil {
+			_ = f.Close()
+			return fmt.Errorf("acquiring lock on %q: %w", path, err)
+		}
+		if current {
+			s.lockFile = f
+			return nil
+		}
+		// The previous holder deleted f. A lock on it excludes nobody who opens
+		// path now, so lock the file that replaces it.
+		_ = f.Close()
+	}
+}
+
+// flockCurrent locks f and returns whether f is still the file at path.
+func flockCurrent(f *os.File, path string) (bool, error) {
+	for {
+		err := unix.Flock(int(f.Fd()), unix.LOCK_EX)
+		if err == nil {
+			break
+		}
+		if err != unix.EINTR {
+			return false, err
+		}
+	}
+	locked, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	current, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(locked, current), nil
 }
 
 // LockForNew acquires the lock and checks if the state file doesn't exist. This
@@ -350,34 +403,33 @@ func (s *StateFile) LockForNew() error {
 	return nil
 }
 
-// unlock globally unlocks all locking operations for the container.
-func (s *StateFile) unlock() error {
-	if !s.flock.Locked() {
-		panic("unlock called without lock held")
-	}
-
-	if err := s.flock.Unlock(); err != nil {
-		log.Warningf("Error to release lock on %q: %v", s.flock, err)
-		return fmt.Errorf("releasing lock on %q: %v", s.flock, err)
-	}
-	return nil
-}
-
-// UnlockOrDie is the same as unlock() but panics in case of failure.
+// UnlockOrDie releases the lock. It first deletes the lock file if there is no
+// state file, which means that the container was destroyed or never created.
 func (s *StateFile) UnlockOrDie() {
-	if !s.flock.Locked() {
+	if s.lockFile == nil {
 		panic("unlock called without lock held")
 	}
-	if err := s.flock.Unlock(); err != nil {
-		panic(fmt.Sprintf("Error releasing lock on %q: %v", s.flock, err))
+	if _, err := s.Stat(); os.IsNotExist(err) {
+		// A lock file that stays behind is harmless: the next user of the ID locks
+		// it.
+		if err := os.Remove(s.lockPath()); err != nil && !os.IsNotExist(err) {
+			log.Warningf("Deleting lock file: %v", err)
+		}
 	}
+	// Closing the file is not enough: a child process that has not called exec
+	// yet has a copy of the descriptor, which would keep the lock.
+	if err := unix.Flock(int(s.lockFile.Fd()), unix.LOCK_UN); err != nil {
+		panic(fmt.Sprintf("Error releasing lock on %q: %v", s.lockPath(), err))
+	}
+	_ = s.lockFile.Close()
+	s.lockFile = nil
 }
 
 // SaveLocked saves 'v' to the state file.
 //
 // Preconditions: lock(*) must been called before.
 func (s *StateFile) SaveLocked(v any) error {
-	if !s.flock.Locked() {
+	if s.lockFile == nil {
 		panic("saveLocked called without lock held")
 	}
 
@@ -476,15 +528,12 @@ func (s *StateFile) setLoaded(f *os.File) {
 	s.loaded = f
 }
 
-func (s *StateFile) close() error {
-	s.setLoaded(nil)
-	if s.flock == nil {
-		return nil
-	}
-	if s.flock.Locked() {
+// close releases the resources of s. It can be used again afterwards.
+func (s *StateFile) close() {
+	if s.lockFile != nil {
 		panic("Closing locked file")
 	}
-	return s.flock.Close()
+	s.setLoaded(nil)
 }
 
 func buildPath(rootDir string, id FullID, extension string) string {
@@ -509,17 +558,18 @@ func (s *StateFile) lockPath() string {
 	return buildPath(s.RootDir, s.ID, "lock")
 }
 
-// Destroy deletes all state created by the stateFile. It may be called with the
-// lock file held. In that case, the lock file must still be unlocked and
-// properly closed after destroy returns.
-func (s *StateFile) Destroy() error {
-	if err := os.Remove(s.statePath()); err != nil && !os.IsNotExist(err) {
-		return err
+// destroyLocked deletes the state file, which ends the life of the container.
+// UnlockOrDie then deletes the lock file.
+//
+// Preconditions: lock() must have been called.
+func (s *StateFile) destroyLocked() error {
+	if s.lockFile == nil {
+		panic("destroyLocked called without lock held")
 	}
 	if err := os.Remove(s.tmpStatePath()); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.Remove(s.lockPath()); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(s.statePath()); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil

@@ -5264,7 +5264,7 @@ func TestSaveSystemdCgroup(t *testing.T) {
 	if err := cont.saveLocked(); err != nil {
 		t.Fatalf("error saving cgroup: %v", err)
 	}
-	cont.Saver.unlock()
+	cont.Saver.UnlockOrDie()
 	loadCont := Container{}
 	cont.Saver.load(&loadCont, LoadOpts{})
 	if !reflect.DeepEqual(cont.CompatCgroup, loadCont.CompatCgroup) {
