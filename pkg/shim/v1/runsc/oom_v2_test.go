@@ -35,7 +35,9 @@ import (
 
 // mockPublisher records published events for test assertions.
 type mockPublisher struct {
-	mu     sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	events []mockEvent
 }
 

@@ -249,6 +249,9 @@ type Loader struct {
 
 	// mountHints provides extra information about mounts for containers that
 	// apply to the entire pod.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable after New.
 	mountHints *sentryapi.PodMountHints
 
 	// productName is the value to show in
@@ -267,6 +270,8 @@ type Loader struct {
 	// lifecycleCPUs are the CPUs that checkpoint and restore can use.
 	lifecycleCPUs lifecycleCPUs
 
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	hostTHP HostTHP
 
 	// startupHeapReleasePending is true while a goroutine waits to return
@@ -353,6 +358,9 @@ type Loader struct {
 
 	// saveCheckpointGofer is true if saveFDs contains only one FD, which
 	// is a socket connected to a checkpoint gofer.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	saveCheckpointGofer bool
 
 	// restoreErr is the error that occurred during restore.
@@ -393,21 +401,31 @@ type Loader struct {
 
 	// fsSaveCheckpointGofer is true if fsSaveFDs contains only one FD, which
 	// is a socket connected to a checkpoint gofer.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	fsSaveCheckpointGofer bool
 
 	// hostinetNetDevFile is the pre-opened /proc/net/dev file for hostinet restore.
 	//
-	// Restore initializes both hostinet files before taking mu.
-	// ConfigureNetwork transfers them while mu is held; restore closes
-	// any unconsumed files without mu. checklocks cannot express this
-	// phase-dependent ownership.
+	// +checklocksignore=may require checklocks annotation: ConfigureNetwork
+	// takes the value with mu held; before and after that, only the restorer
+	// uses the field.
 	hostinetNetDevFile *os.File
 
 	// hostinetNetSNMPFile is the pre-opened /proc/net/snmp file for hostinet restore.
+	//
+	// +checklocksignore=may require checklocks annotation: ConfigureNetwork
+	// takes the value with mu held; before and after that, only the restorer
+	// uses the field.
 	hostinetNetSNMPFile *os.File
 
 	// hostinetPortRange is read before restore installs seccomp filters. A nil
 	// value means no destination host configuration is awaiting transfer.
+	//
+	// +checklocksignore=may require checklocks annotation: ConfigureNetwork
+	// takes the value with mu held; before and after that, only the restorer
+	// uses the field.
 	hostinetPortRange *[2]uint16
 }
 

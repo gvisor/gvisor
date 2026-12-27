@@ -89,8 +89,12 @@ type lockState struct {
 
 // valueIDAllocator allocates deterministic unique numbers for SSA values.
 type valueIDAllocator struct {
-	mu   sync.Mutex
-	ids  map[ssa.Value]uint64
+	mu sync.Mutex
+
+	// +checklocks:mu
+	ids map[ssa.Value]uint64
+
+	// +checklocks:mu
 	next uint64
 }
 

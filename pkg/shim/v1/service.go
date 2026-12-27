@@ -133,6 +133,9 @@ type shimRedirector struct {
 	extInitialized bool
 
 	// grouping indicates if shim grouping is enabled.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable after NewShimRedirector.
 	grouping bool
 
 	shutdown       shutdown.Service

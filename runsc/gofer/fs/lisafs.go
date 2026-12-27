@@ -588,9 +588,13 @@ func (fd *controlFDLisa) WalkStat(path lisafs.StringArray, recordStat func(lisaf
 
 // Used to log rejected fifo/uds operations, one time each.
 var (
-	logRejectedFifoOpenOnce     sync.Once
-	logRejectedUdsOpenOnce      sync.Once
-	logRejectedUdsCreateOnce    sync.Once
+	logRejectedFifoOpenOnce sync.Once
+	logRejectedUdsOpenOnce  sync.Once
+
+	// +checklocksignore=may require checklocks annotation: sync.Once
+	// synchronizes itself.
+	logRejectedUdsCreateOnce sync.Once
+
 	logRejectedUdsConnectOnce   sync.Once
 	logRejectedCharDevOpenOnce  sync.Once
 	logRejectedBlockDevOpenOnce sync.Once

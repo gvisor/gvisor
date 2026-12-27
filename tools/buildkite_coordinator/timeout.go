@@ -76,6 +76,9 @@ type pendingTimer struct {
 
 	// refs is the number of currently running operations on this timer slot.
 	// refs is protected by TimeoutController.mu.
+	//
+	// +checklocksignore=may require checklocks annotation: The guard is the mu
+	// of the TimeoutController, which checklocks cannot name here.
 	refs uint64
 
 	// onEnd is called once when the timeout is replaced or deletion is confirmed.
