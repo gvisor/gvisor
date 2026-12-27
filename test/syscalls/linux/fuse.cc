@@ -44,21 +44,26 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "test/syscalls/linux/landlock_util.h"
 #include "test/util/cleanup.h"
 #include "test/util/epoll_util.h"
@@ -1700,6 +1705,8 @@ TEST_F(FuseCreateTest, MknodUnderLandlockDomain) {
 // The parts of <linux/aio_abi.h> used below. The header isn't included since
 // it includes <linux/fs.h>, which conflicts with glibc's <sys/mount.h>.
 constexpr uint16_t kIocbCmdPread = 0;
+constexpr uint16_t kIocbCmdFsync = 2;
+constexpr uint16_t kIocbCmdFdsync = 3;
 
 struct AioControlBlock {
   uint64_t aio_data;
@@ -1728,8 +1735,47 @@ struct AioEvent {
   int64_t res2;
 };
 
-// AIO operations on FUSE files wait for the server's reply outside of the
-// submitting task's goroutine in gVisor.
+// Performs the AIO operation opcode at the start of fd. Returns its result,
+// which is a negative errno if the operation failed. An error means that the
+// operation could not be submitted or its result could not be collected.
+PosixErrorOr<int64_t> Aio(const FileDescriptor& fd, uint16_t opcode,
+                          absl::Span<char> buf = {}) {
+  uint64_t aio_ctx = 0;  // aio_context_t
+  if (syscall(__NR_io_setup, /*nr_events=*/1, &aio_ctx) != 0) {
+    return PosixError(errno, "io_setup");
+  }
+  const Cleanup destroy_aio_ctx([&] {
+    EXPECT_THAT(syscall(__NR_io_destroy, aio_ctx), SyscallSucceeds());
+  });
+  AioControlBlock cb = {
+      .aio_lio_opcode = opcode,
+      .aio_fildes = static_cast<uint32_t>(fd.get()),
+      .aio_buf = reinterpret_cast<uint64_t>(buf.data()),
+      .aio_nbytes = buf.size(),
+  };
+  AioControlBlock* cbs[] = {&cb};
+  const int submitted = syscall(__NR_io_submit, aio_ctx, /*nr=*/1, cbs);
+  if (submitted < 0) {
+    return PosixError(errno, "io_submit");
+  }
+  if (submitted != 1) {
+    return PosixError(EIO, absl::StrCat("io_submit submitted ", submitted,
+                                        " requests, want 1"));
+  }
+  AioEvent event;
+  const int collected =
+      RetryEINTR(syscall)(__NR_io_getevents, aio_ctx, /*min_nr=*/1, /*nr=*/1,
+                          &event, /*timeout=*/nullptr);
+  if (collected < 0) {
+    return PosixError(errno, "io_getevents");
+  }
+  if (collected != 1) {
+    return PosixError(EIO, absl::StrCat("io_getevents returned ", collected,
+                                        " events, want 1"));
+  }
+  return event.res;
+}
+
 TEST(FuseTest, AioRead) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
   SKIP_IF(IsRunningWithSaveRestore());
@@ -1793,26 +1839,11 @@ TEST(FuseTest, AioRead) {
   FileDescriptor file_fd = ASSERT_NO_ERRNO_AND_VALUE(
       Open(JoinPath(mount_point.path(), "testfile"), O_RDONLY));
 
-  uint64_t aio_ctx = 0;  // aio_context_t
-  ASSERT_THAT(syscall(__NR_io_setup, 1, &aio_ctx), SyscallSucceeds());
-  const Cleanup destroy_aio_ctx([&] { syscall(__NR_io_destroy, aio_ctx); });
-
-  char buf[64] = {};
-  AioControlBlock cb = {};
-  cb.aio_lio_opcode = kIocbCmdPread;
-  cb.aio_fildes = file_fd.get();
-  cb.aio_buf = reinterpret_cast<uint64_t>(buf);
-  cb.aio_nbytes = sizeof(buf);
-  AioControlBlock* cbs[] = {&cb};
-  ASSERT_THAT(syscall(__NR_io_submit, aio_ctx, 1, cbs),
-              SyscallSucceedsWithValue(1));
-
-  AioEvent ev = {};
-  ASSERT_THAT(
-      RetryEINTR(syscall)(__NR_io_getevents, aio_ctx, 1, 1, &ev, nullptr),
-      SyscallSucceedsWithValue(1));
-  ASSERT_EQ(ev.res, static_cast<int64_t>(kData.size()));
-  EXPECT_EQ(absl::string_view(buf, ev.res), kData);
+  char buf[64];
+  const int64_t n = ASSERT_NO_ERRNO_AND_VALUE(
+      Aio(file_fd, kIocbCmdPread, absl::MakeSpan(buf)));
+  ASSERT_EQ(n, static_cast<int64_t>(kData.size()));
+  EXPECT_EQ(absl::string_view(buf, n), kData);
 
   file_fd.reset();
   fuse_server.Join();
@@ -2431,6 +2462,441 @@ TEST_F(FuseCheckpointTest, SentRequestMultipleCheckpoints) {
 
   ASSERT_NO_FATAL_FAILURE(ReplyGetattr(fd_.get(), unique));
   EXPECT_EQ(client->Wait(), 0);
+}
+
+// What a test syncs, and the request that the server must get for it.
+struct SyncTarget {
+  absl::string_view name;
+  absl::string_view path;
+  uint32_t opcode;
+  uint64_t node;
+  // The handle that the server returns when the target is opened, or 0 if the
+  // server does not implement FUSE_OPEN.
+  uint64_t handle;
+};
+
+constexpr SyncTarget kSyncFile = {
+    .name = "File",
+    .path = "file",
+    .opcode = FUSE_FSYNC,
+    .node = 2,
+    .handle = 0xdeadbeef,
+};
+
+constexpr SyncTarget kSyncFileWithoutOpen = {
+    .name = "FileWithoutOpen",
+    .path = "file_without_open",
+    .opcode = FUSE_FSYNC,
+    .node = 3,
+    .handle = 0,
+};
+
+constexpr SyncTarget kSyncDirectory = {
+    .name = "Directory",
+    .path = ".",
+    .opcode = FUSE_FSYNCDIR,
+    .node = FUSE_ROOT_ID,
+    .handle = 0xfeedface,
+};
+
+// A call that syncs a file.
+struct SyncCall {
+  absl::string_view name;
+  // Returns the result of the sync, which is a negative errno if it failed. An
+  // error means that there is no result.
+  PosixErrorOr<int64_t> (*call)(const FileDescriptor& fd);
+  // The flags of the resulting request.
+  uint32_t fsync_flags;
+};
+
+constexpr SyncCall kFsync = {
+    .name = "Fsync",
+    .call = [](const FileDescriptor& fd) -> PosixErrorOr<int64_t> {
+      return fsync(fd.get()) == 0 ? 0 : -errno;
+    },
+    .fsync_flags = 0,
+};
+
+constexpr SyncCall kFdatasync = {
+    .name = "Fdatasync",
+    .call = [](const FileDescriptor& fd) -> PosixErrorOr<int64_t> {
+      return fdatasync(fd.get()) == 0 ? 0 : -errno;
+    },
+    .fsync_flags = FUSE_FSYNC_FDATASYNC,
+};
+
+constexpr SyncCall kAioFsync = {
+    .name = "AioFsync",
+    .call = [](const FileDescriptor& fd) { return Aio(fd, kIocbCmdFsync); },
+    .fsync_flags = 0,
+};
+
+constexpr SyncCall kAioFdsync = {
+    .name = "AioFdsync",
+    .call = [](const FileDescriptor& fd) { return Aio(fd, kIocbCmdFdsync); },
+    .fsync_flags = FUSE_FSYNC_FDATASYNC,
+};
+
+// A FUSE server for a filesystem with the sync targets above. It runs in its
+// own thread until it is destroyed.
+class SyncServer {
+ public:
+  using Handler = std::function<void(int device, const fuse_in_header& in)>;
+
+  // The server leaves the reply to each FUSE_READ, FUSE_FSYNC, FUSE_FSYNCDIR
+  // and FUSE_INTERRUPT request to handler.
+  SyncServer(FileDescriptor device, Handler handler)
+      : stop_(NewEventFD(/*initval=*/0, EFD_CLOEXEC).ValueOrDie()),
+        thread_([this, handler = std::move(handler), fd = device.release()] {
+          RunFuseServer(fd, stop_.get(),
+                        [&](int device, const fuse_in_header& in) {
+                          switch (in.opcode) {
+                            case FUSE_READ:
+                            case FUSE_FSYNC:
+                            case FUSE_FSYNCDIR:
+                            case FUSE_INTERRUPT:
+                              handler(device, in);
+                              break;
+                            default:
+                              Respond(device, in);
+                              break;
+                          }
+                          return true;
+                        });
+        }) {}
+
+  ~SyncServer() {
+    const uint64_t stop = 1;
+    EXPECT_THAT(write(stop_.get(), &stop, sizeof(stop)),
+                SyscallSucceedsWithValue(sizeof(stop)));
+  }
+
+ private:
+  static fuse_attr Attributes(uint64_t node) {
+    return {
+        .ino = node,
+        // A read of an empty file does not need the server.
+        .size = 1,
+        .mode = node == FUSE_ROOT_ID ? S_IFDIR | 0755U : S_IFREG | 0644U,
+        .nlink = 1,
+    };
+  }
+
+  static void RespondOpen(int device, const fuse_in_header& in,
+                          uint64_t handle) {
+    // With FOPEN_DIRECT_IO, a read is one request, whose error it returns.
+    const fuse_open_out out = {.fh = handle, .open_flags = FOPEN_DIRECT_IO};
+    FuseRespond(device, in.unique, &out, sizeof(out));
+  }
+
+  static void Respond(int device, const fuse_in_header& in) {
+    switch (in.opcode) {
+      case FUSE_LOOKUP: {
+        const absl::string_view name = reinterpret_cast<const char*>(&in + 1);
+        const uint64_t node =
+            name == kSyncFile.path ? kSyncFile.node : kSyncFileWithoutOpen.node;
+        const fuse_entry_out out = {
+            .nodeid = node,
+            .generation = 1,
+            .attr = Attributes(node),
+        };
+        FuseRespond(device, in.unique, &out, sizeof(out));
+        return;
+      }
+      case FUSE_GETATTR: {
+        const fuse_attr_out out = {.attr = Attributes(in.nodeid)};
+        FuseRespond(device, in.unique, &out, sizeof(out));
+        return;
+      }
+      case FUSE_OPEN:
+        if (in.nodeid == kSyncFile.node) {
+          RespondOpen(device, in, kSyncFile.handle);
+          return;
+        }
+        break;
+      case FUSE_OPENDIR:
+        RespondOpen(device, in, kSyncDirectory.handle);
+        return;
+      default:
+        break;
+    }
+    EXPECT_NO_ERRNO(ReplyError(device, in.unique, ENOSYS));
+  }
+
+  const FileDescriptor stop_;
+  ScopedThread thread_;
+};
+
+// SyncServer needs the DisableSave of FuseCheckpointTest: a save after each
+// request that it reads would abandon every request.
+class FuseSyncTest : public FuseCheckpointTest {
+ protected:
+  std::string Path(const SyncTarget& target) const {
+    return JoinPath(mount_point_.path(), target.path);
+  }
+};
+
+class FuseSyncReplyTest
+    : public FuseSyncTest,
+      public ::testing::WithParamInterface<std::tuple<SyncTarget, SyncCall>> {};
+
+// A sync returns the server's error.
+TEST_P(FuseSyncReplyTest, ReturnsError) {
+  const auto& [target, call] = GetParam();
+  const SyncServer server(
+      std::move(fd_),
+      [&target = target, &call = call](int device, const fuse_in_header& in) {
+        ASSERT_EQ(in.opcode, target.opcode);
+        ASSERT_EQ(in.len, sizeof(in) + sizeof(fuse_fsync_in));
+        EXPECT_EQ(in.nodeid, target.node);
+        const auto& sync_in = *reinterpret_cast<const fuse_fsync_in*>(&in + 1);
+        EXPECT_EQ(sync_in.fh, target.handle);
+        EXPECT_EQ(sync_in.fsync_flags, call.fsync_flags);
+        EXPECT_NO_ERRNO(ReplyError(device, in.unique, EINTR));
+      });
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(Path(target), O_RDONLY));
+  EXPECT_THAT(call.call(fd), IsPosixErrorOkAndHolds(-EINTR));
+}
+
+std::string SyncReplyTestName(
+    const ::testing::TestParamInfo<FuseSyncReplyTest::ParamType>& info) {
+  const auto& [target, call] = info.param;
+  return absl::StrCat(target.name, call.name);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    All, FuseSyncReplyTest,
+    ::testing::Combine(
+        ::testing::Values(kSyncFile, kSyncFileWithoutOpen, kSyncDirectory),
+        ::testing::Values(kFsync, kFdatasync, kAioFsync, kAioFdsync)),
+    SyncReplyTestName);
+
+// EINTR from the server is an error like any other. It is not the end of the
+// file.
+TEST_F(FuseSyncTest, AioReadReturnsError) {
+  const SyncServer server(
+      std::move(fd_), [](int device, const fuse_in_header& in) {
+        ASSERT_EQ(in.opcode, FUSE_READ);
+        EXPECT_NO_ERRNO(ReplyError(device, in.unique, EINTR));
+      });
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(Path(kSyncFile), O_RDONLY));
+  char buf[1];
+  EXPECT_THAT(Aio(fd, kIocbCmdPread, absl::MakeSpan(buf)),
+              IsPosixErrorOkAndHolds(-EINTR));
+}
+
+class FuseSyncTargetTest : public FuseSyncTest,
+                           public ::testing::WithParamInterface<SyncTarget> {};
+
+// ENOSYS is not an error, and stops only the requests with the same opcode, for
+// all files. Other replies do not stop requests.
+TEST_P(FuseSyncTargetTest, Unsupported) {
+  const SyncTarget& target = GetParam();
+  const SyncTarget& other =
+      target.opcode == kSyncFile.opcode ? kSyncDirectory : kSyncFile;
+  constexpr int kReplies[] = {EIO, 0, ENOSYS};
+  std::atomic<size_t> target_requests = 0;
+  std::atomic<size_t> other_requests = 0;
+  const SyncServer server(std::move(fd_), [&](int device,
+                                              const fuse_in_header& in) {
+    int error = EIO;
+    if (in.opcode != target.opcode) {
+      ++other_requests;
+    } else if (const size_t i = target_requests++; i < std::size(kReplies)) {
+      error = kReplies[i];
+    }
+    EXPECT_NO_ERRNO(ReplyError(device, in.unique, error));
+  });
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(Path(target), O_RDONLY));
+  EXPECT_THAT(fsync(fd.get()), SyscallFailsWithErrno(EIO));
+  EXPECT_THAT(fsync(fd.get()), SyscallSucceeds());
+  EXPECT_THAT(fsync(fd.get()), SyscallSucceeds());
+  EXPECT_EQ(target_requests, std::size(kReplies));
+  EXPECT_THAT(fsync(fd.get()), SyscallSucceeds());
+  // The filesystem has only one directory.
+  const SyncTarget& fresh =
+      target.opcode == FUSE_FSYNC ? kSyncFileWithoutOpen : target;
+  const FileDescriptor fresh_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(Path(fresh), O_RDONLY));
+  EXPECT_THAT(fdatasync(fresh_fd.get()), SyscallSucceeds());
+  EXPECT_EQ(target_requests, std::size(kReplies));
+
+  const FileDescriptor other_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(Path(other), O_RDONLY));
+  EXPECT_THAT(fsync(other_fd.get()), SyscallFailsWithErrno(EIO));
+  EXPECT_EQ(other_requests, size_t{1});
+}
+
+// A sync that waits for the server does not block stat(2) of the same file.
+TEST_P(FuseSyncTargetTest, DoesNotBlockStat) {
+  // Nothing shows that stat(2) is blocked, so this test needs a time limit to
+  // report that instead of hanging. If stat(2) works, the limit has no effect.
+  constexpr absl::Duration kBlocked = absl::Minutes(1);
+  const std::string path = Path(GetParam());
+  absl::Notification stat_returned;
+  std::optional<ScopedThread> client;
+  std::optional<ScopedThread> replier;
+  const SyncServer server(
+      std::move(fd_), [&](int device, const fuse_in_header& in) {
+        client.emplace([&] {
+          struct stat st;
+          EXPECT_THAT(stat(path.c_str(), &st), SyscallSucceeds());
+          stat_returned.Notify();
+        });
+        // The server must be free to answer the requests that stat(2) causes.
+        replier.emplace([&, device, unique = in.unique] {
+          EXPECT_TRUE(stat_returned.WaitForNotificationWithTimeout(kBlocked))
+              << "stat(2) did not return before the reply to the sync";
+          EXPECT_NO_ERRNO(ReplyError(device, unique, /*error=*/0));
+        });
+      });
+  const FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY));
+  EXPECT_THAT(fsync(fd.get()), SyscallSucceeds());
+}
+
+// sync_file_range(2) waits only for cached data to reach the server. It does
+// not ask the server to sync.
+TEST_P(FuseSyncTargetTest, RangeSendsNoRequest) {
+  std::atomic<int> requests = 0;
+  const SyncServer server(std::move(fd_),
+                          [&](int device, const fuse_in_header& in) {
+                            ++requests;
+                            EXPECT_NO_ERRNO(ReplyError(device, in.unique, EIO));
+                          });
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(Path(GetParam()), O_RDONLY));
+  EXPECT_THAT(
+      sync_file_range(fd.get(), /*offset=*/0, /*nbytes=*/0,
+                      SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
+                          SYNC_FILE_RANGE_WAIT_AFTER),
+      SyscallSucceeds());
+  EXPECT_EQ(requests, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(All, FuseSyncTargetTest,
+                         ::testing::Values(kSyncFile, kSyncDirectory),
+                         [](const ::testing::TestParamInfo<SyncTarget>& info) {
+                           return std::string(info.param.name);
+                         });
+
+// A call that a checkpoint restarts although a signal handler with sa_flags
+// runs first.
+struct RestartedCall {
+  SyncCall sync_call;
+  int sa_flags;
+};
+
+class FuseWaitCheckpointTest
+    : public FuseSyncTest,
+      public ::testing::WithParamInterface<RestartedCall> {};
+
+// A call that waits for the server does not block a checkpoint. It sends its
+// request again afterwards.
+TEST_P(FuseWaitCheckpointTest, Restarts) {
+  const auto& [sync_call, sa_flags] = GetParam();
+  struct sigaction sa = {.sa_flags = sa_flags};
+  sa.sa_handler = +[](int) {};
+  const Cleanup sigaction =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR1, sa));
+  std::atomic<int> requests = 0;
+  const SyncServer server(
+      std::move(fd_),
+      [&, client = gettid()](int device, const fuse_in_header& in) {
+        if (in.opcode == FUSE_INTERRUPT) {
+          return;
+        }
+        if (++requests == 1) {
+          EXPECT_THAT(tgkill(getpid(), client, SIGUSR1), SyscallSucceeds());
+          Checkpoint();
+          if (IsRunningWithSaveRestore()) {
+            EXPECT_THAT(ReplyError(device, in.unique, EIO),
+                        PosixErrorIs(ENOENT, ::testing::_));
+            return;
+          }
+        }
+        EXPECT_NO_ERRNO(ReplyError(device, in.unique, EIO));
+      });
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(Path(kSyncFile), O_RDONLY));
+  EXPECT_THAT(sync_call.call(fd), IsPosixErrorOkAndHolds(-EIO));
+  EXPECT_EQ(requests, IsRunningWithSaveRestore() ? 2 : 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    All, FuseWaitCheckpointTest,
+    ::testing::Values(
+        RestartedCall{
+            .sync_call = kFsync,
+            .sa_flags = SA_RESTART,
+        },
+        RestartedCall{
+            .sync_call = kAioFsync,
+            .sa_flags = 0,
+        }),
+    [](const ::testing::TestParamInfo<RestartedCall>& info) {
+      return std::string(info.param.sync_call.name);
+    });
+
+// If a checkpoint stops a request of a batch, io_submit(2) returns the number
+// of requests before it.
+TEST_F(FuseSyncTest, CheckpointEndsAioBatch) {
+  constexpr size_t kBatch = 2;
+  std::atomic<int> requests = 0;
+  const SyncServer server(std::move(fd_),
+                          [&](int device, const fuse_in_header& in) {
+                            if (in.opcode == FUSE_INTERRUPT) {
+                              return;
+                            }
+                            if (++requests == 2) {
+                              Checkpoint();
+                              if (IsRunningWithSaveRestore()) {
+                                EXPECT_THAT(ReplyError(device, in.unique, EIO),
+                                            PosixErrorIs(ENOENT, ::testing::_));
+                                return;
+                              }
+                            }
+                            EXPECT_NO_ERRNO(ReplyError(device, in.unique, EIO));
+                          });
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(Path(kSyncFile), O_RDONLY));
+
+  uint64_t aio_ctx = 0;  // aio_context_t
+  ASSERT_THAT(syscall(__NR_io_setup, kBatch, &aio_ctx), SyscallSucceeds());
+  const Cleanup destroy_aio_ctx([&] {
+    EXPECT_THAT(syscall(__NR_io_destroy, aio_ctx), SyscallSucceeds());
+  });
+  AioControlBlock blocks[kBatch];
+  AioControlBlock* cbs[kBatch];
+  for (size_t i = 0; i < kBatch; ++i) {
+    blocks[i] = {
+        .aio_data = i,
+        .aio_lio_opcode = kIocbCmdFsync,
+        .aio_fildes = static_cast<uint32_t>(fd.get()),
+    };
+    cbs[i] = &blocks[i];
+  }
+  const size_t submitted = IsRunningWithSaveRestore() ? 1 : kBatch;
+  ASSERT_THAT(syscall(__NR_io_submit, aio_ctx, kBatch, cbs),
+              SyscallSucceedsWithValue(submitted));
+  const size_t rest = kBatch - submitted;
+  ASSERT_THAT(syscall(__NR_io_submit, aio_ctx, rest, &cbs[submitted]),
+              SyscallSucceedsWithValue(rest));
+
+  AioEvent events[kBatch];
+  ASSERT_THAT(syscall(__NR_io_getevents, aio_ctx, /*min_nr=*/kBatch,
+                      /*nr=*/kBatch, events, /*timeout=*/nullptr),
+              SyscallSucceedsWithValue(kBatch));
+  // Linux syncs in worker threads, which can finish in any order.
+  uint64_t finished = 0;
+  for (const AioEvent& event : events) {
+    finished |= uint64_t{1} << event.data;
+    EXPECT_EQ(event.res, -EIO);
+  }
+  EXPECT_EQ(finished, (uint64_t{1} << kBatch) - 1);
+  EXPECT_EQ(requests, IsRunningWithSaveRestore() ? 3 : 2);
 }
 
 }  // namespace

@@ -462,6 +462,14 @@ TEST_F(AIOTest, Mprotect) {
   ctx_ = 0;
 }
 
+TEST_F(AIOTest, NoopIsInvalid) {
+  ASSERT_THAT(SetupContext(1), SyscallSucceeds());
+  struct iocb cb = CreateCallback();
+  cb.aio_lio_opcode = IOCB_CMD_NOOP;
+  struct iocb* cbs[] = {&cb};
+  EXPECT_THAT(Submit(1, cbs), SyscallFailsWithErrno(EINVAL));
+}
+
 TEST_F(AIOTest, Timeout) {
   // Setup a context that is 128 entries deep.
   ASSERT_THAT(SetupContext(128), SyscallSucceeds());

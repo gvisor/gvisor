@@ -57,6 +57,11 @@ func (*directoryFD) OnClose(ctx context.Context) error {
 	return nil
 }
 
+// Sync implements vfs.FileDescriptionImpl.Sync.
+func (dir *directoryFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
+	return dir.sync(ctx, opts, linux.FUSE_FSYNCDIR, &dir.inode().fs.conn.noFsyncDir)
+}
+
 // Seek implements vfs.FileDescriptionImpl.Seek.
 func (dir *directoryFD) Seek(ctx context.Context, offset int64, whence int32) (int64, error) {
 	switch whence {

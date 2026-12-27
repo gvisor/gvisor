@@ -37,6 +37,20 @@ var (
 	readyFile = flag.String("ready-file", "", "File to create once the FUSE mount is ready.")
 )
 
+// loopbackFS is a go-fuse loopback filesystem without FUSE_FSYNCDIR.
+//
+// go-fuse replies ENOTSUP to FUSE_FSYNCDIR since fs.LoopbackNode does not
+// implement it, and fsync(2) of a directory returns that error.
+type loopbackFS struct {
+	fuse.RawFileSystem
+}
+
+// FsyncDir implements fuse.RawFileSystem.FsyncDir. ENOSYS tells the client that
+// the server does not have this request, which is not an error for fsync(2).
+func (loopbackFS) FsyncDir(<-chan struct{}, *fuse.FsyncIn) fuse.Status {
+	return fuse.ENOSYS
+}
+
 func waitOnMount(s *fuse.Server) {
 	if _, _, err := specutils.RetryEintr(func() (uintptr, uintptr, error) {
 		if err := s.WaitMount(); err != nil {
@@ -68,7 +82,7 @@ func main() {
 		SingleThreaded: true,
 		Options:        []string{"default_permissions"},
 	}
-	rawFS := fs.NewNodeFS(loopbackRoot, &fs.Options{NullPermissions: true, Logger: golog.Default()})
+	rawFS := loopbackFS{fs.NewNodeFS(loopbackRoot, &fs.Options{NullPermissions: true, Logger: golog.Default()})}
 	server, err := fuse.NewServer(rawFS, *dir, opts)
 	if err != nil {
 		log.Warningf("could not create fuse server: %v", err)

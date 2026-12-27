@@ -676,7 +676,14 @@ func (i *inode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentr
 
 	// TODO(gvisor.dev/issue/3234): invalidate mmap after implemented it for FUSE Inode
 	fd.DirectIO = fd.OpenFlag&linux.FOPEN_DIRECT_IO != 0
-	fdOptions := &vfs.FileDescriptionOptions{}
+	fdOptions := &vfs.FileDescriptionOptions{
+		// A checkpoint can stop a wait for the server only on a task goroutine.
+		//
+		// TODO(gvisor.dev/issue/19007): AIO reads and writes wait on other
+		// goroutines, so a checkpoint waits for the server, which it may have
+		// stopped.
+		SyncAIOFsync: true,
+	}
 	if fd.OpenFlag&linux.FOPEN_NONSEEKABLE != 0 {
 		fdOptions.DenyPRead = true
 		fdOptions.DenyPWrite = true
