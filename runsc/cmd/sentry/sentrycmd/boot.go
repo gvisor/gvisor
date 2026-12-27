@@ -794,8 +794,8 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 					util.Fatalf("cannot close the FD directory: %v", err)
 				}
 			}
-			// This callback runs on the same goroutine as the rest of sandbox
-			// startup (for now at least...), so safe to record here.
+			// This callback runs on the goroutine that owns the startup timer
+			// (see `boot.Args.StartupTimer`), so it is safe to record here.
 			timer.Reached("open FDs validated")
 			// Umount /proc right before installing seccomp filters.
 			umountProc()
