@@ -3081,7 +3081,9 @@ func (l *Loader) networkStats() ([]*sentryapi.NetworkInterface, error) {
 func (l *Loader) findProcessLocked(key execID) (*execProcess, error) {
 	ep := l.processes[key]
 	if ep == nil {
+		// LINT.IfChange(container_not_found)
 		return nil, fmt.Errorf("container %q not found", key.cid)
+		// LINT.ThenChange(../sandbox/sandbox.go:container_not_found)
 	}
 	return ep, nil
 }

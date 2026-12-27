@@ -181,7 +181,7 @@ func (s *Sandbox) RestoreAppCPULimit() error {
 func (s *Sandbox) DestroyOverCPULimit(err error) error {
 	log.Warningf("[Lifecycle CPU] Destroying sandbox %q: cannot keep it within its CPU limit: %v", s.ID, err)
 	if destroyErr := s.destroy(); destroyErr != nil {
-		return fmt.Errorf("%w; cannot stop the sandbox: %v", err, destroyErr)
+		return fmt.Errorf("%w; cannot destroy the sandbox: %w", err, destroyErr)
 	}
 	return fmt.Errorf("%w; stopped the sandbox", err)
 }

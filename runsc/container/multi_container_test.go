@@ -2521,6 +2521,19 @@ func TestMultiContainerDestroyNotStarted(t *testing.T) {
 	if err := cont.Destroy(); err != nil {
 		t.Fatalf("deleting non-started container failed: %v", err)
 	}
+
+	// A signal that stops a container before it starts also destroys it in the
+	// sandbox. Check that it can still be destroyed.
+	cont, err = New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	if err := cont.SignalContainer(unix.SIGKILL, true /* all */); err != nil {
+		t.Errorf("SignalContainer(SIGKILL) on created container failed: %v", err)
+	}
+	if err := cont.Destroy(); err != nil {
+		t.Errorf("deleting killed non-started container failed: %v", err)
+	}
 }
 
 // TestMultiContainerDestroyStarting attempts to force a race between start

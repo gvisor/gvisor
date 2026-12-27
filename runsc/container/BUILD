@@ -130,9 +130,15 @@ go_test(
     srcs = ["destroy_test.go"],
     embed = [":container"],
     deps = [
+        "//pkg/abi/linux",
+        "//pkg/bpf",
+        "//pkg/seccomp",
         "//runsc/boot/sentryapi",
+        "//runsc/cgroup",
+        "//runsc/sandbox",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 

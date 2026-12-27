@@ -723,9 +723,11 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 	// setupNetwork() on a live Sandbox, so this can run with a netgofer already
 	// started. Without this, the old process is neither killed nor reaped, and
 	// its abandoned reaper goroutine later clears NetgoferPid out from under the
-	// new process, permanently defeating stopNetgofer(). No-op when no netgofer
+	// new process, permanently defeating StopNetgofer(). No-op when no netgofer
 	// has been started yet.
-	s.stopNetgofer()
+	if err := s.StopNetgofer(); err != nil {
+		return fmt.Errorf("stopping the previous netgofer: %w", err)
+	}
 
 	// In passt mode, netgofer stays in the current network namespace: passt
 	// opens the host sockets, and a rootless runsc cannot join the sandbox
@@ -832,7 +834,6 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 	stopped := make(chan struct{})
 	s.netgoferMu.Lock()
 	s.NetgoferPid.Store(netgoferPid)
-	s.netgoferIsChild = true
 	s.netgoferStopped = stopped
 	s.netgoferMu.Unlock()
 	s.reapNetgoferBackground(netgoferPid, stopped)
