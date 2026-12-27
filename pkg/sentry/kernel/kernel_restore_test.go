@@ -18,13 +18,16 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
@@ -55,6 +58,112 @@ func TestAsyncMFLoaderStartupError(t *testing.T) {
 		if err := loader.Wait(); err != startErr {
 			t.Errorf("Wait() = %v, want %v", err, startErr)
 		}
+	})
+}
+
+// blockingPagesReader blocks each Wait call until release is closed, and counts
+// the reads.
+type blockingPagesReader struct {
+	stateio.AsyncReader
+	release chan struct{}
+	reads   int
+}
+
+// AddRead implements stateio.AsyncReader.AddRead.
+func (r *blockingPagesReader) AddRead(
+	id int,
+	off int64,
+	file stateio.DestinationFile,
+	fr memmap.FileRange,
+	dst []byte,
+) {
+	r.reads++
+	r.AsyncReader.AddRead(id, off, file, fr, dst)
+}
+
+// Wait implements stateio.AsyncReader.Wait.
+func (r *blockingPagesReader) Wait(
+	cs []stateio.Completion,
+	minCompletions int,
+) ([]stateio.Completion, error) {
+	<-r.release
+	return r.AsyncReader.Wait(cs, minCompletions)
+}
+
+// TestAsyncMFLoaderAbort checks that Abort waits for the read in flight, and
+// that the loader then reads no more pages.
+func TestAsyncMFLoaderAbort(t *testing.T) {
+	// The bubble detects a goroutine that Abort leaves blocked as a deadlock.
+	// This test does not depend on virtual time.
+	synctest.Test(t, func(t *testing.T) {
+		newMemoryFile := func() *pgalloc.MemoryFile {
+			file, err := os.CreateTemp(t.TempDir(), "memory")
+			if err != nil {
+				t.Fatalf("cannot create file: %v", err)
+			}
+			mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{
+				DelayedEviction:         pgalloc.DelayedEvictionDisabled,
+				DisableMemoryAccounting: true,
+			})
+			if err != nil {
+				t.Fatalf("NewMemoryFile() = %v", errors.Join(err, file.Close()))
+			}
+			return mf
+		}
+		page := uint64(hostarch.PageSize)
+		size := 4 * page
+		src := newMemoryFile()
+		defer src.Destroy()
+		fr, err := src.Allocate(size, pgalloc.AllocOpts{
+			ReaderFunc: func(dsts safemem.BlockSeq) (uint64, error) {
+				return safemem.CopySeq(dsts, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(bytes.Repeat([]byte{1}, int(size)))))
+			},
+		})
+		if err != nil {
+			t.Fatalf("Allocate() = %v", err)
+		}
+		defer src.DecRef(fr)
+		var metadata, pages bytes.Buffer
+		saved := make(chan error, 1)
+		save, err := pgalloc.StartAsyncPagesFileSave(stateio.NewIOWriter(&pages, page, 1 /* maxRanges */, 1 /* maxParallel */), func(err error) { saved <- err })
+		if err != nil {
+			t.Fatalf("StartAsyncPagesFileSave() = %v", err)
+		}
+		err = src.SaveTo(t.Context(), &metadata, &pgalloc.SaveOpts{PagesFile: save})
+		save.MemoryFilesDone()
+		if err := errors.Join(err, <-saved); err != nil {
+			t.Fatalf("cannot save MemoryFile: %v", err)
+		}
+
+		reader := &blockingPagesReader{
+			AsyncReader: stateio.NewIOReader(bytes.NewReader(pages.Bytes()), page, 1 /* maxRanges */, 1 /* maxParallel */),
+			release:     make(chan struct{}),
+		}
+		dst := newMemoryFile()
+		loader := NewAsyncMFLoader(io.NopCloser(&metadata), reader, dst, nil, pgalloc.AsyncPagesFileLoadOpts{})
+		// Wait until the first read is in flight.
+		synctest.Wait()
+		aborted := make(chan struct{})
+		go func() {
+			loader.Abort()
+			close(aborted)
+		}()
+		// Wait until Abort waits for the read.
+		synctest.Wait()
+		select {
+		case <-aborted:
+			t.Error("Abort() returned while a read was in flight")
+		default:
+		}
+		close(reader.release)
+		<-aborted
+		if got, want := reader.reads, 1; got != want {
+			t.Errorf("loader started %d reads, want %d", got, want)
+		}
+		if err := loader.Wait(); err != linuxerr.ECANCELED {
+			t.Errorf("Wait() after Abort() = %v, want %v", err, linuxerr.ECANCELED)
+		}
+		dst.Destroy()
 	})
 }
 

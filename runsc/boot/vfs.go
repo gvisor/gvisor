@@ -862,7 +862,7 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 		if err := overlay.CreateWhiteout(ctx, c.l.k.VFS(), creds, &vfs.PathOperation{
 			Root:  upperRootVD,
 			Start: upperRootVD,
-			Path:  fspath.Parse(sentryapi.SelfFilestoreName(c.l.sandboxID)),
+			Path:  fspath.Parse(sentryapi.SelfFilestoreName(c.l.root.cid)),
 		}); err != nil {
 			return nil, nil, fmt.Errorf("failed to create whiteout to hide self overlay filestore: %w", err)
 		}
@@ -1504,13 +1504,20 @@ func (c *containerMounter) getSharedMount(ctx context.Context, spec *specs.Spec,
 // setupCgroup2 initializes sandbox-wide cgroup2 state: an internal mount of
 // the cgroup2fs singleton used to manage per-container cgroups, the
 // system-wide nsdelegate flag, and controller enablement for per-container
-// child cgroups.
+// child cgroups. It runs when a container starts, because an earlier container
+// may have changed the flag or the controllers, and because l has no mount after
+// a restore. If l has a mount, l keeps it.
 //
 // +checklocks:l.mu
 func (l *Loader) setupCgroup2() error {
-	cg2Mount, err := cgroup2fs.InitHierarchy(l.k.SupervisorContext(), l.k)
+	ctx := l.k.SupervisorContext()
+	cg2Mount, err := cgroup2fs.InitHierarchy(ctx, l.k)
 	if err != nil {
 		return err
+	}
+	if l.cgroup2Mount != nil {
+		cg2Mount.DecRef(ctx)
+		return nil
 	}
 	l.cgroup2Mount = cg2Mount
 	return nil
@@ -1674,11 +1681,17 @@ func (l *Loader) removeCgroup2Subtree(ctx context.Context, creds *auth.Credentia
 	return l.k.VFS().RmdirAt(ctx, creds, &pop)
 }
 
-// mountCgroupMounts mounts the cgroups which are shared across all containers.
+// mountCgroupMounts mounts the cgroups which are shared across all containers,
+// except those that the kernel already has.
 // Postcondition: Initialized k.cgroupMounts on success.
+//
+// +checklocks:l.mu
 func (l *Loader) mountCgroupMounts(conf *config.Config, creds *auth.Credentials) error {
 	ctx := l.k.SupervisorContext()
 	for _, sopts := range kernel.CgroupCtrls {
+		if l.k.GetCgroupMount(string(sopts)) != nil {
+			continue
+		}
 		var internalData any
 		switch string(sopts) {
 		case "cpu":
