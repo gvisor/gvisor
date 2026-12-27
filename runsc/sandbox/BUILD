@@ -93,6 +93,7 @@ go_test(
         "//runsc/config",
         "//runsc/gofer/net",
         "//runsc/gvisorbinaries",
+        "//runsc/sandbox/sandboxtest",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@com_github_vishvananda_netlink//:go_default_library",
