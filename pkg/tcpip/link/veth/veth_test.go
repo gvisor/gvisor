@@ -508,7 +508,9 @@ type gatedDispatcher struct {
 	gate     chan struct{}
 	gateOnce sync.Once
 
-	mu  sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	got []byte
 }
 

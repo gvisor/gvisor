@@ -71,6 +71,8 @@ const (
 
 var martianPacketLogger = log.BasicRateLimitedLogger(time.Minute)
 
+// +checklocksignore=may require checklocks annotation: The variable never
+// changes; the endpoint is enabled and disabled with mu held.
 var ipv4BroadcastAddr = tcpip.FullPrefix(header.IPv4Broadcast)
 
 var _ stack.LinkResolvableNetworkEndpoint = (*endpoint)(nil)

@@ -53,10 +53,16 @@ var (
 
 	// ErrFragmentOverlap indicates that, during reassembly, a fragment overlaps
 	// with another one.
+	//
+	// +checklocksignore=may require checklocks annotation: The variable never
+	// changes; reassembler.process returns it with reassembler.mu held.
 	ErrFragmentOverlap = errors.New("overlapping fragments")
 
 	// ErrFragmentConflict indicates that, during reassembly, some fragments are
 	// in conflict with one another.
+	//
+	// +checklocksignore=may require checklocks annotation: The variable never
+	// changes; reassembler.process returns it with reassembler.mu held.
 	ErrFragmentConflict = errors.New("conflicting fragments")
 )
 
@@ -84,9 +90,15 @@ type FragmentID struct {
 //
 // +stateify savable
 type Fragmentation struct {
-	mu        sync.Mutex `state:"nosave"`
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable; it is compared with memSize.
 	highLimit int
-	lowLimit  int
+
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable; it is compared with memSize.
+	lowLimit int
 
 	// +checklocks:mu
 	reassemblers map[FragmentID]*reassembler
@@ -97,10 +109,21 @@ type Fragmentation struct {
 	// +checklocks:mu
 	memSize int
 
-	timeout        time.Duration
-	blockSize      uint16
-	clock          tcpip.Clock
-	releaseJob     *tcpip.Job
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable; releaseReassemblersLocked reads it.
+	timeout time.Duration
+
+	blockSize uint16
+
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable; it is read where the reassemblers are created and released.
+	clock tcpip.Clock
+
+	// +checklocks:mu
+	releaseJob *tcpip.Job
+
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable; release calls the handler with mu held.
 	timeoutHandler TimeoutHandler
 }
 

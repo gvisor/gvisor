@@ -87,6 +87,9 @@ type Socket struct {
 	socket.SendReceiveTimeout
 
 	// ports provides netlink port allocation.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable; port.Manager has its own lock.
 	ports *port.Manager
 
 	// protocol is the netlink protocol implementation.
