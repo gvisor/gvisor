@@ -1,0 +1,18 @@
+Match the label that V8 gives to a JavaScript function in a profile. With the
+old label, the test passes only if some samples have no symbol.
+
+https://github.com/nodejs/node/commit/3bbf2aeb6
+
+diff --git a/test/tick-processor/test-tick-processor-unknown.js b/test/tick-processor/test-tick-processor-unknown.js
+index f7116a9d54d3..48bdad7fb6f3 100644
+--- a/test/tick-processor/test-tick-processor-unknown.js
++++ b/test/tick-processor/test-tick-processor-unknown.js
+@@ -14,7 +14,7 @@ const base = require('./tick-processor-base.js');
+ // Unknown checked for to prevent flakiness, if pattern is not found,
+ // then a large number of unknown ticks should be present
+ base.runTest({
+-  pattern: /LazyCompile.*\[eval]:1|.*% {2}UNKNOWN/,
++  pattern: /JS:.*\[eval]:1|.*% {2}UNKNOWN/,
+   code: `function f() {
+            for (let i = 0; i < 1000000; i++) {
+              i++;

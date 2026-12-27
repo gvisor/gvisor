@@ -80,13 +80,17 @@ docker system prune  # Remove unused data.
 
 To bump the version of an existing runtime test:
 
-1.  Update the [Docker image](../../images/runtimes) for with the new runtime
-    version. Rename the `Dockerfile` directory name and update any packages or
-    downloaded urls to point to the new version. Test building the image with
-    `docker build images/runtimes/<new_runtime>`.
+1.  Update the [Docker image](../../images/runtimes) for the new runtime
+    version. Rename its directory and update any packages or downloaded URLs to
+    point to the new version. Bazel assembles the Node.js image from the
+    archives that [`MODULE.bazel`](../../MODULE.bazel) declares, so also update
+    its `BUILD` file and run `make license-check`; the other images have a
+    `Dockerfile`. Test building the image with
+    `make rebuild-runtimes_<new_runtime>`.
 
-2.  Update [`runtime_test`](BUILD) target. The `name` field must be the
-    directory name for the `Dockerfile` created in Step 1.
+2.  Update [`runtime_test`](BUILD) target. The `name` field must be the name of
+    the directory from Step 1. For Node.js, also update the entry in
+    [`images.mk`](../../tools/images.mk).
 
 3.  Update [Buildkite pipeline](../../.buildkite/pipeline.yaml).
 
