@@ -212,8 +212,10 @@ func TestXattrCacheList(t *testing.T) {
 }
 
 type recycledInoConnImpl struct {
-	mu         sync.Mutex
-	rootStat   lisafs.Statx
+	mu       sync.Mutex
+	rootStat lisafs.Statx
+
+	// +checklocks:mu
 	targetStat lisafs.Statx
 }
 

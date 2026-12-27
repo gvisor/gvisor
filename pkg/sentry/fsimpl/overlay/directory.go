@@ -34,9 +34,9 @@ func (d *dentry) isSGIDSet() bool {
 // directories, each of which needs LANDLOCK_ACCESS_FS_READ_DIR from d.fs's
 // creator's domain (see filesystem.checkLayerAccess).
 //
-// Preconditions:
-//   - d.dirMu must be locked.
-//   - d.isDir().
+// Precondition: d.isDir().
+//
+// +checklocks:d.dirMu
 func (d *dentry) collectWhiteoutsForRmdirLocked(ctx context.Context) (map[string]bool, error) {
 	vfsObj := d.fs.vfsfs.VirtualFilesystem()
 	var readdirErr error
@@ -118,8 +118,12 @@ type directoryFD struct {
 	vfs.DirectoryFileDescriptionDefaultImpl
 	vfs.DentryMetadataFileDescriptionImpl
 
-	mu      directoryFDMutex `state:"nosave"`
-	off     int64
+	mu directoryFDMutex `state:"nosave"`
+
+	// +checklocks:mu
+	off int64
+
+	// +checklocks:mu
 	dirents []vfs.Dirent
 }
 
@@ -185,8 +189,9 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 //
 // Preconditions:
 //   - filesystem.renameMu must be locked.
-//   - d.dirMu must be locked.
 //   - d.isDir().
+//
+// +checklocks:d.dirMu
 func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 	// d.copiedUp never changes from 1 to 0, so if it is 1 here, the upper
 	// layer is among the layers merged below.

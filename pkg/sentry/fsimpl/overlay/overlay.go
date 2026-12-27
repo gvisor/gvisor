@@ -115,7 +115,9 @@ type filesystem struct {
 
 	// createCreds is a cache of credentials that is used for create operations.
 	createCredsMu createCredsMutex `state:"nosave"`
-	createCreds   map[createCredsKey]*auth.Credentials
+
+	// +checklocks:createCredsMu
+	createCreds map[createCredsKey]*auth.Credentials
 
 	// dirDevMinor is the device minor number used for directories. dirDevMinor
 	// is immutable.
@@ -140,14 +142,17 @@ type filesystem struct {
 	// required by genericfstree.
 	ancestryMu ancestryRWMutex `state:"nosave"`
 
-	// dirInoCache caches overlay-private directory inode numbers by mapped
-	// bottommost device numbers and inode number. dirInoCache is protected by
-	// dirInoCacheMu.
 	dirInoCacheMu dirInoCacheMutex `state:"nosave"`
-	dirInoCache   map[layerDevNoAndIno]uint64
 
-	// lastDirIno is the last inode number assigned to a directory. lastDirIno
-	// is protected by dirInoCacheMu.
+	// dirInoCache caches overlay-private directory inode numbers by mapped
+	// bottommost device numbers and inode number.
+	//
+	// +checklocks:dirInoCacheMu
+	dirInoCache map[layerDevNoAndIno]uint64
+
+	// lastDirIno is the last inode number assigned to a directory.
+	//
+	// +checklocks:dirInoCacheMu
 	lastDirIno uint64
 
 	// noxattr is true if overlay metadata xattrs cannot be used on the upper
@@ -869,6 +874,8 @@ func (fs *filesystem) TarUpperLayer(ctx context.Context, outFD *os.File) error {
 type dentry struct {
 	memmap.MappableNoHugepages
 
+	// +checklocksignore=may require checklocks annotation: vfs.Dentry has its
+	// own locks.
 	vfsd vfs.Dentry
 
 	refs atomicbitops.Int64
@@ -897,25 +904,42 @@ type dentry struct {
 	parent atomic.Pointer[dentry] `state:".(*dentry)"`
 	name   string
 
-	// If this dentry represents a directory, children maps the names of
-	// children for which dentries have been instantiated to those dentries,
-	// and dirents (if not nil) is a cache of dirents as returned by
-	// directoryFDs representing this directory. direntsCopiedUp is true if
-	// dirents was read after this dentry was copied up. children, dirents,
-	// and direntsCopiedUp are protected by dirMu.
-	dirMu           dirMutex `state:"nosave"`
-	children        map[string]*dentry
-	dirents         []vfs.Dirent `state:"nosave"`
-	direntsCopiedUp bool         `state:"nosave"`
+	dirMu dirMutex `state:"nosave"`
 
-	// upperVD and lowerVDs are the files from the overlay filesystem's layers
-	// that comprise the file on the overlay filesystem.
+	// If this dentry represents a directory, children maps the names of
+	// children for which dentries have been instantiated to those dentries.
 	//
-	// If !upperVD.Ok(), it can transition to a valid vfs.VirtualDentry (i.e.
-	// be copied up) with copyMu locked for writing; otherwise, it is
-	// immutable. lowerVDs is always immutable.
-	copyMu   sync.RWMutex `state:"nosave"`
-	upperVD  vfs.VirtualDentry
+	// +checklocks:dirMu
+	children map[string]*dentry
+
+	// If this dentry represents a directory, dirents (if not nil) is a cache of
+	// dirents as returned by directoryFDs representing this directory.
+	//
+	// +checklocks:dirMu
+	dirents []vfs.Dirent `state:"nosave"`
+
+	// direntsCopiedUp is true if dirents was read after this dentry was copied
+	// up.
+	//
+	// +checklocks:dirMu
+	direntsCopiedUp bool `state:"nosave"`
+
+	// +checklocksignore=may require checklocks annotation: The field is a
+	// mutex; dirMu precedes it in the lock order.
+	copyMu sync.RWMutex `state:"nosave"`
+
+	// upperVD is the file on the upper layer that this dentry represents. If
+	// !upperVD.Ok(), it can transition to a valid vfs.VirtualDentry (i.e. be
+	// copied up) with copyMu locked for writing; otherwise, it is immutable.
+	//
+	// +checklocksignore=may require checklocks annotation: copyMu guards the
+	// field until copy-up succeeds, and the field is immutable from then on.
+	upperVD vfs.VirtualDentry
+
+	// lowerVDs are the files on the lower layers that this dentry represents.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	lowerVDs []vfs.VirtualDentry
 
 	// inlineLowerVDs backs lowerVDs in the common case where len(lowerVDs) <=
@@ -928,38 +952,44 @@ type dentry struct {
 	devMinor atomicbitops.Uint32
 	ino      atomicbitops.Uint64
 
-	// If this dentry represents a regular file, then:
+	// If this dentry represents a regular file, mapsMu is used to synchronize
+	// between copy-up and memmap.Mappable methods on dentry preceding
+	// mm.MemoryManager.activeMu in the lock order.
+	mapsMu mapsMutex `state:"nosave"`
+
+	// If this dentry represents a regular file, lowerMappings tracks memory
+	// mappings of the file. lowerMappings is used to invalidate mappings of the
+	// lower layer when the file is copied up to ensure that they remain coherent
+	// with subsequent writes to the file. (Note that, as of this writing, Linux
+	// overlayfs does not do this; this feature is a gVisor extension.)
 	//
-	//	- mapsMu is used to synchronize between copy-up and memmap.Mappable
-	//		methods on dentry preceding mm.MemoryManager.activeMu in the lock order.
+	// +checklocks:mapsMu
+	// +checklocksignore=may require checklocks annotation: The guard is mapsMu
+	// alone; copy-up also holds copyMu.
+	lowerMappings memmap.MappingSet
+
+	// If this dentry represents a regular file, dataMu is used to synchronize
+	// between copy-up and dentry.(memmap.Mappable).Translate.
 	//
-	//	- dataMu is used to synchronize between copy-up and
-	//		dentry.(memmap.Mappable).Translate.
+	// +checklocksignore=may require checklocks annotation: The field is a
+	// mutex; copyMu and mapsMu precede it in the lock order.
+	dataMu dataRWMutex `state:"nosave"`
+
+	// If this dentry represents a regular file and is copied-up, then
+	// wrappedMappable is the Mappable obtained from a call to the current top
+	// layer's FileDescription.ConfigureMMap(). Once wrappedMappable becomes
+	// non-nil (from a call to regularFileFD.ensureMappable()), it cannot become
+	// nil. It has to be immutable if copyMu is taken for write.
+	// copyUpMaybeSyntheticMountpointLocked relies on this behavior.
 	//
-	//	- lowerMappings tracks memory mappings of the file. lowerMappings is
-	//		used to invalidate mappings of the lower layer when the file is copied
-	//		up to ensure that they remain coherent with subsequent writes to the
-	//		file. (Note that, as of this writing, Linux overlayfs does not do this;
-	//		this feature is a gVisor extension.) lowerMappings is protected by
-	//		mapsMu.
-	//
-	//	- If this dentry is copied-up, then wrappedMappable is the Mappable
-	//		obtained from a call to the current top layer's
-	//		FileDescription.ConfigureMMap(). Once wrappedMappable becomes non-nil
-	//		(from a call to regularFileFD.ensureMappable()), it cannot become nil.
-	//		wrappedMappable is protected by mapsMu and dataMu.
-	//
-	//	- isMappable is non-zero iff wrappedMappable is non-nil. isMappable is
-	//		accessed using atomic memory operations.
-	//
-	//	- wrappedMappable is protected by mapsMu and dataMu. In addition,
-	//	  it has to be immutable if copyMu is taken for write.
-	//        copyUpMaybeSyntheticMountpointLocked relies on this behavior.
-	mapsMu          mapsMutex `state:"nosave"`
-	lowerMappings   memmap.MappingSet
-	dataMu          dataRWMutex `state:"nosave"`
+	// +checklocks:mapsMu
+	// +checklocks:dataMu
+	// +checklocksreadany
 	wrappedMappable memmap.Mappable
-	isMappable      atomicbitops.Uint32
+
+	// isMappable is non-zero iff wrappedMappable is non-nil. isMappable is
+	// accessed using atomic memory operations.
+	isMappable atomicbitops.Uint32
 
 	locks vfs.FileLocks
 
@@ -977,6 +1007,9 @@ type dentry struct {
 	// Note that hard links to the same file will not share the same set of
 	// watches, due to the fact that we do not have inode structures in this
 	// overlay implementation.
+	//
+	// +checklocksignore=may require checklocks annotation: vfs.Watches has its
+	// own lock.
 	watches vfs.Watches
 
 	// dirInoHash is the entry hash in fs.dirInoCache. This is only set for
@@ -989,10 +1022,18 @@ type dentry struct {
 	// the file is a file of its own to Landlock. landlockLinked is immutable.
 	landlockLinked bool
 
-	// landlockLower and landlockUpper cache the slots that LandlockSlot
-	// returns before and after copy-up. They are computed on first use, so
-	// that lookups of files that no Landlock check visits cost nothing extra.
+	// landlockLower caches the slot that LandlockSlot returns before copy-up.
+	// It is computed on first use, so that lookups of files that no Landlock
+	// check visits cost nothing extra.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is an
+	// atomic cache that readers fill without a lock.
 	landlockLower atomic.Pointer[vfs.LandlockKeySlot] `state:"nosave"`
+
+	// landlockUpper is like landlockLower, for the slot after copy-up.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is an
+	// atomic cache that readers fill without a lock.
 	landlockUpper atomic.Pointer[vfs.LandlockKeySlot] `state:"nosave"`
 }
 

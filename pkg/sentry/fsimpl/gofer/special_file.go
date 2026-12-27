@@ -69,16 +69,26 @@ type specialFileFD struct {
 	haveQueue bool `state:"nosave"`
 	queue     waiter.Queue
 
-	// If seekable is true, off is the file offset. off is protected by mu.
-	mu  sync.Mutex `state:"nosave"`
+	mu sync.Mutex `state:"nosave"`
+
+	// If seekable is true, off is the file offset.
+	//
+	// +checklocks:mu
 	off int64
 
-	// If haveBuf is non-zero, this FD represents a pipe, and buf contains data
-	// read from the pipe from previous calls to specialFileFD.savePipeData().
-	// haveBuf and buf are protected by bufMu.
-	bufMu   sync.Mutex `state:"nosave"`
+	bufMu sync.Mutex `state:"nosave"`
+
+	// If haveBuf is non-zero, this FD represents a pipe, and buf is not empty.
+	//
+	// +checklocks:bufMu
+	// +checkatomic
 	haveBuf atomicbitops.Uint32
-	buf     []byte
+
+	// buf contains data read from the pipe from previous calls to
+	// specialFileFD.savePipeData().
+	//
+	// +checklocks:bufMu
+	buf []byte
 
 	// If handle.fd >= 0, mmapFile provides mappings of it.
 	//
@@ -347,14 +357,11 @@ func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 			return 0, offset, err
 		}
 		src = src.TakeFirst64(limit)
-	}
-
-	if d.inode.cachedMetadataAuthoritative() {
-		if fd.isRegularFile {
+		if d.inode.cachedMetadataAuthoritative() {
 			d.touchCMtimeLocked()
-		} else {
-			d.touchCMtime()
 		}
+	} else if d.inode.cachedMetadataAuthoritative() {
+		d.touchCMtime()
 	}
 
 	// handleReadWriter always writes to the remote file. So O_DIRECT is

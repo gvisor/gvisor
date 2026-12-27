@@ -131,8 +131,9 @@ func (fs *filesystem) renameMuUnlockAndCheckDrop(ctx context.Context, ds **[]*de
 //
 // Preconditions:
 //   - fs.renameMu must be locked.
-//   - d.dirMu must be locked.
 //   - !rp.Done().
+//
+// +checklocks:d.dirMu
 func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry, ds **[]*dentry) (*dentry, lookupLayer, bool, error) {
 	if !d.isDir() {
 		return nil, lookupLayerNone, false, linuxerr.ENOTDIR
@@ -181,9 +182,9 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 	return child, topLookupLayer, false, nil
 }
 
-// Preconditions:
-//   - fs.renameMu must be locked.
-//   - d.dirMu must be locked.
+// Precondition: fs.renameMu must be locked.
+//
+// +checklocks:parent.dirMu
 func (fs *filesystem) getChildLocked(ctx context.Context, parent *dentry, name string, ds **[]*dentry) (*dentry, lookupLayer, error) {
 	if child, ok := parent.children[name]; ok {
 		return child, child.topLookupLayer(), nil
@@ -201,9 +202,9 @@ func (fs *filesystem) getChildLocked(ctx context.Context, parent *dentry, name s
 	return child, topLookupLayer, nil
 }
 
-// Preconditions:
-//   - fs.renameMu must be locked.
-//   - parent.dirMu must be locked.
+// Precondition: fs.renameMu must be locked.
+//
+// +checklocks:parent.dirMu
 func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name string) (*dentry, lookupLayer, error) {
 	childPath := fspath.Parse(name)
 	child := fs.newDentry()
@@ -384,9 +385,9 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 // lookupLayerLocked is similar to lookupLocked, but only returns information
 // about the file rather than a dentry.
 //
-// Preconditions:
-//   - fs.renameMu must be locked.
-//   - parent.dirMu must be locked.
+// Precondition: fs.renameMu must be locked.
+//
+// +checklocks:parent.dirMu
 func (fs *filesystem) lookupLayerLocked(ctx context.Context, parent *dentry, name string) (lookupLayer, error) {
 	childPath := fspath.Parse(name)
 	lookupLayer := lookupLayerNone
@@ -1088,9 +1089,9 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 	return &fd.vfsfd, nil
 }
 
-// Preconditions:
-//   - parent.dirMu must be locked.
-//   - parent does not already contain a child named rp.Component().
+// Precondition: parent does not already contain a child named rp.Component().
+//
+// +checklocks:parent.dirMu
 func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.ResolvingPath, parent *dentry, opts *vfs.OpenOptions, ds **[]*dentry, haveUpperWhiteout bool) (*vfs.FileDescription, error) {
 	if !fs.opts.UpperRoot.Ok() {
 		// An overlay without an upper layer is a read-only filesystem.
@@ -1293,7 +1294,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		replacedLayer lookupLayer
 		whiteouts     map[string]bool
 	)
-	replaced, replacedLayer, err = fs.getChildLocked(ctx, newParent, newName, &ds)
+	replaced, replacedLayer, err = fs.getChildLocked(ctx, newParent, newName, &ds) // +checklocksforce: newParent.dirMu is locked above, as oldParent.dirMu if oldParent == newParent.
 	if err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
 		return err
 	}
