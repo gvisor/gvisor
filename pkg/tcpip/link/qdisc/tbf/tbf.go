@@ -43,11 +43,8 @@ var _ stack.QueueingDiscipline = (*discipline)(nil)
 // +stateify savable
 type discipline struct {
 	// Immutable configuration set by New.
-	lower  stack.LinkWriter
-	clock  tcpip.Clock `state:"nosave"`
-	rate   uint64      // max sustained throughput, bytes/sec
-	burst  uint32      // largest packet this TBF will pass, bytes
-	buffer int64       // nanoseconds needed to transmit burst bytes at rate
+	lower stack.LinkWriter
+	burst uint32 // largest packet this TBF will pass, bytes
 
 	// Shutdown state.
 	wg     sync.WaitGroup `state:"nosave"`
@@ -61,12 +58,6 @@ type discipline struct {
 	mu queueMutex `state:"nosave"`
 	// +checklocks:mu
 	queue qdisc.PacketBufferCircularList
-
-	// Dispatcher state: mutated only inside dispatchLoop and
-	// thus not protected by mu.
-	tokens         int64 // current bucket level, ns
-	timeCheckpoint tcpip.MonotonicTime
-	watchdog       tcpip.Timer `state:"nosave"`
 }
 
 // len2TimeNS returns the number of ns to transmit len bytes at rate bytes/sec.
@@ -77,7 +68,17 @@ func len2TimeNS(rate uint64, len uint32) uint64 {
 	return uint64(len) * nsecPerSec / rate
 }
 
-func (d *discipline) dispatchLoop() {
+// dispatchLoop writes the queued packets to d.lower until d is closed. rate is
+// the maximum sustained throughput in bytes/sec. buffer is the size of the
+// bucket: the time in ns that the transmission of burst bytes takes at rate.
+func (d *discipline) dispatchLoop(clock tcpip.Clock, rate uint64, buffer int64) {
+	// tokens is the current bucket level in ns, as of timeCheckpoint.
+	tokens := buffer
+	timeCheckpoint := clock.NowMonotonic()
+
+	// watchdog wakes this loop when tokens is large enough to send again.
+	var watchdog tcpip.Timer
+
 	s := sleep.Sleeper{}
 	s.AddWaker(&d.newPacketWaker)
 	s.AddWaker(&d.tokenWaker)
@@ -89,8 +90,8 @@ func (d *discipline) dispatchLoop() {
 		switch w := s.Fetch(true); w {
 		case &d.newPacketWaker, &d.tokenWaker:
 		case &d.closeWaker:
-			if d.watchdog != nil {
-				d.watchdog.Stop()
+			if watchdog != nil {
+				watchdog.Stop()
 			}
 			d.mu.Lock()
 			for p := d.queue.RemoveFront(); p != nil; p = d.queue.RemoveFront() {
@@ -106,25 +107,25 @@ func (d *discipline) dispatchLoop() {
 		d.mu.Lock()
 		for pkt := d.queue.PeekFront(); pkt != nil; pkt = d.queue.PeekFront() {
 			pktLen := pkt.Size()
-			now := d.clock.NowMonotonic()
-			toks := min(now.Sub(d.timeCheckpoint).Nanoseconds(), d.buffer)
-			toks += d.tokens
-			if toks > d.buffer {
-				toks = d.buffer
+			now := clock.NowMonotonic()
+			toks := min(now.Sub(timeCheckpoint).Nanoseconds(), buffer)
+			toks += tokens
+			if toks > buffer {
+				toks = buffer
 			}
-			toks -= int64(len2TimeNS(d.rate, uint32(pktLen)))
+			toks -= int64(len2TimeNS(rate, uint32(pktLen)))
 			sufficientTokens := toks >= 0
 			if !sufficientTokens {
 				// -toks is the deficit in ns: how long until enough tokens accumulate.
-				if d.watchdog != nil {
-					d.watchdog.Stop()
+				if watchdog != nil {
+					watchdog.Stop()
 				}
-				d.watchdog = d.clock.AfterFunc(time.Duration(-toks), d.tokenWaker.Assert)
+				watchdog = clock.AfterFunc(time.Duration(-toks), d.tokenWaker.Assert)
 				break
 			}
 			d.queue.RemoveFront()
-			d.timeCheckpoint = now
-			d.tokens = toks
+			timeCheckpoint = now
+			tokens = toks
 			batch.PushBack(pkt)
 
 			possiblyAnotherPacket := batch.Len() < BatchSize && !d.queue.IsEmpty()
@@ -184,19 +185,14 @@ func New(lower stack.LinkEndpoint, clock tcpip.Clock, rate uint64, burst, queueL
 	}
 
 	d := &discipline{
-		lower:          lower,
-		clock:          clock,
-		rate:           rate,
-		burst:          burst,
-		buffer:         buffer,
-		tokens:         buffer,
-		timeCheckpoint: clock.NowMonotonic(),
+		lower: lower,
+		burst: burst,
 	}
 	d.queue.Init(int(queueLen))
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
-		d.dispatchLoop()
+		d.dispatchLoop(clock, rate, buffer)
 	}()
 	return d, nil
 }
