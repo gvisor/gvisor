@@ -75,6 +75,19 @@ exceptions:
       test containers and is not linked into released gVisor binaries.
       Its source archive and GPLv2 license are retained with the build inputs,
       and the test image includes the license text.
+  - dependency: node_linux_amd64
+    license: LicenseRef-Node-22.2.0
+    exception_rationale: >-
+      Node.js is MIT licensed. Its release bundles components with their own
+      notices, such as ICU (Unicode-3.0) and V8 (BSD-3-Clause), all collected
+      in https://github.com/nodejs/node/blob/d57af10d1/LICENSE. The runtime
+      test image contains the release and this file. Node.js is not linked into
+      gVisor release binaries.
+  - dependency: node_source
+    license: LicenseRef-Node-22.2.0
+    exception_rationale: >-
+      The source of node_linux_amd64, with the same LICENSE file. The runtime
+      test image contains it for its tests and their addons.
   - dependency: plugin_dpdk
     license:
       - BSD-3-Clause

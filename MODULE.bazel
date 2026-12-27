@@ -284,6 +284,38 @@ http_archive(
     urls = ["https://github.com/linux-test-project/ltp/releases/download/20260930/ltp-full-20260930.tar.xz"],
 )
 
+# Node publishes its test suite only in the source archive.
+http_archive(
+    name = "node_source",
+    build_file = "//images/runtimes/nodejs22.2.0:node_source.BUILD",
+    patch_args = ["-p1"],
+    patch_cmds = [
+        # A test reads a header in this directory. Its BUILD file would make it a
+        # package, which a glob does not enter.
+        "rm deps/v8/BUILD.bazel",
+        # A test needs this directory, and a glob finds only files.
+        "touch test/fixtures/wasi/subdir/empty",
+    ],
+    patches = [
+        "//images/runtimes/nodejs22.2.0:timeouts.patch",
+        "//images/runtimes/nodejs22.2.0:http10-close.patch",
+        "//images/runtimes/nodejs22.2.0:tls-loopback.patch",
+        "//images/runtimes/nodejs22.2.0:headers-timeout.patch",
+        "//images/runtimes/nodejs22.2.0:tick-processor.patch",
+    ],
+    sha256 = "2210ce0a40aa6aec3cc118228fdad6536607002319b1fde24260d179118c1055",
+    strip_prefix = "node-v22.2.0",
+    urls = ["https://nodejs.org/dist/v22.2.0/node-v22.2.0.tar.gz"],
+)
+
+http_archive(
+    name = "node_linux_amd64",
+    build_file = "//images/runtimes/nodejs22.2.0:node_release.BUILD",
+    sha256 = "3544eee9cb1414d6e9003efd56bc807ffb0f4445d2fc383e1df04c3e5e72c91b",
+    strip_prefix = "node-v22.2.0-linux-x64",
+    urls = ["https://nodejs.org/dist/v22.2.0/node-v22.2.0-linux-x64.tar.xz"],
+)
+
 # Pin both architectures of the existing test distributions. Image assembly
 # uses declared layers and does not require a Docker daemon.
 img_pull = use_repo_rule("@rules_img//img:pull.bzl", "pull")
@@ -707,6 +739,18 @@ img_pull(
     registries = DOCKER_HUB_REGISTRIES,
     repository = "library/python",
     tag = "3.15.1-trixie",
+)
+
+# The Node tests run Python, ps and openssl. The OpenSSL 3.5 of trixie fails the
+# tests that select TLS 1.0 or 1.1 or read the size of a DH key from its output.
+img_pull(
+    name = "test_python_bookworm",
+    digest = "sha256:2734c1683bd937b316f31b18972026302f155f0ffd932b329811d2e3a8450775",
+    layer_handling = "eager",
+    platforms = ["linux/amd64"],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/python",
+    tag = "3.15.1-bookworm",
 )
 
 img_pull(
