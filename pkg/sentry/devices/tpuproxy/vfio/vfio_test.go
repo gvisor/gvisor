@@ -24,6 +24,20 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
+// registeredDevice returns the device registered for guest VFIO group guestNum.
+//
+// +checklocksexclude:tp.mu
+func registeredDevice(t *testing.T, tp *tpuproxy, guestNum uint32) *tpuDevice {
+	t.Helper()
+	tp.mu.Lock()
+	defer tp.mu.Unlock()
+	dev, ok := tp.devices[guestNum]
+	if !ok {
+		t.Fatalf("no device is registered for guest VFIO group %d", guestNum)
+	}
+	return dev
+}
+
 func TestRegisterTPUDeviceReusesRemappedDeviceAfterRestore(t *testing.T) {
 	var vfsObj vfs.VirtualFilesystem
 	if err := vfsObj.Init(context.Background()); err != nil {
@@ -65,7 +79,7 @@ func TestRegisterTPUDeviceReusesRemappedDeviceAfterRestore(t *testing.T) {
 		NewGroupByOldGroup: map[uint32]uint32{0: 1},
 		OldGroupByNewGroup: map[uint32]uint32{1: 0},
 	})
-	tp.devices[0].afterLoad(restoreCtx)
+	registeredDevice(t, tp, 0).afterLoad(restoreCtx)
 
 	recoveredMajor, err := GetTPUDeviceMajor(&vfsObj)
 	if err != nil {
@@ -93,8 +107,11 @@ func TestRegisterTPUDeviceReusesRemappedDeviceAfterRestore(t *testing.T) {
 	if vfsObj.IsDeviceRegistered(vfs.CharDevice, major, 1) {
 		t.Fatalf("unexpected duplicate registration for minor 1")
 	}
-	if len(tp.devices) != 1 {
-		t.Fatalf("len(tp.devices) = %d, want 1", len(tp.devices))
+	tp.mu.Lock()
+	numDevices := len(tp.devices)
+	tp.mu.Unlock()
+	if numDevices != 1 {
+		t.Fatalf("len(tp.devices) = %d, want 1", numDevices)
 	}
 }
 
@@ -118,8 +135,8 @@ func TestRegisterTPUDeviceReusesSwappedDevicesAfterRestore(t *testing.T) {
 		NewGroupByOldGroup: map[uint32]uint32{0: 1, 1: 0},
 		OldGroupByNewGroup: map[uint32]uint32{1: 0, 0: 1},
 	})
-	tp.devices[0].afterLoad(restoreCtx)
-	tp.devices[1].afterLoad(restoreCtx)
+	registeredDevice(t, tp, 0).afterLoad(restoreCtx)
+	registeredDevice(t, tp, 1).afterLoad(restoreCtx)
 
 	// Restarting a container assigned host group 1 must resolve to guest 0
 	// (minor 0), not guest 1 (which is backed by host group 0).
@@ -154,13 +171,13 @@ func TestUnmappedDeviceAfterRestoreDoesNotCollideWithRemappedDevice(t *testing.T
 		NewGroupByOldGroup: map[uint32]uint32{1: 0},
 		OldGroupByNewGroup: map[uint32]uint32{0: 1},
 	})
-	tp.devices[0].afterLoad(restoreCtx)
-	tp.devices[1].afterLoad(restoreCtx)
+	registeredDevice(t, tp, 0).afterLoad(restoreCtx)
+	registeredDevice(t, tp, 1).afterLoad(restoreCtx)
 
-	if tp.devices[0].hostNum != unmappedHostNum {
-		t.Fatalf("unmapped device 0 hostNum = %d, want %d", tp.devices[0].hostNum, unmappedHostNum)
+	if registeredDevice(t, tp, 0).hostNum != unmappedHostNum {
+		t.Fatalf("unmapped device 0 hostNum = %d, want %d", registeredDevice(t, tp, 0).hostNum, unmappedHostNum)
 	}
-	if _, err := tp.devices[0].Open(context.Background(), nil, nil, vfs.OpenOptions{}); err == nil {
+	if _, err := registeredDevice(t, tp, 0).Open(context.Background(), nil, nil, vfs.OpenOptions{}); err == nil {
 		t.Fatal("Open on unmapped device 0 succeeded, want error")
 	}
 	guestByHost := GuestGroupByHostGroup(&vfsObj)
@@ -196,15 +213,15 @@ func TestRegisterTPUDeviceRejectsGuestGroupOverwrite(t *testing.T) {
 		NewGroupByOldGroup: map[uint32]uint32{0: 1},
 		OldGroupByNewGroup: map[uint32]uint32{1: 0},
 	})
-	tp.devices[0].afterLoad(restoreCtx)
+	registeredDevice(t, tp, 0).afterLoad(restoreCtx)
 
 	// A new device with hostGroupNum=0 (and a non-colliding minor 5) must fail
 	// loudly instead of overwriting tpuproxy.devices[0].
 	if err := RegisterTPUDevice(&vfsObj, 5 /* minor */, 0 /* hostGroupNum */, true); err == nil {
 		t.Fatal("RegisterTPUDevice(minor=5, hostGroupNum=0) succeeded, want guest group conflict error")
 	}
-	if tp.devices[0].hostNum != 1 {
-		t.Fatalf("tpuproxy.devices[0].hostNum = %d, want 1 (unchanged)", tp.devices[0].hostNum)
+	if registeredDevice(t, tp, 0).hostNum != 1 {
+		t.Fatalf("tpuproxy.devices[0].hostNum = %d, want 1 (unchanged)", registeredDevice(t, tp, 0).hostNum)
 	}
 }
 
@@ -229,11 +246,11 @@ func TestRegisterTPUDeviceReassignsUnmappedIdleGroup(t *testing.T) {
 		NewGroupByOldGroup: map[uint32]uint32{1: 1},
 		OldGroupByNewGroup: map[uint32]uint32{1: 1},
 	})
-	tp.devices[0].afterLoad(restoreCtx)
-	tp.devices[1].afterLoad(restoreCtx)
+	registeredDevice(t, tp, 0).afterLoad(restoreCtx)
+	registeredDevice(t, tp, 1).afterLoad(restoreCtx)
 
 	// Before reassignment, stale device 0 must stay unavailable.
-	if _, err := tp.devices[0].Open(context.Background(), nil, nil, vfs.OpenOptions{}); err == nil {
+	if _, err := registeredDevice(t, tp, 0).Open(context.Background(), nil, nil, vfs.OpenOptions{}); err == nil {
 		t.Fatal("Open on unmapped device 0 succeeded before reassignment, want error")
 	}
 
@@ -246,8 +263,8 @@ func TestRegisterTPUDeviceReassignsUnmappedIdleGroup(t *testing.T) {
 	if gotGuest != 0 || gotMinor != 0 {
 		t.Fatalf("RegisterTPUDevice(0) = (%d, %d), want (0, 0)", gotGuest, gotMinor)
 	}
-	if tp.devices[0].hostNum != 0 {
-		t.Fatalf("tpuproxy.devices[0].hostNum = %d, want 0", tp.devices[0].hostNum)
+	if registeredDevice(t, tp, 0).hostNum != 0 {
+		t.Fatalf("tpuproxy.devices[0].hostNum = %d, want 0", registeredDevice(t, tp, 0).hostNum)
 	}
 	guestByHost := GuestGroupByHostGroup(&vfsObj)
 	if len(guestByHost) != 2 || guestByHost[0] != 0 || guestByHost[1] != 1 {

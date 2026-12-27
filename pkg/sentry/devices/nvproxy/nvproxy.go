@@ -243,9 +243,14 @@ type nvproxy struct {
 	useDevGofer            bool
 	procDriverNvidiaParams string
 	devInfo                DeviceInfo
-	regularDevs            [nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX + 1]*frontendDevice
 
-	fdsMu       fdsMutex `state:"nosave"`
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable after Register.
+	regularDevs [nvgpu.NV_MINOR_DEVICE_NUMBER_REGULAR_MAX + 1]*frontendDevice
+
+	fdsMu fdsMutex `state:"nosave"`
+
+	// +checklocks:fdsMu
 	frontendFDs map[*frontendFD]struct{}
 
 	clientsMu sync.RWMutex `state:"nosave"`

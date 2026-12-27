@@ -1002,7 +1002,7 @@ func rmFree(fi *frontendIoctlState) (uintptr, error) {
 	n, err := frontendIoctlInvoke(fi, &ioctlParams)
 	var deferReleases []func()
 	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
-		deferReleases = fi.fd.dev.nvp.objFree(fi.ctx, client, ioctlParams.HObjectOld)
+		deferReleases = fi.fd.dev.nvp.objFree(fi.ctx, client, ioctlParams.HObjectOld) // +checklocksignore: getClientWithLock locked client.objsMu.
 	}
 	unlock()
 	for _, release := range deferReleases {

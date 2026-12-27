@@ -37,8 +37,11 @@ import (
 type accelDevice struct {
 	mu sync.Mutex
 
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	minor uint32
-	lite  bool
+
+	lite bool
 	// +checklocks:mu
 	openWriteFDs uint32
 	// +checklocks:mu

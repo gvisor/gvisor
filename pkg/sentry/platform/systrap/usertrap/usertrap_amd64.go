@@ -49,6 +49,9 @@ const (
 	// that the trap invokes. It is the immediate operand of the "mov sysno,
 	// %eax" instruction. See addTrapLocked.
 	trapSysnoOffset = 58
+
+	// faultInstOffset is the offset of the syscall instruction.
+	faultInstOffset = uintptr(5)
 )
 
 var (
@@ -58,10 +61,12 @@ var (
 	// movInstOpcode is the first byte of "mov sysno, %eax", i.e. the first
 	// byte of a patchable syscall sequence.
 	movInstOpcode = uint8(0xb8)
+
 	// faultInst is the single byte invalid instruction.
+	//
+	// +checklocksignore=may require checklocks annotation: The variable never
+	// changes.
 	faultInst = [1]byte{0x6}
-	// faultInstOffset is the offset of the syscall instruction.
-	faultInstOffset = uintptr(5)
 )
 
 // jmpInstLen is the length of binary code for "jmp *addr".
@@ -83,13 +88,21 @@ type syscallPatch struct {
 //
 // +stateify savable
 type State struct {
-	mu        sync.RWMutex `state:"nosave"`
-	nextTrap  uint32
+	mu sync.RWMutex `state:"nosave"`
+
+	// +checklocks:mu
+	nextTrap uint32
+
+	// +checklocks:mu
 	tableAddr hostarch.Addr
-	disabled  bool
+
+	// +checklocks:mu
+	disabled bool
 	// patches records the original syscall and trap at each patched address.
 	// Used to revert patches when patching is disabled dynamically, and to
 	// restart instructions if a thread faults on an instruction being unpatched.
+	//
+	// +checklocks:mu
 	patches map[hostarch.Addr]syscallPatch
 }
 
@@ -120,6 +133,7 @@ type header struct {
 	nextTrap uint32
 }
 
+// +checklocksread:s.mu
 func (s *State) trapAddr(trap uint32) hostarch.Addr {
 	return s.tableAddr + hostarch.Addr(trapSize*trap)
 }

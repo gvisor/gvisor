@@ -103,7 +103,9 @@ func TestSleepOnStateStuckContextWhenStubIsGone(t *testing.T) {
 	sc := newTestSharedContext(t)
 
 	missing := &thread{tgid: 1 << 30, tid: 1 << 30}
+	sc.subprocess.sysmsgThreadsMu.Lock()
 	sc.subprocess.sysmsgThreads[1].thread = missing
+	sc.subprocess.sysmsgThreadsMu.Unlock()
 
 	err := sc.sleepOnStateWithTimeout(sysmsg.ContextStateNone, time.Second, 10*time.Millisecond)
 	if !errors.Is(err, errStubThreadGone) {
