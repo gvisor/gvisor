@@ -1352,6 +1352,9 @@ type metricValues struct {
 	// with key as metric name. Value can be either uint64, or []uint64
 	// to support metrics with fields. The index corresponds to the field
 	// value combination key as managed by `fieldMapper`.
+	//
+	// +checklocksignore=may require checklocks annotation: emitMu guards
+	// metricsAtLastEmit, not each snapshot of the values.
 	uint64Metrics map[string]any
 
 	// distributionMetrics is a map of distribution metrics.
@@ -1364,6 +1367,9 @@ type metricValues struct {
 	// The slice value may also be nil for field combinations with no samples.
 	// This saves memory by avoiding storing anything for unused field
 	// combinations.
+	//
+	// +checklocksignore=may require checklocks annotation: emitMu guards
+	// metricsAtLastEmit, not each snapshot of the samples.
 	distributionMetrics map[string][][]uint64
 
 	// distributionTotalSamples is the total number of samples for each
@@ -1371,6 +1377,9 @@ type metricValues struct {
 	// It allows performing a quick diff between snapshots without having to
 	// iterate over all the buckets individually, so that distributions with
 	// no new samples are not retransmitted.
+	//
+	// +checklocksignore=may require checklocks annotation: emitMu guards
+	// metricsAtLastEmit, not each snapshot of the totals.
 	distributionTotalSamples map[string][]uint64
 
 	// distributionStatistics is a set of statistics about the samples.
@@ -1378,6 +1387,9 @@ type metricValues struct {
 
 	// Information on when initialization stages were reached. Does not include
 	// the currently-ongoing stage, if any.
+	//
+	// +checklocksignore=may require checklocks annotation: emitMu guards
+	// metricsAtLastEmit, not each snapshot of the stages.
 	stages []stageTiming
 }
 
