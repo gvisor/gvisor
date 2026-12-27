@@ -698,20 +698,20 @@ func (pc *passContext) checkFunctionCall(call callCommon, fn *types.Func, lff *l
 		rv := makeResolvedValue(args[0], nil)
 		isExclusive := false
 		switch fn.Name() {
-		case "Lock", "NestedLock":
+		case "Lock", "NestedLock", "LockBypass":
 			isExclusive = true
 			fallthrough
-		case "RLock", "NestedRLock":
+		case "RLock", "NestedRLock", "RLockBypass":
 			if s, ok := ls.lockField(rv, isExclusive); !ok && !lff.Ignore {
 				if !forced {
 					// Double locking a mutex that is already locked.
 					pc.maybeFail(callPos, "%s already locked (locks: %s)", s, ls.String())
 				}
 			}
-		case "Unlock", "NestedUnlock":
+		case "Unlock", "NestedUnlock", "UnlockBypass":
 			isExclusive = true
 			fallthrough
-		case "RUnlock", "NestedRUnlock":
+		case "RUnlock", "NestedRUnlock", "RUnlockBypass":
 			if s, ok := ls.unlockField(rv, isExclusive); !ok && !lff.Ignore {
 				if !forced {
 					// Unlocking something that is already unlocked.
