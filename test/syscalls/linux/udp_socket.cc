@@ -268,6 +268,23 @@ TEST_P(UdpSocketTest, Creation) {
   ASSERT_THAT(socket(GetParam(), SOCK_STREAM, IPPROTO_UDP), SyscallFails());
 }
 
+TEST_P(UdpSocketTest, TCPOptionFails) {
+  constexpr int kTcpInq = 36;  // TCP_INQ, which some headers lack.
+  // hostinet returns options of the host kernel.
+  SKIP_IF(IsRunningWithHostinet());
+  for (socklen_t len : {socklen_t{1}, socklen_t{4}}) {
+    SCOPED_TRACE(len);
+    int val = 0;
+    EXPECT_THAT(
+        getsockopt(sock_.get(), IPPROTO_TCP, kTcpInq, &val, &len),
+        // Newer versions of Linux return EOPNOTSUPP for IPv4.
+        SyscallFailsWithErrno(::testing::AnyOf(ENOPROTOOPT, EOPNOTSUPP)));
+  }
+  constexpr int kOn = 1;
+  EXPECT_THAT(setsockopt(sock_.get(), IPPROTO_TCP, kTcpInq, &kOn, sizeof(kOn)),
+              SyscallFailsWithErrno(::testing::AnyOf(ENOPROTOOPT, EOPNOTSUPP)));
+}
+
 TEST_P(UdpSocketTest, Getsockname) {
   // Check that we're not bound.
   struct sockaddr_storage addr;

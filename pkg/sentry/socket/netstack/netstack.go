@@ -683,7 +683,7 @@ func (s *sock) GetSockOpt(t *kernel.Task, level, name int, outPtr hostarch.Addr,
 		}
 		return &val, nil
 	}
-	if level == linux.SOL_TCP && name == linux.TCP_INQ {
+	if level == linux.SOL_TCP && name == linux.TCP_INQ && socket.IsTCP(s) {
 		if outLen < sizeOfInt32 {
 			return nil, syserr.ErrInvalidArgument
 		}
@@ -744,7 +744,7 @@ func (s *sock) SetSockOpt(t *kernel.Task, level int, name int, optVal []byte) *s
 		s.sockOptTimestamp = hostarch.ByteOrder.Uint32(optVal) != 0
 		return nil
 	}
-	if level == linux.SOL_TCP && name == linux.TCP_INQ {
+	if level == linux.SOL_TCP && name == linux.TCP_INQ && socket.IsTCP(s) {
 		if len(optVal) < sizeOfInt32 {
 			return syserr.ErrInvalidArgument
 		}
