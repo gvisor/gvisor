@@ -42,7 +42,6 @@ go_library(
         "//runsc/sandbox",
         "//runsc/specutils",
         "//runsc/starttime",
-        "@com_github_gofrs_flock//:go_default_library",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
@@ -127,13 +126,25 @@ go_test(
 
 go_test(
     name = "destroy_test",
-    srcs = ["destroy_test.go"],
+    size = "medium",
+    srcs = [
+        "destroy_test.go",
+        "state_lock_test.go",
+    ],
     embed = [":container"],
     deps = [
+        "//pkg/abi/linux",
+        "//pkg/bpf",
+        "//pkg/seccomp",
         "//runsc/boot/sentryapi",
+        "//runsc/cgroup",
+        "//runsc/config",
+        "//runsc/gvisorbinaries",
+        "//runsc/sandbox",
         "//runsc/sandbox/sandboxtest",
         "//runsc/specutils",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sync//errgroup:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

@@ -769,27 +769,15 @@ func IsProcessRunning(pid int, identity uint64) (bool, error) {
 	if pid <= 0 {
 		return false, nil
 	}
-	pidfd, err := OpenProcess(pid, identity)
+	pidfd, err := OpenRunningProcess(pid, identity)
 	if err != nil {
 		if err == unix.ESRCH {
 			return false, nil
 		}
-		return false, fmt.Errorf("cannot open pidfd for process %d: %w", pid, err)
+		return false, fmt.Errorf("checking process %d: %w", pid, err)
 	}
-	defer unix.Close(pidfd)
-
-	pfds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
-	for {
-		n, err := unix.Poll(pfds, 0)
-		if err == unix.EINTR {
-			continue
-		}
-		if err != nil {
-			return false, fmt.Errorf("polling pidfd for process %d: %w", pid, err)
-		}
-		// A pidfd becomes readable (POLLIN) when the process exits (including when it is a zombie).
-		return n == 0, nil
-	}
+	unix.Close(pidfd)
+	return true, nil
 }
 
 const PIDFS_MAGIC = 0x50494446
@@ -843,6 +831,31 @@ func OpenProcess(pid int, identity uint64) (int, error) {
 	return pidfd, nil
 }
 
+// OpenRunningProcess is like OpenProcess, but also returns `unix.ESRCH` if the
+// process has exited and is a zombie, or is reaped during the call.
+func OpenRunningProcess(pid int, identity uint64) (int, error) {
+	pidfd, err := OpenProcess(pid, identity)
+	if err != nil {
+		return -1, err
+	}
+	pfds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+	for {
+		n, err := unix.Poll(pfds, 0)
+		if err == unix.EINTR {
+			continue
+		}
+		if err == nil && n == 0 {
+			return pidfd, nil
+		}
+		unix.Close(pidfd)
+		if err != nil {
+			return -1, fmt.Errorf("polling pidfd: %w", err)
+		}
+		// A pidfd becomes readable (POLLIN) when the process exits (including when it is a zombie).
+		return -1, unix.ESRCH
+	}
+}
+
 // KillProcess sends SIGKILL to the process with the given PID and
 // ProcessIdentity, if it exists, and waits for it to exit. It does not reap
 // the process.
@@ -861,8 +874,16 @@ func KillProcess(pid int, identity uint64) error {
 		return fmt.Errorf("cannot open pidfd for process %d: %w", pid, err)
 	}
 	defer unix.Close(pidfd)
+	if err := KillPidfd(pidfd); err != nil {
+		return fmt.Errorf("process %d: %w", pid, err)
+	}
+	return nil
+}
+
+// KillPidfd is like KillProcess, for the process that pidfd refers to.
+func KillPidfd(pidfd int) error {
 	if err := unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0); err != nil && err != unix.ESRCH {
-		return fmt.Errorf("cannot kill process %d: %w", pid, err)
+		return fmt.Errorf("cannot kill process: %w", err)
 	}
 	for {
 		// A pidfd becomes readable when the process exits, reaped or not.
@@ -871,7 +892,7 @@ func KillProcess(pid int, identity uint64) error {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("polling pidfd for process %d: %w", pid, err)
+			return fmt.Errorf("polling pidfd: %w", err)
 		}
 		return nil
 	}
