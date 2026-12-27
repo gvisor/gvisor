@@ -467,7 +467,7 @@ func (i *directfsInode) utimensat(stat *linux.Statx) error {
 		if i.isRegularFile() {
 			// utimensat(2) requires a writable FD for regular files. See BUGS
 			// section. dentry.prepareSetStat() should have acquired a writable FD.
-			hostFD = int(i.writeFD.RacyLoad())
+			hostFD = int(i.writeFD.RacyLoad()) // +checklocksignore: i.handleMu is locked if i is a regular file.
 		}
 		// Non-symlinks can operate directly on the fd using an empty name.
 		return fsutil.Utimensat(hostFD, "", utimes, 0)
@@ -489,7 +489,7 @@ func (i *directfsInode) prepareSetStat(ctx context.Context, stat *linux.Statx, d
 	return nil
 }
 
-// Precondition: i.handleMu is locked.
+// +checklocksread:i.handleMu
 func (i *directfsInode) setStatLocked(stat *linux.Statx) (failureMask uint32, failureErr error) {
 	if stat.Mask&unix.STATX_MODE != 0 {
 		if err := i.chmod(stat.Mode &^ unix.S_IFMT); err != nil {
@@ -545,7 +545,6 @@ func fchown(fd int, uid auth.KUID, gid auth.KGID) error {
 	return unix.Fchownat(fd, "", u, g, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW)
 }
 
-// Precondition: i.handleMu must be locked.
 func (i *directfsInode) destroy(ctx context.Context) {
 	if i.controlFD >= 0 {
 		_ = unix.Close(i.controlFD)
@@ -566,6 +565,8 @@ func (i *directfsInode) getHostChild(name string) (*dentry, error) {
 	return i.fs.newDirectfsDentry(childFD)
 }
 
+// +checklocksignore=may require checklocks annotation: sync.Pool synchronizes
+// itself.
 var xattrBufPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, max(linux.XATTR_SIZE_MAX, linux.XATTR_LIST_MAX))
@@ -841,6 +842,7 @@ func (i *directfsInode) openCreate(name string, accessFlags uint32, mode linux.F
 	return child, handle{fd: int32(childHandleFD)}, nil
 }
 
+// +checklocksread:i.handleMu
 func (i *directfsInode) getDirentsLocked(recordDirent func(name string, key inoKey, dType uint8), d *dentry) error {
 	readFD := int(i.readFD.RacyLoad())
 	if _, err := unix.Seek(readFD, 0, 0); err != nil {
