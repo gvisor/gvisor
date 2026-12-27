@@ -123,3 +123,16 @@ func TestDestroySelfFilestore(t *testing.T) {
 		}
 	}
 }
+
+func TestDestroyBeforeGoferMountSetup(t *testing.T) {
+	c := &Container{
+		ID:         "container",
+		Spec:       &specs.Spec{Root: &specs.Root{Path: t.TempDir()}},
+		Status:     Stopped,
+		Saver:      StateFile{RootDir: t.TempDir(), ID: FullID{SandboxID: "sandbox", ContainerID: "container"}},
+		allowWrite: true,
+	}
+	if err := c.Destroy(); err != nil {
+		t.Fatalf("Destroy() before gofer mount setup: %v", err)
+	}
+}

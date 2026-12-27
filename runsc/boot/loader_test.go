@@ -3574,7 +3574,7 @@ func TestLocalRestoreReadersTakeFilesInOrder(t *testing.T) {
 				opts.Files = append(opts.Files, open("metadata"), open("pages"))
 			}
 			opts.Files = append(opts.Files, next)
-			stateFile, pagesMetadata, pagesFile, err := getRestoreReaders(&opts, 1 /* cpus */)
+			stateFile, pagesMetadata, pagesFile, err := (&restorer{}).getRestoreReaders(&opts, 1 /* cpus */)
 			if err != nil {
 				t.Fatalf("getRestoreReaders() = %v", err)
 			}
@@ -3617,7 +3617,7 @@ func TestCheckpointGoferRestoreReaderTakesItsFile(t *testing.T) {
 	}
 	opts := sentryapi.RestoreOpts{UseCheckpointGofer: true}
 	opts.Files = files
-	if _, _, _, err := getRestoreReaders(&opts, 1 /* cpus */); err == nil {
+	if _, _, _, err := (&restorer{}).getRestoreReaders(&opts, 1 /* cpus */); err == nil {
 		t.Fatalf("getRestoreReaders succeeded with a file that is not a socket")
 	}
 	if len(opts.Files) != 1 || opts.Files[0] != files[1] {

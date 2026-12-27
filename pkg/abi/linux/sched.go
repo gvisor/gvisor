@@ -16,6 +16,13 @@ package linux
 
 import "structs"
 
+// Linux cgroup CFS bandwidth limits, in microseconds.
+const (
+	CFSMinQuotaPeriod = 1000
+	CFSMaxQuota       = 1<<44 - 1
+	CFSMaxPeriod      = 1000000
+)
+
 // Scheduling policies, exposed by sched_getscheduler(2)/sched_setscheduler(2).
 const (
 	SCHED_NORMAL   = 0

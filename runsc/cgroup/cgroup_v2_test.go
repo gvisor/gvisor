@@ -31,6 +31,63 @@ var (
 `
 )
 
+func TestCPUQuotaForRollback(t *testing.T) {
+	dir := t.TempDir()
+	cg := &cgroupV2{Mountpoint: dir, Path: "/target"}
+	if err := os.Mkdir(cg.MakePath(""), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, cpuLimitCgroup), []byte("100000 100000"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(cg.MakePath(""), cpuLimitCgroup)
+	if err := os.WriteFile(target, []byte("max 20000"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	applied := &specs.LinuxResources{CPU: &specs.LinuxCPU{Quota: int64Ptr(100000)}}
+	maxOnly := map[string]string{cpuLimitCgroup: "max"}
+	for _, tc := range []struct {
+		name     string
+		previous *specs.LinuxResources
+		app      specs.LinuxCPU
+	}{
+		{name: "no saved limits"},
+		{name: "saved unified quota only", previous: &specs.LinuxResources{Unified: maxOnly}},
+		{name: "saved unified quota with zero periods", previous: &specs.LinuxResources{Unified: maxOnly, CPU: &specs.LinuxCPU{Period: uint64Ptr(0)}}, app: specs.LinuxCPU{Quota: int64Ptr(-1), Period: uint64Ptr(0)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := CPUQuotaForRollback(cg, applied, tc.previous, tc.app)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Quota == nil || *got.Quota != -1 || got.Period == nil || *got.Period != 20000 {
+				t.Fatalf("CPUQuotaForRollback() = %+v, want target cpu.max of max 20000", got)
+			}
+		})
+	}
+	if err := os.WriteFile(target, []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name              string
+		applied, previous *specs.LinuxResources
+		app               specs.LinuxCPU
+	}{
+		{name: "no cpu.max write", applied: &specs.LinuxResources{CPU: &specs.LinuxCPU{Shares: uint64Ptr(512)}}},
+		{name: "saved spec", applied: applied, previous: applied},
+		{name: "saved app", applied: applied, app: *applied.CPU},
+		{name: "saved unified quota and period", applied: applied, previous: &specs.LinuxResources{Unified: map[string]string{cpuLimitCgroup: "max 20000"}}},
+		{name: "saved unified quota with spec period", applied: applied, previous: &specs.LinuxResources{Unified: maxOnly, CPU: &specs.LinuxCPU{Period: uint64Ptr(20000)}}},
+		{name: "saved unified quota with app period", applied: applied, previous: &specs.LinuxResources{Unified: maxOnly}, app: specs.LinuxCPU{Period: uint64Ptr(20000)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := CPUQuotaForRollback(cg, tc.applied, tc.previous, tc.app); err != nil || got != tc.app {
+				t.Fatalf("CPUQuotaForRollback() = (%+v, %v), want saved app resources %+v without reading cpu.max", got, err, tc.app)
+			}
+		})
+	}
+}
+
 func TestIO(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -639,8 +696,8 @@ func TestUpdateUnified(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		resources *specs.LinuxResources
-		// pre-created files in the fake cgroup.
-		seedFiles []string
+		// pre-created files and their contents in the fake cgroup.
+		seedFiles map[string]string
 		// expected file contents after Update()
 		wantFiles  map[string]string
 		wantErrSub string
@@ -652,7 +709,7 @@ func TestUpdateUnified(t *testing.T) {
 					"memory.high": "1000000",
 				},
 			},
-			seedFiles: []string{"memory.high"},
+			seedFiles: map[string]string{"memory.high": ""},
 			wantFiles: map[string]string{
 				"memory.high": "1000000",
 			},
@@ -667,7 +724,7 @@ func TestUpdateUnified(t *testing.T) {
 					"memory.max": "4096",
 				},
 			},
-			seedFiles: []string{"memory.max"},
+			seedFiles: map[string]string{"memory.max": ""},
 			wantFiles: map[string]string{
 				"memory.max": "4096",
 			},
@@ -679,6 +736,45 @@ func TestUpdateUnified(t *testing.T) {
 					"foo/bar": "1",
 				},
 			},
+			wantErrSub: "must be a file name",
+		},
+		{
+			name: "writes burst after quota and other unified resources",
+			resources: &specs.LinuxResources{
+				CPU: &specs.LinuxCPU{Quota: int64Ptr(100000)},
+				Unified: map[string]string{
+					cpuBurstCgroup: "50000",
+					"cpu/invalid":  "1",
+				},
+			},
+			seedFiles:  map[string]string{cpuLimitCgroup: "max 100000", cpuBurstCgroup: "0"},
+			wantFiles:  map[string]string{cpuLimitCgroup: "100000 100000", cpuBurstCgroup: "0"},
+			wantErrSub: "must be a file name",
+		},
+		{
+			name: "restores lowered quota and burst if another write fails",
+			resources: &specs.LinuxResources{
+				CPU: &specs.LinuxCPU{Quota: int64Ptr(25000)},
+				Unified: map[string]string{
+					cpuBurstCgroup: "10000",
+					"cpu/invalid":  "1",
+				},
+			},
+			seedFiles:  map[string]string{cpuLimitCgroup: "100000 100000", cpuBurstCgroup: "50000"},
+			wantFiles:  map[string]string{cpuLimitCgroup: "100000 100000", cpuBurstCgroup: "50000"},
+			wantErrSub: "must be a file name",
+		},
+		{
+			name: "keeps burst last when the old burst fits the quota",
+			resources: &specs.LinuxResources{
+				CPU: &specs.LinuxCPU{Quota: int64Ptr(100000)},
+				Unified: map[string]string{
+					cpuBurstCgroup: "20000",
+					"cpu/invalid":  "1",
+				},
+			},
+			seedFiles:  map[string]string{cpuLimitCgroup: "50000 100000", cpuBurstCgroup: "30000"},
+			wantFiles:  map[string]string{cpuLimitCgroup: "100000 100000", cpuBurstCgroup: "30000"},
 			wantErrSub: "must be a file name",
 		},
 		{
@@ -716,8 +812,8 @@ func TestUpdateUnified(t *testing.T) {
 			if err := os.MkdirAll(cgPath, 0o777); err != nil {
 				t.Fatalf("os.MkdirAll(): %v", err)
 			}
-			for _, f := range tc.seedFiles {
-				if err := os.WriteFile(filepath.Join(cgPath, f), nil, 0o666); err != nil {
+			for f, value := range tc.seedFiles {
+				if err := os.WriteFile(filepath.Join(cgPath, f), []byte(value), 0o666); err != nil {
 					t.Fatalf("os.WriteFile(%q): %v", f, err)
 				}
 			}
@@ -727,9 +823,7 @@ func TestUpdateUnified(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
 					t.Fatalf("Update() error = %v, want substring %q", err, tc.wantErrSub)
 				}
-				return
-			}
-			if err != nil {
+			} else if err != nil {
 				t.Fatalf("Update(): %v", err)
 			}
 

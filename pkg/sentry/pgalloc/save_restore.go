@@ -1341,6 +1341,27 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 	return nil
 }
 
+// DestroyAfterLoad discards a newly loaded MemoryFile that was never handed to
+// a kernel. LoadFrom and any asynchronous page loading must have stopped.
+func (f *MemoryFile) DestroyAfterLoad() {
+	f.mu.Lock()
+	if !f.opts.DisableMemoryAccounting {
+		// LoadFrom accounts for committed segments in order. On an error it
+		// may have accounted for only a prefix.
+		remaining := f.knownCommittedBytes
+		for seg := f.memAcct.FirstSegment(); remaining != 0 && seg.Ok(); seg = seg.NextSegment() {
+			info := seg.ValuePtr()
+			if info.knownCommitted {
+				amount := min(remaining, seg.Range().Length())
+				usage.MemoryAccounting.Dec(amount, info.kind, info.memCgID)
+				remaining -= amount
+			}
+		}
+	}
+	f.mu.Unlock()
+	f.Destroy()
+}
+
 // AsyncPagesFileLoad holds async page loading state for a single pages file.
 type AsyncPagesFileLoad struct {
 	mu apflMutex
@@ -1432,6 +1453,7 @@ type AsyncPagesFileLoad struct {
 const (
 	aplLFPending syncevent.Set = 1 << iota
 	aplLFDone
+	aplLFAbort
 )
 
 type aplFileRange struct {
@@ -1599,6 +1621,12 @@ func (apfl *AsyncPagesFileLoad) Unthrottle() {
 // calls have no effect.
 func (apfl *AsyncPagesFileLoad) MemoryFilesDone() {
 	apfl.lfStatus.Notify(aplLFDone)
+}
+
+// Abort stops page loading. No more MemoryFiles may be registered and all
+// registered MemoryFiles must be discarded after loading stops.
+func (apfl *AsyncPagesFileLoad) Abort() {
+	apfl.lfStatus.Notify(aplLFAbort)
 }
 
 // IsAsyncLoading returns true if async page loading is in progress or has
@@ -1954,6 +1982,12 @@ func (apfl *AsyncPagesFileLoad) main() {
 	}
 
 	for {
+		if apfl.lfStatus.Pending()&aplLFAbort != 0 {
+			apfl.mu.Lock()
+			apfl.errVal.Store(context.Canceled)
+			apfl.mu.Unlock()
+			return
+		}
 		// Enqueue as many reads as possible.
 		if !apfl.canEnqueue() {
 			panic("main loop invariant failed")
@@ -2070,6 +2104,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 		if apfl.qavail == maxParallel {
 			// We are out of work to do.
 			ev := apfl.lfStatus.Wait()
+			if ev&aplLFAbort != 0 {
+				continue
+			}
 			if ev&aplLFPending != 0 {
 				// We may have raced with MemoryFile.LoadFrom() inserting into
 				// asyncMemoryFileLoad.unloaded.

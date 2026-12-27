@@ -344,7 +344,8 @@ func (k *Kernel) loadMemoryFiles(ctx context.Context, r io.Reader) error {
 //   - Report errors as they occur.
 type AsyncMFLoader struct {
 	// privateMFsChan is used to tell the background goroutine about private
-	// MemoryFiles, once they are known. This channel is written to exactly once.
+	// MemoryFiles, once they are known. It is closed instead if the restore
+	// is abandoned before private MemoryFiles are supplied.
 	privateMFsChan chan privateMFsInfo
 
 	// Error fields are published by WaitGroup completion rather than a mutex:
@@ -390,9 +391,9 @@ func NewAsyncMFLoader(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader
 
 func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, pageLoadOpts pgalloc.AsyncPagesFileLoadOpts) {
 	defer timeline.End()
-	defer pagesMetadata.Close()
 	cu := cleanup.Make(func() {
 		mfl.metadataWg.Done()
+		pagesMetadata.Close()
 		mfl.loadWg.Done()
 	})
 	defer cu.Clean()
@@ -432,7 +433,10 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
 		return
 	}
 	timeline.Reached("waiting for privateMF info")
-	info := <-mfl.privateMFsChan
+	info, ok := <-mfl.privateMFsChan
+	if !ok {
+		return
+	}
 	timeline.Reached("received privateMFs info")
 	log.Infof("Loading metadata for %d private MemoryFiles", len(info.mfmap))
 	if err := loadPrivateMemoryFiles(ctx, pagesMetadata, info.mfmap, info.fsCheckpointed, &opts); err != nil {
@@ -462,6 +466,20 @@ func (mfl *AsyncMFLoader) KickoffPrivate(ctx context.Context, mfmap map[checkpoi
 		mfmap:          mfmap,
 		fsCheckpointed: FSCheckpointedMemoryFilesFromContext(ctx),
 	}
+}
+
+// AbortBeforeKickoff stops page loading and waits for the checkpoint readers to
+// close. It may only be called once, in place of KickoffPrivate. The caller
+// must discard the main MemoryFile after this returns.
+func (mfl *AsyncMFLoader) AbortBeforeKickoff() {
+	close(mfl.privateMFsChan)
+	// Aborting may close the pages reader. Wait for the main MemoryFile's
+	// LoadFrom to finish registering its destination before that can happen.
+	mfl.mainMFStartWg.Wait()
+	if mfl.apfl != nil {
+		mfl.apfl.Abort()
+	}
+	mfl.loadWg.Wait()
 }
 
 // Unthrottle allows page loading to use full I/O parallelism.
