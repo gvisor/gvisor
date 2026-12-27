@@ -15,6 +15,7 @@
 package sandbox
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -165,7 +166,7 @@ func (s *Sandbox) switchCPULimit(from, to cpuPhase) error {
 // run beyond its OCI spec limit.
 func (s *Sandbox) applyAppCPULimit(from cpuPhase) error {
 	if err := s.switchCPULimit(from, cpuPhaseApp); err != nil {
-		return s.DestroyOverCPULimit(err)
+		return KillOverCPULimit(s.ID, err, s.kill)
 	}
 	return nil
 }
@@ -176,22 +177,28 @@ func (s *Sandbox) RestoreAppCPULimit() error {
 	return s.switchCPULimit(cpuPhaseLifecycle, cpuPhaseApp)
 }
 
-// DestroyOverCPULimit stops the sandbox because `err` prevents runsc from
-// keeping its application within its OCI spec CPU limit.
-func (s *Sandbox) DestroyOverCPULimit(err error) error {
-	log.Warningf("[Lifecycle CPU] Destroying sandbox %q: cannot keep it within its CPU limit: %v", s.ID, err)
-	if destroyErr := s.destroy(); destroyErr != nil {
-		return fmt.Errorf("%w; cannot stop the sandbox: %v", err, destroyErr)
+// KillOverCPULimit calls `kill` to kill the process of the sandbox with the given
+// ID because `err` prevents runsc from keeping its application within its OCI
+// spec CPU limit. `kill` must not touch the control socket or the cgroup: if the
+// sandbox was deleted, another one may use the same paths.
+func KillOverCPULimit(id string, err error, kill func() error) error {
+	errs := []error{fmt.Errorf("killing sandbox %q: cannot keep it within its CPU limit: %w", id, err)}
+	log.Warningf("[Lifecycle CPU] %v", errs[0])
+	if err := kill(); err != nil {
+		errs = append(errs, fmt.Errorf("cannot kill the sandbox: %w", err))
 	}
-	return fmt.Errorf("%w; stopped the sandbox", err)
+	return errors.Join(errs...)
 }
 
-// MarkCreated clears Creating and applies the application CPU limit. No-op if
-// Creating is not set.
+// MarkCreated applies the application CPU limit and then clears Creating. No-op
+// if Creating is not set.
 func (s *Sandbox) MarkCreated() error {
 	if !s.Creating {
 		return nil
 	}
+	if err := s.switchCPULimit(cpuPhaseCreation, cpuPhaseApp); err != nil {
+		return err
+	}
 	s.Creating = false
-	return s.switchCPULimit(cpuPhaseCreation, cpuPhaseApp)
+	return nil
 }

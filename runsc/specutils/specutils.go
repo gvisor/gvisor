@@ -861,8 +861,16 @@ func KillProcess(pid int, identity uint64) error {
 		return fmt.Errorf("cannot open pidfd for process %d: %w", pid, err)
 	}
 	defer unix.Close(pidfd)
+	if err := KillPidfd(pidfd); err != nil {
+		return fmt.Errorf("process %d: %w", pid, err)
+	}
+	return nil
+}
+
+// KillPidfd is like KillProcess, for the process that pidfd refers to.
+func KillPidfd(pidfd int) error {
 	if err := unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0); err != nil && err != unix.ESRCH {
-		return fmt.Errorf("cannot kill process %d: %w", pid, err)
+		return fmt.Errorf("cannot kill process: %w", err)
 	}
 	for {
 		// A pidfd becomes readable when the process exits, reaped or not.
@@ -871,7 +879,7 @@ func KillProcess(pid int, identity uint64) error {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("polling pidfd for process %d: %w", pid, err)
+			return fmt.Errorf("polling pidfd: %w", err)
 		}
 		return nil
 	}
