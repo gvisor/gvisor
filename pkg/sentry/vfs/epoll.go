@@ -16,6 +16,7 @@ package vfs
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -47,6 +48,14 @@ type EpollInstance struct {
 	// interest is the set of file descriptors that are registered with the
 	// EpollInstance for monitoring.
 	interest map[epollInterestKey]*epollInterest
+
+	// readyWithTime is the result of FileDescription.ReadyWithTime. It is set
+	// when interest first contains an EpollInstance or a file for which
+	// ReadyWithTime is true, and never reset.
+	//
+	// +checkatomic
+	// +checklocks:interestMu
+	readyWithTime atomicbitops.Bool
 
 	// readyMu protects ready, readySeq, epollInterest.ready, and
 	// epollInterest.epollInterestEntry. ready is analogous to Linux's struct
@@ -306,6 +315,11 @@ func (ep *EpollInstance) AddInterest(file *FileDescription, num int32, event lin
 	file.epolls[epi] = struct{}{}
 	file.epollMu.Unlock()
 
+	// Do not check whether subep watches a file that is ready with time: it can
+	// do so later.
+	if subep != nil || file.opts.ReadyWithTime {
+		ep.readyWithTime.Store(true)
+	}
 	return nil
 }
 

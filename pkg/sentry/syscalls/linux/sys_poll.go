@@ -63,11 +63,30 @@ type pollState struct {
 	waiter waiter.Entry
 }
 
+// pollScan is one check of the readiness of files.
+type pollScan struct {
+	t *kernel.Task
+
+	// expired is true if timer fds that are due have been expired.
+	expired bool
+}
+
+// readiness returns the readiness of file. Events that are due when the scan
+// reaches the first file that depends on the time are included.
+func (s *pollScan) readiness(file *vfs.FileDescription, mask waiter.EventMask) waiter.EventMask {
+	if !s.expired && file.ReadyWithTime() {
+		s.t.Kernel().TimerFDs().Expire()
+		s.expired = true
+	}
+	return file.Readiness(mask)
+}
+
 // initReadiness gets the current ready mask for the file represented by the FD
 // stored in pfd.FD. If a channel is passed in, the waiter entry in "state" is
 // used to register with the file for event notifications. A successful
 // registration leaves a file reference in "state" for releaseState.
-func initReadiness(t *kernel.Task, pfd *linux.PollFD, state *pollState, ch chan struct{}) error {
+func (s *pollScan) initReadiness(pfd *linux.PollFD, state *pollState, ch chan struct{}) error {
+	t := s.t
 	if pfd.FD < 0 {
 		pfd.REvents = 0
 		return nil
@@ -90,7 +109,7 @@ func initReadiness(t *kernel.Task, pfd *linux.PollFD, state *pollState, ch chan 
 		fileCleanup.Release()
 	}
 
-	r := file.Readiness(waiter.EventMaskFromLinux(uint32(pfd.Events)))
+	r := s.readiness(file, waiter.EventMaskFromLinux(uint32(pfd.Events)))
 	pfd.REvents = int16(r.ToLinux()) & pfd.Events
 	return nil
 }
@@ -111,10 +130,11 @@ func releaseState(t *kernel.Task, state []pollState) {
 // pollBlock returns the remaining timeout, which is always 0 on a timeout; and 0 or
 // positive if interrupted by a signal.
 func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.Duration, uintptr, error) {
+	scan := pollScan{t: t}
 	if timeout == 0 {
 		n := uintptr(0)
 		for i := range pfd {
-			if err := initReadiness(t, &pfd[i], nil, nil); err != nil {
+			if err := scan.initReadiness(&pfd[i], nil, nil); err != nil {
 				return timeout, 0, err
 			}
 			if pfd[i].REvents != 0 {
@@ -134,7 +154,7 @@ func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.
 	defer releaseState(t, state)
 	n := uintptr(0)
 	for i := range pfd {
-		if err := initReadiness(t, &pfd[i], &state[i], ch); err != nil {
+		if err := scan.initReadiness(&pfd[i], &state[i], ch); err != nil {
 			return timeout, 0, err
 		}
 		if pfd[i].REvents != 0 {
@@ -145,26 +165,27 @@ func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.
 
 	haveTimeout := timeout >= 0
 
-	for n == 0 {
+	for timedOut := false; n == 0 && !timedOut; {
 		var err error
 		// Wait for a notification.
 		timeout, err = t.BlockWithTimeout(ch, haveTimeout, timeout)
-		if err != nil {
-			if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-				err = nil
-			}
+		timedOut = linuxerr.Equals(linuxerr.ETIMEDOUT, err)
+		if err != nil && !timedOut {
 			return timeout, 0, err
 		}
 
-		// We got notified, count how many files are ready. If none,
-		// then this was a spurious notification, and we just go back
-		// to sleep with the remaining timeout.
+		// We got notified or timed out, count how many files are ready. Events
+		// that happened no later than the timeout must be reported, also if
+		// their notification has not arrived. If no file is ready after a
+		// notification, then it was spurious, and we just go back to sleep with
+		// the remaining timeout.
+		scan := pollScan{t: t}
 		for i := range state {
 			if state[i].file == nil {
 				continue
 			}
 
-			r := state[i].file.Readiness(waiter.EventMaskFromLinux(uint32(pfd[i].Events)))
+			r := scan.readiness(state[i].file, waiter.EventMaskFromLinux(uint32(pfd[i].Events)))
 			rl := int16(r.ToLinux()) & pfd[i].Events
 			if rl != 0 {
 				pfd[i].REvents = rl
