@@ -909,7 +909,7 @@ func (c *Container) Wait() (unix.WaitStatus, error) {
 			if goferPid == 0 {
 				return
 			}
-			// The gofer process could be racily reaped by c.waitForStopped() so
+			// The gofer process could be racily reaped by c.stop() so
 			// ignore ECHILD errors.
 			var status unix.WaitStatus
 			if _, err := unix.Wait4(goferPid, &status, 0, nil); err == nil {
@@ -1665,7 +1665,7 @@ func (c *Container) requireAllowWrite() {
 
 // stop stops the container (for regular containers) or the sandbox (for
 // root containers), and waits for the container or sandbox and the gofer
-// to stop. If any of them doesn't stop before timeout, an error is returned.
+// to stop.
 func (c *Container) stop() error {
 	var parentCgroup cgroup.Cgroup
 
@@ -1685,15 +1685,17 @@ func (c *Container) stop() error {
 	// Try killing gofer if it does not exit with container.
 	if goferPid := c.GoferPid.Load(); goferPid != 0 {
 		log.Debugf("Killing gofer for container, cid: %s, PID: %d", c.ID, goferPid)
-		// The gofer process may have been racily reaped by the goroutine from
-		// c.Wait() so ignore ESRCH errors.
 		if err := specutils.KillProcess(goferPid, c.GoferPidIdentity); err != nil {
-			log.Warningf("Error killing gofer: %v", err)
+			return fmt.Errorf("killing gofer: %w", err)
 		}
-	}
-
-	if err := c.waitForStopped(); err != nil {
-		return err
+		if c.goferIsChild {
+			// Collect the zombie. The goroutine from c.Wait() may have done it
+			// already, so ignore ECHILD errors.
+			if _, err := unix.Wait4(goferPid, nil, 0, nil); err != nil && !errors.Is(err, unix.ECHILD) {
+				return fmt.Errorf("reaping gofer (PID %d): %w", goferPid, err)
+			}
+		}
+		c.GoferPid.Store(0)
 	}
 
 	// Delete container cgroup if any.
@@ -1709,38 +1711,6 @@ func (c *Container) stop() error {
 			return err
 		}
 	}
-	return nil
-}
-
-func (c *Container) waitForStopped() error {
-	goferPid := c.GoferPid.Load()
-	if goferPid == 0 {
-		return nil
-	}
-
-	running, err := c.IsSandboxRunning()
-	if err != nil {
-		return fmt.Errorf("checking if sandbox is running: %w", err)
-	}
-	if running {
-		if err := c.SignalContainer(unix.Signal(0), false); err == nil {
-			return fmt.Errorf("container is still running")
-		}
-	}
-
-	if c.goferIsChild {
-		// The gofer process is a child of the current process, so we can wait it
-		// and collect its zombie. The gofer process could be racily reaped by the
-		// goroutine from c.Wait() so ignore ECHILD errors.
-		if _, err := unix.Wait4(int(goferPid), nil, 0, nil); err != nil && !errors.Is(err, unix.ECHILD) {
-			return fmt.Errorf("error waiting the gofer process: %v", err)
-		}
-	} else {
-		if err := specutils.WaitForNonChildExit(int(goferPid), c.GoferPidIdentity, 5*time.Second); err != nil {
-			return fmt.Errorf("waiting for gofer (PID %d) to exit: %v", goferPid, err)
-		}
-	}
-	c.GoferPid.Store(0)
 	return nil
 }
 

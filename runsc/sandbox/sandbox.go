@@ -2070,8 +2070,7 @@ func (s *Sandbox) IsRootContainer(cid string) bool {
 	return s.ID == cid
 }
 
-// Destroy frees all resources associated with the sandbox. It fails fast and
-// is idempotent.
+// destroy frees all resources associated with the sandbox. It is idempotent.
 func (s *Sandbox) destroy() error {
 	log.Debugf("Destroying sandbox %q", s.ID)
 	// Only delete the control file if it exists.
@@ -2123,11 +2122,6 @@ func isNetgoferProcess(pid int, sandboxID string) bool {
 // that its UDS peer closed and exit on its own, before resorting to SIGKILL.
 const netgoferGracePeriod = 100 * time.Millisecond
 
-// netgoferKillTimeout bounds how long stopNetgofer() waits for netgofer to die
-// after SIGKILL. stopNetgofer() runs on the container deletion path and must
-// not be able to block indefinitely.
-const netgoferKillTimeout = 5 * time.Second
-
 // StopNetgofer stops the netgofer process running alongside the sandbox.
 func (s *Sandbox) StopNetgofer() {
 	s.stopNetgofer()
@@ -2156,14 +2150,16 @@ func (s *Sandbox) stopNetgofer() {
 		s.netgoferMu.Lock()
 		if pid := s.NetgoferPid.Load(); pid == netgoferPid {
 			log.Debugf("Killing netgofer %q PID %d", s.ID, pid)
-			_ = unix.Kill(pid, unix.SIGKILL)
+			// ESRCH means that another waiter reaped netgofer. The reaper then
+			// still closes stopped.
+			if err := unix.Kill(pid, unix.SIGKILL); err != nil && err != unix.ESRCH {
+				s.netgoferMu.Unlock()
+				log.Warningf("Cannot kill netgofer %q PID %d: %v", s.ID, pid, err)
+				return
+			}
 		}
 		s.netgoferMu.Unlock()
-		select {
-		case <-stopped:
-		case <-time.After(netgoferKillTimeout):
-			log.Warningf("Timed out waiting for netgofer %q PID %d to be reaped", s.ID, netgoferPid)
-		}
+		<-stopped
 		return
 	}
 
@@ -2179,9 +2175,8 @@ func (s *Sandbox) stopNetgofer() {
 	if err := specutils.WaitForNonChildExit(netgoferPid, 0, netgoferGracePeriod); err != nil {
 		if isNetgoferProcess(netgoferPid, s.ID) {
 			log.Debugf("Killing netgofer %q PID %d", s.ID, netgoferPid)
-			_ = unix.Kill(netgoferPid, unix.SIGKILL)
-			if err := specutils.WaitForNonChildExit(netgoferPid, 0, netgoferKillTimeout); err != nil {
-				log.Warningf("Timed out waiting for netgofer %q PID %d to exit: %v", s.ID, netgoferPid, err)
+			if err := specutils.KillProcess(netgoferPid, 0); err != nil {
+				log.Warningf("Cannot kill netgofer %q: %v", s.ID, err)
 			}
 		}
 	}

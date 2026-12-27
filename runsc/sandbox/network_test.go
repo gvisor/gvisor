@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -33,6 +35,7 @@ import (
 
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 func ipv4LoopbackPrefix(last byte) netip.Prefix {
@@ -814,6 +817,55 @@ func TestCollectLinksAndRoutes_LoopbackExtraRoutes(t *testing.T) {
 	}
 	if !fdbasedLinksEqual(args.FDBasedLinks, wantFDLinks) {
 		t.Errorf("FDBasedLinks mismatch:\ngot  %+v\nwant %+v", args.FDBasedLinks, wantFDLinks)
+	}
+}
+
+func TestStopNetgoferNonChildKilledAfterGracePeriod(t *testing.T) {
+	s := &Sandbox{ID: "test-sandbox-id"}
+	// stopNetgofer recognizes netgofer by its first and last arguments. After -c
+	// and the commands, the shell accepts any argument.
+	cmd := exec.Command("/bin/sh", "-c", "echo ready; read -r _", s.ID)
+	cmd.Args[0] = "runsc-netgofer"
+	// The shell waits for input until it is killed.
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(errors.Join(err, stdin.Close()))
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting fake netgofer: %v", err)
+	}
+	// The arguments are not visible to other processes until exec completes,
+	// which can be after Start returns.
+	const ready = "ready\n"
+	got := make([]byte, len(ready))
+	if _, err := io.ReadFull(stdout, got); err != nil || string(got) != ready {
+		t.Fatalf("fake netgofer wrote (%q, %v), want (%q, nil)", got, errors.Join(err, cmd.Process.Kill()), ready)
+	}
+	s.NetgoferPid.Store(cmd.Process.Pid)
+
+	s.stopNetgofer()
+
+	if got := s.NetgoferPid.Load(); got != 0 {
+		t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)
+	}
+	running, err := specutils.IsProcessRunning(cmd.Process.Pid, 0)
+	if err != nil {
+		t.Errorf("checking fake netgofer: %v", err)
+	}
+	if running {
+		t.Error("fake netgofer is still running")
+	}
+	// If the shell is still running, this ends it without SIGKILL.
+	if err := stdin.Close(); err != nil {
+		t.Errorf("closing stdin of fake netgofer: %v", err)
+	}
+	err = cmd.Wait()
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.Sys().(syscall.WaitStatus).Signal() != unix.SIGKILL {
+		t.Errorf("fake netgofer: Wait() = %v, want death by SIGKILL", err)
 	}
 }
 
