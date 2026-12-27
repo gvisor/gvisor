@@ -139,6 +139,9 @@ func (eps *transportEndpoints) findEndpointLocked(id TransportEndpointID) *endpo
 // +stateify savable
 type endpointsByNIC struct {
 	// seed is a random secret for a jenkins hash.
+	//
+	// +checklocksignore: The field is immutable; mu protects the endpoint
+	// that the hash selects.
 	seed uint32
 
 	mu endpointsByNICRWMutex `state:"nosave"`
@@ -349,6 +352,7 @@ type multiPortEndpoint struct {
 	netProto   tcpip.NetworkProtocolNumber
 	transProto tcpip.TransportProtocolNumber
 
+	// +checklocks:mu
 	flags ports.FlagCounter
 
 	mu multiPortEndpointRWMutex `state:"nosave"`

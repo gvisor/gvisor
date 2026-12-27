@@ -94,7 +94,9 @@ type testContext struct {
 
 	packetCh chan struct{}
 	mu       sync.Mutex
-	packets  []packetInfo
+
+	// +checklocks:mu
+	packets []packetInfo
 }
 
 func newTestContext(t *testing.T, mtu, bufferSize uint32, addr tcpip.LinkAddress) *testContext {
