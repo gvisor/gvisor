@@ -13,11 +13,15 @@
 // limitations under the License.
 
 #include <asm/prctl.h>
+#include <sched.h>
 #include <setjmp.h>  // IWYU pragma: keep
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
+#include <sys/user.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 
@@ -201,6 +205,86 @@ TEST(ArchPrctlTest, GetSetGS) {
   // Trying to set GS.base to a non-canonical value should return an error.
   ASSERT_THAT(arch_prctl(ARCH_SET_GS, kNonCanonicalGsbase),
               SyscallFailsWithErrno(EPERM));
+}
+
+// Returns true if applications can use wrgsbase, and the kernel keeps track of
+// the base that it sets.
+bool SupportsWrgsbase() {
+  std::string cpuinfo;
+  TEST_CHECK_NO_ERRNO(GetContents("/proc/cpuinfo", &cpuinfo));
+  if (cpuinfo.find(" fsgsbase") == std::string::npos) {
+    return false;
+  }
+  return !IsRunningOnGvisor() || GvisorPlatform() == Platform::kKVM ||
+         GvisorPlatform() == Platform::kSlimVM;
+}
+
+// Tests that system calls save a GS base that was set without one.
+TEST(ArchPrctlTest, WrgsbaseThenGetGS) {
+  SKIP_IF(!SupportsWrgsbase());
+  constexpr uint64_t kBase = 0x12345000;
+  uint64_t got = 0;
+  asm volatile("wrgsbase %0" : : "r"(kBase));
+  const int ret = arch_prctl(ARCH_GET_GS, reinterpret_cast<uintptr_t>(&got));
+  asm volatile("wrgsbase %0" : : "r"(uint64_t{0}));
+  ASSERT_THAT(ret, SyscallSucceeds());
+  EXPECT_EQ(got, kBase);
+}
+
+// Tests that exceptions save a GS base that was set without a system call.
+TEST(ArchPrctlTest, WrgsbaseThenException) {
+  SKIP_IF(!SupportsWrgsbase());
+  constexpr uint64_t kBase = 0x12345000;
+  const pid_t child = fork();
+  if (child == 0) {
+    TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+    asm volatile(
+        "wrgsbase %0\n"
+        "int3\n"
+        :
+        : "r"(kBase));
+    _exit(1);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  const auto kill_child = Cleanup([child] {
+    EXPECT_THAT(kill(child, SIGKILL), SyscallSucceeds());
+    EXPECT_THAT(RetryEINTR(waitpid)(child, nullptr, 0),
+                SyscallSucceedsWithValue(child));
+  });
+
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP)
+      << "status " << status;
+  struct user_regs_struct regs;
+  ASSERT_THAT(ptrace(PTRACE_GETREGS, child, nullptr, &regs), SyscallSucceeds());
+  EXPECT_EQ(regs.gs_base, kBase);
+}
+
+// Tests that a GS base that was set without a system call doesn't reach other
+// threads.
+TEST(ArchPrctlTest, WrgsbaseIsPerThread) {
+  SKIP_IF(!SupportsWrgsbase());
+
+  std::vector<std::unique_ptr<ScopedThread>> threads;
+  for (uint64_t id = 0; id < 32; id++) {
+    // Even threads always keep the initial base.
+    threads.push_back(std::make_unique<ScopedThread>([id] {
+      uint64_t want = 0;
+      for (uint64_t i = 0; i < 20000; i++) {
+        uint64_t got;
+        asm volatile("rdgsbase %0" : "=r"(got));
+        ASSERT_EQ(got, want) << "thread " << id << ", iteration " << i;
+        if (id % 2 == 1) {
+          want = i % 2 == 0 ? id << 12 : 0;
+          asm volatile("wrgsbase %0" : : "r"(want));
+        }
+        ASSERT_THAT(sched_yield(), SyscallSucceeds());
+      }
+      asm volatile("wrgsbase %0" : : "r"(0ull));
+    }));
+  }
 }
 
 // Tests that ARCH_SET_GS and ARCH_GET_GS manage per-thread state independently,
