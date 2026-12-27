@@ -1,0 +1,65 @@
+# Puts the Bazel disk cache of the workflow in the caches of the repository.
+#
+# Only pushes to the default branch save, and they never restore: nothing that
+# they publish depends on a cache. All other runs, such as pull requests, restore
+# and never save.
+#
+# A repository has 10 GB for all its caches [1]. Above that, GitHub evicts the
+# least recently used ones. A cache for each commit or pull request would evict
+# those of the default branch, the only ones that all pull requests can read.
+#
+# [1]: https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#usage-limits-and-eviction-policy
+name: Set up Bazel
+description: Use a cached disk cache in native and Docker-wrapped builds.
+inputs:
+  extra-path:
+    description: More paths to put in the cache of the workflow.
+    default: ""
+runs:
+  using: composite
+  steps:
+  # The key has no job name: a workflow must have at most one job that saves for
+  # each architecture. Then the jobs that restore can have other names.
+  #
+  # The event is part of SAVE because pull_request_target also runs on the
+  # default branch.
+  - id: cache
+    shell: bash
+    env:
+      PREFIX: bazel-${{ github.workflow }}-${{ runner.os }}-${{ runner.arch }}-
+      SAVE: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    run: |
+      {
+        echo "prefix=${PREFIX}"
+        echo "key=${PREFIX}$(date --utc +%F)"
+        echo "save=${SAVE}"
+      } >>"${GITHUB_OUTPUT}"
+  # With lookup-only, this step restores nothing. The first successful push of
+  # the day saves what its build used; the later ones find the key and do not
+  # save. Because each build starts empty, the size of a cache is limited.
+  - if: steps.cache.outputs.save == 'true'
+    uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    with:
+      path: |
+        ~/.cache/bazel/disk
+        ${{ inputs.extra-path }}
+      key: ${{ steps.cache.outputs.key }}
+      lookup-only: true
+  - if: steps.cache.outputs.save != 'true'
+    uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    with:
+      path: |
+        ~/.cache/bazel/disk
+        ${{ inputs.extra-path }}
+      key: ${{ steps.cache.outputs.key }}
+      restore-keys: ${{ steps.cache.outputs.prefix }}
+  # LINT.IfChange
+
+  # tools/bazel.mk mounts ~/.cache/bazel in the build container, but not
+  # ~/.bazelrc: it reads BAZEL_REMOTE_CACHE.
+  - shell: bash
+    run: |
+      flag="--disk_cache=${HOME}/.cache/bazel/disk"
+      echo "build ${flag}" >>"${HOME}/.bazelrc"
+      echo "BAZEL_REMOTE_CACHE=${flag}" >>"${GITHUB_ENV}"
+  # LINT.ThenChange(../../../tools/bazel.mk)

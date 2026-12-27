@@ -118,7 +118,9 @@ GOMODCACHE ?=
 ##
 STARTUP_OPTIONS    :=
 BAZEL_OPTIONS      ?=
+# LINT.IfChange
 BAZEL_REMOTE_CACHE ?=
+# LINT.ThenChange(../.github/actions/setup-bazel/action.yml)
 BAZEL              := bazel $(STARTUP_OPTIONS)
 BASE_OPTIONS       := --color=no --curses=no $(BAZEL_REMOTE_CACHE)
 BAZEL_TEST_OUTPUT  ?= errors

@@ -33,15 +33,32 @@ jobs:
             "$STATUSES_URL"
       env:
         STATUSES_URL: ${{ github.event.pull_request.statuses_url }}
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - &checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0
         persist-credentials: false
-    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+    - &setup-go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: 'go.mod'
-    - run: tools/go_branch.sh
-    - run: git checkout go && git clean -xf . && go build ./...
+        # Its cache saves 0.5 GB for each pull request whose go.mod differs from
+        # the one of the default branch.
+        cache: false
+    - &setup-bazel
+      uses: ./.github/actions/setup-bazel
+      with:
+        extra-path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+    - &go-branch
+      run: tools/go_branch.sh
+    # The go branch does not have .github/actions, which the post step of
+    # setup-bazel needs. Thus it is not checked out in the workspace.
+    - &go-build
+      run: |
+        git worktree add --detach "${RUNNER_TEMP}/go-build" refs/heads/go
+        go -C "${RUNNER_TEMP}/go-build" build ./...
     - if: ${{ success() }}
       run: |
         jq -nc '{"state": "success", "context": "go tests"}' | \
@@ -67,15 +84,11 @@ jobs:
     permissions:
       contents: read
     steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        fetch-depth: 0
-        persist-credentials: false
-    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version-file: 'go.mod'
-    - run: tools/go_branch.sh
-    - run: git checkout go && git clean -xf . && go build ./...
+    - *checkout
+    - *setup-go
+    - *setup-bazel
+    - *go-branch
+    - *go-build
     # The commits of the Go branch that are not in the repository.
     - run: git bundle create "${RUNNER_TEMP}/go.bundle" refs/remotes/origin/go..refs/heads/go
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

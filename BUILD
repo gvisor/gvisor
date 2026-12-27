@@ -158,9 +158,9 @@ native_test(
         "-shellcheck=",
         "-pyflakes=",
     ] + ['"$(rootpath %s)"' % workflow for workflow in GITHUB_WORKFLOWS],
-    # These optional configuration files may be absent.
+    # The configuration files in the second glob are optional.
     # buildifier: disable=constant-glob
-    data = GITHUB_WORKFLOWS + [":actionlint_project_marker"] + glob(
+    data = GITHUB_WORKFLOWS + [":actionlint_project_marker"] + glob([".github/actions/*/action.yml"]) + glob(
         [
             ".github/actionlint.yaml",
             ".github/actionlint.yml",
