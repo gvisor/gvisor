@@ -19,6 +19,7 @@
 #include "gtest/gtest.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/cleanup.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -41,6 +42,10 @@ TEST(GetcpuTest, IsValidCpu) {
   cpu_set_t orig_set;
   ASSERT_THAT(sched_getaffinity(getpid(), sizeof(orig_set), &orig_set),
               SyscallSucceeds());
+  const Cleanup restore_mask([&orig_set] {
+    EXPECT_THAT(sched_setaffinity(getpid(), sizeof(orig_set), &orig_set),
+                SyscallSucceeds());
+  });
   for (int i = 0; i < num_cpus; i++) {
     if (CPU_ISSET(i, &orig_set) == 0) continue;
     cpu_set_t set = {};

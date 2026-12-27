@@ -53,6 +53,15 @@ class AffinityTest : public ::testing::Test {
     EXPECT_GT(CPU_COUNT(&mask_), 1);
     EXPECT_GT(cpuset_size_, 0);
     EXPECT_LE(cpuset_size_, sizeof(cpu_set_t));
+    initial_mask_ = mask_;
+  }
+
+  void TearDown() override {
+    // All tests run in the same thread, so the mask that a test sets would also
+    // apply to the tests after it.
+    EXPECT_THAT(
+        sched_setaffinity(/*pid=*/0, sizeof(initial_mask_), &initial_mask_),
+        SyscallSucceeds());
   }
 
   static PosixError ClearLowestBit(cpu_set_t* mask, size_t cpus) {
@@ -68,9 +77,12 @@ class AffinityTest : public ::testing::Test {
 
   PosixError ClearLowestBit() { return ClearLowestBit(&mask_, CPU_SETSIZE); }
 
-  // Stores the initial cpu mask for this process.
+  // The mask of this thread at the start of the test. Tests can change it.
   cpu_set_t mask_ = {};
   int cpuset_size_ = 0;
+
+ private:
+  cpu_set_t initial_mask_ = {};
 };
 
 // sched_getaffinity(2) is implemented.
