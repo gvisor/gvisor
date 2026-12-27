@@ -37,6 +37,7 @@
 #include "gtest/gtest.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -386,10 +387,16 @@ TEST_F(ForkTest, SigAltStack) {
 TEST_F(ForkTest, Affinity) {
   // sched_setaffinity is a no-op on platform/KVM.
   SKIP_IF(GvisorPlatform() == Platform::kKVM);
-  // Make a non-default cpumask.
-  cpu_set_t parent_mask;
-  EXPECT_THAT(sched_getaffinity(/*pid=*/0, sizeof(cpu_set_t), &parent_mask),
+  cpu_set_t initial_mask;
+  ASSERT_THAT(sched_getaffinity(/*pid=*/0, sizeof(initial_mask), &initial_mask),
               SyscallSucceeds());
+  const Cleanup restore_mask([&initial_mask] {
+    EXPECT_THAT(
+        sched_setaffinity(/*pid=*/0, sizeof(initial_mask), &initial_mask),
+        SyscallSucceeds());
+  });
+  // Make a non-default cpumask.
+  cpu_set_t parent_mask = initial_mask;
   // Knock out the lowest bit.
   for (unsigned int n = 0; n < CPU_SETSIZE; n++) {
     if (CPU_ISSET(n, &parent_mask)) {
