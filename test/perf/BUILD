@@ -33,6 +33,11 @@ syscall_test(
 
 syscall_test(
     perf = True,
+    test = "//test/perf/linux:timerfd_benchmark",
+)
+
+syscall_test(
+    perf = True,
     test = "//test/perf/linux:select_benchmark",
 )
 

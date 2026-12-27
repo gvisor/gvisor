@@ -156,6 +156,10 @@ type FileDescriptionOptions struct {
 	// Currently, the only difference for special files is that they can be
 	// opened for writing through read-only mounts.
 	SpecialFile bool
+
+	// If ReadyWithTime is true, the file can become ready because time passed,
+	// and its waiters may be notified late. See FileDescription.ReadyWithTime.
+	ReadyWithTime bool
 }
 
 // FileCreationFlags are the set of flags passed to FileDescription.Init() but
@@ -195,6 +199,17 @@ func (fd *FileDescription) Init(impl FileDescriptionImpl, flags uint32, creds *a
 	fd.impl = impl
 	mnt.vfs.numFiles.Add(1)
 	return nil
+}
+
+// ReadyWithTime returns true if fd can become ready because time passed, or if
+// fd is an EpollInstance that watches such a file, also through other
+// EpollInstances. The caller then has to expire timers before it checks the
+// readiness of fd, to see events up to the current time.
+func (fd *FileDescription) ReadyWithTime() bool {
+	if ep, ok := fd.impl.(*EpollInstance); ok {
+		return ep.readyWithTime.Load()
+	}
+	return fd.opts.ReadyWithTime
 }
 
 // NumFiles returns the number of live file descriptions, as reported in the

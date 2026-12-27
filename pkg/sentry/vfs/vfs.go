@@ -34,7 +34,8 @@
 //
 // Locking Dentry.mu in multiple Dentries requires holding
 // VirtualFilesystem.mountMu. Locking EpollInstance.interestMu in multiple
-// EpollInstances requires holding epollCycleMu.
+// EpollInstances requires holding epollCycleMu. readyWithTimeMu is locked after
+// EpollInstance.interestMu and before FileDescription.epollMu.
 package vfs
 
 import (

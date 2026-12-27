@@ -16,6 +16,7 @@ package vfs
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -26,6 +27,9 @@ import (
 // epollCycleMu serializes attempts to register EpollInstances with other
 // EpollInstances in order to check for cycles.
 var epollCycleMu sync.Mutex
+
+// readyWithTimeMu serializes changes of EpollInstance.readyWithTime.
+var readyWithTimeMu sync.Mutex
 
 // EpollInstance represents an epoll instance, as described by epoll(7).
 //
@@ -47,6 +51,14 @@ type EpollInstance struct {
 	// interest is the set of file descriptors that are registered with the
 	// EpollInstance for monitoring.
 	interest map[epollInterestKey]*epollInterest
+
+	// readyWithTime is the result of FileDescription.ReadyWithTime. It is set
+	// together with that of all EpollInstances that watch this one, and never
+	// reset.
+	//
+	// +checkatomic
+	// +checklocks:readyWithTimeMu
+	readyWithTime atomicbitops.Bool
 
 	// readyMu protects ready, readySeq, epollInterest.ready, and
 	// epollInterest.epollInterestEntry. ready is analogous to Linux's struct
@@ -306,7 +318,37 @@ func (ep *EpollInstance) AddInterest(file *FileDescription, num int32, event lin
 	file.epolls[epi] = struct{}{}
 	file.epollMu.Unlock()
 
+	if subep != nil || file.opts.ReadyWithTime {
+		// If readyWithTime of subep is set later, epi is already in file.epolls,
+		// so that this also reaches ep.
+		readyWithTimeMu.Lock()
+		defer readyWithTimeMu.Unlock()
+		if file.ReadyWithTime() {
+			ep.setReadyWithTimeLocked()
+		}
+	}
 	return nil
+}
+
+// setReadyWithTimeLocked sets readyWithTime for ep and all EpollInstances that
+// watch ep.
+//
+// +checklocks:readyWithTimeMu
+func (ep *EpollInstance) setReadyWithTimeLocked() {
+	// This is not recursive, because the number of levels above ep is not
+	// limited.
+	for eps := []*EpollInstance{ep}; len(eps) != 0; {
+		ep := eps[len(eps)-1]
+		eps = eps[:len(eps)-1]
+		if ep.readyWithTime.Swap(true) {
+			continue
+		}
+		ep.vfsfd.epollMu.Lock()
+		for epi := range ep.vfsfd.epolls {
+			eps = append(eps, epi.epoll)
+		}
+		ep.vfsfd.epollMu.Unlock()
+	}
 }
 
 func (ep *EpollInstance) mightPoll(ep2 *EpollInstance) bool {
