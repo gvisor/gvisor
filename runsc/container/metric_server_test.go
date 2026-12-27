@@ -16,11 +16,14 @@ package container
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -791,13 +794,29 @@ func TestMetricServerToleratesNoRootDirectory(t *testing.T) {
 	if err := os.RemoveAll(te.sleepConf.RootDir); err != nil {
 		t.Fatalf("cannot remove root directory %q: %v", te.sleepConf.RootDir, err)
 	}
-	shortCtx, shortCtxCancel := context.WithTimeout(te.testCtx, time.Second)
-	defer shortCtxCancel()
-	if err := te.client.SpawnServer(shortCtx, te.sleepConf, append([]string{"--allow-unknown-root=false"}, te.serverExtraArgs...)...); err == nil {
-		t.Fatalf("Metric server was successfully able to be spawned despite a non-existent root directory")
+	err := te.client.SpawnServer(te.testCtx, te.sleepConf, append([]string{"--allow-unknown-root=false"}, te.serverExtraArgs...)...)
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || !exitErr.Exited() {
+		t.Fatalf("SpawnServer with a non-existent root directory: got error %v, want the exit status of the server", err)
 	}
 	if err := te.client.SpawnServer(te.testCtx, te.sleepConf, append([]string{"--allow-unknown-root=true"}, te.serverExtraArgs...)...); err != nil {
 		t.Errorf("Metric server was not able to be spawned despite being configured to tolerate a non-existent root directory: %v", err)
+	}
+}
+
+// TestMetricServerKilledIfUnhealthy checks that SpawnServer leaves no process
+// behind if it does not get a successful health check.
+func TestMetricServerKilledIfUnhealthy(t *testing.T) {
+	te, cleanup := setupMetrics(t, false /* forceTempUDS */)
+	defer cleanup()
+	if err := te.client.ShutdownServer(te.testCtx); err != nil {
+		t.Fatalf("Cannot stop metric server: %v", err)
+	}
+	ctx, cancel := context.WithCancel(te.testCtx)
+	cancel()
+	err := te.client.SpawnServer(ctx, te.sleepConf, te.serverExtraArgs...)
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	if !ok || exitErr.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("SpawnServer with a canceled context: got error %v, want the server to be killed", err)
 	}
 }
 
