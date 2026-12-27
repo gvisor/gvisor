@@ -54,9 +54,13 @@ var (
 
 // +stateify savable
 type tpuproxy struct {
-	mu      sync.Mutex                           `state:"nosave"`
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
 	openFDs map[vfs.FileDescriptionImpl]struct{} `state:"nosave"`
 	// devices maps guest VFIO group numbers to their registered tpuDevice.
+	//
+	// +checklocks:mu
 	devices map[uint32]*tpuDevice
 }
 
@@ -95,7 +99,11 @@ type tpuDevice struct {
 	mu sync.Mutex `state:"nosave"`
 
 	// minor is the device minor number.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	minor uint32
+
 	// num is the guest device number in the dev filesystem (e.g. /dev/vfio/0).
 	num uint32
 	// hostNum is the host VFIO group number backing this device. It starts equal

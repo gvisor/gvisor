@@ -92,14 +92,20 @@ type context struct {
 	// If lastFaultSP is non-nil, the last context switch was due to a fault
 	// received while executing lastFaultSP. Only context.Switch may set
 	// lastFaultSP to a non-nil value.
+	//
+	// +checklocks:mu
 	lastFaultSP *subprocess
 
 	// lastFaultAddr is the last faulting address; this is only meaningful if
 	// lastFaultSP is non-nil.
+	//
+	// +checklocks:mu
 	lastFaultAddr hostarch.Addr
 
 	// lastFaultIP is the address of the last faulting instruction;
 	// this is also only meaningful if lastFaultSP is non-nil.
+	//
+	// +checklocks:mu
 	lastFaultIP hostarch.Addr
 }
 

@@ -219,7 +219,7 @@ func (nvp *nvproxy) getClientsWithLock(ctx context.Context, clientH1, clientH2 n
 			client2.objsMu.Unlock()
 		}
 	}
-	if client1.released || client2.released {
+	if client1.released || client2.released { // +checklocksignore: each branch above locks both clients.
 		ctx.Warningf("nvproxy: client %v or %v is already released", client1.handle, client2.handle)
 		unlock()
 		return nil, nil, nil
@@ -233,7 +233,7 @@ func (nvp *nvproxy) getClientsWithLock(ctx context.Context, clientH1, clientH2 n
 // Compare
 // src/nvidia/src/libraries/resserv/src/rs_server.c:serverFreeResourceTree().
 //
-// Precondition: client.objsMu must be locked.
+// +checklocks:client.objsMu
 func (nvp *nvproxy) objFree(ctx context.Context, client *rootClient, h nvgpu.Handle) []func() {
 	// Check for recursive calls to objFree() (via objectImpl.Release()).
 	// serverFreeResourceTree() permits this; we currently don't for
@@ -275,7 +275,7 @@ func (nvp *nvproxy) objFree(ctx context.Context, client *rootClient, h nvgpu.Han
 	return deferReleases
 }
 
-// Precondition: c.objsMu must be locked.
+// +checklocks:c.objsMu
 func (c *rootClient) prependFreedLockedRecursive(o *object) {
 	if _, ok := c.objsFreeSet[o]; ok {
 		// o is already on the free list; move it to the front so that it
@@ -364,11 +364,20 @@ type rootClient struct {
 	object
 
 	objsMu objsMutex `state:"nosave"`
-	// These fields are protected by objsMu.
-	objsFreeList objectFreeList       `state:"nosave"`
-	objsFreeSet  map[*object]struct{} `state:"nosave"`
-	resources    map[nvgpu.Handle]*object
-	released     bool
+
+	// +checklocks:objsMu
+	objsFreeList objectFreeList `state:"nosave"`
+
+	// +checklocks:objsMu
+	objsFreeSet map[*object]struct{} `state:"nosave"`
+
+	// resources is protected by objsMu. It has no annotation: most users lock
+	// objsMu with getClientWithLock, which returns the unlock function, and
+	// checklocks cannot follow that.
+	resources map[nvgpu.Handle]*object
+
+	// +checklocks:objsMu
+	released bool
 
 	params capturedRmAllocParams
 }
@@ -382,7 +391,7 @@ func newRootClient[Params any](fd *frontendFD, ioctlParams *nvgpu.NVOS64_PARAMET
 
 // Release implements objectImpl.Release.
 func (c *rootClient) Release(ctx context.Context) func() {
-	c.released = true
+	c.released = true // +checklocksignore: objFree is called with c.objsMu locked.
 	c.nvp.clientsMu.Lock()
 	defer c.nvp.clientsMu.Unlock()
 	delete(c.params.fd.clients, c)
