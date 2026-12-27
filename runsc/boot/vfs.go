@@ -1501,21 +1501,6 @@ func (c *containerMounter) getSharedMount(ctx context.Context, spec *specs.Spec,
 	return sharedMount, nil
 }
 
-// setupCgroup2 initializes sandbox-wide cgroup2 state: an internal mount of
-// the cgroup2fs singleton used to manage per-container cgroups, the
-// system-wide nsdelegate flag, and controller enablement for per-container
-// child cgroups.
-//
-// +checklocks:l.mu
-func (l *Loader) setupCgroup2() error {
-	cg2Mount, err := cgroup2fs.InitHierarchy(l.k.SupervisorContext(), l.k)
-	if err != nil {
-		return err
-	}
-	l.cgroup2Mount = cg2Mount
-	return nil
-}
-
 func specHasCgroupMount(spec *specs.Spec) bool {
 	for _, m := range spec.Mounts {
 		if m.Type == cgroupfs.Name || m.Type == cgroup2fs.Name {
@@ -1547,11 +1532,18 @@ func (l *Loader) setupContainerCgroup2(info *containerInfo) (func(), error) {
 	)
 
 	if specHasCgroupMount(info.spec) {
-		root := vfs.MakeVirtualDentry(l.cgroup2Mount, l.cgroup2Mount.Root())
+		cg2Mount := cgroup2fs.NewInternalMount(l.k)
+		defer cg2Mount.DecRef(ctx)
+		root := vfs.MakeVirtualDentry(cg2Mount, cg2Mount.Root())
 		pop := vfs.PathOperation{
 			Root:  root,
 			Start: root,
 			Path:  fspath.Parse(info.cid),
+		}
+		// A container keeps its cgroup if a restore changes its ID, so the
+		// cgroup with this ID can belong to another container.
+		if err := l.k.SetContainerCgroup2Path(info.cid, info.cid); err != nil {
+			return nil, fmt.Errorf("container ID %q is in use: %w", info.cid, err)
 		}
 		// EEXIST is tolerated to allow container ID reuse after a destroy that
 		// could not remove the cgroup.
@@ -1633,17 +1625,20 @@ func (l *Loader) findCgroupNamespace(path string) *kernel.CgroupNamespace {
 // destroyed container's cgroup, including any sub-cgroups the container
 // created. It may legitimately fail, e.g. if another container migrated a
 // task into the subtree.
-//
-// +checklocks:l.mu
 func (l *Loader) removeContainerCgroup2(cid string) {
-	if l.cgroup2Mount == nil {
+	path, ok := l.k.TakeContainerCgroup2Path(cid)
+	if !ok {
+		// The container did not start, or it has no cgroup of its own. If a
+		// restore failed, the kernel can have no cgroup2 filesystem.
 		return
 	}
 	ctx := l.k.SupervisorContext()
 	creds := auth.NewRootCredentials(l.k.RootUserNamespace())
-	root := vfs.MakeVirtualDentry(l.cgroup2Mount, l.cgroup2Mount.Root())
-	if err := l.removeCgroup2Subtree(ctx, creds, root, cid); err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
-		log.Warningf("Failed to remove cgroup of container %q: %v", cid, err)
+	cg2Mount := cgroup2fs.NewInternalMount(l.k)
+	defer cg2Mount.DecRef(ctx)
+	root := vfs.MakeVirtualDentry(cg2Mount, cg2Mount.Root())
+	if err := l.removeCgroup2Subtree(ctx, creds, root, path); err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
+		log.Warningf("Failed to remove cgroup %q of container %q: %v", path, cid, err)
 	}
 }
 
