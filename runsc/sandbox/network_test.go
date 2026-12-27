@@ -33,6 +33,8 @@ import (
 
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/sandbox/sandboxtest"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 func ipv4LoopbackPrefix(last byte) netip.Prefix {
@@ -814,6 +816,21 @@ func TestCollectLinksAndRoutes_LoopbackExtraRoutes(t *testing.T) {
 	}
 	if !fdbasedLinksEqual(args.FDBasedLinks, wantFDLinks) {
 		t.Errorf("FDBasedLinks mismatch:\ngot  %+v\nwant %+v", args.FDBasedLinks, wantFDLinks)
+	}
+}
+
+func TestStopNetgoferNonChildKilledAfterGracePeriod(t *testing.T) {
+	s := &Sandbox{ID: "test-sandbox-id"}
+	pid := sandboxtest.StartNetgofer(t, s.ID)
+	s.NetgoferPid.Store(pid)
+
+	s.stopNetgofer()
+
+	if got := s.NetgoferPid.Load(); got != 0 {
+		t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)
+	}
+	if running, err := specutils.IsProcessRunning(pid, 0); err != nil || running {
+		t.Errorf("fake netgofer running = (%t, %v), want (false, nil)", running, err)
 	}
 }
 
