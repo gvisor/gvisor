@@ -83,7 +83,7 @@ func (r *fuseInitRes) SizeBytes() int {
 
 // Ordinary requests have even IDs, while interrupts IDs are odd.
 // Used to increment the unique ID for each FUSE request.
-var reqIDStep uint64 = 2
+const reqIDStep linux.FUSEOpID = 2
 
 // Request represents a FUSE operation request that hasn't been sent to the
 // server yet.
@@ -131,7 +131,7 @@ func newInterruptRequest(unique linux.FUSEOpID) *Request {
 func (conn *connection) NewRequest(creds *auth.Credentials, pid uint32, ino uint64, opcode linux.FUSEOpcode, payload marshal.Marshallable) *Request {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	conn.nextOpID += linux.FUSEOpID(reqIDStep)
+	conn.nextOpID += reqIDStep
 
 	hdr := linux.FUSEHeaderIn{
 		Len:    linux.SizeOfFUSEHeaderIn + uint32(payload.SizeBytes()),

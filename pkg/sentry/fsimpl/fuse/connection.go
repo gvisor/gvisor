@@ -265,10 +265,15 @@ type connection struct {
 	// maxActiveRequests specifies the maximum number of active requests that can
 	// exist at any time. Any further requests will block when trying to CAll
 	// the server.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	maxActiveRequests uint64
 
 	// minor version of the FUSE protocol.
 	// Negotiated and only set in INIT.
+	//
+	// +checklocks:mu
 	minor uint32
 
 	// atomicOTrunc is true when FUSE does not send a separate SETATTR request
@@ -278,11 +283,15 @@ type connection struct {
 
 	// asyncRead if read pages asynchronously.
 	// Negotiated and only set in INIT.
+	//
+	// +checklocks:mu
 	asyncRead bool
 
 	// writebackCache is true for write-back cache policy,
 	// false for write-through policy.
 	// Negotiated and only set in INIT.
+	//
+	// +checklocks:mu
 	writebackCache bool
 
 	// bigWrites if doing multi-page cached writes.
@@ -291,6 +300,8 @@ type connection struct {
 
 	// dontMask if filesystem does not apply umask to creation modes.
 	// Negotiated in INIT.
+	//
+	// +checklocks:mu
 	dontMask bool
 
 	// noAccess records an ENOSYS reply to FUSE_ACCESS. Permission checks on

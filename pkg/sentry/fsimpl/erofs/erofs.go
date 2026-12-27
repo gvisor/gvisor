@@ -113,6 +113,9 @@ type filesystem struct {
 	cachedDentries dentryList
 	// +checklocks:cacheMu
 	cachedDentriesLen uint64
+
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	maxCachedDentries uint64
 
 	// released is nonzero once filesystem.Release has been called.
@@ -501,8 +504,9 @@ type dentry struct {
 	// cachingMu serializes this dentry's caching and eviction decisions.
 	cachingMu sync.Mutex `state:"nosave"`
 
-	// cached indicates whether this dentry is on fs.cachedDentries. It is
-	// protected by cachingMu.
+	// cached indicates whether this dentry is on fs.cachedDentries.
+	//
+	// +checklocks:cachingMu
 	cached bool
 
 	dentryEntry
