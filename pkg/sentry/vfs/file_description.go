@@ -152,6 +152,12 @@ type FileDescriptionOptions struct {
 	// If DenySpliceIn is true, splice into descriptor isn't allowed.
 	DenySpliceIn bool
 
+	// If SyncAIOFsync is true, io_submit(2) performs fsync and fdatasync
+	// requests on the file description itself, on the goroutine of the
+	// submitting task. If one returns a restart error, io_submit(2) does not
+	// count the request as submitted.
+	SyncAIOFsync bool
+
 	// If SpecialFile is true, this file description is for a special file.
 	// Currently, the only difference for special files is that they can be
 	// opened for writing through read-only mounts.
@@ -376,6 +382,11 @@ type SyncOptions struct {
 	// DataOnly indicates that only file data (and necessary metadata to read data)
 	// needs to be synced, equivalent to fdatasync(2).
 	DataOnly bool
+
+	// WritebackOnly indicates that only cached data needs to be written back, as
+	// for sync_file_range(2). The written data does not need to be durable, but
+	// implementations may do a full sync.
+	WritebackOnly bool
 }
 
 // FileDescriptionImpl contains implementation details for an FileDescription.
@@ -802,12 +813,17 @@ func (fd *FileDescription) Seek(ctx context.Context, offset int64, whence int32)
 
 // Sync has the semantics of fsync(2).
 func (fd *FileDescription) Sync(ctx context.Context) error {
-	return fd.impl.Sync(ctx, SyncOptions{DataOnly: false})
+	return fd.SyncWithOptions(ctx, SyncOptions{})
 }
 
 // SyncData has the semantics of fdatasync(2).
 func (fd *FileDescription) SyncData(ctx context.Context) error {
-	return fd.impl.Sync(ctx, SyncOptions{DataOnly: true})
+	return fd.SyncWithOptions(ctx, SyncOptions{DataOnly: true})
+}
+
+// SyncWithOptions has the semantics of fsync(2), modified by opts.
+func (fd *FileDescription) SyncWithOptions(ctx context.Context, opts SyncOptions) error {
+	return fd.impl.Sync(ctx, opts)
 }
 
 // ConfigureMMap mutates opts to implement mmap(2) for the file represented by

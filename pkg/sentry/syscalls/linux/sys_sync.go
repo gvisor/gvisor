@@ -19,6 +19,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
 // Sync implements Linux syscall sync(2).
@@ -100,12 +101,14 @@ func SyncFileRange(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (u
 	//		correctness, we would have to perform a write-out every time WAIT_BEFORE
 	//		was used, but this would be much more expensive than expected if there
 	//		were no write-out operations in progress.
-	//	- Whenever WAIT_AFTER is used, we sync the file.
+	//	- Whenever WAIT_AFTER is used, we sync the file, except on filesystems
+	//		that implement SyncOptions.WritebackOnly.
 	//	- Ignore WRITE. If this flag is used with WAIT_AFTER, then the file will
-	//		be synced anyway. If this flag is used without WAIT_AFTER, then it is
-	//		safe (and less expensive) to do nothing, because the syscall will not
-	//		wait for the write-out to complete--we only need to make sure that the
-	//		next time WAIT_BEFORE or WAIT_AFTER are used, the write-out completes.
+	//		be written back anyway. If this flag is used without WAIT_AFTER, then
+	//		it is safe (and less expensive) to do nothing, because the syscall will
+	//		not wait for the write-out to complete--we only need to make sure that
+	//		the next time WAIT_BEFORE or WAIT_AFTER are used, the write-out
+	//		completes.
 	//	- According to fs/sync.c, WAIT_BEFORE|WAIT_AFTER "will detect any I/O
 	//		errors or ENOSPC conditions and will return those to the caller, after
 	//		clearing the EIO and ENOSPC flags in the address_space." We don't do
@@ -118,7 +121,7 @@ func SyncFileRange(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (u
 	}
 
 	if flags&linux.SYNC_FILE_RANGE_WAIT_AFTER != 0 {
-		if err := file.Sync(t); err != nil {
+		if err := file.SyncWithOptions(t, vfs.SyncOptions{WritebackOnly: true}); err != nil {
 			return 0, nil, linuxerr.ConvertIntr(err, linuxerr.ERESTARTSYS)
 		}
 	}
