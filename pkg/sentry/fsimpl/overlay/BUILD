@@ -12,7 +12,7 @@ licenses(["notice"])
 # (stackDepth == 2), so outer locks ("d2") precede inner locks ("d1"). Within a
 # single overlay mount, dir_mutex further distinguishes multiple directory
 # dentries locked simultaneously during rename and directory copy-up
-# ("dK" -> "dKnew" -> "dKreplaced" -> "dKchild").
+# ("dK" -> "dKnew" -> "dKreplaced" -> "dKrenamed" -> "dKchild").
 
 declare_rwmutex(
     name = "ancestry_rwmutex",
@@ -25,14 +25,18 @@ declare_mutex(
     name = "dir_mutex",
     out = "dir_mutex.go",
     nested_lock_names = [
-        "d1",
-        "d1new",
-        "d1replaced",
-        "d1child",
-        "d2",
-        "d2new",
-        "d2replaced",
-        "d2child",
+        depth + role
+        for depth in [
+            "d1",
+            "d2",
+        ]
+        for role in [
+            "",
+            "new",
+            "replaced",
+            "renamed",
+            "child",
+        ]
     ],
     package = "overlay",
     prefix = "dir",

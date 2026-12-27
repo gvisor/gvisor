@@ -1424,16 +1424,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 
 	// renamed and oldParent need to be copied-up before they're renamed on the
-	// upper layer.
-	if err := renamed.copyUpLocked(ctx); err != nil {
+	// upper layer. If renamed is a directory, so do all of its descendants.
+	if err := renamed.copyUpTreeLocked(ctx, &ds); err != nil {
 		return err
-	}
-	// If renamed is a directory, all of its descendants need to be copied-up
-	// before they're renamed on the upper layer.
-	if renamed.isDir() {
-		if err := renamed.copyUpDescendantsLocked(ctx, &ds); err != nil {
-			return err
-		}
 	}
 	// newParent must be copied-up before it can contain renamed on the upper
 	// layer.
@@ -1443,17 +1436,8 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if exchange {
 		// replaced is also renamed on the upper layer, so it (and all of its
 		// descendants if it's a directory) must be copied-up too.
-		if err := replaced.copyUpLocked(ctx); err != nil {
+		if err := replaced.copyUpTreeLocked(ctx, &ds); err != nil { // +checklocksignore: replaced.dirMu is locked above only if exchange is false.
 			return err
-		}
-		if replaced.isDir() {
-			replacedDirIdx := replaced.dirLockIndex(dirLockD1Replaced)
-			replaced.dirMu.NestedLock(replacedDirIdx)
-			err := replaced.copyUpDescendantsLocked(ctx, &ds)
-			replaced.dirMu.NestedUnlock(replacedDirIdx)
-			if err != nil {
-				return err
-			}
 		}
 	} else if replaced != nil {
 		// replaced doesn't need to be copied-up, but we do need to serialize
