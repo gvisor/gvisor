@@ -42,6 +42,18 @@ go_library(
 )
 
 go_test(
+    name = "kill_test",
+    srcs = ["kill_test.go"],
+    embed = [":specutils"],
+    # The test creates and joins a PID namespace, which needs CAP_SYS_ADMIN.
+    privileged = True,
+    deps = [
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
     name = "specutils_test",
     size = "small",
     srcs = [

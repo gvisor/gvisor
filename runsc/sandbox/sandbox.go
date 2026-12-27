@@ -560,8 +560,7 @@ func (s *Sandbox) StartRoot(conf *config.Config, spec *specs.Spec) error {
 
 	// Send a message to the sandbox control server to start the root container.
 	if err := conn.Call(sentryapi.ContMgrRootContainerStart, &args, nil); err != nil {
-		s.stopNetgofer()
-		return fmt.Errorf("starting root container: %w", err)
+		return errors.Join(fmt.Errorf("starting root container: %w", err), s.stopNetgofer())
 	}
 	s.RegisteredMetrics = registeredMetrics
 	if s.Creating {
@@ -777,7 +776,7 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 	// Restore the container and start the root container.
 	var reply sentryapi.RestoreReply
 	if err := conn.Call(sentryapi.ContMgrRestore, &opt, &reply); err != nil {
-		s.stopNetgofer()
+		err := errors.Join(err, s.stopNetgofer())
 		if opt.UseCheckpointGofer {
 			if target := getGCSURIFromImagePath(imagePath); target != "" {
 				return fmt.Errorf("restoring container %q from %s: %w", cid, target, err)
@@ -2070,8 +2069,7 @@ func (s *Sandbox) IsRootContainer(cid string) bool {
 	return s.ID == cid
 }
 
-// Destroy frees all resources associated with the sandbox. It fails fast and
-// is idempotent.
+// destroy frees all resources associated with the sandbox. It is idempotent.
 func (s *Sandbox) destroy() error {
 	log.Debugf("Destroying sandbox %q", s.ID)
 	// Only delete the control file if it exists.
@@ -2081,6 +2079,7 @@ func (s *Sandbox) destroy() error {
 			log.Warningf("failed to delete control socket file %q: %v", controlSocketPath, err)
 		}
 	}
+	var errs []error
 	pid := s.Pid.Load()
 	if pid != 0 {
 		if running, _ := s.IsRunning(); running {
@@ -2090,55 +2089,55 @@ func (s *Sandbox) destroy() error {
 		}
 		log.Debugf("Killing sandbox %q", s.ID)
 		if err := specutils.KillProcess(pid, s.PidIdentity); err != nil {
-			return fmt.Errorf("killing sandbox %q: %w", s.ID, err)
-		}
-		if err := s.waitForStopped(); err != nil {
-			return fmt.Errorf("waiting sandbox %q stop: %w", s.ID, err)
+			errs = append(errs, fmt.Errorf("killing sandbox %q: %w", s.ID, err))
+		} else if s.child {
+			// The sandbox has exited. Reap it and record its status.
+			if err := s.waitForStopped(); err != nil {
+				errs = append(errs, fmt.Errorf("reaping sandbox %q: %w", s.ID, err))
+			}
 		}
 	}
-
-	s.stopNetgofer()
-
-	return nil
+	return errors.Join(append(errs, s.stopNetgofer())...)
 }
 
-func isNetgoferProcess(pid int, sandboxID string) bool {
+// isNetgoferProcess returns whether the process with the given PID exists and
+// is the netgofer of the given sandbox.
+func isNetgoferProcess(pid int, sandboxID string) (bool, error) {
 	if pid <= 0 || sandboxID == "" {
-		return false
+		return false, nil
 	}
 	cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	args := strings.Split(strings.TrimRight(string(cmdline), "\x00"), "\x00")
 	if len(args) == 0 || args[0] != "runsc-netgofer" {
-		return false
+		return false, nil
 	}
 	// startProxy() always appends the sandbox ID as the final positional
 	// argument.
-	return args[len(args)-1] == sandboxID
+	return args[len(args)-1] == sandboxID, nil
 }
 
 // netgoferGracePeriod is how long stopNetgofer() waits for netgofer to notice
 // that its UDS peer closed and exit on its own, before resorting to SIGKILL.
 const netgoferGracePeriod = 100 * time.Millisecond
 
-// netgoferKillTimeout bounds how long stopNetgofer() waits for netgofer to die
-// after SIGKILL. stopNetgofer() runs on the container deletion path and must
-// not be able to block indefinitely.
-const netgoferKillTimeout = 5 * time.Second
-
 // StopNetgofer stops the netgofer process running alongside the sandbox.
-func (s *Sandbox) StopNetgofer() {
-	s.stopNetgofer()
+func (s *Sandbox) StopNetgofer() error {
+	return s.stopNetgofer()
 }
 
-func (s *Sandbox) stopNetgofer() {
+// stopNetgofer keeps NetgoferPid if it fails, so that it can be called again.
+func (s *Sandbox) stopNetgofer() error {
 	s.netgoferMu.Lock()
 	netgoferPid := s.NetgoferPid.Load()
 	if netgoferPid == 0 {
 		s.netgoferMu.Unlock()
-		return
+		return nil
 	}
 	isChild := s.netgoferIsChild
 	stopped := s.netgoferStopped
@@ -2149,39 +2148,37 @@ func (s *Sandbox) stopNetgofer() {
 		// process exits and closes its end of the UDS socketpair).
 		select {
 		case <-stopped:
-			return
+			return nil
 		case <-time.After(netgoferGracePeriod):
 		}
 
 		s.netgoferMu.Lock()
 		if pid := s.NetgoferPid.Load(); pid == netgoferPid {
 			log.Debugf("Killing netgofer %q PID %d", s.ID, pid)
-			_ = unix.Kill(pid, unix.SIGKILL)
+			// ESRCH means that another waiter reaped netgofer. The reaper then
+			// still closes stopped.
+			if err := unix.Kill(pid, unix.SIGKILL); err != nil && err != unix.ESRCH {
+				s.netgoferMu.Unlock()
+				return fmt.Errorf("killing netgofer (PID %d): %w", pid, err)
+			}
 		}
 		s.netgoferMu.Unlock()
-		select {
-		case <-stopped:
-		case <-time.After(netgoferKillTimeout):
-			log.Warningf("Timed out waiting for netgofer %q PID %d to be reaped", s.ID, netgoferPid)
-		}
-		return
-	}
-
-	if !isNetgoferProcess(netgoferPid, s.ID) {
-		s.netgoferMu.Lock()
-		if s.NetgoferPid.Load() == netgoferPid {
-			s.NetgoferPid.Store(0)
-		}
-		s.netgoferMu.Unlock()
-		return
+		<-stopped
+		return nil
 	}
 
 	if err := specutils.WaitForNonChildExit(netgoferPid, 0, netgoferGracePeriod); err != nil {
-		if isNetgoferProcess(netgoferPid, s.ID) {
+		// The time limit ended, or the wait failed. A failed wait needs no report:
+		// KillProcess below waits again, and reports its own failure. Another
+		// process may have reused the PID, so check before the kill.
+		running, err := isNetgoferProcess(netgoferPid, s.ID)
+		if err != nil {
+			return fmt.Errorf("identifying netgofer (PID %d): %w", netgoferPid, err)
+		}
+		if running {
 			log.Debugf("Killing netgofer %q PID %d", s.ID, netgoferPid)
-			_ = unix.Kill(netgoferPid, unix.SIGKILL)
-			if err := specutils.WaitForNonChildExit(netgoferPid, 0, netgoferKillTimeout); err != nil {
-				log.Warningf("Timed out waiting for netgofer %q PID %d to exit: %v", s.ID, netgoferPid, err)
+			if err := specutils.KillProcess(netgoferPid, 0); err != nil {
+				return fmt.Errorf("killing netgofer: %w", err)
 			}
 		}
 	}
@@ -2190,6 +2187,7 @@ func (s *Sandbox) stopNetgofer() {
 		s.NetgoferPid.Store(0)
 	}
 	s.netgoferMu.Unlock()
+	return nil
 }
 
 func (s *Sandbox) reapNetgoferBackground(pid int, stopped chan struct{}) {
@@ -3226,31 +3224,25 @@ func (s *Sandbox) ChangeLogging(args controlapi.LoggingArgs) error {
 // DestroyContainer destroys the given container. If it is the root container,
 // then the entire sandbox is destroyed.
 func (s *Sandbox) DestroyContainer(cid string) error {
-	if err := s.destroyContainer(cid); err != nil {
-		// If the sandbox isn't running, the container has already been destroyed,
-		// ignore the error in this case.
-		running, runErr := s.IsRunning()
-		if runErr != nil {
-			return fmt.Errorf("checking if sandbox is running after destroy error (%v): %w", err, runErr)
-		}
-		if running {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Sandbox) destroyContainer(cid string) error {
 	if s.IsRootContainer(cid) {
 		log.Debugf("Destroying root container by destroying sandbox, cid: %s", cid)
 		return s.destroy()
 	}
 
 	log.Debugf("Destroying container, cid: %s, sandbox: %s", cid, s.ID)
-	if err := s.call(sentryapi.ContMgrDestroySubcontainer, &cid, nil); err != nil {
-		return fmt.Errorf("destroying container %q: %w", cid, err)
+	err := s.call(sentryapi.ContMgrDestroySubcontainer, &cid, nil)
+	if err == nil {
+		return nil
 	}
-	return nil
+	errs := []error{fmt.Errorf("destroying container %q: %w", cid, err)}
+	running, err := s.IsRunning()
+	if err != nil {
+		errs = append(errs, fmt.Errorf("checking if sandbox is running: %w", err))
+	} else if !running {
+		// The container was destroyed with the sandbox.
+		return nil
+	}
+	return errors.Join(errs...)
 }
 
 // waitForStopped waits for the sandbox to actually stop.

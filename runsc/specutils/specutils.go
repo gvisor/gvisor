@@ -825,8 +825,9 @@ func pidfdIdentity(pidfd int) (uint64, error) {
 // If `identity` is 0, is matches any process with the given PID.
 func OpenProcess(pid int, identity uint64) (int, error) {
 	pidfd, err := unix.PidfdOpen(pid, 0)
-	if err == unix.EINVAL {
-		return -1, unix.ESRCH // pid is a thread, not a process.
+	if err == unix.EINVAL || err == unix.ENOENT {
+		// pid is a thread, not a process. The error depends on the kernel version.
+		return -1, unix.ESRCH
 	}
 	if err != nil || identity == 0 {
 		return pidfd, err
@@ -843,9 +844,14 @@ func OpenProcess(pid int, identity uint64) (int, error) {
 }
 
 // KillProcess sends SIGKILL to the process with the given PID and
-// ProcessIdentity, if it exists.
+// ProcessIdentity, if it exists, and waits for it to exit. It does not reap
+// the process.
 // If `identity` is zero, the process with PID `pid` is killed regardless
 // of its identity.
+//
+// The wait has no time limit. The exit of a killed process can take long, for
+// example on an overloaded host, and until then the process holds resources
+// such as its cgroup.
 func KillProcess(pid int, identity uint64) error {
 	pidfd, err := OpenProcess(pid, identity)
 	if err == unix.ESRCH {
@@ -858,7 +864,17 @@ func KillProcess(pid int, identity uint64) error {
 	if err := unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0); err != nil && err != unix.ESRCH {
 		return fmt.Errorf("cannot kill process %d: %w", pid, err)
 	}
-	return nil
+	for {
+		// A pidfd becomes readable when the process exits, reaped or not.
+		_, err := unix.Poll([]unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}, -1)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("polling pidfd for process %d: %w", pid, err)
+		}
+		return nil
+	}
 }
 
 // WaitForNonChildExit waits for the process with the given PID and

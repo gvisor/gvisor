@@ -664,7 +664,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 			// poststart hooks or subsequent steps fail.
 			if err = c.saveLocked(); err != nil {
 				if c.Sandbox != nil {
-					c.Sandbox.StopNetgofer()
+					err = errors.Join(err, c.Sandbox.StopNetgofer())
 				}
 				return err
 			}
@@ -739,7 +739,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 	}
 	if err != nil {
 		if specutils.IsRootContainer(c.Spec) && c.Sandbox != nil {
-			c.Sandbox.StopNetgofer()
+			err = errors.Join(err, c.Sandbox.StopNetgofer())
 		}
 		// Errors reported by the sandbox mean that it was up at *some* point,
 		// even if it exited since.
@@ -766,7 +766,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 	if c.Spec.Hooks != nil {
 		if err := specutils.ExecuteHooks(c.Spec.Hooks.Poststart, c.State()); err != nil {
 			if specutils.IsRootContainer(c.Spec) && c.Sandbox != nil {
-				c.Sandbox.StopNetgofer()
+				return errors.Join(err, c.Sandbox.StopNetgofer())
 			}
 			return err
 		}
@@ -909,7 +909,7 @@ func (c *Container) Wait() (unix.WaitStatus, error) {
 			if goferPid == 0 {
 				return
 			}
-			// The gofer process could be racily reaped by c.waitForStopped() so
+			// The gofer process could be racily reaped by c.stop() so
 			// ignore ECHILD errors.
 			var status unix.WaitStatus
 			if _, err := unix.Wait4(goferPid, &status, 0, nil); err == nil {
@@ -1665,83 +1665,57 @@ func (c *Container) requireAllowWrite() {
 
 // stop stops the container (for regular containers) or the sandbox (for
 // root containers), and waits for the container or sandbox and the gofer
-// to stop. If any of them doesn't stop before timeout, an error is returned.
+// to stop. A failed step does not prevent the later ones.
 func (c *Container) stop() error {
 	var parentCgroup cgroup.Cgroup
+	var errs []error
 
 	if c.Sandbox != nil {
 		log.Debugf("Destroying container, cid: %s", c.ID)
-		if err := c.Sandbox.DestroyContainer(c.ID); err != nil {
-			return fmt.Errorf("destroying container %q: %v", c.ID, err)
-		}
 		// Only uninstall parentCgroup for sandbox stop.
 		if c.Sandbox.IsRootContainer(c.ID) {
 			parentCgroup = c.Sandbox.CgroupJSON.Cgroup
 		}
-		// Only set sandbox to nil after it has been told to destroy the container.
-		c.Sandbox = nil
+		if err := c.Sandbox.DestroyContainer(c.ID); err != nil {
+			errs = append(errs, fmt.Errorf("destroying container %q: %w", c.ID, err))
+		} else {
+			// Only set sandbox to nil after it has destroyed the container.
+			c.Sandbox = nil
+		}
 	}
 
 	// Try killing gofer if it does not exit with container.
 	if goferPid := c.GoferPid.Load(); goferPid != 0 {
 		log.Debugf("Killing gofer for container, cid: %s, PID: %d", c.ID, goferPid)
-		// The gofer process may have been racily reaped by the goroutine from
-		// c.Wait() so ignore ESRCH errors.
-		if err := specutils.KillProcess(goferPid, c.GoferPidIdentity); err != nil {
-			log.Warningf("Error killing gofer: %v", err)
+		err := specutils.KillProcess(goferPid, c.GoferPidIdentity)
+		if err == nil && c.goferIsChild {
+			// Collect the zombie. The goroutine from c.Wait() may have done it
+			// already, so ignore ECHILD errors.
+			if _, err = unix.Wait4(goferPid, nil, 0, nil); errors.Is(err, unix.ECHILD) {
+				err = nil
+			}
 		}
-	}
-
-	if err := c.waitForStopped(); err != nil {
-		return err
+		if err != nil {
+			errs = append(errs, fmt.Errorf("stopping gofer (PID %d): %w", goferPid, err))
+		} else {
+			c.GoferPid.Store(0)
+		}
 	}
 
 	// Delete container cgroup if any.
 	if c.CompatCgroup.Cgroup != nil {
 		if err := c.CompatCgroup.Cgroup.Uninstall(); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("removing container cgroup: %w", err))
 		}
 	}
 	// Gofer is running inside parentCgroup, so Cgroup.Uninstall has to be called
 	// after the gofer has stopped.
 	if parentCgroup != nil {
 		if err := parentCgroup.Uninstall(); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("removing sandbox cgroup: %w", err))
 		}
 	}
-	return nil
-}
-
-func (c *Container) waitForStopped() error {
-	goferPid := c.GoferPid.Load()
-	if goferPid == 0 {
-		return nil
-	}
-
-	running, err := c.IsSandboxRunning()
-	if err != nil {
-		return fmt.Errorf("checking if sandbox is running: %w", err)
-	}
-	if running {
-		if err := c.SignalContainer(unix.Signal(0), false); err == nil {
-			return fmt.Errorf("container is still running")
-		}
-	}
-
-	if c.goferIsChild {
-		// The gofer process is a child of the current process, so we can wait it
-		// and collect its zombie. The gofer process could be racily reaped by the
-		// goroutine from c.Wait() so ignore ECHILD errors.
-		if _, err := unix.Wait4(int(goferPid), nil, 0, nil); err != nil && !errors.Is(err, unix.ECHILD) {
-			return fmt.Errorf("error waiting the gofer process: %v", err)
-		}
-	} else {
-		if err := specutils.WaitForNonChildExit(int(goferPid), c.GoferPidIdentity, 5*time.Second); err != nil {
-			return fmt.Errorf("waiting for gofer (PID %d) to exit: %v", goferPid, err)
-		}
-	}
-	c.GoferPid.Store(0)
-	return nil
+	return errors.Join(errs...)
 }
 
 // shouldCreateDeviceGofer indicates whether a device gofer connection should

@@ -77,6 +77,15 @@ const (
 	rolePasstVersion = "passt-version" // Prints childVersionEnv for --version.
 	roleDaemon       = "daemon"        // The daemon that passt-daemon starts.
 	roleNetgofer     = "netgofer"
+	// roleDestroyWithoutFDs calls DestroyContainer without and then with free
+	// file descriptors, which KillProcess needs.
+	roleDestroyWithoutFDs = "destroy-without-fds"
+
+	// childSandboxIDEnv, childSandboxPIDEnv and childNetgoferPIDEnv describe the
+	// sandbox for destroy-without-fds.
+	childSandboxIDEnv   = "SANDBOX_TEST_CHILD_SANDBOX_ID"
+	childSandboxPIDEnv  = "SANDBOX_TEST_CHILD_SANDBOX_PID"
+	childNetgoferPIDEnv = "SANDBOX_TEST_CHILD_NETGOFER_PID"
 
 	// fakePasstVersionHang, as childVersionEnv, makes passt-version hang.
 	fakePasstVersionHang = "hang"
@@ -142,6 +151,8 @@ func runChild(role string) {
 		runFakeNetgofer()
 	case roleDaemon:
 		runFakePasstDaemon()
+	case roleDestroyWithoutFDs:
+		runDestroyWithoutFDs()
 	}
 
 	// The other roles act as passt. Check how startPasst started the process.
@@ -252,6 +263,61 @@ func runFakePasstVersion() {
 		// Write directly to FD 1 (matching C stdio) so Go's netpoller does not
 		// retry EAGAIN on an O_NONBLOCK PTY when testing long output.
 		_, _ = unix.Write(1, []byte(fmt.Sprintf("passt %s\nCopyright Red Hat\n", version)))
+	}
+	os.Exit(0)
+}
+
+// lookupPIDEnv returns the PID in the given environment variable.
+func lookupPIDEnv(name string) int {
+	val, ok := os.LookupEnv(name)
+	if !ok {
+		childFatalf("%s is not set", name)
+	}
+	pid, err := strconv.Atoi(val)
+	if err != nil {
+		childFatalf("parsing %s: %v", name, err)
+	}
+	return pid
+}
+
+// runDestroyWithoutFDs acts as roleDestroyWithoutFDs.
+func runDestroyWithoutFDs() {
+	id, ok := os.LookupEnv(childSandboxIDEnv)
+	if !ok {
+		childFatalf("%s is not set", childSandboxIDEnv)
+	}
+	sandboxPID, netgoferPID := lookupPIDEnv(childSandboxPIDEnv), lookupPIDEnv(childNetgoferPIDEnv)
+	s := &Sandbox{ID: id}
+	s.Pid.Store(sandboxPID)
+	s.NetgoferPid.Store(netgoferPID)
+
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		childFatalf("Getrlimit: %v", err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 0, Max: limit.Max}); err != nil {
+		childFatalf("Setrlimit(0): %v", err)
+	}
+	err := s.DestroyContainer(s.ID)
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		childFatalf("DestroyContainer() without free file descriptors = %v, want joined errors", err)
+	}
+	// One error for the sandbox and one for netgofer.
+	if errs := joined.Unwrap(); len(errs) != 2 || !errors.Is(errs[0], unix.EMFILE) || !errors.Is(errs[1], unix.EMFILE) {
+		childFatalf("DestroyContainer() without free file descriptors = %q, want EMFILE twice", errs)
+	}
+	if got := s.NetgoferPid.Load(); got != netgoferPID {
+		childFatalf("NetgoferPid after failed DestroyContainer() = %d, want %d", got, netgoferPID)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		childFatalf("Setrlimit(%+v): %v", limit, err)
+	}
+	if err := s.DestroyContainer(s.ID); err != nil {
+		childFatalf("second DestroyContainer() failed: %v", err)
+	}
+	if got := s.NetgoferPid.Load(); got != 0 {
+		childFatalf("NetgoferPid after DestroyContainer() = %d, want 0", got)
 	}
 	os.Exit(0)
 }
@@ -1101,7 +1167,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 		})
 		conf := passtTestConf()
 		s := &Sandbox{ID: "test-passt-sbx", PasstBinary: exe, attached: true}
-		t.Cleanup(func() { s.stopNetgofer() })
+		t.Cleanup(func() { stopNetgofer(t, s) })
 		capture := &peerUDSCapture{}
 		t.Cleanup(capture.close)
 		cli := startFakeURPCServer(t, capture.handle)
@@ -1131,7 +1197,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 			time.Sleep(20 * time.Millisecond)
 		}
 		capture.close()
-		s.stopNetgofer()
+		stopNetgofer(t, s)
 		if s.NetgoferPid.Load() != 0 {
 			t.Errorf("after stopNetgofer(), NetgoferPid = %d, want 0", s.NetgoferPid.Load())
 		}
@@ -1141,7 +1207,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 		cg := &joinCountingCgroup{marker: filepath.Join(t.TempDir(), "in-cgroup")}
 		exe := useFakePasst(t, rolePasstOK, childCgroupMarkerEnv+"="+cg.marker)
 		s := &Sandbox{ID: "test-passt-detached", PasstBinary: exe, CgroupJSON: cgroup.CgroupJSON{Cgroup: cg}}
-		t.Cleanup(func() { s.stopNetgofer() })
+		t.Cleanup(func() { stopNetgofer(t, s) })
 		capture := &peerUDSCapture{}
 		t.Cleanup(capture.close)
 		cli := startFakeURPCServer(t, capture.handle)
@@ -1162,7 +1228,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 		exe := useFakePasst(t, rolePasstOK)
 		pcapPath := filepath.Join(tmpDir, "net.pcap")
 		s := &Sandbox{ID: "test-passt-pcap", PasstBinary: exe}
-		t.Cleanup(func() { s.stopNetgofer() })
+		t.Cleanup(func() { stopNetgofer(t, s) })
 		capture := &peerUDSCapture{wantFDs: 2}
 		t.Cleanup(capture.close)
 		cli := startFakeURPCServer(t, capture.handle)
@@ -1212,7 +1278,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 			return nil
 		})
 		s := &Sandbox{ID: "test-passt-fails", PasstBinary: exe}
-		t.Cleanup(func() { s.stopNetgofer() })
+		t.Cleanup(func() { stopNetgofer(t, s) })
 
 		_, err := s.setupNetwork(cli, unusedPID, nil, passtTestConf(), false, false)
 		if err == nil || !strings.Contains(err.Error(), "setup failed") {
@@ -1226,7 +1292,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 	t.Run("sentry rejects network args", func(t *testing.T) {
 		exe := useFakePasst(t, rolePasstOK)
 		s := &Sandbox{ID: "test-passt-rpc-fails", PasstBinary: exe}
-		t.Cleanup(func() { s.stopNetgofer() })
+		t.Cleanup(func() { stopNetgofer(t, s) })
 		// Hold a copy of the sentry end of the socket, so that the fake
 		// netgofer does not exit when setupNetwork closes its own copies.
 		capture := &peerUDSCapture{}
@@ -1278,7 +1344,7 @@ func TestSetupNetworkPasst(t *testing.T) {
 				conf := passtTestConf()
 				tc.set(conf)
 				s := &Sandbox{ID: "test-passt-conflict", PasstBinary: exe}
-				t.Cleanup(func() { s.stopNetgofer() })
+				t.Cleanup(func() { stopNetgofer(t, s) })
 
 				_, err := s.setupNetwork(cli, unusedPID, nil, conf, false, false)
 				if err == nil || !strings.Contains(err.Error(), "cannot be combined with") {

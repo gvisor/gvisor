@@ -16,6 +16,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -510,8 +511,7 @@ func (s *Sandbox) setupPasstNetwork(conn *urpc.Client, pid int, spec *specs.Spec
 	}
 	log.Debugf("Setting up passt network, config: %+v", args)
 	if err := conn.Call(sentryapi.ContMgrSetNetworkArgs, &args, nil); err != nil {
-		s.stopNetgofer()
-		return fmt.Errorf("creating links and routes: %w", err)
+		return errors.Join(fmt.Errorf("creating links and routes: %w", err), s.stopNetgofer())
 	}
 	return nil
 }
