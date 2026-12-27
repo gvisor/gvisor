@@ -39,8 +39,12 @@ type AsyncFileServer struct {
 }
 
 type asyncFileServer struct {
-	filesMu        sync.Mutex
-	files          map[uint32]*openFile
+	filesMu sync.Mutex
+
+	// +checklocks:filesMu
+	files map[uint32]*openFile
+
+	// +checklocks:filesMu
 	nextFileHandle uint32
 
 	pwa flipcall.PacketWindowAllocator

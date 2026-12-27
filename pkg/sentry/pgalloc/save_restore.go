@@ -657,7 +657,9 @@ type AsyncPagesFileSave struct {
 	// inserted into unsaved will be saved. saveOff is protected by mu.
 	saveOff uint64
 
-	// unsaved tracks pages that have not been saved. unsaved is protected by mu.
+	// unsaved tracks pages that have not been saved.
+	//
+	// +checklocks:mu
 	unsaved ringdeque.Deque[apsRange]
 
 	// stStatus communicates state from MemoryFile.SaveTo() and its callers to
@@ -667,8 +669,9 @@ type AsyncPagesFileSave struct {
 	// Padding before fields used mostly by the async page saver goroutine:
 	_ [hostarch.CacheLineSize]byte
 
-	// bytesSaved is the number of write-completed bytes. bytesSaved is
-	// protected by statsMu.
+	// bytesSaved is the number of write-completed bytes.
+	//
+	// +checklocks:mu
 	bytesSaved uint64
 
 	// When async page saving is enabled, MemoryFile.SaveTo() enqueues writes
@@ -680,14 +683,22 @@ type AsyncPagesFileSave struct {
 	// report throughput for when the I/O queue is full (qavail == 0).
 	//
 	// bytesFull is the number of write-completed bytes while the I/O queue was
-	// full. timeFullStart was the value of gohacks.Nanotime() when the I/O
-	// queue last became full; if it is currently not full, timeFullStart is
-	// MaxInt64. durFull is the duration elapsed while the I/O queue was full,
-	// not counting time elapsed since timeFullStart. These fields are
-	// protected by statsMu.
-	bytesFull     uint64
+	// full.
+	//
+	// +checklocks:mu
+	bytesFull uint64
+
+	// timeFullStart was the value of gohacks.Nanotime() when the I/O queue last
+	// became full; if it is currently not full, timeFullStart is MaxInt64.
+	//
+	// +checklocks:mu
 	timeFullStart int64
-	durFull       time.Duration
+
+	// durFull is the duration elapsed while the I/O queue was full, not counting
+	// time elapsed since timeFullStart.
+	//
+	// +checklocks:mu
+	durFull time.Duration
 
 	// Following fields are exclusive to the async page saver goroutine.
 
@@ -1349,10 +1360,14 @@ type AsyncPagesFileLoad struct {
 	// page loading. errVal can only be set by the async page loader goroutine,
 	// and can only transition from nil to non-nil once, after which it is
 	// immutable. errVal is stored with mu locked.
+	//
+	// +checklocks:mu
+	// +checkatomic
 	errVal atomic.Value
 
 	// priority contains possibly-unstarted ranges with at least one waiter.
-	// priority is protected by mu.
+	//
+	// +checklocks:mu
 	priority ringdeque.Deque[aplFileRange]
 
 	// If throttled is true, a read of pages without waiters starts only when
@@ -1366,34 +1381,55 @@ type AsyncPagesFileLoad struct {
 	// Padding before state used mostly by the async page loader goroutine:
 	_ [hostarch.CacheLineSize]byte
 
-	// amfls tracks MemoryFiles that are currently loading from the pages file.
-	// amfls is protected by amflsMu.
 	amflsMu amflsMutex
-	amfls   asyncMemoryFileLoadList
 
-	// numWaiters is the current number of waiting waiters. numWaiters is
-	// protected by mu.
+	// amfls tracks MemoryFiles that are currently loading from the pages file.
+	//
+	// +checklocks:amflsMu
+	// +checklocksignore=may require checklocks annotation: The guard is amflsMu
+	// alone; the loader goroutine also holds mu.
+	amfls asyncMemoryFileLoadList
+
+	// numWaiters is the current number of waiting waiters.
+	//
+	// +checklocks:mu
 	numWaiters int
 
 	// totalWaiters is the number of waiters that have ever waited for pages
-	// from this pages file. totalWaiters is protected by mu.
+	// from this pages file.
+	//
+	// +checklocks:mu
 	totalWaiters int
 
 	// timeStartWaiters was the value of gohacks.Nanotime() when numWaiters
 	// most recently transitioned from 0 to 1. If numWaiters is 0,
-	// timeStartWaiters is MaxInt64. timeStartWaiters is protected by mu.
+	// timeStartWaiters is MaxInt64.
+	//
+	// +checklocks:mu
+	// +checklocksignore=may require checklocks annotation: The guard is mu
+	// alone; the loader goroutine also holds amflsMu.
 	timeStartWaiters int64
 
-	// nsWaitedOne is the duration for which at least one waiter was waiting
-	// for a load. nsWaitedTotal is the duration for which waiters were waiting
-	// for loads, summed across all waiters. bytesWaited is the number of bytes
-	// for which at least one waiter waited. These fields are protected by mu.
-	durWaitedOne   time.Duration
+	// durWaitedOne is the duration for which at least one waiter was waiting
+	// for a load.
+	//
+	// +checklocks:mu
+	durWaitedOne time.Duration
+
+	// durWaitedTotal is the duration for which waiters were waiting for loads,
+	// summed across all waiters.
+	//
+	// +checklocks:mu
 	durWaitedTotal time.Duration
-	bytesWaited    uint64
+
+	// bytesWaited is the number of bytes for which at least one waiter waited.
+	//
+	// +checklocks:mu
+	bytesWaited uint64
 
 	// bytesLoaded is the number of bytes that have been loaded so far.
-	// bytesLoaded is protected by mu.
+	//
+	// +checklocks:mu
 	bytesLoaded uint64
 
 	// Following fields are exclusive to the async page loader goroutine.
@@ -1507,6 +1543,8 @@ type aplWaiter struct {
 	pending uint64
 }
 
+// +checklocksignore=may require checklocks annotation: sync.Pool synchronizes
+// itself.
 var aplWaiterPool = sync.Pool{
 	New: func() any {
 		var w aplWaiter
@@ -1647,14 +1685,15 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 	defer aplWaiterPool.Put(w)
 	w.fr = fr
 	w.pending = 0
+	bytesWaited := uint64(0)
 	amfl.unloaded.MutateRange(fr, func(ulseg aplUnloadedIterator) bool {
 		ul := ulseg.ValuePtr()
 		ulFR := ulseg.Range()
 		ullen := ulFR.Length()
 		if len(ul.waiters) == 0 {
-			apfl.bytesWaited += ullen
+			bytesWaited += ullen
 			if !ul.started {
-				apfl.priority.PushBack(aplFileRange{amfl, ulFR})
+				apfl.priority.PushBack(aplFileRange{amfl, ulFR}) // +checklocksignore: MutateRange calls this function with apfl.mu locked.
 			}
 			if logAwaitedLoads {
 				log.Infof("MemoryFile(%p): prioritize %v", amfl.f, ulFR)
@@ -1664,6 +1703,7 @@ func (amfl *asyncMemoryFileLoad) awaitLoad(fr memmap.FileRange) error {
 		w.pending += ullen
 		return true
 	})
+	apfl.bytesWaited += bytesWaited
 	pending := w.pending != 0
 	if pending {
 		w.timeStart = gohacks.Nanotime()
