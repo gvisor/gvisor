@@ -195,6 +195,9 @@ type PointReq struct {
 }
 
 // Global is the method receiver of all seccheck functions.
+//
+// +checklocksignore=may require checklocks annotation: State has its own locks;
+// Create only takes the address.
 var Global State
 
 // State is the type of global, and is separated out for testing.
@@ -222,8 +225,11 @@ type State struct {
 	//
 	// They are notified when the enablement of a syscall point changes.
 	// Mutation of syscallFlagListeners is serialized by registrationMu.
+	//
+	// +checklocks:registrationMu
 	syscallFlagListeners []SyscallFlagListener
 
+	// +checklocks:registrationMu
 	pointFields map[Point]FieldSet
 
 	// execveHashCache holds an atomic pointer to the active ExecveHashCache.

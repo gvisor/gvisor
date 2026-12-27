@@ -735,7 +735,7 @@ func (t *Task) execveCredsMutexUnlock() {
 
 // Tries to pass the execveCredsMutex lock in tg to t2. Returns true if the lock was passed.
 //
-// preconditions: tg.execveCredsMutexMu must be locked.
+// +checklocks:tg.execveCredsMutexMu
 func (t *Task) execveCredsMutexStartLocked(tg *ThreadGroup, t2 *Task) bool {
 	t2.tg.signalHandlers.mu.Lock()
 	defer t2.tg.signalHandlers.mu.Unlock()

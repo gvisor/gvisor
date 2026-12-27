@@ -168,6 +168,9 @@ func (t *Task) isUnkillableInit() bool {
 var UnblockableSignals = linux.MakeSignalSet(linux.SIGKILL, linux.SIGSTOP)
 
 // StopSignals is the set of signals whose default action is SignalActionStop.
+//
+// +checklocksignore=may require checklocks annotation: The variable never
+// changes.
 var StopSignals = linux.MakeSignalSet(linux.SIGSTOP, linux.SIGTSTP, linux.SIGTTIN, linux.SIGTTOU)
 
 // dequeueSignalLocked returns a pending signal that is *not* included in mask.

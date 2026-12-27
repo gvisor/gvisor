@@ -42,6 +42,9 @@ type UTSNamespace struct {
 	// capabilities in userns.
 	//
 	// userns is immutable.
+	//
+	// +checklocksignore=may require checklocks annotation: The field is
+	// immutable.
 	userns *auth.UserNamespace
 
 	// +checklocks:mu

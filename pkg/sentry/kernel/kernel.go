@@ -2299,7 +2299,12 @@ func (k *Kernel) NetlinkPorts() *port.Manager {
 }
 
 var (
-	errSaved     = errors.New("sandbox has been successfully saved")
+	// +checklocksignore=may require checklocks annotation: The variable never
+	// changes.
+	errSaved = errors.New("sandbox has been successfully saved")
+
+	// +checklocksignore=may require checklocks annotation: The variable never
+	// changes.
 	errAutoSaved = errors.New("sandbox has been successfully auto-saved")
 )
 

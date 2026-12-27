@@ -30,9 +30,13 @@ const DefaultSessionName = "Default"
 
 var (
 	sessionsMu = sync.Mutex{}
-	sessions   = make(map[string]*State)
+
+	// +checklocks:sessionsMu
+	sessions = make(map[string]*State)
 )
 
+// +checklocksignore=may require checklocks annotation: The variable never
+// changes; the metric is atomic.
 var sessionCounter = metric.MustCreateNewUint64Metric("/trace/sessions_created",
 	metric.Uint64Metadata{
 		Cumulative:  true,
