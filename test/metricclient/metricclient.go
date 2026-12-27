@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -34,7 +35,6 @@ import (
 	"github.com/cenkalti/backoff"
 	"github.com/prometheus/common/expfmt"
 	"golang.org/x/sys/unix"
-	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/prometheus"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/testutil"
@@ -49,7 +49,19 @@ type MetricClient struct {
 	dialer  net.Dialer
 	client  http.Client
 	mu      sync.Mutex
-	server  *exec.Cmd
+
+	// server is the server that SpawnServer started, or nil if there is none.
+	//
+	// +checklocks:mu
+	server *serverProcess
+}
+
+// serverProcess is a metric server process. All its fields are immutable.
+type serverProcess struct {
+	process *os.Process
+
+	// exited receives the result of testutil.WaitCmd once.
+	exited <-chan error
 }
 
 // NewMetricClient creates a new MetricClient that can talk to the metric server at address addr.
@@ -172,9 +184,23 @@ func (c *MetricClient) HealthCheck(ctx context.Context) error {
 	return nil
 }
 
+// checkPID checks that the metrics server that answers has the given PID. The
+// server must be in the PID namespace of the caller.
+func (c *MetricClient) checkPID(ctx context.Context, want int) error {
+	got, err := c.GetMetrics(ctx, map[string]string{"": "/runsc-metrics/pid"})
+	if err != nil {
+		return fmt.Errorf("cannot get the PID of the metrics server: %w", err)
+	}
+	if string(got) != strconv.Itoa(want) {
+		return fmt.Errorf("the server at %s answers with PID %q, want %d", c.addr, got, want)
+	}
+	return nil
+}
+
 // SpawnServer starts a metric server at the expected address.
 // It blocks until it responds to healthchecks, or the context expires.
-// Fails if the server fails to start or to bind within the context.
+// Fails if the server fails to start or to bind within the context. No server is
+// left running then.
 // Callers should call ShutdownServer to stop the server.
 // A running server must be stopped before a new one can be successfully started.
 // baseConf is used for passing other flags to the server, e.g. debug log directory.
@@ -188,26 +214,20 @@ func (c *MetricClient) SpawnServer(ctx context.Context, baseConf *config.Config,
 	if c.server != nil {
 		return errors.New("this metric client already has a server associated with it")
 	}
-	bindCtx, bindCancel := context.WithTimeout(ctx, 20*time.Second)
-	defer bindCancel()
 	launchBackoff := backoff.WithContext(&backoff.ExponentialBackOff{
 		InitialInterval:     time.Millisecond,
 		Multiplier:          1.5,
 		MaxInterval:         250 * time.Millisecond,
 		RandomizationFactor: 0.1,
 		Clock:               backoff.SystemClock,
-	}, bindCtx)
+	}, ctx)
 	// Overridden metric server address with the address this metric client is configured to use.
 	// This should be the same but may contain string replacements (e.g. "%ID%").
 	overriddenConf := *baseConf
 	overriddenConf.MetricServer = c.addr
 	overriddenConf.RootDir = c.rootDir
-	c.server = exec.Command(metricServerBinPath, overriddenConf.ToFlags()...)
-	cu := cleanup.Make(func() {
-		c.server = nil
-	})
-	defer cu.Clean()
-	c.server.SysProcAttr = &unix.SysProcAttr{
+	cmd := exec.Command(metricServerBinPath, overriddenConf.ToFlags()...)
+	cmd.SysProcAttr = &unix.SysProcAttr{
 		// Detach from this session, otherwise cmd will get SIGHUP and SIGCONT
 		// when re-parented.
 		Setsid: true,
@@ -217,37 +237,47 @@ func (c *MetricClient) SpawnServer(ctx context.Context, baseConf *config.Config,
 		return fmt.Errorf("cannot open devnull at %s: %w", os.DevNull, err)
 	}
 	defer devnull.Close() // Don't leak file descriptors.
-	c.server.Stdin = devnull
-	c.server.Stdout = devnull
-	c.server.Stderr = devnull
+	cmd.Stdin = devnull
+	cmd.Stdout = devnull
+	cmd.Stderr = devnull
 	// Set Args[0] to make easier to spot the sandbox process. Otherwise it's
 	// shown as `exe`.
-	c.server.Args[0] = "runsc-metrics"
-	c.server.Args = append(c.server.Args, "metric-server")
-	c.server.Args = append(c.server.Args, extraArgs...)
-	if err := c.server.Start(); err != nil {
+	cmd.Args[0] = "runsc-metrics"
+	cmd.Args = append(cmd.Args, "metric-server")
+	cmd.Args = append(cmd.Args, extraArgs...)
+	if err := testutil.StartCmd(cmd); err != nil {
 		return fmt.Errorf("cannot start metrics server: %w", err)
 	}
+	exited := make(chan error, 1)
+	go func() { exited <- testutil.WaitCmd(cmd) }()
 	launchBackoff.Reset()
-	for bindCtx.Err() == nil && c.HealthCheck(bindCtx) != nil {
+	for {
+		healthErr := c.HealthCheck(ctx)
+		if healthErr == nil {
+			// Another server at this address can pass the health check too.
+			healthErr = c.checkPID(ctx, cmd.Process.Pid)
+		}
+		if healthErr == nil {
+			c.server = &serverProcess{process: cmd.Process, exited: exited}
+			return nil
+		}
 		nextBackoff := launchBackoff.NextBackOff()
 		if nextBackoff == backoff.Stop {
-			break
+			if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+				return fmt.Errorf("cannot kill metrics server at %s: %w", c.addr, errors.Join(healthErr, err))
+			}
+			return fmt.Errorf("metrics server at %s did not become healthy in time: %w", c.addr, errors.Join(healthErr, <-exited))
 		}
-		time.Sleep(nextBackoff)
+		select {
+		case err := <-exited:
+			return fmt.Errorf("metrics server at %s exited during startup: %w", c.addr, errors.Join(healthErr, err))
+		case <-time.After(nextBackoff):
+		}
 	}
-	if err := unix.Kill(c.server.Process.Pid, 0); err != nil {
-		return fmt.Errorf("metrics server crashed: %w", c.server.Wait())
-	}
-	if bindCtx.Err() != nil {
-		return fmt.Errorf("metrics server did not bind to %s in time: %w", c.addr, bindCtx.Err())
-	}
-	cu.Release()
-	return nil
 }
 
-// ShutdownServer asks the metrics server to shut itself down.
-// It blocks until the server process has exited or the context expires.
+// ShutdownServer asks the metrics server to shut itself down. It blocks until
+// the server process has exited.
 func (c *MetricClient) ShutdownServer(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -256,20 +286,16 @@ func (c *MetricClient) ShutdownServer(ctx context.Context) error {
 	}
 	c.Close()
 	// The server will shut itself down ASAP after it gets SIGTERM.
-	if err := c.server.Process.Signal(syscall.SIGTERM); err != nil {
+	// If it has exited already, exited has its status.
+	if err := c.server.process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return fmt.Errorf("cannot send signal to metrics server: %w", err)
 	}
 	// Wait for the process to exit.
-	if err := c.server.Wait(); err != nil {
-		// When used in tests that use testutil.Reaper, it's possible that the metric server
-		// has already been reaped by it. In this case, do not treat this as an error.
-		if strings.Contains(err.Error(), "no child process") {
-			c.server = nil
-			return nil
-		}
+	err := <-c.server.exited
+	c.server = nil
+	if err != nil {
 		return fmt.Errorf("failed to wait for metrics server to exit: %w", err)
 	}
-	c.server = nil
 	return nil
 }
 
