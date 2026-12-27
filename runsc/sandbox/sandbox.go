@@ -190,6 +190,9 @@ type Sandbox struct {
 	PidIdentity uint64 `json:"pidIdentity,omitempty"`
 
 	// NetgoferPid is the PID of the netgofer running alongside the sandbox.
+	//
+	// +checklocksignore: Pid is atomic; netgoferMu keeps it in step with
+	// the child and reaper state.
 	NetgoferPid Pid `json:"netgoferPid"`
 
 	// UID is the user ID in the parent namespace that the sandbox is running as.

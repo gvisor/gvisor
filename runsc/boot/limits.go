@@ -36,8 +36,12 @@ func findName(lt limits.LimitType) string {
 var defaults defs
 
 type defs struct {
-	mu  sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	set *limits.LimitSet
+
+	// +checklocks:mu
 	err error
 }
 
@@ -57,6 +61,7 @@ func (d *defs) get() (*limits.LimitSet, error) {
 	return d.set, nil
 }
 
+// +checklocks:d.mu
 func (d *defs) initDefaults() error {
 	ls, err := limits.NewLinuxLimitSet()
 	if err != nil {
