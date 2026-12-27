@@ -25,14 +25,18 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"gvisor.dev/gvisor/pkg/control/server"
+	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/gvisorbinaries"
 	"gvisor.dev/gvisor/runsc/sandbox/sandboxtest"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -819,31 +823,126 @@ func TestCollectLinksAndRoutes_LoopbackExtraRoutes(t *testing.T) {
 	}
 }
 
+func stopNetgofer(t *testing.T, s *Sandbox) {
+	t.Helper()
+	if err := s.StopNetgofer(); err != nil {
+		t.Errorf("StopNetgofer() failed: %v", err)
+	}
+}
+
 func TestStopNetgoferNonChildKilledAfterGracePeriod(t *testing.T) {
 	s := &Sandbox{ID: "test-sandbox-id"}
-	pid := sandboxtest.StartNetgofer(t, s.ID)
+	pid := sandboxtest.StartProcess(t, gvisorbinaries.Netgofer.Name, s.ID)
 	s.NetgoferPid.Store(pid)
 
-	s.stopNetgofer()
+	stopNetgofer(t, s)
 
 	if got := s.NetgoferPid.Load(); got != 0 {
 		t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)
 	}
-	if running, err := specutils.IsProcessRunning(pid, 0); err != nil || running {
-		t.Errorf("fake netgofer running = (%t, %v), want (false, nil)", running, err)
+	running, err := specutils.IsProcessRunning(pid, 0)
+	if err != nil {
+		t.Errorf("checking fake netgofer: %v", err)
+	}
+	if running {
+		t.Error("fake netgofer is still running")
+	}
+}
+
+// TestDestroyContainerKillErrors checks that DestroyContainer reports that it
+// could stop neither the sandbox nor netgofer, and can be called again.
+func TestDestroyContainerKillErrors(t *testing.T) {
+	const sandboxID = "test-sandbox-id"
+	netgoferPID := sandboxtest.StartProcess(t, gvisorbinaries.Netgofer.Name, sandboxID)
+	sandboxPID := sandboxtest.StartProcess(t, sandboxName, sandboxID)
+	// The child changes its file descriptor limit, which applies to the whole
+	// process.
+	cmd := exec.Command("/proc/self/exe")
+	cmd.Env = append(
+		os.Environ(),
+		childRoleEnv+"="+roleDestroyWithoutFDs,
+		childSandboxIDEnv+"="+sandboxID,
+		childSandboxPIDEnv+"="+strconv.Itoa(sandboxPID),
+		childNetgoferPIDEnv+"="+strconv.Itoa(netgoferPID),
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("child failed: %v\n%s", err, out)
+	}
+}
+
+// TestDestroySubcontainerError checks when a subcontainer is destroyed although
+// its sandbox, which may be older than this runsc, reports an error.
+func TestDestroySubcontainerError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "control.sock")
+	fd, err := server.CreateSocket(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.CreateFromFD(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuck := urpc.RemoteError{Message: "container is stuck"}
+	srv.Register(&containerManager{destroySubcontainer: func(cid string) error {
+		if cid == "gone" {
+			return fmt.Errorf("container %q not found", cid)
+		}
+		return errors.New(stuck.Message)
+	}})
+	srv.StartServing()
+	t.Cleanup(func() { srv.Stop(time.Second) })
+
+	const sandboxID = "test-sandbox-id"
+	netgoferName := gvisorbinaries.Netgofer.Name
+	for _, tc := range []struct {
+		desc, cid string
+		// name and sandboxID are those of the process with the saved PID.
+		name, sandboxID string
+		// hasIdentity is set if the saved identity is that of the process.
+		hasIdentity bool
+		wantErr     error
+	}{
+		{desc: "not found", cid: "gone", name: sandboxName, sandboxID: sandboxID},
+		{desc: "running", cid: "stuck", name: sandboxName, sandboxID: sandboxID, wantErr: stuck},
+		{desc: "PID reused by netgofer", cid: "stuck", name: netgoferName, sandboxID: sandboxID},
+		{desc: "PID reused by other sandbox", cid: "stuck", name: sandboxName, sandboxID: "other"},
+		// The command line does not matter.
+		{desc: "same identity", cid: "stuck", name: netgoferName, sandboxID: "other", hasIdentity: true, wantErr: stuck},
+	} {
+		t.Run(tc.desc, func(t *testing.T) {
+			pid := sandboxtest.StartProcess(t, tc.name, tc.sandboxID)
+			defer func() {
+				if err := specutils.KillProcess(pid, 0); err != nil {
+					t.Error(err)
+				}
+			}()
+			s := &Sandbox{ID: sandboxID, ControlSocketPath: path}
+			s.Pid.Store(pid)
+			if tc.hasIdentity {
+				var err error
+				if s.PidIdentity, err = specutils.ProcessIdentity(pid); err != nil {
+					t.Fatal(err)
+				}
+				if s.PidIdentity == 0 {
+					t.Skip("the kernel has no pidfs")
+				}
+			}
+			if err := s.DestroyContainer(tc.cid); !errors.Is(err, tc.wantErr) {
+				t.Errorf("DestroyContainer() = %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 }
 
 func TestStopNetgoferNonChildRecycledPID(t *testing.T) {
 	s := &Sandbox{
-		ID:              "test-sandbox-id",
-		netgoferIsChild: false,
+		ID: "test-sandbox-id",
 	}
 	// Set NetgoferPid to the current test process's PID (simulating a recycled PID
 	// from a deserialized state.json whose process is not runsc-netgofer).
 	s.NetgoferPid.Store(os.Getpid())
 
-	s.stopNetgofer()
+	stopNetgofer(t, s)
 
 	if got := s.NetgoferPid.Load(); got != 0 {
 		t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)
@@ -861,7 +960,6 @@ func startFakeNetgofer(t *testing.T, s *Sandbox, args ...string) *exec.Cmd {
 	stopped := make(chan struct{})
 	s.netgoferMu.Lock()
 	s.NetgoferPid.Store(cmd.Process.Pid)
-	s.netgoferIsChild = true
 	s.netgoferStopped = stopped
 	s.netgoferMu.Unlock()
 	s.reapNetgoferBackground(cmd.Process.Pid, stopped)
@@ -870,7 +968,7 @@ func startFakeNetgofer(t *testing.T, s *Sandbox, args ...string) *exec.Cmd {
 
 func TestStopNetgoferChildExitsWithinGracePeriod(t *testing.T) {
 	s := &Sandbox{ID: "test-sandbox-id"}
-	// Hold stdin open so the child stays alive until stopNetgofer() is
+	// Hold stdin open so the child stays alive until StopNetgofer() is
 	// waiting on <-stopped, then close stdin to simulate netgofer observing its
 	// UDS peer closing and exiting on its own.
 	r, w, err := os.Pipe()
@@ -891,19 +989,18 @@ func TestStopNetgoferChildExitsWithinGracePeriod(t *testing.T) {
 	stopped := make(chan struct{})
 	s.netgoferMu.Lock()
 	s.NetgoferPid.Store(pid)
-	s.netgoferIsChild = true
 	s.netgoferStopped = stopped
 	s.netgoferMu.Unlock()
 	s.reapNetgoferBackground(pid, stopped)
 
-	// Close the pipe shortly after stopNetgofer() starts waiting, well within
-	// netgoferGracePeriod (100ms), so stopNetgofer() deterministically enters
+	// Close the pipe shortly after StopNetgofer() starts waiting, well within
+	// netgoferGracePeriod (100ms), so StopNetgofer() deterministically enters
 	// the `select { case <-stopped: ... }` block while NetgoferPid != 0.
 	go func() {
 		time.Sleep(10 * time.Millisecond)
 		_ = w.Close()
 	}()
-	s.stopNetgofer()
+	stopNetgofer(t, s)
 
 	if got := s.NetgoferPid.Load(); got != 0 {
 		t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)
@@ -919,7 +1016,7 @@ func TestStopNetgoferChildKilledAfterGracePeriod(t *testing.T) {
 	cmd := startFakeNetgofer(t, s, "/bin/sleep", "600")
 	pid := cmd.Process.Pid
 
-	s.stopNetgofer()
+	stopNetgofer(t, s)
 
 	if got := s.NetgoferPid.Load(); got != 0 {
 		t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)

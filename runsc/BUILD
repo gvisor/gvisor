@@ -136,7 +136,6 @@ deps_test(
         "@com_github_coreos_go_systemd_v22//",
         "@com_github_creack_pty//",
         "@com_github_godbus_dbus_v5//",
-        "@com_github_gofrs_flock//",
         "@com_github_google_subcommands//",
         "@com_github_moby_sys_capability//",
         "@com_github_mohae_deepcopy//",

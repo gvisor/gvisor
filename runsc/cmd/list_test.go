@@ -16,21 +16,13 @@ package cmd
 
 import (
 	"bytes"
-	"os"
 	"strings"
 	"testing"
 
-	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/container"
 )
 
 func TestList(t *testing.T) {
-	dir, err := os.MkdirTemp(testutil.TmpDir(), "list")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-
 	for _, tc := range []struct {
 		name string
 		list List
@@ -115,12 +107,12 @@ func TestList(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
 			for _, id := range tc.ids {
 				saver := container.StateFile{RootDir: dir, ID: id}
 				if err := saver.LockForNew(); err != nil {
 					t.Fatal(err)
 				}
-				defer saver.Destroy()
 				defer saver.UnlockOrDie()
 
 				if err := saver.SaveLocked(nil); err != nil {

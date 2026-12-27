@@ -2118,14 +2118,13 @@ func (l *Loader) destroySubcontainer(cid string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
-	if err != nil {
-		// Container doesn't exist.
-		return err
+	ep := l.processes[execID{cid: cid}]
+	if ep == nil {
+		return nil // Already destroyed.
 	}
 
 	// The container exists, but has it been started?
-	if tg != nil {
+	if ep.tg != nil {
 		if err := l.signalAllProcesses(cid, int32(linux.SIGKILL)); err != nil {
 			return fmt.Errorf("sending SIGKILL to all container processes: %w", err)
 		}
