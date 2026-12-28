@@ -9668,88 +9668,92 @@ func TestTCPUserTimeout(t *testing.T) {
 	}
 }
 
+// TestKeepaliveWithUserTimeout checks that the user timeout, and not the number
+// of unanswered probes, decides when an idle connection closes.
 func TestKeepaliveWithUserTimeout(t *testing.T) {
-	c := context.New(t, e2e.DefaultMTU)
-	defer c.Cleanup()
+	const interval = 3 * time.Second
+	for _, tc := range []struct {
+		name  string
+		count int
+		// probes is the number of probes sent before the user timeout.
+		probes int
+	}{
+		{name: "BeforeProbeCount", count: 10, probes: 1},
+		{name: "AfterProbeCount", count: 1, probes: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    clock,
+			})
+			defer c.Cleanup()
+			c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
 
-	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+			idleOpt := tcpip.KeepaliveIdleOption(interval)
+			intervalOpt := tcpip.KeepaliveIntervalOption(interval)
+			userTimeoutOpt := tcpip.TCPUserTimeoutOption(time.Duration(tc.probes+1) * interval)
+			for _, opt := range []tcpip.SettableSocketOption{&idleOpt, &intervalOpt, &userTimeoutOpt} {
+				if err := c.EP.SetSockOpt(opt); err != nil {
+					t.Fatalf("SetSockOpt(%#v): %s", opt, err)
+				}
+			}
+			if err := c.EP.SetSockOptInt(tcpip.KeepaliveCountOption, tc.count); err != nil {
+				t.Fatalf("SetSockOptInt(KeepaliveCountOption, %d): %s", tc.count, err)
+			}
+			c.EP.SocketOptions().SetKeepAlive(true)
 
-	origEstablishedTimedout := c.Stack().Stats().TCP.EstablishedTimedout.Value()
+			iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			for range tc.probes {
+				clock.Advance(interval)
+				b := c.GetPacket()
+				defer b.Release()
+				checker.IPv4(t, b,
+					checker.TCP(
+						checker.DstPort(context.TestPort),
+						checker.TCPSeqNum(uint32(c.IRS)),
+						checker.TCPAckNum(uint32(iss)),
+						checker.TCPFlags(header.TCPFlagAck),
+					),
+				)
+			}
 
-	const keepAliveIdle = 100 * time.Millisecond
-	const keepAliveInterval = 3 * time.Second
-	keepAliveIdleOption := tcpip.KeepaliveIdleOption(keepAliveIdle)
-	if err := c.EP.SetSockOpt(&keepAliveIdleOption); err != nil {
-		t.Fatalf("c.EP.SetSockOpt(&%T(%s)): %s", keepAliveIdleOption, keepAliveIdle, err)
-	}
-	keepAliveIntervalOption := tcpip.KeepaliveIntervalOption(keepAliveInterval)
-	if err := c.EP.SetSockOpt(&keepAliveIntervalOption); err != nil {
-		t.Fatalf("c.EP.SetSockOpt(&%T(%s)): %s", keepAliveIntervalOption, keepAliveInterval, err)
-	}
-	if err := c.EP.SetSockOptInt(tcpip.KeepaliveCountOption, 10); err != nil {
-		t.Fatalf("c.EP.SetSockOptInt(tcpip.KeepaliveCountOption, 10): %s", err)
-	}
-	c.EP.SocketOptions().SetKeepAlive(true)
+			// The connection stays open until the user timeout.
+			ept := endpointTester{c.EP}
+			clock.Advance(interval - time.Nanosecond)
+			ept.CheckReadError(t, &tcpip.ErrWouldBlock{})
+			clock.Advance(time.Nanosecond)
 
-	// Set userTimeout to be the duration to be 1 keepalive
-	// probes. Which means that after the first probe is sent
-	// the second one should cause the connection to be
-	// closed due to userTimeout being hit.
-	userTimeout := tcpip.TCPUserTimeoutOption(keepAliveInterval)
-	if err := c.EP.SetSockOpt(&userTimeout); err != nil {
-		t.Fatalf("c.EP.SetSockOpt(&%T(%s)): %s", userTimeout, keepAliveInterval, err)
-	}
+			// The connection should be closed with a timeout.
+			// Send an ACK to trigger a RST from the stack as the endpoint should
+			// be dead.
+			c.SendPacket(nil, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: c.Port,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  iss,
+				AckNum:  c.IRS + 1,
+				RcvWnd:  30000,
+			})
 
-	// Check that the connection is still alive.
-	ept := endpointTester{c.EP}
-	ept.CheckReadError(t, &tcpip.ErrWouldBlock{})
+			v := c.GetPacket()
+			defer v.Release()
+			checker.IPv4(t, v, checker.TCP(
+				checker.DstPort(context.TestPort),
+				checker.TCPSeqNum(uint32(c.IRS+1)),
+				checker.TCPAckNum(uint32(0)),
+				checker.TCPFlags(header.TCPFlagRst),
+			))
 
-	// Now receive 1 keepalives, but don't ACK it.
-	b := c.GetPacket()
-	defer b.Release()
-	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
-	checker.IPv4(t, b,
-		checker.TCP(
-			checker.DstPort(context.TestPort),
-			checker.TCPSeqNum(uint32(c.IRS)),
-			checker.TCPAckNum(uint32(iss)),
-			checker.TCPFlags(header.TCPFlagAck),
-		),
-	)
-
-	// Sleep for a little over the KeepAlive interval to make sure
-	// the timer has time to fire after the last ACK and close the
-	// close the socket.
-	time.Sleep(keepAliveInterval + keepAliveInterval/2)
-
-	// The connection should be closed with a timeout.
-	// Send an ACK to trigger a RST from the stack as the endpoint should
-	// be dead.
-	c.SendPacket(nil, &context.Headers{
-		SrcPort: context.TestPort,
-		DstPort: c.Port,
-		Flags:   header.TCPFlagAck,
-		SeqNum:  iss,
-		AckNum:  c.IRS + 1,
-		RcvWnd:  30000,
-	})
-
-	v := c.GetPacket()
-	defer v.Release()
-	checker.IPv4(t, v, checker.TCP(
-		checker.DstPort(context.TestPort),
-		checker.TCPSeqNum(uint32(c.IRS+1)),
-		checker.TCPAckNum(uint32(0)),
-		checker.TCPFlags(header.TCPFlagRst),
-	),
-	)
-
-	ept.CheckReadError(t, &tcpip.ErrTimeout{})
-	if got, want := c.Stack().Stats().TCP.EstablishedTimedout.Value(), origEstablishedTimedout+1; got != want {
-		t.Errorf("got c.Stack().Stats().TCP.EstablishedTimedout = %d, want = %d", got, want)
-	}
-	if got := c.Stack().Stats().TCP.CurrentConnected.Value(); got != 0 {
-		t.Errorf("got stats.TCP.CurrentConnected.Value() = %d, want = 0", got)
+			ept.CheckReadError(t, &tcpip.ErrTimeout{})
+			if got, want := c.Stack().Stats().TCP.EstablishedTimedout.Value(), uint64(1); got != want {
+				t.Errorf("got c.Stack().Stats().TCP.EstablishedTimedout = %d, want = %d", got, want)
+			}
+			if got := c.Stack().Stats().TCP.CurrentConnected.Value(); got != 0 {
+				t.Errorf("got stats.TCP.CurrentConnected.Value() = %d, want = 0", got)
+			}
+		})
 	}
 }
 

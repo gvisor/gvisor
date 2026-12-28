@@ -126,3 +126,54 @@ func TestTCPUserTimeout(t *testing.T) {
 		}
 	}
 }
+
+// TestKeepaliveUserTimeout checks that TCP_USER_TIMEOUT replaces the limit of
+// TCP_KEEPCNT unanswered keepalive probes.
+func TestKeepaliveUserTimeout(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		userTimeout time.Duration
+		wantProbes  int
+	}{
+		{name: "ProbeCount", wantProbes: 1},
+		// Without the user timeout, TCP_KEEPCNT would allow only one probe.
+		{name: "UserTimeout", userTimeout: 6 * time.Second, wantProbes: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dut := testbench.NewDUT(t)
+			listener, port := dut.CreateListener(t, unix.SOCK_STREAM, unix.IPPROTO_TCP, 1)
+			defer dut.Close(t, listener)
+			conn := dut.Net.NewTCPIPv4(t, testbench.TCP{DstPort: &port}, testbench.TCP{SrcPort: &port})
+			defer conn.Close(t)
+			conn.Connect(t)
+			fd, _ := dut.Accept(t, listener)
+			defer dut.Close(t, fd)
+
+			dut.SetSockOptInt(t, fd, unix.SOL_TCP, unix.TCP_KEEPIDLE, 1)
+			dut.SetSockOptInt(t, fd, unix.SOL_TCP, unix.TCP_KEEPINTVL, 1)
+			dut.SetSockOptInt(t, fd, unix.SOL_TCP, unix.TCP_KEEPCNT, 1)
+			dut.SetSockOptInt(t, fd, unix.SOL_TCP, unix.TCP_USER_TIMEOUT, int32(tt.userTimeout.Milliseconds()))
+			dut.SetSockOptInt(t, fd, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1)
+
+			probe := testbench.TCP{
+				Flags:  testbench.TCPFlags(header.TCPFlagAck),
+				SeqNum: testbench.Uint32(uint32(*conn.RemoteSeqNum(t) - 1)),
+			}
+			for i := range tt.wantProbes {
+				if _, err := conn.Expect(t, probe, 4*time.Second); err != nil {
+					t.Fatalf("keepalive probe %d: %s", i, err)
+				}
+			}
+			dut.PollOne(t, fd, unix.POLLERR, tt.userTimeout+4*time.Second)
+			if got, want := unix.Errno(dut.GetSockOptInt(t, fd, unix.SOL_SOCKET, unix.SO_ERROR)), unix.ETIMEDOUT; got != want {
+				t.Errorf("SO_ERROR = %v, want %v", got, want)
+			}
+			if tt.userTimeout == 0 {
+				// The connection has ended, so all its probes were sent.
+				if got, err := conn.Expect(t, probe, time.Second); err == nil {
+					t.Errorf("more than TCP_KEEPCNT probes: %s", got)
+				}
+			}
+		})
+	}
+}
