@@ -15,11 +15,14 @@
 package transport
 
 import (
+	"bytes"
 	"errors"
+	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -192,5 +195,38 @@ func TestFailedHostWaiterRegistration(t *testing.T) {
 	case <-ch:
 		t.Fatal("failed registration received a notification")
 	default:
+	}
+}
+
+// TestShortReadIntoManyBuffers verifies that a receive into more buffers than
+// the host accepts in one call only changes the bytes that it received.
+func TestShortReadIntoManyBuffers(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET, 0)
+	if err != nil {
+		t.Fatalf("Socketpair: %v", err)
+	}
+	defer func() {
+		for _, fd := range fds {
+			if err := unix.Close(fd); err != nil {
+				t.Errorf("Close(%d): %v", fd, err)
+			}
+		}
+	}()
+
+	message := []byte("message")
+	if n, err := unix.Write(fds[0], message); err != nil || n != len(message) {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(message))
+	}
+
+	// Each byte is a buffer of its own.
+	got := bytes.Repeat([]byte{0xff}, hostfd.MaxSendRecvMsgIov+1)
+	want := slices.Concat(message, got[len(message):])
+	bufs := slices.Collect(slices.Chunk(got, 1))
+	n, msgLen, _, _, err := fdReadVec(fds[1], bufs, nil /* control */, false /* peek */, int64(len(got)))
+	if err != nil || n != int64(len(message)) || msgLen != n {
+		t.Fatalf("fdReadVec = (%d, %d, %v), want (%d, %d, nil)", n, msgLen, err, len(message), len(message))
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("buffers after a receive of %q = %q, want %q", message, got, want)
 	}
 }
