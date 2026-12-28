@@ -14,10 +14,16 @@
 
 #include "test/util/proc_util.h"
 
+#include <sys/types.h>
+#include <unistd.h>
+
 #include "gmock/gmock.h"
+#include "gtest/gtest-spi.h"
 #include "gtest/gtest.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 using ::testing::ElementsAreArray;
 using ::testing::IsEmpty;
@@ -124,6 +130,26 @@ TEST(ParseProcMapsLineTest, WithFilenameContainingSpaces) {
   EXPECT_EQ(entry.minor, 0x05);
   EXPECT_EQ(entry.inode, 1432484);
   EXPECT_EQ(entry.filename, "/dev/zero (deleted)");
+}
+
+TEST(StartBlockedThreadTest, FunctionReturnsWithoutBlocking) {
+  EXPECT_NONFATAL_FAILURE(StartBlockedThread([] {}), "errno=3");
+}
+
+TEST(StartBlockedThreadTest, ReturnsTid) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  FileDescriptor wfd(fds[1]);
+  pid_t tid;
+  const BlockedThread blocked = StartBlockedThread([&] {
+    tid = gettid();
+    char c;
+    EXPECT_THAT(read(rfd.get(), &c, 1), SyscallSucceedsWithValue(0));
+  });
+  wfd.reset();
+  blocked.thread->Join();
+  EXPECT_EQ(blocked.tid, tid);
 }
 
 }  // namespace

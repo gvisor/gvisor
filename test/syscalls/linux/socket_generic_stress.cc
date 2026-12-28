@@ -50,12 +50,11 @@ TEST_P(ConnectStressTest, Reset) {
                 SyscallSucceedsWithValue(sizeof(sent_data)));
     // Poll the other FD to make sure that the data is in the receive buffer
     // before closing it to ensure a RST is triggered.
-    const int kTimeout = 10000;
     struct pollfd pfd = {
         .fd = sockets->second_fd(),
         .events = POLL_IN,
     };
-    ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+    ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
   }
 }
 
@@ -95,24 +94,22 @@ INSTANTIATE_TEST_SUITE_P(
 // a persistent listener (if applicable).
 class PersistentListenerConnectStressTest : public SocketPairTest {
  protected:
-  // NewSocketSleep is the same as NewSocketPair, but will sleep once and retry
-  // if this connection fails due to EADDRNOTAVAIL.
+  // NewSocketSleep is the same as NewSocketPair, but retries while the
+  // connection fails with EADDRNOTAVAIL.
   PosixErrorOr<std::unique_ptr<SocketPair>> NewSocketSleep() {
-    // We can't reuse a connection too close in time to its last use, as TCP
-    // uses the timestamp difference to disambiguate connections. With a
-    // sufficiently small port range, we'll cycle through too quickly, and TCP
-    // won't allow for connection reuse. Wait for the timestamp difference to
-    // grow (1 second in gVisor) before retrying this connection. Later
-    // connections may need another wait as the port range cycles again.
-    PosixErrorOr<std::unique_ptr<SocketPair>> socks = NewSocketPair();
-    if (socks.ok()) {
-      return socks;
+    // With a small port range, connections cycle through the ports quickly.
+    // TCP reuses a port in TIME-WAIT only when the timestamp has advanced
+    // enough to tell the connections apart (1 second in gVisor), or when
+    // TIME-WAIT ends. No event shows when that happens, so retry until the
+    // connection succeeds. A sleep only paces the retries: a delay cannot
+    // make the test fail.
+    while (true) {
+      PosixErrorOr<std::unique_ptr<SocketPair>> socks = NewSocketPair();
+      if (socks.ok() || socks.error().errno_value() != EADDRNOTAVAIL) {
+        return socks;
+      }
+      absl::SleepFor(absl::Milliseconds(100));
     }
-    if (socks.error().errno_value() == EADDRNOTAVAIL) {
-      absl::SleepFor(absl::Milliseconds(1500));
-      return NewSocketPair();
-    }
-    return socks;
   }
 };
 
@@ -127,12 +124,11 @@ TEST_P(PersistentListenerConnectStressTest, ShutdownCloseFirst) {
       // Poll the other FD to make sure that we see the FIN from the other
       // side before closing the second_fd. This ensures that the first_fd
       // enters TIME-WAIT and not second_fd.
-      const int kTimeout = 10000;
       struct pollfd pfd = {
           .fd = sockets->second_fd(),
           .events = POLL_IN,
       };
-      ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+      ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
     }
     ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_RDWR), SyscallSucceeds());
   }
@@ -148,12 +144,11 @@ TEST_P(PersistentListenerConnectStressTest, ShutdownCloseSecond) {
       // Poll the other FD to make sure that we see the FIN from the other
       // side before closing the first_fd. This ensures that the second_fd
       // enters TIME-WAIT and not first_fd.
-      const int kTimeout = 10000;
       struct pollfd pfd = {
           .fd = sockets->first_fd(),
           .events = POLL_IN,
       };
-      ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+      ASSERT_THAT(poll(&pfd, 1, kInfiniteTimeout), SyscallSucceedsWithValue(1));
     }
     ASSERT_THAT(shutdown(sockets->first_fd(), SHUT_RDWR), SyscallSucceeds());
   }

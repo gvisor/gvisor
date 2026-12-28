@@ -239,16 +239,29 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
   std::atomic<int> ready_count{0};
   std::atomic<bool> t1_exited{false};
 
-  auto wait_for_phase = [&phase](int p) {
-    while (phase.load(std::memory_order_acquire) != p) {
-      absl::SleepFor(absl::Microseconds(50));
-    }
+  // Set when a thread stops early, so that the other threads stop waiting.
+  std::atomic<bool> failed{false};
+  auto record_failure = [&failed] {
+    return Cleanup([&failed] {
+      if (::testing::Test::HasFatalFailure()) {
+        failed.store(true, std::memory_order_release);
+      }
+    });
   };
 
-  auto wait_for_ready = [&ready_count](int expected) {
-    const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  auto wait_for_phase = [&phase, &failed](int p) {
+    while (phase.load(std::memory_order_acquire) != p) {
+      if (failed.load(std::memory_order_acquire)) {
+        return false;
+      }
+      absl::SleepFor(absl::Microseconds(50));
+    }
+    return true;
+  };
+
+  auto wait_for_ready = [&ready_count, &failed](int expected) {
     while (ready_count.load(std::memory_order_acquire) != expected) {
-      if (absl::Now() > deadline) {
+      if (failed.load(std::memory_order_acquire)) {
         return false;
       }
       absl::SleepFor(absl::Microseconds(50));
@@ -262,12 +275,15 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
 
   // Thread 1 sets GS to page1, then changes to page1_new, and exits.
   t1 = std::make_unique<ScopedThread>([&]() {
+    const auto on_exit = record_failure();
     ASSERT_THAT(arch_prctl(ARCH_SET_GS, reinterpret_cast<uintptr_t>(page1)),
                 SyscallSucceeds());
     ready_count.fetch_add(1, std::memory_order_release);
 
     // Phase 1: Verify initial GS and syscall preservation.
-    wait_for_phase(1);
+    if (!wait_for_phase(1)) {
+      return;
+    }
     uintptr_t read_gs = 0;
     EXPECT_THAT(arch_prctl(ARCH_GET_GS, reinterpret_cast<uintptr_t>(&read_gs)),
                 SyscallSucceeds());
@@ -286,7 +302,9 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
     ready_count.fetch_add(1, std::memory_order_release);
 
     // Phase 2: Change GS to page1_new and write through %gs:0.
-    wait_for_phase(2);
+    if (!wait_for_phase(2)) {
+      return;
+    }
     ASSERT_THAT(arch_prctl(ARCH_SET_GS, reinterpret_cast<uintptr_t>(page1_new)),
                 SyscallSucceeds());
 
@@ -305,19 +323,24 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
     ready_count.fetch_add(1, std::memory_order_release);
 
     // Phase 3: Restore GS and exit thread.
-    wait_for_phase(3);
+    if (!wait_for_phase(3)) {
+      return;
+    }
     EXPECT_THAT(arch_prctl(ARCH_SET_GS, orig_gs), SyscallSucceeds());
   });
 
   // Thread 2 sets GS to page2 and remains running while Thread 1 modifies and
   // exits.
   t2 = std::make_unique<ScopedThread>([&]() {
+    const auto on_exit = record_failure();
     ASSERT_THAT(arch_prctl(ARCH_SET_GS, reinterpret_cast<uintptr_t>(page2)),
                 SyscallSucceeds());
     ready_count.fetch_add(1, std::memory_order_release);
 
     // Phase 1: Verify initial GS and syscall preservation.
-    wait_for_phase(1);
+    if (!wait_for_phase(1)) {
+      return;
+    }
     uintptr_t read_gs = 0;
     EXPECT_THAT(arch_prctl(ARCH_GET_GS, reinterpret_cast<uintptr_t>(&read_gs)),
                 SyscallSucceeds());
@@ -336,7 +359,9 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
     ready_count.fetch_add(1, std::memory_order_release);
 
     // Phase 2: Verify Thread 2's GS is unaffected by Thread 1 modifying its GS.
-    wait_for_phase(2);
+    if (!wait_for_phase(2)) {
+      return;
+    }
     read_gs = 0;
     EXPECT_THAT(arch_prctl(ARCH_GET_GS, reinterpret_cast<uintptr_t>(&read_gs)),
                 SyscallSucceeds());
@@ -350,7 +375,9 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
     ready_count.fetch_add(1, std::memory_order_release);
 
     // Phase 3: Verify Thread 2's GS is unaffected by Thread 1 exiting.
-    wait_for_phase(3);
+    if (!wait_for_phase(3)) {
+      return;
+    }
     while (!t1_exited.load(std::memory_order_acquire)) {
       absl::SleepFor(absl::Microseconds(50));
     }
@@ -375,10 +402,13 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
 
   // Thread 3 never calls ARCH_SET_GS and verifies its GS remains default.
   t3 = std::make_unique<ScopedThread>([&]() {
+    const auto on_exit = record_failure();
     ready_count.fetch_add(1, std::memory_order_release);
 
     // Phase 1: Untouched GS should equal orig_gs.
-    wait_for_phase(1);
+    if (!wait_for_phase(1)) {
+      return;
+    }
     uintptr_t read_gs = 0xdead;
     EXPECT_THAT(arch_prctl(ARCH_GET_GS, reinterpret_cast<uintptr_t>(&read_gs)),
                 SyscallSucceeds());
@@ -388,7 +418,9 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
     ready_count.fetch_add(1, std::memory_order_release);
 
     // Phase 2: Still orig_gs after other threads modified GS.
-    wait_for_phase(2);
+    if (!wait_for_phase(2)) {
+      return;
+    }
     read_gs = 0xdead;
     EXPECT_THAT(arch_prctl(ARCH_GET_GS, reinterpret_cast<uintptr_t>(&read_gs)),
                 SyscallSucceeds());
@@ -396,7 +428,9 @@ TEST(ArchPrctlTest, MultithreadedGetSetGS) {
     ready_count.fetch_add(1, std::memory_order_release);
 
     // Phase 3: Still orig_gs after Thread 1 exited.
-    wait_for_phase(3);
+    if (!wait_for_phase(3)) {
+      return;
+    }
     while (!t1_exited.load(std::memory_order_acquire)) {
       absl::SleepFor(absl::Microseconds(50));
     }
