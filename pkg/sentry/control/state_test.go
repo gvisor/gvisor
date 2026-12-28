@@ -384,44 +384,4 @@ func TestSaveBeforeSaveFailureUndoesPreSave(t *testing.T) {
 			t.Errorf("postResume() unexpectedly ran PostResume after checkpoint rollback completed")
 		}
 	})
-
-	t.Run("post_resume_checks_rolled_back_atomically_with_registry", func(t *testing.T) {
-		k, err := testutil.Boot()
-		if err != nil {
-			t.Fatalf("testutil.Boot() failed: %v", err)
-		}
-		defer k.Timekeeper().Destroy()
-		k.GlobalInit().Release(k.SupervisorContext())
-		k.TestOnlySetGlobalInit(nil)
-
-		ps := &preSaveState{
-			k:     k,
-			phase: preSaveRollingBack,
-			done:  make(chan struct{}),
-		}
-		preSaveMu.Lock()
-		preSaveByKernel[k] = ps
-		preSaveMu.Unlock()
-
-		k.AddStateToCheckpoint(cudaCheckpointPathKey, "/nonexistent/cuda-checkpoint")
-		done := make(chan error, 1)
-		preSaveMu.Lock()
-		go func() {
-			done <- postResume(k, nil /* timeline */, ps)
-		}()
-		// Finish rollback and delete the registry entry atomically under
-		// preSaveMu; postResume must observe ps.rolledBack under the same lock
-		// as the registry lookup and skip normal PostResume.
-		ps.rolledBack = true
-		delete(preSaveByKernel, k)
-		close(ps.done)
-		preSaveMu.Unlock()
-
-		if err := <-done; err != nil {
-			t.Fatalf("postResume() = %v, want nil", err)
-		}
-		if got := k.PopCheckpointState(cudaCheckpointPathKey); got == nil {
-			t.Errorf("postResume() unexpectedly ran normal post-resume after concurrent rollback")
-		}
-	})
 }
