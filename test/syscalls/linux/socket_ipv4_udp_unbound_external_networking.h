@@ -15,6 +15,8 @@
 #ifndef GVISOR_TEST_SYSCALLS_LINUX_SOCKET_IPV4_UDP_UNBOUND_EXTERNAL_NETWORKING_H_
 #define GVISOR_TEST_SYSCALLS_LINUX_SOCKET_IPV4_UDP_UNBOUND_EXTERNAL_NETWORKING_H_
 
+#include <tuple>
+
 #include "test/syscalls/linux/socket_ip_udp_unbound_external_networking.h"
 
 namespace gvisor {
@@ -22,8 +24,7 @@ namespace testing {
 
 // Test fixture for tests that apply to unbound IPv4 UDP sockets in a sandbox
 // with external networking support.
-class IPv4UDPUnboundExternalNetworkingSocketTest
-    : public IPUDPUnboundExternalNetworkingSocketTest {
+class IPv4UDPExternalNetworkingTestBase : public virtual ::testing::Test {
  protected:
   void SetUp() override;
 
@@ -37,6 +38,25 @@ class IPv4UDPUnboundExternalNetworkingSocketTest
 
  private:
   std::optional<std::pair<int, sockaddr_in>> lo_if_, eth_if_;
+};
+
+class IPv4UDPUnboundExternalNetworkingSocketTest
+    : public IPv4UDPExternalNetworkingTestBase,
+      public ::testing::WithParamInterface<SocketKind> {
+ protected:
+  PosixErrorOr<std::unique_ptr<FileDescriptor>> NewSocket() const {
+    return GetParam().Create();
+  }
+};
+
+class IPv4UDPBroadcastBoundSocketTest
+    : public IPv4UDPExternalNetworkingTestBase,
+      public ::testing::WithParamInterface<
+          std::tuple<SocketKind, TestAddress>> {
+ protected:
+  PosixErrorOr<std::unique_ptr<FileDescriptor>> NewSocket() const {
+    return std::get<0>(GetParam()).Create();
+  }
 };
 
 }  // namespace testing
