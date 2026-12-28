@@ -845,12 +845,8 @@ void TestHangupDuringConnect(const SocketInetTestParam& param,
     struct pollfd pfd = {
         .fd = client.get(),
     };
-    constexpr int kTimeout = 2000;
-    // NB: poll indefinitely on Fuchsia to avoid timing out in Infra.
-    int n =
-        poll(&pfd, 1, GvisorPlatform() == Platform::kFuchsia ? -1 : kTimeout);
-    ASSERT_GE(n, 0) << strerror(errno);
-    ASSERT_EQ(n, 1);
+    ASSERT_THAT(poll(&pfd, /*nfds=*/1, /*timeout=*/-1),
+                SyscallSucceedsWithValue(1));
     ASSERT_EQ(pfd.revents, POLLHUP | POLLERR);
     ASSERT_EQ(close(client.release()), 0) << strerror(errno);
   }
@@ -870,8 +866,6 @@ TEST_P(SocketInetLoopbackTest, TCPListenShutdownDuringConnect) {
 
 void TestListenHangupConnectingRead(const SocketInetTestParam& param,
                                     void (*hangup)(FileDescriptor&)) {
-  constexpr int kTimeout = 2000;
-
   TestAddress const& listener = param.listener;
   TestAddress const& connector = param.connector;
 
@@ -912,18 +906,24 @@ void TestListenHangupConnectingRead(const SocketInetTestParam& param,
   // backlog of 1. See commit c609e6aae4efcf383fe86b195d1b060befcb3666 for more
   // explanation.
   //
-  // If we timeout connecting to loopback, we're on a kernel with no backlog.
+  // On a kernel with no backlog, the connection never completes. Nothing
+  // reports that, so give up after a time that is usually enough to connect to
+  // loopback.
   pollfd pfd = {
       .fd = established_client.get(),
       .events = POLLIN | POLLOUT,
   };
-  if (!poll(&pfd, 1, kTimeout)) {
-    // We're on one of those kernels. It should be impossible to establish the
-    // connection, so connect will always return EALREADY.
-    EXPECT_THAT(connect(established_client.get(), AsSockAddr(&conn_addr),
-                        connector.addr_len),
-                SyscallFailsWithErrno(EALREADY));
-    return;
+  int ready;
+  ASSERT_THAT(ready = poll(&pfd, /*nfds=*/1, /*timeout=*/2000),
+              SyscallSucceeds());
+  if (ready == 0) {
+    ret = connect(established_client.get(), AsSockAddr(&conn_addr),
+                  connector.addr_len);
+    if (ret == -1 && errno == EALREADY) {
+      GTEST_SKIP() << "the kernel accepts no connection with a backlog of 0";
+    }
+    // The machine was slow, and the connection completed after all.
+    ASSERT_THAT(ret, AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EISCONN)));
   }
 
   // Ensure that the accept queue has the completed connection.
@@ -931,7 +931,8 @@ void TestListenHangupConnectingRead(const SocketInetTestParam& param,
       .fd = listen_fd.get(),
       .events = POLLIN,
   };
-  ASSERT_THAT(poll(&pfd, 1, kTimeout), SyscallSucceedsWithValue(1));
+  ASSERT_THAT(poll(&pfd, /*nfds=*/1, /*timeout=*/-1),
+              SyscallSucceedsWithValue(1));
   ASSERT_EQ(pfd.revents, POLLIN);
 
   FileDescriptor connecting_client = ASSERT_NO_ERRNO_AND_VALUE(
@@ -964,10 +965,9 @@ void TestListenHangupConnectingRead(const SocketInetTestParam& param,
         .fd = fd,
     };
     // When the listening socket is closed, the peer would reset the connection.
-    // NB: poll indefinitely on Fuchsia to avoid timing out in Infra.
-    EXPECT_THAT(
-        poll(&pfd, 1, GvisorPlatform() == Platform::kFuchsia ? -1 : kTimeout),
-        SyscallSucceedsWithValue(1));
+    // The connecting client learns that only when it sends its SYN again.
+    EXPECT_THAT(poll(&pfd, /*nfds=*/1, /*timeout=*/-1),
+                SyscallSucceedsWithValue(1));
     EXPECT_EQ(pfd.revents, POLLHUP | POLLERR);
     char c;
     EXPECT_THAT(read(fd, &c, sizeof(c)), SyscallFailsWithErrno(expected_errno));
