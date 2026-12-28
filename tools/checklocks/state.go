@@ -33,6 +33,10 @@ import (
 type lockInfo struct {
 	exclusive bool
 	object    types.Object
+
+	// identity names the mutex for callbacks that can borrow the lock. The
+	// analysis of the function that holds the lock does not use it.
+	identity lockIdentity
 }
 
 // valueIdentity preserves the identity resolved when a value was evaluated.
@@ -82,6 +86,11 @@ type lockState struct {
 	// defers are the stack of defers that have been pushed.
 	defers []*ssa.Defer
 
+	// uncertain is shared by all states of an analysis. It is set if the locks
+	// at some instruction can differ from the ones that the analysis found, for
+	// example after the release of an unknown lock, or can have another identity.
+	uncertain *bool
+
 	// refs indicates the number of references on this structure. If it's
 	// greater than one, we will do copy-on-write.
 	refs *int32
@@ -117,6 +126,7 @@ func newLockState() *lockState {
 		valueIDs:      &valueIDAllocator{ids: make(map[ssa.Value]uint64)},
 		loaded:        make(map[*ssa.UnOp]valueIdentity),
 		defers:        make([]*ssa.Defer, 0),
+		uncertain:     new(bool),
 		refs:          &refs,
 	}
 }
@@ -138,6 +148,7 @@ func (l *lockState) fork() *lockState {
 		valueIDs:      l.valueIDs,
 		loaded:        l.loaded,
 		defers:        l.defers,
+		uncertain:     l.uncertain,
 		refs:          l.refs,
 	}
 }
@@ -204,6 +215,7 @@ func (l *lockState) lockField(rv resolvedValue, exclusive bool) (string, bool) {
 	l.lockedMutexes[s] = lockInfo{
 		exclusive: exclusive,
 		object:    obj,
+		identity:  identifyLock(rv),
 	}
 	return s, true
 }
@@ -221,9 +233,11 @@ func (l *lockState) unlockField(rv resolvedValue, exclusive bool) (string, bool)
 	s = l.aliasKey(s)
 	info, ok := l.lockedMutexes[s]
 	if !ok {
+		*l.uncertain = true
 		return s, false
 	}
 	if info.exclusive != exclusive {
+		*l.uncertain = true
 		return s, false
 	}
 	l.modify()
@@ -244,9 +258,11 @@ func (l *lockState) downgradeField(rv resolvedValue) (string, bool) {
 	s = l.aliasKey(s)
 	info, ok := l.lockedMutexes[s]
 	if !ok {
+		*l.uncertain = true
 		return s, false
 	}
 	if !info.exclusive {
+		*l.uncertain = true
 		return s, false
 	}
 	l.modify()
@@ -460,6 +476,9 @@ func (l *lockState) intersect(other *lockState) {
 	l.modify()
 	maps.DeleteFunc(l.lockedMutexes, func(key string, info lockInfo) bool {
 		otherInfo, ok := other.lockedMutexes[key]
+		if ok && info.identity != otherInfo.identity {
+			*l.uncertain = true
+		}
 		return !ok || info.exclusive != otherInfo.exclusive
 	})
 	maps.DeleteFunc(l.aliases, func(key, value string) bool { return other.aliases[key] != value })

@@ -247,12 +247,15 @@ registration, while closures can observe and modify captured variables when they
 execute.
 
 However, if a closure is passed to another function, the anonymous function
-backing that closure will be analyzed assuming no available lock state. For
-example, the following will report violations:
+backing that closure will be analyzed assuming no available lock state. The same
+is true for a bound method, such as `ts.method`. For example, the following will
+report violations:
 
 ```go
-func runFunc(f func()) {
-  f()
+var saved func()
+
+func saveFunc(f func()) {
+  saved = f
 }
 
 func foo(ts *testStruct) {
@@ -260,7 +263,7 @@ func foo(ts *testStruct) {
     ts.guardedField = 1
   }
   ts.mu.Lock()
-  runFunc(x) // We can't know what will happen with x.
+  saveFunc(x) // We can't know what will happen with x.
   ts.mu.Unlock()
 }
 ```
@@ -269,6 +272,66 @@ Since x cannot be annotated, this may require use of the force annotation used
 below. However, if anonymous functions and closures require annotations, there
 may be an opportunity to split them into named functions for improved analysis
 and debuggability, and avoid the need to use force annotations.
+
+#### Callbacks
+
+A closure or bound method can borrow locks from its caller if the function that
+receives it, the helper, is one of the following:
+
+*   A package-level function that only calls the callback, directly or through
+    another such function, and reads variables, pointers, and elements of
+    slices. For example, `slices.ContainsFunc(keys, e.hasKeyLocked)` can call a
+    method that requires `e.mu` if the caller holds it. `slices.SortFunc` is not
+    such a function, because it writes to memory. The parameter must have an
+    unnamed type, such as `func(int) bool`.
+*   A method that only locks a mutex field of its receiver, defers the matching
+    unlock, and calls its only parameter, which is a function without
+    parameters. The callback also borrows this lock.
+
+checklocks infers this from the body of the helper, also in other packages. It
+analyzes the callback without any lock state, as above, but does not report a
+missing lock if each call of the helper that passes the callback holds that
+lock, in the necessary mode. A callback borrows nothing if it releases a lock
+that it did not lock itself, or if an annotation in it forces or ignores the
+requirement of a borrowed lock. If the callback locks a mutex that its caller
+holds, checklocks does not detect it.
+
+The caller and the callback must name the lock through the same variable or
+value, followed only by fields that are not pointers. This identifies the mutex
+even if the code replaces pointers in memory:
+
+*   A variable that the callback captures must be assigned only once, where it
+    is declared, and its address must not be taken.
+*   A lock that is reached through a pointer in a field, a map, a slice or a
+    package-level variable cannot be borrowed, because the code can replace that
+    pointer. Assign the pointer to a local variable, and use this variable for
+    the lock and in the callback.
+
+```go
+func foo(m map[string]*testStruct, xs []int) {
+  ts := m["key"]
+  ts.mu.Lock()
+  slices.ContainsFunc(xs, func(x int) bool {
+    return ts.guardedField == x // m["key"].guardedField is a violation.
+  })
+  ts.mu.Unlock()
+}
+```
+
+A callback also borrows nothing from a function in which checklocks cannot
+follow the locks: for example, if a loop body changes which locks are held or
+defers a call. A deferred or `go` call of a helper does not lend locks.
+
+A callback borrows each lock that checklocks finds in the analysis of the
+caller. So, as in code without callbacks, checklocks does not detect a violation
+if a function without annotations releases the lock, or if a `+checklocksforce`
+or `+checklocksignore` annotation is wrong. It also does not analyze a deferred
+call that runs because of a panic, or that the body of a loop over a function
+defers.
+
+A named function can declare its own lock requirements when a closure cannot,
+but checklocks does not check them if the function is passed to another
+function.
 
 ### Mixed Atomic Access and Lock Enforcement
 
