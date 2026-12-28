@@ -17,6 +17,8 @@
 
 #include <sys/types.h>
 
+#include <functional>
+#include <memory>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -29,6 +31,7 @@
 #include "absl/types/optional.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -110,6 +113,19 @@ bool StackTHPDisabled(std::vector<ProcSmapsEntry>);
 
 // Returns true if THP is disabled for current process.
 bool IsTHPDisabled();
+
+// Waits until thread tid of process pid is in an interruptible sleep. Any such
+// sleep counts, so only the call under test may put the thread to sleep. Fails
+// if the thread exits first.
+PosixError WaitUntilInterruptibleSleep(pid_t pid, pid_t tid);
+
+// Starts a thread that runs f, and waits until it is in an interruptible sleep.
+// Only the call under test may put f to sleep. Fails if f returns first.
+//
+// The caller must end that call before it destroys the result, which joins the
+// thread.
+PosixErrorOr<std::unique_ptr<ScopedThread>> StartBlockedThread(
+    std::function<void()> f);
 
 // Printer for ProcMapsEntry.
 inline std::ostream& operator<<(std::ostream& os, const ProcMapsEntry& entry) {
