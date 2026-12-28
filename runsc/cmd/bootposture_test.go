@@ -287,7 +287,7 @@ func checkGoferPosture(t *testing.T, pid int) {
 		}
 	}
 	selfCg, _ := cgroup.NewSelf()
-	selfCPUs, _ := sandbox.CalculateCPUNum(selfCg, nil, true /* cpuNumFromQuota */)
+	selfCPUs, _ := sandbox.CalculateCPUNum(selfCg, nil, true /* cpuNumFromQuota */, false)
 	wantProcs := strconv.Itoa(max(1, min(selfCPUs, 8)))
 	if len(gomaxprocsVals) != 1 || gomaxprocsVals[0] != wantProcs {
 		t.Errorf("Gofer GOMAXPROCS = %v, want [%s]", gomaxprocsVals, wantProcs)

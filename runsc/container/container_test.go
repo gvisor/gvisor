@@ -7594,7 +7594,7 @@ func TestCreateGoferProcessEROFSFiles(t *testing.T) {
 			{Type: erofs.Name, Source: image("b"), Destination: "/b"},
 		},
 	}}
-	files, _, _, _, err := c.createGoferProcess(testutil.TestConfig(t), nil, &sentryapi.PodMountHints{}, false, nil, nil, nil)
+	files, _, _, _, err := c.createGoferProcess(testutil.TestConfig(t), nil, &sentryapi.PodMountHints{}, false, nil, nil, nil, false)
 	if err != nil {
 		t.Fatalf("createGoferProcess() failed: %v", err)
 	}

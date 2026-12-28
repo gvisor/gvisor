@@ -204,6 +204,9 @@ type Sandbox struct {
 	// CPULimits, if set, are the CPU limits of the cgroup in CgroupJSON.
 	CPULimits *CPULimits `json:"cpuLimits,omitempty"`
 
+	// CRICPULimitApplied enables ancestor-aware CPU sizing for this sandbox.
+	CRICPULimitApplied bool `json:"criCpuLimitApplied,omitempty"`
+
 	// DeviceCgroup is the device cgroup policy that the sandbox was created
 	// with. It also applies when subcontainers extend the device rules.
 	DeviceCgroup config.DeviceCgroupPolicy `json:"deviceCgroup,omitempty"`
@@ -451,6 +454,7 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		attached:            args.Attached,
 	}
 	if args.Spec != nil && args.Spec.Annotations != nil {
+		s.CRICPULimitApplied = args.Spec.Annotations[specutils.CRISandboxCPULimitAppliedAnnotation] == "true"
 		s.PodName = args.Spec.Annotations[podNameAnnotation]
 		s.Namespace = args.Spec.Annotations[namespaceAnnotation]
 	}
@@ -1714,7 +1718,6 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	// sandbox that continues without a cgroup) get the fallback cap too.
 	bootstrapProcs := max(1, min(runtime.NumCPU(), sentryBootstrapGOMAXPROCS))
 
-	criCPULimitApplied := args.Spec.Annotations[specutils.CRISandboxCPULimitAppliedAnnotation] == "true"
 	cpuCgroup := s.CgroupJSON.Cgroup
 	if cpuCgroup == nil && conf.IgnoreCgroups {
 		cpuCgroup, err = cgroup.NewSelf()
@@ -1728,7 +1731,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		if s.CgroupJSON.Cgroup != nil {
 			cgCPUNum = cgroupCPUNum(cpuCgroup)
 		}
-		cpuNum, cpuQuota, cpuPeriod, err := calculateCPUNum(cpuCgroup, cgCPUNum, s.CPULimits, conf.CPUNumFromQuota, criCPULimitApplied)
+		cpuNum, cpuQuota, cpuPeriod, err := calculateCPUNum(cpuCgroup, cgCPUNum, s.CPULimits, conf.CPUNumFromQuota, s.CRICPULimitApplied)
 		if err != nil {
 			if s.CgroupJSON.Cgroup != nil {
 				return err
@@ -1869,8 +1872,9 @@ func cgroupCPUNum(cg cgroup.Cgroup) int {
 
 // CalculateCPUNum calculates the number of CPUs to configure for a process in
 // a cgroup, bounded by cpuset. If limits is set, it holds the application CPU
-// limit.
-func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota bool) (int, error) {
+// limit. If criCPULimitApplied is true, the cgroup v2 ancestor quotas also
+// bound the CPU count when cpuNumFromQuota is true.
+func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota, criCPULimitApplied bool) (int, error) {
 	cgCPUNum := runtime.NumCPU()
 	if cg != nil {
 		if n, err := cg.NumCPU(); err == nil {
@@ -1880,7 +1884,7 @@ func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota bool) 
 	if !cpuNumFromQuota {
 		return cgCPUNum, nil
 	}
-	cpuNum, _, _, err := calculateCPUNum(cg, cgCPUNum, limits, true, false)
+	cpuNum, _, _, err := calculateCPUNum(cg, cgCPUNum, limits, true, criCPULimitApplied)
 	if err != nil {
 		return cgCPUNum, err
 	}

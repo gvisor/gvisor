@@ -547,7 +547,7 @@ func TestSubcontainerGoferGOMAXPROCSAfterUpdate(t *testing.T) {
 				if err != nil {
 					t.Fatalf("cgroup.NewFromPath(%q): %v", cgPath, err)
 				}
-				cgCPUs, _ := sandbox.CalculateCPUNum(cg, nil, false /* cpuNumFromQuota */)
+				cgCPUs, _ := sandbox.CalculateCPUNum(cg, nil, false /* cpuNumFromQuota */, false)
 				checkGoferMaxProcsEnv(t, sub.GoferPid.Load(), strconv.Itoa(max(1, min(cgCPUs, tc.wantCap))))
 			})
 		}
