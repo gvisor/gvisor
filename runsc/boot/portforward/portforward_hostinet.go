@@ -78,7 +78,9 @@ func NewHostInetConn(port uint16) (proxyConn, error) {
 		// Connect is in progress. Wait for the socket to be writable.
 		mask := waiter.WritableEvents
 		waitEntry, notifyCh := waiter.NewChannelEntry(mask)
-		s.eventRegister(&waitEntry)
+		if err := s.eventRegister(&waitEntry); err != nil {
+			return nil, fmt.Errorf("waiting for connect: %w", err)
+		}
 		defer s.eventUnregister(&waitEntry)
 
 		// Wait for connect to succeed.
@@ -113,7 +115,9 @@ func (s *hostInetConn) Read(ctx context.Context, buf []byte, cancel <-chan struc
 		if ch == nil {
 			e, ch = waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp | waiter.EventErr)
 			// Register for when the endpoint is writable or disconnected.
-			s.eventRegister(&e)
+			if err := s.eventRegister(&e); err != nil {
+				return 0, err
+			}
 			defer s.eventUnregister(&e)
 		}
 		select {
@@ -140,7 +144,9 @@ func (s *hostInetConn) Write(ctx context.Context, buf []byte, cancel <-chan stru
 		if ch == nil {
 			e, ch = waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp | waiter.EventErr)
 			// Register for when the endpoint is writable or disconnected.
-			s.eventRegister(&e)
+			if err := s.eventRegister(&e); err != nil {
+				return written, err
+			}
 			defer s.eventUnregister(&e)
 
 		}
@@ -158,14 +164,18 @@ func (s *hostInetConn) Write(ctx context.Context, buf []byte, cancel <-chan stru
 	return written, err
 }
 
-func (s *hostInetConn) eventRegister(e *waiter.Entry) {
+func (s *hostInetConn) eventRegister(e *waiter.Entry) error {
 	s.wq.EventRegister(e)
-	fdnotifier.UpdateFD(int32(s.fd.FD()))
+	if err := fdnotifier.UpdateFD(int32(s.fd.FD())); err != nil {
+		s.wq.EventUnregister(e)
+		return err
+	}
+	return nil
 }
 
 func (s *hostInetConn) eventUnregister(e *waiter.Entry) {
 	s.wq.EventUnregister(e)
-	fdnotifier.UpdateFD(int32(s.fd.FD()))
+	fdnotifier.UpdateFDAfterUnregister(int32(s.fd.FD()))
 }
 
 // Close closes the host socket and removes it from notifications.

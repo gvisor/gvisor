@@ -277,9 +277,7 @@ func (fd *uverbsFD) EventRegister(e *waiter.Entry) error {
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (fd *uverbsFD) EventUnregister(e *waiter.Entry) {
 	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.UpdateFDAfterUnregister(fd.hostFD)
 }
 
 // Readiness implements waiter.Waitable.Readiness.
@@ -372,9 +370,7 @@ func (fd *eventFD) EventRegister(e *waiter.Entry) error {
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (fd *eventFD) EventUnregister(e *waiter.Entry) {
 	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.UpdateFDAfterUnregister(fd.hostFD)
 }
 
 // Readiness implements waiter.Waitable.Readiness.

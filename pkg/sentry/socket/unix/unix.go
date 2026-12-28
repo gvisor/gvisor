@@ -716,7 +716,9 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 	// We'll have to block. Register for notification and keep trying to
 	// send all the data.
 	e, ch := waiter.NewChannelEntry(waiter.WritableEvents)
-	s.EventRegister(&e)
+	if err := s.EventRegister(&e); err != nil {
+		return int(n), syserr.FromError(err)
+	}
 	defer s.EventUnregister(&e)
 
 	total := n
@@ -825,6 +827,10 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 		return n, err
 	}
 
+	streamPeerClosed := func(n int64, err error) bool {
+		return s.stype == linux.SOCK_STREAM && n == 0 && err == nil
+	}
+
 	// Drop any unused rights messages after reading.
 	defer func() {
 		for _, rm := range r.UnusedRights {
@@ -852,9 +858,9 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 	}
 
 	var total int64
+	var from linux.SockAddr
+	var fromLen uint32
 	if n, err := doRead(); err != linuxerr.ErrWouldBlock || dontWait {
-		var from linux.SockAddr
-		var fromLen uint32
 		if senderRequested && len([]byte(r.From.Addr)) != 0 {
 			from, fromLen = convertAddress(r.From)
 		}
@@ -863,7 +869,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 			msgFlags |= linux.MSG_CTRUNC
 		}
 
-		if err != nil || dontWait || !waitAll || isPacket || n >= dst.NumBytes() {
+		if err != nil || dontWait || !waitAll || isPacket || n >= dst.NumBytes() || streamPeerClosed(n, err) {
 			if isPacket && n < int64(r.MsgSize) {
 				msgFlags |= linux.MSG_TRUNC
 			}
@@ -883,13 +889,17 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 	// We'll have to block. Register for notification and keep trying to
 	// send all the data.
 	e, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	s.EventRegister(&e)
+	if err := s.EventRegister(&e); err != nil {
+		// Return what the first read got, if anything.
+		if total > 0 {
+			err = nil
+		}
+		return int(total), msgFlags, from, fromLen, socket.ControlMessages{Unix: r.Control}, syserr.FromError(err)
+	}
 	defer s.EventUnregister(&e)
 
 	for {
 		if n, err := doRead(); err != linuxerr.ErrWouldBlock {
-			var from linux.SockAddr
-			var fromLen uint32
 			if senderRequested {
 				from, fromLen = convertAddress(r.From)
 			}
@@ -905,8 +915,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 				total += n
 			}
 
-			streamPeerClosed := s.stype == linux.SOCK_STREAM && n == 0 && err == nil
-			if err != nil || !waitAll || isPacket || n >= dst.NumBytes() || streamPeerClosed {
+			if err != nil || !waitAll || isPacket || n >= dst.NumBytes() || streamPeerClosed(n, err) {
 				if total > 0 {
 					err = nil
 				}

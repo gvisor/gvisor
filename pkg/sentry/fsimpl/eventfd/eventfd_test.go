@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
@@ -157,5 +158,46 @@ func testHostFDCounter(t *testing.T, count uint64, semaphore bool) {
 		if _, err := unix.Write(fd, buf[:]); err != unix.EAGAIN {
 			t.Fatalf("write to full host semaphore: got %v, want EAGAIN", err)
 		}
+	}
+}
+
+// TestEventUnregisterDuringEventRegister removes a waiter while another
+// goroutine has queued one but has not registered the host FD for it yet. If
+// the host rejects the registration, only the second goroutine gets the error.
+func TestEventUnregisterDuringEventRegister(t *testing.T) {
+	ctx := contexttest.Context(t)
+	var vfsObj vfs.VirtualFilesystem
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer vfsObj.Release(ctx)
+	// The host epoll instance rejects /dev/null, as it rejects an eventfd if the
+	// limit on epoll watches is reached, but with another error.
+	hostFD, err := unix.Open("/dev/null", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := NewFromHost(ctx, &vfsObj, hostFD, linux.O_RDWR)
+	if err != nil {
+		if err := unix.Close(hostFD); err != nil {
+			t.Errorf("close(%d): %v", hostFD, err)
+		}
+		t.Fatal(err)
+	}
+	defer file.DecRef(ctx)
+
+	// Queue the waiters directly, to stop between the two steps of
+	// EventRegister. The host FD is not registered for the first waiter
+	// either, as if the removal of a third waiter had just ended that.
+	queue := &file.Impl().(*EventFileDescription).queue
+	removed, _ := waiter.NewChannelEntry(waiter.ReadableEvents)
+	queue.EventRegister(&removed)
+	added, _ := waiter.NewChannelEntry(waiter.ReadableEvents)
+	queue.EventRegister(&added)
+	defer queue.EventUnregister(&added)
+
+	file.EventUnregister(&removed)
+	if got, want := fdnotifier.UpdateFD(int32(hostFD)), error(unix.EPERM); got != want {
+		t.Errorf("UpdateFD: got error %v, want %v", got, want)
 	}
 }

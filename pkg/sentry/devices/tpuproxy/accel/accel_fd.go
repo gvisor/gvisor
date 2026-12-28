@@ -15,8 +15,6 @@
 package accel
 
 import (
-	"fmt"
-
 	"gvisor.dev/gvisor/pkg/abi/gasket"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -105,9 +103,7 @@ func (fd *accelFD) EventRegister(e *waiter.Entry) error {
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (fd *accelFD) EventUnregister(e *waiter.Entry) {
 	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.UpdateFDAfterUnregister(fd.hostFD)
 }
 
 // Readiness implements waiter.Waitable.Readiness.

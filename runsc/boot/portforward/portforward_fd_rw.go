@@ -54,7 +54,9 @@ func (r *fileDescriptionConn) Read(ctx context.Context, buf []byte, cancel <-cha
 		if notifyCh == nil {
 			waitEntry, notifyCh = waiter.NewChannelEntry(waiter.ReadableEvents | waiter.WritableEvents | waiter.EventHUp | waiter.EventErr)
 			// Register for when the endpoint is readable or disconnected.
-			r.file.EventRegister(&waitEntry)
+			if err := r.file.EventRegister(&waitEntry); err != nil {
+				return 0, err
+			}
 			defer r.file.EventUnregister(&waitEntry)
 		}
 		select {

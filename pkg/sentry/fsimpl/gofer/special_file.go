@@ -15,8 +15,6 @@
 package gofer
 
 import (
-	"fmt"
-
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
@@ -195,9 +193,7 @@ func (fd *specialFileFD) EventRegister(e *waiter.Entry) error {
 func (fd *specialFileFD) EventUnregister(e *waiter.Entry) {
 	if fd.haveQueue {
 		fd.queue.EventUnregister(e)
-		if err := fdnotifier.UpdateFD(fd.handle.fd); err != nil {
-			panic(fmt.Sprint("UpdateFD:", err))
-		}
+		fdnotifier.UpdateFDAfterUnregister(fd.handle.fd)
 		return
 	}
 	fd.fileDescription.EventUnregister(e)

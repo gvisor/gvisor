@@ -790,6 +790,10 @@ type Sender interface {
 	// have changed.
 	EventUpdate() error
 
+	// EventUpdateAfterUnregister lets the Sender know that an event
+	// registration was removed.
+	EventUpdateAfterUnregister()
+
 	// SendQueuedSize returns the total amount of data currently queued for
 	// sending. SendQueuedSize should return -1 if the operation isn't
 	// supported.
@@ -893,6 +897,9 @@ func (e *queueSender) Writable() bool {
 func (*queueSender) EventUpdate() error {
 	return nil
 }
+
+// EventUpdateAfterUnregister implements Sender.EventUpdateAfterUnregister.
+func (*queueSender) EventUpdateAfterUnregister() {}
 
 // SendQueuedSize implements Sender.SendQueuedSize.
 func (e *queueSender) SendQueuedSize() int64 {
@@ -1012,8 +1019,11 @@ func (e *baseEndpoint) EventUnregister(we *waiter.Entry) {
 // +checklocks:e.endpointMutex
 func (e *baseEndpoint) eventUnregisterLocked(we *waiter.Entry, bound BoundSocketFD) {
 	e.WaitQueue.EventUnregister(we)
-	if err := e.updateEventsLocked(bound); err != nil {
-		log.Warningf("Updating Unix socket notifications after waiter removal: %v", err)
+	// Update the same source as updateEventsLocked.
+	if e.peer != nil {
+		e.peer.EventUpdateAfterUnregister()
+	} else if bound != nil {
+		fdnotifier.UpdateFDAfterUnregister(bound.NotificationFD())
 	}
 }
 

@@ -16,7 +16,6 @@
 package eventfd
 
 import (
-	"fmt"
 	"math"
 	"sync"
 
@@ -362,9 +361,7 @@ func (efd *EventFileDescription) EventUnregister(entry *waiter.Entry) {
 	efd.mu.Lock()
 	defer efd.mu.Unlock()
 	if efd.hostfd >= 0 {
-		if err := fdnotifier.UpdateFD(int32(efd.hostfd)); err != nil {
-			panic(fmt.Sprint("UpdateFD:", err))
-		}
+		fdnotifier.UpdateFDAfterUnregister(int32(efd.hostfd))
 	}
 }
 

@@ -167,6 +167,27 @@ func (n *notifier) updateFD(fd int32) error {
 	return nil
 }
 
+// updateFDAfterUnregister implements UpdateFDAfterUnregister.
+//
+// The caller must not hold the registered waiter's queue mutex. checklocks
+// cannot name that queue through the FD's entry in fdMap.
+//
+// +checklocksexclude:n.mu
+func (n *notifier) updateFDAfterUnregister(fd int32) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	fi, ok := n.fdMap[fd]
+	if !ok || fi.id == 0 {
+		return
+	}
+	// waitFD returns an error only if it cannot change the registration. No
+	// limit of the host applies to a change, so an error means that fi is wrong.
+	if err := n.waitFD(fd, fi, fi.queue.Events()); err != nil {
+		panic(fmt.Sprintf("updating the epoll registration of host FD %d: %v", fd, err))
+	}
+}
+
 // RemoveFD removes an FD from the list of FDs observed by n.
 //
 // +checklocksexclude:n.mu
@@ -246,6 +267,18 @@ func AddFD(fd int32, queue *waiter.Queue) error {
 // UpdateFD updates the set of events the fd needs to be notified on.
 func UpdateFD(fd int32) error {
 	return shared.updateFD(fd)
+}
+
+// UpdateFDAfterUnregister updates the set of events the fd needs to be notified
+// on after a waiter was removed from its queue.
+//
+// Unlike UpdateFD, it never adds fd to the host epoll instance, which can fail
+// because the host limits the epoll watches of a user. If a waiter is queued
+// while fd is not in the epoll instance, the goroutine that queued it either
+// has yet to call UpdateFD, which adds fd or returns an error, or got that error
+// and has yet to remove the waiter.
+func UpdateFDAfterUnregister(fd int32) {
+	shared.updateFDAfterUnregister(fd)
 }
 
 // RemoveFD removes an FD from the list of observed FDs.

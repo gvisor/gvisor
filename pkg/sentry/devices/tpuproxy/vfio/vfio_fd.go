@@ -16,7 +16,6 @@
 package vfio
 
 import (
-	"fmt"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -100,9 +99,7 @@ func (fd *vfioFD) EventUnregister(e *waiter.Entry) {
 		return
 	}
 	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.UpdateFDAfterUnregister(fd.hostFD)
 }
 
 // Readiness implements waiter.Waitable.Readiness.

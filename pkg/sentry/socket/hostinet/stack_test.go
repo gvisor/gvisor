@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 )
 
@@ -99,6 +100,7 @@ func TestRestoreListenersContinuesAfterFailure(t *testing.T) {
 	if s2.fd == -1 {
 		t.Errorf("s2.fd after successful restore: got -1, want valid fd")
 	} else {
+		fdnotifier.RemoveFD(int32(s2.fd))
 		_ = unix.Close(s2.fd)
 	}
 	if s2.savedListener != nil {

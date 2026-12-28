@@ -1242,9 +1242,7 @@ func (f *fileDescription) EventRegister(e *waiter.Entry) error {
 func (f *fileDescription) EventUnregister(e *waiter.Entry) {
 	f.inode.queue.EventUnregister(e)
 	if f.inode.epollable {
-		if err := fdnotifier.UpdateFD(int32(f.inode.hostFD)); err != nil {
-			panic(fmt.Sprint("UpdateFD:", err))
-		}
+		fdnotifier.UpdateFDAfterUnregister(int32(f.inode.hostFD))
 	}
 }
 

@@ -29,6 +29,9 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fd"
+	"gvisor.dev/gvisor/pkg/fdnotifier"
+	"gvisor.dev/gvisor/pkg/fdnotifier/fdnotifiertest"
 )
 
 func TestLocalHostSocket(t *testing.T) {
@@ -204,6 +207,57 @@ func TestLocalHostSocketPartialWrite(t *testing.T) {
 	peer.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	if n, _ := peer.Read(make([]byte, 1)); n != 0 {
 		t.Errorf("got %d unexpected trailing bytes", n)
+	}
+}
+
+// TestHostInetConnReturnsRegistrationError checks that a read or write that
+// cannot register for events fails, because nothing would end its wait.
+func TestHostInetConnReturnsRegistrationError(t *testing.T) {
+	// The operations differ only in the event that they wait for, so use one
+	// end of a socket pair that is neither readable nor writable.
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	defer func() {
+		if err := unix.Close(fds[1]); err != nil {
+			t.Errorf("close(%d): %v", fds[1], err)
+		}
+	}()
+	fdnotifiertest.FailAdd(t, fds[0])
+	conn := hostInetConn{fd: fd.New(fds[0])}
+	if err := fdnotifier.AddFD(int32(fds[0]), &conn.wq); err != nil {
+		t.Fatalf("AddFD: %v", err)
+	}
+	ctx := context.Background()
+	defer conn.Close(ctx)
+	for {
+		if _, err := unix.Write(fds[0], make([]byte, 4096)); err == unix.EAGAIN {
+			break
+		} else if err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+
+	// A call that waits returns io.EOF.
+	canceled := make(chan struct{})
+	close(canceled)
+	for _, tc := range []struct {
+		name string
+		call func(context.Context, []byte, <-chan struct{}) (int, error)
+	}{
+		{"Read", conn.Read},
+		{"Write", conn.Write},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, err := tc.call(ctx, make([]byte, 1), canceled)
+			if n != 0 || err != fdnotifiertest.AddError {
+				t.Errorf("got (%d, %v), want (0, %v)", n, err, fdnotifiertest.AddError)
+			}
+			if !conn.wq.IsEmpty() {
+				t.Error("a waiter is still registered")
+			}
+		})
 	}
 }
 

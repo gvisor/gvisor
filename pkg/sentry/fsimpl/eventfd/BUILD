@@ -34,6 +34,7 @@ go_test(
     embed = [":eventfd"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/fdnotifier",
         "//pkg/hostarch",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/vfs",

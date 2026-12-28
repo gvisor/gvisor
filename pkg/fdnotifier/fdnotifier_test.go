@@ -100,8 +100,8 @@ func TestStaleEpollEvent(t *testing.T) {
 				if err := n.addFD(fd, queue); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := n.updateFD(fd); err != nil {
-				t.Fatal(err)
+			} else {
+				n.updateFDAfterUnregister(fd)
 			}
 			defer n.removeFD(fd)
 			entry, ch := waiter.NewChannelEntry(waiter.EventIn)

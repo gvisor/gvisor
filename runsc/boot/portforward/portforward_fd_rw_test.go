@@ -24,6 +24,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -104,6 +105,34 @@ func (rw *readerWriter) EventUnregister(we *waiter.Entry) { panic("not implement
 // Release implements vfs.FileDescriptionImpl.Release.
 func (rw *readerWriter) Release(context.Context) {
 	rw.released = true
+}
+
+const errUnwatchable = unix.ENOSPC
+
+// unwatchableRW has no data to read and cannot register a waiter.
+type unwatchableRW struct {
+	readerWriter
+}
+
+// Read implements vfs.FileDescriptionImpl.Read.
+func (*unwatchableRW) Read(context.Context, usermem.IOSequence, vfs.ReadOptions) (int64, error) {
+	return 0, linuxerr.ErrWouldBlock
+}
+
+// EventRegister implements vfs.FileDescriptionImpl.EventRegister.
+func (*unwatchableRW) EventRegister(*waiter.Entry) error { return errUnwatchable }
+
+// TestFileDescriptionConnReadReturnsRegistrationError checks that a read that
+// cannot register for events fails, because nothing would end its wait.
+func TestFileDescriptionConnReadReturnsRegistrationError(t *testing.T) {
+	ctx := context.Background()
+	conn := newMockFileDescriptionConn(t, ctx, &unwatchableRW{})
+	// A read that waits returns io.EOF.
+	canceled := make(chan struct{})
+	close(canceled)
+	if n, err := conn.Read(ctx, make([]byte, 1), canceled); n != 0 || err != errUnwatchable {
+		t.Errorf("got (%d, %v), want (0, %v)", n, err, errUnwatchable)
+	}
 }
 
 // waiterRW is like readerWriter, but blocks between Read and Write calls.

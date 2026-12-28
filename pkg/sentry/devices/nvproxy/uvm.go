@@ -15,8 +15,6 @@
 package nvproxy
 
 import (
-	"fmt"
-
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -113,9 +111,7 @@ func (fd *uvmFD) EventRegister(e *waiter.Entry) error {
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (fd *uvmFD) EventUnregister(e *waiter.Entry) {
 	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.UpdateFDAfterUnregister(fd.hostFD)
 }
 
 // Readiness implements waiter.Waitable.Readiness.

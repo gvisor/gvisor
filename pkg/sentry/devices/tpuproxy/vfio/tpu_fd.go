@@ -15,8 +15,6 @@
 package vfio
 
 import (
-	"fmt"
-
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -108,9 +106,7 @@ func (fd *tpuFD) EventUnregister(e *waiter.Entry) {
 		return
 	}
 	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.UpdateFDAfterUnregister(fd.hostFD)
 }
 
 // Readiness implements waiter.Waitable.Readiness.

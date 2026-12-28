@@ -297,6 +297,15 @@ func (c *HostSender) EventUpdate() error {
 	return nil
 }
 
+// EventUpdateAfterUnregister implements Sender.EventUpdateAfterUnregister.
+func (c *HostSender) EventUpdateAfterUnregister() {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.fd != -1 {
+		fdnotifier.UpdateFDAfterUnregister(int32(c.fd))
+	}
+}
+
 // Recv implements Receiver.Recv.
 func (c *HostSender) Recv(ctx context.Context, data [][]byte, args RecvArgs) (RecvOutput, bool, *syserr.Error) {
 	c.mu.RLock()

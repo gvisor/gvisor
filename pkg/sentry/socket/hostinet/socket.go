@@ -414,9 +414,7 @@ func (s *Socket) eventRegisterTransient(e *waiter.Entry) error {
 // unregister notifiers registered by eventRegisterTransient.
 func (s *Socket) eventUnregisterTransient(e *waiter.Entry) {
 	s.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(int32(s.fd)); err != nil {
-		panic(err)
-	}
+	fdnotifier.UpdateFDAfterUnregister(int32(s.fd))
 }
 
 // Connect implements socket.Socket.Connect.
@@ -450,7 +448,9 @@ func (s *Socket) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr
 	// codes listed here, explaining the reason for the failure)." - connect(2)
 	writableMask := waiter.WritableEvents
 	e, ch := waiter.NewChannelEntry(writableMask)
-	s.eventRegisterTransient(&e)
+	if err := s.eventRegisterTransient(&e); err != nil {
+		return syserr.FromError(err)
+	}
 	defer s.eventUnregisterTransient(&e)
 	if s.Readiness(writableMask)&writableMask == 0 {
 		if err := t.Block(ch); err != nil {

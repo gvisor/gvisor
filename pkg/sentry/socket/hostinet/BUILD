@@ -8,11 +8,21 @@ package(
 go_test(
     name = "hostinet_test",
     size = "small",
-    srcs = ["stack_test.go"],
+    srcs = [
+        "connect_test.go",
+        "stack_test.go",
+    ],
     embed = [":hostinet"],
+    tags = [
+        "requires-net:ipv4",
+        "requires-net:loopback",
+    ],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/fdnotifier",
+        "//pkg/fdnotifier/fdnotifiertest",
         "//pkg/sentry/inet",
+        "//pkg/syserr",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
