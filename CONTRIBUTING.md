@@ -173,6 +173,24 @@ Rules:
 *   For performance reasons, the Sentry (`gvisor_sentry boot`) may not run the
     `netpoller` goroutine.
 
+*   Prefer the standard library to raw file descriptors:
+
+    *   Own a file descriptor with an [`*os.File`](https://pkg.go.dev/os#File),
+        or in the Sentry with `fd.FD` from `pkg/fd`, which does not use the
+        `netpoller`. A raw descriptor is only a number, which can refer to
+        another file after it is closed.
+    *   Use [`os.Root`](https://pkg.go.dev/os#Root) for paths in a directory
+        that somebody else can change, such as a shared volume. It follows
+        symlinks that stay in the directory, and fails for absolute symlinks and
+        for symlinks that lead out. If no symlink is acceptable, use
+        `openat2(2)` with `RESOLVE_NO_SYMLINKS`.
+    *   Use `golang.org/x/sys/unix` for what the standard library cannot do,
+        such as mount system calls. If package `os` has a similar function, say
+        in a comment why it is not enough. For example, `os.Root` cannot pass a
+        directory that the process can search but not read. Set `O_CLOEXEC`,
+        which package `os` does for you, and give a new descriptor an owner
+        immediately.
+
 ## Code reviews
 
 Before sending code reviews, run `bazel test ...` to ensure tests are passing.
