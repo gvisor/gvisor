@@ -352,8 +352,9 @@ func (d *dentry) getCachedChildLocked(name string) (*dentry, error) {
 		return child, nil
 	}
 
-	if d.childrenSet != nil {
-		// Is the child even there? Don't make RPC if not.
+	// For long names, let the host distinguish ENAMETOOLONG from ENOENT.
+	// A directory listing alone can't tell us the filesystem's name limit.
+	if d.childrenSet != nil && len(name) <= linux.NAME_MAX {
 		if _, ok := d.childrenSet[name]; !ok {
 			return nil, linuxerr.ENOENT
 		}
@@ -633,15 +634,6 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 	parent.opMu.Lock()
 	defer parent.opMu.Unlock()
 
-	parent.childrenMu.Lock()
-	if parent.childrenSet != nil {
-		if _, ok := parent.childrenSet[name]; !ok {
-			parent.childrenMu.Unlock()
-			return linuxerr.ENOENT
-		}
-	}
-	parent.childrenMu.Unlock()
-
 	if !dir && rp.MustBeDir() {
 		// The trailing slash makes this fail regardless, but the error depends
 		// on whether the child exists and is a directory.
@@ -678,13 +670,9 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 	// deletion is allowed.
 	var child *dentry
 	if parent.inode.mode.Load()&linux.ModeSticky == 0 {
-		var ok bool
-		parent.childrenMu.Lock()
-		child, ok = parent.children[name]
-		parent.childrenMu.Unlock()
-		if ok && child == nil {
-			// Hit a negative cached entry, child doesn't exist.
-			return linuxerr.ENOENT
+		child, err = parent.getCachedChildLocked(name)
+		if err != nil {
+			return err
 		}
 	} else {
 		// Look the child up in parent, without crossing into a filesystem

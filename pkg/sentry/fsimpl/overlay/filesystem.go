@@ -159,9 +159,6 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 		rp.Advance()
 		return parent, parent.topLookupLayer(), false, nil
 	}
-	if uint64(len(name)) > fs.maxFilenameLen {
-		return nil, lookupLayerNone, false, linuxerr.ENAMETOOLONG
-	}
 	child, topLookupLayer, err := fs.getChildLocked(ctx, d, name, ds)
 	if err != nil {
 		return nil, topLookupLayer, false, err
@@ -185,6 +182,9 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 //   - fs.renameMu must be locked.
 //   - d.dirMu must be locked.
 func (fs *filesystem) getChildLocked(ctx context.Context, parent *dentry, name string, ds **[]*dentry) (*dentry, lookupLayer, error) {
+	if uint64(len(name)) > fs.maxFilenameLen {
+		return nil, lookupLayerNone, linuxerr.ENAMETOOLONG
+	}
 	if child, ok := parent.children[name]; ok {
 		return child, child.topLookupLayer(), nil
 	}
