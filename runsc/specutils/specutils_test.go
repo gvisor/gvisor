@@ -1583,7 +1583,14 @@ func realTempDir(t *testing.T) string {
 	return dir
 }
 
-func TestCreateMountPointFile(t *testing.T) {
+func TestCreateMountPoint(t *testing.T) {
+	createFile := func(dst string) error {
+		fd, err := CreateMountPoint(dst, false /* isDir */, 0777)
+		if err != nil {
+			return err
+		}
+		return unix.Close(fd)
+	}
 	dir := realTempDir(t)
 
 	t.Run("missing file is created with mode 0644", func(t *testing.T) {
@@ -1591,8 +1598,8 @@ func TestCreateMountPointFile(t *testing.T) {
 		defer unix.Umask(oldUmask)
 
 		dst := filepath.Join(dir, "new")
-		if err := CreateMountPointFile(dst); err != nil {
-			t.Fatalf("CreateMountPointFile(%q) failed: %v", dst, err)
+		if err := createFile(dst); err != nil {
+			t.Fatalf("createFile(%q) failed: %v", dst, err)
 		}
 		fi, err := os.Lstat(dst)
 		if err != nil {
@@ -1608,8 +1615,8 @@ func TestCreateMountPointFile(t *testing.T) {
 		if err := os.WriteFile(dst, []byte("data"), 0444); err != nil {
 			t.Fatalf("os.WriteFile(%q) failed: %v", dst, err)
 		}
-		if err := CreateMountPointFile(dst); err != nil {
-			t.Fatalf("CreateMountPointFile(%q) failed: %v", dst, err)
+		if err := createFile(dst); err != nil {
+			t.Fatalf("createFile(%q) failed: %v", dst, err)
 		}
 		if got, err := os.ReadFile(dst); err != nil || string(got) != "data" {
 			t.Errorf("os.ReadFile(%q) = %q, %v, want \"data\"", dst, got, err)
@@ -1624,8 +1631,8 @@ func TestCreateMountPointFile(t *testing.T) {
 		if err := os.WriteFile(dst, nil, 0000); err != nil {
 			t.Fatalf("os.WriteFile(%q) failed: %v", dst, err)
 		}
-		if err := CreateMountPointFile(dst); err != nil {
-			t.Fatalf("CreateMountPointFile(%q) failed: %v", dst, err)
+		if err := createFile(dst); err != nil {
+			t.Fatalf("createFile(%q) failed: %v", dst, err)
 		}
 		fi, err := os.Lstat(dst)
 		if err != nil {
@@ -1641,8 +1648,8 @@ func TestCreateMountPointFile(t *testing.T) {
 		if err := os.Mkdir(dst, 0755); err != nil {
 			t.Fatalf("os.Mkdir(%q) failed: %v", dst, err)
 		}
-		if err := CreateMountPointFile(dst); err != nil {
-			t.Fatalf("CreateMountPointFile(%q) failed: %v", dst, err)
+		if err := createFile(dst); err != nil {
+			t.Fatalf("createFile(%q) failed: %v", dst, err)
 		}
 		fi, err := os.Lstat(dst)
 		if err != nil || !fi.IsDir() {
@@ -1667,8 +1674,8 @@ func TestCreateMountPointFile(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chmod(roDir, 0755) })
 
-		if err := CreateMountPointFile(existing); err != nil {
-			t.Fatalf("CreateMountPointFile(%q) failed: %v", existing, err)
+		if err := createFile(existing); err != nil {
+			t.Fatalf("createFile(%q) failed: %v", existing, err)
 		}
 	})
 
@@ -1686,15 +1693,58 @@ func TestCreateMountPointFile(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(roDir, 0755) })
 
 		missing := filepath.Join(roDir, "missing")
-		if err := CreateMountPointFile(missing); !errors.Is(err, os.ErrPermission) {
-			t.Errorf("CreateMountPointFile(%q) err = %v, want %v", missing, err, os.ErrPermission)
+		if err := createFile(missing); !errors.Is(err, os.ErrPermission) {
+			t.Errorf("createFile(%q) err = %v, want %v", missing, err, os.ErrPermission)
 		}
 	})
 
-	t.Run("missing parent returns error", func(t *testing.T) {
-		dst := filepath.Join(dir, "missing-parent", "dst")
-		if err := CreateMountPointFile(dst); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("CreateMountPointFile(%q) err = %v, want %v", dst, err, os.ErrNotExist)
+	for _, isDir := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing parents are created, isDir=%t", isDir), func(t *testing.T) {
+			dst := filepath.Join(dir, fmt.Sprintf("missing-parent-%t", isDir), "parent", "dst")
+			fd, err := CreateMountPoint(dst, isDir, 0777)
+			if err != nil {
+				t.Fatalf("CreateMountPoint(%q, %t) failed: %v", dst, isDir, err)
+			}
+			defer unix.Close(fd)
+			var got, want unix.Stat_t
+			if err := unix.Fstat(fd, &got); err != nil {
+				t.Fatalf("unix.Fstat() failed: %v", err)
+			}
+			if err := unix.Lstat(dst, &want); err != nil {
+				t.Fatalf("unix.Lstat(%q) failed: %v", dst, err)
+			}
+			if got.Dev != want.Dev || got.Ino != want.Ino {
+				t.Errorf("CreateMountPoint(%q, %t) returned an FD of another file", dst, isDir)
+			}
+			if gotDir := got.Mode&unix.S_IFMT == unix.S_IFDIR; gotDir != isDir {
+				t.Errorf("CreateMountPoint(%q, %t) created a file with mode %#o", dst, isDir, got.Mode)
+			}
+		})
+	}
+
+	t.Run("missing file in unreadable directory is created", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses 0311 directory mode")
+		}
+		unreadable := filepath.Join(dir, "unreadable-dir")
+		if err := os.Mkdir(unreadable, 0311); err != nil {
+			t.Fatalf("os.Mkdir(%q) failed: %v", unreadable, err)
+		}
+		dst := filepath.Join(unreadable, "parent", "dst")
+		if err := createFile(dst); err != nil {
+			t.Errorf("createFile(%q) failed: %v", dst, err)
+		}
+		if err := os.Chmod(unreadable, 0755); err != nil {
+			t.Errorf("os.Chmod(%q, 0755) failed: %v", unreadable, err)
+		}
+	})
+
+	t.Run("path that is not absolute and clean is rejected", func(t *testing.T) {
+		for _, dst := range []string{"", "relative", dir + "/x/../../y", dir + "/"} {
+			if fd, err := CreateMountPoint(dst, true /* isDir */, 0777); err == nil {
+				unix.Close(fd)
+				t.Errorf("CreateMountPoint(%q, true) succeeded, want an error", dst)
+			}
 		}
 	})
 
@@ -1704,8 +1754,8 @@ func TestCreateMountPointFile(t *testing.T) {
 		if err := os.Symlink(target, dst); err != nil {
 			t.Fatalf("os.Symlink() failed: %v", err)
 		}
-		if err := CreateMountPointFile(dst); err != nil {
-			t.Fatalf("CreateMountPointFile(%q) failed: %v", dst, err)
+		if err := createFile(dst); !errors.Is(err, unix.ELOOP) {
+			t.Fatalf("createFile(%q) err = %v, want %v", dst, err, unix.ELOOP)
 		}
 		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("os.Lstat(%q) err = %v, want %v", target, err, os.ErrNotExist)
@@ -1722,8 +1772,8 @@ func TestCreateMountPointFile(t *testing.T) {
 			t.Fatalf("os.Symlink() failed: %v", err)
 		}
 		dst := filepath.Join(linkDir, "dst")
-		if err := CreateMountPointFile(dst); !errors.Is(err, unix.ELOOP) {
-			t.Fatalf("CreateMountPointFile(%q) err = %v, want %v", dst, err, unix.ELOOP)
+		if err := createFile(dst); !errors.Is(err, unix.ELOOP) {
+			t.Fatalf("createFile(%q) err = %v, want %v", dst, err, unix.ELOOP)
 		}
 		target := filepath.Join(realDir, "dst")
 		if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
@@ -1736,15 +1786,8 @@ func TestCreateMountPointFile(t *testing.T) {
 		if err := unix.Mkfifo(dst, 0600); err != nil {
 			t.Fatalf("unix.Mkfifo(%q) failed: %v", dst, err)
 		}
-		done := make(chan error, 1)
-		go func() { done <- CreateMountPointFile(dst) }()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Errorf("CreateMountPointFile(%q) failed: %v", dst, err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatalf("CreateMountPointFile(%q) blocked on a FIFO", dst)
+		if err := createFile(dst); err != nil {
+			t.Errorf("createFile(%q) failed: %v", dst, err)
 		}
 	})
 }

@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -44,6 +45,7 @@ import (
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/console"
 	"gvisor.dev/gvisor/runsc/donation"
@@ -2922,9 +2924,23 @@ func nvproxySetup(spec *specs.Spec, conf *config.Config, goferPid int) error {
 		return fmt.Errorf("spec missing root filesystem")
 	}
 
-	// nvidia-container-cli does not create this directory.
-	if err := os.MkdirAll(path.Join(spec.Root.Path, "proc", "driver", "nvidia"), 0555); err != nil {
-		return fmt.Errorf("failed to create /proc/driver/nvidia in app filesystem: %w", err)
+	// nvidia-container-cli does not create this directory. The image can have
+	// symlinks in its path, which nvidia-container-cli resolves inside the
+	// rootfs too. Only the host controls the path of the rootfs.
+	rootfs, err := filepath.EvalSymlinks(spec.Root.Path)
+	if err != nil {
+		return fmt.Errorf("resolving rootfs: %w", err)
+	}
+	procDriver, err := sandboxsetup.ResolveSymlinks(rootfs, "/proc/driver/nvidia")
+	if err != nil {
+		return fmt.Errorf("resolving /proc/driver/nvidia in app filesystem: %w", err)
+	}
+	procDriverFD, err := specutils.CreateMountPoint(procDriver, true /* isDir */, 0555)
+	if err != nil {
+		return fmt.Errorf("creating /proc/driver/nvidia in app filesystem: %w", err)
+	}
+	if err := unix.Close(procDriverFD); err != nil {
+		return fmt.Errorf("closing /proc/driver/nvidia in app filesystem: %w", err)
 	}
 
 	cliPath, err := exec.LookPath("nvidia-container-cli")

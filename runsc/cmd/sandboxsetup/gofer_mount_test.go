@@ -141,7 +141,7 @@ func TestSafeSetupAndMoveMountDanglingSymlink(t *testing.T) {
 	if err := os.Symlink(missing, dst); err != nil {
 		t.Fatalf("os.Symlink() failed: %v", err)
 	}
-	if err := safeSetupAndMoveMount(srcFD, src, dst, ""); err == nil {
+	if err := safeSetupAndMoveMount(srcFD, src, dst); err == nil {
 		t.Errorf("safeSetupAndMoveMount(%q -> %q) unexpectedly succeeded", dst, missing)
 	} else if errors.Is(err, unix.ENOSYS) || errors.Is(err, os.ErrPermission) {
 		t.Fatalf("safeSetupAndMoveMount(%q -> %q) failed unexpectedly: %v", dst, missing, err)
@@ -337,6 +337,93 @@ func TestLockedMountFlags(t *testing.T) {
 			}
 			if attrClr != unix.MOUNT_ATTR__ATIME {
 				t.Errorf("msFlagsToMountAttr(%#x) attrClr = %#x, want %#x", tc.flags|got, attrClr, unix.MOUNT_ATTR__ATIME)
+			}
+		})
+	}
+}
+
+// TestSetupMountsDestinationChanges checks that SetupMounts creates nothing
+// outside of the container root when a component of a mount destination becomes
+// a symlink after SetupMounts resolved the destination. Another container can
+// do this if the destination is in a volume that both containers mount.
+func TestSetupMountsDestinationChanges(t *testing.T) {
+	idMapping := []specs.LinuxIDMapping{{Size: 1}}
+	for _, tc := range []struct {
+		name     string
+		file     bool
+		idMapped bool
+	}{
+		{name: "directory"},
+		{name: "parent of file", file: true},
+		{name: "ID-mapped directory", idMapped: true},
+		{name: "parent of ID-mapped file", file: true, idMapped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatalf("filepath.EvalSymlinks(t.TempDir()) failed: %v", err)
+			}
+			root := filepath.Join(dir, "root")
+			volume := filepath.Join(dir, "volume")
+			outside := filepath.Join(dir, "outside")
+			source := filepath.Join(dir, "source")
+			dirs := []string{root, volume, outside}
+			if tc.file {
+				if err := os.WriteFile(source, nil, 0644); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				dirs = append(dirs, source)
+			}
+			for _, d := range dirs {
+				if err := os.Mkdir(d, 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Cleanup(func() {
+				if err := unix.Unmount(filepath.Join(root, "vol"), unix.MNT_DETACH); err != nil {
+					t.Errorf("unmounting the volume: %v", err)
+				}
+			})
+
+			nested := specs.Mount{
+				Type: "bind",
+				// SetupMounts calls the opener for a source that it cannot access.
+				Source:      filepath.Join(dir, "inaccessible"),
+				Destination: "/vol/a/b/c",
+			}
+			if tc.idMapped {
+				nested.UIDMappings = idMapping
+				nested.GIDMappings = idMapping
+			}
+			// SetupMounts calls the opener between the lookup of the destination
+			// and the creation of the mount point.
+			opener := func(*specs.Mount, uint32) (*os.File, error) {
+				if err := os.Symlink(outside, filepath.Join(volume, "a")); err != nil {
+					return nil, err
+				}
+				if !tc.idMapped {
+					return os.OpenFile(source, unix.O_PATH|unix.O_CLOEXEC, 0)
+				}
+				fd, err := unix.OpenTree(unix.AT_FDCWD, source, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
+				if err != nil {
+					return nil, err
+				}
+				return os.NewFile(uintptr(fd), source), nil
+			}
+			lisafs := specutils.GoferMountConf{Lower: specutils.Lisafs, Upper: specutils.NoOverlay}
+			if err := SetupMounts(
+				&config.Config{},
+				[]specs.Mount{{Type: "bind", Source: volume, Destination: "/vol"}, nested},
+				root,
+				"/proc",
+				[]specutils.GoferMountConf{lisafs, lisafs, lisafs},
+				opener,
+			); !errors.Is(err, unix.ELOOP) {
+				t.Errorf("SetupMounts() = %v, want %v", err, unix.ELOOP)
+			}
+			if got, err := os.ReadDir(outside); err != nil || len(got) != 0 {
+				t.Errorf("os.ReadDir(%q) = %v, %v, want an empty directory", outside, got, err)
 			}
 		})
 	}

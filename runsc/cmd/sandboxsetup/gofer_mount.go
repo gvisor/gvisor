@@ -387,26 +387,12 @@ func setGoferTreeAttrs(dirFD int, target string, policy config.CharacterDevicePo
 	return err
 }
 
-func safeSetupAndMoveMount(srcFileFD int, src, dst, procPath string) error {
+func safeSetupAndMoveMount(srcFileFD int, src, dst string) error {
 	fi, err := os.Stat(src)
 	if err != nil {
 		return fmt.Errorf("stat(%q) failed: %v", src, err)
 	}
-	if fi.IsDir() {
-		if err := os.MkdirAll(dst, 0777); err != nil {
-			return fmt.Errorf("mkdir(%q) failed: %v", dst, err)
-		}
-	} else {
-		parent := filepath.Dir(dst)
-		if err := os.MkdirAll(parent, 0777); err != nil {
-			return fmt.Errorf("mkdir(%q) failed: %v", parent, err)
-		}
-		if err := specutils.CreateMountPointFile(dst); err != nil {
-			return err
-		}
-	}
-
-	fd, _, err := specutils.OpenMountTarget(dst, procPath)
+	fd, err := specutils.CreateMountPoint(dst, fi.IsDir(), 0777)
 	if err != nil {
 		return err
 	}
@@ -470,7 +456,7 @@ func SetupMounts(conf *config.Config, mounts []specs.Mount, root, procPath strin
 		}
 
 		if isIDMapped {
-			err = safeSetupAndMoveMount(int(srcFile.Fd()), src, dst, procPath)
+			err = safeSetupAndMoveMount(int(srcFile.Fd()), src, dst)
 		} else {
 			err = specutils.SafeSetupAndMount(src, dst, m.Type, flags, procPath)
 		}
@@ -478,7 +464,7 @@ func SetupMounts(conf *config.Config, mounts []specs.Mount, root, procPath strin
 			srcFile.Close()
 		}
 		if err != nil {
-			return fmt.Errorf("mounting %+v: %v", m, err)
+			return fmt.Errorf("mounting %+v: %w", m, err)
 		}
 
 		dstFD, path, err := specutils.OpenMountTarget(dst, procPath)
