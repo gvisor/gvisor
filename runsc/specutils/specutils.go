@@ -24,7 +24,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -1022,62 +1021,92 @@ func SafeSetupAndMount(src, dst, typ string, flags uint32, procPath string) erro
 		isDir = fi.IsDir()
 	}
 
-	if isDir {
-		// Create the destination directory.
-		if err := os.MkdirAll(dst, 0777); err != nil {
-			return fmt.Errorf("mkdir(%q) failed: %v", dst, err)
-		}
-	} else {
-		// Create the parent destination directory.
-		parent := path.Dir(dst)
-		if err := os.MkdirAll(parent, 0777); err != nil {
-			return fmt.Errorf("mkdir(%q) failed: %v", parent, err)
-		}
-		if err := CreateMountPointFile(dst); err != nil {
-			return err
-		}
+	mountPoint, err := CreateMountPoint(dst, isDir)
+	if err != nil {
+		return err
 	}
-
-	// Do the mount.
-	if err := SafeMount(src, dst, typ, uintptr(flags), "", procPath); err != nil {
+	defer mountPoint.Close()
+	if err := unix.Mount(src, fdPath(int(mountPoint.Fd()), procPath), typ, uintptr(flags), ""); err != nil {
 		return fmt.Errorf("mount(%q, %q, %d) failed: %w", src, dst, flags, err)
 	}
 	return nil
 }
 
-// CreateMountPointFile creates an empty regular file at dst for a file mount
-// point. It does nothing if dst already exists, including as a symlink or
-// another file type: the caller must verify dst before it mounts on it. It
-// never follows symlinks in any path component of dst.
-func CreateMountPointFile(dst string) error {
-	how := &unix.OpenHow{
-		// O_CREAT|O_EXCL refuses to follow a symlink at the final path component
-		// and returns EEXIST for any existing path without opening it.
-		// RESOLVE_NO_SYMLINKS also rejects symlinks in parent components.
-		Flags:   unix.O_RDONLY | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_NOCTTY | unix.O_CLOEXEC,
-		Mode:    0644,
-		Resolve: unix.RESOLVE_NO_SYMLINKS,
+// CreateMountPoint opens the mount point at dst with O_PATH. If dst does not
+// exist, CreateMountPoint creates it and its missing parent directories: a
+// directory if isDir is true, and an empty regular file otherwise. An existing
+// dst can have another type.
+//
+// dst must be an absolute and clean path without symlinks. Another process can
+// put a symlink in it at any time, so CreateMountPoint fails if it finds one,
+// and creates each component in the parent directory that it holds open. The
+// caller must mount through the returned file, because a second lookup of dst
+// can give another file.
+//
+// os.Root does not fit here, because it must read each parent directory.
+func CreateMountPoint(dst string, isDir bool) (*os.File, error) {
+	if !filepath.IsAbs(dst) || filepath.Clean(dst) != dst {
+		return nil, fmt.Errorf("creating mount point: %q is not an absolute and clean path", dst)
 	}
-	var (
-		fd  int
-		err error
-	)
-	for {
-		fd, err = unix.Openat2(unix.AT_FDCWD, dst, how)
-		if err != unix.EINTR {
-			break
-		}
+	mountPoint, err := openPathNoSymlinks(unix.AT_FDCWD, dst)
+	if err == nil {
+		return mountPoint, nil
 	}
+	if err != unix.ENOENT || dst == "/" {
+		return nil, fmt.Errorf("opening mount point %q: %w", dst, err)
+	}
+
+	dir, err := CreateMountPoint(filepath.Dir(dst), true /* isDir */)
 	if err != nil {
-		if err == unix.EEXIST {
-			return nil
+		return nil, err
+	}
+	defer dir.Close()
+	dirFD := int(dir.Fd())
+	name := filepath.Base(dst)
+	fd, _, err := RetryEintr(func() (uintptr, uintptr, error) {
+		if isDir {
+			return 0, 0, unix.Mkdirat(dirFD, name, 0777)
 		}
-		return fmt.Errorf("creating mount point %q: %w", dst, err)
+		// Some FUSE servers support open(2) with O_CREAT, but not mknod(2).
+		fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_NOCTTY|unix.O_CLOEXEC, 0644)
+		return uintptr(fd), 0, err
+	})
+	if err == nil && !isDir {
+		err = os.NewFile(fd, dst).Close()
 	}
-	if err := unix.Close(fd); err != nil {
-		return fmt.Errorf("closing mount point %q: %w", dst, err)
+	if err != nil && err != unix.EEXIST { // Another process can create it first.
+		return nil, fmt.Errorf("creating mount point %q: %w", dst, err)
 	}
-	return nil
+	mountPoint, err = openPathNoSymlinks(dirFD, name)
+	if err != nil {
+		return nil, fmt.Errorf("opening new mount point %q: %w", dst, err)
+	}
+	return mountPoint, nil
+}
+
+// openPathNoSymlinks opens path, relative to dirFD, with O_PATH. It fails with
+// ELOOP if a component of path is a symlink.
+func openPathNoSymlinks(dirFD int, path string) (*os.File, error) {
+	fd, _, err := RetryEintr(func() (uintptr, uintptr, error) {
+		fd, err := unix.Openat2(dirFD, path, &unix.OpenHow{
+			Flags:   unix.O_PATH | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_NO_SYMLINKS,
+		})
+		return uintptr(fd), 0, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(fd, path), nil
+}
+
+// fdPath returns the path of fd in procfs. If procPath is "", procfs is assumed
+// to be mounted at /proc.
+func fdPath(fd int, procPath string) string {
+	if procPath == "" {
+		procPath = "/proc"
+	}
+	return filepath.Join(procPath, "self/fd", strconv.Itoa(fd))
 }
 
 // ErrSymlinkMount is returned by SafeMount when the mount destination is found
@@ -1117,10 +1146,7 @@ func OpenMountTarget(dst, procPath string) (int, string, error) {
 	// Use /proc/self/fd/ to verify that we opened the intended destination. This
 	// guards against dst being a symlink, in which case we could accidentally
 	// mount over the symlink's target.
-	if procPath == "" {
-		procPath = "/proc"
-	}
-	safePath := filepath.Join(procPath, "self/fd", strconv.Itoa(fd))
+	safePath := fdPath(fd, procPath)
 	target, err := os.Readlink(safePath)
 	if err != nil {
 		unix.Close(fd)

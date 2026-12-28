@@ -2922,9 +2922,16 @@ func nvproxySetup(spec *specs.Spec, conf *config.Config, goferPid int) error {
 		return fmt.Errorf("spec missing root filesystem")
 	}
 
-	// nvidia-container-cli does not create this directory.
-	if err := os.MkdirAll(path.Join(spec.Root.Path, "proc", "driver", "nvidia"), 0555); err != nil {
-		return fmt.Errorf("failed to create /proc/driver/nvidia in app filesystem: %w", err)
+	// nvidia-container-cli does not create this directory. The image can have
+	// symlinks in its path. os.Root rejects those that are absolute or lead
+	// out of the rootfs.
+	root, err := os.OpenRoot(spec.Root.Path)
+	if err != nil {
+		return fmt.Errorf("opening rootfs: %w", err)
+	}
+	defer root.Close()
+	if err := root.MkdirAll("proc/driver/nvidia", 0555); err != nil {
+		return fmt.Errorf("creating /proc/driver/nvidia in app filesystem: %w", err)
 	}
 
 	cliPath, err := exec.LookPath("nvidia-container-cli")
