@@ -17,11 +17,9 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 #include <atomic>
-#include <ctime>
 #include <string>
 #include <utility>
 
@@ -37,8 +35,7 @@
 #include "test/util/test_util.h"
 #include "test/util/time_util.h"
 
-ABSL_FLAG(bool, vfork_test_child, false,
-          "If true, run the VforkTest child workload.");
+ABSL_FLAG(bool, vfork_test_child, false, "If true, wait to be killed.");
 
 namespace gvisor {
 namespace testing {
@@ -52,17 +49,20 @@ namespace {
 // call execve(2). We use the simplest sleep function possible, though this is
 // still precarious, as we're officially only allowed to call execve(2) and
 // _exit(2).
-constexpr absl::Duration kChildDelay = absl::Seconds(10);
+//
+// The delay gives a parent that is wrongly not stopped the time to run before
+// the child is done. If it is too short, the tests check less, but do not fail.
+constexpr absl::Duration kChildDelay = absl::Milliseconds(100);
 
 // Exit code for successful child subprocesses. We don't want to use 0 since
 // it's too common, and an execve(2) failure causes the child to exit with the
 // errno, so kChildExitCode is chosen to be an unlikely errno:
 constexpr int kChildExitCode = 118;  // ENOTNAM: Not a XENIX named type file
 
-int64_t MonotonicNow() {
-  struct timespec now;
-  TEST_PCHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
-  return now.tv_sec * 1000000000ll + now.tv_nsec;
+[[noreturn]] void WaitToBeKilled() {
+  while (true) {
+    pause();
+  }
 }
 
 std::atomic<uint64_t> sigchld_count = 0;
@@ -78,21 +78,17 @@ TEST(VforkTest, ParentStopsUntilChildExits) {
     // N.B. Run the test in a single-threaded subprocess because
     // vfork is not safe in a multi-threaded process.
 
-    const int64_t start = MonotonicNow();
-
+    // The vfork child shares the memory of the parent.
+    volatile bool child_done = false;
     pid_t pid = vfork();
     if (pid == 0) {
       SleepSafe(kChildDelay);
+      child_done = true;
       _exit(kChildExitCode);
     }
     TEST_PCHECK_MSG(pid > 0, "vfork failed");
+    TEST_CHECK(child_done);
     MaybeSave();
-
-    const int64_t end = MonotonicNow();
-
-    absl::Duration dur = absl::Nanoseconds(end - start);
-
-    TEST_CHECK(dur >= kChildDelay);
 
     int status = 0;
     TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0));
@@ -108,34 +104,26 @@ TEST(VforkTest, ParentStopsUntilChildExecves) {
   char* const* const child_argv = owned_child_argv.get();
 
   const auto test = [&] {
-    const int64_t start = MonotonicNow();
-
+    volatile bool child_done = false;
     pid_t pid = vfork();
     if (pid == 0) {
       SleepSafe(kChildDelay);
+      child_done = true;
       execve(child_argv[0], child_argv, /* envp = */ nullptr);
       _exit(errno);
     }
-    // Don't attempt save/restore until after recording end_time,
-    // since the test expects an upper bound on the time spent
-    // stopped.
-    int saved_errno = errno;
-    const int64_t end = MonotonicNow();
-    errno = saved_errno;
+    const bool stopped_until_execve = child_done;
     TEST_PCHECK_MSG(pid > 0, "vfork failed");
     MaybeSave();
 
-    absl::Duration dur = absl::Nanoseconds(end - start);
-
-    // The parent should resume execution after execve, but before
-    // the post-execve test child exits.
-    TEST_CHECK(dur >= kChildDelay);
-    TEST_CHECK(dur <= 2 * kChildDelay);
-
+    // The child exits only when it is killed here. If the parent does not
+    // resume until the child exits, the test hangs.
+    TEST_PCHECK(kill(pid, SIGKILL) == 0);
     int status = 0;
     TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0));
-    TEST_CHECK(WIFEXITED(status));
-    TEST_CHECK(WEXITSTATUS(status) == kChildExitCode);
+    TEST_CHECK(stopped_until_execve);
+    TEST_CHECK(WIFSIGNALED(status));
+    TEST_CHECK(WTERMSIG(status) == SIGKILL);
   };
 
   EXPECT_THAT(InForkedProcess(test), IsPosixErrorOkAndHolds(0));
@@ -156,31 +144,25 @@ TEST(VforkTest, ExecedChildExitDoesntUnstopParent) {
     TEST_PCHECK_MSG(pid1 > 0, "vfork failed");
     MaybeSave();
 
-    // pid1 exec'd and is now sleeping.
-    SleepSafe(kChildDelay / 2);
-
-    const int64_t start = MonotonicNow();
-
+    // pid1 exec'd, and exits when pid2 kills it.
+    volatile bool child_done = false;
     pid_t pid2 = vfork();
     if (pid2 == 0) {
+      kill(pid1, SIGKILL);
       SleepSafe(kChildDelay);
+      child_done = true;
       _exit(kChildExitCode);
     }
     TEST_PCHECK_MSG(pid2 > 0, "vfork failed");
-    MaybeSave();
-
-    const int64_t end = MonotonicNow();
-
-    absl::Duration dur = absl::Nanoseconds(end - start);
-
     // The parent should resume execution only after pid2 exits, not
     // when pid1 exits.
-    TEST_CHECK(dur >= kChildDelay);
+    TEST_CHECK(child_done);
+    MaybeSave();
 
     int status = 0;
     TEST_PCHECK(RetryEINTR(waitpid)(pid1, &status, 0));
-    TEST_CHECK(WIFEXITED(status));
-    TEST_CHECK(WEXITSTATUS(status) == kChildExitCode);
+    TEST_CHECK(WIFSIGNALED(status));
+    TEST_CHECK(WTERMSIG(status) == SIGKILL);
 
     TEST_PCHECK(RetryEINTR(waitpid)(pid2, &status, 0));
     TEST_CHECK(WIFEXITED(status));
@@ -205,20 +187,20 @@ TEST(VforkTest, SigchldReceivedDuringVforkIsDelivered) {
         sigchld_count.load(std::memory_order_relaxed);
     std::atomic_signal_fence(std::memory_order_seq_cst);
 
-    // Create a non-vfork child that will exit after kChildDelay/2, sending
-    // SIGCHLD.
+    // Create a non-vfork child that sends SIGCHLD when the vfork child kills
+    // it.
     const pid_t pid1 = fork();
     if (pid1 == 0) {
-      SleepSafe(kChildDelay / 2);
-      _exit(kChildExitCode);
+      WaitToBeKilled();
     }
     TEST_PCHECK_MSG(pid1 > 0, "fork failed");
     MaybeSave();
 
-    // Create a vfork child that will exit after kChildDelay, so that SIGCHLD
-    // is sent for the first child while the parent is stopped for vfork.
+    // Kill the first child from a vfork child, so that SIGCHLD is sent while
+    // the parent is stopped for vfork.
     const pid_t pid2 = vfork();
     if (pid2 == 0) {
+      kill(pid1, SIGKILL);
       SleepSafe(kChildDelay);
       _exit(kChildExitCode);
     }
@@ -227,8 +209,8 @@ TEST(VforkTest, SigchldReceivedDuringVforkIsDelivered) {
 
     int status = 0;
     TEST_PCHECK(RetryEINTR(waitpid)(pid1, &status, 0));
-    TEST_CHECK(WIFEXITED(status));
-    TEST_CHECK(WEXITSTATUS(status) == kChildExitCode);
+    TEST_CHECK(WIFSIGNALED(status));
+    TEST_CHECK(WTERMSIG(status) == SIGKILL);
 
     TEST_PCHECK(RetryEINTR(waitpid)(pid2, &status, 0));
     TEST_CHECK(WIFEXITED(status));
@@ -245,11 +227,6 @@ TEST(VforkTest, SigchldReceivedDuringVforkIsDelivered) {
   EXPECT_THAT(InForkedProcess(test), IsPosixErrorOkAndHolds(0));
 }
 
-int RunChild() {
-  SleepSafe(kChildDelay);
-  return kChildExitCode;
-}
-
 }  // namespace
 
 }  // namespace testing
@@ -259,7 +236,7 @@ int main(int argc, char** argv) {
   gvisor::testing::TestInit(&argc, &argv);
 
   if (absl::GetFlag(FLAGS_vfork_test_child)) {
-    return gvisor::testing::RunChild();
+    gvisor::testing::WaitToBeKilled();
   }
 
   return gvisor::testing::RunAllTests();
