@@ -45,11 +45,10 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 #include "test/syscalls/linux/socket_netlink_route_util.h"
 #include "test/syscalls/linux/socket_netlink_util.h"
 #include "test/util/file_descriptor.h"
@@ -237,21 +236,19 @@ class BridgeLocalDeliveryTest : public ::testing::Test {
         bind(port_b_out_.get(), reinterpret_cast<sockaddr*>(&ll), sizeof(ll)),
         SyscallSucceeds());
 
-    // Linux enables bridge ports asynchronously once their carrier is up.
-    const absl::Time deadline = absl::Now() + absl::Seconds(10);
-    bool ready = false;
-    while (!ready && absl::Now() < deadline) {
-      const std::string marker = NextMarker();
-      ASSERT_NO_FATAL_FAILURE(SendFrame(kBroadcastMac, marker));
-      bool unused, up, out;
-      ASSERT_NO_FATAL_FAILURE(ReceiveUntil(
-          udp_.get(), 0, "", marker, absl::Milliseconds(100), &unused, &up));
-      ASSERT_NO_FATAL_FAILURE(ReceiveUntil(port_b_out_.get(), kPayloadOffset,
-                                           "", marker, absl::Milliseconds(100),
-                                           &unused, &out));
-      ready = up && out;
+    // Linux enables bridge ports asynchronously once their carrier is up, and
+    // drops frames until then. Send probes until each socket has received one.
+    const std::string probe = NextMarker();
+    const std::pair<int, size_t> sockets[] = {
+        {udp_.get(), 0}, {port_b_out_.get(), kPayloadOffset}};
+    for (const auto& [fd, offset] : sockets) {
+      std::string payload;
+      while (payload != probe) {
+        ASSERT_NO_FATAL_FAILURE(SendFrame(kBroadcastMac, probe));
+        ASSERT_NO_FATAL_FAILURE(
+            NextPayload(fd, offset, /*timeout_ms=*/100, &payload));
+      }
     }
-    ASSERT_TRUE(ready) << "bridge did not start forwarding";
   }
 
   void TearDown() override {
@@ -305,20 +302,15 @@ class BridgeLocalDeliveryTest : public ::testing::Test {
   }
 
   // Reads the next incoming packet on fd, whose payload starts at offset, and
-  // returns its payload, or returns an empty string if none arrives within
-  // timeout.
-  void NextPayload(int fd, size_t offset, absl::Duration timeout,
+  // returns its payload. Returns an empty string if poll(2) returns no event
+  // within timeout_ms.
+  void NextPayload(int fd, size_t offset, int timeout_ms,
                    std::string* payload) {
     payload->clear();
-    const absl::Time deadline = absl::Now() + timeout;
     while (payload->empty()) {
-      const absl::Duration left = deadline - absl::Now();
-      if (left <= absl::ZeroDuration()) {
-        return;
-      }
       struct pollfd pfd = {.fd = fd, .events = POLLIN};
-      const int n = poll(&pfd, 1, absl::ToInt64Milliseconds(left) + 1);
-      ASSERT_THAT(n, SyscallSucceeds());
+      int n;
+      ASSERT_THAT(n = poll(&pfd, 1, timeout_ms), SyscallSucceeds());
       if (n == 0) {
         return;
       }
@@ -341,52 +333,38 @@ class BridgeLocalDeliveryTest : public ::testing::Test {
     }
   }
 
-  // Reads from fd until a packet carrying until arrives or timeout passes, and
-  // reports whether one carrying want arrived first.
-  void ReceiveUntil(int fd, size_t offset, const std::string& want,
-                    const std::string& until, absl::Duration timeout,
-                    bool* seen_want, bool* seen_until) {
-    *seen_want = false;
-    *seen_until = false;
-    const absl::Time deadline = absl::Now() + timeout;
-    while (!*seen_until) {
-      std::string payload;
-      ASSERT_NO_FATAL_FAILURE(
-          NextPayload(fd, offset, deadline - absl::Now(), &payload));
-      if (payload.empty()) {
-        return;
-      }
-      *seen_want |= payload == want;
-      *seen_until = payload == until;
-    }
-  }
-
-  // Sends a frame for dst from oA and reports whether it was delivered to the
-  // UDP socket on br0 and whether it left the bridge through pB. A broadcast
-  // sent after it, which reaches both, bounds how long to wait for it.
-  void Deliver(const MacAddress& dst, bool* delivered, bool* forwarded) {
+  // Sends a frame for dst from oA. Checks whether it is delivered to the UDP
+  // socket on br0 and whether it leaves the bridge through pB.
+  void ExpectDelivery(const MacAddress& dst, bool delivered, bool forwarded) {
     const std::string marker = NextMarker();
     const std::string sentinel = NextMarker();
     ASSERT_NO_FATAL_FAILURE(SendFrame(dst, marker));
     ASSERT_NO_FATAL_FAILURE(SendFrame(kBroadcastMac, sentinel));
-    ASSERT_NO_FATAL_FAILURE(Drain(udp_.get(), 0, marker, sentinel, delivered));
-    ASSERT_NO_FATAL_FAILURE(
-        Drain(port_b_out_.get(), kPayloadOffset, marker, sentinel, forwarded));
+    {
+      SCOPED_TRACE("UDP socket on br0");
+      ASSERT_NO_FATAL_FAILURE(
+          ExpectMarker(udp_.get(), 0, marker, sentinel, delivered));
+    }
+    SCOPED_TRACE("packet socket on oB");
+    ASSERT_NO_FATAL_FAILURE(ExpectMarker(port_b_out_.get(), kPayloadOffset,
+                                         marker, sentinel, forwarded));
   }
 
-  void Drain(int fd, size_t offset, const std::string& marker,
-             const std::string& sentinel, bool* seen) {
-    bool got_sentinel;
-    ASSERT_NO_FATAL_FAILURE(ReceiveUntil(
-        fd, offset, marker, sentinel, absl::Seconds(5), seen, &got_sentinel));
-    ASSERT_TRUE(got_sentinel) << "broadcast " << sentinel << " not received";
-    if (!*seen) {
-      // Allow for the marker being reordered after the sentinel.
-      bool unused;
-      ASSERT_NO_FATAL_FAILURE(ReceiveUntil(fd, offset, sentinel, marker,
-                                           absl::Milliseconds(200), &unused,
-                                           seen));
+  // Reads from fd until sentinel arrives, which is a broadcast that reaches
+  // every socket, and expects marker to arrive only if expected is true. Linux
+  // can deliver marker after sentinel, so waits for an expected marker too.
+  void ExpectMarker(int fd, size_t offset, const std::string& marker,
+                    const std::string& sentinel, bool expected) {
+    bool seen_marker = false;
+    bool seen_sentinel = false;
+    while (!seen_sentinel || (expected && !seen_marker)) {
+      std::string payload;
+      ASSERT_NO_FATAL_FAILURE(
+          NextPayload(fd, offset, /*timeout_ms=*/-1, &payload));
+      seen_marker |= payload == marker;
+      seen_sentinel |= payload == sentinel;
     }
+    EXPECT_EQ(seen_marker, expected);
   }
 
   // Don't do cooperative save/restore because netstack state is not restored.
@@ -407,39 +385,24 @@ class BridgeLocalDeliveryTest : public ::testing::Test {
 // Linux: br_handle_frame_finish passes frames for a BR_FDB_LOCAL address up
 // with br_pass_frame_up and does not forward them.
 TEST_F(BridgeLocalDeliveryTest, BridgeAddressIsPassedUpNotForwarded) {
-  bool delivered, forwarded;
-  ASSERT_NO_FATAL_FAILURE(Deliver(bridge_mac_, &delivered, &forwarded));
-  EXPECT_TRUE(delivered);
-  EXPECT_FALSE(forwarded);
+  ExpectDelivery(bridge_mac_, /*delivered=*/true, /*forwarded=*/false);
 }
 
 TEST_F(BridgeLocalDeliveryTest, IngressPortAddressIsPassedUpNotForwarded) {
-  bool delivered, forwarded;
-  ASSERT_NO_FATAL_FAILURE(Deliver(port_a_mac_, &delivered, &forwarded));
-  EXPECT_TRUE(delivered);
-  EXPECT_FALSE(forwarded);
+  ExpectDelivery(port_a_mac_, /*delivered=*/true, /*forwarded=*/false);
 }
 
 TEST_F(BridgeLocalDeliveryTest, OtherPortAddressIsNotForwarded) {
-  bool delivered, forwarded;
-  ASSERT_NO_FATAL_FAILURE(Deliver(port_b_mac_, &delivered, &forwarded));
   // The frame is passed up as PACKET_OTHERHOST, which ip_rcv drops.
-  EXPECT_FALSE(delivered);
-  EXPECT_FALSE(forwarded);
+  ExpectDelivery(port_b_mac_, /*delivered=*/false, /*forwarded=*/false);
 }
 
 TEST_F(BridgeLocalDeliveryTest, UnknownUnicastIsFloodedNotPassedUp) {
-  bool delivered, forwarded;
-  ASSERT_NO_FATAL_FAILURE(Deliver(kUnknownMac, &delivered, &forwarded));
-  EXPECT_FALSE(delivered);
-  EXPECT_TRUE(forwarded);
+  ExpectDelivery(kUnknownMac, /*delivered=*/false, /*forwarded=*/true);
 }
 
 TEST_F(BridgeLocalDeliveryTest, BroadcastIsFloodedAndPassedUp) {
-  bool delivered, forwarded;
-  ASSERT_NO_FATAL_FAILURE(Deliver(kBroadcastMac, &delivered, &forwarded));
-  EXPECT_TRUE(delivered);
-  EXPECT_TRUE(forwarded);
+  ExpectDelivery(kBroadcastMac, /*delivered=*/true, /*forwarded=*/true);
 }
 
 // Linux: br_device_event calls br_fdb_changeaddr on NETDEV_CHANGEADDR, which
@@ -458,19 +421,22 @@ TEST_F(BridgeLocalDeliveryTest, PortAddressChangeIsTracked) {
   ASSERT_EQ(ASSERT_NO_ERRNO_AND_VALUE(HardwareAddress("pA")), kNewPortAMac);
   ASSERT_EQ(ASSERT_NO_ERRNO_AND_VALUE(HardwareAddress("pB")), kNewPortBMac);
 
-  bool delivered, forwarded;
-  ASSERT_NO_FATAL_FAILURE(Deliver(kNewPortAMac, &delivered, &forwarded));
-  EXPECT_TRUE(delivered) << "new ingress-port address";
-  EXPECT_FALSE(forwarded) << "new ingress-port address";
-  ASSERT_NO_FATAL_FAILURE(Deliver(kNewPortBMac, &delivered, &forwarded));
-  EXPECT_FALSE(delivered) << "new other-port address";
-  EXPECT_FALSE(forwarded) << "new other-port address";
-  ASSERT_NO_FATAL_FAILURE(Deliver(port_a_mac_, &delivered, &forwarded));
-  EXPECT_FALSE(delivered) << "old ingress-port address";
-  EXPECT_TRUE(forwarded) << "old ingress-port address";
-  ASSERT_NO_FATAL_FAILURE(Deliver(port_b_mac_, &delivered, &forwarded));
-  EXPECT_FALSE(delivered) << "old other-port address";
-  EXPECT_TRUE(forwarded) << "old other-port address";
+  {
+    SCOPED_TRACE("new ingress-port address");
+    ExpectDelivery(kNewPortAMac, /*delivered=*/true, /*forwarded=*/false);
+  }
+  {
+    SCOPED_TRACE("new other-port address");
+    ExpectDelivery(kNewPortBMac, /*delivered=*/false, /*forwarded=*/false);
+  }
+  {
+    SCOPED_TRACE("old ingress-port address");
+    ExpectDelivery(port_a_mac_, /*delivered=*/false, /*forwarded=*/true);
+  }
+  {
+    SCOPED_TRACE("old other-port address");
+    ExpectDelivery(port_b_mac_, /*delivered=*/false, /*forwarded=*/true);
+  }
 }
 
 // The bridge br0 is created in a new network namespace. Each test tries to add
