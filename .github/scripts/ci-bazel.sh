@@ -241,18 +241,14 @@ if [[ $config == --config=remote_arm64 ]]; then
 
   # TODO(https://github.com/gvisor/gvisor/pull/18820): Re-enable these
   # after the socket tests stop waiting a fixed time for events that must
-  # happen. Under full-suite load, test threads stalled for seconds, and
-  # polls timed out before their triggers ran. Each target passed when run
-  # on its own.
-  # https://app.buildbuddy.io/invocation/32e97d8f-850c-4c62-b3fc-63c8f8057b54
+  # happen. Under full-suite load, test threads stalled for seconds. Each
+  # target passed when run on its own.
   # https://app.buildbuddy.io/invocation/be2bee37-6284-4ec0-886d-f088f239b2a3
   # https://app.buildbuddy.io/invocation/8023f7ad-fcdb-40d0-a2c0-6ba5e2e39b43
   # https://app.buildbuddy.io/invocation/c2ae8a7a-4daa-452e-b25c-42bdb7a850a7
   runtime_failures+=(
     -//test/syscalls:socket_inet_loopback_test_native
     -//test/syscalls:socket_stream_blocking_local_test_native
-    -//test/syscalls:socket_unix_stream_test_native
-    -//test/syscalls:socket_unix_stream_test_runsc_systrap_directfs
   )
 
   # TODO(https://github.com/gvisor/gvisor/pull/18815): Re-enable this

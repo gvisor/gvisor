@@ -334,8 +334,6 @@ TEST_P(StreamUnixSocketPairTest, ZeroLengthRecvPeerShutdown) {
   }
 }
 
-constexpr int kBlockedPollTimeoutMs = 3000;
-
 struct BlockedPollResult {
   int ret;
   int16_t revents;
@@ -344,14 +342,13 @@ struct BlockedPollResult {
 // Blocks a poller on fd in a background thread — with an events mask that
 // contains no data events, only POLLRDHUP or the implicit POLLHUP/POLLERR
 // (events=0) — then runs trigger() and reports how poll returned. A kernel
-// that fails to wake hangup-only waiters on shutdown makes poll ride out
-// its full timeout and return 0.
+// that fails to wake hangup-only waiters on shutdown makes poll block forever.
 BlockedPollResult PollDuringTrigger(int fd, int16_t events,
                                     const std::function<void()>& trigger) {
   BlockedPollResult res = {};
   struct pollfd pfd = {fd, events, 0};
   ScopedThread t([&] {
-    res.ret = RetryEINTR(poll)(&pfd, 1, kBlockedPollTimeoutMs);
+    res.ret = RetryEINTR(poll)(&pfd, 1, /*timeout=*/-1);
     res.revents = pfd.revents;
   });
   // Give the poller time to block. If the trigger still wins the race, the
