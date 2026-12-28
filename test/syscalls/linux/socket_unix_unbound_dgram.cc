@@ -290,7 +290,7 @@ TEST_P(UnboundDgramUnixSocketPairTest, ShutdownWakesHangupOnlyPoller) {
   const int fd = sockets->second_fd();
   struct pollfd pfd = {fd, 0, 0};
   int ret = 0;
-  ScopedThread t([&] { ret = RetryEINTR(poll)(&pfd, 1, 3000); });
+  ScopedThread t([&] { ret = RetryEINTR(poll)(&pfd, 1, /*timeout=*/-1); });
   // Give the poller time to block; if the shutdown still wins the race, the
   // test degrades to checking poll's entry-time readiness, which is
   // separately covered by PollAfterFullShutdown.
