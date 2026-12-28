@@ -21,6 +21,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/poll.h>
@@ -51,6 +52,7 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/cleanup.h"
+#include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
@@ -265,6 +267,27 @@ void ExpectFinished(const FileDescriptor& fd) {
   // Nothing more to read.
   char c;
   EXPECT_THAT(ReadFd(fd.get(), &c, 1), SyscallFailsWithErrno(EAGAIN));
+}
+
+// Verifies that a write to one end of a pty makes the other end readable, and
+// notifies its waiters.
+void ExpectWriteMakesReadable(const FileDescriptor& writer,
+                              const FileDescriptor& reader) {
+  FileDescriptor epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), reader.get(), EPOLLIN, 0));
+  struct epoll_event event;
+  ASSERT_THAT(epoll_wait(epfd.get(), &event, 1, /*timeout=*/0),
+              SyscallSucceedsWithValue(0));
+
+  ASSERT_THAT(WriteFd(writer.get(), "x", 1), SyscallSucceedsWithValue(1));
+  // Linux moves the data to the other end asynchronously, so wait. Unlike poll,
+  // epoll reports the data only if its arrival notifies the waiters.
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &event, 1, /*timeout=*/-1),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(event.events, EPOLLIN);
+  struct pollfd pfd = {reader.get(), POLLIN, 0};
+  EXPECT_THAT(poll(&pfd, 1, /*timeout=*/0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLIN);
 }
 
 // Verifies that we can read expected bytes from fd into buf.
@@ -1211,27 +1234,7 @@ TEST_F(PtyTest, TermiosPollReplica) {
   t.c_lflag &= ~ICANON;  // for byte-by-byte reading.
   ASSERT_THAT(ioctl(replica_.get(), TCSETS, &t), SyscallSucceeds());
 
-  absl::Notification notify;
-  int sfd = replica_.get();
-  ScopedThread th([sfd, &notify]() {
-    notify.Notify();
-
-    // Poll on the reader fd with POLLIN event.
-    struct pollfd poll_fd = {sfd, POLLIN, 0};
-    EXPECT_THAT(
-        RetryEINTR(poll)(&poll_fd, 1, absl::ToInt64Milliseconds(kTimeout)),
-        SyscallSucceedsWithValue(1));
-
-    // Should trigger POLLIN event.
-    EXPECT_EQ(poll_fd.revents & POLLIN, POLLIN);
-  });
-
-  notify.WaitForNotification();
-  // Sleep ensures that poll begins waiting before we write to the FD.
-  absl::SleepFor(absl::Seconds(1));
-
-  char s[] = "foo\n";
-  ASSERT_THAT(WriteFd(master_.get(), s, strlen(s) + 1), SyscallSucceeds());
+  ExpectWriteMakesReadable(master_, replica_);
 }
 
 // Test that we can successfully poll for readable data from the master.
@@ -1241,27 +1244,7 @@ TEST_F(PtyTest, TermiosPollMaster) {
   t.c_lflag &= ~ICANON;  // for byte-by-byte reading.
   ASSERT_THAT(ioctl(master_.get(), TCSETS, &t), SyscallSucceeds());
 
-  absl::Notification notify;
-  int mfd = master_.get();
-  ScopedThread th([mfd, &notify]() {
-    notify.Notify();
-
-    // Poll on the reader fd with POLLIN event.
-    struct pollfd poll_fd = {mfd, POLLIN, 0};
-    EXPECT_THAT(
-        RetryEINTR(poll)(&poll_fd, 1, absl::ToInt64Milliseconds(kTimeout)),
-        SyscallSucceedsWithValue(1));
-
-    // Should trigger POLLIN event.
-    EXPECT_EQ(poll_fd.revents & POLLIN, POLLIN);
-  });
-
-  notify.WaitForNotification();
-  // Sleep ensures that poll begins waiting before we write to the FD.
-  absl::SleepFor(absl::Seconds(1));
-
-  char s[] = "foo\n";
-  ASSERT_THAT(WriteFd(replica_.get(), s, strlen(s) + 1), SyscallSucceeds());
+  ExpectWriteMakesReadable(replica_, master_);
 }
 
 TEST_F(PtyTest, TermiosINLCR) {
