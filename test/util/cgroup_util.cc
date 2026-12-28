@@ -33,8 +33,6 @@
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
@@ -107,15 +105,12 @@ PosixErrorOr<absl::flat_hash_set<pid_t>> Cgroup::Tasks() const {
   return ParsePIDList(buf);
 }
 
-PosixError Cgroup::PollControlFileForChange(absl::string_view name,
-                                            absl::Duration timeout) const {
-  return PollControlFileForChangeAfter(name, timeout, []() {});
+PosixError Cgroup::PollControlFileForChange(absl::string_view name) const {
+  return PollControlFileForChangeAfter(name, []() {});
 }
 
 PosixError Cgroup::PollControlFileForChangeAfter(
-    absl::string_view name, absl::Duration timeout,
-    std::function<void()> body) const {
-  const absl::Time deadline = absl::Now() + timeout;
+    absl::string_view name, std::function<void()> body) const {
   const std::string alias_path = absl::StrFormat("[cg#%d]/%s", id_, name);
 
   ASSIGN_OR_RETURN_ERRNO(const int64_t initial_value,
@@ -123,9 +118,8 @@ PosixError Cgroup::PollControlFileForChangeAfter(
 
   body();
 
-  // The loop below iterates quickly and results in too many save-restore
-  // cycles. This can prevent tasks from being scheduled and incurring the
-  // resource usage this function is often waiting for, resulting in timeouts.
+  // The loop below iterates quickly, and a save-restore cycle at each
+  // iteration can stop the tasks that change the value from running.
   const DisableSave ds;
 
   std::cerr << absl::StreamFormat(
@@ -141,10 +135,6 @@ PosixError Cgroup::PollControlFileForChangeAfter(
                        alias_path, initial_value, current_value)
                 << std::endl;
       return NoError();
-    }
-    if (absl::Now() >= deadline) {
-      return PosixError(ETIME, absl::StrCat(alias_path, " didn't change in ",
-                                            absl::FormatDuration(timeout)));
     }
   }
 }

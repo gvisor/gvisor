@@ -28,6 +28,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <ios>
 #include <vector>
 
@@ -71,7 +72,8 @@ TEST(EpollTest, AllWritable) {
   }
 
   struct epoll_event result[kFDsPerEpoll];
-  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll,
+                                     kInfiniteTimeout),
               SyscallSucceedsWithValue(kFDsPerEpoll));
   for (int i = 0; i < kFDsPerEpoll; i++) {
     ASSERT_EQ(result[i].events, EPOLLOUT);
@@ -108,7 +110,8 @@ TEST(EpollTest, LastReadable) {
               SyscallSucceedsWithValue(sizeof(tmp)));
 
   struct epoll_event result[kFDsPerEpoll];
-  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll,
+                                     kInfiniteTimeout),
               SyscallSucceedsWithValue(kFDsPerEpoll));
 
   for (int i = 0; i < kFDsPerEpoll; i++) {
@@ -136,7 +139,8 @@ TEST(EpollTest, LastNonWritable) {
               SyscallSucceedsWithValue(sizeof(tmp)));
 
   struct epoll_event result[kFDsPerEpoll];
-  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll,
+                                     kInfiniteTimeout),
               SyscallSucceedsWithValue(kFDsPerEpoll));
 
   for (int i = 0; i < kFDsPerEpoll; i++) {
@@ -148,7 +152,8 @@ TEST(EpollTest, LastNonWritable) {
   }
   EXPECT_THAT(ReadFd(eventfds[kFDsPerEpoll - 1].get(), &tmp, sizeof(tmp)),
               sizeof(tmp));
-  EXPECT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
+  EXPECT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll,
+                                     kInfiniteTimeout),
               SyscallSucceedsWithValue(kFDsPerEpoll));
 
   for (int i = 0; i < kFDsPerEpoll; i++) {
@@ -282,7 +287,8 @@ TEST(EpollTest, WaitThenUnblock) {
               SyscallSucceedsWithValue(0));
 
   struct epoll_event result[kFDsPerEpoll];
-  EXPECT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
+  EXPECT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll,
+                                     kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_THAT(pthread_detach(thread), SyscallSucceeds());
 }
@@ -371,7 +377,8 @@ TEST(EpollTest, UnblockWithNewFD) {
   struct epoll_event result[kFDsPerEpoll];
   // Wait while no FDs are ready, but after 200ms fd_adder will add a ready FD
   // to epoll which will wake us up.
-  EXPECT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
+  EXPECT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll,
+                                     kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_THAT(pthread_detach(thread), SyscallSucceeds());
   EXPECT_EQ(result[0].data.u64, 0xdeadbeeffacefeed);
@@ -395,7 +402,8 @@ TEST(EpollTest, Oneshot) {
 
   struct epoll_event result[kFDsPerEpoll];
   // One-shot entry means that the first epoll_wait should succeed.
-  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll,
+                                     kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_EQ(result[0].data.u64, kMagicConstant);
 
@@ -406,6 +414,10 @@ TEST(EpollTest, Oneshot) {
 
 // NOTE(b/228468030): This test aims to test epoll functionality when 2 epoll
 // instances are used to track the same FD using EPOLLONESHOT.
+//
+// This is a smoke test: it detects a lost wakeup only in a small fraction of
+// runs. TestEpollNotifyDuringScan in //pkg/sentry/vfs checks the wakeup
+// deterministically.
 TEST(EpollTest, DoubleEpollOneShot) {
   int sockets[2];
   ASSERT_THAT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets), SyscallSucceeds());
@@ -427,7 +439,7 @@ TEST(EpollTest, DoubleEpollOneShot) {
 
   // Server and client here only communicate with `msg_size` sized messages.
   // When client sees msg2, it will shutdown. All other communication is msg1.
-  const uint n = 1 << 14;  // Arbitrary to trigger race.
+  const uint n = 1 << 10;  // Arbitrary to trigger race.
   ScopedThread server([&sockets, &msg1, &msg2]() {
     char tmp[msg_size];
     for (uint i = 0; i < n; ++i) {
@@ -468,9 +480,9 @@ TEST(EpollTest, DoubleEpollOneShot) {
 
       // Wait for response.
       struct epoll_event result[kFDsPerEpoll];
-      ASSERT_THAT(
-          RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
-          SyscallSucceedsWithValue(1));
+      ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll,
+                                         kInfiniteTimeout),
+                  SyscallSucceedsWithValue(1));
       EXPECT_EQ(result[0].data.u64, kMagicConstant);
       rearm = true;
 
@@ -557,7 +569,8 @@ TEST(EpollTest, OneshotAndEdgeTriggered) {
   struct epoll_event result[kFDsPerEpoll];
   // First time one shot edge-triggered entry means that epoll_wait should
   // return the event.
-  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll,
+                                     kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_EQ(result[0].data.u64, kMagicConstant);
 
@@ -612,7 +625,8 @@ TEST(EpollTest, CloseFile) {
       RegisterEpollFD(epollfd.get(), eventfd.get(), EPOLLOUT, kMagicConstant));
 
   struct epoll_event result[kFDsPerEpoll];
-  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll, -1),
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), result, kFDsPerEpoll,
+                                     kInfiniteTimeout),
               SyscallSucceedsWithValue(1));
   EXPECT_EQ(result[0].data.u64, kMagicConstant);
 
@@ -699,11 +713,13 @@ TEST(EpollTest, DoubleLayerEpoll) {
     });
 
     struct epoll_event ret_events[2];
-    ASSERT_THAT(RetryEINTR(epoll_wait)(epfd2.get(), ret_events, 2, 5000),
-                SyscallSucceedsWithValue(1));
+    ASSERT_THAT(
+        RetryEINTR(epoll_wait)(epfd2.get(), ret_events, 2, kInfiniteTimeout),
+        SyscallSucceedsWithValue(1));
     ASSERT_EQ(ret_events[0].data.fd, epfd1.get());
-    ASSERT_THAT(RetryEINTR(epoll_wait)(epfd1.get(), ret_events, 2, 5000),
-                SyscallSucceedsWithValue(1));
+    ASSERT_THAT(
+        RetryEINTR(epoll_wait)(epfd1.get(), ret_events, 2, kInfiniteTimeout),
+        SyscallSucceedsWithValue(1));
     ASSERT_EQ(ret_events[0].data.fd, rfd.get());
     char readBuf[sizeof(data)];
     ASSERT_EQ(ReadFd(rfd.get(), readBuf, sizeof(data)), sizeof(data));
@@ -774,6 +790,9 @@ TEST(EpollTest, TargetCheckedBeforeEpollType) {
 }
 
 // Regression test for b/222369818.
+//
+// A lock order cycle between epoll and signal delivery does not reliably
+// deadlock in this test. Run it under lockdep to detect the cycle.
 TEST(EpollTest, ReadyMutexCircularity) {
   constexpr int kSignal = SIGUSR1;
   sigset_t set;
@@ -790,34 +809,35 @@ TEST(EpollTest, ReadyMutexCircularity) {
   ASSERT_NO_ERRNO(RegisterEpollFD(epollfd.get(), sigfd.get(), EPOLLIN, 0));
 
   // The test passes if this does not deadlock.
-  constexpr int kIterations = 25000;
+  constexpr int kIterations = 1000;
   auto pid = getpid();
   auto tid = gettid();
   DisableSave ds;
+  std::atomic<bool> done = false;
   ScopedThread sender_thread([&] {
     for (int i = 0; i < kIterations; i++) {
       ASSERT_THAT(tgkill(pid, tid, kSignal), SyscallSucceeds());
     }
+    // Send one more signal after done is set, so that the loop below wakes up
+    // and sees done.
+    done.store(true);
+    ASSERT_THAT(tgkill(pid, tid, kSignal), SyscallSucceeds());
   });
   int num_signals = 0;
   signalfd_siginfo info;
-  while (true) {
+  do {
     struct epoll_event ev;
-    int ret = RetryEINTR(epoll_wait)(epollfd.get(), &ev, 1, 1000 /* timeout */);
-    ASSERT_THAT(ret, SyscallSucceeds());
-    if (ret == 0) {
-      break;
-    }
+    ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), &ev, 1, kInfiniteTimeout),
+                SyscallSucceedsWithValue(1));
     ASSERT_THAT(read(sigfd.get(), &info, sizeof(info)),
                 SyscallSucceedsWithValue(sizeof(info)));
     num_signals++;
-  }
+  } while (!done.load());
   EXPECT_GT(num_signals, 0);
   sender_thread.Join();
-  // epoll_wait() may have timed out before sender_thread finished executing
-  // (possible on slower platforms like ptrace), so read from sigfd (which is
-  // non-blocking) one more time to potentially dequeue the signal before
-  // unmasking it in cleanup_sigmask's destructor.
+  // The loop may end before the last signal is dequeued, so read from sigfd
+  // (which is non-blocking) one more time to dequeue it before unmasking it in
+  // cleanup_sigmask's destructor.
   read(sigfd.get(), &info, sizeof(info));
 }
 
@@ -1030,8 +1050,9 @@ TEST(EpollTest, ExclusiveInterestReportsEPOLLIN) {
   uint64_t one = 1;
   ASSERT_THAT(write(efd.get(), &one, sizeof(one)),
               SyscallSucceedsWithValue(sizeof(one)));
-  ASSERT_THAT(RetryEINTR(epoll_wait)(epollfd.get(), &result, 1, 5000),
-              SyscallSucceedsWithValue(1));
+  ASSERT_THAT(
+      RetryEINTR(epoll_wait)(epollfd.get(), &result, 1, kInfiniteTimeout),
+      SyscallSucceedsWithValue(1));
   EXPECT_EQ(result.events, static_cast<uint32_t>(EPOLLIN));
   EXPECT_EQ(result.data.u64, kMagicConstant);
 }

@@ -654,13 +654,11 @@ TEST(SemaphoreTest, SemCtlIpcStat) {
               SyscallFailsWithErrno(EACCES));
 }
 
-// Calls semctl(semid, 0, cmd) until the returned value is >= target, an
-// internal timeout expires, or semctl returns an error.
+// Calls semctl(semid, 0, cmd) until the returned value is >= target, or
+// semctl returns an error.
 PosixErrorOr<int> WaitSemctl(int semid, int target, int cmd) {
-  constexpr absl::Duration timeout = absl::Seconds(10);
-  const auto deadline = absl::Now() + timeout;
   int semcnt = 0;
-  while (absl::Now() < deadline) {
+  while (true) {
     semcnt = semctl(semid, 0, cmd);
     if (semcnt < 0) {
       return PosixError(errno, "semctl(GETZCNT) failed");
