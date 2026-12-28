@@ -1,4 +1,5 @@
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag", "bool_setting")
+load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("//tools:defs.bzl", "bzl_library", "go_cov", "gotsan_flag_values", "gotsan_values", "select_goarch")
 
@@ -115,6 +116,22 @@ go_cov(
         "//runsc:__pkg__",
         "//runsc/cmd/sentry:__pkg__",
     ],
+)
+
+native_test(
+    name = "buildifier_test",
+    src = "@buildifier_prebuilt//:buildifier",
+    args = [
+        "--mode=diff",
+        "--lint=warn",
+        # LINT.IfChange
+        # Keep the native-sh-* and native-proto exceptions while BUILD files do
+        # not load these rules from rules_shell and protobuf.
+        "--warnings=-duplicated-name,-list-append,-native-py,-native-sh-binary,-native-sh-library,-native-sh-test,-native-proto",
+        # LINT.ThenChange(lint.sh)
+        "$(rootpaths @starlark_sources//:files)",
+    ],
+    data = ["@starlark_sources//:files"],
 )
 
 py_test(

@@ -15,8 +15,9 @@
 # limitations under the License.
 
 # lint.sh runs gVisor's source-level lint checks without a builder container.
-# The optional actions check runs the //:github_actions_test Bazel test, which
-# CI runs with the unit tests. Deep Go analysis is owned by gVisor nogo.
+# The buildifier check and the optional actions check run the Bazel tests
+# //tools:buildifier_test and //:github_actions_test, which CI runs with the unit
+# tests. Deep Go analysis is owned by gVisor nogo.
 #
 # Usage:
 #   tools/lint.sh                        # run every check
@@ -157,8 +158,10 @@ install_clang_format() {
 go_files() { git ls-files -z -- '*.go' "$@"; }
 doc_files() { git ls-files -z -- '*.md' '*.html'; }
 cc_files() { git ls-files -z -- '*.c' '*.cc' '*.h'; }
+# //tools:buildifier_test checks new files before Git tracks them, so fix them.
 bazel_files() {
-  git ls-files -z -- 'BUILD' '*/BUILD' '*.bzl' 'WORKSPACE' 'MODULE.bazel'
+  git ls-files -z --cached --others --exclude-standard -- \
+    'BUILD' '*/BUILD' '*.bzl' 'MODULE.bazel'
 }
 
 declare -a FAILED=()
@@ -262,43 +265,21 @@ check_clang_tidy() (
     --jobs="$(nproc 2> /dev/null || echo 1)"
 )
 
-# Native rule loads (native-sh-test, native-sh-binary, native-proto) are
-# excluded because rules_shell / proto_library.bzl loads are not used here.
 check_buildifier() {
-  local buildifier
-  buildifier="$(bazel_binary @buildifier_prebuilt//:buildifier)"
-  local -r warnings="-duplicated-name,-list-append,-native-py,-native-sh-binary,-native-sh-library,-native-sh-test,-native-proto"
-  if [[ "${FIX}" -eq 1 ]]; then
-    bazel_files | xargs -0 "${buildifier}" --mode=fix --lint=fix --warnings="${warnings}"
-    return 0
-  fi
-  local output status=0
-  output="$(bazel_files | xargs -0 "${buildifier}" --mode=check --lint=warn --warnings="${warnings}" 2>&1)" || status=$?
-  if [[ -z "${output}" ]]; then
+  if [[ "${FIX}" -eq 0 ]]; then
+    local status=0
+    run_bazel test --test_output=errors //tools:buildifier_test || status=$?
+    if [[ "${status}" -ne 0 ]]; then
+      echo "Run \`make lint-fix\` to fix what Buildifier can fix." >&2
+    fi
     return "${status}"
   fi
-  local unformatted
-  unformatted="$(printf '%s\n' "${output}" | sed -n 's/^\(.*\) # reformat$/\1/p')"
-  local lint_warnings
-  lint_warnings="$(printf '%s\n' "${output}" | grep -v ' # reformat$' || true)"
-  local rc="${status}"
-  if [[ -n "${unformatted}" ]]; then
-    local file
-    while IFS= read -r file; do
-      # -path lets buildifier infer the file type from stdin, so the diff
-      # matches what --mode=fix would write.
-      diff -u --label "${file}" --label "${file} (formatted)" \
-        "${file}" <("${buildifier}" -path="${file}" < "${file}") || true
-    done <<< "${unformatted}"
-    echo
-    echo "Run \`make lint-fix\` to reformat these files." >&2
-    rc=1
-  fi
-  if [[ -n "${lint_warnings}" ]]; then
-    echo "${lint_warnings}" >&2
-    rc=1
-  fi
-  return "${rc}"
+  local buildifier
+  buildifier="$(bazel_binary @buildifier_prebuilt//:buildifier)"
+  # LINT.IfChange
+  local -r warnings="-duplicated-name,-list-append,-native-py,-native-sh-binary,-native-sh-library,-native-sh-test,-native-proto"
+  # LINT.ThenChange(BUILD)
+  bazel_files | xargs -0 "${buildifier}" --mode=fix --lint=fix --warnings="${warnings}"
 }
 
 check_actions() {
