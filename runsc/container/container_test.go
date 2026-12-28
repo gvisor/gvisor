@@ -2715,6 +2715,75 @@ func TestNvidiaDevicesWithoutNVProxy(t *testing.T) {
 	}
 }
 
+// TestNvproxySetupProcSymlink checks that nvproxySetup creates
+// /proc/driver/nvidia inside the rootfs, and fails if a symlink in that path of
+// the image leads out of the rootfs.
+func TestNvproxySetupProcSymlink(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// link is the target of the symlink at /proc of the image. If it is
+		// empty, the image has no /proc.
+		link string
+		// want is the directory in the rootfs that gets driver/nvidia. If it is
+		// empty, nvproxySetup must fail.
+		want string
+	}{
+		{name: "missing", want: "proc"},
+		{name: "missing target", link: "target", want: "target"},
+		{name: "outside", link: "../outside"},
+		{name: "outside absolute", link: "OUTSIDE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			rootfs := filepath.Join(dir, "rootfs")
+			outside := filepath.Join(dir, "outside")
+			bin := filepath.Join(dir, "bin")
+			for _, d := range []string{rootfs, outside, bin} {
+				if err := os.Mkdir(d, 0755); err != nil {
+					t.Fatalf("os.Mkdir(%q) failed: %v", d, err)
+				}
+			}
+			if tc.link != "" {
+				link := strings.ReplaceAll(tc.link, "OUTSIDE", outside)
+				if err := os.Symlink(link, filepath.Join(rootfs, "proc")); err != nil {
+					t.Fatalf("os.Symlink() failed: %v", err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(bin, "nvidia-container-cli"), []byte("#!/bin/sh\n"), 0755); err != nil {
+				t.Fatalf("os.WriteFile() failed: %v", err)
+			}
+			t.Setenv("PATH", bin)
+			// The new directories must not be writable, also without a umask.
+			defer unix.Umask(unix.Umask(0))
+
+			spec := testutil.NewSpecWithArgs("/true")
+			spec.Root.Path = rootfs
+			spec.Process.Env = append(spec.Process.Env, "NVIDIA_VISIBLE_DEVICES=all")
+			err := nvproxySetup(spec, testutil.TestConfig(t), os.Getpid())
+			if got, err := os.ReadDir(outside); err != nil || len(got) != 0 {
+				t.Errorf("os.ReadDir(%q) = %v, %v, want an empty directory", outside, got, err)
+			}
+			if tc.want == "" {
+				if err == nil {
+					t.Error("nvproxySetup() succeeded, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("nvproxySetup() failed: %v", err)
+			}
+			driver := filepath.Join(rootfs, tc.want, "driver")
+			for _, d := range []string{driver, filepath.Join(driver, "nvidia")} {
+				if fi, err := os.Lstat(d); err != nil {
+					t.Errorf("os.Lstat(%q) failed: %v", d, err)
+				} else if got, want := fi.Mode(), os.ModeDir|0555; got != want {
+					t.Errorf("mode of %q = %v, want %v", d, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestReadonlyRoot(t *testing.T) {
 	for name, conf := range configs(t, false /* noOverlay */) {
 		t.Run(name, func(t *testing.T) {
