@@ -103,7 +103,6 @@ type HostSender struct {
 
 // init performs initialization required for creating new HostSenders.
 func (c *HostSender) init() *syserr.Error {
-	c.InitRefs()
 	// c is not published yet, so this lock is never contended.
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -156,8 +155,7 @@ func (c *HostSender) initFromOptions() *syserr.Error {
 // NewHostSender creates a new HostSender backed by a
 // host fd imported at sentry startup.
 //
-// The caller is responsible for calling Init(). Additionally, Release needs to
-// be called twice because HostSender is both a Receiver and
+// Release needs to be called twice because HostSender is both a Receiver and
 // HostSender.
 func NewHostSender(hostFD int, addr string) (*HostSender, *syserr.Error) {
 	e := HostSender{
@@ -170,6 +168,7 @@ func NewHostSender(hostFD int, addr string) (*HostSender, *syserr.Error) {
 	}
 
 	// HostSenderRefs start off with a single reference. We need two.
+	e.InitRefs()
 	e.IncRef()
 	return &e, nil
 }
@@ -479,6 +478,7 @@ func (c *HostSender) SetReceiveBufferSize(v int64) (newSz int64) {
 //     cannot guarantee the same descriptor number across S/R.
 //     However, it can optionally be placed in a closed state before save.
 //   - SCMSender holds ownership of its fd and notification queue.
+//   - fdnotifier observes fd until it is closed.
 //
 // +stateify savable
 type SCMSender struct {
@@ -503,13 +503,6 @@ func (e *SCMSender) beforeSave() {
 	e.destroyLocked()
 }
 
-// Init will do the initialization required without holding other locks.
-func (e *SCMSender) Init() error {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return fdnotifier.AddFD(int32(e.fd), e.queue)
-}
-
 // Release implements Sender.Release and Receiver.Release.
 func (e *SCMSender) Release(ctx context.Context) {
 	e.DecRef(func() {
@@ -529,11 +522,13 @@ func (e *SCMSender) Release(ctx context.Context) {
 }
 
 // NewSCMSender creates a new SCMSender backed by a host fd that
-// was passed through a Unix socket.
+// was passed through a Unix socket, and starts to observe the fd. On error, the
+// caller keeps ownership of hostFD.
 //
-// The caller is responsible for calling Init(). Additionally, Release needs to
-// be called twice because Sender is both a Receiver and
+// Release needs to be called twice because Sender is both a Receiver and
 // Sender.
+//
+// +checklocksexclude:queue.mu
 func NewSCMSender(hostFD int, queue *waiter.Queue, addr string) (*SCMSender, *syserr.Error) {
 	e := SCMSender{
 		HostSender: HostSender{
@@ -546,8 +541,12 @@ func NewSCMSender(hostFD int, queue *waiter.Queue, addr string) (*SCMSender, *sy
 	if err := e.init(); err != nil {
 		return nil, err
 	}
+	if err := fdnotifier.AddFD(int32(hostFD), queue); err != nil {
+		return nil, syserr.FromError(err)
+	}
 
 	// e starts off with a single reference. We need two.
+	e.InitRefs()
 	e.IncRef()
 	return &e, nil
 }

@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -39,10 +40,6 @@ func TestSCMSenderBeforeSaveIdempotent(t *testing.T) {
 	if sysErr != nil {
 		unix.Close(fds[0])
 		t.Fatalf("NewSCMSender failed: %v", sysErr)
-	}
-	if err := ep.Init(); err != nil {
-		unix.Close(fds[0])
-		t.Fatalf("Init failed: %v", err)
 	}
 
 	// First beforeSave cleans up the host FD and sets ep.fd = -1.
@@ -121,10 +118,6 @@ func TestSeveredRecvSend(t *testing.T) {
 		unix.Close(fds[0])
 		t.Fatalf("NewSCMSender failed: %v", serr)
 	}
-	if err := ep.Init(); err != nil {
-		unix.Close(fds[0])
-		t.Fatalf("Init failed: %v", err)
-	}
 
 	ep.beforeSave()
 	ep.mu.RLock()
@@ -154,10 +147,6 @@ func TestFailedHostWaiterRegistration(t *testing.T) {
 	if sysErr != nil {
 		unix.Close(fds[0])
 		t.Fatal(sysErr)
-	}
-	if err := peer.Init(); err != nil {
-		unix.Close(fds[0])
-		t.Fatal(err)
 	}
 	defer peer.Release(context.Background()) // sender
 	defer peer.Release(context.Background()) // receiver
@@ -192,5 +181,54 @@ func TestFailedHostWaiterRegistration(t *testing.T) {
 	case <-ch:
 		t.Fatal("failed registration received a notification")
 	default:
+	}
+}
+
+// TestNewSCMSenderNotObserved checks that no SCMSender exists for an FD that
+// fdnotifier cannot observe. Releasing such a SCMSender would panic.
+func TestNewSCMSenderNotObserved(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := fds[0]
+	defer unix.Close(fd)
+	defer unix.Close(fds[1])
+	saved, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(saved)
+	null, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(null)
+
+	entry, _ := waiter.NewChannelEntry(waiter.EventIn)
+	queue := &waiter.Queue{}
+	queue.EventRegister(&entry)
+	defer queue.EventUnregister(&entry)
+
+	// Host epoll keys a registration by FD number and file. Hide the socket
+	// while its FD is removed, so that its registration stays behind and the
+	// next one with the same key fails with EEXIST.
+	if err := fdnotifier.AddFD(int32(fd), queue); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Dup3(null, fd, unix.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	fdnotifier.RemoveFD(int32(fd))
+	if err := unix.Dup3(saved, fd, unix.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+
+	sender, sysErr := NewSCMSender(fd, queue, "")
+	if got, want := sysErr, syserr.FromError(unix.EEXIST); got != want {
+		t.Fatalf("NewSCMSender: got error %v, want %v", got, want)
+	}
+	if sender != nil {
+		t.Errorf("NewSCMSender: got sender %v with an error, want nil", sender)
 	}
 }
