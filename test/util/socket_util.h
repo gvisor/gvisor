@@ -476,9 +476,6 @@ PosixErrorOr<int> RecvTimeout(int sock, char buf[], int buf_size, int timeout);
 // sock.
 PosixErrorOr<int> RecvMsgTimeout(int sock, msghdr* msg, int timeout);
 
-// RecvNoData checks that no data is receivable on sock.
-void RecvNoData(int sock);
-
 // Base test fixture for tests that apply to all kinds of pairs of connected
 // sockets.
 using AllSocketPairTest = SocketPairTest;
