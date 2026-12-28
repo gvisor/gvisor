@@ -8,10 +8,10 @@ load("@bazel_skylib//rules:expand_template.bzl", _expand_template = "expand_temp
 load("@bazel_skylib//rules/directory:providers.bzl", "DirectoryInfo")
 load("@com_google_protobuf//bazel:proto_library.bzl", _proto_library = "proto_library")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
+load(":host_tools.bzl", "with_host_tools")
 
 COPY_FILE_TOOLCHAINS = _COPY_FILE_TOOLCHAINS
 copy_file_action = _copy_file_action
-build_test = _build_test
 bzl_library = _bzl_library
 bool_flag = _bool_flag
 string_flag = _string_flag
@@ -22,9 +22,24 @@ most_shards = 8
 version = "//tools/bazeldefs:version"
 
 MUSL_PLATFORM_BY_ARCH = {
-    Label("//tools/bazeldefs:amd64"): Label("@llvm//platforms:linux_x86_64_musl"),
-    Label("//tools/bazeldefs:arm64"): Label("@llvm//platforms:linux_aarch64_musl"),
+    Label("//tools/bazeldefs:amd64"): Label("//tools/bazeldefs:linux_amd64_musl"),
+    Label("//tools/bazeldefs:arm64"): Label("//tools/bazeldefs:linux_arm64_musl"),
 }
+
+# Makes each marker file with a genrule that runs touch from Bash.
+# TODO(https://github.com/gvisor/gvisor/pull/18879): remove.
+build_test = macro(
+    attrs = {
+        # The legacy macro reads the list, so it cannot be a select.
+        "targets": attr.label_list(
+            allow_files = True,
+            configurable = False,
+            mandatory = True,
+        ),
+    },
+    implementation = with_host_tools(_build_test, any_target = True),
+    inherit_attrs = "common",
+)
 
 def short_path(path):
     return path
@@ -96,6 +111,14 @@ target_emulator = struct(
     toolchain_type = "@rules_qemu//qemu:toolchain_type",
     toolchains = [config_common.toolchain_type("@rules_qemu//qemu:toolchain_type", mandatory = False)],
     binary = None,
+)
+
+def _native_toolchain_impl(_ctx):
+    return [platform_common.ToolchainInfo(qemu = None)]
+
+native_toolchain = rule(
+    implementation = _native_toolchain_impl,
+    doc = "A toolchain of target_emulator.toolchain_type for programs that run natively.",
 )
 
 def default_installer():

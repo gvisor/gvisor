@@ -1,7 +1,7 @@
+load("@//tools/bazeldefs:foreign_cc.bzl", "make")
 load("@bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
 load("@bazel_skylib//rules/directory:glob.bzl", "directory_glob")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("@rules_foreign_cc//foreign_cc:defs.bzl", "make")
 
 exports_files(glob(["dpdk/dpdk-v18.11_patches/*.patch"]))
 
@@ -45,6 +45,9 @@ cc_library(
 
 # The existing plugin supports Linux AMD64; DPDK also runs helper executables
 # during its build, so its execution platform must match that architecture.
+# rules_foreign_cc runs make and its own build script with Bash and
+# coreutils. A build of TLDK and DPDK with cc_library would not need them;
+# none is in progress.
 make(
     name = "libpluginstack",
     # DPDK takes tools and flags as command-line variables. Capture the
