@@ -14,7 +14,10 @@
 
 package test
 
-import "sync"
+import (
+	"slices"
+	"sync"
+)
 
 // +checklocksalias:inner.mu=mu
 type aliasOuter struct {
@@ -164,6 +167,15 @@ func testAliasBranchSameLock(a, b *aliasBranchOuter, visit bool) {
 	visitAliasBranchInner(a.inner)
 }
 
+func testAliasCallbackSameLock(a *aliasBranchOuter, values []int) {
+	a.mu.Lock()
+	slices.ContainsFunc(values, func(int) bool {
+		visitAliasBranchInner(a.inner)
+		return false
+	})
+	a.mu.Unlock()
+}
+
 // The negative cases return values so exit diagnostics have positions distinct
 // from the incompatible-state diagnostic at the function declaration.
 //
@@ -198,4 +210,59 @@ func testAliasBranchExtraLock(a, b *aliasBranchOuter, visit bool) bool { // +che
 	visitAliasBranchInner(a.inner)
 	b.mu.Lock()
 	return true // +checklocksfail=return with unexpected locks held
+}
+
+// Without a write in between, each use of an expression has the same lock.
+func testRepeatedMapEntry(
+	entries map[int]*oneGuardStruct,
+	arrays map[int][2]*oneGuardStruct,
+	structs map[int]nestedGuardStruct,
+	names map[string]*oneGuardStruct,
+	i int,
+	name []byte,
+) {
+	entries[i].mu.Lock()
+	entries[i].guardedField = 1
+	entries[i].mu.Unlock()
+	arrays[i][0].mu.Lock()
+	arrays[i][0].guardedField = 1
+	arrays[i][0].mu.Unlock()
+	structs[i].ptr.mu.Lock()
+	structs[i].ptr.guardedField = 1
+	structs[i].ptr.mu.Unlock()
+	names[string(name)].mu.Lock()
+	names[string(name)].guardedField = 1
+	names[string(name)].mu.Unlock()
+}
+
+func testRepeatedElement(arrays [][2]*oneGuardStruct, i int) {
+	arrays[i][0].mu.Lock()
+	arrays[i][0].guardedField = 1
+	arrays[i][0].mu.Unlock()
+}
+
+// A write to a map entry does not change what is known about other memory.
+//
+// +checklocksacquire:tc.ptr.mu
+func testMapWriteBeforeAcquire(tc *nestedGuardStruct, counts map[string]int, cond bool) {
+	counts["a"] = 1
+	if cond {
+		counts["b"] = 2
+		tc.ptr.mu.Lock()
+		return
+	}
+	tc.ptr.mu.Lock()
+}
+
+// +checklocksacquire:tc.ptr.mu
+func testLoopReadBeforeAcquire(tc *nestedGuardStruct, other *oneGuardStruct, cond bool) {
+	for range 3 {
+		_ = tc.val.unguardedField
+		if !cond {
+			other.mu.Lock()
+			other.guardedField = 1
+			other.mu.Unlock()
+		}
+	}
+	tc.ptr.mu.Lock()
 }

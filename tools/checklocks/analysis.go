@@ -387,8 +387,12 @@ func (pc *passContext) checkGuards(inst almostInst, value, from ssa.Value, acces
 		if _, ok := pc.forced[pc.positionKey(inst.Pos())]; ok {
 			// Mark this as locked, since it has been forced. All
 			// forces are treated as an exclusive lock.
-			s, _ := ls.lockField(r, true /* exclusive */)
+			s := pc.forceLock(r, true /* exclusive */, ls)
 			guardsHeld[s] = true
+			continue
+		}
+		if exclusive, ok := pc.borrows(r, isWrite); ok {
+			guardsHeld[s] = exclusive
 			continue
 		}
 		// Note that we may allow this if the disposition is atomic,
@@ -455,7 +459,7 @@ func (pc *passContext) checkGuards(inst almostInst, value, from ssa.Value, acces
 	}
 
 	// Check inferred locks.
-	if accessObj.Pkg() == pc.pass.Pkg {
+	if accessObj.Pkg() == pc.pass.Pkg && !pc.recheck {
 		oo := pc.observationsFor(accessObj)
 		oo.total++
 		for s, info := range ls.lockedMutexes {
@@ -679,11 +683,17 @@ func (pc *passContext) checkFunctionCall(call callCommon, fn *types.Func, lff *l
 			continue
 		}
 		if s, ok := ls.isHeld(r, fg.Exclusive); !ok {
+			if _, ok := lff.HeldOnExit[fieldName]; !ok {
+				*ls.uncertain = true // fn releases an unknown lock.
+			}
 			if !forced && !lff.Ignore {
+				if _, ok := pc.borrows(r, fg.Exclusive); ok {
+					continue
+				}
 				pc.maybeFail(callPos, "must hold %s %s (%s) to call %s, but not held (locks: %s)", fieldName, exclusiveStr(fg.Exclusive), s, fn.Name(), ls.String())
 			} else {
 				// Force the lock to be acquired.
-				ls.lockField(r, fg.Exclusive)
+				pc.forceLock(r, fg.Exclusive, ls)
 			}
 		}
 	}
@@ -744,6 +754,10 @@ func (pc *passContext) checkClosure(call callCommon, fn *ssa.MakeClosure, lff *l
 	nlff := lockFunctionFacts{
 		Ignore: lff.Ignore, // Inherit ignore.
 	}
+	if _, ok := pc.boundMethods[clfn]; ok {
+		pc.boundPos = call.Pos()
+		defer func() { pc.boundPos = token.NoPos }()
+	}
 	ls.returnFrom(pc.checkFunction(call, clfn, &nlff, clls, true /* force */))
 }
 
@@ -758,17 +772,6 @@ func directInvocation(inst ssa.Instruction, fn ssa.Value) bool {
 	default:
 		return false
 	}
-}
-
-// checkEscapedFunction checks a function without borrowing its caller's locks,
-// even if an earlier inline invocation already analyzed it with those locks.
-func (pc *passContext) checkEscapedFunction(fn *ssa.Function, lff *lockFunctionFacts) {
-	if _, ok := pc.escapedFunctions[fn]; ok {
-		return
-	}
-	pc.escapedFunctions[fn] = struct{}{}
-	nlff := lockFunctionFacts{Ignore: lff.Ignore}
-	pc.checkFunction(nil, fn, &nlff, nil, true /* force */)
 }
 
 // freshAlloc indicates that v has been allocated within the local scope. There
@@ -821,6 +824,18 @@ type callCommon interface {
 // checkInstruction checks the legality the single instruction based on the
 // current lockState.
 func (pc *passContext) checkInstruction(inst ssa.Instruction, lff *lockFunctionFacts, ls *lockState) (*ssa.Return, *lockState) {
+	if v, ok := inst.(ssa.Value); ok {
+		pc.evaluate(v, ls)
+	}
+	if call, ok := inst.(ssa.CallInstruction); ok {
+		if callback := pc.callback(call.Common()); callback != nil {
+			pc.useClosure(anonymousFunction(callback), lff).passed = true
+			if call, ok := call.(*ssa.Call); ok {
+				pc.lend(call, callback, lff, ls)
+			}
+		}
+	}
+
 	// Globals are values, not instructions. Check each use with the current
 	// instruction's lock state.
 	var stackLocal [16]*ssa.Value
@@ -831,8 +846,8 @@ func (pc *passContext) checkInstruction(inst ssa.Instruction, lff *lockFunctionF
 		}
 		if fn, ok := (*v).(*ssa.Function); ok && fn.Object() == nil {
 			// Capturing functions are handled by MakeClosure below.
-			if _, closure := inst.(*ssa.MakeClosure); !closure && !directInvocation(inst, fn) {
-				pc.checkEscapedFunction(fn, lff)
+			if _, closure := inst.(*ssa.MakeClosure); !closure && !directInvocation(inst, fn) && !pc.passesCallback(inst, fn) {
+				pc.useClosure(fn, lff).escapes = true
 			}
 		}
 		g, ok := (*v).(*ssa.Global)
@@ -869,7 +884,11 @@ func (pc *passContext) checkInstruction(inst ssa.Instruction, lff *lockFunctionF
 			pc.checkFieldAccess(x, x.X, x.Field, ls, isWrite(x))
 		}
 	case *ssa.Call:
-		pc.checkCall(x, lff, ls)
+		if !x.Pos().IsValid() && pc.boundPos.IsValid() {
+			pc.checkCall(&boundCall{Call: x, pos: pc.boundPos}, lff, ls)
+		} else {
+			pc.checkCall(x, lff, ls)
+		}
 	case *ssa.Defer:
 		ls.pushDefer(x)
 	case *ssa.RunDefers:
@@ -877,6 +896,10 @@ func (pc *passContext) checkInstruction(inst ssa.Instruction, lff *lockFunctionF
 			pc.checkCall(d, lff, ls)
 		}
 	case *ssa.MakeClosure:
+		clfn := x.Fn.(*ssa.Function)
+		if clfn.Parent() == nil {
+			pc.boundMethods[clfn] = x
+		}
 		if refs := x.Referrers(); refs != nil {
 			var (
 				calls    int
@@ -887,6 +910,9 @@ func (pc *passContext) checkInstruction(inst ssa.Instruction, lff *lockFunctionF
 					calls++
 				} else {
 					nonCalls++
+					if !pc.passesCallback(ref, x) {
+						pc.useClosure(clfn, lff).escapes = true
+					}
 				}
 			}
 			if calls > 0 && nonCalls == 0 {
@@ -895,9 +921,9 @@ func (pc *passContext) checkInstruction(inst ssa.Instruction, lff *lockFunctionF
 		}
 		// Analyze the closure without bindings. This means that we
 		// assume no lock facts or have any existing lock state. Only
-		// trivial closures are acceptable in this case.
-		clfn := x.Fn.(*ssa.Function)
-		pc.checkEscapedFunction(clfn, lff)
+		// trivial closures are acceptable in this case, except for
+		// callbacks, which can borrow locks.
+		pc.useClosure(clfn, lff)
 	case *ssa.Return:
 		return x, ls // Valid return state.
 	}
@@ -932,6 +958,9 @@ func (pc *passContext) checkBasicBlock(fn *ssa.Function, block *ssa.BasicBlock, 
 		rg = make(map[*ssa.BasicBlock]struct{})
 	}
 	if _, ok := rg[block]; ok && cached == nil {
+		// Another iteration of the loop can hold other locks, or defer
+		// a closure that captures older variables.
+		*parent.uncertain = true
 		return nil
 	}
 	if _, ok := rg[block]; !ok {
@@ -1071,12 +1100,15 @@ func (pc *passContext) checkFunction(call callCommon, fn *ssa.Function, lff *loc
 	ls := parent.fork()
 	// A callee executes its own defers, not those pending in its caller.
 	ls.defers = nil
-	if parent != nil {
+	if parent == nil {
+		pc.uncertain = ls.uncertain
+	} else {
 		for i, arg := range call.Common().Args {
 			ls.bind(fn.Params[i], arg)
 		}
 	}
 	for _, param := range fn.Params {
+		pc.evaluate(param, ls)
 		pc.applyTypeAliases(ls, param)
 	}
 	for _, fv := range fn.FreeVars {
