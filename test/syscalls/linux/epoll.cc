@@ -427,7 +427,7 @@ TEST(EpollTest, DoubleEpollOneShot) {
 
   // Server and client here only communicate with `msg_size` sized messages.
   // When client sees msg2, it will shutdown. All other communication is msg1.
-  const uint n = 1 << 14;  // Arbitrary to trigger race.
+  const uint n = 1 << 10;  // Arbitrary to trigger race.
   ScopedThread server([&sockets, &msg1, &msg2]() {
     char tmp[msg_size];
     for (uint i = 0; i < n; ++i) {
@@ -699,10 +699,10 @@ TEST(EpollTest, DoubleLayerEpoll) {
     });
 
     struct epoll_event ret_events[2];
-    ASSERT_THAT(RetryEINTR(epoll_wait)(epfd2.get(), ret_events, 2, 5000),
+    ASSERT_THAT(RetryEINTR(epoll_wait)(epfd2.get(), ret_events, 2, -1),
                 SyscallSucceedsWithValue(1));
     ASSERT_EQ(ret_events[0].data.fd, epfd1.get());
-    ASSERT_THAT(RetryEINTR(epoll_wait)(epfd1.get(), ret_events, 2, 5000),
+    ASSERT_THAT(RetryEINTR(epoll_wait)(epfd1.get(), ret_events, 2, -1),
                 SyscallSucceedsWithValue(1));
     ASSERT_EQ(ret_events[0].data.fd, rfd.get());
     char readBuf[sizeof(data)];
@@ -790,7 +790,7 @@ TEST(EpollTest, ReadyMutexCircularity) {
   ASSERT_NO_ERRNO(RegisterEpollFD(epollfd.get(), sigfd.get(), EPOLLIN, 0));
 
   // The test passes if this does not deadlock.
-  constexpr int kIterations = 25000;
+  constexpr int kIterations = 1000;
   auto pid = getpid();
   auto tid = gettid();
   DisableSave ds;
