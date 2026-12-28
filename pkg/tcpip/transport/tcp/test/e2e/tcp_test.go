@@ -8079,6 +8079,57 @@ func TestSYNRetransmit(t *testing.T) {
 	}
 }
 
+// TestSynRcvdAckWindowIsScaled checks the window of the ACK that answers a
+// retransmitted SYN. Only the window of a SYN or SYN-ACK is not scaled
+// (RFC 7323 section 2.2).
+func TestSynRcvdAckWindowIsScaled(t *testing.T) {
+	// The clock does not advance, so the SYN-ACK is not retransmitted.
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      e2e.DefaultMTU,
+		Clock:    faketime.NewManualClock(),
+	})
+	defer c.Cleanup()
+
+	var err tcpip.Error
+	c.EP, err = c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &c.WQ)
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %s", err)
+	}
+	if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		t.Fatalf("Bind failed: %s", err)
+	}
+	if err := c.EP.Listen(10); err != nil {
+		t.Fatalf("Listen failed: %s", err)
+	}
+
+	syn := context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: context.StackPort,
+		Flags:   header.TCPFlagSyn,
+		SeqNum:  context.TestInitialSequenceNumber,
+		RcvWnd:  30000,
+		TCPOpts: []byte{header.TCPOptionWS, 3, 0, header.TCPOptionNOP},
+	}
+	c.SendPacket(nil, &syn)
+	b := c.GetPacket()
+	defer b.Release()
+	checker.IPv4(t, b, checker.TCP(checker.TCPFlags(header.TCPFlagSyn|header.TCPFlagAck)))
+	synAck := header.TCP(header.IPv4(b.AsSlice()).Payload())
+	ws := header.ParseSynOptions(synAck.Options(), true /* isAck */).WS
+	if ws <= 0 {
+		t.Fatalf("got SYN-ACK window scale = %d, want > 0", ws)
+	}
+
+	c.SendPacket(nil, &syn)
+	ack := c.GetPacket()
+	defer ack.Release()
+	checker.IPv4(t, ack, checker.TCP(
+		checker.TCPFlags(header.TCPFlagAck),
+		checker.TCPWindow(synAck.WindowSize()>>ws),
+	))
+}
+
 func TestSynRcvdBadSeqNumber(t *testing.T) {
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
