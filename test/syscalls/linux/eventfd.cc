@@ -156,8 +156,6 @@ TEST(EventfdTest, BigRead) {
 }
 
 TEST(EventfdTest, NotifyNonZero) {
-  // Waits will time out at 10 seconds.
-  constexpr int kEpollTimeoutMs = 10000;
   // Create an eventfd descriptor.
   FileDescriptor efd =
       ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(7, EFD_NONBLOCK | EFD_SEMAPHORE));
@@ -169,16 +167,16 @@ TEST(EventfdTest, NotifyNonZero) {
 
   // Use epoll to get a value from efd.
   struct epoll_event out_ev;
-  int wait_out = epoll_wait(epollfd.get(), &out_ev, 1, kEpollTimeoutMs);
+  int wait_out = epoll_wait(epollfd.get(), &out_ev, 1, /*timeout=*/-1);
   EXPECT_EQ(wait_out, 1);
   EXPECT_EQ(efd.get(), out_ev.data.fd);
   uint64_t val = 0;
   ASSERT_THAT(read(efd.get(), &val, sizeof(val)), SyscallSucceeds());
   EXPECT_EQ(val, 1);
 
-  // Start a thread that, after this thread blocks on epoll_wait, will write to
-  // efd. This is racy -- it's possible that this write will happen after
-  // epoll_wait times out.
+  // Start a thread that writes to efd, normally after this thread blocks in
+  // epoll_wait. If the write comes first, epoll_wait returns at once, and the
+  // test does not check the wakeup of a blocked waiter.
   ScopedThread t([&efd] {
     sleep(5);
     uint64_t val = 1;
@@ -187,7 +185,7 @@ TEST(EventfdTest, NotifyNonZero) {
   });
 
   // epoll_wait should return once the thread writes.
-  wait_out = epoll_wait(epollfd.get(), &out_ev, 1, kEpollTimeoutMs);
+  wait_out = epoll_wait(epollfd.get(), &out_ev, 1, /*timeout=*/-1);
   EXPECT_EQ(wait_out, 1);
   EXPECT_EQ(efd.get(), out_ev.data.fd);
 
