@@ -27,7 +27,7 @@ func (i *inode) isSymlink() bool {
 // Precondition: d.isSymlink().
 func (d *dentry) readlink(ctx context.Context, mnt *vfs.Mount) (string, error) {
 	if d.inode.fs.opts.interop == InteropModeShared {
-		return d.inode.readlinkImpl(ctx)
+		return d.readlinkImpl(ctx)
 	}
 	d.touchAtime(mnt)
 	d.inode.dataMu.Lock()
@@ -35,7 +35,7 @@ func (d *dentry) readlink(ctx context.Context, mnt *vfs.Mount) (string, error) {
 	if d.inode.haveTarget {
 		return d.inode.target, nil
 	}
-	target, err := d.inode.readlinkImpl(ctx)
+	target, err := d.readlinkImpl(ctx)
 	if err == nil {
 		d.inode.haveTarget = true
 		d.inode.target = target

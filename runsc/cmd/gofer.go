@@ -444,10 +444,9 @@ func hostFSAccess(cfgs []connectionConfig, hasExtensions bool) filter.HostFSAcce
 			return filter.HostFSReadWrite
 		}
 		// The lisafs server makes, renames and removes files only in a
-		// directory, and it opens the parent directory of a symlink to
-		// change its timestamps. ResolveMounts resolves symlinks and
-		// sets nonDir only when the target exists and is not a
-		// directory.
+		// directory, and it uses utimensat on /proc/self/fd with a pathname to
+		// change a symlink's timestamps. ResolveMounts resolves symlinks and
+		// sets nonDir only when the target exists and is not a directory.
 		if !cfg.nonDir {
 			return filter.HostFSReadWrite
 		}

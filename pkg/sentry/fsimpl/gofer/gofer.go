@@ -30,6 +30,8 @@
 //	            *** "memmap.Mappable locks taken by Translate" below this point
 //	            dentry.handleMu
 //	              dentry.dataMu
+//	                lisafsInode.controlFDsMu
+//	                filesystem.evictedAliasesMu
 //	          filesystem.ancestryMu
 //	          filesystem.devMu
 //	          filesystem.inoMu
@@ -292,6 +294,53 @@ type filesystem struct {
 
 	// released is nonzero once filesystem.Release has been called.
 	released atomicbitops.Int32
+
+	// evictedWatchedInodes counts live watched non-directory inodes that may
+	// have an uncached or evicted sibling hard link. When non-zero, non-sticky
+	// unlinkAt resolves uncached names so IN_ATTRIB and nlink updates on the
+	// surviving shared inode are not skipped.
+	evictedWatchedInodes atomicbitops.Int32
+
+	// evictedAliasesMu protects evictedAliases, evictedAliasesByInode, and
+	// evictedAliasesOverflow.
+	// It is a leaf lock (never acquires another lock).
+	evictedAliasesMu sync.RWMutex `state:"nosave"`
+
+	// evictedAliasesActive is non-zero iff len(evictedAliases) > 0 or
+	// len(evictedAliasesOverflow) > 0. Fast-path check for unlinkAt and dentry
+	// caching.
+	evictedAliasesActive atomicbitops.Int32
+
+	// evictedAliases maps (parent directory inoKey, evicted child name) to the
+	// live non-directory inode whose hard-link alias was evicted on an
+	// authoritative (exclusive) mount, bounded by maxEvictedAliases.
+	//
+	// +checklocks:evictedAliasesMu
+	evictedAliases map[evictedAliasKey]*inode
+
+	// evictedAliasesByInode maps each live inode to the keys it owns in
+	// evictedAliases so they are released when the inode is destroyed or its
+	// link count reaches zero.
+	//
+	// +checklocks:evictedAliasesMu
+	evictedAliasesByInode map[*inode]map[evictedAliasKey]struct{}
+
+	// evictedAliasesOverflow tracks live authoritative inodes that overflowed
+	// maxEvictedAliases.
+	//
+	// +checklocks:evictedAliasesMu
+	evictedAliasesOverflow map[*inode]struct{}
+}
+
+const maxEvictedAliases = 1024
+
+// evictedAliasKey identifies an evicted hard-link dentry by its parent
+// directory's inoKey and basename.
+//
+// +stateify savable
+type evictedAliasKey struct {
+	parentInoKey inoKey
+	name         string
 }
 
 // getOrCreateInode returns an inode for the given inoKey and fileType, to
@@ -1085,6 +1134,10 @@ type inode struct {
 	// superseded is set when inodeByKey replaces this inode on inoKey reuse.
 	superseded atomicbitops.Bool `state:"nosave"`
 
+	// evictedWatchFlags stores inodeEvictedSibling, inodeCountedEvictedWatched,
+	// and inodeDestroyed bit flags.
+	evictedWatchFlags atomicbitops.Uint32
+
 	// If this inode represents a synthetic named pipe, pipe is the pipe
 	// endpoint bound to this file.
 	pipe *pipe.VFSPipe
@@ -1179,6 +1232,7 @@ func (i *inode) destroy(ctx context.Context, d *dentry) {
 
 	// Close any resources held by the implementation.
 	i.destroyImpl(ctx, d)
+	i.destroyEvictedWatched()
 
 	// Close FDs, other than what is owned by i.mmapFile.
 	// Can use RacyLoad() because handleMu is locked.
@@ -1195,6 +1249,334 @@ func (i *inode) destroy(ctx context.Context, d *dentry) {
 	i.mmapFD.Store(-1)
 
 	i.mmapFile.MappableRelease() // eventually closes realMmapFD
+}
+
+const (
+	dentryDeleted     uint32 = 1 << 0
+	dentryInvalidated uint32 = 1 << 1
+	dentryDestroyed   uint32 = 1 << 2
+)
+
+const (
+	inodeEvictedSibling        uint32 = 1 << 0
+	inodeCountedEvictedWatched uint32 = 1 << 1
+	inodeDestroyed             uint32 = 1 << 2
+)
+
+func (i *inode) markEvictedSibling() {
+	for {
+		old := i.evictedWatchFlags.Load()
+		if old&inodeEvictedSibling != 0 || i.evictedWatchFlags.CompareAndSwap(old, old|inodeEvictedSibling) {
+			return
+		}
+	}
+}
+
+func (i *inode) markEvictedWatched() {
+	for {
+		old := i.evictedWatchFlags.Load()
+		if old&(inodeCountedEvictedWatched|inodeDestroyed) != 0 {
+			return
+		}
+		if i.evictedWatchFlags.CompareAndSwap(old, old|inodeCountedEvictedWatched) {
+			i.fs.evictedWatchedInodes.Add(1)
+			return
+		}
+	}
+}
+
+func (i *inode) clearEvictedWatched() {
+	for {
+		old := i.evictedWatchFlags.Load()
+		if old&inodeCountedEvictedWatched == 0 {
+			return
+		}
+		if i.evictedWatchFlags.CompareAndSwap(old, old&^inodeCountedEvictedWatched) {
+			i.fs.evictedWatchedInodes.Add(-1)
+			return
+		}
+	}
+}
+
+func (i *inode) destroyEvictedWatched() {
+	for {
+		old := i.evictedWatchFlags.Load()
+		next := (old | inodeDestroyed) &^ inodeCountedEvictedWatched
+		if old == next {
+			return
+		}
+		if i.evictedWatchFlags.CompareAndSwap(old, next) {
+			if old&inodeCountedEvictedWatched != 0 {
+				i.fs.evictedWatchedInodes.Add(-1)
+			}
+			break
+		}
+	}
+	i.clearEvictedAliases()
+}
+
+func (i *inode) syncEvictedWatchedLocked(watchSize int) {
+	if i.fileType() == linux.ModeDirectory {
+		return
+	}
+	flags := i.evictedWatchFlags.Load()
+	if flags&inodeDestroyed != 0 {
+		return
+	}
+	if watchSize > 0 && (i.nlink.Load() > 1 || flags&inodeEvictedSibling != 0) {
+		i.markEvictedWatched()
+	} else {
+		i.clearEvictedWatched()
+	}
+}
+
+// +checklocks:fs.evictedAliasesMu
+func (fs *filesystem) promoteEvictedAliasOverflowLocked(i *inode) {
+	for key := range fs.evictedAliasesByInode[i] {
+		if fs.evictedAliases[key] == i {
+			delete(fs.evictedAliases, key)
+		}
+	}
+	delete(fs.evictedAliasesByInode, i)
+	if len(fs.evictedAliasesByInode) == 0 {
+		fs.evictedAliasesByInode = nil
+	}
+	if len(fs.evictedAliases) == 0 {
+		fs.evictedAliases = nil
+	}
+	if fs.evictedAliasesOverflow == nil {
+		fs.evictedAliasesOverflow = make(map[*inode]struct{})
+	}
+	fs.evictedAliasesOverflow[i] = struct{}{}
+	fs.evictedAliasesActive.Store(1)
+}
+
+func (i *inode) recordEvictedAlias(parentKey inoKey, name string) {
+	fs := i.fs
+	fs.evictedAliasesMu.Lock()
+	defer fs.evictedAliasesMu.Unlock()
+	if i.evictedWatchFlags.Load()&inodeDestroyed != 0 || i.nlink.Load() == 0 {
+		return
+	}
+	if _, overflow := fs.evictedAliasesOverflow[i]; overflow {
+		return
+	}
+	key := evictedAliasKey{parentInoKey: parentKey, name: name}
+	if old, ok := fs.evictedAliases[key]; ok {
+		if old == i {
+			return
+		}
+		delete(fs.evictedAliases, key)
+		if oldKeys := fs.evictedAliasesByInode[old]; oldKeys != nil {
+			delete(oldKeys, key)
+			if len(oldKeys) == 0 {
+				delete(fs.evictedAliasesByInode, old)
+			}
+		}
+	}
+	if len(fs.evictedAliases) >= maxEvictedAliases {
+		fs.promoteEvictedAliasOverflowLocked(i)
+		return
+	}
+	if fs.evictedAliases == nil {
+		fs.evictedAliases = make(map[evictedAliasKey]*inode)
+	}
+	if fs.evictedAliasesByInode == nil {
+		fs.evictedAliasesByInode = make(map[*inode]map[evictedAliasKey]struct{})
+	}
+	keys := fs.evictedAliasesByInode[i]
+	if keys == nil {
+		keys = make(map[evictedAliasKey]struct{})
+		fs.evictedAliasesByInode[i] = keys
+	}
+	fs.evictedAliases[key] = i
+	keys[key] = struct{}{}
+	fs.evictedAliasesActive.Store(1)
+}
+
+func (i *inode) clearEvictedAliases() {
+	fs := i.fs
+	if fs.evictedAliasesActive.Load() == 0 {
+		return
+	}
+	fs.evictedAliasesMu.Lock()
+	defer fs.evictedAliasesMu.Unlock()
+	for key := range fs.evictedAliasesByInode[i] {
+		if fs.evictedAliases[key] == i {
+			delete(fs.evictedAliases, key)
+		}
+	}
+	delete(fs.evictedAliasesByInode, i)
+	delete(fs.evictedAliasesOverflow, i)
+	if len(fs.evictedAliasesByInode) == 0 {
+		fs.evictedAliasesByInode = nil
+	}
+	if len(fs.evictedAliasesOverflow) == 0 {
+		fs.evictedAliasesOverflow = nil
+	}
+	if len(fs.evictedAliases) == 0 {
+		fs.evictedAliases = nil
+		if len(fs.evictedAliasesOverflow) == 0 {
+			fs.evictedAliasesActive.Store(0)
+		}
+	}
+}
+
+func (fs *filesystem) hasEvictedAlias(parentKey inoKey, name string) bool {
+	if fs.evictedAliasesActive.Load() == 0 {
+		return false
+	}
+	fs.evictedAliasesMu.RLock()
+	defer fs.evictedAliasesMu.RUnlock()
+	if len(fs.evictedAliasesOverflow) > 0 {
+		return true
+	}
+	_, ok := fs.evictedAliases[evictedAliasKey{parentInoKey: parentKey, name: name}]
+	return ok
+}
+
+func (fs *filesystem) removeEvictedAlias(parentKey inoKey, name string) {
+	if fs.evictedAliasesActive.Load() == 0 {
+		return
+	}
+	key := evictedAliasKey{parentInoKey: parentKey, name: name}
+	fs.evictedAliasesMu.RLock()
+	_, ok := fs.evictedAliases[key]
+	fs.evictedAliasesMu.RUnlock()
+	if !ok {
+		return
+	}
+	fs.evictedAliasesMu.Lock()
+	defer fs.evictedAliasesMu.Unlock()
+	if i, ok := fs.evictedAliases[key]; ok {
+		delete(fs.evictedAliases, key)
+		if keys := fs.evictedAliasesByInode[i]; keys != nil {
+			delete(keys, key)
+			if len(keys) == 0 {
+				delete(fs.evictedAliasesByInode, i)
+			}
+		}
+		if len(fs.evictedAliasesByInode) == 0 {
+			fs.evictedAliasesByInode = nil
+		}
+		if len(fs.evictedAliases) == 0 {
+			fs.evictedAliases = nil
+			if len(fs.evictedAliasesOverflow) == 0 {
+				fs.evictedAliasesActive.Store(0)
+			}
+		}
+	}
+}
+
+func (fs *filesystem) rekeyEvictedAliasesAfterRestore(savedDirKeys map[*inode]inoKey) {
+	changed := false
+	oldToNew := make(map[inoKey]inoKey, len(savedDirKeys))
+	var ambiguous map[inoKey]struct{}
+	for dirInode, oldKey := range savedDirKeys {
+		if dirInode.inoKey != oldKey {
+			changed = true
+		}
+		if _, dup := ambiguous[oldKey]; dup {
+			continue
+		}
+		if prev, ok := oldToNew[oldKey]; ok && prev != dirInode.inoKey {
+			delete(oldToNew, oldKey)
+			if ambiguous == nil {
+				ambiguous = make(map[inoKey]struct{})
+			}
+			ambiguous[oldKey] = struct{}{}
+			changed = true
+			continue
+		}
+		oldToNew[oldKey] = dirInode.inoKey
+	}
+	fs.evictedAliasesMu.Lock()
+	defer fs.evictedAliasesMu.Unlock()
+	if len(fs.evictedAliases) == 0 {
+		return
+	}
+	if !changed {
+		allKnown := true
+		for key, ino := range fs.evictedAliases {
+			if _, overflow := fs.evictedAliasesOverflow[ino]; overflow {
+				allKnown = false
+				break
+			}
+			if _, ok := oldToNew[key.parentInoKey]; !ok {
+				allKnown = false
+				break
+			}
+		}
+		if allKnown {
+			return
+		}
+	}
+	newAliases := make(map[evictedAliasKey]*inode, len(fs.evictedAliases))
+	newByInode := make(map[*inode]map[evictedAliasKey]struct{}, len(fs.evictedAliasesByInode))
+	promote := func(ino *inode) {
+		for k := range newByInode[ino] {
+			if newAliases[k] == ino {
+				delete(newAliases, k)
+			}
+		}
+		delete(newByInode, ino)
+		if fs.evictedAliasesOverflow == nil {
+			fs.evictedAliasesOverflow = make(map[*inode]struct{})
+		}
+		fs.evictedAliasesOverflow[ino] = struct{}{}
+	}
+	for key, ino := range fs.evictedAliases {
+		if _, overflow := fs.evictedAliasesOverflow[ino]; overflow {
+			continue
+		}
+		if newParentKey, ok := oldToNew[key.parentInoKey]; ok {
+			newKey := evictedAliasKey{parentInoKey: newParentKey, name: key.name}
+			if prev, dup := newAliases[newKey]; dup && prev != ino {
+				promote(prev)
+				promote(ino)
+				continue
+			}
+			newAliases[newKey] = ino
+			keys := newByInode[ino]
+			if keys == nil {
+				keys = make(map[evictedAliasKey]struct{})
+				newByInode[ino] = keys
+			}
+			keys[newKey] = struct{}{}
+		} else {
+			promote(ino)
+		}
+	}
+	if len(newAliases) == 0 {
+		fs.evictedAliases = nil
+		fs.evictedAliasesByInode = nil
+	} else {
+		fs.evictedAliases = newAliases
+		fs.evictedAliasesByInode = newByInode
+	}
+	if len(fs.evictedAliases) == 0 && len(fs.evictedAliasesOverflow) == 0 {
+		fs.evictedAliasesActive.Store(0)
+	} else {
+		fs.evictedAliasesActive.Store(1)
+	}
+}
+
+func (i *inode) updateNlink(nlink uint32) {
+	old := i.nlink.Swap(nlink)
+	if i.fileType() == linux.ModeDirectory {
+		return
+	}
+	if nlink == 0 {
+		i.clearEvictedAliases()
+	}
+	if (old <= 1) == (nlink <= 1) {
+		return
+	}
+	if i.evictedWatchFlags.Load()&inodeCountedEvictedWatched != 0 || i.watches.Size() > 0 {
+		i.watches.WithLock(func(size int) {
+			i.syncEvictedWatchedLocked(size)
+		})
+	}
 }
 
 // dentry implements vfs.DentryImpl.
@@ -1234,8 +1616,13 @@ type dentry struct {
 	// immutable.
 	inode *inode
 
-	// If deleted is non-zero, the file represented by this dentry has been
-	// deleted. It is accessed using atomic memory operations.
+	// controlFD is the LISAFS control FDID for non-synthetic lisafsInode
+	// dentries (InvalidFDID otherwise). It is immutable after dentry creation
+	// or restore until cleared when the dentry is destroyed.
+	controlFD lisafs.FDID `state:"nosave"`
+
+	// deleted stores dentryDeleted, dentryInvalidated, and dentryDestroyed bit
+	// flags. It is accessed using atomic memory operations.
 	deleted atomicbitops.Uint32
 
 	// cachingMu is used to synchronize concurrent dentry caching attempts on
@@ -1249,6 +1636,11 @@ type dentry struct {
 	// hasEndpointRef is true if this dentry holds an extra existence reference
 	// for a host backed bound socket. Immutable after dentry creation.
 	hasEndpointRef bool
+
+	// forMountpoint marks directories that were created for mount points during
+	// container startup. This is used during restore, in case these mount points
+	// need to be recreated.
+	forMountpoint bool
 
 	// cacheEntry links dentry into filesystem.dentryCache.dentries. It is
 	// protected by filesystem.dentryCache.mu.
@@ -1307,11 +1699,6 @@ type dentry struct {
 	dirents []vfs.Dirent `state:"nosave"`
 	// +checklocks:childrenMu
 	childrenSet map[string]struct{} `state:"nosave"`
-
-	// forMountpoint marks directories that were created for mount points during
-	// container startup. This is used during restore, in case these mount points
-	// need to be recreated.
-	forMountpoint bool
 }
 
 // +stateify savable
@@ -1477,7 +1864,7 @@ func (d *dentry) refreshSizeLocked(ctx context.Context) error {
 	if d.inode.writeFD.RacyLoad() < 0 {
 		d.inode.handleMu.RUnlock()
 		// Use a suitable FD if we don't have a writable host FD.
-		return d.inode.updateMetadataLocked(ctx, noHandle)
+		return d.updateMetadataLocked(ctx, noHandle)
 	}
 
 	// Using statx(2) with a minimal mask is faster than fstat(2).
@@ -1492,13 +1879,13 @@ func (d *dentry) refreshSizeLocked(ctx context.Context) error {
 	return nil
 }
 
-// Preconditions: !i.isSynthetic().
-func (i *inode) updateMetadata(ctx context.Context) error {
+// Preconditions: !d.inode.isSynthetic().
+func (d *dentry) updateMetadata(ctx context.Context) error {
 	// d.inode.metadataMu must be locked *before* we stat so that we do not end up
 	// updating stale attributes in d.updateMetadataFromStatxLocked().
-	i.metadataMu.Lock()
-	defer i.metadataMu.Unlock()
-	return i.updateMetadataLocked(ctx, noHandle)
+	d.inode.metadataMu.Lock()
+	defer d.inode.metadataMu.Unlock()
+	return d.updateMetadataLocked(ctx, noHandle)
 }
 
 func (i *inode) fileType() uint32 {
@@ -1918,6 +2305,12 @@ func (d *dentry) Watches() *vfs.Watches {
 	return &d.inode.watches
 }
 
+// OnWatchAdded is invoked by vfs.Inotify.AddWatch under d.inode.watches.mu
+// after inserting a new watch.
+func (d *dentry) OnWatchAdded() {
+	d.inode.syncEvictedWatchedLocked(1)
+}
+
 // LandlockSlot implements vfs.DentryImpl.LandlockSlot.
 //
 // The Landlock object belongs to the inode. Non-directory inodes are shared
@@ -1953,6 +2346,11 @@ func withCheckCachingList(ctx context.Context, ds **[]*dentry) context.Context {
 //
 // If no watches are left on this dentry and it has no references, cache it.
 func (d *dentry) OnZeroWatches(ctx context.Context) {
+	if d.inode.evictedWatchFlags.Load()&inodeCountedEvictedWatched != 0 {
+		d.inode.watches.WithLock(func(size int) {
+			d.inode.syncEvictedWatchedLocked(size)
+		})
+	}
 	if ds, ok := ctx.Value(CtxCheckCachingList).(**[]*dentry); ok {
 		*ds = appendDentry(*ds, d)
 		return
@@ -2019,8 +2417,15 @@ func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked, ke
 			// watches and calls OnZeroWatches on their targets while fs.renameMu
 			// is locked for writing. Hand it a list so OnZeroWatches does not
 			// re-enter checkCachingLocked. d.inode.watches is shared by all hard
-			// links to the inode, so the list may contain dentries other than d.
-			d.inode.watches.HandleDeletion(withCheckCachingList(ctx, &ds))
+			// links to the inode: when another hard link still keeps the inode
+			// alive, detach only watches targeting d so surviving links keep
+			// their watches while no watch retains a dead dentry pointer.
+			nctx := withCheckCachingList(ctx, &ds)
+			if d.inode.refs.ReadRefs() == 1 {
+				d.inode.watches.HandleDeletion(nctx)
+			} else {
+				d.inode.watches.HandleTargetDeletion(nctx, &d.vfsd)
+			}
 		}
 		d.destroyLocked(ctx, keepRenameMu) // +checklocksforce: renameMu must be acquired at this point.
 		if ds != nil {
@@ -2044,10 +2449,11 @@ func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked, ke
 	}
 	// If d still has inotify watches and it is not deleted or invalidated, it
 	// can't be evicted. Otherwise, we will lose its watches, even if a new
-	// dentry is created for the same file in the future. Note that the size of
-	// d.inode.watches cannot concurrently transition from zero to non-zero, because
-	// adding a watch requires holding a reference on d.
-	if d.inode.watches.Size() > 0 {
+	// dentry is created for the same file in the future. Note that
+	// d.inode.watches.HasTarget(&d.vfsd) cannot concurrently transition from
+	// false to true for a watch on d, because adding a watch requires holding a
+	// reference on d.
+	if d.inode.watches.HasTarget(&d.vfsd) {
 		// As in the refs > 0 case, removing d is beneficial.
 		d.removeFromCacheLocked()
 		d.cachingMu.Unlock()
@@ -2173,9 +2579,9 @@ func (d *dentry) evict(ctx context.Context) {
 func (d *dentry) evictLocked(ctx context.Context, keepRenameMu bool) {
 	d.cachingMu.Lock()
 	d.removeFromCacheLocked()
-	// d.refs or d.inode.watches.Size() may have become non-zero from an earlier path
-	// resolution since it was inserted into fs.dentryCache.dentries.
-	if d.refs.Load() != 0 || d.inode.watches.Size() != 0 {
+	// d.refs or d.inode.watches.HasTarget(&d.vfsd) may have become true from an
+	// earlier path resolution since it was inserted into fs.dentryCache.dentries.
+	if d.refs.Load() != 0 || d.inode.watches.HasTarget(&d.vfsd) {
 		d.cachingMu.Unlock()
 		return
 	}
@@ -2192,6 +2598,16 @@ func (d *dentry) evictLocked(ctx context.Context, keepRenameMu bool) {
 			parent.childrenMu.Lock()
 			delete(parent.children, d.name)
 			parent.childrenMu.Unlock()
+
+			if d.inode.refs.ReadRefs() > 1 {
+				d.inode.watches.WithLock(func(size int) {
+					d.inode.markEvictedSibling()
+					d.inode.syncEvictedWatchedLocked(size)
+				})
+				if !d.isDir() && d.inode.cachedMetadataAuthoritative() && !d.inode.isSynthetic() && !parent.inode.isSynthetic() {
+					d.inode.recordEvictedAlias(parent.inode.inoKey, d.name)
+				}
+			}
 
 			// We're only deleting the dentry, not the file it
 			// represents, so we don't need to update
@@ -2212,6 +2628,8 @@ func (d *dentry) evictLocked(ctx context.Context, keepRenameMu bool) {
 func (d *dentry) destroyDisconnected(ctx context.Context, destroyInode bool) {
 	if destroyInode {
 		d.inode.destroy(ctx, d)
+	} else {
+		d.destroyDentryImpl(ctx)
 	}
 	if !d.inode.isSynthetic() {
 		// Note that it's possible that d.inode.atimeDirty or d.inode.mtimeDirty are true,
@@ -2248,8 +2666,10 @@ func (d *dentry) destroyDisconnected(ctx context.Context, destroyInode bool) {
 func (d *dentry) destroyLocked(ctx context.Context, keepRenameMu bool) {
 	switch d.refs.Load() {
 	case 0:
-		// Mark the dentry destroyed.
+		// Mark the dentry destroyed and ineligible for controlFD borrowing
+		// before releasing fs.renameMu.
 		d.refs.Store(-1)
+		d.setDestroyed()
 	case -1:
 		panic("dentry.destroyLocked() called on already destroyed dentry")
 	default:
@@ -2288,7 +2708,11 @@ func (d *dentry) destroyLocked(ctx context.Context, keepRenameMu bool) {
 }
 
 func (d *dentry) isDeleted() bool {
-	return d.deleted.Load() != 0
+	return d.deleted.Load()&dentryDeleted != 0
+}
+
+func (d *dentry) isInvalidated() bool {
+	return d.deleted.Load()&dentryInvalidated != 0
 }
 
 // loadName returns d's name under ancestryMu.
@@ -2299,7 +2723,30 @@ func (d *dentry) loadName() string {
 }
 
 func (d *dentry) setDeleted() {
-	d.deleted.Store(1)
+	for {
+		old := d.deleted.Load()
+		if old&dentryDeleted != 0 || d.deleted.CompareAndSwap(old, old|dentryDeleted) {
+			return
+		}
+	}
+}
+
+func (d *dentry) setInvalidated() {
+	for {
+		old := d.deleted.Load()
+		if old&dentryInvalidated != 0 || d.deleted.CompareAndSwap(old, old|dentryInvalidated) {
+			return
+		}
+	}
+}
+
+func (d *dentry) setDestroyed() {
+	for {
+		old := d.deleted.Load()
+		if old&dentryDestroyed != 0 || d.deleted.CompareAndSwap(old, old|dentryDestroyed) {
+			return
+		}
+	}
 }
 
 // +checklocksread:d.inode.fs.renameMu
@@ -2639,7 +3086,15 @@ func (d *dentry) incLinks() {
 		// The remote filesystem doesn't support link count.
 		return
 	}
-	d.inode.nlink.Add(1)
+	nlink := d.inode.nlink.Add(1)
+	if !d.isDir() && nlink > 1 {
+		flags := d.inode.evictedWatchFlags.Load()
+		if flags&inodeCountedEvictedWatched == 0 && d.inode.watches.Size() > 0 {
+			d.inode.watches.WithLock(func(size int) {
+				d.inode.syncEvictedWatchedLocked(size)
+			})
+		}
+	}
 }
 
 // decLinks decrements link count.
@@ -2648,7 +3103,15 @@ func (d *dentry) decLinks() {
 		// The remote filesystem doesn't support link count.
 		return
 	}
-	d.inode.nlink.Add(^uint32(0))
+	nlink := d.inode.nlink.Add(^uint32(0))
+	if nlink == 0 {
+		d.inode.clearEvictedAliases()
+	}
+	if nlink <= 1 && d.inode.evictedWatchFlags.Load()&inodeCountedEvictedWatched != 0 {
+		d.inode.watches.WithLock(func(size int) {
+			d.inode.syncEvictedWatchedLocked(size)
+		})
+	}
 }
 
 // fileDescription is embedded by gofer implementations of
@@ -2682,7 +3145,7 @@ func (fd *fileDescription) Stat(ctx context.Context, opts vfs.StatOptions) (linu
 		if sffd, ok := fd.vfsfd.Impl().(*specialFileFD); ok {
 			err = sffd.updateMetadata(ctx)
 		} else {
-			err = d.inode.updateMetadata(ctx)
+			err = d.updateMetadata(ctx)
 		}
 		if err != nil {
 			return linux.Statx{}, err

@@ -422,7 +422,7 @@ func (i *directfsInode) updateMetadataFromStatxLocked(stat *unix.Statx_t) {
 		i.inode.btimeValid.Store(false)
 	}
 	if stat.Mask&linux.STATX_NLINK != 0 {
-		i.inode.nlink.Store(stat.Nlink)
+		i.inode.updateNlink(stat.Nlink)
 	}
 	if stat.Mask&linux.STATX_SIZE != 0 {
 		i.updateSizeLocked(stat.Size)
@@ -969,7 +969,7 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 	// helps with readability and makes code less error prone.
 	start := state.start.inode.impl.(*directfsInode)
 	if state.refreshStart {
-		start.updateMetadata(ctx)
+		state.start.updateMetadata(ctx)
 	}
 
 	parent := start

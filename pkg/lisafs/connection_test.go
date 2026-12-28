@@ -15,6 +15,7 @@
 package connection_test
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -508,6 +509,131 @@ func TestUnlinkCloseRace(t *testing.T) {
 			t.Errorf("OpenAt on child under unlinked node got err = %v, want %v (EINVAL)", err, unix.EINVAL)
 		}
 	})
+}
+
+type flinkTestConnImpl struct{}
+
+var _ lisafs.ConnectionImpl = (*flinkTestConnImpl)(nil)
+
+// +checklocksread:c.server.renameMu
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:mountNode.controlFDsMu
+func (s *flinkTestConnImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
+	root := &flinkTestControlFD{isRoot: true}
+	mountNode.IncRef()
+	root.Init(c, mountNode, linux.ModeDirectory, root)
+	return root.FD(), lisafs.Statx{Mask: linux.STATX_TYPE | linux.STATX_MODE, Mode: uint16(linux.S_IFDIR | 0755)}, -1, nil
+}
+
+func (*flinkTestConnImpl) MaxMessageSize() uint32 { return lisafs.MaxMessageSize() }
+
+func (*flinkTestConnImpl) SupportedMessages() []lisafs.MID {
+	return []lisafs.MID{
+		lisafs.Mount,
+		lisafs.Channel,
+		lisafs.Walk,
+		lisafs.LinkAt,
+		lisafs.FLinkAt,
+		lisafs.UnlinkAt,
+		lisafs.Close,
+	}
+}
+
+type flinkTestControlFD struct {
+	lisafs.ControlFD
+	lisafs.ControlFDImpl
+	isRoot bool
+}
+
+func (fd *flinkTestControlFD) FD() *lisafs.ControlFD { return &fd.ControlFD }
+func (fd *flinkTestControlFD) Close()                {}
+
+// +checklocksread:fd.ControlFD.conn.server.renameMu
+// +checklocksexclude:fd.ControlFD.conn.fdsMu
+func (fd *flinkTestControlFD) Walk(name string) (*lisafs.ControlFD, lisafs.Statx, error) {
+	var childNode *lisafs.Node
+	parentNode := fd.Node()
+	parentNode.WithChildrenMu(func() {
+		childNode = parentNode.LookupChildLocked(name) // +checklocksignore
+		if childNode == nil {
+			childNode = &lisafs.Node{}
+			childNode.InitLocked(name, parentNode) // +checklocksignore
+		} else {
+			childNode.IncRef()
+		}
+	})
+	child := &flinkTestControlFD{}
+	child.Init(fd.Conn(), childNode, linux.ModeRegular, child) // +checklocksignore
+	return child.FD(), lisafs.Statx{Mask: linux.STATX_TYPE | linux.STATX_MODE, Mode: uint16(linux.S_IFREG | 0644)}, nil
+}
+
+// +checklocksread:fd.ControlFD.conn.server.renameMu
+// +checklocksexclude:fd.ControlFD.conn.fdsMu
+func (fd *flinkTestControlFD) Link(dir lisafs.ControlFDImpl, name string) (*lisafs.ControlFD, lisafs.Statx, error) {
+	return dir.(*flinkTestControlFD).Walk(name) // +checklocksignore
+}
+
+func (fd *flinkTestControlFD) Unlink(name string, flags uint32) error { return nil }
+
+// TestFLinkAtNegotiation verifies that CreateConnection strips FLinkAt from
+// SupportedMs when LinkOnDeleted is false (so ClientFD.LinkAt falls back to
+// LinkAt and fails with EINVAL on a deleted node) and advertises FLinkAt when
+// LinkOnDeleted is true (allowing LinkAt to succeed on a deleted node).
+func TestFLinkAtNegotiation(t *testing.T) {
+	for _, linkOnDeleted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("LinkOnDeleted=%t", linkOnDeleted), func(t *testing.T) {
+			serverSock, clientSock, err := unet.SocketPair(false)
+			if err != nil {
+				t.Fatalf("SocketPair: %v", err)
+			}
+			srv := lisafs.NewServer()
+			conn, err := srv.CreateConnection(serverSock, "/", lisafs.ConnectionOpts{LinkOnDeleted: linkOnDeleted}, &flinkTestConnImpl{})
+			if err != nil {
+				clientSock.Close()
+				serverSock.Close()
+				t.Fatalf("CreateConnection: %v", err)
+			}
+			srv.StartConnection(conn)
+			t.Cleanup(func() {
+				srv.Wait()
+				srv.Destroy()
+			})
+
+			c, root, _, err := lisafs.NewClient(clientSock)
+			if err != nil {
+				t.Fatalf("NewClient: %v", err)
+			}
+			t.Cleanup(func() { c.Close() })
+
+			if got := c.IsSupported(lisafs.FLinkAt); got != linkOnDeleted {
+				t.Fatalf("IsSupported(FLinkAt) = %t, want %t", got, linkOnDeleted)
+			}
+
+			ctx := context.Background()
+			rootFD := c.NewFD(root.ControlFD)
+			defer rootFD.Close(ctx, true)
+			inoA, err := rootFD.Walk(ctx, "a")
+			if err != nil {
+				t.Fatalf("Walk(a): %v", err)
+			}
+			defer c.CloseFD(ctx, inoA.ControlFD, true)
+			if err := rootFD.UnlinkAt(ctx, "a", 0); err != nil {
+				t.Fatalf("UnlinkAt(a): %v", err)
+			}
+
+			linked, err := rootFD.LinkAt(ctx, inoA.ControlFD, "b")
+			if linkOnDeleted {
+				if err != nil {
+					t.Fatalf("LinkAt on deleted node with LinkOnDeleted=true: %v", err)
+				}
+				c.CloseFD(ctx, linked.ControlFD, true)
+			} else {
+				if err != unix.EINVAL {
+					t.Fatalf("LinkAt on deleted node with LinkOnDeleted=false = %v, want EINVAL", err)
+				}
+			}
+		})
+	}
 }
 
 // BenchmarkSendRecv exists to compete against p9's BenchmarkSendRecvChannel.

@@ -21,15 +21,20 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/flags/flag.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
 #include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
@@ -115,6 +120,362 @@ TEST(LinkTest, HardlinkChangeMode) {
   EXPECT_EQ(stat1.st_ino, stat2.st_ino);
   EXPECT_EQ(kMode, (stat1.st_mode & S_IRWXU));
   EXPECT_THAT(unlink(newname.c_str()), SyscallSucceeds());
+}
+
+TEST(LinkTest, UnlinkOriginalOpenHardLink) {
+  constexpr char kContents[] = "hardlink-survives-unlink";
+  auto oldfile = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(GetAbsoluteTestTmpdir(), kContents, 0600));
+  const std::string newname = NewTempAbsPath();
+  const std::string thirdname = NewTempAbsPath();
+  auto cleanup_new = Cleanup([&] { unlink(newname.c_str()); });
+  auto cleanup_third = Cleanup([&] { unlink(thirdname.c_str()); });
+
+  ASSERT_THAT(link(oldfile.path().c_str(), newname.c_str()), SyscallSucceeds());
+
+  // Unlink the original path before opening the hard link.
+  ASSERT_THAT(unlink(oldfile.path().c_str()), SyscallSucceeds());
+  oldfile.release();
+
+  // Operations on the surviving link succeed after unlinking the original path.
+  EXPECT_THAT(chmod(newname.c_str(), 0644), SyscallSucceeds());
+  const struct timespec times[2] = {{1000, 0}, {2000, 0}};
+  EXPECT_THAT(utimensat(AT_FDCWD, newname.c_str(), times, 0),
+              SyscallSucceeds());
+
+  struct stat st = {};
+  ASSERT_THAT(stat(newname.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777, 0644);
+  EXPECT_EQ(st.st_nlink, 1);
+  EXPECT_EQ(st.st_atim.tv_sec, 1000);
+  EXPECT_EQ(st.st_mtim.tv_sec, 2000);
+
+  struct statfs stfs = {};
+  EXPECT_THAT(statfs(newname.c_str(), &stfs), SyscallSucceeds());
+
+  EXPECT_THAT(GetContents(newname), IsPosixErrorOkAndHolds(kContents));
+
+  ASSERT_THAT(link(newname.c_str(), thirdname.c_str()), SyscallSucceeds());
+  ASSERT_THAT(unlink(newname.c_str()), SyscallSucceeds());
+  cleanup_new.Release();
+
+  EXPECT_THAT(GetContents(thirdname), IsPosixErrorOkAndHolds(kContents));
+  EXPECT_THAT(unlink(thirdname.c_str()), SyscallSucceeds());
+  cleanup_third.Release();
+}
+
+TEST(LinkTest, RenameOverOriginalOpenHardLink) {
+  constexpr char kContents[] = "hardlink-survives-rename";
+  constexpr char kReplacement[] = "replacement-file";
+  auto oldfile = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(GetAbsoluteTestTmpdir(), kContents, 0600));
+  auto replacement = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(GetAbsoluteTestTmpdir(), kReplacement, 0600));
+  const std::string newname = NewTempAbsPath();
+  const std::string thirdname = NewTempAbsPath();
+  auto cleanup_new = Cleanup([&] { unlink(newname.c_str()); });
+  auto cleanup_third = Cleanup([&] { unlink(thirdname.c_str()); });
+
+  ASSERT_THAT(link(oldfile.path().c_str(), newname.c_str()), SyscallSucceeds());
+  ASSERT_THAT(rename(replacement.path().c_str(), oldfile.path().c_str()),
+              SyscallSucceeds());
+  replacement.release();
+
+  EXPECT_THAT(chmod(newname.c_str(), 0644), SyscallSucceeds());
+  EXPECT_THAT(GetContents(newname), IsPosixErrorOkAndHolds(kContents));
+  // Verify chmod on newname did not mutate the replacement file at oldfile.
+  EXPECT_THAT(GetContents(oldfile.path()),
+              IsPosixErrorOkAndHolds(kReplacement));
+  struct stat repl_st = {};
+  ASSERT_THAT(stat(oldfile.path().c_str(), &repl_st), SyscallSucceeds());
+  EXPECT_EQ(repl_st.st_mode & 0777, 0600);
+  ASSERT_THAT(link(newname.c_str(), thirdname.c_str()), SyscallSucceeds());
+  EXPECT_THAT(unlink(newname.c_str()), SyscallSucceeds());
+  cleanup_new.Release();
+  EXPECT_THAT(GetContents(thirdname), IsPosixErrorOkAndHolds(kContents));
+  EXPECT_THAT(unlink(thirdname.c_str()), SyscallSucceeds());
+  cleanup_third.Release();
+}
+
+TEST(LinkTest, UnlinkOriginalWithOpenFD) {
+  constexpr char kContents[] = "hardlink-open-fd-survives-unlink";
+  constexpr char kUpdated[] = "hardlink-open-fd-updated-content";
+  auto oldfile = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(GetAbsoluteTestTmpdir(), kContents, 0600));
+  const std::string newname = NewTempAbsPath();
+  const std::string thirdname = NewTempAbsPath();
+  auto cleanup_new = Cleanup([&] { unlink(newname.c_str()); });
+  auto cleanup_third = Cleanup([&] { unlink(thirdname.c_str()); });
+
+  // Open O_RDONLY so opening newname O_RDWR later exercises handle upgrade.
+  FileDescriptor open_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(oldfile.path(), O_RDONLY));
+  ASSERT_THAT(link(oldfile.path().c_str(), newname.c_str()), SyscallSucceeds());
+  // Hold an FD on newname before unlinking oldfile so save/restore tests keep
+  // both dentries referenced instead of evicting newname before checkpoint.
+  FileDescriptor kept_link_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(newname, O_RDONLY));
+  ASSERT_THAT(unlink(oldfile.path().c_str()), SyscallSucceeds());
+  oldfile.release();
+
+  EXPECT_THAT(fchmod(open_fd.get(), 0644), SyscallSucceeds());
+  const struct timespec times[2] = {{1000, 0}, {2000, 0}};
+  EXPECT_THAT(futimens(open_fd.get(), times), SyscallSucceeds());
+  struct statfs stfs = {};
+  EXPECT_THAT(fstatfs(open_fd.get(), &stfs), SyscallSucceeds());
+
+  struct stat st = {};
+  ASSERT_THAT(fstat(open_fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777, 0644);
+  EXPECT_EQ(st.st_nlink, 1);
+  EXPECT_EQ(st.st_mtim.tv_sec, 2000);
+
+  // Linking from the deleted open FD succeeds while newname survives (non-runsc
+  // path-based shared LISAFS gofers intentionally fail closed with EINVAL).
+  if (!IsRunningOnGvisor() || IsRunningOnRunsc()) {
+    ASSERT_THAT(
+        linkat(AT_FDCWD, absl::StrCat("/proc/self/fd/", open_fd.get()).c_str(),
+               AT_FDCWD, thirdname.c_str(), AT_SYMLINK_FOLLOW),
+        SyscallSucceeds());
+    EXPECT_THAT(GetContents(thirdname), IsPosixErrorOkAndHolds(kContents));
+    ASSERT_THAT(unlink(thirdname.c_str()), SyscallSucceeds());
+    cleanup_third.Release();
+  }
+
+  FileDescriptor link_fd = ASSERT_NO_ERRNO_AND_VALUE(Open(newname, O_RDWR));
+  ASSERT_THAT(PwriteFd(link_fd.get(), kUpdated, sizeof(kUpdated) - 1, 0),
+              SyscallSucceedsWithValue(sizeof(kUpdated) - 1));
+  EXPECT_THAT(lseek(open_fd.get(), 0, SEEK_END),
+              SyscallSucceedsWithValue(sizeof(kUpdated) - 1));
+  ASSERT_THAT(lseek(open_fd.get(), 0, SEEK_SET), SyscallSucceedsWithValue(0));
+  EXPECT_THAT(GetContentsFD(open_fd.get()), IsPosixErrorOkAndHolds(kUpdated));
+  EXPECT_THAT(GetContentsFD(kept_link_fd.get()),
+              IsPosixErrorOkAndHolds(kUpdated));
+
+  EXPECT_THAT(chmod(newname.c_str(), 0600), SyscallSucceeds());
+  ASSERT_THAT(stat(newname.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 0777, 0600);
+  // gVisor overlayfs does not share an inode across hard-linked dentries.
+  if (!ASSERT_NO_ERRNO_AND_VALUE(IsOverlayfs(GetAbsoluteTestTmpdir()))) {
+    ASSERT_THAT(fstat(open_fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & 0777, 0600);
+  }
+
+  // Close and unlink the surviving link (triggering save/restore and dentry
+  // destruction) and verify operations on open_fd still work without crashing.
+  link_fd.reset();
+  kept_link_fd.reset();
+  ASSERT_THAT(unlink(newname.c_str()), SyscallSucceeds());
+  cleanup_new.Release();
+  MaybeSave();
+
+  // FUSE loopback and internal non-runsc cache=none gofers do not support
+  // fstat/fstatfs on fully unlinked files.
+  if (absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) != "TRUE" &&
+      (!IsRunningOnGvisor() || IsRunningOnRunsc())) {
+    EXPECT_THAT(fchmod(open_fd.get(), 0640), SyscallSucceeds());
+    ASSERT_THAT(fstat(open_fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_mode & 0777, 0640);
+    EXPECT_THAT(fstatfs(open_fd.get(), &stfs), SyscallSucceeds());
+  }
+}
+
+TEST(LinkTest, UnlinkOriginalSaveRestoreTwoLinks) {
+  constexpr char kContents[] = "two-surviving-links-save-restore";
+  auto oldfile = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(GetAbsoluteTestTmpdir(), kContents, 0600));
+  const std::string newname = NewTempAbsPath();
+  const std::string thirdname = NewTempAbsPath();
+  auto cleanup_new = Cleanup([&] { unlink(newname.c_str()); });
+  auto cleanup_third = Cleanup([&] { unlink(thirdname.c_str()); });
+
+  ASSERT_THAT(link(oldfile.path().c_str(), newname.c_str()), SyscallSucceeds());
+  // Hold O_PATH FDs on both links so save/restore exercises restoring multiple
+  // surviving hard links for the same inode.
+  FileDescriptor fd1 = ASSERT_NO_ERRNO_AND_VALUE(Open(oldfile.path(), O_PATH));
+  FileDescriptor fd2 = ASSERT_NO_ERRNO_AND_VALUE(Open(newname, O_PATH));
+  MaybeSave();
+
+  fd1.reset();
+  ASSERT_THAT(unlink(oldfile.path().c_str()), SyscallSucceeds());
+  oldfile.release();
+
+  EXPECT_THAT(chmod(newname.c_str(), 0644), SyscallSucceeds());
+  ASSERT_THAT(link(newname.c_str(), thirdname.c_str()), SyscallSucceeds());
+  EXPECT_THAT(GetContents(thirdname), IsPosixErrorOkAndHolds(kContents));
+  fd2.reset();
+  EXPECT_THAT(unlink(newname.c_str()), SyscallSucceeds());
+  cleanup_new.Release();
+  EXPECT_THAT(unlink(thirdname.c_str()), SyscallSucceeds());
+  cleanup_third.Release();
+}
+
+TEST(LinkTest, UnlinkMultipleHardLinks) {
+  constexpr char kContents[] = "four-simultaneous-hard-links";
+  auto a = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(GetAbsoluteTestTmpdir(), kContents, 0600));
+  const std::string b = NewTempAbsPath();
+  const std::string c = NewTempAbsPath();
+  const std::string d = NewTempAbsPath();
+  const std::string e = NewTempAbsPath();
+  auto cleanup_b = Cleanup([&] { unlink(b.c_str()); });
+  auto cleanup_c = Cleanup([&] { unlink(c.c_str()); });
+  auto cleanup_d = Cleanup([&] { unlink(d.c_str()); });
+  auto cleanup_e = Cleanup([&] { unlink(e.c_str()); });
+
+  ASSERT_THAT(link(a.path().c_str(), b.c_str()), SyscallSucceeds());
+  ASSERT_THAT(link(a.path().c_str(), c.c_str()), SyscallSucceeds());
+  ASSERT_THAT(link(a.path().c_str(), d.c_str()), SyscallSucceeds());
+
+  // Unlink middle, last, then first; verify surviving link operations succeed.
+  ASSERT_THAT(unlink(b.c_str()), SyscallSucceeds());
+  cleanup_b.Release();
+  ASSERT_THAT(unlink(d.c_str()), SyscallSucceeds());
+  cleanup_d.Release();
+  ASSERT_THAT(unlink(a.path().c_str()), SyscallSucceeds());
+  a.release();
+
+  struct stat st = {};
+  ASSERT_THAT(stat(c.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_nlink, 1);
+  EXPECT_THAT(chmod(c.c_str(), 0644), SyscallSucceeds());
+  ASSERT_THAT(link(c.c_str(), e.c_str()), SyscallSucceeds());
+  EXPECT_THAT(GetContents(e), IsPosixErrorOkAndHolds(kContents));
+  EXPECT_THAT(unlink(c.c_str()), SyscallSucceeds());
+  cleanup_c.Release();
+  EXPECT_THAT(unlink(e.c_str()), SyscallSucceeds());
+  cleanup_e.Release();
+}
+
+TEST(LinkTest, UnlinkOriginalReadlinkHardLink) {
+  constexpr char kTarget[] = "hardlink-symlink-target";
+  const std::string oldlink = NewTempAbsPath();
+  const std::string newlink = NewTempAbsPath();
+  const std::string thirdlink = NewTempAbsPath();
+  auto cleanup_old = Cleanup([&] { unlink(oldlink.c_str()); });
+  auto cleanup_new = Cleanup([&] { unlink(newlink.c_str()); });
+  auto cleanup_third = Cleanup([&] { unlink(thirdlink.c_str()); });
+
+  ASSERT_THAT(symlink(kTarget, oldlink.c_str()), SyscallSucceeds());
+  ASSERT_THAT(linkat(AT_FDCWD, oldlink.c_str(), AT_FDCWD, newlink.c_str(), 0),
+              SyscallSucceeds());
+  ASSERT_THAT(unlink(oldlink.c_str()), SyscallSucceeds());
+  cleanup_old.Release();
+
+  EXPECT_THAT(ReadLink(newlink), IsPosixErrorOkAndHolds(kTarget));
+  // FUSE loopback's Setattr follows symlinks instead of using
+  // AT_SYMLINK_NOFOLLOW.
+  if (absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) != "TRUE") {
+    const struct timespec times[2] = {{1000, 0}, {2000, 0}};
+    EXPECT_THAT(
+        utimensat(AT_FDCWD, newlink.c_str(), times, AT_SYMLINK_NOFOLLOW),
+        SyscallSucceeds());
+    struct stat sym_st = {};
+    ASSERT_THAT(lstat(newlink.c_str(), &sym_st), SyscallSucceeds());
+    EXPECT_EQ(sym_st.st_mtim.tv_sec, 2000);
+  }
+  ASSERT_THAT(linkat(AT_FDCWD, newlink.c_str(), AT_FDCWD, thirdlink.c_str(), 0),
+              SyscallSucceeds());
+  EXPECT_THAT(ReadLink(thirdlink), IsPosixErrorOkAndHolds(kTarget));
+  EXPECT_THAT(unlink(newlink.c_str()), SyscallSucceeds());
+  cleanup_new.Release();
+  EXPECT_THAT(unlink(thirdlink.c_str()), SyscallSucceeds());
+  cleanup_third.Release();
+}
+
+TEST(LinkTest, UnlinkOriginalXattrHardLink) {
+  auto oldfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  constexpr char kAttrName[] = "user.gvisor_link_test";
+  constexpr char kVal1[] = "val1";
+  constexpr char kVal2[] = "val2";
+  if (setxattr(oldfile.path().c_str(), kAttrName, kVal1, sizeof(kVal1) - 1,
+               0) != 0) {
+    SKIP_IF(errno == EOPNOTSUPP || errno == ENOTSUP);
+    FAIL() << "setxattr failed with errno " << errno;
+  }
+
+  const std::string newname = NewTempAbsPath();
+  auto cleanup_new = Cleanup([&] { unlink(newname.c_str()); });
+  FileDescriptor open_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(oldfile.path(), O_RDONLY));
+  ASSERT_THAT(link(oldfile.path().c_str(), newname.c_str()), SyscallSucceeds());
+  FileDescriptor kept_fd = ASSERT_NO_ERRNO_AND_VALUE(Open(newname, O_RDONLY));
+  ASSERT_THAT(unlink(oldfile.path().c_str()), SyscallSucceeds());
+  oldfile.release();
+
+  char buf[16] = {};
+  EXPECT_THAT(getxattr(newname.c_str(), kAttrName, buf, sizeof(buf)),
+              SyscallSucceedsWithValue(sizeof(kVal1) - 1));
+  EXPECT_EQ(std::string(buf, sizeof(kVal1) - 1), kVal1);
+  EXPECT_THAT(setxattr(newname.c_str(), kAttrName, kVal2, sizeof(kVal2) - 1, 0),
+              SyscallSucceeds());
+  EXPECT_THAT(listxattr(newname.c_str(), nullptr, 0),
+              SyscallSucceedsWithValue(::testing::Ge(sizeof(kAttrName))));
+
+  // Xattr operations on the deleted original FD fall back to the surviving
+  // link.
+  char fbuf[16] = {};
+  EXPECT_THAT(fgetxattr(open_fd.get(), kAttrName, fbuf, sizeof(fbuf)),
+              SyscallSucceedsWithValue(sizeof(kVal2) - 1));
+  EXPECT_EQ(std::string(fbuf, sizeof(kVal2) - 1), kVal2);
+  EXPECT_THAT(fsetxattr(open_fd.get(), kAttrName, kVal1, sizeof(kVal1) - 1, 0),
+              SyscallSucceeds());
+  EXPECT_THAT(flistxattr(open_fd.get(), nullptr, 0),
+              SyscallSucceedsWithValue(::testing::Ge(sizeof(kAttrName))));
+  EXPECT_THAT(fremovexattr(open_fd.get(), kAttrName), SyscallSucceeds());
+  EXPECT_THAT(getxattr(newname.c_str(), kAttrName, buf, sizeof(buf)),
+              SyscallFailsWithErrno(ENODATA));
+
+  kept_fd.reset();
+  EXPECT_THAT(unlink(newname.c_str()), SyscallSucceeds());
+  cleanup_new.Release();
+}
+
+TEST(LinkTest, UnlinkAfterEvictingSurvivingLink) {
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningOnRunsc());
+
+  constexpr char kContents[] = "surviving-link-evicted-before-unlink";
+  constexpr int kEvictFiles = 1100;
+  auto dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto a = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(dir.path(), kContents, 0600));
+  const std::string b = JoinPath(dir.path(), "b");
+  const std::string c = JoinPath(dir.path(), "c");
+  auto cleanup_b = Cleanup([&] { unlink(b.c_str()); });
+  auto cleanup_c = Cleanup([&] { unlink(c.c_str()); });
+
+  ASSERT_THAT(link(a.path().c_str(), b.c_str()), SyscallSucceeds());
+  FileDescriptor fd_b = ASSERT_NO_ERRNO_AND_VALUE(Open(b, O_RDONLY));
+
+  // Churn more than the default 1000-entry dentry cache so a's dentry is
+  // evicted while fd_b keeps the shared inode alive.
+  auto churn_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
+  auto cleanup_churn = Cleanup([&] {
+    const DisableSave ds;
+    for (int i = 0; i < kEvictFiles; ++i) {
+      unlink(JoinPath(churn_dir.path(), absl::StrCat("f", i)).c_str());
+    }
+  });
+  {
+    // Disable save across eviction, unlink, and linkat: saving once a is
+    // evicted and b is unlinked has no live dentry in the checkpoint, so
+    // restore recreates fd_b as an unlinked temporary file (nlink == 0).
+    const DisableSave ds;
+    for (int i = 0; i < kEvictFiles; ++i) {
+      FileDescriptor tmp = ASSERT_NO_ERRNO_AND_VALUE(
+          Open(JoinPath(churn_dir.path(), absl::StrCat("f", i)),
+               O_CREAT | O_EXCL | O_RDWR, 0600));
+    }
+
+    // Unlink b and link from /proc/self/fd/<fd_b> while a still exists on disk.
+    ASSERT_THAT(unlink(b.c_str()), SyscallSucceeds());
+    cleanup_b.Release();
+    ASSERT_THAT(
+        linkat(AT_FDCWD, absl::StrCat("/proc/self/fd/", fd_b.get()).c_str(),
+               AT_FDCWD, c.c_str(), AT_SYMLINK_FOLLOW),
+        SyscallSucceeds());
+  }
+  EXPECT_THAT(GetContents(c), IsPosixErrorOkAndHolds(kContents));
 }
 
 TEST(LinkTest, PermissionDenied) {

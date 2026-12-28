@@ -17,6 +17,7 @@ package lisafs
 import (
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 )
 
@@ -92,5 +93,36 @@ func TestFDPublication(t *testing.T) {
 	c.removeFD(req.DirFD)
 	if got := root.ReadRefs(); got != 0 {
 		t.Errorf("root has %d references after close, want 0", got)
+	}
+}
+
+func TestFLinkAtServerRejectsWithoutLinkOnDeleted(t *testing.T) {
+	srv := NewServer()
+	defer srv.Destroy()
+	c := &Connection{
+		server:         srv,
+		fds:            make(map[FDID]genericFD),
+		nextFDID:       1,
+		maxMessageSize: MaxMessageSize(),
+		supported:      make([]bool, FLinkAt+1),
+	}
+	var comm sockCommunicator
+	if _, err := FLinkAtHandler(c, &comm, 0); err != unix.EOPNOTSUPP {
+		t.Fatalf("FLinkAtHandler(LinkOnDeleted=false) = %v, want EOPNOTSUPP", err)
+	}
+	// Even if a connection mistakenly marked FLinkAt supported, handleMsg must
+	// return EOPNOTSUPP when LinkOnDeleted is false.
+	c.supported[FLinkAt] = true
+	retM, retLen, _ := c.handleMsg(&comm, FLinkAt, 0)
+	if retM != Error {
+		t.Fatalf("handleMsg(FLinkAt) MID = %d, want Error (%d)", retM, Error)
+	}
+	var errResp ErrorResp
+	if int(retLen) < errResp.SizeBytes() {
+		t.Fatalf("handleMsg(FLinkAt) short ErrorResp len = %d, want >= %d", retLen, errResp.SizeBytes())
+	}
+	errResp.UnmarshalUnsafe(comm.PayloadBuf(retLen))
+	if unix.Errno(errResp.errno) != unix.EOPNOTSUPP {
+		t.Fatalf("handleMsg(FLinkAt) errno = %v, want EOPNOTSUPP", unix.Errno(errResp.errno))
 	}
 }

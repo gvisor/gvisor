@@ -17,6 +17,7 @@ package vfs
 import (
 	"bytes"
 	"fmt"
+	"slices"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -142,7 +143,7 @@ func (i *Inotify) Release(ctx context.Context) {
 		if ws == nil {
 			panic("Cannot remove watch from an unwatchable dentry")
 		}
-		if ws.remove(i) == 0 {
+		if !ws.remove(i, d) {
 			ds = append(ds, d)
 		}
 	}
@@ -350,6 +351,9 @@ func (i *Inotify) AddWatch(target *Dentry, mask uint32) (int32, error) {
 
 	// No existing watch, create a new watch.
 	w := i.newWatchLocked(target, ws, mask&^linux.IN_MASK_CREATE)
+	if n, ok := target.impl.(interface{ OnWatchAdded() }); ok {
+		n.OnWatchAdded()
+	}
 	return w.wd, nil
 }
 
@@ -369,16 +373,17 @@ func (i *Inotify) RmWatch(ctx context.Context, wd int32) error {
 	delete(i.watches, wd)
 
 	// Remove the watch from the watch target.
-	ws := w.target.Watches()
+	target := w.target
+	ws := target.Watches()
 	// AddWatch ensures that w.target has a non-nil watch set.
 	if ws == nil {
 		panic("Watched dentry cannot have nil watch set")
 	}
-	remaining := ws.remove(i)
+	hasRemaining := ws.remove(i, target)
 	i.mu.Unlock()
 
-	if remaining == 0 {
-		w.target.OnZeroWatches(ctx)
+	if !hasRemaining {
+		target.OnZeroWatches(ctx)
 	}
 
 	// Generate the event for the removal.
@@ -402,20 +407,46 @@ type Watches struct {
 
 // Size returns the number of watches held by w.
 func (w *Watches) Size() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.mu.RLock()
+	defer w.mu.RUnlock()
 	return len(w.ws)
 }
 
-// remove detaches this instance's watch and returns the number left. The
-// target may already have detached all watches in HandleDeletion.
+// HasTarget returns true if at least one watch in w targets d.
+func (w *Watches) HasTarget(d *Dentry) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	for _, watch := range w.ws {
+		if watch.target == d {
+			return true
+		}
+	}
+	return false
+}
+
+// WithLock invokes fn with the current watch count while holding w.mu for
+// writing. fn must not acquire any locks or call other methods on w.
+func (w *Watches) WithLock(fn func(size int)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	fn(len(w.ws))
+}
+
+// remove detaches this instance's watch and returns whether w still has any
+// watch targeting target. The target may already have detached all watches in
+// HandleDeletion.
 //
 // +checklocks:i.mu
-func (w *Watches) remove(i *Inotify) int {
+func (w *Watches) remove(i *Inotify, target *Dentry) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.ws, i.id)
-	return len(w.ws)
+	for _, watch := range w.ws {
+		if watch.target == target {
+			return true
+		}
+	}
+	return false
 }
 
 // Notify queues a new event with watches in this set. Watches with
@@ -476,6 +507,14 @@ func (w *Watches) HandleDeletion(ctx context.Context) {
 
 	// Remove each watch from its owner's watch set, and generate a corresponding
 	// watch removal event.
+	var (
+		targetBuf [1]*Dentry
+		targets   = targetBuf[:0]
+		seen      map[*Dentry]struct{}
+	)
+	if len(ws) > 8 {
+		seen = make(map[*Dentry]struct{}, len(ws))
+	}
 	for _, watch := range ws {
 		i := watch.owner
 		i.mu.Lock()
@@ -491,7 +530,50 @@ func (w *Watches) HandleDeletion(ctx context.Context) {
 		if found {
 			i.queueEvent(newEvent(watch.wd, "", linux.IN_IGNORED, 0))
 		}
+		if seen != nil {
+			if _, ok := seen[watch.target]; !ok {
+				seen[watch.target] = struct{}{}
+				targets = append(targets, watch.target)
+			}
+		} else if !slices.Contains(targets, watch.target) {
+			targets = append(targets, watch.target)
+		}
 	}
+	for _, target := range targets {
+		target.OnZeroWatches(ctx)
+	}
+}
+
+// HandleTargetDeletion detaches and removes only watches in w whose target is
+// target, leaving watches targeting surviving sibling hard links intact.
+func (w *Watches) HandleTargetDeletion(ctx context.Context, target *Dentry) {
+	var (
+		buf     [1]*Watch
+		removed = buf[:0]
+	)
+	w.mu.Lock()
+	for id, watch := range w.ws {
+		if watch.target == target {
+			removed = append(removed, watch)
+			delete(w.ws, id)
+		}
+	}
+	w.mu.Unlock()
+	if len(removed) == 0 {
+		return
+	}
+	for _, watch := range removed {
+		i := watch.owner
+		i.mu.Lock()
+		_, found := i.watches[watch.wd]
+		delete(i.watches, watch.wd)
+		i.mu.Unlock()
+		if found {
+			watch.Notify("", linux.IN_DELETE_SELF, 0)
+			i.queueEvent(newEvent(watch.wd, "", linux.IN_IGNORED, 0))
+		}
+	}
+	target.OnZeroWatches(ctx)
 }
 
 // Watch represent a particular inotify watch created by inotify_add_watch.

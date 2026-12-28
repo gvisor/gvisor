@@ -1584,6 +1584,120 @@ TEST(Inotify, LinkGeneratesAttribAndCreateEvents) {
                            Event(IN_CREATE, root_wd, Basename(link1.path()))}));
 }
 
+// Unlinking an unwatched hard link after it leaves the dentry cache must still
+// deliver IN_ATTRIB to a surviving watched link, keep that watch active, and
+// update st_nlink.
+TEST(Inotify, UnlinkEvictedHardLinkDeliversAttribAndUpdatesNlink) {
+  // gVisor overlayfs and FUSE loopback do not share an inode (or inotify watch
+  // set) across hard-linked dentries.
+  SKIP_IF(ASSERT_NO_ERRNO_AND_VALUE(IsOverlayfs(GetAbsoluteTestTmpdir())));
+  SKIP_IF(absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) == "TRUE");
+
+  constexpr int kEvictFiles = 1100;
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath a = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(dir.path(), "watched-hardlink-evict", 0600));
+  TempPath b(JoinPath(dir.path(), "b"));
+
+  const FileDescriptor fd_a =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(a.path(), O_RDONLY));
+  ASSERT_THAT(link(a.path().c_str(), b.path().c_str()), SyscallSucceeds());
+  // Attach the watch after link(a, b) so the event buffer does not contain a
+  // stale IN_ATTRIB from creating b.
+  const FileDescriptor inotify_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK));
+  const int wd = ASSERT_NO_ERRNO_AND_VALUE(
+      InotifyAddWatch(inotify_fd.get(), a.path(), IN_ATTRIB | IN_DELETE_SELF));
+
+  // Churn more than the default 1000-entry dentry cache so unwatched sibling b
+  // is evicted while a stays pinned by its watch.
+  const TempPath churn_dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
+  struct ChurnCleanup {
+    std::string dir;
+    ~ChurnCleanup() {
+      const DisableSave ds;
+      for (int i = 0; i < kEvictFiles; ++i) {
+        unlink(JoinPath(dir, absl::StrCat("f", i)).c_str());
+      }
+    }
+  } cleanup_churn{churn_dir.path()};
+  {
+    const DisableSave ds;
+    for (int i = 0; i < kEvictFiles; ++i) {
+      FileDescriptor tmp = ASSERT_NO_ERRNO_AND_VALUE(
+          Open(JoinPath(churn_dir.path(), absl::StrCat("f", i)),
+               O_CREAT | O_EXCL | O_RDWR, 0600));
+    }
+  }
+
+  ASSERT_THAT(unlink(b.path().c_str()), SyscallSucceeds());
+  b.release();
+
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd_a.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_nlink, 1);
+
+  const std::vector<Event> unlink_events =
+      ASSERT_NO_ERRNO_AND_VALUE(DrainEvents(inotify_fd.get()));
+  EXPECT_THAT(unlink_events, Are({Event(IN_ATTRIB, wd)}));
+
+  // Confirm a's watch remained active after unlinking b.
+  ASSERT_THAT(chmod(a.path().c_str(), 0644), SyscallSucceeds());
+  const std::vector<Event> chmod_events =
+      ASSERT_NO_ERRNO_AND_VALUE(DrainEvents(inotify_fd.get()));
+  EXPECT_THAT(chmod_events, Are({Event(IN_ATTRIB, wd)}));
+}
+
+// Unlinking an already-evicted hard link after removing the last inotify watch
+// on an open surviving link must still decrement st_nlink on the open FD.
+TEST(Inotify, UnlinkEvictedHardLinkUpdatesNlinkAfterRmWatch) {
+  SKIP_IF(ASSERT_NO_ERRNO_AND_VALUE(IsOverlayfs(GetAbsoluteTestTmpdir())));
+  SKIP_IF(absl::NullSafeStringView(getenv("GVISOR_FUSE_TEST")) == "TRUE");
+
+  constexpr int kEvictFiles = 1100;
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath a = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(dir.path(), "rmwatch-evict-nlink", 0600));
+  TempPath b(JoinPath(dir.path(), "b"));
+
+  const FileDescriptor fd_a =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(a.path(), O_RDONLY));
+  ASSERT_THAT(link(a.path().c_str(), b.path().c_str()), SyscallSucceeds());
+  const FileDescriptor inotify_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(InotifyInit1(IN_NONBLOCK));
+  const int wd = ASSERT_NO_ERRNO_AND_VALUE(
+      InotifyAddWatch(inotify_fd.get(), a.path(), IN_ATTRIB));
+
+  const TempPath churn_dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(dir.path()));
+  struct ChurnCleanup {
+    std::string dir;
+    ~ChurnCleanup() {
+      const DisableSave ds;
+      for (int i = 0; i < kEvictFiles; ++i) {
+        unlink(JoinPath(dir, absl::StrCat("f", i)).c_str());
+      }
+    }
+  } cleanup_churn{churn_dir.path()};
+  {
+    const DisableSave ds;
+    for (int i = 0; i < kEvictFiles; ++i) {
+      FileDescriptor tmp = ASSERT_NO_ERRNO_AND_VALUE(
+          Open(JoinPath(churn_dir.path(), absl::StrCat("f", i)),
+               O_CREAT | O_EXCL | O_RDWR, 0600));
+    }
+  }
+
+  ASSERT_THAT(inotify_rm_watch(inotify_fd.get(), wd), SyscallSucceeds());
+  ASSERT_THAT(unlink(b.path().c_str()), SyscallSucceeds());
+  b.release();
+
+  struct stat st = {};
+  ASSERT_THAT(fstat(fd_a.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_nlink, 1);
+}
+
 TEST(Inotify, UtimesGeneratesAttribEvent) {
   const TempPath root = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   const FileDescriptor fd =

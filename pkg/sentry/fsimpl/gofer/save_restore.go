@@ -125,7 +125,7 @@ func (d *dentry) prepareSaveDead(ctx context.Context) error {
 		if !d.inode.cachedMetadataAuthoritative() {
 			// Get updated metadata for d in case we need to perform metadata
 			// validation during restore.
-			if err := d.inode.updateMetadata(ctx); err != nil {
+			if err := d.updateMetadata(ctx); err != nil {
 				return err
 			}
 		}
@@ -182,7 +182,7 @@ func (d *dentry) prepareSaveRecursive(ctx context.Context, opts vfs.PrepareSaveO
 	if opts.ValidateMetadata && d.inode.isRegularFile() && !d.inode.cachedMetadataAuthoritative() {
 		// Get updated metadata for d in case we need to perform metadata
 		// validation during restore.
-		if err := d.inode.updateMetadata(ctx); err != nil {
+		if err := d.updateMetadata(ctx); err != nil {
 			return err
 		}
 	}
@@ -195,7 +195,7 @@ func (d *dentry) prepareSaveRecursive(ctx context.Context, opts vfs.PrepareSaveO
 	if hbep, ok := d.inode.endpoint.(transport.HostBoundEndpoint); ok && hbep.HasBoundSocketFD() {
 		if !d.inode.cachedMetadataAuthoritative() {
 			// The host file may have another mode or owner. Need to update.
-			if err := d.inode.updateMetadata(ctx); err != nil {
+			if err := d.updateMetadata(ctx); err != nil {
 				return fmt.Errorf("gofer.dentry(%q).prepareSaveRecursive: cannot stat sandbox-bound host socket file: %w", genericDebugPathname(d.inode.fs, d), err)
 			}
 			if nlink := d.inode.nlink.Load(); nlink > 1 {
@@ -308,6 +308,12 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	prevDevMinors := fs.devMinorByHostDev
 	fs.devMinorByHostDev = make(map[uint64]uint32, len(prevDevMinors))
 
+	var savedDirKeys map[*inode]inoKey
+	if fs.evictedAliasesActive.Load() != 0 {
+		savedDirKeys = make(map[*inode]inoKey)
+		fs.root.collectDirInoKeys(savedDirKeys)
+	}
+
 	if err := fs.restoreRoot(ctx, &opts); err != nil {
 		return vfs.PrependErrMsg("failed to restore root", err)
 	}
@@ -315,6 +321,9 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	// Restore remaining dentries.
 	if err := fs.root.restoreDescendantsRecursive(ctx, &opts); err != nil { // +checklocksforce: fs.renameMu is locked; fs.root belongs to fs.
 		return err
+	}
+	if len(savedDirKeys) != 0 {
+		fs.rekeyEvictedAliasesAfterRestore(savedDirKeys)
 	}
 
 	// Restore deleted files which are still accessible via open application FDs.
@@ -352,7 +361,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	}
 
 	for leafD, name := range filesToDelete {
-		if err := leafD.parent.Load().inode.unlink(ctx, name, 0 /* flags */); err != nil {
+		if err := leafD.parent.Load().unlink(ctx, name, 0 /* flags */); err != nil {
 			return fmt.Errorf("failed to clean up recreated deleted file %q: %v", genericDebugPathname(fs, leafD), err)
 		}
 	}
@@ -371,7 +380,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 			// Note that we use the name specified in dirsToDelete map, which is the
 			// name used to create the temporary directory. This name may differ from
 			// leafD.name if another non-deleted directory already exists there.
-			if err := leafD.parent.Load().inode.unlink(ctx, dirsToDelete[leafD], linux.AT_REMOVEDIR); err != nil {
+			if err := leafD.parent.Load().unlink(ctx, dirsToDelete[leafD], linux.AT_REMOVEDIR); err != nil {
 				return fmt.Errorf("failed to clean up recreated deleted directory %q: %v", genericDebugPathname(fs, leafD), err)
 			}
 			delete(dirsToDelete, leafD)
@@ -386,6 +395,24 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	fs.savedHostBoundSockets = nil
 
 	return nil
+}
+
+func (d *dentry) collectDirInoKeys(out map[*inode]inoKey) {
+	if !d.isDir() || d.inode.isSynthetic() {
+		return
+	}
+	out[d.inode] = d.inode.inoKey
+	d.childrenMu.Lock()
+	var childDirs []*dentry
+	for _, child := range d.children {
+		if child != nil && child.isDir() && !child.inode.isSynthetic() {
+			childDirs = append(childDirs, child)
+		}
+	}
+	d.childrenMu.Unlock()
+	for _, child := range childDirs {
+		child.collectDirInoKeys(out)
+	}
 }
 
 // validateRestoredFileType returns an error if the remote file with the given
@@ -569,7 +596,7 @@ func (d *dentry) restoreDeletedDirectory(ctx context.Context, opts *vfs.Complete
 	}
 	// Restore the directory.
 	if err := d.restoreFile(ctx, opts); err != nil {
-		if err := parent.inode.unlink(ctx, d.name, linux.AT_REMOVEDIR); err != nil {
+		if err := parent.unlink(ctx, d.name, linux.AT_REMOVEDIR); err != nil {
 			log.Warningf("failed to clean up recreated deleted directory %q: %v", genericDebugPathname(d.inode.fs, d), err)
 		}
 		return fmt.Errorf("failed to restore deleted directory: %w", err)
@@ -583,6 +610,14 @@ func (d *dentry) restoreDeletedDirectory(ctx context.Context, opts *vfs.Complete
 
 // +checklocks:d.inode.fs.renameMu
 func (d *dentry) restoreDeletedRegularFile(ctx context.Context, opts *vfs.CompleteRestoreOptions, filesToDelete map[*dentry]string) error {
+	if d.inode.isRestored() {
+		d.inode.savedDeletedData = nil
+		if err := d.restoreSharedHandle(ctx); err != nil {
+			return err
+		}
+		delete(d.inode.fs.savedDeletedOpenDentries, d)
+		return nil
+	}
 	// Recreate the file on the host filesystem (this is temporary).
 	parent := d.parent.Load()
 	_, h, err := parent.openCreate(ctx, d.name, linux.O_WRONLY, linux.FileMode(d.inode.mode.Load()), auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()), false /* createDentry */)
@@ -601,7 +636,7 @@ func (d *dentry) restoreDeletedRegularFile(ctx context.Context, opts *vfs.Comple
 	// In case of errors, clean up the recreated file.
 	name := d.name
 	unlinkCU := cleanup.Make(func() {
-		if err := parent.inode.unlink(ctx, name, 0 /* flags */); err != nil {
+		if err := parent.unlink(ctx, name, 0 /* flags */); err != nil {
 			log.Warningf("failed to clean up recreated deleted file %q: %v", genericDebugPathname(d.inode.fs, d), err)
 		}
 	})
@@ -626,6 +661,15 @@ func (d *dentry) restoreDeletedRegularFile(ctx context.Context, opts *vfs.Comple
 	unlinkCU.Release()
 	filesToDelete[d] = name
 	delete(d.inode.fs.savedDeletedOpenDentries, d)
+	return nil
+}
+
+func (d *dentry) restoreSharedHandle(ctx context.Context) error {
+	if rw, ok := d.inode.fs.savedDentryRW[d]; ok {
+		if err := d.ensureSharedHandle(ctx, rw.read, rw.write, false /* trunc */); err != nil {
+			return fmt.Errorf("failed to restore file handles (read=%t, write=%t) for %q in mount %q: %w", rw.read, rw.write, genericDebugPathname(d.inode.fs, d), d.inode.fs.iopts.UniqueID, err)
+		}
+	}
 	return nil
 }
 

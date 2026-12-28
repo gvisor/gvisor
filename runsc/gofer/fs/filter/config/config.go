@@ -211,7 +211,7 @@ func rules(opt Options, vars precompiledseccomp.Values) (seccomp.SyscallRules, s
 		s.Merge(hostFSReadWriteExistingFilesSyscalls(vars[procSelfFDVarName]))
 	}
 	if opt.HostFS >= HostFSReadWrite {
-		s.Merge(hostFSReadWriteSyscalls)
+		s.Merge(hostFSReadWriteSyscalls(vars[procSelfFDVarName]))
 	}
 	for _, rules := range opt.ExtraRules {
 		s.Merge(rules)

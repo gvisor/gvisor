@@ -62,6 +62,10 @@ type ConnectionOpts struct {
 	// OpenOnDeleted is set to true if it's safe to call ControlFDImpl.Open for
 	// deleted files.
 	OpenOnDeleted bool
+
+	// LinkOnDeleted is set to true if it's safe to call ControlFDImpl.Link for
+	// deleted files (i.e. ControlFDImpl.Link links by inode FD rather than path).
+	LinkOnDeleted bool
 }
 
 // NewServer creates a new Server.

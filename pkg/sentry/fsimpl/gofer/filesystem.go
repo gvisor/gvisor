@@ -681,6 +681,16 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 			// Hit a negative cached entry, child doesn't exist.
 			return linuxerr.ENOENT
 		}
+		if !ok && !dir && (fs.evictedWatchedInodes.Load() > 0 || (!parent.inode.isSynthetic() && fs.hasEvictedAlias(parent.inode.inoKey, name))) {
+			// Either a live watched inode may have an uncached/evicted sibling
+			// or this exact (parent, name) is an evicted hard-link alias of a
+			// live authoritative inode; resolve name so IN_ATTRIB and nlink
+			// updates on the surviving shared inode are not skipped.
+			child, err = fs.getChildLocked(ctx, parent, name, &ds)
+			if err != nil {
+				return err
+			}
+		}
 	} else {
 		// Look the child up in parent, without crossing into a filesystem
 		// mounted on it, so that a mount point fails with EBUSY below.
@@ -755,7 +765,7 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 			return linuxerr.ENOENT
 		}
 	} else if child == nil || !child.inode.isSynthetic() {
-		if err := parent.inode.unlink(ctx, name, flags); err != nil {
+		if err := parent.unlink(ctx, name, flags); err != nil {
 			if child != nil {
 				vfsObj.AbortDeleteDentry(&child.vfsd) // +checklocksforce: see above.
 			}
@@ -900,14 +910,13 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 		if d.inode.isSynthetic() {
 			return nil, linuxerr.EOPNOTSUPP
 		}
-		return parent.link(ctx, d, name)
+		child, err := parent.link(ctx, d, name)
+		if err != nil {
+			return nil, err
+		}
+		d.incLinks()
+		return child, nil
 	}, nil)
-
-	if err == nil {
-		// Success!
-		vd.Dentry().Impl().(*dentry).incLinks()
-	}
-
 	return err
 }
 
@@ -1053,7 +1062,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 		}
 		if !start.inode.cachedMetadataAuthoritative() {
 			// Refresh dentry's attributes before opening.
-			if err := start.inode.updateMetadata(ctx); err != nil {
+			if err := start.updateMetadata(ctx); err != nil {
 				return nil, err
 			}
 		}
@@ -1549,7 +1558,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 
 	oldParent := oldParentVD.Dentry().Impl().(*dentry)
 	if !oldParent.inode.cachedMetadataAuthoritative() {
-		if err := oldParent.inode.updateMetadata(ctx); err != nil {
+		if err := oldParent.updateMetadata(ctx); err != nil {
 			return err
 		}
 	}
@@ -1689,7 +1698,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 
 	// Update the remote filesystem.
 	if !renamed.inode.isSynthetic() {
-		if err := oldParent.inode.rename(ctx, oldName, newParent, newName, opts.Flags); err != nil {
+		if err := oldParent.rename(ctx, oldName, newParent, newName, opts.Flags); err != nil {
 			vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
 			return err
 		}
@@ -1700,7 +1709,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		if replaced.isDir() {
 			flags = linux.AT_REMOVEDIR
 		}
-		if err := newParent.inode.unlink(ctx, newName, flags); err != nil {
+		if err := newParent.unlink(ctx, newName, flags); err != nil {
 			vfsObj.AbortRenameDentry(&handle, &renamed.vfsd, replacedVFSD)
 			return err
 		}
@@ -1888,7 +1897,7 @@ func (fs *filesystem) StatFSAt(ctx context.Context, rp *vfs.ResolvingPath) (linu
 	for d.inode.isSynthetic() {
 		d = d.parent.Load()
 	}
-	statfs, err := d.inode.statfs(ctx)
+	statfs, err := d.statfs(ctx)
 	if err != nil {
 		return linux.Statfs{}, err
 	}
