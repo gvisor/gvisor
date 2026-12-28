@@ -190,7 +190,7 @@ syscall_test(
 )
 
 syscall_test(
-    # A failing case waits for the host to release the "idle" FIFO.
+    # Each case starts its own sandbox.
     size = "large",
     add_host_fifo = True,
     one_sandbox = False,
