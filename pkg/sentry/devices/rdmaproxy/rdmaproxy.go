@@ -266,20 +266,12 @@ func (fd *uverbsFD) Release(ctx context.Context) {
 
 // EventRegister implements waiter.Waitable.EventRegister.
 func (fd *uverbsFD) EventRegister(e *waiter.Entry) error {
-	fd.queue.EventRegister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		fd.queue.EventUnregister(e)
-		return err
-	}
-	return nil
+	return fdnotifier.EventRegister(fd.hostFD, &fd.queue, e)
 }
 
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (fd *uverbsFD) EventUnregister(e *waiter.Entry) {
-	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.EventUnregister(fd.hostFD, &fd.queue, e)
 }
 
 // Readiness implements waiter.Waitable.Readiness.
@@ -361,20 +353,12 @@ func (fd *eventFD) Release(ctx context.Context) {
 
 // EventRegister implements waiter.Waitable.EventRegister.
 func (fd *eventFD) EventRegister(e *waiter.Entry) error {
-	fd.queue.EventRegister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		fd.queue.EventUnregister(e)
-		return err
-	}
-	return nil
+	return fdnotifier.EventRegister(fd.hostFD, &fd.queue, e)
 }
 
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (fd *eventFD) EventUnregister(e *waiter.Entry) {
-	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.EventUnregister(fd.hostFD, &fd.queue, e)
 }
 
 // Readiness implements waiter.Waitable.Readiness.

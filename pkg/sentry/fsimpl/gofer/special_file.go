@@ -15,8 +15,6 @@
 package gofer
 
 import (
-	"fmt"
-
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
@@ -181,12 +179,7 @@ func (fd *specialFileFD) Readiness(mask waiter.EventMask) waiter.EventMask {
 // EventRegister implements waiter.Waitable.EventRegister.
 func (fd *specialFileFD) EventRegister(e *waiter.Entry) error {
 	if fd.haveQueue {
-		fd.queue.EventRegister(e)
-		if err := fdnotifier.UpdateFD(fd.handle.fd); err != nil {
-			fd.queue.EventUnregister(e)
-			return err
-		}
-		return nil
+		return fdnotifier.EventRegister(fd.handle.fd, &fd.queue, e)
 	}
 	return fd.fileDescription.EventRegister(e)
 }
@@ -194,10 +187,7 @@ func (fd *specialFileFD) EventRegister(e *waiter.Entry) error {
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (fd *specialFileFD) EventUnregister(e *waiter.Entry) {
 	if fd.haveQueue {
-		fd.queue.EventUnregister(e)
-		if err := fdnotifier.UpdateFD(fd.handle.fd); err != nil {
-			panic(fmt.Sprint("UpdateFD:", err))
-		}
+		fdnotifier.EventUnregister(fd.handle.fd, &fd.queue, e)
 		return
 	}
 	fd.fileDescription.EventUnregister(e)

@@ -16,7 +16,6 @@
 package vfio
 
 import (
-	"fmt"
 	"sync"
 
 	"golang.org/x/sys/unix"
@@ -86,12 +85,7 @@ func (fd *vfioFD) EventRegister(e *waiter.Entry) error {
 	if fd.isRestored() {
 		return nil
 	}
-	fd.queue.EventRegister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		fd.queue.EventUnregister(e)
-		return err
-	}
-	return nil
+	return fdnotifier.EventRegister(fd.hostFD, &fd.queue, e)
 }
 
 // EventUnregister implements waiter.Waitable.EventUnregister.
@@ -99,10 +93,7 @@ func (fd *vfioFD) EventUnregister(e *waiter.Entry) {
 	if fd.isRestored() {
 		return
 	}
-	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.EventUnregister(fd.hostFD, &fd.queue, e)
 }
 
 // Readiness implements waiter.Waitable.Readiness.

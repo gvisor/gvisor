@@ -786,9 +786,12 @@ type Sender interface {
 	// includes when write has been shutdown.
 	Writable() bool
 
-	// EventUpdate lets the Sender know that event registrations
-	// have changed.
-	EventUpdate() error
+	// EventRegister adds e to queue, which receives the events of the Sender.
+	// On error, e is not in queue.
+	EventRegister(queue *waiter.Queue, e *waiter.Entry) error
+
+	// EventUnregister removes e from queue.
+	EventUnregister(queue *waiter.Queue, e *waiter.Entry)
 
 	// SendQueuedSize returns the total amount of data currently queued for
 	// sending. SendQueuedSize should return -1 if the operation isn't
@@ -889,9 +892,19 @@ func (e *queueSender) Writable() bool {
 	return e.writeQueue.IsWritable()
 }
 
-// EventUpdate implements Sender.EventUpdate.
-func (*queueSender) EventUpdate() error {
+// EventRegister implements Sender.EventRegister.
+//
+// +checklocksexclude:queue.mu
+func (*queueSender) EventRegister(queue *waiter.Queue, e *waiter.Entry) error {
+	queue.EventRegister(e)
 	return nil
+}
+
+// EventUnregister implements Sender.EventUnregister.
+//
+// +checklocksexclude:queue.mu
+func (*queueSender) EventUnregister(queue *waiter.Queue, e *waiter.Entry) {
+	queue.EventUnregister(e)
 }
 
 // SendQueuedSize implements Sender.SendQueuedSize.
@@ -977,28 +990,19 @@ func (e *baseEndpoint) EventRegister(we *waiter.Entry) error {
 	return e.eventRegisterLocked(we, nil)
 }
 
-// +checklocks:e.endpointMutex
-func (e *baseEndpoint) eventRegisterLocked(we *waiter.Entry, bound BoundSocketFD) error {
-	e.WaitQueue.EventRegister(we)
-	if err := e.updateEventsLocked(bound); err != nil {
-		e.WaitQueue.EventUnregister(we)
-		return err
-	}
-	return nil
-}
-
-// updateEventsLocked updates the host notifier for the source that gives
-// readiness. A connected socket gets its readiness from its peer. Only a
-// listening socket gets readiness from the host pathname it bound.
+// eventRegisterLocked registers we with the source that gives readiness. A
+// connected socket gets its readiness from its peer. Only a listening socket
+// gets readiness from the host pathname it bound.
 //
 // +checklocks:e.endpointMutex
-func (e *baseEndpoint) updateEventsLocked(bound BoundSocketFD) error {
+func (e *baseEndpoint) eventRegisterLocked(we *waiter.Entry, bound BoundSocketFD) error {
 	if e.peer != nil {
-		return e.peer.EventUpdate()
+		return e.peer.EventRegister(e.WaitQueue, we)
 	}
 	if bound != nil {
-		return fdnotifier.UpdateFD(bound.NotificationFD())
+		return fdnotifier.EventRegister(bound.NotificationFD(), e.WaitQueue, we)
 	}
+	e.WaitQueue.EventRegister(we)
 	return nil
 }
 
@@ -1009,11 +1013,17 @@ func (e *baseEndpoint) EventUnregister(we *waiter.Entry) {
 	e.eventUnregisterLocked(we, nil)
 }
 
+// eventUnregisterLocked undoes eventRegisterLocked. The source can have changed
+// since then, but not the queue.
+//
 // +checklocks:e.endpointMutex
 func (e *baseEndpoint) eventUnregisterLocked(we *waiter.Entry, bound BoundSocketFD) {
-	e.WaitQueue.EventUnregister(we)
-	if err := e.updateEventsLocked(bound); err != nil {
-		log.Warningf("Updating Unix socket notifications after waiter removal: %v", err)
+	if e.peer != nil {
+		e.peer.EventUnregister(e.WaitQueue, we)
+	} else if bound != nil {
+		fdnotifier.EventUnregister(bound.NotificationFD(), e.WaitQueue, we)
+	} else {
+		e.WaitQueue.EventUnregister(we)
 	}
 }
 

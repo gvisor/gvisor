@@ -15,7 +15,6 @@
 package nvproxy
 
 import (
-	"fmt"
 	"math"
 
 	"golang.org/x/sys/unix"
@@ -104,20 +103,12 @@ func (fd *uvmToolsFD) Release(ctx context.Context) {
 
 // EventRegister implements waiter.Waitable.EventRegister.
 func (fd *uvmToolsFD) EventRegister(e *waiter.Entry) error {
-	fd.queue.EventRegister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		fd.queue.EventUnregister(e)
-		return err
-	}
-	return nil
+	return fdnotifier.EventRegister(fd.hostFD, &fd.queue, e)
 }
 
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (fd *uvmToolsFD) EventUnregister(e *waiter.Entry) {
-	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.EventUnregister(fd.hostFD, &fd.queue, e)
 }
 
 // Readiness implements waiter.Waitable.Readiness.

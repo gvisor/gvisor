@@ -285,16 +285,22 @@ func (c *HostSender) GetLocalAddress() (Address, tcpip.Error) {
 	return Address{Addr: c.addr}, nil
 }
 
-// EventUpdate implements Sender.EventUpdate.
-func (c *HostSender) EventUpdate() error {
+// EventRegister implements Sender.EventRegister.
+//
+// +checklocksexclude:queue.mu
+func (c *HostSender) EventRegister(queue *waiter.Queue, e *waiter.Entry) error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.fd != -1 {
-		if err := fdnotifier.UpdateFD(int32(c.fd)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return fdnotifier.EventRegister(int32(c.fd), queue, e)
+}
+
+// EventUnregister implements Sender.EventUnregister.
+//
+// +checklocksexclude:queue.mu
+func (c *HostSender) EventUnregister(queue *waiter.Queue, e *waiter.Entry) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	fdnotifier.EventUnregister(int32(c.fd), queue, e)
 }
 
 // Recv implements Receiver.Recv.

@@ -1226,26 +1226,22 @@ func (i *inode) InvalidateUnsavable(ctx context.Context) error {
 //
 // +checklocksexclude:f.inode.queue.mu
 func (f *fileDescription) EventRegister(e *waiter.Entry) error {
-	f.inode.queue.EventRegister(e)
-	if f.inode.epollable {
-		if err := fdnotifier.UpdateFD(int32(f.inode.hostFD)); err != nil {
-			f.inode.queue.EventUnregister(e)
-			return err
-		}
+	if !f.inode.epollable {
+		f.inode.queue.EventRegister(e)
+		return nil
 	}
-	return nil
+	return fdnotifier.EventRegister(int32(f.inode.hostFD), &f.inode.queue, e)
 }
 
 // EventUnregister implements waiter.Waitable.EventUnregister.
 //
 // +checklocksexclude:f.inode.queue.mu
 func (f *fileDescription) EventUnregister(e *waiter.Entry) {
-	f.inode.queue.EventUnregister(e)
-	if f.inode.epollable {
-		if err := fdnotifier.UpdateFD(int32(f.inode.hostFD)); err != nil {
-			panic(fmt.Sprint("UpdateFD:", err))
-		}
+	if !f.inode.epollable {
+		f.inode.queue.EventUnregister(e)
+		return
 	}
+	fdnotifier.EventUnregister(int32(f.inode.hostFD), &f.inode.queue, e)
 }
 
 // Readiness uses the poll() syscall to check the status of the underlying FD.
