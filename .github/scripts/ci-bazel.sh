@@ -117,17 +117,6 @@ runtime_failures=(
   -//test/syscalls:pipe_test_runsc_systrap_shared
   -//test/syscalls:socket_ipv4_udp_unbound_loopback_nogotsan_test_runsc_systrap_hostnet
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18820): Re-enable these after
-  # the loopback tests stop waiting a fixed time for events that must happen.
-  # Under full-suite load, TCPListenShutdownConnectingRead read EAGAIN where
-  # it expected ECONNREFUSED. They pass in isolation.
-  # https://app.buildbuddy.io/invocation/76601359-d601-493f-bb2b-29b44cb55d80
-  # https://app.buildbuddy.io/invocation/89a5ed4c-9c50-49b4-a95d-3aa4a778bebb
-  # https://gvisor.buildbuddy.io/invocation/fad6896c-b319-44ba-9677-10cf42945a07
-  -//test/syscalls:socket_inet_loopback_test_runsc_ptrace
-  -//test/syscalls:socket_inet_loopback_test_runsc_systrap_directfs
-  -//test/syscalls:socket_inet_loopback_test_runsc_systrap_shared
-
   # TODO(https://github.com/gvisor/gvisor/pull/18827): Re-enable this
   # after a blocking read on hostinet returns EOF once the socket is shut down
   # for reading. TCPUnblockWaitOnLocalRdHUp read EAGAIN on ARM64.
@@ -216,45 +205,6 @@ runtime_failures=(
 )
 
 if [[ $config == --config=remote_arm64 ]]; then
-  # TODO(https://github.com/gvisor/gvisor/pull/18820): Re-enable this after
-  # the test stops waiting a fixed time for events that must happen. Under
-  # full-suite load, it missed POLLHUP after closing the writer. In 1 of 100
-  # runs, a blocking open did not return in time after a writer opened.
-  # https://app.buildbuddy.io/invocation/7df1d193-eb2b-48a3-9cfe-ccd704ee0f79
-  # https://app.buildbuddy.io/invocation/a7a0b992-7d5b-4108-bc3c-5bd730ded9f6
-  # https://app.buildbuddy.io/invocation/cc52d781-7d0e-4890-a6e5-e437e291e66c
-  # https://app.buildbuddy.io/invocation/f3db5d92-1d96-4bbe-8728-bfed7a952c6a
-  runtime_failures+=(-//test/syscalls:pipe_external_test_runsc_ptrace)
-
-  # TODO(https://github.com/gvisor/gvisor/pull/18820): Re-enable these after
-  # the timer tests stop expecting timer expirations and CPU time limits to
-  # take effect a fixed time later. Under full-suite load,
-  # PeriodicGroupDirectedSignal counted 1 signal where it expected 3, and
-  # RealTimeSignalsAreNotDuplicated and the RLIMIT_CPU tests also failed.
-  # https://gvisor.buildbuddy.io/invocation/fad6896c-b319-44ba-9677-10cf42945a07
-  # https://app.buildbuddy.io/invocation/e06ac4ec-d1b7-4627-b6cb-a0717cb41dc3
-  runtime_failures+=(
-    -//test/syscalls:timers_test_runsc_ptrace
-    -//test/syscalls:timers_test_runsc_systrap_directfs
-    -//test/syscalls:timers_test_runsc_systrap_shared
-  )
-
-  # TODO(https://github.com/gvisor/gvisor/pull/18820): Re-enable these
-  # after the socket tests stop waiting a fixed time for events that must
-  # happen. Under full-suite load, test threads stalled for seconds, and
-  # polls timed out before their triggers ran. Each target passed when run
-  # on its own.
-  # https://app.buildbuddy.io/invocation/32e97d8f-850c-4c62-b3fc-63c8f8057b54
-  # https://app.buildbuddy.io/invocation/be2bee37-6284-4ec0-886d-f088f239b2a3
-  # https://app.buildbuddy.io/invocation/8023f7ad-fcdb-40d0-a2c0-6ba5e2e39b43
-  # https://app.buildbuddy.io/invocation/c2ae8a7a-4daa-452e-b25c-42bdb7a850a7
-  runtime_failures+=(
-    -//test/syscalls:socket_inet_loopback_test_native
-    -//test/syscalls:socket_stream_blocking_local_test_native
-    -//test/syscalls:socket_unix_stream_test_native
-    -//test/syscalls:socket_unix_stream_test_runsc_systrap_directfs
-  )
-
   # TODO(https://github.com/gvisor/gvisor/pull/18815): Re-enable this
   # after the test's remote sink retries writes. The sink drops points when
   # the socket buffer is full, and the test receives no point for syscalls

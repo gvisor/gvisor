@@ -44,6 +44,16 @@ inline int tgkill(pid_t tgid, pid_t tid, int sig) {
 // previous handler when it goes out of scope.
 PosixErrorOr<Cleanup> ScopedSigaction(int sig, struct sigaction const& sa);
 
+// ScopedSigaction variant that installs 'handler' with 'sa_flags' and an empty
+// signal mask.
+inline PosixErrorOr<Cleanup> ScopedSigaction(int sig, void (*handler)(int),
+                                             int sa_flags = 0) {
+  struct sigaction sa = {};
+  sa.sa_handler = handler;
+  sa.sa_flags = sa_flags;
+  return ScopedSigaction(sig, sa);
+}
+
 // Installs an alternate signal stack and restores the old stack on cleanup.
 PosixErrorOr<Cleanup> ScopedSigaltstack(stack_t const& stack);
 

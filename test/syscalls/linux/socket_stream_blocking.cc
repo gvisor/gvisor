@@ -14,7 +14,10 @@
 
 #include "test/syscalls/linux/socket_stream_blocking.h"
 
+#include <poll.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -30,11 +33,11 @@
 #include "absl/time/time.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
-#include "test/util/timer_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -60,6 +63,8 @@ TEST_P(BlockingStreamSocketPairTest, BlockPartialWriteClosed) {
                          &buffer_size, &length),
               SyscallSucceeds());
 
+  // A save interrupts the blocked write.
+  const DisableSave ds;
   int wfd = sockets->first_fd();
   ScopedThread t([wfd, buffer_size]() {
     std::vector<char> buf(2 * buffer_size);
@@ -69,14 +74,26 @@ TEST_P(BlockingStreamSocketPairTest, BlockPartialWriteClosed) {
     // N.B. writes occur in chunks, so we may see less than buffer_size from
     // the first call.
     ASSERT_THAT(write(wfd, buf.data(), buf.size()),
-                SyscallSucceedsWithValue(::testing::Gt(0)));
+                SyscallSucceedsWithValue(::testing::AllOf(
+                    ::testing::Gt(0), ::testing::Lt(buf.size()))));
     ASSERT_THAT(write(wfd, buf.data(), buf.size()),
                 ::testing::AnyOf(SyscallFailsWithErrno(EPIPE),
                                  SyscallFailsWithErrno(ECONNRESET)));
   });
 
-  // Leave time for write to become blocked.
-  absl::SleepFor(absl::Seconds(1));
+  // Wait for the first write to queue data, so that the close ends a partial
+  // write. Without queued data, the close makes the write fail with EPIPE.
+  // On a failure, stop waiting and close the peer, which ends the write; the
+  // write thread cannot exit otherwise.
+  while (true) {
+    int queued;
+    EXPECT_THAT(ioctl(sockets->second_fd(), FIONREAD, &queued),
+                SyscallSucceeds());
+    if (HasFailure() || queued != 0) {
+      break;
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
 
   ASSERT_THAT(close(sockets->release_second_fd()), SyscallSucceeds());
 }
@@ -108,44 +125,41 @@ TEST_P(BlockingStreamSocketPairTest, RecvLessThanBuffer) {
   ASSERT_THAT(write(sockets->first_fd(), sent_data, sizeof(sent_data)),
               SyscallSucceedsWithValue(sizeof(sent_data)));
 
-  char received_data[200] = {};
+  char received_data[200];
   ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), received_data,
                                sizeof(received_data), 0),
               SyscallSucceedsWithValue(sizeof(sent_data)));
 }
 
 // Test that MSG_WAITALL causes recv to block until all requested data is
-// received. Random save can interrupt blocking and cause received data to be
-// returned, even if the amount received is less than the full requested amount.
+// received.
 TEST_P(BlockingStreamSocketPairTest, RecvLessThanBufferWaitAll) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
-  char sent_data[100];
-  RandomizeBuffer(sent_data, sizeof(sent_data));
+  char sent[200];
+  RandomizeBuffer(sent, sizeof(sent));
+  constexpr size_t kFirst = sizeof(sent) / 2;
+  constexpr size_t kSecond = sizeof(sent) - kFirst;
 
-  ASSERT_THAT(write(sockets->first_fd(), sent_data, sizeof(sent_data)),
-              SyscallSucceedsWithValue(sizeof(sent_data)));
+  ASSERT_THAT(write(sockets->first_fd(), sent, kFirst),
+              SyscallSucceedsWithValue(kFirst));
+  // Wait until the first chunk is queued, so that recv finds less than it
+  // wants.
+  struct pollfd pfd = {.fd = sockets->second_fd(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, /*nfds=*/1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
 
-  constexpr auto kDuration = absl::Milliseconds(200);
-  auto before = Now(CLOCK_MONOTONIC);
-
-  const ScopedThread t([&]() {
-    absl::SleepFor(kDuration);
-
-    // Don't let saving after the write interrupt the blocking recv.
-    const DisableSave ds;
-
-    ASSERT_THAT(write(sockets->first_fd(), sent_data, sizeof(sent_data)),
-                SyscallSucceedsWithValue(sizeof(sent_data)));
+  // A save interrupts the blocked recv, which then returns the first chunk.
+  const DisableSave ds;
+  const BlockedThread receiver = StartBlockedThread([&] {
+    char received[sizeof(sent)];
+    ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), received,
+                                 sizeof(received), MSG_WAITALL),
+                SyscallSucceedsWithValue(sizeof(received)));
+    EXPECT_EQ(memcmp(received, sent, sizeof(sent)), 0);
   });
-
-  char received_data[sizeof(sent_data) * 2] = {};
-  ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), received_data,
-                               sizeof(received_data), MSG_WAITALL),
-              SyscallSucceedsWithValue(sizeof(received_data)));
-
-  auto after = Now(CLOCK_MONOTONIC);
-  EXPECT_GE(after - before, kDuration);
+  EXPECT_THAT(write(sockets->first_fd(), sent + kFirst, kSecond),
+              SyscallSucceedsWithValue(kSecond));
 }
 
 TEST_P(BlockingStreamSocketPairTest, SendTimeout) {

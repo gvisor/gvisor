@@ -162,7 +162,8 @@ PosixError DirContains(absl::string_view path,
                        const std::vector<std::string>& expect,
                        const std::vector<std::string>& exclude);
 
-// Same as DirContains, but adds a retry. Suitable for checking a directory
+// Same as DirContains, but retries without a time limit until it succeeds or
+// fails with an error other than ENOENT. Suitable for checking a directory
 // being modified asynchronously.
 PosixError EventuallyDirContains(absl::string_view path,
                                  const std::vector<std::string>& expect,

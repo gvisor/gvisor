@@ -98,6 +98,53 @@ pages contain errors, so always check the actual Linux behavior.
 gVisor uses the [Google Test][googletest] test framework, with a few custom
 matchers and guidelines, described below.
 
+### Don't depend on timing
+
+A test's result must depend only on the order of events, not on how long they
+take. Test threads can stop for seconds when the machine is busy, on Linux and
+in gVisor. A test that waits a fixed time for an event that must happen fails
+when the event is late.
+
+*   When a test waits for an event that must happen, such as data, a
+    connection, a signal, a wakeup or a child's exit, wait without a time limit:
+    pass `kInfiniteTimeout` to `poll`, block in the call, or loop until the
+    condition is true. If the event never happens, the test runner's timeout
+    stops the test, and the log shows which test did not finish.
+*   To run a call that must block in another thread, use `StartBlockedThread`
+    from `test/util/proc_util.h`, not a sleep. For a child process with one
+    thread, use `WaitUntilInterruptibleSleep` with the PID as both arguments.
+    Both wait until `/proc` shows the thread in any interruptible sleep, so make
+    sure that the thread cannot sleep before the call under test. They keep
+    waiting while the thread is stopped, and fail if it has exited.
+*   Use a timeout only when the test expects that nothing happens, for example
+    to check that `poll` returns no events. A late event then makes the test
+    check less, but it cannot make the test fail.
+*   Do not assert an upper limit on how long a call takes, unless that limit is
+    what the test checks. Then give it a large margin.
+*   Use a sleep only when a delay cannot change the result, for example to
+    make a race between two calls more likely when either order is correct.
+
+### Don't initialize output buffers
+
+A test must not initialize a buffer that a system call only writes to: write
+`char buf[N];`, not `char buf[N] = {};`, and do not `memset` it before `read`.
+A test must compare only the bytes that the call reports that it wrote.
+Sanitizers and linters find reads of uninitialized memory, but an initialized
+buffer hides them.
+
+### Keep tests easy to read and to repeat
+
+*   Use a parameterized test for cases that differ only in their inputs. Do not
+    copy the test, loop over the cases, or add a `bool` parameter to a shared
+    function.
+*   Get a size from the kernel when the test depends on it. For example, read
+    the buffer sizes of a socket to send more bytes than they can hold.
+*   Do not leave state in global variables. CI can run a test many times in one
+    process, in any order.
+*   When a test skips a case on gVisor, say in a comment whether gVisor has a
+    bug there. If it does, add a TODO with a link to the issue.
+*   When code is compiled only for some systems, say why in a comment.
+
 ### Syscall matchers
 
 When testing an individual system call, use the following syscall matchers,
