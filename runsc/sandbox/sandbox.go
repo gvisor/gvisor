@@ -1242,6 +1242,16 @@ const sentryExeFD = 3
 
 // LINT.ThenChange(../prewarmer/prewarmer.c)
 
+// cgroupTotalMemory returns cg's memory limit, capped at hostMem since an
+// unlimited cgroup reports a huge value.
+func cgroupTotalMemory(cg cgroup.Cgroup, hostMem uint64) (uint64, error) {
+	memLimit, err := cg.MemoryLimit()
+	if err != nil {
+		return 0, fmt.Errorf("getting memory limit from cgroups: %v", err)
+	}
+	return min(memLimit, hostMem), nil
+}
+
 // createSandboxProcess starts the sandbox as a subprocess by running the "boot"
 // command, passing in the bundle dir.
 func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
@@ -1750,12 +1760,9 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(bootstrapProcs))
 
 	if s.CgroupJSON.Cgroup != nil {
-		memLimit, err := s.CgroupJSON.Cgroup.MemoryLimit()
+		mem, err = cgroupTotalMemory(s.CgroupJSON.Cgroup, mem)
 		if err != nil {
-			return fmt.Errorf("getting memory limit from cgroups: %v", err)
-		}
-		if memLimit < mem {
-			mem = memLimit
+			return err
 		}
 	} else if res := args.Spec.Linux.Resources; res != nil && res.Memory != nil && res.Memory.Limit != nil && *res.Memory.Limit > 0 {
 		mem = min(mem, uint64(*res.Memory.Limit))
@@ -3039,6 +3046,36 @@ func (s *Sandbox) Resume(cid string) error {
 	log.Debugf("Resume sandbox %q", s.ID)
 	if err := s.call(sentryapi.ContMgrResume, nil, nil); err != nil {
 		return fmt.Errorf("resuming container %q: %w", cid, err)
+	}
+	return nil
+}
+
+// UpdateTotalMemory raises the sentry's total memory to the sandbox cgroup's
+// current memory limit, computed as at boot.
+func (s *Sandbox) UpdateTotalMemory() error {
+	if s.CgroupJSON.Cgroup == nil {
+		// The boot total came from the root container's spec, which updates
+		// don't change.
+		return nil
+	}
+	hostMem, err := hostos.TotalSystemMemory()
+	if err != nil {
+		return fmt.Errorf("getting total system memory: %w", err)
+	}
+	mem, err := cgroupTotalMemory(s.CgroupJSON.Cgroup, hostMem)
+	if err != nil {
+		return err
+	}
+	log.Debugf("Sandbox %q: raising total memory to %d", s.ID, mem)
+	args := &sentryapi.RaiseTotalMemoryArgs{TotalMem: mem}
+	if err := s.call(sentryapi.ContMgrRaiseTotalMemory, args, nil); err != nil {
+		// A sandbox started by an older runsc keeps its boot total until restart.
+		var remoteErr urpc.RemoteError
+		if errors.As(err, &remoteErr) && remoteErr.Message == urpc.ErrUnknownMethod.Error() {
+			log.Warningf("Sandbox %q does not support raising its total memory", s.ID)
+			return nil
+		}
+		return fmt.Errorf("raising total memory: %w", err)
 	}
 	return nil
 }

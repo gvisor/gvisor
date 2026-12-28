@@ -890,6 +890,11 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 		}
 	}
 	writeCPUMax("max 100000")
+	if err := os.WriteFile(filepath.Join(cgDir, "memory.max"), []byte("max"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cm := &containerManager{}
+	socketPath := startFakeSentry(t, cm)
 	var cg cgroup.CgroupJSON
 	cgJSON := fmt.Sprintf(`{"cgroupv2": {"mountpoint": %q, "path": "/", "controllers": ["cpu", "cpuset", "io", "memory", "pids", "hugetlb"], "own": [%q]}}`, cgDir, cgDir)
 	if err := json.Unmarshal([]byte(cgJSON), &cg); err != nil {
@@ -907,7 +912,7 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 		ID:      sbID,
 		Spec:    &specs.Spec{Linux: &specs.Linux{Resources: cpuRes(25000)}},
 		Status:  Running,
-		Sandbox: &sandbox.Sandbox{ID: sbID, CgroupJSON: cg, CPULimits: limits, NoRootContainer: true, Creating: true},
+		Sandbox: &sandbox.Sandbox{ID: sbID, CgroupJSON: cg, CPULimits: limits, NoRootContainer: true, Creating: true, ControlSocketPath: socketPath},
 		Saver:   StateFile{RootDir: rootDir, ID: FullID{SandboxID: sbID, ContainerID: sbID}},
 
 		allowWrite: true,
@@ -933,7 +938,7 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 	subID := testutil.RandomContainerID()
 	sub := &Container{
 		ID:      subID,
-		Sandbox: &sandbox.Sandbox{ID: sbID, CgroupJSON: cg, CPULimits: limits, NoRootContainer: true, Creating: true},
+		Sandbox: &sandbox.Sandbox{ID: sbID, CgroupJSON: cg, CPULimits: limits, NoRootContainer: true, Creating: true, ControlSocketPath: socketPath},
 		Saver:   StateFile{RootDir: rootDir, ID: FullID{SandboxID: sbID, ContainerID: subID}},
 	}
 
@@ -974,6 +979,9 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 	}
 	if got, want := readCPUMax(), "75000 100000"; got != want {
 		t.Errorf("cpu.max after update once the first container started = %q, want %q", got, want)
+	}
+	if got := len(cm.memoryTotals()); got != 2 {
+		t.Errorf("RaiseTotalMemory calls = %d, want one per update", got)
 	}
 
 	// Modifying a copy of the metadata loaded before the first container

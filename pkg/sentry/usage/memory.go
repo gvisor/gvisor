@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/bits"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sync"
 )
@@ -460,6 +461,34 @@ var (
 	MaximumTotalMemoryBytes uint64
 )
 
+// totalMemoryBytes, if non-zero, is the total memory reported to the
+// application. It is a single value so that readers racing with
+// RaiseTotalMemoryBytes never see a total that was not set.
+var totalMemoryBytes atomicbitops.Uint64
+
+// SetTotalMemoryBytes sets the total memory reported to the application.
+func SetTotalMemoryBytes(n uint64) {
+	totalMemoryBytes.Store(n)
+}
+
+// RaiseTotalMemoryBytes raises the total memory reported to the application
+// to n. Lower values are ignored, as memory already allocated may exceed them.
+func RaiseTotalMemoryBytes(n uint64) error {
+	for {
+		old := totalMemoryBytes.Load()
+		if old == 0 {
+			return fmt.Errorf("total memory is not set")
+		}
+		if n <= old {
+			return nil
+		}
+		if totalMemoryBytes.CompareAndSwap(old, n) {
+			log.Infof("Total memory raised from %d to %d bytes", old, n)
+			return nil
+		}
+	}
+}
+
 // TotalMemory returns the "total usable memory" available.
 //
 // This number doesn't really have a true value so it's based on the following
@@ -468,7 +497,12 @@ var (
 //
 // memSize should be the platform.Memory size reported by platform.Memory.TotalSize()
 // used is the total memory reported by MemoryLocked.Total()
+//
+// A total set by SetTotalMemoryBytes takes precedence over all of the above.
 func TotalMemory(memSize, used uint64) uint64 {
+	if total := totalMemoryBytes.Load(); total != 0 {
+		return total
+	}
 	if memSize < MinimumTotalMemoryBytes {
 		memSize = MinimumTotalMemoryBytes
 	}

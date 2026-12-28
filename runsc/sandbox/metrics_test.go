@@ -44,6 +44,8 @@ type containerManager struct {
 	requests atomic.Int64
 
 	setNetwork func(*sentryapi.CreateLinksAndRoutesArgs) error
+
+	raiseTotalMemory func(*sentryapi.RaiseTotalMemoryArgs) error
 }
 
 func (cm *containerManager) GetSavings(_ *struct{}, savings *sentryapi.Savings) error {
