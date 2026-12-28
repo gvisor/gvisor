@@ -5018,6 +5018,7 @@ cc_binary(
         "//test/util:logging",
         "//test/util:memory_util",
         "//test/util:posix_error",
+        "//test/util:proc_util",
         "//test/util:save_util",
         "//test/util:socket_util",
         "//test/util:test_main",

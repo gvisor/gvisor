@@ -569,7 +569,7 @@ func (s *sock) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOp
 	if dst.NumBytes() == 0 {
 		return 0, nil
 	}
-	n, _, _, _, _, err := s.nonBlockingRead(ctx, dst, false, false, false)
+	n, _, _, _, _, err := s.nonBlockingRead(ctx, dst, false, false, false, false /* keepError */)
 	if err == syserr.ErrWouldBlock {
 		return int64(n), linuxerr.ErrWouldBlock
 	}
@@ -595,7 +595,7 @@ func (s *sock) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Write
 	case *tcp.Endpoint:
 		s.mu.Lock()
 		s.readWriter.Init(ctx, src)
-		n, err = s.Endpoint.Write(&s.readWriter, tcpip.WriteOptions{})
+		n, err = s.Endpoint.Write(&s.readWriter, tcpip.WriteOptions{KeepError: opts.KeepError})
 		s.mu.Unlock()
 	default:
 		n, err = s.Endpoint.Write(src.Reader(ctx), tcpip.WriteOptions{})
@@ -3174,13 +3174,18 @@ func toLinuxPacketType(pktType tcpip.PacketType) uint8 {
 //
 // +checklocksexclude:s.readMu
 // +checklocksexclude:s.mu
-func (s *sock) nonBlockingRead(ctx context.Context, dst usermem.IOSequence, peek, trunc, senderRequested bool) (int, int, linux.SockAddr, uint32, socket.ControlMessages, *syserr.Error) {
+func (s *sock) nonBlockingRead(
+	ctx context.Context,
+	dst usermem.IOSequence,
+	peek, trunc, senderRequested, keepError bool,
+) (int, int, linux.SockAddr, uint32, socket.ControlMessages, *syserr.Error) {
 	isPacket := s.isPacketBased()
 
 	readOptions := tcpip.ReadOptions{
 		Peek:               peek,
 		NeedRemoteAddr:     senderRequested,
 		NeedLinkPacketInfo: isPacket,
+		KeepError:          keepError,
 	}
 
 	// TCP sockets discard the data if MSG_TRUNC is set.
@@ -3391,12 +3396,15 @@ func (s *sock) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDe
 	trunc := flags&linux.MSG_TRUNC != 0
 	peek := flags&linux.MSG_PEEK != 0
 	dontWait := flags&linux.MSG_DONTWAIT != 0
-	waitAll := flags&linux.MSG_WAITALL != 0
+	// Each peek returns data from the start of the queue, so it cannot continue an
+	// earlier one. A peek returns what is queued, and does not wait for the rest
+	// as Linux does.
+	waitAll := flags&linux.MSG_WAITALL != 0 && !peek
 	if senderRequested && !s.isPacketBased() {
 		// Stream sockets ignore the sender address.
 		senderRequested = false
 	}
-	n, msgFlags, senderAddr, senderAddrLen, controlMessages, err = s.nonBlockingRead(t, dst, peek, trunc, senderRequested)
+	n, msgFlags, senderAddr, senderAddrLen, controlMessages, err = s.nonBlockingRead(t, dst, peek, trunc, senderRequested, false /* keepError */)
 
 	if s.isPacketBased() && err == syserr.ErrClosedForReceive && flags&linux.MSG_DONTWAIT != 0 {
 		// In this situation we should return EAGAIN.
@@ -3422,8 +3430,11 @@ func (s *sock) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDe
 	defer s.EventUnregister(&e)
 
 	for {
-		var rn int
-		rn, msgFlags, senderAddr, senderAddrLen, controlMessages, err = s.nonBlockingRead(t, dst, peek, trunc, senderRequested)
+		rn, rflags, addr, addrLen, cmsgs, err := s.nonBlockingRead(t, dst, peek, trunc, senderRequested, n != 0 /* keepError */)
+		if rn != 0 || n == 0 {
+			// Keep these from the last read that returned data.
+			msgFlags, senderAddr, senderAddrLen, controlMessages = rflags, addr, addrLen, cmsgs
+		}
 		n += rn
 		if err != nil && err != syserr.ErrWouldBlock {
 			// Always stop on errors other than would block as we generally
@@ -3432,13 +3443,18 @@ func (s *sock) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDe
 			if n > 0 {
 				err = nil
 			}
-			return
+			return n, msgFlags, senderAddr, senderAddrLen, controlMessages, err
 		}
 		if err == nil && (s.isPacketBased() || !waitAll || int64(rn) >= dst.NumBytes()) {
 			// We got all the data we need.
-			return
+			return n, msgFlags, senderAddr, senderAddrLen, controlMessages, nil
 		}
-		dst = dst.DropFirst(rn)
+		if rn != 0 {
+			// The event for this data can also be the last one, for example for a
+			// FIN that arrived with the data, so read again before waiting.
+			dst = dst.DropFirst(rn)
+			continue
+		}
 
 		if err := t.BlockWithDeadline(ch, haveDeadline, deadline); err != nil {
 			if n > 0 {
@@ -3481,22 +3497,27 @@ func (s *sock) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags 
 		ControlMessages: s.linuxToNetstackControlMessages(controlMessages),
 	}
 
-	r := src.Reader(t)
 	var (
 		total int64
+		r     usermem.IOSequenceReadWriter
 		entry waiter.Entry
 		ch    <-chan struct{}
 	)
 	for {
-		n, err := s.Endpoint.Write(r, opts)
+		// Write can read more bytes than it sends if another sender takes the
+		// space, so each attempt reads again from the first byte that is not sent.
+		r.Init(t, src)
+		n, err := s.Endpoint.Write(&r, opts)
+		src = src.DropFirst64(n)
 		total += n
+		opts.KeepError = total != 0
 		if flags&linux.MSG_DONTWAIT != 0 {
 			return int(total), syserr.TranslateNetstackError(err)
 		}
 		block := true
 		switch err.(type) {
 		case nil:
-			block = total != src.NumBytes()
+			block = src.NumBytes() != 0
 		case *tcpip.ErrWouldBlock:
 		default:
 			block = false
