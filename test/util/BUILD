@@ -315,8 +315,10 @@ cc_library(
         ":logging",
         ":posix_error",
         ":save_util",
+        ":thread_util",
         "@bazel_tools//tools/cpp/runfiles",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/debugging:symbolize",
         "@com_google_absl//absl/flags:flag",
         "@com_google_absl//absl/flags:parse",
         "@com_google_absl//absl/strings",
@@ -364,9 +366,14 @@ cc_test(
     size = "small",
     srcs = ["test_util_test.cc"],
     deps = select_gtest() + [
+        ":file_descriptor",
+        ":fs_util",
+        ":logging",
         ":posix_error",
         ":test_main",
         ":test_util",
+        ":thread_util",
+        "@com_google_absl//absl/base:core_headers",
     ],
 )
 

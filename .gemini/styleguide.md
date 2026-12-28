@@ -82,6 +82,9 @@ Go unit tests are appropriate for gVisor internals that have no Linux behavior
 to compare against, such as data structures and other self-contained library
 code.
 
+Tests of all kinds must not depend on timing. See the Coding Guidelines in
+`CONTRIBUTING.md`.
+
 When reviewing system call tests:
 
 *   A change that adds support for a system call, or for a new argument or
