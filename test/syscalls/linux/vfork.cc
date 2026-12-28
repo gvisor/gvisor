@@ -39,6 +39,8 @@
 
 ABSL_FLAG(bool, vfork_test_child, false,
           "If true, run the VforkTest child workload.");
+ABSL_FLAG(bool, vfork_test_blocked_child, false,
+          "If true, block until a signal kills this process.");
 
 namespace gvisor {
 namespace testing {
@@ -104,7 +106,8 @@ TEST(VforkTest, ParentStopsUntilChildExits) {
 }
 
 TEST(VforkTest, ParentStopsUntilChildExecves) {
-  ExecveArray const owned_child_argv = {"/proc/self/exe", "--vfork_test_child"};
+  ExecveArray const owned_child_argv = {"/proc/self/exe",
+                                        "--vfork_test_blocked_child"};
   char* const* const child_argv = owned_child_argv.get();
 
   const auto test = [&] {
@@ -116,26 +119,23 @@ TEST(VforkTest, ParentStopsUntilChildExecves) {
       execve(child_argv[0], child_argv, /* envp = */ nullptr);
       _exit(errno);
     }
-    // Don't attempt save/restore until after recording end_time,
-    // since the test expects an upper bound on the time spent
-    // stopped.
-    int saved_errno = errno;
-    const int64_t end = MonotonicNow();
-    errno = saved_errno;
     TEST_PCHECK_MSG(pid > 0, "vfork failed");
     MaybeSave();
 
-    absl::Duration dur = absl::Nanoseconds(end - start);
+    const int64_t end = MonotonicNow();
 
-    // The parent should resume execution after execve, but before
-    // the post-execve test child exits.
-    TEST_CHECK(dur >= kChildDelay);
-    TEST_CHECK(dur <= 2 * kChildDelay);
-
+    // The post-execve child exits only when it is killed here. If the parent
+    // does not resume until the child exits, the test hangs.
+    TEST_PCHECK(kill(pid, SIGKILL) == 0);
     int status = 0;
     TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0));
-    TEST_CHECK(WIFEXITED(status));
-    TEST_CHECK(WEXITSTATUS(status) == kChildExitCode);
+    TEST_CHECK(WIFSIGNALED(status));
+    TEST_CHECK(WTERMSIG(status) == SIGKILL);
+
+    absl::Duration dur = absl::Nanoseconds(end - start);
+
+    // The parent should not resume execution before execve.
+    TEST_CHECK(dur >= kChildDelay);
   };
 
   EXPECT_THAT(InForkedProcess(test), IsPosixErrorOkAndHolds(0));
@@ -260,6 +260,11 @@ int main(int argc, char** argv) {
 
   if (absl::GetFlag(FLAGS_vfork_test_child)) {
     return gvisor::testing::RunChild();
+  }
+  if (absl::GetFlag(FLAGS_vfork_test_blocked_child)) {
+    while (true) {
+      pause();
+    }
   }
 
   return gvisor::testing::RunAllTests();
