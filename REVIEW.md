@@ -87,7 +87,7 @@ Audit against [`SECURITY.md`](SECURITY.md) (attacker prerequisites: `Remote`, `S
 2. **Hardening checklist:**
    - *Host syscalls & seccomp:* Flag new host syscalls, widened seccomp filters, added capabilities, or missing `O_NOFOLLOW`/`O_PATH`/`O_CLOEXEC`/`O_NOCTTY`/`RESOLVE_*`.
    - *Host FD & mapping lifecycle:* Verify validation, error-path `unix.Close`, and pinning across unlocked I/O.
-   - *Path traversal & symlinks:* Require FD-anchored (`openat` + `O_NOFOLLOW`) traversal without following untrusted symlinks or `..`.
+   - *Path traversal & symlinks:* Require FD-anchored (`openat` + `O_NOFOLLOW`) traversal without following untrusted symlinks or `..`, or `os.Root` where symlinks that stay in the directory are harmless (`g3doc/style.md`).
    - *Integer overflow & allocation bounds:* Check untrusted lengths, offsets, and `PageRoundUp` before arithmetic or allocation.
    - *Sentry `panic()` audit:* No new `panic(...)` reachable by untrusted syscalls, packets, or in-sandbox races.
 

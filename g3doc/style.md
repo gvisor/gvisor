@@ -65,6 +65,29 @@ cases, it may make sense for the wrapper to check the returns.
 As an exception, leave an unused result from `testing.T.Run` unassigned: subtest
 failures already propagate to the parent test.
 
+### File descriptors
+
+Prefer the standard library to raw file descriptors:
+
+*   Own a descriptor with an [`*os.File`][os_file]. It refuses to be used after
+    `Close`. A raw descriptor is only a number, which can refer to another file
+    by then.
+*   Use [`os.Root`][os_root] for paths in a directory that somebody else can
+    change, such as a shared volume. It follows symlinks that stay in the
+    directory, and fails for absolute symlinks and for symlinks that lead out.
+    If no symlink is acceptable, use `openat2(2)` with `RESOLVE_NO_SYMLINKS`.
+
+Use `golang.org/x/sys/unix` for what the standard library cannot do, such as
+mount system calls. If package `os` has a similar function, say in a comment why
+it is not enough. For example, `os.Root` cannot pass a directory that the
+process can search but not read. Set `O_CLOEXEC`, which package `os` does for
+you, and pass a new descriptor to `os.NewFile` immediately.
+
+In the Sentry, do not open files with package `os`, because that can start the
+`netpoller`, which
+[the Sentry may not run](../CONTRIBUTING.md#coding-guidelines). Use
+`golang.org/x/sys/unix`, and `fd.FD` from `pkg/fd` as the owner.
+
 ### Formatting verbs
 
 Built-in types should use their associated verbs (e.g. %d for integral types),
@@ -97,4 +120,6 @@ guidelines described for tests.
 
 [cppstyle]: https://google.github.io/styleguide/cppguide.html
 [gostyle]: https://github.com/golang/go/wiki/CodeReviewComments
+[os_file]: https://pkg.go.dev/os#File
+[os_root]: https://pkg.go.dev/os#Root
 [effective_go]: https://golang.org/doc/effective_go.html
