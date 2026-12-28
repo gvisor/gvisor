@@ -3140,6 +3140,129 @@ TEST_P(SimpleTcpSocketTest, SmallSegmentsQueuedWhileNotReading) {
   }
 }
 
+// The parameter is the value of IPV6_V6ONLY on the new listener.
+class TcpTimeWaitNewListenerTest : public ::testing::TestWithParam<bool> {};
+
+// Listens on the wildcard IPv6 address and the port, which is in network byte
+// order.
+PosixErrorOr<FileDescriptor> ListenOnPort(in_port_t port, bool v6only) {
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor fd,
+                         Socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP));
+  const int only = v6only;
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      setsockopt(fd.get(), IPPROTO_IPV6, IPV6_V6ONLY, &only, sizeof(only)));
+  RETURN_ERROR_IF_SYSCALL_FAIL(setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                                          &kSockOptOn, sizeof(kSockOptOn)));
+  const sockaddr_in6 addr = {.sin6_family = AF_INET6, .sin6_port = port};
+  RETURN_ERROR_IF_SYSCALL_FAIL(bind(fd.get(), AsSockAddr(&addr), sizeof(addr)));
+  RETURN_ERROR_IF_SYSCALL_FAIL(listen(fd.get(), /*backlog=*/5));
+  return fd;
+}
+
+// Tests a connection from the address and port of a connection in TIME-WAIT,
+// whose listener was replaced.
+TEST_P(TcpTimeWaitNewListenerTest, ReconnectOverIPv4) {
+  FileDescriptor old_listener =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenOnPort(/*port=*/0, /*v6only=*/false));
+  sockaddr_in6 bound;
+  socklen_t len = sizeof(bound);
+  ASSERT_THAT(getsockname(old_listener.get(), AsSockAddr(&bound), &len),
+              SyscallSucceeds());
+  const sockaddr_in server_addr = {
+      .sin_family = AF_INET,
+      .sin_port = bound.sin6_port,
+      .sin_addr = {.s_addr = htonl(INADDR_LOOPBACK)},
+  };
+
+  FileDescriptor old_client =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  ASSERT_THAT(setsockopt(old_client.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(connect)(old_client.get(), AsSockAddr(&server_addr),
+                                  sizeof(server_addr)),
+              SyscallSucceeds());
+  sockaddr_in client_addr;
+  len = sizeof(client_addr);
+  ASSERT_THAT(getsockname(old_client.get(), AsSockAddr(&client_addr), &len),
+              SyscallSucceeds());
+  FileDescriptor old_server = ASSERT_NO_ERRNO_AND_VALUE(
+      Accept(old_listener.get(), /*addr=*/nullptr, /*addrlen=*/nullptr));
+
+  // The server closes first. Its read returns 0 only after the FIN of the
+  // client arrived, so it is in TIME-WAIT then.
+  char c;
+  ASSERT_THAT(shutdown(old_server.get(), SHUT_WR), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(read)(old_client.get(), &c, sizeof(c)),
+              SyscallSucceedsWithValue(0));
+  ASSERT_THAT(shutdown(old_client.get(), SHUT_WR), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(read)(old_server.get(), &c, sizeof(c)),
+              SyscallSucceedsWithValue(0));
+  ASSERT_THAT(close(old_server.release()), SyscallSucceeds());
+  ASSERT_THAT(close(old_listener.release()), SyscallSucceeds());
+
+  // The client has its address and port until the last ACK arrives.
+  tcp_info info;
+  while (true) {
+    len = sizeof(info);
+    ASSERT_THAT(
+        getsockopt(old_client.get(), IPPROTO_TCP, TCP_INFO, &info, &len),
+        SyscallSucceeds());
+    if (info.tcpi_state == TCP_CLOSE) {
+      break;
+    }
+    ASSERT_EQ(info.tcpi_state, TCP_LAST_ACK);
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  ASSERT_THAT(close(old_client.release()), SyscallSucceeds());
+
+  const bool v6only = GetParam();
+  const FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(ListenOnPort(server_addr.sin_port, v6only));
+  const FileDescriptor client = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+  ASSERT_THAT(setsockopt(client.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(client.get(), AsSockAddr(&client_addr), sizeof(client_addr)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      connect(client.get(), AsSockAddr(&server_addr), sizeof(server_addr)),
+      SyscallFailsWithErrno(EINPROGRESS));
+
+  if (!v6only) {
+    pollfd client_pfd = {.fd = client.get(), .events = POLLOUT};
+    ASSERT_THAT(RetryEINTR(poll)(&client_pfd, /*nfds=*/1, /*timeout=*/-1),
+                SyscallSucceedsWithValue(1));
+    int err;
+    len = sizeof(err);
+    ASSERT_THAT(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &err, &len),
+                SyscallSucceeds());
+    ASSERT_EQ(err, 0) << strerror(err);
+    ASSERT_NO_ERRNO_AND_VALUE(
+        Accept(listener.get(), /*addr=*/nullptr, /*addrlen=*/nullptr));
+    return;
+  }
+
+  // Linux answers the SYN with an ACK. The client answers that with a RST,
+  // which ends the old connection, so the next SYN is refused. gVisor ignores a
+  // RST in TIME-WAIT, as Linux does if net.ipv4.tcp_rfc1337 is set, and does
+  // not answer the SYN. The client then sends it again.
+  do {
+    absl::SleepFor(absl::Milliseconds(10));
+    len = sizeof(info);
+    ASSERT_THAT(getsockopt(client.get(), IPPROTO_TCP, TCP_INFO, &info, &len),
+                SyscallSucceeds());
+  } while (info.tcpi_state == TCP_SYN_SENT && info.tcpi_total_retrans == 0);
+  EXPECT_NE(info.tcpi_state, TCP_ESTABLISHED);
+  pollfd pfd = {.fd = listener.get(), .events = POLLIN};
+  EXPECT_THAT(RetryEINTR(poll)(&pfd, /*nfds=*/1, /*timeout=*/0),
+              SyscallSucceedsWithValue(0));
+}
+
+INSTANTIATE_TEST_SUITE_P(AllValues, TcpTimeWaitNewListenerTest,
+                         ::testing::Bool());
+
 INSTANTIATE_TEST_SUITE_P(AllInetTests, SimpleTcpSocketTest,
                          ::testing::Values(AF_INET, AF_INET6));
 
