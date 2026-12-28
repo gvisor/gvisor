@@ -13,9 +13,9 @@ def _go_marshal_impl(ctx):
     args.append("-output_test_unconditional=%s" % output_test_unconditional.path)
 
     if ctx.attr.debug:
-        args += ["-debug"]
+        args.append("-debug")
 
-    args += ["--"]
+    args.append("--")
     for src in ctx.attr.srcs:
         args += [f.path for f in src.files.to_list()]
     ctx.actions.run(
