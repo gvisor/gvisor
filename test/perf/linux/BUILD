@@ -246,6 +246,21 @@ cc_binary(
 )
 
 cc_binary(
+    name = "timerfd_benchmark",
+    testonly = 1,
+    srcs = [
+        "timerfd_benchmark.cc",
+    ],
+    deps = select_gtest() + [
+        gbenchmark,
+        "//test/util:file_descriptor",
+        "//test/util:posix_error",
+        "//test/util:test_main",
+        "//test/util:test_util",
+    ],
+)
+
+cc_binary(
     name = "epoll_benchmark",
     testonly = 1,
     srcs = [
