@@ -1308,6 +1308,13 @@ type dentry struct {
 	// +checklocks:childrenMu
 	childrenSet map[string]struct{} `state:"nosave"`
 
+	// nameMax is the directory's filename length limit, or zero if unknown.
+	//
+	// +checklocks:childrenMu
+	nameMax uint16 `state:"nosave"`
+	// +checklocks:childrenMu
+	nameMaxChecked bool `state:"nosave"`
+
 	// forMountpoint marks directories that were created for mount points during
 	// container startup. This is used during restore, in case these mount points
 	// need to be recreated.

@@ -250,7 +250,7 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp resolvingPath, d *dentr
 //
 // +checklocks:parent.opMu
 func (fs *filesystem) getChildLocked(ctx context.Context, parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
-	if child, err := parent.getCachedChildLocked(name); child != nil || err != nil {
+	if child, err := parent.getCachedChildLocked(ctx, name); child != nil || err != nil {
 		return child, err
 	}
 	// We don't need to check for race here because parent.opMu is held for
@@ -321,7 +321,7 @@ func (fs *filesystem) getRemoteChildLocked(ctx context.Context, parent *dentry, 
 //
 // +checklocksread:parent.opMu
 func (fs *filesystem) getChildAndWalkPathLocked(ctx context.Context, parent *dentry, rp resolvingPath, ds **[]*dentry) (*dentry, error) {
-	if child, err := parent.getCachedChildLocked(rp.Component()); child != nil || err != nil {
+	if child, err := parent.getCachedChildLocked(ctx, rp.Component()); child != nil || err != nil {
 		return child, err
 	}
 	// dentry.inode.getRemoteChildAndWalkPathLocked already handles dentry caching.
@@ -339,7 +339,7 @@ func (fs *filesystem) getChildAndWalkPathLocked(ctx context.Context, parent *den
 //   - d and the dentry at name have been revalidated.
 //
 // +checklocksread:d.opMu
-func (d *dentry) getCachedChildLocked(name string) (*dentry, error) {
+func (d *dentry) getCachedChildLocked(ctx context.Context, name string) (*dentry, error) {
 	if len(name) > MaxFilenameLen {
 		return nil, linuxerr.ENAMETOOLONG
 	}
@@ -352,13 +352,25 @@ func (d *dentry) getCachedChildLocked(name string) (*dentry, error) {
 		return child, nil
 	}
 
-	// For long names, let the host distinguish ENAMETOOLONG from ENOENT.
-	// A directory listing alone can't tell us the filesystem's name limit.
-	if d.childrenSet != nil && len(name) <= linux.NAME_MAX {
-		if _, ok := d.childrenSet[name]; !ok {
-			return nil, linuxerr.ENOENT
+	if d.childrenSet == nil {
+		return nil, nil
+	}
+	if _, ok := d.childrenSet[name]; ok {
+		return nil, nil
+	}
+
+	// A directory listing can't distinguish a missing name from one that's
+	// too long. Only query the directory's limit on the first such miss.
+	if !d.nameMaxChecked {
+		d.nameMaxChecked = true
+		if st, err := d.inode.statfs(ctx); err == nil {
+			d.nameMax = uint16(min(st.NameLength, MaxFilenameLen))
 		}
 	}
+	if len(name) <= int(d.nameMax) {
+		return nil, linuxerr.ENOENT
+	}
+	// Let the host decide if the limit is unknown or the name exceeds it.
 	return nil, nil
 }
 
@@ -670,7 +682,7 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 	// deletion is allowed.
 	var child *dentry
 	if parent.inode.mode.Load()&linux.ModeSticky == 0 {
-		child, err = parent.getCachedChildLocked(name)
+		child, err = parent.getCachedChildLocked(ctx, name)
 		if err != nil {
 			return err
 		}

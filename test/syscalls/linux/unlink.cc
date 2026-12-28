@@ -15,7 +15,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
-#include <linux/limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -125,8 +124,12 @@ TEST(UnlinkTest, ParentDegradedPermissions) {
 
   // A cached directory listing must not turn an overlong name into ENOENT.
   ASSERT_NO_ERRNO(ListDir(dir.path(), /*skipdots=*/true));
-  const std::string too_long =
-      JoinPath(dir.path(), std::string(NAME_MAX + 1, 'x'));
+  const long name_max = pathconf(dir.path().c_str(), _PC_NAME_MAX);
+  ASSERT_GT(name_max, 0);
+  const std::string at_limit = JoinPath(dir.path(), std::string(name_max, 'x'));
+  EXPECT_THAT(unlink(at_limit.c_str()), SyscallFailsWithErrno(ENOENT));
+  EXPECT_THAT(rmdir(at_limit.c_str()), SyscallFailsWithErrno(ENOENT));
+  const std::string too_long = at_limit + 'x';
   EXPECT_THAT(unlink(too_long.c_str()), SyscallFailsWithErrno(ENAMETOOLONG));
   EXPECT_THAT(rmdir(too_long.c_str()), SyscallFailsWithErrno(ENAMETOOLONG));
   ASSERT_THAT(chmod(dir.path().c_str(), 0700), SyscallSucceeds());
