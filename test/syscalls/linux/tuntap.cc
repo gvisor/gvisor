@@ -1366,5 +1366,96 @@ TEST_F(TuntapTest, SaveRestorePreservesAddressesAndPendingPackets) {
   }
 }
 
+// Test that a datagram that matches the 4-tuple of a socket bound to another
+// device reaches a less specific socket.
+TEST_F(TuntapTest, DatagramSkipsSocketBoundToOtherDevice) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  // Both devices have the same address.
+  const auto tun0 = ASSERT_NO_ERRNO_AND_VALUE(OpenAndAttachTunTap(
+      "tun0", kTapIPAddr, false /* tap */, true /* no_pi */));
+  const auto tun1 = ASSERT_NO_ERRNO_AND_VALUE(OpenAndAttachTunTap(
+      "tun1", kTapIPAddr, false /* tap */, true /* no_pi */));
+
+  constexpr uint16_t kPort = 5000;
+  constexpr uint16_t kPeerPort = 6000;
+  const sockaddr_in local = {.sin_family = AF_INET,
+                             .sin_port = htons(kPort),
+                             .sin_addr = {.s_addr = kTapIPAddr}};
+  const sockaddr_in wildcard = {.sin_family = AF_INET,
+                                .sin_port = htons(kPort),
+                                .sin_addr = {.s_addr = htonl(INADDR_ANY)}};
+  const sockaddr_in peer = {.sin_family = AF_INET,
+                            .sin_port = htons(kPeerPort),
+                            .sin_addr = {.s_addr = kTapPeerIPAddr}};
+
+  const FileDescriptor wildcard_sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+  ASSERT_THAT(setsockopt(wildcard_sock.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(wildcard_sock.get(), AsSockAddr(&wildcard), sizeof(wildcard)),
+      SyscallSucceeds());
+
+  // The connected socket is bound to tun1, and the datagram arrives on tun0.
+  const FileDescriptor connected_sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+  ASSERT_THAT(setsockopt(connected_sock.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(connected_sock.get(), SOL_SOCKET, SO_BINDTODEVICE,
+                         "tun1", strlen("tun1") + 1),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(connected_sock.get(), AsSockAddr(&local), sizeof(local)),
+              SyscallSucceeds());
+  ASSERT_THAT(connect(connected_sock.get(), AsSockAddr(&peer), sizeof(peer)),
+              SyscallSucceeds());
+
+  // This socket gets a second datagram, which the kernel delivers after the
+  // first one.
+  constexpr uint16_t kLastPort = 5001;
+  const sockaddr_in last = {.sin_family = AF_INET,
+                            .sin_port = htons(kLastPort),
+                            .sin_addr = {.s_addr = htonl(INADDR_ANY)}};
+  const FileDescriptor last_sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+  ASSERT_THAT(bind(last_sock.get(), AsSockAddr(&last), sizeof(last)),
+              SyscallSucceeds());
+
+  for (const uint16_t port : {kPort, kLastPort}) {
+    struct {
+      iphdr ip;
+      udphdr udp;
+      char payload;
+    } packet = {};
+    packet.ip.ihl = sizeof(packet.ip) / 4;
+    packet.ip.version = 4;
+    packet.ip.tot_len = htons(sizeof(packet));
+    packet.ip.ttl = 64;
+    packet.ip.protocol = IPPROTO_UDP;
+    packet.ip.saddr = kTapPeerIPAddr;
+    packet.ip.daddr = kTapIPAddr;
+    packet.ip.check = IPChecksum(packet.ip);
+    packet.udp.source = htons(kPeerPort);
+    packet.udp.dest = htons(port);
+    packet.udp.len = htons(sizeof(packet.udp) + sizeof(packet.payload));
+    packet.payload = 'a';
+    packet.udp.check = UDPChecksum(packet.ip, packet.udp, &packet.payload,
+                                   sizeof(packet.payload));
+    ASSERT_THAT(write(tun0.fd.get(), &packet, sizeof(packet)),
+                SyscallSucceedsWithValue(sizeof(packet)));
+  }
+
+  char buf;
+  ASSERT_THAT(RetryEINTR(recv)(last_sock.get(), &buf, sizeof(buf), /*flags=*/0),
+              SyscallSucceedsWithValue(sizeof(buf)));
+  ASSERT_THAT(recv(wildcard_sock.get(), &buf, sizeof(buf), MSG_DONTWAIT),
+              SyscallSucceedsWithValue(sizeof(buf)));
+  EXPECT_EQ(buf, 'a');
+  EXPECT_THAT(recv(connected_sock.get(), &buf, sizeof(buf), MSG_DONTWAIT),
+              SyscallFailsWithErrno(EAGAIN));
+}
+
 }  // namespace testing
 }  // namespace gvisor

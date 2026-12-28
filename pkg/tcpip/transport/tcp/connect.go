@@ -19,7 +19,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"net/netip"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/sync"
@@ -1170,21 +1169,28 @@ func (e *Endpoint) transitionToStateCloseLocked() {
 	e.setEndpointState(StateClose)
 }
 
+// findEndpoint returns the endpoint that the demuxer selects for a segment that
+// arrives like s and has the given ID, or nil if there is none.
+//
+// The protocol is that of the packet, because an endpoint is registered for
+// each protocol that it accepts. The protocol of the endpoint that has s says
+// less: a dual-stack endpoint also gets IPv4 packets.
+func (e *Endpoint) findEndpoint(s *segment, id stack.TransportEndpointID) *Endpoint {
+	ep := e.stack.FindTransportEndpoint(s.pkt.NetworkProtocolNumber, ProtocolNumber, id, s.pkt.NICID)
+	if ep == nil {
+		return nil
+	}
+	return ep.(*Endpoint)
+}
+
 // tryDeliverSegmentFromClosedEndpoint attempts to deliver the parsed
 // segment to any other endpoint other than the current one. This is called
 // only when the endpoint is in StateClose and we want to deliver the segment
 // to any other listening endpoint. We reply with RST if we cannot find one.
 func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
-	ep := e.stack.FindTransportEndpoint(e.NetProto, e.TransProto, e.TransportEndpointInfo.ID, s.pkt.NICID)
-	if ep == nil && e.NetProto == header.IPv6ProtocolNumber && e.TransportEndpointInfo.ID.Local.Addr().Unmap().Is4() {
-		// Dual-stack socket, try IPv4.
-		ep = e.stack.FindTransportEndpoint(
-			header.IPv4ProtocolNumber,
-			e.TransProto,
-			e.TransportEndpointInfo.ID,
-			s.pkt.NICID,
-		)
-	}
+	// The ID of a listener is not specific enough: another listener can have
+	// the local address of the segment.
+	ep := e.findEndpoint(s, s.id)
 	if ep == nil {
 		if !s.flags.Contains(header.TCPFlagRst) {
 			replyWithReset(e.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
@@ -1196,7 +1202,7 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
 		panic(fmt.Sprintf("current endpoint not removed from demuxer, enqueuing segments to itself, endpoint in state %v", e.EndpointState()))
 	}
 
-	if ep := ep.(*Endpoint); ep.enqueueSegment(s) {
+	if ep.enqueueSegment(s) {
 		ep.notifyProcessor()
 	}
 }
@@ -1524,34 +1530,19 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
 		}
 		extTW, newSyn := e.rcv.handleTimeWaitSegment(s)
 		if newSyn {
-			info := e.TransportEndpointInfo
-			newID := info.ID
-			newID.Remote = netip.AddrPort{}
-			netProtos := []tcpip.NetworkProtocolNumber{info.NetProto}
-			// If the local address is an IPv4 address then also
-			// look for IPv6 dual stack endpoints that might be
-			// listening on the local address.
-			if newID.Local.Addr().Unmap().Is4() {
-				netProtos = []tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber, header.IPv6ProtocolNumber}
-			}
-			for _, netProto := range netProtos {
-				if listenEP := e.stack.FindTransportEndpoint(netProto, info.TransProto, newID, s.pkt.NICID); listenEP != nil {
-					tcpEP := listenEP.(*Endpoint)
-					if EndpointState(tcpEP.State()) == StateListen {
-						reuseTW = func() {
-							// enqueueSegment takes its own reference on
-							// success, so drop ours regardless of outcome.
-							defer s.DecRef()
-							if !tcpEP.enqueueSegment(s) {
-								return
-							}
-							tcpEP.notifyProcessor()
-						}
-						// We explicitly do not DecRef the segment as it's still valid and
-						// being reflected to a listening endpoint.
-						return false, reuseTW
-					}
+			// Leave out the remote address, because e itself has the full ID. This
+			// tells whether there is a listener, but not which one gets the
+			// segment: listeners that share a port are selected by the full ID.
+			listenerID := stack.TransportEndpointID{Local: s.id.Local}
+			if listener := e.findEndpoint(s, listenerID); listener != nil && listener.EndpointState() == StateListen {
+				// The caller closes e before it calls this.
+				reuseTW = func() {
+					defer s.DecRef()
+					e.tryDeliverSegmentFromClosedEndpoint(s)
 				}
+				// We explicitly do not DecRef the segment as it's still valid and
+				// being reflected to a listening endpoint.
+				return false, reuseTW
 			}
 		}
 		if extTW {

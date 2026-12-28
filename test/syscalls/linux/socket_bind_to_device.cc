@@ -39,6 +39,7 @@
 #include "test/syscalls/linux/ip_socket_test_util.h"
 #include "test/syscalls/linux/socket_bind_to_device_util.h"
 #include "test/util/capability_util.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
@@ -309,6 +310,38 @@ TEST_P(BindToDeviceTest, GetsockoptDevice) {
       EXPECT_EQ(name_buffer_size, i);
     }
   }
+}
+
+TEST(BindToDeviceListenTest, AcceptedSocketHasDeviceSetAfterListen) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+
+  const FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  sockaddr_storage addr = InetLoopbackAddr(AF_INET);
+  socklen_t addrlen = sizeof(sockaddr_in);
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), addrlen),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), /*backlog=*/1), SyscallSucceeds());
+  constexpr char kDevice[] = "lo";
+  ASSERT_THAT(setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, kDevice,
+                         sizeof(kDevice)),
+              SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &addrlen),
+              SyscallSucceeds());
+
+  const FileDescriptor client =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  ASSERT_THAT(connect(client.get(), AsSockAddr(&addr), addrlen),
+              SyscallSucceeds());
+  const FileDescriptor accepted =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener.get(), nullptr, nullptr));
+  char device[IFNAMSIZ];
+  socklen_t device_len = sizeof(device);
+  ASSERT_THAT(getsockopt(accepted.get(), SOL_SOCKET, SO_BINDTODEVICE, device,
+                         &device_len),
+              SyscallSucceeds());
+  ASSERT_EQ(device_len, sizeof(kDevice));
+  EXPECT_STREQ(device, kDevice);
 }
 
 INSTANTIATE_TEST_SUITE_P(BindToDeviceTest, BindToDeviceTest,

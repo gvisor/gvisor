@@ -52,6 +52,11 @@ type SocketOptionsHandler interface {
 	// HasNIC is invoked to check if the NIC is valid for SO_BINDTODEVICE.
 	HasNIC(v int32) bool
 
+	// OnSetBindToDevice is invoked by SO_BINDTODEVICE. The handler either
+	// commits the device by invoking set once while holding any locks needed for
+	// atomic publication, or returns an error.
+	OnSetBindToDevice(v int32, set func(int32)) Error
+
 	// OnSetSendBufferSize is invoked when the send buffer size for an endpoint is
 	// changed. The handler is invoked with the new value for the socket send
 	// buffer size. It also returns the newly set value.
@@ -108,6 +113,12 @@ func (*DefaultSocketOptionsHandler) UpdateLastError(Error) {}
 // HasNIC implements SocketOptionsHandler.HasNIC.
 func (*DefaultSocketOptionsHandler) HasNIC(int32) bool {
 	return false
+}
+
+// OnSetBindToDevice implements SocketOptionsHandler.OnSetBindToDevice.
+func (*DefaultSocketOptionsHandler) OnSetBindToDevice(v int32, set func(int32)) Error {
+	set(v)
+	return nil
 }
 
 // OnSetSendBufferSize implements SocketOptionsHandler.OnSetSendBufferSize.
@@ -754,8 +765,14 @@ func (so *SocketOptions) SetBindToDevice(bindToDevice int32) Error {
 		return &ErrUnknownDevice{}
 	}
 
+	return so.handler.OnSetBindToDevice(bindToDevice, so.SetBindToDeviceNoNotify)
+}
+
+// SetBindToDeviceNoNotify sets value for SO_BINDTODEVICE option without
+// notifying the owning endpoint. The caller makes sure that the device agrees
+// with the port reservation and the registration of the endpoint.
+func (so *SocketOptions) SetBindToDeviceNoNotify(bindToDevice int32) {
 	so.bindToDevice.Store(bindToDevice)
-	return nil
 }
 
 // GetSendBufferSize gets value for SO_SNDBUF option.
