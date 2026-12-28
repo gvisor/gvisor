@@ -28,18 +28,10 @@ declare_mutex(
     prefix = "inode",
 )
 
-declare_mutex(
-    name = "open_mutex",
-    out = "open_mutex.go",
-    package = "pipe",
-    prefix = "open",
-)
-
 go_library(
     name = "pipe",
     srcs = [
         "inode_mutex.go",
-        "open_mutex.go",
         "pipe.go",
         "pipe_mutex.go",
         "pipe_unsafe.go",

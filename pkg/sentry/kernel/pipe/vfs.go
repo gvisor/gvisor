@@ -85,14 +85,25 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 	}
 
 	nonblocking := statusFlags&linux.O_NONBLOCK != 0
-	if vp.pipe.isNamed && writable && !readable && nonblocking && !vp.pipe.HasReaders() {
-		// A failed open must neither wake readers nor advance their writer
-		// generation.
-		return nil, linuxerr.ENXIO
+	needReader := vp.pipe.isNamed && writable && !readable && nonblocking
+	if needReader {
+		// Join the pipe before creating the file, because dropping a file tells
+		// inotify watchers that it was closed. Check for a reader first, because
+		// wOpen may have to wait for a splice.
+		if !vp.pipe.HasReaders() {
+			return nil, linuxerr.ENXIO
+		}
+		if _, hasReader := vp.pipe.wOpen(true /* needReader */); !hasReader {
+			return nil, linuxerr.ENXIO
+		}
 	}
 
 	fd, err := vp.newFD(mnt, vfsd, statusFlags, locks, auth.CredentialsFromContext(ctx))
 	if err != nil {
+		if needReader {
+			vp.pipe.wClose()
+			vp.pipe.queue.Notify(waiter.ReadableEvents | waiter.EventHUp)
+		}
 		return nil, err
 	}
 
@@ -106,7 +117,6 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 	// FIFO for read and write will succeed both in blocking and nonblocking
 	// mode. POSIX leaves this behavior undefined. This can be used to open a
 	// FIFO for writing while there are no readers available." - fifo(7)
-	var openErr error
 	switch {
 	case readable && writable:
 		vp.pipe.rOpen()
@@ -122,30 +132,27 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 		// writer, we have to wait for a writer to open the other end.
 		if vp.pipe.isNamed && !nonblocking && !hasWriter &&
 			!vp.pipe.waitForPeer(ctx, &vp.pipe.readers, &vp.pipe.writerGeneration, generation) {
-			openErr = linuxerr.EINTR
+			fd.openFailed = true
+			fd.vfsfd.DecRef(ctx)
+			return nil, linuxerr.EINTR
 		}
 
+	case needReader:
+		// This end was opened above.
+
 	case writable:
-		totalReaders, hasReader := vp.pipe.wOpen(vp.pipe.isNamed && nonblocking /* needReader */)
-		if !vp.pipe.isNamed || hasReader {
-			break
-		}
-		if nonblocking {
-			// The reader that was there has just left.
-			openErr = linuxerr.ENXIO
-		} else if !vp.pipe.waitForPeer(ctx, &vp.pipe.writers, &vp.pipe.totalReaders, totalReaders) {
-			openErr = linuxerr.EINTR
+		totalReaders, hasReader := vp.pipe.wOpen(false /* needReader */)
+		if vp.pipe.isNamed && !hasReader &&
+			!vp.pipe.waitForPeer(ctx, &vp.pipe.writers, &vp.pipe.totalReaders, totalReaders) {
+			fd.openFailed = true
+			fd.vfsfd.DecRef(ctx)
+			return nil, linuxerr.EINTR
 		}
 
 	default:
 		panic("invalid pipe flags: must be readable, writable, or both")
 	}
 
-	if openErr != nil {
-		fd.openFailed = true
-		fd.vfsfd.DecRef(ctx)
-		return nil, openErr
-	}
 	return &fd.vfsfd, nil
 }
 
@@ -185,8 +192,8 @@ type VFSPipeFD struct {
 	// is unchanged. Immutable after open.
 	initialWriters int32
 
-	// openFailed is set if the open failed and left the pipe without this end.
-	// Release then has nothing to close and, with no peer, nobody to notify.
+	// openFailed is set if the open was interrupted. This end has then already
+	// left the pipe, and Release has nothing to do.
 	openFailed bool `state:"nosave"`
 
 	// lastAddr is the last hostarch.Addr at which a call to a

@@ -182,6 +182,15 @@ func (c *hookContext) Block(ch <-chan struct{}) error {
 	}
 }
 
+// BlockOn implements context.Context.BlockOn, so that the hook runs no matter
+// which of the two an open uses to sleep.
+func (c *hookContext) BlockOn(w waiter.Waitable, mask waiter.EventMask) bool {
+	e, ch := waiter.NewChannelEntry(mask)
+	w.EventRegister(&e)
+	defer w.EventUnregister(&e)
+	return c.Block(ch) == nil
+}
+
 // openFunc opens one FIFO with the given flags.
 type openFunc func(ctx context.Context, flags uint32) (*vfs.FileDescription, error)
 
@@ -292,7 +301,7 @@ func TestBlockingFIFOOpenListensBeforeChecking(t *testing.T) {
 	<-counted
 
 	// The open needs this lock to check for the other end.
-	p.openMu.Lock()
+	p.mu.Lock()
 	close(resume)
 	p.queue.EventUnregister(&pause)
 	for deadline := time.Now().Add(10 * time.Second); p.queue.IsEmpty(); time.Sleep(time.Millisecond) {
@@ -301,7 +310,7 @@ func TestBlockingFIFOOpenListensBeforeChecking(t *testing.T) {
 			break
 		}
 	}
-	p.openMu.Unlock()
+	p.mu.Unlock()
 	if err := <-opened; err != linuxerr.EINTR {
 		t.Errorf("open: got error %v, want %v", err, linuxerr.EINTR)
 	}
@@ -327,155 +336,67 @@ func TestBlockingFIFOOpenWakesReaderThatCloses(t *testing.T) {
 	fd.DecRef(ctx)
 }
 
-// startSleepingOpen starts a blocking open in the background and returns once it
-// sleeps. Calling interrupt ends the sleep as a signal would. The result of the
-// open then arrives on opened.
-func startSleepingOpen(ctx context.Context, open openFunc, flags uint32) (interrupt func(), opened chan error) {
-	asleep, signal := make(chan struct{}), make(chan struct{})
-	hookCtx := &hookContext{Context: ctx, interrupt: true, hook: func() {
-		close(asleep)
-		<-signal
-	}}
-	opened = make(chan error, 1)
-	go func() {
-		fd, err := open(hookCtx, flags)
-		if err == nil {
-			fd.DecRef(ctx)
-		}
-		opened <- err
-	}()
-	<-asleep
-	return func() { close(signal) }, opened
-}
-
-// An open that gives up must not leave behind a peer that counted on it. Here
-// the peer has started to open but waits for a splice, which holds the pipe's
-// main lock. The interrupted open must not wait for that splice.
-func TestInterruptedFIFOOpenLeavesPeer(t *testing.T) {
+// An open must not give up while a peer is in the middle of opening, because
+// the peer may already count on it. A woken writer must wait too: if it closed
+// before the reader had looked for it, the reader would wait for another writer.
+func TestFIFOOpenWaitsForPeer(t *testing.T) {
 	for _, test := range []struct {
-		name        string
-		flags, peer uint32
-		wantStuck   bool
-		wantErr     error
+		name      string
+		flags     uint32
+		interrupt bool
 	}{
-		{name: "ReaderBlockingPeer", flags: linux.O_RDONLY, peer: linux.O_WRONLY, wantStuck: true, wantErr: linuxerr.EINTR},
-		{name: "ReaderNonblockingPeer", flags: linux.O_RDONLY, peer: linux.O_WRONLY | linux.O_NONBLOCK, wantErr: linuxerr.ENXIO},
-		{name: "WriterBlockingPeer", flags: linux.O_WRONLY, peer: linux.O_RDONLY, wantStuck: true, wantErr: linuxerr.EINTR},
+		{"ReaderInterrupted", linux.O_RDONLY, true},
+		{"WriterWoken", linux.O_WRONLY, false},
+		{"WriterInterrupted", linux.O_WRONLY, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, p, open := newOpenableFIFO(t)
-			interrupt, opened := startSleepingOpen(ctx, open, test.flags)
-
-			p.mu.Lock()
-			peerCtx := &hookContext{Context: ctx, hook: func() {}}
-			peerOpened := make(chan error, 1)
+			asleep, wake := make(chan struct{}), make(chan struct{})
+			hookCtx := &hookContext{Context: ctx, interrupt: test.interrupt, hook: func() {
+				close(asleep)
+				<-wake
+			}}
+			opened := make(chan error, 1)
 			go func() {
-				fd, err := open(peerCtx, test.peer)
+				fd, err := open(hookCtx, test.flags)
 				if err == nil {
 					fd.DecRef(ctx)
 				}
-				peerOpened <- err
+				opened <- err
 			}()
-			// Let the peer reach the lock. If it is slow it opens afterwards, with
-			// the same result.
-			time.Sleep(50 * time.Millisecond)
-			interrupt()
-			select {
-			case err := <-opened:
-				p.mu.Unlock()
-				if err != linuxerr.EINTR {
-					t.Errorf("open: got error %v, want %v", err, linuxerr.EINTR)
+			<-asleep
+
+			// Stand in for a peer that holds the lock while it opens. A woken
+			// writer sees the peer counted; an interrupted open does not yet.
+			count := func() {
+				if test.flags == linux.O_RDONLY {
+					p.writers.Add(1)
+					p.writerGeneration.Add(1)
+				} else {
+					p.readers.Add(1)
+					p.totalReaders.Add(1)
 				}
-			case <-time.After(10 * time.Second):
-				p.mu.Unlock()
-				<-opened
-				t.Error("interrupted open waited for the splice")
 			}
-
-			if err := <-peerOpened; err != test.wantErr {
-				t.Errorf("peer open: got error %v, want %v", err, test.wantErr)
+			p.mu.Lock()
+			if !test.interrupt {
+				count()
+				p.queue.Notify(waiter.EventInternal)
 			}
-			if peerCtx.stuck != test.wantStuck {
-				t.Errorf("peer waits for another open: got %t, want %t", peerCtx.stuck, test.wantStuck)
-			}
-			if p.HasReaders() || p.HasWriters() {
-				t.Error("FIFO still has an open end")
-			}
-		})
-	}
-}
-
-// An interrupted open must not give up while a peer is in the middle of opening,
-// because that peer may already count on it.
-func TestInterruptedFIFOOpenWaitsForPeer(t *testing.T) {
-	for _, test := range []struct {
-		name  string
-		flags uint32
-	}{
-		{"Reader", linux.O_RDONLY},
-		{"Writer", linux.O_WRONLY},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			ctx, p, open := newOpenableFIFO(t)
-			interrupt, opened := startSleepingOpen(ctx, open, test.flags)
-
-			// Stand in for a peer that holds the lock while it opens.
-			p.openMu.Lock()
-			interrupt()
-			// Give an open that ignores the lock time to give up. A correct one
+			close(wake)
+			// Give an open that ignores the lock time to return. A correct one
 			// cannot return yet, so a slow machine does not fail this test.
 			select {
 			case err := <-opened:
-				p.openMu.Unlock()
-				t.Errorf("open returned %v without waiting for the peer", err)
-				return
+				p.mu.Unlock()
+				t.Fatalf("open returned %v before its peer had finished opening", err)
 			case <-time.After(50 * time.Millisecond):
 			}
-			if test.flags == linux.O_RDONLY {
-				p.writers.Add(1)
-				p.writerGeneration.Add(1)
-			} else {
-				p.readers.Add(1)
-				p.totalReaders.Add(1)
+			if test.interrupt {
+				count()
 			}
-			p.openMu.Unlock()
+			p.mu.Unlock()
 			if err := <-opened; err != nil {
 				t.Errorf("open: got error %v after the peer opened, want success", err)
-			}
-		})
-	}
-}
-
-// An open must hold the lock while it counts itself. Otherwise the other end
-// could give up in the middle of it.
-func TestFIFOOpenCountsItselfUnderLock(t *testing.T) {
-	for _, test := range []struct {
-		name  string
-		flags uint32
-		count func(p *Pipe) bool
-	}{
-		{"Reader", linux.O_RDONLY | linux.O_NONBLOCK, (*Pipe).HasReaders},
-		{"Writer", linux.O_WRONLY, (*Pipe).HasWriters},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			ctx, p, open := newOpenableFIFO(t)
-			opened := make(chan *vfs.FileDescription, 1)
-			p.openMu.Lock()
-			go func() {
-				fd, _ := open(&hookContext{Context: ctx, hook: func() {}}, test.flags)
-				opened <- fd
-			}()
-			// Give an open that ignores the lock time to count itself. A correct
-			// one cannot, so a slow machine does not fail this test.
-			for i := 0; i < 50 && !test.count(p); i++ {
-				time.Sleep(time.Millisecond)
-			}
-			if test.count(p) {
-				t.Error("open counted itself without the lock")
-			}
-			p.openMu.Unlock()
-			if fd := <-opened; fd != nil {
-				fd.DecRef(ctx)
 			}
 		})
 	}

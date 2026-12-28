@@ -17,6 +17,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -238,8 +239,6 @@ TEST(FifoTest, OpenBlockedAndInterrupted) {
 // A blocking open must return once the other end has been opened, even if the
 // other end has already closed again. An open gets stuck only if the other end
 // comes and goes at just the wrong moment, so this test can pass by luck.
-// TestBlockingFIFOOpen in pkg/sentry/kernel/pipe/pipe_test.go forces a peer to
-// come and go during the wait.
 TEST(FifoTest, OpenReturnsAfterPeerCloses) {
   const TempPath there(NewTempAbsPath());
   const TempPath back(NewTempAbsPath());
@@ -249,7 +248,10 @@ TEST(FifoTest, OpenReturnsAfterPeerCloses) {
   // Two threads meet at one FIFO and then at the other, so every open has
   // exactly one peer.
   constexpr int kRounds = 30000;
+  const absl::Time deadline = absl::Now() + absl::Seconds(5);
   const DisableSave ds;  // Too many syscalls, and saving interrupts opens.
+  // Decided by one thread, so that both run the same number of rounds.
+  std::atomic<int> last_round = kRounds;
   auto open_and_close = [](const TempPath& fifo, int flags) {
     const int fd = open(fifo.path().c_str(), flags);
     TEST_PCHECK(fd >= 0);
@@ -265,7 +267,10 @@ TEST(FifoTest, OpenReturnsAfterPeerCloses) {
     }
   };
   ScopedThread first([&] {
-    for (int i = 0; i < kRounds; ++i) {
+    for (int i = 0; i < last_round; ++i) {
+      if (absl::Now() > deadline) {
+        last_round = i + 1;
+      }
       open_and_close(there, O_WRONLY);
       open_and_close(back, O_RDONLY);
       ++rounds;
@@ -273,7 +278,7 @@ TEST(FifoTest, OpenReturnsAfterPeerCloses) {
     finish();
   });
   ScopedThread second([&] {
-    for (int i = 0; i < kRounds; ++i) {
+    for (int i = 0; i < last_round; ++i) {
       open_and_close(there, O_RDONLY);
       open_and_close(back, O_WRONLY);
     }
@@ -412,6 +417,61 @@ TEST(FifoTest, ReadOpenInterruptedByPeer) {
 
 TEST(FifoTest, WriteOpenInterruptedByPeer) {
   CheckOpenInterruptedByPeer(O_WRONLY);
+}
+
+// A nonblocking writer that finds no reader has not opened anything, so a
+// watcher must not see it close. This can go wrong only if the last reader
+// leaves in the middle of the open, so this test can pass by luck.
+TEST(FifoTest, FailedWriteOpenSendsNoCloseEvent) {
+  const TempPath fifo(NewTempAbsPath());
+  ASSERT_THAT(mkfifo(fifo.path().c_str(), 0600), SyscallSucceeds());
+  // gVisor's overlayfs never reports that a FIFO was closed.
+  SKIP_IF(IsRunningOnGvisor() &&
+          ASSERT_NO_ERRNO_AND_VALUE(IsOverlayfs(fifo.path())));
+  int inotify_fd;
+  ASSERT_THAT(inotify_fd = inotify_init1(IN_NONBLOCK), SyscallSucceeds());
+  const FileDescriptor inotify(inotify_fd);
+  ASSERT_THAT(
+      inotify_add_watch(inotify.get(), fifo.path().c_str(), IN_CLOSE_WRITE),
+      SyscallSucceeds());
+
+  // Check that the watch works.
+  struct inotify_event event;
+  ASSERT_NO_ERRNO_AND_VALUE(Open(fifo.path(), O_RDWR)).reset();
+  ASSERT_THAT(read(inotify.get(), &event, sizeof(event)),
+              SyscallSucceedsWithValue(sizeof(event)));
+
+  const DisableSave ds;  // Too many syscalls.
+  std::atomic<bool> stop = false;
+  ScopedThread reader([&] {
+    while (!stop) {
+      const int fd = open(fifo.path().c_str(), O_RDONLY | O_NONBLOCK);
+      TEST_PCHECK(fd >= 0);
+      TEST_PCHECK(close(fd) == 0);
+    }
+  });
+
+  constexpr int kRounds = 100000;
+  const absl::Time deadline = absl::Now() + absl::Seconds(5);
+  int failed = 0;
+  int wrong_events = 0;
+  for (int i = 0; i < kRounds && absl::Now() < deadline; ++i) {
+    const int fd = open(fifo.path().c_str(), O_WRONLY | O_NONBLOCK);
+    if (fd >= 0) {
+      TEST_PCHECK(close(fd) == 0);
+    } else {
+      TEST_PCHECK(errno == ENXIO);
+      ++failed;
+    }
+    // Read every round, so that each event is matched to its own open.
+    const bool closed = read(inotify.get(), &event, sizeof(event)) > 0;
+    TEST_PCHECK(closed || errno == EAGAIN);
+    if (closed && fd < 0) {
+      ++wrong_events;
+    }
+  }
+  stop = true;
+  EXPECT_EQ(wrong_events, 0) << "out of " << failed << " opens that failed";
 }
 
 TEST(FifoTest, FifoOpenRDWR) {

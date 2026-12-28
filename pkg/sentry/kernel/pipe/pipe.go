@@ -65,12 +65,6 @@ type Pipe struct {
 	// This value is immutable.
 	isNamed bool
 
-	// openMu lets an open count itself and look for the other end in one step.
-	// Otherwise one end could open just as the other gives up, and be left
-	// alone. It is separate from mu because a splice can hold mu during slow
-	// I/O. Lock order: mu, then openMu.
-	openMu openMutex `state:"nosave"`
-
 	// The number of active readers for this pipe.
 	readers atomicbitops.Int32
 
@@ -305,13 +299,8 @@ func (p *Pipe) rebuildBufferViews() {
 func (p *Pipe) rOpen() (generation int32, hasWriter bool) {
 	defer p.queue.Notify(waiter.EventInternal)
 	if p.isNamed {
-		// Hold the main lock too, so that a writer's poll or write cannot see
-		// this reader before it has looked for a writer. Such a writer could
-		// close, and this reader would then wait for another one.
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		p.openMu.Lock()
-		defer p.openMu.Unlock()
 	}
 	p.readers.Add(1)
 	p.totalReaders.Add(1)
@@ -320,22 +309,15 @@ func (p *Pipe) rOpen() (generation int32, hasWriter bool) {
 
 // wOpen registers a writer and reports how many readers have ever opened the
 // pipe and whether one is present. If needReader is set and there is no reader,
-// it changes nothing and wakes nobody.
+// it registers nothing.
 func (p *Pipe) wOpen(needReader bool) (totalReaders int32, hasReader bool) {
+	defer p.queue.Notify(waiter.EventInternal)
 	p.mu.Lock()
-	p.openMu.Lock()
+	defer p.mu.Unlock()
 	totalReaders, hasReader = p.totalReaders.Load(), p.HasReaders()
-	opened := hasReader || !needReader
-	if opened {
+	if hasReader || !needReader {
 		p.writers.Add(1)
 		p.writerGeneration.Add(1)
-	}
-	p.openMu.Unlock()
-	p.mu.Unlock()
-
-	if opened {
-		// Notify for blocking openers.
-		p.queue.Notify(waiter.EventInternal)
 	}
 	return totalReaders, hasReader
 }
@@ -345,20 +327,21 @@ func (p *Pipe) wOpen(needReader bool) (totalReaders int32, hasReader bool) {
 // is its value when this end was opened. If a signal comes first, waitForPeer
 // removes this end from count and returns false.
 func (p *Pipe) waitForPeer(ctx context.Context, count, peerOpens *atomicbitops.Int32, before int32) bool {
+	// Register before the first check, so that no open is missed in between.
 	e, ch := waiter.NewChannelEntry(waiter.EventInternal)
 	p.queue.EventRegister(&e)
 	defer p.queue.EventUnregister(&e)
 
 	interrupted := false
 	for {
-		// Decide under the lock. A peer that is opening now may already count
-		// on this end, so this end must not give up or close until it is done.
-		p.openMu.Lock()
+		// A peer that is opening holds the lock and may already count on this
+		// end, so this end must not give up or close until the peer is done.
+		p.mu.Lock()
 		opened := peerOpens.Load() != before
 		if interrupted && !opened {
 			count.Add(-1)
 		}
-		p.openMu.Unlock()
+		p.mu.Unlock()
 		if opened || interrupted {
 			return opened
 		}
