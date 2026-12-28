@@ -1569,14 +1569,19 @@ TEST_P(TCPSocketPairTest, SetOffLingerOption) {
   EXPECT_EQ(0, memcmp(&sl, &got_linger, got_len));
 }
 
+// A linger timeout longer than any test run, so that a close that waits for the
+// timeout never returns.
+constexpr int kUnreachableLingerSeconds = 24 * 60 * 60;
+
 // Test close on dup'd socket with SO_LINGER option set.
 TEST_P(TCPSocketPairTest, CloseWithLingerOption) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
   // Set the SO_LINGER option.
-  struct linger sl;
-  sl.l_onoff = 1;
-  sl.l_linger = 5;
+  const struct linger sl = {
+      .l_onoff = 1,
+      .l_linger = kUnreachableLingerSeconds,
+  };
   ASSERT_THAT(
       setsockopt(sockets->first_fd(), SOL_SOCKET, SO_LINGER, &sl, sizeof(sl)),
       SyscallSucceeds());
@@ -1601,13 +1606,11 @@ TEST_P(TCPSocketPairTest, CloseWithLingerOption) {
               SyscallFailsWithErrno(EBADF));
 
   // Close the socket. The peer is still open, but close() returns once the
-  // peer acknowledges the FIN, long before the linger timeout.
-  const DisableSave disable_save;  // Timing-related.
-  const absl::Time start = absl::Now();
-  dupFd.reset();
-  EXPECT_LT(absl::Now() - start, absl::Seconds(sl.l_linger) / 2);
-  // Write on dupFd should fail as all references for socket are removed.
-  ASSERT_THAT(RetryEINTR(write)(dupFd.get(), buf, sizeof(buf)),
+  // peer acknowledges the FIN.
+  const int closed_fd = dupFd.release();
+  ASSERT_THAT(close(closed_fd), SyscallSucceeds());
+  // Write should fail as all references for socket are removed.
+  ASSERT_THAT(RetryEINTR(write)(closed_fd, buf, sizeof(buf)),
               SyscallFailsWithErrno(EBADF));
 
   // The peer received the data and the FIN.
@@ -1623,9 +1626,9 @@ TEST_P(TCPSocketPairTest, CloseWithLingerOption) {
 TEST_P(TCPSocketPairTest, CloseWithLingerOptionInFinWait2) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
-  struct linger sl = {
+  const struct linger sl = {
       .l_onoff = 1,
-      .l_linger = 5,
+      .l_linger = kUnreachableLingerSeconds,
   };
   ASSERT_THAT(
       setsockopt(sockets->first_fd(), SOL_SOCKET, SO_LINGER, &sl, sizeof(sl)),
@@ -1647,11 +1650,8 @@ TEST_P(TCPSocketPairTest, CloseWithLingerOptionInFinWait2) {
   } while (state != TCP_FIN_WAIT2 && absl::Now() < deadline);
   ASSERT_EQ(state, TCP_FIN_WAIT2);
 
-  // The peer is still open, but close() returns at once.
-  const DisableSave disable_save;  // Timing-related.
-  const absl::Time start = absl::Now();
+  // The peer is still open, but close() does not wait for its FIN.
   ASSERT_THAT(close(sockets->release_first_fd()), SyscallSucceeds());
-  EXPECT_LT(absl::Now() - start, absl::Seconds(sl.l_linger) / 2);
 }
 
 TEST_P(TCPSocketPairTest, ResetWithSoLingerZeroTimeoutOption) {
