@@ -1103,7 +1103,9 @@ func (e *Endpoint) sendData(next *segment) {
 
 // resetConnectionLocked puts the endpoint in an error state with the given
 // error code and sends a RST if and only if the error is not ErrConnectionReset
-// indicating that the connection is being reset due to receiving a RST.
+// indicating that the connection is being reset due to receiving a RST. It
+// notifies all waiters.
+//
 // +checklocks:e.mu
 func (e *Endpoint) resetConnectionLocked(err tcpip.Error) {
 	// Only send a reset if the connection is being aborted for a reason
@@ -1147,6 +1149,7 @@ func (e *Endpoint) resetConnectionLocked(err tcpip.Error) {
 	e.purgePendingRcvQueue()
 	e.cleanupLocked()
 	e.setEndpointState(StateError)
+	e.waiterQueue.Notify(waiter.EventRdHUp | waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
 }
 
 // transitionToStateCloseLocked ensures that the endpoint is

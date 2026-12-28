@@ -54,6 +54,7 @@
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -1199,6 +1200,68 @@ TEST_P(TcpSocketTest, SendProgressesAfterRcvBufShrinkWithUnreadData) {
     received += n;
   }
   sender.Join();
+}
+
+// The epoll tests below add the socket to the epoll instance before the
+// shutdown. epoll_wait reports the socket only if the shutdown notifies the
+// epoll interest, because epoll_wait checks only the interests that were
+// notified.
+
+// The peer's write shutdown notifies an epoll interest in EPOLLRDHUP alone.
+TEST_P(TcpSocketTest, PeerWriteShutdownNotifiesRdHupOnlyEpoll) {
+  const FileDescriptor epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), accepted_.get(), EPOLLRDHUP,
+                                  /*data=*/0));
+  ASSERT_THAT(shutdown(connected_.get(), SHUT_WR), SyscallSucceeds());
+
+  struct epoll_event ev;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, /*maxevents=*/1,
+                                     /*timeout=*/-1),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(ev.events, EPOLLRDHUP);
+}
+
+// shutdown(SHUT_RDWR) reports EPOLLRDHUP and EPOLLHUP.
+TEST_P(TcpSocketTest, ReadWriteShutdownNotifiesRdHupAndHup) {
+  const FileDescriptor epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), accepted_.get(), EPOLLRDHUP,
+                                  /*data=*/0));
+  ASSERT_THAT(shutdown(accepted_.get(), SHUT_RDWR), SyscallSucceeds());
+
+  struct epoll_event ev;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, /*maxevents=*/1,
+                                     /*timeout=*/-1),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(ev.events, EPOLLRDHUP | EPOLLHUP);
+}
+
+// shutdown(SHUT_RDWR) reports EPOLLRDHUP and EPOLLHUP also when there is unread
+// data.
+TEST_P(TcpSocketTest, ReadWriteShutdownWithUnreadDataNotifiesRdHupAndHup) {
+  constexpr char kData = 'a';
+  ASSERT_THAT(RetryEINTR(send)(connected_.get(), &kData, sizeof(kData),
+                               /*flags=*/0),
+              SyscallSucceedsWithValue(sizeof(kData)));
+  struct pollfd pfd = {.fd = accepted_.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, /*nfds=*/1, /*timeout=*/-1),
+              SyscallSucceedsWithValue(1));
+
+  const FileDescriptor epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), accepted_.get(), EPOLLRDHUP,
+                                  /*data=*/0));
+  ASSERT_THAT(shutdown(accepted_.get(), SHUT_RDWR), SyscallSucceeds());
+
+  struct epoll_event ev;
+  ASSERT_THAT(RetryEINTR(epoll_wait)(epfd.get(), &ev, /*maxevents=*/1,
+                                     /*timeout=*/-1),
+              SyscallSucceedsWithValue(1));
+  uint32_t events = ev.events;
+  if (IsRunningOnGvisor()) {
+    // TODO(gvisor.dev/pull/16808): gVisor resets the connection, so it also
+    // reports EPOLLERR. Linux sends a FIN.
+    events &= ~EPOLLERR;
+  }
+  EXPECT_EQ(events, EPOLLRDHUP | EPOLLHUP);
 }
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, TcpSocketTest,

@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -2626,6 +2627,133 @@ func TestRstOnCloseWithUnreadData(t *testing.T) {
 		SeqNum:  iss.Add(seqnum.Size(len(data))),
 		AckNum:  c.IRS.Add(seqnum.Size(2)),
 		RcvWnd:  30000,
+	})
+}
+
+// TestShutdownEvents checks that waiters for EventRdHUp and EventHUp are notified
+// when the connection closes for receiving and in both directions. The peer never
+// acknowledges the FIN, so no later state change notifies them.
+func TestShutdownEvents(t *testing.T) {
+	type step struct {
+		name       string
+		closesRead bool
+		run        func(t *testing.T, c *context.Context, unread []byte)
+	}
+	shutdown := func(flags tcpip.ShutdownFlags) func(*testing.T, *context.Context, []byte) {
+		return func(t *testing.T, c *context.Context, _ []byte) {
+			t.Helper()
+			if err := c.EP.Shutdown(flags); err != nil {
+				t.Fatalf("Shutdown(%d) failed: %s", flags, err)
+			}
+		}
+	}
+	read := step{name: "read", closesRead: true, run: shutdown(tcpip.ShutdownRead)}
+	write := step{name: "write", run: shutdown(tcpip.ShutdownWrite)}
+	peer := step{name: "peer", closesRead: true, run: func(_ *testing.T, c *context.Context, unread []byte) {
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagFin | header.TCPFlagAck,
+			SeqNum:  seqnum.Value(context.TestInitialSequenceNumber).Add(seqnum.Size(1 + len(unread))),
+			AckNum:  c.IRS.Add(1),
+			RcvWnd:  30000,
+		})
+	}}
+
+	for _, steps := range [][2]step{{read, write}, {write, read}, {peer, write}, {write, peer}} {
+		for _, unread := range [][]byte{nil, {1, 2, 3}} {
+			t.Run(fmt.Sprintf("%s %s unread=%d", steps[0].name, steps[1].name, len(unread)), func(t *testing.T) {
+				c := context.New(t, e2e.DefaultMTU)
+				defer c.Cleanup()
+				c.CreateConnected(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, -1 /* epRcvBuf */)
+				if len(unread) != 0 {
+					readableEntry, readable := waiter.NewChannelEntry(waiter.ReadableEvents)
+					c.WQ.EventRegister(&readableEntry)
+					c.SendPacket(unread, &context.Headers{
+						SrcPort: context.TestPort,
+						DstPort: c.Port,
+						Flags:   header.TCPFlagAck,
+						SeqNum:  seqnum.Value(context.TestInitialSequenceNumber).Add(1),
+						AckNum:  c.IRS.Add(1),
+						RcvWnd:  30000,
+					})
+					<-readable
+					c.WQ.EventUnregister(&readableEntry)
+				}
+
+				hupEntry, hup := waiter.NewChannelEntry(waiter.EventHUp)
+				c.WQ.EventRegister(&hupEntry)
+				defer c.WQ.EventUnregister(&hupEntry)
+				rdHupEntry, rdHup := waiter.NewChannelEntry(waiter.EventRdHUp)
+				c.WQ.EventRegister(&rdHupEntry)
+				defer c.WQ.EventUnregister(&rdHupEntry)
+
+				const mask = waiter.EventHUp | waiter.EventRdHUp
+				var want waiter.EventMask
+				if steps[0].closesRead {
+					want = waiter.EventRdHUp
+				}
+				steps[0].run(t, c, unread)
+				if steps[0].closesRead {
+					<-rdHup
+				}
+				if got := c.EP.Readiness(mask) & mask; got != want {
+					t.Errorf("after the first step: Readiness = %#x, want %#x", got, want)
+				}
+				select {
+				case <-hup:
+					t.Error("got EventHUp after the first step")
+				default:
+				}
+
+				steps[1].run(t, c, unread)
+				<-hup
+				if steps[1].closesRead {
+					<-rdHup
+				}
+				if got := c.EP.Readiness(mask) & mask; got != mask {
+					t.Errorf("after the second step: Readiness = %#x, want %#x", got, mask)
+				}
+			})
+		}
+	}
+}
+
+// TestWaitAfterShutdown checks that Wait returns only after the endpoint stopped,
+// and not when both directions are closed.
+func TestWaitAfterShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := context.New(t, e2e.DefaultMTU)
+		defer c.Cleanup()
+		c.CreateConnected(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, -1 /* epRcvBuf */)
+
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			c.EP.(*tcp.Endpoint).Wait()
+		}()
+		synctest.Wait()
+
+		if err := c.EP.Shutdown(tcpip.ShutdownRead | tcpip.ShutdownWrite); err != nil {
+			t.Fatalf("Shutdown failed: %s", err)
+		}
+		synctest.Wait()
+		if got, want := tcp.EndpointState(c.EP.State()), tcp.StateFinWait1; got != want {
+			t.Errorf("got state %s, want %s", got, want)
+		}
+		select {
+		case <-stopped:
+			t.Error("Wait returned before the endpoint stopped")
+		default:
+		}
+
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagRst,
+			SeqNum:  seqnum.Value(context.TestInitialSequenceNumber).Add(1),
+		})
+		<-stopped
 	})
 }
 

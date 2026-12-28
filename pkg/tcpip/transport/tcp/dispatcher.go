@@ -217,7 +217,9 @@ func handleConnected(ep *Endpoint) {
 	case err != nil:
 		// Send any active resets if required.
 		ep.resetConnectionLocked(err)
-		fallthrough
+		ep.mu.Unlock()
+		ep.drainClosingSegmentQueue()
+		return
 	case ep.EndpointState() == StateClose:
 		ep.mu.Unlock()
 		ep.drainClosingSegmentQueue()
