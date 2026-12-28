@@ -41,8 +41,6 @@
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
-#include "absl/time/clock.h"
-#include "absl/time/time.h"
 #include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
@@ -310,21 +308,23 @@ TEST_P(SignalfdTest, Poll) {
   sigaddset(&mask, signo);
   FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(NewSignalFD(&mask, 0));
 
-  // Block the signal, and start a thread to deliver it.
   const auto scoped_sigmask =
       ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, signo));
-  pid_t orig_tid = gettid();
-  ScopedThread t([&] {
-    absl::SleepFor(absl::Seconds(5));
-    ASSERT_THAT(tgkill(getpid(), orig_tid, signo), SyscallSucceeds());
-  });
+  FileDescriptor epfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+  ASSERT_NO_ERRNO(RegisterEpollFD(epfd.get(), fd.get(), EPOLLIN, 0));
 
-  // Start polling for the signal. We expect that it is not available at the
-  // outset, but then becomes available when the signal is sent. We give a
-  // timeout of 10000ms (or the delay above + 5 seconds of additional grace
-  // time).
+  // The signal is not available at the outset.
   struct pollfd poll_fd = {fd.get(), POLLIN, 0};
-  EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, 10000),
+  ASSERT_THAT(poll(&poll_fd, 1, /*timeout=*/0), SyscallSucceedsWithValue(0));
+  struct epoll_event event;
+  ASSERT_THAT(epoll_wait(epfd.get(), &event, 1, /*timeout=*/0),
+              SyscallSucceedsWithValue(0));
+
+  ASSERT_THAT(tgkill(getpid(), gettid(), signo), SyscallSucceeds());
+  EXPECT_THAT(poll(&poll_fd, 1, /*timeout=*/0), SyscallSucceedsWithValue(1));
+  // Unlike poll, epoll reports the signal only if its arrival notifies the
+  // waiters of the signalfd.
+  EXPECT_THAT(epoll_wait(epfd.get(), &event, 1, /*timeout=*/0),
               SyscallSucceedsWithValue(1));
 
   // Actually read the signal to prevent delivery.
