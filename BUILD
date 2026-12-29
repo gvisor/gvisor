@@ -235,6 +235,7 @@ go_path(
         "//shim/v1/cli",
         "//webhook/pkg/cli",
         "//tools/checklocks",
+        "//tools/checkescape",
 
         # Packages that are not dependencies of the above.
         "//runsc/client",
@@ -279,6 +280,7 @@ filegroup(
         "//runsc/procumounter:procumounter.c",
         "//shim:go_export_sources",
         "//tools/checklocks/cmd/checklocks:go_export_sources",
+        "//tools/checkescape/cmd/checkescape:go_export_sources",
         "//webhook:go_export_sources",
     ],
 )
