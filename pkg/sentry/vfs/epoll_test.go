@@ -43,27 +43,45 @@ func (fd *falliblePollFD) EventRegister(e *waiter.Entry) error {
 	return fd.err
 }
 
-func TestEpollFailedRegistration(t *testing.T) {
+// notifyingPollFD is never ready, but its Readiness method notifies its
+// waiters, as an event on another task can do while Readiness runs.
+type notifyingPollFD struct {
+	falliblePollFD
+}
+
+func (fd *notifyingPollFD) Readiness(waiter.EventMask) waiter.EventMask {
+	fd.Notify(waiter.EventIn)
+	return 0
+}
+
+// newEpollTest returns an epoll instance, and initializes file as a
+// FileDescription that is implemented by impl.
+func newEpollTest(t *testing.T, file *FileDescription, impl FileDescriptionImpl) *EpollInstance {
+	t.Helper()
 	ctx := contexttest.Context(t)
 	var vfs VirtualFilesystem
 	if err := vfs.Init(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer vfs.Release(ctx)
+	t.Cleanup(func() { vfs.Release(ctx) })
 	epfd, err := vfs.NewEpollInstanceFD(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer epfd.DecRef(ctx)
-	ep := epfd.Impl().(*EpollInstance)
-	vd := vfs.NewAnonVirtualDentry("fallible poll")
+	t.Cleanup(func() { epfd.DecRef(ctx) })
+	vd := vfs.NewAnonVirtualDentry("poll")
 	defer vd.DecRef(ctx)
-	fd := &falliblePollFD{err: linuxerr.ENOSPC}
-	file := &fd.fileDescription.vfsfd
-	if err := file.Init(fd, linux.O_RDONLY, auth.CredentialsFromContext(ctx), vd.Mount(), vd.Dentry(), &FileDescriptionOptions{}); err != nil {
+	if err := file.Init(impl, linux.O_RDONLY, auth.CredentialsFromContext(ctx), vd.Mount(), vd.Dentry(), &FileDescriptionOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	defer file.DecRef(ctx)
+	t.Cleanup(func() { file.DecRef(ctx) })
+	return epfd.Impl().(*EpollInstance)
+}
+
+func TestEpollFailedRegistration(t *testing.T) {
+	fd := &falliblePollFD{err: linuxerr.ENOSPC}
+	file := &fd.fileDescription.vfsfd
+	ep := newEpollTest(t, file, fd)
 	const fdnum = 3
 	event := linux.EpollEvent{Events: linux.EPOLLIN}
 	if got, want := ep.AddInterest(file, fdnum, event), linuxerr.ENOSPC; got != want {
@@ -75,5 +93,43 @@ func TestEpollFailedRegistration(t *testing.T) {
 	fd.err = nil
 	if err := ep.AddInterest(file, fdnum, event); err != nil {
 		t.Errorf("retrying ADD: %v", err)
+	}
+}
+
+// An event during a scan of the ready list must notify the waiters of the epoll
+// instance, because the scan may already have found that the file is not ready.
+// If the scan calls Readiness with EpollInstance.readyMu locked, which can
+// deadlock with a notification on another task, this test deadlocks.
+func TestEpollNotifyDuringScan(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		scan func(ep *EpollInstance) bool
+	}{
+		{"ReadEvents", func(ep *EpollInstance) bool { return len(ep.ReadEvents(nil, 1)) != 0 }},
+		{"Readiness", func(ep *EpollInstance) bool { return ep.Readiness(waiter.ReadableEvents) != 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fd notifyingPollFD
+			file := &fd.fileDescription.vfsfd
+			ep := newEpollTest(t, file, &fd)
+			// AddInterest calls Readiness, which puts file on the ready list.
+			if err := ep.AddInterest(file, 3, linux.EpollEvent{Events: linux.EPOLLIN}); err != nil {
+				t.Fatal(err)
+			}
+			e, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+			if err := ep.EventRegister(&e); err != nil {
+				t.Fatal(err)
+			}
+			defer ep.EventUnregister(&e)
+
+			if tc.scan(ep) {
+				t.Error("scan reported an event, want none")
+			}
+			select {
+			case <-ch:
+			default:
+				t.Error("scan did not notify the waiters of the epoll instance")
+			}
+		})
 	}
 }
