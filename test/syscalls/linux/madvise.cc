@@ -256,6 +256,30 @@ TEST_F(MadviseDontneedHugePageSubrangeTest, ThreeHugePagesPartialStartAndEnd) {
   TestMadvDontneedSubrange(kHugePageSize / 2, kHugePageSize * 5 / 2);
 }
 
+TEST_F(MadviseDontneedHugePageSubrangeTest, OneHugePageInTwoMappings) {
+  ASSERT_NO_ERRNO(GetAndFillHugePages(kHugePageSize));
+  // Split the mapping in the middle of the huge page.
+  ASSERT_THAT(madvise(data_start_, kHugePageSize / 2, MADV_DONTFORK),
+              SyscallSucceeds());
+  TestMadvDontneedSubrange(0, kHugePageSize);
+  ASSERT_THAT(madvise(data_start_, kHugePageSize / 2, MADV_DOFORK),
+              SyscallSucceeds());
+}
+
+TEST_F(MadviseDontneedHugePageSubrangeTest, KeepsAdjacentMappingWritable) {
+  ASSERT_NO_ERRNO(GetAndFillHugePages(kHugePageSize));
+  // Make the memory copy-on-write.
+  ASSERT_THAT(InForkedProcess([] {}), IsPosixErrorOkAndHolds(0));
+
+  ASSERT_THAT(mprotect(data_start_, kHugePageSize / 2, PROT_READ),
+              SyscallSucceeds());
+  TestMadvDontneedSubrange(0, kPageSize);
+  data_start_[kHugePageSize - 1] = 0;
+  EXPECT_EQ(data_start_[kHugePageSize - 1], 0);
+  ASSERT_THAT(mprotect(data_start_, kHugePageSize / 2, PROT_READ | PROT_WRITE),
+              SyscallSucceeds());
+}
+
 TEST(MadviseDontforkTest, AddressLength) {
   auto m =
       ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));

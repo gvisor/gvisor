@@ -421,6 +421,15 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 
 			case pseg.Ok() && pseg.Start() < vsegAR.End:
 				oldpma := pseg.ValuePtr()
+				needChange := (at.Write || forPin) && oldpma.needCOW || !oldpma.translatePerms.SupersetOf(at)
+				if needChange && !vseg.Range().IsSupersetOf(pseg.Range()) {
+					// The pma spans several vmas, which can differ in
+					// permissions and in what they map. Only change the part
+					// in this vma.
+					pseg = mm.pmas.Isolate(pseg, vseg.Range())
+					pstart = pmaIterator{} // iterators invalidated
+					oldpma = pseg.ValuePtr()
+				}
 				if (at.Write || forPin) && mm.isPMACopyOnWriteLocked(vseg, pseg) {
 					// Break copy-on-write by copying.
 					if checkInvariants {

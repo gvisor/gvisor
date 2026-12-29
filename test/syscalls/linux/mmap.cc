@@ -716,6 +716,77 @@ int SigsegvCode(void* addr, Access access) {
   return si_code_received;
 }
 
+// A write to copy-on-write memory must not make an adjacent read-only page
+// writable.
+TEST_F(MMapTest, MprotectReadOnlyNextToWrittenPage) {
+  // The write copies the page only if the other process still uses it.
+  for (const bool child_exits_first : {true, false}) {
+    SCOPED_TRACE(child_exits_first ? "child exits first" : "child exits last");
+    const auto rest = [&] {
+      void* const addr = mmap(nullptr, 2 * kPageSize, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      TEST_PCHECK(addr != MAP_FAILED);
+      volatile char* const page = static_cast<volatile char*>(addr);
+      page[0] = 1;
+      page[kPageSize] = 1;
+
+      int fds[2];
+      TEST_PCHECK(pipe(fds) == 0);
+      const pid_t child = fork();
+      TEST_PCHECK(child >= 0);
+      if (child == 0) {
+        // Live until the parent closes its end of the pipe or exits.
+        TEST_PCHECK(close(fds[1]) == 0);
+        char c;
+        TEST_PCHECK(read(fds[0], &c, sizeof(c)) == 0);
+        _exit(0);
+      }
+      const auto reap_child = [&] {
+        TEST_PCHECK(close(fds[1]) == 0);
+        TEST_PCHECK(waitpid(child, nullptr, 0) == child);
+      };
+      if (child_exits_first) {
+        reap_child();
+      }
+
+      TEST_PCHECK(mprotect(addr, kPageSize, PROT_READ) == 0);
+      page[kPageSize] = 2;
+      TEST_CHECK(SigsegvCode(addr, Access::kWrite) == SEGV_ACCERR);
+
+      if (!child_exits_first) {
+        reap_child();
+      }
+    };
+    EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// As above, but the page is read-only before the fork, like memory that the
+// dynamic linker protects after relocation.
+TEST_F(MMapTest, ForkedChildKeepsReadOnlyPageNextToWrittenPage) {
+  const auto rest = [] {
+    void* const addr = mmap(nullptr, 2 * kPageSize, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(addr != MAP_FAILED);
+    volatile char* const page = static_cast<volatile char*>(addr);
+    page[0] = 1;
+    page[kPageSize] = 1;
+    TEST_PCHECK(mprotect(addr, kPageSize, PROT_READ) == 0);
+
+    const pid_t child = fork();
+    TEST_PCHECK(child >= 0);
+    if (child == 0) {
+      page[kPageSize] = 2;
+      TEST_CHECK(SigsegvCode(addr, Access::kWrite) == SEGV_ACCERR);
+      _exit(0);
+    }
+    int status;
+    TEST_PCHECK(waitpid(child, &status, 0) == child);
+    TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
 // A fault on an address that no vma covers is SEGV_MAPERR for any access type.
 TEST(MMapNoFixtureTest, UnmappedIsMapErr) {
   const auto rest = [] {

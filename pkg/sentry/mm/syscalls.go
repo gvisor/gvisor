@@ -1254,6 +1254,9 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 			}
 		}
 		for pseg.Ok() && pseg.Start() < vsegAR.End {
+			// The pma may span several vmas. Only handle the part in this vma;
+			// the next iteration of the outer loop handles the rest.
+			pseg = mm.pmas.Isolate(pseg, vseg.Range())
 			pma := pseg.ValuePtr()
 			if vma.mappable == nil && pma.huge && !mm.isPMACopyOnWriteLocked(vseg, pseg) {
 				psegAR := pseg.Range().Intersect(vsegAR)

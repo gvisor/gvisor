@@ -1210,7 +1210,7 @@ func (g *gatedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return g.ReaderAt.ReadAt(p, off)
 }
 
-func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
+func newTestMemoryFile(t *testing.T, expectHugepages bool) *pgalloc.MemoryFile {
 	memfd, err := memutil.CreateMemFD("mm-test-memory", 0)
 	if err != nil {
 		t.Fatalf("CreateMemFD: got err %v, want nil", err)
@@ -1218,6 +1218,7 @@ func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 	memfile := os.NewFile(uintptr(memfd), "mm-test-memory")
 	mf, err := pgalloc.NewMemoryFile(memfile, pgalloc.MemoryFileOpts{
 		DisableMemoryAccounting: true,
+		ExpectHugepages:         expectHugepages,
 	})
 	if err != nil {
 		memfile.Close()
@@ -1225,6 +1226,108 @@ func newTestMemoryFile(t *testing.T) *pgalloc.MemoryFile {
 	}
 	t.Cleanup(mf.Destroy)
 	return mf
+}
+
+// writeOnDemandMappable is a SpecialMappable whose translations permit writes
+// only if they are requested.
+type writeOnDemandMappable struct {
+	*SpecialMappable
+}
+
+func (m writeOnDemandMappable) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
+	ts, err := m.SpecialMappable.Translate(ctx, required, optional, at)
+	for i := range ts {
+		ts[i].Perms.Write = at.Write
+	}
+	return ts, err
+}
+
+// TestPMASpanningVMAs tests that a change to a pma that spans a read-only and a
+// writable vma keeps the permissions of both.
+func TestPMASpanningVMAs(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		shared bool
+		// op uses the read-only page before the writable page is written to.
+		op func(ctx context.Context, mm *MemoryManager, readOnly hostarch.AddrRange) error
+	}{
+		{name: "shared mapping", shared: true},
+		{
+			name: "pin",
+			op: func(ctx context.Context, mm *MemoryManager, readOnly hostarch.AddrRange) error {
+				prs, err := mm.Pin(ctx, readOnly, hostarch.Read, false /* ignorePermissions */)
+				Unpin(prs)
+				return err
+			},
+		},
+		{
+			name: "decommit part of huge page",
+			op: func(ctx context.Context, mm *MemoryManager, readOnly hostarch.AddrRange) error {
+				return mm.Decommit(readOnly.Start, uint64(readOnly.Length()))
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			mm.mf = newTestMemoryFile(t, true /* expectHugepages */) // mm has no mappings yet.
+			defer mm.DecUsers(ctx)
+
+			opts := memmap.MMapOpts{
+				Length:   2 * uint64(hostarch.HugePageSize),
+				Private:  !test.shared,
+				Perms:    hostarch.ReadWrite,
+				MaxPerms: hostarch.AnyAccess,
+			}
+			if test.shared {
+				fr, err := mm.mf.Allocate(opts.Length, pgalloc.AllocOpts{})
+				if err != nil {
+					t.Fatalf("Allocate got err %v want nil", err)
+				}
+				mappable := writeOnDemandMappable{NewSpecialMappable("shared", mm.mf, fr)}
+				defer mappable.DecRef(ctx)
+				opts.MappingIdentity = mappable
+				opts.Mappable = mappable
+			}
+			addr, err := mm.MMap(ctx, opts)
+			if err != nil {
+				t.Fatalf("MMap got err %v want nil", err)
+			}
+			addr, _ = addr.HugeRoundUp()
+			if _, err := mm.CopyIn(ctx, addr, make([]byte, 2*pageSize), usermem.IOOpts{}); err != nil {
+				t.Fatalf("CopyIn got err %v want nil", err)
+			}
+
+			// Make the pma copy-on-write if the mapping is private.
+			child, err := mm.Fork(ctx)
+			if err != nil {
+				t.Fatalf("Fork got err %v want nil", err)
+			}
+			child.DecUsers(ctx)
+
+			readOnly, _ := addr.ToRange(pageSize)
+			if err := mm.MProtect(readOnly.Start, pageSize, hostarch.Read, false /* growsDown */); err != nil {
+				t.Fatalf("MProtect got err %v want nil", err)
+			}
+			if test.op != nil {
+				if err := test.op(ctx, mm, readOnly); err != nil {
+					t.Fatalf("op got err %v want nil", err)
+				}
+			}
+			if err := mm.HandleUserFault(ctx, readOnly.End, hostarch.Write, 0); err != nil {
+				t.Fatalf("HandleUserFault got err %v want nil", err)
+			}
+
+			mm.activeMu.RLock()
+			defer mm.activeMu.RUnlock()
+			if perms := mm.pmas.FindSegment(readOnly.Start).ValuePtr().effectivePerms; perms.Write {
+				t.Errorf("read-only page has permissions %v", perms)
+			}
+			if perms := mm.pmas.FindSegment(readOnly.End).ValuePtr().effectivePerms; !perms.Write {
+				t.Errorf("writable page has permissions %v", perms)
+			}
+		})
+	}
 }
 
 // TestIODuringAsyncPageLoad tests that I/O to part of a pma whose pages are
@@ -1236,7 +1339,7 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 	)
 	ctx := contexttest.Context(t)
 
-	src := newTestMemoryFile(t)
+	src := newTestMemoryFile(t, false /* expectHugepages */)
 	fr, err := src.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous})
 	if err != nil {
 		t.Fatalf("Allocate got err %v want nil", err)
@@ -1258,7 +1361,7 @@ func TestIODuringAsyncPageLoad(t *testing.T) {
 		t.Fatalf("async page save got err %v want nil", err)
 	}
 
-	mf := newTestMemoryFile(t)
+	mf := newTestMemoryFile(t, false /* expectHugepages */)
 	gate := make(chan struct{})
 	loadDone := make(chan error, 1)
 	apfl, err := pgalloc.StartAsyncPagesFileLoad(stateio.NewIOReader(&gatedReaderAt{bytes.NewReader(pages.Bytes()), gated, gate}, 1<<20, 1, 2), func(err error) { loadDone <- err }, nil, pgalloc.AsyncPagesFileLoadOpts{})
