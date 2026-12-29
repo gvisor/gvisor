@@ -360,3 +360,12 @@ const ContMgrSetNetworkArgs = "containerManager.SetNetworkArgs"
 // ContMgrGetNetworkConfig returns the network interfaces and routes applied
 // during the creation of root container.
 const ContMgrGetNetworkConfig = "containerManager.GetNetworkConfig"
+
+// ContMgrRaiseTotalMemory raises the total memory reported in the sandbox.
+const ContMgrRaiseTotalMemory = "containerManager.RaiseTotalMemory"
+
+// RaiseTotalMemoryArgs are arguments to the RaiseTotalMemory method.
+type RaiseTotalMemoryArgs struct {
+	// TotalMem is the new total memory in bytes.
+	TotalMem uint64
+}

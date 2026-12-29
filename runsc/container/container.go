@@ -812,7 +812,8 @@ func Run(conf *config.Config, args Args) (unix.WaitStatus, error) {
 // Update sets the resources of a running container as configured.
 func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error {
 	log.Debugf("Set resources for container, cid: %s", c.ID)
-	return c.modify(func() error {
+	var memErr error
+	if err := c.modify(func() error {
 		if err := c.requireStatus("set resources for", Created, Running); err != nil {
 			return err
 		}
@@ -840,9 +841,21 @@ func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error
 			}
 		}
 
+		// Subcontainers too: under Kubernetes only they get this call, after the
+		// kubelet has resized the pod cgroup.
+		memErr = c.Sandbox.UpdateTotalMemory()
+
+		// Saved even if memErr is set: a root container's host cgroup already
+		// has res.
 		c.Spec.Linux.Resources = res
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	if memErr != nil {
+		return fmt.Errorf("resources set, but updating the sandbox total memory failed: %w", memErr)
+	}
+	return nil
 }
 
 // Execute runs the specified command in the container. It returns the PID of

@@ -56,6 +56,7 @@ go_test(
         "container_save_restore_test.go",
         "container_test.go",
         "devices_test.go",
+        "fake_sentry_test.go",
         "fdparking_test.go",
         "fscheckpoint_cordon_test.go",
         "metric_server_test.go",
@@ -63,6 +64,7 @@ go_test(
         "multi_container_test.go",
         "shared_volume_test.go",
         "trace_test.go",
+        "update_test.go",
     ],
     # Only run the default platform for the tsan test, which should
     # be compatible. For non-tsan builds, run all platforms.
@@ -84,6 +86,7 @@ go_test(
     deps = [
         "//pkg/abi/linux",
         "//pkg/cleanup",
+        "//pkg/control/server",
         "//pkg/cpuid",
         "//pkg/hostos",
         "//pkg/log",
@@ -141,6 +144,7 @@ go_test(
     size = "large",
     srcs = [
         "container_test.go",
+        "fake_sentry_test.go",
         "fscheckpoint_compat_test.go",
         "multi_container_test.go",
     ],
@@ -160,6 +164,7 @@ go_test(
     deps = [
         "//pkg/abi/linux",
         "//pkg/cleanup",
+        "//pkg/control/server",
         "//pkg/hostos",
         "//pkg/log",
         "//pkg/sentry/control/controlapi",
