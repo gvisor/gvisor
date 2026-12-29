@@ -139,7 +139,7 @@ func (d *packetMMapDispatcher) close() {
 	d.StopFD.Close()
 }
 
-func (d *packetMMapDispatcher) readMMappedPackets() (stack.PacketBufferList, bool, tcpip.Error) {
+func (d *packetMMapDispatcher) readMMappedPackets(processors *processorManager) (stack.PacketBufferList, bool, tcpip.Error) {
 	var pkts stack.PacketBufferList
 	hdr := tPacketHdr(d.ringBuffer[d.ringOffset*tpFrameSize:])
 	for hdr.tpStatus()&tpStatusUser == 0 {
@@ -163,7 +163,9 @@ func (d *packetMMapDispatcher) readMMappedPackets() (stack.PacketBufferList, boo
 		}
 	}
 
-	for hdr.tpStatus()&tpStatusUser == 1 {
+	// The ring may never empty under sustained traffic, so stop once the
+	// endpoint starts detaching.
+	for hdr.tpStatus()&tpStatusUser == 1 && !processors.detached.Load() {
 		// Copy out the packet from the mmapped frame to a locally owned buffer.
 		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: buffer.MakeWithView(buffer.NewViewWithData(hdr.Payload())),
@@ -184,7 +186,7 @@ func (d *packetMMapDispatcher) readMMappedPackets() (stack.PacketBufferList, boo
 // dispatch reads packets from an mmaped ring buffer and dispatches them to the
 // network stack.
 func (d *packetMMapDispatcher) dispatch(processors *processorManager) (bool, tcpip.Error) {
-	pkts, stopped, err := d.readMMappedPackets()
+	pkts, stopped, err := d.readMMappedPackets(processors)
 	defer pkts.Reset()
 	if err != nil || stopped {
 		return false, err
