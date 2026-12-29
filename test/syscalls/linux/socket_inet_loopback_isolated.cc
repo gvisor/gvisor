@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -23,6 +24,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/socket_inet_loopback_test_params.h"
@@ -32,6 +34,7 @@
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
+#include "test/util/timer_util.h"
 
 // Unit tests in this file will run in their own network namespace.
 
@@ -139,11 +142,33 @@ TEST_P(SocketInetLoopbackIsolatedTest, TCPPassiveCloseNoTimeWaitReuseTest) {
               SyscallSucceeds());
 }
 
+// BindAfterFinWait2 binds fd to addr, the address of a connection that closed
+// after the time closed and is in FIN_WAIT2. It retries until the connection
+// frees the address. This must take about as long as linger2, the TCP_LINGER2
+// timeout of the connection.
+PosixError BindAfterFinWait2(int fd, const sockaddr_storage& addr,
+                             socklen_t addrlen, absl::Time closed,
+                             absl::Duration linger2) {
+  while (bind(fd, AsSockAddr(&addr), addrlen) != 0) {
+    if (errno != EADDRINUSE) {
+      return PosixError(errno, "bind");
+    }
+    absl::SleepFor(absl::Milliseconds(100));
+  }
+  const absl::Duration elapsed = Now(CLOCK_MONOTONIC) - closed;
+  // A timer can fire slightly early, but not by a second. Without TCP_LINGER2,
+  // the timeout is 60 seconds.
+  if (elapsed < linger2 - absl::Seconds(1) || elapsed >= absl::Seconds(60)) {
+    return PosixError(EINVAL, absl::StrCat("address in use for ",
+                                           absl::FormatDuration(elapsed)));
+  }
+  return NoError();
+}
+
 // TCPFinWait2Test creates a pair of connected sockets then closes one end to
 // trigger FIN_WAIT2 state for the closed endpoint. Then it binds the same local
-// IP/port on a new socket and tries to connect. The connect should fail w/
-// an EADDRINUSE. Then we wait till the FIN_WAIT2 timeout is over and try the
-// bind/connect again with a new socket and this time it should succeed.
+// IP/port on a new socket, which must succeed only after the FIN_WAIT2 timeout,
+// and connects it.
 //
 // TCP timers are not S/R today, this can cause this test to be flaky when run
 // under random S/R due to timer being reset on a restore.
@@ -201,36 +226,15 @@ TEST_P(SocketInetLoopbackIsolatedTest, TCPFinWait2Test) {
       getsockname(conn_fd.get(), AsSockAddr(&conn_bound_addr), &conn_addrlen),
       SyscallSucceeds());
 
-  // close the connecting FD to trigger FIN_WAIT2  on the connected fd.
+  // Close the connecting FD to trigger FIN_WAIT2.
+  const absl::Time closed = Now(CLOCK_MONOTONIC);
   conn_fd.reset();
 
-  // Now bind and connect a new socket.
   const FileDescriptor conn_fd2 = ASSERT_NO_ERRNO_AND_VALUE(
       Socket(connector.family(), SOCK_STREAM, IPPROTO_TCP));
-
-  ASSERT_THAT(bind(conn_fd2.get(), AsSockAddr(&conn_bound_addr), conn_addrlen),
-              SyscallFailsWithErrno(EADDRINUSE));
-
-  // Sleep for the linger timeout to allow the FIN_WAIT2 timer to expire.
-  absl::SleepFor(absl::Seconds(kTCPLingerTimeout));
-
-  // Verify that we can bind and connect to the address.
-  // Try multiple times to make the test robust against timing variation.
-  constexpr int kMaxAttempts = 5;
-  int attempts = 0;
-  while (true) {
-    if (bind(conn_fd2.get(), AsSockAddr(&conn_bound_addr), conn_addrlen) >= 0) {
-      break;  // Bind Succeeded.
-    }
-    if (errno != EADDRINUSE) {
-      FAIL() << "bind failed with unexpected errno: " << errno;
-    }
-    attempts++;
-    if (attempts >= kMaxAttempts) {
-      FAIL() << "bind failed after " << attempts << " attempts";
-    }
-    absl::SleepFor(absl::Seconds(1));
-  }
+  ASSERT_NO_ERRNO(BindAfterFinWait2(conn_fd2.get(), conn_bound_addr,
+                                    conn_addrlen, closed,
+                                    absl::Seconds(kTCPLingerTimeout)));
 
   // Close the `accepted` end otherwise connect can return ECONNREFUSED.
   constexpr int kTCPLingerTimeout0 = 0;
@@ -294,6 +298,9 @@ TEST_P(SocketInetLoopbackIsolatedTest, TCPLinger2TimeoutAfterClose) {
       getsockname(conn_fd.get(), AsSockAddr(&conn_bound_addr), &conn_addrlen),
       SyscallSucceeds());
 
+  const FileDescriptor conn_fd2 = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(connector.family(), SOCK_STREAM, IPPROTO_TCP));
+
   // Disable cooperative saves after this point as TCP timers are not restored
   // across a S/R.
   {
@@ -304,21 +311,17 @@ TEST_P(SocketInetLoopbackIsolatedTest, TCPLinger2TimeoutAfterClose) {
                 SyscallSucceedsWithValue(0));
 
     // close the connecting FD to trigger FIN_WAIT2  on the connected fd.
+    const absl::Time closed = Now(CLOCK_MONOTONIC);
     conn_fd.reset();
 
-    absl::SleepFor(absl::Seconds(kTCPLingerTimeout + 2));
+    ASSERT_NO_ERRNO(BindAfterFinWait2(conn_fd2.get(), conn_bound_addr,
+                                      conn_addrlen, closed,
+                                      absl::Seconds(kTCPLingerTimeout)));
 
     // ds going out of scope will Re-enable S/R's since at this point the timer
     // must have fired and cleaned up the endpoint.
   }
 
-  // Now bind and connect a new socket and verify that we can immediately
-  // rebind the address bound by the conn_fd as it never entered TIME_WAIT.
-  const FileDescriptor conn_fd2 = ASSERT_NO_ERRNO_AND_VALUE(
-      Socket(connector.family(), SOCK_STREAM, IPPROTO_TCP));
-
-  ASSERT_THAT(bind(conn_fd2.get(), AsSockAddr(&conn_bound_addr), conn_addrlen),
-              SyscallSucceeds());
   ASSERT_THAT(
       RetryEINTR(connect)(conn_fd2.get(), AsSockAddr(&conn_addr), conn_addrlen),
       SyscallSucceeds());
