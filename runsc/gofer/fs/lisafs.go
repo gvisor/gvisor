@@ -958,7 +958,7 @@ func isSockTypeSupported(sockType uint32) bool {
 }
 
 // Connect implements lisafs.ControlFDImpl.Connect.
-func (fd *controlFDLisa) Connect(sockType uint32) (int, error) {
+func (fd *controlFDLisa) Connect(sockType uint32, blocking bool) (int, error) {
 	if !fd.Conn().Impl().(*connectionImpl).config.HostUDS.AllowOpen() {
 		logRejectedUdsConnectOnce.Do(func() {
 			log.Warningf("Rejecting attempt to connect to unix domain socket from host filesystem: %q. If you want to allow this, set flag --host-uds=open", fd.ControlFD.Node().FilePath())
@@ -979,7 +979,11 @@ func (fd *controlFDLisa) Connect(sockType uint32) (int, error) {
 		return -1, unix.ENXIO
 	}
 
-	sock, err := unix.Socket(unix.AF_UNIX, int(sockType), 0)
+	typ := int(sockType)
+	if !blocking {
+		typ |= unix.SOCK_NONBLOCK
+	}
+	sock, err := unix.Socket(unix.AF_UNIX, typ, 0)
 	if err != nil {
 		return -1, err
 	}
@@ -993,7 +997,7 @@ func (fd *controlFDLisa) Connect(sockType uint32) (int, error) {
 }
 
 // ConnectWithCreds implements lisafs.ControlFDImpl.ConnectWithCreds.
-func (fd *controlFDLisa) ConnectWithCreds(sockType uint32, uid lisafs.UID, gid lisafs.GID) (int, error) {
+func (fd *controlFDLisa) ConnectWithCreds(sockType uint32, blocking bool, uid lisafs.UID, gid lisafs.GID) (int, error) {
 	impl := fd.Conn().Impl().(*connectionImpl)
 	if !impl.config.HostUDS.AllowOpen() {
 		logRejectedUdsConnectOnce.Do(func() {
@@ -1050,11 +1054,11 @@ func (fd *controlFDLisa) ConnectWithCreds(sockType uint32, uid lisafs.UID, gid l
 		}
 	}()
 
-	return fd.Connect(sockType)
+	return fd.Connect(sockType, blocking)
 }
 
 // ConnectWithGroups implements lisafs.ControlFDImpl.ConnectWithGroups.
-func (fd *controlFDLisa) ConnectWithGroups(sockType uint32, uid lisafs.UID, gid lisafs.GID, groups []lisafs.GID) (int, error) {
+func (fd *controlFDLisa) ConnectWithGroups(sockType uint32, blocking bool, uid lisafs.UID, gid lisafs.GID, groups []lisafs.GID) (int, error) {
 	impl := fd.Conn().Impl().(*connectionImpl)
 	if !impl.config.HostUDS.AllowOpen() {
 		logRejectedUdsConnectOnce.Do(func() {
@@ -1067,13 +1071,13 @@ func (fd *controlFDLisa) ConnectWithGroups(sockType uint32, uid lisafs.UID, gid 
 		gids[i] = int(group)
 	}
 	if groupsAlreadySet(gids, impl.config.Groups) {
-		return fd.ConnectWithCreds(sockType, uid, gid)
+		return fd.ConnectWithCreds(sockType, blocking, uid, gid)
 	}
 	// setgroups(2) needs CAP_SETGID in the effective set, which ConnectWithCreds
 	// clears while the euid is changed. So the supplementary groups are changed
 	// before it.
 	return connectWithGroups(gids, func() (int, error) {
-		return fd.ConnectWithCreds(sockType, uid, gid)
+		return fd.ConnectWithCreds(sockType, blocking, uid, gid)
 	})
 }
 
