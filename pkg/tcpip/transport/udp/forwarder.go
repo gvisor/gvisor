@@ -113,7 +113,8 @@ func (r *ForwarderRequest) CreateEndpoint(queue *waiter.Queue) (tcpip.Endpoint, 
 	ep.localPort = r.id.Local.Port()
 	ep.remotePort = r.id.Remote.Port()
 	ep.effectiveNetProtos = []tcpip.NetworkProtocolNumber{r.pkt.NetworkProtocolNumber}
-	ep.boundPortFlags = ep.portFlags
+	// This endpoint has no reservation of its port.
+	ep.reservation.Flags = ep.portFlags
 
 	ep.rcvMu.Lock()
 	ep.rcvReady = true

@@ -125,6 +125,58 @@ TEST_P(PingSocketPayloadTest, PayloadTooLarge) {
 INSTANTIATE_TEST_SUITE_P(IP, PingSocketPayloadTest,
                          ::testing::Values(AF_INET, AF_INET6));
 
+class PingSocketConnectTest : public ::testing::TestWithParam<int> {
+ protected:
+  void SetUp() override {
+    addr_ = GetParam() == AF_INET ? V4Loopback() : V6Loopback();
+    PosixErrorOr<FileDescriptor> result = PingSocket();
+    if (!result.ok()) {
+      ASSERT_EQ(result.error().errno_value(), EACCES);
+      GTEST_SKIP() << "ping socket not supported";
+    }
+    sock_ = std::move(result).ValueOrDie();
+  }
+
+  static PosixErrorOr<FileDescriptor> PingSocket() {
+    return Socket(GetParam(), SOCK_DGRAM,
+                  GetParam() == AF_INET ? static_cast<int>(IPPROTO_ICMP)
+                                        : static_cast<int>(IPPROTO_ICMPV6));
+  }
+
+  TestAddress addr_{""};
+  FileDescriptor sock_;
+};
+
+// Closing a socket frees its identifier, also if the socket was connected after
+// it was bound.
+TEST_P(PingSocketConnectTest, CloseAfterBindAndConnectFreesIdentifier) {
+  ASSERT_THAT(bind(sock_.get(), AsSockAddr(&addr_.addr), addr_.addr_len),
+              SyscallSucceeds());
+  // The port is the identifier that the socket got.
+  TestAddress bound = addr_;
+  ASSERT_THAT(
+      getsockname(sock_.get(), AsSockAddr(&bound.addr), &bound.addr_len),
+      SyscallSucceeds());
+  ASSERT_THAT(connect(sock_.get(), AsSockAddr(&addr_.addr), addr_.addr_len),
+              SyscallSucceeds());
+  sock_.reset();
+
+  FileDescriptor other = ASSERT_NO_ERRNO_AND_VALUE(PingSocket());
+  EXPECT_THAT(bind(other.get(), AsSockAddr(&bound.addr), bound.addr_len),
+              SyscallSucceeds());
+}
+
+// A socket can connect to the same address again.
+TEST_P(PingSocketConnectTest, ConnectAgain) {
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_THAT(connect(sock_.get(), AsSockAddr(&addr_.addr), addr_.addr_len),
+                SyscallSucceeds());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(IP, PingSocketConnectTest,
+                         ::testing::Values(AF_INET, AF_INET6));
+
 TEST(PingSocket, ReceiveTOS) {
   PosixErrorOr<FileDescriptor> result =
       Socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP);

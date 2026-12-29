@@ -82,6 +82,19 @@ type endpoint struct {
 	mu sync.RWMutex `state:"nosave"`
 	// +checklocks:mu
 	ident uint16
+	// +checklocks:mu
+	registered registration
+}
+
+// registration is how an endpoint is registered with the stack. It must be removed
+// exactly as it was made, but the address and the NIC of the endpoint can change
+// before that. It is the zero value if the endpoint is not registered.
+//
+// +stateify savable
+type registration struct {
+	netProto tcpip.NetworkProtocolNumber
+	id       stack.TransportEndpointID
+	nic      tcpip.NICID
 }
 
 func newEndpoint(s *stack.Stack, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber, waiterQueue *waiter.Queue) (tcpip.Endpoint, tcpip.Error) {
@@ -129,9 +142,7 @@ func (e *endpoint) Close() {
 		case transport.DatagramEndpointStateClosed:
 			return false
 		case transport.DatagramEndpointStateBound, transport.DatagramEndpointStateConnected:
-			info := e.net.Info()
-			info.ID.Local = netip.AddrPortFrom(info.ID.Local.Addr(), e.ident)
-			e.stack.UnregisterTransportEndpoint([]tcpip.NetworkProtocolNumber{info.NetProto}, e.transProto, info.ID, e, ports.Flags{}, tcpip.NICID(e.ops.GetBindToDevice()))
+			e.unregister()
 		default:
 			panic(fmt.Sprintf("unhandled state = %s", state))
 		}
@@ -507,7 +518,7 @@ func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 	err := e.net.ConnectAndThen(addr, func(netProto tcpip.NetworkProtocolNumber, previousID, nextID stack.TransportEndpointID) tcpip.Error {
 		nextID.Local = netip.AddrPortFrom(nextID.Local.Addr(), ident)
 
-		nextID, err := e.registerWithStack(netProto, nextID)
+		nextID, err := e.registerWithStack(netProto, nextID) // +checklocksignore
 		if err != nil {
 			return err
 		}
@@ -576,18 +587,29 @@ func (*endpoint) Accept(*tcpip.FullAddress) (tcpip.Endpoint, *waiter.Queue, tcpi
 	return nil, nil, &tcpip.ErrNotSupported{}
 }
 
+// registerWithStack registers the endpoint for id, and then removes its old
+// registration. If it fails, the endpoint keeps the old one.
+//
+// +checklocks:e.mu
 func (e *endpoint) registerWithStack(netProto tcpip.NetworkProtocolNumber, id stack.TransportEndpointID) (stack.TransportEndpointID, tcpip.Error) {
-	bindToDevice := tcpip.NICID(e.ops.GetBindToDevice())
+	r := registration{netProto: netProto, id: id, nic: tcpip.NICID(e.ops.GetBindToDevice())}
+	if r == e.registered {
+		return id, nil
+	}
+	register := func() tcpip.Error {
+		return e.stack.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{r.netProto}, e.transProto, r.id, e, ports.Flags{}, r.nic)
+	}
+
 	if id.Local.Port() != 0 {
 		// The endpoint already has a local port, just attempt to
 		// register it.
-		return id, e.stack.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{netProto}, e.transProto, id, e, ports.Flags{}, bindToDevice)
-	}
-
-	// We need to find a port for the endpoint.
-	_, err := e.stack.PickEphemeralPort(e.stack.SecureRNG(), func(p uint16) (bool, tcpip.Error) {
-		id.Local = netip.AddrPortFrom(id.Local.Addr(), p)
-		err := e.stack.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{netProto}, e.transProto, id, e, ports.Flags{}, bindToDevice)
+		if err := register(); err != nil {
+			return id, err
+		}
+	} else if _, err := e.stack.PickEphemeralPort(e.stack.SecureRNG(), func(p uint16) (bool, tcpip.Error) {
+		// We need to find a port for the endpoint.
+		r.id.Local = netip.AddrPortFrom(id.Local.Addr(), p)
+		err := register()
 		switch err.(type) {
 		case nil:
 			return true, nil
@@ -596,9 +618,23 @@ func (e *endpoint) registerWithStack(netProto tcpip.NetworkProtocolNumber, id st
 		default:
 			return false, err
 		}
-	})
+	}); err != nil {
+		return id, err
+	}
 
-	return id, err
+	e.unregister()
+	e.registered = r
+	return r.id, nil
+}
+
+// unregister removes the registration of the endpoint, if it has one.
+//
+// +checklocks:e.mu
+func (e *endpoint) unregister() {
+	if r := e.registered; r != (registration{}) {
+		e.stack.UnregisterTransportEndpoint([]tcpip.NetworkProtocolNumber{r.netProto}, e.transProto, r.id, e, ports.Flags{}, r.nic)
+		e.registered = registration{}
+	}
 }
 
 // +checklocks:e.mu
@@ -612,7 +648,7 @@ func (e *endpoint) bindLocked(addr tcpip.FullAddress) tcpip.Error {
 	var ident uint16
 	err := e.net.BindAndThen(addr, func(boundNetProto tcpip.NetworkProtocolNumber, boundAddr netip.Addr) tcpip.Error {
 		id := stack.TransportEndpointID{Local: netip.AddrPortFrom(addr.Addr, addr.Port)}
-		id, err := e.registerWithStack(boundNetProto, id)
+		id, err := e.registerWithStack(boundNetProto, id) // +checklocksignore
 		if err != nil {
 			return err
 		}

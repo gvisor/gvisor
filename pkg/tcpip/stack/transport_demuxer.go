@@ -482,11 +482,18 @@ func (ep *multiPortEndpoint) unregisterEndpoint(t TransportEndpoint, flags ports
 	return len(ep.endpoints) == 0
 }
 
-func (d *transportDemuxer) singleRegisterEndpoint(netProto tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
-	if id.Remote.Port() != 0 {
-		// SO_REUSEPORT only applies to bound/listening endpoints.
+// registrationFlags returns the flags with which an endpoint is registered.
+func registrationFlags(protocol tcpip.TransportProtocolNumber, id TransportEndpointID, flags ports.Flags) ports.Flags {
+	// SO_REUSEPORT only applies to bound/listening endpoints. Only UDP endpoints can
+	// also be connected to the same peer.
+	if id.Remote.Port() != 0 && protocol != header.UDPProtocolNumber {
 		flags.LoadBalanced = false
 	}
+	return flags
+}
+
+func (d *transportDemuxer) singleRegisterEndpoint(netProto tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
+	flags = registrationFlags(protocol, id, flags)
 
 	eps, ok := d.protocol[protocolIDs{netProto, protocol}]
 	if !ok {
@@ -513,10 +520,7 @@ func (d *transportDemuxer) singleRegisterEndpoint(netProto tcpip.NetworkProtocol
 }
 
 func (d *transportDemuxer) singleCheckEndpoint(netProto tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
-	if id.Remote.Port() != 0 {
-		// SO_REUSEPORT only applies to bound/listening endpoints.
-		flags.LoadBalanced = false
-	}
+	flags = registrationFlags(protocol, id, flags)
 
 	eps, ok := d.protocol[protocolIDs{netProto, protocol}]
 	if !ok {
@@ -537,10 +541,7 @@ func (d *transportDemuxer) singleCheckEndpoint(netProto tcpip.NetworkProtocolNum
 // unregisterEndpoint unregisters the endpoint with the given id such that it
 // won't receive any more packets.
 func (d *transportDemuxer) unregisterEndpoint(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) {
-	if id.Remote.Port() != 0 {
-		// SO_REUSEPORT only applies to bound/listening endpoints.
-		flags.LoadBalanced = false
-	}
+	flags = registrationFlags(protocol, id, flags)
 
 	for _, n := range netProtos {
 		if eps, ok := d.protocol[protocolIDs{n, protocol}]; ok {
