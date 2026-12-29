@@ -643,7 +643,8 @@ func SchedSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 		}
 
 		// Note that we do not enforce CAP_SYS_NICE for increasing one's *own* nice priority.
-		// This matches Setpriority(), and doesn't matter since niceness has no effect.
+		// This matches Setpriority(). Niceness only changes the order in which
+		// POSIX message queues serve the tasks that wait on them.
 	}
 
 	if schedAttr.SchedFlags&^supportedSchedFlags != 0 {
@@ -1063,7 +1064,8 @@ func Setpriority(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 			}
 
 			// Note that we do not enforce CAP_SYS_NICE for increasing one's *own* nice priority.
-			// This doesn't matter since niceness has no effect.
+			// Niceness only changes the order in which POSIX message queues serve
+			// the tasks that wait on them.
 		}
 
 		task.SetNiceness(niceval)

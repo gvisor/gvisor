@@ -97,6 +97,12 @@ type UserCounters struct {
 
 	// +checkatomic
 	rlimitNProc atomicbitops.Uint64
+
+	// msgQueueBytes is the number of bytes charged to the user for POSIX
+	// message queues.
+	//
+	// +checkatomic
+	msgQueueBytes atomicbitops.Uint64
 }
 
 // incRLimitNProc increments the rlimitNProc counter.
@@ -114,6 +120,24 @@ func (uc *UserCounters) incRLimitNProc(ctx context.Context) error {
 // decRLimitNProc decrements the rlimitNProc counter.
 func (uc *UserCounters) decRLimitNProc() {
 	uc.rlimitNProc.Add(^uint64(0))
+}
+
+// IncMsgQueueBytes implements mq.ByteCounter.IncMsgQueueBytes.
+func (uc *UserCounters) IncMsgQueueBytes(n, limit uint64) bool {
+	for {
+		cur := uc.msgQueueBytes.Load()
+		if cur+n < cur || cur+n > limit {
+			return false
+		}
+		if uc.msgQueueBytes.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+// DecMsgQueueBytes implements mq.ByteCounter.DecMsgQueueBytes.
+func (uc *UserCounters) DecMsgQueueBytes(n uint64) {
+	uc.msgQueueBytes.Add(-n)
 }
 
 // CgroupMount contains the cgroup mount. These mounts are created for the root
