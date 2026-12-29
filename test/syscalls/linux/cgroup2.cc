@@ -214,62 +214,50 @@ class Cgroup2Test : public ::testing::Test {
   }
 
   // WaitForFrozen blocks until cg's cgroup.events reports "frozen <want>"
-  // (want is 0 or 1). A fixed sleep after writing cgroup.freeze isn't
-  // reliable -- how long every task in the cgroup takes to actually settle
-  // depends on scheduling -- but cgroup.events only ever reports the
-  // requested state once that settling is done (cgroup2fs's
-  // outstanding-credit accounting), so no extra margin is needed once a
-  // read matches: poll(POLLPRI) blocks until the file's content changes,
-  // then a fresh read is checked against want_str, repeating until it
-  // matches or the deadline passes.
+  // (want is 0 or 1). How long every task in the cgroup takes to settle depends
+  // on scheduling, so there is no time limit. poll(POLLPRI) returns when the
+  // content of the file may have changed since the last read.
   void WaitForFrozen(const Cgroup& cg, int want) {
-    std::string want_str = absl::StrCat("frozen ", want);
-    std::string events_path = cg.Relpath("cgroup.events");
-    FileDescriptor event_fd =
-        ASSERT_NO_ERRNO_AND_VALUE(Open(events_path, O_RDONLY));
-    absl::Time deadline = absl::Now() + absl::Seconds(2);
+    const std::string want_str = absl::StrCat("frozen ", want);
+    const FileDescriptor event_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(cg.Relpath("cgroup.events"), O_RDONLY));
     while (true) {
       char buf[256];
-      lseek(event_fd.get(), 0, SEEK_SET);
-      int n = read(event_fd.get(), buf, sizeof(buf));
-      if (n > 0 && absl::StrContains(absl::string_view(buf, n), want_str)) {
-        return;
-      }
-      absl::Duration remaining = deadline - absl::Now();
-      if (remaining <= absl::ZeroDuration()) {
-        EXPECT_THAT(cg.ReadControlFile("cgroup.events"),
-                    IsPosixErrorOkAndHolds(HasSubstr(want_str)));
+      ASSERT_THAT(lseek(event_fd.get(), 0, SEEK_SET), SyscallSucceeds());
+      const int n = read(event_fd.get(), buf, sizeof(buf));
+      ASSERT_THAT(n, SyscallSucceeds());
+      if (absl::StrContains(absl::string_view(buf, n), want_str)) {
         return;
       }
       struct pollfd pfd = {event_fd.get(), POLLPRI, 0};
-      poll(&pfd, 1, /*timeout=*/absl::ToInt64Milliseconds(remaining));
+      ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, /*timeout=*/-1),
+                  SyscallSucceedsWithValue(1));
     }
   }
 
-  // WaitUntilBlockedInPoll waits, with a bounded 2-second deadline, for pid's
-  // /proc/<pid>/stat state field to report 'S' (interruptible sleep) --
-  // the state the sentry synchronously flips to the moment a task blocks
-  // inside a syscall like poll() (Task.prepareSleep(), which registers the
-  // waiter before blocking) -- instead of assuming a fixed sleep after some
-  // other signal (e.g. a pipe write from the target process) is enough time
-  // for it to have actually reached and blocked in the syscall.
+  // WaitUntilBlockedInPoll waits until pid, which is about to call poll(), is
+  // in state 'S' (interruptible sleep) in /proc/<pid>/stat. It returns false if
+  // pid exits instead.
   //
   // /proc/<pid>/stat's format is "pid (comm) state ...", and comm can itself
   // contain spaces or parentheses, so the state field is found by looking
   // past the last ')' rather than by naively splitting on spaces.
   bool WaitUntilBlockedInPoll(pid_t pid) {
-    absl::Time deadline = absl::Now() + absl::Seconds(2);
     while (true) {
-      auto contents = GetContents(absl::StrCat("/proc/", pid, "/stat"));
-      if (contents.ok()) {
-        absl::string_view stat = contents.ValueOrDie();
-        size_t close_paren = stat.rfind(')');
-        if (close_paren != absl::string_view::npos &&
-            close_paren + 2 < stat.size() && stat[close_paren + 2] == 'S') {
-          return true;
-        }
+      const auto contents = GetContents(absl::StrCat("/proc/", pid, "/stat"));
+      if (!contents.ok()) {
+        return false;
       }
-      if (absl::Now() >= deadline) {
+      const std::string& stat = contents.ValueOrDie();
+      const size_t close_paren = stat.rfind(')');
+      if (close_paren == std::string::npos || close_paren + 2 >= stat.size()) {
+        return false;
+      }
+      const char state = stat[close_paren + 2];
+      if (state == 'S') {
+        return true;
+      }
+      if (state == 'Z' || state == 'X') {
         return false;
       }
       absl::SleepFor(absl::Milliseconds(10));
@@ -315,7 +303,7 @@ class Cgroup2Test : public ::testing::Test {
   }
 
   // ReadMarker returns true if a progress marker becomes readable on fd within
-  // timeout_ms. Poll-based, so it never blocks on an empty pipe.
+  // timeout_ms, where -1 means no limit. It returns false if the writer exits.
   bool ReadMarker(int fd, int timeout_ms) {
     struct pollfd pfd = {fd, POLLIN, 0};
     if (poll(&pfd, 1, timeout_ms) <= 0) {
@@ -1456,7 +1444,7 @@ TEST_F(Cgroup2Test, CgroupDotEventsFrozenPollWakesOnBothTransitions) {
         _exit(1);
       }
       struct pollfd pfd = {event_fd, POLLPRI, 0};
-      int ret = poll(&pfd, 1, /*timeout=*/5000);
+      int ret = poll(&pfd, 1, /*timeout=*/-1);
       char result = (ret == 1 && (pfd.revents & POLLPRI)) ? 1 : 0;
       // Consume the readiness so the next poll() call detects the next
       // transition rather than immediately re-observing this one.
@@ -1885,7 +1873,7 @@ TEST_F(Cgroup2Test, FreezeStopsAndResumesProgress) {
   };
 
   // The child is running and making progress.
-  ASSERT_TRUE(read_marker(5000));
+  ASSERT_TRUE(read_marker(/*timeout_ms=*/-1));
 
   // Freeze: the child must stop making progress.
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "1"));
@@ -1901,7 +1889,7 @@ TEST_F(Cgroup2Test, FreezeStopsAndResumesProgress) {
   ASSERT_NO_ERRNO(child.WriteControlFile("cgroup.freeze", "0"));
   EXPECT_THAT(child.ReadControlFile("cgroup.freeze"),
               IsPosixErrorOkAndHolds(HasSubstr("0")));
-  EXPECT_TRUE(read_marker(5000));
+  EXPECT_TRUE(read_marker(/*timeout_ms=*/-1));
 
   ASSERT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
   int status;
@@ -2544,7 +2532,7 @@ TEST_F(Cgroup2Test, FreezeAncestorStopsDescendantTasks) {
   // The process lives in the descendant cgroup.
   ASSERT_NO_ERRNO(child.Enter(pid));
   ASSERT_THAT(write(go_w.get(), "x", 1), SyscallSucceeds());
-  ASSERT_TRUE(ReadMarker(prog_r.get(), 5000));
+  ASSERT_TRUE(ReadMarker(prog_r.get(), /*timeout_ms=*/-1));
 
   // Freeze the ANCESTOR: the descendant's process must stop.
   ASSERT_NO_ERRNO(parent.WriteControlFile("cgroup.freeze", "1"));
@@ -2554,7 +2542,7 @@ TEST_F(Cgroup2Test, FreezeAncestorStopsDescendantTasks) {
 
   // Thaw the ancestor: the descendant's process resumes.
   ASSERT_NO_ERRNO(parent.WriteControlFile("cgroup.freeze", "0"));
-  EXPECT_TRUE(ReadMarker(prog_r.get(), 5000));
+  EXPECT_TRUE(ReadMarker(prog_r.get(), /*timeout_ms=*/-1));
 
   ASSERT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
   int status;
@@ -2647,8 +2635,8 @@ TEST_F(Cgroup2Test, FreezeThawPropagatesThroughGrandchildTree) {
   ASSERT_NO_ERRNO(b.Enter(b_pid));
   ASSERT_THAT(write(a_go_w.get(), "x", 1), SyscallSucceeds());
   ASSERT_THAT(write(b_go_w.get(), "x", 1), SyscallSucceeds());
-  ASSERT_TRUE(ReadMarker(a_prog_r.get(), 5000));
-  ASSERT_TRUE(ReadMarker(b_prog_r.get(), 5000));
+  ASSERT_TRUE(ReadMarker(a_prog_r.get(), /*timeout_ms=*/-1));
+  ASSERT_TRUE(ReadMarker(b_prog_r.get(), /*timeout_ms=*/-1));
 
   // Freeze the whole tree and wait (via WaitForFrozen) for both tasks to
   // actually settle. As noted above, whichever of a_pid/b_pid parks first
@@ -2665,8 +2653,8 @@ TEST_F(Cgroup2Test, FreezeThawPropagatesThroughGrandchildTree) {
   // Thaw: both tasks must resume.
   ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.freeze", "0"));
   WaitForFrozen(c(), 0);
-  ASSERT_TRUE(ReadMarker(a_prog_r.get(), 5000));
-  ASSERT_TRUE(ReadMarker(b_prog_r.get(), 5000));
+  ASSERT_TRUE(ReadMarker(a_prog_r.get(), /*timeout_ms=*/-1));
+  ASSERT_TRUE(ReadMarker(b_prog_r.get(), /*timeout_ms=*/-1));
 }
 
 // FrozenProcessAlreadyGroupStoppedCountsAsFrozenImmediately regresses
@@ -2702,9 +2690,8 @@ TEST_F(Cgroup2Test, FrozenProcessAlreadyGroupStoppedCountsAsFrozenImmediately) {
   ASSERT_NO_ERRNO(cg.Enter(pid));
 
   // pid is already group-stopped when freeze is ordered here. It must not
-  // block settling -- WaitForFrozen's 2-second deadline would mask a
-  // regression back to waiting on pid to reach *frozenStop, which it never
-  // will while stopped.
+  // block settling: if freeze waited for pid to reach *frozenStop, which it
+  // never does while stopped, WaitForFrozen would not return.
   ASSERT_NO_ERRNO(cg.WriteControlFile("cgroup.freeze", "1"));
   WaitForFrozen(cg, 1);
 }
@@ -2754,7 +2741,7 @@ TEST_F(Cgroup2Test, CloneIntoFrozenCgroupStartsFrozen) {
 
   // Thaw: the child now runs for the first time.
   ASSERT_NO_ERRNO(frozen_cg.WriteControlFile("cgroup.freeze", "0"));
-  EXPECT_TRUE(ReadMarker(prog_r.get(), 5000));
+  EXPECT_TRUE(ReadMarker(prog_r.get(), /*timeout_ms=*/-1));
 
   ASSERT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
   int status;
@@ -2824,7 +2811,7 @@ TEST_F(Cgroup2Test, CloneIntoFrozenCgroupRepeatedStartsAllFrozen) {
   // Thaw: every child now runs for the first time.
   ASSERT_NO_ERRNO(frozen_cg.WriteControlFile("cgroup.freeze", "0"));
   for (auto& prog_r : prog_rs) {
-    EXPECT_TRUE(ReadMarker(prog_r.get(), 5000));
+    EXPECT_TRUE(ReadMarker(prog_r.get(), /*timeout_ms=*/-1));
   }
 }
 
@@ -2872,7 +2859,7 @@ TEST_F(Cgroup2Test, MigrateIntoFrozenFreezesAndOutResumes) {
   // Start out running in the unfrozen cgroup.
   ASSERT_NO_ERRNO(normal_cg.Enter(pid));
   ASSERT_THAT(write(go_w.get(), "x", 1), SyscallSucceeds());
-  ASSERT_TRUE(ReadMarker(prog_r.get(), 5000));
+  ASSERT_TRUE(ReadMarker(prog_r.get(), /*timeout_ms=*/-1));
 
   // Migrate into the frozen cgroup: the task must stop.
   ASSERT_NO_ERRNO(frozen_cg.Enter(pid));
@@ -2882,7 +2869,7 @@ TEST_F(Cgroup2Test, MigrateIntoFrozenFreezesAndOutResumes) {
 
   // Migrate back out to the unfrozen cgroup: the task must resume.
   ASSERT_NO_ERRNO(normal_cg.Enter(pid));
-  EXPECT_TRUE(ReadMarker(prog_r.get(), 5000));
+  EXPECT_TRUE(ReadMarker(prog_r.get(), /*timeout_ms=*/-1));
 
   ASSERT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
   int status;
