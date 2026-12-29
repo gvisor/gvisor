@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -36,6 +37,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/syscalls/linux/ip_socket_test_util.h"
@@ -434,7 +436,33 @@ TEST(PacketMmapTest, SetRingAfterMmapFails) {
               SyscallFailsWithErrno(EBUSY));
 }
 
-TEST(PacketMmapTest, MmapCopy) {
+class PacketOptionFamilyTest : public ::testing::TestWithParam<int> {};
+
+TEST_P(PacketOptionFamilyTest, RequiresPacketSocket) {
+  const FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_DGRAM, 0));
+  constexpr int kCopyThresh = 1;
+  EXPECT_THAT(setsockopt(sock.get(), SOL_PACKET, PACKET_COPY_THRESH,
+                         &kCopyThresh, sizeof(kCopyThresh)),
+              SyscallFailsWithErrno(ENOPROTOOPT));
+
+  int version = TPACKET_V1;
+  socklen_t len = sizeof(version);
+  EXPECT_THAT(
+      getsockopt(sock.get(), SOL_PACKET, PACKET_HDRLEN, &version, &len),
+      SyscallFailsWithErrno(GetParam() == AF_INET ? EOPNOTSUPP : ENOPROTOOPT));
+}
+
+INSTANTIATE_TEST_SUITE_P(PacketMmapTest, PacketOptionFamilyTest,
+                         ::testing::Values(AF_INET, AF_INET6));
+
+// The parameter is the values that PACKET_COPY_THRESH is set to, in order.
+class PacketMmapCopyTest : public ::testing::TestWithParam<std::vector<int>> {};
+
+// Verifies that a packet that does not fit in a ring frame is truncated in the
+// ring, and also queued for receive calls only if PACKET_COPY_THRESH is
+// nonzero.
+TEST_P(PacketMmapCopyTest, MmapCopy) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
       HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
   sockaddr_ll bind_addr = {
@@ -465,29 +493,226 @@ TEST(PacketMmapTest, MmapCopy) {
     ASSERT_THAT(munmap(ring, tp_block_size * tp_block_nr), SyscallSucceeds());
   });
 
+  for (const int copy_thresh : GetParam()) {
+    ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_COPY_THRESH,
+                           &copy_thresh, sizeof(copy_thresh)),
+                SyscallSucceeds());
+  }
+  const bool copied = !GetParam().empty() && GetParam().back() != 0;
+
   std::string kMessage = "123abc" + std::string(1000, '*');
   ASSERT_THAT(
       sendto(mmap_sock.get(), kMessage.c_str(), kMessage.size(), 0 /* flags */,
              reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)),
       SyscallSucceeds());
 
-  // Wait for the packet to become available on both sockets.
+  // Wait for the packet to become available.
   struct pollfd pfd = {};
   pfd.fd = mmap_sock.get();
   pfd.revents = 0;
   pfd.events = POLLIN | POLLRDNORM | POLLERR;
   ASSERT_THAT(poll(&pfd, 1, -1), SyscallSucceeds());
 
-  char buf[1024];
-  socklen_t src_len = sizeof(kMessage);
-  EXPECT_THAT(recvfrom(mmap_sock.get(), buf, sizeof(buf), 0,
-                       reinterpret_cast<sockaddr*>(&bind_addr), &src_len),
-              SyscallSucceedsWithValue(kMessage.size()));
-
   tpacket_hdr* hdr = reinterpret_cast<tpacket_hdr*>(ring);
+  // poll can return when the copy is queued, before the frame is ready.
+  while (
+      !(__atomic_load_n(&hdr->tp_status, __ATOMIC_ACQUIRE) & TP_STATUS_USER)) {
+    sched_yield();
+  }
   EXPECT_EQ(hdr->tp_status & (TP_STATUS_USER | TP_STATUS_COPY),
-            TP_STATUS_USER | TP_STATUS_COPY);
+            copied ? TP_STATUS_USER | TP_STATUS_COPY : TP_STATUS_USER);
   EXPECT_EQ(hdr->tp_snaplen, tp_frame_size - hdr->tp_mac);
+
+  // The copy is queued before the frame is ready, so there is nothing to wait
+  // for.
+  char buf[1024];
+  const ssize_t received =
+      recv(mmap_sock.get(), buf, sizeof(buf), MSG_DONTWAIT);
+  if (!copied) {
+    EXPECT_THAT(received, SyscallFailsWithErrno(EAGAIN));
+    return;
+  }
+  ASSERT_THAT(received, SyscallSucceedsWithValue(kMessage.size()));
+  EXPECT_EQ(absl::string_view(buf, received), kMessage);
+}
+
+INSTANTIATE_TEST_SUITE_P(PacketMmapTest, PacketMmapCopyTest,
+                         ::testing::Values(std::vector<int>{},
+                                           std::vector<int>{1},
+                                           std::vector<int>{-1},
+                                           std::vector<int>{1, 0}));
+
+// Verifies that TP_STATUS_COPY is set exactly for the packets that are also
+// queued for receive calls, when the receive buffer has no room for them all.
+TEST(PacketMmapTest, CopyWithFullReceiveBuffer) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
+  const sockaddr_ll bind_addr = {
+      .sll_family = AF_PACKET,
+      .sll_protocol = htons(ETH_P_ALL),
+      .sll_ifindex = ASSERT_NO_ERRNO_AND_VALUE(GetLoopbackIndex()),
+      .sll_halen = ETH_ALEN,
+  };
+  const FileDescriptor mmap_sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL)));
+
+  constexpr uint32_t kFrameSize = 256;
+  const uint32_t block_size = kPageSize;
+  tpacket_req req = {
+      .tp_block_size = block_size,
+      .tp_block_nr = 1,
+      .tp_frame_size = kFrameSize,
+      .tp_frame_nr = block_size / kFrameSize,
+  };
+  void* const ring = ASSERT_NO_ERRNO_AND_VALUE(MakePacketMmapRing(
+      mmap_sock.get(), reinterpret_cast<const sockaddr*>(&bind_addr),
+      sizeof(bind_addr), &req));
+  const auto ring_cleanup = Cleanup([ring, block_size] {
+    ASSERT_THAT(munmap(ring, block_size), SyscallSucceeds());
+  });
+
+  constexpr int kCopyThresh = 1;
+  ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_PACKET, PACKET_COPY_THRESH,
+                         &kCopyThresh, sizeof(kCopyThresh)),
+              SyscallSucceeds());
+  // The kernel raises this to its minimum.
+  int rcvbuf = 1;
+  ASSERT_THAT(setsockopt(mmap_sock.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf,
+                         sizeof(rcvbuf)),
+              SyscallSucceeds());
+  socklen_t rcvbuf_len = sizeof(rcvbuf);
+  ASSERT_THAT(
+      getsockopt(mmap_sock.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, &rcvbuf_len),
+      SyscallSucceeds());
+
+  // Each queued packet uses at least its own size of the receive buffer, so the
+  // buffer is full before the last packet.
+  std::vector<char> packet(1000);
+  const int packets = rcvbuf / packet.size() + 2;
+  std::vector<int> copied;
+  for (int i = 0; i < packets; ++i) {
+    memcpy(&packet[ETH_HLEN], &i, sizeof(i));
+    ASSERT_THAT(
+        sendto(mmap_sock.get(), packet.data(), packet.size(), /*flags=*/0,
+               reinterpret_cast<const sockaddr*>(&bind_addr),
+               sizeof(bind_addr)),
+        SyscallSucceedsWithValue(packet.size()));
+
+    char* const frame =
+        static_cast<char*>(ring) + (i % req.tp_frame_nr) * kFrameSize;
+    tpacket_hdr* const hdr = reinterpret_cast<tpacket_hdr*>(frame);
+    // The queued packets make the socket readable, so poll cannot wait for the
+    // frame.
+    uint64_t status;
+    while (!((status = __atomic_load_n(&hdr->tp_status, __ATOMIC_ACQUIRE)) &
+             TP_STATUS_USER)) {
+      sched_yield();
+    }
+    int number;
+    memcpy(&number, frame + hdr->tp_mac + ETH_HLEN, sizeof(number));
+    ASSERT_EQ(number, i);
+    ASSERT_LT(hdr->tp_snaplen, hdr->tp_len);
+    if (status & TP_STATUS_COPY) {
+      copied.push_back(i);
+    }
+    __atomic_store_n(&hdr->tp_status, TP_STATUS_KERNEL, __ATOMIC_RELEASE);
+  }
+
+  std::vector<int> queued;
+  ssize_t received;
+  while ((received = recv(mmap_sock.get(), packet.data(), packet.size(),
+                          MSG_DONTWAIT)) >= 0) {
+    ASSERT_EQ(received, packet.size());
+    int number;
+    memcpy(&number, &packet[ETH_HLEN], sizeof(number));
+    queued.push_back(number);
+  }
+  ASSERT_THAT(received, SyscallFailsWithErrno(EAGAIN));
+
+  EXPECT_EQ(copied, queued);
+  EXPECT_THAT(queued, ::testing::Contains(0));
+  EXPECT_THAT(queued, ::testing::Not(::testing::Contains(packets - 1)));
+}
+
+// Verifies that no data is reported for a packet in a ring frame that ends
+// before the offset of the data.
+TEST(PacketMmapTest, FrameWithoutRoomForData) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_DGRAM, ETH_P_IP)));
+  const sockaddr_ll bind_addr = {
+      .sll_family = AF_PACKET,
+      .sll_protocol = htons(ETH_P_IP),
+      .sll_ifindex = ASSERT_NO_ERRNO_AND_VALUE(GetLoopbackIndex()),
+      .sll_halen = ETH_ALEN,
+  };
+  const FileDescriptor mmap_sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_PACKET, SOCK_DGRAM, 0));
+
+  // The smallest frame that has room for the headers.
+  constexpr uint32_t kFrameSize = TPACKET_ALIGN(TPACKET_HDRLEN);
+  const uint32_t block_size = kPageSize;
+  tpacket_req req = {
+      .tp_block_size = block_size,
+      .tp_block_nr = 1,
+      .tp_frame_size = kFrameSize,
+      .tp_frame_nr = block_size / kFrameSize,
+  };
+  void* const ring = ASSERT_NO_ERRNO_AND_VALUE(MakePacketMmapRing(
+      mmap_sock.get(), reinterpret_cast<const sockaddr*>(&bind_addr),
+      sizeof(bind_addr), &req));
+  const auto ring_cleanup = Cleanup([ring, block_size] {
+    ASSERT_THAT(munmap(ring, block_size), SyscallSucceeds());
+  });
+
+  constexpr char kMessage[] = "123abc";
+  ASSERT_THAT(
+      sendto(mmap_sock.get(), kMessage, sizeof(kMessage), /*flags=*/0,
+             reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)),
+      SyscallSucceedsWithValue(sizeof(kMessage)));
+
+  struct pollfd pfd = {.fd = mmap_sock.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, /*nfds=*/1, /*timeout=*/-1),
+              SyscallSucceedsWithValue(1));
+  const tpacket_hdr* const hdr = reinterpret_cast<const tpacket_hdr*>(ring);
+  EXPECT_GT(hdr->tp_mac, kFrameSize);
+  EXPECT_EQ(hdr->tp_len, sizeof(kMessage));
+  EXPECT_EQ(hdr->tp_snaplen, 0);
+}
+
+TEST(PacketMmapTest, GetCopyThresh) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
+  const FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL)));
+  for (const int want : {5, -1, 0}) {
+    ASSERT_THAT(setsockopt(sock.get(), SOL_PACKET, PACKET_COPY_THRESH, &want,
+                           sizeof(want)),
+                SyscallSucceeds());
+    int got = 1;
+    socklen_t len = sizeof(got);
+    const int ret =
+        getsockopt(sock.get(), SOL_PACKET, PACKET_COPY_THRESH, &got, &len);
+    if (ret < 0 && errno == ENOPROTOOPT && !IsRunningOnGvisor()) {
+      GTEST_SKIP() << "getsockopt(PACKET_COPY_THRESH) needs Linux 6.9";
+    }
+    ASSERT_THAT(ret, SyscallSucceeds());
+    EXPECT_EQ(len, sizeof(got));
+    EXPECT_EQ(got, want);
+  }
+}
+
+TEST(PacketMmapTest, CopyThreshRequiresIntLength) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      HavePacketSocketCapability(SOCK_RAW, ETH_P_ALL)));
+  const FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL)));
+  constexpr int64_t kCopyThresh = 1;
+  for (const socklen_t len : {sizeof(int16_t), sizeof(int64_t)}) {
+    EXPECT_THAT(setsockopt(sock.get(), SOL_PACKET, PACKET_COPY_THRESH,
+                           &kCopyThresh, len),
+                SyscallFailsWithErrno(EINVAL))
+        << "length " << len;
+  }
 }
 
 TEST(PacketMmapTest, SetVersion) {

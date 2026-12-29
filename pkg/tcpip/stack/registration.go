@@ -187,10 +187,11 @@ type MappablePacketEndpoint interface {
 	// nil if there is none.
 	GetPacketMMapEndpoint() PacketMMapEndpoint
 
-	// HandlePacketMMapCopy is a function that is called when a packet received is
-	// too large for the buffer size specified for the memory mapped endpoint. In
-	// this case, the packet is copied and passed to the original packet endpoint.
-	HandlePacketMMapCopy(nicID tcpip.NICID, netProto tcpip.NetworkProtocolNumber, pkt *PacketBuffer)
+	// HandlePacketMMapCopy is called when a received packet is too large for a
+	// frame of the memory mapped endpoint. It queues a copy of the packet on the
+	// original packet endpoint if the endpoint's copy threshold is set, and
+	// returns whether it queued the packet.
+	HandlePacketMMapCopy(nicID tcpip.NICID, netProto tcpip.NetworkProtocolNumber, pkt *PacketBuffer) bool
 }
 
 // PacketMMapOpts are the options for initializing a PacketMMapEndpoint.

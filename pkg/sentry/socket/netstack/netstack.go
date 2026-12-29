@@ -1937,6 +1937,14 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 
 // getSockOptPacket implements linux getsockopt(2) when the level is SOL_PACKET.
 func (s *sock) getSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, outPtr hostarch.Addr, outLen int) (marshal.Marshallable, *syserr.Error) {
+	switch s.family {
+	case linux.AF_PACKET:
+	case linux.AF_INET:
+		// Unlike setsockopt, getsockopt fails with EOPNOTSUPP on IPv4 sockets.
+		return nil, syserr.ErrNotSupported
+	default:
+		return nil, syserr.ErrProtocolNotAvailable
+	}
 	if _, ok := ep.(tcpip.Endpoint); !ok {
 		log.Warningf("SOL_PACKET options not supported on endpoints other than tcpip.Endpoint: option = %d, endpoint = %T", name, ep)
 		return nil, syserr.ErrUnknownProtocolOption
@@ -1957,6 +1965,12 @@ func (s *sock) getSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, out
 		}
 	case linux.PACKET_RESERVE:
 		v, err := ep.GetSockOptInt(tcpip.PacketMMapReserveOption)
+		if err != nil {
+			return nil, syserr.TranslateNetstackError(err)
+		}
+		return truncateInt32Result(primitive.Int32(v), outLen)
+	case linux.PACKET_COPY_THRESH:
+		v, err := ep.GetSockOptInt(tcpip.PacketMMapCopyThresholdOption)
 		if err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
@@ -3028,6 +3042,9 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 
 // setSockOptPacket implements the linux setsockopt(2) when the level is SOL_PACKET.
 func (s *sock) setSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, optVal []byte) *syserr.Error {
+	if s.family != linux.AF_PACKET {
+		return syserr.ErrProtocolNotAvailable
+	}
 	switch name {
 	case linux.PACKET_RX_RING:
 		var tpacketReq linux.TpacketReq
@@ -3079,6 +3096,12 @@ func (s *sock) setSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, opt
 		s.packetMmapMu.Lock()
 		defer s.packetMmapMu.Unlock()
 		return syserr.TranslateNetstackError(ep.SetSockOptInt(tcpip.PacketMMapReserveOption, int(v)))
+	case linux.PACKET_COPY_THRESH:
+		if len(optVal) != sizeOfInt32 {
+			return syserr.ErrInvalidArgument
+		}
+		v := int32(hostarch.ByteOrder.Uint32(optVal))
+		return syserr.TranslateNetstackError(ep.SetSockOptInt(tcpip.PacketMMapCopyThresholdOption, int(v)))
 	case linux.PACKET_ADD_MEMBERSHIP, linux.PACKET_AUXDATA:
 		// Silently ignore these options.
 		incrementBadSetSocketOptionMetric(t, &socketLevelPacketFieldValue, name)
