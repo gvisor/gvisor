@@ -252,7 +252,7 @@ type GetXattrOptions struct {
 	// than size). All size checking is done independently at the syscall layer.
 	Size uint64
 
-	// RawCapability skips memxattr's root ID conversion of security.capability.
+	// RawCapability skips the root ID conversion of security.capability.
 	RawCapability bool
 }
 

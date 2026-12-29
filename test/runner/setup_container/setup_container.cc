@@ -94,6 +94,22 @@ PosixError EnableAtime() {
   return NoError();
 }
 
+// EnablePrivateMounts moves the runner into a private mount namespace so that
+// native test mounts neither propagate to peer namespaces nor leak if the
+// runner is killed. Unprivileged callers ignore EPERM so tests can skip.
+PosixError EnablePrivateMounts() {
+  if (unshare(CLONE_NEWNS) == -1) {
+    if (errno == EPERM) {
+      return NoError();
+    }
+    return PosixError(errno, "unshare CLONE_NEWNS for private mounts");
+  }
+  if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == -1) {
+    return PosixError(errno, "make mounts private");
+  }
+  return NoError();
+}
+
 // Bazel appends --test_arg values after the rule's args. The runner parses
 // flags up to its first positional argument, so pass the test binary last.
 PosixError RunSyscallTest(int argc, char** argv) {
@@ -114,8 +130,14 @@ PosixError RunSyscallTest(int argc, char** argv) {
     }
     RETURN_IF_ERRNO(Chmod(dir, st.st_mode | 0777));
   }
-  if (argc > 0 && strcmp(argv[0], "--require-atime") == 0) {
-    RETURN_IF_ERRNO(EnableAtime());
+  while (argc > 0) {
+    if (strcmp(argv[0], "--require-atime") == 0) {
+      RETURN_IF_ERRNO(EnableAtime());
+    } else if (strcmp(argv[0], "--private-mounts") == 0) {
+      RETURN_IF_ERRNO(EnablePrivateMounts());
+    } else {
+      break;
+    }
     --argc;
     ++argv;
   }

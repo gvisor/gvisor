@@ -44,6 +44,7 @@ import (
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/specutils"
+	"gvisor.dev/gvisor/test/runner/erofs"
 	"gvisor.dev/gvisor/test/runner/gtest"
 	"gvisor.dev/gvisor/test/trace/config"
 	"gvisor.dev/gvisor/test/uds"
@@ -73,6 +74,7 @@ var (
 	addHostRandom    = flag.Bool("add-host-random", false, "bind the host /dev/random at its usual path")
 	addHostTTY       = flag.Bool("add-host-tty", false, "expose the host's TTY at /dev/tty")
 	addHostVFIO      = flag.Bool("add-host-vfio", false, "expose the VFIO group named by TEST_VFIO_GROUP")
+	addEROFSImage    = flag.Bool("add-erofs-image", false, "mount a fixture EROFS image at TEST_EROFS_DIR")
 	ioUring          = flag.Bool("iouring", false, "Enables IO_URING API for asynchronous I/O")
 	leakCheck        = flag.Bool("leak-check", false, "check for reference leaks")
 	waitForPid       = flag.Duration("delay-for-debugger", 0, "Print out the sandbox PID and wait for the specified duration to start the test. This is useful for attaching a debugger to the runsc-sandbox process.")
@@ -230,6 +232,20 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 		// On Linux, the concept of "attach" location doesn't exist.
 		// Just pass the same path to make these tests identical.
 		env = append(env, "TEST_FIFO_ATTACH_TREE="+pipeDir)
+	}
+
+	if *addEROFSImage {
+		env = filterEnv(env, []string{"TEST_EROFS_DIR"})
+		canMount := os.Geteuid() == 0 && specutils.HasCapabilities(capability.CAP_SYS_ADMIN)
+		dedicatedKernel := os.Getenv("GVISOR_TEST_DEDICATED_KERNEL") == "1"
+		erofsDir, cleanup, err := erofs.MountNative(canMount, dedicatedKernel)
+		if err != nil {
+			t.Fatalf("failed to mount EROFS fixture: %v", err)
+		}
+		defer cleanup()
+		if erofsDir != "" {
+			env = append(env, "TEST_EROFS_DIR="+erofsDir)
+		}
 	}
 
 	if *platformSupport != "" {
@@ -1148,6 +1164,21 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 			t.Fatalf("error creating FIFO tree: %v", err)
 		}
 		defer cleanup()
+	}
+
+	if *addEROFSImage {
+		imgPath, cleanup, err := erofs.WriteImage(testutil.TmpDir())
+		if err != nil {
+			t.Fatalf("error creating EROFS fixture: %v", err)
+		}
+		defer cleanup()
+		spec.Mounts = append(spec.Mounts, specs.Mount{
+			Destination: "/erofs",
+			Source:      imgPath,
+			Type:        "erofs",
+			Options:     []string{"ro"},
+		})
+		spec.Process.Env = append(spec.Process.Env, "TEST_EROFS_DIR=/erofs")
 	}
 
 	if *addHostRandom {

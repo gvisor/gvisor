@@ -39,6 +39,7 @@ def _syscall_test(
         in_sandbox_cgroup = "v1",
         requires_atime = False,
         add_host_random = False,
+        add_erofs_image = False,
         requirements = None,
         args = [],
         **kwargs):
@@ -130,6 +131,7 @@ def _syscall_test(
         "--add-host-fifo=" + str(add_host_fifo),
         "--add-host-random=" + str(add_host_random),
         "--add-host-tty=" + str(add_host_tty),
+        "--add-erofs-image=" + str(add_erofs_image),
         "--strace=" + str(debug),
         "--debug=" + str(debug),
         "--container=" + str(container),
@@ -177,13 +179,19 @@ def _syscall_test(
     # Native always uses a host directory; FUSE variants use guest tmpfs.
     if requires_atime and (platform == "native" or not use_tmpfs):
         launch_args.append("--require-atime")
+    if add_erofs_image and platform == "native":
+        launch_args.append("--private-mounts")
+
+    data = [runner, kcfi_test]
+    if add_erofs_image:
+        data.append(Label("//test/syscalls/linux:exec_check_creds"))
 
     native_test(
         name = name,
         src = Label("//test/runner/setup_container"),
         out = name,
         args = launch_args + runner_args + args,
-        data = [runner, kcfi_test],
+        data = data,
         tags = tags,
         **kwargs,
     )
@@ -251,6 +259,7 @@ def syscall_test_variants(
       in_sandbox_cgroup: cgroup version to use inside the sandbox.
       **kwargs: Additional test arguments; requires_atime enables host atime updates.
         add_host_random binds the host random device at /dev/random.
+        add_erofs_image mounts a test EROFS image at TEST_EROFS_DIR.
         requirements is the result of test_requirements.
     """
     for platform, platform_tags in all_platforms():
@@ -441,6 +450,7 @@ def syscall_test(
       in_sandbox_cgroup: cgroup version to use inside the sandbox.
       **kwargs: Additional test arguments; requires_atime enables host atime updates.
         add_host_random binds the host random device at /dev/random.
+        add_erofs_image mounts a test EROFS image at TEST_EROFS_DIR.
         requirements is the result of test_requirements.
     """
     if not tags:

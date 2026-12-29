@@ -235,6 +235,12 @@ syscall_test(
 )
 
 syscall_test(
+    add_erofs_image = True,
+    test = "//test/syscalls/linux:erofs_test",
+    use_tmpfs = True,
+)
+
+syscall_test(
     test = "//test/syscalls/linux:eventfd_test",
 )
 
