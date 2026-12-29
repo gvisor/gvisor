@@ -174,9 +174,19 @@ static void parse_cpulist(const char* list, int node) {
   // "0-31,64-95" -> cpu_node[..] = node
   const char* p = list;
   while (*p) {
-    long a = strtol(p, (char**)&p, 10), b = a;
-    if (*p == '-') b = strtol(p + 1, (char**)&p, 10);
-    for (long c = a; c <= b && c < MAX_CPUS; c++) cpu_node[c] = node;
+    char* end;
+    long a = strtol(p, &end, 10);
+    if (end == p) return;  // No number (e.g. "abc"); do not spin.
+    p = end;
+    long b = a;
+    if (*p == '-') {
+      b = strtol(p + 1, &end, 10);
+      if (end == p + 1) return;
+      p = end;
+    }
+    if (a < 0) a = 0;
+    if (b >= MAX_CPUS) b = MAX_CPUS - 1;
+    for (long c = a; c <= b; c++) cpu_node[c] = node;
     if (*p == ',') p++;
   }
 }
