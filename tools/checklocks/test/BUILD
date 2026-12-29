@@ -14,6 +14,7 @@ go_library(
         "atomics.go",
         "basics.go",
         "branches.go",
+        "callbacks.go",
         "closures.go",
         "cyclic.go",
         "declarations.go",
@@ -36,6 +37,7 @@ go_library(
     stateify = False,
     deps = [
         "//pkg/atomicbitops",
+        "//pkg/sync",
         "//tools/checklocks/test/crosspkg",
     ],
 )

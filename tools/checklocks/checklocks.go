@@ -44,6 +44,8 @@ var Analyzer = &analysis.Analyzer{
 	Requires: []*analysis.Analyzer{buildssa.Analyzer},
 	FactTypes: []analysis.Fact{
 		(*atomicAlignment)(nil),
+		(*callbackSlot)(nil),
+		(*callbackLock)(nil),
 		(*lockGuardFacts)(nil),
 		(*lockFunctionFacts)(nil),
 		(*lockTypeFacts)(nil),
@@ -72,13 +74,34 @@ type objectObservations struct {
 
 // passContext is a pass with additional expected failures.
 type passContext struct {
-	pass             *analysis.Pass
-	failures         map[positionKey]*failData
-	exemptions       map[positionKey]struct{}
-	forced           map[positionKey]struct{}
-	functions        map[*ssa.Function]struct{}
-	escapedFunctions map[*ssa.Function]struct{}
-	observations     map[types.Object]*objectObservations
+	pass          *analysis.Pass
+	failures      map[positionKey]*failData
+	exemptions    map[positionKey]struct{}
+	forced        map[positionKey]struct{}
+	functions     map[*ssa.Function]struct{}
+	observations  map[types.Object]*objectObservations
+	callbackSlots map[*ssa.Function]int
+
+	// closureUses has each closure and bound method that needs a check of its
+	// own, because a use is not a direct call.
+	closureUses map[*ssa.Function]*closureUse
+	// boundMethods has the only use of the function that SSA generates for
+	// each bound method.
+	boundMethods map[*ssa.Function]*ssa.MakeClosure
+
+	// borrowed has the locks that the callers of the checked callback hold, and
+	// whether they hold them exclusively.
+	borrowed map[lockIdentity]bool
+	// reports collects the reports of a check that can be discarded, unless it
+	// is nil.
+	reports *[]func()
+	// recheck is set during the check that replaces a discarded one.
+	recheck bool
+	// uncertain is lockState.uncertain of the last function that was checked on
+	// its own.
+	uncertain *bool
+	// boundPos is the position to report for the checked bound method.
+	boundPos token.Pos
 }
 
 // observationsFor retrieves observations for the given object.
@@ -143,12 +166,14 @@ func (pc *passContext) forAllFunctions(fn func(fn *ast.FuncDecl)) {
 // run is the main entrypoint.
 func run(pass *analysis.Pass) (any, error) {
 	pc := &passContext{
-		pass:             pass,
-		failures:         make(map[positionKey]*failData),
-		exemptions:       make(map[positionKey]struct{}),
-		forced:           make(map[positionKey]struct{}),
-		functions:        make(map[*ssa.Function]struct{}),
-		escapedFunctions: make(map[*ssa.Function]struct{}),
+		pass:          pass,
+		failures:      make(map[positionKey]*failData),
+		exemptions:    make(map[positionKey]struct{}),
+		forced:        make(map[positionKey]struct{}),
+		functions:     make(map[*ssa.Function]struct{}),
+		callbackSlots: make(map[*ssa.Function]int),
+		closureUses:   make(map[*ssa.Function]*closureUse),
+		boundMethods:  make(map[*ssa.Function]*ssa.MakeClosure),
 	}
 
 	// Find all line failure annotations.
@@ -196,6 +221,9 @@ func run(pass *analysis.Pass) (any, error) {
 		if obj == nil {
 			continue
 		}
+		// Export a callback fact even if this package has no callers.
+		pc.callbackSlot(fn)
+		pc.receiverCallbackLock(fn)
 		var lff lockFunctionFacts
 		pc.importLockFunctionFacts(obj.(*types.Func), &lff)
 
@@ -204,12 +232,18 @@ func run(pass *analysis.Pass) (any, error) {
 	}
 	for _, fn := range state.SrcFuncs {
 		// Ensure all anonymous functions are hit. They are not
-		// permitted to have any lock preconditions.
+		// permitted to have any lock preconditions. SrcFuncs has each
+		// function before the function literals in it, so all uses of
+		// a literal are known here.
 		if obj := fn.Object(); obj != nil {
 			continue
 		}
-		var nolff lockFunctionFacts
-		pc.checkFunction(nil, fn, &nolff, nil, false /* force */)
+		pc.checkClosureUse(fn)
+	}
+	for fn := range pc.closureUses {
+		if fn.Parent() == nil { // SrcFuncs does not have bound methods.
+			pc.checkClosureUse(fn)
+		}
 	}
 
 	// Check for inferred checklocks annotations.
