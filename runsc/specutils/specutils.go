@@ -97,6 +97,13 @@ const (
 	// AnnotationCPUFeatures is the annotation used to control cpu features
 	// that exposed to user apps.
 	AnnotationCPUFeatures = "dev.gvisor.internal.cpufeatures"
+
+	// AnnotationRestoreSkipSpecValidationFields is an internal OCI annotation
+	// containing a comma-separated list of OCI spec field names (currently only
+	// "Args" is supported) whose restore spec validation should be skipped for
+	// the container. Unsupported or disallowed field names log a warning and
+	// are not skipped.
+	AnnotationRestoreSkipSpecValidationFields = "dev.gvisor.internal.restore.skip-spec-validation-fields"
 )
 
 // LINT.ThenChange(:Features)
@@ -1358,6 +1365,7 @@ func Features() *features.Features {
 		annotations["dev.gvisor.internal.seccomp.cont"] = "RuntimeDefault"
 		annotations[AnnotationTPU] = ""
 		annotations[AnnotationCPUFeatures] = ""
+		annotations[AnnotationRestoreSkipSpecValidationFields] = ""
 		// LINT.ThenChange(:features_annotations)
 		feat.Annotations = annotations
 
@@ -1375,6 +1383,7 @@ func Features() *features.Features {
 			"dev.gvisor.internal.seccomp.",
 			AnnotationTPU,
 			AnnotationCPUFeatures,
+			AnnotationRestoreSkipSpecValidationFields,
 		)
 		// LINT.ThenChange(:features_annotations)
 
