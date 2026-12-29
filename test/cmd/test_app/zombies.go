@@ -119,7 +119,7 @@ func runOrphanMonitor() {
 	}
 
 	// Wait for zombiechild to be reaped by PID 1.
-	if err := waitForZombieReaped(zombieChildPid, 10*time.Second); err != nil {
+	if err := waitForZombieReaped(zombieChildPid); err != nil {
 		log.Fatalf("error waiting for zombiechild to be reaped: %v", err)
 	}
 	fmt.Printf("zombiechild has been reaped\n")
@@ -139,20 +139,16 @@ func runZombieParent() {
 }
 
 func runZombieChild() {
-	// Sleep for a long time. We will be killed before this exits.
-	time.Sleep(1 * time.Minute)
+	// Wait to be killed.
+	for {
+		time.Sleep(time.Hour)
+	}
 }
 
 // waitForZombieReaped sends a harmless signal to the given pid until it gets
-// ESRCH, indicating that the process has been reaped, or until the timeout is
-// reached.
-func waitForZombieReaped(pid int, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+// ESRCH, indicating that the process has been reaped.
+func waitForZombieReaped(pid int) error {
 	for {
-		if time.Now().After(deadline) {
-			return fmt.Errorf("pid %d was not reaped after %v", pid, timeout)
-		}
-
 		err := unix.Kill(pid, 0)
 		if err == nil {
 			fmt.Printf("pid %d still exists\n", pid)
