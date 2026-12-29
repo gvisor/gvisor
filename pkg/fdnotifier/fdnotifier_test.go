@@ -24,21 +24,32 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+// newTestNotifier returns a notifier that dispatches events only when the test
+// calls notify.
+func newTestNotifier(t *testing.T) *notifier {
+	t.Helper()
+	epfd, err := unix.EpollCreate1(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Close(epfd); err != nil {
+			t.Errorf("close(%d): %v", epfd, err)
+		}
+	})
+	return &notifier{
+		epFD:   epfd,
+		fdMap:  make(map[int32]*fdInfo),
+		queues: make(map[uint64]*waiter.Queue),
+	}
+}
+
 func TestStaleEpollEvent(t *testing.T) {
 	for _, name := range []string{"ReusedFD", "RearmedFD"} {
 		t.Run(name, func(t *testing.T) {
 			// Drive epoll and dispatch separately so we can replace the
 			// registration after epoll returns an event.
-			epfd, err := unix.EpollCreate1(0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer unix.Close(epfd)
-			n := notifier{
-				epFD:   epfd,
-				fdMap:  make(map[int32]*fdInfo),
-				queues: make(map[uint64]*waiter.Queue),
-			}
+			n := newTestNotifier(t)
 			pipe := func() [2]int {
 				t.Helper()
 				var fds [2]int
@@ -84,7 +95,6 @@ func TestStaleEpollEvent(t *testing.T) {
 			if _, err := unix.Read(p[0], b[:]); err != nil {
 				t.Fatal(err)
 			}
-			oldQueue.EventUnregister(&oldEntry)
 
 			var replacement waiter.Queue
 			queue := &oldQueue
@@ -100,13 +110,12 @@ func TestStaleEpollEvent(t *testing.T) {
 				if err := n.addFD(fd, queue); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := n.updateFD(fd); err != nil {
-				t.Fatal(err)
+			} else {
+				n.eventUnregister(fd, queue, &oldEntry)
 			}
 			defer n.removeFD(fd)
 			entry, ch := waiter.NewChannelEntry(waiter.EventIn)
-			queue.EventRegister(&entry)
-			if err := n.updateFD(fd); err != nil {
+			if err := n.eventRegister(fd, queue, &entry); err != nil {
 				t.Fatal(err)
 			}
 			n.notify(stale)
@@ -118,8 +127,7 @@ func TestStaleEpollEvent(t *testing.T) {
 
 			current := readEvent(p[1])
 			// MOD keeps the registration that produced current.
-			entry.SetQueuedMask(queue, waiter.EventIn|waiter.EventErr)
-			if err := n.updateFD(fd); err != nil {
+			if err := n.addQueuedEvents(fd, queue, &entry, waiter.EventErr); err != nil {
 				t.Fatal(err)
 			}
 			n.notify(current)
@@ -129,5 +137,52 @@ func TestStaleEpollEvent(t *testing.T) {
 				t.Error("current registration did not notify its waiter")
 			}
 		})
+	}
+}
+
+// TestFailedRegistration checks that a failure to register events with the host
+// leaves the queue unchanged.
+func TestFailedRegistration(t *testing.T) {
+	// epoll does not support /dev/null, so each registration fails.
+	fd, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := unix.Close(fd); err != nil {
+			t.Errorf("close(%d): %v", fd, err)
+		}
+	})
+	n := newTestNotifier(t)
+	var queue waiter.Queue
+	if err := n.addFD(int32(fd), &queue); err != nil {
+		t.Fatal(err)
+	}
+
+	entry, _ := waiter.NewChannelEntry(waiter.EventIn)
+	if got, want := n.eventRegister(int32(fd), &queue, &entry), error(unix.EPERM); got != want {
+		t.Errorf("eventRegister: got error %v, want %v", got, want)
+	}
+	if !queue.IsEmpty() {
+		t.Fatal("eventRegister failed, but the queue is not empty")
+	}
+
+	// An FD that is observed with another queue needs no registration.
+	var other waiter.Queue
+	if err := n.eventRegister(int32(fd), &other, &entry); err != nil {
+		t.Errorf("eventRegister with another queue: %v", err)
+	}
+	n.eventUnregister(int32(fd), &other, &entry)
+
+	// A waiter without events needs no registration.
+	entry.Init(waiter.NoopListener{}, 0)
+	if err := n.eventRegister(int32(fd), &queue, &entry); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := n.addQueuedEvents(int32(fd), &queue, &entry, waiter.EventIn), error(unix.EPERM); got != want {
+		t.Errorf("addQueuedEvents: got error %v, want %v", got, want)
+	}
+	if got, want := entry.Mask(), waiter.EventMask(0); got != want {
+		t.Errorf("addQueuedEvents failed, but the mask is %#x, want %#x", got, want)
 	}
 }

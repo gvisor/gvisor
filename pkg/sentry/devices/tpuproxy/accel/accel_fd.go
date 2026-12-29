@@ -15,8 +15,6 @@
 package accel
 
 import (
-	"fmt"
-
 	"gvisor.dev/gvisor/pkg/abi/gasket"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -94,20 +92,12 @@ func (fd *accelFD) Release(context.Context) {
 
 // EventRegister implements waiter.Waitable.EventRegister.
 func (fd *accelFD) EventRegister(e *waiter.Entry) error {
-	fd.queue.EventRegister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		fd.queue.EventUnregister(e)
-		return err
-	}
-	return nil
+	return fdnotifier.EventRegister(fd.hostFD, &fd.queue, e)
 }
 
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (fd *accelFD) EventUnregister(e *waiter.Entry) {
-	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.EventUnregister(fd.hostFD, &fd.queue, e)
 }
 
 // Readiness implements waiter.Waitable.Readiness.

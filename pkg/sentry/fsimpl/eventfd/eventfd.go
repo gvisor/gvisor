@@ -16,7 +16,6 @@
 package eventfd
 
 import (
-	"fmt"
 	"math"
 	"sync"
 
@@ -339,17 +338,13 @@ func (efd *EventFileDescription) Readiness(mask waiter.EventMask) waiter.EventMa
 // +checklocksexclude:efd.mu
 // +checklocksexclude:efd.queue.mu
 func (efd *EventFileDescription) EventRegister(entry *waiter.Entry) error {
-	efd.queue.EventRegister(entry)
-
 	efd.mu.Lock()
 	defer efd.mu.Unlock()
-	if efd.hostfd >= 0 {
-		if err := fdnotifier.UpdateFD(int32(efd.hostfd)); err != nil {
-			efd.queue.EventUnregister(entry)
-			return err
-		}
+	if efd.hostfd < 0 {
+		efd.queue.EventRegister(entry)
+		return nil
 	}
-	return nil
+	return fdnotifier.EventRegister(int32(efd.hostfd), &efd.queue, entry)
 }
 
 // EventUnregister implements waiter.Waitable.EventUnregister.
@@ -357,15 +352,13 @@ func (efd *EventFileDescription) EventRegister(entry *waiter.Entry) error {
 // +checklocksexclude:efd.mu
 // +checklocksexclude:efd.queue.mu
 func (efd *EventFileDescription) EventUnregister(entry *waiter.Entry) {
-	efd.queue.EventUnregister(entry)
-
 	efd.mu.Lock()
 	defer efd.mu.Unlock()
-	if efd.hostfd >= 0 {
-		if err := fdnotifier.UpdateFD(int32(efd.hostfd)); err != nil {
-			panic(fmt.Sprint("UpdateFD:", err))
-		}
+	if efd.hostfd < 0 {
+		efd.queue.EventUnregister(entry)
+		return
 	}
+	fdnotifier.EventUnregister(int32(efd.hostfd), &efd.queue, entry)
 }
 
 // Epollable implements FileDescriptionImpl.Epollable.

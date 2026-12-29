@@ -36,7 +36,8 @@ type fdInfo struct {
 
 	// id and mask identify the host epoll registration and the events it
 	// monitors. Both are zero when unregistered and protected by the
-	// owning notifier's mu.
+	// owning notifier's mu. While that is unlocked, mask includes the events
+	// of every entry in queue.
 	id   uint64
 	mask waiter.EventMask
 }
@@ -150,20 +151,69 @@ func (n *notifier) addFD(fd int32, queue *waiter.Queue) error {
 	return nil
 }
 
-// updateFD updates the set of events the fd needs to be notified on.
+// updateFDLocked makes the host epoll registration of fd match queue plus
+// newEvents, which the caller is about to add to queue. It does nothing if fd is
+// not observed, or is observed with another queue.
 //
-// The caller must not hold the registered waiter's queue mutex. checklocks
-// cannot name that queue through the FD's entry in fdMap.
+// +checklocks:n.mu
+func (n *notifier) updateFDLocked(fd int32, queue *waiter.Queue, newEvents waiter.EventMask) error {
+	fi, ok := n.fdMap[fd]
+	if !ok || fi.queue != queue {
+		return nil
+	}
+	return n.waitFD(fd, fi, queue.Events()|newEvents)
+}
+
+// eventRegister implements EventRegister.
 //
 // +checklocksexclude:n.mu
-func (n *notifier) updateFD(fd int32) error {
+// +checklocksexclude:queue.mu
+func (n *notifier) eventRegister(fd int32, queue *waiter.Queue, e *waiter.Entry) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	if fi, ok := n.fdMap[fd]; ok {
-		return n.waitFD(fd, fi, fi.queue.Events())
+	if err := n.updateFDLocked(fd, queue, e.Mask()); err != nil {
+		return err
 	}
+	// notify needs n.mu, so e does not miss an event of the new registration.
+	queue.EventRegister(e)
+	return nil
+}
 
+// eventUnregister implements EventUnregister.
+//
+// +checklocksexclude:n.mu
+// +checklocksexclude:queue.mu
+func (n *notifier) eventUnregister(fd int32, queue *waiter.Queue, e *waiter.Entry) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	queue.EventUnregister(e)
+	// The registration already includes the events of the entries that are
+	// left. So this never adds fd to epoll, which can fail because the host
+	// limits the epoll watches of a user.
+	if err := n.updateFDLocked(fd, queue, 0); err != nil {
+		panic(fmt.Sprintf("updating the epoll registration of host FD %d: %v", fd, err))
+	}
+}
+
+// addQueuedEvents implements AddQueuedEvents.
+//
+// +checklocksexclude:n.mu
+// +checklocksexclude:queue.mu
+func (n *notifier) addQueuedEvents(
+	fd int32,
+	queue *waiter.Queue,
+	e *waiter.Entry,
+	events waiter.EventMask,
+) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	if err := n.updateFDLocked(fd, queue, events); err != nil {
+		return err
+	}
+	e.SetQueuedMask(queue, e.Mask()|events)
 	return nil
 }
 
@@ -243,9 +293,38 @@ func AddFD(fd int32, queue *waiter.Queue) error {
 	return shared.addFD(fd, queue)
 }
 
-// UpdateFD updates the set of events the fd needs to be notified on.
-func UpdateFD(fd int32) error {
-	return shared.updateFD(fd)
+// EventRegister adds e to queue, and registers its events with the host if fd
+// is observed with queue. On error, e is not in queue.
+//
+// While fd is observed with queue, entries must be added and removed only with
+// EventRegister and EventUnregister, unless another entry in queue has the same
+// events.
+//
+// +checklocksexclude:queue.mu
+func EventRegister(fd int32, queue *waiter.Queue, e *waiter.Entry) error {
+	return shared.eventRegister(fd, queue, e)
+}
+
+// EventUnregister removes e from queue, and stops observing the events that no
+// other entry in queue needs.
+//
+// +checklocksexclude:queue.mu
+func EventUnregister(fd int32, queue *waiter.Queue, e *waiter.Entry) {
+	shared.eventUnregister(fd, queue, e)
+}
+
+// AddQueuedEvents adds events to the mask of e, which is in queue, and registers
+// them with the host if fd is observed with queue. On error, the mask is
+// unchanged.
+//
+// +checklocksexclude:queue.mu
+func AddQueuedEvents(
+	fd int32,
+	queue *waiter.Queue,
+	e *waiter.Entry,
+	events waiter.EventMask,
+) error {
+	return shared.addQueuedEvents(fd, queue, e, events)
 }
 
 // RemoveFD removes an FD from the list of observed FDs.

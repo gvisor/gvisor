@@ -15,8 +15,6 @@
 package vfio
 
 import (
-	"fmt"
-
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -94,12 +92,7 @@ func (fd *tpuFD) EventRegister(e *waiter.Entry) error {
 	if fd.isRestored() {
 		return nil
 	}
-	fd.queue.EventRegister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		fd.queue.EventUnregister(e)
-		return err
-	}
-	return nil
+	return fdnotifier.EventRegister(fd.hostFD, &fd.queue, e)
 }
 
 // EventUnregister implements waiter.Waitable.EventUnregister.
@@ -107,10 +100,7 @@ func (fd *tpuFD) EventUnregister(e *waiter.Entry) {
 	if fd.isRestored() {
 		return
 	}
-	fd.queue.EventUnregister(e)
-	if err := fdnotifier.UpdateFD(fd.hostFD); err != nil {
-		panic(fmt.Sprint("UpdateFD:", err))
-	}
+	fdnotifier.EventUnregister(fd.hostFD, &fd.queue, e)
 }
 
 // Readiness implements waiter.Waitable.Readiness.
