@@ -1260,21 +1260,96 @@ func (s *Stack) Statistics(stat any, arg string) error {
 		}
 	case *inet.StatSNMPUDP:
 		udp := netStats.UDP
+		// Linux counts all dropped datagrams here, also those of the more specific
+		// counters.
+		inErrors := udp.ReceiveBufferErrors.Value() + udp.MalformedPacketsReceived.Value() + udp.ChecksumErrors.Value()
 		// TODO(gvisor.dev/issue/969) Support stubbed stats.
 		*stats = inet.StatSNMPUDP{
 			udp.PacketsReceived.Value(),     // InDatagrams.
 			udp.UnknownPortErrors.Value(),   // NoPorts.
-			0,                               // Udp/InErrors.
+			inErrors,                        // InErrors.
 			udp.PacketsSent.Value(),         // OutDatagrams.
 			udp.ReceiveBufferErrors.Value(), // RcvbufErrors.
 			0,                               // Udp/SndbufErrors.
 			udp.ChecksumErrors.Value(),      // Udp/InCsumErrors.
 			0,                               // Udp/IgnoredMulti.
 		}
+	case *inet.StatSNMP6:
+		*stats = s.snmp6()
 	default:
 		return syserr.ErrEndpointOperation.ToError()
 	}
 	return nil
+}
+
+// snmp6 returns the counters of /proc/net/snmp6 for which netstack has a close
+// equivalent. It leaves out the others, for example those for UDP, because
+// netstack counts UDP over IPv4 and IPv6 together.
+//
+// Linux has these counters for each network namespace. s.Stats() is common for all
+// stacks in the sandbox, so this uses the counters of the NICs. The counts of a
+// removed NIC are lost.
+func (s *Stack) snmp6() inet.StatSNMP6 {
+	var nics []*ipv6.Stats
+	for _, ni := range s.Stack.NICInfo() {
+		if nic, ok := ni.NetworkStats[ipv6.ProtocolNumber].(*ipv6.Stats); ok {
+			nics = append(nics, nic)
+		}
+	}
+	var stats inet.StatSNMP6
+	add := func(name string, counter func(*ipv6.Stats) *tcpip.StatCounter) {
+		var sum uint64
+		for _, nic := range nics {
+			sum += counter(nic).Value()
+		}
+		stats = append(stats, inet.StatSNMP6Item{Name: name, Value: sum})
+	}
+
+	add("Ip6InReceives", func(n *ipv6.Stats) *tcpip.StatCounter { return n.IP.PacketsReceived })
+	add("Ip6InDelivers", func(n *ipv6.Stats) *tcpip.StatCounter { return n.IP.PacketsDelivered })
+	// Unlike Linux, this does not have the neighbor solicitations, router
+	// solicitations and MLD reports of netstack.
+	add("Ip6OutRequests", func(n *ipv6.Stats) *tcpip.StatCounter { return n.IP.PacketsSent })
+	add("Ip6OutDiscards", func(n *ipv6.Stats) *tcpip.StatCounter { return n.IP.OutgoingPacketErrors })
+	add("Icmp6InErrors", func(n *ipv6.Stats) *tcpip.StatCounter { return n.ICMP.PacketsReceived.Invalid })
+
+	for _, dir := range []struct {
+		name    string
+		packets func(*ipv6.Stats) *tcpip.ICMPv6PacketStats
+	}{
+		{"Icmp6In", func(n *ipv6.Stats) *tcpip.ICMPv6PacketStats { return &n.ICMP.PacketsReceived.ICMPv6PacketStats }},
+		{"Icmp6Out", func(n *ipv6.Stats) *tcpip.ICMPv6PacketStats { return &n.ICMP.PacketsSent.ICMPv6PacketStats }},
+	} {
+		// Linux sorts them by the ICMPv6 type.
+		for _, c := range []struct {
+			name    string
+			counter func(*tcpip.ICMPv6PacketStats) *tcpip.StatCounter
+		}{
+			{"DestUnreachs", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.DstUnreachable }},
+			{"PktTooBigs", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.PacketTooBig }},
+			{"TimeExcds", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.TimeExceeded }},
+			{"ParmProblems", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.ParamProblem }},
+			{"Echos", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.EchoRequest }},
+			{"EchoReplies", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.EchoReply }},
+			{"GroupMembQueries", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.MulticastListenerQuery }},
+			{"GroupMembResponses", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.MulticastListenerReport }},
+			{"GroupMembReductions", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.MulticastListenerDone }},
+			{"RouterSolicits", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.RouterSolicit }},
+			{"RouterAdvertisements", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.RouterAdvert }},
+			{"NeighborSolicits", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.NeighborSolicit }},
+			{"NeighborAdvertisements", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.NeighborAdvert }},
+			{"Redirects", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.RedirectMsg }},
+			{"MLDv2Reports", func(p *tcpip.ICMPv6PacketStats) *tcpip.StatCounter { return p.MulticastListenerReportV2 }},
+		} {
+			name := dir.name + c.name
+			if name == "Icmp6OutEchos" {
+				// ICMP endpoints only count echo requests in s.Stats().
+				continue
+			}
+			add(name, func(n *ipv6.Stats) *tcpip.StatCounter { return c.counter(dir.packets(n)) })
+		}
+	}
+	return stats
 }
 
 // Stats implements inet.Stack.Stats.

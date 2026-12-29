@@ -91,6 +91,7 @@ func (fs *filesystem) newTaskNetDir(ctx context.Context, task *kernel.Task) kern
 			contents["if_inet6"] = fs.newInode(ctx, root, 0444, &ifinet6{stack: stack})
 			contents["igmp6"] = fs.newInode(ctx, root, 0444, &netIGMP6Data{stack: stack})
 			contents["ipv6_route"] = fs.newInode(ctx, root, 0444, newStaticFile(""))
+			contents["snmp6"] = fs.newInode(ctx, root, 0444, &netSnmp6Data{stack: stack})
 			contents["tcp6"] = fs.newInode(ctx, root, 0444, &netTCP6Data{kernel: k})
 			contents["udp6"] = fs.newInode(ctx, root, 0444, newStaticFile(upd6))
 		}
@@ -703,6 +704,30 @@ type netSnmpData struct {
 }
 
 var _ dynamicInode = (*netSnmpData)(nil)
+
+// netSnmp6Data implements vfs.DynamicBytesSource for /proc/net/snmp6.
+//
+// +stateify savable
+type netSnmp6Data struct {
+	kernfs.DynamicBytesFile
+
+	stack inet.Stack
+}
+
+var _ dynamicInode = (*netSnmp6Data)(nil)
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (d *netSnmp6Data) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	var stats inet.StatSNMP6
+	if err := d.stack.Statistics(&stats, ""); err != nil {
+		log.Warningf("Failed to retrieve /proc/net/snmp6: %v", err)
+	}
+	for _, s := range stats {
+		// Each line has a name, padded to 32 characters, and a value.
+		fmt.Fprintf(buf, "%-32s\t%d\n", s.Name, s.Value)
+	}
+	return nil
+}
 
 // +stateify savable
 type snmpLine struct {

@@ -133,8 +133,14 @@ func TestResetConfigTransfersHostState(t *testing.T) {
 		devFile.Close()
 		t.Fatalf("Open: %v", err)
 	}
+	snmp6File, err := os.Open("/dev/null")
+	if err != nil {
+		devFile.Close()
+		snmpFile.Close()
+		t.Fatalf("Open: %v", err)
+	}
 	ports := [2]uint16{40000, 40050}
-	restored.SetHostConfig(devFile, snmpFile, ports)
+	restored.SetHostConfig(devFile, snmpFile, snmp6File, ports)
 	start, end := restored.PortRange()
 	if got, want := [2]uint16{start, end}, ports; got != want {
 		t.Errorf("PortRange: got %v, want %v", got, want)
@@ -145,6 +151,9 @@ func TestResetConfigTransfersHostState(t *testing.T) {
 	}
 	if restored.netSNMPFile != snmpFile {
 		t.Errorf("netSNMPFile: got %v, want %v", restored.netSNMPFile, snmpFile)
+	}
+	if restored.netSNMP6File != snmp6File {
+		t.Errorf("netSNMP6File: got %v, want %v", restored.netSNMP6File, snmp6File)
 	}
 
 	// Buffer sizes and IPv6 support should be preserved.

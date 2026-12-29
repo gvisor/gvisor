@@ -304,6 +304,15 @@ type StatSNMPUDP [8]uint64
 // StatSNMPUDPLite describes UdpLite line of /proc/net/snmp.
 type StatSNMPUDPLite [8]uint64
 
+// StatSNMP6 describes the lines of /proc/net/snmp6.
+type StatSNMP6 []StatSNMP6Item
+
+// StatSNMP6Item is a line of /proc/net/snmp6.
+type StatSNMP6Item struct {
+	Name  string
+	Value uint64
+}
+
 // TCPLossRecovery indicates TCP loss detection and recovery methods to use.
 type TCPLossRecovery int32
 
