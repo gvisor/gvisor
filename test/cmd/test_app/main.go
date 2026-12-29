@@ -57,6 +57,8 @@ func main() {
 	subcommands.Register(new(assertIsEmpty), "")
 	subcommands.Register(new(gvisorDetect), "")
 	subcommands.Register(new(hostinetSR), "")
+	subcommands.Register(new(hostpipeEpoll), "")
+	subcommands.Register(new(hostpipeSR), "")
 	subcommands.Register(new(ptyRunner), "")
 	subcommands.Register(new(reaper), "")
 	subcommands.Register(new(syscall), "")

@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 var _ vfs.FilesystemImplSaveRestoreExtension = (*filesystem)(nil)
@@ -61,9 +62,14 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	// Buffer pipe data so that it's available for reading after restore. (This
 	// is a legacy VFS1 feature.)
 	fs.syncMu.Lock()
+	fs.drainedPipes = nil
 	for sffd := fs.specialFileFDs.Front(); sffd != nil; sffd = sffd.Next() {
 		if sffd.dentry().inode.fileType() == linux.S_IFIFO && sffd.vfsfd.IsReadable() {
-			if err := sffd.savePipeData(ctx); err != nil {
+			drained, err := sffd.savePipeData(ctx)
+			if drained {
+				fs.drainedPipes = append(fs.drainedPipes, sffd)
+			}
+			if err != nil {
 				fs.syncMu.Unlock()
 				return err
 			}
@@ -89,29 +95,32 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	return fs.root.prepareSaveRecursive(ctx, opts)
 }
 
+// savePipeData moves data from the pipe to fd.buf. It returns true if it read
+// any data, even if it also returns an error.
+//
 // Preconditions:
 //   - fd represents a pipe.
 //   - fd is readable.
-func (fd *specialFileFD) savePipeData(ctx context.Context) error {
+func (fd *specialFileFD) savePipeData(ctx context.Context) (bool, error) {
 	fd.bufMu.Lock()
 	defer fd.bufMu.Unlock()
 	buf := make([]byte, hostarch.PageSize)
+	drained := false
 	for {
 		n, err := fd.handle.readToBlocksAt(ctx, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf[:])), ^uint64(0))
 		if n != 0 {
 			fd.buf = append(fd.buf, buf[:n]...)
+			fd.haveBuf.Store(1)
+			drained = true
 		}
 		if err != nil {
 			if err == io.EOF || linuxerr.Equals(linuxerr.EAGAIN, err) {
 				break
 			}
-			return err
+			return drained, err
 		}
 	}
-	if len(fd.buf) != 0 {
-		fd.haveBuf.Store(1)
-	}
-	return nil
+	return drained, nil
 }
 
 func (d *dentry) prepareSaveDead(ctx context.Context) error {
@@ -245,6 +254,18 @@ func (fs *filesystem) BeforeResume(ctx context.Context) {
 	fs.savedDeletedOpenDentries = nil
 	fs.savedDentryRW = nil
 	fs.savedHostBoundSockets = nil
+
+	// specialFileFD.savePipeData can drain a pipe before fdnotifier observes
+	// that the pipe is readable. The host then has no event left to report, so
+	// notify the waiters here. Pipes that only contain data buffered by an
+	// earlier save have no new event. Do not hold syncMu during the callbacks.
+	fs.syncMu.Lock()
+	pipes := fs.drainedPipes
+	fs.drainedPipes = nil
+	fs.syncMu.Unlock()
+	for _, sffd := range pipes {
+		sffd.queue.Notify(waiter.ReadableEvents)
+	}
 }
 
 // afterLoad is invoked by stateify.

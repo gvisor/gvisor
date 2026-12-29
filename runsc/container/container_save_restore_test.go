@@ -1309,6 +1309,252 @@ func TestCheckpointRestoreExecKilled(t *testing.T) {
 	}
 }
 
+// waitForFileOrResult waits until test_app creates path. It fails the test if
+// test_app writes resultPath first.
+func waitForFileOrResult(t *testing.T, path, resultPath string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if path != resultPath {
+			if got, err := os.ReadFile(resultPath); err == nil {
+				t.Fatalf("test_app exited early while waiting for %q:\n%s", filepath.Base(path), string(got))
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %q", path)
+}
+
+// TestCheckpointRestoreHostPipe tests poll, epoll, FIONREAD, and read on
+// imported host pipes with buffered data across checkpoint/restore and
+// checkpoint/resume.
+func TestCheckpointRestoreHostPipe(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+
+	writeFile := func(t *testing.T, path string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("1\n"), 0644); err != nil {
+			t.Fatalf("WriteFile(%q): %v", path, err)
+		}
+	}
+
+	for _, resume := range []bool{false, true} {
+		modeName := "Restore"
+		if resume {
+			modeName = "Resume"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			syncDir := makeTempDir(t, "host-pipe-sync")
+			spec, conf := sleepSpecConf(t)
+			spec.Process.Args = []string{
+				app, "hostpipe-sr",
+				"--dir", syncDir,
+				"--fd", "5",
+				"--hup-fd", "6",
+				"--buf-len", "5",
+				"--more-len", "6",
+				"--hup-len", "3",
+			}
+			bundleDir := setupBundle(t, conf, spec)
+
+			makePipe := func() (*os.File, *os.File) {
+				t.Helper()
+				r, w, err := os.Pipe()
+				if err != nil {
+					t.Fatalf("os.Pipe failed: %v", err)
+				}
+				t.Cleanup(func() {
+					r.Close()
+					w.Close()
+				})
+				return r, w
+			}
+			r1, w1 := makePipe()
+			hupR1, hupW1 := makePipe()
+
+			cont := startContainer(t, conf, spec, bundleDir, func(args *Args) {
+				args.PassFiles = map[int]*os.File{5: r1, 6: hupR1}
+			})
+
+			resultPath := filepath.Join(syncDir, "result")
+			waitForFileOrResult(t, filepath.Join(syncDir, "ready"), resultPath)
+
+			if _, err := w1.Write([]byte("hello")); err != nil {
+				t.Fatalf("write to pipe 1 failed: %v", err)
+			}
+			if _, err := hupW1.Write([]byte("bye")); err != nil {
+				t.Fatalf("write to hup pipe failed: %v", err)
+			}
+
+			ckptDir := checkpointDir(t)
+			opts := sandbox.CheckpointOpts{
+				Compression: statefile.CompressionLevelFlateBestSpeed,
+				Resume:      resume,
+			}
+			if err := cont.Checkpoint(conf, ckptDir, opts); err != nil {
+				t.Fatalf("error checkpointing container: %v", err)
+			}
+
+			activeW := w1
+			activeHupW := hupW1
+			if !resume {
+				cont.Destroy()
+				r2, w2 := makePipe()
+				hupR2, hupW2 := makePipe()
+				cont2 := newContainer(t, conf, spec, bundleDir, func(args *Args) {
+					args.ID = cont.ID
+					args.PassFiles = map[int]*os.File{5: r2, 6: hupR2}
+				})
+				if err := cont2.Restore(conf, ckptDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+					t.Fatalf("error restoring container: %v", err)
+				}
+				activeW = w2
+				activeHupW = hupW2
+			}
+
+			// Close the HUP pipe write end before waking the container so the
+			// host FD reports POLLHUP while buffered bytes remain.
+			if err := activeHupW.Close(); err != nil {
+				t.Fatalf("closing hup pipe write end failed: %v", err)
+			}
+
+			writeFile(t, filepath.Join(syncDir, "step1"))
+			waitForFileOrResult(t, filepath.Join(syncDir, "step1_done"), resultPath)
+
+			if _, err := activeW.Write([]byte("world!")); err != nil {
+				t.Fatalf("second write to pipe failed: %v", err)
+			}
+			writeFile(t, filepath.Join(syncDir, "step2"))
+
+			waitForFileOrResult(t, resultPath, resultPath)
+			got, err := os.ReadFile(resultPath)
+			if err != nil {
+				t.Fatalf("ReadFile(%q): %v", resultPath, err)
+			}
+			if string(got) != "OK\n" {
+				t.Fatalf("hostpipe-sr reported failure:\n%s", string(got))
+			}
+		})
+	}
+}
+
+// TestCheckpointResumeHostPipeEpoll tests that epoll interests registered
+// before a checkpoint report pipes that the host writes to during the
+// checkpoint, when the container continues to run after it. This is a
+// best-effort stress test: it does not control when the sentry buffers the data
+// in each pipe.
+func TestCheckpointResumeHostPipeEpoll(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+	const (
+		numPipes = 100
+		firstFD  = 10
+		// Spread the writes over the checkpoint, so that some of them are
+		// likely to occur after the sentry pauses host FD notifications and
+		// before it buffers the data in the pipes.
+		writeInterval = 500 * time.Microsecond
+	)
+
+	for _, tc := range []struct {
+		name string
+		// fifo is true if the container opens FIFOs in a bind mount, and
+		// false if it inherits host pipe FDs.
+		fifo bool
+	}{
+		{name: "Imported", fifo: false},
+		{name: "GoferFIFO", fifo: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			syncDir := makeTempDir(t, "host-pipe-epoll")
+			spec, conf := sleepSpecConf(t)
+			spec.Process.Args = []string{app, "hostpipe-epoll", "--dir", syncDir}
+
+			var writers []*os.File
+			passFiles := make(map[int]*os.File)
+			if tc.fifo {
+				conf.HostFifo = config.HostFifoOpen
+				for i := 0; i < numPipes; i++ {
+					path := filepath.Join(syncDir, fmt.Sprintf("fifo-%d", i))
+					if err := unix.Mkfifo(path, 0666); err != nil {
+						t.Fatalf("Mkfifo(%q): %v", path, err)
+					}
+					// O_RDWR does not wait for the container to open the
+					// FIFO.
+					w, err := os.OpenFile(path, os.O_RDWR, 0)
+					if err != nil {
+						t.Fatalf("OpenFile(%q): %v", path, err)
+					}
+					defer w.Close()
+					writers = append(writers, w)
+					spec.Process.Args = append(spec.Process.Args, path)
+				}
+			} else {
+				for i := 0; i < numPipes; i++ {
+					r, w, err := os.Pipe()
+					if err != nil {
+						t.Fatalf("os.Pipe failed: %v", err)
+					}
+					defer r.Close()
+					defer w.Close()
+					writers = append(writers, w)
+					passFiles[firstFD+i] = r
+				}
+				spec.Process.Args = append(spec.Process.Args,
+					"--first-fd", strconv.Itoa(firstFD), "--num-fds", strconv.Itoa(numPipes))
+			}
+
+			cont := startContainer(t, conf, spec, setupBundle(t, conf, spec), func(args *Args) {
+				args.PassFiles = passFiles
+			})
+			resultPath := filepath.Join(syncDir, "result")
+			waitForFileOrResult(t, filepath.Join(syncDir, "ready"), resultPath)
+
+			writeErr := make(chan error, 1)
+			go func() {
+				for _, w := range writers {
+					if _, err := w.Write([]byte("a")); err != nil {
+						writeErr <- err
+						return
+					}
+					time.Sleep(writeInterval)
+				}
+				writeErr <- nil
+			}()
+			ckptErr := cont.Checkpoint(conf, checkpointDir(t), sandbox.CheckpointOpts{
+				Compression: statefile.CompressionLevelFlateBestSpeed,
+				Resume:      true,
+			})
+			if err := <-writeErr; err != nil {
+				t.Fatalf("writing to the pipes failed: %v", err)
+			}
+			if ckptErr != nil {
+				t.Fatalf("error checkpointing container: %v", ckptErr)
+			}
+
+			writtenPath := filepath.Join(syncDir, "written")
+			if err := os.WriteFile(writtenPath, []byte("1\n"), 0644); err != nil {
+				t.Fatalf("WriteFile(%q): %v", writtenPath, err)
+			}
+			waitForFileOrResult(t, resultPath, resultPath)
+			got, err := os.ReadFile(resultPath)
+			if err != nil {
+				t.Fatalf("ReadFile(%q): %v", resultPath, err)
+			}
+			if string(got) != "OK\n" {
+				t.Fatalf("hostpipe-epoll reported failure:\n%s", string(got))
+			}
+		})
+	}
+}
+
 // TestCheckpointRestoreHostSocket tests that a host Unix socket passed to the
 // container works after restore, when its host FD number in the sandbox
 // changes.

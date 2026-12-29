@@ -15,11 +15,12 @@
 package host
 
 import (
-	"context"
+	goContext "context"
 	"fmt"
 	"io"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
@@ -27,7 +28,10 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
+
+var _ vfs.FilesystemImplSaveRestoreExtension = (*filesystem)(nil)
 
 // MakeResourceID creates a ResourceID for a given application FD. The
 // application FD remains the same between restores, e.g. stdout=2 before and
@@ -41,9 +45,43 @@ func MakeResourceID(containerName string, fd int) checkpoint.ResourceID {
 	}
 }
 
+// PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
+//
+// +checklocksexclude:fs.drainedPipesMu
+func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptions) error {
+	fs.drainedPipesMu.Lock()
+	defer fs.drainedPipesMu.Unlock()
+	fs.drainedPipes = nil
+	return nil
+}
+
+// BeforeResume implements vfs.FilesystemImplSaveRestoreExtension.BeforeResume.
+//
+// +checklocksexclude:fs.drainedPipesMu
+func (fs *filesystem) BeforeResume(ctx context.Context) {
+	fs.drainedPipesMu.Lock()
+	pipes := fs.drainedPipes
+	fs.drainedPipes = nil
+	fs.drainedPipesMu.Unlock()
+	// inode.beforeSave can drain a pipe before fdnotifier observes that the
+	// pipe is readable. The host then has no event left to report, so notify
+	// the waiters here. Pipes that only contain data buffered by an earlier
+	// save have no new event.
+	for _, i := range pipes {
+		i.queue.Notify(waiter.ReadableEvents)
+	}
+}
+
+// CompleteRestore implements
+// vfs.FilesystemImplSaveRestoreExtension.CompleteRestore.
+func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRestoreOptions) error {
+	return nil
+}
+
 // beforeSave is invoked by stateify.
 //
 // +checklocksexclude:i.bufMu
+// +checklocksexclude:i.fs.drainedPipesMu
 func (i *inode) beforeSave() {
 	if !i.savable {
 		panic("host.inode is not savable")
@@ -56,10 +94,20 @@ func (i *inode) beforeSave() {
 		i.bufMu.Lock()
 		defer i.bufMu.Unlock()
 		buf := make([]byte, hostarch.PageSize)
+		drained := false
 		for {
 			n, err := hostfd.Preadv2(int32(i.hostFD), safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf[:])), -1 /* offset */, 0 /* flags */)
 			if n != 0 {
 				i.buf = append(i.buf, buf[:n]...)
+				i.haveBuf.Store(1)
+				if !drained {
+					drained = true
+					// Waiters cannot be notified here, because this can
+					// change state that is being saved.
+					i.fs.drainedPipesMu.Lock()
+					i.fs.drainedPipes = append(i.fs.drainedPipes, i)
+					i.fs.drainedPipesMu.Unlock()
+				}
 			}
 			if err != nil {
 				if err == io.EOF || err == unix.EAGAIN || err == unix.EBADF {
@@ -68,14 +116,11 @@ func (i *inode) beforeSave() {
 				panic(fmt.Errorf("host.inode.beforeSave: buffering from pipe failed: %v", err))
 			}
 		}
-		if len(i.buf) != 0 {
-			i.haveBuf.Store(1)
-		}
 	}
 }
 
 // afterLoad is invoked by stateify.
-func (i *inode) afterLoad(ctx context.Context) {
+func (i *inode) afterLoad(ctx goContext.Context) {
 	if !i.restorable {
 		log.Infof("Skipping host FD (%+v) that is not restorable", i.restoreKey)
 		i.invalidateHostFD()

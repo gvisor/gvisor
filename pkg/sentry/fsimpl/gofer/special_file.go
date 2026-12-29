@@ -172,10 +172,17 @@ func (fd *specialFileFD) OnClose(ctx context.Context) error {
 
 // Readiness implements waiter.Waitable.Readiness.
 func (fd *specialFileFD) Readiness(mask waiter.EventMask) waiter.EventMask {
-	if fd.haveQueue {
-		return fdnotifier.NonBlockingPoll(fd.handle.fd, mask)
+	// Check the buffer before the host FD. In the opposite order, a concurrent
+	// read could consume the buffered bytes after a poll that preceded a host
+	// write, and a pipe that is never empty would be reported as not readable.
+	var ready waiter.EventMask
+	if fd.haveBuf.Load() != 0 {
+		ready = waiter.ReadableEvents & mask
 	}
-	return fd.fileDescription.Readiness(mask)
+	if fd.haveQueue {
+		return ready | fdnotifier.NonBlockingPoll(fd.handle.fd, mask)
+	}
+	return ready | fd.fileDescription.Readiness(mask)
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
@@ -276,10 +283,15 @@ func (fd *specialFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 	rw := getHandleReadWriter(ctx, &fd.handle, offset)
 	n, err := dst.CopyOutFrom(ctx, rw)
 	putHandleReadWriter(rw)
+	total := bufN + n
 	if linuxerr.Equals(linuxerr.EAGAIN, err) {
-		err = linuxerr.ErrWouldBlock
+		if total != 0 {
+			err = nil
+		} else {
+			err = linuxerr.ErrWouldBlock
+		}
 	}
-	return bufN + n, err
+	return total, err
 }
 
 // Read implements vfs.FileDescriptionImpl.Read.
