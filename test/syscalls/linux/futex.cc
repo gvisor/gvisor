@@ -1016,6 +1016,111 @@ TEST(RobustFutexTest, PthreadMutexAttr) {
   }
 }
 
+TEST(RobustFutexTest, PthreadMutexContendedOwnerDeath) {
+  DisableSave ds;  // Spawns threads until a TID has FUTEX_PRIVATE_FLAG set.
+
+  pthread_mutexattr_t attr;
+  TEST_PCHECK(pthread_mutexattr_init(&attr) == 0);
+  TEST_PCHECK(pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST) == 0);
+
+  pthread_mutex_t mtx;
+  TEST_PCHECK(pthread_mutex_init(&mtx, &attr) == 0);
+  TEST_PCHECK(pthread_mutexattr_destroy(&attr) == 0);
+
+  // Spawn threads until one receives a TID with bit 7 (FUTEX_PRIVATE_FLAG,
+  // 0x80) set, then verify that exiting while holding a contended robust mutex
+  // wakes the shared waiter.
+  bool tested_bit7_set = false;
+  for (int i = 0; i < 256 && !tested_bit7_set; ++i) {
+    std::atomic<int> state(0);  // 1 = bit 7 clear, 2 = holding lock
+    std::atomic<pid_t> waiter_tid(0);
+
+    ScopedThread owner([&] {
+      if ((gettid() & FUTEX_PRIVATE_FLAG) == 0) {
+        state.store(1, std::memory_order_release);
+        return;
+      }
+      TEST_PCHECK(pthread_mutex_lock(&mtx) == 0);
+      state.store(2, std::memory_order_release);
+      EXPECT_TRUE(
+          WaitUntilFutexWait(waiter_tid, absl::Now() + absl::Seconds(5)));
+      pthread_exit(nullptr);
+    });
+
+    while (state.load(std::memory_order_acquire) == 0) {
+      sched_yield();
+    }
+    if (state.load(std::memory_order_acquire) == 1) {
+      owner.Join();
+      continue;
+    }
+
+    tested_bit7_set = true;
+    struct timespec deadline =
+        absl::ToTimespec(absl::Now() + absl::Seconds(10));
+    waiter_tid.store(gettid(), std::memory_order_release);
+    const int rc = pthread_mutex_timedlock(&mtx, &deadline);
+    EXPECT_EQ(rc, EOWNERDEAD);
+    owner.Join();
+    if (rc == EOWNERDEAD) {
+      EXPECT_EQ(pthread_mutex_consistent(&mtx), 0);
+      EXPECT_EQ(pthread_mutex_unlock(&mtx), 0);
+      EXPECT_EQ(pthread_mutex_destroy(&mtx), 0);
+    }
+  }
+  if (!tested_bit7_set) {
+    EXPECT_EQ(pthread_mutex_destroy(&mtx), 0);
+  }
+  EXPECT_TRUE(tested_bit7_set);
+}
+
+TEST(RobustFutexTest, PthreadPIEntryDoesNotDropSubsequentLocks) {
+  pthread_mutexattr_t normal_attr;
+  TEST_PCHECK(pthread_mutexattr_init(&normal_attr) == 0);
+  TEST_PCHECK(pthread_mutexattr_setrobust(&normal_attr, PTHREAD_MUTEX_ROBUST) ==
+              0);
+  pthread_mutex_t normal_mtx;
+  TEST_PCHECK(pthread_mutex_init(&normal_mtx, &normal_attr) == 0);
+  TEST_PCHECK(pthread_mutexattr_destroy(&normal_attr) == 0);
+
+  pthread_mutexattr_t pi_attr;
+  TEST_PCHECK(pthread_mutexattr_init(&pi_attr) == 0);
+  TEST_PCHECK(pthread_mutexattr_setrobust(&pi_attr, PTHREAD_MUTEX_ROBUST) == 0);
+  TEST_PCHECK(pthread_mutexattr_setprotocol(&pi_attr, PTHREAD_PRIO_INHERIT) ==
+              0);
+  pthread_mutex_t pi_mtx;
+  TEST_PCHECK(pthread_mutex_init(&pi_mtx, &pi_attr) == 0);
+  TEST_PCHECK(pthread_mutexattr_destroy(&pi_attr) == 0);
+
+  ScopedThread t([&] {
+    // glibc prepends each acquired lock to robust_list_head, so locking the PI
+    // mutex second places a bit-0-tagged PI entry ahead of normal_mtx.
+    TEST_PCHECK(pthread_mutex_lock(&normal_mtx) == 0);
+    TEST_PCHECK(pthread_mutex_lock(&pi_mtx) == 0);
+    pthread_exit(nullptr);
+  });
+
+  // Joining relies on cleartid; robust list cleanup must complete before
+  // Join() returns, so trylock must observe EOWNERDEAD immediately on both.
+  t.Join();
+
+  const int normal_rc = pthread_mutex_trylock(&normal_mtx);
+  EXPECT_EQ(normal_rc, EOWNERDEAD);
+  if (normal_rc == EOWNERDEAD) {
+    EXPECT_EQ(pthread_mutex_consistent(&normal_mtx), 0);
+    EXPECT_EQ(pthread_mutex_unlock(&normal_mtx), 0);
+    EXPECT_EQ(pthread_mutex_destroy(&normal_mtx), 0);
+  }
+
+  const int pi_rc = pthread_mutex_trylock(&pi_mtx);
+  EXPECT_EQ(pi_rc, EOWNERDEAD);
+  if (pi_rc == EOWNERDEAD) {
+    EXPECT_EQ(pthread_mutex_consistent(&pi_mtx), 0);
+    EXPECT_EQ(pthread_mutex_unlock(&pi_mtx), 0);
+    EXPECT_EQ(pthread_mutex_destroy(&pi_mtx), 0);
+  }
+}
+
 #endif  // __ANDROID__
 
 }  // namespace
