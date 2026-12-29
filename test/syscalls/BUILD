@@ -1327,6 +1327,15 @@ syscall_test(
 )
 
 syscall_test(
+    timeout = "long",
+    # Takes too long to run with S/R.
+    save = False,
+    # The tests mostly wait, so run them at the same time.
+    shard_count = 2,
+    test = "//test/syscalls/linux:tcp_closed_window_test",
+)
+
+syscall_test(
     size = "medium",
     add_hostinet = True,
     # Takes too long to run with S/R.

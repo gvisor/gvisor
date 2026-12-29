@@ -3864,6 +3864,155 @@ func TestSimpleSend(t *testing.T) {
 	})
 }
 
+// TestZeroWindowClosed checks that a closed endpoint does not wait forever for a
+// peer that acknowledges the zero window probes but does not open its window.
+func TestZeroWindowClosed(t *testing.T) {
+	const segSize = 500
+	for _, tc := range []struct {
+		name   string
+		closed bool
+		// progress is set if the peer takes one segment after a minute.
+		progress bool
+	}{
+		{name: "open"},
+		{name: "closed", closed: true},
+		{name: "closed with progress", closed: true, progress: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+			defer c.Cleanup()
+			c.CreateConnected(context.TestInitialSequenceNumber, 0 /* rcvWnd */, -1 /* epRcvBuf */)
+			for range 2 {
+				if _, err := c.EP.Write(bytes.NewReader(make([]byte, segSize)), tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write failed: %s", err)
+				}
+			}
+			if tc.closed {
+				c.EP.Close()
+			}
+
+			ack := c.IRS.Add(1)
+			sendACK := func(window seqnum.Size) {
+				c.SendPacket(nil, &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  seqnum.Value(context.TestInitialSequenceNumber).Add(1),
+					AckNum:  ack,
+					RcvWnd:  window,
+				})
+			}
+			// waitGiveUp acknowledges the probes, and returns when the endpoint
+			// gives up. It returns zero if that does not happen within limit.
+			waitGiveUp := func(limit time.Duration) time.Duration {
+				const step = 100 * time.Millisecond
+				for now := step; now <= limit; now += step {
+					clock.Advance(step)
+					b := c.GetPacketNonBlocking()
+					if b != nil {
+						flags := header.TCP(header.IPv4(b.AsSlice()).Payload()).Flags()
+						b.Release()
+						if flags.Contains(header.TCPFlagRst) {
+							t.Fatalf("got a reset after %s", now)
+						}
+					}
+					if tcp.EndpointState(c.EP.State()) == tcp.StateError {
+						return now
+					}
+					if b != nil {
+						sendACK(0)
+					}
+				}
+				return 0
+			}
+
+			if tc.progress {
+				if got := waitGiveUp(time.Minute); got != 0 {
+					t.Fatalf("gave up after %s, before the peer took data", got)
+				}
+				sendACK(segSize)
+				b := c.GetPacket()
+				got := len(header.TCP(header.IPv4(b.AsSlice()).Payload()).Payload())
+				b.Release()
+				if got != segSize {
+					t.Fatalf("got a segment with %d bytes, want %d", got, segSize)
+				}
+				ack = ack.Add(segSize)
+				sendACK(0)
+				// The clock must not advance before the endpoint handles the ACK.
+				// That reduces the RTO, which is about a minute after the probes.
+				if err := testutil.Poll(func() error {
+					var info tcpip.TCPInfoOption
+					if err := c.EP.GetSockOpt(&info); err != nil {
+						return fmt.Errorf("GetSockOpt failed: %s", err)
+					}
+					if info.RTO > 10*time.Second {
+						return fmt.Errorf("the RTO is still %s", info.RTO)
+					}
+					return nil
+				}, 10*time.Second); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			got := waitGiveUp(6 * tcp.MaxRTO)
+			if !tc.closed {
+				if got != 0 {
+					t.Errorf("the open endpoint gave up after %s", got)
+				}
+				return
+			}
+			// The RTO is a few seconds at most when the window closes. It doubles
+			// until it reaches MaxRTO, so the delays together are between two and
+			// three times MaxRTO.
+			if min, max := 2*tcp.MaxRTO, 3*tcp.MaxRTO; got < min || got > max {
+				t.Errorf("gave up after %s, want between %s and %s", got, min, max)
+			}
+		})
+	}
+}
+
+// TestZeroWindowClosedThenLoss checks that a closed endpoint has the normal limit of
+// retransmissions if the peer opens its window and then does not respond.
+func TestZeroWindowClosedThenLoss(t *testing.T) {
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 0 /* rcvWnd */, -1 /* epRcvBuf */)
+	data := make([]byte, 500)
+	if _, err := c.EP.Write(bytes.NewReader(data), tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write failed: %s", err)
+	}
+	c.EP.Close()
+
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  seqnum.Value(context.TestInitialSequenceNumber).Add(1),
+		AckNum:  c.IRS.Add(1),
+		RcvWnd:  30000,
+	})
+	b := c.GetPacket()
+	got := len(header.TCP(header.IPv4(b.AsSlice()).Payload()).Payload())
+	b.Release()
+	if got != len(data) {
+		t.Fatalf("got a segment with %d bytes, want %d", got, len(data))
+	}
+
+	const step = time.Second
+	for now := step; now <= 5*tcp.MaxRTO; now += step {
+		clock.Advance(step)
+		if b := c.GetPacketNonBlocking(); b != nil {
+			b.Release()
+		}
+		if tcp.EndpointState(c.EP.State()) == tcp.StateError {
+			t.Fatalf("gave up after %s", now)
+		}
+	}
+}
+
 func TestZeroWindowSend(t *testing.T) {
 	clock := faketime.NewManualClock()
 	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
