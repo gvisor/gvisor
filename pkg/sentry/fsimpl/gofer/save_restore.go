@@ -82,7 +82,7 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	fs.syncMu.Unlock()
 
 	// Flush local state to the remote filesystem.
-	if err := fs.Sync(ctx); err != nil {
+	if err := fs.syncHandles(ctx); err != nil {
 		return err
 	}
 

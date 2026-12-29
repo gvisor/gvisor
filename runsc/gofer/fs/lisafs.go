@@ -156,7 +156,9 @@ var _ lisafs.ConnectionImpl = (*connectionImpl)(nil)
 // +checklocksexclude:mountNode.controlFDsMu
 func (i *connectionImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
 	mountPath := mountNode.FilePath()
+	var pathOnly bool
 	rootHostFD, err := tryOpen(func(flags int) (int, error) {
+		pathOnly = flags&unix.O_PATH != 0
 		return unix.Open(mountPath, flags, 0)
 	})
 	if err != nil {
@@ -201,6 +203,9 @@ func (i *connectionImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*l
 	}
 	mountNode.IncRef() // Ref is transferred to ControlFD.
 	rootFD.ControlFD.Init(c, mountNode, linux.FileMode(stat.Mode), rootFD)
+	if !pathOnly {
+		c.SetSyncFSRoot(rootFD.FD())
+	}
 	return rootFD.FD(), stat, clientHostFD, nil
 }
 
@@ -245,6 +250,9 @@ func (i *connectionImpl) SupportedMessages() []lisafs.MID {
 		lisafs.Accept,
 		lisafs.ConnectWithCreds,
 		lisafs.RenameAt2,
+	}
+	if !i.config.DeviceGofer {
+		msgs = append(msgs, lisafs.SyncFS)
 	}
 	if i.config.CanSetGroups {
 		msgs = append(msgs, lisafs.ConnectWithGroups)
@@ -910,6 +918,11 @@ func (fd *controlFDLisa) Link(dir lisafs.ControlFDImpl, name string) (*lisafs.Co
 	// Its rename lock is held; checklocks loses the destination owner through
 	// the ControlFDImpl interface and this type assertion.
 	return newControlFDLisa(linkFD, dirFD, name, linux.FileMode(linkStat.Mode)).FD(), linkStat, nil // +checklocksignore
+}
+
+// SyncFS flushes the filesystem containing the mount root.
+func (fd *controlFDLisa) SyncFS() error {
+	return unix.Syncfs(fd.hostFD)
 }
 
 // StatFS implements lisafs.ControlFDImpl.StatFS.

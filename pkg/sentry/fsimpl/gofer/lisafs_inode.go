@@ -42,8 +42,11 @@ func (fs *filesystem) handleAnameLisafs(ctx context.Context, rootInode lisafs.In
 		return lisafs.Inode{}, err
 	}
 
-	// Close all intermediate FDs to the attach point.
-	rootFD.Close(ctx, false /* flush */)
+	// SyncFS uses the original export root even when we attach below it.
+	// In that case Release closes the root FD with the connection.
+	if status != lisafs.WalkSuccess || !fs.client.IsSupported(lisafs.SyncFS) {
+		rootFD.Close(ctx, false /* flush */)
+	}
 	numInodes := len(inodes)
 	for i := 0; i < numInodes-1; i++ {
 		curFD := fs.client.NewFD(inodes[i].ControlFD)

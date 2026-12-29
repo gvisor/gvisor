@@ -862,6 +862,15 @@ paths.
 :     :                   :                      :                                                             : guarantee on the file    :
 :     :                   :                      :                                                             : node during this         :
 :     :                   :                      :                                                             : operation.               :
+| 35  | SyncFS            |                      |                                                             | SyncFS flushes the       |
+:     :                   :                      :                                                             : filesystem containing    :
+:     :                   :                      :                                                             : the mount root, using    :
+:     :                   :                      :                                                             : the server's root FD.    :
+:     :                   :                      :                                                             : Clients must keep the    :
+:     :                   :                      :                                                             : MountResp.root FD open   :
+:     :                   :                      :                                                             : while using SyncFS.      :
+:     :                   :                      :                                                             : No concurrency           :
+:     :                   :                      :                                                             : guarantees are needed.   :
 
 ### Chunking
 

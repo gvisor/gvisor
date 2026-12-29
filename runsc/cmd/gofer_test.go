@@ -15,6 +15,7 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -22,6 +23,7 @@ import (
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/gofer/fs/filter"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -163,6 +165,51 @@ func TestResolveSymlinksLoop(t *testing.T) {
 	}
 	if _, err := sandboxsetup.ResolveSymlinks(root, "loop1"); err == nil {
 		t.Errorf("ResolveSymlinks() should have failed")
+	}
+}
+
+func TestConfigureSyncFS(t *testing.T) {
+	statfs := func(path string, st *unix.Statfs_t) error {
+		switch path {
+		case "/inherited":
+			st.Flags = unix.ST_RDONLY
+		case "/writable":
+		case "/failed":
+			return unix.EIO
+		default:
+			t.Fatalf("unexpected statfs(%q)", path)
+		}
+		return nil
+	}
+	cfgs := []connectionConfig{
+		{mountPath: "/inherited", nonDir: true},
+		{mountPath: "/readonly", readonly: true},
+		{mountPath: "/dev", devGofer: true},
+	}
+	if enabled, err := configureSyncFS(cfgs, statfs); enabled || err != nil {
+		t.Errorf("configureSyncFS without a writable export = (%t, %v), want (false, nil)", enabled, err)
+	}
+	mixed := append(cfgs, connectionConfig{mountPath: "/writable"})
+	if enabled, err := configureSyncFS(mixed, statfs); !enabled || err != nil {
+		t.Errorf("configureSyncFS with a writable export = (%t, %v), want (true, nil)", enabled, err)
+	}
+	if !mixed[len(cfgs)].syncFS {
+		t.Error("missing syncfs for writable export")
+	}
+	for _, cfg := range mixed[:len(cfgs)] {
+		if cfg.syncFS {
+			t.Errorf("unexpected SyncFS for %+v", cfg)
+		}
+	}
+	if mixed[0].readonly {
+		t.Error("marked the whole tree read-only")
+	}
+	// A successful probe on one export must not hide a failure on another.
+	failed := connectionConfig{mountPath: "/failed"}
+	for _, exports := range [][]connectionConfig{{failed}, append(mixed, failed)} {
+		if enabled, err := configureSyncFS(exports, statfs); enabled || !errors.Is(err, unix.EIO) {
+			t.Errorf("configureSyncFS(%v) = (%t, %v), want (false, EIO)", exports, enabled, err)
+		}
 	}
 }
 

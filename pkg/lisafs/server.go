@@ -46,6 +46,9 @@ type ConnectionOpts struct {
 	// will fail with EROFS.
 	Readonly bool
 
+	// DisableSyncFS excludes SyncFS even if part of the tree is writable.
+	DisableSyncFS bool
+
 	// WalkStatSupported is set to true if it's safe to call
 	// ControlFDImpl.WalkStat and let the file implementation perform the walk
 	// without holding locks on any of the descendant's Nodes.

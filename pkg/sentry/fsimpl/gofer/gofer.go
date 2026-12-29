@@ -418,8 +418,8 @@ const (
 
 // +stateify savable
 type directfsOpts struct {
-	// If directfs is enabled, the gofer client does not make RPCs to the gofer
-	// process. Instead, it makes host syscalls to perform file operations.
+	// With directfs, the client performs most file operations through host
+	// syscalls. See directfsInode for exceptions.
 	enabled bool
 }
 
@@ -705,9 +705,9 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		fs.dentryCache = &dentryCache{maxCachedDentries: fsopts.dcache}
 	}
 
-	fs.vfsfs.Init(vfsObj, &fstype, fs)
-
 	rootInode, rootHostFD, err := fs.initClientAndGetRoot(ctx)
+	// Init makes fs visible to SyncAllFilesystems, which uses fs.client.
+	fs.vfsfs.Init(vfsObj, &fstype, fs)
 	if err != nil {
 		fs.vfsfs.DecRef(ctx)
 		return nil, nil, err

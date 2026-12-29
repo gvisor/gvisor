@@ -356,6 +356,19 @@ func (c *Client) SyncFDs(ctx context.Context, fds []FDID) error {
 	return err
 }
 
+// SyncFilesystem flushes the host filesystem containing the mount root,
+// including closed files. The caller must keep the mount root FD open.
+// SyncFilesystem does not traverse nested filesystems.
+//
+// +checklocksexclude:c.channelsMu
+// +checklocksexclude:c.sockMu
+func (c *Client) SyncFilesystem(ctx context.Context) error {
+	var msg EmptyMessage
+	ctx.UninterruptibleSleepStart()
+	defer ctx.UninterruptibleSleepFinish()
+	return c.SndRcvMessage(SyncFS, 0, msg.MarshalBytes, msg.CheckedUnmarshal, nil, msg.String, msg.String)
+}
+
 // SndRcvMessage invokes reqMarshal to marshal the request onto the payload
 // buffer, wakes up the server to process the request, waits for the response
 // and invokes respUnmarshal with the response payload. respFDs is populated
