@@ -26,10 +26,6 @@ Create `/etc/containerd/runsc.toml` with the following content:
 ```toml
 binary_name = "/usr/local/bin/runsc"
 
-# grouping must be true so that sub-containers (app containers) attach to the
-# sandbox shim started for the pause container, rather than starting their own.
-grouping = true
-
 [runsc_config]
   debug-log = "/var/log/runsc/%ID%.log"
   # CRI-O pins a per-pod UTS namespace via pinns; bypass runsc's UTS path rejection.
@@ -38,9 +34,6 @@ grouping = true
 
 -   `binary_name`: path to the `runsc` binary. This is distinct from the shim
     binary path configured in CRI-O below.
--   `grouping = true`: required for Kubernetes-style pod semantics. Without it,
-    each container launches an independent shim that cannot find the sandbox,
-    causing container start failures.
 -   `[runsc_config]`: additional `runsc` runtime flags. `uts-namespace-policy = "ignore"`
     is required because CRI-O's `pinns` pins a UTS namespace path on the pod
     sandbox spec, which `runsc` otherwise rejects. `debug-log` is optional and
