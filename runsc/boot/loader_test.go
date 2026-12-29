@@ -386,6 +386,60 @@ func TestRestoreFailBeforeStart(t *testing.T) {
 	}
 }
 
+func TestRestoreSubcontainerRejectedAfterCheckpointOpenFails(t *testing.T) {
+	conf := testConfig()
+	l, cleanup, err := createLoader(conf, testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	sockets, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := os.NewFile(uintptr(sockets[0]), "checkpoint gofer client")
+	defer client.Close()
+	gofer := os.NewFile(uintptr(sockets[1]), "checkpoint gofer")
+	defer gofer.Close()
+
+	cm := l.ctrl.manager
+	restoreDone := make(chan error, 1)
+	go func() {
+		restoreDone <- cm.Restore(&sentryapi.RestoreOpts{
+			FilePayload:        urpc.FilePayload{Files: []*os.File{client}},
+			UseCheckpointGofer: true,
+		}, &sentryapi.RestoreReply{})
+	}()
+	// Wait for the restore to ask the gofer to open the checkpoint image.
+	if err := gofer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gofer.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("waiting for the checkpoint open request: %v", err)
+	}
+	if err := func() error {
+		// Delay the restore failure notification until the subcontainer RPC returns.
+		l.lifecycleCPUs.mu.Lock()
+		defer l.lifecycleCPUs.mu.Unlock()
+		if err := gofer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		spec := testSpec()
+		spec.Process.Terminal = true
+		return cm.RestoreSubcontainer(&sentryapi.StartArgs{
+			CID: "sub", Conf: conf, Spec: spec,
+			FilePayload: urpc.FilePayload{Files: []*os.File{client}},
+		}, &sentryapi.RestoreReply{})
+	}(); err == nil || !strings.Contains(err.Error(), "sandbox is not being restored, cannot restore subcontainer") {
+		t.Errorf("RestoreSubcontainer: got %v, want restore admission error", err)
+	}
+	if err := <-restoreDone; err == nil || !strings.Contains(err.Error(), "failed to open state file") {
+		t.Errorf("Restore: got %v, want checkpoint open failure", err)
+	}
+}
+
 // watchStartupHeapReleases replaces l.freeOSMemory. It returns a channel that
 // receives a value for each release.
 func watchStartupHeapReleases(l *Loader) <-chan struct{} {
@@ -445,7 +499,7 @@ func TestStartupHeapReleaseOnRestore(t *testing.T) {
 	// Put the loader in the state that a restore leaves it in after the
 	// restored kernel starts (see containerManager.Restore and Loader.run).
 	l.mu.Lock()
-	l.state = restoringStarted
+	l.setStateLocked(restoringReady)
 	l.mu.Unlock()
 	l.ctrl.manager.onRestoreDone(sentryapi.Savings{})
 	// A second trigger while the release is pending doesn't add a release.
@@ -2335,6 +2389,13 @@ func TestHostFSAccessForSave(t *testing.T) {
 			want:     filter.HostFSReadWriteExistingFiles,
 		},
 		{
+			name:     "restoringReady returns installed level",
+			state:    restoringReady,
+			directFS: true,
+			hostFS:   filter.HostFSReadWriteExistingFiles,
+			want:     filter.HostFSReadWriteExistingFiles,
+		},
+		{
 			name:     "restored returns installed level",
 			state:    restored,
 			directFS: true,
@@ -2382,9 +2443,11 @@ func TestHostFSAccessForSave(t *testing.T) {
 			conf.DisableSeccomp = tc.disableSeccomp
 			l := &Loader{
 				root:   containerInfo{conf: conf},
-				state:  tc.state,
 				hostFS: tc.hostFS,
 			}
+			l.mu.Lock()
+			l.setStateLocked(tc.state)
+			l.mu.Unlock()
 			got, err := l.hostFSAccessForSave()
 			if tc.wantErr {
 				if err == nil {
@@ -3167,6 +3230,280 @@ func startTestResumeOp(l *Loader) *resumeOp {
 	return op
 }
 
+func TestFinalResumeUnpausesBeforeCheckpointCompletes(t *testing.T) {
+	t.Run("final_pause", func(t *testing.T) {
+		testFinalResumeUnpausesBeforeCheckpointCompletes(t, false /* pauseAgain */)
+	})
+	t.Run("paused_again", func(t *testing.T) {
+		testFinalResumeUnpausesBeforeCheckpointCompletes(t, true /* pauseAgain */)
+	})
+}
+
+func testFinalResumeUnpausesBeforeCheckpointCompletes(t *testing.T, pauseAgain bool) {
+	t.Helper()
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "60"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	cm := l.ctrl.manager
+	go func() {
+		<-cm.startResultChan
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	defer func() {
+		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.WaitExit()
+	}()
+	if err := cm.Pause(nil, nil); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+
+	// Model a completed checkpoint whose background resume has yet to run.
+	l.saveMu.Lock()
+	l.k.SaveRestoreExecConfig = &kernel.SaveRestoreExecConfig{
+		Argv:       []string{"/bin/sh", "-c", "exit 7"},
+		Timeout:    5 * time.Second,
+		LeaderTask: l.k.GlobalInit().Leader(),
+	}
+	l.setCheckpointPhase(checkpointAwaitingResume)
+	op := startTestResumeOp(l)
+	resumed := make(chan error, 1)
+	go func() { resumed <- cm.Resume(nil, nil) }()
+
+	// Keep saveMu held until the tasks can run. Checkpoint completion may
+	// need a task that is waiting to exit.
+	deadline := time.Now().Add(5 * time.Second)
+	for l.k.IsPaused() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if l.k.IsPaused() {
+		t.Error("final Resume left the kernel paused while waiting for checkpoint completion")
+	}
+	if pauseAgain {
+		if err := cm.Pause(nil, nil); err != nil {
+			t.Errorf("Pause while Resume waits: %v", err)
+		}
+	}
+	l.resume(op)
+	l.saveMu.Unlock()
+	err = <-resumed
+	waitErr := l.waitResume()
+	if pauseAgain {
+		if err != nil {
+			t.Errorf("Resume with another pause outstanding: %v", err)
+		}
+		if waitErr != nil {
+			t.Errorf("WaitResume() = %v, want nil for deferred cleanup", waitErr)
+		}
+		err = cm.Resume(nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "exited with non-zero status") {
+			t.Errorf("final Resume() = %v, want hook exit error", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Errorf("Resume() after background resume completed = %v, want nil", err)
+	}
+	if waitErr == nil || !strings.Contains(waitErr.Error(), "exited with non-zero status") {
+		t.Errorf("WaitResume() = %v, want hook exit error", waitErr)
+	}
+}
+
+// Starts a running Loader executing sleep and registers teardown.
+func startSleepingLoader(t *testing.T) (*Loader, *containerManager) {
+	t.Helper()
+	spec := testSpec()
+	spec.Process.Args = []string{"/bin/sleep", "60"}
+	l, cleanup, err := createLoader(testConfig(), spec)
+	if err != nil {
+		t.Fatalf("createLoader: %v", err)
+	}
+	t.Cleanup(l.Destroy)
+	t.Cleanup(cleanup)
+	cm := l.ctrl.manager
+	go func() {
+		<-cm.startResultChan
+	}()
+	if err := l.Run(); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	return l, cm
+}
+
+// Waits for l.k.IsPaused() to become false.
+func waitUntilUnpaused(t *testing.T, l *Loader) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for l.k.IsPaused() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if l.k.IsPaused() {
+		t.Fatal("kernel remained paused after Resume")
+	}
+}
+
+// Verifies a second Resume waits until in flight PostResume finishes.
+func TestSecondResumeWaitsForPendingPostResume(t *testing.T) {
+	l, cm := startSleepingLoader(t)
+	t.Cleanup(func() {
+		l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+		l.WaitExit()
+	})
+	if err := cm.Pause(nil, nil); err != nil {
+		t.Fatalf("initial Pause: %v", err)
+	}
+
+	// Stage a checkpoint awaiting PostResume while saveMu is held.
+	l.saveMu.Lock()
+	l.k.SaveRestoreExecConfig = &kernel.SaveRestoreExecConfig{
+		Argv:       []string{"/bin/true"},
+		Timeout:    5 * time.Second,
+		LeaderTask: l.k.GlobalInit().Leader(),
+	}
+	l.setCheckpointPhase(checkpointAwaitingResume)
+	op := startTestResumeOp(l)
+
+	// Start Resume #1 and wait for it to unpause and queue on saveMu.
+	resumed1 := make(chan error, 1)
+	go func() {
+		resumed1 <- cm.Resume(nil, nil)
+	}()
+	waitUntilUnpaused(t, l)
+
+	// Issue Pause #2 followed by Resume #2 while saveMu is still held.
+	if err := cm.Pause(nil, nil); err != nil {
+		t.Fatalf("second Pause: %v", err)
+	}
+	type resumeResult struct {
+		err           error
+		checkpointGen uint32
+	}
+	resumed2 := make(chan resumeResult, 1)
+	go func() {
+		err := cm.Resume(nil, nil)
+		resumed2 <- resumeResult{err: err, checkpointGen: l.k.CheckpointGen().Count}
+	}()
+	waitUntilUnpaused(t, l)
+
+	// Finish background resume and unlock saveMu for both Resume calls.
+	l.resume(op)
+	l.saveMu.Unlock()
+
+	if err := <-resumed1; err != nil {
+		t.Errorf("Resume #1 = %v, want nil", err)
+	}
+	res2 := <-resumed2
+	if res2.err != nil {
+		t.Errorf("Resume #2 = %v, want nil", res2.err)
+	}
+	if res2.checkpointGen != 1 {
+		t.Errorf("CheckpointGen when Resume #2 returned = %d, want 1", res2.checkpointGen)
+	}
+	if err := l.waitResume(); err != nil {
+		t.Errorf("WaitResume() = %v, want nil", err)
+	}
+	if l.k.SaveRestoreExecConfig != nil {
+		t.Error("SaveRestoreExecConfig was not cleared by PostResume")
+	}
+}
+
+// Verifies rejected paused Restore closes its socket without blocking retry.
+func TestPausedRestoreRejectionKeepsFDParkingSocketUnset(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+
+	hasParkedSocket := func() bool {
+		l.parkedFDs.mu.Lock()
+		defer l.parkedFDs.mu.Unlock()
+		return l.parkedFDs.socket != nil
+	}
+	restoreWithSocket := func() (*os.File, *os.File, error) {
+		t.Helper()
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0 /* proto */)
+		if err != nil {
+			t.Fatalf("unix.Socketpair: %v", err)
+		}
+		sidecar := os.NewFile(uintptr(fds[1]), "sidecar")
+		t.Cleanup(func() {
+			sidecar.Close()
+		})
+		sock := os.NewFile(uintptr(fds[0]), "sock")
+		opts := sentryapi.RestoreOpts{HaveFDParkingSocket: true}
+		opts.Files = []*os.File{sock}
+		return sidecar, sock, l.ctrl.manager.Restore(&opts, &sentryapi.RestoreReply{})
+	}
+
+	// Pause the sandbox so Restore rejects it and closes its socket.
+	if err := l.ctrl.manager.Pause(nil, nil); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	sidecar1, sock1, err := restoreWithSocket()
+	if err == nil || !strings.Contains(err.Error(), "cannot restore a paused sandbox") {
+		t.Fatalf("paused Restore = %v, want paused error", err)
+	}
+	expectEOF(t, sidecar1)
+	runtime.KeepAlive(sock1)
+	if hasParkedSocket() {
+		t.Fatal("parkedFDs.socket was set by rejected paused Restore")
+	}
+
+	// Unpause and retry Restore; the retry must install its socket.
+	if err := l.ctrl.manager.Resume(nil, nil); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	sidecar2, sock2, _ := restoreWithSocket()
+	if !hasParkedSocket() {
+		t.Fatal("parkedFDs.socket was not set by Restore retry after Resume")
+	}
+	l.parkedFDs.send()
+	expectEOF(t, sidecar2)
+	runtime.KeepAlive(sock2)
+}
+
+// Verifies fatal cleanup releases pauses while stopIfKilled preserves them.
+func TestCleanupFailedSaveReleasesExternalPauseWhenKilled(t *testing.T) {
+	l, cm := startSleepingLoader(t)
+	pauseCount := func() int {
+		l.pauseMu.Lock()
+		defer l.pauseMu.Unlock()
+		return l.externalPauseCount
+	}
+
+	// Pause twice and kill kernel; stopIfKilled keeps external pauses.
+	for range 2 {
+		if err := cm.Pause(nil, nil); err != nil {
+			t.Fatalf("Pause: %v", err)
+		}
+	}
+	l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+	l.stopIfKilled()
+	if got := pauseCount(); got != 2 {
+		t.Fatalf("externalPauseCount after stopIfKilled = %d, want 2", got)
+	}
+
+	// Fatal cleanup must release external pauses so WaitExit finishes.
+	l.saveMu.Lock()
+	err := l.cleanupFailedSave(false /* resumeRequired */)
+	l.saveMu.Unlock()
+	if err != nil {
+		t.Fatalf("cleanupFailedSave(false) = %v, want nil", err)
+	}
+	l.WaitExit()
+	if got := pauseCount(); got != 0 {
+		t.Errorf("externalPauseCount after cleanupFailedSave = %d, want 0", got)
+	}
+}
+
 // TestWaitResumeBlocksUntilFinished checks wait ordering and error replay.
 func TestWaitResumeBlocksUntilFinished(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -3207,21 +3544,15 @@ func TestWaitResumeBindsToArrivalAttempt(t *testing.T) {
 		l := &Loader{}
 		opA := startTestResumeOp(l)
 
-		// Start A's waiter and checkpoint B while checkpoint A is active.
+		// Start A's waiter while checkpoint A is active.
 		waitA := make(chan error, 1)
 		go func() {
 			waitA <- l.waitResume()
-		}()
-		waitB := make(chan error, 1)
-		go func() {
-			waitB <- l.waitResumeForSave()
 		}()
 		synctest.Wait()
 		select {
 		case err := <-waitA:
 			t.Fatalf("waitResume() returned before A finished: %v", err)
-		case err := <-waitB:
-			t.Fatalf("waitResumeForSave() returned before A finished: %v", err)
 		default:
 		}
 
@@ -3235,9 +3566,6 @@ func TestWaitResumeBindsToArrivalAttempt(t *testing.T) {
 		l.mu.Unlock()
 
 		// A's waiter must receive A's nil result, while new waiters see B's error.
-		if err := <-waitB; err != nil {
-			t.Fatalf("waitResumeForSave(B) = %v, want nil", err)
-		}
 		if err := <-waitA; err != nil {
 			t.Fatalf("waitResume(A) = %v, want nil", err)
 		}
@@ -3260,8 +3588,11 @@ func TestWaitResumeDestroyKeepsPriorError(t *testing.T) {
 	if err := l.waitResume(); err != wantErr {
 		t.Fatalf("waitResume() = %v, want %v", err, wantErr)
 	}
-	if err := l.waitResumeForSave(); err != wantErr {
-		t.Fatalf("waitResumeForSave() = %v, want %v", err, wantErr)
+	l.saveMu.Lock()
+	err := l.resumeErrorForSave()
+	l.saveMu.Unlock()
+	if err != wantErr {
+		t.Fatalf("resumeErrorForSave() = %v, want %v", err, wantErr)
 	}
 }
 
@@ -3274,45 +3605,16 @@ func TestWaitResumeDestroyWhenNoResumes(t *testing.T) {
 	if err := l.waitResume(); err != nil {
 		t.Fatalf("waitResume() = %v, want nil", err)
 	}
-	if err := l.waitResumeForSave(); err != errLoaderDestroyed {
-		t.Fatalf("waitResumeForSave() = %v, want %v", err, errLoaderDestroyed)
-	}
 	l.saveMu.Lock()
-	err := l.startAsyncResume()
+	saveErr := l.resumeErrorForSave()
+	_, opErr := l.newResumeOp()
 	l.saveMu.Unlock()
-	if err != errLoaderDestroyed {
-		t.Fatalf("startAsyncResume() = %v, want %v", err, errLoaderDestroyed)
+	if saveErr != errLoaderDestroyed {
+		t.Fatalf("resumeErrorForSave() = %v, want %v", saveErr, errLoaderDestroyed)
 	}
-}
-
-// TestWaitResumeForSaveDestroyedWhileWaiting rejects save on destroy.
-func TestWaitResumeForSaveDestroyedWhileWaiting(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		l := &Loader{}
-		op := startTestResumeOp(l)
-
-		// Block a queued save on the active resume op.
-		waitErr := make(chan error, 1)
-		go func() {
-			waitErr <- l.waitResumeForSave()
-		}()
-		synctest.Wait()
-		select {
-		case err := <-waitErr:
-			t.Fatalf("waitResumeForSave() returned before finish: %v", err)
-		default:
-		}
-
-		// Simulate Destroy while save is queued, then finish op with nil.
-		l.mu.Lock()
-		l.resumeDisabled = true
-		l.mu.Unlock()
-		op.finish(nil /* err */)
-
-		if err := <-waitErr; err != errLoaderDestroyed {
-			t.Fatalf("waitResumeForSave() = %v, want %v", err, errLoaderDestroyed)
-		}
-	})
+	if opErr != errLoaderDestroyed {
+		t.Fatalf("newResumeOp() = %v, want %v", opErr, errLoaderDestroyed)
+	}
 }
 
 // startTestLoader boots a minimal Loader with no root container.
@@ -3386,7 +3688,7 @@ func TestSaveWithOptsAfterRestoreFailed(t *testing.T) {
 
 	wantErr := fmt.Errorf("restore failed")
 	l.mu.Lock()
-	l.state = restoreFailed
+	l.setStateLocked(restoreFailed)
 	l.restoreErr = wantErr
 	l.mu.Unlock()
 
@@ -3426,7 +3728,7 @@ func TestSaveWithOptsRestoringUnstartedFailsFast(t *testing.T) {
 	defer stop()
 
 	l.mu.Lock()
-	l.state = restoringUnstarted
+	l.setStateLocked(restoringUnstarted)
 	l.mu.Unlock()
 
 	saveOpts := state.SaveOpts{Resume: true, Destination: io.Discard}
@@ -3479,7 +3781,10 @@ func TestDestroyWaitsForResumeAndKeepsError(t *testing.T) {
 // TestWaitRestoreIfInProgressBlocksOnRestoringStarted checks restore wait.
 func TestWaitRestoreIfInProgressBlocksOnRestoringStarted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		l := &Loader{state: restoringStarted}
+		l := &Loader{}
+		l.mu.Lock()
+		l.setStateLocked(restoringStarted)
+		l.mu.Unlock()
 		l.restoreDone = sync.NewCond(&l.mu)
 		// Skip background heap release goroutine since l.k is nil in this unit test.
 		l.startupHeapReleasePending.Store(true)
@@ -3516,7 +3821,7 @@ func TestRejectedCallClosesFDParkingSocket(t *testing.T) {
 	defer cleanup()
 	l.parkedFDs.send()
 	l.mu.Lock()
-	l.state = started
+	l.setStateLocked(started)
 	l.mu.Unlock()
 	for name, call := range map[string]func(socket *os.File) error{
 		"StartRoot": func(socket *os.File) error {

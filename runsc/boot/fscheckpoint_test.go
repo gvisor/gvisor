@@ -17,12 +17,20 @@ package boot
 import (
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/fscheckpoint"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/urpc"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 )
 
 // boundsTestCase exercises the bounds checks that protect the restore path
@@ -180,5 +188,57 @@ func TestAddRestoreEntryDuplicates(t *testing.T) {
 	// Same ResourceID across different bundles (e.g. MemoryFile in b1, Tmpfs in b2) should fail.
 	if err := addRestoreEntry(tmpfsMap, fsBundles, c1Data, 4, b2, "Tmpfs"); err == nil || !strings.Contains(err.Error(), "multiple filesystem checkpoint bundles") {
 		t.Errorf("addRestoreEntry(%v) across bundles error = %v, want multiple bundles error", c1Data, err)
+	}
+}
+
+// Verifies containerManager.FSSave holds saveMu and blocks Loader.FSSave.
+func TestContainerManagerFSSaveSerializesOnSaveMu(t *testing.T) {
+	sockets, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0 /* proto */)
+	if err != nil {
+		t.Fatalf("unix.Socketpair() failed: %v", err)
+	}
+	clientFile := os.NewFile(uintptr(sockets[0]), "client")
+	defer clientFile.Close()
+	goferFile := os.NewFile(uintptr(sockets[1]), "gofer")
+
+	l := &Loader{k: &kernel.Kernel{}}
+	cm := &containerManager{l: l}
+
+	// Start FSSave on a stalled gofer socket so it blocks under saveMu.
+	var (
+		wg      sync.WaitGroup
+		saveErr error
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		args := &sentryapi.FSSaveArgs{
+			UseCheckpointGofer: true,
+			FilePayload:        urpc.FilePayload{Files: []*os.File{clientFile}},
+		}
+		saveErr = cm.FSSave(args, nil)
+	}()
+	defer func() {
+		goferFile.Close()
+		wg.Wait()
+	}()
+
+	// Wait until FSSave starts the gofer RPC, proving it holds saveMu.
+	var buf [1]byte
+	if _, err := goferFile.Read(buf[:]); err != nil {
+		t.Fatalf("goferFile.Read() failed: %v", err)
+	}
+	if err := l.FSSave(); !errors.Is(err, linuxerr.EBUSY) {
+		t.Fatalf("Loader.FSSave() while FSSave active = %v, want EBUSY", err)
+	}
+
+	// Closing the peer unblocks FSSave and releases saveMu.
+	goferFile.Close()
+	wg.Wait()
+	if saveErr == nil {
+		t.Fatalf("containerManager.FSSave() = nil, want error on closed socket")
+	}
+	if err := l.FSSave(); !errors.Is(err, linuxerr.ENXIO) {
+		t.Fatalf("Loader.FSSave() after FSSave returned = %v, want ENXIO", err)
 	}
 }
