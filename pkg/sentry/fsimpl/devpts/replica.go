@@ -224,9 +224,7 @@ func (rfd *replicaFileDescription) Ioctl(ctx context.Context, io usermem.IO, sys
 
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
 func (rfd *replicaFileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
-	creds := auth.CredentialsFromContext(ctx)
-	fs := rfd.vfsfd.VirtualDentry().Mount().Filesystem()
-	return rfd.inode.SetStat(ctx, fs, creds, opts)
+	return kernfs.SetStatOnMount(ctx, rfd.vfsfd.Mount(), rfd.inode, auth.CredentialsFromContext(ctx), &opts)
 }
 
 // Stat implements vfs.FileDescriptionImpl.Stat.

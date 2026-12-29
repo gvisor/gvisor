@@ -110,9 +110,7 @@ func (fd *kcovFD) Release(ctx context.Context) {
 
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
 func (fd *kcovFD) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
-	creds := auth.CredentialsFromContext(ctx)
-	fs := fd.vfsfd.VirtualDentry().Mount().Filesystem()
-	return fd.inode.SetStat(ctx, fs, creds, opts)
+	return kernfs.SetStatOnMount(ctx, fd.vfsfd.Mount(), fd.inode, auth.CredentialsFromContext(ctx), &opts)
 }
 
 // Stat implements vfs.FileDescriptionImpl.Stat.

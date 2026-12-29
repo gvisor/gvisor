@@ -371,9 +371,7 @@ func (mfd *masterFileDescription) ptsMount(ctx context.Context, creds *auth.Cred
 
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
 func (mfd *masterFileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
-	creds := auth.CredentialsFromContext(ctx)
-	fs := mfd.vfsfd.VirtualDentry().Mount().Filesystem()
-	return mfd.inode.SetStat(ctx, fs, creds, opts)
+	return kernfs.SetStatOnMount(ctx, mfd.vfsfd.Mount(), mfd.inode, auth.CredentialsFromContext(ctx), &opts)
 }
 
 // Stat implements vfs.FileDescriptionImpl.Stat.

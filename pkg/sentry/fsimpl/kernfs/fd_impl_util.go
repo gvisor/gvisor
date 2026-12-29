@@ -274,8 +274,11 @@ func (fd *GenericDirectoryFD) Stat(ctx context.Context, opts vfs.StatOptions) (l
 
 // SetStat implements vfs.FileDescriptionImpl.SetStat.
 func (fd *GenericDirectoryFD) SetStat(ctx context.Context, opts vfs.SetStatOptions) error {
-	creds := auth.CredentialsFromContext(ctx)
-	return fd.inode().SetStat(ctx, fd.filesystem(), creds, opts)
+	d := fd.dentry()
+	// As in SetStatAt, exclude changes during unlink and rename permission checks.
+	d.fs.mu.RLock()
+	defer d.fs.mu.RUnlock()
+	return SetStatOnMount(ctx, fd.vfsfd.Mount(), d.inode, auth.CredentialsFromContext(ctx), &opts)
 }
 
 // Allocate implements vfs.FileDescriptionImpl.Allocate.

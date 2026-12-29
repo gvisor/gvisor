@@ -88,6 +88,9 @@ type RegistryImpl interface {
 	// returned if the check or the open fails.
 	Get(ctx context.Context, name string, access AccessType, block bool, flags uint32, open bool) (*vfs.FileDescription, bool, error)
 
+	// CheckCreate checks whether creds may create a queue.
+	CheckCreate(ctx context.Context, creds *auth.Credentials) error
+
 	// New creates a new inode and file description using the given queue,
 	// inserts the inode into the filesystem tree using the given name, and
 	// returns the file description. An error is returned if creation fails, or
@@ -186,7 +189,12 @@ func (r *Registry) FindOrCreate(ctx context.Context, opts OpenOpts, mode linux.F
 		return nil, linuxerr.ENOENT
 	}
 
-	q, err := r.newQueueLocked(auth.CredentialsFromContext(ctx), attr)
+	// Directory permissions take precedence over invalid queue attributes.
+	creds := auth.CredentialsFromContext(ctx)
+	if err := r.impl.CheckCreate(ctx, creds); err != nil {
+		return nil, err
+	}
+	q, err := r.newQueueLocked(creds, attr)
 	if err != nil {
 		return nil, err
 	}
