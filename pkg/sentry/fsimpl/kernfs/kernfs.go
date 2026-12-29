@@ -389,6 +389,99 @@ func (d *Dentry) InvalidateChild(ctx context.Context, name string) {
 	d.fs.invalidateRemovedChildLocked(ctx, d.fs.vfsfs.VirtualFilesystem(), child)
 }
 
+// LookupChild looks up the child of d with the given name and returns its
+// dentry with a reference taken.
+//
+// Preconditions:
+//   - d must be a directory.
+//   - name must be a single path component that is not "." or "..".
+func (d *Dentry) LookupChild(ctx context.Context, name string) (*Dentry, error) {
+	fs := d.fs
+	fs.mu.RLock()
+	defer fs.processDeferredDecRefs(ctx)
+	defer fs.mu.RUnlock()
+
+	child, err := fs.revalidateChildLocked(ctx, fs.vfsfs.VirtualFilesystem(), d, name)
+	if err != nil {
+		return nil, err
+	}
+	child.IncRef()
+	return child, nil
+}
+
+// InsertChild inserts child under d with the given name and returns its dentry
+// with an extra reference taken. insert registers child in d's inode while the
+// filesystem and directory locks are held.
+//
+// Preconditions:
+//   - d must be a directory whose cached children remain valid until removed.
+//   - name must be a single path component that is not "." or "..".
+//   - child.Keep() must return true.
+//   - Caller holds a reference on child, which is transferred to the new dentry
+//     on success.
+func (d *Dentry) InsertChild(ctx context.Context, name string, child Inode, insert func() error) (*Dentry, error) {
+	fs := d.fs
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	d.dirMu.Lock()
+	defer d.dirMu.Unlock()
+	if d.VFSDentry().IsDead() {
+		return nil, linuxerr.ENOENT
+	}
+	if _, ok := d.children[name]; ok {
+		return nil, linuxerr.EEXIST
+	}
+	if err := insert(); err != nil {
+		return nil, err
+	}
+	var childD Dentry
+	childD.Init(fs, child)
+	d.insertChildLocked(name, &childD)
+	ev := uint32(linux.IN_CREATE)
+	if childD.isDir() {
+		ev |= linux.IN_ISDIR
+	}
+	d.inode.Watches().Notify(ctx, name, ev, 0, vfs.InodeEvent, false /* unlinked */)
+	childD.IncRef()
+	return &childD, nil
+}
+
+// UnlinkChild removes the non-directory file with the given name and inode
+// child from the directory of d, without path resolution. If d has a cached
+// child dentry for name, UnlinkChild uses the same deletion protocol as
+// Filesystem.UnlinkAt: it returns EBUSY if the dentry is a mount point in the
+// mount namespace of the caller, and it removes the dentry.
+//
+// Preconditions:
+//   - ctx must have a vfs.MountNamespace.
+//   - d must be a directory.
+//   - name must be a single path component that is not "." or "..".
+//   - child must not be a directory.
+//   - child.Keep() must return true.
+func (d *Dentry) UnlinkChild(ctx context.Context, name string, child Inode) error {
+	fs := d.fs
+	fs.mu.Lock()
+	defer fs.processDeferredDecRefs(ctx)
+	defer fs.mu.Unlock()
+	d.dirMu.Lock()
+	defer d.dirMu.Unlock()
+	c, ok := d.children[name]
+	if !ok {
+		// A mount point always has a dentry, so the file is not a mount
+		// point. fs.mu prevents a concurrent lookup of name.
+		if err := d.inode.Unlink(ctx, name, child); err != nil {
+			return err
+		}
+		vfs.InotifyRemoveChild(ctx, child.Watches(), d.inode.Watches(), name)
+		return nil
+	}
+	if c.inode != child {
+		// The file of the caller is not at name now.
+		return linuxerr.ENOENT
+	}
+	return fs.unlinkLocked(ctx, fs.vfsfs.VirtualFilesystem(), d, c)
+}
+
 // cacheLocked should be called after d's reference count becomes 0. The ref
 // count check may happen before acquiring d.fs.mu so there might be a race
 // condition where the ref count is increased again by the time the caller
