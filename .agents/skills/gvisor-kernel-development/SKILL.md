@@ -79,7 +79,8 @@ which can be run either in Linux and in gVisor. These syscall test binaries call
 some system calls in the kernel they are run in (either Linux or gVisor), and
 verify that the system call behaves in the same expected way.
 
-These tests are defined in `//test/syscalls/linux` as `.cc`.
+These tests are defined in `//test/syscalls/linux` as `.cc`. Before you write
+one, read "Writing new tests" in `//test/syscalls/README.md`.
 
 If you change or add a syscall test, you should first run it under Linux to make
 sure that the syscall test works properly under Linux. A syscall test that fails

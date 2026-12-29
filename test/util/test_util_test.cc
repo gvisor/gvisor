@@ -15,16 +15,29 @@
 #include "test/util/test_util.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/base/attributes.h"
+#include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
+#include "test/util/logging.h"
 #include "test/util/posix_error.h"
+#include "test/util/thread_util.h"
 
 using ::testing::AnyOf;
 using ::testing::Gt;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Lt;
 using ::testing::Not;
@@ -86,6 +99,9 @@ TEST(MatchersTest, SyscallSucceeds) {
 TEST(MatchersTest, SyscallSucceedsWithValue) {
   EXPECT_THAT(0, SyscallSucceedsWithValue(0));
   EXPECT_THAT(1, SyscallSucceedsWithValue(Lt(3)));
+
+  // The matcher accepts -1 if errno is 0, and other tests can leave it 0.
+  errno = ENOMEM;
   EXPECT_THAT(-1, Not(SyscallSucceedsWithValue(Lt(3))));
   EXPECT_THAT(4, Not(SyscallSucceedsWithValue(Lt(3))));
 
@@ -248,6 +264,69 @@ TEST(GenerateIovecs, WrapsAtIovMax) {
   EXPECT_THAT(
       GenerateIovecs(IOV_MAX * buffer.size() + 1, buffer.data(), buffer.size()),
       IovecsListEq(expected));
+}
+
+// Tells the reader of ready_fd that this function runs, and returns after the
+// calling thread has handled SIGURG, which it must block.
+ABSL_ATTRIBUTE_NOINLINE void HandleSIGURG(int ready_fd) {
+  sigset_t mask;
+  TEST_PCHECK(pthread_sigmask(SIG_BLOCK, /*newset=*/nullptr, &mask) == 0);
+  TEST_PCHECK(sigdelset(&mask, SIGURG) == 0);
+  TEST_PCHECK(WriteFd(ready_fd, "", 1) == 1);
+  TEST_PCHECK(sigsuspend(&mask) == -1);
+  TEST_PCHECK(errno == EINTR);
+}
+
+ABSL_ATTRIBUTE_NOINLINE void MainThread(int ready_fd) {
+  HandleSIGURG(ready_fd);
+  TEST_PCHECK(close(ready_fd) == 0);  // Prevents a tail call.
+}
+
+ABSL_ATTRIBUTE_NOINLINE void OtherThread(int ready_fd) {
+  HandleSIGURG(ready_fd);
+  TEST_PCHECK(fcntl(ready_fd, F_GETFD) >= 0);  // Prevents a tail call.
+}
+
+TEST(PrintStacks, AllThreads) {
+  int ready_fds[2];
+  ASSERT_THAT(pipe(ready_fds), SyscallSucceeds());
+  const FileDescriptor ready_read(ready_fds[0]);
+  FileDescriptor ready_write(ready_fds[1]);
+  int stderr_fds[2];
+  ASSERT_THAT(pipe(stderr_fds), SyscallSucceeds());
+  const FileDescriptor stderr_read(stderr_fds[0]);
+  FileDescriptor stderr_write(stderr_fds[1]);
+
+  const pid_t child = fork();
+  if (child == 0) {
+    TEST_PCHECK(dup2(stderr_write.get(), STDERR_FILENO) == STDERR_FILENO);
+    sigset_t mask;
+    TEST_PCHECK(sigemptyset(&mask) == 0);
+    TEST_PCHECK(sigaddset(&mask, SIGURG) == 0);
+    TEST_PCHECK(sigprocmask(SIG_BLOCK, &mask, /*oldset=*/nullptr) == 0);
+    {
+      const ScopedThread thread([&] { OtherThread(ready_write.get()); });
+      MainThread(dup(ready_write.get()));
+    }
+    _exit(0);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  ready_write.reset();
+  stderr_write.reset();
+
+  char ready[2];
+  ASSERT_THAT(ReadFd(ready_read.get(), ready, sizeof(ready)),
+              SyscallSucceedsWithValue(sizeof(ready)));
+  ASSERT_THAT(kill(child, SIGURG), SyscallSucceeds());
+
+  const std::string stacks =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContentsFD(stderr_read.get()));
+  int status;
+  ASSERT_THAT(waitpid(child, &status, /*options=*/0),
+              SyscallSucceedsWithValue(child));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+  EXPECT_THAT(stacks, HasSubstr("MainThread()"));
+  EXPECT_THAT(stacks, HasSubstr("OtherThread()"));
 }
 
 }  // namespace

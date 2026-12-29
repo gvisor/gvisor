@@ -98,6 +98,24 @@ pages contain errors, so always check the actual Linux behavior.
 gVisor uses the [Google Test][googletest] test framework, with a few custom
 matchers and guidelines, described below.
 
+### Waiting and timeouts
+
+Follow the [rules for test timing][coding-guidelines]. To wait without a time
+limit, block in the system call, or pass a timeout of -1 to calls such as `poll`
+and `epoll_wait`. To learn how far another thread or process is, let it write to
+a pipe.
+
+When a test times out, the test runner tries to print the stacks of the Sentry
+and of the threads of the test. They can be missing, for example if the machine
+is too slow or the sandbox does not respond. A thread prints its own stack in a
+handler for `SIGURG`, so there is no stack for a thread that blocks this signal,
+or for a test that replaces the handler. In gVisor on ARM64, the stacks show
+only the handler, because gVisor puts the parts of the signal frame in the wrong
+order.
+
+TODO: Remove the statement about ARM64 when the order is correct:
+https://github.com/gvisor/gvisor/pull/18608
+
 ### Syscall matchers
 
 When testing an individual system call, use the following syscall matchers,
@@ -138,3 +156,4 @@ The ordinary syscall CI configurations exclude checkpoint tests with
 `-allsave`. Use the suite labels without those configurations.
 
 [googletest]: https://github.com/abseil/googletest
+[coding-guidelines]: ../../CONTRIBUTING.md#coding-guidelines

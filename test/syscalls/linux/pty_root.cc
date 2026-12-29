@@ -53,10 +53,10 @@ TEST(JobControlRootTest, StealTTY) {
     ASSERT_THAT(syscall(SYS_init_module, nullptr, 0, nullptr), SyscallFails());
     true_root = errno != EPERM;
 
-    // Make this a session leader, which also drops the controlling terminal.
-    // In the gVisor test environment, this test will be run as the session
-    // leader already (as the sentry init process).
-    ASSERT_THAT(setsid(), SyscallSucceeds());
+    // setsid either puts us in a new session, which also drops the controlling
+    // terminal, or fails because we're already the session leader.
+    ASSERT_THAT(setsid(), ::testing::AnyOf(SyscallSucceeds(),
+                                           SyscallFailsWithErrno(EPERM)));
   }
 
   FileDescriptor master =

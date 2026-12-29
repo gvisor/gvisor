@@ -19,7 +19,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/url"
@@ -28,8 +30,10 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -87,6 +91,17 @@ const (
 	// Environment variable used by platform_util.cc to determine platform capabilities.
 	platformSupportEnvVar = "GVISOR_PLATFORM_SUPPORT"
 
+	// stacksSignal makes the processes of a test print the stacks of their
+	// threads. See TestInit in test/util/test_util_impl.cc.
+	stacksSignal = unix.SIGURG
+
+	// stacksTimeout is how long a test that timed out has to print all its stacks.
+	// exitTimeout is how long the runner then has to end the test; the Sentry
+	// writes its panic log in that time. The sum must be less than 15 seconds,
+	// because Bazel then kills the runner of a local test.
+	stacksTimeout = 12 * time.Second
+	exitTimeout   = 2 * time.Second
+
 	// checkpointFile is the name of the checkpoint/save state file.
 	checkpointFile = "checkpoint.img"
 
@@ -111,7 +126,11 @@ func getSetupContainerPath() string {
 }
 
 func runscCommand(args ...string) *exec.Cmd {
-	cmd := exec.Command(specutils.ExePath, args...)
+	return runscCommandContext(context.Background(), args...)
+}
+
+func runscCommandContext(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, specutils.ExePath, args...)
 	cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
 	if *save {
 		// In a race build, each multithreaded Go process sleeps for
@@ -166,6 +185,43 @@ func addHostKernelVersionEnv(env []string) []string {
 		log.Warningf("Failed to get host kernel version: %v", err)
 	}
 	return env
+}
+
+// endOnSignal calls kill and ends the runner when the runner gets SIGINT or
+// SIGTERM, so that no other test case starts. On SIGTERM, which means that the
+// test timed out, it first calls printStacks and gives the test the rest of
+// stacksTimeout to print. The caller must call the returned function when the
+// test case has ended.
+func endOnSignal(name string, printStacks, kill func(context.Context)) func() {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, unix.SIGINT, unix.SIGTERM)
+	testCtx, testEnded := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s, ok := <-sig
+		if !ok {
+			return
+		}
+		log.Warningf("%s: Got signal: %v", name, s)
+		if s == unix.SIGTERM {
+			ctx, cancel := context.WithTimeout(testCtx, stacksTimeout)
+			defer cancel()
+			printStacks(ctx)
+			<-ctx.Done()
+		}
+		ctx, cancel := context.WithTimeout(testCtx, exitTimeout)
+		defer cancel()
+		kill(ctx)
+		<-ctx.Done()
+		fatalf("%s: stopped by signal: %v", name, s)
+	}()
+	return func() {
+		testEnded()
+		signal.Stop(sig)
+		close(sig)
+		<-done
+	}
 }
 
 // runTestCaseNative runs the test case directly on the host machine.
@@ -258,7 +314,15 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 	cmd.Env = env
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.SysProcAttr = &unix.SysProcAttr{}
+	// Bazel sends SIGTERM to the process group of the runner. Run the test in
+	// another one, so that it can still print its stacks. Use a new session,
+	// because some tests must lead one, and the leader of a group cannot become a
+	// session leader. Signals from the terminal do not reach that session, so make
+	// the test end with the runner. The kernel sends Pdeathsig when the thread
+	// that started the test exits, so keep that thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	cmd.SysProcAttr = &unix.SysProcAttr{Setsid: true, Pdeathsig: unix.SIGKILL}
 
 	if specutils.HasCapabilities(capability.CAP_SYS_ADMIN) {
 		cmd.SysProcAttr.Cloneflags |= unix.CLONE_NEWUTS
@@ -285,7 +349,20 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 		}
 	}
 
-	if err := cmd.Run(); err != nil {
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("test %q did not start: %v", tc.FullName(), err)
+	}
+	killTest := func(sig unix.Signal) {
+		if err := unix.Kill(-cmd.Process.Pid, sig); err != nil {
+			log.Warningf("Sending %v to the test: %v", sig, err)
+		}
+	}
+	defer endOnSignal(
+		tc.FullName(),
+		func(context.Context) { killTest(stacksSignal) },
+		func(context.Context) { killTest(unix.SIGKILL) },
+	)()
+	if err := cmd.Wait(); err != nil {
 		t.Errorf("test %q failed: %v", tc.FullName(), err)
 	}
 }
@@ -578,7 +655,14 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 
 	// Current process doesn't have CAP_SYS_ADMIN, create user namespace and run
 	// as root inside that namespace to get it.
+	//
+	// runTestCaseNative says why Setsid, Pdeathsig and the locked thread are
+	// needed.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	sysProcAttr := &unix.SysProcAttr{
+		Setsid:     true,
+		Pdeathsig:  unix.SIGKILL,
 		Cloneflags: unix.CLONE_NEWUSER | unix.CLONE_NEWNS,
 		// Set current user/group as root inside the namespace.
 		UidMappings: []syscall.SysProcIDMap{
@@ -656,47 +740,28 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	sig := make(chan os.Signal, 1)
-	defer close(sig)
-	signalled := atomic.Bool{}
-	signal.Notify(sig, unix.SIGTERM)
-	defer signal.Stop(sig)
-	go func() {
-		s, ok := <-sig
-		if !ok {
-			return
+	runForTimeout := func(ctx context.Context, cmdArgs ...string) {
+		cmdArgs = slices.Concat(args, cmdArgs)
+		log.Infof("Executing: %v", append([]string{specutils.ExePath}, cmdArgs...))
+		cmd := runscCommandContext(ctx, cmdArgs...)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			log.Warningf("%v: %v", cmdArgs, errors.Join(err, context.Cause(ctx)))
 		}
-		signalled.Store(true)
-		log.Warningf("%s: Got signal: %v", name, s)
-		done := make(chan bool, 1)
-		dArgs := append([]string{}, args...)
-		dArgs = append(dArgs, "debug", "--stacks", id)
-		log.Infof("Executing: %v", append([]string{specutils.ExePath}, dArgs...))
-		go func(dArgs []string) {
-			debug := runscCommand(dArgs...)
-			debug.Stdout = os.Stdout
-			debug.Stderr = os.Stderr
-			debug.Run()
-			done <- true
-		}(dArgs)
-
-		timeout := time.After(3 * time.Second)
-		select {
-		case <-timeout:
-			log.Infof("runsc debug --stacks is timeouted")
-		case <-done:
-		}
-
-		log.Warningf("Send SIGTERM to the sandbox process")
-		dArgs = append(args, "debug",
-			fmt.Sprintf("--signal=%d", unix.SIGTERM),
-			id)
-		log.Infof("Executing: %v", append([]string{specutils.ExePath}, dArgs...))
-		signal := runscCommand(dArgs...)
-		signal.Stdout = os.Stdout
-		signal.Stderr = os.Stderr
-		signal.Run()
-	}()
+	}
+	defer endOnSignal(
+		name,
+		func(ctx context.Context) {
+			// Get the sandbox stacks first, because the signal changes them.
+			runForTimeout(ctx, "debug", "--stacks", id)
+			runForTimeout(ctx, "kill", "--all", id, strconv.Itoa(int(stacksSignal)))
+		},
+		func(ctx context.Context) {
+			log.Warningf("Send SIGTERM to the sandbox process")
+			runForTimeout(ctx, "debug", fmt.Sprintf("--signal=%d", unix.SIGTERM), id)
+		},
+	)()
 
 	if *save {
 		err = cmd.Run()
@@ -706,9 +771,6 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 
 		// Restore the sandbox with the previous state file.
 		for i := 1; ; i++ {
-			if signalled.Load() {
-				return fmt.Errorf("timeout")
-			}
 			currentRestoreDir := currentSaveDir
 			// Check if the latest state file is valid. If the file
 			// is empty, delete it and exit the loop.
@@ -1233,6 +1295,29 @@ func main() {
 	log.SetLevel(log.Info)
 	if *debug {
 		log.SetLevel(log.Debug)
+	}
+
+	// On SIGTERM, the runner prints the stacks of the test case that runs. Bazel
+	// sends that signal to a local test at the timeout, but Firecracker executors
+	// do not, so the runner also sends it to itself. `bazel run` has no time
+	// limit, but sets TEST_TIMEOUT too; only it sets BUILD_WORKSPACE_DIRECTORY.
+	//
+	// TODO: Remove this when Firecracker executors forward signals:
+	// https://github.com/buildbuddy-io/buildbuddy/blob/981cf4d29/enterprise/server/remote_execution/containers/firecracker/firecracker.go#L4343-L4347
+	v, hasTimeout := os.LookupEnv("TEST_TIMEOUT")
+	if _, bazelRun := os.LookupEnv("BUILD_WORKSPACE_DIRECTORY"); hasTimeout && !bazelRun {
+		timeout, err := strconv.Atoi(v)
+		if err != nil {
+			fatalf("parsing TEST_TIMEOUT: %v", err)
+		}
+		if timeout <= 0 {
+			fatalf("TEST_TIMEOUT is %d, want a positive number of seconds", timeout)
+		}
+		time.AfterFunc(time.Duration(timeout)*time.Second, func() {
+			if err := unix.Kill(unix.Getpid(), unix.SIGTERM); err != nil {
+				log.Warningf("Sending SIGTERM to the runner: %v", err)
+			}
+		})
 	}
 
 	if *hostNofile != 0 {

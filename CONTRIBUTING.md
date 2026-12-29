@@ -170,6 +170,30 @@ Rules:
     *   `@com_github_opencontainers_runtime_spec//specs_go:go_default_library`
         (Go import `github.com/opencontainers/runtime-spec/specs_go`).
 
+*   The result of a test must depend only on the order of events, not on how
+    long they take. On a busy machine, any thread can stop for seconds.
+
+    *   Check the state, not the clock. One thread is often enough: an event
+        such as data in a pipe is pending as soon as the write returns, so a
+        `poll` with a timeout of zero before and after the write shows that the
+        write caused it.
+    *   To test a race, force the order of the events if you can, for example in
+        a Go test of the code that has the race. A test that repeats an
+        operation until it hits the race is slow, and often misses it.
+    *   Wait without a time limit for an event that must happen. If it never
+        happens, the test times out, and its log usually shows where each thread
+        waits.
+    *   Do not sleep until other code has made progress: let it report that. If
+        it cannot, for example because it blocks in a system call, you can sleep
+        if a sleep that is too short only makes the test check less, and never
+        makes it fail.
+    *   Unless a time limit is what the test checks, use one only to check that
+        nothing happens. If it is what the test checks, leave a large margin.
+    *   In Go, wait on a channel, and pass `t.Context()` to calls that take a
+        context. To test timers, control the clock: use
+        [`testing/synctest`](https://pkg.go.dev/testing/synctest), or
+        `faketime.ManualClock` in netstack.
+
 *   For performance reasons, the Sentry (`gvisor_sentry boot`) may not run the
     `netpoller` goroutine.
 
