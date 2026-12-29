@@ -17,6 +17,7 @@
 package fragmentation
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -160,6 +161,25 @@ func NewFragmentation(blockSize uint16, highMemoryLimit, lowMemoryLimit int, rea
 	f.releaseJob = tcpip.NewJob(f.clock, &f.mu, f.releaseReassemblersLocked)
 
 	return f
+}
+
+// afterLoad is invoked by stateify after deserialization.
+func (f *Fragmentation) afterLoad(context.Context) {
+	f.releaseJob = tcpip.NewJob(f.clock, &f.mu, f.releaseReassemblersLocked)
+}
+
+// RestartReleaseJob restarts expiration after the clock and network are ready.
+//
+// +checklocksexclude:f.mu
+func (f *Fragmentation) RestartReleaseJob() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	// Timers aren't saved, but Process may have scheduled one since loading.
+	f.releaseJob.Cancel()
+	if !f.rList.Empty() {
+		f.releaseReassemblersLocked()
+	}
 }
 
 // Process processes an incoming fragment belonging to an ID and returns a
