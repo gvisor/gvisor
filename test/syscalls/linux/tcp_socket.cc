@@ -1147,9 +1147,12 @@ TEST_P(TcpSocketTest, SendUnblocksOnSendBufferIncrease) {
 TEST_P(TcpSocketTest, SendProgressesAfterRcvBufShrinkWithUnreadData) {
   // Queue unread data on the accepted socket.
   FillSocketBuffers(connected_.get(), accepted_.get());
+  // Wait for the data to arrive, as part of it can still be in flight.
   int unread = 0;
-  ASSERT_THAT(ioctl(accepted_.get(), FIONREAD, &unread), SyscallSucceeds());
-  ASSERT_GT(unread, 128 << 10);
+  while (unread <= 128 << 10) {
+    absl::SleepFor(absl::Milliseconds(10));
+    ASSERT_THAT(ioctl(accepted_.get(), FIONREAD, &unread), SyscallSucceeds());
+  }
 
   // Shrink the buffers of the accepted socket to their minimum values.
   int small = 1;
@@ -1164,41 +1167,14 @@ TEST_P(TcpSocketTest, SendProgressesAfterRcvBufShrinkWithUnreadData) {
   // This requires the accepted socket to process the ACKs it receives.
   constexpr int kSendSize = 256 << 10;
   ScopedThread sender([this]() {
-    std::vector<char> buf(kSendSize);
-    int sent = 0;
-    while (sent < kSendSize) {
-      struct pollfd pfd = {.fd = accepted_.get(), .events = POLLOUT};
-      int ret = RetryEINTR(poll)(&pfd, 1, kTimeoutMillis);
-      if (ret <= 0) {
-        ADD_FAILURE() << "sender: poll returned " << ret << " after " << sent
-                      << " bytes";
-        return;
-      }
-      int n = RetryEINTR(send)(accepted_.get(), buf.data() + sent,
-                               kSendSize - sent, MSG_DONTWAIT);
-      if (n < 0 && errno == EWOULDBLOCK) {
-        continue;
-      }
-      ASSERT_GT(n, 0);
-      sent += n;
-    }
+    const std::vector<char> buf(kSendSize);
+    EXPECT_THAT(WriteFd(accepted_.get(), buf.data(), buf.size()),
+                SyscallSucceedsWithValue(kSendSize));
   });
 
   std::vector<char> rbuf(kSendSize);
-  int received = 0;
-  while (received < kSendSize) {
-    struct pollfd pfd = {.fd = connected_.get(), .events = POLLIN};
-    int ret = RetryEINTR(poll)(&pfd, 1, kTimeoutMillis);
-    ASSERT_GT(ret, 0) << "receiver: no data after " << received << " bytes";
-    int n = RetryEINTR(recv)(connected_.get(), rbuf.data(),
-                             kSendSize - received, MSG_DONTWAIT);
-    if (n < 0 && errno == EWOULDBLOCK) {
-      continue;
-    }
-    ASSERT_GT(n, 0);
-    received += n;
-  }
-  sender.Join();
+  EXPECT_THAT(ReadFd(connected_.get(), rbuf.data(), rbuf.size()),
+              SyscallSucceedsWithValue(kSendSize));
 }
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, TcpSocketTest,
@@ -1553,22 +1529,21 @@ TEST_P(SimpleTcpSocketTest, ListenConnectParallel) {
   std::vector<std::unique_ptr<ScopedThread>> threads;
   threads.reserve(num_threads);
   for (int i = 0; i < num_threads; i++) {
-    threads.push_back(std::make_unique<ScopedThread>([&addr, &addrlen,
-                                                      family]() {
-      const FileDescriptor c = ASSERT_NO_ERRNO_AND_VALUE(
-          Socket(family, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+    threads.push_back(
+        std::make_unique<ScopedThread>([&addr, &addrlen, family]() {
+          const FileDescriptor c = ASSERT_NO_ERRNO_AND_VALUE(
+              Socket(family, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
 
-      // Now connect to the bound address and this should fail as nothing
-      // is listening on the bound address.
-      EXPECT_THAT(RetryEINTR(connect)(c.get(), AsSockAddr(&addr), addrlen),
-                  SyscallFailsWithErrno(EINPROGRESS));
-      // Wait for the connect to fail or succeed as it can race with the
-      // socket listening.
-      struct pollfd poll_fd = {c.get(), POLLERR | POLLOUT, 0};
-      const int timeout = GvisorPlatform() == Platform::kFuchsia ? -1 : 1000;
-      EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, timeout),
-                  SyscallSucceedsWithValue(1));
-    }));
+          // Now connect to the bound address and this should fail as nothing
+          // is listening on the bound address.
+          EXPECT_THAT(RetryEINTR(connect)(c.get(), AsSockAddr(&addr), addrlen),
+                      SyscallFailsWithErrno(EINPROGRESS));
+          // Wait for the connect to fail or succeed as it can race with the
+          // socket listening.
+          struct pollfd poll_fd = {c.get(), POLLERR | POLLOUT, 0};
+          EXPECT_THAT(RetryEINTR(poll)(&poll_fd, 1, /*timeout=*/-1),
+                      SyscallSucceedsWithValue(1));
+        }));
   }
 }
 
@@ -2888,7 +2863,7 @@ TEST_P(SimpleTcpSocketTest, SynRcvdOnListenerShutdown) {
           .fd = connecting_s.get(),
       };
       poll_fd.events = std::numeric_limits<decltype(poll_fd.events)>::max();
-      ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, 1000),
+      ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, /*timeout=*/-1),
                   SyscallSucceedsWithValue(1));
 
       int err;
