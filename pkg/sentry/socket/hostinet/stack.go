@@ -63,6 +63,7 @@ type Stack struct {
 	configured      bool     `state:"nosave"`
 	netDevFile      *os.File `state:"nosave"`
 	netSNMPFile     *os.File `state:"nosave"`
+	netSNMP6File    *os.File `state:"nosave"`
 	// allowedSocketTypes is the list of allowed socket types
 	allowedSocketTypes []AllowedSocketType `state:"nosave"`
 	ipv6KeepAddrOnDown bool
@@ -77,6 +78,10 @@ func (s *Stack) Destroy() {
 	if s.netSNMPFile != nil {
 		_ = s.netSNMPFile.Close()
 		s.netSNMPFile = nil
+	}
+	if s.netSNMP6File != nil {
+		_ = s.netSNMP6File.Close()
+		s.netSNMP6File = nil
 	}
 }
 
@@ -130,6 +135,14 @@ func (s *Stack) Configure(allowRawSockets bool) error {
 		log.Warningf("Failed to open /proc/net/snmp: %v", err)
 	} else {
 		s.netSNMPFile = f
+	}
+
+	if s.supportsIPv6 {
+		if f, err := os.Open("/proc/net/snmp6"); err != nil {
+			log.Warningf("Failed to open /proc/net/snmp6: %v", err)
+		} else {
+			s.netSNMP6File = f
+		}
 	}
 
 	// keep_addr_on_down is >0 when enabled, and 0 (system default) or <0 when
@@ -397,6 +410,33 @@ func toSlice(i any) []uint64 {
 	return v.Slice(0, v.Len()).Interface().([]uint64)
 }
 
+// snmp6 reads /proc/net/snmp6 of the host.
+func (s *Stack) snmp6(stats *inet.StatSNMP6) error {
+	if s.netSNMP6File == nil {
+		return nil
+	}
+	// Linux writes about 5 KiB, so one read gets the whole file.
+	buf := make([]byte, 64<<10)
+	n, err := s.netSNMP6File.ReadAt(buf, 0)
+	if err != nil && err != io.EOF {
+		return err
+	}
+	for line := range strings.Lines(string(buf[:n])) {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			log.Warningf("Failed to parse line of /proc/net/snmp6: %q", line)
+			continue
+		}
+		value, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			log.Warningf("Failed to parse line of /proc/net/snmp6 %q: %v", line, err)
+			continue
+		}
+		*stats = append(*stats, inet.StatSNMP6Item{Name: fields[0], Value: value})
+	}
+	return nil
+}
+
 // Statistics implements inet.Stack.Statistics.
 func (s *Stack) Statistics(stat any, arg string) error {
 	var (
@@ -405,7 +445,9 @@ func (s *Stack) Statistics(stat any, arg string) error {
 		sliceStat []uint64
 	)
 
-	switch stat.(type) {
+	switch stat := stat.(type) {
+	case *inet.StatSNMP6:
+		return s.snmp6(stat)
 	case *inet.StatDev:
 		if s.netDevFile == nil {
 			return nil
@@ -506,7 +548,7 @@ func (s *Stack) ResetConfig() {
 
 // SetHostConfig sets the destination host configuration after restore.
 // It takes ownership of the files.
-func (s *Stack) SetHostConfig(netDev, netSNMP *os.File, ports [2]uint16) {
+func (s *Stack) SetHostConfig(netDev, netSNMP, netSNMP6 *os.File, ports [2]uint16) {
 	if s.netDevFile != nil {
 		s.netDevFile.Close()
 	}
@@ -515,6 +557,10 @@ func (s *Stack) SetHostConfig(netDev, netSNMP *os.File, ports [2]uint16) {
 		s.netSNMPFile.Close()
 	}
 	s.netSNMPFile = netSNMP
+	if s.netSNMP6File != nil {
+		s.netSNMP6File.Close()
+	}
+	s.netSNMP6File = netSNMP6
 	s.portRange = ports
 }
 
