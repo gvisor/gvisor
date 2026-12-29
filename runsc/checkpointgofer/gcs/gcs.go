@@ -356,10 +356,11 @@ func (s *FileServer) OpenWrite(path string) (stateio.AsyncWriter, error) {
 		}
 		obj := s.bucket.Object(s.objectPrefix + path)
 		log.Infof("Opening gs://%s/%s for writing", s.bucket.BucketName(), obj.ObjectName())
-		// Provision one range per page, which is the most that
-		// pgalloc.MemoryFile saving can require. Since Writer and
-		// ParallelWriter don't (can't) use writev, we aren't subject to
-		// UIO_MAXIOV.
+		// Provision one range per page. pgalloc.MemoryFile saving can use
+		// up to one range per 4 KiB on hosts with larger pages, so there a
+		// write may be cut short of pagesFileMaxWriteBytes; this limit hasn't
+		// been tuned for that case. Since Writer and ParallelWriter don't
+		// (can't) use writev, we aren't subject to UIO_MAXIOV.
 		maxRanges := int(pagesFileMaxWriteBytes / uint64(os.Getpagesize()))
 		if s.getParallelCompositeUploadEnabled() {
 			w, err := NewParallelWriter(s.ctx, s.bucket, obj, pagesFileMaxWriteBytes, maxRanges, pagesFileMaxPCUWriteParallel)
