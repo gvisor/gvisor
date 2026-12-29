@@ -14,11 +14,14 @@
 
 #include "test/util/proc_util.h"
 
+#include <cerrno>
+
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "test/util/posix_error.h"
 #include "test/util/test_util.h"
 
+using ::testing::AnyOf;
 using ::testing::ElementsAreArray;
 using ::testing::IsEmpty;
 using ::testing::Optional;
@@ -124,6 +127,11 @@ TEST(ParseProcMapsLineTest, WithFilenameContainingSpaces) {
   EXPECT_EQ(entry.minor, 0x05);
   EXPECT_EQ(entry.inode, 1432484);
   EXPECT_EQ(entry.filename, "/dev/zero (deleted)");
+}
+
+TEST(StartBlockedThreadTest, FailsIfFunctionReturns) {
+  // The error depends on whether the thread exits before or during a read.
+  EXPECT_THAT(StartBlockedThread([] {}), PosixErrorIs(AnyOf(ENOENT, ESRCH)));
 }
 
 }  // namespace

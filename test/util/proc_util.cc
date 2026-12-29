@@ -18,11 +18,14 @@
 #include <stdint.h>
 #include <sys/prctl.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -36,9 +39,11 @@
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/optional.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -373,6 +378,54 @@ bool StackTHPDisabled(std::vector<ProcSmapsEntry> maps) {
 bool IsTHPDisabled() {
   auto maps = ReadProcSelfSmaps();
   return StackTHPDisabled(maps.ValueOrDie());
+}
+
+PosixError WaitUntilInterruptibleSleep(pid_t pid, pid_t tid) {
+  const std::string path = absl::StrCat("/proc/", pid, "/task/", tid, "/stat");
+  while (true) {
+    ASSIGN_OR_RETURN_ERRNO(const std::string contents, GetContents(path));
+    // The format is "pid (comm) state ...", and comm can contain ')'.
+    const absl::string_view stat = contents;
+    const absl::string_view state = stat.substr(stat.rfind(')') + 1);
+    if (absl::StartsWith(state, " S")) {
+      return NoError();
+    }
+    if (absl::StartsWith(state, " Z")) {
+      return PosixError(ESRCH, absl::StrCat("thread ", tid, " has exited"));
+    }
+    sched_yield();
+  }
+}
+
+PosixErrorOr<std::unique_ptr<ScopedThread>> StartBlockedThread(
+    std::function<void()> f) {
+  int fds[2];
+  RETURN_ERROR_IF_SYSCALL_FAIL(pipe(fds));
+  const FileDescriptor rfd(fds[0]);
+  // Unlike a lock, the write cannot put the thread into an interruptible sleep
+  // after the TID has arrived.
+  auto thread =
+      std::make_unique<ScopedThread>([wfd = fds[1], f = std::move(f)] {
+        const pid_t tid = gettid();
+        const ssize_t n = WriteFd(wfd, &tid, sizeof(tid));
+        close(wfd);
+        if (n == sizeof(tid)) {
+          f();
+        }
+      });
+
+  pid_t tid;
+  const ssize_t n = ReadFd(rfd.get(), &tid, sizeof(tid));
+  const PosixError err =
+      n == sizeof(tid) ? WaitUntilInterruptibleSleep(getpid(), tid)
+                       : PosixError(n < 0 ? errno : EIO, "cannot read the TID");
+  if (!err.ok()) {
+    // If f is blocked, nothing ends its call, and the join does not return.
+    // Print the error first.
+    std::cerr << "StartBlockedThread: " << err << std::endl;
+    return err;
+  }
+  return thread;
 }
 
 std::string LimitTypeToString(LimitType type) {
