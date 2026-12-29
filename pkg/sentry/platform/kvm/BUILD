@@ -18,6 +18,19 @@ go_template_instance(
     },
 )
 
+go_template_instance(
+    name = "atomicptrmap_tid_vcpu",
+    out = "atomicptrmap_tid_vcpu_unsafe.go",
+    package = "kvm",
+    prefix = "vCPUsByTID",
+    template = "//pkg/sync/atomicptrmap:generic_atomicptrmap",
+    types = {
+        "Key": "uint64",
+        "Value": "vCPU",
+        "Hasher": "tidHasher",
+    },
+)
+
 config_setting(
     name = "debug_build",
     values = {
@@ -40,6 +53,7 @@ go_library(
         "address_space_amd64.go",
         "address_space_arm64.go",
         "atomicptr_machine_unsafe.go",
+        "atomicptrmap_tid_vcpu_unsafe.go",
         "bluepill.go",
         "bluepill_allocator.go",
         "bluepill_amd64.go",
@@ -96,6 +110,7 @@ go_library(
         "//pkg/cpuid",
         "//pkg/eventfd",
         "//pkg/fd",
+        "//pkg/gohacks",
         "//pkg/gomaxprocs",
         "//pkg/hostarch",
         "//pkg/hostos",

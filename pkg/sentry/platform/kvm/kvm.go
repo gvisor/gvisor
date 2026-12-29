@@ -78,6 +78,9 @@ var (
 
 // New returns a new KVM-based implementation of the platform interface.
 func New(deviceFile *fd.FD, config Config) (*KVM, error) {
+	if config.MaxVCPUs < 0 {
+		return nil, fmt.Errorf("invalid Config.MaxVCPUs: %d", config.MaxVCPUs)
+	}
 	if err := hostarch.CheckHostPageSize(); err != nil {
 		return nil, fmt.Errorf("KVM platform: %w", err)
 	}

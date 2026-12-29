@@ -71,8 +71,6 @@ func (m *machine) initArchState() error {
 	// If we create vCPU dynamically on ARM64, the timer for vCPU would mess
 	// up for a short time.
 	// For more detail, please refer to https://github.com/gvisor/gvisor/issues/5739
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	for i := 0; i < m.maxVCPUs; i++ {
 		if _, err := m.createVCPU(i); err != nil {
 			return err
@@ -319,14 +317,12 @@ func (c *vCPU) setSystemTime() error {
 }
 
 //go:nosplit
-func (c *vCPU) loadSegments(tid uint64) {
+func (c *vCPU) loadSegments() {
 	// Disable host pointer authentication on this thread before any
 	// bluepill entry. See disableHostPAC() for the rationale.
 	disableHostPAC()
-
 	// TODO(gvisor.dev/issue/1238):  TLS is not supported.
 	// Get TLS from tpidr_el0.
-	c.tid.Store(tid)
 }
 
 // addressPACKeys is the bitmask of every ARM64 address pointer
