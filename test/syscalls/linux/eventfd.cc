@@ -32,8 +32,8 @@
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/test_util.h"
-#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -155,45 +155,32 @@ TEST(EventfdTest, BigRead) {
   EXPECT_EQ(big[0], 1);
 }
 
+// A write causes a new edge-triggered event even if the eventfd is already
+// readable.
 TEST(EventfdTest, NotifyNonZero) {
-  // Waits will time out at 10 seconds.
-  constexpr int kEpollTimeoutMs = 10000;
-  // Create an eventfd descriptor.
-  FileDescriptor efd =
-      ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(7, EFD_NONBLOCK | EFD_SEMAPHORE));
-  // Create an epoll fd to listen to efd.
-  FileDescriptor epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
-  // Add efd to epoll.
+  // The initial value is not zero, so the eventfd is readable. Nothing reads
+  // it, so it stays readable.
+  const FileDescriptor efd =
+      ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(1, EFD_NONBLOCK));
+  const FileDescriptor epollfd = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
   ASSERT_NO_ERRNO(
       RegisterEpollFD(epollfd.get(), efd.get(), EPOLLIN | EPOLLET, efd.get()));
 
-  // Use epoll to get a value from efd.
+  const DisableSave ds;  // May trigger spurious event.
   struct epoll_event out_ev;
-  int wait_out = epoll_wait(epollfd.get(), &out_ev, 1, kEpollTimeoutMs);
-  EXPECT_EQ(wait_out, 1);
+  ASSERT_THAT(epoll_wait(epollfd.get(), &out_ev, 1, /*timeout=*/0),
+              SyscallSucceedsWithValue(1));
   EXPECT_EQ(efd.get(), out_ev.data.fd);
-  uint64_t val = 0;
-  ASSERT_THAT(read(efd.get(), &val, sizeof(val)), SyscallSucceeds());
-  EXPECT_EQ(val, 1);
+  // A level-triggered event would be reported again here.
+  ASSERT_THAT(epoll_wait(epollfd.get(), &out_ev, 1, /*timeout=*/0),
+              SyscallSucceedsWithValue(0));
 
-  // Start a thread that, after this thread blocks on epoll_wait, will write to
-  // efd. This is racy -- it's possible that this write will happen after
-  // epoll_wait times out.
-  ScopedThread t([&efd] {
-    sleep(5);
-    uint64_t val = 1;
-    EXPECT_THAT(write(efd.get(), &val, sizeof(val)),
-                SyscallSucceedsWithValue(sizeof(val)));
-  });
-
-  // epoll_wait should return once the thread writes.
-  wait_out = epoll_wait(epollfd.get(), &out_ev, 1, kEpollTimeoutMs);
-  EXPECT_EQ(wait_out, 1);
+  constexpr uint64_t kVal = 1;
+  ASSERT_THAT(write(efd.get(), &kVal, sizeof(kVal)),
+              SyscallSucceedsWithValue(sizeof(kVal)));
+  ASSERT_THAT(epoll_wait(epollfd.get(), &out_ev, 1, /*timeout=*/0),
+              SyscallSucceedsWithValue(1));
   EXPECT_EQ(efd.get(), out_ev.data.fd);
-
-  val = 0;
-  ASSERT_THAT(read(efd.get(), &val, sizeof(val)), SyscallSucceeds());
-  EXPECT_EQ(val, 1);
 }
 
 TEST(EventfdTest, SpliceReturnsEINVAL) {
