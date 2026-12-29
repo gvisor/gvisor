@@ -20,6 +20,7 @@ package fdbased
 import (
 	"encoding/binary"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sleep"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -75,6 +76,9 @@ type processorManager struct {
 	processors []processor
 	seed       uint32
 	ready      []bool
+
+	// detached is set once Attach(nil) starts stopping the reader.
+	detached atomicbitops.Bool
 }
 
 // start creates the packet queues and starts their background workers.
@@ -240,10 +244,12 @@ func tcpipConnectionID(pkt *stack.PacketBuffer) (connectionID, bool) {
 	return cid, false
 }
 
-// detach discards pending packets. A reader already returning from its
-// receive syscall must drop that batch too. Workers can still deliver packets they
-// have already taken off their queues, including packets held by GRO.
+// detach discards pending packets and tells the receive loop to stop. A
+// reader already returning from its receive syscall must drop that batch too.
+// Workers can still deliver packets they have already taken off their queues,
+// including packets held by GRO.
 func (m *processorManager) detach() {
+	m.detached.Store(true)
 	for i := range m.processors {
 		p := &m.processors[i]
 		p.mu.Lock()

@@ -41,7 +41,7 @@ func TestPacketMMapHostGRO(t *testing.T) {
 		e:          &endpoint{gsoKind: stack.HostGSOSupported},
 		ringBuffer: ring,
 	}
-	pkts, _, err := d.readMMappedPackets()
+	pkts, _, err := d.readMMappedPackets(&processorManager{})
 	if err != nil {
 		t.Fatalf("readMMappedPackets: %s", err)
 	}
