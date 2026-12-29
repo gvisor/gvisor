@@ -462,8 +462,10 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		if parentPG := tg.parentPG(); parentPG == nil {
 			tg.createSession() // +checklocksforce: ts.mu is tg.pidns.owner.mu.
 		} else {
-			// Inherit the process group and terminal.
-			parentPG.incRefWithParent(parentPG)
+			// Inherit the process group and terminal. The new thread group
+			// shares its parent's process group, so it does not add an
+			// ancestor.
+			parentPG.refs.IncRef()
 			tg.processGroup = parentPG
 			tg.tty = inhTTY
 			inhTTY = nil // Neuter the deferred DecRef, ref transferred to tg.tty.

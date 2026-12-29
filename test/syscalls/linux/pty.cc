@@ -2652,11 +2652,6 @@ TEST_F(JobControlTest, SetGetSession) {
 // process group (b/139968068). Calling setsid() creates an orphaned process
 // group, as process groups that contain the session's leading process are
 // orphans.
-//
-// We create 2 sessions in this test. The init process in gVisor is considered
-// not to be an orphan (see sessions.go), so we have to create a session from
-// which to create a session. The latter session is being created from an
-// orphaned process group.
 TEST_F(JobControlTest, OrphanRegression) {
   pid_t session_2_leader = fork();
   if (!session_2_leader) {
@@ -2680,6 +2675,54 @@ TEST_F(JobControlTest, OrphanRegression) {
   ASSERT_THAT(waitpid(session_2_leader, &wstatus, 0),
               SyscallSucceedsWithValue(session_2_leader));
   ASSERT_EQ(wstatus, 0);
+}
+
+volatile sig_atomic_t got_sigttou = 0;
+
+void RecordSigttou(int) { got_sigttou = 1; }
+
+// A backgrounded session leader (including PID 1) belongs to an orphaned
+// process group, so tcsetpgrp fails with ENOTTY instead of sending SIGTTOU.
+TEST_F(JobControlTest, SetForegroundProcessGroupOrphanedSessionLeader) {
+  struct sigaction ign_sa = {};
+  ign_sa.sa_handler = SIG_IGN;
+  sigemptyset(&ign_sa.sa_mask);
+  auto restore_hup = ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGHUP, ign_sa));
+
+  got_sigttou = 0;
+  struct sigaction ttou_sa = {};
+  ttou_sa.sa_handler = RecordSigttou;
+  ttou_sa.sa_flags = 0;
+  sigemptyset(&ttou_sa.sa_mask);
+  auto restore_ttou =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGTTOU, ttou_sa));
+  auto restore_mask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_UNBLOCK, SIGTTOU));
+
+  ASSERT_THAT(ioctl(replica_.get(), TIOCSCTTY, 0), SyscallSucceeds());
+  auto release_tty = Cleanup([this] {
+    EXPECT_THAT(ioctl(replica_.get(), TIOCNOTTY), SyscallSucceeds());
+  });
+
+  pid_t child = fork();
+  if (child == 0) {
+    while (true) {
+      pause();
+    }
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  auto reap_child = Cleanup([child] {
+    kill(child, SIGKILL);
+    int wstatus = 0;
+    EXPECT_THAT(RetryEINTR(waitpid)(child, &wstatus, 0),
+                SyscallSucceedsWithValue(child));
+  });
+
+  ASSERT_THAT(setpgid(child, child), SyscallSucceeds());
+  ASSERT_THAT(tcsetpgrp(replica_.get(), child), SyscallSucceeds());
+  EXPECT_THAT(tcsetpgrp(replica_.get(), getpid()),
+              SyscallFailsWithErrno(ENOTTY));
+  EXPECT_EQ(got_sigttou, 0);
 }
 
 // Test setting a controlling tty, then exiting, then re-using the same tty in a

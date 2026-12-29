@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
+	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -186,6 +187,101 @@ func TestHasNonExitingContainerTasks(t *testing.T) {
 
 	if k.HasNonExitingContainerTasks("c2") {
 		t.Fatal(`HasNonExitingContainerTasks("c2") = true after all tasks initiated exit, want false`)
+	}
+}
+
+func TestExitChildrenDropsAutoReapedZombie(t *testing.T) {
+	ts := newTaskSet(NewRootPIDNamespace(nil))
+	k := &Kernel{tasks: ts}
+
+	makeTask := func(tid ThreadID, parent *Task, state TaskExitState) *Task {
+		sh := NewSignalHandlers()
+		task := &Task{
+			k:            k,
+			userCounters: &UserCounters{},
+			ioUsage:      &usage.IO{},
+			taskNode: taskNode{
+				parent:   parent,
+				children: make(map[*Task]struct{}),
+			},
+		}
+		task.userCounters.rlimitNProc.Store(1)
+		task.exitState.Store(uint32(state))
+		prefix := ""
+		task.logPrefix.Store(&prefix)
+		tg := &ThreadGroup{
+			threadGroupNode: threadGroupNode{
+				pidns:      ts.Root,
+				leader:     task,
+				tasksCount: 1,
+			},
+			signalHandlers:    sh,
+			ioUsage:           &usage.IO{},
+			hasChildSubreaper: true,
+		}
+		if state < TaskExitZombie {
+			tg.liveTasks = 1
+		}
+		if state == TaskExitNone {
+			tg.activeTasks = 1
+		}
+		tg.tasks.PushBack(task)
+		task.tg = tg
+		ts.Root.tasks[tid] = task
+		ts.Root.tids[task] = tid
+		ts.Root.tgids[tg] = tid
+		if parent != nil {
+			parent.children[task] = struct{}{}
+		}
+		return task
+	}
+
+	reaper := makeTask(initTID, nil, TaskExitNone)
+	reaper.tg.isChildSubreaper = true
+	reaper.tg.signalHandlers.mu.Lock()
+	reaper.tg.signalHandlers.actions[linux.SIGCHLD] = linux.SigAction{Handler: linux.SIG_IGN}
+	reaper.tg.signalHandlers.mu.Unlock()
+	parent := makeTask(2, reaper, TaskExitInitiated)
+	zombie := makeTask(3, parent, TaskExitZombie)
+	zombie.exitTracerNotified = true
+	zombie.exitTracerAcked = true
+	zombie.exitParentNotified = true
+
+	reaper.tg.pidns.owner.mu.Lock()
+	if _, err := reaper.tg.createSession(); err != nil {
+		reaper.tg.pidns.owner.mu.Unlock()
+		t.Fatalf("createSession() failed: %v", err)
+	}
+	reaper.tg.processGroup.refs.IncRef()
+	parent.tg.processGroup = reaper.tg.processGroup
+	reaper.tg.processGroup.refs.IncRef()
+	zombie.tg.processGroup = reaper.tg.processGroup
+	reaper.tg.pidns.owner.mu.Unlock()
+
+	if err := zombie.tg.CreateProcessGroup(); err != nil {
+		t.Fatalf("CreateProcessGroup() failed: %v", err)
+	}
+	zombiePG := zombie.tg.ProcessGroup()
+
+	parent.tg.pidns.owner.mu.Lock()
+	parent.exitChildrenLocked()
+	_, inReaper := reaper.children[zombie]
+	_, inParent := parent.children[zombie]
+	parent.tg.processGroup.decRef()
+	reaper.tg.processGroup.decRef()
+	parent.tg.pidns.owner.mu.Unlock()
+
+	if got := zombie.ExitState(); got != TaskExitDead {
+		t.Fatalf("zombie.ExitState() = %v, want %v", got, TaskExitDead)
+	}
+	if inParent {
+		t.Errorf("parent.children still contains auto-reaped zombie")
+	}
+	if inReaper {
+		t.Errorf("reaper.children still contains auto-reaped zombie")
+	}
+	if got := zombiePG.refs.ReadRefs(); got != 0 {
+		t.Errorf("zombiePG.refs.ReadRefs() = %d, want 0", got)
 	}
 }
 
