@@ -1008,9 +1008,6 @@ func (e *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 			if e.sndQueueInfo.SndClosed || e.sndQueueInfo.SndBufUsed < sndBufSize {
 				result |= waiter.WritableEvents
 			}
-			if e.sndQueueInfo.SndClosed {
-				e.updateConnDirectionState(connDirectionStateSndClosed)
-			}
 			e.sndQueueInfo.sndQueueMu.Unlock()
 		}
 
@@ -1020,19 +1017,25 @@ func (e *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 			if e.RcvBufUsed > 0 || e.RcvClosed {
 				result |= waiter.ReadableEvents
 			}
-			if e.RcvClosed {
-				e.updateConnDirectionState(connDirectionStateRcvClosed)
-			}
 			e.rcvQueueMu.Unlock()
 		}
 	}
 
-	// Determine whether endpoint is half-closed with rcv shutdown
-	if e.connDirectionState() == connDirectionStateRcvClosed {
-		result |= waiter.EventRdHUp
-	}
+	return result | e.shutdownEvents()
+}
 
-	return result
+// shutdownEvents returns the events for the closed directions of the
+// connection: EventRdHUp if the receive direction is closed, and also EventHUp
+// if both are.
+func (e *Endpoint) shutdownEvents() waiter.EventMask {
+	switch state := e.connDirectionState(); {
+	case state == connDirectionStateAll:
+		return waiter.EventRdHUp | waiter.EventHUp
+	case state&connDirectionStateRcvClosed != 0:
+		return waiter.EventRdHUp
+	default:
+		return 0
+	}
 }
 
 // Purging pending rcv segments is only necessary on RST.
@@ -1091,7 +1094,6 @@ func (e *Endpoint) Abort() {
 	switch state := e.EndpointState(); {
 	case state.connected():
 		e.resetConnectionLocked(&tcpip.ErrAborted{})
-		e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
 		return
 	}
 	e.closeLocked()
@@ -2746,6 +2748,7 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 			// Mark read side as closed.
 			e.rcvQueueMu.Lock()
 			e.RcvClosed = true
+			e.updateConnDirectionState(connDirectionStateRcvClosed)
 			rcvBufUsed := e.RcvBufUsed
 			e.rcvQueueMu.Unlock()
 			// If we're fully closed and we have unread data we need to abort
@@ -2756,13 +2759,7 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 			}
 			// Wake up any readers that maybe waiting for the stream to become
 			// readable.
-			events := waiter.ReadableEvents
-			if e.shutdownFlags&tcpip.ShutdownWrite == 0 {
-				// If ShutdownWrite is not set, write end won't close and
-				// we end up with a half-closed connection
-				events |= waiter.EventRdHUp
-			}
-			e.waiterQueue.Notify(events)
+			e.waiterQueue.Notify(waiter.ReadableEvents | e.shutdownEvents())
 		}
 
 		// Close for write.
@@ -2801,7 +2798,7 @@ func (e *Endpoint) shutdownLocked(flags tcpip.ShutdownFlags) tcpip.Error {
 
 			// Wake up any writers that maybe waiting for the stream to become
 			// writable.
-			e.waiterQueue.Notify(waiter.WritableEvents)
+			e.waiterQueue.Notify(waiter.WritableEvents | e.shutdownEvents())
 		}
 
 		return nil
@@ -3239,6 +3236,7 @@ func (e *Endpoint) updateSndBufferUsage(v int) {
 //
 // +checklocks:e.mu
 func (e *Endpoint) readyToRead(s *segment) {
+	events := waiter.ReadableEvents
 	e.rcvQueueMu.Lock()
 	if s != nil {
 		e.RcvBufUsed += s.payloadSize()
@@ -3249,9 +3247,11 @@ func (e *Endpoint) readyToRead(s *segment) {
 		}
 	} else {
 		e.RcvClosed = true
+		e.updateConnDirectionState(connDirectionStateRcvClosed)
+		events |= e.shutdownEvents()
 	}
 	e.rcvQueueMu.Unlock()
-	e.waiterQueue.Notify(waiter.ReadableEvents)
+	e.waiterQueue.Notify(events)
 }
 
 // coalesceLocked appends the payload of s to the last segment in the receive
@@ -3519,11 +3519,15 @@ func (e *Endpoint) Wait() {
 	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.EventHUp)
 	e.waiterQueue.EventRegister(&waitEntry)
 	defer e.waiterQueue.EventUnregister(&waitEntry)
-	switch e.EndpointState() {
-	case StateClose, StateError:
-		return
+	// EventHUp does not mean that the endpoint stopped: it is also sent when both
+	// directions are closed.
+	for {
+		switch e.EndpointState() {
+		case StateClose, StateError:
+			return
+		}
+		<-notifyCh
 	}
-	<-notifyCh
 }
 
 // SocketOptions implements tcpip.Endpoint.SocketOptions.
