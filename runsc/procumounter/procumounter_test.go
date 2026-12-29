@@ -153,7 +153,7 @@ func TestUmounter(t *testing.T) {
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				if errors.Is(err, unix.EPERM) {
-					t.Skipf("cannot create user and mount namespaces: %v", err)
+					testutil.SkipWithoutNamespaces(t, "cannot create user and mount namespaces: %v", err)
 				}
 				t.Fatalf("child failed: %v\n%s", err, out)
 			}
