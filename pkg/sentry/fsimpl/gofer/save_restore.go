@@ -561,7 +561,9 @@ func (d *dentry) restoreDeletedDirectory(ctx context.Context, opts *vfs.Complete
 		origName := d.name
 		genericSetParentAndName(d.inode.fs, d, parent, randomNameForDeleted(origName))
 		defer genericSetParentAndName(d.inode.fs, d, parent, origName)
+		// LINT.IfChange
 		log.Warningf("Deleted directory %q was replaced with a new directory at the same path, using new name %q", genericDebugPathname(d.inode.fs, d), d.name)
+		// LINT.ThenChange(../../../../test/runner/main.go)
 		_, err = parent.mkdir(ctx, d.name, linux.FileMode(d.inode.mode.Load()), auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()), false /* createDentry */)
 	}
 	if err != nil {
@@ -591,7 +593,9 @@ func (d *dentry) restoreDeletedRegularFile(ctx context.Context, opts *vfs.Comple
 		origName := d.name
 		genericSetParentAndName(d.inode.fs, d, parent, randomNameForDeleted(origName))
 		defer genericSetParentAndName(d.inode.fs, d, parent, origName)
+		// LINT.IfChange
 		log.Warningf("Deleted file %q was replaced with a new file at the same path, using new name %q", genericDebugPathname(d.inode.fs, d), d.name)
+		// LINT.ThenChange(../../../../test/runner/main.go)
 		_, h, err = parent.openCreate(ctx, d.name, linux.O_WRONLY, linux.FileMode(d.inode.mode.Load()), auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()), false /* createDentry */)
 	}
 	if err != nil {

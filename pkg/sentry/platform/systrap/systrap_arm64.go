@@ -79,7 +79,9 @@ func (t *thread) disablePointerAuth() error {
 		//
 		// We ignore EINVAL in case we are on such a kernel version.
 		pointerAuthWarnOnce.Do(func() {
+			// LINT.IfChange
 			log.Warningf("Unable to disable pointer authentication for application processes (is the host kernel 5.13 or greater?): %v", err)
+			// LINT.ThenChange(../../../../test/runner/main.go)
 		})
 		return nil
 	}

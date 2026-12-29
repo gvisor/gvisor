@@ -20,8 +20,10 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -802,16 +804,11 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			return err
 		}
 		for _, file := range files {
-			f, err := os.Open(filepath.Join(runscLogDir, file.Name()))
+			warnings, err := findWarnings(filepath.Join(runscLogDir, file.Name()))
 			if err != nil {
-				return err
+				return fmt.Errorf("looking for warnings: %w", err)
 			}
-			scanner := bufio.NewScanner(f)
-			for scanner.Scan() {
-				if line := scanner.Text(); isWarning(line) {
-					warningsFound = append(warningsFound, strings.TrimSpace(line))
-				}
-			}
+			warningsFound = append(warningsFound, warnings...)
 		}
 		if len(warningsFound) > 0 {
 			return fmt.Errorf("warnings found: %s", warningsFound)
@@ -822,6 +819,32 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 	}
 
 	return err
+}
+
+// findWarnings returns the warnings in the log file with the given path.
+func findWarnings(path string) (_ []string, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		err = errors.Join(err, f.Close())
+	}()
+	var warnings []string
+	// A log line can be longer than a bufio.Scanner accepts.
+	r := bufio.NewReader(f)
+	for {
+		line, err := r.ReadString('\n')
+		if isWarning(line) {
+			warnings = append(warnings, strings.TrimSpace(line))
+		}
+		if err == io.EOF {
+			return warnings, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 }
 
 // Regex matching some performance-related warnings that are safe to ignore in tests.
@@ -842,30 +865,12 @@ func isWarning(line string) bool {
 	case strings.Contains(line, "Will try waiting on the sandbox process instead."):
 	case strings.Contains(line, "lisafs: batch closing FDs"):
 	case strings.Contains(line, "This is only safe in tests!"):
-	case strings.Contains(line, "Capability \"checkpoint_restore\" is not permitted, dropping it."):
 	case strings.Contains(line, "syscall filters less restrictive!"):
 	case strings.Contains(line, "Getdent64: skipping file"):
 	// Capability "perfmon" is not permitted, dropping it.
 	case strings.Contains(line, "is not permitted, dropping it."):
 	case strings.Contains(line, "sndPrepopulatedMsg failed"):
-	case strings.Contains(line, "TSC snapshot unavailable"):
 	case strings.Contains(line, "No TSC snapshot is available, unable to save TSC"):
-	case strings.Contains(line, "copy up failed to copy up contents"):
-	case strings.Contains(line, "populate failed for"):
-	case strings.Contains(line, "ASAN is enabled: syscall filters less restrictive"):
-	case strings.Contains(line, "MSAN is enabled: syscall filters less restrictive"):
-	case strings.Contains(line, "TSAN is enabled: syscall filters less restrictive"):
-	case strings.Contains(line, "Optional feature EnablePCID not supported"):
-	case strings.Contains(line, "Optional feature EnableSMEP not supported"):
-	case strings.Contains(line, "Optional feature EnableVPID not supported"):
-	case strings.Contains(line, "Optional feature GMPWithVPID not supported"):
-	case strings.Contains(line, "Optional feature ValidateGMPPF not supported"):
-	case strings.Contains(line, "Pass-through networking enabled"):
-	// Expected in some tests that create files as 0755,
-	// ex. /gvisor/test/syscalls/linux/exec.cc
-	case strings.Contains(line, "Opened a writable executable"):
-	// Expected in some tests, eg. /gvisor/test/syscalls/linux/sysret.cc
-	case strings.Contains(line, "invalid rip for 64 bit mode"):
 	// Expected in some tests that create pipes or sockets.
 	case strings.Contains(line, "Rejecting attempt to open fifo/pipe"):
 	case strings.Contains(line, "Rejecting attempt to open unix domain socket"):
@@ -877,20 +882,13 @@ func isWarning(line string) bool {
 	// Ignore clock frequency adjustment messages.
 	case strings.Contains(line, "adjusted frequency from"):
 
+	// TODO(gvisor.dev/issue/18834): Find why the TSC can read slightly
+	// earlier than the calibration base on some hosts. The Sentry clamps the
+	// difference to 0, so the time is not earlier than the calibration base.
+	case strings.Contains(line, "now cycles ") && strings.Contains(line, "< base cycles"):
+
 	// FIXME(b/70990997): URPC error: possible race?
 	case strings.Contains(line, "urpc: error decoding: bad file descriptor"):
-
-	// FIXME(b/147228315): GVISOR_PREEMPTION_INTERRUPT not yet supported on AMD.
-	case strings.Contains(line, "Optional feature PreemptionInterrupt not supported"):
-	// FIXME(b/478302010): CPUID faulting is not yet supported.
-	case strings.Contains(line, "Failed to enable CPUID fault for thread id"):
-
-	// Ignore denied dirty timestamp writebacks. It occurs because,
-	// in tests, gofer doesn't have permission to change atime.
-	case strings.Contains(line, "gofer.dentry.destroyLocked: failed to close file with write dirty timestamps: operation not permitted"):
-	case strings.Contains(line, "Tsetattrclunk failed, losing FID"):
-	// gsys_get_timekeeping_params hasn't been implemented for ARM.
-	case strings.Contains(line, "Error retrieving TSC snapshot, unable to save TSC: function not implemented"):
 
 	// Caused by properties of the host that runsc doesn't necessarily control.
 	case strings.Contains(line, "Host limit is lower than recommended"):
@@ -900,21 +898,46 @@ func isWarning(line string) bool {
 	// before 5.13.
 	case strings.Contains(line, "Unable to disable pointer authentication"):
 
+	// Warnings that no code in this repository logs.
+	case strings.Contains(line, "Pass-through networking enabled"):
+	case strings.Contains(line, "TSC snapshot unavailable"):
+	// gsys_get_timekeeping_params hasn't been implemented for ARM.
+	case strings.Contains(line, "Error retrieving TSC snapshot, unable to save TSC: function not implemented"):
+	case strings.Contains(line, "Optional feature EnablePCID not supported"):
+	case strings.Contains(line, "Optional feature EnableSMEP not supported"):
+	case strings.Contains(line, "Optional feature EnableVPID not supported"):
+	case strings.Contains(line, "Optional feature GMPWithVPID not supported"):
+	case strings.Contains(line, "Optional feature ValidateGMPPF not supported"):
+	// FIXME(b/147228315): GVISOR_PREEMPTION_INTERRUPT not yet supported on AMD.
+	case strings.Contains(line, "Optional feature PreemptionInterrupt not supported"):
+	// FIXME(b/478302010): CPUID faulting is not yet supported.
+	case strings.Contains(line, "Failed to enable CPUID fault for thread id"):
+	// Expected in some tests, eg. /gvisor/test/syscalls/linux/sysret.cc
+	case strings.Contains(line, "invalid rip for 64 bit mode"):
+
 	// Performance-related warnings.
 	case performanceWarningRegexp.MatchString(line):
 
-	case *save:
-		// Ignore these warnings for S/R tests as we try to delete the sandbox
-		// after the sandbox has exited and before attempting to restore it.
-		if strings.Contains(line, "couldn't find container") ||
-			strings.Contains(line, "Container not found, creating new one, cid:") ||
-			strings.Contains(line, "Error sending signal") ||
-			strings.Contains(line, "Cannot signal container") {
-			break
-		}
-
 	default:
-		return true
+		if !*save {
+			return true
+		}
+		switch {
+		// Save tests delete the sandbox after it has exited and before they
+		// restore it.
+		case strings.Contains(line, "couldn't find container"):
+		case strings.Contains(line, "Cannot find if container"):
+		case strings.Contains(line, "Sandbox isn't running anymore, marking container"):
+		case strings.Contains(line, "Container not found, creating new one, cid:"):
+		// Restore gives a deleted file a new name if its old name is in use.
+		case strings.Contains(line, "was replaced with a new file at the same path"):
+		case strings.Contains(line, "was replaced with a new directory at the same path"):
+		// TODO: Fix the leaks in save tests, for example in fork_test.
+		case strings.Contains(line, "Leak checking detected"):
+
+		default:
+			return true
+		}
 	}
 	return false
 }

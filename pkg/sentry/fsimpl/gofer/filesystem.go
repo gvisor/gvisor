@@ -1252,7 +1252,9 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 		}
 		if d.inode.fs.opts.disableFifoOpen {
 			logRejectedFifoOpenOnce.Do(func() {
+				// LINT.IfChange
 				log.Warningf("Rejecting attempt to open fifo/pipe from host filesystem: %q. If you want to allow this, set flag --host-fifo=open", d.loadName())
+				// LINT.ThenChange(../../../../test/runner/main.go)
 			})
 			return nil, linuxerr.EPERM
 		}
