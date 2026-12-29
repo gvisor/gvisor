@@ -1052,6 +1052,13 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer, protocol
 			//   not by routers along a packet's delivery path.
 			return &tcpip.ErrMessageTooLong{}
 		}
+		if !r.RequiresTXTransportChecksum() && len(pkt.TransportHeader().Slice()) != 0 {
+			// TCP and UDP do not calculate the checksum for this route. A link
+			// endpoint with TX checksum offload cannot do it for fragments. A packet
+			// from a raw socket has no transport header here, because the application
+			// wrote it. Do not change its checksum.
+			pkt.CalculateTransportChecksum()
+		}
 		sent, remain, err := e.handleFragments(r, networkMTU, pkt, protocol, func(fragPkt *stack.PacketBuffer) tcpip.Error {
 			// TODO(gvisor.dev/issue/3884): Evaluate whether we want to send each
 			// fragment one by one using WritePacket() (current strategy) or if we

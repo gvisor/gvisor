@@ -710,6 +710,18 @@ func (e *endpoint) writePacketPostRouting(r *stack.Route, pkt *stack.PacketBuffe
 			// is set but the packet must be fragmented for the non-forwarding case.
 			return &tcpip.ErrMessageTooLong{}
 		}
+		if h.Flags()&header.IPv4FlagDontFragment != 0 && h.ID() == 0 {
+			// addIPHeader leaves the ID at 0 if DF is set. RFC 6864 section 4.3
+			// mandates uniqueness of ID values for fragmented datagrams.
+			h.SetID(e.getID())
+		}
+		if !r.RequiresTXTransportChecksum() && len(pkt.TransportHeader().Slice()) != 0 {
+			// TCP and UDP do not calculate the checksum for this route. A link
+			// endpoint with TX checksum offload cannot do it for fragments. A packet
+			// from a raw socket has no transport header here, because the application
+			// wrote it. Do not change its checksum.
+			pkt.CalculateTransportChecksum()
+		}
 		sent, remain, err := e.handleFragments(r, networkMTU, pkt, func(fragPkt *stack.PacketBuffer) tcpip.Error {
 			// TODO(gvisor.dev/issue/3884): Evaluate whether we want to send each
 			// fragment one by one using WritePacket() (current strategy) or if we
