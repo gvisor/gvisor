@@ -546,7 +546,8 @@ type Endpoint struct {
 	// keepalive manages TCP keepalive state. When the connection is idle
 	// (no data sent or received) for keepaliveIdle, we start sending
 	// keepalives every keepalive.interval. If we send keepalive.count
-	// without hearing a response, the connection is closed.
+	// without hearing a response, the connection is closed. A nonzero
+	// userTimeout replaces the limit of keepalive.count.
 	keepalive keepalive
 
 	// userTimeout, when nonzero, limits how long TCP waits for data to be
