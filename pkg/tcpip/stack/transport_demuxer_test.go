@@ -15,6 +15,8 @@
 package stack_test
 
 import (
+	"bytes"
+	"context"
 	"io"
 	"math"
 	"math/rand"
@@ -23,6 +25,7 @@ import (
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
@@ -31,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/ports"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -262,6 +266,258 @@ func TestTransportDemuxerRegisterMultiple(t *testing.T) {
 				ep.Close()
 			}
 		})
+	}
+}
+
+// TCP local-only endpoints with overlapping addresses or devices must conflict
+// unless they share a multibind flag, while disjoint addresses, disjoint
+// devices, connected 4-tuples, and UDP endpoints must not conflict.
+func TestTransportDemuxerLocalOnlyConflicts(t *testing.T) {
+	newEP := func(t *testing.T, s *stack.Stack, proto tcpip.TransportProtocolNumber) (tcpip.Endpoint, stack.TransportEndpoint) {
+		t.Helper()
+		var wq waiter.Queue
+		ep, err := s.NewEndpoint(proto, ipv4.ProtocolNumber, &wq)
+		if err != nil {
+			t.Fatalf("NewEndpoint failed: %s", err)
+		}
+		tEP, ok := ep.(stack.TransportEndpoint)
+		if !ok {
+			t.Fatalf("%T does not implement stack.TransportEndpoint", ep)
+		}
+		return ep, tEP
+	}
+
+	protos := []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber}
+	spec1 := stack.TransportEndpointID{Local: netip.AddrPortFrom(testSrcAddrV4, testDstPort)}
+	spec2 := stack.TransportEndpointID{Local: netip.AddrPortFrom(testDstAddrV4, testDstPort)}
+	wild := stack.TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, testDstPort)}
+	conn := stack.TransportEndpointID{
+		Local:  netip.AddrPortFrom(testDstAddrV4, testDstPort),
+		Remote: netip.AddrPortFrom(testSrcAddrV4, testSrcPort),
+	}
+	tupleOnly := ports.Flags{TupleOnly: true}
+	reusePort := ports.Flags{TupleOnly: true, LoadBalanced: true}
+	mostRecent := ports.Flags{MostRecent: true}
+
+	assertPortInUse := func(t *testing.T, desc string, err tcpip.Error) {
+		t.Helper()
+		if _, ok := err.(*tcpip.ErrPortInUse); !ok {
+			t.Fatalf("%s = %v, want *tcpip.ErrPortInUse", desc, err)
+		}
+	}
+
+	t.Run("SpecificBlocksWildcardAndReleasesOnUnregister", func(t *testing.T) {
+		s := stack.New(stack.Options{
+			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+		})
+		defer s.Destroy()
+
+		ep1, tEP1 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep1.Close()
+		ep2, tEP2 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep2.Close()
+
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, spec1, tEP1, tupleOnly, 0); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(spec1) = %s, want nil", err)
+		}
+		assertPortInUse(t, "CheckRegisterTransportEndpoint(wild)", s.CheckRegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tupleOnly, 0))
+		assertPortInUse(t, "RegisterTransportEndpoint(wild)", s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tEP2, tupleOnly, 0))
+		// Disjoint specific IP and connected 4-tuple must still succeed.
+		if err := s.CheckRegisterTransportEndpoint(protos, tcp.ProtocolNumber, spec2, tupleOnly, 0); err != nil {
+			t.Fatalf("CheckRegisterTransportEndpoint(spec2) = %s, want nil", err)
+		}
+		if err := s.CheckRegisterTransportEndpoint(protos, tcp.ProtocolNumber, conn, tupleOnly, 0); err != nil {
+			t.Fatalf("CheckRegisterTransportEndpoint(conn) = %s, want nil", err)
+		}
+
+		// After unregistering spec1, wildcard must succeed.
+		s.UnregisterTransportEndpoint(protos, tcp.ProtocolNumber, spec1, tEP1, tupleOnly, 0)
+		if err := s.CheckRegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tupleOnly, 0); err != nil {
+			t.Fatalf("CheckRegisterTransportEndpoint(wild) after unregister = %s, want nil", err)
+		}
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tEP2, tupleOnly, 0); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(wild) after unregister = %s, want nil", err)
+		}
+	})
+
+	t.Run("WildcardBlocksSpecific", func(t *testing.T) {
+		s := stack.New(stack.Options{
+			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+		})
+		defer s.Destroy()
+
+		ep1, tEP1 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep1.Close()
+		ep2, tEP2 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep2.Close()
+
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tEP1, tupleOnly, 0); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(wild) = %s, want nil", err)
+		}
+		assertPortInUse(t, "CheckRegisterTransportEndpoint(spec1)", s.CheckRegisterTransportEndpoint(protos, tcp.ProtocolNumber, spec1, tupleOnly, 0))
+		assertPortInUse(t, "RegisterTransportEndpoint(spec1)", s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, spec1, tEP2, tupleOnly, 0))
+	})
+
+	t.Run("ReusePortAndUDPExemption", func(t *testing.T) {
+		s := stack.New(stack.Options{
+			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+		})
+		defer s.Destroy()
+
+		ep1, tEP1 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep1.Close()
+		ep2, tEP2 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep2.Close()
+		ep3, tEP3 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep3.Close()
+
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, spec1, tEP1, reusePort, 0); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(spec1, reusePort) = %s, want nil", err)
+		}
+		assertPortInUse(t, "CheckRegisterTransportEndpoint(wild, tupleOnly)", s.CheckRegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tupleOnly, 0))
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, spec2, tEP2, tupleOnly, 0); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(spec2, tupleOnly) = %s, want nil", err)
+		}
+		// Wildcard with LoadBalanced conflicts with spec2 which lacks LoadBalanced.
+		assertPortInUse(t, "CheckRegisterTransportEndpoint(wild, reusePort) with non-reusePort spec2", s.CheckRegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, reusePort, 0))
+		s.UnregisterTransportEndpoint(protos, tcp.ProtocolNumber, spec2, tEP2, tupleOnly, 0)
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tEP3, reusePort, 0); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(wild, reusePort) = %s, want nil", err)
+		}
+
+		// UDP bind conflicts are checked by PortManager; demuxer does not reject
+		// cross-address or cross-device UDP re-registrations (e.g. on disconnect).
+		s2 := stack.New(stack.Options{
+			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+			TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		})
+		defer s2.Destroy()
+		u1, tu1 := newEP(t, s2, udp.ProtocolNumber)
+		defer u1.Close()
+		u2, tu2 := newEP(t, s2, udp.ProtocolNumber)
+		defer u2.Close()
+		if err := s2.RegisterTransportEndpoint(protos, udp.ProtocolNumber, wild, tu1, mostRecent, 0); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(wild, mostRecent) = %s, want nil", err)
+		}
+		if err := s2.RegisterTransportEndpoint(protos, udp.ProtocolNumber, spec1, tu2, ports.Flags{}, 0); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(spec1, empty flags) = %s, want nil", err)
+		}
+	})
+
+	t.Run("BindToDeviceConflicts", func(t *testing.T) {
+		s := stack.New(stack.Options{
+			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+		})
+		defer s.Destroy()
+
+		ep1, tEP1 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep1.Close()
+		ep2, tEP2 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep2.Close()
+
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tEP1, tupleOnly, 1); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(dev=1) = %s, want nil", err)
+		}
+		assertPortInUse(t, "CheckRegisterTransportEndpoint(dev=0)", s.CheckRegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tupleOnly, 0))
+		assertPortInUse(t, "CheckRegisterTransportEndpoint(spec1, dev=0)", s.CheckRegisterTransportEndpoint(protos, tcp.ProtocolNumber, spec1, tupleOnly, 0))
+		// Disjoint non-zero NIC does not conflict.
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tEP2, tupleOnly, 2); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(dev=2) = %s, want nil", err)
+		}
+		// Connected 4-tuple also enforces NIC 0 vs specific NIC conflict.
+		ep3, tEP3 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep3.Close()
+		ep4, tEP4 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep4.Close()
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, conn, tEP3, tupleOnly, 1); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(conn, dev=1) = %s, want nil", err)
+		}
+		assertPortInUse(t, "RegisterTransportEndpoint(conn, dev=0)", s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, conn, tEP4, tupleOnly, 0))
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, conn, tEP4, tupleOnly, 2); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(conn, dev=2) = %s, want nil", err)
+		}
+	})
+
+	t.Run("ConnectedDoesNotBlockLocalOnly", func(t *testing.T) {
+		s := stack.New(stack.Options{
+			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+			TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+		})
+		defer s.Destroy()
+
+		ep1, tEP1 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep1.Close()
+		ep2, tEP2 := newEP(t, s, tcp.ProtocolNumber)
+		defer ep2.Close()
+
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, conn, tEP1, tupleOnly, 0); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(conn) = %s, want nil", err)
+		}
+		if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tEP2, tupleOnly, 0); err != nil {
+			t.Fatalf("RegisterTransportEndpoint(wild) with connected = %s, want nil", err)
+		}
+	})
+}
+
+// Rebuilding the local-only port index in afterLoad preserves wildcard vs.
+// specific-address conflict checks across stack save/restore.
+func TestTransportDemuxerLocalOnlyRestore(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+	})
+	defer s.Destroy()
+
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %s", err)
+	}
+	defer ep.Close()
+	tEP, ok := ep.(stack.TransportEndpoint)
+	if !ok {
+		t.Fatalf("%T does not implement stack.TransportEndpoint", ep)
+	}
+
+	protos := []tcpip.NetworkProtocolNumber{ipv4.ProtocolNumber}
+	spec := stack.TransportEndpointID{Local: netip.AddrPortFrom(testSrcAddrV4, testDstPort)}
+	wild := stack.TransportEndpointID{Local: netip.AddrPortFrom(netip.Addr{}, testDstPort)}
+	tupleOnly := ports.Flags{TupleOnly: true}
+
+	if err := s.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, spec, tEP, tupleOnly, 0); err != nil {
+		t.Fatalf("RegisterTransportEndpoint(spec) = %s, want nil", err)
+	}
+
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, s); err != nil {
+		t.Fatalf("state.Save: %s", err)
+	}
+
+	restored := stack.New(stack.Options{})
+	defer restored.Destroy()
+	if _, err := state.Load(context.Background(), &buf, restored); err != nil {
+		t.Fatalf("state.Load: %s", err)
+	}
+
+	if err := restored.CheckRegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, tupleOnly, 0); err == nil {
+		t.Fatalf("restored CheckRegisterTransportEndpoint(wild) = nil, want *tcpip.ErrPortInUse")
+	} else if _, ok := err.(*tcpip.ErrPortInUse); !ok {
+		t.Fatalf("restored CheckRegisterTransportEndpoint(wild) = %v, want *tcpip.ErrPortInUse", err)
+	}
+	var wq2 waiter.Queue
+	ep2, err := restored.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq2)
+	if err != nil {
+		t.Fatalf("restored NewEndpoint failed: %s", err)
+	}
+	defer ep2.Close()
+	if err := restored.RegisterTransportEndpoint(protos, tcp.ProtocolNumber, wild, ep2.(stack.TransportEndpoint), tupleOnly, 0); err == nil {
+		t.Fatalf("restored RegisterTransportEndpoint(wild) = nil, want *tcpip.ErrPortInUse")
+	} else if _, ok := err.(*tcpip.ErrPortInUse); !ok {
+		t.Fatalf("restored RegisterTransportEndpoint(wild) = %v, want *tcpip.ErrPortInUse", err)
 	}
 }
 

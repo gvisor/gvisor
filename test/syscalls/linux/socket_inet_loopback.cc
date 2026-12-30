@@ -2912,6 +2912,212 @@ TEST_P(SocketMultiProtocolInetLoopbackTest,
       SyscallSucceeds());
 }
 
+// A TCP listener on a specific IP (IPv4 or IPv6) with SO_REUSEADDR rejects
+// binding an overlapping wildcard address on the same port with SO_REUSEADDR.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       TcpReuseAddrSpecificListenerBlocksWildcardBind) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const TestAddress& spec = V4Loopback();
+  sockaddr_storage spec_addr = spec.addr;
+  FileDescriptor listen_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(spec.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(listen_fd.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(listen_fd.get(), AsSockAddr(&spec_addr), spec.addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listen_fd.get(), 5), SyscallSucceeds());
+
+  socklen_t addrlen = spec.addr_len;
+  ASSERT_THAT(getsockname(listen_fd.get(), AsSockAddr(&spec_addr), &addrlen),
+              SyscallSucceeds());
+  const uint16_t port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(spec.family(), spec_addr));
+
+  for (const TestAddress& any : {V4Any(), V6Any()}) {
+    sockaddr_storage any_addr = any.addr;
+    ASSERT_NO_ERRNO(SetAddrPort(any.family(), &any_addr, port));
+    FileDescriptor probe_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(any.family(), param.type, 0));
+    ASSERT_THAT(setsockopt(probe_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    EXPECT_THAT(bind(probe_fd.get(), AsSockAddr(&any_addr), any.addr_len),
+                SyscallFailsWithErrno(EADDRINUSE));
+  }
+
+  // Pure IPv6 ::1 listener must also block [::] bind with SO_REUSEADDR.
+  const TestAddress& v6_spec = V6Loopback();
+  sockaddr_storage v6_spec_addr = v6_spec.addr;
+  FileDescriptor v6_listen_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(v6_spec.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(v6_listen_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      bind(v6_listen_fd.get(), AsSockAddr(&v6_spec_addr), v6_spec.addr_len),
+      SyscallSucceeds());
+  ASSERT_THAT(listen(v6_listen_fd.get(), 5), SyscallSucceeds());
+
+  socklen_t v6_addrlen = v6_spec.addr_len;
+  ASSERT_THAT(
+      getsockname(v6_listen_fd.get(), AsSockAddr(&v6_spec_addr), &v6_addrlen),
+      SyscallSucceeds());
+  const uint16_t v6_port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(v6_spec.family(), v6_spec_addr));
+
+  const TestAddress& v6_any = V6Any();
+  sockaddr_storage v6_any_addr = v6_any.addr;
+  ASSERT_NO_ERRNO(SetAddrPort(v6_any.family(), &v6_any_addr, v6_port));
+  FileDescriptor v6_probe_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(v6_any.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(v6_probe_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                         &kSockOptOn, sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  EXPECT_THAT(
+      bind(v6_probe_fd.get(), AsSockAddr(&v6_any_addr), v6_any.addr_len),
+      SyscallFailsWithErrno(EADDRINUSE));
+}
+
+// A TCP listener on wildcard IPv4 or dual-stack IPv6 with SO_REUSEADDR rejects
+// binding a specific IPv4 address on the same port with SO_REUSEADDR.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       TcpReuseAddrWildcardListenerBlocksSpecificBind) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  for (const TestAddress& any : {V4Any(), V6Any()}) {
+    sockaddr_storage any_addr = any.addr;
+    FileDescriptor listen_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(any.family(), param.type, 0));
+    ASSERT_THAT(setsockopt(listen_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    ASSERT_THAT(bind(listen_fd.get(), AsSockAddr(&any_addr), any.addr_len),
+                SyscallSucceeds());
+    ASSERT_THAT(listen(listen_fd.get(), 5), SyscallSucceeds());
+
+    socklen_t addrlen = any.addr_len;
+    ASSERT_THAT(getsockname(listen_fd.get(), AsSockAddr(&any_addr), &addrlen),
+                SyscallSucceeds());
+    const uint16_t port =
+        ASSERT_NO_ERRNO_AND_VALUE(AddrPort(any.family(), any_addr));
+
+    const TestAddress& spec = V4Loopback();
+    sockaddr_storage spec_addr = spec.addr;
+    ASSERT_NO_ERRNO(SetAddrPort(spec.family(), &spec_addr, port));
+    FileDescriptor probe_fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(spec.family(), param.type, 0));
+    ASSERT_THAT(setsockopt(probe_fd.get(), SOL_SOCKET, SO_REUSEADDR,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    EXPECT_THAT(bind(probe_fd.get(), AsSockAddr(&spec_addr), spec.addr_len),
+                SyscallFailsWithErrno(EADDRINUSE));
+  }
+}
+
+// When specific and wildcard TCP sockets both bind with SO_REUSEADDR before
+// listening, the second listen fails with EADDRINUSE and succeeds once the
+// first listener closes.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       TcpReuseAddrBindBeforeListenConflictStaysBound) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const std::pair<TestAddress, TestAddress> orders[] = {
+      {V4Loopback(), V4Any()},
+      {V4Any(), V4Loopback()},
+  };
+  for (const auto& [first, second] : orders) {
+    sockaddr_storage addr1 = first.addr;
+    FileDescriptor fd1 =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(first.family(), param.type, 0));
+    ASSERT_THAT(setsockopt(fd1.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    ASSERT_THAT(bind(fd1.get(), AsSockAddr(&addr1), first.addr_len),
+                SyscallSucceeds());
+
+    socklen_t addrlen = first.addr_len;
+    ASSERT_THAT(getsockname(fd1.get(), AsSockAddr(&addr1), &addrlen),
+                SyscallSucceeds());
+    const uint16_t port =
+        ASSERT_NO_ERRNO_AND_VALUE(AddrPort(first.family(), addr1));
+
+    sockaddr_storage addr2 = second.addr;
+    ASSERT_NO_ERRNO(SetAddrPort(second.family(), &addr2, port));
+    FileDescriptor fd2 =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(second.family(), param.type, 0));
+    ASSERT_THAT(setsockopt(fd2.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceeds());
+    ASSERT_THAT(bind(fd2.get(), AsSockAddr(&addr2), second.addr_len),
+                SyscallSucceeds());
+
+    ASSERT_THAT(listen(fd1.get(), 5), SyscallSucceeds());
+    EXPECT_THAT(listen(fd2.get(), 5), SyscallFailsWithErrno(EADDRINUSE));
+
+    fd1.reset();
+    EXPECT_THAT(listen(fd2.get(), 5), SyscallSucceeds());
+  }
+}
+
+// Wildcard and specific TCP listeners with SO_REUSEADDR can coexist only when
+// both also enable SO_REUSEPORT.
+TEST_P(SocketMultiProtocolInetLoopbackTest,
+       TcpReuseAddrReusePortMismatchWildcardConflict) {
+  ProtocolTestParam const& param = GetParam();
+  SKIP_IF(param.type != SOCK_STREAM);
+
+  const TestAddress& spec = V4Loopback();
+  sockaddr_storage spec_addr = spec.addr;
+  FileDescriptor fd1 =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(spec.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(fd1.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(fd1.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(fd1.get(), AsSockAddr(&spec_addr), spec.addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(fd1.get(), 5), SyscallSucceeds());
+
+  socklen_t addrlen = spec.addr_len;
+  ASSERT_THAT(getsockname(fd1.get(), AsSockAddr(&spec_addr), &addrlen),
+              SyscallSucceeds());
+  const uint16_t port =
+      ASSERT_NO_ERRNO_AND_VALUE(AddrPort(spec.family(), spec_addr));
+
+  const TestAddress& any = V4Any();
+  sockaddr_storage any_addr = any.addr;
+  ASSERT_NO_ERRNO(SetAddrPort(any.family(), &any_addr, port));
+
+  // Missing SO_REUSEPORT on wildcard socket must fail.
+  FileDescriptor fd_no_rp =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(any.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(fd_no_rp.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  EXPECT_THAT(bind(fd_no_rp.get(), AsSockAddr(&any_addr), any.addr_len),
+              SyscallFailsWithErrno(EADDRINUSE));
+
+  // Setting SO_REUSEPORT on wildcard socket must succeed.
+  FileDescriptor fd_rp =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(any.family(), param.type, 0));
+  ASSERT_THAT(setsockopt(fd_rp.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(setsockopt(fd_rp.get(), SOL_SOCKET, SO_REUSEPORT, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceeds());
+  ASSERT_THAT(bind(fd_rp.get(), AsSockAddr(&any_addr), any.addr_len),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(fd_rp.get(), 5), SyscallSucceeds());
+}
+
 TEST_P(SocketMultiProtocolInetLoopbackTest, PortReuseTwoSockets) {
   ProtocolTestParam const& param = GetParam();
   TestAddress const& test_addr = V4Loopback();
