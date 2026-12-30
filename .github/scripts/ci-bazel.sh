@@ -206,13 +206,6 @@ runtime_failures=(
   # the test adds its IPv6 address without duplicate address detection. The
   # IPv6 bind returned EADDRNOTAVAIL in some runs.
   -//test/syscalls:network_namespace_test_native
-
-  # TODO(https://github.com/gvisor/gvisor/pull/17568),
-  # TODO(https://github.com/gvisor/gvisor/pull/18814): Re-enable this after
-  # both changes. Without the first, poll reported POLLOUT on the replica
-  # before the test flushed the master's input. Without the second, a
-  # partial read after a poll returned EAGAIN and lost the bytes it read.
-  -//test/syscalls:pty_test_native
 )
 
 if [[ $config == --config=remote_arm64 ]]; then
