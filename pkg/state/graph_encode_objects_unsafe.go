@@ -93,7 +93,8 @@ func (es *graphEncodeState) lookup(addr uintptr, ti *typeInfo) int32 {
 	return -1
 }
 
-// addLookup makes tid findable by lookup.
+// addLookup makes tid findable by lookup. ptrTarget returns a found target
+// without encoding it, so the value at tid must already be encoded.
 func (es *graphEncodeState) addLookup(addr uintptr, tid int32) {
 	if head, ok := es.byAddr.get(addr); ok {
 		es.target(tid).next = es.target(head).next
@@ -519,7 +520,9 @@ func (es *graphEncodeState) ptrTarget(p unsafe.Pointer, ti *typeInfo) int32 {
 }
 
 // sliceTarget returns the target for the data of a slice of elements of type
-// elem, and ensures that its elements are encoded.
+// elem, and ensures that its elements are encoded. The target of an empty
+// slice is not findable by lookup, because the value at it is unused capacity
+// that may not be encoded.
 //
 // Preconditions: elem.size > 0, capacity > 0.
 func (es *graphEncodeState) sliceTarget(dataPtr unsafe.Pointer, elem *typeInfo, length, capacity uintptr) int32 {
@@ -543,7 +546,9 @@ func (es *graphEncodeState) sliceTarget(dataPtr unsafe.Pointer, elem *typeInfo, 
 		es.coverSliceInArray(obj, off, elem, length, capacity)
 		if tid < 0 {
 			tid = es.newTarget(obj, off, elem)
-			es.addLookup(data, tid)
+			if length > 0 {
+				es.addLookup(data, tid)
+			}
 		}
 		return tid
 	}
@@ -552,7 +557,9 @@ func (es *graphEncodeState) sliceTarget(dataPtr unsafe.Pointer, elem *typeInfo, 
 	obj, lo := es.mergeArray(dataPtr, data, end, data+length*esz, elem, elem, true)
 	if tid < 0 || es.target(tid).obj < 0 {
 		tid = es.newTarget(obj, data-lo, elem)
-		es.addLookup(data, tid)
+		if length > 0 {
+			es.addLookup(data, tid)
+		}
 	}
 	return tid
 }
