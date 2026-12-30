@@ -14,6 +14,8 @@ go_binary(
         "exec_thread.go",
         "fds.go",
         "hostinet_sr.go",
+        "hostpipe_epoll.go",
+        "hostpipe_sr.go",
         "main.go",
         "segfault_unsafe.go",
         "state_workload.go",

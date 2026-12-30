@@ -141,6 +141,11 @@ type inode struct {
 	// When the reference count reaches zero, the inode is released.
 	inodeRefs
 
+	// fs is the filesystem that contains the inode.
+	//
+	// This field is initialized at creation time and is immutable.
+	fs *filesystem
+
 	// hostFD is the host fd that this file was originally created from. Upon
 	// restore, it must be remapped using restoreKey and
 	// vfs.CtxRestoreFilesystemFDMap from the restore context.
@@ -265,6 +270,7 @@ func newInode(ctx context.Context, fs *filesystem, hostFD int, savable bool, res
 	}
 
 	i := &inode{
+		fs:         fs,
 		hostFD:     hostFD,
 		ino:        fs.NextIno(),
 		ftype:      uint16(fileType),
@@ -448,6 +454,14 @@ type filesystem struct {
 	kernfs.Filesystem
 
 	devMinor uint32
+
+	drainedPipesMu sync.Mutex `state:"nosave"`
+
+	// drainedPipes contains the pipes from which inode.beforeSave read data
+	// during the current save. PrepareSave and BeforeResume clear it.
+	//
+	// +checklocks:drainedPipesMu
+	drainedPipes []*inode `state:"nosave"`
 }
 
 func (fs *filesystem) Release(ctx context.Context) {
@@ -1011,6 +1025,26 @@ func (i *inode) readFromBuf(ctx context.Context, dst *usermem.IOSequence) (int64
 	return int64(n), err
 }
 
+// readableBytes returns the number of bytes that can be read from i, including
+// buffered bytes.
+//
+// +checklocksexclude:i.bufMu
+func (i *inode) readableBytes() (uint32, error) {
+	if i.haveBuf.Load() == 0 {
+		return ioctlFionread(i.hostFD)
+	}
+	// Hold bufMu during the host query, so that a concurrent read cannot
+	// consume buffered bytes between the two counts.
+	i.bufMu.Lock()
+	defer i.bufMu.Unlock()
+	n, err := ioctlFionread(i.hostFD)
+	if err != nil {
+		return 0, err
+	}
+	// The result is a signed int in Linux.
+	return uint32(min(uint64(n)+uint64(len(i.buf)), math.MaxInt32)), nil
+}
+
 func readFromHostFD(ctx context.Context, hostFD int, dst usermem.IOSequence, offset int64, flags uint32) (int64, error) {
 	reader := hostfd.GetReadWriterAt(int32(hostFD), offset, flags)
 	n, err := dst.CopyOutFrom(ctx, reader)
@@ -1256,7 +1290,14 @@ func (f *fileDescription) Readiness(mask waiter.EventMask) waiter.EventMask {
 		// operation and gets an error. There is no priority data.
 		return (waiter.ReadableEvents | waiter.WritableEvents | waiter.EventHUp | waiter.EventErr) & mask
 	}
-	return fdnotifier.NonBlockingPoll(int32(fd), mask)
+	// Check the buffer before the host FD. In the opposite order, a concurrent
+	// read could consume the buffered bytes after a poll that preceded a host
+	// write, and a pipe that is never empty would be reported as not readable.
+	var ready waiter.EventMask
+	if f.inode.haveBuf.Load() != 0 {
+		ready = waiter.ReadableEvents & mask
+	}
+	return ready | fdnotifier.NonBlockingPoll(int32(fd), mask)
 }
 
 // Epollable implements FileDescriptionImpl.Epollable.
@@ -1265,10 +1306,12 @@ func (f *fileDescription) Epollable() bool {
 }
 
 // Ioctl queries the underlying FD for allowed ioctl commands.
+//
+// +checklocksexclude:f.inode.bufMu
 func (f *fileDescription) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
 	switch cmd := args[1].Int(); cmd {
 	case linux.FIONREAD:
-		v, err := ioctlFionread(f.inode.hostFD)
+		v, err := f.inode.readableBytes()
 		if err != nil {
 			return 0, err
 		}

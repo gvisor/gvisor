@@ -249,6 +249,12 @@ type filesystem struct {
 	syncableDentries dentryList
 	specialFileFDs   specialFDList
 
+	// drainedPipes contains the FDs from which specialFileFD.savePipeData read
+	// data during the current save. PrepareSave and BeforeResume clear it.
+	//
+	// +checklocks:syncMu
+	drainedPipes []*specialFileFD `state:"nosave"`
+
 	// devMinorByHostDev maps host device numbers, as encoded by unix.Mkdev,
 	// to minor device numbers assigned to files on those devices. It is only
 	// used if !opts.virtualInodeNumbers. Host device numbers may change

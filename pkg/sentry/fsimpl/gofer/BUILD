@@ -144,6 +144,7 @@ go_test(
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
         "//pkg/context",
+        "//pkg/fdnotifier",
         "//pkg/fspath",
         "//pkg/hostarch",
         "//pkg/lisafs",

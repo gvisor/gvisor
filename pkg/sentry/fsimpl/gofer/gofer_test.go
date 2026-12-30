@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/lisafs"
@@ -215,6 +216,10 @@ type recycledInoConnImpl struct {
 	mu         sync.Mutex
 	rootStat   lisafs.Statx
 	targetStat lisafs.Statx
+
+	// donateFD returns the host FD that Open donates to the client. If it is
+	// nil, Open donates no FD. donateFD is immutable after the first Open.
+	donateFD func() (int, error)
 }
 
 func (s *recycledInoConnImpl) getTargetStat() lisafs.Statx {
@@ -322,9 +327,16 @@ func (fd *recycledInoControlFD) WalkStat(path lisafs.StringArray, recordStat fun
 }
 
 func (fd *recycledInoControlFD) Open(flags uint32) (*lisafs.OpenFD, int, error) {
+	hostFD := -1
+	if fd.connImpl.donateFD != nil {
+		var err error
+		if hostFD, err = fd.connImpl.donateFD(); err != nil {
+			return nil, -1, err
+		}
+	}
 	ofd := &recycledInoOpenFD{stat: fd.stat}
 	ofd.Init(fd.FD(), flags, ofd)
-	return &ofd.OpenFD, -1, nil
+	return &ofd.OpenFD, hostFD, nil
 }
 
 type recycledInoOpenFD struct {
@@ -642,6 +654,92 @@ func TestSpecialFileZeroLengthWrite(t *testing.T) {
 			t.Fatalf("Write(len=0) on FIFO = (%d, %v), want (0, nil)", n, err)
 		}
 	})
+}
+
+// TestBeforeResumeNotifiesDrainedPipe verifies that on resume, an existing
+// edge-triggered epoll interest becomes ready if and only if the save drained
+// data from the FIFO, regardless of data that an earlier save buffered.
+func TestBeforeResumeNotifiesDrainedPipe(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// writes contains the data that the host writes before each save.
+		writes []string
+	}{
+		{name: "FirstSave", writes: []string{"a"}},
+		{name: "IdleSecondSave", writes: []string{"a", ""}},
+		{name: "SecondSaveAppends", writes: []string{"a", "b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, creds, connImpl, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{
+				Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO,
+				Mode:     linux.S_IFIFO | 0666,
+				DevMajor: 0,
+				DevMinor: 1,
+				Ino:      103,
+			})
+			var p [2]int
+			if err := unix.Pipe2(p[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+				t.Fatalf("pipe2: %v", err)
+			}
+			defer unix.Close(p[0])
+			defer unix.Close(p[1])
+			connImpl.donateFD = func() (int, error) { return unix.Dup(p[0]) }
+
+			pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+			file, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_NONBLOCK})
+			if err != nil {
+				t.Fatalf("OpenAt(fifo): %v", err)
+			}
+			defer file.DecRef(ctx)
+			sffd := file.Impl().(*specialFileFD)
+			if !sffd.haveQueue {
+				t.Fatal("the FIFO has no host FD")
+			}
+			// PrepareSave requires a UniqueID.
+			sffd.filesystem().iopts.UniqueID.Path = "/"
+
+			epFile, err := vfsObj.NewEpollInstanceFD(ctx)
+			if err != nil {
+				t.Fatalf("NewEpollInstanceFD: %v", err)
+			}
+			defer epFile.DecRef(ctx)
+			ep := epFile.Impl().(*vfs.EpollInstance)
+			if err := ep.AddInterest(file, 0, linux.EpollEvent{Events: linux.EPOLLIN | linux.EPOLLET}); err != nil {
+				t.Fatalf("AddInterest: %v", err)
+			}
+			if events := ep.ReadEvents(nil, 1); len(events) != 0 {
+				t.Fatalf("ReadEvents on an empty FIFO = %+v, want no events", events)
+			}
+
+			// fdnotifier cannot notify the epoll instance until Resume, so
+			// events can only come from BeforeResume.
+			fdnotifier.Pause()
+			defer fdnotifier.Resume()
+			for save, data := range tc.writes {
+				if n, err := unix.Write(p[1], []byte(data)); err != nil || n != len(data) {
+					t.Fatalf("write(%q) = (%d, %v), want (%d, nil)", data, n, err, len(data))
+				}
+				if err := vfsObj.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
+					t.Fatalf("PrepareSave %d: %v", save, err)
+				}
+				vfsObj.BeforeResume(ctx)
+
+				events := ep.ReadEvents(nil, 1)
+				if data == "" {
+					if len(events) != 0 {
+						t.Errorf("ReadEvents after idle save %d = %+v, want no events", save, events)
+					}
+				} else if len(events) != 1 || events[0].Events != linux.EPOLLIN {
+					t.Errorf("ReadEvents after save %d = %+v, want one EPOLLIN event", save, events)
+				}
+			}
+			sffd.bufMu.Lock()
+			defer sffd.bufMu.Unlock()
+			if got, want := string(sffd.buf), strings.Join(tc.writes, ""); got != want {
+				t.Errorf("buffered data = %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 // TestEmptyWriteKeepsOffsetAndSize verifies that a write of no bytes changes

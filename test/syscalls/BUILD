@@ -203,6 +203,15 @@ syscall_test(
 )
 
 syscall_test(
+    add_host_fifo = True,
+    one_sandbox = False,
+    test = "//test/syscalls/linux:pipe_external_save_test",
+    # Shared mode tests replace /tmp which hides the files created for
+    # add_host_fifo. use_tmpfs makes shared mode be skipped.
+    use_tmpfs = True,
+)
+
+syscall_test(
     add_overlay = True,
     test = "//test/syscalls/linux:copy_file_range_test",
 )
