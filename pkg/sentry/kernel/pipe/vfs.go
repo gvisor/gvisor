@@ -67,7 +67,7 @@ func (vp *VFSPipe) ReaderWriterPair(ctx context.Context, mnt *vfs.Mount, vfsd *v
 		r.vfsfd.DecRef(ctx)
 		return nil, nil, err
 	}
-	vp.pipe.wOpen()
+	vp.pipe.wOpen(false /* needReader */)
 	return &r.vfsfd, &w.vfsfd, nil
 }
 
@@ -85,14 +85,25 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 	}
 
 	nonblocking := statusFlags&linux.O_NONBLOCK != 0
-	if vp.pipe.isNamed && writable && !readable && nonblocking && !vp.pipe.HasReaders() {
-		// A failed open must neither wake readers nor advance their writer
-		// generation.
-		return nil, linuxerr.ENXIO
+	needReader := vp.pipe.isNamed && writable && !readable && nonblocking
+	if needReader {
+		// Join the pipe before creating the file, because dropping a file tells
+		// inotify watchers that it was closed. Check for a reader first, because
+		// wOpen may have to wait for a splice.
+		if !vp.pipe.HasReaders() {
+			return nil, linuxerr.ENXIO
+		}
+		if _, hasReader := vp.pipe.wOpen(true /* needReader */); !hasReader {
+			return nil, linuxerr.ENXIO
+		}
 	}
 
 	fd, err := vp.newFD(mnt, vfsd, statusFlags, locks, auth.CredentialsFromContext(ctx))
 	if err != nil {
+		if needReader {
+			vp.pipe.wClose()
+			vp.pipe.queue.Notify(waiter.ReadableEvents | waiter.EventHUp)
+		}
 		return nil, err
 	}
 
@@ -109,7 +120,7 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 	switch {
 	case readable && writable:
 		vp.pipe.rOpen()
-		vp.pipe.wOpen()
+		vp.pipe.wOpen(false /* needReader */)
 		// Pipes opened for read-write always succeed without blocking.
 
 	case readable:
@@ -119,23 +130,23 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 		}
 		// If this pipe is being opened as blocking and there's no
 		// writer, we have to wait for a writer to open the other end.
-		for vp.pipe.isNamed && !nonblocking && !hasWriter && !vp.pipe.HasWriters() &&
-			generation == vp.pipe.writerGeneration.Load() {
-			if !ctx.BlockOn((*waitWriters)(&vp.pipe), waiter.EventInternal) {
-				fd.vfsfd.DecRef(ctx)
-				return nil, linuxerr.EINTR
-			}
+		if vp.pipe.isNamed && !nonblocking && !hasWriter &&
+			!vp.pipe.waitForPeer(ctx, &vp.pipe.readers, &vp.pipe.writerGeneration, generation) {
+			fd.openFailed = true
+			fd.vfsfd.DecRef(ctx)
+			return nil, linuxerr.EINTR
 		}
 
+	case needReader:
+		// This end was opened above.
+
 	case writable:
-		tReaders := vp.pipe.totalReaders.Load()
-		vp.pipe.wOpen()
-		for vp.pipe.isNamed && !nonblocking && !vp.pipe.HasReaders() &&
-			tReaders == vp.pipe.totalReaders.Load() {
-			if !ctx.BlockOn((*waitReaders)(&vp.pipe), waiter.EventInternal) {
-				fd.vfsfd.DecRef(ctx)
-				return nil, linuxerr.EINTR
-			}
+		totalReaders, hasReader := vp.pipe.wOpen(false /* needReader */)
+		if vp.pipe.isNamed && !hasReader &&
+			!vp.pipe.waitForPeer(ctx, &vp.pipe.writers, &vp.pipe.totalReaders, totalReaders) {
+			fd.openFailed = true
+			fd.vfsfd.DecRef(ctx)
+			return nil, linuxerr.EINTR
 		}
 
 	default:
@@ -181,6 +192,10 @@ type VFSPipeFD struct {
 	// is unchanged. Immutable after open.
 	initialWriters int32
 
+	// openFailed is set if the open was interrupted. This end has then already
+	// left the pipe, and Release has nothing to do.
+	openFailed bool `state:"nosave"`
+
 	// lastAddr is the last hostarch.Addr at which a call to a
 	// VFSPipeFD.(usermem.IO) method ended.
 	//
@@ -195,6 +210,9 @@ func (fd *VFSPipeFD) Pipe() *Pipe {
 
 // Release implements vfs.FileDescriptionImpl.Release.
 func (fd *VFSPipeFD) Release(context.Context) {
+	if fd.openFailed {
+		return
+	}
 	var event waiter.EventMask
 	if fd.vfsfd.IsReadable() {
 		fd.pipe.rClose()

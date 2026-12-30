@@ -21,6 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
@@ -49,62 +50,6 @@ const (
 	// It corresponds to limits.h:PIPE_BUF.
 	atomicIOBytes = 4096
 )
-
-// waitReaders is a wrapper around Pipe.
-//
-// This is used for ctx.Block operations that require the synchronization of
-// readers and writers, along with the careful grabbing and releasing of locks.
-type waitReaders Pipe
-
-// Readiness implements waiter.Waitable.Readiness.
-func (wq *waitReaders) Readiness(mask waiter.EventMask) waiter.EventMask {
-	return ((*Pipe)(wq)).rwReadiness() & mask
-}
-
-// EventRegister implements waiter.Waitable.EventRegister.
-func (wq *waitReaders) EventRegister(e *waiter.Entry) error {
-	((*Pipe)(wq)).queue.EventRegister(e)
-
-	// Notify synchronously.
-	if ((*Pipe)(wq)).HasReaders() {
-		e.NotifyEvent(waiter.EventInternal)
-	}
-
-	return nil
-}
-
-// EventUnregister implements waiter.Waitable.EventUnregister.
-func (wq *waitReaders) EventUnregister(e *waiter.Entry) {
-	((*Pipe)(wq)).queue.EventUnregister(e)
-}
-
-// waitWriters is a wrapper around Pipe.
-//
-// This is used for ctx.Block operations that require the synchronization of
-// readers and writers, along with the careful grabbing and releasing of locks.
-type waitWriters Pipe
-
-// Readiness implements waiter.Waitable.Readiness.
-func (wq *waitWriters) Readiness(mask waiter.EventMask) waiter.EventMask {
-	return ((*Pipe)(wq)).rwReadiness() & mask
-}
-
-// EventRegister implements waiter.Waitable.EventRegister.
-func (wq *waitWriters) EventRegister(e *waiter.Entry) error {
-	((*Pipe)(wq)).queue.EventRegister(e)
-
-	// Notify synchronously.
-	if ((*Pipe)(wq)).HasWriters() {
-		e.NotifyEvent(waiter.EventInternal)
-	}
-
-	return nil
-}
-
-// EventUnregister implements waiter.Waitable.EventUnregister.
-func (wq *waitWriters) EventUnregister(e *waiter.Entry) {
-	((*Pipe)(wq)).queue.EventUnregister(e)
-}
 
 // Pipe is an encapsulation of a platform-independent pipe.
 // It manages a buffered byte queue shared between a reader/writer
@@ -362,15 +307,46 @@ func (p *Pipe) rOpen() (generation int32, hasWriter bool) {
 	return p.writerGeneration.Load(), p.HasWriters()
 }
 
-// wOpen signals a new writer of the pipe.
-func (p *Pipe) wOpen() {
+// wOpen registers a writer and reports how many readers have ever opened the
+// pipe and whether one is present. If needReader is set and there is no reader,
+// it registers nothing.
+func (p *Pipe) wOpen(needReader bool) (totalReaders int32, hasReader bool) {
+	defer p.queue.Notify(waiter.EventInternal)
 	p.mu.Lock()
-	p.writers.Add(1)
-	p.writerGeneration.Add(1)
-	p.mu.Unlock()
+	defer p.mu.Unlock()
+	totalReaders, hasReader = p.totalReaders.Load(), p.HasReaders()
+	if hasReader || !needReader {
+		p.writers.Add(1)
+		p.writerGeneration.Add(1)
+	}
+	return totalReaders, hasReader
+}
 
-	// Notify for blocking openers.
-	p.queue.Notify(waiter.EventInternal)
+// waitForPeer blocks an open until the other end has been opened, even if it
+// has already closed again. peerOpens counts opens of the other end, and before
+// is its value when this end was opened. If a signal comes first, waitForPeer
+// removes this end from count and returns false.
+func (p *Pipe) waitForPeer(ctx context.Context, count, peerOpens *atomicbitops.Int32, before int32) bool {
+	// Register before the first check, so that no open is missed in between.
+	e, ch := waiter.NewChannelEntry(waiter.EventInternal)
+	p.queue.EventRegister(&e)
+	defer p.queue.EventUnregister(&e)
+
+	interrupted := false
+	for {
+		// A peer that is opening holds the lock and may already count on this
+		// end, so this end must not give up or close until the peer is done.
+		p.mu.Lock()
+		opened := peerOpens.Load() != before
+		if interrupted && !opened {
+			count.Add(-1)
+		}
+		p.mu.Unlock()
+		if opened || interrupted {
+			return opened
+		}
+		interrupted = ctx.Block(ch) != nil
+	}
 }
 
 // rClose signals that a reader has closed their end of the pipe.
