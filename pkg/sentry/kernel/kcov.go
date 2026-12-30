@@ -108,7 +108,10 @@ func (kcov *Kcov) TaskWork(t *Task) {
 	kcov.mu.Lock()
 	defer kcov.mu.Unlock()
 
-	if kcov.mode != linux.KCOV_MODE_TRACE_PC {
+	// t may still have this work queued after it gave up ownership, for
+	// example when it exits, while another task owns kcov. Only the owning
+	// task may use the kcov area.
+	if kcov.mode != linux.KCOV_MODE_TRACE_PC || kcov.owningTask != t {
 		return
 	}
 
