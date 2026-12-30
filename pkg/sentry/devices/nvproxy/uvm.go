@@ -276,9 +276,43 @@ func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Param
 		return 0, err
 	}
 
+	// Reject UVM_MAP_EXTERNAL_ALLOCATION on NV01_MEMORY_SYSTEM_OS_DESCRIPTOR
+	// across both negative-rmCtrlFd and non-negative-rmCtrlFd paths:
+	// nvidia-uvm.ko duplicates HMemory into its internal RM client via
+	// nvUvmInterfaceDupMemory(), so freeing HMemory would unpin application
+	// pages while UVM keeps the GPU DMA mapping alive.
+	var isExternalMap bool
+	var extClient, extMem nvgpu.Handle
+	switch p := any(ioctlParams).(type) {
+	case *nvgpu.UVM_MAP_EXTERNAL_ALLOCATION_PARAMS:
+		isExternalMap = true
+		extClient, extMem = nvgpu.Handle{Val: p.HClient}, nvgpu.Handle{Val: p.HMemory}
+	case *nvgpu.UVM_MAP_EXTERNAL_ALLOCATION_PARAMS_V550:
+		isExternalMap = true
+		extClient, extMem = nvgpu.Handle{Val: p.HClient}, nvgpu.Handle{Val: p.HMemory}
+	}
+
 	origFD := ioctlParams.GetFrontendFD()
 	if origFD < 0 {
+		var clientUnlock func()
+		if isExternalMap {
+			if extClient.Val == 0 {
+				return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+			}
+			client, unlock := ui.nvp.getClientWithLock(ui.ctx, extClient)
+			if client == nil {
+				return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+			}
+			if obj := client.resources[extMem]; obj != nil && obj.class == nvgpu.NV01_MEMORY_SYSTEM_OS_DESCRIPTOR {
+				unlock()
+				return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_NOT_SUPPORTED)
+			}
+			clientUnlock = unlock
+		}
 		n, err := uvmIoctlInvoke(ui, ioctlParams)
+		if clientUnlock != nil {
+			clientUnlock()
+		}
 		if err != nil {
 			return n, err
 		}
@@ -298,8 +332,27 @@ func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Param
 		return 0, linuxerr.EINVAL
 	}
 
+	var clientUnlock func()
+	if isExternalMap {
+		if extClient.Val == 0 {
+			return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+		}
+		client, unlock := ui.nvp.getClientWithLock(ui.ctx, extClient)
+		if client == nil {
+			return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+		}
+		if obj := client.resources[extMem]; obj != nil && obj.class == nvgpu.NV01_MEMORY_SYSTEM_OS_DESCRIPTOR {
+			unlock()
+			return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_NOT_SUPPORTED)
+		}
+		clientUnlock = unlock
+	}
+
 	ioctlParams.SetFrontendFD(ctlFile.hostFD)
 	n, err := uvmIoctlInvoke(ui, ioctlParams)
+	if clientUnlock != nil {
+		clientUnlock()
+	}
 	ioctlParams.SetFrontendFD(origFD)
 	if err != nil {
 		return n, err
