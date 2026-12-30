@@ -22,6 +22,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -68,6 +69,7 @@
 #include "test/util/fuse_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
@@ -472,6 +474,63 @@ TEST(FuseTest, Fallocate) {
 
   file_fd.reset();
   fuse_server.Join();
+}
+
+// Linux does not support shared mappings of files that the server opened with
+// FOPEN_DIRECT_IO, unless the server negotiates FUSE_DIRECT_IO_ALLOW_MMAP.
+// Programs take ENODEV as a reason to read the file instead.
+TEST(FuseTest, SharedMmapOfDirectIOFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithSaveRestore());
+
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+
+  auto mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto mount_opts =
+      absl::StrFormat("fd=%d,user_id=%d,group_id=%d,rootmode=40000", fd.get(),
+                      getuid(), getgid());
+  auto mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("fuse", mount_point.path(), "fuse", MS_NODEV | MS_NOSUID,
+            mount_opts, 0 /* umountflags */));
+  ASSERT_NO_FATAL_FAILURE(FuseInit(fd.get()));
+  const FileDescriptor stop_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_CLOEXEC));
+
+  ScopedThread fuse_server([&, server_fd = fd.release()] {
+    RunFuseServer(
+        server_fd, stop_fd.get(), [&](int fd, const fuse_in_header& in) {
+          const fuse_attr file = {
+              .ino = 2, .size = 1, .mode = S_IFREG | 0644, .nlink = 1};
+          const fuse_attr dir = {.ino = 1, .mode = S_IFDIR | 0755, .nlink = 1};
+          if (in.opcode == FUSE_LOOKUP) {
+            fuse_entry_out out = {.nodeid = 2, .generation = 1, .attr = file};
+            FuseRespond(fd, in.unique, &out, sizeof(out));
+          } else if (in.opcode == FUSE_OPEN) {
+            fuse_open_out out = {.fh = 1, .open_flags = FOPEN_DIRECT_IO};
+            FuseRespond(fd, in.unique, &out, sizeof(out));
+          } else if (in.opcode == FUSE_GETATTR) {
+            fuse_attr_out out = {.attr = in.nodeid == 1 ? dir : file};
+            FuseRespond(fd, in.unique, &out, sizeof(out));
+          } else if (in.opcode == FUSE_ACCESS || in.opcode == FUSE_FLUSH ||
+                     in.opcode == FUSE_RELEASE) {
+            FuseRespond(fd, in.unique);
+          } else {
+            FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+          }
+          return in.opcode != FUSE_RELEASE;
+        });
+  });
+  // Wake the server's poll before ScopedThread's destructor joins it.
+  Cleanup stop_server([&] {
+    const uint64_t stop = 1;
+    EXPECT_THAT(RetryEINTR(write)(stop_fd.get(), &stop, sizeof(stop)),
+                SyscallSucceedsWithValue(sizeof(stop)));
+  });
+
+  const FileDescriptor file_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(JoinPath(mount_point.path(), "testfile"), O_RDONLY));
+  EXPECT_THAT(Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, file_fd.get(), 0),
+              PosixErrorIs(ENODEV));
 }
 
 TEST(FuseTest, AccessUnsupported) {
