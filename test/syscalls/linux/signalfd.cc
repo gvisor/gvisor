@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -32,6 +33,7 @@
 #include <cstdint>
 #include <ctime>
 #include <functional>
+#include <future>  // NOLINT
 #include <memory>
 #include <string>
 #include <vector>
@@ -375,6 +377,73 @@ TEST(Signalfd, KillStillKills) {
   const auto scoped_sigmask =
       ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_BLOCK, SIGKILL));
   EXPECT_EXIT(tgkill(getpid(), gettid(), SIGKILL), KilledBySignal(SIGKILL), "");
+}
+
+// A process-directed signal that no thread can receive wakes an epoll waiter
+// on a signalfd made by a non-leader thread, after a thread that comes after
+// it in the thread list received the previous process-directed signal.
+TEST(Signalfd, EpollProcessSignalAfterSiblingReceivedPrevious) {
+  auto const ret = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess([] {
+    struct sigaction sa = {};
+    // The signal carries a pointer to the flag that the handler sets.
+    sa.sa_sigaction = +[](int, siginfo_t* info, void*) {
+      static_cast<std::atomic<bool>*>(info->si_value.sival_ptr)->store(true);
+    };
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(kSigno, &sa, nullptr) == 0);
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, kSigno);
+    // The other threads inherit this signal mask.
+    TEST_PCHECK(sigprocmask(SIG_BLOCK, &mask, nullptr) == 0);
+
+    // The other threads stay in the thread list until the test ends.
+    std::promise<void> done;
+    std::shared_future<void> const done_future = done.get_future().share();
+    std::promise<int> sfd_promise;
+    ScopedThread maker([&, done_future] {
+      int const fd = signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
+      TEST_PCHECK(fd >= 0);
+      sfd_promise.set_value(fd);
+      done_future.wait();
+    });
+    int const sfd = sfd_promise.get_future().get();
+    int const epfd = epoll_create1(EPOLL_CLOEXEC);
+    TEST_PCHECK(epfd >= 0);
+    struct epoll_event ev = {.events = EPOLLIN};
+    TEST_PCHECK(epoll_ctl(epfd, EPOLL_CTL_ADD, sfd, &ev) == 0);
+
+    // The receiver is the only thread that does not block kSigno, until it
+    // handles kSigno.
+    std::atomic<bool> handled(false);
+    std::promise<void> unblocked;
+    std::promise<void> blocked;
+    ScopedThread receiver([&, done_future] {
+      TEST_CHECK(pthread_sigmask(SIG_UNBLOCK, &mask, nullptr) == 0);
+      unblocked.set_value();
+      while (!handled.load()) {
+        sched_yield();
+      }
+      TEST_CHECK(pthread_sigmask(SIG_BLOCK, &mask, nullptr) == 0);
+      blocked.set_value();
+      done_future.wait();
+    });
+    unblocked.get_future().wait();
+    TEST_PCHECK(sigqueue(getpid(), kSigno, {.sival_ptr = &handled}) == 0);
+    blocked.get_future().wait();
+    TEST_PCHECK(epoll_wait(epfd, &ev, 1, 0) == 0);
+
+    // No thread can receive this signal, so it stays pending.
+    TEST_PCHECK(kill(getpid(), kSigno) == 0);
+    TEST_PCHECK(epoll_wait(epfd, &ev, 1, 0) == 1);
+    TEST_CHECK(ev.events == EPOLLIN);
+    struct signalfd_siginfo info;
+    TEST_PCHECK(read(sfd, &info, sizeof(info)) == sizeof(info));
+    TEST_CHECK(info.ssi_signo == kSigno);
+
+    done.set_value();
+  }));
+  EXPECT_EQ(ret, 0);
 }
 
 TEST(Signalfd, RtQueueDeliversPayload) {

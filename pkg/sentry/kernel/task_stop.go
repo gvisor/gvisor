@@ -139,10 +139,10 @@ func (t *Task) endInternalStopLocked() {
 	}
 	t.Debugf("Leaving internal stop %#v", t.stop)
 	t.stop = nil
-	// t.canReceiveSignalLocked() skips stopped tasks, so we may need to handle
-	// signals that were sent while we were stopped.
+	// Signals sent while t was stopped may not have notified t, so we may need
+	// to handle them now.
 	if (t.pendingSignals.pendingSet.RacyLoad()|t.tg.pendingSignals.pendingSet.RacyLoad())&^t.signalMask.RacyLoad() != 0 {
-		t.interrupt()
+		t.notifySignalLocked()
 	}
 	t.endStopLocked()
 }
@@ -150,8 +150,8 @@ func (t *Task) endInternalStopLocked() {
 // BeginExternalStop indicates the start of an external stop that applies to t.
 // BeginExternalStop does not wait for t's task goroutine to stop.
 func (t *Task) BeginExternalStop() {
-	sh := t.tg.signalLock()
-	defer sh.mu.Unlock()
+	t.tg.signalLock()
+	defer t.tg.signalHandlers.mu.Unlock()
 	t.beginStopLocked()
 	t.interrupt()
 }
@@ -160,8 +160,8 @@ func (t *Task) BeginExternalStop() {
 // call to Task.BeginExternalStop. EndExternalStop does not wait for t's task
 // goroutine to resume.
 func (t *Task) EndExternalStop() {
-	sh := t.tg.signalLock()
-	defer sh.mu.Unlock()
+	t.tg.signalLock()
+	defer t.tg.signalHandlers.mu.Unlock()
 	t.endStopLocked()
 }
 

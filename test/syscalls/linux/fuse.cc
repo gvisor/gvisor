@@ -17,6 +17,7 @@
 #include <linux/capability.h>
 #include <linux/fuse.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/epoll.h>
@@ -71,6 +72,7 @@
 #include "test/util/mount_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/save_util.h"
 #include "test/util/signal_util.h"
 #include "test/util/temp_path.h"
@@ -2294,6 +2296,127 @@ TEST_F(FuseInterruptTest, UnhandledFatalSignalDequeuesUnsentRequest) {
       << "status=" << status;
   ExpectNoFuseRequest(fd_.get());
 }
+
+struct SigtermAfterSigusr1Param {
+  const char* name;
+  // If idle_sibling is true, the process has another thread, which blocks
+  // neither signal.
+  bool idle_sibling;
+  // If block_sigterm is true, the main thread blocks SIGTERM.
+  bool block_sigterm;
+};
+
+class FuseSigtermAfterSigusr1Test
+    : public FuseInterruptTest,
+      public ::testing::WithParamInterface<SigtermAfterSigusr1Param> {};
+
+// The main thread of a process waits for a FUSE request that the server has
+// not read when the process receives SIGUSR1, and then SIGTERM. The main
+// thread does not handle SIGUSR1 until the request ends.
+//
+// If the process has an idle thread, SIGTERM goes to it, and terminates the
+// process without a reply. (If SIGUSR1 goes to the idle thread instead, SIGTERM
+// terminates the process too.) Otherwise, no thread can receive SIGTERM, so
+// SIGTERM does not end the request. The process then waits for the reply, runs
+// the SIGUSR1 handler, and terminates with SIGTERM.
+TEST_P(FuseSigtermAfterSigusr1Test, Terminates) {
+  const auto& [name, idle_sibling, block_sigterm] = GetParam();
+  int handled_fds[2];
+  ASSERT_THAT(pipe2(handled_fds, O_NONBLOCK | O_CLOEXEC), SyscallSucceeds());
+  FileDescriptor const handled_read(handled_fds[0]);
+  FileDescriptor const handled_write(handled_fds[1]);
+  pid_t const pid = fork();
+  if (pid == 0) {
+    struct sigaction sa = {};
+    sa.sa_handler = SIG_DFL;
+    TEST_PCHECK(sigaction(SIGTERM, &sa, nullptr) == 0);
+    // SIGUSR1 carries the file descriptor to which the handler writes its TID.
+    sa.sa_sigaction = +[](int, siginfo_t* info, void*) {
+      pid_t const tid = gettid();
+      write(info->si_value.sival_int, &tid, sizeof(tid));
+    };
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    sigaddset(&sa.sa_mask, SIGTERM);
+    TEST_PCHECK(sigaction(SIGUSR1, &sa, nullptr) == 0);
+    std::optional<ScopedThread> idle;
+    if (idle_sibling) {
+      idle.emplace([] {
+        while (true) {
+          pause();
+        }
+      });
+    }
+    if (block_sigterm) {
+      sigset_t set;
+      sigemptyset(&set);
+      sigaddset(&set, SIGTERM);
+      TEST_CHECK(pthread_sigmask(SIG_BLOCK, &set, nullptr) == 0);
+    }
+    struct stat st;
+    stat(mount_point_.path().c_str(), &st);
+    _exit(0);
+  }
+  ASSERT_THAT(pid, SyscallSucceeds());
+  auto cleanup_child = Cleanup([pid] {
+    EXPECT_THAT(kill(pid, SIGKILL), SyscallSucceeds());
+    EXPECT_THAT(RetryEINTR(waitpid)(pid, nullptr, 0),
+                SyscallSucceedsWithValue(pid));
+  });
+  ASSERT_NO_FATAL_FAILURE(WaitForFuseRequest(fd_.get()));
+  ASSERT_THAT(sigqueue(pid, SIGUSR1, {.sival_int = handled_write.get()}),
+              SyscallSucceeds());
+  if (!idle_sibling) {
+    // Wait until the main thread waits for the reply again after SIGUSR1
+    // interrupted the wait. A wait that only a fatal signal can interrupt shows
+    // as "D". A running task would receive SIGTERM even with SIGUSR1 pending.
+    ASSERT_NO_ERRNO(WaitForTask(pid, pid, SIGTERM, "D"));
+  }
+  ASSERT_THAT(kill(pid, SIGTERM), SyscallSucceeds());
+  if (!idle_sibling) {
+    FuseRequest req;
+    ASSERT_NO_FATAL_FAILURE(ReadFuseRequest(fd_.get(), &req));
+    ASSERT_EQ(req.hdr()->opcode, FUSE_GETATTR);
+    ASSERT_NO_FATAL_FAILURE(ReplyGetattr(fd_.get(), req.hdr()->unique));
+  }
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+              SyscallSucceedsWithValue(pid));
+  cleanup_child.Release();
+  EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM)
+      << "status=" << status;
+  // Linux may show "D" for a task that is still on a CPU, and such a task
+  // receives SIGTERM. The kill does not end the wait if the server reads the
+  // request first, and the handler then does not run.
+  if (!idle_sibling && IsRunningOnGvisor()) {
+    pid_t handler_tid;
+    ASSERT_THAT(read(handled_read.get(), &handler_tid, sizeof(handler_tid)),
+                SyscallSucceedsWithValue(sizeof(handler_tid)));
+    EXPECT_EQ(handler_tid, pid);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FuseInterruptTest, FuseSigtermAfterSigusr1Test,
+    ::testing::Values(
+        SigtermAfterSigusr1Param{
+            .name = "SingleThreaded",
+            .idle_sibling = false,
+            .block_sigterm = false,
+        },
+        SigtermAfterSigusr1Param{
+            .name = "IdleSibling",
+            .idle_sibling = true,
+            .block_sigterm = false,
+        },
+        SigtermAfterSigusr1Param{
+            .name = "IdleSiblingSigtermBlocked",
+            .idle_sibling = true,
+            .block_sigterm = true,
+        }),
+    [](const ::testing::TestParamInfo<SigtermAfterSigusr1Param>& info) {
+      return info.param.name;
+    });
 
 // A fatal signal received after the request has been read by the server
 // results in a FUSE_INTERRUPT request, and the server can still reply to the
