@@ -1423,9 +1423,6 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 
 		switch ahdr.Type {
 		case linux.RTA_DST:
-			if len(value) < 1 {
-				return tcpip.Route{}, syserr.ErrInvalidArgument
-			}
 			dst = value
 		case linux.RTA_SRC:
 			if len(value) < 1 {
@@ -1443,9 +1440,6 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 			}
 			nic = outputInterface
 		case linux.RTA_GATEWAY:
-			if len(value) < 1 {
-				return tcpip.Route{}, syserr.ErrInvalidArgument
-			}
 			gateway = value
 		case linux.RTA_PRIORITY:
 		default:
@@ -1453,7 +1447,6 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 			return tcpip.Route{}, syserr.ErrNotSupported
 		}
 	}
-	// When no destination address is provided, the new route might be the default route.
 	var dest netip.Prefix
 	switch rtMsg.Family {
 	case linux.AF_INET:
@@ -1461,6 +1454,7 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 	case linux.AF_INET6:
 		dest = header.IPv6EmptySubnet
 	default:
+		// Like Linux, return EOPNOTSUPP for a family we cannot route.
 		return tcpip.Route{}, syserr.ErrNotSupported
 	}
 	if msg.Header().Type == linux.RTM_NEWROUTE {
@@ -1490,16 +1484,31 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 	} else if dst == nil && nic == 0 && msg.Header().Type == linux.RTM_NEWROUTE {
 		return tcpip.Route{}, syserr.ErrNoDevice
 	}
-	if dst != nil {
-		var padded [16]byte
-		if copy(padded[:addressSize], dst)*8 < int(rtMsg.DstLen) {
-			return tcpip.Route{}, syserr.ErrInvalidArgument
-		}
-		addr, ok := netip.AddrFromSlice(padded[:addressSize])
-		if !ok {
-			return tcpip.Route{}, syserr.ErrInvalidArgument
-		}
-		dest = netip.PrefixFrom(addr, int(rtMsg.DstLen)).Masked()
+	var padded [16]byte
+	// When no destination address is provided, the new route might be the default route.
+	if dst == nil {
+		dst = padded[:addressSize]
+	}
+	// As in Linux, an IPv4 destination must be a whole address with no bits set
+	// after its prefix. IPv6 accepts a short address that covers the prefix, and
+	// ignores the bits after the prefix.
+	if rtMsg.Family == linux.AF_INET && len(dst) < addressSize {
+		return tcpip.Route{}, syserr.ErrRange
+	}
+	if int(rtMsg.DstLen) > addressSize*8 {
+		return tcpip.Route{}, syserr.ErrInvalidArgument
+	}
+	if len(dst)*8 < int(rtMsg.DstLen) {
+		return tcpip.Route{}, syserr.ErrInvalidArgument
+	}
+	copy(padded[:addressSize], dst)
+	addr, ok := netip.AddrFromSlice(padded[:addressSize])
+	if !ok {
+		return tcpip.Route{}, syserr.ErrInvalidArgument
+	}
+	dest = netip.PrefixFrom(addr, int(rtMsg.DstLen)).Masked()
+	if rtMsg.Family == linux.AF_INET && dest.Addr() != addr {
+		return tcpip.Route{}, syserr.ErrInvalidArgument
 	}
 
 	localRoute := tcpip.Route{
