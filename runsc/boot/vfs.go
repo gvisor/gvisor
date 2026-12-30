@@ -725,6 +725,8 @@ func (c *containerMounter) configureOverlay(ctx context.Context, conf *config.Co
 	// filesystem specific options.
 	upperOpts := *lowerOpts
 	upperOpts.GetFilesystemOptions = vfs.GetFilesystemOptions{InternalMount: true}
+	// If the mount is read-only, the overlay enforces it.
+	upperOpts.ReadOnly = false
 	if mountConf.Size != "" {
 		if upperOpts.GetFilesystemOptions.Data != "" {
 			upperOpts.GetFilesystemOptions.Data += ","
