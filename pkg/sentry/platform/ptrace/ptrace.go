@@ -45,6 +45,7 @@
 package ptrace
 
 import (
+	"fmt"
 	"math"
 	"sync/atomic"
 
@@ -71,6 +72,9 @@ var (
 
 	// stubInitialized controls one-time stub initialization.
 	stubInitialized sync.Once
+
+	// stubErr is the error from one-time stub initialization, if any.
+	stubErr error
 )
 
 type context struct {
@@ -266,14 +270,17 @@ func NewWithOptions(opts platform.Options) (*PTrace, error) {
 		// done before initializing any other processes.
 		master, err := newSubprocess(createStub)
 		if err != nil {
-			// Should never happen.
-			panic("unable to initialize ptrace master: " + err.Error())
+			stubErr = fmt.Errorf("initialize ptrace master: %w", err)
+			return
 		}
 		opts.StartupTimer.Reached("ptrace master process created")
 
 		// Set the master on the globalPool.
 		globalPool.master = master
 	})
+	if stubErr != nil {
+		return nil, stubErr
+	}
 	opts.StartupTimer.Reached("waiting for membarrier")
 	memBarrier := <-mbCh
 	opts.StartupTimer.Reached("host membarrier probed")

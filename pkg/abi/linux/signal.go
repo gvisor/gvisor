@@ -255,6 +255,13 @@ const (
 	SEGV_ACCERR = 2
 )
 
+// BUS_* codes are only meaningful for SIGBUS.
+const (
+	// BUS_MCEERR_AO indicates a hardware memory error that does not
+	// require immediate action.
+	BUS_MCEERR_AO = 5
+)
+
 // CLD_* codes are only meaningful for SIGCHLD.
 const (
 	// CLD_EXITED indicates that a task exited.

@@ -221,7 +221,7 @@ def go_library(name, bazel_cgo = False, bazel_cdeps = [], bazel_clinkopts = [], 
         **kwargs,
     )
 
-def go_test(name, static = False, pure = False, library = None, **kwargs):
+def go_test(name, static = False, pure = False, library = None, env = {}, **kwargs):
     """Build a go test.
 
     Args:
@@ -229,6 +229,7 @@ def go_test(name, static = False, pure = False, library = None, **kwargs):
         static: build a static binary.
         pure: should it be built without cgo.
         library: the library to embed.
+        env: environment variables of the test.
         **kwargs: rest of the arguments to pass to _go_test.
     """
     if pure:
@@ -248,6 +249,10 @@ def go_test(name, static = False, pure = False, library = None, **kwargs):
     test_rule = _static_go_test if static and not pure else _go_test
     test_rule(
         name = name,
+        # Tests can create stub processes, which inherit and then unmap the rseq
+        # area that glibc registers in a binary with cgo. glibc reads this only
+        # when the process starts.
+        env = {"GLIBC_TUNABLES": "glibc.pthread.rseq=0"} | env,
         **kwargs,
     )
 

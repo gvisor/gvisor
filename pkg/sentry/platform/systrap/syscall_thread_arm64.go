@@ -19,7 +19,6 @@ package systrap
 
 import (
 	"fmt"
-	"runtime"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -58,7 +57,6 @@ func (t *syscallThread) detach() {
 	if e := hostsyscall.RawSyscallErrno(unix.SYS_TGKILL, uintptr(p.tgid), uintptr(p.tid), uintptr(unix.SIGCONT)); e != 0 {
 		panic(fmt.Sprintf("tkill failed: %v", e))
 	}
-	runtime.UnlockOSThread()
 
 	if t.seccompNotify.Load() >= 0 {
 		if err := t.waitForSeccompNotify(); err != nil {

@@ -86,6 +86,7 @@ go_library(
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
         "//pkg/bpf",
+        "//pkg/cleanup",
         "//pkg/context",
         "//pkg/cpuid",
         "//pkg/gomaxprocs",
@@ -105,6 +106,7 @@ go_library(
         "//pkg/sentry/memmap",
         "//pkg/sentry/pgalloc",
         "//pkg/sentry/platform",
+        "//pkg/sentry/platform/internal/rseq",
         "//pkg/sentry/platform/interrupt",
         "//pkg/sentry/platform/systrap/stubfilter",
         "//pkg/sentry/platform/systrap/sysmsg",
@@ -119,10 +121,24 @@ go_library(
 )
 
 go_test(
+    name = "rseq_test",
+    size = "small",
+    srcs = ["rseq_test.go"],
+    embed = [":systrap"],
+    deps = [
+        "//pkg/cpuid",
+        "//pkg/sentry/platform",
+        "//pkg/sentry/platform/internal/rseq",
+        "//pkg/sentry/platform/internal/rseqtest",
+    ],
+)
+
+go_test(
     name = "systrap_test",
     size = "small",
     srcs = [
         "context_queue_test.go",
+        "fault_test.go",
         "seccomp_notify_test.go",
         "shared_context_test.go",
         "stubfilter_amd64_test.go",
@@ -132,13 +148,11 @@ go_test(
         "systrap_unsafe_test.go",
     ],
     embed = [":systrap"],
-    # Stub processes unmap glibc's registered rseq area, so disable
-    # registration at process startup, as runsc does for the sentry.
-    env = {"GLIBC_TUNABLES": "glibc.pthread.rseq=0"},
     deps = [
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
         "//pkg/bpf",
+        "//pkg/cleanup",
         "//pkg/context",
         "//pkg/cpuid",
         "//pkg/hostarch",
