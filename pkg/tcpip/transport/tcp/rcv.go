@@ -54,8 +54,8 @@ type receiver struct {
 	// +checklocks:ep.mu
 	rcvWnd seqnum.Size
 
-	// prevBufUsed is the number of bytes buffered when the receive window
-	// was last advertised.
+	// prevBufUsed is the buffered byte count used by getSendParams to
+	// detect whether the application is keeping up with small segments.
 	//
 	// +checklocks:ep.mu
 	prevBufUsed int
@@ -227,6 +227,28 @@ func (r *receiver) currentWindow() (curWnd seqnum.Size) {
 		return 0
 	}
 	return r.RcvNxt.Size(r.RcvAcc)
+}
+
+// onReceiveBufferGrowth returns whether to send an immediate window update
+// after auto-tuning grows the receive buffer.
+//
+// +checklocks:r.ep.mu
+// +checklocks:r.ep.rcvQueueMu
+func (r *receiver) onReceiveBufferGrowth(size int) bool {
+	// A partial read can free space without advertising it. Check how much
+	// of the last advertised window remains after data received since then.
+	unacked := r.ep.snd.MaxSentAck.Size(r.RcvNxt)
+	remaining := int(r.rcvWnd) - int(unacked)
+	threshold := r.ep.windowACKThreshold(size)
+	if remaining >= threshold || int(r.ep.selectWindowLocked(size)) < threshold {
+		return false
+	}
+
+	// The buffer has grown, so use the current occupancy as the baseline
+	// for getSendParams. A short segment received since the last ACK
+	// should not suppress this window update.
+	r.prevBufUsed = r.ep.RcvBufUsed
+	return true
 }
 
 // getSendParams returns the parameters needed by the sender when building

@@ -350,6 +350,7 @@ func (sq *sndQueueInfo) CloneState(other *TCPSndBufState) {
 //
 // +checklocksalias:snd.ep.mu=mu
 // +checklocksalias:rcv.ep.mu=mu
+// +checklocksalias:rcv.ep.rcvQueueMu=rcvQueueMu
 // +checklocksalias:h.ep.mu=mu
 // +stateify savable
 type Endpoint struct {
@@ -1427,12 +1428,8 @@ func (e *Endpoint) ModerateRecvBuf(copied int) {
 		// acceptable window will shrink.
 		rcvBufSize := int(e.ops.GetReceiveBufferSize())
 		if rcvWnd > rcvBufSize {
-			availBefore := wndFromSpace(e.receiveBufferAvailableLocked(rcvBufSize))
 			e.ops.SetReceiveBufferSize(int64(rcvWnd), false /* notify */)
-			availAfter := wndFromSpace(e.receiveBufferAvailableLocked(rcvWnd))
-			if crossed, above := e.windowCrossedACKThresholdLocked(availAfter-availBefore, rcvBufSize); crossed && above {
-				sendNonZeroWindowUpdate = true
-			}
+			sendNonZeroWindowUpdate = e.EndpointState().connected() && e.rcv.onReceiveBufferGrowth(rcvWnd)
 		}
 
 		// We only update PrevCopiedBytes when we grow the buffer because in cases
@@ -1447,7 +1444,7 @@ func (e *Endpoint) ModerateRecvBuf(copied int) {
 
 	// Send the update after unlocking rcvQueueMu as sending a segment acquires
 	// the lock to calculate the window to be sent.
-	if e.EndpointState().connected() && sendNonZeroWindowUpdate {
+	if sendNonZeroWindowUpdate {
 		e.rcv.nonZeroWindow()
 	}
 }
@@ -1812,6 +1809,14 @@ func (e *Endpoint) selectWindow() (wnd seqnum.Size) {
 	return wnd
 }
 
+// windowACKThreshold returns the smaller of one MSS and half the window
+// available in an empty receive buffer.
+//
+// +checklocks:e.mu
+func (e *Endpoint) windowACKThreshold(rcvBufSize int) int {
+	return min(int(e.amss), wndFromSpace(rcvBufSize/2))
+}
+
 // windowCrossedACKThresholdLocked checks if the receive window to be announced
 // would be under aMSS or under the window derived from half receive buffer,
 // whichever smaller. This is useful as a receive side silly window syndrome
@@ -1834,13 +1839,7 @@ func (e *Endpoint) windowCrossedACKThresholdLocked(deltaBefore int, rcvBufSize i
 	if oldAvail < 0 {
 		oldAvail = 0
 	}
-	threshold := int(e.amss)
-	// rcvBufFraction is the inverse of the fraction of receive buffer size that
-	// is used to decide if the available buffer space is now above it.
-	const rcvBufFraction = 2
-	if wndThreshold := wndFromSpace(rcvBufSize / rcvBufFraction); threshold > wndThreshold {
-		threshold = wndThreshold
-	}
+	threshold := e.windowACKThreshold(rcvBufSize)
 
 	switch {
 	case oldAvail < threshold && newAvail >= threshold:

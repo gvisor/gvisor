@@ -494,3 +494,130 @@ func TestDelayedACKRestore(t *testing.T) {
 		})
 	}
 }
+
+// TestWindowGrowthNotification checks the ACK sent when receive buffer
+// auto-tuning opens enough space for the peer to send a full segment.
+func TestWindowGrowthNotification(t *testing.T) {
+	const mtu = 1500
+	const mss = mtu - header.IPv4MinimumSize - header.TCPMinimumSize
+	const initial, maxBuf = 32 << 10, 1 << 20
+	// Half the buffer is available for payload. Leave less than an MSS
+	// free, then optionally send the rest of the advertised window.
+	const almostFull = (initial / 2) / mss * mss
+	// With an odd size, free memory and the payload window may round
+	// differently. Leave exactly one byte less than an MSS after Read.
+	const odd = initial + 3
+	for _, tc := range []struct {
+		name    string
+		size    int
+		queued  int
+		fill    bool
+		unacked int
+		wantACK bool
+	}{
+		{name: "Open", size: initial, queued: mss},
+		// Read reaches one MSS locally without sending an ACK.
+		{name: "ReadReachesMSS", size: initial, queued: initial/2 - mss + 1, wantACK: true},
+		{name: "BelowMSS", size: initial, queued: almostFull, wantACK: true},
+		{name: "Closed", size: initial, queued: almostFull, fill: true, wantACK: true},
+		{name: "PendingACK", size: initial, queued: almostFull - mss, unacked: mss, wantACK: true},
+		{name: "SmallPendingACK", size: initial, queued: almostFull, unacked: 64, wantACK: true},
+		{name: "OneByteBelowMSS", size: odd, queued: odd/2 - mss + 2, wantACK: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			ctx := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: mtu, Clock: clock})
+			t.Cleanup(ctx.Cleanup)
+			sizes := tcpip.TCPReceiveBufferSizeRangeOption{Min: 1, Default: tc.size, Max: maxBuf}
+			if err := ctx.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &sizes); err != nil {
+				t.Fatal(err)
+			}
+			auto := tcpip.TCPModerateReceiveBufferOption(true)
+			if err := ctx.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &auto); err != nil {
+				t.Fatal(err)
+			}
+			ctx.WindowScale = uint8(tcp.FindWndScale(maxBuf))
+			peer := ctx.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{WS: 4})
+			c := &delayedAckContext{Context: ctx, t: t, clock: clock, peer: peer}
+
+			// Accumulate enough reads to grow the buffer on the next RTT.
+			for i := 0; i <= tc.size/2; i += mss {
+				clock.Advance(time.Millisecond)
+				c.send(mss)
+				c.read()
+				c.EP.ModerateRecvBuf(mss)
+			}
+			for left := tc.queued; left > 0; left -= mss {
+				clock.Advance(time.Millisecond)
+				c.send(min(left, mss))
+			}
+
+			// Flush any delayed ACK and take the last window seen by the peer.
+			lastWindow := func() int {
+				t.Helper()
+				clock.Advance(delayedAckTimeout)
+				window := -1
+				for b := c.GetPacketNonBlocking(); b != nil; b = c.GetPacketNonBlocking() {
+					h := header.TCP(header.IPv4(b.AsSlice()).Payload())
+					if h.AckNumber() == uint32(peer.NextSeqNum) {
+						window = int(h.WindowSize()) << c.RcvdWindowScale
+					}
+					b.Release()
+				}
+				if window < 0 {
+					t.Fatal("missing cumulative ACK before growth")
+				}
+				return window
+			}
+			before := lastWindow()
+			if before == 0 || (before-tc.unacked < mss) != tc.wantACK {
+				t.Fatalf("unexpected advertised window before growth: %d", before)
+			}
+			if tc.fill {
+				c.send(before)
+				before = lastWindow()
+				if before != 0 {
+					t.Fatalf("window = %d, want 0", before)
+				}
+			}
+			if tc.unacked != 0 {
+				c.send(tc.unacked)
+				c.checkNoPacket("expected the last segment to have a pending ACK")
+			}
+			if got := c.EP.SocketOptions().GetReceiveBufferSize(); got != int64(tc.size) {
+				t.Fatalf("receive buffer size = %d, want %d", got, tc.size)
+			}
+
+			// Read one byte without releasing the first queued segment.
+			res, err := c.EP.Read(&tcpip.LimitedWriter{W: io.Discard, N: 1}, tcpip.ReadOptions{})
+			if err != nil || res.Count != 1 {
+				t.Fatalf("Read = (%d, %v), want (1, nil)", res.Count, err)
+			}
+			c.checkNoPacket("read sent an ACK before auto-tuning")
+			c.EP.ModerateRecvBuf(res.Count)
+			size := c.EP.SocketOptions().GetReceiveBufferSize()
+			if size <= int64(tc.size) {
+				t.Fatalf("receive buffer did not grow: %d", size)
+			}
+			t.Logf("buffer grew from %d to %d with advertised window %d", tc.size, size, before)
+			if tc.wantACK {
+				b := c.GetPacketNonBlocking()
+				if b == nil {
+					t.Fatal("no window update after auto-tuning")
+				}
+				defer b.Release()
+				checker.IPv4(t, b, checker.TCP(
+					checker.TCPFlags(header.TCPFlagAck),
+					checker.TCPAckNum(uint32(peer.NextSeqNum)),
+				))
+				window := int(header.TCP(header.IPv4(b.AsSlice()).Payload()).WindowSize()) << c.RcvdWindowScale
+				t.Logf("updated window = %d", window)
+				if window < mss {
+					t.Errorf("window = %d, want at least %d", window, mss)
+				}
+			}
+			clock.Advance(time.Second)
+			c.checkNoPacket("extra ACK after auto-tuning")
+		})
+	}
+}
