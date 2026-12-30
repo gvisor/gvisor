@@ -77,18 +77,6 @@ excluded_targets=(
   -//test/syscalls:rseq_test_runsc_ptrace
   -//test/syscalls:rseq_test_runsc_systrap_directfs
   -//test/syscalls:rseq_test_runsc_systrap_shared
-
-  # TODO(https://github.com/gvisor/gvisor/pull/16507): Build the
-  # coverage binaries with rules_go. These archives currently pull
-  # in //tools:go_cover_toolchain, whose script needs host patch.
-  -//debian:gvisor-release-coverage-tar-bz2
-  -//debian:gvisor-release-coverage-tar-bz2_mtree
-  -//debian:gvisor-release-coverage-tar-zstd
-  -//debian:gvisor-release-coverage-tar-zstd_mtree
-  -//debian:gvisor-release-race-coverage-tar-bz2
-  -//debian:gvisor-release-race-coverage-tar-bz2_mtree
-  -//debian:gvisor-release-race-coverage-tar-zstd
-  -//debian:gvisor-release-race-coverage-tar-zstd_mtree
 )
 # Runtime failures are recorded in these invocations.
 # https://app.buildbuddy.io/invocation/4f37ba7f-72cd-42b2-9c06-23a75b18b9bc
