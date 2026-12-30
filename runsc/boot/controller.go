@@ -46,6 +46,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/stateipc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
+	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/procfs"
@@ -147,8 +148,10 @@ type containerManager struct {
 	// l is the loader that creates containers and sandboxes.
 	l *Loader
 
-	// restorer is set when the sandbox in being restored. It stores the state
-	// of all containers and perform all actions required by restore.
+	// restorer is set when the sandbox is being restored. It stores the state
+	// of all containers and performs all actions required by restore.
+	//
+	// +checklocks:l.mu
 	restorer *restorer
 }
 
@@ -368,7 +371,7 @@ func (cm *containerManager) PortForward(opts *sentryapi.PortForwardOpts, _ *stru
 // The container's current kernel is destroyed, a restore environment is
 // created, and the kernel is recreated with the restore state file. The
 // container then sends the signal to start.
-func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.RestoreReply) (retErr error) {
+func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.RestoreReply) error {
 	timer := starttime.Timer("Restore")
 	timer.Reached("cm.Restore RPC")
 	log.Debugf("containerManager.Restore")
@@ -378,19 +381,49 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 			cm.l.parkedFDs.setSocket(socket)
 		}
 	}
-	cm.l.mu.Lock()
-	cu := cleanup.Make(cm.l.mu.Unlock)
-	defer cu.Clean()
-
-	if cm.l.state != created {
-		return fmt.Errorf("cannot restore a container in state=%s", cm.l.state)
+	r, count, err := cm.initRestorer(o, timer)
+	if err != nil {
+		return err
 	}
-	defer func() {
-		if retErr != nil {
-			cu.Clean() // Release `cm.l.mu` as onRestoreFailed will acquire it.
-			cm.onRestoreFailed(fmt.Errorf("Restore failed: %w", retErr))
+
+	log.Infof("Restoring a total of %d containers", r.totalContainers)
+	log.Infof("Restored container 1 of %d", r.totalContainers)
+	if count == 1 {
+		r.mu.Lock()
+		err = r.restore(cm.l)
+		r.mu.Unlock()
+		if err != nil {
+			cm.onRestoreUnstartedFailed(fmt.Errorf("Restore failed: %w", err))
+			return err
 		}
-	}()
+		reply.KernelStarted = true
+	}
+	return nil
+}
+
+// +checklocksexclude:cm.l.mu
+func (cm *containerManager) initRestorer(o *sentryapi.RestoreOpts, timer *timing.Timer) (*restorer, int, error) {
+	cm.l.mu.Lock()
+	if cm.l.state != created {
+		state := cm.l.state
+		cm.l.mu.Unlock()
+		return nil, 0, fmt.Errorf("cannot restore a container in state=%s", state)
+	}
+	r, count, err := cm.initRestorerLocked(o, timer)
+	var transitioned bool
+	if err != nil {
+		transitioned = cm.onRestoreUnstartedFailedLocked(fmt.Errorf("Restore failed: %w", err))
+	}
+	cm.l.mu.Unlock()
+	if transitioned {
+		cm.l.lifecycleCPUs.releaseForRestore()
+		cm.l.restoreDone.Broadcast()
+	}
+	return r, count, err
+}
+
+// +checklocks:cm.l.mu
+func (cm *containerManager) initRestorerLocked(o *sentryapi.RestoreOpts, timer *timing.Timer) (*restorer, int, error) {
 	cm.l.lifecycleCPUs.holdForRestore()
 
 	// If filesystem restore files were donated to the loader during sandbox
@@ -398,9 +431,9 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	// checkpoint without split-fsrestore enabled is not supported.
 	if (cm.l.fsRestore != nil) != o.SplitFSRestore {
 		if o.SplitFSRestore {
-			return fmt.Errorf("split filesystem restore requested, but sandbox was created without filesystem restore files")
+			return nil, 0, fmt.Errorf("split filesystem restore requested, but sandbox was created without filesystem restore files")
 		}
-		return fmt.Errorf("filesystem restore files were donated during sandbox creation, but split filesystem restore was not requested")
+		return nil, 0, fmt.Errorf("filesystem restore files were donated during sandbox creation, but split filesystem restore was not requested")
 	}
 
 	readerCPUs := cm.l.lifecycleCPUs.num
@@ -411,7 +444,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	}
 	stateFile, pagesMetadata, pagesFile, err := getRestoreReaders(o, readerCPUs)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	defer func() {
 		if stateFile != nil {
@@ -426,16 +459,74 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	}()
 	timer.Reached("got restore readers")
 
-	cm.restorer = &restorer{
+	r := &restorer{
 		cm:         cm,
 		background: o.Background,
 		timer:      timer,
 	}
+	rCu := cleanup.Make(func() {
+		if r.stateFile != nil {
+			_ = r.stateFile.Close()
+		}
+		if r.deviceFile != nil {
+			_ = r.deviceFile.Close()
+		}
+		if r.mainMF != nil && r.asyncMFLoader == nil {
+			r.mainMF.Destroy()
+		}
+	})
+	defer rCu.Clean()
+
+	r.stateFile, r.metadata, err = state.NewStatefileReader(stateFile /* transfers ownership on success */, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("creating statefile reader: %w", err)
+	}
+	stateFile = nil
+	timer.Reached("created statefile reader")
+
+	countStr, ok := r.metadata[ContainerCountKey]
+	if !ok {
+		return nil, 0, errors.New("container count not present in state file")
+	}
+	count, err := strconv.Atoi(countStr)
+	if err != nil {
+		return nil, 0, fmt.Errorf("invalid container count: %w", err)
+	}
+	if count < 1 {
+		return nil, 0, fmt.Errorf("invalid container count value: %v", count)
+	}
+	r.totalContainers = count
+
+	containerSpecs, ok := r.metadata[ContainerSpecsKey]
+	if !ok {
+		return nil, 0, fmt.Errorf("container specs not found in metadata during restore")
+	}
+	specs, err := specutils.GetSpecsFromString(containerSpecs)
+	if err != nil {
+		return nil, 0, err
+	}
+	r.checkpointedSpecs = specs
+
+	checkpointVersion := r.metadata[VersionKey]
+	currentVersion := version.Version()
+	if checkpointVersion != currentVersion {
+		return nil, 0, fmt.Errorf("runsc version does not match across checkpoint restore, checkpoint: %v current: %v", checkpointVersion, currentVersion)
+	}
+	if saved := r.metadata[noRootContainerKey] == "true"; saved != cm.l.noRootContainer.enabled {
+		return nil, 0, fmt.Errorf("checkpoint taken with no-root-container=%t cannot be restored with no-root-container=%t", saved, cm.l.noRootContainer.enabled)
+	}
+
+	if o.HaveDeviceFile {
+		r.deviceFile, err = popRestoreFD(o)
+		if err != nil {
+			return nil, 0, err
+		}
+	}
 
 	// Create the main MemoryFile.
-	cm.restorer.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
+	r.mainMF, err = createMemoryFile(cm.l.root.conf.AppHugePages, cm.l.hostTHP)
 	if err != nil {
-		return fmt.Errorf("creating memory file: %v", err)
+		return nil, 0, fmt.Errorf("creating memory file: %v", err)
 	}
 	timer.Reached("created MemoryFile")
 
@@ -443,69 +534,29 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		// This immediately starts loading the main MemoryFile asynchronously.
 		// For background restore, throttle page loading until the kernel is
 		// restored, so that restore does not wait behind page reads.
-		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, cm.restorer.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: o.Background}) // transfers ownership
+		r.asyncMFLoader = kernel.NewAsyncMFLoader(pagesMetadata, pagesFile, r.mainMF, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{Throttled: o.Background}) // transfers ownership
 		pagesMetadata = nil
 		pagesFile = nil
 		timer.Reached("created async MF loader")
 	}
 
-	cm.restorer.stateFile, cm.restorer.metadata, err = state.NewStatefileReader(stateFile /* transfers ownership on success */, nil)
-	if err != nil {
-		return fmt.Errorf("creating statefile reader: %w", err)
-	}
-	stateFile = nil
-	timer.Reached("created statefile reader")
-
-	cm.l.state = restoringUnstarted
-
-	// Release `cm.l.mu`.
-	cu.Clean()
-
-	if o.HaveDeviceFile {
-		cm.restorer.deviceFile, err = popRestoreFD(o)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Pause the kernel while we build a new one.
+	// Pause the kernel while we build a new one. This must happen before
+	// publishing restoringUnstarted so a concurrent RestoreSubcontainer cannot
+	// trigger r.restore() and release cm.l.k while Pause() is running.
 	cm.l.k.Pause()
 
-	countStr, ok := cm.restorer.metadata[ContainerCountKey]
-	if !ok {
-		return errors.New("container count not present in state file")
-	}
-	count, err := strconv.Atoi(countStr)
-	if err != nil {
-		return fmt.Errorf("invalid container count: %w", err)
-	}
-	if count < 1 {
-		return fmt.Errorf("invalid container count value: %v", count)
-	}
-	cm.restorer.totalContainers = count
-	log.Infof("Restoring a total of %d containers", cm.restorer.totalContainers)
-
-	containerSpecs, ok := cm.restorer.metadata[ContainerSpecsKey]
-	if !ok {
-		return fmt.Errorf("container specs not found in metadata during restore")
-	}
-	specs, err := specutils.GetSpecsFromString(containerSpecs)
-	if err != nil {
-		return err
-	}
-	cm.restorer.checkpointedSpecs = specs
-
-	checkpointVersion := cm.restorer.metadata[VersionKey]
-	currentVersion := version.Version()
-	if checkpointVersion != currentVersion {
-		return fmt.Errorf("runsc version does not match across checkpoint restore, checkpoint: %v current: %v", checkpointVersion, currentVersion)
-	}
-	if saved := cm.restorer.metadata[noRootContainerKey] == "true"; saved != cm.l.noRootContainer.enabled {
-		return fmt.Errorf("checkpoint taken with no-root-container=%t cannot be restored with no-root-container=%t", saved, cm.l.noRootContainer.enabled)
-	}
+	// Reserve the root container slot before publishing cm.restorer and
+	// restoringUnstarted so a concurrent RestoreSubcontainer cannot take it.
+	// r has not escaped yet, so assigning containers without r.mu avoids
+	// introducing a cm.l.mu -> r.mu lock edge.
+	r.containers = []*containerInfo{&cm.l.root} // +checklocksignore
 	timer.Reached("restorer initialized")
-	reply.KernelStarted, err = cm.restorer.restoreContainerInfo(cm.l, &cm.l.root)
-	return err
+	r.timer.Reached(fmt.Sprintf("restore cont 1/%d", r.totalContainers))
+
+	rCu.Release()
+	cm.restorer = r
+	cm.l.state = restoringUnstarted
+	return r, count, nil
 }
 
 // popRestoreFile removes the first file from `o.Files` and returns it.
@@ -627,41 +678,73 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 	return stateFile, pagesMetadata, pagesFile, nil
 }
 
+// onRestoreFailed marks a started restore (restoringStarted) as failed.
+//
+// +checklocksexclude:cm.l.mu
 func (cm *containerManager) onRestoreFailed(err error) {
-	cm.l.lifecycleCPUs.releaseForRestore()
 	cm.l.mu.Lock()
+	if cm.l.state != restoringStarted {
+		cm.l.mu.Unlock()
+		return
+	}
 	cm.l.state = restoreFailed
 	cm.l.restoreErr = err
-	cm.l.mu.Unlock()
-	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
+	cm.l.mu.Unlock()
+	cm.l.lifecycleCPUs.releaseForRestore()
+	cm.l.restoreDone.Broadcast()
 }
 
+// onRestoreUnstartedFailed marks an unstarted restore (created or
+// restoringUnstarted) as failed. It releases lifecycleCPUs after unlocking
+// cm.l.mu to keep the critical section short.
+//
+// +checklocksexclude:cm.l.mu
+func (cm *containerManager) onRestoreUnstartedFailed(err error) {
+	cm.l.mu.Lock()
+	transitioned := cm.onRestoreUnstartedFailedLocked(err)
+	cm.l.mu.Unlock()
+	if transitioned {
+		cm.l.lifecycleCPUs.releaseForRestore()
+		cm.l.restoreDone.Broadcast()
+	}
+}
+
+// +checklocks:cm.l.mu
+func (cm *containerManager) onRestoreUnstartedFailedLocked(err error) bool {
+	if cm.l.state != created && cm.l.state != restoringUnstarted {
+		return false
+	}
+	cm.l.state = restoreFailed
+	cm.l.restoreErr = err
+	cm.restorer = nil
+	return true
+}
+
+// onRestoreDone marks a started restore (restoringStarted) as complete.
+//
+// +checklocksexclude:cm.l.mu
 func (cm *containerManager) onRestoreDone(s sentryapi.Savings) {
 	cm.l.mu.Lock()
+	if cm.l.state != restoringStarted {
+		cm.l.mu.Unlock()
+		return
+	}
 	cm.l.state = restored
 	cm.l.savings = s
+	cm.restorer = nil
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
-	cm.restorer = nil
 	cm.l.releaseStartupHeapWhenIdle()
 }
 
-func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply *sentryapi.RestoreReply) (retErr error) {
-	log.Debugf("containerManager.RestoreSubcontainer, cid: %s, args: %+v", args.CID, args)
-	cm.l.mu.Lock()
-	state := cm.l.state
-	cm.l.mu.Unlock()
-	if state != restoringUnstarted {
-		return fmt.Errorf("sandbox is not being restored, cannot restore subcontainer: state=%s", state)
+func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply *sentryapi.RestoreReply) error {
+	// Validate arguments before checking restore state so a malformed RPC
+	// cannot affect an in-progress restore.
+	if args == nil {
+		return errors.New("start missing arguments")
 	}
-	defer func() {
-		if retErr != nil {
-			cm.onRestoreFailed(fmt.Errorf("RestoreSubcontainer failed: %w", retErr))
-		}
-	}()
-
-	// Validate arguments.
+	log.Debugf("containerManager.RestoreSubcontainer, cid: %s, args: %+v", args.CID, args)
 	if args.Spec == nil {
 		return errors.New("start arguments missing spec")
 	}
@@ -686,8 +769,19 @@ func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply
 		return fmt.Errorf("restore arguments must contain at least %d FDs, but only got %d", expectedFDs, len(args.Files))
 	}
 
+	cm.l.mu.Lock()
+	state := cm.l.state
+	r := cm.restorer
+	cm.l.mu.Unlock()
+	if state != restoringUnstarted || r == nil {
+		return fmt.Errorf("sandbox is not being restored, cannot restore subcontainer: state=%s", state)
+	}
+
 	// All validation passed, logs the spec for debugging.
 	specutils.LogSpecDebug(args.Spec, args.Conf.OCISeccomp)
+
+	var fdCu cleanup.Cleanup
+	defer fdCu.Clean()
 
 	goferFiles := args.Files
 	var stdios []*fd.FD
@@ -699,6 +793,9 @@ func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply
 		if err != nil {
 			return fmt.Errorf("error dup'ing stdio files: %w", err)
 		}
+		for _, f := range stdios {
+			fdCu.Add(func() { _ = f.Close() })
+		}
 		goferFiles = goferFiles[3:]
 	}
 
@@ -708,6 +805,7 @@ func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply
 		if err != nil {
 			return fmt.Errorf("error dup'ing overlay filestore file: %w", err)
 		}
+		fdCu.Add(func() { _ = overlayFilestoreFD.Close() })
 		goferFilestoreFDs = append(goferFilestoreFDs, overlayFilestoreFD)
 	}
 	goferFiles = goferFiles[args.NumGoferFilestoreFDs:]
@@ -719,6 +817,7 @@ func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply
 		if err != nil {
 			return fmt.Errorf("error dup'ing dev gofer file: %w", err)
 		}
+		fdCu.Add(func() { _ = devGoferFD.Close() })
 		goferFiles = goferFiles[1:]
 	}
 
@@ -726,12 +825,16 @@ func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply
 	if err != nil {
 		return fmt.Errorf("error dup'ing gofer files: %w", err)
 	}
+	for _, f := range goferFDs {
+		fdCu.Add(func() { _ = f.Close() })
+	}
 
-	reply.KernelStarted, err = cm.restorer.restoreSubcontainer(args.Spec, args.Conf, cm.l, args.CID, stdios, goferFDs, goferFilestoreFDs, devGoferFD, args.GoferMountConfs)
+	reply.KernelStarted, err = r.restoreSubcontainer(args.Spec, args.Conf, cm.l, args.CID, stdios, goferFDs, goferFilestoreFDs, devGoferFD, args.GoferMountConfs)
 	if err != nil {
 		log.Debugf("containerManager.RestoreSubcontainer failed, cid: %s, args: %+v, err: %v", args.CID, args, err)
 		return err
 	}
+	fdCu.Release()
 	log.Debugf("Container restored, cid: %s", args.CID)
 	return nil
 }

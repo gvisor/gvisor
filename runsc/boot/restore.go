@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"math/bits"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	time2 "time"
@@ -230,6 +229,7 @@ func newProcInternalData(conf *config.Config, spec *specs.Spec, containerName st
 // all containers and triggers the full sandbox restore after the last
 // container is restored.
 type restorer struct {
+	// Lock order: mu is taken before Loader.mu.
 	mu sync.Mutex
 
 	// totalContainers is the number of containers expected to be restored in
@@ -238,6 +238,8 @@ type restorer struct {
 	totalContainers int
 
 	// containers is the list of containers restored so far.
+	//
+	// +checklocks:mu
 	containers []*containerInfo
 
 	// stateFile is a reader for the statefile.
@@ -285,7 +287,18 @@ type restorer struct {
 // restoreSubcontainer restores a subcontainer.
 // It returns whether this started the kernel.
 func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
-	containerName := r.registerContainer(l, spec, cid)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if len(r.containers) >= r.totalContainers {
+		return false, fmt.Errorf("all %d containers already restored", r.totalContainers)
+	}
+
+	containerName, err := r.registerContainerLocked(l, spec, cid)
+	if err != nil {
+		return false, err
+	}
+
 	info := &containerInfo{
 		cid:               cid,
 		containerName:     containerName,
@@ -297,51 +310,6 @@ func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l 
 		goferFilestoreFDs: goferFilestoreFDs,
 		goferMountConfs:   goferMountConfs,
 	}
-	return r.restoreContainerInfo(l, info)
-}
-
-// registerContainer registers container cid. A container without a name gets
-// the lowest unnamed container name in the checkpoint that is not yet taken.
-//
-// +checklocksexclude:l.mu
-func (r *restorer) registerContainer(l *Loader, spec *specs.Spec, cid string) string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if specutils.ContainerName(spec) != "" {
-		return l.registerContainerLocked(spec, cid)
-	}
-	var free []int
-	for name := range r.checkpointedSpecs {
-		if n, ok := unnamedContainerNumber(name); ok {
-			if _, taken := l.containerIDs[name]; !taken {
-				free = append(free, n)
-			}
-		}
-	}
-	if len(free) == 0 {
-		return l.registerContainerLocked(spec, cid)
-	}
-	containerName := unnamedContainerPrefix + strconv.Itoa(slices.Min(free))
-	l.registerContainerNameLocked(spec, cid, containerName)
-	return containerName
-}
-
-// restoreContainerInfo restores a container.
-// It returns whether this started the kernel.
-func (r *restorer) restoreContainerInfo(l *Loader, info *containerInfo) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	for _, container := range r.containers {
-		if container.containerName == info.containerName {
-			return false, fmt.Errorf("container %q already restored", info.containerName)
-		}
-		if container.cid == info.cid {
-			return false, fmt.Errorf("container CID %q already belongs to container %q", info.cid, container.containerName)
-		}
-	}
-
 	r.containers = append(r.containers, info)
 
 	if log.IsLogging(log.Debug) {
@@ -353,15 +321,62 @@ func (r *restorer) restoreContainerInfo(l *Loader, info *containerInfo) (bool, e
 	r.timer.Reached(fmt.Sprintf("restore cont %d/%d", len(r.containers), r.totalContainers))
 
 	// Non-container-specific restore work:
-
 	if len(r.containers) == r.totalContainers {
-		// Trigger the restore if this is the last container.
+		// Trigger the restore if this is the last container. Record failure
+		// before releasing r.mu so restoreFailed is visible before any blocked
+		// RestoreSubcontainer wakes up.
 		if err := r.restore(l); err != nil {
+			r.cm.onRestoreUnstartedFailed(fmt.Errorf("RestoreSubcontainer failed: %w", err))
 			return false, err
 		}
 		return true, nil
 	}
 	return false, nil
+}
+
+// registerContainerLocked validates restore state, checks for duplicate
+// container name or CID, and registers container cid under l.mu. A container
+// without a name gets the lowest unnamed container name in the checkpoint that
+// is not yet taken.
+//
+// +checklocks:r.mu
+// +checklocksexclude:l.mu
+func (r *restorer) registerContainerLocked(l *Loader, spec *specs.Spec, cid string) (string, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.state != restoringUnstarted {
+		return "", fmt.Errorf("sandbox is not being restored, cannot restore subcontainer: state=%s", l.state)
+	}
+
+	containerName := specutils.ContainerName(spec)
+	if containerName == "" {
+		minFree := -1
+		for name := range r.checkpointedSpecs {
+			if n, ok := unnamedContainerNumber(name); ok {
+				if _, taken := l.containerIDs[name]; !taken && (minFree < 0 || n < minFree) {
+					minFree = n
+				}
+			}
+		}
+		if minFree >= 0 {
+			containerName = unnamedContainerPrefix + strconv.Itoa(minFree)
+		} else {
+			containerName = unnamedContainerPrefix + strconv.Itoa(l.nextUnnamed)
+		}
+	}
+
+	for _, container := range r.containers {
+		if container.containerName == containerName {
+			return "", fmt.Errorf("container %q already restored", containerName)
+		}
+		if container.cid == cid {
+			return "", fmt.Errorf("container CID %q already belongs to container %q", cid, container.containerName)
+		}
+	}
+
+	l.registerContainerNameLocked(spec, cid, containerName)
+	return containerName, nil
 }
 
 type restoreMounts struct {
@@ -375,6 +390,8 @@ func (r *restoreMounts) String() string {
 	return fmt.Sprintf("fdmap: %#v, mfmap: %v, fsCheckpointedMfs: %v", r.fdmap, r.mfmap, r.fsCheckpointedMfs)
 }
 
+// +checklocks:r.mu
+// +checklocksexclude:l.mu
 func (r *restorer) restore(l *Loader) error {
 	log.Infof("Starting to restore %d containers", len(r.containers))
 
@@ -476,6 +493,9 @@ func (r *restorer) restore(l *Loader) error {
 		l.mu.Unlock()
 	})
 	defer cu.Clean()
+	if l.state != restoringUnstarted {
+		return fmt.Errorf("sandbox is not being restored: state=%s", l.state)
+	}
 	if err := l.installSeccompFilters(hostFS); err != nil {
 		return err
 	}
