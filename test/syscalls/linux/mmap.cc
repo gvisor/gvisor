@@ -1060,6 +1060,8 @@ TEST_F(MMapFileTest, Read) {
 
   EXPECT_THAT(reinterpret_cast<char*>(addr),
               EqualsMemory(std::string(kFileContents)));
+  EXPECT_THAT(reinterpret_cast<char*>(addr + len),
+              EqualsMemory(std::string(kPageSize - len, '\0')));
 }
 
 // Map at an offset.
