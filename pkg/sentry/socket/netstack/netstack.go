@@ -555,6 +555,14 @@ func (s *sock) Epollable() bool {
 	return true
 }
 
+// ConnectionID implements vfs.ConnectionFileDescription.
+func (s *sock) ConnectionID() uint32 {
+	if ep, ok := s.Endpoint.(*tcp.Endpoint); ok {
+		return ep.ConnectionID()
+	}
+	return 0
+}
+
 // Read implements vfs.FileDescriptionImpl.
 //
 // +checklocksexclude:s.readMu
@@ -569,7 +577,7 @@ func (s *sock) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOp
 	if dst.NumBytes() == 0 {
 		return 0, nil
 	}
-	n, _, _, _, _, err := s.nonBlockingRead(ctx, dst, false, false, false)
+	n, _, _, _, _, err := s.nonBlockingRead(ctx, dst, false, false, false, opts.ConnectionID)
 	if err == syserr.ErrWouldBlock {
 		return int64(n), linuxerr.ErrWouldBlock
 	}
@@ -595,7 +603,7 @@ func (s *sock) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Write
 	case *tcp.Endpoint:
 		s.mu.Lock()
 		s.readWriter.Init(ctx, src)
-		n, err = s.Endpoint.Write(&s.readWriter, tcpip.WriteOptions{})
+		n, err = s.Endpoint.Write(&s.readWriter, tcpip.WriteOptions{ConnectionID: opts.ConnectionID})
 		s.mu.Unlock()
 	default:
 		n, err = s.Endpoint.Write(src.Reader(ctx), tcpip.WriteOptions{})
@@ -862,8 +870,10 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 	}
 	addr = s.mapFamily(addr, family)
 
-	// Always return right away in the non-blocking case.
-	if !blocking {
+	// Always return right away in the non-blocking case. Only TCP connects in
+	// the background.
+	ep, ok := s.Endpoint.(*tcp.Endpoint)
+	if !ok || !blocking {
 		return syserr.TranslateNetstackError(s.Endpoint.Connect(addr))
 	}
 
@@ -873,27 +883,34 @@ func (s *sock) Connect(t *kernel.Task, sockaddr []byte, blocking bool) *syserr.E
 	s.EventRegister(&e)
 	defer s.EventUnregister(&e)
 
-	switch err := s.Endpoint.Connect(addr); err.(type) {
+	attempt, connectErr := ep.ConnectAttempt(addr)
+	switch connectErr.(type) {
 	case *tcpip.ErrConnectStarted, *tcpip.ErrAlreadyConnecting:
 	case *tcpip.ErrNoPortAvailable:
-		if (s.family == unix.AF_INET || s.family == unix.AF_INET6) && s.skType == linux.SOCK_STREAM {
-			// TCP unlike UDP returns EADDRNOTAVAIL when it can't
-			// find an available local ephemeral port.
-			return syserr.ErrAddressNotAvailable
-		}
-		return syserr.TranslateNetstackError(err)
+		// TCP unlike UDP returns EADDRNOTAVAIL when it can't find an available
+		// local ephemeral port.
+		return syserr.ErrAddressNotAvailable
 	default:
-		return syserr.TranslateNetstackError(err)
+		return syserr.TranslateNetstackError(connectErr)
 	}
 
 	// It's pending, so we have to wait for a notification, and fetch the
 	// result once the wait completes.
-	if err := t.Block(ch); err != nil {
-		return syserr.FromError(err)
-	}
+	for {
+		if err := t.Block(ch); err != nil {
+			return syserr.FromError(err)
+		}
 
-	// Call Connect() again after blocking to find connect's result.
-	return syserr.TranslateNetstackError(s.Endpoint.Connect(addr))
+		// Another task may have disconnected the socket, and connected it again,
+		// so ask for the result of this attempt.
+		err := ep.ConnectResult(attempt, addr)
+		if _, ok := err.(*tcpip.ErrAlreadyConnecting); !ok {
+			return syserr.TranslateNetstackError(err)
+		}
+
+		// The notification was for something else, such as a disconnect between
+		// EventRegister and ConnectAttempt. This attempt is still pending.
+	}
 }
 
 // Bind implements the linux syscall bind(2) for sockets backed by
@@ -3174,13 +3191,14 @@ func toLinuxPacketType(pktType tcpip.PacketType) uint8 {
 //
 // +checklocksexclude:s.readMu
 // +checklocksexclude:s.mu
-func (s *sock) nonBlockingRead(ctx context.Context, dst usermem.IOSequence, peek, trunc, senderRequested bool) (int, int, linux.SockAddr, uint32, socket.ControlMessages, *syserr.Error) {
+func (s *sock) nonBlockingRead(ctx context.Context, dst usermem.IOSequence, peek, trunc, senderRequested bool, connectionID uint32) (int, int, linux.SockAddr, uint32, socket.ControlMessages, *syserr.Error) {
 	isPacket := s.isPacketBased()
 
 	readOptions := tcpip.ReadOptions{
 		Peek:               peek,
 		NeedRemoteAddr:     senderRequested,
 		NeedLinkPacketInfo: isPacket,
+		ConnectionID:       connectionID,
 	}
 
 	// TCP sockets discard the data if MSG_TRUNC is set.
@@ -3396,7 +3414,8 @@ func (s *sock) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDe
 		// Stream sockets ignore the sender address.
 		senderRequested = false
 	}
-	n, msgFlags, senderAddr, senderAddrLen, controlMessages, err = s.nonBlockingRead(t, dst, peek, trunc, senderRequested)
+	connectionID := s.ConnectionID()
+	n, msgFlags, senderAddr, senderAddrLen, controlMessages, err = s.nonBlockingRead(t, dst, peek, trunc, senderRequested, connectionID)
 
 	if s.isPacketBased() && err == syserr.ErrClosedForReceive && flags&linux.MSG_DONTWAIT != 0 {
 		// In this situation we should return EAGAIN.
@@ -3423,7 +3442,7 @@ func (s *sock) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, haveDe
 
 	for {
 		var rn int
-		rn, msgFlags, senderAddr, senderAddrLen, controlMessages, err = s.nonBlockingRead(t, dst, peek, trunc, senderRequested)
+		rn, msgFlags, senderAddr, senderAddrLen, controlMessages, err = s.nonBlockingRead(t, dst, peek, trunc, senderRequested, connectionID)
 		n += rn
 		if err != nil && err != syserr.ErrWouldBlock {
 			// Always stop on errors other than would block as we generally
@@ -3479,6 +3498,7 @@ func (s *sock) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags 
 		More:            flags&linux.MSG_MORE != 0,
 		EndOfRecord:     flags&linux.MSG_EOR != 0,
 		ControlMessages: s.linuxToNetstackControlMessages(controlMessages),
+		ConnectionID:    s.ConnectionID(),
 	}
 
 	r := src.Reader(t)

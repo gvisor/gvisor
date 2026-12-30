@@ -723,6 +723,24 @@ func (fd *FileDescription) Epollable() bool {
 	return fd.impl.Epollable()
 }
 
+// ConnectionFileDescription is implemented by the FileDescriptionImpls of
+// sockets that can be connected again, to another peer.
+type ConnectionFileDescription interface {
+	// ConnectionID returns an ID that changes when the socket is disconnected.
+	// It is zero if the socket has no ID.
+	ConnectionID() uint32
+}
+
+// ConnectionID returns the ID of the current connection of fd, or zero. An
+// operation that blocks gets it once and passes it to each Read or Write, so
+// that it does not go on with a later connection.
+func (fd *FileDescription) ConnectionID() uint32 {
+	if c, ok := fd.impl.(ConnectionFileDescription); ok {
+		return c.ConnectionID()
+	}
+	return 0
+}
+
 // PRead reads from the file represented by fd into dst, starting at the given
 // offset, and returns the number of bytes read. PRead is permitted to return
 // partial reads with a nil error.

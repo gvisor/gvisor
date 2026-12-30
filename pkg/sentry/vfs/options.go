@@ -174,6 +174,10 @@ type OpenOptions struct {
 type ReadOptions struct {
 	// Flags contains flags as specified for preadv2(2).
 	Flags uint32
+
+	// ConnectionID is the FileDescription.ConnectionID when the operation
+	// started, or zero. The read fails if the file has another ID.
+	ConnectionID uint32
 }
 
 // RenameOptions contains options to VirtualFilesystem.RenameAt() and
@@ -309,4 +313,8 @@ type UmountOptions struct {
 type WriteOptions struct {
 	// Flags contains flags as specified for pwritev2(2).
 	Flags uint32
+
+	// ConnectionID is the FileDescription.ConnectionID when the operation
+	// started, or zero. The write fails if the file has another ID.
+	ConnectionID uint32
 }

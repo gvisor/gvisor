@@ -486,6 +486,10 @@ type ReadOptions struct {
 	// NeedRecvdExperimentOption indicates whether to return the experiment
 	// option value from the last received packet, if supported.
 	NeedReceivedExperimentOption bool
+
+	// ConnectionID, if not zero, makes the read fail if the endpoint was
+	// disconnected after it had this ID. Only TCP endpoints have an ID.
+	ConnectionID uint32
 }
 
 // ReadResult represents result for a successful Endpoint.Read.
@@ -700,6 +704,10 @@ type WriteOptions struct {
 
 	// ControlMessages contains optional overrides used when writing a packet.
 	ControlMessages SendableControlMessages
+
+	// ConnectionID, if not zero, makes the write fail if the endpoint was
+	// disconnected after it had this ID. Only TCP endpoints have an ID.
+	ConnectionID uint32
 }
 
 // SockOptInt represents socket options which values have the int type.

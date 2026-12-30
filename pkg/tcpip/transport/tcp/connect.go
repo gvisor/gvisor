@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"slices"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/sync"
@@ -148,8 +149,8 @@ func (e *Endpoint) handleTimer(f func() tcpip.Error) {
 		e.lastErrorMu.Unlock()
 		e.cleanupFailedOpenLocked()
 		e.setEndpointState(StateError)
-		e.mu.Unlock()
 		e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+		e.mu.Unlock()
 		return
 	}
 	processor := e.protocol.dispatcher.selectProcessor(e.ID)
@@ -543,7 +544,7 @@ func (h *handshake) handleSegment(s *segment) tcpip.Error {
 // +checklocksexclude:h.ep.pendingProcessingMu
 func (h *handshake) processSegments() tcpip.Error {
 	for i := 0; i < maxSegmentsPerWake; i++ {
-		s := h.ep.segmentQueue.dequeue()
+		s := h.ep.dequeueSegmentLocked()
 		if s == nil {
 			return nil
 		}
@@ -614,8 +615,9 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
 	// If the endpoint has already transition out of a connecting state due
 	// to say an error (e.g) peer send RST or an ICMP error. Then just
 	// return. Any required cleanup should have been done when the RST/error
-	// was handled.
-	if !e.EndpointState().connecting() {
+	// was handled. The endpoint may also have been disconnected, and may
+	// already have started another handshake.
+	if !e.EndpointState().connecting() || e.h != h {
 		return nil
 	}
 
@@ -1112,34 +1114,7 @@ func (e *Endpoint) resetConnectionLocked(err tcpip.Error) {
 	switch err.(type) {
 	case *tcpip.ErrConnectionReset, *tcpip.ErrTimeout:
 	default:
-		// The exact sequence number to be used for the RST is the same as the
-		// one used by Linux. We need to handle the case of window being shrunk
-		// which can cause sndNxt to be outside the acceptable window on the
-		// receiver.
-		//
-		// See: https://www.snellman.net/blog/archive/2016-02-01-tcp-rst/ for more
-		// information.
-		//
-		// e.snd and e.rcv may be nil if the endpoint is in a handshake
-		// state (e.g. SynSent) where the sender and receiver have not
-		// yet been initialized. Per Linux behavior, use a sequence
-		// number of zero when no ACK has been received (snd is nil),
-		// and a receive window of zero when rcv is nil since the
-		// connection will be immediately terminated.
-		var resetSeqNum seqnum.Value
-		var ackNum seqnum.Value
-		if e.snd != nil {
-			sndWndEnd := e.snd.SndUna.Add(e.snd.SndWnd)
-			resetSeqNum = sndWndEnd
-			if !sndWndEnd.LessThan(e.snd.SndNxt) || e.snd.SndNxt.Size(sndWndEnd) < (1<<e.snd.SndWndScale) {
-				resetSeqNum = e.snd.SndNxt
-			}
-		}
-		if e.rcv != nil {
-			ackNum = e.rcv.RcvNxt
-		}
-		const flags = header.TCPFlagAck | header.TCPFlagRst
-		e.sendEmptyRaw(flags, resetSeqNum, ackNum, 0, e.currentSACKBlocks(flags))
+		e.sendResetLocked()
 	}
 	// Don't purge read queues here. If there's buffered data, it's still allowed
 	// to be read.
@@ -1147,6 +1122,45 @@ func (e *Endpoint) resetConnectionLocked(err tcpip.Error) {
 	e.purgePendingRcvQueue()
 	e.cleanupLocked()
 	e.setEndpointState(StateError)
+}
+
+// sendResetLocked sends a RST to the peer.
+// +checklocks:e.mu
+func (e *Endpoint) sendResetLocked() {
+	// The exact sequence number to be used for the RST is the same as the
+	// one used by Linux. We need to handle the case of window being shrunk
+	// which can cause sndNxt to be outside the acceptable window on the
+	// receiver.
+	//
+	// See: https://www.snellman.net/blog/archive/2016-02-01-tcp-rst/ for more
+	// information.
+	//
+	// e.snd and e.rcv may be nil if the endpoint is in a handshake
+	// state (e.g. SynSent) where the sender and receiver have not
+	// yet been initialized. Per Linux behavior, use a sequence
+	// number of zero when no ACK has been received (snd is nil),
+	// and a receive window of zero when rcv is nil since the
+	// connection will be immediately terminated.
+	var resetSeqNum seqnum.Value
+	var ackNum seqnum.Value
+	if e.snd != nil {
+		sndWndEnd := e.snd.SndUna.Add(e.snd.SndWnd)
+		resetSeqNum = sndWndEnd
+		if !sndWndEnd.LessThan(e.snd.SndNxt) || e.snd.SndNxt.Size(sndWndEnd) < (1<<e.snd.SndWndScale) {
+			resetSeqNum = e.snd.SndNxt
+		}
+	}
+	if e.rcv != nil {
+		ackNum = e.rcv.RcvNxt
+	}
+	if e.EndpointState() == StateSynRecv && e.h != nil && e.h.active {
+		// The peer opened the connection at the same time, so it already has our
+		// SYN. It ignores a RST that has another sequence number.
+		resetSeqNum = e.h.iss + 1
+		ackNum = e.h.ackNum
+	}
+	const flags = header.TCPFlagAck | header.TCPFlagRst
+	e.sendEmptyRaw(flags, resetSeqNum, ackNum, 0, e.currentSACKBlocks(flags))
 }
 
 // transitionToStateCloseLocked ensures that the endpoint is
@@ -1172,19 +1186,13 @@ func (e *Endpoint) transitionToStateCloseLocked() {
 
 // tryDeliverSegmentFromClosedEndpoint attempts to deliver the parsed
 // segment to any other endpoint other than the current one. This is called
-// only when the endpoint is in StateClose and we want to deliver the segment
-// to any other listening endpoint. We reply with RST if we cannot find one.
+// only when the endpoint does not receive segments and we want to deliver the
+// segment to any other listening endpoint. We reply with RST if we cannot find
+// one.
 func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
-	ep := e.stack.FindTransportEndpoint(e.NetProto, e.TransProto, e.TransportEndpointInfo.ID, s.pkt.NICID)
-	if ep == nil && e.NetProto == header.IPv6ProtocolNumber && e.TransportEndpointInfo.ID.Local.Addr().Unmap().Is4() {
-		// Dual-stack socket, try IPv4.
-		ep = e.stack.FindTransportEndpoint(
-			header.IPv4ProtocolNumber,
-			e.TransProto,
-			e.TransportEndpointInfo.ID,
-			s.pkt.NICID,
-		)
-	}
+	// Use the network protocol of the packet, as for a new packet. It can differ
+	// from e.NetProto, because e can be a dual-stack socket.
+	ep := e.stack.FindTransportEndpoint(s.pkt.NetworkProtocolNumber, e.TransProto, s.id, s.pkt.NICID)
 	if ep == nil {
 		if !s.flags.Contains(header.TCPFlagRst) {
 			replyWithReset(e.stack, s, stack.DefaultTOS, tcpip.UseDefaultIPv4TTL, tcpip.UseDefaultIPv6HopLimit)
@@ -1201,9 +1209,50 @@ func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
 	}
 }
 
+// dequeueSegmentLocked returns the next inbound segment for the current ID of
+// the endpoint. Another endpoint can still pass on a segment that it matched to
+// this endpoint before a disconnect. Such a segment is delivered again.
+//
+// +checklocks:e.mu
+// +checklocksexclude:e.segmentQueue.mu
+func (e *Endpoint) dequeueSegmentLocked() *segment {
+	for {
+		s := e.segmentQueue.dequeue()
+		if s == nil || e.matchesPacketLocked(s.id, s.pkt) {
+			return s
+		}
+		e.tryDeliverSegmentFromClosedEndpoint(s)
+		s.DecRef()
+	}
+}
+
+// matchesPacketLocked returns whether a packet with the given ID, that was matched
+// to this endpoint, is for the current connection or listener.
+//
+// +checklocks:e.mu
+func (e *Endpoint) matchesPacketLocked(id stack.TransportEndpointID, pkt *stack.PacketBuffer) bool {
+	if e.disconnects.Load() == 0 {
+		return true
+	}
+	if e.boundBindToDevice != 0 && e.boundBindToDevice != pkt.NICID {
+		return false
+	}
+	if e.EndpointState() != StateListen {
+		return id == e.TransportEndpointInfo.ID
+	}
+	if !slices.Contains(e.effectiveNetProtos, pkt.NetworkProtocolNumber) {
+		return false
+	}
+	local := e.TransportEndpointInfo.ID.Local
+	return id.Local.Port() == local.Port() && (!local.Addr().IsValid() || id.Local.Addr() == local.Addr())
+}
+
 // Drain segment queue from the endpoint and try to re-match the segment to a
-// different endpoint. This is used when the current endpoint is transitioned to
-// StateClose and has been unregistered from the transport demuxer.
+// different endpoint. This is used when the current endpoint does not receive
+// segments and has been unregistered from the transport demuxer.
+//
+// A disconnected endpoint can register again. The caller must hold e.mu if the
+// endpoint can be disconnected at the same time.
 //
 // +checklocksexclude:e.segmentQueue.mu
 func (e *Endpoint) drainClosingSegmentQueue() {
@@ -1286,7 +1335,7 @@ func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 		if state := e.EndpointState(); state.closed() || state == StateTimeWait || state == StateError {
 			return nil
 		}
-		s := e.segmentQueue.dequeue()
+		s := e.dequeueSegmentLocked()
 		if s == nil {
 			break
 		}
@@ -1492,6 +1541,10 @@ func (e *Endpoint) disableKeepaliveTimer() {
 // and the peer hasn't sent us a FIN.
 func (e *Endpoint) finWait2TimerExpired() {
 	e.mu.Lock()
+	if e.EndpointState() != StateFinWait2 {
+		e.mu.Unlock()
+		return
+	}
 	e.transitionToStateCloseLocked()
 	e.mu.Unlock()
 	e.drainClosingSegmentQueue()
@@ -1518,7 +1571,7 @@ func (e *Endpoint) handshakeFailed(err tcpip.Error) {
 // +checklocksexclude:e.segmentQueue.mu
 func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()) {
 	for i := 0; i < maxSegmentsPerWake; i++ {
-		s := e.segmentQueue.dequeue()
+		s := e.dequeueSegmentLocked()
 		if s == nil {
 			break
 		}
@@ -1584,9 +1637,9 @@ func (e *Endpoint) timeWaitTimerExpired() {
 		return
 	}
 	e.transitionToStateCloseLocked()
-	e.mu.Unlock()
 	e.drainClosingSegmentQueue()
 	e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+	e.mu.Unlock()
 }
 
 // notifyProcessor queues this endpoint for processing to its TCP processor.

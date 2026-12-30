@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/header/parse"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -283,6 +284,520 @@ func (c *handshakeClock) NowMonotonic() tcpip.MonotonicTime {
 	default:
 	}
 	return c.Clock.NowMonotonic()
+}
+
+// A caller that waits for a connection attempt only gets the result of that
+// attempt, also if the endpoint was disconnected and connected again.
+func TestConnectResultAfterDisconnect(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.Create(-1 /* epRcvBuf */)
+	ep := c.EP.(*tcp.Endpoint)
+	checkResult := func(what string, attempt uint32, addr tcpip.FullAddress, want tcpip.Error) {
+		t.Helper()
+		if d := cmp.Diff(want, ep.ConnectResult(attempt, addr)); d != "" {
+			t.Errorf("%s: ConnectResult(...) mismatch (-want +got):\n%s", what, d)
+		}
+	}
+	start := func(addr tcpip.FullAddress) (uint32, header.TCP) {
+		t.Helper()
+		attempt, err := ep.ConnectAttempt(addr)
+		if d := cmp.Diff(&tcpip.ErrConnectStarted{}, err); d != "" {
+			t.Fatalf("ConnectAttempt(...) mismatch (-want +got):\n%s", d)
+		}
+		syn := c.GetPacket()
+		defer syn.Release()
+		checker.IPv4(t, syn, checker.TCP(checker.DstPort(addr.Port), checker.TCPFlags(header.TCPFlagSyn)))
+		return attempt, header.TCP(bytes.Clone(header.IPv4(syn.AsSlice()).Payload()))
+	}
+
+	// The first attempt gets no answer.
+	first := tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort + 1}
+	firstAttempt, _ := start(first)
+	checkResult("first in progress", firstAttempt, first, &tcpip.ErrAlreadyConnecting{})
+	if err := ep.Disconnect(); err != nil {
+		t.Fatalf("ep.Disconnect(): %s", err)
+	}
+	checkResult("first disconnected", firstAttempt, first, &tcpip.ErrClosedForSend{})
+	if got, want := tcp.EndpointState(ep.State()), tcp.StateInitial; got != want {
+		t.Errorf("got endpoint state = %s, want = %s", got, want)
+	}
+	c.CheckNoPacketTimeout("packet after the disconnect", 50*time.Millisecond)
+
+	second := tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort}
+	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.WritableEvents)
+	c.WQ.EventRegister(&waitEntry)
+	defer c.WQ.EventUnregister(&waitEntry)
+	secondAttempt, syn := start(second)
+	joinedAttempt, err := ep.ConnectAttempt(second)
+	if d := cmp.Diff(&tcpip.ErrAlreadyConnecting{}, err); d != "" {
+		t.Errorf("ConnectAttempt(...) while connecting mismatch (-want +got):\n%s", d)
+	}
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: syn.DestinationPort(),
+		DstPort: syn.SourcePort(),
+		Flags:   header.TCPFlagSyn | header.TCPFlagAck,
+		SeqNum:  context.TestInitialSequenceNumber,
+		AckNum:  seqnum.Value(syn.SequenceNumber()).Add(1),
+		RcvWnd:  30000,
+	})
+	ack := c.GetPacket()
+	defer ack.Release()
+	checker.IPv4(t, ack, checker.TCP(checker.TCPFlags(header.TCPFlagAck)))
+	select {
+	case <-notifyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the connection")
+	}
+
+	checkResult("first replaced", firstAttempt, first, &tcpip.ErrClosedForSend{})
+	checkResult("second", secondAttempt, second, nil)
+	checkResult("joined second", joinedAttempt, second, nil)
+	if d := cmp.Diff(&tcpip.ErrAlreadyConnected{}, ep.Connect(second)); d != "" {
+		t.Errorf("Connect(...) while connected mismatch (-want +got):\n%s", d)
+	}
+}
+
+// connectAttempt starts a connection attempt on c.EP and returns its SYN.
+func connectAttempt(t *testing.T, c *context.Context, port uint16) header.TCP {
+	t.Helper()
+	err := c.EP.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: port})
+	if d := cmp.Diff(&tcpip.ErrConnectStarted{}, err); d != "" {
+		t.Fatalf("Connect(...) mismatch (-want +got):\n%s", d)
+	}
+	syn := c.GetPacket()
+	defer syn.Release()
+	checker.IPv4(t, syn, checker.TCP(checker.DstPort(port), checker.TCPFlags(header.TCPFlagSyn)))
+	return header.TCP(bytes.Clone(header.IPv4(syn.AsSlice()).Payload()))
+}
+
+// finishConnect answers the SYN of connectAttempt.
+func finishConnect(t *testing.T, c *context.Context, syn header.TCP) {
+	t.Helper()
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: syn.DestinationPort(),
+		DstPort: syn.SourcePort(),
+		Flags:   header.TCPFlagSyn | header.TCPFlagAck,
+		SeqNum:  context.TestInitialSequenceNumber,
+		AckNum:  seqnum.Value(syn.SequenceNumber()).Add(1),
+		RcvWnd:  30000,
+	})
+	ack := c.GetPacket()
+	defer ack.Release()
+	checker.IPv4(t, ack, checker.TCP(checker.DstPort(syn.DestinationPort()), checker.TCPFlags(header.TCPFlagAck)))
+	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateEstablished; got != want {
+		t.Fatalf("got endpoint state = %s, want = %s", got, want)
+	}
+}
+
+// Segments and ICMP errors for a connection can still arrive after a disconnect,
+// if the endpoint was looked up before it. They do not change the next one.
+func TestLatePacketsAfterDisconnect(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, -1 /* epRcvBuf */)
+	oldID := stack.TransportEndpointID{
+		Local:  netip.AddrPortFrom(context.StackAddr, c.Port),
+		Remote: netip.AddrPortFrom(context.TestAddr, context.TestPort),
+	}
+	if err := c.EP.Disconnect(); err != nil {
+		t.Fatalf("c.EP.Disconnect(): %s", err)
+	}
+	rst := c.GetPacket()
+	defer rst.Release()
+	checker.IPv4(t, rst, checker.TCP(checker.DstPort(context.TestPort), checker.TCPFlags(header.TCPFlagRst|header.TCPFlagAck)))
+
+	const newPort = context.TestPort + 1
+	syn := connectAttempt(t, c, newPort)
+	late := func(flags header.TCPFlags) *stack.PacketBuffer {
+		return queuedSegment(t, c, oldID.Local.Port(), flags, c.IRS.Add(1))
+	}
+
+	for _, flags := range []header.TCPFlags{header.TCPFlagSyn, header.TCPFlagAck, header.TCPFlagSyn | header.TCPFlagAck, header.TCPFlagRst | header.TCPFlagAck} {
+		pkt := late(flags)
+		queuePacket(c, oldID, pkt)
+		pkt.DecRef()
+		if !flags.Contains(header.TCPFlagRst) {
+			// The answer is the same as without an endpoint.
+			answer := c.GetPacket()
+			checker.IPv4(t, answer, checker.TCP(checker.DstPort(context.TestPort), checker.SrcPort(oldID.Local.Port())))
+			if got := header.TCP(header.IPv4(answer.AsSlice()).Payload()).Flags(); !got.Contains(header.TCPFlagRst) {
+				t.Errorf("got flags = %s in the answer to a late segment with flags %s, want RST", got, flags)
+			}
+			answer.Release()
+		}
+	}
+	for _, transErr := range []stack.TransportError{icmpv4DestinationPortUnreachable{}, icmpv4PacketTooBig{}} {
+		pkt := late(header.TCPFlagAck)
+		c.EP.(stack.TransportEndpoint).HandleError(oldID, transErr, pkt)
+		pkt.DecRef()
+	}
+	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateSynSent; got != want {
+		t.Fatalf("got endpoint state = %s, want = %s", got, want)
+	}
+
+	finishConnect(t, c, syn)
+	if d := cmp.Diff(nil, c.EP.LastError()); d != "" {
+		t.Errorf("LastError() mismatch (-want +got):\n%s", d)
+	}
+	// An MTU of 100 would split this data.
+	var r bytes.Reader
+	r.Reset(make([]byte, 400))
+	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write failed: %s", err)
+	}
+	data := c.GetPacket()
+	defer data.Release()
+	checker.IPv4(t, data, checker.PayloadLen(header.TCPMinimumSize+400), checker.TCP(checker.DstPort(newPort)))
+}
+
+// A SYN that was queued for an endpoint before a disconnect goes to the endpoint
+// that would get it now, given the network protocol and the NIC of the packet.
+func TestQueuedSYNAfterDisconnect(t *testing.T) {
+	const (
+		otherNIC  = 3
+		localPort = context.StackPort
+	)
+	listen := func(t *testing.T, ep tcpip.Endpoint, addr tcpip.FullAddress) {
+		t.Helper()
+		if err := ep.Bind(addr); err != nil {
+			t.Fatalf("Bind(%+v): %s", addr, err)
+		}
+		if err := ep.Listen(1); err != nil {
+			t.Fatalf("Listen(1): %s", err)
+		}
+	}
+	v4Mapped := tcpip.FullAddress{Addr: context.StackV4MappedAddr}
+
+	for _, test := range []struct {
+		name string
+		// setUp listens again after the disconnect of c.EP.
+		setUp     func(*testing.T, *context.Context, func(v6only bool) tcpip.Endpoint)
+		wantFlags header.TCPFlags
+	}{
+		{
+			name: "IPv6-only listener",
+			setUp: func(t *testing.T, _ *context.Context, newEP func(bool) tcpip.Endpoint) {
+				listen(t, newEP(true /* v6only */), tcpip.FullAddress{Port: localPort})
+			},
+			wantFlags: header.TCPFlagRst | header.TCPFlagAck,
+		},
+		{
+			name: "dual-stack listener",
+			setUp: func(t *testing.T, _ *context.Context, newEP func(bool) tcpip.Endpoint) {
+				listen(t, newEP(false /* v6only */), tcpip.FullAddress{Port: localPort})
+			},
+			wantFlags: header.TCPFlagSyn | header.TCPFlagAck,
+		},
+		{
+			name: "same endpoint, IPv6-only",
+			setUp: func(t *testing.T, c *context.Context, _ func(bool) tcpip.Endpoint) {
+				c.EP.SocketOptions().SetV6Only(true)
+				listen(t, c.EP, tcpip.FullAddress{Port: localPort})
+			},
+			wantFlags: header.TCPFlagRst | header.TCPFlagAck,
+		},
+		{
+			name: "same endpoint, another NIC",
+			setUp: func(t *testing.T, c *context.Context, _ func(bool) tcpip.Endpoint) {
+				if err := c.EP.SocketOptions().SetBindToDevice(otherNIC); err != nil {
+					t.Fatalf("SetBindToDevice(%d): %s", otherNIC, err)
+				}
+				listen(t, c.EP, tcpip.FullAddress{Port: localPort})
+			},
+			wantFlags: header.TCPFlagRst | header.TCPFlagAck,
+		},
+		{
+			name: "same endpoint, same NIC",
+			setUp: func(t *testing.T, c *context.Context, _ func(bool) tcpip.Endpoint) {
+				if err := c.EP.SocketOptions().SetBindToDevice(1); err != nil {
+					t.Fatalf("SetBindToDevice(1): %s", err)
+				}
+				listen(t, c.EP, tcpip.FullAddress{Port: localPort})
+			},
+			wantFlags: header.TCPFlagSyn | header.TCPFlagAck,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			if err := c.Stack().CreateNIC(otherNIC, loopback.New()); err != nil {
+				t.Fatalf("CreateNIC(%d, _): %s", otherNIC, err)
+			}
+			newEP := func(v6only bool) tcpip.Endpoint {
+				var wq waiter.Queue
+				ep, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv6.ProtocolNumber, &wq)
+				if err != nil {
+					t.Fatalf("NewEndpoint(_, IPv6, _): %s", err)
+				}
+				t.Cleanup(ep.Close)
+				ep.SocketOptions().SetV6Only(v6only)
+				return ep
+			}
+
+			// The port is chosen by the stack, so that a disconnect releases it.
+			c.EP = newEP(false /* v6only */)
+			listen(t, c.EP, v4Mapped)
+			if err := c.EP.Disconnect(); err != nil {
+				t.Fatalf("c.EP.Disconnect(): %s", err)
+			}
+			test.setUp(t, c, newEP)
+
+			pkt := queuedSegment(t, c, localPort, header.TCPFlagSyn, 0 /* ackNum */)
+			defer pkt.DecRef()
+			queuePacket(c, stack.TransportEndpointID{
+				Local:  netip.AddrPortFrom(context.StackAddr, localPort),
+				Remote: netip.AddrPortFrom(context.TestAddr, context.TestPort),
+			}, pkt)
+			answer := c.GetPacket()
+			defer answer.Release()
+			checker.IPv4(t, answer, checker.TCP(
+				checker.SrcPort(localPort),
+				checker.DstPort(context.TestPort),
+				checker.TCPFlags(test.wantFlags),
+			))
+		})
+	}
+}
+
+// queuedSegment returns an IPv4 segment as the network layer delivers it.
+func queuedSegment(t *testing.T, c *context.Context, dstPort uint16, flags header.TCPFlags, ackNum seqnum.Value) *stack.PacketBuffer {
+	t.Helper()
+	segment := c.BuildSegment(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: dstPort,
+		Flags:   flags,
+		SeqNum:  context.TestInitialSequenceNumber + 1,
+		AckNum:  ackNum,
+		RcvWnd:  30000,
+	})
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: segment})
+	pkt.NetworkProtocolNumber = ipv4.ProtocolNumber
+	pkt.NICID = 1
+	if _, ok := pkt.NetworkHeader().Consume(header.IPv4MinimumSize); !ok {
+		t.Fatal("no IPv4 header")
+	}
+	if !parse.TCP(pkt) {
+		t.Fatal("no TCP header")
+	}
+	return pkt
+}
+
+// queuePacket queues a packet for c.EP, as if the demuxer had found it for id.
+func queuePacket(c *context.Context, id stack.TransportEndpointID, pkt *stack.PacketBuffer) {
+	c.Stack().TransportProtocolInstance(tcp.ProtocolNumber).(interface {
+		QueuePacket(stack.TransportEndpoint, stack.TransportEndpointID, *stack.PacketBuffer)
+	}).QueuePacket(c.EP.(stack.TransportEndpoint), id, pkt)
+}
+
+type icmpv4DestinationPortUnreachable struct{}
+
+func (icmpv4DestinationPortUnreachable) Origin() tcpip.SockErrOrigin {
+	return tcpip.SockExtErrorOriginICMP
+}
+func (icmpv4DestinationPortUnreachable) Type() uint8  { return uint8(header.ICMPv4DstUnreachable) }
+func (icmpv4DestinationPortUnreachable) Code() uint8  { return uint8(header.ICMPv4PortUnreachable) }
+func (icmpv4DestinationPortUnreachable) Info() uint32 { return 0 }
+func (icmpv4DestinationPortUnreachable) Kind() stack.TransportErrorKind {
+	return stack.DestinationPortUnreachableTransportError
+}
+
+type icmpv4PacketTooBig struct{}
+
+func (icmpv4PacketTooBig) Origin() tcpip.SockErrOrigin { return tcpip.SockExtErrorOriginICMP }
+func (icmpv4PacketTooBig) Type() uint8                 { return uint8(header.ICMPv4DstUnreachable) }
+func (icmpv4PacketTooBig) Code() uint8                 { return uint8(header.ICMPv4FragmentationNeeded) }
+func (icmpv4PacketTooBig) Info() uint32                { return 100 }
+func (icmpv4PacketTooBig) Kind() stack.TransportErrorKind {
+	return stack.PacketTooBigTransportError
+}
+
+// reconnectingPayloader calls reconnect when Write reads its data.
+type reconnectingPayloader struct {
+	bytes.Reader
+	reconnect func()
+}
+
+func (p *reconnectingPayloader) Read(b []byte) (int, error) {
+	if p.reconnect != nil {
+		p.reconnect()
+		p.reconnect = nil
+	}
+	return p.Reader.Read(b)
+}
+
+// A read or write that started on one connection does not go on with the next.
+func TestReadWriteAcrossDisconnect(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, -1 /* epRcvBuf */)
+	ep := c.EP.(*tcp.Endpoint)
+	const newPort = context.TestPort + 1
+	oldConnection := ep.ConnectionID()
+
+	// Write copies the data without the endpoint lock.
+	p := reconnectingPayloader{reconnect: func() {
+		if err := ep.Disconnect(); err != nil {
+			t.Fatalf("ep.Disconnect(): %s", err)
+		}
+		rst := c.GetPacket()
+		defer rst.Release()
+		checker.IPv4(t, rst, checker.TCP(checker.DstPort(context.TestPort), checker.TCPFlags(header.TCPFlagRst|header.TCPFlagAck)))
+		finishConnect(t, c, connectAttempt(t, c, newPort))
+	}}
+	p.Reset([]byte("old"))
+	n, err := ep.Write(&p, tcpip.WriteOptions{})
+	if d := cmp.Diff(&tcpip.ErrClosedForSend{}, err); n != 0 || d != "" {
+		t.Errorf("Write(...) during a disconnect = %d, mismatch (-want +got):\n%s", n, d)
+	}
+
+	// The next calls of an operation that blocks.
+	var old bytes.Reader
+	old.Reset([]byte("old"))
+	n, err = ep.Write(&old, tcpip.WriteOptions{ConnectionID: oldConnection})
+	if d := cmp.Diff(&tcpip.ErrClosedForSend{}, err); n != 0 || d != "" {
+		t.Errorf("Write(...) with an old ID = %d, mismatch (-want +got):\n%s", n, d)
+	}
+	c.CheckNoPacketTimeout("old data on the new connection", 50*time.Millisecond)
+	_, err = ep.Read(io.Discard, tcpip.ReadOptions{ConnectionID: oldConnection})
+	if d := cmp.Diff(&tcpip.ErrClosedForSend{}, err); d != "" {
+		t.Errorf("Read(...) with an old ID mismatch (-want +got):\n%s", d)
+	}
+	for _, id := range []uint32{0, ep.ConnectionID()} {
+		_, err = ep.Read(io.Discard, tcpip.ReadOptions{ConnectionID: id})
+		if d := cmp.Diff(&tcpip.ErrWouldBlock{}, err); d != "" {
+			t.Errorf("Read(...) with ID %d mismatch (-want +got):\n%s", id, d)
+		}
+	}
+}
+
+// TCP_INFO only counts the retransmits of the current connection.
+func TestDisconnectClearsRetransmits(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.Create(-1 /* epRcvBuf */)
+	retransmits := func() uint32 {
+		t.Helper()
+		var info tcpip.TCPInfoOption
+		if err := c.EP.GetSockOpt(&info); err != nil {
+			t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+		}
+		return info.TotalRetrans
+	}
+	connectAttempt(t, c, context.TestPort)
+	syn := c.GetPacket()
+	defer syn.Release()
+	checker.IPv4(t, syn, checker.TCP(checker.TCPFlags(header.TCPFlagSyn)))
+	if err := testutil.Poll(func() error {
+		if retransmits() == 0 {
+			return fmt.Errorf("the retransmitted SYN is not counted")
+		}
+		return nil
+	}, 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.EP.Disconnect(); err != nil {
+		t.Fatalf("c.EP.Disconnect(): %s", err)
+	}
+	if got := retransmits(); got != 0 {
+		t.Errorf("got %d retransmits after a disconnect, want 0", got)
+	}
+}
+
+// A disconnect that releases the port keeps the NIC of the bound address.
+func TestDisconnectKeepsBoundNIC(t *testing.T) {
+	const nicID = 3
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	// NIC 1 has the same address, so that the address does not give the NIC.
+	addr := tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: netip.MustParsePrefix("fe80::cafe/64"),
+	}
+	if err := c.Stack().CreateNIC(nicID, loopback.New()); err != nil {
+		t.Fatalf("CreateNIC(%d, _): %s", nicID, err)
+	}
+	for _, id := range []tcpip.NICID{1, nicID} {
+		if err := c.Stack().AddProtocolAddress(id, addr, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", id, addr, err)
+		}
+	}
+	c.CreateV6Endpoint(true /* v6only */)
+	if err := c.EP.Bind(tcpip.FullAddress{NIC: nicID, Addr: addr.AddressWithPrefix.Addr()}); err != nil {
+		t.Fatalf("c.EP.Bind(...): %s", err)
+	}
+
+	check := func(when string) {
+		t.Helper()
+		got, err := c.EP.GetLocalAddress()
+		if err != nil {
+			t.Fatalf("%s: c.EP.GetLocalAddress(): %s", when, err)
+		}
+		if got.NIC != nicID || got.Addr != addr.AddressWithPrefix.Addr() {
+			t.Errorf("%s: got local address = %+v, want NIC = %d, Addr = %s", when, got, nicID, addr.AddressWithPrefix.Addr())
+		}
+	}
+	for range 2 {
+		if err := c.EP.Listen(1); err != nil {
+			t.Fatalf("c.EP.Listen(1): %s", err)
+		}
+		check("listening")
+		if err := c.EP.Disconnect(); err != nil {
+			t.Fatalf("c.EP.Disconnect(): %s", err)
+		}
+		check("disconnected")
+	}
+
+	err := c.EP.Connect(tcpip.FullAddress{NIC: 1, Addr: context.TestV6Addr, Port: context.TestPort})
+	if d := cmp.Diff(&tcpip.ErrHostUnreachable{}, err); d != "" {
+		t.Errorf("Connect(...) through another NIC mismatch (-want +got):\n%s", d)
+	}
+}
+
+// An ICMP error that arrives during a disconnect reports the addresses of the
+// packet that caused it.
+func TestDisconnectDuringICMPError(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.Create(-1 /* epRcvBuf */)
+	c.EP.SocketOptions().SetIPv4RecvError(true)
+
+	for range 50 {
+		c.Connect(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, nil /* options */)
+		sent := c.BuildSegmentWithAddrs(nil, &context.Headers{
+			SrcPort: c.Port,
+			DstPort: context.TestPort,
+			Flags:   header.TCPFlagAck,
+		}, context.StackAddr, context.TestAddr)
+		quote := buffer.NewViewWithData(sent.Flatten())
+		sent.Release()
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, quote, e2e.DefaultMTU)
+		})
+		if err := c.EP.Disconnect(); err != nil {
+			t.Errorf("c.EP.Disconnect(): %s", err)
+		}
+		wg.Wait()
+		quote.Release()
+
+		for e := c.EP.SocketOptions().DequeueErr(); e != nil; e = c.EP.SocketOptions().DequeueErr() {
+			e.Payload.Release()
+			if e.Dst.Addr != context.TestAddr || e.Dst.Port != context.TestPort {
+				t.Errorf("got Dst = %+v, want = %s:%d", e.Dst, context.TestAddr, context.TestPort)
+			}
+			if e.Offender.Addr != context.StackAddr || e.Offender.Port != c.Port {
+				t.Errorf("got Offender = %+v, want = %s:%d", e.Offender, context.StackAddr, c.Port)
+			}
+		}
+		if t.Failed() {
+			return
+		}
+		rst := c.GetPacket()
+		checker.IPv4(t, rst, checker.TCP(checker.TCPFlags(header.TCPFlagRst|header.TCPFlagAck)))
+		rst.Release()
+	}
 }
 
 // Test for ICMP error handling without completing handshake.
@@ -10997,6 +11512,21 @@ func TestSetExperimentOptionWithOptionDisabled(t *testing.T) {
 }
 
 func TestCloseInSynRecvWithLinger(t *testing.T) {
+	testResetInSynRecv(t, func(ep tcpip.Endpoint) { ep.Close() }, tcp.StateError)
+}
+
+func TestDisconnectInSynRecv(t *testing.T) {
+	testResetInSynRecv(t, func(ep tcpip.Endpoint) {
+		if err := ep.Disconnect(); err != nil {
+			t.Fatalf("ep.Disconnect(): %s", err)
+		}
+	}, tcp.StateInitial)
+}
+
+// testResetInSynRecv calls end on an endpoint that is in StateSynRecv after a
+// simultaneous open, and checks the RST that it sends and its final state.
+func testResetInSynRecv(t *testing.T, end func(tcpip.Endpoint), wantState tcp.EndpointState) {
+	t.Helper()
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
 
@@ -11063,25 +11593,24 @@ func TestCloseInSynRecvWithLinger(t *testing.T) {
 		t.Fatalf("got State() = %s, want %s", got, want)
 	}
 
-	c.EP.Close()
+	end(c.EP)
 
-	// With SO_LINGER enabled and timeout 0, Close() should cause an RST to
-	// be sent. As the endpoint is not established, it should have snd and rcv
-	// fields as nil, which should cause the RST packet to have sequence number
-	// and receive window size to be zero.
+	// The endpoint should send a RST. The peer only accepts it if it has the
+	// sequence number after the SYN.
 	v = c.GetPacket()
 	defer v.Release()
 	checker.IPv4(t, v,
 		checker.TCP(
 			checker.DstPort(context.TestPort),
 			checker.TCPFlags(header.TCPFlagRst|header.TCPFlagAck),
-			checker.TCPSeqNum(0),
+			checker.TCPSeqNum(uint32(c.IRS)+1),
+			checker.TCPAckNum(uint32(iss)+1),
 			checker.TCPWindow(0),
 		),
 	)
 
-	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateError; got != want {
-		t.Fatalf("got State() = %s, want %s", got, want)
+	if got := tcp.EndpointState(c.EP.State()); got != wantState {
+		t.Fatalf("got State() = %s, want %s", got, wantState)
 	}
 }
 

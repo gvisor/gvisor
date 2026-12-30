@@ -295,6 +295,7 @@ func (e *Endpoint) propagateInheritableOptionsLocked(n *Endpoint) {
 	n.boundBindToDevice = e.boundBindToDevice
 	n.boundPortFlags = e.boundPortFlags
 	n.userMSS = e.userMSS
+	n.keepsLocalAddr = e.keepsLocalAddr
 	n.ops.SetMark(e.ops.GetMark())
 	// n is not yet connected, so there is no delayed data for the handler to
 	// flush. The handler also acquires n.mu, which is already held.

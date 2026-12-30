@@ -130,6 +130,8 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		outFile: outFile,
 	}
 	defer dw.destroy()
+	inConnectionID := inFile.ConnectionID()
+	outConnectionID := outFile.ConnectionID()
 	for {
 		// If both input and output are pipes, delegate to the pipe
 		// implementation. Otherwise, exactly one end is a pipe, which
@@ -140,12 +142,12 @@ func Splice(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		case inIsPipe && outIsPipe:
 			n, err = pipe.Splice(t, outPipeFD, inPipeFD, count)
 		case inIsPipe:
-			n, err = inPipeFD.SpliceToNonPipe(t, outFile, outOffset, count)
+			n, err = inPipeFD.SpliceToNonPipe(t, outFile, outOffset, count, outConnectionID)
 			if outOffset != -1 {
 				outOffset += n
 			}
 		case outIsPipe:
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, inOffset, count)
+			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, inOffset, count, inConnectionID)
 			if inOffset != -1 {
 				inOffset += n
 			}
@@ -366,7 +368,7 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	if outIsPipe {
 		for {
 			var n int64
-			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count-total)
+			n, err = outPipeFD.SpliceFromNonPipe(t, inFile, offset, count-total, 0 /* connectionID */)
 			if offset != -1 {
 				offset += n
 			}
@@ -394,6 +396,7 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 		// behavior.
 		bufPtr := sendfileBufPool.Get().(*[]byte)
 		defer sendfileBufPool.Put(bufPtr)
+		outConnectionID := outFile.ConnectionID()
 		for {
 			bufLen := min(count-total, pipe.MaximumPipeSize)
 			buf := (*bufPtr)[:bufLen]
@@ -410,7 +413,7 @@ func Sendfile(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 			wbuf := buf[:readN]
 			for len(wbuf) > 0 {
 				var writeN int64
-				writeN, err = outFile.Write(t, usermem.BytesIOSequence(wbuf), vfs.WriteOptions{})
+				writeN, err = outFile.Write(t, usermem.BytesIOSequence(wbuf), vfs.WriteOptions{ConnectionID: outConnectionID})
 				wbuf = wbuf[writeN:]
 				if linuxerr.Equals(linuxerr.ErrWouldBlock, err) && !nonBlock {
 					err = dw.waitForOut(t)

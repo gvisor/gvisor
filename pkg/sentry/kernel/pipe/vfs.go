@@ -280,7 +280,8 @@ func (fd *VFSPipeFD) SetPipeSize(size int64) (int64, error) {
 }
 
 // SpliceToNonPipe performs a splice operation from fd to a non-pipe file.
-func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescription, off, count int64) (int64, error) {
+// connectionID is out.ConnectionID() when the operation started.
+func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescription, off, count int64, connectionID uint32) (int64, error) {
 	fd.pipe.mu.Lock()
 
 	// Cap the sequence at number of bytes actually available.
@@ -298,7 +299,7 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 	)
 	fd.lastAddr = 0
 	if off == -1 {
-		n, err = out.Write(ctx, src, vfs.WriteOptions{})
+		n, err = out.Write(ctx, src, vfs.WriteOptions{ConnectionID: connectionID})
 	} else {
 		n, err = out.PWrite(ctx, src, off, vfs.WriteOptions{})
 	}
@@ -322,7 +323,8 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 }
 
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
-func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64) (int64, error) {
+// connectionID is in.ConnectionID() when the operation started.
+func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64, connectionID uint32) (int64, error) {
 	dst := usermem.IOSequence{
 		IO:    fd,
 		Addrs: hostarch.AddrRangeSeqOf(hostarch.AddrRange{0, hostarch.Addr(count)}),
@@ -335,7 +337,7 @@ func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescript
 	fd.pipe.mu.Lock()
 	fd.lastAddr = 0
 	if off == -1 {
-		n, err = in.Read(ctx, dst, vfs.ReadOptions{})
+		n, err = in.Read(ctx, dst, vfs.ReadOptions{ConnectionID: connectionID})
 	} else {
 		n, err = in.PRead(ctx, dst, off, vfs.ReadOptions{})
 	}

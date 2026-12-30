@@ -117,10 +117,11 @@ type TransportEndpoint interface {
 	// HandlePacket may modify the packet.
 	HandlePacket(TransportEndpointID, *PacketBuffer)
 
-	// HandleError is called when the transport endpoint receives an error.
+	// HandleError is called when the transport endpoint receives an error. The
+	// ID is the one of the packet that caused the error.
 	//
 	// HandleError takes may modify the packet buffer.
-	HandleError(TransportError, *PacketBuffer)
+	HandleError(TransportEndpointID, TransportError, *PacketBuffer)
 
 	// Abort initiates an expedited endpoint teardown. It puts the endpoint
 	// in a closed state and frees all resources associated with it. This

@@ -210,7 +210,7 @@ func (epsByNIC *endpointsByNIC) handleError(n *nic, id TransportEndpointID, tran
 	transEP := mpep.selectEndpoint(id, epsByNIC.seed)
 	epsByNIC.mu.RUnlock()
 
-	transEP.HandleError(transErr, pkt)
+	transEP.HandleError(id, transErr, pkt)
 }
 
 // registerEndpoint returns true if it succeeds. It fails and returns

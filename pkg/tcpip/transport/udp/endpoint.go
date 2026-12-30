@@ -1120,7 +1120,7 @@ func (e *endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 //
 // +checklocksexclude:e.mu
 // +checklocksexclude:e.lastErrorMu
-func (e *endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketBuffer) {
+func (e *endpoint) HandleError(_ stack.TransportEndpointID, transErr stack.TransportError, pkt *stack.PacketBuffer) {
 	// TODO(gvisor.dev/issues/5270): Handle all transport errors.
 	switch transErr.Kind() {
 	case stack.DestinationPortUnreachableTransportError:

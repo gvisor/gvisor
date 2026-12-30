@@ -86,6 +86,7 @@ func Readv(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 }
 
 func read(t *kernel.Task, file *vfs.FileDescription, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
+	opts.ConnectionID = file.ConnectionID()
 	n, err := file.Read(t, dst, opts)
 	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		return n, err
@@ -330,6 +331,7 @@ func Writev(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 }
 
 func write(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	opts.ConnectionID = file.ConnectionID()
 	n, err := file.Write(t, src, opts)
 	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
 		return n, err

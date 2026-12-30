@@ -485,6 +485,13 @@ func (so *SocketOptions) SetQuickAck(v bool) {
 	so.handler.OnQuickAckSet(v)
 }
 
+// SetQuickAckNoNotify sets value for TCP_QUICKACK option without notifying the
+// owning endpoint. It does not change how the endpoint acknowledges data on its
+// current connection, so it is only safe on an endpoint that is not connected.
+func (so *SocketOptions) SetQuickAckNoNotify(v bool) {
+	storeAtomicBool(&so.quickAckEnabled, v)
+}
+
 // GetDelayOption gets inverted value for TCP_NODELAY option.
 func (so *SocketOptions) GetDelayOption() bool {
 	return so.delayOptionEnabled.Load() != 0

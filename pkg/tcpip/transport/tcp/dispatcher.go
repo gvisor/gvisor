@@ -159,9 +159,9 @@ func deliverAccepted(ep *Endpoint) bool {
 // +checklocksexclude:ep.pendingProcessingMu
 func handleConnecting(ep *Endpoint) {
 	cleanup := func() {
-		ep.mu.Unlock()
 		ep.drainClosingSegmentQueue()
 		ep.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+		ep.mu.Unlock()
 	}
 	if !ep.EndpointState().connecting() {
 		// If the endpoint has already transitioned out of a connecting
@@ -219,9 +219,9 @@ func handleConnected(ep *Endpoint) {
 		ep.resetConnectionLocked(err)
 		fallthrough
 	case ep.EndpointState() == StateClose:
-		ep.mu.Unlock()
 		ep.drainClosingSegmentQueue()
 		ep.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+		ep.mu.Unlock()
 		return
 	case ep.EndpointState() == StateTimeWait:
 		startTimeWait(ep)
@@ -260,9 +260,9 @@ func handleTimeWait(ep *Endpoint) {
 	extendTimeWait, reuseTW := ep.handleTimeWaitSegments()
 	if reuseTW != nil {
 		ep.transitionToStateCloseLocked()
-		ep.mu.Unlock()
 		ep.drainClosingSegmentQueue()
 		ep.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+		ep.mu.Unlock()
 		reuseTW()
 		return
 	}
@@ -290,7 +290,7 @@ func handleListen(ep *Endpoint) {
 	}
 
 	for i := 0; i < maxSegmentsPerWake; i++ {
-		s := ep.segmentQueue.dequeue()
+		s := ep.dequeueSegmentLocked()
 		if s == nil {
 			break
 		}
@@ -365,11 +365,11 @@ func (p *processor) drainQueue() bool {
 // processEndpoint reports whether it acquired the endpoint lock.
 func processEndpoint(ep *Endpoint) bool {
 	state := ep.EndpointState()
-	if state == StateError || state == StateClose {
+	if !state.receivesSegments() {
 		// Try to redeliver any still queued packets to another endpoint
 		// or send a RST if they can't be delivered.
 		ep.mu.Lock()
-		if st := ep.EndpointState(); st == StateError || st == StateClose {
+		if !ep.EndpointState().receivesSegments() {
 			ep.drainClosingSegmentQueue()
 		}
 		ep.mu.Unlock()
