@@ -2164,8 +2164,8 @@ func TestCheckpointRestoreNoRootContainerFailedRestore(t *testing.T) {
 			t.Fatalf("error waiting on sandbox: %v", err)
 		}
 		// Status of a failed restore, as for a root container.
-		if ws != 1 {
-			t.Errorf("sandbox wait status = %#x after a failed restore, want 0x1", uint32(ws))
+		if !ws.Exited() || ws.ExitStatus() != 1 {
+			t.Errorf("sandbox wait status = %#x (exited=%t, code=%d) after a failed restore, want exit code 1", uint32(ws), ws.Exited(), ws.ExitStatus())
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("waiting on the sandbox blocked after it was destroyed")
