@@ -17,6 +17,7 @@ package proc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/containerd/errdefs"
@@ -91,12 +92,7 @@ func (s *createdState) Start(ctx context.Context, restoreConf *extension.Restore
 		// To work around that, we treat non-root container in start/restore
 		// failure state as stopped.
 		if !s.p.Sandbox {
-			// p.io is nil when the process was created with a terminal.
-			if s.p.io != nil {
-				s.p.io.Close()
-			}
-			s.p.setExited(InternalErrorCode)
-			s.transition(stopped)
+			s.SetExited(InternalErrorCode)
 		}
 		return err
 	}
@@ -113,10 +109,27 @@ func (s *createdState) Delete(ctx context.Context) error {
 }
 
 func (s *createdState) Kill(ctx context.Context, sig uint32, all bool) error {
-	return s.p.kill(ctx, sig, all)
+	err := s.p.kill(ctx, sig, all)
+	// Wait blocks until the exit of the container is reported. A successful
+	// start monitors the container for its exit. If the container was not
+	// started, or its start failed or was canceled, monitor it once it is killed.
+	signal := unix.Signal(sig)
+	killed := (signal == unix.SIGKILL || signal == unix.SIGTERM) && (err == nil || errdefs.IsNotFound(err))
+	// Init.Kill may terminate a sandbox that does not respond to SIGKILL in time.
+	timedOut := signal == unix.SIGKILL && errors.Is(context.Cause(ctx), errRunscTimeout)
+	if killed || timedOut {
+		s.p.monitorExit(ctx)
+	}
+	return err
 }
 
 func (s *createdState) SetExited(status int) {
+	// runsc receives the IO of a non-root container when it starts. Close it
+	// here because Delete waits for the output to be copied. p.io is nil when
+	// the process was created with a terminal.
+	if !s.p.Sandbox && s.p.io != nil {
+		s.p.io.Close()
+	}
 	s.p.setExited(status)
 	s.transition(stopped)
 }

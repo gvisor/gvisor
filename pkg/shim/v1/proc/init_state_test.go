@@ -16,13 +16,18 @@ package proc
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/containerd/console"
 	"github.com/containerd/containerd/v2/pkg/stdio"
 	runc "github.com/containerd/go-runc"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
 )
 
@@ -101,5 +106,97 @@ func TestCreatedStateStartFailureSandbox(t *testing.T) {
 	}
 	if _, ok := p.initState.(*createdState); !ok {
 		t.Errorf("initState = %T, want *createdState", p.initState)
+	}
+}
+
+// TestCreatedStateKillReportsExit verifies which signals to a container that
+// did not complete its start report its exit, and that they do so only once.
+func TestCreatedStateKillReportsExit(t *testing.T) {
+	const (
+		stateCreated = `echo '{"id":"id","status":"created"}'`
+		stateGone    = "echo 'container does not exist' >&2; exit 1"
+		waitFails    = "exit 1"
+		hangs        = "exec >/dev/null 2>&1; exec sleep 60"
+		noExit       = -1
+	)
+	for _, tc := range []struct {
+		name   string
+		signal unix.Signal
+		// state, kill and wait are the shell commands that implement the
+		// runsc commands of the same name.
+		state, kill, wait string
+		// want is the reported exit status, or noExit.
+		want int
+	}{
+		{name: "SIGKILL", signal: unix.SIGKILL, state: stateCreated, kill: "exit 0", wait: waitFails, want: InternalErrorCode},
+		{name: "SIGTERM", signal: unix.SIGTERM, state: stateCreated, kill: "exit 0", wait: waitFails, want: InternalErrorCode},
+		{name: "ExitStatus", signal: unix.SIGKILL, state: stateCreated, kill: "exit 0", wait: `echo '{"id":"id","exitStatus":137}'`, want: 137},
+		{name: "Gone", signal: unix.SIGKILL, state: stateGone, kill: "exit 1", wait: waitFails, want: InternalErrorCode},
+		{name: "KillTimeout", signal: unix.SIGKILL, state: stateCreated, kill: hangs, wait: waitFails, want: InternalErrorCode},
+		{name: "OtherSignal", signal: unix.SIGHUP, state: stateCreated, kill: "exit 0", wait: waitFails, want: noExit},
+		{name: "OtherSignalGone", signal: unix.SIGHUP, state: stateGone, kill: "exit 1", wait: waitFails, want: noExit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.kill == hangs {
+				old := runscTimeout
+				runscTimeout = 300 * time.Millisecond
+				t.Cleanup(func() { runscTimeout = old })
+			}
+			command := filepath.Join(t.TempDir(), "runsc")
+			script := fmt.Sprintf(`#!/bin/sh
+for arg do
+case "$arg" in
+state) %s; exit 0 ;;
+kill) %s ;;
+wait) %s; exit 0 ;;
+esac
+done
+`, tc.state, tc.kill, tc.wait)
+			if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
+				t.Fatalf("WriteFile(runsc): %v", err)
+			}
+			p := New(t.Name(), &runsccmd.Runsc{Command: command}, stdio.Stdio{})
+			p.Platform = fakePlatform{}
+			p.Sandbox = true
+
+			// The result of Kill depends on the case; only the exit matters.
+			for range 2 {
+				_ = p.Kill(t.Context(), uint32(tc.signal), true)
+			}
+			if tc.want != noExit {
+				select {
+				case e := <-ExitCh:
+					if e.ID != p.id || e.Status != tc.want {
+						t.Errorf("got exit of %q with status %d, want %q with status %d", e.ID, e.Status, p.id, tc.want)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("exit was not reported")
+				}
+			}
+			select {
+			case e := <-ExitCh:
+				t.Errorf("got unexpected exit %+v", e)
+			case <-time.After(50 * time.Millisecond):
+			}
+		})
+	}
+}
+
+// TestCreatedStateSetExitedClosesIO verifies that the exit of a container that
+// was not started closes its IO, unless runsc already received it on create.
+func TestCreatedStateSetExitedClosesIO(t *testing.T) {
+	for _, sandbox := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sandbox=%t", sandbox), func(t *testing.T) {
+			p := New("id", &runsccmd.Runsc{Command: "/nonexistent-runsc"}, stdio.Stdio{})
+			p.Platform = fakePlatform{}
+			p.Sandbox = sandbox
+			cio := &closerIO{}
+			p.io = cio
+
+			p.SetExited(InternalErrorCode)
+			if want := !sandbox; cio.closed != want {
+				t.Errorf("IO closed = %t, want %t", cio.closed, want)
+			}
+		})
 	}
 }
