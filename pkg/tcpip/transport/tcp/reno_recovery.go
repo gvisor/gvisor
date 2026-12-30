@@ -36,8 +36,8 @@ func (rr *renoRecovery) DoRecovery(rcvdSeg *segment, fastRetransmit bool) {
 		return
 	}
 
-	// Don't count this as a duplicate if it is carrying data or
-	// updating the window.
+	// Don't count this as a duplicate if it is carrying data or if its
+	// window differs from the send window.
 	if rcvdSeg.logicalLen() != 0 || snd.SndWnd != rcvdSeg.window {
 		return
 	}
