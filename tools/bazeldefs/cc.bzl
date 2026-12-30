@@ -3,8 +3,35 @@
 load("@com_github_grpc_grpc//bazel:cc_grpc_library.bzl", _cc_grpc_library = "cc_grpc_library")
 load("@com_google_protobuf//bazel:cc_proto_library.bzl", _cc_proto_library = "cc_proto_library")
 load("@llvm//toolchain/runtimes:cc_runtime_binary.bzl", "cc_runtime_stage0_binary", "cc_runtime_stage1_hosted_binary")
+load("@rules_cc//cc:cc_rules_extension_support.bzl", _cc_test_rule = "cc_test")
 load("@rules_cc//cc:defs.bzl", _cc_binary = "cc_binary", _cc_library = "cc_library", _cc_test = "cc_test")
 load(":defs.bzl", "transition_allowlist")
+load(":test_architectures.bzl", "test_architecture_rule", "test_architecture_variants")
+
+# TODO(https://github.com/fmeum/with_cfg.bzl/issues/290): Wrap the public
+# cc_test macro once with_cfg can transition the test runner itself.
+_cc_architecture_test = test_architecture_rule(_cc_test_rule)
+
+def cc_test_architectures(name, architectures, **kwargs):
+    """Adds architecture variants of cc_test(name, ...).
+
+    Args:
+        name: name of the cc_test.
+        architectures: Linux architectures for which to add `<name>_<arch>`
+          test variants.
+        **kwargs: rest of the arguments to cc_test.
+    """
+
+    # Match the public cc_test macro's executable dependencies. The variants
+    # extend the underlying rule, which does not add link_extra_lib itself.
+    if not kwargs.get("linkshared"):
+        kwargs["deps"] = (kwargs.get("deps") or []) + [Label("@rules_cc//:link_extra_lib")]
+    test_architecture_variants(
+        name,
+        architectures,
+        _cc_architecture_test,
+        kwargs,
+    )
 
 def cc_library(**kwargs):
     """Wraps _cc_library and deduplicates deps.

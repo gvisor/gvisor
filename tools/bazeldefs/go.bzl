@@ -6,6 +6,7 @@ load("@io_bazel_rules_go//go:def.bzl", "GoArchive", "GoInfo", "GoLibrary", _go_b
 load("@io_bazel_rules_go//proto:def.bzl", _go_grpc_library = "go_grpc_library", _go_proto_library = "go_proto_library")
 load("@with_cfg.bzl//:with_cfg.bzl", "with_cfg")
 load("//tools/bazeldefs:defs.bzl", "MUSL_PLATFORM_BY_ARCH", "select_arch", "select_system")
+load("//tools/bazeldefs:test_architectures.bzl", "test_architecture_rule", "test_architecture_variants")
 
 gazelle = _gazelle
 
@@ -221,16 +222,7 @@ def go_library(name, bazel_cgo = False, bazel_cdeps = [], bazel_clinkopts = [], 
         **kwargs,
     )
 
-def go_test(name, static = False, pure = False, library = None, **kwargs):
-    """Build a go test.
-
-    Args:
-        name: name of the output binary.
-        static: build a static binary.
-        pure: should it be built without cgo.
-        library: the library to embed.
-        **kwargs: rest of the arguments to pass to _go_test.
-    """
+def _go_test_attributes(static, pure, library, kwargs):
     if pure:
         kwargs["pure"] = "on"
     if static:
@@ -245,10 +237,46 @@ def go_test(name, static = False, pure = False, library = None, **kwargs):
         "//tools:lockdep": ["lockdep"],
         "//conditions:default": [],
     })
+    return kwargs
+
+def go_test(name, static = False, pure = False, library = None, **kwargs):
+    """Build a go test.
+
+    Args:
+        name: name of the output binary.
+        static: build a static binary.
+        pure: should it be built without cgo.
+        library: the library to embed.
+        **kwargs: rest of the arguments to pass to _go_test.
+    """
     test_rule = _static_go_test if static and not pure else _go_test
     test_rule(
         name = name,
-        **kwargs,
+        **_go_test_attributes(static, pure, library, kwargs),
+    )
+
+_go_architecture_test = test_architecture_rule(_go_test)
+
+def go_test_architectures(name, architectures, static = False, pure = False, library = None, **kwargs):
+    """Adds architecture variants of go_test(name, ...).
+
+    Args:
+        name: name of the go_test.
+        architectures: Linux architectures for which to add `<name>_<arch>`
+          test variants.
+        static: as in go_test.
+        pure: as in go_test.
+        library: as in go_test.
+        **kwargs: rest of the arguments to go_test.
+    """
+    if static and not pure:
+        # The variants select GNU platforms; a static cgo test requires musl.
+        fail("go_test architecture variants do not support static cgo tests")
+    test_architecture_variants(
+        name,
+        architectures,
+        _go_architecture_test,
+        _go_test_attributes(static, pure, library, kwargs),
     )
 
 def go_rule(rule, implementation, **kwargs):
