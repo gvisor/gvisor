@@ -406,11 +406,9 @@ func (t *Task) Sigtimedwait(set linux.SignalSet, timeout time.Duration) (*linux.
 	// If we are not running on t's task goroutine, an execve by t.tg may
 	// replace t.tg.signalHandlers concurrently, so use signalLock() to lock
 	// (and later unlock) the current SignalHandlers.
-	sh := t.tg.signalLock()
-	defer sh.mu.Unlock()
-	// signalLock returned t.tg's current handler with sh.mu held.
-	// checklocks does not relate that result to the thread-group field.
-	if info := t.dequeueSignalLocked(mask); info != nil { // +checklocksforce
+	t.tg.signalLock()
+	defer t.tg.signalHandlers.mu.Unlock()
+	if info := t.dequeueSignalLocked(mask); info != nil {
 		return info, nil
 	}
 
@@ -425,11 +423,11 @@ func (t *Task) Sigtimedwait(set linux.SignalSet, timeout time.Duration) (*linux.
 	t.setSignalMaskLocked(t.realSignalMask & mask)
 
 	// Wait for a timeout or new signal. Since we're running on the task
-	// goroutine, t.tg can't complete an execve while we're blocked, so sh is
-	// still t.tg's SignalHandlers when we relock it.
-	sh.mu.Unlock()
+	// goroutine, t.tg can't complete an execve while we're blocked, so
+	// t.tg.signalHandlers doesn't change.
+	t.tg.signalHandlers.mu.Unlock()
 	_, err := t.BlockWithTimeout(nil, true, timeout)
-	sh.mu.Lock()
+	t.tg.signalHandlers.mu.Lock()
 
 	// Restore the original signal mask.
 	t.setSignalMaskLocked(t.realSignalMask)
@@ -474,11 +472,9 @@ func (t *Task) SendGroupSignalFrom(sender *Task, info *linux.SignalInfo) error {
 }
 
 func (t *Task) sendSignal(info *linux.SignalInfo, group, forced bool) error {
-	sh := t.tg.signalLock()
-	defer sh.mu.Unlock()
-	// signalLock returned t.tg's current handler with sh.mu held;
-	// checklocks does not relate that result to the thread-group field.
-	return t.sendSignalTimerLocked(info, group, forced, nil) // +checklocksignore
+	t.tg.signalLock()
+	defer t.tg.signalHandlers.mu.Unlock()
+	return t.sendSignalTimerLocked(info, group, forced, nil)
 }
 
 // SendSignal sends the given signal to tg, using tg's leader to determine if
@@ -588,7 +584,7 @@ func (t *Task) sendSignalTimerLocked(info *linux.SignalInfo, group bool, forced 
 	if ignored {
 		t.Debugf("Discarding ignored signal %d", sig)
 		if timer != nil {
-			timer.signalRejectedLocked()
+			timer.signalRejectedLocked() // +checklocksignore=to call signalRejectedLocked, but not held: timer.target is t, whose signal mutex is locked.
 		}
 		return nil
 	}
@@ -602,9 +598,6 @@ func (t *Task) sendSignalTimerLocked(info *linux.SignalInfo, group bool, forced 
 			return linuxerr.EAGAIN
 		}
 		t.Debugf("Discarding duplicate signal %d", sig)
-		if timer != nil {
-			timer.signalRejectedLocked()
-		}
 		return nil
 	}
 
@@ -1446,9 +1439,9 @@ func (*runInterruptAfterSignalDeliveryStop) execute(t *Task) taskRunState {
 // SignalRegister may be called from any goroutine.
 func (t *Task) SignalRegister(e *waiter.Entry) {
 	// The caller may race with an execve by t.tg. See Sigtimedwait.
-	sh := t.tg.signalLock()
+	t.tg.signalLock()
 	t.signalQueue.EventRegister(e)
-	sh.mu.Unlock()
+	t.tg.signalHandlers.mu.Unlock()
 }
 
 // SignalUnregister unregisters a waiter for pending signals.
@@ -1457,9 +1450,9 @@ func (t *Task) SignalRegister(e *waiter.Entry) {
 // SignalUnregister may be called from any goroutine.
 func (t *Task) SignalUnregister(e *waiter.Entry) {
 	// The caller may race with an execve by t.tg. See Sigtimedwait.
-	sh := t.tg.signalLock()
+	t.tg.signalLock()
 	t.signalQueue.EventUnregister(e)
-	sh.mu.Unlock()
+	t.tg.signalHandlers.mu.Unlock()
 }
 
 // MayKill checks if task t has permission to send signal sig to target.

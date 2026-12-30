@@ -68,7 +68,7 @@ type ThreadGroup struct {
 	// a race condition.
 	//
 	// - Otherwise, ThreadGroup.signalLock() should be used to non-racily lock
-	// signalHandlers.mu; it also returns the locked signalHandlers.
+	// signalHandlers.mu.
 	signalHandlers *SignalHandlers
 
 	// pendingSignals is the set of pending signals that may be handled by any
@@ -359,15 +359,18 @@ func (k *Kernel) NewThreadGroup(pidns *PIDNamespace, sh *SignalHandlers, termina
 	return tg
 }
 
-// signalLock atomically locks tg.SignalHandlers().mu and returns the
-// SignalHandlers.
-func (tg *ThreadGroup) signalLock() *SignalHandlers {
+// signalLock locks tg.signalHandlers.mu, even if an execve by tg replaces
+// tg.signalHandlers concurrently. The caller unlocks tg.signalHandlers.mu;
+// tg.signalHandlers does not change while it is locked.
+//
+// +checklocksacquire:tg.signalHandlers.mu
+func (tg *ThreadGroup) signalLock() {
 	sh := tg.SignalHandlers()
 	for {
 		sh.mu.Lock()
 		sh2 := tg.SignalHandlers()
 		if sh == sh2 {
-			return sh
+			return // +checklocksignore=not held exclusively: sh is tg.signalHandlers, and sh.mu is locked.
 		}
 		sh.mu.Unlock()
 		sh = sh2
@@ -476,8 +479,8 @@ func (tg *ThreadGroup) walkDescendantThreadGroupsLocked(visitor func(*ThreadGrou
 // to use while the caller can otherwise guarantee it stays alive. Callers that
 // open the TTY must use GetTTY instead.
 func (tg *ThreadGroup) TTY() *TTY {
-	sh := tg.signalLock()
-	defer sh.mu.Unlock()
+	tg.signalLock()
+	defer tg.signalHandlers.mu.Unlock()
 	return tg.tty
 }
 
@@ -511,8 +514,8 @@ func (tg *ThreadGroup) ControllingTTYStat(pidns *PIDNamespace) (uint32, ProcessG
 // reference taken on it, or nil if there is no controlling terminal. The
 // caller must DecRef the returned TTY when done with it.
 func (tg *ThreadGroup) GetTTY() *TTY {
-	sh := tg.signalLock()
-	defer sh.mu.Unlock()
+	tg.signalLock()
+	defer tg.signalHandlers.mu.Unlock()
 	if tg.tty == nil {
 		return nil
 	}
@@ -873,15 +876,13 @@ func (tg *ThreadGroup) SigsegvLock() {
 
 // SigsegvUnlock ends the effect of one preceding call to SigsegvLock.
 func (tg *ThreadGroup) SigsegvUnlock() {
-	sh := tg.signalLock()
-	defer sh.mu.Unlock()
+	tg.signalLock()
+	defer tg.signalHandlers.mu.Unlock()
 	if count := tg.sigsegvLockCount.Add(-1); count == 0 {
 		for t := tg.tasks.Front(); t != nil; t = t.Next() {
 			if _, ok := t.stop.(*sigsegvLockStop); ok {
 				t.Infof("Resuming execution due to SigsegvUnlock")
-				// signalLock holds tg's current signal mutex, and t is
-				// in tg; checklocks cannot infer either owner identity.
-				t.endInternalStopLocked() // +checklocksignore
+				t.endInternalStopLocked() // +checklocksignore=to call endInternalStopLocked, but not held: t is in tg, whose signal mutex is locked.
 			}
 		}
 	} else if count < 0 {

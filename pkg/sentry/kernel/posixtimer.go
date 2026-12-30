@@ -43,49 +43,94 @@ type IntervalTimer struct {
 	sigval uint64
 	group  bool
 
-	// If sigpending is true, a signal to target is already queued, and timer
-	// expirations should increment overrunCur instead of sending another
-	// signal. sigpending is protected by target's signal mutex. (If target is
-	// nil, the timer will never send signals, so sigpending will be unused.)
-	sigpending bool
+	// queued is the signal that timer queued to target, or nil if no such
+	// signal is pending. While it is not nil, timer expirations increment
+	// overrunCur instead of sending another signal. pendingSignals.enqueue sets
+	// it, also on restore.
+	//
+	// +checklocks:target.tg.signalHandlers.mu
+	queued *pendingSignal `state:"nosave"`
 
-	// If sigorphan is true, timer's setting has been changed since sigpending
-	// last became true, such that overruns should no longer be counted in the
-	// pending signals si_overrun. sigorphan is protected by target's signal
-	// mutex.
+	// If sigorphan is true, the pending signal, if any, describes an earlier
+	// setting of timer: timer's setting changed, or timer was destroyed, after
+	// the signal was queued, and timer has not expired since. The dequeue drops
+	// the signal.
+	//
+	// +checklocks:target.tg.signalHandlers.mu
 	sigorphan bool
 
+	// destroyed is true if timer was destroyed.
+	//
+	// +checklocks:target.tg.signalHandlers.mu
+	destroyed bool
+
 	// overrunCur is the number of overruns that have occurred since the last
-	// time a signal was sent. overrunCur is protected by target's signal
-	// mutex.
+	// time a signal was sent.
+	//
+	// +checklocks:target.tg.signalHandlers.mu
 	overrunCur uint64
 
-	// Consider the last signal sent by this timer that has been dequeued.
+	// Consider the last signal sent by this timer that has been delivered.
 	// overrunLast is the number of overruns that occurred between when this
-	// signal was sent and when it was dequeued. Equivalently, overrunLast was
-	// the value of overrunCur when this signal was dequeued. overrunLast is
-	// protected by target's signal mutex.
+	// signal was sent and when it was delivered. Equivalently, overrunLast was
+	// the value of overrunCur when this signal was delivered.
+	//
+	// +checklocks:target.tg.signalHandlers.mu
 	overrunLast uint64
 }
 
 // DestroyTimer releases it's resources.
+//
+// +checklocksexclude:it.target.tg.signalHandlers.mu
 func (it *IntervalTimer) DestroyTimer() {
 	it.timer.Destroy()
-	it.timerSettingChanged()
+	it.timerDestroyed()
 	// A destroyed IntervalTimer is still potentially reachable via a
 	// pendingSignal; nil out timer so that it won't be saved.
 	it.timer = nil
 }
 
+// timerSettingChanged is called when the setting of it is changed.
+//
+// +checklocksexclude:it.target.tg.signalHandlers.mu
 func (it *IntervalTimer) timerSettingChanged() {
 	if it.target == nil {
 		return
 	}
-	sh := it.target.tg.signalLock()
-	defer sh.mu.Unlock()
+	it.target.tg.signalLock()
+	defer it.target.tg.signalHandlers.mu.Unlock()
 	it.sigorphan = true
 	it.overrunCur = 0
 	it.overrunLast = 0
+}
+
+// timerDestroyed is called when it is destroyed.
+//
+// The pending signal of a destroyed timer is dropped when it is dequeued. If
+// another signal with the same number is queued after it, the signal is
+// removed now instead: the later signal keeps the signal number pending at
+// least as long. Otherwise, the signal stays at the back of its queue until
+// another signal is queued after it (see pendingSignals.enqueue). This limits
+// each queue to one signal from destroyed timers.
+//
+// +checklocksexclude:it.target.tg.signalHandlers.mu
+func (it *IntervalTimer) timerDestroyed() {
+	if it.target == nil {
+		return
+	}
+	it.target.tg.signalLock()
+	defer it.target.tg.signalHandlers.mu.Unlock()
+	it.destroyed = true
+	it.sigorphan = true
+	it.overrunCur = 0
+	it.overrunLast = 0
+	p := &it.target.pendingSignals
+	if it.group {
+		p = &it.target.tg.pendingSignals
+	}
+	if it.queued != nil && p.removeIfNotLast(it.queued, it.signo) {
+		it.queued = nil
+	}
 }
 
 // PauseTimer pauses the associated Timer.
@@ -98,20 +143,27 @@ func (it *IntervalTimer) ResumeTimer() {
 	it.timer.Resume()
 }
 
-// Preconditions: it.target's signal mutex must be locked.
-func (it *IntervalTimer) updateDequeuedSignalLocked(si *linux.SignalInfo) {
-	it.sigpending = false
+// updateDequeuedSignalLocked updates it for the dequeue of its signal si. It
+// returns false if si must be dropped instead of delivered.
+//
+// +checklocks:it.target.tg.signalHandlers.mu
+func (it *IntervalTimer) updateDequeuedSignalLocked(si *linux.SignalInfo) bool {
+	it.queued = nil
 	if it.sigorphan {
-		return
+		return false
 	}
 	it.overrunLast = it.overrunCur
 	it.overrunCur = 0
 	si.SetOverrun(saturateI32FromU64(it.overrunLast))
+	return true
 }
 
-// Preconditions: it.target's signal mutex must be locked.
+// signalRejectedLocked updates it because its signal was discarded or could not
+// be queued.
+//
+// +checklocks:it.target.tg.signalHandlers.mu
 func (it *IntervalTimer) signalRejectedLocked() {
-	it.sigpending = false
+	it.queued = nil
 	if it.sigorphan {
 		return
 	}
@@ -119,23 +171,27 @@ func (it *IntervalTimer) signalRejectedLocked() {
 }
 
 // NotifyTimer implements ktime.TimerListener.NotifyTimer.
+//
+// +checklocksexclude:it.target.tg.signalHandlers.mu
 func (it *IntervalTimer) NotifyTimer(exp uint64) {
 	if it.target == nil {
 		return
 	}
 
-	sh := it.target.tg.signalLock()
-	defer sh.mu.Unlock()
+	it.target.tg.signalLock()
+	defer it.target.tg.signalHandlers.mu.Unlock()
 
-	if it.sigpending {
-		it.overrunCur += exp
+	if it.queued != nil {
+		if it.sigorphan {
+			// The pending signal now describes the current setting.
+			it.sigorphan = false
+			it.overrunCur += exp - 1
+		} else {
+			it.overrunCur += exp
+		}
 		return
 	}
 
-	// sigpending must be set before sendSignalTimerLocked() so that it can be
-	// unset if the signal is discarded (in which case sendSignalTimerLocked()
-	// will return nil).
-	it.sigpending = true
 	it.sigorphan = false
 	it.overrunCur += exp - 1
 	si := &linux.SignalInfo{
@@ -145,10 +201,7 @@ func (it *IntervalTimer) NotifyTimer(exp uint64) {
 	si.SetTimerID(it.id)
 	si.SetSigval(it.sigval)
 	// si_overrun is set when the signal is dequeued.
-	//
-	// signalLock returned it.target.tg's current handler with sh.mu held;
-	// checklocks does not relate that result to the thread-group field.
-	if err := it.target.sendSignalTimerLocked(si, it.group, false /* forced */, it); err != nil { // +checklocksignore
+	if err := it.target.sendSignalTimerLocked(si, it.group, false /* forced */, it); err != nil {
 		it.signalRejectedLocked()
 	}
 }
@@ -302,13 +355,16 @@ func (t *Task) IntervalTimerGetoverrun(id linux.TimerID) (int32, error) {
 	if it == nil {
 		return 0, linuxerr.EINVAL
 	}
-	// By timer_create(2) invariant, either it.target == nil (in which case
-	// it.overrunLast is immutably 0) or t.tg == it.target.tg; and the fact
-	// that t is executing timer_getoverrun(2) means that t.tg can't be
-	// completing execve, so t.tg.signalHandlers can't be changing, allowing us
-	// to lock t.tg.signalHandlers.mu without holding the TaskSet mutex.
-	t.tg.signalHandlers.mu.Lock()
-	defer t.tg.signalHandlers.mu.Unlock()
+	if it.target == nil {
+		// it sends no signals, so it has no overruns.
+		return 0, nil
+	}
+	// By timer_create(2) invariant, t.tg == it.target.tg; and the fact that t
+	// is executing timer_getoverrun(2) means that t.tg can't be completing
+	// execve, so it.target.tg.signalHandlers can't be changing, allowing us to
+	// lock it.target.tg.signalHandlers.mu without holding the TaskSet mutex.
+	it.target.tg.signalHandlers.mu.Lock()
+	defer it.target.tg.signalHandlers.mu.Unlock()
 	// This is consistent with Linux after 78c9c4dfbf8c ("posix-timers:
 	// Sanitize overrun handling").
 	return saturateI32FromU64(it.overrunLast), nil
