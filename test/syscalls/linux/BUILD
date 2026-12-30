@@ -2339,6 +2339,7 @@ cc_binary(
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
+        ":unix_domain_socket_test_util",
         "//test/util:cleanup",
         "//test/util:file_descriptor",
         "//test/util:fs_util",

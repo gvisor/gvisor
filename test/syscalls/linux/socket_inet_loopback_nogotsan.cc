@@ -129,19 +129,7 @@ void AutobindAvoidsOtherBoundPorts(int type, int optname, Autobind autobind) {
   // A map of port to file descriptor binding the port.
   std::map<uint16_t, FileDescriptor> bound_sockets;
 
-  // Reduce number of ephemeral ports if permitted to reduce running time of
-  // the test.
-  const int nports = ASSERT_NO_ERRNO_AND_VALUE(MaybeLimitEphemeralPorts());
-
-  // In native hostinet runs, tests often cannot write to
-  // /proc/sys/net/ipv4/ip_local_port_range to reduce the ephemeral ports. If it
-  // defaults to the standard ~28,000 ports (between 32768 and 60999),
-  // attempting to exhaust all of them inside a single test will cause it to hit
-  // EMFILE or exceed test timeout. This is not an issue in non-native runs
-  // (gVisor sandbox) because the sandbox setup has privileges to write to its
-  // own virtual /proc, successfully limiting ports to ~50. We skip native cases
-  // since port exhaust tests are intended for constrained ranges anyway.
-  SKIP_IF(nports > 1000);
+  ASSERT_NO_ERRNO(LimitEphemeralPorts());
 
   // Exhaust all ephemeral ports.
   while (true) {

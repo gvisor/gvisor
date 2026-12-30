@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -38,7 +39,7 @@ namespace testing {
 using ConnectStressTest = SocketPairTest;
 
 TEST_P(ConnectStressTest, Reset) {
-  const int nports = ASSERT_NO_ERRNO_AND_VALUE(MaybeLimitEphemeralPorts());
+  const int nports = ASSERT_NO_ERRNO_AND_VALUE(LimitEphemeralPorts());
   for (int i = 0; i < nports * 2; i++) {
     const std::unique_ptr<SocketPair> sockets =
         ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
@@ -62,7 +63,7 @@ TEST_P(ConnectStressTest, Reset) {
 // Tests that opening too many connections -- without closing them -- does lead
 // to port exhaustion.
 TEST_P(ConnectStressTest, TooManyOpen) {
-  const int nports = ASSERT_NO_ERRNO_AND_VALUE(MaybeLimitEphemeralPorts());
+  const int nports = ASSERT_NO_ERRNO_AND_VALUE(LimitEphemeralPorts());
   int err_num = 0;
   std::vector<std::unique_ptr<SocketPair>> sockets =
       std::vector<std::unique_ptr<SocketPair>>(nports);
@@ -95,6 +96,24 @@ INSTANTIATE_TEST_SUITE_P(
 // a persistent listener (if applicable).
 class PersistentListenerConnectStressTest : public SocketPairTest {
  protected:
+  void SetUp() override {
+    if (GetParam().type != SOCK_STREAM) {
+      return;  // Only TCP has TIME-WAIT.
+    }
+    if (IsRunningOnGvisor() && !IsRunningWithHostinet()) {
+      return;  // Netstack also reuses ports in the first second of uptime.
+    }
+    // Linux stores the time of a connection's last timestamp in whole seconds
+    // of uptime, and 0 means that there was no timestamp. The port of a
+    // connection without a timestamp cannot be reused in TIME-WAIT, so don't
+    // connect in the first second after boot. Wait one more second because the
+    // stored time comes from a coarse clock, which can be late.
+    const struct timespec earliest = {.tv_sec = 2};
+    ASSERT_EQ(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &earliest,
+                              /*rmtp=*/nullptr),
+              0);
+  }
+
   // NewSocketSleep is the same as NewSocketPair, but will sleep once and retry
   // if this connection fails due to EADDRNOTAVAIL.
   PosixErrorOr<std::unique_ptr<SocketPair>> NewSocketSleep() {
@@ -117,7 +136,7 @@ class PersistentListenerConnectStressTest : public SocketPairTest {
 };
 
 TEST_P(PersistentListenerConnectStressTest, ShutdownCloseFirst) {
-  const int nports = ASSERT_NO_ERRNO_AND_VALUE(MaybeLimitEphemeralPorts());
+  const int nports = ASSERT_NO_ERRNO_AND_VALUE(LimitEphemeralPorts());
   for (int i = 0; i < nports * 2; i++) {
     SCOPED_TRACE(i);
     std::unique_ptr<SocketPair> sockets =
@@ -139,7 +158,7 @@ TEST_P(PersistentListenerConnectStressTest, ShutdownCloseFirst) {
 }
 
 TEST_P(PersistentListenerConnectStressTest, ShutdownCloseSecond) {
-  const int nports = ASSERT_NO_ERRNO_AND_VALUE(MaybeLimitEphemeralPorts());
+  const int nports = ASSERT_NO_ERRNO_AND_VALUE(LimitEphemeralPorts());
   for (int i = 0; i < nports * 2; i++) {
     const std::unique_ptr<SocketPair> sockets =
         ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
@@ -160,7 +179,7 @@ TEST_P(PersistentListenerConnectStressTest, ShutdownCloseSecond) {
 }
 
 TEST_P(PersistentListenerConnectStressTest, Close) {
-  const int nports = ASSERT_NO_ERRNO_AND_VALUE(MaybeLimitEphemeralPorts());
+  const int nports = ASSERT_NO_ERRNO_AND_VALUE(LimitEphemeralPorts());
   for (int i = 0; i < nports * 2; i++) {
     std::unique_ptr<SocketPair> sockets =
         ASSERT_NO_ERRNO_AND_VALUE(NewSocketSleep());

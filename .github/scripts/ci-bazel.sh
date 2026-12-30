@@ -107,16 +107,6 @@ runtime_failures=(
   # oversized packet, and recvfrom blocks until the test times out.
   -//test/syscalls:packet_mmap_test_native
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18728): Re-enable these
-  # after the pipe and UDP exhaustion tests bound their resources. Both pipe2
-  # and socket reported EMFILE.
-  -//test/syscalls:pipe_test_native
-  -//test/syscalls:pipe_test_runsc_ptrace
-  -//test/syscalls:pipe_test_runsc_systrap_directfs
-  -//test/syscalls:pipe_test_runsc_systrap_overlay
-  -//test/syscalls:pipe_test_runsc_systrap_shared
-  -//test/syscalls:socket_ipv4_udp_unbound_loopback_nogotsan_test_runsc_systrap_hostnet
-
   # TODO(https://github.com/gvisor/gvisor/pull/18820): Re-enable these after
   # the loopback tests stop waiting a fixed time for events that must happen.
   # Under full-suite load, TCPListenShutdownConnectingRead read EAGAIN where
