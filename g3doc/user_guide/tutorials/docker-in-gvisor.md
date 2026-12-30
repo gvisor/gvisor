@@ -159,3 +159,6 @@ $ docker run -it --rm whalesay "Containers do not contain, but gVisor-s do!"
 
 > In the sandbox, we can also run privileged containers by `docker run -it
 > --privileged --rm whalesay "Containers do not contain, but gVisor-s do!"`
+
+To give GPUs to the containers in the sandbox, see
+[Docker in gVisor with GPUs](/docs/tutorials/docker-in-gvisor-gpu/).

@@ -1,0 +1,35 @@
+# The NVIDIA Container Toolkit needs glibc, so this image is not based on the
+# Alpine-based docker:dind image.
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+
+ARG DOCKER_VERSION=5:29.9.3-1~ubuntu.24.04~noble
+ARG DOCKER_BUILDX_VERSION=0.39.1-1~ubuntu.24.04~noble
+ARG CONTAINERD_VERSION=2.4.3-1~ubuntu.24.04~noble
+ARG NVIDIA_CONTAINER_TOOLKIT_VERSION=1.20.3-1
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl iproute2 iptables && \
+    install -m 0755 -d /etc/apt/keyrings && \
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+        -o /etc/apt/keyrings/docker.asc && \
+    echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" \
+        > /etc/apt/sources.list.d/docker.list && \
+    curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+        -o /etc/apt/keyrings/nvidia-container-toolkit.asc && \
+    echo "deb [signed-by=/etc/apt/keyrings/nvidia-container-toolkit.asc] https://nvidia.github.io/libnvidia-container/stable/deb/amd64 /" \
+        > /etc/apt/sources.list.d/nvidia-container-toolkit.list && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        docker-ce="${DOCKER_VERSION}" \
+        docker-ce-cli="${DOCKER_VERSION}" \
+        docker-buildx-plugin="${DOCKER_BUILDX_VERSION}" \
+        containerd.io="${CONTAINERD_VERSION}" \
+        nvidia-container-toolkit="${NVIDIA_CONTAINER_TOOLKIT_VERSION}" \
+        nvidia-container-toolkit-base="${NVIDIA_CONTAINER_TOOLKIT_VERSION}" \
+        libnvidia-container-tools="${NVIDIA_CONTAINER_TOOLKIT_VERSION}" \
+        libnvidia-container1="${NVIDIA_CONTAINER_TOOLKIT_VERSION}" && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY start-dockerd.sh /start-dockerd.sh
+ENTRYPOINT ["/start-dockerd.sh"]
