@@ -1448,3 +1448,72 @@ func TestGetByteSlicePtrZeroed(t *testing.T) {
 		putByteSlicePtr(s)
 	}
 }
+
+// recordingAddressSpace records the ranges that are mapped into it.
+type recordingAddressSpace struct {
+	platform.AddressSpace
+	maps []hostarch.AddrRange
+}
+
+func (as *recordingAddressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	as.maps = append(as.maps, hostarch.AddrRange{addr, addr + hostarch.Addr(fr.Length())})
+	return as.AddressSpace.MapFile(addr, f, fr, at, precommit)
+}
+
+func mmapThreeGiB(t *testing.T, ctx context.Context, effect memmap.MMapPlatformEffect) (hostarch.AddrRange, []hostarch.AddrRange) {
+	t.Helper()
+	const size = 3 << 30
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	t.Cleanup(mf.Destroy)
+	mm := testMemoryManager(ctx, t)
+	t.Cleanup(func() { mm.DecUsers(ctx) })
+	origAS := mm.as
+	recAS := &recordingAddressSpace{AddressSpace: origAS}
+	mm.as = recAS
+	t.Cleanup(func() { mm.as = origAS })
+
+	fr, err := mf.Allocate(size, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatalf("failed to allocate memory file range: %v", err)
+	}
+	mappable := NewSpecialMappable("three_gib", mf, fr)
+	t.Cleanup(func() { mappable.DecRef(ctx) })
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          size,
+		MappingIdentity: mappable,
+		Mappable:        mappable,
+		Perms:           hostarch.ReadWrite,
+		MaxPerms:        hostarch.AnyAccess,
+		PlatformEffect:  effect,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	return hostarch.AddrRange{addr, addr + size}, recAS.maps
+}
+
+// TestLargeDeviceMappingIsMappedWhole tests that a mapping of a proxied
+// device file reaches the platform as a single mapping. nvidia-uvm creates one
+// VA range for each mmap(), and CUDA waits for one that covers all of a managed
+// allocation.
+func TestLargeDeviceMappingIsMappedWhole(t *testing.T) {
+	want, maps := mmapThreeGiB(t, contexttest.Context(t), memmap.PlatformEffectPopulate)
+	if len(maps) != 1 || maps[0] != want {
+		t.Errorf("got platform mappings %v, want only %v", maps, want)
+	}
+}
+
+type killedContext struct {
+	context.Context
+}
+
+func (killedContext) Killed() bool { return true }
+
+// TestKilledTaskStopsLargeCommit tests that a killed task doesn't finish a
+// large MAP_POPULATE mapping.
+func TestKilledTaskStopsLargeCommit(t *testing.T) {
+	ar, maps := mmapThreeGiB(t, killedContext{contexttest.Context(t)}, memmap.PlatformEffectCommit)
+	if len(maps) != 1 || maps[0].Length() > 1<<30 {
+		t.Errorf("got platform mappings %v of %v, want one of at most 1 GiB", maps, ar)
+	}
+}
