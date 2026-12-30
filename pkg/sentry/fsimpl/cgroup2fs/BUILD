@@ -59,6 +59,26 @@ go_test(
     ],
 )
 
+go_test(
+    name = "cgroup2fs_placement_test",
+    size = "small",
+    srcs = ["cgroup_placement_test.go"],
+    deps = [
+        ":cgroup2fs",
+        "//pkg/abi/linux",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/fspath",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/kernel",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/kernel/sched",
+        "//pkg/sentry/mm",
+        "//pkg/sentry/vfs",
+        "//pkg/sync",
+    ],
+)
+
 declare_rwmutex(
     name = "tree_mutex",
     out = "tree_mutex.go",
