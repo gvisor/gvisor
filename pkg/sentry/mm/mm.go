@@ -329,6 +329,11 @@ type vma struct {
 	// being marked for COW
 	eagerForkCopy bool
 
+	// requirePlatformEffect is memmap.MMapOpts.RequirePlatformEffect. Such
+	// mappings may have host-device mmap semantics and must not be replaced
+	// just to populate an existing range in EnsureAddressSpaceMappings.
+	requirePlatformEffect bool
+
 	// sealed tells us whether the vma can be modified or not.
 	sealed bool
 
@@ -375,6 +380,7 @@ func (v *vma) copy() vma {
 		dontfork:       v.dontfork,
 		dontdump:       v.dontdump,
 		eagerForkCopy:  v.eagerForkCopy,
+		requirePlatformEffect: v.requirePlatformEffect,
 		sealed:         v.sealed,
 		mlockMode:      v.mlockMode,
 		numaPolicy:     v.numaPolicy,

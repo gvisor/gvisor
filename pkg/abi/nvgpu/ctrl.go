@@ -825,6 +825,23 @@ const (
 	NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS = 0x20801702
 )
 
+// From src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h:
+const (
+	NV2080_CTRL_GPU_INFO_INDEX_GPU_ATS_CAPABILITY     = 0x30
+	NV2080_CTRL_GPU_INFO_INDEX_GPU_ATS_CAPABILITY_YES = 0x1
+)
+
+// NV2080_CTRL_GPU_INFO is one entry of the gpuInfoList in
+// NV2080_CTRL_GPU_GET_INFO_V2_PARAMS, from
+// src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h.
+//
+// +marshal
+type NV2080_CTRL_GPU_INFO struct {
+	_     structs.HostLayout
+	Index uint32
+	Data  uint32
+}
+
 // From src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080nvlink.h:
 const (
 	NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS           = 0x20803001
