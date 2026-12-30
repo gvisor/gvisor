@@ -238,6 +238,100 @@ TEST(SetnsTest, ChangePIDNamespace) {
   ASSERT_THAT(prctl(PR_SET_CHILD_SUBREAPER, 0), SyscallSucceeds());
 }
 
+TEST(SetnsTest, RestoreCurrentPIDNamespaceAllowsCloneThread) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  EXPECT_THAT(
+      InForkedProcess([] {
+        struct PIDNSChildArgs {
+          int read_fd;
+          int write_fd;
+        };
+
+        const FileDescriptor current_pidns = TEST_CHECK_NO_ERRNO_AND_VALUE(
+            Open("/proc/thread-self/ns/pid", O_RDONLY));
+
+        int pfd[2];
+        TEST_PCHECK(pipe(pfd) == 0);
+        FileDescriptor pipe_read(pfd[0]);
+        FileDescriptor pipe_write(pfd[1]);
+
+        PIDNSChildArgs child_args = {pipe_read.get(), pipe_write.get()};
+
+        struct CloneArg {
+          char stack[16384] __attribute__((aligned(16)));
+          char stack_ptr[0];
+        };
+
+        // Create a child PID namespace with a live init process.
+        CloneArg child_clone_arg;
+        pid_t pid = clone(
+            +[](void* arg) {
+              auto* args = static_cast<PIDNSChildArgs*>(arg);
+              TEST_PCHECK(close(args->write_fd) == 0);
+              char buf;
+              TEST_PCHECK(RetryEINTR(read)(args->read_fd, &buf, 1) == 0);
+              _exit(0);
+              return 0;
+            },
+            child_clone_arg.stack_ptr, CLONE_NEWPID | SIGCHLD, &child_args);
+        TEST_PCHECK(pid >= 0);
+
+        char nspath[PATH_MAX];
+        snprintf(nspath, sizeof(nspath), "/proc/%d/ns/pid", pid);
+        const FileDescriptor child_pidns =
+            TEST_CHECK_NO_ERRNO_AND_VALUE(Open(nspath, O_RDONLY));
+
+        // Switch the PID namespace for subsequent children, then create a
+        // child in the child PID namespace.
+        TEST_CHECK_SUCCESS(setns(child_pidns.get(), CLONE_NEWPID));
+        pid_t child = fork();
+        TEST_PCHECK(child >= 0);
+        if (child == 0) {
+          _exit(0);
+        }
+        int status;
+        TEST_PCHECK(RetryEINTR(waitpid)(child, &status, 0) == child);
+        TEST_PCHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+        // Restore the current PID namespace. The task must remain able to
+        // create threads.
+        TEST_CHECK_SUCCESS(setns(current_pidns.get(), CLONE_NEWPID));
+
+        CloneArg thread_clone_arg;
+        pid_t tid = clone(
+            +[](void*) {
+              for (;;) {
+                pause();
+              }
+              return 0;
+            },
+            thread_clone_arg.stack_ptr,
+            CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_VM, nullptr);
+        TEST_PCHECK(tid >= 0);
+
+        // The task must also remain able to create a new child PID namespace.
+        CloneArg pidns_clone_arg;
+        pid_t pidns_child = clone(
+            +[](void*) {
+              _exit(0);
+              return 0;
+            },
+            pidns_clone_arg.stack_ptr, CLONE_NEWPID | SIGCHLD, nullptr);
+        TEST_PCHECK(pidns_child >= 0);
+        TEST_PCHECK(RetryEINTR(waitpid)(pidns_child, &status, 0) ==
+                    pidns_child);
+        TEST_PCHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+        pipe_write.reset();
+        TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+        TEST_PCHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        // Exit while the cloned thread stack is still valid.
+        _exit(0);
+      }),
+      IsPosixErrorOkAndHolds(0));
+}
+
 TEST(SetnsTest, ChangeMountNamespaceZeroFlags) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
 
