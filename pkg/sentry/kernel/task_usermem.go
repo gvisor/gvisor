@@ -15,8 +15,6 @@
 package kernel
 
 import (
-	"math"
-
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -161,11 +159,14 @@ func copyInIovec(ctx marshal.CopyContext, t *Task, addr hostarch.Addr) (hostarch
 		return hostarch.AddrRangeSeq{}, err
 	}
 	b := ctx.CopyScratchBuffer(iovecLength)
-	ar, err := makeIovec(ctx, t, addr, b)
-	if err != nil {
+	if _, err := ctx.CopyInBytes(addr, b); err != nil {
 		return hostarch.AddrRangeSeq{}, err
 	}
-	return hostarch.AddrRangeSeqOf(ar).TakeFirst(linux.MAX_RW_COUNT), nil
+	var ar [1]hostarch.AddrRange
+	if err := parseIovecs(t.MemoryManager(), b, ar[:]); err != nil {
+		return hostarch.AddrRangeSeq{}, err
+	}
+	return hostarch.AddrRangeSeqOf(ar[0]).TakeFirst(linux.MAX_RW_COUNT), nil
 }
 
 // copyInIovecs copies an array of numIovecs struct iovecs from the memory
@@ -195,24 +196,39 @@ func copyInIovecs(ctx marshal.CopyContext, t *Task, addr hostarch.Addr, numIovec
 		return nil, nil
 	}
 
-	var dst []hostarch.AddrRange
-	if numIovecs > 1 {
-		dst = make([]hostarch.AddrRange, 0, numIovecs)
-	}
-
 	if _, ok := addr.AddLength(uint64(numIovecs) * iovecLength); !ok {
 		return nil, linuxerr.EFAULT
 	}
 
-	b := ctx.CopyScratchBuffer(iovecLength)
-	for i := 0; i < numIovecs; i++ {
-		ar, err := makeIovec(ctx, t, addr, b)
+	dst := make([]hostarch.AddrRange, numIovecs)
+	b := ctx.CopyScratchBuffer(min(copyScratchBufferLen, numIovecs*iovecLength))
+	mem := t.MemoryManager()
+	for remaining := dst; len(remaining) > 0; {
+		// Validate complete entries before touching the next metadata page.
+		// A straddling entry still requires one exact descriptor-sized copy.
+		pageBytes := hostarch.Addr(hostarch.PageSize) - hostarch.PageOffset(addr)
+		count := min(len(remaining), int(pageBytes)/iovecLength, len(b)/iovecLength)
+		if count == 0 {
+			count = 1
+		}
+		batch := b[:count*iovecLength]
+		n, err := ctx.CopyInBytes(addr, batch)
 		if err != nil {
+			if count == 1 {
+				return []hostarch.AddrRange{}, err
+			}
+			// Retry individually to preserve validation error precedence.
+			b = b[:iovecLength]
+			continue
+		}
+		if n != len(batch) {
+			return []hostarch.AddrRange{}, linuxerr.EFAULT
+		}
+		if err := parseIovecs(mem, batch, remaining[:count]); err != nil {
 			return []hostarch.AddrRange{}, err
 		}
-		dst = append(dst, ar)
-
-		addr += iovecLength
+		remaining = remaining[count:]
+		addr += hostarch.Addr(len(batch))
 	}
 	// Truncate to MAX_RW_COUNT.
 	var total uint64
@@ -235,21 +251,22 @@ func checkArch(t *Task) error {
 	return nil
 }
 
-func makeIovec(ctx marshal.CopyContext, t *Task, addr hostarch.Addr, b []byte) (hostarch.AddrRange, error) {
-	if _, err := ctx.CopyInBytes(addr, b); err != nil {
-		return hostarch.AddrRange{}, err
+func parseIovecs(mem *mm.MemoryManager, b []byte, dst []hostarch.AddrRange) error {
+	for i := range dst {
+		offset := i * iovecLength
+		entry := b[offset : offset+iovecLength]
+		base := hostarch.Addr(hostarch.ByteOrder.Uint64(entry[0:8]))
+		length := int64(hostarch.ByteOrder.Uint64(entry[8:16]))
+		if length < 0 {
+			return linuxerr.EINVAL
+		}
+		ar, ok := mem.CheckIORange(base, length)
+		if !ok {
+			return linuxerr.EFAULT
+		}
+		dst[i] = ar
 	}
-
-	base := hostarch.Addr(hostarch.ByteOrder.Uint64(b[0:8]))
-	length := hostarch.ByteOrder.Uint64(b[8:16])
-	if length > math.MaxInt64 {
-		return hostarch.AddrRange{}, linuxerr.EINVAL
-	}
-	ar, ok := t.MemoryManager().CheckIORange(base, int64(length))
-	if !ok {
-		return hostarch.AddrRange{}, linuxerr.EFAULT
-	}
-	return ar, nil
+	return nil
 }
 
 // SingleIOSequence returns a usermem.IOSequence representing [addr,
