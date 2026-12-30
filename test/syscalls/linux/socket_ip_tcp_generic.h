@@ -15,6 +15,9 @@
 #ifndef GVISOR_TEST_SYSCALLS_LINUX_SOCKET_IP_TCP_GENERIC_H_
 #define GVISOR_TEST_SYSCALLS_LINUX_SOCKET_IP_TCP_GENERIC_H_
 
+#include <tuple>
+
+#include "gtest/gtest.h"
 #include "test/util/socket_util.h"
 
 namespace gvisor {
@@ -22,6 +25,11 @@ namespace testing {
 
 // Test fixture for tests that apply to pairs of connected TCP sockets.
 using TCPSocketPairTest = SocketPairTest;
+
+// Test fixture for tests that also apply to each way to shut down the write
+// side: SHUT_WR and SHUT_RDWR.
+using TCPSocketPairShutdownTest =
+    ::testing::TestWithParam<std::tuple<SocketPairKind, int>>;
 
 }  // namespace testing
 }  // namespace gvisor
