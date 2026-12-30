@@ -41,7 +41,7 @@ class Sandbox
 #### \_\_init\_\_
 
 ```python
-def __init__(self, runtime_dir: Optional[str] = None, sandbox_id: Optional[str] = None, network: Union[NetworkMode, str] = NetworkMode.NONE, env: Optional[Union[List[str], Dict[str, str]]] = None, mounts: Optional[Sequence[Union[Mount, Dict[str, Any]]]] = None, working_dir: str = "/", shared_root: Optional[str] = None)
+def __init__(self, runtime_dir: Optional[str] = None, sandbox_id: Optional[str] = None, network: Union[NetworkMode, str] = NetworkMode.NONE, env: Optional[Union[List[str], Dict[str, str]]] = None, mounts: Optional[Sequence[Union[Mount, Dict[str, Any]]]] = None, working_dir: str = "/", shared_root: Optional[str] = None, host_binary_mounts: bool = True)
 ```
 
 Initializes and starts a new sandbox.
@@ -63,13 +63,17 @@ Initializes and starts a new sandbox.
     working directory. After all users finish, the caller must unmount every
     bind mount on `null-netns` before removing the directory. Concurrent starts
     can stack multiple mounts on that file.
+*   `host_binary_mounts`: Whether to bind the host's binary and library
+    directories (`/bin`, `/usr`, `/lib`, `/lib64` and `/etc/alternatives`)
+    read-only into the sandbox. Defaults to True.
 
 **Raises:**
 
 *   `Error`: If sandbox creation fails.
 *   `ValueError`: If `shared_root` is empty or an invalid network mode,
     working_dir, mount, or environment variable format is provided.
-*   `TypeError`: If env, mounts, or network has an invalid type.
+*   `TypeError`: If env, mounts, network, or host_binary_mounts has an invalid
+    type.
 
 #### id
 

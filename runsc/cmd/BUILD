@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:defs.bzl", "go_library", "go_test", "go_test_run", "test_requirements")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -101,6 +101,9 @@ go_library(
 go_test(
     name = "cmd_test",
     size = "medium",
+    # Under the race detector, this test can take more than the 300 seconds of
+    # a medium test on the ARM64 executors.
+    timeout = "long",
     srcs = [
         "bootposture_test.go",
         "capability_test.go",
@@ -112,6 +115,7 @@ go_test(
         "gofer_test.go",
         "install_test.go",
         "list_test.go",
+        "main_test.go",
         "mitigate_test.go",
         "passfd_test.go",
         "path_test.go",
@@ -120,6 +124,7 @@ go_test(
         "read_test.go",
         "sandboxexec_test.go",
         "spec_test.go",
+        "stagedmount_test.go",
         "statefile_fixture_test.go",
         "statefile_test.go",
         "tar_test.go",
@@ -127,15 +132,19 @@ go_test(
     data = [
         "//:release",  # keep
         "//runsc",  # keep
+        "//test/cmd/test_app",
     ],
     embed = [":cmd"],
-    # TODO: Find why runsc's re-exec into a new user namespace sometimes fails
-    # with EPERM as an unprivileged user on the BuildBuddy executors, then run
-    # these tests unprivileged again. Privileged, they run as root and do not
-    # cover that path.
-    privileged = True,
+    # runsc's rootless path, which these tests run, re-executes into a new
+    # user namespace.
+    namespaces = True,
+    # Under the race detector, the test and the runsc processes that it starts
+    # use about 500 MiB. With the default memory, the VM evicts and reloads file
+    # pages until the test times out.
+    requirements = test_requirements(memory_mib = 1024),
     deps = [
         "//pkg/abi/linux",
+        "//pkg/atomicbitops",
         "//pkg/control/server",
         "//pkg/log",
         "//pkg/sentry/control/controlapi",
@@ -171,4 +180,50 @@ go_test(
         "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
+)
+
+go_test_run(
+    name = "cmd_bootposture_root_test",
+    size = "medium",
+    args = ["-test.run=^TestBootPosture$$"],
+    # Docker and containerd run runsc as root, so check the Sentry's posture
+    # as root in the initial user namespace too. cmd_test checks it in a user
+    # namespace. The no_directfs cases run only here: they run the Sentry as
+    # UID 65534, which a user namespace made by an unprivileged user does not
+    # map.
+    privileged = True,
+    # TestBootPosture skips under the race detector.
+    target_compatible_with = select({
+        "//tools:gotsan": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    test = ":cmd_test",
+)
+
+go_test_run(
+    name = "cmd_stagedmount_root_test",
+    size = "medium",
+    # This test can take more than the 300 seconds of a medium test on the
+    # ARM64 executors.
+    timeout = "long",
+    args = ["-test.run=^TestStagedMount"],
+    # As root in the initial user namespace, the gofer could create the
+    # mount point in the host's root. cmd_test checks it in a user namespace.
+    privileged = True,
+    # TestStagedMount skips under the race detector.
+    target_compatible_with = select({
+        "//tools:gotsan": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+    test = ":cmd_test",
+)
+
+go_test_run(
+    name = "cmd_tpu_root_test",
+    size = "small",
+    args = ["-test.run=^TestFindAllTPUs$$"],
+    # TestFindAllTPUs creates device nodes with mknod, which needs root in the
+    # initial user namespace.
+    privileged = True,
+    test = ":cmd_test",
 )

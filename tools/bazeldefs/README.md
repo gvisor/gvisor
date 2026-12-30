@@ -43,11 +43,10 @@ config also sets the matching Linux target platform. For a direct
 `--platforms=//tools/bazeldefs:rbe_linux_amd64` to select the target. BuildBuddy
 uses the execution platform's `Arch` property to route actions.
 
-Compilation and ordinary tests use OCI workers. Native, ptrace and
-systrap syscall tests request Firecracker and IPv6 on their test
-actions. Per-test properties take precedence over these defaults.
-`exec.bzl` translates these requirements into BuildBuddy execution
-properties.
+Compilation and ordinary tests use OCI workers. Tests that create
+namespaces or need root run in a VM. `with_test_requirements` in `exec.bzl`
+describes how to request one. Per-test properties take precedence over
+these defaults.
 
 The remote configuration enables cache chunking and writes detailed timing
 profiles, `bazel-remote-grpc.log`, and `execution_log.binpb.zst`. With

@@ -33,10 +33,8 @@ import (
 func main() {
     ctx := context.Background()
 
-    // Initialize a new sandbox.
-    // Note: WithNetworking(true) requires running as root.
-    // For this quickstart, we disable networking to allow running as non-root.
-    sb, err := sandbox.New(ctx, sandbox.WithNetworking(false))
+    // Initialize a new sandbox. It has no network by default.
+    sb, err := sandbox.New(ctx)
     if err != nil {
         log.Fatalf("Failed to create sandbox: %v", err)
     }
@@ -47,12 +45,15 @@ func main() {
     }()
 
     // Execute a command inside the sandbox.
-    stdout, stderr, err := sb.Exec(ctx, "uname", "-a")
+    res, err := sb.Exec(ctx, []string{"uname", "-a"})
     if err != nil {
-        log.Fatalf("Exec failed: %v, stderr: %s", err, stderr)
+        log.Fatalf("Exec failed: %v", err)
+    }
+    if res.ExitCode != 0 {
+        log.Fatalf("uname exited with %d, stderr: %s", res.ExitCode, res.Stderr)
     }
 
-    fmt.Printf("Stdout: %s", stdout)
+    fmt.Printf("Stdout: %s", res.Stdout)
 }
 ```
 
