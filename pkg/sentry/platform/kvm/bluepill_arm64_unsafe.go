@@ -93,6 +93,12 @@ func getHypercallID(addr uintptr) int {
 //
 //go:nosplit
 func bluepillStopGuest(c *vCPU) {
+	// If an NMI SError for SIGBUS is already pending, do not overwrite
+	// VSESR_EL2 with a bounce SError; the pending NMI will exit EL0.
+	if c.sigBusPending {
+		return
+	}
+
 	// vcpuSErrBounce is the event of system error for bouncing KVM.
 	vcpuSErrBounce := &kvmVcpuEvents{
 		exception: exception{
@@ -141,6 +147,7 @@ func bluepillSigBus(c *vCPU) {
 		}
 		throw("nmi sErr injection failed")
 	}
+	c.sigBusPending = true
 }
 
 // bluepillExtDabt is responsible for injecting external data abort.
@@ -169,6 +176,61 @@ func bluepillExtDabt(c *vCPU) {
 func bluepillHandleEnosys(c *vCPU) {
 	bluepillExtDabt(c)
 }
+
+// canKickAsync reports whether c is executing an active user Switch and is
+// eligible for an asynchronous preemption signal.
+//
+// +checkescape:hard
+//
+//go:nosplit
+func canKickAsync(c *vCPU) bool {
+	return c.active.get() != nil && c.switchingToUser.Load()
+}
+
+// redpillIfInGuest exits guest mode if the current thread is in guest mode.
+//
+// +checkescape:hard
+//
+//go:nosplit
+func redpillIfInGuest() {
+	redpill()
+}
+
+// bluepillShouldDropAsyncKick reports whether an asynchronous preemption kick
+// (without vCPUWaiter) should be ignored because c is not executing in EL0
+// with SError unmasked. Checking PSTATE avoids latching HCR_EL2.VSE while the
+// vCPU is in EL1.
+//
+//go:nosplit
+func bluepillShouldDropAsyncKick(c *vCPU) bool {
+	if !canKickAsync(c) {
+		return true
+	}
+	var pstate uint64
+	reg := kvmOneReg{
+		id:   _KVM_ARM64_REGS_PSTATE,
+		addr: uint64(uintptr(unsafe.Pointer(&pstate))), // escapes: no.
+	}
+	if c.getOneRegister(&reg) != 0 {
+		throw("failed to get PSTATE")
+	}
+	return pstate&ring0.PsrFlagsClear != ring0.UserFlagsSet
+}
+
+// bluepillShouldArmInterruptWindow reports whether an asynchronous preemption
+// kick should arm requestInterruptWindow. ARM64 KVM does not use
+// requestInterruptWindow.
+//
+//go:nosplit
+func bluepillShouldArmInterruptWindow(*vCPU) bool {
+	return false
+}
+
+// bluepillClearInterruptShadow is a no-op on ARM64, which has no x86-style
+// interrupt shadow blocking virtual interrupt injection.
+//
+//go:nosplit
+func bluepillClearInterruptShadow(*vCPU) {}
 
 // bluepillReadyStopGuest checks whether the current vCPU is ready for sError injection.
 //

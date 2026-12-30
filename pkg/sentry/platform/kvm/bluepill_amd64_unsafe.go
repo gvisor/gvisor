@@ -111,14 +111,13 @@ func bluepillStopGuest(c *vCPU) {
 	c.runData.requestInterruptWindow = 0
 }
 
-// bluepillSigBus is responsible for injecting NMI to trigger sigbus.
+// bluepillClearInterruptShadow clears any active x86 interrupt shadow (MOV SS,
+// POP SS, or STI) so pending interrupts or NMIs are delivered on the next
+// KVM_RUN instead of remaining blocked across consecutive shadowing
+// instructions.
 //
 //go:nosplit
-func bluepillSigBus(c *vCPU) {
-	// If the faulting instruction follows MOV SS or POP SS, the vCPU is in
-	// an interrupt shadow that blocks NMI delivery until that instruction
-	// completes. The instruction faults again on every retry, so clear the
-	// shadow to deliver the NMI at the faulting instruction.
+func bluepillClearInterruptShadow(c *vCPU) {
 	var events kvmVcpuEvents
 	if errno := hostsyscall.RawSyscallErrno( // escapes: no.
 		unix.SYS_IOCTL,
@@ -138,6 +137,17 @@ func bluepillSigBus(c *vCPU) {
 			throw("setting vCPU events failed")
 		}
 	}
+}
+
+// bluepillSigBus is responsible for injecting NMI to trigger sigbus.
+//
+//go:nosplit
+func bluepillSigBus(c *vCPU) {
+	// If the faulting instruction follows MOV SS or POP SS, the vCPU is in
+	// an interrupt shadow that blocks NMI delivery until that instruction
+	// completes. The instruction faults again on every retry, so clear the
+	// shadow to deliver the NMI at the faulting instruction.
+	bluepillClearInterruptShadow(c)
 	if errno := hostsyscall.RawSyscallErrno(
 		unix.SYS_IOCTL,
 		uintptr(c.fd),
@@ -151,6 +161,53 @@ func bluepillSigBus(c *vCPU) {
 //go:nosplit
 func bluepillHandleEnosys(c *vCPU) {
 	throw("run failed: ENOSYS")
+}
+
+// canKickAsync reports whether c is executing an active user Switch and is
+// eligible for an asynchronous preemption signal.
+//
+// +checkescape:hard
+//
+//go:nosplit
+func canKickAsync(c *vCPU) bool {
+	return c.active.get() != nil
+}
+
+// redpillIfInGuest exits guest mode if the current thread is in guest Ring 0.
+//
+// +checkescape:hard
+//
+//go:nosplit
+func redpillIfInGuest() {
+	if getcs()&3 == 0 {
+		redpill()
+	}
+}
+
+// bluepillShouldDropAsyncKick reports whether an asynchronous preemption kick
+// (without vCPUWaiter) should be ignored because c is not executing user code.
+//
+//go:nosplit
+func bluepillShouldDropAsyncKick(c *vCPU) bool {
+	return c.active.get() == nil
+}
+
+// bluepillShouldArmInterruptWindow reports whether an asynchronous preemption
+// kick that was not immediately injectable should arm requestInterruptWindow.
+// On amd64, Ring 3 interrupt shadows (MOV SS / POP SS) have IF=1 with user
+// RFLAGS and must arm the window so guest code cannot evade preemption,
+// whereas Ring 0 kicks (IF=0 or kernel RFLAGS) are dropped.
+//
+//go:nosplit
+func bluepillShouldArmInterruptWindow(c *vCPU) bool {
+	if c.runData.ifFlag == 0 || c.runData.readyForInterruptInjection != 0 {
+		return false
+	}
+	var uregs userRegs
+	if c.getUserRegisters(&uregs) != 0 {
+		throw("failed to get user registers")
+	}
+	return !ring0.IsKernelFlags(uregs.RFLAGS)
 }
 
 // bluepillReadyStopGuest checks whether the current vCPU is ready for interrupt injection.

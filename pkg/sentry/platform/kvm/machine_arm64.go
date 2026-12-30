@@ -42,6 +42,10 @@ type vCPUArchState struct {
 	// switching to user mode. It is set before the SwitchToUser call
 	// and unset after.
 	switchingToUser atomicbitops.Bool
+
+	// sigBusPending is true while an NMI SError is pending delivery to EL0.
+	// Accessed only on this vCPU's owning OS thread.
+	sigBusPending bool
 }
 
 const (
@@ -186,6 +190,8 @@ func archPhysicalRegions(maps *selfmaps.File, physicalRegions []physicalRegion) 
 }
 
 // +checkescape:hard
+//
+//go:noinline
 func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) {
 	*info = linux.SignalInfo{
 		Signo: signal,

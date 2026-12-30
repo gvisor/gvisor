@@ -26,9 +26,15 @@ import (
 // KVM platform.
 func (*KVM) archSyscallFilters() seccomp.SyscallRules {
 	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
-		unix.SYS_IOCTL: seccomp.PerArg{
-			seccomp.NonNegativeFD{},
-			seccomp.EqualTo(KVM_SET_VCPU_EVENTS),
+		unix.SYS_IOCTL: seccomp.Or{
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.EqualTo(KVM_SET_VCPU_EVENTS),
+			},
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.EqualTo(_KVM_GET_ONE_REG),
+			},
 		},
 		// PR_PAC_SET_ENABLED_KEYS is called from loadSegments to disable
 		// host pointer authentication on each vCPU host thread. See

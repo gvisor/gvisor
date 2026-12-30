@@ -241,6 +241,9 @@ func (*context) PrepareExecve() {}
 // PrepareExit implements platform.Context.PrepareExit.
 func (*context) PrepareExit() {}
 
+// PrepareYield implements platform.Context.PrepareYield.
+func (*context) PrepareYield() {}
+
 // PTrace represents a collection of ptrace subprocesses.
 type PTrace struct {
 	platform.MMapMinAddr

@@ -20,17 +20,26 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/synchronization/barrier.h"
 #include "test/syscalls/linux/rseq/test.h"
 #include "test/syscalls/linux/rseq/uapi.h"
+#include "test/util/cleanup.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
 #include "test/util/multiprocess_util.h"
+#include "test/util/platform_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -206,6 +215,69 @@ TEST(RseqTest, MembarrierResetsCpuIdStart) {
   RunChildTest(kRseqTestMembarrierResetsCpuIdStart, 0);
 }
 #endif
+
+inline void CpuRelax() {
+#if defined(__x86_64__)
+  __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__)
+  __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+// Test that rseq registration, CPU ID reads, and critical-section aborts
+// make steady progress while oversubscribed spinners saturate all CPUs.
+TEST(RseqTest, ProgressUnderSpinContention) {
+  const DisableSave ds;  // Too many threads.
+  SKIP_IF(GvisorPlatform() == Platform::kSlimVM);
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(RSeqSupported()));
+
+  const int ncpus = NumCPUs();
+  ASSERT_GT(ncpus, 0);
+  const int num_spinners = std::clamp(ncpus * 3 + 4, 12, 200);
+
+  int ready_pipe[2];
+  ASSERT_THAT(pipe(ready_pipe), SyscallSucceeds());
+  FileDescriptor ready_r(ready_pipe[0]);
+  FileDescriptor ready_w(ready_pipe[1]);
+
+  // Fork a child process while single-threaded so it can safely spawn
+  // oversubscribed spinner threads without affecting ForkAndExec below.
+  pid_t spinner_pid = fork();
+  if (spinner_pid == 0) {
+    ready_r.reset();
+    absl::Barrier ready(num_spinners);
+    std::vector<std::unique_ptr<ScopedThread>> threads;
+    threads.reserve(num_spinners - 1);
+    for (int i = 0; i < num_spinners - 1; ++i) {
+      threads.push_back(std::make_unique<ScopedThread>([&]() {
+        ready.Block();
+        while (true) {
+          CpuRelax();
+        }
+      }));
+    }
+    ready.Block();
+    char b = 'r';
+    TEST_CHECK(RetryEINTR(write)(ready_w.get(), &b, 1) == 1);
+    while (true) {
+      CpuRelax();
+    }
+  }
+  ASSERT_THAT(spinner_pid, SyscallSucceeds());
+  ready_w.reset();
+  auto kill_spinner = Cleanup([spinner_pid]() {
+    kill(spinner_pid, SIGKILL);
+    int status = 0;
+    RetryEINTR(waitpid)(spinner_pid, &status, 0);
+  });
+
+  char b = 0;
+  ASSERT_THAT(RetryEINTR(read)(ready_r.get(), &b, 1),
+              SyscallSucceedsWithValue(1));
+
+  RunChildTest(kRseqTestCPU, 0);
+  RunChildTest(kRseqTestAbort, 0);
+}
 
 }  // namespace
 

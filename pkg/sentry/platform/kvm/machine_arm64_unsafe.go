@@ -320,6 +320,11 @@ func (c *vCPU) setSystemTime() error {
 
 //go:nosplit
 func (c *vCPU) loadSegments(tid uint64) {
+	// Sentry KVM pairs LockOSThread/UnlockOSThread so Go Ms do not exit and
+	// recycle host TIDs; a matching tid means host PAC is already disabled.
+	if c.tid.Load() == tid {
+		return
+	}
 	// Disable host pointer authentication on this thread before any
 	// bluepill entry. See disableHostPAC() for the rationale.
 	disableHostPAC()
@@ -402,7 +407,7 @@ func (c *vCPU) setOneRegister(reg *kvmOneReg) error {
 
 //go:nosplit
 func (c *vCPU) getOneRegister(reg *kvmOneReg) unix.Errno {
-	return hostsyscall.RawSyscallErrno(
+	return hostsyscall.RawSyscallErrno( // escapes: no.
 		unix.SYS_IOCTL,
 		uintptr(c.fd),
 		_KVM_GET_ONE_REG,
@@ -461,9 +466,9 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 	entersyscall()
 	bluepill(c)
 	vector = c.CPU.SwitchToUser(switchOpts)
-	exitsyscall()
-
+	c.sigBusPending = false
 	c.switchingToUser.Store(false)
+	exitsyscall()
 
 	switch vector {
 	case ring0.Syscall:
