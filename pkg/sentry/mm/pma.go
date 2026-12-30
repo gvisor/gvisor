@@ -113,6 +113,16 @@ func (mm *MemoryManager) existingVecPMAsLocked(ars hostarch.AddrRangeSeq, at hos
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
 func (mm *MemoryManager) getPMAsLocked(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, at hostarch.AccessType, callerIndirectCommit, forPin bool) (pmaIterator, pmaGapIterator, error) {
+	pseg, pgap, _, err := mm.getPMAsOptLocked(ctx, vseg, ar, at, callerIndirectCommit, forPin)
+	return pseg, pgap, err
+}
+
+// getPMAsOptLocked is equivalent to getPMAsLocked, but also returns the range
+// that should be passed as optAR to mapASOptLocked when mapping ar.
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) getPMAsOptLocked(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, at hostarch.AccessType, callerIndirectCommit, forPin bool) (pmaIterator, pmaGapIterator, hostarch.AddrRange, error) {
 	if checkInvariants {
 		if !ar.WellFormed() || ar.Length() == 0 {
 			panic(fmt.Sprintf("invalid ar: %v", ar))
@@ -134,9 +144,9 @@ func (mm *MemoryManager) getPMAsLocked(ctx context.Context, vseg vmaIterator, ar
 	}
 	ar = hostarch.AddrRange{ar.Start.RoundDown(), end}
 
-	pstart, pend, perr := mm.getPMAsInternalLocked(ctx, vseg, ar, at, callerIndirectCommit, forPin)
+	pstart, pend, optAR, perr := mm.getPMAsInternalLocked(ctx, vseg, ar, at, callerIndirectCommit, forPin)
 	if pend.Start() <= ar.Start {
-		return pmaIterator{}, pend, perr
+		return pmaIterator{}, pend, optAR, perr
 	}
 	// getPMAsInternalLocked may not have returned pstart due to iterator
 	// invalidation.
@@ -144,9 +154,9 @@ func (mm *MemoryManager) getPMAsLocked(ctx context.Context, vseg vmaIterator, ar
 		pstart = mm.findOrSeekPrevUpperBoundPMA(ar.Start, pend)
 	}
 	if perr != nil {
-		return pstart, pend, perr
+		return pstart, pend, optAR, perr
 	}
-	return pstart, pend, alignerr
+	return pstart, pend, optAR, alignerr
 }
 
 // getVecPMAsLocked ensures that pmas exist for all addresses in ars, and
@@ -180,7 +190,7 @@ func (mm *MemoryManager) getVecPMAsLocked(ctx context.Context, ars hostarch.Addr
 		}
 		ar = hostarch.AddrRange{ar.Start.RoundDown(), end}
 
-		_, pend, perr := mm.getPMAsInternalLocked(ctx, mm.vmas.FindSegment(ar.Start), ar, at, callerIndirectCommit, false /* forPin */)
+		_, pend, _, perr := mm.getPMAsInternalLocked(ctx, mm.vmas.FindSegment(ar.Start), ar, at, callerIndirectCommit, false /* forPin */)
 		if perr != nil {
 			return truncatedAddrRangeSeq(ars, arsit, pend.Start()), perr
 		}
@@ -219,7 +229,7 @@ func (mm *MemoryManager) getAllocationDirection(ar hostarch.AddrRange, vma *vma)
 	return pgalloc.BottomUp
 }
 
-// getPMAsInternalLocked is equivalent to getPMAsLocked, with the following
+// getPMAsInternalLocked is equivalent to getPMAsOptLocked, with the following
 // exceptions:
 //
 //   - getPMAsInternalLocked returns a pmaIterator on a best-effort basis (that
@@ -229,12 +239,12 @@ func (mm *MemoryManager) getAllocationDirection(ar hostarch.AddrRange, vma *vma)
 //     avoiding the overhead of retrieving it when it's not.
 //
 //   - getPMAsInternalLocked additionally requires that ar is page-aligned.
-//     getPMAsInternalLocked is an implementation helper for getPMAsLocked and
-//     getVecPMAsLocked; other clients should call one of those instead.
+//     getPMAsInternalLocked is an implementation helper for getPMAsOptLocked
+//     and getVecPMAsLocked; other clients should call one of those instead.
 //
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
-func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, at hostarch.AccessType, callerIndirectCommit, forPin bool) (pmaIterator, pmaGapIterator, error) {
+func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, at hostarch.AccessType, callerIndirectCommit, forPin bool) (pmaIterator, pmaGapIterator, hostarch.AddrRange, error) {
 	if checkInvariants {
 		if !ar.WellFormed() || ar.Length() == 0 || !ar.IsPageAligned() {
 			panic(fmt.Sprintf("invalid ar: %v", ar))
@@ -266,6 +276,15 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 	// ensure that we don't allocate or COW-break a pma we don't need.
 	pseg, pgap := mm.pmas.Find(ar.Start)
 	pstart := pseg
+	// A new private anonymous or copied pma may merge with neighbors that
+	// are already mapped. Mappable pmas may merge with unmapped neighbors
+	// (e.g. after mprotect), so they are still mapped whole.
+	optAR := maxMapAR
+	if pgap.Ok() && (vma.mappable == nil || vma.private && (at.Write || forPin)) {
+		optAR = pgap.Range()
+	} else if !pgap.Ok() && (at.Write || forPin) && pseg.ValuePtr().needCOW {
+		optAR = pseg.Range()
+	}
 	for {
 		// Get pmas for this vma.
 		vsegAR := vseg.Range().Intersect(ar)
@@ -337,7 +356,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					}
 					fr, err := mm.mf.Allocate(uint64(allocAR.Length()), allocOpts)
 					if err != nil {
-						return pstart, pgap, err
+						return pstart, pgap, optAR, err
 					}
 					if checkInvariants {
 						if !fr.WellFormed() || fr.Length() != uint64(allocAR.Length()) {
@@ -383,7 +402,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					}
 					// Install a pma for each translation.
 					if len(ts) == 0 {
-						return pstart, pgap, err
+						return pstart, pgap, optAR, err
 					}
 					pstart = pmaIterator{} // iterators invalidated
 					for _, t := range ts {
@@ -411,7 +430,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// The error returned by Translate is only significant if
 					// it occurred before ar.End.
 					if err != nil && vseg.addrRangeOf(ts[len(ts)-1].Source).End < ar.End {
-						return pstart, pgap, err
+						return pstart, pgap, optAR, err
 					}
 					// Rewind pseg to the first pma inserted and continue the
 					// loop to check if we need to break copy-on-write.
@@ -467,7 +486,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// Get internal mappings from the pma to copy from.
 					ims, err := pseg.getInternalMappingsLocked(copyAR)
 					if err != nil {
-						return pstart, pseg.PrevGap(), err
+						return pstart, pseg.PrevGap(), optAR, err
 					}
 					// Copy contents.
 					huge := mm.mf.HugepagesEnabled() && copyAR.IsHugePageAligned()
@@ -487,7 +506,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						err = &memmap.BusError{err}
 					}
 					if fr.Length() == 0 {
-						return pstart, pseg.PrevGap(), err
+						return pstart, pseg.PrevGap(), optAR, err
 					}
 					// Replace the pma with a copy in the part of the address
 					// range where copying was successful. This doesn't change
@@ -525,7 +544,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// The error returned by AllocateAndFill is only
 					// significant if it occurred before ar.End.
 					if err != nil && pseg.End() < ar.End {
-						return pstart, pseg.NextGap(), err
+						return pstart, pseg.NextGap(), optAR, err
 					}
 					// Ensure pseg and pgap are correct for the next iteration
 					// of the loop.
@@ -554,7 +573,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// Translations, then insert new pmas. This doesn't change
 					// RSS.
 					if len(ts) == 0 {
-						return pstart, pseg.PrevGap(), err
+						return pstart, pseg.PrevGap(), optAR, err
 					}
 					transMR := memmap.MappableRange{ts[0].Source.Start, ts[len(ts)-1].Source.End}
 					transAR := vseg.addrRangeOf(transMR)
@@ -584,7 +603,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					// The error returned by Translate is only significant if
 					// it occurred before ar.End.
 					if err != nil && pseg.End() < ar.End {
-						return pstart, pgap, err
+						return pstart, pgap, optAR, err
 					}
 					// Ensure pseg and pgap are correct for the next iteration
 					// of the loop.
@@ -605,9 +624,9 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 		// Go to the next vma.
 		if ar.End <= vseg.End() {
 			if pgap.Ok() {
-				return pstart, pgap, nil
+				return pstart, pgap, optAR, nil
 			}
-			return pstart, pseg.PrevGap(), nil
+			return pstart, pseg.PrevGap(), optAR, nil
 		}
 		vseg = vseg.NextSegment()
 	}
