@@ -14,18 +14,26 @@
 
 #include <errno.h>
 #include <poll.h>
+#include <sched.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <cstdint>
 #include <cstdio>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/strings/str_cat.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/util/epoll_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -259,6 +267,8 @@ std::string PrintClockId(::testing::TestParamInfo<int> info) {
       return "CLOCK_MONOTONIC";
     case CLOCK_BOOTTIME:
       return "CLOCK_BOOTTIME";
+    case CLOCK_REALTIME:
+      return "CLOCK_REALTIME";
     default:
       return absl::StrCat(info.param);
   }
@@ -267,6 +277,317 @@ std::string PrintClockId(::testing::TestParamInfo<int> info) {
 INSTANTIATE_TEST_SUITE_P(AllTimerTypes, TimerfdTest,
                          ::testing::Values(CLOCK_MONOTONIC, CLOCK_BOOTTIME),
                          PrintClockId);
+
+// Fixture for tests that check when an expiration becomes visible. The calling
+// thread stays on one CPU: on Linux, timers that are armed on different CPUs
+// can expire out of order.
+class TimerfdExpirationTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    cpu_set_t old_cpus;
+    ASSERT_THAT(sched_getaffinity(/*pid=*/0, sizeof(old_cpus), &old_cpus),
+                SyscallSucceeds());
+    const int cpu = sched_getcpu();
+    ASSERT_THAT(cpu, SyscallSucceeds());
+    cpu_set_t cpus;
+    CPU_ZERO(&cpus);
+    CPU_SET(cpu, &cpus);
+    ASSERT_THAT(sched_setaffinity(/*pid=*/0, sizeof(cpus), &cpus),
+                SyscallSucceeds());
+    old_cpus_ = old_cpus;
+  }
+
+  void TearDown() override {
+    if (old_cpus_.has_value()) {
+      ASSERT_THAT(sched_setaffinity(/*pid=*/0, sizeof(*old_cpus_), &*old_cpus_),
+                  SyscallSucceeds());
+    }
+  }
+
+ private:
+  // Set if SetUp changed the CPUs of the calling thread.
+  std::optional<cpu_set_t> old_cpus_;
+};
+
+PosixErrorOr<absl::Duration> Now(int clock) {
+  struct timespec now;
+  RETURN_ERROR_IF_SYSCALL_FAIL(clock_gettime(clock, &now));
+  return absl::DurationFromTimespec(now);
+}
+
+// Arms tfd to expire after delay, and returns the time of the expiration. The
+// time is absolute, because a relative CLOCK_REALTIME timer runs on
+// CLOCK_MONOTONIC.
+PosixErrorOr<absl::Duration> Arm(const FileDescriptor& tfd, int clock,
+                                 absl::Duration delay) {
+  ASSIGN_OR_RETURN_ERRNO(const absl::Duration now, Now(clock));
+  const absl::Duration expiration = now + delay;
+  const struct itimerspec its = {.it_value = absl::ToTimespec(expiration)};
+  RETURN_ERROR_IF_SYSCALL_FAIL(timerfd_settime(tfd.get(), TFD_TIMER_ABSTIME,
+                                               &its, /*old_value=*/nullptr));
+  return expiration;
+}
+
+// Arms tfd to expire soon, and returns after the expiration.
+void WaitUntilExpired(const FileDescriptor& tfd, int clock) {
+  const absl::Duration expiration =
+      ASSERT_NO_ERRNO_AND_VALUE(Arm(tfd, clock, absl::Microseconds(50)));
+  // Do not sleep until the expiration: the wakeup would give the kernel more
+  // time to handle it.
+  while (ASSERT_NO_ERRNO_AND_VALUE(Now(clock)) < expiration) {
+  }
+  // The interrupt of the timer can come later than the time that clock_gettime
+  // reports. A sleep until the same time ends after it, even if it starts late.
+  const struct timespec request = absl::ToTimespec(expiration);
+  ASSERT_EQ(clock_nanosleep(clock, TIMER_ABSTIME, &request, /*remain=*/nullptr),
+            0);
+}
+
+class TimerfdExpiredTest : public TimerfdExpirationTest,
+                           public ::testing::WithParamInterface<int> {
+ protected:
+  static constexpr int kIterations = 1000;
+};
+
+TEST_P(TimerfdExpiredTest, NonblockingRead) {
+  const FileDescriptor tfd =
+      ASSERT_NO_ERRNO_AND_VALUE(TimerfdCreate(GetParam(), TFD_NONBLOCK));
+  const DisableSave ds;  // Timing-related.
+  for (int i = 0; i < kIterations; i++) {
+    ASSERT_NO_FATAL_FAILURE(WaitUntilExpired(tfd, GetParam()));
+    uint64_t val;
+    ASSERT_THAT(read(tfd.get(), &val, sizeof(val)),
+                SyscallSucceedsWithValue(sizeof(val)))
+        << "iteration " << i;
+    ASSERT_EQ(val, 1);
+  }
+}
+
+TEST_P(TimerfdExpiredTest, NonblockingPoll) {
+  const FileDescriptor tfd =
+      ASSERT_NO_ERRNO_AND_VALUE(TimerfdCreate(GetParam(), /*flags=*/0));
+  const DisableSave ds;  // Timing-related.
+  for (int i = 0; i < kIterations; i++) {
+    ASSERT_NO_FATAL_FAILURE(WaitUntilExpired(tfd, GetParam()));
+    struct pollfd pfd = {.fd = tfd.get(), .events = POLLIN};
+    ASSERT_THAT(poll(&pfd, /*nfds=*/1, /*timeout=*/0),
+                SyscallSucceedsWithValue(1))
+        << "iteration " << i;
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(AllClocks, TimerfdExpiredTest,
+                         ::testing::Values(CLOCK_MONOTONIC, CLOCK_BOOTTIME,
+                                           CLOCK_REALTIME),
+                         PrintClockId);
+
+// Fixture with a periodic timer fd that an edge-triggered epoll instance
+// watches.
+class TimerfdEdgeTest : public ::testing::TestWithParam<int> {
+ protected:
+  static constexpr absl::Duration kPeriod = absl::Milliseconds(1);
+
+  void SetUp() override {
+    tfd_ = ASSERT_NO_ERRNO_AND_VALUE(TimerfdCreate(GetParam(), /*flags=*/0));
+    epoll_ = ASSERT_NO_ERRNO_AND_VALUE(NewEpollFD());
+    ASSERT_NO_ERRNO(RegisterEpollFD(epoll_.get(), tfd_.get(), EPOLLIN | EPOLLET,
+                                    /*data=*/0));
+    const struct itimerspec its = {
+        .it_interval = absl::ToTimespec(kPeriod),
+        .it_value = absl::ToTimespec(kPeriod),
+    };
+    ASSERT_THAT(
+        timerfd_settime(tfd_.get(), /*flags=*/0, &its, /*old_value=*/nullptr),
+        SyscallSucceeds());
+  }
+
+  int EpollWait(int timeout) {
+    struct epoll_event event;
+    return epoll_wait(epoll_.get(), &event, /*maxevents=*/1, timeout);
+  }
+
+  // Restore reports each registered file again.
+  const DisableSave ds_;
+  FileDescriptor tfd_;
+  FileDescriptor epoll_;
+};
+
+constexpr int kInfiniteTimeout = -1;
+
+// All expirations until the next read are one edge.
+TEST_P(TimerfdEdgeTest, Read) {
+  for (int i = 0; i < 3; i++) {
+    ASSERT_THAT(EpollWait(kInfiniteTimeout), SyscallSucceedsWithValue(1));
+    absl::SleepFor(5 * kPeriod);
+    ASSERT_THAT(EpollWait(/*timeout=*/0), SyscallSucceedsWithValue(0));
+    uint64_t val;
+    ASSERT_THAT(read(tfd_.get(), &val, sizeof(val)),
+                SyscallSucceedsWithValue(sizeof(val)));
+    EXPECT_GT(val, 1);
+  }
+}
+
+// The next expiration after timerfd_gettime is a new edge, even if nobody reads
+// the timer fd.
+TEST_P(TimerfdEdgeTest, Gettime) {
+  for (int i = 0; i < 3; i++) {
+    ASSERT_THAT(EpollWait(kInfiniteTimeout), SyscallSucceedsWithValue(1));
+    struct itimerspec its;
+    ASSERT_THAT(timerfd_gettime(tfd_.get(), &its), SyscallSucceeds());
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(AllTimerTypes, TimerfdEdgeTest,
+                         ::testing::Values(CLOCK_MONOTONIC, CLOCK_BOOTTIME),
+                         PrintClockId);
+
+// The fds that a WaitOp can wait for.
+struct WaitFds {
+  FileDescriptor timer;
+  FileDescriptor epoll;  // Watches timer.
+  // Watch epoll, since before and since after it watches timer.
+  FileDescriptor early_nested_epoll;
+  FileDescriptor late_nested_epoll;
+};
+
+// A syscall that waits until a timer fd is readable, directly or through epoll
+// instances, and returns the number of ready fds.
+struct WaitOp {
+  const char* name;
+  int (*call)(const WaitFds& fds, absl::Duration timeout);
+};
+
+int Poll(const FileDescriptor& fd, absl::Duration timeout) {
+  struct pollfd pfd = {.fd = fd.get(), .events = POLLIN};
+  return poll(&pfd, /*nfds=*/1, absl::ToInt64Milliseconds(timeout));
+}
+
+int EpollWait(const FileDescriptor& fd, absl::Duration timeout) {
+  struct epoll_event event;
+  return epoll_wait(fd.get(), &event, /*maxevents=*/1,
+                    absl::ToInt64Milliseconds(timeout));
+}
+
+constexpr WaitOp kWaitOps[] = {
+    {
+        .name = "Poll",
+        .call = [](const WaitFds& fds,
+                   absl::Duration timeout) { return Poll(fds.timer, timeout); },
+    },
+    {
+        .name = "Select",
+        .call =
+            [](const WaitFds& fds, absl::Duration timeout) {
+              fd_set read_fds;
+              FD_ZERO(&read_fds);
+              FD_SET(fds.timer.get(), &read_fds);
+              struct timeval tv = absl::ToTimeval(timeout);
+              return select(fds.timer.get() + 1, &read_fds,
+                            /*writefds=*/nullptr, /*exceptfds=*/nullptr, &tv);
+            },
+    },
+    {
+        .name = "EpollWait",
+        .call =
+            [](const WaitFds& fds, absl::Duration timeout) {
+              return EpollWait(fds.epoll, timeout);
+            },
+    },
+    {
+        .name = "PollEpoll",
+        .call = [](const WaitFds& fds,
+                   absl::Duration timeout) { return Poll(fds.epoll, timeout); },
+    },
+    {
+        .name = "EpollWaitEarlyNested",
+        .call =
+            [](const WaitFds& fds, absl::Duration timeout) {
+              return EpollWait(fds.early_nested_epoll, timeout);
+            },
+    },
+    {
+        .name = "EpollWaitLateNested",
+        .call =
+            [](const WaitFds& fds, absl::Duration timeout) {
+              return EpollWait(fds.late_nested_epoll, timeout);
+            },
+    },
+    {
+        .name = "PollEarlyNestedEpoll",
+        .call =
+            [](const WaitFds& fds, absl::Duration timeout) {
+              return Poll(fds.early_nested_epoll, timeout);
+            },
+    },
+    {
+        .name = "PollLateNestedEpoll",
+        .call =
+            [](const WaitFds& fds, absl::Duration timeout) {
+              return Poll(fds.late_nested_epoll, timeout);
+            },
+    },
+};
+
+class TimerfdTimeoutTest
+    : public TimerfdExpirationTest,
+      public ::testing::WithParamInterface<std::tuple<int, WaitOp>> {
+ public:
+  static std::string Name(const ::testing::TestParamInfo<ParamType>& info) {
+    const auto& [clock, op] = info.param;
+    return absl::StrCat(PrintClockId({clock, info.index}), "_", op.name);
+  }
+
+ protected:
+  static PosixErrorOr<WaitFds> MakeWaitFds(int clock) {
+    ASSIGN_OR_RETURN_ERRNO(FileDescriptor timer,
+                           TimerfdCreate(clock, /*flags=*/0));
+    ASSIGN_OR_RETURN_ERRNO(FileDescriptor epoll, NewEpollFD());
+    ASSIGN_OR_RETURN_ERRNO(FileDescriptor early_nested_epoll, NewEpollFD());
+    ASSIGN_OR_RETURN_ERRNO(FileDescriptor late_nested_epoll, NewEpollFD());
+    RETURN_IF_ERRNO(RegisterEpollFD(early_nested_epoll.get(), epoll.get(),
+                                    EPOLLIN, /*data=*/0));
+    RETURN_IF_ERRNO(
+        RegisterEpollFD(epoll.get(), timer.get(), EPOLLIN, /*data=*/0));
+    RETURN_IF_ERRNO(RegisterEpollFD(late_nested_epoll.get(), epoll.get(),
+                                    EPOLLIN, /*data=*/0));
+    return WaitFds{
+        .timer = std::move(timer),
+        .epoll = std::move(epoll),
+        .early_nested_epoll = std::move(early_nested_epoll),
+        .late_nested_epoll = std::move(late_nested_epoll),
+    };
+  }
+};
+
+// The timeout starts after the time that the expiration is based on, so the
+// timer expires no later than the timeout.
+TEST_P(TimerfdTimeoutTest, ExpiresAtTimeout) {
+  constexpr int kIterations = 50;
+  constexpr absl::Duration kDelay = absl::Milliseconds(1);
+  const auto& [clock, op] = GetParam();
+  const WaitFds fds = ASSERT_NO_ERRNO_AND_VALUE(MakeWaitFds(clock));
+  const DisableSave ds;  // Timing-related.
+  for (int i = 0; i < kIterations; i++) {
+    const absl::Duration expiration =
+        ASSERT_NO_ERRNO_AND_VALUE(Arm(fds.timer, clock, kDelay));
+    const int ready = op.call(fds, kDelay);
+    if (clock == CLOCK_REALTIME && ready == 0) {
+      // The timeout does not run on CLOCK_REALTIME, which can be set back.
+      const absl::Duration now = ASSERT_NO_ERRNO_AND_VALUE(Now(clock));
+      ASSERT_LT(now, expiration)
+          << "iteration " << i << ": the expired timer fd was not reported";
+      continue;
+    }
+    ASSERT_THAT(ready, SyscallSucceedsWithValue(1)) << "iteration " << i;
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(AllClocksAndOps, TimerfdTimeoutTest,
+                         ::testing::Combine(::testing::Values(CLOCK_MONOTONIC,
+                                                              CLOCK_BOOTTIME,
+                                                              CLOCK_REALTIME),
+                                            ::testing::ValuesIn(kWaitOps)),
+                         TimerfdTimeoutTest::Name);
 
 TEST(TimerfdClockRealtimeTest, ClockRealtime) {
   // Since CLOCK_REALTIME can, by definition, change, we can't make any
