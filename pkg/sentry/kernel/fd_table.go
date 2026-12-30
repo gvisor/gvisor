@@ -229,6 +229,11 @@ func (f *FDTable) String() string {
 // greater than or equal to the minFD parameter. All files will share the set
 // flags. Success is guaranteed to be all or none.
 func (f *FDTable) NewFDs(ctx context.Context, minFD int32, files []*vfs.FileDescription, flags FDFlags) (fds []int32, err error) {
+	return f.newFDs(ctx, minFD, files, flags, nil)
+}
+
+// newFDs implements NewFDs using dst as initial storage for the result.
+func (f *FDTable) newFDs(ctx context.Context, minFD int32, files []*vfs.FileDescription, flags FDFlags, dst []int32) ([]int32, error) {
 	if minFD < 0 {
 		// Don't accept negative FDs.
 		return nil, unix.EINVAL
@@ -263,6 +268,7 @@ func (f *FDTable) NewFDs(ctx context.Context, minFD int32, files []*vfs.FileDesc
 		max = minFD
 	}
 	// Install all entries.
+	fds := dst[:0]
 	for len(fds) < len(files) {
 		// Try to use free bit in fdBitmap.
 		// If all bits in fdBitmap are used, expand fd to the max.
@@ -309,13 +315,15 @@ func (f *FDTable) NewFDs(ctx context.Context, minFD int32, files []*vfs.FileDesc
 
 // NewFD allocates a file descriptor greater than or equal to minFD for
 // the given file description. If it succeeds, it takes a reference on file.
+//
+// +checkescape
 func (f *FDTable) NewFD(ctx context.Context, minFD int32, file *vfs.FileDescription, flags FDFlags) (int32, error) {
-	files := []*vfs.FileDescription{file}
-	fileSlice, error := f.NewFDs(ctx, minFD, files, flags)
-	if error != nil {
-		return -1, error
+	var buf [1]int32
+	fds, err := f.newFDs(ctx, minFD, []*vfs.FileDescription{file}, flags, buf[:])
+	if err != nil {
+		return -1, err
 	}
-	return fileSlice[0], nil
+	return fds[0], nil
 }
 
 // NewFDAt sets the file reference for the given FD. If there is an existing
