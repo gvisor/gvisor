@@ -392,6 +392,31 @@ TEST_P(HostPipeTest, NonblockingReadOpenWithoutWriter) {
       << "open(O_RDONLY|O_NONBLOCK) or read() blocked without a writer";
 }
 
+// Like a splice from any other pipe, a splice from a host pipe does not wait
+// for data if the output pipe is non-blocking or SPLICE_F_NONBLOCK is set.
+TEST_P(HostPipeTest, NonblockingSplice) {
+  const char* val = getenv(GetParam().c_str());
+  ASSERT_NE(val, nullptr);
+  const std::string path = JoinPath(val, "idle");
+  const FileDescriptor reader =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_RDONLY | O_NONBLOCK));
+  const FileDescriptor writer =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path, O_WRONLY | O_NONBLOCK));
+  ASSERT_THAT(fcntl(reader.get(), F_SETFL, 0), SyscallSucceeds());
+
+  for (const auto& [pipe_flags, splice_flags] :
+       {std::pair<int, unsigned>{0, SPLICE_F_NONBLOCK}, {O_NONBLOCK, 0}}) {
+    SCOPED_TRACE(absl::StrCat("pipe_flags=", pipe_flags));
+    int fds[2];
+    ASSERT_THAT(pipe2(fds, pipe_flags), SyscallSucceeds());
+    const FileDescriptor rfd(fds[0]);
+    const FileDescriptor wfd(fds[1]);
+    EXPECT_THAT(
+        splice(reader.get(), nullptr, wfd.get(), nullptr, 1, splice_flags),
+        SyscallFailsWithErrno(EAGAIN));
+  }
+}
+
 TEST_P(HostPipeTest, BlockingReadOpenInterruptedBySignal) {
   const char* val = getenv(GetParam().c_str());
   ASSERT_NE(val, nullptr);

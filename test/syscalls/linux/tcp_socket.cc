@@ -59,6 +59,7 @@
 #include "test/util/logging.h"
 #ifdef __linux__
 #include "test/util/memory_util.h"
+#include "test/util/proc_util.h"
 #endif  // __linux__
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
@@ -3139,6 +3140,98 @@ TEST_P(SimpleTcpSocketTest, SmallSegmentsQueuedWhileNotReading) {
     ASSERT_EQ(all.substr(i * kMsgLen, kMsgLen), kMsg) << "message " << i;
   }
 }
+
+// StartBlockedThread needs the /proc of Linux.
+#ifdef __linux__
+// Binds a listening socket to a loopback address and returns it and its
+// address.
+PosixErrorOr<std::pair<FileDescriptor, sockaddr_storage>> LoopbackListener(
+    int family) {
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor listener,
+                         Socket(family, SOCK_STREAM, IPPROTO_TCP));
+  ASSIGN_OR_RETURN_ERRNO(sockaddr_storage addr,
+                         InetLoopbackAddrZeroPort(family));
+  socklen_t addrlen = sizeof(addr);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      bind(listener.get(), AsSockAddr(&addr), addrlen));
+  RETURN_ERROR_IF_SYSCALL_FAIL(listen(listener.get(), SOMAXCONN));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockname(listener.get(), AsSockAddr(&addr), &addrlen));
+  return std::make_pair(std::move(listener), addr);
+}
+
+// Checks that a blocking read of client waits for data that server writes.
+void ExpectBlockingReadGetsData(const FileDescriptor& client,
+                                const FileDescriptor& server) {
+  constexpr char kData[] = "hello";
+  const auto reader = StartBlockedThread([&] {
+    char received[sizeof(kData)];
+    ASSERT_THAT(
+        RetryEINTR(recv)(client.get(), received, sizeof(received), MSG_WAITALL),
+        SyscallSucceedsWithValue(sizeof(kData)));
+    EXPECT_EQ(memcmp(received, kData, sizeof(kData)), 0);
+  });
+  // Nothing else ends the read if the write fails.
+  TEST_PCHECK(write(server.get(), kData, sizeof(kData)) == sizeof(kData));
+}
+
+// A disconnect clears a TCP socket's read shutdown, so a blocking read after
+// the socket connects again waits for data.
+TEST_P(SimpleTcpSocketTest, ReconnectAfterReadShutdownBlockingRead) {
+  // TODO(gvisor.dev/issue/18828): netstack fails to disconnect a TCP socket
+  // with EAFNOSUPPORT.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+
+  auto [listener1, addr1] =
+      ASSERT_NO_ERRNO_AND_VALUE(LoopbackListener(GetParam()));
+  auto [listener2, addr2] =
+      ASSERT_NO_ERRNO_AND_VALUE(LoopbackListener(GetParam()));
+  FileDescriptor client =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+  ASSERT_THAT(
+      RetryEINTR(connect)(client.get(), AsSockAddr(&addr1), sizeof(addr1)),
+      SyscallSucceeds());
+  FileDescriptor server1 =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener1.get(), nullptr, nullptr));
+
+  ASSERT_THAT(shutdown(client.get(), SHUT_RD), SyscallSucceeds());
+  char c;
+  ASSERT_THAT(RetryEINTR(recv)(client.get(), &c, sizeof(c), 0),
+              SyscallSucceedsWithValue(0));
+
+  struct sockaddr unspec = {};
+  unspec.sa_family = AF_UNSPEC;
+  ASSERT_THAT(connect(client.get(), &unspec, sizeof(unspec)),
+              SyscallSucceeds());
+  ASSERT_THAT(
+      RetryEINTR(connect)(client.get(), AsSockAddr(&addr2), sizeof(addr2)),
+      SyscallSucceeds());
+  FileDescriptor server2 =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener2.get(), nullptr, nullptr));
+  ExpectBlockingReadGetsData(client, server2);
+}
+
+// A read shutdown of a listening TCP socket stops it listening and does not
+// stay in effect, so a blocking read after the socket connects waits for
+// data.
+TEST_P(SimpleTcpSocketTest, ConnectAfterListenReadShutdownBlockingRead) {
+  // TODO(gvisor.dev/issue/18832): netstack fails the connect with EINVAL.
+  SKIP_IF(IsRunningOnGvisor() && !IsRunningWithHostinet());
+
+  auto [listener, addr] =
+      ASSERT_NO_ERRNO_AND_VALUE(LoopbackListener(GetParam()));
+  // The client is a listening socket that the read shutdown stops listening.
+  FileDescriptor client =
+      ASSERT_NO_ERRNO_AND_VALUE(LoopbackListener(GetParam())).first;
+  ASSERT_THAT(shutdown(client.get(), SHUT_RD), SyscallSucceeds());
+  ASSERT_THAT(
+      RetryEINTR(connect)(client.get(), AsSockAddr(&addr), sizeof(addr)),
+      SyscallSucceeds());
+  FileDescriptor server =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener.get(), nullptr, nullptr));
+  ExpectBlockingReadGetsData(client, server);
+}
+#endif  // __linux__
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, SimpleTcpSocketTest,
                          ::testing::Values(AF_INET, AF_INET6));

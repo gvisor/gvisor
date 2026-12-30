@@ -19,12 +19,15 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -610,6 +613,33 @@ TEST(SendFileTest, SendFileToPipe) {
   // Send with twice the size of the file, which should hit EOF.
   EXPECT_THAT(sendfile(wfd.get(), inf.get(), nullptr, kDataSize * 2),
               SyscallSucceedsWithValue(kDataSize));
+}
+
+// A sendfile to a blocking pipe returns what fits. It does not wait for space
+// for the rest of the file, or for the end of the file.
+TEST(SendFileTest, SendToPipeDoesNotWaitAfterTransfer) {
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  const FileDescriptor rfd(fds[0]);
+  const FileDescriptor wfd(fds[1]);
+  int pipe_size;
+  ASSERT_THAT(pipe_size = fcntl(wfd.get(), F_GETPIPE_SZ), SyscallSucceeds());
+  std::vector<char> buf(pipe_size);
+
+  for (const int file_size : {pipe_size - 1, pipe_size, 2 * pipe_size}) {
+    SCOPED_TRACE(absl::StrCat("file_size=", file_size));
+    const TempPath path = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+    const FileDescriptor in =
+        ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_RDWR));
+    ASSERT_THAT(ftruncate(in.get(), file_size), SyscallSucceeds());
+
+    const int want = std::min(file_size, pipe_size);
+    ASSERT_THAT(sendfile(wfd.get(), in.get(), nullptr, 3 * pipe_size),
+                SyscallSucceedsWithValue(want));
+    EXPECT_THAT(lseek(in.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(want));
+    ASSERT_THAT(ReadFd(rfd.get(), buf.data(), want),
+                SyscallSucceedsWithValue(want));
+  }
 }
 
 TEST(SendFileTest, SendFileToSelf) {
