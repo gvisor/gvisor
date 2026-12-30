@@ -8,8 +8,10 @@ package(
 go_library(
     name = "ext4",
     srcs = [
+        "checksum.go",
         "device.go",
         "ext4.go",
+        "superblock.go",
     ],
     importpath = "gvisor.dev/gvisor/pkg/ext4",
     visibility = ["//visibility:public"],
@@ -27,9 +29,26 @@ go_test(
     size = "small",
     srcs = [
         "device_test.go",
+        "superblock_test.go",
     ],
     embed = [":ext4"],
     deps = [
+        "//pkg/abi/ext4",
         "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "compatibility_test",
+    size = "medium",
+    srcs = [
+        "compatibility_test.go",
+    ],
+    data = [
+        "//pkg/ext4/ext4test:testdata",
+    ],
+    deps = [
+        ":ext4",
+        "//pkg/ext4/ext4test",
     ],
 )
