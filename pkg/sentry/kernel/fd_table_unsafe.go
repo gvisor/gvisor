@@ -105,12 +105,31 @@ func (f *FDTable) set(fd int32, file *vfs.FileDescription, flags FDFlags) *vfs.F
 //
 // +checklocks:f.mu
 func (f *FDTable) swap(fd int32, file *vfs.FileDescription, flags FDFlags) *vfs.FileDescription {
+	var desc *descriptor
+	if file != nil {
+		desc = &descriptor{
+			file:  file,
+			flags: flags,
+		}
+	}
+	return f.swapDescriptor(fd, desc)
+}
+
+// swapDescriptor replaces the descriptor at fd with desc and returns the
+// previous file without changing reference counts. Clearing an entry (desc ==
+// nil) does not allocate table storage.
+//
+// Precondition: if desc != nil, desc.file != nil and the caller must already
+// hold the table's reference on desc.file.
+//
+// +checklocks:f.mu
+func (f *FDTable) swapDescriptor(fd int32, desc *descriptor) *vfs.FileDescription {
 	slicePtr := f.slice.Load()
 
 	bucketN := fd >> fdsPerBucketShift
 	// Grow the table as required.
 	if length := len(*slicePtr); int(bucketN) >= length {
-		if file == nil {
+		if desc == nil {
 			return nil
 		}
 		newLen := int(bucketN) + 1
@@ -130,23 +149,15 @@ func (f *FDTable) swap(fd int32, file *vfs.FileDescription, flags FDFlags) *vfs.
 
 	bucket := slice[bucketN].Load()
 	if bucket == nil {
-		if file == nil {
+		if desc == nil {
 			return nil
 		}
 		bucket = &descriptorBucket{}
 		slice[bucketN].Store(bucket)
 	}
 
-	var desc *descriptor
-	if file != nil {
-		desc = &descriptor{
-			file:  file,
-			flags: flags,
-		}
-	}
-
 	// Update the single element.
-	orig := bucket[fd%fdsPerBucket].Swap(desc)
+	orig := bucket[fd&fdsPerBucketMask].Swap(desc)
 
 	if orig != nil {
 		return orig.file

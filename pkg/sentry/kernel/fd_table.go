@@ -225,6 +225,36 @@ func (f *FDTable) String() string {
 	return buf.String()
 }
 
+// maxFDLimit returns the effective exclusive upper bound on FD numbers for ctx.
+func (f *FDTable) maxFDLimit(ctx context.Context) int32 {
+	end := f.k.MaxFDLimit.Load()
+	if end <= 0 {
+		return 0
+	}
+	if limitSet := limits.FromContext(ctx); limitSet != nil {
+		lim := limitSet.Get(limits.NumberOfFiles)
+		// Only set if the limit is smaller than the max to avoid overflow.
+		if lim.Cur != limits.Infinity && lim.Cur < uint64(end) {
+			end = int32(lim.Cur)
+		}
+	}
+	return end
+}
+
+// nextFreeFD returns the lowest unset FD >= minFD.
+//
+// +checklocks:f.mu
+func (f *FDTable) nextFreeFD(minFD int32) uint32 {
+	// If FirstZero fails, either minFD is past the bitmap end or all bits in
+	// [minFD, bitmap.Size()) are set, so the next free FD is
+	// max(minFD, bitmap.Size()).
+	fd, err := f.fdBitmap.FirstZero(uint32(minFD))
+	if err != nil {
+		return max(uint32(minFD), uint32(f.fdBitmap.Size()))
+	}
+	return fd
+}
+
 // NewFDs allocates new FDs guaranteed to be the lowest number available
 // greater than or equal to the minFD parameter. All files will share the set
 // flags. Success is guaranteed to be all or none.
@@ -234,55 +264,30 @@ func (f *FDTable) NewFDs(ctx context.Context, minFD int32, files []*vfs.FileDesc
 		return nil, unix.EINVAL
 	}
 
-	// Default limit.
-	end := f.k.MaxFDLimit.Load()
-
-	// Ensure we don't get past the provided limit.
-	if limitSet := limits.FromContext(ctx); limitSet != nil {
-		lim := limitSet.Get(limits.NumberOfFiles)
-		// Only set if the limit is smaller than the max to avoid overflow.
-		if lim.Cur != limits.Infinity && lim.Cur < uint64(end) {
-			end = int32(lim.Cur)
-		}
-	}
-	if minFD+int32(len(files)) > end {
+	end := f.maxFDLimit(ctx)
+	if int64(minFD)+int64(len(files)) > int64(end) {
 		return nil, unix.EMFILE
 	}
+	if len(files) == 0 {
+		return nil, nil
+	}
+
+	fds = make([]int32, 0, len(files))
 
 	f.mu.Lock()
 
-	// max is used as the largest number in fdBitmap + 1.
-	max := int32(0)
-	if !f.fdBitmap.IsEmpty() {
-		max = int32(f.fdBitmap.Maximum())
-		max++
-	}
-
-	// Adjust max in case it is less than minFD.
-	if max < minFD {
-		max = minFD
-	}
 	// Install all entries.
 	for len(fds) < len(files) {
-		// Try to use free bit in fdBitmap.
-		// If all bits in fdBitmap are used, expand fd to the max.
-		fd, err := f.fdBitmap.FirstZero(uint32(minFD))
-		if err != nil {
-			fd = uint32(max)
-			max++
-		}
+		fd := f.nextFreeFD(minFD)
 		if fd >= uint32(end) {
 			break
 		}
 		f.fdBitmap.Add(fd)
-		if fd == uint32(max) {
-			max = int32(fd + 1)
-		}
 		if df := f.set(int32(fd), files[len(fds)], flags); df != nil {
 			panic("file set")
 		}
 		fds = append(fds, int32(fd))
-		minFD = int32(fd)
+		minFD = int32(fd) + 1
 	}
 
 	// Failure? Unwind existing FDs.
@@ -309,13 +314,39 @@ func (f *FDTable) NewFDs(ctx context.Context, minFD int32, files []*vfs.FileDesc
 
 // NewFD allocates a file descriptor greater than or equal to minFD for
 // the given file description. If it succeeds, it takes a reference on file.
+//
+// Precondition: file != nil.
 func (f *FDTable) NewFD(ctx context.Context, minFD int32, file *vfs.FileDescription, flags FDFlags) (int32, error) {
-	files := []*vfs.FileDescription{file}
-	fileSlice, error := f.NewFDs(ctx, minFD, files, flags)
-	if error != nil {
-		return -1, error
+	if minFD < 0 {
+		return -1, unix.EINVAL
 	}
-	return fileSlice[0], nil
+
+	end := f.maxFDLimit(ctx)
+	if minFD >= end {
+		return -1, unix.EMFILE
+	}
+
+	// Prepare the descriptor and reference before acquiring f.mu to keep the
+	// critical section minimal.
+	desc := &descriptor{
+		file:  file,
+		flags: flags,
+	}
+	file.IncRef()
+
+	f.mu.Lock()
+	fd := f.nextFreeFD(minFD)
+	if fd >= uint32(end) {
+		f.mu.Unlock()
+		file.DecRef(ctx)
+		return -1, unix.EMFILE
+	}
+	f.fdBitmap.Add(fd)
+	if df := f.swapDescriptor(int32(fd), desc); df != nil {
+		panic("file set")
+	}
+	f.mu.Unlock()
+	return int32(fd), nil
 }
 
 // NewFDAt sets the file reference for the given FD. If there is an existing
@@ -330,19 +361,19 @@ func (f *FDTable) NewFDAt(ctx context.Context, fd int32, file *vfs.FileDescripti
 		return nil, unix.EBADF
 	}
 
-	if fd >= f.k.MaxFDLimit.Load() {
+	if fd >= f.maxFDLimit(ctx) {
 		return nil, unix.EMFILE
 	}
-	// Check the limit for the provided file.
-	if limitSet := limits.FromContext(ctx); limitSet != nil {
-		if lim := limitSet.Get(limits.NumberOfFiles); lim.Cur != limits.Infinity && uint64(fd) >= lim.Cur {
-			return nil, unix.EMFILE
-		}
+
+	desc := &descriptor{
+		file:  file,
+		flags: flags,
 	}
+	file.IncRef()
 
 	// Install the entry.
 	f.mu.Lock()
-	df := f.set(fd, file, flags)
+	df := f.swapDescriptor(fd, desc)
 	// Add fd to fdBitmap.
 	if df == nil {
 		f.fdBitmap.Add(uint32(fd))

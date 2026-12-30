@@ -408,3 +408,150 @@ func TestSetFlagsForRange(t *testing.T) {
 		})
 	}
 }
+
+func TestNewFDBeyondInitialBitmap(t *testing.T) {
+	t.Run("minFD_past_bitmap", func(t *testing.T) {
+		runTest(t, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, limitSet *limits.LimitSet) {
+			defer fdTable.DecRef(ctx)
+			const highLimit = 1 << 18
+			limitSet.Set(limits.NumberOfFiles, limits.Limit{highLimit, highLimit}, true)
+
+			minFD := int32(math.MaxUint16) + 10
+			got, err := fdTable.NewFD(ctx, minFD, fd, FDFlags{CloseOnExec: true})
+			if err != nil || got != minFD {
+				t.Fatalf("NewFD(%d) = (%d, %v), want (%d, nil)", minFD, got, err, minFD)
+			}
+			file, flags := fdTable.Get(got)
+			if file != fd || !flags.CloseOnExec {
+				t.Fatalf("Get(%d) = (%v, %+v), want (%v, CloseOnExec:true)", got, file, flags, fd)
+			}
+			file.DecRef(ctx)
+
+			got2, err := fdTable.NewFD(ctx, minFD, fd, FDFlags{})
+			if err != nil || got2 != minFD+1 {
+				t.Fatalf("second NewFD(%d) = (%d, %v), want (%d, nil)", minFD, got2, err, minFD+1)
+			}
+		})
+	})
+
+	t.Run("straddle_initial_bitmap_boundary", func(t *testing.T) {
+		runTest(t, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, limitSet *limits.LimitSet) {
+			defer fdTable.DecRef(ctx)
+			const highLimit = 1 << 18
+			limitSet.Set(limits.NumberOfFiles, limits.Limit{highLimit, highLimit}, true)
+
+			// Initial bitmap covers [0, 65536). Straddling 65535..65536 exercises
+			// the FirstZero failure when minFD < bitmap.Size() and tail bits are set.
+			fds, err := fdTable.NewFDs(ctx, 65535, []*vfs.FileDescription{fd, fd}, FDFlags{})
+			if err != nil || len(fds) != 2 || fds[0] != 65535 || fds[1] != 65536 {
+				t.Fatalf("NewFDs(65535, 2) = (%v, %v), want ([65535 65536], nil)", fds, err)
+			}
+		})
+	})
+
+	t.Run("all_tail_bits_set_fallback", func(t *testing.T) {
+		runTest(t, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, limitSet *limits.LimitSet) {
+			defer fdTable.DecRef(ctx)
+			const highLimit = 1 << 18
+			limitSet.Set(limits.NumberOfFiles, limits.Limit{highLimit, highLimit}, true)
+
+			// Fill [65530, 65536) on a fresh bitmap of size 65536.
+			for i := int32(65530); i < 65536; i++ {
+				if _, err := fdTable.NewFDAt(ctx, i, fd, FDFlags{}); err != nil {
+					t.Fatalf("NewFDAt(%d): %v", i, err)
+				}
+			}
+			// minFD (65530) < bitmap.Size() (65536), all bits in [65530, 65536) set:
+			// nextFreeFD must return 65536 (bitmap.Size()), not 65530.
+			got, err := fdTable.NewFD(ctx, 65530, fd, FDFlags{})
+			if err != nil || got != 65536 {
+				t.Fatalf("NewFD(65530) = (%d, %v), want (65536, nil)", got, err)
+			}
+		})
+	})
+}
+
+func TestNewFDEdgeCasesAndRefcounts(t *testing.T) {
+	runTest(t, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, limitSet *limits.LimitSet) {
+		defer fdTable.DecRef(ctx)
+		limitSet.Set(limits.NumberOfFiles, limits.Limit{4, 4}, true)
+
+		if _, err := fdTable.NewFD(ctx, -1, fd, FDFlags{}); err == nil {
+			t.Fatalf("NewFD(-1) succeeded, want EINVAL")
+		}
+		if _, err := fdTable.NewFD(ctx, 4, fd, FDFlags{}); err == nil {
+			t.Fatalf("NewFD(4) at limit 4 succeeded, want EMFILE")
+		}
+
+		// Fill [0..3], then verify post-lock EMFILE unwind does not leak a ref.
+		for i := int32(0); i < 4; i++ {
+			got, err := fdTable.NewFD(ctx, 0, fd, FDFlags{})
+			if err != nil || got != i {
+				t.Fatalf("NewFD(0) #%d = (%d, %v), want (%d, nil)", i, got, err, i)
+			}
+		}
+		refsBefore := fd.ReadRefs()
+		if _, err := fdTable.NewFD(ctx, 0, fd, FDFlags{}); err == nil {
+			t.Fatalf("NewFD(0) on full table succeeded, want EMFILE")
+		}
+		if got := fd.ReadRefs(); got != refsBefore {
+			t.Fatalf("fd refs after NewFD EMFILE = %d, want %d", got, refsBefore)
+		}
+
+		// Lowest-hole reuse.
+		if rem := fdTable.Remove(ctx, 2); rem == nil {
+			t.Fatalf("Remove(2) returned nil")
+		} else {
+			rem.DecRef(ctx)
+		}
+		if got, err := fdTable.NewFD(ctx, 0, fd, FDFlags{}); err != nil || got != 2 {
+			t.Fatalf("NewFD(0) after Remove(2) = (%d, %v), want (2, nil)", got, err)
+		}
+
+		// NewFDs empty slice and int32 overflow boundary.
+		if fds, err := fdTable.NewFDs(ctx, 0, nil, FDFlags{}); err != nil || fds != nil {
+			t.Fatalf("NewFDs(0, nil) = (%v, %v), want (nil, nil)", fds, err)
+		}
+		if _, err := fdTable.NewFDs(ctx, math.MaxInt32, []*vfs.FileDescription{fd}, FDFlags{}); err == nil {
+			t.Fatalf("NewFDs(MaxInt32, 1) succeeded, want EMFILE")
+		}
+		// Partial-alloc unwind refcount check (only 1 slot free, requesting 2).
+		if rem := fdTable.Remove(ctx, 1); rem != nil {
+			rem.DecRef(ctx)
+		}
+		refsBefore = fd.ReadRefs()
+		if _, err := fdTable.NewFDs(ctx, 0, []*vfs.FileDescription{fd, fd}, FDFlags{}); err == nil {
+			t.Fatalf("NewFDs(0, 2) with 1 slot free succeeded, want EMFILE")
+		}
+		if got := fd.ReadRefs(); got != refsBefore {
+			t.Fatalf("fd refs after NewFDs unwind = %d, want %d", got, refsBefore)
+		}
+	})
+}
+
+func TestFDTableConcurrentNewFDRemove(t *testing.T) {
+	runTest(t, func(ctx context.Context, fdTable *FDTable, fd *vfs.FileDescription, _ *limits.LimitSet) {
+		defer fdTable.DecRef(ctx)
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := 0; i < 500; i++ {
+					n, err := fdTable.NewFD(ctx, 0, fd, FDFlags{})
+					if err != nil {
+						t.Errorf("NewFD: %v", err)
+						return
+					}
+					if f, _ := fdTable.Get(n); f != nil {
+						f.DecRef(ctx)
+					}
+					if rem := fdTable.Remove(ctx, n); rem != nil {
+						rem.DecRef(ctx)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	})
+}
