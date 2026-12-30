@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -50,6 +51,12 @@ func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
 	return fs.client.FlushCloses(ctx)
 }
 
+// maxConcurrentSyncs is the maximum number of concurrent syncs in one
+// filesystem.Sync call. Each blocked sync uses a host thread. The Go
+// runtime does not release these threads after the syncs, and they count
+// against the pids limit of the container.
+const maxConcurrentSyncs = 16
+
 // Sync implements vfs.FilesystemImpl.Sync.
 func (fs *filesystem) Sync(ctx context.Context) error {
 	// Snapshot current syncable dentries and special file FDs.
@@ -64,39 +71,77 @@ func (fs *filesystem) Sync(ctx context.Context) error {
 	}
 	fs.syncMu.Unlock()
 
-	// Return the first error we encounter, but sync everything we can
-	// regardless.
-	var retErr error
+	if len(ds) == 0 && len(sffds) == 0 {
+		return nil
+	}
 
-	// Note that lisafs is capable of batching FSync RPCs. However, we can not
-	// batch all the FDIDs to be synced from ds and sffds. Because the error
-	// handling varies based on file type. FSync errors are only considered for
-	// regular file FDIDs that were opened for writing. We could do individual
-	// RPCs for such FDIDs and batch the rest, but it increases code complexity
-	// substantially. We could implement it in the future if need be.
+	// Only the task goroutine can use ctx to enter and leave uninterruptible
+	// sleep, so the workers use bgCtx.
+	bgCtx := context.Background()
+	syncDentry := func(d *dentry) error {
+		err := d.syncCachedFile(bgCtx, true /* forFilesystemSync */, false /* dataOnly */)
+		if err != nil {
+			bgCtx.Infof("gofer.filesystem.Sync: dentry.syncCachedFile failed: %v", err)
+		}
+		return err
+	}
+	// Special files may be writable but do not use dentry shared handles, so
+	// syncDentry does not sync them.
+	syncSpecialFile := func(sffd *specialFileFD) error {
+		err := sffd.sync(bgCtx, true /* forFilesystemSync */, false /* dataOnly */)
+		if err != nil {
+			bgCtx.Infof("gofer.filesystem.Sync: specialFileFD.sync failed: %v", err)
+		}
+		return err
+	}
 
-	// Sync syncable dentries.
+	var hostSyncs, rpcSyncs []func() error
 	for _, d := range ds {
-		if err := d.syncCachedFile(ctx, true /* forFilesystemSync */, false /* dataOnly */); err != nil {
-			ctx.Infof("gofer.filesystem.Sync: dentry.syncCachedFile failed: %v", err)
-			if retErr == nil {
-				retErr = err
-			}
+		d.inode.handleMu.RLock()
+		h := d.inode.syncHandle()
+		d.inode.handleMu.RUnlock()
+		if h.fd >= 0 {
+			hostSyncs = append(hostSyncs, func() error { return syncDentry(d) })
+		} else if h.fdLisa.Ok() {
+			rpcSyncs = append(rpcSyncs, func() error { return syncDentry(d) })
 		}
 	}
-
-	// Sync special files, which may be writable but do not use dentry shared
-	// handles (so they won't be synced by the above).
 	for _, sffd := range sffds {
-		if err := sffd.sync(ctx, true /* forFilesystemSync */, false /* dataOnly */); err != nil {
-			ctx.Infof("gofer.filesystem.Sync: specialFileFD.sync failed: %v", err)
-			if retErr == nil {
-				retErr = err
-			}
+		sffd.releaseMu.RLock()
+		h := sffd.handle
+		sffd.releaseMu.RUnlock()
+		if h.fd >= 0 {
+			hostSyncs = append(hostSyncs, func() error { return syncSpecialFile(sffd) })
+		} else if h.fdLisa.Ok() {
+			rpcSyncs = append(rpcSyncs, func() error { return syncSpecialFile(sffd) })
 		}
 	}
 
-	return retErr
+	var g errgroup.Group
+	g.SetLimit(maxConcurrentSyncs)
+	ctx.UninterruptibleSleepStart()
+	// Without a host FD, a sync is an RPC that uses a lisafs channel until the
+	// gofer completes the sync. There are only a few channels, so use one worker
+	// for all RPCs to leave channels for other operations on the mount.
+	if len(rpcSyncs) > 0 {
+		g.Go(func() error {
+			var retErr error
+			for _, syncFn := range rpcSyncs {
+				if err := syncFn(); err != nil && retErr == nil {
+					retErr = err
+				}
+			}
+			return retErr
+		})
+	}
+	// Host syncs run concurrently, because each one usually blocks on host
+	// storage and the host can combine concurrent syncs.
+	for _, syncFn := range hostSyncs {
+		g.Go(syncFn)
+	}
+	err := g.Wait()
+	ctx.UninterruptibleSleepFinish()
+	return err
 }
 
 // MaxFilenameLen is the maximum length of a filename. This is dictated by 9P's
