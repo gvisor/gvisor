@@ -1109,14 +1109,10 @@ void SetupTimeWaitClose(const TestAddress* listener,
   FileDescriptor conn_fd = ASSERT_NO_ERRNO_AND_VALUE(
       Socket(connector->family(), SOCK_STREAM, IPPROTO_TCP));
 
-  // We disable saves after this point as a S/R causes the netstack seed
-  // to be regenerated which changes what ports/ISN is picked for a given
-  // tuple (src ip,src port, dst ip, dst port). This can cause the final
-  // SYN to use a sequence number that looks like one from the current
-  // connection in TIME_WAIT and will not be accepted causing the test
-  // to timeout.
-  //
-  // TODO(gvisor.dev/issue/940): S/R portSeed/portHint
+  // Saves stay disabled only until this function returns. A test that then
+  // reuses the addresses and ports of this connection must disable saves
+  // itself: a restore changes the initial sequence numbers, and TIME_WAIT drops
+  // a SYN whose sequence number is lower than those of this connection.
   DisableSave ds;
 
   sockaddr_storage conn_addr = connector->addr;
