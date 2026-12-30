@@ -38,6 +38,48 @@ type fileDescription struct {
 	NoLockFD
 }
 
+type writebackFile struct {
+	FileDescriptionImpl
+	calls          int
+	offset, length int64
+	err            error
+}
+
+func (f *writebackFile) StartWriteback(_ context.Context, offset, length int64) error {
+	f.calls++
+	f.offset, f.length = offset, length
+	return f.err
+}
+
+func TestStartWriteback(t *testing.T) {
+	ctx := contexttest.Context(t)
+	for _, tc := range []struct {
+		length int64
+		err    error
+		want   error
+	}{
+		{4096, nil, nil},
+		{0, nil, nil}, // Through EOF.
+		{4096, linuxerr.EOPNOTSUPP, nil},
+		{4096, linuxerr.ENOSYS, nil},
+		{4096, linuxerr.ToUnix(linuxerr.EOPNOTSUPP), nil},
+		{4096, linuxerr.ToUnix(linuxerr.ENOSYS), nil},
+		{4096, linuxerr.EIO, linuxerr.EIO},
+		{4096, linuxerr.ENOSPC, linuxerr.ENOSPC},
+		{4096, linuxerr.EINVAL, linuxerr.EINVAL},
+	} {
+		f := &writebackFile{err: tc.err}
+		fd := FileDescription{impl: f}
+		const offset = 123
+		if got := fd.StartWriteback(ctx, offset, tc.length); got != tc.want {
+			t.Errorf("StartWriteback with backend error %v returned %v, want %v", tc.err, got, tc.want)
+		}
+		if f.calls != 1 || f.offset != offset || f.length != tc.length {
+			t.Errorf("got %d calls, last range (%d, %d), want one call with (%d, %d)", f.calls, f.offset, f.length, offset, tc.length)
+		}
+	}
+}
+
 // genCount contains the number of times its DynamicBytesSource.Generate()
 // implementation has been called.
 type genCount struct {

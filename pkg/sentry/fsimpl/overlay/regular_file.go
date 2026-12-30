@@ -394,6 +394,19 @@ func (fd *regularFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 	return wrappedFD.Seek(ctx, offset, whence)
 }
 
+// StartWriteback implements vfs.FileDescriptionImpl.StartWriteback.
+func (fd *regularFileFD) StartWriteback(ctx context.Context, offset, length int64) error {
+	if !fd.dentry().isCopiedUp() {
+		return nil
+	}
+	wrappedFD, err := fd.getCurrentFD(ctx)
+	if err != nil {
+		return err
+	}
+	defer wrappedFD.DecRef(ctx)
+	return wrappedFD.StartWriteback(ctx, offset, length)
+}
+
 // Sync implements vfs.FileDescriptionImpl.Sync.
 func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	fdIdx := fd.lockIndex()

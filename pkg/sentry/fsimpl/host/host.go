@@ -1153,6 +1153,17 @@ func (f *fileDescription) Seek(_ context.Context, offset int64, whence int32) (i
 	return f.offset, nil
 }
 
+// StartWriteback implements vfs.FileDescriptionImpl.StartWriteback.
+func (f *fileDescription) StartWriteback(ctx context.Context, offset, length int64) error {
+	if f.inode.readonly || f.inode.ftype != unix.S_IFREG || f.inode.hostFD < 0 {
+		return nil
+	}
+	ctx.UninterruptibleSleepStart()
+	err := unix.SyncFileRange(f.inode.hostFD, offset, length, linux.SYNC_FILE_RANGE_WRITE)
+	ctx.UninterruptibleSleepFinish()
+	return err
+}
+
 // Sync implements vfs.FileDescriptionImpl.Sync.
 func (f *fileDescription) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	if f.inode.readonly {

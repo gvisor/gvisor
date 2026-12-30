@@ -19,6 +19,7 @@ import (
 	"io"
 	"math"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -661,6 +662,31 @@ func regularFileSeekLocked(ctx context.Context, d *dentry, fdOffset, offset int6
 		return 0, linuxerr.EINVAL
 	}
 	return offset, nil
+}
+
+// StartWriteback implements vfs.FileDescriptionImpl.StartWriteback.
+func (fd *regularFileFD) StartWriteback(ctx context.Context, offset, length int64) error {
+	i := fd.dentry().inode
+	i.handleMu.RLock()
+	defer i.handleMu.RUnlock()
+	// Only the host page cache can be written back asynchronously. Don't
+	// synchronously flush the sentry's dirty pages to satisfy a hint.
+	hostFD := i.writeFD.RacyLoad()
+	if hostFD < 0 {
+		hostFD = i.readFD.RacyLoad()
+	}
+	return startWriteback(ctx, hostFD, offset, length)
+}
+
+func startWriteback(ctx context.Context, hostFD int32, offset, length int64) error {
+	if hostFD < 0 {
+		// There is no equivalent lisafs RPC.
+		return nil
+	}
+	ctx.UninterruptibleSleepStart()
+	err := unix.SyncFileRange(int(hostFD), offset, length, linux.SYNC_FILE_RANGE_WRITE)
+	ctx.UninterruptibleSleepFinish()
+	return err
 }
 
 // Sync implements vfs.FileDescriptionImpl.Sync.

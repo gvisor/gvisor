@@ -438,6 +438,14 @@ func (fd *specialFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 	return newOffset, nil
 }
 
+// StartWriteback implements vfs.FileDescriptionImpl.StartWriteback.
+func (fd *specialFileFD) StartWriteback(ctx context.Context, offset, length int64) error {
+	if !fd.isRegularFile {
+		return nil
+	}
+	return startWriteback(ctx, fd.handle.fd, offset, length)
+}
+
 // Sync implements vfs.FileDescriptionImpl.Sync.
 func (fd *specialFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	return fd.sync(ctx, false /* forFilesystemSync */, opts.DataOnly)

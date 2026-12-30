@@ -59,6 +59,22 @@ TEST(SyncFileRangeTest, TempFileSucceeds) {
               SyscallSucceeds());
 }
 
+TEST(SyncFileRangeTest, WriteOnReadOnlyDescriptorPreservesOffset) {
+  auto tmpfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  auto writer = ASSERT_NO_ERRNO_AND_VALUE(Open(tmpfile.path(), O_WRONLY));
+  auto reader = ASSERT_NO_ERRNO_AND_VALUE(Open(tmpfile.path(), O_RDONLY));
+  constexpr char data[] = "some data to sync";
+  ASSERT_THAT(write(writer.get(), data, sizeof(data)),
+              SyscallSucceedsWithValue(sizeof(data)));
+  ASSERT_THAT(lseek(reader.get(), 2, SEEK_SET), SyscallSucceedsWithValue(2));
+
+  EXPECT_THAT(sync_file_range(reader.get(), 1, 3, SYNC_FILE_RANGE_WRITE),
+              SyscallSucceeds());
+  EXPECT_THAT(sync_file_range(reader.get(), 1, 0, SYNC_FILE_RANGE_WRITE),
+              SyscallSucceeds());
+  EXPECT_THAT(lseek(reader.get(), 0, SEEK_CUR), SyscallSucceedsWithValue(2));
+}
+
 TEST(SyncFileRangeTest, CannotSyncFileRangeOnUnopenedFd) {
   auto tmpfile = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
   auto f = ASSERT_NO_ERRNO_AND_VALUE(Open(tmpfile.path(), O_RDWR));

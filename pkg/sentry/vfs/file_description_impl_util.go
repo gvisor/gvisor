@@ -131,6 +131,11 @@ func (FileDescriptionDefaultImpl) Seek(ctx context.Context, offset int64, whence
 	return 0, linuxerr.ESPIPE
 }
 
+// StartWriteback implements FileDescriptionImpl.StartWriteback as a no-op.
+func (FileDescriptionDefaultImpl) StartWriteback(ctx context.Context, offset, length int64) error {
+	return nil
+}
+
 // Sync implements FileDescriptionImpl.Sync analogously to
 // file_operations::fsync == NULL in Linux.
 func (FileDescriptionDefaultImpl) Sync(ctx context.Context, opts SyncOptions) error {

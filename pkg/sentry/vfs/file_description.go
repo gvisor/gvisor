@@ -504,6 +504,11 @@ type FileDescriptionImpl interface {
 	// POSIX.1-2017.
 	Seek(ctx context.Context, offset int64, whence int32) (int64, error)
 
+	// StartWriteback requests writeback of the given byte range without
+	// waiting for completion. A length of 0 extends to EOF. Implementations
+	// that do not support asynchronous writeback may ignore the request.
+	StartWriteback(ctx context.Context, offset, length int64) error
+
 	// Sync requests that cached state associated with the file represented by
 	// the FileDescription is synchronized with persistent storage, and blocks
 	// until this is complete.
@@ -798,6 +803,16 @@ func (fd *FileDescription) IterDirents(ctx context.Context, cb IterDirentsCallba
 // Seek changes fd's offset (assuming one exists) and returns its new value.
 func (fd *FileDescription) Seek(ctx context.Context, offset int64, whence int32) (int64, error) {
 	return fd.impl.Seek(ctx, offset, whence)
+}
+
+// StartWriteback has the semantics of sync_file_range(2) with SYNC_FILE_RANGE_WRITE alone.
+func (fd *FileDescription) StartWriteback(ctx context.Context, offset, length int64) error {
+	err := fd.impl.StartWriteback(ctx, offset, length)
+	// Backends that don't support this hint may ignore it.
+	if err != nil && (linuxerr.Equals(linuxerr.EOPNOTSUPP, err) || linuxerr.Equals(linuxerr.ENOSYS, err)) {
+		return nil
+	}
+	return err
 }
 
 // Sync has the semantics of fsync(2).

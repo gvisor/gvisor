@@ -93,6 +93,12 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 	},
 	unix.SYS_FSYNC:     seccomp.MatchAll{},
 	unix.SYS_FDATASYNC: seccomp.MatchAll{},
+	unix.SYS_SYNC_FILE_RANGE: seccomp.PerArg{
+		seccomp.NonNegativeFD{},
+		seccomp.AnyValue{},
+		seccomp.AnyValue{},
+		seccomp.EqualTo(linux.SYNC_FILE_RANGE_WRITE),
+	},
 	unix.SYS_FTRUNCATE: seccomp.MatchAll{},
 	unix.SYS_FUTEX: seccomp.PerArg{
 		seccomp.AnyValue{},
