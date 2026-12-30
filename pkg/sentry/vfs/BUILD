@@ -249,6 +249,7 @@ go_test(
         "//pkg/fspath",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/pgalloc",
         "//pkg/sync",
         "//pkg/usermem",
         "//pkg/waiter",

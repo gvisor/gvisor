@@ -222,6 +222,16 @@ func (fs *anonFilesystem) StatAt(ctx context.Context, rp *ResolvingPath, opts St
 	if !rp.Done() || rp.MustBeDir() {
 		return linux.Statx{}, linuxerr.ENOTDIR
 	}
+	stat, err := fs.StatDentry(ctx, rp.Start(), opts)
+	if err != nil {
+		return linux.Statx{}, err
+	}
+	rp.AddMountRootAttr(rp.Start(), &stat)
+	return stat, nil
+}
+
+// StatDentry implements FilesystemImpl.StatDentry.
+func (fs *anonFilesystem) StatDentry(ctx context.Context, d *Dentry, opts StatOptions) (linux.Statx, error) {
 	// See fs/anon_inodes.c:anon_inode_init() => fs/libfs.c:alloc_anon_inode().
 	return linux.Statx{
 		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_UID | linux.STATX_GID | linux.STATX_INO | linux.STATX_SIZE | linux.STATX_BLOCKS,

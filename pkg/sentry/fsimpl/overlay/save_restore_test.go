@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -34,13 +35,15 @@ const fullStatMask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_UID | lin
 // StatAt, lookup, StackDepth, and CompleteRestore behavior.
 type stubLayerFS struct {
 	vfs.FilesystemImpl
-	vfsfs          vfs.Filesystem
-	devMinor       uint32
-	inoOffset      uint64
-	gotCreds       *auth.Credentials
-	gotSync        uint32
-	returnMask     uint32
-	requireInoMask bool
+	vfsfs           vfs.Filesystem
+	devMinor        uint32
+	inoOffset       uint64
+	gotCreds        *auth.Credentials
+	gotSync         uint32
+	returnMask      uint32
+	requireInoMask  bool
+	statAtCalls     int
+	statDentryCalls int
 }
 
 type stubLayerFSType struct{}
@@ -95,10 +98,22 @@ func (fs *stubLayerFS) GetDentryAt(_ context.Context, rp *vfs.ResolvingPath, _ v
 }
 
 func (fs *stubLayerFS) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.StatOptions) (linux.Statx, error) {
+	fs.statAtCalls++
 	d, err := fs.resolveDentry(rp)
 	if err != nil {
 		return linux.Statx{}, err
 	}
+	stat, err := fs.StatDentry(ctx, &d.vfsd, opts)
+	if err != nil {
+		return linux.Statx{}, err
+	}
+	rp.AddMountRootAttr(&d.vfsd, &stat)
+	return stat, nil
+}
+
+func (fs *stubLayerFS) StatDentry(ctx context.Context, vfsd *vfs.Dentry, opts vfs.StatOptions) (linux.Statx, error) {
+	fs.statDentryCalls++
+	d := vfsd.Impl().(*stubLayerDentry)
 	fs.gotCreds = auth.CredentialsFromContext(ctx)
 	fs.gotSync = opts.Sync
 	mode := d.mode
@@ -178,6 +193,8 @@ func mountTestOverlay(tb testing.TB, vfsObj *vfs.VirtualFilesystem, ctx context.
 func newTestVFS(tb testing.TB) (context.Context, *auth.Credentials, *vfs.VirtualFilesystem) {
 	tb.Helper()
 	ctx := contexttest.RootContext(tb)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	tb.Cleanup(func() { mf.Destroy() })
 	vfsObj := &vfs.VirtualFilesystem{}
 	if err := vfsObj.Init(ctx); err != nil {
 		tb.Fatalf("vfsObj.Init: %v", err)

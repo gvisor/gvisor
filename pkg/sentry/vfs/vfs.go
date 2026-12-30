@@ -846,6 +846,22 @@ func (vfs *VirtualFilesystem) StatAt(ctx context.Context, creds *auth.Credential
 		return linux.Statx{}, linuxerr.EINVAL
 	}
 
+	if !pop.Path.HasComponents() && !pop.Path.Dir && vfs.getMountPromise(pop.Start) == nil {
+		stat, err := pop.Start.mount.fs.impl.StatDentry(ctx, pop.Start.dentry, *opts)
+		if err != nil {
+			return linux.Statx{}, err
+		}
+		if opts.Mask&linux.STATX_MNT_ID != 0 {
+			stat.MntID = pop.Start.mount.ID
+			stat.Mask |= linux.STATX_MNT_ID
+		}
+		if pop.Start.dentry == pop.Start.mount.root {
+			stat.Attributes |= linux.STATX_ATTR_MOUNT_ROOT
+		}
+		stat.AttributesMask |= linux.STATX_ATTR_MOUNT_ROOT
+		return stat, nil
+	}
+
 	rp := vfs.getResolvingPath(creds, pop)
 	defer rp.Release(ctx)
 	for {

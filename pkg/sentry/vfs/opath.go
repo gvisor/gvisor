@@ -120,14 +120,7 @@ func (fd *opathFD) SetStat(ctx context.Context, opts SetStatOptions) error {
 
 // Stat implements FileDescriptionImpl.Stat.
 func (fd *opathFD) Stat(ctx context.Context, opts StatOptions) (linux.Statx, error) {
-	vfsObj := fd.vfsfd.vd.mount.vfs
-	rp := vfsObj.getResolvingPath(auth.CredentialsFromContext(ctx), &PathOperation{
-		Root:  fd.vfsfd.vd,
-		Start: fd.vfsfd.vd,
-	})
-	stat, err := fd.vfsfd.vd.mount.fs.impl.StatAt(ctx, rp, opts)
-	rp.Release(ctx)
-	return stat, err
+	return fd.vfsfd.vd.mount.fs.impl.StatDentry(ctx, fd.vfsfd.vd.dentry, opts)
 }
 
 // StatFS returns metadata for the filesystem containing the file represented
