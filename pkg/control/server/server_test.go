@@ -66,3 +66,37 @@ func TestCallBeforeServing(t *testing.T) {
 		t.Errorf("Call returned %q, expected %q", got, arg)
 	}
 }
+
+// TestStopIsNotAcceptFailure checks that Stop doesn't close AcceptFailed.
+func TestStopIsNotAcceptFailure(t *testing.T) {
+	addr := fmt.Sprintf("\x00control-server-test.%d", rand.Int63())
+	srv, err := Create(addr)
+	if err != nil {
+		t.Fatalf("Create(%q) failed: %v", addr, err)
+	}
+	srv.Register(&echo{})
+	srv.StartServing()
+
+	// Complete one call, so that the accept loop is running when Stop
+	// closes the socket.
+	conn, err := unet.Connect(addr, false)
+	if err != nil {
+		t.Fatalf("Connect(%q) failed: %v", addr, err)
+	}
+	client := urpc.NewClient(conn)
+	arg, got := "hello", ""
+	if err := client.Call("echo.Echo", &arg, &got); err != nil {
+		t.Fatalf("Call failed: %v", err)
+	}
+	client.Close()
+
+	srv.Stop(time.Second)
+	select {
+	case <-srv.AcceptFailed():
+		t.Errorf("AcceptFailed was closed after Stop: %v", srv.AcceptErr())
+	default:
+	}
+	if err := srv.AcceptErr(); err != nil {
+		t.Errorf("AcceptErr returned %v after Stop, expected nil", err)
+	}
+}

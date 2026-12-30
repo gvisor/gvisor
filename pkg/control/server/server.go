@@ -29,6 +29,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/urpc"
@@ -47,12 +48,24 @@ type Server struct {
 
 	// wg waits for the accept loop to terminate.
 	wg sync.WaitGroup
+
+	// stopping is true if Stop closed, or is closing, the socket.
+	stopping atomic.Bool
+
+	// acceptFailed is closed when Accept fails and terminates the accept
+	// loop. Stop does not close it.
+	acceptFailed chan struct{}
+
+	// acceptErr is the error that terminated the accept loop. It is valid
+	// once acceptFailed is closed.
+	acceptErr error
 }
 
 // New returns a new bound control server.
 func New(socket *unet.ServerSocket) *Server {
 	s := &Server{
-		socket: socket,
+		socket:       socket,
+		acceptFailed: make(chan struct{}),
 	}
 	s.server.Store(urpc.NewServer())
 	return s
@@ -80,6 +93,7 @@ func (s *Server) Wait() {
 // Stop stops the server. Note that this function should only be called once
 // and the server should not be used afterwards.
 func (s *Server) Stop(timeout time.Duration) {
+	s.stopping.Store(true)
 	s.socket.Close()
 	s.Wait()
 
@@ -106,11 +120,34 @@ func (s *Server) serve() {
 		// Accept clients.
 		conn, err := s.socket.Accept()
 		if err != nil {
+			if !s.stopping.Load() {
+				log.Warningf("Control server stopped accepting connections: %v", err)
+				s.acceptErr = err
+				close(s.acceptFailed)
+			}
 			return
 		}
 
 		// Handle the connection non-blockingly.
 		s.server.Load().StartHandling(conn)
+	}
+}
+
+// AcceptFailed returns a channel that is closed when Accept fails and the
+// server stops accepting connections. Stop does not close it. The server
+// continues to serve the connections that it already accepted.
+func (s *Server) AcceptFailed() <-chan struct{} {
+	return s.acceptFailed
+}
+
+// AcceptErr returns the error that stopped the server from accepting
+// connections, or nil if the channel returned by AcceptFailed is not closed.
+func (s *Server) AcceptErr() error {
+	select {
+	case <-s.acceptFailed:
+		return s.acceptErr
+	default:
+		return nil
 	}
 }
 
