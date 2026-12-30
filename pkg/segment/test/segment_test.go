@@ -590,6 +590,67 @@ Tests:
 	}
 }
 
+func TestSegmentsSpanning(t *testing.T) {
+	var s Set
+	// The values differ, so that adjacent segments do not merge.
+	if err := s.ImportSlice([]FlatSegment{
+		{0, 10, 0},
+		{10, 20, 1},
+		{20, 30, 2},
+		{40, 50, 3},
+	}); err != nil {
+		t.Fatalf("Failed to import initial set: %v", err)
+	}
+	for _, test := range []struct {
+		name      string
+		r         Range
+		want      []Range
+		wantPanic bool
+	}{
+		{
+			name: "one whole segment",
+			r:    Range{10, 20},
+			want: []Range{{10, 20}},
+		},
+		{
+			name: "partial first and last segments",
+			r:    Range{5, 25},
+			want: []Range{{0, 10}, {10, 20}, {20, 30}},
+		},
+		{
+			name:      "missing first segment",
+			r:         Range{30, 50},
+			wantPanic: true,
+		},
+		{
+			name:      "missing later segment",
+			r:         Range{20, 50},
+			want:      []Range{{20, 30}},
+			wantPanic: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var got []Range
+			defer func() {
+				if r := recover(); (r != nil) != test.wantPanic {
+					t.Errorf("got panic %v, want panic: %t", r, test.wantPanic)
+				}
+				if !slices.Equal(got, test.want) {
+					t.Errorf("got segments %v, want %v", got, test.want)
+				}
+			}()
+			for seg := range s.SegmentsSpanning(test.r) {
+				got = append(got, seg.Range())
+			}
+		})
+	}
+	t.Run("break before missing segment", func(t *testing.T) {
+		for range s.SegmentsSpanning(Range{20, 50}) {
+			break
+		}
+	})
+}
+
 func TestMutateRange(t *testing.T) {
 	tests := []struct {
 		name      string

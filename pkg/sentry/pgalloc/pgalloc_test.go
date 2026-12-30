@@ -18,11 +18,226 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
+
+// A failed population hint disables it for later allocations. Keep these
+// private mapping fixtures from changing that choice for other tests.
+func preservePopulateSettings(t *testing.T) {
+	mlock := mlockDisabled.Load()
+	madv := madvPopulateWriteDisabled.Load()
+	t.Cleanup(func() {
+		mlockDisabled.Store(mlock)
+		madvPopulateWriteDisabled.Store(madv)
+	})
+}
+
+func TestAllocateAndCommit(t *testing.T) {
+	page, hugepage := uint64(hostarch.PageSize), uint64(hostarch.HugePageSize)
+	for _, test := range []struct {
+		name       string
+		fr         memmap.FileRange
+		fileSize   int64
+		recycled   bool
+		huge       bool
+		wantFault  bool
+		noPopulate bool
+	}{
+		{
+			name: "small advised allocation", fr: memmap.FileRange{0, page}, fileSize: int64(page),
+		},
+		{
+			name: "recycled allocation", fr: memmap.FileRange{0, page}, fileSize: int64(page), recycled: true,
+		},
+		{
+			name: "recycled fault", fr: memmap.FileRange{0, page}, recycled: true, wantFault: true,
+		},
+		{
+			name: "recycled fault after first page", fr: memmap.FileRange{0, 2 * page}, fileSize: int64(page), recycled: true, wantFault: true,
+		},
+		{
+			name: "fault across hugepage boundary", fr: memmap.FileRange{hugepage - page, hugepage + page}, fileSize: int64(hugepage), wantFault: true,
+		},
+		{
+			name: "huge advised fault", fr: memmap.FileRange{0, hugepage}, huge: true, wantFault: true,
+		},
+		{
+			name: "commit without population", fr: memmap.FileRange{0, 3 * page}, fileSize: int64(3 * page), noPopulate: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			preservePopulateSettings(t)
+			if test.noPopulate {
+				mlockDisabled.Store(1)
+				madvPopulateWriteDisabled.Store(1)
+			}
+			fd, err := unix.MemfdCreate("pgalloc_test", unix.MFD_CLOEXEC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := os.NewFile(uintptr(fd), "pgalloc_test")
+			defer func() {
+				if err := file.Close(); err != nil {
+					t.Errorf("Close: %v", err)
+				}
+			}()
+			if err := file.Truncate(test.fileSize); err != nil {
+				t.Fatal(err)
+			}
+			mapping, err := unix.Mmap(int(file.Fd()), 0, int(test.fr.End), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := unix.Munmap(mapping); err != nil {
+					t.Errorf("Munmap: %v", err)
+				}
+			}()
+			if test.recycled && !test.wantFault {
+				for i := range mapping {
+					mapping[i] = 0xff
+				}
+			}
+
+			// Expose only this allocation, without a releaser racing to reclaim
+			// waste pages. Mapping past EOF supplies a real, bounded SIGBUS.
+			f := &MemoryFile{
+				file: file,
+				opts: MemoryFileOpts{
+					DisableMemoryAccounting: true,
+					ExpectHugepages:         test.huge,
+					AdviseHugepage:          test.huge,
+					AdviseNoHugepage:        !test.huge,
+				},
+			}
+			f.initFields()
+			chunks := []chunkInfo{{mapping: uintptr(unsafe.Pointer(&mapping[0])), huge: test.huge}}
+			f.chunks.Store(&chunks)
+			f.madviseChunkMapping(chunks[0].mapping, uintptr(len(mapping)), test.huge)
+			unfree, unwaste := &f.unfreeSmall, &f.unwasteSmall
+			if test.huge {
+				unfree, unwaste = &f.unfreeHuge, &f.unwasteHuge
+			}
+			if test.recycled {
+				unwaste.RemoveRange(test.fr)
+				f.memAcct.InsertRange(test.fr, memAcctInfo{wasteOrReleasing: true})
+			} else {
+				unfree.RemoveRange(test.fr)
+			}
+
+			readerCalled := false
+			opts := AllocOpts{
+				Mode: AllocateAndCommit,
+				Huge: test.huge,
+				ReaderFunc: func(dsts safemem.BlockSeq) (uint64, error) {
+					readerCalled = true
+					var st unix.Stat_t
+					if err := unix.Fstat(int(file.Fd()), &st); err != nil {
+						t.Fatal(err)
+					}
+					if got := uint64(st.Blocks) * 512; got < test.fr.Length() {
+						t.Errorf("committed bytes before ReaderFunc = %d, want at least %d", got, test.fr.Length())
+					}
+					for blocks := dsts; !blocks.IsEmpty(); blocks = blocks.Tail() {
+						for i, b := range blocks.Head().ToSlice() {
+							if b != 0 {
+								t.Fatalf("allocated byte %d = %#x, want zero", i, b)
+							}
+						}
+					}
+					return safemem.ZeroSeq(dsts)
+				},
+			}
+			fr, err := f.Allocate(test.fr.Length(), opts)
+			if test.wantFault {
+				if !linuxerr.Equals(linuxerr.ENOMEM, err) {
+					t.Fatalf("Allocate() = (%v, %v), want ENOMEM", fr, err)
+				}
+				if fr != (memmap.FileRange{}) || readerCalled {
+					t.Errorf("failed Allocate() returned %v, called reader=%t", fr, readerCalled)
+				}
+				for seg := range unfree.SegmentsSpanning(test.fr) {
+					if got := seg.Value().refs; got != 0 {
+						t.Errorf("failed allocation retained %d references on %v", got, seg.Range())
+					}
+				}
+				return
+			}
+			if err != nil || fr != test.fr || !readerCalled {
+				t.Fatalf("Allocate() = (%v, %v), called reader=%t; want (%v, nil), true", fr, err, readerCalled, test.fr)
+			}
+			f.DecRef(fr)
+		})
+	}
+}
+
+// Exercise the mapping and the storage reservation independently: the existing
+// mapping is writable, but fallocate on the MemoryFile's read-only FD fails.
+func TestAllocateRecycledDiskBacked(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	for _, tc := range []struct {
+		name string
+		mode AllocationMode
+	}{
+		{"populate", AllocateAndWritePopulate},
+		{"commit", AllocateAndCommit},
+	} {
+		for _, tcPage := range []struct {
+			name string
+			prot int
+		}{
+			{"all-writable", unix.PROT_READ | unix.PROT_WRITE},
+			{"skip-zero-page", unix.PROT_READ},
+		} {
+			t.Run(tc.name+"/"+tcPage.name, func(t *testing.T) {
+				preservePopulateSettings(t)
+				backing, mapping := mapFileWithReadOnlyPage(t, 0)
+				if err := unix.Mprotect(mapping[page:2*page], tcPage.prot); err != nil {
+					t.Fatal(err)
+				}
+				file, err := os.Open(backing.Name())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if err := file.Close(); err != nil {
+						t.Errorf("Close: %v", err)
+					}
+				}()
+				f := &MemoryFile{file: file, opts: MemoryFileOpts{
+					DiskBackedFile: true, DisableMemoryAccounting: true,
+				}}
+				f.initFields()
+				chunks := []chunkInfo{{mapping: uintptr(unsafe.Pointer(&mapping[0]))}}
+				f.chunks.Store(&chunks)
+				waste := memmap.FileRange{0, uint64(len(mapping))}
+				f.unwasteSmall.RemoveRange(waste)
+				f.memAcct.InsertRange(waste, memAcctInfo{wasteOrReleasing: true})
+
+				fr, err := f.Allocate(waste.Length(), AllocOpts{Mode: tc.mode})
+				if tc.mode == AllocateAndCommit {
+					if !linuxerr.Equals(linuxerr.EBADF, err) || fr != (memmap.FileRange{}) {
+						t.Fatalf("Allocate = (%v, %v), want empty range and EBADF", fr, err)
+					}
+				} else {
+					if err != nil || fr != waste {
+						t.Fatalf("Allocate = (%v, %v), want (%v, nil)", fr, err, waste)
+					}
+					f.DecRef(fr)
+				}
+				if i := slices.IndexFunc(mapping, func(b byte) bool { return b != 0 }); i >= 0 {
+					t.Fatalf("recycled byte %d = %#x, want zero", i, mapping[i])
+				}
+			})
+		}
+	}
+}
 
 // existingSegment represents a range of pages in a test MemoryFile that is not
 // void or free.
@@ -626,7 +841,7 @@ func TestFindAllocatable(t *testing.T) {
 			}
 			f.chunks.Store(&chunks)
 			for _, es := range test.existing {
-				f.forEachChunk(memmap.FileRange{es.start, es.end}, func(chunk *chunkInfo, chunkFR memmap.FileRange) bool {
+				for chunk, chunkFR := range f.chunksIn(memmap.FileRange{es.start, es.end}) {
 					unwaste, unfree := &f.unwasteSmall, &f.unfreeSmall
 					if chunk.huge {
 						unwaste, unfree = &f.unwasteHuge, &f.unfreeHuge
@@ -645,8 +860,7 @@ func TestFindAllocatable(t *testing.T) {
 					f.memAcct.InsertRange(chunkFR, memAcctInfo{
 						wasteOrReleasing: es.state != existingUsed,
 					})
-					return true
-				})
+				}
 			}
 
 			// Perform the test allocation.
@@ -676,12 +890,54 @@ func TestFindAllocatable(t *testing.T) {
 	}
 }
 
+// TestSharedRanges covers a range that crosses from a small-page chunk into a
+// huge-page chunk, whose references are in different sets.
+func TestSharedRanges(t *testing.T) {
+	page := uint64(hostarch.PageSize)
+	start := chunkSize - 2*page
+	for _, test := range []struct {
+		name string
+		refs [4]uint64 // of the last 2 pages of chunk 0 and the first 2 of chunk 1
+		want memmap.FileRange
+	}{
+		{name: "unique", refs: [4]uint64{1, 1, 1, 1}},
+		{name: "first chunk", refs: [4]uint64{2, 1, 2, 1}, want: memmap.FileRange{start, start + page}},
+		{name: "end of first chunk", refs: [4]uint64{1, 2, 1, 2}, want: memmap.FileRange{start + page, start + 2*page}},
+		{name: "both chunks", refs: [4]uint64{1, 2, 3, 1}, want: memmap.FileRange{start + page, start + 3*page}},
+		{name: "second chunk", refs: [4]uint64{1, 1, 1, 2}, want: memmap.FileRange{start + 3*page, start + 4*page}},
+		{name: "all", refs: [4]uint64{2, 3, 2, 3}, want: memmap.FileRange{start, start + 4*page}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := &MemoryFile{}
+			f.initFields()
+			f.chunks.Store(&[]chunkInfo{{}, {huge: true}})
+			for i, refs := range test.refs {
+				unfree := &f.unfreeSmall
+				if i >= 2 {
+					unfree = &f.unfreeHuge
+				}
+				pageFR := memmap.FileRange{start + uint64(i)*page, start + uint64(i+1)*page}
+				unfree.RemoveRange(pageFR)
+				unfree.InsertRange(pageFR, unfreeInfo{refs: refs})
+			}
+			fr := memmap.FileRange{start, start + 4*page}
+			wantShared := test.want.Length() != 0
+			if got, ok := f.FirstSharedRange(fr); got != test.want || ok != wantShared {
+				t.Errorf("FirstSharedRange(%v) = (%v, %t), want (%v, %t)", fr, got, ok, test.want, wantShared)
+			}
+			if got := f.HasUniqueRef(fr); got == wantShared {
+				t.Errorf("HasUniqueRef(%v) = %t, want %t", fr, got, !wantShared)
+			}
+		})
+	}
+}
+
 // mapFileWithReadOnlyPage returns a file of three pages filled with ones,
 // except that the middle page is filled with b, and a shared mapping of the
 // file in which the middle page is read-only. Writes to the middle page fault,
 // like writes to a page of a disk-backed file that the host cannot allocate
 // disk space for.
-func mapFileWithReadOnlyPage(t *testing.T, b byte) (int, []byte) {
+func mapFileWithReadOnlyPage(t *testing.T, b byte) (*os.File, []byte) {
 	t.Helper()
 	f, err := os.CreateTemp(t.TempDir(), "pgalloc")
 	if err != nil {
@@ -707,28 +963,26 @@ func mapFileWithReadOnlyPage(t *testing.T, b byte) (int, []byte) {
 	if err := unix.Mprotect(m[page:2*page], unix.PROT_READ); err != nil {
 		t.Fatalf("Mprotect failed: %v", err)
 	}
-	return int(f.Fd()), m
+	return f, m
 }
 
 func TestZeroDiskBackedSkipsZeroUnwritablePage(t *testing.T) {
-	fd, m := mapFileWithReadOnlyPage(t, 0)
+	f, m := mapFileWithReadOnlyPage(t, 0)
 	// Start at the second page, so that file offsets differ from offsets in
 	// the zeroed slice.
-	page := int(hostarch.PageSize)
-	if zeroDiskBacked(fd, uint64(page), m[page:]) {
-		t.Errorf("zeroDiskBacked returned true after skipping a page")
-	}
+	page := uint64(hostarch.PageSize)
+	zeroDiskBacked(int(f.Fd()), page, m[page:])
 	if i := slices.IndexFunc(m[page:], func(b byte) bool { return b != 0 }); i >= 0 {
-		t.Errorf("zeroDiskBacked left byte %d nonzero", page+i)
+		t.Errorf("zeroDiskBacked left byte %d nonzero", page+uint64(i))
 	}
 }
 
 func TestZeroDiskBackedPanicsOnNonzeroUnwritablePage(t *testing.T) {
-	fd, m := mapFileWithReadOnlyPage(t, 1)
+	f, m := mapFileWithReadOnlyPage(t, 1)
 	defer func() {
 		if recover() == nil {
 			t.Errorf("zeroDiskBacked did not panic")
 		}
 	}()
-	zeroDiskBacked(fd, 0, m)
+	zeroDiskBacked(int(f.Fd()), 0, m)
 }

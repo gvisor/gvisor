@@ -959,39 +959,34 @@ func (s *Set) UpperBoundSegmentSplitAfter(max Key) Iterator {
 	return gap.PrevSegment()
 }
 
-// VisitRange applies the function f to all segments intersecting the range r,
-// in order of ascending keys. Segments will not be split, so f may be called
-// on segments lying partially outside r. Non-empty gaps between segments are
-// skipped. If a call to f returns false, VisitRange stops iteration
-// immediately.
+// SegmentsSpanning returns an iterator over the segments that collectively span
+// all keys in r, in order of ascending keys. Segments are not split, so the
+// first and last one may lie partially outside r. If iteration reaches a key in
+// r that does not correspond to a segment, it panics.
 //
-// N.B. f must not invalidate iterators into s.
-func (s *Set) VisitRange(r Range, f func(seg Iterator) bool) {
-	for seg := s.LowerBoundSegment(r.Start); seg.Ok() && seg.Start() < r.End; seg = seg.NextSegment() {
-		if !f(seg) {
-			return
+// N.B. The loop body must not invalidate iterators into s.
+//
+// The result type is iter.Seq[Iterator], spelled out because go_generics does
+// not support generic types.
+//
+// Preconditions: r.Length() > 0.
+func (s *Set) SegmentsSpanning(r Range) func(yield func(Iterator) bool) {
+	return func(yield func(Iterator) bool) {
+		pos := r.Start
+		seg := s.FindSegment(pos)
+		for {
+			if !seg.Ok() {
+				panic(fmt.Sprintf("missing segment at %v", pos))
+			}
+			if !yield(seg) {
+				return
+			}
+			pos = seg.End()
+			if r.End <= pos {
+				return
+			}
+			seg, _ = seg.NextNonEmpty()
 		}
-	}
-}
-
-// VisitFullRange is equivalent to VisitRange, except that if any key in r that
-// is visited before f returns false does not correspond to a segment,
-// VisitFullRange panics.
-func (s *Set) VisitFullRange(r Range, f func(seg Iterator) bool) {
-	pos := r.Start
-	seg := s.FindSegment(r.Start)
-	for {
-		if !seg.Ok() {
-			panic(fmt.Sprintf("missing segment at %v", pos))
-		}
-		if !f(seg) {
-			return
-		}
-		pos = seg.End()
-		if r.End <= pos {
-			return
-		}
-		seg, _ = seg.NextNonEmpty()
 	}
 }
 
