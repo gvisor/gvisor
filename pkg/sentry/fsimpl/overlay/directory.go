@@ -164,12 +164,32 @@ func (fd *directoryFD) IterDirents(ctx context.Context, cb vfs.IterDirentsCallba
 	return nil
 }
 
+// cachedDirentsLocked returns d's cached directory entries if they are valid
+// for the current copy-up state.
+//
+// Preconditions:
+//   - filesystem.renameMu must be locked.
+//   - d.dirMu must be locked (for reading or writing).
+//   - d.isDir().
+func (d *dentry) cachedDirentsLocked(copiedUp bool) []vfs.Dirent {
+	if d.dirents != nil && (d.direntsCopiedUp || !copiedUp) {
+		return d.dirents
+	}
+	return nil
+}
+
 // Preconditions: d.isDir().
 func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 	renameIdx := d.fs.renameLockIndex()
 	d.fs.renameMu.NestedRLock(renameIdx)
 	defer d.fs.renameMu.NestedRUnlock(renameIdx)
 	dirIdx := d.dirLockIndex(dirLockD1)
+	d.dirMu.NestedRLock(dirIdx)
+	if dirents := d.cachedDirentsLocked(d.isCopiedUp()); dirents != nil {
+		d.dirMu.NestedRUnlock(dirIdx)
+		return dirents, nil
+	}
+	d.dirMu.NestedRUnlock(dirIdx)
 	d.dirMu.NestedLock(dirIdx)
 	defer d.dirMu.NestedUnlock(dirIdx)
 	return d.getDirentsLocked(ctx)
@@ -185,14 +205,14 @@ func (d *dentry) getDirents(ctx context.Context) ([]vfs.Dirent, error) {
 //
 // Preconditions:
 //   - filesystem.renameMu must be locked.
-//   - d.dirMu must be locked.
+//   - d.dirMu must be locked for writing.
 //   - d.isDir().
 func (d *dentry) getDirentsLocked(ctx context.Context) ([]vfs.Dirent, error) {
 	// d.copiedUp never changes from 1 to 0, so if it is 1 here, the upper
 	// layer is among the layers merged below.
 	copiedUp := d.isCopiedUp()
-	if d.dirents != nil && (d.direntsCopiedUp || !copiedUp) {
-		return d.dirents, nil
+	if dirents := d.cachedDirentsLocked(copiedUp); dirents != nil {
+		return dirents, nil
 	}
 
 	parent := genericParentOrSelf(d)

@@ -10,9 +10,9 @@ licenses(["notice"])
 # per-depth lockdep subclasses: "d1" is the bottommost (inner) overlay
 # (stackDepth == 1) and "d2" is an outer overlay stacked on top of a d1 overlay
 # (stackDepth == 2), so outer locks ("d2") precede inner locks ("d1"). Within a
-# single overlay mount, dir_mutex further distinguishes multiple directory
+# single overlay mount, dir_rwmutex further distinguishes multiple directory
 # dentries locked simultaneously during rename and directory copy-up
-# ("dK" -> "dKnew" -> "dKreplaced" -> "dKchild").
+# ("dK" -> "dKnew" -> "dKrenamed" / "dKreplaced" -> "dKchild").
 
 declare_rwmutex(
     name = "ancestry_rwmutex",
@@ -21,16 +21,18 @@ declare_rwmutex(
     prefix = "ancestry",
 )
 
-declare_mutex(
-    name = "dir_mutex",
-    out = "dir_mutex.go",
+declare_rwmutex(
+    name = "dir_rwmutex",
+    out = "dir_rwmutex.go",
     nested_lock_names = [
         "d1",
         "d1new",
+        "d1renamed",
         "d1replaced",
         "d1child",
         "d2",
         "d2new",
+        "d2renamed",
         "d2replaced",
         "d2child",
     ],
@@ -136,7 +138,7 @@ go_library(
         "dev_mutex.go",
         "dir_cache_mutex.go",
         "dir_fd_mutex.go",
-        "dir_mutex.go",
+        "dir_rwmutex.go",
         "directory.go",
         "filesystem.go",
         "fstree.go",
@@ -178,7 +180,10 @@ go_library(
 go_test(
     name = "overlay_test",
     size = "small",
-    srcs = ["save_restore_test.go"],
+    srcs = [
+        "overlay_test.go",
+        "save_restore_test.go",
+    ],
     embed = [":overlay"],
     deps = [
         "//pkg/abi/linux",
@@ -186,6 +191,7 @@ go_test(
         "//pkg/errors/linuxerr",
         "//pkg/fspath",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/tmpfs",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/vfs",
     ],

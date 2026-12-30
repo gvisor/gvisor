@@ -123,17 +123,40 @@ func (fs *filesystem) renameMuUnlockAndCheckDrop(ctx context.Context, ds **[]*de
 	putDentrySlice(*ds)
 }
 
-// stepLocked resolves rp.Component() to an existing file, starting from the
-// given directory.
+// step resolves rp.Component() to an existing file, starting from the given
+// directory.
 //
 // Dentries which may have a reference count of zero, and which therefore
 // should be dropped once traversal is complete, are appended to ds.
 //
 // Preconditions:
 //   - fs.renameMu must be locked.
-//   - d.dirMu must be locked.
+//   - d.dirMu must not be locked.
+//   - !rp.Done().
+func (fs *filesystem) step(ctx context.Context, rp *vfs.ResolvingPath, d *dentry, ds **[]*dentry) (*dentry, bool, error) {
+	next, _, followedSymlink, err := fs.stepInternal(ctx, rp, d, ds, false /* dirLocked */)
+	return next, followedSymlink, err
+}
+
+// stepLocked resolves rp.Component() to an existing file with d.dirMu already
+// held for writing, and returns the topmost layer on which it was found.
+//
+// Preconditions:
+//   - fs.renameMu must be locked.
+//   - d.dirMu must be locked for writing.
 //   - !rp.Done().
 func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry, ds **[]*dentry) (*dentry, lookupLayer, bool, error) {
+	return fs.stepInternal(ctx, rp, d, ds, true /* dirLocked */)
+}
+
+// stepInternal implements step and stepLocked.
+//
+// Preconditions:
+//   - fs.renameMu must be locked.
+//   - If dirLocked is true, d.dirMu must be locked for writing; otherwise
+//     d.dirMu must not be locked.
+//   - !rp.Done().
+func (fs *filesystem) stepInternal(ctx context.Context, rp *vfs.ResolvingPath, d *dentry, ds **[]*dentry, dirLocked bool) (*dentry, lookupLayer, bool, error) {
 	if !d.isDir() {
 		return nil, lookupLayerNone, false, linuxerr.ENOTDIR
 	}
@@ -162,7 +185,16 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 	if uint64(len(name)) > fs.maxFilenameLen {
 		return nil, lookupLayerNone, false, linuxerr.ENAMETOOLONG
 	}
-	child, topLookupLayer, err := fs.getChildLocked(ctx, d, name, ds)
+	var (
+		child          *dentry
+		topLookupLayer lookupLayer
+		err            error
+	)
+	if dirLocked {
+		child, topLookupLayer, err = fs.getChildLocked(ctx, d, name, ds)
+	} else {
+		child, err = fs.getChild(ctx, d, name, ds)
+	}
 	if err != nil {
 		return nil, topLookupLayer, false, err
 	}
@@ -183,7 +215,24 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 
 // Preconditions:
 //   - fs.renameMu must be locked.
-//   - d.dirMu must be locked.
+//   - parent.dirMu must not be locked.
+func (fs *filesystem) getChild(ctx context.Context, parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
+	dirIdx := parent.dirLockIndex(dirLockD1)
+	parent.dirMu.NestedRLock(dirIdx)
+	child, ok := parent.children[name]
+	parent.dirMu.NestedRUnlock(dirIdx)
+	if ok {
+		return child, nil
+	}
+	parent.dirMu.NestedLock(dirIdx)
+	child, _, err := fs.getChildLocked(ctx, parent, name, ds)
+	parent.dirMu.NestedUnlock(dirIdx)
+	return child, err
+}
+
+// Preconditions:
+//   - fs.renameMu must be locked.
+//   - parent.dirMu must be locked for writing.
 func (fs *filesystem) getChildLocked(ctx context.Context, parent *dentry, name string, ds **[]*dentry) (*dentry, lookupLayer, error) {
 	if child, ok := parent.children[name]; ok {
 		return child, child.topLookupLayer(), nil
@@ -475,11 +524,8 @@ func (ll lookupLayer) existsInOverlay() bool {
 //   - fs.renameMu must be locked.
 //   - !rp.Done().
 func (fs *filesystem) walkParentDirLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry, ds **[]*dentry) (*dentry, error) {
-	dirIdx := d.dirLockIndex(dirLockD1)
 	for !rp.Final() {
-		d.dirMu.NestedLock(dirIdx)
-		next, _, _, err := fs.stepLocked(ctx, rp, d, ds)
-		d.dirMu.NestedUnlock(dirIdx)
+		next, _, err := fs.step(ctx, rp, d, ds)
 		if err != nil {
 			return nil, err
 		}
@@ -496,11 +542,8 @@ func (fs *filesystem) walkParentDirLocked(ctx context.Context, rp *vfs.Resolving
 // Preconditions: fs.renameMu must be locked.
 func (fs *filesystem) resolveLocked(ctx context.Context, rp *vfs.ResolvingPath, ds **[]*dentry) (*dentry, error) {
 	d := rp.Start().Impl().(*dentry)
-	dirIdx := d.dirLockIndex(dirLockD1)
 	for !rp.Done() {
-		d.dirMu.NestedLock(dirIdx)
-		next, _, _, err := fs.stepLocked(ctx, rp, d, ds)
-		d.dirMu.NestedUnlock(dirIdx)
+		next, _, err := fs.step(ctx, rp, d, ds)
 		if err != nil {
 			return nil, err
 		}
@@ -927,20 +970,35 @@ afterTrailingSymlink:
 	if err != nil {
 		return nil, err
 	}
-	// Check for search permission in the parent directory.
-	if err := parent.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
-		return nil, err
-	}
-	// Reject attempts to open directories with O_CREAT.
+	// Reject attempts to open directories with O_CREAT. Check search
+	// permission first so EACCES takes precedence over EISDIR.
 	if mayCreate && rp.MustBeDir() {
+		if err := parent.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+			return nil, err
+		}
 		return nil, linuxerr.EISDIR
 	}
-	// Determine whether or not we need to create a file.
-	dirIdx := parent.dirLockIndex(dirLockD1)
-	parent.dirMu.NestedLock(dirIdx)
-	child, topLookupLayer, followedSymlink, err := fs.stepLocked(ctx, rp, parent, &ds)
-	if followedSymlink {
+	// Non-creating opens check parent.children under a shared lock first;
+	// O_CREAT takes the exclusive lock so lookup and creation stay atomic.
+	var (
+		child           *dentry
+		followedSymlink bool
+	)
+	if !mayCreate {
+		child, followedSymlink, err = fs.step(ctx, rp, parent, &ds)
+	} else {
+		dirIdx := parent.dirLockIndex(dirLockD1)
+		parent.dirMu.NestedLock(dirIdx)
+		var topLookupLayer lookupLayer
+		child, topLookupLayer, followedSymlink, err = fs.stepLocked(ctx, rp, parent, &ds)
+		if !followedSymlink && linuxerr.Equals(linuxerr.ENOENT, err) {
+			fd, err := fs.createAndOpenLocked(ctx, rp, parent, &opts, &ds, topLookupLayer == lookupLayerUpperWhiteout)
+			parent.dirMu.NestedUnlock(dirIdx)
+			return fd, err
+		}
 		parent.dirMu.NestedUnlock(dirIdx)
+	}
+	if followedSymlink {
 		if mustCreate {
 			// EEXIST must be returned if an existing symlink is opened with O_EXCL.
 			return nil, linuxerr.EEXIST
@@ -953,12 +1011,6 @@ afterTrailingSymlink:
 		start = parent
 		goto afterTrailingSymlink
 	}
-	if linuxerr.Equals(linuxerr.ENOENT, err) && mayCreate {
-		fd, err := fs.createAndOpenLocked(ctx, rp, parent, &opts, &ds, topLookupLayer == lookupLayerUpperWhiteout)
-		parent.dirMu.NestedUnlock(dirIdx)
-		return fd, err
-	}
-	parent.dirMu.NestedUnlock(dirIdx)
 	if err != nil {
 		return nil, err
 	}
@@ -1089,7 +1141,7 @@ func (d *dentry) openCopiedUp(ctx context.Context, rp *vfs.ResolvingPath, opts *
 }
 
 // Preconditions:
-//   - parent.dirMu must be locked.
+//   - parent.dirMu must be locked for writing.
 //   - parent does not already contain a child named rp.Component().
 func (fs *filesystem) createAndOpenLocked(ctx context.Context, rp *vfs.ResolvingPath, parent *dentry, opts *vfs.OpenOptions, ds **[]*dentry, haveUpperWhiteout bool) (*vfs.FileDescription, error) {
 	if !fs.opts.UpperRoot.Ok() {
@@ -1431,7 +1483,11 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	// If renamed is a directory, all of its descendants need to be copied-up
 	// before they're renamed on the upper layer.
 	if renamed.isDir() {
-		if err := renamed.copyUpDescendantsLocked(ctx, &ds); err != nil {
+		renamedDirIdx := renamed.dirLockIndex(dirLockD1Renamed)
+		renamed.dirMu.NestedLock(renamedDirIdx)
+		err := renamed.copyUpDescendantsLocked(ctx, &ds)
+		renamed.dirMu.NestedUnlock(renamedDirIdx)
+		if err != nil {
 			return err
 		}
 	}
@@ -2530,8 +2586,9 @@ func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool)
 // CachedChild implements vfs.FilesystemImpl.CachedChild.
 func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
 	parent := d.Impl().(*dentry)
-	parent.dirMu.Lock()
-	defer parent.dirMu.Unlock()
+	dirIdx := parent.dirLockIndex(dirLockD1)
+	parent.dirMu.NestedRLock(dirIdx)
+	defer parent.dirMu.NestedRUnlock(dirIdx)
 	child := parent.children[name]
 	if child == nil || !child.TryIncRef() {
 		return nil

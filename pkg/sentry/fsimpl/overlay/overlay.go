@@ -903,7 +903,7 @@ type dentry struct {
 	// directoryFDs representing this directory. direntsCopiedUp is true if
 	// dirents was read after this dentry was copied up. children, dirents,
 	// and direntsCopiedUp are protected by dirMu.
-	dirMu           dirMutex `state:"nosave"`
+	dirMu           dirRWMutex `state:"nosave"`
 	children        map[string]*dentry
 	dirents         []vfs.Dirent `state:"nosave"`
 	direntsCopiedUp bool         `state:"nosave"`
