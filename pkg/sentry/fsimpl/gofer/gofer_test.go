@@ -15,8 +15,10 @@
 package gofer
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -25,9 +27,11 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/lisafs"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
@@ -215,6 +219,18 @@ type recycledInoConnImpl struct {
 	mu         sync.Mutex
 	rootStat   lisafs.Statx
 	targetStat lisafs.Statx
+	// readHostFD is duplicated and donated on O_RDONLY opens when >= 0.
+	//
+	// +checklocks:mu
+	readHostFD int
+	// writeHostFD is duplicated and donated on O_WRONLY opens when >= 0.
+	//
+	// +checklocks:mu
+	writeHostFD int
+	// denyRDWR makes O_RDWR opens fail with EACCES to force handle splitting.
+	//
+	// +checklocks:mu
+	denyRDWR bool
 }
 
 func (s *recycledInoConnImpl) getTargetStat() lisafs.Statx {
@@ -322,9 +338,35 @@ func (fd *recycledInoControlFD) WalkStat(path lisafs.StringArray, recordStat fun
 }
 
 func (fd *recycledInoControlFD) Open(flags uint32) (*lisafs.OpenFD, int, error) {
+	hostFD := -1
+	if !fd.isRoot {
+		fd.connImpl.mu.Lock()
+		readFD := fd.connImpl.readHostFD
+		writeFD := fd.connImpl.writeHostFD
+		denyRDWR := fd.connImpl.denyRDWR
+		fd.connImpl.mu.Unlock()
+		srcFD := -1
+		switch flags & linux.O_ACCMODE {
+		case linux.O_RDWR:
+			if denyRDWR {
+				return nil, -1, unix.EACCES
+			}
+		case linux.O_RDONLY:
+			srcFD = readFD
+		case linux.O_WRONLY:
+			srcFD = writeFD
+		}
+		if srcFD >= 0 {
+			dupFD, err := unix.Dup(srcFD)
+			if err != nil {
+				return nil, -1, err
+			}
+			hostFD = dupFD
+		}
+	}
 	ofd := &recycledInoOpenFD{stat: fd.stat}
 	ofd.Init(fd.FD(), flags, ofd)
-	return &ofd.OpenFD, -1, nil
+	return &ofd.OpenFD, hostFD, nil
 }
 
 type recycledInoOpenFD struct {
@@ -343,6 +385,11 @@ func mountTestLisafsFS(t *testing.T, targetStat lisafs.Statx) (context.Context, 
 }
 
 func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts string) (context.Context, *auth.Credentials, *recycledInoConnImpl, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
+	t.Helper()
+	return mountTestLisafsFSWithCache(t, targetStat, "remote_revalidating", extraOpts, -1)
+}
+
+func mountTestLisafsFSWithCache(t *testing.T, targetStat lisafs.Statx, cacheMode, extraOpts string, readHostFD int) (context.Context, *auth.Credentials, *recycledInoConnImpl, *vfs.VirtualFilesystem, vfs.VirtualDentry) {
 	t.Helper()
 	ctx := contexttest.Context(t)
 	creds := auth.CredentialsFromContext(ctx)
@@ -363,7 +410,9 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 			DevMinor: 1,
 			Ino:      1,
 		},
-		targetStat: targetStat,
+		targetStat:  targetStat,
+		readHostFD:  readHostFD,
+		writeHostFD: -1,
 	}
 	conn, err := srv.CreateConnection(serverSock, "/", lisafs.ConnectionOpts{WalkStatSupported: true}, connImpl)
 	if err != nil {
@@ -388,7 +437,7 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 	if err != nil {
 		t.Fatalf("clientSock.Release: %v", err)
 	}
-	data := fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d,cache=remote_revalidating", sockFD, sockFD)
+	data := fmt.Sprintf("trans=fd,rfdno=%d,wfdno=%d,cache=%s", sockFD, sockFD, cacheMode)
 	if extraOpts != "" {
 		data += "," + extraOpts
 	}
@@ -814,4 +863,353 @@ func TestCompleteRestoreDirectFSNoProcSelfFD(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "SetProcSelfFD") {
 		t.Fatalf("CompleteRestore() = %v, want SetProcSelfFD error", err)
 	}
+}
+
+// TestNoHandleReturnsEBADF verifies defense-in-depth EBADF checks on unset
+// LISAFS handles, which are unreachable through normal syscall paths.
+func TestNoHandleReturnsEBADF(t *testing.T) {
+	ctx := contexttest.Context(t)
+	var buf [16]byte
+	seq := safemem.BlockSeqOf(safemem.BlockFromSafeSlice(buf[:]))
+	if n, err := noHandle.readToBlocksAt(ctx, seq, 0); n != 0 || !linuxerr.Equals(linuxerr.EBADF, err) {
+		t.Fatalf("noHandle.readToBlocksAt() = (%d, %v), want (0, EBADF)", n, err)
+	}
+	if n, err := noHandle.writeFromBlocksAt(ctx, seq, 0); n != 0 || !linuxerr.Equals(linuxerr.EBADF, err) {
+		t.Fatalf("noHandle.writeFromBlocksAt() = (%d, %v), want (0, EBADF)", n, err)
+	}
+	if err := noHandle.allocate(ctx, 0, 0, uint64(len(buf))); !linuxerr.Equals(linuxerr.EBADF, err) {
+		t.Fatalf("noHandle.allocate() = %v, want EBADF", err)
+	}
+	rw := getHandleReadWriter(ctx, &noHandle, 0)
+	defer putHandleReadWriter(rw)
+	if n, err := rw.Read(buf[:]); n != 0 || !linuxerr.Equals(linuxerr.EBADF, err) {
+		t.Fatalf("handleReadWriter.Read() = (%d, %v), want (0, EBADF)", n, err)
+	}
+	if n, err := rw.Write(buf[:]); n != 0 || !linuxerr.Equals(linuxerr.EBADF, err) {
+		t.Fatalf("handleReadWriter.Write() = (%d, %v), want (0, EBADF)", n, err)
+	}
+	ino := &inode{impl: &lisafsInode{}}
+	if err := ino.allocate(ctx, 0, 0, uint64(len(buf))); !linuxerr.Equals(linuxerr.EBADF, err) {
+		t.Fatalf("inode.allocate() = %v, want EBADF", err)
+	}
+}
+
+// TestRecordSavedRWDropsClosedWriteHandle verifies that recordSavedRW only
+// records write=true on regular files with dirty cached pages while
+// regularFileFD.afterLoad restores write=true for live writable FDs (so closed
+// write handles, such as after overlay copy-up of a 0444 mapped file, are not
+// reopened on restore).
+func TestRecordSavedRWDropsClosedWriteHandle(t *testing.T) {
+	pageSize := uint64(hostarch.PageSize)
+	fileStat := lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode:     linux.S_IFREG | 0666,
+		DevMajor: 0,
+		DevMinor: 1,
+		Ino:      2,
+		Size:     pageSize,
+	}
+	ctx, creds, _, vfsObj, root := mountTestLisafsFSWithCache(t, fileStat, "fscache", "", -1)
+	pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+
+	rwfd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatalf("OpenAt(O_RDWR): %v", err)
+	}
+	rfd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+	if err != nil {
+		rwfd.DecRef(ctx)
+		t.Fatalf("OpenAt(O_RDONLY): %v", err)
+	}
+	defer rfd.DecRef(ctx)
+
+	d := rfd.Dentry().Impl().(*dentry)
+	d.inode.fs.savedDentryRW = make(map[*dentry]savedDentryRW)
+	d.recordSavedRW()
+	if got, want := d.inode.fs.savedDentryRW[d], (savedDentryRW{read: true, write: false}); got != want {
+		t.Fatalf("recordSavedRW with clean pages = %+v, want %+v", got, want)
+	}
+	rwfd.Impl().(*regularFileFD).afterLoad(ctx)
+	if got, want := d.inode.fs.savedDentryRW[d], (savedDentryRW{read: true, write: true}); got != want {
+		t.Fatalf("savedDentryRW after writable regularFileFD.afterLoad = %+v, want %+v", got, want)
+	}
+
+	rwfd.DecRef(ctx)
+	d.inode.fs.savedDentryRW = make(map[*dentry]savedDentryRW)
+	d.recordSavedRW()
+	rfd.Impl().(*regularFileFD).afterLoad(ctx)
+	if got, want := d.inode.fs.savedDentryRW[d], (savedDentryRW{read: true, write: false}); got != want {
+		t.Fatalf("savedDentryRW with only O_RDONLY FD = %+v, want %+v", got, want)
+	}
+
+	// Remaining dirty cached pages still keep write=true even after all
+	// writable FDs are closed.
+	d.inode.dataMu.Lock()
+	d.inode.dirty.KeepDirty(memmap.MappableRange{Start: 0, End: pageSize})
+	d.inode.dataMu.Unlock()
+	d.inode.fs.savedDentryRW = make(map[*dentry]savedDentryRW)
+	d.recordSavedRW()
+	if got, want := d.inode.fs.savedDentryRW[d], (savedDentryRW{read: true, write: true}); got != want {
+		t.Fatalf("savedDentryRW with dirty pages and no open writable FD = %+v, want %+v", got, want)
+	}
+
+	// A write-only regularFileFD creates a new savedDentryRW entry (and
+	// initializes a nil map) during afterLoad.
+	ctx2, creds2, _, vfsObj2, root2 := mountTestLisafsFSWithCache(t, fileStat, "fscache", "", -1)
+	wfd, err := vfsObj2.OpenAt(ctx2, creds2, &vfs.PathOperation{
+		Root: root2, Start: root2, Path: fspath.Parse("target"),
+	}, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		t.Fatalf("OpenAt(O_WRONLY): %v", err)
+	}
+	defer wfd.DecRef(ctx2)
+	wd := wfd.Dentry().Impl().(*dentry)
+	wd.inode.fs.savedDentryRW = make(map[*dentry]savedDentryRW)
+	wd.recordSavedRW()
+	if _, ok := wd.inode.fs.savedDentryRW[wd]; ok {
+		t.Fatalf("recordSavedRW on clean write-only file added entry %+v", wd.inode.fs.savedDentryRW[wd])
+	}
+	wd.inode.fs.savedDentryRW = nil
+	wfd.Impl().(*regularFileFD).afterLoad(ctx2)
+	if got, want := wd.inode.fs.savedDentryRW[wd], (savedDentryRW{read: false, write: true}); got != want {
+		t.Fatalf("savedDentryRW after write-only regularFileFD.afterLoad = %+v, want %+v", got, want)
+	}
+}
+
+type noopMappingSpace struct{}
+
+func (noopMappingSpace) Invalidate(hostarch.AddrRange, memmap.InvalidateOpts) {}
+
+// TestSplitHandleAndMissingHostFDMMap verifies that in InteropModeShared a
+// usable read-only host FD remains mappable for read-only and private mappings
+// when read and write handles split (mmapFD < 0), while shared-writable
+// mappings and accesses with no read host FD fail with ENODEV / BusError{ENODEV}.
+func TestSplitHandleAndMissingHostFDMMap(t *testing.T) {
+	pageSize := uint64(hostarch.PageSize)
+	wantData := bytes.Repeat([]byte("shared-split-fd!"), int(pageSize)/16)
+	fileStat := lisafs.Statx{
+		Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+		Mode:     linux.S_IFREG | 0666,
+		DevMajor: 0,
+		DevMinor: 1,
+		Ino:      2,
+		Size:     pageSize,
+	}
+	mr := memmap.MappableRange{Start: 0, End: pageSize}
+	createHostFDs := func(t *testing.T) (int, int) {
+		t.Helper()
+		path := t.TempDir() + "/gofer-mmap"
+		if err := os.WriteFile(path, wantData, 0600); err != nil {
+			t.Fatalf("os.WriteFile: %v", err)
+		}
+		rfd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatalf("unix.Open(O_RDONLY): %v", err)
+		}
+		t.Cleanup(func() { _ = unix.Close(rfd) })
+		wfd, err := unix.Open(path, unix.O_WRONLY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatalf("unix.Open(O_WRONLY): %v", err)
+		}
+		t.Cleanup(func() { _ = unix.Close(wfd) })
+		return rfd, wfd
+	}
+	checkReadTranslate := func(t *testing.T, ctx context.Context, m memmap.Mappable, at hostarch.AccessType) {
+		t.Helper()
+		var ms noopMappingSpace
+		ar := hostarch.AddrRange{Start: 0, End: hostarch.Addr(pageSize)}
+		if err := m.AddMapping(ctx, &ms, ar, 0, false /* writable */); err != nil {
+			t.Fatalf("AddMapping: %v", err)
+		}
+		defer m.RemoveMapping(ctx, &ms, ar, 0, false /* writable */)
+		ts, err := m.Translate(ctx, mr, mr, at)
+		if err != nil {
+			t.Fatalf("Translate(%v): %v", at, err)
+		}
+		if len(ts) != 1 || ts[0].Perms != hostarch.ReadExecute {
+			t.Fatalf("Translate(%v) = %+v, want single ReadExecute translation", at, ts)
+		}
+		fr := ts[0].FileRange()
+		bs, err := ts[0].File.MapInternal(fr, hostarch.Read)
+		if err != nil {
+			t.Fatalf("MapInternal: %v", err)
+		}
+		got := make([]byte, pageSize)
+		if _, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(got)), bs); err != nil {
+			t.Fatalf("CopySeq: %v", err)
+		}
+		if !bytes.Equal(got, wantData) {
+			t.Fatalf("translated page data mismatch")
+		}
+	}
+	checkBusENODEV := func(t *testing.T, ctx context.Context, m memmap.Mappable, at hostarch.AccessType) {
+		t.Helper()
+		ts, err := m.Translate(ctx, mr, mr, at)
+		var busErr *memmap.BusError
+		if !errors.As(err, &busErr) || !linuxerr.Equals(linuxerr.ENODEV, busErr.Err) {
+			t.Fatalf("Translate(%v) = (%v, %v), want BusError{ENODEV}", at, ts, err)
+		}
+	}
+	checkSharedWriteRejected := func(t *testing.T, ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, pop *vfs.PathOperation) {
+		t.Helper()
+		rwfd, err := vfsObj.OpenAt(ctx, creds, pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
+		if err != nil {
+			t.Fatalf("OpenAt(O_RDWR): %v", err)
+		}
+		defer rwfd.DecRef(ctx)
+		swOpts := memmap.MMapOpts{
+			Length:   pageSize,
+			Private:  false,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		}
+		if err := rwfd.ConfigureMMap(ctx, &swOpts); !linuxerr.Equals(linuxerr.ENODEV, err) {
+			if swOpts.MappingIdentity != nil {
+				swOpts.MappingIdentity.DecRef(ctx)
+			}
+			t.Fatalf("ConfigureMMap(shared-write with split handles) = %v, want ENODEV", err)
+		}
+	}
+
+	t.Run("SharedReadThenWriteSplit", func(t *testing.T) {
+		for _, donateWriteFD := range []bool{false, true} {
+			name := "NoWriteHostFD"
+			if donateWriteFD {
+				name = "SeparateWriteHostFD"
+			}
+			t.Run(name, func(t *testing.T) {
+				readHostFD, writeHostFD := createHostFDs(t)
+				ctx, creds, connImpl, vfsObj, root := mountTestLisafsFSWithCache(t, fileStat, "remote_revalidating", "", readHostFD)
+				pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+
+				rfd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+				if err != nil {
+					t.Fatalf("OpenAt(O_RDONLY): %v", err)
+				}
+				defer rfd.DecRef(ctx)
+
+				opts := memmap.MMapOpts{
+					Length:   pageSize,
+					Private:  false,
+					Perms:    hostarch.Read,
+					MaxPerms: hostarch.ReadExecute,
+				}
+				if err := rfd.ConfigureMMap(ctx, &opts); err != nil {
+					t.Fatalf("ConfigureMMap(initial): %v", err)
+				}
+				defer opts.MappingIdentity.DecRef(ctx)
+
+				connImpl.mu.Lock()
+				connImpl.denyRDWR = true
+				if donateWriteFD {
+					connImpl.writeHostFD = writeHostFD
+				}
+				connImpl.mu.Unlock()
+				wfd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+				if err != nil {
+					t.Fatalf("OpenAt(O_WRONLY): %v", err)
+				}
+				defer wfd.DecRef(ctx)
+
+				d := rfd.Dentry().Impl().(*dentry)
+				if got := d.inode.mmapFD.Load(); got != -1 {
+					t.Fatalf("mmapFD after split = %d, want -1", got)
+				}
+				checkReadTranslate(t, ctx, opts.Mappable, hostarch.Read)
+				checkBusENODEV(t, ctx, opts.Mappable, hostarch.ReadWrite)
+
+				privOpts := memmap.MMapOpts{
+					Length:   pageSize,
+					Private:  true,
+					Perms:    hostarch.Read,
+					MaxPerms: hostarch.AnyAccess,
+				}
+				if err := rfd.ConfigureMMap(ctx, &privOpts); err != nil {
+					t.Fatalf("ConfigureMMap(private after split): %v", err)
+				}
+				privOpts.MappingIdentity.DecRef(ctx)
+				checkSharedWriteRejected(t, ctx, creds, vfsObj, &pop)
+			})
+		}
+	})
+
+	t.Run("SharedWriteThenReadSplit", func(t *testing.T) {
+		readHostFD, writeHostFD := createHostFDs(t)
+		ctx, creds, connImpl, vfsObj, root := mountTestLisafsFSWithCache(t, fileStat, "remote_revalidating", "", readHostFD)
+		connImpl.mu.Lock()
+		connImpl.writeHostFD = writeHostFD
+		connImpl.denyRDWR = true
+		connImpl.mu.Unlock()
+		pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+
+		wfd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+		if err != nil {
+			t.Fatalf("OpenAt(O_WRONLY): %v", err)
+		}
+		defer wfd.DecRef(ctx)
+
+		rfd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+		if err != nil {
+			t.Fatalf("OpenAt(O_RDONLY): %v", err)
+		}
+		defer rfd.DecRef(ctx)
+
+		d := rfd.Dentry().Impl().(*dentry)
+		if got := d.inode.mmapFD.Load(); got != -1 {
+			t.Fatalf("mmapFD after write-then-read split = %d, want -1", got)
+		}
+		opts := memmap.MMapOpts{
+			Length:   pageSize,
+			Private:  true,
+			Perms:    hostarch.ReadExecute,
+			MaxPerms: hostarch.AnyAccess,
+		}
+		if err := rfd.ConfigureMMap(ctx, &opts); err != nil {
+			t.Fatalf("ConfigureMMap(private after write-then-read split): %v", err)
+		}
+		defer opts.MappingIdentity.DecRef(ctx)
+		checkReadTranslate(t, ctx, opts.Mappable, hostarch.ReadExecute)
+		checkBusENODEV(t, ctx, opts.Mappable, hostarch.ReadWrite)
+		checkSharedWriteRejected(t, ctx, creds, vfsObj, &pop)
+	})
+
+	t.Run("SharedNoHostFD", func(t *testing.T) {
+		ctx, creds, _, vfsObj, root := mountTestLisafsFSWithCache(t, fileStat, "remote_revalidating", "", -1)
+		pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+		rfd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+		if err != nil {
+			t.Fatalf("OpenAt(O_RDONLY): %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		opts := memmap.MMapOpts{Length: pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadExecute}
+		if err := rfd.ConfigureMMap(ctx, &opts); !linuxerr.Equals(linuxerr.ENODEV, err) {
+			if opts.MappingIdentity != nil {
+				opts.MappingIdentity.DecRef(ctx)
+			}
+			t.Fatalf("ConfigureMMap(no host FD) = %v, want ENODEV", err)
+		}
+		checkBusENODEV(t, ctx, rfd.Dentry().Impl().(*dentry), hostarch.Read)
+	})
+
+	t.Run("WritethroughWrite", func(t *testing.T) {
+		readHostFD, _ := createHostFDs(t)
+		ctx, creds, _, vfsObj, root := mountTestLisafsFSWithCache(t, fileStat, "fscache_writethrough", "", readHostFD)
+		pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+		rfd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+		if err != nil {
+			t.Fatalf("OpenAt(O_RDONLY): %v", err)
+		}
+		defer rfd.DecRef(ctx)
+		opts := memmap.MMapOpts{Length: pageSize, Private: true, Perms: hostarch.Read, MaxPerms: hostarch.ReadExecute}
+		if err := rfd.ConfigureMMap(ctx, &opts); err != nil {
+			t.Fatalf("ConfigureMMap(initial): %v", err)
+		}
+		defer opts.MappingIdentity.DecRef(ctx)
+		wfd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_WRONLY})
+		if err != nil {
+			t.Fatalf("OpenAt(O_WRONLY): %v", err)
+		}
+		defer wfd.DecRef(ctx)
+		checkBusENODEV(t, ctx, opts.Mappable, hostarch.ReadWrite)
+	})
 }

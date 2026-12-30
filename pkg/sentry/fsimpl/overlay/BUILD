@@ -178,15 +178,47 @@ go_library(
 go_test(
     name = "overlay_test",
     size = "small",
-    srcs = ["save_restore_test.go"],
+    srcs = [
+        "regular_file_test.go",
+        "save_restore_test.go",
+    ],
     embed = [":overlay"],
     deps = [
+        "//pkg/abi/linux",
+        "//pkg/atomicbitops",
+        "//pkg/context",
+        "//pkg/errors/linuxerr",
+        "//pkg/fspath",
+        "//pkg/hostarch",
+        "//pkg/sentry/contexttest",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/vfs",
+    ],
+)
+
+go_test(
+    name = "copy_up_mmap_test",
+    size = "small",
+    srcs = ["copy_up_mmap_test.go"],
+    deps = [
+        ":overlay",
         "//pkg/abi/linux",
         "//pkg/context",
         "//pkg/errors/linuxerr",
         "//pkg/fspath",
+        "//pkg/hostarch",
+        "//pkg/lisafs",
+        "//pkg/safemem",
         "//pkg/sentry/contexttest",
+        "//pkg/sentry/fsimpl/gofer",
+        "//pkg/sentry/fsimpl/tmpfs",
         "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/memmap",
         "//pkg/sentry/vfs",
+        "//pkg/sync",
+        "//pkg/unet",
+        "//pkg/usermem",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

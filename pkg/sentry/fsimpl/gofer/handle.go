@@ -17,6 +17,7 @@ package gofer
 import (
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/hostfd"
@@ -57,6 +58,9 @@ func (h *handle) readToBlocksAt(ctx context.Context, dsts safemem.BlockSeq, offs
 		ctx.UninterruptibleSleepFinish()
 		return n, err
 	}
+	if !h.fdLisa.Ok() {
+		return 0, linuxerr.EBADF
+	}
 	rw := getHandleReadWriter(ctx, h, int64(offset))
 	defer putHandleReadWriter(rw)
 	return safemem.FromIOReader{rw}.ReadToBlocks(dsts)
@@ -72,6 +76,9 @@ func (h *handle) writeFromBlocksAt(ctx context.Context, srcs safemem.BlockSeq, o
 		ctx.UninterruptibleSleepFinish()
 		return n, err
 	}
+	if !h.fdLisa.Ok() {
+		return 0, linuxerr.EBADF
+	}
 	rw := getHandleReadWriter(ctx, h, int64(offset))
 	defer putHandleReadWriter(rw)
 	return safemem.FromIOWriter{rw}.WriteFromBlocks(srcs)
@@ -84,7 +91,7 @@ func (h *handle) allocate(ctx context.Context, mode, offset, length uint64) erro
 	if h.fd >= 0 {
 		return unix.Fallocate(int(h.fd), uint32(mode), int64(offset), int64(length))
 	}
-	return nil
+	return linuxerr.EBADF
 }
 
 func (h *handle) sync(ctx context.Context) error {
@@ -144,6 +151,9 @@ func putHandleReadWriter(rw *handleReadWriter) {
 
 // Read implements io.Reader.Read.
 func (rw *handleReadWriter) Read(dst []byte) (int, error) {
+	if !rw.h.fdLisa.Ok() {
+		return 0, linuxerr.EBADF
+	}
 	n, err := rw.h.fdLisa.Read(rw.ctx, dst, rw.off)
 	rw.off += n
 	return int(n), err
@@ -151,6 +161,9 @@ func (rw *handleReadWriter) Read(dst []byte) (int, error) {
 
 // Write implements io.Writer.Write.
 func (rw *handleReadWriter) Write(src []byte) (int, error) {
+	if !rw.h.fdLisa.Ok() {
+		return 0, linuxerr.EBADF
+	}
 	n, err := rw.h.fdLisa.Write(rw.ctx, src, rw.off)
 	rw.off += n
 	return int(n), err

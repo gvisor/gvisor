@@ -172,10 +172,20 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			return err
 		}
 		defer oldFD.DecRef(ctx)
+		// Switching existing mappings to the upper layer requires opening the
+		// upper file O_RDWR. When fs.creatorLandlock denies reading upper
+		// files, keep pre-copy-up mappings on the lower layer (avoiding an
+		// unauthorized readable upper handle); ensureMappable switches to the
+		// upper Mappable later if the copied-up file becomes readable.
+		switchMappable := d.wrappedMappable != nil &&
+			(d.fs.creatorLandlock == nil ||
+				d.fs.checkLayerAccess(ctx, parent.upperVD, linux.LANDLOCK_ACCESS_FS_READ_FILE) == nil)
+		newFlags := uint32(linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL)
+		if switchMappable {
+			newFlags = linux.O_RDWR | linux.O_CREAT | linux.O_EXCL
+		}
 		newFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &newpop, &vfs.OpenOptions{
-			// copy-up may need to migrate existing mappings. ConfigureMMap requests
-			// a read-write mapping, so the FD must be readable as well as writable.
-			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+			Flags: newFlags,
 			// d.mode can be read because d.copyMu is locked.
 			Mode: linux.FileMode(d.mode.RacyLoad() &^ linux.S_IFMT),
 		})
@@ -183,6 +193,35 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			return err
 		}
 		defer newFD.DecRef(ctx)
+		if switchMappable {
+			// We may have memory mappings of the file on the lower layer.
+			// Validate and configure the upper Mappable before copying file data
+			// so unmappable upper layers fail fast. Lower-layer mappings are
+			// never shared-writable because writable opens copy up first; later
+			// shared-writable mappings are checked in ensureMappable.
+			mmapOpts = &memmap.MMapOpts{
+				Perms:    hostarch.Read,
+				MaxPerms: hostarch.ReadExecute,
+			}
+			if err := newFD.ConfigureMMap(ctx, mmapOpts); err != nil {
+				cleanupUndoCopyUp()
+				return err
+			}
+			id := mmapOpts.MappingIdentity
+			if id != nil {
+				id.DecRef(ctx)
+			}
+			// d.wrappedMappable must outlive newFD. Reject non-FD mapping
+			// identities and per-FD Mappables (such as gofer specialFileFD with
+			// disable_file_handle_sharing), whose backing resources are released
+			// when newFD is closed.
+			if mmapOpts.Mappable == nil || id != newFD || isPerFDMappable(newFD, mmapOpts.Mappable) {
+				cleanupUndoCopyUp()
+				return linuxerr.ENODEV
+			}
+			// Don't actually switch Mappables until the end of copy-up; see
+			// below for why.
+		}
 		if !skipData {
 			// While copying data, free renameMu.
 			if mayUnlockRenameMu {
@@ -193,23 +232,6 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 				cleanupUndoCopyUp()
 				return err
 			}
-		}
-		if d.wrappedMappable != nil {
-			// We may have memory mappings of the file on the lower layer.
-			// Switch to mapping the file on the upper layer instead.
-			mmapOpts = &memmap.MMapOpts{
-				Perms:    hostarch.ReadWrite,
-				MaxPerms: hostarch.ReadWrite,
-			}
-			if err := newFD.ConfigureMMap(ctx, mmapOpts); err != nil {
-				cleanupUndoCopyUp()
-				return err
-			}
-			if mmapOpts.MappingIdentity != nil {
-				mmapOpts.MappingIdentity.DecRef(ctx)
-			}
-			// Don't actually switch Mappables until the end of copy-up; see
-			// below for why.
 		}
 		if err := newFD.SetStat(ctx, vfs.SetStatOptions{
 			Stat: linux.Statx{
@@ -378,8 +400,10 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 
 	// Update the dentry's device and inode numbers (except for directories,
 	// for which these remain overlay-assigned).
+	var upperStat linux.Statx
 	if ftype != linux.S_IFDIR {
-		upperStat, err := vfsObj.StatAt(ctx, d.fs.creds, &vfs.PathOperation{
+		var err error
+		upperStat, err = vfsObj.StatAt(ctx, d.fs.creds, &vfs.PathOperation{
 			Root:  d.upperVD,
 			Start: d.upperVD,
 		}, &vfs.StatOptions{
@@ -393,6 +417,28 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 			cleanupUndoCopyUp()
 			return linuxerr.EREMOTE
 		}
+	}
+
+	if mmapOpts != nil && mmapOpts.Mappable != nil {
+		mapsIdx := d.mapsLockIndex()
+		d.mapsMu.NestedLock(mapsIdx)
+		nextState := mappableState(mmapOpts.PlatformEffect, mmapOpts.RequirePlatformEffect, false /* sharedWrite */, mmapOpts.SentryOwnedContent)
+		lowerMappingIdentity, err := d.switchToUpperMappableLocked(ctx, mmapOpts.Mappable, nextState, skipData)
+		d.mapsMu.NestedUnlock(mapsIdx)
+		if err != nil {
+			cleanupUndoCopyUp()
+			return err
+		}
+		if lowerMappingIdentity != nil {
+			lowerMappingIdentity.DecRef(ctx)
+		}
+	} else if d.wrappedMappable != nil {
+		// d remains on its lower Mappable until a readable upper open switches
+		// it in ensureMappable.
+		d.isMappable.Store(dentryMappableValidate)
+	}
+
+	if ftype != linux.S_IFDIR {
 		d.devMajor.Store(upperStat.DevMajor)
 		d.devMinor.Store(upperStat.DevMinor)
 		d.ino.Store(upperStat.Ino)
@@ -405,66 +451,6 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		}
 	}
 
-	if mmapOpts != nil && mmapOpts.Mappable != nil {
-		mapsIdx := d.mapsLockIndex()
-		d.mapsMu.NestedLock(mapsIdx)
-		defer d.mapsMu.NestedUnlock(mapsIdx)
-
-		// Propagate mappings of d to the new Mappable. Remember which mappings
-		// we added so we can remove them on failure.
-		upperMappable := mmapOpts.Mappable
-		allAdded := make(map[memmap.MappableRange]memmap.MappingsOfRange)
-		for seg := d.lowerMappings.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
-			added := make(memmap.MappingsOfRange)
-			for m := range seg.Value() {
-				if err := upperMappable.AddMapping(ctx, m.MappingSpace, m.AddrRange, seg.Start(), m.Writable); err != nil {
-					for m := range added {
-						upperMappable.RemoveMapping(ctx, m.MappingSpace, m.AddrRange, seg.Start(), m.Writable)
-					}
-					for mr, mappings := range allAdded {
-						for m := range mappings {
-							upperMappable.RemoveMapping(ctx, m.MappingSpace, m.AddrRange, mr.Start, m.Writable)
-						}
-					}
-					return err
-				}
-				added[m] = struct{}{}
-			}
-			allAdded[seg.Range()] = added
-		}
-
-		// Switch to the new Mappable. We do this at the end of copy-up
-		// because:
-		//
-		//	- We need to switch Mappables (by changing d.wrappedMappable) before
-		//		invalidating Translations from the old Mappable (to pick up
-		//		Translations from the new one).
-		//
-		//	- We need to lock d.dataMu while changing d.wrappedMappable, but
-		//		must invalidate Translations with d.dataMu unlocked (due to lock
-		//		ordering).
-		//
-		//	- Consequently, once we unlock d.dataMu, other threads may
-		//		immediately observe the new (copied-up) Mappable, which we want to
-		//		delay until copy-up is guaranteed to succeed.
-		dataIdx := d.dataLockIndex()
-		d.dataMu.NestedLock(dataIdx)
-		lowerMappable := d.wrappedMappable
-		d.wrappedMappable = upperMappable
-		d.dataMu.NestedUnlock(dataIdx)
-		// Without data, the upper file is already empty, so the open's
-		// truncation won't invalidate private copies of lower pages.
-		d.lowerMappings.InvalidateAll(memmap.InvalidateOpts{InvalidatePrivate: skipData})
-
-		// Remove mappings from the old Mappable.
-		for seg := d.lowerMappings.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
-			for m := range seg.Value() {
-				lowerMappable.RemoveMapping(ctx, m.MappingSpace, m.AddrRange, seg.Start(), m.Writable)
-			}
-		}
-		d.lowerMappings.RemoveAll()
-	}
-
 	// Marking d copied up makes LandlockSlot return the upper file's slot.
 	// The file keeps its Landlock object: the upper file's slot holds it
 	// before d is marked copied up, atomically with object creation.
@@ -474,6 +460,67 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		d.copiedUp.Store(1)
 	})
 	return nil
+}
+
+// switchToUpperMappableLocked migrates active mappings tracked in
+// d.lowerMappings to upperMappable and switches d.wrappedMappable to
+// upperMappable. The caller must DecRef the returned MappingIdentity (if
+// non-nil) after releasing d.mapsMu.
+//
+// Preconditions:
+//   - d.copyMu must be locked (for reading or writing).
+//   - d.mapsMu must be locked.
+//
+// +checklocks:d.mapsMu
+func (d *dentry) switchToUpperMappableLocked(ctx context.Context, upperMappable memmap.Mappable, nextState uint32, skipData bool) (*vfs.FileDescription, error) {
+	// Propagate mappings of d to the new Mappable. Remember which mappings
+	// we added so we can remove them on failure.
+	allAdded := make(map[memmap.MappableRange]memmap.MappingsOfRange)
+	for seg := d.lowerMappings.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		added := make(memmap.MappingsOfRange)
+		for m := range seg.Value() {
+			if err := upperMappable.AddMapping(ctx, m.MappingSpace, m.AddrRange, seg.Start(), m.Writable); err != nil {
+				for m := range added {
+					upperMappable.RemoveMapping(ctx, m.MappingSpace, m.AddrRange, seg.Start(), m.Writable)
+				}
+				for mr, mappings := range allAdded {
+					for m := range mappings {
+						upperMappable.RemoveMapping(ctx, m.MappingSpace, m.AddrRange, mr.Start, m.Writable)
+					}
+				}
+				return nil, err
+			}
+			added[m] = struct{}{}
+		}
+		allAdded[seg.Range()] = added
+	}
+
+	// Switch to the new Mappable before invalidating Translations from the
+	// old Mappable so new faults pick up Translations from the upper layer.
+	// Lock d.dataMu while changing d.wrappedMappable, and unlock it before
+	// invalidating Translations (due to lock ordering).
+	dataIdx := d.dataLockIndex()
+	d.dataMu.NestedLock(dataIdx)
+	lowerMappable := d.wrappedMappable
+	lowerMappingIdentity := d.wrappedMappingIdentity
+	d.wrappedMappable = upperMappable
+	d.wrappedMappingIdentity = nil
+	d.isMappable.Store(nextState)
+	d.dataMu.NestedUnlock(dataIdx)
+
+	// Without data, the upper file is already empty, so the open's
+	// truncation won't invalidate private copies of lower pages.
+	d.lowerMappings.InvalidateAll(memmap.InvalidateOpts{InvalidatePrivate: skipData})
+
+	// Remove mappings from the old Mappable.
+	for seg := d.lowerMappings.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		for m := range seg.Value() {
+			lowerMappable.RemoveMapping(ctx, m.MappingSpace, m.AddrRange, seg.Start(), m.Writable)
+		}
+	}
+	d.lowerMappings.RemoveAll()
+	d.lowerMappingsActive = false
+	return lowerMappingIdentity, nil
 }
 
 // checkCopyUpData checks a copy-up of regular file d into the copied-up
