@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -224,10 +225,9 @@ func writeDelimitedProto(sctx context.Context, file *vfs.FileDescription, msg pr
 	if err != nil {
 		return err
 	}
-	size := uint32(len(bytes))
-	buf := make([]byte, 4+size)
-	binary.BigEndian.PutUint32(buf[:4], size)
-	copy(buf[4:], bytes)
+	var size [4]byte
+	binary.BigEndian.PutUint32(size[:], uint32(len(bytes)))
+	buf := slices.Concat(size[:], bytes)
 
 	n, err := file.Write(sctx, usermem.BytesIOSequence(buf), vfs.WriteOptions{})
 	if err != nil {
