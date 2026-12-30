@@ -455,6 +455,13 @@ func (r *restorer) restore(l *Loader) error {
 		} else {
 			l.hostinetNetSNMPFile = snmpFile
 		}
+		// The host does not have this file if IPv6 is disabled.
+		snmp6File, err := os.Open("/proc/net/snmp6")
+		if err != nil {
+			log.Warningf("Failed to open /proc/net/snmp6 during restore: %v", err)
+		} else {
+			l.hostinetNetSNMP6File = snmp6File
+		}
 		defer func() {
 			l.hostinetPortRange = nil
 			if l.hostinetNetDevFile != nil {
@@ -464,6 +471,10 @@ func (r *restorer) restore(l *Loader) error {
 			if l.hostinetNetSNMPFile != nil {
 				l.hostinetNetSNMPFile.Close()
 				l.hostinetNetSNMPFile = nil
+			}
+			if l.hostinetNetSNMP6File != nil {
+				l.hostinetNetSNMP6File.Close()
+				l.hostinetNetSNMP6File = nil
 			}
 		}()
 	}

@@ -401,7 +401,7 @@ type Loader struct {
 
 	// hostinetNetDevFile is the pre-opened /proc/net/dev file for hostinet restore.
 	//
-	// Restore initializes both hostinet files before taking mu.
+	// Restore initializes all hostinet files before taking mu.
 	// ConfigureNetwork transfers them while mu is held; restore closes
 	// any unconsumed files without mu. checklocks cannot express this
 	// phase-dependent ownership.
@@ -409,6 +409,9 @@ type Loader struct {
 
 	// hostinetNetSNMPFile is the pre-opened /proc/net/snmp file for hostinet restore.
 	hostinetNetSNMPFile *os.File
+
+	// hostinetNetSNMP6File is the pre-opened /proc/net/snmp6 file for hostinet restore.
+	hostinetNetSNMP6File *os.File
 
 	// hostinetPortRange is read before restore installs seccomp filters. A nil
 	// value means no destination host configuration is awaiting transfer.
@@ -1089,9 +1092,10 @@ func (l *Loader) StartControlServer() {
 func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 	if h, ok := s.(*hostinet.Stack); ok {
 		if l.hostinetPortRange != nil {
-			h.SetHostConfig(l.hostinetNetDevFile, l.hostinetNetSNMPFile, *l.hostinetPortRange)
+			h.SetHostConfig(l.hostinetNetDevFile, l.hostinetNetSNMPFile, l.hostinetNetSNMP6File, *l.hostinetPortRange)
 			l.hostinetNetDevFile = nil
 			l.hostinetNetSNMPFile = nil
+			l.hostinetNetSNMP6File = nil
 			l.hostinetPortRange = nil
 		}
 		return nil

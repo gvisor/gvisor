@@ -761,6 +761,21 @@ steps:
       arch: "arm64"
       queue: "arm64"
 
+  - <<: *common
+    <<: *source_test
+    label: ":left_right_arrow: Network parity tests (AMD64)"
+    command: make netparity-tests
+    agents:
+      arch: "amd64"
+      queue: "default"
+  - <<: *common
+    <<: *source_test
+    label: ":left_right_arrow: Network parity tests (ARM64)"
+    command: make netparity-tests
+    agents:
+      arch: "arm64"
+      queue: "arm64"
+
   # Runtime tests (goferfs). Continuous only.
   - <<: *common
     <<: *docker
