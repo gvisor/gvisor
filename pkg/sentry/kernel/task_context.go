@@ -77,7 +77,7 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 		utsns := t.utsns
 		utsns.IncRef()
 		return utsns
-	case ipc.CtxIPCNamespace:
+	case ipc.CtxIPCNamespace{}:
 		if !isTaskGoroutine {
 			t.mu.Lock()
 			defer t.mu.Unlock()
@@ -85,6 +85,8 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 		ipcns := t.ipcns
 		ipcns.IncRef()
 		return ipcns
+	case ipc.CtxPID{}:
+		return &t.tg.ipcPID
 	case CtxTask:
 		return t
 	case auth.CtxCredentials:

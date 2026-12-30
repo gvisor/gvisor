@@ -1423,7 +1423,7 @@ func (ctx *createProcessContext) Value(key any) any {
 		utsns := ctx.args.UTSNamespace
 		utsns.IncRef()
 		return utsns
-	case ipc.CtxIPCNamespace:
+	case ipc.CtxIPCNamespace{}:
 		ipcns := ctx.args.IPCNamespace
 		ipcns.IncRef()
 		return ipcns
@@ -2469,7 +2469,7 @@ func (ctx *supervisorContext) Value(key any) any {
 		utsns := ctx.Kernel.rootUTSNamespace
 		utsns.IncRef()
 		return utsns
-	case ipc.CtxIPCNamespace:
+	case ipc.CtxIPCNamespace{}:
 		ipcns := ctx.Kernel.rootIPCNamespace
 		ipcns.IncRef()
 		return ipcns

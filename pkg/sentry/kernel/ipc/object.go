@@ -92,17 +92,19 @@ type Mechanism interface {
 	Destroy()
 }
 
-// NewObject returns a new, initialized ipc.Object. The newly returned object
-// doesn't have a valid ID. When the object is registered, the registry assigns
-// it a new unique ID.
-func NewObject(un *auth.UserNamespace, key Key, creator, owner *auth.Credentials, mode linux.FileMode) *Object {
+// NewObject returns a new, initialized ipc.Object. Its creator and first owner
+// are the effective user and group of ctx. The newly returned object doesn't
+// have a valid ID. When the object is registered, the registry assigns it a new
+// unique ID.
+func NewObject(ctx context.Context, un *auth.UserNamespace, key Key, mode linux.FileMode) *Object {
+	creds := auth.CredentialsFromContext(ctx)
 	return &Object{
 		UserNS:     un,
 		Key:        key,
-		CreatorUID: creator.EffectiveKUID,
-		CreatorGID: creator.EffectiveKGID,
-		OwnerUID:   owner.EffectiveKUID,
-		OwnerGID:   owner.EffectiveKGID,
+		CreatorUID: creds.EffectiveKUID,
+		CreatorGID: creds.EffectiveKGID,
+		OwnerUID:   creds.EffectiveKUID,
+		OwnerGID:   creds.EffectiveKGID,
 		Mode:       mode,
 	}
 }
