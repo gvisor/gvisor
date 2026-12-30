@@ -584,6 +584,11 @@ bwrap-tests: $(RUNTIME_BIN)
 	@$(call sudo,//runsc/cmd/alias/bwrap:bwrap_integration_test,-test.v -runsc=$(RUNTIME_BIN))
 .PHONY: bwrap-tests
 
+netparity-tests: ## Checks that applications see the same network behavior in gVisor as on Linux.
+netparity-tests: $(RUNTIME_BIN)
+	@$(call sudo,test/netparity:netparity_test,--runsc=$(RUNTIME_BIN) -test.v $(ARGS))
+.PHONY: netparity-tests
+
 packetdrill-tests: load-packetdrill $(RUNTIME_BIN)
 	@$(call install_runtime,$(RUNTIME),) # Clear flags.
 	@$(call test_runtime,$(RUNTIME),//test/packetdrill:all_tests)
