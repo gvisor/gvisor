@@ -88,6 +88,7 @@ bzl_library(
 exports_files([
     "benchmark-umbrella-exports.patch",
     "build_cover.sh",
+    "gazelle-no-host-tools.patch",
 ])
 
 # Go toolchain patched to allow imports of internal packages for coverage
