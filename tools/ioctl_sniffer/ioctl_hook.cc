@@ -24,10 +24,12 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstring>
 #include <iostream>
 #include <string>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "tools/ioctl_sniffer/ioctl.pb.h"
@@ -58,6 +60,9 @@ int ioctl(int fd, uint64_t request, void* argp) {
 
   // Forward the ioctl call.
   int ret = libc_ioctl_handle(fd, request, argp);
+  // The rest of this function makes its own system calls. The caller must see
+  // the errno of its ioctl, not of those calls.
+  const absl::Cleanup restore_errno = [saved = errno] { errno = saved; };
 
   // Check the file name to see if this is an Nvidia ioctl.
   // We only want to do protobuf logging for these ioctls.
