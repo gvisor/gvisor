@@ -719,6 +719,12 @@ func Fcntl(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	switch cmd {
 	case linux.F_DUPFD, linux.F_DUPFD_CLOEXEC:
 		minfd := args[2].Int()
+		// As in Linux's f_dupfd(), a lowest descriptor at or above the soft
+		// RLIMIT_NOFILE is invalid. EMFILE is only for a full range.
+		lim := limits.FromContext(t).Get(limits.NumberOfFiles).Cur
+		if minfd < 0 || (lim != limits.Infinity && uint64(minfd) >= lim) {
+			return 0, nil, linuxerr.EINVAL
+		}
 		fd, err := t.NewFDFrom(minfd, file, kernel.FDFlags{
 			CloseOnExec: cmd == linux.F_DUPFD_CLOEXEC,
 		})

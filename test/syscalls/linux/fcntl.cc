@@ -62,6 +62,7 @@
 #include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/rlimit_util.h"
 #include "test/util/save_util.h"
 #include "test/util/signal_util.h"
 #include "test/util/socket_util.h"
@@ -251,6 +252,35 @@ TEST(FcntlTest, FcntlDupWithOpath) {
   ASSERT_NE(fd.get(), nfd.get());
   ASSERT_NO_ERRNO(CheckSameFile(fd, nfd));
   EXPECT_THAT(fcntl(nfd.get(), F_GETFL), SyscallSucceedsWithValue(O_PATH));
+}
+
+// F_DUPFD and F_DUPFD_CLOEXEC fail with EINVAL if the lowest descriptor is at
+// or above the soft RLIMIT_NOFILE, and with EMFILE only if no descriptor from
+// there up to the limit is free.
+TEST(FcntlTest, DupFDLimit) {
+  constexpr int kLimit = 1024;
+  struct rlimit rl;
+  ASSERT_THAT(getrlimit(RLIMIT_NOFILE, &rl), SyscallSucceeds());
+  if (rl.rlim_max < kLimit) {
+    GTEST_SKIP() << "hard RLIMIT_NOFILE is below " << kLimit;
+  }
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/null", O_RDONLY));
+  ASSERT_LT(fd.get(), kLimit - 1);
+  Cleanup reset_limit =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSetSoftRlimit(RLIMIT_NOFILE, kLimit));
+
+  EXPECT_THAT(fcntl(fd.get(), F_DUPFD, kLimit), SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(fcntl(fd.get(), F_DUPFD_CLOEXEC, kLimit),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(fcntl(fd.get(), F_DUPFD_CLOEXEC, kLimit + 100),
+              SyscallFailsWithErrno(EINVAL));
+
+  int new_fd;
+  ASSERT_THAT(new_fd = fcntl(fd.get(), F_DUPFD, kLimit - 1),
+              SyscallSucceedsWithValue(kLimit - 1));
+  FileDescriptor nfd(new_fd);
+  EXPECT_THAT(fcntl(fd.get(), F_DUPFD, kLimit - 1),
+              SyscallFailsWithErrno(EMFILE));
 }
 
 TEST(FcntlTest, SetFileStatusFlagWithOpath) {

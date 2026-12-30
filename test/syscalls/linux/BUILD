@@ -1071,6 +1071,7 @@ cc_binary(
         "//test/util:memory_util",
         "//test/util:multiprocess_util",
         "//test/util:posix_error",
+        "//test/util:rlimit_util",
         "//test/util:save_util",
         "//test/util:signal_util",
         "//test/util:socket_util",
