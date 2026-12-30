@@ -709,9 +709,14 @@ func (t *Task) PIDNamespace() *PIDNamespace {
 	return t.tg.pidns
 }
 
-// GetPIDNamespace returns the PID namespace containing t.
+// GetPIDNamespace takes a reference on the PID namespace containing t and
+// returns it. It returns nil if the namespace has already been released.
 func (t *Task) GetPIDNamespace() *PIDNamespace {
-	t.tg.pidns.IncRef()
+	// An exiting thread group drops its reference before its tasks stop being
+	// visible to other tasks.
+	if !t.tg.pidns.inode.TryIncRef() {
+		return nil
+	}
 	return t.tg.pidns
 }
 
