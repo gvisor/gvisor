@@ -105,6 +105,7 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 				ReserveHeaderBytes: int(port.nic.MaxHeaderLength()),
 				Payload:            pkt.ToBuffer(),
 			})
+			newPkt.GROSegmentSize = pkt.GROSegmentSize
 			port.nic.writeRawPacket(newPkt)
 			newPkt.DecRef()
 		}
@@ -114,6 +115,7 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 			ReserveHeaderBytes: int(destPort.nic.MaxHeaderLength()),
 			Payload:            pkt.ToBuffer(),
 		})
+		newPkt.GROSegmentSize = pkt.GROSegmentSize
 		destPort.nic.writeRawPacket(newPkt)
 		newPkt.DecRef()
 	}
