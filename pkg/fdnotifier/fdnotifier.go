@@ -34,6 +34,10 @@ type fdInfo struct {
 	// membership and queued event masks.
 	queue *waiter.Queue
 
+	// events is the set of events that queue may be notified of. It is
+	// immutable.
+	events waiter.EventMask
+
 	// id and mask identify the host epoll registration and the events it
 	// monitors. Both are zero when unregistered and protected by the
 	// owning notifier's mu.
@@ -60,11 +64,11 @@ type notifier struct {
 	// +checklocks:mu
 	fdMap map[int32]*fdInfo
 
-	// queues maps live epoll registrations to their waiters. The host FD may
+	// registrations maps live epoll registrations to their FDs. The host FD may
 	// already have been reused when we dispatch a batch from epollWait.
 	//
 	// +checklocks:mu
-	queues map[uint64]*waiter.Queue
+	registrations map[uint64]*fdInfo
 
 	// lastID is the last ID assigned by EPOLL_CTL_ADD.
 	//
@@ -72,10 +76,11 @@ type notifier struct {
 	lastID uint64
 }
 
-// waitFD waits on mask for fd.
+// waitFD waits on the events of mask that fi may report for fd.
 //
 // +checklocks:n.mu
 func (n *notifier) waitFD(fd int32, fi *fdInfo, mask waiter.EventMask) error {
+	mask &= fi.events
 	// Even an unchanged EPOLL_CTL_MOD can wake an edge-triggered watcher
 	// a second time while the file remains ready.
 	if mask == fi.mask {
@@ -83,7 +88,7 @@ func (n *notifier) waitFD(fd int32, fi *fdInfo, mask waiter.EventMask) error {
 	}
 	if mask == 0 {
 		unix.EpollCtl(n.epFD, unix.EPOLL_CTL_DEL, int(fd), nil)
-		delete(n.queues, fi.id)
+		delete(n.registrations, fi.id)
 		fi.id = 0
 		fi.mask = 0
 		return nil
@@ -110,7 +115,7 @@ func (n *notifier) waitFD(fd int32, fi *fdInfo, mask waiter.EventMask) error {
 	if op == unix.EPOLL_CTL_ADD {
 		n.lastID = id
 		fi.id = id
-		n.queues[id] = fi.queue
+		n.registrations[id] = fi
 	}
 	fi.mask = mask
 	return nil
@@ -120,7 +125,7 @@ func (n *notifier) waitFD(fd int32, fi *fdInfo, mask waiter.EventMask) error {
 //
 // +checklocksexclude:n.mu
 // +checklocksexclude:queue.mu
-func (n *notifier) addFD(fd int32, queue *waiter.Queue) error {
+func (n *notifier) addFD(fd int32, queue *waiter.Queue, events waiter.EventMask) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
@@ -131,7 +136,7 @@ func (n *notifier) addFD(fd int32, queue *waiter.Queue) error {
 		}
 		n.epFD = epfd
 		n.fdMap = make(map[int32]*fdInfo)
-		n.queues = make(map[uint64]*waiter.Queue)
+		n.registrations = make(map[uint64]*fdInfo)
 		go n.waitAndNotify() // S/R-SAFE: pauseMu excludes callbacks during save/restore.
 	}
 
@@ -140,7 +145,7 @@ func (n *notifier) addFD(fd int32, queue *waiter.Queue) error {
 		panic(fmt.Sprintf("File descriptor %v added twice", fd))
 	}
 
-	info := &fdInfo{queue: queue}
+	info := &fdInfo{queue: queue, events: events}
 	// We might already have something in queue to wait for.
 	if err := n.waitFD(fd, info, queue.Events()); err != nil {
 		return err
@@ -222,8 +227,10 @@ func (n *notifier) notify(events []unix.EpollEvent) bool {
 	notified := false
 	for _, event := range events {
 		id := uint64(uint32(event.Pad))<<32 | uint64(uint32(event.Fd))
-		if queue := n.queues[id]; queue != nil {
-			queue.Notify(waiter.EventMaskFromLinux(event.Events))
+		if fi := n.registrations[id]; fi != nil {
+			// The host reports EPOLLERR and EPOLLHUP even if they are not
+			// requested.
+			fi.queue.Notify(waiter.EventMaskFromLinux(event.Events) & fi.events)
 			notified = true
 		}
 	}
@@ -240,7 +247,14 @@ var shared notifier
 //
 // +checklocksexclude:queue.mu
 func AddFD(fd int32, queue *waiter.Queue) error {
-	return shared.addFD(fd, queue)
+	return shared.addFD(fd, queue, waiter.AllEvents)
+}
+
+// AddFDForEvents is like AddFD, but only notifies queue of the given events.
+//
+// +checklocksexclude:queue.mu
+func AddFDForEvents(fd int32, queue *waiter.Queue, events waiter.EventMask) error {
+	return shared.addFD(fd, queue, events)
 }
 
 // UpdateFD updates the set of events the fd needs to be notified on.

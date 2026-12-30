@@ -35,9 +35,9 @@ func TestStaleEpollEvent(t *testing.T) {
 			}
 			defer unix.Close(epfd)
 			n := notifier{
-				epFD:   epfd,
-				fdMap:  make(map[int32]*fdInfo),
-				queues: make(map[uint64]*waiter.Queue),
+				epFD:          epfd,
+				fdMap:         make(map[int32]*fdInfo),
+				registrations: make(map[uint64]*fdInfo),
 			}
 			pipe := func() [2]int {
 				t.Helper()
@@ -74,7 +74,7 @@ func TestStaleEpollEvent(t *testing.T) {
 			var oldQueue waiter.Queue
 			oldEntry, _ := waiter.NewChannelEntry(waiter.EventIn)
 			oldQueue.EventRegister(&oldEntry)
-			if err := n.addFD(fd, &oldQueue); err != nil {
+			if err := n.addFD(fd, &oldQueue, waiter.AllEvents); err != nil {
 				t.Fatal(err)
 			}
 			stale := readEvent(p[1])
@@ -97,7 +97,7 @@ func TestStaleEpollEvent(t *testing.T) {
 				}
 				p[1] = newPipe[1]
 				queue = &replacement
-				if err := n.addFD(fd, queue); err != nil {
+				if err := n.addFD(fd, queue, waiter.AllEvents); err != nil {
 					t.Fatal(err)
 				}
 			} else if err := n.updateFD(fd); err != nil {
