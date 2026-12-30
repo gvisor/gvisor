@@ -4701,6 +4701,10 @@ TEST(ProcDevices, ExpectedLines) {
   EXPECT_LT(memdev_idx, blkdev_header_idx);
 }
 
+TEST(ProcDiskstats, Readable) {
+  EXPECT_NO_ERRNO(GetContents("/proc/diskstats"));
+}
+
 TEST(ProcFilesystems, ReadCapLastCap) {
   std::string lastCapStr =
       ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/sys/kernel/cap_last_cap"));
