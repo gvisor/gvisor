@@ -600,6 +600,9 @@ func (fd *memFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int6
 		return 0, nil
 	}
 	m := fd.mm
+	if t := kernel.TaskFromContext(ctx); t != nil && !t.InitPtraceAllowsMM(m) {
+		return 0, linuxerr.EACCES
+	}
 	if m == nil || !m.IncUsers() {
 		return 0, nil
 	}
@@ -627,6 +630,9 @@ func (fd *memFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64
 		return 0, nil
 	}
 	m := fd.mm
+	if t := kernel.TaskFromContext(ctx); t != nil && !t.InitPtraceAllowsMM(m) {
+		return 0, linuxerr.EACCES
+	}
 	if m == nil || !m.IncUsers() {
 		return 0, nil
 	}
@@ -1255,11 +1261,45 @@ func (s *exeSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error)
 	return name, nil
 }
 
+// +checklocksexclude:target.mu
+func canTraverseTaskLink(ctx context.Context, target *kernel.Task) bool {
+	if !kernel.ContextCanTrace(ctx, target, false) {
+		return false
+	}
+	t := kernel.TaskFromContext(ctx)
+	return t == nil || t.InitPtraceAllowsProcLink(target)
+}
+
+// +checklocksexclude:target.mu
+func getAuthorizedFSContext(ctx context.Context, target *kernel.Task) (*kernel.FSContext, error) {
+	var fsc *kernel.FSContext
+	if t := kernel.TaskFromContext(ctx); t != nil {
+		var ok bool
+		fsc, ok = t.CanTraceAndGetFSContext(target)
+		if !ok {
+			return nil, linuxerr.EACCES
+		}
+	} else {
+		if !kernel.ContextCanTrace(ctx, target, false) {
+			return nil, linuxerr.EACCES
+		}
+		fsc = target.LiveFSContext()
+	}
+	if err := checkTaskState(target); err != nil {
+		return nil, err
+	}
+	if fsc == nil {
+		// Target has already released its FSContext during exit.
+		return nil, linuxerr.ESRCH
+	}
+	return fsc, nil
+}
+
 // Getlink implements kernfs.Inode.Getlink.
 //
 // +checklocksexclude:s.task.mu
 func (s *exeSymlink) Getlink(ctx context.Context, _ *vfs.Mount) (vfs.VirtualDentry, string, error) {
-	if !kernel.ContextCanTrace(ctx, s.task, false) {
+	if !canTraverseTaskLink(ctx, s.task) {
 		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
 	if err := checkTaskState(s.task); err != nil {
@@ -1337,13 +1377,11 @@ func (s *cwdSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error)
 //
 // +checklocksexclude:s.task.mu
 func (s *cwdSymlink) Getlink(ctx context.Context, _ *vfs.Mount) (vfs.VirtualDentry, string, error) {
-	if !kernel.ContextCanTrace(ctx, s.task, false) {
-		return vfs.VirtualDentry{}, "", linuxerr.EACCES
-	}
-	if err := checkTaskState(s.task); err != nil {
+	fsc, err := getAuthorizedFSContext(ctx, s.task)
+	if err != nil {
 		return vfs.VirtualDentry{}, "", err
 	}
-	cwd := s.task.FSContext().WorkingDirectory()
+	cwd := fsc.WorkingDirectory()
 	if !cwd.Ok() {
 		// It could have raced with process deletion.
 		return vfs.VirtualDentry{}, "", linuxerr.ESRCH
@@ -1404,13 +1442,11 @@ func (s *rootSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error
 //
 // +checklocksexclude:s.task.mu
 func (s *rootSymlink) Getlink(ctx context.Context, _ *vfs.Mount) (vfs.VirtualDentry, string, error) {
-	if !kernel.ContextCanTrace(ctx, s.task, false) {
-		return vfs.VirtualDentry{}, "", linuxerr.EACCES
-	}
-	if err := checkTaskState(s.task); err != nil {
+	fsc, err := getAuthorizedFSContext(ctx, s.task)
+	if err != nil {
 		return vfs.VirtualDentry{}, "", err
 	}
-	root := s.task.FSContext().RootDirectory()
+	root := fsc.RootDirectory()
 	if !root.Ok() {
 		// It could have raced with process deletion.
 		return vfs.VirtualDentry{}, "", linuxerr.ESRCH

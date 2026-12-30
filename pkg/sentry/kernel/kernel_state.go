@@ -17,6 +17,7 @@ package kernel
 import (
 	"context"
 
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
@@ -35,6 +36,16 @@ func (k *Kernel) loadDanglingEndpoints(_ context.Context, es []tcpip.Endpoint) {
 	for _, e := range es {
 		tcpip.AddDanglingEndpoint(e)
 	}
+}
+
+// saveGlobalInitMM is invoked by stateify.
+func (k *Kernel) saveGlobalInitMM() *mm.MemoryManager {
+	return k.globalInitMM.Load()
+}
+
+// loadGlobalInitMM is invoked by stateify.
+func (k *Kernel) loadGlobalInitMM(_ context.Context, m *mm.MemoryManager) {
+	k.globalInitMM.Store(m)
 }
 
 // saveVforkParent is invoked by stateify.

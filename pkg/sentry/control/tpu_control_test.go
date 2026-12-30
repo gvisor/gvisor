@@ -14,7 +14,9 @@
 
 package control
 
-import "testing"
+import (
+	"testing"
+)
 
 func TestExtractTPUTaskInfo(t *testing.T) {
 	tests := []struct {

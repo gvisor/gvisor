@@ -158,6 +158,9 @@ func ValidateSpec(spec *specs.Spec, conf *config.Config, noRootContainer bool) e
 		if spec.Root != nil {
 			return fmt.Errorf("Spec.Root must not be defined with --no-root-container: %+v", spec.Root)
 		}
+		if conf != nil && conf.InitPtracePolicy == config.InitPtraceDenyAttach {
+			return fmt.Errorf("--init-ptrace-policy=deny-attach cannot be used with --no-root-container (no root PID namespace init process)")
+		}
 	} else {
 		if spec.Process == nil {
 			return fmt.Errorf("Spec.Process must be defined: %+v", spec)
