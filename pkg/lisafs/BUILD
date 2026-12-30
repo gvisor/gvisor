@@ -114,6 +114,7 @@ go_library(
         "//pkg/log",
         "//pkg/marshal/primitive",
         "//pkg/p9",
+        "//pkg/rawfile",
         "//pkg/refs",
         "//pkg/sync",
         "//pkg/unet",
