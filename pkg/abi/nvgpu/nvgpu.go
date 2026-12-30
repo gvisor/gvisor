@@ -79,6 +79,10 @@ type RS_ACCESS_MASK struct {
 
 const SDK_RS_ACCESS_MAX_LIMBS = 1
 
+// RS_SHARE_TYPE_CLIENT is from src/common/sdk/nvidia/inc/rs_access.h and
+// indicates that RS_SHARE_POLICY.Target is an RM client handle.
+const RS_SHARE_TYPE_CLIENT = 3
+
 // RS_SHARE_POLICY is RS_SHARE_POLICY, from
 // src/common/sdk/nvidia/inc/rs_access.h.
 //
@@ -101,4 +105,10 @@ type NvUUID [16]uint8
 type HasStatus interface {
 	GetStatus() uint32
 	SetStatus(status uint32)
+}
+
+// HasClient is an interface for parameter structs that have an RM client
+// handle field.
+type HasClient interface {
+	GetClient() Handle
 }

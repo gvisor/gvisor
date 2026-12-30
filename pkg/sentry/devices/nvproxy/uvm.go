@@ -269,16 +269,48 @@ func uvmMMInitialize(ui *uvmIoctlState) (uintptr, error) {
 	return n, nil
 }
 
-func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
+func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDClientAndStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
 	var ioctlParamsValue Params
 	ioctlParams := PtrParams(&ioctlParamsValue)
 	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
 		return 0, err
 	}
+	clientH := ioctlParams.GetClient()
+	if !ui.nvp.hasClient(clientH) {
+		return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
+	return uvmInvokeWithFrontendFD(ui, ioctlParams, clientH)
+}
 
+func uvmRegisterGPU(ui *uvmIoctlState) (uintptr, error) {
+	var ioctlParams nvgpu.UVM_REGISTER_GPU_PARAMS
+	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	// Non-MIG UVM_REGISTER_GPU leaves HClient and HSMCPartRef zero; MIG passes
+	// an RM client handle, partition reference, and RM control FD.
+	var requiredClients []nvgpu.Handle
+	if ioctlParams.HClient.Val != nvgpu.NV01_NULL_OBJECT || ioctlParams.HSMCPartRef.Val != nvgpu.NV01_NULL_OBJECT {
+		if !ui.nvp.hasClient(ioctlParams.HClient) {
+			return 0, uvmFailWithStatus(ui, &ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+		}
+		if ioctlParams.RMCtrlFD < 0 {
+			return 0, linuxerr.EINVAL
+		}
+		requiredClients = []nvgpu.Handle{ioctlParams.HClient}
+	}
+	return uvmInvokeWithFrontendFD(ui, &ioctlParams, requiredClients...)
+}
+
+func uvmInvokeWithFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Params]](ui *uvmIoctlState, ioctlParams PtrParams, requiredClients ...nvgpu.Handle) (uintptr, error) {
 	origFD := ioctlParams.GetFrontendFD()
 	if origFD < 0 {
+		unlock, ok := ui.nvp.useClients(requiredClients...)
+		if !ok {
+			return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+		}
 		n, err := uvmIoctlInvoke(ui, ioctlParams)
+		unlock()
 		if err != nil {
 			return n, err
 		}
@@ -298,8 +330,13 @@ func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Param
 		return 0, linuxerr.EINVAL
 	}
 
+	unlock, ok := ui.nvp.useClients(requiredClients...)
+	if !ok {
+		return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
 	ioctlParams.SetFrontendFD(ctlFile.hostFD)
 	n, err := uvmIoctlInvoke(ui, ioctlParams)
+	unlock()
 	ioctlParams.SetFrontendFD(origFD)
 	if err != nil {
 		return n, err

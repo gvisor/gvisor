@@ -138,6 +138,11 @@ func (p *IoctlAllocOSEvent) SetStatus(status uint32) {
 	p.Status = status
 }
 
+// GetClient implements HasClient.GetClient.
+func (p *IoctlAllocOSEvent) GetClient() Handle {
+	return p.HClient
+}
+
 // IoctlFreeOSEvent is the parameter type for NV_ESC_FREE_OS_EVENT.
 //
 // +marshal
@@ -167,6 +172,11 @@ func (p *IoctlFreeOSEvent) GetStatus() uint32 {
 // SetStatus implements HasStatus.SetStatus.
 func (p *IoctlFreeOSEvent) SetStatus(status uint32) {
 	p.Status = status
+}
+
+// GetClient implements HasClient.GetClient.
+func (p *IoctlFreeOSEvent) GetClient() Handle {
+	return p.HClient
 }
 
 // RMAPIVersion is the parameter type for NV_ESC_CHECK_VERSION_STR.
@@ -253,6 +263,9 @@ func (p *IoctlExportToDMABufFD) GetStatus() uint32 { return p.Status }
 // SetStatus implements HasStatus.SetStatus.
 func (p *IoctlExportToDMABufFD) SetStatus(status uint32) { p.Status = status }
 
+// GetClient implements HasClient.GetClient.
+func (p *IoctlExportToDMABufFD) GetClient() Handle { return p.HClient }
+
 // IoctlExportToDMABufFD_V570 is the updated version of
 // nv_ioctl_export_to_dma_buf_fd_t since 570.86.15.
 //
@@ -287,6 +300,9 @@ func (p *IoctlExportToDMABufFD_V570) GetStatus() uint32 { return p.Status }
 
 // SetStatus implements HasStatus.SetStatus.
 func (p *IoctlExportToDMABufFD_V570) SetStatus(status uint32) { p.Status = status }
+
+// GetClient implements HasClient.GetClient.
+func (p *IoctlExportToDMABufFD_V570) GetClient() Handle { return p.HClient }
 
 // IoctlExportToDMABufFD_V580 is the updated version of
 // nv_ioctl_export_to_dma_buf_fd_t since 580.65.06.
@@ -323,6 +339,9 @@ func (p *IoctlExportToDMABufFD_V580) GetStatus() uint32 { return p.Status }
 
 // SetStatus implements HasStatus.SetStatus.
 func (p *IoctlExportToDMABufFD_V580) SetStatus(status uint32) { p.Status = status }
+
+// GetClient implements HasClient.GetClient.
+func (p *IoctlExportToDMABufFD_V580) GetClient() Handle { return p.HClient }
 
 // IoctlNVOS02ParametersWithFD is the parameter type for NV_ESC_RM_ALLOC_MEMORY.
 //
@@ -736,6 +755,11 @@ func (n *NVOS34_PARAMETERS) SetStatus(status uint32) {
 	n.Status = status
 }
 
+// GetClient implements HasClient.GetClient.
+func (n *NVOS34_PARAMETERS) GetClient() Handle {
+	return n.HClient
+}
+
 // NVOS39_PARAMETERS is the parameter type for NV_ESC_RM_ALLOC_CONTEXT_DMA2.
 //
 // +marshal
@@ -825,6 +849,11 @@ func (n *NVOS46_PARAMETERS) SetStatus(status uint32) {
 	n.Status = status
 }
 
+// GetClient implements HasClient.GetClient.
+func (n *NVOS46_PARAMETERS) GetClient() Handle {
+	return n.Client
+}
+
 // NVOS46_PARAMETERS_V580 is the updated version of NVOS46_PARAMETERS since
 // 580.65.06.
 //
@@ -856,6 +885,11 @@ func (n *NVOS46_PARAMETERS_V580) SetStatus(status uint32) {
 	n.Status = status
 }
 
+// GetClient implements HasClient.GetClient.
+func (n *NVOS46_PARAMETERS_V580) GetClient() Handle {
+	return n.Client
+}
+
 // NVOS47_PARAMETERS is the parameter type for NV_ESC_RM_UNMAP_MEMORY_DMA.
 //
 // +marshal
@@ -880,6 +914,11 @@ func (n *NVOS47_PARAMETERS) GetStatus() uint32 {
 // SetStatus implements HasStatus.SetStatus.
 func (n *NVOS47_PARAMETERS) SetStatus(status uint32) {
 	n.Status = status
+}
+
+// GetClient implements HasClient.GetClient.
+func (n *NVOS47_PARAMETERS) GetClient() Handle {
+	return n.Client
 }
 
 // NVOS47_PARAMETERS_V550 is the updated version of NVOS47_PARAMETERS since
@@ -908,6 +947,11 @@ func (n *NVOS47_PARAMETERS_V550) GetStatus() uint32 {
 // SetStatus implements HasStatus.SetStatus.
 func (n *NVOS47_PARAMETERS_V550) SetStatus(status uint32) {
 	n.Status = status
+}
+
+// GetClient implements HasClient.GetClient.
+func (n *NVOS47_PARAMETERS_V550) GetClient() Handle {
+	return n.Client
 }
 
 // NVOS54_PARAMETERS is the parameter type for NV_ESC_RM_CONTROL.
@@ -957,6 +1001,11 @@ func (n *NVOS56_PARAMETERS) GetStatus() uint32 {
 // SetStatus implements HasStatus.SetStatus.
 func (n *NVOS56_PARAMETERS) SetStatus(status uint32) {
 	n.Status = status
+}
+
+// GetClient implements HasClient.GetClient.
+func (n *NVOS56_PARAMETERS) GetClient() Handle {
+	return n.HClient
 }
 
 // NVOS64_PARAMETERS is one possible parameter type for NV_ESC_RM_ALLOC.

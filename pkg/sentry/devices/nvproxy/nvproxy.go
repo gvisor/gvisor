@@ -19,8 +19,10 @@
 //
 // Lock ordering:
 //
-// - nvproxy.fdsMu
-// - rootClient.objsMu
+//   - nvproxy.fdsMu
+//   - rootClient.useMu (multiple clients ordered by ascending handle.Val; never
+//     held across usermem CopyIn/CopyOut)
+//   - rootClient.objsMu (multiple clients ordered by ascending handle.Val)
 //   - nvproxy.clientsMu
 package nvproxy
 
@@ -292,6 +294,17 @@ type hasFrontendFDAndStatusPtr[T any] interface {
 	marshalPtr[T]
 	nvgpu.HasFrontendFD
 	nvgpu.HasStatus
+}
+
+type hasClientAndStatusPtr[T any] interface {
+	marshalPtr[T]
+	nvgpu.HasClient
+	nvgpu.HasStatus
+}
+
+type hasFrontendFDClientAndStatusPtr[T any] interface {
+	hasFrontendFDAndStatusPtr[T]
+	nvgpu.HasClient
 }
 
 type hasCtrlInfoListPtr[T any] interface {

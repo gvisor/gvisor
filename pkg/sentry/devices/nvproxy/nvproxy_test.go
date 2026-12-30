@@ -17,10 +17,14 @@ package nvproxy
 import (
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -462,4 +466,280 @@ func BenchmarkFrontendIoctlHandle(b *testing.B) {
 			h.handle(fi)
 		}
 	})
+}
+
+func addTestClient(nvp *nvproxy, fd *frontendFD, h nvgpu.Handle) *rootClient {
+	c := &rootClient{
+		resources: make(map[nvgpu.Handle]*object),
+		params:    capturedRmAllocParams{fd: fd},
+	}
+	c.objsMu.Lock()
+	nvp.objAdd(context.Background(), c, h, nvgpu.NV01_ROOT_NON_PRIV, c, nvgpu.Handle{Val: nvgpu.NV01_NULL_OBJECT})
+	nvp.clientsMu.Lock()
+	nvp.clients[h] = c
+	if fd.clients == nil {
+		fd.clients = make(map[*rootClient]struct{})
+	}
+	fd.clients[c] = struct{}{}
+	nvp.clientsMu.Unlock()
+	c.objsMu.Unlock()
+	return c
+}
+
+func TestClientOwnershipAndLifetime(t *testing.T) {
+	ctx := context.Background()
+	h1 := nvgpu.Handle{Val: 0xc1d00001}
+	h2 := nvgpu.Handle{Val: 0xc1d00002}
+	h3 := nvgpu.Handle{Val: 0xc1d00003}
+	other := nvgpu.Handle{Val: 0xc1d000ff}
+	nullH := nvgpu.Handle{Val: nvgpu.NV01_NULL_OBJECT}
+
+	nvp := &nvproxy{clients: make(map[nvgpu.Handle]*rootClient)}
+	fd := &frontendFD{}
+	c1 := addTestClient(nvp, fd, h1)
+	addTestClient(nvp, fd, h2)
+	addTestClient(nvp, fd, h3)
+
+	if nvp.hasClient(nullH) || nvp.hasClient(other) || !nvp.hasClient(h1) {
+		t.Fatalf("unexpected hasClient result")
+	}
+	if !nvp.hasOptionalClient(nullH) || !nvp.hasOptionalClient(h1) || nvp.hasOptionalClient(other) {
+		t.Fatalf("unexpected hasOptionalClient result")
+	}
+
+	// Single, duplicate, out-of-order, and >4-handle useClients calls succeed.
+	for _, handles := range [][]nvgpu.Handle{
+		{h1},
+		{h2, h1, h2},
+		{h3, h1, h2, h3, h1},
+	} {
+		unlock, ok := nvp.useClients(handles...)
+		if !ok {
+			t.Fatalf("useClients(%v) = false, want true", handles)
+		}
+		unlock()
+	}
+	// Null or unowned handles fail without leaking locks.
+	for _, handles := range [][]nvgpu.Handle{
+		{nullH},
+		{other},
+		{h1, nullH},
+		{h1, other},
+		{other, h1},
+	} {
+		if _, ok := nvp.useClients(handles...); ok {
+			t.Fatalf("useClients(%v) = true, want false", handles)
+		}
+	}
+
+	// getClientWithExtraUsed supports null, self, and lower/higher secondary
+	// clients, and rejects unknown secondary clients.
+	if c, unlock := nvp.getClientWithExtraUsed(ctx, h2, nullH, h2, h3, h1); c != nvp.clients[h2] {
+		t.Fatalf("getClientWithExtraUsed valid = %v, want %v", c, nvp.clients[h2])
+	} else {
+		unlock()
+	}
+	if c, _ := nvp.getClientWithExtraUsed(ctx, h2, other); c != nil {
+		t.Fatalf("getClientWithExtraUsed with unowned secondary succeeded")
+	}
+
+	// Explicit teardown (NV_ESC_RM_FREE of a root client) waits for in-flight
+	// useClients readers before freeing the client.
+	unlockH1, ok := nvp.useClients(h1)
+	if !ok {
+		t.Fatalf("useClients(h1) failed")
+	}
+	var readerDone atomic.Bool
+	teardownDone := make(chan struct{})
+	go func() {
+		client, unlock := nvp.getClientForTeardown(ctx, h1)
+		if client == nil {
+			t.Errorf("getClientForTeardown(h1) = nil")
+			close(teardownDone)
+			return
+		}
+		if !readerDone.Load() {
+			t.Errorf("getClientForTeardown acquired lock before in-flight reader finished")
+		}
+		nvp.objFree(ctx, client, h1)
+		unlock()
+		close(teardownDone)
+	}()
+	time.Sleep(5 * time.Millisecond)
+	readerDone.Store(true)
+	unlockH1()
+	<-teardownDone
+	if _, ok := nvp.useClients(h1); ok {
+		t.Fatalf("useClients(h1) succeeded after teardown")
+	}
+
+	// Final frontendFD close waits for in-flight multi-client readers before
+	// closing the host FD and tolerates an already-freed client (c1) in the set.
+	unlockMulti, ok := nvp.useClients(h3, h2)
+	if !ok {
+		t.Fatalf("useClients(h3, h2) failed")
+	}
+	var multiDone atomic.Bool
+	closeDone := make(chan struct{})
+	closeSet := map[*rootClient]struct{}{c1: {}, nvp.clients[h2]: {}, nvp.clients[h3]: {}}
+	go func() {
+		closeFrontendClients(nvp, closeSet, func() {
+			if !multiDone.Load() {
+				t.Errorf("closeHostFD ran before in-flight multi-client reader finished")
+			}
+		})
+		close(closeDone)
+	}()
+	time.Sleep(5 * time.Millisecond)
+	multiDone.Store(true)
+	unlockMulti()
+	<-closeDone
+	if _, ok := nvp.useClients(h2); ok {
+		t.Fatalf("useClients(h2) succeeded after closeFrontendClients")
+	}
+	if _, ok := nvp.useClients(h3); ok {
+		t.Fatalf("useClients(h3) succeeded after closeFrontendClients")
+	}
+
+	// If RM reuses a freed handle for a concurrent allocation before the old
+	// rootClient finishes Release (via explicit free or final FD close), freeing
+	// the old rootClient must not evict the new registration from nvp.clients.
+	oldExplicit := addTestClient(nvp, fd, h1)
+	oldExplicitForFree, unlockOld := nvp.getClientForTeardown(ctx, h1)
+	if oldExplicitForFree != oldExplicit {
+		t.Fatalf("getClientForTeardown(h1) = %v, want %v", oldExplicitForFree, oldExplicit)
+	}
+	replacedCh := make(chan *rootClient, 1)
+	go func() {
+		replacedCh <- addTestClient(nvp, fd, h1)
+	}()
+	newAfterExplicit := <-replacedCh
+	nvp.objFree(ctx, oldExplicitForFree, h1)
+	unlockOld()
+	if got, unlock := nvp.getClientWithLock(ctx, h1); got != newAfterExplicit {
+		t.Fatalf("after explicit-free handle reuse: getClientWithLock(h1) = %v, want %v", got, newAfterExplicit)
+	} else {
+		unlock()
+	}
+
+	closeFD := &frontendFD{}
+	oldClose := newAfterExplicit
+	// Move oldClose to closeFD to simulate final close racing with reuse on fd.
+	nvp.clientsMu.Lock()
+	delete(fd.clients, oldClose)
+	oldClose.params.fd = closeFD
+	closeSetReuse := map[*rootClient]struct{}{oldClose: {}}
+	nvp.clientsMu.Unlock()
+	var newAfterClose *rootClient
+	closeFrontendClients(nvp, closeSetReuse, func() {
+		newAfterClose = addTestClient(nvp, fd, h1)
+	})
+	if got, unlock := nvp.getClientWithLock(ctx, h1); got != newAfterClose {
+		t.Fatalf("after FD-close handle reuse: getClientWithLock(h1) = %v, want %v", got, newAfterClose)
+	} else {
+		unlock()
+	}
+	if c, unlock := nvp.getClientForTeardown(ctx, h1); c != nil {
+		nvp.objFree(ctx, c, h1)
+		unlock()
+	}
+
+	// Concurrent multi-client locking in opposite handle orders + teardown must
+	// never deadlock or race.
+	for range 32 {
+		roundFD := &frontendFD{}
+		addTestClient(nvp, roundFD, h1)
+		addTestClient(nvp, roundFD, h2)
+		nvp.clientsMu.Lock()
+		fdClients := roundFD.clients
+		roundFD.clients = nil
+		nvp.clientsMu.Unlock()
+
+		var wg sync.WaitGroup
+		wg.Add(5)
+		go func() {
+			defer wg.Done()
+			if unlock, ok := nvp.useClients(h1, h2); ok {
+				unlock()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if unlock, ok := nvp.useClients(h2, h1); ok {
+				unlock()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if c, unlock := nvp.getClientWithExtraUsed(ctx, h2, h1); c != nil {
+				unlock()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if c, unlock := nvp.getClientForTeardown(ctx, h1); c != nil {
+				nvp.objFree(ctx, c, h1)
+				unlock()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			closeFrontendClients(nvp, fdClients, func() {})
+		}()
+		wg.Wait()
+	}
+}
+
+func TestSharePolicyClientValidation(t *testing.T) {
+	owned1 := nvgpu.Handle{Val: 0xc1d00001}
+	owned2 := nvgpu.Handle{Val: 0xc1d00002}
+	other := nvgpu.Handle{Val: 0xc1d00099}
+
+	nvp := &nvproxy{clients: make(map[nvgpu.Handle]*rootClient)}
+	fd := &frontendFD{}
+	addTestClient(nvp, fd, owned1)
+	addTestClient(nvp, fd, owned2)
+
+	for _, tc := range []struct {
+		name   string
+		policy nvgpu.RS_SHARE_POLICY
+		wantOK bool
+	}{
+		{
+			name:   "client_policy_owned_target",
+			policy: nvgpu.RS_SHARE_POLICY{Type: nvgpu.RS_SHARE_TYPE_CLIENT, Target: owned2.Val},
+			wantOK: true,
+		},
+		{
+			name:   "client_policy_self_target",
+			policy: nvgpu.RS_SHARE_POLICY{Type: nvgpu.RS_SHARE_TYPE_CLIENT, Target: owned1.Val},
+			wantOK: true,
+		},
+		{
+			name:   "client_policy_unowned_target",
+			policy: nvgpu.RS_SHARE_POLICY{Type: nvgpu.RS_SHARE_TYPE_CLIENT, Target: other.Val},
+			wantOK: false,
+		},
+		{
+			name:   "client_policy_null_target",
+			policy: nvgpu.RS_SHARE_POLICY{Type: nvgpu.RS_SHARE_TYPE_CLIENT, Target: nvgpu.NV01_NULL_OBJECT},
+			wantOK: false,
+		},
+		{
+			name:   "non_client_policy_ignores_target",
+			policy: nvgpu.RS_SHARE_POLICY{Type: 4 /* RS_SHARE_TYPE_PID */, Target: other.Val},
+			wantOK: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handles := append([]nvgpu.Handle{owned1}, sharePolicyExtraClients(tc.policy)...)
+			unlock, ok := nvp.useClients(handles...)
+			if ok != tc.wantOK {
+				t.Fatalf("useClients(%v) = %t, want %t", handles, ok, tc.wantOK)
+			}
+			if ok {
+				unlock()
+			}
+		})
+	}
 }
