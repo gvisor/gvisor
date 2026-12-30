@@ -91,36 +91,18 @@ type endpoint struct {
 	// +checklocks:mu
 	portFlags ports.Flags
 
-	// Values used to reserve a port or register a transport endpoint,
-	// whichever happens first.
+	// port is the local port, and the registration for packets to it.
 	//
 	// +checklocks:mu
-	boundBindToDevice tcpip.NICID
-	// +checklocks:mu
-	boundPortFlags ports.Flags
+	port stack.EndpointPort
 
 	// +checklocks:mu
 	readShutdown bool
-
-	// effectiveNetProtos contains the network protocols actually in use. In
-	// most cases it will only contain "netProto", but in cases like IPv6
-	// endpoints with v6only set to false, this could include multiple
-	// protocols (e.g., IPv6 and IPv4) or a single different protocol (e.g.,
-	// IPv4 when IPv6 endpoint is bound or connected to an IPv4 mapped
-	// address).
-	//
-	// +checklocks:mu
-	effectiveNetProtos []tcpip.NetworkProtocolNumber
 
 	// frozen prevents packet delivery during save/restore.
 	//
 	// +checklocks:rcvMu
 	frozen bool
-
-	// +checklocks:mu
-	localPort uint16
-	// +checklocks:mu
-	remotePort uint16
 }
 
 func newEndpoint(s *stack.Stack, netProto tcpip.NetworkProtocolNumber, waiterQueue *waiter.Queue) *endpoint {
@@ -203,21 +185,7 @@ func (e *endpoint) closeLocked() {
 	case transport.DatagramEndpointStateClosed:
 		return
 	case transport.DatagramEndpointStateBound, transport.DatagramEndpointStateConnected:
-		id := e.net.Info().ID
-		id.Local = netip.AddrPortFrom(id.Local.Addr(), e.localPort)
-		id.Remote = netip.AddrPortFrom(id.Remote.Addr(), e.remotePort)
-		e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, id, e, e.boundPortFlags, e.boundBindToDevice)
-		portRes := ports.Reservation{
-			Networks:     e.effectiveNetProtos,
-			Transport:    ProtocolNumber,
-			Local:        id.Local,
-			Flags:        e.boundPortFlags,
-			BindToDevice: e.boundBindToDevice,
-			Dest:         netip.AddrPort{},
-		}
-		e.stack.ReleasePort(portRes)
-		e.boundBindToDevice = 0
-		e.boundPortFlags = ports.Flags{}
+		e.port.Close(e.stack, e)
 	default:
 		panic(fmt.Sprintf("unhandled state = %s", state))
 	}
@@ -445,7 +413,7 @@ func (e *endpoint) prepareForWrite(p tcpip.Payloader, opts tcpip.WriteOptions) (
 	}
 
 	dst, connected := e.net.GetRemoteAddress()
-	dst.Port = e.remotePort
+	dst.Port = e.port.ID().Remote.Port()
 	if opts.To != nil {
 		if opts.To.Port == 0 {
 			// Port 0 is an invalid port to send to.
@@ -483,7 +451,7 @@ func (e *endpoint) prepareForWrite(p tcpip.Payloader, opts tcpip.WriteOptions) (
 
 	return udpPacketInfo{
 		ctx:        ctx,
-		localPort:  e.localPort,
+		localPort:  e.port.ID().Local.Port(),
 		remotePort: dst.Port,
 	}, nil
 }
@@ -647,47 +615,15 @@ func (e *endpoint) Disconnect() tcpip.Error {
 	if e.net.State() != transport.DatagramEndpointStateConnected {
 		return nil
 	}
-	var (
-		id  stack.TransportEndpointID
-		btd tcpip.NICID
-	)
-
-	// We change this value below and we need the old value to unregister
-	// the endpoint.
-	boundPortFlags := e.boundPortFlags
-
 	// Exclude ephemerally bound endpoints.
-	info := e.net.Info()
-	info.ID.Local = netip.AddrPortFrom(info.ID.Local.Addr(), e.localPort)
-	info.ID.Remote = netip.AddrPortFrom(info.ID.Remote.Addr(), e.remotePort)
 	if e.net.WasBound() {
-		var err tcpip.Error
-		id = stack.TransportEndpointID{Local: info.ID.Local}
-		id, btd, err = e.registerWithStack(e.effectiveNetProtos, id)
-		if err != nil {
+		id := stack.TransportEndpointID{Local: e.net.Info().ID.Local}
+		if err := e.setPort(e.port.NetProtos(), id); err != nil {
 			return err
 		}
-		boundPortFlags = e.boundPortFlags
 	} else {
-		if info.ID.Local.Port() != 0 {
-			// Release the ephemeral port.
-			portRes := ports.Reservation{
-				Networks:     e.effectiveNetProtos,
-				Transport:    ProtocolNumber,
-				Local:        info.ID.Local,
-				Flags:        boundPortFlags,
-				BindToDevice: e.boundBindToDevice,
-				Dest:         netip.AddrPort{},
-			}
-			e.stack.ReleasePort(portRes)
-			e.boundPortFlags = ports.Flags{}
-		}
+		e.port.Clear(e.stack, e)
 	}
-
-	e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, info.ID, e, boundPortFlags, e.boundBindToDevice)
-	e.boundBindToDevice = btd
-	e.localPort = id.Local.Port()
-	e.remotePort = id.Remote.Port()
 
 	e.net.Disconnect()
 
@@ -706,7 +642,6 @@ func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 		// ConnectAndThen invokes this callback synchronously while Connect
 		// holds e.mu. checklocks cannot propagate the captured lock into
 		// a passed callback, so only the guarded accesses and call are ignored.
-		nextID.Local = netip.AddrPortFrom(nextID.Local.Addr(), e.localPort) // +checklocksignore
 		nextID.Remote = netip.AddrPortFrom(nextID.Remote.Addr(), addr.Port)
 
 		// Even if we're connected, this endpoint can still be used to send
@@ -720,25 +655,7 @@ func (e *endpoint) Connect(addr tcpip.FullAddress) tcpip.Error {
 			}
 		}
 
-		oldPortFlags := e.boundPortFlags // +checklocksignore
-
-		// Remove the old registration.
-		if e.localPort != 0 { // +checklocksignore
-			previousID.Local = netip.AddrPortFrom(previousID.Local.Addr(), e.localPort)                                                 // +checklocksignore
-			previousID.Remote = netip.AddrPortFrom(previousID.Remote.Addr(), e.remotePort)                                              // +checklocksignore
-			e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, ProtocolNumber, previousID, e, oldPortFlags, e.boundBindToDevice) // +checklocksignore
-		}
-
-		nextID, btd, err := e.registerWithStack(netProtos, nextID) // +checklocksignore
-		if err != nil {
-			return err
-		}
-
-		e.localPort = nextID.Local.Port()   // +checklocksignore
-		e.remotePort = nextID.Remote.Port() // +checklocksignore
-		e.boundBindToDevice = btd           // +checklocksignore
-		e.effectiveNetProtos = netProtos    // +checklocksignore
-		return nil
+		return e.setPort(netProtos, nextID) // +checklocksignore
 	})
 	if err != nil {
 		return err
@@ -807,42 +724,18 @@ func (*endpoint) Accept(*tcpip.FullAddress) (tcpip.Endpoint, *waiter.Queue, tcpi
 	return nil, nil, &tcpip.ErrNotSupported{}
 }
 
-// registerWithStack registers id, reserving a port if needed.
+// setPort registers the endpoint for id with its current options. If the endpoint
+// already has a port, it keeps that, and the local port of id is ignored.
 //
 // +checklocks:e.mu
-func (e *endpoint) registerWithStack(netProtos []tcpip.NetworkProtocolNumber, id stack.TransportEndpointID) (stack.TransportEndpointID, tcpip.NICID, tcpip.Error) {
-	bindToDevice := tcpip.NICID(e.ops.GetBindToDevice())
-	if e.localPort == 0 {
-		portRes := ports.Reservation{
-			Networks:     netProtos,
-			Transport:    ProtocolNumber,
-			Local:        id.Local,
-			Flags:        e.portFlags,
-			BindToDevice: bindToDevice,
-			Dest:         netip.AddrPort{},
-		}
-		port, err := e.stack.ReservePort(e.stack.SecureRNG(), portRes, nil /* testPort */)
-		if err != nil {
-			return id, bindToDevice, err
-		}
-		id.Local = netip.AddrPortFrom(id.Local.Addr(), port)
-	}
-	e.boundPortFlags = e.portFlags
-
-	err := e.stack.RegisterTransportEndpoint(netProtos, ProtocolNumber, id, e, e.boundPortFlags, bindToDevice)
-	if err != nil {
-		portRes := ports.Reservation{
-			Networks:     netProtos,
-			Transport:    ProtocolNumber,
-			Local:        id.Local,
-			Flags:        e.boundPortFlags,
-			BindToDevice: bindToDevice,
-			Dest:         netip.AddrPort{},
-		}
-		e.stack.ReleasePort(portRes)
-		e.boundPortFlags = ports.Flags{}
-	}
-	return id, bindToDevice, err
+func (e *endpoint) setPort(netProtos []tcpip.NetworkProtocolNumber, id stack.TransportEndpointID) tcpip.Error {
+	return e.port.Set(e.stack, e, stack.PortRegistration{
+		NetProtos:  netProtos,
+		TransProto: ProtocolNumber,
+		ID:         id,
+		Flags:      e.portFlags,
+		NIC:        tcpip.NICID(e.ops.GetBindToDevice()),
+	})
 }
 
 // bindLocked binds an initial endpoint while retaining e.mu for the caller.
@@ -873,15 +766,7 @@ func (e *endpoint) bindLocked(addr tcpip.FullAddress) tcpip.Error {
 		}
 
 		id := stack.TransportEndpointID{Local: netip.AddrPortFrom(boundAddr, addr.Port)}
-		id, btd, err := e.registerWithStack(netProtos, id) // +checklocksignore
-		if err != nil {
-			return err
-		}
-
-		e.localPort = id.Local.Port()    // +checklocksignore
-		e.boundBindToDevice = btd        // +checklocksignore
-		e.effectiveNetProtos = netProtos // +checklocksignore
-		return nil
+		return e.setPort(netProtos, id) // +checklocksignore
 	})
 	if err != nil {
 		return err
@@ -918,7 +803,7 @@ func (e *endpoint) GetLocalAddress() (tcpip.FullAddress, tcpip.Error) {
 	defer e.mu.RUnlock()
 
 	addr := e.net.GetLocalAddress()
-	addr.Port = e.localPort
+	addr.Port = e.port.ID().Local.Port()
 	return addr, nil
 }
 
@@ -930,11 +815,11 @@ func (e *endpoint) GetRemoteAddress() (tcpip.FullAddress, tcpip.Error) {
 	defer e.mu.RUnlock()
 
 	addr, connected := e.net.GetRemoteAddress()
-	if !connected || e.remotePort == 0 {
+	if !connected || e.port.ID().Remote.Port() == 0 {
 		return tcpip.FullAddress{}, &tcpip.ErrNotConnected{}
 	}
 
-	addr.Port = e.remotePort
+	addr.Port = e.port.ID().Remote.Port()
 	return addr, nil
 }
 
@@ -1100,12 +985,12 @@ func (e *endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 			Dst: tcpip.FullAddress{
 				NIC:  pkt.NICID,
 				Addr: id.Remote.Addr(),
-				Port: e.remotePort,
+				Port: e.port.ID().Remote.Port(),
 			},
 			Offender: tcpip.FullAddress{
 				NIC:  pkt.NICID,
 				Addr: id.Local.Addr(),
-				Port: e.localPort,
+				Port: e.port.ID().Local.Port(),
 			},
 			NetProto: pkt.NetworkProtocolNumber,
 		})
@@ -1142,8 +1027,8 @@ func (e *endpoint) Info() tcpip.EndpointInfo {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	info := e.net.Info()
-	info.ID.Local = netip.AddrPortFrom(info.ID.Local.Addr(), e.localPort)
-	info.ID.Remote = netip.AddrPortFrom(info.ID.Remote.Addr(), e.remotePort)
+	info.ID.Local = netip.AddrPortFrom(info.ID.Local.Addr(), e.port.ID().Local.Port())
+	info.ID.Remote = netip.AddrPortFrom(info.ID.Remote.Addr(), e.port.ID().Remote.Port())
 	return &info
 }
 

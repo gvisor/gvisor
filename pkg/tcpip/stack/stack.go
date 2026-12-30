@@ -2204,7 +2204,7 @@ func (s *Stack) ClearNeighbors(nicID tcpip.NICID, protocol tcpip.NetworkProtocol
 // delivered to the given endpoint; specifying a nic is optional, but
 // nic-specific IDs have precedence over global ones.
 func (s *Stack) RegisterTransportEndpoint(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
-	return s.demux.registerEndpoint(netProtos, protocol, id, ep, flags, bindToDevice)
+	return s.demux.registerEndpoint(netProtos, protocol, id, ep, flags, bindToDevice, true /* checkSharing */)
 }
 
 // CheckRegisterTransportEndpoint checks if an endpoint can be registered with
