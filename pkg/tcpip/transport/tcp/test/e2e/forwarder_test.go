@@ -17,7 +17,6 @@ package forwarder_test
 import (
 	"os"
 	"testing"
-	"time"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/refs"
@@ -41,9 +40,9 @@ func TestForwarderSendMSSLessThanMTU(t *testing.T) {
 	f := tcp.NewForwarder(s, 65536, 10, func(r *tcp.ForwarderRequest) {
 		var err tcpip.Error
 		c.EP, err = r.CreateEndpoint(&c.WQ)
+		r.Complete(false)
 		ch <- err
 		close(ch)
-		r.Complete(false)
 	})
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, f.HandlePacket)
 
@@ -51,13 +50,8 @@ func TestForwarderSendMSSLessThanMTU(t *testing.T) {
 	c.PassiveConnect(maxPayload, -1, header.TCPSynOptions{MSS: mtu - header.IPv4MinimumSize - header.TCPMinimumSize})
 
 	// Wait for connection to be available.
-	select {
-	case err := <-ch:
-		if err != nil {
-			t.Fatalf("Error creating endpoint: %s", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("Timed out waiting for connection")
+	if err := <-ch; err != nil {
+		t.Fatalf("Error creating endpoint: %s", err)
 	}
 
 	// Check that data gets properly segmented.
@@ -86,9 +80,9 @@ func TestForwarderDoesNotRejectECNFlags(t *testing.T) {
 			f := tcp.NewForwarder(s, 65536, 10, func(r *tcp.ForwarderRequest) {
 				var err tcpip.Error
 				c.EP, err = r.CreateEndpoint(&c.WQ)
+				r.Complete(false)
 				ch <- err
 				close(ch)
-				r.Complete(false)
 			})
 			s.SetTransportProtocolHandler(tcp.ProtocolNumber, f.HandlePacket)
 
@@ -96,13 +90,8 @@ func TestForwarderDoesNotRejectECNFlags(t *testing.T) {
 			c.PassiveConnect(maxPayload, -1, header.TCPSynOptions{MSS: mtu - header.IPv4MinimumSize - header.TCPMinimumSize, Flags: tc.flags})
 
 			// Wait for connection to be available.
-			select {
-			case err := <-ch:
-				if err != nil {
-					t.Fatalf("Error creating endpoint: %s", err)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatalf("Timed out waiting for connection")
+			if err := <-ch; err != nil {
+				t.Fatalf("Error creating endpoint: %s", err)
 			}
 		})
 	}
@@ -118,9 +107,9 @@ func TestForwarderFailedConnect(t *testing.T) {
 	f := tcp.NewForwarder(s, 65536, 10, func(r *tcp.ForwarderRequest) {
 		var err tcpip.Error
 		c.EP, err = r.CreateEndpoint(&c.WQ)
+		r.Complete(false)
 		ch <- err
 		close(ch)
-		r.Complete(false)
 	})
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, f.HandlePacket)
 
@@ -137,7 +126,7 @@ func TestForwarderFailedConnect(t *testing.T) {
 
 	// Receive the SYN-ACK reply. Make sure MSS and other expected options
 	// are present.
-	v := c.GetPacket()
+	v := c.GetPacketBlocking()
 	defer v.Release()
 	tcp := header.TCP(header.IPv4(v.AsSlice()).Payload())
 	c.IRS = seqnum.Value(tcp.SequenceNumber())
@@ -160,13 +149,9 @@ func TestForwarderFailedConnect(t *testing.T) {
 	})
 
 	// Wait for connect to fail.
-	select {
-	case err := <-ch:
-		if err == nil {
-			t.Fatalf("endpoint creation should have failed")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("Timed out waiting for connection to fail")
+	err := <-ch
+	if _, ok := err.(*tcpip.ErrConnectionRefused); !ok {
+		t.Fatalf("got CreateEndpoint() = %v, want %s", err, &tcpip.ErrConnectionRefused{})
 	}
 }
 
@@ -203,9 +188,9 @@ func TestForwarderDroppedStats(t *testing.T) {
 	}
 
 	// Verify that we got one ignored packet.
-	if curr := s.Stats().TCP.ForwardMaxInFlightDrop.Value(); curr != 1 {
-		t.Errorf("Expected one dropped connection, but got %d", curr)
-	}
+	e2e.CheckCounters(t, c, []e2e.Counter{
+		{Name: "stats.TCP.ForwardMaxInFlightDrop", Stat: s.Stats().TCP.ForwardMaxInFlightDrop, Want: 1},
+	})
 	close(checkedStats)
 	<-done
 }
@@ -213,9 +198,6 @@ func TestForwarderDroppedStats(t *testing.T) {
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
-	// Allow TCP async work to complete to avoid false reports of leaks.
-	// TODO(gvisor.dev/issue/5940): Use fake clock in tests.
-	time.Sleep(1 * time.Second)
 	refs.DoLeakCheck()
 	os.Exit(code)
 }

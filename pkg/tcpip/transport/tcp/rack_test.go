@@ -53,6 +53,9 @@ func newRACKTestContext(clock tcpip.Clock, resolution time.Duration) *rackTestCo
 		scoreboard: NewSACKScoreboard(1, 0),
 	}
 	ctx.snd.writeList.set = make(map[*segment]struct{})
+	ctx.snd.ep.keepalive.timer = newTestTimer(clock, func() {})
+	ctx.snd.resendTimer = newTestTimer(clock, func() {})
+	ctx.snd.probeTimer = newTestTimer(clock, func() {})
 	ctx.snd.reorderTimer = newTestTimer(clock, func() {})
 	ctx.snd.rc.init(&ctx.snd, 0)
 	return ctx
@@ -75,6 +78,9 @@ func (ctx *rackTestContext) addSegment(seq seqnum.Value, xmitTime tcpip.Monotoni
 }
 
 func (ctx *rackTestContext) cleanup() {
+	ctx.snd.ep.keepalive.timer.cleanup()
+	ctx.snd.resendTimer.cleanup()
+	ctx.snd.probeTimer.cleanup()
 	ctx.snd.reorderTimer.cleanup()
 	for _, seg := range ctx.segs {
 		seg.DecRef()
@@ -625,5 +631,32 @@ func TestRACKPTODuration(t *testing.T) {
 				t.Fatalf("probe expirations at PTO = %d, want 1", expirations)
 			}
 		})
+	}
+}
+
+func TestPostXmitArmsResendTimerWithZeroOutstanding(t *testing.T) {
+	clock := faketime.NewManualClock()
+	ctx := newRACKTestContext(clock, 0)
+	defer ctx.cleanup()
+	s := &ctx.snd
+	s.ep.mu.Lock()
+	defer s.ep.mu.Unlock()
+
+	// Two segments are unacknowledged, but Outstanding, an estimate of the
+	// segments in flight, is 0.
+	s.SndUna = 0
+	s.SndNxt = 2
+	s.SndWnd = 2
+	s.RTO = time.Second
+	s.Outstanding = 0
+	s.probeTimer.enable(time.Millisecond)
+
+	// Send the tail loss probe.
+	s.postXmit(true /* dataSent */, false /* shouldScheduleProbe */)
+	if s.probeTimer.enabled() {
+		t.Error("probe timer is enabled after the tail loss probe")
+	}
+	if !s.resendTimer.enabled() {
+		t.Error("resend timer is disabled while data is unacknowledged")
 	}
 }
