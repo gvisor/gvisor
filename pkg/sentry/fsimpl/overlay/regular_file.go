@@ -410,10 +410,7 @@ func (fd *regularFileFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	wrappedFD.IncRef()
 	defer wrappedFD.DecRef(ctx)
 	fd.mu.NestedUnlock(fdIdx)
-	if opts.DataOnly {
-		return wrappedFD.SyncData(ctx)
-	}
-	return wrappedFD.Sync(ctx)
+	return wrappedFD.SyncWithOptions(ctx, opts)
 }
 
 // Ioctl implements vfs.FileDescriptionImpl.Ioctl.

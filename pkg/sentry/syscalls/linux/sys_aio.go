@@ -194,7 +194,7 @@ func memoryFor(t *kernel.Task, cb *linux.IOCallback) (usermem.IOSequence, error)
 	case linux.IOCB_CMD_PREADV, linux.IOCB_CMD_PWRITEV:
 		return t.IovecsIOSequence(hostarch.Addr(cb.Buf), bytes, usermem.IOOpts{})
 
-	case linux.IOCB_CMD_FSYNC, linux.IOCB_CMD_FDSYNC, linux.IOCB_CMD_NOOP:
+	case linux.IOCB_CMD_FSYNC, linux.IOCB_CMD_FDSYNC:
 		return usermem.IOSequence{}, nil
 
 	default:
@@ -317,6 +317,23 @@ func submitCallback(t *kernel.Task, id uint64, cb *linux.IOCallback, cbAddr host
 		return err
 	}
 
+	ev := &linux.IOEvent{
+		Data: cb.Data,
+		Obj:  uint64(cbAddr),
+	}
+	isSync := cb.OpCode == linux.IOCB_CMD_FSYNC || cb.OpCode == linux.IOCB_CMD_FDSYNC
+	if isSync && fd.Options().SyncAIOFsync {
+		err := syncAIO(t, fd, cb)
+		if linuxerr.IsRestartError(err) {
+			aioCtx.CancelPendingRequest()
+			// The request was not submitted, so submit it again even after a
+			// signal handler without SA_RESTART.
+			return linuxerr.ERESTARTNOINTR
+		}
+		finishAIO(aioCtx, eventFD, ev, err)
+		return nil
+	}
+
 	if eventFD != nil {
 		// The request is set. Make sure there's a ref on the file.
 		//
@@ -327,11 +344,17 @@ func submitCallback(t *kernel.Task, id uint64, cb *linux.IOCallback, cbAddr host
 
 	// Perform the request asynchronously.
 	fd.IncRef()
-	t.QueueAIO(getAIOCallback(t, fd, eventFD, cbAddr, cb, ioseq, aioCtx))
+	t.QueueAIO(getAIOCallback(fd, eventFD, cb, ioseq, aioCtx, ev))
 	return nil
 }
 
-func getAIOCallback(t *kernel.Task, fd, eventFD *vfs.FileDescription, cbAddr hostarch.Addr, cb *linux.IOCallback, ioseq usermem.IOSequence, aioCtx *mm.AIOContext) kernel.AIOCallback {
+func getAIOCallback(
+	fd, eventFD *vfs.FileDescription,
+	cb *linux.IOCallback,
+	ioseq usermem.IOSequence,
+	aioCtx *mm.AIOContext,
+	ev *linux.IOEvent,
+) kernel.AIOCallback {
 	return func(ctx context.Context) {
 		// Release references after completing the callback.
 		defer fd.DecRef(ctx)
@@ -343,10 +366,6 @@ func getAIOCallback(t *kernel.Task, fd, eventFD *vfs.FileDescription, cbAddr hos
 			aioCtx.CancelPendingRequest()
 			return
 		}
-		ev := &linux.IOEvent{
-			Data: cb.Data,
-			Obj:  uint64(cbAddr),
-		}
 
 		var err error
 		switch cb.OpCode {
@@ -355,25 +374,37 @@ func getAIOCallback(t *kernel.Task, fd, eventFD *vfs.FileDescription, cbAddr hos
 		case linux.IOCB_CMD_PWRITE, linux.IOCB_CMD_PWRITEV:
 			ev.Result, err = fd.PWrite(ctx, ioseq, cb.Offset, vfs.WriteOptions{})
 		case linux.IOCB_CMD_FSYNC, linux.IOCB_CMD_FDSYNC:
-			err = fd.Sync(ctx)
+			err = syncAIO(ctx, fd, cb)
+		default:
+			err = linuxerr.EINVAL
 		}
 
-		// Update the result.
 		if err != nil {
-			err = HandleIOError(ctx, ev.Result != 0 /* partial */, err, nil /* never interrupted */, "aio", fd)
-			if err != nil {
-				ev.Result = -int64(kernel.ExtractErrno(err, 0))
-			}
+			err = HandleIOError(ctx, ev.Result != 0 /* partial */, err, linuxerr.EINTR, "aio", fd)
 		}
+		finishAIO(aioCtx, eventFD, ev, err)
+	}
+}
 
-		// Queue the result for delivery.
-		aioCtx.FinishRequest(ev)
+// syncAIO performs cb, which is an fsync or fdatasync request, on fd.
+func syncAIO(ctx context.Context, fd *vfs.FileDescription, cb *linux.IOCallback) error {
+	return fd.SyncWithOptions(ctx, vfs.SyncOptions{
+		DataOnly: cb.OpCode == linux.IOCB_CMD_FDSYNC,
+	})
+}
 
-		// Notify the event file if one was specified. This needs to happen
-		// *after* queueing the result to avoid racing with the thread we may
-		// wake up.
-		if eventFD != nil {
-			eventFD.Impl().(*eventfd.EventFileDescription).Signal(1)
-		}
+// finishAIO delivers ev to aioCtx, and signals eventFD if it is not nil. If err
+// is not nil, it is the result of the request.
+func finishAIO(aioCtx *mm.AIOContext, eventFD *vfs.FileDescription, ev *linux.IOEvent, err error) {
+	if err != nil {
+		ev.Result = -int64(kernel.ExtractErrno(err, 0))
+	}
+	aioCtx.FinishRequest(ev)
+
+	// Notify the event file if one was specified. This needs to happen
+	// *after* queueing the result to avoid racing with the thread we may
+	// wake up.
+	if eventFD != nil {
+		eventFD.Impl().(*eventfd.EventFileDescription).Signal(1)
 	}
 }

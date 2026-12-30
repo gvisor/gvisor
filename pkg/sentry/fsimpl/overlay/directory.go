@@ -341,11 +341,7 @@ func (fd *directoryFD) Sync(ctx context.Context, opts vfs.SyncOptions) error {
 	if err != nil {
 		return err
 	}
-	if opts.DataOnly {
-		err = upperFD.SyncData(ctx)
-	} else {
-		err = upperFD.Sync(ctx)
-	}
+	err = upperFD.SyncWithOptions(ctx, opts)
 	upperFD.DecRef(ctx)
 	return err
 }
