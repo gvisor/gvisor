@@ -19,18 +19,21 @@ package shim_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 	"time"
 
 	eventtypes "github.com/containerd/containerd/api/events"
 	task "github.com/containerd/containerd/api/runtime/task/v3"
 	tasktype "github.com/containerd/containerd/api/types/task"
+	"github.com/containerd/ttrpc"
 	typeurl "github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"gvisor.dev/gvisor/shim/shimutils"
@@ -190,7 +193,7 @@ func createAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService
 			}
 			statusResp, err := client.State(ctx, statusReq)
 
-			if err != nil && strings.Contains(err.Error(), "not found") {
+			if status.Code(err) == codes.NotFound {
 				continue
 			}
 
@@ -257,7 +260,7 @@ func killAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService, 
 		}
 		_, err := client.Kill(ctx, killReq)
 		if err != nil {
-			if strings.Contains(err.Error(), "ttrpc: closed") {
+			if errors.Is(err, ttrpc.ErrClosed) {
 				return nil
 			}
 			return fmt.Errorf("failed to kill task: %v", err)
@@ -392,6 +395,9 @@ func TestPidsSandbox(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to get state: %v", err)
 			}
+			if stateResp.Pid == 0 {
+				t.Fatalf("sandbox PID is 0")
+			}
 			if len(pidsResp.Processes) != 1 || pidsResp.Processes[0].Pid != stateResp.Pid {
 				t.Fatalf("got pids %+v, want only the sandbox process (PID %d)", pidsResp.Processes, stateResp.Pid)
 			}
@@ -405,7 +411,7 @@ func TestPidsSandbox(t *testing.T) {
 
 // TestDeleteContainer verifies that a container inside a sandbox can be
 // successfully deleted after it has been killed, and that subsequent
-// state queries for that container return an error.
+// state queries for that container report that it is not found.
 func TestDeleteContainer(t *testing.T) {
 	for _, tc := range []testCase{
 		{
@@ -450,20 +456,25 @@ func TestDeleteContainer(t *testing.T) {
 			}
 			deleteResp, err := client.Delete(t.Context(), deleteReq)
 			if err != nil {
-				if !strings.Contains(err.Error(), "operation not permitted") {
+				// Rootless, the shim cannot unmount the rootfs. It reports that error
+				// only if the runtime deleted the container.
+				st := status.Convert(err)
+				if os.Getuid() == 0 || os.Getenv("GVISOR_TEST_REQUIRE_ROOT") == "1" || st.Code() != codes.Unknown || st.Message() != "failed rootfs umount: operation not permitted" {
 					t.Fatalf("failed to delete task: %v", err)
 				}
 				t.Logf("Ignoring expected delete error in rootless environment: %v", err)
 			} else {
+				if err := deleteResp.ExitedAt.CheckValid(); err != nil {
+					t.Fatalf("invalid ExitedAt in DeleteResponse: %v", err)
+				}
 				if deleteResp.ExitedAt.AsTime().IsZero() {
 					t.Fatalf("expected non-zero ExitedAt in DeleteResponse")
 				}
 				statusReq := &task.StateRequest{
 					ID: container.ID(),
 				}
-				_, err = client.State(t.Context(), statusReq)
-				if err == nil {
-					t.Fatalf("expected error getting state of deleted task, got nil")
+				if _, err := client.State(t.Context(), statusReq); status.Code(err) != codes.NotFound {
+					t.Fatalf("got error %v getting state of deleted task, want code %v", err, codes.NotFound)
 				}
 			}
 
@@ -521,12 +532,17 @@ func TestExecContainer(t *testing.T) {
 			if err != nil {
 				t.Fatalf("failed to get sandbox state: %v", err)
 			}
+			if stateResp.Pid == 0 {
+				t.Fatalf("sandbox PID is 0")
+			}
 			if len(pidsResp.Processes) != 1 || pidsResp.Processes[0].Pid != stateResp.Pid {
 				t.Errorf("got pids %+v, want only the sandbox process (PID %d)", pidsResp.Processes, stateResp.Pid)
 			}
 
+			// A response that omits the exit status has status 0.
+			const wantExitStatus = 42
 			procSpec := &specs.Process{
-				Args: []string{"true"},
+				Args: []string{"sh", "-c", fmt.Sprintf("exit %d", wantExitStatus)},
 				Env: []string{
 					"PATH=" + os.Getenv("PATH"),
 				},
@@ -569,8 +585,8 @@ func TestExecContainer(t *testing.T) {
 				t.Fatalf("failed to wait for exec process: %v", err)
 			}
 
-			if waitResp.ExitStatus != 0 {
-				t.Fatalf("expected exit status 0, got %d", waitResp.ExitStatus)
+			if waitResp.ExitStatus != wantExitStatus {
+				t.Fatalf("expected exit status %d, got %d", wantExitStatus, waitResp.ExitStatus)
 			}
 
 			if err := killAndWaitForContainer(t.Context(), client, sandbox.ID(), containerd); err != nil {
