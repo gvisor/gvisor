@@ -812,7 +812,8 @@ func Run(conf *config.Config, args Args) (unix.WaitStatus, error) {
 // Update sets the resources of a running container as configured.
 func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error {
 	log.Debugf("Set resources for container, cid: %s", c.ID)
-	return c.modify(func() error {
+	var cpuErr error
+	if err := c.modify(func() error {
 		if err := c.requireStatus("set resources for", Created, Running); err != nil {
 			return err
 		}
@@ -840,9 +841,53 @@ func (c *Container) Update(conf *config.Config, res *specs.LinuxResources) error
 			}
 		}
 
+		// Subcontainers too: under Kubernetes only they get this call, after the
+		// kubelet has resized the pod cgroup.
+		if c.Sandbox.IsRootContainer(c.ID) {
+			cpuErr = c.Sandbox.UpdateCPUCount(conf)
+		} else {
+			cpuErr = c.updateSandboxCPUCount(conf)
+		}
+
+		// Saved even if cpuErr is set: a root container's host cgroup already
+		// has res.
 		c.Spec.Linux.Resources = res
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	if cpuErr != nil {
+		return fmt.Errorf("resources set, but updating the sandbox CPU count failed: %w", cpuErr)
+	}
+	return nil
+}
+
+// updateSandboxCPUCount reads and sends the sandbox CPU budget under the root
+// state-file lock, so that sibling updates can't deliver an older budget last.
+func (c *Container) updateSandboxCPUCount(conf *config.Config) error {
+	root, err := Load(c.Saver.RootDir, FullID{SandboxID: c.Sandbox.ID, ContainerID: c.Sandbox.ID}, LoadOpts{Exact: true, SkipCheck: true})
+	if err != nil {
+		err = fmt.Errorf("loading the root container: %w", err)
+	} else {
+		defer func() { _ = root.Saver.close() }()
+		err = root.updateCPUCountLocking(conf)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		// The sandbox is being deleted.
+		return nil
+	}
+	return err
+}
+
+func (c *Container) updateCPUCountLocking(conf *config.Config) error {
+	if err := c.Saver.lock(); err != nil {
+		return err
+	}
+	defer c.Saver.UnlockOrDie()
+	if err := c.reloadLocked(); err != nil {
+		return err
+	}
+	return c.Sandbox.UpdateCPUCount(conf)
 }
 
 // Execute runs the specified command in the container. It returns the PID of

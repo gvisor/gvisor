@@ -194,40 +194,10 @@ func (*statData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	// and approximate idle time from uptime. This allows utilities like top(1)
 	// and htop(1) to compute non-zero CPU usage from the delta between
 	// successive reads of /proc/stat.
-	cpu := k.CPUStats()
-
-	cores := k.ApplicationCores()
-	uptime := ktime.NowFromContext(ctx).Sub(k.Timekeeper().BootTime())
-
-	userTicks := uint64(linux.ClockTFromDuration(cpu.UserTime))
-	sysTicks := uint64(linux.ClockTFromDuration(cpu.SysTime))
-
-	// Idle time is the total available CPU time (one uptime's worth per core)
-	// minus the time spent doing work.
-	var idleTicks uint64
-	if total := uint64(linux.ClockTFromDuration(uptime)) * uint64(cores); total > userTicks+sysTicks {
-		idleTicks = total - userTicks - sysTicks
-	}
-
-	fmt.Fprintf(buf, "cpu  %s\n", cpuStats{user: userTicks, system: sysTicks, idle: idleTicks})
-
-	// gVisor has no per-CPU accounting, so distribute the aggregate stats
-	// evenly across the application cores, assigning any remainder to cpu0.
-	// The per-CPU lines therefore sum back to the aggregate "cpu" line. This
-	// makes the aggregate statistic a reasonable approximation of the total CPU
-	// usage across all cores.
-	for c := uint(0); c < cores; c++ {
-		per := cpuStats{
-			user:   userTicks / uint64(cores),
-			system: sysTicks / uint64(cores),
-			idle:   idleTicks / uint64(cores),
-		}
-		if c == 0 {
-			per.user += userTicks % uint64(cores)
-			per.system += sysTicks % uint64(cores)
-			per.idle += idleTicks % uint64(cores)
-		}
-		fmt.Fprintf(buf, "cpu%d %s\n", c, per)
+	total, perCPU := k.CPUTicks()
+	fmt.Fprintf(buf, "cpu  %s\n", cpuStats{user: total.User, system: total.System, idle: total.Idle})
+	for c, t := range perCPU {
+		fmt.Fprintf(buf, "cpu%d %s\n", c, cpuStats{user: t.User, system: t.System, idle: t.Idle})
 	}
 
 	// The total number of interrupts is dependent on the CPUs and PCI

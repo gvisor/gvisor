@@ -896,6 +896,9 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	cm := &containerManager{}
+	socketPath := startFakeSentry(t, cm)
+
 	// The root container's metadata after `runsc start`.
 	rootDir := t.TempDir()
 	sbID := testutil.RandomContainerID()
@@ -907,7 +910,7 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 		ID:      sbID,
 		Spec:    &specs.Spec{Linux: &specs.Linux{Resources: cpuRes(25000)}},
 		Status:  Running,
-		Sandbox: &sandbox.Sandbox{ID: sbID, CgroupJSON: cg, CPULimits: limits, NoRootContainer: true, Creating: true},
+		Sandbox: &sandbox.Sandbox{ID: sbID, CgroupJSON: cg, CPULimits: limits, NoRootContainer: true, Creating: true, ControlSocketPath: socketPath},
 		Saver:   StateFile{RootDir: rootDir, ID: FullID{SandboxID: sbID, ContainerID: sbID}},
 
 		allowWrite: true,
@@ -933,7 +936,7 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 	subID := testutil.RandomContainerID()
 	sub := &Container{
 		ID:      subID,
-		Sandbox: &sandbox.Sandbox{ID: sbID, CgroupJSON: cg, CPULimits: limits, NoRootContainer: true, Creating: true},
+		Sandbox: &sandbox.Sandbox{ID: sbID, CgroupJSON: cg, CPULimits: limits, NoRootContainer: true, Creating: true, ControlSocketPath: socketPath},
 		Saver:   StateFile{RootDir: rootDir, ID: FullID{SandboxID: sbID, ContainerID: subID}},
 	}
 
@@ -942,6 +945,10 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 	}
 	if got, want := readCPUMax(), "max 100000"; got != want {
 		t.Errorf("cpu.max after update before the first container starts = %q, want %q", got, want)
+	}
+	// The sandbox sees the application limit, not the creation one in cpu.max.
+	if got, want := cm.quotas(), []int64{50000}; !slices.Equal(got, want) {
+		t.Errorf("RaiseCPUCount quotas after update before the first container starts = %v, want %v", got, want)
 	}
 
 	// A copy of the root container metadata from before the first container
@@ -974,6 +981,9 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 	}
 	if got, want := readCPUMax(), "75000 100000"; got != want {
 		t.Errorf("cpu.max after update once the first container started = %q, want %q", got, want)
+	}
+	if got, want := cm.quotas(), []int64{50000, 75000}; !slices.Equal(got, want) {
+		t.Errorf("RaiseCPUCount quotas after update once the first container started = %v, want %v", got, want)
 	}
 
 	// Modifying a copy of the metadata loaded before the first container

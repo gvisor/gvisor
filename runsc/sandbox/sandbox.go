@@ -3043,6 +3043,31 @@ func (s *Sandbox) Resume(cid string) error {
 	return nil
 }
 
+// UpdateCPUCount raises the sentry's CPU count to what the sandbox cgroup now
+// allows, computed as at boot.
+func (s *Sandbox) UpdateCPUCount(conf *config.Config) error {
+	cg := s.CgroupJSON.Cgroup
+	if cg == nil {
+		return nil
+	}
+	cpuNum, cpuQuota, cpuPeriod, err := calculateCPUNum(cg, cgroupCPUNum(cg), s.CPULimits, conf.CPUNumFromQuota)
+	if err != nil {
+		return err
+	}
+	log.Debugf("Sandbox %q: raising cpu count to %d, quota %d, period %d", s.ID, cpuNum, cpuQuota, cpuPeriod)
+	args := &sentryapi.RaiseCPUCountArgs{NumCPU: int32(cpuNum), CPUQuota: cpuQuota, CPUPeriod: cpuPeriod}
+	if err := s.call(sentryapi.ContMgrRaiseCPUCount, args, nil); err != nil {
+		// A sandbox started by an older runsc keeps its boot count until restart.
+		var remoteErr urpc.RemoteError
+		if errors.As(err, &remoteErr) && remoteErr.Message == urpc.ErrUnknownMethod.Error() {
+			log.Warningf("Sandbox %q does not support raising its CPU count", s.ID)
+			return nil
+		}
+		return fmt.Errorf("raising cpu count: %w", err)
+	}
+	return nil
+}
+
 // Usage sends the collect call for a container in the sandbox.
 func (s *Sandbox) Usage(Full bool) (controlapi.MemoryUsage, error) {
 	log.Debugf("Usage sandbox %q", s.ID)

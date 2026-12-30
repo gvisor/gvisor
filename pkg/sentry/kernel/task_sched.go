@@ -218,6 +218,92 @@ func (k *Kernel) CPUStats() usage.CPUStats {
 	}
 }
 
+// CPUTicks is CPU time in clock ticks, split as in /proc/stat.
+//
+// +stateify savable
+type CPUTicks struct {
+	User   uint64
+	System uint64
+	Idle   uint64
+}
+
+// cpuTicksBase is /proc/stat at a growth of applicationCores, so that later
+// reads keep the ticks accrued before it.
+//
+// +stateify savable
+type cpuTicksBase struct {
+	at     ktime.Time
+	user   uint64
+	system uint64
+	perCPU []CPUTicks
+}
+
+// CPUTicks returns the aggregate and per-CPU CPU time reported by /proc/stat.
+func (k *Kernel) CPUTicks() (CPUTicks, []CPUTicks) {
+	return k.cpuTicks(k.RealtimeClock().Now)
+}
+
+// now is called under the lock so that it cannot predate cpuTicksBase.at.
+//
+// +checklocksexclude:k.applicationCoresMu
+func (k *Kernel) cpuTicks(now func() ktime.Time) (CPUTicks, []CPUTicks) {
+	k.applicationCoresMu.Lock()
+	defer k.applicationCoresMu.Unlock()
+	return k.cpuTicksLocked(now())
+}
+
+// +checklocks:k.applicationCoresMu
+func (k *Kernel) cpuTicksLocked(now ktime.Time) (CPUTicks, []CPUTicks) {
+	base := &k.cpuTicksBase
+	since := base.at
+	if base.perCPU == nil {
+		since = k.Timekeeper().BootTime()
+	}
+	// CLOCK_REALTIME can step backwards.
+	elapsed := max(now.Sub(since), 0)
+	cpu := k.CPUStats()
+	var user, system uint64
+	if t := uint64(linux.ClockTFromDuration(cpu.UserTime)); t > base.user {
+		user = t - base.user
+	}
+	if t := uint64(linux.ClockTFromDuration(cpu.SysTime)); t > base.system {
+		system = t - base.system
+	}
+
+	// Idle time is the total available CPU time (one uptime's worth per core)
+	// minus the time spent doing work.
+	cores := uint64(k.applicationCores.Load())
+	var idle uint64
+	if capacity := uint64(linux.ClockTFromDuration(elapsed)) * cores; capacity > user+system {
+		idle = capacity - user - system
+	}
+
+	// gVisor has no per-CPU accounting, so distribute the aggregate stats
+	// evenly across the application cores, assigning any remainder to cpu0.
+	// The per-CPU lines therefore sum back to the aggregate "cpu" line. CPUs
+	// that existed at the last growth keep what they had then.
+	var total CPUTicks
+	perCPU := make([]CPUTicks, cores)
+	for c := range perCPU {
+		t := CPUTicks{User: user / cores, System: system / cores, Idle: idle / cores}
+		if c == 0 {
+			t.User += user % cores
+			t.System += system % cores
+			t.Idle += idle % cores
+		}
+		if c < len(base.perCPU) {
+			t.User += base.perCPU[c].User
+			t.System += base.perCPU[c].System
+			t.Idle += base.perCPU[c].Idle
+		}
+		perCPU[c] = t
+		total.User += t.User
+		total.System += t.System
+		total.Idle += t.Idle
+	}
+	return total, perCPU
+}
+
 // JoinedChildCPUStats implements the semantics of RUSAGE_CHILDREN: "Return
 // resource usage statistics for all children of [tg] that have terminated and
 // been waited for. These statistics will include the resources used by
@@ -233,7 +319,7 @@ func (k *Kernel) runCPUClockTicker() {
 	// Storage reused between iterations of the main loop:
 	var (
 		allTasks []*Task
-		incTasks = make([]*Task, k.applicationCores)
+		incTasks = make([]*Task, k.applicationCores.Load())
 	)
 	concurrencyCount := k.ConcurrencyCount()
 
@@ -281,6 +367,9 @@ func (k *Kernel) runCPUClockTicker() {
 		// - This would require us to mutate CPU clocks and check timers for
 		// all running tasks and their thread groups, rather than only up to
 		// applicationCores running tasks (and their thread groups).
+		if cores := k.applicationCores.Load(); cores != uint32(len(incTasks)) {
+			incTasks = make([]*Task, cores)
+		}
 		allTasks = k.tasks.Root.TasksAppend(allTasks)
 		runningTasks := 0
 		runningAppTasks := 0
@@ -395,26 +484,48 @@ func (t *Task) StateStatus() string {
 //
 // +checklocksexclude:t.mu
 func (t *Task) CPUMask() sched.CPUSet {
+	mask, _ := t.cpuMaskState()
+	return mask
+}
+
+// +checklocksexclude:t.mu
+func (t *Task) cpuMaskState() (sched.CPUSet, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.allowedCPUMask.Copy()
+	cores := uint(t.k.applicationCores.Load())
+	if !t.cpuMaskPinned {
+		return sched.NewFullCPUSet(cores), false
+	}
+	// Widen to the current size, as sched_getaffinity checks the buffer
+	// length against it.
+	mask := sched.NewCPUSet(cores)
+	copy(mask, t.allowedCPUMask)
+	return mask, true
 }
 
 // SetCPUMask sets t's allowed CPU mask based on mask. It takes ownership of
 // mask.
 //
 // Preconditions: mask.Size() ==
-// sched.CPUSetSize(t.Kernel().ApplicationCores()).
+// sched.CPUSetSize(t.Kernel().ApplicationCores()) when mask was built.
+// ApplicationCores may grow in between, so a smaller mask is zero-extended.
 //
 // +checklocksexclude:t.mu
 // +checklocksexclude:t.tg.pidns.owner.mu
 func (t *Task) SetCPUMask(mask sched.CPUSet) error {
-	if want := sched.CPUSetSize(t.k.applicationCores); mask.Size() != want {
-		panic(fmt.Sprintf("Invalid CPUSet %v (expected %d bytes)", mask, want))
+	cores := uint(t.k.applicationCores.Load())
+	want := sched.CPUSetSize(cores)
+	switch {
+	case mask.Size() > want:
+		panic(fmt.Sprintf("Invalid CPUSet %v (expected at most %d bytes)", mask, want))
+	case mask.Size() < want:
+		grown := sched.NewCPUSet(cores)
+		copy(grown, mask)
+		mask = grown
 	}
 
 	// Remove CPUs in mask above Kernel.applicationCores.
-	mask.ClearAbove(t.k.applicationCores)
+	mask.ClearAbove(cores)
 
 	// Ensure that at least 1 CPU is still allowed.
 	if mask.NumCPUs() == 0 {
@@ -433,6 +544,7 @@ func (t *Task) SetCPUMask(mask sched.CPUSet) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.allowedCPUMask = mask
+	t.cpuMaskPinned = mask.NumCPUs() < cores
 	t.cpu.Store(assignCPU(mask, rootTID))
 	return nil
 }

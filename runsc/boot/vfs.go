@@ -92,6 +92,29 @@ func cgroupfsCPUDefaults(rawQuota, rawPeriod int64) map[string]int64 {
 	}
 }
 
+// updateCgroupCPUDefaultsLocked exposes new host CFS settings through cgroupfs,
+// including to cpu cgroups mounted later.
+//
+// +checklocks:l.mu
+func (l *Loader) updateCgroupCPUDefaultsLocked(rawQuota, rawPeriod int64) {
+	if mnt := l.k.GetCgroupMount("cpu"); mnt != nil {
+		cgroupfs.UpdateCPUDefaults(mnt.Fs, cgroupfsCPUDefaults(rawQuota, rawPeriod))
+	}
+	l.cpuQuota, l.cpuPeriod = rawQuota, rawPeriod
+}
+
+// +checklocks:l.mu
+func (l *Loader) raiseCPUCountLocked() error {
+	if l.raisedCPUs == 0 {
+		return nil
+	}
+	if err := l.k.RaiseApplicationCores(uint(l.raisedCPUs)); err != nil {
+		return err
+	}
+	l.updateCgroupCPUDefaultsLocked(l.cpuQuota, l.cpuPeriod)
+	return nil
+}
+
 func cgroupfsMemoryDefaults(memoryLimit uint64) map[string]int64 {
 	if memoryLimit == 0 {
 		return nil

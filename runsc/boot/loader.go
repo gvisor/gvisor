@@ -268,6 +268,12 @@ type Loader struct {
 	cpuQuota  int64
 	cpuPeriod int64
 
+	// raisedCPUs is the highest count from RaiseCPUCount, kept so that a
+	// kernel loaded by a later restore gets it too.
+	//
+	// +checklocks:mu
+	raisedCPUs int32
+
 	// lifecycleCPUs are the CPUs that checkpoint and restore can use.
 	lifecycleCPUs lifecycleCPUs
 
@@ -1786,6 +1792,9 @@ func (l *Loader) run() error {
 		// A restored sandbox releases its startup heap once the restore is
 		// complete, in containerManager.onRestoreDone.
 		l.state = restoringStarted
+		if err := l.raiseCPUCountLocked(); err != nil {
+			log.Warningf("Raising the restored kernel's CPU count: %v", err)
+		}
 	default:
 		panic(fmt.Sprintf("state=%s in Loader.run() should be impossible", l.state))
 	}

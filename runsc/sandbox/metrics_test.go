@@ -44,6 +44,8 @@ type containerManager struct {
 	requests atomic.Int64
 
 	setNetwork func(*sentryapi.CreateLinksAndRoutesArgs) error
+
+	raiseCPUCount func(*sentryapi.RaiseCPUCountArgs) error
 }
 
 func (cm *containerManager) GetSavings(_ *struct{}, savings *sentryapi.Savings) error {
