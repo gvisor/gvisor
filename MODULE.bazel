@@ -1382,3 +1382,11 @@ go_deps.gazelle_override(
     ],
     path = "k8s.io/apimachinery",
 )
+
+nvidia_driver_sources = use_repo_rule("//tools/nvidia_driver_differ:driver_sources.bzl", "nvidia_driver_sources")
+
+nvidia_driver_sources(
+    name = "nvidia_driver_sources",
+    dev_dependency = True,
+    url = "https://github.com/NVIDIA/open-gpu-kernel-modules",
+)

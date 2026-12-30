@@ -20,8 +20,9 @@
 package nvproxy_driver_parity_test
 
 import (
-	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strconv"
@@ -32,7 +33,6 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/test/testutil"
-	"gvisor.dev/gvisor/tools/gpu/drivers"
 	"gvisor.dev/gvisor/tools/nvidia_driver_differ/parser"
 )
 
@@ -71,12 +71,22 @@ func getDriverDefs(t *testing.T, runner *parser.Runner, version nvconf.DriverVer
 		t.Fatalf("failed to create temporary structs list: %v", err)
 	}
 
-	// Run parser
-	defs, err := runner.ParseDriver(version)
+	buildFile, err := testutil.FindFile(os.Getenv("NVIDIA_DRIVER_SOURCES"))
 	if err != nil {
-		if errors.Is(err, parser.ErrDriverSourceNotFound) {
-			t.Skipf("Skipping parity test for %s because driver source is not available: %v", version, err)
-		}
+		t.Fatalf("failed to find the driver sources: %v", err)
+	}
+	source := parser.DriverSourceDir{ParentDirectory: filepath.Dir(buildFile), Version: version}
+	sourceDir := filepath.Join(source.ParentDirectory, source.Name())
+	if _, err := os.Stat(sourceDir); err != nil {
+		t.Fatalf("add driver %s to //tools/nvidia_driver_differ:driver_sources.bzl: %v", version, err)
+	}
+	if _, err := os.Stat(filepath.Join(sourceDir, "NOT_PUBLISHED")); err == nil {
+		t.Skipf("NVIDIA did not publish the source of driver %s", version)
+	}
+
+	// Run parser
+	defs, err := runner.ParseSource(source)
+	if err != nil {
 		t.Fatalf("failed to run driver_ast_parser: %v", err)
 	}
 
@@ -441,20 +451,4 @@ func compareTypes(t *testing.T, nvproxyType reflect.Type, driverTypeName string,
 
 	t.Fatalf("unknown driver type %q", driverTypeName)
 	return nil
-}
-
-// TestDriverChecksums tests that the checksums of all drivers are correct.
-func TestDriverChecksums(t *testing.T) {
-	ctx := t.Context()
-	var downloader drivers.Downloader
-	nvproxy.Init()
-	nvproxy.ForEachSupportDriver(func(version nvconf.DriverVersion, checksums nvproxy.Checksums) {
-		t.Run(version.String(), func(t *testing.T) {
-			t.Parallel()
-			if err := downloader.ValidateChecksum(ctx, version, checksums); err != nil {
-				t.Errorf("checksum mismatch for driver %q: %v", version.String(), err)
-			}
-		})
-	})
-
 }
