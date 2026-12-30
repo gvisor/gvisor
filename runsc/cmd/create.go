@@ -119,6 +119,11 @@ func (c *Create) SetFlags(f *flag.FlagSet) {
 	f.Var(&c.fsRestoreImagePaths, "fs-restore-image-path", "path to filesystem checkpoint (<dir> or <dir>/<prefix>) to restore (can be repeated; combining bundles from different checkpoints is only supported for create/run, not restore)")
 	f.BoolVar(&c.fsRestoreDirect, "fs-restore-direct", false, "open files in fs-restore-image-path with O_DIRECT")
 	f.BoolVar(&c.noRootContainer, "no-root-container", false, "create a sandbox with no root container; the bundle spec describes only the sandbox and containers are added later as subcontainers")
+
+	// Unimplemented flags necessary for compatibility with podman build.
+
+	var nnk bool
+	f.BoolVar(&nnk, "no-new-keyring", false, "ignored")
 }
 
 // passFiles takes ownership of the descriptors supplied by --pass-fd. The
