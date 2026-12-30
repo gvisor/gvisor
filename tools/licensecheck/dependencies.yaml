@@ -1162,6 +1162,18 @@
   commit: 55f93686c01528224f448c19128836e7df245f72
   sha256: b8cb0ef2dd7f57f18933997c9934bb1fa962594f701cd5a8d3c2c80541559372
   license: MIT
+- dependency: node_linux_amd64
+  version: https://nodejs.org/dist/v22.2.0/node-v22.2.0-linux-x64.tar.xz
+  retrieved: "2026-12-26"
+  commit: d57af10d1be390f4e33e6efe596133de9da36c86
+  sha256: 3544eee9cb1414d6e9003efd56bc807ffb0f4445d2fc383e1df04c3e5e72c91b
+  license: LicenseRef-Node-22.2.0
+- dependency: node_source
+  version: https://nodejs.org/dist/v22.2.0/node-v22.2.0.tar.gz
+  retrieved: "2026-12-26"
+  commit: d57af10d1be390f4e33e6efe596133de9da36c86
+  sha256: 2210ce0a40aa6aec3cc118228fdad6536607002319b1fde24260d179118c1055
+  license: LicenseRef-Node-22.2.0
 - dependency: platforms
   version: https://github.com/bazelbuild/platforms/releases/download/1.1.0/platforms-1.1.0.tar.gz
   retrieved: "2026-09-25"
