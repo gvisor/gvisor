@@ -60,9 +60,10 @@ func fdReadVec(fd int, bufs [][]byte, control []byte, peek bool, maxlen int64) (
 	}
 	n := int64(rawN)
 
-	// Copy data back to bufs.
+	// Copy the received data back to bufs. With MSG_TRUNC, n can be larger than
+	// the buffer.
 	if intermediate != nil {
-		copyToMulti(bufs, intermediate)
+		copyToMulti(bufs, intermediate[:min(n, length)])
 	}
 
 	controlTrunc = msg.Flags&unix.MSG_CTRUNC == unix.MSG_CTRUNC
