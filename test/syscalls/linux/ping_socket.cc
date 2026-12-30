@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/icmp6.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -123,6 +125,143 @@ TEST_P(PingSocketPayloadTest, PayloadTooLarge) {
 }
 
 INSTANTIATE_TEST_SUITE_P(IP, PingSocketPayloadTest,
+                         ::testing::Values(AF_INET, AF_INET6));
+
+class PingSocketConnectTest : public ::testing::TestWithParam<int> {
+ protected:
+  void SetUp() override {
+    addr_ = GetParam() == AF_INET ? V4Loopback() : V6Loopback();
+    PosixErrorOr<FileDescriptor> result = PingSocket();
+    if (!result.ok()) {
+      ASSERT_EQ(result.error().errno_value(), EACCES);
+      GTEST_SKIP() << "ping socket not supported";
+    }
+    sock_ = std::move(result).ValueOrDie();
+  }
+
+  static PosixErrorOr<FileDescriptor> PingSocket() {
+    return Socket(GetParam(), SOCK_DGRAM,
+                  GetParam() == AF_INET ? static_cast<int>(IPPROTO_ICMP)
+                                        : static_cast<int>(IPPROTO_ICMPV6));
+  }
+
+  TestAddress addr_{""};
+  FileDescriptor sock_;
+};
+
+// Closing a socket frees its identifier, also if the socket was connected after
+// it was bound.
+TEST_P(PingSocketConnectTest, CloseAfterBindAndConnectFreesIdentifier) {
+  ASSERT_THAT(bind(sock_.get(), AsSockAddr(&addr_.addr), addr_.addr_len),
+              SyscallSucceeds());
+  // The port is the identifier that the socket got.
+  TestAddress bound = addr_;
+  ASSERT_THAT(
+      getsockname(sock_.get(), AsSockAddr(&bound.addr), &bound.addr_len),
+      SyscallSucceeds());
+  ASSERT_THAT(connect(sock_.get(), AsSockAddr(&addr_.addr), addr_.addr_len),
+              SyscallSucceeds());
+  sock_.reset();
+
+  FileDescriptor other = ASSERT_NO_ERRNO_AND_VALUE(PingSocket());
+  // By default, ping sockets can share an identifier.
+  ASSERT_THAT(setsockopt(other.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOff,
+                         sizeof(kSockOptOff)),
+              SyscallSucceeds());
+  EXPECT_THAT(bind(other.get(), AsSockAddr(&bound.addr), bound.addr_len),
+              SyscallSucceeds());
+}
+
+// A socket can connect to the same address again.
+TEST_P(PingSocketConnectTest, ConnectAgain) {
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_THAT(connect(sock_.get(), AsSockAddr(&addr_.addr), addr_.addr_len),
+                SyscallSucceeds());
+  }
+}
+
+// A socket that is bound to all addresses keeps its identifier for all of them
+// when it connects.
+TEST_P(PingSocketConnectTest, ConnectKeepsIdentifierOfAllAddresses) {
+  TestAddress any = GetParam() == AF_INET ? V4Any() : V6Any();
+  ASSERT_THAT(bind(sock_.get(), AsSockAddr(&any.addr), any.addr_len),
+              SyscallSucceeds());
+  // The port is the identifier that the socket got.
+  TestAddress bound = any;
+  ASSERT_THAT(
+      getsockname(sock_.get(), AsSockAddr(&bound.addr), &bound.addr_len),
+      SyscallSucceeds());
+  ASSERT_THAT(connect(sock_.get(), AsSockAddr(&addr_.addr), addr_.addr_len),
+              SyscallSucceeds());
+
+  FileDescriptor other = ASSERT_NO_ERRNO_AND_VALUE(PingSocket());
+  // By default, ping sockets can share an identifier.
+  ASSERT_THAT(setsockopt(other.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOff,
+                         sizeof(kSockOptOff)),
+              SyscallSucceeds());
+  EXPECT_THAT(bind(other.get(), AsSockAddr(&bound.addr), bound.addr_len),
+              SyscallFailsWithErrno(EADDRINUSE));
+}
+
+// By default, a socket can use the identifier of another socket.
+TEST_P(PingSocketConnectTest, ShareIdentifier) {
+  ASSERT_THAT(connect(sock_.get(), AsSockAddr(&addr_.addr), addr_.addr_len),
+              SyscallSucceeds());
+  // The port is the identifier that the socket got.
+  TestAddress bound = addr_;
+  ASSERT_THAT(
+      getsockname(sock_.get(), AsSockAddr(&bound.addr), &bound.addr_len),
+      SyscallSucceeds());
+
+  FileDescriptor second = ASSERT_NO_ERRNO_AND_VALUE(PingSocket());
+  EXPECT_THAT(bind(second.get(), AsSockAddr(&bound.addr), bound.addr_len),
+              SyscallSucceeds());
+
+  FileDescriptor third = ASSERT_NO_ERRNO_AND_VALUE(PingSocket());
+  ASSERT_THAT(setsockopt(third.get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOff,
+                         sizeof(kSockOptOff)),
+              SyscallSucceeds());
+  EXPECT_THAT(bind(third.get(), AsSockAddr(&bound.addr), bound.addr_len),
+              SyscallFailsWithErrno(EADDRINUSE));
+}
+
+// A connected socket can send a request to another address than its peer, and
+// gets the reply.
+TEST_P(PingSocketConnectTest, ReplyFromOtherAddress) {
+  // There is only one loopback address for IPv6.
+  SKIP_IF(GetParam() == AF_INET6);
+  sockaddr_in other = {.sin_family = AF_INET};
+  ASSERT_EQ(inet_pton(AF_INET, "127.0.0.2", &other.sin_addr), 1);
+
+  for (bool bound : {false, true}) {
+    SCOPED_TRACE(bound ? "bound" : "not bound");
+    FileDescriptor sock = ASSERT_NO_ERRNO_AND_VALUE(PingSocket());
+    if (bound) {
+      ASSERT_THAT(bind(sock.get(), AsSockAddr(&addr_.addr), addr_.addr_len),
+                  SyscallSucceeds());
+    }
+    ASSERT_THAT(connect(sock.get(), AsSockAddr(&addr_.addr), addr_.addr_len),
+                SyscallSucceeds());
+
+    icmphdr request = {.type = ICMP_ECHO};
+    ASSERT_THAT(sendto(sock.get(), &request, sizeof(request), 0,
+                       AsSockAddr(&other), sizeof(other)),
+                SyscallSucceedsWithValue(sizeof(request)));
+    pollfd pfd = {sock.get(), POLLIN, 0};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 5000 /* timeout in ms */),
+                SyscallSucceedsWithValue(1));
+    icmphdr reply = {};
+    sockaddr_in from = {};
+    socklen_t from_len = sizeof(from);
+    ASSERT_THAT(recvfrom(sock.get(), &reply, sizeof(reply), 0,
+                         AsSockAddr(&from), &from_len),
+                SyscallSucceedsWithValue(sizeof(reply)));
+    EXPECT_EQ(reply.type, ICMP_ECHOREPLY);
+    EXPECT_EQ(from.sin_addr.s_addr, other.sin_addr.s_addr);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(IP, PingSocketConnectTest,
                          ::testing::Values(AF_INET, AF_INET6));
 
 TEST(PingSocket, ReceiveTOS) {

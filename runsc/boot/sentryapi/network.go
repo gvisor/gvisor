@@ -175,6 +175,11 @@ type CreateLinksAndRoutesArgs struct {
 	// ruleset.
 	NATBlob bool
 
+	// SendListeners indicates that the last file in FilePayload is a socket on
+	// which the sentry tells netgofer which ports the sandbox listens on. See
+	// package listeners.
+	SendListeners bool
+
 	// PauseExternalNetworking indicates whether external networking should be
 	// disabled initially.
 	PauseExternalNetworking bool

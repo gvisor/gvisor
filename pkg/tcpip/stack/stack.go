@@ -149,6 +149,10 @@ type Stack struct {
 	// least one rule on a chain at a network hook.
 	nftablesConfigured atomicbitops.Bool
 
+	// listenerTracker tracks the listening endpoints. It is nil if they are not
+	// tracked.
+	listenerTracker *ListenerTracker `state:"nosave"`
+
 	// restoredEndpoints is a list of endpoints that need to be restored if the
 	// stack is being restored.
 	restoredEndpoints []RestoredEndpoint
@@ -2204,7 +2208,7 @@ func (s *Stack) ClearNeighbors(nicID tcpip.NICID, protocol tcpip.NetworkProtocol
 // delivered to the given endpoint; specifying a nic is optional, but
 // nic-specific IDs have precedence over global ones.
 func (s *Stack) RegisterTransportEndpoint(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
-	return s.demux.registerEndpoint(netProtos, protocol, id, ep, flags, bindToDevice)
+	return s.demux.registerEndpoint(netProtos, protocol, id, ep, flags, bindToDevice, true /* checkSharing */)
 }
 
 // CheckRegisterTransportEndpoint checks if an endpoint can be registered with

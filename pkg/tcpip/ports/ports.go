@@ -34,6 +34,8 @@ var (
 )
 
 // Reservation describes a port reservation.
+//
+// +stateify savable
 type Reservation struct {
 	// Networks is a list of network protocols to which the reservation
 	// applies. Can be IPv4, IPv6, or both.

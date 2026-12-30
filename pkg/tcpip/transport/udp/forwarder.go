@@ -105,15 +105,16 @@ func (r *ForwarderRequest) CreateEndpoint(queue *waiter.Queue) (tcpip.Endpoint, 
 		return nil, err
 	}
 
-	if err := r.stack.RegisterTransportEndpoint([]tcpip.NetworkProtocolNumber{r.pkt.NetworkProtocolNumber}, ProtocolNumber, r.id, ep, ep.portFlags, tcpip.NICID(ep.ops.GetBindToDevice())); err != nil {
+	if err := ep.port.SetForwarded(r.stack, ep, stack.PortRegistration{
+		NetProtos:  []tcpip.NetworkProtocolNumber{r.pkt.NetworkProtocolNumber},
+		TransProto: ProtocolNumber,
+		ID:         r.id,
+		Flags:      ep.portFlags,
+		NIC:        tcpip.NICID(ep.ops.GetBindToDevice()),
+	}); err != nil {
 		ep.closeLocked()
 		return nil, err
 	}
-
-	ep.localPort = r.id.Local.Port()
-	ep.remotePort = r.id.Remote.Port()
-	ep.effectiveNetProtos = []tcpip.NetworkProtocolNumber{r.pkt.NetworkProtocolNumber}
-	ep.boundPortFlags = ep.portFlags
 
 	ep.rcvMu.Lock()
 	ep.rcvReady = true
