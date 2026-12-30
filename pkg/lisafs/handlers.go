@@ -537,6 +537,10 @@ func OpenAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32,
 	if c.opts.Readonly && (accessMode != unix.O_RDONLY || trunc) {
 		return 0, unix.EROFS
 	}
+	if trunc && accessMode != unix.O_WRONLY && accessMode != unix.O_RDWR {
+		// Require write access (rejecting both O_RDONLY and mode 3 / O_ACCMODE).
+		return 0, unix.EINVAL
+	}
 
 	fd, err := c.lookupControlFD(req.FD)
 	if err != nil {
@@ -593,6 +597,12 @@ func OpenCreateAtHandler(c *Connection, comm Communicator, payloadLen uint32) (u
 	if allowedFlags := req.Flags & allowedOpenFlags; allowedFlags != req.Flags {
 		log.Debugf("discarding open flags that are not allowed: old open flags = %d, new open flags = %d", req.Flags, allowedFlags)
 		req.Flags = allowedFlags
+	}
+	if req.Flags&unix.O_TRUNC != 0 {
+		if accessMode := req.Flags & unix.O_ACCMODE; accessMode != unix.O_WRONLY && accessMode != unix.O_RDWR {
+			// Require write access (rejecting both O_RDONLY and mode 3 / O_ACCMODE).
+			return 0, unix.EINVAL
+		}
 	}
 
 	name := string(req.Name)

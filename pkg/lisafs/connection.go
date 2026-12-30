@@ -150,6 +150,11 @@ func (c *Connection) Impl() ConnectionImpl {
 	return c.impl
 }
 
+// Readonly reports whether this connection is read-only.
+func (c *Connection) Readonly() bool {
+	return c.opts.Readonly
+}
+
 // Run defines the lifecycle of a connection.
 //
 // +checklocksexclude:c.channelsMu

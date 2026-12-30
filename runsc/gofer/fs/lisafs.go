@@ -1381,6 +1381,27 @@ func (fd *openFDLisa) Stat() (lisafs.Statx, error) {
 
 // Sync implements lisafs.OpenFDImpl.Sync.
 func (fd *openFDLisa) Sync() error {
+	if cfd := fd.ControlFD().FD(); cfd.Conn().Readonly() {
+		// This connection serves a read-only mount, through which the
+		// sandbox cannot have changed a host file. Do not call fsync(2), so
+		// that a gofer whose connections are all read-only does not need it
+		// in its seccomp filter.
+		//
+		// As a result, this does not flush changes that another writer made
+		// to the host file, does not report their writeback errors, and
+		// returns nil where native Linux returns EINVAL on pseudo-filesystems
+		// such as procfs or sysfs. In practice this mainly affects
+		// directories, and regular files whose best-effort host FD donation
+		// failed (e.g. due to an FD limit): otherwise the sandbox calls
+		// fsync(2) directly on the donated host FD.
+		//
+		// Return EINVAL for a file that is not a regular file or a
+		// directory, as fsync(2) does for a file that does not support it.
+		if !cfd.IsRegular() && !cfd.IsDir() {
+			return unix.EINVAL
+		}
+		return nil
+	}
 	return unix.Fsync(fd.hostFD)
 }
 

@@ -422,6 +422,44 @@ func testRegularFileOpen(ctx context.Context, t *testing.T, tester Tester, root 
 	if err := writeFD(ctx, t, roFile, 0, []byte{1, 2, 3}); err != unix.EBADF {
 		t.Errorf("writing to read only FD should generate EBADF, but got %v", err)
 	}
+
+	// O_TRUNC without write access must be rejected with EINVAL.
+	for _, flags := range []uint32{unix.O_RDONLY | unix.O_TRUNC, unix.O_ACCMODE | unix.O_TRUNC} {
+		if _, _, err := controlFile.OpenAt(ctx, flags); err != unix.EINVAL {
+			t.Errorf("OpenAt(%#x) = %v, want EINVAL", flags, err)
+		}
+		if _, _, _, err := root.OpenCreateAt(ctx, "badTrunc", flags, 0644, lisafs.UID(unix.Getuid()), lisafs.GID(unix.Getgid())); err != unix.EINVAL {
+			t.Errorf("OpenCreateAt(%#x) = %v, want EINVAL", flags, err)
+		}
+	}
+
+	// O_TRUNC with write access truncates existing files and creates new ones.
+	for _, flags := range []uint32{unix.O_WRONLY | unix.O_TRUNC, unix.O_RDWR | unix.O_TRUNC} {
+		if err := writeFD(ctx, t, fd, 0, []byte("hello")); err != nil {
+			t.Fatalf("writeFD failed: %v", err)
+		}
+		truncFile, truncHostFD := openFile(ctx, t, controlFile, flags, true /* isReg */)
+		closeFD(ctx, t, truncFile)
+		if truncHostFD >= 0 {
+			unix.Close(truncHostFD)
+		}
+		var stat lisafs.Statx
+		statTo(ctx, t, controlFile, &stat)
+		if stat.Size != 0 {
+			t.Errorf("file size after OpenAt(%#x) = %d, want 0", flags, stat.Size)
+		}
+
+		ino, createdFDID, createdHostFD, err := root.OpenCreateAt(ctx, fmt.Sprintf("truncCreate-%#x", flags), flags, 0644, lisafs.UID(unix.Getuid()), lisafs.GID(unix.Getgid()))
+		if err != nil {
+			t.Errorf("OpenCreateAt(%#x) failed: %v", flags, err)
+			continue
+		}
+		closeFD(ctx, t, root.Client().NewFD(ino.ControlFD))
+		closeFD(ctx, t, root.Client().NewFD(createdFDID))
+		if createdHostFD >= 0 {
+			unix.Close(createdHostFD)
+		}
+	}
 }
 
 func testSetStat(ctx context.Context, t *testing.T, tester Tester, root lisafs.ClientFD) {
