@@ -47,6 +47,7 @@ type socketOperations struct {
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.LockFD
 	socket.SendReceiveTimeout
+	socket.SocketCookie
 
 	family   int
 	skType   linux.SockType

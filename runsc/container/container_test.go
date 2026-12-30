@@ -5524,6 +5524,86 @@ func TestFDPassingExec(t *testing.T) {
 	}
 }
 
+// TestSocketCookieImportedFD checks that SO_COOKIE is not supported on Unix
+// sockets imported from the host, including one received twice in a single
+// SCM_RIGHTS message.
+func TestSocketCookieImportedFD(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(pair[0])
+	guestSock := os.NewFile(uintptr(pair[1]), "sock")
+	defer guestSock.Close()
+
+	sent, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(sent[0])
+	defer unix.Close(sent[1])
+	if err := unix.Sendmsg(pair[0], []byte{'a'}, unix.UnixRights(sent[0], sent[0]), nil, 0); err != nil {
+		t.Fatalf("Sendmsg failed: %v", err)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	cont, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("Creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("starting container: %v", err)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ws, err := cont.executeSync(conf, &controlapi.ExecArgs{
+		Argv: []string{app, "socket_cookie", "--recv=2"},
+		FilePayload: controlapi.NewFilePayload(map[int]*os.File{
+			0: guestSock, 1: w, 2: w,
+		}, nil),
+	})
+	w.Close()
+	if err != nil {
+		t.Fatalf("executeSync failed: %v", err)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ws != 0 {
+		t.Fatalf("socket_cookie failed with exit %v: %s", ws, out)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("got %d results, want 3: %s", len(lines), out)
+	}
+	for _, line := range lines {
+		if !strings.HasSuffix(line, ": "+unix.ENOPROTOOPT.Error()) {
+			t.Errorf("got %q, want ENOPROTOOPT", line)
+		}
+	}
+}
+
 // findInPath finds a filename in the PATH environment variable.
 func findInPath(filename string) string {
 	for _, dir := range strings.Split(os.Getenv("PATH"), ":") {

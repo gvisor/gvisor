@@ -426,6 +426,7 @@ type sock struct {
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.LockFD
 	socket.SendReceiveTimeout
+	socket.SocketCookie
 	*waiter.Queue
 
 	family   int

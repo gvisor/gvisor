@@ -85,6 +85,7 @@ type Socket struct {
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.LockFD
 	socket.SendReceiveTimeout
+	socket.SocketCookie
 
 	// ports provides netlink port allocation.
 	ports *port.Manager
