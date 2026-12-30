@@ -53,6 +53,9 @@ type EndpointPort struct {
 	reservation ports.Reservation
 	// registered has no network protocols if the endpoint is not registered.
 	registered PortRegistration
+	// listening is true if the endpoint is a listener while it is registered.
+	listening bool
+	listener  EndpointListener
 }
 
 // ID returns the ID with which the endpoint is registered. After Close, it is the
@@ -110,7 +113,19 @@ func (p *EndpointPort) Set(s *Stack, ep TransportEndpoint, next PortRegistration
 	p.unregister(s, ep)
 	p.reservation = reservation
 	p.registered = next
+	p.updateListener(s)
 	return nil
+}
+
+// SetListening sets whether the endpoint is a listener. It is not one by default.
+func (p *EndpointPort) SetListening(s *Stack, listening bool) {
+	p.listening = listening
+	p.updateListener(s)
+}
+
+// Restore must be called after the endpoint was restored.
+func (p *EndpointPort) Restore(s *Stack) {
+	p.updateListener(s)
 }
 
 // SetForwarded registers ep for a connection to a port that ep doesn't reserve,
@@ -138,6 +153,7 @@ func (p *EndpointPort) Close(s *Stack, ep TransportEndpoint) {
 		s.ReleasePort(p.reservation)
 		p.reservation = ports.Reservation{}
 	}
+	p.SetListening(s, false)
 }
 
 func (p *EndpointPort) unregister(s *Stack, ep TransportEndpoint) {
@@ -145,4 +161,18 @@ func (p *EndpointPort) unregister(s *Stack, ep TransportEndpoint) {
 		s.UnregisterTransportEndpoint(r.NetProtos, r.TransProto, r.ID, ep, r.Flags, r.NIC)
 		p.registered = PortRegistration{ID: r.ID}
 	}
+}
+
+func (p *EndpointPort) updateListener(s *Stack) {
+	var l Listener
+	if r := p.registered; p.listening && len(r.NetProtos) != 0 {
+		l = NewListener(r.TransProto, r.NetProtos, r.NIC, r.ID.Local)
+		if peer := r.ID.Remote.Addr(); peer.IsValid() {
+			// A connected endpoint can be registered for both IP versions, but it
+			// only gets packets from its peer.
+			l.IPv4 = peer.Is4()
+			l.IPv6 = peer.Is6()
+		}
+	}
+	p.listener.Update(s, l)
 }

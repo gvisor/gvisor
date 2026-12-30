@@ -697,6 +697,7 @@ func (e *endpoint) Shutdown(flags tcpip.ShutdownFlags) tcpip.Error {
 
 	if flags&tcpip.ShutdownRead != 0 {
 		e.readShutdown = true
+		e.port.SetListening(e.stack, false)
 
 		e.rcvMu.Lock()
 		wasClosed := e.rcvClosed
@@ -787,11 +788,13 @@ func (e *endpoint) Bind(addr tcpip.FullAddress) tcpip.Error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	err := e.bindLocked(addr)
-	if err != nil {
+	if err := e.bindLocked(addr); err != nil {
 		return err
 	}
-
+	// An endpoint with a port that the application did not choose is a client. A
+	// connected endpoint is a listener, because some servers connect to a client
+	// before they answer it.
+	e.port.SetListening(e.stack, addr.Port != 0)
 	return nil
 }
 

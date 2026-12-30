@@ -435,6 +435,12 @@ func (l *Loader) stopIfKilled() {
 	}
 }
 
+// killSandbox kills all containers and makes the sandbox exit.
+func (l *Loader) killSandbox() {
+	l.k.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
+	l.stopIfKilled()
+}
+
 // execID uniquely identifies a sentry process that is executed in a container.
 type execID struct {
 	cid string
@@ -1120,8 +1126,9 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 		eps.Stack.SetNFTables(nftables.NewNFTables(eps.Stack, eps.Stack.Clock(), eps.Stack.SecureRNG()))
 	}
 	n := &Network{
-		Stack:  eps.Stack,
-		Kernel: l.k,
+		Stack:       eps.Stack,
+		Kernel:      l.k,
+		killSandbox: l.killSandbox,
 	}
 	if err := n.CreateLinksAndRoutes(networkArgs, nil); err != nil {
 		return err

@@ -149,6 +149,10 @@ type Stack struct {
 	// least one rule on a chain at a network hook.
 	nftablesConfigured atomicbitops.Bool
 
+	// listenerTracker tracks the listening endpoints. It is nil if they are not
+	// tracked.
+	listenerTracker *ListenerTracker `state:"nosave"`
+
 	// restoredEndpoints is a list of endpoints that need to be restored if the
 	// stack is being restored.
 	restoredEndpoints []RestoredEndpoint

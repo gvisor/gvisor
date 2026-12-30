@@ -22,6 +22,7 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/gomaxprocs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -46,6 +47,9 @@ import (
 type Network struct {
 	Stack  *stack.Stack
 	Kernel *kernel.Kernel
+
+	// killSandbox kills all containers and makes the sandbox exit.
+	killSandbox func()
 
 	// PluginStack is a third-party network stack to use in place of
 	// netstack when non-nil.
@@ -121,8 +125,11 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 	if args.NATBlob {
 		wantFDs++
 	}
+	if args.SendListeners {
+		wantFDs++
+	}
 	if got := len(args.FilePayload.Files); got != wantFDs {
-		return fmt.Errorf("args.FilePayload.Files has %d FDs but we need %d entries based on FDBasedLinks, XDPLinks, and PCAP", got, wantFDs)
+		return fmt.Errorf("args.FilePayload.Files has %d FDs but we need %d entries based on FDBasedLinks, XDPLinks, PCAP, NATBlob, and SendListeners", got, wantFDs)
 	}
 
 	nicids := make(map[string]tcpip.NICID)
@@ -186,6 +193,23 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 			}
 			mac := tcpip.LinkAddress(link.LinkAddress)
 
+			var closedFunc func(tcpip.Error)
+			// Until the stack has the link, nothing calls closedFunc.
+			var cu cleanup.Cleanup
+			defer cu.Clean()
+			if link.IsProxy && args.SendListeners {
+				fd := int(args.FilePayload.Files[len(args.FilePayload.Files)-1].Fd())
+				stopListenerUpdates, err := n.startListenerUpdates(fd, nicID)
+				if err != nil {
+					return err
+				}
+				cu.Add(stopListenerUpdates)
+				closedFunc = func(err tcpip.Error) {
+					stopListenerUpdates()
+					n.netgoferClosed(err)
+				}
+			}
+
 			linkEP, err := fdbased.New(&fdbased.Options{
 				FDs:                  FDs,
 				MTU:                  uint32(link.MTU),
@@ -200,6 +224,7 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 				ProcessorsPerChannel: link.ProcessorsPerChannel,
 				IsPacketSocket:       link.IsPacket,
 				PreConfigured:        link.PreConfigured,
+				ClosedFunc:           closedFunc,
 			})
 			if err != nil {
 				return err
@@ -247,6 +272,7 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 			if err := n.createNICWithAddrs(nicID, linkEP, opts, link.Addresses); err != nil {
 				return err
 			}
+			cu.Release()
 
 			// Collect the routes from this link.
 			for _, r := range link.Routes {
