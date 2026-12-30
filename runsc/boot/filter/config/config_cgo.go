@@ -21,6 +21,8 @@ import (
 
 func cgoFilters() seccomp.SyscallRules {
 	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+		// musl malloc grows its metadata area with brk.
+		unix.SYS_BRK: seccomp.MatchAll{},
 		// musl pthread_create uses legacy clone with TID pointers, unlike the
 		// Go runtime's clone call. Keep this exact thread-only flag set in
 		// the cgo policy; it cannot create a process or a new namespace.
@@ -35,47 +37,5 @@ func cgoFilters() seccomp.SyscallRules {
 			seccomp.AnyValue{}, // child_tid (amd64), tls (arm64)
 			seccomp.AnyValue{}, // tls (amd64), child_tid (arm64)
 		},
-		unix.SYS_GETTIMEOFDAY: seccomp.MatchAll{},
-		unix.SYS_MADVISE:      seccomp.MatchAll{},
-		unix.SYS_MMAP: seccomp.Or{
-			seccomp.PerArg{
-				seccomp.AnyValue{},
-				seccomp.AnyValue{},
-				seccomp.AnyValue{},
-				seccomp.EqualTo(unix.MAP_PRIVATE),
-			},
-			seccomp.PerArg{
-				seccomp.AnyValue{},
-				seccomp.AnyValue{},
-				seccomp.AnyValue{},
-				seccomp.EqualTo(
-					unix.MAP_PRIVATE |
-						unix.MAP_ANONYMOUS |
-						unix.MAP_NORESERVE),
-			},
-			seccomp.PerArg{
-				seccomp.AnyValue{},
-				seccomp.AnyValue{},
-				seccomp.AnyValue{},
-				seccomp.EqualTo(
-					unix.MAP_PRIVATE |
-						unix.MAP_ANONYMOUS |
-						unix.MAP_STACK),
-			},
-		},
-		unix.SYS_MPROTECT: seccomp.MatchAll{},
-		// The following three syscalls are needed for now since
-		// clone3() will be invoked by _cgo_sys_thread_start if cgo is
-		// imported during compiling the binary.
-		// However, clone3() is a wide API which should not be opened; but
-		// since the secomp filter we use now does not have a way to return
-		// a custom error code (e.g. ENOSYS), currently we have to open up
-		// these three syscalls.
-		// TODO(eperot): remove this syscall seccomp rule
-		unix.SYS_SET_ROBUST_LIST: seccomp.MatchAll{},
-		// TODO(eperot): remove this syscall seccomp rule
-		unix.SYS_CLONE3: seccomp.MatchAll{},
-		// TODO(eperot): remove this syscall seccomp rule
-		unix.SYS_RSEQ: seccomp.MatchAll{},
 	})
 }

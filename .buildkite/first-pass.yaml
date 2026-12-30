@@ -32,8 +32,6 @@ steps:
     command: make smoke-tests
   - retry: *retry_settings
     <<: *source_test
-    env:
-      GLIBC_TUNABLES: glibc.pthread.rseq=0
     label: ":fire: Smoke race tests"
     timeout_in_minutes: 40
     command: make smoke-race-tests

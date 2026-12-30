@@ -17,12 +17,15 @@ package filter
 
 import (
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/seccomp"
 )
 
 // CgoFilters returns additional syscall rules required when CGO is enabled.
 func CgoFilters() seccomp.SyscallRules {
 	return seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
+		// musl malloc grows its metadata area with brk.
+		unix.SYS_BRK: seccomp.MatchAll{},
 		// musl pthread_create uses legacy clone with TID pointers, unlike the
 		// Go runtime's clone call. Keep this exact thread-only flag set in
 		// the cgo policy; it cannot create a process or a new namespace.
@@ -37,34 +40,21 @@ func CgoFilters() seccomp.SyscallRules {
 			seccomp.AnyValue{}, // child_tid (amd64), tls (arm64)
 			seccomp.AnyValue{}, // tls (amd64), child_tid (arm64)
 		},
-		unix.SYS_GETTIMEOFDAY: seccomp.MatchAll{},
-		unix.SYS_MADVISE:      seccomp.MatchAll{},
-		unix.SYS_MMAP: seccomp.Or{
-			seccomp.PerArg{
-				seccomp.AnyValue{},
-				seccomp.AnyValue{},
-				seccomp.EqualTo(unix.PROT_NONE),
-				seccomp.EqualTo(
-					unix.MAP_PRIVATE |
-						unix.MAP_ANONYMOUS |
-						unix.MAP_NORESERVE),
-			},
-			seccomp.PerArg{
-				seccomp.AnyValue{},
-				seccomp.AnyValue{},
-				seccomp.AnyValue{},
-				seccomp.EqualTo(
-					unix.MAP_PRIVATE |
-						unix.MAP_ANONYMOUS |
-						unix.MAP_STACK),
-			},
+		// The locks of musl wait and wake without the uaddr2 argument, whose
+		// register then has any value. The lock of its thread list uses a
+		// non-private futex.
+		unix.SYS_FUTEX: seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.BitsAllowlist(
+				linux.FUTEX_WAIT | linux.FUTEX_WAKE | linux.FUTEX_PRIVATE_FLAG,
+			),
 		},
-		unix.SYS_MPROTECT: seccomp.MatchAll{},
-		// TODO(eperot): remove this syscall seccomp rule
-		unix.SYS_SET_ROBUST_LIST: seccomp.MatchAll{},
-		// TODO(eperot): remove this syscall seccomp rule
-		unix.SYS_CLONE3: seccomp.MatchAll{},
-		// TODO(eperot): remove this syscall seccomp rule
-		unix.SYS_RSEQ: seccomp.MatchAll{},
+		// musl pthread_create maps a stack with PROT_NONE, then makes all of it
+		// except the guard page accessible.
+		unix.SYS_MPROTECT: seccomp.PerArg{
+			seccomp.AnyValue{},
+			seccomp.AnyValue{},
+			seccomp.EqualTo(unix.PROT_READ | unix.PROT_WRITE),
+		},
 	})
 }

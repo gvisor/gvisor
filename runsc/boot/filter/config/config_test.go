@@ -469,7 +469,7 @@ func TestDeviceGoferOpen(t *testing.T) {
 	}
 }
 
-// TestBaseRules verifies base Sentry rules and base cgo-Sentry rules.
+// TestBaseRules verifies the base Sentry rules, which are the same with cgo.
 func TestBaseRules(t *testing.T) {
 	if isInstrumentationEnabled() {
 		t.Skip("instrumentation filters allow more")
@@ -487,34 +487,34 @@ func TestBaseRules(t *testing.T) {
 		sysno   uintptr
 		args    [6]uint64
 		allowed bool
-		// cgoAllowed is true if a Sentry with cgo can make the syscall.
-		cgoAllowed bool
 	}{
-		{"accept4 on the control server", unix.SYS_ACCEPT4, [6]uint64{controllerFD, ptr, ptr, 0}, true, true},
-		{"accept4 with SOCK_CLOEXEC", unix.SYS_ACCEPT4, [6]uint64{controllerFD, ptr, ptr, unix.SOCK_CLOEXEC}, false, false},
-		{"accept4 on another FD", unix.SYS_ACCEPT4, [6]uint64{fd, ptr, ptr, 0}, false, false},
-		{"listen", unix.SYS_LISTEN, [6]uint64{controllerFD, 16}, false, false},
-		{"getsockopt SO_PEERCRED", unix.SYS_GETSOCKOPT, [6]uint64{fd, unix.SOL_SOCKET, unix.SO_PEERCRED}, false, false},
-		{"getsockopt SO_ERROR", unix.SYS_GETSOCKOPT, [6]uint64{fd, unix.SOL_SOCKET, unix.SO_ERROR}, false, false},
-		{"getsockopt SO_TYPE", unix.SYS_GETSOCKOPT, [6]uint64{fd, unix.SOL_SOCKET, unix.SO_TYPE}, true, true},
-		{"gettimeofday", unix.SYS_GETTIMEOFDAY, [6]uint64{ptr, 0}, false, true},
-		{"mmap MAP_SHARED", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ, unix.MAP_SHARED, fd, 0}, true, true},
-		{"mmap MAP_PRIVATE|MAP_ANONYMOUS", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS, noFD, 0}, true, true},
-		{"mmap MAP_PRIVATE of a file", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ, unix.MAP_PRIVATE, fd, 0}, false, true},
-		{"mmap MAP_STACK", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS | unix.MAP_STACK, noFD, 0}, false, true},
-		{"mmap MAP_NORESERVE", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS | unix.MAP_NORESERVE, noFD, 0}, false, true},
-		{"mprotect PROT_READ|PROT_WRITE", unix.SYS_MPROTECT, [6]uint64{ptr, 4096, unix.PROT_READ | unix.PROT_WRITE}, true, true},
-		{"mprotect PROT_READ", unix.SYS_MPROTECT, [6]uint64{ptr, 4096, unix.PROT_READ}, false, true},
-		{"statx by FD", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, ptr}, true, true},
-		{"statx by FD with a sync type", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_EMPTY_PATH | unix.AT_STATX_FORCE_SYNC, unix.STATX_BASIC_STATS, ptr}, true, true},
-		{"statx by FD with AT_SYMLINK_NOFOLLOW", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_EMPTY_PATH | unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BASIC_STATS, ptr}, false, false},
-		{"tee", unix.SYS_TEE, [6]uint64{fd, fd, 1, unix.SPLICE_F_NONBLOCK}, false, false},
+		{"accept4 on the control server", unix.SYS_ACCEPT4, [6]uint64{controllerFD, ptr, ptr, 0}, true},
+		{"accept4 with SOCK_CLOEXEC", unix.SYS_ACCEPT4, [6]uint64{controllerFD, ptr, ptr, unix.SOCK_CLOEXEC}, false},
+		{"accept4 on another FD", unix.SYS_ACCEPT4, [6]uint64{fd, ptr, ptr, 0}, false},
+		{"listen", unix.SYS_LISTEN, [6]uint64{controllerFD, 16}, false},
+		{"getsockopt SO_PEERCRED", unix.SYS_GETSOCKOPT, [6]uint64{fd, unix.SOL_SOCKET, unix.SO_PEERCRED}, false},
+		{"getsockopt SO_ERROR", unix.SYS_GETSOCKOPT, [6]uint64{fd, unix.SOL_SOCKET, unix.SO_ERROR}, false},
+		{"getsockopt SO_TYPE", unix.SYS_GETSOCKOPT, [6]uint64{fd, unix.SOL_SOCKET, unix.SO_TYPE}, true},
+		{"gettimeofday", unix.SYS_GETTIMEOFDAY, [6]uint64{ptr, 0}, false},
+		{"madvise MADV_DONTNEED", unix.SYS_MADVISE, [6]uint64{ptr, 4096, unix.MADV_DONTNEED}, true},
+		{"madvise MADV_REMOVE", unix.SYS_MADVISE, [6]uint64{ptr, 4096, unix.MADV_REMOVE}, false},
+		{"mmap MAP_SHARED", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ, unix.MAP_SHARED, fd, 0}, true},
+		{"mmap MAP_PRIVATE|MAP_ANONYMOUS", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS, noFD, 0}, true},
+		{"mmap MAP_PRIVATE of a file", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ, unix.MAP_PRIVATE, fd, 0}, false},
+		{"mmap MAP_STACK", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS | unix.MAP_STACK, noFD, 0}, false},
+		{"mmap MAP_NORESERVE", unix.SYS_MMAP, [6]uint64{0, 4096, unix.PROT_READ | unix.PROT_WRITE, unix.MAP_PRIVATE | unix.MAP_ANONYMOUS | unix.MAP_NORESERVE, noFD, 0}, false},
+		{"mprotect PROT_READ|PROT_WRITE", unix.SYS_MPROTECT, [6]uint64{ptr, 4096, unix.PROT_READ | unix.PROT_WRITE}, true},
+		{"mprotect PROT_READ", unix.SYS_MPROTECT, [6]uint64{ptr, 4096, unix.PROT_READ}, false},
+		{"statx by FD", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, ptr}, true},
+		{"statx by FD with a sync type", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_EMPTY_PATH | unix.AT_STATX_FORCE_SYNC, unix.STATX_BASIC_STATS, ptr}, true},
+		{"statx by FD with AT_SYMLINK_NOFOLLOW", unix.SYS_STATX, [6]uint64{fd, ptr, unix.AT_EMPTY_PATH | unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BASIC_STATS, ptr}, false},
+		{"tee", unix.SYS_TEE, [6]uint64{fd, fd, 1, unix.SPLICE_F_NONBLOCK}, false},
 	} {
 		if allowed := filterAllows(t, base, tc.sysno, tc.args); allowed != tc.allowed {
 			t.Errorf("%s: allowed=%t, want %t", tc.name, allowed, tc.allowed)
 		}
-		if allowed := filterAllows(t, cgo, tc.sysno, tc.args); allowed != tc.cgoAllowed {
-			t.Errorf("%s with cgo: allowed=%t, want %t", tc.name, allowed, tc.cgoAllowed)
+		if allowed := filterAllows(t, cgo, tc.sysno, tc.args); allowed != tc.allowed {
+			t.Errorf("%s with cgo: allowed=%t, want %t", tc.name, allowed, tc.allowed)
 		}
 	}
 }

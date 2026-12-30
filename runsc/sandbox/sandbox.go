@@ -1175,11 +1175,7 @@ func checkNotDirectories(files []*os.File) error {
 	return nil
 }
 
-type sandboxProcessEnvOptions struct {
-	sentryUsesCgo bool
-}
-
-func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []string {
+func sandboxProcessEnv(conf *config.Config) []string {
 	var env []string
 	if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
 		// --TESTONLY-unsafe-nonroot is set, so keep env, except `GOMAXPROCS`.
@@ -1193,14 +1189,7 @@ func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []str
 			env = append(env, "TMPDIR="+tmpDir)
 		}
 	}
-	env = gvisorbinaries.WithEnforceRelease(env)
-	if opts.sentryUsesCgo {
-		// Platforms that use stub processes are not compatible with
-		// the glibc rseq, because they unmap everything from a process
-		// address space.
-		env = append(env, "GLIBC_TUNABLES=glibc.pthread.rseq=0")
-	}
-	return env
+	return gvisorbinaries.WithEnforceRelease(env)
 }
 
 // sentryGODEBUG returns the GODEBUG settings for the sandbox process.
@@ -1328,16 +1317,6 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	lfOpts.Command = "boot" // Revert command to "boot".
 
 	sentryBin := sentryBinary(conf)
-	// runsc cannot tell whether the Sentry sidecar uses cgo, so assume it
-	// does if runsc does: race builds pair a race runsc with a race Sentry.
-	// Caveats: a cgo runsc booting a pure Sentry (e.g. a cgo test binary)
-	// sets GLIBC_TUNABLES needlessly, which is harmless. A pure runsc
-	// booting a cgo Sentry other than the plugin stack does not set it,
-	// so that Sentry's stubs would crash; no build pairs them today.
-	sentryUsesCgo := config.CgoEnabled
-	if conf.Network == config.NetworkPlugin {
-		sentryUsesCgo = true
-	}
 	bootBinPath, err := sentryBin.Path()
 	if err != nil {
 		return fmt.Errorf("sidecar %q not usable: %w", sentryBin.Name, err)
@@ -1383,9 +1362,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		cmd.Args = append(cmd.Args, "--no-root-container")
 	}
 
-	cmd.Env = sandboxProcessEnv(conf, sandboxProcessEnvOptions{
-		sentryUsesCgo: sentryUsesCgo,
-	})
+	cmd.Env = sandboxProcessEnv(conf)
 
 	// If there is a gofer, sends all socket ends to the sandbox.
 	donations.DonateAndClose("io-fds", args.IOFiles...)
