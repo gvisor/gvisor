@@ -311,11 +311,12 @@ constexpr absl::Duration kTimerSlack = absl::Milliseconds(500);
 TEST(IntervalTimerTest, IsInitiallyStopped) {
   struct sigevent sev = {};
   sev.sigev_notify = SIGEV_NONE;
-  const auto timer =
-      ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(CLOCK_MONOTONIC, sev));
-  const struct itimerspec its = ASSERT_NO_ERRNO_AND_VALUE(timer.Get());
-  EXPECT_EQ(0, its.it_value.tv_sec);
-  EXPECT_EQ(0, its.it_value.tv_nsec);
+  for (clockid_t clock : {CLOCK_MONOTONIC, CLOCK_TAI}) {
+    const auto timer = ASSERT_NO_ERRNO_AND_VALUE(TimerCreate(clock, sev));
+    const struct itimerspec its = ASSERT_NO_ERRNO_AND_VALUE(timer.Get());
+    EXPECT_EQ(0, its.it_value.tv_sec);
+    EXPECT_EQ(0, its.it_value.tv_nsec);
+  }
 }
 
 // Kernel can create multiple timers without issue.

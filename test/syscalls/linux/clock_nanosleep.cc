@@ -192,7 +192,8 @@ TEST_P(WallClockNanosleepTest, SleepUntil) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Sleepers, WallClockNanosleepTest,
-                         ::testing::Values(CLOCK_REALTIME, CLOCK_MONOTONIC));
+                         ::testing::Values(CLOCK_REALTIME, CLOCK_MONOTONIC,
+                                           CLOCK_TAI));
 
 struct RelativeNanosleepParam {
   // The clock to sleep on.
@@ -207,8 +208,8 @@ class RelativeNanosleepTest
 
 // A relative sleep lasts for at least the requested duration, even if the
 // sandbox is checkpointed and restored during the sleep. Relative
-// CLOCK_REALTIME sleeps measure their duration with CLOCK_MONOTONIC, so that
-// changes to the realtime clock do not affect them.
+// CLOCK_REALTIME and CLOCK_TAI sleeps use CLOCK_MONOTONIC so that changes to
+// the realtime clock do not affect them.
 TEST_P(RelativeNanosleepTest, SleepsRequestedDurationAcrossSave) {
   constexpr absl::Duration kSleepDuration = absl::Seconds(2);
   const RelativeNanosleepParam param = GetParam();
@@ -234,12 +235,15 @@ TEST_P(RelativeNanosleepTest, SleepsRequestedDurationAcrossSave) {
 INSTANTIATE_TEST_SUITE_P(
     Sleepers, RelativeNanosleepTest,
     ::testing::Values(RelativeNanosleepParam{CLOCK_REALTIME, CLOCK_MONOTONIC},
+                      RelativeNanosleepParam{CLOCK_TAI, CLOCK_MONOTONIC},
                       RelativeNanosleepParam{CLOCK_MONOTONIC, CLOCK_MONOTONIC},
                       RelativeNanosleepParam{CLOCK_BOOTTIME, CLOCK_BOOTTIME}),
     [](const ::testing::TestParamInfo<RelativeNanosleepParam>& info) {
       switch (info.param.sleep_clock) {
         case CLOCK_REALTIME:
           return "CLOCK_REALTIME";
+        case CLOCK_TAI:
+          return "CLOCK_TAI";
         case CLOCK_MONOTONIC:
           return "CLOCK_MONOTONIC";
         case CLOCK_BOOTTIME:
