@@ -466,3 +466,30 @@ func BenchmarkFrontendIoctlHandle(b *testing.B) {
 		}
 	})
 }
+
+func TestApplicationMMUVMForGPUs(t *testing.T) {
+	v580 := nvconf.NewDriverVersion(580, 196, 7)
+	for _, tc := range []struct {
+		name    string
+		ats     map[uint32]bool
+		version nvconf.DriverVersion
+		want    bool
+		wantErr bool
+	}{
+		{name: "no GPUs", version: v580},
+		{name: "no ATS GPU", ats: map[uint32]bool{0: false, 1: false}, version: v580},
+		{name: "one ATS GPU", ats: map[uint32]bool{0: false, 1: true}, version: v580, want: true},
+		{name: "ATS GPU on old driver", ats: map[uint32]bool{0: true}, version: nvconf.NewDriverVersion(535, 288, 1), wantErr: true},
+		{name: "no ATS GPU on old driver", ats: map[uint32]bool{0: false}, version: nvconf.NewDriverVersion(535, 288, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := applicationMMUVMForGPUs(tc.ats, tc.version)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("applicationMMUVMForGPUs() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Errorf("applicationMMUVMForGPUs() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

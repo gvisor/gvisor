@@ -19,7 +19,6 @@ import (
 	"runtime"
 
 	"golang.org/x/sys/unix"
-	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/devutil"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -51,16 +50,20 @@ func UseApplicationMMUVM(ctx context.Context, devClient *devutil.GoferClient, mi
 		// The driver requires these FDs to stay open during device allocation.
 		defer unix.Close(fd)
 	}
-	arches, err := nvconf.GPUArchitectures(ctlFD, minors)
+	ats, err := nvconf.GPUATSCapabilities(ctlFD, minors, driverVersion)
 	if err != nil {
-		return false, fmt.Errorf("nvproxy: query GPU architectures for UVM mode selection: %w", err)
+		return false, fmt.Errorf("nvproxy: query GPU ATS capability for UVM mode selection: %w", err)
 	}
-	return applicationMMUVMForGPUs(arches, driverVersion)
+	return applicationMMUVMForGPUs(ats, driverVersion)
 }
 
-func applicationMMUVMForGPUs(arches map[uint32]nvconf.GPUArchInfo, driverVersion nvconf.DriverVersion) (bool, error) {
-	for _, arch := range arches {
-		if !gpuRequiresApplicationMMUVM(arch) {
+// applicationMMUVMForGPUs selects application-mm UVM if any GPU uses ATS.
+// ATS (Address Translation Services) translates GPU accesses through the
+// application's page tables. UVM can reach those tables only from an FD
+// associated with the application's mm.
+func applicationMMUVMForGPUs(ats map[uint32]bool, driverVersion nvconf.DriverVersion) (bool, error) {
+	for _, capable := range ats {
+		if !capable {
 			continue
 		}
 		// Only the V550 preferred-location handler translates application
@@ -74,28 +77,6 @@ func applicationMMUVMForGPUs(arches map[uint32]nvconf.GPUArchInfo, driverVersion
 		return true, nil
 	}
 	return false, nil
-}
-
-func gpuRequiresApplicationMMUVM(arch nvconf.GPUArchInfo) bool {
-	// Known integrated CPU-GPU compute platforms, starting with GH/GB systems,
-	// use the application's host page tables. Otherwise initialization will not
-	// work due to the GPU requiring ATS.
-	switch arch.Architecture {
-	// Internal identifier: GH200
-	case nvgpu.NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GH100:
-		return arch.Implementation == nvgpu.NV2080_CTRL_MC_ARCH_INFO_IMPLEMENTATION_GH100_SOC
-
-	// Internal identifier: GB200, GB300
-	case nvgpu.NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GB100:
-		return arch.Implementation == nvgpu.NV2080_CTRL_MC_ARCH_INFO_IMPLEMENTATION_GB100 || arch.Implementation == nvgpu.NV2080_CTRL_MC_ARCH_INFO_IMPLEMENTATION_GB110
-
-	// Internal identifier: VR200
-	case nvgpu.NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_GR100:
-		return arch.Implementation == nvgpu.NV2080_CTRL_MC_ARCH_INFO_IMPLEMENTATION_GR100
-
-	default:
-		return false
-	}
 }
 
 // SetContainerUVMMode records a mode selected during device setup. Each UVM FD

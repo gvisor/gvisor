@@ -23,23 +23,18 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 )
 
-// GPUArchInfo identifies a GPU chip, as returned by
-// NV2080_CTRL_CMD_MC_GET_ARCH_INFO.
-type GPUArchInfo struct {
-	Architecture   uint32
-	Implementation uint32
-}
-
-// GPUArchitectures returns the host-reported architecture and implementation
-// for each exposed GPU minor. It allocates a temporary RM client and children
-// on ctlFD, which must be a freshly opened /dev/nvidiactl. The caller must close
-// ctlFD afterward to release these resources, and hold an open host FD for
-// each queried GPU until this function returns. The host driver checks those
-// FDs to authorize device allocation.
-func GPUArchitectures(ctlFD int, minors []uint32) (map[uint32]GPUArchInfo, error) {
+// GPUATSCapabilities reports, by GPU minor, whether the host driver says the
+// GPU is ATS-capable. The UVM driver reads the same value.
+//
+// ctlFD must be a freshly opened /dev/nvidiactl. The caller must close it
+// afterward, which frees the temporary RM client and children allocated here.
+// The caller must also keep a host FD open for each queried GPU until this
+// returns, because the driver checks it before allocating the device.
+func GPUATSCapabilities(ctlFD int, minors []uint32, driverVersion DriverVersion) (map[uint32]bool, error) {
 	if len(minors) == 0 {
 		return nil, nil
 	}
+	listSize := gpuInfoListSize(driverVersion)
 
 	var cards [nvgpu.NV_MAX_DEVICES]nvgpu.IoctlCardInfo
 	if err := hostGPUIoctl(ctlFD, nvgpu.NV_ESC_CARD_INFO, unsafe.Pointer(&cards), unsafe.Sizeof(cards)); err != nil {
@@ -67,14 +62,14 @@ func GPUArchitectures(ctlFD int, minors []uint32) (map[uint32]GPUArchInfo, error
 
 	var root nvgpu.NVOS64_PARAMETERS
 	if err := hostGPUIoctl(ctlFD, nvgpu.NV_ESC_RM_ALLOC, unsafe.Pointer(&root), unsafe.Sizeof(root)); err != nil {
-		return nil, fmt.Errorf("allocate GPU architecture query client: %w", err)
+		return nil, fmt.Errorf("allocate GPU ATS query client: %w", err)
 	}
 	if root.Status != nvgpu.NV_OK {
-		return nil, fmt.Errorf("allocate GPU architecture query client: status=%#x", root.Status)
+		return nil, fmt.Errorf("allocate GPU ATS query client: status=%#x", root.Status)
 	}
 	client := root.HObjectNew
 
-	architectures := make(map[uint32]GPUArchInfo, len(selected))
+	capable := make(map[uint32]bool, len(selected))
 	for i, card := range selected {
 		id := nvgpu.NV0000_CTRL_GPU_GET_ID_INFO_PARAMS{GpuID: card.GPUID}
 		if err := hostGPUControl(ctlFD, client, client, nvgpu.NV0000_CTRL_CMD_GPU_GET_ID_INFO, uintptr(unsafe.Pointer(&id)), unsafe.Sizeof(id)); err != nil {
@@ -90,13 +85,45 @@ func GPUArchitectures(ctlFD int, minors []uint32) (map[uint32]GPUArchInfo, error
 		if err := hostGPUAlloc(ctlFD, client, device, subdevice, nvgpu.NV20_SUBDEVICE_0, uintptr(unsafe.Pointer(&subdeviceParams)), unsafe.Sizeof(subdeviceParams)); err != nil {
 			return nil, fmt.Errorf("allocate GPU minor %d subdevice: %w", card.MinorNumber, err)
 		}
-		var arch nvgpu.NV2080_CTRL_MC_GET_ARCH_INFO_PARAMS
-		if err := hostGPUControl(ctlFD, client, subdevice, nvgpu.NV2080_CTRL_CMD_MC_GET_ARCH_INFO, uintptr(unsafe.Pointer(&arch)), unsafe.Sizeof(arch)); err != nil {
-			return nil, fmt.Errorf("query GPU minor %d architecture: %w", card.MinorNumber, err)
+		var info gpuGetInfoV2Params
+		info.ListSize = 1
+		info.List[0].Index = nvgpu.NV2080_CTRL_GPU_INFO_INDEX_GPU_ATS_CAPABILITY
+		// RM rejects any size but its own sizeof, so size the list for this
+		// driver version.
+		size := unsafe.Offsetof(info.List) + uintptr(listSize)*unsafe.Sizeof(info.List[0])
+		if err := hostGPUControl(ctlFD, client, subdevice, nvgpu.NV2080_CTRL_CMD_GPU_GET_INFO_V2, uintptr(unsafe.Pointer(&info)), size); err != nil {
+			return nil, fmt.Errorf("query GPU minor %d ATS capability: %w", card.MinorNumber, err)
 		}
-		architectures[card.MinorNumber] = GPUArchInfo{Architecture: arch.Architecture, Implementation: arch.Implementation}
+		capable[card.MinorNumber] = info.List[0].Data == nvgpu.NV2080_CTRL_GPU_INFO_INDEX_GPU_ATS_CAPABILITY_YES
 	}
-	return architectures, nil
+	return capable, nil
+}
+
+// gpuGetInfoV2Params is NV2080_CTRL_GPU_GET_INFO_V2_PARAMS with room for the
+// longest list in gpuInfoListSize.
+type gpuGetInfoV2Params struct {
+	ListSize uint32
+	List     [0x49]nvgpu.NV2080_CTRL_GPU_INFO
+}
+
+// gpuInfoListSize returns NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE for a driver
+// version. If a new driver changes the size, add it here, or
+// GPUATSCapabilities fails on that driver.
+func gpuInfoListSize(v DriverVersion) uint32 {
+	switch {
+	case !v.IsGreaterThan(NewDriverVersion(545, 23, 5)):
+		return 0x40
+	case !v.IsGreaterThan(NewDriverVersion(575, 51, 1)):
+		return 0x41
+	case !v.IsGreaterThan(NewDriverVersion(580, 65, 5)):
+		return 0x42
+	case !v.IsGreaterThan(NewDriverVersion(610, 43, 1)):
+		return 0x46
+	case !v.IsGreaterThan(NewDriverVersion(620, 70, 5)):
+		return 0x48
+	default:
+		return 0x49
+	}
 }
 
 func hostGPUIoctl(fd int, nr uint32, params unsafe.Pointer, size uintptr) error {
