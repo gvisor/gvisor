@@ -273,6 +273,31 @@ regarding virtual memory layout](https://github.com/gvisor/gvisor/issues/11436).
 the dma-buf backend of GDRCopy) is not supported on the KVM platform. All other
 nvproxy functionality is supported on the KVM platform.
 
+### PCI Topology {#pci-topology}
+
+Tools such as `nvidia-smi topo -m`, NVML and NCCL compute GPU topology from the
+PCI hierarchy in `/sys`. Containers that use GPUs get a read-only copy of this
+hierarchy for the host's GPUs and NVSwitches bound to the `nvidia` and
+`nvidia-nvswitch` drivers, with the bridges and root complexes above them, as
+in sandboxes with [RDMA support](rdma.md). The copy includes GPUs that are not
+assigned to the container, and leaves out GPUs that are unbound, bound to
+another driver such as VFIO, or not directly under `/sys/devices/pci*`. In a
+sandbox with both RDMA and GPUs, GPU containers without RDMA devices still see
+the sandbox's static PCI topology, without the RDMA classes, driver links, or
+live port files.
+
+-   The sandbox has a single NUMA node. In `local_cpus` and `local_cpulist`,
+    GPUs keep their relative host locality: if the host has n NUMA nodes with
+    CPUs and the sandbox has at least n CPUs, the GPUs on the i-th of these
+    nodes are local to the i-th of n shares of the sandbox CPUs; otherwise
+    (or when the device reports `numa_node` as `-1`), all sandbox CPUs are
+    local.
+-   `runsc` copies the topology when a sandbox with nvproxy starts, and
+    containers restored from a checkpoint keep the copy of the original host.
+    If `runsc` cannot read the topology, the containers get no copy.
+-   Sandboxes with [TPU support](tpu.md) get no copy, unless they also have
+    RDMA support, which brings its own copy.
+
 ### Debugging
 
 There are a few methods to try when debugging GPU workloads. The first step to

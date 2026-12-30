@@ -37,10 +37,10 @@ import (
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/hostsysfs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/metric"
 	"gvisor.dev/gvisor/pkg/prometheus"
-	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -700,14 +700,17 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 
 	linux.SetAFSSyscallPanic(conf.TestOnlyAFSSyscallPanic)
 
-	var rdmaSnap *rdma.Snapshot
-	if specutils.RDMAEnabled(spec, conf) {
-		// Load the RDMA sysfs snapshot serialized by the chroot stage.
+	var hostSysfs *hostsysfs.Snapshot
+	if !conf.TestOnlyAllowRunAsCurrentUserWithoutChroot && specutils.HostSysfsEnabled(spec, conf) {
+		// Load the host sysfs snapshot serialized by the chroot stage.
 		var err error
-		if rdmaSnap, err = rdma.Load(rdma.Path); err != nil {
-			util.Fatalf("loading RDMA sysfs snapshot: %v", err)
+		if hostSysfs, err = hostsysfs.Load(hostsysfs.Path); err != nil {
+			if specutils.RDMAEnabled(spec, conf) {
+				util.Fatalf("loading host sysfs snapshot: %v", err)
+			}
+			log.Warningf("Not exposing host PCI topology in sysfs: %v", err)
 		}
-		timer.Reached("RDMA snapshot loaded")
+		timer.Reached("host sysfs snapshot loaded")
 	}
 
 	// Create the loader.
@@ -732,7 +735,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		CPUPeriod:           b.cpuPeriod,
 		TotalMem:            b.totalMem,
 		UserLogFD:           b.userLogFD,
-		RDMASysfs:           rdmaSnap,
+		HostSysfs:           hostSysfs,
 		ProductName:         b.productName,
 		PodInitConfigFD:     b.podInitConfigFD,
 		SinkFDs:             b.sinkFDs.GetArray(),

@@ -1238,6 +1238,38 @@ func TestValidateDevicesTPUVFIO(t *testing.T) {
 	}
 }
 
+func TestHostSysfsEnabled(t *testing.T) {
+	withDevices := func(paths ...string) specs.Spec {
+		spec := specs.Spec{Process: &specs.Process{Args: []string{"/bin/true"}}, Linux: &specs.Linux{}}
+		for _, p := range paths {
+			spec.Linux.Devices = append(spec.Linux.Devices, specs.LinuxDevice{Path: p})
+		}
+		return spec
+	}
+	for _, tc := range []struct {
+		name string
+		spec specs.Spec
+		conf config.Config
+		want bool
+	}{
+		{name: "disabled", spec: withDevices()},
+		{name: "nvproxy-without-gpus", spec: withDevices(), conf: config.Config{NVProxy: true}, want: true},
+		{name: "nvproxy-annotation", spec: specs.Spec{Annotations: map[string]string{AnnotationNVProxy: "true"}}, want: true},
+		{name: "gpus", spec: withDevices("/dev/nvidiactl"), want: true},
+		{name: "nvproxy-and-tpuproxy", spec: withDevices("/dev/nvidiactl"), conf: config.Config{NVProxy: true, TPUProxy: true}},
+		{name: "nvproxy-and-tpu-device", spec: withDevices("/dev/nvidiactl", "/dev/accel0"), conf: config.Config{NVProxy: true}},
+		{name: "rdma", spec: withDevices("/dev/infiniband/uverbs0"), conf: config.Config{RDMAProxy: true}, want: true},
+		{name: "rdma-and-tpuproxy", spec: withDevices("/dev/infiniband/uverbs0"), conf: config.Config{RDMAProxy: true, TPUProxy: true}, want: true},
+		{name: "rdmaproxy-without-uverbs", spec: withDevices(), conf: config.Config{RDMAProxy: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HostSysfsEnabled(&tc.spec, &tc.conf); got != tc.want {
+				t.Errorf("HostSysfsEnabled() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestCopySpec checks that spec copies hold the given spec, and that the copy
 // is actually sealed (i.e. read-only).
 func TestCopySpec(t *testing.T) {

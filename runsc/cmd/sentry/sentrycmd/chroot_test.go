@@ -20,11 +20,13 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/hostsysfs"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -200,6 +202,69 @@ func TestProcSelfFDBindMount(t *testing.T) {
 	if got.Dev != procRoot.Dev || got.Ino != procRoot.Ino {
 		t.Errorf("parent of the bind mount is (dev %d, ino %d), want /proc in chroot (dev %d, ino %d)", got.Dev, got.Ino, procRoot.Dev, procRoot.Ino)
 	}
+}
+
+func TestHostSysfsUpdateChroot(t *testing.T) {
+	t.Run("no GPUs writes no snapshot", func(t *testing.T) {
+		sysRoot := t.TempDir()
+		chroot := t.TempDir()
+		if err := hostSysfsUpdateChroot(sysRoot, chroot, &specs.Spec{}, &config.Config{NVProxy: true}); err != nil {
+			t.Fatalf("hostSysfsUpdateChroot failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(chroot, hostsysfs.Path)); !os.IsNotExist(err) {
+			t.Errorf("Stat(host_sysfs.json) = %v, want ENOENT", err)
+		}
+	})
+
+	t.Run("GPU snapshot saved without RDMA", func(t *testing.T) {
+		sysRoot := t.TempDir()
+		chroot := t.TempDir()
+		const gpu = "devices/pci0000:16/0000:16:01.0/0000:17:00.0"
+		writeFile(t, filepath.Join(sysRoot, gpu, "class"), "0x030200\n")
+		driverDir := filepath.Join(sysRoot, "bus/pci/drivers/nvidia")
+		if err := os.MkdirAll(driverDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(sysRoot, gpu), filepath.Join(driverDir, "0000:17:00.0")); err != nil {
+			t.Fatal(err)
+		}
+		if err := hostSysfsUpdateChroot(sysRoot, chroot, &specs.Spec{}, &config.Config{NVProxy: true}); err != nil {
+			t.Fatalf("hostSysfsUpdateChroot failed: %v", err)
+		}
+		snap, err := hostsysfs.Load(filepath.Join(chroot, hostsysfs.Path))
+		if err != nil {
+			t.Fatalf("hostsysfs.Load failed: %v", err)
+		}
+		if snap == nil || len(snap.PCINodes) != 3 || snap.RDMA != nil {
+			t.Errorf("loaded snapshot = %+v, want 3 PCI nodes and nil RDMA", snap)
+		}
+	})
+
+	t.Run("collection error is logged without RDMA", func(t *testing.T) {
+		sysRoot := t.TempDir()
+		chroot := t.TempDir()
+		// Make bus/pci/drivers/nvidia a regular file so Collect fails with ENOTDIR.
+		writeFile(t, filepath.Join(sysRoot, "bus/pci/drivers/nvidia"), "")
+		if err := hostSysfsUpdateChroot(sysRoot, chroot, &specs.Spec{}, &config.Config{NVProxy: true}); err != nil {
+			t.Fatalf("hostSysfsUpdateChroot failed without RDMA: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(chroot, hostsysfs.Path)); !os.IsNotExist(err) {
+			t.Errorf("Stat(host_sysfs.json) = %v, want ENOENT", err)
+		}
+	})
+
+	t.Run("collection error is fatal with RDMA", func(t *testing.T) {
+		sysRoot := t.TempDir()
+		chroot := t.TempDir()
+		spec := &specs.Spec{
+			Linux: &specs.Linux{
+				Devices: []specs.LinuxDevice{{Path: "/dev/infiniband/uverbs0", Major: 231, Minor: 192}},
+			},
+		}
+		if err := hostSysfsUpdateChroot(sysRoot, chroot, spec, &config.Config{RDMAProxy: true}); err == nil {
+			t.Errorf("hostSysfsUpdateChroot succeeded with missing RDMA sysfs, want error")
+		}
+	})
 }
 
 func writeFile(t *testing.T, fpath string, contents string) {

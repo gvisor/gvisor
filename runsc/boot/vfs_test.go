@@ -19,7 +19,9 @@ import (
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/hostsysfs"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/sys"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -117,6 +119,99 @@ func TestMountInfosBindOption(t *testing.T) {
 		if got := infos[i].mount.Type; got != want {
 			t.Errorf("mount %q has type %q, want %q", infos[i].mount.Destination, got, want)
 		}
+	}
+}
+
+func TestHostSysfsContainerGate(t *testing.T) {
+	snap := &hostsysfs.Snapshot{
+		PCINodes: []hostsysfs.PCINode{{Path: "devices/pci0000:00"}},
+		RDMA:     &hostsysfs.RDMA{VerbsABIVersion: "6\n"},
+	}
+	withDevices := func(paths ...string) *specs.Spec {
+		spec := &specs.Spec{Linux: &specs.Linux{}}
+		for _, p := range paths {
+			spec.Linux.Devices = append(spec.Linux.Devices, specs.LinuxDevice{Path: p})
+		}
+		return spec
+	}
+	for _, tc := range []struct {
+		name     string
+		spec     *specs.Spec
+		conf     config.Config
+		snap     *hostsysfs.Snapshot
+		want     bool
+		wantRDMA bool
+	}{
+		{
+			name: "container with GPUs",
+			spec: withDevices("/dev/nvidiactl"),
+			conf: config.Config{NVProxy: true},
+			snap: snap,
+			want: true,
+		},
+		{
+			name: "container with GPUs via nvidia hook",
+			spec: &specs.Spec{Process: &specs.Process{Env: []string{"NVIDIA_VISIBLE_DEVICES=all"}}},
+			conf: config.Config{NVProxy: true, NVProxyDocker: true},
+			snap: snap,
+			want: true,
+		},
+		{
+			name: "container with GPUs and nil snapshot",
+			spec: withDevices("/dev/nvidiactl"),
+			conf: config.Config{NVProxy: true},
+		},
+		{
+			name: "container with GPUs and TPU proxy",
+			spec: withDevices("/dev/nvidiactl"),
+			conf: config.Config{NVProxy: true, TPUProxy: true},
+			snap: snap,
+		},
+		{
+			name: "container without GPUs",
+			spec: withDevices(),
+			conf: config.Config{NVProxy: true},
+			snap: snap,
+		},
+		{
+			name:     "container with RDMA devices",
+			spec:     withDevices("/dev/infiniband/uverbs0"),
+			conf:     config.Config{RDMAProxy: true},
+			snap:     snap,
+			want:     true,
+			wantRDMA: true,
+		},
+		{
+			name: "GPU-only container in RDMA sandbox",
+			spec: withDevices("/dev/nvidiactl"),
+			conf: config.Config{NVProxy: true, RDMAProxy: true},
+			snap: snap,
+			want: true,
+		},
+		{
+			name: "container without RDMA devices",
+			spec: withDevices(),
+			conf: config.Config{RDMAProxy: true},
+			snap: snap,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &mountInfo{mount: &specs.Mount{Type: sys.Name}}
+			_, opts, err := getMountNameAndOptions(tc.spec, &tc.conf, m, "", "", "", nil, tc.snap)
+			if err != nil {
+				t.Fatalf("getMountNameAndOptions failed: %v", err)
+			}
+			gotSnap := opts.GetFilesystemOptions.InternalData.(*sys.InternalData).HostSysfs
+			if got := gotSnap != nil; got != tc.want {
+				t.Errorf("HostSysfs set = %t, want %t", got, tc.want)
+			}
+			if gotRDMA := gotSnap != nil && gotSnap.RDMA != nil; gotRDMA != tc.wantRDMA {
+				t.Errorf("HostSysfs.RDMA set = %t, want %t", gotRDMA, tc.wantRDMA)
+			}
+			if snap.RDMA == nil {
+				t.Fatal("getMountNameAndOptions mutated caller snapshot RDMA")
+			}
+		})
 	}
 }
 

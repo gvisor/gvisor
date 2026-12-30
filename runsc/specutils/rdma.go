@@ -19,22 +19,22 @@ import (
 	"strings"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
-	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/hostsysfs"
 	"gvisor.dev/gvisor/runsc/config"
 )
 
 // UverbsDevicesInSpec returns the /dev/infiniband/uverbs* devices listed in
 // the OCI spec, in spec order.
-func UverbsDevicesInSpec(spec *specs.Spec) []rdma.UverbsSpec {
+func UverbsDevicesInSpec(spec *specs.Spec) []hostsysfs.UverbsSpec {
 	if spec.Linux == nil {
 		return nil
 	}
-	var out []rdma.UverbsSpec
+	var out []hostsysfs.UverbsSpec
 	for _, dev := range spec.Linux.Devices {
 		if !strings.HasPrefix(dev.Path, "/dev/infiniband/uverbs") {
 			continue
 		}
-		out = append(out, rdma.UverbsSpec{
+		out = append(out, hostsysfs.UverbsSpec{
 			Name:  path.Base(dev.Path),
 			Major: dev.Major,
 			Minor: dev.Minor,
@@ -46,6 +46,16 @@ func UverbsDevicesInSpec(spec *specs.Spec) []rdma.UverbsSpec {
 // RDMAEnabled returns true if the sandbox should set up RDMA support.
 func RDMAEnabled(spec *specs.Spec, conf *config.Config) bool {
 	return conf.RDMAProxy && specHasUverbsDevice(spec)
+}
+
+// HostSysfsEnabled returns true if runsc should snapshot the host's GPU and
+// RDMA device topology in sysfs (see hostsysfs.Collect) for the sandbox whose
+// root container has spec: with RDMA, or with nvproxy, without which no
+// container in the sandbox can use GPUs. Sandboxes with TPU proxy need RDMA,
+// as sysfs cannot merge the snapshot's /sys/devices tree with the TPU
+// proxy's.
+func HostSysfsEnabled(spec *specs.Spec, conf *config.Config) bool {
+	return RDMAEnabled(spec, conf) || (NVProxyEnabled(spec, conf) && !TPUProxyEnabled(spec, conf))
 }
 
 // specHasUverbsDevice reports whether the spec lists any

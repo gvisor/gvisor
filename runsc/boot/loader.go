@@ -39,11 +39,11 @@ import (
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/gomaxprocs"
+	"gvisor.dev/gvisor/pkg/hostsysfs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/metric"
 	"gvisor.dev/gvisor/pkg/rand"
-	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/control"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
@@ -259,9 +259,9 @@ type Loader struct {
 	// /sys/devices/virtual/dmi/id/product_name.
 	productName string
 
-	// rdmaSysfs is the host sysfs snapshot for RDMA device topology, or
-	// nil when disabled.
-	rdmaSysfs *rdma.Snapshot
+	// hostSysfs is the host sysfs snapshot for GPU and RDMA device topology,
+	// or nil when disabled.
+	hostSysfs *hostsysfs.Snapshot
 
 	// cpuQuota and cpuPeriod are the raw host CFS settings that should be
 	// exposed through sandbox cgroupfs.
@@ -556,9 +556,9 @@ type Args struct {
 	// /sys/devices/virtual/dmi/id/product_name.
 	ProductName string
 
-	// RDMASysfs is the host sysfs snapshot for RDMA device topology, or
-	// nil when disabled.
-	RDMASysfs *rdma.Snapshot
+	// HostSysfs is the host sysfs snapshot for GPU and RDMA device topology,
+	// or nil when disabled.
+	HostSysfs *hostsysfs.Snapshot
 	// PodInitConfigFD is the file descriptor to a file passed in the
 	//	--pod-init-config flag
 	PodInitConfigFD int
@@ -710,14 +710,15 @@ func New(args Args) (*Loader, error) {
 		args.StartupTimer.Reached("RDMA proxy initialized")
 	}
 
-	// Publish the RDMA sysfs snapshot to the NETLINK_RDMA nldev shim before
-	// any application socket can exist. rdma-core discovers devices and binds
-	// userspace providers through nldev (RDMA_NLDEV_ATTR_UVERBS_DRIVER_ID);
-	// providers without a PCI-ID match table (e.g. libirdma) are unusable
-	// without it. A nil snapshot leaves the protocol unregistered-equivalent:
-	// socket(AF_NETLINK, ..., NETLINK_RDMA) fails as on a host without RDMA.
-	if args.RDMASysfs != nil {
-		rdmanetlink.Init(args.RDMASysfs)
+	// Publish the RDMA devices of the host sysfs snapshot to the NETLINK_RDMA
+	// nldev shim before any application socket can exist. rdma-core discovers
+	// devices and binds userspace providers through nldev
+	// (RDMA_NLDEV_ATTR_UVERBS_DRIVER_ID); providers without a PCI-ID match
+	// table (e.g. libirdma) are unusable without it. Without RDMA devices, the
+	// protocol stays unregistered-equivalent: socket(AF_NETLINK, ...,
+	// NETLINK_RDMA) fails as on a host without RDMA.
+	if args.HostSysfs != nil && args.HostSysfs.RDMA != nil {
+		rdmanetlink.Init(args.HostSysfs.RDMA)
 	}
 
 	eid := execID{cid: args.ID}
@@ -733,7 +734,7 @@ func New(args Args) (*Loader, error) {
 		stopProfiling:         stopProfiling,
 		startupTimer:          args.StartupTimer,
 		productName:           args.ProductName,
-		rdmaSysfs:             args.RDMASysfs,
+		hostSysfs:             args.HostSysfs,
 		cpuQuota:              args.CPUQuota,
 		cpuPeriod:             args.CPUPeriod,
 		hostTHP:               args.HostTHP,
@@ -979,7 +980,7 @@ func New(args Args) (*Loader, error) {
 	}
 	args.StartupTimer.Reached("kernel initialized")
 
-	if err := registerFilesystems(l.k, &l.root, l.rdmaSysfs); err != nil {
+	if err := registerFilesystems(l.k, &l.root, l.hostSysfs); err != nil {
 		return nil, fmt.Errorf("registering filesystems: %w", err)
 	}
 	args.StartupTimer.Reached("filesystems registered")

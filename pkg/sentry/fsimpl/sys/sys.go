@@ -30,8 +30,8 @@ import (
 	"gvisor.dev/gvisor/pkg/coverage"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/hostsysfs"
 	"gvisor.dev/gvisor/pkg/log"
-	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -64,10 +64,10 @@ type InternalData struct {
 	// EnableTPUProxyPaths is whether to populate sysfs paths used by hardware
 	// accelerators.
 	EnableTPUProxyPaths bool
-	// RDMASysfs, when non-nil, is the host sysfs snapshot from which the
-	// RDMA device topology (/sys/devices/pci..., /sys/class/infiniband*,
-	// /sys/class/net, /sys/class/pci_bus, /sys/bus/pci/devices) is constructed.
-	RDMASysfs *rdma.Snapshot
+	// HostSysfs, when non-nil, is the host sysfs snapshot from which the GPU
+	// and RDMA device topology (/sys/devices/pci..., /sys/class/infiniband*,
+	// /sys/class/net, /sys/class/pci_bus, /sys/bus/pci) is constructed.
+	HostSysfs *hostsysfs.Snapshot `state:"nosave"`
 	// TestSysfsPathPrefix is a prefix for the sysfs paths. It is useful for
 	// unit testing.
 	TestSysfsPathPrefix string
@@ -209,29 +209,29 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			}
 			kernelSub["iommu_groups"] = fs.newDir(ctx, creds, defaultSysDirMode, iommuGroups)
 		}
-		if idata.RDMASysfs != nil {
-			rdmaDirs, err := fs.newRDMASysfs(ctx, creds, idata.RDMASysfs)
+		if idata.HostSysfs != nil {
+			hostDirs, err := fs.newHostSysfs(ctx, creds, idata.HostSysfs)
 			if err != nil {
 				return nil, nil, err
 			}
-			for name, sub := range rdmaDirs.devices {
-				// The TPU-proxy devices and the RDMA ConnectX devices come from
-				// two different accelerator stacks and aren't exposed to the
-				// same sandbox today, so a shared /sys/devices root complex
-				// shouldn't occur. Deep-merging two sealed kernfs subtrees
-				// isn't supported, so reject an overlap.
+			for name, sub := range hostDirs.devices {
+				// Without RDMA, TPU-proxy sandboxes do not take or attach a
+				// host sysfs snapshot. With RDMA, TPU-proxy and ConnectX
+				// devices come from separate accelerator stacks, so a shared
+				// /sys/devices root complex shouldn't occur. Deep-merging two
+				// sealed kernfs subtrees isn't supported, so reject an overlap.
 				if _, ok := devicesSub[name]; ok {
-					return nil, nil, fmt.Errorf("TPU proxy and RDMA sysfs both populate /sys/devices/%s", name)
+					return nil, nil, fmt.Errorf("TPU proxy and host sysfs snapshot both populate /sys/devices/%s", name)
 				}
 				devicesSub[name] = sub
 			}
-			for name, sub := range rdmaDirs.class {
+			for name, sub := range hostDirs.class {
 				classSub[name] = sub
 			}
-			for name, sub := range rdmaDirs.busPCIDevices {
+			for name, sub := range hostDirs.busPCIDevices {
 				pciDevices[name] = sub
 			}
-			for name, sub := range rdmaDirs.busPCIDrivers {
+			for name, sub := range hostDirs.busPCIDrivers {
 				pciDrivers[name] = sub
 			}
 		}

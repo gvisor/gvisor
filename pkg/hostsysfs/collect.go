@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package rdma
+package hostsysfs
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -26,6 +29,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/log"
 )
 
 // UverbsSpec identifies one /dev/infiniband/uverbs* device from the
@@ -75,9 +79,12 @@ var numaAggregateNames = []string{
 	"online", "possible", "has_cpu", "has_memory", "has_normal_memory",
 }
 
-// GPU/accelerator PCI classes included as leaves (beyond the NIC leaves
-// derived from the spec): 3D controller, VGA controller, NVSwitch bridge.
-var gpuClassPrefixes = []string{"0x0302", "0x0300", "0x0680"}
+// GPU/accelerator PCI drivers whose bound functions are included as leaves
+// (beyond the NIC leaves derived from the spec). Selecting by driver binding
+// skips unrelated VGA/bridge devices (such as BMC graphics or chipset bridges),
+// as well as GPUs that are unbound or bound to VFIO whose config space reads
+// can block during VM resets.
+var gpuDriverNames = []string{"nvidia", "nvidia-nvswitch"}
 
 // Maps a host PCI driver module name (the DRIVER= field of the leaf PCI
 // function's uevent) to the kernel's enum rdma_driver_id value
@@ -94,34 +101,36 @@ var rdmaDriverIDFromName = map[string]uint32{
 	"efa":       linux.RDMA_DRIVER_EFA,
 }
 
-// Collect builds a snapshot for the given spec devices by reading host
-// sysfs rooted at sysRoot (normally "/sys"; overridable for tests).
+// Collect builds a snapshot of the host's GPUs and the given spec RDMA
+// devices, if any, by reading host sysfs rooted at sysRoot (normally "/sys";
+// overridable for tests). It returns (nil, nil) if there are no such devices.
 //
 // The snapshot is collected by runsc during sandbox creation (while host
 // sysfs is still reachable, before pivot_root) and consumed by the sentry's
 // sysfs implementation to build a virtual /sys tree that is path-identical
 // to the host layout: one canonical /sys/devices/pci... subtree per device,
 // with /sys/class/* and /sys/bus/pci/devices as pure symlink farms. Path
-// identity matters because consumers (libibverbs, NCCL) resolve symlinks
-// with realpath() and walk the resolved paths.
+// identity matters because consumers (libibverbs, NCCL, NVML) resolve
+// symlinks with realpath() and walk the resolved paths.
 //
-// Only devices derived from the container's OCI spec are captured: the
-// closure starts at the spec's /dev/infiniband/uverbs* entries and expands
-// to their ibdevs, associated netdevs, PCI ancestor chains, the PCI functions
-// NCCL reads in place of each NIC (see addNCCLMergePaths), GPU PCI functions,
-// and the NUMA node topology. Nothing outside that closure is exposed to the
-// sandbox.
+// Only the host's GPUs and devices derived from the container's OCI spec are
+// captured: the closure starts at the GPU PCI functions and the spec's
+// /dev/infiniband/uverbs* entries, and expands to their ibdevs, associated
+// netdevs, PCI ancestor chains, the PCI functions NCCL reads in place of each
+// NIC (see addNCCLMergePaths), and the NUMA node topology. Nothing outside
+// that closure is exposed to the sandbox.
 //
-// It must run while the RDMA netdevs are still in the host netns.
+// With uverbs devices, it must run while the RDMA netdevs are still in the
+// host netns.
 func Collect(sysRoot string, uverbs []UverbsSpec) (*Snapshot, error) {
-	if len(uverbs) == 0 {
-		return nil, nil
+	s := &Snapshot{}
+	if len(uverbs) > 0 {
+		abi, err := mustReadAttr(path.Join(sysRoot, "class/infiniband_verbs/abi_version"))
+		if err != nil {
+			return nil, fmt.Errorf("reading verbs abi_version: %w", err)
+		}
+		s.RDMA = &RDMA{VerbsABIVersion: abi}
 	}
-	abi, err := mustReadAttr(path.Join(sysRoot, "class/infiniband_verbs/abi_version"))
-	if err != nil {
-		return nil, fmt.Errorf("reading verbs abi_version: %w", err)
-	}
-	s := &Snapshot{VerbsABIVersion: abi}
 
 	// pciPaths accumulates every PCI directory (relative to sysRoot) in
 	// the closure; expanded with ancestors below.
@@ -189,19 +198,26 @@ func Collect(sysRoot string, uverbs []UverbsSpec) (*Snapshot, error) {
 		if err := d.collectNetDevs(sysRoot, path.Join(ibDir, "device/net")); err != nil {
 			return nil, fmt.Errorf("ibdev %s: %w", ibdev, err)
 		}
-		s.Devices = append(s.Devices, d)
+		s.RDMA.Devices = append(s.RDMA.Devices, d)
 	}
 
-	// GPU/accelerator leaves by PCI class scan; fold each into the PCI
-	// closure so its ancestors are materialized alongside the NIC leaves.
+	// GPU/accelerator leaves bound to the GPU kernel drivers; fold each into
+	// the PCI closure so its ancestors are materialized alongside the NIC
+	// leaves.
 	gpus, err := gpuLeaves(sysRoot)
 	if err != nil {
 		return nil, err
 	}
 	for _, g := range gpus {
+		// Unlike the NICs, GPUs do not come from the spec, so leave out
+		// those outside the PCI hierarchy (e.g. below VMBus in Hyper-V
+		// guests) instead of failing.
 		if err := addWithAncestors(pciPaths, g); err != nil {
-			return nil, err
+			log.Warningf("Not exposing GPU in sysfs: %v", err)
 		}
+	}
+	if len(pciPaths) == 0 {
+		return nil, nil
 	}
 
 	// Materialize every PCI node with its static attributes and config space.
@@ -211,8 +227,8 @@ func Collect(sysRoot string, uverbs []UverbsSpec) (*Snapshot, error) {
 			return nil, fmt.Errorf("PCI node %q: %w", p, err)
 		}
 		// config is best-effort: root complexes and some bridges lack it.
-		config, err := os.ReadFile(path.Join(sysRoot, p, "config"))
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		config, err := readPCIConfig(path.Join(sysRoot, p, "config"))
+		if err != nil {
 			return nil, fmt.Errorf("reading PCI config of %q: %w", p, err)
 		}
 		s.PCINodes = append(s.PCINodes, PCINode{Path: p, Attrs: attrs, Config: config})
@@ -221,16 +237,18 @@ func Collect(sysRoot string, uverbs []UverbsSpec) (*Snapshot, error) {
 
 	// Assign driver IDs to each driver by matching the driver name from the
 	// DRIVER= line in the uevent of each PCI node.
-	uevents := make(map[string]string, len(s.PCINodes))
-	for i := range s.PCINodes {
-		uevents[s.PCINodes[i].Path] = s.PCINodes[i].Attrs["uevent"]
-	}
-	for i := range s.Devices {
-		driver_name, err := pciDriverName(uevents[s.Devices[i].LeafPCI])
-		if err != nil {
-			return nil, err
+	if s.RDMA != nil {
+		uevents := make(map[string]string, len(s.PCINodes))
+		for i := range s.PCINodes {
+			uevents[s.PCINodes[i].Path] = s.PCINodes[i].Attrs["uevent"]
 		}
-		s.Devices[i].DriverID = rdmaDriverIDFromName[driver_name]
+		for i := range s.RDMA.Devices {
+			driver_name, err := pciDriverName(uevents[s.RDMA.Devices[i].LeafPCI])
+			if err != nil {
+				return nil, err
+			}
+			s.RDMA.Devices[i].DriverID = rdmaDriverIDFromName[driver_name]
+		}
 	}
 
 	numa, err := collectNUMA(sysRoot)
@@ -243,24 +261,32 @@ func Collect(sysRoot string, uverbs []UverbsSpec) (*Snapshot, error) {
 
 // addWithAncestors records leaf and every ancestor directory whose name is
 // a PCI function or root complex. The walk is textual: no symlinks are
-// followed (leaf is already fully resolved).
+// followed (leaf is already fully resolved). On error, set is unchanged, so
+// that a caller that goes on with the other leaves holds no part of this one.
 func addWithAncestors(set map[string]bool, leaf string) error {
 	if !strings.HasPrefix(leaf, "devices/pci") {
 		return fmt.Errorf("PCI path %q is not under devices/pci*", leaf)
 	}
+	var walked []string
 	p := leaf
 	for {
 		base := path.Base(p)
 		if bdfRE.MatchString(base) {
-			set[p] = true
+			walked = append(walked, p)
 			p = path.Dir(p)
 			continue
 		}
-		if pciRootRE.MatchString(base) {
-			set[p] = true
+		if len(walked) == 0 || !pciRootRE.MatchString(base) {
+			return fmt.Errorf("unexpected component %q in PCI path %q", base, leaf)
+		}
+		walked = append(walked, p)
+		p = path.Dir(p)
+		if p == "devices" {
+			for _, w := range walked {
+				set[w] = true
+			}
 			return nil
 		}
-		return fmt.Errorf("unexpected component %q in PCI path %q", base, leaf)
 	}
 }
 
@@ -381,48 +407,35 @@ func (d *Device) collectNetDevs(sysRoot, netDir string) error {
 	return nil
 }
 
-// gpuLeaves returns the leaf paths (relative to sysRoot) of every host GPU,
-// found by scanning /sys/bus/pci/devices for the GPU PCI classes. NCCL needs
-// the GPU PCI positions to compute GPU<->NIC distance. We include all host
-// GPUs: the exposure is read-only PCI metadata (NCCL discovers GPUs via CUDA,
-// not sysfs, so extra nodes are inert).
+// gpuLeaves returns the leaf paths (relative to sysRoot) of every host GPU
+// and NVSwitch bound to the drivers in gpuDriverNames. NCCL needs the GPU PCI
+// positions to compute GPU<->NIC distance, and NVML the GPU topology. We
+// include all such host devices: the exposure is read-only PCI metadata (NCCL
+// discovers GPUs via CUDA, not sysfs, so extra nodes are inert). Selecting by
+// driver binding leaves out unrelated VGA/bridge devices and GPUs that are
+// unbound or bound to VFIO, whose config space reads block during VM resets.
 func gpuLeaves(sysRoot string) ([]string, error) {
-	busDir := path.Join(sysRoot, "bus/pci/devices")
-	ents, err := os.ReadDir(busDir)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			// No PCI bus exposed (e.g. tests); GPU-less snapshot.
-			return nil, nil
-		}
-		return nil, fmt.Errorf("reading %q: %w", busDir, err)
-	}
 	var leaves []string
-	for _, e := range ents {
-		// This scans unrelated host PCI devices, so a device that vanishes
-		// mid-scan (absent class) is skipped rather than failing collection;
-		// other read errors are still surfaced.
-		class, present, err := readAttr(path.Join(busDir, e.Name(), "class"))
+	for _, driver := range gpuDriverNames {
+		driverDir := path.Join(sysRoot, "bus/pci/drivers", driver)
+		names, err := listOptionalNames(driverDir)
 		if err != nil {
-			return nil, fmt.Errorf("reading class of PCI device %q: %w", e.Name(), err)
+			return nil, err
 		}
-		if !present {
-			continue
-		}
-		match := false
-		for _, p := range gpuClassPrefixes {
-			if strings.HasPrefix(strings.TrimSpace(class), p) {
-				match = true
-				break
+		for _, name := range names {
+			if !bdfRE.MatchString(name) {
+				continue
 			}
+			leaf, err := relRealpath(sysRoot, path.Join(driverDir, name))
+			if err != nil {
+				if errors.Is(err, fs.ErrNotExist) {
+					// The device was unbound or removed mid-scan; skip it.
+					continue
+				}
+				return nil, fmt.Errorf("resolving PCI path of GPU %q: %w", name, err)
+			}
+			leaves = append(leaves, leaf)
 		}
-		if !match {
-			continue
-		}
-		leaf, err := relRealpath(sysRoot, path.Join(busDir, e.Name()))
-		if err != nil {
-			return nil, fmt.Errorf("resolving PCI path of GPU %q: %w", e.Name(), err)
-		}
-		leaves = append(leaves, leaf)
 	}
 	return leaves, nil
 }
@@ -456,12 +469,16 @@ func pciDriverName(uevent string) (string, error) {
 
 // relRealpath resolves p and returns it relative to sysRoot.
 func relRealpath(sysRoot, p string) (string, error) {
+	root, err := filepath.EvalSymlinks(sysRoot)
+	if err != nil {
+		return "", err
+	}
 	r, err := filepath.EvalSymlinks(p)
 	if err != nil {
 		return "", err
 	}
-	rel, err := filepath.Rel(sysRoot, r)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	rel, err := filepath.Rel(root, r)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("%q resolves outside %q", p, sysRoot)
 	}
 	return rel, nil
@@ -539,4 +556,130 @@ func listOptionalNames(dir string) ([]string, error) {
 		return nil, nil
 	}
 	return names, err
+}
+
+const (
+	pciStdHeaderSize = 64
+	// pciStdConfigSpaceSize is the size of the standard PCI configuration space
+	// (0x00..0xFF). Reading past 256 bytes into PCIe extended config space (up to
+	// 4096 bytes) issues 16x as many ECAM reads under Linux's global pci_lock,
+	// adding hundreds of milliseconds per boot on multi-GPU hosts and serializing
+	// concurrent sandbox starts.
+	pciStdConfigSpaceSize = 256
+
+	pciStatusOffset     = 0x06
+	pciStatusCapList    = 0x0010
+	pciHeaderTypeOffset = 0x0e
+	pciHeaderTypeMask   = 0x7f
+	pciHeaderTypeNormal = 0
+	pciHeaderTypeBridge = 1
+	pciCapListOffset    = 0x34
+	pciCapIDExp         = 0x10
+	pciExpMinSize       = 20
+	pciExpFlagsOffset   = 0x02
+	pciExpLnkCapOffset  = 0x0c
+	pciExpLnkCapSize    = 4
+	pciExpLnkStaOffset  = 0x12
+	pciExpLnkStaSize    = 2
+)
+
+// pcieTypeHasLink reports whether a PCIe Device/Port Type (PCI_EXP_FLAGS bits
+// 7:4) implements the Link Capabilities and Link Status registers (matches
+// Linux pcie_cap_has_lnkctl). Root Complex Integrated Endpoints (0x9) and Event
+// Collectors (0xa) do not; under PCIe capability v1 their capability structure
+// ends at +0x0c where another capability may begin.
+func pcieTypeHasLink(devType byte) bool {
+	switch devType {
+	case 0x0, // Endpoint
+		0x1, // Legacy Endpoint
+		0x4, // Root Port
+		0x5, // Upstream Switch Port
+		0x6, // Downstream Switch Port
+		0x7, // PCIe-to-PCI Bridge
+		0x8: // PCI-to-PCIe Bridge
+		return true
+	default:
+		return false
+	}
+}
+
+func readPCIConfig(p string) ([]byte, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, pciStdConfigSpaceSize)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	return sanitizePCIConfig(buf[:n]), nil
+}
+
+// sanitizePCIConfig limits a PCI config space snapshot to the unprivileged
+// 64-byte standard header plus only the read-only PCIe capability fields
+// (capability flags, Link Capabilities, and Link Status) used by topology tools
+// such as hwloc. On native Linux, bytes >= 64 require CAP_SYS_ADMIN in
+// init_user_ns, which runsc may hold during chroot setup (e.g. under
+// --network=host), while the sentry serves the config file mode 0444 to any
+// container reader. Scrubbing all other capabilities and registers avoids
+// exposing privileged config space while keeping bridge and link-speed
+// discovery working. Always returns an independent slice so no privileged bytes
+// remain in the backing array.
+func sanitizePCIConfig(raw []byte) []byte {
+	if len(raw) <= pciStdHeaderSize {
+		return bytes.Clone(raw)
+	}
+	if len(raw) > pciStdConfigSpaceSize {
+		raw = raw[:pciStdConfigSpaceSize]
+	}
+	hdrType := raw[pciHeaderTypeOffset] & pciHeaderTypeMask
+	if hdrType != pciHeaderTypeNormal && hdrType != pciHeaderTypeBridge {
+		return bytes.Clone(raw[:pciStdHeaderSize])
+	}
+	if binary.LittleEndian.Uint16(raw[pciStatusOffset:pciStatusOffset+2])&pciStatusCapList == 0 {
+		return bytes.Clone(raw[:pciStdHeaderSize])
+	}
+
+	var seen [pciStdConfigSpaceSize / 4]bool
+	ptr := int(raw[pciCapListOffset] & 0xfc)
+	for ptr >= pciStdHeaderSize && ptr+2 <= len(raw) {
+		slot := ptr / 4
+		if slot >= len(seen) || seen[slot] {
+			break
+		}
+		seen[slot] = true
+		if raw[ptr] == pciCapIDExp {
+			if ptr+pciExpMinSize > len(raw) {
+				break
+			}
+			devType := (raw[ptr+pciExpFlagsOffset] >> 4) & 0x0f
+			if !pcieTypeHasLink(devType) {
+				break
+			}
+			out := make([]byte, len(raw))
+			copy(out[:pciStdHeaderSize], raw[:pciStdHeaderSize])
+			out[pciCapListOffset] = byte(ptr)
+			out[ptr] = pciCapIDExp
+			out[ptr+1] = 0
+			// Keep only the low byte of PCI_EXP_FLAGS (version and device/port
+			// type); clear the Slot Implemented bit (SLTCAP is zeroed) and the
+			// interrupt message number.
+			out[ptr+pciExpFlagsOffset] = raw[ptr+pciExpFlagsOffset]
+			copy(out[ptr+pciExpLnkCapOffset:ptr+pciExpLnkCapOffset+pciExpLnkCapSize],
+				raw[ptr+pciExpLnkCapOffset:ptr+pciExpLnkCapOffset+pciExpLnkCapSize])
+			copy(out[ptr+pciExpLnkStaOffset:ptr+pciExpLnkStaOffset+pciExpLnkStaSize],
+				raw[ptr+pciExpLnkStaOffset:ptr+pciExpLnkStaOffset+pciExpLnkStaSize])
+			return out
+		}
+		ptr = int(raw[ptr+1] & 0xfc)
+	}
+	return bytes.Clone(raw[:pciStdHeaderSize])
 }

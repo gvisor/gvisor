@@ -24,8 +24,8 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/tpu"
+	"gvisor.dev/gvisor/pkg/hostsysfs"
 	"gvisor.dev/gvisor/pkg/log"
-	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/cmd/util"
@@ -183,8 +183,8 @@ func setUpChroot(spec *specs.Spec, conf *config.Config, timer *timing.Timer) err
 		return fmt.Errorf("error configuring chroot for TPU devices: %w", err)
 	}
 
-	if err := rdmaSysfsUpdateChroot(chroot, spec, conf); err != nil {
-		return fmt.Errorf("error configuring chroot for RDMA sysfs: %w", err)
+	if err := hostSysfsUpdateChroot("/sys", chroot, spec, conf); err != nil {
+		return fmt.Errorf("error configuring chroot for host sysfs: %w", err)
 	}
 
 	if err := specutils.SafeMount("", chroot, "",
@@ -259,12 +259,13 @@ func tpuProxyUpdateChroot(hostRoot, chroot string, spec *specs.Spec, conf *confi
 	return err
 }
 
-// rdmaSysfsUpdateChroot collects the host's RDMA sysfs state into a JSON
-// snapshot saved in the sandbox chroot, from which the sentry later builds the
-// sandbox's virtual RDMA sysfs tree. Per-port dynamic files (GID tables, port
-// state, counters) are not snapshotted; instead the host's per-ibdev "ports"
-// subtrees are bind-mounted into the chroot read-only so the sentry can serve
-// them live.
+// hostSysfsUpdateChroot collects the host's GPU and RDMA sysfs state into a
+// JSON snapshot saved in the sandbox chroot, from which the sentry later builds
+// the sandbox's virtual PCI and RDMA sysfs tree. Per-port dynamic files (GID
+// tables, port state, counters) are not snapshotted; instead the host's
+// per-ibdev "ports" subtrees are bind-mounted into the chroot read-only so the
+// sentry can serve them live. Without RDMA, errors are only logged, so that a
+// sysfs problem does not stop GPU containers that work without the snapshot.
 //
 // Preconditions:
 //   - Must run before pivot_root, while the host /sys is still reachable.
@@ -294,21 +295,30 @@ func tpuProxyUpdateChroot(hostRoot, chroot string, spec *specs.Spec, conf *confi
 // subsystem is in "rdma system netns shared" mode (a requirement for RDMA
 // support here). GID tables and port state therefore stay readable through
 // those mounts.
-func rdmaSysfsUpdateChroot(chroot string, spec *specs.Spec, conf *config.Config) error {
-	if !specutils.RDMAEnabled(spec, conf) {
+func hostSysfsUpdateChroot(sysRoot, chroot string, spec *specs.Spec, conf *config.Config) error {
+	if !specutils.HostSysfsEnabled(spec, conf) {
 		return nil
 	}
-	snap, err := rdma.Collect("/sys", specutils.UverbsDevicesInSpec(spec))
+	rdmaEnabled := specutils.RDMAEnabled(spec, conf)
+	var uverbs []hostsysfs.UverbsSpec
+	if rdmaEnabled {
+		uverbs = specutils.UverbsDevicesInSpec(spec)
+	}
+	snap, err := hostsysfs.Collect(sysRoot, uverbs)
+	if err == nil && snap != nil {
+		err = snap.Save(filepath.Join(chroot, hostsysfs.Path))
+	}
 	if err != nil {
-		return fmt.Errorf("collecting RDMA sysfs snapshot: %w", err)
-	}
-	if snap == nil {
+		if rdmaEnabled {
+			return fmt.Errorf("taking host sysfs snapshot: %w", err)
+		}
+		log.Warningf("Not exposing host PCI topology in sysfs: %v", err)
 		return nil
 	}
-	if err := snap.Save(filepath.Join(chroot, rdma.Path)); err != nil {
-		return fmt.Errorf("saving RDMA sysfs snapshot: %w", err)
+	if snap == nil || snap.RDMA == nil {
+		return nil
 	}
-	for i := range snap.Devices {
+	for i := range snap.RDMA.Devices {
 		// Bind-mount the host's per-ibdev "ports" subtree inside the chroot at
 		// /sys/class/infiniband/<ibdev>/ports. On the host
 		// /sys/class/infiniband/<ibdev> is a symlink into /sys/devices, and
@@ -321,8 +331,9 @@ func rdmaSysfsUpdateChroot(chroot string, spec *specs.Spec, conf *config.Config)
 		// sentry opens that path to serve the file's contents live. So the
 		// class path here need NOT match the sandbox's canonical (devices)
 		// path since it only has to be where the sentry looks.
-		portsPath := filepath.Join("/sys/class/infiniband", snap.Devices[i].IBDev, "ports")
-		if err := bindMountSysfsInChrootReadonly(chroot, portsPath, portsPath); err != nil {
+		portsRel := filepath.Join("class/infiniband", snap.RDMA.Devices[i].IBDev, "ports")
+		portsPath := filepath.Join("/sys", portsRel)
+		if err := bindMountSysfsInChrootReadonly(chroot, filepath.Join(sysRoot, portsRel), portsPath); err != nil {
 			return fmt.Errorf("bind-mounting %q read-only in chroot: %w", portsPath, err)
 		}
 	}

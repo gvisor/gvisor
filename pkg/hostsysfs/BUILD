@@ -5,24 +5,25 @@ package(default_applicable_licenses = ["//:license"])
 licenses(["notice"])
 
 go_library(
-    name = "rdma",
+    name = "hostsysfs",
     srcs = [
         "collect.go",
         "snapshot.go",
     ],
-    importpath = "gvisor.dev/gvisor/pkg/rdma",
+    importpath = "gvisor.dev/gvisor/pkg/hostsysfs",
     visibility = ["//visibility:public"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/log",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 
 go_test(
-    name = "rdma_test",
+    name = "hostsysfs_test",
     srcs = [
         "collect_test.go",
         "snapshot_test.go",
     ],
-    embed = [":rdma"],
+    embed = [":hostsysfs"],
 )

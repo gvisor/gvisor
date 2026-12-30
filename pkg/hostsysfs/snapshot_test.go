@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package rdma
+package hostsysfs
 
 import (
 	"os"
@@ -103,7 +103,18 @@ func TestAddWithAncestors(t *testing.T) {
 				"devices/pci10000:e0/10000:e0:06.0",
 			},
 		},
+		{
+			leaf: "devices/pci0000:80/0000:80:05.5/pci10000:00/10000:00:00.0",
+			want: []string{
+				"devices/pci0000:80",
+				"devices/pci0000:80/0000:80:05.5",
+				"devices/pci0000:80/0000:80:05.5/pci10000:00",
+				"devices/pci0000:80/0000:80:05.5/pci10000:00/10000:00:00.0",
+			},
+		},
+		{leaf: "devices/pci0000:07", want: nil},
 		{leaf: "devices/pci0000:07/virtual0/0000:0c:00.0", want: nil},
+		{leaf: "devices/pci0000:07/virtual0/pci0000:08/0000:08:00.0", want: nil},
 		{leaf: "sys/devices/pci0000:07", want: nil},
 	} {
 		set := make(map[string]bool)
@@ -111,6 +122,11 @@ func TestAddWithAncestors(t *testing.T) {
 		if tc.want == nil {
 			if err == nil {
 				t.Errorf("addWithAncestors(%q) succeeded, want error", tc.leaf)
+			}
+			// A caller that goes on after the error must hold no part of
+			// this leaf.
+			if len(set) != 0 {
+				t.Errorf("addWithAncestors(%q) failed but added %v", tc.leaf, set)
 			}
 			continue
 		}
@@ -169,10 +185,10 @@ func TestCollectPorts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Collect failed: %v", err)
 	}
-	if len(snap.Devices) != 1 {
-		t.Fatalf("got %d devices, want 1", len(snap.Devices))
+	if len(snap.RDMA.Devices) != 1 {
+		t.Fatalf("got %d devices, want 1", len(snap.RDMA.Devices))
 	}
-	ports := snap.Devices[0].Ports
+	ports := snap.RDMA.Devices[0].Ports
 	if got, want := ports["1"].PKeyNames, []string{"0", "1"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("port 1 PKeyNames = %v, want %v", got, want)
 	}

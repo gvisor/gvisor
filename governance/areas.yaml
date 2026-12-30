@@ -133,7 +133,7 @@ areas:
   - name: rdma
     enforced_review: false
     paths:
-      - /pkg/rdma
+      - /pkg/hostsysfs
       - /pkg/sentry/devices/rdmaproxy
   - name: release_pipeline
     enforced_review: true

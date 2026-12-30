@@ -30,7 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fspath"
-	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/hostsysfs"
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/sys"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
@@ -856,11 +856,10 @@ var rdmaTestPCIConfig = []byte{0x86, 0x80, 0x0d, 0x02, 0x00, 0x00, 0x10, 0x00}
 
 // newRDMATestSnapshot returns a snapshot with a ConnectX NIC behind a bridge
 // on domain 0000 and a GPU on an extended (VMD-style, 5-hex-digit) domain.
-func newRDMATestSnapshot() *rdma.Snapshot {
+func newRDMATestSnapshot() *hostsysfs.Snapshot {
 	const nicLeaf = "devices/pci0000:07/0000:07:01.0/0000:0c:00.0"
-	return &rdma.Snapshot{
-		VerbsABIVersion: "6\n",
-		PCINodes: []rdma.PCINode{
+	return &hostsysfs.Snapshot{
+		PCINodes: []hostsysfs.PCINode{
 			{Path: "devices/pci0000:07"},
 			{Path: "devices/pci0000:07/0000:07:01.0", Attrs: map[string]string{"class": "0x060400\n"}, Config: rdmaTestPCIConfig},
 			{Path: nicLeaf, Attrs: map[string]string{
@@ -880,29 +879,32 @@ func newRDMATestSnapshot() *rdma.Snapshot {
 				"numa_node": "-1\n",
 			}},
 		},
-		Devices: []rdma.Device{{
-			Uverbs:     "uverbs0",
-			IBDev:      "mlx5_0",
-			LeafPCI:    nicLeaf,
-			Dev:        "231:192\n",
-			ABIVersion: "1\n",
-			IBAttrs:    map[string]string{"node_guid": "0011:2233:4455:6677\n"},
-			Ports: map[string]rdma.Port{
-				"1": {
-					StaticAttrs:  map[string]string{"link_layer": "Ethernet\n"},
-					LiveAttrs:    []string{"state"},
-					GIDNames:     []string{"0", "1"},
-					PKeyNames:    []string{"0"},
-					CounterNames: []string{"port_rcv_data"},
+		RDMA: &hostsysfs.RDMA{
+			VerbsABIVersion: "6\n",
+			Devices: []hostsysfs.Device{{
+				Uverbs:     "uverbs0",
+				IBDev:      "mlx5_0",
+				LeafPCI:    nicLeaf,
+				Dev:        "231:192\n",
+				ABIVersion: "1\n",
+				IBAttrs:    map[string]string{"node_guid": "0011:2233:4455:6677\n"},
+				Ports: map[string]hostsysfs.Port{
+					"1": {
+						StaticAttrs:  map[string]string{"link_layer": "Ethernet\n"},
+						LiveAttrs:    []string{"state"},
+						GIDNames:     []string{"0", "1"},
+						PKeyNames:    []string{"0"},
+						CounterNames: []string{"port_rcv_data"},
+					},
 				},
-			},
-			NetDevs: []rdma.NetDev{{
-				Name:     "eth1",
-				Attrs:    map[string]string{"mtu": "9000\n"},
-				ErrAttrs: map[string]int32{"speed": int32(unix.EINVAL)},
+				NetDevs: []hostsysfs.NetDev{{
+					Name:     "eth1",
+					Attrs:    map[string]string{"mtu": "9000\n"},
+					ErrAttrs: map[string]int32{"speed": int32(unix.EINVAL)},
+				}},
 			}},
-		}},
-		NUMA: &rdma.NUMA{
+		},
+		NUMA: &hostsysfs.NUMA{
 			// Two CPU nodes and a memory-only node: the sandbox must
 			// advertise a single node covering the sandbox's CPUs.
 			Aggregate: map[string]string{
@@ -926,7 +928,7 @@ func readTestFile(s *testutil.System, p string) (string, error) {
 
 func TestRDMASysfs(t *testing.T) {
 	s := newTestSystemWithInternalData(t, &sys.InternalData{
-		RDMASysfs: newRDMATestSnapshot(),
+		HostSysfs: newRDMATestSnapshot(),
 	})
 	defer s.Destroy()
 
@@ -1071,5 +1073,132 @@ func TestRDMASysfs(t *testing.T) {
 	// host's errno.
 	if _, err := readTestFile(s, nicLeaf+"/net/eth1/speed"); !errors.Is(err, unix.EINVAL) {
 		t.Errorf("reading speed of a down link returned %v, want EINVAL", err)
+	}
+}
+
+// TestHostSysfsWithoutRDMA checks the tree built from a snapshot without RDMA
+// devices.
+func TestHostSysfsWithoutRDMA(t *testing.T) {
+	const (
+		bridge  = "devices/pci0000:16/0000:16:01.0"
+		gpuLeaf = bridge + "/0000:17:00.0"
+	)
+	s := newTestSystemWithInternalData(t, &sys.InternalData{
+		HostSysfs: &hostsysfs.Snapshot{
+			PCINodes: []hostsysfs.PCINode{
+				{Path: "devices/pci0000:16"},
+				{Path: bridge, Attrs: map[string]string{"class": "0x060400\n"}},
+				{Path: gpuLeaf, Attrs: map[string]string{
+					"class":         "0x030200\n",
+					"vendor":        "0x10de\n",
+					"numa_node":     "1\n",
+					"local_cpulist": "96-191\n",
+				}, Config: rdmaTestPCIConfig},
+			},
+		},
+	})
+	defer s.Destroy()
+
+	// There are no InfiniBand classes or PCI drivers without RDMA devices.
+	for p, want := range map[string]map[string]testutil.DirentType{
+		"/class": {
+			"power_supply": linux.DT_DIR,
+			"pci_bus":      linux.DT_DIR,
+		},
+		"/class/pci_bus": {
+			"0000:16": linux.DT_LNK,
+			"0000:17": linux.DT_LNK,
+		},
+		"/bus/pci": {
+			"devices": linux.DT_DIR,
+			"drivers": linux.DT_DIR,
+		},
+		"/bus/pci/devices": {
+			"0000:16:01.0": linux.DT_LNK,
+			"0000:17:00.0": linux.DT_LNK,
+		},
+		"/bus/pci/drivers": {},
+	} {
+		s.AssertAllDirentTypes(s.ListDirents(s.PathOpAtRoot(p)), want)
+	}
+
+	// Without the host's NUMA nodes, all sandbox CPUs are local to the GPU.
+	wantGPUCPUList := "0\n"
+	if cores := kernel.KernelFromContext(s.Ctx).ApplicationCores(); cores > 1 {
+		wantGPUCPUList = fmt.Sprintf("0-%d\n", cores-1)
+	}
+	// NVML finds GPUs through /sys/bus/pci/devices, NCCL through
+	// /sys/class/pci_bus.
+	for p, want := range map[string]string{
+		"/bus/pci/devices/0000:17:00.0/vendor":            "0x10de\n",
+		"/bus/pci/devices/0000:17:00.0/config":            string(rdmaTestPCIConfig),
+		"/bus/pci/devices/0000:17:00.0/numa_node":         "0\n",
+		"/bus/pci/devices/0000:17:00.0/local_cpulist":     wantGPUCPUList,
+		"/class/pci_bus/0000:17/../../0000:17:00.0/class": "0x030200\n",
+	} {
+		got, err := readTestFile(s, p)
+		if err != nil {
+			t.Fatalf("reading %q: %v", p, err)
+		}
+		if got != want {
+			t.Errorf("%q contains %q, want %q", p, got, want)
+		}
+	}
+
+	// With host NUMA nodes, GPUs on different host nodes keep relative CPU
+	// affinity shares when the sandbox has at least as many CPUs as nodes.
+	const (
+		bridge2  = "devices/pci0000:80/0000:80:01.0"
+		gpuLeaf2 = bridge2 + "/0000:81:00.0"
+	)
+	sNUMA := newTestSystemWithInternalData(t, &sys.InternalData{
+		HostSysfs: &hostsysfs.Snapshot{
+			PCINodes: []hostsysfs.PCINode{
+				{Path: "devices/pci0000:16"},
+				{Path: bridge, Attrs: map[string]string{"class": "0x060400\n"}},
+				{Path: gpuLeaf, Attrs: map[string]string{
+					"numa_node":     "0\n",
+					"local_cpulist": "0-95\n",
+				}},
+				{Path: "devices/pci0000:80"},
+				{Path: bridge2, Attrs: map[string]string{"class": "0x060400\n"}},
+				{Path: gpuLeaf2, Attrs: map[string]string{
+					"numa_node":     "1\n",
+					"local_cpulist": "96-191\n",
+				}},
+			},
+			NUMA: &hostsysfs.NUMA{
+				Aggregate: map[string]string{"has_cpu": "0-1\n"},
+			},
+		},
+	})
+	defer sNUMA.Destroy()
+
+	cores := kernel.KernelFromContext(sNUMA.Ctx).ApplicationCores()
+	want0, want1 := wantGPUCPUList, wantGPUCPUList
+	if cores >= 2 {
+		half := cores / 2
+		formatRange := func(first, end uint) string {
+			if end == first+1 {
+				return fmt.Sprintf("%d\n", first)
+			}
+			return fmt.Sprintf("%d-%d\n", first, end-1)
+		}
+		want0 = formatRange(0, half)
+		want1 = formatRange(half, cores)
+	}
+	for p, want := range map[string]string{
+		"/bus/pci/devices/0000:17:00.0/numa_node":     "0\n",
+		"/bus/pci/devices/0000:81:00.0/numa_node":     "0\n",
+		"/bus/pci/devices/0000:17:00.0/local_cpulist": want0,
+		"/bus/pci/devices/0000:81:00.0/local_cpulist": want1,
+	} {
+		got, err := readTestFile(sNUMA, p)
+		if err != nil {
+			t.Fatalf("reading %q: %v", p, err)
+		}
+		if got != want {
+			t.Errorf("%q contains %q, want %q", p, got, want)
+		}
 	}
 }

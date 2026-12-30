@@ -34,8 +34,8 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostsysfs"
 	"gvisor.dev/gvisor/pkg/log"
-	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/devices/memdev"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
@@ -101,7 +101,7 @@ func cgroupfsMemoryDefaults(memoryLimit uint64) map[string]int64 {
 	}
 }
 
-func registerFilesystems(k *kernel.Kernel, info *containerInfo, rdmaSnapshot *rdma.Snapshot) error {
+func registerFilesystems(k *kernel.Kernel, info *containerInfo, hostSysfs *hostsysfs.Snapshot) error {
 	ctx := k.SupervisorContext()
 	vfsObj := k.VFS()
 
@@ -176,7 +176,7 @@ func registerFilesystems(k *kernel.Kernel, info *containerInfo, rdmaSnapshot *rd
 		return err
 	}
 
-	if err := rdmaproxyRegisterDevices(info, vfsObj, rdmaSnapshot); err != nil {
+	if err := rdmaproxyRegisterDevices(info, vfsObj, hostSysfs); err != nil {
 		return err
 	}
 
@@ -190,8 +190,8 @@ func registerFilesystems(k *kernel.Kernel, info *containerInfo, rdmaSnapshot *rd
 // guest device node and its /sys .../dev entry carry. The vendor driver
 // plug-in is selected per device from the PCI driver name in the host sysfs
 // snapshot (e.g. mlx5_core -> cxproxy).
-func rdmaproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, snapshot *rdma.Snapshot) error {
-	if snapshot == nil || !specutils.RDMAEnabled(info.spec, info.conf) {
+func rdmaproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem, snapshot *hostsysfs.Snapshot) error {
+	if snapshot == nil || snapshot.RDMA == nil || !specutils.RDMAEnabled(info.spec, info.conf) {
 		return nil
 	}
 	// Map host uverbs minor -> PCI driver name, resolved from the leaf PCI
@@ -201,8 +201,8 @@ func rdmaproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem
 		leafUevent[snapshot.PCINodes[i].Path] = snapshot.PCINodes[i].Attrs["uevent"]
 	}
 	driverByMinor := make(map[uint32]string)
-	for i := range snapshot.Devices {
-		dev := &snapshot.Devices[i]
+	for i := range snapshot.RDMA.Devices {
+		dev := &snapshot.RDMA.Devices[i]
 		// Snapshot attribute values are verbatim file contents; trim before
 		// parsing "major:minor".
 		devStr := strings.TrimSpace(dev.Dev)
@@ -235,7 +235,7 @@ func rdmaproxyRegisterDevices(info *containerInfo, vfsObj *vfs.VirtualFilesystem
 		minor := uint32(devSpec.Minor)
 		devName := filepath.Base(devSpec.Path)
 		driverName := driverByMinor[minor]
-		if err := rdmaproxy.Register(vfsObj, devName, minor, driverName, snapshot.VerbsABIVersion); err != nil {
+		if err := rdmaproxy.Register(vfsObj, devName, minor, driverName, snapshot.RDMA.VerbsABIVersion); err != nil {
 			log.Warningf("rdma: register %s: %v", devSpec.Path, err)
 			continue
 		}
@@ -1131,7 +1131,7 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 	if err := c.checkHostFSAccess(need, "mount", submount.mount.Destination); err != nil {
 		return nil, err
 	}
-	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
+	fsName, opts, err := getMountNameAndOptions(spec, conf, submount, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.hostSysfs)
 	if err != nil {
 		return nil, fmt.Errorf("mountOptions failed: %w", err)
 	}
@@ -1197,7 +1197,7 @@ func (c *containerMounter) mountSubmount(ctx context.Context, spec *specs.Spec, 
 
 // getMountNameAndOptions retrieves the fsName, opts, and useOverlay values
 // used for mounts.
-func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo, productName, containerName, containerID string, fsr *fsRestore, rdmaSysfs *rdma.Snapshot) (string, *vfs.MountOptions, error) {
+func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo, productName, containerName, containerID string, fsr *fsRestore, hostSysfs *hostsysfs.Snapshot) (string, *vfs.MountOptions, error) {
 	fsName := m.mount.Type
 	var (
 		mopts        = m.mount.Options
@@ -1227,7 +1227,15 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 	case sys.Name:
 		sysData := &sys.InternalData{
 			EnableTPUProxyPaths: specutils.TPUProxyEnabled(spec, conf),
-			RDMASysfs:           rdmaSysfs,
+		}
+		if specutils.RDMAEnabled(spec, conf) {
+			sysData.HostSysfs = hostSysfs
+		} else if !sysData.EnableTPUProxyPaths && specutils.GPUFunctionalityRequested(spec, conf) && hostSysfs != nil {
+			// Without RDMA devices, omit the RDMA classes, driver links, and
+			// live port files while keeping the static PCI and NUMA topology.
+			gpuOnly := *hostSysfs
+			gpuOnly.RDMA = nil
+			sysData.HostSysfs = &gpuOnly
 		}
 		if len(productName) > 0 {
 			sysData.ProductName = productName
@@ -1803,7 +1811,7 @@ func (c *containerMounter) mountSharedMaster(ctx context.Context, spec *specs.Sp
 	// Mount the master using the options from the hint (mount annotations).
 	origOpts := mntInfo.mount.Options
 	mntInfo.mount.Options = mntInfo.hint.Mount.Options
-	fsName, opts, err := getMountNameAndOptions(spec, conf, mntInfo, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.rdmaSysfs)
+	fsName, opts, err := getMountNameAndOptions(spec, conf, mntInfo, c.l.productName, c.containerName, c.containerID, c.l.fsRestore, c.l.hostSysfs)
 	mntInfo.mount.Options = origOpts
 	if err != nil {
 		return nil, err

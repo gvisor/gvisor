@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package rdma hosts RDMA configuration and utilities shared between the
-// sentry and runsc.
-package rdma
+// Package hostsysfs holds the snapshot of the host's GPU and RDMA device
+// topology in sysfs that runsc takes and the sentry reproduces in the
+// sandbox's sysfs.
+package hostsysfs
 
 import (
 	"encoding/json"
@@ -29,7 +30,7 @@ import (
 // Path is the location inside the sandbox chroot where the serialized
 // snapshot is stored. Needed to communicate this information across the boot
 // process re-exec boundary.
-const Path = "/var/lib/gvisor/rdma_sysfs.json"
+const Path = "/var/lib/gvisor/host_sysfs.json"
 
 // PCINode is one directory in the /sys/devices/pci... hierarchy (a root
 // complex, bridge, or leaf function) with its static attribute files.
@@ -40,10 +41,11 @@ type PCINode struct {
 	// Attrs maps attribute file name to contents (verbatim, including any
 	// trailing newline).
 	Attrs map[string]string `json:"attrs"`
-	// Config is the raw PCI config space ("config" file), or nil if absent.
-	// hwloc (used by aws-ofi-nccl for NCCL topology) reads it to recover the
-	// PCI-bridge bus-number registers and PCIe link attributes; without it
-	// hwloc cannot reconstruct the bridge hierarchy.
+	// Config is the sanitized PCI config space ("config" file), or nil if
+	// absent: the 64-byte standard header plus only the read-only PCIe
+	// capability link fields (up to 256 bytes). hwloc (used by aws-ofi-nccl
+	// for NCCL topology) reads it to recover PCI-bridge bus-number registers
+	// and PCIe link attributes without exposing privileged config space.
 	Config []byte `json:"config,omitempty"`
 }
 
@@ -103,16 +105,22 @@ type NUMA struct {
 	Aggregate map[string]string `json:"aggregate"`
 }
 
-// Snapshot is the host sysfs snapshot for RDMA device topology.
+// RDMA is the RDMA device part of a Snapshot.
+type RDMA struct {
+	VerbsABIVersion string   `json:"verbs_abi_version"`
+	Devices         []Device `json:"devices"`
+}
+
+// Snapshot is the host sysfs snapshot for GPU and RDMA device topology.
 type Snapshot struct {
-	VerbsABIVersion string `json:"verbs_abi_version"`
 	// PCINodes contains every PCI directory in the closure: the leaves
-	// (NICs, the functions NCCL reads in their place, GPUs) and all their
+	// (GPUs, NICs, the functions NCCL reads in their place) and all their
 	// ancestor bridges/roots. Sorted by Path, which places parents before
 	// children.
 	PCINodes []PCINode `json:"pci_nodes"`
-	Devices  []Device  `json:"devices"`
 	NUMA     *NUMA     `json:"numa,omitempty"`
+	// RDMA is nil if the sandbox has no RDMA devices.
+	RDMA *RDMA `json:"rdma,omitempty"`
 }
 
 // safeName matches names we are willing to reproduce inside the sandbox or
@@ -145,7 +153,7 @@ func (s *Snapshot) Save(dst string) error {
 	}
 	b, err := json.Marshal(s)
 	if err != nil {
-		return fmt.Errorf("marshaling RDMA sysfs snapshot: %w", err)
+		return fmt.Errorf("marshaling host sysfs snapshot: %w", err)
 	}
 	return os.WriteFile(dst, b, 0644)
 }
@@ -162,7 +170,7 @@ func Load(src string) (*Snapshot, error) {
 	}
 	var s Snapshot
 	if err := json.Unmarshal(b, &s); err != nil {
-		return nil, fmt.Errorf("unmarshaling RDMA sysfs snapshot %q: %w", src, err)
+		return nil, fmt.Errorf("unmarshaling host sysfs snapshot %q: %w", src, err)
 	}
 	return &s, nil
 }

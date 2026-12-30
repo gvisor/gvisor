@@ -30,19 +30,20 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/ib"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostsysfs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
-	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink"
 	"gvisor.dev/gvisor/pkg/sentry/socket/netlink/nlmsg"
 	"gvisor.dev/gvisor/pkg/syserr"
 )
 
-// devData is the host sysfs snapshot served over NETLINK_RDMA, or nil if
-// rdmaproxy is disabled. It is written exactly once, by Init, and never
-// mutated afterwards, so readers need no synchronization (see Init).
-var devData *rdma.Snapshot
+// devData is the RDMA part of the host sysfs snapshot served over
+// NETLINK_RDMA, or nil if rdmaproxy is disabled. It is written exactly once,
+// by Init, and never mutated afterwards, so readers need no synchronization
+// (see Init).
+var devData *hostsysfs.RDMA
 
 // Protocol implements netlink.Protocol.
 //
@@ -58,7 +59,7 @@ var _ netlink.Protocol = (*Protocol)(nil)
 // Preconditions: Init is called at most once, during boot, before any
 // application task exists. Calling Init any later could be a data race. The
 // snapshot must not be mutated after Init.
-func Init(snap *rdma.Snapshot) {
+func Init(snap *hostsysfs.RDMA) {
 	devData = snap
 }
 
@@ -124,7 +125,7 @@ func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *n
 // rdma-core requires DEV_INDEX, DEV_NAME, PORT_INDEX, DEV_NODE_TYPE and
 // NODE_GUID in every message, and skips devices missing any of them
 // (rdma-core libibverbs/ibdev_nl.c:find_sysfs_devs_nl_cb).
-func (p *Protocol) dumpDevices(data *rdma.Snapshot, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
+func (p *Protocol) dumpDevices(data *hostsysfs.RDMA, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	hdr := msg.Header()
 	// Only the dump variant is supported; the doit variant is unused by
 	// rdma-core.
@@ -150,7 +151,7 @@ func (p *Protocol) dumpDevices(data *rdma.Snapshot, msg *nlmsg.Message, ms *nlms
 
 // getChardev handles RDMA_NLDEV_CMD_GET_CHARDEV requests, from
 // drivers/infiniband/core/nldev.c:nldev_get_chardev.
-func (p *Protocol) getChardev(data *rdma.Snapshot, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
+func (p *Protocol) getChardev(data *hostsysfs.RDMA, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	attrs, ok := chardevAttrs(msg)
 	if !ok {
 		return syserr.ErrInvalidArgument
