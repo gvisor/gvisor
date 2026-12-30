@@ -180,7 +180,12 @@ using ::gvisor::testing::SetupContainer;
 // Usage:
 //   ./setup_container test_binary [arguments forwarded to test_binary...]
 //   ./setup_container --limit-ephemeral-ports test_binary [arguments...]
+//   ./setup_container --slave-mounts [--limit-ephemeral-ports] test_binary
+//       [arguments...]
 //   ./setup_container --syscall-test runner test [--require-atime] [args...]
+//
+// --slave-mounts makes all mounts slaves, so that new mounts do not propagate
+// to the parent mount namespace. Use it only in a new mount namespace.
 int main(int argc, char* argv[], char* envp[]) {
   if (argc < 2) {
     std::cerr << "Must provide arguments to exec." << std::endl;
@@ -194,8 +199,16 @@ int main(int argc, char* argv[], char* envp[]) {
   if (!SetupContainer().ok()) {
     return 1;
   }
-  if (strcmp(argv[1], "--limit-ephemeral-ports") == 0) {
-    if (argc < 3) {
+  if (strcmp(argv[command], "--slave-mounts") == 0) {
+    if (mount(nullptr, "/", nullptr, MS_REC | MS_SLAVE, nullptr) == -1) {
+      std::cerr << "Cannot make mounts slaves: " << strerror(errno)
+                << std::endl;
+      return 1;
+    }
+    ++command;
+  }
+  if (command < argc && strcmp(argv[command], "--limit-ephemeral-ports") == 0) {
+    if (argc < command + 2) {
       std::cerr << "Must provide arguments to exec." << std::endl;
       return 2;
     }
@@ -208,7 +221,11 @@ int main(int argc, char* argv[], char* envp[]) {
       std::cerr << "Cannot prepare test network: " << err << std::endl;
       return 1;
     }
-    command = 2;
+    ++command;
+  }
+  if (command >= argc) {
+    std::cerr << "Must provide arguments to exec." << std::endl;
+    return 2;
   }
   if (execve(argv[command], &argv[command], envp) == -1) {
     std::cerr << "execv returned errno " << errno << std::endl;
