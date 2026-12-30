@@ -57,8 +57,17 @@ _templates:
     env:
       <<: *benchmarks_env
       BUILDKITE_PIPELINE_INSTALL_RUNTIME: false
+  # The Go workflow tests go_branch.sh on pull requests. Buildkite
+  # compiles the exported files in a temporary directory so its
+  # post-command hook can still run from the source checkout.
+  go_export: &go_export |
+    export_dir=$(mktemp -d)
+    trap 'rm -rf -- "$$export_dir"' EXIT
+    bazel build $${BAZEL_REMOTE_CACHE:-} --remote_download_outputs=toplevel //:go_export
+    unzip -q bazel-bin/go_export.zip -d "$$export_dir"
   netstack_test: &netstack_test
     env:
+      DOCKER_BUILD: "false"
       PACKAGES: >
         ./pkg/tcpip
         ./pkg/tcpip/adapters/gonet
@@ -172,10 +181,11 @@ steps:
   - <<: *common
     <<: *source_test
     label: ":golang: Go branch"
+    env:
+      DOCKER_BUILD: "false"
     commands:
-      - tools/go_branch.sh
-      - git checkout go && git clean -xf .
-      - go build ./...
+      - *go_export
+      - (cd "$$export_dir" && go build ./...)
     agents:
       queue: "default"
 
@@ -185,9 +195,8 @@ steps:
     <<: *netstack_test
     label: ":mac: Netstack on Mac"
     commands:
-      - tools/go_branch.sh
-      - git checkout go && git clean -xf .
-      - GOOS=darwin GOARCH=arm64 go build $$PACKAGES
+      - *go_export
+      - (cd "$$export_dir" && GOOS=darwin GOARCH=arm64 go build $$PACKAGES)
     agents:
       queue: "default"
   - <<: *common
@@ -195,9 +204,8 @@ steps:
     <<: *netstack_test
     label: ":windows: Netstack on Windows"
     commands:
-      - tools/go_branch.sh
-      - git checkout go && git clean -xf .
-      - GOOS=windows GOARCH=amd64 go build $$PACKAGES
+      - *go_export
+      - (cd "$$export_dir" && GOOS=windows GOARCH=amd64 go build $$PACKAGES)
     agents:
       queue: "default"
   - <<: *common
@@ -205,9 +213,8 @@ steps:
     <<: *netstack_test
     label: ":freebsd: Netstack on FreeBSD"
     commands:
-      - tools/go_branch.sh
-      - git checkout go && git clean -xf .
-      - GOOS=freebsd GOARCH=amd64 go build $$PACKAGES
+      - *go_export
+      - (cd "$$export_dir" && GOOS=freebsd GOARCH=amd64 go build $$PACKAGES)
     agents:
       queue: "default"
   - <<: *common
@@ -215,9 +222,8 @@ steps:
     <<: *netstack_test
     label: ":openbsd: Netstack on OpenBSD"
     commands:
-      - tools/go_branch.sh
-      - git checkout go && git clean -xf .
-      - GOOS=openbsd GOARCH=amd64 go build $$PACKAGES
+      - *go_export
+      - (cd "$$export_dir" && GOOS=openbsd GOARCH=amd64 go build $$PACKAGES)
     agents:
       queue: "default"
   - <<: *common
@@ -225,9 +231,8 @@ steps:
     <<: *netstack_test
     label: ":older_man: Netstack on 32-bit Linux"
     commands:
-      - tools/go_branch.sh
-      - git checkout go && git clean -xf .
-      - GOOS=linux GOARCH=mips go build $$PACKAGES
+      - *go_export
+      - (cd "$$export_dir" && GOOS=linux GOARCH=mips go build $$PACKAGES)
     agents:
       queue: "default"
 
