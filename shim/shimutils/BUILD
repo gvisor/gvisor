@@ -15,6 +15,7 @@ go_library(
     importpath = "gvisor.dev/gvisor/shim/shimutils",
     visibility = ["//shim:__subpackages__"],
     deps = [
+        "//pkg/cleanup",
         "//pkg/shim/v1/runtimeoptions",
         "//pkg/test/testutil",
         "//runsc/config",

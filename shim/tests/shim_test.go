@@ -213,13 +213,12 @@ func startAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService,
 
 	errGroup.Go(func() error {
 		for {
-			select {
-			case evt := <-containerd.EventChan:
-				if startEvt, ok := evt.(*eventtypes.TaskStart); ok && startEvt.ContainerID == containerID {
-					return nil
-				}
-			case <-ctx.Done():
-				return fmt.Errorf("waiting for TaskStart event for container %s: %w", containerID, ctx.Err())
+			evt, err := containerd.NextEvent(ctx)
+			if err != nil {
+				return fmt.Errorf("waiting for TaskStart event for container %s: %w", containerID, err)
+			}
+			if startEvt, ok := evt.(*eventtypes.TaskStart); ok && startEvt.ContainerID == containerID {
+				return nil
 			}
 		}
 	})
@@ -326,7 +325,10 @@ func TestPauseResumeSandbox(t *testing.T) {
 				t.Fatalf("failed to pause sandbox: %v", err)
 			}
 
-			evt := <-containerd.EventChan
+			evt, err := containerd.NextEvent(t.Context())
+			if err != nil {
+				t.Fatalf("waiting for TaskPaused event: %v", err)
+			}
 			if pausedEvt, ok := evt.(*eventtypes.TaskPaused); !ok || pausedEvt.ContainerID != sandbox.ID() {
 				t.Fatalf("expected TaskPaused event for sandbox %s, got: %#v", sandbox.ID(), evt)
 			}
@@ -338,7 +340,10 @@ func TestPauseResumeSandbox(t *testing.T) {
 				t.Fatalf("failed to resume sandbox: %v", err)
 			}
 
-			evt = <-containerd.EventChan
+			evt, err = containerd.NextEvent(t.Context())
+			if err != nil {
+				t.Fatalf("waiting for TaskResumed event: %v", err)
+			}
 			if resumedEvt, ok := evt.(*eventtypes.TaskResumed); !ok || resumedEvt.ContainerID != sandbox.ID() {
 				t.Fatalf("expected TaskResumed event for sandbox %s, got: %#v", sandbox.ID(), evt)
 			}

@@ -62,7 +62,6 @@ func newSandboxContainer(b *testing.B, containerd *shimutils.MockContainerd, arg
 	spec := shimutils.NewSandboxSpecWithArgs(args...)
 	c, err := shimutils.NewContainer(spec, containerd)
 	if err != nil {
-		containerd.Cleanup()
 		b.Fatalf("NewContainer: %v", err)
 	}
 	return c

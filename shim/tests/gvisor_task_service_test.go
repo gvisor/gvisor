@@ -21,7 +21,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -35,19 +34,10 @@ import (
 func getGvisorTaskClient(t *testing.T, socketPath string) *ttrpc.Client {
 	t.Helper()
 
-	// The shim creates the socket while it starts, so dial until the socket
-	// exists.
-	var conn net.Conn
-	for {
-		var err error
-		conn, err = net.Dial("unix", socketPath)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, syscall.ENOENT) && !errors.Is(err, syscall.ECONNREFUSED) {
-			t.Fatalf("failed to dial custom socket %s: %v", socketPath, err)
-		}
-		time.Sleep(100 * time.Millisecond)
+	// The shim listens on this socket before it accepts a Create request.
+	conn, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatalf("failed to dial custom socket %s: %v", socketPath, err)
 	}
 	t.Cleanup(func() {
 		conn.Close()
@@ -68,17 +58,10 @@ func TestGvisorTaskService(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rootTmp, err := os.MkdirTemp("/tmp", "runsc-root-")
-			if err != nil {
-				t.Fatalf("failed to create temp root: %v", err)
-			}
-			t.Cleanup(func() {
-				os.RemoveAll(rootTmp)
-			})
-
+			sharedRoot, _ := makeSharedRoot(t)
 			shimArgs := map[string]any{
 				"enable_hibernate_server": true,
-				"root":                    rootTmp,
+				"root":                    sharedRoot,
 			}
 			for k, v := range tc.shimArgs {
 				shimArgs[k] = v
@@ -100,9 +83,9 @@ func TestGvisorTaskService(t *testing.T) {
 				Type:        "tmpfs",
 				Source:      "tmpfs",
 			})
-			sandbox, _ := setupSandboxWithSpec(t, containerd, spec)
+			sandbox, taskClient := setupSandboxWithSpec(t, containerd, spec)
 
-			socketPath := filepath.Join(rootTmp, sandbox.ID()+"_sandbox.sock")
+			socketPath := filepath.Join(sharedRoot, sandbox.ID()+"_sandbox.sock")
 			client := getGvisorTaskClient(t, socketPath)
 			id := sandbox.ID()
 
@@ -273,6 +256,10 @@ func TestGvisorTaskService(t *testing.T) {
 						}
 					}
 				})
+			}
+
+			if err := killAndWaitForContainer(t.Context(), taskClient, sandbox.ID(), containerd); err != nil {
+				t.Fatalf("failed to kill sandbox: %v", err)
 			}
 		})
 	}
