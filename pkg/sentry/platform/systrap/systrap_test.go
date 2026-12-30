@@ -82,6 +82,8 @@ func (*testMemoryManager) FindVMAByName(hostarch.AddrRange, string) (hostarch.Ad
 	panic("unexpected FindVMAByName call")
 }
 
+func (*testMemoryManager) IsLayoutRandomized() bool { return true }
+
 const userCodeAddr = hostarch.Addr(0x100000)
 
 // newSystrapTest creates a real Systrap instance, maps userCode into a new

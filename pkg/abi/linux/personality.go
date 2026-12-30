@@ -17,14 +17,22 @@ package linux
 // Personality flags, used by personality(2),
 // from include/uapi/linux/personality.h.
 const (
-	SHORT_INODE   = 0x1000000
-	WHOLE_SECONDS = 0x2000000
-	PER_LINUX     = 0x0000
-	PER_BSD       = 0x0006
-	PER_HPUX      = 0x0010
+	ADDR_NO_RANDOMIZE  = 0x0040000
+	MMAP_PAGE_ZERO     = 0x0100000
+	ADDR_COMPAT_LAYOUT = 0x0200000
+	READ_IMPLIES_EXEC  = 0x0400000
+	SHORT_INODE        = 0x1000000
+	WHOLE_SECONDS      = 0x2000000
+	PER_LINUX          = 0x0000
+	PER_BSD            = 0x0006
+	PER_HPUX           = 0x0010
 )
 
-// NOTE: All of the above flags are non-security-sensitive and may be copied
-// from parent task to child task. However, this is not the case for all
-// personality bits. If adding more, check PER_CLEAR_ON_SETID and ensure that
-// these are cleared on suid/sgid execs.
+// PER_CLEAR_ON_SETID is the set of personality bits that execve clears when a
+// set-user-ID or set-group-ID bit of the file takes effect, or when the
+// permitted capabilities grow.
+const PER_CLEAR_ON_SETID = READ_IMPLIES_EXEC | ADDR_NO_RANDOMIZE | ADDR_COMPAT_LAYOUT | MMAP_PAGE_ZERO
+
+// NOTE: The Sentry accepts only some of these bits. Before you accept more
+// bits, make sure that clearing PER_CLEAR_ON_SETID bits on execve is
+// sufficient for them.

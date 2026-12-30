@@ -71,6 +71,7 @@ type memoryManager interface {
 	usermem.IO
 	MMap(ctx context.Context, opts memmap.MMapOpts) (hostarch.Addr, error)
 	FindVMAByName(ar hostarch.AddrRange, hint string) (hostarch.Addr, uint64, error)
+	IsLayoutRandomized() bool
 }
 
 // +stateify savable
@@ -165,7 +166,10 @@ func (s *State) newTrapLocked(ctx context.Context, mm memoryManager) (hostarch.A
 		}
 		if err != nil {
 			// The usertrap table has not been mapped yet.
-			addr := hostarch.Addr(rand.Int63n(int64(trapTableAddrRange.Length()-trapTableSize))).RoundDown() + trapTableAddrRange.Start
+			addr := trapTableAddrRange.Start
+			if mm.IsLayoutRandomized() {
+				addr += hostarch.Addr(rand.Int63n(int64(trapTableAddrRange.Length() - trapTableSize))).RoundDown()
+			}
 			ctx.Debugf("Map a usertrap vma at %x", addr)
 			if err := loadUsertrap(ctx, mm, addr); err != nil {
 				return 0, err

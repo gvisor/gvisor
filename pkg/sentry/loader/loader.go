@@ -98,6 +98,12 @@ type LoadArgs struct {
 	// AllowSUID indicates whether to allow ID elevation during execve.
 	AllowSUID bool
 
+	// Personality is the personality(2) of the calling task. The loader
+	// does not randomize the address space layout if the personality has
+	// ADDR_NO_RANDOMIZE after execve clears the PER_CLEAR_ON_SETID bits, if
+	// it must.
+	Personality uint32
+
 	// StartupTimeline tracks this load as part of overall sandbox startup.
 	// Only set when loading the initial task image of the root container.
 	StartupTimeline *timing.Timeline
@@ -214,19 +220,17 @@ const (
 	maxLoaderAttempts = 6
 )
 
-// loadExecutable loads an executable that is pointed to by args.File. The
-// caller is responsible for checking that the user can execute this file.
-// If nil, the path args.Filename is resolved and loaded (check that the user
-// can execute this file is done here in this case). If the executable is an
-// interpreter script rather than an ELF, the binary of the corresponding
-// interpreter will be loaded.
+// findExecutable finds the ELF executable that is pointed to by args.File.
+// The caller is responsible for checking that the user can execute this file.
+// If nil, the path args.Filename is resolved (check that the user can execute
+// this file is done here in this case). If the executable is an interpreter
+// script rather than an ELF, the binary of the corresponding interpreter is
+// found instead.
 //
 // It returns:
-//   - loadedELF, description of the loaded binary
-//   - arch.Context64 matching the binary arch
-//   - fs.Dirent of the binary file
+//   - The ELF file. The caller owns a reference on it and must DecRef it.
 //   - Possibly updated args.Argv
-func loadExecutable(ctx context.Context, args LoadArgs, wds *wouldDumpState) (loadedELF, *arch.Context64, *vfs.FileDescription, []string, error) {
+func findExecutable(ctx context.Context, args LoadArgs, wds *wouldDumpState) (*vfs.FileDescription, []string, error) {
 	for i := 0; i < maxLoaderAttempts; i++ {
 		if args.File == nil {
 			var err error
@@ -237,13 +241,13 @@ func loadExecutable(ctx context.Context, args LoadArgs, wds *wouldDumpState) (lo
 				if !errors.Is(err, linuxerr.ENOENT) {
 					ctx.Infof("Error opening %s: %v", args.Filename, err)
 				}
-				return loadedELF{}, nil, nil, nil, err
+				return nil, nil, err
 			}
 			// Ensure file is release in case the code loops or errors out.
 			defer args.File.DecRef(ctx)
 		} else {
 			if err := checkIsRegularFile(ctx, args.File, args.Filename); err != nil {
-				return loadedELF{}, nil, nil, nil, err
+				return nil, nil, err
 			}
 		}
 
@@ -257,7 +261,7 @@ func loadExecutable(ctx context.Context, args LoadArgs, wds *wouldDumpState) (lo
 			if err == io.EOF {
 				err = linuxerr.ENOEXEC
 			}
-			return loadedELF{}, nil, nil, nil, err
+			return nil, nil, err
 		}
 
 		switch {
@@ -265,36 +269,31 @@ func loadExecutable(ctx context.Context, args LoadArgs, wds *wouldDumpState) (lo
 			// Linux applies would_dump() to the terminal binprm file, see
 			// fs/exec.c:begin_new_exec().
 			wouldDump(ctx, args.File, wds)
-			loaded, ac, err := loadELF(ctx, args, wds)
-			if err != nil {
-				ctx.Infof("Error loading ELF: %v", err)
-				return loadedELF{}, nil, nil, nil, err
-			}
 			// An ELF is always terminal. Hold on to file.
 			args.File.IncRef()
-			return loaded, ac, args.File, args.Argv, err
+			return args.File, args.Argv, nil
 
 		case bytes.Equal(hdr[:2], []byte(interpreterScriptMagic)):
 			if args.CloseOnExec {
-				return loadedELF{}, nil, nil, nil, linuxerr.ENOENT
+				return nil, nil, linuxerr.ENOENT
 			}
 			args.Filename, args.Argv, err = parseInterpreterScript(ctx, args.Filename, args.File, args.Argv)
 			if err != nil {
 				ctx.Infof("Error loading interpreter script: %v", err)
-				return loadedELF{}, nil, nil, nil, err
+				return nil, nil, err
 			}
 			// Refresh the traversal limit for the interpreter.
 			*args.RemainingTraversals = linux.MaxSymlinkTraversals
 
 		default:
 			ctx.Infof("Unknown magic for %s: %v", args.Filename, hdr)
-			return loadedELF{}, nil, nil, nil, linuxerr.ENOEXEC
+			return nil, nil, linuxerr.ENOEXEC
 		}
 		// Set to nil in case we loop on a Interpreter Script.
 		args.File = nil
 	}
 
-	return loadedELF{}, nil, nil, nil, linuxerr.ELOOP
+	return nil, nil, linuxerr.ELOOP
 }
 
 // ImageInfo represents the information for the loaded image.
@@ -311,6 +310,8 @@ type ImageInfo struct {
 	// UserNamespace is the value for the image's mm_struct::user_ns, see
 	// fs/exec.c:would_dump().
 	UserNamespace *auth.UserNamespace
+	// Personality is the personality(2) of the task after execve.
+	Personality uint32
 }
 
 // Load loads args.File into a MemoryManager. If args.File is nil, the path
@@ -325,13 +326,36 @@ type ImageInfo struct {
 //   - The Task MemoryManager is empty.
 //   - Load is called on the Task goroutine.
 func Load(ctx context.Context, args LoadArgs, extraAuxv []arch.AuxEntry, vdso *VDSO) (ImageInfo, *auth.Credentials, bool, *syserr.Error) {
-	// Load the executable itself.
 	wds := wouldDumpState{userNS: auth.CredentialsFromContext(ctx).UserNamespace}
-	loaded, ac, file, newArgv, err := loadExecutable(ctx, args, &wds)
+	file, newArgv, err := findExecutable(ctx, args, &wds)
 	if err != nil {
 		return ImageInfo{}, nil, false, syserr.NewDynamic(fmt.Sprintf("failed to load %s: %v", args.Filename, err), syserr.FromError(err).ToLinux())
 	}
 	defer file.DecRef(ctx)
+
+	// Compute the new credentials before anything is mapped: the
+	// randomization of the address space layout depends on them.
+	filePrivs, err := file.GetFilePrivileges(ctx)
+	if err != nil {
+		return ImageInfo{}, nil, false, syserr.NewDynamic(fmt.Sprintf("failed to read file privileges of %s: %v", args.Filename, err), syserr.FromError(err).ToLinux())
+	}
+	c, secureExec, clearPersonality, err := auth.ComputeCredsForExec(auth.CredentialsFromContext(ctx), filePrivs, file.MappedName(ctx),
+		args.NoNewPrivs, args.StopPrivGain, args.AllowSUID)
+	if err != nil {
+		return ImageInfo{}, nil, false, syserr.NewDynamic(fmt.Sprintf("failed to update creds with file privileges: %v", err), syserr.FromError(err).ToLinux())
+	}
+	if clearPersonality {
+		args.Personality &^= linux.PER_CLEAR_ON_SETID
+	}
+
+	// Load the executable itself.
+	args.File = file
+	args.Argv = newArgv
+	loaded, ac, err := loadELF(ctx, args, &wds)
+	if err != nil {
+		ctx.Infof("Error loading ELF: %v", err)
+		return ImageInfo{}, nil, false, syserr.NewDynamic(fmt.Sprintf("failed to load %s: %v", args.Filename, err), syserr.FromError(err).ToLinux())
+	}
 	args.StartupTimeline.Reached("executable loaded")
 
 	// Load the VDSO.
@@ -379,15 +403,6 @@ func Load(ctx context.Context, args LoadArgs, extraAuxv []arch.AuxEntry, vdso *V
 	}
 	platform := stack.Bottom
 
-	filePrivs, err := file.GetFilePrivileges(ctx)
-	if err != nil {
-		return ImageInfo{}, nil, false, syserr.NewDynamic(fmt.Sprintf("failed to read file privileges of %s: %v", args.Filename, err), syserr.FromError(err).ToLinux())
-	}
-	c, secureExec, err := auth.ComputeCredsForExec(auth.CredentialsFromContext(ctx), filePrivs, file.MappedName(ctx),
-		args.NoNewPrivs, args.StopPrivGain, args.AllowSUID)
-	if err != nil {
-		return ImageInfo{}, nil, false, syserr.NewDynamic(fmt.Sprintf("failed to update creds with file privileges: %v", err), syserr.FromError(err).ToLinux())
-	}
 	secureExecInt := 0
 	if secureExec {
 		secureExecInt = 1
@@ -439,5 +454,6 @@ func Load(ctx context.Context, args LoadArgs, extraAuxv []arch.AuxEntry, vdso *V
 		Name:          name,
 		NotDumpable:   wds.notDumpable,
 		UserNamespace: wds.userNS,
+		Personality:   args.Personality,
 	}, c, secureExec, nil
 }

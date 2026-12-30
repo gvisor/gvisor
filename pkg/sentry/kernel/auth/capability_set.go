@@ -227,8 +227,16 @@ func handlePrivilegedRoot(c *Credentials, f *FilePrivileges, filename string) {
 }
 
 // ComputeCredsForExec computes the new credentials given the file privileges.
-// It returns the new creds and a bool indicating if the task is executing with
-// elevated privileges. A few words about the arguments:
+// It returns:
+//   - The new creds.
+//   - Whether the task is executing with elevated privileges.
+//   - Whether execve must clear the linux.PER_CLEAR_ON_SETID personality bits.
+//     This is true if a set-user-ID or set-group-ID bit of the file takes
+//     effect (even if the IDs do not change), or if the file would make the
+//     permitted capabilities grow (even if noNewPrivs or stopPrivGain then
+//     prevent this).
+//
+// A few words about the arguments:
 //   - c: The current credentials of the task.
 //   - f: The file privileges of the executable.
 //   - filename: The name of the executable, used for logging.
@@ -241,7 +249,7 @@ func handlePrivilegedRoot(c *Credentials, f *FilePrivileges, filename string) {
 //     gain. Note also that while noNewPrivs brings down the effective IDs down to the real IDs,
 //     allowSUID at most prevents further ID gain due the SUID/GID bits.
 func ComputeCredsForExec(c *Credentials, f FilePrivileges, filename string,
-	noNewPrivs bool, stopPrivGain bool, allowSUID bool) (*Credentials, bool, error) {
+	noNewPrivs bool, stopPrivGain bool, allowSUID bool) (*Credentials, bool, bool, error) {
 	if noNewPrivs || !allowSUID {
 		f.SetUserID = NoID
 		f.SetGroupID = NoID
@@ -291,7 +299,7 @@ func ComputeCredsForExec(c *Credentials, f FilePrivileges, filename string,
 		// ...If the process did not obtain the full set of file permitted capabilities,
 		// then execve(2) fails with the error EPERM."
 		if f.Effective && (newC.PermittedCaps&f.PermittedCaps != f.PermittedCaps) {
-			return nil, false, linuxerr.EPERM
+			return nil, false, false, linuxerr.EPERM
 		}
 	}
 	// newC.PermittedCaps and f.Effective are set differently for namespace root.
@@ -300,6 +308,7 @@ func ComputeCredsForExec(c *Credentials, f FilePrivileges, filename string,
 	// Deny privilege elevation if we have to, see commoncap.c:cap_bprm_creds_from_file().
 	gainedID := (newC.EffectiveKUID != c.RealKUID) || (newC.EffectiveKGID != c.RealKGID)
 	gainedCaps := !newC.PermittedCaps.IsSubsetOf(c.PermittedCaps)
+	clearPersonality := f.SetUserID.Ok() || f.SetGroupID.Ok() || gainedCaps
 	if (gainedID || gainedCaps) && (noNewPrivs || stopPrivGain) {
 		if noNewPrivs || !c.HasSelfCapability(linux.CAP_SETUID) {
 			newC.EffectiveKUID = c.RealKUID
@@ -326,7 +335,7 @@ func ComputeCredsForExec(c *Credentials, f FilePrivileges, filename string,
 	root := c.UserNamespace.MapToKUID(RootUID)
 	// See commoncap.c:cap_bprm_secureexec() in Linux 4.3+.
 	secureExec := gainedID || (newC.RealKUID != root && (f.Effective || !newC.PermittedCaps.IsSubsetOf(ambientCaps)))
-	return newC, secureExec, nil
+	return newC, secureExec, clearPersonality, nil
 }
 
 // TaskCapabilities represents all the capability sets for a task. Each of these
