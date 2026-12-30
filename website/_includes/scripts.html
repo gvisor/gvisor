@@ -6,7 +6,7 @@
 <script>
   $(document).ready(function() {
     $('.language-mermaid').each(function() {
-      $(this).parent().replaceWith('<div class="mermaid">' + $(this).text() + '</div>');
+      $(this).parent().replaceWith($('<div class="mermaid">').text($(this).text()));
     });
     mermaid.initialize({
       startOnLoad: true,
