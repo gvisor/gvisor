@@ -18,6 +18,7 @@ import (
 	"errors"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
 )
 
@@ -232,24 +233,18 @@ func (sc syscallTSCReferenceClocks) Sample(c ClockID) (sample, error) {
 
 	s.before = sc.Cycles()
 
-	// Don't call clockGettime to avoid a call which may call morestack.
+	// Between the cycle reads, call only nosplit functions, because a call to
+	// morestack would add to the overhead of the sample. For the same reason,
+	// check the result only after the second cycle read.
 	var ts unix.Timespec
 
-	vdsoClockGettime(c, &ts)
+	ret := vdsoClockGettime(c, &ts)
 
 	s.after = sc.Cycles()
+	if ret != 0 {
+		return sample{}, linuxerr.ErrorFromUnix(unix.Errno(-ret))
+	}
 	s.ref = ReferenceNS(ts.Nano())
 
 	return s, nil
-}
-
-// clockGettime calls SYS_CLOCK_GETTIME, returning time in nanoseconds.
-//
-// +checkescape
-func clockGettime(c ClockID) (ReferenceNS, error) {
-	var ts unix.Timespec
-
-	vdsoClockGettime(c, &ts)
-
-	return ReferenceNS(ts.Nano()), nil
 }

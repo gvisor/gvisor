@@ -106,7 +106,9 @@ extern "C" decltype(__vdso_gettimeofday) weak_gettimeofday asm("gettimeofday")
 // __vdso_time() implements time()
 extern "C" time_t __vdso_time(time_t* t) {
   struct timespec ts;
-  ClockRealtime(&ts);
+  if (ClockRealtime(&ts) != 0) {
+    return sys_time(t);
+  }
   if (t) {
     *t = ts.tv_sec;
   }

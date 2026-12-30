@@ -16,6 +16,7 @@ package time
 
 import (
 	"errors"
+	"fmt"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
@@ -57,7 +58,7 @@ func rawHostRdtsc() TSCValue {
 // best-effort basis, since a bracket that was split by preemption or a thread
 // migration says nothing useful about when the realtime read happened. If no
 // sample qualifies, errNoTSCSample is returned and the caller is expected to
-// proceed without a pair.
+// proceed without a pair. If a realtime read fails, its error is returned.
 //
 // The returned cycle count is the raw TSC. It deliberately does not include
 // any guest TSC offset applied by the platform, unlike cycleClock.Cycles.
@@ -68,11 +69,14 @@ func HostTSCRealtime() (TSCValue, ReferenceNS, error) {
 		var s sample
 		s.before = rawHostRdtsc()
 
-		// Don't call clockGettime to avoid a call which may call morestack.
+		// See syscallTSCReferenceClocks.Sample for the order of these steps.
 		var ts unix.Timespec
-		vdsoClockGettime(Realtime, &ts)
+		ret := vdsoClockGettime(Realtime, &ts)
 
 		s.after = rawHostRdtsc()
+		if ret != 0 {
+			return 0, 0, fmt.Errorf("clock_gettime(CLOCK_REALTIME): %w", unix.Errno(-ret))
+		}
 		if s.before > s.after {
 			log.Warningf("TSC went backwards: %v > %v", s.before, s.after)
 			continue

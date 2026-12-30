@@ -134,15 +134,6 @@ runtime_failures=(
   # https://gvisor.buildbuddy.io/invocation/c75c9c30-c7d5-4fe7-9165-4db8fb027f54
   -//test/syscalls:socket_inet_loopback_test_runsc_systrap_hostnet
 
-  # TODO(https://github.com/gvisor/gvisor/pull/18522): Re-enable these after
-  # the VDSO clocks stay monotonic while the calibration is refined. Soon
-  # after the sandbox starts, a VDSO read and a syscall read of the clock
-  # disagree by microseconds, in both directions.
-  # https://app.buildbuddy.io/invocation/a9ba5c7e-1502-456d-819d-954f3765c43d
-  # https://app.buildbuddy.io/invocation/fe159a4b-dfa3-4776-8e4c-ba2e8eb10e09
-  -//test/syscalls:vdso_clock_gettime_test_runsc_systrap_directfs
-  -//test/syscalls:vdso_clock_gettime_test_runsc_systrap_shared
-
   # TODO(https://github.com/gvisor/gvisor/pull/18795): Re-enable these
   # after the socket timeout tests allow for the executors' 100 and 250 Hz
   # tick rates. getsockopt returned 50 ms for a 44 ms SO_SNDTIMEO.

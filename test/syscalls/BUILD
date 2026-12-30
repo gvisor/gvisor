@@ -1413,8 +1413,25 @@ syscall_test(
 
 syscall_test(
     size = "medium",
+    # The runner tells the test which clock source to expect only if this is set.
+    args = ["--clock-source=auto"],
+    # TODO(https://github.com/gvisor/gvisor/pull/15370): Run this on both
+    # architectures, because the test and the VDSO have separate code for
+    # amd64 and arm64.
     test = "//test/syscalls/linux:vdso_clock_gettime_test",
 )
+
+# Run with each clock source on every host, whichever one auto selects.
+[
+    syscall_test(
+        size = "medium",
+        allow_native = False,
+        args = ["--clock-source=" + source],
+        save = False,
+        test = "//test/syscalls/linux:vdso_clock_gettime_%s_test" % source,
+    )
+    for source in ("counter", "host")
+]
 
 syscall_test(
     test = "//test/syscalls/linux:vdso_test",

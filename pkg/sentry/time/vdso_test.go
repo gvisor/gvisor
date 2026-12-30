@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 )
 
 func BenchmarkReferenceClockSample(b *testing.B) {
@@ -62,6 +63,13 @@ func TestClockGetTimeEINVAL(t *testing.T) {
 	ts := unix.Timespec{}
 	if ret := vdsoClockGettime(-1, &ts); ret != -int(syscall.EINVAL) {
 		t.Fatalf("Unexpected error code: %v", ret)
+	}
+}
+
+// TestSampleEINVAL tests that a failed clock read is an error, not a sample.
+func TestSampleEINVAL(t *testing.T) {
+	if s, err := (syscallTSCReferenceClocks{}).Sample(-1); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("Sample(-1) = (%+v, %v), want error %v", s, err, linuxerr.EINVAL)
 	}
 }
 
