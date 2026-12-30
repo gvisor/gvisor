@@ -467,9 +467,10 @@ func (i *inode) fileType() uint16 {
 //   - Each dentry holds one reference on its inode. The ref is acquired when
 //     the dentry is created and dropped when the dentry is destroyed.
 //   - refs == 0 means that the dentry is cache-eligible and can be added to
-//     filesystem's LRU dentry cache via checkCaching(). A cached child still
+//     filesystem's dentry cache via checkCaching(). A cached child still
 //     holds its parent's ref, so a parent can only become cache-eligible once
-//     all its children have been destroyed.
+//     all its children have been destroyed. Revived dentries (refs > 0) may
+//     remain on cachedDentries lazily until scrubbed by eviction.
 //   - refs == -1 means destroyed.
 //
 // +stateify savable
@@ -479,6 +480,10 @@ type dentry struct {
 	// refs is the reference count.
 	refs atomicbitops.Int64
 
+	// inode is the inode represented by this dentry. Kept next to refs, away
+	// from dirMu, to avoid false sharing on concurrent lookups.
+	inode *inode
+
 	// parent is this dentry's parent directory. If this dentry is
 	// a file system root, parent is nil.
 	parent atomic.Pointer[dentry] `state:".(*dentry)"`
@@ -486,9 +491,6 @@ type dentry struct {
 	// name is this dentry's name in its parent. If this dentry is
 	// a file system root, name is the empty string.
 	name string
-
-	// inode is the inode represented by this dentry.
-	inode *inode
 
 	// dirMu serializes changes to the dentry tree.
 	dirMu sync.RWMutex `state:"nosave"`
@@ -504,6 +506,11 @@ type dentry struct {
 	// cached indicates whether this dentry is on fs.cachedDentries. It is
 	// protected by cachingMu.
 	cached bool
+
+	// cacheUsed is set when a cached dentry is dropped back to refs == 0,
+	// giving it a second chance during CLOCK eviction without taking
+	// fs.cacheMu. It is protected by cachingMu.
+	cacheUsed bool `state:"nosave"`
 
 	dentryEntry
 }
@@ -636,16 +643,16 @@ func (d *dentry) checkCaching(ctx context.Context) {
 	}
 
 	if d.cached {
-		// If d is already cached, just move it to the front of the LRU.
-		fs.cacheMu.Lock()
-		fs.cachedDentries.Remove(d)
-		fs.cachedDentries.PushFront(d)
-		fs.cacheMu.Unlock()
+		// Record recent use without touching fs.cacheMu; eviction will give d
+		// a second chance before reclaiming it.
+		d.cacheUsed = true
 		d.cachingMu.Unlock()
 		return
 	}
-	// Cache the dentry, then evict the least recently used cached dentry if
-	// the cache becomes over-full.
+	// Cache the dentry, then evict a cached dentry if the cache becomes
+	// over-full. Newly inserted dentries start with cacheUsed == false so
+	// one-hit scans do not evict a hot working set.
+	d.cacheUsed = false
 	fs.cacheMu.Lock()
 	fs.cachedDentries.PushFront(d)
 	fs.cachedDentriesLen++
@@ -655,7 +662,7 @@ func (d *dentry) checkCaching(ctx context.Context) {
 	d.cachingMu.Unlock()
 
 	if shouldEvict {
-		fs.evictCachedDentry(ctx)
+		fs.evictCachedDentry(ctx, false /* evictAll */)
 	}
 }
 
@@ -673,11 +680,23 @@ func (d *dentry) removeFromCache() {
 	d.cached = false
 }
 
-// evictCachedDentry removes the least-recently-used dentry from cachedDentries
-// and evicts it. Returns true if a dentry was evicted.
-func (fs *filesystem) evictCachedDentry(ctx context.Context) bool {
+// evictCachedDentry runs a second-chance (CLOCK) sweep over cachedDentries,
+// scrubbing any revived (refs > 0) entries encountered and evicting at most
+// one dentry. When evictAll is true, maxCachedDentries and second-chance
+// rotations are bypassed. Returns true if a dentry was evicted.
+func (fs *filesystem) evictCachedDentry(ctx context.Context, evictAll bool) bool {
+	var rotations, maxRotations uint64
+	maxRotationsSet := false
 	for {
 		fs.cacheMu.Lock()
+		if !evictAll && fs.cachedDentriesLen <= fs.maxCachedDentries {
+			fs.cacheMu.Unlock()
+			return false
+		}
+		if !evictAll && !maxRotationsSet {
+			maxRotations = fs.cachedDentriesLen
+			maxRotationsSet = true
+		}
 		victim := fs.cachedDentries.Back()
 		fs.cacheMu.Unlock()
 		if victim == nil {
@@ -690,15 +709,30 @@ func (fs *filesystem) evictCachedDentry(ctx context.Context) bool {
 			victim.cachingMu.Unlock()
 			continue
 		}
+		if victim.refs.Load() != 0 {
+			victim.removeFromCache()
+			victim.cachingMu.Unlock()
+			continue
+		}
+		if !evictAll && rotations < maxRotations && victim.cacheUsed && !victim.vfsd.IsEvictable() {
+			victim.cacheUsed = false
+			fs.cacheMu.Lock()
+			fs.cachedDentries.Remove(victim)
+			fs.cachedDentries.PushFront(victim)
+			fs.cacheMu.Unlock()
+			rotations++
+			victim.cachingMu.Unlock()
+			continue
+		}
 		victim.evictAndUnlockCachingMu(ctx)
 		return true
 	}
 }
 
-// evictAllCachedDentries drains the LRU. Used during filesystem release;
-// the fs.released flag ensures the cascade doesn't re-populate the LRU.
+// evictAllCachedDentries drains cachedDentries. Used during filesystem release;
+// the fs.released flag ensures the cascade doesn't re-populate cachedDentries.
 func (fs *filesystem) evictAllCachedDentries(ctx context.Context) {
-	for fs.evictCachedDentry(ctx) {
+	for fs.evictCachedDentry(ctx, true /* evictAll */) {
 	}
 }
 
