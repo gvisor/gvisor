@@ -110,7 +110,11 @@ func (fs *Filesystem) revalidateChildLocked(ctx context.Context, vfsObj *vfs.Vir
 	child := parent.children[name]
 	for child != nil {
 		// Cached dentry exists, revalidate.
-		if child.inode.Valid(ctx, parent, name) {
+		valid, err := child.inode.Valid(ctx, parent, name)
+		if err != nil {
+			return nil, err
+		}
+		if valid {
 			break
 		}
 		delete(parent.children, name)

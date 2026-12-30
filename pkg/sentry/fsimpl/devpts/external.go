@@ -121,10 +121,10 @@ func (er *ExternalReplica) Open(ctx context.Context, rp *vfs.ResolvingPath, d *k
 // Valid implements kernfs.Inode.Valid.
 //
 // +checklocksexclude:er.root.mu
-func (er *ExternalReplica) Valid(context.Context, *kernfs.Dentry, string) bool {
+func (er *ExternalReplica) Valid(context.Context, *kernfs.Dentry, string) (bool, error) {
 	er.root.mu.Lock()
 	defer er.root.mu.Unlock()
-	return er.root.externals[er.n] == er
+	return er.root.externals[er.n] == er, nil
 }
 
 // Stat implements kernfs.Inode.Stat.

@@ -68,6 +68,10 @@ void FuseRespond(int fd, uint64_t unique, const void* payload, size_t size,
 }
 
 void FuseInit(int fd) {
+  // mount(2) queues the request before it returns.
+  struct pollfd pfd = {.fd = fd, .events = POLLIN};
+  ASSERT_THAT(poll(&pfd, 1, /*timeout=*/0), SyscallSucceedsWithValue(1));
+
   alignas(fuse_in_header) char req_buf[FUSE_MIN_READ_BUFFER];
   ASSERT_THAT(read(fd, req_buf, sizeof(req_buf)),
               SyscallSucceedsWithValue(::testing::Ge(sizeof(fuse_in_header))));
@@ -89,12 +93,14 @@ void RunFuseServer(
   ASSERT_THAT(fcntl(fd.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
   alignas(fuse_in_header) char req_buf[65536];
   while (!::testing::Test::HasFatalFailure()) {
+    // poll(2) checks the files in order. With stop_fd first, a request that
+    // was queued before stop_fd became readable is always seen.
     struct pollfd fds[] = {
-        {.fd = fd.get(), .events = POLLIN},
         {.fd = stop_fd, .events = POLLIN},
+        {.fd = fd.get(), .events = POLLIN},
     };
     ASSERT_THAT(RetryEINTR(poll)(fds, 2, -1), SyscallSucceeds());
-    if ((fds[1].revents & POLLIN) && !(fds[0].revents & POLLIN)) break;
+    if ((fds[0].revents & POLLIN) && !(fds[1].revents & POLLIN)) break;
     const auto res = RetryEINTR(read)(fd.get(), req_buf, sizeof(req_buf));
     if (res < 0 && errno == EAGAIN) continue;
     ASSERT_THAT(
