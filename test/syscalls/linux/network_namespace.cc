@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <linux/capability.h>
+#include <linux/if_addr.h>
 #include <linux/netlink.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -235,11 +236,13 @@ TEST(NetworkNamespaceTest, IPv6FlushedOnDown) {
     addr6.sin6_family = AF_INET6;
     addr6.sin6_addr = global;
 
-    // keep_addr_on_down defaults to off: bringing the interface down flushes
-    // the global address, and bringing it back up does not restore it.
+    // Linux marks a new IPv6 address tentative, even on loopback. A later
+    // duplicate address detection step clears the mark. Until then, bind to
+    // the address fails with EADDRNOTAVAIL. Linux adds an address with
+    // IFA_F_NODAD without the mark.
     ASSERT_NO_ERRNO(LinkAddLocalAddr(nlsk, lo.index, AF_INET6,
-                                     /*prefixlen=*/128, &global,
-                                     sizeof(global)));
+                                     /*prefixlen=*/128, &global, sizeof(global),
+                                     IFA_F_NODAD));
     {
       FileDescriptor s6 =
           ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_STREAM, 0));
@@ -247,6 +250,8 @@ TEST(NetworkNamespaceTest, IPv6FlushedOnDown) {
                   SyscallSucceeds());
     }
 
+    // keep_addr_on_down defaults to off: bringing the interface down flushes
+    // the global address, and bringing it back up does not restore it.
     ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, 0, IFF_UP));
     ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
 

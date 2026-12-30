@@ -128,7 +128,8 @@ PosixError PopulateRuleNlmsghdr(NetlinkModification modification,
 // Adds or removes the specified address from the specified interface.
 PosixError LinkModifyLocalAddr(FileDescriptor& fd, int index, int family,
                                int prefixlen, const void* addr, int addrlen,
-                               NetlinkModification modification) {
+                               NetlinkModification modification,
+                               uint8_t ifa_flags = 0) {
   struct request {
     struct nlmsghdr hdr;
     struct ifaddrmsg ifaddr;
@@ -145,6 +146,7 @@ PosixError LinkModifyLocalAddr(FileDescriptor& fd, int index, int family,
   req.ifaddr.ifa_index = index;
   req.ifaddr.ifa_family = family;
   req.ifaddr.ifa_prefixlen = prefixlen;
+  req.ifaddr.ifa_flags = ifa_flags;
 
   struct rtattr* rta = reinterpret_cast<struct rtattr*>(
       reinterpret_cast<int8_t*>(&req) + NLMSG_ALIGN(req.hdr.nlmsg_len));
@@ -353,9 +355,10 @@ PosixErrorOr<Link> LoopbackLink() {
 }
 
 PosixError LinkAddLocalAddr(FileDescriptor& fd, int index, int family,
-                            int prefixlen, const void* addr, int addrlen) {
+                            int prefixlen, const void* addr, int addrlen,
+                            uint8_t ifa_flags) {
   return LinkModifyLocalAddr(fd, index, family, prefixlen, addr, addrlen,
-                             NetlinkModification::kAdd);
+                             NetlinkModification::kAdd, ifa_flags);
 }
 
 PosixError LinkAddExclusiveLocalAddr(FileDescriptor& fd, int index, int family,
