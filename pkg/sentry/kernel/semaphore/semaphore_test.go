@@ -221,3 +221,85 @@ func TestUnregister(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexesAndTotalSems(t *testing.T) {
+	ctx := contexttest.Context(t)
+	creds := auth.CredentialsFromContext(ctx)
+	r := NewRegistry(auth.NewRootUserNamespace())
+
+	create := func(nsems int32) *Set {
+		t.Helper()
+		set, err := r.FindOrCreate(ctx, linux.IPC_PRIVATE, nsems, linux.FileMode(0600), true, true, true)
+		if err != nil {
+			t.Fatalf("FindOrCreate(nsems=%d) failed: %v", nsems, err)
+		}
+		return set
+	}
+	check := func(wantSets, wantSems uint32, wantHighest int32) {
+		t.Helper()
+		info := r.SemInfo()
+		if info.SemUsz != wantSets || info.SemAem != wantSems {
+			t.Errorf("SemInfo() got semusz=%d semaem=%d, want %d and %d", info.SemUsz, info.SemAem, wantSets, wantSems)
+		}
+		if got := r.HighestIndex(); got != wantHighest {
+			t.Errorf("HighestIndex() got %d, want %d", got, wantHighest)
+		}
+	}
+
+	check(0, 0, 0)
+
+	// Use more sets than one bitmap word holds.
+	const numSets = 130
+	var sets []*Set
+	var totalSems uint32
+	for i := int32(0); i < numSets; i++ {
+		set := create(i%semsMax + 1)
+		sets = append(sets, set)
+		totalSems += uint32(set.Size())
+		if got := r.FindByIndex(i); got != set {
+			t.Fatalf("FindByIndex(%d) got set %p, want %p", i, got, set)
+		}
+	}
+	check(numSets, totalSems, numSets-1)
+
+	// A user that does not own a set cannot remove it, and nothing changes.
+	other := auth.NewUserCredentials(1000, 1000, nil, nil, r.reg.UserNS)
+	if err := r.Remove(sets[3].ID(), other); err != linuxerr.EPERM {
+		t.Fatalf("Remove() by another user got %v, want EPERM", err)
+	}
+	check(numSets, totalSems, numSets-1)
+
+	// Removed indexes are used again, lowest first.
+	for _, i := range []int32{65, 3} {
+		if err := r.Remove(sets[i].ID(), creds); err != nil {
+			t.Fatalf("Remove(%d) failed: %v", sets[i].ID(), err)
+		}
+		totalSems -= uint32(sets[i].Size())
+		if got := r.FindByIndex(i); got != nil {
+			t.Errorf("FindByIndex(%d) got set %d after removal, want nil", i, got.ID())
+		}
+	}
+	check(numSets-2, totalSems, numSets-1)
+	for _, i := range []int32{3, 65, numSets} {
+		set := create(1)
+		totalSems++
+		if got := r.FindByIndex(i); got != set {
+			t.Errorf("new set is not at index %d", i)
+		}
+	}
+	check(numSets+1, totalSems, numSets)
+
+	// Fill the registry.
+	for r.SemInfo().SemUsz < setsMax {
+		create(1)
+	}
+	if _, err := r.FindOrCreate(ctx, linux.IPC_PRIVATE, 1, linux.FileMode(0600), true, true, true); err != linuxerr.ENOSPC {
+		t.Fatalf("FindOrCreate() with a full registry got %v, want ENOSPC", err)
+	}
+	if err := r.Remove(sets[7].ID(), creds); err != nil {
+		t.Fatalf("Remove(%d) failed: %v", sets[7].ID(), err)
+	}
+	if set := create(1); r.FindByIndex(7) != set {
+		t.Errorf("new set is not at index 7")
+	}
+}
