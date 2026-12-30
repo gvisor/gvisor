@@ -19,8 +19,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -429,6 +431,71 @@ func TestCreateSysmsgThreadKeepsMappedStack(t *testing.T) {
 	}
 }
 
+// TestGrowSysmsgThreads exercises a single address space across CPU updates.
+func TestGrowSysmsgThreads(t *testing.T) {
+	// The stub and its stack layout are initialized once per process.
+	const child = "SYSTRAP_GROW_CHILD"
+	if os.Getenv(child) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestGrowSysmsgThreads$")
+		cmd.Env = append(os.Environ(), child+"=1", "GOMAXPROCS=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("child failed: %v\n%s", err, out)
+		}
+		return
+	}
+	p, err := New(platform.Options{SystrapThreadReserve: 3, DisableFastPath: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	as, err := p.NewAddressSpace(platform.AddressSpaceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer as.Release()
+	s := as.(*subprocess)
+	check := func(want int) {
+		t.Helper()
+		s.kickSysmsgMu.Lock()
+		defer s.kickSysmsgMu.Unlock()
+		if s.numSysmsgThreads != want {
+			t.Fatalf("got %d sysmsg threads, want %d", s.numSysmsgThreads, want)
+		}
+	}
+	// Use a separate queue so a real stub cannot consume the pending
+	// request between setting up the counters and checking the decision.
+	busy := &subprocess{contextQueue: &contextQueue{
+		numActiveContexts: 2, numActiveThreads: 1, numThreadsToWakeup: 1,
+	}}
+	if wake, n := busy.canKickSysmsgThread(); wake || n != 0 {
+		t.Errorf("before growth: got (%t, %d), want (false, 0)", wake, n)
+	}
+
+	// Exercise thread creation in the same address space under sustained
+	// excess demand, independent of the stub sleep and wake schedule.
+	atomic.StoreUint32(&s.contextQueue.numActiveContexts, 16)
+	atomic.StoreUint32(&s.contextQueue.numActiveThreads, 8)
+	s.kickSysmsgThread()
+	check(1)
+	p.RaiseConcurrency(2)
+	check(1)
+	if wake, n := busy.canKickSysmsgThread(); wake || n != 2 {
+		t.Errorf("after growth: got (%t, %d), want (false, 2)", wake, n)
+	}
+	s.kickSysmsgThread()
+	check(2)
+	p.RaiseConcurrency(1)
+	if got := p.ConcurrencyCount(); got != 2 {
+		t.Errorf("concurrency after lower limit = %d, want 2", got)
+	}
+	p.RaiseConcurrency(8)
+	s.kickSysmsgThread()
+	s.kickSysmsgThread()
+	check(3)
+	if got := p.ConcurrencyCount(); got != 3 {
+		t.Errorf("concurrency = %d, want 3", got)
+	}
+}
+
 // TestKickSysmsgThreadStopsAtMaxThreads verifies that `kickSysmsgThread`
 // counts sysmsg threads and stacks out of use against `maxSysmsgThreads`.
 func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
@@ -471,4 +538,83 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAwakeContextsAcrossGrowth checks the per-address-space contribution
+// to the fast path threshold, including contexts awake during a raise.
+func TestAwakeContextsAcrossGrowth(t *testing.T) {
+	// Isolate process-wide stub initialization and the fast path monitor.
+	const child = "SYSTRAP_AWAKE_CHILD"
+	if os.Getenv(child) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestAwakeContextsAcrossGrowth$")
+		cmd.Env = append(os.Environ(), child+"=1", "GOMAXPROCS=4")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("child failed: %v\n%s", err, out)
+		}
+		return
+	}
+	p, err := New(platform.Options{SystrapThreadReserve: 9, DisableFastPath: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// DisableFastPath keeps the monitor from changing this flag.
+	fastpath.stubFastPathEnabled.Store(true)
+	a := &subprocess{contextQueue: &contextQueue{}}
+	b := &subprocess{contextQueue: &contextQueue{}}
+	c := &subprocess{contextQueue: &contextQueue{}}
+	check := func(want uint32, enabled bool) {
+		t.Helper()
+		if got := fastpath.nrMaxAwakeStubThreads.Load(); got != want {
+			t.Fatalf("awake stub count = %d, want %d", got, want)
+		}
+		if got := fastpath.stubFastPath(); got != enabled {
+			t.Fatalf("stub fast path = %t, want %t", got, enabled)
+		}
+	}
+	for range 12 {
+		a.incAwakeContexts()
+	}
+	check(4, true)
+	for range 6 {
+		b.incAwakeContexts()
+	}
+	check(8, true)
+	c.incAwakeContexts()
+	check(9, false)
+	b.decAwakeContexts()
+
+	// Race changes at the sixth level with its transfer to the live count.
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 4 {
+		wg.Go(func() {
+			<-start
+			for range 100 {
+				b.incAwakeContexts()
+				b.decAwakeContexts()
+			}
+		})
+	}
+	close(start)
+	p.RaiseConcurrency(6)
+	wg.Wait()
+	check(12, true) // 6 + 5 + 1
+	p.RaiseConcurrency(12)
+	check(15, true) // 9 + 5 + 1
+	for range 12 {
+		a.decAwakeContexts()
+	}
+	check(6, true)
+	for range 5 {
+		b.decAwakeContexts()
+	}
+	c.decAwakeContexts()
+	check(0, true)
+
+	// A corrupt shared count must not turn a decrement at zero into
+	// a decrement of the global counter.
+	c.decAwakeContexts()
+	check(0, true)
+	c.incAwakeContexts()
+	check(0, true)
 }

@@ -105,10 +105,14 @@ type requestStub struct {
 	done chan *thread
 }
 
-// maxSysmsgThreads is the maximum number of sysmsg threads that a subprocess
-// can create. It is based on base GOMAXPROCS and set once, so it must be set
-// after base GOMAXPROCS has been set (see loader.go:Args.NumCPU).
-var maxSysmsgThreads = 0
+// maxSysmsgThreads is the fixed capacity of the stub stack region.
+var maxSysmsgThreads int
+
+// sysmsgThreadLimit is the current per-subprocess concurrency limit.
+var sysmsgThreadLimit atomicbitops.Uint32
+
+// canGrowSysmsgThreads is fixed at platform initialization.
+var canGrowSysmsgThreads bool
 
 // maxChildThreads is the max number of all child system threads that a
 // subprocess can create, including sysmsg threads.
@@ -878,20 +882,37 @@ func (t *thread) syscallIgnoreInterrupt(
 	}
 }
 
-func (s *subprocess) incAwakeContexts() {
-	nr := atomic.AddUint32(&s.contextQueue.numAwakeContexts, 1)
-	if nr > uint32(maxSysmsgThreads) {
+// accountAwakeContext applies a change at the given per-subprocess level.
+// The nth wake and its matching sleep both cross level n. Only levels up to
+// the current thread limit contribute to the fast path load.
+func accountAwakeContext(level, delta uint32) {
+	// The shared queue can contain an invalid count that wraps at zero.
+	if level == 0 {
 		return
 	}
-	fastpath.nrMaxAwakeStubThreads.Add(1)
+	if level <= sysmsgThreadLimit.Load() {
+		fastpath.nrMaxAwakeStubThreads.Add(delta)
+		return
+	}
+	if level >= uint32(len(pendingAwake)) {
+		return
+	}
+	pendingAwake[level].Add(delta)
+	// A raise may have drained this level between the first load and Add.
+	// Swap lets either side account for the change exactly once.
+	if level <= sysmsgThreadLimit.Load() {
+		fastpath.nrMaxAwakeStubThreads.Add(pendingAwake[level].Swap(0))
+	}
+}
+
+func (s *subprocess) incAwakeContexts() {
+	nr := atomic.AddUint32(&s.contextQueue.numAwakeContexts, 1)
+	accountAwakeContext(nr, 1)
 }
 
 func (s *subprocess) decAwakeContexts() {
 	nr := atomic.AddUint32(&s.contextQueue.numAwakeContexts, ^uint32(0))
-	if nr >= uint32(maxSysmsgThreads) {
-		return
-	}
-	fastpath.nrMaxAwakeStubThreads.Add(^uint32(0))
+	accountAwakeContext(nr+1, ^uint32(0))
 }
 
 // switchToApp is called from the main SwitchToApp entrypoint.
@@ -1040,9 +1061,9 @@ func (s *subprocess) waitOnState(ctx *sharedContext) error {
 	return nil
 }
 
-// canKickSysmsgThread returns true if a new thread can be kicked.
-// The second return value is the expected number of threads after kicking a
-// new one.
+// canKickSysmsgThread reports whether to request another wakeup and how
+// many threads could run, including any outstanding wakeups. A nonzero
+// count with no new wakeup means a pending request may need a new thread.
 func (s *subprocess) canKickSysmsgThread() (bool, uint32) {
 	if s.dead.Load() {
 		return false, 0
@@ -1058,33 +1079,40 @@ func (s *subprocess) canKickSysmsgThread() (bool, uint32) {
 	nrThreadsToWakeup := atomic.LoadUint32(&s.contextQueue.numThreadsToWakeup)
 	nrActiveContexts := atomic.LoadUint32(&s.contextQueue.numActiveContexts)
 
-	nrActiveThreads += nrThreadsToWakeup + 1
-	if nrActiveThreads > nrActiveContexts {
-		// This can happen when one or more stub threads are
-		// waiting for cpu time. The host probably has more
-		// running tasks than a number of cpu-s.
-		return false, nrActiveThreads
+	if nrActiveThreads >= nrActiveContexts {
+		return false, 0
 	}
-	return true, nrActiveThreads
+	if nrThreadsToWakeup >= nrActiveContexts-nrActiveThreads {
+		// A busy stub can take queued work without consuming a wakeup.
+		// After a raise, a new thread can consume that pending request.
+		if canGrowSysmsgThreads && nrActiveThreads < sysmsgThreadLimit.Load() {
+			return false, nrActiveContexts
+		}
+		return false, 0
+	}
+	return true, nrActiveThreads + nrThreadsToWakeup + 1
 }
 
 // kickSysmsgThread returns true if it was able to wake up or create a new sysmsg
 // stub thread.
 func (s *subprocess) kickSysmsgThread() bool {
-	kick, _ := s.canKickSysmsgThread()
-	if !kick {
+	if _, n := s.canKickSysmsgThread(); n == 0 {
 		return false
 	}
 
 	s.kickSysmsgMu.Lock()
-	kick, nrThreads := s.canKickSysmsgThread()
-	if !kick {
+	wake, nrThreads := s.canKickSysmsgThread()
+	create := s.numSysmsgThreads+s.numSysmsgStacksOutOfUse < maxSysmsgThreads &&
+		s.numSysmsgThreads < int(nrThreads) && s.numSysmsgThreads < int(sysmsgThreadLimit.Load())
+	if !wake && !create {
 		s.kickSysmsgMu.Unlock()
 		return false
 	}
 	numTimesStubKicked.Increment()
-	atomic.AddUint32(&s.contextQueue.numThreadsToWakeup, 1)
-	if s.numSysmsgThreads+s.numSysmsgStacksOutOfUse < maxSysmsgThreads && s.numSysmsgThreads < int(nrThreads) {
+	if wake {
+		atomic.AddUint32(&s.contextQueue.numThreadsToWakeup, 1)
+	}
+	if create {
 		s.numSysmsgThreads++
 		s.kickSysmsgMu.Unlock()
 		if err := s.createSysmsgThread(); err != nil {

@@ -360,3 +360,16 @@ const ContMgrSetNetworkArgs = "containerManager.SetNetworkArgs"
 // ContMgrGetNetworkConfig returns the network interfaces and routes applied
 // during the creation of root container.
 const ContMgrGetNetworkConfig = "containerManager.GetNetworkConfig"
+
+// ContMgrRaiseCPUCount raises the number of CPUs visible in the sandbox.
+const ContMgrRaiseCPUCount = "containerManager.RaiseCPUCount"
+
+// RaiseCPUCountArgs are arguments to the RaiseCPUCount method.
+type RaiseCPUCountArgs struct {
+	// NumCPU is the new CPU count.
+	NumCPU int32
+
+	// CPUQuota and CPUPeriod are the raw host CFS settings, as passed at boot.
+	CPUQuota  int64
+	CPUPeriod int64
+}

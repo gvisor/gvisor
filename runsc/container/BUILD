@@ -55,7 +55,9 @@ go_test(
         "console_test.go",
         "container_save_restore_test.go",
         "container_test.go",
+        "cpu_count_test.go",
         "devices_test.go",
+        "fake_sentry_test.go",
         "fdparking_test.go",
         "fscheckpoint_cordon_test.go",
         "metric_server_test.go",
@@ -84,6 +86,7 @@ go_test(
     deps = [
         "//pkg/abi/linux",
         "//pkg/cleanup",
+        "//pkg/control/server",
         "//pkg/cpuid",
         "//pkg/hostos",
         "//pkg/log",
@@ -115,6 +118,7 @@ go_test(
         "//test/metricclient",
         "@com_github_cenkalti_backoff//:go_default_library",
         "@com_github_creack_pty//:go_default_library",
+        "@com_github_gofrs_flock//:go_default_library",
         "@com_github_google_go_cmp//cmp:go_default_library",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@com_github_vishvananda_netlink//:go_default_library",
@@ -141,6 +145,7 @@ go_test(
     size = "large",
     srcs = [
         "container_test.go",
+        "fake_sentry_test.go",
         "fscheckpoint_compat_test.go",
         "multi_container_test.go",
     ],
@@ -160,6 +165,7 @@ go_test(
     deps = [
         "//pkg/abi/linux",
         "//pkg/cleanup",
+        "//pkg/control/server",
         "//pkg/hostos",
         "//pkg/log",
         "//pkg/sentry/control/controlapi",

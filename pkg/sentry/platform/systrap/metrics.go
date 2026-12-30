@@ -276,16 +276,6 @@ var (
 		curState:        sentryOffStubOff,
 		monitorWakeup:   make(chan struct{}, 1),
 	}
-
-	// fastPathContextLimit is the maximum number of contexts after which the fast
-	// path in stub threads is disabled. Its value can be higher than the number of
-	// CPU-s, because the Sentry is running with higher priority than stub threads,
-	// deepSleepTimeout is much shorter than the Linux scheduler timeslice, so the
-	// only thing that matters here is whether the Sentry handles syscall faster
-	// than the overhead of scheduling another stub thread.
-	//
-	// It is set after maxSysmsgThreads is initialized.
-	fastPathContextLimit = uint32(0)
 )
 
 // recordActivity notes that the platform did some work during the current
@@ -357,8 +347,6 @@ func (s *fastPathState) park() {
 // controlFastPath is used to spawn a goroutine when creating the Systrap
 // platform.
 func controlFastPath() {
-	fastPathContextLimit = uint32(maxSysmsgThreads * 2)
-
 	for {
 		time.Sleep(recordingPeriod)
 
@@ -389,7 +377,9 @@ func (s *fastPathState) sentryFastPath() bool {
 
 //go:nosplit
 func (s *fastPathState) stubFastPath() bool {
-	return s.stubFastPathEnabled.Load() && (s.nrMaxAwakeStubThreads.Load() <= fastPathContextLimit)
+	// A short spin costs less than scheduling another stub thread. Allow
+	// up to twice the current concurrency before disabling the fast path.
+	return s.stubFastPathEnabled.Load() && s.nrMaxAwakeStubThreads.Load() <= 2*sysmsgThreadLimit.Load()
 }
 
 // enableSentryFP is a wrapper to unconditionally enable sentry FP and increment
@@ -466,7 +456,7 @@ func (s *fastPathState) shouldDisableSentryFP(stubMedian, sentryMedian cpuTicks)
 		// Assume the number of productive stubs is the core count on the
 		// system, not counting the 1 core taken by the dispatcher for
 		// the fast path.
-		n := cpuTicks(maxSysmsgThreads - 1)
+		n := cpuTicks(sysmsgThreadLimit.Load() - 1)
 		// If the sentry fastpath is causing the stub latency to be
 		// higher than normal, the point at which it's considered to be
 		// too high is when the time saved via the sentry fastpath is

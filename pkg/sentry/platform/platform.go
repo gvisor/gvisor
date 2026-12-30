@@ -624,6 +624,9 @@ type Options struct {
 	// DisableFastPath, if true, completely disables the Systrap fast path.
 	DisableFastPath bool
 
+	// SystrapThreadReserve reserves stack slots for future CPU growth.
+	SystrapThreadReserve int
+
 	// ApplicationCores is used by KVM to determine the correct amount of
 	// vCPUs to create.
 	ApplicationCores int

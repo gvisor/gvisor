@@ -117,6 +117,10 @@ var (
 	// control goroutine.
 	latencyMonitoring sync.Once
 
+	// pendingAwake[n] counts address spaces with at least n awake contexts
+	// while n is above the live thread limit. Index zero is unused.
+	pendingAwake []atomic.Uint32
+
 	// archState stores architecture-specific details used in the platform.
 	archState sysmsg.ArchState
 
@@ -303,7 +307,13 @@ func New(opts platform.Options) (*Systrap, error) {
 		// CPUID information has been initialized at this point.
 		archState.Init()
 		// Base GOMAXPROCS has been set at this point.
-		maxSysmsgThreads = gomaxprocs.Base()
+		initial := gomaxprocs.Base()
+		maxSysmsgThreads = max(initial, opts.SystrapThreadReserve)
+		canGrowSysmsgThreads = maxSysmsgThreads > initial
+		if canGrowSysmsgThreads {
+			pendingAwake = make([]atomic.Uint32, maxSysmsgThreads+1)
+		}
+		sysmsgThreadLimit.Store(uint32(initial))
 		// Account for syscall thread.
 		maxChildThreads = maxSysmsgThreads + 1
 	}
@@ -319,9 +329,7 @@ func New(opts platform.Options) (*Systrap, error) {
 		// Configure address space parameters for the current host's
 		// VA width. Must be called before any Context64 is created.
 		configureSystrapAddressSpace()
-		// Don't use sentry and stub fast paths if here is just one cpu,
-		// or if the fast path has been explicitly disabled.
-		neverEnableFastPath = opts.DisableFastPath || min(runtime.NumCPU(), gomaxprocs.Base()) == 1
+		neverEnableFastPath = opts.DisableFastPath
 
 		// Convert the spin/deep-sleep timeouts into cputicks() units for
 		// the current architecture. Must happen before stubInit(), which
@@ -355,10 +363,8 @@ func New(opts platform.Options) (*Systrap, error) {
 		return nil, stubErr
 	}
 
-	if !neverEnableFastPath {
-		latencyMonitoring.Do(func() {
-			go controlFastPath()
-		})
+	if min(runtime.NumCPU(), gomaxprocs.Base()) > 1 {
+		startLatencyMonitoring()
 	}
 
 	opts.StartupTimer.Reached("waiting for membarrier")
@@ -417,9 +423,40 @@ func (*Systrap) NewContext(ctx pkgcontext.Context) platform.Context {
 	return c
 }
 
+func startLatencyMonitoring() {
+	if !neverEnableFastPath {
+		latencyMonitoring.Do(func() {
+			go controlFastPath()
+		})
+	}
+}
+
+// RaiseConcurrency lets existing and new address spaces start additional
+// threads on demand. The stub address layout is fixed before the first fork.
+func (*Systrap) RaiseConcurrency(n uint) {
+	limit := uint32(min(n, uint(maxSysmsgThreads)))
+	for {
+		old := sysmsgThreadLimit.Load()
+		if limit <= old {
+			return
+		}
+		if sysmsgThreadLimit.CompareAndSwap(old, limit) {
+			// Include contexts that stayed awake across the raise.
+			var added uint32
+			for i := old + 1; i <= limit; i++ {
+				added += pendingAwake[i].Swap(0)
+			}
+			fastpath.nrMaxAwakeStubThreads.Add(added)
+			// runtime.NumCPU can still reflect a narrower startup cpuset.
+			startLatencyMonitoring()
+			return
+		}
+	}
+}
+
 // ConcurrencyCount implements platform.Platform.ConcurrencyCount.
 func (*Systrap) ConcurrencyCount() int {
-	return maxSysmsgThreads
+	return int(sysmsgThreadLimit.Load())
 }
 
 type constructor struct{}

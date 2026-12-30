@@ -49,6 +49,26 @@ func TestDeviceCgroupPolicy(t *testing.T) {
 	}
 }
 
+func TestSystrapThreadReserve(t *testing.T) {
+	for _, value := range []int{-1, 0, 4, 4096, 4097} {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		RegisterFlags(fs)
+		if err := fs.Set("systrap-thread-reserve", fmt.Sprint(value)); err != nil {
+			t.Fatal(err)
+		}
+		c, err := NewFromFlags(fs)
+		if value < 0 || value > 4096 {
+			if err == nil {
+				t.Errorf("accepted reserve %d", value)
+			}
+			continue
+		}
+		if err != nil || c.SystrapThreadReserve != value {
+			t.Errorf("reserve %d: config=%v, error=%v", value, c, err)
+		}
+	}
+}
+
 func TestDefault(t *testing.T) {
 	testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
 	RegisterFlags(testFlags)

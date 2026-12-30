@@ -515,6 +515,9 @@ type Config struct {
 	// SystrapDisableFastPath disables the Systrap fast path entirely.
 	SystrapDisableFastPath bool `flag:"systrap-disable-fast-path"`
 
+	// SystrapThreadReserve is the minimum number of sysmsg thread slots per address space.
+	SystrapThreadReserve int `flag:"systrap-thread-reserve"`
+
 	// Nftables enables support for nftables to be used instead of iptables.
 	Nftables bool `flag:"TESTONLY-nftables"`
 
@@ -634,6 +637,9 @@ func (c *Config) PlatformDeviceFor(platform string) string {
 // Config.Override and Config.ApplyBundles do not validate, so callers must call
 // Validate once they are done overriding.
 func (c *Config) Validate() error {
+	if c.SystrapThreadReserve < 0 || c.SystrapThreadReserve > 4096 {
+		return fmt.Errorf("systrap-thread-reserve must be in [0, 4096], got %d", c.SystrapThreadReserve)
+	}
 	paths, err := parsePlatformDevicePaths(c.PlatformDevicePath)
 	if err != nil {
 		return err

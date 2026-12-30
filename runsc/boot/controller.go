@@ -748,6 +748,28 @@ func (cm *containerManager) Resume(_, _ *struct{}) error {
 	return control.PostResume(cm.l.k, nil)
 }
 
+// RaiseCPUCount raises the number of CPUs visible to the application and
+// updates the guest cgroup CPU bandwidth to match the host.
+func (cm *containerManager) RaiseCPUCount(args *sentryapi.RaiseCPUCountArgs, _ *struct{}) error {
+	log.Debugf("containerManager.RaiseCPUCount: %+v", args)
+	if args.NumCPU <= 0 || args.NumCPU > kernel.MaxApplicationCores {
+		return fmt.Errorf("RaiseCPUCount: invalid NumCPU %d", args.NumCPU)
+	}
+	cm.l.mu.Lock()
+	defer cm.l.mu.Unlock()
+	if cm.l.state == restoreFailed {
+		return fmt.Errorf("RaiseCPUCount: sandbox restore failed: %w", cm.l.restoreErr)
+	}
+	cm.l.raisedCPUs = max(cm.l.raisedCPUs, args.NumCPU)
+	cm.l.cpuQuota, cm.l.cpuPeriod = args.CPUQuota, args.CPUPeriod
+	if cm.l.state == restoringUnstarted {
+		// Restore replaces cm.l.k without cm.l.mu; Loader.run applies this to
+		// the restored kernel.
+		return nil
+	}
+	return cm.l.raiseCPUCountLocked()
+}
+
 // Wait waits for the init process in the given container.
 func (cm *containerManager) Wait(cid *string, waitStatus *uint32) error {
 	log.Debugf("containerManager.Wait, cid: %s", *cid)

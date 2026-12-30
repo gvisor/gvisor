@@ -73,6 +73,7 @@ go_test(
     name = "sandbox_test",
     size = "small",
     srcs = [
+        "cpu_test.go",
         "fdparking_test.go",
         "metrics_test.go",
         "network_test.go",

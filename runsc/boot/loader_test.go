@@ -41,6 +41,7 @@ import (
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/gomaxprocs"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/control"
@@ -3693,4 +3694,64 @@ func TestRestoreTakesFDParkingSocket(t *testing.T) {
 	expectOpen(t, r)
 	unix.Close(fds[1])
 	expectEOF(t, r)
+}
+
+func TestRaiseCPUCountAfterRestoreFailed(t *testing.T) {
+	l, stop := startTestLoader(t)
+	defer stop()
+	cm := &containerManager{l: l}
+	before := l.k.ApplicationCores()
+
+	l.mu.Lock()
+	l.state = restoreFailed
+	l.restoreErr = fmt.Errorf("restore failed")
+	l.mu.Unlock()
+
+	if err := cm.RaiseCPUCount(&sentryapi.RaiseCPUCountArgs{NumCPU: int32(before) + 2}, nil); err == nil {
+		t.Errorf("RaiseCPUCount() succeeded after a failed restore, want error")
+	}
+	if got := l.k.ApplicationCores(); got != before {
+		t.Errorf("ApplicationCores() = %d, want %d", got, before)
+	}
+}
+
+// A raise sent while restore replaces the kernel must leave the replaced
+// kernel alone and reach the restored one when it starts.
+func TestRaiseCPUCountDuringRestore(t *testing.T) {
+	l, cleanup, err := createLoader(testConfig(), testSpec())
+	if err != nil {
+		t.Fatalf("error creating loader: %v", err)
+	}
+	defer l.Destroy()
+	defer cleanup()
+	defer l.ctrl.srv.Stop(time.Hour)
+	cm := &containerManager{l: l}
+	base := gomaxprocs.Base()
+	t.Cleanup(func() { gomaxprocs.SetBase(base) })
+
+	l.mu.Lock()
+	restoredK := l.k
+	// As restore leaves it before LoadFrom; using it would panic.
+	l.k = &kernel.Kernel{Platform: restoredK.Platform}
+	l.state = restoringUnstarted
+	l.mu.Unlock()
+
+	want := restoredK.ApplicationCores() + 2
+	if err := cm.RaiseCPUCount(&sentryapi.RaiseCPUCountArgs{NumCPU: int32(want), CPUQuota: -1, CPUPeriod: 100000}, nil); err != nil {
+		t.Fatalf("RaiseCPUCount() failed: %v", err)
+	}
+
+	l.mu.Lock()
+	l.k = restoredK
+	l.mu.Unlock()
+	if got := restoredK.ApplicationCores(); got == want {
+		t.Fatalf("ApplicationCores() = %d before the restored kernel started", got)
+	}
+	go func() { <-l.ctrl.manager.startResultChan }()
+	if err := l.Run(); err != nil {
+		t.Fatalf("Run() failed: %v", err)
+	}
+	if got := restoredK.ApplicationCores(); got != want {
+		t.Errorf("restored ApplicationCores() = %d, want %d", got, want)
+	}
 }
