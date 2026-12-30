@@ -1722,17 +1722,16 @@ func (d *dentry) doAllocate(ctx context.Context, offset, length uint64, allocate
 	d.inode.metadataMu.Lock()
 	defer d.inode.metadataMu.Unlock()
 
-	// Allocating a smaller size is a noop.
-	size := offset + length
-	if d.inode.cachedMetadataAuthoritative() && size <= d.inode.size.RacyLoad() {
-		return nil
-	}
-
+	// Call allocate even if the range is within the file size: it may cover a
+	// hole, which needs blocks to be allocated.
 	err := allocate()
 	if err != nil {
 		return err
 	}
-	d.inode.updateSizeLocked(size)
+	// Allocating never shrinks the file.
+	if size := offset + length; size > d.inode.size.RacyLoad() {
+		d.inode.updateSizeLocked(size)
+	}
 	if d.inode.cachedMetadataAuthoritative() {
 		d.touchCMtimeLocked()
 	}

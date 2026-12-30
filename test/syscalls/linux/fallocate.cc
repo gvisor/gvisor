@@ -125,6 +125,30 @@ TEST_F(AllocateTest, FallocateTimestamps) {
   EXPECT_TRUE(ts_gt(after.st_ctim, before.st_ctim));
 }
 
+// Allocating a hole inside the file must update the timestamps and keep the
+// size.
+TEST_F(AllocateTest, FallocateInsideFileSize) {
+  ASSERT_THAT(ftruncate(test_file_fd_.get(), 8192), SyscallSucceeds());
+
+  struct stat before;
+  ASSERT_THAT(fstat(test_file_fd_.get(), &before), SyscallSucceeds());
+
+  absl::SleepFor(absl::Milliseconds(10));
+
+  ASSERT_THAT(fallocate(test_file_fd_.get(), 0, 0, 4096), SyscallSucceeds());
+
+  struct stat after;
+  ASSERT_THAT(fstat(test_file_fd_.get(), &after), SyscallSucceeds());
+  EXPECT_EQ(after.st_size, 8192);
+
+  const auto ts_gt = [](const struct timespec& a, const struct timespec& b) {
+    return (a.tv_sec > b.tv_sec) ||
+           (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
+  };
+  EXPECT_TRUE(ts_gt(after.st_mtim, before.st_mtim));
+  EXPECT_TRUE(ts_gt(after.st_ctim, before.st_ctim));
+}
+
 TEST_F(AllocateTest, FallocateKeepSize) {
   if (IsRunningOnGvisor()) {
     EXPECT_THAT(fallocate(test_file_fd_.get(), FALLOC_FL_KEEP_SIZE, 0, 10),
