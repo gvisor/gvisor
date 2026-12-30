@@ -298,6 +298,9 @@ func (*runExitMain) execute(t *Task) taskRunState {
 
 	t.ResetKcov()
 
+	// Handle the robust futex list before waking cleartid.
+	t.exitRobustList()
+
 	// If the task has a cleartid, and the thread group wasn't killed by a
 	// signal, handle that before releasing the MM.
 	if t.cleartid != 0 {
@@ -312,9 +315,6 @@ func (*runExitMain) execute(t *Task) taskRunState {
 			// If the CopyOut fails, there's nothing we can do.
 		}
 	}
-
-	// Handle the robust futex list.
-	t.exitRobustList()
 
 	// Update max RSS before releasing the task's MM.
 	t.tg.pidns.owner.mu.Lock()

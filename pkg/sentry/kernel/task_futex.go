@@ -91,7 +91,7 @@ func (t *Task) exitRobustList() {
 	}
 
 	// Wake up normal elements.
-	for hostarch.Addr(next) != addr {
+	for hostarch.Addr(next&^1) != addr {
 		// We traverse to the next element of the list before we
 		// actually wake anything. This prevents the race where waking
 		// this futex causes a modification of the list.
@@ -100,10 +100,10 @@ func (t *Task) exitRobustList() {
 		// Try to decode the next element in the list before waking the
 		// current futex. But don't check the error until after we've
 		// woken the current futex. Linux does it in this order too
-		_, nextErr := next.CopyIn(t, hostarch.Addr(next))
+		_, nextErr := next.CopyIn(t, hostarch.Addr(next&^1))
 
 		// Wakeup the current futex if it's not pending.
-		if thisLockAddr != pendingLockAddr {
+		if thisLockAddr&^1 != pendingLockAddr&^1 {
 			t.wakeRobustListOne(thisLockAddr)
 		}
 
@@ -161,12 +161,12 @@ func (t *Task) wakeRobustListOne(addr hostarch.Addr) {
 
 		// Wake waiters if there are any.
 		if f&linux.FUTEX_WAITERS != 0 {
-			private := f&linux.FUTEX_PRIVATE_FLAG != 0
+			// Robust futexes always use shared keys (see Linux handle_futex_death).
 			if pi {
-				t.Futex().UnlockPI(t, addr, tid, private)
+				t.Futex().UnlockPI(t, addr, tid, false /* private */)
 				return
 			}
-			t.Futex().Wake(t, addr, private, linux.FUTEX_BITSET_MATCH_ANY, 1)
+			t.Futex().Wake(t, addr, false /* private */, linux.FUTEX_BITSET_MATCH_ANY, 1)
 		}
 
 		// Done.
