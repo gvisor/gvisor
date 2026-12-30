@@ -35,6 +35,12 @@ INSTANTIATE_TEST_SUITE_P(IPv4UDPUnboundSockets,
                          IPv4UDPUnboundExternalNetworkingSocketTest,
                          ::testing::ValuesIn(GetSockets()));
 
+INSTANTIATE_TEST_SUITE_P(IPv4UDPBroadcastBoundSockets,
+                         IPv4UDPBroadcastBoundSocketTest,
+                         ::testing::Combine(::testing::ValuesIn(GetSockets()),
+                                            ::testing::Values(V4Broadcast(),
+                                                              V4Any())));
+
 }  // namespace
 }  // namespace testing
 }  // namespace gvisor
