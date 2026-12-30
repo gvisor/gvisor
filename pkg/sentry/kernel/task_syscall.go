@@ -20,6 +20,7 @@ import (
 	"runtime/trace"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/bits"
 	"gvisor.dev/gvisor/pkg/errors"
@@ -267,7 +268,8 @@ func (t *Task) doSyscallSeccomp(sysno uintptr, args arch.SyscallArguments, stage
 	// Check seccomp filters. The nil check is for performance (as seccomp use
 	// is rare), not needed for correctness.
 	if t.seccomp.Load() != nil && !t.consumeSeccompRestartSyscallBypass(sysno) {
-		switch r := t.checkSeccompSyscall(int32(sysno), args, hostarch.Addr(t.Arch().IP()), stage == syscallStageAfterSeccompStop); r {
+		ip := hostarch.Addr(t.Arch().IP())
+		switch r, listenerInfo := t.checkSeccompSyscall(int32(sysno), args, ip, stage == syscallStageAfterSeccompStop); r {
 		case linux.SECCOMP_RET_ERRNO, linux.SECCOMP_RET_TRAP:
 			t.Debugf("Syscall %d: denied by seccomp", sysno)
 			return (*runSyscallExit)(nil)
@@ -284,6 +286,16 @@ func (t *Task) doSyscallSeccomp(sysno uintptr, args arch.SyscallArguments, stage
 		case linux.SECCOMP_RET_TRACE:
 			t.Debugf("Syscall %d: stopping for PTRACE_EVENT_SECCOMP", sysno)
 			return (*runSyscallAfterPtraceEventSeccomp)(nil)
+		case linux.SECCOMP_RET_USER_NOTIF:
+			if listenerInfo == nil {
+				// SECCOMP_RET_USER_NOTIF with no registered listener: return ENOSYS
+				return t.doSyscallError(linuxerr.ENOSYS)
+			}
+			t.Debugf("Syscall %d: sending seccomp user notification", sysno)
+			if next, ok := t.seccompUserNotify(listenerInfo, int32(sysno), args, ip); ok {
+				return next
+			}
+			// The supervisor thread let the syscall continue
 		default:
 			panic(fmt.Sprintf("Unknown seccomp result %d", r))
 		}
@@ -419,7 +431,7 @@ func (t *Task) doVsyscall(addr hostarch.Addr, sysno uintptr) taskRunState {
 	// arguments and none of the vsyscalls uses more than two arguments.
 	args := t.Arch().SyscallArgs()
 	if t.seccomp.Load() != nil && !t.consumeSeccompRestartSyscallBypass(sysno) {
-		switch r := t.checkSeccompSyscall(int32(sysno), args, addr, false /* recheckAfterTrace */); r {
+		switch r, _ := t.checkSeccompSyscall(int32(sysno), args, addr, false /* recheckAfterTrace */); r {
 		case linux.SECCOMP_RET_ERRNO, linux.SECCOMP_RET_TRAP:
 			t.Debugf("vsyscall %d, caller %x: denied by seccomp", sysno, t.Arch().Value(caller))
 			return (*runApp)(nil)
@@ -434,6 +446,12 @@ func (t *Task) doVsyscall(addr hostarch.Addr, sysno uintptr) taskRunState {
 			return (*runExit)(nil)
 		case linux.SECCOMP_RET_KILL_THREAD:
 			t.Debugf("vsyscall %d: killed by seccomp", sysno)
+			t.PrepareExit(linux.WaitStatusTerminationSignal(linux.SIGSYS))
+			return (*runExit)(nil)
+		case linux.SECCOMP_RET_USER_NOTIF:
+			// User notification is not implemented for vsyscalls. Kill the
+			// task, which is also the result of an action that is not known.
+			t.Debugf("vsyscall %d: killed by seccomp: user notification is not implemented for vsyscalls", sysno)
 			t.PrepareExit(linux.WaitStatusTerminationSignal(linux.SIGSYS))
 			return (*runExit)(nil)
 		default:

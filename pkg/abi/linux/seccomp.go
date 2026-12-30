@@ -32,16 +32,35 @@ const (
 	SECCOMP_GET_ACTION_AVAIL = 2
 	SECCOMP_GET_NOTIF_SIZES  = 3
 
-	SECCOMP_FILTER_FLAG_TSYNC        = 1
-	SECCOMP_FILTER_FLAG_NEW_LISTENER = 1 << 3
+	SECCOMP_FILTER_FLAG_TSYNC              = 1
+	SECCOMP_FILTER_FLAG_NEW_LISTENER       = 1 << 3
+	SECCOMP_FILTER_FLAG_TSYNC_ESRCH        = 1 << 4
+	SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV = 1 << 5
 
 	SECCOMP_USER_NOTIF_FLAG_CONTINUE = 1
 
+	SECCOMP_IOC_MAGIC = '!'
+
 	SECCOMP_IOCTL_NOTIF_RECV      = 0xc0502100
 	SECCOMP_IOCTL_NOTIF_SEND      = 0xc0182101
+	SECCOMP_IOCTL_NOTIF_ID_VALID  = 0x40082102
+	SECCOMP_IOCTL_NOTIF_ADDFD     = 0x40182103
 	SECCOMP_IOCTL_NOTIF_SET_FLAGS = 0x40082104
 
+	SECCOMP_NOTIFY_ADDFD_SIZE_VER0   = 24
+	SECCOMP_NOTIFY_ADDFD_SIZE_LATEST = SECCOMP_NOTIFY_ADDFD_SIZE_VER0
+
+	// SECCOMP_IOCTL_NOTIF_ID_VALID_WRONG_DIR has the same meaning as
+	// SECCOMP_IOCTL_NOTIF_ID_VALID. Linux got the constant wrong at
+	// first and now must accept both to maintain backwards compatibility.
+	//
+	// We do the same.
+	SECCOMP_IOCTL_NOTIF_ID_VALID_WRONG_DIR = 0x80082102
+
 	SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP = 1
+
+	SECCOMP_ADDFD_FLAG_SETFD = 1 << 0
+	SECCOMP_ADDFD_FLAG_SEND  = 1 << 1
 )
 
 // BPFAction is an action for a BPF filter.
@@ -119,6 +138,7 @@ type SockFprog struct {
 // passed to seccomp-bpf filters.
 //
 // +marshal
+// +stateify savable
 type SeccompData struct {
 	_ structs.HostLayout
 	// Nr is the system call number.
@@ -165,6 +185,18 @@ type SeccompNotif struct {
 	Pid   int32
 	Flags uint32
 	Data  SeccompData
+}
+
+// SeccompNotifAddFD is equivalent to struct seccomp_notif_addfd.
+//
+// +marshal
+type SeccompNotifAddFD struct {
+	_          structs.HostLayout
+	ID         uint64
+	Flags      uint32
+	SrcFD      uint32
+	NewFD      uint32
+	NewFDFlags uint32
 }
 
 // String returns a human-friendly representation of this `SeccompData`.

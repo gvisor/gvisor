@@ -220,7 +220,7 @@ func Prctl(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 			return 0, nil, linuxerr.EINVAL
 		}
 
-		ctrl, err := seccomp(t, linux.SECCOMP_SET_MODE_FILTER, 0, args[2].Pointer())
+		_, ctrl, err := seccomp(t, linux.SECCOMP_SET_MODE_FILTER, 0, args[2].Pointer())
 		if err != nil {
 			return 0, nil, err
 		}

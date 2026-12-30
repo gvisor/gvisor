@@ -46,6 +46,7 @@
 #include "gtest/gtest.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "test/syscalls/linux/seccomp_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -70,63 +71,6 @@ namespace gvisor {
 namespace testing {
 
 namespace {
-
-// A syscall not implemented by Linux that we don't expect to be called.
-#ifdef __x86_64__
-constexpr uint32_t kFilteredSyscall = SYS_vserver;
-#elif __aarch64__
-// ARM64 leaves the architecture-specific range (244-259) unassigned.
-// https://github.com/torvalds/linux/blob/7d0a66e4b/scripts/syscall.tbl#L291-L305
-constexpr uint32_t kFilteredSyscall = 259;
-#endif
-
-// Applies a seccomp-bpf filter that returns `filtered_result` for
-// `sysno` and allows all other syscalls. Async-signal-safe.
-void ApplySeccompFilter(uint32_t sysno, uint32_t filtered_result,
-                        uint32_t flags = 0) {
-  // "Prior to [PR_SET_SECCOMP], the task must call prctl(PR_SET_NO_NEW_PRIVS,
-  // 1) or run with CAP_SYS_ADMIN privileges in its namespace." -
-  // Documentation/prctl/seccomp_filter.txt
-  //
-  // prctl(PR_SET_NO_NEW_PRIVS, 1) may be called repeatedly; calls after the
-  // first are no-ops.
-  TEST_PCHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
-  MaybeSave();
-
-  struct sock_filter filter[] = {
-      // A = seccomp_data.arch
-      BPF_STMT(BPF_LD | BPF_ABS | BPF_W, 4),
-#if defined(__x86_64__)
-      // if (A != AUDIT_ARCH_X86_64) goto kill
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 4),
-#elif defined(__aarch64__)
-      // if (A != AUDIT_ARCH_AARCH64) goto kill
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 0, 4),
-#else
-#error "Unknown architecture"
-#endif
-      // A = seccomp_data.nr
-      BPF_STMT(BPF_LD | BPF_ABS | BPF_W, 0),
-      // if (A != sysno) goto allow
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, sysno, 0, 1),
-      // return filtered_result
-      BPF_STMT(BPF_RET | BPF_K, filtered_result),
-      // allow: return SECCOMP_RET_ALLOW
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-      // kill: return SECCOMP_RET_KILL
-      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL),
-  };
-  struct sock_fprog prog;
-  prog.len = std::size(filter);
-  prog.filter = filter;
-  if (flags) {
-    TEST_CHECK(syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, flags, &prog) ==
-               0);
-  } else {
-    TEST_PCHECK(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) == 0);
-  }
-  MaybeSave();
-}
 
 void ApplySeccompArg1Filter(uint32_t sysno, uint32_t a, uint32_t action_a,
                             uint32_t b, uint32_t action_b) {
@@ -797,6 +741,39 @@ TEST(SeccompTest, TsyncAppliesToAllThreads) {
       << "status " << status;
 }
 
+TEST(SeccompTest, TsyncEsrchWithoutTsyncInstallsFilter) {
+  EXPECT_THAT(InForkedProcess([] {
+                ApplySeccompFilter(kFilteredSyscall,
+                                   SECCOMP_RET_ERRNO | ENOTNAM,
+                                   SECCOMP_FILTER_FLAG_TSYNC_ESRCH);
+                TEST_CHECK(syscall(kFilteredSyscall) == -1 && errno == ENOTNAM);
+              }),
+              IsPosixErrorOkAndHolds(0));
+}
+
+TEST(SeccompTest, TsyncWithTsyncEsrchAppliesToAllThreads) {
+  // A checkpoint interrupts the read(2) of the thread.
+  const DisableSave ds;
+  EXPECT_THAT(
+      InForkedProcess([] {
+        // The thread starts before the main thread installs the
+        // filter, and waits until the install is done.
+        int fds[2];
+        TEST_PCHECK(pipe(fds) == 0);
+        ScopedThread thread([&fds] {
+          char c = 0;
+          TEST_PCHECK(read(fds[0], &c, 1) == 1);
+          TEST_CHECK(syscall(kFilteredSyscall) == -1 && errno == ENOTNAM);
+        });
+        ApplySeccompFilter(
+            kFilteredSyscall, SECCOMP_RET_ERRNO | ENOTNAM,
+            SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_TSYNC_ESRCH);
+        TEST_PCHECK(write(fds[1], "x", 1) == 1);
+        thread.Join();
+      }),
+      IsPosixErrorOkAndHolds(0));
+}
+
 // This test will validate that seccomp(2) rejects unsupported flags.
 TEST(SeccompTest, SeccompRejectsUnknownFlags) {
   // No seccomp filter flag uses the high bit.
@@ -804,6 +781,37 @@ TEST(SeccompTest, SeccompRejectsUnknownFlags) {
   ASSERT_THAT(
       syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, kInvalidFlag, nullptr),
       SyscallFailsWithErrno(EINVAL));
+}
+
+TEST(SeccompTest, GetActionAvail) {
+  const uint32_t kActions[] = {
+      SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_KILL_THREAD, SECCOMP_RET_TRAP,
+      SECCOMP_RET_ERRNO,        SECCOMP_RET_USER_NOTIF,  SECCOMP_RET_TRACE,
+      SECCOMP_RET_LOG,          SECCOMP_RET_ALLOW,
+  };
+  for (uint32_t action : kActions) {
+    EXPECT_THAT(syscall(__NR_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action),
+                SyscallSucceeds())
+        << "action " << action;
+  }
+}
+
+TEST(SeccompTest, GetActionAvailRejectsInvalidArguments) {
+  // The value between SECCOMP_RET_KILL_THREAD and SECCOMP_RET_TRAP is not an
+  // action.
+  constexpr uint32_t kUnknownAction = 0x00010000;
+  uint32_t action = kUnknownAction;
+  EXPECT_THAT(syscall(__NR_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  // An action with data is not an action.
+  action = SECCOMP_RET_ERRNO | EPERM;
+  EXPECT_THAT(syscall(__NR_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, &action),
+              SyscallFailsWithErrno(EOPNOTSUPP));
+  action = SECCOMP_RET_USER_NOTIF;
+  EXPECT_THAT(syscall(__NR_seccomp, SECCOMP_GET_ACTION_AVAIL, 1, &action),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(__NR_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, nullptr),
+              SyscallFailsWithErrno(EFAULT));
 }
 
 TEST(SeccompTest, LeastPermissiveFilterReturnValueApplies) {
@@ -859,7 +867,7 @@ TEST(SeccompTest, EmptyProgramIsRejected) {
   struct sock_fprog prog;
   prog.len = 0;
   prog.filter = nullptr;
-  ASSERT_THAT(syscall(__NR_seccomp, SECCOMP_MODE_FILTER, &prog),
+  ASSERT_THAT(syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog),
               SyscallFailsWithErrno(EINVAL));
   MaybeSave();
   ASSERT_THAT(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0),
@@ -927,7 +935,7 @@ TEST(SeccompTest, ProgramTooLargeIsRejected) {
   struct sock_fprog prog;
   prog.len = std::size(filter);
   prog.filter = filter;
-  ASSERT_THAT(syscall(__NR_seccomp, SECCOMP_MODE_FILTER, &prog),
+  ASSERT_THAT(syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog),
               SyscallFailsWithErrno(EINVAL));
   MaybeSave();
   ASSERT_THAT(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0),
@@ -948,10 +956,26 @@ TEST(SeccompTest, SeccompValidatesAllFilterFlags) {
   prog.len = std::size(filter);
   prog.filter = filter;
 
-  // 1. TSYNC should SUCCEED (supported)
+  // 1. TSYNC, NEW_LISTENER and TSYNC_ESRCH should SUCCEED (supported)
   EXPECT_THAT(syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
                       SECCOMP_FILTER_FLAG_TSYNC, &prog),
               SyscallSucceeds());
+
+  int64_t ret = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
+                        SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
+  EXPECT_THAT(ret, SyscallSucceeds());
+  if (ret >= 0) {
+    close(ret);
+  }
+
+  ret = syscall(
+      __NR_seccomp, SECCOMP_SET_MODE_FILTER,
+      SECCOMP_FILTER_FLAG_TSYNC_ESRCH | SECCOMP_FILTER_FLAG_NEW_LISTENER,
+      &prog);
+  EXPECT_THAT(ret, SyscallSucceeds());
+  if (ret >= 0) {
+    close(ret);
+  }
 
   // 2. Non-supported flags should FAIL with EINVAL
   EXPECT_THAT(syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
@@ -961,22 +985,6 @@ TEST(SeccompTest, SeccompValidatesAllFilterFlags) {
   EXPECT_THAT(syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
                       SECCOMP_FILTER_FLAG_SPEC_ALLOW, &prog),
               SyscallFailsWithErrno(EINVAL));
-
-  int64_t ret = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
-                        SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
-  EXPECT_THAT(ret, SyscallFailsWithErrno(EINVAL));
-  if (ret > 0) {
-    close(ret);
-  }
-
-  ret = syscall(
-      __NR_seccomp, SECCOMP_SET_MODE_FILTER,
-      SECCOMP_FILTER_FLAG_TSYNC_ESRCH | SECCOMP_FILTER_FLAG_NEW_LISTENER,
-      &prog);
-  EXPECT_THAT(ret, SyscallFailsWithErrno(EINVAL));
-  if (ret > 0) {
-    close(ret);
-  }
   // LINT.ThenChange(../../../runsc/specutils/seccomp.go)
 }
 

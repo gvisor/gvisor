@@ -39,16 +39,16 @@ func TestSharedSeccompCacheArchitecture(t *testing.T) {
 		t.Fatal(err)
 	}
 	parent := &Task{image: TaskImage{st: &SyscallTable{AuditNumber: linux.AUDIT_ARCH_X86_64}}}
-	filters := taskSeccomp{filters: []SyscallFilter{NewSyscallFilter(program)}}
+	filters := taskSeccomp{filters: []SyscallFilter{NewSyscallFilter(program, nil)}}
 	filters.populateCache(parent)
 	child := &Task{image: TaskImage{st: &SyscallTable{AuditNumber: linux.AUDIT_ARCH_AARCH64}}}
 	child.seccomp.Store(&filters)
-	if got := child.evaluateSyscallFilters(0, arch.SyscallArguments{}, 0); got != uint32(denied) {
-		t.Fatalf("different architecture: got %#x, want %#x", got, uint32(denied))
+	if got, _ := child.evaluateSyscallFilters(0, arch.SyscallArguments{}, 0); got != denied {
+		t.Fatalf("different architecture: got %#x, want %#x", uint32(got), uint32(denied))
 	}
 	child.image.st = parent.image.st
-	if got := child.evaluateSyscallFilters(0, arch.SyscallArguments{}, 0); got != uint32(linux.SECCOMP_RET_ALLOW) {
-		t.Fatalf("original architecture: got %#x, want %#x", got, uint32(linux.SECCOMP_RET_ALLOW))
+	if got, _ := child.evaluateSyscallFilters(0, arch.SyscallArguments{}, 0); got != linux.SECCOMP_RET_ALLOW {
+		t.Fatalf("original architecture: got %#x, want %#x", uint32(got), uint32(linux.SECCOMP_RET_ALLOW))
 	}
 }
 
@@ -81,7 +81,7 @@ func TestSeccompCacheInput(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ts := taskSeccomp{filters: []SyscallFilter{NewSyscallFilter(program)}}
+			ts := taskSeccomp{filters: []SyscallFilter{NewSyscallFilter(program, nil)}}
 			ts.populateCache(task)
 			if ts.cacheAuditNumber != auditNumber {
 				t.Fatalf("cache architecture: got %#x, want %#x", ts.cacheAuditNumber, auditNumber)
@@ -135,8 +135,8 @@ func TestSeccompFixedActions(t *testing.T) {
 		filters []SyscallFilter
 	}{
 		{"alone", []SyscallFilter{filter}},
-		{"first", []SyscallFilter{filter, NewSyscallFilter(allow)}},
-		{"last", []SyscallFilter{NewSyscallFilter(allow), filter}},
+		{"first", []SyscallFilter{filter, NewSyscallFilter(allow, nil)}},
+		{"last", []SyscallFilter{NewSyscallFilter(allow, nil), filter}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task := &Task{image: TaskImage{st: &SyscallTable{AuditNumber: auditNumber}}}
@@ -160,15 +160,15 @@ func TestSeccompFixedActions(t *testing.T) {
 				{-1, fromProgram},
 				{sentry.MaxSyscallNum + 1, fromProgram},
 			} {
-				if got := task.evaluateSyscallFilters(sc.sysno, arch.SyscallArguments{}, 0); got != uint32(sc.want) {
-					t.Errorf("syscall %d: got %#x, want %#x", sc.sysno, got, uint32(sc.want))
+				if got, _ := task.evaluateSyscallFilters(sc.sysno, arch.SyscallArguments{}, 0); got != sc.want {
+					t.Errorf("syscall %d: got %#x, want %#x", sc.sysno, uint32(got), uint32(sc.want))
 				}
 			}
 
 			// The fixed actions do not apply to other architectures.
 			task.image.st = &SyscallTable{AuditNumber: linux.AUDIT_ARCH_AARCH64}
-			if got := task.evaluateSyscallFilters(fixedSysno, arch.SyscallArguments{}, 0); got != uint32(fromProgram) {
-				t.Errorf("syscall %d on another architecture: got %#x, want %#x", fixedSysno, got, uint32(fromProgram))
+			if got, _ := task.evaluateSyscallFilters(fixedSysno, arch.SyscallArguments{}, 0); got != fromProgram {
+				t.Errorf("syscall %d on another architecture: got %#x, want %#x", fixedSysno, uint32(got), uint32(fromProgram))
 			}
 			ts.populateCache(task)
 			if got := ts.cache[fixedSysno]; got != fromProgram {
@@ -220,7 +220,7 @@ func TestSeccompFixedActionsWithOtherFilter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		other := NewSyscallFilter(program)
+		other := NewSyscallFilter(program, nil)
 		for _, order := range []struct {
 			name    string
 			filters []SyscallFilter
@@ -240,8 +240,8 @@ func TestSeccompFixedActionsWithOtherFilter(t *testing.T) {
 				if got := ts.cache[sysno]; got != wantCache {
 					t.Errorf("cache: got %#x, want %#x", uint32(got), uint32(wantCache))
 				}
-				if got := task.evaluateSyscallFilters(sysno, arch.SyscallArguments{}, 0); got != uint32(tc.want) {
-					t.Errorf("result: got %#x, want %#x", got, uint32(tc.want))
+				if got, _ := task.evaluateSyscallFilters(sysno, arch.SyscallArguments{}, 0); got != tc.want {
+					t.Errorf("result: got %#x, want %#x", uint32(got), uint32(tc.want))
 				}
 			})
 		}
@@ -268,7 +268,7 @@ func TestSeccompFixedActionKillProcess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, filters := range [][]SyscallFilter{{filter, NewSyscallFilter(program)}, {NewSyscallFilter(program), filter}} {
+		for _, filters := range [][]SyscallFilter{{filter, NewSyscallFilter(program, nil)}, {NewSyscallFilter(program, nil), filter}} {
 			task := &Task{image: TaskImage{st: &SyscallTable{AuditNumber: auditNumber}}}
 			ts := &taskSeccomp{filters: filters}
 			ts.populateCache(task)
@@ -305,7 +305,7 @@ func TestSeccompFixedActionSameAction(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		other := NewSyscallFilter(program)
+		other := NewSyscallFilter(program, nil)
 		for _, tc := range []struct {
 			name    string
 			filters []SyscallFilter
@@ -326,8 +326,8 @@ func TestSeccompFixedActionSameAction(t *testing.T) {
 				if got := ts.cache[sysno]; got != wantCache {
 					t.Errorf("cache: got %#x, want %#x", uint32(got), uint32(wantCache))
 				}
-				if got := task.evaluateSyscallFilters(sysno, arch.SyscallArguments{}, 0); got != uint32(tc.want) {
-					t.Errorf("result: got %#x, want %#x", got, uint32(tc.want))
+				if got, _ := task.evaluateSyscallFilters(sysno, arch.SyscallArguments{}, 0); got != tc.want {
+					t.Errorf("result: got %#x, want %#x", uint32(got), uint32(tc.want))
 				}
 			})
 		}

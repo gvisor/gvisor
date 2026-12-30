@@ -296,6 +296,8 @@ func (*runExitMain) execute(t *Task) taskRunState {
 
 	lastExiter := t.exitThreadGroup()
 
+	t.seccomp.Load().addRefs(-1)
+
 	t.ResetKcov()
 
 	// If the task has a cleartid, and the thread group wasn't killed by a
