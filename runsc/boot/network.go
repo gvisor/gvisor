@@ -22,6 +22,7 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/gomaxprocs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -115,14 +116,64 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 			return fmt.Errorf("unknown bind value: %d", v)
 		}
 	}
+	// The PCAP file and the NAT blob follow the FDs of all links.
+	pcapIdx := wantFDs
 	if args.PCAP {
 		wantFDs++
 	}
+	natIdx := wantFDs
 	if args.NATBlob {
 		wantFDs++
 	}
 	if got := len(args.FilePayload.Files); got != wantFDs {
-		return fmt.Errorf("args.FilePayload.Files has %d FDs but we need %d entries based on FDBasedLinks, XDPLinks, and PCAP", got, wantFDs)
+		return fmt.Errorf("args.FilePayload.Files has %d FDs but we need %d entries based on FDBasedLinks, XDPLinks, PCAP, and NATBlob", got, wantFDs)
+	}
+
+	const packetTruncateSize = 4096
+	if args.PCAP {
+		if err := sniffer.WritePCAPHeader(args.FilePayload.Files[pcapIdx], packetTruncateSize); err != nil {
+			return fmt.Errorf("failed to write PCAP header: %w", err)
+		}
+	}
+	// setUpLink adds packet logging and a queueing discipline to the endpoint of
+	// an external link, as requested. All links write to the same capture. It
+	// takes ownership of linkEP, and closes it if it returns an error.
+	setUpLink := func(
+		linkEP stack.LinkEndpoint,
+		name string,
+		kind config.QueueingDiscipline,
+		tbfRate uint64,
+		tbfBurst uint32,
+	) (stack.LinkEndpoint, stack.QueueingDiscipline, error) {
+		cu := cleanup.Make(func() { linkEP.Close() })
+		defer cu.Clean()
+
+		if args.PCAP {
+			fd, err := unix.Dup(int(args.FilePayload.Files[pcapIdx].Fd()))
+			if err != nil {
+				return nil, nil, fmt.Errorf("failed to dup PCAP FD: %w", err)
+			}
+			linkEP = sniffer.NewWithWriter(linkEP, os.NewFile(uintptr(fd), "pcap-file"), packetTruncateSize)
+		} else if args.LogPackets {
+			linkEP = sniffer.New(linkEP)
+		}
+
+		var qDisc stack.QueueingDiscipline
+		switch kind {
+		case config.QDiscNone:
+		case config.QDiscFIFO:
+			log.Infof("Enabling FIFO QDisc on %q", name)
+			qDisc = fifo.New(linkEP, gomaxprocs.Base(), 1000)
+		case config.QDiscTBF:
+			log.Infof("Enabling TBF QDisc on %q rate=%d burst=%d", name, tbfRate, tbfBurst)
+			var err error
+			qDisc, err = tbf.New(linkEP, n.Stack.Clock(), tbfRate, tbfBurst, 1000)
+			if err != nil {
+				return nil, nil, fmt.Errorf("creating TBF qdisc for %q: %w", name, err)
+			}
+		}
+		cu.Release()
+		return linkEP, qDisc, nil
 	}
 
 	nicids := make(map[string]tcpip.NICID)
@@ -205,35 +256,9 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 				return err
 			}
 
-			// Setup packet logging if requested.
-			if args.PCAP {
-				newFD, err := unix.Dup(int(args.FilePayload.Files[fdOffset].Fd()))
-				if err != nil {
-					return fmt.Errorf("failed to dup pcap FD: %v", err)
-				}
-				const packetTruncateSize = 4096
-				linkEP, err = sniffer.NewWithWriter(linkEP, os.NewFile(uintptr(newFD), "pcap-file"), packetTruncateSize)
-				if err != nil {
-					return fmt.Errorf("failed to create PCAP logger: %v", err)
-				}
-				fdOffset++
-			} else if args.LogPackets {
-				linkEP = sniffer.New(linkEP)
-			}
-
-			var qDisc stack.QueueingDiscipline
-			switch link.QDisc {
-			case config.QDiscNone:
-			case config.QDiscFIFO:
-				log.Infof("Enabling FIFO QDisc on %q", link.Name)
-				qDisc = fifo.New(linkEP, gomaxprocs.Base(), 1000)
-			case config.QDiscTBF:
-				log.Infof("Enabling TBF QDisc on %q rate=%d burst=%d", link.Name, link.TBFRate, link.TBFBurst)
-				var err error
-				qDisc, err = tbf.New(linkEP, n.Stack.Clock(), link.TBFRate, link.TBFBurst, 1000)
-				if err != nil {
-					return fmt.Errorf("creating TBF qdisc for %q: %w", link.Name, err)
-				}
+			linkEP, qDisc, err := setUpLink(linkEP, link.Name, link.QDisc, link.TBFRate, link.TBFBurst)
+			if err != nil {
+				return err
 			}
 
 			log.Infof("Enabling interface %q with id %d on addresses %+v (%v) w/ %d channels", link.Name, nicID, link.Addresses, mac, link.NumChannels)
@@ -293,7 +318,6 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 			}
 		}
 
-		// Setup packet logging if requested.
 		mac := tcpip.LinkAddress(link.LinkAddress)
 		linkEP, err := xdp.New(&xdp.Options{
 			FD:                fd,
@@ -308,34 +332,9 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 			return err
 		}
 
-		if args.PCAP {
-			newFD, err := unix.Dup(int(args.FilePayload.Files[fdOffset].Fd()))
-			if err != nil {
-				return fmt.Errorf("failed to dup pcap FD: %v", err)
-			}
-			const packetTruncateSize = 4096
-			linkEP, err = sniffer.NewWithWriter(linkEP, os.NewFile(uintptr(newFD), "pcap-file"), packetTruncateSize)
-			if err != nil {
-				return fmt.Errorf("failed to create PCAP logger: %v", err)
-			}
-			fdOffset++
-		} else if args.LogPackets {
-			linkEP = sniffer.New(linkEP)
-		}
-
-		var qDisc stack.QueueingDiscipline
-		switch link.QDisc {
-		case config.QDiscNone:
-		case config.QDiscFIFO:
-			log.Infof("Enabling FIFO QDisc on %q", link.Name)
-			qDisc = fifo.New(linkEP, gomaxprocs.Base(), 1000)
-		case config.QDiscTBF:
-			log.Infof("Enabling TBF QDisc on %q rate=%d burst=%d", link.Name, link.TBFRate, link.TBFBurst)
-			var err error
-			qDisc, err = tbf.New(linkEP, n.Stack.Clock(), link.TBFRate, link.TBFBurst, 1000)
-			if err != nil {
-				return fmt.Errorf("creating TBF qdisc for %q: %w", link.Name, err)
-			}
+		linkEP, qDisc, err := setUpLink(linkEP, link.Name, link.QDisc, link.TBFRate, link.TBFBurst)
+		if err != nil {
+			return err
 		}
 
 		log.Infof("Enabling interface %q with id %d on addresses %+v (%v) w/ %d channels", link.Name, nicID, link.Addresses, mac, link.NumChannels)
@@ -393,7 +392,7 @@ func (n *Network) CreateLinksAndRoutes(args *sentryapi.CreateLinksAndRoutesArgs,
 	// Set NAT table rules if necessary.
 	if args.NATBlob {
 		log.Infof("Replacing NAT table")
-		iptReplaceBlob, err := io.ReadAll(args.FilePayload.Files[fdOffset])
+		iptReplaceBlob, err := io.ReadAll(args.FilePayload.Files[natIdx])
 		if err != nil {
 			return fmt.Errorf("failed to read iptables blob: %v", err)
 		}
