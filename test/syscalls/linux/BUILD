@@ -4313,6 +4313,7 @@ cc_binary(
         ":socket_netlink_util",
         "//test/util:capability_util",
         "//test/util:file_descriptor",
+        "//test/util:fs_util",
         "//test/util:posix_error",
         "//test/util:save_util",
         "//test/util:socket_util",

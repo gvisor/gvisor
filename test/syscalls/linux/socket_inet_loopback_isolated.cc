@@ -28,6 +28,7 @@
 #include "test/syscalls/linux/socket_inet_loopback_test_params.h"
 #include "test/util/capability_util.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/fs_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
@@ -43,7 +44,21 @@ namespace {
 using SocketInetLoopbackIsolatedTest =
     ::testing::TestWithParam<SocketInetTestParam>;
 
+// IgnoreResetInTimeWait makes TIME_WAIT ignore a RST. By default, Linux ends
+// TIME_WAIT when one arrives. This can happen without a RST from the test: if
+// the ACK of the last FIN is late, the passive side sends the FIN again. By the
+// time that the active side acknowledges it, the passive side is closed, and
+// answers with a RST.
+PosixError IgnoreResetInTimeWait() {
+  if (IsRunningOnGvisor()) {
+    // Netstack always ignores the RST, and the file is read-only.
+    return NoError();
+  }
+  return SetContents("/proc/sys/net/ipv4/tcp_rfc1337", "1");
+}
+
 TEST_P(SocketInetLoopbackIsolatedTest, TCPActiveCloseTimeWaitTest) {
+  ASSERT_NO_ERRNO(IgnoreResetInTimeWait());
   SocketInetTestParam const& param = GetParam();
   sockaddr_storage listen_addr, conn_bound_addr;
   listen_addr = param.listener.addr;
@@ -58,6 +73,7 @@ TEST_P(SocketInetLoopbackIsolatedTest, TCPActiveCloseTimeWaitTest) {
 }
 
 TEST_P(SocketInetLoopbackIsolatedTest, TCPActiveCloseTimeWaitReuseTest) {
+  ASSERT_NO_ERRNO(IgnoreResetInTimeWait());
   SocketInetTestParam const& param = GetParam();
   sockaddr_storage listen_addr, conn_bound_addr;
   listen_addr = param.listener.addr;
