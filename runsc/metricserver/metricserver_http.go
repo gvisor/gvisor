@@ -53,6 +53,7 @@ func (m *metricServer) serveIndex(w *httpResponseWriter, req *http.Request) http
 		}
 		return httpResult{http.StatusNotFound, errors.New("path not found")}
 	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteString("<html><head><title>runsc metrics</title></head><body>")
 	w.WriteString("<p>You have reached the runsc metrics server page!</p>")
 	w.WriteString(`<p>To see actual metric data, head over to <a href="/metrics">/metrics</a>.</p>`)
@@ -94,6 +95,10 @@ func logRequest(f func(w *httpResponseWriter, req *http.Request) httpResult) fun
 				log.Warningf("Request: %s %s: Panic:\n%v", req.Method, req.URL.Path, r)
 			}
 		}()
+		// Responses can contain text from the request, so browsers must not guess
+		// that they are HTML. Handlers can set another type.
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		result := f(&httpResponseWriter{resp: w}, req)
 		if result.err != nil {
 			http.Error(w, result.err.Error(), result.code)
