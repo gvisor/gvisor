@@ -112,10 +112,7 @@ func (p *printer) index() {
 			continue
 		}
 		if o.size == 0 {
-			ti := o.ti
-			if o.exact != nil {
-				ti = o.exact
-			}
+			ti := o.decodeType
 			if p.zeroObjs == nil {
 				p.zeroObjs = make(map[reflect.Type]int)
 			}
@@ -188,10 +185,7 @@ func (p *printer) printf(format string, args ...any) error {
 }
 
 func (p *printer) object(o *decObject) error {
-	ti := o.ti
-	if o.exact != nil {
-		ti = o.exact
-	}
+	ti := o.decodeType
 	switch o.kind {
 	case objKindValue:
 		return p.value(reflect.NewAt(ti.typ, o.base).Elem(), 0)
@@ -199,11 +193,11 @@ func (p *printer) object(o *decObject) error {
 		n := int(o.size / ti.size)
 		return p.value(reflect.NewAt(reflect.ArrayOf(n, ti.typ), o.base).Elem(), 0)
 	case objKindMap:
-		if o.mapType == nil {
+		if ti == nil {
 			return p.write("map(unreferenced)")
 		}
 		m := o.base
-		return p.mapValue(reflect.NewAt(o.mapType.typ, unsafe.Pointer(&m)).Elem(), 0)
+		return p.mapValue(reflect.NewAt(ti.typ, unsafe.Pointer(&m)).Elem(), 0)
 	}
 	return nil
 }
