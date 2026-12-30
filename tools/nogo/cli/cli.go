@@ -152,8 +152,9 @@ func (c *checkCommon) execute(fn func() (check.FindingSet, facts.Serializer, err
 // Check implements subcommands.Command for the "check" command.
 type Check struct {
 	checkCommon
+	Archive string
+	Export  string
 	Package string
-	Binary  string
 }
 
 // Name implements subcommands.Command.Name.
@@ -163,16 +164,16 @@ func (*Check) Name() string {
 
 // Synopsis implements subcommands.Command.Synopsis.
 func (*Check) Synopsis() string {
-	return "Generate facts and findings for a specific named package and sources."
+	return "Generate facts, findings and export data for a specific named package and sources."
 }
 
 // Usage implements subcommands.Command.Usage.
 func (*Check) Usage() string {
 	return `check <srcs...>
 
-	Generates facts and findings for a specific named package and sources.
-	This command should generally be considered a "low-level" command, and
-	it is recommend that you use bundle or mod instead.
+	Generates facts, findings and export data for a specific named package
+	and sources. This command should generally be considered a "low-level"
+	command, and it is recommend that you use bundle or mod instead.
 
 `
 }
@@ -180,6 +181,8 @@ func (*Check) Usage() string {
 // SetFlags implements subcommands.Command.SetFlags.
 func (c *Check) SetFlags(fs *flag.FlagSet) {
 	c.setFlags(fs, "check")
+	fs.StringVar(&c.Archive, "archive", "", "compiled package (required outside the standard library)")
+	fs.StringVar(&c.Export, "export", "", "export data output file (optional)")
 	fs.StringVar(&c.Package, "package", "", "package for analysis (required)")
 }
 
@@ -189,9 +192,15 @@ func (c *Check) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) subc
 		c.Package = "main" // Default, no imports.
 	}
 
+	export, err := openOutput(c.Export, nil)
+	if err != nil {
+		return failure("opening export data: %v", err)
+	}
+	defer closeOutput(export)
+
 	// Perform the analysis.
 	if err := c.execute(func() (check.FindingSet, facts.Serializer, error) {
-		return check.Package(c.Package /* path */, fs.Args() /* srcs */)
+		return check.Package(c.Package /* path */, fs.Args() /* srcs */, c.Archive, export)
 	}); err != nil {
 		return failure("%v", err)
 	}
@@ -202,6 +211,7 @@ func (c *Check) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) subc
 // Bundle implements subcommands.Command for the "bundle" command.
 type Bundle struct {
 	checkCommon
+	Export string
 	Root   string
 	Prefix string
 	Filter string
@@ -214,15 +224,16 @@ func (*Bundle) Name() string {
 
 // Synopsis implements subcommands.Command.Synopsis.
 func (*Bundle) Synopsis() string {
-	return "Generate facts and findings for a set of sources."
+	return "Generate facts, findings and export data for a set of sources."
 }
 
 // Usage implements subcommands.Command.Usage.
 func (*Bundle) Usage() string {
-	return `bundle <srcs...>
+	return `bundle -export=<dir> <srcs...>
 
-	Generates facts and findings for a collection of standard library
-	source files. Each package name is inferred from the path, assuming a
+	Generates facts, findings and export data for a collection of standard
+	library source files. The export directory receives one .x file for
+	each package. Each package name is inferred from the path, assuming a
 	standard package structure. The stripped prefix is determined by
 	regular expression.
 
@@ -232,12 +243,17 @@ func (*Bundle) Usage() string {
 // SetFlags implements subcommands.Command.SetFlags.
 func (b *Bundle) SetFlags(fs *flag.FlagSet) {
 	b.setFlags(fs, "bundle")
+	fs.StringVar(&b.Export, "export", "", "export data output directory (required)")
 	fs.StringVar(&b.Root, "root", "", "root regular expression (for package discovery)")
 	fs.StringVar(&b.Prefix, "prefix", "", "package prefix to apply (for complete names)")
 }
 
 // Execute implements subcommands.Command.Execute.
 func (b *Bundle) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) subcommands.ExitStatus {
+	if b.Export == "" {
+		return failure("bundle requires -export")
+	}
+
 	// Perform the analysis.
 	if err := b.execute(func() (check.FindingSet, facts.Serializer, error) {
 		// Discover the correct common root.
@@ -266,7 +282,7 @@ func (b *Bundle) Execute(ctx context.Context, fs *flag.FlagSet, args ...any) sub
 		if err != nil {
 			return nil, nil, fmt.Errorf("error filtering packages: %v", err)
 		}
-		return check.Bundle(sources, srcRootPrefixes)
+		return check.Bundle(sources, srcRootPrefixes, b.Export)
 	}); err != nil {
 		return failure("%v", err)
 	}

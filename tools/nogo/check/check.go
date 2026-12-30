@@ -19,6 +19,7 @@
 package check
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/build"
@@ -56,13 +57,6 @@ var (
 	releaseTagsErr error
 )
 
-// Preload type information needed to decode facts from internal packages that
-// analyzed packages cannot import directly.
-var internalPackages = []string{
-	// Required by pkg/sync for internal/abi.MapType.
-	"internal/abi",
-}
-
 // shouldInclude indicates whether the file should be included.
 func shouldInclude(path string) (bool, error) {
 	tagsOnce.Do(func() {
@@ -86,7 +80,7 @@ func shouldInclude(path string) (bool, error) {
 	ctx.BuildTags = buildTags
 	ctx.ReleaseTags = releaseTagsVal
 	// Force disable cgo, as we don't have the Bazel infrastructure to
-	// analyze cgo dependencies.
+	// analyze cgo dependencies. Dependent packages see the API without cgo.
 	ctx.CgoEnabled = false
 	// Remove the boringcrypto build tag, as it uses cgo. CgoEnabled =
 	// false should be sufficient to exclude the cgo files, but it doesn't
@@ -133,6 +127,10 @@ type importer struct {
 	// N.B. key is the package path (including GOROOT vendor/ prefix if any),
 	// not the import path (what appears in the import declaration).
 	sources map[string][]string
+
+	// archive is the file with the compiled code of the only analyzed package.
+	// If it is empty, all analyzed packages are in the standard library.
+	archive string
 
 	// roots is the set of potential GOROOT prefixes on the file paths in sources.
 	// GOROOT is effectively a merged version of these roots.
@@ -274,27 +272,29 @@ func (i *importer) fastFacts(pkg *types.Package) *facts.Package {
 	return facts
 }
 
-// findArchive finds the archive for the given package.
-func (i *importer) findArchive(path string) (rc io.ReadCloser, err error) {
-	realPath, ok := flags.ArchiveMap[path]
-	if !ok {
-		return i.findBinary(path)
+// findArchive finds the compiled code of the given package.
+func (i *importer) findArchive(path string) (io.ReadCloser, error) {
+	if i.archive == "" {
+		return findStdPkg(path)
 	}
-	return os.Open(realPath)
+	return os.Open(i.archive)
 }
 
-// findBinary finds the binary for the given package.
-func (i *importer) findBinary(path string) (rc io.ReadCloser, err error) {
-	realPath, ok := flags.ImportMap[path]
-	if !ok {
-		// Not found in the import path. Attempt to find the package
-		// via the standard library.
-		rc, err = findStdPkg(path)
-	} else {
-		// Open the file.
-		rc, err = os.Open(realPath)
+// findExport finds the export data of the given package.
+func (i *importer) findExport(path string) (io.ReadCloser, error) {
+	if realPath, ok := flags.ImportMap[path]; ok {
+		return os.Open(realPath)
 	}
-	return rc, err
+	if flags.StdlibExports == "" {
+		return nil, fmt.Errorf("no export data for package %q", path)
+	}
+	return os.Open(stdExportPath(flags.StdlibExports, path))
+}
+
+// stdExportPath returns the export data file of a standard library package in
+// the directory that Bundle writes.
+func stdExportPath(dir, path string) string {
+	return filepath.Join(dir, path+".x")
 }
 
 // importPackage almost-implements types.ImporterFrom.ImportFrom.
@@ -316,31 +316,6 @@ func (i *importer) importPackage(importPath, dir string) (*types.Package, error)
 		// library (i.roots non-empty), which has a single top-level
 		// vendor directory. We may not handle more complex vendor
 		// situations correctly.
-		// Check if a package path is available without actually loading it.
-		pkgExists := func(pkgPath string) bool {
-			// 1. In cache?
-			i.mu.Lock()
-			_, ok := i.cache[pkgPath]
-			i.mu.Unlock()
-			if ok {
-				return true
-			}
-
-			// 2. Source available?
-			if _, ok := i.sources[pkgPath]; ok {
-				return true
-			}
-
-			// 3. Binary available?
-			rc, err := i.findBinary(pkgPath)
-			if err != nil {
-				return false
-			}
-			// TODO(mpratt): Add a more efficient option that doesn't
-			// actually open the binary if this gets too expensive.
-			rc.Close()
-			return true
-		}
 
 		// Determine which root we are in.
 		var root string
@@ -359,7 +334,7 @@ func (i *importer) importPackage(importPath, dir string) (*types.Package, error)
 
 		for {
 			candPkgPath := path.Join(dirPath, "vendor", importPath)
-			if pkgExists(candPkgPath) {
+			if _, ok := i.sources[candPkgPath]; ok {
 				// Package is vendored. Continue import below
 				// using the full vendor path.
 				pkgPath = candPkgPath
@@ -414,11 +389,18 @@ func (i *importer) importPackage(importPath, dir string) (*types.Package, error)
 
 	// Load all exported data. Unfortunately, we will have to hold the lock
 	// during this time. The imported may access imports directly.
-	rc, err := i.findBinary(pkgPath)
+	rc, err := i.findExport(pkgPath)
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
+	// Read needs NewReader for the export data of the compiler, which only
+	// go_compiler_export and nogo_extra_proto_deps in go.bzl supply. NewReader
+	// does not change the output of gcexportdata.Write.
+	//
+	// TODO(go.dev/issue/79427): Call Read directly when both supply output of
+	// gcexportdata.Write. They must do so before Go 1.28, whose compiler writes
+	// export data that Read does not support.
 	r, err := gcexportdata.NewReader(rc)
 	if err != nil {
 		return nil, err
@@ -508,6 +490,7 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 	typesSizes := types.SizesFor("gc", flags.GOARCH)
 	typeConfig := types.Config{
 		Importer:  ei,
+		Sizes:     typesSizes, // Exported constants can depend on sizes.
 		Error:     func(error) {},
 		GoVersion: flags.GOVERSION,
 	}
@@ -770,33 +753,31 @@ func (i *importer) checkPackage(path string, srcs []string) (*types.Package, Fin
 	return astPackage, findings, astFacts, nil
 }
 
-func (i *importer) hardImportPackages(pkgs []string) error {
-	for _, pkg := range internalPackages {
-		_, err := i.Import(pkg)
-		if err != nil {
-			return fmt.Errorf("error importing %s: %w", pkg, err)
-		}
-	}
-	return nil
-}
-
-// Package runs all analyzer on a single package.
-func Package(path string, srcs []string) (FindingSet, facts.Serializer, error) {
+// Package runs all analyzers on a single package, and writes the export data of
+// the package to export.
+//
+// archive is the file with the compiled code of the package. If it is empty,
+// the package must be in the standard library.
+func Package(
+	path string,
+	srcs []string,
+	archive string,
+	export io.Writer,
+) (FindingSet, facts.Serializer, error) {
 	i := &importer{
+		archive:   archive,
 		fset:      token.NewFileSet(),
 		cache:     make(map[string]*importerEntry),
 		imports:   make(map[string]*types.Package),
 		analyzers: allAnalyzers,
 	}
 
-	// See comment on internalPackages.
-	if err := i.hardImportPackages(internalPackages); err != nil {
-		return nil, nil, err
-	}
-
-	_, findings, facts, err := i.checkPackage(path, srcs)
+	pkg, findings, facts, err := i.checkPackage(path, srcs)
 	if err != nil {
 		return nil, nil, err
+	}
+	if err := gcexportdata.Write(export, i.fset, pkg); err != nil {
+		return nil, nil, fmt.Errorf("error writing export data for %q: %w", path, err)
 	}
 	return findings, facts, nil
 }
@@ -910,11 +891,16 @@ func SplitStdPackages(srcs []string, srcRootPrefix string) (map[string][]string,
 	return sources, nil
 }
 
-// Bundle checks a bundle of files (typically the standard library).
+// Bundle checks a bundle of files (typically the standard library), and writes
+// the export data of each package to a file in exportDir.
 //
 // roots is the set of potential GOROOT prefixes on the file paths in sources.
 // GOROOT is effectively a merged version of these roots.
-func Bundle(sources map[string][]string, roots []string) (FindingSet, facts.Serializer, error) {
+func Bundle(
+	sources map[string][]string,
+	roots []string,
+	exportDir string,
+) (FindingSet, facts.Serializer, error) {
 	// Process all packages.
 	i := &importer{
 		fset:      token.NewFileSet(),
@@ -929,14 +915,31 @@ func Bundle(sources map[string][]string, roots []string) (FindingSet, facts.Seri
 		pkgs = append(pkgs, pkg)
 	}
 	sort.Strings(pkgs)
-	for _, pkg := range pkgs {
+	for _, path := range pkgs {
 		// Was there an error processing this package?
-		if _, err := i.importPackage(pkg, ""); err != nil {
+		pkg, err := i.importPackage(path, "")
+		if err != nil {
 			return nil, nil, err
+		}
+		if err := writeExport(stdExportPath(exportDir, path), i.fset, pkg); err != nil {
+			return nil, nil, fmt.Errorf("error writing export data for %q: %w", path, err)
 		}
 	}
 
 	// All imports and their analyzers completed; this importer is quiescent.
 	findings, facts := i.allFactsAndFindings() // +checklocksignore
 	return findings, facts, nil
+}
+
+// writeExport writes the export data of pkg to a new file.
+func writeExport(filename string, fset *token.FileSet, pkg *types.Package) (err error) {
+	if err := os.MkdirAll(filepath.Dir(filename), 0755); err != nil {
+		return err
+	}
+	f, err := os.Create(filename)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	return gcexportdata.Write(f, fset, pkg)
 }
