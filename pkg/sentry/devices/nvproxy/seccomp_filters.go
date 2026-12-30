@@ -107,6 +107,8 @@ func uvmIoctlFilters(enabledCaps nvconf.DriverCaps) []seccomp.SyscallRule {
 		{seccomp.EqualTo(nvgpu.UVM_UNSET_ACCESSED_BY), compUtil},
 		{seccomp.EqualTo(nvgpu.UVM_MIGRATE), compUtil},
 		{seccomp.EqualTo(nvgpu.UVM_MIGRATE_RANGE_GROUP), compUtil},
+		{seccomp.EqualTo(nvgpu.UVM_ENABLE_SYSTEM_WIDE_ATOMICS), compUtil},
+		{seccomp.EqualTo(nvgpu.UVM_DISABLE_SYSTEM_WIDE_ATOMICS), compUtil},
 		{seccomp.EqualTo(nvgpu.UVM_TOOLS_READ_PROCESS_MEMORY), nvconf.ValidCapabilities},
 		{seccomp.EqualTo(nvgpu.UVM_TOOLS_WRITE_PROCESS_MEMORY), nvconf.ValidCapabilities},
 		{seccomp.EqualTo(nvgpu.UVM_MAP_DYNAMIC_PARALLELISM_REGION), compUtil},
