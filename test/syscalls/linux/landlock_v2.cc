@@ -292,8 +292,13 @@ void PrintTo(const ReferCase& c, std::ostream* os) { *os << c.name; }
 //   b/empty  empty directory
 class ReferTree {
  public:
-  ReferTree() : root_(TempPath::CreateDir().ValueOrDie()) {
-    Populate(root_.path());
+  // If on_tmpfs is true, ReferTree creates only the root directory. The caller
+  // mounts a tmpfs there, then calls Populate.
+  explicit ReferTree(bool on_tmpfs)
+      : root_(TempPath::CreateDir().ValueOrDie()) {
+    if (!on_tmpfs) {
+      Populate(root_.path());
+    }
   }
 
   // Populate creates the files of a ReferTree in directory root.
@@ -414,7 +419,7 @@ TEST_P(LandlockV2ReferTest, Op) {
   if (c.op == Op::kExchange && c.want == 0) {
     SKIP_IF(!RenameExchangeSupported());
   }
-  ReferTree tree;
+  ReferTree tree(/*on_tmpfs=*/false);
   const std::vector<ResolvedLayer> layers = ResolveLayers(tree, c.layers);
   int got = RunOp(layers, c.op, tree.Path(c.from), tree.Path(c.to));
   if (c.alt_want != 0) {
@@ -1272,17 +1277,22 @@ TEST_P(LandlockV2PermissionTest, Op) {
   if (on_tmpfs) {
     SKIP_IF(!CanUnshareMountNamespace());
   }
-  ReferTree tree;
+  ReferTree tree(on_tmpfs);
   const std::string root = tree.Path(".");
   const std::string readonly_dir = tree.Path(c.readonly_dir);
   const std::vector<ResolvedLayer> layers = ResolveLayers(tree, c.layers);
   const std::string from = tree.Path(c.from);
   const std::string to = tree.Path(c.to);
-  // A successful rename of readonly_dir moves it to to.
   auto restore = Cleanup([&] {
-    chmod(readonly_dir.c_str(), 0755);
-    if (readonly_dir == from) {
-      chmod(to.c_str(), 0755);
+    const DisableSave ds;  // Saves here would only slow the test down.
+    if (on_tmpfs) {
+      return;  // The tmpfs is gone with the mount namespace of the child.
+    }
+    if (chmod(readonly_dir.c_str(), 0755) != 0) {
+      // A successful rename of readonly_dir moved it to to.
+      EXPECT_EQ(errno, ENOENT);
+      EXPECT_EQ(readonly_dir, from);
+      EXPECT_THAT(chmod(to.c_str(), 0755), SyscallSucceeds());
     }
   });
   int status = ASSERT_NO_ERRNO_AND_VALUE(InSaveSafeChild([&] {
@@ -1602,7 +1612,7 @@ void ExpectExitErrno(int status, int want) {
 TEST(LandlockV2Test, ReferThroughBindMount) {
   SKIP_IF(LandlockAbiVersion() < 2);
   SKIP_IF(!CanUnshareMountNamespace());
-  ReferTree tree;
+  ReferTree tree(/*on_tmpfs=*/false);
   const TempPath outer = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
   const std::string mnt = JoinPath(outer.path(), "mnt");
   ASSERT_THAT(mkdir(mnt.c_str(), 0755), SyscallSucceeds());
@@ -1697,7 +1707,7 @@ TEST(LandlockV2Test, ReferGainAcrossMountPoint) {
 TEST(LandlockV2Test, ReferIsCheckedBeforeMountPointBusy) {
   SKIP_IF(LandlockAbiVersion() < 2);
   SKIP_IF(!CanUnshareMountNamespace());
-  ReferTree tree;
+  ReferTree tree(/*on_tmpfs=*/false);
   const std::string root = tree.Path(".");
   const std::string mnt = tree.Path("a/D");
   const std::string from = mnt;
@@ -1720,7 +1730,7 @@ TEST(LandlockV2Test, ReferIsCheckedBeforeMountPointBusy) {
 TEST(LandlockV2Test, RenameDirectoryHoldingMountPoint) {
   SKIP_IF(LandlockAbiVersion() < 2);
   SKIP_IF(!CanUnshareMountNamespace());
-  ReferTree tree;
+  ReferTree tree(/*on_tmpfs=*/false);
   const std::string root = tree.Path(".");
   const std::string mnt = tree.Path("a/D");
   const std::string from = tree.Path("a");
@@ -2340,7 +2350,7 @@ TEST(LandlockV2Test, RuleOnTopmostDirectoryAboveChroot) {
 TEST(LandlockV2Test, WhiteoutNeedsMakeRegOnSourceDirectory) {
   SKIP_IF(LandlockAbiVersion() < 2);
   SKIP_IF(!IsRunningOnGvisor() && !LandlockErratumFixed(4));
-  ReferTree tree;
+  ReferTree tree(/*on_tmpfs=*/false);
   const std::vector<ResolvedLayer> layers = ResolveLayers(
       tree, {{kRefer | kMoveFile,
               {{"a", kRefer | kRemoveFile}, {"b", kRefer | kMoveFile}}}});
@@ -2370,7 +2380,7 @@ TEST(LandlockV2Test, RuleFollowsRenamedDirectory) {
   };
   for (const Case& c : cases) {
     SCOPED_TRACE(c.name);
-    ReferTree tree;
+    ReferTree tree(/*on_tmpfs=*/false);
     const std::string from = tree.Path("a/D");
     const std::string to = tree.Path("b/D");
     int status = ASSERT_NO_ERRNO_AND_VALUE(InSaveSafeChild([&] {
@@ -2705,10 +2715,15 @@ TEST(LandlockV2Test, RenameNoReplace) {
     }
     for (const Case& c : cases) {
       SCOPED_TRACE(std::string(c.name) + (on_tmpfs ? "OnTmpfs" : ""));
-      ReferTree tree;
+      ReferTree tree(on_tmpfs);
       const std::string root = tree.Path(".");
       const std::string b = tree.Path("b");
-      auto restore = Cleanup([&] { chmod(b.c_str(), 0755); });
+      auto restore = Cleanup([&] {
+        const DisableSave ds;  // Saves here would only slow the test down.
+        if (!on_tmpfs && c.readonly_dest) {
+          EXPECT_THAT(chmod(b.c_str(), 0755), SyscallSucceeds());
+        }
+      });
       const std::vector<ResolvedLayer> layers = ResolveLayers(tree, c.layers);
       const std::string from = tree.Path("a/f");
       const std::string to = tree.Path(c.to);
@@ -2871,7 +2886,13 @@ TEST(LandlockV2Test, LinkCrossMountOrdering) {
       const std::string base = outer.path();
       const std::string src_mnt = JoinPath(base, "src_mnt");
       const std::string dst_dir = JoinPath(base, "dst");
-      auto restore = Cleanup([&] { chmod(dst_dir.c_str(), 0755); });
+      auto restore = Cleanup([&] {
+        const DisableSave ds;  // Saves here would only slow the test down.
+        if (!on_tmpfs && (c.kind == Kind::kCrossMountIntoNoSearch ||
+                          c.kind == Kind::kCrossMountIntoReadOnlyDir)) {
+          EXPECT_THAT(chmod(dst_dir.c_str(), 0755), SyscallSucceeds());
+        }
+      });
       ExpectExitErrno(
           InMountNamespace([&] {
             if (on_tmpfs) {
@@ -3018,7 +3039,7 @@ TEST(LandlockV2Test, RenameWhiteoutOrdering) {
     }
     for (const Case& c : cases) {
       SCOPED_TRACE(std::string(c.name) + (on_tmpfs ? "OnTmpfs" : ""));
-      ReferTree tree;
+      ReferTree tree(on_tmpfs);
       const std::string root = tree.Path(".");
       const std::string from = tree.Path(c.from);
       const std::string to = tree.Path(c.to);
@@ -3046,7 +3067,7 @@ TEST(LandlockV2Test, RenameWhiteoutOrdering) {
         continue;
       }
       SCOPED_TRACE(on_tmpfs ? "NonEmptyDirOnTmpfs" : "NonEmptyDir");
-      ReferTree tree;
+      ReferTree tree(on_tmpfs);
       const std::string root = tree.Path(".");
       const std::string from = tree.Path("a/D");
       const std::string to = tree.Path("b/E");
@@ -3147,7 +3168,7 @@ TEST(LandlockV2Test, ReadOnlyMountRenameAndLinkBeforeLandlock) {
     for (Op op : {Op::kRename, Op::kLink}) {
       SCOPED_TRACE(std::string(op == Op::kRename ? "Rename" : "Link") +
                    (on_tmpfs ? "OnTmpfs" : ""));
-      ReferTree tree;
+      ReferTree tree(on_tmpfs);
       const std::string root = tree.Path(".");
       const std::string from = tree.Path("a/f");
       const std::string to = tree.Path("b/new");
@@ -3282,7 +3303,7 @@ TEST(LandlockV2Test, RenameOfMountPointIsBusy) {
   for (bool on_tmpfs : {false, true}) {
     for (const Case& c : cases) {
       SCOPED_TRACE(std::string(c.name) + (on_tmpfs ? "OnTmpfs" : ""));
-      ReferTree tree;
+      ReferTree tree(on_tmpfs);
       const std::string root = tree.Path(".");
       const std::string from = tree.Path(c.from);
       const std::string to = tree.Path(c.to);
@@ -3362,13 +3383,16 @@ TEST(LandlockV2Test, RenameOverHardLinkToSameFile) {
         }
         SCOPED_TRACE(std::string(entry.second) + c.name +
                      (on_tmpfs ? "OnTmpfs" : ""));
-        ReferTree tree;
+        ReferTree tree(on_tmpfs);
         const std::string root = tree.Path(".");
         const std::string a = JoinPath(root, "a");
         const std::string b = JoinPath(root, "b");
         auto restore_mode = Cleanup([&] {
-          chmod(a.c_str(), 0755);
-          chmod(b.c_str(), 0755);
+          const DisableSave ds;  // Saves here would only slow the test down.
+          if (!on_tmpfs && c.read_only_parents) {
+            EXPECT_THAT(chmod(a.c_str(), 0755), SyscallSucceeds());
+            EXPECT_THAT(chmod(b.c_str(), 0755), SyscallSucceeds());
+          }
         });
         ExpectExitErrno(
             ASSERT_NO_ERRNO_AND_VALUE(InSaveSafeChild([&] {

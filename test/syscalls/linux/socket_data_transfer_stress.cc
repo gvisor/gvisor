@@ -18,10 +18,10 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -43,8 +43,14 @@ TEST_P(DataTransferStressTest, BigDataTransfer) {
   int client_fd = sockets->first_fd();
   int server_fd = sockets->second_fd();
 
-  ScopedThread echo([server_fd]() {
-    std::array<uint8_t, 1024> buf;
+  // Tests can be prohibitively slow on the KVM platform with nested virt.
+  const bool is_kvm = GvisorPlatform() == Platform::kKVM;
+  const int kShift = is_kvm ? 10 : 20;
+  // The server must not be able to read all of the data at once.
+  const size_t server_buf_size = is_kvm ? 1 << 10 : 32 << 10;
+
+  ScopedThread echo([server_fd, server_buf_size]() {
+    std::vector<uint8_t> buf(server_buf_size);
     for (;;) {
       ssize_t r = read(server_fd, buf.data(), buf.size());
       ASSERT_THAT(r, SyscallSucceeds());
@@ -59,9 +65,6 @@ TEST_P(DataTransferStressTest, BigDataTransfer) {
     }
     ASSERT_THAT(shutdown(server_fd, SHUT_WR), SyscallSucceeds());
   });
-
-  // Tests can be prohibitively slow on the KVM platform with nested virt.
-  const int kShift = GvisorPlatform() == Platform::kKVM ? 10 : 20;
 
   const std::string chunk = "Though this upload be but little, it is fierce.";
   std::string big_string;

@@ -23,6 +23,7 @@
 #include <sys/un.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -66,6 +67,36 @@ struct ListenerConnector {
   TestAddress listener;
   TestAddress connector;
 };
+
+// The number of connections or datagrams that each case sends to the
+// endpoints.
+constexpr int kConnectAttempts = 4000;
+
+// ExpectDistribution checks that each endpoint got its expected share of
+// kConnectAttempts. If each of the n attempts selected an endpoint
+// independently, the count of an endpoint whose expected share is p would have
+// a binomial distribution with standard deviation sqrt(n p (1 - p)).
+//
+// The selections are not independent: they hash the 4-tuple with a seed that
+// does not change during a test, so a source port that is used again selects
+// the same endpoint. If the source ports are picked at random from N ports, and
+// the hash spreads the ports like a random function, the standard deviation is
+// larger by a factor of sqrt(1 + n / N). That is 4% for the 49536 ephemeral
+// ports of gVisor, and 7% for the 28232 that Linux has by default.
+//
+// The limit of 6 binomial standard deviations is then at least 5.6 real ones,
+// so a correct share exceeds it with an estimated probability of about 2e-8. A
+// share of 0.4 instead of 1/3, or of 0.6 instead of 1/2, is within the limit in
+// less than 1% of the tests.
+void ExpectDistribution(const DistributionTestCase& test,
+                        const std::vector<int>& counts) {
+  for (size_t i = 0; i < counts.size(); i++) {
+    const double p = test.endpoints[i].expected_ratio;
+    EXPECT_NEAR(counts[i], kConnectAttempts * p,
+                6 * std::sqrt(kConnectAttempts * p * (1 - p)))
+        << "endpoint " << i << " got the wrong number of packets";
+  }
+}
 
 // Test fixture for SO_BINDTODEVICE tests the distribution of packets received
 // with varying SO_BINDTODEVICE settings.
@@ -138,7 +169,6 @@ TEST_P(BindToDeviceDistributionTest, Tcp) {
     ASSERT_NO_ERRNO(SetAddrPort(connector.family(), &conn_addr, port));
   }
 
-  constexpr int kConnectAttempts = 10000;
   std::atomic<int> connects_received(0);
   std::vector<int> accept_counts(listener_fds.size(), 0);
   std::vector<std::unique_ptr<ScopedThread>> listen_threads(
@@ -146,8 +176,7 @@ TEST_P(BindToDeviceDistributionTest, Tcp) {
 
   for (size_t i = 0; i < listener_fds.size(); i++) {
     listen_threads[i] = std::make_unique<ScopedThread>(
-        [&listener_fds, &accept_counts, &connects_received, i,
-         kConnectAttempts]() {
+        [&listener_fds, &accept_counts, &connects_received, i]() {
           do {
             auto fd = Accept(listener_fds[i].get(), nullptr, nullptr);
             if (!fd.ok()) {
@@ -196,14 +225,7 @@ TEST_P(BindToDeviceDistributionTest, Tcp) {
     listen_thread->Join();
   }
   // Check that connections are distributed correctly among listening sockets.
-  for (size_t i = 0; i < accept_counts.size(); i++) {
-    EXPECT_THAT(
-        accept_counts[i],
-        EquivalentWithin(static_cast<int>(kConnectAttempts *
-                                          test.endpoints[i].expected_ratio),
-                         0.10))
-        << "endpoint " << i << " got the wrong number of packets";
-  }
+  ExpectDistribution(test, accept_counts);
 }
 
 // Binds sockets to different devices and then sends many UDP packets.  Checks
@@ -261,7 +283,6 @@ TEST_P(BindToDeviceDistributionTest, Udp) {
     ASSERT_NO_ERRNO(SetAddrPort(connector.family(), &conn_addr, port));
   }
 
-  constexpr int kConnectAttempts = 10000;
   std::atomic<int> packets_received(0);
   std::vector<int> packets_per_socket(listener_fds.size(), 0);
   std::vector<std::unique_ptr<ScopedThread>> receiver_threads(
@@ -324,14 +345,7 @@ TEST_P(BindToDeviceDistributionTest, Udp) {
     receiver_thread->Join();
   }
   // Check that packets are distributed correctly among listening sockets.
-  for (size_t i = 0; i < packets_per_socket.size(); i++) {
-    EXPECT_THAT(
-        packets_per_socket[i],
-        EquivalentWithin(static_cast<int>(kConnectAttempts *
-                                          test.endpoints[i].expected_ratio),
-                         0.10))
-        << "endpoint " << i << " got the wrong number of packets";
-  }
+  ExpectDistribution(test, packets_per_socket);
 }
 
 std::vector<DistributionTestCase> GetDistributionTestCases() {
