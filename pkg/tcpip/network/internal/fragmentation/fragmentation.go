@@ -318,6 +318,8 @@ func (f *Fragmentation) releaseReassemblersLocked() {
 		if f.timeout > elapsed {
 			// If the oldest reassembler has not expired, schedule the release
 			// job so that this function is called back when it has expired.
+			// Cancel first so that a timer which is still pending is not leaked.
+			f.releaseJob.Cancel()
 			f.releaseJob.Schedule(f.timeout - elapsed)
 			break
 		}
