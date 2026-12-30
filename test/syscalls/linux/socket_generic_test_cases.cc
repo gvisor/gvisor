@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include <cerrno>
-#include <cstdint>
 #include <cstring>
 #include <ctime>
 #include <memory>
@@ -38,7 +37,6 @@
 #include <unistd.h>
 
 #include "gtest/gtest.h"
-#include "absl/base/attributes.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
@@ -594,46 +592,7 @@ TEST_P(AllSocketPairTest, SendTimeoutDefault) {
 
 TEST_P(AllSocketPairTest, SetGetSendTimeout) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
-
-  // tv_usec should be a multiple of 4000 to work on most systems.
-  timeval tv = {.tv_sec = 89, .tv_usec = 44000};
-  EXPECT_THAT(
-      setsockopt(sockets->first_fd(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)),
-      SyscallSucceeds());
-
-  timeval actual_tv = {};
-  socklen_t len = sizeof(actual_tv);
-  EXPECT_THAT(getsockopt(sockets->first_fd(), SOL_SOCKET, SO_SNDTIMEO,
-                         &actual_tv, &len),
-              SyscallSucceeds());
-  EXPECT_EQ(actual_tv.tv_sec, tv.tv_sec);
-  EXPECT_EQ(actual_tv.tv_usec, tv.tv_usec);
-}
-
-TEST_P(AllSocketPairTest, SetGetSendTimeoutLargerArg) {
-  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
-
-  struct timeval_with_extra {
-    struct timeval tv;
-    int64_t extra_data;
-  } ABSL_ATTRIBUTE_PACKED;
-
-  // tv_usec should be a multiple of 4000 to work on most systems.
-  timeval_with_extra tv_extra = {
-      .tv = {.tv_sec = 0, .tv_usec = 124000},
-  };
-
-  EXPECT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, SO_SNDTIMEO,
-                         &tv_extra, sizeof(tv_extra)),
-              SyscallSucceeds());
-
-  timeval_with_extra actual_tv = {};
-  socklen_t len = sizeof(actual_tv);
-  EXPECT_THAT(getsockopt(sockets->first_fd(), SOL_SOCKET, SO_SNDTIMEO,
-                         &actual_tv, &len),
-              SyscallSucceeds());
-  EXPECT_EQ(actual_tv.tv.tv_sec, tv_extra.tv.tv_sec);
-  EXPECT_EQ(actual_tv.tv.tv_usec, tv_extra.tv.tv_usec);
+  ExpectSocketTimeoutRoundTrips(sockets->first_fd(), SO_SNDTIMEO);
 }
 
 TEST_P(AllSocketPairTest, SendTimeoutAllowsWrite) {
@@ -688,44 +647,7 @@ TEST_P(AllSocketPairTest, RecvTimeoutDefault) {
 
 TEST_P(AllSocketPairTest, SetGetRecvTimeout) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
-
-  timeval tv = {.tv_sec = 123, .tv_usec = 456000};
-  EXPECT_THAT(
-      setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)),
-      SyscallSucceeds());
-
-  timeval actual_tv = {};
-  socklen_t len = sizeof(actual_tv);
-  EXPECT_THAT(getsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO,
-                         &actual_tv, &len),
-              SyscallSucceeds());
-  EXPECT_EQ(actual_tv.tv_sec, 123);
-  EXPECT_EQ(actual_tv.tv_usec, 456000);
-}
-
-TEST_P(AllSocketPairTest, SetGetRecvTimeoutLargerArg) {
-  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
-
-  struct timeval_with_extra {
-    struct timeval tv;
-    int64_t extra_data;
-  } ABSL_ATTRIBUTE_PACKED;
-
-  timeval_with_extra tv_extra = {
-      .tv = {.tv_sec = 0, .tv_usec = 432000},
-  };
-
-  EXPECT_THAT(setsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO,
-                         &tv_extra, sizeof(tv_extra)),
-              SyscallSucceeds());
-
-  timeval_with_extra actual_tv = {};
-  socklen_t len = sizeof(actual_tv);
-  EXPECT_THAT(getsockopt(sockets->first_fd(), SOL_SOCKET, SO_RCVTIMEO,
-                         &actual_tv, &len),
-              SyscallSucceeds());
-  EXPECT_EQ(actual_tv.tv.tv_sec, 0);
-  EXPECT_EQ(actual_tv.tv.tv_usec, 432000);
+  ExpectSocketTimeoutRoundTrips(sockets->first_fd(), SO_RCVTIMEO);
 }
 
 TEST_P(AllSocketPairTest, RecvTimeoutRecvmsgOneSecondSucceeds) {

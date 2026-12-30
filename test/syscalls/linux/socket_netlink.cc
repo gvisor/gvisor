@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <tuple>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -147,47 +148,25 @@ TEST_P(NetlinkTest, GetPeerName) {
   EXPECT_EQ(addr.nl_pid, 0);
 }
 
-TEST_P(NetlinkTest, GetSendTimeout) {
-  const int protocol = GetParam();
-
-  FileDescriptor fd =
-      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_NETLINK, SOCK_RAW, protocol));
-
-  // tv_usec should be a multiple of 4000 to work on most systems.
-  struct timeval tv_to_set{.tv_sec = 1, .tv_usec = 40000};
-  EXPECT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv_to_set,
-                         sizeof(tv_to_set)),
-              SyscallSucceeds());
-  struct timeval tv{.tv_sec = -1, .tv_usec = -1};
-  socklen_t len = sizeof(tv);
-  EXPECT_THAT(getsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, &len),
-              SyscallSucceeds());
-  EXPECT_EQ(tv.tv_sec, tv_to_set.tv_sec);
-  EXPECT_EQ(tv.tv_usec, tv_to_set.tv_usec);
-}
-
-TEST_P(NetlinkTest, GetReceiveTimeout) {
-  const int protocol = GetParam();
-
-  FileDescriptor fd =
-      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_NETLINK, SOCK_RAW, protocol));
-
-  // tv_usec should be a multiple of 4000 to work on most systems.
-  struct timeval tv_to_set{.tv_sec = 1, .tv_usec = 8000};
-  EXPECT_THAT(setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv_to_set,
-                         sizeof(tv_to_set)),
-              SyscallSucceeds());
-  struct timeval tv{.tv_sec = -1, .tv_usec = -1};
-  socklen_t len = sizeof(tv);
-  EXPECT_THAT(getsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, &len),
-              SyscallSucceeds());
-  EXPECT_EQ(tv.tv_sec, tv_to_set.tv_sec);
-  EXPECT_EQ(tv.tv_usec, tv_to_set.tv_usec);
-}
-
 INSTANTIATE_TEST_SUITE_P(ProtocolTest, NetlinkTest,
                          ::testing::Values(NETLINK_ROUTE,
                                            NETLINK_KOBJECT_UEVENT));
+
+// NetlinkTimeoutTest is parameterized by the netlink protocol and the socket
+// timeout option.
+using NetlinkTimeoutTest = ::testing::TestWithParam<std::tuple<int, int>>;
+
+TEST_P(NetlinkTimeoutTest, SetGet) {
+  const auto [protocol, optname] = GetParam();
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_NETLINK, SOCK_RAW, protocol));
+  ExpectSocketTimeoutRoundTrips(fd.get(), optname);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ProtocolTest, NetlinkTimeoutTest,
+    ::testing::Combine(::testing::Values(NETLINK_ROUTE, NETLINK_KOBJECT_UEVENT),
+                       ::testing::Values(SO_SNDTIMEO, SO_RCVTIMEO)));
 
 }  // namespace
 
