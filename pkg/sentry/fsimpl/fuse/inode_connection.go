@@ -21,14 +21,15 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 )
 
-// call makes a FUSE request and unmarshals the response.
+// call makes a FUSE request and unmarshals the response into out, which must
+// have a fixed size.
 func (i *inode) call(ctx context.Context, opcode linux.FUSEOpcode, in marshal.Marshallable, out marshal.Marshallable) error {
-	req := i.fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), i.nodeID, opcode, in)
-	res, err := i.fs.conn.Call(ctx, req)
-	if err != nil {
-		return err
+	var replySize sizeRange
+	if out != nil {
+		replySize = sizeOf(out)
 	}
-	if err := res.Error(); err != nil {
+	res, err := i.callRaw(ctx, opcode, in, replySize)
+	if err != nil {
 		return err
 	}
 	if out != nil {
@@ -42,8 +43,21 @@ func (i *inode) callNoReply(ctx context.Context, opcode linux.FUSEOpcode, in mar
 	return i.call(ctx, opcode, in, nil)
 }
 
-// callRaw makes a FUSE request and returns the raw response.
-func (i *inode) callRaw(ctx context.Context, opcode linux.FUSEOpcode, payload marshal.Marshallable) (*Response, error) {
-	req := i.fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), i.nodeID, opcode, payload)
-	return i.fs.conn.Call(ctx, req)
+// callRaw makes a FUSE request and returns the raw response, which has a
+// payload with a size in replySize.
+func (i *inode) callRaw(
+	ctx context.Context,
+	opcode linux.FUSEOpcode,
+	payload marshal.Marshallable,
+	replySize sizeRange,
+) (*Response, error) {
+	req := i.fs.conn.NewRequest(auth.CredentialsFromContext(ctx), pidFromContext(ctx), i.nodeID, opcode, payload, replySize)
+	res, err := i.fs.conn.Call(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if err := res.Error(); err != nil {
+		return nil, err
+	}
+	return res, nil
 }

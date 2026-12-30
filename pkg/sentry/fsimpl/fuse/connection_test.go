@@ -17,38 +17,15 @@ package fuse
 import (
 	"math/rand"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
-
-// interruptibleTaskContext wraps a context.Context to simulate a kernel.Task
-// whose Block() returns linuxerr.ErrInterrupted when interrupted by
-// Kernel.Pause() / TaskSet.BeginExternalStop().
-type interruptibleTaskContext struct {
-	context.Context
-	enteredBlock chan (<-chan struct{})
-	interruptCh  chan struct{}
-}
-
-func (c *interruptibleTaskContext) Block(ch <-chan struct{}) error {
-	select {
-	case c.enteredBlock <- ch:
-	default:
-	}
-	select {
-	case <-ch:
-		return nil
-	case <-c.interruptCh:
-		return linuxerr.ErrInterrupted
-	}
-}
 
 func (conn *connection) setInitialized() {
 	conn.mu.Lock()
@@ -62,7 +39,6 @@ func (conn *connection) setInitialized() {
 // the code in Call() are not tested here.
 func TestConnectionInitBlock(t *testing.T) {
 	s := setup(t)
-	defer s.Destroy()
 
 	conn, _, err := newTestConnection(s, maxActiveRequestsDefault)
 	if err != nil {
@@ -86,7 +62,6 @@ func TestConnectionInitBlock(t *testing.T) {
 
 func TestConnectionAbort(t *testing.T) {
 	s := setup(t)
-	defer s.Destroy()
 
 	creds := auth.CredentialsFromContext(s.Ctx)
 
@@ -99,58 +74,58 @@ func TestConnectionAbort(t *testing.T) {
 
 	var futNormal []*futureResponse
 	testObj := primitive.Uint32(rand.Uint32())
+	ctx := newInterruptedContext()
 	for i := 0; i < int(numRequests); i++ {
-		req := conn.NewRequest(creds, uint32(i), uint64(i), 0, &testObj)
-		conn.mu.Lock()
-		fut, err := conn.callFutureLocked(req)
-		conn.mu.Unlock()
+		req := conn.NewRequest(creds, uint32(i), uint64(i), 0, &testObj, sizeRange{})
+		fut, err := conn.callFuture(ctx, req)
 		if err != nil {
-			t.Fatalf("callFutureLocked failed: %v", err)
+			t.Fatalf("callFuture failed: %v", err)
 		}
 		futNormal = append(futNormal, fut)
 	}
 
 	// A caller waiting for INIT must wake and see the disconnection.
-	taskCtx := &interruptibleTaskContext{Context: s.Ctx, enteredBlock: make(chan (<-chan struct{}), 1)}
-	req := conn.NewRequest(creds, 0, 0, linux.FUSE_GETATTR, &testObj)
-	done := make(chan error, 1)
-	go func() {
-		_, err := conn.Call(taskCtx, req)
-		done <- err
-	}()
-	defer conn.Abort(s.Ctx)
-	select {
-	case ch := <-taskCtx.enteredBlock:
-		if ch != conn.initializedChan {
-			t.Fatal("Call blocked on a channel other than initializedChan")
-		}
-	case err := <-done:
-		t.Fatalf("Call returned before INIT: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("Call did not block waiting for INIT")
+	req := conn.NewRequest(creds, 0, 0, linux.FUSE_GETATTR, &testObj, sizeRange{})
+	call := startCall(t, s, conn, req)
+	if call.waitBlocked(t) != conn.initializedChan {
+		t.Fatal("Call blocked on a channel other than initializedChan")
 	}
 
 	conn.Abort(s.Ctx)
 	select {
-	case err := <-done:
-		if !linuxerr.Equals(linuxerr.ENOTCONN, err) {
-			t.Fatalf("Call waiting for INIT returned %v, want ENOTCONN", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Call waiting for INIT did not return after Abort")
+	case <-conn.initializedChan:
+	default:
+		t.Fatal("Abort did not wake the requests that wait for INIT")
+	}
+	if res := <-call.result; !linuxerr.Equals(linuxerr.ENOTCONN, res.err) {
+		t.Fatalf("Call waiting for INIT returned %v, want ENOTCONN", res.err)
+	}
+
+	// Each completed request leaves a wakeup in fullQueueCh, which is then closed.
+	if got := uint64(len(conn.fullQueueCh)); got != numRequests {
+		t.Fatalf("got %d wakeups for capacity, want %d", got, numRequests)
+	}
+	for range numRequests {
+		<-conn.fullQueueCh
+	}
+	select {
+	case <-conn.fullQueueCh:
+	default:
+		t.Fatal("Abort did not close fullQueueCh, on which requests wait for capacity")
 	}
 
 	// Abort will return ECONNABORTED error to unblocked requests.
 	for _, fut := range futNormal {
+		checkCompleted(t, fut)
 		if fut.getResponse().hdr.Error != -int32(unix.ECONNABORTED) {
 			t.Fatalf("Incorrect error code received for aborted connection: %v", fut.getResponse().hdr.Error)
 		}
 	}
 
 	// After abort, Call() should return directly with ENOTCONN.
-	_, err = conn.Call(s.Ctx, req)
+	_, err = conn.Call(ctx, req)
 	if !linuxerr.Equals(linuxerr.ENOTCONN, err) {
-		t.Fatalf("Incorrect error code received for Call() after connection aborted")
+		t.Fatalf("Call after Abort returned %v, want ENOTCONN", err)
 	}
 
 }
@@ -188,7 +163,6 @@ func TestIterDirentsRejectsEmptyName(t *testing.T) {
 // conn.queue and conn.completions.
 func TestConnectionCallInterruptedByPause(t *testing.T) {
 	s := setup(t)
-	defer s.Destroy()
 
 	creds := auth.CredentialsFromContext(s.Ctx)
 	conn, _, err := newTestConnection(s, maxActiveRequestsDefault)
@@ -197,32 +171,34 @@ func TestConnectionCallInterruptedByPause(t *testing.T) {
 	}
 	conn.setInitialized()
 
-	taskCtx := &interruptibleTaskContext{
-		Context:      s.Ctx,
-		enteredBlock: make(chan (<-chan struct{}), 1),
-		interruptCh:  make(chan struct{}),
+	server, notified := waiter.NewChannelEntry(waiter.ReadableEvents)
+	conn.waitQueue.EventRegister(&server)
+	defer conn.waitQueue.EventUnregister(&server)
+	checkNotified := func(what string) {
+		t.Helper()
+		select {
+		case <-notified:
+		default:
+			t.Errorf("the server was not notified of %s", what)
+		}
 	}
 
 	testObj := primitive.Uint32(42)
-	req := conn.NewRequest(creds, 1, 1, linux.FUSE_GETATTR, &testObj)
+	req := conn.NewRequest(creds, 1, 1, linux.FUSE_GETATTR, &testObj, sizeRange{})
 
-	callErrCh := make(chan error, 1)
-	go func() {
-		_, err := conn.Call(taskCtx, req)
-		callErrCh <- err
-	}()
+	call := startCall(t, s, conn, req)
 
-	// Wait until the request is queued and the task is blocked in
-	// futureResponse.resolve() waiting for the paused FUSE daemon.
-	<-taskCtx.enteredBlock
+	// Wait until the request is queued and the task is blocked waiting for a
+	// reply from the paused FUSE daemon.
+	call.waitBlocked(t)
+	checkNotified("a request")
 
 	// Simulate Kernel.Pause() -> TaskSet.BeginExternalStop() interrupting the
 	// blocked task goroutine.
-	close(taskCtx.interruptCh)
+	call.ctx.interrupt()
 
-	callErr := <-callErrCh
-	if !linuxerr.Equals(linuxerr.ERESTARTSYS, callErr) {
-		t.Errorf("conn.Call() after Kernel.Pause interrupt = %v, want %v (ERESTARTSYS)", callErr, linuxerr.ERESTARTSYS)
+	if res := <-call.result; !linuxerr.Equals(linuxerr.ERESTARTSYS, res.err) {
+		t.Errorf("conn.Call() after Kernel.Pause interrupt = %v, want %v (ERESTARTSYS)", res.err, linuxerr.ERESTARTSYS)
 	}
 
 	conn.mu.Lock()
@@ -245,30 +221,21 @@ func TestConnectionCallInterruptedByPause(t *testing.T) {
 	// dequeued it via fd.Read(). The daemon is sent a FUSE_INTERRUPT request,
 	// and the request is forgotten, releasing its active request slot. As in
 	// Linux, the daemon's late reply to it fails with ENOENT.
-	taskCtx2 := &interruptibleTaskContext{
-		Context:      s.Ctx,
-		enteredBlock: make(chan (<-chan struct{}), 1),
-		interruptCh:  make(chan struct{}),
-	}
-	req2 := conn.NewRequest(creds, 1, 1, linux.FUSE_GETATTR, &testObj)
-	callErrCh2 := make(chan error, 1)
-	go func() {
-		_, err := conn.Call(taskCtx2, req2)
-		callErrCh2 <- err
-	}()
-
-	<-taskCtx2.enteredBlock
+	req2 := conn.NewRequest(creds, 1, 1, linux.FUSE_GETATTR, &testObj, sizeRange{})
+	call2 := startCall(t, s, conn, req2)
+	call2.waitBlocked(t)
+	checkNotified("a second request")
 
 	readBuf := make([]byte, linux.FUSE_MIN_READ_BUFFER)
 	if _, err := conn.read(s.Ctx, usermem.BytesIOSequence(readBuf)); err != nil {
 		t.Fatalf("conn.read() failed: %v", err)
 	}
 
-	close(taskCtx2.interruptCh)
-	callErr2 := <-callErrCh2
-	if !linuxerr.Equals(linuxerr.ERESTARTSYS, callErr2) {
-		t.Errorf("conn.Call() after interrupt of dequeued req = %v, want %v (ERESTARTSYS)", callErr2, linuxerr.ERESTARTSYS)
+	call2.ctx.interrupt()
+	if res := <-call2.result; !linuxerr.Equals(linuxerr.ERESTARTSYS, res.err) {
+		t.Errorf("conn.Call() after interrupt of dequeued req = %v, want %v (ERESTARTSYS)", res.err, linuxerr.ERESTARTSYS)
 	}
+	checkNotified("a FUSE_INTERRUPT request")
 
 	conn.mu.Lock()
 	activeReqs = conn.numActiveRequests
