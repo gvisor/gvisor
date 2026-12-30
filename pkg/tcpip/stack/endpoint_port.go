@@ -53,9 +53,12 @@ type EndpointPort struct {
 	reservation ports.Reservation
 	// registered has no network protocols if the endpoint is not registered.
 	registered PortRegistration
-	// listening is true if the endpoint is a listener while it is registered.
+	// listening is true if the endpoint is a listener while it is registered and its
+	// read side is open.
 	listening bool
-	listener  EndpointListener
+	// readShutdown is true if the endpoint drops all packets. It is never reset.
+	readShutdown bool
+	listener     EndpointListener
 }
 
 // ID returns the ID with which the endpoint is registered. After Close, it is the
@@ -123,6 +126,13 @@ func (p *EndpointPort) SetListening(s *Stack, listening bool) {
 	p.updateListener(s)
 }
 
+// ShutdownRead must be called if the endpoint drops all packets from now on. It is
+// never a listener again, also not with another port.
+func (p *EndpointPort) ShutdownRead(s *Stack) {
+	p.readShutdown = true
+	p.updateListener(s)
+}
+
 // Restore must be called after the endpoint was restored.
 func (p *EndpointPort) Restore(s *Stack) {
 	p.updateListener(s)
@@ -165,7 +175,7 @@ func (p *EndpointPort) unregister(s *Stack, ep TransportEndpoint) {
 
 func (p *EndpointPort) updateListener(s *Stack) {
 	var l Listener
-	if r := p.registered; p.listening && len(r.NetProtos) != 0 {
+	if r := p.registered; p.listening && !p.readShutdown && len(r.NetProtos) != 0 {
 		l = NewListener(r.TransProto, r.NetProtos, r.NIC, r.ID.Local)
 		if peer := r.ID.Remote.Addr(); peer.IsValid() {
 			// A connected endpoint can be registered for both IP versions, but it

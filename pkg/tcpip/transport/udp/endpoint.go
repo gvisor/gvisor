@@ -85,7 +85,7 @@ type endpoint struct {
 	// +checklocks:lastErrorMu
 	lastError tcpip.Error
 
-	// mu protects the endpoint's port and binding state and readShutdown.
+	// mu protects the endpoint's port and binding state.
 	mu sync.RWMutex `state:"nosave"`
 
 	// +checklocks:mu
@@ -95,9 +95,6 @@ type endpoint struct {
 	//
 	// +checklocks:mu
 	port stack.EndpointPort
-
-	// +checklocks:mu
-	readShutdown bool
 
 	// frozen prevents packet delivery during save/restore.
 	//
@@ -203,7 +200,6 @@ func (e *endpoint) closeLocked() {
 
 	e.net.Shutdown()
 	e.net.Close()
-	e.readShutdown = true
 
 	e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
 }
@@ -696,8 +692,7 @@ func (e *endpoint) Shutdown(flags tcpip.ShutdownFlags) tcpip.Error {
 	}
 
 	if flags&tcpip.ShutdownRead != 0 {
-		e.readShutdown = true
-		e.port.SetListening(e.stack, false)
+		e.port.ShutdownRead(e.stack)
 
 		e.rcvMu.Lock()
 		wasClosed := e.rcvClosed

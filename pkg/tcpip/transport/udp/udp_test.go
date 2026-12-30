@@ -2841,6 +2841,31 @@ func TestPortNoTrace(t *testing.T) {
 	}
 }
 
+// checkNoConflict runs steps in a new stack, and returns how often an endpoint with a
+// port connected or disconnected.
+func checkNoConflict(t *testing.T, proto tcpip.NetworkProtocolNumber, steps []portStep) int {
+	t.Helper()
+	p := newPortTest(t, proto)
+	defer p.close()
+	checked := 0
+	for i, step := range steps {
+		ep := p.eps[step.ep]
+		addr, err := ep.GetLocalAddress()
+		if err != nil {
+			t.Fatalf("GetLocalAddress(): %s", err)
+		}
+		err = p.do(ep, step.op, step.arg)
+		if addr.Port == 0 || (step.op != "connect" && step.op != "disconnect") {
+			continue
+		}
+		checked++
+		if _, ok := err.(*tcpip.ErrPortInUse); ok {
+			t.Fatalf("after steps %+v, %s: %s", steps[:i], step.op, err)
+		}
+	}
+	return checked
+}
+
 // TestPortNoConflict checks that an endpoint that has a port can always connect and
 // disconnect, no matter what other endpoints do with that port. Whether they can share
 // it is only checked when an endpoint gets the port.
@@ -2850,24 +2875,7 @@ func TestPortNoConflict(t *testing.T) {
 			rng := rand.New(rand.NewSource(1))
 			checked := 0
 			for range 2000 {
-				steps := randomPortSteps(rng)
-				p := newPortTest(t, proto)
-				t.Cleanup(p.close)
-				for i, step := range steps {
-					ep := p.eps[step.ep]
-					addr, err := ep.GetLocalAddress()
-					if err != nil {
-						t.Fatalf("GetLocalAddress(): %s", err)
-					}
-					err = p.do(ep, step.op, step.arg)
-					if addr.Port == 0 || (step.op != "connect" && step.op != "disconnect") {
-						continue
-					}
-					checked++
-					if _, ok := err.(*tcpip.ErrPortInUse); ok {
-						t.Fatalf("after steps %+v, %s: %s", steps[:i], step.op, err)
-					}
-				}
+				checked += checkNoConflict(t, proto, randomPortSteps(rng))
 			}
 			if checked == 0 {
 				t.Error("no endpoint had a port")

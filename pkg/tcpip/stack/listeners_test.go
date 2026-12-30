@@ -18,13 +18,17 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -157,6 +161,19 @@ func TestListenerTracker(t *testing.T) {
 	}
 	udpEP.Disconnect()
 	check("UDP disconnect after shutdown", false)
+
+	// The read side stays closed if the endpoint loses its port and gets a new one.
+	udpEP = newEP(udp.ProtocolNumber, ipv4.ProtocolNumber)
+	defer udpEP.Close()
+	if err := udpEP.Connect(tcpip.FullAddress{Addr: addr, Port: 54}); err != nil {
+		t.Fatalf("Connect(): %s", err)
+	}
+	if err := udpEP.Shutdown(tcpip.ShutdownRead); err != nil {
+		t.Fatalf("Shutdown(): %s", err)
+	}
+	udpEP.Disconnect()
+	bind(udpEP, tcpip.FullAddress{Addr: addr, Port: 55})
+	check("UDP bind after shutdown", false)
 }
 
 // TestListenerTrackerRestore checks that a tracker that is set after loading a
@@ -413,7 +430,7 @@ func TestListenerTrackerSamePeer(t *testing.T) {
 // TestListenerTrackerUDPSequences does random operations on a UDP endpoint and
 // compares the listeners with the packets that the stack delivers to it.
 func TestListenerTrackerUDPSequences(t *testing.T) {
-	for seed := int64(0); seed < 200; seed++ {
+	for seed := int64(0); seed < 2000; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			testListenerTrackerUDPSequence(t, rand.New(rand.NewSource(seed)))
 		})
@@ -427,6 +444,7 @@ func testListenerTrackerUDPSequence(t *testing.T, rng *rand.Rand) {
 		ipv4.ProtocolNumber: netip.MustParseAddr("10.0.0.1"),
 		ipv6.ProtocolNumber: netip.MustParseAddr("fd42::1"),
 	}
+	links := make(map[tcpip.NICID]stack.LinkEndpoint)
 	newStack := func() *stack.Stack {
 		t.Helper()
 		s := stack.New(stack.Options{
@@ -436,7 +454,8 @@ func testListenerTrackerUDPSequence(t *testing.T, rng *rand.Rand) {
 		t.Cleanup(s.Destroy)
 		var routes []tcpip.Route
 		for _, nic := range nics {
-			if err := s.CreateNIC(nic, loopback.New()); err != nil {
+			links[nic] = loopback.New()
+			if err := s.CreateNIC(nic, links[nic]); err != nil {
 				t.Fatalf("CreateNIC(%d): %s", nic, err)
 			}
 			for proto, a := range addrs {
@@ -471,60 +490,175 @@ func testListenerTrackerUDPSequence(t *testing.T, rng *rand.Rand) {
 			local = netip.AddrFrom16(addrs[ipv4.ProtocolNumber].As16())
 		}
 	}
-	if err := ep.Bind(tcpip.FullAddress{Addr: local, Port: port}); err != nil {
-		t.Fatalf("Bind(%s): %s", local, err)
+	var steps []string
+	bound, connected, shutdown := false, false, false
+	// otherPort is true if the stack chose the port, because the endpoint was bound to
+	// port 0 or sent a datagram before it was bound.
+	otherPort := false
+	// device is the device for which the endpoint is registered. Unlike on Linux, a
+	// change of the option only has an effect at the next registration.
+	var device tcpip.NICID
+	// onlyIPv4 is true if an IPv6 endpoint was last connected to an IPv4 address. It
+	// only receives IPv4 from then on, also after it disconnects, as on Linux.
+	onlyIPv4 := false
+	registered := func() { device = tcpip.NICID(ep.SocketOptions().GetBindToDevice()) }
+	// mustReceive returns true if a bound endpoint has to get a datagram.
+	mustReceive := func(proto tcpip.NetworkProtocolNumber, nic tcpip.NICID) bool {
+		if device != 0 && device != nic {
+			return false
+		}
+		if local.IsValid() {
+			return local.Unmap() == addrs[proto]
+		}
+		if onlyIPv4 {
+			return proto == ipv4.ProtocolNumber
+		}
+		return proto == network || network == ipv6.ProtocolNumber && !ep.SocketOptions().GetV6Only()
 	}
-
-	steps := []string{"bind to " + local.String()}
+	// peer returns the address and network protocol of a random peer. An IPv4 socket
+	// cannot use an IPv6 address.
+	peer := func() (tcpip.FullAddress, tcpip.NetworkProtocolNumber) {
+		proto := ipv4.ProtocolNumber
+		if network == ipv6.ProtocolNumber && rng.Intn(2) == 0 {
+			proto = ipv6.ProtocolNumber
+		}
+		a := addrs[proto]
+		if network == ipv6.ProtocolNumber {
+			a = netip.AddrFrom16(a.As16())
+		}
+		return tcpip.FullAddress{Addr: a, Port: 1000}, proto
+	}
+	// This fails if the endpoint is already bound or connected.
+	bind := func() {
+		steps = append(steps, "bind to "+local.String())
+		if err := ep.Bind(tcpip.FullAddress{Addr: local, Port: port}); err != nil {
+			steps = append(steps, "failed: "+err.String())
+			return
+		}
+		bound = true
+		onlyIPv4 = false
+		registered()
+	}
+	// receives returns true if ep gets a datagram that is sent to the port.
+	receives := func(proto tcpip.NetworkProtocolNumber, nic tcpip.NICID) bool {
+		t.Helper()
+		a := addrs[proto]
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+			ReserveHeaderBytes: header.UDPMinimumSize + header.IPv6MinimumSize,
+			Payload:            buffer.MakeWithData([]byte("x")),
+		})
+		u := header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize))
+		length := uint16(header.UDPMinimumSize + 1)
+		u.Encode(&header.UDPFields{SrcPort: 1000, DstPort: port, Length: length})
+		u.SetChecksum(^u.CalculateChecksum(checksum.Combine(header.PseudoHeaderChecksum(udp.ProtocolNumber, a, a, length), pkt.Data().Checksum())))
+		if proto == ipv4.ProtocolNumber {
+			ip := header.IPv4(pkt.NetworkHeader().Push(header.IPv4MinimumSize))
+			ip.Encode(&header.IPv4Fields{TotalLength: header.IPv4MinimumSize + length, TTL: 64, Protocol: uint8(udp.ProtocolNumber), SrcAddr: a, DstAddr: a})
+			ip.SetChecksum(^ip.CalculateChecksum())
+		} else {
+			header.IPv6(pkt.NetworkHeader().Push(header.IPv6MinimumSize)).Encode(&header.IPv6Fields{PayloadLength: length, TransportProtocol: udp.ProtocolNumber, HopLimit: 64, SrcAddr: a, DstAddr: a})
+		}
+		pkt.NetworkProtocolNumber = proto
+		var pkts stack.PacketBufferList
+		pkts.PushBack(pkt)
+		defer pkts.Reset()
+		if _, err := links[nic].WritePackets(pkts); err != nil {
+			t.Fatalf("WritePackets(): %s", err)
+		}
+		res, err := ep.Read(io.Discard, tcpip.ReadOptions{})
+		return err == nil && res.Count == 1
+	}
 	check := func() {
 		t.Helper()
 		// The listeners must have exactly the NICs and IP versions for which the
-		// stack finds the endpoint.
+		// endpoint gets datagrams.
+		want := 0
 		for _, nic := range nics {
-			for proto, a := range addrs {
-				id := stack.TransportEndpointID{Local: netip.AddrPortFrom(a, port), Remote: netip.AddrPortFrom(a, 1000)}
-				registered := s.FindTransportEndpoint(proto, udp.ProtocolNumber, id, nic) != nil
+			for proto := range addrs {
+				received := receives(proto, nic)
+				if received {
+					want = 1
+				}
+				if !connected && received != (bound && !shutdown && mustReceive(proto, nic)) {
+					t.Fatalf("%v: NIC %d and protocol %#x: received = %t", steps, nic, proto, received)
+				}
 				listed := slices.ContainsFunc(tracker.Listeners(), func(l stack.Listener) bool {
 					return l.Port == port && (l.NIC == 0 || l.NIC == nic) && (proto == ipv4.ProtocolNumber && l.IPv4 || proto == ipv6.ProtocolNumber && l.IPv6)
 				})
-				if registered != listed {
-					t.Fatalf("%v: NIC %d and protocol %#x: registered = %t, but Listeners() = %+v", steps, nic, proto, registered, tracker.Listeners())
+				if received != listed {
+					t.Fatalf("%v: NIC %d and protocol %#x: received = %t, but Listeners() = %+v", steps, nic, proto, received, tracker.Listeners())
 				}
 			}
 		}
-		if ls := tracker.Listeners(); len(ls) != 1 {
-			t.Fatalf("%v: got listeners %+v, want 1", steps, ls)
+		if ls := tracker.Listeners(); len(ls) != want {
+			t.Fatalf("%v: got listeners %+v, want %d", steps, ls, want)
 		}
+	}
+	if rng.Intn(3) != 0 {
+		bind()
 	}
 	check()
 	for i := 0; i < 8; i++ {
-		switch op := rng.Intn(5); op {
+		switch op := rng.Intn(15); op {
 		case 0, 1:
 			nic := rng.Intn(3)
 			steps = append(steps, []string{"any device", "device 1", "device 2"}[nic])
 			if err := ep.SocketOptions().SetBindToDevice(int32(nic)); err != nil {
 				t.Fatalf("SetBindToDevice(%d): %s", nic, err)
 			}
-		case 2:
-			// An IPv4 socket cannot connect to an IPv6 address.
-			proto := ipv4.ProtocolNumber
-			if network == ipv6.ProtocolNumber && rng.Intn(2) == 0 {
-				proto = ipv6.ProtocolNumber
-			}
-			a := addrs[proto]
-			if network == ipv6.ProtocolNumber {
-				a = netip.AddrFrom16(a.As16())
-			}
-			steps = append(steps, "connect to "+a.String())
-			if err := ep.Connect(tcpip.FullAddress{Addr: a, Port: 1000}); err != nil {
+		case 2, 3, 4:
+			to, proto := peer()
+			steps = append(steps, "connect to "+to.Addr.String())
+			if err := ep.Connect(to); err != nil {
 				steps = append(steps, "failed: "+err.String())
+			} else {
+				connected = true
+				onlyIPv4 = proto == ipv4.ProtocolNumber
+				registered()
 			}
-		case 3:
+		case 5, 6:
 			steps = append(steps, "disconnect")
 			if err := ep.Disconnect(); err != nil {
 				t.Fatalf("%v: %s", steps, err)
 			}
-		case 4:
+			if connected {
+				connected = false
+				registered()
+			}
+		case 7, 8, 9:
+			bind()
+		case 10:
+			steps = append(steps, "shutdown")
+			// This has no effect on an endpoint that is neither bound nor connected.
+			shutdown = shutdown || bound || connected || otherPort
+			// This returns an error for an endpoint that is not connected.
+			_ = ep.Shutdown(tcpip.ShutdownRead)
+		case 12:
+			steps = append(steps, "shutdown write")
+			_ = ep.Shutdown(tcpip.ShutdownWrite)
+		case 13:
+			if connected {
+				// The answer could be an error that the next read returns.
+				continue
+			}
+			to, _ := peer()
+			steps = append(steps, "send to "+to.Addr.String())
+			if _, err := ep.Write(strings.NewReader("x"), tcpip.WriteOptions{To: &to}); err != nil {
+				steps = append(steps, "failed: "+err.String())
+			}
+			otherPort = !bound && len(s.RegisteredEndpoints()) != 0
+		case 14:
+			steps = append(steps, "bind to any port")
+			if err := ep.Bind(tcpip.FullAddress{Addr: local}); err != nil {
+				steps = append(steps, "failed: "+err.String())
+			} else {
+				otherPort = true
+			}
+		case 11:
+			if len(s.RegisteredEndpoints()) == 0 {
+				// Only registered endpoints can be found after a restore.
+				continue
+			}
 			steps = append(steps, "restore")
 			var buf bytes.Buffer
 			if _, err := state.Save(context.Background(), &buf, s); err != nil {
@@ -547,6 +681,13 @@ func testListenerTrackerUDPSequence(t *testing.T, rng *rand.Rand) {
 			ep = eps[0].(tcpip.Endpoint)
 		}
 		check()
+	}
+	ep.Close()
+	bound, connected = false, false
+	steps = append(steps, "close")
+	check()
+	if eps := s.RegisteredEndpoints(); len(eps) != 0 {
+		t.Fatalf("%v: got endpoints %v, want none", steps, eps)
 	}
 }
 
