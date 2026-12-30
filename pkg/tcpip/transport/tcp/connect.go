@@ -1144,7 +1144,6 @@ func (e *Endpoint) resetConnectionLocked(err tcpip.Error) {
 	// Don't purge read queues here. If there's buffered data, it's still allowed
 	// to be read.
 	e.purgeWriteQueue()
-	e.purgePendingRcvQueue()
 	e.cleanupLocked()
 	e.setEndpointState(StateError)
 }
@@ -1389,6 +1388,24 @@ func (e *Endpoint) handleSegmentLocked(s *segment) (cont bool, err tcpip.Error) 
 			return true, nil
 		}
 
+		// The ACK of our FIN counts even if the receiver could not consume the
+		// segment, because it is above a gap. Without finSent, an ACK of data
+		// would be mistaken for an ACK of the FIN.
+		if e.snd.finSent && s.ackNumber == e.snd.SndNxt {
+			switch e.EndpointState() {
+			case StateFinWait1:
+				e.setEndpointState(StateFinWait2)
+				e.maybeStartFinWait2TimerLocked()
+				// Wake up a lingering close, which waits until our FIN
+				// is acknowledged.
+				e.waiterQueue.Notify(waiter.EventInternal)
+			case StateClosing:
+				e.setEndpointState(StateTimeWait)
+			case StateLastAck:
+				e.transitionToStateCloseLocked()
+			}
+		}
+
 		// Now check if the received segment has caused us to transition
 		// to a CLOSED state, if yes then terminate processing and do
 		// not invoke the sender.
@@ -1491,11 +1508,7 @@ func (e *Endpoint) disableKeepaliveTimer() {
 // finWait2TimerExpired is called when the FIN-WAIT-2 timeout is hit
 // and the peer hasn't sent us a FIN.
 func (e *Endpoint) finWait2TimerExpired() {
-	e.mu.Lock()
-	e.transitionToStateCloseLocked()
-	e.mu.Unlock()
-	e.drainClosingSegmentQueue()
-	e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+	e.closeOnTimeout(StateFinWait2)
 }
 
 // +checklocks:e.mu
@@ -1578,8 +1591,18 @@ func (e *Endpoint) getTimeWaitDuration() time.Duration {
 // (typically 2 * MSL unless configured to something else at a stack level) in
 // TIME-WAIT state.
 func (e *Endpoint) timeWaitTimerExpired() {
+	e.closeOnTimeout(StateTimeWait)
+}
+
+// closeOnTimeout closes the endpoint if it is still in the given state. A timer
+// can expire and wait for e.mu while the holder of e.mu leaves the state, which
+// is too late to stop the timer.
+//
+// +checklocksexclude:e.mu
+// +checklocksexclude:e.segmentQueue.mu
+func (e *Endpoint) closeOnTimeout(state EndpointState) {
 	e.mu.Lock()
-	if e.EndpointState() != StateTimeWait {
+	if e.EndpointState() != state {
 		e.mu.Unlock()
 		return
 	}

@@ -21,7 +21,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
-	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // ackFlags are reasons to send the next ACK sooner, like Linux's ICSK_ACK_*
@@ -387,59 +386,28 @@ func (r *receiver) consumeSegment(s *segment, segSeq seqnum.Value, segLen seqnum
 		case StateEstablished:
 			r.ep.setEndpointState(StateCloseWait)
 		case StateFinWait1:
-			if s.flags.Contains(header.TCPFlagAck) && r.ep.snd.finSent && s.ackNumber == r.ep.snd.SndNxt {
-				// FIN-ACK, transition to TIME-WAIT.
-				r.ep.setEndpointState(StateTimeWait)
-			} else {
-				// Simultaneous close, expecting a final ACK.
-				r.ep.setEndpointState(StateClosing)
-			}
+			// Expect the ACK of our FIN, which the current segment
+			// may carry.
+			r.ep.setEndpointState(StateClosing)
 		case StateFinWait2:
 			r.ep.setEndpointState(StateTimeWait)
 		}
 
-		// Flush out any pending segments, except the very first one if
-		// it happens to be the one we're handling now because the
-		// caller is using it.
-		first := 0
-		if len(r.pendingRcvdSegments) != 0 && r.pendingRcvdSegments[0] == s {
-			first = 1
-		}
-
-		for i := first; i < len(r.pendingRcvdSegments); i++ {
-			r.PendingBufUsed -= r.pendingRcvdSegments[i].segMemSize()
-			r.pendingRcvdSegments[i].DecRef()
-			// Note that slice truncation does not allow garbage
-			// collection of truncated items, thus truncated items
-			// must be set to nil to avoid memory leaks.
-			r.pendingRcvdSegments[i] = nil
-		}
-		r.pendingRcvdSegments = r.pendingRcvdSegments[:first]
 		r.ep.updateConnDirectionState(connDirectionStateRcvClosed)
-
-		return true
-	}
-
-	// Handle ACK (not FIN-ACK, which we handled above) during one of the
-	// shutdown states. These completions require that our FIN was sent;
-	// without finSent a data ACK would be mistaken for a FIN ACK.
-	if s.flags.Contains(header.TCPFlagAck) && r.ep.snd.finSent && s.ackNumber == r.ep.snd.SndNxt {
-		switch r.ep.EndpointState() {
-		case StateFinWait1:
-			r.ep.setEndpointState(StateFinWait2)
-			r.ep.maybeStartFinWait2TimerLocked()
-			// Wake up a lingering close, which waits until our FIN
-			// is acknowledged.
-			r.ep.waiterQueue.Notify(waiter.EventInternal)
-
-		case StateClosing:
-			r.ep.setEndpointState(StateTimeWait)
-		case StateLastAck:
-			r.ep.transitionToStateCloseLocked()
-		}
 	}
 
 	return true
+}
+
+// purgePendingSegments releases all segments that wait for missing data.
+//
+// +checklocks:r.ep.mu
+func (r *receiver) purgePendingSegments() {
+	for _, s := range r.pendingRcvdSegments {
+		s.DecRef()
+	}
+	r.pendingRcvdSegments = nil
+	r.PendingBufUsed = 0
 }
 
 // updateRTT estimates a receiver-side RTT for receive-buffer autotuning, based
@@ -525,10 +493,10 @@ func (r *receiver) handleRcvdSegmentClosing(s *segment, state EndpointState, clo
 
 		// If we are closed for reads (either due to an
 		// incoming FIN or the user calling shutdown(..,
-		// SHUT_RD) then any data past the RcvNxt should
-		// trigger a RST.
+		// SHUT_RD) then any data or FIN past the RcvNxt should
+		// trigger a RST. A pure ACK should not.
 		endDataSeq := s.sequenceNumber.Add(seqnum.Size(s.payloadSize()))
-		if state != StateCloseWait && rcvClosed && r.RcvNxt.LessThan(endDataSeq) {
+		if state != StateCloseWait && rcvClosed && s.logicalLen() != 0 && r.RcvNxt.LessThan(endDataSeq) {
 			return true, &tcpip.ErrConnectionAborted{}
 		}
 		if state == StateFinWait1 {
@@ -569,10 +537,23 @@ func (r *receiver) handleRcvdSegmentClosing(s *segment, state EndpointState, clo
 	// end has closed and the peer is yet to send a FIN. Hence we
 	// compare only the payload.
 	segEnd := s.sequenceNumber.Add(seqnum.Size(s.payloadSize()))
-	if rcvClosed && !segEnd.LessThanEq(r.RcvNxt) {
+	if rcvClosed && s.logicalLen() != 0 && !segEnd.LessThanEq(r.RcvNxt) {
 		return true, nil
 	}
 	return false, nil
+}
+
+// segmentRange returns the sequence number and the payload length of s. If all
+// data in s was already received, but not the FIN that follows it, it returns
+// the range of the FIN alone.
+//
+// +checklocks:r.ep.mu
+func (r *receiver) segmentRange(s *segment) (seqnum.Value, seqnum.Size) {
+	segSeq, segLen := s.sequenceNumber, seqnum.Size(s.payloadSize())
+	if s.flags.Contains(header.TCPFlagFin) && segSeq.Add(segLen) == r.RcvNxt {
+		return r.RcvNxt, 0
+	}
+	return segSeq, segLen
 }
 
 // handleRcvdSegment handles TCP segments directed at the connection managed by
@@ -582,15 +563,14 @@ func (r *receiver) handleRcvdSegment(s *segment) (drop bool, err tcpip.Error) {
 	state := r.ep.EndpointState()
 	closed := r.ep.closed
 
-	segLen := seqnum.Size(s.payloadSize())
-	segSeq := s.sequenceNumber
-
 	var duplicate header.SACKBlock
-	if r.ep.SACKPermitted && segSeq.LessThan(r.RcvNxt) {
+	if start := s.sequenceNumber; r.ep.SACKPermitted && start.LessThan(r.RcvNxt) {
 		// Report only the already-acknowledged prefix, including a FIN's
 		// sequence number (RFC 2883 section 4; Linux tcp_send_dupack()).
-		duplicate = header.SACKBlock{Start: segSeq, End: segSeq.Add(min(s.logicalLen(), segSeq.Size(r.RcvNxt)))}
+		duplicate = header.SACKBlock{Start: start, End: start.Add(min(s.logicalLen(), start.Size(r.RcvNxt)))}
 	}
+
+	segSeq, segLen := r.segmentRange(s)
 
 	// If the sequence number range is outside the acceptable range, just
 	// send an ACK and stop further processing of the segment.
@@ -677,11 +657,10 @@ func (r *receiver) handleRcvdSegment(s *segment) (drop bool, err tcpip.Error) {
 	hadGap := r.pendingRcvdSegments.Len() > 0
 	for !r.closed && r.pendingRcvdSegments.Len() > 0 {
 		s := r.pendingRcvdSegments[0]
-		segLen := seqnum.Size(s.payloadSize())
-		segSeq := s.sequenceNumber
+		segSeq, segLen := r.segmentRange(s)
 
 		// Skip segment altogether if it has already been acknowledged.
-		if !segSeq.Add(segLen-1).LessThan(r.RcvNxt) &&
+		if r.RcvNxt.LessThan(s.sequenceNumber.Add(s.logicalLen())) &&
 			!r.consumeSegment(s, segSeq, segLen, duplicate) {
 			break
 		}
@@ -691,6 +670,10 @@ func (r *receiver) handleRcvdSegment(s *segment) (drop bool, err tcpip.Error) {
 		r.PendingBufUsed -= s.segMemSize()
 		r.ep.rcvQueueMu.Unlock()
 		s.DecRef()
+	}
+	if r.closed {
+		// Nothing can follow the FIN.
+		r.purgePendingSegments()
 	}
 	if hadGap && r.pendingRcvdSegments.Len() == 0 && !r.closed {
 		// Acknowledge filling the last gap immediately (RFC 5681
