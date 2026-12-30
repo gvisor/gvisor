@@ -250,7 +250,12 @@ func compileStubFilters(t *testing.T, l stubfilter.StubLayout) stubFilters {
 	t.Helper()
 	filters := stubFilters{}
 	for _, p := range stubPrograms(l) {
-		prog, err := bpf.Compile(renderStubFilter(p.name, p.vars), true)
+		instrs := renderStubFilter(p.name, p.vars)
+		if p.name == progSysmsg {
+			// On arm64, the stub installs more than the precompiled program.
+			instrs = sysmsgThreadFilter(uintptr(l.Start), uintptr(l.SysmsgStart))
+		}
+		prog, err := bpf.Compile(instrs, true)
 		if err != nil {
 			t.Fatalf("cannot compile %s: %v", p.name, err)
 		}
@@ -283,14 +288,14 @@ func runProgram(t *testing.T, prog bpf.Program, auditArch uint32, nr uintptr, ip
 }
 
 // runStack returns the action that the kernel takes for a thread with the
-// given programs.
+// given programs, oldest first.
 func (f stubFilters) runStack(t *testing.T, progs []string, nr uintptr, ip uint64, args [6]uint64) uint32 {
 	t.Helper()
 	var ret uint32
 	for i, prog := range progs {
 		r := f.run(t, prog, seccomp.LINUX_AUDIT_ARCH, nr, ip, args)
-		// Lower wins.
-		if i == 0 || int32(r&linux.SECCOMP_RET_ACTION_FULL) < int32(ret&linux.SECCOMP_RET_ACTION_FULL) {
+		// Lower wins. The newer program wins if both have the same action.
+		if i == 0 || int32(r&linux.SECCOMP_RET_ACTION_FULL) <= int32(ret&linux.SECCOMP_RET_ACTION_FULL) {
 			ret = r
 		}
 	}

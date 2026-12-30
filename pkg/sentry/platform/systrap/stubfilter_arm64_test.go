@@ -18,6 +18,8 @@
 package systrap
 
 import (
+	"testing"
+
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/stubfilter"
@@ -40,4 +42,40 @@ func archStubPrograms(stubfilter.StubLayout) []stubProgram {
 // arch-specific system calls.
 func archStubSyscalls() []stubSyscall {
 	return nil
+}
+
+// TestStubFilterRestartArgs checks that only a guest system call with a
+// restart code as its first argument returns that code in SECCOMP_RET_DATA.
+func TestStubFilterRestartArgs(t *testing.T) {
+	f := compileStubFilters(t, testLayout(testMaxUserAddr, testStubStart))
+	arg := func(code unix.Errno) uint64 { return uint64(-int64(code)) }
+	for _, code := range []unix.Errno{ERESTARTSYS, ERESTARTNOHAND, ERESTART_RESTARTBLOCK} {
+		zeroExtended := uint64(uint32(arg(code)))
+		for _, c := range []struct {
+			arg0 uint64
+			want uint32
+		}{
+			{zeroExtended, trap | uint32(code) | restartArgZeroExtended},
+			{arg(code), trap | uint32(code)},
+			{0xaaaa*test4GiB | zeroExtended, trap | uint32(code)},
+		} {
+			for _, stack := range [][]string{{progSysmsg}, stackFutexSysmsg, stackSysmsg} {
+				got := f.runStack(t, stack, unix.SYS_EVENTFD2, testGuestIP, [6]uint64{c.arg0})
+				if got != c.want {
+					t.Errorf("%v: first argument %#x: got %#x, want %#x", stack, c.arg0, got, c.want)
+				}
+			}
+		}
+	}
+
+	restart := [6]uint64{arg(ERESTARTSYS)}
+	checkStubFilterCases(t, []stubFilterCase{
+		{progSysmsg, "guest_eintr", unix.SYS_EVENTFD2, testGuestIP, [6]uint64{arg(unix.EINTR)}, trap},
+		{progSysmsg, "guest_restartnointr", unix.SYS_EVENTFD2, testGuestIP, [6]uint64{arg(ERESTARTNOINTR)}, trap},
+		{progSysmsg, "guest_lower_upper32", unix.SYS_RT_SIGRETURN, testSysmsgIP - test4GiB, restart, trap | uint32(ERESTARTSYS)},
+		{progSysmsg, "init_same_upper32", unix.SYS_RT_SIGRETURN, testInitIP, restart, trap | uint32(ERESTARTSYS)},
+		{progSysmsg, "stub", unix.SYS_RT_SIGRETURN, testSysmsgIP, restart, allow},
+		{progSysmsg, "stub_sched_yield", unix.SYS_SCHED_YIELD, testSysmsgIP, restart, trap},
+		{progSysmsg, "stub_higher_upper32", unix.SYS_RT_SIGRETURN, testStubStart + test4GiB, restart, allow},
+	})
 }

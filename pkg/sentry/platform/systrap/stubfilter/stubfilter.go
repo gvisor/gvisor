@@ -36,6 +36,7 @@ const (
 	StubProcessName = "systrap_stub_process"
 
 	// SysmsgThreadName is the program installed in sysmsg threads.
+	// On arm64, `trapRestartArgs` adds a check for restart codes before it.
 	SysmsgThreadName = "systrap_sysmsg_thread"
 
 	// SyscallThreadName is the program installed in syscall threads.
