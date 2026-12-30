@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -137,6 +138,45 @@ func TestReceiveBufferLimitFollowsMemory(t *testing.T) {
 		s.Destroy()
 		if opt.Max != tc.want {
 			t.Errorf("with %d bytes of memory, receive buffer limit = %d, want %d", tc.mem, opt.Max, tc.want)
+		}
+	}
+}
+
+func TestCreateLinksAndRoutesDefaultFirst(t *testing.T) {
+	creator := &sandboxNetstackCreator{
+		clock: tcpip.NewStdClock(),
+		uid:   &testUniqueIDProvider{},
+	}
+	inetStack, err := creator.CreateStack()
+	if err != nil {
+		t.Fatalf("CreateStack(): %v", err)
+	}
+	s := inetStack.(*netstack.Stack).Stack
+	defer s.Destroy()
+
+	v4 := netip.PrefixFrom(netip.IPv4Unspecified(), 0)
+	v6 := netip.PrefixFrom(netip.IPv6Unspecified(), 0)
+	args := &sentryapi.CreateLinksAndRoutesArgs{
+		LoopbackLinks: []sentryapi.LoopbackLink{
+			{Name: "lo0", Routes: []sentryapi.Route{{Destination: v4}, {Destination: v6}}},
+			{Name: "lo1"},
+		},
+		Defaultv4Gateway: sentryapi.DefaultRoute{Name: "lo1", Route: sentryapi.Route{Destination: v4}},
+		Defaultv6Gateway: sentryapi.DefaultRoute{Name: "lo1", Route: sentryapi.Route{Destination: v6}},
+	}
+	if err := (&Network{Stack: s}).CreateLinksAndRoutes(args, nil); err != nil {
+		t.Fatalf("CreateLinksAndRoutes(): %v", err)
+	}
+	nics := s.NICInfo()
+	for _, prefix := range []netip.Prefix{v4, v6} {
+		var got []string
+		for _, r := range s.GetRouteTable() {
+			if r.Destination == prefix {
+				got = append(got, nics[r.NIC].Name)
+			}
+		}
+		if want := []string{"lo1", "lo0"}; !slices.Equal(got, want) {
+			t.Errorf("got links %q for the routes to %s, want %q", got, prefix, want)
 		}
 	}
 }
