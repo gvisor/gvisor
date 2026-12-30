@@ -414,6 +414,22 @@ func (t *Task) assertTaskGoroutine() {
 	}
 }
 
+// TestOnlyRunAsTaskGoroutine calls f with the calling goroutine in place of
+// t's task goroutine. It panics if t already has a task goroutine, or if t's
+// task goroutine changes while f runs.
+func (t *Task) TestOnlyRunAsTaskGoroutine(f func()) {
+	id := goid.Get()
+	if !t.goid.CompareAndSwap(0, id) {
+		panic(fmt.Sprintf("kernel.Task %p already has task goroutine %d", t, t.goid.Load()))
+	}
+	defer func() {
+		if !t.goid.CompareAndSwap(id, 0) {
+			panic(fmt.Sprintf("kernel.Task %p has task goroutine %d, want %d", t, t.goid.Load(), id))
+		}
+	}()
+	f()
+}
+
 // GoroutineID returns the ID of t's task goroutine.
 func (t *Task) GoroutineID() int64 {
 	return t.goid.Load()

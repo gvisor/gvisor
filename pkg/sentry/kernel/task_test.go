@@ -314,3 +314,20 @@ func TestNewTaskKilledCallerRejected(t *testing.T) {
 		})
 	}
 }
+
+// TestInterruptedRefreshesGostateTime checks that Task.Interrupted refreshes
+// the timestamp that the watchdog uses to detect stuck tasks.
+func TestInterruptedRefreshesGostateTime(t *testing.T) {
+	k := &Kernel{}
+	task := &Task{k: k, interruptChan: make(chan struct{}, 1)}
+	task.setGostate(TaskGoroutineRunningSys)
+
+	const now = 1000000
+	k.cpuClock.Store(now)
+	if task.Interrupted() {
+		t.Fatalf("Interrupted() = true, want false")
+	}
+	if state, when := task.TaskGoroutineStateTime(); state != TaskGoroutineRunningSys || when.Nanoseconds() != now {
+		t.Errorf("TaskGoroutineStateTime() = (%v, %d), want (%v, %d)", state, when.Nanoseconds(), TaskGoroutineRunningSys, now)
+	}
+}
