@@ -46,9 +46,16 @@ const (
 )
 
 var (
-	stopRunscTimeout = 30 * time.Second
-	unmountRootfs    = mount.UnmountAll
+	// deleteContext and cleanupContext limit the time of the two steps of
+	// manager.Stop.
+	deleteContext  = stopContext
+	cleanupContext = stopContext
+	unmountRootfs  = mount.UnmountAll
 )
+
+func stopContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, 30*time.Second)
+}
 
 // NewShimManager returns an implementation of the shim manager
 // using runsc.
@@ -208,7 +215,7 @@ func (m *manager) Start(ctx context.Context, id string, opts shim.StartOpts) (sh
 // Stop implements shim.Manager.Stop.
 func (manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
 	callerCtx := ctx
-	ctx, cancel := context.WithTimeout(ctx, stopRunscTimeout)
+	ctx, cancel := deleteContext(ctx)
 	defer cancel()
 
 	log.L.Debugf("StopShim, id: %v", id)
@@ -230,13 +237,10 @@ func (manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
 	if err := r.Delete(ctx, id, &runsccmd.DeleteOpts{
 		Force: true,
 	}); err != nil {
-		if cause := context.Cause(ctx); cause != nil {
-			err = cause
-		}
 		stopErr = fmt.Errorf("delete runsc container: %w", err)
 	}
 	// Runtime timeout must leave cleanup a budget; caller cancellation still wins.
-	cleanupCtx, cleanupCancel := context.WithTimeout(callerCtx, stopRunscTimeout)
+	cleanupCtx, cleanupCancel := cleanupContext(callerCtx)
 	defer cleanupCancel()
 	unmount, rootfs := unmountRootfs, st.Rootfs
 	var cleanup utils.Cleanup
