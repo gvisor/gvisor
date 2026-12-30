@@ -25,8 +25,13 @@
 #include <sys/types.h>
 #include <sys/un.h>
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -40,6 +45,149 @@ namespace testing {
 
 using ::testing::IsNull;
 using ::testing::NotNull;
+
+constexpr int kDefaultMulticastOption = 1;
+
+using IPv4MulticastOptionTest = ::testing::TestWithParam<int>;
+
+TEST_P(IPv4MulticastOptionTest, ZeroLengthRead) {
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+
+  uint8_t unused;
+  socklen_t len = 0;
+  ASSERT_THAT(getsockopt(fd.get(), IPPROTO_IP, GetParam(), &unused, &len),
+              SyscallSucceeds());
+  EXPECT_EQ(len, 0);
+}
+
+TEST_P(IPv4MulticastOptionTest, ShortReadReturnsOneByte) {
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+
+  // Linux writes one byte when the buffer is too short for the integer.
+  // Use the largest short buffer to distinguish a one-byte write from
+  // returning the full buffer length.
+  std::array<uint8_t, sizeof(int) - 1> buffer;
+  socklen_t len = buffer.size();
+  ASSERT_THAT(getsockopt(fd.get(), IPPROTO_IP, GetParam(), buffer.data(), &len),
+              SyscallSucceeds());
+  ASSERT_EQ(len, 1);
+  EXPECT_EQ(buffer[0], kDefaultMulticastOption);
+}
+
+TEST_P(IPv4MulticastOptionTest, FullReadReturnsAnInteger) {
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+
+  int value;
+  socklen_t len = sizeof(value);
+  ASSERT_THAT(getsockopt(fd.get(), IPPROTO_IP, GetParam(), &value, &len),
+              SyscallSucceeds());
+  ASSERT_EQ(len, sizeof(value));
+  EXPECT_EQ(value, kDefaultMulticastOption);
+}
+
+INSTANTIATE_TEST_SUITE_P(MulticastSocketOptions, IPv4MulticastOptionTest,
+                         ::testing::Values(IP_MULTICAST_TTL,
+                                           IP_MULTICAST_LOOP));
+
+using DualStackMulticastOptionTest =
+    ::testing::TestWithParam<std::pair<int, int>>;
+
+TEST_P(DualStackMulticastOptionTest, IndependentIPv4AndIPv6Values) {
+  const auto [ipv4_option, ipv6_option] = GetParam();
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+
+  int original_ipv6_value;
+  socklen_t len = sizeof(original_ipv6_value);
+  ASSERT_THAT(getsockopt(fd.get(), IPPROTO_IPV6, ipv6_option,
+                         &original_ipv6_value, &len),
+              SyscallSucceeds());
+  ASSERT_EQ(len, sizeof(original_ipv6_value));
+  EXPECT_EQ(original_ipv6_value, kDefaultMulticastOption);
+
+  // Setting the IPv6 option on a dual-stack socket leaves the IPv4
+  // option at its default.
+  constexpr int kNewIPv6Value = 0;
+  ASSERT_THAT(setsockopt(fd.get(), IPPROTO_IPV6, ipv6_option, &kNewIPv6Value,
+                         sizeof(kNewIPv6Value)),
+              SyscallSucceeds());
+
+  int ipv4_value;
+  len = sizeof(ipv4_value);
+  ASSERT_THAT(getsockopt(fd.get(), IPPROTO_IP, ipv4_option, &ipv4_value, &len),
+              SyscallSucceeds());
+  ASSERT_EQ(len, sizeof(ipv4_value));
+  EXPECT_EQ(ipv4_value, kDefaultMulticastOption);
+
+  int ipv6_value;
+  len = sizeof(ipv6_value);
+  ASSERT_THAT(
+      getsockopt(fd.get(), IPPROTO_IPV6, ipv6_option, &ipv6_value, &len),
+      SyscallSucceeds());
+  ASSERT_EQ(len, sizeof(ipv6_value));
+  EXPECT_EQ(ipv6_value, kNewIPv6Value);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MulticastSocketOptions, DualStackMulticastOptionTest,
+    ::testing::Values(std::pair{IP_MULTICAST_TTL, IPV6_MULTICAST_HOPS},
+                      std::pair{IP_MULTICAST_LOOP, IPV6_MULTICAST_LOOP}));
+
+using IPv6MulticastHopsTest = ::testing::TestWithParam<std::pair<int, int>>;
+
+TEST_P(IPv6MulticastHopsTest, ReadValue) {
+  const auto [hops, expected] = GetParam();
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  ASSERT_THAT(setsockopt(fd.get(), IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops,
+                         sizeof(hops)),
+              SyscallSucceeds());
+  int value;
+  socklen_t len = sizeof(value);
+  ASSERT_THAT(
+      getsockopt(fd.get(), IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &value, &len),
+      SyscallSucceeds());
+  ASSERT_EQ(len, sizeof(value));
+  EXPECT_EQ(value, expected);
+
+  // A short read returns the first byte of the native integer representation.
+  uint8_t expected_byte;
+  std::memcpy(&expected_byte, &expected, sizeof(expected_byte));
+  uint8_t truncated;
+  len = sizeof(truncated);
+  ASSERT_THAT(
+      getsockopt(fd.get(), IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &truncated, &len),
+      SyscallSucceeds());
+  ASSERT_EQ(len, sizeof(truncated));
+  EXPECT_EQ(truncated, expected_byte);
+}
+
+INSTANTIATE_TEST_SUITE_P(MulticastSocketOptions, IPv6MulticastHopsTest,
+                         ::testing::Values(std::pair{255, 255},
+                                           std::pair{-1, 1}));
+
+using IPv6MulticastOptionTest = ::testing::TestWithParam<int>;
+
+TEST_P(IPv6MulticastOptionTest, RejectInvalidValueAndLength) {
+  const int option = GetParam();
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  constexpr int invalid = 256;
+  EXPECT_THAT(
+      setsockopt(fd.get(), IPPROTO_IPV6, option, &invalid, sizeof(invalid)),
+      SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(setsockopt(fd.get(), IPPROTO_IPV6, option, &invalid, 1),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+INSTANTIATE_TEST_SUITE_P(MulticastSocketOptions, IPv6MulticastOptionTest,
+                         ::testing::Values(IPV6_MULTICAST_HOPS,
+                                           IPV6_MULTICAST_LOOP));
+
+TEST(MulticastSocketOptions, IPv6HopsUnavailableForStreams) {
+  constexpr int invalid = 256;
+  auto stream = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_STREAM, 0));
+  EXPECT_THAT(setsockopt(stream.get(), IPPROTO_IPV6, IPV6_MULTICAST_HOPS,
+                         &invalid, sizeof(invalid)),
+              SyscallFailsWithErrno(ENOPROTOOPT));
+}
 
 constexpr int kTimeoutSecs = 10;
 
