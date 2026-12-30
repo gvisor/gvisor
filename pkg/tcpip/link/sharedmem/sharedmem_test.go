@@ -849,6 +849,65 @@ func TestMTU(t *testing.T) {
 	}
 }
 
+func TestSupportedGSO(t *testing.T) {
+	tests := []struct {
+		name          string
+		gsoMaxSize    uint32
+		wantSupported stack.SupportedGSO
+		wantMaxSize   uint32
+	}{
+		{
+			name:          "gso_disabled",
+			gsoMaxSize:    0,
+			wantSupported: stack.GSONotSupported,
+			wantMaxSize:   0,
+		},
+		{
+			name:          "gvisor_gso_enabled",
+			gsoMaxSize:    tcpip.GVisorGSOMaxSize,
+			wantSupported: stack.GVisorGSOSupported,
+			wantMaxSize:   tcpip.GVisorGSOMaxSize,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			qp, err := NewQueuePair(QueueOptions{})
+			if err != nil {
+				t.Fatalf("NewQueuePair(QueueOptions{}) failed: %v", err)
+			}
+			defer qp.Close()
+
+			ep, err := New(Options{
+				MTU:        20000,
+				BufferSize: 1500,
+				TX:         qp.TXQueueConfig(),
+				RX:         qp.RXQueueConfig(),
+				PeerFD:     -1,
+				GSOMaxSize: tc.gsoMaxSize,
+			})
+			if err != nil {
+				t.Fatalf("New(Options{GSOMaxSize: %d}) failed: %v", tc.gsoMaxSize, err)
+			}
+			defer func() {
+				ep.Close()
+				ep.Wait()
+			}()
+
+			gsoEP, ok := ep.(stack.GSOEndpoint)
+			if !ok {
+				t.Fatalf("New(Options{GSOMaxSize: %d}) does not implement stack.GSOEndpoint", tc.gsoMaxSize)
+			}
+			if got := gsoEP.SupportedGSO(); got != tc.wantSupported {
+				t.Errorf("SupportedGSO() with GSOMaxSize=%d = %v, want %v", tc.gsoMaxSize, got, tc.wantSupported)
+			}
+			if got := gsoEP.GSOMaxSize(); got != tc.wantMaxSize {
+				t.Errorf("GSOMaxSize() with GSOMaxSize=%d = %d, want %d", tc.gsoMaxSize, got, tc.wantMaxSize)
+			}
+		})
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()

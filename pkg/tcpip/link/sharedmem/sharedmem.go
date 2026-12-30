@@ -551,7 +551,10 @@ func (e *endpoint) GSOMaxSize() uint32 {
 	return e.gsoMaxSize
 }
 
-// SupportsGSO implements stack.GSOEndpoint.
+// SupportedGSO implements stack.GSOEndpoint.
 func (e *endpoint) SupportedGSO() stack.SupportedGSO {
+	if e.gsoMaxSize == 0 {
+		return stack.GSONotSupported
+	}
 	return stack.GVisorGSOSupported
 }
