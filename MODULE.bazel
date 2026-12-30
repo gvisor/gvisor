@@ -766,6 +766,11 @@ go_sdk.from_file(
     patch_strip = 1,
     patches = [
         "//tools:go_static_gomaxprocs.patch",
+        # Without this patch, a garbage collection can stop all goroutines for up
+        # to a minute if it misses a thread that is in a blocking system call.
+        # TODO(https://github.com/golang/go/issues/83882): Remove this patch when
+        # the Go version in go.mod has the fix.
+        "//tools:go_stw_syscall.patch",
         "//tools:go_types_memoize.patch",
     ],
 )
