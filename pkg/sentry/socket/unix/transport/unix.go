@@ -30,7 +30,8 @@
 //     closes the queue that the destination socket reads from.
 //   - Endpoint.WaitQueue is the endpoint's waiter registry. A queue's
 //     readerWaiters is the WaitQueue of the endpoint that reads from it;
-//     its writerWaiters wakes senders blocked on a full queue.
+//     its writerWaiters wakes senders blocked on a full queue. Unconnected
+//     datagrams carry their own sender's waiters across destinations.
 //   - The notification callbacks fan wakeups out to these waiter queues:
 //     NotifyDataReady wakes readers after a successful send,
 //     NotifyWriteSpace wakes writers after a receive frees space, and
@@ -154,6 +155,9 @@ type RecvArgs struct {
 
 // RecvOutput is the output from Endpoint.RecvMsg and Receiver.Recv.
 type RecvOutput struct {
+	// sender is the unconnected datagram sender to wake after the read.
+	sender *datagramSendBuffer
+
 	// RecvLen is the number of bytes copied into RecvArgs.Data.
 	RecvLen int64
 
@@ -380,6 +384,9 @@ type BoundSocketFD interface {
 type message struct {
 	messageEntry
 
+	// Only the queued message owns the charge. Peek copies omit it.
+	sender *datagramSendBuffer
+
 	// Data is the Message payload.
 	Data []byte
 
@@ -392,6 +399,20 @@ type message struct {
 	// If the endpoint that sent the message is not bound, the Address is
 	// the empty string.
 	Address Address
+}
+
+// releaseSender returns the sender to wake if it can write. A send to a
+// full destination can block even while the sender is writable.
+func (m *message) releaseSender() *datagramSendBuffer {
+	b := m.sender
+	if b == nil {
+		return nil
+	}
+	used := b.used.Add(-m.Length())
+	if bufferWritable(used, b.limit.Load()) {
+		return b
+	}
+	return nil
 }
 
 // Length returns number of bytes stored in the message.
@@ -504,6 +525,7 @@ func (q *queueReceiver) Recv(ctx context.Context, data [][]byte, args RecvArgs) 
 		MsgLen:  int64(len(m.Data)),
 		Control: m.Control,
 		Source:  m.Address,
+		sender:  m.releaseSender(),
 	}
 	return out, notify, nil
 }
@@ -1057,6 +1079,9 @@ func (e *baseEndpoint) RecvMsg(ctx context.Context, data [][]byte, args RecvArgs
 		return RecvOutput{}, nil, err
 	}
 
+	if out.sender != nil {
+		return out, out.sender.notify, nil
+	}
 	if notify {
 		return out, receiver.NotifyWriteSpace, nil
 	}

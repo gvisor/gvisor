@@ -73,6 +73,9 @@ func (q *queue) Reset(ctx context.Context) {
 	q.mu.Unlock()
 
 	for cur := dataList.Front(); cur != nil; cur = cur.Next() {
+		if sender := cur.releaseSender(); sender != nil {
+			sender.notify()
+		}
 		cur.Release(ctx)
 	}
 }
@@ -94,14 +97,14 @@ func (q *queue) IsReadable() bool {
 	return q.closed.RacyLoad() || q.dataList.Front() != nil
 }
 
-// bufWritable returns true if there is space for writing.
+// bufferWritable returns true if there is space for writing.
 //
 // N.B. Linux only considers a unix socket "writable" if >75% of the buffer is
 // free.
 //
 // See net/unix/af_unix.c:unix_writeable.
-func (q *queue) bufWritable() bool {
-	return 4*q.used < q.limit
+func bufferWritable(used, limit int64) bool {
+	return 4*used < limit
 }
 
 // IsWritable determines if q is currently writable.
@@ -109,7 +112,7 @@ func (q *queue) IsWritable() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	return q.closed.RacyLoad() || q.bufWritable()
+	return q.closed.RacyLoad() || bufferWritable(q.used, q.limit)
 }
 
 // Enqueue adds an entry to the data queue if room is available.
@@ -131,6 +134,10 @@ func (q *queue) IsWritable() bool {
 // If notify is true, readerWaiters.Notify must be called:
 // q.readerWaiters.Notify(waiter.ReadableEvents)
 func (q *queue) Enqueue(ctx context.Context, data [][]byte, c ControlMessages, from Address, discardEmpty bool, truncate bool) (l int64, notify bool, err *syserr.Error) {
+	return q.enqueue(ctx, data, c, from, discardEmpty, truncate, nil)
+}
+
+func (q *queue) enqueue(ctx context.Context, data [][]byte, c ControlMessages, from Address, discardEmpty, truncate bool, sender *datagramSendBuffer) (l int64, notify bool, err *syserr.Error) {
 	q.mu.Lock()
 
 	if q.closed.RacyLoad() {
@@ -182,6 +189,9 @@ func (q *queue) Enqueue(ctx context.Context, data [][]byte, c ControlMessages, f
 
 	notify = true
 	q.used += l
+	if sender != nil {
+		sender.used.Add(l)
+	}
 	if c.Rights != nil {
 		// `c` is passed by value, but `c.Rights` is an interface over a
 		// pointer pointing to the same `RightsControlMessage` implementation
@@ -193,6 +203,7 @@ func (q *queue) Enqueue(ctx context.Context, data [][]byte, c ControlMessages, f
 		c.Rights = c.Rights.TransferRights()
 	}
 	q.dataList.PushBack(&message{
+		sender:  sender,
 		Data:    v,
 		Control: c,
 		Address: from,
@@ -227,7 +238,7 @@ func (q *queue) Dequeue() (e *message, notify bool, err *syserr.Error) {
 	q.dataList.Remove(e)
 	q.used -= e.Length()
 
-	notify = q.bufWritable()
+	notify = bufferWritable(q.used, q.limit)
 
 	q.mu.Unlock()
 
