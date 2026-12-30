@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	task "github.com/containerd/containerd/api/runtime/task/v3"
 	"gvisor.dev/gvisor/shim/shimutils"
@@ -34,7 +33,7 @@ import (
 
 // startMetricServer starts the runsc metric-server process pointing to the
 // given rootDir, binding to metricSock, and writing logs to logDir.
-// It waits for the server to be ready (socket created) before returning.
+// It waits until the server accepts connections before returning.
 // It also registers a cleanup hook to kill the process at the end of the test.
 func startMetricServer(t *testing.T, rootDir, metricSock, logDir string) {
 	t.Helper()
@@ -50,40 +49,20 @@ func startMetricServer(t *testing.T, rootDir, metricSock, logDir string) {
 		t.Fatalf("failed to create metric server log file: %v", err)
 	}
 
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-
-	if err := cmd.Start(); err != nil {
-		logFile.Close()
+	server, conn, err := shimutils.StartServer(cmd, logFile, metricSock)
+	if err := logFile.Close(); err != nil {
+		t.Errorf("failed to close metric server log file: %v", err)
+	}
+	if err != nil {
 		t.Fatalf("failed to start metric server: %v", err)
 	}
-	logFile.Close()
-
-	waitErr := make(chan error, 1)
-	go func() {
-		waitErr <- cmd.Wait()
-	}()
 	t.Cleanup(func() {
-		cmd.Process.Kill()
-		<-waitErr
+		if err := server.Stop(); err != nil {
+			t.Errorf("failed to stop metric server: %v", err)
+		}
 	})
-
-	// Wait for the metric server to create its socket or exit.
-	for {
-		select {
-		case err := <-waitErr:
-			waitErr <- err
-			t.Fatalf("metric server exited before it created its socket: %v", err)
-		default:
-		}
-		_, err := os.Stat(metricSock)
-		if err == nil {
-			break
-		}
-		if !os.IsNotExist(err) {
-			t.Fatalf("failed to stat metric server socket: %v", err)
-		}
-		time.Sleep(100 * time.Millisecond)
+	if err := conn.Close(); err != nil {
+		t.Fatalf("failed to close connection to metric server: %v", err)
 	}
 }
 
@@ -151,7 +130,7 @@ func TestMetricServer(t *testing.T) {
 
 			sandbox, client := setupSandbox(t, containerd)
 
-			rootDir := filepath.Join(containerd.WorkingDir(), "containers", "default")
+			rootDir := filepath.Join(containerd.WorkingDir(), "containers", shimutils.Namespace)
 			startMetricServer(t, rootDir, metricSock, containerd.WorkingDir())
 
 			metricsStr := queryMetrics(t, metricSock)
@@ -168,6 +147,25 @@ func TestMetricServer(t *testing.T) {
 	}
 }
 
+// makeSharedRoot returns a root directory for shims, and the directory in it
+// that runsc uses as its root for the default containerd namespace. Call it
+// before NewMockContainerd, so that its cleanup runs after the shims exit.
+func makeSharedRoot(t *testing.T) (sharedRoot, rootDir string) {
+	t.Helper()
+	// The path must be short: with enable_hibernate_server, the shim creates a
+	// socket in this directory.
+	sharedRoot, err := os.MkdirTemp("/tmp", "runsc-root-")
+	if err != nil {
+		t.Fatalf("failed to create shared root: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := shimutils.RemoveRoot(sharedRoot); err != nil {
+			t.Errorf("failed to remove shared root: %v", err)
+		}
+	})
+	return sharedRoot, filepath.Join(sharedRoot, shimutils.Namespace)
+}
+
 // TestMetricServerMultipleSandboxes verifies that the metric server can
 // concurrently discover and scrape metrics from multiple sandboxes that
 // share the same runsc root directory. It asserts that metrics for both
@@ -175,7 +173,7 @@ func TestMetricServer(t *testing.T) {
 func TestMetricServerMultipleSandboxes(t *testing.T) {
 	for _, tc := range metricServerTestCases {
 		t.Run(tc.name, func(t *testing.T) {
-			sharedRoot := filepath.Join(t.TempDir(), "shared_containers")
+			sharedRoot, rootDir := makeSharedRoot(t)
 			metricSock := filepath.Join(t.TempDir(), "metrics.sock")
 			shimArgs := map[string]any{
 				"root": sharedRoot,
@@ -193,7 +191,6 @@ func TestMetricServerMultipleSandboxes(t *testing.T) {
 			sandbox1, client1 := setupSandbox(t, containerd1)
 			sandbox2, client2 := setupSandbox(t, containerd2)
 
-			rootDir := filepath.Join(sharedRoot, "default")
 			startMetricServer(t, rootDir, metricSock, containerd1.WorkingDir())
 
 			metricsStr := queryMetrics(t, metricSock)
@@ -256,7 +253,7 @@ func TestMetricServerMultiContainer(t *testing.T) {
 				t.Fatalf("failed to start container: %v", err)
 			}
 
-			rootDir := filepath.Join(containerd.WorkingDir(), "containers", "default")
+			rootDir := filepath.Join(containerd.WorkingDir(), "containers", shimutils.Namespace)
 			startMetricServer(t, rootDir, metricSock, containerd.WorkingDir())
 
 			metricsStr := queryMetrics(t, metricSock)
@@ -290,7 +287,7 @@ func TestMetricServerMultiContainer(t *testing.T) {
 func TestMetricServerLifecycle(t *testing.T) {
 	for _, tc := range metricServerTestCases {
 		t.Run(tc.name, func(t *testing.T) {
-			sharedRoot := filepath.Join(t.TempDir(), "shared_containers")
+			sharedRoot, rootDir := makeSharedRoot(t)
 			metricSock := filepath.Join(t.TempDir(), "metrics.sock")
 			shimArgs := map[string]any{
 				"root": sharedRoot,
@@ -307,7 +304,6 @@ func TestMetricServerLifecycle(t *testing.T) {
 			sandbox1, client1 := setupSandbox(t, containerd1)
 
 			// 2. Start the metric server.
-			rootDir := filepath.Join(sharedRoot, "default")
 			startMetricServer(t, rootDir, metricSock, containerd1.WorkingDir())
 
 			// 3. Verify sandbox 1 is running.
