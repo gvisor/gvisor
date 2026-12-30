@@ -1,6 +1,6 @@
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load("//tools:arch.bzl", "select_arch")
-load("//tools:defs.bzl", "cc_binary", "cc_library", "gbenchmark", "select_gtest", "select_system")
+load("//tools:defs.bzl", "cc_binary", "cc_library", "freestanding_cc_binary", "gbenchmark", "linux_headers", "select_gtest", "select_system")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -83,6 +83,40 @@ cc_binary(
     deps = [
         "@com_google_absl//absl/strings",
     ],
+)
+
+# Tell build_cleaner not to create an unnecessary cc_library for
+# exec_cleartid_workload.c.
+filegroup(
+    name = "ignore_srcs",
+    srcs = ["exec_cleartid_workload.c"],
+    tags = ["ignore_srcs"],
+)
+
+freestanding_cc_binary(
+    name = "exec_cleartid_workload_bin",
+    srcs = ["exec_cleartid_workload.c"],
+    out = "exec_cleartid_workload",
+    copts = [
+        "-Os",
+        "-ffreestanding",
+        "-fno-pie",
+        "-fno-sanitize=all",
+        "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables",
+        "-fno-unwind-tables",
+    ],
+    features = ["-thin_lto"],
+    linkopts = [
+        "-static",
+        "-nostdlib",
+        "-nostartfiles",
+        "-Wl,--build-id=none",
+        "-Wl,--gc-sections",
+        "-Wl,-s",
+    ],
+    visibility = ["//visibility:private"],
+    deps = [linux_headers],
 )
 
 cc_binary(
@@ -958,6 +992,7 @@ cc_binary(
         ":exec_assert_closed_workload",
         ":exec_basic_workload",
         ":exec_check_creds",
+        ":exec_cleartid_workload_bin",
         ":exec_etxtbsy_workload",
         ":exec_large_stack_workload",
         ":exec_proc_exe_workload",
@@ -996,8 +1031,11 @@ cc_binary(
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
         "//test/util:file_descriptor",
+        "//test/util:logging",
+        "//test/util:memory_util",
         "//test/util:multiprocess_util",
         "//test/util:posix_error",
+        "//test/util:save_util",
         "//test/util:test_util",
         "//test/util:thread_util",
         "//test/util:time_util",

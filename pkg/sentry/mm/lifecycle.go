@@ -416,6 +416,11 @@ func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterat
 	return mm2.pmas.Insert(dstpgap, copyAR, newpma).NextGap(), nil
 }
 
+// Users returns mm's current user count.
+func (mm *MemoryManager) Users() int32 {
+	return mm.users.Load()
+}
+
 // IncUsers increments mm's user count and returns true. If the user count is
 // already 0, IncUsers does nothing and returns false.
 func (mm *MemoryManager) IncUsers() bool {

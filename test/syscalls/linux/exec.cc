@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/futex.h>
 #include <linux/prctl.h>
 #include <sched.h>
 #include <signal.h>
@@ -37,6 +38,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cassert>
@@ -103,6 +105,37 @@ constexpr char kAssertClosedWorkload[] =
 constexpr char kPriorityWorkload[] = "test/syscalls/linux/priority_execve";
 constexpr char kLargeStackWorkload[] =
     "test/syscalls/linux/exec_large_stack_workload";
+constexpr char kClearTidWorkload[] =
+    "test/syscalls/linux/exec_cleartid_workload";
+
+constexpr uintptr_t kClearTidAddr = 0x20000000UL;
+
+int memfd_create(const std::string& name, unsigned int flags) {
+  return syscall(__NR_memfd_create, name.c_str(), flags);
+}
+
+PosixErrorOr<FileDescriptor> CreatePatternFile(uint32_t pattern) {
+  int raw_fd = memfd_create("cleartid", 0);
+  if (raw_fd < 0) {
+    return PosixError(errno, "memfd_create");
+  }
+  FileDescriptor fd(raw_fd);
+  if (ftruncate(fd.get(), kPageSize) < 0) {
+    return PosixError(errno, "ftruncate");
+  }
+  if (PwriteFd(fd.get(), &pattern, sizeof(pattern), 0) != sizeof(pattern)) {
+    return PosixError(errno, "pwrite");
+  }
+  MaybeSave();
+  return fd;
+}
+
+uint32_t ReadUint32AtZero(int fd) {
+  uint32_t val = 0;
+  EXPECT_THAT(PreadFd(fd, &val, sizeof(val), 0),
+              SyscallSucceedsWithValue(sizeof(val)));
+  return val;
+}
 
 constexpr char kExit42[] = "--exec_exit_42";
 constexpr char kExecWithThread[] = "--exec_exec_with_thread";
@@ -571,6 +604,386 @@ TEST(ExecStateTest, ItimerPreserved) {
   kill.Release();
 }
 
+struct ClearTidExecCtx {
+  const char* path;
+  char* const* argv;
+  char* const* envv;
+};
+
+int ExecClearTidChild(void* arg) {
+  auto* c = static_cast<ClearTidExecCtx*>(arg);
+  syscall(SYS_execve, c->path, c->argv, c->envv);
+  syscall(SYS_exit, 127);
+  return 0;
+}
+
+// clear_child_tid is reset on execve(2) and is not acted on in the new image,
+// even if the new image does not call set_tid_address(2) and exits with
+// multiple threads sharing its MemoryManager.
+TEST(ExecStateTest, ClearChildTidResetOnExecve) {
+  const std::string workload = RunfilePath(kClearTidWorkload);
+  const std::string addr_str = absl::StrCat(kClearTidAddr);
+  const std::string len_str = absl::StrCat(kPageSize);
+  Mapping child_stack = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(64 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+
+  // Subcase 1: CLONE_CHILD_CLEARTID without CLONE_VM + execve into a
+  // multi-threaded no-libc binary whose main thread exits via SYS_exit(0) while
+  // sharing its address space.
+  {
+    FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(CreatePatternFile(0xABABABABu));
+    const std::string fd_str = absl::StrCat(fd.get());
+    const ExecveArray argv = {workload, addr_str, fd_str, len_str};
+    const ExecveArray envv = {};
+    ClearTidExecCtx ctx = {workload.c_str(), argv.get(), envv.get()};
+
+    pid_t pid = clone(ExecClearTidChild, child_stack.endptr(),
+                      CLONE_CHILD_CLEARTID | SIGCHLD, &ctx, nullptr, nullptr,
+                      reinterpret_cast<void*>(kClearTidAddr));
+    ASSERT_THAT(pid, SyscallSucceeds());
+    MaybeSave();
+
+    int status = 0;
+    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+                SyscallSucceedsWithValue(pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+    EXPECT_EQ(ReadUint32AtZero(fd.get()), 0xABABABABu);
+  }
+
+  // Subcase 2: set_tid_address(2) with a pre-exec MAP_SHARED mapping
+  // (unshared address space) + execve into the multi-threaded no-libc binary.
+  {
+    FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(CreatePatternFile(0xABABABABu));
+    Mapping pre_exec = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(reinterpret_cast<void*>(kClearTidAddr), kPageSize,
+             PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
+    const std::string sub2_addr_str = absl::StrCat(pre_exec.addr());
+    const std::string fd_str = absl::StrCat(fd.get());
+    const ExecveArray argv = {workload, sub2_addr_str, fd_str, len_str};
+    const ExecveArray envv = {};
+
+    pid_t pid = fork();
+    if (pid == 0) {
+      syscall(SYS_set_tid_address, pre_exec.ptr());
+      execve(workload.c_str(), argv.get(), envv.get());
+      _exit(127);
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+    MaybeSave();
+
+    int status = 0;
+    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+                SyscallSucceedsWithValue(pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+    EXPECT_EQ(ReadUint32AtZero(fd.get()), 0xABABABABu);
+  }
+}
+
+// When a task sharing its address space (CLONE_VM) calls execve(2),
+// clear_child_tid is cleared and futex-woken in the pre-exec address space on
+// success, preserved on failure or set_tid_address(0), and never acted on in
+// the new address space.
+TEST(ExecStateTest, ClearChildTidClearedInSharedMMOnExecve) {
+  const std::string workload = RunfilePath(kClearTidWorkload);
+  const std::string len_str = absl::StrCat(kPageSize);
+
+  FileDescriptor new_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(CreatePatternFile(0xDDDDDDDDu));
+  FileDescriptor settid_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(CreatePatternFile(0xCCCCCCCCu));
+  FileDescriptor vfork_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(CreatePatternFile(0xEEEEEEEEu));
+  FileDescriptor ro_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(CreatePatternFile(0x99999999u));
+
+  const std::string new_fd_str = absl::StrCat(new_fd.get());
+  const std::string settid_fd_str = absl::StrCat(settid_fd.get());
+  const std::string vfork_fd_str = absl::StrCat(vfork_fd.get());
+  const std::string ro_fd_str = absl::StrCat(ro_fd.get());
+
+  const ExecveArray envv = {};
+  const ExecveArray bad_argv = {"/nonexistent_cleartid"};
+
+  const auto test = [&] {
+    void* mapped =
+        MmapSafe(reinterpret_cast<void*>(kClearTidAddr), kPageSize * 2,
+                 PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(mapped != MAP_FAILED);
+    auto* words = reinterpret_cast<uint32_t*>(mapped);
+    auto* ro_word = reinterpret_cast<uint32_t*>(
+        reinterpret_cast<char*>(mapped) + kPageSize);
+    __atomic_store_n(ro_word, 0x11112222u, __ATOMIC_RELEASE);
+    TEST_PCHECK(mprotect(ro_word, kPageSize, PROT_READ) == 0);
+
+    const std::string words_addr_str =
+        absl::StrCat(reinterpret_cast<uintptr_t>(words));
+    const std::string ro_addr_str =
+        absl::StrCat(reinterpret_cast<uintptr_t>(ro_word));
+    const ExecveArray argv_settid = {workload, words_addr_str, settid_fd_str,
+                                     len_str};
+    const ExecveArray argv_vfork = {workload, words_addr_str, vfork_fd_str,
+                                    len_str};
+    const ExecveArray argv_ro = {workload, ro_addr_str, ro_fd_str, len_str};
+    ClearTidExecCtx settid_ctx = {workload.c_str(), argv_settid.get(),
+                                  envv.get()};
+    ClearTidExecCtx vfork_ctx = {workload.c_str(), argv_vfork.get(),
+                                 envv.get()};
+    ClearTidExecCtx ro_ctx = {workload.c_str(), argv_ro.get(), envv.get()};
+
+    void* child_stack = MmapSafe(nullptr, 64 * 1024, PROT_READ | PROT_WRITE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_PCHECK(child_stack != MAP_FAILED);
+    void* stack_end = reinterpret_cast<char*>(child_stack) + 64 * 1024;
+
+    // 1. Failed execve(2) preserves clear_child_tid until the task exits.
+    {
+      __atomic_store_n(&words[0], 0xABABABABu, __ATOMIC_RELEASE);
+      __atomic_store_n(&words[1], 0x11111111u, __ATOMIC_RELEASE);
+      __atomic_store_n(&words[2], 0u, __ATOMIC_RELEASE);
+      struct FailCtx {
+        uint32_t* words;
+        char* const* argv;
+      };
+      FailCtx ctx = {words, bad_argv.get()};
+      pid_t pid = clone(
+          +[](void* arg) -> int {
+            auto* c = static_cast<FailCtx*>(arg);
+            syscall(SYS_execve, c->argv[0], c->argv, nullptr);
+            __atomic_store_n(&c->words[1],
+                             __atomic_load_n(&c->words[0], __ATOMIC_SEQ_CST),
+                             __ATOMIC_SEQ_CST);
+            // Synchronize before parent calls waitpid so errno writes from the
+            // failed execve cannot race with parent syscalls.
+            __atomic_store_n(&c->words[2], 1u, __ATOMIC_RELEASE);
+            syscall(SYS_exit, 0);
+            return 0;
+          },
+          stack_end, CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD, &ctx, nullptr,
+          nullptr, &words[0]);
+      TEST_PCHECK(pid > 0);
+      while (__atomic_load_n(&words[2], __ATOMIC_ACQUIRE) == 0u) {
+        sched_yield();
+      }
+      int status = 0;
+      TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+      TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      TEST_CHECK(__atomic_load_n(&words[1], __ATOMIC_ACQUIRE) == 0xABABABABu);
+      TEST_CHECK(__atomic_load_n(&words[0], __ATOMIC_ACQUIRE) == 0u);
+    }
+
+    // 2. set_tid_address(0) clears an active clear_child_tid before execve(2).
+    {
+      __atomic_store_n(&words[0], 0xABABABABu, __ATOMIC_RELEASE);
+      pid_t pid = clone(
+          +[](void* arg) -> int {
+            auto* c = static_cast<ClearTidExecCtx*>(arg);
+            syscall(SYS_set_tid_address, 0);
+            syscall(SYS_execve, c->path, c->argv, c->envv);
+            syscall(SYS_exit, 127);
+            return 0;
+          },
+          stack_end, CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD, &settid_ctx,
+          nullptr, nullptr, &words[0]);
+      TEST_PCHECK(pid > 0);
+      int status = 0;
+      TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+      TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      TEST_CHECK(__atomic_load_n(&words[0], __ATOMIC_ACQUIRE) == 0xABABABABu);
+    }
+
+    // 3. Read-only clear_child_tid in shared MM does not fail execve(2).
+    {
+      pid_t pid = clone(ExecClearTidChild, stack_end,
+                        CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD, &ro_ctx,
+                        nullptr, nullptr, ro_word);
+      TEST_PCHECK(pid > 0);
+      int status = 0;
+      TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+      TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      TEST_CHECK(__atomic_load_n(ro_word, __ATOMIC_ACQUIRE) == 0x11112222u);
+    }
+
+    // 4. CLONE_VFORK | CLONE_VM | CLONE_CHILD_CLEARTID + execve(2): clears
+    // clear_child_tid before unstopping the vfork parent.
+    {
+      __atomic_store_n(&words[0], 0xABABABABu, __ATOMIC_RELEASE);
+      pid_t pid = clone(ExecClearTidChild, stack_end,
+                        CLONE_VFORK | CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD,
+                        &vfork_ctx, nullptr, nullptr, &words[0]);
+      TEST_PCHECK(pid > 0);
+      TEST_CHECK(__atomic_load_n(&words[0], __ATOMIC_ACQUIRE) == 0u);
+      int status = 0;
+      TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+      TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+
+    // 5. Successful execve(2) clears and futex-wakes clear_child_tid in the
+    // old shared MM while the new image is running (including across
+    // cooperative save/restore).
+    {
+      int c2p_raw[2];
+      int p2c_raw[2];
+      TEST_PCHECK(pipe(c2p_raw) == 0);
+      FileDescriptor c2p_r(c2p_raw[0]);
+      FileDescriptor c2p_w(c2p_raw[1]);
+      TEST_PCHECK(pipe(p2c_raw) == 0);
+      FileDescriptor p2c_r(p2c_raw[0]);
+      FileDescriptor p2c_w(p2c_raw[1]);
+      TEST_PCHECK(fcntl(c2p_r.get(), F_SETFD, FD_CLOEXEC) == 0);
+      TEST_PCHECK(fcntl(p2c_w.get(), F_SETFD, FD_CLOEXEC) == 0);
+
+      const std::string wfd_str = absl::StrCat(c2p_w.get());
+      const std::string rfd_str = absl::StrCat(p2c_r.get());
+      const ExecveArray argv_pipe = {workload, words_addr_str, new_fd_str,
+                                     len_str,  wfd_str,        rfd_str};
+      ClearTidExecCtx pipe_ctx = {workload.c_str(), argv_pipe.get(),
+                                  envv.get()};
+
+      __atomic_store_n(&words[0], 0xABABABABu, __ATOMIC_RELEASE);
+      pid_t pid = clone(ExecClearTidChild, stack_end,
+                        CLONE_VM | CLONE_CHILD_CLEARTID | SIGCHLD, &pipe_ctx,
+                        nullptr, nullptr, &words[0]);
+      TEST_PCHECK(pid > 0);
+      c2p_w.reset();
+      p2c_r.reset();
+
+      struct timespec ts = {30, 0};
+      while (__atomic_load_n(&words[0], __ATOMIC_ACQUIRE) == 0xABABABABu) {
+        int ret = syscall(SYS_futex, &words[0], FUTEX_WAIT, 0xABABABABu, &ts,
+                          nullptr, 0);
+        if (ret == 0) {
+          break;
+        }
+        if (errno != EAGAIN && errno != EINTR) {
+          int saved_errno = errno;
+          kill(pid, SIGKILL);
+          RetryEINTR(waitpid)(pid, nullptr, 0);
+          errno = saved_errno;
+          TEST_PCHECK_MSG(false, "futex wait failed");
+        }
+      }
+
+      char ch = 0;
+      TEST_PCHECK(ReadFd(c2p_r.get(), &ch, 1) == 1);
+      TEST_CHECK(ch == 'R');
+      TEST_CHECK(__atomic_load_n(&words[0], __ATOMIC_ACQUIRE) == 0u);
+      MaybeSave();
+
+      TEST_PCHECK(WriteFd(p2c_w.get(), "G", 1) == 1);
+      p2c_w.reset();
+
+      int status = 0;
+      TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+      TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+  };
+
+  EXPECT_THAT(InForkedProcess(test), IsPosixErrorOkAndHolds(0));
+  EXPECT_EQ(ReadUint32AtZero(settid_fd.get()), 0xCCCCCCCCu);
+  EXPECT_EQ(ReadUint32AtZero(ro_fd.get()), 0x99999999u);
+  EXPECT_EQ(ReadUint32AtZero(vfork_fd.get()), 0xEEEEEEEEu);
+  EXPECT_EQ(ReadUint32AtZero(new_fd.get()), 0xDDDDDDDDu);
+}
+
+// When a multi-threaded process calls execve(2) from either the leader or a
+// sibling thread, killed threads' clear_child_tid words are cleared in the
+// pre-exec address space and the execing thread's clear_child_tid is reset.
+TEST(ExecStateTest, ClearChildTidMultiThreadedExecve) {
+  const std::string workload = RunfilePath(kClearTidWorkload);
+  const std::string len_str = absl::StrCat(kPageSize);
+  Mapping sibling_stack = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(64 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+
+  constexpr bool kModes[] = {false, true};
+  for (bool non_leader_exec : kModes) {
+    SCOPED_TRACE(non_leader_exec ? "non_leader_exec" : "leader_exec");
+    FileDescriptor leader_file =
+        ASSERT_NO_ERRNO_AND_VALUE(CreatePatternFile(0x11111111u));
+    FileDescriptor sibling_file =
+        ASSERT_NO_ERRNO_AND_VALUE(CreatePatternFile(0x22222222u));
+    FileDescriptor new_file =
+        ASSERT_NO_ERRNO_AND_VALUE(CreatePatternFile(0x33333333u));
+
+    Mapping leader_map = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(reinterpret_cast<void*>(kClearTidAddr), kPageSize,
+             PROT_READ | PROT_WRITE, MAP_SHARED, leader_file.get(), 0));
+    Mapping sibling_map = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(reinterpret_cast<void*>(kClearTidAddr + kPageSize), kPageSize,
+             PROT_READ | PROT_WRITE, MAP_SHARED, sibling_file.get(), 0));
+    const uintptr_t exec_addr =
+        non_leader_exec ? sibling_map.addr() : leader_map.addr();
+    const std::string exec_addr_str = absl::StrCat(exec_addr);
+    const std::string new_fd_str = absl::StrCat(new_file.get());
+    const ExecveArray argv = {workload, exec_addr_str, new_fd_str, len_str};
+    const ExecveArray envv = {};
+
+    struct ThreadCtx {
+      bool non_leader_exec;
+      int ready;
+      const char* path;
+      char* const* argv;
+      char* const* envv;
+    };
+    const auto run_exec_or_pause = [](bool do_exec, ThreadCtx* c) {
+      if (!do_exec) {
+        __atomic_store_n(&c->ready, 1, __ATOMIC_RELEASE);
+        for (;;) {
+          pause();
+        }
+      }
+      while (__atomic_load_n(&c->ready, __ATOMIC_ACQUIRE) == 0) {
+        sched_yield();
+      }
+      syscall(SYS_execve, c->path, c->argv, c->envv);
+      syscall(SYS_exit_group, 127);
+    };
+    struct CloneArgs {
+      ThreadCtx* ctx;
+      void (*fn)(bool, ThreadCtx*);
+    };
+    ThreadCtx ctx = {non_leader_exec, 0, workload.c_str(), argv.get(),
+                     envv.get()};
+    CloneArgs clone_args = {&ctx, run_exec_or_pause};
+
+    pid_t pid = fork();
+    if (pid == 0) {
+      syscall(SYS_set_tid_address, leader_map.ptr());
+
+      int tid = clone(
+          +[](void* arg) -> int {
+            auto* a = static_cast<CloneArgs*>(arg);
+            a->fn(a->ctx->non_leader_exec, a->ctx);
+            return 0;
+          },
+          sibling_stack.endptr(),
+          CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_CHILD_CLEARTID,
+          &clone_args, nullptr, nullptr, sibling_map.ptr());
+      if (tid < 0) {
+        _exit(126);
+      }
+
+      run_exec_or_pause(!non_leader_exec, &ctx);
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+    MaybeSave();
+
+    int status = 0;
+    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+                SyscallSucceedsWithValue(pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+    if (non_leader_exec) {
+      EXPECT_EQ(ReadUint32AtZero(leader_file.get()), 0u);
+      EXPECT_EQ(ReadUint32AtZero(sibling_file.get()), 0x22222222u);
+    } else {
+      EXPECT_EQ(ReadUint32AtZero(leader_file.get()), 0x11111111u);
+      EXPECT_EQ(ReadUint32AtZero(sibling_file.get()), 0u);
+    }
+    EXPECT_EQ(ReadUint32AtZero(new_file.get()), 0x33333333u);
+  }
+}
+
 TEST(ProcSelfExe, ChangesAcrossExecve) {
   // See exec_proc_exe_workload for more details. We simply
   // assert that the /proc/self/exe link changes across execve.
@@ -922,10 +1335,6 @@ TEST(ExecTest, ExecveEnvvE2BIG) {
                                         ExecveArray(envv),
                                         /*child=*/nullptr, &execve_errno));
   EXPECT_EQ(execve_errno, E2BIG);
-}
-
-int memfd_create(const std::string& name, unsigned int flags) {
-  return syscall(__NR_memfd_create, name.c_str(), flags);
 }
 
 TEST(ExecveatTest, MemfdScript) {
