@@ -134,8 +134,9 @@ func TestWindowScaling(t *testing.T) {
 	}
 }
 
-// testWindowScaling performs a TCP handshake with the given parameters,
-// attaching dataLen bytes as the payload to the final ACK.
+// testWindowScaling performs a TCP handshake with the given parameters, sends
+// a responder ACK so window scaling takes effect after the unscaled SYN-ACK,
+// and then sends an originator ACK carrying dataLen bytes of payload.
 func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale uint8, dataLen int, finalSeq uint32) {
 	// Initialize conntrack.
 	clock := faketime.NewManualClock()
@@ -221,9 +222,53 @@ func testWindowScaling(t *testing.T, windowSize uint16, synScale, synAckScale ui
 	conn.stateMu.Unlock()
 	conn.checkReplySeq(t, seqRepl+1)
 
-	// Send ACK with a payload, simulating the Output hook.
+	// Send the 3rd handshake ACK from the originator (no payload), simulating
+	// the Output and Postrouting hooks.
 	seqRepl++
 	flags = header.TCPFlagAck
+	handshakeAckPkt := genTCPPacket(genTCPOpts{
+		windowSize: &windowSize,
+		seqNum:     &seqOrig,
+		ackNum:     &seqRepl,
+		flags:      &flags,
+		srcAddr:    &originatorAddr,
+		dstAddr:    &responderAddr,
+		srcPort:    &originatorPort,
+		dstPort:    &responderPort,
+	})
+	defer handshakeAckPkt.DecRef()
+	handshakeAckPkt.tuple = ct.getConnAndUpdate(handshakeAckPkt, true /* skipChecksumValidation */)
+	if IPTHandlePacket(handshakeAckPkt, Output, &rt) {
+		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
+	}
+	handshakeAckPkt.tuple.conn.finalize()
+	handshakeAckPkt.tuple = nil
+	ct.checkNumTuples(t, 2)
+
+	// Send an ACK from the responder to the originator to update the window with
+	// scaling, simulating the Prerouting hook.
+	// Since the SYN-ACK's window is not scaled per RFC 7323 Section 2.2, we need
+	// a normal packet to apply the window scale to the receive window.
+	winUpdatePkt := genTCPPacket(genTCPOpts{
+		windowSize: &windowSize,
+		seqNum:     &seqRepl,
+		ackNum:     &seqOrig,
+		flags:      &flags,
+		srcAddr:    &responderAddr,
+		dstAddr:    &originatorAddr,
+		srcPort:    &responderPort,
+		dstPort:    &originatorPort,
+	})
+	defer winUpdatePkt.DecRef()
+	winUpdatePkt.tuple = ct.getConnAndUpdate(winUpdatePkt, true /* skipChecksumValidation */)
+	if IPTHandlePacket(winUpdatePkt, Prerouting, &rt) {
+		t.Fatal("IPTHandlePacket() shouldn't perform any NAT")
+	}
+	winUpdatePkt.tuple.conn.finalize()
+	winUpdatePkt.tuple = nil
+	ct.checkNumTuples(t, 2)
+
+	// Send ACK with a payload, simulating the Output hook.
 	ackPkt := genTCPPacket(genTCPOpts{
 		windowSize: &windowSize,
 		seqNum:     &seqOrig,
