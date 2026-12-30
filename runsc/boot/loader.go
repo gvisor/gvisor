@@ -1261,7 +1261,9 @@ func createPlatform(spec *specs.Spec, conf *config.Config, numCPU int, deviceFil
 	}
 
 	var hostMMIOIoctlRules seccomp.SyscallRule
-	if specutils.NVProxyEnabled(spec, conf) {
+	// Only arm64 selects application-mm UVM, so only arm64 stubs need
+	// these ioctls.
+	if runtime.GOARCH == "arm64" && specutils.NVProxyEnabled(spec, conf) {
 		caps, err := specutils.NVProxyDriverCapsAllowed(conf)
 		if err != nil {
 			return nil, fmt.Errorf("NVIDIA capabilities: %w", err)
