@@ -318,7 +318,7 @@ func (vfs *VirtualFilesystem) CloneTreeToAnonNS(
 	// - In the same mount ns as the current task
 	// - In an appropriate anonymous mount namespace
 	// nsfs mounts are exempted from these requirements.
-	// TODO(b/513023394): when pidfd-fs is implemented, it will also be exempted.
+	// TODO(b/513023394): pidfs mounts should also be exempted.
 	if fromMnt.ns != taskMountNs && (fromMnt.ns == nil || !fromMnt.ns.anonCanBeOperatedOn(taskMountNs)) && fsName != nsfsName {
 		return nil, linuxerr.EINVAL
 	}

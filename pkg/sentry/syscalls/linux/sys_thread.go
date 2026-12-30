@@ -387,9 +387,10 @@ func Waitid(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		}
 		tg, nonblock, err := t.ThreadGroupFromPIDFD(id)
 		if linuxerr.Equals(linuxerr.ESRCH, err) {
-			// The pidfd refers to a process that has already been reaped, so
-			// there is no child to wait for. Linux returns ECHILD here, even
-			// for a non-blocking pidfd.
+			// The pidfd refers to no process (it was reaped, or it is a
+			// non-thread pidfd for a non-leader thread), so there is no child
+			// to wait for. Linux returns ECHILD here, even for a non-blocking
+			// pidfd.
 			return 0, nil, linuxerr.ECHILD
 		}
 		if err != nil {

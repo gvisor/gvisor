@@ -368,6 +368,9 @@ type Kernel struct {
 	// nsfsMount is the Mount used for namespaces.
 	nsfsMount *vfs.Mount
 
+	// pidfsMount is the Mount used for pidfds.
+	pidfsMount *vfs.Mount
+
 	// shmMount is the Mount used for anonymous files created by the
 	// memfd_create() syscalls. It is analogous to Linux's shm_mnt.
 	shmMount *vfs.Mount
@@ -698,6 +701,11 @@ func (k *Kernel) Init(args InitKernelArgs) error {
 	k.rootUTSNamespace.SetInode(nsfs.NewInode(ctx, k.nsfsMount, k.rootUTSNamespace))
 
 	args.RootPIDNamespace.InitInode(ctx, k)
+
+	k.pidfsMount, err = newPidfsMount(ctx, &k.vfs)
+	if err != nil {
+		return fmt.Errorf("failed to create pidfs filesystem: %v", err)
+	}
 
 	tmpfsOpts := vfs.GetFilesystemOptions{
 		InternalData: tmpfs.FilesystemOpts{
@@ -2632,6 +2640,7 @@ func (k *Kernel) Release() {
 	k.hostMount.DecRef(ctx)
 	k.pipeMount.DecRef(ctx)
 	k.nsfsMount.DecRef(ctx)
+	k.pidfsMount.DecRef(ctx)
 	k.shmMount.DecRef(ctx)
 	k.socketMount.DecRef(ctx)
 	k.vfs.Release(ctx)
