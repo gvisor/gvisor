@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -205,12 +206,65 @@ func TestDeleteBootingSandbox(t *testing.T) {
 func TestKillBootingSandbox(t *testing.T) {
 	checkTeardownBootingSandbox(t, func(conf *config.Config, f *flag.FlagSet) error {
 		k := Kill{}
-		c, err := k.loadContainer(conf, f, container.LoadOpts{})
-		if err != nil {
+		return k.execute(f, conf)
+	})
+}
+
+// TestKillFlags checks how `runsc kill` parses its flags and arguments and
+// forwards them to client.KillContainer.
+func TestKillFlags(t *testing.T) {
+	rootDir := t.TempDir()
+	conf := &config.Config{RootDir: rootDir}
+	id, exited := startUnresponsiveSandbox(t, rootDir, container.Created)
+	run := func(args ...string) error {
+		k := Kill{}
+		f := flag.NewFlagSet("test", flag.ContinueOnError)
+		k.SetFlags(f)
+		if err := f.Parse(args); err != nil {
 			return err
 		}
-		return c.SignalContainer(unix.SIGKILL, false)
-	})
+		return k.execute(f, conf)
+	}
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "all+pid before load", args: []string{"-all", "-pid=1", "nonexistent"}, wantErr: "at most one of all, pid, and pgid"},
+		{name: "pid+pgid before load", args: []string{"-pid=1", "-pgid=1", "nonexistent"}, wantErr: "at most one of all, pid, and pgid"},
+		{name: "negative pid before load", args: []string{"-pid=-1", "nonexistent"}, wantErr: "invalid pid -1"},
+		{name: "pid below int32 before load", args: []string{"-pid=-2147483649", "nonexistent"}, wantErr: "invalid pid -2147483649"},
+		{name: "pid above int32 before load", args: []string{"-pid=2147483648", "nonexistent"}, wantErr: "invalid pid 2147483648"},
+		{name: "pgid below int32 before load", args: []string{"-pgid=-2147483649", "nonexistent"}, wantErr: "invalid pgid -2147483649"},
+		{name: "pgid above int32 before load", args: []string{"-pgid=2147483648", "nonexistent"}, wantErr: "invalid pgid 2147483648"},
+		{name: "unknown signal name before load", args: []string{"nonexistent", "NOPE"}, wantErr: "unknown signal"},
+		{name: "unknown signal number before load", args: []string{"nonexistent", "0"}, wantErr: "unknown signal"},
+		{name: "max int32 pid", args: []string{"-pid=2147483647", id, "KILL"}, wantErr: "cannot signal a process inside"},
+		{name: "pgid", args: []string{"-pgid=1", id, "9"}, wantErr: "cannot signal a process group inside"},
+		{name: "non-terminating signal", args: []string{id, "sigusr1"}},
+		{name: "non-terminating signal to all", args: []string{"-all", id, "USR1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := run(tc.args...)
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("kill %v = %v, want nil", tc.args, err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("kill %v = %v, want error containing %q", tc.args, err, tc.wantErr)
+			}
+		})
+	}
+	cont, err := container.Load(rootDir, container.FullID{SandboxID: id, ContainerID: id}, container.LoadOpts{Exact: true, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("container.Load() = %v", err)
+	}
+	if cont.Status != container.Created {
+		t.Fatalf("container status = %q, want %q", cont.Status, container.Created)
+	}
+	if err := run("-all", id, "KILL"); err != nil {
+		t.Fatalf("kill -all KILL = %v, want nil", err)
+	}
+	<-exited
 }
 
 // TestStateBootingSandbox checks that loading container that is in the
