@@ -713,10 +713,11 @@ func (i *lisafsInode) restoreInode(ctx context.Context, inode *lisafs.Inode, opt
 // +checklocksread:state.start.inode.fs.renameMu
 func doRevalidationLisafs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, state *revalidateState, ds **[]*dentry) error {
 	start := state.start.inode.impl.(*lisafsInode)
+	refreshStart := state.refreshStart
 
 	// Populate state.names.
 	state.names = state.names[:0] // For sanity.
-	if state.refreshStart {
+	if refreshStart {
 		state.names = append(state.names, "")
 	}
 	for _, d := range state.dentries {
@@ -724,7 +725,7 @@ func doRevalidationLisafs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, st
 	}
 
 	// Lock metadata on all dentries *before* getting attributes for them.
-	if state.refreshStart {
+	if refreshStart {
 		start.inode.metadataMu.Lock()
 		defer start.inode.metadataMu.Unlock()
 	}
@@ -749,11 +750,11 @@ func doRevalidationLisafs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, st
 		return err
 	}
 
-	if state.refreshStart {
+	if refreshStart {
 		if len(stats) > 0 {
 			// First dentry is where the search is starting, just update attributes
 			// since it cannot be replaced.
-			start.updateMetadataFromStatxLocked(&stats[0]) // +checklocksforce: see above.
+			start.updateMetadataFromStatxLocked(&stats[0])
 			stats = stats[1:]
 		}
 	}
