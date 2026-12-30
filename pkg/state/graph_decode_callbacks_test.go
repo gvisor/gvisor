@@ -1465,3 +1465,28 @@ func TestGraphDecodeStateReleaseClearsUsedEntries(t *testing.T) {
 		t.Errorf("targets[1] (beyond len) was cleared")
 	}
 }
+
+func TestLoadValueReusesScratch(t *testing.T) {
+	ti := typeInfoOf(reflect.TypeFor[int64]())
+	var enc encBuf
+	enc.varint(1)
+	enc.varint(2)
+	ds := newGraphDecodeState(t.Context())
+	defer ds.release()
+	ds.in = decBuf{b: enc.b}
+
+	var l mapScalarLoadVal
+	ds.loadValue(ti, 0, &l)
+	scratch := ds.valueScratch[ti]
+	if scratch == nil || *scratch == nil {
+		t.Fatal("first load did not keep its storage")
+	}
+	first := *scratch
+	ds.loadValue(ti, 0, &l)
+	if l.v != 2 {
+		t.Errorf("loaded value = %d, want 2", l.v)
+	}
+	if second := *ds.valueScratch[ti]; second != first {
+		t.Errorf("storage after second load = %p, want %p", second, first)
+	}
+}
