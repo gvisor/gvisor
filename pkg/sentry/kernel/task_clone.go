@@ -863,7 +863,10 @@ func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 	}
 
 	// Swap to new namespaces.
-	// Store replaced resources in nss so that they're cleaned up by the deferred function.
+	// Store replaced resources in nss so that they're cleaned up by the deferred
+	// function. A target PID namespace normalized to nil is released after
+	// unlocking.
+	var childPIDNSToRelease *PIDNamespace
 	t.mu.Lock()
 	if nss.userNS != nil {
 		t.creds.Store(checkCreds)
@@ -871,6 +874,12 @@ func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 	}
 	if nss.childPIDNS != nil {
 		t.childPIDNamespace, nss.childPIDNS = nss.childPIDNS, t.childPIDNamespace
+		if t.childPIDNamespace == t.PIDNamespace() {
+			// A nil childPIDNamespace means that children remain in the task's
+			// current PID namespace, so normalize the current PID namespace to
+			// nil.
+			childPIDNSToRelease, t.childPIDNamespace = t.childPIDNamespace, nil
+		}
 	}
 	if nss.netNS != nil {
 		t.netns, nss.netNS = nss.netNS, t.netns
@@ -891,6 +900,9 @@ func (t *Task) Setns(fd *vfs.FileDescription, flags int32) error {
 		nss.fsContext = tmp
 	}
 	t.mu.Unlock()
+	if childPIDNSToRelease != nil {
+		childPIDNSToRelease.DecRef(t)
+	}
 	return nil
 }
 
