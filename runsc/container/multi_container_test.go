@@ -918,7 +918,7 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 	if err := root.saveLocked(); err != nil {
 		t.Fatal(err)
 	}
-	root.Saver.unlock()
+	root.Saver.UnlockOrDie()
 	loadRoot := func() *Container {
 		t.Helper()
 		c, err := Load(rootDir, root.Saver.ID, LoadOpts{Exact: true, SkipCheck: true})
@@ -948,7 +948,7 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 	// starts.
 	stale := loadRoot()
 
-	if err := sub.finishSubcontainerStart(false /* kernelStarted */); err != nil {
+	if err := sub.finishSubcontainerStart(nil /* process */, false /* kernelStarted */); err != nil {
 		t.Fatalf("finishSubcontainerStart() failed: %v", err)
 	}
 	if got, want := readCPUMax(), "50000 100000"; got != want {
@@ -960,7 +960,7 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 
 	// Later containers leave the CPU limit alone.
 	writeCPUMax("unchanged")
-	if err := sub.finishSubcontainerStart(false /* kernelStarted */); err != nil {
+	if err := sub.finishSubcontainerStart(nil /* process */, false /* kernelStarted */); err != nil {
 		t.Fatalf("finishSubcontainerStart() failed: %v", err)
 	}
 	if got, want := readCPUMax(), "unchanged"; got != want {
@@ -2520,6 +2520,19 @@ func TestMultiContainerDestroyNotStarted(t *testing.T) {
 	// Check that container can be destroyed.
 	if err := cont.Destroy(); err != nil {
 		t.Fatalf("deleting non-started container failed: %v", err)
+	}
+
+	// A signal that stops a container before it starts also destroys it in the
+	// sandbox. Check that it can still be destroyed.
+	cont, err = New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	if err := cont.SignalContainer(unix.SIGKILL, true /* all */); err != nil {
+		t.Errorf("SignalContainer(SIGKILL) on created container failed: %v", err)
+	}
+	if err := cont.Destroy(); err != nil {
+		t.Errorf("deleting killed non-started container failed: %v", err)
 	}
 }
 

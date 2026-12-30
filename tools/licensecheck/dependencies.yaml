@@ -453,12 +453,6 @@
   commit: e523abc905595cf17fb0001a7d77eaaddfaa216d
   sha256: 03dfa8e71089a6f477310d15c4d3a036d82d028532881b50fee254358e782ad9
   license: BSD-2-Clause
-- dependency: github.com/gofrs/flock
-  version: v0.8.0
-  retrieved: "2026-08-27"
-  commit: 75ec202958fd1654ff47064ba3ebffe14443f391
-  sha256: 816d8ac38372193f0de91a66666544df0a7363d6c003a36e7be632330081cba4
-  license: BSD-3-Clause
 - dependency: github.com/gogo/protobuf
   version: v1.3.2
   retrieved: "2026-08-27"

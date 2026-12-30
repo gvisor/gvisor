@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -1311,6 +1312,29 @@ func TestProcessIdentity(t *testing.T) {
 	}
 	if err := procs[0].Wait(); err == nil {
 		t.Errorf("process exited cleanly, expected it to be killed")
+	}
+}
+
+func TestOpenProcessThread(t *testing.T) {
+	entries, err := os.ReadDir("/proc/self/task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The Go runtime always has more threads than the main thread.
+	if len(entries) < 2 {
+		t.Fatalf("got %d threads, want at least 2", len(entries))
+	}
+	for _, entry := range entries {
+		tid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tid == os.Getpid() {
+			continue
+		}
+		if _, err := OpenProcess(tid, 0); err != unix.ESRCH {
+			t.Errorf("OpenProcess(%d, 0) of a thread = %v, want ESRCH", tid, err)
+		}
 	}
 }
 

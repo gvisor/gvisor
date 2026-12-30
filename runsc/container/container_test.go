@@ -757,6 +757,9 @@ func TestLifecycle(t *testing.T) {
 			if err != nil {
 				t.Fatalf("error loading container: %v", err)
 			}
+			if c.InstanceID == "" || c.Sandbox.InstanceID == "" {
+				t.Errorf("saved instance IDs of the container and sandbox = %q, %q, want random IDs", c.InstanceID, c.Sandbox.InstanceID)
+			}
 			if got, want := c.Status, Created; got != want {
 				t.Errorf("container status got %v, want %v", got, want)
 			}
@@ -786,6 +789,15 @@ func TestLifecycle(t *testing.T) {
 			}
 			if got, want := c.Status, Running; got != want {
 				t.Errorf("container status got %v, want %v", got, want)
+			}
+
+			// This identifies the sandbox process on hosts without pidfs.
+			cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", c.SandboxPid()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(cmdline); !strings.HasPrefix(got, "runsc-sandbox\x00") || !strings.HasSuffix(got, "\x00"+args.ID+"\x00") {
+				t.Errorf("command line of the sandbox = %q, want runsc-sandbox first and %s last", got, args.ID)
 			}
 
 			// Verify that "sleep 100" is running.
@@ -5264,7 +5276,7 @@ func TestSaveSystemdCgroup(t *testing.T) {
 	if err := cont.saveLocked(); err != nil {
 		t.Fatalf("error saving cgroup: %v", err)
 	}
-	cont.Saver.unlock()
+	cont.Saver.UnlockOrDie()
 	loadCont := Container{}
 	cont.Saver.load(&loadCont, LoadOpts{})
 	if !reflect.DeepEqual(cont.CompatCgroup, loadCont.CompatCgroup) {
