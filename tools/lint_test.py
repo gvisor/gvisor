@@ -57,15 +57,16 @@ class LintTest(unittest.TestCase):
     )
     self.tool(self.bin / "git", "printf 'tracked source\\0'")
     self.tool(self.bin / "curl", "echo unexpected-download >&2; exit 42")
-    # Bazel materializes three tools at the execroot-relative paths from cquery.
+    # Bazel materializes two tools at the execroot-relative paths from cquery.
     self.tool(
         self.bin / "bazel",
         f'echo "$*" >> "{self.bazel_log}"\n'
         'case " $* " in\n'
         f'  *" info "*) echo "{self.execroot}" ;;\n'
+        '  *" test "*" //tools/buildifier:buildifier_test "*|*" run "*"//tools/buildifier:buildifier_fix "*)\n'
+        f'    exec "{self.execroot}/buildifier" ;;\n'
         '  *" cquery "*)\n'
         '    case "$*" in\n'
-        '      *"@buildifier_prebuilt//:buildifier"*) echo "buildifier buildifier" ;;\n'
         '      *"@cpplint//:cpplint"*) echo "cpplint cpplint" ;;\n'
         '      *) echo "goimports goimports" ;;\n'
         '    esac ;;\n'
