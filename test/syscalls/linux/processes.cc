@@ -132,6 +132,68 @@ TEST(Processes, SetPGIDOfZombie) {
   EXPECT_EQ(status, 0);
 }
 
+// Runs as PID 1 of a new PID namespace. PID 2 becomes a session or process
+// group leader while a child PID namespace has a process group with ID 2.
+int testLeaderWithChildNamespaceGroup(void* arg) {
+  const bool new_session = *static_cast<bool*>(arg);
+  TEST_PCHECK(setsid() == 1);
+
+  const pid_t pid = fork();
+  if (pid == 0) {
+    TEST_PCHECK(getpid() == 2);
+    int p[2];
+    TEST_PCHECK(pipe(p) == 0);
+    char c = 0;
+    const pid_t init = syscall(SYS_clone, CLONE_NEWPID | SIGCHLD, 0, 0, 0, 0);
+    if (init == 0) {
+      if (fork() == 0) {
+        TEST_PCHECK(setpgid(0, 0) == 0);
+        TEST_PCHECK(getpgrp() == 2);
+        TEST_PCHECK(WriteFd(p[1], &c, 1) == 1);
+      }
+      while (true) {
+        pause();
+      }
+    }
+    TEST_PCHECK(init > 0);
+    TEST_PCHECK(ReadFd(p[0], &c, 1) == 1);
+    if (new_session) {
+      TEST_PCHECK(setsid() == 2);
+    } else {
+      TEST_PCHECK(setpgid(0, 0) == 0);
+    }
+    TEST_PCHECK(getpgrp() == 2);
+    _exit(0);
+  }
+  TEST_PCHECK(pid > 0);
+
+  int status;
+  TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+  TEST_CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  _exit(0);
+}
+
+TEST(Processes, LeaderWithChildNamespaceGroup) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  for (bool new_session : {false, true}) {
+    SCOPED_TRACE(new_session ? "setsid" : "setpgid");
+    struct clone_arg {
+      char stack[4096] __attribute__((aligned(16)));
+      char stack_ptr[0];
+    } ca;
+    pid_t pid;
+    ASSERT_THAT(pid = clone(testLeaderWithChildNamespaceGroup, ca.stack_ptr,
+                            CLONE_NEWPID | SIGCHLD, &new_session),
+                SyscallSucceeds());
+
+    int status;
+    ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+                SyscallSucceedsWithValue(pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+  }
+}
+
 // Sibling thread group C for SetsidOrphansSharedSignalHandlers below: it shares
 // its creator's signal handlers and idles in the process group until killed.
 int idleUntilKilled(void* arg) {
