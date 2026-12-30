@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/fspath"
+	hostfsutil "gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -932,7 +933,7 @@ func (f *fileDescription) Allocate(ctx context.Context, mode, offset, length uin
 	if f.inode.readonly {
 		return linuxerr.EPERM
 	}
-	return unix.Fallocate(f.inode.hostFD, uint32(mode), int64(offset), int64(length))
+	return hostfsutil.Fallocate(f.inode.hostFD, uint32(mode), int64(offset), int64(length))
 }
 
 // PRead implements vfs.FileDescriptionImpl.PRead.

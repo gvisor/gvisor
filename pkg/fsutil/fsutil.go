@@ -53,6 +53,30 @@ func DirentNames(dirfd int) ([]string, error) {
 	return names, err
 }
 
+// fallocateAttempts is the maximum number of times that Fallocate calls
+// fallocate(2).
+const fallocateAttempts = 8
+
+// Fallocate calls fallocate(2). If fallocate(2) fails with EINTR, Fallocate
+// calls it again, up to fallocateAttempts calls in total.
+//
+// Signals that the Go runtime sends to its own threads (e.g. to preempt
+// goroutines) interrupt fallocate(2) on some filesystems (e.g. tmpfs on some
+// kernels). Such a filesystem can release the space that an interrupted
+// call allocated, so a slow call can be interrupted at each attempt. Thus the
+// number of attempts is limited.
+//
+// Preconditions: mode does not move data (FALLOC_FL_COLLAPSE_RANGE or
+// FALLOC_FL_INSERT_RANGE), since another call would move it again.
+func Fallocate(fd int, mode uint32, off, length int64) error {
+	for attempt := 1; ; attempt++ {
+		err := unix.Fallocate(fd, mode, off, length)
+		if err != unix.EINTR || attempt == fallocateAttempts {
+			return err
+		}
+	}
+}
+
 // RenameAt is a convenience wrapper to make the renameat syscall.
 //
 // RenameAt is equivalent to RenameAt2 with a zero flags argument.
