@@ -168,6 +168,12 @@ type sender struct {
 	// resendTimer is used for RTOs.
 	resendTimer timer `state:"nosave"`
 
+	// rtoRestartTime is when an ACK that advanced SND.UNA last restarted
+	// the RTO (RFC 6298 rule 5.3). See rtoExpiration.
+	//
+	// +checklocks:ep.mu
+	rtoRestartTime tcpip.MonotonicTime
+
 	// rtt.TCPRTTState.SRTT and rtt.TCPRTTState.RTTVar are the "smoothed
 	// round-trip time", and "round-trip time variation", as defined in
 	// section 2 of RFC 6298.
@@ -1119,13 +1125,24 @@ func (s *sender) postXmit(dataSent bool, shouldScheduleProbe bool) {
 		// Enable timers if we have pending data.
 		if shouldScheduleProbe && s.shouldSchedulePTO() {
 			// Schedule PTO after transmitting new data that wasn't itself a TLP probe.
-			s.schedulePTO()
+			// With nothing sent, as when sendData runs after an ACK or on
+			// received data, keep the timer already armed, as Linux does.
+			if dataSent || !s.probeTimer.enabled() && !s.resendTimer.enabled() {
+				s.schedulePTO()
+			}
 		} else if !s.resendTimer.enabled() {
 			s.probeTimer.disable()
 			if s.Outstanding > 0 {
 				// Enable the resend timer if it's not enabled yet and there is
 				// outstanding data.
-				s.resendTimer.enable(s.RTO)
+				rto := s.RTO
+				if expiration, ok := s.rtoExpiration(); ok && !shouldScheduleProbe {
+					// The tail loss probe, sent or not, does not restart the
+					// RTO. Arm it for when it would have fired, as
+					// tcp_rearm_rto() does in Linux.
+					rto = max(expiration.Sub(s.ep.stack.Clock().NowMonotonic()), time.Millisecond)
+				}
+				s.resendTimer.enable(rto)
 			}
 		}
 	}
@@ -1691,17 +1708,6 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			}
 		}
 
-		if s.shouldSchedulePTO() {
-			// Schedule PTO upon receiving an ACK that cumulatively acknowledges data.
-			// See https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.5.1.
-			s.schedulePTO()
-		} else {
-			// When an ack is received we must rearm the timer.
-			// RFC 6298 5.3
-			s.probeTimer.disable()
-			s.resendTimer.enable(s.RTO)
-		}
-
 		// Remove all acknowledged data from the write list.
 		acked := s.SndUna.Size(ack)
 		s.SndUna = ack
@@ -1795,6 +1801,22 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			s.firstRetransmittedSegXmitTime = tcpip.MonotonicTime{}
 			s.resendTimer.disable()
 			s.probeTimer.disable()
+		} else {
+			// When an ack is received we must restart the RTO.
+			// RFC 6298 5.3
+			s.rtoRestartTime = s.ep.stack.Clock().NowMonotonic()
+			if s.shouldSchedulePTO() {
+				// Schedule PTO upon receiving an ACK that cumulatively acknowledges data.
+				// See https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.5.1.
+				// It is computed from the flight the ACK leaves outstanding,
+				// and bounded by the restarted RTO, not by a timer armed for
+				// the flight before the ACK.
+				s.resendTimer.disable()
+				s.schedulePTO()
+			} else {
+				s.probeTimer.disable()
+				s.resendTimer.enable(s.RTO)
+			}
 		}
 	}
 

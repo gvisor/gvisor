@@ -752,6 +752,281 @@ func TestRACKMinPTO(t *testing.T) {
 	}
 }
 
+// idleRACKConn is a connection with SACK and RACK on a manual clock that has
+// sent one segment and had it acknowledged after an RTT, leaving it idle with
+// no RTO timer armed.
+type idleRACKConn struct {
+	c     *context.Context
+	clock *faketime.ManualClock
+	data  []byte
+
+	// rto and srtt are the sender's once the first segment is acknowledged.
+	rto, srtt time.Duration
+}
+
+func newIdleRACKConn(t *testing.T) *idleRACKConn {
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		EnableV6: true,
+		MTU:      mtu,
+		Clock:    clock,
+	})
+	t.Cleanup(c.Cleanup)
+
+	const minRTO = 50 * time.Millisecond
+	minRTOOpt := tcpip.TCPMinRTOOption(minRTO)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &minRTOOpt); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(%d)): %s", tcp.ProtocolNumber, minRTOOpt, minRTOOpt, err)
+	}
+	e2e.SetStackSACKPermitted(t, c, true)
+	c.CreateConnectedWithOptions(header.TCPSynOptions{SACKPermitted: c.SACKEnabled(), TS: true}, 0 /* delay */)
+
+	ic := &idleRACKConn{c: c, clock: clock, data: make([]byte, 6*maxPayload)}
+	for i := range ic.data {
+		ic.data[i] = byte(i)
+	}
+	ic.send(t, 0)
+	clock.Advance(10 * time.Millisecond)
+	// Waiting for the ACK to be processed matters: the next segment would
+	// otherwise be sent with the RTO timer still armed.
+	ic.rto, ic.srtt = ic.ack(t, maxPayload)
+	if ic.srtt <= 0 || ic.srtt >= ic.rto {
+		t.Fatalf("got SRTT %s with RTO %s, want 0 < SRTT < RTO", ic.srtt, ic.rto)
+	}
+	return ic
+}
+
+// send writes segment i of data and checks that it is sent.
+func (ic *idleRACKConn) send(t *testing.T, i int) {
+	var r bytes.Reader
+	r.Reset(ic.data[i*maxPayload : (i+1)*maxPayload])
+	if _, err := ic.c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write failed: %s", err)
+	}
+	ic.c.ReceiveAndCheckPacketWithOptions(ic.data, i*maxPayload, maxPayload, e2e.TSOptionSize)
+}
+
+// ack acknowledges the first n bytes of data and waits until the endpoint has
+// processed the ACK, which SendAck only queues. It returns the sender's RTO
+// and SRTT then.
+func (ic *idleRACKConn) ack(t *testing.T, n int) (rto, srtt time.Duration) {
+	ic.c.SendAck(seqnum.Value(context.TestInitialSequenceNumber).Add(1), n)
+	ic.c.Stack().Pause()
+	ic.c.Stack().Resume()
+	var info tcpip.TCPInfoOption
+	if err := ic.c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt failed: %s", err)
+	}
+	return info.RTO, info.RTT
+}
+
+// checkProbe advances the clock by d and checks that the sender sends a tail
+// loss probe, retransmitting size bytes of data from off, then and not
+// before. With a single segment outstanding, an RTO would retransmit the same
+// bytes, so it also checks that the RTO has not fired.
+func (ic *idleRACKConn) checkProbe(t *testing.T, d time.Duration, off, size int) {
+	t.Helper()
+	ic.clock.Advance(d - time.Nanosecond)
+	ic.c.Stack().Pause()
+	ic.c.Stack().Resume()
+	if p := ic.c.GetPacketNonBlocking(); p != nil {
+		p.Release()
+		t.Fatalf("packet sent before the probe was due")
+	}
+	ic.clock.Advance(time.Nanosecond)
+	ic.c.ReceiveAndCheckPacketWithOptions(ic.data, off, size, e2e.TSOptionSize)
+	if got := ic.c.Stack().Stats().TCP.Timeouts.Value(); got != 0 {
+		t.Fatalf("RTOs = %d, want 0", got)
+	}
+}
+
+// TestRACKTLPNotLaterThanRTO tests that the probe timeout is capped at the RTO
+// when no RTO timer is armed, as when a single segment is sent on an idle
+// connection (RFC 8985 section 7.2). Uncapped, the PTO for a lone segment is
+// 2*SRTT plus the worst-case delayed ACK timeout, later than the RTO.
+func TestRACKTLPNotLaterThanRTO(t *testing.T) {
+	ic := newIdleRACKConn(t)
+
+	// Send a second segment, which is lost. The TLP must retransmit it no
+	// later than the RTO would.
+	ic.send(t, 1)
+	ic.checkProbe(t, ic.rto, maxPayload, maxPayload)
+}
+
+// TestRACKRTOAfterLostProbe tests that writes and received segments do not
+// postpone the RTO that a tail loss probe armed.
+func TestRACKRTOAfterLostProbe(t *testing.T) {
+	write := func(ic *idleRACKConn, _ int) {
+		var r bytes.Reader
+		r.Reset([]byte{1})
+		if _, err := ic.c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+			t.Fatalf("Write failed: %s", err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		delay bool
+		event func(ic *idleRACKConn, i int)
+	}{
+		{"none", false, func(*idleRACKConn, int) {}},
+		{"held write", true, write},
+		{"sent write", false, write},
+		{"received data", false, func(ic *idleRACKConn, i int) {
+			ic.c.SendPacket([]byte{1}, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: ic.c.Port,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  seqnum.Value(context.TestInitialSequenceNumber).Add(seqnum.Size(1 + i)),
+				AckNum:  ic.c.IRS.Add(1 + maxPayload),
+				RcvWnd:  30000,
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ic := newIdleRACKConn(t)
+			ic.c.EP.SocketOptions().SetDelayOption(tc.delay)
+			ic.send(t, 1)
+			if tc.delay {
+				// Nagle's algorithm holds a small write only while an earlier
+				// small segment is unacknowledged.
+				write(ic, 0)
+				ic.c.GetPacket().Release()
+			}
+			// All segments and the probe are lost.
+			ic.clock.Advance(ic.rto)
+			ic.c.GetPacket().Release()
+			timeouts := ic.c.Stack().Stats().TCP.Timeouts
+			for i := 0; i < 40; i++ {
+				ic.clock.Advance(ic.rto / 2)
+				ic.c.Stack().Pause()
+				ic.c.Stack().Resume()
+				if timeouts.Value() != 0 {
+					t.Logf("RTO fired %s after the probe (RTO %s)", time.Duration(i+1)*ic.rto/2, ic.rto)
+					if i > 1 {
+						t.Errorf("RTO postponed")
+					}
+					return
+				}
+				tc.event(ic, i)
+				ic.c.Stack().Pause()
+				ic.c.Stack().Resume()
+			}
+			t.Errorf("no RTO %s after the probe (RTO %s)", 20*ic.rto, ic.rto)
+		})
+	}
+}
+
+// TestRACKTLPNotLaterThanOldestRTO tests that sending more data does not push
+// the probe timeout past one RTO from the transmission of the oldest
+// outstanding segment, when the RTO would fire.
+func TestRACKTLPNotLaterThanOldestRTO(t *testing.T) {
+	ic := newIdleRACKConn(t)
+
+	// Send a second segment, which is lost, then a third SRTT before the
+	// second's RTO would fire. The PTO the third segment re-arms, 2*SRTT + 2ms,
+	// would end after that.
+	ic.send(t, 1)
+	ic.clock.Advance(ic.rto - ic.srtt)
+	ic.send(t, 2)
+
+	// The TLP must probe, retransmitting the last segment sent, when the
+	// second segment's RTO would fire.
+	ic.checkProbe(t, ic.srtt, 2*maxPayload, maxPayload)
+}
+
+// TestRACKTLPOneRTOAfterAck tests that after an ACK that advances SND.UNA,
+// with no RTO timer armed, the probe timeout is bounded by one RTO from the
+// ACK, which restarts the RTO, not from the transmission of the oldest
+// outstanding segment.
+func TestRACKTLPOneRTOAfterAck(t *testing.T) {
+	ic := newIdleRACKConn(t)
+
+	// Send a second segment and acknowledge half of it an SRTT later. The
+	// rest is outstanding, sent an SRTT before the ACK.
+	ic.send(t, 1)
+	ic.clock.Advance(ic.srtt)
+	const half = maxPayload / 2
+	rto, _ := ic.ack(t, maxPayload+half)
+
+	// With a single segment outstanding the PTO is later than the RTO, so the
+	// probe, retransmitting the rest, comes one RTO after the ACK.
+	ic.checkProbe(t, rto, maxPayload+half, maxPayload-half)
+}
+
+// TestRACKTLPFlightAfterAck tests that the probe timeout an ACK schedules is
+// computed from the flight the ACK leaves outstanding. With two segments
+// outstanding the PTO is 2*SRTT + 2ms, but once an ACK leaves only one, it is
+// the single-segment PTO, here capped at the RTO.
+func TestRACKTLPFlightAfterAck(t *testing.T) {
+	ic := newIdleRACKConn(t)
+
+	// Send two more segments and acknowledge the first of them an SRTT later.
+	ic.send(t, 1)
+	ic.send(t, 2)
+	ic.clock.Advance(ic.srtt)
+	rto, _ := ic.ack(t, 2*maxPayload)
+
+	// The probe, retransmitting the last segment, comes one RTO after the ACK,
+	// not 2*SRTT + 2ms after it.
+	ic.checkProbe(t, rto, 2*maxPayload, maxPayload)
+}
+
+// TestRACKTLPSendAfterAck tests that a send after an ACK that advances
+// SND.UNA does not push the probe timeout past one RTO from the ACK, even
+// though one RTO from the oldest outstanding segment's transmission has passed.
+func TestRACKTLPSendAfterAck(t *testing.T) {
+	ic := newIdleRACKConn(t)
+
+	// Send two more segments and acknowledge the first of them an SRTT later,
+	// then send another a millisecond before the restarted RTO would fire.
+	// The PTO it re-arms, 2*SRTT + 2ms, would end after that.
+	ic.send(t, 1)
+	ic.send(t, 2)
+	ic.clock.Advance(ic.srtt)
+	rto, _ := ic.ack(t, 2*maxPayload)
+	ic.clock.Advance(rto - time.Millisecond)
+	ic.send(t, 3)
+
+	// The probe, retransmitting the last segment, comes one RTO after the ACK.
+	ic.checkProbe(t, time.Millisecond, 3*maxPayload, maxPayload)
+}
+
+// TestRACKTLPAfterRecovery tests that the advancing ACK which ends SACK
+// recovery bounds the probe by a full RTO, rather than the recovery timer's
+// remaining time.
+func TestRACKTLPAfterRecovery(t *testing.T) {
+	ic := newIdleRACKConn(t)
+	seq := func(i int) seqnum.Value { return ic.c.IRS.Add(1 + seqnum.Size(i*maxPayload)) }
+
+	// Lose the first segment of a four-segment flight. The three SACKs
+	// report the later segments, causing the missing segment to be repaired.
+	for i := 1; i < 5; i++ {
+		ic.send(t, i)
+	}
+	ic.clock.Advance(ic.srtt / 2)
+	for i := 2; i < 5; i++ {
+		ic.c.SendAckWithSACK(seqnum.Value(context.TestInitialSequenceNumber).Add(1), maxPayload, []header.SACKBlock{{Start: seq(2), End: seq(i + 1)}})
+		ic.c.Stack().Pause()
+		ic.c.Stack().Resume()
+	}
+	ic.clock.Advance(ic.srtt)
+	ic.c.ReceiveAndCheckPacketWithOptions(ic.data, maxPayload, maxPayload, e2e.TSOptionSize)
+
+	// Send a tail beyond the recovery point, then let some of the recovery
+	// RTO elapse before acknowledging the repaired flight. Only the newer
+	// tail remains outstanding after this ACK ends recovery.
+	ic.send(t, 5)
+	ic.clock.Advance(2 * ic.srtt)
+	rto, _ := ic.ack(t, 5*maxPayload)
+	if got := ic.c.Stack().Stats().TCP.SACKRecovery.Value(); got != 1 {
+		t.Fatalf("SACK recoveries = %d, want 1", got)
+	}
+
+	ic.checkProbe(t, rto, 5*maxPayload, maxPayload)
+	ic.ack(t, 6*maxPayload)
+}
+
 // TestRACKDetectDSACK tests that RACK detects DSACK with duplicate segments.
 // See: https://tools.ietf.org/html/rfc2883#section-4.1.1.
 func TestRACKDetectDSACK(t *testing.T) {
