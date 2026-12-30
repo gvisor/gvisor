@@ -204,6 +204,14 @@ Load the `gvisor-performance` skill whenever any of these paths show up, or when
 a change has any possibility of performance implications. Test-only changes do
 not have performance implications.
 
+#### Checkpoint compatibility
+
+A full checkpoint (`runsc checkpoint`) can be restored only by the same `runsc`
+version that saved it: restore fails on any other version (see
+`runsc/boot/controller.go`). Code that reads full checkpoints, such as the
+state file printer, does not need to handle formats from other versions. Only
+filesystem checkpoints have backward compatibility (see below).
+
 #### Filesystem checkpoint versioning
 
 Filesystem checkpoints (`//pkg/sentry/fscheckpoint`, `//pkg/sentry/pgalloc`,
