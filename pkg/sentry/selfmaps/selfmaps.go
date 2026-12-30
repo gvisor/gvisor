@@ -118,9 +118,9 @@ func parse(listing string) ([]Mapping, error) {
 		_, rest, _ = strings.Cut(rest, " ")
 		inode, name, _ := strings.Cut(rest, " ")
 		startHex, endHex, _ := strings.Cut(addrs, "-")
-		start, startErr := strconv.ParseUint(startHex, 16, 64)
-		end, endErr := strconv.ParseUint(endHex, 16, 64)
-		offset, offsetErr := strconv.ParseUint(offsetHex, 16, 64)
+		start, startErr := strconv.ParseUint(startHex, 16, strconv.IntSize)
+		end, endErr := strconv.ParseUint(endHex, 16, strconv.IntSize)
+		offset, offsetErr := strconv.ParseUint(offsetHex, 16, strconv.IntSize)
 		validPerms := len(perms) == 4 &&
 			strings.IndexByte("r-", perms[0]) >= 0 &&
 			strings.IndexByte("w-", perms[1]) >= 0 &&

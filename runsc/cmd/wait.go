@@ -37,8 +37,8 @@ const (
 // Wait implements subcommands.Command for the "wait" command.
 type Wait struct {
 	containerLoader
-	rootPID      int
-	pid          int
+	rootPID      int32
+	pid          int32
 	checkpoint   bool
 	resume       bool
 	restore      bool
@@ -63,8 +63,9 @@ func (*Wait) Usage() string {
 
 // SetFlags implements subcommands.Command.SetFlags.
 func (wt *Wait) SetFlags(f *flag.FlagSet) {
-	f.IntVar(&wt.rootPID, "rootpid", unsetPID, "select a PID in the sandbox root PID namespace to wait on instead of the container's root process")
-	f.IntVar(&wt.pid, "pid", unsetPID, "select a PID in the container's PID namespace to wait on instead of the container's root process")
+	wt.rootPID, wt.pid = unsetPID, unsetPID
+	f.Var((*int32Flag)(&wt.rootPID), "rootpid", "select a PID in the sandbox root PID namespace to wait on instead of the container's root process")
+	f.Var((*int32Flag)(&wt.pid), "pid", "select a PID in the container's PID namespace to wait on instead of the container's root process")
 	f.BoolVar(&wt.checkpoint, "checkpoint", false, "wait for the next checkpoint to complete")
 	f.BoolVar(&wt.resume, "resume", false /* value */, "wait for the latest checkpoint resume to complete (for paused checkpoints, runsc resume runs and reports deferred work)")
 	f.BoolVar(&wt.restore, "restore", false, "wait for the restore to complete")
@@ -164,14 +165,14 @@ func (wt *Wait) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		waitStatus = ws
 	// Wait on a PID in the root PID namespace.
 	case wt.rootPID != unsetPID:
-		ws, err := c.WaitRootPID(int32(wt.rootPID))
+		ws, err := c.WaitRootPID(wt.rootPID)
 		if err != nil {
 			util.Fatalf("waiting on PID in root PID namespace %d in container %q: %v", wt.rootPID, c.ID, err)
 		}
 		waitStatus = ws
 	// Wait on a PID in the container's PID namespace.
 	case wt.pid != unsetPID:
-		ws, err := c.WaitPID(int32(wt.pid))
+		ws, err := c.WaitPID(wt.pid)
 		if err != nil {
 			util.Fatalf("waiting on PID %d in container %q: %v", wt.pid, c.ID, err)
 		}

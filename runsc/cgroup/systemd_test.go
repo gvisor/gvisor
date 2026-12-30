@@ -251,6 +251,34 @@ func TestInstall(t *testing.T) {
 	}
 }
 
+func TestInstallInvalidCpuset(t *testing.T) {
+	for _, value := range []string{
+		"-0",
+		"+1",
+		"0--0",
+		"0-+1",
+		"+0-1",
+		"2147483648",
+		"1-0",
+	} {
+		for _, tc := range []struct {
+			field string
+			cpu   specs.LinuxCPU
+		}{
+			{field: "cpus", cpu: specs.LinuxCPU{Cpus: value}},
+			{field: "mems", cpu: specs.LinuxCPU{Mems: value}},
+		} {
+			t.Run(tc.field+"/"+value, func(t *testing.T) {
+				cg := cgroupSystemd{Name: "123", Parent: "parent.slice"}
+				cg.Controllers = mandatoryControllers
+				if err := cg.Install(&specs.LinuxResources{CPU: &tc.cpu}); !errors.Is(err, ErrBadResourceSpec) {
+					t.Errorf("Install() = %v, want %v", err, ErrBadResourceSpec)
+				}
+			})
+		}
+	}
+}
+
 // newCompatDirTestCgroup constructs a cgroupSystemd anchored at a temporary
 // mountpoint with its parent slice pre-created, mirroring what kubelet+systemd
 // arrange on a real host. The leaf scope directory itself is intentionally
