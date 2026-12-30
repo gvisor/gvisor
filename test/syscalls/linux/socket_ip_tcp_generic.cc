@@ -516,7 +516,7 @@ TEST_P(TCPSocketPairTest, TCPCork) {
   // Disable save on this test, this test checks if the data is not recv'd by
   // the receiver after enabling TCP_CORK when the size of the packet < MSS.
   // But the save/resume may take more than the cork timeout of 200ms causing
-  // all the corked packets to be sent and makes the test flaky.
+  // all the corked packets to be sent, and the test would try again forever.
   const DisableSave ds;
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
@@ -525,17 +525,34 @@ TEST_P(TCPSocketPairTest, TCPCork) {
               SyscallSucceeds());
 
   constexpr char kData[] = "abc";
-  ASSERT_THAT(WriteFd(sockets->first_fd(), kData, sizeof(kData)),
-              SyscallSucceedsWithValue(sizeof(kData)));
+  // Create a receive buffer larger than kData.
+  char buf[(sizeof(kData) + 1) * 2];
 
-  ASSERT_NO_FATAL_FAILURE(RecvNoData(sockets->second_fd()));
+  // Data that arrive before the cork timeout were not held back. Watch for
+  // half of the timeout, so that the timer does not usually interfere.
+  constexpr int kWatchMs = 200 / 2;
+  while (true) {
+    const absl::Time start = absl::Now();
+    ASSERT_THAT(WriteFd(sockets->first_fd(), kData, sizeof(kData)),
+                SyscallSucceedsWithValue(sizeof(kData)));
+    struct pollfd pfd = {.fd = sockets->second_fd(), .events = POLLIN};
+    int ready;
+    ASSERT_THAT(ready = RetryEINTR(poll)(&pfd, /*nfds=*/1, kWatchMs),
+                SyscallSucceeds());
+    if (ready == 0) {
+      break;
+    }
+    ASSERT_GE(absl::Now() - start, absl::Milliseconds(kWatchMs))
+        << "data were not corked";
+    // This thread ran so late that the timer may have sent the data. Try again.
+    ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), buf, sizeof(buf), 0),
+                SyscallSucceedsWithValue(sizeof(kData)));
+  }
 
   EXPECT_THAT(setsockopt(sockets->first_fd(), IPPROTO_TCP, TCP_CORK,
                          &kSockOptOff, sizeof(kSockOptOff)),
               SyscallSucceeds());
 
-  // Create a receive buffer larger than kData.
-  char buf[(sizeof(kData) + 1) * 2] = {};
   ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), buf, sizeof(buf), 0),
               SyscallSucceedsWithValue(sizeof(kData)));
   EXPECT_EQ(absl::string_view(kData, sizeof(kData)),

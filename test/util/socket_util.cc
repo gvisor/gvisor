@@ -831,18 +831,6 @@ PosixErrorOr<int> RecvMsgTimeout(int sock, struct msghdr* msg, int timeout) {
   return ret;
 }
 
-void RecvNoData(int sock) {
-  char data = 0;
-  struct iovec iov;
-  iov.iov_base = &data;
-  iov.iov_len = 1;
-  struct msghdr msg = {};
-  msg.msg_iov = &iov;
-  msg.msg_iovlen = 1;
-  ASSERT_THAT(RetryEINTR(recvmsg)(sock, &msg, MSG_DONTWAIT),
-              SyscallFailsWithErrno(EAGAIN));
-}
-
 TestAddress TestAddress::WithPort(uint16_t port) const {
   TestAddress addr = *this;
   switch (addr.family()) {
