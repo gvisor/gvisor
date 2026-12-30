@@ -514,7 +514,7 @@ type Task struct {
 	// creds is owned by the task goroutine. All auth.Credentials objects that
 	// creds may point to, or have pointed to in the past, must be treated as
 	// immutable.
-	creds auth.AtomicPtrCredentials
+	creds atomic.Pointer[auth.Credentials] `state:".(*auth.Credentials)"`
 
 	// noNewPrivs determines whether the task is allowed to gain new privileges.
 	//
