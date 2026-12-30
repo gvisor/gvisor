@@ -8,10 +8,14 @@ package(
 go_test(
     name = "hostinet_test",
     size = "small",
-    srcs = ["stack_test.go"],
+    srcs = [
+        "socket_test.go",
+        "stack_test.go",
+    ],
     embed = [":hostinet"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/marshal/primitive",
         "//pkg/sentry/inet",
         "@org_golang_x_sys//unix:go_default_library",
     ],

@@ -1734,6 +1734,43 @@ TEST_P(UdpSocketTest, SoTimestamp) {
   }
 }
 
+TEST_P(UdpSocketTest, SoTimestampTruncatedControlBuffer) {
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+
+  int v = 1;
+  ASSERT_THAT(setsockopt(bind_.get(), SOL_SOCKET, SO_TIMESTAMP, &v, sizeof(v)),
+              SyscallSucceeds());
+
+  for (size_t control_len :
+       {sizeof(struct cmsghdr), CMSG_LEN(sizeof(struct timeval)) - 1}) {
+    char buf[3] = {1, 2, 3};
+    ASSERT_THAT(RetryEINTR(write)(sock_.get(), buf, sizeof(buf)),
+                SyscallSucceedsWithValue(sizeof(buf)));
+
+    struct pollfd pfd = {bind_.get(), POLLIN, 0};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, /*timeout=*/1000),
+                SyscallSucceedsWithValue(1));
+
+    char recv_buf[sizeof(buf)] = {};
+    char cmsgbuf[CMSG_SPACE(sizeof(struct timeval))] = {};
+    iovec iov = {};
+    iov.iov_base = recv_buf;
+    iov.iov_len = sizeof(recv_buf);
+    msghdr msg = {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsgbuf;
+    msg.msg_controllen = control_len;
+
+    ASSERT_THAT(RetryEINTR(recvmsg)(bind_.get(), &msg, 0),
+                SyscallSucceedsWithValue(sizeof(recv_buf)));
+    if (!IsRunningOnGvisor() || IsRunningWithHostinet()) {
+      EXPECT_NE(msg.msg_flags & MSG_CTRUNC, 0);
+    }
+  }
+}
+
 TEST_P(UdpSocketTest, WriteShutdownNotConnected) {
   EXPECT_THAT(shutdown(bind_.get(), SHUT_WR), SyscallFailsWithErrno(ENOTCONN));
 }
