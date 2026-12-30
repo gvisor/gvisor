@@ -19,6 +19,7 @@ package filter
 
 import (
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
+	"gvisor.dev/gvisor/pkg/timing"
 	goferfilter "gvisor.dev/gvisor/runsc/gofer/filter"
 	"gvisor.dev/gvisor/runsc/gofer/fs/filter/config"
 )
@@ -44,7 +45,8 @@ func HostVendorSyscalls() precompiledseccomp.VarSyscallNumbers {
 	return config.HostVendorSyscalls()
 }
 
-// Install installs seccomp filters.
-func Install(opt Options) error {
-	return goferfilter.Install(opt, GetPrecompiled, ListPrecompiled)
+// Install installs seccomp filters. timer, if non-nil, records filter
+// installation midpoints. It may be nil.
+func Install(opt Options, timer *timing.Timer) error {
+	return goferfilter.Install(opt, GetPrecompiled, ListPrecompiled, timer)
 }

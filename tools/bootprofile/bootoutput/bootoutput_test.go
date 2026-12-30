@@ -86,6 +86,14 @@ func TestGoferProfile(t *testing.T) {
 	}
 }
 
+func TestGoferTimeline(t *testing.T) {
+	got := GoferTimeline("/tmp/boot-times.json", "abc")
+
+	if want := "/tmp/boot-times.json.gofer.abc"; got != want {
+		t.Errorf("GoferTimeline = %q, want %q", got, want)
+	}
+}
+
 func TestPhases(t *testing.T) {
 	type phaseDuration struct {
 		name string

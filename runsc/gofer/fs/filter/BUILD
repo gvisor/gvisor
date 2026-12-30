@@ -27,6 +27,7 @@ go_library(
     deps = [
         "//pkg/seccomp/precompiledseccomp",
         "//pkg/sync",
+        "//pkg/timing",
         "//runsc/gofer/filter",
         "//runsc/gofer/fs/filter/config",
     ],

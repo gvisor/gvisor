@@ -64,6 +64,7 @@ go_library(
         "//pkg/sentry/platform/platformdesc",
         "//pkg/sentry/state/checkpointfiles",
         "//pkg/state/statefile",
+        "//pkg/timing",
         "//pkg/unet",
         "//pkg/urpc",
         "//runsc/boot/pprof",
