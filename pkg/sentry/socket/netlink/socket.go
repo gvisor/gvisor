@@ -483,7 +483,7 @@ func (s *Socket) HandleRouteEvent(ctx context.Context, rt inet.Route, added bool
 	}
 	origin := inet.NetlinkOriginFromContext(ctx)
 	ms := nlmsg.NewMessageSet(origin.PortID, origin.Seq)
-	routeProtocol.AddRouteMessage(ms, typ, nlFlags, rt, nil /* prefSrc */)
+	routeProtocol.AddRouteMessage(ms, typ, nlFlags, rt)
 	s.SendResponse(ctx, ms)
 }
 

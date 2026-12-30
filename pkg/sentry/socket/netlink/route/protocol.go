@@ -521,16 +521,15 @@ func (p *Protocol) dumpRoutes(ctx context.Context, s *netlink.Socket, msg *nlmsg
 	}
 
 	for _, rt := range routeTables {
-		var prefSrc []byte
-		if rt.OutputInterface != 0 && (!ms.Multi || (rt.Flags&linux.RTM_F_CLONED) != 0) {
+		if len(rt.PrefSrcAddr) == 0 && rt.OutputInterface != 0 && (!ms.Multi || (rt.Flags&linux.RTM_F_CLONED) != 0) {
 			for _, a := range stack.InterfaceAddrs()[rt.OutputInterface] {
 				if a.Family == rt.Family {
-					prefSrc = a.Addr
+					rt.PrefSrcAddr = a.Addr
 					break
 				}
 			}
 		}
-		p.AddRouteMessage(ms, linux.RTM_NEWROUTE, 0, rt, prefSrc)
+		p.AddRouteMessage(ms, linux.RTM_NEWROUTE, 0, rt)
 	}
 
 	return nil
@@ -538,9 +537,9 @@ func (p *Protocol) dumpRoutes(ctx context.Context, s *netlink.Socket, msg *nlmsg
 
 // AddRouteMessage appends an RTM_NEWROUTE or RTM_DELROUTE (typ) message for rt
 // into the message set. It produces the same layout as the
-// RTM_GETROUTE dump. RTA_PREFSRC is added if prefSrc is non-empty.
+// RTM_GETROUTE dump.
 // AddRouteMessage implements netlink.RouteProtocol.AddRouteMessage.
-func (p *Protocol) AddRouteMessage(ms *nlmsg.MessageSet, typ uint16, nlFlags uint16, rt inet.Route, prefSrc []byte) {
+func (p *Protocol) AddRouteMessage(ms *nlmsg.MessageSet, typ uint16, nlFlags uint16, rt inet.Route) {
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
 		Type:  typ,
 		Flags: nlFlags,
@@ -568,11 +567,11 @@ func (p *Protocol) AddRouteMessage(ms *nlmsg.MessageSet, typ uint16, nlFlags uin
 	if rt.SrcLen > 0 {
 		m.PutAttr(linux.RTA_SRC, primitive.AsByteSlice(rt.SrcAddr))
 	}
+	if len(rt.PrefSrcAddr) > 0 {
+		m.PutAttr(linux.RTA_PREFSRC, primitive.AsByteSlice(rt.PrefSrcAddr))
+	}
 	if rt.OutputInterface != 0 {
 		m.PutAttr(linux.RTA_OIF, primitive.AllocateInt32(rt.OutputInterface))
-		if len(prefSrc) > 0 {
-			m.PutAttr(linux.RTA_PREFSRC, primitive.AsByteSlice(prefSrc))
-		}
 	}
 	if len(rt.GatewayAddr) > 0 {
 		m.PutAttr(linux.RTA_GATEWAY, primitive.AsByteSlice(rt.GatewayAddr))

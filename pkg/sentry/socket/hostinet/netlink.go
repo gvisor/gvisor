@@ -170,6 +170,8 @@ func extractRoutes(routeMsgs []syscall.NetlinkMessage) ([]inet.Route, error) {
 				inetRoute.SrcAddr = attr.Value
 			case unix.RTA_GATEWAY:
 				inetRoute.GatewayAddr = attr.Value
+			case unix.RTA_PREFSRC:
+				inetRoute.PrefSrcAddr = attr.Value
 			case unix.RTA_OIF:
 				expected := int(binary.Size(inetRoute.OutputInterface))
 				if len(attr.Value) != expected {
