@@ -9472,7 +9472,7 @@ func TestTCPCloseWithData(t *testing.T) {
 		DstPort: context.StackPort,
 		Flags:   header.TCPFlagAck | header.TCPFlagFin,
 		SeqNum:  iss + 1,
-		AckNum:  c.IRS + 2,
+		AckNum:  c.IRS + 1,
 		RcvWnd:  30000,
 	}
 
