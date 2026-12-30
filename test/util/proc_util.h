@@ -111,6 +111,14 @@ bool StackTHPDisabled(std::vector<ProcSmapsEntry>);
 // Returns true if THP is disabled for current process.
 bool IsTHPDisabled();
 
+// Waits until thread tid of thread group tgid is in an interruptible sleep:
+// state 'S'. Any interruptible sleep matches, so the caller must make sure
+// that the call under test is the only place where the thread can sleep. The
+// function keeps waiting while the thread is stopped ('T' or 't'). There is
+// no time limit. Fails with ESRCH if the thread exits first, so that a caller
+// does not wait for a thread that can no longer block.
+PosixError WaitUntilInterruptibleSleep(pid_t tgid, pid_t tid);
+
 // Printer for ProcMapsEntry.
 inline std::ostream& operator<<(std::ostream& os, const ProcMapsEntry& entry) {
   std::string str =

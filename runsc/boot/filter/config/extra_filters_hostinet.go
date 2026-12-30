@@ -81,6 +81,10 @@ func hostInetFilters(allowRawSockets bool) seccomp.SyscallRules {
 				seccomp.NonNegativeFD{},
 				seccomp.EqualTo(unix.TIOCINQ),
 			},
+			seccomp.PerArg{
+				seccomp.NonNegativeFD{},
+				seccomp.EqualTo(unix.SIOCATMARK),
+			},
 		},
 		unix.SYS_LISTEN:   seccomp.MatchAll{},
 		unix.SYS_READV:    seccomp.MatchAll{},

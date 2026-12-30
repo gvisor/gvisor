@@ -15,6 +15,8 @@
 #include "test/syscalls/linux/socket_stream_blocking.h"
 
 #include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -40,11 +42,6 @@ namespace gvisor {
 namespace testing {
 
 TEST_P(BlockingStreamSocketPairTest, BlockPartialWriteClosed) {
-  // FIXME(b/35921550): gVisor doesn't support SO_SNDBUF on UDS, nor does it
-  // enforce any limit; it will write arbitrary amounts of data without
-  // blocking.
-  SKIP_IF(IsRunningOnGvisor());
-
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
 
   // Set the send buffer size which will disable auto tuning and will block the
@@ -60,6 +57,8 @@ TEST_P(BlockingStreamSocketPairTest, BlockPartialWriteClosed) {
                          &buffer_size, &length),
               SyscallSucceeds());
 
+  // A save interrupts the blocked write.
+  const DisableSave ds;
   int wfd = sockets->first_fd();
   ScopedThread t([wfd, buffer_size]() {
     std::vector<char> buf(2 * buffer_size);
@@ -69,14 +68,26 @@ TEST_P(BlockingStreamSocketPairTest, BlockPartialWriteClosed) {
     // N.B. writes occur in chunks, so we may see less than buffer_size from
     // the first call.
     ASSERT_THAT(write(wfd, buf.data(), buf.size()),
-                SyscallSucceedsWithValue(::testing::Gt(0)));
+                SyscallSucceedsWithValue(::testing::AllOf(
+                    ::testing::Gt(0), ::testing::Lt(buf.size()))));
     ASSERT_THAT(write(wfd, buf.data(), buf.size()),
                 ::testing::AnyOf(SyscallFailsWithErrno(EPIPE),
                                  SyscallFailsWithErrno(ECONNRESET)));
   });
 
-  // Leave time for write to become blocked.
-  absl::SleepFor(absl::Seconds(1));
+  // Wait for the first write to queue data, so that the close ends a partial
+  // write. Without queued data, the close makes the write fail with EPIPE.
+  // On a failure, stop waiting and close the peer, which ends the write; the
+  // write thread cannot exit otherwise.
+  while (true) {
+    int queued;
+    EXPECT_THAT(ioctl(sockets->second_fd(), FIONREAD, &queued),
+                SyscallSucceeds());
+    if (HasFailure() || queued != 0) {
+      break;
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
 
   ASSERT_THAT(close(sockets->release_second_fd()), SyscallSucceeds());
 }
@@ -108,7 +119,7 @@ TEST_P(BlockingStreamSocketPairTest, RecvLessThanBuffer) {
   ASSERT_THAT(write(sockets->first_fd(), sent_data, sizeof(sent_data)),
               SyscallSucceedsWithValue(sizeof(sent_data)));
 
-  char received_data[200] = {};
+  char received_data[200];
   ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), received_data,
                                sizeof(received_data), 0),
               SyscallSucceedsWithValue(sizeof(sent_data)));
@@ -139,10 +150,14 @@ TEST_P(BlockingStreamSocketPairTest, RecvLessThanBufferWaitAll) {
                 SyscallSucceedsWithValue(sizeof(sent_data)));
   });
 
-  char received_data[sizeof(sent_data) * 2] = {};
+  char received_data[sizeof(sent_data) * 2];
   ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), received_data,
                                sizeof(received_data), MSG_WAITALL),
               SyscallSucceedsWithValue(sizeof(received_data)));
+  EXPECT_EQ(memcmp(received_data, sent_data, sizeof(sent_data)), 0);
+  EXPECT_EQ(
+      memcmp(received_data + sizeof(sent_data), sent_data, sizeof(sent_data)),
+      0);
 
   auto after = Now(CLOCK_MONOTONIC);
   EXPECT_GE(after - before, kDuration);

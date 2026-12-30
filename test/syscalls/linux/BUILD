@@ -5020,7 +5020,9 @@ cc_binary(
         "//test/util:logging",
         "//test/util:memory_util",
         "//test/util:posix_error",
+        "//test/util:proc_util",
         "//test/util:save_util",
+        "//test/util:signal_util",
         "//test/util:socket_util",
         "//test/util:test_main",
         "//test/util:test_util",
@@ -5030,6 +5032,7 @@ cc_binary(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
+        "@com_google_absl//absl/types:span",
     ],
 )
 

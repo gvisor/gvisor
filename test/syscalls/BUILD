@@ -1075,6 +1075,7 @@ syscall_test(
 syscall_test(
     size = "medium",
     add_hostinet = True,
+    limit_ephemeral_ports = True,
     shard_count = more_shards,
     # Takes too long under gotsan to run.
     tags = ["nogotsan"],
@@ -1167,6 +1168,7 @@ syscall_test(
 
 syscall_test(
     size = "large",
+    add_hostinet = True,
     test = "//test/syscalls/linux:socket_stream_blocking_tcp_test",
 )
 
