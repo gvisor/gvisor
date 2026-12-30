@@ -246,13 +246,15 @@ func createPipeWriter(path string) (func(), error) {
 	}()
 
 	cleanup := func() {
-		// Kick the goroutine in case it's blocked waiting for a reader.
-		if kicker, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0); err != nil {
-			log.Warningf("Failed to kick pipe writer: %v", err)
+		// The goroutine may still wait for a reader in open, or be about to.
+		// Hold a reader until its open returns: an open that starts, or that
+		// starts again after a signal, does not see a reader that has gone.
+		holder, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
+		if err != nil {
+			log.Warningf("Failed to hold a pipe reader: %v", err)
 			return
-		} else {
-			_ = kicker.Close()
 		}
+		defer holder.Close()
 
 		writer := <-writerCh
 		if writer != nil {
@@ -298,13 +300,15 @@ func createPipeReader(path string) (func(), error) {
 	}()
 
 	cleanup := func() {
-		// Kick the goroutine in case it's blocked waiting for a reader.
-		kicker, err := os.OpenFile(path, os.O_WRONLY|unix.O_NONBLOCK, 0)
+		// As in createPipeWriter, hold a writer until the goroutine's open
+		// returns. O_RDWR does not need a reader, but O_WRONLY|O_NONBLOCK
+		// fails with ENXIO without one.
+		holder, err := os.OpenFile(path, os.O_RDWR, 0)
 		if err != nil {
-			log.Warningf("Failed to kick pipe reader: %v", err)
+			log.Warningf("Failed to hold a pipe writer: %v", err)
 			return
 		}
-		_ = kicker.Close()
+		defer holder.Close()
 
 		reader := <-readerCh
 		if reader != nil {
