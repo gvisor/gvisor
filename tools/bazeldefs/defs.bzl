@@ -11,7 +11,6 @@ load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 
 COPY_FILE_TOOLCHAINS = _COPY_FILE_TOOLCHAINS
 copy_file_action = _copy_file_action
-build_test = _build_test
 bzl_library = _bzl_library
 bool_flag = _bool_flag
 string_flag = _string_flag
@@ -20,6 +19,21 @@ expand_template = _expand_template
 more_shards = 4
 most_shards = 8
 version = "//tools/bazeldefs:version"
+
+def build_test(name, targets, **kwargs):
+    """Checks that targets build. Makes the marker files without a shell.
+
+    Args:
+      name: the test name.
+      targets: the targets to build.
+      **kwargs: common test attributes.
+    """
+    _build_test(
+        name = name,
+        targets = targets,
+        marker_tool = Label("//tools/emptyfile"),
+        **kwargs,
+    )
 
 MUSL_PLATFORM_BY_ARCH = {
     Label("//tools/bazeldefs:amd64"): Label("@llvm//platforms:linux_x86_64_musl"),

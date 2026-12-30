@@ -70,6 +70,13 @@ single_version_override(
 )
 
 single_version_override(
+    module_name = "bazel_skylib",
+    patch_strip = 1,
+    patches = ["//tools:bazel_skylib-build_test.patch"],
+    version = "1.9.2",
+)
+
+single_version_override(
     module_name = "google_benchmark",
     patch_strip = 1,
     patches = ["//tools:benchmark-umbrella-exports.patch"],
