@@ -62,6 +62,10 @@ type cubicState struct {
 	// cwndEpoch is cwnd at the start of the current epoch (RFC 9438 section 4.2).
 	cwndEpoch float64
 
+	// lastUpdate is the end of the time that updateEpoch has processed. If it
+	// is before T, no time of the current epoch has been processed.
+	lastUpdate tcpip.MonotonicTime
+
 	// numCongestionEvents tracks the number of congestion events since last
 	// RTO.
 	numCongestionEvents int
@@ -238,10 +242,36 @@ func (c *cubicState) Update(packetsAcked int, rtt time.Duration, ackTime tcpip.M
 			return
 		}
 	}
+	canGrow := packetsAcked != 0 || c.s.cwndLimited()
+	c.updateEpoch(ackTime, canGrow)
+	if !canGrow {
+		return
+	}
 	c.s.rtt.Lock()
 	srtt := c.s.rtt.TCPRTTState.SRTT
 	c.s.rtt.Unlock()
 	c.s.SndCwnd = c.getCwnd(packetsAcked, c.s.SndCwnd, srtt)
+}
+
+// updateEpoch processes the time from lastUpdate to now. If counts is false, it
+// moves the start of the epoch to exclude that time. The elapsed time of the
+// curve must not include periods in which the sender was idle or did not use its
+// window (RFC 9438 sections 4.2 and 5.8). Otherwise the curve continues to rise,
+// and the window jumps when the sender uses it again.
+//
+// +checklocks:c.s.ep.mu
+func (c *cubicState) updateEpoch(now tcpip.MonotonicTime, counts bool) {
+	since := c.lastUpdate
+	if since.Before(c.T) {
+		since = c.T
+	}
+	if !since.Before(now) {
+		return
+	}
+	c.lastUpdate = now
+	if !counts {
+		c.T = c.T.Add(now.Sub(since))
+	}
 }
 
 // cubicCwnd computes W_cubic at t seconds relative to K (RFC 9438 section 4.2).
@@ -372,6 +402,13 @@ func (c *cubicState) HandleWindowRestart() {
 		// the curve at the reduced window instead (RFC 9438 section 5.8).
 		c.enterCongestionAvoidance()
 	}
+}
+
+// HandleIdle implements congestionControl.HandleIdle.
+//
+// +checklocks:c.s.ep.mu
+func (c *cubicState) HandleIdle() {
+	c.updateEpoch(c.s.ep.stack.Clock().NowMonotonic(), false /* counts */)
 }
 
 // reduceSlowStartThreshold returns new SsThresh as described in
