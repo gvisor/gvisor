@@ -26,24 +26,23 @@ import (
 
 type fakeGoferCgroup struct {
 	cgroup.Cgroup
-	numCPU       int
-	numCPUErr    error
-	cpuQuota     int64
-	cpuQuotaErr  error
-	cpuPeriod    int64
-	cpuPeriodErr error
+	numCPU      int
+	numCPUErr   error
+	cpuQuota    int64
+	cpuPeriod   int64
+	cpuLimitErr error
 }
 
 func (f *fakeGoferCgroup) NumCPU() (int, error) {
 	return f.numCPU, f.numCPUErr
 }
 
-func (f *fakeGoferCgroup) CPUQuota() (int64, error) {
-	return f.cpuQuota, f.cpuQuotaErr
+func (f *fakeGoferCgroup) CPULimit() (int64, int64, error) {
+	return f.cpuQuota, f.cpuPeriod, f.cpuLimitErr
 }
 
-func (f *fakeGoferCgroup) CPUPeriod() (int64, error) {
-	return f.cpuPeriod, f.cpuPeriodErr
+func (f *fakeGoferCgroup) CapCPULimit(quota, period int64) (int64, int64, error) {
+	return quota, period, nil
 }
 
 func TestGoferGOMAXPROCS(t *testing.T) {
@@ -104,10 +103,10 @@ func TestGoferGOMAXPROCS(t *testing.T) {
 			want: hostCap,
 		},
 		{
-			name: "quota error preserves cpuset bound",
+			name: "CPU limit error preserves cpuset bound",
 			cg: &fakeGoferCgroup{
 				numCPU:      4,
-				cpuQuotaErr: errors.New("cpu.max unavailable"),
+				cpuLimitErr: errors.New("cpu.max unavailable"),
 			},
 			want: 4,
 		},
