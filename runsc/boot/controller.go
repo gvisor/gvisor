@@ -321,7 +321,7 @@ func (cm *containerManager) StartSubcontainer(args *sentryapi.StartArgs, reply *
 		return err
 	}
 	log.Debugf("Container started, cid: %s", args.CID)
-	cm.l.releaseStartupHeapWhenIdle()
+	cm.l.releaseStartupHeapWhenIdle(0)
 	return nil
 }
 
@@ -644,7 +644,7 @@ func (cm *containerManager) onRestoreDone(s sentryapi.Savings) {
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
-	cm.l.releaseStartupHeapWhenIdle()
+	cm.l.releaseStartupHeapWhenIdle(0)
 }
 
 func (cm *containerManager) RestoreSubcontainer(args *sentryapi.StartArgs, reply *sentryapi.RestoreReply) (retErr error) {

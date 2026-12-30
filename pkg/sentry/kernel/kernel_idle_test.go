@@ -61,12 +61,12 @@ func (k *Kernel) setPaused(paused bool) {
 	}
 }
 
-// waitForIdleAsync calls k.WaitForIdle(testIdleDelay) in a new goroutine. The
-// returned channel receives the time at which it returns.
+// waitForIdleAsync calls k.WaitForIdle(testIdleDelay, 0) in a new goroutine.
+// The returned channel receives the time at which it returns.
 func waitForIdleAsync(k *Kernel) <-chan time.Time {
 	done := make(chan time.Time, 1)
 	go func() {
-		k.WaitForIdle(testIdleDelay)
+		k.WaitForIdle(testIdleDelay, 0)
 		done <- time.Now()
 	}()
 	return done
@@ -145,4 +145,77 @@ func TestWaitForIdlePaused(t *testing.T) {
 		k.setActive(false)
 		expectReturnedAt(t, done, time.Now().Add(testIdleDelay))
 	})
+}
+
+// TestWaitForIdleTimeout checks that WaitForIdle with a timeout returns true
+// when the kernel is idle before the timeout, and false at the timeout
+// otherwise.
+func TestWaitForIdleTimeout(t *testing.T) {
+	const timeout = 10 * testIdleDelay
+	for _, tc := range []struct {
+		name string
+		// run changes the state of the kernel while WaitForIdle waits.
+		run       func(k *Kernel)
+		want      bool
+		wantAfter time.Duration
+	}{
+		{
+			name:      "idle",
+			run:       func(k *Kernel) { k.setActive(false) },
+			want:      true,
+			wantAfter: testIdleDelay,
+		},
+		{
+			name:      "active",
+			run:       func(k *Kernel) {},
+			want:      false,
+			wantAfter: timeout,
+		},
+		{
+			name: "short idle periods",
+			run: func(k *Kernel) {
+				for start := time.Now(); time.Since(start) < timeout; {
+					k.setActive(false)
+					time.Sleep(testIdleDelay / 2)
+					k.setActive(true)
+					time.Sleep(time.Millisecond)
+				}
+			},
+			want:      false,
+			wantAfter: timeout,
+		},
+		{
+			name: "paused",
+			run: func(k *Kernel) {
+				k.setPaused(true)
+				k.setActive(false)
+			},
+			want:      false,
+			wantAfter: timeout,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				k := newIdleTestKernel()
+				type result struct {
+					idle  bool
+					after time.Duration
+				}
+				done := make(chan result, 1)
+				start := time.Now()
+				go func() {
+					idle := k.WaitForIdle(testIdleDelay, timeout)
+					done <- result{idle, time.Since(start)}
+				}()
+				tc.run(k)
+				got := <-done
+				if got.idle != tc.want {
+					t.Errorf("WaitForIdle returned %t, want %t", got.idle, tc.want)
+				}
+				if got.after != tc.wantAfter {
+					t.Errorf("WaitForIdle returned after %v, want %v", got.after, tc.wantAfter)
+				}
+			})
+		})
+	}
 }

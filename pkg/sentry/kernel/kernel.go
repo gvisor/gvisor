@@ -1934,7 +1934,8 @@ func (k *Kernel) WaitForTaskActivity(stop <-chan struct{}) bool {
 }
 
 // WaitForIdle blocks until no task has run for at least d, while the kernel
-// is not paused.
+// is not paused, and then returns true. If timeout is positive and this does
+// not happen within timeout, WaitForIdle returns false.
 //
 // The kernel is idle when the CPU clock ticker stops, which happens at the
 // first CPU clock tick at which no task is running. So WaitForIdle may return
@@ -1942,12 +1943,31 @@ func (k *Kernel) WaitForTaskActivity(stop <-chan struct{}) bool {
 // kernel that is not started is idle.
 //
 // +checklocksexclude:k.runningTasksMu
-func (k *Kernel) WaitForIdle(d time.Duration) {
+func (k *Kernel) WaitForIdle(d, timeout time.Duration) bool {
+	var expired chan struct{}
+	if timeout > 0 {
+		expired = make(chan struct{})
+		t := time.AfterFunc(timeout, func() {
+			close(expired)
+			// Wake the wait for the CPU clock ticker to stop. runningTasksMu
+			// delays the broadcast until the waiter is in Wait.
+			k.runningTasksMu.Lock()
+			k.cpuClockTickerStopCond.Broadcast()
+			k.runningTasksMu.Unlock()
+		})
+		defer t.Stop()
+	}
 	timer := time.NewTimer(d)
 	timer.Stop()
 	for {
 		k.runningTasksMu.Lock()
 		for k.cpuClockTickerRunning {
+			select {
+			case <-expired:
+				k.runningTasksMu.Unlock()
+				return false
+			default:
+			}
 			k.cpuClockTickerStopCond.Wait()
 		}
 		// No task is running. incRunningTasks closes this channel, with
@@ -1960,15 +1980,20 @@ func (k *Kernel) WaitForIdle(d time.Duration) {
 		case <-activity:
 			timer.Stop()
 			continue
+		case <-expired:
+			timer.Stop()
+			return false
 		case <-timer.C:
 		}
 		if k.IsPaused() {
 			// All tasks are stopped, which makes the kernel idle until
 			// it is resumed.
-			k.WaitForTaskActivity(nil)
+			if !k.WaitForTaskActivity(expired) {
+				return false
+			}
 			continue
 		}
-		return
+		return true
 	}
 }
 
