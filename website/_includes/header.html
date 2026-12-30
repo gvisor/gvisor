@@ -20,12 +20,12 @@
     <link rel="icon" type="image/png" href="/assets/favicons/favicon-16x16.png" sizes="16x16">
 
     {% if page.title %}
-    <meta name="og:title" content="{{ page.title }}">
+    <meta name="og:title" content="{{ page.title | escape }}">
     {% else %}
     <meta name="og:title" content="gVisor">
     {% endif %}
     {% if page.description %}
-    <meta name="og:description" content="{{ page.description }}">
+    <meta name="og:description" content="{{ page.description | escape }}">
     {% endif %}
     <meta name="og:image" content="{{ site.site_url }}/assets/logos/logo_solo_on_white_bordered.svg">
   </head>
