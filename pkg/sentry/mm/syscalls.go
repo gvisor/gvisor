@@ -16,6 +16,7 @@ package mm
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -42,8 +43,24 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 		return linuxerr.EFAULT
 	}
 
-	// Don't bother trying existingPMAsLocked; in most cases, if we did have
-	// existing pmas, we wouldn't have faulted.
+	// If a usable pma already exists (for example, after MProtect changed
+	// permissions and unmapped the AddressSpace, or after a concurrent fault
+	// populated the surrounding range), map it under activeMu.RLock() without
+	// taking mappingMu or activeMu exclusively. Otherwise, record any covering
+	// gap so private anonymous faults can preallocate without reacquiring
+	// activeMu.RLock().
+	var pgapAR hostarch.AddrRange
+	mm.activeMu.RLock()
+	if pseg, pgap := mm.pmas.Find(ar.Start); pseg.Ok() {
+		if pseg.ValuePtr().effectivePerms.SupersetOf(at) {
+			err := mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+			mm.activeMu.RUnlock()
+			return err
+		}
+	} else if pgap.Ok() {
+		pgapAR = pgap.Range()
+	}
+	mm.activeMu.RUnlock()
 
 	// Ensure that we have a usable vma. Here and below, since we are only
 	// asking for a single page, there is no possibility of partial success,
@@ -55,12 +72,54 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 		return err
 	}
 
+	// For private anonymous gaps, speculatively allocate backing pages outside
+	// mm.activeMu so concurrent faults and memory accesses on other threads do
+	// not stall behind MemoryFile allocation or page pre-population.
+	var (
+		preallocAR   hostarch.AddrRange
+		preallocFR   memmap.FileRange
+		preallocHuge bool
+		preallocSlot uint
+		hasPrealloc  bool
+	)
+	if vma := vseg.ValuePtr(); vma.mappable == nil && pgapAR.Length() != 0 {
+		preallocAR, preallocFR, preallocHuge, preallocSlot, hasPrealloc = mm.preallocAnonPMALocked(ctx, vseg, ar, pgapAR)
+	}
+
 	// Ensure that we have a usable pma.
 	mm.activeMu.Lock()
-	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
+	var pseg pmaIterator
+	if hasPrealloc {
+		var pgap pmaGapIterator
+		pseg, pgap = mm.pmas.Find(ar.Start)
+		if pgap.Ok() && pgap.Range().IsSupersetOf(preallocAR) {
+			vma := vseg.ValuePtr()
+			atomic.StoreUintptr(&vma.lastFault, uintptr(ar.Start))
+			pseg = mm.insertAnonPMALocked(pgap, vma, preallocAR, preallocFR, preallocHuge)
+			mm.inflightPrealloc[preallocSlot].Store(0)
+			hasPrealloc = false
+		} else {
+			mm.inflightPrealloc[preallocSlot].Store(0)
+			if pseg.Ok() && pseg.ValuePtr().effectivePerms.SupersetOf(at) {
+				// Another thread already populated ar while activeMu was
+				// unlocked; discard preallocFR after releasing activeMu.
+			} else {
+				// Release preallocFR before getPMAsLocked so fallback
+				// allocation does not hold double memory.
+				mm.mf.DecRef(preallocFR)
+				hasPrealloc = false
+				pseg, _, err = mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
+			}
+		}
+	} else {
+		pseg, _, err = mm.getPMAsLocked(ctx, vseg, ar, at, true /* callerIndirectCommit */, false /* forPin */)
+	}
 	mm.mappingMu.RUnlock()
 	if err != nil {
 		mm.activeMu.Unlock()
+		if hasPrealloc {
+			mm.mf.DecRef(preallocFR)
+		}
 		return err
 	}
 
@@ -71,6 +130,9 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	// Map the faulted page into the active AddressSpace.
 	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
 	mm.activeMu.RUnlock()
+	if hasPrealloc {
+		mm.mf.DecRef(preallocFR)
+	}
 	return err
 }
 
