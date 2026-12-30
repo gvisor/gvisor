@@ -935,10 +935,16 @@ func posixTestLock(t *kernel.Task, args arch.SyscallArguments, file *vfs.FileDes
 	if err != nil {
 		return err
 	}
-	if newFlock.PID > 0 {
-		newFlock.PID = translatePID(t.PIDNamespace().Root(), t.PIDNamespace(), newFlock.PID)
+	if newFlock.Type == linux.F_UNLCK {
+		// Nothing conflicts: only the type of the request changes.
+		flock.Type = linux.F_UNLCK
+	} else {
+		flock = newFlock
+		if flock.PID > 0 {
+			flock.PID = translatePID(t.PIDNamespace().Root(), t.PIDNamespace(), flock.PID)
+		}
 	}
-	if _, err = newFlock.CopyOut(t, flockAddr); err != nil {
+	if _, err = flock.CopyOut(t, flockAddr); err != nil {
 		return err
 	}
 	return nil

@@ -1852,6 +1852,30 @@ TEST_F(FcntlLockTest, GetLockOnNothing) {
   ASSERT_TRUE(fl.l_type == F_UNLCK);
 }
 
+TEST_F(FcntlLockTest, GetLockWithoutConflictChangesOnlyType) {
+  auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR, 0666));
+  ASSERT_THAT(lseek(fd.get(), 5, SEEK_SET), SyscallSucceedsWithValue(5));
+
+  for (int cmd : {F_GETLK, F_OFD_GETLK}) {
+    SCOPED_TRACE(cmd);
+    // F_OFD_GETLK requires a zero l_pid.
+    const pid_t pid = cmd == F_GETLK ? 42 : 0;
+    struct flock fl = {.l_type = F_WRLCK,
+                       .l_whence = SEEK_CUR,
+                       .l_start = 45,
+                       .l_len = 10,
+                       .l_pid = pid};
+    ASSERT_THAT(fcntl(fd.get(), cmd, &fl), SyscallSucceeds());
+    EXPECT_EQ(fl.l_type, F_UNLCK);
+    EXPECT_EQ(fl.l_whence, SEEK_CUR);
+    EXPECT_EQ(fl.l_start, 45);
+    EXPECT_EQ(fl.l_len, 10);
+    EXPECT_EQ(fl.l_pid, pid);
+  }
+}
+
 TEST_F(FcntlLockTest, GetLockOnLockSameProcess) {
   auto file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
   FileDescriptor fd =
