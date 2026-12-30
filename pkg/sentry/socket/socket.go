@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal"
+	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
@@ -410,6 +411,21 @@ func (to *SendReceiveTimeout) SetSendTimeout(nanoseconds int64) {
 // SendTimeout implements Socket.SendTimeout.
 func (to *SendReceiveTimeout) SendTimeout() int64 {
 	return to.send.Load()
+}
+
+// TruncateInt32 returns the prefix of an integer socket option that fits in
+// outLen bytes. A zero-length getsockopt succeeds without copying any bytes.
+func TruncateInt32(v primitive.Int32, outLen int) (marshal.Marshallable, *syserr.Error) {
+	if outLen >= v.SizeBytes() {
+		return &v, nil
+	}
+	if outLen < 0 {
+		return nil, syserr.ErrInvalidArgument
+	}
+	buf := make(primitive.ByteSlice, v.SizeBytes())
+	v.MarshalBytes(buf)
+	buf = buf[:outLen]
+	return &buf, nil
 }
 
 // UnmarshalSockAddr unmarshals memory representing a struct sockaddr to one of

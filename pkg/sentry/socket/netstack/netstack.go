@@ -358,34 +358,14 @@ const DefaultTTL = 64
 
 const sizeOfInt32 int = 4
 
-// truncateInt32Result truncates an int32 value to outLen bytes, mimicking
-// the Linux kernel's getsockopt behavior for small buffers. Linux's
-// do_tcp_getsockopt() clamps the user-supplied buflen via
-// len = min_t(unsigned int, len, sizeof(int)), then copies len bytes of
-// the little-endian integer value to user space. In particular, outLen=0
-// is a valid (though unusual) request that succeeds with a zero-length
-// write, so we must not reject it with EINVAL.
-func truncateInt32Result(v primitive.Int32, outLen int) (marshal.Marshallable, *syserr.Error) {
-	if outLen >= sizeOfInt32 {
-		return &v, nil
-	}
-	if outLen < 0 {
-		return nil, syserr.ErrInvalidArgument
-	}
-	buf := make([]byte, sizeOfInt32)
-	hostarch.ByteOrder.PutUint32(buf, uint32(v))
-	bufP := primitive.ByteSlice(buf[:outLen])
-	return &bufP, nil
-}
-
-// truncateInt32ResultIP is like truncateInt32Result, but for SOL_IP options. If
+// truncateInt32ResultIP is like socket.TruncateInt32 for SOL_IP options. If
 // the buffer is too small for an int32, a value that fits into a byte is
 // returned as a single byte.
 func truncateInt32ResultIP(v primitive.Int32, outLen int) (marshal.Marshallable, *syserr.Error) {
 	if outLen > 1 && outLen < sizeOfInt32 && v >= 0 && v <= 255 {
 		outLen = 1
 	}
-	return truncateInt32Result(v, outLen)
+	return socket.TruncateInt32(v, outLen)
 }
 
 var errStackType = syserr.New("expected but did not receive a netstack.Stack", errno.EINVAL)
@@ -688,7 +668,7 @@ func (s *sock) GetSockOpt(t *kernel.Task, level, name int, outPtr hostarch.Addr,
 		if s.sockOptTimestamp {
 			val = 1
 		}
-		return truncateInt32Result(val, outLen)
+		return socket.TruncateInt32(val, outLen)
 	}
 	if level == linux.SOL_TCP && name == linux.TCP_INQ && socket.IsTCP(s) {
 		val := primitive.Int32(0)
@@ -697,7 +677,7 @@ func (s *sock) GetSockOpt(t *kernel.Task, level, name int, outPtr hostarch.Addr,
 		if s.sockOptInq {
 			val = 1
 		}
-		return truncateInt32Result(val, outLen)
+		return socket.TruncateInt32(val, outLen)
 	}
 
 	switch level {
@@ -1048,11 +1028,11 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 		err := ep.SocketOptions().GetLastError()
 		if err == nil {
 			optP := primitive.Int32(0)
-			return truncateInt32Result(optP, outLen)
+			return socket.TruncateInt32(optP, outLen)
 		}
 
 		optP := primitive.Int32(syserr.TranslateNetstackError(err).ToLinux())
-		return truncateInt32Result(optP, outLen)
+		return socket.TruncateInt32(optP, outLen)
 
 	case linux.SO_PEERCRED:
 		if family != linux.AF_UNIX || outLen < unix.SizeofUcred {
@@ -1062,7 +1042,7 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 
 	case linux.SO_PASSCRED:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetPassCred()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.SO_SNDBUF:
 		size := ep.SocketOptions().GetSendBufferSize()
@@ -1072,7 +1052,7 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 		}
 
 		sizeP := primitive.Int32(size)
-		return truncateInt32Result(sizeP, outLen)
+		return socket.TruncateInt32(sizeP, outLen)
 
 	case linux.SO_RCVBUF:
 		size := ep.SocketOptions().GetReceiveBufferSize()
@@ -1082,15 +1062,15 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 		}
 
 		sizeP := primitive.Int32(size)
-		return truncateInt32Result(sizeP, outLen)
+		return socket.TruncateInt32(sizeP, outLen)
 
 	case linux.SO_REUSEADDR:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReuseAddress()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.SO_REUSEPORT:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReusePort()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.SO_BINDTODEVICE:
 		v := ep.SocketOptions().GetBindToDevice()
@@ -1117,13 +1097,14 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 
 	case linux.SO_BROADCAST:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetBroadcast()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.SO_KEEPALIVE:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetKeepAlive()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.SO_LINGER:
+		// TODO(b/124056281): Stop rejecting short optLen values in getsockopt.
 		if outLen < linux.SizeOfLinger {
 			return nil, syserr.ErrInvalidArgument
 		}
@@ -1157,23 +1138,23 @@ func GetSockOptSocket(t *kernel.Task, s socket.Socket, ep commonEndpoint, family
 
 	case linux.SO_OOBINLINE:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetOutOfBandInline()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.SO_NO_CHECK:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetNoChecksum()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.SO_ACCEPTCONN:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetAcceptConn()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.SO_RCVLOWAT:
 		v := primitive.Int32(ep.SocketOptions().GetRcvlowat())
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.SO_MARK:
 		v := primitive.Int32(ep.SocketOptions().GetMark())
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 	case linux.SO_PEEK_OFF:
 		// See SetSockOptSocket.
 		if socket.IsTCP(s) {
@@ -1197,15 +1178,15 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 	switch name {
 	case linux.TCP_NODELAY:
 		v := primitive.Int32(boolToInt32(!ep.SocketOptions().GetDelayOption()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.TCP_CORK:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetCorkOption()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.TCP_QUICKACK:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetQuickAck()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.TCP_MAXSEG:
 		v, err := ep.GetSockOptInt(tcpip.MaxSegOption)
@@ -1213,7 +1194,7 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		vP := primitive.Int32(v)
-		return truncateInt32Result(vP, outLen)
+		return socket.TruncateInt32(vP, outLen)
 
 	case linux.TCP_KEEPIDLE:
 		var v tcpip.KeepaliveIdleOption
@@ -1221,7 +1202,7 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		keepAliveIdle := primitive.Int32(time.Duration(v) / time.Second)
-		return truncateInt32Result(keepAliveIdle, outLen)
+		return socket.TruncateInt32(keepAliveIdle, outLen)
 
 	case linux.TCP_KEEPINTVL:
 		var v tcpip.KeepaliveIntervalOption
@@ -1229,7 +1210,7 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		keepAliveInterval := primitive.Int32(time.Duration(v) / time.Second)
-		return truncateInt32Result(keepAliveInterval, outLen)
+		return socket.TruncateInt32(keepAliveInterval, outLen)
 
 	case linux.TCP_KEEPCNT:
 		v, err := ep.GetSockOptInt(tcpip.KeepaliveCountOption)
@@ -1237,7 +1218,7 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		vP := primitive.Int32(v)
-		return truncateInt32Result(vP, outLen)
+		return socket.TruncateInt32(vP, outLen)
 
 	case linux.TCP_USER_TIMEOUT:
 		var v tcpip.TCPUserTimeoutOption
@@ -1245,7 +1226,7 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		tcpUserTimeout := primitive.Int32(time.Duration(v) / time.Millisecond)
-		return truncateInt32Result(tcpUserTimeout, outLen)
+		return socket.TruncateInt32(tcpUserTimeout, outLen)
 
 	case linux.TCP_INFO:
 		var v tcpip.TCPInfoOption
@@ -1340,7 +1321,7 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 		} else {
 			lingerTimeout = -1
 		}
-		return truncateInt32Result(lingerTimeout, outLen)
+		return socket.TruncateInt32(lingerTimeout, outLen)
 
 	case linux.TCP_DEFER_ACCEPT:
 		var v tcpip.TCPDeferAcceptOption
@@ -1348,7 +1329,7 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		tcpDeferAccept := primitive.Int32(time.Duration(v) / time.Second)
-		return truncateInt32Result(tcpDeferAccept, outLen)
+		return socket.TruncateInt32(tcpDeferAccept, outLen)
 
 	case linux.TCP_SYNCNT:
 		v, err := ep.GetSockOptInt(tcpip.TCPSynCountOption)
@@ -1356,7 +1337,7 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		vP := primitive.Int32(v)
-		return truncateInt32Result(vP, outLen)
+		return socket.TruncateInt32(vP, outLen)
 
 	case linux.TCP_WINDOW_CLAMP:
 		v, err := ep.GetSockOptInt(tcpip.TCPWindowClampOption)
@@ -1364,7 +1345,7 @@ func (s *sock) getSockOptTCP(t *kernel.Task, ep commonEndpoint, name, outLen int
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		vP := primitive.Int32(v)
-		return truncateInt32Result(vP, outLen)
+		return socket.TruncateInt32(vP, outLen)
 	}
 	return nil, syserr.ErrProtocolNotAvailable
 }
@@ -1430,11 +1411,11 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 		}
 
 		vP := primitive.Int32(v)
-		return truncateInt32Result(vP, outLen)
+		return socket.TruncateInt32(vP, outLen)
 
 	case linux.IPV6_V6ONLY:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetV6Only()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.IPV6_UNICAST_HOPS:
 		v, err := ep.GetSockOptInt(tcpip.IPv6HopLimitOption)
@@ -1451,11 +1432,11 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 			}
 		}
 
-		return truncateInt32Result(vP, outLen)
+		return socket.TruncateInt32(vP, outLen)
 
 	case linux.IPV6_RECVHOPLIMIT:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReceiveHopLimit()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.IPV6_PATHMTU:
 		// Not supported.
@@ -1484,18 +1465,18 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 
 	case linux.IPV6_RECVTCLASS:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReceiveTClass()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 	case linux.IPV6_RECVERR:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetIPv6RecvError()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.IPV6_RECVORIGDSTADDR:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetReceiveOriginalDstAddress()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.IPV6_RECVPKTINFO:
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetIPv6ReceivePacketInfo()))
-		return truncateInt32Result(v, outLen)
+		return socket.TruncateInt32(v, outLen)
 
 	case linux.IP6T_ORIGINAL_DST:
 		if outLen < linux.SockAddrInet6Size {
@@ -1596,7 +1577,7 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 			return nil, syserr.TranslateNetstackError(err)
 		}
 		vP := primitive.Int32(v)
-		return truncateInt32Result(vP, outLen)
+		return socket.TruncateInt32(vP, outLen)
 	}
 	return nil, syserr.ErrProtocolNotAvailable
 }
@@ -1839,7 +1820,7 @@ func (s *sock) getSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, out
 		if err != nil {
 			return nil, syserr.TranslateNetstackError(err)
 		}
-		return truncateInt32Result(primitive.Int32(v), outLen)
+		return socket.TruncateInt32(primitive.Int32(v), outLen)
 	case linux.PACKET_STATISTICS:
 		var tps tcpip.TpacketStats
 		if err := ep.GetSockOpt(&tps); err != nil {

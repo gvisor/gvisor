@@ -270,19 +270,20 @@ TEST_P(UdpSocketTest, Creation) {
 
 TEST_P(UdpSocketTest, TCPOptionFails) {
   constexpr int kTcpInq = 36;  // TCP_INQ, which some headers lack.
-  // hostinet returns options of the host kernel.
-  SKIP_IF(IsRunningWithHostinet());
+  ::testing::Matcher<int> get_errno = ENOPROTOOPT;
+  if (GetParam() == AF_INET) {
+    // Newer versions of Linux return EOPNOTSUPP for IPv4 getsockopt.
+    get_errno = ::testing::AnyOf(ENOPROTOOPT, EOPNOTSUPP);
+  }
   for (socklen_t len : {socklen_t{1}, socklen_t{4}}) {
     SCOPED_TRACE(len);
     int val = 0;
-    EXPECT_THAT(
-        getsockopt(sock_.get(), IPPROTO_TCP, kTcpInq, &val, &len),
-        // Newer versions of Linux return EOPNOTSUPP for IPv4.
-        SyscallFailsWithErrno(::testing::AnyOf(ENOPROTOOPT, EOPNOTSUPP)));
+    EXPECT_THAT(getsockopt(sock_.get(), IPPROTO_TCP, kTcpInq, &val, &len),
+                SyscallFailsWithErrno(get_errno));
   }
   constexpr int kOn = 1;
   EXPECT_THAT(setsockopt(sock_.get(), IPPROTO_TCP, kTcpInq, &kOn, sizeof(kOn)),
-              SyscallFailsWithErrno(::testing::AnyOf(ENOPROTOOPT, EOPNOTSUPP)));
+              SyscallFailsWithErrno(ENOPROTOOPT));
 }
 
 TEST_P(UdpSocketTest, Getsockname) {

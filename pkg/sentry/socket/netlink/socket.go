@@ -566,18 +566,18 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch
 		case linux.SO_SNDBUF:
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			return truncateInt32(int32(s.sendBufferSize), outLen), nil
+			return socket.TruncateInt32(primitive.Int32(s.sendBufferSize), outLen)
 
 		case linux.SO_RCVBUF:
 			// We don't have limit on receiving size.
-			return truncateInt32(math.MaxInt32, outLen), nil
+			return socket.TruncateInt32(math.MaxInt32, outLen)
 
 		case linux.SO_PASSCRED:
-			var passcred int32
+			var passcred primitive.Int32
 			if s.Passcred() {
 				passcred = 1
 			}
-			return truncateInt32(passcred, outLen), nil
+			return socket.TruncateInt32(passcred, outLen)
 
 		case linux.SO_SNDTIMEO:
 			sendTimeout := linux.NsecToTimeval(s.SendTimeout())
@@ -604,18 +604,6 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch
 	}
 	// TODO(b/68878065): other sockopts are not supported.
 	return nil, syserr.ErrProtocolNotAvailable
-}
-
-// truncateInt32 returns v, or its first outLen bytes if outLen is too small for
-// an int32.
-func truncateInt32(v int32, outLen int) marshal.Marshallable {
-	if outLen >= sizeOfInt32 {
-		return primitive.AllocateInt32(v)
-	}
-	buf := make(primitive.ByteSlice, sizeOfInt32)
-	hostarch.ByteOrder.PutUint32(buf, uint32(v))
-	buf = buf[:outLen]
-	return &buf
 }
 
 // memberships copies NETLINK_LIST_MEMBERSHIPS results in whole uint32 words,
