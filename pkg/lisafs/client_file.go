@@ -248,7 +248,8 @@ func (f *ClientFD) SymlinkAt(ctx context.Context, name, target string, uid UID, 
 	return resp.Symlink, err
 }
 
-// LinkAt makes the LinkAt RPC.
+// LinkAt makes the FLinkAt RPC when supported by the server, and falls back to
+// the LinkAt RPC otherwise.
 func (f *ClientFD) LinkAt(ctx context.Context, targetFD FDID, name string) (Inode, error) {
 	req := LinkAtReq{
 		DirFD:  f.fd,
@@ -257,8 +258,12 @@ func (f *ClientFD) LinkAt(ctx context.Context, targetFD FDID, name string) (Inod
 	}
 
 	var resp LinkAtResp
+	mid := LinkAt
+	if f.client.IsSupported(FLinkAt) {
+		mid = FLinkAt
+	}
 	ctx.UninterruptibleSleepStart()
-	err := f.client.SndRcvMessage(LinkAt, uint32(req.SizeBytes()), req.MarshalBytes, resp.CheckedUnmarshal, nil, req.String, resp.String)
+	err := f.client.SndRcvMessage(mid, uint32(req.SizeBytes()), req.MarshalBytes, resp.CheckedUnmarshal, nil, req.String, resp.String)
 	ctx.UninterruptibleSleepFinish()
 	return resp.Link, err
 }

@@ -31,6 +31,8 @@ go_test(
     srcs = ["lisafs_test.go"],
     deps = [
         ":fs",
+        "//pkg/abi/linux",
+        "//pkg/context",
         "//pkg/lisafs",
         "//pkg/lisafs/testsuite",
         "//pkg/log",

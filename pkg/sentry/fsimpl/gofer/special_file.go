@@ -328,7 +328,7 @@ func (fd *specialFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 		// size is updated. There is a possible race here if size is modified
 		// externally after metadata cache is updated.
 		if fd.vfsfd.StatusFlags()&linux.O_APPEND != 0 && !d.inode.cachedMetadataAuthoritative() {
-			if err := d.inode.updateMetadata(ctx); err != nil {
+			if err := d.updateMetadata(ctx); err != nil {
 				return 0, offset, err
 			}
 		}
@@ -529,5 +529,5 @@ func (fd *specialFileFD) updateMetadata(ctx context.Context) error {
 	d := fd.dentry()
 	d.inode.metadataMu.Lock()
 	defer d.inode.metadataMu.Unlock()
-	return d.inode.updateMetadataLocked(ctx, fd.handle)
+	return d.updateMetadataLocked(ctx, fd.handle)
 }

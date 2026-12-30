@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/lisafs/testsuite"
 	"gvisor.dev/gvisor/pkg/log"
@@ -153,5 +155,222 @@ func TestMountRejectDirOrSymlinkRoot(t *testing.T) {
 				t.Errorf("NewClient(%q) hostFD=%d with DonateMountPointFD=true, want >= 0", tc.path, hostFD)
 			}
 		})
+	}
+}
+
+func TestLinkPreservesInodeIdentity(t *testing.T) {
+	dir := t.TempDir()
+	origPath := filepath.Join(dir, "orig")
+	siblingPath := filepath.Join(dir, "sibling")
+	if err := os.WriteFile(origPath, []byte("original"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q): %v", origPath, err)
+	}
+	if err := os.Link(origPath, siblingPath); err != nil {
+		t.Fatalf("os.Link(%q, %q): %v", origPath, siblingPath, err)
+	}
+	danglingPath := filepath.Join(dir, "dangling_sym")
+	if err := os.Symlink("nonexistent_target", danglingPath); err != nil {
+		t.Fatalf("os.Symlink: %v", err)
+	}
+
+	serverSock, clientSock, err := unet.SocketPair(false)
+	if err != nil {
+		t.Fatalf("unet.SocketPair(): %v", err)
+	}
+	server := lisafs.NewServer()
+	impl := fs.NewConnectionImpl(&fs.Config{InodeNumbers: config.InodeNumbersPassthrough})
+	conn, err := server.CreateConnection(serverSock, dir, fs.ConnectionOpts(false), impl)
+	if err != nil {
+		clientSock.Close()
+		serverSock.Close()
+		t.Fatalf("CreateConnection(): %v", err)
+	}
+	server.StartConnection(conn)
+	t.Cleanup(func() {
+		server.Wait()
+		server.Destroy()
+	})
+
+	client, rootIno, hostFD, err := lisafs.NewClient(clientSock)
+	if hostFD >= 0 {
+		_ = unix.Close(hostFD)
+	}
+	if err != nil {
+		t.Fatalf("NewClient(): %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	if !client.IsSupported(lisafs.FLinkAt) {
+		t.Fatalf("fsgofer client.IsSupported(lisafs.FLinkAt) = false, want true")
+	}
+
+	ctx := context.Background()
+	rootFD := client.NewFD(rootIno.ControlFD)
+	defer rootFD.Close(ctx, true)
+
+	origIno, err := rootFD.Walk(ctx, "orig")
+	if err != nil {
+		t.Fatalf("Walk(orig): %v", err)
+	}
+	origFD := client.NewFD(origIno.ControlFD)
+	defer origFD.Close(ctx, true)
+
+	// Replace orig on the host while sibling still holds a link to the original
+	// inode. LinkAt on origFD must link the original inode, not the replacement.
+	tmpPath := filepath.Join(dir, "replacement_tmp")
+	if err := os.WriteFile(tmpPath, []byte("replacement"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q): %v", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, origPath); err != nil {
+		t.Fatalf("os.Rename(%q, %q): %v", tmpPath, origPath, err)
+	}
+	linkedIno, err := rootFD.LinkAt(ctx, origFD.ID(), "linked_orig")
+	if err != nil {
+		t.Fatalf("LinkAt(origFD -> linked_orig) after host replace: %v", err)
+	}
+	client.CloseFD(ctx, linkedIno.ControlFD, true)
+	if linkedIno.Stat.Ino != origIno.Stat.Ino {
+		t.Fatalf("linked_orig ino = %d, want original ino %d", linkedIno.Stat.Ino, origIno.Stat.Ino)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "linked_orig")); err != nil || string(got) != "original" {
+		t.Fatalf("ReadFile(linked_orig) = (%q, %v), want (\"original\", nil)", got, err)
+	}
+
+	// Unlink the remaining host links to the original inode. LinkAt on origFD
+	// must now fail with ENOENT rather than linking the replacement at origPath.
+	if err := os.Remove(siblingPath); err != nil {
+		t.Fatalf("os.Remove(%q): %v", siblingPath, err)
+	}
+	if err := os.Remove(filepath.Join(dir, "linked_orig")); err != nil {
+		t.Fatalf("os.Remove(linked_orig): %v", err)
+	}
+	if badIno, err := rootFD.LinkAt(ctx, origFD.ID(), "must_fail"); !errors.Is(err, unix.ENOENT) {
+		if err == nil {
+			client.CloseFD(ctx, badIno.ControlFD, true)
+		}
+		t.Fatalf("LinkAt(origFD -> must_fail) with nlink=0 = %v, want ENOENT", err)
+	}
+
+	// LinkOnDeleted: walk a file, hard-link it, unlink the original path through
+	// LISAFS (marking its server Node deleted), and link from the deleted
+	// ControlFD while the sibling link still exists.
+	delPath := filepath.Join(dir, "del_a")
+	if err := os.WriteFile(delPath, []byte("survive-delete"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q): %v", delPath, err)
+	}
+	delAIno, err := rootFD.Walk(ctx, "del_a")
+	if err != nil {
+		t.Fatalf("Walk(del_a): %v", err)
+	}
+	delAFD := client.NewFD(delAIno.ControlFD)
+	defer delAFD.Close(ctx, true)
+	delBIno, err := rootFD.LinkAt(ctx, delAFD.ID(), "del_b")
+	if err != nil {
+		t.Fatalf("LinkAt(del_a -> del_b): %v", err)
+	}
+	client.CloseFD(ctx, delBIno.ControlFD, true)
+	if err := rootFD.UnlinkAt(ctx, "del_a", 0); err != nil {
+		t.Fatalf("UnlinkAt(del_a): %v", err)
+	}
+	delCIno, err := rootFD.LinkAt(ctx, delAFD.ID(), "del_c")
+	if err != nil {
+		t.Fatalf("LinkAt(deleted del_a -> del_c) while del_b exists: %v", err)
+	}
+	client.CloseFD(ctx, delCIno.ControlFD, true)
+	if delCIno.Stat.Ino != delAIno.Stat.Ino {
+		t.Fatalf("del_c ino = %d, want %d", delCIno.Stat.Ino, delAIno.Stat.Ino)
+	}
+
+	// Dangling symlink hard link via procSelfFD must link the symlink itself.
+	symIno, err := rootFD.Walk(ctx, "dangling_sym")
+	if err != nil {
+		t.Fatalf("Walk(dangling_sym): %v", err)
+	}
+	symFD := client.NewFD(symIno.ControlFD)
+	defer symFD.Close(ctx, true)
+	symLinkIno, err := rootFD.LinkAt(ctx, symFD.ID(), "dangling_sym_link")
+	if err != nil {
+		t.Fatalf("LinkAt(dangling_sym -> dangling_sym_link): %v", err)
+	}
+	client.CloseFD(ctx, symLinkIno.ControlFD, true)
+	if symLinkIno.Stat.Ino != symIno.Stat.Ino {
+		t.Fatalf("dangling_sym_link ino = %d, want %d", symLinkIno.Stat.Ino, symIno.Stat.Ino)
+	}
+	if gotTarget, err := os.Readlink(filepath.Join(dir, "dangling_sym_link")); err != nil || gotTarget != "nonexistent_target" {
+		t.Fatalf("Readlink(dangling_sym_link) = (%q, %v), want (\"nonexistent_target\", nil)", gotTarget, err)
+	}
+
+	// SetStat (utimensat) on a symlink whose original path was replaced on the
+	// host must update the original symlink inode and leave the replacement
+	// untouched.
+	replSymPath := filepath.Join(dir, "repl_sym_tmp")
+	if err := os.WriteFile(replSymPath, []byte("replacement-file"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q): %v", replSymPath, err)
+	}
+	if err := os.Rename(replSymPath, danglingPath); err != nil {
+		t.Fatalf("os.Rename(%q, %q): %v", replSymPath, danglingPath, err)
+	}
+	replBefore, err := os.Lstat(danglingPath)
+	if err != nil {
+		t.Fatalf("os.Lstat(%q): %v", danglingPath, err)
+	}
+	setStat := linux.Statx{
+		Mask:  linux.STATX_ATIME | linux.STATX_MTIME,
+		Atime: linux.StatxTimestamp{Sec: 1000},
+		Mtime: linux.StatxTimestamp{Sec: 2000},
+	}
+	if mask, ferr, err := symFD.SetStat(ctx, &setStat); err != nil || ferr != nil || mask != 0 {
+		t.Fatalf("symFD.SetStat() = (mask=%#x, ferr=%v, err=%v), want (0, nil, nil)", mask, ferr, err)
+	}
+	symAfter, err := os.Lstat(filepath.Join(dir, "dangling_sym_link"))
+	if err != nil {
+		t.Fatalf("os.Lstat(dangling_sym_link): %v", err)
+	}
+	if got := symAfter.ModTime().Unix(); got != 2000 {
+		t.Errorf("dangling_sym_link mtime = %d, want 2000", got)
+	}
+	replAfter, err := os.Lstat(danglingPath)
+	if err != nil {
+		t.Fatalf("os.Lstat(%q) after SetStat: %v", danglingPath, err)
+	}
+	if !replAfter.ModTime().Equal(replBefore.ModTime()) {
+		t.Errorf("replacement file mtime changed from %v to %v", replBefore.ModTime(), replAfter.ModTime())
+	}
+
+	// SetStat (utimensat) on a non-dangling symlink must update the symlink's
+	// timestamps without following the symlink to its target.
+	realTarget := filepath.Join(dir, "sym_real_target")
+	if err := os.WriteFile(realTarget, []byte("target-data"), 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q): %v", realTarget, err)
+	}
+	realBefore, err := os.Stat(realTarget)
+	if err != nil {
+		t.Fatalf("os.Stat(%q): %v", realTarget, err)
+	}
+	liveSymPath := filepath.Join(dir, "live_sym")
+	if err := os.Symlink(realTarget, liveSymPath); err != nil {
+		t.Fatalf("os.Symlink: %v", err)
+	}
+	liveSymIno, err := rootFD.Walk(ctx, "live_sym")
+	if err != nil {
+		t.Fatalf("Walk(live_sym): %v", err)
+	}
+	liveSymFD := client.NewFD(liveSymIno.ControlFD)
+	defer liveSymFD.Close(ctx, true)
+	if mask, ferr, err := liveSymFD.SetStat(ctx, &setStat); err != nil || ferr != nil || mask != 0 {
+		t.Fatalf("liveSymFD.SetStat() = (mask=%#x, ferr=%v, err=%v), want (0, nil, nil)", mask, ferr, err)
+	}
+	liveSymAfter, err := os.Lstat(liveSymPath)
+	if err != nil {
+		t.Fatalf("os.Lstat(%q): %v", liveSymPath, err)
+	}
+	if got := liveSymAfter.ModTime().Unix(); got != 2000 {
+		t.Errorf("live_sym mtime = %d, want 2000", got)
+	}
+	realAfter, err := os.Stat(realTarget)
+	if err != nil {
+		t.Fatalf("os.Stat(%q) after SetStat: %v", realTarget, err)
+	}
+	if !realAfter.ModTime().Equal(realBefore.ModTime()) {
+		t.Errorf("symlink target mtime changed from %v to %v", realBefore.ModTime(), realAfter.ModTime())
 	}
 }

@@ -862,6 +862,14 @@ paths.
 :     :                   :                      :                                                             : guarantee on the file    :
 :     :                   :                      :                                                             : node during this         :
 :     :                   :                      :                                                             : operation.               :
+| 35  | FLinkAt           | LinkAtReq            | LinkAtResp                                                  | FLinkAt is identical to  |
+:     :                   :                      :                                                             : LinkAt except the server :
+:     :                   :                      :                                                             : guarantees it links the  :
+:     :                   :                      :                                                             : target's underlying      :
+:     :                   :                      :                                                             : inode FD directly (safe  :
+:     :                   :                      :                                                             : on deleted nodes and     :
+:     :                   :                      :                                                             : immune to host-side path :
+:     :                   :                      :                                                             : replacement).            :
 
 ### Chunking
 

@@ -64,6 +64,9 @@ func (d *dentry) cacheNewChildLocked(child *dentry, name string) {
 		d.negativeChildren--
 	}
 	d.children[name] = child
+	if !d.inode.isSynthetic() {
+		d.inode.fs.removeEvictedAlias(d.inode.inoKey, name)
+	}
 }
 
 // Preconditions:
@@ -86,6 +89,7 @@ func (d *dentry) cacheNegativeLookupLocked(name string) {
 	}
 	d.children[name] = nil
 	d.negativeChildren++
+	d.inode.fs.removeEvictedAlias(d.inode.inoKey, name)
 
 	if !d.negativeChildrenCache.isInited() {
 		// Initializing cache with all negative children name at the first time

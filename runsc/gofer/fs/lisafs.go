@@ -133,6 +133,7 @@ func ConnectionOpts(readonly bool) lisafs.ConnectionOpts {
 		SetAttrOnDeleted:  true,
 		AllocateOnDeleted: true,
 		OpenOnDeleted:     true,
+		LinkOnDeleted:     true,
 	}
 }
 
@@ -245,6 +246,7 @@ func (i *connectionImpl) SupportedMessages() []lisafs.MID {
 		lisafs.Accept,
 		lisafs.ConnectWithCreds,
 		lisafs.RenameAt2,
+		lisafs.FLinkAt,
 	}
 	if i.config.CanSetGroups {
 		msgs = append(msgs, lisafs.ConnectWithGroups)
@@ -329,27 +331,6 @@ func (fd *controlFDLisa) getWritableFD() (int, error) {
 	return writableFD, nil
 }
 
-// getParentFD opens the parent directory while the server excludes renames.
-//
-// +checklocksread:fd.ControlFD.conn.server.renameMu
-func (fd *controlFDLisa) getParentFD() (int, string, error) {
-	filePath := fd.Node().FilePath()
-	if filePath == "/" {
-		log.Warningf("getParentFD() call on the root")
-		return -1, "", unix.EINVAL
-	}
-	// As a defense-in-depth measure, do not follow symlinks in the parent's path
-	// to prevent attackers from redirecting the parent to a different location.
-	// Unlike openat(2), openat2(2) fails with EINVAL when O_PATH is combined
-	// with flags other than O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW, so
-	// openFlags (which has O_NOCTTY) can't be used here.
-	parent, err := unix.Openat2(unix.AT_FDCWD, path.Dir(filePath), &unix.OpenHow{
-		Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW,
-		Resolve: unix.RESOLVE_NO_SYMLINKS,
-	})
-	return parent, path.Base(filePath), err
-}
-
 // FD implements lisafs.ControlFDImpl.FD.
 func (fd *controlFDLisa) FD() *lisafs.ControlFD {
 	if fd == nil {
@@ -432,15 +413,11 @@ func (fd *controlFDLisa) SetStat(stat lisafs.SetStatReq) (failureMask uint32, fa
 		}
 
 		if fd.IsSymlink() {
-			// utimensat operates different that other syscalls. To operate on a
-			// symlink it *requires* AT_SYMLINK_NOFOLLOW with dirFD and a non-empty
-			// name. We need the parent FD.
-			parent, symlinkName, err := fd.getParentFD()
-			if err == nil {
-				err = fsutil.Utimensat(parent, symlinkName, utimes, unix.AT_SYMLINK_NOFOLLOW)
-				unix.Close(parent)
-			}
-			if err != nil {
+			// Symlinks use O_PATH host FDs, but utimensat(2) rejects O_PATH FDs
+			// given without a pathname. Use the control FD's magic link so
+			// utimensat resolves directly to the symlink inode without following
+			// its target or touching any replaced host path.
+			if err := fsutil.Utimensat(int(procSelfFD.FD()), strconv.Itoa(fd.hostFD), utimes, 0); err != nil {
 				failureMask |= (stat.Mask & (unix.STATX_ATIME | unix.STATX_MTIME))
 				failureErr = err
 			}
@@ -874,16 +851,12 @@ func (fd *controlFDLisa) Link(dir lisafs.ControlFDImpl, name string) (*lisafs.Co
 	// Using linkat(targetFD, "", newdirfd, name, AT_EMPTY_PATH) requires
 	// CAP_DAC_READ_SEARCH in the *root* userns. The gofer process has
 	// CAP_DAC_READ_SEARCH in its own userns. But sometimes the gofer may be
-	// running in a different userns. So we can't use AT_EMPTY_PATH. Fallback
-	// to using olddirfd to call linkat(2).
-	oldDirFD, oldName, err := fd.getParentFD()
-	if err != nil {
-		return nil, lisafs.Statx{}, err
-	}
+	// running in a different userns. So we can't use AT_EMPTY_PATH. Link the
+	// target's magic link instead, which resolves to the target itself even
+	// when the target is a symlink, and preserves the source inode's identity
+	// even if the host replaces or unlinks the original path.
 	dirFD := dir.(*controlFDLisa)
-	err = unix.Linkat(oldDirFD, oldName, dirFD.hostFD, name, 0)
-	_ = unix.Close(oldDirFD)
-	if err != nil {
+	if err := unix.Linkat(int(procSelfFD.FD()), strconv.Itoa(fd.hostFD), dirFD.hostFD, name, unix.AT_SYMLINK_FOLLOW); err != nil {
 		return nil, lisafs.Statx{}, err
 	}
 	cu := cleanup.Make(func() {
@@ -894,15 +867,17 @@ func (fd *controlFDLisa) Link(dir lisafs.ControlFDImpl, name string) (*lisafs.Co
 	})
 	defer cu.Clean()
 
-	linkFD, err := tryOpen(func(flags int) (int, error) {
-		return unix.Openat(dirFD.hostFD, name, flags, 0)
-	})
+	// Dup fd.hostFD rather than re-opening name by path so the new ControlFD
+	// is guaranteed to reference the exact linked inode (and preserves
+	// DeviceGofer O_PATH open mode) without any post-Linkat TOCTOU race.
+	linkFD, err := unix.Dup(fd.hostFD)
 	if err != nil {
 		return nil, lisafs.Statx{}, err
 	}
 
 	linkStat, err := fstatTo(linkFD)
 	if err != nil {
+		_ = unix.Close(linkFD)
 		return nil, lisafs.Statx{}, err
 	}
 	cu.Release()

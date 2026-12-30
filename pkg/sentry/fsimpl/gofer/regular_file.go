@@ -633,7 +633,7 @@ func regularFileSeekLocked(ctx context.Context, d *dentry, fdOffset, offset int6
 	case linux.SEEK_END, linux.SEEK_DATA, linux.SEEK_HOLE:
 		// Ensure file size is up to date.
 		if !d.inode.cachedMetadataAuthoritative() {
-			if err := d.inode.updateMetadata(ctx); err != nil {
+			if err := d.updateMetadata(ctx); err != nil {
 				return 0, err
 			}
 		}

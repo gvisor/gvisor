@@ -126,7 +126,7 @@ func (d *dentry) openHandle(ctx context.Context, read, write, trunc bool) (handl
 	}
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.openHandle(ctx, flags)
+		return it.openHandle(ctx, flags, d)
 	case *directfsInode:
 		return it.openHandle(flags)
 	default:
@@ -181,18 +181,15 @@ func (i *inode) closeHostFDs() {
 // is optional. If it is not provided, an appropriate FD should be chosen to
 // stat the remote file.
 //
-// Preconditions:
-//   - !d.isSynthetic().
-//   - i.metadataMu is locked.
+// Precondition: !d.inode.isSynthetic().
 //
-// +checklocks:i.metadataMu
-func (i *inode) updateMetadataLocked(ctx context.Context, h handle) error {
+// +checklocks:d.inode.metadataMu
+func (d *dentry) updateMetadataLocked(ctx context.Context, h handle) error {
 	// Need checklocksforce below because checklocks has no way of knowing that
-	// i.impl.(*dentryImpl).dentry == d. It can't know that the right metadataMu
-	// is already locked.
-	switch it := i.impl.(type) {
+	// d.inode.impl shares d.inode.metadataMu.
+	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.updateMetadataLocked(ctx, h) // +checklocksforce: acquired by precondition.
+		return it.updateMetadataLocked(ctx, h, d) // +checklocksforce: acquired by precondition.
 	case *directfsInode:
 		return it.updateMetadataLocked(h) // +checklocksforce: acquired by precondition.
 	default:
@@ -216,7 +213,9 @@ func (d *dentry) prepareSetStat(ctx context.Context, stat *linux.Statx) error {
 func (d *dentry) chmod(ctx context.Context, mode uint16) error {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return chmod(ctx, it.controlFD, mode)
+		return it.withControlFD(d, controlFDInode, true /* retryOnEINVAL */, func(cfd lisafs.ClientFD) error {
+			return chmod(ctx, cfd, mode)
+		})
 	case *directfsInode:
 		return it.chmod(mode)
 	default:
@@ -225,12 +224,25 @@ func (d *dentry) chmod(ctx context.Context, mode uint16) error {
 }
 
 // Preconditions:
-//   - !d.isSynthetic().
+//   - !d.inode.isSynthetic().
 //   - i.handleMu is locked.
 func (d *dentry) setStatLocked(ctx context.Context, stat *linux.Statx) (uint32, error, error) {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.controlFD.SetStat(ctx, stat)
+		var (
+			failureMask uint32
+			failureErr  error
+		)
+		mode := controlFDInode
+		if d.inode.isSymlink() {
+			mode = controlFDLink
+		}
+		err := it.withControlFD(d, mode, true /* retryOnEINVAL */, func(cfd lisafs.ClientFD) error {
+			var rpcErr error
+			failureMask, failureErr, rpcErr = cfd.SetStat(ctx, stat)
+			return rpcErr
+		})
+		return failureMask, failureErr, err
 	case *directfsInode:
 		failureMask, failureErr := it.setStatLocked(stat)
 		return failureMask, failureErr, nil
@@ -252,13 +264,36 @@ func (i *inode) destroyImpl(ctx context.Context, d *dentry) {
 	}
 }
 
+func (d *dentry) destroyDentryImpl(ctx context.Context) {
+	switch it := d.inode.impl.(type) {
+	case *lisafsInode:
+		it.destroyDentry(ctx, d)
+	case *directfsInode, nil:
+	default:
+		panic("unknown inode implementation")
+	}
+}
+
+func (i *inode) isRestored() bool {
+	switch it := i.impl.(type) {
+	case *lisafsInode:
+		return it.hasControlFD()
+	case *directfsInode:
+		return it.controlFD >= 0
+	case nil:
+		return true
+	default:
+		panic("unknown inode implementation")
+	}
+}
+
 // Postcondition: Caller must do dentry caching appropriately.
 //
 // +checklocksread:d.opMu
 func (d *dentry) getRemoteChild(ctx context.Context, name string) (*dentry, error) {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.getRemoteChild(ctx, name)
+		return it.getRemoteChild(ctx, name, d)
 	case *directfsInode:
 		return it.getHostChild(name)
 	default:
@@ -288,13 +323,23 @@ func (i *inode) getRemoteChildAndWalkPathLocked(ctx context.Context, rp resolvin
 	}
 }
 
-// Precondition: !d.isSynthetic().
+// Precondition: !d.inode.isSynthetic().
 //
 // +checklocksread:d.inode.fs.renameMu
 func (d *dentry) listXattrImpl(ctx context.Context, size uint64) ([]string, error) {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.controlFD.ListXattr(ctx, size)
+		var xattrs []string
+		mode := controlFDInode
+		if d.inode.isSymlink() || d.inode.isSocket() {
+			mode = controlFDPath
+		}
+		err := it.withControlFD(d, mode, true /* retryOnEINVAL */, func(cfd lisafs.ClientFD) error {
+			var rpcErr error
+			xattrs, rpcErr = cfd.ListXattr(ctx, size)
+			return rpcErr
+		})
+		return xattrs, err
 	case *directfsInode:
 		return it.listXattr(ctx, size, d)
 	default:
@@ -302,13 +347,23 @@ func (d *dentry) listXattrImpl(ctx context.Context, size uint64) ([]string, erro
 	}
 }
 
-// Precondition: !d.isSynthetic().
+// Precondition: !d.inode.isSynthetic().
 //
 // +checklocksread:d.inode.fs.renameMu
 func (d *dentry) getXattrImpl(ctx context.Context, opts *vfs.GetXattrOptions) (string, error) {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.controlFD.GetXattr(ctx, opts.Name, opts.Size)
+		var val string
+		mode := controlFDInode
+		if d.inode.isSymlink() || d.inode.isSocket() {
+			mode = controlFDPath
+		}
+		err := it.withControlFD(d, mode, true /* retryOnEINVAL */, func(cfd lisafs.ClientFD) error {
+			var rpcErr error
+			val, rpcErr = cfd.GetXattr(ctx, opts.Name, opts.Size)
+			return rpcErr
+		})
+		return val, err
 	case *directfsInode:
 		return it.getXattr(ctx, opts.Name, opts.Size, d)
 	default:
@@ -316,13 +371,19 @@ func (d *dentry) getXattrImpl(ctx context.Context, opts *vfs.GetXattrOptions) (s
 	}
 }
 
-// Precondition: !d.isSynthetic().
+// Precondition: !d.inode.isSynthetic().
 //
 // +checklocksread:d.inode.fs.renameMu
 func (d *dentry) setXattrImpl(ctx context.Context, opts *vfs.SetXattrOptions) error {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.controlFD.SetXattr(ctx, opts.Name, opts.Value, opts.Flags)
+		mode := controlFDInode
+		if d.inode.isSymlink() || d.inode.isSocket() {
+			mode = controlFDPath
+		}
+		return it.withControlFD(d, mode, true /* retryOnEINVAL */, func(cfd lisafs.ClientFD) error {
+			return cfd.SetXattr(ctx, opts.Name, opts.Value, opts.Flags)
+		})
 	case *directfsInode:
 		return it.setXattr(ctx, opts, d)
 	default:
@@ -330,13 +391,19 @@ func (d *dentry) setXattrImpl(ctx context.Context, opts *vfs.SetXattrOptions) er
 	}
 }
 
-// Precondition: !d.isSynthetic().
+// Precondition: !d.inode.isSynthetic().
 //
 // +checklocksread:d.inode.fs.renameMu
 func (d *dentry) removeXattrImpl(ctx context.Context, name string) error {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.controlFD.RemoveXattr(ctx, name)
+		mode := controlFDInode
+		if d.inode.isSymlink() || d.inode.isSocket() {
+			mode = controlFDPath
+		}
+		return it.withControlFD(d, mode, true /* retryOnEINVAL */, func(cfd lisafs.ClientFD) error {
+			return cfd.RemoveXattr(ctx, name)
+		})
 	case *directfsInode:
 		return it.removeXattr(ctx, name, d)
 	default:
@@ -350,7 +417,7 @@ func (d *dentry) removeXattrImpl(ctx context.Context, name string) error {
 func (d *dentry) mknod(ctx context.Context, name string, creds *auth.Credentials, opts *vfs.MknodOptions) (*dentry, error) {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.mknod(ctx, name, creds, opts)
+		return it.mknod(ctx, name, creds, opts, d)
 	case *directfsInode:
 		return it.mknod(ctx, name, creds, opts, d)
 	default:
@@ -365,7 +432,7 @@ func (d *dentry) mknod(ctx context.Context, name string, creds *auth.Credentials
 func (d *dentry) link(ctx context.Context, target *dentry, name string) (*dentry, error) {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.link(ctx, target.inode.impl.(*lisafsInode), name)
+		return it.link(ctx, target, name, d)
 	case *directfsInode:
 		return it.link(target, name, d)
 	default:
@@ -377,7 +444,7 @@ func (d *dentry) link(ctx context.Context, target *dentry, name string) (*dentry
 func (d *dentry) mkdir(ctx context.Context, name string, mode linux.FileMode, uid auth.KUID, gid auth.KGID, createDentry bool) (*dentry, error) {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.mkdir(ctx, name, mode, uid, gid, createDentry)
+		return it.mkdir(ctx, name, mode, uid, gid, createDentry, d)
 	case *directfsInode:
 		return it.mkdir(name, mode, uid, gid, createDentry, d)
 	default:
@@ -389,7 +456,7 @@ func (d *dentry) mkdir(ctx context.Context, name string, mode linux.FileMode, ui
 func (d *dentry) symlink(ctx context.Context, name, target string, creds *auth.Credentials) (*dentry, error) {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.symlink(ctx, name, target, creds)
+		return it.symlink(ctx, name, target, creds, d)
 	case *directfsInode:
 		return it.symlink(name, target, creds, d)
 	default:
@@ -401,7 +468,7 @@ func (d *dentry) symlink(ctx context.Context, name, target string, creds *auth.C
 func (d *dentry) openCreate(ctx context.Context, name string, accessFlags uint32, mode linux.FileMode, uid auth.KUID, gid auth.KGID, createDentry bool) (*dentry, handle, error) {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.openCreate(ctx, name, accessFlags, mode, uid, gid, createDentry)
+		return it.openCreate(ctx, name, accessFlags, mode, uid, gid, createDentry, d)
 	case *directfsInode:
 		return it.openCreate(name, accessFlags, mode, uid, gid, createDentry, d)
 	default:
@@ -475,7 +542,13 @@ func (d *dentry) connect(ctx context.Context, sockType linux.SockType) (int, err
 	}
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.controlFD.Connect(ctx, sockType, euid, egid, groups)
+		var fd int
+		err := it.withControlFD(d, controlFDPath, false /* retryOnEINVAL */, func(cfd lisafs.ClientFD) error {
+			var rpcErr error
+			fd, rpcErr = cfd.Connect(ctx, sockType, euid, egid, groups)
+			return rpcErr
+		})
+		return fd, err
 	case *directfsInode:
 		return it.connect(ctx, sockType, euid, egid, groups, d)
 	default:
@@ -483,11 +556,17 @@ func (d *dentry) connect(ctx context.Context, sockType linux.SockType) (int, err
 	}
 }
 
-// Precondition: !d.isSynthetic().
-func (i *inode) readlinkImpl(ctx context.Context) (string, error) {
-	switch it := i.impl.(type) {
+// Precondition: !d.inode.isSynthetic().
+func (d *dentry) readlinkImpl(ctx context.Context) (string, error) {
+	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.controlFD.ReadLinkAt(ctx)
+		var target string
+		err := it.withControlFD(d, controlFDInode, true /* retryOnEINVAL */, func(cfd lisafs.ClientFD) error {
+			var rpcErr error
+			target, rpcErr = cfd.ReadLinkAt(ctx)
+			return rpcErr
+		})
+		return target, err
 	case *directfsInode:
 		return it.readlink()
 	default:
@@ -495,11 +574,12 @@ func (i *inode) readlinkImpl(ctx context.Context) (string, error) {
 	}
 }
 
-// Precondition: !d.isSynthetic().
-func (i *inode) unlink(ctx context.Context, name string, flags uint32) error {
-	switch it := i.impl.(type) {
+// Precondition: !d.inode.isSynthetic().
+func (d *dentry) unlink(ctx context.Context, name string, flags uint32) error {
+	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.controlFD.UnlinkAt(ctx, name, flags)
+		cfd := d.lisafsControlFD()
+		return cfd.UnlinkAt(ctx, name, flags)
 	case *directfsInode:
 		return unix.Unlinkat(it.controlFD, name, int(flags))
 	default:
@@ -507,11 +587,12 @@ func (i *inode) unlink(ctx context.Context, name string, flags uint32) error {
 	}
 }
 
-// Precondition: !d.isSynthetic().
-func (i *inode) rename(ctx context.Context, oldName string, newParent *dentry, newName string, flags uint32) error {
-	switch it := i.impl.(type) {
+// Precondition: !d.inode.isSynthetic().
+func (d *dentry) rename(ctx context.Context, oldName string, newParent *dentry, newName string, flags uint32) error {
+	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.controlFD.RenameAt(ctx, oldName, newParent.inode.impl.(*lisafsInode).controlFD.ID(), newName, flags)
+		cfd := d.lisafsControlFD()
+		return cfd.RenameAt(ctx, oldName, newParent.controlFD, newName, flags)
 	case *directfsInode:
 		return fsutil.RenameAt2(it.controlFD, oldName, newParent.inode.impl.(*directfsInode).controlFD, newName, flags)
 	default:
@@ -520,10 +601,10 @@ func (i *inode) rename(ctx context.Context, oldName string, newParent *dentry, n
 }
 
 // Precondition: !d.isSynthetic().
-func (i *inode) statfs(ctx context.Context) (linux.Statfs, error) {
-	switch it := i.impl.(type) {
+func (d *dentry) statfs(ctx context.Context) (linux.Statfs, error) {
+	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		return it.statfs(ctx)
+		return it.statfs(ctx, d)
 	case *directfsInode:
 		return it.statfs()
 	default:
@@ -557,14 +638,14 @@ func (fs *filesystem) restoreRoot(ctx context.Context, opts *vfs.CompleteRestore
 func (d *dentry) restoreFile(ctx context.Context, opts *vfs.CompleteRestoreOptions) error {
 	switch it := d.inode.impl.(type) {
 	case *lisafsInode:
-		// With inode sharing, we may have multiple references to the same inode.
-		// There is a possibility we try to restore the same inode multiple times.
-		// If we already have a controlFD, we don't need to do anything.
-		if it.controlFD.Ok() {
+		if d.controlFD.Ok() {
 			return nil
 		}
-		controlFD := d.parent.Load().inode.impl.(*lisafsInode).controlFD
+		controlFD := d.parent.Load().lisafsControlFD()
 		if _, ok := it.fs.savedHostBoundSockets[d.inode]; ok {
+			if it.hasControlFD() {
+				return vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).restoreFile: host-bound socket inode already restored", genericDebugPathname(it.fs, d), it.fs.iopts.UniqueID)}
+			}
 			inode, err := d.rebindHostSocket(ctx, controlFD)
 			if err != nil {
 				return err

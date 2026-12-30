@@ -85,6 +85,7 @@ var handlers = [...]RPCHandler{
 	ConnectWithCreds:  ConnectWithCredsHandler,
 	RenameAt2:         RenameAt2Handler,
 	ConnectWithGroups: ConnectWithGroupsHandler,
+	FLinkAt:           FLinkAtHandler,
 }
 
 // ErrorHandler handles Error message.
@@ -166,7 +167,7 @@ func MountHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, 
 			ControlFD: c.publishFD(mountPointFD),
 			Stat:      mountPointStat,
 		},
-		SupportedMs:    c.impl.SupportedMessages(),
+		SupportedMs:    c.supportedMessages(),
 		MaxMessageSize: primitive.Uint32(c.maxMessageSize),
 	}
 	respPayloadLen := uint32(resp.SizeBytes())
@@ -975,7 +976,7 @@ func LinkAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32,
 		// tree. So locking fd first and targetFD later should not lead to cycles.
 		targetFD.node.opMu.RLock()
 		defer targetFD.node.opMu.RUnlock()
-		if targetFD.node.isDeleted() {
+		if targetFD.node.isDeleted() && !c.opts.LinkOnDeleted {
 			return unix.EINVAL
 		}
 		link, linkStat, err = targetFD.impl.Link(fd.impl, name)
@@ -992,6 +993,18 @@ func LinkAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32,
 	respLen := uint32(resp.SizeBytes())
 	resp.MarshalUnsafe(comm.PayloadBuf(respLen))
 	return respLen, nil
+}
+
+// FLinkAtHandler handles the FLinkAt RPC, which requires the server to link by
+// underlying inode FD (LinkOnDeleted).
+//
+// +checklocksexclude:c.fdsMu
+// +checklocksexclude:c.server.renameMu
+func FLinkAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, error) {
+	if !c.opts.LinkOnDeleted {
+		return 0, unix.EOPNOTSUPP
+	}
+	return LinkAtHandler(c, comm, payloadLen)
 }
 
 // FStatFSHandler handles the FStatFS RPC.

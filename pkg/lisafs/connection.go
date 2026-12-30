@@ -134,6 +134,9 @@ func (s *Server) CreateConnection(sock *unet.Socket, mountPath string, opts Conn
 	supportedMs := impl.SupportedMessages()
 	c.supported = make([]bool, slices.Max(supportedMs)+1)
 	for _, m := range supportedMs {
+		if m == FLinkAt && !opts.LinkOnDeleted {
+			continue
+		}
 		c.supported[m] = true
 	}
 
@@ -148,6 +151,16 @@ func (s *Server) CreateConnection(sock *unet.Socket, mountPath string, opts Conn
 // Impl returns the connection implementation.
 func (c *Connection) Impl() ConnectionImpl {
 	return c.impl
+}
+
+func (c *Connection) supportedMessages() []MID {
+	var msgs []MID
+	for m, ok := range c.supported {
+		if ok {
+			msgs = append(msgs, MID(m))
+		}
+	}
+	return msgs
 }
 
 // Run defines the lifecycle of a connection.

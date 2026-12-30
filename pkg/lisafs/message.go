@@ -183,6 +183,11 @@ const (
 	// ConnectWithGroups is analogous to connect(2) but it asks the server to
 	// connect with the provided effective uid/gid and supplementary groups.
 	ConnectWithGroups MID = 34
+
+	// FLinkAt is identical to LinkAt on the wire (using LinkAtReq and
+	// LinkAtResp), except the server guarantees it links by underlying inode FD
+	// (safe on deleted nodes and immune to host-side path replacement).
+	FLinkAt MID = 35
 )
 
 const (
