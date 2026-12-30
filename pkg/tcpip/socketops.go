@@ -15,6 +15,8 @@
 package tcpip
 
 import (
+	"fmt"
+
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -525,6 +527,19 @@ func (so *SocketOptions) SetReceiveOriginalDstAddress(v bool) {
 	storeAtomicBool(&so.receiveOriginalDstAddress, v)
 }
 
+// RecvErrorEnabled returns the value of the option for netProto: IP_RECVERR or
+// IPV6_RECVERR.
+func (so *SocketOptions) RecvErrorEnabled(netProto NetworkProtocolNumber) bool {
+	switch netProto {
+	case ipv4ProtocolNumber:
+		return so.GetIPv4RecvError()
+	case ipv6ProtocolNumber:
+		return so.GetIPv6RecvError()
+	default:
+		panic(fmt.Sprintf("unhandled network protocol number = %d", netProto))
+	}
+}
+
 // GetIPv4RecvError gets value for IP_RECVERR option.
 func (so *SocketOptions) GetIPv4RecvError() bool {
 	return so.ipv4RecvErrEnabled.Load() != 0
@@ -553,6 +568,16 @@ func (so *SocketOptions) SetIPv6RecvError(v bool) {
 	if !v {
 		so.pruneErrQueue()
 	}
+}
+
+// DisableRecvError clears IP_RECVERR and IPV6_RECVERR, and drops all queued
+// errors.
+//
+// +checklocksexclude:so.errQueueMu
+func (so *SocketOptions) DisableRecvError() {
+	storeAtomicBool(&so.ipv4RecvErrEnabled, false)
+	storeAtomicBool(&so.ipv6RecvErrEnabled, false)
+	so.pruneErrQueue()
 }
 
 // GetLastError gets value for SO_ERROR option.
@@ -663,6 +688,13 @@ func (l *LocalSockError) Info() uint32 {
 	return l.info
 }
 
+// The network protocols of queued errors. These are the EtherType values that
+// the header package exports, but that package imports this one.
+const (
+	ipv4ProtocolNumber NetworkProtocolNumber = 0x0800
+	ipv6ProtocolNumber NetworkProtocolNumber = 0x86dd
+)
+
 // SockError represents a queue entry in the per-socket error queue.
 //
 // +stateify savable
@@ -684,13 +716,25 @@ type SockError struct {
 	NetProto NetworkProtocolNumber
 }
 
-// pruneErrQueue resets the queue.
+func (e *SockError) releasePayload() {
+	if payload := e.Payload; payload != nil {
+		payload.Release()
+	}
+}
+
+// pruneErrQueue empties the queue and releases the payloads of its errors.
 //
 // +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) pruneErrQueue() {
+	// Detach the queue, because errors can still arrive if only one of the two
+	// options was disabled.
+	var pruned sockErrorList
 	so.errQueueMu.Lock()
-	so.errQueue.Reset()
+	pruned.PushBackList(&so.errQueue)
 	so.errQueueMu.Unlock()
+	for err := pruned.Front(); err != nil; err = err.Next() {
+		err.releasePayload()
+	}
 }
 
 // DequeueErr dequeues a socket extended error from the error queue and returns
@@ -718,14 +762,21 @@ func (so *SocketOptions) PeekErr() *SockError {
 	return so.errQueue.Front()
 }
 
-// QueueErr inserts the error at the back of the error queue.
-//
-// Preconditions: so.GetIPv4RecvError() or so.GetIPv6RecvError() is true.
+// QueueErr inserts the error at the back of the error queue. It drops the
+// error if the option for err.NetProto, IP_RECVERR or IPV6_RECVERR, is
+// disabled.
 //
 // +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) QueueErr(err *SockError) {
 	so.errQueueMu.Lock()
 	defer so.errQueueMu.Unlock()
+	// The option can be disabled after the caller checked it. It is cleared
+	// before the queue is pruned, so an error that passes this check is pruned
+	// too.
+	if !so.RecvErrorEnabled(err.NetProto) {
+		err.releasePayload()
+		return
+	}
 	so.errQueue.PushBack(err)
 }
 

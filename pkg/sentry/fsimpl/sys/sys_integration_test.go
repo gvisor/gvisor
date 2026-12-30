@@ -45,10 +45,7 @@ const (
 )
 
 func tryNewTestSystem(t *testing.T, idata *sys.InternalData) (*testutil.System, error) {
-	k, err := testutil.Boot()
-	if err != nil {
-		t.Fatalf("Failed to create test kernel: %v", err)
-	}
+	k := testutil.BootWithoutTasks(t)
 	ctx := k.SupervisorContext()
 	creds := auth.CredentialsFromContext(ctx)
 	k.VFS().MustRegisterFilesystemType(sys.Name, sys.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{

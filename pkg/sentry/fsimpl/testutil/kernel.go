@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -26,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/memutil"
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs" // Required by Kernel.Init.
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -48,8 +50,8 @@ var (
 	platformDevicePathFlag = flag.String("platform_device_path", "", "path to a platform-specific device file (e.g. /dev/kvm for KVM platform). If unset, will use a sane platform-specific default.")
 )
 
-// Boot initializes a new bare bones kernel for test.
-func Boot() (*kernel.Kernel, error) {
+// newKernel returns an initialized kernel without a global init.
+func newKernel() (*kernel.Kernel, error) {
 	cpuid.Initialize()
 
 	if err := usage.Init(); err != nil {
@@ -118,6 +120,16 @@ func Boot() (*kernel.Kernel, error) {
 		AllowUserList:  true,
 	})
 
+	return k, nil
+}
+
+// Boot initializes a new bare bones kernel for test. The tasks of CreateTask
+// never exit, so the kernel cannot be released.
+func Boot() (*kernel.Kernel, error) {
+	k, err := newKernel()
+	if err != nil {
+		return nil, err
+	}
 	ls, err := limits.NewLinuxLimitSet()
 	if err != nil {
 		return nil, err
@@ -126,6 +138,24 @@ func Boot() (*kernel.Kernel, error) {
 	k.TestOnlySetGlobalInit(tg)
 
 	return k, nil
+}
+
+// BootWithoutTasks boots a kernel for a test that creates no tasks, and releases
+// it when the test ends. The kernel has no global init.
+func BootWithoutTasks(t testing.TB) *kernel.Kernel {
+	t.Helper()
+	k, err := newKernel()
+	if err != nil {
+		t.Fatalf("newKernel() failed: %v", err)
+	}
+	hostFS, err := host.NewFilesystem(k.VFS())
+	if err != nil {
+		t.Fatalf("host.NewFilesystem() failed: %v", err)
+	}
+	defer hostFS.DecRef(k.SupervisorContext())
+	k.SetHostMount(k.VFS().NewDisconnectedMount(hostFS, nil, &vfs.MountOptions{Internal: true}))
+	t.Cleanup(k.Release)
+	return k
 }
 
 // CreateTask creates a new bare bones task for tests.
