@@ -105,9 +105,7 @@ func (fs *filesystem) getDirectfsRootDentry(ctx context.Context, rootHostFD int,
 
 // directfsInode is a host inode implementation. It represents a inode
 // backed by a host file descriptor. All operations are directly performed on
-// the host. A gofer is only involved for path-based syscalls on sockets and
-// for xattr syscalls on sockets and symlinks, which reject their O_PATH
-// control FDs.
+// the host. A gofer is only involved for path-based syscalls on sockets.
 //
 // +stateify savable
 type directfsInode struct {
@@ -118,9 +116,8 @@ type directfsInode struct {
 	controlFD int
 
 	// controlFDLisa is a lisafs control FD on this dentry.
-	// This is used to fallback to using lisafs RPCs in the following cases:
-	// * For path-based syscalls (like connect(2) and bind(2)) on sockets.
-	// * For xattr syscalls on sockets and symlinks.
+	// This is used to fall back to lisafs RPCs for path-based syscalls
+	// (like connect(2) and bind(2)) on sockets.
 	//
 	// For the root dentry, controlFDLisa is always set and is immutable.
 	// Otherwise, controlFDLisa is protected by dentry.handleMu and is
@@ -573,17 +570,7 @@ var xattrBufPool = sync.Pool{
 	},
 }
 
-// +checklocksread:d.inode.fs.renameMu
-func (i *directfsInode) getXattr(ctx context.Context, name string, size uint64, d *dentry) (string, error) {
-	if ftype := d.inode.fileType(); ftype == linux.S_IFSOCK || ftype == linux.S_IFLNK {
-		// Sockets and symlinks use O_PATH control FDs. However, fgetxattr(2) fails
-		// with EBADF for O_PATH FDs. Fallback to lisafs.
-		if err := i.ensureLisafsControlFD(ctx, d); err != nil {
-			return "", err
-		}
-		return i.controlFDLisa.GetXattr(ctx, name, size)
-	}
-
+func (i *directfsInode) getXattr(name string, size uint64) (string, error) {
 	// getxattr(2) called with size 0 should return the attribute size. As a
 	// result, we need to return the entire attribute here so that the sentry
 	// can return the correct value.
@@ -600,30 +587,11 @@ func (i *directfsInode) getXattr(ctx context.Context, name string, size uint64, 
 	return string(data[:sz]), nil
 }
 
-// +checklocksread:d.inode.fs.renameMu
-func (i *directfsInode) setXattr(ctx context.Context, opts *vfs.SetXattrOptions, d *dentry) error {
-	if ftype := d.inode.fileType(); ftype == linux.S_IFSOCK || ftype == linux.S_IFLNK {
-		// Sockets and symlinks use O_PATH control FDs. However, fsetxattr(2) fails
-		// with EBADF for O_PATH FDs. Fallback to lisafs.
-		if err := i.ensureLisafsControlFD(ctx, d); err != nil {
-			return err
-		}
-		return i.controlFDLisa.SetXattr(ctx, opts.Name, opts.Value, opts.Flags)
-	}
+func (i *directfsInode) setXattr(opts *vfs.SetXattrOptions) error {
 	return unix.Fsetxattr(i.controlFD, opts.Name, []byte(opts.Value), int(opts.Flags))
 }
 
-// +checklocksread:d.inode.fs.renameMu
-func (i *directfsInode) listXattr(ctx context.Context, size uint64, d *dentry) ([]string, error) {
-	if ftype := d.inode.fileType(); ftype == linux.S_IFSOCK || ftype == linux.S_IFLNK {
-		// Sockets and symlinks use O_PATH control FDs. However, flistxattr(2) fails
-		// with EBADF for O_PATH FDs. Fallback to lisafs.
-		if err := i.ensureLisafsControlFD(ctx, d); err != nil {
-			return nil, err
-		}
-		return i.controlFDLisa.ListXattr(ctx, size)
-	}
-
+func (i *directfsInode) listXattr(size uint64) ([]string, error) {
 	// listxattr(2) called with size 0 should return the list size. As a result,
 	// we need to return the entire list here so that the sentry can return the
 	// correct value.
@@ -650,16 +618,7 @@ func (i *directfsInode) listXattr(ctx context.Context, size uint64, d *dentry) (
 	return names, nil
 }
 
-// +checklocksread:d.inode.fs.renameMu
-func (i *directfsInode) removeXattr(ctx context.Context, name string, d *dentry) error {
-	if ftype := d.inode.fileType(); ftype == linux.S_IFSOCK || ftype == linux.S_IFLNK {
-		// Sockets and symlinks use O_PATH control FDs. However, fremovexattr(2) fails
-		// with EBADF for O_PATH FDs. Fallback to lisafs.
-		if err := i.ensureLisafsControlFD(ctx, d); err != nil {
-			return err
-		}
-		return i.controlFDLisa.RemoveXattr(ctx, name)
-	}
+func (i *directfsInode) removeXattr(name string) error {
 	return unix.Fremovexattr(i.controlFD, name)
 }
 

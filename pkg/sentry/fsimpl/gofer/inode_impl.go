@@ -16,6 +16,7 @@ package gofer
 
 import (
 	"fmt"
+	"strings"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -288,57 +289,76 @@ func (i *inode) getRemoteChildAndWalkPathLocked(ctx context.Context, rp resolvin
 	}
 }
 
-// Precondition: !d.isSynthetic().
-//
-// +checklocksread:d.inode.fs.renameMu
-func (d *dentry) listXattrImpl(ctx context.Context, size uint64) ([]string, error) {
-	switch it := d.inode.impl.(type) {
+// xattrsUnsupported returns true if i is a socket or a symlink. These files
+// have O_PATH host control FDs, for which f*xattr(2) syscalls fail with EBADF.
+func (i *inode) xattrsUnsupported() bool {
+	ft := i.fileType()
+	return ft == linux.S_IFSOCK || ft == linux.S_IFLNK
+}
+
+// Precondition: !i.isSynthetic().
+func (i *inode) listXattrImpl(ctx context.Context, size uint64) ([]string, error) {
+	if i.xattrsUnsupported() {
+		return nil, nil
+	}
+	switch it := i.impl.(type) {
 	case *lisafsInode:
 		return it.controlFD.ListXattr(ctx, size)
 	case *directfsInode:
-		return it.listXattr(ctx, size, d)
+		return it.listXattr(size)
 	default:
 		panic("unknown inode implementation")
 	}
 }
 
-// Precondition: !d.isSynthetic().
-//
-// +checklocksread:d.inode.fs.renameMu
-func (d *dentry) getXattrImpl(ctx context.Context, opts *vfs.GetXattrOptions) (string, error) {
-	switch it := d.inode.impl.(type) {
+// Precondition: !i.isSynthetic().
+func (i *inode) getXattrImpl(ctx context.Context, opts *vfs.GetXattrOptions) (string, error) {
+	if i.xattrsUnsupported() {
+		// Match Linux errnos for security.* reads on files with no xattrs.
+		switch {
+		case opts.Name == linux.XATTR_SECURITY_PREFIX:
+			return "", unix.EINVAL
+		case strings.HasPrefix(opts.Name, linux.XATTR_SECURITY_PREFIX):
+			return "", unix.ENODATA
+		default:
+			return "", unix.EOPNOTSUPP
+		}
+	}
+	switch it := i.impl.(type) {
 	case *lisafsInode:
 		return it.controlFD.GetXattr(ctx, opts.Name, opts.Size)
 	case *directfsInode:
-		return it.getXattr(ctx, opts.Name, opts.Size, d)
+		return it.getXattr(opts.Name, opts.Size)
 	default:
 		panic("unknown inode implementation")
 	}
 }
 
-// Precondition: !d.isSynthetic().
-//
-// +checklocksread:d.inode.fs.renameMu
-func (d *dentry) setXattrImpl(ctx context.Context, opts *vfs.SetXattrOptions) error {
-	switch it := d.inode.impl.(type) {
+// Precondition: !i.isSynthetic().
+func (i *inode) setXattrImpl(ctx context.Context, opts *vfs.SetXattrOptions) error {
+	if i.xattrsUnsupported() {
+		return unix.EOPNOTSUPP
+	}
+	switch it := i.impl.(type) {
 	case *lisafsInode:
 		return it.controlFD.SetXattr(ctx, opts.Name, opts.Value, opts.Flags)
 	case *directfsInode:
-		return it.setXattr(ctx, opts, d)
+		return it.setXattr(opts)
 	default:
 		panic("unknown inode implementation")
 	}
 }
 
-// Precondition: !d.isSynthetic().
-//
-// +checklocksread:d.inode.fs.renameMu
-func (d *dentry) removeXattrImpl(ctx context.Context, name string) error {
-	switch it := d.inode.impl.(type) {
+// Precondition: !i.isSynthetic().
+func (i *inode) removeXattrImpl(ctx context.Context, name string) error {
+	if i.xattrsUnsupported() {
+		return unix.EOPNOTSUPP
+	}
+	switch it := i.impl.(type) {
 	case *lisafsInode:
 		return it.controlFD.RemoveXattr(ctx, name)
 	case *directfsInode:
-		return it.removeXattr(ctx, name, d)
+		return it.removeXattr(name)
 	default:
 		panic("unknown inode implementation")
 	}

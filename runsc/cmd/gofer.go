@@ -568,8 +568,15 @@ func (g *Gofer) connectionConfigs(spec *specs.Spec, root string) []connectionCon
 // serve serves the given lisafs connections until all of them are closed.
 func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionConfig, hostFS filter.HostFSAccess, udsCreateNarrowed bool, ruid int, euid int, rgid int, egid int, groups []int, canSetGroups bool) subcommands.ExitStatus {
 	// These are global fsgofer configurations.
+	hostUDS := conf.GetHostUDS()
+	if udsCreateNarrowed {
+		// Keep fsgofer's HostUDS create setting aligned with the seccomp
+		// filter, which omits udsCreateSyscalls when no connection can bind a
+		// host socket.
+		hostUDS &^= config.HostUDSCreate
+	}
 	fsgoferConf := &fsgofer.Config{
-		HostUDS:            conf.GetHostUDS(),
+		HostUDS:            hostUDS,
 		HostFifo:           conf.HostFifo,
 		CharDevicePolicy:   conf.CharacterDevicePolicy,
 		InodeNumbers:       conf.InodeNumbers,
@@ -581,6 +588,8 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 		Groups:             groups,
 		CanSetGroups:       canSetGroups,
 	}
+	roFsgoferConf := *fsgoferConf
+	roFsgoferConf.HostUDS &^= config.HostUDSCreate
 	narrowFsgoferConf := *fsgoferConf
 	narrowFsgoferConf.RejectDirOrSymlinkRoot = true
 	// The dev gofer connection exists to open host device files on behalf of
@@ -617,6 +626,8 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 			connConf := fsgoferConf
 			if cfg.devGofer {
 				connConf = &devGoferConf
+			} else if cfg.readonly {
+				connConf = &roFsgoferConf
 			} else if rejectDirOrSymlinkRoot(cfg, conf.DirectFS, hostFS, udsCreateNarrowed) {
 				connConf = &narrowFsgoferConf
 			}

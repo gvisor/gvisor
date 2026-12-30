@@ -2310,7 +2310,6 @@ func (d *dentry) setDeleted() {
 	d.deleted.Store(1)
 }
 
-// +checklocksread:d.inode.fs.renameMu
 func (d *dentry) listXattr(ctx context.Context, size uint64) ([]string, error) {
 	if d.inode.isSynthetic() {
 		return nil, nil
@@ -2322,7 +2321,7 @@ func (d *dentry) listXattr(ctx context.Context, size uint64) ([]string, error) {
 			return names, nil
 		}
 	}
-	names, err := d.listXattrImpl(ctx, size)
+	names, err := d.inode.listXattrImpl(ctx, size)
 	if err != nil {
 		return nil, err
 	}
@@ -2332,7 +2331,6 @@ func (d *dentry) listXattr(ctx context.Context, size uint64) ([]string, error) {
 	return names, nil
 }
 
-// +checklocksread:d.inode.fs.renameMu
 func (d *dentry) getXattr(ctx context.Context, creds *auth.Credentials, opts *vfs.GetXattrOptions) (string, error) {
 	if d.inode.isSynthetic() {
 		return "", linuxerr.ENODATA
@@ -2350,7 +2348,7 @@ func (d *dentry) getXattr(ctx context.Context, creds *auth.Credentials, opts *vf
 			return val, nil
 		}
 	}
-	val, err := d.getXattrImpl(ctx, opts)
+	val, err := d.inode.getXattrImpl(ctx, opts)
 	if err != nil {
 		if d.inode.cachedMetadataAuthoritative() && linuxerr.Equals(linuxerr.ENODATA, err) {
 			d.inode.xattrCache.addNegative(opts.Name)
@@ -2363,7 +2361,6 @@ func (d *dentry) getXattr(ctx context.Context, creds *auth.Credentials, opts *vf
 	return val, nil
 }
 
-// +checklocksread:d.inode.fs.renameMu
 func (d *dentry) setXattr(ctx context.Context, creds *auth.Credentials, opts *vfs.SetXattrOptions, mnt *vfs.Mount) error {
 	if err := mnt.CheckBeginWrite(); err != nil {
 		return err
@@ -2377,7 +2374,7 @@ func (d *dentry) setXattr(ctx context.Context, creds *auth.Credentials, opts *vf
 	if err := d.checkXattrPermissions(creds, opts.Name, vfs.MayWrite); err != nil {
 		return err
 	}
-	if err := d.setXattrImpl(ctx, opts); err != nil {
+	if err := d.inode.setXattrImpl(ctx, opts); err != nil {
 		return err
 	}
 	if d.inode.cachedMetadataAuthoritative() {
@@ -2386,7 +2383,6 @@ func (d *dentry) setXattr(ctx context.Context, creds *auth.Credentials, opts *vf
 	return nil
 }
 
-// +checklocksread:d.inode.fs.renameMu
 func (d *dentry) removeXattr(ctx context.Context, creds *auth.Credentials, name string, mnt *vfs.Mount) error {
 	if err := mnt.CheckBeginWrite(); err != nil {
 		return err
@@ -2400,7 +2396,7 @@ func (d *dentry) removeXattr(ctx context.Context, creds *auth.Credentials, name 
 	if err := d.checkXattrPermissions(creds, name, vfs.MayWrite); err != nil {
 		return err
 	}
-	if err := d.removeXattrImpl(ctx, name); err != nil {
+	if err := d.inode.removeXattrImpl(ctx, name); err != nil {
 		return err
 	}
 	if d.inode.cachedMetadataAuthoritative() {
@@ -2711,34 +2707,22 @@ func (fd *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions)
 
 // ListXattr implements vfs.FileDescriptionImpl.ListXattr.
 func (fd *fileDescription) ListXattr(ctx context.Context, size uint64) ([]string, error) {
-	d := fd.dentry()
-	d.inode.fs.renameMu.RLock()
-	defer d.inode.fs.renameMu.RUnlock()
-	return d.listXattr(ctx, size)
+	return fd.dentry().listXattr(ctx, size)
 }
 
 // GetXattr implements vfs.FileDescriptionImpl.GetXattr.
 func (fd *fileDescription) GetXattr(ctx context.Context, opts vfs.GetXattrOptions) (string, error) {
-	d := fd.dentry()
-	d.inode.fs.renameMu.RLock()
-	defer d.inode.fs.renameMu.RUnlock()
-	return d.getXattr(ctx, auth.CredentialsFromContext(ctx), &opts)
+	return fd.dentry().getXattr(ctx, auth.CredentialsFromContext(ctx), &opts)
 }
 
 // SetXattr implements vfs.FileDescriptionImpl.SetXattr.
 func (fd *fileDescription) SetXattr(ctx context.Context, opts vfs.SetXattrOptions) error {
-	d := fd.dentry()
-	d.inode.fs.renameMu.RLock()
-	defer d.inode.fs.renameMu.RUnlock()
-	return d.setXattr(ctx, auth.CredentialsFromContext(ctx), &opts, fd.vfsfd.Mount())
+	return fd.dentry().setXattr(ctx, auth.CredentialsFromContext(ctx), &opts, fd.vfsfd.Mount())
 }
 
 // RemoveXattr implements vfs.FileDescriptionImpl.RemoveXattr.
 func (fd *fileDescription) RemoveXattr(ctx context.Context, name string) error {
-	d := fd.dentry()
-	d.inode.fs.renameMu.RLock()
-	defer d.inode.fs.renameMu.RUnlock()
-	return d.removeXattr(ctx, auth.CredentialsFromContext(ctx), name, fd.vfsfd.Mount())
+	return fd.dentry().removeXattr(ctx, auth.CredentialsFromContext(ctx), name, fd.vfsfd.Mount())
 }
 
 // LockBSD implements vfs.FileDescriptionImpl.LockBSD.

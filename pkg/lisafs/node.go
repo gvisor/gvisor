@@ -198,9 +198,10 @@ func (n *Node) WithChildrenMu(fn func()) {
 	fn()
 }
 
-// FilePath returns the absolute path of the backing file. This is an expensive
-// operation. The returned path should be free of any intermediate symlinks
-// because all internal (non-leaf) nodes are directories.
+// FilePath returns the absolute path of the backing file according to the
+// server's cached node tree. This is an expensive operation. External renames
+// or symlink replacements can make the returned path resolve to a different
+// host file.
 //
 // Precondition:
 //   - server's rename mutex must be at least read locked. Calling handlers must
