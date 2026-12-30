@@ -54,4 +54,8 @@ message MemoryFileMetadataProto {
   repeated FileRangeProto unwaste_small = 6;
   repeated FileRangeProto unwaste_huge = 7;
   map<uint64, uint64> subreleased = 8;
+
+  // Version 2 stores the contents in an independent filestore snapshot.
+  // Version 1 stores page data in the checkpoint and leaves this unset.
+  bool content_external = 9;
 }

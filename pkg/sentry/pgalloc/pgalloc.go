@@ -405,7 +405,17 @@ type MemoryFileOpts struct {
 	// lseek(SEEK_DATA/SEEK_HOLE) to skip host holes, and will instead scan all
 	// possibly-committed pages directly.
 	DisableSeekData bool
+
+	// FilestoreIndex identifies a private file in the donated filestore FD order.
+	FilestoreIndex int
+
+	// RestoreExternal indicates that file is a private writable clone of an
+	// external checkpoint. The caller must call LoadFrom before using this file.
+	RestoreExternal bool
 }
+
+// FilestoreIndex returns the private file's position in the donated FD layout.
+func (f *MemoryFile) FilestoreIndex() int { return f.opts.FilestoreIndex }
 
 // DelayedEvictionType is the type of MemoryFileOpts.DelayedEviction.
 type DelayedEvictionType uint8
@@ -453,9 +463,11 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 		return nil, fmt.Errorf("invalid MemoryFileOpts.DelayedEviction: %v", opts.DelayedEviction)
 	}
 
-	// Truncate the file to 0 bytes first to ensure that it's empty.
-	if err := file.Truncate(0); err != nil {
-		return nil, err
+	// A fresh restore clone must survive until LoadFrom validates its metadata.
+	if !opts.RestoreExternal {
+		if err := file.Truncate(0); err != nil {
+			return nil, err
+		}
 	}
 	f := &MemoryFile{
 		opts: opts,

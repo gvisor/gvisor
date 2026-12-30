@@ -314,6 +314,9 @@ type Sandbox struct {
 	// Checkpointed will be true when the sandbox has been checkpointed.
 	Checkpointed bool `json:"checkpointed"`
 
+	// FilestoreReflink records whether the Sentry permits reflink ioctls.
+	FilestoreReflink bool `json:"filestoreReflink"`
+
 	// Restored will be true when the sandbox has been restored.
 	Restored bool `json:"restored"`
 
@@ -434,7 +437,8 @@ type Args struct {
 // sandbox.
 func New(conf *config.Config, args *Args) (*Sandbox, error) {
 	s := &Sandbox{
-		ID: args.ID,
+		FilestoreReflink: conf.FilestoreReflink == config.FilestoreReflinkEnabled,
+		ID:               args.ID,
 		CgroupJSON: cgroup.CgroupJSON{
 			Cgroup: args.Cgroup,
 		},
@@ -794,6 +798,12 @@ func (s *Sandbox) Restore(conf *config.Config, spec *specs.Spec, cid string, ima
 }
 
 func (s *Sandbox) setRestoreOpts(conf *config.Config, imagePath string, directIO DirectIO, opt *sentryapi.RestoreOpts) error {
+	if conf.FilestoreAdoptDir != "" {
+		if opt.SplitFSRestore || hasGCSOpts(imagePath) {
+			return fmt.Errorf("external filestores require a local, full checkpoint")
+		}
+		return s.setRestoreOptsForLocalCheckpointFiles(conf, imagePath, directIO, opt)
+	}
 	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-checkpoint-reads")
 	if err != nil {
 		return err
@@ -2295,6 +2305,15 @@ func (s *Sandbox) SignalProcessGroup(cid string, pgid int32, sig unix.Signal) er
 
 // CheckpointOpts contains the options for checkpointing a sandbox.
 type CheckpointOpts struct {
+	// FilestoreSnapshotDir is the directory to persist after capture.
+	FilestoreSnapshotDir string
+
+	// FilestoreSnapshotFiles are borrowed destinations, in donated FD order.
+	FilestoreSnapshotFiles []*os.File
+
+	// SaveStarted is called immediately before the save RPC is attempted.
+	SaveStarted func()
+
 	Compression               statefile.CompressionLevel
 	Resume                    bool
 	Direct                    bool
@@ -2329,6 +2348,9 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	bundles, err := fscheckpoint.ParseBundlesWithDefaultPrefix(opts.SplitFSCheckpointPaths, checkpointfiles.FSCheckpointDir)
 	if err != nil {
 		return fmt.Errorf("parsing filesystem checkpoint paths: %w", err)
+	}
+	if (opts.FilestoreSnapshotDir != "") != (len(opts.FilestoreSnapshotFiles) != 0) {
+		return fmt.Errorf("external filestore snapshots require both a directory and destination files")
 	}
 	if len(bundles) > 0 {
 		// Verify we are not using GCS/gofer.
@@ -2365,24 +2387,54 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		return err
 	}
 
+	if opts.FilestoreSnapshotDir != "" {
+		opt.NumFilestoreSnapshots = len(opts.FilestoreSnapshotFiles)
+		// Duplicate borrowed descriptors so FilePayload owns exactly its FDs.
+		for _, file := range opts.FilestoreSnapshotFiles {
+			dup, err := unix.FcntlInt(file.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+			if err != nil {
+				return err
+			}
+			opt.FilePayload.Files = append(opt.FilePayload.Files, os.NewFile(uintptr(dup), file.Name()))
+		}
+	}
+
 	if err := s.switchCPULimit(cpuPhaseApp, cpuPhaseLifecycle); err != nil {
 		log.Warningf("PERF: [Lifecycle CPU] Checkpoint will run under the application CPU limit: %v. This slows down gVisor checkpointing speed.", err)
 	}
-	if err := s.call(sentryapi.ContMgrCheckpoint, &opt, nil); err != nil {
-		// The application may still be running.
-		if err := s.applyAppCPULimit(cpuPhaseLifecycle); err != nil {
-			log.Warningf("[Lifecycle CPU] Cannot restore the application CPU limit after failed checkpoint: %v", err)
+	if opts.SaveStarted != nil {
+		opts.SaveStarted()
+	}
+	saveErr := s.call(sentryapi.ContMgrCheckpoint, &opt, nil)
+	// Resume normal CPU limits before persistence, including when the RPC
+	// fails and the application might still be running.
+	var limitErr error
+	if opts.Resume || saveErr != nil {
+		limitErr = s.applyAppCPULimit(cpuPhaseLifecycle)
+		if limitErr != nil {
+			log.Warningf("Cannot restore application CPU limit after checkpoint: %v", limitErr)
 		}
+	}
+	if saveErr != nil {
 		if opt.UseCheckpointGofer {
 			if target := getGCSURIFromImagePath(imagePath); target != "" {
-				return fmt.Errorf("checkpointing container %q to %s: %w", cid, target, err)
+				return fmt.Errorf("checkpointing container %q to %s: %w", cid, target, saveErr)
 			}
 		}
-		return fmt.Errorf("checkpointing container %q: %w", cid, err)
+		return fmt.Errorf("checkpointing container %q: %w", cid, saveErr)
+	}
+	if opts.FilestoreSnapshotDir != "" {
+		// The RPC has finished capture and resumed leave-running tasks. Sync
+		// all restore inputs before reporting success, including state/pages.
+		start := time.Now()
+		if err := persistCheckpoint(opt.FilePayload.Files, []string{imagePath, opts.FilestoreSnapshotDir}); err != nil {
+			return err
+		}
+		log.Debugf("Checkpoint post-resume persistence: %d ns", time.Since(start).Nanoseconds())
 	}
 	s.Checkpointed = true
 	if opts.Resume {
-		return s.applyAppCPULimit(cpuPhaseLifecycle)
+		return limitErr
 	}
 	if opts.SkipWaitForExit {
 		return nil
@@ -2393,7 +2445,49 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	return nil
 }
 
+// persistCheckpoint waits for the checkpoint's data and directory entries to
+// become durable. It borrows files and never removes recovery artifacts.
+func persistCheckpoint(files []*os.File, dirs []string) error {
+	for _, file := range files {
+		start := time.Now()
+		err := file.Sync()
+		log.Debugf("Checkpoint file fsync: name=%q duration_ns=%d", file.Name(), time.Since(start).Nanoseconds())
+		if err != nil {
+			return fmt.Errorf("sync checkpoint file %q: %w", file.Name(), err)
+		}
+	}
+	seen := make(map[string]bool)
+	for _, dir := range dirs {
+		dir, err := filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
+		for ; !seen[dir]; dir = filepath.Dir(dir) {
+			seen[dir] = true
+			f, err := os.Open(dir)
+			if err != nil {
+				return err
+			}
+			err = f.Sync()
+			closeErr := f.Close()
+			if err != nil {
+				return fmt.Errorf("sync checkpoint directory %q: %w", dir, err)
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Sandbox) setCheckpointOptsFiles(conf *config.Config, imagePath string, opts CheckpointOpts, bundles []fscheckpoint.Bundle, opt *controlapi.SaveOpts) error {
+	if opts.FilestoreSnapshotDir != "" {
+		if len(bundles) != 0 || hasGCSOpts(imagePath) {
+			return fmt.Errorf("external filestores require a local, full checkpoint")
+		}
+		return setCheckpointOptsFilesForLocalCheckpoint(conf, imagePath, opts, bundles, opt)
+	}
 	clientSockFile, err := s.maybeStartCheckpointGoferAndGetSocket(conf, s.CgroupJSON.Cgroup, imagePath, "-allow-checkpoint-writes")
 	if err != nil {
 		return err

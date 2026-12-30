@@ -10,6 +10,7 @@ go_library(
     srcs = [
         "container.go",
         "devices.go",
+        "filestore_snapshot.go",
         "gofer_to_host_rpc.go",
         "null_netns.go",
         "state_file.go",
@@ -57,6 +58,8 @@ go_test(
         "container_test.go",
         "devices_test.go",
         "fdparking_test.go",
+        "filestore_integration_test.go",
+        "filestore_snapshot_test.go",
         "fscheckpoint_cordon_test.go",
         "metric_server_test.go",
         "multi_container_save_restore_test.go",
