@@ -192,7 +192,7 @@ func (rfd *replicaFileDescription) Ioctl(ctx context.Context, io usermem.IO, sys
 		return 0, t.ThreadGroup().ReleaseControllingTTY(ctx, rfd.inode.t.replicaKTTY)
 	case linux.TIOCGPGRP:
 		// Get the foreground process group id.
-		pgid, err := t.ThreadGroup().ForegroundProcessGroupID(rfd.inode.t.replicaKTTY)
+		pgid, err := t.ThreadGroup().ForegroundProcessGroupID(rfd.inode.t.replicaKTTY, true /* requireCtty */)
 		if err != nil {
 			return 0, err
 		}

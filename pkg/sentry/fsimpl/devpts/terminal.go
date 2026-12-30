@@ -37,12 +37,8 @@ type Terminal struct {
 	// root is the rootInode for this devpts mount. It is immutable.
 	root *rootInode
 
-	// masterKTTY contains the controlling process of the master end of
-	// this terminal. This field is immutable.
-	masterKTTY *kernel.TTY
-
-	// replicaKTTY contains the controlling process of the replica end of this
-	// terminal. This field is immutable.
+	// replicaKTTY is the kernel TTY of the replica. Job control through the
+	// master and the replica uses it. It is immutable.
 	replicaKTTY *kernel.TTY
 }
 
