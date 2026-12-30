@@ -628,6 +628,52 @@ func TestParallelWriteRenameAndFuzzVerification(t *testing.T) {
 	}
 }
 
+func TestJournalOpResults(t *testing.T) {
+	w := buildJournalFuzzOps(7, 10, CapNamespace|CapRead|CapExtentWrite)
+	n := len(w.ops)
+	want := []Op{
+		{Kind: OpWriteFile, Path: "fuzz_anchor.txt"},
+		{Kind: OpFsync, Path: "fuzz_anchor.txt"},
+		{Kind: OpFsync, Path: "d0"},
+		{Kind: OpFsync, Path: "d1"},
+		{Kind: OpFsync, Path: ""},
+	}
+	if n-w.anchorStart != len(want) {
+		t.Fatalf("got %d durability operations, want %d", n-w.anchorStart, len(want))
+	}
+	for i, op := range w.ops[w.anchorStart:] {
+		if op.Kind != want[i].Kind || op.Path != want[i].Path {
+			t.Errorf("durability op %d = %s %q, want %s %q", i, op.Kind, op.Path, want[i].Kind, want[i].Path)
+		}
+	}
+	var res ExecResult
+	for i := range w.ops {
+		res.Results = append(res.Results, OpResult{Index: i})
+	}
+	res.Results[0].Errno = int(unix.ENOENT)
+	if err := res.checkOpResults(n, 0); err == nil {
+		t.Error("fixed workload accepted a failed operation")
+	}
+	if err := res.checkOpResults(n, w.anchorStart); err != nil {
+		t.Fatalf("random prefix error rejected: %v", err)
+	}
+	for i := w.anchorStart; i < n; i++ {
+		res.Results[i].Errno = int(unix.EIO)
+		if err := res.checkOpResults(n, w.anchorStart); err == nil {
+			t.Errorf("accepted failure of %s %q", w.ops[i].Kind, w.ops[i].Path)
+		}
+		res.Results[i].Errno = 0
+	}
+	res.Results[n-1].Index = n - 2
+	if err := res.checkOpResults(n, w.anchorStart); err == nil {
+		t.Error("accepted duplicate result index")
+	}
+	res.Results = res.Results[:n-1]
+	if err := res.checkOpResults(n, w.anchorStart); err == nil {
+		t.Error("accepted missing final fsync result")
+	}
+}
+
 func TestParallelFuzzErrno(t *testing.T) {
 	for _, tc := range []struct {
 		op      Op
@@ -839,5 +885,82 @@ func TestDiffSnapshotsPreservesEmptySparseExtents(t *testing.T) {
 		if diff := DiffSnapshots(gotHole, gotZero); diff == "" {
 			t.Fatalf("SnapshotDir + DiffSnapshots returned empty diff for 4 KiB hole vs 4 KiB written zeroes")
 		}
+	}
+}
+
+func TestCrashPredicatesValidateStates(t *testing.T) {
+	goodData := bytes.Repeat([]byte{0xBB}, 4096)
+	staleData := bytes.Repeat([]byte{0xAA}, 4096)
+	goodHash := sha256Hex(goodData)
+	staleHash := sha256Hex(staleData)
+
+	ordered := &orderedNewFilePred{
+		path:     "new.bin",
+		wantHash: goodHash,
+		wantSize: 4096,
+	}
+	// Absent, zero-length, and exact-hash states must pass.
+	if err := ordered.Check(&TreeSnapshot{Entries: map[string]EntrySnapshot{}}); err != nil {
+		t.Fatalf("absent file should satisfy orderedNewFilePred: %v", err)
+	}
+	if err := ordered.Check(&TreeSnapshot{Entries: map[string]EntrySnapshot{
+		"new.bin": {Type: "reg", Size: 0},
+	}}); err != nil {
+		t.Fatalf("zero-length file should satisfy orderedNewFilePred: %v", err)
+	}
+	if err := ordered.Check(&TreeSnapshot{Entries: map[string]EntrySnapshot{
+		"new.bin": {Type: "reg", Size: 4096, SHA256: goodHash},
+	}}); err != nil {
+		t.Fatalf("matching file should satisfy orderedNewFilePred: %v", err)
+	}
+	// Stale data with non-zero length must fail.
+	if err := ordered.Check(&TreeSnapshot{Entries: map[string]EntrySnapshot{
+		"new.bin": {Type: "reg", Size: 4096, SHA256: staleHash},
+	}}); err == nil {
+		t.Fatalf("stale data should fail orderedNewFilePred")
+	}
+}
+
+func TestAtomicRenameCrashPredicates(t *testing.T) {
+	steps := buildAtomicRenameScenario().Steps
+	cuts := []int{3, 7}
+	epochs := []int{1, 3}
+	v1 := EntrySnapshot{Type: "reg", SHA256: sha256Hex([]byte("must-survive-v1"))}
+	v2 := EntrySnapshot{Type: "reg", SHA256: sha256Hex([]byte("must-survive-v2"))}
+	for _, tc := range []struct {
+		name             string
+		pred             StatePredicate
+		allowV1, allowV2 bool
+	}{
+		{"prefix at first marker", prefixPredicate(steps, cuts, 3), true, false},
+		{"prefix between markers", prefixPredicate(steps, cuts, 5), true, true},
+		{"prefix at final marker", prefixPredicate(steps, cuts, 7), false, true},
+		{"first epoch mask 0", reorderedPredicate(steps, epochs, 1, 0), true, false},
+		{"first epoch mask 1", reorderedPredicate(steps, epochs, 1, 1), true, true},
+		{"final epoch mask 0", reorderedPredicate(steps, epochs, 3, 0), false, true},
+	} {
+		if tc.pred == nil {
+			t.Fatalf("%s: got nil predicate, want a durability check", tc.name)
+		}
+		for _, state := range []struct {
+			name    string
+			entries map[string]EntrySnapshot
+			allowed bool
+		}{
+			{"v1", map[string]EntrySnapshot{"durable.txt": v1}, tc.allowV1},
+			{"v2", map[string]EntrySnapshot{"durable.txt": v2}, tc.allowV2},
+			{"wrong type", map[string]EntrySnapshot{"durable.txt": {Type: "dir", SHA256: v2.SHA256}}, false},
+			{"missing", nil, false},
+			{"wrong hash", map[string]EntrySnapshot{"durable.txt": {Type: "reg", SHA256: "other"}}, false},
+		} {
+			err := tc.pred.Check(&TreeSnapshot{Entries: state.entries})
+			if (err == nil) != state.allowed {
+				t.Errorf("%s: Check(%s) = %v, want allowed = %t", tc.name, state.name, err, state.allowed)
+			}
+		}
+	}
+	leftover := &TreeSnapshot{Entries: map[string]EntrySnapshot{"durable.txt": v2, "tmp.txt": v2}}
+	if err := steps[1].RequiredAt.Check(leftover); err == nil {
+		t.Error("final rename check accepted v2 with tmp.txt still present")
 	}
 }
