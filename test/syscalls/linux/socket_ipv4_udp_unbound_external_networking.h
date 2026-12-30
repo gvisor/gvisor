@@ -15,6 +15,8 @@
 #ifndef GVISOR_TEST_SYSCALLS_LINUX_SOCKET_IPV4_UDP_UNBOUND_EXTERNAL_NETWORKING_H_
 #define GVISOR_TEST_SYSCALLS_LINUX_SOCKET_IPV4_UDP_UNBOUND_EXTERNAL_NETWORKING_H_
 
+#include <utility>
+
 #include "test/syscalls/linux/socket_ip_udp_unbound_external_networking.h"
 
 namespace gvisor {
@@ -27,16 +29,14 @@ class IPv4UDPUnboundExternalNetworkingSocketTest
  protected:
   void SetUp() override;
 
-  int lo_if_idx() const { return std::get<0>(lo_if_.value()); }
-  int eth_if_idx() const { return std::get<0>(eth_if_.value()); }
+  int lo_if_idx() const { return std::get<0>(lo_if_); }
+  int eth_if_idx() const { return std::get<0>(eth_if_); }
 
-  const sockaddr_in& lo_if_addr() const { return std::get<1>(lo_if_.value()); }
-  const sockaddr_in& eth_if_addr() const {
-    return std::get<1>(eth_if_.value());
-  }
+  const sockaddr_in& lo_if_addr() const { return std::get<1>(lo_if_); }
+  const sockaddr_in& eth_if_addr() const { return std::get<1>(eth_if_); }
 
  private:
-  std::optional<std::pair<int, sockaddr_in>> lo_if_, eth_if_;
+  std::pair<int, sockaddr_in> lo_if_, eth_if_;
 };
 
 }  // namespace testing

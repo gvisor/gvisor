@@ -58,6 +58,7 @@ var (
 	platformSupport    = flag.String("platform-support", "", "String passed to the test as GVISOR_PLATFORM_SUPPORT environment variable. Used to determine which syscall tests are expected to work with the current platform.")
 	network            = flag.String("network", "none", "network stack to run on (sandbox, host, none)")
 	limitPorts         = flag.Bool("limit-ephemeral-ports", false, "constrain the private network namespace's ephemeral port range for exhaustion tests")
+	udpNetwork         = flag.Bool("udp-network", false, "add an Ethernet interface to the private network namespace for broadcast and multicast tests")
 	useTmpfs           = flag.Bool("use-tmpfs", false, "mounts tmpfs for /tmp")
 	fusefs             = flag.Bool("fusefs", false, "mounts a fusefs for /tmp")
 	fileAccess         = flag.String("file-access", "exclusive", "mounts root in exclusive or shared mode")
@@ -133,6 +134,8 @@ func wrapInSetupContainer(cmd *exec.Cmd) {
 	args := []string{cmd.Path}
 	if *limitPorts {
 		args = append(args, "--limit-ephemeral-ports")
+	} else if *udpNetwork {
+		args = append(args, "--udp-network")
 	}
 	cmd.Args = append(args, cmd.Args...)
 }
@@ -914,6 +917,16 @@ func isWarning(line string) bool {
 		}
 
 	default:
+		if *udpNetwork {
+			switch {
+			// Root in the test's user namespace cannot raise the socket buffers
+			// above the host's limit.
+			case strings.Contains(line, "PERF: Failed to increase rcv buffer"):
+				return false
+			case strings.Contains(line, "PERF: Failed to increase snd buffer"):
+				return false
+			}
+		}
 		return true
 	}
 	return false
@@ -1033,7 +1046,7 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 	// Mark the root as writeable, as some tests attempt to
 	// write to the rootfs, and expect EACCES, not EROFS.
 	spec.Root.Readonly = false
-	if *limitPorts {
+	if *limitPorts || *udpNetwork {
 		// Join the namespace prepared by setup_container instead of creating
 		// another empty namespace when the sandbox starts.
 		spec.Linux = &specs.Linux{
@@ -1227,6 +1240,12 @@ func main() {
 	flag.Parse()
 	if flag.NArg() != 1 {
 		fatalf("test must be provided")
+	}
+	if *udpNetwork && *platform != "native" && *waitForPid != 0 {
+		// "runsc start" imports the interfaces, but it runs in another user
+		// namespace than "runsc create", so it cannot join the network
+		// namespace that "runsc create" ran in.
+		fatalf("--udp-network excludes --delay-for-debugger")
 	}
 	testBin := flag.Args()[0] // Only argument.
 
