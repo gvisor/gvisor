@@ -19,6 +19,7 @@
 #include <netinet/ip.h>
 #include <netinet/ip6.h>
 #include <netinet/ip_icmp.h>
+#include <netinet/tcp.h>
 #include <netinet/udp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -551,6 +552,9 @@ uint16_t UDPChecksum(struct iphdr iphdr, struct udphdr udphdr,
 // Compute the internet checksum of a UDPv6 header.
 uint16_t UDPChecksum(struct ip6_hdr iphdr, struct udphdr udphdr,
                      const char* payload, ssize_t payload_len);
+
+// Compute the internet checksum of a TCP segment without options and payload.
+uint16_t TCPChecksum(struct iphdr iphdr, struct tcphdr tcphdr);
 
 // Compute the internet checksum of an ICMP header.
 uint16_t ICMPChecksum(struct icmphdr icmphdr, const char* payload,

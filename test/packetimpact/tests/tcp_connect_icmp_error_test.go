@@ -96,6 +96,9 @@ func TestTCPConnectICMPError(t *testing.T) {
 
 	dut.PollOne(t, clientFD, unix.POLLHUP, time.Second)
 	<-done
+	if got := unix.Errno(dut.GetSockOptInt(t, clientFD, unix.SOL_SOCKET, unix.SO_ERROR)); got != 0 {
+		t.Errorf("got second SO_ERROR = %s, want 0", got)
+	}
 
 	conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck)})
 	// The DUT should reply with RST to our ACK as the state should have

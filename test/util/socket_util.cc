@@ -20,6 +20,7 @@
 #include <netinet/ip.h>
 #include <netinet/ip6.h>
 #include <netinet/ip_icmp.h>
+#include <netinet/tcp.h>
 #include <netinet/udp.h>
 #include <poll.h>
 #include <sys/select.h>
@@ -962,7 +963,8 @@ uint16_t IPChecksum(struct iphdr ip) {
   return Checksum(reinterpret_cast<uint16_t*>(&ip), sizeof(ip));
 }
 
-// The pseudo-header defined in RFC 768 for calculating the UDP checksum.
+// The pseudo-header defined in RFC 768 for calculating the UDP checksum. RFC
+// 9293 defines the same one for TCP.
 struct udp_pseudo_hdr {
   uint32_t srcip;
   uint32_t destip;
@@ -1021,6 +1023,23 @@ uint16_t UDPChecksum(struct ip6_hdr iphdr, struct udphdr udphdr,
   uint16_t csum = Checksum(reinterpret_cast<uint16_t*>(buf), buf_size);
   free(buf);
   return csum;
+}
+
+uint16_t TCPChecksum(struct iphdr iphdr, struct tcphdr tcphdr) {
+  struct {
+    struct udp_pseudo_hdr pseudo;
+    struct tcphdr tcp;
+  } segment = {
+      .pseudo =
+          {
+              .srcip = iphdr.saddr,
+              .destip = iphdr.daddr,
+              .protocol = IPPROTO_TCP,
+              .udplen = htons(sizeof(tcphdr)),
+          },
+      .tcp = tcphdr,
+  };
+  return Checksum(reinterpret_cast<uint16_t*>(&segment), sizeof(segment));
 }
 
 uint16_t ICMPChecksum(struct icmphdr icmphdr, const char* payload,

@@ -27,6 +27,7 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_icmp.h>
+#include <netinet/tcp.h>
 #include <netinet/udp.h>
 #include <poll.h>
 #include <sched.h>
@@ -134,6 +135,17 @@ ping_ip_pkt CreatePingIPPacket(const in_addr_t srcip, const in_addr_t dstip) {
 
   return pkt;
 }
+
+struct tcp_ip_pkt {
+  iphdr ip;
+  tcphdr tcp;
+};
+
+struct icmp_error_ip_pkt {
+  iphdr ip;
+  icmphdr icmp;
+  tcp_ip_pkt quoted;
+};
 
 struct pihdr {
   uint16_t pi_flags;
@@ -1040,6 +1052,138 @@ TEST_F(TuntapTest, TCPNonBlockingConnectFailsArpResolution) {
                       reinterpret_cast<const struct sockaddr*>(&connect_addr),
                       sizeof(connect_addr)),
               SyscallFailsWithErrno(EHOSTUNREACH));
+}
+
+// When a connection with a pending ICMP error times out, SO_ERROR returns the
+// ICMP error twice: as the error that ended the connection, which also sets
+// POLLERR, and as the pending error, which does not.
+TEST_F(TuntapTest, TCPTimeoutWithPendingICMPError) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+
+  // A save ends connections that do not use the loopback interface.
+  const DisableSave disable_save;
+
+  const auto& [tun, link] = ASSERT_NO_ERRNO_AND_VALUE(
+      OpenAndAttachTunTap(kTunName, kTapIPAddr, /*tap=*/false, /*no_pi=*/true));
+  const FileDescriptor client = ASSERT_NO_ERRNO_AND_VALUE(
+      Socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+  const sockaddr_in peer = {
+      .sin_family = AF_INET,
+      .sin_port = htons(42),
+      .sin_addr = {.s_addr = kTapPeerIPAddr},
+  };
+  ASSERT_THAT(connect(client.get(), AsSockAddr(&peer), sizeof(peer)),
+              SyscallFailsWithErrno(EINPROGRESS));
+
+  // Skip the other packets that the kernel sends when the interface comes up.
+  tcp_ip_pkt syn;
+  while (true) {
+    int n;
+    ASSERT_THAT(n = RetryEINTR(read)(tun.get(), &syn, sizeof(syn)),
+                SyscallSucceeds());
+    if (n == sizeof(syn) && syn.ip.version == 4 &&
+        syn.ip.protocol == IPPROTO_TCP) {
+      break;
+    }
+  }
+
+  tcp_ip_pkt syn_ack = {
+      .ip =
+          {
+              .ihl = sizeof(iphdr) / 4,
+              .version = 4,
+              .tot_len = htons(sizeof(syn_ack)),
+              .ttl = IPDEFTTL,
+              .protocol = IPPROTO_TCP,
+              .saddr = syn.ip.daddr,
+              .daddr = syn.ip.saddr,
+          },
+      .tcp =
+          {
+              .th_sport = syn.tcp.th_dport,
+              .th_dport = syn.tcp.th_sport,
+              .th_ack = htonl(ntohl(syn.tcp.th_seq) + 1),
+              .th_off = sizeof(tcphdr) / 4,
+              .th_flags = TH_SYN | TH_ACK,
+              .th_win = htons(kPageSize),
+          },
+  };
+  syn_ack.ip.check = IPChecksum(syn_ack.ip);
+  syn_ack.tcp.th_sum = TCPChecksum(syn_ack.ip, syn_ack.tcp);
+  ASSERT_THAT(write(tun.get(), &syn_ack, sizeof(syn_ack)),
+              SyscallSucceedsWithValue(sizeof(syn_ack)));
+
+  constexpr int kInfiniteTimeout = -1;
+  pollfd pfd = {
+      .fd = client.get(),
+      .events = POLLOUT,
+  };
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, /*nfds=*/1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
+  ASSERT_EQ(pfd.revents, POLLOUT);
+
+  // The error quotes the ACK that completed the handshake.
+  icmp_error_ip_pkt icmp_error = {
+      .ip =
+          {
+              .ihl = sizeof(iphdr) / 4,
+              .version = 4,
+              .tot_len = htons(sizeof(icmp_error)),
+              .ttl = IPDEFTTL,
+              .protocol = IPPROTO_ICMP,
+              .saddr = syn.ip.daddr,
+              .daddr = syn.ip.saddr,
+          },
+      .icmp =
+          {
+              .type = ICMP_DEST_UNREACH,
+              .code = ICMP_HOST_UNREACH,
+          },
+      .quoted =
+          {
+              .ip = syn.ip,
+              .tcp =
+                  {
+                      .th_sport = syn.tcp.th_sport,
+                      .th_dport = syn.tcp.th_dport,
+                      .th_seq = syn_ack.tcp.th_ack,
+                      .th_off = sizeof(tcphdr) / 4,
+                      .th_flags = TH_ACK,
+                  },
+          },
+  };
+  icmp_error.ip.check = IPChecksum(icmp_error.ip);
+  icmp_error.icmp.checksum = ICMPChecksum(
+      icmp_error.icmp, reinterpret_cast<const char*>(&icmp_error.quoted),
+      sizeof(icmp_error.quoted));
+  ASSERT_THAT(write(tun.get(), &icmp_error, sizeof(icmp_error)),
+              SyscallSucceedsWithValue(sizeof(icmp_error)));
+
+  // The peer does not acknowledge the data, so the connection times out.
+  constexpr int kUserTimeoutMillis = 1;
+  ASSERT_THAT(setsockopt(client.get(), IPPROTO_TCP, TCP_USER_TIMEOUT,
+                         &kUserTimeoutMillis, sizeof(kUserTimeoutMillis)),
+              SyscallSucceeds());
+  constexpr char kData = 'x';
+  ASSERT_THAT(send(client.get(), &kData, sizeof(kData), /*flags=*/0),
+              SyscallSucceedsWithValue(sizeof(kData)));
+  pfd.events = 0;
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, /*nfds=*/1, kInfiniteTimeout),
+              SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents, POLLHUP | POLLERR);
+
+  std::vector<int> errors;
+  for (int i = 0; i < 3; i++) {
+    int err;
+    socklen_t len = sizeof(err);
+    ASSERT_THAT(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &err, &len),
+                SyscallSucceeds());
+    errors.push_back(err);
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, /*nfds=*/1, /*timeout=*/0),
+                SyscallSucceedsWithValue(1));
+    EXPECT_EQ(pfd.revents, POLLHUP);
+  }
+  EXPECT_THAT(errors, ::testing::ElementsAre(EHOSTUNREACH, EHOSTUNREACH, 0));
 }
 
 // Write hang bug found by syskaller: b/155928773
