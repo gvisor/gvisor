@@ -764,13 +764,13 @@ paths.
 :     :                   :                      :                                                             : calling socket(2) and    :
 :     :                   :                      :                                                             : then bind(2) on that     :
 :     :                   :                      :                                                             : socket FD with a path.   :
-:     :                   :                      :                                                             : The path which is binded :
-:     :                   :                      :                                                             : to is the host path of   :
-:     :                   :                      :                                                             : the directory            :
-:     :                   :                      :                                                             : represented by the       :
+:     :                   :                      :                                                             : The socket is bound to   :
+:     :                   :                      :                                                             : BindAtReq.Name in the    :
+:     :                   :                      :                                                             : directory that the       :
 :     :                   :                      :                                                             : control FD               :
-:     :                   :                      :                                                             : BindAtReq.DirFD + ‘/’ +  :
-:     :                   :                      :                                                             : BindAtReq.Name. The      :
+:     :                   :                      :                                                             : BindAtReq.DirFD refers   :
+:     :                   :                      :                                                             : to, not to its host      :
+:     :                   :                      :                                                             : path. The                :
 :     :                   :                      :                                                             : socket FD is created     :
 :     :                   :                      :                                                             : using socket(AF\_UNIX,   :
 :     :                   :                      :                                                             : BindAtReq.sockType, 0).  :
