@@ -591,44 +591,94 @@ var udpBufPool = sync.Pool{
 	},
 }
 
-func spliceUDP(c1, c2 net.Conn, idleTimeout time.Duration) {
-	var (
-		mu           sync.Mutex
-		lastDeadline time.Time
-	)
-	refreshDeadlines := func(force bool) {
-		now := time.Now()
-		mu.Lock()
-		if !force && lastDeadline.Sub(now) >= idleTimeout/2 {
-			mu.Unlock()
-			return
-		}
-		deadline := now.Add(idleTimeout)
-		lastDeadline = deadline
-		mu.Unlock()
-		_ = c1.SetReadDeadline(deadline)
-		_ = c2.SetReadDeadline(deadline)
+// udpIdleTimer ends a UDP flow that had no datagram for timeout.
+type udpIdleTimer struct {
+	timeout time.Duration
+	// end ends the flow. It is called at most once.
+	end func()
+
+	mu sync.Mutex
+	// last is the time of the last datagram.
+	// +checklocks:mu
+	last time.Time
+	// ended is true if the flow ended or stop was called.
+	// +checklocks:mu
+	ended bool
+	// +checklocks:mu
+	timer *time.Timer
+}
+
+// newUDPIdleTimer returns a timer that calls end when datagram was not called for
+// timeout. The caller must call stop.
+func newUDPIdleTimer(timeout time.Duration, end func()) *udpIdleTimer {
+	t := &udpIdleTimer{timeout: timeout, end: end, last: time.Now()}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.timer = time.AfterFunc(timeout, t.expire)
+	return t
+}
+
+// datagram must be called for each datagram, before it is forwarded. If it returns
+// false, the flow has ended.
+func (t *udpIdleTimer) datagram() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.ended {
+		return false
 	}
-	refreshDeadlines(true)
+	t.last = time.Now()
+	return true
+}
+
+func (t *udpIdleTimer) expire() {
+	t.mu.Lock()
+	if t.ended {
+		t.mu.Unlock()
+		return
+	}
+	// There may have been a datagram since the timer was set.
+	if left := time.Until(t.last.Add(t.timeout)); left > 0 {
+		t.timer.Reset(left)
+		t.mu.Unlock()
+		return
+	}
+	t.ended = true
+	t.mu.Unlock()
+	t.end()
+}
+
+func (t *udpIdleTimer) stop() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ended = true
+	t.timer.Stop()
+}
+
+// spliceUDP copies datagrams in both directions until there was none in either
+// direction for idleTimeout.
+func spliceUDP(c1, c2 net.Conn, idleTimeout time.Duration) {
+	// This also ends calls of Read and Write in both directions.
+	closeBoth := func() {
+		_ = c1.Close()
+		_ = c2.Close()
+	}
+	idle := newUDPIdleTimer(idleTimeout, closeBoth)
+	defer idle.stop()
 
 	copyDatagrams := func(dst, src net.Conn) {
+		defer closeBoth()
 		bufPtr := udpBufPool.Get().(*[]byte)
 		defer udpBufPool.Put(bufPtr)
 		buf := *bufPtr
 		for {
 			nr, err := src.Read(buf)
-			if nr > 0 || err == nil {
-				refreshDeadlines(false)
-				if _, werr := dst.Write(buf[:nr]); werr != nil {
-					break
-				}
+			if err != nil || !idle.datagram() {
+				return
 			}
-			if err != nil {
-				break
+			if _, err := dst.Write(buf[:nr]); err != nil {
+				return
 			}
 		}
-		_ = dst.Close()
-		_ = src.Close()
 	}
 
 	done := make(chan struct{})
@@ -638,8 +688,6 @@ func spliceUDP(c1, c2 net.Conn, idleTimeout time.Duration) {
 	}()
 	copyDatagrams(c1, c2)
 	<-done
-	_ = c1.SetReadDeadline(time.Time{})
-	_ = c2.SetReadDeadline(time.Time{})
 }
 
 type closeWriter interface {

@@ -29,6 +29,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/subcommands"
@@ -1148,6 +1149,104 @@ func getSocketBroadcastOption(t *testing.T, conn net.Conn) int {
 		t.Fatalf("GetsockoptInt(SO_BROADCAST) failed: %v", sockErr)
 	}
 	return val
+}
+
+// TestSpliceUDPIdleTimeout checks that a flow ends exactly idleTimeout after its last
+// datagram.
+func TestSpliceUDPIdleTimeout(t *testing.T) {
+	const idleTimeout = 30 * time.Second
+	type datagram struct {
+		// after is the time since the previous datagram.
+		after      time.Duration
+		fromServer bool
+	}
+	for _, tc := range []struct {
+		name      string
+		datagrams []datagram
+	}{
+		{"none", nil},
+		{"one", []datagram{{0, false}}},
+		{"early", []datagram{{0, false}, {13 * time.Second, false}, {20 * time.Second, false}}},
+		{"early answers", []datagram{{0, false}, {13 * time.Second, true}, {20 * time.Second, true}}},
+		{"both directions", []datagram{{0, false}, {14 * time.Second, true}, {29 * time.Second, false}, {1 * time.Second, true}, {29 * time.Second, true}}},
+		{"just before the end", []datagram{{0, false}, {idleTimeout - 1, true}, {idleTimeout - 1, false}, {idleTimeout - 1, false}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sandbox, c1 := net.Pipe()
+				server, c2 := net.Pipe()
+				last := time.Now()
+				ended := make(chan time.Time, 1)
+				go func() {
+					spliceUDP(c1, c2, idleTimeout)
+					ended <- time.Now()
+				}()
+				for i, d := range tc.datagrams {
+					time.Sleep(d.after)
+					src, dst := sandbox, server
+					if d.fromServer {
+						src, dst = server, sandbox
+					}
+					last = time.Now()
+					go src.Write([]byte{byte(i)})
+					buf := make([]byte, 2)
+					if n, err := dst.Read(buf); n != 1 || buf[0] != byte(i) || err != nil {
+						t.Fatalf("datagram %d: Read() = %d, %v, data %v", i, n, err, buf[:n])
+					}
+				}
+				if got := (<-ended).Sub(last); got != idleTimeout {
+					t.Errorf("the flow ended %v after the last datagram, want %v", got, idleTimeout)
+				}
+			})
+		})
+	}
+}
+
+// TestSpliceUDPError checks that a flow ends in both directions as soon as one of them
+// has an error, and not only after the idle timeout.
+func TestSpliceUDPError(t *testing.T) {
+	for _, side := range []string{"sandbox", "server"} {
+		t.Run(side, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sandbox, c1 := net.Pipe()
+				server, c2 := net.Pipe()
+				defer sandbox.Close()
+				defer server.Close()
+				start := time.Now()
+				ended := make(chan struct{})
+				go func() {
+					spliceUDP(c1, c2, 30*time.Second)
+					close(ended)
+				}()
+				if side == "sandbox" {
+					sandbox.Close()
+				} else {
+					server.Close()
+				}
+				<-ended
+				if got := time.Since(start); got != 0 {
+					t.Errorf("the flow ended after %v, want at once", got)
+				}
+			})
+		})
+	}
+}
+
+// TestSpliceUDPIdleTimeoutBlockedWrite checks that a flow also ends if nobody reads the
+// datagrams of either direction.
+func TestSpliceUDPIdleTimeoutBlockedWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const idleTimeout = 30 * time.Second
+		sandbox, c1 := net.Pipe()
+		server, c2 := net.Pipe()
+		go sandbox.Write([]byte{1})
+		go server.Write([]byte{2})
+		start := time.Now()
+		spliceUDP(c1, c2, idleTimeout)
+		if got := time.Since(start); got != idleTimeout {
+			t.Errorf("the flow ended after %v, want %v", got, idleTimeout)
+		}
+	})
 }
 
 func TestOutboundUDPDialerDisablesBroadcast(t *testing.T) {
