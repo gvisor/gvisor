@@ -26,6 +26,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <string>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -400,6 +401,77 @@ TEST_F(RawHDRINCL, SendAndReceiveIPHdrIncl) {
                          reinterpret_cast<struct sockaddr*>(&src), &src_size),
                 SyscallFailsWithErrno(EAGAIN));
   }
+}
+
+// If a host reuses an IP ID while fragments of an older datagram are lost, the
+// receiver can join fragments of two datagrams. The UDP checksum is the only
+// thing that shows this, so the receiver must verify it after the reassembly.
+TEST_F(RawHDRINCL, DropFragmentsOfDifferentDatagrams) {
+  constexpr int kPayloadSize = 64;
+  // The fragments are split here. This must be a multiple of 8.
+  constexpr int kFirstSize = 32;
+
+  FileDescriptor udp =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+  ASSERT_THAT(bind(udp.get(), AsSockAddr(&addr_), sizeof(addr_)),
+              SyscallSucceeds());
+  struct sockaddr_in udp_addr = {};
+  socklen_t len = sizeof(udp_addr);
+  ASSERT_THAT(getsockname(udp.get(), AsSockAddr(&udp_addr), &len),
+              SyscallSucceeds());
+
+  // Returns a UDP header with a valid checksum, and a payload that has only c.
+  auto datagram = [&](char c) {
+    std::string payload(kPayloadSize, c);
+    struct iphdr ip = {};
+    ip.saddr = htonl(INADDR_LOOPBACK);
+    ip.daddr = htonl(INADDR_LOOPBACK);
+    struct udphdr header = {};
+    header.source = udp_addr.sin_port;
+    header.dest = udp_addr.sin_port;
+    header.len = htons(sizeof(header) + payload.size());
+    header.check = UDPChecksum(ip, header, payload.data(), payload.size());
+    return std::string(reinterpret_cast<char*>(&header), sizeof(header)) +
+           payload;
+  };
+  // Sends the first fragment of one datagram and the last fragment of another.
+  auto send_fragments = [&](uint16_t id, const std::string& first,
+                            const std::string& last) {
+    struct iphdr ip = LoopbackHeader();
+    ip.protocol = IPPROTO_UDP;
+    ip.saddr = htonl(INADDR_LOOPBACK);
+    ip.id = htons(id);
+    ip.frag_off = htons(IP_MF);
+    std::string packet = std::string(reinterpret_cast<char*>(&ip), sizeof(ip)) +
+                         first.substr(0, kFirstSize);
+    ASSERT_THAT(sendto(socket_, packet.data(), packet.size(), 0,
+                       AsSockAddr(&addr_), sizeof(addr_)),
+                SyscallSucceedsWithValue(packet.size()));
+    ip.frag_off = htons(kFirstSize / 8);
+    packet = std::string(reinterpret_cast<char*>(&ip), sizeof(ip)) +
+             last.substr(kFirstSize);
+    ASSERT_THAT(sendto(socket_, packet.data(), packet.size(), 0,
+                       AsSockAddr(&addr_), sizeof(addr_)),
+                SyscallSucceedsWithValue(packet.size()));
+  };
+  // Returns an empty string if nothing arrives.
+  auto receive = [&]() -> std::string {
+    char buf[2 * kPayloadSize];
+    PosixErrorOr<int> n =
+        RecvTimeout(udp.get(), buf, sizeof(buf), 5 /* timeout */);
+    return n.ok() ? std::string(buf, n.ValueOrDie()) : "";
+  };
+
+  const std::string a = datagram('A');
+  const std::string b = datagram('B');
+
+  ASSERT_NO_FATAL_FAILURE(send_fragments(1, a, a));
+  EXPECT_EQ(receive(), std::string(kPayloadSize, 'A'));
+
+  // The next datagram that arrives must be the valid one.
+  ASSERT_NO_FATAL_FAILURE(send_fragments(2, a, b));
+  ASSERT_NO_FATAL_FAILURE(send_fragments(3, b, b));
+  EXPECT_EQ(receive(), std::string(kPayloadSize, 'B'));
 }
 
 }  // namespace

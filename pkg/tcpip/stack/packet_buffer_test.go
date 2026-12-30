@@ -750,6 +750,60 @@ func TestCalculateTransportChecksumUnknownProtocol(t *testing.T) {
 	pk.CalculateTransportChecksum()
 }
 
+// TestCalculateTransportChecksumIPv4Fragment verifies that
+// CalculateTransportChecksum() does not change a fragment, because the checksum
+// covers all fragments.
+func TestCalculateTransportChecksumIPv4Fragment(t *testing.T) {
+	for _, protocol := range []struct {
+		name   string
+		number tcpip.TransportProtocolNumber
+	}{
+		{name: "TCP", number: header.TCPProtocolNumber},
+		{name: "UDP", number: header.UDPProtocolNumber},
+	} {
+		for _, fragment := range []struct {
+			name   string
+			flags  uint8
+			offset uint16
+		}{
+			{name: "first", flags: header.IPv4FlagMoreFragments, offset: 0},
+			{name: "middle", flags: header.IPv4FlagMoreFragments, offset: 64},
+			{name: "last", flags: 0, offset: 128},
+		} {
+			t.Run(protocol.name+"/"+fragment.name, func(t *testing.T) {
+				// The payload looks like a valid transport header. For example, the
+				// header length in a TCP header with only 0x55 bytes is 20 bytes. With an
+				// invalid header, CalculateTransportChecksum() never changes the packet.
+				packet := bytes.Repeat([]byte{0x55}, header.IPv4MinimumSize+64)
+				header.IPv4(packet).Encode(&header.IPv4Fields{
+					TotalLength:    uint16(len(packet)),
+					ID:             1,
+					Flags:          fragment.flags,
+					FragmentOffset: fragment.offset,
+					TTL:            64,
+					Protocol:       uint8(protocol.number),
+					SrcAddr:        netip.MustParseAddr("192.0.2.1"),
+					DstAddr:        netip.MustParseAddr("192.0.2.2"),
+				})
+				pk := NewPacketBuffer(PacketBufferOptions{Payload: buffer.MakeWithData(packet)})
+				defer pk.DecRef()
+				pk.NetworkProtocolNumber = header.IPv4ProtocolNumber
+				if _, ok := pk.NetworkHeader().Consume(header.IPv4MinimumSize); !ok {
+					t.Fatalf("NetworkHeader().Consume(%d) failed", header.IPv4MinimumSize)
+				}
+
+				pk.CalculateTransportChecksum()
+
+				view := pk.ToView()
+				defer view.Release()
+				if got := view.AsSlice(); !bytes.Equal(got, packet) {
+					t.Errorf("fragment changed:\ngot  %x\nwant %x", got, packet)
+				}
+			})
+		}
+	}
+}
+
 func TestCalculateTransportChecksumIPv6Extensions(t *testing.T) {
 	const extensionSize = 8
 	src := netip.AddrFrom16([16]byte{0x20, 1, 0xdb, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})

@@ -1137,6 +1137,12 @@ func (pk *PacketBuffer) CalculateTransportChecksum() {
 			return
 		}
 		netHdr = pk.Network()
+		if h, ok := netHdr.(header.IPv4); ok && (h.More() || h.FragmentOffset() != 0) {
+			// The checksum covers all fragments, and only the first fragment has a
+			// transport header. IPv6 fragments need no check here, because their
+			// TransportProtocol() is an extension header, not TCP or UDP.
+			return
+		}
 		transProto := netHdr.TransportProtocol()
 
 		var headerSize int

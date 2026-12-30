@@ -210,6 +210,12 @@ func (r *reassembler) process(first, last uint16, more bool, proto uint8, pkt *s
 	for i := 1; i < len(r.holes); i++ {
 		stack.MergeFragment(resPkt, r.holes[i].pkt)
 	}
+	// With RX checksum offload, RXChecksumValidated is set for each fragment, but
+	// the transport checksum covers the complete packet and cannot be verified for
+	// a fragment. Clear the flag so that the transport layer verifies the
+	// checksum. This detects, for example, fragments of different packets that have
+	// the same ID.
+	resPkt.RXChecksumValidated = false
 	return resPkt, r.proto, true /* done */, memConsumed, nil
 }
 
