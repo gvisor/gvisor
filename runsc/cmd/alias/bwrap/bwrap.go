@@ -123,19 +123,24 @@ func defaultMounts() []sandbox.Mount {
 
 // newMount creates a mount for the sandbox bindings.
 func (c *bwrapConfig) newMount(src, dst string, mountType sandbox.MountType, readOnly bool) (sandbox.Mount, error) {
+	// Check the source first: bubblewrap reports a missing source before it
+	// looks at the destination.
+	var absSrc string
+	if mountType == sandbox.MountTypeBind {
+		var err error
+		if absSrc, err = filepath.Abs(src); err != nil {
+			return sandbox.Mount{}, fmt.Errorf("bwrap: Can't get absolute path for source path %v: %v", src, err)
+		}
+		if _, err := os.Stat(src); err != nil {
+			return sandbox.Mount{}, fmt.Errorf("bwrap: Can't find source path %v: %w", absSrc, err)
+		}
+	}
 	if dst == "" {
 		return sandbox.Mount{}, fmt.Errorf("bwrap: destination path is empty")
 	}
 	dst = filepath.Clean(dst)
 	if mountType != sandbox.MountTypeBind {
 		return sandbox.Mount{Type: mountType, Destination: dst}, nil
-	}
-	absSrc, err := filepath.Abs(src)
-	if err != nil {
-		return sandbox.Mount{}, fmt.Errorf("bwrap: Can't get absolute path for source path %v: %v", src, err)
-	}
-	if _, err := os.Stat(src); err != nil {
-		return sandbox.Mount{}, fmt.Errorf("bwrap: Can't find source path %v: %v", absSrc, err)
 	}
 	m := sandbox.Mount{
 		Type:        sandbox.MountTypeBind,
