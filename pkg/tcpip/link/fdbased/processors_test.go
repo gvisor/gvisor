@@ -183,6 +183,8 @@ func TestDispatchMalformedIPv4(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer unix.Close(fds[0])
+			defer unix.Close(fds[1])
 
 			data := append(append([]byte(nil), test.ethHdr...), netHdr...)
 			if err := unix.Sendmsg(fds[1], data, nil, nil, 0); err != nil {
@@ -204,9 +206,10 @@ func TestDispatchMalformedIPv4(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer d.close()
 			defer d.release()
 			var m processorManager
-			m.start(1, false, sink)
+			m.start(1, false, sink, nil)
 			if ok, err := d.dispatch(&m); !ok || err != nil {
 				t.Fatalf("d.dispatch() = %v, %v", ok, err)
 			}
@@ -262,7 +265,7 @@ func BenchmarkReceiveProcessor(b *testing.B) {
 			}
 			sink := &fakeNetworkDispatcher{pkts: make([]*stack.PacketBuffer, 0, batch)}
 			var m processorManager
-			m.start(1, false, sink)
+			m.start(1, false, sink, nil)
 			var packets [batch]*stack.PacketBuffer
 			for i := range packets {
 				packets[i] = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(data)})
