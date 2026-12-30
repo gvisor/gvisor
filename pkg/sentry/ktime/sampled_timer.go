@@ -339,6 +339,10 @@ func (t *SampledTimer) tick() {
 // +checklocks:t.mu
 func (t *SampledTimer) resetKickerLocked(now Time) {
 	if t.setting.Enabled {
+		// A Reset that moves a pending timer to an earlier time can be lost, and
+		// the timer then expires at the old time. A stopped timer is not
+		// affected. See https://github.com/golang/go/issues/84559.
+		t.kicker.Stop()
 		// Clock.WallTimeUntil may return a negative value. This is fine;
 		// time.when treats negative Durations as 0.
 		t.kicker.Reset(t.clock.WallTimeUntil(t.setting.Next, now))
