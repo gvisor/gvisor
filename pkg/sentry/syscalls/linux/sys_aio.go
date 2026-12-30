@@ -325,9 +325,16 @@ func submitCallback(t *kernel.Task, id uint64, cb *linux.IOCallback, cbAddr host
 		eventFD.IncRef()
 	}
 
-	// Perform the request asynchronously.
+	// Perform requests on files that require it on the task goroutine: their
+	// result can depend on t, which can change or exit before an asynchronous
+	// callback runs.
 	fd.IncRef()
-	t.QueueAIO(getAIOCallback(t, fd, eventFD, cbAddr, cb, ioseq, aioCtx))
+	callback := getAIOCallback(t, fd, eventFD, cbAddr, cb, ioseq, aioCtx)
+	if fd.Options().SyncAIO {
+		callback(t)
+	} else {
+		t.QueueAIO(callback)
+	}
 	return nil
 }
 
@@ -360,6 +367,9 @@ func getAIOCallback(t *kernel.Task, fd, eventFD *vfs.FileDescription, cbAddr hos
 
 		// Update the result.
 		if err != nil {
+			// Requests are not interrupted: asynchronous requests run without a
+			// task, and synchronous requests are on files whose reads, writes
+			// and syncs do not block in a way that a signal can interrupt.
 			err = HandleIOError(ctx, ev.Result != 0 /* partial */, err, nil /* never interrupted */, "aio", fd)
 			if err != nil {
 				ev.Result = -int64(kernel.ExtractErrno(err, 0))

@@ -342,6 +342,9 @@ type WritableDynamicBytesSource interface {
 // If data additionally implements WritableDynamicBytesSource, writes are
 // dispatched to the implementer. The source data is not automatically modified.
 //
+// The contents can depend on the task that does the I/O, so Init sets
+// FileDescriptionOptions.SyncAIO.
+//
 // DynamicBytesFileDescriptionImpl.Init() must be called before first
 // use.
 //
@@ -363,8 +366,10 @@ func (fd *DynamicBytesFileDescriptionImpl) loadBuf(_ goContext.Context, p []byte
 	fd.buf.Write(p)
 }
 
-// Init must be called before first use.
+// Init must be called before first use, and before vfsfd is visible to other
+// goroutines.
 func (fd *DynamicBytesFileDescriptionImpl) Init(vfsfd *FileDescription, data DynamicBytesSource) {
+	vfsfd.opts.SyncAIO = true
 	fd.vfsfd = vfsfd
 	fd.data = data
 }
