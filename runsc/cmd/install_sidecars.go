@@ -22,10 +22,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -97,8 +97,24 @@ func verifySHA512(file, sumFile string) error {
 	return nil
 }
 
-// extractSidecars extracts `gvisor-bin/`.
-func extractSidecars(tarball, dir string) error {
+// writeFile is like root.WriteFile, but it copies the data from r and fails if
+// the file exists.
+func writeFile(root *os.Root, name string, r io.Reader) (err error) {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	_, err = io.Copy(f, r)
+	return err
+}
+
+var errMissingSidecars = errors.New("tarball lacks sidecars")
+
+// extractSidecars replaces dir with `gvisor-bin/` from tarball, an uncompressed
+// tar archive. If tarball does not have all sidecars, dir does not change.
+func extractSidecars(tarball io.Reader, dir string) (err error) {
+	const prefix = "gvisor-bin/"
 	parent := filepath.Dir(dir)
 	tmpDir := filepath.Join(parent, ".gvisor-bin.tmp")
 	oldDir := filepath.Join(parent, ".gvisor-bin.old")
@@ -112,49 +128,47 @@ func extractSidecars(tarball, dir string) error {
 		return fmt.Errorf("cannot create extraction directory: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
-	f, err := os.Open(tarball)
+	// Archive members must not be able to write outside of tmpDir.
+	root, err := os.OpenRoot(tmpDir)
 	if err != nil {
-		return fmt.Errorf("cannot open tarball: %w", err)
+		return fmt.Errorf("cannot open extraction directory: %w", err)
 	}
-	defer f.Close()
-	tr := tar.NewReader(bzip2.NewReader(f))
-	extracted := 0
+	defer func() { err = errors.Join(err, root.Close()) }()
+	tr := tar.NewReader(tarball)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("reading %q: %w", tarball, err)
+			return fmt.Errorf("reading tarball: %w", err)
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		name, ok := strings.CutPrefix(strings.TrimPrefix(path.Clean(hdr.Name), "/"), "gvisor-bin/")
-		if !ok || name == "" || strings.Contains(name, "/") {
+		// The tarball also has files that are not sidecars.
+		name, ok := strings.CutPrefix(strings.TrimPrefix(hdr.Name, "./"), prefix)
+		if !ok {
 			continue
 		}
-		dst, err := os.OpenFile(filepath.Join(tmpDir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0755)
-		if err != nil {
+		if err := writeFile(root, name, tr); err != nil {
 			return fmt.Errorf("extracting %q: %w", hdr.Name, err)
 		}
-		_, err = io.Copy(dst, tr)
-		if closeErr := dst.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			return fmt.Errorf("extracting %q: %w", hdr.Name, err)
-		}
-		extracted++
 	}
-	if extracted == 0 {
-		return fmt.Errorf("%q contains no gvisor-bin/ members", tarball)
+	var missing []string
+	for _, b := range gvisorbinaries.All {
+		if _, err := root.Stat(b.Name); errors.Is(err, fs.ErrNotExist) {
+			missing = append(missing, b.Name)
+		} else if err != nil {
+			return fmt.Errorf("checking extracted sidecar: %w", err)
+		}
+	}
+	if len(missing) != 0 {
+		return fmt.Errorf("%w in %s: %v", errMissingSidecars, prefix, missing)
 	}
 	// Swap the new directory into place.
-	if _, err := os.Stat(dir); err == nil {
-		if err := os.Rename(dir, oldDir); err != nil {
-			return fmt.Errorf("cannot move old sidecar directory aside: %w", err)
-		}
+	if err := os.Rename(dir, oldDir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("cannot move old sidecar directory aside: %w", err)
 	}
 	if err := os.Rename(tmpDir, dir); err != nil {
 		return fmt.Errorf("cannot move new sidecar directory into place: %w", err)
@@ -166,7 +180,7 @@ func extractSidecars(tarball, dir string) error {
 }
 
 // installSidecars ensures that all sidecar binaries are present.
-func (i *Install) installSidecars() error {
+func (i *Install) installSidecars() (err error) {
 	var missing []string
 	for _, b := range gvisorbinaries.All {
 		if _, err := b.Path(); err != nil {
@@ -211,8 +225,13 @@ func (i *Install) installSidecars() error {
 	if err := verifySHA512(tarball, sumFile); err != nil {
 		return err
 	}
-	if err := extractSidecars(tarball, dir); err != nil {
-		return err
+	f, err := os.Open(tarball)
+	if err != nil {
+		return fmt.Errorf("cannot open tarball: %w", err)
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	if err := extractSidecars(bzip2.NewReader(f), dir); err != nil {
+		return fmt.Errorf("extracting sidecar binaries from %s: %w", url, err)
 	}
 	log.Printf("Installed sidecar binaries from %s to %q. This is BEST-EFFORT FUNCTIONALITY which will STOP WORKING in a few weeks. Please see gvisor.dev/issue/13718", url, dir)
 	return nil
