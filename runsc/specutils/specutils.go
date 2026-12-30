@@ -24,7 +24,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -415,6 +414,12 @@ type ResolvedMount struct {
 	// NonDir is true if the gofer serves the mount and its target is not a
 	// directory.
 	NonDir bool `json:"nonDir,omitempty"`
+
+	// StagedPath is the path, in the root of the gofer, at which the gofer
+	// mounted the source, if that is outside the container root: the mount is
+	// staged, or it is in a staged mount. It is empty if the gofer mounted the
+	// source at the destination. The Sentry does not need it.
+	StagedPath string `json:"-"`
 }
 
 // ReadMounts reads the resolved mounts from a file.
@@ -1022,20 +1027,8 @@ func SafeSetupAndMount(src, dst, typ string, flags uint32, procPath string) erro
 		isDir = fi.IsDir()
 	}
 
-	if isDir {
-		// Create the destination directory.
-		if err := os.MkdirAll(dst, 0777); err != nil {
-			return fmt.Errorf("mkdir(%q) failed: %v", dst, err)
-		}
-	} else {
-		// Create the parent destination directory.
-		parent := path.Dir(dst)
-		if err := os.MkdirAll(parent, 0777); err != nil {
-			return fmt.Errorf("mkdir(%q) failed: %v", parent, err)
-		}
-		if err := CreateMountPointFile(dst); err != nil {
-			return err
-		}
+	if err := CreateMountPoint(dst, isDir); err != nil {
+		return err
 	}
 
 	// Do the mount.
@@ -1043,6 +1036,26 @@ func SafeSetupAndMount(src, dst, typ string, flags uint32, procPath string) erro
 		return fmt.Errorf("mount(%q, %q, %d) failed: %w", src, dst, flags, err)
 	}
 	return nil
+}
+
+// CreateMountPoint creates a mount point at dst, and its missing parent
+// directories. The mount point is a directory if isDir is true, and an empty
+// regular file otherwise.
+//
+// dst must not contain symlinks. CreateMountPoint does not check an existing dst
+// fully, so the caller must verify dst before it mounts on it.
+func CreateMountPoint(dst string, isDir bool) error {
+	if isDir {
+		if err := os.MkdirAll(dst, 0777); err != nil {
+			return fmt.Errorf("mkdir(%q) failed: %w", dst, err)
+		}
+		return nil
+	}
+	parent := filepath.Dir(dst)
+	if err := os.MkdirAll(parent, 0777); err != nil {
+		return fmt.Errorf("mkdir(%q) failed: %w", parent, err)
+	}
+	return CreateMountPointFile(dst)
 }
 
 // CreateMountPointFile creates an empty regular file at dst for a file mount
