@@ -16,6 +16,7 @@
 package proc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -55,6 +56,10 @@ var (
 	errRunscTimeout           = fmt.Errorf("runsc operation timed out: %w", context.DeadlineExceeded)
 	unmountRootfs             = mount.UnmountAll
 )
+
+// sandboxExitTimeout bounds how long to wait for the reaper to report the
+// sandbox exit after `runsc wait` failed for the root container.
+var sandboxExitTimeout = 5 * time.Second
 
 // Init represents an initial process for a container.
 type Init struct {
@@ -103,6 +108,10 @@ type Init struct {
 	ioDone         chan struct{}
 	ioCloseOnce    sync.Once
 	rootfsCleanup  utils.Cleanup
+
+	// Root is true if this is the sandbox's root container. Its pid is the
+	// sandbox process, which exits with the root container's exit status.
+	Root bool
 }
 
 // NewRunsc returns a new runsc instance for a process.
@@ -426,8 +435,12 @@ func (p *Init) start(ctx context.Context, restoreConf *extension.RestoreConfig) 
 	if !p.Sandbox {
 		cio = p.io
 	}
+	// Watch for the sandbox exit before starting the container, so that a
+	// container that exits right away is not missed.
+	sandboxExit, stopWatch := p.watchSandboxExit()
 	if restoreConf == nil {
 		if err := p.runtime.Start(ctx, p.id, cio); err != nil {
+			stopWatch()
 			return p.runtimeError(err, "OCI runtime start failed")
 		}
 	} else {
@@ -437,15 +450,26 @@ func (p *Init) start(ctx context.Context, restoreConf *extension.RestoreConfig) 
 			Direct:     restoreConf.Direct,
 			Background: restoreConf.Background,
 		}); err != nil {
+			stopWatch()
 			return p.runtimeError(err, "OCI runtime restore failed")
 		}
 	}
 	go func() {
+		defer stopWatch()
 		status, err := p.runtime.Wait(context.Background(), p.id)
 		if err != nil {
-			log.G(ctx).WithError(err).Errorf("Failed to wait for container %q", p.id)
-			p.KillAll(context.Background())
-			status = InternalErrorCode
+			if s, ok := p.sandboxExitStatus(sandboxExit); ok {
+				// The root container exited before `runsc wait` could connect
+				// to the sandbox, so runsc cannot report its status. The
+				// sandbox exits with the root container's status, and the
+				// shim reaped it, so use that.
+				log.G(ctx).WithError(err).Warnf("Failed to wait for container %q, using sandbox exit status %d", p.id, s)
+				status = s
+			} else {
+				log.G(ctx).WithError(err).Errorf("Failed to wait for container %q", p.id)
+				p.KillAll(context.Background())
+				status = InternalErrorCode
+			}
 		}
 		ExitCh <- Exit{
 			Timestamp: time.Now(),
@@ -457,6 +481,73 @@ func (p *Init) start(ctx context.Context, restoreConf *extension.RestoreConfig) 
 		go p.monitorGofer(ctx)
 	}
 	return nil
+}
+
+// watchSandboxExit returns a channel that receives the exit status of the
+// sandbox process once the reaper reports it, and a function to stop watching.
+// The channel is nil if p is not the root container.
+func (p *Init) watchSandboxExit() (<-chan int, func()) {
+	if !p.Root || p.Monitor == nil || p.pid <= 0 {
+		return nil, func() {}
+	}
+	events := p.Monitor.Subscribe()
+	exit := make(chan int, 1)
+	done := make(chan struct{})
+	go func() {
+		defer p.Monitor.Unsubscribe(events)
+		for {
+			select {
+			case e := <-events:
+				if e.Pid == p.pid {
+					exit <- e.Status
+					return
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	return exit, sync.OnceFunc(func() { close(done) })
+}
+
+// sandboxExitStatus returns the sandbox exit status from watchSandboxExit. It
+// waits for the reaper only if the sandbox process has already exited, so other
+// `runsc wait` failures are still handled right away.
+func (p *Init) sandboxExitStatus(exit <-chan int) (int, bool) {
+	if exit == nil {
+		return 0, false
+	}
+	select {
+	case s := <-exit:
+		return s, true
+	default:
+	}
+	if !processExited(p.pid) {
+		return 0, false
+	}
+	select {
+	case s := <-exit:
+		return s, true
+	case <-time.After(sandboxExitTimeout):
+		return 0, false
+	}
+}
+
+// processExited returns true if pid has exited, whether or not it has been
+// reaped yet.
+func processExited(pid int) bool {
+	stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	// The state follows the command name, which is in parentheses and may
+	// contain spaces.
+	i := bytes.LastIndexByte(stat, ')')
+	if i < 0 || i+2 >= len(stat) {
+		return false
+	}
+	state := stat[i+2]
+	return state == 'Z' || state == 'X'
 }
 
 // Restore restores the container from a snapshot.
