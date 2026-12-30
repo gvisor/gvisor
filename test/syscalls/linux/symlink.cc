@@ -24,10 +24,10 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/capability_util.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/file_time_util.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -350,8 +350,9 @@ TEST(SymlinkTest, FollowUpdatesATime) {
   struct stat st_before_follow;
   ASSERT_THAT(lstat(link.c_str(), &st_before_follow), SyscallSucceeds());
 
-  // Let the clock advance.
-  absl::SleepFor(absl::Seconds(1));
+  // Wait for the next second, because the test compares the atimes in seconds.
+  ASSERT_NO_ERRNO(WaitForFileTimeAfter(
+      GetAbsoluteTestTmpdir(), absl::FromTimeT(st_before_follow.st_atime + 1)));
 
   // Open the file via the symlink.
   int fd;

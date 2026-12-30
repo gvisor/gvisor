@@ -45,6 +45,7 @@
 #include "test/util/save_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
+#include "test/util/time_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -603,7 +604,7 @@ TEST(SemaphoreTest, SemCtlIpcStat) {
   AutoCapability cap(CAP_IPC_OWNER, false);
   const uid_t kUid = getuid();
   const gid_t kGid = getgid();
-  time_t start_time = time(nullptr);
+  const time_t create_time = CoarseTime();
 
   AutoSem sem(semget(IPC_PRIVATE, 10, 0600 | IPC_CREAT));
   ASSERT_THAT(sem.get(), SyscallSucceeds());
@@ -619,16 +620,15 @@ TEST(SemaphoreTest, SemCtlIpcStat) {
   EXPECT_EQ(ds.sem_perm.mode, 0600);
   // Last semop time is not set on creation.
   EXPECT_EQ(ds.sem_otime, 0);
-  EXPECT_GE(ds.sem_ctime, start_time);
+  EXPECT_GE(ds.sem_ctime, create_time);
   EXPECT_EQ(ds.sem_nsems, 10);
 
-  // The timestamps only have a resolution of seconds; slow down so we actually
-  // see the timestamps change.
-  absl::SleepFor(absl::Seconds(1));
+  // The timestamps only have a resolution of seconds; wait for the next second
+  // so we actually see the timestamps change.
+  const time_t last_ctime = ds.sem_ctime;
+  const time_t set_time = WaitForCoarseTimeAfter(last_ctime);
 
   // Set semid_ds structure of the set.
-  auto last_ctime = ds.sem_ctime;
-  start_time = time(nullptr);
   struct semid_ds semid_to_set = {};
   semid_to_set.sem_perm.uid = kUid;
   semid_to_set.sem_perm.gid = kGid;
@@ -640,7 +640,7 @@ TEST(SemaphoreTest, SemCtlIpcStat) {
 
   EXPECT_THAT(semctl(sem.get(), 0, IPC_STAT, &ds), SyscallSucceeds());
   EXPECT_EQ(ds.sem_perm.mode, 0666);
-  EXPECT_GE(ds.sem_otime, start_time);
+  EXPECT_GE(ds.sem_otime, set_time);
   EXPECT_GT(ds.sem_ctime, last_ctime);
 
   // An invalid semid fails the syscall with errno EINVAL.

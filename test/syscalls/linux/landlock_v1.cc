@@ -1348,21 +1348,12 @@ void SwapLinkUntilStopped(const std::string& link, const std::string& covered,
   const std::string tmp = link + ".tmp";
   bool to_covered = false;
   while (!stop->load(std::memory_order_relaxed)) {
-    unlink(tmp.c_str());
-    if (symlink(to_covered ? covered.c_str() : uncovered.c_str(),
-                tmp.c_str()) != 0) {
-      continue;
-    }
-    if (rename(tmp.c_str(), link.c_str()) != 0) {
-      continue;
-    }
+    // Nothing else changes the directory of link, so both calls must succeed.
+    TEST_PCHECK(symlink(to_covered ? covered.c_str() : uncovered.c_str(),
+                        tmp.c_str()) == 0);
+    TEST_PCHECK(rename(tmp.c_str(), link.c_str()) == 0);
     to_covered = !to_covered;
   }
-}
-
-void RemoveSwapLinks(const std::string& link) {
-  EXPECT_THAT(unlink(link.c_str()), SyscallSucceeds());
-  unlink((link + ".tmp").c_str());
 }
 
 TEST(LandlockV1Test, CreateThroughSwappedSymlinkStaysUnderRule) {
@@ -1387,27 +1378,33 @@ TEST(LandlockV1Test, CreateThroughSwappedSymlinkStaysUnderRule) {
     ScopedThread swapper(
         [&] { SwapLinkUntilStopped(link, covered, uncovered, &stop); });
 
+    // The scheduler can stop either thread for longer than kRaceIterations
+    // take, so continue until the link was seen to point to each directory.
     int created = 0;
-    for (int i = 0; i < kRaceIterations; i++) {
+    int denied = 0;
+    for (int i = 0; i < kRaceIterations || created == 0 || denied == 0; i++) {
       const std::string victim = JoinPath(link, "victim." + std::to_string(i));
       int victim_fd =
           open(victim.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
       if (victim_fd >= 0) {
         created++;
-        close(victim_fd);
+        TEST_PCHECK(close(victim_fd) == 0);
+      } else {
+        TEST_PCHECK(errno == EACCES);
+        denied++;
       }
     }
     stop.store(true, std::memory_order_relaxed);
     swapper.Join();
 
-    _exit(created > 0 ? kAllowed : kSetup);
+    _exit(kAllowed);
   }));
   ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
       << "exit status " << status;
 
   EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ListDir(uncovered, true)),
               ::testing::IsEmpty());
-  RemoveSwapLinks(link);
+  EXPECT_THAT(unlink(link.c_str()), SyscallSucceeds());
 }
 
 TEST(LandlockV1Test, UnlinkThroughSwappedSymlinkStaysUnderRule) {
@@ -1436,24 +1433,36 @@ TEST(LandlockV1Test, UnlinkThroughSwappedSymlinkStaysUnderRule) {
     ScopedThread swapper(
         [&] { SwapLinkUntilStopped(link, covered, uncovered, &stop); });
 
+    // As above, continue until the link was seen to point to each directory.
+    // Until then, one directory still has all its victims, so start over with
+    // the first one.
     int removed = 0;
-    for (int i = 0; i < kRaceIterations; i++) {
-      const std::string victim = JoinPath(link, "victim." + std::to_string(i));
+    int denied = 0;
+    for (int i = 0; i < kRaceIterations || removed == 0 || denied == 0; i++) {
+      const std::string victim =
+          JoinPath(link, "victim." + std::to_string(i % kRaceIterations));
       if (unlink(victim.c_str()) == 0) {
         removed++;
+      } else if (errno == EACCES) {
+        denied++;
+      } else {
+        // An earlier pass removed this victim. In the first pass, Linux can
+        // also find an empty target in a link that rename just replaced on
+        // ext4, and then look for the victim in swap_dir.
+        TEST_PCHECK(errno == ENOENT);
       }
     }
     stop.store(true, std::memory_order_relaxed);
     swapper.Join();
 
-    _exit(removed > 0 ? kAllowed : kSetup);
+    _exit(kAllowed);
   }));
   ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kAllowed)
       << "exit status " << status;
 
   EXPECT_THAT(ASSERT_NO_ERRNO_AND_VALUE(ListDir(uncovered, true)),
               ::testing::SizeIs(kRaceIterations));
-  RemoveSwapLinks(link);
+  EXPECT_THAT(unlink(link.c_str()), SyscallSucceeds());
 }
 
 TEST(LandlockV1Test, RulesNameProcPidFiles) {

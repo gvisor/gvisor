@@ -57,11 +57,11 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
-#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/cleanup.h"
 #include "test/util/eventfd_util.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/file_time_util.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
@@ -774,7 +774,8 @@ TEST(MountTest, MountWithStrictAtime) {
 
   absl::Time const before = ASSERT_NO_ERRNO_AND_VALUE(ATime(file.path()));
 
-  absl::SleepFor(absl::Milliseconds(100));
+  // Wait, so that a new atime is later than the old one.
+  ASSERT_NO_ERRNO(WaitForFileTimeAfter(dir.path(), before));
 
   // MS_STRICTATIME should override MS_NOATIME and update the file's atime.
   auto const fd = ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR));
