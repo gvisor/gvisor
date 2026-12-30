@@ -17,6 +17,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/prctl.h>
 #include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>

@@ -17,6 +17,7 @@
 
 #include <signal.h>
 #include <sys/syscall.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
 
 #include <ostream>

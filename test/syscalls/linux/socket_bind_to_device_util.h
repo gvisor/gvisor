@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "absl/memory/memory.h"
+#include "test/util/posix_error.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {

@@ -1102,6 +1102,6 @@ lint-fix: ensure-bazel-server ## Reformats sources in place.
 	@$(call lint_sh,--fix)
 .PHONY: lint-fix
 
-lint-cc: ensure-bazel-server ## Runs clang-tidy over the C++ sources.
+lint-cc: ensure-bazel-server ## Runs only clang-tidy over the C and C++ files.
 	@$(call lint_sh,clang-tidy)
 .PHONY: lint-cc

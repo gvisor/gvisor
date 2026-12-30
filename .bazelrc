@@ -42,6 +42,10 @@ build --features=system_include_paths --host_features=system_include_paths
 # Display the current git revision in the info block.
 build --stamp --workspace_status_command tools/workspace_status.sh
 
+# Check C and C++ sources and headers with clang-tidy in every build. A
+# finding fails the build. See tools/clang_tidy/clang_tidy.bzl.
+build --aspects=//tools/clang_tidy:clang_tidy.bzl%clang_tidy
+
 build:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:pure=false
 test:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:pure=false
 
