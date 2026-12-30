@@ -281,6 +281,6 @@ if [[ $mode == nondeterminism ]]; then
   exec bb detect nondeterminism --bazel_command="$command"
 fi
 
-exec bazel "${startup_options[@]}" test --test_output=errors \
+exec bazel "${startup_options[@]}" test --keep_going --test_output=errors \
   "${selection[@]}" "--test_tag_filters=$tag_filters" \
   "$@" -- "${excluded_targets[@]}" "${runtime_failures[@]}"
