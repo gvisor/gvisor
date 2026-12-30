@@ -16,6 +16,7 @@ package sandboxsetup
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -308,7 +309,7 @@ func SetupRootFS(spec *specs.Spec, conf *config.Config, mountConfs []specutils.G
 
 // lockedMountFlags returns the `MS_*` flags to keep from an existing mount with
 // statfs `ST_*` flags `statfsFlags`, when the `MS_*` flags in `flags` are
-// applied to it with `MS_BIND|MS_REMOUNT` or `mount_setattr`.
+// applied to it with `MS_BIND|MS_REMOUNT`.
 func lockedMountFlags(flags uint32, statfsFlags int64) uint32 {
 	var lockedFlags uint32
 	for _, f := range []struct {
@@ -492,21 +493,17 @@ func SetupMounts(conf *config.Config, mounts []specs.Mount, root, procPath strin
 				return fmt.Errorf("setting mount attributes on %q: %w", dst, err)
 			}
 		}
-		applyFlags := func(flags uint32) error {
+		setFlags := func(flags uint32) error {
 			// The gofer process doesn't execute anything natively.
 			flags |= unix.MS_NOSUID
 			if !conf.CharacterDevicePolicy.AllowsPassthrough() {
 				flags |= unix.MS_NODEV
 			}
 
-			statfs := unix.Statfs_t{}
-			if err := unix.Fstatfs(dstFD, &statfs); err != nil {
-				return fmt.Errorf("stat dst %q: %w", dst, err)
-			}
-			lockedFlags := lockedMountFlags(flags, statfs.Flags)
-
 			if isIDMapped {
-				attrSet, attrClr := msFlagsToMountAttr(flags | lockedFlags)
+				// This does not change the attributes that flags does not name.
+				// Mounts below dst keep their own.
+				attrSet, attrClr := msFlagsToMountAttr(flags)
 				setattrFlags := uint(unix.AT_EMPTY_PATH)
 				if flags&unix.MS_REC != 0 || recursiveReadOnly {
 					setattrFlags |= unix.AT_RECURSIVE
@@ -519,6 +516,12 @@ func SetupMounts(conf *config.Config, mounts []specs.Mount, root, procPath strin
 					return fmt.Errorf("mount_setattr dst: %q, flags: %#x: %w", dst, flags, err)
 				}
 			} else {
+				statfs := unix.Statfs_t{}
+				if err := unix.Fstatfs(dstFD, &statfs); err != nil {
+					return fmt.Errorf("stat dst %q: %w", dst, err)
+				}
+				lockedFlags := lockedMountFlags(flags, statfs.Flags)
+
 				// The previous SafeSetupAndMount creates a new bind-mount, but
 				// it doesn't change mount flags. A separate MS_BIND|MS_REMOUNT
 				// has to be done to apply the mount options.
@@ -527,6 +530,17 @@ func SetupMounts(conf *config.Config, mounts []specs.Mount, root, procPath strin
 				}
 			}
 			return nil
+		}
+		applyFlags := func(flags uint32) error {
+			err := setFlags(flags)
+			const atimeFlags = unix.MS_NOATIME | unix.MS_NODIRATIME | unix.MS_RELATIME | unix.MS_STRICTATIME
+			if errors.Is(err, unix.EPERM) && flags&atimeFlags != 0 {
+				// In a user namespace, Linux locks the atime mode of the mounts
+				// that come from the parent mount namespace. Keep that mode.
+				log.Warningf("Cannot apply the atime options of mount %q, trying without them: %v", dst, err)
+				err = setFlags(flags &^ atimeFlags)
+			}
+			return err
 		}
 		if recursiveReadOnly {
 			// Apply rro to the imported tree before attaching later OCI mounts.
