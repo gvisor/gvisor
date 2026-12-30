@@ -44,14 +44,24 @@ go_binary(
     deps = ["@org_golang_x_sys//unix:go_default_library"],
 )
 
+go_binary(
+    name = "passthrough",
+    srcs = ["passthrough.go"],
+    pure = True,
+    deps = ["@org_golang_x_sys//unix:go_default_library"],
+)
+
 go_test(
     name = "prewarmer_speedup_test",
-    size = "small",
+    size = "medium",
     srcs = ["prewarmer_speedup_test.go"],
     data = [
         ":fdtable_expander",
+        ":passthrough",
         ":prewarmer_binary",
         "//:release",
     ],
+    # The test runs rootless `runsc do`, which creates user namespaces.
+    namespaces = True,
     deps = ["//pkg/test/testutil"],
 )
