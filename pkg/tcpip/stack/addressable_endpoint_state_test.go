@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -146,5 +147,90 @@ func TestAddressableEndpointStateDisabled(t *testing.T) {
 				t.Errorf("s.AcquireOutgoingPrimaryAddress(%s, '', true) = %v while disabled, wantAddress=%t", addr.Addr(), got, wantAddress)
 			}
 		})
+	}
+}
+
+func TestAcquireAssignedAddressOrMatchingSkipsHostAddresses(t *testing.T) {
+	var networkEp fakeNetworkEndpoint
+	if err := networkEp.Enable(); err != nil {
+		t.Fatalf("ep.Enable(): %s", err)
+	}
+
+	var s stack.AddressableEndpointState
+	s.Init(&networkEp, stack.AddressableEndpointStateOptions{HiddenWhileDisabled: false})
+
+	hostAddr := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 0, 2, 1}), 32)
+	subnetAddr := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 0, 2, 2}), 24)
+	broadcastAddr := netip.AddrFrom4([4]byte{192, 0, 2, 255})
+
+	calls := 0
+	isBroadcast := func(ep stack.AddressEndpoint) bool {
+		calls++
+		subnet := ep.Subnet()
+		return header.IsIPv4SubnetBroadcast(subnet, broadcastAddr)
+	}
+	acquire := func() stack.AddressEndpoint {
+		calls = 0
+		// allowTemp must be true: with false, a removed address is skipped before
+		// the matcher runs, so the check after RemovePermanentAddress could not
+		// catch one left behind.
+		return s.AcquireAssignedAddressOrMatching(broadcastAddr, isBroadcast, true /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */)
+	}
+
+	ep, err := s.AddAndAcquirePermanentAddress(hostAddr, stack.AddressProperties{})
+	if err != nil {
+		t.Fatalf("s.AddAndAcquirePermanentAddress(%s, {}): %s", hostAddr, err)
+	}
+	ep.DecRef()
+	acquire()
+	if calls != 0 {
+		t.Fatalf("got %d matcher calls from s.AcquireAssignedAddressOrMatching(%s, ...), want = 0", calls, broadcastAddr)
+	}
+
+	ep, err = s.AddAndAcquirePermanentAddress(subnetAddr, stack.AddressProperties{})
+	if err != nil {
+		t.Fatalf("s.AddAndAcquirePermanentAddress(%s, {}): %s", subnetAddr, err)
+	}
+	ep.DecRef()
+	if ep := acquire(); ep == nil || ep.AddressWithPrefix() != subnetAddr || calls != 1 {
+		t.Fatalf("got s.AcquireAssignedAddressOrMatching(%s, ...) = %v after %d matcher calls, want = %s after 1 call", broadcastAddr, ep, calls, subnetAddr)
+	}
+
+	if err := s.RemovePermanentAddress(subnetAddr.Addr()); err != nil {
+		t.Fatalf("s.RemovePermanentAddress(%s): %s", subnetAddr.Addr(), err)
+	}
+	acquire()
+	if calls != 0 {
+		t.Fatalf("got %d matcher calls from s.AcquireAssignedAddressOrMatching(%s, ...), want = 0", calls, broadcastAddr)
+	}
+}
+
+func BenchmarkAcquireAssignedAddressOrMatchingHostAddresses(b *testing.B) {
+	var networkEp fakeNetworkEndpoint
+	if err := networkEp.Enable(); err != nil {
+		b.Fatalf("ep.Enable(): %s", err)
+	}
+
+	var s stack.AddressableEndpointState
+	s.Init(&networkEp, stack.AddressableEndpointStateOptions{HiddenWhileDisabled: false})
+
+	for i := range 512 {
+		addr := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}), 32)
+		ep, err := s.AddAndAcquirePermanentAddress(addr, stack.AddressProperties{})
+		if err != nil {
+			b.Fatalf("s.AddAndAcquirePermanentAddress(%s, {}): %s", addr, err)
+		}
+		ep.DecRef()
+	}
+
+	remoteAddr := netip.AddrFrom4([4]byte{192, 0, 2, 1})
+	isBroadcast := func(ep stack.AddressEndpoint) bool {
+		subnet := ep.Subnet()
+		return header.IsIPv4SubnetBroadcast(subnet, remoteAddr)
+	}
+	for b.Loop() {
+		if ep := s.AcquireAssignedAddressOrMatching(remoteAddr, isBroadcast, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */); ep != nil {
+			b.Fatalf("got s.AcquireAssignedAddressOrMatching(%s, ...) = %s, want = nil", remoteAddr, ep.AddressWithPrefix())
+		}
 	}
 }
