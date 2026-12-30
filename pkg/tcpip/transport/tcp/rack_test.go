@@ -15,7 +15,9 @@
 package tcp
 
 import (
+	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -54,20 +56,26 @@ func newRACKTestContext(clock tcpip.Clock, resolution time.Duration) *rackTestCo
 	}
 	ctx.snd.writeList.set = make(map[*segment]struct{})
 	ctx.snd.reorderTimer = newTestTimer(clock, func() {})
+	ctx.snd.resendTimer = newTestTimer(clock, func() {})
 	ctx.snd.rc.init(&ctx.snd, 0)
 	return ctx
 }
 
+// newSentSegment returns a segment that was sent in packets of packetSize bytes
+// from start. A cumulative ACK removed the first acked bytes, and size bytes
+// remain.
+func newSentSegment(clock tcpip.Clock, start seqnum.Value, acked, size, packetSize int) *segment {
+	seg := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.MakeWithView(buffer.NewViewSize(size)), 0)
+	seg.flags = header.TCPFlagAck
+	seg.sequenceNumber = start.Add(seqnum.Size(acked))
+	seg.xmitCount = 1
+	seg.sent = sentPackets{start: start, end: seg.sackBlock().End, size: seqnum.Size(packetSize)}
+	return seg
+}
+
 // +checklocks:ctx.snd.ep.mu
 func (ctx *rackTestContext) addSegment(seq seqnum.Value, xmitTime tcpip.MonotonicTime) *segment {
-	seg := newOutgoingSegment(
-		stack.TransportEndpointID{},
-		ctx.clock,
-		buffer.MakeWithView(buffer.NewViewSize(1)),
-		0,
-	)
-	seg.sequenceNumber = seq
-	seg.xmitCount = 1
+	seg := newSentSegment(ctx.clock, seq, 0 /* acked */, 1 /* size */, 1 /* packetSize */)
 	seg.xmitTime = xmitTime
 	ctx.snd.writeList.PushBack(seg)
 	ctx.segs = append(ctx.segs, seg)
@@ -76,6 +84,7 @@ func (ctx *rackTestContext) addSegment(seq seqnum.Value, xmitTime tcpip.Monotoni
 
 func (ctx *rackTestContext) cleanup() {
 	ctx.snd.reorderTimer.cleanup()
+	ctx.snd.resendTimer.cleanup()
 	for _, seg := range ctx.segs {
 		seg.DecRef()
 	}
@@ -106,7 +115,7 @@ func TestEifelDSACKHistory(t *testing.T) {
 				{"PeerSentNoDSACK", false},
 			} {
 				t.Run(conn.name, func(t *testing.T) {
-					ep := &Endpoint{stack: st, tcpRecovery: test.recovery}
+					ep := &Endpoint{stack: st, tcpRecovery: test.recovery, scoreboard: NewSACKScoreboard(1, 0)}
 					ep.mu.Lock()
 					defer ep.mu.Unlock()
 					ep.SACKPermitted = true
@@ -157,7 +166,7 @@ func TestRACKQuantizedClockPreventsPrematureLossAndSchedulesRecheck(t *testing.T
 	ack := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.Buffer{}, 0)
 	defer ack.DecRef()
 
-	ctx.snd.rc.update(newer, ack)
+	ctx.snd.rc.update(newer, newer.sackBlock().End, ack)
 	if got := ctx.snd.rc.RTT; got != 0 {
 		t.Fatalf("RACK RTT = %v, want 0", got)
 	}
@@ -355,7 +364,7 @@ func TestRACKInitialDeliverySequence(t *testing.T) {
 			// It must advance the marker, including when its end wraps to zero.
 			ack := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.Buffer{}, 0)
 			defer ack.DecRef()
-			ctx.snd.rc.update(later, ack)
+			ctx.snd.rc.update(later, later.sackBlock().End, ack)
 			if got, want := ctx.snd.rc.EndSequence, test.iss.Add(3); got != want {
 				t.Errorf("first delivery end = %d, want %d", got, want)
 			}
@@ -444,11 +453,214 @@ func TestRACKRetransmissionTimestampWrap(t *testing.T) {
 			defer ack.DecRef()
 			ack.parsedOptions.TS = true
 			ack.parsedOptions.TSEcr = ctx.snd.ep.tsVal(tcpip.MonotonicTime{}.Add(test.echo))
-			ctx.snd.rc.update(seg, ack)
+			ctx.snd.rc.update(seg, seg.sackBlock().End, ack)
 			if got, want := ctx.snd.rc.RTT, test.wantRTT; got != want {
 				t.Errorf("RACK RTT = %s, want %s", got, want)
 			}
 		})
+	}
+}
+
+// TestWalkSACK tests where SACK blocks split a segment of ten bytes. A packet
+// has at most three bytes. The first packet can miss bytes that an ACK removed.
+func TestWalkSACK(t *testing.T) {
+	type part struct {
+		size  int
+		acked bool
+	}
+	for _, test := range []struct {
+		name string
+		// ackedBytes is the number of bytes that the first packet misses.
+		ackedBytes int
+		blocks     []header.SACKBlock
+		want       []part
+	}{
+		{name: "none", want: []part{{size: 10}}},
+		{
+			name:   "all",
+			blocks: []header.SACKBlock{{Start: 0, End: 10}},
+			want:   []part{{size: 10, acked: true}},
+		},
+		{
+			name:   "first",
+			blocks: []header.SACKBlock{{Start: 0, End: 3}},
+			want:   []part{{size: 3, acked: true}, {size: 7}},
+		},
+		{
+			name:   "middle",
+			blocks: []header.SACKBlock{{Start: 3, End: 6}},
+			want:   []part{{size: 3}, {size: 3, acked: true}, {size: 4}},
+		},
+		{
+			name:   "last",
+			blocks: []header.SACKBlock{{Start: 9, End: 10}},
+			want:   []part{{size: 9}, {size: 1, acked: true}},
+		},
+		{
+			name:   "two holes",
+			blocks: []header.SACKBlock{{Start: 9, End: 10}, {Start: 3, End: 6}},
+			want:   []part{{size: 3}, {size: 3, acked: true}, {size: 3}, {size: 1, acked: true}},
+		},
+		{
+			name:   "inside a packet",
+			blocks: []header.SACKBlock{{Start: 1, End: 2}, {Start: 6, End: 9}},
+			want:   []part{{size: 3}, {size: 3}, {size: 3, acked: true}, {size: 1}},
+		},
+		{
+			name:   "across packets",
+			blocks: []header.SACKBlock{{Start: 1, End: 8}},
+			want:   []part{{size: 3}, {size: 3, acked: true}, {size: 4}},
+		},
+		{
+			name:       "rest of a packet",
+			ackedBytes: 1,
+			blocks:     []header.SACKBlock{{Start: 1, End: 3}},
+			want:       []part{{size: 2, acked: true}, {size: 8}},
+		},
+		{
+			name:       "after the rest of a packet",
+			ackedBytes: 1,
+			blocks:     []header.SACKBlock{{Start: 3, End: 6}},
+			want:       []part{{size: 2}, {size: 3, acked: true}, {size: 5}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			ctx := newRACKTestContext(clock, 0)
+			defer ctx.cleanup()
+			ctx.snd.ep.mu.Lock()
+			defer ctx.snd.ep.mu.Unlock()
+			// The size of new packets does not matter.
+			ctx.snd.MaxPayloadSize = 1
+
+			seg := newSentSegment(clock, 0 /* start */, test.ackedBytes, 10 /* size */, 3 /* packetSize */)
+			ctx.snd.writeList.PushBack(seg)
+			ack := newOutgoingSegment(stack.TransportEndpointID{}, clock, buffer.Buffer{}, 0)
+			defer ack.DecRef()
+			ctx.snd.walkSACK(ack, test.blocks, 0 /* priorFACK */)
+
+			var got []part
+			for seg := ctx.snd.writeList.Front(); seg != nil; seg = ctx.snd.writeList.Front() {
+				got = append(got, part{size: seg.payloadSize(), acked: seg.acked})
+				ctx.snd.writeList.Remove(seg)
+				seg.DecRef()
+			}
+			if !slices.Equal(got, test.want) {
+				t.Errorf("segments = %+v, want %+v", got, test.want)
+			}
+		})
+	}
+}
+
+// TestSetPipeAfterSplitACK tests that the pipe has the same packets as the
+// segment after an ACK that ends inside a packet, also if the MSS decreases.
+func TestSetPipeAfterSplitACK(t *testing.T) {
+	const sentMSS = 4
+	for _, mss := range []int{sentMSS, 1} {
+		t.Run(fmt.Sprintf("MSS=%d", mss), func(t *testing.T) {
+			ctx := newRACKTestContext(faketime.NewManualClock(), 0)
+			defer ctx.cleanup()
+			ctx.snd.ep.mu.Lock()
+			defer ctx.snd.ep.mu.Unlock()
+			ctx.snd.MaxPayloadSize = mss
+			ctx.snd.ep.scoreboard = NewSACKScoreboard(uint16(mss), 0 /* iss */)
+			ctx.snd.ep.SACKPermitted = true
+			ctx.snd.FastRecovery.Active = true
+			ctx.snd.SndNxt = 9
+
+			// The ACK covers the first two bytes. The last two bytes of the
+			// first packet, a complete packet and one more byte remain.
+			const want = 3
+			seg := newSentSegment(ctx.clock, 0 /* start */, 2 /* acked */, 7 /* size */, sentMSS)
+			ctx.snd.writeList.PushBack(seg)
+			ctx.segs = append(ctx.segs, seg)
+
+			ctx.snd.SetPipe()
+			if got := ctx.snd.Outstanding; got != want {
+				t.Errorf("outstanding packets = %d, want %d", got, want)
+			}
+			if got := seg.packets(); got != want {
+				t.Errorf("packets in the segment = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+// TestSplitSegmentKeepsState tests the state of both parts of a segment. A
+// retransmission timeout clears the scoreboard, so only the segment tells that
+// it was delivered.
+func TestSplitSegmentKeepsState(t *testing.T) {
+	// The segment has two complete packets and one byte. A part counts the
+	// packets that end in it.
+	const (
+		mss     = 3
+		size    = 2*mss + 1
+		packets = 3
+	)
+	for split := 1; split < size; split++ {
+		counts := [2]int{split / mss, packets - split/mss}
+		for _, test := range []struct {
+			name        string
+			outstanding int
+			want        [2]int
+		}{
+			{"rewound", 0, [2]int{}},
+			{"sent", packets, counts},
+			// The pipe counts the original packets and the retransmitted ones.
+			{"sent twice", 2 * packets, [2]int{packets + counts[0], counts[1]}},
+		} {
+			t.Run(fmt.Sprintf("split=%d/%s", split, test.name), func(t *testing.T) {
+				ctx := newRACKTestContext(faketime.NewManualClock(), 0)
+				defer ctx.cleanup()
+				ctx.snd.ep.mu.Lock()
+				defer ctx.snd.ep.mu.Unlock()
+				// The size of new packets does not matter.
+				ctx.snd.MaxPayloadSize = 1
+
+				seg := newSentSegment(ctx.clock, 0 /* start */, 0 /* acked */, size, mss)
+				seg.acked = true
+				seg.lost = true
+				ctx.snd.writeList.PushBack(seg)
+				ctx.snd.setOutstanding(seg, test.outstanding)
+				ctx.snd.splitSeg(seg, split)
+				ctx.segs = append(ctx.segs, seg, seg.Next())
+				for i, seg := range ctx.segs {
+					if !seg.acked || !seg.lost {
+						t.Errorf("part %d: acked = %t, lost = %t, want both true", i, seg.acked, seg.lost)
+					}
+					if got, want := seg.packets(), counts[i]; got != want {
+						t.Errorf("part %d: packets = %d, want %d", i, got, want)
+					}
+					if got, want := seg.outstanding, test.want[i]; got != want {
+						t.Errorf("part %d: outstanding packets = %d, want %d", i, got, want)
+					}
+				}
+				if got, want := ctx.snd.Outstanding, test.outstanding; got != want {
+					t.Errorf("outstanding packets = %d, want %d", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestSackedDupThresholdAfterMSSDecrease tests that packets that are larger than
+// the current MSS count only once.
+func TestSackedDupThresholdAfterMSSDecrease(t *testing.T) {
+	const sentMSS = 4
+	ctx := newRACKTestContext(faketime.NewManualClock(), 0)
+	defer ctx.cleanup()
+	ctx.snd.ep.mu.Lock()
+	defer ctx.snd.ep.mu.Unlock()
+	ctx.snd.MaxPayloadSize = 1
+	for sacked := 1; sacked <= nDupAckThreshold; sacked++ {
+		seg := newSentSegment(ctx.clock, seqnum.Value(sacked*sentMSS), 0 /* acked */, sentMSS, sentMSS)
+		seg.acked = true
+		ctx.snd.writeList.PushBack(seg)
+		ctx.segs = append(ctx.segs, seg)
+		ctx.snd.ep.scoreboard.Insert(seg.sackBlock())
+		if got, want := ctx.snd.sackedDupThreshold(), sacked == nDupAckThreshold; got != want {
+			t.Errorf("%d packets: reached the threshold = %t, want %t", sacked, got, want)
+		}
 	}
 }
 

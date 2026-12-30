@@ -47,6 +47,42 @@ var segmentPool = sync.Pool{
 	},
 }
 
+// sentPackets describes the packets of one transmission of a segment, in the
+// sequence number space.
+//
+// +stateify savable
+type sentPackets struct {
+	start seqnum.Value
+	end   seqnum.Value
+	// size is the size of each packet. Only the last one can be smaller. The
+	// maximum payload size of the sender can change after the transmission.
+	size seqnum.Size
+}
+
+// packetStart returns the start of the packet that contains seq.
+func (p *sentPackets) packetStart(seq seqnum.Value) seqnum.Value {
+	return seq - seqnum.Value(p.start.Size(seq)%p.size)
+}
+
+// packetEnd returns the end of the packet that contains seq.
+func (p *sentPackets) packetEnd(seq seqnum.Value) seqnum.Value {
+	end := p.packetStart(seq).Add(p.size)
+	if p.end.LessThan(end) {
+		return p.end
+	}
+	return end
+}
+
+// packetsBefore returns the number of packets that end at or before seq.
+func (p *sentPackets) packetsBefore(seq seqnum.Value) int {
+	size := p.start.Size(seq)
+	if seq == p.end {
+		// Include the last packet if it is smaller.
+		size += p.size - 1
+	}
+	return int(size / p.size)
+}
+
 // segment represents a TCP segment. It holds the payload and parsed TCP segment
 // information, and can be added to intrusive lists.
 // segment is mostly immutable, the only field allowed to change is data.
@@ -80,8 +116,18 @@ type segment struct {
 	xmitTime  tcpip.MonotonicTime
 	xmitCount uint32
 
-	// acked indicates if the segment has already been SACKed.
+	// acked indicates if the segment was SACKed since it was last sent.
 	acked bool
+
+	// outstanding is the number of packets that this segment adds to
+	// TCPSenderState.Outstanding. Only sender.setOutstanding and
+	// sender.splitSeg change it.
+	outstanding int
+
+	// sent has the packets that last carried the segment's data. ACKs and splits
+	// do not change it, so the segment can start and end inside a packet. Only
+	// sender.sendSegment sets it, and clone copies it.
+	sent sentPackets
 
 	// dataMemSize is the memory used by pkt initially. The value is used for
 	// memory accounting in the receive buffer instead of pkt.MemSize() because
@@ -162,6 +208,9 @@ func (s *segment) clone() *segment {
 	t.rcvdTime = s.rcvdTime
 	t.xmitTime = s.xmitTime
 	t.xmitCount = s.xmitCount
+	t.acked = s.acked
+	t.lost = s.lost
+	t.sent = s.sent
 	t.ep = s.ep
 	t.qFlags = s.qFlags
 	t.dataMemSize = s.dataMemSize
@@ -250,6 +299,16 @@ func (s *segment) segMemSize() int {
 // sackBlock returns a header.SACKBlock that represents this segment.
 func (s *segment) sackBlock() header.SACKBlock {
 	return header.SACKBlock{Start: s.sequenceNumber, End: s.sequenceNumber.Add(s.logicalLen())}
+}
+
+// packets returns the number of packets whose last byte is in the segment. If a
+// split cut a packet, only one of the parts counts it. A FIN is one packet. A
+// segment that was never sent has no packets.
+func (s *segment) packets() int {
+	if s.xmitCount == 0 {
+		return 0
+	}
+	return s.sent.packetsBefore(s.sackBlock().End) - s.sent.packetsBefore(s.sequenceNumber)
 }
 
 func (s *segment) TrimFront(ackLeft seqnum.Size) {
