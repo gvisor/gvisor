@@ -188,16 +188,21 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 
 	t1, _ := CPUTime()
 	log.Infof("Save CPU usage: %s", (t1 - t).String())
-	if err == nil {
-		log.Infof("Save succeeded: exiting...")
-		k.SetSaveSuccess(opts.Autosave)
-	} else {
-		log.Warningf("Save failed: exiting... %v", err)
-		k.SetSaveError(err)
-	}
 	if opts.Resume {
+		if err == nil {
+			log.Infof("Save succeeded: resuming...")
+		} else {
+			log.Warningf("Save failed: resuming... %v", err)
+		}
 		k.BeforeResume(ctx)
 	} else {
+		if err == nil {
+			log.Infof("Save succeeded: exiting...")
+			k.SetSaveSuccess(opts.Autosave)
+		} else {
+			log.Warningf("Save failed: exiting... %v", err)
+			k.SetSaveError(err)
+		}
 		// Kill the sandbox.
 		k.Kill(linux.WaitStatusExit(0))
 	}

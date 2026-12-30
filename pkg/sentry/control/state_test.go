@@ -15,13 +15,19 @@
 package control
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
+	"gvisor.dev/gvisor/pkg/sentry/state"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
 	pkgstate "gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/state/statefile"
@@ -115,5 +121,136 @@ func TestSaveGraphEngineOverride(t *testing.T) {
 				t.Errorf("saved header = %+v, want Object=true Graph=%v", hdr, tc.override)
 			}
 		})
+	}
+}
+
+type errWriter struct {
+	err error
+}
+
+func (w errWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func bootSaveTestKernel(t *testing.T) (*kernel.Kernel, *watchdog.Watchdog) {
+	t.Helper()
+	k, err := testutil.Boot()
+	if err != nil {
+		t.Fatalf("testutil.Boot() failed: %v", err)
+	}
+	ctx := k.SupervisorContext()
+	hostFS, err := host.NewFilesystem(k.VFS())
+	if err != nil {
+		t.Fatalf("host.NewFilesystem() failed: %v", err)
+	}
+	k.SetHostMount(k.VFS().NewDisconnectedMount(hostFS, nil, &vfs.MountOptions{}))
+	hostFS.DecRef(ctx)
+	t.Cleanup(k.Release)
+	k.GlobalInit().Release(ctx)
+	k.TestOnlySetGlobalInit(nil)
+	w := watchdog.New(k, watchdog.Opts{TaskTimeout: time.Minute})
+	t.Cleanup(w.Stop)
+	return k, w
+}
+
+func TestSaveResumeFailureDoesNotSetSaveStatus(t *testing.T) {
+	k, w := bootSaveTestKernel(t)
+
+	resumeOpts := &state.SaveOpts{
+		Destination: errWriter{err: io.ErrClosedPipe},
+		Resume:      true,
+	}
+	if err := Save(k, w, resumeOpts, &controlapi.SaveRestoreExecOpts{}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("Save(Resume=true) = %v, want %v", err, io.ErrClosedPipe)
+	}
+	if k.TaskSet().IsExiting() {
+		t.Error("TaskSet().IsExiting() = true after failed resuming save, want false")
+	}
+	if saved, autosaved, saveErr := k.SaveStatus(); saved || autosaved || saveErr != nil {
+		t.Fatalf("SaveStatus() after failed resuming save = (%v, %v, %v), want (false, false, nil)", saved, autosaved, saveErr)
+	}
+
+	exitOpts := &state.SaveOpts{
+		Destination: io.Discard,
+		Resume:      false,
+	}
+	if err := Save(k, w, exitOpts, &controlapi.SaveRestoreExecOpts{}); err != nil {
+		t.Fatalf("Save(Resume=false) = %v, want nil", err)
+	}
+	if !k.TaskSet().IsExiting() {
+		t.Error("TaskSet().IsExiting() = false after non-resuming save, want true")
+	}
+	if saved, autosaved, saveErr := k.SaveStatus(); !saved || autosaved || saveErr != nil {
+		t.Fatalf("SaveStatus() after non-resuming save = (%v, %v, %v), want (true, false, nil)", saved, autosaved, saveErr)
+	}
+}
+
+func TestSaveResumeSuccessDoesNotMaskExitSaveError(t *testing.T) {
+	k, w := bootSaveTestKernel(t)
+
+	resumeOpts := &state.SaveOpts{
+		Destination: io.Discard,
+		Resume:      true,
+	}
+	if err := Save(k, w, resumeOpts, &controlapi.SaveRestoreExecOpts{}); err != nil {
+		t.Fatalf("Save(Resume=true) = %v, want nil", err)
+	}
+	if k.TaskSet().IsExiting() {
+		t.Error("TaskSet().IsExiting() = true after resuming save, want false")
+	}
+	if saved, autosaved, saveErr := k.SaveStatus(); saved || autosaved || saveErr != nil {
+		t.Fatalf("SaveStatus() after resuming save = (%v, %v, %v), want (false, false, nil)", saved, autosaved, saveErr)
+	}
+
+	exitOpts := &state.SaveOpts{
+		Destination: errWriter{err: io.ErrClosedPipe},
+		Resume:      false,
+	}
+	if err := Save(k, w, exitOpts, &controlapi.SaveRestoreExecOpts{}); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("Save(Resume=false) = %v, want %v", err, io.ErrClosedPipe)
+	}
+	if !k.TaskSet().IsExiting() {
+		t.Error("TaskSet().IsExiting() = false after failed non-resuming save, want true")
+	}
+	if saved, autosaved, saveErr := k.SaveStatus(); saved || autosaved || !errors.Is(saveErr, io.ErrClosedPipe) {
+		t.Fatalf("SaveStatus() after failed non-resuming save = (%v, %v, %v), want (false, false, %v)", saved, autosaved, saveErr, io.ErrClosedPipe)
+	}
+}
+
+func TestSaveResumeAutosaveDoesNotSetSaveStatus(t *testing.T) {
+	k, w := bootSaveTestKernel(t)
+
+	resumeAutosaveOpts := &state.SaveOpts{
+		Destination: io.Discard,
+		Resume:      true,
+		Autosave:    true,
+	}
+	if err := Save(k, w, resumeAutosaveOpts, &controlapi.SaveRestoreExecOpts{}); err != nil {
+		t.Fatalf("Save(Resume=true, Autosave=true) = %v, want nil", err)
+	}
+	if k.TaskSet().IsExiting() {
+		t.Error("TaskSet().IsExiting() = true after resuming autosave, want false")
+	}
+	if saved, autosaved, saveErr := k.SaveStatus(); saved || autosaved || saveErr != nil {
+		t.Fatalf("SaveStatus() after resuming autosave = (%v, %v, %v), want (false, false, nil)", saved, autosaved, saveErr)
+	}
+}
+
+func TestSaveNonResumeAutosaveSetsAutosaveStatus(t *testing.T) {
+	k, w := bootSaveTestKernel(t)
+
+	autosaveOpts := &state.SaveOpts{
+		Destination: io.Discard,
+		Resume:      false,
+		Autosave:    true,
+	}
+	if err := Save(k, w, autosaveOpts, &controlapi.SaveRestoreExecOpts{}); err != nil {
+		t.Fatalf("Save(Resume=false, Autosave=true) = %v, want nil", err)
+	}
+	if !k.TaskSet().IsExiting() {
+		t.Error("TaskSet().IsExiting() = false after exiting autosave, want true")
+	}
+	if saved, autosaved, saveErr := k.SaveStatus(); !saved || !autosaved || saveErr != nil {
+		t.Fatalf("SaveStatus() after exiting autosave = (%v, %v, %v), want (true, true, nil)", saved, autosaved, saveErr)
 	}
 }

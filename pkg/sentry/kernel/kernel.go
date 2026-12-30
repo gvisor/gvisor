@@ -324,9 +324,9 @@ type Kernel struct {
 	// netlinkPorts manages allocation of netlink socket port IDs.
 	netlinkPorts *port.Manager
 
-	// saveStatus is nil if the sandbox has not been saved, errSaved or
-	// errAutoSaved if it has been saved successfully, or the error causing the
-	// sandbox to exit during save.
+	// saveStatus is nil if no exiting save has completed, errSaved or
+	// errAutoSaved if an exiting save succeeded, or the error causing the
+	// sandbox to exit during a non-resuming save.
 	//
 	// +checklocks:extMu
 	saveStatus error `state:"nosave"`
@@ -2303,10 +2303,10 @@ var (
 	errAutoSaved = errors.New("sandbox has been successfully auto-saved")
 )
 
-// SaveStatus returns the sandbox save status. If it was saved successfully,
-// autosaved indicates whether save was triggered by autosave. If it was not
-// saved successfully, err indicates the sandbox error that caused the kernel to
-// exit during save.
+// SaveStatus returns the status of a non-resuming (exiting) save. If an exiting
+// save succeeded, saved is true and autosaved indicates whether it was
+// triggered by autosave. If an exiting save failed, err is the error that
+// caused the kernel to exit during save.
 //
 // +checklocksexclude:k.extMu
 func (k *Kernel) SaveStatus() (saved, autosaved bool, err error) {
@@ -2324,8 +2324,8 @@ func (k *Kernel) SaveStatus() (saved, autosaved bool, err error) {
 	}
 }
 
-// SetSaveSuccess sets the flag indicating that save completed successfully, if
-// no status was already set.
+// SetSaveSuccess records that a non-resuming (exiting) save completed
+// successfully, if no status was already set.
 //
 // +checklocksexclude:k.extMu
 func (k *Kernel) SetSaveSuccess(autosave bool) {
