@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
@@ -356,6 +358,79 @@ func TestShutdownDuringServerSendRecvRemote(t *testing.T) {
 	c := newTestConnection(t)
 	defer c.destroy()
 	testShutdownDuringServerSendRecv(t, c, true)
+}
+
+func TestFixedPacketWindowAllocator(t *testing.T) {
+	if _, err := NewFixedPacketWindowAllocator(0); err == nil {
+		t.Errorf("NewFixedPacketWindowAllocator(0) succeeded unexpectedly")
+	}
+
+	// Request pageSize+1 to verify rounding up to 2 pages on the backing file.
+	pwa, err := NewFixedPacketWindowAllocator(int64(pageSize + 1))
+	if err != nil {
+		t.Fatalf("NewFixedPacketWindowAllocator() failed: %v", err)
+	}
+	defer pwa.Destroy()
+
+	fd := pwa.FD()
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		t.Fatalf("Fstat() failed: %v", err)
+	}
+	if want := int64(2 * pageSize); stat.Size != want {
+		t.Errorf("backing file size = %d, want %d", stat.Size, want)
+	}
+
+	// The size of the shared memory file cannot change.
+	seals, _, e := unix.RawSyscall(unix.SYS_FCNTL, uintptr(fd), linux.F_GET_SEALS, 0)
+	if e != 0 {
+		t.Fatalf("F_GET_SEALS failed: %v", e)
+	}
+	if want := uintptr(linux.F_SEAL_SHRINK | linux.F_SEAL_GROW | linux.F_SEAL_SEAL); seals&want != want {
+		t.Errorf("memfd seals = %#x, want all of %#x", seals, want)
+	}
+
+	// Allocations fail once the fixed size is exhausted.
+	pwd1, err := pwa.Allocate(pageSize)
+	if err != nil {
+		t.Fatalf("first Allocate() failed: %v", err)
+	}
+	pwd2, err := pwa.Allocate(pageSize)
+	if err != nil {
+		t.Fatalf("second Allocate() failed: %v", err)
+	}
+	if pwd1.Offset != 0 || pwd2.Offset != int64(pageSize) {
+		t.Errorf("unexpected window offsets: pwd1=%+v pwd2=%+v", pwd1, pwd2)
+	}
+	if _, err := pwa.Allocate(pageSize); err != unix.ENOMEM {
+		t.Errorf("third Allocate() got err %v, want ENOMEM", err)
+	}
+
+	// First Destroy closes fd; a second Destroy must not close a reused fd.
+	pwa.Destroy()
+	if err := unix.Fstat(fd, &stat); err != unix.EBADF {
+		t.Fatalf("Fstat(fd) after Destroy() = %v, want EBADF", err)
+	}
+	reusedFD, err := unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Open(/dev/null) failed: %v", err)
+	}
+	if reusedFD != fd {
+		if err := unix.Dup3(reusedFD, fd, unix.O_CLOEXEC); err != nil {
+			_ = unix.Close(reusedFD)
+			t.Fatalf("Dup3(%d, %d) failed: %v", reusedFD, fd, err)
+		}
+		_ = unix.Close(reusedFD)
+	}
+	defer func() { _ = unix.Close(fd) }()
+
+	pwa.Destroy()
+	if err := unix.Fstat(fd, &stat); err != nil {
+		t.Errorf("reused fd closed by second Destroy(): Fstat() = %v", err)
+	}
+	if _, err := pwa.Allocate(pageSize); err != unix.EBADF {
+		t.Errorf("Allocate() after Destroy() got err %v, want EBADF", err)
+	}
 }
 
 func benchmarkSendRecv(b *testing.B, c *testConnection) {
