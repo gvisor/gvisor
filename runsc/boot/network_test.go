@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -97,16 +98,34 @@ func wrapEthernetFrame(dstMAC, srcMAC tcpip.LinkAddress, proto tcpip.NetworkProt
 	return frame
 }
 
-func waitForStatIncrement(t *testing.T, name string, stat *tcpip.StatCounter, baseline uint64) {
+// checkPacket writes packet to w and checks that the stack delivers it, or
+// rejects its source address.
+func checkPacket(
+	t *testing.T,
+	stats *tcpip.IPStats,
+	w io.Writer,
+	packet []byte,
+	wantDelivered bool,
+) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if stat.Value() >= baseline+1 {
-			return
-		}
+	delivered, invalidSrc := stats.PacketsDelivered, stats.InvalidSourceAddressesReceived
+	beforeDelivered, beforeInvalidSrc := delivered.Value(), invalidSrc.Value()
+	if _, err := w.Write(packet); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	for delivered.Value() == beforeDelivered && invalidSrc.Value() == beforeInvalidSrc {
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %s to increment from %d (got %d)", name, baseline, stat.Value())
+	wantDeliveredDelta, wantInvalidSrcDelta := uint64(0), uint64(1)
+	if wantDelivered {
+		wantDeliveredDelta, wantInvalidSrcDelta = 1, 0
+	}
+	if got := delivered.Value() - beforeDelivered; got != wantDeliveredDelta {
+		t.Errorf("PacketsDelivered delta = %d, want %d", got, wantDeliveredDelta)
+	}
+	if got := invalidSrc.Value() - beforeInvalidSrc; got != wantInvalidSrcDelta {
+		t.Errorf("InvalidSourceAddressesReceived delta = %d, want %d", got, wantInvalidSrcDelta)
+	}
 }
 
 func TestReceiveBufferLimitFollowsMemory(t *testing.T) {
@@ -239,56 +258,18 @@ func TestCreateLinksAndRoutesExternalLoopback(t *testing.T) {
 				t.Errorf("stack-wide IPv4 AllowExternalLoopbackTrafficOption = true, want false")
 			}
 
-			invalidSrc := s.Stats().IP.InvalidSourceAddressesReceived
-			delivered := s.Stats().IP.PacketsDelivered
-
-			// 1. IPv4 loopback-sourced packet on the proxy link.
-			beforeDelivered := delivered.Value()
-			beforeInvalidSrc := invalidSrc.Value()
-			v4ProxyPkt := buildICMPv4EchoPacket(loopbackIPv4, proxyIPv4)
-			if _, err := proxyPeerFile.Write(v4ProxyPkt); err != nil {
-				t.Fatalf("proxyPeerFile.Write(v4): %v", err)
-			}
-			if tc.allowExternalLoopbackTraffic {
-				waitForStatIncrement(t, "PacketsDelivered", delivered, beforeDelivered)
-				if got := invalidSrc.Value() - beforeInvalidSrc; got != 0 {
-					t.Errorf("proxy IPv4 loopback src InvalidSourceAddressesReceived delta = %d, want 0", got)
-				}
-			} else {
-				waitForStatIncrement(t, "InvalidSourceAddressesReceived", invalidSrc, beforeInvalidSrc)
-				if got := delivered.Value() - beforeDelivered; got != 0 {
-					t.Errorf("proxy IPv4 loopback src PacketsDelivered delta = %d, want 0", got)
-				}
-			}
-
-			// 2. IPv6 loopback-sourced packet on the proxy link must always be rejected.
-			beforeDelivered = delivered.Value()
-			beforeInvalidSrc = invalidSrc.Value()
-			v6ProxyPkt := buildICMPv6EchoPacket(header.IPv6Loopback, proxyIPv6)
-			if _, err := proxyPeerFile.Write(v6ProxyPkt); err != nil {
-				t.Fatalf("proxyPeerFile.Write(v6): %v", err)
-			}
-			waitForStatIncrement(t, "InvalidSourceAddressesReceived", invalidSrc, beforeInvalidSrc)
-			if got := delivered.Value() - beforeDelivered; got != 0 {
-				t.Errorf("proxy IPv6 loopback src PacketsDelivered delta = %d, want 0", got)
-			}
-
-			// 3. IPv4 loopback-sourced packet on an extra non-proxy link must always be rejected.
-			beforeDelivered = delivered.Value()
-			beforeInvalidSrc = invalidSrc.Value()
-			v4EthFrame := wrapEthernetFrame(
+			stats := s.Stats().IP
+			// The option decides about an IPv4 loopback source on the proxy link.
+			checkPacket(t, &stats, proxyPeerFile, buildICMPv4EchoPacket(loopbackIPv4, proxyIPv4), tc.allowExternalLoopbackTraffic)
+			// An IPv6 loopback source is always rejected.
+			checkPacket(t, &stats, proxyPeerFile, buildICMPv6EchoPacket(header.IPv6Loopback, proxyIPv6), false /* wantDelivered */)
+			// So is an IPv4 loopback source on another link.
+			checkPacket(t, &stats, ethPeerFile, wrapEthernetFrame(
 				tcpip.LinkAddress(ethMAC),
 				peerMAC,
 				header.IPv4ProtocolNumber,
 				buildICMPv4EchoPacket(loopbackIPv4, ethIPv4),
-			)
-			if _, err := ethPeerFile.Write(v4EthFrame); err != nil {
-				t.Fatalf("ethPeerFile.Write(v4): %v", err)
-			}
-			waitForStatIncrement(t, "InvalidSourceAddressesReceived", invalidSrc, beforeInvalidSrc)
-			if got := delivered.Value() - beforeDelivered; got != 0 {
-				t.Errorf("eth0 IPv4 loopback src PacketsDelivered delta = %d, want 0", got)
-			}
+			), false /* wantDelivered */)
 		})
 	}
 }
