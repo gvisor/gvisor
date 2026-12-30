@@ -288,7 +288,7 @@ func TestFDParkingSidecar(t *testing.T) {
 				t.Fatalf("error creating container: %v", err)
 			}
 			defer restored.Destroy()
-			if err := restored.Restore(conf, imageDir, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			if err := restored.Restore(conf, imageDir, sandbox.DirectIOOff, false /* background */, sandbox.BackgroundLoadEager, nil /* networkArgs */); err != nil {
 				t.Fatalf("error restoring container: %v", err)
 			}
 			sidecar = checkHeld(t, restored, desc.Requirements.ParkedFDPredicate != "")

@@ -23,8 +23,10 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
@@ -49,25 +51,25 @@ func openSaveTestFile(tb testing.TB, dir string) *os.File {
 	return file
 }
 
-func newSaveTestMemoryFileWithOpts(t *testing.T, dir string, opts MemoryFileOpts) *MemoryFile {
-	t.Helper()
-	file := openSaveTestFile(t, dir)
+func newSaveTestMemoryFileWithOpts(tb testing.TB, dir string, opts MemoryFileOpts) *MemoryFile {
+	tb.Helper()
+	file := openSaveTestFile(tb, dir)
 	opts.DelayedEviction = DelayedEvictionDisabled
 	opts.DisableMemoryAccounting = true
 	f, err := NewMemoryFile(file, opts)
 	if err != nil {
 		file.Close()
-		t.Fatalf("NewMemoryFile: %v", err)
+		tb.Fatalf("NewMemoryFile: %v", err)
 	}
-	t.Cleanup(f.Destroy)
+	tb.Cleanup(f.Destroy)
 	return f
 }
 
 // newSaveTestMemoryFile returns a MemoryFile backed by a file in dir, or by a
 // memfd if dir is empty.
-func newSaveTestMemoryFile(t *testing.T, dir string, diskBacked bool) *MemoryFile {
-	t.Helper()
-	return newSaveTestMemoryFileWithOpts(t, dir, MemoryFileOpts{DiskBackedFile: diskBacked})
+func newSaveTestMemoryFile(tb testing.TB, dir string, diskBacked bool) *MemoryFile {
+	tb.Helper()
+	return newSaveTestMemoryFileWithOpts(tb, dir, MemoryFileOpts{DiskBackedFile: diskBacked})
 }
 
 func allocateSaveTestPages(t *testing.T, f *MemoryFile) memmap.FileRange {
@@ -214,6 +216,82 @@ func TestUnaccountedUsage(t *testing.T) {
 	}
 }
 
+func TestUpdateUsageAcrossSave(t *testing.T) {
+	pageSize := uint64(hostarch.PageSize)
+	f := newSaveTestMemoryFileWithOpts(t, "", MemoryFileOpts{
+		AdviseNoHugepage: true,
+		DisableSeekData:  true,
+	})
+	zero, err := f.Allocate(pageSize, AllocOpts{Mode: AllocateUncommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.DecRef(zero)
+	tail, err := f.Allocate(2*pageSize, AllocOpts{Mode: AllocateUncommitted, MemCgID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.DecRef(tail)
+	writeMappedPage(f, zero, 0, 0)
+	writeMappedPage(f, tail, 0, 1)
+
+	saved := false
+	f.mu.Lock()
+	err = f.updateUsageLocked(nil, func(mapping, vec []byte) error {
+		if err := mincore(mapping, vec); err != nil || saved {
+			return err
+		}
+		if vec[0]&1 == 0 {
+			return fmt.Errorf("zero page was not resident in the first mincore sample")
+		}
+		// Pause this scan after sampling and finish the save before the
+		// scan reacquires f.mu to reconcile its sample.
+		if err := f.SaveTo(t.Context(), io.Discard, &SaveOpts{ExcludeCommittedZeroPages: true}); err != nil {
+			return fmt.Errorf("SaveTo: %w", err)
+		}
+		var resident [1]byte
+		if err := mincore(mapping[:pageSize], resident[:]); err != nil {
+			return err
+		}
+		if resident[0]&1 != 0 {
+			return fmt.Errorf("SaveTo did not punch the sampled zero page")
+		}
+		saved = true
+		writeMappedPage(f, tail, 1, 1)
+		return nil
+	})
+	f.mu.Unlock()
+	if err != nil {
+		t.Fatalf("usage scan: %v", err)
+	}
+	if !saved {
+		t.Fatal("usage scan did not sample the zero range")
+	}
+
+	f.mu.Lock()
+	committed := f.knownCommittedBytes
+	stale := f.memAcct.FindSegment(zero.Start).ValuePtr().knownCommitted
+	f.mu.Unlock()
+	if stale {
+		t.Error("pre-save mincore sample marked the punched page committed")
+	}
+	if want := 2 * pageSize; committed != want {
+		t.Errorf("known committed bytes after save and continued scan: got %d, want %d", committed, want)
+	}
+
+	// A new scan must account for a new write to the previously punched range.
+	writeMappedPage(f, zero, 0, 1)
+	if err := f.UpdateUsage(map[uint32]struct{}{0: {}}); err != nil {
+		t.Fatalf("UpdateUsage after a new write: %v", err)
+	}
+	f.mu.Lock()
+	recommitted := f.memAcct.FindSegment(zero.Start).ValuePtr().knownCommitted
+	f.mu.Unlock()
+	if !recommitted {
+		t.Error("fresh usage scan did not account for the newly written page")
+	}
+}
+
 func TestSaveToPreservesContents(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -271,8 +349,8 @@ func TestSaveToPreservesContents(t *testing.T) {
 	}
 }
 
-func saveTestPageFiles(t *testing.T, f *MemoryFile, exclude bool) ([]byte, []byte) {
-	t.Helper()
+func saveTestPageFiles(tb testing.TB, f *MemoryFile, exclude bool) ([]byte, []byte) {
+	tb.Helper()
 	var metadata bytes.Buffer
 	var pages bytes.Buffer
 	saveDone := make(chan error, 1)
@@ -281,7 +359,7 @@ func saveTestPageFiles(t *testing.T, f *MemoryFile, exclude bool) ([]byte, []byt
 		func(err error) { saveDone <- err },
 	)
 	if err != nil {
-		t.Fatalf("StartAsyncPagesFileSave: %v", err)
+		tb.Fatalf("StartAsyncPagesFileSave: %v", err)
 	}
 	saveErr := f.SaveTo(context.Background(), &metadata, &SaveOpts{
 		ExcludeCommittedZeroPages: exclude,
@@ -290,13 +368,13 @@ func saveTestPageFiles(t *testing.T, f *MemoryFile, exclude bool) ([]byte, []byt
 	apfs.MemoryFilesDone()
 	asyncErr := <-saveDone
 	if saveErr != nil {
-		t.Fatalf("SaveTo: %v", saveErr)
+		tb.Fatalf("SaveTo: %v", saveErr)
 	}
 	if asyncErr != nil {
-		t.Fatalf("asynchronous page save: %v", asyncErr)
+		tb.Fatalf("asynchronous page save: %v", asyncErr)
 	}
 	if got, want := uint64(pages.Len()), f.knownCommittedBytes; got != want {
-		t.Fatalf("pages file length is %d, want %d", got, want)
+		tb.Fatalf("pages file length is %d, want %d", got, want)
 	}
 	return metadata.Bytes(), pages.Bytes()
 }
@@ -446,6 +524,584 @@ func BenchmarkSaveToCommittedZeroPages(b *testing.B) {
 				b.StopTimer()
 				f.DecRef(fr)
 				f.Destroy()
+			}
+		})
+	}
+}
+
+// countingAsyncReader counts reads started on an AsyncReader.
+type countingAsyncReader struct {
+	stateio.AsyncReader
+	reads  atomicbitops.Int32
+	closes atomicbitops.Int32
+}
+
+func (r *countingAsyncReader) Close() error {
+	r.closes.Add(1)
+	return r.AsyncReader.Close()
+}
+
+func (r *countingAsyncReader) AddRead(id int, off int64, dstFile stateio.DestinationFile, dstFR memmap.FileRange, dstMap []byte) {
+	r.reads.Add(1)
+	r.AsyncReader.AddRead(id, off, dstFile, dstFR, dstMap)
+}
+
+func (r *countingAsyncReader) AddReadv(id int, off int64, total uint64, dstFile stateio.DestinationFile, dstFRs []memmap.FileRange, dstMaps []unix.Iovec) {
+	r.reads.Add(1)
+	r.AsyncReader.AddReadv(id, off, total, dstFile, dstFRs, dstMaps)
+}
+
+// TestAsyncPageLoadLazy checks that lazy loading reads only awaited pages, and
+// that AwaitLoadAll loads the remaining pages.
+func TestAsyncPageLoadLazy(t *testing.T) {
+	const pages = 16
+	pageSize := uint64(hostarch.PageSize)
+	f := newSaveTestMemoryFile(t, "", false)
+	fr := allocateSaveTestPages(t, f)
+	for i := range pages {
+		pwritePage(t, f, fr, i, byte(i+1))
+	}
+	var data, meta bytes.Buffer
+	saveDone := make(chan error, 1)
+	apfs, err := StartAsyncPagesFileSave(stateio.NewIOWriter(&data, pageSize, 1, 1), func(err error) { saveDone <- err })
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileSave: %v", err)
+	}
+	if err := f.SaveTo(context.Background(), &meta, &SaveOpts{PagesFile: apfs}); err != nil {
+		t.Fatalf("SaveTo: %v", err)
+	}
+	apfs.MemoryFilesDone()
+	if err := <-saveDone; err != nil {
+		t.Fatalf("async page save: %v", err)
+	}
+
+	// Each read is one page, so the number of reads is the number of pages read.
+	r := &countingAsyncReader{AsyncReader: stateio.NewIOReader(bytes.NewReader(data.Bytes()), pageSize, 1, 4)}
+	loadDone := make(chan error, 1)
+	apfl, err := StartAsyncPagesFileLoad(r, func(err error) { loadDone <- err }, nil, AsyncPagesFileLoadOpts{Lazy: true})
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileLoad: %v", err)
+	}
+	rf := newSaveTestMemoryFile(t, "", false)
+	if err := rf.LoadFrom(context.Background(), bytes.NewReader(meta.Bytes()), &LoadOpts{PagesFile: apfl}); err != nil {
+		t.Fatalf("LoadFrom: %v", err)
+	}
+	t.Cleanup(func() { rf.DecRef(fr) })
+	apfl.MemoryFilesDone()
+	ready := false
+	if err := apfl.RunIfNoError(func() { ready = true }); err != nil || !ready {
+		t.Fatalf("RunIfNoError with unloaded pages: err=%v, ready=%t", err, ready)
+	}
+
+	// Reads must update accounting before their waiters return, even if
+	// UpdateUsage has never scanned the backing file.
+	checkCommitted := func(want uint64) {
+		t.Helper()
+		rf.mu.Lock()
+		got := rf.knownCommittedBytes
+		rf.mu.Unlock()
+		if got != want {
+			t.Fatalf("known committed bytes: got %d, want %d", got, want)
+		}
+	}
+	checkCommitted(0)
+	// Give the loader time to start reads that it should not start.
+	time.Sleep(50 * time.Millisecond)
+	if got := r.reads.Load(); got != 0 {
+		t.Fatalf("got %d reads before any page is awaited, want 0", got)
+	}
+	amfl := rf.asyncPageLoad.Load()
+	if amfl == nil {
+		t.Fatal("async page load completed before any page was awaited")
+	}
+	if err := amfl.awaitLoad(memmap.FileRange{fr.Start + 3*pageSize, fr.Start + 4*pageSize}); err != nil {
+		t.Fatalf("awaitLoad: %v", err)
+	}
+	checkCommitted(pageSize)
+	if got := r.reads.Load(); got != 1 {
+		t.Fatalf("got %d reads after one page is awaited, want 1", got)
+	}
+	// The waiter is notified after its operation is processed. With no
+	// further demand, all slots are idle and must release their MemoryFiles.
+	for i := range apfl.ops {
+		if apfl.ops[i].amfl != nil {
+			t.Errorf("idle read slot %d retains a MemoryFile", i)
+		}
+	}
+	select {
+	case err := <-loadDone:
+		t.Fatalf("async page load completed with unloaded pages: %v", err)
+	default:
+	}
+
+	neighbor := memmap.FileRange{fr.Start + 2*pageSize, fr.Start + 3*pageSize}
+	if !rf.HasUnloadedPages(neighbor) {
+		t.Fatal("neighbor loaded before demand")
+	}
+	// Simulate a host huge page making a cold neighbor resident when the
+	// requested page is written. Commit it independently of the loader so
+	// the test also works on hosts with shmem THP disabled.
+	pwritePage(t, rf, fr, 2, 0xff)
+	memCgIDs := map[uint32]struct{}{0: {}}
+	checkResidentNeighbor := func() uint64 {
+		t.Helper()
+		// The requested page and neighbor are resident. A host with shmem
+		// THP may have made additional pages resident in the same range.
+		var resident [pages]byte
+		rf.forEachMappingSlice(fr, func(bs []byte) {
+			if err := mincore(bs, resident[:]); err != nil {
+				t.Fatalf("mincore: %v", err)
+			}
+		})
+		var want uint64
+		for _, v := range resident {
+			if v&1 != 0 {
+				want += pageSize
+			}
+		}
+		if resident[2]&1 == 0 || resident[3]&1 == 0 {
+			t.Fatalf("requested page and neighbor must both be resident: %v", resident)
+		}
+		if err := rf.UpdateUsage(memCgIDs); err != nil {
+			t.Fatalf("UpdateUsage: %v", err)
+		}
+		checkCommitted(want)
+		if !rf.HasUnloadedPages(neighbor) {
+			t.Fatal("usage scan removed a resident neighbor from the unloaded set")
+		}
+		return want
+	}
+	checkResidentNeighbor()
+	committed := checkResidentNeighbor()
+	rf.Decommit(neighbor)
+	checkCommitted(committed - pageSize)
+	if !rf.HasUnloadedPages(neighbor) {
+		t.Fatal("decommit removed a resident neighbor from the unloaded set")
+	}
+	pwritePage(t, rf, fr, 2, 0xff)
+	committed = checkResidentNeighbor()
+	if err := amfl.awaitLoad(neighbor); err != nil {
+		t.Fatalf("awaitLoad neighbor: %v", err)
+	}
+	checkCommitted(committed)
+	if rf.HasUnloadedPages(neighbor) {
+		t.Fatal("read completion left the neighbor in the unloaded set")
+	}
+
+	if err := rf.AwaitLoadAll(); err != nil {
+		t.Fatalf("AwaitLoadAll: %v", err)
+	}
+	select {
+	case err := <-loadDone:
+		if err != nil {
+			t.Fatalf("async page load: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for async page load to complete")
+	}
+	if got := r.reads.Load(); got != pages {
+		t.Errorf("got %d reads in total, want %d", got, pages)
+	}
+	buf := make([]byte, pageSize)
+	for i := range pages {
+		if _, err := unix.Pread(rf.FD(), buf, int64(fr.Start+uint64(i)*pageSize)); err != nil {
+			t.Fatalf("Pread page %d: %v", i, err)
+		}
+		if got, want := buf[17], byte(i+1); got != want {
+			t.Errorf("page %d: got %d, want %d", i, got, want)
+		}
+	}
+	checkCommitted(pages * pageSize)
+	if rf.HasUnloadedPages(fr) {
+		t.Fatal("AwaitLoadAll left pages in the unloaded set")
+	}
+	rf.Decommit(memmap.FileRange{fr.Start + 3*pageSize, fr.Start + 4*pageSize})
+	checkCommitted((pages - 1) * pageSize)
+}
+
+func TestLazyRestoreCoalescesMemoryAccounting(t *testing.T) {
+	const coldID = 1
+	pageSize := uint64(hostarch.PageSize)
+	opts := MemoryFileOpts{AdviseNoHugepage: true}
+	src := newSaveTestMemoryFileWithOpts(t, "", opts)
+	cold, err := src.Allocate(3*pageSize, AllocOpts{Mode: AllocateUncommitted, MemCgID: coldID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.DecRef(cold)
+	// Keep the other cgroup's dirty page away from the cold range.
+	other, err := src.Allocate(pageSize, AllocOpts{Mode: AllocateUncommitted, Dir: TopDown, MemCgID: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.DecRef(other)
+	writeMappedPage(src, cold, 0, 1)
+	writeMappedPage(src, cold, 2, 2)
+	meta, pages := saveTestPageFiles(t, src, true)
+
+	dst := newSaveTestMemoryFileWithOpts(t, "", opts)
+	r := &countingAsyncReader{AsyncReader: stateio.NewIOReader(bytes.NewReader(pages), pageSize, 1, 1)}
+	loadDone := make(chan error, 1)
+	apfl, err := StartAsyncPagesFileLoad(r, func(err error) { loadDone <- err }, nil, AsyncPagesFileLoadOpts{Lazy: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = dst.LoadFrom(t.Context(), bytes.NewReader(meta), &LoadOpts{PagesFile: apfl})
+	apfl.MemoryFilesDone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		dst.DecRef(cold)
+		dst.DecRef(other)
+		if err := <-loadDone; err != nil {
+			t.Errorf("async page load: %v", err)
+		}
+	}()
+
+	// An unaccounted write in a different cgroup keeps cold refreshes from
+	// taking UpdateUsage's fast path, even after the first scan.
+	writeMappedPage(dst, other, 0, 1)
+	memCgIDs := map[uint32]struct{}{coldID: {}}
+	for scan := 1; scan <= 2; scan++ {
+		if got, err := dst.UnaccountedUsage(); err != nil || got == 0 {
+			t.Fatalf("UnaccountedUsage before scan %d: got (%d, %v), want positive unaccounted usage", scan, got, err)
+		}
+		var calls, sampled int
+		dst.mu.Lock()
+		err := dst.updateUsageLocked(memCgIDs, func(mapping, vec []byte) error {
+			calls++
+			sampled += len(mapping)
+			return mincore(mapping, vec)
+		})
+		committed := dst.knownCommittedBytes
+		dst.mu.Unlock()
+		if err != nil {
+			t.Fatalf("usage scan %d: %v", scan, err)
+		}
+		if calls != 1 || uint64(sampled) != cold.Length() {
+			t.Errorf("cold usage scan %d: got %d mincore calls over %d bytes, want 1 over %d bytes", scan, calls, sampled, cold.Length())
+		}
+		if committed != 0 || r.reads.Load() != 0 {
+			t.Fatalf("cold usage scan %d: got %d committed bytes and %d checkpoint reads, want zero", scan, committed, r.reads.Load())
+		}
+	}
+
+	for i, want := range []byte{1, 0, 2} {
+		start := cold.Start + uint64(i)*pageSize
+		page := memmap.FileRange{Start: start, End: start + pageSize}
+		if got := dst.HasUnloadedPages(page); got != (want != 0) {
+			t.Errorf("page %d unloaded: got %t, want %t", i, got, want != 0)
+		}
+		blocks, err := dst.MapInternal(page, hostarch.Read)
+		if err != nil {
+			t.Fatalf("MapInternal page %d: %v", i, err)
+		}
+		if got := blocks.Head().ToSlice()[17]; got != want {
+			t.Errorf("page %d: got %d, want %d", i, got, want)
+		}
+	}
+	if got := r.reads.Load(); got != 2 {
+		t.Errorf("checkpoint reads: got %d, want 2", got)
+	}
+	if dst.HasUnloadedPages(cold) {
+		t.Error("after mapping all pages, cold range still has unloaded pages")
+	}
+}
+
+func saveAsyncTestPages(t *testing.T) (fr memmap.FileRange, data, meta []byte) {
+	t.Helper()
+	f := newSaveTestMemoryFile(t, "", false)
+	fr = allocateSaveTestPages(t, f)
+	for i := range 16 {
+		pwritePage(t, f, fr, i, byte(i+1))
+	}
+	meta, data = saveTestPageFiles(t, f, false)
+	return fr, data, meta
+}
+
+type closeCheckingReader struct {
+	stateio.AsyncReader
+	check func()
+}
+
+func (r *closeCheckingReader) Close() error {
+	r.check()
+	return r.AsyncReader.Close()
+}
+
+func TestAsyncPageLoadLazyError(t *testing.T) {
+	fr, _, meta := saveAsyncTestPages(t)
+	rf := newSaveTestMemoryFile(t, "", false)
+	// A short read writes to the backing file but does not load a page.
+	pageSize := uint64(hostarch.PageSize)
+	r := &closeCheckingReader{AsyncReader: stateio.NewIOReader(bytes.NewReader([]byte{1}), pageSize, 1, 1)}
+	loadDone := make(chan error, 1)
+	var apfl *AsyncPagesFileLoad
+	r.check = func() {
+		if err := apfl.Err(); !linuxerr.Equals(linuxerr.EIO, err) {
+			t.Errorf("Err before Close: got %v, want EIO", err)
+		}
+		ready := false
+		if err := apfl.RunIfNoError(func() { ready = true }); !linuxerr.Equals(linuxerr.EIO, err) || ready {
+			t.Errorf("RunIfNoError before Close: err=%v, ready=%t, want EIO and false", err, ready)
+		}
+		select {
+		case err := <-loadDone:
+			t.Errorf("load callback ran before Close: %v", err)
+		default:
+		}
+	}
+	apfl, err := StartAsyncPagesFileLoad(r, func(err error) { loadDone <- err }, nil, AsyncPagesFileLoadOpts{Lazy: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rf.LoadFrom(context.Background(), bytes.NewReader(meta), &LoadOpts{PagesFile: apfl}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rf.DecRef(fr) })
+	apfl.MemoryFilesDone()
+	waitDone := make(chan error, 1)
+	go func() { waitDone <- rf.AwaitLoadAll() }()
+	for _, done := range []<-chan error{waitDone, loadDone} {
+		select {
+		case err := <-done:
+			if !linuxerr.Equals(linuxerr.EIO, err) {
+				t.Errorf("page loading: got %v, want EIO", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for failed page load")
+		}
+	}
+	if err := rf.UpdateUsage(nil); err != nil {
+		t.Fatalf("UpdateUsage after short read: %v", err)
+	}
+	rf.mu.Lock()
+	committed := rf.memAcct.FindSegment(fr.Start).ValuePtr().knownCommitted
+	rf.mu.Unlock()
+	if !committed {
+		t.Error("usage scan did not account for the partially written page")
+	}
+	failed := memmap.FileRange{fr.Start, fr.Start + pageSize}
+	if !rf.HasUnloadedPages(failed) {
+		t.Error("usage scan removed the failed page from the unloaded set")
+	}
+	if _, err := rf.MapInternal(failed, hostarch.Read); !linuxerr.Equals(linuxerr.EIO, err) {
+		t.Errorf("MapInternal after short read: got %v, want EIO", err)
+	}
+}
+
+func TestAsyncPageLoadErrorDuringReadyPublication(t *testing.T) {
+	var apfl AsyncPagesFileLoad
+	checked := make(chan struct{})
+	publish := make(chan struct{})
+	recorded := make(chan struct{})
+	go func() {
+		<-checked
+		apfl.mu.Lock()
+		defer apfl.mu.Unlock()
+		defer close(recorded)
+
+		// Probe the lock setError needs. If the callback owns it, let
+		// publication proceed so setError can finish. If the lock is free,
+		// force the error to be recorded before publication.
+		if apfl.errMu.TryLock() {
+			apfl.errMu.Unlock()
+			defer close(publish)
+		} else {
+			close(publish)
+		}
+		apfl.setError(linuxerr.EIO)
+	}()
+
+	var errAtPublication error
+	err := apfl.RunIfNoError(func() {
+		close(checked)
+		<-publish
+		errAtPublication = apfl.Err()
+	})
+	if err != nil {
+		t.Fatalf("RunIfNoError: got %v, want successful publication", err)
+	}
+	<-recorded
+	if errAtPublication != nil {
+		t.Errorf("published readiness after terminal page-load error %v", errAtPublication)
+	}
+	if err := apfl.Err(); !linuxerr.Equals(linuxerr.EIO, err) {
+		t.Errorf("Err after publication and error recording: got %v, want EIO", err)
+	}
+}
+
+func TestAsyncPageLoadDiscard(t *testing.T) {
+	for _, files := range []int{1, 3} {
+		for _, demand := range []bool{false, true} {
+			for _, lazy := range []bool{false, true} {
+				t.Run(fmt.Sprintf("files=%d/demand=%t/lazy=%t", files, demand, lazy), func(t *testing.T) {
+					pageSize := uint64(hostarch.PageSize)
+					fr, data, meta := saveAsyncTestPages(t)
+					r := &countingAsyncReader{AsyncReader: stateio.NewIOReader(bytes.NewReader(data), pageSize, 1, 4)}
+					loadDone := make(chan error, 1)
+					apfl, err := StartAsyncPagesFileLoad(r, func(err error) { loadDone <- err }, nil, AsyncPagesFileLoadOpts{Lazy: lazy, Throttled: !lazy})
+					if err != nil {
+						t.Fatal(err)
+					}
+					var callbacks atomicbitops.Int32
+					restored := make([]*MemoryFile, 0, files)
+					for range files {
+						rf := newSaveTestMemoryFile(t, "", false)
+						if err := rf.LoadFrom(context.Background(), bytes.NewReader(meta), &LoadOpts{
+							PagesFile: apfl,
+							DoneCallback: func(err error) {
+								if err != nil {
+									t.Errorf("MemoryFile load: %v", err)
+								}
+								callbacks.Add(1)
+							},
+						}); err != nil {
+							t.Fatal(err)
+						}
+						restored = append(restored, rf)
+					}
+					apfl.MemoryFilesDone()
+					for _, rf := range restored {
+						if demand {
+							// Eager loading may have completed already.
+							if amfl := rf.asyncPageLoad.Load(); amfl != nil {
+								if err := amfl.awaitLoad(memmap.FileRange{fr.Start, fr.Start + pageSize}); err != nil {
+									t.Fatal(err)
+								}
+							}
+						}
+						rf.DecRef(fr)
+						if err := rf.AwaitLoadAll(); err != nil {
+							t.Fatalf("AwaitLoadAll after discard: %v", err)
+						}
+					}
+					select {
+					case err := <-loadDone:
+						if err != nil {
+							t.Fatal(err)
+						}
+					case <-time.After(5 * time.Second):
+						t.Fatal("page loading did not complete after the remaining cold pages were discarded")
+					}
+					for _, rf := range restored {
+						if rf.IsAsyncLoading() {
+							t.Error("MemoryFile is still asynchronously loading")
+						}
+					}
+					if got := callbacks.Load(); got != int32(files) {
+						t.Errorf("got %d completion callbacks, want %d", got, files)
+					}
+					if got := r.closes.Load(); got != 1 {
+						t.Errorf("pages reader closed %d times, want 1", got)
+					}
+					if lazy {
+						wantReads := int32(0)
+						if demand {
+							wantReads = int32(files)
+						}
+						if got := r.reads.Load(); got != wantReads {
+							t.Errorf("got %d reads, want %d", got, wantReads)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestAsyncPageLoadLazyUnthrottle checks that unthrottling a lazy loader still
+// starts no reads of pages without waiters.
+func TestAsyncPageLoadLazyUnthrottle(t *testing.T) {
+	pageSize := uint64(hostarch.PageSize)
+	fr, data, meta := saveAsyncTestPages(t)
+	r := &countingAsyncReader{AsyncReader: stateio.NewIOReader(bytes.NewReader(data), pageSize, 1, 4)}
+	loadDone := make(chan error, 1)
+	apfl, err := StartAsyncPagesFileLoad(r, func(err error) { loadDone <- err }, nil, AsyncPagesFileLoadOpts{Throttled: true, Lazy: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rf := newSaveTestMemoryFile(t, "", false)
+	if err := rf.LoadFrom(context.Background(), bytes.NewReader(meta), &LoadOpts{PagesFile: apfl}); err != nil {
+		t.Fatal(err)
+	}
+	apfl.MemoryFilesDone()
+	apfl.Unthrottle()
+	time.Sleep(50 * time.Millisecond)
+	if got := r.reads.Load(); got != 0 {
+		t.Fatalf("got %d reads after unthrottling without waiters, want 0", got)
+	}
+	if err := rf.asyncPageLoad.Load().awaitLoad(memmap.FileRange{fr.Start, fr.Start + pageSize}); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.reads.Load(); got != 1 {
+		t.Fatalf("got %d reads after one page is awaited, want 1", got)
+	}
+	if err := rf.AwaitLoadAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-loadDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// BenchmarkAsyncPageLoad measures loading a checkpoint with eager background
+// reads and with lazy reads drained by AwaitLoadAll.
+func BenchmarkAsyncPageLoad(b *testing.B) {
+	const size = 16 << 20
+	src := newSaveTestMemoryFile(b, "", false)
+	fr, err := src.Allocate(size, AllocOpts{Mode: AllocateUncommitted})
+	if err != nil {
+		b.Fatalf("Allocate: %v", err)
+	}
+	b.Cleanup(func() { src.DecRef(fr) })
+	if _, err := unix.Pwrite(src.FD(), bytes.Repeat([]byte{1}, size), int64(fr.Start)); err != nil {
+		b.Fatalf("Pwrite: %v", err)
+	}
+	metadata, pages := saveTestPageFiles(b, src, false)
+
+	for _, lazy := range []bool{false, true} {
+		b.Run(fmt.Sprintf("lazy=%t", lazy), func(b *testing.B) {
+			b.SetBytes(size)
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				file := openSaveTestFile(b, "")
+				dst, err := NewMemoryFile(file, MemoryFileOpts{
+					DelayedEviction:         DelayedEvictionDisabled,
+					DisableMemoryAccounting: true,
+				})
+				if err != nil {
+					file.Close()
+					b.Fatalf("NewMemoryFile: %v", err)
+				}
+				loadDone := make(chan error, 1)
+				apfl, err := StartAsyncPagesFileLoad(
+					stateio.NewIOReader(bytes.NewReader(pages), 1<<20, 128 /* maxRanges */, 4 /* maxParallel */),
+					func(err error) { loadDone <- err }, nil, AsyncPagesFileLoadOpts{Lazy: lazy})
+				if err != nil {
+					dst.Destroy()
+					b.Fatalf("StartAsyncPagesFileLoad: %v", err)
+				}
+
+				b.StartTimer()
+				loadErr := dst.LoadFrom(context.Background(), bytes.NewReader(metadata), &LoadOpts{PagesFile: apfl})
+				apfl.MemoryFilesDone()
+				if lazy && loadErr == nil {
+					loadErr = dst.AwaitLoadAll()
+				}
+				asyncErr := <-loadDone
+				b.StopTimer()
+				if loadErr != nil {
+					dst.Destroy()
+					b.Fatalf("LoadFrom: %v", loadErr)
+				}
+				if asyncErr != nil {
+					dst.Destroy()
+					b.Fatalf("async page load: %v", asyncErr)
+				}
+				dst.DecRef(fr)
+				dst.Destroy()
 			}
 		})
 	}

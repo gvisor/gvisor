@@ -344,13 +344,14 @@ func (k *Kernel) loadMemoryFiles(ctx context.Context, r io.Reader) error {
 //   - Report errors as they occur.
 type AsyncMFLoader struct {
 	// privateMFsChan is used to tell the background goroutine about private
-	// MemoryFiles, once they are known. This channel is written to exactly once.
+	// MemoryFiles, once they are known. KickoffPrivate may be called once.
 	privateMFsChan chan privateMFsInfo
+	abort          chan struct{}
+	abortOnce      sync.Once
 
-	// Error fields are published by WaitGroup completion rather than a mutex:
+	// Error fields are published by the corresponding completion signals:
 	// mainMFStartWg publishes mainMetadataErr and apfl, metadataWg publishes
-	// metadataErr, and loadWg publishes loadErr. Readers wait for the
-	// corresponding group.
+	// metadataErr, and closing loadDone publishes loadErr.
 	// checklocks cannot express these completion-based publication boundaries.
 	mainMFStartWg   sync.WaitGroup
 	mainMetadataErr error
@@ -361,8 +362,8 @@ type AsyncMFLoader struct {
 	metadataWg  sync.WaitGroup
 	metadataErr error
 
-	loadWg  sync.WaitGroup
-	loadErr error
+	loadDone chan struct{}
+	loadErr  error
 }
 
 type privateMFsInfo struct {
@@ -380,37 +381,42 @@ type privateMFsInfo struct {
 func NewAsyncMFLoader(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, pageLoadOpts pgalloc.AsyncPagesFileLoadOpts) *AsyncMFLoader {
 	mfl := &AsyncMFLoader{
 		privateMFsChan: make(chan privateMFsInfo, 1),
+		abort:          make(chan struct{}),
+		loadDone:       make(chan struct{}),
 	}
 	mfl.mainMFStartWg.Add(1)
 	mfl.metadataWg.Add(1)
-	mfl.loadWg.Add(1)
 	go mfl.backgroundGoroutine(pagesMetadata, pagesFile, mainMF, timeline, pageLoadOpts)
 	return mfl
 }
 
 func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pagesFile stateio.AsyncReader, mainMF *pgalloc.MemoryFile, timeline *timing.Timeline, pageLoadOpts pgalloc.AsyncPagesFileLoadOpts) {
 	defer timeline.End()
-	defer pagesMetadata.Close()
 	cu := cleanup.Make(func() {
+		pagesMetadata.Close()
 		mfl.metadataWg.Done()
-		mfl.loadWg.Done()
 	})
 	defer cu.Clean()
 
-	mfl.loadWg.Add(1)
 	apfl, err := pgalloc.StartAsyncPagesFileLoad(pagesFile, func(err error) {
-		defer mfl.loadWg.Done()
 		mfl.loadErr = err
+		close(mfl.loadDone)
 	}, timeline, pageLoadOpts) // transfers ownership of pagesFile
 	if err != nil {
-		mfl.loadWg.Done()
+		close(mfl.loadDone)
 		mfl.mainMetadataErr = err
 		mfl.metadataErr = err
 		mfl.mainMFStartWg.Done()
 		log.Warningf("Failed to start async page loading: %v", err)
 		return
 	}
-	cu.Add(apfl.MemoryFilesDone)
+	cu.Add(func() {
+		if mfl.metadataErr != nil {
+			apfl.Abort()
+		} else {
+			apfl.MemoryFilesDone()
+		}
+	})
 	mfl.apfl = apfl
 
 	opts := pgalloc.LoadOpts{
@@ -432,7 +438,13 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
 		return
 	}
 	timeline.Reached("waiting for privateMF info")
-	info := <-mfl.privateMFsChan
+	var info privateMFsInfo
+	select {
+	case info = <-mfl.privateMFsChan:
+	case <-mfl.abort:
+		mfl.metadataErr = fmt.Errorf("restore aborted before loading private MemoryFiles")
+		return
+	}
 	timeline.Reached("received privateMFs info")
 	log.Infof("Loading metadata for %d private MemoryFiles", len(info.mfmap))
 	if err := loadPrivateMemoryFiles(ctx, pagesMetadata, info.mfmap, info.fsCheckpointed, &opts); err != nil {
@@ -447,7 +459,12 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
 	cu.Release()()
 
 	// Wait for page loads to complete and report errors.
-	mfl.loadWg.Wait()
+	select {
+	case <-mfl.loadDone:
+	case <-mfl.abort:
+		apfl.Abort()
+		<-mfl.loadDone
+	}
 	if mfl.loadErr != nil {
 		timeline.Invalidate("page load failed")
 		log.Warningf("Failed to load MemoryFile pages: %v", mfl.loadErr)
@@ -456,7 +473,15 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(pagesMetadata io.ReadCloser, pages
 	log.Infof("All MemoryFile pages have been loaded.")
 }
 
+// Abort requests cleanup after a failed restore. Outstanding I/O may finish
+// asynchronously. It is safe to call Abort more than once.
+func (mfl *AsyncMFLoader) Abort() {
+	mfl.abortOnce.Do(func() { close(mfl.abort) })
+}
+
 // KickoffPrivate notifies the background goroutine of the private MemoryFiles.
+//
+// Preconditions: KickoffPrivate is called at most once.
 func (mfl *AsyncMFLoader) KickoffPrivate(ctx context.Context, mfmap map[checkpoint.ResourceID]*pgalloc.MemoryFile) {
 	mfl.privateMFsChan <- privateMFsInfo{
 		mfmap:          mfmap,
@@ -486,12 +511,24 @@ func (mfl *AsyncMFLoader) WaitMetadata() error {
 	return mfl.metadataErr
 }
 
+// RunIfNoPageLoadError runs f if page loading has not failed, or returns the
+// terminal error. f must not block or acquire locks. A nil mfl runs f directly.
+//
+// Preconditions: If mfl is non-nil, WaitMetadata has returned nil.
+func (mfl *AsyncMFLoader) RunIfNoPageLoadError(f func()) error {
+	if mfl == nil {
+		f()
+		return nil
+	}
+	return mfl.apfl.RunIfNoError(f)
+}
+
 // Wait waits for the background goroutine to successfully complete fully
 // loading all the MemoryFiles and report any errors.
 func (mfl *AsyncMFLoader) Wait() error {
 	if err := mfl.WaitMetadata(); err != nil {
 		return err
 	}
-	mfl.loadWg.Wait()
+	<-mfl.loadDone
 	return mfl.loadErr
 }
