@@ -118,6 +118,9 @@ type IoctlAllocOSEvent struct {
 	Status  uint32
 }
 
+// GetClient implements HasClient.GetClient.
+func (p *IoctlAllocOSEvent) GetClient() Handle { return p.HClient }
+
 // GetFrontendFD implements HasFrontendFD.GetFrontendFD.
 func (p *IoctlAllocOSEvent) GetFrontendFD() int32 {
 	return int32(p.FD)
@@ -148,6 +151,9 @@ type IoctlFreeOSEvent struct {
 	FD      uint32
 	Status  uint32
 }
+
+// GetClient implements HasClient.GetClient.
+func (p *IoctlFreeOSEvent) GetClient() Handle { return p.HClient }
 
 // GetFrontendFD implements HasFrontendFD.GetFrontendFD.
 func (p *IoctlFreeOSEvent) GetFrontendFD() int32 {
@@ -244,6 +250,9 @@ type IoctlExportToDMABufFD struct {
 // GetFrontendFD implements HasFrontendFD.GetFrontendFD.
 func (p *IoctlExportToDMABufFD) GetFrontendFD() int32 { return p.FD }
 
+// GetClient implements HasClient.GetClient.
+func (p *IoctlExportToDMABufFD) GetClient() Handle { return p.HClient }
+
 // SetFrontendFD implements HasFrontendFD.SetFrontendFD.
 func (p *IoctlExportToDMABufFD) SetFrontendFD(fd int32) { p.FD = fd }
 
@@ -278,6 +287,9 @@ type IoctlExportToDMABufFD_V570 struct {
 
 // GetFrontendFD implements HasFrontendFD.GetFrontendFD.
 func (p *IoctlExportToDMABufFD_V570) GetFrontendFD() int32 { return p.FD }
+
+// GetClient implements HasClient.GetClient.
+func (p *IoctlExportToDMABufFD_V570) GetClient() Handle { return p.HClient }
 
 // SetFrontendFD implements HasFrontendFD.SetFrontendFD.
 func (p *IoctlExportToDMABufFD_V570) SetFrontendFD(fd int32) { p.FD = fd }
@@ -314,6 +326,9 @@ type IoctlExportToDMABufFD_V580 struct {
 
 // GetFrontendFD implements HasFrontendFD.GetFrontendFD.
 func (p *IoctlExportToDMABufFD_V580) GetFrontendFD() int32 { return p.FD }
+
+// GetClient implements HasClient.GetClient.
+func (p *IoctlExportToDMABufFD_V580) GetClient() Handle { return p.HClient }
 
 // SetFrontendFD implements HasFrontendFD.SetFrontendFD.
 func (p *IoctlExportToDMABufFD_V580) SetFrontendFD(fd int32) { p.FD = fd }
@@ -555,6 +570,14 @@ type NVOS30_PARAMETERS struct {
 	Pad0    [4]byte
 }
 
+// Possible values for the channel field of NVOS30_PARAMETERS.Flags, from
+// src/common/sdk/nvidia/inc/nvos.h.
+const (
+	NVOS30_FLAGS_CHANNEL_SHIFT = 4
+	NVOS30_FLAGS_CHANNEL_MASK  = 0xf
+	NVOS30_FLAGS_CHANNEL_LIST  = 0
+)
+
 // GetStatus implements HasStatus.GetStatus.
 func (n *NVOS30_PARAMETERS) GetStatus() uint32 {
 	return n.Status
@@ -726,6 +749,9 @@ type NVOS34_PARAMETERS struct {
 	Flags          uint32
 }
 
+// GetClient implements HasClient.GetClient.
+func (n *NVOS34_PARAMETERS) GetClient() Handle { return n.HClient }
+
 // GetStatus implements HasStatus.GetStatus.
 func (n *NVOS34_PARAMETERS) GetStatus() uint32 {
 	return n.Status
@@ -815,6 +841,9 @@ type NVOS46_PARAMETERS struct {
 	Pad1      [4]byte
 }
 
+// GetClient implements HasClient.GetClient.
+func (n *NVOS46_PARAMETERS) GetClient() Handle { return n.Client }
+
 // GetStatus implements HasStatus.GetStatus.
 func (n *NVOS46_PARAMETERS) GetStatus() uint32 {
 	return n.Status
@@ -846,6 +875,9 @@ type NVOS46_PARAMETERS_V580 struct {
 	Pad1         [4]byte
 }
 
+// GetClient implements HasClient.GetClient.
+func (n *NVOS46_PARAMETERS_V580) GetClient() Handle { return n.Client }
+
 // GetStatus implements HasStatus.GetStatus.
 func (n *NVOS46_PARAMETERS_V580) GetStatus() uint32 {
 	return n.Status
@@ -871,6 +903,9 @@ type NVOS47_PARAMETERS struct {
 	Status    uint32
 	Pad1      [4]byte
 }
+
+// GetClient implements HasClient.GetClient.
+func (n *NVOS47_PARAMETERS) GetClient() Handle { return n.Client }
 
 // GetStatus implements HasStatus.GetStatus.
 func (n *NVOS47_PARAMETERS) GetStatus() uint32 {
@@ -899,6 +934,9 @@ type NVOS47_PARAMETERS_V550 struct {
 	Status    uint32
 	Pad1      [4]byte
 }
+
+// GetClient implements HasClient.GetClient.
+func (n *NVOS47_PARAMETERS_V550) GetClient() Handle { return n.Client }
 
 // GetStatus implements HasStatus.GetStatus.
 func (n *NVOS47_PARAMETERS_V550) GetStatus() uint32 {
@@ -948,6 +986,9 @@ type NVOS56_PARAMETERS struct {
 	Status         uint32
 	Pad1           [4]byte
 }
+
+// GetClient implements HasClient.GetClient.
+func (n *NVOS56_PARAMETERS) GetClient() Handle { return n.HClient }
 
 // GetStatus implements HasStatus.GetStatus.
 func (n *NVOS56_PARAMETERS) GetStatus() uint32 {
@@ -1020,6 +1061,39 @@ func (n *NVOS64_PARAMETERS) SetStatus(status uint32) {
 type HasFrontendFD interface {
 	GetFrontendFD() int32
 	SetFrontendFD(int32)
+}
+
+// HasClient is implemented by parameter structs that contain the handle of
+// the client of the request.
+type HasClient interface {
+	GetClient() Handle
+}
+
+// HasOtherClients is implemented by parameter structs that can name clients
+// other than the client of the request.
+type HasOtherClients interface {
+	// OtherClients returns the handles of those clients. A handle can be null.
+	OtherClients() []Handle
+}
+
+// HasSharedObject is implemented by parameter structs of requests for which
+// the driver duplicates an object of the client of the request.
+type HasSharedObject interface {
+	// SharedObject returns the handle of an object, which can be null. If
+	// ofParent is false, the driver duplicates that object. If ofParent is
+	// true, the driver duplicates the parent of that object.
+	SharedObject() (h Handle, ofParent bool)
+}
+
+// HasImportedObjects is implemented by parameter structs of requests that
+// import objects from a file into the client of the request.
+type HasImportedObjects interface {
+	// ImportedObjects returns the handle of the parent of the imported
+	// objects, and their handles. It is valid after a successful request.
+	ImportedObjects() (parent Handle, objects []Handle)
+	// ObjectsFreedOnFailure returns the handles of the objects that the
+	// driver can free if the request fails. A handle can be null.
+	ObjectsFreedOnFailure() []Handle
 }
 
 // Frontend ioctl parameter struct sizes.

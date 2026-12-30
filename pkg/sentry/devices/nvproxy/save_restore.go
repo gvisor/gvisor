@@ -15,9 +15,11 @@
 package nvproxy
 
 import (
+	"cmp"
 	goContext "context"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
@@ -54,6 +56,42 @@ func AnyFrontendDevicesOpen(vfsObj *vfs.VirtualFilesystem) bool {
 	nvp.fdsMu.Lock()
 	defer nvp.fdsMu.Unlock()
 	return len(nvp.frontendFDs) != 0
+}
+
+// registerFDOrder returns the frontendFDs in fds that are registered to
+// another frontendFD with NV_ESC_REGISTER_FD, in an order in which the host
+// driver accepts the registrations again. The host driver refuses a
+// registration to a file that is itself registered, so a file comes before
+// the file that it is registered to.
+func registerFDOrder(fds []*frontendFD) []*frontendFD {
+	// depths has, for each file, the number of registrations between the
+	// file and the file at the end of its chain.
+	depths := make(map[*frontendFD]int)
+	var depth func(fd *frontendFD) int
+	depth = func(fd *frontendFD) int {
+		if d, ok := depths[fd]; ok {
+			return d
+		}
+		// This value stops the recursion at a cycle, which the host driver
+		// does not allow.
+		depths[fd] = 0
+		d := 0
+		if ctlFD := fd.memmapFile.ctlFD; ctlFD != nil {
+			d = depth(ctlFD) + 1
+		}
+		depths[fd] = d
+		return d
+	}
+	var registered []*frontendFD
+	for _, fd := range fds {
+		if depth(fd) != 0 {
+			registered = append(registered, fd)
+		}
+	}
+	slices.SortStableFunc(registered, func(a, b *frontendFD) int {
+		return cmp.Compare(depths[b], depths[a])
+	})
+	return registered
 }
 
 // DeviceRemapID identifies a device for remapping across save/restore.
@@ -178,6 +216,10 @@ func (nvp *nvproxy) beforeSave() {
 	// This avoids lock inversion between nvp.clientsMu and rootClient.objsMu.
 	for _, client := range nvp.clients {
 		for _, obj := range client.resources {
+			if _, ok := obj.impl.(*importedObject); ok {
+				// afterLoad drops it.
+				continue
+			}
 			if _, ok := obj.impl.(restorableObjectImpl); !ok {
 				panic(fmt.Sprintf("nvproxy: object handle %v:%v (class %v, type %T) is not restorable", client.handle, obj.handle, obj.class, obj.impl))
 			}
@@ -252,36 +294,35 @@ func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
 		for fd := range nvp.frontendFDs {
 			fd.load(ctx)
 		}
+		// Register the files again that were registered with
+		// NV_ESC_REGISTER_FD. Without the registration, the host driver
+		// and nvproxy do not agree on the file that owns a client.
+		fds := make([]*frontendFD, 0, len(nvp.frontendFDs))
+		for fd := range nvp.frontendFDs {
+			fds = append(fds, fd)
+		}
+		for _, fd := range registerFDOrder(fds) {
+			if err := registerFDOnHost(fd.hostFD, fd.memmapFile.ctlFD.hostFD); err != nil {
+				panic(fmt.Sprintf("nvproxy: failed to register a file again with NV_ESC_REGISTER_FD: %v", err))
+			}
+		}
 	}()
 
-	// Produce a topological sort of all live objects so that we can restore
-	// each object before its dependents. Algorithm adapted from Cormen et al.,
-	// "Introduction to Algorithms", 3rd ed., 2009, Sec. 22.4 "Topological
-	// sort".
-	objsVisited := make(map[*object]bool) // false => discovered, true => finished
-	var objsSorted []*object
-	var dfsConsider func(obj *object)
-	dfsConsider = func(obj *object) {
-		if finished, ok := objsVisited[obj]; ok {
-			if !finished {
-				panic(fmt.Sprintf("nvproxy: circular dependency through object handle %v:%v (class %v)", obj.client.handle, obj.handle, obj.class))
-			}
-			return
-		}
-		objsVisited[obj] = false
-		for dep := range obj.deps {
-			dfsConsider(dep)
-		}
-		objsVisited[obj] = true
-		objsSorted = append(objsSorted, obj)
+	// Do not allocate an object again that names a client that the restore
+	// cannot use.
+	nvp.dropUnrestorableObjects(context.Background())
+	// The device instances are final now.
+	for _, client := range nvp.clients {
+		client.rebuildGPUUse()
 	}
-	// No need to hold any locks since the sandbox is paused.
-	// This avoids lock inversion between nvp.clientsMu and rootClient.objsMu.
+	nvp.rebuildReservedClients()
 	for _, client := range nvp.clients {
 		for _, obj := range client.resources {
-			dfsConsider(obj)
+			obj.share.dropHostPolicies()
 		}
 	}
+
+	objsSorted := nvp.restoreOrder()
 
 	// Restore objects in sorted order.
 	var depHs []nvgpu.Handle
@@ -301,6 +342,74 @@ func (nvp *nvproxy) afterLoad(ctx goContext.Context) {
 	}
 }
 
+// restoreOrder returns all live objects in an order in which each object
+// comes after the objects that it depends on, and after the clients that its
+// allocation parameters name. A device with a share client also comes after
+// the devices of that client for the same GPU. The algorithm is adapted from
+// Cormen et al., "Introduction to Algorithms", 3rd ed., 2009, Sec. 22.4
+// "Topological sort".
+//
+// Precondition: no other goroutine uses nvp.
+func (nvp *nvproxy) restoreOrder() []*object {
+	objsVisited := make(map[*object]bool) // false => discovered, true => finished
+	var objsSorted []*object
+	var dfsConsider func(obj *object)
+	dfsConsider = func(obj *object) {
+		if finished, ok := objsVisited[obj]; ok {
+			if !finished {
+				panic(fmt.Sprintf("nvproxy: circular dependency through object handle %v:%v (class %v)", obj.client.handle, obj.handle, obj.class))
+			}
+			return
+		}
+		objsVisited[obj] = false
+		for dep := range obj.deps {
+			dfsConsider(dep)
+		}
+		if o, ok := obj.impl.(*rmAllocObject); ok {
+			// The host driver looks up the clients that the allocation
+			// parameters name.
+			for _, ref := range o.otherClients {
+				other := nvp.clients[ref.handle]
+				if other == nil {
+					continue
+				}
+				dfsConsider(other.Object())
+				if !o.reservesClients {
+					continue
+				}
+				// The host driver takes the address space from a device of
+				// the share client for the same GPU, when an object below obj
+				// first uses the default address space. See
+				// deviceInitClientShare() in
+				// src/nvidia/src/kernel/gpu/device_share.c.
+				inst, _ := obj.deviceInstance()
+				for _, dev := range other.resources {
+					if devInst, ok := dev.deviceInstance(); !ok || devInst != inst {
+						continue
+					}
+					if finished, ok := objsVisited[dev]; ok && !finished {
+						// dev is on the path to obj, so the two devices
+						// name the clients of each other. The order has
+						// dev before obj only if dev is not on that path.
+						continue
+					}
+					dfsConsider(dev)
+				}
+			}
+		}
+		objsVisited[obj] = true
+		objsSorted = append(objsSorted, obj)
+	}
+	// No need to hold any locks since the sandbox is paused.
+	// This avoids lock inversion between nvp.clientsMu and rootClient.objsMu.
+	for _, client := range nvp.clients {
+		for _, obj := range client.resources {
+			dfsConsider(obj)
+		}
+	}
+	return objsSorted
+}
+
 func (fd *frontendFD) load(ctx goContext.Context) {
 	basename := fd.dev.basename()
 	fd.hostFD = openHostDevFileForRestore(ctx, basename, fd.dev.nvp.useDevGofer, fd.containerName, fd.vfsfd.StatusFlags())
@@ -308,6 +417,7 @@ func (fd *frontendFD) load(ctx goContext.Context) {
 		panic(fmt.Sprintf("fdnotifier.AddFD(%d) failed for %s device: %v", fd.hostFD, basename, err))
 	}
 	fd.memmapFile.SetFD(int(fd.hostFD))
+	fd.gpuOpened = hostGPUsNow()
 }
 
 // beforeSave is invoked by stateify.

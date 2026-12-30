@@ -15,10 +15,10 @@
 package nvproxy
 
 import (
+	"errors"
 	"runtime"
 	"unsafe"
 
-	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -27,8 +27,17 @@ import (
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 )
 
+// errClientFreed is the error of frontendIoctlInvokeNoStatus for a request
+// that names a client that was freed after the request was checked.
+var errClientFreed = errors.New("nvproxy: the client of the request was freed")
+
 func frontendIoctlInvoke[Params any, PtrParams hasStatusPtr[Params]](fi *frontendIoctlState, ioctlParams PtrParams) (uintptr, error) {
 	n, err := frontendIoctlInvokeNoStatus(fi, ioctlParams)
+	if err == errClientFreed {
+		// The host driver gives this status for a client that does not exist.
+		ioctlParams.SetStatus(unknownClientStatus(fi.nr))
+		return 0, nil
+	}
 	if err == nil && log.IsLogging(log.Debug) {
 		if status := ioctlParams.GetStatus(); status != nvgpu.NV_OK {
 			fi.ctx.Debugf("nvproxy: frontend ioctl failed: status=%#x", status)
@@ -37,12 +46,48 @@ func frontendIoctlInvoke[Params any, PtrParams hasStatusPtr[Params]](fi *fronten
 	return n, err
 }
 
+// frontendIoctlInvokeNoStatus issues the ioctl to the host driver, with the
+// clients in fi.clientsToLock locked. It returns errClientFreed without a
+// request if one of them no longer passes its rule.
 func frontendIoctlInvokeNoStatus[Params any](fi *frontendIoctlState, ioctlParams *Params) (uintptr, error) {
-	n, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fi.fd.hostFD), frontendIoctlCmd(fi.nr, fi.ioctlParamsSize), uintptr(unsafe.Pointer(ioctlParams)))
+	if len(fi.clientsToLock) != 0 {
+		unlock, ok := fi.fd.dev.nvp.lockClients(fi.clientsToLock)
+		if !ok {
+			// A client changed after the request was checked. Its handle
+			// can be of another client now.
+			refusalLog.Warningf("nvproxy: a client of the request was freed")
+			return 0, errClientFreed
+		}
+		defer unlock()
+		if fi.lockedRefs != nil {
+			*fi.lockedRefs = fi.fd.dev.nvp.clientRefs(fi.clientsToLock)
+		}
+		if fi.whileLocked != nil {
+			fi.whileLocked()
+		}
+	}
+	n, errno := hostIoctl(fi.fd.hostFD, frontendIoctlCmd(fi.nr, fi.ioctlParamsSize), ioctlParams)
+	if fi.afterHost != nil && len(fi.clientsToLock) != 0 {
+		fi.afterHost(errno != 0)
+	}
 	if errno != 0 {
 		return n, errno
 	}
 	return n, nil
+}
+
+// rmFreeClientOnHost requests the host driver to free the client with the
+// handle clientH, on the host file hostFD. The host driver refuses if the
+// file cannot use the client.
+func rmFreeClientOnHost(hostFD int32, clientH nvgpu.Handle) (uint32, error) {
+	ioctlParams := nvgpu.NVOS00_PARAMETERS{
+		HRoot:      clientH,
+		HObjectOld: clientH,
+	}
+	if _, errno := hostIoctl(hostFD, frontendIoctlCmd(nvgpu.NV_ESC_RM_FREE, nvgpu.SizeofNVOS00Parameters), &ioctlParams); errno != 0 {
+		return 0, errno
+	}
+	return ioctlParams.Status, nil
 }
 
 func rmGetEventDataInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS41_PARAMETERS, event *nvgpu.NvUnixEvent) (uintptr, error) {
@@ -55,11 +100,7 @@ func rmGetEventDataInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS41_PARA
 }
 
 func rmControlInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *Params) (uintptr, error) {
-	defer runtime.KeepAlive(ctrlParams) // since we convert to non-pointer-typed P64
-	origParams := ioctlParams.Params
-	ioctlParams.Params = p64FromPtr(unsafe.Pointer(ctrlParams))
-	n, err := frontendIoctlInvoke(fi, ioctlParams)
-	ioctlParams.Params = origParams
+	n, err := rmControlInvokeHost(fi, ioctlParams, ctrlParams)
 	if err != nil {
 		return n, err
 	}
@@ -67,6 +108,18 @@ func rmControlInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS
 		return n, err
 	}
 	return n, nil
+}
+
+// rmControlInvokeHost is rmControlInvoke without the copy of ioctlParams to
+// the application.
+func rmControlInvokeHost[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *Params) (uintptr, error) {
+	// ctrlParams is converted to a P64, which is not a pointer type.
+	defer runtime.KeepAlive(ctrlParams)
+	origParams := ioctlParams.Params
+	ioctlParams.Params = p64FromPtr(unsafe.Pointer(ctrlParams))
+	n, err := frontendIoctlInvoke(fi, ioctlParams)
+	ioctlParams.Params = origParams
+	return n, err
 }
 
 func ctrlClientSystemGetBuildVersionInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *nvgpu.NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_PARAMS, driverVersionBuf, versionBuf, titleBuf *byte) (uintptr, error) {
@@ -205,6 +258,9 @@ func ctrlGpuExecRegOps(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMET
 	if len(regOps) != 0 {
 		ctrlParams.RegOps = p64FromPtr(unsafe.Pointer(&regOps[0]))
 	}
+	if !fi.checkOtherClients(clientOwned, ioctlParams.HClient, ctrlParams.HClientTarget) {
+		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
 	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams)
 	ctrlParams.RegOps = origRegOps
 	if err != nil {
@@ -310,13 +366,15 @@ func ctrlDebugWriteMemory(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARA
 		}
 	}
 
-	client, unlock := fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HClient)
+	client, unlock, status := fi.lockRequestClient(ioctlParams.HClient)
 	if client == nil {
-		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+		return 0, frontendFailWithStatus(fi, ioctlParams, status)
 	}
-	defer unlock()
+	// The copies to the application come after unlock: they can wait for
+	// a lock of the MM that is held while objsMu is locked.
 	memory := client.getObject(fi.ctx, nvgpu.Handle{Val: ctrlParams.HMemory})
 	if memory == nil {
+		unlock()
 		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_OBJECT_HANDLE)
 	}
 	// The driver's kernel mapping can bypass the pin's write permissions.
@@ -335,6 +393,7 @@ func ctrlDebugWriteMemory(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARA
 		}
 	}
 	if !writable {
+		unlock()
 		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
 	}
 
@@ -343,10 +402,14 @@ func ctrlDebugWriteMemory(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARA
 	if len(buffer) != 0 {
 		ctrlParams.Buffer = p64FromPtr(unsafe.Pointer(&buffer[0]))
 	}
-	n, err := rmControlInvoke(fi, ioctlParams, &ctrlParams)
+	n, err := rmControlInvokeHost(fi, ioctlParams, &ctrlParams)
+	unlock()
 	runtime.KeepAlive(buffer) // since ctrlParams.Buffer is non-pointer-typed P64
 	ctrlParams.Buffer = origBuffer
 	if err != nil {
+		return n, err
+	}
+	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
 		return n, err
 	}
 	if _, err := ctrlParams.CopyOut(fi.t, addrFromP64(ioctlParams.Params)); err != nil {
@@ -512,32 +575,55 @@ func ctrlClientSystemGetP2PCapsV550(fi *frontendIoctlState, ioctlParams *nvgpu.N
 }
 
 func rmAllocInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, allocParams *Params, isNVOS64 bool, addObjLocked func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *Params)) (uintptr, error) {
-	defer runtime.KeepAlive(allocParams) // since we convert to non-pointer-typed P64
-
-	// Temporarily replace application pointers with sentry pointers.
-	origPAllocParms := ioctlParams.PAllocParms
-	origPRightsRequested := ioctlParams.PRightsRequested
 	var rightsRequested nvgpu.RS_ACCESS_MASK
 	if ioctlParams.PRightsRequested != 0 {
 		if _, err := rightsRequested.CopyIn(fi.t, addrFromP64(ioctlParams.PRightsRequested)); err != nil {
 			return 0, err
 		}
-		ioctlParams.PRightsRequested = p64FromPtr(unsafe.Pointer(&rightsRequested))
 	}
-	ioctlParams.PAllocParms = p64FromPtr(unsafe.Pointer(allocParams))
+	n, status, err := rmAllocInvokeHost(fi, ioctlParams, allocParams, &rightsRequested, addObjLocked)
+	if status != nvgpu.NV_OK {
+		return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, status)
+	}
+	if err != nil {
+		return n, err
+	}
+	return n, rmAllocCopyOut(fi, ioctlParams, isNVOS64, &rightsRequested)
+}
+
+// rmAllocInvokeHost is rmAllocInvoke without the copies from and to the
+// application. rightsRequested has the value at ioctlParams.PRightsRequested.
+// If the returned status is not NV_OK, the host driver did not get the
+// request, and the request fails with that status.
+func rmAllocInvokeHost[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, allocParams *Params, rightsRequested *nvgpu.RS_ACCESS_MASK, addObjLocked func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *Params)) (uintptr, uint32, error) {
+	// The request holds these as P64 values, which are not pointers.
+	defer runtime.KeepAlive(allocParams)
+	defer runtime.KeepAlive(rightsRequested)
 
 	var (
 		client *rootClient
 		unlock = func() {}
 	)
 	if !ioctlParams.HClass.IsRootClient() {
-		client, unlock = fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HRoot)
+		var status uint32
+		if fi.objsCheck != nil {
+			client, unlock, status = fi.lockRequestClientWith(ioctlParams.HRoot, fi.objsWith, fi.objsCheck)
+		} else {
+			client, unlock, status = fi.lockRequestClient(ioctlParams.HRoot)
+		}
 		if client == nil {
-			ioctlParams.PAllocParms = origPAllocParms
-			ioctlParams.PRightsRequested = origPRightsRequested
-			return 0, rmAllocFailWithStatus(fi, ioctlParams, isNVOS64, nvgpu.NV_ERR_INVALID_CLIENT)
+			return 0, status, nil
 		}
 	}
+
+	// Temporarily replace application pointers with sentry pointers.
+	origPAllocParms := ioctlParams.PAllocParms
+	origPRightsRequested := ioctlParams.PRightsRequested
+	if ioctlParams.PRightsRequested != 0 {
+		ioctlParams.PRightsRequested = p64FromPtr(unsafe.Pointer(rightsRequested))
+	}
+	ioctlParams.PAllocParms = p64FromPtr(unsafe.Pointer(allocParams))
+
 	// Invoke the driver ioctl and restore application pointers. We always pass
 	// NVOS64Parameters to the driver even if !isNVOS64, as this is handled
 	// identically to the equivalent NVOS21Parameters; compare
@@ -548,27 +634,26 @@ func rmAllocInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64
 	n, err := frontendIoctlInvoke(fi, ioctlParams)
 	fi.ioctlParamsSize = origParamsSize
 	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
-		addObjLocked(fi, client, ioctlParams, rightsRequested, allocParams)
+		addObjLocked(fi, client, ioctlParams, *rightsRequested, allocParams)
 	}
 	unlock()
 	ioctlParams.PAllocParms = origPAllocParms
 	ioctlParams.PRightsRequested = origPRightsRequested
-	if err != nil {
-		return n, err
-	}
+	return n, nvgpu.NV_OK, err
+}
 
-	// Copy updated params out to the application.
+// rmAllocCopyOut copies the results of NV_ESC_RM_ALLOC to the application,
+// except the allocation parameters.
+func rmAllocCopyOut(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool, rightsRequested *nvgpu.RS_ACCESS_MASK) error {
 	outIoctlParams := nvgpu.GetRmAllocParamObj(isNVOS64)
 	outIoctlParams.FromOS64(*ioctlParams)
 	if ioctlParams.PRightsRequested != 0 {
 		if _, err := rightsRequested.CopyOut(fi.t, addrFromP64(ioctlParams.PRightsRequested)); err != nil {
-			return n, err
+			return err
 		}
 	}
-	if _, err := outIoctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
-		return n, err
-	}
-	return n, nil
+	_, err := outIoctlParams.CopyOut(fi.t, fi.ioctlParamsAddr)
+	return err
 }
 
 func rmIdleChannelsInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS30_PARAMETERS, clientsBuf, devicesBuf, channelsBuf *byte) (uintptr, error) {
@@ -602,10 +687,10 @@ func rmVidHeapControlAllocSize(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32
 		allocSizeParams.Address = p64FromPtr(unsafe.Pointer(&addr))
 	}
 
-	client, unlock := fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HRoot)
+	client, unlock, status := fi.lockRequestClient(ioctlParams.HRoot)
 	if client == nil {
 		allocSizeParams.Address = origAddress
-		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+		return 0, frontendFailWithStatus(fi, ioctlParams, status)
 	}
 	n, err := frontendIoctlInvoke(fi, ioctlParams)
 	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
@@ -620,7 +705,11 @@ func rmVidHeapControlAllocSize(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32
 			} else if (allocSizeParams.Attr>>nvgpu.NVOS32_ATTR_LOCATION_SHIFT)&nvgpu.NVOS32_ATTR_LOCATION_MASK == nvgpu.NVOS32_ATTR_LOCATION_VIDMEM {
 				classID = nvgpu.NV01_MEMORY_LOCAL_USER
 			}
-			fi.fd.dev.nvp.objAdd(fi.ctx, client, allocSizeParams.HMemory, classID, &miscObject{}, ioctlParams.HObjectParent)
+			o := &miscObject{}
+			fi.fd.dev.nvp.objAdd(fi.ctx, client, allocSizeParams.HMemory, classID, o, ioctlParams.HObjectParent)
+			if classID == nvgpu.NV01_MEMORY_LOCAL_USER {
+				o.setVideoMemory(allocSizeParams.Size)
+			}
 		}
 	}
 	unlock()
@@ -661,10 +750,10 @@ func rmVidHeapControlAllocOSDescriptor(fi *frontendIoctlState, ioctlParams *nvgp
 	origDescriptor := allocOSDescParams.Descriptor
 	allocOSDescParams.Descriptor = nvgpu.P64(uint64(m))
 
-	client, unlock := fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HRoot)
+	client, unlock, clientStatus := fi.lockRequestClient(ioctlParams.HRoot)
 	if client == nil {
 		allocOSDescParams.Descriptor = origDescriptor
-		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+		return 0, frontendFailWithStatus(fi, ioctlParams, clientStatus)
 	}
 	n, err := frontendIoctlInvoke(fi, ioctlParams)
 	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
@@ -687,4 +776,16 @@ func rmVidHeapControlAllocOSDescriptor(fi *frontendIoctlState, ioctlParams *nvgp
 	}
 
 	return n, nil
+}
+
+// registerFDOnHost registers the host file hostFD to the host control file
+// ctlHostFD with NV_ESC_REGISTER_FD.
+func registerFDOnHost(hostFD, ctlHostFD int32) error {
+	ioctlParams := nvgpu.IoctlRegisterFD{
+		CtlFD: ctlHostFD,
+	}
+	if _, errno := hostIoctl(hostFD, frontendIoctlCmd(nvgpu.NV_ESC_REGISTER_FD, nvgpu.SizeofIoctlRegisterFD), &ioctlParams); errno != 0 {
+		return errno
+	}
+	return nil
 }

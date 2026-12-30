@@ -269,16 +269,60 @@ func uvmMMInitialize(ui *uvmIoctlState) (uintptr, error) {
 	return n, nil
 }
 
-func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
+// uvmIoctlHasFrontendFD handles an ioctl whose parameters have the file
+// descriptor of a frontend device, the handle of a client and the handle of
+// an object of that client. The host driver does not check the client
+// against a file. It duplicates the object for itself, and requires that
+// the object gives the right to duplicate it to the process of the request.
+// See the uses of NV04_DUP_HANDLE_FLAGS_REJECT_KERNEL_DUP_PRIVILEGE in
+// src/nvidia/src/kernel/rmapi/nv_gpu_ops.c.
+func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDSharedObjectAndStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
 	var ioctlParamsValue Params
 	ioctlParams := PtrParams(&ioctlParamsValue)
 	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
 		return 0, err
 	}
+	return uvmIoctlHasFrontendFDParams(ui, ioctlParams)
+}
+
+// uvmIoctlHasFrontendFDParams is uvmIoctlHasFrontendFD for parameters that
+// are already copied in.
+func uvmIoctlHasFrontendFDParams[Params any, PtrParams hasFrontendFDSharedObjectAndStatusPtr[Params]](ui *uvmIoctlState, ioctlParams PtrParams) (uintptr, error) {
+	// The handle is null when the request does not name a client. For a
+	// request that names an object, objsMu of the client stays locked
+	// during the request to the host driver. The object and its share
+	// policies thus stay those of the check, and the host driver cannot
+	// free the client. Only a process that has the right to duplicate the
+	// object holds the lock for that time. Other requests for the client
+	// wait. For a request that names no object, only freeMu of the client
+	// is locked, so that the host driver does not free the client.
+	unlock := func() {}
+	if clientH := ioctlParams.GetClient(); clientH.Val != nvgpu.NV01_NULL_OBJECT {
+		if h, _ := ioctlParams.SharedObject(); h.Val == nvgpu.NV01_NULL_OBJECT {
+			unlockFree, ok := ui.nvp.lockClients([]clientCheck{{handle: clientH, use: clientKnown}})
+			if !ok {
+				refusalLog.Warningf("nvproxy: UVM ioctl %#x names the unknown client %v", ui.cmd, clientH)
+				return 0, uvmFailWithStatus(ui, ioctlParams, uvmUnknownClientStatus(ui.cmd))
+			}
+			unlock = unlockFree
+		} else {
+			client, unlockObjs := ui.nvp.getClientWithLock(ui.ctx, clientH)
+			if client == nil {
+				return 0, uvmFailWithStatus(ui, ioctlParams, uvmUnknownClientStatus(ui.cmd))
+			}
+			if !client.sharesRightWithHost(ioctlParams, identityOf(ui.t)) {
+				unlockObjs()
+				refusalLog.Warningf("nvproxy: the process has no right to duplicate an object of the client %v for UVM ioctl %#x", clientH, ui.cmd)
+				return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_INSUFFICIENT_PERMISSIONS)
+			}
+			unlock = unlockObjs
+		}
+	}
 
 	origFD := ioctlParams.GetFrontendFD()
 	if origFD < 0 {
 		n, err := uvmIoctlInvoke(ui, ioctlParams)
+		unlock()
 		if err != nil {
 			return n, err
 		}
@@ -290,16 +334,20 @@ func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Param
 
 	ctlFileGeneric, _ := ui.t.FDTable().Get(origFD)
 	if ctlFileGeneric == nil {
+		unlock()
 		return 0, linuxerr.EINVAL
 	}
+	// The file is released after unlock: its release can free clients.
 	defer ctlFileGeneric.DecRef(ui.ctx)
 	ctlFile, ok := ctlFileGeneric.Impl().(*frontendFD)
 	if !ok {
+		unlock()
 		return 0, linuxerr.EINVAL
 	}
 
 	ioctlParams.SetFrontendFD(ctlFile.hostFD)
 	n, err := uvmIoctlInvoke(ui, ioctlParams)
+	unlock()
 	ioctlParams.SetFrontendFD(origFD)
 	if err != nil {
 		return n, err
@@ -308,6 +356,32 @@ func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Param
 		return n, err
 	}
 	return n, nil
+}
+
+// uvmUnknownClientStatus returns the status that the host driver gives to
+// the UVM ioctl cmd for a client that does not exist. See
+// nvGpuOpsRetainChannel(), nvGpuOpsGetMemoryByHandle() and
+// nvGpuOpsDupAddressSpace() in src/nvidia/src/kernel/rmapi/nv_gpu_ops.c.
+func uvmUnknownClientStatus(cmd uint32) uint32 {
+	switch cmd {
+	case nvgpu.UVM_REGISTER_CHANNEL, nvgpu.UVM_MAP_EXTERNAL_ALLOCATION:
+		return nvgpu.NV_ERR_INVALID_OBJECT_HANDLE
+	default:
+		return nvgpu.NV_ERR_INVALID_CLIENT
+	}
+}
+
+// uvmRegisterGPU handles UVM_REGISTER_GPU. The host driver registers a GPU
+// only for a process that has an open file of its device node.
+func uvmRegisterGPU(ui *uvmIoctlState) (uintptr, error) {
+	var ioctlParams nvgpu.UVM_REGISTER_GPU_PARAMS
+	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	if status := ui.nvp.uuidAccessStatus(ui.ctx, ui.t.FDTable(), ioctlParams.GPUUUID); status != nvgpu.NV_OK {
+		return 0, uvmFailWithStatus(ui, &ioctlParams, status)
+	}
+	return uvmIoctlHasFrontendFDParams(ui, &ioctlParams)
 }
 
 func uvmFailWithStatus[Params any, PtrParams hasStatusPtr[Params]](ui *uvmIoctlState, ioctlParams PtrParams, status uint32) error {
