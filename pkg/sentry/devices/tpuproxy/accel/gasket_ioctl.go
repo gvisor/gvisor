@@ -158,10 +158,18 @@ func gasketUnmapBufferIoctl(ctx context.Context, t *kernel.Task, hostFd int32, f
 	fd.device.mu.Lock()
 	defer fd.device.mu.Unlock()
 	s := &fd.device.devAddrSet
-	r := DevAddrRange{userIoctlParams.DeviceAddress, userIoctlParams.DeviceAddress + userIoctlParams.Size}
-	s.RemoveRangeWith(r, func(seg DevAddrIterator) {
+	// Only unpin segments matching the requested PageTableIndex and use the
+	// page-aligned range `devar` matching gasketMapBufferIoctl.
+	seg := s.LowerBoundSegment(devar.Start)
+	for seg.Ok() && seg.Start() < devar.End {
+		if seg.ValuePtr().pageTableIndex != userIoctlParams.PageTableIndex {
+			seg = seg.NextSegment()
+			continue
+		}
+		seg = s.Isolate(seg, devar)
 		mm.Unpin([]mm.PinnedRange{seg.ValuePtr().pinnedRange})
-	})
+		seg = s.Remove(seg).NextSegment()
+	}
 	return n, nil
 }
 
