@@ -169,8 +169,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	}
 
 	// Copy vmas.
-	dontforks := false
-	var eagerForkARs []hostarch.AddrRange
+	var dontForkARs, eagerForkARs []hostarch.AddrRange
 	dstvgap := mm2.vmas.FirstGap()
 	for srcvseg := mm.vmas.FirstSegment(); srcvseg.Ok(); srcvseg = srcvseg.NextSegment() {
 		vma := srcvseg.ValuePtr().copy()
@@ -182,7 +181,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 			if vma.isPrivateDataLocked() {
 				mm2.dataAS -= length
 			}
-			dontforks = true
+			dontForkARs = append(dontForkARs, vmaAR)
 			continue
 		}
 		if vma.eagerForkCopy {
@@ -222,7 +221,7 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 	mm2.activeMu.NestedLock(activeLockForked)
 	defer mm2.activeMu.NestedUnlock(activeLockForked)
 	mm2.syscallPatchingDisabled = syscallPatchingDisabled
-	if dontforks || mm.hasPinned {
+	if len(dontForkARs) != 0 || mm.hasPinned {
 		defer mm.pmas.MergeInsideRange(mm.applicationAddrRange())
 	}
 	srcvseg := mm.vmas.FirstSegment()
@@ -247,7 +246,14 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		}
 
 		eager := len(eagerForkARs) != 0 && eagerForkARs[0].Overlaps(srcpseg.Range())
-		if dontforks || eager {
+
+		// Do the same for the ranges that are not copied.
+		for len(dontForkARs) != 0 && dontForkARs[0].End <= srcpseg.Start() {
+			dontForkARs = dontForkARs[1:]
+		}
+		dontFork := len(dontForkARs) != 0 && dontForkARs[0].Overlaps(srcpseg.Range())
+
+		if dontFork || eager {
 			srcpseg, srcvseg = mm.isolatePMAToVMALocked(srcpseg, srcvseg)
 			srcvma := srcvseg.ValuePtr()
 			if srcvma.dontfork {
