@@ -25,6 +25,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
 
@@ -72,6 +73,9 @@ func (*stubLayerDentry) IncRef()                {}
 func (*stubLayerDentry) TryIncRef() bool        { return true }
 func (*stubLayerDentry) DecRef(context.Context) {}
 func (*stubLayerFS) Release(context.Context)    {}
+func (*stubLayerFS) DrainDentryCache(context.Context) error {
+	return linuxerr.EOPNOTSUPP
+}
 
 func (fs *stubLayerFS) resolveDentry(rp *vfs.ResolvingPath) (*stubLayerDentry, error) {
 	d := rp.Start().Impl().(*stubLayerDentry)
@@ -178,6 +182,8 @@ func mountTestOverlay(tb testing.TB, vfsObj *vfs.VirtualFilesystem, ctx context.
 func newTestVFS(tb testing.TB) (context.Context, *auth.Credentials, *vfs.VirtualFilesystem) {
 	tb.Helper()
 	ctx := contexttest.RootContext(tb)
+	mf := pgalloc.MemoryFileFromContext(ctx)
+	tb.Cleanup(func() { mf.Destroy() })
 	vfsObj := &vfs.VirtualFilesystem{}
 	if err := vfsObj.Init(ctx); err != nil {
 		tb.Fatalf("vfsObj.Init: %v", err)
@@ -342,6 +348,9 @@ func TestCompleteRestoreDirInoCache(t *testing.T) {
 	vdA.DecRef(ctx)
 	vdB.DecRef(ctx)
 	vdDead.DecRef(ctx)
+	if err := fs.DrainDentryCache(ctx); err != nil {
+		t.Fatalf("DrainDentryCache: %v", err)
+	}
 	if got := statIno("dirA"); got != beforeA {
 		t.Errorf("dirA ino after swap+evict = %d, want %d", got, beforeA)
 	}
@@ -395,8 +404,11 @@ func TestLookupAndRestoreMergedDirStatxIno(t *testing.T) {
 			t.Fatalf("CompleteRestore: %v", err)
 		}
 		vd.DecRef(ctx)
+		if err := fs.DrainDentryCache(ctx); err != nil {
+			t.Fatalf("DrainDentryCache: %v", err)
+		}
 		if _, cached := rootVD.Dentry().Impl().(*dentry).children["merged"]; cached {
-			t.Fatalf("merged dentry remained cached after DecRef")
+			t.Fatalf("merged dentry remained cached after DrainDentryCache")
 		}
 		statAfter, err := vfsObj.StatAt(ctx, creds, pop, &vfs.StatOptions{Mask: linux.STATX_INO})
 		if err != nil {

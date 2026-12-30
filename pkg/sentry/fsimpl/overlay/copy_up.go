@@ -572,9 +572,17 @@ func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) er
 //
 // Preconditions: Same as copyUpDescendantsLocked.
 func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*dentry, depth int) error {
-	dirents, err := d.getDirentsLocked(ctx)
-	if err != nil {
-		return err
+	var (
+		dirents []vfs.Dirent
+		err     error
+	)
+	if d.dirents != nil && (d.direntsCopiedUp || !d.isCopiedUp()) {
+		dirents = d.dirents
+	} else {
+		dirents, _, err = d.readDirentsLocked(ctx)
+		if err != nil {
+			return err
+		}
 	}
 	for _, dirent := range dirents {
 		if dirent.Name == "." || dirent.Name == ".." {

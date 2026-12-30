@@ -68,7 +68,18 @@ func (d *dentry) loadDefaultACL(_ goContext.Context, defaultACL *vfs.PosixACL) {
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
 func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptions) error {
+	// Drain unused cached dentries so checkpoints do not save ephemeral cache
+	// entries or pin lower-layer dentries during save.
+	fs.evictAllCachedDentries(ctx)
 	return nil
+}
+
+func (fs *filesystem) beforeSave() {
+	fs.cacheMu.Lock()
+	defer fs.cacheMu.Unlock()
+	if fs.cachedDentriesLen != 0 {
+		panic(fmt.Sprintf("overlay.filesystem.beforeSave: %d cached dentries remain after PrepareSave", fs.cachedDentriesLen))
+	}
 }
 
 // BeforeResume implements vfs.FilesystemImplSaveRestoreExtension.BeforeResume.
