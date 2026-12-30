@@ -243,6 +243,17 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		}
 	}
 
+	pidns := t.tg.pidns
+	if t.childPIDNamespace != nil {
+		pidns = t.childPIDNamespace
+	} else if args.Flags&linux.CLONE_NEWPID != 0 {
+		pidns, err = pidns.NewChild(t, t.k, userns)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer pidns.DecRef(t)
+	}
+
 	var fsContext *FSContext
 	if args.Flags&linux.CLONE_FS == 0 || args.Flags&linux.CLONE_NEWNS != 0 {
 		fsContext = t.FSContext().Fork()
@@ -278,14 +289,6 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 	} else {
 		fdTable = t.fdTable
 		fdTable.IncRef()
-	}
-
-	pidns := t.tg.pidns
-	if t.childPIDNamespace != nil {
-		pidns = t.childPIDNamespace
-	} else if args.Flags&linux.CLONE_NEWPID != 0 {
-		pidns = pidns.NewChild(t, t.k, userns)
-		defer pidns.DecRef(t)
 	}
 
 	tg := t.tg
@@ -1006,7 +1009,11 @@ func (t *Task) Unshare(flags int32) error {
 		}
 	}
 	if flags&linux.CLONE_NEWPID != 0 {
-		newChildPIDNS = t.tg.pidns.NewChild(t, t.k, creds.UserNamespace)
+		var err error
+		newChildPIDNS, err = t.tg.pidns.NewChild(t, t.k, creds.UserNamespace)
+		if err != nil {
+			return err
+		}
 	}
 	if flags&linux.CLONE_NEWNET != 0 {
 		newNetNS = inet.NewNamespace(t.netns, creds.UserNamespace)

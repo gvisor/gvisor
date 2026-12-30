@@ -19,6 +19,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/nsfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -280,12 +281,32 @@ func (ns *PIDNamespace) Type() string {
 	return "pid"
 }
 
+// maxPIDNamespaceLevel is Linux's MAX_PID_NS_LEVEL: the deepest nesting level
+// of a PID namespace, where the root PID namespace is at level 0.
+const maxPIDNamespaceLevel = 32
+
+// level returns the nesting level of ns. The root PID namespace is at level 0.
+func (ns *PIDNamespace) level() int {
+	level := 0
+	for p := ns.parent; p != nil; p = p.parent {
+		level++
+	}
+	return level
+}
+
 // NewChild returns a new, empty PID namespace that is a child of ns. Authority
 // over the new PID namespace is controlled by userns.
-func (ns *PIDNamespace) NewChild(ctx context.Context, k *Kernel, userns *auth.UserNamespace) *PIDNamespace {
+//
+// "ENOSPC (since Linux 4.9) ... CLONE_NEWPID was specified in flags, but the
+// limit on the nesting depth of PID namespaces would have been exceeded" -
+// clone(2), unshare(2)
+func (ns *PIDNamespace) NewChild(ctx context.Context, k *Kernel, userns *auth.UserNamespace) (*PIDNamespace, error) {
+	if ns.level() >= maxPIDNamespaceLevel {
+		return nil, linuxerr.ENOSPC
+	}
 	pidns := newPIDNamespace(ns.owner, ns, userns)
 	pidns.InitInode(ctx, k)
-	return pidns
+	return pidns, nil
 }
 
 // ReserveInitTID marks initTID as used without assigning it to a task. ns then

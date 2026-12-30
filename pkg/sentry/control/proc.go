@@ -112,7 +112,11 @@ func (proc *Proc) execAsync(args *ExecArgs) (*kernel.ThreadGroup, kernel.ThreadI
 		// Like clone(CLONE_NEWPID), the new process becomes PID 1 of the child
 		// namespace. Its thread group takes its own reference on the namespace.
 		sctx := proc.Kernel.SupervisorContext()
-		pidns = pidns.NewChild(sctx, proc.Kernel, pidns.UserNamespace())
+		var err error
+		pidns, err = pidns.NewChild(sctx, proc.Kernel, pidns.UserNamespace())
+		if err != nil {
+			return nil, 0, nil, err
+		}
 		defer pidns.DecRef(sctx)
 	}
 	limitSet := args.Limits

@@ -167,6 +167,49 @@ void setsidWithSharedSignalHandlersSibling() {
 
 // Regression test: setsid(2) must not deadlock when it orphans a process group
 // that still contains a thread group sharing the caller's signal handlers.
+// Linux's MAX_PID_NS_LEVEL: PID namespaces nest at most this many levels
+// below the root PID namespace.
+constexpr int kMaxPIDNamespaceLevel = 32;
+
+// Nests PID namespaces with unshare(CLONE_NEWPID) and fork() until unshare
+// fails or more namespaces than the limit allows have been created. The
+// innermost process exits with the number of namespaces it created if unshare
+// failed with ENOSPC, or with 255 otherwise. Every other process exits with
+// the exit status of its child.
+void NestPIDNamespacesUntilFailure() {
+  for (int created = 0; created <= kMaxPIDNamespaceLevel; created++) {
+    if (unshare(CLONE_NEWPID) != 0) {
+      _exit(errno == ENOSPC ? created : 255);
+    }
+    pid_t pid = fork();
+    TEST_PCHECK(pid >= 0);
+    if (pid != 0) {
+      int status;
+      TEST_PCHECK(RetryEINTR(waitpid)(pid, &status, 0) == pid);
+      _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 255);
+    }
+  }
+  _exit(255);
+}
+
+TEST(Processes, PIDNamespaceNestingLimit) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  pid_t pid = fork();
+  if (pid == 0) {
+    NestPIDNamespacesUntilFailure();
+  }
+  ASSERT_THAT(pid, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+              SyscallSucceedsWithValue(pid));
+  // The test may already run in a nested PID namespace (e.g. in a container),
+  // so fewer levels may be left, but unshare must fail with ENOSPC before the
+  // limit is passed.
+  ASSERT_TRUE(WIFEXITED(status)) << "status " << status;
+  EXPECT_LE(WEXITSTATUS(status), kMaxPIDNamespaceLevel);
+}
+
 TEST(Processes, SetsidOrphansSharedSignalHandlers) {
   pid_t a = fork();
   if (a == 0) {
