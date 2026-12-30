@@ -16,6 +16,7 @@ package pgalloc
 
 import (
 	"os"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -731,4 +732,82 @@ func TestZeroDiskBackedPanicsOnNonzeroUnwritablePage(t *testing.T) {
 		}
 	}()
 	zeroDiskBacked(fd, 0, m)
+}
+
+func TestReleaseMultiHugepagePartialSubreleased(t *testing.T) {
+	mf := newSaveTestMemoryFileWithOpts(t, "", MemoryFileOpts{ExpectHugepages: true})
+
+	hugeSize := uint64(hostarch.HugePageSize)
+	pageSize := uint64(hostarch.PageSize)
+
+	waitReleased := func() {
+		mf.mu.Lock()
+		for mf.haveWaste {
+			mf.mu.Unlock()
+			runtime.Gosched()
+			mf.mu.Lock()
+		}
+		mf.mu.Unlock()
+	}
+
+	// Subtest 1: release an interior range spanning 3 huge pages so the middle
+	// huge page frees immediately while both boundary huge pages are partially
+	// sub-released, then release the two remaining edge pages.
+	fr3, err := mf.Allocate(3*hugeSize, AllocOpts{Huge: true})
+	if err != nil {
+		t.Fatalf("Allocate(3*HugePageSize) failed: %v", err)
+	}
+	mf.DecRef(memmap.FileRange{Start: fr3.Start + pageSize, End: fr3.End - pageSize})
+	waitReleased()
+
+	wantSubrel := pagesPerHugePage() - 1
+	mf.mu.Lock()
+	firstSubrel := mf.subreleased[fr3.Start]
+	lastSubrel := mf.subreleased[fr3.Start+2*hugeSize]
+	midSeg := mf.unfreeHuge.FindSegment(fr3.Start + hugeSize)
+	midFreed := !midSeg.Ok()
+	firstUnfree := mf.unfreeHuge.FindSegment(fr3.Start).Ok()
+	lastUnfree := mf.unfreeHuge.FindSegment(fr3.Start + 2*hugeSize).Ok()
+	mf.mu.Unlock()
+	if firstSubrel != wantSubrel || lastSubrel != wantSubrel {
+		t.Fatalf("subreleased counts after partial release = (%d, %d), want (%d, %d)", firstSubrel, lastSubrel, wantSubrel, wantSubrel)
+	}
+	if !midFreed || !firstUnfree || !lastUnfree {
+		t.Fatalf("unfreeHuge state after partial release: midFreed=%v firstUnfree=%v lastUnfree=%v, want (true, true, true)", midFreed, firstUnfree, lastUnfree)
+	}
+
+	mf.DecRef(memmap.FileRange{Start: fr3.Start, End: fr3.Start + pageSize})
+	mf.DecRef(memmap.FileRange{Start: fr3.End - pageSize, End: fr3.End})
+	waitReleased()
+
+	mf.mu.Lock()
+	unfreeSeg := mf.unfreeHuge.LowerBoundSegment(fr3.Start)
+	leaked := unfreeSeg.Ok() && unfreeSeg.Start() < fr3.End
+	subrelLen := len(mf.subreleased)
+	mf.mu.Unlock()
+	if leaked || subrelLen != 0 {
+		t.Fatalf("huge pages leaked after full DecRef: leaked=%v subreleasedLen=%d", leaked, subrelLen)
+	}
+
+	// Subtest 2: populate subreleased on both huge pages first, then complete
+	// both in a single multi-hugepage DecRef spanning their boundary.
+	fr2, err := mf.Allocate(2*hugeSize, AllocOpts{Huge: true})
+	if err != nil {
+		t.Fatalf("Allocate(2*HugePageSize) failed: %v", err)
+	}
+	mf.DecRef(memmap.FileRange{Start: fr2.Start, End: fr2.Start + pageSize})
+	mf.DecRef(memmap.FileRange{Start: fr2.End - pageSize, End: fr2.End})
+	waitReleased()
+
+	mf.DecRef(memmap.FileRange{Start: fr2.Start + pageSize, End: fr2.End - pageSize})
+	waitReleased()
+
+	mf.mu.Lock()
+	unfreeSeg = mf.unfreeHuge.LowerBoundSegment(fr2.Start)
+	leaked = unfreeSeg.Ok() && unfreeSeg.Start() < fr2.End
+	subrelLen = len(mf.subreleased)
+	mf.mu.Unlock()
+	if leaked || subrelLen != 0 {
+		t.Fatalf("huge pages leaked after multi-hugepage completion: leaked=%v subreleasedLen=%d", leaked, subrelLen)
+	}
 }
