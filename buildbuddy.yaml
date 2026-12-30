@@ -40,6 +40,11 @@ actions:
       schedule:
         crons:
           - "0 4 * * *"
+    # The check builds the full graph twice, in new output bases, without a
+    # cache.
+    resource_requests:
+      memory: 32GB
+      disk: 100GB
     platform_properties:
       recycle-runner: false
     steps:
