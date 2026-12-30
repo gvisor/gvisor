@@ -475,11 +475,14 @@ TEST(ProcNetSnmp, TcpReset) {
   uint64_t oldAttemptFails;
   uint64_t oldActiveOpens;
   uint64_t oldOutRsts;
+  uint64_t oldRetransSegs;
   auto snmp = ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/net/snmp"));
   oldActiveOpens = ASSERT_NO_ERRNO_AND_VALUE(
       GetSNMPMetricFromProc(snmp, "Tcp", "ActiveOpens"));
   oldOutRsts =
       ASSERT_NO_ERRNO_AND_VALUE(GetSNMPMetricFromProc(snmp, "Tcp", "OutRsts"));
+  oldRetransSegs = ASSERT_NO_ERRNO_AND_VALUE(
+      GetSNMPMetricFromProc(snmp, "Tcp", "RetransSegs"));
   oldAttemptFails = ASSERT_NO_ERRNO_AND_VALUE(
       GetSNMPMetricFromProc(snmp, "Tcp", "AttemptFails"));
 
@@ -497,17 +500,22 @@ TEST(ProcNetSnmp, TcpReset) {
   uint64_t newAttemptFails;
   uint64_t newActiveOpens;
   uint64_t newOutRsts;
+  uint64_t newRetransSegs;
   snmp = ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/net/snmp"));
   newActiveOpens = ASSERT_NO_ERRNO_AND_VALUE(
       GetSNMPMetricFromProc(snmp, "Tcp", "ActiveOpens"));
   newOutRsts =
       ASSERT_NO_ERRNO_AND_VALUE(GetSNMPMetricFromProc(snmp, "Tcp", "OutRsts"));
+  newRetransSegs = ASSERT_NO_ERRNO_AND_VALUE(
+      GetSNMPMetricFromProc(snmp, "Tcp", "RetransSegs"));
   newAttemptFails = ASSERT_NO_ERRNO_AND_VALUE(
       GetSNMPMetricFromProc(snmp, "Tcp", "AttemptFails"));
 
   if (GetMibsAllocationSysctl()) {
     EXPECT_EQ(oldActiveOpens + 1, newActiveOpens);
-    EXPECT_EQ(oldOutRsts + 1, newOutRsts);
+    // A slow connect(2) can retransmit its SYN, and each SYN can get a RST.
+    EXPECT_LE(oldOutRsts + 1, newOutRsts);
+    EXPECT_LE(newOutRsts - oldOutRsts, 1 + newRetransSegs - oldRetransSegs);
     EXPECT_EQ(oldAttemptFails + 1, newAttemptFails);
   } else {
     // System-wide statistics can have some noise. These metrics should have
