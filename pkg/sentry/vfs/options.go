@@ -309,4 +309,10 @@ type UmountOptions struct {
 type WriteOptions struct {
 	// Flags contains flags as specified for pwritev2(2).
 	Flags uint32
+
+	// KeepError makes a write that returns the pending error of a socket leave it
+	// pending. A syscall that has already written some bytes returns their number
+	// instead of the error, so the next syscall must return the error. Only TCP
+	// sockets of netstack support it.
+	KeepError bool
 }

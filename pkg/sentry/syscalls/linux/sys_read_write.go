@@ -353,6 +353,7 @@ func write(t *kernel.Task, file *vfs.FileDescription, src usermem.IOSequence, op
 
 		// Issue the request and break out if it completes with anything other than
 		// "would block".
+		opts.KeepError = total != 0
 		n, err = file.Write(t, src, opts)
 		total += n
 		if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {

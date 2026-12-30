@@ -1457,10 +1457,15 @@ func (e *Endpoint) SetOwner(owner tcpip.PacketOwner) {
 	e.owner = owner
 }
 
+// hardErrorLocked returns the pending hard error, and clears it unless keep is
+// true.
+//
 // +checklocks:e.mu
-func (e *Endpoint) hardErrorLocked() tcpip.Error {
+func (e *Endpoint) hardErrorLocked(keep bool) tcpip.Error {
 	err := e.hardError
-	e.hardError = nil
+	if !keep {
+		e.hardError = nil
+	}
 	return err
 }
 
@@ -1480,7 +1485,7 @@ func (e *Endpoint) lastErrorLocked() tcpip.Error {
 func (e *Endpoint) LastError() tcpip.Error {
 	e.LockUser()
 	defer e.UnlockUser()
-	if err := e.hardErrorLocked(); err != nil {
+	if err := e.hardErrorLocked(false /* keep */); err != nil {
 		return err
 	}
 	return e.lastErrorLocked()
@@ -1513,7 +1518,7 @@ func (e *Endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult
 	e.LockUser()
 	defer e.UnlockUser()
 
-	if err := e.checkReadLocked(); err != nil {
+	if err := e.checkReadLocked(opts.KeepError); err != nil {
 		if _, ok := err.(*tcpip.ErrClosedForReceive); ok {
 			e.stats.ReadErrors.ReadClosed.Increment()
 		}
@@ -1590,7 +1595,7 @@ func (e *Endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult
 // checkRead checks that endpoint is in a readable state.
 //
 // +checklocks:e.mu
-func (e *Endpoint) checkReadLocked() tcpip.Error {
+func (e *Endpoint) checkReadLocked(keepError bool) tcpip.Error {
 	e.rcvQueueMu.Lock()
 	defer e.rcvQueueMu.Unlock()
 	// When in SYN-SENT state, let the caller block on the receive.
@@ -1608,7 +1613,7 @@ func (e *Endpoint) checkReadLocked() tcpip.Error {
 	bufUsed := e.RcvBufUsed
 	if s := e.EndpointState(); !s.connected() && s != StateClose && bufUsed == 0 {
 		if s == StateError {
-			if err := e.hardErrorLocked(); err != nil {
+			if err := e.hardErrorLocked(keepError); err != nil {
 				return err
 			}
 			return &tcpip.ErrClosedForReceive{}
@@ -1633,11 +1638,11 @@ func (e *Endpoint) checkReadLocked() tcpip.Error {
 // indicating the reason why it's not writable.
 // +checklocks:e.mu
 // +checklocks:e.sndQueueInfo.sndQueueMu
-func (e *Endpoint) isEndpointWritableLocked() (int, tcpip.Error) {
+func (e *Endpoint) isEndpointWritableLocked(keepError bool) (int, tcpip.Error) {
 	// The endpoint cannot be written to if it's not connected.
 	switch s := e.EndpointState(); {
 	case s == StateError:
-		if err := e.hardErrorLocked(); err != nil {
+		if err := e.hardErrorLocked(keepError); err != nil {
 			return 0, err
 		}
 		return 0, &tcpip.ErrClosedForSend{}
@@ -1712,7 +1717,7 @@ func (e *Endpoint) queueSegment(p tcpip.Payloader, opts tcpip.WriteOptions) (*se
 	e.sndQueueInfo.sndQueueMu.Lock()
 	defer e.sndQueueInfo.sndQueueMu.Unlock()
 
-	avail, err := e.isEndpointWritableLocked()
+	avail, err := e.isEndpointWritableLocked(opts.KeepError)
 	if err != nil {
 		e.stats.WriteErrors.WriteClosed.Increment()
 		return nil, 0, err
@@ -1732,7 +1737,7 @@ func (e *Endpoint) queueSegment(p tcpip.Payloader, opts tcpip.WriteOptions) (*se
 		// Since we released locks in between it's possible that the
 		// endpoint transitioned to a CLOSED/ERROR states so make
 		// sure endpoint is still writable before trying to write.
-		avail, err := e.isEndpointWritableLocked()
+		avail, err := e.isEndpointWritableLocked(opts.KeepError)
 		if err != nil {
 			e.stats.WriteErrors.WriteClosed.Increment()
 			buf.Release()
@@ -2619,7 +2624,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		return &tcpip.ErrAlreadyConnecting{}
 
 	case StateError:
-		if err := e.hardErrorLocked(); err != nil {
+		if err := e.hardErrorLocked(false /* keep */); err != nil {
 			return err
 		}
 		return &tcpip.ErrConnectionAborted{}

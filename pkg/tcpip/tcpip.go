@@ -486,6 +486,10 @@ type ReadOptions struct {
 	// NeedRecvdExperimentOption indicates whether to return the experiment
 	// option value from the last received packet, if supported.
 	NeedReceivedExperimentOption bool
+
+	// KeepError makes a read that returns the endpoint's pending error leave it
+	// pending. Only TCP endpoints support it.
+	KeepError bool
 }
 
 // ReadResult represents result for a successful Endpoint.Read.
@@ -700,6 +704,10 @@ type WriteOptions struct {
 
 	// ControlMessages contains optional overrides used when writing a packet.
 	ControlMessages SendableControlMessages
+
+	// KeepError makes a write that returns the endpoint's pending error leave it
+	// pending. Only TCP endpoints support it.
+	KeepError bool
 }
 
 // SockOptInt represents socket options which values have the int type.
