@@ -18,14 +18,17 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
+	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -137,7 +140,13 @@ func BenchmarkOCIStart(b *testing.B) {
 // returned function destroys the container and removes its files.
 func startSleepingContainer(b *testing.B, conf *config.Config) (*Container, func()) {
 	b.Helper()
-	spec := testutil.NewSpecWithArgs("sleep", "100")
+	return startContainerWithSpec(b, conf, testutil.NewSpecWithArgs("sleep", "100"))
+}
+
+// startContainerWithSpec starts a container from spec and returns a function
+// that destroys it and removes its files.
+func startContainerWithSpec(b *testing.B, conf *config.Config, spec *specs.Spec) (*Container, func()) {
+	b.Helper()
 	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
 	if err != nil {
 		b.Fatalf("SetupContainer: %v", err)
@@ -216,6 +225,84 @@ func BenchmarkOCIResume(b *testing.B) {
 					if err != nil {
 						b.Fatalf("Resume: %v", err)
 					}
+				}()
+			}
+			testutil.ReportPercentiles(b, samples)
+		})
+	}
+}
+
+// BenchmarkOCIRestore benchmarks restoring a container with several processes
+// and bind mounts into a newly created sandbox.
+func BenchmarkOCIRestore(b *testing.B) {
+	const (
+		numChildren = 10
+		numMounts   = 8
+	)
+	for _, bc := range benchmarkConfigs(b) {
+		// NewSpecWithArgs makes the root read-only, so root:self has no effect.
+		if bc.Conf.Overlay2.Enabled() {
+			continue
+		}
+		b.Run(bc.Name, func(b *testing.B) {
+			conf := bc.Conf
+			b.StopTimer()
+			spec := testutil.NewSpecWithArgs("sh", "-c", strings.Repeat("sleep 100 & ", numChildren)+"wait")
+			for range numMounts {
+				dir := b.TempDir()
+				spec.Mounts = append(spec.Mounts, specs.Mount{
+					Type:        "bind",
+					Source:      dir,
+					Destination: dir,
+				})
+			}
+			checkpointed, cleanup := startContainerWithSpec(b, conf, spec)
+			defer cleanup()
+			if err := testutil.Poll(func() error {
+				ps, err := checkpointed.Processes()
+				if err != nil {
+					return err
+				}
+				if got, want := len(ps), numChildren+1; got != want {
+					return fmt.Errorf("got %d processes, want %d", got, want)
+				}
+				return nil
+			}, 10*time.Second); err != nil {
+				b.Fatalf("waiting for processes: %v", err)
+			}
+			imagePath := b.TempDir()
+			if err := checkpointed.Checkpoint(conf, imagePath, sandbox.CheckpointOpts{}); err != nil {
+				b.Fatalf("Checkpoint: %v", err)
+			}
+
+			b.ResetTimer()
+			var samples []time.Duration
+			for i := 0; i < b.N; i++ {
+				func() {
+					cont, err := New(conf, Args{
+						ID:        testutil.RandomContainerID(),
+						Spec:      spec,
+						BundleDir: checkpointed.BundleDir,
+					})
+					if err != nil {
+						b.Fatalf("New: %v", err)
+					}
+					defer func() {
+						if err := cont.Destroy(); err != nil {
+							b.Errorf("Destroy: %v", err)
+						}
+					}()
+
+					elapsed := testutil.Measure(b, func() {
+						err = cont.Restore(conf, imagePath, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */)
+					})
+					if err != nil {
+						b.Fatalf("Restore: %v", err)
+					}
+					if err := cont.WaitRestore(); err != nil {
+						b.Fatalf("WaitRestore: %v", err)
+					}
+					samples = append(samples, elapsed)
 				}()
 			}
 			testutil.ReportPercentiles(b, samples)
