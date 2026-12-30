@@ -1,5 +1,5 @@
+load("@//external/tools/plugin-stack:defs.bzl", "directory_file")
 load("@bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
-load("@bazel_skylib//rules/directory:glob.bzl", "directory_glob")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("@rules_foreign_cc//foreign_cc:defs.bzl", "make")
 
@@ -23,10 +23,10 @@ config_setting(
 
 # The BSD queue macros in LLVM's GNU sysroot have no libc dependencies.
 # Select that header under GNU while keeping the plugin on musl.
-directory_glob(
+directory_file(
     name = "gnu_queue_header",
-    srcs = ["sys/queue.h"],
     directory = "@llvm//runtimes/glibc:glibc_headers_include_search_directory",
+    path = "sys/queue.h",
     tags = ["manual"],  # Select through the GNU transition below.
 )
 

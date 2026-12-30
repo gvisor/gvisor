@@ -2,57 +2,53 @@
 # depend on libc, which might use rseq itself.
 
 load("//tools:arch.bzl", "select_arch")
-load("//tools:defs.bzl", "cc_flags_supplier", "cc_library", "cc_toolchain")
+load("//tools:defs.bzl", "cc_library", "freestanding_cc_binary", "linux_headers")
 
 package(
     default_applicable_licenses = ["//:license"],
     licenses = ["notice"],
 )
 
-genrule(
-    name = "rseq_binary",
+freestanding_cc_binary(
+    name = "rseq",
     srcs = [
         "critical.h",
-        "critical_amd64.S",
-        "critical_arm64.S",
         "rseq.cc",
         "syscalls.h",
-        "start_amd64.S",
-        "start_arm64.S",
         "test.h",
         "types.h",
         "uapi.h",
+    ] + select_arch(
+        amd64 = [
+            "critical_amd64.S",
+            "start_amd64.S",
+        ],
+        arm64 = [
+            "critical_arm64.S",
+            "start_arm64.S",
+        ],
+        no_match_error = "unsupported architecture",
+    ),
+    out = "rseq",
+    copts = [
+        "-Wall",
+        "-Werror",
+        "-O2",
+        "-ffreestanding",
+        "-fno-exceptions",
+        # The standalone fixture cannot link a sanitizer runtime.
+        "-fno-sanitize=all",
+        "-fno-stack-protector",
     ],
-    outs = ["rseq"],
-    cmd = "$(CC) " +
-          "$(CC_FLAGS) " +
-          "-I. " +
-          "-Wall " +
-          "-Werror " +
-          "-O2 " +
-          "-std=c++17 " +
-          "-static " +
-          "-nostdlib " +
-          "-ffreestanding " +
-          "-fno-exceptions " +
-          "-o " +
-          "$(execpath rseq) " +
-          select_arch(
-              amd64 = "$(execpath critical_amd64.S) $(execpath start_amd64.S) ",
-              arm64 = "$(execpath critical_arm64.S) $(execpath start_arm64.S) ",
-              no_match_error = "unsupported architecture",
-          ) +
-          "$(execpath rseq.cc)",
-    toolchains = [
-        cc_toolchain,
-        ":no_pie_cc_flags",
+    libc_headers = True,
+    linkopts = [
+        # Clang still sees any global -fsanitize flags at link time.
+        "-fno-sanitize-link-runtime",
+        "-static",
+        "-nostdlib",
     ],
     visibility = ["//:sandbox"],
-)
-
-cc_flags_supplier(
-    name = "no_pie_cc_flags",
-    features = ["-pie"],
+    deps = [linux_headers],
 )
 
 cc_library(
