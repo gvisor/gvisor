@@ -1379,6 +1379,7 @@ cc_library(
     ],
     deps = [
         ":iptables_types",
+        "//test/util:posix_error",
     ],
 )
 

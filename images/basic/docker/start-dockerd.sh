@@ -52,21 +52,9 @@ if [[ ${docker_version} =~ version\ ([0-9]+) ]] && [[ ${BASH_REMATCH[1]} -ge 29 
   fi
 fi
 
-dev=$(ip route show default | sed 's/.*\sdev\s\(\S*\)\s.*$/\1/')
-addr=$(ip addr show dev "$dev"  | grep -w inet | sed 's/^\s*inet\s\(\S*\)\/.*$/\1/')
-
 # Match the host MTU in nested dockerd, so that packets forwarded between the
 # nested bridge and the host interface fit both without fragmentation.
+dev=$(ip route show default | sed 's/.*\sdev\s\(\S*\)\s.*$/\1/')
 mtu=$(ip -o link show dev "$dev" | sed -n 's/.*mtu \([0-9]*\).*/\1/p')
 
-IPTABLES="iptables"
-if command -v iptables-legacy >/dev/null 2>&1; then
-  IPTABLES="iptables-legacy"
-fi
-
-echo 1 > /proc/sys/net/ipv4/ip_forward
-$IPTABLES -t nat -A POSTROUTING -o "$dev" -j SNAT --to-source "$addr" -p tcp
-$IPTABLES -t nat -A POSTROUTING -o "$dev" -j SNAT --to-source "$addr" -p udp
-
-exec dockerd-entrypoint.sh --iptables=false --ip6tables=false ${mtu:+--mtu="$mtu"} -D "${EXTRA_DOCKERD_FLAGS[@]}"
-
+exec dockerd-entrypoint.sh ${mtu:+--mtu="$mtu"} -D "${EXTRA_DOCKERD_FLAGS[@]}"

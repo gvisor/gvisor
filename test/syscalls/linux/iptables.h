@@ -25,6 +25,7 @@
 #include <stddef.h>
 // clang-format on
 
+#include <linux/netfilter/nf_nat.h>
 #include <linux/netfilter/x_tables.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6.h>
@@ -314,5 +315,19 @@ struct ip6t_replace {
   struct xt_counters* counters;
   struct ip6t_entry entries[0];
 };
+
+//
+// Definitions that iptables and ip6tables share.
+//
+
+// Flag in ipt_ip.invflags and ip6t_ip6.invflags: the input interface match is
+// inverted.
+constexpr uint8_t kInvertInputInterface = 0x01;
+
+// An SNAT or DNAT target of revision 2, padded to the alignment of an entry.
+struct nat_target2 {
+  struct xt_entry_target target;
+  struct nf_nat_range2 range;
+} __attribute__((aligned(8)));
 
 #endif  // GVISOR_TEST_SYSCALLS_IPTABLES_TYPES_H_

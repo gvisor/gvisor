@@ -502,6 +502,7 @@ func testDockerMatrix(t *testing.T, overlay bool) {
 		testPrivileged  bool
 	}{
 		{"docker_run", testDockerRun, true, true},
+		{"docker_publish_port", testDockerPublishPort, false, false},
 		{"docker_build", testDockerBuild, true, false},
 		{"docker_exec", testDockerExec, false, true},
 		{"docker_compose_run", testDockerComposeRun, true, true},
@@ -677,6 +678,50 @@ func testDockerRun(ctx context.Context, t *testing.T, d *dockerutil.Container, o
 	}
 	if !strings.Contains(output, expectedOutput) {
 		t.Fatalf("docker didn't get output expected: %q, got: %q", expectedOutput, output)
+	}
+}
+
+// testDockerPublishPort checks that a published port of a nested container is
+// reachable from outside the sandbox, and that dockerd manages its DNAT rule.
+func testDockerPublishPort(ctx context.Context, t *testing.T, d *dockerutil.Container, _ dockerCommandOptions) {
+	const port = 8080
+	natRule := fmt.Sprintf("--dport %d ", port)
+	natRules := func() string {
+		rules, err := dockerInGvisorExecOutput(ctx, d, []string{"iptables-legacy", "-t", "nat", "-S", "DOCKER"})
+		if err != nil {
+			t.Fatalf("failed to list NAT rules: %v", err)
+		}
+		return rules
+	}
+
+	ip, err := d.FindIP(ctx, false)
+	if err != nil {
+		t.Fatalf("failed to find the IP of the sandbox: %v", err)
+	}
+
+	containerName := strings.ReplaceAll(testutil.RandomID("docker-publish-port"), "/", "-")
+	// Read the request before the reply, so that nc does not reset the
+	// connection when it exits.
+	const server = `exec nc -lk -p 80 -e sh -c 'while read -r l && [ ${#l} -gt 1 ]; do :; done; printf "HTTP/1.0 200 OK\r\n\r\n"'`
+	cmd := []string{"docker", "run", "--rm", "-d", "--name", containerName, "-p", fmt.Sprintf("%d:80", port), testAlpineImage, "sh", "-c", server}
+	if _, err := dockerInGvisorExecOutput(ctx, d, cmd); err != nil {
+		t.Fatalf("docker run failed: %v", err)
+	}
+	remove := []string{"docker", "rm", "-f", containerName}
+	defer dockerInGvisorExecOutput(ctx, d, remove)
+
+	if err := testutil.WaitForHTTP(ip.String(), port, defaultWait); err != nil {
+		t.Errorf("published port is not reachable: %v", err)
+	}
+	if rules := natRules(); !strings.Contains(rules, natRule) {
+		t.Errorf("no DNAT rule for port %d:\n%s", port, rules)
+	}
+
+	if _, err := dockerInGvisorExecOutput(ctx, d, remove); err != nil {
+		t.Fatalf("docker rm failed: %v", err)
+	}
+	if rules := natRules(); strings.Contains(rules, natRule) {
+		t.Errorf("DNAT rule for port %d remains after the container is removed:\n%s", port, rules)
 	}
 }
 
