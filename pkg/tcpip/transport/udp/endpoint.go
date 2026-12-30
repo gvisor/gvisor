@@ -409,6 +409,8 @@ func (e *endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	n, err := e.write(p, opts)
 	switch err.(type) {
 	case nil:
+		// A write that is split into segments counts once.
+		e.stack.Stats().UDP.PacketsSent.Increment()
 		e.stats.PacketsSent.Increment()
 	case *tcpip.ErrMessageTooLong, *tcpip.ErrInvalidOptionValue:
 		e.stats.WriteErrors.InvalidArgs.Increment()
@@ -485,6 +487,7 @@ func (e *endpoint) prepareForWrite(p tcpip.Payloader, opts tcpip.WriteOptions) (
 		ctx:        ctx,
 		localPort:  e.localPort,
 		remotePort: dst.Port,
+		noChecksum: e.ops.GetNoChecksum(),
 	}, nil
 }
 
@@ -509,12 +512,74 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 
 	dataSz := p.Len()
 	pktInfo := udpInfo.ctx.PacketInfo()
+	if gsoSize := int(opts.ControlMessages.GSOSize); gsoSize > 0 {
+		if err := checkGSO(&udpInfo, pktInfo, dataSz, gsoSize); err != nil {
+			return 0, err
+		}
+		if dataSz > gsoSize {
+			return e.writeSegments(udpInfo, pktInfo, p, gsoSize)
+		}
+	}
 	pkt, err := udpInfo.ctx.TryNewPacketBufferFromPayloader(header.UDPMinimumSize+int(pktInfo.MaxHeaderLength), p)
 	if err != nil {
 		return 0, err
 	}
 	defer pkt.DecRef()
+	if err := e.sendPacket(udpInfo, pktInfo, pkt); err != nil {
+		return 0, err
+	}
+	return int64(dataSz), nil
+}
 
+// checkGSO checks that a write of dataSz bytes can be split into datagrams of
+// gsoSize bytes. ErrMessageTooLong is returned if the write does not fit in one
+// IP packet or a datagram does not fit in the MTU.
+func checkGSO(udpInfo *udpPacketInfo, pktInfo network.WritePacketInfo, dataSz, gsoSize int) tcpip.Error {
+	hdrLen := header.UDPMinimumSize + udpInfo.ctx.ExperimentHeaderLength()
+	maxDataSz := header.UDPMaximumSize - hdrLen
+	if pktInfo.NetProto == header.IPv4ProtocolNumber {
+		// only IPv4 counts its own header in the packet length
+		maxDataSz -= header.IPv4MinimumSize
+	}
+	if dataSz > maxDataSz || hdrLen+min(dataSz, gsoSize) > int(udpInfo.ctx.MTU()) {
+		return &tcpip.ErrMessageTooLong{}
+	}
+	if dataSz > gsoSize*maxGSOSegments {
+		return &tcpip.ErrInvalidOptionValue{}
+	}
+	if pktInfo.NetProto == header.IPv4ProtocolNumber && udpInfo.noChecksum {
+		return &tcpip.ErrInvalidOptionValue{}
+	}
+	return nil
+}
+
+// writeSegments sends the payload as datagrams of gsoSize bytes. An error is
+// returned at the first datagram that fails, after the ones before it left.
+func (e *endpoint) writeSegments(udpInfo udpPacketInfo, pktInfo network.WritePacketInfo, p tcpip.Payloader, gsoSize int) (int64, tcpip.Error) {
+	dataSz := p.Len()
+	pkts, err := udpInfo.ctx.TryNewPacketBuffersFromPayloader(header.UDPMinimumSize+int(pktInfo.MaxHeaderLength), p, gsoSize)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		for _, pkt := range pkts {
+			pkt.DecRef()
+		}
+	}()
+	for _, pkt := range pkts {
+		if err := e.sendPacket(udpInfo, pktInfo, pkt); err != nil {
+			if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+				// a retry would find the payload already read
+				return 0, &tcpip.ErrNoBufferSpace{}
+			}
+			return 0, err
+		}
+	}
+	return int64(dataSz), nil
+}
+
+// sendPacket adds the UDP header to the given packet and writes it.
+func (e *endpoint) sendPacket(udpInfo udpPacketInfo, pktInfo network.WritePacketInfo, pkt *stack.PacketBuffer) tcpip.Error {
 	// Initialize the UDP header.
 	udp := header.UDP(pkt.TransportHeader().Push(header.UDPMinimumSize))
 	pkt.TransportProtocolNumber = ProtocolNumber
@@ -531,7 +596,7 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	// transmitter skipped the checksum generation (RFC768).
 	// On IPv6, UDP checksum is not optional (RFC2460 Section 8.1).
 	if pktInfo.RequiresTXTransportChecksum &&
-		(!e.ops.GetNoChecksum() || pktInfo.NetProto == header.IPv6ProtocolNumber) {
+		(!udpInfo.noChecksum || pktInfo.NetProto == header.IPv6ProtocolNumber) {
 		xsum := udp.CalculateChecksum(checksum.Combine(
 			header.PseudoHeaderChecksum(ProtocolNumber, pktInfo.LocalAddress, pktInfo.RemoteAddress, length),
 			pkt.Data().Checksum(),
@@ -562,12 +627,9 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	}
 	if err := udpInfo.ctx.WritePacket(pkt, false /* headerIncluded */); err != nil {
 		e.stack.Stats().UDP.PacketSendErrors.Increment()
-		return 0, err
+		return err
 	}
-
-	// Track count of packets sent.
-	e.stack.Stats().UDP.PacketsSent.Increment()
-	return int64(dataSz), nil
+	return nil
 }
 
 // OnReuseAddressSet implements tcpip.SocketOptionsHandler.
@@ -630,11 +692,17 @@ func (e *endpoint) GetSockOpt(opt tcpip.GettableSocketOption) tcpip.Error {
 	return e.net.GetSockOpt(opt)
 }
 
+// maxGSOSegments is the most datagrams a write can be split into.
+const maxGSOSegments = 128
+
 // udpPacketInfo holds information needed to send a UDP packet.
 type udpPacketInfo struct {
 	ctx        network.WriteContext
 	localPort  uint16
 	remotePort uint16
+
+	// noChecksum is the SO_NO_CHECK value for the whole write.
+	noChecksum bool
 }
 
 // Disconnect implements tcpip.Endpoint.

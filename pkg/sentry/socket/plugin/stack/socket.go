@@ -66,6 +66,9 @@ var _ = socket.Socket(&socketOperations{})
 const (
 	sizeofSockaddr = syscall.SizeofSockaddrInet6
 
+	// sizeofInt32 is the size of an int socket option value.
+	sizeofInt32 = 4
+
 	// Lo IF index.
 	ifLoIndex = 1
 )
@@ -214,6 +217,9 @@ func (s *socketOperations) Shutdown(t *kernel.Task, how int) *syserr.Error {
 
 // GetSockOpt implements socket.Socket.GetSockOpt.
 func (s *socketOperations) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, outLen int) (marshal.Marshallable, *syserr.Error) {
+	if level == linux.SOL_UDP && name == linux.UDP_SEGMENT {
+		return nil, syserr.ErrProtocolNotAvailable
+	}
 	optVal := make([]byte, outLen)
 	if outLen == 0 {
 		optPtr := primitive.ByteSlice(optVal)
@@ -229,6 +235,13 @@ func (s *socketOperations) GetSockOpt(t *kernel.Task, level int, name int, outPt
 
 // SetSockOpt implements socket.Socket.SetSockOpt.
 func (s *socketOperations) SetSockOpt(t *kernel.Task, level int, name int, optVal []byte) *syserr.Error {
+	// SendMsg refuses UDP_SEGMENT, so programs must not detect it here.
+	if level == linux.SOL_UDP && name == linux.UDP_SEGMENT {
+		if len(optVal) < sizeofInt32 {
+			return syserr.ErrInvalidArgument
+		}
+		return syserr.ErrProtocolNotAvailable
+	}
 	rc := cgo.Setsockopt(s.fd, level, name, optVal)
 	return int2err(rc)
 }
@@ -767,6 +780,10 @@ func (s *socketOperations) send(t *kernel.Task, src usermem.IOSequence, to []byt
 //
 // +checklocksexclude:s.eventInfo.Wq.mu
 func (s *socketOperations) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags int, haveDeadline bool, deadline ktime.Time, controlMessages socket.ControlMessages) (int, *syserr.Error) {
+	// We don't pass UDP_SEGMENT to the plugin, which would send one datagram.
+	if controlMessages.IP.HasGSOSize {
+		return 0, syserr.ErrInvalidArgument
+	}
 	total := src.NumBytes()
 	nonblock := flags & syscall.MSG_DONTWAIT
 	sysflags := flags | syscall.MSG_DONTWAIT

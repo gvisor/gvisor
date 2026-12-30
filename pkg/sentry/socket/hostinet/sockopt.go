@@ -242,6 +242,13 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level, name int, opt []byte) *syserr
 			return nil
 		}
 	}
+	// SendMsg refuses UDP_SEGMENT, so programs must not detect it here.
+	if level == linux.SOL_UDP && name == linux.UDP_SEGMENT {
+		if len(opt) < sizeofInt32 {
+			return syserr.ErrInvalidArgument
+		}
+		return syserr.ErrProtocolNotAvailable
+	}
 	sockOpt, ok := sockOptMap[levelName{uint64(level), uint64(name)}]
 	if !ok {
 		// Pretend to accept socket options we don't understand. This
