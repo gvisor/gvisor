@@ -180,18 +180,14 @@ func SetNSDelegate(k *kernel.Kernel, v bool) {
 	k.Cgroup2FS().(*filesystem).nsDelegate.Store(v)
 }
 
-// InitHierarchy initializes sandbox-wide cgroup2 state: creates an internal
-// mount of the cgroup2fs singleton, sets nsdelegate, and enables all supported
-// controllers for child cgroups in root's subtree_control. The caller owns the
-// returned mount reference.
-func InitHierarchy(ctx context.Context, k *kernel.Kernel) (*vfs.Mount, error) {
-	cg2Mount := NewInternalMount(k)
+// ResetHierarchy sets nsdelegate, and enables all supported controllers for
+// child cgroups in root's subtree_control.
+func ResetHierarchy(ctx context.Context, k *kernel.Kernel) error {
 	SetNSDelegate(k, true)
 	if err := k.Cgroup2FS().RootCgroup().WriteControl(ctx, "cgroup.subtree_control", "+cpu +memory +pids +cpuset"); err != nil {
-		cg2Mount.DecRef(ctx)
-		return nil, fmt.Errorf("enabling root cgroup2 controllers: %w", err)
+		return fmt.Errorf("enabling root cgroup2 controllers: %w", err)
 	}
-	return cg2Mount, nil
+	return nil
 }
 
 // CgroupFromDentry returns the cgroup2 node backing d, if any.
