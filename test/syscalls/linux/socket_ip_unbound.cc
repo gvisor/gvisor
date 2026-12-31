@@ -20,6 +20,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "gmock/gmock.h"
@@ -464,6 +465,40 @@ TEST_P(IPUnboundSocketTest, SetReuseAddr) {
       SyscallSucceedsWithValue(0));
   EXPECT_EQ(get, kSockOptOn);
   EXPECT_EQ(get_sz, sizeof(get));
+}
+
+// A buffer that is too small for an int gets as many bytes as fit into it.
+TEST_P(IPUnboundSocketTest, ShortBufferTruncatesInt) {
+  auto socket = ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
+  ASSERT_THAT(setsockopt(socket->get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceedsWithValue(0));
+  if (GetParam().domain == AF_INET6) {
+    ASSERT_THAT(setsockopt(socket->get(), IPPROTO_IPV6, IPV6_V6ONLY,
+                           &kSockOptOn, sizeof(kSockOptOn)),
+                SyscallSucceedsWithValue(0));
+  }
+
+  for (socklen_t len = 0; len < sizeof(int); len++) {
+    SCOPED_TRACE(len);
+    auto check = [&](int level, int option, int value) {
+      SCOPED_TRACE(option);
+      unsigned char want[sizeof(value)] = {0xff, 0xff, 0xff, 0xff};
+      memcpy(want, &value, len);
+      unsigned char get[sizeof(value)] = {0xff, 0xff, 0xff, 0xff};
+      socklen_t get_len = len;
+      ASSERT_THAT(getsockopt(socket->get(), level, option, get, &get_len),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_EQ(get_len, len);
+      EXPECT_EQ(memcmp(get, want, sizeof(get)), 0);
+    };
+
+    check(SOL_SOCKET, SO_REUSEADDR, kSockOptOn);
+    check(SOL_SOCKET, SO_DOMAIN, GetParam().domain);
+    if (GetParam().domain == AF_INET6) {
+      check(IPPROTO_IPV6, IPV6_V6ONLY, kSockOptOn);
+    }
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -16,6 +16,7 @@ go_library(
         "//pkg/context",
         "//pkg/hostarch",
         "//pkg/marshal",
+        "//pkg/marshal/primitive",
         "//pkg/sentry/kernel",
         "//pkg/sentry/ktime",
         "//pkg/sentry/socket/unix/transport",

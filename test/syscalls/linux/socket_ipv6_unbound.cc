@@ -70,6 +70,39 @@ TEST(IPv6TCPSocketTest, MulticastMembershipRejected) {
   }
 }
 
+// Some programs read the option into a single byte.
+TEST(IPv6TCPSocketTest, ShortReadOfV6Only) {
+  auto socket = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_STREAM, 0));
+  ASSERT_THAT(setsockopt(socket.get(), IPPROTO_IPV6, IPV6_V6ONLY, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceedsWithValue(0));
+
+  unsigned char get[2] = {0xff, 0xff};
+  socklen_t get_len = 1;
+  ASSERT_THAT(
+      getsockopt(socket.get(), IPPROTO_IPV6, IPV6_V6ONLY, get, &get_len),
+      SyscallSucceedsWithValue(0));
+  EXPECT_EQ(get_len, 1);
+  EXPECT_EQ(get[0], 1);
+  EXPECT_EQ(get[1], 0xff);
+}
+
+TEST_P(IPv6UnboundSocketTest, ShortReadOfMulticastInterface) {
+  // hostinet doesn't support the option.
+  SKIP_IF(IsRunningWithHostinet());
+  std::unique_ptr<FileDescriptor> socket =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
+
+  unsigned char get[2] = {0xff, 0xff};
+  socklen_t get_len = 1;
+  ASSERT_THAT(
+      getsockopt(socket->get(), IPPROTO_IPV6, IPV6_MULTICAST_IF, get, &get_len),
+      SyscallSucceedsWithValue(0));
+  EXPECT_EQ(get_len, 1);
+  EXPECT_EQ(get[0], 0);
+  EXPECT_EQ(get[1], 0xff);
+}
+
 TEST_P(IPv6UnboundSocketTest, HopLimitDefault) {
   std::unique_ptr<FileDescriptor> socket =
       ASSERT_NO_ERRNO_AND_VALUE(NewSocket());

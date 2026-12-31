@@ -559,25 +559,25 @@ func (s *Socket) Shutdown(t *kernel.Task, how int) *syserr.Error {
 }
 
 // GetSockOpt implements socket.Socket.GetSockOpt.
-func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, _ int) (marshal.Marshallable, *syserr.Error) {
+func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, outLen int) (marshal.Marshallable, *syserr.Error) {
 	switch level {
 	case linux.SOL_SOCKET:
 		switch name {
 		case linux.SO_SNDBUF:
 			s.mu.Lock()
 			defer s.mu.Unlock()
-			return primitive.AllocateInt32(int32(s.sendBufferSize)), nil
+			return socket.TruncateInt32(primitive.Int32(s.sendBufferSize), outLen)
 
 		case linux.SO_RCVBUF:
 			// We don't have limit on receiving size.
-			return primitive.AllocateInt32(math.MaxInt32), nil
+			return socket.TruncateInt32(math.MaxInt32, outLen)
 
 		case linux.SO_PASSCRED:
 			var passcred primitive.Int32
 			if s.Passcred() {
 				passcred = 1
 			}
-			return &passcred, nil
+			return socket.TruncateInt32(passcred, outLen)
 
 		case linux.SO_SNDTIMEO:
 			sendTimeout := linux.NsecToTimeval(s.SendTimeout())

@@ -74,8 +74,6 @@ const controlLenOffset = 40
 // to the Flags field.
 const flagsOffset = 48
 
-const sizeOfInt32 = 4
-
 // messageHeader64Len is the length of a MessageHeader64 struct.
 var messageHeader64Len = uint64((*MessageHeader64)(nil).SizeBytes())
 
@@ -499,25 +497,15 @@ func GetSockOpt(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uint
 func getSockOpt(t *kernel.Task, s socket.Socket, level, name int, optValAddr hostarch.Addr, len int) (marshal.Marshallable, *syserr.Error) {
 	if level == linux.SOL_SOCKET {
 		switch name {
-		case linux.SO_TYPE, linux.SO_DOMAIN, linux.SO_PROTOCOL:
-			if len < sizeOfInt32 {
-				return nil, syserr.ErrInvalidArgument
-			}
-		}
-
-		switch name {
 		case linux.SO_TYPE:
 			_, skType, _ := s.Type()
-			v := primitive.Int32(skType)
-			return &v, nil
+			return socket.TruncateInt32(primitive.Int32(skType), len)
 		case linux.SO_DOMAIN:
 			family, _, _ := s.Type()
-			v := primitive.Int32(family)
-			return &v, nil
+			return socket.TruncateInt32(primitive.Int32(family), len)
 		case linux.SO_PROTOCOL:
 			_, _, protocol := s.Type()
-			v := primitive.Int32(protocol)
-			return &v, nil
+			return socket.TruncateInt32(primitive.Int32(protocol), len)
 		}
 	}
 

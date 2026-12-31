@@ -899,6 +899,15 @@ TEST_P(TcpSocketTest, TcpInqSetSockOpt) {
               SyscallSucceedsWithValue(0));
   ASSERT_EQ(val, 1);
 
+  // A buffer that is too small gets the bytes that fit.
+  unsigned char bytes[2] = {0xff, 0xff};
+  slen = 1;
+  EXPECT_THAT(getsockopt(accepted_.get(), SOL_TCP, TCP_INQ, bytes, &slen),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(slen, 1);
+  EXPECT_EQ(bytes[0], 1);
+  EXPECT_EQ(bytes[1], 0xff);
+
   // Try to unset TCP_INQ.
   val = 0;
   EXPECT_THAT(setsockopt(accepted_.get(), SOL_TCP, TCP_INQ, &val, sizeof(val)),
