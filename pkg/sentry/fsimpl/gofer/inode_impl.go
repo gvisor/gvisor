@@ -622,6 +622,9 @@ func (d *dentry) restoreFile(ctx context.Context, opts *vfs.CompleteRestoreOptio
 			if err := unix.Mkdirat(controlFD, name, it.mode.Load()); err != nil {
 				return fmt.Errorf("failed to create mountpoint directory at %q in mount %q: %w", genericDebugPathname(it.fs, d), it.fs.iopts.UniqueID, err)
 			}
+			// The new directory does not have the original creation time. If the
+			// checkpoint could not read the original one, report none.
+			it.btimeLoaded.Store(true)
 
 			// Try again...
 			childFD, err = tryOpen(func(flags int) (int, error) {

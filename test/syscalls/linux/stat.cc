@@ -722,6 +722,14 @@ TEST(SimpleStatTest, AnonDeviceAllocatesUniqueInodesAcrossSaveRestore) {
 #define STATX_BLOCKS 0x00000400U
 #endif  // STATX_BLOCKS
 
+#ifndef STATX_BASIC_STATS
+#define STATX_BASIC_STATS 0x000007ffU
+#endif  // STATX_BASIC_STATS
+
+#ifndef STATX_BTIME
+#define STATX_BTIME 0x00000800U
+#endif  // STATX_BTIME
+
 #ifndef STATX_ALL
 #define STATX_ALL 0x00000fffU
 #endif  // STATX_ALL
@@ -814,6 +822,39 @@ TEST_F(StatTest, StatxEmptyPath) {
   EXPECT_THAT(statx(fd.get(), "", AT_EMPTY_PATH, STATX_ALL, &stx),
               SyscallSucceeds());
   EXPECT_TRUE(S_ISREG(stx.stx_mode));
+}
+
+TEST_F(StatTest, StatxBtimeAfterBasicStats) {
+  SKIP_IF(!IsRunningOnGvisor() && statx(-1, nullptr, 0, 0, nullptr) < 0 &&
+          errno == ENOSYS);
+
+  const auto fd = ASSERT_NO_ERRNO_AND_VALUE(Open(test_file_name_, O_RDWR));
+  struct kernel_statx stx;
+  ASSERT_THAT(
+      statx(AT_FDCWD, test_file_name_.c_str(), 0, STATX_BASIC_STATS, &stx),
+      SyscallSucceeds());
+
+  struct kernel_statx first;
+  ASSERT_THAT(statx(fd.get(), "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC,
+                    STATX_BTIME, &first),
+              SyscallSucceeds());
+  ASSERT_THAT(write(fd.get(), "x", 1), SyscallSucceedsWithValue(1));
+
+  for (int sync : {0, AT_STATX_FORCE_SYNC, AT_STATX_DONT_SYNC}) {
+    for (bool empty_path : {false, true}) {
+      SCOPED_TRACE(absl::StrCat("sync=", sync, " empty_path=", empty_path));
+      ASSERT_THAT(
+          statx(empty_path ? fd.get() : AT_FDCWD,
+                empty_path ? "" : test_file_name_.c_str(),
+                sync | (empty_path ? AT_EMPTY_PATH : 0), STATX_BTIME, &stx),
+          SyscallSucceeds());
+      ASSERT_EQ(stx.stx_mask & STATX_BTIME, first.stx_mask & STATX_BTIME);
+      if (stx.stx_mask & STATX_BTIME) {
+        EXPECT_EQ(stx.stx_btime.tv_sec, first.stx_btime.tv_sec);
+        EXPECT_EQ(stx.stx_btime.tv_nsec, first.stx_btime.tv_nsec);
+      }
+    }
+  }
 }
 
 TEST_F(StatTest, StatxDoesNotRejectExtraneousMaskBits) {

@@ -52,6 +52,18 @@ func SetProcSelfFD(fd int) {
 	procSelfFD = fd
 }
 
+// hostStatxObserver, if not nil, gets the flags and mask of each hostStatx call.
+var hostStatxObserver func(flags, mask int)
+
+// hostStatx calls statx(2) on the host. The call to unix.Statx is direct because
+// an indirect call makes stat escape to the heap.
+func hostStatx(dirFD int, path string, flags, mask int, stat *unix.Statx_t) error {
+	if hostStatxObserver != nil {
+		hostStatxObserver(flags, mask)
+	}
+	return unix.Statx(dirFD, path, flags, mask, stat)
+}
+
 // reopenFD returns a new host FD for the file that hostFD refers to, opened
 // with flags.
 func reopenFD(hostFD int, flags int) (int, error) {
@@ -126,6 +138,10 @@ type directfsInode struct {
 	// Otherwise, controlFDLisa is protected by dentry.handleMu and is
 	// immutable after initialization.
 	controlFDLisa lisafs.ClientFD `state:"nosave"`
+
+	// btimeLoaded is true if inode.btime and inode.btimeValid hold the host's
+	// answer to a statx(2) for STATX_BTIME.
+	btimeLoaded atomicbitops.Bool
 }
 
 // newDirectfsDentry serves two purposes:
@@ -150,7 +166,7 @@ func (fs *filesystem) newDirectfsDentryForBoundSocket(controlFD int, expectedKey
 // newDirectfsDentryImpl creates a directfs dentry and takes ownership of controlFD.
 func (fs *filesystem) newDirectfsDentryImpl(controlFD int, expectedKey inoKey, endpoint transport.BoundEndpoint) (*dentry, bool, error) {
 	var stat unix.Statx_t
-	if err := unix.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
+	if err := hostStatx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &stat); err != nil {
 		log.Warningf("failed to stat FD %d: %v", controlFD, err)
 		_ = unix.Close(controlFD)
 		return nil, false, err
@@ -244,10 +260,6 @@ func (fs *filesystem) newDirectfsDentryImpl(controlFD int, expectedKey inoKey, e
 			} else {
 				// Approximate ctime with mtime if ctime isn't available.
 				inode.ctime = atomicbitops.FromInt64(inode.mtime.Load())
-			}
-			if stat.Mask&linux.STATX_BTIME != 0 {
-				inode.btime = atomicbitops.FromInt64(dentryTimestampFromUnix(stat.Btime))
-				inode.btimeValid = atomicbitops.FromBool(true)
 			}
 			if stat.Mask&linux.STATX_NLINK != 0 {
 				inode.nlink = atomicbitops.FromUint32(stat.Nlink)
@@ -373,7 +385,7 @@ func (i *directfsInode) updateMetadataLocked(h handle) error {
 	}
 
 	var stat unix.Statx_t
-	err := unix.Statx(int(h.fd), "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat)
+	err := hostStatx(int(h.fd), "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &stat)
 	if handleMuRLocked {
 		// handleMu must be released before updateMetadataFromStatxLocked().
 		i.handleMu.RUnlock() // +checklocksforce: complex case.
@@ -415,18 +427,61 @@ func (i *directfsInode) updateMetadataFromStatxLocked(stat *unix.Statx_t) {
 	if stat.Mask&linux.STATX_CTIME != 0 {
 		i.inode.ctime.Store(dentryTimestampFromUnix(stat.Ctime))
 	}
-	if stat.Mask&linux.STATX_BTIME != 0 {
-		i.inode.btime.Store(dentryTimestampFromUnix(stat.Btime))
-		i.inode.btimeValid.Store(true)
-	} else {
-		i.inode.btimeValid.Store(false)
-	}
 	if stat.Mask&linux.STATX_NLINK != 0 {
 		i.inode.nlink.Store(stat.Nlink)
 	}
 	if stat.Mask&linux.STATX_SIZE != 0 {
 		i.updateSizeLocked(stat.Size)
 	}
+}
+
+// getBtime returns the creation time, and whether the host has one. syncType is
+// one of the AT_STATX_SYNC_TYPE values.
+//
+// updateMetadataLocked does not read the creation time, because a statx(2) for
+// STATX_BTIME can cost a network round trip on a remote host filesystem, even if
+// all other attributes are cached.
+func (i *directfsInode) getBtime(syncType uint32) (int64, bool, error) {
+	dontSync := syncType == linux.AT_STATX_DONT_SYNC
+	useCached := func() bool {
+		return i.btimeLoaded.Load() && (dontSync || i.cachedMetadataAuthoritative())
+	}
+	if !useCached() {
+		if dontSync {
+			// vfs.FileDescriptionImpl.Stat does not permit metadataMu here. The
+			// host can also omit a creation time that it supports. Do not cache.
+			return i.hostBtime(syncType)
+		}
+		// Lock metadata *before* getting the creation time, so that an older
+		// answer does not replace a newer one.
+		i.metadataMu.Lock()
+		defer i.metadataMu.Unlock()
+		if !useCached() {
+			btime, valid, err := i.hostBtime(syncType)
+			if err != nil {
+				return 0, false, err
+			}
+			if valid {
+				i.btime.Store(btime)
+			}
+			i.btimeValid.Store(valid)
+			i.btimeLoaded.Store(true)
+		}
+	}
+	valid := i.btimeValid.Load()
+	return i.btime.Load(), valid, nil
+}
+
+// hostBtime is getBtime without the cache.
+//
+// Preconditions: The caller holds a reference on a dentry of i, which keeps
+// controlFD open.
+func (i *directfsInode) hostBtime(syncType uint32) (int64, bool, error) {
+	var stat unix.Statx_t
+	if err := hostStatx(i.controlFD, "", unix.AT_EMPTY_PATH|int(syncType), unix.STATX_BTIME, &stat); err != nil {
+		return 0, false, err
+	}
+	return dentryTimestampFromUnix(stat.Btime), stat.Mask&unix.STATX_BTIME != 0, nil
 }
 
 func (i *directfsInode) chmod(mode uint16) error {
@@ -913,7 +968,7 @@ func (i *directfsInode) restoreFile(ctx context.Context, controlFD int, opts *vf
 		return fmt.Errorf("directfsInode.restoreFile called with invalid controlFD")
 	}
 	var stat unix.Statx_t
-	if err := unix.Statx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat); err != nil {
+	if err := hostStatx(controlFD, "", unix.AT_EMPTY_PATH, unix.STATX_BASIC_STATS, &stat); err != nil {
 		_ = unix.Close(controlFD)
 		return fmt.Errorf("failed to stat %q in mount %q: %w", genericDebugPathname(i.fs, d), i.fs.iopts.UniqueID, err)
 	}
@@ -942,7 +997,17 @@ func (i *directfsInode) restoreFile(ctx context.Context, controlFD int, opts *vf
 		}
 	}
 	if !i.cachedMetadataAuthoritative() {
+		i.btimeLoaded.Store(false)
+		i.btimeValid.Store(false)
 		i.updateMetadataFromStatxLocked(&stat)
+	} else {
+		_, deleted := i.fs.savedDeletedOpenDentries[d]
+		_, rebound := i.fs.savedHostBoundSockets[&i.inode]
+		if deleted || rebound {
+			// Restore made this file, so its creation time is not the original one.
+			// If the checkpoint could not read the original one, report none.
+			i.btimeLoaded.Store(true)
+		}
 	}
 
 	if rw, ok := i.fs.savedDentryRW[d]; ok {
@@ -977,7 +1042,7 @@ func doRevalidationDirectfs(ctx context.Context, vfsObj *vfs.VirtualFilesystem, 
 		var stat unix.Statx_t
 		// Lock metadata *before* getting attributes for d.
 		d.inode.metadataMu.Lock()
-		err := unix.Statx(parent.controlFD, d.name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stat) // +checklocksforce: state.start.inode.fs.renameMu is locked; d shares fs.
+		err := hostStatx(parent.controlFD, d.name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_BASIC_STATS, &stat) // +checklocksforce: state.start.inode.fs.renameMu is locked; d shares fs.
 		if err != nil && err != unix.ENOENT {
 			d.inode.metadataMu.Unlock()
 			return err

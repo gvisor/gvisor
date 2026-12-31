@@ -133,6 +133,7 @@ func (d *dentry) prepareSaveDead(ctx context.Context) error {
 			return err
 		}
 	}
+	d.prepareSaveBtime()
 	if d.inode.isReadHandleOk() || d.inode.isWriteHandleOk() {
 		d.inode.fs.savedDentryRW[d] = savedDentryRW{
 			read:  d.inode.isReadHandleOk(),
@@ -144,6 +145,19 @@ func (d *dentry) prepareSaveDead(ctx context.Context) error {
 	}
 	d.inode.fs.savedDeletedOpenDentries[d] = struct{}{}
 	return nil
+}
+
+// prepareSaveBtime reads the creation time of a file that restore can recreate.
+// After restore, the host has only the creation time of the new file.
+func (d *dentry) prepareSaveBtime() {
+	di, ok := d.inode.impl.(*directfsInode)
+	if !ok || !d.inode.cachedMetadataAuthoritative() {
+		return
+	}
+	if _, _, err := di.getBtime(linux.AT_STATX_SYNC_AS_STAT); err != nil {
+		// The creation time is optional in statx(2), so do not fail the checkpoint.
+		log.Warningf("Failed to read the creation time of %q: %v", genericDebugPathname(d.inode.fs, d), err)
+	}
 }
 
 // Preconditions:
@@ -202,6 +216,7 @@ func (d *dentry) prepareSaveRecursive(ctx context.Context, opts vfs.PrepareSaveO
 				return fmt.Errorf("gofer.dentry(%q).prepareSaveRecursive: host-bound sockets with %d hard links can't be saved", genericDebugPathname(d.inode.fs, d), nlink)
 			}
 		}
+		d.prepareSaveBtime()
 		// Restore binds one path only.
 		if _, ok := d.inode.fs.savedHostBoundSockets[d.inode]; ok {
 			return fmt.Errorf("gofer.dentry(%q).prepareSaveRecursive: host-bound sockets reachable at several paths can't be saved", genericDebugPathname(d.inode.fs, d))
@@ -210,6 +225,9 @@ func (d *dentry) prepareSaveRecursive(ctx context.Context, opts vfs.PrepareSaveO
 			d.inode.fs.savedHostBoundSockets = make(map[*inode]struct{})
 		}
 		d.inode.fs.savedHostBoundSockets[d.inode] = struct{}{}
+	}
+	if d.forMountpoint {
+		d.prepareSaveBtime()
 	}
 	d.childrenMu.Lock()
 	defer d.childrenMu.Unlock()
