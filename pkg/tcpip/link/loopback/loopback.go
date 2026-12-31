@@ -120,6 +120,8 @@ func (e *endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 		newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: pkt.ToBuffer(),
 		})
+		// The mark stays with the packet, as loopback_xmit() keeps skb->mark.
+		newPkt.Mark = pkt.Mark
 		if d != nil {
 			d.DeliverNetworkPacket(pkt.NetworkProtocolNumber, newPkt)
 		}

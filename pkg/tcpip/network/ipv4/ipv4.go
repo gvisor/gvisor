@@ -1011,7 +1011,6 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		}
 
 		nicID := e.nic.ID()
-		// Loopback traffic skips the prerouting chain.
 		inNicName := stk.FindNICNameFromID(nicID)
 		pkt.InputNICID = nicID
 		if ok := stk.IPTables().CheckPrerouting(pkt, e, inNicName); !ok {
@@ -1026,6 +1025,8 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 				return
 			}
 		}
+	} else if !e.loopbackPrerouting(pkt) {
+		return
 	}
 	// CheckPrerouting can modify the backing storage of the packet, so refresh
 	// the header.
@@ -1033,9 +1034,9 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	e.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */)
 }
 
-// handleLocalPacket is like HandlePacket except it does not perform the
-// prerouting iptables hook or check for loopback traffic that originated from
-// outside of the netstack (i.e. martian loopback packets).
+// handleLocalPacket is like HandlePacket except it does not check for loopback
+// traffic that originated from outside of the netstack (i.e. martian loopback
+// packets).
 func (e *endpoint) handleLocalPacket(pkt *stack.PacketBuffer, canSkipRXChecksum bool) {
 	stats := e.stats.ip
 	stats.PacketsReceived.Increment()
@@ -1054,10 +1055,27 @@ func (e *endpoint) handleLocalPacket(pkt *stack.PacketBuffer, canSkipRXChecksum 
 		stats.MalformedPacketsReceived.Increment()
 		return
 	}
-	h := header.IPv4(hView.AsSlice())
 	defer hView.Release()
+	if !e.loopbackPrerouting(pkt) {
+		return
+	}
+	// The hooks can modify the backing storage of the packet.
+	h := header.IPv4(pkt.NetworkHeader().Slice())
 
 	e.handleValidatedPacket(h, pkt, e.nic.Name() /* inNICName */)
+}
+
+// loopbackPrerouting runs the iptables PREROUTING hook on a packet that this
+// host sends to itself (see IPTables.CheckLoopbackPrerouting), as Linux does
+// for every packet that lo receives. It returns false when a rule drops the
+// packet.
+func (e *endpoint) loopbackPrerouting(pkt *stack.PacketBuffer) bool {
+	pkt.InputNICID = e.nic.ID()
+	if !e.protocol.stack.IPTables().CheckLoopbackPrerouting(pkt, e, e.nic.Name()) {
+		e.stats.ip.IPTablesPreroutingDropped.Increment()
+		return false
+	}
+	return true
 }
 
 func validateAddressesForForwarding(h header.IPv4) ip.ForwardingError {
