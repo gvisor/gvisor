@@ -340,6 +340,7 @@ func (e *endpoint) HandleLinkResolutionFailure(pkt *stack.PacketBuffer) {
 	})
 	defer pkt.DecRef()
 	pkt.NICID = e.nic.ID()
+	pkt.InputNICID = pkt.NICID
 	pkt.NetworkProtocolNumber = ProtocolNumber
 	e.handleControl(&icmpv6DestinationAddressUnreachableSockError{}, pkt)
 }
@@ -1306,6 +1307,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		return
 	}
 
+	pkt.InputNICID = e.nic.ID()
 	if !e.nic.IsLoopback() {
 		if !e.protocol.options.AllowExternalLoopbackTraffic {
 			if header.IsV6LoopbackAddress(h.SourceAddress()) {
@@ -1334,7 +1336,6 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		nicID := e.nic.ID()
 		// Loopback traffic skips the prerouting chain.
 		inNicName := stk.FindNICNameFromID(nicID)
-		pkt.InputNICID = nicID
 		if ok := stk.IPTables().CheckPrerouting(pkt, e, inNicName); !ok {
 			// iptables is telling us to drop the packet.
 			stats.IPTablesPreroutingDropped.Increment()
@@ -1370,6 +1371,10 @@ func (e *endpoint) handleLocalPacket(pkt *stack.PacketBuffer, canSkipRXChecksum 
 	pkt = pkt.CloneToInbound()
 	defer pkt.DecRef()
 	pkt.RXChecksumValidated = canSkipRXChecksum
+	// Linux shows the loopback device to nftables here. The NIC that has the
+	// address selects the right endpoint if several NICs have the same address,
+	// such as a link-local one, and an endpoint is bound to each of them.
+	pkt.InputNICID = e.nic.ID()
 
 	hView, ok := e.protocol.parseAndValidate(pkt)
 	if !ok {

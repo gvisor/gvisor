@@ -98,8 +98,11 @@ type Stack struct {
 	mu stackRWMutex `state:"nosave"`
 	// +checklocks:mu
 	nics map[tcpip.NICID]*nic `state:"nosave"`
+	// loopbackNIC is the loopback NIC, or nil if there is none.
+	//
 	// +checklocks:mu
-	loopbackNIC *nic `state:"nosave"`
+	// +checkatomic
+	loopbackNIC atomic.Pointer[nic] `state:"nosave"`
 	// +checklocks:mu
 	defaultForwardingEnabled map[tcpip.NetworkProtocolNumber]struct{}
 	// +checklocks:mu
@@ -1161,7 +1164,7 @@ func (s *Stack) CreateNICWithOptions(id tcpip.NICID, ep LinkEndpoint, opts NICOp
 		s.preservedNICs[id] = n
 	}
 	if n.IsLoopback() {
-		s.loopbackNIC = n
+		s.loopbackNIC.Store(n)
 	}
 	ep.SetOnCloseAction(func() {
 		s.RemoveNIC(id)
@@ -1290,9 +1293,7 @@ func (s *Stack) removeNICLocked(id tcpip.NICID, closeLinkEndpoint bool) (func(),
 	}
 	s.routeMu.Unlock()
 
-	if s.loopbackNIC == nic {
-		s.loopbackNIC = nil
-	}
+	s.loopbackNIC.CompareAndSwap(nic, nil)
 	return nic.remove(closeLinkEndpoint)
 }
 
@@ -1742,7 +1743,7 @@ func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, 
 	}
 
 	if localAddressNICID == 0 {
-		if s.loopbackNIC != nil {
+		if loopbackNIC := s.loopbackNIC.Load(); loopbackNIC != nil {
 			// Send all packets directed to local ip addresses through the loopback device.
 			for _, nic := range s.nics {
 				if !nic.hasAddress(netProto, remoteAddr) {
@@ -1751,7 +1752,7 @@ func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, 
 				if isSubnetBroadcastOnNIC(nic, netProto, remoteAddr) {
 					break
 				}
-				if r := s.loopbackLocalRoute(s.loopbackNIC, localAddr, remoteAddr, netProto); r != nil {
+				if r := s.loopbackLocalRoute(loopbackNIC, localAddr, remoteAddr, netProto); r != nil {
 					return r
 				}
 				break
@@ -2034,6 +2035,38 @@ func (s *Stack) CheckDuplicateAddress(nicID tcpip.NICID, protocol tcpip.NetworkP
 	return nic.checkDuplicateAddress(protocol, addr, h)
 }
 
+// IsInputNIC returns true if a packet to localAddr that arrived on arrivalNICID
+// counts as arrived on the NIC with ID nicID. The loopback NIC carries the local
+// traffic of all NICs, so a packet from there also counts as arrived on each NIC
+// that has localAddr.
+func (s *Stack) IsInputNIC(nicID, arrivalNICID tcpip.NICID, localAddr netip.Addr) bool {
+	if nicID == arrivalNICID {
+		return true
+	}
+	if !s.isLoopbackNIC(arrivalNICID) {
+		return false
+	}
+	s.mu.RLock()
+	nic, ok := s.nics[nicID]
+	s.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	protocol := header.IPv6ProtocolNumber
+	if localAddr.Is4() {
+		protocol = header.IPv4ProtocolNumber
+	}
+	// Unlike hasAddress, this does not take a reference, which needs an
+	// exclusive lock to release.
+	_, ok = nic.localAddressKind(protocol, localAddr)
+	return ok
+}
+
+func (s *Stack) isLoopbackNIC(nicID tcpip.NICID) bool {
+	nic := s.loopbackNIC.Load()
+	return nic != nil && nic.id == nicID
+}
+
 // CheckLocalAddress determines if the given local address exists, and if it
 // does, returns the id of the NIC it's bound to. Returns 0 if the address
 // does not exist.
@@ -2203,6 +2236,9 @@ func (s *Stack) ClearNeighbors(nicID tcpip.NICID, protocol tcpip.NetworkProtocol
 // transport dispatcher. Received packets that match the provided id will be
 // delivered to the given endpoint; specifying a nic is optional, but
 // nic-specific IDs have precedence over global ones.
+//
+// netProtos must contain one protocol or two different ones. Otherwise,
+// RegisterTransportEndpoint returns ErrNotSupported.
 func (s *Stack) RegisterTransportEndpoint(netProtos []tcpip.NetworkProtocolNumber, protocol tcpip.TransportProtocolNumber, id TransportEndpointID, ep TransportEndpoint, flags ports.Flags, bindToDevice tcpip.NICID) tcpip.Error {
 	return s.demux.registerEndpoint(netProtos, protocol, id, ep, flags, bindToDevice)
 }
@@ -2275,9 +2311,6 @@ func (s *Stack) RegisterResumableEndpoint(e ResumableEndpoint) {
 
 // RegisteredEndpoints returns all endpoints which are currently registered.
 func (s *Stack) RegisteredEndpoints() []TransportEndpoint {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	var es []TransportEndpoint
 	for _, e := range s.demux.protocol {
 		es = append(es, e.transportEndpoints()...)
@@ -2405,7 +2438,7 @@ func (s *Stack) ResetConfig() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.nics = nics
-	s.loopbackNIC = nil
+	s.loopbackNIC.Store(nil)
 	s.nicIDGen.Store(0)
 }
 
@@ -2430,7 +2463,7 @@ func (s *Stack) ReplaceConfig(st *Stack) {
 		nic.stack = s
 		s.nics[id] = nic
 		if nic.IsLoopback() {
-			s.loopbackNIC = nic
+			s.loopbackNIC.Store(nic)
 		} else if s.externalNetworkingDisabled {
 			nic.disable()
 		}

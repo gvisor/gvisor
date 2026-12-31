@@ -1061,7 +1061,7 @@ func (n *nic) DeliverTransportError(local, remote netip.Addr, net tcpip.NetworkP
 	}
 
 	id := TransportEndpointID{Local: netip.AddrPortFrom(local, srcPort), Remote: netip.AddrPortFrom(remote, dstPort)}
-	if n.stack.demux.deliverError(n, net, trans, transErr, pkt, id) {
+	if n.stack.demux.deliverError(net, trans, transErr, pkt, id) {
 		return
 	}
 }
