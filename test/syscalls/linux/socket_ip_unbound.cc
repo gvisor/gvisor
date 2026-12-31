@@ -473,39 +473,30 @@ TEST_P(IPUnboundSocketTest, ShortBufferTruncatesInt) {
   ASSERT_THAT(setsockopt(socket->get(), SOL_SOCKET, SO_REUSEADDR, &kSockOptOn,
                          sizeof(kSockOptOn)),
               SyscallSucceedsWithValue(0));
-  constexpr int kTtl = 42;
   if (GetParam().domain == AF_INET6) {
     ASSERT_THAT(setsockopt(socket->get(), IPPROTO_IPV6, IPV6_V6ONLY,
                            &kSockOptOn, sizeof(kSockOptOn)),
                 SyscallSucceedsWithValue(0));
-  } else {
-    ASSERT_THAT(
-        setsockopt(socket->get(), IPPROTO_IP, IP_TTL, &kTtl, sizeof(kTtl)),
-        SyscallSucceedsWithValue(0));
   }
 
   for (socklen_t len = 0; len < sizeof(int); len++) {
     SCOPED_TRACE(len);
-    auto check = [&](int level, int option, int value, socklen_t expected_len) {
+    auto check = [&](int level, int option, int value) {
       SCOPED_TRACE(option);
       unsigned char want[sizeof(value)] = {0xff, 0xff, 0xff, 0xff};
-      memcpy(want, &value, expected_len);
+      memcpy(want, &value, len);
       unsigned char get[sizeof(value)] = {0xff, 0xff, 0xff, 0xff};
       socklen_t get_len = len;
       ASSERT_THAT(getsockopt(socket->get(), level, option, get, &get_len),
                   SyscallSucceedsWithValue(0));
-      EXPECT_EQ(get_len, expected_len);
+      EXPECT_EQ(get_len, len);
       EXPECT_EQ(memcmp(get, want, sizeof(get)), 0);
     };
 
-    check(SOL_SOCKET, SO_REUSEADDR, kSockOptOn, len);
-    check(SOL_SOCKET, SO_DOMAIN, GetParam().domain, len);
+    check(SOL_SOCKET, SO_REUSEADDR, kSockOptOn);
+    check(SOL_SOCKET, SO_DOMAIN, GetParam().domain);
     if (GetParam().domain == AF_INET6) {
-      check(IPPROTO_IPV6, IPV6_V6ONLY, kSockOptOn, len);
-    } else {
-      // Small SOL_IP integer values are returned as a single byte.
-      check(IPPROTO_IP, IP_TTL, kTtl, len == 0 ? 0 : 1);
-      check(IPPROTO_IP, IP_PKTINFO, 0, len == 0 ? 0 : 1);
+      check(IPPROTO_IPV6, IPV6_V6ONLY, kSockOptOn);
     }
   }
 }

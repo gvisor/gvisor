@@ -46,6 +46,31 @@ constexpr int kPositiveTimeoutSecs = 10;
 // The amount of time to wait for something unexpected to not occur.
 constexpr int kNegativeTimeoutSecs = 1;
 
+// For short nonempty buffers, Linux returns small SOL_IP integers in one byte.
+TEST_P(IPv4UDPUnboundSocketTest, ShortBufferTruncatesInt) {
+  auto socket = ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
+  constexpr int kTtl = 42;
+  ASSERT_THAT(
+      setsockopt(socket->get(), IPPROTO_IP, IP_TTL, &kTtl, sizeof(kTtl)),
+      SyscallSucceedsWithValue(0));
+
+  auto check = [&](int option, unsigned char value) {
+    SCOPED_TRACE(option);
+    for (socklen_t len = 0; len < sizeof(int); ++len) {
+      SCOPED_TRACE(len);
+      unsigned char get[sizeof(int)] = {0xff, 0xff, 0xff, 0xff};
+      socklen_t get_len = len;
+      ASSERT_THAT(getsockopt(socket->get(), IPPROTO_IP, option, get, &get_len),
+                  SyscallSucceedsWithValue(0));
+      EXPECT_EQ(get_len, len == 0 ? 0 : 1);
+      EXPECT_THAT(get, ::testing::ElementsAre(len == 0 ? 0xff : value, 0xff,
+                                              0xff, 0xff));
+    }
+  };
+  check(IP_TTL, kTtl);
+  check(IP_PKTINFO, 0);
+}
+
 // Check that packets are not received without a group membership. Default send
 // interface configured by bind.
 TEST_P(IPv4UDPUnboundSocketTest, IpMulticastLoopbackNoGroup) {
