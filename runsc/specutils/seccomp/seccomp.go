@@ -379,7 +379,7 @@ func convertRule(arg specs.LinuxSeccompArg, perArg *seccomp.PerArg) error {
 	case specs.OpLessEqual:
 		perArg[arg.Index] = seccomp.LessThanOrEqual(arg.Value)
 	case specs.OpMaskedEqual:
-		perArg[arg.Index] = seccomp.MaskedEqual(uintptr(arg.Value), uintptr(arg.ValueTwo))
+		perArg[arg.Index] = seccomp.MaskedEqual(uintptr(arg.Value), uintptr(arg.Value&arg.ValueTwo))
 	default:
 		return fmt.Errorf("unsupported operand: %q", arg.Op)
 	}

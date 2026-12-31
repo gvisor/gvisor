@@ -402,6 +402,54 @@ var (
 			expected: uint32(linux.SECCOMP_RET_ERRNO.WithReturnCode(uint16(unix.EPERM))),
 		},
 		{
+			name: "OpMaskedEqual (unmasked valueTwo bits ignored)",
+			config: specs.LinuxSeccomp{
+				DefaultAction: specs.ActAllow,
+				Syscalls: []specs.LinuxSyscall{
+					{
+						Names: []string{
+							"openat",
+						},
+						Args: []specs.LinuxSeccompArg{
+							{
+								Index:    2,
+								Value:    unix.O_ACCMODE,
+								ValueTwo: unix.O_RDWR | unix.O_CLOEXEC,
+								Op:       specs.OpMaskedEqual,
+							},
+						},
+						Action: specs.ActErrno,
+					},
+				},
+			},
+			input:    testInput(nativeArchAuditNo, "openat", &[6]uint64{0, 0, unix.O_RDWR | unix.O_CLOEXEC}),
+			expected: uint32(linux.SECCOMP_RET_ERRNO.WithReturnCode(uint16(unix.EPERM))),
+		},
+		{
+			name: "OpMaskedEqual (unmasked valueTwo bits non-match)",
+			config: specs.LinuxSeccomp{
+				DefaultAction: specs.ActAllow,
+				Syscalls: []specs.LinuxSyscall{
+					{
+						Names: []string{
+							"openat",
+						},
+						Args: []specs.LinuxSeccompArg{
+							{
+								Index:    2,
+								Value:    unix.O_ACCMODE,
+								ValueTwo: unix.O_RDWR | unix.O_CLOEXEC,
+								Op:       specs.OpMaskedEqual,
+							},
+						},
+						Action: specs.ActErrno,
+					},
+				},
+			},
+			input:    testInput(nativeArchAuditNo, "openat", &[6]uint64{0, 0, unix.O_RDONLY | unix.O_CLOEXEC}),
+			expected: uint32(linux.SECCOMP_RET_ALLOW),
+		},
+		{
 			name: "OpMaskedEqual (no match)",
 			config: specs.LinuxSeccomp{
 				DefaultAction: specs.ActAllow,
