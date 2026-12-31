@@ -26,9 +26,14 @@ if [[ -f /sys/fs/cgroup/cgroup.controllers ]]; then
     done
 fi
 
-if command -v update-alternatives >/dev/null 2>&1; then
-    update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1 || true
-    update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
+# The CNI plugins need the nat table. The host kernel may not have the
+# ip_tables and iptable_nat modules that iptables-legacy needs, and the harness
+# cannot rely on loading them. Use iptables-legacy only if the default
+# iptables-nft cannot list the nat table.
+if ! err="$(iptables-nft -t nat -S 2>&1 >/dev/null)"; then
+    echo "iptables-nft does not work (${err}); using iptables-legacy" >&2
+    update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null
+    update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null
 fi
 
 touch /etc/crictl.yaml 2>/dev/null || true
