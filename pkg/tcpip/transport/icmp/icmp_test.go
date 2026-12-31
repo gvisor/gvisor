@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/testing/context"
@@ -440,6 +441,34 @@ func TestReceiveControlMessages(t *testing.T) {
 						c.ReadFromEndpointExpectSuccess(icmp, flow, test.absenceChecker)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestBindIPv6Multicast(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol6},
+	})
+	defer s.Destroy()
+
+	for _, addr := range []netip.Addr{
+		netip.MustParseAddr("ff05::1"),
+		netip.MustParseAddr("ff01::1"),
+		netip.MustParseAddr("ff02::1"),
+		netip.MustParseAddr("ff02::2"),
+	} {
+		t.Run(addr.String(), func(t *testing.T) {
+			ep, err := s.NewEndpoint(icmp.ProtocolNumber6, ipv6.ProtocolNumber, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("s.NewEndpoint(%d, %d, _) = %s", icmp.ProtocolNumber6, ipv6.ProtocolNumber, err)
+			}
+			defer ep.Close()
+
+			got := ep.Bind(tcpip.FullAddress{Addr: addr})
+			if _, ok := got.(*tcpip.ErrInvalidEndpointState); !ok {
+				t.Errorf("ep.Bind(%s) = %v, want %s", addr, got, &tcpip.ErrInvalidEndpointState{})
 			}
 		})
 	}

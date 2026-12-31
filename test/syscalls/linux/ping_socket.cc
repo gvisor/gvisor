@@ -568,28 +568,21 @@ std::vector<std::tuple<SocketKind, BindTestCase>> ICMPv6TestCases() {
               .bind_to = V6Loopback(),
               .want = 0,
           },
-          // TODO(gvisor.dev/issue/6021): Remove want_gvisor from all the
-          // multicast test cases below once ICMPv6 sockets return EINVAL when
-          // binding to IPv6 multicast addresses.
           {
               .bind_to = V6Multicast(),
               .want = EINVAL,
-              .want_gvisor = EADDRNOTAVAIL,
           },
           {
               .bind_to = V6MulticastInterfaceLocalAllNodes(),
               .want = EINVAL,
-              .want_gvisor = EADDRNOTAVAIL,
           },
           {
               .bind_to = V6MulticastLinkLocalAllNodes(),
               .want = EINVAL,
-              .want_gvisor = EADDRNOTAVAIL,
           },
           {
               .bind_to = V6MulticastLinkLocalAllRouters(),
               .want = EINVAL,
-              .want_gvisor = EADDRNOTAVAIL,
           },
           {
               .bind_to = V6AddrStr("IPv6UnknownUnicast", "fc00::1"),
