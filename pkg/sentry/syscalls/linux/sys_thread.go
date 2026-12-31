@@ -253,17 +253,16 @@ func Clone3(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 
 // parseCommonWaitOptions applies the options common to wait4 and waitid to
 // wopts.
-func parseCommonWaitOptions(wopts *kernel.WaitOptions, options int) error {
+func parseCommonWaitOptions(wopts *kernel.WaitOptions, options int) {
 	switch options & (linux.WCLONE | linux.WALL) {
 	case 0:
 		wopts.NonCloneTasks = true
 	case linux.WCLONE:
 		wopts.CloneTasks = true
-	case linux.WALL:
+	case linux.WALL, linux.WALL | linux.WCLONE:
+		// __WALL takes precedence over __WCLONE.
 		wopts.NonCloneTasks = true
 		wopts.CloneTasks = true
-	default:
-		return linuxerr.EINVAL
 	}
 	if options&linux.WCONTINUED != 0 {
 		wopts.Events |= kernel.EventGroupContinue
@@ -274,7 +273,6 @@ func parseCommonWaitOptions(wopts *kernel.WaitOptions, options int) error {
 	if options&linux.WNOTHREAD == 0 {
 		wopts.SiblingChildren = true
 	}
-	return nil
 }
 
 // wait4 waits for the given child process to exit.
@@ -308,9 +306,7 @@ func wait4(t *kernel.Task, pid int, statusAddr hostarch.Addr, options int, rusag
 		wopts.SpecificTID = kernel.ThreadID(pid)
 	}
 
-	if err := parseCommonWaitOptions(&wopts, options); err != nil {
-		return 0, err
-	}
+	parseCommonWaitOptions(&wopts, options)
 	if options&linux.WUNTRACED != 0 {
 		wopts.Events |= kernel.EventChildGroupStop
 	}
@@ -403,9 +399,7 @@ func Waitid(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 		return 0, nil, linuxerr.EINVAL
 	}
 
-	if err := parseCommonWaitOptions(&wopts, options); err != nil {
-		return 0, nil, err
-	}
+	parseCommonWaitOptions(&wopts, options)
 	if options&linux.WEXITED != 0 {
 		wopts.Events |= kernel.EventExit
 	}
