@@ -49,6 +49,18 @@ func (fs *filesystem) Sync(ctx context.Context) error {
 	return nil
 }
 
+// Preconditions: filesystem.mu must be locked.
+func (dir *directory) lookupChildLocked(name string) (*dentry, error) {
+	if len(name) > dir.inode.fs.maxFilenameLen {
+		return nil, linuxerr.ENAMETOOLONG
+	}
+	child, ok := dir.childMap[name]
+	if !ok {
+		return nil, linuxerr.ENOENT
+	}
+	return child, nil
+}
+
 // stepLocked resolves rp.Component() to an existing file, starting from the
 // given directory.
 //
@@ -84,12 +96,9 @@ func stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *dentry) (*dentry,
 		rp.Advance()
 		return parent, false, nil
 	}
-	if len(name) > d.inode.fs.maxFilenameLen {
-		return nil, false, linuxerr.ENAMETOOLONG
-	}
-	child, ok := dir.childMap[name]
-	if !ok {
-		return nil, false, linuxerr.ENOENT
+	child, err := dir.lookupChildLocked(name)
+	if err != nil {
+		return nil, false, err
 	}
 	if err := rp.CheckMount(ctx, &child.vfsd); err != nil {
 		return nil, false, err
@@ -839,7 +848,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	if err != nil {
 		return err
 	}
-	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
 		return err
 	}
 	name := rp.Component()
@@ -854,9 +863,12 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		return err
 	}
 	defer mnt.EndWrite()
-	child, ok := parentDir.childMap[name]
-	if !ok {
-		return linuxerr.ENOENT
+	child, err := parentDir.lookupChildLocked(name)
+	if err != nil {
+		return err
+	}
+	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+		return err
 	}
 	if err := rp.CheckLandlock(ctx, &parentDir.dentry.vfsd, linux.LANDLOCK_ACCESS_FS_REMOVE_DIR); err != nil {
 		return err
@@ -982,7 +994,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if err != nil {
 		return err
 	}
-	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
 		return err
 	}
 	name := rp.Component()
@@ -994,9 +1006,9 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		return err
 	}
 	defer mnt.EndWrite()
-	child, ok := parentDir.childMap[name]
-	if !ok {
-		return linuxerr.ENOENT
+	child, err := parentDir.lookupChildLocked(name)
+	if err != nil {
+		return err
 	}
 	if rp.MustBeDir() {
 		// A trailing slash makes the unlink fail whatever the child is.
@@ -1004,6 +1016,9 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 			return linuxerr.EISDIR
 		}
 		return linuxerr.ENOTDIR
+	}
+	if err := parentDir.inode.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+		return err
 	}
 	if err := rp.CheckLandlock(ctx, &parentDir.dentry.vfsd, linux.LANDLOCK_ACCESS_FS_REMOVE_FILE); err != nil {
 		return err

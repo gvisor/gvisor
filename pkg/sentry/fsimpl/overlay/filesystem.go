@@ -159,9 +159,6 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 		rp.Advance()
 		return parent, parent.topLookupLayer(), false, nil
 	}
-	if uint64(len(name)) > fs.maxFilenameLen {
-		return nil, lookupLayerNone, false, linuxerr.ENAMETOOLONG
-	}
 	child, topLookupLayer, err := fs.getChildLocked(ctx, d, name, ds)
 	if err != nil {
 		return nil, topLookupLayer, false, err
@@ -185,6 +182,9 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp *vfs.ResolvingPath, d *
 //   - fs.renameMu must be locked.
 //   - d.dirMu must be locked.
 func (fs *filesystem) getChildLocked(ctx context.Context, parent *dentry, name string, ds **[]*dentry) (*dentry, lookupLayer, error) {
+	if uint64(len(name)) > fs.maxFilenameLen {
+		return nil, lookupLayerNone, linuxerr.ENAMETOOLONG
+	}
 	if child, ok := parent.children[name]; ok {
 		return child, child.topLookupLayer(), nil
 	}
@@ -1673,6 +1673,9 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	if err != nil {
 		return err
 	}
+	if err := parent.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+		return err
+	}
 	name := rp.Component()
 	if name == "." {
 		return linuxerr.EINVAL
@@ -1684,9 +1687,6 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		return err
 	}
 	defer rp.Mount().EndWrite()
-	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
-		return err
-	}
 	vfsObj := rp.VirtualFilesystem()
 	mntns := vfs.MountNamespaceFromContext(ctx)
 	defer mntns.DecRef(ctx)
@@ -1699,6 +1699,9 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	// that a failed removal does not copy it up.
 	child, _, err := fs.getChildLocked(ctx, parent, name, &ds)
 	if err != nil {
+		return err
+	}
+	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
 		return err
 	}
 	if err := rp.CheckLandlock(ctx, &parent.vfsd, linux.LANDLOCK_ACCESS_FS_REMOVE_DIR); err != nil {
@@ -2023,6 +2026,9 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if err != nil {
 		return err
 	}
+	if err := parent.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+		return err
+	}
 	name := rp.Component()
 	if name == "." || name == ".." {
 		return linuxerr.EISDIR
@@ -2031,9 +2037,6 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		return err
 	}
 	defer rp.Mount().EndWrite()
-	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
-		return err
-	}
 	vfsObj := rp.VirtualFilesystem()
 	mntns := vfs.MountNamespaceFromContext(ctx)
 	defer mntns.DecRef(ctx)
@@ -2060,6 +2063,9 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	// that a failed removal does not copy it up.
 	child, _, err := fs.getChildLocked(ctx, parent, name, &ds)
 	if err != nil {
+		return err
+	}
+	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
 		return err
 	}
 	if err := rp.CheckLandlock(ctx, &parent.vfsd, linux.LANDLOCK_ACCESS_FS_REMOVE_FILE); err != nil {

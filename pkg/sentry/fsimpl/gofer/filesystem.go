@@ -250,7 +250,7 @@ func (fs *filesystem) stepLocked(ctx context.Context, rp resolvingPath, d *dentr
 //
 // +checklocks:parent.opMu
 func (fs *filesystem) getChildLocked(ctx context.Context, parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
-	if child, err := parent.getCachedChildLocked(name); child != nil || err != nil {
+	if child, err := parent.getCachedChildLocked(ctx, name); child != nil || err != nil {
 		return child, err
 	}
 	// We don't need to check for race here because parent.opMu is held for
@@ -321,7 +321,7 @@ func (fs *filesystem) getRemoteChildLocked(ctx context.Context, parent *dentry, 
 //
 // +checklocksread:parent.opMu
 func (fs *filesystem) getChildAndWalkPathLocked(ctx context.Context, parent *dentry, rp resolvingPath, ds **[]*dentry) (*dentry, error) {
-	if child, err := parent.getCachedChildLocked(rp.Component()); child != nil || err != nil {
+	if child, err := parent.getCachedChildLocked(ctx, rp.Component()); child != nil || err != nil {
 		return child, err
 	}
 	// dentry.inode.getRemoteChildAndWalkPathLocked already handles dentry caching.
@@ -339,7 +339,7 @@ func (fs *filesystem) getChildAndWalkPathLocked(ctx context.Context, parent *den
 //   - d and the dentry at name have been revalidated.
 //
 // +checklocksread:d.opMu
-func (d *dentry) getCachedChildLocked(name string) (*dentry, error) {
+func (d *dentry) getCachedChildLocked(ctx context.Context, name string) (*dentry, error) {
 	if len(name) > MaxFilenameLen {
 		return nil, linuxerr.ENAMETOOLONG
 	}
@@ -352,12 +352,25 @@ func (d *dentry) getCachedChildLocked(name string) (*dentry, error) {
 		return child, nil
 	}
 
-	if d.childrenSet != nil {
-		// Is the child even there? Don't make RPC if not.
-		if _, ok := d.childrenSet[name]; !ok {
-			return nil, linuxerr.ENOENT
+	if d.childrenSet == nil {
+		return nil, nil
+	}
+	if _, ok := d.childrenSet[name]; ok {
+		return nil, nil
+	}
+
+	// A directory listing can't distinguish a missing name from one that's
+	// too long. Only query the directory's limit on the first such miss.
+	if !d.nameMaxChecked {
+		d.nameMaxChecked = true
+		if st, err := d.inode.statfs(ctx); err == nil {
+			d.nameMax = uint16(min(st.NameLength, MaxFilenameLen))
 		}
 	}
+	if len(name) <= int(d.nameMax) {
+		return nil, linuxerr.ENOENT
+	}
+	// Let the host decide if the limit is unknown or the name exceeds it.
 	return nil, nil
 }
 
@@ -600,7 +613,7 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 	if err != nil {
 		return err
 	}
-	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+	if err := parent.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
 		return err
 	}
 	if err := rp.Mount().CheckBeginWrite(); err != nil {
@@ -633,15 +646,6 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 	parent.opMu.Lock()
 	defer parent.opMu.Unlock()
 
-	parent.childrenMu.Lock()
-	if parent.childrenSet != nil {
-		if _, ok := parent.childrenSet[name]; !ok {
-			parent.childrenMu.Unlock()
-			return linuxerr.ENOENT
-		}
-	}
-	parent.childrenMu.Unlock()
-
 	if !dir && rp.MustBeDir() {
 		// The trailing slash makes this fail regardless, but the error depends
 		// on whether the child exists and is a directory.
@@ -655,12 +659,15 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 		return linuxerr.ENOTDIR
 	}
 
-	if vfs.LandlockDomainOf(rp.Credentials()) != nil {
-		// Look the child up before the Landlock check, so that a missing
-		// child fails with ENOENT rather than with the denial. Callers
-		// without a domain do not pay for the lookup.
+	// A missing child takes precedence over a permission denial. Otherwise
+	// leave the lookup to the host unless Landlock requires it.
+	permErr := parent.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec)
+	if permErr != nil || vfs.LandlockDomainOf(rp.Credentials()) != nil {
 		if _, err := fs.getChildLocked(ctx, parent, name, &ds); err != nil {
 			return err
+		}
+		if permErr != nil {
+			return permErr
 		}
 		removeAccessFS := uint64(linux.LANDLOCK_ACCESS_FS_REMOVE_FILE)
 		if dir {
@@ -675,13 +682,9 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 	// deletion is allowed.
 	var child *dentry
 	if parent.inode.mode.Load()&linux.ModeSticky == 0 {
-		var ok bool
-		parent.childrenMu.Lock()
-		child, ok = parent.children[name]
-		parent.childrenMu.Unlock()
-		if ok && child == nil {
-			// Hit a negative cached entry, child doesn't exist.
-			return linuxerr.ENOENT
+		child, err = parent.getCachedChildLocked(ctx, name)
+		if err != nil {
+			return err
 		}
 	} else {
 		// Look the child up in parent, without crossing into a filesystem
