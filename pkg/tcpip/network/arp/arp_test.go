@@ -420,6 +420,51 @@ func TestDirectRequest(t *testing.T) {
 	}
 }
 
+func TestRequestForTemporaryAddressIgnored(t *testing.T) {
+	// If the stack wrongly accepts the request, it adds a neighbor entry, and
+	// cleanup then removes it. The event channel has room for both events, so
+	// that such a regression fails the test and does not block it.
+	c := makeTestContext(t, 2, 1)
+	defer c.cleanup()
+
+	ep, err := c.s.GetNetworkEndpoint(nicID, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("c.s.GetNetworkEndpoint(%d, %d): %s", nicID, ipv4.ProtocolNumber, err)
+	}
+	addressable, ok := ep.(stack.AddressableEndpoint)
+	if !ok {
+		t.Fatalf("got network endpoint %T, want stack.AddressableEndpoint", ep)
+	}
+	temporaryAddr := unknownAddr
+	addrEP := addressable.AcquireAssignedAddress(temporaryAddr, true /* allowTemp */, stack.NeverPrimaryEndpoint, false /* readOnly */)
+	if addrEP == nil {
+		t.Fatalf("AcquireAssignedAddress(%s, true, _, false) = nil", temporaryAddr)
+	}
+	defer addrEP.DecRef()
+	if got := addrEP.GetKind(); got != stack.Temporary {
+		t.Fatalf("got temporary address kind %d, want %d", got, stack.Temporary)
+	}
+
+	v := make([]byte, header.ARPSize)
+	h := header.ARP(v)
+	h.SetIPv4OverEthernet()
+	h.SetOp(header.ARPRequest)
+	copy(h.HardwareAddressSender(), remoteLinkAddr)
+	copy(h.ProtocolAddressSender(), remoteAddr.AsSlice())
+	copy(h.ProtocolAddressTarget(), temporaryAddr.AsSlice())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(v)})
+	c.linkEP.InjectInbound(arp.ProtocolNumber, pkt)
+	pkt.DecRef()
+
+	if got := c.s.Stats().ARP.RequestsReceivedUnknownTargetAddress.Value(); got != 1 {
+		t.Errorf("got unknown target count %d, want 1", got)
+	}
+	if pkt := c.linkEP.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Error("got ARP reply for a temporary address, want none")
+	}
+}
+
 func TestReplyPacketType(t *testing.T) {
 	for _, testCase := range []struct {
 		name             string

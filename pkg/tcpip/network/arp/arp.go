@@ -191,7 +191,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		stats.requestsReceived.Increment()
 		localAddr := netip.AddrFrom4([4]byte(h.ProtocolAddressTarget()))
 
-		if !e.nic.CheckLocalAddress(header.IPv4ProtocolNumber, localAddr) {
+		if !e.protocol.stack.CheckLocalAddressOnNIC(e.nic.ID(), header.IPv4ProtocolNumber, localAddr) {
 			stats.requestsReceivedUnknownTargetAddress.Increment()
 			return // we have no useful answer, ignore the request
 		}

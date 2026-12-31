@@ -430,6 +430,14 @@ func (e *endpoint) hasTentativeAddr(addr netip.Addr) bool {
 	return addressEndpoint != nil && addressEndpoint.GetKind() == stack.PermanentTentative
 }
 
+// hasAssignedPermanentAddr reports whether addr is assigned to e as a
+// permanent address. It returns false for temporary addresses and, unlike
+// hasPermanentAddressRLocked, for tentative and expired addresses.
+func (e *endpoint) hasAssignedPermanentAddr(addr netip.Addr) bool {
+	addressEndpoint := e.AcquireAssignedAddress(addr, false /* allowTemp */, stack.NeverPrimaryEndpoint, true /* readOnly */)
+	return addressEndpoint != nil && addressEndpoint.GetKind() == stack.Permanent
+}
+
 // dupTentativeAddrDetected attempts to inform e that a tentative addr is a
 // duplicate on a link.
 //
@@ -1323,11 +1331,13 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 		if stk.HandleLocal() {
 			addressEndpoint := e.AcquireAssignedAddress(header.IPv6(pkt.NetworkHeader().Slice()).SourceAddress(), e.nic.Promiscuous(), stack.CanBePrimaryEndpoint, true /* readOnly */)
 			if addressEndpoint != nil {
-				// The source address is one of our own, so we never should have gotten
-				// a packet like this unless HandleLocal is false or our NIC is the
-				// loopback interface.
-				stats.InvalidSourceAddressesReceived.Increment()
-				return
+				if addressEndpoint.GetKind() != stack.Temporary {
+					// The source address is one of our own, so we never should have gotten
+					// a packet like this unless HandleLocal is false or our NIC is the
+					// loopback interface.
+					stats.InvalidSourceAddressesReceived.Increment()
+					return
+				}
 			}
 		}
 

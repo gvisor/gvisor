@@ -2997,8 +2997,10 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	// If an address is specified, we must ensure that it's one of our
 	// local addresses.
 	if addr.Addr.IsValid() {
-		nic = e.stack.CheckLocalAddress(addr.NIC, netProto, addr.Addr)
-		if nic == 0 {
+		nic = e.stack.CheckLocalAddressForBind(addr.NIC, netProto, addr.Addr)
+		// A transparent socket may bind to an address that the stack does
+		// not own.
+		if nic == 0 && !e.ops.GetTransparent() {
 			return &tcpip.ErrBadLocalAddress{}
 		}
 		e.TransportEndpointInfo.ID.Local = netip.AddrPortFrom(addr.Addr, e.TransportEndpointInfo.ID.Local.Port())

@@ -239,6 +239,133 @@ func TestNeighborSolicitationWithSourceLinkLayerOption(t *testing.T) {
 	}
 }
 
+// TestNeighborSolicitationForTemporaryAddress tests that the stack does not
+// advertise a temporary address, even when the solicitation reaches the NIC
+// through the solicited-node group of an assigned address, or when the NIC
+// allows spoofing.
+func TestNeighborSolicitationForTemporaryAddress(t *testing.T) {
+	const nicID = 1
+	nicAddr := lladdr0
+	// tempAddr has the same solicited-node multicast address as nicAddr.
+	tempBytes := nicAddr.As16()
+	copy(tempBytes[:8], []byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0})
+	tempAddr := netip.AddrFrom16(tempBytes)
+	nicAddrSNMC := header.SolicitedNodeAddr(nicAddr)
+	if got := header.SolicitedNodeAddr(tempAddr); got != nicAddrSNMC {
+		t.Fatalf("got header.SolicitedNodeAddr(%s) = %s, want %s", tempAddr, got, nicAddrSNMC)
+	}
+
+	for _, test := range []struct {
+		name     string
+		target   netip.Addr
+		dad      bool
+		spoofing bool
+		wantNA   bool
+	}{
+		{name: "Permanent", target: nicAddr, wantNA: true},
+		{name: "Temporary", target: tempAddr, wantNA: false},
+		{name: "Temporary with spoofing", target: tempAddr, spoofing: true, wantNA: false},
+		{name: "Temporary DAD", target: tempAddr, dad: true, wantNA: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := newTestContext()
+			defer c.cleanup()
+			s := c.s
+
+			e := channel.New(1, 1280, linkAddr0)
+			defer e.Close()
+			e.LinkEPCapabilities |= stack.CapabilityResolutionRequired
+			if err := s.CreateNIC(nicID, e); err != nil {
+				t.Fatalf("CreateNIC(%d, _) = %s", nicID, err)
+			}
+			protocolAddr := tcpip.ProtocolAddress{
+				Protocol:          ProtocolNumber,
+				AddressWithPrefix: tcpip.FullPrefix(nicAddr),
+			}
+			if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
+			}
+			s.SetRouteTable([]tcpip.Route{{
+				Destination: header.IPv6EmptySubnet,
+				NIC:         nicID,
+			}})
+			if err := s.SetSpoofing(nicID, test.spoofing); err != nil {
+				t.Fatalf("s.SetSpoofing(%d, %t): %s", nicID, test.spoofing, err)
+			}
+
+			ep, err := s.GetNetworkEndpoint(nicID, ProtocolNumber)
+			if err != nil {
+				t.Fatalf("s.GetNetworkEndpoint(%d, %d): %s", nicID, ProtocolNumber, err)
+			}
+			addrEP := ep.(*endpoint).AcquireAssignedAddress(tempAddr, true /* allowTemp */, stack.NeverPrimaryEndpoint, false /* readOnly */)
+			if addrEP == nil {
+				t.Fatalf("AcquireAssignedAddress(%s, true, _, false) = nil", tempAddr)
+			}
+			defer addrEP.DecRef()
+			if got := addrEP.GetKind(); got != stack.Temporary {
+				t.Fatalf("got address kind %d, want %d", got, stack.Temporary)
+			}
+
+			// A DAD solicitation comes from the unspecified address and has no
+			// source link-layer address option.
+			nsSrc := lladdr1
+			nsOpts := header.NDPOptionsSerializer{
+				header.NDPSourceLinkLayerAddressOption(linkAddr1[:]),
+			}
+			if test.dad {
+				nsSrc = header.IPv6Any
+				nsOpts = nil
+			}
+			ndpNSSize := header.ICMPv6NeighborSolicitMinimumSize + nsOpts.Length()
+			hdr := prependable.New(header.IPv6MinimumSize + ndpNSSize)
+			pkt := header.ICMPv6(hdr.Prepend(ndpNSSize))
+			pkt.SetType(header.ICMPv6NeighborSolicit)
+			ns := header.NDPNeighborSolicit(pkt.MessageBody())
+			ns.SetTargetAddress(test.target)
+			ns.Options().Serialize(nsOpts)
+			pkt.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+				Header: pkt,
+				Src:    nsSrc,
+				Dst:    nicAddrSNMC,
+			}))
+			payloadLength := hdr.UsedLength()
+			ip := header.IPv6(hdr.Prepend(header.IPv6MinimumSize))
+			ip.Encode(&header.IPv6Fields{
+				PayloadLength:     uint16(payloadLength),
+				TransportProtocol: header.ICMPv6ProtocolNumber,
+				HopLimit:          255,
+				SrcAddr:           nsSrc,
+				DstAddr:           nicAddrSNMC,
+			})
+			pktBuf := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				Payload: buffer.MakeWithData(hdr.View()),
+			})
+			e.InjectInbound(ProtocolNumber, pktBuf)
+			pktBuf.DecRef()
+
+			p := e.Read()
+			if !test.wantNA {
+				if p != nil {
+					p.DecRef()
+					t.Fatalf("got NDP NA for %s, want none", test.target)
+				}
+				return
+			}
+			if p == nil {
+				t.Fatalf("got no NDP NA for %s, want one", test.target)
+			}
+			defer p.DecRef()
+			payload := stack.PayloadSince(p.NetworkHeader())
+			defer payload.Release()
+			checker.IPv6(t, payload,
+				checker.SrcAddr(nicAddr),
+				checker.DstAddr(lladdr1),
+				checker.NDPNA(checker.NDPNATargetAddress(nicAddr)),
+			)
+		})
+	}
+}
+
 func TestNeighborSolicitationResponse(t *testing.T) {
 	const nicID = 1
 	nicAddr := lladdr0

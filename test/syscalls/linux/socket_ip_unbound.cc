@@ -20,11 +20,13 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <linux/capability.h>
 #include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "test/syscalls/linux/ip_socket_test_util.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
@@ -464,6 +466,88 @@ TEST_P(IPUnboundSocketTest, SetReuseAddr) {
       SyscallSucceedsWithValue(0));
   EXPECT_EQ(get, kSockOptOn);
   EXPECT_EQ(get_sz, sizeof(get));
+}
+
+// TransparentOption returns the transparent option of the socket's family:
+// IP_TRANSPARENT for IPv4, IPV6_TRANSPARENT for IPv6.
+static TOSOption TransparentOption(int domain) {
+  TOSOption opt = {};
+  switch (domain) {
+    case AF_INET:
+      opt.level = IPPROTO_IP;
+      opt.option = IP_TRANSPARENT;
+      break;
+    case AF_INET6:
+      opt.level = IPPROTO_IPV6;
+      opt.option = IPV6_TRANSPARENT;
+      break;
+  }
+  return opt;
+}
+
+TEST_P(IPUnboundSocketTest, TransparentDefault) {
+  auto socket = ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
+  TOSOption t = TransparentOption(GetParam().domain);
+  int get = -1;
+  socklen_t get_sz = sizeof(get);
+  ASSERT_THAT(getsockopt(socket->get(), t.level, t.option, &get, &get_sz),
+              SyscallSucceedsWithValue(0));
+  EXPECT_EQ(get_sz, sizeof(get));
+  EXPECT_EQ(get, 0);
+}
+
+// A buffer shorter than an int gets a single byte for IP_TRANSPARENT, and the
+// first bytes of the int for IPV6_TRANSPARENT.
+TEST_P(IPUnboundSocketTest, TransparentOptionSize) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)) &&
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  auto socket = ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
+  TOSOption t = TransparentOption(GetParam().domain);
+  ASSERT_THAT(setsockopt(socket->get(), t.level, t.option, &kSockOptOn,
+                         sizeof(kSockOptOn)),
+              SyscallSucceedsWithValue(0));
+  for (socklen_t i = 0; i <= sizeof(int); i++) {
+    socklen_t expect_sz = i;
+    if (GetParam().domain == AF_INET && i > 0 && i < sizeof(int)) {
+      expect_sz = sizeof(uint8_t);
+    }
+    uint get = 0;
+    socklen_t get_sz = i;
+    ASSERT_THAT(getsockopt(socket->get(), t.level, t.option, &get, &get_sz),
+                SyscallSucceedsWithValue(0));
+    EXPECT_EQ(get_sz, expect_sz);
+    // The value is 1, so the first byte holds it and the others are zero.
+    EXPECT_EQ(get, get_sz > 0 ? 1u : 0u);
+  }
+}
+
+TEST_P(IPUnboundSocketTest, TransparentNeedsNetRawOrNetAdmin) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)) ||
+          !ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  auto socket = ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
+  TOSOption t = TransparentOption(GetParam().domain);
+  {
+    AutoCapability net_raw(CAP_NET_RAW, false);
+    AutoCapability net_admin(CAP_NET_ADMIN, false);
+    EXPECT_THAT(setsockopt(socket->get(), t.level, t.option, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallFailsWithErrno(EPERM));
+    EXPECT_THAT(setsockopt(socket->get(), t.level, t.option, &kSockOptOff,
+                           sizeof(kSockOptOff)),
+                SyscallSucceedsWithValue(0));
+  }
+  {
+    AutoCapability net_admin(CAP_NET_ADMIN, false);
+    EXPECT_THAT(setsockopt(socket->get(), t.level, t.option, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceedsWithValue(0));
+  }
+  {
+    AutoCapability net_raw(CAP_NET_RAW, false);
+    EXPECT_THAT(setsockopt(socket->get(), t.level, t.option, &kSockOptOn,
+                           sizeof(kSockOptOn)),
+                SyscallSucceedsWithValue(0));
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(

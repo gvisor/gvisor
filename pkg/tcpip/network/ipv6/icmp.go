@@ -430,8 +430,9 @@ func (e *endpoint) handleICMP(pkt *stack.PacketBuffer, hasFragmentHeader bool, r
 		// so the packet is processed as defined in RFC 4861, as per RFC 4862
 		// section 5.4.3.
 
-		// Is the NS targeting us?
-		if !e.checkLocalAddress(targetAddr) {
+		// Is the NS targeting us? The NIC advertises only its permanent
+		// addresses, not temporary ones.
+		if !e.hasAssignedPermanentAddr(targetAddr) {
 			return
 		}
 
