@@ -14,7 +14,10 @@ _ALL_BENCHMARK_TARGETS = [
         _PACKAGE,
         f.replace(".go", ""),
     )
-    for f in glob(["**/*_test.go"])
+    for f in glob(
+        ["**/*_test.go"],
+        exclude = ["**/*_unit_test.go"],
+    )
 ]
 
 genquery(
@@ -101,7 +104,6 @@ go_library(
     name = "openclaw",
     testonly = True,
     srcs = ["openclaw.go"],
-    nogo = False,
     deps = [
         "//runsc/flag",
         "//test/kubernetes/benchmetric",
@@ -129,6 +131,15 @@ go_test(
         "//test/kubernetes/k8sctx",
         "//test/kubernetes/k8sctx/kubectlctx",
         "//test/kubernetes/testcluster",
+    ],
+)
+
+go_test(
+    name = "openclaw_unit_test",
+    srcs = ["openclaw_unit_test.go"],
+    embed = [":openclaw"],
+    deps = [
+        "//test/kubernetes/benchmetric",
     ],
 )
 

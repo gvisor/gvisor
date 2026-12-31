@@ -13,14 +13,14 @@
 // limitations under the License.
 
 // Package openclaw benchmarks the maximum pod density and amortized memory
-// footprint of OpenClaw Node.js gateways running inside Kata microVM sandboxes
-// (Cloud Hypervisor and Firecracker) on GKE.
+// footprint of OpenClaw Node.js gateways running inside sandboxed runtimes
+// (such as gVisor and Kata microVMs) on GKE.
 //
 // Methodology:
 //
-//   - Density & Health Monitoring: Target pods are launched sequentially on a single
-//     dedicated test node. A client pod running on a separate client node polls the
-//     new pod's readyz endpoint via HTTP, while continuously checking that all previously
+//   - Density & Health Monitoring: Target pods are launched in adaptive batches on a
+//     single dedicated test node. A client pod running on a separate client node polls
+//     each pod's readyz endpoint via HTTP, while continuously checking that all previously
 //     started neighbor pods remain responsive (pings successful) and are in the 'Running'
 //     phase (not evicted or terminated by GKE). A single failure terminates the scaling loop.
 //
@@ -29,18 +29,19 @@
 //     Memory Used = MemTotal - MemAvailable.
 //
 //     We isolate the marginal memory footprint of the sandboxes by taking the delta between
-//     peak density (N pods) and baseline (0 pods):
+//     the last fully healthy batch with a new memory sample (N pods) and baseline (0 pods):
 //
 //     Marginal Memory
-//     = Memory Used (Peak) - Memory Used (Baseline)
-//     = (MemTotal_Peak - MemAvailable_Peak) - (MemTotal_Baseline - MemAvailable_Baseline)
+//     = Memory Used (N pods) - Memory Used (Baseline)
+//     = (MemTotal_N - MemAvailable_N) - (MemTotal_Baseline - MemAvailable_Baseline)
 //
-//     The footprint per pod is calculated as: Marginal Memory / SuccessCount.
+//     The footprint per pod is Marginal Memory / N.
 package openclaw
 
 import (
 	"context"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -60,6 +61,8 @@ import (
 const (
 	// The container image used for the OpenClaw Node.js gateway targets.
 	openclawImage = "ghcr.io/openclaw/openclaw:slim"
+	// The container name used for the OpenClaw HTTP gateway.
+	gatewayContainerName = "gateway"
 	// The target port exposed by the OpenClaw HTTP gateway.
 	openclawPort = 18789
 	// The authentication bearer token configured for the OpenClaw readyz endpoints.
@@ -68,8 +71,25 @@ const (
 	serviceName = "openclaw-svc"
 	// The duration the client pinger sleeps between consecutive HTTP requests.
 	clientPingIntervalSec = 0.5
-	// The maximum duration we wait for a target pod to schedule and successfully respond.
-	podBootTimeout = 60 * time.Second
+	// Maximum time to wait without a new pod in the current batch becoming
+	// healthy. It covers the first batch's image pull and first-time sandbox
+	// startup.
+	podStallTimeout = 5 * time.Minute
+	// Maximum total time to wait for any single batch after scheduling completes.
+	hardBatchTimeout = 10 * time.Minute
+	// Maximum total wall time for the pod scaling loop. A run that reaches it
+	// ends with a clear failure instead of running until the harness timeout.
+	maxBenchmarkDuration = 40 * time.Minute
+	// Maximum number of unready pods to inspect in detail on a batch stall or hard timeout.
+	maxDiagnosticPods = 5
+	// Number of tail lines to read from an unready target pod on a batch stall or hard timeout.
+	diagnosticPodLogTailLines = 50
+	// Maximum bytes read from an unready target pod's log tail.
+	maxDiagnosticPodLogBytes = 64 * 1024
+	// Per-request timeout for best-effort timeout diagnostic API calls.
+	diagnosticCallTimeout = 10 * time.Second
+	// Overall timeout for collecting batch timeout diagnostics.
+	diagnosticTotalTimeout = 30 * time.Second
 )
 
 // Default to 256 because max number of pods per node allowed by GKE is 256.
@@ -174,12 +194,12 @@ func measureMaxPods(ctx context.Context, t *testing.T, cluster *testcluster.Test
 
 	startSec := time.Now().Unix()
 
-	// 3. Main loop: launch and verify pods sequentially.
-	successCount, pods, stopReason, lastGoodMem := launchAndVerifyTestPods(ctx, t, cluster, ns, podNames, clientPod, memMonitor, startSec)
+	// 3. Main loop: launch and verify pods in adaptive batches.
+	res := launchAndVerifyTestPods(ctx, t, cluster, ns, podNames, clientPod, memMonitor, startSec)
 
 	defer func() {
-		t.Logf("Cleaning up %d OpenClaw pods...", len(pods))
-		for _, p := range pods {
+		t.Logf("Cleaning up %d OpenClaw pods...", len(res.pods))
+		for _, p := range res.pods {
 			if p != nil {
 				cluster.DeletePod(ctx, p)
 			}
@@ -187,10 +207,10 @@ func measureMaxPods(ctx context.Context, t *testing.T, cluster *testcluster.Test
 	}()
 
 	// 4. Verify they all ended up on the same test node.
-	verifySameNode(ctx, t, cluster, pods)
+	verifySameNode(ctx, t, cluster, res.pods)
 
 	// 5. Measure node memory usage, record to BigQuery, and print summary.
-	recordAndPrintResults(ctx, t, cluster, successCount, lastGoodMem, stopReason)
+	recordAndPrintResults(ctx, t, cluster, res.successCount, res.lastGoodMem, res.lastGoodMemCount, res.stopReason)
 }
 
 // generatePodNames creates DNS and pod names for all possible openclaw pods.
@@ -320,89 +340,116 @@ func nextAdaptiveBatchSize(currentBatchSize, currentPods, maxPods int, memAvail,
 	return 1, false
 }
 
-// launchAndVerifyTestPods runs the sequential launch loop, checking for scheduling issues
-// and ensuring previously started pods remain responsive.
+type densityRunResult struct {
+	successCount     int
+	pods             []*v13.Pod
+	stopReason       string
+	lastGoodMem      int64
+	lastGoodMemCount int
+}
+
+// launchAndVerifyTestPods runs the adaptive batch launch loop, checking for
+// scheduling issues and ensuring previously started pods remain responsive.
 //
 // To ensure density stability, the harness:
-// 1. Checks GKE API once per second to verify all previous pods are in 'Running' phase and not Evicted.
+// 1. Checks GKE API once per second, and before accepting a batch, to verify all previous pods are in 'Running' phase and not Evicted.
 // 2. Scans client logs to ensure no previous pod has reported "DEAD" (unresponsive due to CPU contention).
-// 3. If any previous pod fails, we immediately stop the launch loop and record the current success count.
-func launchAndVerifyTestPods(ctx context.Context, t *testing.T, cluster *testcluster.TestCluster, ns *testcluster.Namespace, podNames []string, clientPod *v13.Pod, memMonitor *v13.Pod, startSec int64) (successCount int, pods []*v13.Pod, stopReason string, lastGoodMem int64) {
-	cap := len(podNames)
-	stopReason = "reached-cap"
+// 3. Stops the launch loop if any pod fails, a batch stalls or times out, or the overall benchmark duration limit is reached.
+func launchAndVerifyTestPods(ctx context.Context, t *testing.T, cluster *testcluster.TestCluster, ns *testcluster.Namespace, podNames []string, clientPod *v13.Pod, memMonitor *v13.Pod, startSec int64) densityRunResult {
+	maxPods := len(podNames)
+	res := densityRunResult{stopReason: "reached-cap"}
 	bSize := 1
 	canIncreaseStep := true
+	benchDeadline := time.Now().Add(maxBenchmarkDuration)
+	pastDeadline := func() bool { return !time.Now().Before(benchDeadline) }
+	var lastMemSec int64
 
-	for i := 0; i < cap; {
-		batchEnd := i + bSize
-		if batchEnd > cap {
-			batchEnd = cap
-		}
-
-		t.Logf("Launching batch of pods from %d to %d (batch size: %d)...", i, batchEnd-1, batchEnd-i)
-		createdAt := time.Now()
-
-		// Launch pods in this batch
-		var batchPods []*v13.Pod
-		var launchErr error
-		for j := i; j < batchEnd; j++ {
-			pod, err := launchTestPod(ctx, cluster, ns, podNames[j])
-			if err != nil {
-				t.Logf("Failed to launch pod %s: %v", podNames[j], err)
-				launchErr = err
-				stopReason = fmt.Sprintf("launch-failed-%s", podNames[j])
-				break
-			}
-			batchPods = append(batchPods, pod)
-			pods = append(pods, pod)
-		}
-		if launchErr != nil {
+	for i := 0; i < maxPods; {
+		if pastDeadline() {
+			t.Logf("Stopped sequence at pod %d due to benchmark duration limit (%v).", i, maxBenchmarkDuration)
+			res.stopReason = "benchmark-timeout"
 			break
 		}
 
-		// Wait for scheduling of all pods in this batch
-		var schedErr error
+		batchEnd := min(i+bSize, maxPods)
+		t.Logf("Launching batch of pods from %d to %d (batch size: %d)...", i, batchEnd-1, batchEnd-i)
+
+		// Launch pods in this batch.
+		var batchPods []*v13.Pod
+		launchStopped := false
+		for j := i; j < batchEnd; j++ {
+			if pastDeadline() {
+				t.Logf("Stopped sequence while launching pod %d due to benchmark duration limit (%v).", j, maxBenchmarkDuration)
+				res.stopReason = "benchmark-timeout"
+				launchStopped = true
+				break
+			}
+			pod, err := launchTestPod(ctx, cluster, ns, podNames[j])
+			if err != nil {
+				t.Logf("Failed to launch pod %s: %v", podNames[j], err)
+				res.stopReason = launchFailureStopReason(podNames[j], time.Now(), benchDeadline)
+				launchStopped = true
+				break
+			}
+			batchPods = append(batchPods, pod)
+			res.pods = append(res.pods, pod)
+		}
+		if launchStopped {
+			break
+		}
+
+		// Wait for scheduling of all pods in this batch.
 		var schedFailed bool
 		var scheduledCount int
 		for _, pod := range batchPods {
 			sReason, sErr := waitForPodScheduling(ctx, t, cluster, pod)
 			if sErr != nil || sReason != "" {
-				stopReason = sReason
-				schedErr = sErr
+				res.stopReason = sReason
 				schedFailed = true
 				break
 			}
 			scheduledCount++
 		}
-
-		// Verify health of all pods that scheduled successfully
-		actualBatchEnd := i + scheduledCount
-		if scheduledCount > 0 {
-			stableDensity, hReason, hErr := verifyBatchHealth(ctx, t, cluster, clientPod, pods, podNames, i, actualBatchEnd, createdAt)
-			if hErr != nil {
-				if stableDensity > successCount {
-					successCount = stableDensity
-				}
-				stopReason = hReason
-				break
-			}
-			successCount = stableDensity
-		}
-
-		if schedErr != nil || schedFailed {
+		if pastDeadline() {
+			t.Logf("Stopped sequence after scheduling batch %d-%d due to benchmark duration limit (%v).", i, batchEnd-1, maxBenchmarkDuration)
+			res.stopReason = "benchmark-timeout"
 			break
 		}
 
-		t.Logf("Batch %d to %d is healthy. Total healthy pods: %d", i, batchEnd-1, successCount)
+		// Verify health of all pods that scheduled successfully. The wait timer
+		// starts here, after pod creation and scheduling finish.
+		if scheduledCount > 0 {
+			stableDensity, hReason, hErr := verifyBatchHealth(ctx, t, cluster, clientPod, res.pods, podNames, i, i+scheduledCount, benchDeadline)
+			if hErr != nil {
+				if stableDensity > res.successCount {
+					res.successCount = stableDensity
+				}
+				res.stopReason = hReason
+				break
+			}
+			res.successCount = stableDensity
+		}
 
-		// Measure memory progress while the node is healthy
+		if schedFailed {
+			break
+		}
+
+		t.Logf("Batch %d to %d is healthy. Total healthy pods: %d", i, batchEnd-1, res.successCount)
+
+		// Measure memory only after a fully healthy batch so the sample matches
+		// the healthy pod count. The sample must be newer than the previous
+		// batch's sample, so a stopped monitor does not repeat an old reading.
 		nowSec := time.Now().Unix()
-		mem, memAvail, memTotal, err := getMarginalMemory(ctx, cluster, memMonitor, startSec, nowSec)
+		mem, err := getMarginalMemory(ctx, cluster, memMonitor, startSec, lastMemSec, nowSec)
 		if err == nil {
-			lastGoodMem = mem
-			t.Logf("Marginal memory at density %d: %d bytes (%.3f GiB)", successCount, mem, float64(mem)/(1024*1024*1024))
+			lastMemSec = mem.timestamp
+			if mem.marginal > 0 {
+				res.lastGoodMem = mem.marginal
+				res.lastGoodMemCount = res.successCount
+			}
+			t.Logf("Marginal memory at density %d: %d bytes (%.3f GiB)", res.successCount, mem.marginal, float64(mem.marginal)/(1024*1024*1024))
 		} else {
-			t.Logf("Warning: Failed to get memory progress at density %d: %v", successCount, err)
+			t.Logf("Warning: Failed to get memory progress at density %d: %v", res.successCount, err)
 		}
 
 		// Advance index i by the number of pods attempted in this batch
@@ -411,21 +458,32 @@ func launchAndVerifyTestPods(ctx context.Context, t *testing.T, cluster *testclu
 		// Settle time
 		time.Sleep(1 * time.Second)
 
-		// Adaptive step size calculation based on remaining host memory room.
-		if err == nil && memTotal > 0 {
-			memUsedPercent := (float64(memTotal-memAvail) / float64(memTotal)) * 100.0
-			t.Logf("Host memory used: %.1f%% (%d MiB available / %d MiB total)", memUsedPercent, memAvail/(1024*1024), memTotal/(1024*1024))
+		// Update the adaptive step size only when memory sampling succeeded so a
+		// transient monitor read error does not permanently drop batching to 1.
+		if err == nil && mem.total > 0 {
+			memUsedPercent := (float64(mem.total-mem.available) / float64(mem.total)) * 100.0
+			t.Logf("Host memory used: %.1f%% (%d MiB available / %d MiB total)", memUsedPercent, mem.available/(1024*1024), mem.total/(1024*1024))
+			newBSize, stillCanIncrease := nextAdaptiveBatchSize(bSize, i, maxPods, mem.available, mem.total, mem.marginal, canIncreaseStep)
+			if canIncreaseStep && !stillCanIncrease {
+				t.Logf("Memory headroom low; reverting to step size 1 for remaining pods (adaptive increase disabled)")
+			}
+			bSize = newBSize
+			canIncreaseStep = stillCanIncrease
 		}
-		newBSize, stillCanIncrease := nextAdaptiveBatchSize(bSize, i, cap, memAvail, memTotal, lastGoodMem, canIncreaseStep)
-		if canIncreaseStep && !stillCanIncrease {
-			t.Logf("Memory headroom low; reverting to step size 1 for remaining pods (adaptive increase disabled)")
-		}
-		bSize = newBSize
-		canIncreaseStep = stillCanIncrease
 		t.Logf("Adaptive step size for next batch: %d", bSize)
 	}
 
-	return successCount, pods, stopReason, lastGoodMem
+	return res
+}
+
+// launchFailureStopReason returns the stop reason for a pod that failed to
+// launch at time now. A failure at or after benchDeadline is a benchmark
+// timeout, because the run did not measure capacity in time.
+func launchFailureStopReason(podName string, now, benchDeadline time.Time) string {
+	if !now.Before(benchDeadline) {
+		return "benchmark-timeout"
+	}
+	return fmt.Sprintf("launch-failed-%s", podName)
 }
 
 // launchTestPod configures and creates a new test pod target.
@@ -475,54 +533,217 @@ func waitForPodScheduling(ctx context.Context, t *testing.T, cluster *testcluste
 	return fmt.Sprintf("schedule-timeout-%s", podName), fmt.Errorf("scheduling timeout")
 }
 
-// verifyBatchHealth polls the GKE API and client logs until all current batch pods respond successfully.
-// If any pod experiences an involuntary disruption (eviction, crash, deletion) or pinger failure,
-// it returns the last known stable density, a stop reason, and a non-nil error to terminate the loop.
+// batchWaitStopReason returns a stop reason and error once the health wait for
+// the batch [batchStart, batchEnd) must end, or "" and nil while it should
+// continue. The stall timeout counts from lastProgress, the last time a new pod
+// in the batch reported SUCCESS.
+func batchWaitStopReason(now, waitStart, lastProgress, benchDeadline time.Time, batchStart, batchEnd int) (string, error) {
+	switch {
+	case !now.Before(benchDeadline):
+		return "benchmark-timeout", fmt.Errorf("benchmark duration limit (%v) reached", maxBenchmarkDuration)
+	case now.Sub(waitStart) >= hardBatchTimeout:
+		return fmt.Sprintf("health-timeout-batch-%d-%d", batchStart, batchEnd-1), fmt.Errorf("batch health check hard timeout (%v)", hardBatchTimeout)
+	case now.Sub(lastProgress) >= podStallTimeout:
+		return fmt.Sprintf("health-stall-batch-%d-%d", batchStart, batchEnd-1), fmt.Errorf("no new healthy pods for %v", podStallTimeout)
+	}
+	return "", nil
+}
+
+// verifyBatchHealth polls client logs and the GKE API until all pods in
+// [batchStart, batchEnd) respond successfully, a pod fails, the batch stalls or
+// hits its hard timeout, or the benchmark deadline passes. See pollBatchHealth
+// for the return values.
+func verifyBatchHealth(ctx context.Context, t *testing.T, cluster *testcluster.TestCluster, clientPod *v13.Pod, pods []*v13.Pod, podNames []string, batchStart, batchEnd int, benchDeadline time.Time) (int, string, error) {
+	hasReachedRunning := make(map[string]bool)
+	return pollBatchHealth(t, batchStart, batchEnd, benchDeadline, batchHealthChecks{
+		readClientLogs: func() (string, error) {
+			return cluster.ReadPodLogs(ctx, clientPod)
+		},
+		checkPods: func() (int, string, error) {
+			return checkTargetPodsAPI(ctx, t, cluster, pods, podNames, batchStart, batchEnd, hasReachedRunning)
+		},
+		logDiagnostics: func(res clientLogParseResult) {
+			logBatchTimeoutDiagnostics(ctx, t, cluster, pods, podNames, res, batchStart, batchEnd)
+		},
+	})
+}
+
+// batchHealthChecks holds the cluster operations used to monitor a batch of
+// target pods.
+type batchHealthChecks struct {
+	// readClientLogs returns the client pinger logs.
+	readClientLogs func() (string, error)
+	// checkPods returns the index of a failed target pod, a stop reason, and a
+	// non-nil error, or -1, "", and nil if no target pod failed.
+	checkPods func() (int, string, error)
+	// logDiagnostics logs details about the unready pods of a stalled or
+	// timed-out batch.
+	logDiagnostics func(res clientLogParseResult)
+}
+
+// pollBatchHealth polls client logs and target pod state until all pods in
+// [batchStart, batchEnd) respond successfully, a pod fails, the batch stalls or
+// hits its hard timeout, or benchDeadline passes.
 //
 // Returns:
 //   - stableDensity (int): The number of pods verified to be running stably.
 //   - stopReason (string): Text describing the condition that stopped the benchmark.
 //   - err (error): Non-nil error if the benchmark must stop due to a failure.
-func verifyBatchHealth(ctx context.Context, t *testing.T, cluster *testcluster.TestCluster, clientPod *v13.Pod, pods []*v13.Pod, podNames []string, batchStart, batchEnd int, createdAt time.Time) (int, string, error) {
-	lastK8sCheck := time.Now()
-	hasReachedRunning := make(map[string]bool)
+func pollBatchHealth(t *testing.T, batchStart, batchEnd int, benchDeadline time.Time, checks batchHealthChecks) (int, string, error) {
+	waitStart := time.Now()
+	lastProgress := waitStart
+	maxBatchSuccesses := 0
+	var lastPodCheck time.Time
+	var logs string
+	res := clientLogParseResult{failedPodIndex: -1}
 
-	for time.Since(createdAt) < podBootTimeout {
-		// 1. Check GKE API status once per second
-		if time.Since(lastK8sCheck) > 1*time.Second {
-			stableDensity, stopReason, err := checkTargetPodsAPI(ctx, t, cluster, clientPod, pods, podNames, batchStart, batchEnd, hasReachedRunning)
+	for {
+		// 1. Read client logs and scan them for DEAD/SUCCESS pinger markers.
+		allSuccess := false
+		if l, err := checks.readClientLogs(); err == nil {
+			logs = l
+			res = parseClientLogs(logs)
+			stableDensity, stopReason, err := checkClientLogs(res, batchStart, batchEnd)
 			if err != nil {
+				t.Logf("Pod %d reported DEAD in client logs: %s", res.failedPodIndex, res.failureDetail)
 				return stableDensity, stopReason, err
 			}
-			lastK8sCheck = time.Now()
+			allSuccess = stopReason == "all-success"
+			if n := res.countSuccesses(batchStart, batchEnd); n > maxBatchSuccesses {
+				t.Logf("Batch %d-%d progress: %d/%d pods healthy", batchStart, batchEnd-1, n, batchEnd-batchStart)
+				maxBatchSuccesses = n
+				lastProgress = time.Now()
+			}
 		}
 
-		// 2. Read client logs
-		logs, err := cluster.ReadPodLogs(ctx, clientPod)
-		if err != nil {
-			time.Sleep(200 * time.Millisecond)
-			continue
+		// 2. Check target pods in the GKE API once per second, and always before
+		// accepting a fully healthy batch. The client logs SUCCESS once per pod
+		// and can take up to its ping timeout to log DEAD, so a pod that failed
+		// after its SUCCESS line may only be visible in the API.
+		if allSuccess || lastPodCheck.IsZero() || time.Since(lastPodCheck) > time.Second {
+			if failedIdx, stopReason, err := checks.checkPods(); err != nil {
+				return res.stableDensity(failedIdx, batchEnd), stopReason, err
+			}
+			lastPodCheck = time.Now()
 		}
-
-		// 3. Scan client logs for DEAD/SUCCESS pinger markers
-		stableDensity, stopReason, err := checkClientLogs(t, logs, batchStart, batchEnd)
-		if err != nil {
-			return stableDensity, stopReason, err
-		}
-		if stopReason == "all-success" {
+		if allSuccess {
 			return batchEnd, "", nil
+		}
+
+		// 3. Stop once a deadline passes. The logs are checked first, so a pod
+		// that reports SUCCESS or DEAD right at the deadline is not missed.
+		if stopReason, err := batchWaitStopReason(time.Now(), waitStart, lastProgress, benchDeadline, batchStart, batchEnd); err != nil {
+			t.Logf("Stopped sequence at batch %d-%d: %v.", batchStart, batchEnd-1, err)
+			t.Logf("Client logs on failure:\n%s", logs)
+			if stopReason != "benchmark-timeout" {
+				checks.logDiagnostics(res)
+			}
+			return res.countSuccesses(0, batchEnd), stopReason, err
 		}
 
 		time.Sleep(200 * time.Millisecond)
 	}
+}
 
-	t.Logf("Stopped sequence at batch %d-%d due to boot timeout.", batchStart, batchEnd-1)
-	logs, logErr := cluster.ReadPodLogs(ctx, clientPod)
-	if logErr == nil {
-		t.Logf("Client logs on failure:\n%s", logs)
+// readPodLogTail returns up to tailLines of the gateway container's log.
+func readPodLogTail(ctx context.Context, cluster *testcluster.TestCluster, pod *v13.Pod, tailLines int64) (string, error) {
+	logCtx, cancel := context.WithTimeout(ctx, diagnosticCallTimeout)
+	defer cancel()
+	rdr, err := cluster.GetLogReader(logCtx, pod, v13.PodLogOptions{
+		Container: gatewayContainerName,
+		TailLines: &tailLines,
+	})
+	if err != nil {
+		return "", err
 	}
-	res, _ := parseClientLogs(logs)
-	return res.uniqueSuccesses, fmt.Sprintf("health-timeout-batch-%d-%d", batchStart, batchEnd-1), fmt.Errorf("health check timeout")
+	defer rdr.Close()
+	out, err := io.ReadAll(io.LimitReader(rdr, maxDiagnosticPodLogBytes))
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// logBatchTimeoutDiagnostics logs best-effort status, Kubernetes events, and
+// gateway log tails for up to maxDiagnosticPods unready pods in [batchStart, batchEnd).
+func logBatchTimeoutDiagnostics(ctx context.Context, t *testing.T, cluster *testcluster.TestCluster, pods []*v13.Pod, podNames []string, res clientLogParseResult, batchStart, batchEnd int) {
+	if len(pods) == 0 || pods[0] == nil {
+		return
+	}
+	diagCtx, cancel := context.WithTimeout(ctx, diagnosticTotalTimeout)
+	defer cancel()
+
+	listCtx, cancelList := context.WithTimeout(diagCtx, diagnosticCallTimeout)
+	podList, err := cluster.ListPods(listCtx, pods[0].Namespace)
+	cancelList()
+	if err != nil {
+		t.Logf("Warning: ListPods failed while collecting batch timeout diagnostics: %v", err)
+		return
+	}
+	podMap := make(map[string]*v13.Pod, len(podList.Items))
+	for i := range podList.Items {
+		podMap[podList.Items[i].Name] = &podList.Items[i]
+	}
+
+	inspected := 0
+	for j := batchStart; j < batchEnd && inspected < maxDiagnosticPods; j++ {
+		if res.successes[j] {
+			continue
+		}
+		inspected++
+		p, ok := podMap[podNames[j]]
+		if !ok {
+			t.Logf("Unready pod %s: not found", podNames[j])
+			continue
+		}
+		status := fmt.Sprintf("Phase=%v Node=%q Reason=%q", p.Status.Phase, p.Spec.NodeName, p.Status.Reason)
+		for _, cs := range p.Status.ContainerStatuses {
+			switch {
+			case cs.State.Waiting != nil:
+				status += fmt.Sprintf(" %s=Waiting(%s: %s)", cs.Name, cs.State.Waiting.Reason, cs.State.Waiting.Message)
+			case cs.State.Terminated != nil:
+				status += fmt.Sprintf(" %s=Terminated(exit %d, %s: %s)", cs.Name, cs.State.Terminated.ExitCode, cs.State.Terminated.Reason, cs.State.Terminated.Message)
+			case cs.State.Running != nil:
+				status += fmt.Sprintf(" %s=Running(since %s)", cs.Name, cs.State.Running.StartedAt.UTC().Format(time.RFC3339))
+			}
+		}
+		t.Logf("Unready pod %s: %s", p.Name, status)
+
+		// Skip RPCs once the diagnostic budget runs out, but keep logging the
+		// already-fetched status of the remaining pods.
+		if diagCtx.Err() != nil {
+			continue
+		}
+		eventCtx, cancelEvents := context.WithTimeout(diagCtx, diagnosticCallTimeout)
+		events, err := cluster.ListPodEvents(eventCtx, p)
+		cancelEvents()
+		if err != nil {
+			t.Logf("  Events unavailable: %v", err)
+		} else {
+			for _, ev := range events.Items {
+				// Kubelet events often leave EventTime unset and keep their
+				// time and repeat count in the deprecated fields.
+				ts := ev.EventTime.Time
+				if ts.IsZero() {
+					ts = ev.DeprecatedLastTimestamp.Time
+				}
+				when := ""
+				if !ts.IsZero() {
+					when = ts.UTC().Format(time.RFC3339) + " "
+				}
+				repeat := ""
+				if ev.DeprecatedCount > 1 {
+					repeat = fmt.Sprintf(" (x%d)", ev.DeprecatedCount)
+				}
+				t.Logf("  Event: %s[%s] %s%s: %s", when, ev.Type, ev.Reason, repeat, ev.Note)
+			}
+		}
+		if podLogs, err := readPodLogTail(diagCtx, cluster, p, diagnosticPodLogTailLines); err != nil {
+			t.Logf("  Gateway logs unavailable: %v", err)
+		} else {
+			t.Logf("  Gateway logs (last %d lines):\n%s", diagnosticPodLogTailLines, podLogs)
+		}
+	}
 }
 
 // checkTargetPodsAPI queries the GKE API for target pods to detect lifecycle failures:
@@ -533,17 +754,17 @@ func verifyBatchHealth(ctx context.Context, t *testing.T, cluster *testcluster.T
 // - Container process terminations (Terminated state)
 //
 // Returns:
-//   - stableDensity (int): Last known stable density if a failure is detected, 0 otherwise.
+//   - failedIdx (int): Index of the failed pod if a failure is detected, -1 otherwise.
 //   - stopReason (string): Descriptive failure reason if stopped, empty otherwise.
 //   - err (error): Non-nil if a lifecycle failure was detected.
-func checkTargetPodsAPI(ctx context.Context, t *testing.T, cluster *testcluster.TestCluster, clientPod *v13.Pod, pods []*v13.Pod, podNames []string, batchStart, batchEnd int, hasReachedRunning map[string]bool) (int, string, error) {
+func checkTargetPodsAPI(ctx context.Context, t *testing.T, cluster *testcluster.TestCluster, pods []*v13.Pod, podNames []string, batchStart, batchEnd int, hasReachedRunning map[string]bool) (int, string, error) {
 	if len(pods) == 0 || pods[0] == nil {
-		return 0, "", nil
+		return -1, "", nil
 	}
 	podList, err := cluster.ListPods(ctx, pods[0].Namespace)
 	if err != nil {
 		t.Logf("Warning: ListPods failed during health check: %v", err)
-		return 0, "", nil
+		return -1, "", nil
 	}
 	podMap := make(map[string]*v13.Pod, len(podList.Items))
 	for i := range podList.Items {
@@ -555,23 +776,13 @@ func checkTargetPodsAPI(ctx context.Context, t *testing.T, cluster *testcluster.
 		if !ok {
 			// Failure 1: Pod has been completely deleted and removed from the API.
 			t.Logf("Pod %d (%s) disappeared from GKE", j, podNames[j])
-			uniqueSuccesses := countUniqueSuccesses(ctx, cluster, clientPod)
-			stableDensity := uniqueSuccesses
-			if j < uniqueSuccesses {
-				stableDensity = uniqueSuccesses - 1
-			}
-			return stableDensity, fmt.Sprintf("peer-not-found-%s", podNames[j]), fmt.Errorf("pod disappeared from GKE")
+			return j, fmt.Sprintf("peer-not-found-%s", podNames[j]), fmt.Errorf("pod disappeared from GKE")
 		}
 
 		// Failure 2: Pod is undergoing graceful shutdown (DeletionTimestamp is set).
 		if p.DeletionTimestamp != nil {
 			t.Logf("Pod %d (%s) is being deleted (DeletionTimestamp: %v)", j, podNames[j], p.DeletionTimestamp)
-			uniqueSuccesses := countUniqueSuccesses(ctx, cluster, clientPod)
-			stableDensity := uniqueSuccesses
-			if j < uniqueSuccesses {
-				stableDensity = uniqueSuccesses - 1
-			}
-			return stableDensity, fmt.Sprintf("peer-deleted-%s", podNames[j]), fmt.Errorf("pod is being deleted")
+			return j, fmt.Sprintf("peer-deleted-%s", podNames[j]), fmt.Errorf("pod is being deleted")
 		}
 
 		isPrevious := j < batchStart
@@ -580,26 +791,17 @@ func checkTargetPodsAPI(ctx context.Context, t *testing.T, cluster *testcluster.
 			// Failure 3: Pod fell out of Running phase (e.g. rescheduling or eviction).
 			if p.Status.Phase != v13.PodRunning {
 				t.Logf("Pod %d (%s) fell out of Running phase (Phase: %s)", j, podNames[j], p.Status.Phase)
-				uniqueSuccesses := countUniqueSuccesses(ctx, cluster, clientPod)
-				stableDensity := uniqueSuccesses
-				if j < uniqueSuccesses {
-					stableDensity = uniqueSuccesses - 1
-				}
-				return stableDensity, fmt.Sprintf("peer-unhealthy-%s", podNames[j]), fmt.Errorf("pod fell out of Running phase")
+				return j, fmt.Sprintf("peer-unhealthy-%s", podNames[j]), fmt.Errorf("pod fell out of Running phase")
 			}
 		} else {
-			// Lock in the Running status for current-batch pods once they transition
-			if p.Status.Phase == v13.PodRunning {
+			// Lock in the Running status for current-batch pods once they transition.
+			switch p.Status.Phase {
+			case v13.PodRunning:
 				hasReachedRunning[p.Name] = true
-			} else if p.Status.Phase == v13.PodFailed {
+			case v13.PodFailed:
 				// Failure 4: Newly launched pod crashed during startup.
 				t.Logf("Current batch pod %d (%s) failed during startup (Phase: %s)", j, podNames[j], p.Status.Phase)
-				uniqueSuccesses := countUniqueSuccesses(ctx, cluster, clientPod)
-				stableDensity := uniqueSuccesses
-				if j < uniqueSuccesses {
-					stableDensity = uniqueSuccesses - 1
-				}
-				return stableDensity, fmt.Sprintf("peer-failed-%s", podNames[j]), fmt.Errorf("pod failed during startup")
+				return j, fmt.Sprintf("peer-failed-%s", podNames[j]), fmt.Errorf("pod failed during startup")
 			}
 		}
 
@@ -608,126 +810,123 @@ func checkTargetPodsAPI(ctx context.Context, t *testing.T, cluster *testcluster.
 			if cStatus.State.Terminated != nil {
 				exitCode := cStatus.State.Terminated.ExitCode
 				t.Logf("Pod %d (%s) container %s terminated: ExitCode=%d, Reason=%s, Message=%s", j, podNames[j], cStatus.Name, exitCode, cStatus.State.Terminated.Reason, cStatus.State.Terminated.Message)
-				uniqueSuccesses := countUniqueSuccesses(ctx, cluster, clientPod)
-				stableDensity := uniqueSuccesses
-				if j < uniqueSuccesses {
-					stableDensity = uniqueSuccesses - 1
-				}
-				return stableDensity, fmt.Sprintf("container-crashed-%s", podNames[j]), fmt.Errorf("container terminated unexpectedly")
+				return j, fmt.Sprintf("container-crashed-%s", podNames[j]), fmt.Errorf("container terminated unexpectedly")
 			}
 		}
 	}
-	return 0, "", nil
+	return -1, "", nil
 }
 
 type clientLogParseResult struct {
-	failedPodIndex  int
-	failureDetail   string
-	uniqueSuccesses int
+	// failedPodIndex is the index from the first DEAD line, or -1 if none.
+	failedPodIndex int
+	failureDetail  string
+	successes      map[int]bool
 }
 
-// parseClientLogs scans client logs to detect the first DEAD event and extract details,
-// while also counting unique SUCCESS events before that failure.
-func parseClientLogs(logs string) (clientLogParseResult, error) {
-	lines := strings.Split(logs, "\n")
-	successes := make(map[int]bool)
-	var res clientLogParseResult
-	res.failedPodIndex = -1
+// countSuccesses returns the number of pods in [lo, hi) that reported SUCCESS.
+func (r clientLogParseResult) countSuccesses(lo, hi int) int {
+	n := 0
+	for idx := range r.successes {
+		if idx >= lo && idx < hi {
+			n++
+		}
+	}
+	return n
+}
 
-	for _, line := range lines {
-		if strings.HasPrefix(line, "SUCCESS ") {
-			parts := strings.Split(line, " ")
-			if len(parts) >= 2 {
-				idxStr := strings.TrimSuffix(parts[1], ":")
-				idx, err := strconv.Atoi(idxStr)
-				if err == nil {
-					successes[idx] = true
-				}
-			}
-		} else if strings.HasPrefix(line, "DEAD ") {
-			parts := strings.Split(line, " ")
-			if len(parts) >= 2 {
-				idxStr := strings.TrimSuffix(parts[1], ":")
-				idx, err := strconv.Atoi(idxStr)
-				if err == nil {
-					res.failedPodIndex = idx
+// stableDensity returns the number of pods below batchEnd that reported
+// SUCCESS, excluding failedIdx.
+func (r clientLogParseResult) stableDensity(failedIdx, batchEnd int) int {
+	n := r.countSuccesses(0, batchEnd)
+	if failedIdx < batchEnd && r.successes[failedIdx] {
+		n--
+	}
+	return n
+}
 
-					// Extract details between parentheses
-					header := fmt.Sprintf("DEAD %d:", idx)
-					idxOfHeader := strings.Index(line, header)
-					if idxOfHeader != -1 {
-						detailPart := line[idxOfHeader+len(header):]
-						startIdx := strings.Index(detailPart, "(")
-						if startIdx != -1 {
-							openParens := 0
-							for i := startIdx; i < len(detailPart); i++ {
-								if detailPart[i] == '(' {
-									openParens++
-								} else if detailPart[i] == ')' {
-									openParens--
-									if openParens == 0 {
-										res.failureDetail = detailPart[startIdx+1 : i]
-										break
-									}
-								}
-							}
-						}
-					}
+// parseIndexedLogLine parses a client log line of the form "<prefix><idx>: <rest>"
+// and returns idx and rest.
+func parseIndexedLogLine(line, prefix string) (int, string, bool) {
+	rest, ok := strings.CutPrefix(line, prefix)
+	if !ok {
+		return 0, "", false
+	}
+	field, tail, _ := strings.Cut(rest, " ")
+	idxStr, ok := strings.CutSuffix(field, ":")
+	if !ok {
+		return 0, "", false
+	}
+	idx, err := strconv.Atoi(idxStr)
+	if err != nil || idx < 0 {
+		return 0, "", false
+	}
+	return idx, tail, true
+}
 
-					res.uniqueSuccesses = len(successes)
-					return res, nil
-				}
+// extractFirstParenthesized returns the text inside the first balanced pair of
+// parentheses in s, or "" if there is none.
+func extractFirstParenthesized(s string) string {
+	startIdx := strings.IndexByte(s, '(')
+	if startIdx == -1 {
+		return ""
+	}
+	openParens := 0
+	for i := startIdx; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			openParens++
+		case ')':
+			openParens--
+			if openParens == 0 {
+				return s[startIdx+1 : i]
 			}
 		}
 	}
-	res.uniqueSuccesses = len(successes)
-	return res, fmt.Errorf("no failure detected")
+	return ""
 }
 
-func countUniqueSuccesses(ctx context.Context, cluster *testcluster.TestCluster, clientPod *v13.Pod) int {
-	logs, err := cluster.ReadPodLogs(ctx, clientPod)
-	if err != nil {
-		return 0
+// parseClientLogs scans client logs for unique SUCCESS events up to the first
+// DEAD event, extracting failure details when a DEAD event is present.
+func parseClientLogs(logs string) clientLogParseResult {
+	res := clientLogParseResult{
+		failedPodIndex: -1,
+		successes:      make(map[int]bool),
 	}
-	res, _ := parseClientLogs(logs)
-	return res.uniqueSuccesses
+
+	for _, line := range strings.Split(logs, "\n") {
+		if idx, _, ok := parseIndexedLogLine(line, "SUCCESS "); ok {
+			res.successes[idx] = true
+			continue
+		}
+		if idx, tail, ok := parseIndexedLogLine(line, "DEAD "); ok {
+			res.failedPodIndex = idx
+			res.failureDetail = extractFirstParenthesized(tail)
+			return res
+		}
+	}
+	return res
 }
 
-// checkClientLogs scans client pinger logs for:
+// checkClientLogs evaluates parsed client pinger logs for:
 // - DEAD pinger reports (indicating readyz HTTP timeout or guest kernel panic)
 // - Boot success markers (SUCCESS) for all pods in the current batch
 //
 // Returns:
 //   - stableDensity (int): Last known stable density if a failure is detected,
-//     or batchEnd if all pods in the batch succeeded.
+//     batchEnd if all pods in the batch succeeded, or otherwise the number of
+//     pods below batchEnd that reported SUCCESS.
 //   - stopReason (string): "all-success" if all batch pods are verified healthy,
 //     or a failure description if a pod reported DEAD.
 //   - err (error): Non-nil if a pod failure (DEAD) is found.
-func checkClientLogs(t *testing.T, logs string, batchStart, batchEnd int) (int, string, error) {
-	res, err := parseClientLogs(logs)
-	if err == nil {
-		t.Logf("Pod %d reported DEAD in client logs: %s", res.failedPodIndex, res.failureDetail)
-		stableDensity := res.uniqueSuccesses
-		if res.failedPodIndex < res.uniqueSuccesses {
-			stableDensity = res.uniqueSuccesses - 1
-		}
-		return stableDensity, fmt.Sprintf("peer-died-%d (%s)", res.failedPodIndex, res.failureDetail), fmt.Errorf("pod died")
+func checkClientLogs(res clientLogParseResult, batchStart, batchEnd int) (int, string, error) {
+	if res.failedPodIndex >= 0 {
+		return res.stableDensity(res.failedPodIndex, batchEnd), fmt.Sprintf("peer-died-%d (%s)", res.failedPodIndex, res.failureDetail), fmt.Errorf("pod died")
 	}
-
-	// Verify all pods in the current batch have successfully booted
-	allSuccess := true
-	for j := batchStart; j < batchEnd; j++ {
-		successPattern := fmt.Sprintf("SUCCESS %d:", j)
-		if !strings.Contains(logs, successPattern) {
-			allSuccess = false
-			break
-		}
-	}
-	if allSuccess {
+	if res.countSuccesses(batchStart, batchEnd) == batchEnd-batchStart {
 		return batchEnd, "all-success", nil
 	}
-
-	return res.uniqueSuccesses, "", nil
+	return res.countSuccesses(0, batchEnd), "", nil
 }
 
 // verifySameNode logs all nodes where the pods were scheduled and issues a warning
@@ -753,45 +952,59 @@ func verifySameNode(ctx context.Context, t *testing.T, cluster *testcluster.Test
 	}
 }
 
-// recordAndPrintResults calculates the true marginal memory usage on the host node,
-// records results (density and memory) to BigQuery, and prints the BENCHMARK SUMMARY.
-//
-// Memory calculation: We read the logs of the background mem-monitor pod. We extract
-// the MemTotal and MemAvailable values at startSec and endSec, and calculate the delta:
-// Marginal Memory = (MemTotal_Peak - MemAvailable_Peak) - (MemTotal_Baseline - MemAvailable_Baseline)
-// This is recorded as the true marginal memory footprint consumed by the sandboxes.
-func recordAndPrintResults(ctx context.Context, t *testing.T, cluster *testcluster.TestCluster, successCount int, marginalMem int64, stopReason string) {
+// recordMetrics records density and marginal memory metrics when at least one
+// pod became healthy. It skips recording when successCount <= 0 so failed runs
+// do not publish 0-density metrics, and computes amortized memory using the
+// pod count at which marginalMem was sampled (memPodCount).
+func recordMetrics(ctx context.Context, successCount int, marginalMem int64, memPodCount int) error {
+	if successCount <= 0 {
+		return nil
+	}
+
 	recorder, err := benchmetric.GetRecorder(ctx)
 	if err != nil {
-		t.Fatalf("Failed to get recorder: %v", err)
+		return fmt.Errorf("getting recorder: %w", err)
 	}
 
 	// Record metrics: Max Density (success count) to BigQuery.
-	err = recorder.Record(ctx, "OpenClawMaxDensity",
+	if err := recorder.Record(ctx, "OpenClawMaxDensity",
 		benchmetric.Count(uint64(successCount), "max-healthy-pods"),
-	)
-	if err != nil {
-		t.Fatalf("Failed to record metrics: %v", err)
+	); err != nil {
+		return fmt.Errorf("recording density metric: %w", err)
 	}
 
-	if successCount > 0 && marginalMem > 0 {
-		avgMem := float64(marginalMem) / float64(successCount)
-
-		t.Logf("Marginal Memory Used:      %d bytes (%.3f GiB)", marginalMem, float64(marginalMem)/(1024*1024*1024))
-		t.Logf("Amortized Marginal Memory per pod: %.0f bytes (%.3f GiB)", avgMem, avgMem/(1024*1024*1024))
-
+	if marginalMem > 0 && memPodCount > 0 {
+		avgMem := float64(marginalMem) / float64(memPodCount)
 		// Record memory metrics to BigQuery.
-		// Metric name is 'marginal-memory-B' and 'marginal-memory-per-pod-B'
-		err = recorder.Record(ctx, "OpenClawMaxDensityMem",
+		// Metric names are 'marginal-memory-B' and 'marginal-memory-per-pod-B'.
+		if err := recorder.Record(ctx, "OpenClawMaxDensityMem",
 			benchmetric.SpecificBytes(float64(marginalMem), "marginal-memory"),
 			benchmetric.SpecificBytes(avgMem, "marginal-memory-per-pod"),
-		)
-		if err != nil {
-			t.Fatalf("Failed to record memory metrics: %v", err)
+		); err != nil {
+			return fmt.Errorf("recording memory metrics: %w", err)
 		}
 	}
+	return nil
+}
 
-	// Print nicely formatted summary
+// validateBenchmarkDensity returns an error if the benchmark hit the overall
+// duration limit before reaching capacity or achieved 0 healthy pods.
+func validateBenchmarkDensity(successCount int, stopReason string) error {
+	if stopReason == "benchmark-timeout" {
+		return fmt.Errorf("OpenClaw benchmark hit the %v duration limit before reaching capacity (healthy pods: %d)", maxBenchmarkDuration, successCount)
+	}
+	if successCount <= 0 {
+		return fmt.Errorf("OpenClaw benchmark achieved 0 healthy pods (stop reason: %s)", stopReason)
+	}
+	return nil
+}
+
+// recordAndPrintResults prints the BENCHMARK SUMMARY, records density and
+// marginal memory metrics to BigQuery for completed measurements, and fails the
+// test if 0 pods became healthy or the run hit the overall duration limit.
+func recordAndPrintResults(ctx context.Context, t *testing.T, cluster *testcluster.TestCluster, successCount int, marginalMem int64, memPodCount int, stopReason string) {
+	// Print nicely formatted summary before metric upload so results remain
+	// visible even if recording fails.
 	t.Logf("==================================================")
 	t.Logf("  BENCHMARK SUMMARY")
 	t.Logf("==================================================")
@@ -799,15 +1012,26 @@ func recordAndPrintResults(ctx context.Context, t *testing.T, cluster *testclust
 	t.Logf("  Max Density:            %d pods", successCount)
 	t.Logf("  Stop Reason:            %s", stopReason)
 	if successCount > 0 {
-		if marginalMem > 0 {
-			avgMem := float64(marginalMem) / float64(successCount)
-			t.Logf("  Marginal Memory Used:        %d bytes (%.3f GiB)", marginalMem, float64(marginalMem)/(1024*1024*1024))
+		if marginalMem > 0 && memPodCount > 0 {
+			avgMem := float64(marginalMem) / float64(memPodCount)
+			if memPodCount != successCount {
+				t.Logf("  Marginal Memory Used (at %d pods): %d bytes (%.3f GiB)", memPodCount, marginalMem, float64(marginalMem)/(1024*1024*1024))
+			} else {
+				t.Logf("  Marginal Memory Used:        %d bytes (%.3f GiB)", marginalMem, float64(marginalMem)/(1024*1024*1024))
+			}
 			t.Logf("  Amortized Marginal Memory:   %.0f bytes (%.3f GiB)", avgMem, avgMem/(1024*1024*1024))
 		} else {
 			t.Logf("  Memory Usage:            N/A (metrics missing)")
 		}
 	}
 	t.Logf("==================================================")
+
+	if err := validateBenchmarkDensity(successCount, stopReason); err != nil {
+		t.Fatalf("%v", err)
+	}
+	if err := recordMetrics(ctx, successCount, marginalMem, memPodCount); err != nil {
+		t.Fatalf("Failed to record metrics: %v", err)
+	}
 }
 
 // startMemoryMonitor provisions a persistent unsandboxed pod on the test nodepool
@@ -865,16 +1089,35 @@ func startMemoryMonitor(ctx context.Context, cluster *testcluster.TestCluster, n
 	return pod, nil
 }
 
-// getMarginalMemory reads the logs of the background monitor pod, extracts the
-// MemAvailable values at startSec and endSec, and calculates the delta in bytes,
-// along with current available and total host memory in bytes.
-func getMarginalMemory(ctx context.Context, cluster *testcluster.TestCluster, monitorPod *v13.Pod, startSec, endSec int64) (int64, int64, int64, error) {
+// memorySample is a host memory reading from the memory monitor.
+type memorySample struct {
+	// marginal is the memory used since the baseline in bytes, or 0 if usage
+	// dropped.
+	marginal int64
+	// available is MemAvailable in bytes.
+	available int64
+	// total is MemTotal in bytes.
+	total int64
+	// timestamp is the Unix time of the monitor line that the sample is from.
+	timestamp int64
+}
+
+// getMarginalMemory reads the logs of the background monitor pod and returns
+// the result of parseMarginalMemory.
+func getMarginalMemory(ctx context.Context, cluster *testcluster.TestCluster, monitorPod *v13.Pod, startSec, afterSec, endSec int64) (memorySample, error) {
 	logs, err := cluster.ReadPodLogs(ctx, monitorPod)
 	if err != nil {
-		return 0, 0, 0, err
+		return memorySample{}, err
 	}
+	return parseMarginalMemory(logs, startSec, afterSec, endSec)
+}
 
-	var startAvail, endAvail, endTotal int64
+// parseMarginalMemory returns the last memory monitor sample at or before
+// endSec, with its marginal memory relative to the first sample at or after
+// startSec. It returns an error if that sample is not newer than afterSec,
+// for example because the monitor stopped.
+func parseMarginalMemory(logs string, startSec, afterSec, endSec int64) (memorySample, error) {
+	var startAvail, endAvail, endTotal, endTime int64
 	var startFound, endFound bool
 
 	// Parse log lines: "timestamp:total:available"
@@ -905,12 +1148,16 @@ func getMarginalMemory(ctx context.Context, cluster *testcluster.TestCluster, mo
 		if ts <= endSec {
 			endAvail = avail
 			endTotal = total
+			endTime = ts
 			endFound = true
 		}
 	}
 
 	if !startFound || !endFound {
-		return 0, 0, 0, fmt.Errorf("failed to find start or end memory samples in monitor logs")
+		return memorySample{}, fmt.Errorf("failed to find start or end memory samples in monitor logs")
+	}
+	if endTime <= afterSec {
+		return memorySample{}, fmt.Errorf("no memory sample after %d (latest at %d)", afterSec, endTime)
 	}
 
 	// Return values in bytes (meminfo values are in KB)
@@ -918,7 +1165,12 @@ func getMarginalMemory(ctx context.Context, cluster *testcluster.TestCluster, mo
 	if usedKb < 0 {
 		usedKb = 0 // Guard against noise
 	}
-	return usedKb * 1024, endAvail * 1024, endTotal * 1024, nil
+	return memorySample{
+		marginal:  usedKb * 1024,
+		available: endAvail * 1024,
+		total:     endTotal * 1024,
+		timestamp: endTime,
+	}, nil
 }
 
 func newOpenClawPod(namespace *testcluster.Namespace, name, image, hostname, subdomain string) *v13.Pod {
@@ -937,12 +1189,12 @@ func newOpenClawPod(namespace *testcluster.Namespace, name, image, hostname, sub
 			Subdomain: subdomain,
 			Containers: []v13.Container{
 				{
-					Name:    "gateway",
+					Name:    gatewayContainerName,
 					Image:   image,
 					Command: []string{"node", "/app/dist/index.js", "gateway", "run"},
 					Ports: []v13.ContainerPort{
 						{
-							Name:          "gateway",
+							Name:          gatewayContainerName,
 							ContainerPort: openclawPort,
 						},
 					},
@@ -1023,10 +1275,10 @@ func newOpenClawService(namespace *testcluster.Namespace, name string, headless 
 		Selector: map[string]string{"app": "openclaw-benchmark"},
 		Ports: []v13.ServicePort{
 			{
-				Name:       "gateway",
+				Name:       gatewayContainerName,
 				Protocol:   v13.ProtocolTCP,
 				Port:       openclawPort,
-				TargetPort: intstr.FromInt(openclawPort),
+				TargetPort: intstr.IntOrString{Type: intstr.Int, IntVal: openclawPort},
 			},
 		},
 	}
