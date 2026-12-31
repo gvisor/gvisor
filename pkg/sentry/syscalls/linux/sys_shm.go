@@ -77,6 +77,9 @@ func Shmat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 	if err != nil {
 		return 0, nil, err
 	}
+	if opts.Fixed && !addr.IsPageAligned() {
+		return 0, nil, linuxerr.EINVAL
+	}
 	addr, err = t.MemoryManager().MMap(t, opts)
 	return uintptr(addr), nil, err
 }

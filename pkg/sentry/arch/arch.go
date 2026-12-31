@@ -324,6 +324,14 @@ func (m *MmapLayout) Valid() bool {
 	return true
 }
 
+// TaskSize returns the guest's TASK_SIZE: the architectural size of the user
+// address space, which is independent of the host's (linux.TaskSize). A
+// platform may reserve address space below it; MmapLayout.MaxAddr is the
+// highest mappable address.
+func TaskSize() hostarch.Addr {
+	return maxAddr64
+}
+
 // SyscallArgument is an argument supplied to a syscall implementation. The
 // methods used to access the arguments are named after the ***C type name*** and
 // they convert to the closest Go type available. For example, Int() refers to a

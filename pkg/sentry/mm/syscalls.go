@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/rand"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
@@ -105,6 +106,10 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 		// MAP_FIXED requires addr to be page-aligned; non-fixed mappings
 		// don't.
 		if opts.Fixed {
+			// Linux checks the range against TASK_SIZE before the alignment.
+			if end, ok := opts.Addr.AddLength(opts.Length); !ok || end > arch.TaskSize() {
+				return 0, linuxerr.ENOMEM
+			}
 			return 0, linuxerr.EINVAL
 		}
 		opts.Addr = opts.Addr.RoundDown()
