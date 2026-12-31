@@ -340,7 +340,8 @@ INSTANTIATE_TEST_SUITE_P(All, ProcPidUidGidMapTest,
 TEST(ProcSelfSetgroupsTest, ExistsAndInheritsParentState) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
   auto parent_setgroups = GetContents("/proc/self/setgroups");
-  SKIP_IF(parent_setgroups.error().errno_value() == ENOENT);
+  SKIP_IF(!parent_setgroups.ok() &&
+          parent_setgroups.error().errno_value() == ENOENT);
   std::string expected = ASSERT_NO_ERRNO_AND_VALUE(parent_setgroups);
   EXPECT_THAT(InNewUserNamespace([&] {
                 int fd = open("/proc/self/setgroups", O_RDONLY);

@@ -369,15 +369,15 @@ INSTANTIATE_TEST_SUITE_P(
 // checks that it exits with the given code.
 class WaitSpecificChildTest
     : public ::testing::TestWithParam<
-          std::tuple<int, std::function<PosixError(pid_t, int, int)>>> {
+          std::tuple<int, std::function<PosixErrorOr<void>(pid_t, int, int)>>> {
  protected:
   int Sysno() { return std::get<0>(GetParam()); }
 
-  PosixError WaitForWithOptions(pid_t pid, int options, int code) {
+  PosixErrorOr<void> WaitForWithOptions(pid_t pid, int options, int code) {
     return std::get<1>(GetParam())(pid, options, code);
   }
 
-  PosixError WaitFor(pid_t pid, int code) {
+  PosixErrorOr<void> WaitFor(pid_t pid, int code) {
     return std::get<1>(GetParam())(pid, 0, code);
   }
 };
@@ -697,7 +697,7 @@ TEST_P(WaitSpecificChildTest, AfterChildExecve) {
   EXPECT_NO_ERRNO(WaitFor(child, 0));
 }
 
-PosixError CheckWait4(pid_t pid, int options, int code) {
+PosixErrorOr<void> CheckWait4(pid_t pid, int options, int code) {
   int status;
   auto const rv = Wait4(pid, &status, options, nullptr);
   MaybeSave();
@@ -714,7 +714,7 @@ PosixError CheckWait4(pid_t pid, int options, int code) {
   return NoError();
 };
 
-PosixError CheckWaitid(pid_t pid, int options, int code) {
+PosixErrorOr<void> CheckWaitid(pid_t pid, int options, int code) {
   siginfo_t si;
   auto const rv = Waitid(P_PID, pid, &si, options | WEXITED);
   MaybeSave();

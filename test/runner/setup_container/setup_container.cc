@@ -44,7 +44,7 @@ namespace testing {
 // EnableAtime preserves the test's host filesystem while providing the atime
 // semantics needed by timestamp tests. This must run before creating a user
 // namespace, which locks inherited noatime flags.
-PosixError EnableAtime() {
+PosixErrorOr<void> EnableAtime() {
   const char* tmpdir = getenv("TEST_TMPDIR");
   if (tmpdir == nullptr || *tmpdir == '\0') {
     return PosixError(EINVAL, "--require-atime requires TEST_TMPDIR");
@@ -96,7 +96,7 @@ PosixError EnableAtime() {
 
 // Bazel appends --test_arg values after the rule's args. The runner parses
 // flags up to its first positional argument, so pass the test binary last.
-PosixError RunSyscallTest(int argc, char** argv) {
+PosixErrorOr<void> RunSyscallTest(int argc, char** argv) {
   if (argc < 2) {
     return PosixError(EINVAL, "missing syscall test or runner");
   }
@@ -133,7 +133,7 @@ PosixError RunSyscallTest(int argc, char** argv) {
 }
 
 // SetupContainer sets up the networking settings in the current container.
-PosixError SetupContainer() {
+PosixErrorOr<void> SetupContainer() {
   const PosixErrorOr<bool> have_net_admin = HaveCapability(CAP_NET_ADMIN);
   if (!have_net_admin.ok()) {
     std::cerr << "Cannot determine if we have CAP_NET_ADMIN." << std::endl;
@@ -204,7 +204,7 @@ int main(int argc, char* argv[], char* envp[]) {
     // If the host denies writes, preserve the tests' large-range skip.
     const auto err =
         SetContents("/proc/sys/net/ipv4/ip_local_port_range", "32768 32818");
-    if (!err.ok() && err.errno_value() != EACCES) {
+    if (!err.ok() && err.error().errno_value() != EACCES) {
       std::cerr << "Cannot prepare test network: " << err << std::endl;
       return 1;
     }

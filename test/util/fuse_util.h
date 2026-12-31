@@ -28,9 +28,9 @@ namespace testing {
 
 // Writes a reply to the FUSE request with the given unique ID to the FUSE
 // device fd. error is 0 or a negated errno to return to the requester.
-PosixError FuseWriteReply(int fd, uint64_t unique,
-                          const void* payload = nullptr, size_t size = 0,
-                          int error = 0);
+PosixErrorOr<void> FuseWriteReply(int fd, uint64_t unique,
+                                  const void* payload = nullptr,
+                                  size_t size = 0, int error = 0);
 
 // As FuseWriteReply, but fails the test if the reply can't be written.
 void FuseRespond(int fd, uint64_t unique, const void* payload = nullptr,

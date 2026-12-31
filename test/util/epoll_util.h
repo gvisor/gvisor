@@ -27,8 +27,8 @@ PosixErrorOr<FileDescriptor> NewEpollFD(int size = 1);
 // Registers `target_fd` with the epoll instance represented by `epoll_fd` for
 // the epoll events `events`. Events on `target_fd` will be indicated by setting
 // data.u64 to `data` in the returned epoll_event.
-PosixError RegisterEpollFD(int epoll_fd, int target_fd, int events,
-                           uint64_t data);
+PosixErrorOr<void> RegisterEpollFD(int epoll_fd, int target_fd, int events,
+                                   uint64_t data);
 
 }  // namespace testing
 }  // namespace gvisor

@@ -45,12 +45,13 @@ PosixErrorOr<FileDescriptor> NetlinkBoundSocket(int protocol,
 PosixErrorOr<uint32_t> NetlinkPortID(int fd);
 
 // Send the passed request.
-PosixError NetlinkRequest(const FileDescriptor& fd, void* request, size_t len);
+PosixErrorOr<void> NetlinkRequest(const FileDescriptor& fd, void* request,
+                                  size_t len);
 
 // Send the passed request and call fn on all response netlink messages.
 //
 // To be used on requests with NLM_F_MULTI responses.
-PosixError NetlinkRequestResponse(
+PosixErrorOr<void> NetlinkRequestResponse(
     const FileDescriptor& fd, void* request, size_t len,
     const std::function<void(const struct nlmsghdr* hdr)>& fn,
     bool expect_nlmsgerr);
@@ -58,7 +59,7 @@ PosixError NetlinkRequestResponse(
 // Call fn on all response netlink messages.
 //
 // To be used on requests with NLM_F_MULTI responses.
-PosixError NetlinkResponse(
+PosixErrorOr<void> NetlinkResponse(
     const FileDescriptor& fd,
     const std::function<void(const struct nlmsghdr* hdr)>& fn,
     bool expect_nlmsgerr);
@@ -66,13 +67,14 @@ PosixError NetlinkResponse(
 // Send the passed request and call fn on all response netlink messages.
 //
 // To be used on requests without NLM_F_MULTI responses.
-PosixError NetlinkRequestResponseSingle(
+PosixErrorOr<void> NetlinkRequestResponseSingle(
     const FileDescriptor& fd, void* request, size_t len,
     const std::function<void(const struct nlmsghdr* hdr)>& fn);
 
 // Send the passed request then expect and return an ack or error.
-PosixError NetlinkRequestAckOrError(const FileDescriptor& fd, uint32_t seq,
-                                    void* request, size_t len);
+PosixErrorOr<void> NetlinkRequestAckOrError(const FileDescriptor& fd,
+                                            uint32_t seq, void* request,
+                                            size_t len);
 
 // Find rtnetlink attribute in message.
 const struct rtattr* FindRtAttr(const struct nlmsghdr* hdr,

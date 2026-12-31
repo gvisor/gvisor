@@ -3797,7 +3797,7 @@ TEST(MountTest, MountNamespaceSlavesNewUserNamespace) {
               IsPosixErrorOkAndHolds(0));
 
   // Check that the test mount is still here.
-  EXPECT_EQ(Open(file2_path, O_RDWR).error().errno_value(), ENOENT);
+  EXPECT_THAT(Open(file2_path, O_RDWR), PosixErrorIs(ENOENT));
   EXPECT_THAT(umount2(child_dir.path().c_str(), MNT_DETACH), SyscallSucceeds());
 }
 

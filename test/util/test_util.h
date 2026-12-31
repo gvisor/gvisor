@@ -176,8 +176,10 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <ostream>
 #include <string>
 #include <thread>  // NOLINT: using std::thread::hardware_concurrency().
 #include <type_traits>
@@ -350,6 +352,19 @@ class ElementOfMatcher {
   Container const container_;
 };
 
+// Streams the number and the text of an errno value, which is 0 if a call
+// returned -1 without an error. A listener that needs no explanation does not
+// stream it, so a match does not pay for the text.
+struct ErrnoDescription {
+  int value;
+
+  friend std::ostream& operator<<(std::ostream& os,
+                                  const ErrnoDescription& description) {
+    return os << description.value << " (" << strerror(description.value)
+              << ")";
+  }
+};
+
 template <typename E>
 class SyscallSuccessMatcher {
  public:
@@ -381,7 +396,7 @@ class SyscallSuccessMatcher {
         T const& rv,
         ::testing::MatchResultListener* const listener) const override {
       if (rv == static_cast<decltype(rv)>(-1) && errno != 0) {
-        *listener << "with errno " << PosixError(errno);
+        *listener << "with errno " << ErrnoDescription{errno};
         return false;
       }
       bool match = matcher_.MatchAndExplain(rv, listener);
@@ -449,7 +464,7 @@ class SyscallFailureMatcher {
       return false;
     }
     int actual_errno = errno;
-    *listener << "with errno " << PosixError(actual_errno);
+    *listener << "with errno " << ErrnoDescription{actual_errno};
     bool match = errno_matcher_.MatchAndExplain(actual_errno, listener);
     if (match) {
       MaybeSave();
@@ -482,11 +497,11 @@ class SpecificErrnoMatcher : public ::testing::MatcherInterface<int> {
   }
 
   void DescribeTo(::std::ostream* const os) const override {
-    *os << PosixError(expected_);
+    *os << ErrnoDescription{expected_};
   }
 
   void DescribeNegationTo(::std::ostream* const os) const override {
-    *os << "not " << PosixError(expected_);
+    *os << "not " << ErrnoDescription{expected_};
   }
 
  private:

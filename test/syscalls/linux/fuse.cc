@@ -1920,7 +1920,7 @@ void ReplyGetattr(int fd, uint64_t unique) {
 
 // Sends an error reply with the given unique ID, which may refer to an
 // ordinary request or to a FUSE_INTERRUPT request.
-PosixError ReplyError(int fd, uint64_t unique, int err) {
+PosixErrorOr<void> ReplyError(int fd, uint64_t unique, int err) {
   fuse_out_header out_hdr = {};
   out_hdr.len = sizeof(out_hdr);
   out_hdr.error = -err;
