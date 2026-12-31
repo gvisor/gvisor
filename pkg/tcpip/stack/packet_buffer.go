@@ -762,13 +762,7 @@ func (d PacketData) TrimFront(count int) {
 		d.pk.buf.Truncate(int64(offset))
 		return
 	}
-	var headers buffer.Buffer
-	d.pk.buf.SubApply(0, offset, func(v *buffer.View) {
-		headers.Append(v.Clone())
-	})
-	d.pk.buf.TrimFront(int64(offset + count))
-	headers.Merge(&d.pk.buf)
-	d.pk.buf = headers
+	d.pk.buf.Remove(int64(offset), int64(count))
 }
 
 // Size returns the number of bytes in the data payload of the packet.
