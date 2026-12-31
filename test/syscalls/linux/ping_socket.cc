@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/icmp6.h>
 #include <netinet/in.h>
@@ -370,6 +371,42 @@ TEST(PingSocket, ReceiveIPPacketInfo) {
             ASSERT_NO_ERRNO_AND_VALUE(GetLoopbackIndex()));
   EXPECT_EQ(ntohl(received_pktinfo.ipi_spec_dst.s_addr), INADDR_ANY);
   EXPECT_EQ(ntohl(received_pktinfo.ipi_addr.s_addr), INADDR_LOOPBACK);
+}
+
+// ICMPv6 sockets cannot send to IPv4 destinations, even when the address is
+// written as an IPv4-mapped IPv6 address.
+TEST(PingSocket, ICMPv6SendToIPv4MappedFails) {
+  for (const bool bound : {false, true}) {
+    SCOPED_TRACE(bound ? "bound" : "unbound");
+    PosixErrorOr<FileDescriptor> result =
+        Socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+    if (!result.ok()) {
+      int errno_value = result.error().errno_value();
+      ASSERT_EQ(errno_value, EACCES) << strerror(errno_value);
+      GTEST_SKIP() << "ping socket not supported";
+    }
+    FileDescriptor& ping = result.ValueOrDie();
+
+    if (bound) {
+      const sockaddr_in6 kLocal = {
+          .sin6_family = AF_INET6,
+          .sin6_addr = in6addr_loopback,
+      };
+      ASSERT_THAT(bind(ping.get(), reinterpret_cast<const sockaddr*>(&kLocal),
+                       sizeof(kLocal)),
+                  SyscallSucceeds());
+    }
+
+    sockaddr_in6 remote = {.sin6_family = AF_INET6};
+    ASSERT_EQ(inet_pton(AF_INET6, "::ffff:127.0.0.1", &remote.sin6_addr), 1);
+    constexpr icmp6_hdr kSendIcmp = {
+        .icmp6_type = ICMP6_ECHO_REQUEST,
+    };
+    EXPECT_THAT(
+        sendto(ping.get(), &kSendIcmp, sizeof(kSendIcmp), 0,
+               reinterpret_cast<const sockaddr*>(&remote), sizeof(remote)),
+        SyscallFailsWithErrno(EINVAL));
+  }
 }
 
 TEST(PingSocket, ReceiveIPv6PktInfo) {

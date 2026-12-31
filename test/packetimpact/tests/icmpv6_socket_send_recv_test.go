@@ -99,15 +99,6 @@ func (test *icmpV6Test) Send(t *testing.T, dut testbench.DUT, bindTo, sendTo net
 
 	if sendTo.Is4() {
 		wantErrno = unix.EINVAL
-
-		// TODO(gvisor.dev/issue/5966): Remove this if statement once ICMPv6 sockets
-		// return EINVAL after calling sendto with an IPv4 address.
-		if dut.Uname.IsGvisor() || dut.Uname.IsFuchsia() {
-			wantErrno = unix.ENETUNREACH
-			if bindTo != dut.Net.RemoteIPv6 && (bindToDevice || isInTestSubnetV4(dut, sendTo)) {
-				wantErrno = unix.Errno(0)
-			}
-		}
 	}
 
 	env := test.setup(t, dut, bindTo, sendTo, bindToDevice)

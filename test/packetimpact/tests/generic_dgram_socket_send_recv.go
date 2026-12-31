@@ -133,7 +133,3 @@ func isBroadcastOrMulticast(dut testbench.DUT, ip netip.Addr) bool {
 func isRemoteAddr(dut testbench.DUT, ip netip.Addr) bool {
 	return ip == dut.Net.RemoteIPv4 || ip == dut.Net.RemoteIPv6
 }
-
-func isInTestSubnetV4(dut testbench.DUT, ip netip.Addr) bool {
-	return netip.PrefixFrom(dut.Net.LocalIPv4, dut.Net.IPv4PrefixLength).Contains(ip)
-}

@@ -313,6 +313,12 @@ func (e *endpoint) prepareForWrite(opts tcpip.WriteOptions) (network.WriteContex
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
+	// Unlike UDP, ICMPv6 sockets can't send to IPv4 destinations, including
+	// IPv4-mapped IPv6 addresses. Linux returns EINVAL.
+	if to := opts.To; to != nil && e.net.NetProto() == header.IPv6ProtocolNumber && (to.Addr.Is4() || header.IsV4MappedAddress(to.Addr)) {
+		return network.WriteContext{}, 0, &tcpip.ErrInvalidEndpointState{}
+	}
+
 	// Prepare for write.
 	for {
 		retry, err := e.prepareForWriteInner(opts.To)
