@@ -15,6 +15,7 @@
 package tcp
 
 import (
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -623,6 +624,37 @@ func TestRACKPTODuration(t *testing.T) {
 			clock.Advance(time.Nanosecond)
 			if expirations != 1 {
 				t.Fatalf("probe expirations at PTO = %d, want 1", expirations)
+			}
+		})
+	}
+}
+
+// BenchmarkWalkSACK measures walkSACK on an ACK with three SACK blocks at the
+// top of the flight, as during a recovery.
+func BenchmarkWalkSACK(b *testing.B) {
+	for _, inFlight := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("inFlight=%d", inFlight), func(b *testing.B) {
+			clock := faketime.NewManualClock()
+			ctx := newRACKTestContext(clock, 0)
+			defer ctx.cleanup()
+			ctx.snd.ep.mu.Lock()
+			defer ctx.snd.ep.mu.Unlock()
+			ctx.snd.MaxPayloadSize = 1
+			for i := 0; i < inFlight; i++ {
+				ctx.addSegment(seqnum.Value(i), clock.NowMonotonic())
+			}
+			ctx.snd.SndNxt = seqnum.Value(inFlight)
+
+			top := seqnum.Value(inFlight)
+			ack := &segment{}
+			ack.parsedOptions.SACKBlocks = []header.SACKBlock{
+				{Start: top - 2, End: top - 1},
+				{Start: top - 4, End: top - 3},
+				{Start: top - 6, End: top - 5},
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ctx.snd.walkSACK(ack, false)
 			}
 		})
 	}
