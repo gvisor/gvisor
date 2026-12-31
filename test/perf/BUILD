@@ -77,6 +77,11 @@ syscall_test(
 )
 
 syscall_test(
+    perf = True,
+    test = "//test/perf/linux:membarrier_benchmark",
+)
+
+syscall_test(
     size = "large",
     add_overlay = True,
     perf = True,

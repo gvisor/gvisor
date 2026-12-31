@@ -327,6 +327,20 @@ cc_binary(
 )
 
 cc_binary(
+    name = "membarrier_benchmark",
+    testonly = 1,
+    srcs = [
+        "membarrier_benchmark.cc",
+    ],
+    deps = select_gtest() + [
+        gbenchmark,
+        "//test/util:logging",
+        "//test/util:test_main",
+        "//test/util:thread_util",
+    ],
+)
+
+cc_binary(
     name = "signal_benchmark",
     testonly = 1,
     srcs = [
