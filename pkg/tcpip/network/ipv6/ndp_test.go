@@ -1393,3 +1393,172 @@ func TestCheckDuplicateAddress(t *testing.T) {
 		t.Errorf("got unexpected packet = %#v", p)
 	}
 }
+
+func TestNDPRejectNonUnicastLinkLayerAddress(t *testing.T) {
+	const nicID = 1
+
+	invalidMACs := []struct {
+		name string
+		mac  tcpip.LinkAddress
+	}{
+		{name: "Broadcast", mac: header.EthernetBroadcastAddress},
+		{name: "Multicast", mac: tcpip.LinkAddress("\x33\x33\x00\x00\x00\x01")},
+		{name: "Unspecified", mac: header.UnspecifiedEthernetAddress},
+	}
+
+	cases := []struct {
+		name          string
+		forwarding    bool
+		addAddr       bool
+		primeNeighbor bool
+		dst           netip.Addr
+		icmpType      header.ICMPv6Type
+		minSize       int
+		build         func(pkt header.ICMPv6, mac tcpip.LinkAddress)
+	}{
+		{
+			name:     "NeighborSolicit",
+			addAddr:  true,
+			dst:      lladdr0,
+			icmpType: header.ICMPv6NeighborSolicit,
+			minSize:  header.ICMPv6NeighborSolicitMinimumSize,
+			build: func(pkt header.ICMPv6, mac tcpip.LinkAddress) {
+				ns := header.NDPNeighborSolicit(pkt.MessageBody())
+				ns.SetTargetAddress(lladdr0)
+				ns.Options().Serialize(header.NDPOptionsSerializer{
+					header.NDPSourceLinkLayerAddressOption(mac),
+				})
+			},
+		},
+		{
+			name:          "NeighborAdvert",
+			addAddr:       true,
+			primeNeighbor: true,
+			dst:           lladdr0,
+			icmpType:      header.ICMPv6NeighborAdvert,
+			minSize:       header.ICMPv6NeighborAdvertMinimumSize,
+			build: func(pkt header.ICMPv6, mac tcpip.LinkAddress) {
+				na := header.NDPNeighborAdvert(pkt.MessageBody())
+				na.SetSolicitedFlag(true)
+				na.SetOverrideFlag(true)
+				na.SetTargetAddress(lladdr1)
+				na.Options().Serialize(header.NDPOptionsSerializer{
+					header.NDPTargetLinkLayerAddressOption(mac),
+				})
+			},
+		},
+		{
+			name:       "RouterSolicit",
+			forwarding: true,
+			addAddr:    true,
+			dst:        lladdr0,
+			icmpType:   header.ICMPv6RouterSolicit,
+			minSize:    header.ICMPv6HeaderSize + header.NDPRSMinimumSize,
+			build: func(pkt header.ICMPv6, mac tcpip.LinkAddress) {
+				rs := header.NDPRouterSolicit(pkt.MessageBody())
+				rs.Options().Serialize(header.NDPOptionsSerializer{
+					header.NDPSourceLinkLayerAddressOption(mac),
+				})
+			},
+		},
+		{
+			name:     "RouterAdvert",
+			dst:      header.IPv6AllNodesMulticastAddress,
+			icmpType: header.ICMPv6RouterAdvert,
+			minSize:  header.ICMPv6HeaderSize + header.NDPRAMinimumSize,
+			build: func(pkt header.ICMPv6, mac tcpip.LinkAddress) {
+				ra := header.NDPRouterAdvert(pkt.MessageBody())
+				ra.Options().Serialize(header.NDPOptionsSerializer{
+					header.NDPSourceLinkLayerAddressOption(mac),
+				})
+			},
+		},
+	}
+
+	optLen := (header.NDPOptionsSerializer{header.NDPSourceLinkLayerAddressOption(linkAddr0)}).Length()
+
+	for _, tc := range cases {
+		for _, macTest := range invalidMACs {
+			t.Run(tc.name+"_"+macTest.name, func(t *testing.T) {
+				c := newTestContext()
+				defer c.cleanup()
+				if tc.forwarding {
+					if err := c.s.SetForwardingDefaultAndAllNICs(ProtocolNumber, true); err != nil {
+						t.Fatalf("SetForwardingDefaultAndAllNICs(%d, true): %s", ProtocolNumber, err)
+					}
+				}
+
+				e := channel.New(1, header.IPv6MinimumMTU, linkAddr0)
+				defer e.Close()
+				e.LinkEPCapabilities |= stack.CapabilityResolutionRequired
+				if err := c.s.CreateNIC(nicID, e); err != nil {
+					t.Fatalf("CreateNIC(%d, _) = %s", nicID, err)
+				}
+				if tc.addAddr {
+					protocolAddr := tcpip.ProtocolAddress{
+						Protocol:          ProtocolNumber,
+						AddressWithPrefix: tcpip.FullPrefix(lladdr0),
+					}
+					if err := c.s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+						t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
+					}
+				}
+				if tc.primeNeighbor {
+					if err := c.s.GetLinkAddress(nicID, lladdr1, lladdr0, ProtocolNumber, nil); err == nil {
+						t.Fatalf("expected ErrWouldBlock from GetLinkAddress")
+					} else if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+						t.Fatalf("got GetLinkAddress = %s, want ErrWouldBlock", err)
+					}
+					c.clock.RunImmediatelyScheduledJobs()
+					if req := e.Read(); req != nil {
+						req.DecRef()
+					}
+				}
+
+				icmpSize := tc.minSize + optLen
+				hdr := prependable.New(header.IPv6MinimumSize + icmpSize)
+				pkt := header.ICMPv6(hdr.Prepend(icmpSize))
+				pkt.SetType(tc.icmpType)
+				tc.build(pkt, macTest.mac)
+				pkt.SetChecksum(header.ICMPv6Checksum(header.ICMPv6ChecksumParams{
+					Header: pkt,
+					Src:    lladdr1,
+					Dst:    tc.dst,
+				}))
+				payloadLength := hdr.UsedLength()
+				ip := header.IPv6(hdr.Prepend(header.IPv6MinimumSize))
+				ip.Encode(&header.IPv6Fields{
+					PayloadLength:     uint16(payloadLength),
+					TransportProtocol: header.ICMPv6ProtocolNumber,
+					HopLimit:          header.NDPHopLimit,
+					SrcAddr:           lladdr1,
+					DstAddr:           tc.dst,
+				})
+				pktBuf := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					Payload: buffer.MakeWithData(hdr.View()),
+				})
+				e.InjectInbound(ProtocolNumber, pktBuf)
+				pktBuf.DecRef()
+
+				if got := c.s.Stats().ICMP.V6.PacketsReceived.Invalid.Value(); got != 1 {
+					t.Errorf("got invalid = %d, want = 1", got)
+				}
+				if p := e.Read(); p != nil {
+					p.DecRef()
+					t.Fatalf("unexpected packet sent for non-unicast link-layer address")
+				}
+				neighbors, err := c.s.Neighbors(nicID, ProtocolNumber)
+				if err != nil {
+					t.Fatalf("c.s.Neighbors(%d, %d): %s", nicID, ProtocolNumber, err)
+				}
+				if tc.primeNeighbor {
+					if len(neighbors) != 1 || neighbors[0].Addr != lladdr1 || neighbors[0].State != stack.Incomplete || neighbors[0].LinkAddr != "" {
+						t.Fatalf("neighbor entry unexpectedly modified: %#v", neighbors)
+					}
+				} else if len(neighbors) != 0 {
+					t.Fatalf("got neighbors = %#v, want empty", neighbors)
+				}
+			})
+		}
+	}
+}

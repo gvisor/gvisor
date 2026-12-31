@@ -181,7 +181,7 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	}
 
 	h := header.ARP(pkt.NetworkHeader().Slice())
-	if !h.IsValid() {
+	if !h.IsValid() || !header.IsValidUnicastEthernetAddress(tcpip.LinkAddress(h.HardwareAddressSender())) {
 		stats.malformedPacketsReceived.Increment()
 		return
 	}
