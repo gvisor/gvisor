@@ -68,6 +68,10 @@
 #include "test/util/time_util.h"
 #include "test/util/timer_util.h"
 
+#if defined(__x86_64__)
+#include <asm/prctl.h>
+#endif  // defined(__x86_64__)
+
 ABSL_FLAG(bool, ptrace_test_execve_child, false,
           "If true, run the "
           "PtraceExecveTest_Execve_GetRegs_PeekUser_SIGKILL_TraceClone_"
@@ -2435,6 +2439,95 @@ TEST(PtraceTest, ERESTART) {
               SyscallSucceedsWithValue(child_pid));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << " status " << status;
+}
+
+// Expects PTRACE_GETREGS, PTRACE_GETREGSET and PTRACE_PEEKUSER to report fs
+// and gs as 0, and the given gs_base, for the stopped tracee pid.
+void ExpectZeroFSAndGS(pid_t pid, uint64_t gs_base, const char* when) {
+  SCOPED_TRACE(when);
+
+  struct user_regs_struct regs = {};
+  ASSERT_THAT(ptrace(PTRACE_GETREGS, pid, 0, &regs), SyscallSucceeds());
+  EXPECT_EQ(gs_base, regs.gs_base);
+  EXPECT_EQ(0, regs.fs);
+  EXPECT_EQ(0, regs.gs);
+
+  regs = {};
+  struct iovec iov;
+  iov.iov_base = &regs;
+  iov.iov_len = sizeof(regs);
+  ASSERT_THAT(ptrace(PTRACE_GETREGSET, pid, NT_PRSTATUS, &iov),
+              SyscallSucceeds());
+  EXPECT_EQ(sizeof(regs), iov.iov_len);
+  EXPECT_EQ(gs_base, regs.gs_base);
+  EXPECT_EQ(0, regs.fs);
+  EXPECT_EQ(0, regs.gs);
+
+  EXPECT_THAT(
+      ptrace(PTRACE_PEEKUSER, pid, offsetof(struct user_regs_struct, fs), 0),
+      SyscallSucceedsWithValue(0));
+  EXPECT_THAT(
+      ptrace(PTRACE_PEEKUSER, pid, offsetof(struct user_regs_struct, gs), 0),
+      SyscallSucceedsWithValue(0));
+}
+
+// The fs and gs selectors are 0 after ARCH_SET_FS and ARCH_SET_GS, whatever
+// the base, and writing the registers back keeps them so.
+TEST(PtraceTest, ZeroFSAndGSSelectors) {
+  for (uint64_t const gs_base : {uint64_t{0}, uint64_t{0x10000},
+                                 uint64_t{0xffffffff}, uint64_t{0x100000000}}) {
+    SCOPED_TRACE(absl::StrCat("gs_base ", gs_base));
+
+    pid_t const child_pid = fork();
+    if (child_pid == 0) {
+      // In child process. x86-64 user code does not use GS, so it is safe to
+      // change its base here. The C library has already set fs_base with
+      // ARCH_SET_FS for TLS.
+      TEST_PCHECK(syscall(SYS_arch_prctl, ARCH_SET_GS, gs_base) == 0);
+
+      // Enable tracing, then raise SIGSTOP and expect our parent to suppress
+      // it.
+      TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+      RaiseSignal(SIGSTOP);
+
+      // Our parent wrote the registers back with PTRACE_POKEUSER and
+      // PTRACE_SETREGS, which must not have changed gs_base.
+      uint64_t got_gs_base = ~gs_base;
+      TEST_PCHECK(syscall(SYS_arch_prctl, ARCH_GET_GS, &got_gs_base) == 0);
+      TEST_CHECK(got_gs_base == gs_base);
+      _exit(0);
+    }
+    // In parent process.
+    ASSERT_THAT(child_pid, SyscallSucceeds());
+
+    // Wait for the child to send itself SIGSTOP and enter
+    // signal-delivery-stop.
+    int status;
+    ASSERT_THAT(waitpid(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    EXPECT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)
+        << " status " << status;
+    ExpectZeroFSAndGS(child_pid, gs_base, "at SIGSTOP");
+
+    // PTRACE_POKEUSER writes back all registers. Write rbx unchanged.
+    struct user_regs_struct regs = {};
+    ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs), SyscallSucceeds());
+    ASSERT_THAT(ptrace(PTRACE_POKEUSER, child_pid,
+                       offsetof(struct user_regs_struct, rbx), regs.rbx),
+                SyscallSucceeds());
+    ExpectZeroFSAndGS(child_pid, gs_base, "after PTRACE_POKEUSER");
+
+    // Write the registers back unchanged with PTRACE_SETREGS.
+    ASSERT_THAT(ptrace(PTRACE_SETREGS, child_pid, 0, &regs), SyscallSucceeds());
+    ExpectZeroFSAndGS(child_pid, gs_base, "after PTRACE_SETREGS");
+
+    // Suppress the SIGSTOP and wait for the child to check gs_base and exit.
+    ASSERT_THAT(ptrace(PTRACE_CONT, child_pid, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(waitpid(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << " status " << status;
+  }
 }
 #endif  // defined(__x86_64__)
 
