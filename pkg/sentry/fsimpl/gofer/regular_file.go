@@ -45,8 +45,11 @@ func (i *inode) isRegularFile() bool {
 type regularFileFD struct {
 	fileDescription
 
-	// off is the file offset. off is protected by mu.
-	mu  sync.Mutex `state:"nosave"`
+	mu sync.Mutex `state:"nosave"`
+
+	// off is the file offset.
+	//
+	// +checklocks:mu
 	off int64
 }
 
@@ -137,35 +140,23 @@ func (fd *regularFileFD) PRead(ctx context.Context, dst usermem.IOSequence, offs
 		return 0, io.EOF
 	}
 
-	var (
-		n       int64
-		readErr error
-	)
+	rw := getDentryReadWriter(ctx, d, offset)
+	defer putDentryReadWriter(rw)
 	if fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0 {
 		// Write dirty cached pages that will be touched by the read back to
 		// the remote file.
 		if err := d.writeback(ctx, offset, dst.NumBytes()); err != nil {
 			return 0, err
 		}
-		rw := getDentryReadWriter(ctx, d, offset)
 		// Require the read to go to the remote file.
 		rw.direct = true
-		n, readErr = dst.CopyOutFrom(ctx, rw)
-		putDentryReadWriter(rw)
-		if d.inode.fs.opts.interop != InteropModeShared {
-			// Compare Linux's mm/filemap.c:do_generic_file_read() => file_accessed().
-			d.touchAtimeLocked(fd.vfsfd.Mount())
-		}
-	} else {
-		rw := getDentryReadWriter(ctx, d, offset)
-		n, readErr = dst.CopyOutFrom(ctx, rw)
-		putDentryReadWriter(rw)
-		if d.inode.fs.opts.interop != InteropModeShared {
-			// Compare Linux's mm/filemap.c:do_generic_file_read() => file_accessed().
-			d.touchAtime(fd.vfsfd.Mount())
-		}
 	}
-	return n, readErr
+	n, err := dst.CopyOutFrom(ctx, rw)
+	if d.inode.fs.opts.interop != InteropModeShared {
+		// Compare Linux's mm/filemap.c:do_generic_file_read() => file_accessed().
+		d.touchAtime(fd.vfsfd.Mount())
+	}
+	return n, err
 }
 
 // Read implements vfs.FileDescriptionImpl.Read.
@@ -474,7 +465,8 @@ func (rw *dentryReadWriter) ReadToBlocks(dsts safemem.BlockSeq) (uint64, error) 
 
 // WriteFromBlocks implements safemem.Writer.WriteFromBlocks.
 //
-// Preconditions: rw.d.inode.metadataMu must be locked.
+// Precondition: rw.d.inode.metadataMu must be locked. This has no annotation,
+// because it is called through safemem.Writer, where checklocks cannot check it.
 func (rw *dentryReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64, error) {
 	if srcs.IsEmpty() {
 		return 0, nil

@@ -63,6 +63,8 @@ type Inotify struct {
 	// Unique identifier for this inotify instance. We don't just reuse the
 	// inotify fd because fds can be duped. These should not be exposed to the
 	// user, since we may aggressively reuse an id on S/R.
+	//
+	// +checklocksignore: The field is immutable.
 	id uint64
 
 	// queue is used to notify interested parties when the inotify instance

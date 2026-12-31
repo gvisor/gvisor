@@ -392,7 +392,9 @@ type bufferedLog struct {
 }
 
 type bufferedEmitter struct {
-	mu     sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	buffer []bufferedLog
 }
 

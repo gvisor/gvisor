@@ -54,9 +54,12 @@ type inode struct {
 	fs *filesystem
 
 	// nodeID is a unique id which identifies the inode between userspace and
-	// the sentry. generation is used to distinguish inodes in case of nodeID
-	// reuse. Both are immutable.
-	nodeID     uint64
+	// the sentry. It is immutable.
+	nodeID uint64
+
+	// generation is used to distinguish inodes in case of nodeID reuse.
+	//
+	// +checklocksignore: The field is immutable.
 	generation uint64
 
 	// landlock locates the Landlock object of this inode in fs.landlock by
@@ -72,19 +75,27 @@ type inode struct {
 	entryTime    ktime.Time
 
 	// attrVersion is the version of the last attribute change.
+	//
+	// +checklocks:attrMu
 	attrVersion atomicbitops.Uint64
 
 	// attrTime is the time at which the attributes become invalid.
+	//
+	// +checklocks:attrMu
 	attrTime ktime.Time
 
 	// link is result of following a symbolic link.
+	//
+	// +checklocks:attrMu
 	link string
 
 	// fh caches the file handle returned by the server from a FUSE_CREATE request
 	// so we don't have to send a separate FUSE_OPEN request.
 	fh fileHandle
 
-	locks   vfs.FileLocks
+	// +checklocksignore: vfs.FileLocks has its own lock.
+	locks vfs.FileLocks
+
 	watches vfs.Watches
 
 	// attrMu protects the attributes of this inode.
@@ -113,8 +124,9 @@ type inode struct {
 	// +checklocks:attrMu
 	blocks atomicbitops.Uint64
 
-	// nlink counts the number of hard links to this inode. It's updated and
-	// accessed used atomic operations but not protected by attrMu.
+	// nlink counts the number of hard links to this inode.
+	//
+	// +checklocks:attrMu
 	nlink atomicbitops.Uint32
 
 	// +checklocks:attrMu

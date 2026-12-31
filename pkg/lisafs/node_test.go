@@ -51,8 +51,13 @@ func TestLookup(t *testing.T) {
 				}
 			}
 			root.childrenMu.Unlock()
-			for _, child := range truth {
+			for name, child := range truth {
 				child.DecRef(nil)
+				root.childrenMu.Lock()
+				if got := root.LookupChildLocked(name); got != nil {
+					t.Errorf("root still has child %q after its final DecRef: %p", name, got)
+				}
+				root.childrenMu.Unlock()
 			}
 		})
 	}

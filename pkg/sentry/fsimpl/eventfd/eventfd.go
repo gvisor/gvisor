@@ -57,6 +57,8 @@ type EventFileDescription struct {
 
 	// semMode specifies whether the event is in "semaphore" mode and is
 	// immutable after construction.
+	//
+	// +checklocksignore: The field is immutable.
 	semMode bool
 
 	// hostfd is the backing host eventfd, or -1 if none is installed.

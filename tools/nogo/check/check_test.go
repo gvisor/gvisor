@@ -184,8 +184,10 @@ func (Value) New() {}
 					if err := i.fastFacts(pkg).Serialize(&factData); err != nil {
 						t.Fatal(err)
 					}
+					i.importsMu.Lock()
 					i.imports = make(map[string]*types.Package)
 					pkg, err = gcexportdata.Read(&typeData, i.fset, i.imports, depPath)
+					i.importsMu.Unlock()
 					if err != nil {
 						t.Fatal(err)
 					}

@@ -58,12 +58,15 @@ var (
 
 type halfClosePipeConn struct {
 	net.Conn
-	r          *io.PipeReader
-	w          *io.PipeWriter
-	mu         sync.Mutex
-	closed     bool
+	r      *io.PipeReader
+	w      *io.PipeWriter
+	mu     sync.Mutex
+	closed bool
+
+	// +checklocks:mu
 	writeClose bool
-	readErr    error
+
+	readErr error
 }
 
 func newHalfClosePipePair() (*halfClosePipeConn, *halfClosePipeConn) {

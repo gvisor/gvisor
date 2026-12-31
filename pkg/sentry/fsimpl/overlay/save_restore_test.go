@@ -324,7 +324,9 @@ func TestCompleteRestoreDirInoCache(t *testing.T) {
 	// so Phase 1's `== d.ino.Load()` guard must preserve dirRecycled's entry.
 	rootD := rootVD.Dentry().Impl().(*dentry)
 	vfsObj.InvalidateDentry(ctx, &dDead.vfsd)
+	rootD.dirMu.Lock()
 	delete(rootD.children, "dirDead")
+	rootD.dirMu.Unlock()
 	fs.releaseDirIno(dDead.dirInoHash)
 	beforeRecycled := statIno("dirRecycled")
 
@@ -395,7 +397,11 @@ func TestLookupAndRestoreMergedDirStatxIno(t *testing.T) {
 			t.Fatalf("CompleteRestore: %v", err)
 		}
 		vd.DecRef(ctx)
-		if _, cached := rootVD.Dentry().Impl().(*dentry).children["merged"]; cached {
+		rootD := rootVD.Dentry().Impl().(*dentry)
+		rootD.dirMu.Lock()
+		_, cached := rootD.children["merged"]
+		rootD.dirMu.Unlock()
+		if cached {
 			t.Fatalf("merged dentry remained cached after DecRef")
 		}
 		statAfter, err := vfsObj.StatAt(ctx, creds, pop, &vfs.StatOptions{Mask: linux.STATX_INO})
@@ -461,7 +467,9 @@ func BenchmarkCompleteRestore(b *testing.B) {
 					mode = linux.S_IFDIR | 0755
 					d.ino.Store(ino)
 					d.dirInoHash = layerDevNoAndIno{layerDevNumber{0, layerFS.devMinor}, ino}
+					fs.dirInoCacheMu.Lock()
 					fs.dirInoCache[d.dirInoHash] = ino
+					fs.dirInoCacheMu.Unlock()
 					numDirs++
 				}
 				d.mode.Store(uint32(mode))
@@ -489,7 +497,10 @@ func BenchmarkCompleteRestore(b *testing.B) {
 				}
 			}
 			b.StopTimer()
-			if got := len(fs.dirInoCache); got != numDirs {
+			fs.dirInoCacheMu.Lock()
+			got := len(fs.dirInoCache)
+			fs.dirInoCacheMu.Unlock()
+			if got != numDirs {
 				b.Fatalf("len(dirInoCache) = %d, want %d distinct live directories", got, numDirs)
 			}
 		})

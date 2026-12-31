@@ -37,6 +37,9 @@ type Pool struct {
 	max uint64
 
 	// Limit is the exclusive upper limit, fixed before publishing the pool.
+	//
+	// +checklocksignore: The field is immutable; Get reads it together with
+	// Start.
 	Limit uint64
 }
 

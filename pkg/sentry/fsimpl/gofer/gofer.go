@@ -168,8 +168,12 @@ type dentryCache struct {
 	mu sync.Mutex `state:"nosave"`
 	// dentries contains all dentries with 0 references. Due to race conditions,
 	// it may also contain dentries with non-zero references.
+	//
+	// +checklocks:mu
 	dentries dentryList
 	// dentriesLen is the number of dentries in dentries.
+	//
+	// +checklocks:mu
 	dentriesLen uint64
 }
 
@@ -243,11 +247,17 @@ type filesystem struct {
 
 	dentryCache *dentryCache
 
-	// syncableDentries contains all non-synthetic dentries. specialFileFDs
-	// contains all open specialFileFDs. These fields are protected by syncMu.
-	syncMu           sync.Mutex `state:"nosave"`
+	syncMu sync.Mutex `state:"nosave"`
+
+	// syncableDentries contains all non-synthetic dentries.
+	//
+	// +checklocks:syncMu
 	syncableDentries dentryList
-	specialFileFDs   specialFDList
+
+	// specialFileFDs contains all open specialFileFDs.
+	//
+	// +checklocks:syncMu
+	specialFileFDs specialFDList
 
 	// devMinorByHostDev maps host device numbers, as encoded by unix.Mkdev,
 	// to minor device numbers assigned to files on those devices. It is only
@@ -988,15 +998,24 @@ type inode struct {
 	//	- size is protected by both metadataMu and dataMu (i.e. both must be
 	//		locked to mutate it; locking either is sufficient to access it).
 	size atomicbitops.Uint64
+
 	// If this inode does not represent a synthetic file, deleted is 0, and
-	// atimeDirty/mtimeDirty are non-zero, atime/mtime may have diverged from the
-	// remote file's timestamps, which should be updated when this inode is
-	// evicted.
+	// atimeDirty is non-zero, atime may have diverged from the remote file's
+	// timestamp, which should be updated when this inode is evicted.
+	//
+	// +checklocks:metadataMu
+	// +checkatomic
 	atimeDirty atomicbitops.Uint32
+
+	// mtimeDirty is like atimeDirty, but for mtime.
+	//
+	// +checklocks:metadataMu
+	// +checkatomic
 	mtimeDirty atomicbitops.Uint32
 
-	// xattrCache caches xattrs when cachedMetadataAuthoritative() is true. It is
-	// protected by metadataMu.
+	// xattrCache caches xattrs when cachedMetadataAuthoritative() is true.
+	//
+	// +checklocks:metadataMu
 	xattrCache xattrCache `state:"nosave"`
 
 	// nlink counts the number of hard links to this inode. It's updated and
@@ -1007,46 +1026,61 @@ type inode struct {
 	mapsMu sync.Mutex `state:"nosave"`
 
 	// If this inode represents a regular file, mappings tracks mappings of
-	// the file into memmap.MappingSpaces. mappings is protected by mapsMu.
+	// the file into memmap.MappingSpaces.
+	//
+	// +checklocks:mapsMu
 	mappings memmap.MappingSet
 
-	//	- If this i represents a regular file or directory, readFD (if not
-	//    -1) is a host FD used for reads by all regularFileFDs/directoryFDs
-	//    representing this inode.
+	// handleMu is the guard of the file descriptors that are shared by all file
+	// descriptions of this inode. The host FDs are additionally written using
+	// atomic memory operations, allowing them to be read (albeit racily) with
+	// atomic.LoadInt32() without locking handleMu.
+	handleMu sync.RWMutex `state:"nosave"`
+
+	// If this inode represents a regular file or directory, readFD (if not -1)
+	// is a host FD used for reads by all regularFileFDs/directoryFDs
+	// representing this inode. Once readFD transitions from closed (-1) to open,
+	// it may be mutated with handleMu locked, but cannot be closed until the
+	// inode is destroyed.
 	//
-	//	- If this inode represents a regular file, writeFD (if not -1) is a host
-	//    FD used for writes by all regularFileFDs representing this inode.
+	// +checklocks:handleMu
+	// +checkatomic
+	readFD atomicbitops.Int32 `state:"nosave"`
+
+	// If this inode represents a regular file, writeFD (if not -1) is a host FD
+	// used for writes by all regularFileFDs representing this inode. It may or
+	// may not be the same file descriptor as readFD, and has the same lifecycle.
 	//
-	//	- If this inode represents a regular file, mmapFD is the host FD used
-	//		for memory mappings. If mmapFD is -1, no such FD is available, and the
-	//		internal page cache implementation is used for memory mappings instead.
+	// +checklocks:handleMu
+	// +checkatomic
+	writeFD atomicbitops.Int32 `state:"nosave"`
+
+	// If this inode represents a regular file, mmapFD is the host FD used for
+	// memory mappings. If mmapFD is -1, no such FD is available, and the
+	// internal page cache implementation is used for memory mappings instead.
 	//
-	// These fields are protected by handleMu. readFD, writeFD, and mmapFD are
-	// additionally written using atomic memory operations, allowing them to be
-	// read (albeit racily) with atomic.LoadInt32() without locking handleMu.
+	// mmapFD is always either -1 or equal to readFD; if the file has been opened
+	// for writing, it is additionally either -1 or equal to writeFD.
 	//
-	// readFD and writeFD may or may not be the same file descriptor. Once either
-	// transitions from closed (-1) to open, it may be mutated with handleMu
-	// locked, but cannot be closed until the inode is destroyed.
-	//
-	// readFD and writeFD may or may not be the same file descriptor. mmapFD is
-	// always either -1 or equal to readFD; if the file has been opened for
-	// writing, it is additionally either -1 or equal to writeFD.
-	handleMu sync.RWMutex       `state:"nosave"`
-	readFD   atomicbitops.Int32 `state:"nosave"`
-	writeFD  atomicbitops.Int32 `state:"nosave"`
-	mmapFD   atomicbitops.Int32 `state:"nosave"`
+	// +checklocks:handleMu
+	// +checkatomic
+	mmapFD atomicbitops.Int32 `state:"nosave"`
 
 	dataMu sync.RWMutex `state:"nosave"`
 
 	// If this inode represents a regular file that is client-cached, cache
 	// maps offsets into the cached file to offsets into
-	// filesystem.mfp.MemoryFile() that store the file's data. cache is
-	// protected by dataMu.
+	// filesystem.mfp.MemoryFile() that store the file's data.
+	//
+	// +checklocks:dataMu
+	// +checklocksignore: The guard is dataMu alone; writeback also needs
+	// handleMu for the host FDs.
 	cache fsutil.FileRangeSet
 
 	// If this inode represents a regular file that is client-cached, dirty
-	// tracks dirty segments in cache. dirty is protected by dataMu.
+	// tracks dirty segments in cache.
+	//
+	// +checklocks:dataMu
 	dirty fsutil.DirtySet
 
 	// If this inode represents a deleted regular file, savedDeletedData is used
@@ -1062,6 +1096,8 @@ type inode struct {
 	// must use the sentry page cache rather than mapping a host FD, while
 	// mmapFile.FD() == (read-only FD) is needed to ensure that *old*
 	// translations to mmapFile continue to work correctly until invalidated.
+	//
+	// +checklocksignore: MmapCachedFile has its own lock.
 	mmapFile fsutil.MmapCachedFile
 
 	// If this inode represents a symbolic link, InteropModeShared is not in
@@ -1203,6 +1239,7 @@ func (i *inode) destroy(ctx context.Context, d *dentry) {
 type dentry struct {
 	memmap.MappableNoHugepages
 
+	// +checklocksignore: vfs.Dentry has its own locks.
 	vfsd vfs.Dentry
 
 	// refs is the reference count. Each dentry holds a reference on its
@@ -1242,12 +1279,15 @@ type dentry struct {
 	// this dentry.
 	cachingMu sync.Mutex `state:"nosave"`
 
-	// If cached is true, this dentry is part of filesystem.dentryCache. cached
-	// is protected by cachingMu.
+	// If cached is true, this dentry is part of filesystem.dentryCache.
+	//
+	// +checklocks:cachingMu
 	cached bool
 
 	// hasEndpointRef is true if this dentry holds an extra existence reference
 	// for a host backed bound socket. Immutable after dentry creation.
+	//
+	// +checklocksignore: The field is immutable.
 	hasEndpointRef bool
 
 	// cacheEntry links dentry into filesystem.dentryCache.dentries. It is
@@ -1264,6 +1304,9 @@ type dentry struct {
 	opMu sync.RWMutex `state:"nosave"`
 
 	// childrenMu protects the cached children data for this dentry.
+	//
+	// +checklocksignore: The field is a mutex; opMu precedes it in the lock
+	// order.
 	childrenMu sync.Mutex `state:"nosave"`
 
 	// If this dentry represents a directory, children contains:
@@ -1275,6 +1318,8 @@ type dentry struct {
 	//		is not synthetic).
 	//
 	// +checklocks:childrenMu
+	// +checklocksignore: The guard is childrenMu alone; most callers also
+	// hold opMu.
 	children map[string]*dentry
 
 	// If this dentry represents a directory, negativeChildrenCache cache
@@ -1294,18 +1339,24 @@ type dentry struct {
 	// of child dentries for which dentry.isSynthetic() == true.
 	//
 	// +checklocks:childrenMu
+	// +checklocksignore: The guard is childrenMu alone; most callers also
+	// hold opMu.
 	syntheticChildren int
 
 	// If this dentry represents a directory,
 	// dentry.inode.cachedMetadataAuthoritative() == true, and dirents is not
 	// nil, then dirents is a cache of all entries in the directory, in the
-	// order they were returned by the server. childrenSet just stores the
-	// `Name` field of all dirents in a set for fast query. dirents and
-	// childrenSet share the same lifecycle.
+	// order they were returned by the server.
 	//
 	// +checklocks:childrenMu
 	dirents []vfs.Dirent `state:"nosave"`
+
+	// childrenSet is the set of the `Name` fields of all dirents, for fast
+	// query. It has the same lifecycle as dirents.
+	//
 	// +checklocks:childrenMu
+	// +checklocksignore: The guard is childrenMu alone; most callers also
+	// hold opMu.
 	childrenSet map[string]struct{} `state:"nosave"`
 
 	// forMountpoint marks directories that were created for mount points during
@@ -1739,15 +1790,15 @@ func (d *dentry) doAllocate(ctx context.Context, offset, length uint64, allocate
 	return nil
 }
 
-// Preconditions: d.inode.metadataMu must be locked.
+// +checklocks:i.metadataMu
 func (i *inode) updateSizeLocked(newSize uint64) {
 	i.dataMu.Lock()
 	i.updateSizeAndUnlockDataMuLocked(newSize)
 }
 
-// Preconditions: i.metadataMu and i.dataMu must be locked.
+// updateSizeAndUnlockDataMuLocked unlocks i.dataMu.
 //
-// Postconditions: i.dataMu is unlocked.
+// +checklocks:i.metadataMu
 // +checklocksrelease:i.dataMu
 func (i *inode) updateSizeAndUnlockDataMuLocked(newSize uint64) {
 	oldSize := i.size.RacyLoad()
@@ -1786,7 +1837,7 @@ func (d *dentry) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) 
 	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(d.inode.mode.Load()), nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()))
 }
 
-// Preconditions: d.inode.metadataMu must be locked.
+// +checklocks:d.inode.metadataMu
 func (d *dentry) checkXattrPermissions(creds *auth.Credentials, name string, ats vfs.AccessTypes) error {
 	// Deny access to the "system" namespaces since applications may expect these
 	// to affect kernel behavior in unimplemented ways (b/148380782).
@@ -2108,7 +2159,7 @@ func (d *dentry) checkCachingLocked(ctx context.Context, renameMuWriteLocked, ke
 	}
 }
 
-// Preconditions: d.cachingMu must be locked.
+// +checklocks:d.cachingMu
 func (d *dentry) removeFromCacheLocked() {
 	if d.cached {
 		d.inode.fs.dentryCache.mu.Lock()
@@ -2593,7 +2644,7 @@ func (d *dentry) syncRemoteFile(ctx context.Context, dataOnly bool) error {
 	return d.syncRemoteFileLocked(ctx, dataOnly)
 }
 
-// Preconditions: d.inode.handleMu must be locked.
+// +checklocksread:d.inode.handleMu
 func (d *dentry) syncRemoteFileLocked(ctx context.Context, dataOnly bool) error {
 	// Prefer syncing write handles over read handles, since some remote
 	// filesystem implementations may not sync changes made through write

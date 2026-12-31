@@ -57,7 +57,7 @@ const (
 // Adjustable maximums for Connection's cogestion control parameters.
 // Used as the upperbound of the config values.
 // Currently we do not support adjustment to them.
-var (
+const (
 	MaxUserBackgroundRequest   uint16 = fuseDefaultMaxBackground
 	MaxUserCongestionThreshold uint16 = fuseDefaultCongestionThreshold
 )

@@ -44,20 +44,6 @@ func (d *dentry) touchAtime(mnt *vfs.Mount) {
 	mnt.EndWrite()
 }
 
-// Preconditions: d.inode.metadataMu is locked. d.cachedMetadataAuthoritative() == true.
-func (d *dentry) touchAtimeLocked(mnt *vfs.Mount) {
-	if opts := mnt.Options(); opts.Flags.NoATime || opts.ReadOnly {
-		return
-	}
-	if err := mnt.CheckBeginWrite(); err != nil {
-		return
-	}
-	now := d.inode.fs.clock.Now().Nanoseconds()
-	d.inode.atime.Store(now)
-	d.inode.atimeDirty.Store(1)
-	mnt.EndWrite()
-}
-
 // Preconditions:
 //   - d.cachedMetadataAuthoritative() == true.
 //   - The caller has successfully called vfs.Mount.CheckBeginWrite().
@@ -83,6 +69,8 @@ func (d *dentry) touchCMtime() {
 // Preconditions:
 //   - d.cachedMetadataAuthoritative() == true.
 //   - The caller has locked d.inode.metadataMu.
+//
+// +checklocks:d.inode.metadataMu
 func (d *dentry) touchCMtimeLocked() {
 	now := d.inode.fs.clock.Now().Nanoseconds()
 	d.inode.mtime.Store(now)

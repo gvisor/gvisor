@@ -37,6 +37,8 @@ const (
 // vsyscallSmapsEntry is the /proc/[pid]/smaps entry for the vsyscall region.
 // KernelPageSize and MMUPageSize match those of real vmas; see
 // vmaSmapsEntryIntoLocked.
+//
+// +checklocksignore: The variable never changes.
 var vsyscallSmapsEntry = vsyscallMapsEntry +
 	"Size:                  4 kB\n" +
 	"Rss:                   0 kB\n" +

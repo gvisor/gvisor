@@ -345,15 +345,16 @@ func (sq *sndQueueInfo) CloneState(other *TCPSndBufState) {
 // For more details please see the detailed documentation on
 // e.LockUser/e.UnlockUser methods.
 //
-// TODO(b/339664055): Checklocks should be used more extensively here. Coverage
-// is currently sparse.
+// TODO(b/339664055): Annotate the remaining fields.
 //
 // +checklocksalias:snd.ep.mu=mu
 // +checklocksalias:rcv.ep.mu=mu
 // +checklocksalias:h.ep.mu=mu
 // +stateify savable
 type Endpoint struct {
+	// +checklocks:mu
 	TCPEndpointStateInner
+
 	stack.TransportEndpointInfo
 	tcpip.DefaultSocketOptionsHandler
 
@@ -373,8 +374,12 @@ type Endpoint struct {
 
 	// The following fields are initialized at creation time and do not
 	// change throughout the lifetime of the endpoint.
-	stack       *stack.Stack
-	protocol    *protocol
+	stack *stack.Stack
+
+	// +checklocksignore: The field is immutable; most methods that read it
+	// hold mu for other fields.
+	protocol *protocol
+
 	waiterQueue *waiter.Queue `state:"wait"`
 
 	// hardError is meaningful only when state is stateError. It stores the
@@ -406,12 +411,17 @@ type Endpoint struct {
 	//
 	// During handshake, mu is locked by the protocol listen goroutine and
 	// released by the handshake completion goroutine.
-	mu          sync.CrossGoroutineMutex `state:"nosave"`
+	mu sync.CrossGoroutineMutex `state:"nosave"`
+
+	// +checklocks:mu
+	// +checkatomic
 	ownedByUser atomicbitops.Uint32
 
 	// rcvQueue is the queue for ready-for-delivery segments.
 	//
 	// +checklocks:mu
+	// +checklocksignore: The guard is mu alone; rcvQueueMu guards the byte
+	// counts that change with the queue.
 	rcvQueue segmentList `state:"wait"`
 
 	// rcvCoalesceChunkCap is the minimum chunk capacity for the next spill in
@@ -419,6 +429,8 @@ type Endpoint struct {
 	// each spill up to SegOverheadSize.
 	//
 	// +checklocks:rcvQueueMu
+	// +checklocksignore: The guard is rcvQueueMu alone; only the methods
+	// that append segments also hold mu.
 	rcvCoalesceChunkCap int
 
 	// state must be read/set using the EndpointState()/setEndpointState()
@@ -440,11 +452,22 @@ type Endpoint struct {
 	// +checklocks:mu
 	isPortReserved bool
 
-	isRegistered      bool
-	boundNICID        tcpip.NICID
-	route             *stack.Route `state:"nosave"`
-	ipv4TTL           uint8
-	ipv6HopLimit      int16
+	// +checklocks:mu
+	isRegistered bool
+
+	// +checklocks:mu
+	boundNICID tcpip.NICID
+
+	// +checklocks:mu
+	route *stack.Route `state:"nosave"`
+
+	// +checklocks:mu
+	ipv4TTL uint8
+
+	// +checklocks:mu
+	ipv6HopLimit int16
+
+	// +checklocks:mu
 	isConnectNotified bool
 
 	// h stores a reference to the current handshake state if the endpoint is in
@@ -456,11 +479,22 @@ type Endpoint struct {
 	// portFlags stores the current values of port related flags.
 	portFlags ports.Flags
 
-	// Values used to reserve a port or register a transport endpoint
-	// (which ever happens first).
+	// boundBindToDevice is the device used to reserve a port or register a
+	// transport endpoint (whichever happens first).
+	//
+	// +checklocks:mu
 	boundBindToDevice tcpip.NICID
-	boundPortFlags    ports.Flags
-	boundDest         netip.AddrPort
+
+	// boundPortFlags are the port flags used to reserve a port or register a
+	// transport endpoint (whichever happens first).
+	//
+	// +checklocks:mu
+	boundPortFlags ports.Flags
+
+	// boundDest is the destination used to reserve a port.
+	//
+	// +checklocks:mu
+	boundDest netip.AddrPort
 
 	// A caller-selected local port remains reserved on a refused active open.
 	//
@@ -487,16 +521,24 @@ type Endpoint struct {
 	// protocols (e.g., IPv6 and IPv4) or a single different protocol (e.g.,
 	// IPv4 when IPv6 endpoint is bound or connected to an IPv4 mapped
 	// address).
+	//
+	// +checklocks:mu
 	effectiveNetProtos []tcpip.NetworkProtocolNumber
 
 	// recentTSTime is the unix time when we last updated
 	// TCPEndpointStateInner.RecentTS.
+	//
+	// +checklocks:mu
 	recentTSTime tcpip.MonotonicTime
 
 	// shutdownFlags represent the current shutdown state of the endpoint.
+	//
+	// +checklocks:mu
 	shutdownFlags tcpip.ShutdownFlags
 
 	// tcpRecovery is the loss recovery algorithm used by TCP.
+	//
+	// +checklocks:mu
 	tcpRecovery tcpip.TCPRecovery
 
 	// sack holds the out-of-order blocks to report in outgoing ACKs.
@@ -510,6 +552,8 @@ type Endpoint struct {
 	delay uint32
 
 	// scoreboard holds TCP SACK Scoreboard information for this endpoint.
+	//
+	// +checklocks:mu
 	scoreboard *SACKScoreboard
 
 	// segmentQueue is used to hand received segments to the protocol
@@ -519,6 +563,8 @@ type Endpoint struct {
 
 	// userMSS if non-zero is the MSS value explicitly set by the user
 	// for this endpoint using the TCP_MAXSEG setsockopt.
+	//
+	// +checklocks:mu
 	userMSS uint16
 
 	// maxSynRetries is the maximum number of SYN retransmits that TCP should
@@ -526,10 +572,14 @@ type Endpoint struct {
 	//
 	// NOTE: This is currently a no-op and does not change the SYN
 	// retransmissions.
+	//
+	// +checklocks:mu
 	maxSynRetries uint8
 
 	// windowClamp is used to bound the size of the advertised window to
 	// this value.
+	//
+	// +checklocks:mu
 	windowClamp uint32
 
 	// sndQueueInfo contains the implementation of the endpoint's send queue.
@@ -537,10 +587,14 @@ type Endpoint struct {
 
 	// cc stores the name of the Congestion Control algorithm to use for
 	// this endpoint.
+	//
+	// +checklocks:mu
 	cc tcpip.CongestionControlOption
 
 	// ccSetBySockOpt distinguishes an explicit selection from the stack
 	// default, which accepted endpoints should query when they are created.
+	//
+	// +checklocks:mu
 	ccSetBySockOpt bool
 
 	// keepalive manages TCP keepalive state. When the connection is idle
@@ -572,8 +626,10 @@ type Endpoint struct {
 	// +checklocks:acceptMu
 	acceptQueue acceptQueue
 
+	// +checklocks:mu
 	rcv *receiver `state:"wait"`
 
+	// +checklocks:mu
 	snd *sender `state:"wait"`
 
 	// The goroutine drain completion notification channel.
@@ -588,18 +644,28 @@ type Endpoint struct {
 
 	// probe if not nil is invoked on every received segment. It is passed
 	// a copy of the current state of the endpoint.
+	//
+	// +checklocksignore: The field is immutable; mu protects the state that
+	// is passed to the probe.
 	probe TCPProbeFunc `state:"nosave"`
 
 	// The following are only used to assist the restore run to re-connect.
+	//
+	// +checklocks:mu
 	connectingAddress netip.Addr
 
 	// amss is the advertised MSS to the peer by this endpoint.
+	//
+	// +checklocks:mu
 	amss uint16
 
 	// sendTOS represents IPv4 TOS or IPv6 TrafficClass,
 	// applied while sending packets. Defaults to 0 as on Linux.
+	//
+	// +checklocks:mu
 	sendTOS uint8
 
+	// +checklocks:mu
 	gso stack.GSO
 
 	stats Stats
@@ -612,16 +678,25 @@ type Endpoint struct {
 	// closed indicates that the user has called closed on the
 	// endpoint and at this point the endpoint is only around
 	// to complete the TCP shutdown.
+	//
+	// +checklocks:mu
 	closed bool
 
 	// txHash is the transport layer hash to be set on outbound packets
 	// emitted by this endpoint.
+	//
+	// +checklocksignore: The field is immutable.
 	txHash uint32
 
 	// owner is used to get uid and gid of the packet.
+	//
+	// +checklocks:mu
 	owner tcpip.PacketOwner
 
 	// ops is used to get socket level options.
+	//
+	// +checklocksignore: SocketOptions synchronizes its own fields; many
+	// methods use it without mu.
 	ops tcpip.SocketOptions
 
 	// lastOutOfWindowAckTime is the time at which the an ACK was sent in response
@@ -646,6 +721,9 @@ type Endpoint struct {
 	// connections. Nil otherwise.
 	// The context remains fixed while child handshakes run. Restore reinstalls
 	// it before releasing the listenLoading barrier and resuming handshakes.
+	//
+	// +checklocksignore: Handshakes of accepted connections read the
+	// context without mu; it is fixed while they run.
 	listenCtx *listenContext `state:"nosave"`
 
 	// limRdr is reused to avoid allocations.
@@ -842,12 +920,16 @@ func (e *Endpoint) EndpointState() EndpointState {
 }
 
 // setRecentTimestamp sets the recentTS field to the provided value.
+//
+// +checklocks:e.mu
 func (e *Endpoint) setRecentTimestamp(recentTS uint32) {
 	e.RecentTS = recentTS
 	e.recentTSTime = e.stack.Clock().NowMonotonic()
 }
 
 // recentTimestamp returns the value of the recentTS field.
+//
+// +checklocks:e.mu
 func (e *Endpoint) recentTimestamp() uint32 {
 	return e.RecentTS
 }
@@ -1036,6 +1118,8 @@ func (e *Endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 }
 
 // Purging pending rcv segments is only necessary on RST.
+//
+// +checklocks:e.mu
 func (e *Endpoint) purgePendingRcvQueue() {
 	if e.rcv != nil {
 		for e.rcv.pendingRcvdSegments.Len() > 0 {
@@ -1322,10 +1406,13 @@ func wndFromSpace(space int) int {
 
 // initialReceiveWindow returns the initial receive window to advertise in the
 // SYN/SYN-ACK.
+//
+// +checklocks:e.mu
 func (e *Endpoint) initialReceiveWindow() int {
 	return e.initialReceiveWindowFor(e.route, e.receiveBufferAvailable(), e.rcvWndScaleForHandshake())
 }
 
+// +checklocks:e.mu
 func (e *Endpoint) initialReceiveWindowFor(route *stack.Route, rcvBufAvail, rcvWndScale int) int {
 	rcvWnd := wndFromSpace(rcvBufAvail)
 	if rcvWnd > math.MaxUint16 {
@@ -1366,6 +1453,8 @@ func (e *Endpoint) childReceiveBufferSettings() (rcvBufSize int64, rcvBufLocked 
 // SYN-cookie SYN-ACK. SYN cookies do not negotiate window scaling (WS=-1), so
 // the window is computed unscaled (scale 0) from the listener's current
 // receive buffer size and route MSS to match the child created on the ACK.
+//
+// +checklocks:e.mu
 func (e *Endpoint) synCookieReceiveWindow(route *stack.Route) seqnum.Size {
 	return seqnum.Size(e.initialReceiveWindowFor(route, int(e.ops.GetReceiveBufferSize()), 0 /* rcvWndScale */))
 }
@@ -1453,7 +1542,12 @@ func (e *Endpoint) ModerateRecvBuf(copied int) {
 }
 
 // SetOwner implements tcpip.Endpoint.SetOwner.
+//
+// +checklocksexclude:e.segmentQueue.mu
+// +checklocksexclude:e.pendingProcessingMu
 func (e *Endpoint) SetOwner(owner tcpip.PacketOwner) {
+	e.LockUser()
+	defer e.UnlockUser()
 	e.owner = owner
 }
 
@@ -2949,7 +3043,7 @@ func (e *Endpoint) Accept(peerAddr *tcpip.FullAddress) (tcpip.Endpoint, *waiter.
 		return nil, nil, &tcpip.ErrWouldBlock{}
 	}
 	if peerAddr != nil {
-		*peerAddr = n.getRemoteAddress()
+		*peerAddr = n.getRemoteAddress() // +checklocksignore: n is connected and not yet visible to the application, so its address and NIC do not change.
 	}
 	return n, n.waiterQueue, nil
 }
@@ -3081,6 +3175,7 @@ func (e *Endpoint) GetRemoteAddress() (tcpip.FullAddress, tcpip.Error) {
 	return e.getRemoteAddress(), nil
 }
 
+// +checklocks:e.mu
 func (e *Endpoint) getRemoteAddress() tcpip.FullAddress {
 	return tcpip.FullAddress{
 		Addr: e.TransportEndpointInfo.ID.Remote.Addr(),
@@ -3368,6 +3463,8 @@ func (e *Endpoint) rcvWndScaleForHandshake() int {
 
 // updateRecentTimestamp updates the recent timestamp using the algorithm
 // described in https://tools.ietf.org/html/rfc7323#section-4.3
+//
+// +checklocks:e.mu
 func (e *Endpoint) updateRecentTimestamp(tsVal uint32, maxSentAck seqnum.Value, segSeq seqnum.Value) {
 	if e.SendTSOk && seqnum.Value(e.recentTimestamp()).LessThan(seqnum.Value(tsVal)) && segSeq.LessThanEq(maxSentAck) {
 		e.setRecentTimestamp(tsVal)
@@ -3377,6 +3474,8 @@ func (e *Endpoint) updateRecentTimestamp(tsVal uint32, maxSentAck seqnum.Value, 
 // maybeEnableTimestamp marks the timestamp option enabled for this endpoint if
 // the SYN options indicate that timestamp option was negotiated. It also
 // initializes the recentTS with the value provided in synOpts.TSval.
+//
+// +checklocks:e.mu
 func (e *Endpoint) maybeEnableTimestamp(synOpts header.TCPSynOptions) {
 	if synOpts.TS {
 		e.SendTSOk = true
@@ -3384,14 +3483,17 @@ func (e *Endpoint) maybeEnableTimestamp(synOpts header.TCPSynOptions) {
 	}
 }
 
+// +checklocks:e.mu
 func (e *Endpoint) tsVal(now tcpip.MonotonicTime) uint32 {
 	return e.TSOffset.TSVal(now)
 }
 
+// +checklocks:e.mu
 func (e *Endpoint) tsValNow() uint32 {
 	return e.tsVal(e.stack.Clock().NowMonotonic())
 }
 
+// +checklocks:e.mu
 func (e *Endpoint) elapsed(now tcpip.MonotonicTime, tsEcr uint32) time.Duration {
 	return e.TSOffset.Elapsed(now, tsEcr)
 }
@@ -3399,6 +3501,8 @@ func (e *Endpoint) elapsed(now tcpip.MonotonicTime, tsEcr uint32) time.Duration 
 // maybeEnableSACKPermitted marks the SACKPermitted option enabled for this endpoint
 // if the SYN options indicate that the SACK option was negotiated and the TCP
 // stack is configured to enable TCP SACK option.
+//
+// +checklocks:e.mu
 func (e *Endpoint) maybeEnableSACKPermitted(synOpts header.TCPSynOptions) {
 	if synOpts.SACKPermitted && e.protocol.sackPermitted() {
 		e.SACKPermitted = true
@@ -3461,6 +3565,7 @@ func (e *Endpoint) completeStateLocked(s *TCPEndpointState) {
 	s.Sender.SpuriousRecovery = e.snd.spuriousRecovery
 }
 
+// +checklocks:e.mu
 func (e *Endpoint) initHostGSO() {
 	switch e.route.NetProto() {
 	case header.IPv4ProtocolNumber:
@@ -3477,6 +3582,7 @@ func (e *Endpoint) initHostGSO() {
 	e.gso.MaxSize = e.route.GSOMaxSize()
 }
 
+// +checklocks:e.mu
 func (e *Endpoint) initGSO() {
 	if e.route.HasHostGSOCapability() {
 		e.initHostGSO()

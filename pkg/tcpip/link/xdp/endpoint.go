@@ -54,7 +54,7 @@ type endpoint struct {
 	closed func(tcpip.Error) `state:"nosave"`
 
 	mu endpointRWMutex `state:"nosave"`
-	// +checkloks:mu
+	// +checklocks:mu
 	networkDispatcher stack.NetworkDispatcher
 
 	// wg keeps track of running goroutines.

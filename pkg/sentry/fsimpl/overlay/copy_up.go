@@ -194,7 +194,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 				return err
 			}
 		}
-		if d.wrappedMappable != nil {
+		if d.isMappable.Load() != 0 {
 			// We may have memory mappings of the file on the lower layer.
 			// Switch to mapping the file on the upper layer instead.
 			mmapOpts = &memmap.MMapOpts{
@@ -556,22 +556,39 @@ func (d *dentry) copyXattrsLocked(ctx context.Context) error {
 	return nil
 }
 
+// copyUpTreeLocked ensures that d and, if d is a directory, all of its
+// descendants are copied up.
+//
+// Preconditions:
+//   - filesystem.renameMu must be locked. checklocks cannot see that the
+//     filesystem that the caller has locked is d.fs.
+//   - The only dirMus that the caller holds are those of the parents of a rename
+//     and of the directory that the rename replaces. lockdep checks this order.
+//
+// +checklocksexclude:d.dirMu
+func (d *dentry) copyUpTreeLocked(ctx context.Context, ds **[]*dentry) error {
+	if err := d.copyUpLocked(ctx); err != nil {
+		return err
+	}
+	if !d.isDir() {
+		return nil
+	}
+	dirIdx := d.dirLockIndex(dirLockD1Renamed)
+	d.dirMu.NestedLock(dirIdx)
+	defer d.dirMu.NestedUnlock(dirIdx)
+	return d.copyUpDescendantsLocked(ctx, ds, 0)
+}
+
 // copyUpDescendantsLocked ensures that all descendants of d are copied up.
+// depth is the number of directories between d and the directory whose
+// descendants are being copied up, so it is 0 for that directory itself.
 //
 // Preconditions:
 //   - filesystem.renameMu must be locked.
-//   - d.dirMu must be locked.
 //   - d.isDir().
-func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) error {
-	return d.copyUpDescendantsAtDepthLocked(ctx, ds, 0)
-}
-
-// copyUpDescendantsAtDepthLocked implements copyUpDescendantsLocked. depth is
-// the number of directories between d and the directory whose descendants are
-// being copied up, so it is 0 for that directory itself.
 //
-// Preconditions: Same as copyUpDescendantsLocked.
-func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*dentry, depth int) error {
+// +checklocks:d.dirMu
+func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry, depth int) error {
 	dirents, err := d.getDirentsLocked(ctx)
 	if err != nil {
 		return err
@@ -599,11 +616,11 @@ func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*den
 			if depth == 0 {
 				dirIdx := child.dirLockIndex(dirLockD1Child)
 				child.dirMu.NestedLock(dirIdx)
-				err = child.copyUpDescendantsAtDepthLocked(ctx, ds, depth+1)
+				err = child.copyUpDescendantsLocked(ctx, ds, depth+1)
 				child.dirMu.NestedUnlock(dirIdx)
 			} else {
 				child.dirMu.LockBypass()
-				err = child.copyUpDescendantsAtDepthLocked(ctx, ds, depth+1)
+				err = child.copyUpDescendantsLocked(ctx, ds, depth+1)
 				child.dirMu.UnlockBypass()
 			}
 			if err != nil {

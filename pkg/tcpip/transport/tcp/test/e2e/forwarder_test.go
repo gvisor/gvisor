@@ -15,6 +15,7 @@
 package forwarder_test
 
 import (
+	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
@@ -208,6 +210,34 @@ func TestForwarderDroppedStats(t *testing.T) {
 	}
 	close(checkedStats)
 	<-done
+}
+
+func TestForwarderRequestIDAfterComplete(t *testing.T) {
+	c := context.New(t, 1200 /* mtu */)
+	defer c.Cleanup()
+
+	ids := make(chan stack.TransportEndpointID, 1)
+	f := tcp.NewForwarder(c.Stack(), 65536, 1, func(r *tcp.ForwarderRequest) {
+		r.Complete(false)
+		ids <- r.ID()
+	})
+	c.Stack().SetTransportProtocolHandler(tcp.ProtocolNumber, f.HandlePacket)
+
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: context.StackPort,
+		Flags:   header.TCPFlagSyn,
+		SeqNum:  seqnum.Value(context.TestInitialSequenceNumber),
+		RcvWnd:  30000,
+	})
+
+	want := stack.TransportEndpointID{
+		Local:  netip.AddrPortFrom(context.StackAddr, context.StackPort),
+		Remote: netip.AddrPortFrom(context.TestAddr, context.TestPort),
+	}
+	if got := <-ids; got != want {
+		t.Errorf("got ID %+v, want %+v", got, want)
+	}
 }
 
 func TestMain(m *testing.M) {

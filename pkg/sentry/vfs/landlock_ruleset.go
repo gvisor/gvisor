@@ -42,6 +42,8 @@ type LandlockRuleset struct {
 	// rules maps each object that the ruleset has a filesystem rule on to the
 	// rights that the rule grants. The ruleset holds one reference on each
 	// object in rules.
+	//
+	// +checklocks:mu
 	rules map[*LandlockObject]uint64
 }
 

@@ -272,6 +272,7 @@ func handleTimeWait(ep *Endpoint) {
 	ep.mu.Unlock()
 }
 
+// +checklocksignore: The variable never changes; the limiter has its own lock.
 var warnRateLimiter = rate.NewLimiter(rate.Every(time.Second), 1)
 
 // handleListen is responsible for TCP processing for an endpoint in LISTEN

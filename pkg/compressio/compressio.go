@@ -236,6 +236,9 @@ type hashPool struct {
 
 	// key is a private copy of the key used to create hash objects. It is
 	// immutable after construction, including during lazy worker setup.
+	//
+	// +checklocksignore: The field is immutable; getHash reads it only when
+	// the free list is empty.
 	key []byte
 
 	// hashes is the hash object free list. Note that this cannot be
@@ -288,6 +291,9 @@ type pool struct {
 	// chunkSize is the chunk size. This is the first four bytes in the
 	// stream and is shared across both the reader and writer. It is immutable
 	// after construction.
+	//
+	// +checklocksignore: The field is immutable; mu serializes the
+	// operations that read it.
 	chunkSize uint32
 
 	// nextInput is the next worker for input (scheduling).

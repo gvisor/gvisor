@@ -40,7 +40,9 @@ type cleanupCall struct {
 
 // Cleanup bounds waits while sharing one in-flight operation per resource.
 type Cleanup struct {
-	mu      sync.Mutex
+	mu sync.Mutex
+
+	// +checklocks:mu
 	pending map[string]*cleanupCall
 }
 

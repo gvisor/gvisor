@@ -208,8 +208,11 @@ func TestLocalHostSocketPartialWrite(t *testing.T) {
 }
 
 type netConnMockEndpoint struct {
+	// +checklocksignore: The field is immutable; net.Conn is safe for
+	// concurrent use.
 	conn net.Conn
-	mu   sync.Mutex
+
+	mu sync.Mutex
 }
 
 // read implements portforwarderTestHarness.read.

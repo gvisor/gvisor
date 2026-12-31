@@ -71,9 +71,15 @@ var (
 
 	// ErrMissingClock indicates that a clock was not provided as part of the
 	// Config, but is required.
+	//
+	// +checklocksignore: The variable never changes; Init returns it with
+	// the locks held.
 	ErrMissingClock = errors.New("clock must not be nil")
 
 	// ErrAlreadyInitialized indicates that RouteTable.Init was already invoked.
+	//
+	// +checklocksignore: The variable never changes; Init returns it with
+	// the locks held.
 	ErrAlreadyInitialized = errors.New("table is already initialized")
 )
 

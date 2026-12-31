@@ -43,7 +43,12 @@ import "fmt"
 
 var (
 	// ErrFaultRestart indicates that the current stub thread has to be restarted.
+	//
+	// +checklocksignore: The variable never changes.
 	ErrFaultRestart = fmt.Errorf("need to restart stub thread")
+
 	// ErrFaultSyscall indicates that the current fault has to be handled as a system call.
+	//
+	// +checklocksignore: The variable never changes.
 	ErrFaultSyscall = fmt.Errorf("need to handle as syscall")
 )

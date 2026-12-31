@@ -151,9 +151,13 @@ type checkpointFD struct {
 	// after a restore.
 	key any `state:"nosave"`
 
-	mu     sync.Mutex `state:"nosave"`
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
 	result string
-	off    int64
+
+	// +checklocks:mu
+	off int64
 }
 
 var _ vfs.FileDescriptionImpl = (*checkpointFD)(nil)
@@ -226,6 +230,8 @@ func (fd *checkpointFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.
 // * "resume": the checkpoint has completed (or failed), and the workload is running again.
 // * "restore": the cloned instance was restored and is running again.
 // * "error": the checkpoint has failed. Note that the workload also resumes in this case.
+//
+// +checklocks:fd.mu
 func (fd *checkpointFD) preadLocked(ctx context.Context, dst usermem.IOSequence, offset int64) (int64, error) {
 	if len(fd.result) == 0 {
 		// If the result is empty, it means the checkpoint has not completed yet.
@@ -425,7 +431,9 @@ type fsCheckpointFile struct {
 	result      string `state:"nosave"` // immutable once state becomes fsSaveFinished
 	resultSaved string
 
-	mu  sync.Mutex `state:"nosave"`
+	mu sync.Mutex `state:"nosave"`
+
+	// +checklocks:mu
 	off int64
 }
 
