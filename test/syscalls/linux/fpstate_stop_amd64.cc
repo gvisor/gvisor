@@ -92,10 +92,10 @@ TEST(FPStateTest, PreservedAcrossStops) {
     std::atomic<bool> stop(false);
     std::atomic<bool> ok(true);
     std::atomic<uint64_t> iters(0);
-    std::vector<std::unique_ptr<ScopedThread>> threads;
+    std::vector<std::unique_ptr<ScopedThread<>>> threads;
     threads.reserve(kThreads);
     for (uint64_t i = 0; i < kThreads; i++) {
-      threads.push_back(std::make_unique<ScopedThread>([&, i] {
+      threads.push_back(std::make_unique<ScopedThread<>>([&, i] {
         if (!Worker(i, stop, iters)) {
           ok = false;
         }

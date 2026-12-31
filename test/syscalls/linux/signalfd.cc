@@ -497,10 +497,10 @@ TEST(Signalfd, ReadDuringExecveInOtherProcess) {
   // ever sent, so every read fails with EWOULDBLOCK.
   std::atomic<bool> done(false);
   std::atomic<int> started(0);
-  std::vector<std::unique_ptr<ScopedThread>> readers;
+  std::vector<std::unique_ptr<ScopedThread<>>> readers;
   readers.reserve(kReaders);
   for (int i = 0; i < kReaders; i++) {
-    readers.push_back(std::make_unique<ScopedThread>([&] {
+    readers.push_back(std::make_unique<ScopedThread<>>([&] {
       bool counted = false;
       while (!done.load()) {
         struct signalfd_siginfo info;

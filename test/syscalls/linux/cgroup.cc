@@ -132,7 +132,7 @@ class NoopThreads {
   }
 
  private:
-  std::list<ScopedThread> threads_;
+  std::list<ScopedThread<>> threads_;
   absl::Notification exit_;
   bool joined_ = false;
 };

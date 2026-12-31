@@ -144,12 +144,12 @@ TEST(SigstopTest, WaitidCorrectness) {
 TEST(SigstopTest, SIGCONTAbortsSIGSTOP) {
   DisableSave ds;  // Forks a lot across many threads.
   constexpr size_t kIterCount = 10;
-  std::array<std::unique_ptr<ScopedThread>, 100> threads;
+  std::array<std::unique_ptr<ScopedThread<>>, 100> threads;
   std::atomic<bool> failed{false};
 
   // The race takes a while to manifest, hence we use many threads.
   for (size_t i = 0; i < threads.size(); ++i) {
-    threads[i] = std::make_unique<ScopedThread>([&failed] {
+    threads[i] = std::make_unique<ScopedThread<>>([&failed] {
       for (size_t j = 0; j < kIterCount; ++j) {
         if (failed.load(std::memory_order_relaxed)) {
           return;
