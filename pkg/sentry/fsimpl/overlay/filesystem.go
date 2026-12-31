@@ -388,11 +388,21 @@ func (fs *filesystem) lookupLocked(ctx context.Context, parent *dentry, name str
 //   - fs.renameMu must be locked.
 //   - parent.dirMu must be locked.
 func (fs *filesystem) lookupLayerLocked(ctx context.Context, parent *dentry, name string) (lookupLayer, error) {
+	return fs.lookupLayerFromLocked(ctx, parent, name, false /* upperRemoved */)
+}
+
+// lookupLayerFromLocked has the same preconditions as lookupLayerLocked.
+// If upperRemoved is true, the name was removed from the upper layer
+// while holding parent.dirMu, so only lower layers need to be checked.
+func (fs *filesystem) lookupLayerFromLocked(ctx context.Context, parent *dentry, name string, upperRemoved bool) (lookupLayer, error) {
 	childPath := fspath.Parse(name)
 	lookupLayer := lookupLayerNone
 	var lookupErr error
 
 	parent.iterLayers(func(parentVD vfs.VirtualDentry, isUpper bool) bool {
+		if isUpper && upperRemoved {
+			return true
+		}
 		stat, err := fs.vfsfs.VirtualFilesystem().StatAt(ctx, fs.creds, &vfs.PathOperation{
 			Root:  parentVD,
 			Start: parentVD,
@@ -2102,7 +2112,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		}
 		// Determine if the file exists on any lower layers; if not, we can
 		// skip creating the whiteout.
-		newChildLayer, err := fs.lookupLayerLocked(ctx, parent, name)
+		newChildLayer, err := fs.lookupLayerFromLocked(ctx, parent, name, true /* upperRemoved */)
 		if err == nil && newChildLayer == lookupLayerNone {
 			break
 		}
