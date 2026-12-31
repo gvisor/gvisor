@@ -247,6 +247,10 @@ type MessageSet struct {
 	// If Multi is set, all added messages will have NLM_F_MULTI set.
 	Multi bool
 
+	// DumpStatus is the signed NLMSG_DONE payload for a multipart dump.
+	// It is zero on success or a negative errno on failure.
+	DumpStatus int32
+
 	// PortID is the destination port for all messages.
 	PortID int32
 
@@ -287,6 +291,19 @@ func (ms *MessageSet) AddMessage(hdr linux.NetlinkMessageHeader) *Message {
 	m := NewMessage(hdr)
 	ms.Messages = append(ms.Messages, m)
 	return m
+}
+
+// DoneMessage encodes the NLMSG_DONE that terminates a multipart response.
+// It is sent separately from the messages in the set.
+func (ms *MessageSet) DoneMessage() []byte {
+	m := NewMessage(linux.NetlinkMessageHeader{
+		Type:   linux.NLMSG_DONE,
+		Flags:  linux.NLM_F_MULTI,
+		Seq:    ms.Seq,
+		PortID: uint32(ms.PortID),
+	})
+	m.Put(primitive.AllocateInt32(ms.DumpStatus))
+	return m.Finalize()
 }
 
 // Clear resets the message set.
