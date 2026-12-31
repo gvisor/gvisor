@@ -14,10 +14,13 @@
 
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <sched.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -82,6 +85,86 @@ TEST(JobControlRootTest, StealTTY) {
   int wstatus;
   ASSERT_THAT(waitpid(child, &wstatus, 0), SyscallSucceedsWithValue(child));
   ASSERT_EQ(wstatus, 0);
+}
+
+// A session leader in a PID namespace other than the root one exits. A member
+// of its session in a child PID namespace receives SIGHUP if it is in the
+// foreground process group.
+TEST(JobControlRootTest, LeaderExitSignalsForegroundGroupInChildPIDNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  FileDescriptor master =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/ptmx", O_RDWR | O_NONBLOCK));
+  FileDescriptor replica = ASSERT_NO_ERRNO_AND_VALUE(OpenReplica(master));
+  int result[2];
+  ASSERT_THAT(pipe(result), SyscallSucceeds());
+
+  pid_t child = fork();
+  if (!child) {
+    TEST_PCHECK(close(result[0]) == 0);
+    TEST_PCHECK(unshare(CLONE_NEWPID) == 0);
+
+    // The init process of the new PID namespace reaps the leader, and then
+    // the member, which it adopts when the leader exits.
+    pid_t init = fork();
+    if (!init) {
+      pid_t leader = fork();
+      if (!leader) {
+        TEST_PCHECK(setsid() >= 0);
+        TEST_PCHECK(!ioctl(replica.get(), TIOCSCTTY, 0));
+        TEST_PCHECK(unshare(CLONE_NEWPID) == 0);
+        int ready[2];
+        TEST_PCHECK(pipe(ready) == 0);
+
+        // The member is process 1 of a PID namespace below the namespace of
+        // the leader, and stays in the process group of the leader, which is
+        // the foreground process group.
+        pid_t member = fork();
+        if (!member) {
+          TEST_PCHECK(getpid() == 1);
+          sigset_t set;
+          sigemptyset(&set);
+          sigaddset(&set, SIGHUP);
+          TEST_PCHECK(sigprocmask(SIG_BLOCK, &set, nullptr) == 0);
+          TEST_PCHECK(write(ready[1], "x", 1) == 1);
+          struct timespec timeout = {};
+          timeout.tv_sec = 10;
+          char c = 'n';
+          if (RetryEINTR(sigtimedwait)(&set, nullptr, &timeout) == SIGHUP) {
+            c = 'h';
+          }
+          TEST_PCHECK(write(result[1], &c, 1) == 1);
+          _exit(0);
+        }
+        TEST_PCHECK(member > 0);
+        TEST_PCHECK(close(ready[1]) == 0);
+        char c;
+        TEST_PCHECK(read(ready[0], &c, 1) == 1);
+        _exit(0);
+      }
+      TEST_PCHECK(leader > 0);
+      int wstatus;
+      TEST_PCHECK(waitpid(leader, &wstatus, 0) == leader);
+      TEST_PCHECK(wstatus == 0);
+      while (wait(nullptr) > 0) {
+      }
+      _exit(0);
+    }
+    TEST_PCHECK(init > 0);
+    int wstatus;
+    TEST_PCHECK(waitpid(init, &wstatus, 0) == init);
+    TEST_PCHECK(wstatus == 0);
+    _exit(0);
+  }
+
+  ASSERT_THAT(close(result[1]), SyscallSucceeds());
+  int wstatus;
+  ASSERT_THAT(waitpid(child, &wstatus, 0), SyscallSucceedsWithValue(child));
+  ASSERT_EQ(wstatus, 0);
+  char c = 0;
+  ASSERT_THAT(ReadFd(result[0], &c, 1), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(c, 'h');
+  ASSERT_THAT(close(result[0]), SyscallSucceeds());
 }
 
 }  // namespace
