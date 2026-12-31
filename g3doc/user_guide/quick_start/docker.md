@@ -55,7 +55,7 @@ docker run --runtime=runsc --rm --link backend:database -v ~/bin:/tools:ro -p 80
 You can verify that you are running in gVisor using the `dmesg` command.
 
 ```text
-$ docker run --runtime=runsc -it ubuntu dmesg
+$ docker run --runtime=runsc --cap-add=SYSLOG -it ubuntu dmesg
 [    0.000000] Starting gVisor...
 [    0.354495] Daemonizing children...
 [    0.564053] Constructing home...
@@ -69,6 +69,9 @@ $ docker run --runtime=runsc -it ubuntu dmesg
 [    2.610538] Rewriting operating system in Javascript...
 [    2.613217] Ready!
 ```
+
+The `--cap-add=SYSLOG` option is needed because Docker's default seccomp profile
+blocks the `syslog(2)` system call that `dmesg` uses.
 
 Note that this is easily replicated by an attacker so applications should never
 use `dmesg` to verify the runtime in a security sensitive context.
