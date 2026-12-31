@@ -49,6 +49,7 @@ func TestSysctlWritesRejected(t *testing.T) {
 		{"SetTCPRecovery", func() error { return s.SetTCPRecovery(inet.TCP_RACK_LOSS_DETECTION) }},
 		{"SetAllowExternalLoopbackTraffic", func() error { return s.SetAllowExternalLoopbackTraffic(ipv4.ProtocolNumber, true) }},
 		{"SetPortRange", func() error { return s.SetPortRange(40000, 50000) }},
+		{"SetUnprivilegedPortStart", func() error { return s.SetUnprivilegedPortStart(0) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := tc.call(); !linuxerr.Equals(linuxerr.EACCES, err) {

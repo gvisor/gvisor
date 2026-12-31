@@ -197,6 +197,9 @@ func TestNetnsSysctlData(t *testing.T) {
 		{tcpWMemSysctl, func(file *netnsSysctlFile) vfs.WritableDynamicBytesSource {
 			return &tcpMemData{stack: stack, dir: tcpWMem, file: file}
 		}},
+		{ipUnprivilegedPortStartSysctl, func(*netnsSysctlFile) vfs.WritableDynamicBytesSource {
+			return &ipUnprivilegedPortStart{stack: stack}
+		}},
 	} {
 		file := &netnsSysctlFile{sysctl: tc.sysctl}
 		d := &netnsSysctlData{netns: netns, file: file}
