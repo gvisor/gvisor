@@ -185,22 +185,24 @@ NogoInfo = provider(
 )
 
 def _select_objfile(files):
-    """Returns (.a file, .x file).
+    """Returns (.a file, .x || .i file).
 
-    If no .x file is available, then the first .x file will be returned
-    instead, and vice versa. If neither are available, then the first provided
-    file will be returned."""
+    Prefers .i over .x when both are present. If no export file is available,
+    then the first .a file will be returned instead, and vice versa. If neither
+    are available, then the first provided file will be returned."""
     a_files = [f for f in files if f.path.endswith(".a")]
-    x_files = [f for f in files if f.path.endswith(".x")]
-    if not len(x_files) and not len(a_files):
+    export_files = [f for f in files if f.path.endswith(".i")]
+    if not len(export_files):
+        export_files = [f for f in files if f.path.endswith(".x")]
+    if not len(export_files) and not len(a_files):
         if not len(files):
             return (None, None)
         return (files[0], files[0])
-    if not len(x_files):
-        x_files = a_files
+    if not len(export_files):
+        export_files = a_files
     if not len(a_files):
-        a_files = x_files
-    return a_files[0], x_files[0]
+        a_files = export_files
+    return a_files[0], export_files[0]
 
 def _nogo_config(ctx, args, deps, attr = None):
     # Build a configuration for the given set of deps. This is most basic
