@@ -159,8 +159,10 @@ type PacketBuffer struct {
 	// NICID is the ID of the last interface the network packet was handled at.
 	NICID tcpip.NICID
 
-	// InputNICID is the ID of the interface that the network packet
-	// was received on.
+	// InputNICID is the ID of the interface on which the packet arrived, or 0
+	// if it did not arrive. Unlike NICID, it stays the same if the stack passes
+	// the packet to another interface that has its destination address. A packet
+	// that an interface loops back arrives on that interface.
 	InputNICID tcpip.NICID
 
 	// RXChecksumValidated indicates that checksum verification may be

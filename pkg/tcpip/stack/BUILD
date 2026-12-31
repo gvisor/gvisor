@@ -73,6 +73,11 @@ declare_rwmutex(
 declare_rwmutex(
     name = "transport_endpoints_mutex",
     out = "transport_endpoints_mutex.go",
+    # An endpoint can be registered for IPv4 and IPv6 at the same time.
+    nested_lock_names = [
+        "first",
+        "second",
+    ],
     package = "stack",
     prefix = "transportEndpoints",
 )
@@ -82,13 +87,6 @@ declare_rwmutex(
     out = "endpoints_by_nic_mutex.go",
     package = "stack",
     prefix = "endpointsByNIC",
-)
-
-declare_rwmutex(
-    name = "multi_port_endpoint_mutex",
-    out = "multi_port_endpoint_mutex.go",
-    package = "stack",
-    prefix = "multiPortEndpoint",
 )
 
 declare_rwmutex(
@@ -223,7 +221,6 @@ go_library(
         "iptables_mutex.go",
         "iptables_targets.go",
         "iptables_types.go",
-        "multi_port_endpoint_mutex.go",
         "nat.go",
         "neighbor_cache.go",
         "neighbor_cache_mutex.go",
@@ -315,6 +312,7 @@ go_test(
         "//pkg/tcpip/prependable",
         "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport/icmp",
+        "//pkg/tcpip/transport/tcp",
         "//pkg/tcpip/transport/udp",
         "//pkg/waiter",
         "@com_github_google_go_cmp//cmp:go_default_library",
