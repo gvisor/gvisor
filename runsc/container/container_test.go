@@ -7259,18 +7259,42 @@ func TestMarkerFile(t *testing.T) {
 	if err != nil {
 		t.Fatal("error finding test_app:", err)
 	}
-	conf := testutil.TestConfig(t)
-
-	conf.GVisorMarkerFile = false
-	spec := testutil.NewSpecWithArgs(app, "gvisor-detect", "--exit-code-on-gvisor=1", "--exit-code-on-not-gvisor=0")
-	if err := run(spec, conf); err != nil {
-		t.Fatalf("unexpectedly detected gVisor when we expected to not be able to do so: %v", err)
+	detectFlags := func(want bool) string {
+		if want {
+			return "--exit-code-on-gvisor=0 --exit-code-on-not-gvisor=1"
+		}
+		return "--exit-code-on-gvisor=1 --exit-code-on-not-gvisor=0"
 	}
-
-	conf.GVisorMarkerFile = true
-	spec = testutil.NewSpecWithArgs(app, "gvisor-detect", "--exit-code-on-gvisor=0", "--exit-code-on-not-gvisor=1")
-	if err := run(spec, conf); err != nil {
-		t.Fatalf("failed to detect gVisor when we expected to be able to do so: %v", err)
+	for _, tc := range []struct {
+		name        string
+		enabled     bool
+		mounts      []specs.Mount
+		wantInitial bool
+		wantFresh   bool
+	}{
+		{name: "disabled"},
+		{name: "enabled", enabled: true, wantInitial: true, wantFresh: true},
+		{
+			name:      "non-proc-initial",
+			enabled:   true,
+			mounts:    []specs.Mount{{Type: "tmpfs", Destination: "/proc"}},
+			wantFresh: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testutil.TestConfig(t)
+			conf.GVisorMarkerFile = tc.enabled
+			script := fmt.Sprintf(`
+				"$1" gvisor-detect %s || { echo 'unexpected marker on initial /proc' >&2; exit 1; }
+				mount -n -t proc proc /proc || { echo 'mount procfs failed' >&2; exit 2; }
+				"$1" gvisor-detect %s || { echo 'unexpected marker on fresh /proc' >&2; exit 3; }`,
+				detectFlags(tc.wantInitial), detectFlags(tc.wantFresh))
+			spec := testutil.NewSpecWithArgs("/bin/sh", "-c", script, "sh", app)
+			spec.Mounts = append(spec.Mounts, tc.mounts...)
+			if err := run(spec, conf); err != nil {
+				t.Fatalf("checking initial and fresh /proc (enabled: %t): %v", tc.enabled, err)
+			}
+		})
 	}
 }
 

@@ -175,6 +175,52 @@ func setupWithDataAndStack(t *testing.T, data *InternalData, netStack inet.Stack
 	return testutil.NewSystem(ctx, t, k.VFS(), mntns)
 }
 
+func TestMarkerFilePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		opts    vfs.GetFilesystemOptions
+		want    bool
+	}{
+		{name: "disabled"},
+		{name: "enabled", enabled: true, want: true},
+		{name: "both-off", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{}}},
+		{name: "sandbox-only", enabled: true, opts: vfs.GetFilesystemOptions{InternalData: &InternalData{}}, want: true},
+		{name: "mount-only", opts: vfs.GetFilesystemOptions{InternalData: &InternalData{GVisorMarkerFile: true}}, want: true},
+		{name: "both-on", enabled: true, opts: vfs.GetFilesystemOptions{InternalData: &InternalData{GVisorMarkerFile: true}}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k, err := testutil.Boot()
+			if err != nil {
+				t.Fatalf("testutil.Boot: %v", err)
+			}
+			ctx := k.SupervisorContext()
+			creds := auth.CredentialsFromContext(ctx)
+			k.VFS().MustRegisterFilesystemType(Name, &FilesystemType{GVisorMarkerFile: tc.enabled}, &vfs.RegisterFilesystemTypeOptions{
+				AllowUserMount: true,
+			})
+			mntns, err := k.VFS().NewMountNamespace(ctx, creds, "", tmpfs.Name, &vfs.MountOptions{}, k)
+			if err != nil {
+				t.Fatalf("NewMountNamespace: %v", err)
+			}
+			s := testutil.NewSystem(ctx, t, k.VFS(), mntns)
+			defer s.Destroy()
+			if err := s.VFS.MkdirAt(ctx, creds, s.PathOpAtRoot("/proc"), &vfs.MkdirOptions{Mode: 0777}); err != nil {
+				t.Fatalf("MkdirAt(/proc): %v", err)
+			}
+			if _, err := s.VFS.MountAt(ctx, creds, "", s.PathOpAtRoot("/proc"), Name, &vfs.MountOptions{GetFilesystemOptions: tc.opts}); err != nil {
+				t.Fatalf("MountAt(/proc): %v", err)
+			}
+			_, err = s.VFS.StatAt(ctx, creds, s.PathOpAtRoot("/proc/gvisor/kernel_is_gvisor"), &vfs.StatOptions{Mask: linux.STATX_ALL})
+			if tc.want && err != nil {
+				t.Errorf("stat marker: got %v, want nil", err)
+			} else if !tc.want && !linuxerr.Equals(linuxerr.ENOENT, err) {
+				t.Errorf("stat marker: got %v, want ENOENT", err)
+			}
+		})
+	}
+}
+
 func TestTasksEmpty(t *testing.T) {
 	s := setup(t)
 	defer s.Destroy()
