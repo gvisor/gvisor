@@ -28,6 +28,12 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
 
+// After eviction, allow a working set to rebuild before another eviction.
+// Otherwise an instruction and its operands can fault each other out forever.
+// A run of successful faults is a heuristic for progress, not proof that an
+// instruction retired. It also permits long scans with no explicit unmaps.
+const faultsBeforeEviction = 32
+
 // HandleUserFault handles an application page fault. sp is the faulting
 // application thread's stack pointer.
 //
@@ -45,9 +51,8 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	// Don't bother trying existingPMAsLocked; in most cases, if we did have
 	// existing pmas, we wouldn't have faulted.
 
-	// Ensure that we have a usable vma. Here and below, since we are only
-	// asking for a single page, there is no possibility of partial success,
-	// and any error is immediately fatal.
+	// Ensure that we have a usable vma. The vma and pma lookups are
+	// for a single page, so neither can partially succeed.
 	mm.mappingMu.RLock()
 	vseg, _, err := mm.getVMAsLocked(ctx, ar, at, false)
 	if err != nil {
@@ -70,6 +75,14 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 
 	// Map the faulted page into the active AddressSpace.
 	err = mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+	cooldown := mm.faultCooldown.Load()
+	if err != nil && linuxerr.Equals(linuxerr.ENOMEM, err) {
+		err = mm.retryFaultLocked(ctx, pseg, ar, err)
+	}
+	// Count successful single-page retries too. A large PMA may never fit.
+	if err == nil && cooldown != 0 {
+		_ = mm.faultCooldown.CompareAndSwap(cooldown, cooldown-1)
+	}
 	mm.activeMu.RUnlock()
 	return err
 }

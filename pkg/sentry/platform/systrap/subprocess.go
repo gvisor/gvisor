@@ -1137,13 +1137,38 @@ func (s *subprocess) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRa
 
 // Unmap implements platform.AddressSpace.Unmap.
 func (s *subprocess) Unmap(addr hostarch.Addr, length uint64) {
+	if !s.TryUnmap(addr.MustToRange(length)) {
+		panic(fmt.Sprintf("munmap(%x, %x) failed: %v", addr, length, unix.ENOMEM))
+	}
+}
+
+// TryUnmap implements platform.EvictableAddressSpace.TryUnmap.
+func (s *subprocess) TryUnmap(ar hostarch.AddrRange) bool {
 	_, err := s.syscall(
 		unix.SYS_MUNMAP,
-		arch.SyscallArgument{Value: uintptr(addr)},
-		arch.SyscallArgument{Value: uintptr(length)})
-	if err != nil && err != errDeadSubprocess {
-		// We never expect this to happen.
-		panic(fmt.Sprintf("munmap(%x, %x)) failed: %v", addr, length, err))
+		arch.SyscallArgument{Value: uintptr(ar.Start)},
+		arch.SyscallArgument{Value: uintptr(ar.Length())})
+	switch err {
+	case nil, errDeadSubprocess:
+		return true
+	case unix.ENOMEM:
+		return false
+	default:
+		panic(fmt.Sprintf("munmap(%x, %x) failed: %v", ar.Start, ar.Length(), err))
+	}
+}
+
+// Evict implements platform.EvictableAddressSpace.Evict.
+func (s *subprocess) Evict(ar hostarch.AddrRange) {
+	// A thread executing a syscall trampoline cannot fault in its code.
+	keep := usertrap.TableRange()
+	// Eviction is best-effort. Even a partial eviction may free up enough
+	// host mappings for the caller to retry the failed operation.
+	if ar.Start < keep.Start {
+		_ = s.TryUnmap(hostarch.AddrRange{Start: ar.Start, End: min(ar.End, keep.Start)})
+	}
+	if ar.End > keep.End {
+		_ = s.TryUnmap(hostarch.AddrRange{Start: max(ar.Start, keep.End), End: ar.End})
 	}
 }
 

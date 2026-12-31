@@ -427,6 +427,20 @@ type AddressSpace interface {
 	AddressSpaceIO
 }
 
+// EvictableAddressSpace is an optional extension for platforms with a
+// limited number of host mappings. Eviction does not release the backing
+// pages. The platform must support taking faults to reinstall them.
+type EvictableAddressSpace interface {
+	// TryUnmap is equivalent to Unmap, but may return false on mapping
+	// pressure. The caller must then complete the unmap before releasing
+	// any backing pages.
+	TryUnmap(ar hostarch.AddrRange) bool
+
+	// Evict may remove mappings in ar that can be faulted back in. It
+	// must preserve any ranges needed by the platform to handle faults.
+	Evict(ar hostarch.AddrRange)
+}
+
 // AddressSpaceOptions contains options for Platform.NewAddressSpace.
 type AddressSpaceOptions struct {
 	// DisableSyscallPatching is used by systrap to indicate that the platform must not patch

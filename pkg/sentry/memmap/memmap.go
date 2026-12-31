@@ -464,6 +464,15 @@ const (
 	PlatformEffectCommit
 )
 
+// RetryableFile is a File whose platform mappings can be retried.
+type RetryableFile interface {
+	File
+
+	// CanRetryMapping reports whether replaying a mapping at the original
+	// offset and length is safe. The file may still require this alignment.
+	CanRetryMapping() bool
+}
+
 // File represents a host file that may be mapped into an platform.AddressSpace.
 type File interface {
 	// All pages in a File are reference-counted.

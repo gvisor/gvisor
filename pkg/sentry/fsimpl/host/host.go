@@ -1207,7 +1207,7 @@ func (i *inode) Translate(ctx context.Context, required, optional memmap.Mappabl
 	return []memmap.Translation{
 		{
 			Source: optional,
-			File:   &i.mmapFile,
+			File:   fsutil.RegularFileMapping{MmapCachedFile: &i.mmapFile},
 			Offset: optional.Start,
 			Perms:  hostarch.AnyAccess,
 		},

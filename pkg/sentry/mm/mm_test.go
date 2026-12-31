@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -1356,7 +1357,7 @@ func (f *bufferedIOFallbackFile) BufferWriteAt(off uint64, src []byte) (uint64, 
 
 type bufferedIOFallbackMappable struct {
 	*SpecialMappable
-	file *bufferedIOFallbackFile
+	file memmap.File
 }
 
 func (m *bufferedIOFallbackMappable) Translate(ctx context.Context, required, optional memmap.MappableRange, at hostarch.AccessType) ([]memmap.Translation, error) {
@@ -1446,5 +1447,320 @@ func TestGetByteSlicePtrZeroed(t *testing.T) {
 			}
 		}
 		putByteSlicePtr(s)
+	}
+}
+
+type pressureMap struct {
+	addr hostarch.Addr
+	fr   memmap.FileRange
+	at   hostarch.AccessType
+}
+
+// pressureAS injects mapping failures without changing host resource limits.
+type pressureAS struct {
+	platform.AddressSpace
+	failures  []error
+	maps      []pressureMap
+	failUnmap bool
+	retried   hostarch.AddrRange
+	evicted   []hostarch.AddrRange
+}
+
+func (as *pressureAS) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.FileRange, at hostarch.AccessType, precommit bool) error {
+	as.maps = append(as.maps, pressureMap{addr, fr, at})
+	if len(as.failures) > 0 {
+		err := as.failures[0]
+		as.failures = as.failures[1:]
+		if err != nil {
+			return err
+		}
+	}
+	return as.AddressSpace.MapFile(addr, f, fr, at, precommit)
+}
+
+func (as *pressureAS) TryUnmap(ar hostarch.AddrRange) bool {
+	if as.failUnmap {
+		return false
+	}
+	as.AddressSpace.Unmap(ar.Start, uint64(ar.Length()))
+	return true
+}
+
+func (as *pressureAS) Unmap(addr hostarch.Addr, length uint64) {
+	as.AddressSpace.Unmap(addr, length)
+	as.retried = addr.MustToRange(length)
+}
+
+func (as *pressureAS) Evict(ar hostarch.AddrRange) {
+	as.AddressSpace.Unmap(ar.Start, uint64(ar.Length()))
+	as.evicted = append(as.evicted, ar)
+}
+
+type retryableTestFile struct{ memmap.File }
+
+func (retryableTestFile) CanRetryMapping() bool { return true }
+
+func TestRetryableFilePressure(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	fr, err := mm.mf.Allocate(3*pageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &bufferedIOFallbackMappable{
+		SpecialMappable: NewSpecialMappable("regular", mm.mf, fr),
+		file:            retryableTestFile{mm.mf},
+	}
+	defer m.DecRef(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          3 * pageSize,
+		MappingIdentity: m,
+		Mappable:        m,
+		Perms:           hostarch.Read,
+		MaxPerms:        hostarch.Read,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyIn(ctx, addr, make([]byte, 3*pageSizeInt), usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	// Supply a separate MemoryFile mapping to make room for the retry.
+	other, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length: pageSize, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.HandleUserFault(ctx, other, hostarch.Write, 0); err != nil {
+		t.Fatal(err)
+	}
+	as := &pressureAS{AddressSpace: mm.as, failures: []error{unix.ENOMEM}}
+	mm.as = as
+	if err := mm.HandleUserFault(ctx, addr+pageSizeAddr, hostarch.Read, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(as.evicted, []hostarch.AddrRange{other.MustToRange(pageSize)}) {
+		t.Fatalf("expected to evict only the MemoryFile mapping, got %v", as.evicted)
+	}
+	if len(as.maps) != 2 || as.maps[0].fr.Length() != 3*pageSize || as.maps[0] != as.maps[1] || as.maps[1].at != hostarch.Read {
+		t.Fatalf("unexpected eviction or retry: evicted %v, maps %+v", as.evicted, as.maps)
+	}
+}
+
+func TestMappingPressure(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	as := &pressureAS{AddressSpace: mm.as}
+	mm.as = as
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   3 * pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Repeat([]byte{0x42}, 3*pageSizeInt)
+	if _, err := mm.CopyOut(ctx, addr, want, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A mapping backed by a different file must survive the eviction.
+	fr, err := mm.mf.Allocate(pageSize, pgalloc.AllocOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &bufferedIOFallbackMappable{
+		SpecialMappable: NewSpecialMappable("other", mm.mf, fr),
+		file:            &bufferedIOFallbackFile{MemoryFile: mm.mf},
+	}
+	defer m.DecRef(ctx)
+	other, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          pageSize,
+		MappingIdentity: m,
+		Mappable:        m,
+		Perms:           hostarch.ReadWrite,
+		MaxPerms:        hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.EnsurePMAsExist(ctx, other, int64(pageSize), usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A second evictable range must not be coalesced across other.
+	last, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.HandleUserFault(ctx, last, hostarch.Write, 0); err != nil {
+		t.Fatal(err)
+	}
+	as.maps = nil
+	rss := mm.ResidentSetSize()
+	wantEvicted := []hostarch.AddrRange{addr.MustToRange(3 * pageSize), last.MustToRange(pageSize)}
+	checkFault := func(a hostarch.Addr, failure, wantErr error, wantMaps int, evict bool) {
+		t.Helper()
+		as.failures, as.maps, as.evicted = nil, nil, nil
+		if failure != nil {
+			as.failures = []error{failure}
+		}
+		if err := mm.HandleUserFault(ctx, a, hostarch.Read, 0); err != wantErr {
+			t.Fatalf("fault at %#x: got %v, want %v", a, err, wantErr)
+		}
+		if len(as.maps) != wantMaps {
+			t.Fatalf("got %d maps, want %d", len(as.maps), wantMaps)
+		}
+		if evict {
+			if !slices.Equal(as.evicted, wantEvicted) {
+				t.Errorf("evicted %v, want %v", as.evicted, wantEvicted)
+			}
+		} else if len(as.evicted) != 0 {
+			t.Errorf("unexpected eviction: %v", as.evicted)
+		}
+		if wantMaps == 2 {
+			first, retry := as.maps[0], as.maps[1]
+			offset := first.fr.Start + uint64(a-first.addr)
+			if retry.addr != a || retry.fr.Length() != pageSize || retry.fr.Start != offset || retry.at != first.at {
+				t.Errorf("retry mapped %+v, want only the faulting page at %#x with offset %#x and permissions %v", retry, a, offset, first.at)
+			}
+		}
+		if got := mm.ResidentSetSize(); got != rss {
+			t.Errorf("RSS changed from %d to %d", rss, got)
+		}
+	}
+	checkFault(addr, nil, nil, 1, false)
+	checkFault(addr, unix.EIO, unix.EIO, 1, false)
+	checkFault(other, unix.ENOMEM, unix.ENOMEM, 1, false)
+	checkFault(addr+pageSizeAddr, unix.ENOMEM, nil, 2, true)
+	// An immediate second pressure fault must not evict the page we
+	// just installed. A single page may still fit even if the PMA does not.
+	checkFault(addr, unix.ENOMEM, nil, 2, false)
+	checkFault(last, unix.ENOMEM, unix.ENOMEM, 1, false)
+	// A long scan may need multiple evictions with no explicit unmap.
+	for i := 1; i < faultsBeforeEviction-1; i++ {
+		checkFault(addr, unix.ENOMEM, nil, 2, false)
+	}
+	checkFault(last, unix.ENOMEM, unix.ENOMEM, 1, false)
+	checkFault(last, nil, nil, 1, false)
+	checkFault(last, unix.ENOMEM, nil, 2, true)
+
+	as.failUnmap, as.evicted = true, nil
+	middle := hostarch.AddrRange{Start: addr + pageSizeAddr, End: addr + 2*pageSizeAddr}
+	if err := mm.MUnmap(ctx, middle.Start, pageSize); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(as.evicted, wantEvicted) || as.retried != middle {
+		t.Fatalf("evicted %v, retried %v, want %v and %v", as.evicted, as.retried, wantEvicted, middle)
+	}
+	if got := mm.ResidentSetSize(); got != rss-pageSize {
+		t.Errorf("RSS: got %d, want %d", got, rss-pageSize)
+	}
+	// An explicit unmap allows another eviction, but a persistent error
+	// must be returned after a single retry.
+	as.failures, as.maps = []error{unix.ENOMEM, unix.ENOMEM}, nil
+	if err := mm.HandleUserFault(ctx, addr, hostarch.Read, 0); err != unix.ENOMEM || len(as.maps) != 2 {
+		t.Fatalf("persistent failure: got %v after %d maps, want ENOMEM after 2", err, len(as.maps))
+	}
+	for _, a := range []hostarch.Addr{addr, middle.End} {
+		got := make([]byte, pageSizeInt)
+		if _, err := mm.CopyIn(ctx, a, got, usermem.IOOpts{}); err != nil || !bytes.Equal(got, want[:pageSizeInt]) {
+			t.Errorf("page at %#x did not retain its contents: %v", a, err)
+		}
+	}
+}
+
+// TestMappingPressureDuringFork checks that eviction cannot leave writable
+// platform mappings behind when the PMAs become copy-on-write.
+func TestMappingPressureDuringFork(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.CopyOut(ctx, addr, []byte{1}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mm.HandleUserFault(ctx, addr, hostarch.Write, 0); err != nil {
+		t.Fatal(err)
+	}
+	as := &pressureAS{AddressSpace: mm.as, failUnmap: true}
+	mm.as = as
+	child, err := mm.Fork(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.DecUsers(ctx)
+	want := hostarch.AddrRange{Start: addr, End: addr + pageSizeAddr}
+	if len(as.evicted) != 1 || as.evicted[0] != want || as.retried != want {
+		t.Fatalf("fork evicted %v, retried %v, want %v", as.evicted, as.retried, want)
+	}
+	as.failures = []error{unix.ENOMEM}
+	if err := mm.HandleUserFault(ctx, addr, hostarch.Read, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(as.maps) != 2 || as.maps[0] != as.maps[1] || as.maps[1].at != hostarch.Read {
+		t.Fatalf("got %+v, want two identical read-only mappings", as.maps)
+	}
+	as.failUnmap = false
+	if _, err := mm.CopyOut(ctx, addr, []byte{2}, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	var got [1]byte
+	if _, err := child.CopyIn(ctx, addr, got[:], usermem.IOOpts{}); err != nil || got[0] != 1 {
+		t.Errorf("child read got %v, %v, want [1], nil", got, err)
+	}
+}
+
+// TestMappingPressureLaterWindow fails the second MapFile of a single
+// fault. Recovery must leave the faulting page in the first window mapped.
+func TestMappingPressureLaterWindow(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	// Exceed mapASLocked's singleMapThreshold without committing memory.
+	fr, err := mm.mf.Allocate((1<<30)+pageSize, pgalloc.AllocOpts{Mode: pgalloc.AllocateUncommitted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewSpecialMappable("large", mm.mf, fr)
+	defer m.DecRef(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:          fr.Length(),
+		MappingIdentity: m,
+		Mappable:        m,
+		Perms:           hostarch.ReadWrite,
+		MaxPerms:        hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mm.EnsurePMAsExist(ctx, addr, int64(fr.Length()), usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	as := &pressureAS{AddressSpace: mm.as, failures: []error{nil, unix.ENOMEM}}
+	mm.as = as
+	if err := mm.HandleUserFault(ctx, addr, hostarch.Read, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(as.maps) != 3 || as.maps[1].addr <= addr || as.maps[2].addr != addr || as.maps[2].fr.Length() != pageSize {
+		t.Fatalf("got %+v, want two windows followed by a retry of the first page", as.maps)
 	}
 }
