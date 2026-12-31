@@ -264,6 +264,12 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"tcp_sack":            fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: tcpSackSysctl}),
 			"tcp_wmem":            fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: tcpWMemSysctl}),
 
+			// Backed by the stack so the file reflects the boundary that is
+			// actually enforced: netstack reports its configured value and
+			// hostinet reports the host's. Writable (like ip_local_port_range)
+			// so a container runtime can set net.ipv4.ip_unprivileged_port_start.
+			"ip_unprivileged_port_start": fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: ipUnprivilegedPortStartSysctl}),
+
 			// The following files are simple stubs until they are implemented in
 			// netstack, most of these files are configuration related. We use the
 			// value closest to the actual netstack behavior or any empty file, all
@@ -484,6 +490,7 @@ const (
 	tcpRMemSysctl
 	tcpSackSysctl
 	tcpWMemSysctl
+	ipUnprivilegedPortStartSysctl
 )
 
 // netnsSysctlFile is a /proc/sys/net file whose value belongs to the network
@@ -615,6 +622,8 @@ func (d *netnsSysctlData) value() (vfs.WritableDynamicBytesSource, error) {
 		return &tcpSackData{stack: stack}, nil
 	case tcpWMemSysctl:
 		return &tcpMemData{stack: stack, dir: tcpWMem, file: d.file}, nil
+	case ipUnprivilegedPortStartSysctl:
+		return &ipUnprivilegedPortStart{stack: stack}, nil
 	default:
 		panic(fmt.Sprintf("unknown sysctl: %v", d.file.sysctl))
 	}
@@ -958,6 +967,45 @@ func (pr *portRange) Write(ctx context.Context, _ *vfs.FileDescription, src user
 	}
 
 	if err := pr.stack.SetPortRange(uint16(ports[0]), uint16(ports[1])); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// ipUnprivilegedPortStart implements vfs.WritableDynamicBytesSource for
+// /proc/sys/net/ipv4/ip_unprivileged_port_start.
+type ipUnprivilegedPortStart struct {
+	stack inet.Stack
+}
+
+var _ vfs.WritableDynamicBytesSource = (*ipUnprivilegedPortStart)(nil)
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (ps *ipUnprivilegedPortStart) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	_, err := fmt.Fprintf(buf, "%d\n", ps.stack.UnprivilegedPortStart())
+	return err
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (ps *ipUnprivilegedPortStart) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if offset != 0 {
+		// No need to handle partial writes thus far.
+		return 0, linuxerr.EINVAL
+	}
+
+	ports := make([]int32, 1)
+	n, err := ParseInt32Vec(ctx, src, ports)
+	if err != nil || n == 0 {
+		return 0, err
+	}
+
+	// The boundary is a uint16.
+	if ports[0] < 0 || ports[0] > math.MaxUint16 {
+		return 0, linuxerr.EINVAL
+	}
+
+	// The stack rejects a boundary that would overlap the ephemeral port range.
+	if err := ps.stack.SetUnprivilegedPortStart(uint16(ports[0])); err != nil {
 		return 0, err
 	}
 	return n, nil

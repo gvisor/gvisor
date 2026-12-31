@@ -21,6 +21,7 @@ package stack
 import (
 	"fmt"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
@@ -155,6 +156,19 @@ func (*Stack) SetAllowExternalLoopbackTraffic(tcpip.NetworkProtocolNumber, bool)
 
 // SetPortRange implements inet.Stack.SetPortRange.
 func (*Stack) SetPortRange(uint16, uint16) error {
+	return linuxerr.EACCES
+}
+
+// UnprivilegedPortStart implements inet.Stack.UnprivilegedPortStart.
+//
+// The plugin stack does not expose its own boundary, so this reports the
+// Linux default.
+func (*Stack) UnprivilegedPortStart() uint16 {
+	return linux.PROT_SOCK
+}
+
+// SetUnprivilegedPortStart implements inet.Stack.SetUnprivilegedPortStart.
+func (*Stack) SetUnprivilegedPortStart(uint16) error {
 	return linuxerr.EACCES
 }
 
