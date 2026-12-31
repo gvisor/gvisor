@@ -165,6 +165,13 @@ func ConfigureAddressSpace(taskSize uintptr) {
 	preferredTopDownBaseMin = preferredTopDownAllocMin + preferredAllocationGap
 }
 
+// TaskSize returns the end of the address space of a 64-bit application. It is
+// TASK_SIZE in Linux. The platform may limit mappings to lower addresses; see
+// MmapLayout.MaxAddr.
+func TaskSize() hostarch.Addr {
+	return maxAddr64
+}
+
 // Context64 represents an ARM64 context.
 //
 // +stateify savable

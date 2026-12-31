@@ -101,6 +101,13 @@ const (
 	minMmapRand64 = (1 << 26) * hostarch.PageSize
 )
 
+// TaskSize returns the end of the address space of a 64-bit application. It is
+// TASK_SIZE in Linux. The platform may limit mappings to lower addresses; see
+// MmapLayout.MaxAddr.
+func TaskSize() hostarch.Addr {
+	return maxAddr64
+}
+
 // Context64 represents an AMD64 context.
 //
 // +stateify savable

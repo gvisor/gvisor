@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/rand"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
@@ -335,7 +336,9 @@ func (mm *MemoryManager) MUnmap(ctx context.Context, addr hostarch.Addr, length 
 		return linuxerr.EINVAL
 	}
 	ar, ok := addr.ToRange(uint64(la))
-	if !ok {
+	// Compare to arch.TaskSize rather than mm.layout.MaxAddr, which may be lower:
+	// unmapping addresses that the platform can't map is valid.
+	if !ok || ar.End > arch.TaskSize() {
 		return linuxerr.EINVAL
 	}
 

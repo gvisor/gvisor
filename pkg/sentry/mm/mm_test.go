@@ -16,6 +16,7 @@ package mm
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"testing"
@@ -1102,6 +1103,73 @@ func wantError(t *testing.T, want *errors.Error, op string, err error) {
 	t.Helper()
 	if !linuxerr.Equals(want, err) {
 		t.Errorf("%s got err %v want %v", op, err, want)
+	}
+}
+
+// TestMUnmapEndBeyondTaskSize tests that MUnmap fails with EINVAL, without
+// unmapping anything, if the range ends beyond TaskSize.
+func TestMUnmapEndBeyondTaskSize(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:  pageSize,
+		Private: true,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	toEnd := uint64(arch.TaskSize()) - uint64(addr)
+
+	for _, length := range []uint64{toEnd + 1, toEnd + pageSize, 1 << 63} {
+		wantError(t, linuxerr.EINVAL, fmt.Sprintf("MUnmap(%#x, %#x)", addr, length), mm.MUnmap(ctx, addr, length))
+		if got := mm.VirtualMemorySize(); got != pageSize {
+			t.Fatalf("after MUnmap(%#x, %#x): %d bytes are mapped, want %d", addr, length, got, pageSize)
+		}
+	}
+
+	// A range that ends at TaskSize is valid.
+	if err := mm.MUnmap(ctx, addr, toEnd); err != nil {
+		t.Errorf("MUnmap(%#x, %#x) got err %v want nil", addr, toEnd, err)
+	}
+	if got := mm.VirtualMemorySize(); got != 0 {
+		t.Errorf("%d bytes are mapped after MUnmap, want 0", got)
+	}
+}
+
+// TestMUnmapAcrossMaxAddr tests that MUnmap accepts ranges beyond the highest
+// mappable address, which may be lower than TaskSize.
+func TestMUnmapAcrossMaxAddr(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	mm.layout.MaxAddr = arch.TaskSize() - 16*pageSizeAddr
+	mm.layout.TopDownBase = mm.layout.MaxAddr
+	lastPage := mm.layout.MaxAddr - pageSizeAddr
+	if _, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:  pageSize,
+		Addr:    lastPage,
+		Fixed:   true,
+		Private: true,
+	}); err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+
+	// Nothing is mapped here.
+	if err := mm.MUnmap(ctx, mm.layout.MaxAddr, pageSize); err != nil {
+		t.Errorf("MUnmap(MaxAddr) got err %v want nil", err)
+	}
+	if got := mm.VirtualMemorySize(); got != pageSize {
+		t.Errorf("%d bytes are mapped after MUnmap(MaxAddr), want %d", got, pageSize)
+	}
+
+	if err := mm.MUnmap(ctx, lastPage, 2*pageSize); err != nil {
+		t.Errorf("MUnmap across MaxAddr got err %v want nil", err)
+	}
+	if got := mm.VirtualMemorySize(); got != 0 {
+		t.Errorf("%d bytes are mapped after MUnmap across MaxAddr, want 0", got)
 	}
 }
 
