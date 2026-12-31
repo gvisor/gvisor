@@ -143,6 +143,20 @@ func (u *Update) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs
 	return c.ID, c.Spec, nil
 }
 
+// validateBlkioWeight converts a --blkio-weight value to the OCI weight.
+// A value of 0 returns nil so Execute preserves the existing weight. Any
+// other value must be in the range [10, 1000] accepted by cgroup
+// blkio.weight.
+func validateBlkioWeight(weight int) (*uint16, error) {
+	if weight == 0 {
+		return nil, nil
+	}
+	if weight < 10 || weight > 1000 {
+		return nil, fmt.Errorf("blkio-weight must be between 10 and 1000, got %d", weight)
+	}
+	return u16Ptr(uint16(weight)), nil
+}
+
 // Execute implements subcommands.Command.Execute.
 func (u *Update) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
 	if f.NArg() != 1 {
@@ -187,8 +201,13 @@ func (u *Update) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcom
 			return util.Errorf("Intel RDT support is not yet implemented")
 		}
 
-		if u.blkioWeight != 0 {
-			r.BlockIO.Weight = u16Ptr(uint16(u.blkioWeight))
+		weight, err := validateBlkioWeight(u.blkioWeight)
+		if err != nil {
+			return util.Errorf("%v", err)
+		}
+
+		if weight != nil {
+			r.BlockIO.Weight = weight
 		}
 
 		r.CPU.Cpus = u.cpusetCpus
