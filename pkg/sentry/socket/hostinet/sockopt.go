@@ -159,10 +159,10 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level, name int, optValAddr hostarch
 	// Special case send/recv timeouts since those are handled internally.
 	if level == linux.SOL_SOCKET {
 		switch name {
-		case linux.SO_RCVTIMEO:
+		case linux.SO_RCVTIMEO, linux.SO_RCVTIMEO_NEW:
 			recvTimeout := linux.NsecToTimeval(s.RecvTimeout())
 			return &recvTimeout, nil
-		case linux.SO_SNDTIMEO:
+		case linux.SO_SNDTIMEO, linux.SO_SNDTIMEO_NEW:
 			sndTimeout := linux.NsecToTimeval(s.SendTimeout())
 			return &sndTimeout, nil
 		}
@@ -222,19 +222,23 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level, name int, opt []byte) *syserr
 	// Special case send/recv timeouts since those are handled internally.
 	if level == linux.SOL_SOCKET {
 		switch name {
-		case linux.SO_RCVTIMEO:
-			optLen := linux.SizeOfTimeval
+		case linux.SO_RCVTIMEO, linux.SO_RCVTIMEO_NEW:
+			if len(opt) < linux.SizeOfTimeval {
+				return syserr.ErrInvalidArgument
+			}
 			var v linux.Timeval
-			v.UnmarshalBytes(opt[:optLen])
+			v.UnmarshalBytes(opt[:linux.SizeOfTimeval])
 			if v.Usec < 0 || v.Usec >= int64(time.Second/time.Microsecond) {
 				return syserr.ErrDomain
 			}
 			s.SetRecvTimeout(v.ToNsecCapped())
 			return nil
-		case linux.SO_SNDTIMEO:
-			optLen := linux.SizeOfTimeval
+		case linux.SO_SNDTIMEO, linux.SO_SNDTIMEO_NEW:
+			if len(opt) < linux.SizeOfTimeval {
+				return syserr.ErrInvalidArgument
+			}
 			var v linux.Timeval
-			v.UnmarshalBytes(opt[:optLen])
+			v.UnmarshalBytes(opt[:linux.SizeOfTimeval])
 			if v.Usec < 0 || v.Usec >= int64(time.Second/time.Microsecond) {
 				return syserr.ErrDomain
 			}

@@ -579,11 +579,11 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch
 			}
 			return &passcred, nil
 
-		case linux.SO_SNDTIMEO:
+		case linux.SO_SNDTIMEO, linux.SO_SNDTIMEO_NEW:
 			sendTimeout := linux.NsecToTimeval(s.SendTimeout())
 			return &sendTimeout, nil
 
-		case linux.SO_RCVTIMEO:
+		case linux.SO_RCVTIMEO, linux.SO_RCVTIMEO_NEW:
 			recvTimeout := linux.NsecToTimeval(s.RecvTimeout())
 			return &recvTimeout, nil
 		}
@@ -691,7 +691,7 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level int, name int, opt []byte) *sy
 
 			return nil
 
-		case linux.SO_SNDTIMEO:
+		case linux.SO_SNDTIMEO, linux.SO_SNDTIMEO_NEW:
 			if len(opt) < linux.SizeOfTimeval {
 				return syserr.ErrInvalidArgument
 			}
@@ -704,7 +704,7 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level int, name int, opt []byte) *sy
 			s.SetSendTimeout(v.ToNsecCapped())
 			return nil
 
-		case linux.SO_RCVTIMEO:
+		case linux.SO_RCVTIMEO, linux.SO_RCVTIMEO_NEW:
 			if len(opt) < linux.SizeOfTimeval {
 				return syserr.ErrInvalidArgument
 			}
