@@ -811,3 +811,61 @@ func TestNewSelf(t *testing.T) {
 		}
 	})
 }
+
+func TestUninstallSharedAncestor(t *testing.T) {
+	t.Run("removes leaf and empty ancestors", func(t *testing.T) {
+		root := t.TempDir()
+		parent := filepath.Join(root, "parent.slice")
+		leaf := filepath.Join(parent, "c1")
+		if err := os.MkdirAll(leaf, 0o755); err != nil {
+			t.Fatalf("os.MkdirAll(): %v", err)
+		}
+
+		cg := &cgroupV2{
+			Mountpoint: root,
+			Path:       "/parent.slice/c1",
+			Own:        []string{parent, leaf},
+		}
+		if err := cg.Uninstall(); err != nil {
+			t.Fatalf("Uninstall() error: %v", err)
+		}
+		if _, err := os.Stat(leaf); !os.IsNotExist(err) {
+			t.Errorf("leaf %q still exists after Uninstall", leaf)
+		}
+		if _, err := os.Stat(parent); !os.IsNotExist(err) {
+			t.Errorf("empty ancestor %q still exists after Uninstall", parent)
+		}
+	})
+
+	t.Run("skips non-empty shared ancestor", func(t *testing.T) {
+		root := t.TempDir()
+		grandparent := filepath.Join(root, "a.slice")
+		parent := filepath.Join(grandparent, "b.slice")
+		leaf := filepath.Join(parent, "c1")
+		sibling := filepath.Join(parent, "c2")
+		if err := os.MkdirAll(leaf, 0o755); err != nil {
+			t.Fatalf("os.MkdirAll(%q): %v", leaf, err)
+		}
+		if err := os.MkdirAll(sibling, 0o755); err != nil {
+			t.Fatalf("os.MkdirAll(%q): %v", sibling, err)
+		}
+
+		cg := &cgroupV2{
+			Mountpoint: root,
+			Path:       "/a.slice/b.slice/c1",
+			Own:        []string{grandparent, parent, leaf},
+		}
+		if err := cg.Uninstall(); err != nil {
+			t.Fatalf("Uninstall() error: %v", err)
+		}
+		if _, err := os.Stat(leaf); !os.IsNotExist(err) {
+			t.Errorf("leaf %q still exists after Uninstall", leaf)
+		}
+		if _, err := os.Stat(parent); err != nil {
+			t.Errorf("shared ancestor %q missing after Uninstall: %v", parent, err)
+		}
+		if _, err := os.Stat(sibling); err != nil {
+			t.Errorf("sibling %q missing after Uninstall: %v", sibling, err)
+		}
+	})
+}

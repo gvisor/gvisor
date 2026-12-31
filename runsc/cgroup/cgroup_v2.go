@@ -220,7 +220,8 @@ func (c *cgroupV2) Update(res *specs.LinuxResources) error {
 // Uninstall removes the settings done in Install(). If cgroup path already
 // existed when Install() was called, Uninstall is a noop.
 func (c *cgroupV2) Uninstall() error {
-	log.Debugf("Deleting cgroup %q", c.MakePath(""))
+	leaf := c.MakePath("")
+	log.Debugf("Deleting cgroup %q", leaf)
 
 	// If we try to remove the cgroup too soon after killing the sandbox we
 	// might get EBUSY, so we retry for a few seconds until it succeeds.
@@ -232,6 +233,21 @@ func (c *cgroupV2) Uninstall() error {
 	for i := len(c.Own) - 1; i >= 0; i-- {
 		current := c.Own[i]
 		log.Debugf("Removing cgroup for path=%q", current)
+
+		if current != leaf {
+			// Ancestor directories may be shared with sibling containers that
+			// started concurrently. On cgroupfs, rmdir returns EBUSY when child
+			// cgroups exist (ENOTEMPTY on regular filesystems). Stop removing
+			// ancestors without failing deletion of this container.
+			if err := unix.Rmdir(current); err != nil && !os.IsNotExist(err) {
+				if errors.Is(err, unix.EBUSY) || errors.Is(err, unix.ENOTEMPTY) {
+					log.Debugf("Ancestor cgroup %q is not empty, skipping removal: %v", current, err)
+					break
+				}
+				return fmt.Errorf("removing cgroup path %q: %w", current, err)
+			}
+			continue
+		}
 
 		fn := func() error {
 			err := unix.Rmdir(current)
