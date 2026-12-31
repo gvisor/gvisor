@@ -183,5 +183,6 @@ go_test(
         "//pkg/sentry/usage",
         "//pkg/sentry/vfs",
         "//pkg/usermem",
+        "//pkg/waiter",
     ],
 )

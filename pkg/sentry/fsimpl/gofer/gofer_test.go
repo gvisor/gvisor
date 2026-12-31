@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 func TestDestroyIdempotent(t *testing.T) {
@@ -252,6 +253,7 @@ func (s *recycledInoConnImpl) SupportedMessages() []lisafs.MID {
 		lisafs.OpenAt,
 		lisafs.Close,
 		lisafs.Flush,
+		lisafs.UnlinkAt,
 	}
 }
 
@@ -325,6 +327,10 @@ func (fd *recycledInoControlFD) Open(flags uint32) (*lisafs.OpenFD, int, error) 
 	ofd := &recycledInoOpenFD{stat: fd.stat}
 	ofd.Init(fd.FD(), flags, ofd)
 	return &ofd.OpenFD, -1, nil
+}
+
+func (fd *recycledInoControlFD) Unlink(name string, flags uint32) error {
+	return nil
 }
 
 type recycledInoOpenFD struct {
@@ -405,7 +411,7 @@ func mountTestLisafsFSWithOpts(t *testing.T, targetStat lisafs.Statx, extraOpts 
 
 	root := mntns.Root(ctx)
 	t.Cleanup(func() { root.DecRef(ctx) })
-	return ctx, creds, connImpl, vfsObj, root
+	return vfs.WithMountNamespace(ctx, mntns), creds, connImpl, vfsObj, root
 }
 
 // TestOpenAtRecycledInoTypeChange reproduces host inode number recycling across
@@ -813,5 +819,86 @@ func TestCompleteRestoreDirectFSNoProcSelfFD(t *testing.T) {
 	err := fs.CompleteRestore(ctx, vfs.CompleteRestoreOptions{})
 	if err == nil || !strings.Contains(err.Error(), "SetProcSelfFD") {
 		t.Fatalf("CompleteRestore() = %v, want SetProcSelfFD error", err)
+	}
+}
+
+// TestInotifyObservesDeadDentry checks that a removed dentry is dead and
+// marked deleted when inotify waiters are notified of the removal. Waiters run
+// synchronously on the goroutine that removes the dentry. If an event is
+// emitted before the removal is committed, the IsDead check fails; if IsDead
+// blocks on Dentry.mu, which the remover still holds at that point, the
+// failure is a deadlock.
+func TestInotifyObservesDeadDentry(t *testing.T) {
+	for _, isDir := range []bool{false, true} {
+		for _, keepRef := range []bool{true, false} {
+			t.Run(fmt.Sprintf("dir=%t/keepRef=%t", isDir, keepRef), func(t *testing.T) {
+				mode := uint16(linux.S_IFREG | 0644)
+				mask := uint32(linux.IN_ATTRIB | linux.IN_DELETE | linux.IN_DELETE_SELF)
+				if isDir {
+					mode = linux.S_IFDIR | 0755
+					mask = linux.IN_DELETE | linux.IN_ISDIR | linux.IN_DELETE_SELF
+				}
+				ctx, creds, _, vfsObj, root := mountTestLisafsFS(t, lisafs.Statx{
+					Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_NLINK | linux.STATX_SIZE,
+					Mode:     mode,
+					DevMajor: 0,
+					DevMinor: 1,
+					Ino:      2,
+					Nlink:    1,
+				})
+				creds = auth.NewRootCredentials(creds.UserNamespace)
+				inotifyFD, err := vfs.NewInotifyFD(ctx, vfsObj, linux.O_NONBLOCK)
+				if err != nil {
+					t.Fatalf("NewInotifyFD: %v", err)
+				}
+				defer inotifyFD.DecRef(ctx)
+				ino := inotifyFD.Impl().(*vfs.Inotify)
+
+				pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+				vd, err := vfsObj.GetDentryAt(ctx, creds, pop, &vfs.GetDentryOptions{})
+				if err != nil {
+					t.Fatalf("GetDentryAt: %v", err)
+				}
+				target := vd.Dentry()
+				targetD := target.Impl().(*dentry)
+				if keepRef {
+					defer vd.DecRef(ctx)
+				}
+				if _, err := ino.AddWatch(root.Dentry(), mask); err != nil {
+					t.Fatalf("AddWatch(root): %v", err)
+				}
+				if _, err := ino.AddWatch(target, mask); err != nil {
+					t.Fatalf("AddWatch(target): %v", err)
+				}
+
+				called := 0
+				entry := waiter.NewFunctionEntry(waiter.ReadableEvents, func(waiter.EventMask) {
+					called++
+					if !target.IsDead() {
+						t.Errorf("inotify callback #%d: target.IsDead() = false, want true", called)
+					}
+					if !targetD.isDeleted() {
+						t.Errorf("inotify callback #%d: target.isDeleted() = false, want true", called)
+					}
+				})
+				ino.EventRegister(&entry)
+				defer ino.EventUnregister(&entry)
+
+				if !keepRef {
+					vd.DecRef(ctx)
+				}
+				if isDir {
+					err = vfsObj.RmdirAt(ctx, creds, pop)
+				} else {
+					err = vfsObj.UnlinkAt(ctx, creds, pop)
+				}
+				if err != nil {
+					t.Fatalf("remove (dir=%t): %v", isDir, err)
+				}
+				if called == 0 {
+					t.Fatal("inotify callback was not invoked")
+				}
+			})
+		}
 	}
 }

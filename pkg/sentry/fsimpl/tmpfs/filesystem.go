@@ -795,6 +795,13 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 	if replaced != nil {
 		newParentDir.removeChildLocked(replaced)
+	}
+	oldParentDir.removeChildLocked(renamed)
+	newParentDir.insertChildLocked(renamed, newName)
+	// Commit before decLinksLocked: it may drop the last inode reference,
+	// which notifies inotify watchers, and replaced must be dead by then.
+	toDecRef = vfsObj.CommitRenameReplaceDentry(ctx, &handle, &renamed.vfsd, replacedVFSD)
+	if replaced != nil {
 		if replaced.inode.isDir() {
 			// Remove links for replaced/. and replaced/..
 			replaced.inode.decLinksLocked(ctx)
@@ -802,9 +809,6 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		}
 		replaced.inode.decLinksLocked(ctx)
 	}
-	oldParentDir.removeChildLocked(renamed)
-	newParentDir.insertChildLocked(renamed, newName)
-	toDecRef = vfsObj.CommitRenameReplaceDentry(ctx, &handle, &renamed.vfsd, replacedVFSD)
 	oldParentDir.inode.touchCMtime()
 	if oldParentDir != newParentDir {
 		if renamed.inode.isDir() {
@@ -878,6 +882,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		return err
 	}
 	parentDir.removeChildLocked(child)
+	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	// Linux sends the parent's IN_DELETE|IN_ISDIR at rmdir() time, but
 	// defers the child's IN_DELETE_SELF/IN_IGNORED until the last ref is
 	// dropped. decLinksLocked() may emit the child notifications
@@ -886,7 +891,6 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	child.inode.decLinksLocked(ctx)     // link for child
 	parentDir.inode.decLinksLocked(ctx) // link for child/..
 	parentDir.inode.watches.Notify(ctx, name, linux.IN_DELETE|linux.IN_ISDIR, 0, vfs.InodeEvent, true /* unlinked */)
-	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	parentDir.inode.touchCMtime()
 	return nil
 }
@@ -1020,13 +1024,13 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if err := vfsObj.PrepareDeleteDentry(mntns, &child.vfsd); err != nil {
 		return err
 	}
+	parentDir.removeChildLocked(child)
+	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	// Generate inotify events. Note that this must take place before the link
 	// count of the child is decremented, or else the watches may be dropped
 	// before these events are added.
 	vfs.InotifyRemoveChild(ctx, &child.inode.watches, &parentDir.inode.watches, name)
-	parentDir.removeChildLocked(child)
 	child.inode.decLinksLocked(ctx)
-	toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd)
 	parentDir.inode.touchCMtime()
 	return nil
 }

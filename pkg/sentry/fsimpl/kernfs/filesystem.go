@@ -1167,10 +1167,10 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		replaceVFSD = replaced.VFSDentry()
 		replaced.setDeleted()
 	}
-	vfs.InotifyRename(ctx, src.inode.Watches(), srcDir.inode.Watches(), dstDir.inode.Watches(), oldName, newName, src.isDir())
 	for _, rc := range virtfs.CommitRenameReplaceDentry(ctx, &handle, srcVFSD, replaceVFSD) { // +checklocksforce: to may be nil, that's okay.
 		fs.deferDecRef(rc)
 	}
+	vfs.InotifyRename(ctx, src.inode.Watches(), srcDir.inode.Watches(), dstDir.inode.Watches(), oldName, newName, src.isDir())
 	return nil
 }
 
@@ -1227,6 +1227,12 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		return err
 	}
 	delete(parent.children, name)
+	child.setDeleted()
+	// Defer this decref and that of child below so that fs.mu and parent.dirMu
+	// are unlocked by then.
+	for _, rc := range virtfs.CommitDeleteDentry(ctx, vfsd) {
+		fs.deferDecRef(rc)
+	}
 	// Linux sends the parent's IN_DELETE|IN_ISDIR at rmdir() time, but
 	// defers the child's IN_DELETE_SELF/IN_IGNORED until the last ref is
 	// dropped. A removed kernfs dentry keeps one tree ref until we drop it
@@ -1236,13 +1242,7 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		child.inode.Watches().HandleDeletion(ctx)
 	}
 	parent.inode.Watches().Notify(ctx, name, linux.IN_DELETE|linux.IN_ISDIR, 0, vfs.InodeEvent, true /* unlinked */)
-	// Defer decref so that fs.mu and parentDentry.dirMu are unlocked by then.
 	fs.deferDecRef(child)
-	rcs := virtfs.CommitDeleteDentry(ctx, vfsd)
-	for _, rc := range rcs {
-		fs.deferDecRef(rc)
-	}
-	child.setDeleted()
 	return nil
 }
 
@@ -1444,14 +1444,14 @@ func (fs *Filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		return err
 	}
 	delete(parentDentry.children, name)
-	vfs.InotifyRemoveChild(ctx, d.inode.Watches(), parentDentry.inode.Watches(), name)
-	// Defer decref so that fs.mu and parentDentry.dirMu are unlocked by then.
-	fs.deferDecRef(d)
-	rcs := virtfs.CommitDeleteDentry(ctx, vfsd)
-	for _, rc := range rcs {
+	d.setDeleted()
+	// Defer this decref and that of d below so that fs.mu and
+	// parentDentry.dirMu are unlocked by then.
+	for _, rc := range virtfs.CommitDeleteDentry(ctx, vfsd) {
 		fs.deferDecRef(rc)
 	}
-	d.setDeleted()
+	vfs.InotifyRemoveChild(ctx, d.inode.Watches(), parentDentry.inode.Watches(), name)
+	fs.deferDecRef(d)
 	return nil
 }
 

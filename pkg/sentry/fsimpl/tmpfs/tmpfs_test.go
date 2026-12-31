@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // nextFileID is used to generate unique file names.
@@ -432,5 +433,159 @@ func TestHugeMountOption(t *testing.T) {
 				t.Errorf("mount options: got %q, want %q", got, test.wantOpts)
 			}
 		})
+	}
+}
+
+// TestInotifyObservesDeadDentry checks that a removed or replaced dentry is
+// dead when inotify waiters are notified of the removal. Waiters run
+// synchronously on the goroutine that removes the dentry. If an event is
+// emitted before the removal is committed, the IsDead check fails; if IsDead
+// blocks on Dentry.mu, which the remover still holds at that point, the
+// failure is a deadlock.
+func TestInotifyObservesDeadDentry(t *testing.T) {
+	setup := func(t *testing.T) (context.Context, *auth.Credentials, *vfs.VirtualFilesystem, vfs.VirtualDentry, *vfs.Inotify) {
+		t.Helper()
+		ctx := contexttest.Context(t)
+		creds := auth.CredentialsFromContext(ctx)
+		vfsObj := &vfs.VirtualFilesystem{}
+		if err := vfsObj.Init(ctx); err != nil {
+			t.Fatalf("vfsObj.Init: %v", err)
+		}
+		t.Cleanup(func() { vfsObj.Release(ctx) })
+		vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+			AllowUserMount: true,
+		})
+		mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{}, nil)
+		if err != nil {
+			t.Fatalf("NewMountNamespace: %v", err)
+		}
+		t.Cleanup(func() { mntns.DecRef(ctx) })
+		ctx = vfs.WithMountNamespace(ctx, mntns)
+		root := mntns.Root(ctx)
+		t.Cleanup(func() { root.DecRef(ctx) })
+
+		inotifyFD, err := vfs.NewInotifyFD(ctx, vfsObj, linux.O_NONBLOCK)
+		if err != nil {
+			t.Fatalf("NewInotifyFD: %v", err)
+		}
+		t.Cleanup(func() { inotifyFD.DecRef(ctx) })
+		return ctx, creds, vfsObj, root, inotifyFD.Impl().(*vfs.Inotify)
+	}
+
+	pathOp := func(root vfs.VirtualDentry, name string) *vfs.PathOperation {
+		return &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(name)}
+	}
+	createFile := func(t *testing.T, ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, name string) vfs.VirtualDentry {
+		t.Helper()
+		fd, err := vfsObj.OpenAt(ctx, creds, pathOp(root, name), &vfs.OpenOptions{
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+			Mode:  linux.ModeRegular | 0644,
+		})
+		if err != nil {
+			t.Fatalf("OpenAt(%q): %v", name, err)
+		}
+		fd.DecRef(ctx)
+		vd, err := vfsObj.GetDentryAt(ctx, creds, pathOp(root, name), &vfs.GetDentryOptions{})
+		if err != nil {
+			t.Fatalf("GetDentryAt(%q): %v", name, err)
+		}
+		return vd
+	}
+	createDir := func(t *testing.T, ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, name string) vfs.VirtualDentry {
+		t.Helper()
+		if err := vfsObj.MkdirAt(ctx, creds, pathOp(root, name), &vfs.MkdirOptions{Mode: 0755}); err != nil {
+			t.Fatalf("MkdirAt(%q): %v", name, err)
+		}
+		vd, err := vfsObj.GetDentryAt(ctx, creds, pathOp(root, name), &vfs.GetDentryOptions{})
+		if err != nil {
+			t.Fatalf("GetDentryAt(%q): %v", name, err)
+		}
+		return vd
+	}
+	watchAndCheck := func(t *testing.T, ino *vfs.Inotify, rootD, target, alive *vfs.Dentry, mask uint32, fn func()) {
+		t.Helper()
+		if _, err := ino.AddWatch(rootD, mask); err != nil {
+			t.Fatalf("AddWatch(root): %v", err)
+		}
+		if _, err := ino.AddWatch(target, mask); err != nil {
+			t.Fatalf("AddWatch(target): %v", err)
+		}
+		called := 0
+		entry := waiter.NewFunctionEntry(waiter.ReadableEvents, func(waiter.EventMask) {
+			called++
+			if !target.IsDead() {
+				t.Errorf("inotify callback #%d: target.IsDead() = false, want true", called)
+			}
+			if alive != nil && alive.IsDead() {
+				t.Errorf("inotify callback #%d: alive.IsDead() = true, want false", called)
+			}
+		})
+		ino.EventRegister(&entry)
+		defer ino.EventUnregister(&entry)
+		fn()
+		if called == 0 {
+			t.Fatal("inotify callback was not invoked")
+		}
+	}
+
+	for _, keepRef := range []bool{true, false} {
+		t.Run(fmt.Sprintf("UnlinkAt/keepRef=%t", keepRef), func(t *testing.T) {
+			ctx, creds, vfsObj, root, ino := setup(t)
+			vd := createFile(t, ctx, creds, vfsObj, root, "file")
+			target := vd.Dentry()
+			if keepRef {
+				defer vd.DecRef(ctx)
+			}
+			watchAndCheck(t, ino, root.Dentry(), target, nil, linux.IN_ATTRIB|linux.IN_DELETE|linux.IN_DELETE_SELF, func() {
+				if !keepRef {
+					vd.DecRef(ctx)
+				}
+				if err := vfsObj.UnlinkAt(ctx, creds, pathOp(root, "file")); err != nil {
+					t.Fatalf("UnlinkAt: %v", err)
+				}
+			})
+		})
+		t.Run(fmt.Sprintf("RmdirAt/keepRef=%t", keepRef), func(t *testing.T) {
+			ctx, creds, vfsObj, root, ino := setup(t)
+			vd := createDir(t, ctx, creds, vfsObj, root, "dir")
+			target := vd.Dentry()
+			if keepRef {
+				defer vd.DecRef(ctx)
+			}
+			watchAndCheck(t, ino, root.Dentry(), target, nil, linux.IN_DELETE|linux.IN_ISDIR|linux.IN_DELETE_SELF, func() {
+				if !keepRef {
+					vd.DecRef(ctx)
+				}
+				if err := vfsObj.RmdirAt(ctx, creds, pathOp(root, "dir")); err != nil {
+					t.Fatalf("RmdirAt: %v", err)
+				}
+			})
+		})
+		for _, isDir := range []bool{false, true} {
+			t.Run(fmt.Sprintf("RenameReplace/dir=%t/keepRef=%t", isDir, keepRef), func(t *testing.T) {
+				ctx, creds, vfsObj, root, ino := setup(t)
+				var srcVD, dstVD vfs.VirtualDentry
+				if isDir {
+					srcVD = createDir(t, ctx, creds, vfsObj, root, "src")
+					dstVD = createDir(t, ctx, creds, vfsObj, root, "dst")
+				} else {
+					srcVD = createFile(t, ctx, creds, vfsObj, root, "src")
+					dstVD = createFile(t, ctx, creds, vfsObj, root, "dst")
+				}
+				defer srcVD.DecRef(ctx)
+				target := dstVD.Dentry()
+				if keepRef {
+					defer dstVD.DecRef(ctx)
+				}
+				watchAndCheck(t, ino, root.Dentry(), target, srcVD.Dentry(), linux.IN_MOVED_TO|linux.IN_DELETE_SELF, func() {
+					if !keepRef {
+						dstVD.DecRef(ctx)
+					}
+					if err := vfsObj.RenameAt(ctx, creds, pathOp(root, "src"), pathOp(root, "dst"), &vfs.RenameOptions{}); err != nil {
+						t.Fatalf("RenameAt: %v", err)
+					}
+				})
+			})
+		}
 	}
 }

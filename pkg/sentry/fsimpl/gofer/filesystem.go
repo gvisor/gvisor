@@ -765,6 +765,16 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 		}
 	}
 
+	if child != nil {
+		// Mark child deleted and dead before any inotify event is emitted.
+		// child stays in parent.children until cacheNegativeLookupLocked
+		// below. parent.opMu, held for writing, keeps lookups away from it,
+		// and fs.renameMu, held for reading, prevents its destruction.
+		child.setDeleted()
+		child.decLinks()
+		toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd) // +checklocksforce: PrepareDeleteDentry called if child != nil.
+	}
+
 	nctx := withCheckCachingList(ctx, &ds)
 	if !dir {
 		var cw *vfs.Watches
@@ -778,9 +788,6 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 	defer parent.childrenMu.Unlock()
 
 	if child != nil {
-		toDecRef = vfsObj.CommitDeleteDentry(ctx, &child.vfsd) // +checklocksforce: see above.
-		child.setDeleted()
-		child.decLinks()
 		// If an extra reference is held on child as described by the comment
 		// for dentry.refs, drop that reference now. We can't race with another
 		// fs.unlinkAt() or invalidation since parent.opMu has been locked for

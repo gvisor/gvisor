@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 const defaultMode linux.FileMode = 01777
@@ -772,4 +773,139 @@ func TestRenameConcurrentWithPathAndInotify(t *testing.T) {
 	}
 	close(done)
 	<-exited
+}
+
+// replaceDir wraps dir to allow Rename to overwrite an existing destination
+// entry (OrderedChildren.Rename rejects collisions with EEXIST).
+type replaceDir struct {
+	dir
+}
+
+func (d *replaceDir) Rename(ctx context.Context, oldname, newname string, child, dstDir kernfs.Inode) error {
+	if existing, err := dstDir.Lookup(ctx, newname); err == nil {
+		if err := dstDir.Unlink(ctx, newname, existing); err != nil {
+			existing.DecRef(ctx)
+			return err
+		}
+		existing.DecRef(ctx)
+	}
+	return d.dir.Rename(ctx, oldname, newname, child, dstDir)
+}
+
+// TestInotifyObservesDeadDentry checks that a removed or replaced dentry is
+// dead when inotify waiters are notified of the removal. Waiters run
+// synchronously on the goroutine that removes the dentry. If an event is
+// emitted before the removal is committed, the IsDead check fails; if IsDead
+// blocks on Dentry.mu, which the remover still holds at that point, the
+// failure is a deadlock.
+func TestInotifyObservesDeadDentry(t *testing.T) {
+	setup := func(t *testing.T) (*testutil.System, context.Context, *vfs.Inotify) {
+		t.Helper()
+		sys := newTestSystem(t, func(ctx context.Context, creds *auth.Credentials, fs *filesystem) kernfs.Inode {
+			d := &replaceDir{}
+			d.fs = fs
+			d.attrs.Init(ctx, creds, 0 /* devMajor */, 0 /* devMinor */, fs.NextIno(), linux.ModeDirectory|0777)
+			d.OrderedChildren.Init(kernfs.OrderedChildrenOptions{Writable: true})
+			d.InitRefs()
+			d.IncLinks(2)
+			return d
+		})
+		t.Cleanup(sys.Destroy)
+		ctx := vfs.WithMountNamespace(sys.Ctx, sys.MntNs)
+		inotifyFD, err := vfs.NewInotifyFD(ctx, sys.VFS, linux.O_NONBLOCK)
+		if err != nil {
+			t.Fatalf("NewInotifyFD: %v", err)
+		}
+		t.Cleanup(func() { inotifyFD.DecRef(ctx) })
+		return sys, ctx, inotifyFD.Impl().(*vfs.Inotify)
+	}
+	createFile := func(t *testing.T, sys *testutil.System, ctx context.Context, name string) vfs.VirtualDentry {
+		t.Helper()
+		fd, err := sys.VFS.OpenAt(ctx, sys.Creds, sys.PathOpAtRoot(name), &vfs.OpenOptions{
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+			Mode:  linux.ModeRegular | 0644,
+		})
+		if err != nil {
+			t.Fatalf("OpenAt(%q): %v", name, err)
+		}
+		fd.DecRef(ctx)
+		return sys.GetDentryOrDie(sys.PathOpAtRoot(name))
+	}
+	watchAndCheck := func(t *testing.T, ino *vfs.Inotify, rootD, target, alive *vfs.Dentry, mask uint32, fn func()) {
+		t.Helper()
+		addInotifyWatch(t, ino, rootD, mask)
+		addInotifyWatch(t, ino, target, mask)
+		called := 0
+		entry := waiter.NewFunctionEntry(waiter.ReadableEvents, func(waiter.EventMask) {
+			called++
+			if !target.IsDead() {
+				t.Errorf("inotify callback #%d: target.IsDead() = false, want true", called)
+			}
+			if alive != nil && alive.IsDead() {
+				t.Errorf("inotify callback #%d: alive.IsDead() = true, want false", called)
+			}
+		})
+		ino.EventRegister(&entry)
+		defer ino.EventUnregister(&entry)
+		fn()
+		if called == 0 {
+			t.Fatal("inotify callback was not invoked")
+		}
+	}
+
+	for _, keepRef := range []bool{true, false} {
+		t.Run(fmt.Sprintf("UnlinkAt/keepRef=%t", keepRef), func(t *testing.T) {
+			sys, ctx, ino := setup(t)
+			vd := createFile(t, sys, ctx, "file")
+			target := vd.Dentry()
+			if keepRef {
+				defer vd.DecRef(ctx)
+			}
+			watchAndCheck(t, ino, sys.Root.Dentry(), target, nil, linux.IN_ATTRIB|linux.IN_DELETE|linux.IN_DELETE_SELF, func() {
+				if !keepRef {
+					vd.DecRef(ctx)
+				}
+				if err := sys.VFS.UnlinkAt(ctx, sys.Creds, sys.PathOpAtRoot("file")); err != nil {
+					t.Fatalf("UnlinkAt: %v", err)
+				}
+			})
+		})
+		t.Run(fmt.Sprintf("RmdirAt/keepRef=%t", keepRef), func(t *testing.T) {
+			sys, ctx, ino := setup(t)
+			if err := sys.VFS.MkdirAt(ctx, sys.Creds, sys.PathOpAtRoot("dir"), &vfs.MkdirOptions{Mode: 0755}); err != nil {
+				t.Fatalf("MkdirAt: %v", err)
+			}
+			vd := sys.GetDentryOrDie(sys.PathOpAtRoot("dir"))
+			target := vd.Dentry()
+			if keepRef {
+				defer vd.DecRef(ctx)
+			}
+			watchAndCheck(t, ino, sys.Root.Dentry(), target, nil, linux.IN_DELETE|linux.IN_ISDIR|linux.IN_DELETE_SELF, func() {
+				if !keepRef {
+					vd.DecRef(ctx)
+				}
+				if err := sys.VFS.RmdirAt(ctx, sys.Creds, sys.PathOpAtRoot("dir")); err != nil {
+					t.Fatalf("RmdirAt: %v", err)
+				}
+			})
+		})
+		t.Run(fmt.Sprintf("RenameReplace/keepRef=%t", keepRef), func(t *testing.T) {
+			sys, ctx, ino := setup(t)
+			srcVD := createFile(t, sys, ctx, "src")
+			defer srcVD.DecRef(ctx)
+			dstVD := createFile(t, sys, ctx, "dst")
+			target := dstVD.Dentry()
+			if keepRef {
+				defer dstVD.DecRef(ctx)
+			}
+			watchAndCheck(t, ino, sys.Root.Dentry(), target, srcVD.Dentry(), linux.IN_MOVED_TO|linux.IN_DELETE_SELF, func() {
+				if !keepRef {
+					dstVD.DecRef(ctx)
+				}
+				if err := sys.VFS.RenameAt(ctx, sys.Creds, sys.PathOpAtRoot("src"), sys.PathOpAtRoot("dst"), &vfs.RenameOptions{}); err != nil {
+					t.Fatalf("RenameAt: %v", err)
+				}
+			})
+		})
+	}
 }
