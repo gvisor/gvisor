@@ -4563,6 +4563,42 @@ func TestMountSymlink(t *testing.T) {
 	}
 }
 
+// TestTmpfsLimits tests that the nr_inodes and nr_blocks options of a tmpfs
+// mount in the spec set the limits of that mount.
+func TestTmpfsLimits(t *testing.T) {
+	for name, conf := range configs(t, false /* noOverlay */) {
+		t.Run(name, func(t *testing.T) {
+			spec, _ := sleepSpecConf(t)
+			dir := t.TempDir()
+			spec.Mounts = append(spec.Mounts, specs.Mount{
+				Destination: dir,
+				Type:        "tmpfs",
+				Options:     []string{"nr_inodes=1234", "nr_blocks=5678"},
+			})
+			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+			if err != nil {
+				t.Fatalf("error setting up container: %v", err)
+			}
+			defer cleanup()
+			cont, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+			if err != nil {
+				t.Fatalf("error creating container: %v", err)
+			}
+			defer cont.Destroy()
+			if err := cont.Start(conf); err != nil {
+				t.Fatalf("error starting container: %v", err)
+			}
+			out, err := executeCombinedOutput(conf, cont, nil, "/usr/bin/stat", "-f", "-c", "%c %b", dir)
+			if err != nil {
+				t.Fatalf("stat failed: %v, output: %s", err, out)
+			}
+			if got, want := strings.TrimSpace(string(out)), "1234 5678"; got != want {
+				t.Errorf("tmpfs inode and block limits got: %s, want: %s", got, want)
+			}
+		})
+	}
+}
+
 // Check that --net-raw disables the CAP_NET_RAW capability.
 func TestNetRaw(t *testing.T) {
 	capNetRaw := strconv.FormatUint(uint64(auth.CapabilitySetOf(linux.CAP_NET_RAW)), 10)

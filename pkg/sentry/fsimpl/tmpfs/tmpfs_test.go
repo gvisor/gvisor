@@ -16,6 +16,7 @@ package tmpfs
 
 import (
 	"fmt"
+	"math"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -259,6 +260,18 @@ func TestMountOptions(t *testing.T) {
 			name:       "nr_blocks 10, size 1M (size wins if last)",
 			opts:       "nr_blocks=10,size=1M",
 			wantBlocks: (1024 * 1024) >> hostarch.PageShift,
+			wantErr:    false,
+		},
+		{
+			name:       "size 0 is no limit",
+			opts:       "size=0",
+			wantBlocks: math.MaxInt64 >> hostarch.PageShift,
+			wantErr:    false,
+		},
+		{
+			name:       "nr_blocks 0 is no limit",
+			opts:       "nr_blocks=0",
+			wantBlocks: math.MaxInt64 >> hostarch.PageShift,
 			wantErr:    false,
 		},
 		{

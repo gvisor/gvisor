@@ -72,9 +72,6 @@ import (
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
-// tmpfs has some extra supported options that we must pass through.
-var tmpfsAllowedData = []string{"mode", "size", "uid", "gid", "huge"}
-
 func cgroupfsCPUDefaults(rawQuota, rawPeriod int64) map[string]int64 {
 	const defaultPeriod int64 = 100000
 	const defaultQuota int64 = -1
@@ -1236,7 +1233,7 @@ func getMountNameAndOptions(spec *specs.Spec, conf *config.Config, m *mountInfo,
 
 	case tmpfs.Name:
 		var err error
-		mopts, data, err = consumeMountOptions(mopts, tmpfsAllowedData...)
+		mopts, data, err = consumeMountOptions(mopts, specutils.TmpfsAllowedData...)
 		if err != nil {
 			return "", nil, err
 		}

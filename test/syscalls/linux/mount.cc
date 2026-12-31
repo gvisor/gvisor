@@ -1090,6 +1090,16 @@ TEST(MountTest, TmpfsNrBlocksAllocation) {
   EXPECT_EQ(buf.st_size, kPageSize);
 }
 
+TEST(MountTest, TmpfsNrBlocksZeroIsNoLimit) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  auto const mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("", dir.path(), kTmpfs, 0, "nr_blocks=0", 0));
+  auto fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(JoinPath(dir.path(), "foo"), O_CREAT | O_RDWR, 0777));
+  EXPECT_THAT(fallocate(fd.get(), 0, 0, kPageSize), SyscallSucceeds());
+}
+
 TEST(MountTest, TmpfsSizeAllocationMultiplePages) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
   auto const dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());

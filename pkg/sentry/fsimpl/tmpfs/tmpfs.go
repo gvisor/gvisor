@@ -303,7 +303,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				}
 				printedSize = (maxSizeInPages*uint64(hostarch.PageSize) + 1023) / 1024
 			} else {
-				maxSizeInPages = math.MaxInt64
+				maxSizeInPages = math.MaxInt64 >> hostarch.PageShift
 				printedSize = 0
 			}
 			printedOptsMap[optSize] = fmt.Sprintf("size=%vk", printedSize)
@@ -318,9 +318,13 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				ctx.Debugf("tmpfs.FilesystemType.GetFilesystem: parseSize() failed for nr_blocks: %v", err)
 				return nil, nil, linuxerr.EINVAL
 			}
-			maxSizeInPages = maxBlocks
-			printedSize := (maxSizeInPages*uint64(hostarch.PageSize) + 1023) / 1024
+			printedSize := (maxBlocks*uint64(hostarch.PageSize) + 1023) / 1024
 			printedOptsMap[optSize] = fmt.Sprintf("size=%vk", printedSize)
+			maxSizeInPages = maxBlocks
+			if maxBlocks == 0 {
+				// Like size=0, nr_blocks=0 means no limit.
+				maxSizeInPages = math.MaxInt64 >> hostarch.PageShift
+			}
 
 		case optNrInodes:
 			var err error
