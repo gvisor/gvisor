@@ -4653,6 +4653,110 @@ func TestRemoveRoutes(t *testing.T) {
 	}
 }
 
+// TestFindRouteThroughDeviceLocal checks routes to addresses of the stack.
+func TestFindRouteThroughDeviceLocal(t *testing.T) {
+	const (
+		loopbackNICID = 1
+		nicID1        = 2
+		nicID2        = 3
+	)
+	loopbackAddr := netip.MustParsePrefix("127.0.0.1/8")
+	addr1 := netip.MustParsePrefix("192.0.2.1/24")
+	addr2 := netip.MustParsePrefix("198.51.100.1/24")
+	for _, test := range []struct {
+		name       string
+		device     tcpip.NICID
+		localAddr  netip.Addr
+		remoteAddr netip.Addr
+		wantLoop   stack.PacketLooping
+	}{
+		{
+			name:       "AddressOfDevice",
+			device:     nicID1,
+			remoteAddr: addr1.Addr(),
+			wantLoop:   stack.PacketLoop,
+		},
+		{
+			name:       "AddressOfDeviceFromOtherNIC",
+			device:     nicID1,
+			localAddr:  addr2.Addr(),
+			remoteAddr: addr1.Addr(),
+			wantLoop:   stack.PacketLoop,
+		},
+		{
+			name:       "AddressOfOtherNIC",
+			device:     nicID1,
+			localAddr:  addr1.Addr(),
+			remoteAddr: addr2.Addr(),
+			wantLoop:   stack.PacketOut,
+		},
+		{
+			name:       "AddressOfOtherNICThroughLoopback",
+			device:     loopbackNICID,
+			remoteAddr: addr1.Addr(),
+			wantLoop:   stack.PacketOut,
+		},
+		{
+			name:       "AddressOfOtherNICThroughLoopbackFromOtherNIC",
+			device:     loopbackNICID,
+			localAddr:  addr1.Addr(),
+			remoteAddr: addr1.Addr(),
+			wantLoop:   stack.PacketOut,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+				HandleLocal:      true,
+			})
+			defer s.Destroy()
+			for _, nic := range []struct {
+				id   tcpip.NICID
+				ep   stack.LinkEndpoint
+				addr netip.Prefix
+			}{
+				{loopbackNICID, loopback.New(), loopbackAddr},
+				{nicID1, channel.New(0, defaultMTU, ""), addr1},
+				{nicID2, channel.New(0, defaultMTU, ""), addr2},
+			} {
+				if err := s.CreateNIC(nic.id, nic.ep); err != nil {
+					t.Fatalf("CreateNIC(%d, _): %s", nic.id, err)
+				}
+				addr := tcpip.ProtocolAddress{
+					Protocol:          ipv4.ProtocolNumber,
+					AddressWithPrefix: nic.addr,
+				}
+				if err := s.AddProtocolAddress(nic.id, addr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nic.id, addr, err)
+				}
+			}
+			s.SetRouteTable([]tcpip.Route{
+				{Destination: header.IPv4EmptySubnet, NIC: nicID2},
+				{Destination: header.IPv4EmptySubnet, NIC: nicID1},
+			})
+
+			r, err := s.FindRouteThroughDevice(test.device, test.localAddr, test.remoteAddr, ipv4.ProtocolNumber, false /* multicastLoop */)
+			if err != nil {
+				t.Fatalf("FindRouteThroughDevice(%d, %s, %s, _, false): %s", test.device, test.localAddr, test.remoteAddr, err)
+			}
+			defer r.Release()
+			if got := r.NICID(); got != test.device {
+				t.Errorf("got r.NICID() = %d, want = %d", got, test.device)
+			}
+			wantLocalAddr := test.localAddr
+			if !wantLocalAddr.IsValid() {
+				wantLocalAddr = test.remoteAddr
+			}
+			if got := r.LocalAddress(); got != wantLocalAddr {
+				t.Errorf("got r.LocalAddress() = %s, want = %s", got, wantLocalAddr)
+			}
+			if got := r.Loop(); got != test.wantLoop {
+				t.Errorf("got r.Loop() = %d, want = %d", got, test.wantLoop)
+			}
+		})
+	}
+}
+
 func TestFindRouteWithForwarding(t *testing.T) {
 	const (
 		nicID1 = 1
@@ -4712,11 +4816,55 @@ func TestFindRouteWithForwarding(t *testing.T) {
 		forwardingEnabled bool
 
 		addrNIC             tcpip.NICID
+		device              tcpip.NICID
 		localAddrWithPrefix netip.Prefix
 
 		findRouteErr          tcpip.Error
 		dependentOnForwarding bool
 	}{
+		{
+			name:                "forwarding disabled and localAddr not on device",
+			netCfg:              fakeNetCfg,
+			device:              nicID2,
+			localAddrWithPrefix: fakeNetCfg.nic1AddrWithPrefix,
+			findRouteErr:        &tcpip.ErrNetworkUnreachable{},
+		},
+		{
+			name:                  "forwarding enabled and localAddr not on device",
+			netCfg:                fakeNetCfg,
+			forwardingEnabled:     true,
+			device:                nicID2,
+			localAddrWithPrefix:   fakeNetCfg.nic1AddrWithPrefix,
+			dependentOnForwarding: true,
+		},
+		{
+			name:                "forwarding disabled and localAddr on device",
+			netCfg:              fakeNetCfg,
+			device:              nicID2,
+			localAddrWithPrefix: fakeNetCfg.nic2AddrWithPrefix,
+		},
+		{
+			name:                "forwarding enabled and localAddr on device but route from different NIC",
+			netCfg:              fakeNetCfg,
+			forwardingEnabled:   true,
+			device:              nicID1,
+			localAddrWithPrefix: fakeNetCfg.nic1AddrWithPrefix,
+			findRouteErr:        &tcpip.ErrNetworkUnreachable{},
+		},
+		{
+			name:                "forwarding enabled and link-local localAddr not on device",
+			netCfg:              ipv6LinkLocalNIC1WithGlobalRemote,
+			forwardingEnabled:   true,
+			device:              nicID2,
+			localAddrWithPrefix: ipv6LinkLocalNIC1WithGlobalRemote.nic1AddrWithPrefix,
+			findRouteErr:        &tcpip.ErrNetworkUnreachable{},
+		},
+		{
+			name:                "link-local remote and localAddr on device",
+			netCfg:              ipv6GlobalNIC1WithLinkLocalRemote,
+			device:              nicID2,
+			localAddrWithPrefix: ipv6GlobalNIC1WithLinkLocalRemote.nic2AddrWithPrefix,
+		},
 		{
 			name:                  "forwarding disabled and localAddr not on specified NIC but route from different NIC",
 			netCfg:                fakeNetCfg,
@@ -4965,12 +5113,18 @@ func TestFindRouteWithForwarding(t *testing.T) {
 
 			s.SetRouteTable([]tcpip.Route{{Destination: tcpip.FullPrefix(test.netCfg.remoteAddr).Masked(), NIC: nicID2}})
 
-			r, err := s.FindRoute(test.addrNIC, test.localAddrWithPrefix.Addr(), test.netCfg.remoteAddr, test.netCfg.proto, false /* multicastLoop */)
+			var r *stack.Route
+			var err tcpip.Error
+			if test.device != 0 {
+				r, err = s.FindRouteThroughDevice(test.device, test.localAddrWithPrefix.Addr(), test.netCfg.remoteAddr, test.netCfg.proto, false /* multicastLoop */)
+			} else {
+				r, err = s.FindRoute(test.addrNIC, test.localAddrWithPrefix.Addr(), test.netCfg.remoteAddr, test.netCfg.proto, false /* multicastLoop */)
+			}
 			if err == nil {
 				defer r.Release()
 			}
 			if diff := cmp.Diff(test.findRouteErr, err); diff != "" {
-				t.Fatalf("unexpected error from FindRoute(%d, %s, %s, %d, false), (-want, +got):\n%s", test.addrNIC, test.localAddrWithPrefix.Addr(), test.netCfg.remoteAddr, test.netCfg.proto, diff)
+				t.Fatalf("unexpected error from route lookup with NIC %d, device %d, %s, %s, %d, false, (-want, +got):\n%s", test.addrNIC, test.device, test.localAddrWithPrefix.Addr(), test.netCfg.remoteAddr, test.netCfg.proto, diff)
 			}
 
 			if test.findRouteErr != nil {

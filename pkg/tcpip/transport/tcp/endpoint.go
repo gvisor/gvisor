@@ -440,9 +440,17 @@ type Endpoint struct {
 	// +checklocks:mu
 	isPortReserved bool
 
-	isRegistered      bool
-	boundNICID        tcpip.NICID
-	route             *stack.Route `state:"nosave"`
+	isRegistered bool
+	boundNICID   tcpip.NICID
+	route        *stack.Route `state:"nosave"`
+
+	// routeDevice is the NIC that route must leave through, or 0 if the route
+	// table selects it. boundNICID can differ, as the local address can belong to
+	// another NIC.
+	//
+	// +checklocks:mu
+	routeDevice tcpip.NICID
+
 	ipv4TTL           uint8
 	ipv6HopLimit      int16
 	isConnectNotified bool
@@ -2572,6 +2580,23 @@ func (e *Endpoint) registerEndpoint(addr tcpip.FullAddress, netProto tcpip.Netwo
 	return nil
 }
 
+// findRoute finds a route from the local address to remoteAddr. The route leaves
+// through device if it is not 0. Otherwise, nicID restricts the route as in
+// stack.FindRoute.
+//
+// +checklocks:e.mu
+func (e *Endpoint) findRoute(
+	device, nicID tcpip.NICID,
+	remoteAddr netip.Addr,
+	netProto tcpip.NetworkProtocolNumber,
+) (*stack.Route, tcpip.Error) {
+	localAddr := e.TransportEndpointInfo.ID.Local.Addr()
+	if device != 0 {
+		return e.stack.FindRouteThroughDevice(device, localAddr, remoteAddr, netProto, false /* multicastLoop */)
+	}
+	return e.stack.FindRoute(nicID, localAddr, remoteAddr, netProto, false /* multicastLoop */)
+}
+
 // connect connects the endpoint to its peer.
 // +checklocks:e.mu
 // +checklocksexclude:e.segmentQueue.mu
@@ -2628,8 +2653,22 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		return &tcpip.ErrInvalidEndpointState{}
 	}
 
+	// A restored connection keeps its device, as SO_BINDTODEVICE affects only
+	// new connections.
+	device := e.routeDevice
+	if handshake {
+		device = tcpip.NICID(e.ops.GetBindToDevice())
+		if device != 0 && addr.NIC != 0 && addr.NIC != device {
+			return &tcpip.ErrInvalidEndpointState{}
+		}
+		if nicID == 0 {
+			// This is the scope of link-local addresses.
+			nicID = device
+		}
+	}
+
 	// Find a route to the desired destination.
-	r, err := e.stack.FindRoute(nicID, e.TransportEndpointInfo.ID.Local.Addr(), addr.Addr, netProto, false /* multicastLoop */)
+	r, err := e.findRoute(device, nicID, addr.Addr, netProto)
 	if err != nil {
 		return err
 	}
@@ -2651,6 +2690,7 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 	e.isRegistered = true
 	r.Acquire()
 	e.route = r
+	e.routeDevice = device
 	e.boundNICID = nicID
 	e.effectiveNetProtos = []tcpip.NetworkProtocolNumber{netProto}
 	e.connectingAddress = connectingAddr

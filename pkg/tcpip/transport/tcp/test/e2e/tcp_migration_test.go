@@ -1677,3 +1677,127 @@ func TestTCPMigrationSmallerMTUSACKRecovery(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// TestRestoreConnectThroughDevice checks that a connection whose local address
+// belongs to another NIC than the bound device leaves through the device, also
+// after restore.
+func TestRestoreConnectThroughDevice(t *testing.T) {
+	const (
+		device  = 1
+		addrNIC = 2
+	)
+	// configure gives the only address to addrNIC. addrNIC also has a route to
+	// the peer, which has priority.
+	configure := func(t *testing.T, s *stack.Stack) {
+		t.Helper()
+		if err := s.AddProtocolAddress(addrNIC, tcpip.ProtocolAddress{
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: testcontext.StackAddrWithPrefix,
+		}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress failed: %v", err)
+		}
+		if err := s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+			t.Fatalf("SetForwardingDefaultAndAllNICs failed: %v", err)
+		}
+		s.SetRouteTable([]tcpip.Route{
+			{Destination: header.IPv4EmptySubnet, NIC: addrNIC},
+			{Destination: header.IPv4EmptySubnet, NIC: device},
+		})
+	}
+	for _, tc := range []struct {
+		name          string
+		established   bool
+		liveMigration bool
+		wantFlags     header.TCPFlags
+	}{
+		{"SynSent", false, false, header.TCPFlagSyn},
+		{"SynSentLiveMigration", false, true, header.TCPFlagSyn},
+		{"Established", true, false, header.TCPFlagAck | header.TCPFlagPsh},
+		{"EstablishedLiveMigration", true, true, header.TCPFlagAck | header.TCPFlagPsh},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testcontext.NewWithOpts(t, testcontext.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    faketime.NewManualClock(),
+			})
+			defer c.Cleanup()
+			c.Stack().SetAllowConnectedOnSave(true)
+			if err := c.Stack().RemoveAddress(device, testcontext.StackAddr); err != nil {
+				t.Fatalf("RemoveAddress failed: %v", err)
+			}
+			configure(t, c.Stack())
+
+			c.Create(-1 /* epRcvBuf */)
+			if err := c.EP.Bind(tcpip.FullAddress{Addr: testcontext.StackAddr}); err != nil {
+				t.Fatalf("Bind failed: %v", err)
+			}
+			if err := c.EP.SocketOptions().SetBindToDevice(device); err != nil {
+				t.Fatalf("SetBindToDevice(%d) failed: %v", device, err)
+			}
+			// c receives packets only from device.
+			if tc.established {
+				c.Connect(testcontext.TestInitialSequenceNumber, 30000, nil /* options */)
+			} else {
+				err := c.EP.Connect(tcpip.FullAddress{Addr: testcontext.TestAddr, Port: testcontext.TestPort})
+				if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+					t.Fatalf("Connect = %v, want %v", err, &tcpip.ErrConnectStarted{})
+				}
+				c.GetPacket().Release()
+			}
+
+			var buf bytes.Buffer
+			if _, err := state.Save(t.Context(), &buf, c.Stack()); err != nil {
+				t.Fatalf("Save failed: %v", err)
+			}
+			restoredStack := stack.New(stack.Options{AllowLiveTCPMigration: tc.liveMigration})
+			defer restoredStack.Destroy()
+			if _, err := state.Load(t.Context(), &buf, restoredStack); err != nil {
+				t.Fatalf("Load failed: %v", err)
+			}
+			link := channel.New(10, e2e.DefaultMTU, "")
+			if err := restoredStack.CreateNIC(device, link); err != nil {
+				t.Fatalf("CreateNIC failed: %v", err)
+			}
+			if err := restoredStack.CreateNIC(addrNIC, channel.New(10, e2e.DefaultMTU, "")); err != nil {
+				t.Fatalf("CreateNIC failed: %v", err)
+			}
+			configure(t, restoredStack)
+			restoredStack.Restore()
+
+			tcpip.AsyncLoading.Wait()
+
+			if tc.established {
+				eps := restoredStack.RegisteredEndpoints()
+				if len(eps) != 1 {
+					t.Fatalf("got %d registered endpoints, want 1", len(eps))
+				}
+				ep, ok := eps[0].(tcpip.Endpoint)
+				if !ok {
+					t.Fatalf("got endpoint %T, want tcpip.Endpoint", eps[0])
+				}
+				if _, err := ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write failed: %v", err)
+				}
+			} else {
+				// The endpoint sends the SYN again when its timer expires.
+				restoredStack.Clock().(*faketime.ManualClock).Advance(tcp.InitialRTO)
+			}
+			pkt := link.Read()
+			if pkt == nil {
+				t.Fatal("no packet from the device after restore")
+			}
+			defer pkt.DecRef()
+			v := pkt.ToView()
+			defer v.Release()
+			checker.IPv4(t, v,
+				checker.SrcAddr(testcontext.StackAddr),
+				checker.DstAddr(testcontext.TestAddr),
+				checker.TCP(
+					checker.DstPort(testcontext.TestPort),
+					checker.TCPFlags(tc.wantFlags),
+				),
+			)
+		})
+	}
+}
