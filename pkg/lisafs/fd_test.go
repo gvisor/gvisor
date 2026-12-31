@@ -17,6 +17,7 @@ package lisafs
 import (
 	"testing"
 
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 )
 
@@ -72,10 +73,22 @@ func TestFDPublication(t *testing.T) {
 		t.Fatalf("connection has %d FDs before publication, want 0", count)
 	}
 	c.removeFD(c.publishFD(&open))
-	c.removeFD(c.publishFD(&socket))
+
+	var comm sockCommunicator
+	sockID := c.publishFD(&socket)
+	statReq := StatReq{FD: sockID}
+	statReqLen := uint32(statReq.SizeBytes())
+	statReq.MarshalBytes(comm.PayloadBuf(statReqLen))
+	if _, err := FStatHandler(c, &comm, statReqLen); err != unix.EINVAL {
+		t.Errorf("FStatHandler on live BoundSocketFD got err = %v, want %v", err, unix.EINVAL)
+	}
+	c.removeFD(sockID)
+	statReq.MarshalBytes(comm.PayloadBuf(statReqLen))
+	if _, err := FStatHandler(c, &comm, statReqLen); err != unix.EBADF {
+		t.Errorf("FStatHandler on closed BoundSocketFD got err = %v, want %v", err, unix.EBADF)
+	}
 
 	req := WalkReq{DirFD: c.publishFD(root), Path: StringArray{"a", "b"}}
-	var comm sockCommunicator
 	reqLen := uint32(req.SizeBytes())
 	req.MarshalBytes(comm.PayloadBuf(reqLen))
 	respLen, err := WalkHandler(c, &comm, reqLen)
