@@ -228,7 +228,9 @@ func (e *Endpoint) Restore(_ *stack.Stack) {
 			// Get the new local NIC for source IP and do a FindRoute here to
 			// identify if the network config is same. Then only attempt restore,
 			// else close the connection on our end.
-			r, err := e.stack.FindRoute(0, e.TransportEndpointInfo.ID.Local.Addr(), e.TransportEndpointInfo.ID.Remote.Addr(), netProto, false /* multicastLoop */)
+			e.mu.Lock()
+			r, err := e.findRoute(e.routeDevice, 0 /* nicID */, e.TransportEndpointInfo.ID.Remote.Addr(), netProto)
+			e.mu.Unlock()
 			if err != nil {
 				e.closeEndpointAtRestore()
 				log.Infof("Cannot find the route %+v", e.TransportEndpointInfo.ID)
@@ -347,7 +349,7 @@ func (e *Endpoint) Restore(_ *stack.Stack) {
 			bind()
 			e.mu.Lock()
 			e.setEndpointState(epState)
-			r, err := e.stack.FindRoute(e.boundNICID, e.TransportEndpointInfo.ID.Local.Addr(), e.TransportEndpointInfo.ID.Remote.Addr(), e.effectiveNetProtos[0], false /* multicastLoop */)
+			r, err := e.findRoute(e.routeDevice, e.boundNICID, e.TransportEndpointInfo.ID.Remote.Addr(), e.effectiveNetProtos[0])
 			if err != nil {
 				e.mu.Unlock()
 				log.Warningf("FindRoute failed when restoring endpoint w/ ID: %+v err: %v", id, err)

@@ -20,6 +20,7 @@
 package stack
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -1660,21 +1661,28 @@ func (s *Stack) NewRouteForMulticast(nicID tcpip.NICID, remoteAddr netip.Addr, n
 // from the specified NIC.
 //
 // +checklocksread:s.mu
-func (s *Stack) findLocalRouteFromNICRLocked(localAddressNIC *nic, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber) *Route {
+func (s *Stack) findLocalRouteFromNICRLocked(
+	localAddressNIC *nic,
+	device tcpip.NICID,
+	localAddr, remoteAddr netip.Addr,
+	netProto tcpip.NetworkProtocolNumber,
+) *Route {
 	localAddressEndpoint := localAddressNIC.getAddressOrCreateTempInner(netProto, localAddr, false /* createTemp */, NeverPrimaryEndpoint)
 	if localAddressEndpoint == nil {
 		return nil
 	}
 
 	var outgoingNIC *nic
-	// Prefer a local route to the same interface as the local address.
-	if localAddressNIC.hasAddress(netProto, remoteAddr) {
+	if device != 0 {
+		if nic, ok := s.nics[device]; ok && nic.hasAddress(netProto, remoteAddr) {
+			outgoingNIC = nic
+		}
+	} else if localAddressNIC.hasAddress(netProto, remoteAddr) {
+		// Prefer a local route to the same interface as the local address.
 		outgoingNIC = localAddressNIC
-	}
-
-	// If the remote address isn't owned by the local address's NIC, check all
-	// NICs.
-	if outgoingNIC == nil {
+	} else {
+		// If the remote address isn't owned by the local address's NIC, check all
+		// NICs.
 		for _, nic := range s.nics {
 			if nic.hasAddress(netProto, remoteAddr) {
 				outgoingNIC = nic
@@ -1683,8 +1691,8 @@ func (s *Stack) findLocalRouteFromNICRLocked(localAddressNIC *nic, localAddr, re
 		}
 	}
 
-	// If the remote address is not owned by the stack, we can't return a local
-	// route.
+	// If the remote address is not owned by the stack, or by the device if it is
+	// specified, we can't return a local route.
 	if outgoingNIC == nil {
 		localAddressEndpoint.DecRef()
 		return nil
@@ -1735,14 +1743,20 @@ func (s *Stack) loopbackLocalRoute(localAddressNIC *nic, localAddr, remoteAddr n
 // A local route is a route to some remote address which the stack owns. That
 // is, a local route is a route where packets never have to leave the stack.
 //
+// If device is not 0, the route leaves through that NIC.
+//
 // +checklocksread:s.mu
-func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber) *Route {
+func (s *Stack) findLocalRouteRLocked(
+	localAddressNICID, device tcpip.NICID,
+	localAddr, remoteAddr netip.Addr,
+	netProto tcpip.NetworkProtocolNumber,
+) *Route {
 	if !localAddr.IsValid() {
 		localAddr = remoteAddr
 	}
 
 	if localAddressNICID == 0 {
-		if s.loopbackNIC != nil {
+		if s.loopbackNIC != nil && (device == 0 || device == s.loopbackNIC.id) {
 			// Send all packets directed to local ip addresses through the loopback device.
 			for _, nic := range s.nics {
 				if !nic.hasAddress(netProto, remoteAddr) {
@@ -1759,7 +1773,7 @@ func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, 
 		}
 
 		for _, localAddressNIC := range s.nics {
-			if r := s.findLocalRouteFromNICRLocked(localAddressNIC, localAddr, remoteAddr, netProto); r != nil {
+			if r := s.findLocalRouteFromNICRLocked(localAddressNIC, device, localAddr, remoteAddr, netProto); r != nil {
 				return r
 			}
 		}
@@ -1768,7 +1782,7 @@ func (s *Stack) findLocalRouteRLocked(localAddressNICID tcpip.NICID, localAddr, 
 	}
 
 	if localAddressNIC, ok := s.nics[localAddressNICID]; ok {
-		return s.findLocalRouteFromNICRLocked(localAddressNIC, localAddr, remoteAddr, netProto)
+		return s.findLocalRouteFromNICRLocked(localAddressNIC, device, localAddr, remoteAddr, netProto)
 	}
 
 	return nil
@@ -1827,6 +1841,29 @@ func (s *Stack) findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoingNIC *nic, 
 // remote address is provided, the stack will use a remote address equal to the
 // local address.
 func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netProto tcpip.NetworkProtocolNumber, multicastLoop bool) (*Route, tcpip.Error) {
+	return s.findRoute(id, 0 /* device */, localAddr, remoteAddr, netProto, multicastLoop)
+}
+
+// FindRouteThroughDevice is like FindRoute, but the returned route always
+// leaves through the given NIC. The local address (if provided) can belong to
+// another NIC under the same conditions as in FindRoute without a NIC.
+func (s *Stack) FindRouteThroughDevice(
+	device tcpip.NICID,
+	localAddr, remoteAddr netip.Addr,
+	netProto tcpip.NetworkProtocolNumber,
+	multicastLoop bool,
+) (*Route, tcpip.Error) {
+	return s.findRoute(0 /* id */, device, localAddr, remoteAddr, netProto, multicastLoop)
+}
+
+// findRoute implements FindRoute and FindRouteThroughDevice. At most one of id
+// and device is not 0.
+func (s *Stack) findRoute(
+	id, device tcpip.NICID,
+	localAddr, remoteAddr netip.Addr,
+	netProto tcpip.NetworkProtocolNumber,
+	multicastLoop bool,
+) (*Route, tcpip.Error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -1842,15 +1879,15 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netP
 	needRoute := !(isLocalBroadcast || isMulticast || isLinkLocal || isLoopback)
 
 	if s.handleLocal && !isMulticast && !isLocalBroadcast {
-		if r := s.findLocalRouteRLocked(id, localAddr, remoteAddr, netProto); r != nil {
+		if r := s.findLocalRouteRLocked(id, device, localAddr, remoteAddr, netProto); r != nil {
 			return r, nil
 		}
 	}
 
 	// If the interface is specified and we do not need a route, return a route
 	// through the interface if the interface is valid and enabled.
-	if id != 0 && !needRoute {
-		if nic, ok := s.nics[id]; ok && nic.Enabled() {
+	if outgoingNICID := cmp.Or(device, id); outgoingNICID != 0 && !needRoute {
+		if nic, ok := s.nics[outgoingNICID]; ok && nic.Enabled() {
 			if addressEndpoint := s.getAddressEP(nic, localAddr, remoteAddr, netip.Addr{} /* srcHint */, netProto); addressEndpoint != nil {
 				return makeRoute(
 					netProto,
@@ -1883,6 +1920,9 @@ func (s *Stack) FindRoute(id tcpip.NICID, localAddr, remoteAddr netip.Addr, netP
 
 		for route := s.routeTable.Front(); route != nil; route = route.Next() {
 			if remoteAddr.IsValid() && !route.Destination.Contains(remoteAddr) {
+				continue
+			}
+			if device != 0 && device != route.NIC {
 				continue
 			}
 
