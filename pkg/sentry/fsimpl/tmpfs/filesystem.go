@@ -565,7 +565,7 @@ func (fs *filesystem) ReadlinkAt(ctx context.Context, rp *vfs.ResolvingPath) (st
 	}
 	symlink, ok := d.inode.impl.(*symlink)
 	if !ok {
-		return "", linuxerr.EINVAL
+		return "", vfs.ErrNotSymlink
 	}
 	symlink.inode.touchAtime(rp.Mount())
 	return symlink.target, nil

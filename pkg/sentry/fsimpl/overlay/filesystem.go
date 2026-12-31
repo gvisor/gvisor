@@ -1192,11 +1192,10 @@ func (fs *filesystem) ReadlinkAt(ctx context.Context, rp *vfs.ResolvingPath) (st
 	if err != nil {
 		return "", err
 	}
-	layerVD := d.topLayer()
-	return fs.vfsfs.VirtualFilesystem().ReadlinkAt(ctx, d.fs.creds, &vfs.PathOperation{
-		Root:  layerVD,
-		Start: layerVD,
-	})
+	if !d.isSymlink() {
+		return "", vfs.ErrNotSymlink
+	}
+	return d.readlink(ctx)
 }
 
 // RenameAt implements vfs.FilesystemImpl.RenameAt.

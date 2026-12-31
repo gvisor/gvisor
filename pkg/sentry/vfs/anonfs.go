@@ -182,7 +182,7 @@ func (fs *anonFilesystem) ReadlinkAt(ctx context.Context, rp *ResolvingPath) (st
 	if !rp.Done() || rp.MustBeDir() {
 		return "", linuxerr.ENOTDIR
 	}
-	return "", linuxerr.EINVAL
+	return "", ErrNotSymlink
 }
 
 // RenameAt implements FilesystemImpl.RenameAt.

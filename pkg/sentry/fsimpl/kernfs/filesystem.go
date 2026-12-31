@@ -933,7 +933,7 @@ func (fs *Filesystem) ReadlinkAt(ctx context.Context, rp *vfs.ResolvingPath) (st
 	}
 	if !d.isSymlink() {
 		fs.mu.RUnlock()
-		return "", linuxerr.EINVAL
+		return "", vfs.ErrNotSymlink
 	}
 
 	// Inode.Readlink() cannot be called holding fs locks.

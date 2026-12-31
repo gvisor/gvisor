@@ -339,6 +339,10 @@ TEST(FuseTest, RequestUsesFilesystemIDs) {
     struct stat st;
     EXPECT_THAT(fstatat(root.get(), "", &st, AT_EMPTY_PATH),
                 SyscallFailsWithErrno(EACCES));
+    // readlinkat can identify a non-symlink even when stat is denied.
+    char buf;
+    EXPECT_THAT(readlinkat(root.get(), "", &buf, 1),
+                SyscallFailsWithErrno(ENOENT));
   });
 }
 
