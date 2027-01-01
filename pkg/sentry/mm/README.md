@@ -273,6 +273,11 @@ In the sentry:
 -   Creation and destruction of host VMAs is abstracted through interface
     methods
     [`platform.AddressSpace.MapFile` and `platform.AddressSpace.Unmap`][platform].
+    On platforms implementing [`platform.EvictableAddressSpace`][platform],
+    the memory manager can discard host mappings backed by a MemoryFile
+    under mapping pressure. PMAs retain file references and permissions so
+    faults can restore the mappings. A [`memmap.RetryableFile`][memmap] can
+    retry its original mapping after eviction without being evicted itself.
 
 [memmap]: https://github.com/gvisor/gvisor/blob/master/pkg/sentry/memmap/memmap.go
 [mm]: https://github.com/gvisor/gvisor/blob/master/pkg/sentry/mm/mm.go

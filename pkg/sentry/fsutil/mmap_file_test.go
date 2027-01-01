@@ -597,3 +597,14 @@ func TestMmapCachedFileConcurrentReadAndUpgrade(t *testing.T) {
 		assertFileUnmapped(t, p)
 	}
 }
+
+func TestRegularFileMapping(t *testing.T) {
+	f := &MmapCachedFile{}
+	if _, ok := any(f).(memmap.RetryableFile); ok {
+		t.Fatal("special files must not opt in to mapping retries")
+	}
+	var regular memmap.RetryableFile = RegularFileMapping{f}
+	if !regular.CanRetryMapping() || regular != (RegularFileMapping{f}) || regular == (RegularFileMapping{&MmapCachedFile{}}) {
+		t.Fatal("regular mappings must be retryable and retain file identity")
+	}
+}

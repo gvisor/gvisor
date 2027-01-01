@@ -204,6 +204,12 @@ func (s *State) newTrapLocked(ctx context.Context, mm memoryManager) (hostarch.A
 // es" in x86 and the bad instruction on x64.
 var trapTableAddrRange = hostarch.AddrRange{Start: 0x60000, End: 0x70000}
 
+// TableRange returns the range that the usertrap table is in, if there is one.
+// Its mappings must not be removed while application threads run.
+func TableRange() hostarch.AddrRange {
+	return trapTableAddrRange
+}
+
 const (
 	trapTableSize = hostarch.Addr(trapNR * trapSize)
 

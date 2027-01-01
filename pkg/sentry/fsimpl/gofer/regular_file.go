@@ -760,7 +760,7 @@ func (d *dentry) Translate(ctx context.Context, required, optional memmap.Mappab
 		return []memmap.Translation{
 			{
 				Source: mr,
-				File:   &d.inode.mmapFile,
+				File:   fsutil.RegularFileMapping{MmapCachedFile: &d.inode.mmapFile},
 				Offset: mr.Start,
 				Perms:  hostarch.AnyAccess,
 			},

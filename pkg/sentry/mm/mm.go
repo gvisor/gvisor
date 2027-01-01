@@ -183,6 +183,10 @@ type MemoryManager struct {
 	// locking.
 	as platform.AddressSpace `state:"nosave"`
 
+	// faultCooldown counts down successful faults before allowing another
+	// fault-driven eviction. It is local to this host address space.
+	faultCooldown atomicbitops.Uint32 `state:"nosave"`
+
 	// If captureInvalidations is true, calls to MM.Invalidate() are recorded
 	// in capturedInvalidations rather than being applied immediately to pmas.
 	// This is to avoid a race condition in MM.Fork(); see that function for

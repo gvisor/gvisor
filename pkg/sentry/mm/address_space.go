@@ -16,13 +16,16 @@ package mm
 
 import (
 	"fmt"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // AddressSpace returns the platform.AddressSpace bound to mm.
@@ -151,6 +154,65 @@ func (mm *MemoryManager) mapASLocked(ctx context.Context, pseg pmaIterator, ar h
 	return nil
 }
 
+// retryFaultLocked handles a failed platform mapping on a user fault.
+// Return the original error if there is no safe retry.
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) retryFaultLocked(ctx context.Context, pseg pmaIterator, ar hostarch.AddrRange, err error) error {
+	as, ok := mm.as.(platform.EvictableAddressSpace)
+	if !ok {
+		return err
+	}
+	switch file := pseg.ValuePtr().file.(type) {
+	case *pgalloc.MemoryFile:
+		if mm.faultCooldown.CompareAndSwap(0, faultsBeforeEviction) {
+			mm.evictMappingsLocked(as)
+		} else if pseg.Range().Length() == ar.Length() {
+			return err
+		}
+		// Even without eviction, one page of a large PMA may fit.
+		// Avoid mapping later windows that could fail again.
+		return mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectPopulate)
+	case memmap.RetryableFile:
+		// Preserve the original alignment, including for hugetlbfs.
+		if file.CanRetryMapping() && mm.faultCooldown.CompareAndSwap(0, faultsBeforeEviction) {
+			mm.evictMappingsLocked(as)
+			return mm.mapASLocked(ctx, pseg, ar, memmap.PlatformEffectDefault)
+		}
+	}
+	return err
+}
+
+var evictionLogger = sync.OnceValue(func() log.Logger {
+	return log.BasicRateLimitedLogger(time.Minute)
+})
+
+// evictMappingsLocked drops only platform mappings. PMAs keep their file
+// references, permissions and copy-on-write state. Leave host files alone.
+// Even regular files, e.g. hugetlbfs, may have alignment requirements.
+//
+// +checklocksread:mm.activeMu
+func (mm *MemoryManager) evictMappingsLocked(as platform.EvictableAddressSpace) {
+	evictionLogger().Warningf("PERF: Host mapping operation failed with ENOMEM. Evicting refaultable mappings. Check vm.max_map_count.")
+	// As in invalidateLocked, include gaps between PMAs to reduce host
+	// calls for sparse mappings. Stop at every other kind of backing file.
+	var run hostarch.AddrRange
+	for seg := mm.pmas.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		if _, ok := seg.ValuePtr().file.(*pgalloc.MemoryFile); ok {
+			if run.Length() == 0 {
+				run.Start = seg.Start()
+			}
+			run.End = seg.End()
+		} else if run.Length() != 0 {
+			as.Evict(run)
+			run = hostarch.AddrRange{}
+		}
+	}
+	if run.Length() != 0 {
+		as.Evict(run)
+	}
+}
+
 // unmapASLocked removes all AddressSpace mappings for addresses in ar.
 //
 // +checklocksread:mm.activeMu
@@ -166,5 +228,17 @@ func (mm *MemoryManager) unmapASLocked(ar hostarch.AddrRange) {
 	// passed ranges that include addresses that can't be mapped by the
 	// application.
 	ar = ar.Intersect(mm.applicationAddrRange())
+	if as, ok := mm.as.(platform.EvictableAddressSpace); ok {
+		// An explicit invalidation may free space for future faults.
+		if mm.faultCooldown.Load() != 0 {
+			mm.faultCooldown.Store(0)
+		}
+		if as.TryUnmap(ar) {
+			return
+		}
+		// Even an unmap may need an extra host mapping to split a range.
+		// Eviction is best-effort, but this invalidation is mandatory.
+		mm.evictMappingsLocked(as)
+	}
 	mm.as.Unmap(ar.Start, uint64(ar.Length()))
 }

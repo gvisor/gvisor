@@ -25,6 +25,16 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 )
 
+// RegularFileMapping allows a regular file mapping to be retried unchanged.
+// MmapCachedFile itself is also used for special files. Preserve the
+// identity of the underlying file across translations for PMA merging.
+type RegularFileMapping struct {
+	*MmapCachedFile
+}
+
+// CanRetryMapping implements memmap.RetryableFile.CanRetryMapping.
+func (RegularFileMapping) CanRetryMapping() bool { return true }
+
 // MmapCachedFile implements MmapFile. It differs from MmapPreciseFile in the
 // following notable ways:
 //   - MmapCachedFile tracks referenced pages as host page cache usage in

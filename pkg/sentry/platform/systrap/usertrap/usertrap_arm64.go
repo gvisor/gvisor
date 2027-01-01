@@ -36,6 +36,11 @@ func TrapTableSize() uintptr {
 	return uintptr(trapNR * trapSize)
 }
 
+// TableRange returns the range that the usertrap table is in, if there is one.
+func TableRange() hostarch.AddrRange {
+	return hostarch.AddrRange{}
+}
+
 type memoryManager interface {
 	usermem.IO
 	MMap(ctx context.Context, opts memmap.MMapOpts) (hostarch.Addr, error)

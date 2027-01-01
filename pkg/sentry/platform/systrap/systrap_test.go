@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/testutil"
+	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/usertrap"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -308,8 +309,6 @@ func waitForRequestHandler(s *subprocess) {
 
 // newSubprocessWithLimitedStub returns the subprocess of a new address space
 // whose stub can map only `room` more bytes.
-// New stub threads are cloned from the syscall thread and copy its limit,
-// so each later sysmsg thread setup fails at the first stub `mmap`.
 func newSubprocessWithLimitedStub(t *testing.T, room uint64) *subprocess {
 	t.Helper()
 	p, err := New(platform.Options{DisableSyscallPatching: true, DisableFastPath: true})
@@ -329,12 +328,6 @@ func newSubprocessWithLimitedStub(t *testing.T, room uint64) *subprocess {
 		waitForRequestHandler(s)
 		s.kill()
 	})
-	// The new subprocess already has one sysmsg thread, so one more thread
-	// setup needs maxSysmsgThreads of at least 2.
-	if maxSysmsgThreads < 2 {
-		t.Skipf("maxSysmsgThreads is %d, want at least 2", maxSysmsgThreads)
-	}
-
 	tid := int(s.syscallThread.thread.tid)
 	statm, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", tid))
 	if err != nil {
@@ -352,6 +345,18 @@ func newSubprocessWithLimitedStub(t *testing.T, room uint64) *subprocess {
 	limit.Cur = pages*uint64(hostarch.PageSize) + room
 	if err := unix.Prlimit(tid, unix.RLIMIT_AS, &limit, nil); err != nil {
 		t.Fatalf("cannot set the address space limit of the stub: %v", err)
+	}
+	return s
+}
+
+// newSubprocessWithLimitedThreads limits the space for new sysmsg threads.
+// They inherit the syscall thread's address space limit.
+func newSubprocessWithLimitedThreads(t *testing.T, room uint64) *subprocess {
+	t.Helper()
+	s := newSubprocessWithLimitedStub(t, room)
+	// The new subprocess already has one sysmsg thread.
+	if maxSysmsgThreads < 2 {
+		t.Skipf("maxSysmsgThreads is %d, want at least 2", maxSysmsgThreads)
 	}
 	return s
 }
@@ -396,7 +401,7 @@ func TestCreateSysmsgThreadKeepsMappedStack(t *testing.T) {
 		{name: "stack mapped", room: uint64(sysmsg.PerThreadSharedStackSize), wantMapped: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newSubprocessWithLimitedStub(t, tc.room)
+			s := newSubprocessWithLimitedThreads(t, tc.room)
 			// The pool returns the last stack ID put into it, so the
 			// next sysmsg thread setup will get this one.
 			stackID, ok := s.sysmsgStackPool.Get()
@@ -447,7 +452,7 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 		{name: "below the limit", outOfUse: 1, free: 1, wantOutOfUse: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newSubprocessWithLimitedStub(t, 0)
+			s := newSubprocessWithLimitedThreads(t, 0)
 			threadsInUse := maxSysmsgThreads - tc.outOfUse - tc.free
 
 			// Make `canKickSysmsgThread` ask for more threads than
@@ -470,5 +475,52 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 				t.Errorf("numSysmsgStacksOutOfUse: got %d, want %d", s.numSysmsgStacksOutOfUse, tc.wantOutOfUse)
 			}
 		})
+	}
+}
+
+func TestEvict(t *testing.T) {
+	s := newSubprocessWithLimitedStub(t, uint64(hostarch.PageSize))
+	fr, err := s.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.memoryFile.DecRef(fr)
+	const next = userCodeAddr + 0x100000
+	defer s.Unmap(userCodeAddr, fr.Length())
+	defer s.Unmap(next, fr.Length())
+	if err := s.MapFile(userCodeAddr, s.memoryFile, fr, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MapFile(next, s.memoryFile, fr, hostarch.Read, false); err != unix.ENOMEM {
+		t.Fatalf("second map: got %v, want ENOMEM", err)
+	}
+	s.Evict(hostarch.AddrRange{Start: userCodeAddr, End: userCodeAddr + hostarch.Addr(fr.Length())})
+	if err := s.MapFile(next, s.memoryFile, fr, hostarch.Read, false); err != nil {
+		t.Fatalf("map after eviction: %v", err)
+	}
+}
+
+func TestEvictPreservesUsertrap(t *testing.T) {
+	keep := usertrap.TableRange()
+	if keep.Length() == 0 {
+		t.Skip("no usertrap table")
+	}
+	page := hostarch.Addr(hostarch.PageSize)
+	ar := hostarch.AddrRange{Start: keep.Start - page, End: keep.End + page}
+	s := newSubprocessWithLimitedStub(t, uint64(ar.Length()))
+	fr, err := s.memoryFile.Allocate(uint64(ar.Length()), pgalloc.AllocOpts{Kind: usage.System})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.memoryFile.DecRef(fr)
+	if err := s.MapFile(ar.Start, s.memoryFile, fr, hostarch.Read, false); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Unmap(ar.Start, fr.Length())
+	s.Evict(ar)
+	for addr := ar.Start; addr < ar.End; addr += page {
+		if _, ok := stubMappedRange(t, s, uintptr(addr), uintptr(page)); ok != keep.Contains(addr) {
+			t.Errorf("mapped at %#x: got %t, want %t", addr, ok, keep.Contains(addr))
+		}
 	}
 }
