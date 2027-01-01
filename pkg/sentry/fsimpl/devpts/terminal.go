@@ -16,6 +16,7 @@ package devpts
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -44,6 +45,10 @@ type Terminal struct {
 	// replicaKTTY contains the controlling process of the replica end of this
 	// terminal. This field is immutable.
 	replicaKTTY *kernel.TTY
+
+	// locked is true if the replica cannot be opened. A new Terminal is
+	// locked, and TIOCSPTLCK on the master sets or clears it.
+	locked atomicbitops.Bool
 }
 
 var _ kernel.TTYOperations = (*Terminal)(nil)
@@ -66,7 +71,7 @@ func (t *Terminal) OpenTTY(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry
 	t.root.mu.Lock()
 	ri, ok := t.root.replicas[t.replicaKTTY.Index()]
 	t.root.mu.Unlock()
-	if !ok {
+	if !ok || t.locked.Load() {
 		return nil, linuxerr.EIO
 	}
 	fd := &replicaFileDescription{
