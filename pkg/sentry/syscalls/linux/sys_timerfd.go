@@ -96,6 +96,9 @@ func TimerfdSettime(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 	if _, err := newVal.CopyIn(t, newValAddr); err != nil {
 		return 0, nil, err
 	}
+	if !newVal.Valid() {
+		return 0, nil, linuxerr.EINVAL
+	}
 	// As on Linux, relative CLOCK_REALTIME timers run on CLOCK_MONOTONIC, so
 	// that discontinuous changes to the realtime clock, such as its jump
 	// forward on restore, do not change their duration.

@@ -18,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 
@@ -251,6 +252,108 @@ TEST_P(TimerfdTest, IllegalWrite) {
   uint64_t val = 0;
   EXPECT_THAT(write(tfd.get(), &val, sizeof(val)),
               SyscallFailsWithErrno(EINVAL));
+}
+
+TEST_P(TimerfdTest, SetInvalidTimespecFails) {
+  auto const tfd = ASSERT_NO_ERRNO_AND_VALUE(TimerfdCreate(GetParam(), 0));
+
+  // Arm a timer that does not expire during the test.
+  constexpr int kTimerSecs = 1000;
+  struct itimerspec armed = {};
+  armed.it_value.tv_sec = kTimerSecs;
+  ASSERT_THAT(timerfd_settime(tfd.get(), 0, &armed, nullptr),
+              SyscallSucceeds());
+
+  const struct timespec kInvalid[] = {
+      {-1, 0},          {0, -1},
+      {1, -1},          {0, 1000000000},
+      {-1, 1000000000}, {1, -1000000000},
+      {0, LONG_MAX},    {0, LONG_MIN},
+      {LONG_MIN, 0},    {0, (1L << 32) + 5},
+  };
+  const int kFlags[] = {0, TFD_TIMER_ABSTIME};
+  for (const int flags : kFlags) {
+    for (const struct timespec& ts : kInvalid) {
+      SCOPED_TRACE(absl::StrCat("flags=", flags, " tv_sec=", ts.tv_sec,
+                                " tv_nsec=", ts.tv_nsec));
+
+      struct itimerspec its = {};
+      its.it_interval = ts;
+      EXPECT_THAT(timerfd_settime(tfd.get(), flags, &its, nullptr),
+                  SyscallFailsWithErrno(EINVAL));
+      // The call fails before it writes the old value.
+      EXPECT_THAT(timerfd_settime(tfd.get(), flags, &its,
+                                  reinterpret_cast<struct itimerspec*>(-1)),
+                  SyscallFailsWithErrno(EINVAL));
+
+      its = {};
+      its.it_value = ts;
+      EXPECT_THAT(timerfd_settime(tfd.get(), flags, &its, nullptr),
+                  SyscallFailsWithErrno(EINVAL));
+      EXPECT_THAT(timerfd_settime(tfd.get(), flags, &its,
+                                  reinterpret_cast<struct itimerspec*>(-1)),
+                  SyscallFailsWithErrno(EINVAL));
+
+      // The armed timer did not change.
+      struct itimerspec cur = {};
+      ASSERT_THAT(timerfd_gettime(tfd.get(), &cur), SyscallSucceeds());
+      EXPECT_GT(cur.it_value.tv_sec, kTimerSecs / 2);
+      EXPECT_EQ(cur.it_interval.tv_sec, 0);
+      EXPECT_EQ(cur.it_interval.tv_nsec, 0);
+    }
+  }
+}
+
+TEST_P(TimerfdTest, SetLargestValidTimespecSucceeds) {
+  auto const tfd = ASSERT_NO_ERRNO_AND_VALUE(TimerfdCreate(GetParam(), 0));
+
+  // On Linux, a time of 9223372036 seconds or more becomes the largest time,
+  // 2^63 - 1 nanoseconds. A smaller interval reads back as set.
+  constexpr int kTimerSecs = 1000;
+  constexpr time_t kMaxSecs = 9223372036;
+  const struct timespec kLargest = {kMaxSecs, 854775807};
+  struct Case {
+    struct timespec value;
+    struct timespec interval;
+    struct timespec want_interval;
+  };
+  const Case kCases[] = {
+      {{kTimerSecs, 999999999}, {0, 999999999}, {0, 999999999}},
+      {{kTimerSecs, 0}, {kMaxSecs - 1, 999999999}, {kMaxSecs - 1, 999999999}},
+      {{kTimerSecs, 0}, {kMaxSecs, 0}, kLargest},
+      {{kTimerSecs, 0}, {kMaxSecs, 854775807}, kLargest},
+      {{kTimerSecs, 0}, {kMaxSecs, 854775808}, kLargest},
+      {{kTimerSecs, 0}, {kMaxSecs, 999999999}, kLargest},
+      {{kTimerSecs, 0}, {LONG_MAX, 999999999}, kLargest},
+      {{kMaxSecs, 999999999}, {0, 0}, {0, 0}},
+  };
+  const int kFlags[] = {0, TFD_TIMER_ABSTIME};
+  for (const int flags : kFlags) {
+    for (const Case& c : kCases) {
+      SCOPED_TRACE(absl::StrCat(
+          "flags=", flags, " value={", c.value.tv_sec, ", ", c.value.tv_nsec,
+          "} interval={", c.interval.tv_sec, ", ", c.interval.tv_nsec, "}"));
+
+      struct itimerspec its = {};
+      its.it_value = c.value;
+      its.it_interval = c.interval;
+      // The largest time is far in the future on each clock. Make the other
+      // absolute times kTimerSecs from now.
+      if (flags == TFD_TIMER_ABSTIME && its.it_value.tv_sec < kMaxSecs) {
+        struct timespec now = {};
+        ASSERT_THAT(clock_gettime(GetParam(), &now), SyscallSucceeds());
+        its.it_value.tv_sec += now.tv_sec;
+      }
+      ASSERT_THAT(timerfd_settime(tfd.get(), flags, &its, nullptr),
+                  SyscallSucceeds());
+
+      struct itimerspec cur = {};
+      ASSERT_THAT(timerfd_gettime(tfd.get(), &cur), SyscallSucceeds());
+      EXPECT_GT(cur.it_value.tv_sec, kTimerSecs / 2);
+      EXPECT_EQ(cur.it_interval.tv_sec, c.want_interval.tv_sec);
+      EXPECT_EQ(cur.it_interval.tv_nsec, c.want_interval.tv_nsec);
+    }
+  }
 }
 
 std::string PrintClockId(::testing::TestParamInfo<int> info) {

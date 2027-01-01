@@ -67,6 +67,9 @@ func Setitimer(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 		if _, err := newitv.CopyIn(t, newAddr); err != nil {
 			return 0, nil, err
 		}
+		if !newitv.Valid() {
+			return 0, nil, linuxerr.EINVAL
+		}
 	}
 	olditv, err := t.Setitimer(timerID, newitv)
 	if err != nil {

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/socket.h>
@@ -22,6 +23,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -31,6 +33,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/base/attributes.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -91,6 +94,103 @@ TEST(ItimerTest, ItimervalUpdatedBeforeExpiration) {
       (itv.it_value.tv_sec == kMaxRemainingSecs && itv.it_value.tv_usec == 0))
       << "Remaining time: " << itv.it_value.tv_sec << " seconds + "
       << itv.it_value.tv_usec << " microseconds";
+}
+
+TEST(ItimerTest, SetInvalidTimevalFails) {
+  // Install a no-op handler for SIGALRM.
+  struct sigaction sa = {};
+  sigfillset(&sa.sa_mask);
+  sa.sa_handler = +[](int signo) {};
+  auto const cleanup_sa =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGALRM, sa));
+
+  // Arm a timer that does not expire during the test.
+  constexpr int kAlarmSecs = 1000;
+  struct itimerval armed = {};
+  armed.it_value.tv_sec = kAlarmSecs;
+  auto const cleanup_itimer =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedItimer(ITIMER_REAL, armed));
+
+  const struct timeval kInvalid[] = {
+      {-1, 0},       {0, -1},
+      {1, -1},       {0, 1000000},
+      {-1, 1000000}, {1, -1000000},
+      {0, LONG_MAX}, {0, LONG_MIN},
+      {LONG_MIN, 0}, {0, (1L << 32) + 5},
+  };
+  for (const struct timeval& tv : kInvalid) {
+    SCOPED_TRACE(absl::StrCat("tv_sec=", tv.tv_sec, " tv_usec=", tv.tv_usec));
+
+    struct itimerval itv = {};
+    itv.it_interval = tv;
+    EXPECT_THAT(setitimer(ITIMER_REAL, &itv, nullptr),
+                SyscallFailsWithErrno(EINVAL));
+    // The call fails before it writes the old value.
+    EXPECT_THAT(
+        setitimer(ITIMER_REAL, &itv, reinterpret_cast<struct itimerval*>(-1)),
+        SyscallFailsWithErrno(EINVAL));
+
+    itv = {};
+    itv.it_value = tv;
+    EXPECT_THAT(setitimer(ITIMER_REAL, &itv, nullptr),
+                SyscallFailsWithErrno(EINVAL));
+    EXPECT_THAT(
+        setitimer(ITIMER_REAL, &itv, reinterpret_cast<struct itimerval*>(-1)),
+        SyscallFailsWithErrno(EINVAL));
+
+    // The armed timer did not change.
+    struct itimerval cur = {};
+    ASSERT_THAT(getitimer(ITIMER_REAL, &cur), SyscallSucceeds());
+    EXPECT_GT(cur.it_value.tv_sec, kAlarmSecs / 2);
+    EXPECT_EQ(cur.it_interval.tv_sec, 0);
+    EXPECT_EQ(cur.it_interval.tv_usec, 0);
+  }
+}
+
+TEST(ItimerTest, SetLargestValidTimevalSucceeds) {
+  // Install a no-op handler for SIGALRM.
+  struct sigaction sa = {};
+  sigfillset(&sa.sa_mask);
+  sa.sa_handler = +[](int signo) {};
+  auto const cleanup_sa =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGALRM, sa));
+
+  // On Linux, a time of 9223372036 seconds or more becomes the largest time,
+  // 2^63 - 1 nanoseconds. getitimer(2) shows it as 9223372036.854775 seconds.
+  // A smaller interval reads back as set.
+  constexpr int kAlarmSecs = 1000;
+  constexpr time_t kMaxSecs = 9223372036;
+  const struct timeval kLargest = {kMaxSecs, 854775};
+  struct Case {
+    struct timeval value;
+    struct timeval interval;
+    struct timeval want_interval;
+  };
+  const Case kCases[] = {
+      {{kAlarmSecs, 999999}, {0, 999999}, {0, 999999}},
+      {{kAlarmSecs, 0}, {kMaxSecs - 1, 999999}, {kMaxSecs - 1, 999999}},
+      {{kAlarmSecs, 0}, {kMaxSecs, 0}, kLargest},
+      {{kAlarmSecs, 0}, {kMaxSecs, 999999}, kLargest},
+      {{kAlarmSecs, 0}, {LONG_MAX, 0}, kLargest},
+      {{kMaxSecs, 999999}, {0, 0}, {0, 0}},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(absl::StrCat("value={", c.value.tv_sec, ", ", c.value.tv_usec,
+                              "} interval={", c.interval.tv_sec, ", ",
+                              c.interval.tv_usec, "}"));
+
+    struct itimerval itv = {};
+    itv.it_value = c.value;
+    itv.it_interval = c.interval;
+    auto const cleanup_itimer =
+        ASSERT_NO_ERRNO_AND_VALUE(ScopedItimer(ITIMER_REAL, itv));
+
+    struct itimerval cur = {};
+    ASSERT_THAT(getitimer(ITIMER_REAL, &cur), SyscallSucceeds());
+    EXPECT_GT(cur.it_value.tv_sec, kAlarmSecs / 2);
+    EXPECT_EQ(cur.it_interval.tv_sec, c.want_interval.tv_sec);
+    EXPECT_EQ(cur.it_interval.tv_usec, c.want_interval.tv_usec);
+  }
 }
 
 ABSL_CONST_INIT static thread_local std::atomic_int signal_test_num_samples(0);
