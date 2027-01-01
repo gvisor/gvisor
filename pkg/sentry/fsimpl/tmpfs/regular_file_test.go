@@ -626,6 +626,84 @@ func TestAllocateGrowSealedPreservesPages(t *testing.T) {
 	}
 }
 
+type recordingWriteFD struct {
+	vfsfd vfs.FileDescription
+	vfs.FileDescriptionDefaultImpl
+	vfs.DentryMetadataFileDescriptionImpl
+	vfs.NoLockFD
+	inner      *vfs.FileDescription
+	writeSizes []int64
+}
+
+func (*recordingWriteFD) Release(context.Context) {}
+
+func (fd *recordingWriteFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	fd.writeSizes = append(fd.writeSizes, src.NumBytes())
+	return fd.inner.Write(ctx, src, opts)
+}
+
+// TestCopyRegularFileDataDiskBackedHostWriteThreshold verifies that
+// vfs.CopyRegularFileData issues full-chunk writes at least hostWriteThreshold
+// bytes wide when copying a large file into a disk-backed tmpfs file, meeting
+// writeToMF's precondition for taking hostWriteToMF.
+func TestCopyRegularFileDataDiskBackedHostWriteThreshold(t *testing.T) {
+	ctx := contexttest.Context(t)
+	size := max(512<<10, 2*int(hostWriteThreshold)) + 1234
+
+	srcFD, cleanupSrc, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatalf("newFileFD(ctx, 0644) failed: %v", err)
+	}
+	defer cleanupSrc()
+	defer srcFD.DecRef(ctx)
+
+	want := make([]byte, size)
+	for i := range want {
+		want[i] = byte((i*31+17)%251 + 1)
+	}
+	if n, err := srcFD.PWrite(ctx, usermem.BytesIOSequence(want), 0, vfs.WriteOptions{}); err != nil || n != int64(size) {
+		t.Fatalf("srcFD.PWrite(size=%d) = (%d, %v), want (%d, nil)", size, n, err, size)
+	}
+
+	dstFD, mf := newDiskBackedFileFD(ctx, t)
+	if !mf.IsDiskBacked() {
+		t.Fatalf("mf.IsDiskBacked() = false, want true")
+	}
+	rec := &recordingWriteFD{inner: dstFD}
+	if err := rec.vfsfd.Init(rec, linux.O_WRONLY, auth.CredentialsFromContext(ctx), dstFD.Mount(), dstFD.Dentry(), &vfs.FileDescriptionOptions{}); err != nil {
+		t.Fatalf("rec.vfsfd.Init() = %v, want nil", err)
+	}
+	defer rec.vfsfd.DecRef(ctx)
+
+	n, err := vfs.CopyRegularFileData(ctx, &rec.vfsfd, srcFD)
+	if err != nil || n != int64(size) {
+		t.Fatalf("vfs.CopyRegularFileData(size=%d) = (%d, %v), want (%d, nil)", size, n, err, size)
+	}
+	if len(rec.writeSizes) == 0 {
+		t.Fatalf("vfs.CopyRegularFileData(size=%d) issued 0 writes, want >= 1", size)
+	}
+	// Every non-final write (or the sole write if the buffer holds the entire
+	// file) must reach hostWriteThreshold.
+	fullWrites := rec.writeSizes[:max(1, len(rec.writeSizes)-1)]
+	for i, got := range fullWrites {
+		if got < int64(hostWriteThreshold) {
+			t.Errorf("vfs.CopyRegularFileData(size=%d) write[%d] = %d, want >= hostWriteThreshold (%d)", size, i, got, hostWriteThreshold)
+		}
+	}
+
+	got := make([]byte, size)
+	if n, err := dstFD.PRead(ctx, usermem.BytesIOSequence(got), 0, vfs.ReadOptions{}); err != nil || n != int64(size) {
+		t.Fatalf("dstFD.PRead(size=%d) = (%d, %v), want (%d, nil)", size, n, err, size)
+	}
+	if !bytes.Equal(got, want) {
+		for i := range got {
+			if got[i] != want[i] {
+				t.Fatalf("dstFD.PRead(size=%d) mismatch at byte %d: got %#x, want %#x", size, i, got[i], want[i])
+			}
+		}
+	}
+}
+
 // BenchmarkDiskBackedWrite measures overwrites of populated pages of a file in
 // a disk-backed MemoryFile. The writes are smaller than hostWriteThreshold, so
 // they are copied through the internal mappings of the MemoryFile.
