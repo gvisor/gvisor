@@ -439,6 +439,20 @@ func NewFromPath(cgroupsPath string, useSystemd bool) (Cgroup, error) {
 	return new("self", cgroupsPath, useSystemd)
 }
 
+// CurrentUnifiedPath returns the caller's cgroup relative to the root of its
+// cgroup v2 mount, expressed as an absolute OCI cgroup path.
+func CurrentUnifiedPath() (string, error) {
+	paths, err := loadPaths("self")
+	if err != nil {
+		return "", err
+	}
+	p := paths[cgroup2Key]
+	if !filepath.IsAbs(p) && !filepath.IsLocal(p) {
+		return "", ErrInvalidGroupPath
+	}
+	return filepath.Join("/", p), nil
+}
+
 // NewFromPid loads cgroup for the given process.
 // If useSystemd is true, the Cgroup will be created and managed with
 // systemd. This requires systemd (>=v244) to be running on the host and the
