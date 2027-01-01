@@ -1187,6 +1187,10 @@ func (s *sender) enterRecovery() {
 	// the 3 duplicate ACKs and are now not in flight.
 	s.SndCwnd = s.Ssthresh + 3
 	s.SackedOut = 0
+	// SetPipe() leaves SACKed segments out of Outstanding during recovery.
+	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
+		seg.sackedInOutstanding = 0
+	}
 	s.DupAckCount = 0
 	s.FastRecovery.First = s.SndUna
 	s.FastRecovery.Last = s.SndNxt - 1
@@ -1602,6 +1606,27 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			// which have start/end before sndUna and are used to
 			// indicate spurious retransmissions.
 			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
+				// Outside loss recovery a SACK does not change
+				// Outstanding, so record what Outstanding counts for
+				// each segment that the block newly covers. After a
+				// retransmission timeout, Outstanding does not count the
+				// segments from writeNext on, and sendData() does not
+				// send them again once they are SACKed.
+				if !s.FastRecovery.Active {
+					counted := true
+					for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0 && seg.sequenceNumber.LessThan(sb.End); seg = seg.Next() {
+						if seg == s.writeNext {
+							counted = false
+						}
+						if !sb.Start.LessThan(seg.sackBlock().End) || s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
+							continue
+						}
+						seg.sackedInOutstanding = 0
+						if counted {
+							seg.sackedInOutstanding = s.pCount(seg, s.MaxPayloadSize)
+						}
+					}
+				}
 				s.ep.scoreboard.Insert(sb)
 				rcvdSeg.hasNewSACKInfo = true
 			}
@@ -1740,11 +1765,13 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 
 			// If SACK is enabled then only reduce outstanding if
 			// the segment was not previously SACKED as these have
-			// already been accounted for in SetPipe().
+			// already been accounted for in SetPipe(), except for the
+			// packets that Outstanding still counts.
 			if !s.ep.SACKPermitted || !s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
 				s.Outstanding -= s.pCount(seg, s.MaxPayloadSize)
 			} else {
 				s.SackedOut -= s.pCount(seg, s.MaxPayloadSize)
+				s.Outstanding -= min(seg.sackedInOutstanding, s.pCount(seg, s.MaxPayloadSize))
 			}
 			seg.DecRef()
 			ackLeft -= datalen

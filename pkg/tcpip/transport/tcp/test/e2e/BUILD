@@ -197,6 +197,7 @@ go_test(
         ":e2e",
         "//pkg/buffer",
         "//pkg/refs",
+        "//pkg/sync",
         "//pkg/tcpip",
         "//pkg/tcpip/checker",
         "//pkg/tcpip/faketime",
