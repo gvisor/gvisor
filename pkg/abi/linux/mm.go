@@ -53,8 +53,9 @@ const (
 
 // Flags for mremap(2).
 const (
-	MREMAP_MAYMOVE = 1 << 0
-	MREMAP_FIXED   = 1 << 1
+	MREMAP_MAYMOVE   = 1 << 0
+	MREMAP_FIXED     = 1 << 1
+	MREMAP_DONTUNMAP = 1 << 2
 )
 
 // Flags for mlock2(2).

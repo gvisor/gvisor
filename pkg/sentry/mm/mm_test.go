@@ -684,6 +684,104 @@ func TestMRemapMappableOffsetOverflow(t *testing.T) {
 	}
 }
 
+func TestMRemapDontUnmap(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	base, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:    3 * pageSize,
+		Private:   true,
+		Perms:     hostarch.ReadWrite,
+		MaxPerms:  hostarch.AnyAccess,
+		MLockMode: memmap.MLockLazy,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	// Move the middle page, to check what happens to the rest of the mapping.
+	addr := base + hostarch.Addr(pageSize)
+	if _, err := mm.CopyOut(ctx, addr, []byte("data"), usermem.IOOpts{}); err != nil {
+		t.Fatalf("CopyOut got err %v want nil", err)
+	}
+	mm.mappingMu.RLock()
+	usageAS, dataAS, lockedAS := mm.usageAS, mm.dataAS, mm.lockedAS
+	mm.mappingMu.RUnlock()
+
+	newAddr, err := mm.MRemap(ctx, addr, pageSize, pageSize, MRemapOpts{
+		Move:      MRemapMayMove,
+		DontUnmap: true,
+	})
+	if err != nil {
+		t.Fatalf("MRemap got err %v want nil", err)
+	}
+	if newAddr == addr {
+		t.Fatalf("MRemap did not move the mapping")
+	}
+	for _, check := range []struct {
+		addr hostarch.Addr
+		want string
+	}{
+		{newAddr, "data"},
+		{addr, "\x00\x00\x00\x00"},
+	} {
+		got := make([]byte, 4)
+		if _, err := mm.CopyIn(ctx, check.addr, got, usermem.IOOpts{}); err != nil {
+			t.Fatalf("CopyIn(%#x) got err %v want nil", check.addr, err)
+		}
+		if string(got) != check.want {
+			t.Errorf("CopyIn(%#x) got %q want %q", check.addr, got, check.want)
+		}
+	}
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	if got, want := mm.usageAS, usageAS+pageSize; got != want {
+		t.Errorf("usageAS got %d want %d", got, want)
+	}
+	if got, want := mm.dataAS, dataAS+pageSize; got != want {
+		t.Errorf("dataAS got %d want %d", got, want)
+	}
+	// The lock moves with the page; its neighbors stay locked.
+	if got := mm.lockedAS; got != lockedAS {
+		t.Errorf("lockedAS got %d want %d", got, lockedAS)
+	}
+	if got := mm.vmas.FindSegment(addr).ValuePtr().mlockMode; got != memmap.MLockNone {
+		t.Errorf("old range mlockMode got %v want MLockNone", got)
+	}
+	for _, neighbor := range []hostarch.Addr{base, base + 2*hostarch.Addr(pageSize)} {
+		if got := mm.vmas.FindSegment(neighbor).ValuePtr().mlockMode; got != memmap.MLockLazy {
+			t.Errorf("mlockMode at %#x got %v want MLockLazy", neighbor, got)
+		}
+	}
+	if got := mm.vmas.FindSegment(newAddr).ValuePtr().mlockMode; got != memmap.MLockLazy {
+		t.Errorf("new range mlockMode got %v want MLockLazy", got)
+	}
+}
+
+func TestMRemapDontUnmapRejectsInvalidOpts(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	for name, opts := range map[string]MRemapOpts{
+		"hint out of range": {Move: MRemapMayMove, NewAddr: mm.layout.MaxAddr, DontUnmap: true},
+		"no move":           {Move: MRemapNoMove, DontUnmap: true},
+	} {
+		if _, err := mm.MRemap(ctx, addr, pageSize, pageSize, opts); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("%s: MRemap got err %v want EINVAL", name, err)
+		}
+	}
+}
+
 // pmaAt returns the offset into the backing file for the page at addr that is in mm,
 // and whether the pma mapping is COW.
 func pmaAt(t *testing.T, mm *MemoryManager, addr hostarch.Addr) (uint64, bool) {

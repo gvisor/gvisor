@@ -169,11 +169,15 @@ func Mremap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	flags := args[3].Uint64()
 	newAddr := args[4].Pointer()
 
-	if flags&^(linux.MREMAP_MAYMOVE|linux.MREMAP_FIXED) != 0 {
+	if flags&^(linux.MREMAP_MAYMOVE|linux.MREMAP_FIXED|linux.MREMAP_DONTUNMAP) != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
 	mayMove := flags&linux.MREMAP_MAYMOVE != 0
 	fixed := flags&linux.MREMAP_FIXED != 0
+	dontUnmap := flags&linux.MREMAP_DONTUNMAP != 0
+	if dontUnmap && !mayMove {
+		return 0, nil, linuxerr.EINVAL
+	}
 	var moveMode mm.MRemapMoveMode
 	switch {
 	case !mayMove && !fixed:
@@ -189,8 +193,9 @@ func Mremap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 	}
 
 	rv, err := t.MemoryManager().MRemap(t, oldAddr, oldSize, newSize, mm.MRemapOpts{
-		Move:    moveMode,
-		NewAddr: newAddr,
+		Move:      moveMode,
+		NewAddr:   newAddr,
+		DontUnmap: dontUnmap,
 	})
 	return uintptr(rv), nil, err
 }
