@@ -1052,8 +1052,12 @@ func (e *Endpoint) sendEmptyRaw(flags header.TCPFlags, seq, ack seqnum.Value, rc
 //
 // +checklocks:e.mu
 func (e *Endpoint) currentSACKBlocks(flags header.TCPFlags) []header.SACKBlock {
-	if e.EndpointState() == StateEstablished && e.rcv.pendingRcvdSegments.Len() > 0 && flags.Contains(header.TCPFlagAck) {
-		return e.sack.Blocks[:e.sack.NumBlocks]
+	switch e.EndpointState() {
+	case StateEstablished, StateFinWait1, StateFinWait2:
+		// The peer can still send data.
+		if e.rcv.pendingRcvdSegments.Len() > 0 && flags.Contains(header.TCPFlagAck) {
+			return e.sack.Blocks[:e.sack.NumBlocks]
+		}
 	}
 	return nil
 }
@@ -1387,6 +1391,24 @@ func (e *Endpoint) handleSegmentLocked(s *segment) (cont bool, err tcpip.Error) 
 		}
 		if drop {
 			return true, nil
+		}
+
+		// The receiver accepted the segment, so the ACK of our FIN counts, even
+		// if the segment is above a gap or its data was not queued. Without
+		// finSent, an ACK of data would be mistaken for an ACK of the FIN.
+		if e.snd.finSent && s.ackNumber == e.snd.SndNxt {
+			switch e.EndpointState() {
+			case StateFinWait1:
+				e.setEndpointState(StateFinWait2)
+				e.maybeStartFinWait2TimerLocked()
+				// Wake up a lingering close, which waits until our FIN
+				// is acknowledged.
+				e.waiterQueue.Notify(waiter.EventInternal)
+			case StateClosing:
+				e.setEndpointState(StateTimeWait)
+			case StateLastAck:
+				e.transitionToStateCloseLocked()
+			}
 		}
 
 		// Now check if the received segment has caused us to transition

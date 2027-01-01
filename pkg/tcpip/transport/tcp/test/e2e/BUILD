@@ -205,6 +205,7 @@ go_test(
         "//pkg/tcpip/transport/tcp",
         "//pkg/tcpip/transport/tcp/testing/context",
         "//pkg/test/testutil",
+        "//pkg/waiter",
     ],
 )
 

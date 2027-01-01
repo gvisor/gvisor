@@ -34,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 const (
@@ -89,6 +90,198 @@ func TestReceiverDSACK(t *testing.T) {
 			send(first+12, "mn", first+15, header.SACKBlock{Start: first + 12, End: first + 15})
 			if sackPermitted {
 				send(first+14, "", first+15, header.SACKBlock{Start: first + 14, End: first + 15})
+			}
+		})
+	}
+}
+
+// TestReceiverDSACKMemory checks that a duplicate of queued data does not use
+// more of the receive buffer.
+func TestReceiverDSACKMemory(t *testing.T) {
+	pending := make(chan int, 2)
+	c := context.NewWithProbe(t, e2e.DefaultMTU, func(s *tcp.TCPEndpointState) {
+		pending <- s.Receiver.PendingBufUsed
+	})
+	defer c.Cleanup()
+	rep := c.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{SACKPermitted: true})
+
+	// Leave a gap.
+	rep.NextSeqNum++
+	seq := rep.NextSeqNum
+	rep.SendPacket([]byte("data"), nil /* opts */)
+	first := <-pending
+	if first == 0 {
+		t.Fatal("data above a gap is not queued")
+	}
+	rep.NextSeqNum = seq
+	rep.SendPacket([]byte("data"), nil /* opts */)
+	if got := <-pending; got != first {
+		t.Errorf("PendingBufUsed = %d after a duplicate, want %d", got, first)
+	}
+}
+
+// TestFinAckedByUnusedSegment tests that the ACK of our FIN takes effect as soon
+// as the receiver accepts the segment, whether or not it uses the segment's data,
+// and that the ACK number of a queued segment does not matter later.
+func TestFinAckedByUnusedSegment(t *testing.T) {
+	type segment struct {
+		// offset is relative to the first sequence number that the peer can
+		// send.
+		offset  seqnum.Size
+		payload string
+		flags   header.TCPFlags
+		// acksFin is whether the segment acknowledges our FIN.
+		acksFin bool
+		// wantQueued is whether the segment must wait above the gap.
+		wantQueued bool
+		want       tcp.EndpointState
+	}
+	for _, tt := range []struct {
+		name string
+		sack bool
+		// fillBuffer sends copies of the first segment until the receiver does
+		// not queue another one.
+		fillBuffer bool
+		segments   []segment
+	}{
+		{
+			name: "DuplicateOfQueuedData",
+			sack: true,
+			segments: []segment{
+				{offset: 4, payload: "efgh", wantQueued: true, want: tcp.StateFinWait1},
+				{offset: 8, payload: "ijkl", wantQueued: true, want: tcp.StateFinWait1},
+				{offset: 6, payload: "ghij", acksFin: true, want: tcp.StateFinWait2},
+				{offset: 0, payload: "abcd", want: tcp.StateFinWait2},
+			},
+		},
+		{
+			name:       "BufferFull",
+			fillBuffer: true,
+			segments: []segment{
+				{offset: 1, payload: "b", wantQueued: true, want: tcp.StateFinWait1},
+				{offset: 1, payload: "b", acksFin: true, want: tcp.StateFinWait2},
+				{offset: 0, payload: "a", want: tcp.StateFinWait2},
+			},
+		},
+		{
+			name: "QueuedTwice",
+			segments: []segment{
+				{offset: 1, payload: "b", wantQueued: true, want: tcp.StateFinWait1},
+				{offset: 1, payload: "b", acksFin: true, wantQueued: true, want: tcp.StateFinWait2},
+				{offset: 0, payload: "a", want: tcp.StateFinWait2},
+			},
+		},
+		{
+			name: "NoData",
+			segments: []segment{
+				{offset: 1, acksFin: true, want: tcp.StateFinWait2},
+				{offset: 0, payload: "a", want: tcp.StateFinWait2},
+			},
+		},
+		{
+			name: "QueuedFinAcks",
+			segments: []segment{
+				{offset: 1, payload: "b", flags: header.TCPFlagFin, acksFin: true, wantQueued: true, want: tcp.StateFinWait2},
+				{offset: 0, payload: "a", want: tcp.StateTimeWait},
+			},
+		},
+		{
+			name: "QueuedFinDoesNotAck",
+			segments: []segment{
+				{offset: 1, payload: "b", flags: header.TCPFlagFin, wantQueued: true, want: tcp.StateFinWait1},
+				{offset: 0, payload: "a", acksFin: true, want: tcp.StateTimeWait},
+			},
+		},
+		{
+			name: "AckAfterFin",
+			segments: []segment{
+				{offset: 1, payload: "b", flags: header.TCPFlagFin, wantQueued: true, want: tcp.StateFinWait1},
+				{offset: 0, payload: "a", want: tcp.StateClosing},
+				{offset: 3, acksFin: true, want: tcp.StateTimeWait},
+			},
+		},
+		{
+			name: "FinInOrderAcks",
+			segments: []segment{
+				{offset: 0, payload: "a", flags: header.TCPFlagFin, acksFin: true, want: tcp.StateTimeWait},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pending := make(chan int, 1)
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    faketime.NewManualClock(),
+				Probe:    func(s *tcp.TCPEndpointState) { pending <- s.Receiver.PendingBufUsed },
+			})
+			defer c.Cleanup()
+			e2e.SetStackSACKPermitted(t, c, true)
+			var options []byte
+			if tt.sack {
+				options = []byte{header.TCPOptionSACKPermitted, 2, header.TCPOptionNOP, header.TCPOptionNOP}
+			}
+			c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, 30000 /* rcvWnd */, 1<<14 /* epRcvBuf */, options)
+
+			var finAcked int
+			entry := waiter.NewFunctionEntry(waiter.EventInternal, func(waiter.EventMask) { finAcked++ })
+			c.WQ.EventRegister(&entry)
+			defer c.WQ.EventUnregister(&entry)
+
+			if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
+				t.Fatalf("Shutdown failed: %s", err)
+			}
+			fin := c.GetPacket()
+			defer fin.Release()
+			checker.IPv4(t, fin, checker.TCP(checker.TCPFlags(header.TCPFlagAck|header.TCPFlagFin)))
+
+			// send returns the memory that queued segments use afterwards.
+			send := func(s segment) int {
+				ackNum := c.IRS.Add(1)
+				if s.acksFin {
+					ackNum = c.IRS.Add(2)
+				}
+				c.SendPacket([]byte(s.payload), &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck | s.flags,
+					SeqNum:  seqnum.Value(context.TestInitialSequenceNumber).Add(1 + s.offset),
+					AckNum:  ackNum,
+					RcvWnd:  30000,
+				})
+				return <-pending
+			}
+			segments := tt.segments
+			var used int
+			if tt.fillBuffer {
+				for {
+					got := send(segments[0])
+					if got == used {
+						break
+					}
+					used = got
+				}
+				segments = segments[1:]
+			}
+			var wantFinAcked int
+			for i, s := range segments {
+				got := send(s)
+				if queued := got > used; queued != s.wantQueued {
+					t.Errorf("segment %d: got queued = %t (%d bytes used, then %d), want %t", i, queued, used, got, s.wantQueued)
+				}
+				used = got
+				if got := tcp.EndpointState(c.EP.State()); got != s.want {
+					t.Errorf("segment %d: got State() = %s, want %s", i, got, s.want)
+				}
+				if s.want == tcp.StateFinWait2 {
+					wantFinAcked = 1
+				}
+				if finAcked != wantFinAcked {
+					t.Errorf("segment %d: got %d EventInternal notifications, want %d", i, finAcked, wantFinAcked)
+				}
+			}
+			if used != 0 {
+				t.Errorf("got %d bytes of queued segments after the gap was filled, want 0", used)
 			}
 		})
 	}
