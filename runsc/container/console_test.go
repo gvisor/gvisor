@@ -33,6 +33,7 @@ import (
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 // socketPath creates a path inside bundleDir and ensures that the returned
@@ -159,6 +160,49 @@ func TestConsoleSocket(t *testing.T) {
 				t.Fatalf("error receiving console FD: %v", err)
 			}
 			ptyMaster.Close()
+		})
+	}
+}
+
+func TestConsoleSocketWithoutTerminal(t *testing.T) {
+	const wantRootErr = "ConsoleSocket cannot be set for a root container unless process.terminal is true"
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		nilProcess  bool
+		wantErr     string
+	}{
+		{name: "standalone", wantErr: wantRootErr},
+		{name: "cri-sandbox", annotations: map[string]string{specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeSandbox}, wantErr: wantRootErr},
+		{name: "nil-process", nilProcess: true, wantErr: wantRootErr},
+		{name: "subcontainer", annotations: map[string]string{specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeContainer, specutils.ContainerdSandboxIDAnnotation: "missing-sandbox"}, wantErr: "cannot load sandbox"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testutil.TestConfig(t)
+			conf.RootDir = filepath.Join(t.TempDir(), "root")
+			spec := testutil.NewSpecWithArgs("true")
+			spec.Annotations = tc.annotations
+			if tc.nilProcess {
+				spec.Process = nil
+			}
+			c, err := New(conf, Args{
+				ID:            testutil.RandomContainerID(),
+				Spec:          spec,
+				BundleDir:     t.TempDir(),
+				ConsoleSocket: filepath.Join(t.TempDir(), "console.sock"),
+			})
+			if err == nil {
+				c.Destroy()
+				t.Fatalf("New() succeeded, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("New() error = %v, want it to contain %q", err, tc.wantErr)
+			}
+			if tc.wantErr == wantRootErr {
+				if _, statErr := os.Stat(conf.RootDir); !os.IsNotExist(statErr) {
+					t.Errorf("RootDir %q stat = %v, want not exist", conf.RootDir, statErr)
+				}
+			}
 		})
 	}
 }

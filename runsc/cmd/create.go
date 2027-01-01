@@ -63,8 +63,8 @@ type Create struct {
 
 	// consoleSocket is the path to an AF_UNIX socket which will receive a
 	// file descriptor referencing the master end of the console's
-	// pseudoterminal.  This is ignored unless spec.Process.Terminal is
-	// true.
+	// pseudoterminal. For root containers, setting this requires
+	// spec.Process.Terminal to be true.
 	consoleSocket string
 
 	// passFDs are host FDs exposed to the sandboxed application.
