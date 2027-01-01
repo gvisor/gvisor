@@ -1689,8 +1689,9 @@ TEST_F(OverlayCopyUpTest, Utimes) {
 
 // Copy up copies file data that spans several copy buffers.
 TEST_F(OverlayCopyUpTest, Data) {
-  // Span several 32 KiB copy-up buffers and end with a partial one.
-  std::string contents(2 * 32 * 1024 + 17, '\0');
+  // Span multiple copy-up buffers on both 4 KiB (256 KiB buffer) and 64 KiB
+  // (1 MiB buffer) hosts and end with a partial buffer.
+  std::string contents(2 * 1024 * 1024 + 17, '\0');
   for (size_t i = 0; i < contents.size(); ++i) {
     contents[i] = static_cast<char>(i % 251);
   }
