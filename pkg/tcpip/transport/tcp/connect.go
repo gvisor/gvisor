@@ -1492,6 +1492,10 @@ func (e *Endpoint) disableKeepaliveTimer() {
 // and the peer hasn't sent us a FIN.
 func (e *Endpoint) finWait2TimerExpired() {
 	e.mu.Lock()
+	if e.EndpointState() != StateFinWait2 {
+		e.mu.Unlock()
+		return
+	}
 	e.transitionToStateCloseLocked()
 	e.mu.Unlock()
 	e.drainClosingSegmentQueue()
