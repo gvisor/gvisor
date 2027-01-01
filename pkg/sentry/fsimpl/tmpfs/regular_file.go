@@ -1064,9 +1064,9 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 		}
 	}
 exitLoop:
-	// If the write ends beyond the file's previous size, it causes the
-	// file to grow.
-	if rw.off > rw.file.size.RacyLoad() {
+	// The starting offset may already be past EOF. If allocation fails
+	// before the first byte is written, the file must not grow.
+	if done != 0 && rw.off > rw.file.size.RacyLoad() {
 		rw.file.size.Store(rw.off)
 	}
 
