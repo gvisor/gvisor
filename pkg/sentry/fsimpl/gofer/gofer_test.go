@@ -815,3 +815,51 @@ func TestCompleteRestoreDirectFSNoProcSelfFD(t *testing.T) {
 		t.Fatalf("CompleteRestore() = %v, want SetProcSelfFD error", err)
 	}
 }
+
+// TestPerOpenMappingRetry checks the translation's retry policy. The test
+// server supplies no host FD, so no host mapping is installed.
+func TestPerOpenMappingRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode uint16
+		want bool
+	}{
+		{"regular", linux.S_IFREG, true},
+		{"character", linux.S_IFCHR, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, creds, _, vfsObj, root := mountTestLisafsFSWithOpts(t, lisafs.Statx{
+				Mask:     linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_INO | linux.STATX_SIZE,
+				Mode:     tc.mode | 0666,
+				DevMinor: 1,
+				Ino:      101,
+				Size:     uint64(hostarch.PageSize),
+			}, moptDisableFileHandleSharing+","+moptCharDevicePolicy+"="+charDevPolicyPassthrough)
+			pop := vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("target")}
+			fd, err := vfsObj.OpenAt(ctx, creds, &pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
+			if err != nil {
+				t.Fatalf("OpenAt: %v", err)
+			}
+			defer fd.DecRef(ctx)
+			sf, ok := fd.Impl().(*specialFileFD)
+			if !ok {
+				t.Fatalf("fd.Impl() = %T, want *specialFileFD", fd.Impl())
+			}
+			ms := &recordingMappingSpace{}
+			ar := hostarch.AddrRange{End: hostarch.Addr(hostarch.PageSize)}
+			if err := sf.AddMapping(ctx, ms, ar, 0, false); err != nil {
+				t.Fatalf("AddMapping: %v", err)
+			}
+			defer sf.RemoveMapping(ctx, ms, ar, 0, false)
+			mr := memmap.MappableRange{End: uint64(hostarch.PageSize)}
+			ts, err := sf.Translate(ctx, mr, mr, hostarch.Read)
+			if err != nil || len(ts) != 1 {
+				t.Fatalf("Translate = (%v, %v), want one translation", ts, err)
+			}
+			file, ok := ts[0].File.(memmap.RetryableFile)
+			if got := ok && file.CanRetryMapping(); got != tc.want {
+				t.Errorf("mapping retry for %T = %t, want %t", ts[0].File, got, tc.want)
+			}
+		})
+	}
+}

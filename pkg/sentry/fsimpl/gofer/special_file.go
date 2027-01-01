@@ -506,10 +506,14 @@ func (fd *specialFileFD) Translate(ctx context.Context, required, optional memma
 	if fd.filesystem().opts.limitHostFDTranslation {
 		mr = maxFillRange(required, optional)
 	}
+	var file memmap.File = &fd.mmapFile
+	if fd.isRegularFile {
+		file = fsutil.RegularFileMapping{MmapCachedFile: &fd.mmapFile}
+	}
 	return []memmap.Translation{
 		{
 			Source: mr,
-			File:   &fd.mmapFile,
+			File:   file,
 			Offset: mr.Start,
 			Perms:  hostarch.AnyAccess,
 		},
