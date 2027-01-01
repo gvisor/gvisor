@@ -102,6 +102,46 @@ func TestInitialLoopbackAddresses(t *testing.T) {
 	}
 }
 
+func TestLoopbackUDPPortUnreachable(t *testing.T) {
+	const nicID = 1
+	for _, addr := range []tcpip.ProtocolAddress{
+		{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(header.IPv4Loopback)},
+		{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(header.IPv6Loopback)},
+	} {
+		t.Run(addr.AddressWithPrefix.Addr().String(), func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+			s.SetICMPBurst(0)
+			if err := s.CreateNIC(nicID, loopback.New()); err != nil {
+				t.Fatalf("CreateNIC: %s", err)
+			}
+			if err := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %s", err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: addr.AddressWithPrefix, NIC: nicID}})
+			var wq waiter.Queue
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, addr.Protocol, &wq)
+			if err != nil {
+				t.Fatalf("NewEndpoint: %s", err)
+			}
+			defer ep.Close()
+			if err := ep.Connect(tcpip.FullAddress{Addr: addr.AddressWithPrefix.Addr(), Port: 80}); err != nil {
+				t.Fatalf("Connect: %s", err)
+			}
+			if _, err := ep.Write(bytes.NewReader([]byte{1}), tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write: %s", err)
+			}
+			err = ep.LastError()
+			if _, ok := err.(*tcpip.ErrConnectionRefused); !ok {
+				t.Errorf("LastError() = %v, want ErrConnectionRefused", err)
+			}
+		})
+	}
+}
+
 // TestLoopbackAcceptAllInSubnetUDP tests that a loopback interface considers
 // itself bound to all addresses in the subnet of an assigned address and UDP
 // traffic is sent/received correctly.

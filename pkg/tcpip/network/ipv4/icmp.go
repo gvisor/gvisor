@@ -759,7 +759,7 @@ func (p *protocol) returnError(reason icmpReason, pkt *stack.PacketBuffer, deliv
 		}
 	}()
 
-	if !p.allowICMPReply(icmpType, icmpCode) {
+	if !netEP.nic.IsLoopback() && !p.allowICMPReply(icmpType, icmpCode) {
 		sent.rateLimited.Increment()
 		return nil
 	}
