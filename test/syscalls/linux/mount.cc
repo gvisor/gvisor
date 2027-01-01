@@ -1344,6 +1344,14 @@ TEST(MountTest, TmpfsSizePartialWriteSinglePage) {
   char buf[4];
   EXPECT_THAT(write(fd.get(), buf, 4), SyscallSucceedsWithValue(2));
   EXPECT_THAT(write(fd.get(), buf, 4), SyscallFailsWithErrno(ENOSPC));
+
+  // A write starting past EOF cannot extend the file if allocation fails
+  // before any bytes are written.
+  EXPECT_THAT(pwrite(fd.get(), "x", 1, kPageSize + 1),
+              SyscallFailsWithErrno(ENOSPC));
+  struct stat st;
+  ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_size, kPageSize);
 }
 
 TEST(MountTest, TmpfsSizePartialWriteMultiplePages) {
