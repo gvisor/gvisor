@@ -186,6 +186,7 @@ go_test(
         "network_test.go",
         "restore_test.go",
         "seccomp_test.go",
+        "sysctl_test.go",
         "tpuproxy_test.go",
         "vfs_test.go",
     ],

@@ -22,7 +22,10 @@ go_library(
 
 go_test(
     name = "ports_test",
-    srcs = ["ports_test.go"],
+    srcs = [
+        "portrange_test.go",
+        "ports_test.go",
+    ],
     embed = [":ports"],
     deps = [
         "//pkg/rand",
