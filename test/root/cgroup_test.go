@@ -1075,7 +1075,7 @@ func TestGoferGOMAXPROCS(t *testing.T) {
 				}
 			}
 			parentCg, _ := cgroup.NewFromPid(parentCgPID, false /* useSystemd */)
-			baseCPUs, _ := sandbox.CalculateCPUNum(parentCg, nil, true /* cpuNumFromQuota */)
+			baseCPUs, _ := sandbox.CalculateCPUNum(parentCg, nil, true /* cpuNumFromQuota */, false)
 			wantProcsStr := strconv.Itoa(max(1, min(baseCPUs, tc.wantCap)))
 			for _, goferPID := range findGoferPIDs(ctx, t, d) {
 				checkGoferMaxProcsEnv(t, goferPID, wantProcsStr)

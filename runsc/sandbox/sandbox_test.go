@@ -133,6 +133,54 @@ func (f *fakeCgroup) CPUPeriod() (int64, error) {
 	return f.cpuPeriod, f.cpuPeriodErr
 }
 
+func TestCalculateCPUNumWithAncestorQuota(t *testing.T) {
+	root := t.TempDir()
+	const scope = "system.slice/runsc-test.scope"
+	if err := os.MkdirAll(filepath.Join(root, scope), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "system.slice", "cpu.max"), []byte("500000 250000"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var cg cgroup.CgroupJSON
+	cgJSON := fmt.Sprintf(`{"cgroupsystemd":{"mountpoint":%q,"path":%q,"Name":"test","Parent":"system.slice","ScopePrefix":"runsc"}}`, root, scope)
+	if err := cg.UnmarshalJSON([]byte(cgJSON)); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name               string
+		scopeCPUMax        string
+		limits             *CPULimits
+		cpuNumFromQuota    bool
+		criCPULimitApplied bool
+		wantCPUNum         int
+	}{
+		{"scope quota", "400000 100000", nil, true, true, 2},
+		{"no CRI limits", "400000 100000", nil, true, false, 4},
+		{
+			name:               "temporary startup quota",
+			scopeCPUMax:        "800000 100000",
+			limits:             &CPULimits{App: specs.LinuxCPU{Quota: new(int64(400000)), Period: new(uint64(100000))}},
+			cpuNumFromQuota:    true,
+			criCPULimitApplied: true,
+			wantCPUNum:         2,
+		},
+		{"cpuset CPU count", "400000 100000", nil, false, true, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(root, scope, "cpu.max"), []byte(tc.scopeCPUMax), 0644); err != nil {
+				t.Fatal(err)
+			}
+			num, quota, period, err := calculateCPUNum(cg.Cgroup, 8, tc.limits, tc.cpuNumFromQuota, tc.criCPULimitApplied)
+			if err != nil || num != tc.wantCPUNum || quota != 400000 || period != 100000 {
+				t.Errorf("calculateCPUNum() = %d CPUs, %d/%d, %v, want %d CPUs, 400000/100000, nil", num, quota, period, err, tc.wantCPUNum)
+			}
+		})
+	}
+}
+
 func TestCalculateCPUNum(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -195,7 +243,7 @@ func TestCalculateCPUNum(t *testing.T) {
 				cpuQuota:  tc.cpuQuota,
 				cpuPeriod: tc.cpuPeriod,
 			}
-			gotNum, gotQuota, gotPeriod, err := calculateCPUNum(cg, cgroupCPUNum(cg), tc.limits, tc.cpuNumFromQuota)
+			gotNum, gotQuota, gotPeriod, err := calculateCPUNum(cg, cgroupCPUNum(cg), tc.limits, tc.cpuNumFromQuota, false)
 			if err != nil {
 				t.Fatalf("calculateCPUNum failed: %v", err)
 			}
@@ -213,7 +261,7 @@ func TestCalculateCPUNum(t *testing.T) {
 				t.Errorf("calculateCPUNum() got cpuPeriod = %d, want %d", gotPeriod, wantPeriod)
 			}
 
-			gotExported, err := CalculateCPUNum(cg, tc.limits, tc.cpuNumFromQuota)
+			gotExported, err := CalculateCPUNum(cg, tc.limits, tc.cpuNumFromQuota, false)
 			if err != nil {
 				t.Fatalf("CalculateCPUNum failed: %v", err)
 			}
@@ -225,10 +273,10 @@ func TestCalculateCPUNum(t *testing.T) {
 
 	t.Run("CPUQuota error preserves cpuset bound", func(t *testing.T) {
 		quotaErr := &fakeCgroup{numCPU: 4, cpuQuotaErr: errors.New("cpu.max read error")}
-		if _, _, _, err := calculateCPUNum(quotaErr, 4, nil, true); err == nil {
+		if _, _, _, err := calculateCPUNum(quotaErr, 4, nil, true, false); err == nil {
 			t.Errorf("calculateCPUNum(quotaErr) succeeded, want error")
 		}
-		got, err := CalculateCPUNum(quotaErr, nil, true)
+		got, err := CalculateCPUNum(quotaErr, nil, true, false)
 		if err == nil {
 			t.Fatalf("CalculateCPUNum(quotaErr) succeeded, want error")
 		}
@@ -243,10 +291,10 @@ func TestCalculateCPUNum(t *testing.T) {
 			cpuQuota:     250000,
 			cpuPeriodErr: errors.New("cpu.cfs_period_us read error"),
 		}
-		if _, _, _, err := calculateCPUNum(periodErr, 6, nil, true); err == nil {
+		if _, _, _, err := calculateCPUNum(periodErr, 6, nil, true, false); err == nil {
 			t.Errorf("calculateCPUNum(periodErr) succeeded, want error")
 		}
-		got, err := CalculateCPUNum(periodErr, nil, true)
+		got, err := CalculateCPUNum(periodErr, nil, true, false)
 		if err == nil {
 			t.Fatalf("CalculateCPUNum(periodErr) succeeded, want error")
 		}
@@ -256,7 +304,7 @@ func TestCalculateCPUNum(t *testing.T) {
 	})
 
 	t.Run("nil cgroup and partial limits", func(t *testing.T) {
-		got, err := CalculateCPUNum(nil, nil, true)
+		got, err := CalculateCPUNum(nil, nil, true, false)
 		if err != nil {
 			t.Fatalf("CalculateCPUNum(nil, nil, true) failed: %v", err)
 		}
@@ -266,7 +314,7 @@ func TestCalculateCPUNum(t *testing.T) {
 
 		// Period omitted in limits defaults to DefaultCPUPeriod (100000us).
 		limits := &CPULimits{App: specs.LinuxCPU{Quota: new(int64(250000))}}
-		got, err = CalculateCPUNum(nil, limits, true)
+		got, err = CalculateCPUNum(nil, limits, true, false)
 		if err != nil {
 			t.Fatalf("CalculateCPUNum(nil, limits, true) failed: %v", err)
 		}
@@ -277,7 +325,7 @@ func TestCalculateCPUNum(t *testing.T) {
 
 	t.Run("CalculateCPUNum skips quota and period reads when cpuNumFromQuota is false", func(t *testing.T) {
 		cg := &fakeCgroup{numCPU: 6, cpuQuota: 200000, cpuPeriod: 100000}
-		got, err := CalculateCPUNum(cg, nil, false)
+		got, err := CalculateCPUNum(cg, nil, false, false)
 		if err != nil {
 			t.Fatalf("CalculateCPUNum(..., false) failed: %v", err)
 		}

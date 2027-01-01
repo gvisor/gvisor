@@ -204,6 +204,9 @@ type Sandbox struct {
 	// CPULimits, if set, are the CPU limits of the cgroup in CgroupJSON.
 	CPULimits *CPULimits `json:"cpuLimits,omitempty"`
 
+	// CRICPULimitApplied enables ancestor-aware CPU sizing for this sandbox.
+	CRICPULimitApplied bool `json:"criCpuLimitApplied,omitempty"`
+
 	// DeviceCgroup is the device cgroup policy that the sandbox was created
 	// with. It also applies when subcontainers extend the device rules.
 	DeviceCgroup config.DeviceCgroupPolicy `json:"deviceCgroup,omitempty"`
@@ -451,6 +454,7 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 		attached:            args.Attached,
 	}
 	if args.Spec != nil && args.Spec.Annotations != nil {
+		s.CRICPULimitApplied = args.Spec.Annotations[specutils.CRISandboxCPULimitAppliedAnnotation] == "true"
 		s.PodName = args.Spec.Annotations[podNameAnnotation]
 		s.Namespace = args.Spec.Annotations[namespaceAnnotation]
 	}
@@ -1727,7 +1731,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		if s.CgroupJSON.Cgroup != nil {
 			cgCPUNum = cgroupCPUNum(cpuCgroup)
 		}
-		cpuNum, cpuQuota, cpuPeriod, err := calculateCPUNum(cpuCgroup, cgCPUNum, s.CPULimits, conf.CPUNumFromQuota)
+		cpuNum, cpuQuota, cpuPeriod, err := calculateCPUNum(cpuCgroup, cgCPUNum, s.CPULimits, conf.CPUNumFromQuota, s.CRICPULimitApplied)
 		if err != nil {
 			if s.CgroupJSON.Cgroup != nil {
 				return err
@@ -1750,7 +1754,13 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(bootstrapProcs))
 
 	if s.CgroupJSON.Cgroup != nil {
-		memLimit, err := s.CgroupJSON.Cgroup.MemoryLimit()
+		memoryLimit := s.CgroupJSON.Cgroup.MemoryLimit
+		if args.Spec.Annotations[specutils.CRISandboxMemoryLimitAppliedAnnotation] == "true" {
+			memoryLimit = func() (uint64, error) {
+				return cgroup.EffectiveMemoryLimit(s.CgroupJSON.Cgroup)
+			}
+		}
+		memLimit, err := memoryLimit()
 		if err != nil {
 			return fmt.Errorf("getting memory limit from cgroups: %v", err)
 		}
@@ -1862,8 +1872,9 @@ func cgroupCPUNum(cg cgroup.Cgroup) int {
 
 // CalculateCPUNum calculates the number of CPUs to configure for a process in
 // a cgroup, bounded by cpuset. If limits is set, it holds the application CPU
-// limit.
-func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota bool) (int, error) {
+// limit. If criCPULimitApplied is true, the cgroup v2 ancestor quotas also
+// bound the CPU count when cpuNumFromQuota is true.
+func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota, criCPULimitApplied bool) (int, error) {
 	cgCPUNum := runtime.NumCPU()
 	if cg != nil {
 		if n, err := cg.NumCPU(); err == nil {
@@ -1873,7 +1884,7 @@ func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota bool) 
 	if !cpuNumFromQuota {
 		return cgCPUNum, nil
 	}
-	cpuNum, _, _, err := calculateCPUNum(cg, cgCPUNum, limits, true)
+	cpuNum, _, _, err := calculateCPUNum(cg, cgCPUNum, limits, true, criCPULimitApplied)
 	if err != nil {
 		return cgCPUNum, err
 	}
@@ -1881,11 +1892,11 @@ func CalculateCPUNum(cg cgroup.Cgroup, limits *CPULimits, cpuNumFromQuota bool) 
 }
 
 // calculateCPUNum calculates the number of CPUs to configure for the sandbox,
-// out of the `cgCPUNum` CPUs that `cg` can run on, along with the cgroup CPU
-// quota and period.
+// out of the `cgCPUNum` CPUs that `cg` can run on. It also returns the quota
+// and period to report in the guest cgroupfs.
 // `limits`, if set, holds the application CPU limit, which `cg` does not have
 // yet.
-func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFromQuota bool) (int, int64, int64, error) {
+func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFromQuota, criCPULimitApplied bool) (int, int64, int64, error) {
 	cpuNum := cgCPUNum
 	var cpuQuota, cpuPeriod int64
 	if limits != nil {
@@ -1900,19 +1911,30 @@ func calculateCPUNum(cg cgroup.Cgroup, cgCPUNum int, limits *CPULimits, cpuNumFr
 	} else if cg != nil {
 		var err error
 		if cpuQuota, err = cg.CPUQuota(); err != nil {
-			return 0, 0, 0, fmt.Errorf("getting raw cpu quota from cgroups: %v", err)
+			return 0, 0, 0, fmt.Errorf("getting raw CPU quota from cgroup: %w", err)
 		}
 		if cpuPeriod, err = cg.CPUPeriod(); err != nil {
-			return 0, 0, 0, fmt.Errorf("getting raw cpu period from cgroups: %v", err)
+			return 0, 0, 0, fmt.Errorf("getting raw CPU period from cgroup: %w", err)
 		}
 	}
-	if cpuNumFromQuota && cpuQuota > 0 && cpuPeriod > 0 {
+	if !cpuNumFromQuota {
+		return cpuNum, cpuQuota, cpuPeriod, nil
+	}
+	effectiveQuota, effectivePeriod := cpuQuota, cpuPeriod
+	if criCPULimitApplied {
+		var err error
+		effectiveQuota, effectivePeriod, err = cgroup.EffectiveCPUQuota(cg, cpuQuota, cpuPeriod)
+		if err != nil {
+			return 0, 0, 0, fmt.Errorf("getting CPU bandwidth from cgroups: %w", err)
+		}
+	}
+	if effectiveQuota > 0 && effectivePeriod > 0 {
 		// Dropping below 2 CPUs can trigger application to disable
 		// locks that can lead do hard to debug errors, so just
 		// leaving two cores as reasonable default.
 		const minCPUs = 2
 
-		quota := float64(cpuQuota) / float64(cpuPeriod)
+		quota := float64(effectiveQuota) / float64(effectivePeriod)
 		if n := int(math.Ceil(quota)); n > 0 {
 			if n < minCPUs {
 				n = minCPUs

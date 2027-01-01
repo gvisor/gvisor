@@ -19,9 +19,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +57,7 @@ import (
 	taskServer "gvisor.dev/gvisor/pkg/shim/v1/taskserver"
 	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
 	"gvisor.dev/gvisor/pkg/shim/v1/utils"
+	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -852,6 +856,9 @@ func newInit(workDir, namespace string, platform stdio.Platform, r *proc.CreateC
 		return nil, fmt.Errorf("update volume annotations: %w", err)
 	}
 	updated = setPodCgroup(spec) || updated
+	if options.ApplyCRISandboxLimits {
+		updated = applyCRISandboxLimits(spec) || updated
+	}
 
 	if updated {
 		if err := utils.WriteSpec(r.Bundle, spec); err != nil {
@@ -921,6 +928,69 @@ func setPodCgroup(spec *specs.Spec) bool {
 		}
 	}
 	return false
+}
+
+// applyCRISandboxLimits copies containerd's CRI sandbox limits into the OCI
+// spec for the sandbox scope.
+func applyCRISandboxLimits(spec *specs.Spec) bool {
+	if spec.Linux == nil || spec.Annotations[specutils.ContainerdContainerTypeAnnotation] != specutils.ContainerdContainerTypeSandbox {
+		return false
+	}
+	quotaAnnotation := spec.Annotations["io.kubernetes.cri.sandbox-cpu-quota"]
+	quota, quotaErr := strconv.ParseInt(quotaAnnotation, 10, 64)
+	period, periodErr := strconv.ParseUint(spec.Annotations["io.kubernetes.cri.sandbox-cpu-period"], 10, 64)
+	memoryAnnotation := spec.Annotations["io.kubernetes.cri.sandbox-memory"]
+	memory, memoryErr := strconv.ParseInt(memoryAnnotation, 10, 64)
+	// The systemd cgroup code multiplies the quota by one million.
+	hasCPU := quotaErr == nil && periodErr == nil && quota > 0 && quota <= math.MaxInt64/1_000_000 && period > 0
+	hasMemory := memoryErr == nil && memory > 0
+	if quotaAnnotation != "" && !hasCPU && (quotaErr != nil || quota > 0) {
+		log.L.Warnf("Invalid CRI CPU quota or period for cgroup path %q", spec.Linux.CgroupsPath)
+	}
+	if memoryAnnotation != "" && memoryErr != nil {
+		log.L.Warnf("Invalid CRI memory limit for cgroup path %q", spec.Linux.CgroupsPath)
+	}
+	if !hasCPU && !hasMemory {
+		return false
+	}
+
+	path := spec.Linux.CgroupsPath
+	slice, _, _ := strings.Cut(path, ":")
+	_, hasParent := spec.Annotations[cgroupParentAnnotation]
+	// Kubelet systemd pod slices do not need the cgroup-parent annotation.
+	kubeletSlice := slices.Contains(strings.Split(strings.TrimSuffix(slice, ".slice"), "-"), "kubepods")
+	if hasParent || kubeletSlice || !cgroup.LikelySystemdPath(path) || cgroups.Mode() != cgroups.Unified {
+		log.L.Warnf("Cannot apply CRI sandbox limits to cgroup path %q: requires a sandbox-owned systemd scope on cgroup v2", path)
+		return false
+	}
+
+	if spec.Linux.Resources == nil {
+		spec.Linux.Resources = &specs.LinuxResources{}
+	}
+	res := spec.Linux.Resources
+	_, explicitCPU := res.Unified["cpu.max"]
+	applyCPU := hasCPU && !explicitCPU && (res.CPU == nil || (res.CPU.Quota == nil && res.CPU.Period == nil))
+	if applyCPU {
+		if res.CPU == nil {
+			res.CPU = &specs.LinuxCPU{}
+		}
+		res.CPU.Quota = &quota
+		res.CPU.Period = &period
+		spec.Annotations[specutils.CRISandboxCPULimitAppliedAnnotation] = "true"
+	}
+	_, explicitMemory := res.Unified["memory.max"]
+	applyMemory := hasMemory && !explicitMemory && (res.Memory == nil || res.Memory.Limit == nil)
+	if applyMemory {
+		if res.Memory == nil {
+			res.Memory = &specs.LinuxMemory{}
+		}
+		res.Memory.Limit = &memory
+		spec.Annotations[specutils.CRISandboxMemoryLimitAppliedAnnotation] = "true"
+	}
+	if (hasCPU && !applyCPU) || (hasMemory && !applyMemory) {
+		log.L.Warnf("Explicit OCI limits take precedence over CRI sandbox limits for cgroup path %q", path)
+	}
+	return applyCPU || applyMemory
 }
 
 // GvisorTaskServer adapters runscService to taskServer.GvisorTaskServiceExt.

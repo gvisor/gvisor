@@ -16,6 +16,9 @@ package container
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -118,8 +121,52 @@ func TestGoferGOMAXPROCS(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := goferGOMAXPROCSWithSelf(tc.cg, tc.limits, tc.selfCg); got != tc.want {
+			if got := goferGOMAXPROCSWithSelf(tc.cg, tc.limits, false, tc.selfCg); got != tc.want {
 				t.Errorf("goferGOMAXPROCSWithSelf() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGoferGOMAXPROCSWithCRIAncestorQuota(t *testing.T) {
+	root := t.TempDir()
+	const scope = "system.slice/runsc-test.scope"
+	if err := os.MkdirAll(filepath.Join(root, scope), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for path, value := range map[string]string{
+		"system.slice/cpu.max":           "200000 100000",
+		scope + "/cpuset.cpus.effective": "0-7",
+	} {
+		if err := os.WriteFile(filepath.Join(root, path), []byte(value), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var cg cgroup.CgroupJSON
+	if err := cg.UnmarshalJSON([]byte(fmt.Sprintf(`{"cgroupsystemd":{"mountpoint":%q,"path":%q}}`, root, scope))); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, cpuMax string
+		limits       *sandbox.CPULimits
+	}{
+		{name: "scope quota", cpuMax: "800000 100000"},
+		{
+			name: "unlimited startup quota", cpuMax: "max 100000",
+			limits: &sandbox.CPULimits{
+				App: specs.LinuxCPU{Quota: new(int64(800000)), Period: new(uint64(100000))},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(root, scope, "cpu.max"), []byte(tc.cpuMax), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if got := goferGOMAXPROCS(cg.Cgroup, tc.limits, false); got != 8 {
+				t.Errorf("goferGOMAXPROCS() without CRI limit = %d, want 8", got)
+			}
+			if got := goferGOMAXPROCS(cg.Cgroup, tc.limits, true); got != 2 {
+				t.Errorf("goferGOMAXPROCS() with CRI limit = %d, want 2", got)
 			}
 		})
 	}

@@ -475,9 +475,8 @@ func newSelf(parents map[string]string, isV2 bool, root string) (Cgroup, error) 
 	}, nil
 }
 
-// LikelySystemdPath returns true if the path looks like a systemd path. This is
-// by no means an exhaustive check, it's just a useful proxy for logging a
-// warning.
+// LikelySystemdPath reports whether the path has the slice:prefix:name form.
+// It checks the form only.
 func LikelySystemdPath(path string) bool {
 	parts := strings.SplitN(path, ":", 4)
 	return len(parts) == 3

@@ -487,7 +487,8 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 			mountsFile      *os.File
 		)
 		if !args.NoRootContainer {
-			ioFiles, goferFilestores, devIOFile, mountsFile, err = c.createGoferProcess(conf, specFile, mountHints, args.Attached, cloneIntoCgroupFD, containerCgroup, cpuLimits)
+			criCPULimitApplied := args.Spec.Annotations[specutils.CRISandboxCPULimitAppliedAnnotation] == "true"
+			ioFiles, goferFilestores, devIOFile, mountsFile, err = c.createGoferProcess(conf, specFile, mountHints, args.Attached, cloneIntoCgroupFD, containerCgroup, cpuLimits, criCPULimitApplied)
 			if err != nil {
 				return fmt.Errorf("cannot create gofer process: %w", err)
 			}
@@ -676,8 +677,12 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 		// c.Sandbox is a copy taken when this subcontainer was created, and
 		// Update only changes the root container's state.
 		cpuLimits := c.Sandbox.CPULimits
+		criCPULimitApplied := c.Sandbox.CRICPULimitApplied
 		if root, loadErr := Load(c.Saver.RootDir, FullID{SandboxID: c.Sandbox.ID, ContainerID: c.Sandbox.ID}, LoadOpts{Exact: true, SkipCheck: true, ReadOnly: true}); loadErr == nil {
 			cpuLimits = root.Sandbox.CPULimits
+			// Older sandbox state can have the annotation only in the root spec.
+			criCPULimitApplied = root.Sandbox.CRICPULimitApplied ||
+				(root.Spec != nil && root.Spec.Annotations[specutils.CRISandboxCPULimitAppliedAnnotation] == "true")
 		}
 		err = cgroup.RunInCgroup(c.Sandbox.CgroupJSON.Cgroup, func(cloneIntoCgroupFD *os.File) error {
 			if err := allowDevices(conf, c.Sandbox.DeviceCgroup, c.Sandbox.CgroupJSON.Cgroup, c.Spec); err != nil {
@@ -690,7 +695,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 				return fmt.Errorf("cannot copy spec file: %w", err)
 			}
 			defer specFile.Close()
-			goferFiles, goferFilestores, devIOFile, mountsFile, err := c.createGoferProcess(conf, specFile, c.Sandbox.MountHints, false /* attached */, cloneIntoCgroupFD, c.Sandbox.CgroupJSON.Cgroup, cpuLimits)
+			goferFiles, goferFilestores, devIOFile, mountsFile, err := c.createGoferProcess(conf, specFile, c.Sandbox.MountHints, false /* attached */, cloneIntoCgroupFD, c.Sandbox.CgroupJSON.Cgroup, cpuLimits, criCPULimitApplied)
 			if err != nil {
 				return err
 			}
@@ -1784,13 +1789,13 @@ const goferMaxProcs = 8
 // goferGOMAXPROCS returns the GOMAXPROCS value for a gofer running in `cg`.
 // It always honors the CPU quota, regardless of --cpu-num-from-quota, which
 // only affects the application.
-func goferGOMAXPROCS(cg cgroup.Cgroup, limits *sandbox.CPULimits) int {
-	return goferGOMAXPROCSWithSelf(cg, limits, cgroup.NewSelf)
+func goferGOMAXPROCS(cg cgroup.Cgroup, limits *sandbox.CPULimits, criCPULimitApplied bool) int {
+	return goferGOMAXPROCSWithSelf(cg, limits, criCPULimitApplied, cgroup.NewSelf)
 }
 
-func goferGOMAXPROCSWithSelf(cg cgroup.Cgroup, limits *sandbox.CPULimits, selfCg func() (cgroup.Cgroup, error)) int {
+func goferGOMAXPROCSWithSelf(cg cgroup.Cgroup, limits *sandbox.CPULimits, criCPULimitApplied bool, selfCg func() (cgroup.Cgroup, error)) int {
 	if cg != nil {
-		n, err := sandbox.CalculateCPUNum(cg, limits, true /* cpuNumFromQuota */)
+		n, err := sandbox.CalculateCPUNum(cg, limits, true /* cpuNumFromQuota */, criCPULimitApplied)
 		if err != nil {
 			log.Warningf("Failed to calculate gofer CPU count from cgroup, using %d: %v", n, err)
 		}
@@ -1804,7 +1809,7 @@ func goferGOMAXPROCSWithSelf(cg cgroup.Cgroup, limits *sandbox.CPULimits, selfCg
 		log.Debugf("Failed to load current cgroup for gofer CPU count, using host CPUs: %v", err)
 		self = nil
 	}
-	n, err := sandbox.CalculateCPUNum(self, limits, true /* cpuNumFromQuota */)
+	n, err := sandbox.CalculateCPUNum(self, limits, true /* cpuNumFromQuota */, criCPULimitApplied)
 	if err != nil {
 		log.Debugf("Failed to calculate gofer CPU count from current cgroup, using %d: %v", n, err)
 	}
@@ -1857,7 +1862,7 @@ func goferEnv(conf *config.Config, environ []string, gomaxprocs int) []string {
 // a gofer endpoint for the mount points using Gofers. The mounts file is the
 // file to read list of mounts after they have been resolved (direct paths,
 // no symlinks), and will be nil if there is no cleaning required for mounts.
-func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, mountHints *sentryapi.PodMountHints, attached bool, cloneIntoCgroupFD *os.File, cg cgroup.Cgroup, cpuLimits *sandbox.CPULimits) ([]*os.File, []*os.File, *os.File, *os.File, error) {
+func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, mountHints *sentryapi.PodMountHints, attached bool, cloneIntoCgroupFD *os.File, cg cgroup.Cgroup, cpuLimits *sandbox.CPULimits, criCPULimitApplied bool) ([]*os.File, []*os.File, *os.File, *os.File, error) {
 	rootfsHint, err := sentryapi.NewRootfsHint(c.Spec)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("error creating rootfs hint: %w", err)
@@ -1943,7 +1948,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 
 	// Start with the general config flags.
 	cmd := exec.Command(specutils.ExePath, conf.ToFlags()...)
-	cmd.Env = goferEnv(conf, os.Environ(), goferGOMAXPROCS(cg, cpuLimits))
+	cmd.Env = goferEnv(conf, os.Environ(), goferGOMAXPROCS(cg, cpuLimits, criCPULimitApplied))
 	cmd.SysProcAttr = &unix.SysProcAttr{
 		// Detach from session. Otherwise, signals sent to the foreground process
 		// will also be forwarded by this process, resulting in duplicate signals.
