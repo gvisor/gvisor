@@ -985,6 +985,153 @@ func TestFinAckNotifiesInternalEvent(t *testing.T) {
 	}
 }
 
+func TestLateFinWait2Timer(t *testing.T) {
+	// setup returns a closed connection in FIN-WAIT-2 whose FIN-WAIT-2 timer
+	// expires 1s after the current clock time. sendWithLateTimer injects a
+	// segment and fires that timer from the segment probe while the processor
+	// still holds the endpoint mutex, then waits for the timer callback to run.
+	setup := func(t *testing.T) (*context.Context, *faketime.ManualClock, *context.RawEndpoint, func(*context.Headers)) {
+		t.Helper()
+		clock := faketime.NewManualClock()
+		deadline := clock.NowMonotonic().Add(tcp.DefaultTCPLingerTimeout)
+		armRace := make(chan struct{}, 1)
+		timerDone := make(chan struct{})
+		c := context.NewWithOpts(t, context.Options{
+			EnableV4: true,
+			MTU:      e2e.DefaultMTU,
+			Clock:    clock,
+			Probe: func(*tcp.TCPEndpointState) {
+				select {
+				case <-armRace:
+				default:
+					return
+				}
+				go func() {
+					defer close(timerDone)
+					clock.Advance(time.Second)
+				}()
+				for clock.NowMonotonic().Before(deadline) {
+					runtime.Gosched()
+				}
+			},
+		})
+		t.Cleanup(c.Cleanup)
+
+		peer := c.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{WS: -1})
+		c.EP.Close()
+		fin := c.GetPacket()
+		defer fin.Release()
+		checker.IPv4(t, fin, checker.TCP(
+			checker.DstPort(context.TestPort),
+			checker.TCPSeqNum(uint32(peer.AckNum)),
+			checker.TCPAckNum(uint32(peer.NextSeqNum)),
+			checker.TCPFlags(header.TCPFlagFin|header.TCPFlagAck),
+		))
+
+		c.SendPacket(nil, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagAck,
+			SeqNum:  peer.NextSeqNum,
+			AckNum:  peer.AckNum + 1,
+			RcvWnd:  30000,
+		})
+		c.Stack().Pause()
+		c.Stack().Resume()
+		if got, want := tcp.EndpointState(c.EP.State()), tcp.StateFinWait2; got != want {
+			t.Fatalf("state after ACK of FIN = %s, want %s", got, want)
+		}
+
+		// Drain earlier orphaned timers (such as the FIN retransmit timer) so
+		// the FIN-WAIT-2 timer is the next timer on the clock.
+		clock.Advance(tcp.DefaultTCPLingerTimeout - time.Second)
+		if got, want := tcp.EndpointState(c.EP.State()), tcp.StateFinWait2; got != want {
+			t.Fatalf("state before FIN-WAIT-2 timeout = %s, want %s", got, want)
+		}
+
+		sendWithLateTimer := func(h *context.Headers) {
+			t.Helper()
+			armRace <- struct{}{}
+			c.SendPacket(nil, h)
+			<-timerDone
+		}
+		return c, clock, peer, sendWithLateTimer
+	}
+
+	t.Run("PeerFINEntersTimeWait", func(t *testing.T) {
+		c, clock, peer, sendWithLateTimer := setup(t)
+		finHeaders := &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagFin | header.TCPFlagAck,
+			SeqNum:  peer.NextSeqNum,
+			AckNum:  peer.AckNum + 1,
+			RcvWnd:  30000,
+		}
+		sendWithLateTimer(finHeaders)
+
+		ack := c.GetPacket()
+		defer ack.Release()
+		checker.IPv4(t, ack, checker.TCP(
+			checker.DstPort(context.TestPort),
+			checker.TCPSeqNum(uint32(peer.AckNum+1)),
+			checker.TCPAckNum(uint32(peer.NextSeqNum+1)),
+			checker.TCPFlags(header.TCPFlagAck),
+		))
+
+		if got, want := tcp.EndpointState(c.EP.State()), tcp.StateTimeWait; got != want {
+			t.Fatalf("state after late FIN-WAIT-2 timer = %s, want %s", got, want)
+		}
+
+		// A retransmitted FIN during TIME-WAIT must get an ACK, not a RST.
+		c.SendPacket(nil, finHeaders)
+		dupAck := c.GetPacket()
+		defer dupAck.Release()
+		checker.IPv4(t, dupAck, checker.TCP(
+			checker.DstPort(context.TestPort),
+			checker.TCPSeqNum(uint32(peer.AckNum+1)),
+			checker.TCPAckNum(uint32(peer.NextSeqNum+1)),
+			checker.TCPFlags(header.TCPFlagAck),
+		))
+
+		// Wait for handleTimeWait to finish extending TIME-WAIT, then verify
+		// TIME-WAIT lasts for its full duration before closing.
+		c.Stack().Pause()
+		c.Stack().Resume()
+		clock.Advance(tcp.DefaultTCPTimeWaitTimeout - time.Second)
+		if got, want := tcp.EndpointState(c.EP.State()), tcp.StateTimeWait; got != want {
+			t.Fatalf("state before TIME-WAIT expiry = %s, want %s", got, want)
+		}
+		clock.Advance(time.Second)
+		if got, want := tcp.EndpointState(c.EP.State()), tcp.StateClose; got != want {
+			t.Fatalf("state after TIME-WAIT expiry = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("PeerRSTStaysInError", func(t *testing.T) {
+		c, _, peer, sendWithLateTimer := setup(t)
+		sendWithLateTimer(&context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagRst,
+			SeqNum:  peer.NextSeqNum,
+			RcvWnd:  30000,
+		})
+
+		if got, want := tcp.EndpointState(c.EP.State()), tcp.StateError; got != want {
+			t.Fatalf("state after peer RST and late FIN-WAIT-2 timer = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("TimeoutInFinWait2Closes", func(t *testing.T) {
+		c, clock, _, _ := setup(t)
+		clock.Advance(time.Second)
+		if got, want := tcp.EndpointState(c.EP.State()), tcp.StateClose; got != want {
+			t.Fatalf("state after FIN-WAIT-2 timeout = %s, want %s", got, want)
+		}
+	})
+}
+
 // TestCurrentConnectedIncrement tests increment of the current
 // established and connected counters.
 func TestCurrentConnectedIncrement(t *testing.T) {
