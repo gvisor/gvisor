@@ -205,6 +205,151 @@ TEST(FuseTest, RejectBadInit) {
               SyscallFailsWithErrno(EINVAL));
 }
 
+TEST(FuseTest, MountRejectsInvalidRootMode) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const struct {
+    mode_t mode;
+    int want_errno;
+  } kTestCases[] = {
+      // No file type.
+      {0, EINVAL},
+      {0755, EINVAL},
+      // Unknown file types.
+      {0030755, EINVAL},
+      {S_IFMT | 0755, EINVAL},
+      // A symbolic link can't be the root of a mount.
+      {S_IFLNK | 0777, EINVAL},
+      // The mount point is a directory, but the root is not.
+      {S_IFREG | 0644, ENOTDIR},
+      {S_IFCHR | 0644, ENOTDIR},
+      {S_IFBLK | 0644, ENOTDIR},
+      {S_IFIFO | 0644, ENOTDIR},
+      {S_IFSOCK | 0644, ENOTDIR},
+  };
+  for (const auto& test_case : kTestCases) {
+    const auto mode = absl::StrFormat("%o", test_case.mode);
+    SCOPED_TRACE(mode);
+    const FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+    const auto mount_opts = absl::StrFormat(
+        "fd=%d,user_id=0,group_id=0,rootmode=%s", fd.get(), mode);
+    EXPECT_THAT(mount("fuse", mount_point.path().c_str(), "fuse",
+                      MS_NODEV | MS_NOSUID, mount_opts.c_str()),
+                SyscallFailsWithErrno(test_case.want_errno));
+  }
+}
+
+// An invalid option is reported before the root's file type, regardless of the
+// order of the options.
+TEST(FuseTest, MountChecksOptionsBeforeRootType) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+  const FileDescriptor not_fuse =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/null", O_RDWR));
+  auto mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  for (const std::string& mount_opts : {
+           std::string("rootmode=100644,user_id=0,group_id=0"),
+           absl::StrFormat("rootmode=100644,fd=%d,group_id=0", fd.get()),
+           absl::StrFormat("rootmode=100644,fd=%d,user_id=0", fd.get()),
+           absl::StrFormat("rootmode=100644,fd=%d,user_id=0,group_id=0,bad",
+                           fd.get()),
+           absl::StrFormat(
+               "rootmode=100644,fd=%d,user_id=0,group_id=0,max_read=bad",
+               fd.get()),
+           absl::StrFormat("rootmode=100644,fd=%d,user_id=0,group_id=0",
+                           not_fuse.get()),
+       }) {
+    SCOPED_TRACE(mount_opts);
+    EXPECT_THAT(mount("fuse", mount_point.path().c_str(), "fuse",
+                      MS_NODEV | MS_NOSUID, mount_opts.c_str()),
+                SyscallFailsWithErrno(EINVAL));
+  }
+}
+
+TEST(FuseTest, RootModeBeforeGetattr) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  auto mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  for (const mode_t mode : {S_IFDIR, S_IFDIR | 0700, S_IFDIR | 0777}) {
+    SCOPED_TRACE(absl::StrFormat("%o", mode));
+    const FileDescriptor fd =
+        ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+    const auto mount_opts =
+        absl::StrFormat("fd=%d,user_id=%d,group_id=%d,rootmode=%o", fd.get(),
+                        getuid(), getgid(), mode);
+    auto mount = ASSERT_NO_ERRNO_AND_VALUE(Mount("fuse", mount_point.path(),
+                                                 "fuse", MS_NODEV | MS_NOSUID,
+                                                 mount_opts, MNT_DETACH));
+
+    // There is no server to reply to FUSE_GETATTR, so read only the attributes
+    // that the kernel has.
+    struct statx st = {};
+    ASSERT_THAT(
+        RetryEINTR(syscall)(__NR_statx, AT_FDCWD, mount_point.path().c_str(),
+                            AT_STATX_DONT_SYNC, STATX_TYPE | STATX_MODE, &st),
+        SyscallSucceeds());
+    EXPECT_EQ(st.stx_mode, mode);
+  }
+}
+
+// Without default_permissions, the server decides whether a file can be
+// deleted, so the sticky bit in rootmode has no effect.
+TEST(FuseTest, StickyRootModeWithoutDefaultPermissions) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(getuid() != 0);
+  SKIP_IF(IsRunningWithSaveRestore());
+
+  FileDescriptor fd = ASSERT_NO_ERRNO_AND_VALUE(Open("/dev/fuse", O_RDWR));
+  auto mount_point = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const auto mount_opts = absl::StrFormat(
+      "fd=%d,user_id=0,group_id=0,rootmode=41777,allow_other", fd.get());
+  auto mount = ASSERT_NO_ERRNO_AND_VALUE(
+      Mount("fuse", mount_point.path(), "fuse", MS_NODEV | MS_NOSUID,
+            mount_opts, 0 /* umountflags */));
+  ASSERT_NO_FATAL_FAILURE(FuseInit(fd.get()));
+  const FileDescriptor root =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(mount_point.path(), O_PATH));
+  const FileDescriptor stop_fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NewEventFD(0, EFD_CLOEXEC));
+
+  ScopedThread fuse_server([&, server_fd = fd.release()] {
+    RunFuseServer(
+        server_fd, stop_fd.get(), [](int fd, const fuse_in_header& in) {
+          if (in.opcode == FUSE_LOOKUP) {
+            fuse_entry_out out = {.nodeid = 2,
+                                  .generation = 1,
+                                  .entry_valid = 1,
+                                  .attr_valid = 1};
+            out.attr = {.ino = 2, .mode = S_IFREG | 0644, .nlink = 1};
+            FuseRespond(fd, in.unique, &out, sizeof(out));
+          } else if (in.opcode == FUSE_ACCESS || in.opcode == FUSE_UNLINK) {
+            FuseRespond(fd, in.unique);
+          } else {
+            FuseRespond(fd, in.unique, nullptr, 0, -ENOSYS);
+          }
+          return true;
+        });
+  });
+  Cleanup stop_server([&] {
+    const uint64_t stop = 1;
+    EXPECT_THAT(RetryEINTR(write)(stop_fd.get(), &stop, sizeof(stop)),
+                SyscallSucceedsWithValue(sizeof(stop)));
+  });
+
+  // The root and the file belong to UID 0.
+  ScopedThread([&] {
+    constexpr uid_t kOtherUID = 65534;
+    ASSERT_THAT(syscall(SYS_setresuid, kOtherUID, kOtherUID, kOtherUID),
+                SyscallSucceeds());
+    EXPECT_THAT(unlinkat(root.get(), "testfile", 0), SyscallSucceeds());
+  }).Join();
+}
+
 TEST(FuseTest, CloneDevice) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
   SKIP_IF(IsRunningWithSaveRestore());
