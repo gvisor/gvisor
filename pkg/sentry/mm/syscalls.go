@@ -360,9 +360,15 @@ type MRemapOpts struct {
 	// Move controls whether MRemap moves the remapped mapping to a new address.
 	Move MRemapMoveMode
 
-	// NewAddr is the new address for the remapping. NewAddr is ignored unless
-	// Move is MMRemapMustMove.
+	// NewAddr is the new address for the remapping. If Move is
+	// MRemapMustMove, the mapping is moved to NewAddr. Otherwise NewAddr is a
+	// hint if DontUnmap is true, and is ignored if DontUnmap is false.
 	NewAddr hostarch.Addr
+
+	// DontUnmap is equivalent to Linux's MREMAP_DONTUNMAP: the pages move to
+	// the new range and the old range stays mapped. Move must not be
+	// MRemapNoMove. Only private anonymous mappings are supported.
+	DontUnmap bool
 }
 
 // MRemapMoveMode controls MRemap's moving behavior.
@@ -408,6 +414,17 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		return 0, linuxerr.EINVAL
 	}
 
+	if opts.DontUnmap {
+		// Compare Linux's mm/mremap.c:check_mremap_params().
+		if opts.Move == MRemapNoMove || oldSize != newSize || opts.NewAddr.RoundDown() != opts.NewAddr {
+			return 0, linuxerr.EINVAL
+		}
+		newAR, ok := opts.NewAddr.ToRange(newSize)
+		if !ok || (hostarch.AddrRange{oldAddr, oldEnd}).Overlaps(newAR) {
+			return 0, linuxerr.EINVAL
+		}
+	}
+
 	var droppedIDs []memmap.MappingIdentity
 	// This must run after mm.mappingMu.Unlock().
 	defer func() {
@@ -418,6 +435,12 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 
 	mm.mappingMu.Lock()
 	defer mm.mappingMu.Unlock()
+
+	// Unlike other moves, a destination hint beyond the application address
+	// range is an error. newAR can't overflow; it was checked above.
+	if opts.DontUnmap && opts.NewAddr+hostarch.Addr(newSize) > mm.layout.MaxAddr {
+		return 0, linuxerr.EINVAL
+	}
 
 	// All cases require that a vma exists at oldAddr.
 	vseg := mm.vmas.FindSegment(oldAddr)
@@ -434,6 +457,16 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	// Only shared mappings can be copied.
 	if oldSize == 0 && vseg.ValuePtr().private {
 		return 0, linuxerr.EINVAL
+	}
+
+	// These must be checked before MRemapMustMove unmaps the destination.
+	if opts.DontUnmap {
+		if vma := vseg.ValuePtr(); !vma.private || vma.mappable != nil {
+			return 0, linuxerr.EINVAL
+		}
+		if vseg.End() < oldEnd {
+			return 0, linuxerr.EFAULT
+		}
 	}
 
 	if vma := vseg.ValuePtr(); newSize > oldSize && vma.mappable != nil {
@@ -470,7 +503,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		}
 	}
 
-	if opts.Move != MRemapMustMove {
+	if opts.Move != MRemapMustMove && !opts.DontUnmap {
 		// Handle no-ops and in-place shrinking. These cases don't care if
 		// [oldAddr, oldEnd) maps to a single vma, or is even mapped at all
 		// (aside from oldAddr).
@@ -545,7 +578,12 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	switch opts.Move {
 	case MRemapMayMove:
 		vma := vseg.ValuePtr()
+		var hint hostarch.Addr
+		if opts.DontUnmap {
+			hint = opts.NewAddr
+		}
 		newAddr, err := mm.findAvailableLocked(newSize, findAvailableOpts{
+			Addr:      hint,
 			Mappable:  vma.mappable,
 			Offset:    vma.off + uint64(oldAddr-vseg.Start()),
 			GrowsDown: vma.growsDown,
@@ -618,6 +656,9 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 
 	// Check against RLIMIT_AS.
 	newUsageAS := mm.usageAS - uint64(oldAR.Length()) + uint64(newAR.Length())
+	if opts.DontUnmap {
+		newUsageAS = mm.usageAS + uint64(newAR.Length())
+	}
 	if limitAS := limits.FromContext(ctx).Get(limits.AS).Cur; newUsageAS > limitAS {
 		return 0, linuxerr.ENOMEM
 	}
@@ -652,6 +693,35 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 			if vma.mlockMode == memmap.MLockEager {
 				mm.populateVMA(ctx, vseg, newAR, memmap.PlatformEffectCommit)
 			}
+		}
+		return newAR.Start, nil
+	}
+
+	if opts.DontUnmap {
+		vma := vseg.ValuePtr().copy()
+		if vma.id != nil {
+			vma.id.IncRef()
+		}
+		// The moved pages keep their memory lock and the range they left
+		// loses it. As in Linux, the rest of the old mapping stays locked.
+		if vma.mlockMode != memmap.MLockNone {
+			oldSeg := mm.vmas.Isolate(vseg, oldAR)
+			oldSeg.ValuePtr().mlockMode = memmap.MLockNone
+			mm.vmas.Unisolate(oldSeg)
+		}
+		vseg = mm.vmas.Insert(mm.vmas.FindGap(newAR.Start), newAR, vma)
+		mm.usageAS = newUsageAS
+		if vma.isPrivateDataLocked() {
+			mm.dataAS += uint64(newAR.Length())
+		}
+
+		// Without pmas, the old range reads as zeros on its next fault.
+		mm.activeMu.Lock()
+		mm.movePMAsLocked(oldAR, newAR)
+		mm.activeMu.Unlock()
+
+		if vma.mlockMode == memmap.MLockEager {
+			mm.populateVMA(ctx, vseg, newAR, memmap.PlatformEffectCommit)
 		}
 		return newAR.Start, nil
 	}

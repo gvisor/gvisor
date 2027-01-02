@@ -14,7 +14,9 @@
 
 #include <errno.h>
 #include <string.h>
+#include <linux/capability.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
@@ -28,7 +30,9 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/strings/string_view.h"
+#include "test/util/capability_util.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
@@ -562,6 +566,212 @@ TEST(MremapDeathTest, SharedAnon) {
   ExpectAllBytesAre(v.substr(kPageSize, kPageSize), 'b');
   EXPECT_EXIT(ExpectAllBytesAre(v.substr(2 * kPageSize, kPageSize), '\0'),
               ::testing::KilledBySignal(SIGBUS), "");
+}
+
+#ifndef MREMAP_DONTUNMAP
+#define MREMAP_DONTUNMAP 4
+#endif
+
+PosixErrorOr<bool> CanMlock() {
+  struct rlimit rlim;
+  if (getrlimit(RLIMIT_MEMLOCK, &rlim) < 0) {
+    return PosixError(errno, "getrlimit(RLIMIT_MEMLOCK)");
+  }
+  if (rlim.rlim_cur != 0) {
+    return true;
+  }
+  return HaveCapability(CAP_IPC_LOCK);
+}
+
+// Returns true if the page at addr is mlocked.
+bool IsPageMlocked(uintptr_t addr) {
+  // msync(MS_INVALIDATE) fails with EBUSY on locked pages.
+  if (msync(reinterpret_cast<void*>(addr), kPageSize,
+            MS_ASYNC | MS_INVALIDATE) == 0) {
+    return false;
+  }
+  TEST_PCHECK_MSG(errno == EBUSY, "msync failed with unexpected errno");
+  return true;
+}
+
+TEST(MremapDontUnmapTest, MovesPagesAndKeepsOldRangeMapped) {
+  Mapping const src = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(2 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  memset(src.ptr(), 'a', 2 * kPageSize);
+  MaybeSave();
+
+  void* const addr = MremapSafe(src.ptr(), 2 * kPageSize, 2 * kPageSize,
+                                MREMAP_MAYMOVE | MREMAP_DONTUNMAP);
+  ASSERT_NE(addr, MAP_FAILED) << PosixError(errno);
+  Mapping const dst(addr, 2 * kPageSize);
+  MaybeSave();
+
+  EXPECT_NE(dst.ptr(), src.ptr());
+  ExpectAllBytesAre(dst.view(), 'a');
+  ExpectAllBytesAre(src.view(), '\0');
+  // The old range is still writable and independent of the new one.
+  memset(src.ptr(), 'b', 2 * kPageSize);
+  ExpectAllBytesAre(dst.view(), 'a');
+}
+
+TEST(MremapDontUnmapTest, FixedDestination) {
+  Mapping const src = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  Mapping const dst = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  memset(src.ptr(), 'a', kPageSize);
+  memset(dst.ptr(), 'b', kPageSize);
+  MaybeSave();
+
+  ASSERT_EQ(MremapSafe(src.ptr(), kPageSize, kPageSize,
+                       MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP,
+                       dst.ptr()),
+            dst.ptr())
+      << PosixError(errno);
+  ExpectAllBytesAre(dst.view(), 'a');
+  ExpectAllBytesAre(src.view(), '\0');
+}
+
+TEST(MremapDontUnmapTest, UsesFreeHint) {
+  Mapping const src = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  Mapping const reserved = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(3 * kPageSize, PROT_NONE, MAP_PRIVATE));
+  void* const hint = reinterpret_cast<void*>(reserved.addr() + kPageSize);
+
+  const auto rest = [&] {
+    // Single-threaded, so nothing else can take the freed page.
+    TEST_PCHECK(munmap(hint, kPageSize) == 0);
+    void* const addr = MremapSafe(src.ptr(), kPageSize, kPageSize,
+                                  MREMAP_MAYMOVE | MREMAP_DONTUNMAP, hint);
+    TEST_PCHECK_MSG(addr != MAP_FAILED, "mremap failed");
+    TEST_CHECK(addr == hint);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MremapDontUnmapTest, PartOfVMA) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanMlock()));
+  Mapping const m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(3 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  memset(m.ptr(), 'a', 3 * kPageSize);
+  // Lock the mapping to check which pages stay locked.
+  ASSERT_THAT(mlock(m.ptr(), 3 * kPageSize), SyscallSucceeds());
+  MaybeSave();
+
+  void* const middle = reinterpret_cast<void*>(m.addr() + kPageSize);
+  void* const addr = MremapSafe(middle, kPageSize, kPageSize,
+                                MREMAP_MAYMOVE | MREMAP_DONTUNMAP);
+  ASSERT_NE(addr, MAP_FAILED) << PosixError(errno);
+  Mapping const dst(addr, kPageSize);
+  MaybeSave();
+
+  ExpectAllBytesAre(dst.view(), 'a');
+  ExpectAllBytesAre(m.view().substr(0, kPageSize), 'a');
+  ExpectAllBytesAre(m.view().substr(kPageSize, kPageSize), '\0');
+  ExpectAllBytesAre(m.view().substr(2 * kPageSize, kPageSize), 'a');
+  // The lock moves with the page.
+  EXPECT_TRUE(IsPageMlocked(dst.addr()));
+  EXPECT_FALSE(IsPageMlocked(m.addr() + kPageSize));
+  // The neighbors stay locked, but some Linux kernels unlock the whole old
+  // mapping.
+  if (IsRunningOnGvisor()) {
+    EXPECT_TRUE(IsPageMlocked(m.addr()));
+    EXPECT_TRUE(IsPageMlocked(m.addr() + 2 * kPageSize));
+  }
+}
+
+TEST(MremapDontUnmapTest, RlimitAS) {
+  Mapping const m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  memset(m.ptr(), 'a', kPageSize);
+
+  const auto rest = [&] {
+    struct rlimit rlim;
+    TEST_PCHECK(getrlimit(RLIMIT_AS, &rlim) == 0);
+    rlim.rlim_cur = 0;
+    TEST_PCHECK(setrlimit(RLIMIT_AS, &rlim) == 0);
+    // The old range stays mapped, so the new one is extra address space.
+    void* const addr = MremapSafe(m.ptr(), kPageSize, kPageSize,
+                                  MREMAP_MAYMOVE | MREMAP_DONTUNMAP);
+    TEST_CHECK(addr == MAP_FAILED);
+    TEST_PCHECK(errno == ENOMEM);
+    TEST_CHECK(static_cast<char*>(m.ptr())[0] == 'a');
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+TEST(MremapDontUnmapTest, Fork) {
+  Mapping const src = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  char* const old_page = static_cast<char*>(src.ptr());
+  memset(old_page, 'a', kPageSize);
+  MaybeSave();
+
+  const auto rest = [&] {
+    // The child moves pages that it still shares with its parent.
+    void* const addr = MremapSafe(old_page, kPageSize, kPageSize,
+                                  MREMAP_MAYMOVE | MREMAP_DONTUNMAP);
+    TEST_PCHECK_MSG(addr != MAP_FAILED, "mremap failed");
+    char* const new_page = static_cast<char*>(addr);
+    TEST_CHECK(new_page[0] == 'a');
+    TEST_CHECK(old_page[0] == '\0');
+    new_page[0] = 'b';
+    old_page[0] = 'c';
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+  ExpectAllBytesAre(src.view(), 'a');
+}
+
+TEST(MremapDontUnmapTest, SharedAnonymousUnsupported) {
+  // Linux supports this since 5.13; gVisor only moves private anonymous memory.
+  SKIP_IF(!IsRunningOnGvisor());
+  Mapping const m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED));
+
+  EXPECT_EQ(MremapSafe(m.ptr(), kPageSize, kPageSize,
+                       MREMAP_MAYMOVE | MREMAP_DONTUNMAP),
+            MAP_FAILED);
+  EXPECT_EQ(errno, EINVAL);
+}
+
+TEST(MremapDontUnmapTest, FileBackedUnsupported) {
+  // Linux supports this since 5.13; gVisor only moves private anonymous memory.
+  SKIP_IF(!IsRunningOnGvisor());
+  TempPath const file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR));
+  ASSERT_THAT(ftruncate(fd.get(), kPageSize), SyscallSucceeds());
+  Mapping const m = ASSERT_NO_ERRNO_AND_VALUE(Mmap(
+      nullptr, kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+
+  EXPECT_EQ(MremapSafe(m.ptr(), kPageSize, kPageSize,
+                       MREMAP_MAYMOVE | MREMAP_DONTUNMAP),
+            MAP_FAILED);
+  EXPECT_EQ(errno, EINVAL);
+}
+
+TEST(MremapDontUnmapTest, InvalidArguments) {
+  Mapping const m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(4 * kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  constexpr int kFlags = MREMAP_MAYMOVE | MREMAP_DONTUNMAP;
+
+  EXPECT_EQ(MremapSafe(m.ptr(), kPageSize, kPageSize, MREMAP_DONTUNMAP),
+            MAP_FAILED);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(MremapSafe(m.ptr(), kPageSize, 2 * kPageSize, kFlags), MAP_FAILED);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(MremapSafe(m.ptr(), 2 * kPageSize, kPageSize, kFlags), MAP_FAILED);
+  EXPECT_EQ(errno, EINVAL);
+  // The destination hint must be page-aligned and must not overlap the source.
+  EXPECT_EQ(MremapSafe(m.ptr(), kPageSize, kPageSize, kFlags,
+                       reinterpret_cast<void*>(1)),
+            MAP_FAILED);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(MremapSafe(m.ptr(), 2 * kPageSize, 2 * kPageSize, kFlags,
+                       reinterpret_cast<void*>(m.addr() + kPageSize)),
+            MAP_FAILED);
+  EXPECT_EQ(errno, EINVAL);
 }
 
 }  // namespace
