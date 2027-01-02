@@ -250,8 +250,13 @@ func (s *sender) probeTimerExpired() tcpip.Error {
 		}
 
 		if highestSeqXmit != nil {
+			prevCount := s.pCount(highestSeqXmit, s.MaxPayloadSize)
+			prevNext := highestSeqXmit.Next()
 			dataSent = s.maybeSendSegment(highestSeqXmit, int(s.ep.scoreboard.SMSS()), s.SndUna.Add(s.SndWnd))
 			if dataSent {
+				if highestSeqXmit.Next() != prevNext {
+					s.Outstanding += s.pCount(highestSeqXmit, s.MaxPayloadSize) + s.pCount(highestSeqXmit.Next(), s.MaxPayloadSize) - prevCount
+				}
 				s.rc.tlpRxtOut = true
 				s.rc.tlpHighRxt = s.SndNxt
 			}

@@ -983,10 +983,11 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 		// ref: net/ipv4/tcp_output.c::tcp_write_wakeup()
 		//
 		// Instead of defining a new transmit timer, we attempt to split
-		// the segment right here if there are no pending segments. If
-		// there are pending segments, segment transmits are deferred to
-		// the retransmit timer handler.
-		if s.SndUna != s.SndNxt {
+		// the segment right here if there are no unacknowledged segments
+		// ahead of it (either nothing is in flight or this is the head
+		// segment at SND.UNA). Otherwise, segment transmits are deferred
+		// until earlier data is acknowledged or retransmitted.
+		if seg.sequenceNumber != s.SndUna {
 			switch {
 			case available >= seg.payloadSize():
 				// OK to send, the whole segments fits in the
