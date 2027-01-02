@@ -54,7 +54,8 @@ type filesystemOptions struct {
 	// gid of the mount owner.
 	gid auth.KGID
 
-	// rootMode specifies the file mode of the filesystem's root.
+	// rootMode specifies the file mode of the filesystem's root. Only
+	// directories are supported.
 	rootMode linux.FileMode
 
 	// maxActiveRequests specifies the maximum number of active requests that can
@@ -136,6 +137,9 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	defer fuseFDGeneric.DecRef(ctx)
 	fuseFD, ok := fuseFDGeneric.Impl().(*DeviceFD)
 	if ok {
+		if !fsopts.rootMode.IsDir() {
+			return nil, nil, linuxerr.ENOTDIR
+		}
 		return fsType.getFilesystemDeviceFD(ctx, vfsObj, creds, kernelTask, fuseFD, devMinor, fsopts)
 	}
 
@@ -157,6 +161,9 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		return nil, nil, linuxerr.EINVAL
 	}
 
+	if !fsopts.rootMode.IsDir() {
+		return nil, nil, linuxerr.ENOTDIR
+	}
 	return fsType.getFilesystemHostFD(ctx, vfsObj, creds, kernelTask, int32(rawHostFD), devMinor, fsopts)
 }
 
@@ -306,6 +313,11 @@ func parseOptions(ctx context.Context, creds *auth.Credentials, data string) (*f
 			log.Warningf("fusefs.parseOptions: invalid mode: %q", modeStr)
 			return nil, 0, linuxerr.EINVAL
 		}
+		// A symbolic link can't be the root of a mount.
+		if !isValidType(uint32(mode)) || mode&linux.S_IFMT == linux.S_IFLNK {
+			log.Warningf("fusefs.parseOptions: invalid file type in rootmode: %q", modeStr)
+			return nil, 0, linuxerr.EINVAL
+		}
 		fsopts.rootMode = linux.FileMode(mode)
 	} else {
 		ctx.Warningf("fusefs.parseOptions: mandatory mount option rootmode missing")
@@ -382,10 +394,16 @@ func (fs *filesystem) MountOptions() string {
 	return fs.opts.mopts
 }
 
+// Precondition: mode.IsDir() == true.
 func (fs *filesystem) newRoot(ctx context.Context, creds *auth.Credentials, mode linux.FileMode) *kernfs.Dentry {
+	if !fs.opts.defaultPermissions {
+		// The server makes the permission checks, so the sticky bit must have
+		// no effect. See also inode.updateAttrs.
+		mode &^= linux.ModeSticky
+	}
 	i := &inode{fs: fs, nodeID: 1}
 	i.attrMu.Lock()
-	i.init(creds, linux.UNNAMED_MAJOR, fs.devMinor, 1, linux.ModeDirectory|0755, 2)
+	i.init(creds, linux.UNNAMED_MAJOR, fs.devMinor, 1, mode, 2)
 	i.attrMu.Unlock()
 	i.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})
 	i.InitRefs()
