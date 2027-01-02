@@ -1133,6 +1133,15 @@ func (f *MemoryFile) Decommit(fr memmap.FileRange) {
 		panic(fmt.Sprintf("invalid range: %v", fr))
 	}
 
+	// Cancel unstarted async page loads for fr and wait for any inflight or
+	// awaited loads so they cannot write checkpointed data after fr is zeroed.
+	if amfl := f.asyncPageLoad.Load(); amfl != nil {
+		if err := amfl.cancelOrAwaitLoad(fr); err != nil {
+			// A failed read can leave other reads writing into fr.
+			<-amfl.pf.readerClosed
+			log.Warningf("Decommit(%v): async page loading failed: %v", fr, err)
+		}
+	}
 	f.decommitOrManuallyZero(fr)
 
 	f.mu.Lock()
