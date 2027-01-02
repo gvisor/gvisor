@@ -1355,6 +1355,149 @@ func TestRACKWithWindowFull(t *testing.T) {
 	c.CheckNoPacket("unexpected packet received after userTimeout has expired")
 }
 
+func TestRACKTLPHeadSplitToWindow(t *testing.T) {
+	const smallWnd = 4
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		MTU:      uint32(mtu),
+		Clock:    clock,
+	})
+	t.Cleanup(c.Cleanup)
+
+	e2e.SetStackSACKPermitted(t, c, true)
+	recovery := tcpip.TCPRecovery(tcpip.TCPRACKLossDetection)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &recovery); err != nil {
+		t.Fatalf("SetTransportProtocolOption(TCPRecovery): %s", err)
+	}
+
+	clock.Advance(time.Second)
+	c.CreateConnectedWithOptions(header.TCPSynOptions{SACKPermitted: true, TS: true, TSVal: 100}, 0 /* delay */)
+
+	start := c.IRS.Add(1)
+	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	data := make([]byte, 2*maxPayload)
+	for i := range data {
+		data[i] = byte(i)
+	}
+
+	writeAll := func(p []byte) {
+		t.Helper()
+		if got, err := c.EP.Write(bytes.NewReader(p), tcpip.WriteOptions{}); err != nil {
+			t.Fatalf("Write failed: %s", err)
+		} else if want := int64(len(p)); got != want {
+			t.Fatalf("Write = %d, want %d", got, want)
+		}
+	}
+
+	expectSegment := func(offset, wantLen int) {
+		t.Helper()
+		pkt := c.GetPacketNonBlocking()
+		if pkt == nil {
+			t.Fatalf("missing packet at offset %d (want %d bytes)", offset, wantLen)
+		}
+		defer pkt.Release()
+		ip := header.IPv4(pkt.AsSlice())
+		tcpHdr := header.TCP(ip.Payload())
+		if got, want := seqnum.Value(tcpHdr.SequenceNumber()), start.Add(seqnum.Size(offset)); got != want {
+			t.Fatalf("seq at offset %d = %v, want %v", offset, got, want)
+		}
+		if got, want := seqnum.Value(tcpHdr.AckNumber()), iss; got != want {
+			t.Fatalf("ack at offset %d = %v, want %v", offset, got, want)
+		}
+		if got, want := tcpHdr.Payload(), data[offset:offset+wantLen]; !bytes.Equal(got, want) {
+			t.Fatalf("payload at offset %d = %x, want %x", offset, got, want)
+		}
+	}
+
+	// Establish a 20ms minRTT baseline with one acknowledged segment.
+	const baseRTT = 20 * time.Millisecond
+	writeAll(data[:maxPayload])
+	expectSegment(0, maxPayload)
+	clock.Advance(baseRTT)
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  iss,
+		AckNum:  start.Add(maxPayload),
+		RcvWnd:  30000,
+	})
+	c.Stack().Pause()
+	c.Stack().Resume()
+
+	var info tcpip.TCPInfoOption
+	if err := c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	if got := info.RTT; got != baseRTT {
+		t.Fatalf("SRTT = %v, want %v", got, baseRTT)
+	}
+
+	// Send one MSS segment and shrink the advertised window before PTO fires.
+	writeAll(data[maxPayload:])
+	expectSegment(maxPayload, maxPayload)
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  iss,
+		AckNum:  start.Add(maxPayload),
+		RcvWnd:  smallWnd,
+	})
+	c.Stack().Pause()
+	c.Stack().Resume()
+
+	// PTO triggers a TLP probe that splits the sole outstanding head segment.
+	const wcDelAck = 200 * time.Millisecond
+	clock.Advance(2*baseRTT + wcDelAck)
+	c.Stack().Pause()
+	c.Stack().Resume()
+	expectSegment(maxPayload, smallWnd)
+
+	// Acknowledge only the split probe faster than minRTT while restoring a
+	// wide window. RACK skips updating XmitTime for the short RTT sample, and
+	// the remaining tail must stay accounted in Outstanding so the resend timer
+	// arms after the next PTO.
+	clock.Advance(baseRTT / 4)
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  iss,
+		AckNum:  start.Add(maxPayload + smallWnd),
+		RcvWnd:  30000,
+	})
+	c.Stack().Pause()
+	c.Stack().Resume()
+
+	clock.Advance(2*baseRTT + wcDelAck)
+	c.Stack().Pause()
+	c.Stack().Resume()
+	if err := c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	clock.Advance(info.RTO)
+	c.Stack().Pause()
+	c.Stack().Resume()
+	expectSegment(maxPayload+smallWnd, maxPayload-smallWnd)
+
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  iss,
+		AckNum:  start.Add(2 * maxPayload),
+		RcvWnd:  30000,
+	})
+	c.Stack().Pause()
+	c.Stack().Resume()
+	if extra := c.GetPacketNonBlocking(); extra != nil {
+		extra.Release()
+		t.Fatal("unexpected packet after all data was acknowledged")
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()

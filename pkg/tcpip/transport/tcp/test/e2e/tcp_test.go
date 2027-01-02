@@ -3947,6 +3947,233 @@ func TestZeroWindowSend(t *testing.T) {
 	})
 }
 
+func TestRetransmitHeadSplitToWindow(t *testing.T) {
+	const (
+		maxPayload = 100
+		smallWnd   = 40
+	)
+	data := make([]byte, 2*maxPayload)
+	for i := range data {
+		data[i] = byte(i)
+	}
+
+	setup := func(t *testing.T, gso bool, initWnd seqnum.Size) (*context.Context, *faketime.ManualClock, seqnum.Value, seqnum.Value) {
+		t.Helper()
+		clock := faketime.NewManualClock()
+		c := context.NewWithOpts(t, context.Options{
+			EnableV4: true,
+			MTU:      e2e.DefaultMTU,
+			Clock:    clock,
+		})
+		t.Cleanup(c.Cleanup)
+		c.SetGSOEnabled(gso)
+		c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, initWnd, -1 /* epRcvBuf */, []byte{
+			header.TCPOptionMSS, 4, byte(maxPayload / 256), byte(maxPayload % 256),
+		})
+		return c, clock, c.IRS.Add(1), seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	}
+
+	writeAll := func(t *testing.T, c *context.Context, p []byte) {
+		t.Helper()
+		if got, err := c.EP.Write(bytes.NewReader(p), tcpip.WriteOptions{}); err != nil {
+			t.Fatalf("Write failed: %s", err)
+		} else if want := int64(len(p)); got != want {
+			t.Fatalf("Write = %d, want %d", got, want)
+		}
+	}
+
+	expectChunk := func(t *testing.T, c *context.Context, start, iss seqnum.Value, offset, wantLen int) {
+		t.Helper()
+		pkt := c.GetPacketNonBlocking()
+		if pkt == nil {
+			t.Fatalf("missing packet at offset %d (want %d bytes)", offset, wantLen)
+		}
+		defer pkt.Release()
+		checker.IPv4(t, pkt,
+			checker.PayloadLen(header.TCPMinimumSize+wantLen),
+			checker.TCP(
+				checker.DstPort(context.TestPort),
+				checker.TCPSeqNum(uint32(start.Add(seqnum.Size(offset)))),
+				checker.TCPAckNum(uint32(iss)),
+				checker.TCPFlagsMatch(header.TCPFlagAck, ^header.TCPFlagPsh),
+			),
+		)
+		if got, want := pkt.AsSlice()[header.IPv4MinimumSize+header.TCPMinimumSize:], data[offset:offset+wantLen]; !bytes.Equal(got, want) {
+			t.Fatalf("payload at offset %d mismatch: got %x, want %x", offset, got, want)
+		}
+	}
+
+	drainRemaining := func(t *testing.T, c *context.Context, start, iss seqnum.Value, offset int) {
+		t.Helper()
+		for offset < len(data) {
+			pkt := c.GetPacketNonBlocking()
+			if pkt == nil {
+				t.Fatalf("stalled at offset %d of %d with window %d", offset, len(data), smallWnd)
+			}
+			n := len(pkt.AsSlice()) - header.IPv4MinimumSize - header.TCPMinimumSize
+			if n <= 0 || n > smallWnd || offset+n > len(data) {
+				pkt.Release()
+				t.Fatalf("unexpected chunk size %d at offset %d (window %d, total %d)", n, offset, smallWnd, len(data))
+			}
+			checker.IPv4(t, pkt,
+				checker.PayloadLen(header.TCPMinimumSize+n),
+				checker.TCP(
+					checker.DstPort(context.TestPort),
+					checker.TCPSeqNum(uint32(start.Add(seqnum.Size(offset)))),
+					checker.TCPAckNum(uint32(iss)),
+					checker.TCPFlagsMatch(header.TCPFlagAck, ^header.TCPFlagPsh),
+				),
+			)
+			if got, want := pkt.AsSlice()[header.IPv4MinimumSize+header.TCPMinimumSize:], data[offset:offset+n]; !bytes.Equal(got, want) {
+				pkt.Release()
+				t.Fatalf("payload at offset %d mismatch: got %x, want %x", offset, got, want)
+			}
+			pkt.Release()
+			// Only one sub-MSS head segment should be in flight at a time.
+			if extra := c.GetPacketNonBlocking(); extra != nil {
+				extra.Release()
+				t.Fatalf("unexpected extra packet while sub-MSS chunk at offset %d is unacknowledged", offset)
+			}
+			offset += n
+			c.SendPacket(nil, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: c.Port,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  iss,
+				AckNum:  start.Add(seqnum.Size(offset)),
+				RcvWnd:  smallWnd,
+			})
+			c.Stack().Pause()
+			c.Stack().Resume()
+		}
+		if extra := c.GetPacketNonBlocking(); extra != nil {
+			extra.Release()
+			t.Fatal("unexpected packet after all data was acknowledged")
+		}
+	}
+
+	for _, gso := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gso=%t", gso), func(t *testing.T) {
+			t.Run("ACKAfterRTO", func(t *testing.T) {
+				c, clock, start, iss := setup(t, gso, 30000)
+
+				// Send two MSS-sized segments so SndUna != SndNxt after the
+				// first segment is acknowledged.
+				writeAll(t, c, data[:maxPayload])
+				expectChunk(t, c, start, iss, 0, maxPayload)
+				writeAll(t, c, data[maxPayload:])
+				expectChunk(t, c, start, iss, maxPayload, maxPayload)
+
+				var info tcpip.TCPInfoOption
+				if err := c.EP.GetSockOpt(&info); err != nil {
+					t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+				}
+				clock.Advance(info.RTO)
+				c.Stack().Pause()
+				c.Stack().Resume()
+				expectChunk(t, c, start, iss, 0, maxPayload)
+
+				// Acknowledge the retransmitted head with a window smaller than
+				// the next unacknowledged segment.
+				c.SendPacket(nil, &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  iss,
+					AckNum:  start.Add(maxPayload),
+					RcvWnd:  smallWnd,
+				})
+				c.Stack().Pause()
+				c.Stack().Resume()
+
+				drainRemaining(t, c, start, iss, maxPayload)
+			})
+
+			t.Run("RTOWithSmallWindow", func(t *testing.T) {
+				c, clock, start, iss := setup(t, gso, 30000)
+
+				writeAll(t, c, data)
+				for sent := 0; sent < len(data); {
+					pkt := c.GetPacketNonBlocking()
+					if pkt == nil {
+						t.Fatalf("missing initial packet after %d of %d bytes", sent, len(data))
+					}
+					sent += len(pkt.AsSlice()) - header.IPv4MinimumSize - header.TCPMinimumSize
+					pkt.Release()
+				}
+
+				// Shrink the advertised window below the head segment size
+				// without acknowledging any data.
+				c.SendPacket(nil, &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  iss,
+					AckNum:  start,
+					RcvWnd:  smallWnd,
+				})
+				c.Stack().Pause()
+				c.Stack().Resume()
+				if extra := c.GetPacketNonBlocking(); extra != nil {
+					extra.Release()
+					t.Fatal("unexpected packet before RTO")
+				}
+
+				var info tcpip.TCPInfoOption
+				if err := c.EP.GetSockOpt(&info); err != nil {
+					t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+				}
+				clock.Advance(info.RTO)
+				c.Stack().Pause()
+				c.Stack().Resume()
+				expectChunk(t, c, start, iss, 0, smallWnd)
+
+				// Dropping the split retransmission must keep the resend timer
+				// armed for a subsequent timeout.
+				if err := c.EP.GetSockOpt(&info); err != nil {
+					t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+				}
+				clock.Advance(info.RTO)
+				c.Stack().Pause()
+				c.Stack().Resume()
+				drainRemaining(t, c, start, iss, 0)
+			})
+
+			t.Run("NonHeadDeferredWhileEarlierUnacked", func(t *testing.T) {
+				c, _, start, iss := setup(t, gso, maxPayload+smallWnd)
+
+				writeAll(t, c, data[:maxPayload])
+				expectChunk(t, c, start, iss, 0, maxPayload)
+
+				// Only smallWnd (< maxPayload) remains in the window while the
+				// first segment is still unacknowledged; the second segment
+				// must not be split yet.
+				writeAll(t, c, data[maxPayload:])
+				c.Stack().Pause()
+				c.Stack().Resume()
+				if extra := c.GetPacketNonBlocking(); extra != nil {
+					extra.Release()
+					t.Fatal("non-head segment was split while earlier data was unacknowledged")
+				}
+
+				// Once the first segment is acknowledged, the second segment is
+				// at SND.UNA and splits immediately to fit smallWnd.
+				c.SendPacket(nil, &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  iss,
+					AckNum:  start.Add(maxPayload),
+					RcvWnd:  smallWnd,
+				})
+				c.Stack().Pause()
+				c.Stack().Resume()
+				drainRemaining(t, c, start, iss, maxPayload)
+			})
+		})
+	}
+}
+
 func TestScaledWindowConnect(t *testing.T) {
 	// This test ensures that window scaling is used when the peer
 	// does advertise it and connection is established with Connect().
