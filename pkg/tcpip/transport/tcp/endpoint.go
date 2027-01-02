@@ -3039,7 +3039,6 @@ func (e *Endpoint) bindLocked(addr tcpip.FullAddress) (err tcpip.Error) {
 	e.boundAddr = addr.Addr
 	e.boundNetProtos = netProtos
 	e.fixedBindPort = addr.Port != 0
-	// TODO(gvisor.dev/issue/3691): Add test to verify boundNICID is correct.
 	e.boundNICID = nic
 	e.isPortReserved = true
 	e.effectiveNetProtos = netProtos
